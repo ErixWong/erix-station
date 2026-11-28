@@ -163,23 +163,44 @@ PATH=~/.local/node24/bin:$PATH npm test     # 若测试用到 await using（Node
 > 的检查用例（不受 `E2E_UI`/`E2E_HTTP` 早退影响，照 §1.2.3 那条 H0 诊断腿的写法），把该支各 HTTP 腿的
 > `{name, skipped: !!probe.reasons[key], reason: probe.reasons[key]}` 汇总传入；腿名点名到具体端点（别只报「HTTP 腿」）。
 > 语义（与 #933/#936 同形：**先分类再决定降级**，`if (soft)` 不写在分类之前）：
-> ① `!requested` ⇒ 什么都不做；② 点名且整腿一条没跑 ⇒ 判红，逐条列 `name`+`reason`（看得见 `HTTP 401` /
+> ① `!requested` ⇒ 什么都不做；但 `requested` 却**登记表为空**（`legs` 省略或 `[]`）⇒ **判红**（#938 办①：
+> 那时 `ranLegs=[]` 且 `failures=[]` ⇒ `ok` 恒真 = 判据空转、等于没写）；② 点名且整腿一条没跑 ⇒ 判红，逐条列 `name`+`reason`（看得见 `HTTP 401` /
 > `429 rate_limited` / `503 email_send_failed`）并说明「整腿静默 skip ⇒ rc=0 与真跑同色 = 假通过」；③ 点名且部分
 > skip ⇒ 每条 skip 先判原因是否环境级、再叠加 `E2E_UI_SOFT`——**只有**「`E2E_UI_SOFT=1` 且原因环境级」才放行并
 > `diagnostic` 点名放行了哪条；**401（凭据不对）/ 429（限流）/ 503 一律红，不降级**。这是加在 `shouldSoftSkip`
 > 之上的结果级检查，不改其 `phase:'probe'|'run'` 语义（回归单测钉着）。
 >
-> **合法软降级的环境级边界**：`ECONNREFUSED` / `ENOTFOUND` / `EADDRNOTAVAIL` / `EHOSTUNREACH` / `ETIMEDOUT` /
-> `socket hang up`。其中 `ETIMEDOUT` 是 #937 实机补进来的：把坐标指到真不通的 `192.0.2.1`（TEST-NET，无路由），
-> HTTP 腿 fetch 报的是 `… 连不上：ETIMEDOUT 20000ms`（connect 到超时），与 `EHOSTUNREACH` 同族属「连不上」，
-> 不是服务端应答——现验 `E2E_HTTP=1 E2E_UI_SOFT=1 E2E_RESOLVE=admin.fde.erix.vip=192.0.2.1 …seat` ⇒ `RC=0`、
-> 诊断逐条点名「已软降级 ← …ETIMEDOUT 20000ms」；同一坐标不给 soft ⇒ `RC=1`（`ETIMEDOUT` 也判红，只有显式 soft 才降级）。
+> **合法软降级的环境级边界**：`ECONNREFUSED` / `ENOTFOUND` / `EADDRNOTAVAIL` / `EHOSTUNREACH` / `socket hang up`，
+> 加上**只限「连接未建立」的** `ETIMEDOUT`（#938 收窄，见下两段）。`ETIMEDOUT` 是 #937 实机补进来的：把坐标指到真不通的
+> `192.0.2.1`（TEST-NET，无路由），HTTP 腿报的是 `… 连不上：ETIMEDOUT 20000ms`（connect 到超时），与 `EHOSTUNREACH`
+> 同族属「连不上」，不是服务端应答——现验 `E2E_HTTP=1 E2E_UI_SOFT=1 E2E_RESOLVE=admin.fde.erix.vip=192.0.2.1 …seat` ⇒ `RC=0`、
+> 诊断逐条点名「已软降级」；同一坐标不给 soft ⇒ `RC=1`（`ETIMEDOUT` 也判红，只有显式 soft 才降级）。
+>
+> **`ETIMEDOUT` 拆连接前/连接后（#938 办②）**：Node 的 `req.setTimeout` 在**连接还没建立**（坏坐标/无路由，socket 静默到超时）
+> 与**已连接但对端不回数据**（服务活着却不响应）两种情形给出**同一条消息** ⇒ soft 会把后者当环境级放行掉。四支
+> `httpRequest` 封装（`portal/integration/seat-content-e2e.mjs:157`+`:180`、`llm-usage-e2e.mjs:181`+`:204`、
+> `user-usage-e2e.mjs:200`+`:223`、`prompts-effective-e2e.mjs:157`+`:180`）因此记一个 `connected` 标志（`socket` 上
+> `once('connect')`，再用 `s.connecting === false` 覆盖复用连接不再触发 `connect` 的情形），把超时写成两种**可 grep 的形态**：
+>
+> - `ETIMEDOUT 20000ms（连接未建立）` ⇒ **环境级**（只有带 soft 才降级）；
+> - `ETIMEDOUT 20000ms（已连接后无响应）` ⇒ **一律判红**，与 `E2E_UI_SOFT` 无关；
+> - 没带后缀的裸 `ETIMEDOUT` 分不清是哪一种 ⇒ 保守当**不是**环境级（分不清就不放行）。
+>
+> **服务端已应答的信号优先拒绝（#938 办④）**：`portal/integration/lib/e2e-ui-soft.mjs:57`-`:83` **先**判 reason 里有没有
+> `HTTP 4\d\d` / `HTTP 5\d\d` / `invalid_credentials` / `rate_limited` / `email_send_failed`，命中就直接认定**不是**环境级——
+> 无论同一条 reason 里有没有网络标记。原因是那组环境标记是**子串**匹配：封装把状态码与网络错拼进同一句时环境标记会胜出
+> ⇒ soft 把服务端应答放行掉。
 >
 > **现验两面**（只认退出码）：错口令 `seat` ⇒ `RC=1`（全 skip「假通过」分支）；错口令 `version-surface` ⇒ `RC=1`
 > （部分 skip 分支：`A1 /api/health` 不依赖口令仍跑，红点走「不能用 skip 冒充通过」而非「假通过」）；正常栈
-> 四支 `E2E_HTTP=1` 各 `RC=0`、依赖登录的 HTTP 腿全真跑（每条脚本仍剩 1 条 skip＝未点名的 UI 腿，属合法 skip，
-> 不是静默假通过）；未点名、无坐标 ⇒ `RC=0` 且允许 skip。单测 `test/integration-e2e-ui-soft.test.js` 钉四条语义
-> （未点名放行 / 全 skip 判红 / 部分 skip 只放行环境级 / 401·429·503 不放行）+ `shouldSoftSkip`/`uiSoft` 回归，跑在根 `npm test`。
+> 四支 `E2E_HTTP=1` 各 `RC=0`、依赖登录的 HTTP 腿全真跑。**「每支仍剩 1 条 skip＝未点名的 UI 腿」是那次带夹具验收
+> （同一台活栈、栈上有会话/目录/第二台 FDE 等样本）的实测结果，不是所有栈况的保证**：腿跑不跑取决于样本，缺样本时
+> 还会有**额外的显式 `t.skip()`**——例如 `portal/integration/seat-content-e2e.mjs:352`（没有会话可点开）/ `:393`
+> （找不到第二台有会话的 FDE）、`portal/integration/version-surface-e2e.mjs:379`-`:380`（`fdes=[]` ⇒ A3 那句「每行都带标注」
+> 没有对象）。所以判「是不是假通过」只认 `assertNamedLegsRan` 的结果级判据与退出码，**别拿「skip 条数＝1」当口径**；
+> 未点名、无坐标 ⇒ `RC=0` 且允许 skip。单测 `test/integration-e2e-ui-soft.test.js` 钉语义（未点名放行 / 点名却没登记 ⇒ 判红 /
+> 全 skip 判红 / 部分 skip 只放行环境级 / 401·429·503 不放行 / 超时的连接前-连接后归类 / 服务端应答优先拒绝）
+> + `shouldSoftSkip`/`uiSoft` 回归，跑在根 `npm test`。
 
 #### 1.2.4 安全回归
 
