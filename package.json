@@ -9,6 +9,7 @@
   },
   "scripts": {
     "test": "node --test && node scripts/check-integration-syntax.mjs",
+    "test:integration:pure": "ADMIN_PASSWORD_FILE=portal/integration/testdata/no-creds E2E_FDE_PASSWORD_FILE=portal/integration/testdata/no-creds node --test portal/integration/admin-locale-e2e.mjs portal/integration/admin-nav-cols-e2e.mjs portal/integration/seat-content-e2e.mjs portal/integration/llm-usage-e2e.mjs portal/integration/user-usage-e2e.mjs portal/integration/version-surface-e2e.mjs portal/integration/prompts-effective-e2e.mjs",
     "test:integration": "node --test portal/integration/wp2a-e2e.mjs",
     "test:integration:wp3a": "node --test portal/integration/wp3a-e2e.mjs",
     "test:integration:wp3b": "node --test portal/integration/wp3b-e2e.mjs",

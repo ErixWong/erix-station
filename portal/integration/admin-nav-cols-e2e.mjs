@@ -105,7 +105,7 @@ function dockerProbe() {
     return null;
   } catch (err) {
     const msg = String((err && err.message) || err).split('\n')[0];
-    if (/docker.sock.*permission|permission denied/i.test(msg)) return '当前用户对 docker.sock 没权限（用 sg docker 或把用户加进 docker 组）';
+    if (/docker.sock.*permission|permission denied/i.test(msg)) return `docker 不可用（docker.sock 无权限：用 sg docker 或把用户加进 docker 组）`;
     return `docker 不可用：${msg}`;
   }
 }
@@ -189,7 +189,7 @@ function probeUi() {
   const dockerReason = dockerProbe();
   if (dockerReason) missing.push(dockerReason);
   else {
-    if (!containerRunning(PW_CONTAINER)) missing.push(`容器 ${PW_CONTAINER} 没在跑（缺浏览器腿执行环境）`);
+    if (!containerRunning(PW_CONTAINER)) missing.push(`容器 ${PW_CONTAINER} 不在跑（缺浏览器腿执行环境）`);
     else {
       try {
         dockerRun(['exec', PW_CONTAINER, 'test', '-f', PW_MODULE], { timeout: 30_000 });
@@ -839,7 +839,7 @@ test('UI 活栈管理台：#818 分组侧栏导航（15 链接 / 6 组 / 关于�
   // 点名（E2E_UI=1）时**不许**用 skip 把预检缺口吞成 rc=0：那时跳过 = 假通过。
   { skip: (!UI_ENABLED && probe.reasons.ui) || false, timeout: 300_000 }, async (t) => {
     if (!UI_ENABLED) {
-      t.diagnostic('浏览器腿要点名才跑（设 E2E_UI=1 开启；缺口令/容器会判红，除非显式 E2E_UI_SOFT=1）');
+      t.diagnostic('浏览器腿要点名才跑（设 E2E_UI=1 开启。两族口径：坐标连不上 / docker / 容器 / playwright 缺项 ⇒ 可 E2E_UI_SOFT=1 降级；口令缺失、401/429/503、ETIMEDOUT…（已连接后无响应）、socket hang up ⇒ 判红）');
       t.skip();
       return;
     }
@@ -855,7 +855,7 @@ test('UI 活栈管理台：#818 分组侧栏导航（15 链接 / 6 组 / 关于�
       }
       assert.fail(`E2E_UI=1 点名要跑，但环境不齐：${probe.reasons.ui}。`
         + '点名却静默 skip 会让 rc=0 与真跑同色（假通过）⇒ 判失败。'
-        + '确知这台机器今天跑不了活栈 ⇒ 显式带 E2E_UI_SOFT=1 降级。');
+        + 'E2E_UI_SOFT=1 只兑环境级原因（#938 三轮：连通性族含浏览器名 + 本机工具缺失族）：坐标连不上、docker/容器/playwright 缺项都可降级；口令不对/限流/503/已连接后无响应仍判红。');
     }
     t.diagnostic(`入口：${BASE}（自签证书已跳过校验）`);
     t.diagnostic(`执行环境：容器 ${PW_CONTAINER} 内 ${PW_MODULE}（本仓库不装 playwright）`);

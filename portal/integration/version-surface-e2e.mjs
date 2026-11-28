@@ -52,7 +52,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { credsFileCandidates } from './lib/dev-creds.mjs';
-import { hostResolverRules, shouldSoftSkip, uiSoft } from './lib/e2e-ui-soft.mjs';
+import { hostResolverRules, shouldSoftSkip, uiSoft, assertNamedLegsRan } from './lib/e2e-ui-soft.mjs';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 
@@ -236,6 +236,10 @@ async function gather() {
       probe.versionNoBaseline = `HTTP ${v.status}：${(v.text || '').slice(0, 120)}`;
     }
   } catch (err) {
+    // #938 办③：这一跳抛错时 **A2/A3 的静态 skip 谓词与哨兵登记表都读 `apiAdmin`**（见 `:326`/`:365` 的
+    // `{ skip: probe.reasons.apiAdmin }` 与 `NAMED_HTTP_LEGS`）。以前只设 container/ui ⇒ `apiAdmin` 为空
+    // ⇒ 哨兵把 A2/A3 记成「跑过」，实际是被 `need()`（`:284`）在运行时 `t.skip()` 掉的 ⇒ 假绿。三者一起设。
+    probe.reasons.apiAdmin = `${err.message} ⇒ /api/admin/version 没拿到 ⇒ A2/A3 无基准`;
     probe.reasons.container = `${err.message} ⇒ 容器腿没有对账基准`;
     probe.reasons.ui = `${err.message} ⇒ UI 腿要用 API 读数当期望值`;
   }
@@ -546,7 +550,7 @@ test('U1 真浏览器进 `#/admin/about`：三区块 + 三格显示的就是 API
   // 只有显式 E2E_UI_SOFT=1 才降级，否则判红（不要把 `if (UI_SOFT)` 排在分类之前，那是 #933 抓的错）。
   { skip: (!UI_ENABLED && probe.reasons.ui) || false, timeout: 420_000 }, async (t) => {
     if (!UI_ENABLED) {
-      t.diagnostic('浏览器腿要点名才跑（设 E2E_UI=1 开启；缺口令/容器会判红，除非显式 E2E_UI_SOFT=1）');
+      t.diagnostic('浏览器腿要点名才跑（设 E2E_UI=1 开启。两族口径：坐标连不上 / docker / 容器 / playwright 缺项 ⇒ 可 E2E_UI_SOFT=1 降级；口令缺失、401/429/503、ETIMEDOUT…（已连接后无响应）、socket hang up ⇒ 判红）');
       t.skip();
       return;
     }
@@ -558,7 +562,7 @@ test('U1 真浏览器进 `#/admin/about`：三区块 + 三格显示的就是 API
       }
       assert.fail(`E2E_UI=1 点名要跑，但环境不齐：${probe.reasons.ui}。`
         + '点名却静默 skip 会让 rc=0 与真跑同色（假通过）⇒ 判失败。'
-        + '确知这台机器今天跑不了活栈 ⇒ 显式带 E2E_UI_SOFT=1 降级。');
+        + 'E2E_UI_SOFT=1 只兑环境级原因（#938 三轮：连通性族含浏览器名 + 本机工具缺失族）：坐标连不上、docker/容器/playwright 缺项都可降级；口令不对/限流/503/已连接后无响应仍判红。');
     }
     const version = need(t, 'ui', probe.version);
     if (!version || version.status !== 200 || !version.json?.server) {
@@ -707,4 +711,24 @@ test('哨兵：点名要跑时口令文件必须存在（禁止静默全 skip）
         + '全腿静默 skip 会让 rc=0 与真跑同色（假通过）⇒ 判失败。'
         + '修法：放好凭据文件，或用 ADMIN_PASSWORD_FILE 指过去。');
     }
+  });
+
+// ---------------------------------------------------------------------------
+// #937：点名 HTTP 腿（E2E_HTTP=1）却整腿静默 skip 的结果级判据——一条**总是跑**的用例。
+// 哨兵只核口令文件在不在，核不出「文件在但内容错」⇒ 登录 401 ⇒ 依赖登录的 HTTP 腿（A2/A3/C1）静默 skip ⇒ rc=0 与真跑同色。
+// A1（/api/health）不依赖口令，登不上也会跑（ran）⇒ 走部分 skip 口径（不能用 skip 冒充通过）。腿名点名到具体端点。
+// ---------------------------------------------------------------------------
+const NAMED_HTTP_LEGS = [
+  ['A1 health 公开形状', 'apiA1'],
+  ['A2 admin/version', 'apiAdmin'],
+  ['A3 fdes[] 快照标注', 'apiAdmin'],
+  ['C1 容器 build-info 对齐', 'container'],
+];
+test('哨兵 HTTP（总是跑）：点名 E2E_HTTP 却整腿静默 skip ⇒ 判红（先分类再降级；401/429/503 不降级）',
+  { timeout: 10_000 }, (t) => {
+    const legs = NAMED_HTTP_LEGS.map(([name, key]) => ({ name, skipped: !!probe.reasons[key], reason: probe.reasons[key] || '' }));
+    const res = assertNamedLegsRan({ requested: process.env.E2E_HTTP === '1', phase: 'http', legs, soft: UI_SOFT });
+    for (const d of res.downgraded) t.diagnostic(`已软降级（E2E_UI_SOFT=1 且环境级）：${d.name} ← ${d.reason}`);
+    if (!res.ok) assert.fail(res.message);
+    if (process.env.E2E_HTTP !== '1') t.diagnostic('未点名 E2E_HTTP ⇒ 允许 HTTP 腿 skip');
   });

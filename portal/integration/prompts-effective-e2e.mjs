@@ -150,6 +150,11 @@ function httpRequest(urlStr, { method = 'GET', body, headers = {}, timeoutMs = 1
   const transport = secure ? https : http;
   const allHeaders = { ...(body === undefined ? {} : { 'Content-Type': 'application/json' }), Origin: BASE, ...headers, Host: u.host };
   return new Promise((resolve, reject) => {
+    // #938 办②：`req.setTimeout` 在**连接未建立**（坏坐标/无路由，静默到超时）与**已连接但对端不回数据**
+    // 两种情形给出同一条消息 ⇒ soft 会把「服务活着却不响应」当环境级放行。记一个 connected 标志，
+    // 把超时拆成两种可 grep 的形态（lib 只把「连接未建立」当环境级）。本支没有点名判据，但同一封装
+    // 不许留两种语义（四支同步）。
+    let connected = false;
     const req = transport.request({
       hostname: HOST_MAP[u.hostname] || u.hostname,
       port: u.port || (secure ? 443 : 80),
@@ -167,7 +172,12 @@ function httpRequest(urlStr, { method = 'GET', body, headers = {}, timeoutMs = 1
       }));
       res.on('error', reject);
     });
-    req.setTimeout(timeoutMs, () => req.destroy(new Error(`ETIMEDOUT ${timeoutMs}ms`)));
+    req.on('socket', (s) => {
+      s.once('connect', () => { connected = true; });
+      // 复用连接（keep-alive 池）不再触发 `connect` ⇒ `connecting === false` 直接算已连接。
+      if (s.connecting === false) connected = true;
+    });
+    req.setTimeout(timeoutMs, () => req.destroy(new Error(`ETIMEDOUT ${timeoutMs}ms${connected ? '（已连接后无响应）' : '（连接未建立）'}`)));
     req.on('error', reject);
     if (body !== undefined) req.end(JSON.stringify(body)); else req.end();
   });
@@ -443,7 +453,7 @@ test('B1 真浏览器进 `#/admin/prompts`：生效卡在前 + 两份全文 + �
   // 选项层 skip 吞掉的其他环境缺项。
   { skip: (!UI_ENABLED && probe.reasons.ui) || false, timeout: 420_000 }, async (t) => {
     if (!UI_ENABLED) {
-      t.diagnostic('浏览器腿要点名才跑（设 E2E_UI=1 开启；缺口令/容器会判红，除非显式 E2E_UI_SOFT=1）');
+      t.diagnostic('浏览器腿要点名才跑（设 E2E_UI=1 开启。两族口径：坐标连不上 / docker / 容器 / playwright 缺项 ⇒ 可 E2E_UI_SOFT=1 降级；口令缺失、401/429/503、ETIMEDOUT…（已连接后无响应）、socket hang up ⇒ 判红）');
       t.skip();
       return;
     }
@@ -455,7 +465,7 @@ test('B1 真浏览器进 `#/admin/prompts`：生效卡在前 + 两份全文 + �
       }
       assert.fail(`E2E_UI=1 点名要跑，但环境不齐：${probe.reasons.ui}。`
         + '点名却静默 skip 会让 rc=0 与真跑同色（假通过）⇒ 判失败。'
-        + '确知这台机器今天跑不了活栈 ⇒ 显式带 E2E_UI_SOFT=1 降级。');
+        + 'E2E_UI_SOFT=1 只兑环境级原因（#938 三轮：连通性族含浏览器名 + 本机工具缺失族）：坐标连不上、docker/容器/playwright 缺项都可降级；口令不对/限流/503/已连接后无响应仍判红。');
     }
     need(t, 'ui', cookieHeader());
     const password = readPassword();
@@ -547,7 +557,14 @@ test('哨兵：点名要跑时口令文件与 playwright 容器必须齐（禁�
       + '修法：放好凭据文件，或用 ADMIN_PASSWORD_FILE 指过去。');
   }
   if (probe.uiEnvBlocked) {
-    assert.fail(`E2E_UI=1 点名要跑但 UI 腿装配不起来：${probe.reasons.ui} ⇒ 判失败（不许静默 skip 拿 rc=0）。`);
+    // #938 四轮办③：本哨兵以前对 uiEnvBlocked 无条件 assert.fail，等于把软降级形同作废——
+    // 这台机器没起 docker/容器时 E2E_UI_SOFT=1 也照样判红，与本 issue 第 3 条验收项冲突。
+    // 改走共享分类器：环境级原因在 soft 下放行（诊断点名「已软降级」），否则保持原判红文案。
+    if (shouldSoftSkip({ soft: UI_SOFT, phase: 'probe', message: probe.reasons.ui })) {
+      t.diagnostic(`已软降级：${probe.reasons.ui}（E2E_UI_SOFT=1 放行环境级原因）`);
+    } else {
+      assert.fail(`E2E_UI=1 点名要跑但 UI 腿装配不起来：${probe.reasons.ui} ⇒ 判失败（不许静默 skip 拿 rc=0）。`);
+    }
   }
   if (probe.loginBlocked) {
     // 口令文件在（上面已验）却登录失败 ⇒ 栈活着；全腿 skip 拿 rc=0 是假通过，这不是 skip 的形状。

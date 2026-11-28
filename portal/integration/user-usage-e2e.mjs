@@ -48,7 +48,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { credsFileCandidates, defaultScriptLogin } from './lib/dev-creds.mjs';
-import { hostResolverRules, shouldSoftSkip, uiSoft } from './lib/e2e-ui-soft.mjs';
+import { hostResolverRules, shouldSoftSkip, uiSoft, assertNamedLegsRan } from './lib/e2e-ui-soft.mjs';
 
 // admin host 是自签证书；只在这个测试进程里关掉校验。
 process.env.NODE_TLS_REJECT_UNAUTHORIZED = '0';
@@ -194,6 +194,10 @@ function httpRequest(urlStr, { method = 'GET', body, headers = {}, timeoutMs = 1
   const transport = secure ? https : http;
   const allHeaders = { ...(body === undefined ? {} : { 'Content-Type': 'application/json' }), ...headers, Host: u.host };
   return new Promise((resolve, reject) => {
+    // #938 办②：`req.setTimeout` 在**连接未建立**（坏坐标/无路由，静默到超时）与**已连接但对端不回数据**
+    // 两种情形给出同一条消息 ⇒ soft 会把「服务活着却不响应」当环境级放行。记一个 connected 标志，
+    // 把超时拆成两种可 grep 的形态（lib 只把「连接未建立」当环境级）。
+    let connected = false;
     const req = transport.request({
       hostname: HOST_MAP[u.hostname] || u.hostname,
       port: u.port || (secure ? 443 : 80),
@@ -211,7 +215,12 @@ function httpRequest(urlStr, { method = 'GET', body, headers = {}, timeoutMs = 1
       }));
       res.on('error', reject);
     });
-    req.setTimeout(timeoutMs, () => req.destroy(new Error(`ETIMEDOUT ${timeoutMs}ms`)));
+    req.on('socket', (s) => {
+      s.once('connect', () => { connected = true; });
+      // 复用连接（keep-alive 池）不再触发 `connect` ⇒ `connecting === false` 直接算已连接。
+      if (s.connecting === false) connected = true;
+    });
+    req.setTimeout(timeoutMs, () => req.destroy(new Error(`ETIMEDOUT ${timeoutMs}ms${connected ? '（已连接后无响应）' : '（连接未建立）'}`)));
     req.on('error', reject);
     if (body !== undefined) req.end(JSON.stringify(body)); else req.end();
   });
@@ -736,7 +745,7 @@ test('U1 真浏览器进工作台（路由 /）：徽标紧跟 who/周期文案+
   // 只有显式 E2E_UI_SOFT=1 才降级，否则判红（不要把 `if (UI_SOFT)` 排在分类之前，那是 #933 抓的错）。
   { skip: (!UI_ENABLED && probe.reasons.ui) || false, timeout: 420_000 }, async (t) => {
     if (!UI_ENABLED) {
-      t.diagnostic('浏览器腿要点名才跑（设 E2E_UI=1 开启；缺口令/容器会判红，除非显式 E2E_UI_SOFT=1）');
+      t.diagnostic('浏览器腿要点名才跑（设 E2E_UI=1 开启。两族口径：坐标连不上 / docker / 容器 / playwright 缺项 ⇒ 可 E2E_UI_SOFT=1 降级；口令缺失、401/429/503、ETIMEDOUT…（已连接后无响应）、socket hang up ⇒ 判红）');
       t.skip();
       return;
     }
@@ -748,7 +757,7 @@ test('U1 真浏览器进工作台（路由 /）：徽标紧跟 who/周期文案+
       }
       assert.fail(`E2E_UI=1 点名要跑，但环境不齐：${probe.reasons.ui}。`
         + '点名却静默 skip 会让 rc=0 与真跑同色（假通过）⇒ 判失败。'
-        + '确知这台机器今天跑不了活栈 ⇒ 显式带 E2E_UI_SOFT=1 降级。');
+        + 'E2E_UI_SOFT=1 只兑环境级原因（#938 三轮：连通性族含浏览器名 + 本机工具缺失族）：坐标连不上、docker/容器/playwright 缺项都可降级；口令不对/限流/503/已连接后无响应仍判红。');
     }
     need(t, 'ui', probe.fdeCookies);
     const password = readCred(FDE_PASSWORD_FILES);
@@ -812,9 +821,17 @@ test('U1 真浏览器进工作台（路由 /）：徽标紧跟 who/周期文案+
         return;
       }
       if (!rep.badgeSettled) {
-        t.diagnostic(`SKIP (ui)：等了 30s 徽标仍停在「…」(stuckPending=${rep.badgeStuckPending})，额度读数迟迟没回来 ⇒ 网关太慢的环境形状，不在这里判红`);
-        t.skip();
-        return;
+        // #938 四轮办④：徽标停在「…」= 网关没出数，这是要红的方向；运行期故障不许退化成 skip
+        // （#878/#884/#932：运行阶段一律判红）。走 shouldSoftSkip(phase:'run') 恒 false ⇒ 判红。
+        // （旧写法直接 t.skip() 绕开了这条规矩。）
+        if (shouldSoftSkip({ soft: UI_SOFT, phase: 'run', message: `徽标未 settled：stuckPending=${rep.badgeStuckPending}` })) {
+          t.diagnostic(`按环境形状 skip（run 阶段本不该降级）：徽标停在「…」`);
+          t.skip();
+          return;
+        }
+        assert.fail(`等 30s 徽标仍停在「…」(stuckPending=${rep.badgeStuckPending})，额度读数迟迟没回来：`
+          + '网关没出数属运行期故障，不是环境形状 ⇒ 判红（run 阶段一律判红，不许退化成 skip）；'
+          + `读数现场 zh=${JSON.stringify(rep.zh || {})} en=${JSON.stringify(rep.en || {})}`);
       }
 
       // ① 徽标紧跟 who：who 的下一个兄弟元素就是徽标（「放在用户名后面」的判据）。
@@ -918,4 +935,25 @@ test('哨兵：点名要跑时 FDE 口令文件必须存在（禁止静默全 sk
         + '全腿静默 skip 会让 rc=0 与真跑同色（假通过）⇒ 判失败。'
         + '修法：放好凭据文件，或用 E2E_FDE_PASSWORD_FILE 指过去。');
     }
+  });
+
+// ---------------------------------------------------------------------------
+// #937：点名 HTTP 腿（E2E_HTTP=1）却整腿静默 skip 的结果级判据——一条**总是跑**的用例。
+// 哨兵只核口令文件在不在，核不出「文件在但内容错」⇒ 登录 401 ⇒ 各 HTTP 腿静默 skip ⇒ rc=0 与真跑同色。
+// 腿名点名到具体端点；降级口径与 shouldSoftSkip 同形（先分类再降级）。H0（不带凭据⇒两个端点 401）不依赖口令、总跑，不入腿表。
+// ---------------------------------------------------------------------------
+const NAMED_HTTP_LEGS = [
+  ['H1 llm-quota', 'fde'],
+  ['H2 llm-usage', 'fde'],
+  ['H3 越权面', 'fde'],
+  ['H4 admin 无 fde_name 400', 'admin'],
+  ['H5 lifetime 往返', 'roundtrip'],
+];
+test('哨兵 HTTP（总是跑）：点名 E2E_HTTP 却整腿静默 skip ⇒ 判红（先分类再降级；401/429/503 不降级）',
+  { timeout: 10_000 }, (t) => {
+    const legs = NAMED_HTTP_LEGS.map(([name, key]) => ({ name, skipped: !!probe.reasons[key], reason: probe.reasons[key] || '' }));
+    const res = assertNamedLegsRan({ requested: process.env.E2E_HTTP === '1', phase: 'http', legs, soft: UI_SOFT });
+    for (const d of res.downgraded) t.diagnostic(`已软降级（E2E_UI_SOFT=1 且环境级）：${d.name} ← ${d.reason}`);
+    if (!res.ok) assert.fail(res.message);
+    if (process.env.E2E_HTTP !== '1') t.diagnostic('未点名 E2E_HTTP ⇒ 允许 HTTP 腿 skip');
   });
