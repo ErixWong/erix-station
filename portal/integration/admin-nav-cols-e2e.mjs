@@ -675,36 +675,50 @@ try {
     };
   });
 
-  // S4（#929 评审必修①）：窄屏 + 全部收起 ⇒ 先是图标轨；**输入筛选词**后 isExpanded()
-  // 强制全展开，侧栏必须转成可读宽轨，否则「搜出来却看不见」。
-  r.narrowS4Before = await page.evaluate(() => {
+
+  await page.click('[data-test="nav-rail-toggle"]');
+  await page.waitForTimeout(200);
+  // S4（#929 评审必修①）：窄屏筛选态必须是**可读宽轨**。要量的那一格是「筛选强制展开，
+  // 但 expanded 里一个组都没有」——旧实现的 is-wide 只看 expanded，这一格会收成 44px 把筛出的
+  // 结果当场藏掉。四条可达性坑（都踩过，别再改回去）：
+  //   ① 先把所有展开着的组收干净（不筛时 aria-expanded 就等于 expanded，点得准）；
+  //   ② 收干净后筛选框自己也是隐藏的，所以写筛选词只能走 evaluate 设 value + 派发 input，
+  //      page.fill 会因为元素不可见而超时；
+  //   ③ 筛词要命中当前组的项，命中的链接才有可量盒子；
+  //   ④ 收尾同样用 evaluate 清空，别用 fill。
+  const measureS4 = () => {
+    const aside = document.querySelector('aside.admin-side') || document.querySelector('aside');
     const heads = [].slice.call(document.querySelectorAll('aside.admin-side [data-test^="nav-group-"]'));
-    heads.forEach((b) => { if (b.getAttribute('aria-expanded') === 'true') b.click(); });
-    const aside = document.querySelector('aside.admin-side') || document.querySelector('aside');
-    return {
-      railWidth: aside ? Math.round(aside.getBoundingClientRect().width) : -1,
-      stillExpanded: heads.filter((b) => b.getAttribute('aria-expanded') === 'true').length,
-    };
-  });
-  await page.waitForTimeout(300);
-  await page.fill('[data-test="nav-filter"]', '证书');
-  await page.waitForTimeout(500);
-  r.narrowS4Filter = await page.evaluate(() => {
-    const aside = document.querySelector('aside.admin-side') || document.querySelector('aside');
-    const hits = [].slice.call(document.querySelectorAll('aside.admin-side nav a[data-test="nav-link-admin-tls"]'));
+    const hits = [].slice.call(document.querySelectorAll('aside.admin-side nav a[data-test="nav-link-admin-seat-content"]'));
     const vis = hits.filter((a) => a.getClientRects().length > 0 && a.getBoundingClientRect().width > 0);
+    const box = document.querySelector('[data-test="nav-filter"]');
+    const cur = document.querySelector('aside.admin-side [data-test="nav-group-usersSeats"]');
     return {
       railWidth: aside ? Math.round(aside.getBoundingClientRect().width) : -1,
+      expandedHeads: heads.filter((x) => x.getAttribute('aria-expanded') === 'true').length,
+      currentGroupExpanded: cur ? cur.getAttribute('aria-expanded') : 'missing',
+      filterVisible: !!box && box.getClientRects().length > 0,
       hitCount: hits.length,
       visibleHits: vis.length,
       hitWidth: vis.length ? Math.round(vis[0].getBoundingClientRect().width) : -1,
     };
+  };
+  const setFilterS4 = (v) => {
+    const box = document.querySelector('[data-test="nav-filter"]');
+    if (box) { box.value = v; box.dispatchEvent(new Event('input', { bubbles: true })); }
+  };
+  await page.evaluate(() => {
+    const heads = [].slice.call(document.querySelectorAll('aside.admin-side [data-test^="nav-group-"]'));
+    heads.forEach((x) => { if (x.getAttribute('aria-expanded') === 'true') x.click(); });
   });
-  await page.fill('[data-test="nav-filter"]', '');
-  await page.waitForTimeout(300);
-
-  await page.click('[data-test="nav-rail-toggle"]');
-  await page.waitForTimeout(200);
+  await page.waitForTimeout(400);
+  r.narrowS4AllCollapsed = await page.evaluate(measureS4);
+  await page.evaluate(setFilterS4, '工位');
+  await page.waitForTimeout(500);
+  r.narrowS4Filter = await page.evaluate(measureS4);
+  await page.evaluate(setFilterS4, '');
+  await page.waitForTimeout(400);
+  r.narrowS4Cleared = await page.evaluate(measureS4);
 } catch (err) {
   r.fatal = String((err && err.stack) || (err && err.message) || err).split('\n').slice(0, 3).join(' / ');
 } finally {
@@ -1012,18 +1026,31 @@ test('UI 活栈管理台：#818 分组侧栏导航（15 链接 / 6 组 / 关于�
         `S1 组内子项须在 DOM 里（≥14，实测 ${JSON.stringify(s1.itemCount)}）`);
       assert.ok(Array.isArray(s1.missingLabel) && s1.missingLabel.length === 0,
         `S1 每个子项都必须渲染 span.nav-label（#929 的标记根因，收起的组也算）：缺标签的项=${JSON.stringify((s1.missingLabel || []).slice(0, 4))}`);
-      // S4：全部收起时是图标轨；一筛选就必须转可读宽轨，且命中的那条链接真看得见。
-      const s4b = rep.narrowS4Before || {};
-      assert.ok(s4b.railWidth >= 32 && s4b.railWidth <= 60,
-        `S4 全部收起应是 44px 图标轨（筛选前）：实测 ${s4b.railWidth}`);
-      assert.equal(s4b.stillExpanded, 0, `S4 应已把所有组收起，实测仍展开 ${s4b.stillExpanded} 组`);
+      // S4（#929 必修①）：窄屏筛选那一格——expanded 全空 + 筛选强制展开 ⇒ 仍须可读宽轨。
+      const s4a = rep.narrowS4AllCollapsed || {};
+      assert.equal(s4a.expandedHeads, 0,
+        `S4 前置：所有组都该收干净（否则那一格没造出来）：实测 ${s4a.expandedHeads}`);
+      assert.equal(s4a.currentGroupExpanded, 'false',
+        `S4 前置：当前组须已收起：实测 ${s4a.currentGroupExpanded}`);
+      assert.ok(s4a.railWidth >= 32 && s4a.railWidth <= 60,
+        `S4 前置：全收起应是 44px 图标轨：实测 ${s4a.railWidth}`);
+      assert.equal(s4a.filterVisible, false,
+        `S4 前置：收起态里筛选框本身也隐藏（这正是必须用 evaluate 写值的原因）：实测 ${s4a.filterVisible}`);
       const s4f = rep.narrowS4Filter || {};
+      // 注意：**不能**拿这里的 expandedHeads 当「expanded 是否为空」的证据——筛选态下
+      // isExpanded() 强制返回 true，aria-expanded 对所有组都是 true（两幅镜像都一样）。
+      // 那一格的前提由**筛选前**那格（此时 aria-expanded 等于 expanded）与**清空后**那格
+      // （同理）两头夹住，中间这一格只判 observable：轨道宽度与命中链接是否真看得见。
       assert.ok(s4f.railWidth >= 202 && s4f.railWidth <= 218,
-        `S4 窄屏筛选态必须转成可读宽轨（#929 评审必修①：is-wide 要与 isExpanded 同口径）：实测 ${s4f.railWidth}`);
+        `S4 关键格：筛选强制展开 ⇒ 必须转可读宽轨（旧实现按显式展开态判定会收成 44 把结果藏掉）：实测 ${s4f.railWidth}`);
       assert.ok(s4f.hitCount >= 1 && s4f.visibleHits >= 1,
-        `S4 筛选命中的链接必须真看得见（搜出来却看不见 = 搜了个空）：实测 hitCount=${s4f.hitCount} visibleHits=${s4f.visibleHits}`);
+        `S4 关键格：筛中的链接必须真看得见（搜出来却看不见 = 搜了个空）：hitCount=${s4f.hitCount} visibleHits=${s4f.visibleHits}`);
       assert.ok(s4f.hitWidth > 40,
-        `S4 命中的链接不能被挤成图标轨宽度（宽轨道里应是完整一行）：实测 hitWidth=${s4f.hitWidth}`);
+        `S4 关键格：命中链接不该被挤成图标轨宽度：实测 hitWidth=${s4f.hitWidth}`);
+      const s4x = rep.narrowS4Cleared || {};
+      assert.equal(s4x.expandedHeads, 0, `S4 收尾：清空后不该有展开组：实测 ${s4x.expandedHeads}`);
+      assert.ok(s4x.railWidth >= 32 && s4x.railWidth <= 60,
+        `S4 收尾：清空筛选后回到 44px 图标轨（宽度必须跟着展开态走）：实测 ${s4x.railWidth}`);
       assert.ok(s1.visibleCount >= 2,
         `S1 侧栏应确有可见子项（否则几何判据空转）：实测 visibleCount=${s1.visibleCount}`);
       assert.ok(s1.currentGroupVisible >= 2,
