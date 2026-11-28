@@ -32,7 +32,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { credsFileCandidates } from './lib/dev-creds.mjs';
-import { hostResolverRules } from './lib/e2e-ui-soft.mjs';
+import { hostResolverRules, shouldSoftSkip, uiSoft } from './lib/e2e-ui-soft.mjs';
 
 // admin host 是自签证书；只在这个测试进程里关掉校验。
 process.env.NODE_TLS_REJECT_UNAUTHORIZED = '0';
@@ -56,6 +56,8 @@ const PASSWORD_FILE_CANDIDATES = (process.env.ADMIN_PASSWORD_FILE
 const PASSWORD_FILE = PASSWORD_FILE_CANDIDATES.join(' 或 ');
 /** 本腿两条腿都要点名才跑（A3 会写 dev 库，比只读页重）。 */
 const UI_ENABLED = process.env.E2E_UI === '1';
+// #932：软降级开关在**模块加载时**读一次（与 admin-locale / admin-nav-cols 同一时机，免得两处语义不同）。
+const UI_SOFT = uiSoft();
 const PW_CONTAINER = process.env.PLAYWRIGHT_CONTAINER || 'erix_station_playwright';
 const PW_MODULE = '/app/node_modules/playwright/index.mjs';
 /** 截图落宿主临时目录（跑完留着并打印路径，供人眼 / vision 复核；临时脚本 / 配置才删）。 */
@@ -420,8 +422,41 @@ process.stdout.write('\nREPORT:' + JSON.stringify(r) + '\n');
 process.exit(0);
 `;
 
+// ---------------------------------------------------------------------------
+// 诊断腿（**总是跑**：不设 E2E_UI 也跑）。#932：host map 旧名的兼容提示必须与「有没有点名
+// E2E_UI」无关都能看见——放进 UI 腿里，没点名时那条腿会早退，lib 承诺的「读到就报」就落空。
+// ---------------------------------------------------------------------------
+test('H0 诊断（总是跑）：本次生效的 host map 与旧名兼容提示（与是否点名 E2E_UI 无关）',
+  { timeout: 60_000 }, (t) => {
+    // 函数体第一件事就报兼容提示（与 admin-nav-cols 的 H0 同口径）。
+    if (HOST_MAP_WARNING) t.diagnostic(`host-map 兼容提示：${HOST_MAP_WARNING}`);
+    t.diagnostic(`本次生效的域名映射（给 --host-resolver-rules 的串）：${HOST_RESOLVER_RULES || '(空)'}`);
+    t.diagnostic(`E2E_UI=${process.env.E2E_UI || '(未设)'}，E2E_UI_SOFT=${process.env.E2E_UI_SOFT || '(未设)'}：本腿只报不判`);
+  });
+
 test('B1 真浏览器进 `#/admin/prompts`：生效卡在前 + 两份全文 + 重读反馈 + 0 pageerror + 无裸 i18n key',
-  { skip: probe.reasons.ui || false, timeout: 420_000 }, async (t) => {
+  // #932：**先分类再降级**。旧写法 `{ skip: probe.reasons.ui || false }` 让「点名了 E2E_UI=1 却因
+  // 环境缺项静默 skip」的 rc 与真跑同色（#878/#884 定性的假通过）。未点名仍在**选项层** skip（本地
+  // 没有 dev 栈也要能跑 npm test）；点名后一定进函数体：探测阶段缺项走 shouldSoftSkip(phase:'probe')，
+  // 只有显式 E2E_UI_SOFT=1 才降级，否则判红（不要把 `if (UI_SOFT)` 排在分类之前，那是 #933 抓的错）。
+  // 下方哨兵（口令/容器缺项 ⇒ assert.fail）不是本条的修正：它只看口令与装配，管不了这条腿自己拿
+  // 选项层 skip 吞掉的其他环境缺项。
+  { skip: (!UI_ENABLED && probe.reasons.ui) || false, timeout: 420_000 }, async (t) => {
+    if (!UI_ENABLED) {
+      t.diagnostic('浏览器腿要点名才跑（设 E2E_UI=1 开启；缺口令/容器会判红，除非显式 E2E_UI_SOFT=1）');
+      t.skip();
+      return;
+    }
+    if (probe.reasons.ui) {
+      if (shouldSoftSkip({ soft: UI_SOFT, phase: 'probe', message: probe.reasons.ui })) {
+        t.diagnostic(`E2E_UI_SOFT=1 ⇒ 按环境形状 skip：${probe.reasons.ui}`);
+        t.skip();
+        return;
+      }
+      assert.fail(`E2E_UI=1 点名要跑，但环境不齐：${probe.reasons.ui}。`
+        + '点名却静默 skip 会让 rc=0 与真跑同色（假通过）⇒ 判失败。'
+        + '确知这台机器今天跑不了活栈 ⇒ 显式带 E2E_UI_SOFT=1 降级。');
+    }
     need(t, 'ui', cookieHeader());
     const password = readPassword();
     if (password === null) { t.diagnostic(`SKIP (ui)：缺口令文件 ${PASSWORD_FILE}`); t.skip(); return; }
@@ -447,14 +482,18 @@ test('B1 真浏览器进 `#/admin/prompts`：生效卡在前 + 两份全文 + �
       assert.ok(m, `容器里的采集脚本没交出 REPORT（tail=${out.slice(-400)}）`);
       const rep = JSON.parse(m[1]);
 
-      // 导航挂了分两类：压根没到页面（网络 / 入口挂了 = 环境）说 skip，到了页面却没跑通 = 产品红。
+      // 导航挂了：#932 之后不再分「环境/产品」——浏览器已开就是 run 阶段，一律判红（旧口径把网络/入口
+      // 挂了归成环境 skip，正是「点名却拿 rc=0」的那条口子）。
       if (rep.fatal && !rep.facts?.cardOrder) {
-        if (/net::|ECONNREFUSED|ETIMEDOUT|ENOTFOUND|getaddrinfo|handshake/i.test(rep.fatal)) {
-          t.diagnostic(`SKIP (ui)：管理台入口 ${BASE} 从容器里到不了：${rep.fatal}`);
+        // #932：到这一步真浏览器已开、已在导航/点击 ⇒ **run 阶段**：shouldSoftSkip(phase:'run') 恒 false
+        // ⇒ 判红。旧写法把 net:: 当「环境形状」直接 skip，点名的腿照样能拿 rc=0 假通过。
+        if (shouldSoftSkip({ soft: UI_SOFT, phase: 'run', message: rep.fatal })) {
+          t.diagnostic(`E2E_UI_SOFT=1 ⇒ 按环境形状 skip（run 阶段本来不该降级）：${rep.fatal}`);
           t.skip();
           return;
         }
-        assert.fail(`浏览器里没跑通：${rep.fatal}（pageerror=${(rep.pageErrors || []).slice(0, 3).join(' / ')}）`);
+        assert.fail(`E2E_UI=1 点名要跑：容器里连入口 ${BASE} 都没跑通（#878：run 阶段的 net:: 一律判红，不降级）：`
+          + `${rep.fatal}（pageerror=${(rep.pageErrors || []).slice(0, 3).join(' / ')}）`);
       }
       const f = rep.facts;
       assert.equal(f.cardOrder, 'effective_first', `生效卡没排在编辑卡之前（cardOrder=${f.cardOrder}）`);

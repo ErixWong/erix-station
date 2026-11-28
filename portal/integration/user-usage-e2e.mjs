@@ -48,7 +48,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { credsFileCandidates, defaultScriptLogin } from './lib/dev-creds.mjs';
-import { hostResolverRules } from './lib/e2e-ui-soft.mjs';
+import { hostResolverRules, shouldSoftSkip, uiSoft } from './lib/e2e-ui-soft.mjs';
 
 // admin host 是自签证书；只在这个测试进程里关掉校验。
 process.env.NODE_TLS_REJECT_UNAUTHORIZED = '0';
@@ -100,6 +100,8 @@ const FDE_PASSWORD_FILE = FDE_PASSWORD_FILES.join(' 或 ');
 const ADMIN_PASSWORD_FILE = ADMIN_PASSWORD_FILES.join(' 或 ');
 
 const UI_ENABLED = process.env.E2E_UI === '1';
+// #932：软降级开关在**模块加载时**读一次（与 admin-locale / admin-nav-cols 同一时机，免得两处语义不同）。
+const UI_SOFT = uiSoft();
 const PW_CONTAINER = process.env.PLAYWRIGHT_CONTAINER || 'erix_station_playwright';
 const PW_MODULE = '/app/node_modules/playwright/index.mjs';
 const SHOT_CONTAINER_ZH = process.env.E2E_SHOT_CONTAINER_ZH || '/tmp/user-usage-e2e-zh.png';
@@ -715,8 +717,39 @@ process.exit(0);
 const BADGE_RE_ZH = /^(月|日) \$\d+(\.\d+)?\s*\/\s*\$\d/;
 const BADGE_RE_EN = /^(mo|d) \$\d+(\.\d+)?\s*\/\s*\$\d/;
 
+// ---------------------------------------------------------------------------
+// 诊断腿（**总是跑**：不设 E2E_UI 也跑）。#932：host map 旧名的兼容提示必须与「有没有点名
+// E2E_UI」无关都能看见——放进 UI 腿里，没点名时那条腿会早退，lib 承诺的「读到就报」就落空。
+// ---------------------------------------------------------------------------
+test('H0 诊断（总是跑）：本次生效的 host map 与旧名兼容提示（与是否点名 E2E_UI 无关）',
+  { timeout: 60_000 }, (t) => {
+    // 函数体第一件事就报兼容提示（与 admin-nav-cols 的 H0 同口径）。
+    if (HOST_MAP_WARNING) t.diagnostic(`host-map 兼容提示：${HOST_MAP_WARNING}`);
+    t.diagnostic(`本次生效的域名映射（给 --host-resolver-rules 的串）：${HOST_RESOLVER_RULES || '(空)'}`);
+    t.diagnostic(`E2E_UI=${process.env.E2E_UI || '(未设)'}，E2E_UI_SOFT=${process.env.E2E_UI_SOFT || '(未设)'}：本腿只报不判`);
+  });
+
 test('U1 真浏览器进工作台（路由 /）：徽标紧跟 who/周期文案+完整词 hover/弹窗(已用+进度条 bg-brand+chart svg)/按钮与 Esc 关/0 pageerror/无裸 i18n key/无「本周期从」/顶栏不换行/中英各一趟截图',
-  { skip: probe.reasons.ui || false, timeout: 420_000 }, async (t) => {
+  // #932：**先分类再降级**。旧写法 `{ skip: probe.reasons.ui || false }` 让「点名了 E2E_UI=1 却因
+  // 环境缺项静默 skip」的 rc 与真跑同色（#878/#884 定性的假通过）。未点名仍在**选项层** skip（本地
+  // 没有 dev 栈也要能跑 npm test）；点名后一定进函数体：探测阶段缺项走 shouldSoftSkip(phase:'probe')，
+  // 只有显式 E2E_UI_SOFT=1 才降级，否则判红（不要把 `if (UI_SOFT)` 排在分类之前，那是 #933 抓的错）。
+  { skip: (!UI_ENABLED && probe.reasons.ui) || false, timeout: 420_000 }, async (t) => {
+    if (!UI_ENABLED) {
+      t.diagnostic('浏览器腿要点名才跑（设 E2E_UI=1 开启；缺口令/容器会判红，除非显式 E2E_UI_SOFT=1）');
+      t.skip();
+      return;
+    }
+    if (probe.reasons.ui) {
+      if (shouldSoftSkip({ soft: UI_SOFT, phase: 'probe', message: probe.reasons.ui })) {
+        t.diagnostic(`E2E_UI_SOFT=1 ⇒ 按环境形状 skip：${probe.reasons.ui}`);
+        t.skip();
+        return;
+      }
+      assert.fail(`E2E_UI=1 点名要跑，但环境不齐：${probe.reasons.ui}。`
+        + '点名却静默 skip 会让 rc=0 与真跑同色（假通过）⇒ 判失败。'
+        + '确知这台机器今天跑不了活栈 ⇒ 显式带 E2E_UI_SOFT=1 降级。');
+    }
     need(t, 'ui', probe.fdeCookies);
     const password = readCred(FDE_PASSWORD_FILES);
     if (password === null) { t.diagnostic(`SKIP (ui)：缺口令文件 ${FDE_PASSWORD_FILE}`); t.skip(); return; }
@@ -741,15 +774,17 @@ test('U1 真浏览器进工作台（路由 /）：徽标紧跟 who/周期文案+
       assert.ok(m, `容器里的采集脚本没交出 REPORT（tail=${out.slice(-400)}）`);
       const rep = JSON.parse(m[1]);
 
-      // 导航/渲染挂了分两类：压根没到页面（DNS/TLS/入口挂了 = 环境）说 skip，到了页面却没跑通 = 产品红。
+      // 导航/渲染挂了：#932 之后不再分「环境/产品」——浏览器已开就是 run 阶段，一律判红（旧口径把
+      // DNS/TLS 归成环境 skip，正是「点名却拿 rc=0」的那条口子）。
       if (rep.fatal && !rep.reachedLogin) {
-        if (/net::|ECONNREFUSED|ETIMEDOUT|ENOTFOUND|getaddrinfo|handshake/i.test(rep.fatal)) {
-          t.diagnostic(`SKIP (ui)：用户站入口 ${USER_BASE} 从容器里到不了：${rep.fatal}`
-          + `（要能解析 ${new URL(USER_BASE).hostname}：E2E_RESOLVE 当前=${JSON.stringify(HOST_MAP)}）`);
+        // #932：run 阶段 ⇒ shouldSoftSkip 恒 false ⇒ 下面的 assert.fail 必达（旧写法把 net:: 直接 skip）。
+        if (shouldSoftSkip({ soft: UI_SOFT, phase: 'run', message: rep.fatal })) {
+          t.diagnostic(`E2E_UI_SOFT=1 ⇒ 按环境形状 skip（run 阶段本来不该降级）：${rep.fatal}`);
           t.skip();
           return;
         }
-        assert.fail(`入口到得了却没跑到登录页：${rep.fatal}`);
+        assert.fail(`E2E_UI=1 点名要跑：入口到得了却没跑到登录页（#878：run 阶段的 net:: 一律判红，不降级）：${rep.fatal}`
+          + `（要能解析 ${new URL(USER_BASE).hostname}：本次生效的映射=${JSON.stringify(HOST_MAP)}）`);
       }
       // 到得了登录页**之后**的 fatal 一律判红。旧写法把 assert.fail 关在 `!reachedLogin` 那一支里，
       // 于是登录后才出的 fatal（工作台路由没匹配上、渲染挂了）会一路走到徽标存在性判断，最后以 skip
