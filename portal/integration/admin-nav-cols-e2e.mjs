@@ -270,11 +270,13 @@ try {
   // 只看 getClientRects() 会放走「有盒子但根本看不见」的实现——后两者都照样产行盒。
   await page.addInitScript(() => {
     window.__ev = (el) => {
+      // display 与 opacity **不可被子代覆盖**，所以沿祖先链查；visibility **可以**被子代显式覆盖
+      // （祖先 hidden、后代 visible 是真能显示的），所以只看元素自己的计算值——链式查它会假红。
       for (let n = el; n && n.nodeType === 1; n = n.parentElement) {
         const cs = window.getComputedStyle(n);
-        // 正向判定：visible 是唯一的「看得见」取值，collapse/hidden 以及将来新增的取值都算看不见。
-        if (cs.display === 'none' || cs.visibility !== 'visible' || cs.opacity === '0') return false;
+        if (cs.display === 'none' || cs.opacity === '0') return false;
       }
+      if (window.getComputedStyle(el).visibility !== 'visible') return false;
       return el.getClientRects().length > 0 && el.getBoundingClientRect().width > 0;
     };
   });
@@ -579,7 +581,7 @@ try {
   await page.screenshot({ path: cfg.shotNarrow, fullPage: false }).catch(() => {});
 
   // #929 方案(b) 三态量测（导航到 admin/users 后当前组自动展开 ⇒ 默认宽轨）。
-  // S1 默认宽轨 / S2 手动折叠 + hover 浮层 / S3 键盘聚焦浮层。量完把折叠态切回去。
+  // S1 归零后宽轨 / S2 手动折叠 + hover 浮层 / S3 键盘聚焦浮层。量完把折叠态切回去。
   r.narrowS1 = await page.evaluate(() => {
     const aside = document.querySelector('aside.admin-side') || document.querySelector('aside');
     const items = [].slice.call(document.querySelectorAll('aside.admin-side ul li a.nav-item'));
@@ -618,8 +620,10 @@ try {
           const label = a.querySelector('.nav-label');
           return {
             text: (a.textContent || '').trim().slice(0, 24),
-            hasLabel: !!label,
+            hasLabel: !!label && (label.textContent || '').trim().length > 0,
             visible: window.__ev(a),
+            // 五轮必修①：只判 <a> 会放走「链接盒子在、标签被藏起来」——文字根本读不到也算过。
+            labelVisible: !!label && window.__ev(label),
             lines: lineCountOf(label),
             height: Math.round(a.getBoundingClientRect().height),
           };
@@ -630,7 +634,7 @@ try {
       itemCount: rows.length,
       currentGroupRows: curRows,
       currentGroupVisible: curRows.filter((x) => x.visible).length,
-      currentGroupBad: curRows.filter((x) => x.visible && (!x.hasLabel || x.lines !== 1 || x.height > 32)),
+      currentGroupBad: curRows.filter((x) => x.visible && (!x.hasLabel || !x.labelVisible || x.lines !== 1 || x.height > 32)),
       visibleCount: rows.filter((x) => x.height > 0).length,
       missingLabel: rows.filter((x) => !x.hasLabel).map((x) => x.text),
       badVisible: rows.filter((x) => x.height > 0 && (x.labelLines !== 1 || x.height > 32)),
@@ -740,6 +744,9 @@ try {
       hitCount: hits.length,
       visibleHits: vis.length,
       hitWidth: vis.length ? Math.round(vis[0].getBoundingClientRect().width) : -1,
+      // 五轮必修①：判的是「读得清」，所以标签自身也得过 __ev。
+      hitLabelVisible: (() => { const l = vis.length ? vis[0].querySelector('.nav-label') : null; return !!l && window.__ev(l); })(),
+      noMatchVisible: (() => { const q = document.querySelector('[data-test="nav-no-match"]'); return !!q && window.__ev(q); })(),
     };
   };
   const setFilterS4 = (v) => {
@@ -755,6 +762,11 @@ try {
   await page.evaluate(setFilterS4, '工位');
   await page.waitForTimeout(500);
   r.narrowS4Filter = await page.evaluate(measureS4);
+  // S4b：筛选**无命中**那一格——宽轨必须保住，因为这一格显示的是「没有匹配项」这条消息，
+  // 它得读得清（docs/testing.md 写了这条口径，判据不覆盖等于没写）。
+  await page.evaluate(setFilterS4, 'zzz-一定不存在的筛选词');
+  await page.waitForTimeout(400);
+  r.narrowS4NoMatch = await page.evaluate(measureS4);
   await page.evaluate(setFilterS4, '');
   await page.waitForTimeout(400);
   r.narrowS4Cleared = await page.evaluate(measureS4);
@@ -1092,10 +1104,10 @@ test('UI 活栈管理台：#818 分组侧栏导航（15 链接 / 6 组 / 关于�
       assert.ok(nar.docScrollWidth <= nar.docClientWidth + 1,
         `窄视口(820)页面本身不应横向溢出（滚的应该是表格容器）：scrollWidth=${nar.docScrollWidth} > clientWidth=${nar.docClientWidth} +1`);
 
-      // ---- 断言：#929 方案(b) 三态（S1 默认宽轨 / S2 手动折叠 + hover 浮层 / S3 键盘聚焦浮层）----
+      // ---- 断言：#929 方案(b) 三态（S1 归零后宽轨 / S2 手动折叠 + hover 浮层 / S3 键盘聚焦浮层）----
       const s1 = rep.narrowS1 || {};
       assert.ok(s1.railWidth >= 202 && s1.railWidth <= 218,
-        `S1 默认窄屏宽轨应 ≈210，实测 ${JSON.stringify(s1.railWidth)}`);
+        `S1 归零后(未折叠 + 当前组已展开)窄屏宽轨应 ≈210，实测 ${JSON.stringify(s1.railWidth)}`);
       assert.ok((s1.itemCount || 0) >= 14,
         `S1 组内子项须在 DOM 里（≥14，实测 ${JSON.stringify(s1.itemCount)}）`);
       assert.ok(Array.isArray(s1.missingLabel) && s1.missingLabel.length === 0,
@@ -1133,6 +1145,8 @@ test('UI 活栈管理台：#818 分组侧栏导航（15 链接 / 6 组 / 关于�
         `S5 组合态：筛着的时候手动折叠不该让侧栏收成 44（否则筛出的结果当场消失）：实测 ${s5f.railWidth}`);
       assert.ok(s5f.visibleHits >= 1 && s5f.hitWidth >= 100,
         `S5 组合态：命中链接仍须真看得见且是完整一行：visibleHits=${s5f.visibleHits} hitWidth=${s5f.hitWidth}`);
+      assert.equal(s5f.hitLabelVisible, true,
+        `S5 组合态：命中链接的 .nav-label 自身必须可见：实测 ${s5f.hitLabelVisible}`);
       const s5x = rep.narrowS5CollapseCleared || {};
       assert.ok(s5x.railWidth >= 32 && s5x.railWidth <= 60,
         `S5 组合态：清空筛选后应复原用户的折叠选择（回到 44px 图标轨）：实测 ${s5x.railWidth}`);
@@ -1143,6 +1157,13 @@ test('UI 活栈管理台：#818 分组侧栏导航（15 链接 / 6 组 / 关于�
       assert.equal(s5x.railPressed, 'true',
         `S5 后证：清空筛选后 aria-pressed 仍为 true ⇒ 折叠偏好确实没被写掉（宽度 44 在窄视口下有两个来源，单独不足为证）：实测 ${s5x.railPressed}`);
 
+      assert.equal(s4f.hitLabelVisible, true,
+        `S4 关键格：筛中那条链接的 .nav-label 自身必须可见：实测 ${s4f.hitLabelVisible}`);
+      const s4n = rep.narrowS4NoMatch || {};
+      assert.equal(s4n.hitCount, 0, `S4b 前置：这个筛选词必须真的无命中：实测 hitCount=${s4n.hitCount}`);
+      assert.ok(s4n.railWidth >= 202 && s4n.railWidth <= 218,
+        `S4b 无命中那一格也须保持可读宽轨（要显示的是「没有匹配项」这条消息）：实测 ${s4n.railWidth}`);
+      assert.equal(s4n.noMatchVisible, true, `S4b 「没有匹配项」这条消息必须真看得见：实测 ${s4n.noMatchVisible}`);
       const s4x = rep.narrowS4Cleared || {};
       assert.equal(s4x.expandedHeads, 0, `S4 收尾：清空后不该有展开组：实测 ${s4x.expandedHeads}`);
       assert.ok(s4x.railWidth >= 32 && s4x.railWidth <= 60,
@@ -1153,6 +1174,9 @@ test('UI 活栈管理台：#818 分组侧栏导航（15 链接 / 6 组 / 关于�
         `S1 侧栏应确有可见子项（否则几何判据空转）：实测 visibleCount=${s1.visibleCount}`);
       assert.ok(s1.currentGroupVisible >= 2,
         `S1 **当前组**（aria-current 所属 ul）必须有 ≥2 条可见子项，否则「宽轨可读」这条没被量到：实测 ${s1.currentGroupVisible}，整组=${JSON.stringify((s1.currentGroupRows || []).slice(0, 3))}`);
+      const hiddenLabels = (s1.currentGroupRows || []).filter((x) => x.visible && !x.labelVisible);
+      assert.equal(hiddenLabels.length, 0,
+        `S1 可见链接的 .nav-label 自身必须可见（只判 <a> 会放走「盒子在、字被藏了」）：被藏的 ${JSON.stringify(hiddenLabels.map((x) => x.text))}`);
       assert.ok(Array.isArray(s1.currentGroupBad) && s1.currentGroupBad.length === 0,
         `S1 当前组可见子项必须标签存在、行盒数 = 1（Range 取的文本行盒）且 <a> 高 ≤32：不合格=${JSON.stringify((s1.currentGroupBad || []).slice(0, 3))}`);
       assert.ok(Array.isArray(s1.badVisible) && s1.badVisible.length === 0,
@@ -1166,7 +1190,7 @@ test('UI 活栈管理台：#818 分组侧栏导航（15 链接 / 6 组 / 关于�
       assert.ok((s2.subItemCount || 0) >= 14,
         `S2 折叠态子项仍须在 DOM（≥14，实测 ${JSON.stringify(s2.subItemCount)}，隐藏靠 CSS 非 v-if）`);
       assert.ok(Array.isArray(s2.visibleSubItems) && s2.visibleSubItems.length === 0,
-        `S2 折叠态所有组内子项行须按 CSS 隐藏（offsetParent null 或 rect 宽 0）：实测仍可见=${JSON.stringify((s2.visibleSubItems || []).slice(0, 4))}`);
+        `S2 折叠态所有组内子项行须按 CSS 隐藏（__ev 判不可见：display:none / visibility / opacity / 无盒子）：实测仍可见=${JSON.stringify((s2.visibleSubItems || []).slice(0, 4))}`);
       assert.ok(s2.groupTitleCount === 6,
         `S2 六个组标题须可见可点，实测 ${JSON.stringify(s2.groupTitleCount)}`);
       // #818 那条「窄轨不得把页面撑出横向滚动」在方案(b) 下挂在**折叠态**上
