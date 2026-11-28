@@ -855,7 +855,7 @@ test('UI 活栈管理台：#818 分组侧栏导航（15 链接 / 6 组 / 关于�
       }
       assert.fail(`E2E_UI=1 点名要跑，但环境不齐：${probe.reasons.ui}。`
         + '点名却静默 skip 会让 rc=0 与真跑同色（假通过）⇒ 判失败。'
-        + 'E2E_UI_SOFT=1 只兑环境级原因（#938 二轮办 A）：坐标连不上可降级；口令不对/限流/503/docker 与容器缺项仍判红。');
+        + 'E2E_UI_SOFT=1 只兑环境级原因（#938 三轮：连通性族含浏览器名 + 本机工具缺失族）：坐标连不上、docker/容器/playwright 缺项都可降级；口令不对/限流/503/已连接后无响应仍判红。');
     }
     t.diagnostic(`入口：${BASE}（自签证书已跳过校验）`);
     t.diagnostic(`执行环境：容器 ${PW_CONTAINER} 内 ${PW_MODULE}（本仓库不装 playwright）`);
