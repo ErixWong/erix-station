@@ -52,7 +52,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { credsFileCandidates } from './lib/dev-creds.mjs';
-import { hostResolverRules, shouldSoftSkip, uiSoft } from './lib/e2e-ui-soft.mjs';
+import { hostResolverRules, shouldSoftSkip, uiSoft, assertNamedLegsRan } from './lib/e2e-ui-soft.mjs';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 
@@ -707,4 +707,24 @@ test('哨兵：点名要跑时口令文件必须存在（禁止静默全 skip）
         + '全腿静默 skip 会让 rc=0 与真跑同色（假通过）⇒ 判失败。'
         + '修法：放好凭据文件，或用 ADMIN_PASSWORD_FILE 指过去。');
     }
+  });
+
+// ---------------------------------------------------------------------------
+// #937：点名 HTTP 腿（E2E_HTTP=1）却整腿静默 skip 的结果级判据——一条**总是跑**的用例。
+// 哨兵只核口令文件在不在，核不出「文件在但内容错」⇒ 登录 401 ⇒ 依赖登录的 HTTP 腿（A2/A3/C1）静默 skip ⇒ rc=0 与真跑同色。
+// A1（/api/health）不依赖口令，登不上也会跑（ran）⇒ 走部分 skip 口径（不能用 skip 冒充通过）。腿名点名到具体端点。
+// ---------------------------------------------------------------------------
+const NAMED_HTTP_LEGS = [
+  ['A1 health 公开形状', 'apiA1'],
+  ['A2 admin/version', 'apiAdmin'],
+  ['A3 fdes[] 快照标注', 'apiAdmin'],
+  ['C1 容器 build-info 对齐', 'container'],
+];
+test('哨兵 HTTP（总是跑）：点名 E2E_HTTP 却整腿静默 skip ⇒ 判红（先分类再降级；401/429/503 不降级）',
+  { timeout: 10_000 }, (t) => {
+    const legs = NAMED_HTTP_LEGS.map(([name, key]) => ({ name, skipped: !!probe.reasons[key], reason: probe.reasons[key] || '' }));
+    const res = assertNamedLegsRan({ requested: process.env.E2E_HTTP === '1', phase: 'http', legs, soft: UI_SOFT });
+    for (const d of res.downgraded) t.diagnostic(`已软降级（E2E_UI_SOFT=1 且环境级）：${d.name} ← ${d.reason}`);
+    if (!res.ok) assert.fail(res.message);
+    if (process.env.E2E_HTTP !== '1') t.diagnostic('未点名 E2E_HTTP ⇒ 允许 HTTP 腿 skip');
   });

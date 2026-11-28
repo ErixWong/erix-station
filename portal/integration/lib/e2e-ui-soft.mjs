@@ -35,6 +35,76 @@ export function uiSoft(env = process.env) {
   return env.E2E_UI_SOFT === '1';
 }
 
+// #937：合法软降级**只认环境级**网络故障——连不上/找不到主机/无路由/连接被挂断。
+// 这是「环境没起或坐标指错」的形状，不是产品坏了；与之相对，401（凭据不对）/ 429（限流）/
+// 503（服务端失败，如 email_send_failed）都是服务端**已经应答**的信号，点名要跑就必须判红。
+// 用子串匹配（reason 是人读的中文串，里面夹着 `HTTP 401 invalid_credentials` 这类信号）。
+const ENV_NETWORK_MARKERS = [
+  'ECONNREFUSED',
+  'ENOTFOUND',
+  'EADDRNOTAVAIL',
+  'EHOSTUNREACH',
+  'socket hang up',
+];
+
+/** reason 里是否出现环境级网络故障标记（先分类，别在分类前 `if (soft)` 直接放行——#933 抓过的错）。 */
+function isEnvironmentLevelReason(reason) {
+  const s = String(reason || '');
+  return ENV_NETWORK_MARKERS.some((m) => s.includes(m));
+}
+
+/**
+ * #937：**结果级**判据——「点名了某条腿，那条腿到底跑没跑」。钉死「只点名 HTTP 腿（`E2E_HTTP=1`）
+ * 却整腿静默 skip ⇒ rc=0 与真跑同色」的假通过（哨兵只核口令文件在不在，核不出「文件在但内容错」
+ * ⇒ 登录 401 ⇒ 全部 HTTP 用例按 `probe.reasons[leg]` 静默 skip ⇒ 假通过）。
+ *
+ * 这是**加在** {@link shouldSoftSkip} 之上的结果级检查，不改 `shouldSoftSkip` 的 `phase:'probe'|'run'`
+ * 语义；调用方在自己的「总是跑」用例里（不受 `E2E_UI`/`E2E_HTTP` 早退影响）汇总该支各 HTTP 腿的
+ * `{name, skipped, reason}` 传进来，按返回结果决定 `assert.fail` / `t.diagnostic`。
+ *
+ * 语义（与 #933/#936 已立的裁决同形：**先分类再决定降级**）：
+ *  1. `!requested` ⇒ 什么都不做：未点名允许 skip（本地没有活栈也得能跑 `npm test`）。
+ *  2. `requested` 且**所有** leg 都没跑（全 skip、也没被合法降级）⇒ 判红；消息逐条列 `name`+`reason`，
+ *     能看见 `HTTP 401 invalid_credentials` / `429 rate_limited` / `503 email_send_failed` 这类服务端信号。
+ *  3. `requested` 且部分 skip：每条被 skip 的 leg **先**判原因是否环境级，**再**叠加 `E2E_UI_SOFT` 开关——
+ *     只有「`E2E_UI_SOFT=1`（`soft`）且原因是环境级」才放行并记进 `downgraded`（调用方 `t.diagnostic` 点名放行了哪条）；
+ *     凭据不对（401）/ 限流（429）/ 503 一律判红，不降级。
+ *  4. `soft` 的「开关 × 阶段」口径仍走 {@link shouldSoftSkip}（这里恒为 probe 阶段），内容级分类是本函数新加的。
+ *
+ * 纯函数、不 import `node:test`：返回 `{ ok, ran, downgraded, failures, message }` 交调用方落断言。
+ * `requested` / `soft` 由调用方从 env 算好后显式传（单测也据此注入，不依赖真实环境）。
+ */
+export function assertNamedLegsRan({ requested = false, phase, legs = [], soft = uiSoft() } = {}) {
+  const label = phase === 'ui' ? 'UI' : 'HTTP';
+  const ranLegs = legs.filter((l) => !l.skipped);
+  // (1) 未点名 ⇒ 什么都不做（未点名允许 skip）。
+  if (!requested) return { ok: true, ran: ranLegs.length, downgraded: [], failures: [], message: '' };
+
+  const downgraded = [];
+  const failures = [];
+  for (const leg of legs.filter((l) => l.skipped)) {
+    // 先分类：这条 skip 的原因是不是环境级（与 soft 无关地先算出来）。
+    const envLevel = isEnvironmentLevelReason(leg.reason);
+    // 再决定降级：soft 开关走 shouldSoftSkip（本检查里这些都是探测阶段产生的 skip，恒传 'probe'）。
+    const softAllows = shouldSoftSkip({ soft, phase: 'probe', message: leg.reason });
+    if (softAllows && envLevel) downgraded.push(leg);
+    else failures.push(leg);
+  }
+
+  const ok = failures.length === 0;
+  let message = '';
+  if (!ok) {
+    const allSilent = ranLegs.length === 0 && downgraded.length === 0;
+    const lines = failures.map((l) => `  - ${l.name}：${l.reason || '(无原因)'}`);
+    message = `${label} 腿被点名（E2E_${label}=1）却没跑，下列腿判红：\n${lines.join('\n')}\n`
+      + (allSilent
+        ? '点名了却整腿静默 skip ⇒ rc=0 与真跑同色 = 假通过（哨兵只核口令文件在不在，核不出「文件在但内容错」⇒ 登录 401 ⇒ 全腿静默 skip）。'
+        : '点名要跑就不能用 skip 冒充通过；401（凭据不对）/ 429（限流）/ 503（服务端失败）都不算环境级，不降级。')
+      + '要么修好环境（凭据 / 服务 / 坐标），要么显式带 E2E_UI_SOFT=1（只放行环境级原因）。';
+  }
+  return { ok, ran: ranLegs.length, downgraded, failures, message };
+}
+
 // 缺省映射：把管理台与用户面两个 host 都映到本机（与各活栈脚本现有默认值一致）。
 // 用逗号分隔——chromium 的 `--host-resolver-rules` 多条规则**必须逗号分隔**，空格分隔会
 // `ERR_NAME_NOT_RESOLVED`（已实测）。坐标只写形态，值即本机回环。

@@ -31,7 +31,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { credsFileCandidates } from './lib/dev-creds.mjs';
-import { hostResolverRules, shouldSoftSkip, uiSoft } from './lib/e2e-ui-soft.mjs';
+import { hostResolverRules, shouldSoftSkip, uiSoft, assertNamedLegsRan } from './lib/e2e-ui-soft.mjs';
 
 // admin host 是自签证书；只在这个测试进程里关掉校验。
 process.env.NODE_TLS_REJECT_UNAUTHORIZED = '0';
@@ -627,4 +627,30 @@ test('哨兵：点名要跑时口令文件必须存在（禁止静默全 skip）
         + '全腿静默 skip 会让 rc=0 与真跑同色（假通过）⇒ 判失败。'
         + '修法：放好凭据文件，或用 ADMIN_PASSWORD_FILE 指过去。');
     }
+  });
+
+// ---------------------------------------------------------------------------
+// #937：点名 HTTP 腿（E2E_HTTP=1）却整腿静默 skip 的结果级判据——一条**总是跑**的用例
+// （不受 E2E_UI/E2E_HTTP 早退影响）。为什么哨兵不够：哨兵只核口令文件在不在，核不出「文件在但内容错」
+// ⇒ 登录 401 ⇒ 下面每条 HTTP 腿按 probe.reasons.http 静默 skip ⇒ rc=0 与真跑同色 = 假通过。
+// 腿名点名到具体端点（别只报「HTTP 腿」）；降级口径与 shouldSoftSkip 同形（先分类再降级）。
+// ---------------------------------------------------------------------------
+const NAMED_HTTP_LEGS = [
+  ['S1 登录口令直通', 'http'],
+  ['S2 dirs', 'http'],
+  ['S3 sessions', 'http'],
+  ['S4 session queued_messages', 'http'],
+  ['S5 events/history', 'http'],
+  ['S6 files/tree', 'http'],
+  ['S7 404 同形', 'http'],
+  ['S8 路径红线', 'http'],
+  ['S9 归档开关', 'http'],
+];
+test('哨兵 HTTP（总是跑）：点名 E2E_HTTP 却整腿静默 skip ⇒ 判红（先分类再降级；401/429/503 不降级）',
+  { timeout: 10_000 }, (t) => {
+    const legs = NAMED_HTTP_LEGS.map(([name, key]) => ({ name, skipped: !!probe.reasons[key], reason: probe.reasons[key] || '' }));
+    const res = assertNamedLegsRan({ requested: process.env.E2E_HTTP === '1', phase: 'http', legs, soft: UI_SOFT });
+    for (const d of res.downgraded) t.diagnostic(`已软降级（E2E_UI_SOFT=1 且环境级）：${d.name} ← ${d.reason}`);
+    if (!res.ok) assert.fail(res.message);
+    if (process.env.E2E_HTTP !== '1') t.diagnostic('未点名 E2E_HTTP ⇒ 允许 HTTP 腿 skip');
   });
