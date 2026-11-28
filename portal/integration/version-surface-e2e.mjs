@@ -52,6 +52,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { credsFileCandidates } from './lib/dev-creds.mjs';
+import { hostResolverRules } from './lib/e2e-ui-soft.mjs';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 
@@ -78,6 +79,14 @@ const PW_MODULE = '/app/node_modules/playwright/index.mjs';
 const UI_BASE = (process.env.E2E_UI_BASE || 'https://admin.fde.erix.vip:9443').replace(/\/$/, '');
 const SHOT_CONTAINER = process.env.E2E_SHOT_CONTAINER || '/tmp/version-surface-e2e.png';
 const SHOT_HOST = process.env.E2E_SHOT_HOST || '/tmp/version-surface-e2e.png';
+
+/**
+ * #932：**行为变化**——本脚本以前没有 host map，UI 腿完全靠 playwright 容器自身的解析。
+ * 现在接上单一来源 lib（./lib/e2e-ui-soft.mjs）：优先级 `E2E_RESOLVE` → 旧名 `E2E_HOST_MAP`
+ * （只作迁移期兼容，用了会被报）→ lib 缺省串。本脚本没有自己的旧缺省串 ⇒ 不传 fallback。
+ * 旧名兼容提示在总是跑的 H0 腿里报（UI 腿没点名会早退，提示不能跟着消失）。
+ */
+const { rules: HOST_RESOLVER_RULES, warning: HOST_MAP_WARNING } = hostResolverRules(process.env);
 
 // ---------------------------------------------------------------------------
 // 小工具
@@ -434,11 +443,27 @@ const r = { fatal: null, login: {}, page: {}, consoleErrors: [], consoleErrorsBe
 const grab = [];
 let browser = null;
 try {
-  browser = await chromium.launch({ channel: 'chromium', args: ['--no-sandbox'] });
+  const launchArgs = ['--no-sandbox'];
+  // #932：域名映射走 lib 给的串（多条必须逗号分隔，空格分隔会 ERR_NAME_NOT_RESOLVED）。
+  if (cfg.hostResolverRules) launchArgs.push('--host-resolver-rules=' + cfg.hostResolverRules);
+  browser = await chromium.launch({ channel: 'chromium', args: launchArgs });
   // locale 钉死 en：三区块标题与快照标签的**英文字面量**是断言对象，而前端按 navigator.language
   // 选语言（i18n/index.ts detectLocale），不钉就会随容器浏览器语言变成中文 ⇒ 假红。
   const ctx = await browser.newContext({ viewport: { width: 1440, height: 1100 }, locale: 'en-US', ignoreHTTPSErrors: true });
   const page = await ctx.newPage();
+  // #932：把语言**钉死成 en**——上面的 newContext locale 只改 navigator.language，而它在优先级里排最后：
+  // #828 起登录会用账号上的 users.locale 灌本地载体（活栈的 admin 账号存的是 zh-CN）⇒ 界面会变中文，
+  // 英文字面量断言必红（这条腿此前一直静默 skip，所以这层假设失效没人看见）。钉法照判据来：
+  // hasUserChosenLocale() 认 cookie locale_chosen=1 或 localStorage 的 locale.userChosen === '1'；
+  // detectLocale 的优先级是 cookie locale 值 → localStorage locale 值 → 浏览器语言。两套载体都写。
+  await page.addInitScript(() => {
+    try {
+      window.localStorage.setItem('locale', 'en');
+      window.localStorage.setItem('locale.userChosen', '1');
+      document.cookie = 'locale=en';
+      document.cookie = 'locale_chosen=1';
+    } catch (err) { /* 隐私模式写不进：让下面的断言自己报出原因 */ }
+  });
   page.on('console', (m) => { if (m.type() === 'error') grab.push(m.text()); });
   page.on('pageerror', (e) => grab.push('pageerror: ' + e.message));
 
@@ -522,6 +547,7 @@ test('U1 真浏览器进 `#/admin/about`：三区块 + 三格显示的就是 API
     // 口令 + 期望值走文件进容器（命令行会被 `ps` 抄走）；expect 里是 API 刚报的数，页面必须显示同一批。
     fs.writeFileSync(cfgHost, JSON.stringify({
       base: UI_BASE, login: ADMIN_LOGIN, password, shotPath: SHOT_CONTAINER,
+      hostResolverRules: HOST_RESOLVER_RULES,
       expect: {
         station: api.server.station,
         revision: api.server.revision,

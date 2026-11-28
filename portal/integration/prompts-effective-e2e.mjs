@@ -32,6 +32,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { credsFileCandidates } from './lib/dev-creds.mjs';
+import { hostResolverRules } from './lib/e2e-ui-soft.mjs';
 
 // admin host 是自签证书；只在这个测试进程里关掉校验。
 process.env.NODE_TLS_REJECT_UNAUTHORIZED = '0';
@@ -68,16 +69,13 @@ const SECTION_TITLE = '平台补充约定（由平台管理员撰写）';
  * `127.0.0.1:9443`、按 **SNI + Host** 路由到 portal。映射不命中则直连 URL 里的 host。
  * 用 `E2E_RESOLVE=host=ip,host2=ip2` 可改这张表。
  */
-const HOST_MAP = (() => {
-  const map = {};
-  for (const pair of (process.env.E2E_RESOLVE || 'admin.fde.erix.vip=127.0.0.1').split(',')) {
-    const [h, ip] = pair.split('=').map((s) => s.trim());
-    if (h && ip) map[h] = ip;
-  }
-  return map;
-})();
-/** 与 `HOST_MAP` 同源：给浏览器也加 `MAP <host> <ip>`（playwright 容器跑 host 网络）。 */
-const HOST_RESOLVER_RULES = Object.entries(HOST_MAP).map(([h, ip]) => `MAP ${h} ${ip}`).join(',');
+// #932：解析与拼接已收进 lib（./lib/e2e-ui-soft.mjs）：旧名 `E2E_HOST_MAP` 的兼容、「本次生效 / 已忽略」
+// 的 warning、`MAP a ip,MAP b ip` 的逗号连接都只有一份。本脚本原缺省串（只映 admin）逐字作 `fallback`；
+// 各脚本缺省串不全同，**不要**为少加参数而统一。优先级仍是 `E2E_RESOLVE` → 旧名 → `fallback`。
+const { rules: HOST_RESOLVER_RULES, entries: HOST_ENTRIES, warning: HOST_MAP_WARNING } =
+  hostResolverRules(process.env, { fallback: 'admin.fde.erix.vip=127.0.0.1' });
+/** 与 `HOST_RESOLVER_RULES` 同源（playwright 容器跑 host 网络）：宿主腿的 TCP 目的换成 IP，SNI/Host 不变。 */
+const HOST_MAP = Object.fromEntries(HOST_ENTRIES.map((h) => [h.host, h.ip]));
 
 // ---------------------------------------------------------------------------
 // 小工具（与 seat-content-e2e.mjs 同一份实现口径，照搬不改）
