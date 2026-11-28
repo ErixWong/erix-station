@@ -88,9 +88,13 @@ PATH=~/.local/node24/bin:$PATH npm test     # 若测试用到 await using（Node
 > 行盒按 top 归并后只有一档；直接对 `nav-label` 调 `getClientRects()` 拿到的是元素盒，flex item
 > 被块化后两行也报一行）；**全部收起且未筛选 ⇒ 44px 图标轨**，此时子项 `li` 用 CSS `display:none`
 > 隐藏（不是 `v-if`，DOM 里条目数不变），悬停或 `:focus-visible` 浮出**单行**标签且浮层不许把轨撑宽。**「看得见」的定义是判据的一部分**：自身与
-> 整条祖先链上都不被 `display:none` / 非 `visible` 的 `visibility` / `opacity:0` 藏掉（只看 `getClientRects()`
-> 会放走「有盒子但看不见」——变异实测：只给 `:focus-visible` 浮层加 `visibility:hidden`，上一版判据 3/0/0 全绿，
-> 现版红在「S3 键盘 :focus-visible 浮层的标签必须真看得见」。浮层本身没有 `transition`/`opacity`，所以这条不会因过渡采样假红。
+> 整条祖先链都不被 `display:none` / `opacity:0` 藏掉，且**元素自身**的 `visibility` 计算值是 `visible`。
+> 这两半不能合成一条链式检查：`display` 与 `opacity` 不可被子代覆盖（要查链），而 `visibility` **可以**被
+> 子代显式覆盖（祖先 `hidden`、后代 `visible` 真能显示），链式查它会造出假红。只看 `getClientRects()` 会
+> 放走「有盒子但看不见」——两次隔离变异实测：① 只给 `:focus-visible` 浮层加 `visibility:hidden`，旧版
+> 判据 3/0/0 全绿，现版红在「S3 键盘 :focus-visible 浮层的标签必须真看得见」；② 只藏宽轨里**子项链接**
+> 的标签（组标题与底部「关于」不受影响），旧版判据仍 3/0/0 全绿，现版红在「命中链接的 .nav-label 自身
+> 必须可见」。浮层本身没有 `transition`/`opacity`，所以这条不会因过渡采样假红。
 > 两条口径决定「展开」与「宽度」必须同口径：`isExpanded()` 在筛选态强制返回 true，所以 `is-wide`
 > 也必须算上筛选态；**组合态是筛选优先于手动折叠**——筛着时点折叠按钮侧栏仍保持可读宽轨（否则
 > 筛出的结果当场消失），`rail` 这个偏好不清掉，清空筛选即复原；筛选**无命中**时同样走宽轨，因为
