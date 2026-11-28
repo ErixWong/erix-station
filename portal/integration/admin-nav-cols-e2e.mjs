@@ -244,6 +244,9 @@ const r = {
 };
 
 function selByTest(v) { return '[data-test="' + v + '"]'; }
+
+  // #929 三轮必修② 的判据助手挂在**页面**上（见下面 addInitScript），不是 Node 作用域：
+  // page.evaluate 只序列化函数源码，自由变量不会带进闭包，放在这里是拿不到的。
 function clickLink(tt) {
   const a = document.querySelector('nav a' + selByTest(tt));
   if (!a) return false;
@@ -263,6 +266,17 @@ try {
     ignoreHTTPSErrors: true,
   });
   const page = await ctx.newPage();
+  // 「有效可见」：自身与整条祖先链都不被 display:none / visibility:hidden / opacity:0 藏掉。
+  // 只看 getClientRects() 会放走「有盒子但根本看不见」的实现——后两者都照样产行盒。
+  await page.addInitScript(() => {
+    window.__ev = (el) => {
+      for (let n = el; n && n.nodeType === 1; n = n.parentElement) {
+        const cs = window.getComputedStyle(n);
+        if (cs.display === 'none' || cs.visibility === 'hidden' || cs.opacity === '0') return false;
+      }
+      return el.getClientRects().length > 0 && el.getBoundingClientRect().width > 0;
+    };
+  });
   page.on('pageerror', (e) => r.pageErrors.push(String((e && e.message) || e).split('\n')[0].slice(0, 300)));
   page.on('console', (m) => { if (m.type() === 'error') r.consoleErrors.push(m.text().slice(0, 300)); });
 
@@ -566,7 +580,7 @@ try {
       const rect = a.getBoundingClientRect();
       return {
         text: (a.textContent || '').trim().slice(0, 24),
-      hasLabel: !!label && !!label && (label.textContent || '').trim().length > 0,
+      hasLabel: !!label && (label.textContent || '').trim().length > 0,
         labelLines: lineCountOf(label),
         height: Math.round(rect.height),
       };
@@ -583,7 +597,7 @@ try {
           return {
             text: (a.textContent || '').trim().slice(0, 24),
             hasLabel: !!label,
-            visible: a.getClientRects().length > 0,
+            visible: window.__ev(a),
             lines: lineCountOf(label),
             height: Math.round(a.getBoundingClientRect().height),
           };
@@ -637,8 +651,8 @@ try {
       railWidth: aside ? Math.round(aside.getBoundingClientRect().width) : -1,
       present: !!label,
       // 旧的「|| position 是 absolute」会空判可见：display:none 时计算样式仍是 absolute（评审现验）。
-      visible: !!label && cs.display !== 'none' && label.getClientRects().length > 0
-        && label.getBoundingClientRect().width > 0,
+      visible: !!label && window.__ev(label),
+      labelWhiteSpace: cs.whiteSpace,
       labelRects: label ? label.getClientRects().length : -1,
       whiteSpace: cs ? cs.whiteSpace : '',
       position: cs ? cs.position : '',
@@ -691,7 +705,7 @@ try {
     const aside = document.querySelector('aside.admin-side') || document.querySelector('aside');
     const heads = [].slice.call(document.querySelectorAll('aside.admin-side [data-test^="nav-group-"]'));
     const hits = [].slice.call(document.querySelectorAll('aside.admin-side nav a[data-test="nav-link-admin-seat-content"]'));
-    const isVisibleS4 = (el) => { const cs = window.getComputedStyle(el); return el.getClientRects().length > 0 && el.getBoundingClientRect().width > 0 && cs.visibility === 'visible' && cs.opacity !== '0'; };
+    const isVisibleS4 = (el) => window.__ev(el);
     const vis = hits.filter(isVisibleS4);
     const cur = document.querySelector('aside.admin-side [data-test="nav-group-usersSeats"]');
     const box = document.querySelector('[data-test="nav-filter"]');
@@ -699,7 +713,9 @@ try {
       railWidth: aside ? Math.round(aside.getBoundingClientRect().width) : -1,
       expandedHeads: heads.filter((x) => x.getAttribute('aria-expanded') === 'true').length,
       currentGroupExpanded: cur ? cur.getAttribute('aria-expanded') : 'missing',
-      filterVisible: !!box && box.getClientRects().length > 0,
+      filterVisible: !!box && window.__ev(box),
+      railPressed: (document.querySelector('[data-test="nav-rail-toggle"]') || {}).getAttribute
+        ? document.querySelector('[data-test="nav-rail-toggle"]').getAttribute('aria-pressed') : 'missing',
       hitCount: hits.length,
       visibleHits: vis.length,
       hitWidth: vis.length ? Math.round(vis[0].getBoundingClientRect().width) : -1,
@@ -1078,11 +1094,19 @@ test('UI 活栈管理台：#818 分组侧栏导航（15 链接 / 6 组 / 关于�
       const s5x = rep.narrowS5CollapseCleared || {};
       assert.ok(s5x.railWidth >= 32 && s5x.railWidth <= 60,
         `S5 组合态：清空筛选后应复原用户的折叠选择（回到 44px 图标轨）：实测 ${s5x.railWidth}`);
+      // 宽度单独不足为证：820 窄视口下「rail=false 且全收起」也是 44px（媒体查询那条分支）。
+      // 所以复原必须看按钮：aria-pressed 说真话才证明 rail 这个偏好没被清空实现写掉。
+      assert.equal(s5f.railPressed, 'true',
+        `S5 组合态：筛选期间按钮仍说「折叠偏好」（已知不一致，docs/testing.md 记的是它和 aria-label/图标）：实测 ${s5f.railPressed}`);
+      assert.equal(s5x.railPressed, 'true',
+        `S5 后证：清空筛选后 aria-pressed 仍为 true ⇒ 折叠偏好确实没被写掉（宽度 44 在窄视口下有两个来源，单独不足为证）：实测 ${s5x.railPressed}`);
 
       const s4x = rep.narrowS4Cleared || {};
       assert.equal(s4x.expandedHeads, 0, `S4 收尾：清空后不该有展开组：实测 ${s4x.expandedHeads}`);
       assert.ok(s4x.railWidth >= 32 && s4x.railWidth <= 60,
         `S4 收尾：清空筛选后回到 44px 图标轨（宽度必须跟着展开态走）：实测 ${s4x.railWidth}`);
+      assert.equal(s4x.railPressed, 'false',
+        `S4 收尾：这条序列里用户没折叠过 ⇒ 按钮应为 false：实测 ${s4x.railPressed}`);
       assert.ok(s1.visibleCount >= 2,
         `S1 侧栏应确有可见子项（否则几何判据空转）：实测 visibleCount=${s1.visibleCount}`);
       assert.ok(s1.currentGroupVisible >= 2,
