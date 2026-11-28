@@ -97,7 +97,13 @@ export function hostResolverRules(env = process.env, { fallback } = {}) {
     raw = (fallback !== undefined && fallback !== '') ? fallback : DEFAULT_RESOLVE;
   }
 
-  const entries = parseResolveEntries(raw);
+  // #932 切片 2 必修 C：按 host 去重、**后者胜出**。调用方普遍用 `Object.fromEntries(entries)` 派生
+  // 宿主 host→ip map，那种 map 天然只留最后一条；若不去重，浏览器侧（rules 把重复 host 的多条全拼进去）
+  // 与宿主侧（map 只留末条）会对同一 host 拿到两套坐标。去重后 `rules` 与 `entries` 由同一份结果生成，两侧同源。
+  // （Map.set 复用已有键会更新值并保留其原有插入位置 ⇒ 末值胜出、顺序取该 host 首次出现处。）
+  const byHost = new Map();
+  for (const e of parseResolveEntries(raw)) byHost.set(e.host, e);
+  const entries = [...byHost.values()];
   const rules = entries.map((h) => `MAP ${h.host} ${h.ip}`).join(',');
   return { rules, entries, warning };
 }

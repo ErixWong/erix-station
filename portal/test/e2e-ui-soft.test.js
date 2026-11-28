@@ -148,3 +148,18 @@ test('hostResolverRules: E2E_RESOLVE 存在 ⇒ fallback 不参与', () => {
   assert.equal(legacy.rules, 'MAP legacy.example 7.7.7.7');
   assert.ok(legacy.warning.includes('E2E_HOST_MAP'), '旧名本次生效仍须报提示');
 });
+
+// ---- #932 切片 2 必修 C：重复 host 去重、后者胜出（浏览器与宿主同一份账）----
+
+// ⑩ 同一 host 多条 ⇒ entries 只留一条（末值胜出）、rules 只含一个 MAP；
+// 钉住「调用方用 Object.fromEntries(entries) 派生宿主 map 只留末条」与浏览器 rules 同源。
+test('hostResolverRules: 重复 host 去重、后者胜出（entries 一条 + rules 只一个 MAP）', () => {
+  const r = hostResolverRules({ E2E_RESOLVE: 'a=1.1.1.1,a=2.2.2.2' });
+  assert.equal(r.entries.length, 1, `重复 host 应去重为一条，实得 ${JSON.stringify(r.entries)}`);
+  assert.deepEqual(r.entries, [{ host: 'a', ip: '2.2.2.2' }], '应保留后者的 ip');
+  assert.equal(r.rules, 'MAP a 2.2.2.2', `rules 只应含一个 MAP a 2.2.2.2，实得 ${JSON.stringify(r.rules)}`);
+  // 宿主 map 与浏览器 rules 必须同源：Object.fromEntries(entries) 与 rules 指的是同一个 ip。
+  const hostMap = Object.fromEntries(r.entries.map((e) => [e.host, e.ip]));
+  assert.equal(hostMap.a, '2.2.2.2');
+  assert.ok(r.rules.includes(`MAP a ${hostMap.a}`), '浏览器 rules 与宿主 map 必须同 ip');
+});
