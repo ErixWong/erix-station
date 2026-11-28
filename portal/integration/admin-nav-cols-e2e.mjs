@@ -531,6 +531,27 @@ try {
 
   // 窄视口（#817/#818 的横向溢出与滚动面在窄屏才暴露）。
   await page.setViewportSize({ width: cfg.narrowWidth, height: 900 });
+  // 归零（放在**开头**，不放结尾）：rail 与 expanded 都是持久化偏好，上一轮跑到一半 abort 就
+  // 轮不到收尾清理，于是「红」会自我延续——那种红是状态泄漏，不是产品缺陷。
+  r.narrowNormalize = await page.evaluate(async () => {
+    const sleep = (ms) => new Promise((res) => setTimeout(res, ms));
+    const toggle = () => document.querySelector('[data-test="nav-rail-toggle"]');
+    const steps = [];
+    for (let i = 0; i < 3; i += 1) {
+      const b = toggle();
+      if (!b || b.getAttribute('aria-pressed') === 'false') break;
+      b.click(); steps.push('uncollapse'); await sleep(250);
+    }
+    const cur = document.querySelector('aside.admin-side nav a[aria-current="page"]');
+    const ul = cur ? cur.closest('ul') : null;
+    const head = ul ? ul.parentElement.querySelector('[data-test^="nav-group-"]') : null;
+    if (head && head.getAttribute('aria-expanded') === 'false') { head.click(); steps.push('expand-current'); await sleep(250); }
+    const box = document.querySelector('[data-test="nav-filter"]');
+    if (box && box.value) { box.value = ''; box.dispatchEvent(new Event('input', { bubbles: true })); steps.push('clear-filter'); await sleep(250); }
+    return { steps, pressed: toggle() ? toggle().getAttribute('aria-pressed') : 'missing',
+      currentGroupExpanded: head ? head.getAttribute('aria-expanded') : 'missing' };
+  });
+  await page.waitForTimeout(300);
   await page.goto(cfg.base + '/#/admin/users', { waitUntil: 'domcontentloaded', timeout: 30000 });
   await page.waitForSelector('table[data-test="user-table"] thead th', { timeout: 20000 }).catch(() => {});
   await page.waitForTimeout(300);
@@ -754,6 +775,14 @@ try {
   });
   await page.waitForTimeout(400);
   r.narrowS5CollapseCleared = await page.evaluate(measureS4);
+  // 收尾必须把状态擦干净：rail 是持久化的偏好，S5 结束时它仍是「折叠」会让**下一次**跑的
+  // S1 前置（窄屏默认宽轨）当场不成立——那种红是状态泄漏，不是产品缺陷。
+  await page.evaluate(() => {
+    const b = document.querySelector('[data-test="nav-rail-toggle"]');
+    if (b) b.click();
+  });
+  await page.waitForTimeout(300);
+  r.narrowS5Cleanup = await page.evaluate(measureS4);
 } catch (err) {
   r.fatal = String((err && err.stack) || (err && err.message) || err).split('\n').slice(0, 3).join(' / ');
 } finally {
@@ -868,6 +897,10 @@ test('UI 活栈管理台：#818 分组侧栏导航（15 链接 / 6 组 / 关于�
         return;
       }
       const rep = JSON.parse(m[1]);
+      // 失败时看不见容器侧快照会瞎折腾（本轮就被这个坑耽误了两次：红是状态泄漏还是产品缺陷，
+      // 从 TAP 里根本读不出来）。只 dump narrow* 键，不含口令。
+      t.diagnostic(`窄视口段快照：${JSON.stringify(Object.fromEntries(
+        Object.entries(rep).filter(([k]) => k.startsWith('narrow'))))}`);
       t.diagnostic(`致命：${rep.fatal ?? '(无)'}`);
       t.diagnostic(`导航读数：${JSON.stringify(rep.nav)}`);
       t.diagnostic(`导航 active：${JSON.stringify(rep.navActive)}`);
