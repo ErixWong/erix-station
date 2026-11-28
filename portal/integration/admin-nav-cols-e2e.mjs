@@ -272,7 +272,8 @@ try {
     window.__ev = (el) => {
       for (let n = el; n && n.nodeType === 1; n = n.parentElement) {
         const cs = window.getComputedStyle(n);
-        if (cs.display === 'none' || cs.visibility === 'hidden' || cs.opacity === '0') return false;
+        // 正向判定：visible 是唯一的「看得见」取值，collapse/hidden 以及将来新增的取值都算看不见。
+        if (cs.display === 'none' || cs.visibility !== 'visible' || cs.opacity === '0') return false;
       }
       return el.getClientRects().length > 0 && el.getBoundingClientRect().width > 0;
     };
@@ -642,11 +643,8 @@ try {
   await page.waitForTimeout(300);
   r.narrowS2 = await page.evaluate(() => {
     const aside = document.querySelector('aside.admin-side') || document.querySelector('aside');
-    const isVisible = (el) => {
-      const rc = el.getBoundingClientRect();
-      const cs = window.getComputedStyle(el);
-      return el.offsetParent !== null && rc.width > 0 && cs.visibility === 'visible' && cs.opacity !== '0';
-    };
+    // #929 四轮：统一用页面上的 __ev（祖先链 + 正向判定），别再留一份只查 offsetParent 的局部实现。
+    const isVisible = (el) => window.__ev(el);
     const subItems = [].slice.call(document.querySelectorAll('aside.admin-side ul li a.nav-item'));
     const groupTitles = [].slice.call(document.querySelectorAll('aside.admin-side [data-test^="nav-group-"]')).filter((el) => el.tagName === 'BUTTON');
     return {
@@ -704,6 +702,8 @@ try {
     return {
       focusedIsGroup: isGroup,
       present: !!label,
+      // #929 四轮必修①：:focus-visible 浮层也一样要「真看得见」，只看行盒/nowrap 会放走隐藏标签。
+      visible: !!label && window.__ev(label),
       labelRects: label ? label.getClientRects().length : -1,
       whiteSpace: cs ? cs.whiteSpace : '',
       position: cs ? cs.position : '',
@@ -761,13 +761,19 @@ try {
   // S5（#929 第二轮必修①）：组合态——**先筛选再手动折叠**，筛出的结果不该消失
   //（折叠按钮在折叠态仍可见，这一步用户走得到）。rail 这个偏好不被清掉，所以清空筛选后
   // 应回到用户选的 44px 图标轨。
-  await page.click('[data-test="nav-rail-toggle"]');
-  await page.waitForTimeout(300);
+  // 顺序很重要（四轮必修③）：**先筛选、再点折叠**。先点折叠再筛选量的是「折叠态下筛选」，
+  // 不是「筛着的时候点折叠」这条会让人以为搜索结果丢了的路径。
   await page.evaluate(() => {
     const box = document.querySelector('[data-test="nav-filter"]');
     if (box) { box.value = '工位'; box.dispatchEvent(new Event('input', { bubbles: true })); }
   });
-  await page.waitForTimeout(500);
+  await page.waitForTimeout(400);
+  r.narrowS5BeforeCollapse = await page.evaluate(measureS4);
+  await page.evaluate(() => {
+    const b = document.querySelector('[data-test="nav-rail-toggle"]');
+    if (b) b.click();
+  });
+  await page.waitForTimeout(400);
   r.narrowS5CollapseFilter = await page.evaluate(measureS4);
   await page.evaluate(() => {
     const box = document.querySelector('[data-test="nav-filter"]');
@@ -1071,7 +1077,7 @@ test('UI 活栈管理台：#818 分组侧栏导航（15 链接 / 6 组 / 关于�
       const nar = rep.narrow;
       // #929 方案(b)：窄屏默认态（导航到 admin/users 后当前组自动展开 ⇒ is-wide）⇒ 侧栏临时按宽轨渲染（≈210）。
       // 这正是 #929 修的东西：默认不再收成 44（旧断言 32–59 会误红）。
-      assert.ok(nar.railWidth >= 202 && nar.railWidth <= 218, `窄屏默认(有组展开)应渲染宽轨（≈210，202–218），实测 railWidth=${JSON.stringify(nar.railWidth)}`);
+      assert.ok(nar.railWidth >= 202 && nar.railWidth <= 218, `窄屏归零后(未折叠 + 当前组已展开)应渲染可读宽轨（≈210，202–218），实测 railWidth=${nar.railWidth}`);
       // 侧栏的 overflow-y 在宽视口那段已钉（窄视口它收成图标轨，computed 值会变成 visible，属正常）。
       assert.ok(nar.navScrollHeight >= nar.navClientHeight,
         `侧栏 scrollHeight 不应小于 clientHeight（小于说明量错了元素）：${JSON.stringify({ sh: nar.navScrollHeight, ch: nar.navClientHeight })}`);
@@ -1119,6 +1125,9 @@ test('UI 活栈管理台：#818 分组侧栏导航（15 链接 / 6 组 / 关于�
       assert.equal(s4f.currentGroupExpanded, 'true',
         `S4：筛选态当前组标题的 aria-expanded 应为 true（强制展开），实测 ${s4f.currentGroupExpanded}`);
       // S5 组合态：先筛选再手动折叠，结果仍须可读；清空后回到用户选的折叠态
+      const s5b = rep.narrowS5BeforeCollapse || {};
+      assert.ok(s5b.railWidth >= 202 && s5b.railWidth <= 218,
+        `S5 前置：筛选后、点折叠前应已是宽轨：实测 ${s5b.railWidth}`);
       const s5f = rep.narrowS5CollapseFilter || {};
       assert.ok(s5f.railWidth >= 202 && s5f.railWidth <= 218,
         `S5 组合态：筛着的时候手动折叠不该让侧栏收成 44（否则筛出的结果当场消失）：实测 ${s5f.railWidth}`);
@@ -1178,6 +1187,8 @@ test('UI 活栈管理台：#818 分组侧栏导航（15 链接 / 6 组 / 关于�
         `S2 hover 浮层后轨道宽须仍 ≈44（浮层不得撑宽轨道）：实测 ${JSON.stringify(s2h.railWidth)}`);
 
       const s3 = rep.narrowS3 || {};
+      assert.equal(s3.visible, true,
+        `S3 键盘 :focus-visible 浮层的标签必须真看得见（只看行盒会放走隐藏标签）：实测 ${s3.visible}`);
       assert.ok(s3.focusedIsGroup, `S3 Tab 循环（≤20 次）须聚焦到某个组标题：实测 focusedIsGroup=${JSON.stringify(s3.focusedIsGroup)}`);
       assert.ok(s3.present, `S3 键盘聚焦组标题的 .nav-label 须存在：实测 ${JSON.stringify(s3.present)}`);
       assert.ok(s3.labelRects === 1, `S3 键盘浮层须已渲染单行（getClientRects===1）：实测 ${JSON.stringify(s3.labelRects)}`);
