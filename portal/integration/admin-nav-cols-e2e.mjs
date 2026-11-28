@@ -541,6 +541,101 @@ try {
 
   // 窄视口截图（表格腿证据）。
   await page.screenshot({ path: cfg.shotNarrow, fullPage: false }).catch(() => {});
+
+  // #929 方案(b) 三态量测（导航到 admin/users 后当前组自动展开 ⇒ 默认宽轨）。
+  // S1 默认宽轨 / S2 手动折叠 + hover 浮层 / S3 键盘聚焦浮层。量完把折叠态切回去。
+  r.narrowS1 = await page.evaluate(() => {
+    const aside = document.querySelector('aside.admin-side') || document.querySelector('aside');
+    const items = [].slice.call(document.querySelectorAll('aside.admin-side ul li a.nav-item'));
+    const rows = items.map((a) => {
+      const label = a.querySelector('.nav-label');
+      const rect = a.getBoundingClientRect();
+      return {
+        text: (a.textContent || '').trim().slice(0, 24),
+        hasLabel: !!label,
+        labelRects: label ? label.getClientRects().length : -1,
+        height: Math.round(rect.height),
+      };
+    });
+    return {
+      railWidth: aside ? Math.round(aside.getBoundingClientRect().width) : -1,
+      itemCount: rows.length,
+      badRows: rows.filter((x) => !x.hasLabel || x.labelRects !== 1 || x.height > 32),
+      docScrollWidth: document.documentElement.scrollWidth,
+      innerWidth: window.innerWidth,
+    };
+  });
+
+  await page.click('[data-test="nav-rail-toggle"]');
+  await page.waitForTimeout(300);
+  r.narrowS2 = await page.evaluate(() => {
+    const aside = document.querySelector('aside.admin-side') || document.querySelector('aside');
+    const isVisible = (el) => {
+      const rc = el.getBoundingClientRect();
+      return el.offsetParent !== null && rc.width > 0;
+    };
+    const subItems = [].slice.call(document.querySelectorAll('aside.admin-side ul li a.nav-item'));
+    const groupTitles = [].slice.call(document.querySelectorAll('aside.admin-side [data-test^="nav-group-"]')).filter((el) => el.tagName === 'BUTTON');
+    return {
+      railWidth: aside ? Math.round(aside.getBoundingClientRect().width) : -1,
+      subItemCount: subItems.length,
+      visibleSubItems: subItems.filter(isVisible).map((a) => (a.textContent || '').trim().slice(0, 24)),
+      groupTitleCount: groupTitles.length,
+      hiddenGroupTitles: groupTitles.filter((b) => !isVisible(b)).map((b) => b.getAttribute('data-test')),
+    };
+  });
+  // 浮层判据挂在底部「关于」项上：它不在 li 里、折叠态仍可见可 hover，且它的 nav-label 无 truncate
+  // ⇒ 浮层规则是它 nowrap 的唯一来源（组标题的 truncate 会掩盖变异）。hover 它验证「单行浮层不撑轨」。
+  await page.hover('aside.admin-side [data-test="nav-link-admin-about"]');
+  await page.waitForTimeout(200);
+  r.narrowS2Hover = await page.evaluate(() => {
+    const aside = document.querySelector('aside.admin-side') || document.querySelector('aside');
+    const item = document.querySelector('aside.admin-side [data-test="nav-link-admin-about"]');
+    const label = item ? item.querySelector('.nav-label') : null;
+    const cs = label ? window.getComputedStyle(label) : null;
+    return {
+      railWidth: aside ? Math.round(aside.getBoundingClientRect().width) : -1,
+      present: !!label,
+      visible: !!label && (label.offsetParent !== null || (!!cs && cs.position === 'absolute')),
+      labelRects: label ? label.getClientRects().length : -1,
+      whiteSpace: cs ? cs.whiteSpace : '',
+      position: cs ? cs.position : '',
+    };
+  });
+
+  await page.mouse.move(600, 600);
+  await page.waitForTimeout(100);
+  await page.evaluate(() => {
+    const g = document.querySelector('aside.admin-side [data-test^="nav-group-"]');
+    if (g) g.focus();
+  });
+  let focusedGroup = false;
+  for (let i = 0; i < 20; i += 1) {
+    await page.keyboard.press('Tab');
+    focusedGroup = await page.evaluate(() => {
+      const el = document.activeElement;
+      return !!el && (el.getAttribute('data-test') || '').indexOf('nav-group-') === 0;
+    });
+    if (focusedGroup) break;
+  }
+  r.narrowS3 = await page.evaluate(() => {
+    const aside = document.querySelector('aside.admin-side') || document.querySelector('aside');
+    const el = document.activeElement;
+    const isGroup = !!el && (el.getAttribute('data-test') || '').indexOf('nav-group-') === 0;
+    const label = isGroup ? el.querySelector('.nav-label') : null;
+    const cs = label ? window.getComputedStyle(label) : null;
+    return {
+      focusedIsGroup: isGroup,
+      present: !!label,
+      labelRects: label ? label.getClientRects().length : -1,
+      whiteSpace: cs ? cs.whiteSpace : '',
+      position: cs ? cs.position : '',
+      railWidth: aside ? Math.round(aside.getBoundingClientRect().width) : -1,
+    };
+  });
+
+  await page.click('[data-test="nav-rail-toggle"]');
+  await page.waitForTimeout(200);
 } catch (err) {
   r.fatal = String((err && err.stack) || (err && err.message) || err).split('\n').slice(0, 3).join(' / ');
 } finally {
@@ -823,8 +918,9 @@ test('UI 活栈管理台：#818 分组侧栏导航（15 链接 / 6 组 / 关于�
 
       // ---- 断言：窄视口（#818 图标轨 + #817 表格外层横滚）----
       const nar = rep.narrow;
-      // 下限不只 >0：1px 也算「<60」而通过。
-      assert.ok(nar.railWidth >= 32 && nar.railWidth < 60, `窄视口侧栏应收成图标轨（≈44，32–59），实测 railWidth=${JSON.stringify(nar.railWidth)}`);
+      // #929 方案(b)：窄屏默认态（导航到 admin/users 后当前组自动展开 ⇒ is-wide）⇒ 侧栏临时按宽轨渲染（≈210）。
+      // 这正是 #929 修的东西：默认不再收成 44（旧断言 32–59 会误红）。
+      assert.ok(nar.railWidth >= 202 && nar.railWidth <= 218, `窄屏默认(有组展开)应渲染宽轨（≈210，202–218），实测 railWidth=${JSON.stringify(nar.railWidth)}`);
       // 侧栏的 overflow-y 在宽视口那段已钉（窄视口它收成图标轨，computed 值会变成 visible，属正常）。
       assert.ok(nar.navScrollHeight >= nar.navClientHeight,
         `侧栏 scrollHeight 不应小于 clientHeight（小于说明量错了元素）：${JSON.stringify({ sh: nar.navScrollHeight, ch: nar.navClientHeight })}`);
@@ -838,6 +934,47 @@ test('UI 活栈管理台：#818 分组侧栏导航（15 链接 / 6 组 / 关于�
       // 这条之前只在 REPORT 里收了数、没断言（评审指出）：页面溢出而容器恰好仍可滚时，上面两条都会绿。
       assert.ok(nar.docScrollWidth <= nar.docClientWidth + 1,
         `窄视口(820)页面本身不应横向溢出（滚的应该是表格容器）：scrollWidth=${nar.docScrollWidth} > clientWidth=${nar.docClientWidth} +1`);
+
+      // ---- 断言：#929 方案(b) 三态（S1 默认宽轨 / S2 手动折叠 + hover 浮层 / S3 键盘聚焦浮层）----
+      const s1 = rep.narrowS1 || {};
+      assert.ok(s1.railWidth >= 202 && s1.railWidth <= 218,
+        `S1 默认窄屏宽轨应 ≈210，实测 ${JSON.stringify(s1.railWidth)}`);
+      assert.ok((s1.itemCount || 0) >= 14,
+        `S1 组内子项须在 DOM 里（≥14，实测 ${JSON.stringify(s1.itemCount)}）`);
+      assert.ok(Array.isArray(s1.badRows) && s1.badRows.length === 0,
+        `S1 每个子项 .nav-label 必须存在且单行（getClientRects===1）且 <a> 高 ≤32（#929「逐字竖排」直接反证）：不合格行=${JSON.stringify((s1.badRows || []).slice(0, 4))}`);
+      assert.ok(s1.docScrollWidth <= s1.innerWidth + 1,
+        `S1 宽轨态页面不得横向溢出：scrollWidth=${s1.docScrollWidth} > innerWidth=${s1.innerWidth} +1`);
+
+      const s2 = rep.narrowS2 || {};
+      assert.ok(s2.railWidth >= 32 && s2.railWidth <= 60,
+        `S2 手动折叠应收成 44px 图标轨（≈44，32–59），实测 ${JSON.stringify(s2.railWidth)}`);
+      assert.ok((s2.subItemCount || 0) >= 14,
+        `S2 折叠态子项仍须在 DOM（≥14，实测 ${JSON.stringify(s2.subItemCount)}，隐藏靠 CSS 非 v-if）`);
+      assert.ok(Array.isArray(s2.visibleSubItems) && s2.visibleSubItems.length === 0,
+        `S2 折叠态所有组内子项行须按 CSS 隐藏（offsetParent null 或 rect 宽 0）：实测仍可见=${JSON.stringify((s2.visibleSubItems || []).slice(0, 4))}`);
+      assert.ok(s2.groupTitleCount === 6,
+        `S2 六个组标题须可见可点，实测 ${JSON.stringify(s2.groupTitleCount)}`);
+      assert.ok(Array.isArray(s2.hiddenGroupTitles) && s2.hiddenGroupTitles.length === 0,
+        `S2 组标题不应被隐藏，实测被藏=${JSON.stringify(s2.hiddenGroupTitles)}`);
+
+      const s2h = rep.narrowS2Hover || {};
+      assert.ok(s2h.present, `S2 hover 目标（底部「关于」的 .nav-label，无 truncate）须存在：实测 ${JSON.stringify(s2h.present)}`);
+      assert.ok(s2h.visible, `S2 hover 底部「关于」时其 .nav-label 须可见：实测 ${JSON.stringify(s2h.visible)}`);
+      assert.ok(s2h.labelRects === 1, `S2 hover 浮层须已渲染单行（getClientRects===1）：实测 ${JSON.stringify(s2h.labelRects)}`);
+      assert.ok(s2h.whiteSpace === 'nowrap', `S2 hover 浮层计算样式 white-space 须 nowrap（关于项无 truncate，浮层规则是唯一来源）：实测 ${JSON.stringify(s2h.whiteSpace)}`);
+      assert.ok(s2h.position === 'absolute', `S2 hover 浮层须 position:absolute（浮出但不撑轨）：实测 ${JSON.stringify(s2h.position)}`);
+      assert.ok(s2h.railWidth >= 32 && s2h.railWidth <= 60,
+        `S2 hover 浮层后轨道宽须仍 ≈44（浮层不得撑宽轨道）：实测 ${JSON.stringify(s2h.railWidth)}`);
+
+      const s3 = rep.narrowS3 || {};
+      assert.ok(s3.focusedIsGroup, `S3 Tab 循环（≤20 次）须聚焦到某个组标题：实测 focusedIsGroup=${JSON.stringify(s3.focusedIsGroup)}`);
+      assert.ok(s3.present, `S3 键盘聚焦组标题的 .nav-label 须存在：实测 ${JSON.stringify(s3.present)}`);
+      assert.ok(s3.labelRects === 1, `S3 键盘浮层须已渲染单行（getClientRects===1）：实测 ${JSON.stringify(s3.labelRects)}`);
+      assert.ok(s3.whiteSpace === 'nowrap', `S3 键盘浮层 white-space 须 nowrap：实测 ${JSON.stringify(s3.whiteSpace)}`);
+      assert.ok(s3.position === 'absolute', `S3 键盘浮层须 position:absolute：实测 ${JSON.stringify(s3.position)}`);
+      assert.ok(s3.railWidth >= 32 && s3.railWidth <= 60,
+        `S3 键盘浮层后轨道宽须仍 ≈44（浮层不得撑宽轨道）：实测 ${JSON.stringify(s3.railWidth)}`);
 
       // ---- 断言：通用 ----
       assert.deepEqual(rep.pageErrors, [], `有 pageerror：${JSON.stringify(rep.pageErrors.slice(0, 3))}`);

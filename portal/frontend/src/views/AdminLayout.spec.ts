@@ -464,6 +464,19 @@ describe('AdminLayout 左侧分组侧栏（#818）', () => {
     expect(wrapper.find('[data-test="nav-unassigned"]').exists()).toBe(false);
   });
 
+  it('①b #929：组内子项把标签包进 span.nav-label（裸文本会让窄轨隐藏/浮层规则落空 ⇒ 逐字竖排），文案非空', async () => {
+    // jsdom 量不到媒体查询与层叠，故只钉**结构**（标签是否包成 span.nav-label）；
+    // CSS 隐藏/浮层行为归集成腿（admin-nav-cols-e2e 的 S1/S2/S3）。
+    const { wrapper } = await mountAt('/');
+    const subItems = wrapper.findAll('nav ul li a.nav-item');
+    expect(subItems, '6 个组共 14 个组内子项（底部「关于」不在 ul li 里）').toHaveLength(14);
+    for (const a of subItems) {
+      const label = a.find('span.nav-label');
+      expect(label.exists(), `子项 ${a.attributes('data-test')} 必须有 span.nav-label`).toBe(true);
+      expect(label.text().trim().length, `子项 ${a.attributes('data-test')} 的 nav-label 文案不能为空`).toBeGreaterThan(0);
+    }
+  });
+
   it('② 默认只展开当前路由所在组，其余全部收起', async () => {
     const { wrapper } = await mountAt('/admin-macros');
     expect(groupButton(wrapper, 'macros').attributes('aria-expanded')).toBe('true');
