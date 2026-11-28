@@ -80,7 +80,9 @@ const BROWSER_CONNECTIVITY_NAMES = [
 // `不在跑`（:292）、及「`playwright` 且出现 `里没有`/`缺失`/`ENOENT`」（:297）。**反例必须判红**：
 // `… ⇒ 容器腿没有对账基准`（version-surface-e2e.mjs:243，含「容器」但「没有」≠「里没有」且无
 // playwright）、`/api/admin/version 抛错`（无 playwright）——否则会把真缺陷放行。
-const LOCAL_TOOL_PHRASES = ['docker 不可用', '不在跑'];
+// `#938 四轮办②：同时认「不在跑」与「没在跑」——历史日志里两种措辞都出现过，只认一种会让
+// 同一件事（playwright 容器没起）在不同脚本里一种判红一种兑，口径必须单一。
+const LOCAL_TOOL_PHRASES = ['docker 不可用', '不在跑', '没在跑'];
 const LOCAL_TOOL_MISSING_WORDS = ['里没有', '缺失', 'ENOENT'];
 
 // #938 办④：服务端**已经应答**的信号。它们是「服务端答了话、只是答的是错」的形状，与「连不上」

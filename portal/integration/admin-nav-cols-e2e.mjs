@@ -105,7 +105,7 @@ function dockerProbe() {
     return null;
   } catch (err) {
     const msg = String((err && err.message) || err).split('\n')[0];
-    if (/docker.sock.*permission|permission denied/i.test(msg)) return '当前用户对 docker.sock 没权限（用 sg docker 或把用户加进 docker 组）';
+    if (/docker.sock.*permission|permission denied/i.test(msg)) return `docker 不可用（docker.sock 无权限：用 sg docker 或把用户加进 docker 组）`;
     return `docker 不可用：${msg}`;
   }
 }
@@ -189,7 +189,7 @@ function probeUi() {
   const dockerReason = dockerProbe();
   if (dockerReason) missing.push(dockerReason);
   else {
-    if (!containerRunning(PW_CONTAINER)) missing.push(`容器 ${PW_CONTAINER} 没在跑（缺浏览器腿执行环境）`);
+    if (!containerRunning(PW_CONTAINER)) missing.push(`容器 ${PW_CONTAINER} 不在跑（缺浏览器腿执行环境）`);
     else {
       try {
         dockerRun(['exec', PW_CONTAINER, 'test', '-f', PW_MODULE], { timeout: 30_000 });

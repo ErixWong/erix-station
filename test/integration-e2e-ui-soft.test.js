@@ -292,3 +292,53 @@ test('#938二轮办C 服务端应答状态码带词边界：HTTP 200/302 不算�
   assert.equal(shouldSoftSkip({ soft: true, phase: 'probe', message: 'ECONNREFUSED 前缀串 HTTP 401 后缀串' }), false);
   assert.equal(oneSkipped('连不上：ETIMEDOUT 20000ms（连接未建立） ⇒ 实际 HTTP 401 invalid_credentials', { soft: true }).ok, false);
 });
+
+// ---------------------------------------------------------------------------
+// #938 四轮：分类器判定表（判据②逐条）+ 办②措辞单一口径 + 办④运行期判红。
+// 这张表是「主闸」的牙齿：每条直喂 shouldSoftSkip({soft:true,phase:'probe',message})。
+// ---------------------------------------------------------------------------
+test('#938四轮办②/判据② 分类器判定表：软降级族逐条兑、判红族逐条红（单一口径）', () => {
+  const DOWNGRADABLE = [
+    'docker 不可用（直连与 sg docker -c 都不行）',
+    'playwright 容器 does-not-exist-xyz 不在跑（缺浏览器腿执行环境）',
+    'playwright 容器 does-not-exist-xyz 没在跑（历史措辞，也要兑）',
+    '容器 pw 里没有 /app/node_modules/playwright/index.mjs',
+    'net::ERR_CONNECTION_REFUSED',
+    'net::ERR_NAME_NOT_RESOLVED',
+    '连不上：ETIMEDOUT 20000ms（连接未建立）',
+  ];
+  const HARD_RED = [
+    'HTTP 401 invalid_credentials',
+    'HTTP 429 rate_limited',
+    'HTTP 503 email_send_failed',
+    'ETIMEDOUT 20000ms（已连接后无响应）',
+    'socket hang up',
+    'net::ERR_BLOCKED_BY_RESPONSE',
+    'net::ERR_ABORTED',
+    'net::',
+    '活栈未起 ⇒ 容器腿没有对账基准',
+    'ECONNRESET',
+  ];
+  for (const m of DOWNGRADABLE) {
+    assert.equal(shouldSoftSkip({ soft: true, phase: 'probe', message: m }), true, `应兑（环境级）：${m}`);
+  }
+  for (const m of HARD_RED) {
+    assert.equal(shouldSoftSkip({ soft: true, phase: 'probe', message: m }), false, `应判红：${m}`);
+  }
+});
+
+test('#938四轮办② 「不在跑」与「没在跑」两种措辞都兑，docker.sock 无权限产形（docker 不可用开头）也兑', () => {
+  assert.equal(shouldSoftSkip({ soft: true, phase: 'probe', message: 'playwright 容器 pw 不在跑（容器名 pw）' }), true);
+  assert.equal(shouldSoftSkip({ soft: true, phase: 'probe', message: 'playwright 容器 pw 没在跑（容器名 pw）' }), true);
+  // admin-nav-cols dockerProbe 产形：以 `docker 不可用` 开头 ⇒ 命中既有短语，不再靠新增标记。
+  assert.equal(
+    shouldSoftSkip({ soft: true, phase: 'probe', message: 'docker 不可用（docker.sock 无权限：用 sg docker 或把用户加进 docker 组）' }),
+    true,
+  );
+});
+
+test('#938四轮办④ 运行期（phase=run）徽标停在「…」⇒ shouldSoftSkip 恒 false（判红，不许 skip 退化）', () => {
+  const stuck = '等 30s 徽标仍停在「…」，网关未出数（stuckPending=1，读数 total=0）';
+  assert.equal(shouldSoftSkip({ soft: true, phase: 'run', message: stuck }), false);
+  assert.equal(shouldSoftSkip({ soft: false, phase: 'run', message: stuck }), false);
+});

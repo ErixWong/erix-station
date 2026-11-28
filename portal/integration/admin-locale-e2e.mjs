@@ -249,7 +249,7 @@ function probeUi() {
   if (CRED_SCRIPT_PASSWORD === null) return `没找到脚本账号口令文件（账号 ${SCRIPT_LOGIN}，试过 ${SCRIPT_PASSWORD_FILE}）`;
   const d = dockerProbe();
   if (d !== true) return (d && d.reason) || String(d);
-  if (!containerRunning(PW_CONTAINER)) return `playwright 容器没在跑（容器名 ${PW_CONTAINER}）`;
+  if (!containerRunning(PW_CONTAINER)) return `playwright 容器不在跑（容器名 ${PW_CONTAINER}）`;
   try {
     dockerRun(`exec ${PW_CONTAINER} sh -c "test -e ${PW_MODULE}"`, { timeout: 20_000 });
   } catch {
@@ -896,12 +896,18 @@ test('哨兵：点名了（E2E_UI=1）却没有口令 ⇒ 判红，禁止静默�
 // `resetAccountLocalesAndConfirm` 的 `psql` 与 `soft` 均可注入 ⇒ 无 `E2E_UI` 环境下也能被调用并断言）。
 // ---------------------------------------------------------------------------
 
-test('shouldSoftSkip：soft + probe + net:: ⇒ 不许降级（#938 二轮收紧：probe 也要原因属环境级）#878', () => {
-  // #878 旧口径：probe 阶段不看原因，net:: ⇒ 允许降级。#938 二轮办 A 收紧：`shouldSoftSkip` 到 probe
-  // 阶段也要求原因属环境级——`net::` 不在环境级标记集合里（且本文件 probeUi 只产口令/docker/容器/模块
-  // 类原因，产不出 net::），改钉 false；正向锚用真「连不上」形状。
-  assert.equal(shouldSoftSkip({ soft: true, phase: 'probe', message: 'net::ERR_CONNECTION_REFUSED' }), false);
-  assert.equal(shouldSoftSkip({ soft: true, phase: 'probe', message: 'connect ECONNREFUSED 192.0.2.1:9443' }), true);
+test('shouldSoftSkip：soft + probe + 连通性族（net::ERR_CONNECTION_REFUSED）⇒ 允许降级（#938 三轮分两族）', () => {
+  // 演进（别当成推翻前轮）：
+  //   #878 旧口径：probe 阶段不看原因，net:: ⇒ 允许降级。
+  //   #938 二轮办A：收紧——probe 也要求原因属环境级，当时 net:: 不在标记集合里 ⇒ 改钉 false（卡「无脑兑 net::」）。
+  //   #938 三轮办①：把环境级原因分两族——连通性族（net::ERR_CONNECTION_REFUSED / ERR_NAME_NOT_RESOLVED /
+  //     ECONNREFUSED / ETIMEDOUT…连接未建立）与服务端应答族。ERR_CONNECTION_REFUSED 归入连通性族 ⇒ 重钉 true。
+  //     二轮那次 false 是当时的正确卡点；三轮把「连不上」显式建模成连通性族后它就该兑，不是推翻二轮。
+  assert.equal(shouldSoftSkip({ soft: true, phase: 'probe', message: 'net::ERR_CONNECTION_REFUSED' }), true);
+  assert.equal(shouldSoftSkip({ soft: true, phase: 'probe', message: 'connect ECONNREFUSED 127.0.0.1:1' }), true);
+  // 反向锚：属服务端应答 / 被应答方策略，不是连通性 ⇒ 仍判红。
+  assert.equal(shouldSoftSkip({ soft: true, phase: 'probe', message: 'net::ERR_BLOCKED_BY_RESPONSE' }), false);
+  assert.equal(shouldSoftSkip({ soft: true, phase: 'probe', message: 'HTTP 401 invalid_credentials' }), false);
 });
 
 test('shouldSoftSkip：soft + run + 同样的 net:: ⇒ 不许降级（运行阶段判红）#878', () => {
