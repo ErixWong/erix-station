@@ -557,18 +557,20 @@ test('U1 真浏览器进 `#/admin/seat-content`：会话行 + 文件树 + 对话
       assert.ok(m, `容器里的采集脚本没交出 REPORT（tail=${out.slice(-400)}）`);
       const rep = JSON.parse(m[1]);
 
-      // 导航/渲染挂了：#932 之后不再分「环境/产品」——浏览器已开就是 run 阶段，一律判红（旧口径把
-      // DNS/TLS 归成环境 skip，正是「点名却拿 rc=0」的那条口子）。
-      if (rep.fatal && !rep.page?.sessionRows) {
-        // #932：到这一步真浏览器已开、已在导航/点击 ⇒ **run 阶段**：shouldSoftSkip(phase:'run') 恒 false
-        // ⇒ 判红。旧写法把 net:: 当「环境形状」直接 skip，点名的腿照样能拿 rc=0 假通过。
-        if (shouldSoftSkip({ soft: UI_SOFT, phase: 'run', message: rep.fatal })) {
+      // 导航/渲染/收尾挂了：#932 切片 2 之后**无条件判红**——浏览器已开就是 run 阶段，无论事实采没采到，
+      // 运行期任何 fatal 都要红。旧写法 `&& !rep.page?.sessionRows` 会让「事实已采集之后尾段才炸」
+      // （典型是尾段一次 page.goto/click 抛 net::）绕过红分支，而后续断言并不保证覆盖每一种尾段故障。
+      // 形状与 admin-nav-cols:938 一致：无条件进入，分支内先分类再决定，**别**把 `if (UI_SOFT)` 排在分类前（#933）。
+      if (rep.fatal) {
+        // 入口不可达（net:: 类）先分类：走 shouldSoftSkip({ phase:'run' }) 恒 false ⇒ 判红（run 阶段不降级）。
+        const entryUnreachable = /net::|ECONNREFUSED|ETIMEDOUT|ENOTFOUND|getaddrinfo|handshake/i.test(String(rep.fatal));
+        if (entryUnreachable && shouldSoftSkip({ soft: UI_SOFT, phase: 'run', message: rep.fatal })) {
           t.diagnostic(`E2E_UI_SOFT=1 ⇒ 按环境形状 skip（run 阶段本来不该降级）：${rep.fatal}`);
           t.skip();
           return;
         }
         assert.fail(`E2E_UI=1 点名要跑：容器里连入口 ${BASE} 都没跑通（#878：run 阶段的 net:: 一律判红，不降级）：`
-          + `${rep.fatal}（登录态=${JSON.stringify(rep.login)}，pageerror=${rep.pageErrors.slice(0, 3).join(' / ')}）`);
+          + `${rep.fatal}（登录态=${JSON.stringify(rep.login)}，pageerror=${(rep.pageErrors || []).slice(0, 3).join(' / ')}）`);
       }
       assert.match(String(rep.login.hash || ''), /#\/(?!login)/, `登录后没离开 /login，hash=${JSON.stringify(rep.login.hash)}`);
 

@@ -602,18 +602,21 @@ test('U1 真浏览器进 `#/admin/about`：三区块 + 三格显示的就是 API
       assert.ok(m, `容器里的采集脚本没交出 REPORT（tail=${out.slice(-400)}）`);
       const report = JSON.parse(m[1]);
 
-      // 导航/渲染挂了：#932 之后不再分「环境/产品」——浏览器已开就是 run 阶段，一律判红（旧口径把
-      // DNS/TLS 归成环境 skip，正是「点名却拿 rc=0」的那条口子）。
-      if (report.fatal && !report.page?.text) {
+      // 导航/渲染/收尾挂了：#932 切片 2 之后**无条件判红**——浏览器已开就是 run 阶段，无论事实采没采到，
+      // 运行期任何 fatal 都要红。旧写法 `&& !report.page?.text` 会让「事实已采集之后尾段才炸」
+      // （典型是尾段一次 page.goto/click 抛 net::）绕过红分支，而后续断言并不保证覆盖每一种尾段故障。
+      // 形状与 admin-nav-cols:938 一致：无条件进入，分支内先分类再决定，**别**把 `if (UI_SOFT)` 排在分类前（#933）。
+      if (report.fatal) {
         const why = report.fatal;
-        // #932：run 阶段 ⇒ shouldSoftSkip 恒 false ⇒ 下面的 assert.fail 必达（旧写法把 net:: 直接 skip）。
-        if (shouldSoftSkip({ soft: UI_SOFT, phase: 'run', message: why })) {
+        // 入口不可达（net:: 类）先分类：走 shouldSoftSkip({ phase:'run' }) 恒 false ⇒ 下面的 assert.fail 必达。
+        const entryUnreachable = /net::|ECONNREFUSED|ETIMEDOUT|ENOTFOUND|getaddrinfo|handshake/i.test(String(why));
+        if (entryUnreachable && shouldSoftSkip({ soft: UI_SOFT, phase: 'run', message: why })) {
           t.diagnostic(`E2E_UI_SOFT=1 ⇒ 按环境形状 skip（run 阶段本来不该降级）：${why}`);
           t.skip();
           return;
         }
         assert.fail(`E2E_UI=1 点名要跑：浏览器里没跑通（#878：run 阶段的 net:: 一律判红，不降级）：${why}`
-          + `（登录态=${JSON.stringify(report.login)}，控制台错误=${report.consoleErrors.slice(0, 3).join(' / ')}）`);
+          + `（登录态=${JSON.stringify(report.login)}，控制台错误=${(report.consoleErrors || []).slice(0, 3).join(' / ')}）`);
       }
       assert.equal(report.page.aboutError, null, `「关于」面板报了错误行：${JSON.stringify(report.page.aboutError)}（登录没带上会话？看 report=${JSON.stringify(report).slice(0, 400)}）`);
       assert.match(String(report.page.hash), /#\/admin\/about$/, `没落在「关于」页上，hash=${JSON.stringify(report.page.hash)}（路由或 host 闸动了？router.ts 的 admin-about）`);
@@ -667,6 +670,8 @@ test('U1 真浏览器进 `#/admin/about`：三区块 + 三格显示的就是 API
         `横向溢出：scrollWidth=${report.page.scrollW} > innerWidth=${report.page.innerW}+2，越界元素=${report.page.overflowing.join(', ')}`);
       assert.deepEqual(report.consoleErrors, [],
         `登录成功之后有控制台错误（登录前那发匿名 GET /api/me 401 已从计数里排除，共 ${report.consoleErrorsBeforeLogin} 条）：${report.consoleErrors.join(' / ')}`);
+      // #932 切片 2：上面 `if (report.fatal)` 已无条件判红（assert.fail 会抛出，执行流到此已不可能带 fatal），
+      // 所以这行只在 fatal 为空时跑——它是纯 diagnostic（不 assert），即使被改回也**吃不掉**上面那条无条件红。
       if (report.fatal) t.diagnostic(`页面跑完后收台有小插曲（不影响判据）：${report.fatal}`);
 
       // ⑤ 截图（人工复核用的证据）。
