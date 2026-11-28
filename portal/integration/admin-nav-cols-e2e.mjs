@@ -694,6 +694,7 @@ try {
     const isVisibleS4 = (el) => { const cs = window.getComputedStyle(el); return el.getClientRects().length > 0 && el.getBoundingClientRect().width > 0 && cs.visibility === 'visible' && cs.opacity !== '0'; };
     const vis = hits.filter(isVisibleS4);
     const cur = document.querySelector('aside.admin-side [data-test="nav-group-usersSeats"]');
+    const box = document.querySelector('[data-test="nav-filter"]');
     return {
       railWidth: aside ? Math.round(aside.getBoundingClientRect().width) : -1,
       expandedHeads: heads.filter((x) => x.getAttribute('aria-expanded') === 'true').length,
