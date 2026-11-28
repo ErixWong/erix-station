@@ -35,8 +35,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { credsFileCandidates, defaultScriptLogin } from './lib/dev-creds.mjs';
-// #932：软降级判据与 `E2E_UI_SOFT` 判定收成一份（唯一来源在 lib，判据语义不变）。
-import { shouldSoftSkip, uiSoft } from './lib/e2e-ui-soft.mjs';
+// #932：软降级判据、`E2E_UI_SOFT` 判定、host map 解析与拼接都收成一份（唯一来源在 lib，判据语义不变）。
+import { hostResolverRules, shouldSoftSkip, uiSoft } from './lib/e2e-ui-soft.mjs';
 
 // 自签证书：只在本测试进程内关掉校验。
 process.env.NODE_TLS_REJECT_UNAUTHORIZED = '0';
@@ -108,20 +108,13 @@ const SHOT3_HOST = process.env.E2E_SHOT3_HOST || withAccountSuffix(SHOT_HOST);
 const SHOT2_HOST = process.env.E2E_SHOT2_HOST || withSuffix(SHOT_HOST);
 /**
  * 把域名在 TCP 层映到 IP（SNI/Host 仍用域名）。本腿两个 host 都要映：管理台与用户面各是一条
- * `MAP`，都用 `E2E_RESOLVE=host=ip,host2=ip2` 覆盖。缺省把两个域名都映到本机。
+ * `MAP`，都用 `E2E_RESOLVE=host=ip,host2=ip2` 覆盖。解析/拼接已收进 lib（唯一来源）：
+ * 旧名 `E2E_HOST_MAP` 兼容、重复 host 去重、逗号拼接都在那边。
+ * 本支原缺省串（两个 host 都映到本机）作为 `fallback` 传入，只在 `E2E_RESOLVE`/`E2E_HOST_MAP`
+ * 都**非空**提供时取代 lib 内缺省串；任一变量非空提供 ⇒ fallback 不参与（空串按未提供算）。
  */
-const HOST_MAP = (() => {
-  const map = {};
-  const pairs = process.env.E2E_RESOLVE
-    || 'admin.fde.erix.vip=127.0.0.1,station.fde.erix.vip=127.0.0.1';
-  for (const pair of pairs.split(',')) {
-    const [h, ip] = pair.split('=').map((s) => s.trim());
-    if (h && ip) map[h] = ip;
-  }
-  return map;
-})();
-/** 与 `HOST_MAP` 同源：给浏览器也加 `MAP <host> <ip>`（两条 host 都进 `--host-resolver-rules`）。 */
-const HOST_RESOLVER_RULES = Object.entries(HOST_MAP).map(([h, ip]) => `MAP ${h} ${ip}`).join(',');
+const { rules: HOST_RESOLVER_RULES, warning: HOST_MAP_WARNING } =
+  hostResolverRules(process.env, { fallback: 'admin.fde.erix.vip=127.0.0.1,station.fde.erix.vip=127.0.0.1' });
 
 // ---------------------------------------------------------------------------
 // 小工具（与 seat-content-e2e.mjs 同一份实现口径，照搬不改）
@@ -661,6 +654,15 @@ try {
 }
 process.stdout.write('\nREPORT:' + JSON.stringify(r) + '\n');
 `;
+
+// #932 切片 2：一条**总是跑**的诊断腿（与是否点名 E2E_UI 无关）：报本次生效的 host map 与旧名兼容提示。
+// 放进 UI 腿会被那条腿的早退（未点名 skip）吞掉，所以单独一条、timeout 60_000，函数体第一件事就报兼容提示。
+test('H0 诊断（总是跑）：本次生效的 host map 与旧名兼容提示（与是否点名 E2E_UI 无关）',
+  { timeout: 60_000 }, (t) => {
+    if (HOST_MAP_WARNING) t.diagnostic(`host-map 兼容提示：${HOST_MAP_WARNING}`);
+    t.diagnostic(`本次生效的域名映射（给 --host-resolver-rules 的串）：${HOST_RESOLVER_RULES || '(空)'}`);
+    t.diagnostic(`E2E_UI=${process.env.E2E_UI || '(未设)'}，E2E_UI_SOFT=${process.env.E2E_UI_SOFT || '(未设)'}：本腿只报不判`);
+  });
 
 test('管理台语言切换：真浏览器里切英文当场生效、刷新仍在、并跨 host 共享到用户面；账号级偏好：清了站点数据重新登录不用重选', async (t) => {
   if (!UI_ENABLED) {

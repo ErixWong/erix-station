@@ -52,6 +52,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { credsFileCandidates } from './lib/dev-creds.mjs';
+import { hostResolverRules, shouldSoftSkip, uiSoft } from './lib/e2e-ui-soft.mjs';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 
@@ -73,11 +74,21 @@ const BUILD_INFO_PATH = '/app/build-info.json';
 /** `readBuildInfo()` 的 `source` → 面板来源标注（与 `provenanceFor()` 同表；这里是**独立复算**，不是抄产品常量）。 */
 const PROVENANCE_BY_SOURCE = { 'build-info': 'build-info.json', package: 'package.json', env: 'env' };
 const UI_ENABLED = process.env.E2E_UI === '1';
+// #932：软降级开关在**模块加载时**读一次（与 admin-locale / admin-nav-cols 同一时机，免得两处语义不同）。
+const UI_SOFT = uiSoft();
 const PW_CONTAINER = process.env.PLAYWRIGHT_CONTAINER || 'erix_station_playwright';
 const PW_MODULE = '/app/node_modules/playwright/index.mjs';
 const UI_BASE = (process.env.E2E_UI_BASE || 'https://admin.fde.erix.vip:9443').replace(/\/$/, '');
 const SHOT_CONTAINER = process.env.E2E_SHOT_CONTAINER || '/tmp/version-surface-e2e.png';
 const SHOT_HOST = process.env.E2E_SHOT_HOST || '/tmp/version-surface-e2e.png';
+
+/**
+ * #932：**行为变化**——本脚本以前没有 host map，UI 腿完全靠 playwright 容器自身的解析。
+ * 现在接上单一来源 lib（./lib/e2e-ui-soft.mjs）：优先级 `E2E_RESOLVE` → 旧名 `E2E_HOST_MAP`
+ * （只作迁移期兼容，用了会被报）→ lib 缺省串。本脚本没有自己的旧缺省串 ⇒ 不传 fallback。
+ * 旧名兼容提示在总是跑的 H0 腿里报（UI 腿没点名会早退，提示不能跟着消失）。
+ */
+const { rules: HOST_RESOLVER_RULES, warning: HOST_MAP_WARNING } = hostResolverRules(process.env);
 
 // ---------------------------------------------------------------------------
 // 小工具
@@ -434,11 +445,27 @@ const r = { fatal: null, login: {}, page: {}, consoleErrors: [], consoleErrorsBe
 const grab = [];
 let browser = null;
 try {
-  browser = await chromium.launch({ channel: 'chromium', args: ['--no-sandbox'] });
+  const launchArgs = ['--no-sandbox'];
+  // #932：域名映射走 lib 给的串（多条必须逗号分隔，空格分隔会 ERR_NAME_NOT_RESOLVED）。
+  if (cfg.hostResolverRules) launchArgs.push('--host-resolver-rules=' + cfg.hostResolverRules);
+  browser = await chromium.launch({ channel: 'chromium', args: launchArgs });
   // locale 钉死 en：三区块标题与快照标签的**英文字面量**是断言对象，而前端按 navigator.language
   // 选语言（i18n/index.ts detectLocale），不钉就会随容器浏览器语言变成中文 ⇒ 假红。
   const ctx = await browser.newContext({ viewport: { width: 1440, height: 1100 }, locale: 'en-US', ignoreHTTPSErrors: true });
   const page = await ctx.newPage();
+  // #932：把语言**钉死成 en**——上面的 newContext locale 只改 navigator.language，而它在优先级里排最后：
+  // #828 起登录会用账号上的 users.locale 灌本地载体（活栈的 admin 账号存的是 zh-CN）⇒ 界面会变中文，
+  // 英文字面量断言必红（这条腿此前一直静默 skip，所以这层假设失效没人看见）。钉法照判据来：
+  // hasUserChosenLocale() 认 cookie locale_chosen=1 或 localStorage 的 locale.userChosen === '1'；
+  // detectLocale 的优先级是 cookie locale 值 → localStorage locale 值 → 浏览器语言。两套载体都写。
+  await page.addInitScript(() => {
+    try {
+      window.localStorage.setItem('locale', 'en');
+      window.localStorage.setItem('locale.userChosen', '1');
+      document.cookie = 'locale=en';
+      document.cookie = 'locale_chosen=1';
+    } catch (err) { /* 隐私模式写不进：让下面的断言自己报出原因 */ }
+  });
   page.on('console', (m) => { if (m.type() === 'error') grab.push(m.text()); });
   page.on('pageerror', (e) => grab.push('pageerror: ' + e.message));
 
@@ -500,14 +527,49 @@ process.stdout.write('\nREPORT:' + JSON.stringify(r) + '\n');
 process.exit(0);
 `;
 
+// ---------------------------------------------------------------------------
+// 诊断腿（**总是跑**：不设 E2E_UI 也跑）。#932：host map 旧名的兼容提示必须与「有没有点名
+// E2E_UI」无关都能看见——放进 UI 腿里，没点名时那条腿会早退，lib 承诺的「读到就报」就落空。
+// ---------------------------------------------------------------------------
+test('H0 诊断（总是跑）：本次生效的 host map 与旧名兼容提示（与是否点名 E2E_UI 无关）',
+  { timeout: 60_000 }, (t) => {
+    // 函数体第一件事就报兼容提示（与 admin-nav-cols 的 H0 同口径）。
+    if (HOST_MAP_WARNING) t.diagnostic(`host-map 兼容提示：${HOST_MAP_WARNING}`);
+    t.diagnostic(`本次生效的域名映射（给 --host-resolver-rules 的串）：${HOST_RESOLVER_RULES || '(空)'}`);
+    t.diagnostic(`E2E_UI=${process.env.E2E_UI || '(未设)'}，E2E_UI_SOFT=${process.env.E2E_UI_SOFT || '(未设)'}：本腿只报不判`);
+  });
+
 test('U1 真浏览器进 `#/admin/about`：三区块 + 三格显示的就是 API 的数 + 每台 FDE 带快照标注 + 无溢出 + 登录成功后无控制台错误',
-  { skip: probe.reasons.ui || false, timeout: 420_000 }, async (t) => {
+  // #932：**先分类再降级**。旧写法 `{ skip: probe.reasons.ui || false }` 让「点名了 E2E_UI=1 却因
+  // 环境缺项静默 skip」的 rc 与真跑同色（#878/#884 定性的假通过）。未点名仍在**选项层** skip（本地
+  // 没有 dev 栈也要能跑 npm test）；点名后一定进函数体：探测阶段缺项走 shouldSoftSkip(phase:'probe')，
+  // 只有显式 E2E_UI_SOFT=1 才降级，否则判红（不要把 `if (UI_SOFT)` 排在分类之前，那是 #933 抓的错）。
+  { skip: (!UI_ENABLED && probe.reasons.ui) || false, timeout: 420_000 }, async (t) => {
+    if (!UI_ENABLED) {
+      t.diagnostic('浏览器腿要点名才跑（设 E2E_UI=1 开启；缺口令/容器会判红，除非显式 E2E_UI_SOFT=1）');
+      t.skip();
+      return;
+    }
+    if (probe.reasons.ui) {
+      if (shouldSoftSkip({ soft: UI_SOFT, phase: 'probe', message: probe.reasons.ui })) {
+        t.diagnostic(`E2E_UI_SOFT=1 ⇒ 按环境形状 skip：${probe.reasons.ui}`);
+        t.skip();
+        return;
+      }
+      assert.fail(`E2E_UI=1 点名要跑，但环境不齐：${probe.reasons.ui}。`
+        + '点名却静默 skip 会让 rc=0 与真跑同色（假通过）⇒ 判失败。'
+        + '确知这台机器今天跑不了活栈 ⇒ 显式带 E2E_UI_SOFT=1 降级。');
+    }
     const version = need(t, 'ui', probe.version);
     if (!version || version.status !== 200 || !version.json?.server) {
       const why = version ? `A2 没有可用读数（${probe.versionNoBaseline || `HTTP ${version.status}`}）⇒ 页面该显示什么没有基准` : 'A2 没跑';
-      t.diagnostic(`SKIP (ui)：${why}`);
-      t.skip();
-      return;
+      // #932：A2 读数是**开浏览器之前**取的 ⇒ 仍算探测阶段：先分类，只有显式 E2E_UI_SOFT=1 才降级。
+      if (shouldSoftSkip({ soft: UI_SOFT, phase: 'probe', message: why })) {
+        t.diagnostic(`E2E_UI_SOFT=1 ⇒ 按环境形状 skip：${why}`);
+        t.skip();
+        return;
+      }
+      assert.fail(`E2E_UI=1 点名要跑，但 A2 的基准读数不可用：${why} ⇒ 判红（静默 skip 会让 rc 与真跑同色）。`);
     }
     const password = readPassword();
     if (password === null) { t.diagnostic(`SKIP (ui)：缺口令文件 ${PASSWORD_FILE}`); t.skip(); return; }
@@ -522,6 +584,7 @@ test('U1 真浏览器进 `#/admin/about`：三区块 + 三格显示的就是 API
     // 口令 + 期望值走文件进容器（命令行会被 `ps` 抄走）；expect 里是 API 刚报的数，页面必须显示同一批。
     fs.writeFileSync(cfgHost, JSON.stringify({
       base: UI_BASE, login: ADMIN_LOGIN, password, shotPath: SHOT_CONTAINER,
+      hostResolverRules: HOST_RESOLVER_RULES,
       expect: {
         station: api.server.station,
         revision: api.server.revision,
@@ -539,15 +602,21 @@ test('U1 真浏览器进 `#/admin/about`：三区块 + 三格显示的就是 API
       assert.ok(m, `容器里的采集脚本没交出 REPORT（tail=${out.slice(-400)}）`);
       const report = JSON.parse(m[1]);
 
-      // 导航/渲染挂了分两类：压根没到页面（DNS/TLS/入口挂了 = 环境）说 skip，到了页面却没渲染 = 产品坏了。
-      if (report.fatal && !report.page?.text) {
+      // 导航/渲染/收尾挂了：#932 切片 2 之后**无条件判红**——浏览器已开就是 run 阶段，无论事实采没采到，
+      // 运行期任何 fatal 都要红。旧写法 `&& !report.page?.text` 会让「事实已采集之后尾段才炸」
+      // （典型是尾段一次 page.goto/click 抛 net::）绕过红分支，而后续断言并不保证覆盖每一种尾段故障。
+      // 形状与 admin-nav-cols:938 一致：无条件进入，分支内先分类再决定，**别**把 `if (UI_SOFT)` 排在分类前（#933）。
+      if (report.fatal) {
         const why = report.fatal;
-        if (/net::|ECONNREFUSED|ETIMEDOUT|ENOTFOUND|getaddrinfo|handshake/i.test(why)) {
-          t.diagnostic(`SKIP (ui)：管理台入口 ${UI_BASE} 从容器里到不了：${why}`);
+        // 入口不可达（net:: 类）先分类：走 shouldSoftSkip({ phase:'run' }) 恒 false ⇒ 下面的 assert.fail 必达。
+        const entryUnreachable = /net::|ECONNREFUSED|ETIMEDOUT|ENOTFOUND|getaddrinfo|handshake/i.test(String(why));
+        if (entryUnreachable && shouldSoftSkip({ soft: UI_SOFT, phase: 'run', message: why })) {
+          t.diagnostic(`E2E_UI_SOFT=1 ⇒ 按环境形状 skip（run 阶段本来不该降级）：${why}`);
           t.skip();
           return;
         }
-        assert.fail(`浏览器里没跑通：${why}（登录态=${JSON.stringify(report.login)}，控制台错误=${report.consoleErrors.slice(0, 3).join(' / ')}）`);
+        assert.fail(`E2E_UI=1 点名要跑：浏览器里没跑通（#878：run 阶段的 net:: 一律判红，不降级）：${why}`
+          + `（登录态=${JSON.stringify(report.login)}，控制台错误=${(report.consoleErrors || []).slice(0, 3).join(' / ')}）`);
       }
       assert.equal(report.page.aboutError, null, `「关于」面板报了错误行：${JSON.stringify(report.page.aboutError)}（登录没带上会话？看 report=${JSON.stringify(report).slice(0, 400)}）`);
       assert.match(String(report.page.hash), /#\/admin\/about$/, `没落在「关于」页上，hash=${JSON.stringify(report.page.hash)}（路由或 host 闸动了？router.ts 的 admin-about）`);
@@ -601,6 +670,8 @@ test('U1 真浏览器进 `#/admin/about`：三区块 + 三格显示的就是 API
         `横向溢出：scrollWidth=${report.page.scrollW} > innerWidth=${report.page.innerW}+2，越界元素=${report.page.overflowing.join(', ')}`);
       assert.deepEqual(report.consoleErrors, [],
         `登录成功之后有控制台错误（登录前那发匿名 GET /api/me 401 已从计数里排除，共 ${report.consoleErrorsBeforeLogin} 条）：${report.consoleErrors.join(' / ')}`);
+      // #932 切片 2：上面 `if (report.fatal)` 已无条件判红（assert.fail 会抛出，执行流到此已不可能带 fatal），
+      // 所以这行只在 fatal 为空时跑——它是纯 diagnostic（不 assert），即使被改回也**吃不掉**上面那条无条件红。
       if (report.fatal) t.diagnostic(`页面跑完后收台有小插曲（不影响判据）：${report.fatal}`);
 
       // ⑤ 截图（人工复核用的证据）。

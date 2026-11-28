@@ -38,6 +38,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { credsFileCandidates, defaultScriptLogin } from './lib/dev-creds.mjs';
+import { hostResolverRules, shouldSoftSkip, uiSoft } from './lib/e2e-ui-soft.mjs';
 
 // admin host 是自签证书；只在这个测试进程里关掉校验。
 process.env.NODE_TLS_REJECT_UNAUTHORIZED = '0';
@@ -80,6 +81,8 @@ const FDE_PASSWORD_FILE_CANDIDATES = (process.env.E2E_FDE_PASSWORD_FILE
   .map((p) => p.replace(/^~/, os.homedir()));
 const FDE_PASSWORD_FILE = FDE_PASSWORD_FILE_CANDIDATES.join(' 或 ');
 const UI_ENABLED = process.env.E2E_UI === '1';
+// #932：软降级开关在**模块加载时**读一次（与 admin-locale / admin-nav-cols 同一时机，免得两处语义不同）。
+const UI_SOFT = uiSoft();
 const PW_CONTAINER = process.env.PLAYWRIGHT_CONTAINER || 'erix_station_playwright';
 const PW_MODULE = '/app/node_modules/playwright/index.mjs';
 const SHOT_CONTAINER = process.env.E2E_SHOT_CONTAINER || '/tmp/llm-usage-e2e.png';
@@ -91,17 +94,13 @@ const SHOT_HOST = process.env.E2E_SHOT_HOST || path.join(os.tmpdir(), 'llm-usage
  * `--host-resolver-rules MAP admin.fde.erix.vip 127.0.0.1`）。映射不命中则直连
  * URL 里的 host。用 `E2E_RESOLVE=host=ip,host2=ip2` 可改这张表。
  */
-const HOST_MAP = (() => {
-  const map = {};
-  for (const pair of (process.env.E2E_RESOLVE || 'admin.fde.erix.vip=127.0.0.1').split(',')) {
-    const [h, ip] = pair.split('=').map((s) => s.trim());
-    if (h && ip) map[h] = ip;
-  }
-  return map;
-})();
-/** 与 `HOST_MAP` 同源：给浏览器也加 `MAP <host> <ip>`（playwright 容器跑 host 网络⇒
- * `127.0.0.1` 就是宿主 admin，同手工脚本的 `--host-resolver-rules`）。 */
-const HOST_RESOLVER_RULES = Object.entries(HOST_MAP).map(([h, ip]) => `MAP ${h} ${ip}`).join(',');
+// #932：解析与拼接已收进 lib（./lib/e2e-ui-soft.mjs）：旧名 `E2E_HOST_MAP` 的兼容、「本次生效 / 已忽略」
+// 的 warning、`MAP a ip,MAP b ip` 的逗号连接都只有一份。本脚本原缺省串（只映 admin）逐字作 `fallback`；
+// 各脚本缺省串不全同，**不要**为少加参数而统一。优先级仍是 `E2E_RESOLVE` → 旧名 → `fallback`。
+const { rules: HOST_RESOLVER_RULES, entries: HOST_ENTRIES, warning: HOST_MAP_WARNING } =
+  hostResolverRules(process.env, { fallback: 'admin.fde.erix.vip=127.0.0.1' });
+/** 与 `HOST_RESOLVER_RULES` 同源（容器跑 host 网络 ⇒ `127.0.0.1` 就是宿主 admin）：SNI/Host 仍是域名。 */
+const HOST_MAP = Object.fromEntries(HOST_ENTRIES.map((h) => [h.host, h.ip]));
 
 // ---------------------------------------------------------------------------
 // 小工具（与 seat-content-e2e.mjs 同一份实现口径，照搬不改）
@@ -620,8 +619,39 @@ process.exit(0);
 const HEADER_EXPECT = UI_LOCALE === 'en' ? 'Period / usage' : '周期 / 用量';
 const BROWSER_LOCALE = UI_LOCALE === 'en' ? 'en-US' : 'zh-CN';
 
+// ---------------------------------------------------------------------------
+// 诊断腿（**总是跑**：不设 E2E_UI 也跑）。#932：host map 旧名的兼容提示必须与「有没有点名
+// E2E_UI」无关都能看见——放进 UI 腿里，没点名时那条腿会早退，lib 承诺的「读到就报」就落空。
+// ---------------------------------------------------------------------------
+test('H0 诊断（总是跑）：本次生效的 host map 与旧名兼容提示（与是否点名 E2E_UI 无关）',
+  { timeout: 60_000 }, (t) => {
+    // 函数体第一件事就报兼容提示（与 admin-nav-cols 的 H0 同口径）。
+    if (HOST_MAP_WARNING) t.diagnostic(`host-map 兼容提示：${HOST_MAP_WARNING}`);
+    t.diagnostic(`本次生效的域名映射（给 --host-resolver-rules 的串）：${HOST_RESOLVER_RULES || '(空)'}`);
+    t.diagnostic(`E2E_UI=${process.env.E2E_UI || '(未设)'}，E2E_UI_SOFT=${process.env.E2E_UI_SOFT || '(未设)'}：本腿只报不判`);
+  });
+
 test(`U1 真浏览器进 #/admin/users 钉「周期 / 用量」列：表头/用量格 data-test/lifetime 灰字无「本周期」/period hover 完整词/0 pageerror/无裸 i18n key/金额格式`,
-  { skip: probe.reasons.ui || false, timeout: 420_000 }, async (t) => {
+  // #932：**先分类再降级**。旧写法 `{ skip: probe.reasons.ui || false }` 让「点名了 E2E_UI=1 却因
+  // 环境缺项静默 skip」的 rc 与真跑同色（#878/#884 定性的假通过）。未点名仍在**选项层** skip（本地
+  // 没有 dev 栈也要能跑 npm test）；点名后一定进函数体：探测阶段缺项走 shouldSoftSkip(phase:'probe')，
+  // 只有显式 E2E_UI_SOFT=1 才降级，否则判红（不要把 `if (UI_SOFT)` 排在分类之前，那是 #933 抓的错）。
+  { skip: (!UI_ENABLED && probe.reasons.ui) || false, timeout: 420_000 }, async (t) => {
+    if (!UI_ENABLED) {
+      t.diagnostic('浏览器腿要点名才跑（设 E2E_UI=1 开启；缺口令/容器会判红，除非显式 E2E_UI_SOFT=1）');
+      t.skip();
+      return;
+    }
+    if (probe.reasons.ui) {
+      if (shouldSoftSkip({ soft: UI_SOFT, phase: 'probe', message: probe.reasons.ui })) {
+        t.diagnostic(`E2E_UI_SOFT=1 ⇒ 按环境形状 skip：${probe.reasons.ui}`);
+        t.skip();
+        return;
+      }
+      assert.fail(`E2E_UI=1 点名要跑，但环境不齐：${probe.reasons.ui}。`
+        + '点名却静默 skip 会让 rc=0 与真跑同色（假通过）⇒ 判失败。'
+        + '确知这台机器今天跑不了活栈 ⇒ 显式带 E2E_UI_SOFT=1 降级。');
+    }
     need(t, 'ui', probe.cookies);
     const password = readPassword();
     if (password === null) { t.diagnostic(`SKIP (ui)：缺口令文件 ${PASSWORD_FILE}`); t.skip(); return; }
@@ -646,11 +676,12 @@ test(`U1 真浏览器进 #/admin/users 钉「周期 / 用量」列：表头/用�
       // fatal **一律先处理**，不看 tablePresent：以前只在「表格没渲染」时看它，于是
       // 「表格已渲染之后发生的 fatal」根本没人检查，而发生在 featurePresent 之前的 fatal
       // 会被下面的 featurePresent skip 当成「旧镜像」吞掉（假绿）。
-      // 只有**正面没到过登录页**的网络失败才算环境形状；到过之后一律判红。
+      // #932：不再分「没到过登录页的网络失败 = 环境」——浏览器已开就是 run 阶段，一律判红。
       if (rep.fatal) {
-        if (/net::|ECONNREFUSED|ETIMEDOUT|ENOTFOUND|getaddrinfo|handshake/i.test(rep.fatal)
-          && !rep.reachedLogin) {
-          t.diagnostic(`SKIP (ui)：还没到登录页就到不了管理台入口 ${BASE}（环境形状）：${rep.fatal}`);
+        // #932：run 阶段 ⇒ shouldSoftSkip 恒 false ⇒ 落到下面的 assert.fail（旧写法在这里直接 skip，
+        // 点名的腿照样拿 rc=0 假通过）。
+        if (shouldSoftSkip({ soft: UI_SOFT, phase: 'run', message: rep.fatal })) {
+          t.diagnostic(`E2E_UI_SOFT=1 ⇒ 按环境形状 skip（run 阶段本来不该降级）：${rep.fatal}`);
           t.skip();
           return;
         }

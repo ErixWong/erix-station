@@ -120,6 +120,31 @@ PATH=~/.local/node24/bin:$PATH npm test     # 若测试用到 await using（Node
 > 解析出的多条映射必须用**逗号**拼进 chromium 的 `--host-resolver-rules`——空格分隔会让浏览器
 > `ERR_NAME_NOT_RESOLVED`（实测，别再试第二种写法）。③ 旧名**暂作迁移期兼容输入**，移除不按版本或「世代」计时：旧名单独提供映射、或与新名冲突而被新名忽略时，两者都必须输出诊断（值相同 ⇒ 没有实际分歧，不报）；等 `seat-content` / `prompts-effective` / `llm-usage` / `user-usage` / `version-surface` 都改用 `hostResolverRules()`，并确认这些调用点之外没有集成脚本再直接解析 `E2E_HOST_MAP`，就在同一个变更里删掉 lib 的兜底、那条诊断与相应的兼容测试——**条件本身可核对**，不靠某个版本号到期。
 > 接线时注意各脚本**缺省映射的条目数本来就不同**（有的只映管理台子域），别被统一缺省值改掉行为。
+>
+> **切片 2 落地状态（#932）**：调用方共 **7 支**，现已**全部**走 lib——`admin-locale` / `admin-nav-cols`（#933）
+> 与 `seat-content` / `prompts-effective` / `llm-usage` / `user-usage` / `version-surface`（本切片；`admin-locale`
+> 的自解析在本切片收尾时才迁入 lib，**此句在此前是假的、现与代码同步**）。⚠ **调用方式并不全同**：
+> `admin-nav-cols`（连 env 参都省略、走 lib 默认的 `process.env`）与 `version-surface` **不传** `fallback`（前者有自己的
+> 默认来源、后者此前没有自有规则，二者都吃 lib 内那两条 host 的缺省串）；其余 **5 支**（`admin-locale` / `seat-content` /
+> `prompts-effective` / `llm-usage` / `user-usage`）各把**自己的原缺省串**作 `hostResolverRules(env, { fallback })` 第二参传入。三点补充：
+> ① `fallback` 只在 `E2E_RESOLVE` 与 `E2E_HOST_MAP` **都未非空提供**时取代 lib 内的缺省串；任一变量被**非空提供**
+> ⇒ `fallback` 不参与（实现里**空串按未提供处理**，见 lib `:80-81`；单测钉着这几件事）。
+> ② 这 7 支现在各有一条**总是跑**的诊断腿（`{ timeout: 60_000 }`，函数体第一件事就报兼容提示），所以旧名
+> 提示**与是否点名 `E2E_UI` 无关**都看得见（放进 UI 腿会被那条腿的早退吞掉）。③ UI 腿改成「**先分类再
+> 降级**」后，运行阶段的 `net::` 不再算环境形状——现验：把坐标指到真不通的 `192.0.2.1`，`version-surface`
+> 判红 `# fail 1 / # skipped 0`、RC=1（旧写法在这里会 skip 并拿 RC=0，就是 #878/#884 那个假通过）。⚠ 拿
+> `127.0.0.2` 当坏坐标**不成立**：Traefik 绑 `0.0.0.0` 且按 SNI 路由，它照样能命中。
+>
+> **旧名移除条件现验（#932 切片 2，本切片把 `admin-locale` 迁入 lib 后）**：判据**不是**「裸 `grep -rn E2E_HOST_MAP
+> portal/ scripts/ docs/` 只剩一行」——裸 grep 会命中注释、单测里的 `{ E2E_HOST_MAP: ... }` 字面量与本文，多行属正常。
+> 真正的判据是「**唯一的可执行读取**是 lib 里 `env.E2E_HOST_MAP` 那一处」：可重跑 `grep -rn "env\.E2E_HOST_MAP" portal/ scripts/`
+> ⇒ **只应命中 `portal/integration/lib/e2e-ui-soft.mjs:79` 一处**（调用方现全部经 `hostResolverRules()`，不再自己读旧名；
+> 单测里的旧名是 `{ E2E_HOST_MAP: ... }` 字面量、不以 `env.` 前缀出现，故不被本判据命中）⇒「7 支全改完」与
+> 「调用点之外无人可执行解析」两半都已成立。本切片**留着**兼容（lib 的 `env.E2E_HOST_MAP` 兜底 + 「本次生效/已忽略」warning
+> 文案 + 那条兼容单测）：它的验收跑就是「只给旧名、不给新名」跑一支 ⇒ 期望通过**且**诊断里出现「旧名本次生效」，删兼容等于把这条证据一起删。
+> 下一个动这块的人重跑上面那条 `env\.E2E_HOST_MAP` grep，若仍只命中 lib 一处 ⇒ 按 §1.2.2 的规矩，在同一个变更里删掉
+> **旧名 `E2E_HOST_MAP` 的兼容分支**（连同 warning 文案与那条兼容单测）——**不是**删 `{ fallback }` 这个 API（调用方
+> 靠它保留各自原缺省语义），**不按版本或世代计时**。
 
 #### 1.2.4 安全回归
 
