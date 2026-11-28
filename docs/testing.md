@@ -75,8 +75,31 @@ PATH=~/.local/node24/bin:$PATH npm test     # 若测试用到 await using（Node
 > 所以增量输出里会带基线年龄（`基线写入于 …（距今 n 分钟）`），要**存量**用 `node scripts/check-tmp-hygiene.mjs check --all`
 > （只读、不删；它按现取前缀直接数 `/tmp`，把基线里的存量也算进来）。**别把增量当总账**——`portal/test/tmp-hygiene.test.js` 的 ⑧⑨ 两格钉着这两件事。
 
-> **纯判据集成闸（#938 四轮，不进 `npm test` 主链）**：`npm run test:integration:pure` —— `node --test` 直跑 7 支活栈 e2e 脚本（admin-locale / admin-nav-cols / seat-content / llm-usage / user-usage / version-surface / prompts-effective）的**未点名腿**（不设 `E2E_UI`/`E2E_HTTP`）。**注意它不是「零副作用」闸**：这四支在模块加载就 `await gather()`（`seat-content-e2e.mjs:302`、`llm-usage-e2e.mjs:369`、`user-usage-e2e.mjs:345`、`version-surface-e2e.mjs:276`），`version-surface-e2e.mjs:193` 还无条件请求 `/api/health`，`admin-nav-cols-e2e.mjs:819-829` 总会发未认证请求 —— 有栈时它们**会真去连**。而**未点名的腿也会执行**（`E2E_HTTP` 只控制末尾的结果级哨兵，不控制腿跑不跑），其中两条会写额度：`llm-usage-e2e.mjs:476`（H2 `PUT` 预算）与 `user-usage-e2e.mjs:535`（H5 往返清预算）。所以命令里固定把两份凭据都指到一个**存在的空文件** `portal/integration/testdata/no-creds`（`ADMIN_PASSWORD_FILE=` 与 `E2E_FDE_PASSWORD_FILE=`，这是七支实际认的两个名字）。**为什么必须是空文件而不是不存在的文件**：`credFiles()` 在 env 设了的时候**只用 env 那一条、不回落到默认清单**（`user-usage-e2e.mjs:89-92`），而 `readCred()` 把空文件读成 `null`（`:230-234`，“空文件视同没有”）⇒ 凭据为缺 ⇒ 依赖登录的腿按 `probe.reasons` skip ⇒ **不会写额度**。实测这两条写腿在新闸里都是 `# SKIP`：H2/H5 之外**没有别的写**：`admin-locale` 的收尾恢复（`:878` ⇒ `:197` 的 `UPDATE users SET locale = NULL`）在 UI 腿里，未点名时该腿在 `:668-671` 早退 ⇒ 不执行。**别被日志骗了**：这条闸的输出里会出现两行 `清理没成功（不影响判据）：docker exec psql: could not connect to server`，那**不是**真去连库——是 `:925` 与 `:931` 两条纯判据用例注入的假 `runPsql`（`boom` 抛的正是这句话），实测在只有本机、库连不通的情况下也一样出现两次。`llm-usage-e2e.mjs:476`（H2）与 `user-usage-e2e.mjs:535`（H5）。**它只证明一件事：集成脚本里的纯判据断言没过期；不证明任何腿真的跑过。****用途：专抓藏在 integration 脚本里的过期断言**——根 `npm test`（`node --test` 只扫 `test/` + 语法检查）不覆盖 `portal/integration/*.mjs`，所以一支集成脚本里的旧断言可以在「根 `npm test` RC=0」的绿底下藏一整轮（#938 四轮就抓出一处：`admin-locale` 钉 `net::ERR_CONNECTION_REFUSED⇒false` 与三轮分类器相反）。判定只认退出码；要求 RC=0。
-
+> **纯判据集成闸（#938 四轮，不进 `npm test` 主链）**：`npm run test:integration:pure`
+> —— `node --test` 直跑 7 支活栈 e2e 脚本的**未点名腿**。**用途只有一件：抓藏在集成脚本里的过期断言**
+> ——根 `npm test`（`node --test` 只扫 `test/` + 语法检查，`package.json:11`）**不覆盖** `portal/integration/*.mjs`，
+> 所以一支集成脚本里与共享判据相反的旧钉，可以在「根 `npm test` RC=0」的绿底下藏一整轮（#938 四轮就抓到一处：
+> `admin-locale` 钉 `net::ERR_CONNECTION_REFUSED ⇒ false` 与三轮分类器相反）。判定只认退出码，要求 RC=0。
+>
+> **它不是只读闸——未点名也照样碰活栈**：四支在模块加载就 `await gather()`（`seat-content-e2e.mjs:302`、
+> `llm-usage-e2e.mjs:369`、`user-usage-e2e.mjs:345`、`version-surface-e2e.mjs:276`）；`version-surface-e2e.mjs:193`
+> 无条件 `GET /api/health`；`admin-nav-cols-e2e.mjs:819-832`、`llm-usage-e2e.mjs:395-405`、`user-usage-e2e.mjs:371-383`
+> 的**未认证 H0 GET** 也照样执行——其中 llm/user 两支的 H0 最多重试 3 次、单次 20s 超时（`llm-usage-e2e.mjs:147-169`、
+> `user-usage-e2e.mjs:167-188`），所以坐标是**黑洞**（不是立即拒绝）时可能撞上测试超时让 RC≠0。
+>
+> **为什么喂空凭据文件**：命令里把 `ADMIN_PASSWORD_FILE` 与 `E2E_FDE_PASSWORD_FILE`（七支实际认的这两个名字）
+> 都指到仓库内的**存在的空文件** `portal/integration/testdata/no-creds`。`credFiles()` 在 env 设了时**只用 env 那条、
+> 不回落**默认清单（`user-usage-e2e.mjs:89-92`），`readCred()`/`readPassword()` 把空内容读成 `null`（`:230-234`、
+> `llm-usage-e2e.mjs:211-218`、`version-surface-e2e.mjs:163-168`）⇒ 依赖登录的腿按 `probe.reasons` skip。
+> **写操作只有两条**（都会改额度）：`llm-usage-e2e.mjs:476`（H2）与 `user-usage-e2e.mjs:535`（H5）——实测在新闸里
+> 都是 `# SKIP`。其余写入口不执行：`admin-locale` 的 `PATCH` 与 `psql UPDATE`（`:878` ⇒ `:197`）在 UI 腿里、未点名时
+> `:668-671` 早退；`prompts-effective` 的负例 `POST` 与写入/复位 `PUT`（`:317`、`:327`、`:345`）挂在 A1–A3，未点名时
+> `gather()` 在 `:220-271` 记原因返回 ⇒ 三条都 skip。**别被日志骗**：输出里两行
+> `清理没成功（不影响判据）：docker exec psql: could not connect to server` **不是**真连库，是 `:925`/`:931` 两条
+> 纯判据用例注入的假 `runPsql`（`boom` 抛的正是这句话）。
+>
+> **所以这条闸证明的是**：集成脚本里的**纯判据断言**没过期。**它不证明任何依赖有效凭据的功能腿跑过**
+> （未认证的 H0 与 `/api/health` 仍会跑，那是另一回事）。要验功能腿必须点名 `E2E_UI=1` / `E2E_HTTP=1`。
 #### 1.2.3 集成（临时栈）
 
 临时栈起停命令见 §2.2。集成测试用 `node --test` 或独立脚本驱动，但**必须**满足 §2.2 的隔离与清理约定；判定 = 测试进程退出码 0 + 临时资源（容器/网络/数据卷）已清理（§2.2.4）。
