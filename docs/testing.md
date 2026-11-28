@@ -307,10 +307,14 @@ PATH=~/.local/node24/bin:$PATH npm test     # 若测试用到 await using（Node
 >    `SELECT state, main_model_name FROM fde_llm_bindings WHERE fde_id = <该账号 id>`（`state='active'`
 >    且 `api_key` 非空才算），或看 FDE 心跳响应里的 `models` 是否为 `null`。**不查库也能定**：run 终态的
 >    `termination.detail === 'no_llm_binding'`、执行层日志里那条 `no_llm_binding:` warn（两者同字面）。
-> 9. 开箱态可能是 `fde_onboarding` 卡在 `provision: failed`、`llm-binding` 还是 `pending`（provision 常见
+> 9. 开箱态可能是 `fde_onboarding` 卡在 `provision: failed`、`llm-binding` 还是 `pending`（provision 常见>    外不该有别的，有就先挪走再复跑（根目录 `npm ci` 只重装根 `node_modules`，不清嵌套）。
 >    成因 = gitea 侧不可达）。dev 修复手法（**不是契约**）：把 `fde_onboarding.steps` 里失败的
 >    `provision` / `materialize` 手工标 `done`，**只**重跑 `llm-binding`——`portal/src/onboarding.js` 的
 >    `retryOnboarding` 只重置**第一个**失败步骤，不先手工标就会再撞同一步。
+> 10. **重装依赖不会清掉「嵌套安装」，而嵌套的会被优先解析**（实测 261129）：`runner/node_modules/erix-agent`
+>    留着升引擎**之前**的旧版，`runner/test/` 下的用例就把引擎解析到旧版 ⇒ 5 条断言在根 `npm test` 里红，
+>    而在自带干净 `node_modules` 的 worktree 里同一批全绿——**这种红不是代码回归**。跑基线前先探：
+>    `find . -maxdepth 3 -type d -name node_modules -not -path "./node_modules/*"`；除 `portal/frontend/node_modules`
 
 ### 1.4 阶段可执行验收清单（P1 / P2 / P3）
 
