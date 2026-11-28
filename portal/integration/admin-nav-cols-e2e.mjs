@@ -839,7 +839,7 @@ test('UI 活栈管理台：#818 分组侧栏导航（15 链接 / 6 组 / 关于�
   // 点名（E2E_UI=1）时**不许**用 skip 把预检缺口吞成 rc=0：那时跳过 = 假通过。
   { skip: (!UI_ENABLED && probe.reasons.ui) || false, timeout: 300_000 }, async (t) => {
     if (!UI_ENABLED) {
-      t.diagnostic('浏览器腿要点名才跑（设 E2E_UI=1 开启；缺口令/容器会判红，soft 也不兜——E2E_UI_SOFT 只兑「坐标连不上」类环境级原因）');
+      t.diagnostic('浏览器腿要点名才跑（设 E2E_UI=1 开启。两族口径：坐标连不上 / docker / 容器 / playwright 缺项 ⇒ 可 E2E_UI_SOFT=1 降级；口令缺失、401/429/503、ETIMEDOUT…（已连接后无响应）、socket hang up ⇒ 判红）');
       t.skip();
       return;
     }

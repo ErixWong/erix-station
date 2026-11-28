@@ -75,6 +75,8 @@ PATH=~/.local/node24/bin:$PATH npm test     # 若测试用到 await using（Node
 > 所以增量输出里会带基线年龄（`基线写入于 …（距今 n 分钟）`），要**存量**用 `node scripts/check-tmp-hygiene.mjs check --all`
 > （只读、不删；它按现取前缀直接数 `/tmp`，把基线里的存量也算进来）。**别把增量当总账**——`portal/test/tmp-hygiene.test.js` 的 ⑧⑨ 两格钉着这两件事。
 
+> **纯判据集成闸（#938 四轮，不进 `npm test` 主链）**：`npm run test:integration:pure` —— `node --test` 直跑 7 支活栈 e2e 脚本（admin-locale / admin-nav-cols / seat-content / llm-usage / user-usage / version-surface / prompts-effective）的**未点名腿**（不设 `E2E_UI`/`E2E_HTTP` ⇒ 只跑纯判据与不依赖活栈的腿）。**用途：专抓藏在 integration 脚本里的过期断言**——根 `npm test`（`node --test` 只扫 `test/` + 语法检查）不覆盖 `portal/integration/*.mjs`，所以一支集成脚本里的旧断言可以在「根 `npm test` RC=0」的绿底下藏一整轮（#938 四轮就抓出一处：`admin-locale` 钉 `net::ERR_CONNECTION_REFUSED⇒false` 与三轮分类器相反）。判定只认退出码；要求 RC=0。
+
 #### 1.2.3 集成（临时栈）
 
 临时栈起停命令见 §2.2。集成测试用 `node --test` 或独立脚本驱动，但**必须**满足 §2.2 的隔离与清理约定；判定 = 测试进程退出码 0 + 临时资源（容器/网络/数据卷）已清理（§2.2.4）。
@@ -130,6 +132,7 @@ PATH=~/.local/node24/bin:$PATH npm test     # 若测试用到 await using（Node
 > `E2E_UI=1 E2E_UI_SOFT=1` + 口令错时 UI 腿静默 skip ⇒ rc=0 与真跑同色；#933/#936 立的「先分类再降级」
 > 不被推翻，本轮是在它之上**补卡「原因」这道门**。
 > **运行阶段**（浏览器已开、已在导航/点击/断言）失败一律判红——那一步 `message` 不参与判定（阶段是唯一闸）。
+> **例外清单（有诊断的合法观察 skip，不算退化、不改这条规矩）**：`admin-nav-cols` 的 `oldImage` 分支（活栈跑的是本功能之前的镜像、侧栏与用户表都不存在）会先 `t.diagnostic(...)` 点名观察再 `t.skip()`——那是「镜像世代」形状而非运行期故障，保留；它不由运行阶段判红覆盖，也不由 `assertNamedLegsRan` 兑（见下方「登记表≠实际跑过」边界）。
 > 把 `if (soft)` 排在分类**之前**就会静默吞掉运行阶段故障——这正是 #878/#884 立这条规矩的起因，
 > #933 在 `admin-nav-cols` 里又抓到一处并已修。② host-map 的变量名是 `E2E_RESOLVE`（`host=ip,host=ip`）；
 > 旧名 `E2E_HOST_MAP` **暂作迁移期兼容输入**，且**读到就必须在诊断面报出来**（静默兼容等于永远移不掉）。
@@ -236,6 +239,7 @@ PATH=~/.local/node24/bin:$PATH npm test     # 若测试用到 await using（Node
 > 还会有**额外的显式 `t.skip()`**——例如 `portal/integration/seat-content-e2e.mjs:352`（没有会话可点开）/ `:393`
 > （找不到第二台有会话的 FDE）、`portal/integration/version-surface-e2e.mjs:379`-`:380`（`fdes=[]` ⇒ A3 那句「每行都带标注」
 > 没有对象）。所以判「是不是假通过」只认 `assertNamedLegsRan` 的结果级判据与退出码，**别拿「skip 条数＝1」当口径**；
+> **已知边界（#938 四轮，本 PR 不实现，另在 issue #937 留跟进项）**：`assertNamedLegsRan` 读的是 `probe.reasons` 与腿内显式登记的降级/失败表，**不是 TAP 的实际结果** ⇒ 「登记表说跑过」不等于「真跑过」；运行期条件里的 `t.skip()`（非上述登记型）不由它兜。
 > 未点名、无坐标 ⇒ `RC=0` 且允许 skip。单测 `test/integration-e2e-ui-soft.test.js` + `portal/test/e2e-ui-soft.test.js` 钉语义
 > （未点名放行 / 点名却没登记 ⇒ 判红 /
 > 全 skip 判红 / 部分 skip 只放行环境级 / 401·429·503 不放行 / 超时的连接前-连接后归类 /

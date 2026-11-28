@@ -675,8 +675,8 @@ test('管理台语言切换：真浏览器里切英文当场生效、刷新仍�
     probe.reasons.ui = reason;
     // 点名即硬要求：环境不齐也算红（缺的是哪一样由 reason 点名）。
     // 这是**环境探测阶段**（probeUi：口令/docker/容器/模块）——`E2E_UI_SOFT` 只对这一阶段开，且还要求
-    // 原因属环境级（见 shouldSoftSkip，#938 二轮办 A 收紧）：缺口令/docker/容器/模块时 soft 也判红，
-    // 它在这一阶段只兑「坐标连不上」类原因。
+    // 原因属环境级（见 shouldSoftSkip，#938 二轮办A收紧、三轮分两族）：连通性族（坐标连不上 / docker /
+    // 容器 / playwright 缺项）可 soft 降级；口令缺失、HTTP 401/429/503、ETIMEDOUT…（已连接后无响应）、socket hang up 仍判红。
     if (shouldSoftSkip({ soft: UI_SOFT, phase: 'probe', message: reason })) {
       t.skip(`浏览器腿跑不了（已显式 E2E_UI_SOFT=1 降级）：${reason}`);
       return;
