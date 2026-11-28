@@ -113,11 +113,20 @@ PATH=~/.local/node24/bin:$PATH npm test     # 若测试用到 await using（Node
 > `portal/integration/lib/e2e-ui-soft.mjs` —— `shouldSoftSkip({ soft, phase, message })` / `uiSoft()` /
 > `hostResolverRules()`。三条口径：① `E2E_UI_SOFT=1` 只兑**环境探测阶段**（`phase: 'probe'`：口令读取、
 > docker 可用性、playwright 容器与模块在不在、解析规则能不能生效——都在真浏览器起来之前），
-> **且原因属环境级**（`message` 能被同文件 `isEnvironmentLevelReason` 认成环境级：`ECONNREFUSED` /
-> `ENOTFOUND` / `EADDRNOTAVAIL` / `EHOSTUNREACH` 与 `ETIMEDOUT…（连接未建立）`）。**不兑**：
-> `HTTP 401`（凭据不对）/ `HTTP 429`（限流）/ `HTTP 503`（服务端失败）这类服务端应答、
-> `ETIMEDOUT…（已连接后无响应）`、`socket hang up`（连接建立后被掐），以及缺口令/docker/容器/模块
-> 这类探测缺项——soft 下也判红。这是 #938 二轮办 A 的**收紧**：旧口径（≤#937）只卡阶段不看原因 ⇒
+> **且原因属环境级**（`message` 能被同文件 `isEnvironmentLevelReason` 认成环境级）。soft 的**用途**就是
+> 「确知这台机器今天跑不了活栈 ⇒ 带 `E2E_UI_SOFT=1` 降级」，所以环境级分**两族**（#938 三轮，同一个分类器、
+> 不开第二套）：**① 连通性族**——Node 连接层标记 `ECONNREFUSED` / `ENOTFOUND` / `EADDRNOTAVAIL` /
+> `EHOSTUNREACH` 与 `ETIMEDOUT…（连接未建立）`，**再加上 chromium 的连通性错误名**（`net::ERR_CONNECTION_REFUSED` /
+> `ERR_CONNECTION_TIMED_OUT` / `ERR_CONNECTION_RESET` / `ERR_EMPTY_RESPONSE` / `ERR_NAME_NOT_RESOLVED` /
+> `ERR_ADDRESS_UNREACHABLE` / `ERR_TIMED_OUT` / `ERR_INTERNET_DISCONNECTED` / `ERR_NETWORK_CHANGED`，**逐个列名、
+> 裸 `net::` 前缀不算证据**——同纪律见 `portal/integration/user-usage-e2e.mjs:806`）；**② 本机工具缺失族**——
+> `docker 不可用`、playwright 容器 `不在跑`、以及「提到 `playwright` 且同时出现 `里没有`/`缺失`/`ENOENT`」。
+> **优先级不变**：先认服务端已应答（`\bHTTP [45]\d\d\b` / `invalid_credentials` / `rate_limited` /
+> `email_send_failed`）⇒ 直接判不是环境级。**不兑（soft 下也判红）**：`HTTP 401`（凭据不对）/ `HTTP 429`
+> （限流）/ `HTTP 503`（服务端失败）这类服务端应答、`ETIMEDOUT…（已连接后无响应）`、`socket hang up`
+> （连接建立后被掐），以及**缺口令**（口令在但内容错是产品/配置形状）；`net::ERR_BLOCKED_BY_RESPONSE` /
+> `net::ERR_ABORTED`（应用侧/浏览器策略中止）与 `… ⇒ 容器腿没有对账基准` 这类真缺陷也不在名单。未识别
+> 原因**一律判红**（保守，不许悄悄兑）。这是 #938 二轮办 A 的**收紧**：旧口径（≤#937）只卡阶段不看原因 ⇒
 > `E2E_UI=1 E2E_UI_SOFT=1` + 口令错时 UI 腿静默 skip ⇒ rc=0 与真跑同色；#933/#936 立的「先分类再降级」
 > 不被推翻，本轮是在它之上**补卡「原因」这道门**。
 > **运行阶段**（浏览器已开、已在导航/点击/断言）失败一律判红——那一步 `message` 不参与判定（阶段是唯一闸）。
@@ -187,6 +196,14 @@ PATH=~/.local/node24/bin:$PATH npm test     # 若测试用到 await using（Node
 > 当时还没后缀，#938 办②起带后缀、见下两段），与 `EHOSTUNREACH`
 > 同族属「连不上」，不是服务端应答——现验 `E2E_HTTP=1 E2E_UI_SOFT=1 E2E_RESOLVE=admin.fde.erix.vip=192.0.2.1 …seat` ⇒ `RC=0`、
 > 诊断逐条点名「已软降级」；同一坐标不给 soft ⇒ `RC=1`（`ETIMEDOUT` 也判红，只有显式 soft 才降级）。
+> #938 三轮把「环境级」**补全为两族**（完整口径见本节开头「环境级分**两族**」段，此处不重复定义）：
+> 上面这两段是**连通性族**里的 Node 标记与 `ETIMEDOUT` 收窄；连通性族**另含** chromium 连通性错误名
+> （`net::ERR_CONNECTION_REFUSED` / `ERR_CONNECTION_TIMED_OUT` / `ERR_CONNECTION_RESET` / `ERR_EMPTY_RESPONSE` /
+> `ERR_NAME_NOT_RESOLVED` / `ERR_ADDRESS_UNREACHABLE` / `ERR_TIMED_OUT` / `ERR_INTERNET_DISCONNECTED` /
+> `ERR_NETWORK_CHANGED`，逐个列名、裸 `net::` 前缀不算证据；`net::ERR_BLOCKED_BY_RESPONSE` / `net::ERR_ABORTED`
+> 不算）。并**新增本机工具缺失族**：`docker 不可用`、playwright 容器 `不在跑`、「`playwright` 且出现 `里没有`/
+> `缺失`/`ENOENT`」——这正是 `E2E_UI_SOFT=1` 文案在教用户降级的那类（「这台机器今天跑不了活栈 ⇒ 带 soft 降级」）；
+> 旧版把 docker/容器缺项当判红，等于把这条退路废掉。未识别原因仍**一律判红**。
 >
 > **`ETIMEDOUT` 拆连接前/连接后（#938 办②；二轮把口径改成以实测为准，不再断言 Node 语义）**：实测现象是
 > 超时在**连接还没建立**（坏坐标/无路由，socket 静默到超时）与**已连接但对端不回数据**（服务活着却不响应）
@@ -224,6 +241,12 @@ PATH=~/.local/node24/bin:$PATH npm test     # 若测试用到 await using（Node
 > 全 skip 判红 / 部分 skip 只放行环境级 / 401·429·503 不放行 / 超时的连接前-连接后归类 /
 > 服务端应答优先拒绝与词边界（HTTP 200/302 不触发、`HTTP 401ms`/`HTTP 4000` 不再命中）/ `socket hang up` 非环境级（两面各钉）/
 > `shouldSoftSkip` 的 probe 也要看原因、空与未知文案不放行）+ `uiSoft` 回归，跑在根 `npm test`。
+> **#938 三轮补验（本机工具缺失族用 env 模拟，不改代码）**：`PLAYWRIGHT_CONTAINER=does-not-exist-xyz E2E_UI=1
+> E2E_UI_SOFT=1 …llm-usage` ⇒ `RC=0` 且诊断点名「`不在跑`…按环境形状 skip」被兑；同格**不给** soft ⇒ `RC=1`；
+> `E2E_UI=1 E2E_UI_SOFT=1` + 错口令 `seat` ⇒ `RC=1`（401 仍不兑，未破坏）；`+ 坏坐标 192.0.2.1` ⇒ `RC=0`（带
+> `连接未建立`）；`E2E_UI=1` 无 soft + 错口令 ⇒ `RC=1`。两族单测在 `test/integration-e2e-ui-soft.test.js` 逐条钉
+> 上表字面串（`docker 不可用` / `不在跑` / `playwright … 里没有` / `net::ERR_CONNECTION_REFUSED` ⇒ 兑；
+> `net::ERR_BLOCKED_BY_RESPONSE` / `net::ERR_ABORTED` / `… ⇒ 容器腿没有对账基准` / `/api/admin/version 抛错` ⇒ 判红）。
 
 #### 1.2.4 安全回归
 
