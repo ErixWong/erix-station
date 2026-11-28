@@ -236,9 +236,9 @@ async function gather() {
       probe.versionNoBaseline = `HTTP ${v.status}：${(v.text || '').slice(0, 120)}`;
     }
   } catch (err) {
-    // #938 办③：这一跳抛错时 **A2/A3 的静态 skip 谓词与哨兵登记表都读 `apiAdmin`**（见 `:322`/`:361` 的
+    // #938 办③：这一跳抛错时 **A2/A3 的静态 skip 谓词与哨兵登记表都读 `apiAdmin`**（见 `:326`/`:365` 的
     // `{ skip: probe.reasons.apiAdmin }` 与 `NAMED_HTTP_LEGS`）。以前只设 container/ui ⇒ `apiAdmin` 为空
-    // ⇒ 哨兵把 A2/A3 记成「跑过」，实际是被 `need()` 在运行时 `t.skip()` 掉的 ⇒ 假绿。三者一起设。
+    // ⇒ 哨兵把 A2/A3 记成「跑过」，实际是被 `need()`（`:284`）在运行时 `t.skip()` 掉的 ⇒ 假绿。三者一起设。
     probe.reasons.apiAdmin = `${err.message} ⇒ /api/admin/version 没拿到 ⇒ A2/A3 无基准`;
     probe.reasons.container = `${err.message} ⇒ 容器腿没有对账基准`;
     probe.reasons.ui = `${err.message} ⇒ UI 腿要用 API 读数当期望值`;
