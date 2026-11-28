@@ -274,7 +274,11 @@ async function onLogout() {
 
     <!-- 一行两列：侧栏 210px / main 各自 `overflow-y-auto`（两个滚动面，不许合并）。 -->
     <div class="flex flex-1 min-h-0">
-      <aside class="admin-side flex shrink-0 flex-col border-r border-black/10" :class="{ 'is-rail': rail, 'is-wide': anyExpanded }">
+      <!-- #929 组合态口径：**筛选优先于手动折叠**。筛着筛着把侧栏折叠掉，不该让筛出的结果消失
+           （折叠按钮在折叠态仍可见，所以这一步走得到）。`rail` 这个 ref 不动 ⇒ 清空筛选后用户的
+           折叠选择自动复原。已知不一致：折叠期间按钮的 `aria-pressed` 说的是「偏好」而不是当前
+           宽度（与折叠态组标题 caret 同一族，都记在 docs/testing.md）。 -->
+      <aside class="admin-side flex shrink-0 flex-col border-r border-black/10" :class="{ 'is-rail': rail && !filtering, 'is-wide': anyExpanded }">
         <div class="p-2">
           <input
             v-model="query"

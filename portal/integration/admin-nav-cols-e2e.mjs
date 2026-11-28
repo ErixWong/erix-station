@@ -566,7 +566,7 @@ try {
       const rect = a.getBoundingClientRect();
       return {
         text: (a.textContent || '').trim().slice(0, 24),
-        hasLabel: !!label,
+      hasLabel: !!label && !!label && (label.textContent || '').trim().length > 0,
         labelLines: lineCountOf(label),
         height: Math.round(rect.height),
       };
@@ -609,7 +609,8 @@ try {
     const aside = document.querySelector('aside.admin-side') || document.querySelector('aside');
     const isVisible = (el) => {
       const rc = el.getBoundingClientRect();
-      return el.offsetParent !== null && rc.width > 0;
+      const cs = window.getComputedStyle(el);
+      return el.offsetParent !== null && rc.width > 0 && cs.visibility === 'visible' && cs.opacity !== '0';
     };
     const subItems = [].slice.call(document.querySelectorAll('aside.admin-side ul li a.nav-item'));
     const groupTitles = [].slice.call(document.querySelectorAll('aside.admin-side [data-test^="nav-group-"]')).filter((el) => el.tagName === 'BUTTON');
@@ -690,8 +691,8 @@ try {
     const aside = document.querySelector('aside.admin-side') || document.querySelector('aside');
     const heads = [].slice.call(document.querySelectorAll('aside.admin-side [data-test^="nav-group-"]'));
     const hits = [].slice.call(document.querySelectorAll('aside.admin-side nav a[data-test="nav-link-admin-seat-content"]'));
-    const vis = hits.filter((a) => a.getClientRects().length > 0 && a.getBoundingClientRect().width > 0);
-    const box = document.querySelector('[data-test="nav-filter"]');
+    const isVisibleS4 = (el) => { const cs = window.getComputedStyle(el); return el.getClientRects().length > 0 && el.getBoundingClientRect().width > 0 && cs.visibility === 'visible' && cs.opacity !== '0'; };
+    const vis = hits.filter(isVisibleS4);
     const cur = document.querySelector('aside.admin-side [data-test="nav-group-usersSeats"]');
     return {
       railWidth: aside ? Math.round(aside.getBoundingClientRect().width) : -1,
@@ -719,6 +720,23 @@ try {
   await page.evaluate(setFilterS4, '');
   await page.waitForTimeout(400);
   r.narrowS4Cleared = await page.evaluate(measureS4);
+  // S5（#929 第二轮必修①）：组合态——**先筛选再手动折叠**，筛出的结果不该消失
+  //（折叠按钮在折叠态仍可见，这一步用户走得到）。rail 这个偏好不被清掉，所以清空筛选后
+  // 应回到用户选的 44px 图标轨。
+  await page.click('[data-test="nav-rail-toggle"]');
+  await page.waitForTimeout(300);
+  await page.evaluate(() => {
+    const box = document.querySelector('[data-test="nav-filter"]');
+    if (box) { box.value = '工位'; box.dispatchEvent(new Event('input', { bubbles: true })); }
+  });
+  await page.waitForTimeout(500);
+  r.narrowS5CollapseFilter = await page.evaluate(measureS4);
+  await page.evaluate(() => {
+    const box = document.querySelector('[data-test="nav-filter"]');
+    if (box) { box.value = ''; box.dispatchEvent(new Event('input', { bubbles: true })); }
+  });
+  await page.waitForTimeout(400);
+  r.narrowS5CollapseCleared = await page.evaluate(measureS4);
 } catch (err) {
   r.fatal = String((err && err.stack) || (err && err.message) || err).split('\n').slice(0, 3).join(' / ');
 } finally {
@@ -1045,8 +1063,21 @@ test('UI 活栈管理台：#818 分组侧栏导航（15 链接 / 6 组 / 关于�
         `S4 关键格：筛选强制展开 ⇒ 必须转可读宽轨（旧实现按显式展开态判定会收成 44 把结果藏掉）：实测 ${s4f.railWidth}`);
       assert.ok(s4f.hitCount >= 1 && s4f.visibleHits >= 1,
         `S4 关键格：筛中的链接必须真看得见（搜出来却看不见 = 搜了个空）：hitCount=${s4f.hitCount} visibleHits=${s4f.visibleHits}`);
-      assert.ok(s4f.hitWidth > 40,
-        `S4 关键格：命中链接不该被挤成图标轨宽度：实测 hitWidth=${s4f.hitWidth}`);
+      assert.ok(s4f.hitWidth >= 100,
+        `S4 关键格：命中链接应是宽轨里的完整一行（44px 图标轨本身就能过 >40 这个阈值，所以收紧到 100）：实测 hitWidth=${s4f.hitWidth}`);
+      // 筛选态下 isExpanded() 强制 true ⇒ 这一格要的就是「强制展开确实生效」
+      assert.equal(s4f.currentGroupExpanded, 'true',
+        `S4：筛选态当前组标题的 aria-expanded 应为 true（强制展开），实测 ${s4f.currentGroupExpanded}`);
+      // S5 组合态：先筛选再手动折叠，结果仍须可读；清空后回到用户选的折叠态
+      const s5f = rep.narrowS5CollapseFilter || {};
+      assert.ok(s5f.railWidth >= 202 && s5f.railWidth <= 218,
+        `S5 组合态：筛着的时候手动折叠不该让侧栏收成 44（否则筛出的结果当场消失）：实测 ${s5f.railWidth}`);
+      assert.ok(s5f.visibleHits >= 1 && s5f.hitWidth >= 100,
+        `S5 组合态：命中链接仍须真看得见且是完整一行：visibleHits=${s5f.visibleHits} hitWidth=${s5f.hitWidth}`);
+      const s5x = rep.narrowS5CollapseCleared || {};
+      assert.ok(s5x.railWidth >= 32 && s5x.railWidth <= 60,
+        `S5 组合态：清空筛选后应复原用户的折叠选择（回到 44px 图标轨）：实测 ${s5x.railWidth}`);
+
       const s4x = rep.narrowS4Cleared || {};
       assert.equal(s4x.expandedHeads, 0, `S4 收尾：清空后不该有展开组：实测 ${s4x.expandedHeads}`);
       assert.ok(s4x.railWidth >= 32 && s4x.railWidth <= 60,
