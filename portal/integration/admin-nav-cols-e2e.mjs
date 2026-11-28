@@ -534,8 +534,11 @@ try {
 
   // 窄视口（#817/#818 的横向溢出与滚动面在窄屏才暴露）。
   await page.setViewportSize({ width: cfg.narrowWidth, height: 900 });
-  // 归零（放在**开头**，不放结尾）：rail 与 expanded 都是持久化偏好，上一轮跑到一半 abort 就
-  // 轮不到收尾清理，于是「红」会自我延续——那种红是状态泄漏，不是产品缺陷。
+  // 归零放在**开头**：让 S1 的前置在**本次 run 内**是确定的——同一次 run 里 S4 会把所有组收干净，
+  // 谁将来调整步骤顺序就会踩到。别把它理解成「防跨 run 泄漏」：展开态存 localStorage，而每条腿都
+  // 用 browser.newContext() 开全新上下文，跨 run 根本不共享（我原先写的「上一轮泄漏会自我延续」是
+  // 误判，那三次「S1 红在 44」的真因是变异镜像建错了：规则写进 .is-wide 的花括号里成了 CSS 嵌套，
+  // 把 'width: 210px' 吞掉）。坐标与结论见 #929。
   r.narrowNormalize = await page.evaluate(async () => {
     const sleep = (ms) => new Promise((res) => setTimeout(res, ms));
     const toggle = () => document.querySelector('[data-test="nav-rail-toggle"]');
@@ -793,8 +796,9 @@ try {
   });
   await page.waitForTimeout(400);
   r.narrowS5CollapseCleared = await page.evaluate(measureS4);
-  // 收尾必须把状态擦干净：rail 是持久化的偏好，S5 结束时它仍是「折叠」会让**下一次**跑的
-  // S1 前置（窄屏默认宽轨）当场不成立——那种红是状态泄漏，不是产品缺陷。
+  // 收尾把折叠态拨回去：让这条腿结束时应用回到它进来时的状态（本次 run 内的后续步骤、以及
+  // 将来追加在这一行之后的判据，都不该被 S5 留下的折叠态影响）。跨 run 不会传染（见上面归零
+  // 那段的第一条），但「腿自己收尾」这条纪律要留住。
   await page.evaluate(() => {
     const b = document.querySelector('[data-test="nav-rail-toggle"]');
     if (b) b.click();
