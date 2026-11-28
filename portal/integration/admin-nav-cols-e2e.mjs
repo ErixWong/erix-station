@@ -578,6 +578,8 @@ try {
     const groupTitles = [].slice.call(document.querySelectorAll('aside.admin-side [data-test^="nav-group-"]')).filter((el) => el.tagName === 'BUTTON');
     return {
       railWidth: aside ? Math.round(aside.getBoundingClientRect().width) : -1,
+      docScrollWidth: document.documentElement.scrollWidth,
+      innerWidth: window.innerWidth,
       subItemCount: subItems.length,
       visibleSubItems: subItems.filter(isVisible).map((a) => (a.textContent || '').trim().slice(0, 24)),
       groupTitleCount: groupTitles.length,
@@ -955,6 +957,11 @@ test('UI 活栈管理台：#818 分组侧栏导航（15 链接 / 6 组 / 关于�
         `S2 折叠态所有组内子项行须按 CSS 隐藏（offsetParent null 或 rect 宽 0）：实测仍可见=${JSON.stringify((s2.visibleSubItems || []).slice(0, 4))}`);
       assert.ok(s2.groupTitleCount === 6,
         `S2 六个组标题须可见可点，实测 ${JSON.stringify(s2.groupTitleCount)}`);
+      // #818 那条「窄轨不得把页面撑出横向滚动」在方案(b) 下挂在**折叠态**上
+      //（窄屏默认态已是宽轨，由 S1 自己管）。S2 早就量了 docScrollWidth，
+      // 但量而不判就是死数据 —— 补上断言，否则这条回归没人守。
+      assert.ok(s2.docScrollWidth <= s2.innerWidth + 1,
+        `S2 折叠成 44px 图标轨后页面不得横向溢出：scrollWidth=${s2.docScrollWidth} > innerWidth=${s2.innerWidth}`);
       assert.ok(Array.isArray(s2.hiddenGroupTitles) && s2.hiddenGroupTitles.length === 0,
         `S2 组标题不应被隐藏，实测被藏=${JSON.stringify(s2.hiddenGroupTitles)}`);
 
