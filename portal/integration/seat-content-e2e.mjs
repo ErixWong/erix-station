@@ -151,6 +151,10 @@ function httpRequest(urlStr, { method = 'GET', body, headers = {}, timeoutMs = 1
   const transport = secure ? https : http;
   const allHeaders = { ...(body === undefined ? {} : { 'Content-Type': 'application/json' }), ...headers, Host: u.host };
   return new Promise((resolve, reject) => {
+    // #938 办②：`req.setTimeout` 在**连接未建立**（坏坐标/无路由，静默到超时）与**已连接但对端不回数据**
+    // 两种情形给出同一条消息 ⇒ soft 会把「服务活着却不响应」当环境级放行。记一个 connected 标志，
+    // 把超时拆成两种可 grep 的形态（lib 只把「连接未建立」当环境级）。
+    let connected = false;
     const req = transport.request({
       hostname: HOST_MAP[u.hostname] || u.hostname,
       port: u.port || (secure ? 443 : 80),
@@ -168,7 +172,12 @@ function httpRequest(urlStr, { method = 'GET', body, headers = {}, timeoutMs = 1
       }));
       res.on('error', reject);
     });
-    req.setTimeout(timeoutMs, () => req.destroy(new Error(`ETIMEDOUT ${timeoutMs}ms`)));
+    req.on('socket', (s) => {
+      s.once('connect', () => { connected = true; });
+      // 复用连接（keep-alive 池）不再触发 `connect` ⇒ `connecting === false` 直接算已连接。
+      if (s.connecting === false) connected = true;
+    });
+    req.setTimeout(timeoutMs, () => req.destroy(new Error(`ETIMEDOUT ${timeoutMs}ms${connected ? '（已连接后无响应）' : '（连接未建立）'}`)));
     req.on('error', reject);
     if (body !== undefined) req.end(JSON.stringify(body)); else req.end();
   });

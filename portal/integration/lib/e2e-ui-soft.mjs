@@ -50,10 +50,36 @@ const ENV_NETWORK_MARKERS = [
   'socket hang up',
 ];
 
-/** reason 里是否出现环境级网络故障标记（先分类，别在分类前 `if (soft)` 直接放行——#933 抓过的错）。 */
+// #938 办④：服务端**已经应答**的信号。它们是「服务端答了话、只是答的是错」的形状，与「连不上」
+// 互斥，所以优先级**高于**上面的环境级标记：`ENV_NETWORK_MARKERS` 是子串匹配，一条 reason 里只要同时
+// 出现网络标记与 `HTTP 4xx/5xx`（封装把状态码与网络错拼进同一句就会这样），子串匹配会让环境标记胜出
+// ⇒ `E2E_UI_SOFT=1` 把服务端应答放行掉。故先判这一组并直接认定「不是环境级」。
+const SERVER_ANSWERED_MARKERS = ['invalid_credentials', 'rate_limited', 'email_send_failed'];
+const SERVER_ANSWERED_STATUS = /HTTP 4\d\d|HTTP 5\d\d/;
+
+/** reason 里是否出现「服务端已应答」信号（状态码 4xx/5xx 或项目自定义的错误码名）。 */
+function isServerAnsweredReason(s) {
+  return SERVER_ANSWERED_STATUS.test(s) || SERVER_ANSWERED_MARKERS.some((m) => s.includes(m));
+}
+
+/**
+ * reason 里是否出现环境级网络故障标记（先分类，别在分类前 `if (soft)` 直接放行——#933 抓过的错）。
+ * 两条收窄（都是 #938）：
+ *  1. **优先拒绝**：只要同时出现服务端已应答信号（4xx/5xx / `invalid_credentials` / `rate_limited` /
+ *     `email_send_failed`）就**不是**环境级，无论有没有网络标记。
+ *  2. **超时只认连接未建立**：封装把 `ETIMEDOUT` 拆成 `ETIMEDOUT 20000ms（连接未建立）` 与
+ *     `ETIMEDOUT 20000ms（已连接后无响应）` 两种可 grep 的形态——前者是坏坐标/无路由（环境级），
+ *     后者是服务活着却不响应（一律判红，与 soft 无关）。没带后缀的裸 `ETIMEDOUT` 分不清是哪一种，
+ *     保守按「不是环境级」处理：分不清就不放行。
+ */
 function isEnvironmentLevelReason(reason) {
   const s = String(reason || '');
-  return ENV_NETWORK_MARKERS.some((m) => s.includes(m));
+  if (isServerAnsweredReason(s)) return false;
+  return ENV_NETWORK_MARKERS.some((m) => {
+    if (!s.includes(m)) return false;
+    if (m === 'ETIMEDOUT') return s.includes('连接未建立');
+    return true;
+  });
 }
 
 /**
@@ -67,6 +93,8 @@ function isEnvironmentLevelReason(reason) {
  *
  * 语义（与 #933/#936 已立的裁决同形：**先分类再决定降级**）：
  *  1. `!requested` ⇒ 什么都不做：未点名允许 skip（本地没有活栈也得能跑 `npm test`）。
+ *  1b. `requested` 但**登记表为空**（`legs` 省略或 `[]`）⇒ **判红**（#938 办①）：这时 `ranLegs=[]` 且
+ *     `failures=[]` ⇒ `ok` 恒真 = 判据空转、等于没写，正是本单要根除的「rc=0 与真跑同色」形状。
  *  2. `requested` 且**所有** leg 都没跑（全 skip、也没被合法降级）⇒ 判红；消息逐条列 `name`+`reason`，
  *     能看见 `HTTP 401 invalid_credentials` / `429 rate_limited` / `503 email_send_failed` 这类服务端信号。
  *  3. `requested` 且部分 skip：每条被 skip 的 leg **先**判原因是否环境级，**再**叠加 `E2E_UI_SOFT` 开关——
@@ -79,13 +107,23 @@ function isEnvironmentLevelReason(reason) {
  */
 export function assertNamedLegsRan({ requested = false, phase, legs = [], soft = uiSoft() } = {}) {
   const label = phase === 'ui' ? 'UI' : 'HTTP';
-  const ranLegs = legs.filter((l) => !l.skipped);
+  const legList = Array.isArray(legs) ? legs : [];
+  const ranLegs = legList.filter((l) => !l.skipped);
   // (1) 未点名 ⇒ 什么都不做（未点名允许 skip）。
   if (!requested) return { ok: true, ran: ranLegs.length, downgraded: [], failures: [], message: '' };
 
+  // (1b) 点名了却一条腿都没登记 ⇒ 判红（#938 办①）。
+  if (legList.length === 0) {
+    return {
+      ok: false, ran: 0, downgraded: [], failures: [],
+      message: `${label} 腿被点名（E2E_${label}=1）却**一条腿都没登记**（legs 省略或 []）⇒ 登记为空 ⇒ 判据空转，等于没写：`
+        + '没有一条腿被核对过，rc=0 与真跑同色 = 假通过。把该支每条被点名的腿都登记进来（name + skipped + reason）。',
+    };
+  }
+
   const downgraded = [];
   const failures = [];
-  for (const leg of legs.filter((l) => l.skipped)) {
+  for (const leg of legList.filter((l) => l.skipped)) {
     // 先分类：这条 skip 的原因是不是环境级（与 soft 无关地先算出来）。
     const envLevel = isEnvironmentLevelReason(leg.reason);
     // 再决定降级：soft 开关走 shouldSoftSkip（本检查里这些都是探测阶段产生的 skip，恒传 'probe'）。
