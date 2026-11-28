@@ -79,7 +79,7 @@ test('语义4 401 / 429 / 503 一律判红，E2E_UI_SOFT=1 也不放行', () => 
 });
 
 test('语义4b 环境级 marker 集合逐个认（ECONNREFUSED/ENOTFOUND/EADDRNOTAVAIL/EHOSTUNREACH/socket hang up），soft 下都放行', () => {
-  for (const marker of ['ECONNREFUSED', 'ENOTFOUND', 'EADDRNOTAVAIL', 'EHOSTUNREACH', 'socket hang up']) {
+  for (const marker of ['ECONNREFUSED', 'ENOTFOUND', 'EADDRNOTAVAIL', 'EHOSTUNREACH', 'ETIMEDOUT', 'socket hang up']) {
     const legs = [
       { name: 'ran', skipped: false, reason: '' },
       { name: `skip:${marker}`, skipped: true, reason: `fetch 失败：${marker} 192.0.2.1:9443` },

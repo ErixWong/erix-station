@@ -35,15 +35,18 @@ export function uiSoft(env = process.env) {
   return env.E2E_UI_SOFT === '1';
 }
 
-// #937：合法软降级**只认环境级**网络故障——连不上/找不到主机/无路由/连接被挂断。
+// #937：合法软降级**只认环境级**网络故障——连不上/找不到主机/无路由/连接被挂断/**连不上而超时**。
 // 这是「环境没起或坐标指错」的形状，不是产品坏了；与之相对，401（凭据不对）/ 429（限流）/
 // 503（服务端失败，如 email_send_failed）都是服务端**已经应答**的信号，点名要跑就必须判红。
-// 用子串匹配（reason 是人读的中文串，里面夹着 `HTTP 401 invalid_credentials` 这类信号）。
+// `ETIMEDOUT` 是坏坐标（如 `192.0.2.1` TEST-NET，无路由 ⇒ connect 到超时）的实际形状——与 `EHOSTUNREACH`
+// 同族，属「连不上」而非服务端应答；非 soft 时这类 skip 照样判红（只是显式 `E2E_UI_SOFT=1` 才降级）。
+// 用子串匹配（reason 是人读的中文串，里面夹着 `HTTP 401 invalid_credentials` / `ETIMEDOUT 20000ms` 这类信号）。
 const ENV_NETWORK_MARKERS = [
   'ECONNREFUSED',
   'ENOTFOUND',
   'EADDRNOTAVAIL',
   'EHOSTUNREACH',
+  'ETIMEDOUT',
   'socket hang up',
 ];
 

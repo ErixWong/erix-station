@@ -146,6 +146,41 @@ PATH=~/.local/node24/bin:$PATH npm test     # 若测试用到 await using（Node
 > **旧名 `E2E_HOST_MAP` 的兼容分支**（连同 warning 文案与那条兼容单测）——**不是**删 `{ fallback }` 这个 API（调用方
 > 靠它保留各自原缺省语义），**不按版本或世代计时**。
 
+##### 点名口径与「点名却整腿静默 skip」假通过（#937，活栈 e2e 结果级判据）
+
+> **点名口径**（哪支信号点哪条腿）：`E2E_UI=1` 点 **UI 腿**（真浏览器，走 `probeUi` + `shouldSoftSkip` 的
+> probe/run 分类）；`E2E_HTTP=1` 点 **HTTP 腿**（依赖登录的只读/往返端点）。未点名都允许 skip——本地
+> 没有活栈也得能跑 `npm test`，别把本地闸搞挂。
+>
+> **哨兵核不出「口令文件在但内容错」**：四支（`seat-content` / `llm-usage` / `user-usage` / `version-surface`）
+> 原有的「哨兵」用例只断言 `CRED_PASSWORD !== null`（文件**在不在**）。`ADMIN_PASSWORD_FILE` 指到一个存在
+> 但内容错的口令文件时，哨兵过了，可登录返回 `HTTP 401 invalid_credentials` ⇒ 全部依赖登录的 HTTP 用例按
+> `probe.reasons[leg]` **静默 skip** ⇒ `# fail 0 / rc=0`，与真跑同色 = 假通过（#937 现验：`ADMIN_PASSWORD_FILE=/tmp/wrongpw
+> E2E_HTTP=1 node --test portal/integration/seat-content-e2e.mjs` 修前 `# pass 2 / # fail 0 / # skipped 10 / RC=0`）。
+>
+> **修法＝一条可复用结果级判据**（四支共用，别再抄四份）：`lib/e2e-ui-soft.mjs` 的
+> `assertNamedLegsRan({ requested, phase, legs:[{name,skipped,reason}], soft })`，四支各在末尾加一条**总是跑**
+> 的检查用例（不受 `E2E_UI`/`E2E_HTTP` 早退影响，照 §1.2.3 那条 H0 诊断腿的写法），把该支各 HTTP 腿的
+> `{name, skipped: !!probe.reasons[key], reason: probe.reasons[key]}` 汇总传入；腿名点名到具体端点（别只报「HTTP 腿」）。
+> 语义（与 #933/#936 同形：**先分类再决定降级**，`if (soft)` 不写在分类之前）：
+> ① `!requested` ⇒ 什么都不做；② 点名且整腿一条没跑 ⇒ 判红，逐条列 `name`+`reason`（看得见 `HTTP 401` /
+> `429 rate_limited` / `503 email_send_failed`）并说明「整腿静默 skip ⇒ rc=0 与真跑同色 = 假通过」；③ 点名且部分
+> skip ⇒ 每条 skip 先判原因是否环境级、再叠加 `E2E_UI_SOFT`——**只有**「`E2E_UI_SOFT=1` 且原因环境级」才放行并
+> `diagnostic` 点名放行了哪条；**401（凭据不对）/ 429（限流）/ 503 一律红，不降级**。这是加在 `shouldSoftSkip`
+> 之上的结果级检查，不改其 `phase:'probe'|'run'` 语义（回归单测钉着）。
+>
+> **合法软降级的环境级边界**：`ECONNREFUSED` / `ENOTFOUND` / `EADDRNOTAVAIL` / `EHOSTUNREACH` / `ETIMEDOUT` /
+> `socket hang up`。其中 `ETIMEDOUT` 是 #937 实机补进来的：把坐标指到真不通的 `192.0.2.1`（TEST-NET，无路由），
+> HTTP 腿 fetch 报的是 `… 连不上：ETIMEDOUT 20000ms`（connect 到超时），与 `EHOSTUNREACH` 同族属「连不上」，
+> 不是服务端应答——现验 `E2E_HTTP=1 E2E_UI_SOFT=1 E2E_RESOLVE=admin.fde.erix.vip=192.0.2.1 …seat` ⇒ `RC=0`、
+> 诊断逐条点名「已软降级 ← …ETIMEDOUT 20000ms」；同一坐标不给 soft ⇒ `RC=1`（`ETIMEDOUT` 也判红，只有显式 soft 才降级）。
+>
+> **现验两面**（只认退出码）：错口令 `seat` ⇒ `RC=1`（全 skip「假通过」分支）；错口令 `version-surface` ⇒ `RC=1`
+> （部分 skip 分支：`A1 /api/health` 不依赖口令仍跑，红点走「不能用 skip 冒充通过」而非「假通过」）；正常栈
+> 四支 `E2E_HTTP=1` 各 `RC=0`、依赖登录的 HTTP 腿全真跑（每条脚本仍剩 1 条 skip＝未点名的 UI 腿，属合法 skip，
+> 不是静默假通过）；未点名、无坐标 ⇒ `RC=0` 且允许 skip。单测 `test/integration-e2e-ui-soft.test.js` 钉四条语义
+> （未点名放行 / 全 skip 判红 / 部分 skip 只放行环境级 / 401·429·503 不放行）+ `shouldSoftSkip`/`uiSoft` 回归，跑在根 `npm test`。
+
 #### 1.2.4 安全回归
 
 安全回归用例（§3.1/§3.2）**不能只写单测**——它们验证的是「容器网络/宿主防火墙/边缘认证」的真实行为，必须在真实 docker 网络与真实 Traefik/portal 栈上跑。本机可跑的部分用真容器验证（本机 docker 组 quirk 与绕过命令见冷层）；目标环境事实部分（如宿主是否真的跑了 `gitea:3000`/`mssql:1433`/`portainer:9000`）必须**目标环境实测**（topology §6.1「验收矩阵（目标环境实测，逐项打勾）」）。
