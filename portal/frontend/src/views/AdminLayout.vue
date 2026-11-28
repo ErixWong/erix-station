@@ -176,7 +176,10 @@ const expanded = ref<string[]>(readExpanded() ?? [groupOf(route.name)].filter((i
 // #929 方案(b)：窄屏下「有任一组展开」⇒ 侧栏临时按宽轨渲染（子项文字可读）；
 // 全部收起（媒体查询命中且未展开任何组）或手动折叠（is-rail）⇒ 44px 纯图标轨，
 // 子项行按 CSS 隐藏但**仍在 DOM 里**（「15 条链接一个不少」判据不受影响）。
-const anyExpanded = computed(() => expanded.value.length > 0);
+// ⚠ 必须与 `isExpanded()` 同一口径：筛选态**强制全展开**（见 `isExpanded`），只看
+// `expanded.value` 会在「窄屏 + 筛选 + 恰好没有显式展开的组」时判成收起轨，把筛选结果当场藏掉
+// （评审现验：搜出来却看不见，等于搜了个空）。
+const anyExpanded = computed(() => filtering.value || expanded.value.length > 0);
 
 function persistExpanded(): void {
   writeExpanded(expanded.value);

@@ -552,7 +552,11 @@ try {
     // ⚠ 这段在 String.raw 体内：体内出现反引号会当场截断容器脚本（宿主文件仍 rc 0）。
     const lineCountOf = (el) => {
       if (!el) return -1;
-      const rc = el.getClientRects();
+      // 必须用 Range 取**文本行盒**：nav-label 是 display:flex 的 <a> 的直接子项，作为 flex item
+      // 会被块化，对它本身调 getClientRects 只拿到一个元素盒，两行也报一行（评审现验）。
+      const range = document.createRange();
+      range.selectNodeContents(el);
+      const rc = range.getClientRects();
       const tops = {};
       for (let i = 0; i < rc.length; i++) tops[Math.round(rc[i].top)] = 1;
       return Object.keys(tops).length;
@@ -569,9 +573,28 @@ try {
     });
     // 结构判据管全部 14 项（收起的组里子项没有盒子，几何判据对它无意义）；几何判据只管
     // **可见**项（height > 0），并要求确有可见项，否则「全都看不见」会假绿。
+    // 「可见」不能算全部组：当前组的子项没渲染、只剩别组两项也能过（评审现验）。
+    // 从 aria-current="page" 那条链接往上找到它所属的 ul，只认这一组里的子项。
+    const cur = document.querySelector('aside.admin-side nav a[aria-current="page"]');
+    const curUl = cur && cur.closest ? cur.closest('ul') : null;
+    const curRows = curUl
+      ? [].slice.call(curUl.querySelectorAll('a.nav-item')).map((a) => {
+          const label = a.querySelector('.nav-label');
+          return {
+            text: (a.textContent || '').trim().slice(0, 24),
+            hasLabel: !!label,
+            visible: a.getClientRects().length > 0,
+            lines: lineCountOf(label),
+            height: Math.round(a.getBoundingClientRect().height),
+          };
+        })
+      : [];
     return {
       railWidth: aside ? Math.round(aside.getBoundingClientRect().width) : -1,
       itemCount: rows.length,
+      currentGroupRows: curRows,
+      currentGroupVisible: curRows.filter((x) => x.visible).length,
+      currentGroupBad: curRows.filter((x) => x.visible && (!x.hasLabel || x.lines !== 1 || x.height > 32)),
       visibleCount: rows.filter((x) => x.height > 0).length,
       missingLabel: rows.filter((x) => !x.hasLabel).map((x) => x.text),
       badVisible: rows.filter((x) => x.height > 0 && (x.labelLines !== 1 || x.height > 32)),
@@ -612,7 +635,9 @@ try {
     return {
       railWidth: aside ? Math.round(aside.getBoundingClientRect().width) : -1,
       present: !!label,
-      visible: !!label && (label.offsetParent !== null || (!!cs && cs.position === 'absolute')),
+      // 旧的「|| position 是 absolute」会空判可见：display:none 时计算样式仍是 absolute（评审现验）。
+      visible: !!label && cs.display !== 'none' && label.getClientRects().length > 0
+        && label.getBoundingClientRect().width > 0,
       labelRects: label ? label.getClientRects().length : -1,
       whiteSpace: cs ? cs.whiteSpace : '',
       position: cs ? cs.position : '',
@@ -649,6 +674,34 @@ try {
       railWidth: aside ? Math.round(aside.getBoundingClientRect().width) : -1,
     };
   });
+
+  // S4（#929 评审必修①）：窄屏 + 全部收起 ⇒ 先是图标轨；**输入筛选词**后 isExpanded()
+  // 强制全展开，侧栏必须转成可读宽轨，否则「搜出来却看不见」。
+  r.narrowS4Before = await page.evaluate(() => {
+    const heads = [].slice.call(document.querySelectorAll('aside.admin-side [data-test^="nav-group-"]'));
+    heads.forEach((b) => { if (b.getAttribute('aria-expanded') === 'true') b.click(); });
+    const aside = document.querySelector('aside.admin-side') || document.querySelector('aside');
+    return {
+      railWidth: aside ? Math.round(aside.getBoundingClientRect().width) : -1,
+      stillExpanded: heads.filter((b) => b.getAttribute('aria-expanded') === 'true').length,
+    };
+  });
+  await page.waitForTimeout(300);
+  await page.fill('[data-test="nav-filter"]', '证书');
+  await page.waitForTimeout(500);
+  r.narrowS4Filter = await page.evaluate(() => {
+    const aside = document.querySelector('aside.admin-side') || document.querySelector('aside');
+    const hits = [].slice.call(document.querySelectorAll('aside.admin-side nav a[data-test="nav-link-admin-tls"]'));
+    const vis = hits.filter((a) => a.getClientRects().length > 0 && a.getBoundingClientRect().width > 0);
+    return {
+      railWidth: aside ? Math.round(aside.getBoundingClientRect().width) : -1,
+      hitCount: hits.length,
+      visibleHits: vis.length,
+      hitWidth: vis.length ? Math.round(vis[0].getBoundingClientRect().width) : -1,
+    };
+  });
+  await page.fill('[data-test="nav-filter"]', '');
+  await page.waitForTimeout(300);
 
   await page.click('[data-test="nav-rail-toggle"]');
   await page.waitForTimeout(200);
@@ -959,8 +1012,24 @@ test('UI 活栈管理台：#818 分组侧栏导航（15 链接 / 6 组 / 关于�
         `S1 组内子项须在 DOM 里（≥14，实测 ${JSON.stringify(s1.itemCount)}）`);
       assert.ok(Array.isArray(s1.missingLabel) && s1.missingLabel.length === 0,
         `S1 每个子项都必须渲染 span.nav-label（#929 的标记根因，收起的组也算）：缺标签的项=${JSON.stringify((s1.missingLabel || []).slice(0, 4))}`);
+      // S4：全部收起时是图标轨；一筛选就必须转可读宽轨，且命中的那条链接真看得见。
+      const s4b = rep.narrowS4Before || {};
+      assert.ok(s4b.railWidth >= 32 && s4b.railWidth <= 60,
+        `S4 全部收起应是 44px 图标轨（筛选前）：实测 ${s4b.railWidth}`);
+      assert.equal(s4b.stillExpanded, 0, `S4 应已把所有组收起，实测仍展开 ${s4b.stillExpanded} 组`);
+      const s4f = rep.narrowS4Filter || {};
+      assert.ok(s4f.railWidth >= 202 && s4f.railWidth <= 218,
+        `S4 窄屏筛选态必须转成可读宽轨（#929 评审必修①：is-wide 要与 isExpanded 同口径）：实测 ${s4f.railWidth}`);
+      assert.ok(s4f.hitCount >= 1 && s4f.visibleHits >= 1,
+        `S4 筛选命中的链接必须真看得见（搜出来却看不见 = 搜了个空）：实测 hitCount=${s4f.hitCount} visibleHits=${s4f.visibleHits}`);
+      assert.ok(s4f.hitWidth > 40,
+        `S4 命中的链接不能被挤成图标轨宽度（宽轨道里应是完整一行）：实测 hitWidth=${s4f.hitWidth}`);
       assert.ok(s1.visibleCount >= 2,
-        `S1 当前组应确有可见子项（否则几何判据空转）：实测 visibleCount=${s1.visibleCount}`);
+        `S1 侧栏应确有可见子项（否则几何判据空转）：实测 visibleCount=${s1.visibleCount}`);
+      assert.ok(s1.currentGroupVisible >= 2,
+        `S1 **当前组**（aria-current 所属 ul）必须有 ≥2 条可见子项，否则「宽轨可读」这条没被量到：实测 ${s1.currentGroupVisible}，整组=${JSON.stringify((s1.currentGroupRows || []).slice(0, 3))}`);
+      assert.ok(Array.isArray(s1.currentGroupBad) && s1.currentGroupBad.length === 0,
+        `S1 当前组可见子项必须标签存在、行盒数 = 1（Range 取的文本行盒）且 <a> 高 ≤32：不合格=${JSON.stringify((s1.currentGroupBad || []).slice(0, 3))}`);
       assert.ok(Array.isArray(s1.badVisible) && s1.badVisible.length === 0,
         `S1 可见子项标签必须单行（按 top 归并的行盒数 = 1，bidi 混排不算多行）且 <a> 高 ≤32（#929「逐字竖排」直接反证）：不合格行=${JSON.stringify((s1.badVisible || []).slice(0, 4))}`);
       assert.ok(s1.docScrollWidth <= s1.innerWidth + 1,
