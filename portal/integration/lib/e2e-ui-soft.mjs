@@ -64,12 +64,17 @@ function parseResolveEntries(raw) {
  * 若两个变量**同时存在且不同**：只用 `E2E_RESOLVE`，并在返回结构里给一条 `warning`
  * （旧名已忽略的提示）——纯函数、不写 stdout、不在模块加载时打印，由调用方决定要不要提示。
  *
+ * 第二参 `{ fallback }`（#932 切片 2）：调用方各自的缺省映射串并不全同（有的只映 admin，有的 admin+station），
+ * 所以**不统一各脚本的缺省串**——调用方把自己的原缺省串作为 `fallback` 传进来，只有在 `E2E_RESOLVE` 与
+ * `E2E_HOST_MAP` **都不存在**时才取代模块内的 `DEFAULT_RESOLVE`；只要任一环境变量在，`fallback` 就不参与。
+ * 不传第二参 ⇒ 行为与切片 1 逐字一致（仍用 `DEFAULT_RESOLVE`）。
+ *
  * 返回 `{ rules, entries, warning }`：
  *  - `rules`  给 chromium 的 `--host-resolver-rules` 串，形如 `MAP a 1.2.3.4,MAP b 5.6.7.8`（逗号连接）；
  *  - `entries` 解析后的 `[{host, ip}]`（供宿主 HTTP 腿按 host 找映射 IP、以及给人看的诊断复用）；
  *  - `warning` 旧名被忽略的提示串，否则 `null`。
  */
-export function hostResolverRules(env = process.env) {
+export function hostResolverRules(env = process.env, { fallback } = {}) {
   const resolve = env.E2E_RESOLVE;
   const legacy = env.E2E_HOST_MAP;
   const hasResolve = resolve !== undefined && resolve !== '';
@@ -88,7 +93,8 @@ export function hostResolverRules(env = process.env) {
     // 移除它的时机无限推迟（没人知道还有谁在用）。
     warning = 'E2E_HOST_MAP（旧名）本次生效：请改用 E2E_RESOLVE（旧名只作迁移期兼容）';
   } else {
-    raw = DEFAULT_RESOLVE;
+    // 两者皆无 ⇒ 调用方自带的缺省串优先；没传才退回模块内的 DEFAULT_RESOLVE。
+    raw = (fallback !== undefined && fallback !== '') ? fallback : DEFAULT_RESOLVE;
   }
 
   const entries = parseResolveEntries(raw);

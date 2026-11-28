@@ -104,3 +104,47 @@ test('hostResolverRules: 两者皆无 ⇒ 缺省两条 host 映到 127.0.0.1', (
     { host: 'station.fde.erix.vip', ip: '127.0.0.1' },
   ]);
 });
+
+// ---- #932 切片 2：第二参 { fallback } ----
+
+// ⑦ 传了 fallback 且两个环境变量都不在 ⇒ 用调用方自己的缺省串（而不是 DEFAULT_RESOLVE）。
+// 各脚本原缺省串并不全同（有的只映 admin），所以不能为了少加参数而统一缺省串。
+test('hostResolverRules: 传 fallback 且两者皆无 ⇒ 用 fallback 取代 DEFAULT_RESOLVE', () => {
+  const r = hostResolverRules({}, { fallback: 'admin.only.example=10.20.30.40' });
+  assert.equal(r.rules, 'MAP admin.only.example 10.20.30.40');
+  assert.deepEqual(r.entries, [{ host: 'admin.only.example', ip: '10.20.30.40' }]);
+  assert.equal(r.warning, null, 'fallback 是调用方自带缺省串，与旧名无关 ⇒ 不该报 warning');
+  // 多条 fallback 仍逗号连接、仍丢弃非法条目。
+  const r2 = hostResolverRules({}, { fallback: 'a.example=1.1.1.1,bogus,b.example=2.2.2.2' });
+  assert.equal(r2.rules, 'MAP a.example 1.1.1.1,MAP b.example 2.2.2.2');
+});
+
+// ⑧ 不传 fallback（或传空）⇒ 仍用模块内 DEFAULT_RESOLVE（切片 1 行为逐字不变）。
+test('hostResolverRules: 不传 fallback ⇒ 仍用 DEFAULT_RESOLVE（与切片 1 一致）', () => {
+  const bare = hostResolverRules({});
+  const explicitUndefined = hostResolverRules({}, { fallback: undefined });
+  const emptyOpts = hostResolverRules({}, {});
+  assert.equal(bare.rules, 'MAP admin.fde.erix.vip 127.0.0.1,MAP station.fde.erix.vip 127.0.0.1');
+  assert.equal(explicitUndefined.rules, bare.rules);
+  assert.equal(emptyOpts.rules, bare.rules);
+  // fallback 为空串也算「没传」⇒ 不能把 rules 拼成空串。
+  assert.equal(hostResolverRules({}, { fallback: '' }).rules, bare.rules);
+});
+
+// ⑨ E2E_RESOLVE 存在时 fallback **不参与**（优先级不变）；旧名存在时同理。
+test('hostResolverRules: E2E_RESOLVE 存在 ⇒ fallback 不参与', () => {
+  const r = hostResolverRules(
+    { E2E_RESOLVE: 'from.env.example=9.9.9.9' },
+    { fallback: 'from.fallback.example=8.8.8.8' },
+  );
+  assert.equal(r.rules, 'MAP from.env.example 9.9.9.9');
+  assert.deepEqual(r.entries, [{ host: 'from.env.example', ip: '9.9.9.9' }]);
+  assert.equal(r.warning, null);
+  // 旧名单独存在时优先级也不变：仍用旧名的值 + 报「本次生效」，fallback 不参与。
+  const legacy = hostResolverRules(
+    { E2E_HOST_MAP: 'legacy.example=7.7.7.7' },
+    { fallback: 'from.fallback.example=8.8.8.8' },
+  );
+  assert.equal(legacy.rules, 'MAP legacy.example 7.7.7.7');
+  assert.ok(legacy.warning.includes('E2E_HOST_MAP'), '旧名本次生效仍须报提示');
+});
