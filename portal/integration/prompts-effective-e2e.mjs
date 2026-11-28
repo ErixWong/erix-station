@@ -557,7 +557,14 @@ test('哨兵：点名要跑时口令文件与 playwright 容器必须齐（禁�
       + '修法：放好凭据文件，或用 ADMIN_PASSWORD_FILE 指过去。');
   }
   if (probe.uiEnvBlocked) {
-    assert.fail(`E2E_UI=1 点名要跑但 UI 腿装配不起来：${probe.reasons.ui} ⇒ 判失败（不许静默 skip 拿 rc=0）。`);
+    // #938 四轮办③：本哨兵以前对 uiEnvBlocked 无条件 assert.fail，等于把软降级形同作废——
+    // 这台机器没起 docker/容器时 E2E_UI_SOFT=1 也照样判红，与本 issue 第 3 条验收项冲突。
+    // 改走共享分类器：环境级原因在 soft 下放行（诊断点名「已软降级」），否则保持原判红文案。
+    if (shouldSoftSkip({ soft: UI_SOFT, phase: 'probe', message: probe.reasons.ui })) {
+      t.diagnostic(`已软降级：${probe.reasons.ui}（E2E_UI_SOFT=1 放行环境级原因）`);
+    } else {
+      assert.fail(`E2E_UI=1 点名要跑但 UI 腿装配不起来：${probe.reasons.ui} ⇒ 判失败（不许静默 skip 拿 rc=0）。`);
+    }
   }
   if (probe.loginBlocked) {
     // 口令文件在（上面已验）却登录失败 ⇒ 栈活着；全腿 skip 拿 rc=0 是假通过，这不是 skip 的形状。

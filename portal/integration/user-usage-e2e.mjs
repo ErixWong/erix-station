@@ -821,9 +821,17 @@ test('U1 真浏览器进工作台（路由 /）：徽标紧跟 who/周期文案+
         return;
       }
       if (!rep.badgeSettled) {
-        t.diagnostic(`SKIP (ui)：等了 30s 徽标仍停在「…」(stuckPending=${rep.badgeStuckPending})，额度读数迟迟没回来 ⇒ 网关太慢的环境形状，不在这里判红`);
-        t.skip();
-        return;
+        // #938 四轮办④：徽标停在「…」= 网关没出数，这是要红的方向；运行期故障不许退化成 skip
+        // （#878/#884/#932：运行阶段一律判红）。走 shouldSoftSkip(phase:'run') 恒 false ⇒ 判红。
+        // （旧写法直接 t.skip() 绕开了这条规矩。）
+        if (shouldSoftSkip({ soft: UI_SOFT, phase: 'run', message: `徽标未 settled：stuckPending=${rep.badgeStuckPending}` })) {
+          t.diagnostic(`按环境形状 skip（run 阶段本不该降级）：徽标停在「…」`);
+          t.skip();
+          return;
+        }
+        assert.fail(`等 30s 徽标仍停在「…」(stuckPending=${rep.badgeStuckPending})，额度读数迟迟没回来：`
+          + '网关没出数属运行期故障，不是环境形状 ⇒ 判红（run 阶段一律判红，不许退化成 skip）；'
+          + `读数现场 zh=${JSON.stringify(rep.zh || {})} en=${JSON.stringify(rep.en || {})}`);
       }
 
       // ① 徽标紧跟 who：who 的下一个兄弟元素就是徽标（「放在用户名后面」的判据）。
