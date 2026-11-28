@@ -547,20 +547,34 @@ try {
   r.narrowS1 = await page.evaluate(() => {
     const aside = document.querySelector('aside.admin-side') || document.querySelector('aside');
     const items = [].slice.call(document.querySelectorAll('aside.admin-side ul li a.nav-item'));
+    // 行盒数：同一个 nav-label 的行内盒可能被 **bidi 片段**拆成多个矩形（中西混排如
+    // 「LLM 管理」），所以不能拿 getClientRects().length 当行数——按 top 归并才是行数。
+    // ⚠ 这段在 String.raw 体内：体内出现反引号会当场截断容器脚本（宿主文件仍 rc 0）。
+    const lineCountOf = (el) => {
+      if (!el) return -1;
+      const rc = el.getClientRects();
+      const tops = {};
+      for (let i = 0; i < rc.length; i++) tops[Math.round(rc[i].top)] = 1;
+      return Object.keys(tops).length;
+    };
     const rows = items.map((a) => {
       const label = a.querySelector('.nav-label');
       const rect = a.getBoundingClientRect();
       return {
         text: (a.textContent || '').trim().slice(0, 24),
         hasLabel: !!label,
-        labelRects: label ? label.getClientRects().length : -1,
+        labelLines: lineCountOf(label),
         height: Math.round(rect.height),
       };
     });
+    // 结构判据管全部 14 项（收起的组里子项没有盒子，几何判据对它无意义）；几何判据只管
+    // **可见**项（height > 0），并要求确有可见项，否则「全都看不见」会假绿。
     return {
       railWidth: aside ? Math.round(aside.getBoundingClientRect().width) : -1,
       itemCount: rows.length,
-      badRows: rows.filter((x) => !x.hasLabel || x.labelRects !== 1 || x.height > 32),
+      visibleCount: rows.filter((x) => x.height > 0).length,
+      missingLabel: rows.filter((x) => !x.hasLabel).map((x) => x.text),
+      badVisible: rows.filter((x) => x.height > 0 && (x.labelLines !== 1 || x.height > 32)),
       docScrollWidth: document.documentElement.scrollWidth,
       innerWidth: window.innerWidth,
     };
@@ -943,8 +957,12 @@ test('UI 活栈管理台：#818 分组侧栏导航（15 链接 / 6 组 / 关于�
         `S1 默认窄屏宽轨应 ≈210，实测 ${JSON.stringify(s1.railWidth)}`);
       assert.ok((s1.itemCount || 0) >= 14,
         `S1 组内子项须在 DOM 里（≥14，实测 ${JSON.stringify(s1.itemCount)}）`);
-      assert.ok(Array.isArray(s1.badRows) && s1.badRows.length === 0,
-        `S1 每个子项 .nav-label 必须存在且单行（getClientRects===1）且 <a> 高 ≤32（#929「逐字竖排」直接反证）：不合格行=${JSON.stringify((s1.badRows || []).slice(0, 4))}`);
+      assert.ok(Array.isArray(s1.missingLabel) && s1.missingLabel.length === 0,
+        `S1 每个子项都必须渲染 span.nav-label（#929 的标记根因，收起的组也算）：缺标签的项=${JSON.stringify((s1.missingLabel || []).slice(0, 4))}`);
+      assert.ok(s1.visibleCount >= 2,
+        `S1 当前组应确有可见子项（否则几何判据空转）：实测 visibleCount=${s1.visibleCount}`);
+      assert.ok(Array.isArray(s1.badVisible) && s1.badVisible.length === 0,
+        `S1 可见子项标签必须单行（按 top 归并的行盒数 = 1，bidi 混排不算多行）且 <a> 高 ≤32（#929「逐字竖排」直接反证）：不合格行=${JSON.stringify((s1.badVisible || []).slice(0, 4))}`);
       assert.ok(s1.docScrollWidth <= s1.innerWidth + 1,
         `S1 宽轨态页面不得横向溢出：scrollWidth=${s1.docScrollWidth} > innerWidth=${s1.innerWidth} +1`);
 
