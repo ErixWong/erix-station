@@ -112,8 +112,15 @@ PATH=~/.local/node24/bin:$PATH npm test     # 若测试用到 await using（Node
 > **活栈 UI 腿的软降级与 host-map 坐标（#932 收成一份）**：判据与解析的**唯一来源**是
 > `portal/integration/lib/e2e-ui-soft.mjs` —— `shouldSoftSkip({ soft, phase, message })` / `uiSoft()` /
 > `hostResolverRules()`。三条口径：① `E2E_UI_SOFT=1` 只兑**环境探测阶段**（`phase: 'probe'`：口令读取、
-> docker 可用性、playwright 容器与模块在不在、解析规则能不能生效——都在真浏览器起来之前）；
-> **运行阶段**（浏览器已开、已在导航/点击/断言）失败一律判红，`message` 不参与判定（只给人看的上下文）。
+> docker 可用性、playwright 容器与模块在不在、解析规则能不能生效——都在真浏览器起来之前），
+> **且原因属环境级**（`message` 能被同文件 `isEnvironmentLevelReason` 认成环境级：`ECONNREFUSED` /
+> `ENOTFOUND` / `EADDRNOTAVAIL` / `EHOSTUNREACH` 与 `ETIMEDOUT…（连接未建立）`）。**不兑**：
+> `HTTP 401`（凭据不对）/ `HTTP 429`（限流）/ `HTTP 503`（服务端失败）这类服务端应答、
+> `ETIMEDOUT…（已连接后无响应）`、`socket hang up`（连接建立后被掐），以及缺口令/docker/容器/模块
+> 这类探测缺项——soft 下也判红。这是 #938 二轮办 A 的**收紧**：旧口径（≤#937）只卡阶段不看原因 ⇒
+> `E2E_UI=1 E2E_UI_SOFT=1` + 口令错时 UI 腿静默 skip ⇒ rc=0 与真跑同色；#933/#936 立的「先分类再降级」
+> 不被推翻，本轮是在它之上**补卡「原因」这道门**。
+> **运行阶段**（浏览器已开、已在导航/点击/断言）失败一律判红——那一步 `message` 不参与判定（阶段是唯一闸）。
 > 把 `if (soft)` 排在分类**之前**就会静默吞掉运行阶段故障——这正是 #878/#884 立这条规矩的起因，
 > #933 在 `admin-nav-cols` 里又抓到一处并已修。② host-map 的变量名是 `E2E_RESOLVE`（`host=ip,host=ip`）；
 > 旧名 `E2E_HOST_MAP` **暂作迁移期兼容输入**，且**读到就必须在诊断面报出来**（静默兼容等于永远移不掉）。
@@ -168,16 +175,22 @@ PATH=~/.local/node24/bin:$PATH npm test     # 若测试用到 await using（Node
 > `429 rate_limited` / `503 email_send_failed`）并说明「整腿静默 skip ⇒ rc=0 与真跑同色 = 假通过」；③ 点名且部分
 > skip ⇒ 每条 skip 先判原因是否环境级、再叠加 `E2E_UI_SOFT`——**只有**「`E2E_UI_SOFT=1` 且原因环境级」才放行并
 > `diagnostic` 点名放行了哪条；**401（凭据不对）/ 429（限流）/ 503 一律红，不降级**。这是加在 `shouldSoftSkip`
-> 之上的结果级检查，不改其 `phase:'probe'|'run'` 语义（回归单测钉着）。
+> 之上的结果级检查；#938 二轮办 A 后 `shouldSoftSkip` 自己也看原因，两处共用**同一个** `isEnvironmentLevelReason`
+> （回归单测钉着：probe+soft+`HTTP 401`⇒false / probe+soft+`ECONNREFUSED`⇒true /
+> probe+soft+超时（已连接后无响应）⇒false / run+soft+`ECONNREFUSED`⇒false）。
 >
-> **合法软降级的环境级边界**：`ECONNREFUSED` / `ENOTFOUND` / `EADDRNOTAVAIL` / `EHOSTUNREACH` / `socket hang up`，
-> 加上**只限「连接未建立」的** `ETIMEDOUT`（#938 收窄，见下两段）。`ETIMEDOUT` 是 #937 实机补进来的：把坐标指到真不通的
-> `192.0.2.1`（TEST-NET，无路由），HTTP 腿报的是 `… 连不上：ETIMEDOUT 20000ms`（connect 到超时），与 `EHOSTUNREACH`
+> **合法软降级的环境级边界**：`ECONNREFUSED` / `ENOTFOUND` / `EADDRNOTAVAIL` / `EHOSTUNREACH`，
+> 加上**只限「连接未建立」的** `ETIMEDOUT`（#938 收窄，见下两段）。`socket hang up` 在 #938 二轮办 B **移出集合**：
+> 它表达的是连接**建立之后**对端断开（服务活着却被掐），soft 放行会把真回归洗绿；连接未建立的断连本来就叫
+> `ECONNREFUSED` / `EHOSTUNREACH` / `ETIMEDOUT…（连接未建立）`（两面反向单测钉住）。`ETIMEDOUT` 是 #937 实机补进来的：把坐标指到真不通的
+> `192.0.2.1`（TEST-NET，无路由），HTTP 腿报的是 `… 连不上：ETIMEDOUT 20000ms`（connect 到超时；**旧版形态**，
+> 当时还没后缀，#938 办②起带后缀、见下两段），与 `EHOSTUNREACH`
 > 同族属「连不上」，不是服务端应答——现验 `E2E_HTTP=1 E2E_UI_SOFT=1 E2E_RESOLVE=admin.fde.erix.vip=192.0.2.1 …seat` ⇒ `RC=0`、
 > 诊断逐条点名「已软降级」；同一坐标不给 soft ⇒ `RC=1`（`ETIMEDOUT` 也判红，只有显式 soft 才降级）。
 >
-> **`ETIMEDOUT` 拆连接前/连接后（#938 办②）**：Node 的 `req.setTimeout` 在**连接还没建立**（坏坐标/无路由，socket 静默到超时）
-> 与**已连接但对端不回数据**（服务活着却不响应）两种情形给出**同一条消息** ⇒ soft 会把后者当环境级放行掉。四支
+> **`ETIMEDOUT` 拆连接前/连接后（#938 办②；二轮把口径改成以实测为准，不再断言 Node 语义）**：实测现象是
+> 超时在**连接还没建立**（坏坐标/无路由，socket 静默到超时）与**已连接但对端不回数据**（服务活着却不响应）
+> 两种情形下长得一样 ⇒ soft 会把后者当环境级放行掉。四支
 > `httpRequest` 封装（`portal/integration/seat-content-e2e.mjs:157`+`:180`、`llm-usage-e2e.mjs:181`+`:204`、
 > `user-usage-e2e.mjs:200`+`:223`、`prompts-effective-e2e.mjs:157`+`:180`）因此记一个 `connected` 标志（`socket` 上
 > `once('connect')`，再用 `s.connecting === false` 覆盖复用连接不再触发 `connect` 的情形），把超时写成两种**可 grep 的形态**：
@@ -186,10 +199,18 @@ PATH=~/.local/node24/bin:$PATH npm test     # 若测试用到 await using（Node
 > - `ETIMEDOUT 20000ms（已连接后无响应）` ⇒ **一律判红**，与 `E2E_UI_SOFT` 无关；
 > - 没带后缀的裸 `ETIMEDOUT` 分不清是哪一种 ⇒ 保守当**不是**环境级（分不清就不放行）。
 >
-> **服务端已应答的信号优先拒绝（#938 办④）**：`portal/integration/lib/e2e-ui-soft.mjs:57`-`:83` **先**判 reason 里有没有
-> `HTTP 4\d\d` / `HTTP 5\d\d` / `invalid_credentials` / `rate_limited` / `email_send_failed`，命中就直接认定**不是**环境级——
+> **以实测形态为准（评审说「连接前超时不走 `req.setTimeout` 回调 ⇒（连接未建立）分支不可达」，实测否掉）**：
+> 坐标指 `192.0.2.1`（blackhole）时，`E2E_HTTP=1` **不给** soft 的红点里出现 **19 次 `ETIMEDOUT 20000ms（连接未建立）`、
+> 0 次「已连接后无响应」**（#938 二轮复测：seat 19× / llm 10× / user 14×，均 RC=1）；给 soft 则 **9 条「已软降级」全带
+> `连接未建立`**、RC=0（复测：seat 9× / llm 3× / user 5×）⇒ 回调确实在连接前触发。另：分类器单测只把两种后缀**当字符串**喂；
+> 封装真实产形（`httpRequest` 是模块私有函数，脚本一加载就带活栈副作用）**由真机格覆盖**，单测不假装覆盖。
+>
+> **服务端已应答的信号优先拒绝（#938 办④；办 C 二轮加词边界）**：lib 的 `isServerAnsweredReason` **先**判 reason 里有没有
+> **精确三位状态码** `\bHTTP [45]\d\d\b` / `invalid_credentials` / `rate_limited` / `email_send_failed`，命中就直接认定**不是**环境级——
 > 无论同一条 reason 里有没有网络标记。原因是那组环境标记是**子串**匹配：封装把状态码与网络错拼进同一句时环境标记会胜出
-> ⇒ soft 把服务端应答放行掉。
+> ⇒ soft 把服务端应答放行掉。办 C：旧形态 `HTTP 4\d\d|HTTP 5\d\d` 没边界，`HTTP 401ms` / `HTTP 4000` 这类非精确串也命中
+> （偏保守误拒，不洗绿，但把真环境级原因打成红），现加词边界；`HTTP 200` / `HTTP 302` 本就不在集合内，2xx/3xx 不触发拒绝
+> （新单测各钉）。
 >
 > **现验两面**（只认退出码）：错口令 `seat` ⇒ `RC=1`（全 skip「假通过」分支）；错口令 `version-surface` ⇒ `RC=1`
 > （部分 skip 分支：`A1 /api/health` 不依赖口令仍跑，红点走「不能用 skip 冒充通过」而非「假通过」）；正常栈
@@ -198,9 +219,11 @@ PATH=~/.local/node24/bin:$PATH npm test     # 若测试用到 await using（Node
 > 还会有**额外的显式 `t.skip()`**——例如 `portal/integration/seat-content-e2e.mjs:352`（没有会话可点开）/ `:393`
 > （找不到第二台有会话的 FDE）、`portal/integration/version-surface-e2e.mjs:379`-`:380`（`fdes=[]` ⇒ A3 那句「每行都带标注」
 > 没有对象）。所以判「是不是假通过」只认 `assertNamedLegsRan` 的结果级判据与退出码，**别拿「skip 条数＝1」当口径**；
-> 未点名、无坐标 ⇒ `RC=0` 且允许 skip。单测 `test/integration-e2e-ui-soft.test.js` 钉语义（未点名放行 / 点名却没登记 ⇒ 判红 /
-> 全 skip 判红 / 部分 skip 只放行环境级 / 401·429·503 不放行 / 超时的连接前-连接后归类 / 服务端应答优先拒绝）
-> + `shouldSoftSkip`/`uiSoft` 回归，跑在根 `npm test`。
+> 未点名、无坐标 ⇒ `RC=0` 且允许 skip。单测 `test/integration-e2e-ui-soft.test.js` + `portal/test/e2e-ui-soft.test.js` 钉语义
+> （未点名放行 / 点名却没登记 ⇒ 判红 /
+> 全 skip 判红 / 部分 skip 只放行环境级 / 401·429·503 不放行 / 超时的连接前-连接后归类 /
+> 服务端应答优先拒绝与词边界（HTTP 200/302 不触发、`HTTP 401ms`/`HTTP 4000` 不再命中）/ `socket hang up` 非环境级（两面各钉）/
+> `shouldSoftSkip` 的 probe 也要看原因、空与未知文案不放行）+ `uiSoft` 回归，跑在根 `npm test`。
 
 #### 1.2.4 安全回归
 
