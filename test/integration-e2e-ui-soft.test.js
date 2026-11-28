@@ -117,7 +117,8 @@ test('回归 shouldSoftSkip：phase=run 即便 soft 也 false；!soft 一律 fal
   assert.equal(shouldSoftSkip({ soft: true, phase: 'run', message: 'net:: x' }), false);
   assert.equal(shouldSoftSkip({ soft: true, phase: 'run', message: R_ENV }), false);
   assert.equal(shouldSoftSkip({ soft: false, phase: 'probe', message: R_ENV }), false);
-  assert.equal(shouldSoftSkip({ soft: true, phase: 'probe', message: 'docker 不可用' }), false);
+  // #938 三轮：docker 不可用是「本机工具缺失族」（这台机器没起 docker），soft 下该兑。
+  assert.equal(shouldSoftSkip({ soft: true, phase: 'probe', message: 'docker 不可用' }), true);
 });
 
 test('#938二轮办A probe+soft 也要看原因：只放行环境级（与 assertNamedLegsRan 同一分类器），其余判红', () => {
@@ -132,8 +133,29 @@ test('#938二轮办A probe+soft 也要看原因：只放行环境级（与 asser
   // 超时只有「连接未建立」算环境级：已连接后无响应 / 裸超时 ⇒ 判红。
   assert.equal(P(R_TIMEOUT_NO_RESPONSE), false);
   assert.equal(P('连不上：ETIMEDOUT 20000ms'), false);
-  // net:: 是浏览器阶段信号，不在环境级标记集合里 ⇒ probe 阶段带它也判红（admin-locale 内联同钉）。
-  assert.equal(P('net::ERR_CONNECTION_REFUSED'), false);
+  // #938 三轮：net:: 连通性名是环境级连通性族（逐个列名）⇒ probe+soft 该兑；
+  // 但 net::ERR_BLOCKED_BY_RESPONSE / ERR_ABORTED 不在名单⇒仍判红（与 user-usage-e2e.mjs:806 同纪律）。
+  assert.equal(P('net::ERR_CONNECTION_REFUSED'), true);
+});
+
+test('#938三轮 环境级两族钉表：上表每条字面串原样钉（兑/判红两侧）+ 两条反例', () => {
+  const P = (message) => shouldSoftSkip({ soft: true, phase: 'probe', message });
+  // —— 应兑（true）：本机工具缺失族 + 浏览器连通性名 ——
+  assert.equal(P('docker 不可用（直连与 `sg docker -c` 都不行）：Cannot connect to the Docker daemon'), true, 'docker 不可用 ⇒ 兑');
+  assert.equal(P('E2E_UI=1 但 playwright 容器 erix_station_playwright 不在跑（PLAYWRIGHT_CONTAINER 可指到别的）'), true, '容器不在跑 ⇒ 兑');
+  assert.equal(P('容器 erix_station_playwright 里没有 /app/node_modules/playwright/index.mjs（UI 腿用容器里的 playwright，仓库不加这个依赖）'), true, '容器里缺 playwright ⇒ 兑');
+  assert.equal(P('导航失败 net::ERR_CONNECTION_REFUSED'), true, '浏览器连通性名 ⇒ 兑');
+  // —— 判红（false）：服务端应答 / 已连接后无响应 / 未识别 ——
+  assert.equal(P('登录没拿到会话 cookie（HTTP 401 invalid_credentials） ⇒ UI 腿要登管理台'), false, 'HTTP 401 ⇒ 判红');
+  assert.equal(P('连不上：ETIMEDOUT 20000ms（已连接后无响应）'), false, '已连接后无响应 ⇒ 判红');
+  // —— 连接未建立的超时仍属连通性族 ⇒ 兑（上一轮行为不许坏）——
+  assert.equal(P('https://station.fde.erix.vip/api/health 连不上：ETIMEDOUT 20000ms（连接未建立）'), true);
+  // —— 两条反例（必须钉住，否则会把真缺陷放行）——
+  assert.equal(P('Error: 读取版本失败 ⇒ 容器腿没有对账基准'), false, '含「容器」但非缺失 ⇒ 判红');
+  assert.equal(P('net::ERR_BLOCKED_BY_RESPONSE'), false, '浏览器策略中止 ⇒ 判红');
+  // 额外钉：裸 net::ERR_ABORTED / /api/admin/version 抛错串也不得被宽词误兑。
+  assert.equal(P('net::ERR_ABORTED'), false);
+  assert.equal(P('Error: HTTP 500 ⇒ /api/admin/version 没拿到 ⇒ A2/A3 无基准'), false);
 });
 
 test('uiSoft 只认 E2E_UI_SOFT==="1"', () => {

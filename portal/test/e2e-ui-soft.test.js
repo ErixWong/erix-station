@@ -25,16 +25,17 @@ test('shouldSoftSkip: phase=run + 网络文案 + soft:true 仍判 false（红，
 // ② phase:'probe' + 原因属环境级：soft:true ⇒ true，soft:false ⇒ false。
 test('shouldSoftSkip: phase=probe + 环境级原因，soft 决定 true/false', () => {
   assert.equal(shouldSoftSkip({ soft: true, phase: 'probe', message: 'connect ECONNREFUSED 192.0.2.1:9443' }), true);
+  // #938 三轮：chromium 连通性错误名（逐个列名）也是环境级连通性族。
+  assert.equal(shouldSoftSkip({ soft: true, phase: 'probe', message: 'net::ERR_CONNECTION_REFUSED' }), true);
   assert.equal(shouldSoftSkip({ soft: false, phase: 'probe', message: 'connect ECONNREFUSED 192.0.2.1:9443' }), false);
 });
 
 // ②b #938 二轮办 A：probe 阶段原因**非**环境级 ⇒ soft 也判红（旧口径「不看原因」已收紧）。
-test('shouldSoftSkip: phase=probe + 非环境级原因 ⇒ soft 也 false（401/429/503/net::/socket hang up）', () => {
+test('shouldSoftSkip: phase=probe + 非环境级原因 ⇒ soft 也 false（401/429/503/socket hang up）', () => {
   for (const message of [
     '登录没拿到会话 cookie（HTTP 401 invalid_credentials）',
     '登录没拿到会话 cookie（HTTP 429 rate_limited）',
     '登录没拿到会话 cookie（HTTP 503 email_send_failed）',
-    'net::ERR_CONNECTION_REFUSED',
     'fetch 失败：socket hang up',
   ]) {
     assert.equal(shouldSoftSkip({ soft: true, phase: 'probe', message }), false, message);

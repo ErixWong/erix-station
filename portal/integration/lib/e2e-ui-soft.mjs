@@ -20,8 +20,10 @@
  *  3. probe 阶段**还要看原因**（#938 二轮办 A）：`isEnvironmentLevelReason(message)` 为真才放行，
  *     与 {@link assertNamedLegsRan} 共用同一个分类器，两处口径必须同源。原因不是环境级 ⇒ soft 下也判红：
  *     服务端应答（`HTTP 4xx/5xx` / `invalid_credentials` / `rate_limited` / `email_send_failed`）、
- *     `ETIMEDOUT…（已连接后无响应）`、`socket hang up`（连接建立后被掐），以及缺口令/docker 不可用/
- *     playwright 容器不在跑/模块缺失这类**探测形状但非网络级**的原因。
+ *     `ETIMEDOUT…（已连接后无响应）`、`socket hang up`（连接建立后被掐）。环境级分**两族**（#938 三轮）：
+ *     连通性族（Node 连接标记 + chromium 连通性错误名）与本机工具缺失族（docker 不可用 / playwright
+ *     容器不在跑 / 容器里缺 playwright），只有这两族 soft 下才放行；未识别原因保守判红。缺口令（`HTTP 401`）
+ *     不是环境级：口令在但内容错是产品/配置形状，仍判红。
  *     旧口径只卡阶段不看原因 ⇒ `E2E_UI=1 E2E_UI_SOFT=1` + 口令错 ⇒ UI 腿静默 skip ⇒ rc=0 与真跑同色。
  *
  * （阶段规则自 `admin-locale-e2e.mjs` 的规范版搬来；原因规则是 #938 二轮办 A 加的收紧。）
@@ -56,6 +58,31 @@ const ENV_NETWORK_MARKERS = [
   'ETIMEDOUT',
 ];
 
+// #938 三轮：连通性族的**浏览器侧**成员——chromium 的连通性错误名。逐个列名，**不许用 `net::`
+// 前缀一把抓**：裸 `net::` 不算证据，`net::ERR_BLOCKED_BY_RESPONSE` / `net::ERR_ABORTED` 是浏览器
+// 策略或应用侧中止，不是「连不上活栈」。同一纪律已在 `portal/integration/user-usage-e2e.mjs:806`
+// （分诊文案的 `connLevel` 判定）立过，这里只把它从「登录后分诊」搬到「probe 阶段分类」。名字存成
+// 裸 `ERR_*`（chromium 实际消息带 `net::` 前缀，子串匹配即可命中），名单里不含 BLOCKED/ABORTED。
+const BROWSER_CONNECTIVITY_NAMES = [
+  'ERR_CONNECTION_REFUSED',
+  'ERR_CONNECTION_TIMED_OUT',
+  'ERR_CONNECTION_RESET',
+  'ERR_EMPTY_RESPONSE',
+  'ERR_NAME_NOT_RESOLVED',
+  'ERR_ADDRESS_UNREACHABLE',
+  'ERR_TIMED_OUT',
+  'ERR_INTERNET_DISCONNECTED',
+  'ERR_NETWORK_CHANGED',
+];
+
+// #938 三轮：本机工具缺失族——没起 docker / 没起 playwright 容器 / 容器里没装 playwright，正是
+// `E2E_UI_SOFT=1` 文案在教用户降级的那类。只认**具体短语**：`docker 不可用`（seat-content-e2e.mjs:104）、
+// `不在跑`（:292）、及「`playwright` 且出现 `里没有`/`缺失`/`ENOENT`」（:297）。**反例必须判红**：
+// `… ⇒ 容器腿没有对账基准`（version-surface-e2e.mjs:243，含「容器」但「没有」≠「里没有」且无
+// playwright）、`/api/admin/version 抛错`（无 playwright）——否则会把真缺陷放行。
+const LOCAL_TOOL_PHRASES = ['docker 不可用', '不在跑'];
+const LOCAL_TOOL_MISSING_WORDS = ['里没有', '缺失', 'ENOENT'];
+
 // #938 办④：服务端**已经应答**的信号。它们是「服务端答了话、只是答的是错」的形状，与「连不上」
 // 互斥，所以优先级**高于**上面的环境级标记：`ENV_NETWORK_MARKERS` 是子串匹配，一条 reason 里只要同时
 // 出现网络标记与 `HTTP 4xx/5xx`（封装把状态码与网络错拼进同一句就会这样），子串匹配会让环境标记胜出
@@ -72,23 +99,43 @@ function isServerAnsweredReason(s) {
 }
 
 /**
- * reason 里是否出现环境级网络故障标记（先分类，别在分类前 `if (soft)` 直接放行——#933 抓过的错）。
- * 两条收窄（都是 #938）：
- *  1. **优先拒绝**：只要同时出现服务端已应答信号（4xx/5xx / `invalid_credentials` / `rate_limited` /
- *     `email_send_failed`）就**不是**环境级，无论有没有网络标记。
- *  2. **超时只认连接未建立**：封装把 `ETIMEDOUT` 拆成 `ETIMEDOUT 20000ms（连接未建立）` 与
- *     `ETIMEDOUT 20000ms（已连接后无响应）` 两种可 grep 的形态——前者是坏坐标/无路由（环境级），
- *     后者是服务活着却不响应（一律判红，与 soft 无关）。没带后缀的裸 `ETIMEDOUT` 分不清是哪一种，
- *     保守按「不是环境级」处理：分不清就不放行。
+ * 连通性族：reason 是否表达「连不上活栈」。两路——Node 连接层标记（{@link ENV_NETWORK_MARKERS}，
+ * 其中 `ETIMEDOUT` 只认「连接未建立」：封装拆成 `ETIMEDOUT 20000ms（连接未建立）`（坏坐标，环境级）
+ * 与 `ETIMEDOUT 20000ms（已连接后无响应）`（服务活着却不响应，判红），裸 ETIMEDOUT 保守判红）；以及
+ * chromium 连通性错误名（{@link BROWSER_CONNECTIVITY_NAMES}，逐个列名，见其上方与 `user-usage-e2e.mjs:806`
+ * 同源纪律）。`net::ERR_BLOCKED_BY_RESPONSE` / `net::ERR_ABORTED` 不在名单 ⇒ 不误兑。
  */
-function isEnvironmentLevelReason(reason) {
-  const s = String(reason || '');
-  if (isServerAnsweredReason(s)) return false;
+function isConnectivityReason(s) {
   return ENV_NETWORK_MARKERS.some((m) => {
     if (!s.includes(m)) return false;
     if (m === 'ETIMEDOUT') return s.includes('连接未建立');
     return true;
-  });
+  }) || BROWSER_CONNECTIVITY_NAMES.some((n) => s.includes(n));
+}
+
+/**
+ * 本机工具缺失族：reason 是否表达「这台机器今天缺跑活栈所需的本机工具」。只认
+ * {@link LOCAL_TOOL_PHRASES} 与「`playwright` 且出现 {@link LOCAL_TOOL_MISSING_WORDS} 之一」两种**具体
+ * 形状**；宽词（裸「容器」「没有」）不算，否则 `… ⇒ 容器腿没有对账基准` 这类真缺陷会被误兑。
+ */
+function isLocalToolMissingReason(s) {
+  if (LOCAL_TOOL_PHRASES.some((p) => s.includes(p))) return true;
+  return s.includes('playwright') && LOCAL_TOOL_MISSING_WORDS.some((w) => s.includes(w));
+}
+
+/**
+ * reason 里是否出现**环境级**原因（先分类，别在分类前 `if (soft)` 直接放行——#933 抓过的错）。
+ * 三条收窄（都是 #938）：
+ *  1. **优先拒绝**：只要同时出现服务端已应答信号（4xx/5xx / `invalid_credentials` / `rate_limited` /
+ *     `email_send_failed`）就**不是**环境级，无论下面两族是否命中。
+ *  2. 否则**分两族**（任一即环境级）：{@link isConnectivityReason}（连不上，含浏览器名）或
+ *     {@link isLocalToolMissingReason}（本机工具缺失）。
+ *  3. **未识别的 reason 一律不算环境级**（保守，宁可判红，不许悄悄兑）。
+ */
+function isEnvironmentLevelReason(reason) {
+  const s = String(reason || '');
+  if (isServerAnsweredReason(s)) return false;
+  return isConnectivityReason(s) || isLocalToolMissingReason(s);
 }
 
 /**
