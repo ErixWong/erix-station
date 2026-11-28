@@ -120,6 +120,24 @@ PATH=~/.local/node24/bin:$PATH npm test     # 若测试用到 await using（Node
 > 解析出的多条映射必须用**逗号**拼进 chromium 的 `--host-resolver-rules`——空格分隔会让浏览器
 > `ERR_NAME_NOT_RESOLVED`（实测，别再试第二种写法）。③ 旧名**暂作迁移期兼容输入**，移除不按版本或「世代」计时：旧名单独提供映射、或与新名冲突而被新名忽略时，两者都必须输出诊断（值相同 ⇒ 没有实际分歧，不报）；等 `seat-content` / `prompts-effective` / `llm-usage` / `user-usage` / `version-surface` 都改用 `hostResolverRules()`，并确认这些调用点之外没有集成脚本再直接解析 `E2E_HOST_MAP`，就在同一个变更里删掉 lib 的兜底、那条诊断与相应的兼容测试——**条件本身可核对**，不靠某个版本号到期。
 > 接线时注意各脚本**缺省映射的条目数本来就不同**（有的只映管理台子域），别被统一缺省值改掉行为。
+>
+> **切片 2 落地状态（#932）**：调用方共 **7 支**，现已**全部**走 lib——`admin-locale` / `admin-nav-cols`（#933）
+> 与 `seat-content` / `prompts-effective` / `llm-usage` / `user-usage` / `version-surface`（本切片）。三点补充：
+> ① 各脚本把自己的**原缺省串**作 `hostResolverRules(env, { fallback })` 的第二参传入：`fallback` 只在两个
+> 变量都不存在时取代 lib 内的缺省串，任一变量在 ⇒ `fallback` 不参与（单测钉着这三件事）。
+> ② 这 7 支现在各有一条**总是跑**的诊断腿（`{ timeout: 60_000 }`，函数体第一件事就报兼容提示），所以旧名
+> 提示**与是否点名 `E2E_UI` 无关**都看得见（放进 UI 腿会被那条腿的早退吞掉）。③ UI 腿改成「**先分类再
+> 降级**」后，运行阶段的 `net::` 不再算环境形状——现验：把坐标指到真不通的 `192.0.2.1`，`version-surface`
+> 判红 `# fail 1 / # skipped 0`、RC=1（旧写法在这里会 skip 并拿 RC=0，就是 #878/#884 那个假通过）。⚠ 拿
+> `127.0.0.2` 当坏坐标**不成立**：Traefik 绑 `0.0.0.0` 且按 SNI 路由，它照样能命中。
+>
+> **旧名移除条件现验（切片 2 当时）**：`grep -rn E2E_HOST_MAP portal/ scripts/ docs/` 的命中只有 lib 自身
+> （实现 + 注释）、`portal/test/e2e-ui-soft.test.js`（兼容单测）、调用方脚本里的注释文本与本文；**真正解析
+> 旧名的只剩 `portal/integration/lib/e2e-ui-soft.mjs` 里读 `env.E2E_HOST_MAP` 的那一处** ⇒「7 支全改完」与
+> 「调用点之外无人解析」两半都已成立。本切片**留着**兼容（兜底 + warning + 那条兼容单测）：它的验收跑就是
+> 「只给旧名、不给新名」跑一支 ⇒ 期望通过**且**诊断里出现「旧名本次生效」，删掉兼容等于把这条证据一起删。
+> 下一个动这块的人重跑同一条 grep，若仍只有 lib 那一处 ⇒ 按上一段的规矩在同一个变更里删掉 `fallback`、
+> warning 文案与那条兼容单测，**不按版本或世代计时**。
 
 #### 1.2.4 安全回归
 
