@@ -75,7 +75,7 @@ PATH=~/.local/node24/bin:$PATH npm test     # 若测试用到 await using（Node
 > 所以增量输出里会带基线年龄（`基线写入于 …（距今 n 分钟）`），要**存量**用 `node scripts/check-tmp-hygiene.mjs check --all`
 > （只读、不删；它按现取前缀直接数 `/tmp`，把基线里的存量也算进来）。**别把增量当总账**——`portal/test/tmp-hygiene.test.js` 的 ⑧⑨ 两格钉着这两件事。
 
-> **纯判据集成闸（#938 四轮，不进 `npm test` 主链）**：`npm run test:integration:pure` —— `node --test` 直跑 7 支活栈 e2e 脚本（admin-locale / admin-nav-cols / seat-content / llm-usage / user-usage / version-surface / prompts-effective）的**未点名腿**（不设 `E2E_UI`/`E2E_HTTP` ⇒ 只跑纯判据与不依赖活栈的腿）。**用途：专抓藏在 integration 脚本里的过期断言**——根 `npm test`（`node --test` 只扫 `test/` + 语法检查）不覆盖 `portal/integration/*.mjs`，所以一支集成脚本里的旧断言可以在「根 `npm test` RC=0」的绿底下藏一整轮（#938 四轮就抓出一处：`admin-locale` 钉 `net::ERR_CONNECTION_REFUSED⇒false` 与三轮分类器相反）。判定只认退出码；要求 RC=0。
+> **纯判据集成闸（#938 四轮，不进 `npm test` 主链）**：`npm run test:integration:pure` —— `node --test` 直跑 7 支活栈 e2e 脚本（admin-locale / admin-nav-cols / seat-content / llm-usage / user-usage / version-surface / prompts-effective）的**未点名腿**（不设 `E2E_UI`/`E2E_HTTP`）。**注意它不是「零副作用」闸**：这四支在模块加载就 `await gather()`（`seat-content-e2e.mjs:302`、`llm-usage-e2e.mjs:369`、`user-usage-e2e.mjs:345`、`version-surface-e2e.mjs:276`），`version-surface-e2e.mjs:193` 还无条件请求 `/api/health`，`admin-nav-cols-e2e.mjs:819-829` 总会发未认证请求 —— 有栈时它们**会真去连**。而**未点名的腿也会执行**（`E2E_HTTP` 只控制末尾的结果级哨兵，不控制腿跑不跑），其中两条会写额度：`llm-usage-e2e.mjs:476`（H2 `PUT` 预算）与 `user-usage-e2e.mjs:535`（H5 往返清预算）。所以命令里固定把两份凭据都指到一个**存在的空文件** `portal/integration/testdata/no-creds`（`ADMIN_PASSWORD_FILE=` 与 `E2E_FDE_PASSWORD_FILE=`，这是七支实际认的两个名字）。**为什么必须是空文件而不是不存在的文件**：`credFiles()` 在 env 设了的时候**只用 env 那一条、不回落到默认清单**（`user-usage-e2e.mjs:89-92`），而 `readCred()` 把空文件读成 `null`（`:230-234`，“空文件视同没有”）⇒ 凭据为缺 ⇒ 依赖登录的腿按 `probe.reasons` skip ⇒ **不会写额度**。实测这两条写腿在新闸里都是 `# SKIP`：`llm-usage-e2e.mjs:476`（H2）与 `user-usage-e2e.mjs:535`（H5）。**它只证明一件事：集成脚本里的纯判据断言没过期；不证明任何腿真的跑过。****用途：专抓藏在 integration 脚本里的过期断言**——根 `npm test`（`node --test` 只扫 `test/` + 语法检查）不覆盖 `portal/integration/*.mjs`，所以一支集成脚本里的旧断言可以在「根 `npm test` RC=0」的绿底下藏一整轮（#938 四轮就抓出一处：`admin-locale` 钉 `net::ERR_CONNECTION_REFUSED⇒false` 与三轮分类器相反）。判定只认退出码；要求 RC=0。
 
 #### 1.2.3 集成（临时栈）
 
@@ -132,7 +132,7 @@ PATH=~/.local/node24/bin:$PATH npm test     # 若测试用到 await using（Node
 > `E2E_UI=1 E2E_UI_SOFT=1` + 口令错时 UI 腿静默 skip ⇒ rc=0 与真跑同色；#933/#936 立的「先分类再降级」
 > 不被推翻，本轮是在它之上**补卡「原因」这道门**。
 > **运行阶段**（浏览器已开、已在导航/点击/断言）失败一律判红——那一步 `message` 不参与判定（阶段是唯一闸）。
-> **例外清单（有诊断的合法观察 skip，不算退化、不改这条规矩）**：`admin-nav-cols` 的 `oldImage` 分支（活栈跑的是本功能之前的镜像、侧栏与用户表都不存在）会先 `t.diagnostic(...)` 点名观察再 `t.skip()`——那是「镜像世代」形状而非运行期故障，保留；它不由运行阶段判红覆盖，也不由 `assertNamedLegsRan` 兑（见下方「登记表≠实际跑过」边界）。
+> **例外清单（有诊断的合法观察 skip，不算退化、不改这条规矩）**：`admin-nav-cols` 的 `oldImage` 分支（活栈跑的是本功能之前的镜像、侧栏与用户表都不存在）会先 `t.diagnostic(...)` 点名观察再 `t.skip()`——那是「镜像世代」形状而非运行期故障，保留；它不由运行阶段判红覆盖，也不由 `assertNamedLegsRan` 兑（见下方「登记表≠实际跑过」边界）；`user-usage-e2e.mjs:818-820`（运行期 `!rep.featurePresent` ⇒ 这台栈/这个账号没有 active binding，属**已登记的 TAP≠登记表边界**：结果级判据读的是 `probe.reasons` 登记表，看不见这条运行时 skip）
 > 把 `if (soft)` 排在分类**之前**就会静默吞掉运行阶段故障——这正是 #878/#884 立这条规矩的起因，
 > #933 在 `admin-nav-cols` 里又抓到一处并已修。② host-map 的变量名是 `E2E_RESOLVE`（`host=ip,host=ip`）；
 > 旧名 `E2E_HOST_MAP` **暂作迁移期兼容输入**，且**读到就必须在诊断面报出来**（静默兼容等于永远移不掉）。
