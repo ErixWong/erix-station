@@ -173,6 +173,14 @@ function writeExpanded(ids: readonly string[]): void {
 
 const expanded = ref<string[]>(readExpanded() ?? [groupOf(route.name)].filter((id): id is string => !!id));
 
+// #929 方案(b)：窄屏下「有任一组展开」⇒ 侧栏临时按宽轨渲染（子项文字可读）；
+// 全部收起（媒体查询命中且未展开任何组）或手动折叠（is-rail）⇒ 44px 纯图标轨，
+// 子项行按 CSS 隐藏但**仍在 DOM 里**（「15 条链接一个不少」判据不受影响）。
+// ⚠ 必须与 `isExpanded()` 同一口径：筛选态**强制全展开**（见 `isExpanded`），只看
+// `expanded.value` 会在「窄屏 + 筛选 + 恰好没有显式展开的组」时判成收起轨，把筛选结果当场藏掉
+// （评审现验：搜出来却看不见，等于搜了个空）。
+const anyExpanded = computed(() => filtering.value || expanded.value.length > 0);
+
 function persistExpanded(): void {
   writeExpanded(expanded.value);
 }
@@ -266,7 +274,11 @@ async function onLogout() {
 
     <!-- 一行两列：侧栏 210px / main 各自 `overflow-y-auto`（两个滚动面，不许合并）。 -->
     <div class="flex flex-1 min-h-0">
-      <aside class="admin-side flex shrink-0 flex-col border-r border-black/10" :class="{ 'is-rail': rail }">
+      <!-- #929 组合态口径：**筛选优先于手动折叠**。筛着筛着把侧栏折叠掉，不该让筛出的结果消失
+           （折叠按钮在折叠态仍可见，所以这一步走得到）。`rail` 这个 ref 不动 ⇒ 清空筛选后用户的
+           折叠选择自动复原。已知不一致：折叠期间按钮的 `aria-pressed` 说的是「偏好」而不是当前
+           宽度（与折叠态组标题 caret 同一族，都记在 docs/testing.md）。 -->
+      <aside class="admin-side flex shrink-0 flex-col border-r border-black/10" :class="{ 'is-rail': rail && !filtering, 'is-wide': anyExpanded }">
         <div class="p-2">
           <input
             v-model="query"
@@ -313,7 +325,7 @@ async function onLogout() {
                   :class="route.name === item.name
                     ? 'bg-brand/10 font-semibold text-brand'
                     : 'text-black/70 hover:bg-black/5 hover:text-black'"
-                >{{ t(item.label) }}</router-link>
+                ><span class="nav-label">{{ t(item.label) }}</span></router-link>
               </li>
             </ul>
           </div>
@@ -390,6 +402,13 @@ async function onLogout() {
 .admin-side.is-rail [data-test='nav-filter'] {
   display: none;
 }
+/* #929：手动折叠（is-rail）⇒ 组内子项整行按 CSS 隐藏（只留 6 个组图标 + 底部「关于」图标，
+   与「全部收起」两分支同形）。用 `display:none` 不用 v-if/v-show：子项仍在 DOM，「15 条链接一个
+   不少」判据不随展开态抖。footer 的「关于」不在 <li> 里、组标题是 <button>，二者都不受影响。
+   ⚠ 已知代价：折叠时组标题 caret 仍显示展开态但子项不可见 —— 有意保留的不一致。 */
+.admin-side.is-rail li {
+  display: none;
+}
 .admin-side.is-rail .nav-item:hover .nav-label,
 .admin-side.is-rail .nav-item:focus-within .nav-label,
 .admin-side.is-rail .nav-item:focus-visible .nav-label {
@@ -411,17 +430,31 @@ async function onLogout() {
   .admin-side {
     width: 44px;
   }
-  .admin-side .admin-nav {
+  /* #929 方案(b)：窄屏 + 有任一组展开 ⇒ 临时按宽轨渲染（回到 210px，子项文字可读）。 */
+  .admin-side.is-wide {
+    width: 210px;
+  }
+  /* 手动折叠优先保持窄轨：显式 is-rail 时即便有组展开也收成 44px。 */
+  .admin-side.is-rail.is-wide {
+    width: 44px;
+  }
+  /* ⚠ 下面整段只在「未 is-wide」（窄屏全部收起）时生效：is-wide 时按宽轨渲染，
+     标签/li 照常显示，不套隐藏与浮层规则。这是 #929 方案(b) 的两态口径。 */
+  .admin-side:not(.is-wide) .admin-nav {
     overflow: visible; /* 同上：不放开就会把全词提示裁在 44px 的框里 */
   }
-  .admin-side .nav-label,
-  .admin-side .nav-caret,
-  .admin-side [data-test='nav-filter'] {
+  /* #929：全部收起时组内子项整行隐藏，仍在 DOM（判据靠它在 DOM，不用 v-if/v-show）。 */
+  .admin-side:not(.is-wide) li {
     display: none;
   }
-  .admin-side .nav-item:hover .nav-label,
-  .admin-side .nav-item:focus-within .nav-label,
-  .admin-side .nav-item:focus-visible .nav-label {
+  .admin-side:not(.is-wide) .nav-label,
+  .admin-side:not(.is-wide) .nav-caret,
+  .admin-side:not(.is-wide) [data-test='nav-filter'] {
+    display: none;
+  }
+  .admin-side:not(.is-wide) .nav-item:hover .nav-label,
+  .admin-side:not(.is-wide) .nav-item:focus-within .nav-label,
+  .admin-side:not(.is-wide) .nav-item:focus-visible .nav-label {
     display: block;
     position: absolute;
     left: 38px;
