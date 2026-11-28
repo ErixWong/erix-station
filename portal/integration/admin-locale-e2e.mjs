@@ -111,12 +111,10 @@ const SHOT2_HOST = process.env.E2E_SHOT2_HOST || withSuffix(SHOT_HOST);
  * `MAP`，都用 `E2E_RESOLVE=host=ip,host2=ip2` 覆盖。解析/拼接已收进 lib（唯一来源）：
  * 旧名 `E2E_HOST_MAP` 兼容、重复 host 去重、逗号拼接都在那边。
  * 本支原缺省串（两个 host 都映到本机）作为 `fallback` 传入，只在 `E2E_RESOLVE`/`E2E_HOST_MAP`
- * 都不存在时取代 lib 内缺省串；任一变量在 ⇒ fallback 不参与。
+ * 都**非空**提供时取代 lib 内缺省串；任一变量非空提供 ⇒ fallback 不参与（空串按未提供算）。
  */
-const { rules: HOST_RESOLVER_RULES, entries: HOST_ENTRIES, warning: HOST_MAP_WARNING } =
+const { rules: HOST_RESOLVER_RULES, warning: HOST_MAP_WARNING } =
   hostResolverRules(process.env, { fallback: 'admin.fde.erix.vip=127.0.0.1,station.fde.erix.vip=127.0.0.1' });
-/** 与 `HOST_RESOLVER_RULES` 同源（已由 lib 去重、末值胜出）：宿主腿按 host 找映射 IP（浏览器与宿主一套账）。 */
-const HOST_MAP = Object.fromEntries(HOST_ENTRIES.map((e) => [e.host, e.ip]));
 
 // ---------------------------------------------------------------------------
 // 小工具（与 seat-content-e2e.mjs 同一份实现口径，照搬不改）
