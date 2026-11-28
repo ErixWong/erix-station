@@ -313,7 +313,7 @@ async function onLogout() {
                   :class="route.name === item.name
                     ? 'bg-brand/10 font-semibold text-brand'
                     : 'text-black/70 hover:bg-black/5 hover:text-black'"
-                >{{ t(item.label) }}</router-link>
+                ><span class="nav-label">{{ t(item.label) }}</span></router-link>
               </li>
             </ul>
           </div>
