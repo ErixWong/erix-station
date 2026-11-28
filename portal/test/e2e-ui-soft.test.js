@@ -9,7 +9,7 @@ import {
   hostResolverRules,
 } from '../integration/lib/e2e-ui-soft.mjs';
 
-// ---- shouldSoftSkip：阶段是唯一判据，message 不参与（实现里 void message）----
+// ---- shouldSoftSkip：soft × 阶段 × 原因三道门（#938 二轮办 A：probe 也要原因属环境级）----
 
 // ① phase:'run' 无论 message 是什么都 false——含网络类文案也要钉死。
 test('shouldSoftSkip: phase=run + 网络文案 + soft:true 仍判 false（红，不降级）', () => {
@@ -22,25 +22,39 @@ test('shouldSoftSkip: phase=run + 网络文案 + soft:true 仍判 false（红，
   assert.equal(shouldSoftSkip({ soft: true, phase: 'run' }), false);
 });
 
-// ② phase:'probe' + 网络文案：soft:true ⇒ true，soft:false ⇒ false。
-test('shouldSoftSkip: phase=probe + 网络文案，soft 决定 true/false', () => {
-  assert.equal(shouldSoftSkip({ soft: true, phase: 'probe', message: 'net::ERR_CONNECTION_REFUSED' }), true);
-  assert.equal(shouldSoftSkip({ soft: false, phase: 'probe', message: 'net::ERR_CONNECTION_REFUSED' }), false);
+// ② phase:'probe' + 原因属环境级：soft:true ⇒ true，soft:false ⇒ false。
+test('shouldSoftSkip: phase=probe + 环境级原因，soft 决定 true/false', () => {
+  assert.equal(shouldSoftSkip({ soft: true, phase: 'probe', message: 'connect ECONNREFUSED 192.0.2.1:9443' }), true);
+  assert.equal(shouldSoftSkip({ soft: false, phase: 'probe', message: 'connect ECONNREFUSED 192.0.2.1:9443' }), false);
 });
 
-// ③ 未知 message / 空 message：实现只认 soft+phase，message 被 void ⇒ 与 soft 同真值。
-test('shouldSoftSkip: 未知/空 message 不改判据（只认 soft+phase）', () => {
-  // probe + soft ⇒ true，不管 message 是空、未知、还是缺失。
-  assert.equal(shouldSoftSkip({ soft: true, phase: 'probe', message: '' }), true);
-  assert.equal(shouldSoftSkip({ soft: true, phase: 'probe', message: '一些完全未知的中文原因' }), true);
-  assert.equal(shouldSoftSkip({ soft: true, phase: 'probe' }), true); // message 走默认值 ''
+// ②b #938 二轮办 A：probe 阶段原因**非**环境级 ⇒ soft 也判红（旧口径「不看原因」已收紧）。
+test('shouldSoftSkip: phase=probe + 非环境级原因 ⇒ soft 也 false（401/429/503/net::/socket hang up）', () => {
+  for (const message of [
+    '登录没拿到会话 cookie（HTTP 401 invalid_credentials）',
+    '登录没拿到会话 cookie（HTTP 429 rate_limited）',
+    '登录没拿到会话 cookie（HTTP 503 email_send_failed）',
+    'net::ERR_CONNECTION_REFUSED',
+    'fetch 失败：socket hang up',
+  ]) {
+    assert.equal(shouldSoftSkip({ soft: true, phase: 'probe', message }), false, message);
+  }
+});
+
+// ③ 未知 message / 空 message：#938 二轮办 A 后 probe 阶段还要原因属环境级——空/未知文案
+// 分不进环境级 ⇒ false（旧语义「分不清就放行」变「分不清就不放行」）。
+test('shouldSoftSkip: 未知/空 message ⇒ 环境级不成立，probe+soft 也 false', () => {
+  // probe + soft：空、未知、缺失的 message 都不再放行。
+  assert.equal(shouldSoftSkip({ soft: true, phase: 'probe', message: '' }), false);
+  assert.equal(shouldSoftSkip({ soft: true, phase: 'probe', message: '一些完全未知的中文原因' }), false);
+  assert.equal(shouldSoftSkip({ soft: true, phase: 'probe' }), false); // message 走默认值 ''
   // soft 为假一律 false。
-  assert.equal(shouldSoftSkip({ soft: false, phase: 'probe', message: '' }), false);
+  assert.equal(shouldSoftSkip({ soft: false, phase: 'probe', message: 'connect ECONNREFUSED' }), false);
   // 无参调用：soft 默认 false ⇒ false。
   assert.equal(shouldSoftSkip(), false);
-  // 既不是 probe 也不是 run 的 phase（例如 undefined）⇒ 非 probe ⇒ false。
-  assert.equal(shouldSoftSkip({ soft: true, phase: undefined, message: 'net::x' }), false);
-  assert.equal(shouldSoftSkip({ soft: true, message: 'net::x' }), false); // 无 phase
+  // 既不是 probe 也不是 run 的 phase（例如 undefined）⇒ 非 probe ⇒ false（阶段判断在前，环境级原因也不参与）。
+  assert.equal(shouldSoftSkip({ soft: true, phase: undefined, message: 'connect ECONNREFUSED' }), false);
+  assert.equal(shouldSoftSkip({ soft: true, message: 'connect ECONNREFUSED' }), false); // 无 phase
 });
 
 // ---- uiSoft ----

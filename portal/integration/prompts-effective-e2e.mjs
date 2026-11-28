@@ -453,7 +453,7 @@ test('B1 真浏览器进 `#/admin/prompts`：生效卡在前 + 两份全文 + �
   // 选项层 skip 吞掉的其他环境缺项。
   { skip: (!UI_ENABLED && probe.reasons.ui) || false, timeout: 420_000 }, async (t) => {
     if (!UI_ENABLED) {
-      t.diagnostic('浏览器腿要点名才跑（设 E2E_UI=1 开启；缺口令/容器会判红，除非显式 E2E_UI_SOFT=1）');
+      t.diagnostic('浏览器腿要点名才跑（设 E2E_UI=1 开启；缺口令/容器会判红，soft 也不兜——E2E_UI_SOFT 只兑「坐标连不上」类环境级原因）');
       t.skip();
       return;
     }
@@ -465,7 +465,7 @@ test('B1 真浏览器进 `#/admin/prompts`：生效卡在前 + 两份全文 + �
       }
       assert.fail(`E2E_UI=1 点名要跑，但环境不齐：${probe.reasons.ui}。`
         + '点名却静默 skip 会让 rc=0 与真跑同色（假通过）⇒ 判失败。'
-        + '确知这台机器今天跑不了活栈 ⇒ 显式带 E2E_UI_SOFT=1 降级。');
+        + 'E2E_UI_SOFT=1 只兑环境级原因（#938 二轮办 A）：坐标连不上可降级；口令不对/限流/503/docker 与容器缺项仍判红。');
     }
     need(t, 'ui', cookieHeader());
     const password = readPassword();

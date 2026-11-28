@@ -78,9 +78,11 @@ test('语义4 401 / 429 / 503 一律判红，E2E_UI_SOFT=1 也不放行', () => 
   }
 });
 
-test('语义4b 环境级 marker 集合逐个认（ECONNREFUSED/ENOTFOUND/EADDRNOTAVAIL/EHOSTUNREACH/socket hang up），soft 下都放行', () => {
+test('语义4b 环境级 marker 集合逐个认（ECONNREFUSED/ENOTFOUND/EADDRNOTAVAIL/EHOSTUNREACH），soft 下都放行', () => {
   // 注：`ETIMEDOUT` 不在这里——#938 办②把它拆成两种形态，归类看下面两测（裸 ETIMEDOUT 保守判红）。
-  for (const marker of ['ECONNREFUSED', 'ENOTFOUND', 'EADDRNOTAVAIL', 'EHOSTUNREACH', 'socket hang up']) {
+  // #938 二轮办 B：`socket hang up` **已从集合删掉**——它表达连接**建立之后**对端断开（服务活着却被掐），
+  // 不是「环境没起/坐标错」，soft 下放行会把真回归洗绿；反向用例见文件末尾二轮那组。
+  for (const marker of ['ECONNREFUSED', 'ENOTFOUND', 'EADDRNOTAVAIL', 'EHOSTUNREACH']) {
     const legs = [
       { name: 'ran', skipped: false, reason: '' },
       { name: `skip:${marker}`, skipped: true, reason: `fetch 失败：${marker} 192.0.2.1:9443` },
@@ -109,10 +111,29 @@ test('点名信号未设 E2E_HTTP 时 soft 也不影响（requested 是总闸）
 });
 
 // ---- 回归：shouldSoftSkip 现有 phase 语义不许被新判据改动（#932 回归单测）----
-test('回归 shouldSoftSkip：phase=run 即便 soft 也 false；phase=probe 且 soft 才 true；!soft 一律 false', () => {
+// #938 二轮办 A：「message 不参与判定」只适用于 run 阶段那一步；probe 阶段现在也要看原因——
+// 旧用例钉的 probe+soft+`docker 不可用`⇒true 是旧口径（只卡阶段），按新语义改钉 false；正向锚在下一条。
+test('回归 shouldSoftSkip：phase=run 即便 soft 也 false；!soft 一律 false；run 阶段 message 不参与判定', () => {
   assert.equal(shouldSoftSkip({ soft: true, phase: 'run', message: 'net:: x' }), false);
-  assert.equal(shouldSoftSkip({ soft: true, phase: 'probe', message: 'docker 不可用' }), true);
-  assert.equal(shouldSoftSkip({ soft: false, phase: 'probe', message: 'docker 不可用' }), false);
+  assert.equal(shouldSoftSkip({ soft: true, phase: 'run', message: R_ENV }), false);
+  assert.equal(shouldSoftSkip({ soft: false, phase: 'probe', message: R_ENV }), false);
+  assert.equal(shouldSoftSkip({ soft: true, phase: 'probe', message: 'docker 不可用' }), false);
+});
+
+test('#938二轮办A probe+soft 也要看原因：只放行环境级（与 assertNamedLegsRan 同一分类器），其余判红', () => {
+  const P = (message) => shouldSoftSkip({ soft: true, phase: 'probe', message });
+  // 环境级：连不上 ⇒ 放行（真跑不了不是产品的错）。
+  assert.equal(P(R_ENV), true);
+  assert.equal(P(R_TIMEOUT_NO_CONNECT), true);
+  // 服务端应答：凭据不对/限流/503 ⇒ 判红（E2E_UI+soft+口令错静默 skip 正是 #937 要修的 bug 本体）。
+  assert.equal(P(R_401), false);
+  assert.equal(P(R_429), false);
+  assert.equal(P(R_503), false);
+  // 超时只有「连接未建立」算环境级：已连接后无响应 / 裸超时 ⇒ 判红。
+  assert.equal(P(R_TIMEOUT_NO_RESPONSE), false);
+  assert.equal(P('连不上：ETIMEDOUT 20000ms'), false);
+  // net:: 是浏览器阶段信号，不在环境级标记集合里 ⇒ probe 阶段带它也判红（admin-locale 内联同钉）。
+  assert.equal(P('net::ERR_CONNECTION_REFUSED'), false);
 });
 
 test('uiSoft 只认 E2E_UI_SOFT==="1"', () => {
@@ -212,4 +233,40 @@ test('#938办④c 服务端应答信号逐个认：HTTP 4xx/5xx / invalid_creden
     assert.equal(res.ok, false, `${sig} 不得被环境标记遮蔽后放行`);
     assert.match(res.message, new RegExp(sig.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
   }
+});
+
+// ---------------------------------------------------------------------------
+// #938 二轮：办 B（`socket hang up` 移出环境级集合——两面各钉一遍）与办 C（服务端应答状态码加词边界）。
+// ---------------------------------------------------------------------------
+
+test('#938二轮办B socket hang up 不再是环境级：assertNamedLegsRan 侧 soft=true 也判红', () => {
+  // `socket hang up` 表达连接**建立之后**对端断开（服务活着却被掐）：属服务异常，不是「环境没起/坐标错」。
+  // 连接未建立的断连由 ECONNREFUSED / EHOSTUNREACH / ETIMEDOUT…（连接未建立）覆盖，不需要这条 marker。
+  const res = oneSkipped('登录 fetch 失败：socket hang up', { soft: true });
+  assert.equal(res.ok, false);
+  assert.equal(res.downgraded.length, 0);
+  assert.equal(res.failures.length, 1);
+});
+
+test('#938二轮办B socket hang up：shouldSoftSkip 侧同样判红（与 assertNamedLegsRan 同一分类器，两处同源）', () => {
+  assert.equal(shouldSoftSkip({ soft: true, phase: 'probe', message: '登录 fetch 失败：socket hang up' }), false);
+});
+
+test('#938二轮办C 服务端应答状态码带词边界：HTTP 200/302 不算应答拒绝；HTTP 401ms/4000 这类非精确串不再命中', () => {
+  // 2xx/3xx 出现在环境级 reason 里：不触发优先拒绝（别让 2xx 被当红）。
+  for (const sig of ['HTTP 200', 'HTTP 302']) {
+    const res = oneSkipped(`登录 fetch 失败：connect ECONNREFUSED 127.0.0.1:9443（附带 ${sig} 计数）`, { soft: true });
+    assert.equal(res.ok, true, `${sig} 不该触发服务端应答拒绝`);
+    assert.equal(res.downgraded.length, 1);
+    assert.equal(shouldSoftSkip({ soft: true, phase: 'probe', message: `ECONNREFUSED ${sig}` }), true);
+  }
+  // 词边界：`HTTP 401ms` / `HTTP 4000` 不是精确三位状态码，不再命中（旧形态会把真环境级原因误拒成红）。
+  for (const sig of ['HTTP 401ms', 'HTTP 4000']) {
+    const res = oneSkipped(`登录 fetch 失败：connect ECONNREFUSED 127.0.0.1:9443（${sig} 是耗时/乱串）`, { soft: true });
+    assert.equal(res.ok, true, `${sig} 不该被当成服务端应答`);
+    assert.equal(shouldSoftSkip({ soft: true, phase: 'probe', message: `ECONNREFUSED ${sig}` }), true);
+  }
+  // 边界收紧不许漏掉精确三位状态码：401 混在环境级 reason 里仍须优先拒绝。
+  assert.equal(shouldSoftSkip({ soft: true, phase: 'probe', message: 'ECONNREFUSED 前缀串 HTTP 401 后缀串' }), false);
+  assert.equal(oneSkipped('连不上：ETIMEDOUT 20000ms（连接未建立） ⇒ 实际 HTTP 401 invalid_credentials', { soft: true }).ok, false);
 });

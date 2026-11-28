@@ -673,13 +673,15 @@ test('管理台语言切换：真浏览器里切英文当场生效、刷新仍�
   const reason = probeUi();
   if (reason) {
     probe.reasons.ui = reason;
-    // 点名即硬要求：环境不齐也算红（缺的是哪一样由 reason 点名）；不想被判红就显式带 E2E_UI_SOFT=1。
-    // 这是**环境探测阶段**（probeUi：口令/docker/容器/模块）——`E2E_UI_SOFT` 只对这一阶段开（见 shouldSoftSkip）。
+    // 点名即硬要求：环境不齐也算红（缺的是哪一样由 reason 点名）。
+    // 这是**环境探测阶段**（probeUi：口令/docker/容器/模块）——`E2E_UI_SOFT` 只对这一阶段开，且还要求
+    // 原因属环境级（见 shouldSoftSkip，#938 二轮办 A 收紧）：缺口令/docker/容器/模块时 soft 也判红，
+    // 它在这一阶段只兑「坐标连不上」类原因。
     if (shouldSoftSkip({ soft: UI_SOFT, phase: 'probe', message: reason })) {
       t.skip(`浏览器腿跑不了（已显式 E2E_UI_SOFT=1 降级）：${reason}`);
       return;
     }
-    assert.fail(`E2E_UI=1 点名要跑，环境却不齐（缺：${reason}）——不能以 skip 冒充通过；不想被判红就显式带 E2E_UI_SOFT=1`);
+    assert.fail(`E2E_UI=1 点名要跑，环境却不齐（缺：${reason}）——不能以 skip 冒充通过（#938 二轮：probe 阶段只兑环境级原因、run 阶段 soft 也不兑）`);
     return;
   }
   const password = CRED_PASSWORD;
@@ -726,7 +728,7 @@ test('管理台语言切换：真浏览器里切英文当场生效、刷新仍�
           t.skip(`环境到不了入口（net:: 类，已显式 E2E_UI_SOFT=1 降级）：${rep.fatal}`);
           return;
         }
-        assert.fail(`E2E_UI=1 点名要跑，环境却到不了入口（缺：${rep.fatal}）——不能以 skip 冒充通过；不想被判红就显式带 E2E_UI_SOFT=1`);
+        assert.fail(`E2E_UI=1 点名要跑，环境却到不了入口（缺：${rep.fatal}）——不能以 skip 冒充通过（#938 二轮：probe 阶段只兑环境级原因、run 阶段 soft 也不兑）`);
         return;
       }
       assert.fail(`到了入口却没跑通（产品红）：${rep.fatal}（管理台 ${BASE}）`);
@@ -781,7 +783,7 @@ test('管理台语言切换：真浏览器里切英文当场生效、刷新仍�
           t.skip(`账号级偏好腿到不了用户面入口（net:: 类，已显式 E2E_UI_SOFT=1 降级）：${acct.fatal}`);
           return;
         }
-        assert.fail(`E2E_UI=1 点名要跑，账号级偏好腿却到不了用户面入口（缺：${acct.fatal}）——不能以 skip 冒充通过；不想被判红就显式带 E2E_UI_SOFT=1`);
+        assert.fail(`E2E_UI=1 点名要跑，账号级偏好腿却到不了用户面入口（缺：${acct.fatal}）——不能以 skip 冒充通过（#938 二轮：probe 阶段只兑环境级原因、run 阶段 soft 也不兑）`);
         return;
       }
       assert.fail(`账号级偏好腿到了用户面却没跑通（产品红）：${acct.fatal}（用户面 ${USER_BASE}，账号 ${SCRIPT_LOGIN}；停在 ${acct.fatalUrl ?? '未知 URL'}，标题 ${JSON.stringify(acct.fatalTitle ?? '?')}，正文 ${JSON.stringify(acct.fatalBody ?? '?')}）`);
@@ -894,8 +896,12 @@ test('哨兵：点名了（E2E_UI=1）却没有口令 ⇒ 判红，禁止静默�
 // `resetAccountLocalesAndConfirm` 的 `psql` 与 `soft` 均可注入 ⇒ 无 `E2E_UI` 环境下也能被调用并断言）。
 // ---------------------------------------------------------------------------
 
-test('shouldSoftSkip：soft + probe + net:: ⇒ 允许降级（环境探测阶段）#878', () => {
-  assert.equal(shouldSoftSkip({ soft: true, phase: 'probe', message: 'net::ERR_CONNECTION_REFUSED' }), true);
+test('shouldSoftSkip：soft + probe + net:: ⇒ 不许降级（#938 二轮收紧：probe 也要原因属环境级）#878', () => {
+  // #878 旧口径：probe 阶段不看原因，net:: ⇒ 允许降级。#938 二轮办 A 收紧：`shouldSoftSkip` 到 probe
+  // 阶段也要求原因属环境级——`net::` 不在环境级标记集合里（且本文件 probeUi 只产口令/docker/容器/模块
+  // 类原因，产不出 net::），改钉 false；正向锚用真「连不上」形状。
+  assert.equal(shouldSoftSkip({ soft: true, phase: 'probe', message: 'net::ERR_CONNECTION_REFUSED' }), false);
+  assert.equal(shouldSoftSkip({ soft: true, phase: 'probe', message: 'connect ECONNREFUSED 192.0.2.1:9443' }), true);
 });
 
 test('shouldSoftSkip：soft + run + 同样的 net:: ⇒ 不许降级（运行阶段判红）#878', () => {
