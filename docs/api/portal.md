@@ -143,6 +143,7 @@
 | 宏（管理台） | `GET /api/admin/macro-runs` | 全局执行账（keyset 倒序）：`?templateId=&status=&verdict=&userId=&from=&to=&limit=&cursor=`；行内**不含** `sessionId`/`childSessionId`（§4.24.12）|
 | 宏（管理台） | `GET /api/admin/macro-runs/:id` | 单条执行账详情（与列表行同形，同一个白名单；查无 ⇒ `404`，§4.24.12）|
 | 宏（管理台） | `GET /api/admin/macro-runs/summary` | 判决汇总（**跟着同一组筛选变**）：`{triggered, done, skipped, failed, byVerdict, usage}`；`byVerdict` 的分母是 `done`，不是 `triggered`（§4.24.12）|
+| 审计 | `GET /api/admin/audit` | **审计日志只读分页**（#964，§4.25：keyset `?before=&action=&actor=&limit=`；`action` 前缀匹配、`limit` 缺省 50 上限 200、非法回落默认；管理员） |
 
 > LLM 管理这条线**其余**端点（`GET/PUT /api/admin/fdes/:name/llm`、
 > `POST /api/admin/fdes/:name/llm/heartbeat`、`GET /api/admin/llm/model-catalog`、
@@ -4900,6 +4901,24 @@ registry 默认 `60`**，并留**一次热读最多一条**点名 warn（`hotRea
   （`macro-routes.js:403-433`）。把 `unclassified` 桶写成 `verdict IS NULL` 会把 skipped/failed 吸进分母——
   这是本面最容易被「顺手优化」掉的语义。**无分页、无 `limit`**（一次聚合），`usage` 同样恒 `null`。
 - **副作用**：三条都零（`SELECT` / 一次聚合）。
+
+### 4.25 管理台审计日志读取（`GET /api/admin/audit`，issue #964）
+
+`audit_log` 一直在被写（admin / git-credential / mcp-credentials / mcp-hub），本面是它的**只读读面**：
+一条 `SELECT`，零写、零审计；鉴权同其余 `/api/admin/*`（非管理员 `403`，无会话 `401`）。
+
+- **游标 = keyset**：`audit_log.id` 是 bigint identity，数值降序即生成序逆序 ⇒ `WHERE id < $before ORDER BY id DESC`，
+  不用 `OFFSET`。`before` 非整数 ⇒ 忽略（从头）。
+- **`action`**：**前缀**匹配；通配符 `%` 只作**参数值**递驱动（`LIKE $n`），绝不拼进 SQL 文本（防注入）。
+- **`actor`**：表里存的是 `actor_id`（uuid）——传 uuid ⇒ 直接比 `actor_id`；否则按 `users.login` 解析（`LEFT JOIN users`）。
+- **`limit`**：缺省 50、上限 200；非法/非正 ⇒ 静默回落默认（这是一条“看历史”的读面，不是写入口，不报 400）。
+- **响应**：`{ items: [{ id, at, actor, action, target, details }], next_before }`。
+  `at` 由 `ts` 格式化为 ISO；`actor` 优先给可解析的 `login`、否则回落 `actor_id`、否则 `null`；
+  `details` **原样透传**（不改形状）。`next_before` 满页时是末条 `id`，不满页时 `null`。
+
+**写侧约定（前端展示时不得重新往 `details` 里添值）**：hub 调用那条只记形状（`fde`/`slug`/`tool`/`outcome`/`durationMs`，
+**不含** `args` 与结果正文）；MCP 凭据那条只有 `{ slot, set }`（**绝不**含明文的值）。本约束由
+`portal/test/audit-view-964.test.js` 的源码级断言钉住。
 
 ## 5. SSE 事件流（`GET /api/sessions/:id/events`）
 

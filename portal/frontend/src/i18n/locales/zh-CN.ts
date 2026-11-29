@@ -966,12 +966,29 @@ export const zhCN = {
       // issue #650：「系统」（宿主 CPU / 内存 / 磁盘 / 容器数，只读）；views/AdminSystemView.vue。
       // 插在能力市场之后、号池占用之前：与号池占用同属只读宿主快照（工单 §tab 位置）。
       system: '系统',
+      // issue #964：「审计日志」（`audit_log` 只读分页面）；views/AdminAuditView.vue。
+      // 与系统/号池同属只读观测快照，侧栏归入「运行观察」组。
+      audit: '审计',
       // issue #528（事件平台 W5）：宏模板与宏流水的管理台栏目（按 `07` §21.1 的键名表）。
       macros: '宏模板',
       macroRuns: '宏流水',
     },
     // issue #818：左侧**分组**侧栏的 6 个组名（组内项名仍用上表的 `admin.tabs.*`，一个字没改）。
     // 顺序 = 侧栏渲染顺序；组名是新语义，**不复用项名**（工单红线）。
+    // issue #964：审计日志只读分页面（views/AdminAuditView.vue，后端 GET /api/admin/audit）。
+    // 错误前缀复用 `admin.errorPrefix`（不另开一份）。
+    audit: {
+      title: '审计日志',
+      colTime: '时间',
+      colAction: '动作',
+      colTarget: '目标',
+      colActor: '操作者',
+      filterPlaceholder: '按动作前缀过滤',
+      empty: '暂无',
+      loadMore: '加载更多',
+      loading: '加载中…',
+      detailsLabel: '详情',
+    },
     navGroup: {
       usersSeats: '用户与工位',
       models: '模型与能力',

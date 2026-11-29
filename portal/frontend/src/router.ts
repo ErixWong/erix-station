@@ -150,6 +150,14 @@ export const routes: RouteRecordRaw[] = [
         component: () => import('./views/AdminSystemView.vue'),
         meta: { requiresRole: 'admin' },
       },
+      // issue #964：「审计日志」（`audit_log` 只读分页面，GET /api/admin/audit）。
+      // 与只读观测同族，懒加载 + `requiresRole:'admin'`。
+      {
+        path: 'audit',
+        name: 'admin-audit',
+        component: () => import('./views/AdminAuditView.vue'),
+        meta: { requiresRole: 'admin' },
+      },
       // issue #529（事件平台 W6）：宏模板配置 + 宏执行历史。懒加载 + 照邻居 requiresRole:'admin'。
       {
         path: 'macros',

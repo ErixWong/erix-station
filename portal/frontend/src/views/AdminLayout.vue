@@ -76,6 +76,9 @@ const tabs = [
   // issue #650：「系统」（宿主 CPU / 内存 / 磁盘 / 容器数，只读）。插在能力市场之后、号池占用之前：
   // 与号池占用同属**只读宿主快照**（先看人/配置，再来看宿主与号池），工单 §tab 位置就写了这一句。
   { name: 'admin-system', label: 'admin.tabs.system' },
+  // issue #964：「审计日志」（`audit_log` 只读分页面，GET /api/admin/audit）。
+  // 与系统/号池同属只读观测快照；侧栏位置由下方 observe 组决定（排在号池占用之后）。
+  { name: 'admin-audit', label: 'admin.tabs.audit' },
   // issue #350：号池占用总览（只读）。放在最后：先看用户/配置，选段时才来这里。
   { name: 'admin-preview-pool', label: 'admin.tabs.previewPool' },
   // issue #529（事件平台 W6）：宏模板配置 + 宏执行历史。追加在末尾（模板 → 执行历史）。
@@ -96,7 +99,7 @@ const navGroups = [
   { id: 'models', icon: 'cpu', label: 'admin.navGroup.models', items: ['admin-llm', 'admin-market'] },
   { id: 'platformAccess', icon: 'plug', label: 'admin.navGroup.platformAccess', items: ['admin-repos', 'admin-mail', 'admin-tls'] },
   { id: 'platformConfig', icon: 'sliders', label: 'admin.navGroup.platformConfig', items: ['admin-upload', 'admin-prompts', 'admin-runtime'] },
-  { id: 'observe', icon: 'activity', label: 'admin.navGroup.observe', items: ['admin-system', 'admin-preview-pool'] },
+  { id: 'observe', icon: 'activity', label: 'admin.navGroup.observe', items: ['admin-system', 'admin-preview-pool', 'admin-audit'] },
   { id: 'macros', icon: 'zap', label: 'admin.navGroup.macros', items: ['admin-macros', 'admin-macro-runs'] },
 ] as const satisfies readonly { id: string; icon: string; label: string; items: readonly TabName[] }[];
 

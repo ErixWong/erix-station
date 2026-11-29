@@ -1,0 +1,198 @@
+// issue #964 审计日志只读分页面（views/AdminAuditView.vue）的前端单测。
+// 装配风格照 AdminAboutView.spec.ts：真实 i18n 单例 + App + createAppRouter(memory) + 按 URL 分派的 fetch 桩。
+//
+// 工单要求三格：① 正常渲染（**字面量**断言动作/目标/时间格式化）② 空态 ③ 展开 details。
+// 另加两条高价值：④ 错误态走 admin.errorPrefix 口径、⑤「加载更多」走后端 keyset（不满页时按钮隐藏）。
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { flushPromises, mount } from '@vue/test-utils';
+import { createPinia, setActivePinia } from 'pinia';
+import { createMemoryHistory } from 'vue-router';
+import App from '../App.vue';
+import { createAppRouter } from '../router';
+import { i18n, setLocale } from '../i18n';
+
+const AUDIT_PATH = '/api/admin/audit';
+const ADMIN_USER = {
+  id: 'u0', login: 'root', display_name: 'Root', role: 'admin', fde_name: null, auth_source: 'local',
+};
+
+function jsonResponse(status: number, body: unknown): Response {
+  return new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
+}
+
+function defaultHandler(url: string): Response | undefined {
+  if (url === '/api/me') return jsonResponse(200, { user: ADMIN_USER });
+  if (url === '/api/admin/users') return jsonResponse(200, { items: [] });
+  if (url === '/api/admin/git-hosts') return jsonResponse(200, { items: [] });
+  if (url === '/api/admin/llm/providers') return jsonResponse(200, { items: [] });
+  return undefined;
+}
+
+type Handler = (url: string, init?: RequestInit) => Response | undefined | Promise<Response | undefined>;
+
+/** 挂到 /admin/users（管理员默认页），随后导航到审计页。 */
+async function mountAndOpenAudit(handler: Handler) {
+  const pinia = createPinia();
+  setActivePinia(pinia);
+  const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+    return (await handler(url, init)) ?? defaultHandler(url)
+      ?? jsonResponse(404, { error: { code: 'not_found', message: 'not found' } });
+  });
+  vi.stubGlobal('fetch', fetchMock);
+  const router = createAppRouter(createMemoryHistory());
+  await router.push('/admin/users');
+  await router.isReady();
+  const wrapper = mount(App, { global: { plugins: [pinia, router, i18n] }, attachTo: document.body });
+  await flushPromises();
+  await router.push('/admin/audit');
+  await flushPromises();
+  return { wrapper, fetchMock, router };
+}
+
+function auditCalls(fetchMock: ReturnType<typeof vi.fn>) {
+  return fetchMock.mock.calls.filter(([url]) => String(url).startsWith(AUDIT_PATH));
+}
+
+beforeEach(() => {
+  localStorage.clear();
+  setLocale('zh-CN');
+  vi.unstubAllGlobals();
+  document.body.innerHTML = '';
+});
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+  document.body.innerHTML = '';
+});
+
+const PAGE = {
+  items: [
+    {
+      id: '42', at: '2026-01-02T03:04:05.000Z', actor: 'alice',
+      action: 'admin.user_created', target: 'user:alice', details: { role: 'fde' },
+    },
+    {
+      id: '41', at: '2026-01-02T02:00:00.000Z', actor: null,
+      action: 'internal.mcp_hub_call', target: 'fde:eric', details: { slug: 'x', tool: 'echo', outcome: 'ok' },
+    },
+  ],
+  next_before: null,
+};
+
+describe('① 正常渲染：时间格式化 / 动作 / 目标 / 操作者（字面量断言）', () => {
+  it('三行各列显示后端原值；时间被格式化成 `YYYY-MM-DD HH:mm:ss`（UTC，不依赖运行器时区）', async () => {
+    const { wrapper, fetchMock } = await mountAndOpenAudit(
+      (url) => (url.startsWith(AUDIT_PATH) ? jsonResponse(200, PAGE) : undefined),
+    );
+    expect(wrapper.find('[data-test="admin-audit"]').exists()).toBe(true);
+    // 恰好一次初始加载（挂载即拉一页）
+    expect(auditCalls(fetchMock)).toHaveLength(1);
+    expect(auditCalls(fetchMock)[0][1]?.method ?? 'GET').toBe('GET');
+
+    const rows = wrapper.findAll('[data-test="audit-row"]');
+    expect(rows).toHaveLength(2);
+
+    const r0 = rows[0];
+    expect(r0.get('[data-test="audit-cell-time"]').text()).toBe('2026-01-02 03:04:05');
+    expect(r0.get('[data-test="audit-cell-action"]').text()).toBe('admin.user_created');
+    expect(r0.get('[data-test="audit-cell-target"]').text()).toBe('user:alice');
+    expect(r0.get('[data-test="audit-cell-actor"]').text()).toBe('alice');
+
+    // 无 actor 的行回落显示占位符，而不是空串/undefined
+    expect(rows[1].get('[data-test="audit-cell-actor"]').text()).toBe('—');
+    expect(rows[1].get('[data-test="audit-cell-action"]').text()).toBe('internal.mcp_hub_call');
+
+    // 不满页（next_before=null）⇒ 「加载更多」隐藏
+    expect(wrapper.find('[data-test="audit-load-more"]').exists()).toBe(false);
+    // 有数据时不显示空态
+    expect(wrapper.find('[data-test="audit-empty"]').exists()).toBe(false);
+  });
+
+  it('客户端动作前缀过滤只筛已加载的行、不发请求', async () => {
+    const { wrapper, fetchMock } = await mountAndOpenAudit(
+      (url) => (url.startsWith(AUDIT_PATH) ? jsonResponse(200, PAGE) : undefined),
+    );
+    const before = auditCalls(fetchMock).length;
+    await wrapper.get('[data-test="audit-filter"]').setValue('admin');
+    const rows = wrapper.findAll('[data-test="audit-row"]');
+    expect(rows).toHaveLength(1);
+    expect(rows[0].get('[data-test="audit-cell-action"]').text()).toBe('admin.user_created');
+    // 纯客户端：过滤不产生新的后端请求
+    expect(auditCalls(fetchMock)).toHaveLength(before);
+  });
+});
+
+describe('② 空态：无数据时显示「暂无」，不伪装成错误', () => {
+  it('items 为空 ⇒ audit-empty 可见、无数据行、无错误', async () => {
+    const { wrapper } = await mountAndOpenAudit(
+      (url) => (url.startsWith(AUDIT_PATH) ? jsonResponse(200, { items: [], next_before: null }) : undefined),
+    );
+    expect(wrapper.findAll('[data-test="audit-row"]')).toHaveLength(0);
+    const empty = wrapper.find('[data-test="audit-empty"]');
+    expect(empty.exists()).toBe(true);
+    expect(empty.text()).toContain('暂无');
+    expect(wrapper.find('[data-test="audit-error"]').exists()).toBe(false);
+  });
+});
+
+describe('③ 展开 details：点行折叠展开 <pre> 原样 JSON', () => {
+  it('默认不展开；点第一行出现 <pre>，内含 details 的 JSON 键值', async () => {
+    const { wrapper } = await mountAndOpenAudit(
+      (url) => (url.startsWith(AUDIT_PATH) ? jsonResponse(200, PAGE) : undefined),
+    );
+    expect(wrapper.find('[data-test="audit-details"]').exists()).toBe(false);
+    await wrapper.findAll('[data-test="audit-row"]')[0].trigger('click');
+    const pre = wrapper.get('[data-test="audit-details"]');
+    expect(pre.text()).toContain('"role"');
+    expect(pre.text()).toContain('"fde"');
+  });
+});
+
+describe('④ 错误态：admin.errorPrefix + 服务端 message 原文', () => {
+  it('后端 500 ⇒ 一行 .syserr，前缀「错误：」+ 原文 message', async () => {
+    const { wrapper } = await mountAndOpenAudit(
+      (url) => (url.startsWith(AUDIT_PATH)
+        ? jsonResponse(500, { error: { code: 'internal', message: 'db down' } })
+        : undefined),
+    );
+    const err = wrapper.get('[data-test="audit-error"]');
+    expect(err.classes()).toContain('syserr');
+    expect(err.text()).toBe('错误：db down');
+    // 错误态不伪装成空态
+    expect(wrapper.find('[data-test="audit-empty"]').exists()).toBe(false);
+  });
+});
+
+describe('⑤「加载更多」：走后端 keyset，不满页时隐藏', () => {
+  it('满页(next_before 非空) ⇒ 显示按钮，点击带 before 再拉一页并追加', async () => {
+    const page1 = {
+      items: [{ id: '9', at: '2026-01-02T00:00:00.000Z', actor: 'a', action: 'admin.a', target: 't', details: {} }],
+      next_before: '9',
+    };
+    const page2 = {
+      items: [{ id: '8', at: '2026-01-01T00:00:00.000Z', actor: 'b', action: 'admin.b', target: 'u', details: {} }],
+      next_before: null,
+    };
+    const { wrapper, fetchMock } = await mountAndOpenAudit((url) => {
+      if (!url.startsWith(AUDIT_PATH)) return undefined;
+      // 第二页（带 before）返回 page2，否则返回 page1
+      return url.includes('before=') ? jsonResponse(200, page2) : jsonResponse(200, page1);
+    });
+    // 满页 ⇒ 加载更多可见
+    const more = wrapper.get('[data-test="audit-load-more"]');
+    expect(wrapper.findAll('[data-test="audit-row"]')).toHaveLength(1);
+
+    await more.trigger('click');
+    await flushPromises();
+
+    // 第二趟请求必须带 before 游标
+    const calls = auditCalls(fetchMock);
+    expect(calls.length).toBeGreaterThanOrEqual(2);
+    expect(String(calls[1][0])).toContain('before=9');
+    // 追加而非替换：现在两行
+    expect(wrapper.findAll('[data-test="audit-row"]')).toHaveLength(2);
+    // 第二页不满 ⇒ 按钮消失
+    expect(wrapper.find('[data-test="audit-load-more"]').exists()).toBe(false);
+  });
+});
