@@ -44,6 +44,7 @@ import {
   buildModelViewEntries,
   MODEL_VIEW_BOUNDARY_KIND,
   type ModelViewItem,
+  type ModelViewBoundary,
 } from '../lib/modelView';
 import { foldFootprint, foldHeadline, foldRange, type FoldEntry } from '../lib/foldIndex';
 
@@ -497,6 +498,44 @@ function boundaryRounds(fold: FoldEntry): number | null {
   return null;
 }
 
+/**
+ * 边界条目「查看原文」（#816 第⑤步）：**复用既有原文流程**——`store.loadFoldedOriginal(sessionId, fold.round)`
+ * → `GET /api/sessions/:id/folded/:round`（与折叠面板行 / 旧横幅同一入口、同一缓存 `foldedOriginals`），
+ * 渲染同一 `FoldOriginalTurns`。**只读**：不推进 `next_cursor`、不重发历史分页（分页游标在
+ * `olderMessagesCursor`，与本路径无交）。折叠轮号非安全整数 ⇒ 无可查轮 ⇒ 不渲染按钮。
+ * 展开态按边界条目 id 记（视图态）；再点「收起」只隐藏、**不清缓存**（与面板行/旧横幅同口径）。
+ */
+const boundaryOriginalOpen = reactive(new Set<string>());
+
+function boundaryQueryRound(fold: FoldEntry): number | null {
+  return Number.isInteger(fold.round) ? (fold.round as number) : null;
+}
+
+function loadBoundaryOriginal(b: ModelViewBoundary): void {
+  const round = boundaryQueryRound(b.fold);
+  if (b.sessionId == null || round == null) return;
+  boundaryOriginalOpen.add(b.id);
+  void store.loadFoldedOriginal(b.sessionId, round);
+}
+
+function retryBoundaryOriginal(b: ModelViewBoundary): void {
+  const round = boundaryQueryRound(b.fold);
+  if (b.sessionId == null || round == null) return;
+  void store.loadFoldedOriginal(b.sessionId, round, { force: true });
+}
+
+/** 点过（有展开态）且有 state 才给；否则 undefined ⇒ 整块一个字节都不渲染。 */
+function boundaryOriginalState(b: ModelViewBoundary): FoldedOriginalState | undefined {
+  const round = boundaryQueryRound(b.fold);
+  if (b.sessionId == null || round == null || !boundaryOriginalOpen.has(b.id)) return undefined;
+  return store.getFoldedOriginal(b.sessionId, round);
+}
+
+function collapseBoundaryOriginal(b: ModelViewBoundary): void {
+  boundaryOriginalOpen.delete(b.id);
+}
+
+
 function entryKey(en: ModelViewItem, i: number): string {
   if (en.kind === MODEL_VIEW_BOUNDARY_KIND) return 'b' + en.id;
   switch (en.kind) {
@@ -666,6 +705,26 @@ function entryKey(en: ModelViewItem, i: number): string {
           data-test="mvb-truncated"
           class="shrink-0 text-black/40"
         >{{ t('workbench.foldBar.truncated') }}</span>
+      </div>
+      <!-- 查看原文（折叠轮号可推导才展示；只读懒加载，与面板行/旧横幅同一入口与缓存，**不推进 next_cursor**）。 -->
+      <div v-if="en.sessionId != null && boundaryQueryRound(en.fold) != null" class="mt-1 flex items-center gap-2">
+        <button
+          type="button"
+          data-test="mvb-view-original"
+          class="view-original rounded-md border border-black/20 px-2 py-0.5 text-xs hover:bg-black/5"
+          @click="loadBoundaryOriginal(en)"
+        >{{ t('workbench.foldBar.viewOriginal') }}</button>
+      </div>
+      <div v-if="boundaryOriginalState(en)" class="folded-original mt-1">
+        <div class="flex justify-end">
+          <button
+            type="button"
+            data-test="mvb-collapse-original"
+            class="folded-original-collapse rounded-md border border-black/20 px-2 py-0.5 text-xs text-black/50 hover:bg-black/5"
+            @click="collapseBoundaryOriginal(en)"
+          >{{ t('stream.folded.collapseOriginal') }}</button>
+        </div>
+        <FoldOriginalTurns :state="boundaryOriginalState(en)!" :fold="en.fold" @retry="retryBoundaryOriginal(en)" />
       </div>
     </div>
     <!-- roundsep / 系统分隔行（judge 事件以 variant='judge' 走黄色面板样式） -->
