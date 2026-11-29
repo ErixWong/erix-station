@@ -144,3 +144,27 @@ test('#946 3c 闭集白名单：格式合法但不在枚举里的标签一律进
   assert.equal({}.constructor, Object, 'Object.prototype 不许被污染');
   assert.equal(Object.keys(snap.hub.byErrorClass).includes('__proto__'), false);
 });
+
+test('#946 3c 白名单与上游枚举**逐字一致**（上游加值而这里漏加 ⇒ 新值全进 other ⇒ 这格红）', async () => {
+  // 评审 `cp-2611300335-ydkxdy` 必修②：白名单是手抄的，上游 `HUB_ERRORS` / `DENY_REASONS`
+  // 新增值时如果没有同步，新错误码会静默落进 `other`（观测面失去分辨力）。用**集合包含**钉住：
+  // 上游每个值都必须在白名单里；反过来白名单里也不许有上游没有的（防止拼错）。
+  const { HUB_ERRORS, DENY_REASONS } = await import('../src/mcp-hub.js');
+  const { ERROR_CLASSES, DENY_REASON_LABELS } = await import('../src/capability-metrics.js');
+  const upstreamErrors = new Set(Object.values(HUB_ERRORS));
+  const upstreamReasons = new Set(Object.values(DENY_REASONS));
+  for (const code of upstreamErrors) {
+    assert.ok(ERROR_CLASSES.includes(code), `ERROR_CLASSES 漏了 HUB_ERRORS 的 ${code}`);
+  }
+  for (const reason of upstreamReasons) {
+    assert.ok(DENY_REASON_LABELS.includes(reason), `DENY_REASON_LABELS 漏了 DENY_REASONS 的 ${reason}`);
+  }
+  // 反向：白名单里除了兜底值之外，不许出现上游没有的名字（防手抄拼错）
+  for (const code of ERROR_CLASSES) {
+    assert.ok(upstreamErrors.has(code) || code === 'unknown',
+      `ERROR_CLASSES 里的 ${code} 不在 HUB_ERRORS 里（拼错了？）`);
+  }
+  for (const reason of DENY_REASON_LABELS) {
+    assert.ok(upstreamReasons.has(reason), `DENY_REASON_LABELS 里的 ${reason} 不在 DENY_REASONS 里（拼错了？）`);
+  }
+});

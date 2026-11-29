@@ -43,7 +43,7 @@ export const OTHER_LABEL = 'other';
 export const ERROR_CLASSES = Object.freeze([
   'mcp_unreachable', 'mcp_call_timeout', 'mcp_bad_response', 'mcp_backoff',
   'mcp_hub_closed', 'mcp_credential_missing', 'mcp_item_not_found', 'mcp_not_mcp_kind',
-  'capability_policy_denied', 'unknown',
+  'unknown',
 ]);
 /** 拒绝原因：与 `mcp-hub.js` 的 `DENY_REASONS` 取值一致（表外 ⇒ `other`）。 */
 export const DENY_REASON_LABELS = Object.freeze([
@@ -147,6 +147,9 @@ export function capabilityMetricsSnapshot() {
 export function resetCapabilityMetrics() {
   state.hub.calls.ok = 0;
   state.hub.calls.error = 0;
-  state.hub.byErrorClass = {};
-  state.hub.denied = {};
+  // 评审 `cp-2611300335-ydkxdy` 必修①：**重置也要用无原型对象**。
+  // 原来这里赋 `{}` ⇒ 重置之后桶又变回普通对象，`__proto__` 那个面回来了（前门堵住、
+  // 后门开着）。改成 `Object.create(null)`，与初始形状**逐字一致**。
+  state.hub.byErrorClass = Object.create(null);
+  state.hub.denied = Object.create(null);
 }
