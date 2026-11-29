@@ -818,8 +818,9 @@ process.stdout.write('\nREPORT:' + JSON.stringify(r) + '\n');
 // ---------------------------------------------------------------------------
 test('H0 不带凭据 `GET /api/admin/users` ⇒ 401（不依赖口令，证明管理台入口可达）',
   { timeout: 60_000 }, async (t) => {
-    // #932：host-map 旧名的兼容提示必须**与是否点名 UI 无关**都能看见——放在 UI 腿里，
+    // #932 切片3 (c)：host-map 旧名的停用检查 + 生效映射诊断必须**与是否点名 UI 无关**都能看见——放在 UI 腿里，
     // 没设 E2E_UI 时那条腿会早退，提示就跟着消失了（文档承诺的「读到就报」会落空）。
+    t.diagnostic(`本次生效的域名映射（给 --host-resolver-rules 的串）：${HOST_RESOLVER_RULES || '(空)'}`);
     if (HOST_MAP_RETIRED) assert.fail(HOST_MAP_RETIRED);   // #932 切片3 (c)：旧名撞见即判红
     let res;
     try {
