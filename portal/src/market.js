@@ -650,7 +650,7 @@ export function skillsSnapshotRoot(config, fdeName) {
  * @param {{pool: object, config: object, fdeId: number|string, fdeName: string, fsImpl?: typeof import('node:fs'), log?: object}} p
  * @returns {{hash: string, dir: string, files: number, skills: number, active: string}}
  */
-export async function materializeSkillsSnapshotForFde({ pool, config, fdeId, fdeName, fsImpl = fs, log = console }) {
+export async function materializeSkillsSnapshotForFde({ pool, config, fdeId, fdeName, fsImpl = fs, log = console, client: outerClient = null }) {
   const snapshotRoot = skillsSnapshotRoot(config, fdeName);
   // #947⑤ **并发串行化**：整段「查库 → 写快照 → 切指针」包进一个事务，开头拿 per-FDE advisory lock
   // （写法沿用站内先例 `portal/src/sessions.js` 的 `pg_advisory_xact_lock(hashtext(...))`，
@@ -660,8 +660,9 @@ export async function materializeSkillsSnapshotForFde({ pool, config, fdeId, fde
   // 32 位 hashtext 空间，不加前缀就可能与别的 per-FDE 锁（如 `llm-binding:`）互相顶。
   // 自愈：写在事务里、提交前失败 ⇒ ROLLBACK 只释放锁，**指针没切**（残留的 `<hash>/` 目录是无害的
   // 不可变孤儿，`writeSnapshotBundle` 同 hash 幂等：目标目录已存在 ⇒ 直接复用、不 rename ⇒ 不报错）。
-  return withTransaction(pool, async (client) => {
-    await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`skills-snapshot:${fdeId}`]);
+  // #947 复审③：`client` 给了 ⇒ 调用方已持同一把 per-FDE 锁（收尾路径用它把「重试物化」与
+  // 「作废指针」压进**同一个**持锁区间）。不给 ⇒ 自己开事务 + 取锁（正常路径）。
+  const runInLock = async (client) => {
     // 取**已启用**技能当前安装版本的包文件（kind=skill、published、enabled）；路径拼上 `<slug>/` 前缀 = loader 认的一级技能目录。
     // ⚠ 必须用 `client` 而不是 `pool`：读库要在持锁的那条连接上，否则锁还没拿到就读 = 串行化不成立。
     const rows = (await client.query(
@@ -678,6 +679,11 @@ export async function materializeSkillsSnapshotForFde({ pool, config, fdeId, fde
     const skills = new Set(rows.map((r) => r.slug)).size;
     log?.info?.(`[market#946] skills snapshot fde=${fdeName} hash=${wrote.hash} skills=${skills} files=${wrote.files} active=${act.active}`);
     return { hash: wrote.hash, dir: wrote.dir, files: wrote.files, skills, active: act.active };
+  };
+  if (outerClient !== null) return runInLock(outerClient);
+  return withTransaction(pool, async (client) => {
+    await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`skills-snapshot:${fdeId}`]);
+    return runInLock(client);
   });
 }
 
@@ -689,22 +695,28 @@ export async function materializeSkillsSnapshotForFde({ pool, config, fdeId, fde
  * @param {{config: object, fdeName: string, slug?: string, log?: object, err?: Error}} p
  */
 async function deactivateSnapshotOrFailClosed({ pool, config, fdeId, fdeName, slug = '', log = console, err = null }) {
-  // #947 复审②：**必须在同一把 per-FDE 锁里做**，否则「A 物化失败 → 释放锁 → B 物化成功切好指针
-  // → A 的收尾无条件删 active.json」会把 B 的成果打掉（不必要的零技能，且 B 的调用方还回了成功）。
-  // 收尾策略因此改成「先重试、再作废」：拿到锁后**再物化一次**——成功说明失败是瞬时的（并发/瞬时 IO），
-  // 直接收工；仍失败才作废指针（fail-closed）。这样既不自伤，也保留了「旧指针不许留」的红线。
+  // #947 复审②③：**重试物化与作废指针必须在同一个持锁区间里**。
+  //   · 只在锁内重试、作废留在锁外（复审②的修法）仍有窗口：重试事务回滚即释放锁，此后并发的
+  //     成功物化可以切好指针，接着被这次锁外的作废删掉 ⇒ 仍是不必要的零技能（用户视角：装了个
+  //     新技能，原有技能全消失，还没人报错）。
+  //   · 所以这里开**一个**事务、拿**同一把** per-FDE 锁，锁内先重试物化（传 `client`，它不再
+  //     自己开事务），成功就收工；仍失败则**在锁内**作废指针。作废是 fs 操作、不随事务回滚，
+  //     但方向是 fail-closed（宁可零技能，也不要留着指向未授权集合的旧指针）。
   try {
-    await materializeSkillsSnapshotForFde({ pool, config, fdeId, fdeName, log });
-    log?.warn?.(`[market#947] 收尾重试物化成功（${fdeName}/${slug}）：保留 active，不作废`);
-    return;
-  } catch (retryErr) {
-    log?.warn?.(`[market#947] 收尾重试仍失败（${fdeName}/${slug}）：${retryErr?.message ?? retryErr}`);
-  }
-  try {
-    deactivateSnapshot({ root: skillsSnapshotRoot(config, fdeName) });
-    log?.warn?.(`[market#947] 已作废 ${fdeName} 的 active.json（fail-closed：宁可零技能，不要旧集合越权可用${slug ? `：${slug}` : ''}）`);
+    await withTransaction(pool, async (client) => {
+      await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`skills-snapshot:${fdeId}`]);
+      try {
+        await materializeSkillsSnapshotForFde({ pool, config, fdeId, fdeName, log, client });
+        log?.warn?.(`[market#947] 收尾重试物化成功（${fdeName}/${slug}）：保留 active，不作废`);
+        return;
+      } catch (retryErr) {
+        log?.warn?.(`[market#947] 收尾重试仍失败（${fdeName}/${slug}）：${retryErr?.message ?? retryErr}`);
+      }
+      deactivateSnapshot({ root: skillsSnapshotRoot(config, fdeName) });
+      log?.warn?.(`[market#947] 已作废 ${fdeName} 的 active.json（fail-closed：宁可零技能，不要旧指针继续可调）`);
+    });
   } catch (de) {
-    log?.warn?.(`[market#947] 作废 active.json 也失败（${fdeName}/${slug}，仍是旧指针形状）：${de.message}${err ? ` / 原错：${err.message}` : ''}`);
+    log?.warn?.(`[market#947] 收尾（重试/作废）整体失败（${fdeName}/${slug}）：${de?.message ?? de}${err ? `；原始错误：${err?.message ?? err}` : ''}`);
   }
 }
 
