@@ -551,7 +551,7 @@ idle ──list/call 需要元数据或调用──▶ starting ──握手成�
 | 项 | 触发条件 |
 |---|---|
 | **形态②**：FDE 容器内常驻 MCP 服务 | 出现「必须跨 run 保住连接」（每 run 重连 >5 s，或要 PTY/后台任务） |
-| **形态③**：平台侧共享 hub（#609） | 多 FDE 共享服务/凭据；ssh 类上架 |
+| **形态③**：平台侧共享 hub（#609） | 多 FDE 共享服务/凭据；ssh 类上架。**阶段 2a 已开工**（#946）：调用面 / 授权判据 / 凭据载体 / 审计见 §14；**runner 侧接入是 2b**，管理面（`health()` 的上游）是阶段 3 |
 | **运行时审批**（API + UI + IPC 落库） | P2 前置；P1 用 hidden fail-closed |
 | resources / prompts / sampling / elicitation / tasks / MCP Apps | 有具体业务场景 |
 | codemode 类脚本执行器 | 先有「脚本工具」能力 |
@@ -594,3 +594,90 @@ idle ──list/call 需要元数据或调用──▶ starting ──握手成�
 
 **不照搬**：install by URL（= 给用户任意代码执行 + 任意出网）、OAuth/keychain（容器里没有，且与「凭据只在平台」冲突）、
 session 启动全拉起（per-run worker + pi 实测 100 server = 7 GB）。
+
+## 14. 形态③ hub：调用面 / 授权判据 / 凭据载体 / 审计事件（issue #946 阶段 2a，portal 侧）
+
+**一句话**：私网 MCP server 的凭据**只住在平台**；FDE 容器**既不持凭据、也不直连私网**，
+它只能把「调哪个 server 的哪个工具、参数是什么」交给平台，由平台代打一次并回传结果。
+
+为什么不让容器自己连：**拿到凭据就等于拿到「能直连那整片内网」的能力**。形态②（值注进容器 env）
+把这两样一起给了 FDE——容器里跑的是用户可控的代码，于是「私网只对平台可达」这条边界实际上
+是随凭据一起下发的。形态③把两者切开：**能力下发（能调哪个工具），凭据不下发（连不上别的）**。
+代价是多一次跳（容器 → 平台 → 私网），换来的是：换凭据不动 FDE、私网地址不出平台、
+一次调用有平台侧的账。
+
+### 14.1 调用面
+
+- 端点：`POST /api/internal/mcp/hub/call`（挂在既有 `/api/internal/*` 段里，鉴权沿用
+  **per-container Bearer token**，不另造第二套；契约见 `docs/api/portal.md` §4.18-3）。
+- 入参只有三样：`{ slug, tool, args }`；出参 `{ ok: true, result }`（`result` 是 MCP
+  `tools/call` 的原样返回）或 `{ ok: false, error: { code } }`。
+- **FDE 身份只从容器 token 推出**（`fde_name` 在 `identity.container` 上、不在 `user` 上——
+  这条与 `/api/internal/mcp/servers` 同一个坑同一个写法），不接受 body/query 指定 FDE。
+- 进程池（`portal/src/mcp-hub.js`）：按 `slug` **懒启动 + 常驻复用**；进程死亡或超时 ⇒
+  **本次调用不重试**（`tools/call` 可能已执行完副作用，§0 结论 6 同口径），下一次调用再把它拉起来。
+- 重启**指数退避且有上限**：只有「启动 / 握手失败」才计失败（起来之后死掉不计，否则一次崩溃
+  就把下次调用压住），退避 `250 ms` 起、`×2`、封顶 `30 s`；窗口内的新调用直接 `429 mcp_backoff`
+  ——**闸门拦在 spawn 之前**，所以「别无限重试打爆私网」是靠不 spawn 兑现的，不是靠 sleep。
+- 进程纪律**照抄 §6.8 / §12.1**（`detached:true` 自成进程组 ⇒ kill 打 `-pgid`；
+  `stdin.end()` → `SIGTERM` → 宽限 → `SIGKILL`；组长自然退出**不补刀**；env **白名单** + 槽位值）。
+  **不 import `runner/lib/mcp-client.js`**：portal 镜像的构建上下文与 `runner/` 隔离
+  （同 `portal/src/build-info.js` 的「跳包不 import，测试钉同步」口径），而且两边生命周期本来就不同
+  （runner 那份是**每 run 一次**、run 收尾全停；hub 要**跨 run 常驻**）。
+- **兜底硬地板**：hub 在 `process.on('exit')` 里对在册子进程整组 `SIGKILL`，并在回收时销毁三个管道。
+  理由不是整洁而是**挂死**：组长 `detached:true` ⇒ 子进程不随宿主退出，孤儿握着**继承来的 stdout
+  写端**，任何拿着同一写端的进程都能让「读端永远等不到 EOF」（实测：`node --test` 因一个孤儿
+  假 server 整片卡住）。平台侧没有 agentd 可以补杀，所以这条必须自己在进程里做（判据 HA-10）。
+
+### 14.2 授权判据（三条**全部**成立才放行）
+
+| # | 判据 | 表 / 列 | 拒绝 reason |
+| --- | --- | --- | --- |
+| 1 | 该 FDE 对该条目有安装行且**已启用** | `fde_capability_installs.enabled = true`（按 `fde_id` + `item_id`） | `not_installed` / `install_disabled` |
+| 2 | 条目已发布 | `capability_items.state = 'published'` | `item_not_published` |
+| 3 | 条目是 MCP | `capability_items.kind = 'mcp'` | `item_not_mcp` |
+
+另有一条前置：**容器身份里必须有 `fde_name`**（拿不到 ⇒ 无法回答「这台容器属于哪个 FDE」⇒
+只能拒，`container_identity_missing`）。
+
+- **拒绝 ⇒ 零上游请求**（不是「拒绝了但先问一下上游」）：判据不过就 return，既不 spawn 也不发帧。
+  这条被两路证据钉住：假 server 自己的调用计数文件为 0、以及 hub 的 `callTool` spy 计数为 0。
+- 与 §5.1 的关系：§5.1 的物化读面（`listMcpServersForFde`）额外滤 `exposure === 'hidden'`，
+  那是**下发清单**的口径；本节的判据**不含** exposure——「能不能调」只看上面三条，
+  别把两件事绑在一起（绑了就会出现「管理台看得见但调不通」或反之）。
+- 本片**不读** `capability_param_values` 的值（见 §14.3）；也不做 §9 的审批通道（`hidden` 工具
+  在 hub 里的审批仍是 P2）。
+
+### 14.3 凭据载体：平台凭据文件（**不进库、不进镜像、不下发 FDE**）
+
+| 维度 | 口径 |
+| --- | --- |
+| 位置 | `<credsDir>/<slug>.<slot>`，一槽一文件 |
+| 目录来源 | env `MCP_CREDS_DIR`，缺省 `<用户主目录>/.config/mcp/creds`（测试注入临时目录） |
+| 权限 | `600`；由运维/发布侧放置，**平台不写它** |
+| 读法 | 只读 manifest **声明过**的槽位（读 `capability_params` 的「声明」，不读值） |
+| 去处 | 只进**子进程 env**（白名单 + 槽位值，§10.9 同口径） |
+| 不许去 | 日志、审计、任何 HTTP 响应、`health()` 出参 |
+| 缺失 | 必填槽缺 ⇒ `mcp_credential_missing` 且**不 spawn**（零上游请求）；错误里只出现**槽位名** |
+
+与 §3.1 / §7.2 的关系（为什么同一件事有两种载体，不是重复实现）：
+
+- §3.1 的 `capability_param_values` 是**管理面填的库内明文**，服务形态①/② —— 那两种形态
+  的口径就是「值要下发到容器」，所以 `GET /api/internal/mcp/servers` 必须把明值交出去。
+- 形态③的口径正好相反：**值不许出平台**。所以它的载体是**平台盘上的文件**，
+  而不是库里那一列。本片只读「槽位声明」（要知道去读哪几个文件），**不读**库里的值。
+- 脱敏兜底照 §10.3：值进过 stderr 尾巴就换成 `***<槽位名>`（判据 HA-4/EP-5 用哨兵值断言
+  「响应体 / 错误体 / 审计」三处都不含它）。
+
+### 14.4 审计事件（两条，都不带 args）
+
+| 事件 | 触发 | `details`（**全集**，不是「至少这些」） |
+| --- | --- | --- |
+| `capability_policy_denied` | 授权判据不过（`403`） | `{ fde, slug, tool, reason }` |
+| `internal.mcp_hub_call` | 走到上游（成功 `outcome:'ok'` / 失败 `outcome:'error'` + `code`） | `{ fde, slug, tool, outcome, durationMs }`（失败多一个 `code`） |
+
+- `target` 都是 `fde:<fde_name>`，`actor_id` 都是 `null`（内部通道没有「人」这个行动者）。
+- **为什么不带 `args`**：审计是长期留存面，而工具参数里装的是用户数据（可能是查询串、文件路径、
+  整段文本）。带 `args` 会让「谁在什么时候调了哪个工具」这条运维账变成第二份业务数据副本，
+  而它并没有被任何界面消费。同理 `internal.mcp_hub_call` **不带结果正文**。
+- 凭据值同样不可能从审计里读出来（值只在内存与子进程 env 里）。
