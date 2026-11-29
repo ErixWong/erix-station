@@ -8,6 +8,8 @@
 //   EP-6 崩溃重启：第一次调用后自杀 ⇒ 下一次调用 200（自动重启）
 //   EP-7 拒绝的审计是 `capability_policy_denied`，payload 只有 fde/slug/tool/reason
 //   EP-8 参数校验与容器 token（slug 非法 ⇒ 400；无 token ⇒ 401）
+//   EP-13..EP-16 #946 3c：同一批路径上的**能力调用计数**（成功 / 拒绝 / 失败各自落在
+//        `hub.calls.ok` / `hub.denied[reason]` / `hub.byErrorClass[code]` 上，且读数里查不到 slug/fde）
 //
 // fake pool，不碰真实 DB；假 MCP server 是 `fake-mcp-server.js`（不起真 MCP）。
 import assert from 'node:assert/strict';
@@ -20,6 +22,9 @@ import test, { afterEach } from 'node:test';
 import { createServer } from '../src/http.js';
 import { cookieSettings } from '../src/config.js';
 import { createMcpHub, DENY_REASONS, HUB_ERRORS } from '../src/mcp-hub.js';
+// #946 3c：端点计数的读数面（EP-13..EP-16）。计数器是**进程内全局**的 ⇒ 每格开头先 `reset` 再断言，
+// 不依赖前面的用例留下了什么（`node --test` 同文件内逐条跑，但依赖前格状态 = 后面加一格就全红）。
+import { capabilityMetricsSnapshot, resetCapabilityMetrics } from '../src/capability-metrics.js';
 import { seedClaimable } from './fake-internal-pool.js';
 
 const FAKE_SERVER = fileURLToPath(new URL('./fake-mcp-server.js', import.meta.url));
@@ -499,4 +504,68 @@ test('EP-12 必修B 反向格：listTools 抛错 ⇒ 调用结果不受影响，
   assert.equal(listCalls, 1);
   assert.equal(s.recorded.length, 0, '补齐失败 ⇒ 不该写缓存');
   assert.equal(s.pool.auditLog.filter((r) => r[1] === 'internal.mcp_hub_call').length, 1, '审计仍只有一条正常调用账');
+});
+
+// ---------------------------------------------------------------------------
+// EP-13..EP-16 #946 3c：能力调用计数（指标就加在这三条已审计的路径上，不开新面）
+// 口径：计数只在**真正走到那一步**时发生；计数器进程内全局 ⇒ 每格开头 `resetCapabilityMetrics()`。
+// ---------------------------------------------------------------------------
+
+test('EP-13 一次成功调用 ⇒ hub.calls.ok === 1（error/denied 仍为 0 与空）', async () => {
+  resetCapabilityMetrics();
+  const it = mcpItem({ flags: ['--counter', counterPath(mkTmp('root'))] });
+  const s = await start({ items: [it] });
+
+  const res = await s.call({ slug: 'acme-search', tool: 'echo', args: {} });
+  assert.equal(res.status, 200);
+
+  const snap = capabilityMetricsSnapshot();
+  assert.equal(snap.hub.calls.ok, 1, '成功一格 ⇒ ok 加一（这是接线存在的证据，不是审计同话重说）');
+  assert.equal(snap.hub.calls.error, 0);
+  assert.deepEqual(snap.hub.byErrorClass, {}, '成功不该开错误桶');
+  assert.deepEqual(snap.hub.denied, {}, '成功不该开拒绝桶');
+});
+
+test('EP-14 一次授权拒绝 ⇒ hub.denied[reason] === 1，且 calls 全 0（零上游请求在指标上同样成立）', async () => {
+  resetCapabilityMetrics();
+  const s = await start({ items: [mcpItem({ installs: [] })] });   // 未安装 ⇒ NOT_INSTALLED
+
+  const res = await s.call({ slug: 'acme-search', tool: 'echo', args: {} });
+  assert.equal(res.status, 403);
+
+  const snap = capabilityMetricsSnapshot();
+  assert.equal(snap.hub.denied[DENY_REASONS.NOT_INSTALLED], 1, `reason 直接用 2a 的枚举值，实际 ${JSON.stringify(snap.hub.denied)}`);
+  assert.deepEqual(snap.hub.calls, { ok: 0, error: 0 }, '被拒的不算调用（既不 ok 也不 error）');
+  assert.deepEqual(snap.hub.byErrorClass, {}, '拒绝是 403 授权问题，不是上游错误 ⇒ 不进错误桶');
+});
+
+test('EP-15 一次上游失败 ⇒ hub.byErrorClass[mcp_call_timeout] === 1 且 calls.error === 1', async () => {
+  resetCapabilityMetrics();
+  const it = mcpItem({ flags: ['--counter', counterPath(mkTmp('root')), '--hang'] });
+  const s = await start({ items: [it], hubFlags: { callTimeoutMs: 300 } });
+
+  const res = await s.call({ slug: 'acme-search', tool: 'echo', args: {} });
+  assert.equal(res.status, 504);
+  assert.deepEqual(res.body, { ok: false, error: { code: HUB_ERRORS.TIMEOUT } });
+
+  const snap = capabilityMetricsSnapshot();
+  assert.equal(snap.hub.calls.error, 1);
+  assert.equal(snap.hub.byErrorClass[HUB_ERRORS.TIMEOUT], 1,
+    `errorClass 必须是**真错误码**而不是兜底值（unknown/other），实际 ${JSON.stringify(snap.hub.byErrorClass)}`);
+  assert.deepEqual(snap.hub.denied, {});
+});
+
+test('EP-16 计数不泄露身份：调用后快照 JSON 里查不到 slug / fde 名', async () => {
+  resetCapabilityMetrics();
+  const it = mcpItem({ flags: ['--counter', counterPath(mkTmp('root'))] });
+  const s = await start({ items: [it] });
+
+  assert.equal((await s.call({ slug: 'acme-search', tool: 'echo', args: {} })).status, 200);
+  assert.equal((await s.call({ slug: 'acme-search', tool: 'die', args: {} })).status, 502);
+
+  const text = JSON.stringify(capabilityMetricsSnapshot());
+  assert.ok(!text.includes('acme-search'), `读数里出现了 slug：${text}`);
+  assert.ok(!text.includes('alice'), `读数里出现了 fde 名：${text}`);
+  const snap = capabilityMetricsSnapshot();
+  assert.deepEqual(snap.hub.calls, { ok: 1, error: 1 }, '不记维度但一条计数不少');
 });
