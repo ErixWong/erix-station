@@ -3,8 +3,10 @@
 > 定位：**平台把「技能包」物化成按 FDE 授权的只读快照（`platform/skills` → 容器 `/run/erix/skills`，ro），
 > 并把「模型怎么知道有这个东西」变成宿主侧确定性注入**。管理台负责发布/下线，工作台负责浏览/安装/启用。
 > ⚠ **#946 起落点已改**：技能不再铺在 `~/.erix/skills/`，而是平台持有的内容哈希快照（旧目录仅留读兼容、
-> loader 已不再看见）——快照/指针/回滚见 `skill-snapshot-2026-11-29.md`。MCP 条目本期只留表结构与 `kind` 列，
-> **不做消费者**（runner 侧无 MCP 客户端，见 §9 不做清单）。
+> loader 已不再看见）——快照/指针/回滚见 `skill-snapshot-2026-11-29.md`。
+> ⚠ **MCP 消费者已交付**（#946 阶段 2a–3d，`2026-11-30`）：`kind='mcp'` 不再 409，run 内 stdio / 远端
+> HTTP / **平台侧共享 hub（形态③）** 三种都能装能跑；协议契约、平台凭据文件、授权判据、指标口径见
+> [`mcp-integration.md`](mcp-integration.md) 开头那节「现状」。本页只讲「包」与市场通用契约。
 >
 > 三层机制分开看（设计讨论 2026-11-16）：
 > - **L1 落盘面**：包目录 + 脚本 + 依赖 ⇒ 平台一次性写入，属主 `erix`(1000):1000
@@ -185,8 +187,9 @@ materializer 在 `buildFilePlan` 里新增一条（root:root 0644，与 `config.
 
 ## 9. 不做清单（P0 明确不做，别再顺手加）
 
-- **MCP 消费者**：runner 侧 MCP 客户端 / 单 `mcp` 网关工具 / `~/.erix/mcp.json` 生成 ⇒ 独立单（P1）。
-  本期只留 `kind` 列，`kind='mcp'` 的发布/安装一律 409 `capability_kind_unsupported`。
+- ~~**MCP 消费者**：runner 侧 MCP 客户端 / 单 `mcp` 网关工具 / `~/.erix/mcp.json` 生成~~ ⇒ **已交付**
+  （#946 阶段 2a–3d，见 [`mcp-integration.md`](mcp-integration.md)）。留在这里只作历史：P0 当时只留 `kind`
+  列、`kind='mcp'` 一律 409。
 - zip/tar 上传、git URL 源、npm 源。
 - 版本回滚 UI（DB 已按版本存，但页面只给「重装当前版本」）。
 - 子进程隔离（技能仍是 in-process dynamic import，ADR-008）。

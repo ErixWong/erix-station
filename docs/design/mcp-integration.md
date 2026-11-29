@@ -6,6 +6,18 @@
 >
 > 范围：**P1 只做形态①（run 内 stdio / 远端 HTTP）**。形态②（FDE 容器内常驻）与形态③（平台侧共享 hub）
 > 在 §12 明确不做，只留字段与触发条件。
+>
+> ⚠ **形态③（平台侧共享 hub）已经落地**（#946 阶段 2a–3d，`2026-11-30`）。下面 §2 的「P1 只接受
+> `resident=false`」与 §12 的「不做」是**当时的范围声明**，现状以本节为准：
+> - `resident='platform'` ⇒ 清单里 `transport:'hub'`、`command/args/url` 全 null、**`values` 恒 `{}`**
+>   （平台凭据不下发 FDE）；工具清单来自平台侧真 `tools/list` + 后台回填（不在调用路径上等）；
+> - 平台凭据只存**平台侧凭据文件**（600，不在 DB、不在镜像、不进 FDE 容器 env），写入/轮换/撤销走
+>   `GET/PUT/DELETE /api/admin/mcp/credentials[/:slug/:slot]`（审计只记 `{slot,set}`，从不回读值）；
+> - 平台常驻条目**可以声明槽位、但不得有值**（`capability_param_values` 里出现值 ⇒ 409）；
+> - 调用走 `POST /api/internal/mcp/hub/call`（三条授权判据：安装行 enabled + 条目 published +
+>   `kind='mcp'`；拒 ⇒ 403 `capability_policy_denied` + 审计 + **零上游**）；
+> - 计数在 `GET /api/admin/system/metrics` 的 `capabilities` 段（**进程内**：多副本不聚合、重启归零），
+>   管理台「系统指标」页有只读卡片。
 
 **版本**：v2（2026-11-17）。v1 经 copilot 只读审计给出 10 条必修，全部已吸收；
 审计结论与逐条处置见 issue #608 的评论（v2 变更表）。
@@ -17,7 +29,10 @@
 1. **上游零改动**。MCP 走 notes / shell / skills 已用的同一条宿主缝：
    `createXxxTools()` → `{schemas, executeTool}` → `worker.js` 的 `baseToolSchemas` + 一条执行路由。
    `erix-llm-kit/docs/requirements.md:45` 把 MCP 列为永久非目标 ⇒ 客户端由宿主自写。
-2. **凭据一律平台注入**（用户决策）：加密存 portal，**平台管理的文件里不出现值**，run 启动时**由 agentd 代取**
+2. **凭据一律平台注入**（用户决策）：**平台管理的文件里不出现值**，run 内只在 worker 内存里活一次。
+   存储形态分两种，别混说：形态①/② 的槽位值在 DB（`capability_param_values.value_plain`，**明文**，
+   加密方案已于 v2 撤销，理由见 §3.1）；**形态③ 平台常驻条目的值只在平台侧凭据文件里**，DB 里连行都
+   不该有（有 ⇒ 409）。
    （worker 不持 per-container token，见 §6.1），只在 worker 内存里活一次 run。
 3. **工具面默认只加一个 `mcp` 工具**（list/search/call/status）；`exposure='direct'` 的工具**额外展开成独立工具**
    （§4.3 给出两个取值的**可观察差异**，否则这个旋钮就是死配置）。
@@ -78,7 +93,8 @@ notifications/cancelled   {requestId, reason}     ← 用户点停止时发
 （常驻进程契约 / 权限边界 / 凭据处理 / 用户可见审计）——**没有一样属于「包」**。
 ⇒ skill 包禁止常驻/会话/持久化形状（`skill-authoring.md` §5，发布校验硬拒）。
 
-`resident ∈ {false, container, platform}` 字段占位，**P1 只接受 `false`**，其余 `409 capability_kind_unsupported`。
+`resident ∈ {false, container, platform}`：**P1 只接受 `false`**（其余 `409 capability_kind_unsupported`）；
+**现在 `platform` 已被接受**（形态③，见本文开头「现状」那节），`container`（形态②）仍未交付。
 
 ---
 
