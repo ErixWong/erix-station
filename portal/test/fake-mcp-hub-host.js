@@ -17,6 +17,10 @@ const pidFile = flag('pid-file');
 const doShutdown = has('shutdown');
 function has(name) { return argv.includes(`--${name}`); }
 
+// ⚠ 同 `fake-mcp-server.js`：被 `node --test` 当测试文件直接跑时（没有 argv 契约）必须**惰性退 0**，
+// 否则 top-level 的 `writeFileSync(undefined, …)` 会把这条“空用例”打红。
+if (!fakeServer || !pidFile) process.exit(0);
+
 const pool = {
   async query(sql, params = []) {
     const s = String(sql).replace(/\s+/g, ' ').trim();
@@ -24,7 +28,7 @@ const pool = {
       return {
         rows: [{
           id: 'item-acme-search', slug: 'acme-search', kind: 'mcp', state: 'published',
-          manifest: { transport: 'stdio', command: process.execPath, args: [fakeServer] },
+          manifest: { transport: 'stdio', command: process.execPath, args: [fakeServer, '--role', 'stdio'] },
         }],
       };
     }

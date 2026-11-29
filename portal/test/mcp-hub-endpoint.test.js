@@ -87,7 +87,7 @@ function makePool({ items }) {
 function mcpItem({ slug = 'acme-search', slots = [], state = 'published', installs = [{ fde_id: 'u1', enabled: true }], flags = [], manifest = {} } = {}) {
   return {
     id: `item-${slug}`, slug, kind: 'mcp', state, installs, slots,
-    manifest: { transport: 'stdio', command: process.execPath, args: [FAKE_SERVER, ...flags], ...manifest },
+    manifest: { transport: 'stdio', command: process.execPath, args: [FAKE_SERVER, '--role', 'stdio', ...flags], ...manifest },
   };
 }
 
@@ -174,7 +174,7 @@ for (const [name, build, reason] of [
     const dir = mkTmp('root');
     const counter = counterPath(dir);
     const it = build();
-    it.manifest.args = [FAKE_SERVER, '--counter', counter];   // 把计数文件接进 manifest
+    it.manifest.args = [FAKE_SERVER, '--role', 'stdio', '--counter', counter];   // 把计数文件接进 manifest
     const s = await start({ items: [it] });
     s.pool.mcpItems = [it];
 

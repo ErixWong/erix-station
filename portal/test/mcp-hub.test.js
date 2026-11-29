@@ -106,7 +106,9 @@ function mcpItem({ slug = 'acme-search', slots = [], manifest = {}, state = 'pub
     manifest: {
       transport: 'stdio',
       command: process.execPath,
-      args: [FAKE_SERVER, ...flags],
+      // `--role stdio` 是假 server 的「我是被测目标」闸：被 `node --test` 直接当测试文件跑时
+      // 没有这个 argv ⇒ 夹具立刻退 0（惰性），否则它会永远等 stdin 而把整片测试挂死。
+      args: [FAKE_SERVER, '--role', 'stdio', ...flags],
       ...manifest,
     },
   };

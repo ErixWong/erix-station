@@ -26,6 +26,13 @@ function flag(name) {
 }
 function has(name) { return argv.includes(`--${name}`); }
 
+// ⚠ **必须惰性**：`node --test`（不带参数）会把 `**/test/**/*.js` 里的**每个** .js 当测试文件跑
+// 一遍，包括本夹具。不加这道闸它会“启动后永远等 stdin”：既让那支“文件用例”挂死，
+// 又握着继承来的 stdout 写端让 runner 的读端永远不 EOF（实测：整片 `npm test` 卡死，
+// 现场是一个活的 fake-mcp-server 挂在 runner 下）。闸用 `--role`：真 spawn 一律带
+// `--role stdio`（两个测试的 `mcpItem` 都固定前置它），runner 直接跑本文件时没有 argv ⇒ 退 0。
+if (!has('role')) process.exit(0);
+
 const COUNTER = flag('counter');
 const OUTBOX = flag('outbox');
 const CRED_SLOT = flag('cred-slot');
