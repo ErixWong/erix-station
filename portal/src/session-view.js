@@ -677,6 +677,12 @@ export function projectSessionMessages({
   const runTurnKeys = new Map();
   // issue #189：折叠轮元数据（按 run 收集，写法同 runToolCalls/runTurnKeys；后到行覆盖前行，与 foldContent 同语义）。
   const runFolded = new Map();
+  // issue #816 第⑤步：轮号索引（供 DTO 的 `round`，「只看模型看到的」按 `session.folds[].from..to` 区间过滤用）。
+  // `runRound`：run_id → 产出该 run **展示正文**那条助手轮的投影记录轮号（后到行覆盖前行，与 assistantContent 同语义，
+  //   即「最终显示的那条助手正文落在哪一轮」）；`anchorRound`：messages 锚点 id → 认领它内容那条投影记录的轮号。
+  // 两者都**只记安全整数**（缺位/脏值不记）⇒ 对应 DTO 不带 `round` 键（不瞎猜 0）。合成行不经投影 ⇒ 不进这两个表。
+  const runRound = new Map();
+  const anchorRound = new Map();
   // issue #283/#303：宿主自有的工具耗时回落已退役（#303）——时长只来自引擎投影的 toolCalls[].durationMs，
   // 故不再从本站 `tool_calls` 拼 durations 索引（旧回退路径与对应的 `toolCallRows` 入参一并删除）。
   let currentRunId = null;
@@ -693,8 +699,11 @@ export function projectSessionMessages({
   const roundsWithRealSummary = resolvedFacts.roundsWithRealSummary;
   const foldedFactsByRound = resolvedFacts.foldedFactsByRound;
 
-  const setRunText = (runId, assistantText, foldText, turns) => {
+  const setRunText = (runId, assistantText, foldText, turns, round) => {
     if (assistantText !== null) assistantContent.set(runId, assistantText);
+    // issue #816 第⑤步：轮号随「产出该 run 展示正文的投影记录」记账——`round` = 当前行（row.round，与 record.round/turn.round 同值）；
+    // 后到行覆盖前行，与 assistantContent 同语义 ⇒ 最终落到展示正文那一轮。仅安全整数才记（缺位/脏值不记 ⇒ DTO 不写 round）。
+    if (assistantText !== null && Number.isSafeInteger(round)) runRound.set(runId, round);
     if (foldText !== null) foldContent.set(runId, foldText);
     const foldedFields = foldedTurnFields(turns, roundsWithRealSummary, foldedFactsByRound);
     if (foldedFields !== null) runFolded.set(runId, foldedFields);
@@ -730,6 +739,8 @@ export function projectSessionMessages({
     // 而本模块要把每个 turn 对应回它的 DB 行（`run_id` 归属、键名分段），行级调用是唯一稳定映射。
     const { record, dedupKey } = recordForProjection(row);
     const turns = projectTranscriptForDisplay([record]);
+    // issue #816 第⑤步：本行的轮号（row.round，与 record.round/turn.round 同值，#390-A 已证）；取不到⇒ NaN ⇒ 下游 Number.isSafeInteger 自然不记。
+    const rowRound = Number(row.round);
     // 注意：即使本行没产出可展示 turn（tool-only / 纯 tool_result 轮）也不能提前跳过——
     // 它的 dedupKey 仍参与 run 分段（否则后面的 session-scoped 行会失去归属）。
     const metaDedupKey = projectionDedupKey(turns) ?? dedupKey;
@@ -751,6 +762,8 @@ export function projectSessionMessages({
         const anchorId = String(matchedUserAnchor.id);
         claimedUserAnchors.add(anchorId);
         userContent.set(anchorId, lastUserText);
+        // issue #816 第⑤步：该输入行（`:input:<messageId>`）的轮号 = 这条用户锚点的轮号（仅安全整数才记）。
+        if (Number.isSafeInteger(rowRound)) anchorRound.set(anchorId, rowRound);
       }
     } else {
       // 无 messageId 的行（引擎轮/历史快照/seed）：按内容精确相等认领未认领锚点（seq 升序、认领一次）。
@@ -761,6 +774,8 @@ export function projectSessionMessages({
           const anchorId = String(candidate.id);
           claimedUserAnchors.add(anchorId);
           userContent.set(anchorId, userText);
+          // issue #816 第⑤步：认领它的投影记录（引擎轮/历史快照/seed 行）的轮号 = 这条用户锚点的轮号。
+          if (Number.isSafeInteger(rowRound)) anchorRound.set(anchorId, rowRound);
         }
       }
     }
@@ -770,7 +785,7 @@ export function projectSessionMessages({
 
     if (typeof row.run_id === 'string' && row.run_id.length > 0) {
       if (lastUserText !== null) currentRunId = row.run_id;
-      setRunText(row.run_id, assistantText, foldText, turns);
+      setRunText(row.run_id, assistantText, foldText, turns, rowRound);
       continue;
     }
 
@@ -802,7 +817,7 @@ export function projectSessionMessages({
       currentRunId = soleRunId;
     }
     if (!currentRunId) continue;
-    setRunText(currentRunId, assistantText, foldText, turns);
+    setRunText(currentRunId, assistantText, foldText, turns, rowRound);
   }
 
   const messages = anchors.map((anchor) => {
@@ -856,6 +871,16 @@ export function projectSessionMessages({
       // 结束）⇒ 给这条助手气泡挂一个**中性状态标记**（有则出现、无则不写键，同 toolCalls/folded 规矩，
       // 绝不写 false）。前端据此画「这条回复是机器标记，报告可能不完整」的状态词——不是报错。
       if (textualizedRuns.has(anchor.run_id)) dto.textualized_tool_call = true;
+    }
+    // issue #816 第⑤步：该消息所属引擎轮号（供「只看模型看到的」按 `session.folds[].from..to` 区间过滤）。
+    // 有则出现、无则不写键，只写 `Number.isSafeInteger` 的值（禁 null/0/空串占位）。
+    // 助手取 runRound（产出展示正文那一轮）、用户取 anchorRound（认领它内容那条投影记录的轮号）；
+    // 合成行（synthetic）正文来自锚点本身、不经投影 ⇒ 拿不到轮号 ⇒ 不写键（也不瞎猜 0）。
+    if (anchor.synthetic !== true) {
+      const msgRound = anchor.role === 'assistant'
+        ? runRound.get(anchor.run_id)
+        : anchorRound.get(String(anchor.id));
+      if (Number.isSafeInteger(msgRound)) dto.round = msgRound;
     }
     return dto;
   });

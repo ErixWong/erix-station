@@ -1687,3 +1687,42 @@ test('#243 projectSessionMessages 直调：诊断参数缺省/非 Set ⇒ 不写
   assert.equal(findAssistant(withSet, 'a1').textualized_tool_call, true);
   assert.equal('textualized_tool_call' in findAssistant(withSet, 'a2'), false);
 });
+
+// ===========================================================================
+// issue #816 第⑤步：会话消息 DTO 的 `round`（“只看模型看到的”靠它按折叠区间过滤）。
+//   契约：有则出现、无则不写键，只写 Number.isSafeInteger 的值（禁 null/0/空串占位）；
+//   轮号来源 = 该消息所属的 transcript 投影记录轮号（row.round，与 record.round/turn.round 同值）。
+//   走 getSession（同 test #1）：真实路径会带 anchor_text，助手 run 归属才成立（直调会因缺 anchor_text 而不归属）。
+// ===========================================================================
+test('#816⑤ 投影记录带安全整数轮号 ⇒ DTO 写出该 round（用户取认领行的轮、助手取展示正文那一轮）', async () => {
+  const { anchors, transcriptRows } = fixture();
+  const pool = new SessionViewPool({ anchors, transcriptRows });
+  const { messages } = await getSession(pool, { userId: USER_ID, sessionId: SESSION_ID, limit: 100 });
+  const byId = (id) => messages.find((m) => m.id === id);
+
+  // 助手：轮号 = 产出该 run 展示正文（最终那条助手正文）那条投影记录的轮号。
+  // fixture 里 a1 的最终正文 'first final answer' 落在 round 2、a2 的 'second final answer' 落在 round 4。
+  assert.equal(byId('a1').round, 2, 'a1 展示正文来自 engine:round:2');
+  assert.equal(byId('a2').round, 4, 'a2 展示正文来自 engine:round:4');
+  // 用户：轮号 = 认领它内容那条投影记录的轮号。m1 被 round 0 的 seed 行按正文认领；m2 被 :input:m2（round 2）认领。
+  assert.equal(byId('m1').round, 0, 'm1 被 round 0 的 seed 投影记录认领');
+  assert.equal(byId('m2').round, 2, 'm2 被 :input:m2（round 2）认领');
+  // 写出的必须是安全整数（不是字符串/null）。
+  for (const id of ['a1', 'a2', 'm1', 'm2']) {
+    assert.ok(Number.isSafeInteger(byId(id).round), `${id}.round 必须是安全整数`);
+  }
+});
+
+test('#816⑤ 拿不到轮号的行 ⇒ DTO 没有 round 键（用键存在性断言，不断言等于 null）', async () => {
+  const { anchors, transcriptRows } = fixture();
+  const pool = new SessionViewPool({ anchors, transcriptRows });
+  const { messages } = await getSession(pool, { userId: USER_ID, sessionId: SESSION_ID, limit: 100 });
+  const byId = (id) => messages.find((m) => m.id === id);
+
+  // 无任何投影证据的老用户锚点（正文空）⇒ 拿不到轮号 ⇒ 不写该键（不塞 null/0）。
+  assert.ok(byId('old-user'), 'old-user 锚点存在');
+  assert.ok(!('round' in byId('old-user')), '无投影证据的锚点 ⇒ round 键缺席（非 null）');
+  // 合成行（judge 注入）正文来自锚点本身、不经投影 ⇒ 不写该键。
+  assert.ok(byId('judge-1'), 'judge-1 合成锚点存在');
+  assert.ok(!('round' in byId('judge-1')), '合成行 ⇒ round 键缺席（不瞎猜 0）');
+});
