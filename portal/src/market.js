@@ -1600,11 +1600,25 @@ export function validateMcpFields(fields, { requireAll = false } = {}) {
   if (lifecycle !== undefined && !MCP_LIFECYCLES.includes(lifecycle)) {
     throw bad(`lifecycle 只允许 ${MCP_LIFECYCLES.join('|')}`, { field: 'lifecycle', lifecycle }, `lifecycle must be one of ${MCP_LIFECYCLES.join('|')}`);
   }
-  if (pick('resident') !== undefined && pick('resident') !== false) {
-    throw new MarketError('resident 在 P1 只支持 false（形态②/③ 未实现）', {
-      code: 'capability_kind_unsupported', httpStatus: 409, details: { field: 'resident', resident: pick('resident') },
-      en: 'resident is only supported as false in P1 (shapes 2 and 3 are not implemented)',
-    });
+  const residentVal = pick('resident');
+  if (residentVal !== undefined && residentVal !== false) {
+    if (residentVal === 'platform') {
+      // issue #946 阶段 2b（形态②「平台常驻」）：平台侧持凭据 ⇒ **不得往 FDE 参数表里放槽位**
+      // （否则 `capability_param_values` 会把值经 `resolveMcpServersForFde` 下发到 FDE 容器）。
+      const slotsRaw = pick('slots');
+      const declaredCount = slotsRaw === undefined || slotsRaw === null ? 0
+        : (Array.isArray(slotsRaw) ? slotsRaw.length : -1);
+      if (declaredCount !== 0) {
+        throw bad('resident=platform 的条目不得声明任何槽位（平台凭据不进参数表）',
+          { field: 'slots', resident: 'platform', actual: declaredCount },
+          'a platform-resident entry must not declare any slot (platform-side credentials do not enter the parameter table)');
+      }
+    } else {
+      throw new MarketError('resident 只支持 false 或 "platform"（形态③ 仍未实现）', {
+        code: 'capability_kind_unsupported', httpStatus: 409, details: { field: 'resident', resident: residentVal },
+        en: 'resident supports only false or "platform" (shape 3 is still not implemented)',
+      });
+    }
   }
   const reasonRaw = pick('reason');
   const reason = typeof reasonRaw === 'string' && reasonRaw.trim() !== '' ? reasonRaw.trim() : undefined;
@@ -1633,7 +1647,7 @@ export function validateMcpFields(fields, { requireAll = false } = {}) {
   // transport 必须进 manifest（它是 runner 侧选传输的唯一依据；只放 meta 会让物化出来没有传输方式）
   // 只把**真的给了**的字段放进 manifest：`undefined` 进对象后 `JSON.stringify` 会把它丢掉，
   // 但 `{...old, ...new}` 合并那一步已经先把旧值盖成 undefined 了 ⇒ 字段凭空消失（审计必修）。
-  const manifest = { resident: false };
+  const manifest = { resident: residentVal === 'platform' ? 'platform' : false };
   for (const [k, v] of Object.entries({ transport, exposure, lifecycle, timeout_ms: timeoutMs })) {
     if (v !== undefined) manifest[k] = v;
   }
@@ -1776,16 +1790,21 @@ export async function listMcpServersForFde(pool, fdeId) {
   for (const row of r.rows) {
     const m = asJson(row.manifest, {});
     if (m.exposure === 'hidden') continue;                 // §5.1：hidden 整条不物化
-    const slots = (await pool.query(
+    const resident = m.resident ?? false;
+    // issue #946 阶段 2b：平台常驻 ⇒ hub 传输，FDE 侧**零槽位/零凭据**（凭据在平台）。
+    // 连 capability_params 都不查（它本来就不该有行；不查 = 双保险）。
+    const isHub = resident === 'platform';
+    const slots = isHub ? [] : (await pool.query(
       `SELECT name, inject, required FROM capability_params WHERE item_id = $1 ORDER BY name`,
       [(await pool.query('SELECT id FROM capability_items WHERE slug = $1', [row.slug])).rows[0]?.id])).rows;
     out.push({
       name: row.slug,
       description: row.summary ?? '',
-      transport: m.transport,
-      command: m.command ?? null,
-      args: Array.isArray(m.args) ? m.args : [],
-      url: m.url ?? null,
+      transport: isHub ? 'hub' : m.transport,
+      command: isHub ? null : (m.command ?? null),
+      args: isHub ? [] : (Array.isArray(m.args) ? m.args : []),
+      url: isHub ? null : (m.url ?? null),
+      resident,
       exposure: m.exposure ?? 'deferred',
       lifecycle: m.lifecycle ?? 'run',
       timeout_ms: m.timeout_ms ?? MCP_LIMITS.defaultTimeoutMs,
@@ -1808,6 +1827,9 @@ export async function resolveMcpServersForFde({ pool, fde }) {
   const resolved = [];
   const missing = [];
   for (const s of servers) {
+    // issue #946 阶段 2b：hub 条目**不查 capability_param_values**（不配 `resolveSlots`）——
+    // 凭据在平台侧，FDE 侧零槽位，`values` 恒空，绝不进 `missing`。
+    if (s.transport === 'hub') { resolved.push({ ...s, values: {} }); continue; }
     const itemId = ids.get(s.name);
     const { values, missing: miss } = await resolveSlots({ pool, itemId, fdeId: fde.id });
     if (miss.length > 0) { missing.push({ name: s.name, slots: miss }); continue; }

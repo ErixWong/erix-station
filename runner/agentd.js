@@ -1110,6 +1110,40 @@ async function mcpConfigResponse(ctx, msg, { request = internalRequest, logImpl 
 }
 
 /**
+ * issue #946 阶段 2b：代 worker 跑一次「平台常驻」hub 调用（`transport:'hub'`）。
+ * 照 `mcpConfigResponse` 的形状写：`POST /api/internal/mcp/hub/call`，回包
+ * `{req_id, ok, result}` 或 `{req_id, ok:false, error:{code,message}}`；`lease_lost` 与配置代取同口径
+ * 置 `ctx.dropped=true`；**失败只记日志、不抛**（任何异常都在本函数内内化成 `ok:false`）。
+ * 脱敏：`args` 只往平台递、不回写日志；错误 message 只取 `err.code`/`err.message`（portal 端只回错误码，
+ * 不回参数体），日志行也只记 slug/tool/code，绝不记 args 或结果正文。
+ */
+async function mcpHubCallResponse(ctx, msg, { request = internalRequest, logImpl = log } = {}) {
+  const slug = typeof msg.slug === 'string' ? msg.slug : '';
+  const tool = typeof msg.tool === 'string' ? msg.tool : '';
+  const args = msg.args && typeof msg.args === 'object' && !Array.isArray(msg.args) ? msg.args : {};
+  let out;
+  try {
+    const { data } = await request('POST', '/mcp/hub/call', { body: { slug, tool, args }, retries: 0 });
+    out = { req_id: msg.req_id, ok: true, result: data?.result ?? { content: [] } };
+    logImpl('info', 'mcp hub call proxied for run', {
+      run_id: ctx.runId, slug, tool, ok: true,
+    });
+  } catch (err) {
+    // lease_lost（claim 被抢）与 mcpConfigResponse 一致：置 dropped；其余失败只降级这一次调用。
+    if (err instanceof InternalError && err.code === 'lease_lost') ctx.dropped = true;
+    out = {
+      req_id: msg.req_id, ok: false,
+      error: { code: err?.code ?? 'internal', message: String(err?.message ?? err) },
+    };
+    logImpl('warn', 'mcp hub call proxy failed', {
+      run_id: ctx.runId, slug, tool, code: err?.code ?? null,
+    });
+  }
+  sendIpc(ctx.worker, { type: MSG.MCP_HUB_CALL_RESPONSE, ...out });
+  return out;
+}
+
+/**
  * 代 worker 回填工具元数据缓存（§6.6）：`POST /api/internal/mcp/tools-cache`。
  * 失败只记日志——回填是优化（让下一个 run 能离线 search），不是本次 run 的依赖。
  */
@@ -1350,6 +1384,12 @@ function onWorkerMessage(ctx, runStart, msg) {
       // issue #608 §6.1：代 worker 取配置（worker 没 token）。异步回包，**不卡住消息循环**；
       // 任何失败都在 `mcpConfigResponse` 里内化成 `ok:false`，不会把 agentd 抛进未处理拒绝。
       void mcpConfigResponse(ctx, msg);
+      break;
+    }
+    case MSG.MCP_HUB_CALL: {
+      // issue #946 阶段 2b：代 worker 跑平台常驻 hub 调用（worker 没 token、也看不到凭据）。
+      // 同 `MCP_CONFIG_REQUEST`：异步回包不卡消息循环，失败在 `mcpHubCallResponse` 内内化成 `ok:false`。
+      void mcpHubCallResponse(ctx, msg);
       break;
     }
     case MSG.MCP_TOOLS_CACHE:
@@ -1872,7 +1912,7 @@ export {
   sweepWatchdog, killShellChildGroups, applyShellLiveness, warnIfWatchdogBelowShellMax, makeRunCtx,
   // issue #608 §6.8：MCP 侧的进程组账本与代理（与 shell 侧同一批测试入口，否则「每条终止
   // 路径都补杀」只能靠真进程验，而本仓的单测约 5ms 一轮）。
-  killMcpChildGroups, killChildGroups, applyMcpProcess, mcpConfigResponse, mcpToolsCacheAck,
+  killMcpChildGroups, killChildGroups, applyMcpProcess, mcpConfigResponse, mcpToolsCacheAck, mcpHubCallResponse,
   // 「代 worker 取配置」的**承重项是 token**，所以必须能让单测注入假 fetch 验一遍请求头。
   internalRequest as testInternalRequest,
   // issue #500：`withRetry` 的重试判据是 `err instanceof InternalError && err.retryable`，

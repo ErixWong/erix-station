@@ -177,6 +177,16 @@ process.on('message', (msg) => {
       }
       break;
     }
+    // issue #946 阶段 2b：hub 调用的回包。照 MCP_CONFIG_RESPONSE 的写法 resolve 整条消息（包含
+    // `ok / result / error`）；解包与降级在 `hubCall` 包装里做（那里才需要“ok:false ⇒ throw”。
+    case MSG.MCP_HUB_CALL_RESPONSE: {
+      const p = pendingStore.get(msg.req_id);
+      if (p) {
+        pendingStore.delete(msg.req_id);
+        p.resolve(msg);
+      }
+      break;
+    }
     case MSG.STEER_ARM:
       // 只装标记（见上面 steerArmed 的注释）。重复投递幂等；run 已结束时无 abortController 也无妨。
       steerArmed = true;
@@ -836,6 +846,16 @@ async function startRun(msg) {
           runId,
           // §6.8：spawn/exit 上报 pgid（与 shell 的 `SHELL_LIVENESS` 同族，绝不走 emitEvent）。
           onProcess: createProcessReporter({ runId, send: (m) => sendIpc(process, m) }),
+          // issue #946 阶段 2b：`transport:'hub'` 的 server 不 spawn、不直连，由 agentd 代发
+          // `POST /api/internal/mcp/hub/call`。worker 不持 token、也看不到平台凭据；回包
+          // `ok:false` 转为抛错（交给 mcp-client 的 callTool 整形为 isError 结果，不重试）。
+          hubCall: async (payload) => {
+            const resp = await ipcRequest(MSG.MCP_HUB_CALL, { run_id: runId, ...payload });
+            if (resp && resp.ok) return resp.result;
+            const err = new Error(resp?.error?.message ?? 'mcp hub call failed');
+            err.code = resp?.error?.code ?? 'mcp_hub_error';
+            throw err;
+          },
         });
         mcpTool = createMcpTool({
           pool: mcpPool,

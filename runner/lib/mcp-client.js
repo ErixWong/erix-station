@@ -716,10 +716,40 @@ function createHttpTransport({
   };
 }
 
+/**
+ * issue #946 阶段 2b：hub 传输——「平台常驻」MCP（`resident:'platform'`）。**绝不 spawn 子进程、
+ * 不读凭据、不建 stdio 管道**：工具在平台侧执行，本进程只把调用经 `hubCall`（worker 里接 IPC）
+ * 递上去。`tools/list` 直接用 manifest 里的 `server.tools`（清单已由平台下发）；`tools/call`
+ * 直接 `await hubCall({slug,tool,args})`，结果原样返回给上层 `callTool` 走同一套整形（内联/落盘/截断）。
+ * 失败不重试：hub 与 stdio 一样只重试握手（这里 `initialize` 是无操作），`tools/call` 不重试。
+ */
+function createHubTransport({ server, hubCall }) {
+  const slug = server?.name;
+  return {
+    kind: 'hub',
+    // 无 stdio 握手：hub 不需要 initialize（清单来自 manifest，工具在平台侧跑）。
+    async initialize() {},
+    async request(method, params) {
+      if (method === 'tools/list') {
+        return { tools: Array.isArray(server?.tools) ? server.tools.slice() : [] };
+      }
+      if (method === 'tools/call') {
+        if (typeof hubCall !== 'function') {
+          throw mcpError('mcp_hub_unavailable', `hub server ${slug} has no hubCall injector`);
+        }
+        return await hubCall({ slug, tool: params?.name, args: params?.arguments ?? {} });
+      }
+      throw mcpError('mcp_bad_request', `hub transport does not support ${method}`);
+    },
+    async close() {},
+  };
+}
+
 /** 传输选择：`transport` 缺省时按有没有 `url` 猜（物化器总会写，缺只是旧条目）。 */
 export function createTransportFor(server, deps) {
   const kind = server?.transport || (server?.url ? 'http' : 'stdio');
   if (kind === 'http') return createHttpTransport({ server, ...deps });
+  if (kind === 'hub') return createHubTransport({ server, hubCall: deps.hubCall });
   if (kind === 'stdio') return createStdioTransport({ server, ...deps });
   throw mcpError(MCP_ERRORS.UNREACHABLE, `MCP transport 不支持：${String(kind)}`);
 }
@@ -749,6 +779,7 @@ export function createMcpClient({
   baseEnv = process.env,
   delay,
   transportFactory = createTransportFor,
+  hubCall = null,
 } = {}) {
   if (!server || typeof server !== 'object') {
     throw mcpError(MCP_ERRORS.UNREACHABLE, 'MCP server 声明缺失');
@@ -768,7 +799,7 @@ export function createMcpClient({
   let closing = null;
 
   const transportDeps = {
-    values, log, spawnImpl, fetchImpl, onProcess, killImpl, baseEnv, delay, timeoutMs,
+    values, log, spawnImpl, fetchImpl, onProcess, killImpl, baseEnv, delay, timeoutMs, hubCall,
     // 子进程自己死了（OOM / 自己退出）：把死因留在 `status()` 上，并把状态从 `ready`
     // 拉下来。我们主动 `close()` 引发的那个 exit **不算故障**（否则正常收尾也会报 error）。
     onExited: (err) => {
@@ -961,6 +992,7 @@ export function createMcpPool({
   runId = null,
   fsImpl = fs,
   tmpRoot = RESULT_TMP_DIR,
+  hubCall = null,
   clientFactory = createMcpClient,
 } = {}) {
   const clients = new Map();
@@ -968,7 +1000,7 @@ export function createMcpPool({
     if (!server || typeof server.name !== 'string' || server.name === '') continue;
     clients.set(server.name, clientFactory({
       server, resolved: server.resolved ?? { values: server.values ?? {} },
-      log, spawnImpl, fetchImpl, onProcess, runId, fsImpl, tmpRoot,
+      log, spawnImpl, fetchImpl, onProcess, runId, fsImpl, tmpRoot, hubCall,
     }));
   }
   return {
