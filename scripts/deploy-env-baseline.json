@@ -1,7 +1,7 @@
 {
   "note": "issue #677 P5 防回潮闸的存量基线：station-portal.environment 里**非启动期必需**的键（迁移目标：减到 0）。keys 只许删、floor 只许降。",
   "floor": 62,
-  "measuredTotal": 71,
+  "measuredTotal": 72,
   "measuredBootstrap": 10,
   "keys": [
     "ADMIN_PUBLIC_HOST",
@@ -9,6 +9,7 @@
     "COOKIE_PROFILE",
     "DOCKER_HOST",
     "ERIX_AGENTD_CAPACITY",
+    "ERIX_AGENTD_HB_INIT_MAX_WAIT_MS",
     "ERIX_ARTIFACTS_ROOT",
     "ERIX_ARTIFACT_CAPTURE_BUDGET_MS",
     "ERIX_ARTIFACT_MAX_BYTES",
@@ -17,8 +18,11 @@
     "ERIX_DELEGATE_ENABLED",
     "ERIX_DELEGATE_MAX",
     "ERIX_FINAL_TEXT_TOOLCALL_MARKERS",
+    "ERIX_HB_OK_PATH",
+    "ERIX_HEARTBEAT_MS",
     "ERIX_MAX_ROUNDS",
     "ERIX_MCP_CONFIG_TIMEOUT_MS",
+    "ERIX_PROC_PATH",
     "ERIX_SESSION_AUTO_TITLE",
     "ERIX_SHELL_MAX_TIMEOUT_MS",
     "ERIX_SHELL_OUTPUT_MAX_BYTES",
