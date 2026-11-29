@@ -137,6 +137,17 @@ function safeJson(text) {
   }
 }
 
+// 必修B：补齐现在是**后台**的（`void`，不 await）⇒ 断言得给它落地时间，但不能给太多。
+const settle = (ms) => new Promise((r) => setTimeout(r, ms));
+async function waitFor(pred, { timeoutMs = 200, every = 10 } = {}) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (pred()) return true;
+    await settle(every);
+  }
+  return pred();
+}
+
 function counterPath(dir, name = 'counter') {
   return path.join(dir, `${name}.count`);
 }
@@ -352,6 +363,10 @@ test('EP-9 缓存为空的 hub 条目 ⇒ 一次成功调用后 tools_cache 被�
     body: JSON.stringify({ slug: 'acme-search', tool: 'echo', args: {} }),
   });
   assert.equal(res.status, 200, `应 200，实为 ${String(res.status)} ${await res.text().catch(() => '')}`);
+  // 必修B 后补齐在后台：响应已回，补齐稍后落地（轮询等它，而不是靠 await）。
+  assert.ok(await waitFor(() => recorded.length >= 1), 'listTools 应被后台触发并完成 recordToolsCache');
+  assert.ok(await waitFor(() => listCalls >= 1), 'listTools 应被调用');
+  await settle(30);
   assert.equal(listCalls, 1, 'listTools 应被调用恰好一次');
   assert.equal(recorded.length, 1, 'recordToolsCache 的 UPDATE 应被调用恰好一次');
   assert.equal(recorded[0].slug, 'acme-search');
@@ -380,6 +395,108 @@ test('EP-10 缓存非空的 hub 条目 ⇒ 不再调 listTools（惰性补齐只
   cleanups.push(async () => { server.closeAllConnections?.(); await new Promise((r) => server.close(r)); });
   const res = await fetch(`${base2}/api/internal/mcp/hub/call`, { method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ slug: 'acme-search', tool: 'echo', args: {} }) });
   assert.equal(res.status, 200);
+  await settle(50);   // 补齐在后台：给它机会，才能证明「缓存非空 ⇒ 真的没调 listTools」
   assert.equal(listCalls, 0, '缓存非空 ⇒ 不该再调 listTools');
   assert.equal(updates, 0, '缓存非空 ⇒ 不该再写 recordToolsCache');
+});
+
+// ---------------------------------------------------------------------------
+// EP-11 / EP-12（#946 复审必修B）：惰性补齐**不得吃掉本次调用的超时预算**
+// ---------------------------------------------------------------------------
+
+/**
+ * 必修B 专用的假 hub 装置：`tools_cache` 的两条 SQL 自己接，其余走 `seedClaimable` 的池。
+ * 返回 `callWithBudget()`：给响应一个限时窗口，超时返回 `'TIMEOUT'`（而不是把用例挂到死）。
+ */
+async function startFakeHubHarness({ initialCache = [], fakeHub, log = {} } = {}) {
+  const { pool, token } = makePool({ items: [mcpItem({ manifest: { transport: 'stdio', command: process.execPath, args: [] } })] });
+  const baseQuery = pool.query.bind(pool);
+  let cachedTools = initialCache;
+  const recorded = [];
+  pool.query = async (sql, params = []) => {
+    const s = String(sql).replace(/\s+/g, ' ').trim();
+    if (/^SELECT manifest->'tools_cache' AS tools_cache FROM capability_items WHERE slug = \$1 AND kind = 'mcp'$/.test(s)) {
+      return { rows: [{ tools_cache: cachedTools }] };
+    }
+    if (s.startsWith('UPDATE capability_items SET manifest = jsonb_set') && s.includes("'{tools_cache}'")) {
+      const clean = JSON.parse(params[1]);
+      recorded.push({ slug: params[0], tools: clean });
+      cachedTools = clean;
+      return { rows: [{ id: 'item-acme-search', slug: params[0] }] };
+    }
+    return baseQuery(sql, params);
+  };
+  const staticDir = mkTmp('static');
+  const server = createServer({
+    pool, mcpHub: fakeHub,
+    config: { ...BASE_CONFIG, cookie: cookieSettings('dev-mcp-hub', 604800), staticDir },
+    log: { warn() {}, info() {}, error() {}, debug() {}, ...log },
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const base2 = `http://127.0.0.1:${server.address().port}`;
+  cleanups.push(async () => { server.closeAllConnections?.(); await new Promise((r) => server.close(r)); });
+  const callRaw = async () => {
+    const r = await fetch(`${base2}/api/internal/mcp/hub/call`, {
+      method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ slug: 'acme-search', tool: 'echo', args: {} }),
+    });
+    return { status: r.status, body: await r.json().catch(() => null) };
+  };
+  /** 在 budgetMs 内拿响应；拿不到返回 'TIMEOUT'（变异回同步 await 时用它把用例判红，而不是挂死）。 */
+  const callWithBudget = async (budgetMs = 500) => {
+    const t0 = Date.now();
+    const out = await Promise.race([callRaw(), settle(budgetMs).then(() => 'TIMEOUT')]);
+    return { ...(out === 'TIMEOUT' ? { status: 0, body: null } : out), timedOut: out === 'TIMEOUT', elapsedMs: Date.now() - t0 };
+  };
+  return { pool, token, recorded, callRaw, callWithBudget };
+}
+
+test('EP-11 必修B：listTools 永远 pending ⇒ 响应不等它（callTool 正常回，补齐留在后台）', async () => {
+  let listCalls = 0;
+  let callToolCalls = 0;
+  const warns = [];
+  const fakeHub = {
+    callTool: async () => { callToolCalls += 1; return { content: [{ type: 'text', text: 'ok' }] }; },
+    listTools: () => { listCalls += 1; return new Promise(() => {}); },   // 永不 resolve
+    health: () => ({ state: 'ready' }),
+    shutdown: async () => {},
+  };
+  const s = await startFakeHubHarness({ initialCache: [], fakeHub, log: { warn: (m) => warns.push(String(m)) } });
+
+  const res = await s.callWithBudget(500);
+  assert.equal(res.timedOut, false, `响应被永挂的 listTools 卡住了（${res.elapsedMs}ms）——补齐必须不 await`);
+  assert.equal(res.status, 200, `应 200，实为 ${String(res.status)} ${JSON.stringify(res.body)}`);
+  assert.equal(callToolCalls, 1, 'callTool 应当真的跑了一次');
+  assert.ok(res.elapsedMs < 200, `响应应在几十毫秒内回来（不等 listTools），实为 ${res.elapsedMs}ms`);
+
+  assert.ok(await waitFor(() => listCalls >= 1), '补齐仍应被后台触发（只是没人等它）');
+  assert.equal(s.recorded.length, 0, 'listTools 未 resolve ⇒ 不该有缓存写入，也不该有人等它');
+  assert.equal(warns.length, 0, '后台挂着不算失败，不该记 warn');
+});
+
+test('EP-12 必修B 反向格：listTools 抛错 ⇒ 调用结果不受影响，只记一条 warn', async () => {
+  const boom = new Error('boom-listtools-failed');
+  boom.code = 'HUB_LIST_BOOM';
+  let listCalls = 0;
+  const warns = [];
+  const fakeHub = {
+    callTool: async () => ({ content: [{ type: 'text', text: 'ok' }] }),
+    listTools: async () => { listCalls += 1; throw boom; },
+    health: () => ({ state: 'ready' }),
+    shutdown: async () => {},
+  };
+  const s = await startFakeHubHarness({ initialCache: [], fakeHub, log: { warn: (m) => warns.push(String(m)) } });
+
+  const res = await s.callWithBudget(500);
+  assert.equal(res.timedOut, false, `listTools 报错不该拖住响应（${res.elapsedMs}ms）`);
+  assert.equal(res.status, 200, `调用结果不受影响 ⇒ 仍应 200，实为 ${String(res.status)} ${JSON.stringify(res.body)}`);
+  assert.deepEqual(res.body, { ok: true, result: { content: [{ type: 'text', text: 'ok' }] } });
+  assert.ok(res.elapsedMs < 200, `响应不该等失败的 listTools，实为 ${res.elapsedMs}ms`);
+
+  assert.ok(await waitFor(() => warns.length >= 1), '补齐失败只记 warn');
+  assert.match(warns[0], /tools_cache 惰性补齐失败/, `warn 文案不符：${warns[0]}`);
+  assert.match(warns[0], /boom-listtools-failed/, `warn 应带上失败原因：${warns[0]}`);
+  assert.equal(listCalls, 1);
+  assert.equal(s.recorded.length, 0, '补齐失败 ⇒ 不该写缓存');
+  assert.equal(s.pool.auditLog.filter((r) => r[1] === 'internal.mcp_hub_call').length, 1, '审计仍只有一条正常调用账');
 });
