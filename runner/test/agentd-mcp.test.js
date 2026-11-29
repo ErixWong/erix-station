@@ -14,6 +14,7 @@ process.env.ERIX_STATION_BASE_URL = 'https://station.test/api/internal';
 const {
   makeRunCtx, sweepWatchdog, killChildGroups, applyMcpProcess,
   mcpConfigResponse, mcpToolsCacheAck, mcpHubCallResponse, testInternalRequest, InternalError,
+  clampHubTimeoutMs,
 } = await import('../agentd.js');
 import { MSG } from '../lib/ipc.js';
 
@@ -273,4 +274,36 @@ test('#946 AH-3 hub 调用 lease_lost ⇒ 与 mcpConfigResponse 同口径置 ctx
   assert.equal(ctx.dropped, true, 'claim 被抢必须像配置代取那样置 dropped');
   assert.equal(out.ok, false);
   assert.equal(out.error.code, 'lease_lost');
+});
+
+// ---------------------------------------------------------------------------
+// #946 2b 必修②：超时从 worker 透传到 internalRequest（钳位 [1000,300000]）
+// ---------------------------------------------------------------------------
+test('#946 AH-4 mcpHubCallResponse 把 msg.timeout_ms 传进 request 的 timeoutMs，并钳到 [1000,300000]', async () => {
+  const captured = [];
+  const request = async (method, path, opts = {}) => {
+    captured.push({ method, path, timeoutMs: opts.timeoutMs });
+    return { status: 200, data: { result: { content: [] } } };
+  };
+  const cases = [
+    { in: 250_000, out: 250_000 },   // 正常透传
+    { in: 999_999, out: 300_000 },   // 上限钳位
+    { in: 100, out: 1_000 },         // 下限钳位
+    { in: undefined, out: 30_000 },  // 缺省退回旧的 30s
+  ];
+  for (const c of cases) {
+    const msg = { req_id: 20, slug: 'plat', tool: 'echo', args: {} };
+    if (c.in !== undefined) msg.timeout_ms = c.in;
+    await mcpHubCallResponse(makeCtx(), msg, { request, logImpl: () => {} });
+    assert.equal(captured[captured.length - 1].timeoutMs, c.out, `timeout_ms=${String(c.in)} 应钳为 ${c.out}`);
+    assert.equal(captured[captured.length - 1].path, '/mcp/hub/call');
+  }
+});
+
+test('#946 AH-4b clampHubTimeoutMs 钳位与缺省', () => {
+  assert.equal(clampHubTimeoutMs(250_000), 250_000);
+  assert.equal(clampHubTimeoutMs(999_999), 300_000, '传 999999 ⇒ 300000');
+  assert.equal(clampHubTimeoutMs(1), 1_000, '低于下限 ⇒ 1000');
+  assert.equal(clampHubTimeoutMs(undefined), 30_000, '缺省退回 30s');
+  assert.equal(clampHubTimeoutMs('bad'), 30_000);
 });

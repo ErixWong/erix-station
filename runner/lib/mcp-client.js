@@ -725,11 +725,13 @@ function createHttpTransport({
  */
 function createHubTransport({ server, hubCall }) {
   const slug = server?.name;
+  // 与 stdio 同口径取超时：读条目自己的 `timeout_ms`（缺省 60 s、上限 300 s）。
+  const timeoutMs = resolveTimeoutMs(server?.timeout_ms);
   return {
     kind: 'hub',
     // 无 stdio 握手：hub 不需要 initialize（清单来自 manifest，工具在平台侧跑）。
     async initialize() {},
-    async request(method, params) {
+    async request(method, params, { signal } = {}) {
       if (method === 'tools/list') {
         return { tools: Array.isArray(server?.tools) ? server.tools.slice() : [] };
       }
@@ -737,12 +739,44 @@ function createHubTransport({ server, hubCall }) {
         if (typeof hubCall !== 'function') {
           throw mcpError('mcp_hub_unavailable', `hub server ${slug} has no hubCall injector`);
         }
-        return await hubCall({ slug, tool: params?.name, args: params?.arguments ?? {} });
+        // 把条目超时随调用传上去（agentd 据此钳到 [1000,300000] 再递给平台），否则
+        // agentd 固定 30s ⇒ 条目配 300s 时 FDE 先报错、平台还在跑（#946 2b 必修②）。
+        // 本地再兜一道 `timeout_ms + 5s`：hub 回包丢了也不致于无限等（与 stdio 一样只失败一次、不重试）。
+        return await raceWithAbort(
+          hubCall({ slug, tool: params?.name, args: params?.arguments ?? {}, timeout_ms: timeoutMs }),
+          { method, timeoutMs: timeoutMs + 5_000, signal },
+        );
       }
       throw mcpError('mcp_bad_request', `hub transport does not support ${method}`);
     },
     async close() {},
   };
+}
+
+/**
+ * 给一个已在途的 hub 调用兜本地超时/中止（#946 2b 必修②）。语义与 stdio transport 一致：
+ * **只失败一次、不重试**（工具可能已在平台侧执行完副作用）。迟到回包无人认领就自然丢弃。
+ */
+function raceWithAbort(promise, { method, timeoutMs, signal }) {
+  return new Promise((resolve, reject) => {
+    let done = false;
+    const finish = (fn, arg) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      if (signal) signal.removeEventListener('abort', onAbort);
+      fn(arg);
+    };
+    const timer = setTimeout(() => {
+      finish(reject, mcpError(MCP_ERRORS.TIMEOUT, `MCP hub 调用超时（${method}，本地兜底 ${timeoutMs} ms）`));
+    }, timeoutMs);
+    const onAbort = () => finish(reject, mcpError(MCP_ERRORS.ABORTED, `MCP hub 调用被宿主中止（${method}）`));
+    if (signal) {
+      if (signal.aborted) { finish(reject, mcpError(MCP_ERRORS.ABORTED, `MCP hub 调用被宿主中止（${method}）`)); return; }
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+    promise.then((v) => finish(resolve, v), (e) => finish(reject, e));
+  });
 }
 
 /** 传输选择：`transport` 缺省时按有没有 `url` 猜（物化器总会写，缺只是旧条目）。 */

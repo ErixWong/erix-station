@@ -1110,6 +1110,16 @@ async function mcpConfigResponse(ctx, msg, { request = internalRequest, logImpl 
 }
 
 /**
+ * hub 调用超时的钳制（#946 2b 必修②）：钳到 [1000,300000]；非法/缺省退回旧的 30s 默认。
+ * 导出以便单测直接钉住钳位（传 999999 ⇒ 300000）。
+ */
+export function clampHubTimeoutMs(value) {
+  const n = Number(value);
+  const base = Number.isFinite(n) && n > 0 ? Math.floor(n) : 30_000;
+  return Math.min(Math.max(base, 1_000), 300_000);
+}
+
+/**
  * issue #946 阶段 2b：代 worker 跑一次「平台常驻」hub 调用（`transport:'hub'`）。
  * 照 `mcpConfigResponse` 的形状写：`POST /api/internal/mcp/hub/call`，回包
  * `{req_id, ok, result}` 或 `{req_id, ok:false, error:{code,message}}`；`lease_lost` 与配置代取同口径
@@ -1121,9 +1131,12 @@ async function mcpHubCallResponse(ctx, msg, { request = internalRequest, logImpl
   const slug = typeof msg.slug === 'string' ? msg.slug : '';
   const tool = typeof msg.tool === 'string' ? msg.tool : '';
   const args = msg.args && typeof msg.args === 'object' && !Array.isArray(msg.args) ? msg.args : {};
+  // #946 2b 必修②：把 worker 传来的条目超时透传给平台（否则 internalRequest 固定 30s ⇒ 条目配
+  // 300s 时 FDE 先报错、平台还在跑）。钳到 [1000,300000]；非法值退回旧的 30s 默认再钳。
+  const timeoutMs = clampHubTimeoutMs(msg.timeout_ms);
   let out;
   try {
-    const { data } = await request('POST', '/mcp/hub/call', { body: { slug, tool, args }, retries: 0 });
+    const { data } = await request('POST', '/mcp/hub/call', { body: { slug, tool, args }, retries: 0, timeoutMs });
     out = { req_id: msg.req_id, ok: true, result: data?.result ?? { content: [] } };
     logImpl('info', 'mcp hub call proxied for run', {
       run_id: ctx.runId, slug, tool, ok: true,
