@@ -1150,7 +1150,8 @@ async function terminateActiveRuns(pool, { userId, log = console } = {}) {
     client = await pool.connect();
     await client.query('BEGIN');
     const active = await client.query(
-      `SELECT r.id, r.session_id, q.attempts
+      `SELECT r.id, r.session_id, q.attempts, r.status AS run_status, q.status AS queue_status,
+              q.claimed_at
          FROM runs r
          JOIN run_queue q ON q.run_id = r.id
         WHERE r.session_id IN (SELECT id FROM chat_sessions WHERE user_id = $1)
@@ -1171,6 +1172,19 @@ async function terminateActiveRuns(pool, { userId, log = console } = {}) {
           WHERE id=$1 AND status IN ('queued', 'running', 'cancelling')`,
         [row.id],
       );
+      // #346（评审 #948 必修②）：**只有「从未被领走」的那条路径**才给用户消息打「未执行」标记。
+      // 判据用租约事实而不是 run 状态：`queued` 且队列行仍是 `pending`、`claimed_at` 为空
+      // ⇒ 没有任何执行体会去跑它，那句输入客观上没被执行（与 `stopSession` 的
+      // `cancelled_before_start` 同一口径）。`running` / `cancelling` / 已认领过的 `queued`
+      // 可能已经执行了一部分，把它们判成「未执行」是撒谎 ⇒ 一律不标。
+      // 必须与终态化同事务：终态落了标记没落 ⇒ 下一次 run 仍把这句话当待办重做。
+      if (row.run_status === 'queued' && row.queue_status === 'pending' && row.claimed_at == null) {
+        await client.query(
+          `UPDATE messages SET cancelled_at = now()
+            WHERE run_id = $1 AND role = 'user' AND cancelled_at IS NULL`,
+          [row.id],
+        );
+      }
       runEnds.push({ session_id: row.session_id, run_id: row.id, attempt: Number(row.attempts ?? 1) });
     }
     await client.query('COMMIT');

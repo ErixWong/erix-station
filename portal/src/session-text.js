@@ -26,7 +26,8 @@ const ANCHOR_COLUMNS = `id, run_id, seq, role, synthetic, attachments, created_a
 
 /** user 锚点（非 `:input:` 行的内容匹配启发式用），与 `sessions.js` 的 `getSession` 同口径。 */
 const USER_ANCHOR_SQL = `SELECT id, run_id, seq, synthetic, content AS anchor_text, created_at
-     FROM messages WHERE session_id = $1 AND role = 'user' ORDER BY seq ASC`;
+     FROM messages WHERE session_id = $1 AND role = 'user' AND cancelled_at IS NULL
+     ORDER BY seq ASC`;
 
 /** session transcript 行（行序 = round/append_seq，与 store.load / getSession 同口径；
  *  0.16.0 同 round 保序契约：append_seq 为持久化追加序（迁移 0016，恒非空），
@@ -132,7 +133,7 @@ export async function fetchUserTextTurns(executor, { sessionId, context, limit =
     sessionId,
     context: context ?? (await loadTextContext(executor, { sessionId })),
     anchorSql: `SELECT ${ANCHOR_COLUMNS}
-         FROM messages WHERE session_id = $1 AND role = 'user'
+         FROM messages WHERE session_id = $1 AND role = 'user' AND cancelled_at IS NULL
         ORDER BY seq ${order}${n !== null ? ` LIMIT $${params.length}` : ''}`,
     params,
   });
