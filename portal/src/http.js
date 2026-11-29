@@ -1960,6 +1960,12 @@ async function handleAdminApi(req, res, ctx, url) {
     }));
   }
 
+  // ---- issue #964：审计日志**读取面**（`audit_log` 一直在写，却从没被读过）。----
+  // 只读、零副作用；鉴权继承上面的 requireAdmin（非 admin 已 403，不重复加）。keyset 分页见 `handleAdminAudit`。
+  if (pathname === '/api/admin/audit' && req.method === 'GET') {
+    return handleAdminAudit(req, res, ctx, url);
+  }
+
   // ---- #526 宏平台管理台（契约 10 篇 §3.3；业务在 macro-routes.js，本处只转发）----
   if (pathname === '/api/admin/macro-templates') {
     if (req.method === 'GET') {
@@ -2963,6 +2969,87 @@ function requireAdminReadMethod(req) {
   if (req.method !== 'GET') {
     throw new HttpError(405, 'method_not_allowed', 'method not allowed');
   }
+}
+
+// issue #964：审计读取面的分页常量（默认页大小 / 硬上限）。
+const AUDIT_LIMIT_DEFAULT = 50;
+const AUDIT_LIMIT_MAX = 200;
+
+/**
+ * GET /api/admin/audit（issue #964：`audit_log` 的只读分页面）。鉴权已由 handleAdminApi 顶部的
+ * requireAdmin 把过（非 admin 不会到这里）。只读：一条 SELECT，零写、零审计。
+ *
+ * 游标用 keyset：`audit_log.id` 是 bigint identity ⇒ 数值降序即生成序的逆序，
+ * 故 `WHERE a.id < $before ORDER BY a.id DESC`（不用 OFFSET，大表不退化）。
+ *
+ * 参数（全部可选，非法值一律**静默回落**，不报 400——这是一条“看历史”的读面，不是写入口）：
+ * - `before`：上一页最后一条的 id（非整数 ⇒ 当作从头开始）；
+ * - `action`：**前缀**匹配；⚠ 通配符 `%` 只作为**参数值**递驱动，绝不拼进 SQL 文本（防注入）；
+ * - `actor`：表里存的是 `actor_id`（uuid）——传 uuid ⇒ 直接比 `actor_id`；否则按 `users.login` 解析（走 LEFT JOIN）；
+ * - `limit`：默认 50，**上限 200**；非法/非正 ⇒ 回落默认。
+ *
+ * `details` **原样透传**（不改形状）；写侧已保证值面只存形状不存值（hub 调用那条不记 args/结果，
+ * 凭据那条只有 `{slot,set}`）——这一约束由 `test/audit-view-964.test.js` 钉住。
+ */
+async function handleAdminAudit(req, res, ctx, url) {
+  const q = url.searchParams;
+
+  // limit：非法（非整数/非正）⇒ 回落默认；合法 ⇒ 夹到上限 200。
+  let limit = AUDIT_LIMIT_DEFAULT;
+  const rawLimit = q.get('limit');
+  if (rawLimit !== null && rawLimit !== '') {
+    const n = Number(rawLimit);
+    if (Number.isInteger(n) && n >= 1) limit = Math.min(n, AUDIT_LIMIT_MAX);
+  }
+
+  const where = [];
+  const params = [];
+
+  // before：id 游标（bigint）。非整数 ⇒ 忽略（当作从头）。
+  const rawBefore = q.get('before');
+  if (rawBefore !== null && rawBefore !== '') {
+    const b = Number(rawBefore);
+    if (Number.isInteger(b) && b >= 0) {
+      params.push(b);
+      where.push(`a.id < $${params.length}`);
+    }
+  }
+
+  // action 前缀：`%` 在**参数值**里（`${action}%`），SQL 文本只写 `LIKE $n`——用户传的 `%`/`_` 进不了 SQL。
+  const action = q.get('action');
+  if (action !== null && action !== '') {
+    params.push(`${action}%`);
+    where.push(`a.action LIKE $${params.length}`);
+  }
+
+  // actor：uuid 形态 ⇒ 比 actor_id；否则比 users.login（actor_id 是 uuid 列，不能直接与非 uuid 字符串比较）。
+  const actor = q.get('actor');
+  if (actor !== null && actor !== '') {
+    const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(actor);
+    params.push(actor);
+    where.push(isUuid ? `a.actor_id = $${params.length}` : `u.login = $${params.length}`);
+  }
+
+  params.push(limit);
+  const sql = `SELECT a.id, a.ts, a.actor_id, u.login AS actor_login, a.action, a.target, a.details
+FROM audit_log a
+LEFT JOIN users u ON u.id = a.actor_id
+${where.length ? `WHERE ${where.join(' AND ')}\n` : ''}ORDER BY a.id DESC
+LIMIT $${params.length}`;
+
+  const result = await ctx.pool.query(sql, params);
+  const items = result.rows.map((row) => ({
+    id: String(row.id),
+    at: new Date(row.ts).toISOString(),
+    actor: row.actor_login ?? row.actor_id ?? null,
+    action: row.action,
+    target: row.target,
+    details: row.details,
+  }));
+
+  // 满页 ⇒ 末条 id 作为下一页游标；不满页 ⇒ null（前端据此隐藏“加载更多”）。
+  const next_before = items.length === limit ? items[items.length - 1].id : null;
+  return sendJson(res, 200, { items, next_before });
 }
 
 /**
