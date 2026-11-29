@@ -6,6 +6,7 @@
  *   <userSpaceRoot>/<fde>/projects      -> /home/<homeUser>/projects
  *   <userSpaceRoot>/<fde>/cache         -> /home/<homeUser>/cache
  *   <userSpaceRoot>/<fde>/platform/git  -> /run/erix/git（平台托管凭据，ro）
+ *   <userSpaceRoot>/<fde>/platform/skills -> /run/erix/skills（平台技能快照，ro，#946）
  *
  * ⚠ 这张表原先**散在两处**（`provisioner.js` 的 binds 字符串、`macro-dispatcher.js`
  * 的 `resolveOriginalRepoDir`），#676 的越界 cwd 校验是**第三个消费者**——收成一处，
@@ -33,6 +34,10 @@ export const JAIL_MOUNTS = Object.freeze([
   { key: 'projects', hostSuffix: 'projects', containerFromHome: 'projects', runCwdAllowed: true, readOnly: false },
   { key: 'cache', hostSuffix: 'cache', containerFromHome: 'cache', runCwdAllowed: true, readOnly: false },
   { key: 'git', hostSuffix: 'platform/git', containerFixed: '/run/erix/git', runCwdAllowed: false, readOnly: true },
+  // #946：平台技能只读快照挂载（内容哈希切版本 + active.json 指针，见 `shared/skill-snapshot.js`）。
+  // 语义与 git 一样独立于用户空间：portal 独占写、ro bind 进容器；worker 把 loader 的 skillsDir
+  // 指到这里（关掉 ~/.erix/skills 与项目 .erix/skills 两条用户可写通道）。
+  { key: 'skills', hostSuffix: 'platform/skills', containerFixed: '/run/erix/skills', runCwdAllowed: false, readOnly: true },
 ]);
 
 /** 允许当 run cwd 的 jail 子目录名（`home` / `projects` / `cache`）。 */

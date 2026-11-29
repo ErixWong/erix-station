@@ -897,7 +897,7 @@ export function buildInventory(root = DEFAULT_ROOT) {
       dynamicSites,
       surface: {
         scannedExtensions: ['*.js（不含 *.test.js）'],
-        extensionsNotScanned: ['.mjs / .cjs / .ts 等非 .js（例：runner/skills/github/skill.mjs）'],
+        extensionsNotScanned: ['.mjs / .cjs / .ts 等非 .js（例：deploy/platform-skills/github/skill.mjs）'],
         skippedDirs: [...SKIP_DIRS],
         notNamedReads: [
           '`…process.env`（三点展开） / `{ ...baseEnv }` 整包展开（不点名某个键，不算具名读点）',
@@ -906,7 +906,7 @@ export function buildInventory(root = DEFAULT_ROOT) {
         realRepoExamples: [
           'runner/worker.js process.env[name]（下标来自数组，登记为 unsupported）',
           'runner/lib/mcp-client.js baseEnv[key]（key 来自 STDIO_ENV_ALLOWLIST，登记为 unsupported）',
-          'runner/skills/github/skill.mjs `…process.env`（三点展开）（.mjs + skills 双重排除出扫描面）',
+          'deploy/platform-skills/github/skill.mjs `…process.env`（三点展开）（.mjs + skills 双重排除出扫描面）',
         ],
       },
     },

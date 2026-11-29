@@ -69,6 +69,14 @@ const HOST_CONFIG_FIELDS = new Set([
 const CAP_ADD_ALLOW = new Set(['SETUID', 'SETGID', 'CHOWN', 'DAC_OVERRIDE', 'FOWNER', 'KILL']);
 // #399：平台托管 git 凭据的固定容器内挂载点（唯一允许 :ro 的目标；源必须 <fde>/platform/git）。
 const PLATFORM_GIT_DEST = '/run/erix/git';
+// #946：平台技能只读快照的固定容器内挂载点（源必须 <fde>/platform/skills）——与 git 同构的
+// 第二条「平台固定 ro 挂载」；deny-by-default 下不列它就会被字段级 allowlist 拒（真机 create 失败）。
+const PLATFORM_SKILLS_DEST = '/run/erix/skills';
+// 平台固定 ro 挂载点白名单：dest → { hostSuffix, label, matchSrc }。新增一条平台 ro 挂载 = 这里加一行。
+const PLATFORM_RO_MOUNTS = Object.freeze({
+  [PLATFORM_GIT_DEST]: { hostSuffix: 'platform/git', label: 'git', suffix: `platform${path.sep}git` },
+  [PLATFORM_SKILLS_DEST]: { hostSuffix: 'platform/skills', label: 'skills', suffix: `platform${path.sep}skills` },
+});
 const NETWORK_NAME_RE = /^fde-[a-z0-9-]+$/;
 const CONTAINER_NAME_RE = /^\/fde-[a-z0-9-]+$/;
 const FDE_NAME_RE = /^[a-z0-9-]+$/;
@@ -549,20 +557,27 @@ export function validateCreateBody(body, opts = {}) {
           continue;
         }
         const [src, dest, mode] = parts;
-        // #399 平台凭据挂载：目标固定 /run/erix/git，源必须落在本 FDE 用户空间的 platform/git，且必须 ro——
-        // 封死「拿 ro 往 home 里挂任意目录」与「把平台凭据挂成 rw」两条偏路；source 白名单照旧要过。
-        const isPlatformGitBind = dest === PLATFORM_GIT_DEST;
-        if (isPlatformGitBind && mode !== 'ro') {
-          reasons.push(`platform git bind must be "<fde>/platform/git:${PLATFORM_GIT_DEST}:ro": ${b}`);
+        // #399/#946 平台固定 ro 挂载（git 凭据 / skills 快照）：目标固定，源必须落在本 FDE 用户空间的
+        // platform/<name>，且必须 ro——封死「拿 ro 往 home 里挂任意目录」与「把平台挂载挂成 rw」两条偏路；
+        // source 白名单（USERSPACE_ROOT + realpath）照旧要过。
+        const platformSpec = PLATFORM_RO_MOUNTS[dest];
+        if (platformSpec && mode !== 'ro') {
+          reasons.push(`platform ${platformSpec.label} bind must be "<fde>/${platformSpec.hostSuffix}:${dest}:ro": ${b}`);
           continue;
         }
         const srcReason = validateBindSource(src, { userSpaceRootHost: fdeRootHost, userSpaceRoot: fdeRootContainer });
         if (srcReason) reasons.push(srcReason);
-        if (isPlatformGitBind) {
-          if (!src.endsWith(`${path.sep}platform${path.sep}git`)) {
-            reasons.push(`platform git bind source must be <fde>/platform/git: ${b}`);
+        if (platformSpec) {
+          // #947④：**全等**而不是 `endsWith`。旧判据只看后缀，于是同一 FDE 内**任何**以
+          // `platform/skills` 结尾的路径都能过（如 `<fde>/projects/x/platform/skills`、
+          // `<fde>/home/whatever/platform/skills`）⇒ 把平台只读快照挂载点指到另一个目录，
+          // 而那个目录是 FDE 自己能写的（home/projects 在其下）。期望值是**这个 FDE 的那一个**
+          // 绝对路径：`<fdeRootHost>/<hostSuffix>`（与 `portal/shared/jail-mounts.js` 同源），resolve 后逐字相等。
+          const expectedSrc = path.resolve(fdeRootHost, platformSpec.suffix);
+          if (path.resolve(src) !== expectedSrc) {
+            reasons.push(`platform ${platformSpec.label} bind source must be <fde>/${platformSpec.hostSuffix}: ${b}`);
           }
-          continue; // dest 就是 PLATFORM_GIT_DEST，home 规则不适用；mode 已按 ro 验过
+          continue; // dest 就是平台固定挂载点，home 规则不适用；mode 已按 ro 验过
         }
         const destReason = validateContainerDest(dest);
         if (destReason) reasons.push(destReason);

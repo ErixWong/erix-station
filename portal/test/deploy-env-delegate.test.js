@@ -2827,7 +2827,7 @@ test('活二㉔ B-①.1 `where` 不许指向测试面：默认拒，显式 where
   assert.match(fake, /坐标指向测试代码/, '把 where 指到测试文件却没人报 ⇒ 「文本命中」又被当成坐标');
   assert.match(fake, /ERIX_STATION_TOKEN/, '红得没有信息 = 没人能修（必须点名是哪个键）');
   // ② 带行也拒：那一行确实是 `'ERIX_STATION_TOKEN='`，但它是**测试断言里的字符串**
-  assert.match(prob({ where: 'portal/test/provisioner.test.js:262' }), /坐标指向测试代码/);
+  assert.match(prob({ where: 'portal/test/provisioner.test.js:263' }), /坐标指向测试代码/);
   // ③ 仓库根的 `test/**` 与任意 `*.test.js` 同口径
   assert.match(prob({ where: 'test/lib/js-source.mjs:1' }), /坐标指向测试代码/);
   // ④ 反向自证：盘上 27 条真登记的坐标一条都不在测试面，而且全都绿
@@ -2835,13 +2835,13 @@ test('活二㉔ B-①.1 `where` 不许指向测试面：默认拒，显式 where
   assert.ok(!entries.some((e) => parseCoordRefs(e.where).some((r) => isTestFace(r.rel))),
     '真登记里出现了测试面坐标（那要连带复核这条守卫是不是形同虚设）');
   // ⑤ 豁免必须带理由；配不上坐标的豁免（死豁免）也红
-  assert.deepEqual(prob2(token, { where: 'portal/test/provisioner.test.js:262', whereTest: '注入面没有对应文件，只有夹具能核对' }), [],
+  assert.deepEqual(prob2(token, { where: 'portal/test/provisioner.test.js:263', whereTest: '注入面没有对应文件，只有夹具能核对' }), [],
     '带理由的显式豁免应当放行（否则默认拒就变成了「测试面一律不可用」）');
-  assert.deepEqual(prob2(token, { where: 'portal/test/provisioner.test.js:262', whereTest: true, whereTestReason: '同上' }), [],
+  assert.deepEqual(prob2(token, { where: 'portal/test/provisioner.test.js:263', whereTest: true, whereTestReason: '同上' }), [],
     '`whereTest: true` + `whereTestReason` 是同一种豁免的另一种写法');
-  assert.match(prob({ where: 'portal/test/provisioner.test.js:262', whereTest: true }), /不合法/,
+  assert.match(prob({ where: 'portal/test/provisioner.test.js:263', whereTest: true }), /不合法/,
     '光 `whereTest: true`（没理由）就放行 ⇒ 豁免本身成了免证');
-  assert.match(prob({ where: 'portal/test/provisioner.test.js:262', whereTest: '   ' }), /不合法/);
+  assert.match(prob({ where: 'portal/test/provisioner.test.js:263', whereTest: '   ' }), /不合法/);
   assert.match(prob({ where: 'runner/agentd.js:48', whereTest: '没坐标配的豁免' }), /死豁免/,
     '声明了豁免但坐标不在测试面 ⇒ 留着就是第二本账');
 });

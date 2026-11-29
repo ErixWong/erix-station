@@ -504,3 +504,68 @@ test('#399 平台凭据 bind 的 source 仍过 USERSPACE_ROOT 白名单（借形
   const reasons = validateCreateBody(body, CFG);
   assert.ok(reasons.some((r) => r.includes('not under USERSPACE_ROOT')), JSON.stringify(reasons));
 });
+
+// #946：平台技能快照的 ro bind—deny-by-default 下必须显式放行，否则 provisioner 发的第 5 条 bind 会被拒。
+test('#946 平台 skills ro bind 合法；五条 bind 全收 = 零拒因', () => {
+  const body = okBody({
+    HostConfig: {
+      ...okBody().HostConfig,
+      Binds: [
+        '/srv/erix/users/alice/home:/home/erix',
+        '/srv/erix/users/alice/projects:/home/erix/projects',
+        '/srv/erix/users/alice/cache:/home/erix/cache',
+        '/srv/erix/users/alice/platform/git:/run/erix/git:ro',
+        '/srv/erix/users/alice/platform/skills:/run/erix/skills:ro',
+      ],
+    },
+  });
+  assert.deepEqual(validateCreateBody(body, CFG), []);
+});
+
+test('#946 平台 skills bind 偏路全拒：rw / 错源 / 借 ro 往 home 外挂', () => {
+  const withBinds = (binds) => okBody({ HostConfig: { ...okBody().HostConfig, Binds: binds } });
+  const cases = [
+    ['/srv/erix/users/alice/platform/skills:/run/erix/skills:rw', /platform skills bind/],
+    ['/srv/erix/users/alice/platform/skills:/run/erix/skills', /platform skills bind/],
+    ['/srv/erix/users/alice/home:/run/erix/skills:ro', /platform skills bind source/],
+    ['/srv/erix/users/alice/platform/skills/active.json:/run/erix/skills:ro', /platform skills bind source/],
+    // #947④（本格是回归锁）：**同一 FDE 内**、以 `/platform/skills` 结尾、但不是那一个路径。
+    // 旧的 `endsWith` 判据会放过它们 ⇒ 把只读快照挂载点指到 FDE 自己写得动的目录（home/projects 下）。
+    ['/srv/erix/users/alice/projects/x/platform/skills:/run/erix/skills:ro', /platform skills bind source/],
+    ['/srv/erix/users/alice/home/e/.erix/platform/skills:/run/erix/skills:ro', /platform skills bind source/],
+    // 别的 FDE 恰好同后缀（本来也被源白名单拦，但全等判据必须同时成立）
+    ['/srv/erix/users/bob/platform/skills:/run/erix/skills:ro', /platform skills bind source/],
+    // git 旧错误串不变（回归）：git 挂成 rw 仍报 git
+    ['/srv/erix/users/alice/platform/git:/run/erix/git:rw', /platform git bind/],
+  ];
+  for (const [bind, re] of cases) {
+    const reasons = validateCreateBody(withBinds([bind]), CFG);
+    assert.ok(reasons.some((r) => re.test(r)), `${bind} 应被拒（期望 ${re}，实际 ${JSON.stringify(reasons)}）`);
+  }
+});
+
+test('#947④ 平台 bind 源 = 全等而非后缀：同后缀但不同路径必拒（skills 与 git 两条）', () => {
+  const withBinds = (binds) => okBody({ HostConfig: { ...okBody().HostConfig, Binds: binds } });
+  const rejected = [
+    // 后缀对、路径不是那一个：两个 dest 各自都被拒
+    ['/srv/erix/users/alice/projects/deep/platform/skills:/run/erix/skills:ro', /platform skills bind source/],
+    ['/srv/erix/users/alice/projects/deep/platform/git:/run/erix/git:ro', /platform git bind source/],
+    // 名字只是**包含**后缀（旧 endsWith 恰好也不认它，留着当形状负例）
+    ['/srv/erix/users/alice/my-platform/skills:/run/erix/skills:ro', /platform skills bind source/],
+  ];
+  for (const [bind, re] of rejected) {
+    const reasons = validateCreateBody(withBinds([bind]), CFG);
+    assert.ok(reasons.some((r) => re.test(r)), `${bind} 应被拒（期望 ${re}，实际 ${JSON.stringify(reasons)}）`);
+  }
+  // 正确的那一条仍要全收（否则上面那个全等是假红）
+  const ok = okBody({
+    HostConfig: {
+      ...okBody().HostConfig,
+      Binds: [
+        '/srv/erix/users/alice/platform/git:/run/erix/git:ro',
+        '/srv/erix/users/alice/platform/skills:/run/erix/skills:ro',
+      ],
+    },
+  });
+  assert.deepEqual(validateCreateBody(ok, CFG), [], '两个平台 bind 的正例仍必须零拒因');
+});

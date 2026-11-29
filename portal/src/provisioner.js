@@ -433,6 +433,10 @@ export function ensureUserSpaceMountDirs({ userSpaceRoot, fdeName, uid, gid, log
   // 属主跟 portal 进程（root），不给 FDE uid——FDE 在容器内本来就写不动（ro），宿主侧也不该可写。
   // 0755：容器内 agentd(1001)/worker(1002) 需要穿越+读（ro bind 不改权限，只拦写）。
   ensureDirSafe(root, path.join(fdeRoot, 'platform', 'git'), { mode: 0o755, uid: null, gid: null, log });
+  // #946：平台技能只读快照目录（portal/market 独占写：snapshots/<hash>/ + active.json；ro bind 进容器
+  // /run/erix/skills）。属主同 git：跟 portal 进程（root），不给 FDE uid——容器内 worker(1002) 只需穿越+读
+  // （ro bind 不改权限，只拦写），宿主侧也不该让 FDE 可写（用户不能再自己放技能，#946 裁决）。
+  ensureDirSafe(root, path.join(fdeRoot, 'platform', 'skills'), { mode: 0o755, uid: null, gid: null, log });
   return fdeRoot;
 }
 

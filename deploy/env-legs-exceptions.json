@@ -47,17 +47,17 @@
     },
     {
       "key": "STATION_SKILLS_DIR",
-      "where": "runner/worker.js:766",
-      "reason": "随镜像发布的内置 skills 目录兜底（`/opt/erix/skills`）。skills 是镜像内容不是部署配置（用户自己的 skills 走 userspace bind），上宿主面会让人以为能改镜像里的那棵树。"
+      "where": "runner/worker.js:767",
+      "reason": "#946 阶段2 语义已改：不再是「镜像内置 skills 目录 /opt/erix/skills」，而是**平台技能只读快照挂载根**（容器 `/run/erix/skills`，ro bind）。它由 jail-mounts 契约定死为固定容器路径，不是部署旋钮；技能由市场按 FDE 授权物化、用户不能再自装，上宿主面会让人以为能改一棵平台独占写的树。"
     },
     {
       "key": "ERIX_STATION_TOKEN",
-      "where": "runner/agentd.js:48；注入点 portal/src/provisioner.js:558；读侧 helper portal/src/provisioner.js:493",
+      "where": "runner/agentd.js:48；注入点 portal/src/provisioner.js:562；读侧 helper portal/src/provisioner.js:497",
       "reason": "**每个 FDE 一份的凭据**，由 provisioner 在 create 时生成并注入（`env: [..., `ERIX_STATION_TOKEN=${token}`, ...]`，`provisioner.js:512`），proxy 已放行。compose 腿不适用：没有「一份共享默认值」可写，写进 compose 反而会把所有 FDE 变成同一个 token。坐标口径（返工核对）：`provisioner.js:447` 的 `readContainerEnv(inspectData, key = 'ERIX_STATION_TOKEN')` 是**读侧**（从 docker inspect 的 Config.Env 里读回来对账 hash），**不是注入点** —— 两者都含这个 key，只有前者能当腿的证据。"
     },
     {
       "key": "ERIX_FDE_NAME",
-      "where": "runner/agentd.js:50；注入点 portal/src/provisioner.js:558（proxy 还额外校验它必须等于路径里的 fdeName）",
+      "where": "runner/agentd.js:50；注入点 portal/src/provisioner.js:562（proxy 还额外校验它必须等于路径里的 fdeName）",
       "reason": "**每个 FDE 一份的身份**，与 `fdeName` 绑死（`fde-proxy/server.js` 的 Env 校验会拒绝不等值的注入）。compose 腿不适用，理由同 token：它是实例属性，不是部署属性。"
     },
     {
@@ -103,9 +103,9 @@
       "reason": "**读形认得、名字解析不出**的动态下标：`key` 来自 `STDIO_ENV_ALLOWLIST` 这个常量数组（定义在 `runner/lib/mcp-client.js:36`，转发循环在 `runner/lib/mcp-client.js:94`），而扫描器只看字面量读形（`baseEnv.ERIX_X`）。这条不是漏投，是**故意的白名单转发**：第三方 MCP server 只许拿到 PATH/HOME/LANG 这类无身份信息的环境变量（连 ERIX_STATION_TOKEN 都不在表里，`mcp-client.test.js` 有反向判据钉住）。逐条展开成字面量会让「加一个 key 忘记同步」变成两处改，反而更容易漂 —— 所以登记在这里，让扫描器知道这处已经被显式审视过。"
     },
     {
-      "at": "runner/worker.js:947",
+      "at": "runner/worker.js:959",
       "read": "process.env[name]",
-      "reason": "**读形认得、名字解析不出**的动态下标：`name` 来自紧邻的字面量对数组（那三行字面量对在 `runner/worker.js:940-942`；`name` 由紧邻上一行的 for-of 解构绑定）（`ERIX_DELEGATE_MAX` / `ERIX_DELEGATE_CHILD_ROUNDS` / `ERIX_DELEGATE_CHILD_TIMEOUT_MS`，那三行本身是字面量读形、已被枚举覆盖，这里只是越界告警时回读原值）。扫描器**故意**不解析 for-of 解构配对数组（再写一条形状规则去迎合现存代码 = 判据围着样本转），所以这一处必须留登记 ⇒ 「扫不干净」是花钱的，不是静默的。坐标漂移时判据红，重跑一次更新即可。"
+      "reason": "**读形认得、名字解析不出**的动态下标：`name` 来自紧邻的字面量对数组（那三行字面量对在 `runner/worker.js:952-954`；`name` 由紧邻上一行的 for-of 解构绑定）（`ERIX_DELEGATE_MAX` / `ERIX_DELEGATE_CHILD_ROUNDS` / `ERIX_DELEGATE_CHILD_TIMEOUT_MS`，那三行本身是字面量读形、已被枚举覆盖，这里只是越界告警时回读原值）。扫描器**故意**不解析 for-of 解构配对数组（再写一条形状规则去迎合现存代码 = 判据围着样本转），所以这一处必须留登记 ⇒ 「扫不干净」是花钱的，不是静默的。坐标漂移时判据红，重跑一次更新即可。"
     }
   ]
 }

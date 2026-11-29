@@ -54,6 +54,8 @@ import { collectAgentsMd, renderAgentsMdSection } from './lib/agents-md.js';
 // issue #595：能力市场的 L3 注入面——`~/.erix/capabilities.json` → 提示词末尾的「平台技能」段
 // + L2 的 `excludeSkillIds`（纯函数 + 可注入 fs，判据在 runner/test/capability-index.test.js）。
 import { buildCapabilityIndex } from './lib/capability-index.js';
+// #946 阶段2：平台技能快照只读挂载的读侧（从 active.json 解析出该传给 loader 的 skillsDir）。
+import { platformSkillsDir } from './lib/skill-snapshot.js';
 // issue #608：MCP 通道（网关工具 + direct 展开 + 进程组上报）。三个模块都是**可选能力**：
 // 装配失败只降级成「本次 run 无 MCP」，绝不允许把 run 打死（与 notes/skills 同口径）。
 import { createMcpPool } from './lib/mcp-client.js';
@@ -753,19 +755,29 @@ async function startRun(msg) {
     executors: reviewOnly ? filterReviewExecutors(fileTools.executors) : { ...fileTools.executors, ...shellTools.executors },
     schemas: reviewOnly ? filterReviewSchemas(fileTools.schemas) : [...fileTools.schemas, ...shellTools.schemas],
   });
-  // #363：平台技能 bundled 通道 = FDE 镜像内 /opt/erix/skills（COPY 进镜像，不可变随 digest pin）。
-  // 不用 bind mount：fde-proxy 契约只放 rw + userSpace 内源，ro 平台目录要改安全面；而 loader
-  // 原生优先级 project > ~/.erix/skills > bundled 已把**迭代通道**白送给用户空间：把同名技能丢进
-  // ~/.erix/skills（宿主 users/<fde>/home/.erix/skills，rw bind 现成）即秒级覆盖镜像版。
-  // 目录缺席 = 通道空，静默降级（notes 同款 warn 不阻断）。工具名冲突 builtin 优先（#65 语义）。
+  // #946 阶段2：平台技能 = 「平台持有、按 FDE 授权物化的只读快照」（不再从镜像 COPY，也不再开用户通道）。
+  // loader 语义（`erix-agent` src/skills/loader.js）：`skillsDir` 一旦被传就**只认那一个目录**
+  // （忽略 ~/.erix/skills + 项目 .erix/skills + bundled）。所以这里传 skillsDir 而**不传 bundledDir**：
+  // 用户/项目两条可写通道由此关闭（用户裁决：只允许平台审核发布的技能）。
+  // skillsDir = 挂载根（STATION_SKILLS_DIR，默认容器 /run/erix/skills，ro bind）下 active.json 指向的
+  // 快照目录；没有 active 快照时 platformSkillsDir 返回一个不存在的占位路径 ⇒ loader 扫到零技能、
+  // 通道仍是关的（绝不能传 undefined，否则 loader 回到默认三目录、用户通道又开）。
+  // 目录缺席 / 快照坏 = 静默降级（notes 同款 warn 不阻断）。工具名冲突 builtin 优先（#65 语义）。
   let skillTools = { tools: [], executeTool: null, errors: [] };
+  const platformSkillsRoot = process.env.STATION_SKILLS_DIR || '/run/erix/skills';
+  const skillsDir = platformSkillsDir({ root: platformSkillsRoot });
+  // 把生效快照目录发一条 debug LOG：真机 C1/C2/C3 从 run 日志断言「到底从哪个目录装技能」。
+  sendIpc(process, {
+    type: MSG.LOG, run_id: runId, level: 'debug',
+    msg: `skills source: skillsDir=${skillsDir}`,
+  });
   try {
     skillTools = await buildSkillTools({
       home: process.env.HOME || '/home/erix',
       cwd,
-      bundledDir: process.env.STATION_SKILLS_DIR || '/opt/erix/skills',
+      skillsDir,
       builtinNames: [...fileTools.schemas, ...shellTools.schemas, ...noteTools.schemas].map((s) => s.name),
-      // #595 §6 L2：市面停用的技能**目录仍在磁盘**（§4：启停只改库一行，磁盘不动），
+      // #595 §6 L2 / #946：市场停用的技能**目录仍在快照里**（启停只改库一行，磁盘不动），
       // 不显式排除就会被 loader 照装——用户页面里关了，模型却还调得到。
       excludeSkillIds: capabilityExclude,
     });

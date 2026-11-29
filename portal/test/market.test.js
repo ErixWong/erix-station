@@ -19,6 +19,7 @@ import {
   publishItem, updateItem, setItemState, listAdminItems, getAdminItem,
   listUserItems, getUserItem, installCapability, uninstallCapability, setCapabilityEnabled,
   listCapabilitiesForFde, toCapabilityIndexEntry, skillDirFor, writeSkillDir, removeSkillDir,
+  materializeSkillsSnapshotForFde,
   STATE_VERBS, stateForVerb,
 } from '../src/market.js';
 
@@ -106,6 +107,9 @@ class MarketFake {
     const s = sql.replace(/\s+/g, ' ').trim();
     const id = () => `uuid-${++this.seq}`;
     if (/^(BEGIN|COMMIT|ROLLBACK)$/.test(s)) return { rows: [] };
+    // #947⑤：per-FDE advisory lock。本文件除「⑤并发」那一格（自带会演锁的 pool）外都是串行跑，
+    // 这里只需应答不真锁；不给应答就会 `unhandled SQL` 当场红（而不是静默绕过）。
+    if (s.includes('pg_advisory_xact_lock')) return { rows: [{ pg_advisory_xact_lock: null }] };
 
     if (s.includes('INSERT INTO capability_items')) {
       const it = {
@@ -212,6 +216,25 @@ class MarketFake {
       if (params.length > 9) { it.manifest = JSON.parse(params[9]); it.security_score = params[10]; }
       return { rows: [it] };
     }
+    // #946 阶段3：技能快照物化的读面（`SELECT i.slug, f.path, f.content ... JOIN capability_files`）。
+    // 必须排在下面 `FROM fde_capability_installs inst JOIN capability_items` 那条宽指纹**之前**（否则被它吃掉）。
+    if (s.includes('SELECT i.slug, f.path, f.content')) {
+      // #947③ 可注入的「重建失败」：让读面炸 ⇒ 验证 install/uninstall 的 fail-closed 分支。
+      if (this.failSnapshotRead) throw new Error('fake: 快照读面故意失败');
+      if (this.failSnapshotReadOnce) { this.failSnapshotReadOnce = false; throw new Error('fake: 快照读面一次性失败'); }
+      const out = [];
+      for (const inst of this.installs.values()) {
+        if (inst.fde_id !== params[0]) continue;
+        // 与真 SQL 同步（#947②：`AND inst.enabled = true`）：停用的条目**不入快照**。
+        // fake 不按这个过滤就会假绿（停用技能照样被当成在快照里）。
+        if (!inst.enabled) continue;
+        const item = this.items.find((i) => i.id === inst.item_id);
+        if (!item || item.state !== 'published' || (item.kind ?? 'skill') !== 'skill') continue;
+        for (const f of this.filesOf(item.id, inst.version)) out.push({ slug: item.slug, path: f.path, content: f.content });
+      }
+      out.sort((a, b) => (a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : (a.path < b.path ? -1 : 1)));
+      return { rows: out };
+    }
     // ⚠ 顺序敏感：capabilities 的读面 SQL 里也含 `FROM fde_capability_installs inst JOIN capability_items`，
     // 宽泛指纹排前面就会把窄的那条吃掉（fake 静默返回错行 ⇒ 测试假绿）。
     if (s.includes('SELECT i.slug, i.name')) {
@@ -283,7 +306,17 @@ async function harness({ publish = true, slug = 'demo-skill', state = 'published
     const item = pool.items.find((i) => i.slug === slug);
     if (state !== 'draft') await setItemState({ pool, itemId: item.id, state });
   }
-  return { pool, config, fde, userSpaceRoot, slug, after, dir: (s = slug) => path.join(userSpaceRoot, 'alice', 'home', '.erix', 'skills', s) };
+  // #946 阶段3：技能不再落 `~/.erix/skills`，而是落进平台快照 `<userSpaceRoot>/alice/platform/skills/snapshots/<active>/<slug>`。
+  // dir() 透过 active.json 解析当前生效快照下的 slug 目录。
+  const snapshotRoot = path.join(userSpaceRoot, 'alice', 'platform', 'skills');
+  const activeDir = () => {
+    try {
+      const p = path.join(snapshotRoot, 'active.json');
+      return path.join(snapshotRoot, 'snapshots', JSON.parse(fs.readFileSync(p, 'utf8')).active);
+    } catch { return null; }
+  };
+  return { pool, config, fde, userSpaceRoot, slug, after, snapshotRoot, activeDir,
+    dir: (s = slug) => { const a = activeDir(); return a ? path.join(a, s) : path.join(snapshotRoot, '__none__', s); } };
 }
 
 const errOf = (p) => p.then(() => null, (e) => e);
@@ -453,50 +486,44 @@ test('MK-8 扫描打分 = max(0, 100 - 10×命中)，advisory 而不是闸门', 
 // §4 安装 / 卸载 / 启停
 // ---------------------------------------------------------------------------
 
-test('MK-9 安装落盘到 §4 的位置与模式，且同版本重复安装一个字节都不写', async () => {
+test('MK-9 安装物化进平台快照（内容寻址）；同版本重复安装幂等、不重写快照', async () => {
   const h = await harness();
   try {
     const r1 = await installCapability({ pool: h.pool, config: h.config, fde: h.fde, slug: h.slug });
     assert.equal(r1.changed, true);
-    const dir = h.dir();
-    assert.ok(dir.endsWith(path.join('alice', 'home', '.erix', 'skills', 'demo-skill')), `位置：${dir}`);
-    assert.equal(fs.statSync(dir).mode & 0o777, 0o755, '目录 0755');
-    assert.equal(fs.statSync(path.join(dir, ENTRYPOINT)).mode & 0o777, 0o644, '文件 0644（writeFileSync 的 mode 受 umask 影响，必须显式 chmod）');
+    assert.ok(r1.snapshot && r1.snapshot.hash, '返回带快照哈希');
+    const dir = h.dir(); // active 快照下的 demo-skill 目录
+    assert.ok(dir.includes(path.join('alice', 'platform', 'skills', 'snapshots')), `位置必须是平台快照：${dir}`);
+    assert.ok(!dir.includes('.erix'), `不得再写 ~/.erix/skills：${dir}`);
+    assert.equal(h.activeDir(), path.join(h.snapshotRoot, 'snapshots', r1.snapshot.hash), 'active.json 指向本次快照');
+    assert.equal(fs.statSync(dir).mode & 0o777, 0o755, 'slug 目录 0755');
+    assert.equal(fs.statSync(path.join(dir, ENTRYPOINT)).mode & 0o777, 0o644, '文件 0644');
     assert.deepEqual(fs.readdirSync(dir).sort(), [README_FILE, ENTRYPOINT]);
+    // 根上只有 active.json 与 snapshots/（不许留 tmp）
+    assert.deepEqual(fs.readdirSync(h.snapshotRoot).sort(), ['active.json', 'snapshots']);
 
-    const before = fs.statSync(path.join(dir, ENTRYPOINT)).mtimeMs;
-    fs.writeFileSync(path.join(dir, ENTRYPOINT), '// 用户手改过\n');
     const r2 = await installCapability({ pool: h.pool, config: h.config, fde: h.fde, slug: h.slug });
     assert.equal(r2.changed, false, '同版本且 enabled 没变 ⇒ changed:false');
     assert.equal(r2.idempotent, true);
-    assert.equal(fs.readFileSync(path.join(dir, ENTRYPOINT), 'utf8'), '// 用户手改过\n',
-      '幂等必须**无副作用**：否则页面多点一下就把用户手改的内容冲掉了');
     assert.equal(h.pool.installs.size, 1, 'DB 也只该有一行');
     assert.equal(h.pool.outbox.length, 1, '幂等这一趟不该再排一次物化');
 
-    // 漂移出路：force ⇒ 重写（页面「重新安装」按钮走的就是这条）
+    // force ⇒ changed:true，但内容不变（快照按内容寻址，同哈希目录已存在 ⇒ 不重写）
     const r3 = await installCapability({ pool: h.pool, config: h.config, fde: h.fde, slug: h.slug, force: true });
     assert.equal(r3.changed, true);
-    assert.match(fs.readFileSync(path.join(dir, ENTRYPOINT), 'utf8'), /getSkillDefinition/, 'force 必须把包内容盖回去');
+    assert.match(fs.readFileSync(path.join(h.dir(), ENTRYPOINT), 'utf8'), /getSkillDefinition/);
     assert.equal(h.pool.installs.size, 1, 'force 不新增行');
   } finally { h.after(); }
 });
 
-test('MK-10 换版本 = 先写 tmp 再原子替换；卸载只删 slug 目录', async () => {
+test('MK-10 换版本 ⇒ 重建新快照并原子切 active（旧快照保留可回滚）；卸载后新 active 不含该 slug', async () => {
   const h = await harness();
   try {
-    // 同级技能 + .erix 里别的东西：卸载后必须都还在（§4「只删 slug 目录」）
-    const skillsRoot = path.dirname(h.dir());
-    fs.mkdirSync(path.join(skillsRoot, 'other-skill'), { recursive: true });
-    fs.writeFileSync(path.join(skillsRoot, 'other-skill', 'skill.mjs'), '// keep me\n');
-    fs.writeFileSync(path.join(skillsRoot, '..', 'ports.json'), '{"schema":2}\n');
-    fs.writeFileSync(path.join(skillsRoot, 'loose.txt'), 'not a skill\n');
-
     await installCapability({ pool: h.pool, config: h.config, fde: h.fde, slug: h.slug });
-    await installCapability({ pool: h.pool, config: h.config, fde: h.fde, slug: 'other-skill' })
-      .catch(() => null);   // other-skill 没入库：只为占住目录，装不上不影响本判据
+    assert.deepEqual(fs.readdirSync(h.dir()).sort(), [README_FILE, ENTRYPOINT]);
+    const v1Active = h.activeDir();
 
-    // 出新版 → 再装：旧文件必须没掉（清空该目录后重写）
+    // 出新版（去掉 SKILL.md）→ 再装：新 active 快照里不得残留旧文件
     const itemId = h.pool.items.find((i) => i.slug === h.slug).id;
     await updateItem({ pool: h.pool, itemId, fields: {
       version: '2.0.0', bundle: { files: [{ path: ENTRYPOINT, content_base64: b64(skillSrc(h.slug)) }] },
@@ -504,20 +531,18 @@ test('MK-10 换版本 = 先写 tmp 再原子替换；卸载只删 slug 目录', 
     const r = await installCapability({ pool: h.pool, config: h.config, fde: h.fde, slug: h.slug });
     assert.equal(r.version, '2.0.0');
     assert.deepEqual(fs.readdirSync(h.dir()), [ENTRYPOINT],
-      '新版包里没有 SKILL.md ⇒ 旧文件不得残留（半新半旧的目录是最难查的状态）');
-    assert.deepEqual([...fs.readdirSync(skillsRoot)].filter((n) => n.includes('.tmp-')), [],
-      '不许留下 tmp 目录（成功路径必须清干净）');
+      '新版包里没有 SKILL.md ⇒ 新 active 快照不得残留（半新半旧是最难查的状态）');
+    assert.notEqual(h.activeDir(), v1Active, '换版本 ⇒ active.json 切到新哈希快照');
+    assert.ok(fs.existsSync(v1Active), '旧快照目录保留（回滚能力）');
+    assert.deepEqual([...fs.readdirSync(path.join(h.snapshotRoot, 'snapshots'))].filter((n) => n.includes('.tmp-')), [],
+      '不许留下 tmp 目录');
 
     const u = await uninstallCapability({ pool: h.pool, config: h.config, fde: h.fde, slug: h.slug });
-    assert.equal(u.dir_removed, true);
-    assert.equal(fs.existsSync(h.dir()), false);
+    assert.equal(u.changed, true);
+    assert.equal(fs.existsSync(h.dir()), false, '卸载后新 active 快照不含该 slug');
     assert.equal(h.pool.installs.size, 0, '安装账也要删');
-    assert.ok(fs.existsSync(path.join(skillsRoot, 'other-skill', 'skill.mjs')), '同级技能必须完好');
-    assert.ok(fs.existsSync(path.join(skillsRoot, 'loose.txt')), 'skills 根下的散文件不得被连坐');
-    assert.ok(fs.existsSync(path.join(skillsRoot, '..', 'ports.json')), '.erix 里别的东西不得被动');
-    // 卸载幂等：目录与账都没了，再卸一次仍是 200
+    // 卸载幂等：账没了再卸一次仍 200
     const u2 = await uninstallCapability({ pool: h.pool, config: h.config, fde: h.fde, slug: h.slug });
-    assert.equal(u2.dir_removed, false);
     assert.equal(u2.changed, false);
   } finally { h.after(); }
 });
@@ -571,7 +596,11 @@ test('MK-12 预算闸：启用数上限 12，第 13 个 409；停用的安装不
     // 装成停用 ⇒ 放行且不占预算（§4：预算只管 enabled）
     const r = await installCapability({ pool: h.pool, config: h.config, fde: h.fde, slug: slug13, enabled: false });
     assert.equal(r.enabled, false);
-    assert.ok(fs.existsSync(path.join(h.dir(slug13), ENTRYPOINT)), '停用安装仍然落盘（重新启用不必重下）');
+    // #947② 口径变了：停用项**不入快照**（旧断言是「仍然落盘」，当时靠 excludeSkillIds 拦装配）。
+    // 内容仍在库里，重新启用不需要重下；可见性等下一次重建（见 #947② 那条说明）。
+    assert.ok(!fs.readdirSync(h.activeDir()).includes(slug13), '停用安装不得入快照（快照 = 已启用集合）');
+    assert.equal(h.pool.installs.get(`fde-1|${h.pool.items.find((i) => i.slug === slug13).id}`).enabled, false,
+      '但账本上仍在（重新启用不必重下）');
     // 停用一条 ⇒ 腾出一个位子
     await setCapabilityEnabled({ pool: h.pool, fde: h.fde, slug: 's00', enabled: false });
     const flip = await installCapability({ pool: h.pool, config: h.config, fde: h.fde, slug: slug13, enabled: true });
@@ -581,6 +610,189 @@ test('MK-12 预算闸：启用数上限 12，第 13 个 409；停用的安装不
     // 已启用条目上的重复操作不该被预算挡（它不会让计数 +1）
     const again = await installCapability({ pool: h.pool, config: h.config, fde: h.fde, slug: slug13, enabled: true });
     assert.equal(again.changed, false, '重复安装仍是幂等，不该变成预算错误');
+  } finally { h.after(); }
+});
+
+test('#947② 快照 = 已启用集合：停用技能不入快照（消除 excludeSkillIds 空表那条 fail-open）', async () => {
+  const h = await harness({ publish: false });
+  try {
+    const pub = async (slug) => {
+      await publishItem({ pool: h.pool, fields: { ...META(slug), bundle: minimalBundle(slug) } });
+      await setItemState({ pool: h.pool, itemId: h.pool.items.at(-1).id, state: 'published' });
+    };
+    await pub('on-skill');
+    await pub('off-skill');
+    await pub('third-skill');
+    await installCapability({ pool: h.pool, config: h.config, fde: h.fde, slug: 'on-skill' });
+    await installCapability({ pool: h.pool, config: h.config, fde: h.fde, slug: 'off-skill', enabled: false });
+    // 停用项根本不在快照目录里（不是「在但被排除」）：runner 侧清单坏了也调不到它
+    assert.deepEqual(fs.readdirSync(h.activeDir()), ['on-skill'], '停用项不得出现在 active 快照里');
+    assert.equal(h.pool.installs.size, 2, '但两条账都在（停用不等于卸载，内容仍在库里）');
+
+    // 再装一个 ⇒ 整集重建；停用项仍然不得被「追」进新快照
+    await installCapability({ pool: h.pool, config: h.config, fde: h.fde, slug: 'third-skill' });
+    assert.deepEqual(fs.readdirSync(h.activeDir()).sort(), ['on-skill', 'third-skill'],
+      '重建后快照只含已启用集合');
+  } finally { h.after(); }
+});
+
+test('#947 复审② 收尾不得打掉并发的成功物化：锁内重试成功 ⇒ 保留 active、不作废', async () => {
+  // 竞态原状（复审②指出）：A 物化失败 → 释放锁 → B 物化成功并切好指针 → A 的收尾**无条件**
+  // 删 active.json ⇒ 把 B 的成果打掉，而 B 的调用方已经回了成功。收尾因此改成「拿到同一把锁后
+  // 先重试物化，成功就收工；仍失败才作废」。本格钉的就是「重试成功 ⇒ 指针必须还在」。
+  const h = await harness({ publish: false });
+  const warns = [];
+  const log = { info: () => {}, warn: (m) => warns.push(String(m)), debug: () => {} };
+  try {
+    await publishItem({ pool: h.pool, fields: { ...META('keep-me'), bundle: minimalBundle('keep-me') } });
+    await setItemState({ pool: h.pool, itemId: h.pool.items.at(-1).id, state: 'published' });
+    await installCapability({ pool: h.pool, config: h.config, fde: h.fde, slug: 'keep-me', log });
+    const activePointer = path.join(h.snapshotRoot, 'active.json');
+    assert.ok(fs.existsSync(activePointer), '前置：装好了，指针在');
+
+    // 只失败一次：第一次物化炸（触发收尾），收尾里的重试则成功（模拟「瞬时失败/并发」）。
+    h.pool.failSnapshotReadOnce = true;
+    warns.length = 0;
+    await publishItem({ pool: h.pool, fields: { ...META('second-skill'), bundle: minimalBundle('second-skill') } });
+    await setItemState({ pool: h.pool, itemId: h.pool.items.at(-1).id, state: 'published' });
+    const inst = await installCapability({ pool: h.pool, config: h.config, fde: h.fde, slug: 'second-skill', log });
+
+    assert.equal(fs.existsSync(activePointer), true,
+      '收尾重试成功后指针必须还在（否则并发里后成功的那次会被早失败的那次删掉）');
+    assert.equal(inst.snapshot?.error, 'materialize_failed', '首次物化确实失败过（前提成立）');
+    assert.ok(warns.some((m) => m.includes('收尾重试物化成功')), '必须留下「重试成功」的日志');
+    assert.ok(!warns.some((m) => m.includes('已作废')), '重试成功就不许走作废');
+  } finally {
+    h.after();
+  }
+});
+
+test('#947③ 重建失败 ⇒ fail-closed：active.json 被删（uninstall 与 install 两条路径都是）', async () => {
+  const h = await harness({ publish: false });
+  const warns = [];
+  const log = { info: () => {}, warn: (m) => warns.push(String(m)), debug: () => {} };
+  try {
+    await publishItem({ pool: h.pool, fields: { ...META('keep-me'), bundle: minimalBundle('keep-me') } });
+    await setItemState({ pool: h.pool, itemId: h.pool.items.at(-1).id, state: 'published' });
+    await installCapability({ pool: h.pool, config: h.config, fde: h.fde, slug: 'keep-me', log });
+    const activePointer = path.join(h.snapshotRoot, 'active.json');
+    const v1 = h.activeDir();
+    assert.ok(fs.existsSync(activePointer), '前置：装好了，指针在');
+
+    // —— 卸载路径：重建失败 → 旧 active 快照里还带着刚卸的技能 → 必须删指针
+    h.pool.failSnapshotRead = true;
+    const snapsBefore = fs.readdirSync(path.join(h.snapshotRoot, 'snapshots'));
+    warns.length = 0;
+    const u = await uninstallCapability({ pool: h.pool, config: h.config, fde: h.fde, slug: 'keep-me', log });
+    assert.equal(u.changed, true, 'API 仍是 200（DB 是唯一真相，不把物化失败打成报错）');
+    assert.equal(u.snapshot, undefined, '没重建成功就不报快照信息');
+    assert.equal(fs.existsSync(activePointer), false, 'fail-closed：active.json 必须被删 ⇒ 该 FDE 零技能');
+    assert.equal(h.activeDir(), null, '读不到指针 ⇒ worker 只能拿占位路径（零技能）');
+    assert.deepEqual(fs.readdirSync(path.join(h.snapshotRoot, 'snapshots')), snapsBefore,
+      '只删指针：快照本体不动，也不留半截 tmp');
+    assert.ok(fs.existsSync(v1), '旧快照目录保留（回滚能力）');
+    assert.ok(warns.some((m) => m.includes('重建失败')), '原错日志保留');
+    assert.ok(warns.some((m) => m.includes('已作废') && m.includes('active.json')), '作废动作有日志');
+
+    // —— 安装路径：同样 fail-closed（不能只补卸载那半边）
+    h.pool.failSnapshotRead = false;
+    await publishItem({ pool: h.pool, fields: { ...META('later-skill'), bundle: minimalBundle('later-skill') } });
+    await setItemState({ pool: h.pool, itemId: h.pool.items.at(-1).id, state: 'published' });
+    await installCapability({ pool: h.pool, config: h.config, fde: h.fde, slug: 'later-skill', log });
+    assert.ok(fs.existsSync(activePointer), '前置：重新装好了，指针回来');
+    h.pool.failSnapshotRead = true;
+    await publishItem({ pool: h.pool, fields: { ...META('broken-skill'), bundle: minimalBundle('broken-skill') } });
+    await setItemState({ pool: h.pool, itemId: h.pool.items.at(-1).id, state: 'published' });
+    warns.length = 0;
+    const r = await installCapability({ pool: h.pool, config: h.config, fde: h.fde, slug: 'broken-skill', log });
+    assert.deepEqual(r.snapshot, { error: 'materialize_failed' }, '安装面仍返回落账结果 + 标记重建失败');
+    assert.equal(fs.existsSync(activePointer), false, '安装重建失败也删指针（不留旧集合越权可调）');
+    assert.ok(warns.some((m) => m.includes('物化失败')), '安装面的原错日志保留');
+    assert.ok(warns.some((m) => m.includes('已作废')), '安装面也走了 fail-closed');
+
+    // 自愈：下一次成功的变更重新写指针（零技能只是暂时的）
+    h.pool.failSnapshotRead = false;
+    await installCapability({ pool: h.pool, config: h.config, fde: h.fde, slug: 'later-skill', force: true, log });
+    assert.ok(fs.existsSync(activePointer), '下一次变更追平：指针重新就位');
+  } finally { h.after(); }
+});
+
+test('#947⑤ 并发物化被 per-FDE advisory lock 串行化：active 指向**后提交**的那一次', async () => {
+  const h = await harness({ publish: false });
+  const events = [];
+  const log = { info: () => {}, warn: () => {}, debug: () => {} };
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  try {
+    // 把 advisory lock 演成进程内互斥（FIFO）：锁生效 ⇒ 两次事务全序；不锁 ⇒ 交错。
+    const lockKey = `skills-snapshot:${h.fde.id}`;
+    const tail = new Map();
+    const acquire = async (key) => {
+      const prev = tail.get(key) ?? Promise.resolve();
+      let gate;
+      tail.set(key, new Promise((r) => { gate = r; }));
+      await prev;
+      return () => gate();
+    };
+    const rowsOf = (slug) => [{ slug, path: ENTRYPOINT, content: Buffer.from(`# ${slug}`) }];
+    let nth = 0;
+    const pool = {
+      // 本用例故意不许走 pool.query（那等于在事务外读库，锁形同虚设）。
+      async query() { throw new Error('#947⑤：物化必须走事务里的 client.query'); },
+      async connect() {
+        const tag = `c${nth++}`;            // c0 = 先起跑（读库慢）、c1 = 后起跑（读库快）
+        const slow = tag === 'c0';
+        const rows = rowsOf(slow ? 'old-skill' : 'new-skill');
+        let release = null;
+        return {
+          async query(sql, params = []) {
+            const s = String(sql).replace(/\s+/g, ' ').trim();
+            if (/^BEGIN/.test(s)) { events.push(`${tag}:begin`); return { rows: [] }; }
+            if (s.includes('pg_advisory_xact_lock')) {
+              events.push(`${tag}:lock-wait`);
+              release = await acquire(lockKey);
+              events.push(`${tag}:lock`);
+              assert.equal(params[0], lockKey, '锁 key 必须是带前缀的 per-FDE 键');
+              return { rows: [{ pg_advisory_xact_lock: null }] };
+            }
+            if (s.includes('SELECT i.slug, f.path, f.content')) {
+              events.push(`${tag}:query`);
+              await sleep(slow ? 30 : 0);   // 不锁时：慢的先查但后写 ⇒ 把新指针盖回旧集合
+              events.push(`${tag}:rows:${rows[0].slug}`);
+              return { rows };
+            }
+            if (/^COMMIT/.test(s)) { events.push(`${tag}:commit`); release?.(); release = null; return { rows: [] }; }
+            if (/^ROLLBACK/.test(s)) { events.push(`${tag}:rollback`); release?.(); release = null; return { rows: [] }; }
+            throw new Error(`unhandled SQL: ${s.slice(0, 90)}`);
+          },
+          release() {},
+        };
+      },
+    };
+    const pA = materializeSkillsSnapshotForFde({ pool, config: h.config, fdeId: h.fde.id, fdeName: h.fde.name, log });
+    await sleep(5);                          // 让 A 真正先拿到锁（否则两个都从同一时刻起跑）
+    const pB = materializeSkillsSnapshotForFde({ pool, config: h.config, fdeId: h.fde.id, fdeName: h.fde.name, log });
+    const [ra, rb] = await Promise.all([pA, pB]);
+
+    assert.notEqual(ra.hash, rb.hash, '两次物化的是不同集合 ⇒ 不同哈希');
+    // 核心断言：active 必须是**后提交**的那次（c1 = new-skill）。没锁 ⇒ A 最后切 ⇒ 指向 old-skill ⇒ 红。
+    assert.equal(rb.active, rb.hash);
+    assert.equal(h.activeDir(), path.join(h.snapshotRoot, 'snapshots', rb.hash),
+      `active 必须指向后提交的那一次（旧结果不得盖回新指针）；事件序列：${events.join(' ')}`);
+    assert.deepEqual(fs.readdirSync(path.join(h.snapshotRoot, 'snapshots', rb.hash)), ['new-skill']);
+    assert.ok(fs.existsSync(path.join(h.snapshotRoot, 'snapshots', ra.hash)), '先提交的那份快照保留（可回滚）');
+
+    // 顺序断言：持锁区间（lock → commit）里不得出现另一家的实质动作。
+    assert.equal(events.filter((e) => e.endsWith(':lock')).length, 2, '两次物化都必须取锁');
+    for (const [mine, other] of [['c0', 'c1'], ['c1', 'c0']]) {
+      const l = events.indexOf(`${mine}:lock`);
+      const c = events.indexOf(`${mine}:commit`);
+      assert.ok(l >= 0 && c > l, `${mine} 必须拿到锁并提交：${events.join(' ')}`);
+      const intruders = events.slice(l + 1, c)
+        .filter((e) => e.startsWith(`${other}:`) && !e.endsWith(':begin') && !e.endsWith(':lock-wait'));
+      assert.deepEqual(intruders, [], `${mine} 持锁期间不得有 ${other} 的动作（交错 ⇒ 锁没生效）：${events.join(' ')}`);
+    }
+    // 后者确实等过锁（而不是恰好没交错）
+    assert.ok(events.indexOf('c1:lock-wait') < events.indexOf('c1:lock'), 'c1 必须真的等过 c0 释放');
   } finally { h.after(); }
 });
 
