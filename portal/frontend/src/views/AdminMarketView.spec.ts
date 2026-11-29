@@ -858,6 +858,11 @@ describe('⑪ 平台凭据面板（#946 3b）', () => {
     const put = calls.find((c) => c.method === 'PUT');
     expect(put).toBeDefined();
     expect((put as Recorded).url).toBe(adminMcpCredsPath(platformSlug, 'API_TOKEN'));
+    // 判据不能只靠「同一个 helper 两边共用」——那样把常量改错测试照样绿（假绿）。
+    // 这里钉一次**字面量**：路径必须以 `/api/admin/mcp/credentials/` 开头、以 `/API_TOKEN` 结尾。
+    const putUrl = String((put as Recorded).url);
+    expect(putUrl.startsWith('/api/admin/mcp/credentials/')).toBe(true);
+    expect(putUrl.endsWith('/API_TOKEN')).toBe(true);
     expect((put as Recorded).body).toEqual({ value: 'SENTINEL-PLAIN-9' });
     // 页面上永不出现值（canary）：输入值、回包都不该上屏
     expect(wrapper.text()).not.toContain('SENTINEL-PLAIN-9');
@@ -872,5 +877,8 @@ describe('⑪ 平台凭据面板（#946 3b）', () => {
     const del = calls.find((c) => c.method === 'DELETE');
     expect(del).toBeDefined();
     expect((del as Recorded).url).toBe(adminMcpCredsPath(platformSlug, 'OTHER'));
+    const delUrl = String((del as Recorded).url);
+    expect(delUrl.startsWith('/api/admin/mcp/credentials/')).toBe(true);
+    expect(delUrl.endsWith('/OTHER')).toBe(true);
   });
 });
