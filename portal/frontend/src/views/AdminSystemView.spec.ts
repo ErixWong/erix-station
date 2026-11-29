@@ -692,3 +692,53 @@ describe('#814 中文文案表本身（防错字回归）', () => {
     expect(zh.includes('宕主'), '「宕主」是「宿主」的错字').toBe(false);
   });
 });
+
+// ──────────────────────────────────────────────────────────────────
+// #946 阶段 3d：能力调用（hub 代打）计数卡。格A payload 带非空 capabilities ⇒ 数字与分布渲染
+// 正确（字面量断言，不比 fixture 引用）；格B `capabilities` 缺失（旧后端）⇒ 全 0 / 「暂无」、不崩。
+describe('#946 3d：能力调用（hub）计数卡', () => {
+  it('格A：非空 capabilities ⇒ 成功/失败数字与两张分布正确渲染', async () => {
+    const { wrapper } = await openSystem(withMetrics({
+      capabilities: {
+        hub: {
+          calls: { ok: 12, error: 3 },
+          byErrorClass: { mcp_not_mcp_kind: 1, mcp_hub_closed: 2 },
+          denied: { not_authorized: 5 },
+        },
+      },
+    }));
+    expect(wrapper.find('[data-test="card-capabilities"]').exists()).toBe(true);
+    expect(wrapper.get('[data-test="cap-ok"]').text()).toBe('12');
+    expect(wrapper.get('[data-test="cap-error"]').text()).toBe('3');
+    expect(wrapper.find('[data-test="cap-error-class-empty"]').exists(), '非空时不许渲染「暂无」').toBe(false);
+    const errRows = wrapper.findAll('[data-test="cap-error-class"]');
+    expect(errRows).toHaveLength(2);
+    expect(errRows[0].get('[data-test="cap-error-class-code"]').text()).toBe('mcp_hub_closed');
+    expect(errRows[0].get('[data-test="cap-error-class-count"]').text()).toBe('2');
+    expect(errRows[1].get('[data-test="cap-error-class-code"]').text()).toBe('mcp_not_mcp_kind');
+    expect(errRows[1].get('[data-test="cap-error-class-count"]').text()).toBe('1');
+    expect(wrapper.find('[data-test="cap-denied-empty"]').exists()).toBe(false);
+    const deniedRows = wrapper.findAll('[data-test="cap-denied"]');
+    expect(deniedRows).toHaveLength(1);
+    expect(deniedRows[0].get('[data-test="cap-denied-code"]').text()).toBe('not_authorized');
+    expect(deniedRows[0].get('[data-test="cap-denied-count"]').text()).toBe('5');
+    const note = wrapper.get('[data-test="cap-scope-note"]').text();
+    expect(note).toContain('hub');
+    expect(note).toContain('stdio MCP');
+    expect(note).toContain('不含');
+    expect(note).toContain('FDE');
+  });
+
+  it('格B：capabilities 缺失（旧后端）⇒ 全 0 与「暂无」，不崩', async () => {
+    expect('capabilities' in METRICS, '前提：基础夹具确实不带 capabilities').toBe(false);
+    const { wrapper } = await openSystem(withMetrics());
+    expect(wrapper.find('[data-test="card-capabilities"]').exists(), '卡片本体必须渲染，不能因缺字段而整块消失').toBe(true);
+    expect(wrapper.get('[data-test="cap-ok"]').text()).toBe('0');
+    expect(wrapper.get('[data-test="cap-error"]').text()).toBe('0');
+    expect(wrapper.findAll('[data-test="cap-error-class"]')).toHaveLength(0);
+    expect(wrapper.findAll('[data-test="cap-denied"]')).toHaveLength(0);
+    expect(wrapper.get('[data-test="cap-error-class-empty"]').text()).toContain('暂无');
+    expect(wrapper.get('[data-test="cap-denied-empty"]').text()).toContain('暂无');
+    expect(wrapper.get('[data-test="cap-scope-note"]').text()).toContain('stdio MCP');
+  });
+});

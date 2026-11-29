@@ -38,6 +38,7 @@ import {
   type LatestSnapshot,
   type MetricRange,
   type SeriesPoint,
+  type SystemCapabilities,
 } from '../lib/systemMetrics';
 
 const { t } = useI18n();
@@ -221,6 +222,20 @@ const retentionText = computed(() => {
   const days = metrics.value?.retentionDays ?? null;
   return days === null ? null : t('admin.system.retention', { days });
 });
+
+/**
+ * #946 阶段 3d：能力调用（hub 代打）计数。store 里的 `systemCapabilities` 已是全 0 / `{}` 兜底
+ * （旧后端缺字段也不为 undefined），所以这里可直取不炸。口径：只算平台侧 hub，不含 FDE 内 stdio MCP。
+ */
+const capabilities = computed<SystemCapabilities>(() => admin.systemCapabilities);
+const capabilityCallsOk = computed(() => capabilities.value.hub.calls.ok);
+const capabilityCallsError = computed(() => capabilities.value.hub.calls.error);
+/** 分布表按键字典序稳定渲染（不依赖服务端顺序）；空表渲染「暂无」而非空白表格。 */
+function sortedEntries(map: Record<string, number>): [string, number][] {
+  return Object.entries(map).sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+}
+const capabilityErrorEntries = computed(() => sortedEntries(capabilities.value.hub.byErrorClass));
+const capabilityDeniedEntries = computed(() => sortedEntries(capabilities.value.hub.denied));
 </script>
 
 <template>
@@ -533,6 +548,45 @@ const retentionText = computed(() => {
         <p data-test="containers-sampled-at" class="mt-1 text-xs text-black/50">
           {{ t('admin.system.sampledAt', { at: sampledText(latest) }) }}
         </p>
+      </section>
+
+      <!-- ⑤ 能力调用（hub 代打）计数（#946 3d，只读）：平台侧 hub 口径，不含 FDE 内 stdio MCP 调用 -->
+      <section data-test="card-capabilities" class="rounded-lg border border-black/10 p-3">
+        <h3 class="text-sm font-semibold">{{ t('admin.metrics.capabilitiesTitle') }}</h3>
+        <div class="mt-2 grid gap-x-6 gap-y-1 text-sm sm:grid-cols-2">
+          <div>
+            <span class="text-xs text-black/55">{{ t('admin.metrics.callsLabel') }}</span>
+            <p class="font-mono">
+              <span data-test="cap-ok">{{ capabilityCallsOk }}</span>
+              <span class="text-black/45"> / </span>
+              <span data-test="cap-error">{{ capabilityCallsError }}</span>
+            </p>
+          </div>
+        </div>
+
+        <p class="mt-2 text-xs text-black/55">{{ t('admin.metrics.byErrorClassLabel') }}</p>
+        <p v-if="capabilityErrorEntries.length === 0" data-test="cap-error-class-empty" class="mt-0.5 text-sm text-black/60">
+          {{ t('admin.metrics.empty') }}
+        </p>
+        <ul v-else class="mt-0.5 grid gap-x-6 gap-y-0.5 text-sm sm:grid-cols-2">
+          <li v-for="[code, count] in capabilityErrorEntries" :key="code" data-test="cap-error-class" class="flex justify-between gap-2 font-mono">
+            <span data-test="cap-error-class-code">{{ code }}</span>
+            <span data-test="cap-error-class-count">{{ count }}</span>
+          </li>
+        </ul>
+
+        <p class="mt-2 text-xs text-black/55">{{ t('admin.metrics.deniedLabel') }}</p>
+        <p v-if="capabilityDeniedEntries.length === 0" data-test="cap-denied-empty" class="mt-0.5 text-sm text-black/60">
+          {{ t('admin.metrics.empty') }}
+        </p>
+        <ul v-else class="mt-0.5 grid gap-x-6 gap-y-0.5 text-sm sm:grid-cols-2">
+          <li v-for="[reason, count] in capabilityDeniedEntries" :key="reason" data-test="cap-denied" class="flex justify-between gap-2 font-mono">
+            <span data-test="cap-denied-code">{{ reason }}</span>
+            <span data-test="cap-denied-count">{{ count }}</span>
+          </li>
+        </ul>
+
+        <p data-test="cap-scope-note" class="mt-2 text-xs text-black/45">{{ t('admin.metrics.scopeNote') }}</p>
       </section>
 
       <!-- 口径本身（不写进界面就不算说清楚）-->

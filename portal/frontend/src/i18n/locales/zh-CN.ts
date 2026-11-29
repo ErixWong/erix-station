@@ -1793,6 +1793,17 @@ export const zhCN = {
       diskDropped: '磁盘里有 {count} 行形状不认识，已丢弃',
       caveat: '口径：本面是**宿主**读数（portal 容器内读 /proc 与 statfs，未 cgroup 化），生效区间 {range}；不是每台 FDE 容器自己的用量。',
     },
+    // 能力调用计数（views/AdminSystemView.vue，#946 阶段 3d；契约 docs/api/portal.md §4.20 的 additive 字段）。
+    // 硬口径：这是**平台侧执行面（hub）**的计数，**不含** FDE 容器内 stdio MCP 的调用——界面上必须写明，
+    // 否则会被误读成全平台 MCP 调用量。分布为空说「暂无」，不渲染空白表格。
+    metrics: {
+      capabilitiesTitle: '能力调用（hub 代打）',
+      callsLabel: 'hub 调用（成功 / 失败）',
+      byErrorClassLabel: '按错误类分布',
+      deniedLabel: '策略拒绝分布',
+      empty: '暂无',
+      scopeNote: '口径：这是平台侧执行面（hub）的计数，不含 FDE 容器内 stdio MCP 的调用。',
+    },
     llm: {
       sectionTitle: 'LLM 供应商',
       emptyProviders: '暂无供应商，先在下方新增。',

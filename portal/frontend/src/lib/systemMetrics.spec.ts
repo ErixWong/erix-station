@@ -11,6 +11,7 @@ import {
   SYSTEM_METRICS_PATH,
   bucketParts,
   diskTrendFor,
+  emptyCapabilities,
   formatAgo,
   formatAxisTime,
   formatBytes,
@@ -20,6 +21,7 @@ import {
   isMetricRange,
   loadNormalizedPct,
   metricsErrorText,
+  normalizeCapabilities,
   normalizeSystemMetrics,
   rangeLabel,
   seriesErrorText,
@@ -242,6 +244,8 @@ describe('normalizeSystemMetrics：脏元素丢弃 + 计数（一个坏点不许
     expect(normalizeSystemMetrics(null)).toEqual({
       enabled: null, latest: null, series: { bucketSeconds: null, points: [], dropped: 0, disks: [] },
       range: null, retentionDays: null, seriesError: null, disksError: null,
+      // #946 3d additive：能力计数缺字段⇒全 0 与 `{}`（不是 undefined）。
+      capabilities: { hub: { calls: { ok: 0, error: 0 }, byErrorClass: {}, denied: {} } },
     });
   });
 
@@ -530,5 +534,47 @@ describe('normalizeSystemMetrics：disksError 三态（与 seriesError 各自独
     expect(r.disksError).toBe('boom');
     expect(r.series.points.length).toBeGreaterThan(0);
     expect(r.seriesError, 'seriesError 不受 disksError 影响').toBeNull();
+  });
+});
+
+// ──────────────────────────────────────────────────────────────────
+// #946 阶段 3d：能力调用（hub）计数归一化。硬口径：缺字段 / 旧后端 ⇒ 全 0 与 `{}`，不是 undefined；
+// 脏值不抛；非字符串键丢弃；负数/脏计数收成 0。
+describe('#946 3d normalizeCapabilities：hub 计数，缺即 0/{}', () => {
+  it('空 / null / 脏形状 ⇒ emptyCapabilities（全 0 与 {}，绝不 undefined）', () => {
+    const empty = emptyCapabilities();
+    for (const raw of [undefined, null, {}, [], 'x', 42, { hub: null }, { hub: 'x' }]) {
+      expect(normalizeCapabilities(raw)).toEqual({
+        hub: { calls: { ok: 0, error: 0 }, byErrorClass: {}, denied: {} },
+      });
+    }
+    expect(empty.hub.calls.ok).toBe(0);
+    expect(empty.hub.byErrorClass).toEqual({});
+  });
+
+  it('完整 payload ⇒ 直取 calls / byErrorClass / denied', () => {
+    const caps = normalizeCapabilities({
+      hub: {
+        calls: { ok: 12, error: 3 },
+        byErrorClass: { mcp_hub_closed: 2, mcp_not_mcp_kind: 1 },
+        denied: { not_authorized: 5 },
+      },
+    });
+    expect(caps.hub.calls).toEqual({ ok: 12, error: 3 });
+    expect(caps.hub.byErrorClass).toEqual({ mcp_hub_closed: 2, mcp_not_mcp_kind: 1 });
+    expect(caps.hub.denied).toEqual({ not_authorized: 5 });
+  });
+
+  it('脏计数 / 非字符串键 ⇒ 0 或丢弃，且不抛', () => {
+    const caps = normalizeCapabilities({
+      hub: {
+        calls: { ok: 'nope', error: -5 },
+        byErrorClass: { ok_code: 'nope', neg: -3 },
+        denied: {},
+      },
+    });
+    expect(caps.hub.calls).toEqual({ ok: 0, error: 0 });
+    expect(caps.hub.byErrorClass).toEqual({ ok_code: 0, neg: 0 });
+    expect(caps.hub.denied).toEqual({});
   });
 });

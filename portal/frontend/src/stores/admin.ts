@@ -90,9 +90,11 @@ import {
 // 这里只负责「一次调用 = 一次请求」+ 错误透传。**三态（enabled / latest / seriesError）在 lib 里各自收成独立字段**，
 // store 不合并也不推——一个读数兼不了另外两个的说法。
 import {
+  emptyCapabilities,
   metricsErrorText,
   normalizeSystemMetrics,
   systemMetricsPath,
+  type SystemCapabilities,
   type SystemMetrics,
 } from '../lib/systemMetrics';
 
@@ -364,6 +366,9 @@ export const useAdminStore = defineStore('admin', {
     // （「还没请求」≠「服务端说没有这一拍」）。轮询**覆盖上一份**而不追历史：本页只要最新一拍
     // 与当前区间的分桶结果，历史真相在库里。
     systemMetrics: null as SystemMetrics | null,
+    // #946 3d：能力调用（hub 代打）计数。从 `normalizeSystemMetrics(data).capabilities` 派生（单一口径），
+    // 缺省与旧后端都是 `emptyCapabilities()`（全 0 与 `{}`，**不是 undefined**）；轮询失败不抹旧读数。
+    systemCapabilities: emptyCapabilities() as SystemCapabilities,
     systemMetricsLoaded: false,
     systemMetricsLoading: false,
     systemMetricsErr: null as string | null,
@@ -532,6 +537,8 @@ export const useAdminStore = defineStore('admin', {
       try {
         const data = await api<unknown>(systemMetricsPath(range));
         this.systemMetrics = normalizeSystemMetrics(data);
+        // capabilities 随同一份 payload 一并入 state（旧后端缺字段 ⇒ `emptyCapabilities()`）。
+        this.systemCapabilities = this.systemMetrics.capabilities;
         this.systemMetricsLoaded = true;
         return null;
       } catch (e) {
