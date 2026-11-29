@@ -433,7 +433,7 @@ test('WP3b 端到端：真实 runner 镜像 + agentd/worker + mock LLM + 崩溃�
 
   try {
     // #227.4：阶段块包成 t.test('phase: …') 子测试（TAP 能报 # tests N 并定位到阶段）；
-    // 跨阶段共享状态都走模块级 S，无需 hoist；fail-fast 守卫（对齐 wp2a 口径）：首个阶段失败⇒后续整段 skip。
+    // 跨阶段共享状态一律走模块级 S；**别在阶段内声明跨段要读的局部变量**（#227.4 评审实测：那会 ReferenceError）
     let fatal = null;
 
     await t.test('phase: ① 预清理 + 构建 runner 镜像 + 起栈（含 station-litellm）', async (t2) => {
@@ -725,8 +725,8 @@ test('WP3b 端到端：真实 runner 镜像 + agentd/worker + mock LLM + 崩溃�
     // issue #43：resume 路径经 loadRunState 恢复（0.7.0 轮号/轮预算拆分语义），终态 status 仍落 session 列。
     // 同一 session 两轮 → 列本身不能区分轮次，故额外用 status 记录的 ts 晚于 run 2 入队时间，
     // 证明它是 **run 2 自己**的 markRunState 写入（否则 run 1 的旧值也能让断言假绿）。
-    assert.equal(psql(`SELECT engine_run_state IS NOT NULL FROM chat_sessions WHERE id='${sessionId}'`), 't', 'run 2 快照仍在 chat_sessions.engine_run_state（resume + saveRunState 链路通）');
-    assert.equal(psql(`SELECT engine_run_state_status->>'status' FROM chat_sessions WHERE id='${sessionId}'`), 'succeeded', 'run 2 引擎终态 status 落 chat_sessions.engine_run_state_status');
+    assert.equal(psql(`SELECT engine_run_state IS NOT NULL FROM chat_sessions WHERE id='${S.sessionId}'`), 't', 'run 2 快照仍在 chat_sessions.engine_run_state（resume + saveRunState 链路通）');
+    assert.equal(psql(`SELECT engine_run_state_status->>'status' FROM chat_sessions WHERE id='${S.sessionId}'`), 'succeeded', 'run 2 引擎终态 status 落 chat_sessions.engine_run_state_status');
     assert.equal(psql(`SELECT (engine_run_state_status->>'ts')::timestamptz > (SELECT queued_at FROM runs WHERE id='${run2}') FROM chat_sessions WHERE id='${sessionId}'`), 't', 'run 2 终态 status 记录由 run 2 自己写入（ts 晚于入队）');
 
     // F3（issue #43 评审）sentinel：attempt1 崩溃前的 run_state 已在库中（attempt1 独有写）；
@@ -736,7 +736,7 @@ test('WP3b 端到端：真实 runner 镜像 + agentd/worker + mock LLM + 崩溃�
     await waitFor(() => {
       // store key 已切 session 维度（runner/lib/store.js:12-18）：session 路径日志字段是 `session_key`
       // （runner/agentd.js:558），不再是旧 run 作用域的 `run_id`（:568）。restored=true = 真读到了快照。
-      const trace = new RegExp(`"msg":"store loadRunState","fde":"${FDE_NAME}","session_key":"${sessionId}","restored":true`);
+      const trace = new RegExp(`"msg":"store loadRunState","fde":"${FDE_NAME}","session_key":"${S.sessionId}","restored":true`);
       return trace.test(agentdLogs()) ? true : null;
     }, { label: 'run 2 resume 经 loadRunState 恢复（agentd 读痕迹 + restored=true）', timeoutMs: 30000 });
 

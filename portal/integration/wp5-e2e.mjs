@@ -244,6 +244,7 @@ test('WP5 端到端：会话 → 发消息建 run → SSE 事件流 → 停止 �
     let sessionId;
     let bobCookie;
     let run1;
+    let sent; // #227.4 评审必修：phase② 里赋值、phase③ 读 ⇒ 必须留外层
     const readSseDuring = (runId, fromSeq) => readSse(sessionId, {
       lastEventId: fromSeq, timeoutMs: 120000,
       until: (evs, { type, data }) => type === 'run_end' && data.run_id === runId,
@@ -350,7 +351,7 @@ test('WP5 端到端：会话 → 发消息建 run → SSE 事件流 → 停止 �
       if (fatal) { t2.skip(`前置段已失败，跳过（首个失败：${fatal.message}）`); return; }
       try {
     // 3) 发消息 → 202 + user 消息 + queued run
-    const sent = await api(`/api/sessions/${sessionId}/messages`, { method: 'POST', body: JSON.stringify({ content: 'WP5 对话链路验收任务' }) });
+    sent = await api(`/api/sessions/${sessionId}/messages`, { method: 'POST', body: JSON.stringify({ content: 'WP5 对话链路验收任务' }) });
     assert.equal(sent.status, 202, `send: ${JSON.stringify(sent.body)}`);
     assert.equal(sent.body.message.role, 'user');
     assert.equal(sent.body.run.status, 'queued');

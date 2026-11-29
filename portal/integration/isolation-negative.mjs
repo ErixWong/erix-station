@@ -1051,7 +1051,7 @@ const singleSourceProblems = [];
   //（巨型 test() 没被拆成多支）。口径：粒度是为定位服务的，本闸只数数量；teardown 留外层等语义靠 review + 真跑保证。
   for (const script of [...ISOLATION_SCRIPTS, 'wp3b-e2e.mjs']) {
     const lines = fs.readFileSync(path.join(HERE, script), 'utf8').split('\n');
-    const phaseCount = lines.filter((l) => l.includes("t.test('phase:")).length;
+    const phaseCount = lines.filter((l) => /^\s*await\s+t\.test\(\s*['"]phase:/.test(l)).length; // 只数可执行行：注释里提到 phase: 不算数
     const topLevelTestCount = lines.filter((l) => l.startsWith('test(')).length;
     if (phaseCount < 3) {
       singleSourceProblems.push(`${script}: t.test('phase: 子测试只有 ${phaseCount} 个（<3，#227.4：每支至少 3 个阶段子测试）`);
