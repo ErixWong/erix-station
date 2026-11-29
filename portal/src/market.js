@@ -1024,27 +1024,29 @@ export async function updateItem({ pool, actorId = null, itemId, fields = {} }) 
       throw bad('改 transport 必须同时 bump version', { field: 'version', current: cur.version }, 'changing the transport must bump the version as well');
     }
     return withTransaction(pool, async (client) => {
-      // #946 2b 必修③（复审第 3 条补强）：切到（或保持）平台常驻时不许有槽位，**两边都要看**：
-      // ① 库里已有的 `capability_params` 行（旧槽位会经 `resolveMcpServersForFde` 把平台凭据下发到
-      //    FDE 容器 ⇒ 越权面）；② 本次请求提交的 `slots`（防回潮把 merged.resident 保持成 'platform'
-      //    时，DB 可能是空的，一次「省略 resident + 带上非空 slots」的 PUT 就会把**新**槽位写进去）。
+      // #946 阶段 3a（修正 2b 的错误口径）：平台常驻**可以**有槽位**声明**——hub 靠 `capability_params`
+      // 的声明去平台凭据文件 `<credsDir>/<slug>.<slot>` 取值（见 mcp-hub.js `loadServerSpec`）。
+      // 2b 那句「不得声明任何槽位」会让平台常驻条目无法告诉 hub 要注入什么 ⇒ 需鉴权的 MCP 在形态③下用不了。
+      // 真正的约束是**不得有任何值**：值一旦进 `capability_param_values`，就会经 `resolveMcpServersForFde`
+      // 下发到 FDE 容器（越权面），且与平台凭据文件形成两份真相。所以这里只查值表。
+      // 请求侧 `slots` 只带声明、不带值（形状见 `validateSlots`），无需再拦「本次请求带值」。
+      // 评审 `cp-2611300231-awcx3v` 必修：**与值写入串行化**。
+      // 不锁行时存在这个交错：A 读「不是 platform」→ B 切 platform（此刻库里无值 ⇒ 通过）
+      // → A 写入值 ⇒ platform 条目带值。两个方向都锁同一条 `capability_items` 行
+      // （`FOR UPDATE`）即可，因为值写入那一侧也会先锁它（见 `setSlotValues`）。
+      await client.query('SELECT id FROM capability_items WHERE id = $1 FOR UPDATE', [itemId]);
       if (merged.resident === 'platform') {
-        const hasSlots = await client.query(
-          `SELECT 1 AS one FROM capability_params WHERE item_id = $1 LIMIT 1`, [itemId]);
-        const inDb = hasSlots.rows?.length > 0;
-        const inRequest = Array.isArray(slots) && slots.length > 0;
-        if (inDb || inRequest) {
+        const hasValues = await client.query(
+          `SELECT 1 AS one FROM capability_param_values WHERE item_id = $1 LIMIT 1`, [itemId]);
+        if (hasValues.rows?.length > 0) {
           throw new MarketError(
-            inRequest
-              ? '平台常驻条目不得声明槽位（resident=platform 时本次请求的 slots 必须为空，请删掉 slots）'
-              : '先把槽位删干净再切平台常驻（resident=platform 的条目不得有任何槽位）', {
+            '平台常驻条目的值只放平台凭据文件，不进库（先把这些槽位的值删干净再切 resident=platform）', {
             code: 'capability_resident_conflict', httpStatus: 400,
             details: {
-              field: 'slots', resident: 'platform', item: itemId,
-              source: inRequest ? 'request' : 'database',
-              declaredSlots: Array.isArray(slots) ? slots.length : 0, hadSlotsInDb: inDb,
+              field: 'values', resident: 'platform', item: itemId,
+              source: 'database', hadValuesInDb: true,
             },
-            en: 'a platform-resident entry must not declare slots: remove all existing slots before switching to resident=platform, and do not submit a non-empty slots array',
+            en: 'a platform-resident entry keeps its values only in the platform credential files, never in the database: remove all parameter values before switching to resident=platform',
           });
         }
       }
@@ -1626,23 +1628,15 @@ export function validateMcpFields(fields, { requireAll = false } = {}) {
   }
   const residentVal = pick('resident');
   if (residentVal !== undefined && residentVal !== false) {
-    if (residentVal === 'platform') {
-      // issue #946 阶段 2b（形态②「平台常驻」）：平台侧持凭据 ⇒ **不得往 FDE 参数表里放槽位**
-      // （否则 `capability_param_values` 会把值经 `resolveMcpServersForFde` 下发到 FDE 容器）。
-      const slotsRaw = pick('slots');
-      const declaredCount = slotsRaw === undefined || slotsRaw === null ? 0
-        : (Array.isArray(slotsRaw) ? slotsRaw.length : -1);
-      if (declaredCount !== 0) {
-        throw bad('resident=platform 的条目不得声明任何槽位（平台凭据不进参数表）',
-          { field: 'slots', resident: 'platform', actual: declaredCount },
-          'a platform-resident entry must not declare any slot (platform-side credentials do not enter the parameter table)');
-      }
-    } else {
+    if (residentVal !== 'platform') {
       throw new MarketError('resident 只支持 false 或 "platform"（形态③ 仍未实现）', {
         code: 'capability_kind_unsupported', httpStatus: 409, details: { field: 'resident', resident: residentVal },
         en: 'resident supports only false or "platform" (shape 3 is still not implemented)',
       });
     }
+    // #946 阶段 3a：平台常驻**允许**声明槽位（hub 据此去平台凭据文件取值），不再因「声明了槽位」而拒
+    // （2b 那句「不得声明任何槽位」是错的）。禁的是「有值行」——那在 updateItem 落库处按
+    // `capability_param_values` 拦（capability_resident_conflict）。本处只校验 resident 取值本身。
   }
   const reasonRaw = pick('reason');
   const reason = typeof reasonRaw === 'string' && reasonRaw.trim() !== '' ? reasonRaw.trim() : undefined;
@@ -1762,6 +1756,11 @@ export async function setSlotValues({ pool, itemId, actorId = null, scope = 'glo
   if (scope !== 'global' && scope !== 'fde') throw bad("scope 只允许 'global' | 'fde'", { field: 'scope', scope }, "scope must be one of 'global' | 'fde'");
   if (scope === 'fde' && (typeof fdeId !== 'string' || fdeId === '')) throw bad('scope=fde 时必须给 fde_id', { field: 'fde_id' }, 'when scope=fde you must provide fde_id');
   if (values === null || typeof values !== 'object' || Array.isArray(values)) throw bad('values 必须是对象', { field: 'values' }, 'values must be an object');
+  // #946 阶段 3a（评审 `cp-2611300220-by4pqp` 必修）：**平台常驻条目不许有值**。
+  // 这条约束原先只写在 `updateItem` 的 resident 校验里，而**这条** secrets 写入路径
+  // 能绕过它（管理员给 platform 条目 PUT 值 ⇒ 值进 `capability_param_values` ⇒ 与平台
+  // 凭据文件形成两份真相，且 `resolveSlots` 有再次下发的风险）。所以在写入口也拦一次：
+  // 平台常驻的**值**只走凭据管理面（`mcp-credentials.js`），不进库。
   const declared = new Map((await pool.query(
     'SELECT name, kind FROM capability_params WHERE item_id = $1', [itemId])).rows.map((r) => [r.name, r.kind]));
   const writes = [];
@@ -1782,6 +1781,21 @@ export async function setSlotValues({ pool, itemId, actorId = null, scope = 'glo
     writes.push({ name, value: normalizeValue({ name, value: raw }) });
   }
   await withTransaction(pool, async (client) => {
+    // 评审 `cp-2611300231-awcx3v` 必修：检查与写入必须在**同一事务**里，并且先锁条目行——
+    // 否则「读 resident → 别的请求切 platform → 这里写入」这个交错仍能造出
+    // 「platform 条目带值」。锁的行与 `updateItem` 里那处 `FOR UPDATE` 是同一条。
+    const residentRow = await client.query(
+      `SELECT manifest->>'resident' AS resident FROM capability_items WHERE id = $1 FOR UPDATE`, [itemId]);
+    if (residentRow.rows?.[0]?.resident === 'platform') {
+      throw new MarketError(
+        '平台常驻条目的值只放平台凭据文件，不进库（用 /api/admin/mcp/credentials 设置）',
+        {
+          code: 'capability_resident_conflict', httpStatus: 400,
+          details: { field: 'values', resident: 'platform', item: itemId },
+          en: 'platform-resident entries keep their values in platform credential files, not in the database',
+        },
+      );
+    }
     for (const w of writes) {
       if (w.del) {
         await client.query(

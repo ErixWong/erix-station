@@ -246,6 +246,11 @@ class McpFake {
     if (s.includes('SELECT 1 AS one FROM capability_params WHERE item_id = $1 LIMIT 1')) {
       return { rows: this.paramsOf(params[0]).length > 0 ? [{ one: 1 }] : [] };
     }
+    // #946 3a：口径改为「不得有值行」——updateItem 事务内查 `capability_param_values`。
+    if (s.includes('SELECT 1 AS one FROM capability_param_values')) {
+      const has = [...this.values.values()].some((v) => v.item_id === params[0]);
+      return { rows: has ? [{ one: 1 }] : [] };
+    }
     // updateItem 的 mcp 分支：改元数据 + manifest（无 state）。
     if (s.includes('UPDATE capability_items') && s.includes('manifest = $10::jsonb')) {
       const it = this.items.find((x) => x.id === params[0]);
@@ -527,18 +532,15 @@ class RecordingMcpFake extends McpFake {
   }
 }
 
-test('#946 平台常驻：resident=platform 不得声明槽位（校验 400），resident=fde 仍 409', () => {
-  // 声明了槽位的 platform-resident ⇒ 400（平台凭据不进参数表）
-  let err;
-  try { validateMcpFields(MCP_FIELDS('plat', { resident: 'platform' }), { requireAll: true }); } catch (e) { err = e; }
-  assert.ok(err, 'platform-resident 且声明了槽位必须被拒');
-  assert.equal(err.code, 'validation_failed');
-  assert.equal(err.httpStatus, 400);
-  assert.equal(err.details.field, 'slots');
-
-  // 零槽位的 platform-resident ⇒ 合法，且 resident 进 manifest（读面据此选 hub）
-  const ok = validateMcpFields(MCP_FIELDS('plat', { resident: 'platform', slots: [] }), { requireAll: true });
+test('#946 3a：resident=platform **允许**声明槽位（hub 靠声明去平台凭据文件取值），resident=fde 仍 409', () => {
+  // 判据：platform-resident 且声明了槽位 ⇒ **放行**（2b 那句「不得声明槽位」已被本单修正）。
+  // hub 读面仍会把它改写成 transport:'hub' + slots:[]（见下一条 read 面测试）。
+  const ok = validateMcpFields(MCP_FIELDS('plat', { resident: 'platform' }), { requireAll: true });
   assert.equal(ok.manifest.resident, 'platform');
+  assert.equal(ok.slots.length, 1, 'platform 条目的槽位声明应被保留（hub 靠它去平台凭据文件取值）');
+
+  // 零槽位的 platform-resident 也合法。
+  assert.equal(validateMcpFields(MCP_FIELDS('plat', { resident: 'platform', slots: [] }), { requireAll: true }).manifest.resident, 'platform');
 
   // 其它值（如 'fde'）仍 capability_kind_unsupported 409（错误码不变）
   let err2;
@@ -596,13 +598,41 @@ test('#946 平台常驻：list 面 transport=hub/slots=[]/command=null，resolve
 // ---------------------------------------------------------------------------
 // #946 2b 必修③：resident 切 'platform' 时查库内既有槽位 + 防回潮（不给 resident 不默认回 false）
 // ---------------------------------------------------------------------------
-test('#946③ 格a DB 有槽位 + 请求 resident=platform（不给 slots）⇒ 400 capability_resident_conflict', async () => {
+test('#946 3a 判据① DB 有槽位声明但无值行 + 请求 resident=platform ⇒ 放行；hub 读面 slots=[]/transport=hub', async () => {
   const pool = new McpFake();
-  const it = await publishItem({ pool, fields: MCP_FIELDS('ga') });   // 默认带一个槽位声明
-  assert.ok(pool.paramsOf(it.id).length > 0, '前置：DB 里确有槽位行');
+  // 用非必填声明槽：既在 capability_params 留下行（变异基准靠它），又不触发 2b 的启用门（只查 required）。
+  const it = await publishItem({ pool, fields: MCP_FIELDS('ga', {
+    slots: [{ name: 'HUB_TOKEN', kind: 'secret', inject: 'env', required: false, description: 'hub 侧注入' }],
+  }) });
+  assert.ok(pool.paramsOf(it.id).length > 0, '前置：DB 里确有槽位声明行');
+  assert.equal([...pool.values.values()].filter((v) => v.item_id === it.id).length, 0, '前置：无值行');
+  const updated = await updateItem({ pool, itemId: it.id, fields: { resident: 'platform' } });
+  assert.ok(updated, '有声明无值 ⇒ 应放行（平台常驻可以有声明）');
+  assert.equal(pool.items.find((x) => x.id === it.id).manifest.resident, 'platform');
+
+  // 读面：平台常驻仍 slots:[] + transport:hub（2b 实现，本单不动）。
+  await setItemState({ pool, itemId: it.id, state: 'published' });
+  const fde = { id: 'fde-ga', name: 'ga' };
+  await installCapability({ pool, config: tmpConfig().config, fde, slug: 'ga' });
+  await setCapabilityEnabled({ pool, fde, slug: 'ga', enabled: true });
+  const listed = await listMcpServersForFde(pool, fde.id);
+  assert.equal(listed.length, 1);
+  assert.equal(listed[0].transport, 'hub');
+  assert.deepEqual(listed[0].slots, [], 'FDE 侧零槽位（即使有声明行也不下发）');
+});
+
+test('#946 3a 判据② DB 有值行 ⇒ 400 capability_resident_conflict（值只放平台凭据文件，不进库）', async () => {
+  const pool = new McpFake();
+  const it = await publishItem({ pool, fields: MCP_FIELDS('ga2') });   // 带声明
+  // 直接往值表插一行（模拟历史遗留/误写的值）。
+  pool.values.set(`${it.id}|ECHO_PREFIX|global|`, {
+    item_id: it.id, name: 'ECHO_PREFIX', scope: 'global', fde_id: null, value_plain: 'SECRET',
+    updated_by: null, updated_at: new Date(),
+  });
   const err = await expectErr(updateItem({ pool, itemId: it.id, fields: { resident: 'platform' } }));
   assert.equal(err.code, 'capability_resident_conflict', `应报 capability_resident_conflict，实际 ${err.code}`);
   assert.equal(err.httpStatus, 400);
+  assert.match(err.message, /值只放平台凭据文件/, `message 要说明值不进库：${err.message}`);
   assert.notEqual(pool.items.find((x) => x.id === it.id).manifest.resident, 'platform', '被拒 ⇒ 不该写库');
 });
 
@@ -625,21 +655,58 @@ test('#946③ 格c 已是 platform，只改 summary（不给 resident）⇒ mani
     '一次只改描述的编辑不得把 platform 默默盖回 false');
 });
 
-// 复审第 3 条（格d）：防回潮把 merged.resident 保持成 'platform'，但 DB 可能是空的 ⇒
-// 只看库内行会漏接「一次省略 resident + 提交非空 slots」的 PUT，新槽位会被写给 FDE。
-test('#946③ 格d 已是 platform、DB 无槽位，PUT 不给 resident 但带非空 slots ⇒ 400 capability_resident_conflict', async () => {
+// #946 3a 重写格d：platform 常驻**允许**声明槽位 ⇒ 一次「省略 resident + 带非空 slots」的 PUT 不再冲突，
+// 新声明合法写入（读面仍会 slots:[]，不会下发给 FDE）。
+// （变异基准：若把 updateItem 的校验退回查 capability_params，本用例就会 400 ⇒ 红。）
+test('#946 3a 格d 已是 platform、DB 无声明，PUT 不给 resident 但带非空 slots 声明 ⇒ 放行（不再冲突）', async () => {
   const pool = new McpFake();
   const it = await publishItem({ pool, fields: MCP_FIELDS('gd', { slots: [] }) });
   await updateItem({ pool, itemId: it.id, fields: { resident: 'platform' } });
   assert.equal(pool.items.find((x) => x.id === it.id).manifest.resident, 'platform', '前置：已切 platform');
-  assert.equal(pool.paramsOf(it.id).length, 0, '前置：DB 里确实没有槽位行');
+  assert.equal(pool.paramsOf(it.id).length, 0, '前置：DB 里确实没有槽位声明');
 
-  const err = await expectErr(updateItem({ pool, itemId: it.id, fields: {
-    transport: 'stdio', slots: [{ name: 'X', kind: 'secret', inject: 'env', description: '新槽位' }],   // 不给 resident
-  } }));
-  assert.equal(err.code, 'capability_resident_conflict', `应报 capability_resident_conflict，实际 ${err.code} / ${err.message}`);
-  assert.equal(err.httpStatus, 400);
-  assert.match(err.message, /平台常驻条目不得声明槽位/, `message 要说明冲突：${err.message}`);
-  assert.equal(err.details.source, 'request');
-  assert.equal(pool.paramsOf(it.id).length, 0, '被拒 ⇒ 新槽位不得写库');
+  const updated = await updateItem({ pool, itemId: it.id, fields: {
+    transport: 'stdio', slots: [{ name: 'X', kind: 'secret', inject: 'env', description: '新声明' }],   // 不给 resident
+  } });
+  assert.ok(updated, '平台常驻允许声明槽位 ⇒ 不应再报冲突');
+  assert.equal(pool.items.find((x) => x.id === it.id).manifest.resident, 'platform', '防回潮：manifest 仍 platform');
+  assert.equal(pool.paramsOf(it.id).length, 1, '新声明应写入 capability_params');
+});
+
+test('#946 3a 判据④ secrets 写入路径不许给 platform 条目写值（评审必修的绕过口）', async () => {
+  // 评审 `cp-2611300220-by4pqp` 必修：`updateItem` 的 resident 校验拦不住**这条**
+  // secrets 写入路径（`setSlotValues`）⇒ 管理员能给 platform 条目 PUT 值，值就进了
+  // `capability_param_values`，与平台凭据文件形成两份真相。这一格钉住写入口的拦截。
+  const calls = [];
+  // 评审 `cp-2611300231-awcx3v` 必修后：检查搬进了 `withTransaction`，并且先锁条目行
+  // （`FOR UPDATE`）⇒ 假 pool 必须支持 connect/BEGIN/COMMIT，且**任何写语句**都记账后抛，
+  // 这样「零写」才是被证明的而不是假设的。
+  const clientQuery = async (sql, params) => {
+    calls.push({ sql: String(sql), params });
+    const text = String(sql);
+    if (/^(BEGIN|COMMIT|ROLLBACK)$/.test(text)) return { rows: [] };
+    // 声明查询发生在事务**之前**（`declared` 映射），必须放行，否则测的就不是拦截本身
+    if (/FROM capability_params WHERE item_id/.test(text)) {
+      return { rows: [{ name: 'API_TOKEN', kind: 'secret' }] };
+    }
+    if (/SELECT manifest->>'resident'/.test(text)) return { rows: [{ resident: 'platform' }] };
+    throw new Error(`不该走到写语句：${text.slice(0, 60)}`);
+  };
+  const pool = {
+    query: clientQuery,
+    connect: async () => ({ query: clientQuery, release: () => {} }),
+  };
+  await assert.rejects(
+    () => setSlotValues({ pool, itemId: 'item-1', values: { API_TOKEN: 'SENTINEL-X' } }),
+    (err) => {
+      assert.equal(err.code, 'capability_resident_conflict', `错误码必须是 resident_conflict：${err.code}`);
+      assert.ok(!String(err.message).includes('SENTINEL-X'), '错误消息不得含值');
+      return true;
+    },
+  );
+  // 只在「取 manifest」这一条查询上停住 ⇒ 证明**没有任何写盘/写值**发生
+  // 只认**语句开头**的写操作： 里也有 UPDATE 字样，不能算写。
+  const writes = calls.filter((c) => /^\s*(INSERT|UPDATE|DELETE)\b/i.test(c.sql));
+  assert.equal(writes.length, 0, `任何写之前就必须拦下：${writes.map((c) => c.sql.slice(0, 40))}`);
+  assert.ok(calls.some((c) => /FOR UPDATE/.test(c.sql)), '检查前必须锁条目行（串行化 resident 切换）');
 });

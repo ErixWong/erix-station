@@ -3750,6 +3750,24 @@ markdown 渲染器，`null` 会渲染成字面量 "null"）。`slug` 形状不�
 - 解析优先级：**fde 覆盖 global**；解不开的值按「没设置」处理（fail-closed 进 `missing`）。
 - 审计：`admin.capability_secrets_updated`，`details` 只有 `{scope, fde_id, names[], changed}`，**无值**。
 
+#### 4.18-2b 平台常驻凭据管理面（`/api/admin/mcp/credentials/*`，issue #946 阶段 3a）
+
+形态③（`resident='platform'`）的凭据**不进库**，只存平台凭据文件 `<credsDir>/<slug>.<slot>`（`0600`）；
+`credsDir` 取 env `MCP_CREDS_DIR`，缺省 `<用户主目录>/.config/mcp/creds`（与 hub `resolveCredsDir` 同源）。
+本面只让管理员看「声明了哪些槽 / 是否已配」、写值、删值——**永不回读值**（GET 只回 `set` 布尔，写/删回包也不含值）。
+**鉴权**：`/api/admin/*` 走 `requireAdmin`（非 admin ⇒ 403）。`slug`/`slot` 必须匹配 `^[A-Za-z0-9._-]{1,64}$`
+且不为 `.`/`..`（防路径穿越）⇒ 否则 `400 validation_failed`，且在任何写盘前拒（零磁盘副作用）。
+
+| 端点 | 方法 | 说明 |
+| --- | --- | --- |
+| `/api/admin/mcp/credentials` | `GET` | `{"items":[{"slug","slots":[{"name","required","set"}]}]}`；范围 = `kind='mcp'` 且 `manifest.resident='platform'` 的已发布条目。**只回 set 布尔，永不回读值** |
+| `/api/admin/mcp/credentials/:slug/:slot` | `PUT` | body `{"value": "<1..4096 字符>"}` ⇒ 写 `<credsDir>/<slug>.<slot>`（`0600`，先临时文件后 `rename`，目录缺省建 `0700`）⇒ `200 {"ok":true,"set":true}`，**不含值** |
+| `/api/admin/mcp/credentials/:slug/:slot` | `DELETE` | 删文件（不存在也算成功）⇒ `200 {"ok":true,"set":false}` |
+
+- 审计：写 `admin.mcp_credential_rotated` / 删 `admin.mcp_credential_revoked`，`target: capability:<slug>`，
+  `details` 只有 `{slot, set}`，**绝不含值**（连长度都不记）。
+- 值长度 `1..4096`；空串/非字符串/超长 ⇒ `400 validation_failed`（`details.field=value`）。
+
 #### 4.18-3 内部通道（只给 agentd，worker 拿不到）
 
 | 端点 | 方法 | 说明 |
