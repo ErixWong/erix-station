@@ -292,6 +292,8 @@ test('#337 旧 0.22 账本（无消息行）走折叠后输出逐字节不变', 
       synthetic: false,
       attachments: [],
       created_at: '2026-10-21T00:00:01.000Z',
+      // #816 第⑤步 additive：用户锚点被 round 0 的 :input: 行认领 ⇒ 写 round 0（旧快照补登此新键）。
+      round: 0,
     },
     {
       id: ASSISTANT_MSG,
@@ -302,6 +304,8 @@ test('#337 旧 0.22 账本（无消息行）走折叠后输出逐字节不变', 
       synthetic: false,
       attachments: [],
       created_at: '2026-10-21T00:00:02.000Z',
+      // #816 第⑤步 additive：助手展示正文（'收工'）落在 engine:round:2 ⇒ 写 round 2（旧快照补登此新键）。
+      round: 2,
       toolCalls: [
         {
           name: 'readFile', id: 'ok1', argsSummary: 'path=a.txt', resultPreview: 'file body line1\nline2', key: '1#0:0:t0',
