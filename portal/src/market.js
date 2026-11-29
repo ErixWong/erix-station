@@ -1030,6 +1030,11 @@ export async function updateItem({ pool, actorId = null, itemId, fields = {} }) 
       // 真正的约束是**不得有任何值**：值一旦进 `capability_param_values`，就会经 `resolveMcpServersForFde`
       // 下发到 FDE 容器（越权面），且与平台凭据文件形成两份真相。所以这里只查值表。
       // 请求侧 `slots` 只带声明、不带值（形状见 `validateSlots`），无需再拦「本次请求带值」。
+      // 评审 `cp-2611300231-awcx3v` 必修：**与值写入串行化**。
+      // 不锁行时存在这个交错：A 读「不是 platform」→ B 切 platform（此刻库里无值 ⇒ 通过）
+      // → A 写入值 ⇒ platform 条目带值。两个方向都锁同一条 `capability_items` 行
+      // （`FOR UPDATE`）即可，因为值写入那一侧也会先锁它（见 `setSlotValues`）。
+      await client.query('SELECT id FROM capability_items WHERE id = $1 FOR UPDATE', [itemId]);
       if (merged.resident === 'platform') {
         const hasValues = await client.query(
           `SELECT 1 AS one FROM capability_param_values WHERE item_id = $1 LIMIT 1`, [itemId]);
@@ -1756,18 +1761,6 @@ export async function setSlotValues({ pool, itemId, actorId = null, scope = 'glo
   // 能绕过它（管理员给 platform 条目 PUT 值 ⇒ 值进 `capability_param_values` ⇒ 与平台
   // 凭据文件形成两份真相，且 `resolveSlots` 有再次下发的风险）。所以在写入口也拦一次：
   // 平台常驻的**值**只走凭据管理面（`mcp-credentials.js`），不进库。
-  const residentRow = await pool.query(
-    `SELECT manifest->>'resident' AS resident FROM capability_items WHERE id = $1`, [itemId]);
-  if (residentRow.rows?.[0]?.resident === 'platform') {
-    throw new MarketError(
-      '平台常驻条目的值只放平台凭据文件，不进库（用 /api/admin/mcp/credentials 设置）',
-      {
-        code: 'capability_resident_conflict', httpStatus: 400,
-        details: { field: 'values', resident: 'platform', item: itemId },
-        en: 'platform-resident entries keep their values in platform credential files, not in the database',
-      },
-    );
-  }
   const declared = new Map((await pool.query(
     'SELECT name, kind FROM capability_params WHERE item_id = $1', [itemId])).rows.map((r) => [r.name, r.kind]));
   const writes = [];
@@ -1788,6 +1781,21 @@ export async function setSlotValues({ pool, itemId, actorId = null, scope = 'glo
     writes.push({ name, value: normalizeValue({ name, value: raw }) });
   }
   await withTransaction(pool, async (client) => {
+    // 评审 `cp-2611300231-awcx3v` 必修：检查与写入必须在**同一事务**里，并且先锁条目行——
+    // 否则「读 resident → 别的请求切 platform → 这里写入」这个交错仍能造出
+    // 「platform 条目带值」。锁的行与 `updateItem` 里那处 `FOR UPDATE` 是同一条。
+    const residentRow = await client.query(
+      `SELECT manifest->>'resident' AS resident FROM capability_items WHERE id = $1 FOR UPDATE`, [itemId]);
+    if (residentRow.rows?.[0]?.resident === 'platform') {
+      throw new MarketError(
+        '平台常驻条目的值只放平台凭据文件，不进库（用 /api/admin/mcp/credentials 设置）',
+        {
+          code: 'capability_resident_conflict', httpStatus: 400,
+          details: { field: 'values', resident: 'platform', item: itemId },
+          en: 'platform-resident entries keep their values in platform credential files, not in the database',
+        },
+      );
+    }
     for (const w of writes) {
       if (w.del) {
         await client.query(

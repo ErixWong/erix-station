@@ -678,14 +678,23 @@ test('#946 3a 判据④ secrets 写入路径不许给 platform 条目写值（�
   // secrets 写入路径（`setSlotValues`）⇒ 管理员能给 platform 条目 PUT 值，值就进了
   // `capability_param_values`，与平台凭据文件形成两份真相。这一格钉住写入口的拦截。
   const calls = [];
+  // 评审 `cp-2611300231-awcx3v` 必修后：检查搬进了 `withTransaction`，并且先锁条目行
+  // （`FOR UPDATE`）⇒ 假 pool 必须支持 connect/BEGIN/COMMIT，且**任何写语句**都记账后抛，
+  // 这样「零写」才是被证明的而不是假设的。
+  const clientQuery = async (sql, params) => {
+    calls.push({ sql: String(sql), params });
+    const text = String(sql);
+    if (/^(BEGIN|COMMIT|ROLLBACK)$/.test(text)) return { rows: [] };
+    // 声明查询发生在事务**之前**（`declared` 映射），必须放行，否则测的就不是拦截本身
+    if (/FROM capability_params WHERE item_id/.test(text)) {
+      return { rows: [{ name: 'API_TOKEN', kind: 'secret' }] };
+    }
+    if (/SELECT manifest->>'resident'/.test(text)) return { rows: [{ resident: 'platform' }] };
+    throw new Error(`不该走到写语句：${text.slice(0, 60)}`);
+  };
   const pool = {
-    query: async (sql, params) => {
-      calls.push({ sql: String(sql), params });
-      if (/SELECT manifest->>'resident'/.test(String(sql))) {
-        return { rows: [{ resident: 'platform' }] };
-      }
-      throw new Error(`不该走到这里：${String(sql).slice(0, 60)}`);
-    },
+    query: clientQuery,
+    connect: async () => ({ query: clientQuery, release: () => {} }),
   };
   await assert.rejects(
     () => setSlotValues({ pool, itemId: 'item-1', values: { API_TOKEN: 'SENTINEL-X' } }),
@@ -696,5 +705,8 @@ test('#946 3a 判据④ secrets 写入路径不许给 platform 条目写值（�
     },
   );
   // 只在「取 manifest」这一条查询上停住 ⇒ 证明**没有任何写盘/写值**发生
-  assert.equal(calls.length, 1, `拦截必须发生在第一条查询之后、任何写之前：${calls.map((c) => c.sql.slice(0, 40))}`);
+  // 只认**语句开头**的写操作： 里也有 UPDATE 字样，不能算写。
+  const writes = calls.filter((c) => /^\s*(INSERT|UPDATE|DELETE)\b/i.test(c.sql));
+  assert.equal(writes.length, 0, `任何写之前就必须拦下：${writes.map((c) => c.sql.slice(0, 40))}`);
+  assert.ok(calls.some((c) => /FOR UPDATE/.test(c.sql)), '检查前必须锁条目行（串行化 resident 切换）');
 });
