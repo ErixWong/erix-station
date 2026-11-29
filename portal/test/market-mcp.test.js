@@ -544,7 +544,11 @@ test('#946 平台常驻：list 面 transport=hub/slots=[]/command=null，resolve
   await setItemState({ pool, itemId: it.id, state: 'published' });
   await installCapability({ pool, config: tmpConfig().config, fde, slug: 'plat' });
   await setCapabilityEnabled({ pool, fde, slug: 'plat', enabled: true });
-  // 哨兵：即便库里有值行，hub 也不该把它读出来（这里直接塞进 fake 的 values 表）。
+  // 哨兵：即便数据表里仍有该 item 的**槽位声明 + 值行**（平台侧自己声明的/历史遗留），
+  // hub 读面也必须：slots 给 []、values 给 {}，且**根本不碰** capability_param_values。
+  pool.params.set(`${it.id}|SENTINEL`, {
+    item_id: it.id, name: 'SENTINEL', kind: 'secret', inject: 'env', required: false, description: '哨兵',
+  });
   pool.values.set(`${it.id}|SENTINEL|global|`, {
     item_id: it.id, name: 'SENTINEL', scope: 'global', fde_id: null, value_plain: 'PLAINTEXT_SECRET_XYZ',
     updated_by: null, updated_at: new Date(),
@@ -555,7 +559,7 @@ test('#946 平台常驻：list 面 transport=hub/slots=[]/command=null，resolve
   const s = listed[0];
   assert.equal(s.name, 'plat');
   assert.equal(s.transport, 'hub', '平台常驻必须改写为 hub 传输');
-  assert.deepEqual(s.slots, [], 'FDE 侧零槽位');
+  assert.deepEqual(s.slots, [], 'FDE 侧零槽位（即使数据表里有声明行也不下发）');
   assert.equal(s.command, null, 'hub 不下发 command');
   assert.deepEqual(s.args, []);
   assert.equal(s.url, null);
