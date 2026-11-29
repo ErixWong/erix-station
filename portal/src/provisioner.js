@@ -21,7 +21,7 @@ import { provisionFdePreviewPorts } from './portalloc.js';
 import { allocSeq } from './seq.js';
 import { broadcastRevoke, drainQueueAfterRun, runEndPartialKeys, retirePartialBuffer } from './internal.js';
 // issue #676：bind mount 表（含宿主子目录 / 容器目标）的单一真值——不再在本文件拄一遍。
-import { buildJailBinds, JAIL_RUN_CWD_HOST_SUFFIXES } from '../shared/jail-mounts.js';
+import { buildJailBinds, JAIL_MOUNTS, JAIL_RUN_CWD_HOST_SUFFIXES } from '../shared/jail-mounts.js';
 import { revokeFdeLlmConfigTx, syncFdeLlmBindingOnOnboard } from './llm.js';
 import { removeGitCredentialFile, setGitCredential, platformCredentialPresent, migrateLegacyCredential } from './git-credential.js';
 import { mintGitAccount } from './git-mint.js';
@@ -633,6 +633,35 @@ export function readContainerEnv(inspectData, key = 'ERIX_STATION_TOKEN') {
  * （`reconcileOnce` / `onboardFde`）**都递**，否则 DB 那一档就读不到。
  * `resolveDelegateEnvValues` 是单测注入缝（钉「注进容器的值 == 现读的值」，不靠真库）。
  */
+/**
+ * issue #960：把「proxy 镜像的白名单缺这条平台挂载点」从一段原始 403 里认出来。
+ *
+ * 只在**目的地址恰好是 `JAIL_MOUNTS` 里的固定容器目标**时才认（`/run/erix/git`、`/run/erix/skills`）：
+ * 那种地址不可能是用户写错的（用户碰不到 `containerFixed`），只可能是**放行方**（proxy）不认识它。
+ * 认出来的两种 reason 形状（都是 proxy `validateContainerDest` / bind 校验的原文）：
+ * - `bind destination not under container home: <dest>`
+ * - `bind mode must be "rw" or empty: <src>:<dest>:<mode>`
+ *
+ * @returns {{dest: string}|null}
+ */
+export function detectStaleProxyMount(data) {
+  if (!data || typeof data !== 'object') return null;
+  if (data.error !== 'create_policy_denied') return null;
+  const reasons = Array.isArray(data.reasons) ? data.reasons : [];
+  const fixedDests = JAIL_MOUNTS.map((m) => m.containerFixed).filter((d) => typeof d === 'string');
+  for (const reason of reasons) {
+    if (typeof reason !== 'string') continue;
+    for (const dest of fixedDests) {
+      if (!reason.includes(dest)) continue;
+      if (reason.startsWith('bind destination not under container home:')
+        || reason.startsWith('bind mode must be')) {
+        return { dest };
+      }
+    }
+  }
+  return null;
+}
+
 export async function ensureFdeContainer(docker, opts, {
   log = console, pool = null, config = null, env = process.env, now = Date.now,
   resolveDelegateEnvValues = resolveDelegateEnv,
@@ -695,6 +724,23 @@ export async function ensureFdeContainer(docker, opts, {
     }
   }
   if (created.status !== 201) {
+    // issue #960：`create_policy_denied` 最常见的**运维**成因是「**钉住的 proxy 镜像早于**某次 jail
+    // mount 改动」——代码里加了挂载点，镜像里的白名单没有它 ⇒ 建容器时被字段级 allowlist 拒。
+    // 原始 403 只回一段 `reasons[]`，看不出该去动哪个旋钮（活栈实测：开户第一步就撞，而 `reasons`
+    // 里写着 `bind destination not under container home: /run/erix/skills`，没人会想到是镜像版本）。
+    // 这里把它识别成 `proxy_image_stale` 并给出**可执行**的下一步；其余 403 原样抛出。
+    const stale = detectStaleProxyMount(created.data);
+    if (stale) {
+      const err = new Error(
+        `create container ${containerName} failed: HTTP ${created.status} ` +
+        `code=proxy_image_stale mount=${stale.dest} ` +
+        `（钉住的 proxy 镜像里没有这条平台挂载点的白名单：重建镜像并提 STATION_DOCKER_PROXY_IMAGE 的 pin；` +
+        `原始响应：${JSON.stringify(created.data)}）`,
+      );
+      err.code = 'proxy_image_stale';
+      err.mount = stale.dest;
+      throw err;
+    }
     throw new Error(`create container ${containerName} failed: HTTP ${created.status} ${JSON.stringify(created.data)}`);
   }
   const id = created.data?.Id;
