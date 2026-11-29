@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {
+  auditNetworkCreateFailure,
   ensureFdeNetwork,
   reconcileOnce,
 } from '../src/provisioner.js';
@@ -133,4 +134,30 @@ test('#953-D: reconcileOnce 建网络失败 → 写审计 fde.network_create_fai
   assert.equal(entry.details.subnet, '10.200.94.0/29');
   assert.equal(entry.details.status, 403);
   assert.ok(entry.details.docker_message.includes('invalid pool'));
+});
+
+test('#953-E: 两个入口（reconcileOnce / onboardFde）共用同一个审计 helper（评审必修）', async () => {
+  // 评审 `cp-2611300120-czf55q` 指出的缺口：审计原先只写在 `reconcileOnce` 里，
+  // 而 `onboardFde`（管理 API + CLI 的入口）也调同一个建网函数 ⇒ 同一事件两个入口
+  // 有无审计不一致。现在两边都调 `auditNetworkCreateFailure`，这一格钉住 helper 本身
+  // 的形状 + 两处调用点的存在（源码级：调用点少了这里就红）。
+  const calls = [];
+  const pool = { query: async (sql, params) => { calls.push({ sql, params }); return { rows: [] }; } };
+  await auditNetworkCreateFailure(pool, {
+    fdeName: 'alice', networkName: 'fde-alice', subnet: '10.200.0.64/29', status: 403,
+    dockerMessage: 'invalid pool', log: { log: () => {} },
+  });
+  assert.equal(calls.length, 1, 'helper 必须写一条审计');
+  assert.match(calls[0].sql, /INSERT INTO audit_log/);
+  assert.match(calls[0].sql, /fde\.network_create_failed/);
+  assert.equal(calls[0].params[0], 'fde:alice');
+  const details = JSON.parse(calls[0].params[1]);
+  assert.deepEqual(details, {
+    fde: 'alice', network: 'fde-alice', subnet: '10.200.0.64/29', status: 403, docker_message: 'invalid pool',
+  }, `details 形状固定且不含凭据：${calls[0].params[1]}`);
+
+  // 调用点存在性（源码级闸：只查可机械判定的事实——两个入口都在调这个 helper）
+  const src = fs.readFileSync(new URL('../src/provisioner.js', import.meta.url), 'utf8');
+  const sites = src.split('await auditNetworkCreateFailure(pool,').length - 1;
+  assert.equal(sites, 2, `应有两个调用点（reconcileOnce + onboardFde），实际 ${sites}`);
 });
