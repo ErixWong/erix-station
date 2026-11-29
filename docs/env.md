@@ -482,6 +482,8 @@ Portainer 与本平台的关系（平台规范固定，不随环境变化）：P
 - **不改会怎样**：`revision`/`built_at` 就是 `unknown`——**不是烘进假版本**，CI 的 portal/FDE tripwire 会当场红（`ci.yml` 的 build-info 步骤、`scripts/check-build-info.mjs`）。
 - **口径**：本表不写死取值（版本真相在 `package.json` 与 git 修订）；**部署期不该动它们**，动它们的是构建命令（`ci-release.md` §3/§7）。
 
+`STATION_SKILLS_DIR`（#946 阶段②语义变更，**不是** deploy 旋钮）：FDE 镜像内的 **runner worker** 读它（`runner/worker.js`），portal 从不读 ⇒ env-legs 口径下登记为例外（`deploy/env-legs-exceptions.json`）、不在 deploy 声明面。**旧语义**是「镜像内置的 bundled 技能目录」（`/opt/erix/skills`，镜像 `COPY skills` 烘进去）；**#946 起镜像不再 `COPY skills`，它改成「平台技能只读快照的挂载根」**，默认 `/run/erix/skills`（`platform/skills` ro bind 的容器固定目标）。worker 从 `<STATION_SKILLS_DIR>/active.json` 解析当前快照，把 `skillsDir` 指到 `<root>/snapshots/<active>`——一旦传 `skillsDir`，loader 就**只认那一个目录**（`~/.erix/skills` 与 `<cwd>/.erix/skills` 两条用户通道随之关闭）。机制/回滚见 `design/skill-snapshot-2026-11-29.md`。
+
 **类 C：portal / FDE 实例的运行时属性（3 个，宿主该管）**
 
 | 变量 | 语义 | 谁读它（现读判据） | 不改 / 改错的代价 |

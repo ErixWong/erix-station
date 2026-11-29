@@ -1,0 +1,98 @@
+# 平台技能快照与回滚（issue #946 阶段1–3）
+
+> 定位：把「技能」从**镜像里的一份 + 用户空间可写**改成**平台持有、按 FDE 授权物化的只读快照**。
+> 用户裁决：**只允许平台审核发布的技能**——关掉 `~/.erix/skills` 与项目 `<cwd>/.erix/skills` 两条
+> 用户可写通道。本文是该模型的单一说明；`capability-market.md` 讲市场契约，本文讲**落点与版本**。
+
+## 1. 为什么改（旧模型的三宗问题）
+
+旧模型（#363）：技能 `COPY` 进 FDE 镜像的 `/opt/erix/skills`（bundled 通道），worker 只传 `bundledDir`。
+- **用户能塞自己的技能**：loader 原生优先级 `project > ~/.erix/skills > bundled`，把同名技能丢进
+  `~/.erix/skills` 即秒级覆盖镜像版——这是「免重建镜像的迭代通道」，但也是**平台管不到的旁路**。
+- **技能版本 = 镜像版本**：改一个技能要重建整个 FDE 镜像（dotnet 分层，分钟级），无法细粒度回滚。
+- **平台审核形同虚设**：只要用户空间可写，"平台审核发布"这条约束就不成立。
+
+## 2. 新模型：只读快照挂载 + 内容哈希指针
+
+### 2.1 挂载（jail 单一真值）
+
+新增一条**语义独立于用户空间**的平台 ro 挂载（照 `platform/git` 的样子）：
+
+```
+宿主 <userSpaceRoot>/<fde>/platform/skills   →   容器 /run/erix/skills   （ro）
+```
+
+- 定义在 `portal/shared/jail-mounts.js` 的 `JAIL_MOUNTS`（key=`skills`，`runCwdAllowed:false`，`readOnly:true`）。
+- provisioner 的 `ensureUserSpaceMountDirs` 为每个 FDE 建宿主目录（root:root 0755，portal 独占写，FDE 只读穿越）。
+- `deploy/fde-proxy/server.js` 的字段级 allowlist 显式放行这条 ro bind（deny-by-default 下不列它 create 会被拒）。
+
+### 2.2 快照与指针（`skill-snapshot.js`）
+
+挂载根下**不是**平铺技能，而是「内容哈希快照 + active 指针」（否则没法回滚）：
+
+```
+<root>/active.json                ← {"active":"<hash>"}（原子切：tmp + rename）
+<root>/snapshots/<hash>/…         ← 内容哈希命名的不可变快照（一份 hash = 一份全量技能集）
+<root>/snapshots/<hash>/<slug>/…  ← 快照内每个技能一个 slug 目录（loader 扫的就是这一层）
+```
+
+- 权威模块：`portal/shared/skill-snapshot.js`（portal 写侧：`computeBundleHash` / `writeSnapshotBundle` / `activateSnapshot` / `readActiveHash` / `activeSnapshotDir`）。
+- 只读镜像：`runner/lib/skill-snapshot.js`（runner 读侧；跨镜像构建上下文不通，逐字镜像 + 测试钉同步，沿用 #586 `build-info.js` 先例）。
+- `writeSnapshotBundle`：tmp 目录 + rename 原子就位；同 hash 已存在 ⇒ 幂等不重写。
+- `activateSnapshot`：只认已存在的快照目录；tmp + rename 原子切 `active.json`。
+
+### 2.3 worker 关通道（`runner/worker.js`）
+
+loader 语义：`skillsDir` **一旦被传就只认那一个目录**（忽略 home / project / bundled）。所以 worker：
+
+- 传 `skillsDir = <挂载根>/snapshots/<active>`（`platformSkillsDir()` 从 `active.json` 解析），
+- **不传 `bundledDir`**。
+
+于是 `~/.erix/skills` 与 `<cwd>/.erix/skills` 两条用户通道**关闭**（C1 判据）。没有 active 快照时
+`platformSkillsDir()` 返回一个**不存在的路径** ⇒ loader 扫到零技能、通道仍是关的（绝不能传 `undefined`，
+否则 loader 回默认三目录、通道又开）。`STATION_SKILLS_DIR` 语义从「镜像内置目录」改为「平台技能挂载根」
+（默认容器 `/run/erix/skills`）。
+
+## 3. 市场改向（`portal/src/market.js`）
+
+- `materializeSkillsSnapshotForFde`：把某 FDE 当前**全量已装技能**（含停用）从库里读出来，拼 `<slug>/`
+  前缀成一份 bundle，`writeSnapshotBundle` + `activateSnapshot`。**按整个技能集重建一份快照**，不是按单技能写目录。
+- `installCapability` / `uninstallCapability`：先落账（DB 是唯一真相），事务提交后**重建快照**；
+  同集 ⇒ 同哈希 ⇒ 幂等；集变 ⇒ 新哈希就位 + active 切过去，**旧快照保留 ⇒ 可回滚**。
+- 启停只改库一行（`enabled`），**不动快照**（文件集不变）；停用项靠 `capabilities.json` 的 `enabled`
+  → worker 的 `excludeSkillIds` 拦装配（纵深防御）。
+- 旧的 `~/.erix/skills/<slug>/` 写侧函数（`writeSkillDir` / `skillsRootDir`）仅留**读兼容**，
+  但 loader 因 `skillsDir` 已覆盖而**不再看见它**——**旧装的东西现在不可见**（阶段1–3 的已知后果，见 §5）。
+
+## 4. 版本切换与回滚（C3）
+
+切一个 FDE 的技能版本 = 把 `active.json` 指向另一个已存在的 `<hash>` 目录：
+
+```
+node scripts/seed-platform-skills.mjs --src <dir> --root <userSpaceRoot>/<fde>/platform/skills [--no-activate]
+```
+
+- 种子里的 `--no-activate` 只灌新快照不切；随后手工改 `active.json` 或再跑一次不带 `--no-activate` 即切。
+- 因为 bind 的是 `<root>`（整目录），**指针在盘上**，`active.json` 一改 ⇒ **下一次 run 生效、容器不用重建**
+  （`docker inspect` 的 `State.StartedAt` 不变）。这是回滚的核心：新旧快照同在 `<root>/snapshots/` 下，
+  切 `active.json` 即可来回。
+
+## 5. 已知后果与运维注意
+
+- **现有容器需要重建一次才挂上新 bind**：docker 的 bind mount **只在创建容器时生效**
+  （`portal/src/provisioner.js` 的 create body）。已存在的 FDE 容器没有 `/run/erix/skills` 这条挂载 ⇒
+  worker 读不到快照 ⇒ 零技能。要拿到技能必须**重建一次容器**（reconcile/recreate）。这不是 #946 要自动解决的，
+  但升级时**必须**排一次全量重建。
+- **旧 `~/.erix/skills` 内容不再被装配**：老 FDE 里此前用户自装 / 市场旧装的 `~/.erix/skills/<slug>` 现在
+  被 loader 忽略（`skillsDir` 覆盖）。要让某技能重新可见，须经市场重新安装（→ 物化进平台快照）。
+- 镜像不再有 `/opt/erix/skills`（#946 删了 `COPY skills ./skills`）；初始平台技能作为种子放在
+  `deploy/platform-skills/`（目前 `github`），由 `scripts/seed-platform-skills.mjs` 灌成快照。
+
+## 6. 判据映射
+
+- **C1**（用户/项目通道关闭）：`runner/test/skills-channel.test.js`「用户/项目通道关闭」+「反证」两格
+  （单元级）；真机版从 run 的工具清单/日志断言。
+- **C2**（平台快照里的技能可见）：`skill-snapshot.test.js` 装配 + `skills-channel.test.js` github 种子。
+- **C3**（切 active 下次 run 生效、容器不重建）：`skill-snapshot.test.js`「切 active ⇒ activeSnapshotDir 跟变」
+  + 真机 `docker inspect` `State.StartedAt` 不变。
+- **C4**（变异自证）：去掉 worker 的 `skillsDir` 行 ⇒ `skills-channel.test.js`「源契约」格红 + 真机 C1 红。

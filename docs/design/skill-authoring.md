@@ -118,7 +118,7 @@ export async function ocr({ image }) {
 **⚠ 三条硬事实**：
 
 - **必须用 `import.meta.url` 定位包内文件**。loader 不 chdir、不把技能目录传给你；`process.cwd()` 是
-  **用户的项目目录**（`runner/skills/github/skill.mjs:121` 就是这个形状）。
+  **用户的项目目录**（`deploy/platform-skills/github/skill.mjs:121` 就是这个形状）。
 - **落盘文件是 0644，没有可执行位** ⇒ 不能 `./scripts/x.sh`，要 `bash scripts/x.sh` / `python3 …` / `node …`。
 - 子进程要自己设 `timeout` 并在超时后 `kill`：技能是 **in-process**，没有 per-tool 超时，hang 住会挂整个 run。
 
@@ -212,9 +212,10 @@ node -e "import('./skill.mjs').then(async m=>{
 # 2) 真跑一次执行体（用真实参数，别用假数据糊过去）
 node -e "import('./skill.mjs').then(m=>m.pdf_extract({path:'/tmp/sample.pdf'})).then(r=>console.log(r.slice(0,200)))"
 
-# 3) 让 loader 真的装配一次（与生产同一条路径）
+# 3) 让 loader 真的装配一次（生产路径：#946 后技能走平台快照，传 skillsDir 只认那一个目录）
+#   把 <pkg-parent> 换成你技能包的父目录（里面一个 slug 一个目录，等同快照里的 <hash>/ 层）
 node -e "import('erix-agent/tools').then(async m=>{
-  const b = await m.buildSkillTools({home:process.env.HOME, cwd:process.cwd(), bundledDir:null, builtinNames:[]});
+  const b = await m.buildSkillTools({home:process.env.HOME, cwd:process.cwd(), skillsDir:'<pkg-parent>', builtinNames:[]});
   console.log('tools:', b.tools.map(t=>t.name), 'errors:', b.errors);
 })"
 ```

@@ -1,7 +1,9 @@
 # 能力市场（技能市场）契约 — P0
 
-> 定位：**平台把「技能包」分发到 FDE 的 `~/.erix/skills/`，并把「模型怎么知道有这个东西」变成宿主侧
-> 确定性注入**。管理台负责发布/下线，工作台负责浏览/安装/启用。MCP 条目本期只留表结构与 `kind` 列，
+> 定位：**平台把「技能包」物化成按 FDE 授权的只读快照（`platform/skills` → 容器 `/run/erix/skills`，ro），
+> 并把「模型怎么知道有这个东西」变成宿主侧确定性注入**。管理台负责发布/下线，工作台负责浏览/安装/启用。
+> ⚠ **#946 起落点已改**：技能不再铺在 `~/.erix/skills/`，而是平台持有的内容哈希快照（旧目录仅留读兼容、
+> loader 已不再看见）——快照/指针/回滚见 `skill-snapshot-2026-11-29.md`。MCP 条目本期只留表结构与 `kind` 列，
 > **不做消费者**（runner 侧无 MCP 客户端，见 §9 不做清单）。
 >
 > 三层机制分开看（设计讨论 2026-11-16）：
@@ -97,7 +99,9 @@ CREATE TABLE fde_capability_installs (
 - **预算闸**（policy，不是 ops 参数，不开 env 旋钮）：单 FDE **启用**技能 ≤ 12 个（`MAX_ENABLED_SKILLS`），
   超了 409 `capability_budget_exceeded`。理由：每个工具 schema ≈ 200 token/轮（实测 `github_fetch` 730 B），
   技能是静态铺 schema，装多了每轮都付。
-- **卸载/停用不会回收镜像 bundled 技能**：bundled（`/opt/erix/skills`）不在市场管辖内。
+- **技能落平台只读快照，不再是镜像 bundled**（#946）：镜像已不 `COPY skills`（无 `/opt/erix/skills`）；
+  市场装/卸只重建 `<root>/snapshots/<hash>` 并原子切 `active.json`（旧 `~/.erix/skills` 写侧仅留读兼容，
+  loader 因 worker 传 `skillsDir` 已不读它）。启停不删文件（只改 `enabled`，靠 `excludeSkillIds` 拦装配）。
 - **漂移**：平台不做对账（`skills/` 属 FDE 自管内容，`user-space.md:553`）。用户手改/删了文件，
   DB 仍记「已装」；页面上给「重新安装」按钮。**不新增对账 reconciler**。
 
@@ -116,7 +120,7 @@ materializer 在 `buildFilePlan` 里新增一条（root:root 0644，与 `config.
       "when_to_use": "读、转、检查 PDF 时",
       "enabled": true,
       "tools": ["pdf_extract"],
-      "readme": "~/.erix/skills/pdf-tools/SKILL.md"
+      "readme": "/run/erix/skills/<active>/pdf-tools/SKILL.md"
     }
   ]
 }
@@ -187,7 +191,7 @@ materializer 在 `buildFilePlan` 里新增一条（root:root 0644，与 `config.
 - 版本回滚 UI（DB 已按版本存，但页面只给「重装当前版本」）。
 - 子进程隔离（技能仍是 in-process dynamic import，ADR-008）。
 - 按 FDE 的可见性/分配（全员可见）。
-- 任何对 `~/.erix/skills/` 的对账 reconciler。
+- 任何对平台技能快照的手工对账（快照由市场装卸时按全量技能集重建，非增量 reconciler）。
 - 工具预算的**自动**缩容（只做安装期拒绝，不做事后裁剪）。
 
 ## 10. 验收判据（P0 完成 = 全部成立）
