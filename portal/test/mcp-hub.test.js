@@ -799,3 +799,37 @@ test('#950⑧ 空闲时自然退出不经 killChild ⇒ 新一代开跑前必须
     `上一代的 stderr 不许污染新一代的错误摘要：${String(err.message)}`);
   await hub.shutdown();
 });
+
+// ---------------------------------------------------------------------------
+// HA-11（#946 2b 必修①）`listTools`：懒启动拿到清单，且与 callTool 复用同一个进程
+// ---------------------------------------------------------------------------
+test('HA-11 listTools 走同一条懒启动路径拿到 tools/list，且后续 callTool 复用同一进程', async () => {
+  const root = mkTmp('listtools');
+  const counter = counterPath(root);
+  const pool = new HubFakePool({ items: [mcpItem({ flags: ['--counter', counter] })] });
+  const hub = trackedHub({ pool, credsDir: credDirWith(), callTimeoutMs: 5000, closeGraceMs: 20 });
+
+  assert.deepEqual(hub.health('acme-search'), { state: 'absent', lastErrorCode: null, lastSeenAt: null });
+  const listed = await hub.listTools({ slug: 'acme-search' });
+  assert.ok(Array.isArray(listed.tools), `listTools 必须回 {tools:[...]}，实际 ${JSON.stringify(listed)}`);
+  assert.equal(listed.tools[0]?.name, 'echo', '假 server 的 tools/list 只回 echo');
+  const pid1 = hub.health('acme-search').pid;
+  assert.ok(Number.isInteger(pid1) && pid1 > 0, `listTools 后应有常驻 pid，实际 ${String(pid1)}`);
+
+  // 后续 callTool 必须复用同一个进程（同一条懒启动/进程池路径）
+  const r2 = await hub.callTool({ slug: 'acme-search', tool: 'echo', args: {} });
+  const pid2 = hub.health('acme-search').pid;
+  assert.equal(pid2, pid1, 'callTool 必须复用 listTools 懒启动的那个进程');
+  assert.match(JSON.stringify(r2), /tool=echo/);
+  assert.equal(hub.health('acme-search').state, 'ready');
+});
+
+test('HA-11b listTools 失败与 callTool 同口径：不重试、退避闸门拦住第二次', async () => {
+  const pool = new HubFakePool({ items: [mcpItem({ flags: ['--bad-init'] })] });
+  const hub = trackedHub({ pool, credsDir: credDirWith(), callTimeoutMs: 2000, closeGraceMs: 20 });
+  const err = await hub.listTools({ slug: 'acme-search' }).then(() => null, (e) => e);
+  assert.ok(err, '握手失败时 listTools 必须报错');
+  assert.ok(err.code, `错误必须带稳定 code，实际 ${String(err?.code)}`);
+  const e2 = await hub.listTools({ slug: 'acme-search' }).then(() => null, (e) => e);
+  assert.equal(e2.code, HUB_ERRORS.BACKOFF, `第二次应被退避闸门拦住，实际 ${String(e2?.code)}`);
+});

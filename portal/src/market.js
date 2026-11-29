@@ -1858,6 +1858,19 @@ export async function mcpSecretsReadyMap(pool, fdeId, itemIds) {
   return bad;   // item_id → 缺的槽位名（空 = ready）
 }
 
+/**
+ * 某 hub 条目的 `manifest.tools_cache` 是否为空（#946 2b 必修①惰性补齐的判据）。
+ * 空 = 无行 / manifest 非对象 / `tools_cache` 非数组或长度为 0。只读不改。
+ */
+export async function toolsCacheIsEmpty({ pool, slug }) {
+  const r = await pool.query(
+    `SELECT manifest->'tools_cache' AS tools_cache FROM capability_items WHERE slug = $1 AND kind = 'mcp'`, [slug]);
+  const row = r.rows?.[0];
+  if (!row) return false;   // 条目不存在 ⇒ 不当作「需补齐」（交给主流程去报错）
+  const tc = asJson(row.tools_cache, null);
+  return !(Array.isArray(tc) && tc.length > 0);
+}
+
 /** §6.6 元数据回填：runner 连上某个 server 后把 tools 报回来。 */
 export async function recordToolsCache({ pool, slug, tools }) {
   if (!Array.isArray(tools) || tools.length > 200) throw bad('tools 必须是 ≤200 条的数组', { field: 'tools' }, 'tools must be an array of at most 200 entries');

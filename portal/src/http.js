@@ -6085,6 +6085,18 @@ async function handleInternal(req, res, ctx, url) {
       return sendJson(res, 403, { ok: false, error: { code: 'capability_policy_denied', reason: verdict.reason } });
     }
     const hub = ctx.mcpHub ?? mcpHubLib.getSharedMcpHub({ pool: ctx.pool, log: (level, msg, fields) => ctx.log?.[level ?? 'info']?.(`[mcp-hub] ${msg} ${JSON.stringify(fields ?? {})}`) });
+    // #946 2b 必修①：平台常驻条目永不 spawn、缓存永远为空 ⇒ 在**这次授权后的 hub 调用前**
+    // 惰性补齐一次（缓存非空则跳过）。失败只记日志，不影响主流程；错误不带凭据。
+    try {
+      if (typeof hub.listTools === 'function' && await market.toolsCacheIsEmpty({ pool: ctx.pool, slug })) {
+        const { tools } = await hub.listTools({ slug });
+        if (Array.isArray(tools) && tools.length > 0) {
+          await market.recordToolsCache({ pool: ctx.pool, slug, tools });
+        }
+      }
+    } catch (err) {
+      ctx.log?.warn?.(`[mcp-hub] tools_cache 惰性补齐失败（忽略）：${slug}: ${String(err?.code ?? '')} ${String(err?.message ?? err)}`);
+    }
     try {
       const result = await hub.callTool({ slug, tool, args: body?.args ?? {} });
       // 成功审计同样**不记 args、不记结果正文**（只记形状：谁、哪个 server、哪个工具、成不成、多久）。

@@ -636,6 +636,37 @@ export function createMcpHub(options = {}) {
   }
 
   /**
+   * 一次 `tools/list`（issue #946 阶段 2b 必修①）：走与 `callTool` **同一条**懒启动/进程池路径
+   * （`ensureReadyLocked` 一带），让平台常驻条目也能拿到工具清单并回填 `manifest.tools_cache`。
+   * 与 `callTool` 同口径：失败不重试、错误脱敏且不含凭据；超时用条目自己的 `timeout_ms`。
+   * @returns {Promise<{tools: Array<object>}>} 形状与 stdio `tools/list` 的 result 一致
+   */
+  async function listTools({ slug } = {}) {
+    const key = String(slug ?? '');
+    if (!key) throw hubError(HUB_ERRORS.ITEM_NOT_FOUND, '缺少 slug');
+    if (hubClosed) throw hubError(HUB_ERRORS.CLOSED, 'MCP hub 已关闭');
+    const e = entryFor(key);
+    const spec = await loadServerSpec({ pool, slug: key });
+    return withLock(e, async () => {
+      if (hubClosed) throw hubError(HUB_ERRORS.CLOSED, 'MCP hub 已关闭');
+      try {
+        await ensureReadyLocked(e, spec);
+        const result = await request(e, 'tools/list', {}, spec.timeoutMs ?? callTimeoutMs);
+        e.lastSeenAt = new Date(now()).toISOString();
+        e.lastErrorCode = null;
+        return { tools: Array.isArray(result?.tools) ? result.tools : [] };
+      } catch (err) {
+        e.lastErrorCode = err.code ?? HUB_ERRORS.UNREACHABLE;
+        e.lastFailureAt = new Date(now()).toISOString();
+        // 与 callTool 同口径：进程死了/卡住 ⇒ 整组回收，下次调用再起（本次不重试）。
+        if (e.child) await killChild(e, hubError(HUB_ERRORS.UNREACHABLE, 'MCP listTools 失败，进程已回收'));
+        e.state = 'failed';
+        throw err;
+      }
+    });
+  }
+
+  /**
    * 管理面用（阶段 3）：`{ state, lastErrorCode, lastSeenAt, pid? }`。
    * ⚠ `state` **如实反映进程表实**：child 在但已 exit ⇒ `exited`（而不是继续报 `ready`）——
    * 否则运维看管理面会得到一个与事实相反的答案（runner `mcp-client.js:455` 同口径）。
@@ -673,7 +704,7 @@ export function createMcpHub(options = {}) {
     }
   }
 
-  return { callTool, health, shutdown, healthAll: () => [...entries.keys()].map((s) => ({ slug: s, ...health(s) })) };
+  return { callTool, listTools, health, shutdown, healthAll: () => [...entries.keys()].map((s) => ({ slug: s, ...health(s) })) };
 }
 
 /** stdio 子进程 env：白名单 + 槽位值（`ERIX_*`/`STATION_*` 不传，runner §10.9 同口径）。 */

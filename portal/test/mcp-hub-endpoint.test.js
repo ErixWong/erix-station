@@ -307,3 +307,79 @@ test('EP-8 slug 非法 ⇒ 400 且不碰 hub；缺 tool ⇒ 400；无 token ⇒ 
   const noAuth = await s.call({ slug: 'acme-search', tool: 'echo' }, { tokenOverride: '' });
   assert.equal(noAuth.status, 401);
 });
+
+// ---------------------------------------------------------------------------
+// EP-9（#946 2b 必修①）平台常驻条目缓存为空 ⇒ 一次成功调用后 tools_cache 被回填
+// 用**假 hub + 假 pool**：断言 listTools 被调用一次、recordToolsCache 的 UPDATE 被调用且形状正确。
+// ---------------------------------------------------------------------------
+test('EP-9 缓存为空的 hub 条目 ⇒ 一次成功调用后 tools_cache 被惰性回填（假 hub + 假 pool）', async () => {
+  const { pool, token } = makePool({ items: [mcpItem({ manifest: { transport: 'stdio', command: process.execPath, args: [] } })] });
+  const base = pool.query.bind(pool);
+  let cachedTools = [];                 // 初始 tools_cache 为空
+  const recorded = [];
+  pool.query = async (sql, params = []) => {
+    const s = String(sql).replace(/\s+/g, ' ').trim();
+    if (/^SELECT manifest->'tools_cache' AS tools_cache FROM capability_items WHERE slug = \$1 AND kind = 'mcp'$/.test(s)) {
+      return { rows: [{ tools_cache: cachedTools }] };
+    }
+    if (s.startsWith("UPDATE capability_items SET manifest = jsonb_set") && s.includes("'{tools_cache}'")) {
+      const clean = JSON.parse(params[1]);
+      recorded.push({ slug: params[0], tools: clean });
+      cachedTools = clean;
+      return { rows: [{ id: 'item-acme-search', slug: params[0] }] };
+    }
+    return base(sql, params);
+  };
+  let listCalls = 0;
+  const fakeHub = {
+    callTool: async () => ({ content: [{ type: 'text', text: 'ok' }] }),
+    listTools: async ({ slug }) => {
+      listCalls += 1;
+      assert.equal(slug, 'acme-search');
+      return { tools: [{ name: 'echo', description: '回显', inputSchema: { type: 'object' } }] };
+    },
+    health: () => ({ state: 'ready' }),
+    shutdown: async () => {},
+  };
+  const staticDir = mkTmp('static');
+  const server = createServer({ pool, mcpHub: fakeHub, config: { ...BASE_CONFIG, cookie: cookieSettings('dev-mcp-hub', 604800), staticDir }, log: { warn() {}, info() {}, error() {}, debug() {} } });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const base2 = `http://127.0.0.1:${server.address().port}`;
+  cleanups.push(async () => { server.closeAllConnections?.(); await new Promise((r) => server.close(r)); });
+
+  const res = await fetch(`${base2}/api/internal/mcp/hub/call`, {
+    method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ slug: 'acme-search', tool: 'echo', args: {} }),
+  });
+  assert.equal(res.status, 200, `应 200，实为 ${String(res.status)} ${await res.text().catch(() => '')}`);
+  assert.equal(listCalls, 1, 'listTools 应被调用恰好一次');
+  assert.equal(recorded.length, 1, 'recordToolsCache 的 UPDATE 应被调用恰好一次');
+  assert.equal(recorded[0].slug, 'acme-search');
+  assert.deepEqual(recorded[0].tools, [{ name: 'echo', description: '回显', inputSchema: { type: 'object' } }]);
+});
+
+test('EP-10 缓存非空的 hub 条目 ⇒ 不再调 listTools（惰性补齐只在空缓存时发生）', async () => {
+  const { pool, token } = makePool({ items: [mcpItem({ manifest: { transport: 'stdio', command: process.execPath, args: [] } })] });
+  const base = pool.query.bind(pool);
+  const cachedTools = [{ name: 'echo', description: '', inputSchema: { type: 'object' } }];
+  let updates = 0;
+  pool.query = async (sql, params = []) => {
+    const s = String(sql).replace(/\s+/g, ' ').trim();
+    if (/^SELECT manifest->'tools_cache' AS tools_cache FROM capability_items WHERE slug = \$1 AND kind = 'mcp'$/.test(s)) {
+      return { rows: [{ tools_cache: cachedTools }] };
+    }
+    if (s.startsWith("UPDATE capability_items SET manifest = jsonb_set") && s.includes("'{tools_cache}'")) { updates += 1; return { rows: [{ id: 'x', slug: params[0] }] }; }
+    return base(sql, params);
+  };
+  let listCalls = 0;
+  const fakeHub = { callTool: async () => ({ content: [] }), listTools: async () => { listCalls += 1; return { tools: [] }; }, health: () => ({ state: 'ready' }), shutdown: async () => {} };
+  const staticDir = mkTmp('static');
+  const server = createServer({ pool, mcpHub: fakeHub, config: { ...BASE_CONFIG, cookie: cookieSettings('dev-mcp-hub', 604800), staticDir }, log: { warn() {}, info() {}, error() {}, debug() {} } });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const base2 = `http://127.0.0.1:${server.address().port}`;
+  cleanups.push(async () => { server.closeAllConnections?.(); await new Promise((r) => server.close(r)); });
+  const res = await fetch(`${base2}/api/internal/mcp/hub/call`, { method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ slug: 'acme-search', tool: 'echo', args: {} }) });
+  assert.equal(res.status, 200);
+  assert.equal(listCalls, 0, '缓存非空 ⇒ 不该再调 listTools');
+  assert.equal(updates, 0, '缓存非空 ⇒ 不该再写 recordToolsCache');
+});
