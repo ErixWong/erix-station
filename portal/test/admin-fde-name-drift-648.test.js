@@ -1,0 +1,164 @@
+// issue #648 交付①（判据）：`listUsers` 每行带 `fde_name_drift:{ok, reasons[]}`，
+// 让 `users.fde_name` 被改名后、5 张表里嵌着旧名的值**立刻可见**（改名不做 DB 触发器，改为可见）。
+//
+// 取证边界（照工单里活库实测的值形状，不自行推断）：
+//   - containers.container_name = 'fde-' || users.fde_name（且 containers.fde_name 同值），user_id → users.id
+//   - fde_networks.network_name = 'fde-' || users.fde_name；主键 fde_id = users.id
+//   - fde_llm_bindings.key_alias = 'fde-' || users.fde_name；fde_id = users.id
+//   - port_allocations.hostname LIKE users.fde_name || '-p-%'；fde_id = users.id，有 released_at
+//   - fde_offboarding.fde_name = users.fde_name；fde_id = users.id
+//   - usage_ledger.key_alias 是历史账 ⇒ 豁免（listUsers 根本不查它）；已释放端口同样豁免。
+//
+// 手法（docs/testing.md §2.1）：注入 fake pool，零真 DB。fake 的红线：
+//   **只按 SQL join 回原始行**（u.fde_name 与表里存的那一列），**判定全在产品 JS**——
+//   这样「把某表判据删掉 ⇒ 对应格红」这类变异能被单测直接抓死；port 分支**照 SQL 说的做**
+//   （SQL 里写了 released_at IS NULL 才筛未释放行），产品删掉那半 SQL ⇒ 已释放旧名行就露出来 ⇒ 格 C 红。
+import test from 'node:test';
+import assert from 'node:assert/strict';
+
+import { listUsers } from '../src/admin.js';
+
+const A_ID = '648d0000-0000-4000-8000-0000000000a1';
+
+/** listUsers 主查询要回的行（safeUser 只读点名列，其余 `?? null` / `=== true` 兜底）。 */
+function baseRow(u) {
+  return {
+    id: u.id, login: u.login, display_name: u.display_name ?? u.login,
+    email: u.email ?? null, role: u.role ?? 'fde', fde_name: u.fde_name ?? null,
+    auth_source: u.auth_source ?? 'local', status: u.status ?? 'active',
+    created_at: u.created_at ?? new Date(), last_activity_at: null, last_login_at: null,
+  };
+}
+
+class DriftPool {
+  /**
+   * @param users [{id, login, fde_name}]
+   * @param tables {containers:[{user_id,container_name}], networks:[{fde_id,network_name}],
+   *   bindings:[{fde_id,key_alias}], ports:[{fde_id,hostname,released_at}],
+   *   offboardings:[{fde_id,fde_name}], usageLedger:[{fde_id,key_alias}]}
+   */
+  constructor(users, tables = {}) {
+    this.users = users;
+    this.containers = tables.containers ?? [];
+    this.networks = tables.networks ?? [];
+    this.bindings = tables.bindings ?? [];
+    this.ports = tables.ports ?? [];
+    this.offboardings = tables.offboardings ?? [];
+    this.usageLedger = tables.usageLedger ?? [];
+    this.statements = [];
+  }
+
+  /** joined 原始行：只回 `{user_id, name(当前名), actual(表里存的那一列)}`；名字为空的用户按 SQL 的 WHERE 被滤掉。 */
+  #join(rows, idKey, valueFn) {
+    const byId = new Map(this.users.map((u) => [u.id, u]));
+    return rows
+      .map((r) => ({ u: byId.get(r[idKey]), actual: valueFn(r) }))
+      .filter(({ u }) => u && u.fde_name != null)
+      .map(({ u, actual }) => ({ user_id: u.id, name: u.fde_name, actual }));
+  }
+
+  async query(sql, params = []) {
+    const text = String(sql);
+    this.statements.push({ sql: text, params });
+
+    // listUsers 主查询（带 ORDER BY users.created_at）——漂移体检的 join 查询没有这段 ORDER BY，不会误命中。
+    if (/FROM users/.test(text) && /ORDER BY users\.created_at/.test(text)) {
+      return { rows: this.users.map(baseRow) };
+    }
+    if (/JOIN containers c/.test(text)) {
+      return { rows: this.#join(this.containers, 'user_id', (c) => c.container_name) };
+    }
+    if (/JOIN fde_networks n/.test(text)) {
+      return { rows: this.#join(this.networks, 'fde_id', (n) => n.network_name) };
+    }
+    if (/JOIN fde_llm_bindings b/.test(text)) {
+      return { rows: this.#join(this.bindings, 'fde_id', (b) => b.key_alias) };
+    }
+    if (/JOIN port_allocations p/.test(text)) {
+      // fake 按 SQL 说的做：只有 SQL 里写了 released_at IS NULL 才筛未释放行（产品删这半 ⇒ 已释放旧名露出）。
+      const rows = /released_at IS NULL/.test(text)
+        ? this.ports.filter((p) => p.released_at == null)
+        : this.ports;
+      return { rows: this.#join(rows, 'fde_id', (p) => p.hostname) };
+    }
+    if (/JOIN fde_offboarding o/.test(text)) {
+      return { rows: this.#join(this.offboardings, 'fde_id', (o) => o.fde_name) };
+    }
+    // usage_ledger：产品**不该**查它（历史账豁免）。真查了就带回旧名行（会进 reasons ⇒ 误报被抓）。
+    if (/FROM usage_ledger/.test(text)) {
+      return { rows: this.#join(this.usageLedger, 'fde_id', (l) => l.key_alias) };
+    }
+    return { rows: [] };
+  }
+}
+
+const driftOf = (items, id) => items.find((x) => x.id === id)?.fde_name_drift;
+const tablesOf = (drift) => drift.reasons.map((r) => r.table);
+
+test('#648 格A 值全一致 ⇒ ok:true、reasons 空（反向格，防恒红）', async () => {
+  const pool = new DriftPool(
+    [{ id: A_ID, login: 'alice', fde_name: 'alice' }],
+    {
+      containers: [{ user_id: A_ID, container_name: 'fde-alice' }],
+      networks: [{ fde_id: A_ID, network_name: 'fde-alice' }],
+      bindings: [{ fde_id: A_ID, key_alias: 'fde-alice' }],
+      ports: [{ fde_id: A_ID, hostname: 'alice-p-8001', released_at: null }],
+    },
+  );
+  const { items } = await listUsers(pool);
+  const drift = driftOf(items, A_ID);
+  assert.ok(drift, 'listUsers 的每行必须带 fde_name_drift');
+  assert.equal(drift.ok, true);
+  assert.deepEqual(drift.reasons, []);
+});
+
+test('#648 格B 只改 users.fde_name（模拟改名）⇒ ok:false，且点名 containers 与 fde_networks', async () => {
+  // 改名：users.fde_name 变 'alice-new'，但 containers/networks 里嵌的还是旧名 'alice'。
+  const pool = new DriftPool(
+    [{ id: A_ID, login: 'alice', fde_name: 'alice-new' }],
+    {
+      containers: [{ user_id: A_ID, container_name: 'fde-alice' }],
+      networks: [{ fde_id: A_ID, network_name: 'fde-alice' }],
+    },
+  );
+  const { items } = await listUsers(pool);
+  const drift = driftOf(items, A_ID);
+  assert.equal(drift.ok, false);
+  const tables = tablesOf(drift);
+  assert.ok(tables.includes('containers'), `reasons 必须点名 containers（实得 ${JSON.stringify(tables)}）`);
+  assert.ok(tables.includes('fde_networks'), `reasons 必须点名 fde_networks（实得 ${JSON.stringify(tables)}）`);
+  const c = drift.reasons.find((r) => r.table === 'containers');
+  assert.equal(c.expected, 'fde-alice-new');
+  assert.equal(c.actual, 'fde-alice');
+});
+
+test('#648 格C 豁免格：usage_ledger 旧名 + 已释放端口旧名 ⇒ 仍 ok:true', async () => {
+  const pool = new DriftPool(
+    [{ id: A_ID, login: 'alice', fde_name: 'alice' }],
+    {
+      // 一致的活动容器（证明这不是「整表为空才 ok:true」）。
+      containers: [{ user_id: A_ID, container_name: 'fde-alice' }],
+      // 历史账：key_alias 是旧名，但它绝不该被 listUsers 查询。
+      usageLedger: [{ fde_id: A_ID, key_alias: 'fde-alice-old' }],
+      // 已释放端口：hostname 嵌旧名，但 released_at 非空 ⇒ 豁免。
+      ports: [{ fde_id: A_ID, hostname: 'alice-old-p-8001', released_at: new Date('2026-01-01') }],
+    },
+  );
+  const { items } = await listUsers(pool);
+  const drift = driftOf(items, A_ID);
+  assert.equal(drift.ok, true, `历史账 / 已释放端口不得因改名标红（实得 reasons=${JSON.stringify(drift.reasons)}）`);
+  assert.deepEqual(drift.reasons, []);
+  // 反向护栏：确认真跑过 listUsers 且**没去查** usage_ledger（查了就等于把历史账算成漂移）。
+  assert.ok(
+    !pool.statements.some((s) => /FROM usage_ledger/.test(s.sql)),
+    'listUsers 不该查 usage_ledger（历史账豁免）',
+  );
+});
+
+test('#648 格D fde_name IS NULL ⇒ ok:true、reasons 空', async () => {
+  const pool = new DriftPool([{ id: A_ID, login: 'ghost', fde_name: null }], {});
+  const { items } = await listUsers(pool);
+  const drift = driftOf(items, A_ID);
+  assert.equal(drift.ok, true);
+  assert.deepEqual(drift.reasons, []);
+});
