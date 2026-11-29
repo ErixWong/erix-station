@@ -500,3 +500,78 @@ export async function run() { return 'ok'; }
   assert.ok(err2, '模块级定时器必须被拒');
   assert.equal(err2.code, 'capability_package_shape');
 });
+
+// ---------------------------------------------------------------------------
+// #946 阶段 2b：平台常驻（resident='platform' ⇒ transport:'hub'、FDE 侧零槽位/零凭据）
+// ---------------------------------------------------------------------------
+
+/** 带 SQL 流水的 fake：用于断言「hub 条目根本不碰凭据表」。 */
+class RecordingMcpFake extends McpFake {
+  constructor() { super(); this.sqlLog = []; }
+  async query(sql, params) {
+    this.sqlLog.push(String(sql).replace(/\s+/g, ' ').trim());
+    return super.query(sql, params);
+  }
+}
+
+test('#946 平台常驻：resident=platform 不得声明槽位（校验 400），resident=fde 仍 409', () => {
+  // 声明了槽位的 platform-resident ⇒ 400（平台凭据不进参数表）
+  let err;
+  try { validateMcpFields(MCP_FIELDS('plat', { resident: 'platform' }), { requireAll: true }); } catch (e) { err = e; }
+  assert.ok(err, 'platform-resident 且声明了槽位必须被拒');
+  assert.equal(err.code, 'validation_failed');
+  assert.equal(err.httpStatus, 400);
+  assert.equal(err.details.field, 'slots');
+
+  // 零槽位的 platform-resident ⇒ 合法，且 resident 进 manifest（读面据此选 hub）
+  const ok = validateMcpFields(MCP_FIELDS('plat', { resident: 'platform', slots: [] }), { requireAll: true });
+  assert.equal(ok.manifest.resident, 'platform');
+
+  // 其它值（如 'fde'）仍 capability_kind_unsupported 409（错误码不变）
+  let err2;
+  try { validateMcpFields(MCP_FIELDS('plat', { resident: 'fde', slots: [] }), { requireAll: true }); } catch (e) { err2 = e; }
+  assert.ok(err2, "resident='fde' 必须仍被拒");
+  assert.equal(err2.code, 'capability_kind_unsupported');
+  assert.equal(err2.httpStatus, 409);
+});
+
+test('#946 平台常驻：list 面 transport=hub/slots=[]/command=null，resolve 面对 hub 不查 param_values', async () => {
+  const pool = new RecordingMcpFake();
+  const fde = { id: 'fde-1', name: 'alice' };
+
+  // 平台常驻条目：无槽位，transport 仍按平台实际（stdio+command）发布；读面会改写成 hub。
+  const it = await publishItem({ pool, fields: MCP_FIELDS('plat', { resident: 'platform', slots: [] }) });
+  await setItemState({ pool, itemId: it.id, state: 'published' });
+  await installCapability({ pool, config: tmpConfig().config, fde, slug: 'plat' });
+  await setCapabilityEnabled({ pool, fde, slug: 'plat', enabled: true });
+  // 哨兵：即便库里有值行，hub 也不该把它读出来（这里直接塞进 fake 的 values 表）。
+  pool.values.set(`${it.id}|SENTINEL|global|`, {
+    item_id: it.id, name: 'SENTINEL', scope: 'global', fde_id: null, value_plain: 'PLAINTEXT_SECRET_XYZ',
+    updated_by: null, updated_at: new Date(),
+  });
+
+  const listed = await listMcpServersForFde(pool, fde.id);
+  assert.equal(listed.length, 1);
+  const s = listed[0];
+  assert.equal(s.name, 'plat');
+  assert.equal(s.transport, 'hub', '平台常驻必须改写为 hub 传输');
+  assert.deepEqual(s.slots, [], 'FDE 侧零槽位');
+  assert.equal(s.command, null, 'hub 不下发 command');
+  assert.deepEqual(s.args, []);
+  assert.equal(s.url, null);
+  assert.equal(s.resident, 'platform');
+
+  // resolve 面：hub 条目 values 恒空、绝不进 missing，且不查 capability_param_values。
+  pool.sqlLog.length = 0;
+  const resolved = await resolveMcpServersForFde({ pool, fde });
+  assert.deepEqual(resolved.servers.map((x) => x.name), ['plat']);
+  assert.deepEqual(resolved.servers[0].values, {}, 'hub 不下发任何凭据值');
+  assert.deepEqual(resolved.missing, [], 'hub 本就没有槽位，绝不进 missing');
+  assert.equal(resolved.servers[0].transport, 'hub');
+  assert.ok(
+    !resolved.servers[0].values || Object.keys(resolved.servers[0].values).length === 0,
+    '哨兵值绝不允许出现在 hub 条目的 values 里');
+  assert.ok(
+    !pool.sqlLog.some((q) => q.includes('capability_param_values')),
+    `hub 条目不得查 capability_param_values，实际 SQL:\n${pool.sqlLog.join('\n')}`);
+});

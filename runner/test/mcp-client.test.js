@@ -664,3 +664,52 @@ test('MC-25 pool.registerTools 之后 pool.list() 与 status 都反映新工具'
   assert.equal(pool.list()[0].toolCount, 0, 'registerTools 必须能清空（缓存回填是覆盖语义）');
   await pool.closeAll();
 });
+
+// ---------------------------------------------------------------------------
+// #946 阶段 2b：hub 传输（不 spawn、不读凭据，callTool 走 hubCall，失败不重试）
+// ---------------------------------------------------------------------------
+
+const hubServer = {
+  name: 'plat', transport: 'hub', exposure: 'direct', lifecycle: 'run', timeout_ms: 2_000,
+  slots: [], // hub 零槽位
+  tools: [{ name: 'echo', description: '回声', inputSchema: { type: 'object' } }],
+};
+
+test('#946 hub callTool 不 spawn（spawnImpl 零调用）且走 hubCall，结果沿用同一套整形', async () => {
+  const spawnCalls = [];
+  const spawnImpl = (...a) => { spawnCalls.push(a); return new EventEmitter(); };
+  const hubCalls = [];
+  const hubCall = async (payload) => {
+    hubCalls.push(payload);
+    return { content: [{ type: 'text', text: `hub:${payload.tool}:${payload.slug}` }] };
+  };
+  const pool = createMcpPool({ servers: [hubServer], spawnImpl, hubCall, runId: 'r1' });
+  assert.equal(spawnCalls.length, 0, 'hub server 不得在装配期 spawn');
+  const out = await pool.get('plat').callTool('echo', { text: 'hi' });
+  assert.equal(spawnCalls.length, 0, 'hub callTool 绝不 spawn 子进程');
+  assert.equal(hubCalls.length, 1, 'callTool 必须走 hubCall');
+  assert.deepEqual(hubCalls[0], { slug: 'plat', tool: 'echo', args: { text: 'hi' } });
+  assert.equal(out.isError, false);
+  assert.ok(out.text.includes('hub:echo:plat'), `hub 结果需经同一套整形：${out.text}`);
+  assert.equal(out.truncated, false);
+  await pool.closeAll();
+});
+
+test('#946【反向】hubCall 抛错 ⇒ 调用失败、不重试（hubCall 只 1 次）、错误不含 args', async () => {
+  const spawnCalls = [];
+  const spawnImpl = (...a) => { spawnCalls.push(a); return new EventEmitter(); };
+  let n = 0;
+  // 现实里 worker 造的 message 只取平台回的错误码（`{ok:false,error:{code}}`），**不含 args**；
+  // 本格验的是：客户端自己不得把 args 拼进错误。args 里埋哨兵，拼了就红。
+  const hubCall = async () => { n += 1; throw new Error('mcp_hub_error:upstream_unreachable'); };
+  const pool = createMcpPool({ servers: [hubServer], spawnImpl, hubCall, runId: 'r1' });
+  let caught;
+  try {
+    await pool.get('plat').callTool('echo', { secret: 'CANARY_ARG_946' });
+  } catch (e) { caught = e; }
+  assert.ok(caught, 'hubCall 抛错必须向上招（与 stdio 不可达同口径，不吞成结果）');
+  assert.equal(n, 1, 'hubCall 失败不得重试（与 tools/call 同口径），只能被调 1 次');
+  assert.equal(spawnCalls.length, 0);
+  assert.ok(!String(caught.message).includes('CANARY_ARG_946'), `错误不得漏出 args：${caught.message}`);
+  await pool.closeAll();
+});
