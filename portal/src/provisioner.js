@@ -670,8 +670,11 @@ export function detectStaleProxyMount(data) {
 function parseReasonDest(reason) {
   const m1 = /^bind destination not under container home: (\S+)$/.exec(reason);
   if (m1) return m1[1];
-  // `<src>:<dest>[:<mode>]`，src / dest 都是绝对路径（不含冒号），mode 可选（`ro`/`rw`/空）
-  const m2 = /^bind mode must be "[^"]*" or empty: \/[^:]+:(\/[^:]+)(?::\w*)?$/.exec(reason);
+  // `<src>:<dest>[:<mode>]`，src / dest 都是绝对路径（不含冒号），mode 是**闭集** `ro|rw`（可缺省）。
+  // ⚠ mode 段不能写成 `\w*`（评审 `cp-2611300704-xc4awm` 必修）：那样 `/run/erix/skills:foo` 会被
+  // 拆成「dest=/run/erix/skills + mode=foo」⇒ 一个**带冒号的路径**被误认成固定目标。proxy 只认
+  // `ro`/`rw`（`bind mode must be "rw" or empty` 这条 reason 自己就说明了），所以这里也照闭集收窄。
+  const m2 = /^bind mode must be "[^"]*" or empty: \/[^:]+:(\/[^:]+)(?::(?:ro|rw))?$/.exec(reason);
   if (m2) return m2[1];
   return null;
 }

@@ -164,6 +164,26 @@ test('#960b-A3: 前缀碰撞不算（`/run/erix/skills-extra` 不是 `/run/erix/
   assert.deepEqual(real, { dest: '/run/erix/skills' });
 });
 
+test('#960b-A4: mode 段是闭集 `ro|rw`——带冒号的路径不得被拆成「固定目标 + mode」', () => {
+  // 评审 `cp-2611300704-xc4awm` 必修：`(?::\w*)?` 会把 `/run/erix/skills:foo` 拆成
+  // dest=/run/erix/skills + mode=foo ⇒ 带冒号的路径被误认成固定目标。proxy 只认 ro/rw。
+  const colonPath = detectStaleProxyMount({
+    error: 'create_policy_denied',
+    reasons: ['bind mode must be "rw" or empty: /srv/x:/run/erix/skills:foo'],
+  });
+  assert.equal(colonPath, null, '`…:/run/erix/skills:foo` 不得被认成固定目标');
+
+  // 三种合法形态都必须认（ro / rw / 缺省 mode）
+  for (const reason of [
+    'bind mode must be "rw" or empty: /srv/x:/run/erix/skills:ro',
+    'bind mode must be "rw" or empty: /srv/x:/run/erix/skills:rw',
+    'bind mode must be "rw" or empty: /srv/x:/run/erix/skills',
+  ]) {
+    assert.deepEqual(detectStaleProxyMount({ error: 'create_policy_denied', reasons: [reason] }),
+      { dest: '/run/erix/skills' }, `应认出：${reason}`);
+  }
+});
+
 // ---------------------------------------------------------------------------
 // 格B：端到端（onboardFde）——错误码与可执行提示
 // ---------------------------------------------------------------------------
