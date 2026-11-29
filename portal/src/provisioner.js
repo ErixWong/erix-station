@@ -376,6 +376,12 @@ export function buildContainerConfig({
         ? [] : [`ERIX_RUN_DATA_TTL_HOURS=${passthroughRunnerEnvValue('ERIX_RUN_DATA_TTL_HOURS')}`]),
       ...(passthroughRunnerEnvValue('ERIX_ARCHIVE_TTL_HOURS') === undefined
         ? [] : [`ERIX_ARCHIVE_TTL_HOURS=${passthroughRunnerEnvValue('ERIX_ARCHIVE_TTL_HOURS')}`]),
+      // issue #579 里程碑③（watchdog / shell 保活）腿②：同口径透传；与 ERIX_SHELL_MAX_TIMEOUT_MS 的
+      // 配置关系（watchdog 盖过 shell 上限、liveness 钳 ≤60s）由 runner 侧不变式把关，这里不改值。
+      ...(passthroughRunnerEnvValue('ERIX_AGENTD_WATCHDOG_MS') === undefined
+        ? [] : [`ERIX_AGENTD_WATCHDOG_MS=${passthroughRunnerEnvValue('ERIX_AGENTD_WATCHDOG_MS')}`]),
+      ...(passthroughRunnerEnvValue('ERIX_SHELL_LIVENESS_MS') === undefined
+        ? [] : [`ERIX_SHELL_LIVENESS_MS=${passthroughRunnerEnvValue('ERIX_SHELL_LIVENESS_MS')}`]),
     ],
     Labels: { 'station.managed': 'true', 'fde.name': fdeName, 'station.stack': stackId, ...labels },
     HostConfig: {

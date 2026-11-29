@@ -285,6 +285,12 @@ services:
       ERIX_MAX_PENDING_EVENTS: ${ERIX_MAX_PENDING_EVENTS:-}
       ERIX_RUN_DATA_TTL_HOURS: ${ERIX_RUN_DATA_TTL_HOURS:-}
       ERIX_ARCHIVE_TTL_HOURS: ${ERIX_ARCHIVE_TTL_HOURS:-}
+      # issue #579（里程碑③）：watchdog / shell 保活心跳两旋钮。三腿与口径同里程碑①（默认段留空，
+      # 默认唯一真值在 runner：watchdog 300s 在 `runner/agentd.js`，liveness 30s 在 `runner/lib/shell-tools.js`）。
+      # ⚠ 两者与已接的 `ERIX_SHELL_MAX_TIMEOUT_MS` 有配置关系（#288）：watchdog 必须盖过 shell 超时上限，
+      #   liveness 钳到 ≤60s —— 钳制与启动不变式都在 runner 侧，透传链**不改值不提前判**；关系详见 docs/env.md。
+      ERIX_AGENTD_WATCHDOG_MS: ${ERIX_AGENTD_WATCHDOG_MS:-}
+      ERIX_SHELL_LIVENESS_MS: ${ERIX_SHELL_LIVENESS_MS:-}
       # 会话自动改名开关。**默认关（2026-10-21 决策者拍：对齐 issue #114）**——默认标题 = 首条用户提问截断，
       # 要换成模型起的名字由用户自己点「AI 改名」。#114 把代码默认改成关（省 token）时漏改了这一行（它出自
       # #88 修订 `125eae9`，那时生成还在 worker 侧），于是「默认关」在任何 compose 部署上从未生效。

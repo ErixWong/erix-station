@@ -4673,6 +4673,9 @@ const PASSTHROUGH_579 = [
   'ERIX_MAX_PENDING_EVENTS',
   'ERIX_RUN_DATA_TTL_HOURS',
   'ERIX_ARCHIVE_TTL_HOURS',
+  // —— 里程碑③：watchdog / shell 保活（与 ERIX_SHELL_MAX_TIMEOUT_MS 的关系由 runner 不变式把关）——
+  'ERIX_AGENTD_WATCHDOG_MS',
+  'ERIX_SHELL_LIVENESS_MS',
 ];
 
 /** `buildContainerConfig` 的最小入参（照活一④ 的夹具，本文件同一口径）。 */
