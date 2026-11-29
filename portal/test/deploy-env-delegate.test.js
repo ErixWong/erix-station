@@ -4645,3 +4645,168 @@ test('活三④ ensureFdeContainer 建容器前现读（真 reader + 假库）�
         .test(fnBody('reconcileOnce', 'export async function reconcileOnce')),
       'reconcile 的重建路径必须把 pool/config 递给 ensureFdeContainer');
   });
+
+// ===========================================================================
+// 活四（issue #579）：agentd / worker 侧旋钮族——按里程碑接三腿，每键每腿都有牙
+//
+// 病根同 #557 复发：runner 真读了 11 个 env（扫描器枚举即证据，例外表 A 族就是当时的账），
+// 但宿主 → compose → provisioner → 容器这条链一段都没接、proxy 白名单也不放行 ⇒ 现场设了
+// **投不进**（`create_policy_denied`，不是「投进去没效果」）。本节的格子形状全部照活一：
+//   · 「三腿齐」+ compose 插值形态 + **默认段必须为空**（默认值唯一真值在 `runner/agentd.js`）；
+//   · 每键三条「删一条腿就红」变异牙（compose / provisioner / proxy，照活一②③ 加腿①的牙）；
+//   · 每键一格**三腿串联探针**（宿主设值 → provisioner 拼出的 Env 列表 → proxy 放行集合），
+//     这是判据⑤「没起真栈时的最低形状」，如实声明：它是单测串联，不是 docker 起栈。
+// 例外表 A 族条目随接线**同步删除**（例外表只减不增；停泊已齐腿的键由活二① 的防腐尺判红，
+// 本节的格子再点名一次，红得直接）。依赖：ERIX_HEARTBEAT_MS 是 HB_INIT 缺省推导的基数 ⇒ 同组接线。
+// ===========================================================================
+
+/** #579 已接三腿的透传键（按里程碑登记；每键一套活一同形格子）。 */
+const PASSTHROUGH_579 = [
+  // —— 里程碑①：agentd 心跳组（基数与派生值必须同组，见「#579-依赖」格）——
+  'ERIX_HEARTBEAT_MS',
+  'ERIX_AGENTD_HB_INIT_MAX_WAIT_MS',
+  'ERIX_HB_OK_PATH',
+  'ERIX_PROC_PATH',
+  // —— 里程碑②：批量 / 背压 / TTL 组（两个 TTL 的 `0` = 禁用语义，透传链不改值）——
+  'ERIX_BATCH_WINDOW_MS',
+  'ERIX_BATCH_BYTES',
+  'ERIX_MAX_PENDING_EVENTS',
+  'ERIX_RUN_DATA_TTL_HOURS',
+  'ERIX_ARCHIVE_TTL_HOURS',
+  // —— 里程碑③：watchdog / shell 保活（与 ERIX_SHELL_MAX_TIMEOUT_MS 的关系由 runner 不变式把关）——
+  'ERIX_AGENTD_WATCHDOG_MS',
+  'ERIX_SHELL_LIVENESS_MS',
+];
+
+/** `buildContainerConfig` 的最小入参（照活一④ 的夹具，本文件同一口径）。 */
+const PB579_ARGS = {
+  fdeName: 'alice', containerName: 'fde-alice', image: 'traefik/whoami', cmd: ['-port', '4000'],
+  networkName: 'fde-alice', ip: '10.200.1.2', gateway: '10.200.1.1', baseDomain: 'localhost',
+  llmHost: 'llm.localhost', portalPublicBaseUrl: 'https://station.localhost', userSpaceRoot: '/tmp/userspace',
+};
+
+/** 三腿串联探针：宿主设值 ⇒ 腿② 拼进容器 Env、腿③ 放行、腿① 在 compose 有名（宿主可覆盖）。 */
+async function chainProbe579(key, value) {
+  const { buildContainerConfig } = await import(PROVISIONER.href);
+  const saved = process.env[key];
+  try {
+    process.env[key] = value;
+    const body = buildContainerConfig(PB579_ARGS);
+    return {
+      inCompose: Object.hasOwn(composePortalEnv(), key),
+      injected: body.Env.includes(`${key}=${value}`),
+      allowed: proxyAllowedKeys().has(key),
+    };
+  } finally {
+    if (saved === undefined) delete process.env[key];
+    else process.env[key] = saved;
+  }
+}
+
+for (const key of PASSTHROUGH_579) {
+  test(`#579-三腿齐-${key}：compose / provisioner Env / ENV_KEY_ALLOW 三处都在 + 默认段为空 + 例外表没停泊`, () => {
+    const missing = missingLegsOf(key, LEGS);
+    assert.deepEqual(missing, [], describeMissing(key, missing));
+    const raw = composePortalEnv()[key];
+    assert.match(String(raw), new RegExp(`^\\$\\{${key}:-\\}$`),
+      `${key} 在 compose 里必须是 \`\${${key}:-}\`（默认段**空**：默认值唯一来源是 runner 代码，`
+      + `抄进 compose = 第二本账；实际 ${JSON.stringify(raw)}）`);
+    const { entries } = loadEnvLegExceptions();
+    assert.ok(!entries.some((e) => e.key === key),
+      `${key} 三腿已齐却还挂在例外表 ⇒ 停泊条目（例外表只减不增，接完必须删那条）`);
+  });
+
+  test(`#579-腿③有牙-${key}：从 fde-proxy 白名单删掉 ⇒ 三腿判据必须红并点名它（不放行 = 现场投不进）`, () => {
+    assert.ok(LEGS.get('proxy').has(key), `${key} 不在 ENV_KEY_ALLOW 里 —— 先红在前提，别空转`);
+    const mutated = legSets();
+    mutated.get('proxy').delete(key); // ← 变异入口：删掉白名单里那一项
+    const violations = checkEnvLegs([key], mutated);
+    assert.equal(violations.length, 1, '白名单少一条腿却没人报 ⇒ 这条腿是假的');
+    assert.deepEqual(violations[0].missing, ['proxy'], '缺腿必须点名到 proxy 这条腿');
+    assert.match(describeMissing(violations[0].key, violations[0].missing), /ENV_KEY_ALLOW/);
+    assert.match(describeMissing(violations[0].key, violations[0].missing), new RegExp(key),
+      '失败消息必须点名是哪个键（红得没有信息 = 没人能修）');
+  });
+
+  test(`#579-腿②有牙-${key}：从 provisioner 的 Env 注入删掉 ⇒ 三腿判据必须红并点名它`, () => {
+    assert.ok(LEGS.get('provisioner').has(key), `${key} 不在 buildContainerConfig 的 Env 里 —— 先红在前提，别空转`);
+    const mutated = legSets();
+    mutated.get('provisioner').delete(key); // ← 变异入口：删掉注入那一行
+    const violations = checkEnvLegs([key], mutated);
+    assert.equal(violations.length, 1, 'provisioner 少一条腿却没人报 ⇒ 这条腿是假的');
+    assert.deepEqual(violations[0].missing, ['provisioner']);
+    assert.match(describeMissing(violations[0].key, violations[0].missing), /buildContainerConfig/);
+  });
+
+  test(`#579-腿①有牙-${key}：从 compose 删掉 ⇒ 三腿判据必须红并点名 compose（宿主没这个 env = 链第一环断）`, () => {
+    assert.ok(LEGS.get('compose').has(key), `${key} 不在 compose 的 station-portal.environment 里 —— 先红在前提，别空转`);
+    const mutated = legSets();
+    mutated.get('compose').delete(key); // ← 变异入口：删掉 compose 那一行
+    const violations = checkEnvLegs([key], mutated);
+    assert.equal(violations.length, 1, 'compose 少一条腿却没人报 ⇒ 这条腿是假的');
+    assert.deepEqual(violations[0].missing, ['compose']);
+    assert.match(describeMissing(violations[0].key, violations[0].missing), /docker-compose/);
+  });
+
+  test(`#579-透传行为-${key}：未设/空串 ⇒ Env 连键都不带；设了 ⇒ 原样透传且被白名单放行（三腿串联）`, async () => {
+    const { buildContainerConfig } = await import(PROVISIONER.href);
+    const has = (body) => body.Env.some((e) => e.startsWith(`${key}=`));
+    const saved = process.env[key];
+    try {
+      delete process.env[key];
+      assert.equal(has(buildContainerConfig(PB579_ARGS)), false,
+        '未设时 Env 里出现了这个键 —— 别把 runner 的默认值硬写进容器 env（默认唯一真值在 runner）');
+      process.env[key] = '';
+      assert.equal(has(buildContainerConfig(PB579_ARGS)), false, '空串按未设处理（否则容器里是一根空光纤）');
+      process.env[key] = 'probe-579';
+      assert.ok(buildContainerConfig(PB579_ARGS).Env.includes(`${key}=probe-579`),
+        '宿主设了却没原样透传 ⇒ 现场改了没效果（不在 portal 侧改语义）');
+    } finally {
+      if (saved === undefined) delete process.env[key];
+      else process.env[key] = saved;
+    }
+    // 三腿串联探针（判据⑤ 的最低形状；如实：这是单测串联，不是 docker 起栈）：
+    // 宿主设值 → provisioner 拼出的容器 env 列表 → proxy 放行集合，任一环断就红并点名是哪条腿。
+    const chain = await chainProbe579(key, '21000');
+    assert.deepEqual(chain, { inCompose: true, injected: true, allowed: true },
+      `三腿串联断了：${JSON.stringify(chain)}（inCompose=腿① compose 有名 / injected=腿② provisioner 注入 / `
+      + `allowed=腿③ ENV_KEY_ALLOW 放行；allowed=false ⇒ 现场 create_policy_denied = **投不进**）`);
+  });
+}
+
+test('#579-依赖：ERIX_HEARTBEAT_MS 是 HB_INIT 缺省推导的基数 ⇒ 两键必须同组接线（只接派生值 = 错组合）', () => {
+  // 推导形（`runner/agentd.js`）：hb-init 的默认 = `2 * (Number(process.env.ERIX_HEARTBEAT_MS || 15000))`。
+  // 只接派生值而基数仍走默认时，runner 会用「默认心跳 × 2」之外的自定义派生值 ⇒ 现场得到错组合；
+  // 所以这两键的三腿必须**同时**在场（本格就是这条依赖的账，形状漂了要先回来对口径）。
+  const agentdSrc = fs.readFileSync(path.join(REPO_ROOT, 'runner/agentd.js'), 'utf8');
+  assert.match(agentdSrc, /process\.env\.ERIX_AGENTD_HB_INIT_MAX_WAIT_MS \|\| 2 \* \(Number\(process\.env\.ERIX_HEARTBEAT_MS/,
+    'agentd 的推导形变了 ⇒ 重查「同组接线」口径：本格是基数/派生依赖的账');
+  for (const key of ['ERIX_HEARTBEAT_MS', 'ERIX_AGENTD_HB_INIT_MAX_WAIT_MS']) {
+    assert.deepEqual(missingLegsOf(key, LEGS), [], `${key} 三腿不齐 ⇒ 依赖族不许拆着接`);
+  }
+});
+
+test('#579-全量闸：11 键全接齐且例外表恰好剩约定 16 条（A 族回潮、B/C/LLM/build-info 被顺手删，都要在这里红）', () => {
+  // 工单 #579 列的 11 个读取点 = PASSTHROUGH_579 全集；将来再加键必须同批接满三腿并同步这张账。
+  const WO = ['ERIX_SHELL_LIVENESS_MS', 'ERIX_AGENTD_WATCHDOG_MS', 'ERIX_HEARTBEAT_MS', 'ERIX_AGENTD_HB_INIT_MAX_WAIT_MS',
+    'ERIX_BATCH_WINDOW_MS', 'ERIX_BATCH_BYTES', 'ERIX_MAX_PENDING_EVENTS', 'ERIX_RUN_DATA_TTL_HOURS',
+    'ERIX_ARCHIVE_TTL_HOURS', 'ERIX_HB_OK_PATH', 'ERIX_PROC_PATH'];
+  assert.deepEqual([...PASSTHROUGH_579].sort(), [...WO].sort(),
+    'PASSTHROUGH_579 必须与工单的 11 个读点一一对应（新增键要同批接三腿，不许先登记后接）');
+  // 扫描器在 runner/ 里看到的每个 #579 键都要有读取点登记（账实相符）；扫描集里的其余键另按活二①的完整口径处置。
+  for (const key of WO) {
+    assert.ok(RUNNER_ENV_KEYS.has(key), `${key} 在扫描结果里没有读取点 —— 读取点移走了要同步改坐标账`);
+  }
+  for (const key of WO) {
+    assert.deepEqual(missingLegsOf(key, LEGS), [], `${key} 三腿不齐：${describeMissing(key, missingLegsOf(key, LEGS))}`);
+  }
+  // 例外表只剩约定遗留：A 族 11 条已随 #579 清空；剩下的每条都有归属（B7/C4 属 #580，LLM4 属四相超时族，build-info 属装机面）。
+  const { entries } = loadEnvLegExceptions();
+  const expected = [
+    'ERIX_AGENT_VERSION', 'ERIX_BUILD_INFO_PATH', 'ERIX_FDE_NAME', 'ERIX_STATION_BASE_URL', 'ERIX_STATION_TOKEN',
+    'ERIX_WORKER_GID', 'ERIX_WORKER_UID', 'FDE_CONTAINER_USER', 'FDE_HOME', 'FDE_WORKER_GID', 'FDE_WORKER_UID', 'STATION_SKILLS_DIR',
+    ...TIMEOUT_KEYS,
+  ];
+  assert.deepEqual(entries.map((e) => e.key).sort(), [...expected].sort(),
+    '例外表只减不增：接了哪根腿就删哪条并同步本断言；新缺口要登记带理由，不许默默加行');
+});

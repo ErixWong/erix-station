@@ -204,6 +204,22 @@ function toolCallMarkersEnvValue() {
 }
 
 /**
+ * issue #579：agentd / worker 侧旋钮族的「透传光纤」（与 `toolCallMarkersEnvValue` 同族，一族键共用一个读形）。
+ *
+ * 口径：**宿主设了（非空串）才带键；未设 / 空串 ⇒ `undefined` ⇒ 容器 env 连键都不带**。
+ * 默认值的唯一真值在 **`runner/agentd.js`**（心跳 15000、hb-init gate = 2×心跳、批窗口 / 背压 / TTL、
+ * 路径类默认）——在 portal 侧硬写一份就是**第二本账**（#557 记过的同形账：runner 改了默认、容器还压着旧值）。
+ * 值**原样透传**，合法性与钳制都在 runner 侧（`Number(...)` / `parseIntEnv`），portal 不改语义。
+ *
+ * ⚠ 依赖关系：`ERIX_HEARTBEAT_MS` 是 `ERIX_AGENTD_HB_INIT_MAX_WAIT_MS` 缺省推导的**基数**
+ * （`agentd.js` 里 `2 * heartbeat`）⇒ 两键必须**同组下发**；只接派生值会做出「基数默认 + 派生自定义」的错组合。
+ */
+function passthroughRunnerEnvValue(key) {
+  const raw = process.env[key];
+  return raw === undefined || raw === '' ? undefined : raw;
+}
+
+/**
  * delegate 子 run 的三个数值旋钮：在建容器那一刻**现读** registry（#677 P3 第七批）。
  *
  * 为什么要这一层：旧写法是 `Number(process.env.ERIX_DELEGATE_MAX) || 2` 那种**启动期 env 快照**，
@@ -337,6 +353,35 @@ export function buildContainerConfig({
       ...(toolCallMarkersEnvValue() === undefined
         ? []
         : [`ERIX_FINAL_TEXT_TOOLCALL_MARKERS=${toolCallMarkersEnvValue()}`]),
+      // issue #579 里程碑①（agentd 心跳组）腿②：与 #557 同口径——**宿主未设 ⇒ 整项不出现**（见
+      // `passthroughRunnerEnvValue` 的理由）。⚠ 每加一行必须同步 `deploy/fde-proxy/server.js` 的
+      // `ENV_KEY_ALLOW`（腿③），漏了 = `create_policy_denied`；判据同 `portal/test/deploy-env-delegate.test.js`。
+      ...(passthroughRunnerEnvValue('ERIX_HEARTBEAT_MS') === undefined
+        ? [] : [`ERIX_HEARTBEAT_MS=${passthroughRunnerEnvValue('ERIX_HEARTBEAT_MS')}`]),
+      ...(passthroughRunnerEnvValue('ERIX_AGENTD_HB_INIT_MAX_WAIT_MS') === undefined
+        ? [] : [`ERIX_AGENTD_HB_INIT_MAX_WAIT_MS=${passthroughRunnerEnvValue('ERIX_AGENTD_HB_INIT_MAX_WAIT_MS')}`]),
+      ...(passthroughRunnerEnvValue('ERIX_HB_OK_PATH') === undefined
+        ? [] : [`ERIX_HB_OK_PATH=${passthroughRunnerEnvValue('ERIX_HB_OK_PATH')}`]),
+      ...(passthroughRunnerEnvValue('ERIX_PROC_PATH') === undefined
+        ? [] : [`ERIX_PROC_PATH=${passthroughRunnerEnvValue('ERIX_PROC_PATH')}`]),
+      // issue #579 里程碑②（批量 / 背压 / TTL 组）腿②：同口径透传；两个 TTL 的 `0` = 禁用语义，
+      // 不改值直透（`archiveTtlHours` 在 agentd 用 `??` 读，显式 0 必须生效）。
+      ...(passthroughRunnerEnvValue('ERIX_BATCH_WINDOW_MS') === undefined
+        ? [] : [`ERIX_BATCH_WINDOW_MS=${passthroughRunnerEnvValue('ERIX_BATCH_WINDOW_MS')}`]),
+      ...(passthroughRunnerEnvValue('ERIX_BATCH_BYTES') === undefined
+        ? [] : [`ERIX_BATCH_BYTES=${passthroughRunnerEnvValue('ERIX_BATCH_BYTES')}`]),
+      ...(passthroughRunnerEnvValue('ERIX_MAX_PENDING_EVENTS') === undefined
+        ? [] : [`ERIX_MAX_PENDING_EVENTS=${passthroughRunnerEnvValue('ERIX_MAX_PENDING_EVENTS')}`]),
+      ...(passthroughRunnerEnvValue('ERIX_RUN_DATA_TTL_HOURS') === undefined
+        ? [] : [`ERIX_RUN_DATA_TTL_HOURS=${passthroughRunnerEnvValue('ERIX_RUN_DATA_TTL_HOURS')}`]),
+      ...(passthroughRunnerEnvValue('ERIX_ARCHIVE_TTL_HOURS') === undefined
+        ? [] : [`ERIX_ARCHIVE_TTL_HOURS=${passthroughRunnerEnvValue('ERIX_ARCHIVE_TTL_HOURS')}`]),
+      // issue #579 里程碑③（watchdog / shell 保活）腿②：同口径透传；与 ERIX_SHELL_MAX_TIMEOUT_MS 的
+      // 配置关系（watchdog 盖过 shell 上限、liveness 钳 ≤60s）由 runner 侧不变式把关，这里不改值。
+      ...(passthroughRunnerEnvValue('ERIX_AGENTD_WATCHDOG_MS') === undefined
+        ? [] : [`ERIX_AGENTD_WATCHDOG_MS=${passthroughRunnerEnvValue('ERIX_AGENTD_WATCHDOG_MS')}`]),
+      ...(passthroughRunnerEnvValue('ERIX_SHELL_LIVENESS_MS') === undefined
+        ? [] : [`ERIX_SHELL_LIVENESS_MS=${passthroughRunnerEnvValue('ERIX_SHELL_LIVENESS_MS')}`]),
     ],
     Labels: { 'station.managed': 'true', 'fde.name': fdeName, 'station.stack': stackId, ...labels },
     HostConfig: {

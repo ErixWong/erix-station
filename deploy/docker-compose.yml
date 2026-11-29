@@ -264,6 +264,33 @@ services:
       # ⚠ 与上面四个 delegate 旋钮是**同一个三腿族**（compose → `portal/src/provisioner.js` →
       #   `deploy/fde-proxy/server.js` 的 `ENV_KEY_ALLOW`，少一条 = 配置面收得下、现场投不进）。
       ERIX_FINAL_TEXT_TOOLCALL_MARKERS: ${ERIX_FINAL_TEXT_TOOLCALL_MARKERS:-}
+      # issue #579（里程碑①）：agentd 心跳组的透传旋钮。**三腿与 #557 同族**（compose →
+      # `portal/src/provisioner.js` 的 `buildContainerConfig` → `deploy/fde-proxy/server.js` 的
+      # `ENV_KEY_ALLOW`，漏白名单那条 = 现场**投不进**（create_policy_denied），不是「投进去没效果」）。
+      # ⚠ 默认段一律**故意留空**（照上面 `ERIX_FINAL_TEXT_TOOLCALL_MARKERS` 的口径）：默认值的唯一真值在
+      #   `runner/agentd.js`（心跳 15000 / hb-init gate 2×心跳 / hb-ok 与 /proc 路径）；抄进 compose = 第二本账。
+      #   判据：`portal/test/deploy-env-delegate.test.js` 的「#579-三腿齐-…」格（默认段必须为空）。
+      # ⚠ `ERIX_HEARTBEAT_MS` 是 `ERIX_AGENTD_HB_INIT_MAX_WAIT_MS` 缺省推导的**基数**（`agentd.js` 里
+      #   `2 * heartbeat`）⇒ 两键**同组接线**；只接派生值、基数留默认 = 现场得到「基数默认 + 派生自定义」的错组合。
+      ERIX_HEARTBEAT_MS: ${ERIX_HEARTBEAT_MS:-}
+      ERIX_AGENTD_HB_INIT_MAX_WAIT_MS: ${ERIX_AGENTD_HB_INIT_MAX_WAIT_MS:-}
+      ERIX_HB_OK_PATH: ${ERIX_HB_OK_PATH:-}
+      ERIX_PROC_PATH: ${ERIX_PROC_PATH:-}
+      # issue #579（里程碑②）：agentd 批量 / 背压 / TTL 组。三腿与口径同上面里程碑①（默认段故意留空，
+      # 默认值唯一真值在 `runner/agentd.js`：批窗 250ms / 批字节 2048 / 背压 20000 / runs TTL 24h /
+      # runs-archive TTL 168h）。⚠ 两个 TTL 的 `0` 是**禁用语义**（agentd 对 archiveTtl 用 `??` 读），
+      # 透传链不改值 ⇒ 宿主设 `0` 能真投进；非法值由 runner 侧折算，portal 不提前判。
+      ERIX_BATCH_WINDOW_MS: ${ERIX_BATCH_WINDOW_MS:-}
+      ERIX_BATCH_BYTES: ${ERIX_BATCH_BYTES:-}
+      ERIX_MAX_PENDING_EVENTS: ${ERIX_MAX_PENDING_EVENTS:-}
+      ERIX_RUN_DATA_TTL_HOURS: ${ERIX_RUN_DATA_TTL_HOURS:-}
+      ERIX_ARCHIVE_TTL_HOURS: ${ERIX_ARCHIVE_TTL_HOURS:-}
+      # issue #579（里程碑③）：watchdog / shell 保活心跳两旋钮。三腿与口径同里程碑①（默认段留空，
+      # 默认唯一真值在 runner：watchdog 300s 在 `runner/agentd.js`，liveness 30s 在 `runner/lib/shell-tools.js`）。
+      # ⚠ 两者与已接的 `ERIX_SHELL_MAX_TIMEOUT_MS` 有配置关系（#288）：watchdog 必须盖过 shell 超时上限，
+      #   liveness 钳到 ≤60s —— 钳制与启动不变式都在 runner 侧，透传链**不改值不提前判**；关系详见 docs/env.md。
+      ERIX_AGENTD_WATCHDOG_MS: ${ERIX_AGENTD_WATCHDOG_MS:-}
+      ERIX_SHELL_LIVENESS_MS: ${ERIX_SHELL_LIVENESS_MS:-}
       # 会话自动改名开关。**默认关（2026-10-21 决策者拍：对齐 issue #114）**——默认标题 = 首条用户提问截断，
       # 要换成模型起的名字由用户自己点「AI 改名」。#114 把代码默认改成关（省 token）时漏改了这一行（它出自
       # #88 修订 `125eae9`，那时生成还在 worker 侧），于是「默认关」在任何 compose 部署上从未生效。
