@@ -3756,6 +3756,7 @@ markdown 渲染器，`null` 会渲染成字面量 "null"）。`slug` 形状不�
 | --- | --- | --- |
 | `/api/internal/mcp/servers` | `GET` | 本容器所属 FDE 的已解析 MCP 配置（**含明文槽值**，`no-store`） |
 | `/api/internal/mcp/tools-cache` | `POST` | 回填 `manifest.tools_cache`（`list` 之后由 runner 上报） |
+| `POST /api/internal/mcp/hub/call` | #946 形态③ hub | 平台代打一次 stdio MCP 工具调用（凭据**不下发**，见下） |
 
 ```jsonc
 // GET /api/internal/mcp/servers
@@ -3777,6 +3778,38 @@ markdown 渲染器，`null` 会渲染成字面量 "null"）。`slug` 形状不�
 - 槽值解析失败（缺 key / 解密失败 / 条目被停用）**不让 run 死**：降级成「这台 FDE 一个 MCP 都没有」
   + `warn` 日志，run 正常继续（症状是工具消失，而不是 run 500）。
 - 审计：`internal.mcp_servers_resolved`，`details` 只有 `{servers[], slots[](名字), missing[]}`。
+
+##### `POST /api/internal/mcp/hub/call`（#946 阶段 2a，形态③ hub）
+
+上表前两个端点是「把配置（含明值）交给容器」；本端点是相反的形状：**值不出平台**，
+容器只把「调哪个 server 的哪个工具、参数是什么」交给平台，平台自己拿着凭据去调。
+设计契约见 `docs/design/mcp-integration.md` §14（调用面 / 授权判据 / 凭据载体 / 审计事件）。
+
+请求体（入参只有三样）：
+
+```jsonc
+{ "slug": "erix-search", "tool": "search", "args": { "q": "…" } }
+```
+
+响应：成功 `200 { "ok": true, "result": <MCP tools/call 的 result 原样> }`；
+失败 `4xx/5xx { "ok": false, "error": { "code": "…" } }`。
+错误只外递**错误码**（不带 `message`：上游 stderr 尾巴可能夹带东西）；两个响应都 `no-store`。
+
+| 情况 | 状态 | `error.code` |
+| --- | --- | --- |
+| 未安装 / `enabled=false` / 条目非 `published` / `kind≠mcp` / 容器身份缺 `fde_name` | `403` | `capability_policy_denied`（附 `reason`） |
+| `slug` 非法 / `tool` 缺失 | `400` | `validation_failed`（HttpError 信封，不是 `ok:false` 形状） |
+| 上游挂了 / 必填凭据缺 / 坏响应 | `502` | `mcp_unreachable` / `mcp_credential_missing` / `mcp_bad_response` |
+| 上游超时 | `504` | `mcp_call_timeout` |
+| 崩溃重启退避窗口内 | `429` | `mcp_backoff` |
+| hub 已关闭 | `503` | `mcp_hub_closed` |
+
+- **拒绝 ⇒ 零上游请求**：判据不过就直接返回，既不 spawn 子进程也不发一帧（单测用假 server 的
+  调用计数与 hub 的 spy 计数两路分别钉住）。
+- 审计：拒 ⇒ `capability_policy_denied`（`details` 只有 `{fde, slug, tool, reason}`）；
+  走到上游 ⇒ `internal.mcp_hub_call`（`details` 只有 `{fde, slug, tool, outcome, durationMs[, code]}`）。
+  **两条都不记 `args`、不记结果正文、不记凭据值**。
+- 鉴权与同段其它端点一致（per-container Bearer token）；FDE 身份**只从 token 推出**。
 
 #### 4.18-4 用户面的差异（相对 §4.17）
 
