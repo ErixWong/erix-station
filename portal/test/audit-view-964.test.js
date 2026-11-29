@@ -387,6 +387,24 @@ test('#964⑥ 非十进制/负数/超长游标 ⇒ 忽略（当作从头），�
   } finally { await srv.close(); }
 });
 
+test('#964⑥ 超过 signed bigint 上限的游标 ⇒ 忽略（不得让 `::bigint` 在库侧抛 22003）', async () => {
+  // 评审 `cp-2611300622-stj8uj` 必修：`9223372036854775808` 是 19 位、过得了位数校验，
+  // 但它是 2^63 ⇒ `$n::bigint` 在**数据库侧**抛 `22003 numeric out of range`，读面变 500。
+  const srv = await startServer(new AuditPool([row(2, 'admin.a'), row(1, 'admin.a')]));
+  try {
+    for (const over of ['9223372036854775808', '9999999999999999999']) {
+      const { status, body } = await get(srv, `?before=${over}`);
+      assert.equal(status, 200, `越界游标 ${over} 不得 500`);
+      assert.deepEqual(body.items.map((i) => i.id), ['2', '1'], `越界游标 ${over} 应被忽略（当作从头）`);
+      assert.ok(!/a\.id < /.test(lastSql(srv.pool)), '越界游标不得进入 SQL');
+    }
+    // 边界内最大合法值仍然要**生效**（不能因为挡越界把边界一起挡掉）。
+    const ok = await get(srv, `?before=${'9223372036854775807'}`);
+    assert.equal(ok.status, 200);
+    assert.match(lastSql(srv.pool), /a\.id < \$\d+::bigint/, '边界内最大游标必须照常进 SQL');
+  } finally { await srv.close(); }
+});
+
 test('#964⑥ `_` 也是 LIKE 通配符：`admin.fde_` 不得匹配 `admin.fdeX`', async () => {
   const srv = await startServer(new AuditPool([
     row(3, 'admin.fde_sessions_listed'),

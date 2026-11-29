@@ -2974,8 +2974,20 @@ function requireAdminReadMethod(req) {
 // issue #964：审计读取面的分页常量（默认页大小 / 硬上限）。
 const AUDIT_LIMIT_DEFAULT = 50;
 const AUDIT_LIMIT_MAX = 200;
-/** 游标只接受十进制字符串（1..19 位）：`bigint` 列按字符串比较，不经 JS 数字。 */
-const AUDIT_CURSOR_RE = /^\d{1,19}$/;
+/**
+ * 游标合法性：十进制字符串（1..19 位）**且不超过 signed bigint 上限**。
+ *
+ * ⚠ 只做位数校验不够（评审 `cp-2611300622-stj8uj` 必修）：`9223372036854775808` 正好 19 位，
+ * 但它是 2^63，`$n::bigint` 转换会在**数据库侧**抛 `22003 numeric out of range` ⇒ 变成 500。
+ * 读面不该因为一个手改的 URL 就报错，所以这里用**字符串比较**（位数不同比位数，同位数比字典序）
+ * 把它挡在 SQL 之前；挡掉就当作「没传游标」。
+ */
+const AUDIT_CURSOR_MAX = '9223372036854775807';
+function isValidAuditCursor(raw) {
+  if (typeof raw !== 'string' || !/^\d{1,19}$/.test(raw)) return false;
+  if (raw.length !== AUDIT_CURSOR_MAX.length) return raw.length < AUDIT_CURSOR_MAX.length;
+  return raw <= AUDIT_CURSOR_MAX;
+}
 
 /**
  * GET /api/admin/audit（issue #964：`audit_log` 的只读分页面）。鉴权已由 handleAdminApi 顶部的
@@ -3011,7 +3023,7 @@ async function handleAdminAudit(req, res, ctx, url) {
   // （评审 `cp-2611300611-3p85k9` 必修）⇒ 这里**只做十进制字符串校验**，按字符串绑定给
   // `bigint` 列比较，绝不经过 JS 数字。非十进制/负数/超长 ⇒ 忽略（当作从头）。
   const rawBefore = q.get('before');
-  if (rawBefore !== null && rawBefore !== '' && AUDIT_CURSOR_RE.test(rawBefore)) {
+  if (rawBefore !== null && rawBefore !== '' && isValidAuditCursor(rawBefore)) {
     params.push(rawBefore);
     where.push(`a.id < $${params.length}::bigint`);
   }
