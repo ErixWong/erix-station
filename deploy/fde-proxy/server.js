@@ -73,7 +73,10 @@ const PLATFORM_GIT_DEST = '/run/erix/git';
 // 第二条「平台固定 ro 挂载」；deny-by-default 下不列它就会被字段级 allowlist 拒（真机 create 失败）。
 const PLATFORM_SKILLS_DEST = '/run/erix/skills';
 // 平台固定 ro 挂载点白名单：dest → { hostSuffix, label, matchSrc }。新增一条平台 ro 挂载 = 这里加一行。
-const PLATFORM_RO_MOUNTS = Object.freeze({
+// issue #960：**导出**是为了让「proxy 白名单 vs portal 的 `jail-mounts.js`」有一道
+// 集合相等的闸（两份手抄常量，改一处不改另一处就红）。别把它变回私有——那样闸只能
+// 靠正则去抠源码，正是这个 bug 的来源。
+export const PLATFORM_RO_MOUNTS = Object.freeze({
   [PLATFORM_GIT_DEST]: { hostSuffix: 'platform/git', label: 'git', suffix: `platform${path.sep}git` },
   [PLATFORM_SKILLS_DEST]: { hostSuffix: 'platform/skills', label: 'skills', suffix: `platform${path.sep}skills` },
 });
