@@ -439,21 +439,13 @@ test('WP2a 重建（P5+0019）：开户 → userspace/端口下发 → 预览签
     // 子测试分段（#227 第 4 项：新脚本从第一行就用 t.test 分段；teardown 保持套件级）。
     // 前一段硬失败 ⇒ 后面的段整段 skip（它们的前置条件已经不成立），但**仍计入 tests 计数**，
     // 于是「跑了几段」在输出里是可数的。
+    // #227.4：阶段块用内联 t.test('phase: …') 子测试（内联字面量供结构闸按形状计数）；
+    // fail-fast 守卫逐段内联：首个阶段失败 ⇒ 后续阶段整段 skip（不在坏前置上跑）；收尾仍留最外层 t.after(cleanup)。
     let fatal = null;
-    const step = (name, fn) => t.test(name, async (st) => {
-      if (fatal) {
-        st.skip(`前置段已失败，跳过（首个失败：${fatal.message}）`);
-        return;
-      }
-      try {
-        await fn(st);
-      } catch (err) {
-        if (!fatal) fatal = err;
-        throw err;
-      }
-    });
 
-    await step('① 隔离护栏 + 临时夹具 + edge watch 桩（必须早于 compose up）', async () => {
+    await t.test('phase: ① 隔离护栏 + 临时夹具 + edge watch 桩（必须早于 compose up）', async (st) => {
+      if (fatal) { st.skip(`前置段已失败，跳过（首个失败：${fatal.message}）`); return; }
+      try {
       // wp2a 不起 litellm profile ⇒ litellm:false（不要求 LITELLM_HOST_PORT/STATION_LITELLM_NAME）。
       // 护栏放在第一个可执行语句：无 env 裸跑必须「一条 docker 都还没发」就硬失败。
       assertIsolatedEnvironment({
@@ -490,9 +482,12 @@ test('WP2a 重建（P5+0019）：开户 → userspace/端口下发 → 预览签
       assert.equal(stub.created, true, '刚 mkdtemp 的动态目录里桩必须是「新写」');
       assert.equal(fs.readFileSync(stub.file, 'utf8'), 'http: {}\n', '桩正文必须是合法空配置 http: {}');
       assert.equal(writeDynamicStub(S.dynamicRoot).created, false, '幂等：对自己的桩再调一次不得重写');
+      } catch (err) { if (!fatal) fatal = err; throw err; }
     });
 
-    await step('② 起栈（自建 FDE 镜像 + compose up + portal healthz）', async () => {
+    await t.test('phase: ② 起栈（自建 FDE 镜像 + compose up + portal healthz）', async (st) => {
+      if (fatal) { st.skip(`前置段已失败，跳过（首个失败：${fatal.message}）`); return; }
+      try {
       stackTouched = true; // 从这里开始本栈可能已有资源，teardown 必须真的去清
       safe(() => compose('down -v'));
       removeDbDir();
@@ -501,9 +496,12 @@ test('WP2a 重建（P5+0019）：开户 → userspace/端口下发 → 预览签
       compose('up -d --build', { MIGRATE_ON_START: '1', FDE_IMAGE });
       await waitFor(async () => (await fetch(`${PORTAL}/healthz`).catch(() => null))?.status === 200,
         { label: `portal healthz (${PORTAL})`, timeoutMs: 240000 });
+      } catch (err) { if (!fatal) fatal = err; throw err; }
     });
 
-    await step('③ 建用户 + provision-fde（P5：不建项目；POST /api/projects 已 410）', async () => {
+    await t.test('phase: ③ 建用户 + provision-fde（P5：不建项目；POST /api/projects 已 410）', async (st) => {
+      if (fatal) { st.skip(`前置段已失败，跳过（首个失败：${fatal.message}）`); return; }
+      try {
       S.totpSecret = await insertUser({ id: S.userId, login: 'alice', role: 'fde', fdeName: FDE_NAME });
       S.cookie = await login('alice', S.totpSecret);
 
@@ -535,9 +533,12 @@ test('WP2a 重建（P5+0019）：开户 → userspace/端口下发 → 预览签
         'containers.status 回写 running（DB 是状态真相）');
       assert.ok((inspect[0].Config.Env || []).some((e) => e.startsWith('ERIX_STATION_TOKEN=')),
         'per-container token 已注入（provision 写库 + 下发都到位）');
+      } catch (err) { if (!fatal) fatal = err; throw err; }
     });
 
-    await step('④ 宿主 userspace 树：属主/权限合规（钉真机现状；意图缺口见段内注释）', async () => {
+    await t.test('phase: ④ 宿主 userspace 树：属主/权限合规（钉真机现状；意图缺口见段内注释）', async (st) => {
+      if (fatal) { st.skip(`前置段已失败，跳过（首个失败：${fatal.message}）`); return; }
+      try {
       const erixDir = hostPathOf('home', '.erix');
       const portsPath = path.join(erixDir, 'ports.json');
       const manifestPath = path.join(erixDir, 'manifest.json');
@@ -607,9 +608,12 @@ test('WP2a 重建（P5+0019）：开户 → userspace/端口下发 → 预览签
       // 前 P5 目录形态必须已经消失（旧 wp2a 断言的对象）。
       assert.ok(!fs.existsSync(hostPathOf('projects', 'proj1', '.erix', 'ports.json')),
         '前 P5 的项目级 projects/proj1/.erix/ports.json 不再生成（端口清单只有 FDE 级一份）');
+      } catch (err) { if (!fatal) fatal = err; throw err; }
     });
 
-    await step('⑤ ports.json（宿主=容器同一份）↔ DB port_allocations 逐条对账', async () => {
+    await t.test('phase: ⑤ ports.json（宿主=容器同一份）↔ DB port_allocations 逐条对账', async (st) => {
+      if (fatal) { st.skip(`前置段已失败，跳过（首个失败：${fatal.message}）`); return; }
+      try {
       const hostPortsPath = hostPathOf('home', '.erix', 'ports.json');
       const hostText = fs.readFileSync(hostPortsPath, 'utf8');
       // bind mount 一致性：容器内 `~/.erix/ports.json` 与宿主读到的必须是同一字节。
@@ -644,9 +648,12 @@ test('WP2a 重建（P5+0019）：开户 → userspace/端口下发 → 预览签
       assert.ok(S.allocationId, `块内第一条端口 ${S.port} 在 /api/me/ports 里找不到 allocation id`);
       S.spareAllocationId = idByPort.get(Number(S.allocations[1].port));
       S.spareHostname = S.allocations[1].hostname;
+      } catch (err) { if (!fatal) fatal = err; throw err; }
     });
 
-    await step('⑥ 路由面 + 无票直连 fail-closed（403 preview_ticket_required + #241 deny CORS 头）', async () => {
+    await t.test('phase: ⑥ 路由面 + 无票直连 fail-closed（403 preview_ticket_required + #241 deny CORS 头）', async (st) => {
+      if (fatal) { st.skip(`前置段已失败，跳过（首个失败：${fatal.message}）`); return; }
+      try {
       await waitFor(() => (readRoutes().includes(S.hostname) ? true : null),
         { label: 'routes.yml 含预览 router（edge watch 已 reload）', timeoutMs: 120000 });
       const routes = readRoutes();
@@ -683,9 +690,12 @@ test('WP2a 重建（P5+0019）：开户 → userspace/端口下发 → 预览签
       assert.ok(r.headers.includes(`Access-Control-Allow-Origin: ${origin}`), `deny 响应回显 Origin：${r.headers.split('\n').slice(0, 8).join(' | ')}`);
       assert.ok(r.headers.includes('Access-Control-Allow-Credentials: true'), 'deny 响应带 Access-Control-Allow-Credentials');
       assert.ok(/(^|\n)\s*Vary:\s*Origin/i.test(r.headers), 'deny 响应带 Vary: Origin（缓存不得复用）');
+      } catch (err) { if (!fatal) fatal = err; throw err; }
     });
 
-    await step('⑦ 签票链路：/api/me/ports → preview-ticket → 302 换 cookie → 探针 200（allocated→active）', async () => {
+    await t.test('phase: ⑦ 签票链路：/api/me/ports → preview-ticket → 302 换 cookie → 探针 200（allocated→active）', async (st) => {
+      if (fatal) { st.skip(`前置段已失败，跳过（首个失败：${fatal.message}）`); return; }
+      try {
       const mine = await listMyPorts();
       assert.equal(mine.length, PREVIEW_PORT_COUNT, `GET /api/me/ports 必须列出整块 ${PREVIEW_PORT_COUNT} 条（#246 交付②）`);
       assert.ok(mine.every((i) => /^[0-9a-f-]{36}$/i.test(i.id)), '每条都带 allocation UUID（签票端点要的就是它）');
@@ -729,9 +739,12 @@ test('WP2a 重建（P5+0019）：开户 → userspace/端口下发 → 预览签
       // §8.6：首次凭证放行 ⇒ allocated→active 幂等升级。
       await waitFor(() => (psql(`SELECT state FROM port_allocations WHERE hostname='${S.hostname}'`) === 'active' ? 'active' : null),
         { label: 'allocated→active（首次 forward-auth 放行）', timeoutMs: 30000 });
+      } catch (err) { if (!fatal) fatal = err; throw err; }
     });
 
-    await step('⑧ 去置备收敛（deprovision-fde）：容器/网络消失、路由撤、直连 404、端口此刻**不**释放', async () => {
+    await t.test('phase: ⑧ 去置备收敛（deprovision-fde）：容器/网络消失、路由撤、直连 404、端口此刻**不**释放', async (st) => {
+      if (fatal) { st.skip(`前置段已失败，跳过（首个失败：${fatal.message}）`); return; }
+      try {
       // 先签一张**未使用**的票（第⑨段要用它验 offboarding 的撤权）。
       const spareIssued = await portalApi(`/api/ports/${S.spareAllocationId}/preview-ticket`, { method: 'POST', cookie: S.cookie, body: {} });
       const spareBody = await spareIssued.json().catch(() => ({}));
@@ -776,9 +789,12 @@ test('WP2a 重建（P5+0019）：开户 → userspace/端口下发 → 预览签
           'X-Forwarded-Method: GET', 'X-Forwarded-Proto: http'],
       });
       assert.equal(viaAuth.status, '302', `去置备后直连 portal forward-auth 兑换未用票据仍 302（实际 ${viaAuth.status}）`);
+      } catch (err) { if (!fatal) fatal = err; throw err; }
     });
 
-    await step('⑨ offboarding 收敛：port_allocations released + active 票据撤销 + forward-auth 403', async () => {
+    await t.test('phase: ⑨ offboarding 收敛：port_allocations released + active 票据撤销 + forward-auth 403', async (st) => {
+      if (fatal) { st.skip(`前置段已失败，跳过（首个失败：${fatal.message}）`); return; }
+      try {
       const adminSecret = await insertUser({ id: '00000000-0000-0000-0000-000000000002', login: 'wp2a-admin', role: 'admin' });
       const adminCookie = await login('wp2a-admin', adminSecret);
       const del = await portalApi(`/api/admin/users/${S.userId}`, { method: 'DELETE', cookie: adminCookie });
@@ -814,6 +830,7 @@ test('WP2a 重建（P5+0019）：开户 → userspace/端口下发 → 预览签
 
       // eslint-disable-next-line no-console
       console.log(`\n[wp2a] OK: fde=${FDE_NAME} block=${S.allocations[0].port}-${S.allocations.at(-1).port} subnet=${S.subnet} backend=${S.backendIp} 签票 302→cookie 200 → deprovision(404/端口仍活) → offboarding(released+撤票)`);
+      } catch (err) { if (!fatal) fatal = err; throw err; }
     });
   });
 
