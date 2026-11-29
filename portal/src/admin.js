@@ -176,13 +176,23 @@ async function computeFdeNameDrift(pool) {
   // port_allocations：hostname LIKE users.fde_name || '-p-%'；fde_id = users.id。**只算未释放的行**
   //（released_at IS NULL）：已释放端口是历史占用，改名不改历史 ⇒ 即便 hostname 仍是旧名也不算漂移。
   const ports = await pool.query(
-    `SELECT u.id AS user_id, u.fde_name AS name, p.hostname AS actual
+    `SELECT u.id AS user_id, u.fde_name AS name, p.hostname AS actual, p.port AS port
        FROM users u JOIN port_allocations p ON p.fde_id = u.id
       WHERE u.fde_name IS NOT NULL AND p.released_at IS NULL`);
   for (const row of ports.rows) {
-    const prefix = `${row.name}-p-`;
-    if (typeof row.actual !== 'string' || !row.actual.startsWith(prefix)) {
-      push(row.user_id, { table: 'port_allocations', expected: `${row.name}-p-…`, actual: row.actual });
+    // **必须锚到端口号**，不能只比前缀 `<name>-p-`：`fde_name` 允许连字符，
+    // 从 `alice-p` 改名成 `alice` 时旧 hostname `alice-p-p-8001.…` 仍以新前缀
+    // `alice-p-` 开头 ⇒ 只比前缀会**漏报**（评审 #951 必修）。用行上的 `port` 拼
+    // 出 `<name>-p-<port>` 再要求后面紧跟 `.`（或字符串结束），`alice-p-p-8001` 里
+    // `-p-` 之后不是数字 ⇒ 不匹配 ⇒ 如实报漂移。
+    const hasPort = row.port !== null && row.port !== undefined;
+    const expectedPrefix = hasPort ? `${row.name}-p-${String(row.port)}` : `${row.name}-p-`;
+    const actual = row.actual;
+    const okShape = typeof actual === 'string'
+      && actual.startsWith(expectedPrefix)
+      && (actual.length === expectedPrefix.length || actual[expectedPrefix.length] === '.');
+    if (!okShape) {
+      push(row.user_id, { table: 'port_allocations', expected: hasPort ? `${expectedPrefix}.…` : `${expectedPrefix}…`, actual });
     }
   }
 

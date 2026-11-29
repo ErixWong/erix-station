@@ -67,12 +67,15 @@ class DriftPool {
     }
     if (/JOIN containers c/.test(text)) {
       // containers 有**两列**要查：`container_name`（派生名）与 `fde_name`（直接存的名）。
-      // fake 必须两列都给，否则「只查前者」的缺口测不出来。
+      // fake 按 SQL 说的做：只有 SQL 真投影了 `c.fde_name` 才回 `stored_name`
+      //（评审 #951：无条件构造会让「删掉投影」这条变异测不出来）。
       const rows = this.#join(this.containers, 'user_id', (c) => c.container_name);
-      const byId = new Map(this.users.map((u) => [u.id, u]));
-      for (const row of rows) {
-        const c = this.containers.find((x) => x.user_id === row.user_id);
-        row.stored_name = c?.fde_name ?? byId.get(row.user_id)?.fde_name ?? null;
+      if (/c\.fde_name AS stored_name/.test(text)) {
+        const byId = new Map(this.users.map((u) => [u.id, u]));
+        for (const row of rows) {
+          const c = this.containers.find((x) => x.user_id === row.user_id);
+          row.stored_name = c?.fde_name ?? byId.get(row.user_id)?.fde_name ?? null;
+        }
       }
       return { rows };
     }
@@ -83,11 +86,19 @@ class DriftPool {
       return { rows: this.#join(this.bindings, 'fde_id', (b) => b.key_alias) };
     }
     if (/JOIN port_allocations p/.test(text)) {
+      const withPort = /p\.port AS port/.test(text);
       // fake 按 SQL 说的做：只有 SQL 里写了 released_at IS NULL 才筛未释放行（产品删这半 ⇒ 已释放旧名露出）。
       const rows = /released_at IS NULL/.test(text)
         ? this.ports.filter((p) => p.released_at == null)
         : this.ports;
-      return { rows: this.#join(rows, 'fde_id', (p) => p.hostname) };
+      const joined = this.#join(rows, 'fde_id', (p) => p.hostname);
+      if (withPort) {
+        for (const row of joined) {
+          const p = rows.find((x) => x.fde_id === row.user_id);
+          row.port = p?.port ?? null;
+        }
+      }
+      return { rows: joined };
     }
     if (/JOIN fde_offboarding o/.test(text)) {
       return { rows: this.#join(this.offboardings, 'fde_id', (o) => o.fde_name) };
@@ -110,7 +121,7 @@ test('#648 格A 值全一致 ⇒ ok:true、reasons 空（反向格，防恒红�
       containers: [{ user_id: A_ID, container_name: 'fde-alice' }],
       networks: [{ fde_id: A_ID, network_name: 'fde-alice' }],
       bindings: [{ fde_id: A_ID, key_alias: 'fde-alice' }],
-      ports: [{ fde_id: A_ID, hostname: 'alice-p-8001', released_at: null }],
+      ports: [{ fde_id: A_ID, hostname: 'alice-p-8001', port: 8001, released_at: null }],
     },
   );
   const { items } = await listUsers(pool);
@@ -182,4 +193,49 @@ test('#648 格E containers.fde_name 留旧名、但 container_name 已对新名 
   assert.ok(tablesOf(drift).includes('containers'), `必须点名 containers：${JSON.stringify(drift.reasons)}`);
   assert.ok(drift.reasons.some((r) => r.actual === 'alice' && r.expected === 'alice2'),
     `原因里要能看出「期望 alice2 / 实际 alice」：${JSON.stringify(drift.reasons)}`);
+});
+
+test('#648 格F fde_llm_bindings 的 key_alias 留旧名 ⇒ 必须报（这一条判据不许只靠 A/C 兜）', async () => {
+  const pool = new DriftPool(
+    [{ id: A_ID, login: 'alice', fde_name: 'alice2' }],
+    { bindings: [{ fde_id: A_ID, key_alias: 'fde-alice' }] },
+  );
+  const { items } = await listUsers(pool);
+  const drift = driftOf(items, A_ID);
+  assert.equal(drift.ok, false, 'bindings 漂移必须报');
+  assert.ok(tablesOf(drift).includes('fde_llm_bindings'), `必须点名 fde_llm_bindings：${JSON.stringify(drift.reasons)}`);
+});
+
+test('#648 格G 活动端口 hostname 留旧名 ⇒ 必须报；且**前缀碰撞**也要报（`alice-p` → `alice`）', async () => {
+  // 评审 #951 必修：`fde_name` 允许连字符，从 `alice-p` 改名成 `alice` 后，旧 hostname
+  // `alice-p-p-8001.…` 仍以新前缀 `alice-p-` 开头 ⇒ 只比前缀会漏报。
+  const pool = new DriftPool(
+    [{ id: A_ID, login: 'alice', fde_name: 'alice' }],
+    { ports: [{ fde_id: A_ID, hostname: 'alice-p-p-8001.fde.example', port: 8001, released_at: null }] },
+  );
+  const { items } = await listUsers(pool);
+  const drift = driftOf(items, A_ID);
+  assert.equal(drift.ok, false, '前缀碰撞必须报出来');
+  assert.ok(tablesOf(drift).includes('port_allocations'), `必须点名 port_allocations：${JSON.stringify(drift.reasons)}`);
+});
+
+test('#648 格H fde_offboarding.fde_name 留旧名 ⇒ 必须报', async () => {
+  const pool = new DriftPool(
+    [{ id: A_ID, login: 'alice', fde_name: 'alice2' }],
+    { offboardings: [{ fde_id: A_ID, fde_name: 'alice' }] },
+  );
+  const { items } = await listUsers(pool);
+  const drift = driftOf(items, A_ID);
+  assert.equal(drift.ok, false, 'offboarding 漂移必须报');
+  assert.ok(tablesOf(drift).includes('fde_offboarding'), `必须点名 fde_offboarding：${JSON.stringify(drift.reasons)}`);
+});
+
+test('#648 格I 活动端口 hostname 与新名一致 ⇒ 不报（反向格，防格G恒红）', async () => {
+  const pool = new DriftPool(
+    [{ id: A_ID, login: 'alice', fde_name: 'alice' }],
+    { ports: [{ fde_id: A_ID, hostname: 'alice-p-22040.fde.example', port: 22040, released_at: null }] },
+  );
+  const { items } = await listUsers(pool);
+  const drift = driftOf(items, A_ID);
+  assert.equal(drift.ok, true, `一致的端口不该报：${JSON.stringify(drift.reasons)}`);
 });
