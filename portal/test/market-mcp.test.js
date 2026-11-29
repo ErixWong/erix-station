@@ -672,3 +672,29 @@ test('#946 3a 格d 已是 platform、DB 无声明，PUT 不给 resident 但带�
   assert.equal(pool.items.find((x) => x.id === it.id).manifest.resident, 'platform', '防回潮：manifest 仍 platform');
   assert.equal(pool.paramsOf(it.id).length, 1, '新声明应写入 capability_params');
 });
+
+test('#946 3a 判据④ secrets 写入路径不许给 platform 条目写值（评审必修的绕过口）', async () => {
+  // 评审 `cp-2611300220-by4pqp` 必修：`updateItem` 的 resident 校验拦不住**这条**
+  // secrets 写入路径（`setSlotValues`）⇒ 管理员能给 platform 条目 PUT 值，值就进了
+  // `capability_param_values`，与平台凭据文件形成两份真相。这一格钉住写入口的拦截。
+  const calls = [];
+  const pool = {
+    query: async (sql, params) => {
+      calls.push({ sql: String(sql), params });
+      if (/SELECT manifest->>'resident'/.test(String(sql))) {
+        return { rows: [{ resident: 'platform' }] };
+      }
+      throw new Error(`不该走到这里：${String(sql).slice(0, 60)}`);
+    },
+  };
+  await assert.rejects(
+    () => setSlotValues({ pool, itemId: 'item-1', values: { API_TOKEN: 'SENTINEL-X' } }),
+    (err) => {
+      assert.equal(err.code, 'capability_resident_conflict', `错误码必须是 resident_conflict：${err.code}`);
+      assert.ok(!String(err.message).includes('SENTINEL-X'), '错误消息不得含值');
+      return true;
+    },
+  );
+  // 只在「取 manifest」这一条查询上停住 ⇒ 证明**没有任何写盘/写值**发生
+  assert.equal(calls.length, 1, `拦截必须发生在第一条查询之后、任何写之前：${calls.map((c) => c.sql.slice(0, 40))}`);
+});

@@ -1751,6 +1751,23 @@ export async function setSlotValues({ pool, itemId, actorId = null, scope = 'glo
   if (scope !== 'global' && scope !== 'fde') throw bad("scope 只允许 'global' | 'fde'", { field: 'scope', scope }, "scope must be one of 'global' | 'fde'");
   if (scope === 'fde' && (typeof fdeId !== 'string' || fdeId === '')) throw bad('scope=fde 时必须给 fde_id', { field: 'fde_id' }, 'when scope=fde you must provide fde_id');
   if (values === null || typeof values !== 'object' || Array.isArray(values)) throw bad('values 必须是对象', { field: 'values' }, 'values must be an object');
+  // #946 阶段 3a（评审 `cp-2611300220-by4pqp` 必修）：**平台常驻条目不许有值**。
+  // 这条约束原先只写在 `updateItem` 的 resident 校验里，而**这条** secrets 写入路径
+  // 能绕过它（管理员给 platform 条目 PUT 值 ⇒ 值进 `capability_param_values` ⇒ 与平台
+  // 凭据文件形成两份真相，且 `resolveSlots` 有再次下发的风险）。所以在写入口也拦一次：
+  // 平台常驻的**值**只走凭据管理面（`mcp-credentials.js`），不进库。
+  const residentRow = await pool.query(
+    `SELECT manifest->>'resident' AS resident FROM capability_items WHERE id = $1`, [itemId]);
+  if (residentRow.rows?.[0]?.resident === 'platform') {
+    throw new MarketError(
+      '平台常驻条目的值只放平台凭据文件，不进库（用 /api/admin/mcp/credentials 设置）',
+      {
+        code: 'capability_resident_conflict', httpStatus: 400,
+        details: { field: 'values', resident: 'platform', item: itemId },
+        en: 'platform-resident entries keep their values in platform credential files, not in the database',
+      },
+    );
+  }
   const declared = new Map((await pool.query(
     'SELECT name, kind FROM capability_params WHERE item_id = $1', [itemId])).rows.map((r) => [r.name, r.kind]));
   const writes = [];
