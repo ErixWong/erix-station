@@ -25,6 +25,9 @@
 - 定义在 `portal/shared/jail-mounts.js` 的 `JAIL_MOUNTS`（key=`skills`，`runCwdAllowed:false`，`readOnly:true`）。
 - provisioner 的 `ensureUserSpaceMountDirs` 为每个 FDE 建宿主目录（root:root 0755，portal 独占写，FDE 只读穿越）。
 - `deploy/fde-proxy/server.js` 的字段级 allowlist 显式放行这条 ro bind（deny-by-default 下不列它 create 会被拒）。
+  源的判据是**全等**而不是后缀（评审 #947④）：必须等于 `<fdeRootHost>/platform/skills`（`path.resolve` 后逐字相等）。
+  旧的 `src.endsWith('/platform/skills')` 会让**同一 FDE 内**任何以该后缀结尾的路径（`<fde>/projects/x/platform/skills`、
+  `<fde>/home/.../platform/skills`）蒙混过关，把只读快照挂载点指到 FDE 自己写得动的目录。
 
 ### 2.2 快照与指针（`skill-snapshot.js`）
 
@@ -69,6 +72,11 @@ loader 语义：`skillsDir` **一旦被传就只认那一个目录**（忽略 ho
 - 重建失败 ⇒ **fail-closed**（评审 #947③）：`deactivateSnapshot` 删掉 `active.json` 指针 ⇒ 该 FDE 这一轮是
   「零技能」，下一次任何变更追平。旧行为是只 `log.warn` 留着旧指针 ⇒ 刚卸载的技能仍在旧 active 快照里、
   照样可调（越权且静默）。零技能响亮地失败，比越权静默错好。
+- **并发：per-FDE advisory lock**（评审 #947⑤）：物化的「查库 → 写快照 → 切指针」整段包在一个事务里，
+  开头 `SELECT pg_advisory_xact_lock(hashtext('skills-snapshot:' || fdeId))`（写法沿用 `portal/src/sessions.js`
+  的 `llm-binding:` 先例，key 带前缀以免共用 hashtext 空间相顶）。`activateSnapshot` 是无条件覆盖写，
+  不锁就会「A 查库 → B 查库 → B 切 → A 切」⇒ 先起跑的旧集合把新指针盖回去（静默的「装了但看不见」）。
+  锁随 COMMIT/ROLLBACK 释放；提交前失败 ⇒ 指针未切（残留的 `<hash>/` 目录是无害孤儿，同 hash 幂等不 rename）。
 - 启停只改库一行（`enabled`），**不动快照**（重新启用不必重下：内容在库里，下一次重建自然从库取）；
   停用项在该 FDE 下一次快照重建前仍靠 `capabilities.json` 的 `enabled` → worker 的 `excludeSkillIds`
   拦装配（纵深防御，第二层）。

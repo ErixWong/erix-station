@@ -645,26 +645,40 @@ export function skillsSnapshotRoot(config, fdeName) {
  *   - 集变了 ⇒ 新哈希目录就位 + active.json 切过去（旧快照保留 ⇒ 可回滚）。
  * 写侧无需降权子进程：快照根是 portal 独占写（root，0755）、FDE 无写权 ⇒ 没有 TOCTOU 竞争面。
  * 读侧（worker）只认 `active.json` 指向的那个目录（见 `runner/lib/skill-snapshot.js`）。
+ * **并发**：整段在 per-FDE advisory lock 的事务里跑（#947⑤），同 FDE 的物化严格全序，
+ * active 永远指向**后提交**的那一次（否则先起跑的旧结果可能最后盖回来）。
  * @param {{pool: object, config: object, fdeId: number|string, fdeName: string, fsImpl?: typeof import('node:fs'), log?: object}} p
  * @returns {{hash: string, dir: string, files: number, skills: number, active: string}}
  */
 export async function materializeSkillsSnapshotForFde({ pool, config, fdeId, fdeName, fsImpl = fs, log = console }) {
-  // 取**已启用**技能当前安装版本的包文件（kind=skill、published、enabled）；路径拼上 `<slug>/` 前缀 = loader 认的一级技能目录。
-  const rows = (await pool.query(
-    `SELECT i.slug, f.path, f.content
-       FROM fde_capability_installs inst
-       JOIN capability_items i ON i.id = inst.item_id
-       JOIN capability_files f ON f.item_id = i.id AND f.version = inst.version
-      WHERE inst.fde_id = $1 AND i.state = 'published' AND i.kind = 'skill' AND inst.enabled = true
-      ORDER BY i.slug, f.path`,
-    [fdeId])).rows;
-  const files = rows.map((r) => ({ path: `${r.slug}/${r.path}`, content: Buffer.from(r.content) }));
   const snapshotRoot = skillsSnapshotRoot(config, fdeName);
-  const wrote = writeSnapshotBundle({ root: snapshotRoot, files, fsImpl, log });
-  const act = activateSnapshot({ root: snapshotRoot, hash: wrote.hash, fsImpl });
-  const skills = new Set(rows.map((r) => r.slug)).size;
-  log?.info?.(`[market#946] skills snapshot fde=${fdeName} hash=${wrote.hash} skills=${skills} files=${wrote.files} active=${act.active}`);
-  return { hash: wrote.hash, dir: wrote.dir, files: wrote.files, skills, active: act.active };
+  // #947⑤ **并发串行化**：整段「查库 → 写快照 → 切指针」包进一个事务，开头拿 per-FDE advisory lock
+  // （写法沿用站内先例 `portal/src/sessions.js` 的 `pg_advisory_xact_lock(hashtext(...))`，
+  // `xact` 锁随 COMMIT/ROLLBACK 自动释放）。为什么必须锁：`activateSnapshot` 是无条件覆盖写，
+  // 并发安装会交错成「A 查库 → B 查库 → B 切指针 → A 切指针」⇒ **先起跑的旧集合最后把指针盖回去**，
+  // 症状是「装了但看不见」而且一声不响。key 加 `skills-snapshot:` 前缀再 hashtext：全站共用同一个
+  // 32 位 hashtext 空间，不加前缀就可能与别的 per-FDE 锁（如 `llm-binding:`）互相顶。
+  // 自愈：写在事务里、提交前失败 ⇒ ROLLBACK 只释放锁，**指针没切**（残留的 `<hash>/` 目录是无害的
+  // 不可变孤儿，`writeSnapshotBundle` 同 hash 幂等：目标目录已存在 ⇒ 直接复用、不 rename ⇒ 不报错）。
+  return withTransaction(pool, async (client) => {
+    await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`skills-snapshot:${fdeId}`]);
+    // 取**已启用**技能当前安装版本的包文件（kind=skill、published、enabled）；路径拼上 `<slug>/` 前缀 = loader 认的一级技能目录。
+    // ⚠ 必须用 `client` 而不是 `pool`：读库要在持锁的那条连接上，否则锁还没拿到就读 = 串行化不成立。
+    const rows = (await client.query(
+      `SELECT i.slug, f.path, f.content
+         FROM fde_capability_installs inst
+         JOIN capability_items i ON i.id = inst.item_id
+         JOIN capability_files f ON f.item_id = i.id AND f.version = inst.version
+        WHERE inst.fde_id = $1 AND i.state = 'published' AND i.kind = 'skill' AND inst.enabled = true
+        ORDER BY i.slug, f.path`,
+      [fdeId])).rows;
+    const files = rows.map((r) => ({ path: `${r.slug}/${r.path}`, content: Buffer.from(r.content) }));
+    const wrote = writeSnapshotBundle({ root: snapshotRoot, files, fsImpl, log });
+    const act = activateSnapshot({ root: snapshotRoot, hash: wrote.hash, fsImpl });
+    const skills = new Set(rows.map((r) => r.slug)).size;
+    log?.info?.(`[market#946] skills snapshot fde=${fdeName} hash=${wrote.hash} skills=${skills} files=${wrote.files} active=${act.active}`);
+    return { hash: wrote.hash, dir: wrote.dir, files: wrote.files, skills, active: act.active };
+  });
 }
 
 /**

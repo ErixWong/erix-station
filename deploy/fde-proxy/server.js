@@ -568,7 +568,13 @@ export function validateCreateBody(body, opts = {}) {
         const srcReason = validateBindSource(src, { userSpaceRootHost: fdeRootHost, userSpaceRoot: fdeRootContainer });
         if (srcReason) reasons.push(srcReason);
         if (platformSpec) {
-          if (!src.endsWith(`${path.sep}${platformSpec.suffix}`)) {
+          // #947④：**全等**而不是 `endsWith`。旧判据只看后缀，于是同一 FDE 内**任何**以
+          // `platform/skills` 结尾的路径都能过（如 `<fde>/projects/x/platform/skills`、
+          // `<fde>/home/whatever/platform/skills`）⇒ 把平台只读快照挂载点指到另一个目录，
+          // 而那个目录是 FDE 自己能写的（home/projects 在其下）。期望值是**这个 FDE 的那一个**
+          // 绝对路径：`<fdeRootHost>/<hostSuffix>`（与 `portal/shared/jail-mounts.js` 同源），resolve 后逐字相等。
+          const expectedSrc = path.resolve(fdeRootHost, platformSpec.suffix);
+          if (path.resolve(src) !== expectedSrc) {
             reasons.push(`platform ${platformSpec.label} bind source must be <fde>/${platformSpec.hostSuffix}: ${b}`);
           }
           continue; // dest 就是平台固定挂载点，home 规则不适用；mode 已按 ro 验过

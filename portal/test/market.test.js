@@ -19,6 +19,7 @@ import {
   publishItem, updateItem, setItemState, listAdminItems, getAdminItem,
   listUserItems, getUserItem, installCapability, uninstallCapability, setCapabilityEnabled,
   listCapabilitiesForFde, toCapabilityIndexEntry, skillDirFor, writeSkillDir, removeSkillDir,
+  materializeSkillsSnapshotForFde,
   STATE_VERBS, stateForVerb,
 } from '../src/market.js';
 
@@ -106,6 +107,9 @@ class MarketFake {
     const s = sql.replace(/\s+/g, ' ').trim();
     const id = () => `uuid-${++this.seq}`;
     if (/^(BEGIN|COMMIT|ROLLBACK)$/.test(s)) return { rows: [] };
+    // #947⑤：per-FDE advisory lock。本文件除「⑤并发」那一格（自带会演锁的 pool）外都是串行跑，
+    // 这里只需应答不真锁；不给应答就会 `unhandled SQL` 当场红（而不是静默绕过）。
+    if (s.includes('pg_advisory_xact_lock')) return { rows: [{ pg_advisory_xact_lock: null }] };
 
     if (s.includes('INSERT INTO capability_items')) {
       const it = {
@@ -678,6 +682,85 @@ test('#947③ 重建失败 ⇒ fail-closed：active.json 被删（uninstall 与 
     h.pool.failSnapshotRead = false;
     await installCapability({ pool: h.pool, config: h.config, fde: h.fde, slug: 'later-skill', force: true, log });
     assert.ok(fs.existsSync(activePointer), '下一次变更追平：指针重新就位');
+  } finally { h.after(); }
+});
+
+test('#947⑤ 并发物化被 per-FDE advisory lock 串行化：active 指向**后提交**的那一次', async () => {
+  const h = await harness({ publish: false });
+  const events = [];
+  const log = { info: () => {}, warn: () => {}, debug: () => {} };
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  try {
+    // 把 advisory lock 演成进程内互斥（FIFO）：锁生效 ⇒ 两次事务全序；不锁 ⇒ 交错。
+    const lockKey = `skills-snapshot:${h.fde.id}`;
+    const tail = new Map();
+    const acquire = async (key) => {
+      const prev = tail.get(key) ?? Promise.resolve();
+      let gate;
+      tail.set(key, new Promise((r) => { gate = r; }));
+      await prev;
+      return () => gate();
+    };
+    const rowsOf = (slug) => [{ slug, path: ENTRYPOINT, content: Buffer.from(`# ${slug}`) }];
+    let nth = 0;
+    const pool = {
+      // 本用例故意不许走 pool.query（那等于在事务外读库，锁形同虚设）。
+      async query() { throw new Error('#947⑤：物化必须走事务里的 client.query'); },
+      async connect() {
+        const tag = `c${nth++}`;            // c0 = 先起跑（读库慢）、c1 = 后起跑（读库快）
+        const slow = tag === 'c0';
+        const rows = rowsOf(slow ? 'old-skill' : 'new-skill');
+        let release = null;
+        return {
+          async query(sql, params = []) {
+            const s = String(sql).replace(/\s+/g, ' ').trim();
+            if (/^BEGIN/.test(s)) { events.push(`${tag}:begin`); return { rows: [] }; }
+            if (s.includes('pg_advisory_xact_lock')) {
+              events.push(`${tag}:lock-wait`);
+              release = await acquire(lockKey);
+              events.push(`${tag}:lock`);
+              assert.equal(params[0], lockKey, '锁 key 必须是带前缀的 per-FDE 键');
+              return { rows: [{ pg_advisory_xact_lock: null }] };
+            }
+            if (s.includes('SELECT i.slug, f.path, f.content')) {
+              events.push(`${tag}:query`);
+              await sleep(slow ? 30 : 0);   // 不锁时：慢的先查但后写 ⇒ 把新指针盖回旧集合
+              events.push(`${tag}:rows:${rows[0].slug}`);
+              return { rows };
+            }
+            if (/^COMMIT/.test(s)) { events.push(`${tag}:commit`); release?.(); release = null; return { rows: [] }; }
+            if (/^ROLLBACK/.test(s)) { events.push(`${tag}:rollback`); release?.(); release = null; return { rows: [] }; }
+            throw new Error(`unhandled SQL: ${s.slice(0, 90)}`);
+          },
+          release() {},
+        };
+      },
+    };
+    const pA = materializeSkillsSnapshotForFde({ pool, config: h.config, fdeId: h.fde.id, fdeName: h.fde.name, log });
+    await sleep(5);                          // 让 A 真正先拿到锁（否则两个都从同一时刻起跑）
+    const pB = materializeSkillsSnapshotForFde({ pool, config: h.config, fdeId: h.fde.id, fdeName: h.fde.name, log });
+    const [ra, rb] = await Promise.all([pA, pB]);
+
+    assert.notEqual(ra.hash, rb.hash, '两次物化的是不同集合 ⇒ 不同哈希');
+    // 核心断言：active 必须是**后提交**的那次（c1 = new-skill）。没锁 ⇒ A 最后切 ⇒ 指向 old-skill ⇒ 红。
+    assert.equal(rb.active, rb.hash);
+    assert.equal(h.activeDir(), path.join(h.snapshotRoot, 'snapshots', rb.hash),
+      `active 必须指向后提交的那一次（旧结果不得盖回新指针）；事件序列：${events.join(' ')}`);
+    assert.deepEqual(fs.readdirSync(path.join(h.snapshotRoot, 'snapshots', rb.hash)), ['new-skill']);
+    assert.ok(fs.existsSync(path.join(h.snapshotRoot, 'snapshots', ra.hash)), '先提交的那份快照保留（可回滚）');
+
+    // 顺序断言：持锁区间（lock → commit）里不得出现另一家的实质动作。
+    assert.equal(events.filter((e) => e.endsWith(':lock')).length, 2, '两次物化都必须取锁');
+    for (const [mine, other] of [['c0', 'c1'], ['c1', 'c0']]) {
+      const l = events.indexOf(`${mine}:lock`);
+      const c = events.indexOf(`${mine}:commit`);
+      assert.ok(l >= 0 && c > l, `${mine} 必须拿到锁并提交：${events.join(' ')}`);
+      const intruders = events.slice(l + 1, c)
+        .filter((e) => e.startsWith(`${other}:`) && !e.endsWith(':begin') && !e.endsWith(':lock-wait'));
+      assert.deepEqual(intruders, [], `${mine} 持锁期间不得有 ${other} 的动作（交错 ⇒ 锁没生效）：${events.join(' ')}`);
+    }
+    // 后者确实等过锁（而不是恰好没交错）
+    assert.ok(events.indexOf('c1:lock-wait') < events.indexOf('c1:lock'), 'c1 必须真的等过 c0 释放');
   } finally { h.after(); }
 });
 
