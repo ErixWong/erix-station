@@ -360,6 +360,12 @@ export const en = {
       label: 'This reply is a machine marker · the report may be incomplete',
       hint: 'The model wrote a tool call into the body; the run finished normally, but the final reply may not be a conclusion',
     },
+    // issue #346: the run this input belonged to was stopped **before it started** (nothing executed).
+    // The bubble stays visible (body gets a strikethrough) and one extra line carries the meaning
+    // for assistive tech that cannot see the line style. Key names mirror zh-CN exactly.
+    cancelled: {
+      label: 'Cancelled (not executed)',
+    },
     // Mermaid diagram blocks (see pi-web MermaidBlock): preview/source toggle & render-failure note
     mermaid: {
       preview: 'Preview',

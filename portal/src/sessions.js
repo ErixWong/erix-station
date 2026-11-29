@@ -423,9 +423,12 @@ export async function getSession(
     ? await pool.query(
       // 内容双写尚未停（下一单），但锚点侧只还需要合成行的内容：
       // 用户/助手正文一律由官方投影提供（契约 ④：无证据留空，不读 messages.content 兜底）。
+      // issue #346：额外取 `cancelled_at` 带给投影（起跑前被取消的那句输入的「删除标记」）。
+      // ⚠ 只加在这一条锚点查询上；下面 :445 那条 `transcript_rounds` 查询**一字不动**（引擎侧过滤
+      // 在 `transcript-store.js` 里做，界面侧必须照旧看得见这一句）。
       `SELECT id, run_id, seq, role,
               CASE WHEN synthetic THEN content END AS content,
-              synthetic, attachments, created_at
+              synthetic, attachments, cancelled_at, created_at
          FROM messages WHERE ${where} ORDER BY seq DESC LIMIT $2`,
       params,
     )

@@ -857,6 +857,13 @@ export function projectSessionMessages({
       // 绝不写 false）。前端据此画「这条回复是机器标记，报告可能不完整」的状态词——不是报错。
       if (textualizedRuns.has(anchor.run_id)) dto.textualized_tool_call = true;
     }
+    // issue #346：起跑前就被取消的那句用户输入 ⇒ DTO 带 `cancelled: true`（有则出现、无则不写键，
+    // 同 textualized_tool_call 的规矩，绝不写 false）。
+    // 口径：**界面侧不过滤**（引擎侧的不可见在 `transcript-store.js#readRoundRows`），人仍然看得见
+    // 自己说过什么；前端把正文画删除线 + 一行「已取消（未执行）」，**仍是 user 气泡**（不是助手气泡、
+    // 也不是系统提示条）。只给 user 行写：assistant 行的 `run_id` 可以指向同一个 run，但「未执行」
+    // 这句话只对那句输入成立（本路径的 run 从未开始，本来也没有助手行）。
+    if (anchor.role === 'user' && anchor.cancelled_at != null) dto.cancelled = true;
     return dto;
   });
 
