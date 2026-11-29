@@ -149,12 +149,21 @@ test('#953-E: 两个入口（reconcileOnce / onboardFde）共用同一个审计 
   });
   assert.equal(calls.length, 1, 'helper 必须写一条审计');
   assert.match(calls[0].sql, /INSERT INTO audit_log/);
-  assert.match(calls[0].sql, /fde\.network_create_failed/);
-  assert.equal(calls[0].params[0], 'fde:alice');
-  const details = JSON.parse(calls[0].params[1]);
-  assert.deepEqual(details, {
-    fde: 'alice', network: 'fde-alice', subnet: '10.200.0.64/29', status: 403, docker_message: 'invalid pool',
-  }, `details 形状固定且不含凭据：${calls[0].params[1]}`);
+  // 评审 `cp-2611300136-zjgnkd` 必修：**三者整体形状一次 deepEqual**，不要
+  // action 用 match、target 用 equal、只有 details 用 deepEqual（那样"形状"其实没被钉住）。
+  // action 从 SQL 的**字符串字面量**里取（不是从注释或别的行），取不到就是 undefined ⇒ 立刻红。
+  const actionLiteral = calls[0].sql.match(/'([a-z_]+\.[a-z_]+)'/)?.[1];
+  assert.deepEqual(
+    { action: actionLiteral, target: calls[0].params[0], details: JSON.parse(calls[0].params[1]) },
+    {
+      action: 'fde.network_create_failed',
+      target: 'fde:alice',
+      details: {
+        fde: 'alice', network: 'fde-alice', subnet: '10.200.0.64/29', status: 403, docker_message: 'invalid pool',
+      },
+    },
+    `审计三元组形状固定且不含凭据：${calls[0].sql} | ${JSON.stringify(calls[0].params)}`,
+  );
 
   // 调用点存在性（源码级闸：只查可机械判定的事实——两个入口都在调这个 helper）
   const src = fs.readFileSync(new URL('../src/provisioner.js', import.meta.url), 'utf8');
