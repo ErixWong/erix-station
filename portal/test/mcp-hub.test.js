@@ -22,7 +22,7 @@ import test, { afterEach } from 'node:test';
 
 import {
   DENY_REASONS, HUB_ERRORS, HTTP_STATUS_FOR_HUB_ERROR, STDIO_ENV_ALLOWLIST,
-  authorizeMcpCall, buildStdioEnv, createMcpHub, credFilePath, readSlotCredentials, resolveCredsDir,
+  authorizeMcpCall, buildStdioEnv, createMcpHub, credFilePath, readSlotCredentials, redactValues, resolveCredsDir,
 } from '../src/mcp-hub.js';
 
 const FAKE_SERVER = fileURLToPath(new URL('./fake-mcp-server.js', import.meta.url));
@@ -415,4 +415,36 @@ test('HA-10b 对照组：同一夹具走 shutdown() 时同样不留孤儿（判�
   assert.equal(run.status, 0, `宿主子进程应正常退出：${String(run.stderr ?? '').slice(0, 400)}`);
   const pid = Number(fs.readFileSync(pidFile, 'utf8'));
   assert.ok(await waitForGone(pid), `shutdown() 后 pid=${String(pid)} 仍存活`);
+});
+
+// ── 评审 #950 必修②（脱敏阈值）：短凭据也必须脱 ─────────────────────────────
+test('#950② 3 字符的凭据也必须被脱敏（原先 length<4 的阈值会原样漏出）', () => {
+  assert.equal(redactValues('token=abc ok', { TOKEN: 'abc' }), 'token=***TOKEN ok');
+  assert.equal(redactValues('x=abcdef', { X: 'abcdef' }), 'x=***X');
+  assert.equal(redactValues('空值不该被当凭据', { EMPTY: '' }), '空值不该被当凭据');
+});
+
+test('#950② 短凭据经 stderr 外泄时，错误消息里必须是 ***<槽位名>（真机假 server 走 --leak-stderr）', async () => {
+  const SHORT = 'k7x';                      // 3 字符：正是旧阈值会跳过的长度
+  const creds = credDirWith({ 'shorty.API_TOKEN': SHORT });
+  const pool = new HubFakePool({
+    items: [mcpItem({
+      slug: 'shorty',
+      slots: [{ name: 'API_TOKEN', inject: 'env', required: true }],
+      flags: ['--cred-slot', 'API_TOKEN', '--leak-stderr'],
+    })],
+  });
+  const hub = trackedHub({ pool, credsDir: creds, callTimeoutMs: 5000, closeGraceMs: 20 });
+  try {
+    // `die` = 不回包直接退 ⇒ 错误消息里会带 stderr_tail（假 server 把凭据打进 stderr）
+    // 错误消息就在 reject 的 error 上（`health()` 只回码，不回正文）
+    const err = await hub.callTool({ slug: 'shorty', tool: 'die', args: {} }).then(
+      () => null, (e) => e);
+    assert.ok(err, 'die 必须失败');
+    const message = String(err?.message ?? '');
+    assert.ok(!message.includes(SHORT), `3 字符凭据不得出现在错误消息里：${message}`);
+    assert.ok(message.includes('***API_TOKEN'), `脱敏标记应出现：${message}`);
+  } finally {
+    await hub.shutdown();
+  }
 });

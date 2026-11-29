@@ -108,7 +108,10 @@ export function credFilePath(dir, slug, slot) {
 export function redactValues(text, values = {}) {
   let out = String(text ?? '');
   for (const [name, value] of Object.entries(values ?? {})) {
-    if (typeof value !== 'string' || value.length < 4) continue;
+    // 评审 #950 必修②：**任何非空值都要脱**。原先照 runner 抄了 `length < 4` 的阈值，
+    // 但那在凭据面是错的：短口令/短 token（3 字符）会原样进 `stderr_tail` 与错误消息。
+    // 阈值省下的那点噪声不值得一个「短凭据外泄」的口子。
+    if (typeof value !== 'string' || value === '') continue;
     out = out.split(value).join(`***${name}`);
   }
   return out;
@@ -253,13 +256,26 @@ export function createMcpHub(options = {}) {
   // 都会留下一个孤儿 MCP，而它**拿着继承来的 stdout 管道写端**⇒ 下游读端永远等不到 EOF
   //（实测：`node --test` 因一个孤儿假 server 而整片挂死）。
   const live = new Map();        // pid -> { kill, name }
+  // 评审 #950 必修③：**进程组集合与 live 分开维护**。组长自然退出时会从 `live` 摘掉
+  //（`dead()` 里 `live.delete(pid)`），但同组的后代可能还活着；宿主退出时的兜底必须仍能
+  // 按 pgid 打整组，否则就是「组长走了、后代留着」的孤儿（正是 HA-10 那类）。
+  // 只在**显式整组回收**（`killChild` 走完 SIGKILL）时从集合里删，自然退出不删。
+  const groups = new Set();      // pgid（= 组长 pid）
   const killAllLive = () => {
+    // 先按 `live` 记录的 kill 打（带 name 便于排障），再对**进程组集合**兜一遍：
+    // 组长已自然退出的那些 pgid 只能靠这一遍（`live` 里已经没有它们了）。
     for (const [pid, rec] of live) {
       try {
         rec.kill(-pid, 'SIGKILL');   // 打**进程组**（组长 `detached:true`）
       } catch { /* ESRCH：整组已退，正常竞态 */ }
     }
+    for (const pgid of groups) {
+      try {
+        process.kill(-pgid, 'SIGKILL');
+      } catch { /* ESRCH：整组已退，正常竞态 */ }
+    }
     live.clear();
+    groups.clear();
   };
   let exitHookInstalled = false;
   const installExitHook = () => {
@@ -325,6 +341,9 @@ export function createMcpHub(options = {}) {
     e.child = null;
     e.gone = null;
     e.stdoutBuf = '';
+    // 评审 #950 必修②：`stderrTail` 必须跨重启清空——否则上一代进程的 stderr（可能含旧凭据
+    // 的残片）会出现在**新一代**的错误消息里，脱敏也只认得当前 `values`。
+    e.stderrTail = '';
     e.nextId = 1;
     e.pid = null;
     e.state = 'idle';
@@ -351,6 +370,8 @@ export function createMcpHub(options = {}) {
       } catch { /* 同上 */ }
     }
     live.delete(pid);
+    // 只有**显式整组回收走完**才从进程组集合里删；自然退出不删（见 `groups` 的注释）。
+    groups.delete(pid);
     // 把三个管道销毁：否则杀不干净的子进程会把**继承来的 stdout 写端**握在手里，
     // 而任何一个拿着同一个写端的进程都能让「读端永远不 EOF」。
     for (const s of [e.child?.stdin, e.child?.stdout, e.child?.stderr]) {
@@ -400,6 +421,7 @@ export function createMcpHub(options = {}) {
     e.state = 'starting';
     if (e.pid != null) {
       live.set(e.pid, { kill: killImpl, name: e.slug });
+      groups.add(e.pid);   // 进程组兜底集合：自然退出时**不删**（后代可能还活着）
       installExitHook();
     }
     child.stdout?.setEncoding('utf8');
