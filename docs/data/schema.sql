@@ -234,6 +234,12 @@ CREATE TABLE messages (
   synthetic   boolean NOT NULL DEFAULT false,    -- judge/wrapup 注入的合成消息（规格 §9.2）
   attachments jsonb NOT NULL DEFAULT '[]' :: jsonb,
   created_at  timestamptz NOT NULL DEFAULT now(),
+  -- issue #346「删除标记」：NULL = 正常；非空 = 这条 user 输入所属 run 在**起跑前**被取消（从未执行）。
+  -- 账本与 UI **都不删行**（用户内容是工位资产）；只有引擎侧读上文时滤掉它（谓词单一真相源
+  -- `transcript-store.js#CANCELLED_INPUT_ENGINE_EXCLUSION`，同时作用于站内 `load()`/`loadRawRows()` 与
+  -- 内部端点 `getSessionTranscript`），UI 侧不过滤、由 DTO 的 `cancelled` 画删除线 +「已取消（未执行）」。
+  -- 由迁移 `0050-messages-cancelled-at.sql` 落地（本文件是终态快照，不是执行入口）。
+  cancelled_at timestamptz,
   UNIQUE (session_id, seq)
 );
 
