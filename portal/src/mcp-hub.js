@@ -434,6 +434,13 @@ export function createMcpHub(options = {}) {
     e.gone = null;
     e.pid = Number.isInteger(child.pid) ? child.pid : null;
     e.state = 'starting';
+    // 评审 #950 复审⑧：**新代开跑前把上一代的流缓冲清掉**。
+    // 只靠 `resetChild` 清是不够的——子进程**空闲时自然退出**走的是 `dead()`，那条路
+    // 不经过 `killChild` ⇒ `resetChild` 不跑 ⇒ 旧的 `stdoutBuf`（可能是半行）会拼到新代
+    // 的第一帧上（`partial + {...}` ⇒ JSON 解析失败 ⇒ 新一代的握手永远等不到），旧的
+    // `stderrTail` 也会污染新一代的错误摘要。
+    e.stdoutBuf = '';
+    e.stderrTail = '';
     if (e.pid != null) {
       live.set(e.pid, { kill: killImpl, name: e.slug });
       e.ownsGroup = true;   // 我们 spawn 的组 ⇒ 归我们；只有「整组扫过」才置 false

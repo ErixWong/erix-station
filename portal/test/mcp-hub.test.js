@@ -720,3 +720,82 @@ test('#950⑦ 旧代迟到的 stdout 不许结算新一代的请求（`resetChil
   assert.equal(out.from, 'NEW-GEN', `必须是新一代的结果，实际 ${JSON.stringify(out)}`);
   await hub.shutdown();
 });
+
+test('#950⑧ 空闲时自然退出不经 killChild ⇒ 新一代开跑前必须清掉旧代的 stdoutBuf / stderrTail', async () => {
+  const { EventEmitter } = await import('node:events');
+  const mk = (pid) => {
+    const c = new EventEmitter();
+    c.pid = pid;
+    c.written = [];
+    c.stdin = { end() {}, write: (f) => { c.written.push(String(f)); }, writable: true };
+    const st = () => {
+      const s = new EventEmitter();
+      s.setEncoding = () => {};
+      s.destroy = () => {};
+      return s;
+    };
+    c.stdout = st();
+    c.stderr = st();
+    c.kill = () => {};
+    return c;
+  };
+  const line = (obj) => `${JSON.stringify(obj)}\n`;
+  const frameOf = (child, method) => child.written
+    .map((f) => { try { return JSON.parse(f); } catch { return null; } })
+    .filter((m) => m && m.method === method).pop();
+  /** 让某代完成握手 + 一次调用（⇒ 状态 ready、无 pending）。 */
+  const handshakeAndCall = async (child) => {
+    await new Promise((r) => setImmediate(r));
+    const init = frameOf(child, 'initialize');
+    assert.ok(init, `应已写出 initialize，实际 ${JSON.stringify(child.written)}`);
+    child.stdout.emit('data', line({ jsonrpc: '2.0', id: init.id, result: { protocolVersion: '2024-11-05' } }));
+    await new Promise((r) => setImmediate(r));
+    const call = frameOf(child, 'tools/call');
+    assert.ok(call, `应已写出 tools/call，实际 ${JSON.stringify(child.written)}`);
+    child.stdout.emit('data', line({ jsonrpc: '2.0', id: call.id, result: { ok: true } }));
+  };
+
+  const first = mk(7001);
+  const second = mk(7002);
+  const third = mk(7003);
+  const queue = [first, second, third];
+  const pool = new HubFakePool({ items: [mcpItem({})] });
+  const hub = createMcpHub({
+    credsDir: credDirWith({}),
+    log: () => {},
+    pool,
+    spawnImpl: () => queue.shift(),
+    killImpl: () => {},
+    closeGraceMs: 1,
+    backoffBaseMs: 0,
+    callTimeoutMs: 500,     // 判据失败要**快**红，别等 60s
+  });
+
+  // 第一代：**先跑成 ready**（有 pending 时退出会走 killChild⇒resetChild，就测不到空闲路径）
+  const p1 = hub.callTool({ slug: 'acme-search', tool: 'echo', args: {} });
+  await handshakeAndCall(first);
+  await p1;
+  assert.equal(hub.health('acme-search').state, 'ready', '第一代应已 ready');
+
+  // 空闲时：留半行 stdout + 一行 stderr，然后**自己退出**（不经 killChild）
+  first.stdout.emit('data', 'PARTIAL-OLD-');
+  first.stderr.emit('data', 'OLD-STDERR-TAIL\n');
+  first.emit('exit', 1, null);
+  await new Promise((r) => setImmediate(r));
+
+  // 第二代：握手必须能正常解析（旧半行没被清 ⇒ 拼在第一帧前面 ⇒ JSON 解析失败 ⇒ 500ms 超时）
+  const p2 = hub.callTool({ slug: 'acme-search', tool: 'echo', args: {} });
+  await handshakeAndCall(second);
+  const out = await p2;
+  assert.equal(out.ok, true, `旧半行必须没拼到新帧上，实际 ${JSON.stringify(out)}`);
+
+  // 第三代：起来就死 ⇒ 错误摘要里的 stderr_tail 不许含上一代的 `OLD-STDERR-TAIL`
+  const p3 = hub.callTool({ slug: 'acme-search', tool: 'echo', args: {} }).then(() => null, (e) => e);
+  await new Promise((r) => setImmediate(r));
+  third.emit('exit', 2, null);
+  const err = await p3;
+  assert.ok(err, '第三代退出时这次调用必须失败');
+  assert.ok(!String(err.message).includes('OLD-STDERR-TAIL'),
+    `上一代的 stderr 不许污染新一代的错误摘要：${String(err.message)}`);
+  await hub.shutdown();
+});
