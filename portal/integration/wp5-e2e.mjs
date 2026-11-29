@@ -240,6 +240,21 @@ test('WP5 端到端：会话 → 发消息建 run → SSE 事件流 → 停止 �
   t.after(cleanup);
 
   try {
+    // #227.4：跨阶段共享状态留在外层作用域（不搬进子测试，否则后续阶段拿不到⇒行为变）。
+    let sessionId;
+    let bobCookie;
+    let run1;
+    let sent; // #227.4 评审必修：phase② 里赋值、phase③ 读 ⇒ 必须留外层
+    const readSseDuring = (runId, fromSeq) => readSse(sessionId, {
+      lastEventId: fromSeq, timeoutMs: 120000,
+      until: (evs, { type, data }) => type === 'run_end' && data.run_id === runId,
+    });
+    // fail-fast 守卫（对齐 wp2a 既有 step 口径）：首个阶段失败⇒后续阶段整段 skip；收尾仍留最外层 t.after。
+    let fatal = null;
+
+    await t.test('phase: ① 起栈 + 真实迁移对账 + provision/binding + 建会话/详情', async (t2) => {
+      if (fatal) { t2.skip(`前置段已失败，跳过（首个失败：${fatal.message}）`); return; }
+      try {
     safe(() => compose('down -v', composePaths));
     removeDbDir();
     buildFdeImage(FDE_IMAGE);
@@ -299,11 +314,7 @@ test('WP5 端到端：会话 → 发消息建 run → SSE 事件流 → 停止 �
       body: JSON.stringify({ cwd: '~/projects/proj1', title: 'wp5' }),
     });
     assert.equal(created.status, 201, `create session: ${JSON.stringify(created.body)}`);
-    const sessionId = created.body.session.id;
-    const readSseDuring = (runId, fromSeq) => readSse(sessionId, {
-      lastEventId: fromSeq, timeoutMs: 120000,
-      until: (evs, { type, data }) => type === 'run_end' && data.run_id === runId,
-    });
+    sessionId = created.body.session.id;
     const detail = await api(`/api/sessions/${sessionId}`);
     assert.equal(detail.status, 200);
     assert.equal(detail.body.session.active_run_id, null, '新会话无活跃 run（§4.1 active_run_id）');
@@ -312,7 +323,7 @@ test('WP5 端到端：会话 → 发消息建 run → SSE 事件流 → 停止 �
 
     // 跨用户越权：bob 对 alice 的 session 一律 404（不泄露存在性）
     const bobSecret = await insertUser('bob');
-    const bobCookie = await login('bob', bobSecret);
+    bobCookie = await login('bob', bobSecret);
     for (const [method, p2, body] of [
       ['GET', `/api/sessions/${sessionId}`, undefined],
       ['PATCH', `/api/sessions/${sessionId}`, JSON.stringify({ title: 'x' })],
@@ -333,19 +344,29 @@ test('WP5 端到端：会话 → 发消息建 run → SSE 事件流 → 停止 �
     // 2) 校验：空 content 400；他人会话 404（用 alice 的会话 + 未登录请求 → 401/404 由鉴权层保证）
     const bad = await api(`/api/sessions/${sessionId}/messages`, { method: 'POST', body: JSON.stringify({ content: '' }) });
     assert.equal(bad.status, 400, '空 content 400');
+      } catch (err) { if (!fatal) fatal = err; throw err; }
+    });
 
+    await t.test('phase: ② 发消息 → 202 + 并发第二条 409', async (t2) => {
+      if (fatal) { t2.skip(`前置段已失败，跳过（首个失败：${fatal.message}）`); return; }
+      try {
     // 3) 发消息 → 202 + user 消息 + queued run
-    const sent = await api(`/api/sessions/${sessionId}/messages`, { method: 'POST', body: JSON.stringify({ content: 'WP5 对话链路验收任务' }) });
+    sent = await api(`/api/sessions/${sessionId}/messages`, { method: 'POST', body: JSON.stringify({ content: 'WP5 对话链路验收任务' }) });
     assert.equal(sent.status, 202, `send: ${JSON.stringify(sent.body)}`);
     assert.equal(sent.body.message.role, 'user');
     assert.equal(sent.body.run.status, 'queued');
-    const run1 = sent.body.run.id;
+    run1 = sent.body.run.id;
 
     // 4) 并发第二条消息 → 409 run_in_progress（run 1 进行中；mock LLM 延迟 5s 提供窗口）
     const dup = await api(`/api/sessions/${sessionId}/messages`, { method: 'POST', body: JSON.stringify({ content: '第二条' }) });
     assert.equal(dup.status, 409, `并发发送 409: ${JSON.stringify(dup.body)}`);
     assert.equal(dup.body.error.code, 'run_in_progress');
+      } catch (err) { if (!fatal) fatal = err; throw err; }
+    });
 
+    await t.test('phase: ③ run 终态 + SSE replay + 回写 seq 连续', async (t2) => {
+      if (fatal) { t2.skip(`前置段已失败，跳过（首个失败：${fatal.message}）`); return; }
+      try {
     // 5) run 终态先行（确定性），再用 SSE replay 断言事件流完整 + seq 连续
     const run1Status = await waitFor(() => {
       const status = psql(`SELECT status FROM runs WHERE id='${run1}'`);
@@ -375,7 +396,12 @@ test('WP5 端到端：会话 → 发消息建 run → SSE 事件流 → 停止 �
     assert.equal(runEndLast, 'run_end', 'run_end 末位');
     const assistantMsgs = after.body.messages.filter((m) => m.run_id === run1 && m.role === 'assistant' && !m.synthetic);
     assert.equal(assistantMsgs.length, 1, `assistant 回写一 run 一条：${JSON.stringify(after.body.messages)}`);
+      } catch (err) { if (!fatal) fatal = err; throw err; }
+    });
 
+    await t.test('phase: ④ 幂等 Idempotency-Key 全组（重发/复用/非法/并发竞态）', async (t2) => {
+      if (fatal) { t2.skip(`前置段已失败，跳过（首个失败：${fatal.message}）`); return; }
+      try {
     // 6.5) 无进行中 run 时 stop → 409
     const stopIdle = await api(`/api/sessions/${sessionId}/stop`, { method: 'POST', body: '{}' });
     assert.equal(stopIdle.status, 409, '无进行中 run 时 stop → 409');
@@ -478,7 +504,12 @@ test('WP5 端到端：会话 → 发消息建 run → SSE 事件流 → 停止 �
       const st = psql(`SELECT status FROM runs WHERE id='${raceRunId}'`);
       return st === 'finished' || st === 'failed' ? st : null;
     }, { label: '并发幂等 run 终态', timeoutMs: 120000, intervalMs: 500 });
+      } catch (err) { if (!fatal) fatal = err; throw err; }
+    });
 
+    await t.test('phase: ⑤ 停止链路 + 实时 SSE + 他人 run 404', async (t2) => {
+      if (fatal) { t2.skip(`前置段已失败，跳过（首个失败：${fatal.message}）`); return; }
+      try {
     // 7) 停止链路 + 实时 SSE：先连浏览器 SSE（无 last_event_id，不补发历史）→ 发消息 →
     //    stop → 实时收 run_end(aborted)（验 ④ live 推送通道，与 ⑤ replay 互补）
     const sent2 = await api(`/api/sessions/${sessionId}/messages`, { method: 'POST', body: JSON.stringify({ content: '会被停止的任务' }) });
@@ -514,12 +545,22 @@ test('WP5 端到端：会话 → 发消息建 run → SSE 事件流 → 停止 �
     assert.equal(runForeign.status, 404, '他人 run → 404');
     const run404 = await api('/api/runs/00000000-0000-4000-8000-0000000000zz');
     assert.ok([400, 404].includes(run404.status), '非法 run id → 400/404');
+      } catch (err) { if (!fatal) fatal = err; throw err; }
+    });
 
+    await t.test('phase: ⑥ 归档（204 → GET 404）', async (t2) => {
+      if (fatal) { t2.skip(`前置段已失败，跳过（首个失败：${fatal.message}）`); return; }
+      try {
     // 8) 归档：无进行中 run → 204/200；归档后 GET → 404（存在性不泄露）
     const arch = await api(`/api/sessions/${sessionId}`, { method: 'DELETE' });
     assert.equal(arch.status, 204, `archive → 204（得 ${arch.status}）`);
     const gone = await api(`/api/sessions/${sessionId}`);
     assert.equal(gone.status, 404, '归档后 GET 404');
+      } catch (err) { if (!fatal) fatal = err; throw err; }
+    });
+
+    // 任一阶段失败：把首个失败重抛给外层 catch（dump portal/FDE 日志 + rethrow），与原单体行为一致。
+    if (fatal) throw fatal;
 
     console.log('\n[wp5] ✅ 对话链路全绿：会话/发消息建 run/409 并发/SSE 事件流/seq 连续/停止→aborted/回写/幂等重发/归档');
   } catch (err) {

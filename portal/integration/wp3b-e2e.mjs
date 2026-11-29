@@ -432,6 +432,13 @@ test('WP3b 端到端：真实 runner 镜像 + agentd/worker + mock LLM + 崩溃�
   t.after(cleanup);
 
   try {
+    // #227.4：阶段块包成 t.test('phase: …') 子测试（TAP 能报 # tests N 并定位到阶段）；
+    // 跨阶段共享状态一律走模块级 S；**别在阶段内声明跨段要读的局部变量**（#227.4 评审实测：那会 ReferenceError）
+    let fatal = null;
+
+    await t.test('phase: ① 预清理 + 构建 runner 镜像 + 起栈（含 station-litellm）', async (t2) => {
+      if (fatal) { t2.skip(`前置段已失败，跳过（首个失败：${fatal.message}）`); return; }
+      try {
     // 0) 预清理
     safe(() => compose('down -v', {
       ERIX_USERSPACE_ROOT_HOST: S.userspaceRoot,
@@ -485,7 +492,12 @@ test('WP3b 端到端：真实 runner 镜像 + agentd/worker + mock LLM + 崩溃�
       const r = await fetch(`http://127.0.0.1:${LITELLM_HOST_PORT}/health/readiness`).catch(() => null);
       return r && r.status === 200;
     }, { label: `LiteLLM readiness (${STATION_LITELLM_NAME})`, timeoutMs: 120000 });
+      } catch (err) { if (!fatal) fatal = err; throw err; }
+    });
 
+    await t.test('phase: ② 建用户/登录/建会话 + provision FDE + LLM binding', async (t2) => {
+      if (fatal) { t2.skip(`前置段已失败，跳过（首个失败：${fatal.message}）`); return; }
+      try {
     // 3) 建用户 + 两步登录 + 建会话（P5 目录即项目：自动建 ~/projects/proj1 + chat_sessions 行）
     await insertUser();
     await login();
@@ -551,7 +563,12 @@ test('WP3b 端到端：真实 runner 镜像 + agentd/worker + mock LLM + 崩溃�
     // Binding model selection reaches a running FDE on heartbeat; wait two cycles so the
     // first run cannot race the pre-binding placeholder model (matching WP5/WP6 coverage).
     await sleep(2 * 15_000 + 5_000);
+      } catch (err) { if (!fatal) fatal = err; throw err; }
+    });
 
+    await t.test('phase: ③ agentd 接入（ping/心跳/UID） + run 1 全链路与落库断言', async (t2) => {
+      if (fatal) { t2.skip(`前置段已失败，跳过（首个失败：${fatal.message}）`); return; }
+      try {
     // 5) agentd 连上 SSE 收 ping（§4.3）+ 首次心跳（containers.last_heartbeat）
     await waitFor(() => (agentdLogs().includes('sse ping received') ? true : null), { label: 'agentd SSE ping received', timeoutMs: 60000 });
     await waitFor(() => {
@@ -577,8 +594,7 @@ test('WP3b 端到端：真实 runner 镜像 + agentd/worker + mock LLM + 崩溃�
 
     // 事件 seq 无空洞（session 内 messages 锚点行 + run_events 共享 last_seq 原子分配器；
     // transcript_rounds 用 round 而非 seq，不参与本口径）
-    const sessionId = S.sessionId;
-    const allSeq = psql(`SELECT string_agg(seq::text, ',' ORDER BY seq) FROM (SELECT seq FROM run_events WHERE session_id='${sessionId}' UNION SELECT seq FROM messages WHERE session_id='${sessionId}') x`);
+    const allSeq = psql(`SELECT string_agg(seq::text, ',' ORDER BY seq) FROM (SELECT seq FROM run_events WHERE session_id='${S.sessionId}' UNION SELECT seq FROM messages WHERE session_id='${S.sessionId}') x`);
     const seqList = allSeq.split(',').map(Number);
     assert.ok(seqList.length > 0 && seqList.every((v, i) => v === i + 1), `session seq 严格递增无空洞：${allSeq}`);
 
@@ -594,9 +610,9 @@ test('WP3b 端到端：真实 runner 镜像 + agentd/worker + mock LLM + 崩溃�
     // portal/src/internal.js:1242 选列 / 1299 注释）——故断言落在 chat_sessions 两列，
     // runs.run_state/run_state_status 是旧 run 作用域遗留列，新路径恒不写（dev 库实证：
     // runs.run_state_status 全 NULL，runs.run_state 最后写入停在 2026-09-24 的旧 runner 时代）。
-    assert.equal(psql(`SELECT engine_run_state IS NOT NULL FROM chat_sessions WHERE id='${sessionId}'`), 't', 'run 1 快照落 chat_sessions.engine_run_state（saveRunState 链路通）');
-    assert.equal(psql(`SELECT engine_run_state_status->>'status' FROM chat_sessions WHERE id='${sessionId}'`), 'succeeded', '引擎终态 status 落 chat_sessions.engine_run_state_status');
-    assert.ok(psql(`SELECT engine_run_state->>'stateVersion' FROM chat_sessions WHERE id='${sessionId}'`), 'run-state 快照含 stateVersion');
+    assert.equal(psql(`SELECT engine_run_state IS NOT NULL FROM chat_sessions WHERE id='${S.sessionId}'`), 't', 'run 1 快照落 chat_sessions.engine_run_state（saveRunState 链路通）');
+    assert.equal(psql(`SELECT engine_run_state_status->>'status' FROM chat_sessions WHERE id='${S.sessionId}'`), 'succeeded', '引擎终态 status 落 chat_sessions.engine_run_state_status');
+    assert.ok(psql(`SELECT engine_run_state->>'stateVersion' FROM chat_sessions WHERE id='${S.sessionId}'`), 'run-state 快照含 stateVersion');
 
     // 事件含 mock LLM 驱动的 delta + round 事件（worker 经 IPC 回 agentd 批量上报）
     const evTypes = psql(`SELECT string_agg(DISTINCT type, ',' ORDER BY type) FROM run_events WHERE run_id='${run1}'`);
@@ -613,11 +629,21 @@ test('WP3b 端到端：真实 runner 镜像 + agentd/worker + mock LLM + 崩溃�
     // worker 以 UID 1002 运行过（run 1 期间 ps 取证：终态后 worker 已退出，取日志/agentd 记录的 pid 侧写）
     const workerUidLog = agentdLogs().match(/"msg":"worker spawned".*"pid":(\d+)/);
     assert.ok(workerUidLog, 'agentd 记录了 worker pid');
+      } catch (err) { if (!fatal) fatal = err; throw err; }
+    });
 
+    await t.test('phase: ④ token 不落盘（容器文件系统无明文 token）', async (t2) => {
+      if (fatal) { t2.skip(`前置段已失败，跳过（首个失败：${fatal.message}）`); return; }
+      try {
     // 8) token 不落盘：容器文件系统内无明文 token（仅 agentd 内存 /proc/<pid>/environ）
     const grepToken = docker(`exec ${FDE_CONTAINER} sh -c "grep -rl '${S.token}' /home /opt 2>/dev/null || true"`).trim();
     assert.equal(grepToken, '', '容器文件系统内无明文 token');
+      } catch (err) { if (!fatal) fatal = err; throw err; }
+    });
 
+    await t.test('phase: ⑤ 崩溃恢复 run 2（kill → 自动拉起 → re-claim → resume/attempt/事件前缀）', async (t2) => {
+      if (fatal) { t2.skip(`前置段已失败，跳过（首个失败：${fatal.message}）`); return; }
+      try {
     // 9) 崩溃恢复：run 2（同一 session 第二轮，贴近真实多轮）进行中 docker kill（SIGKILL，硬崩溃）
     //    → docker 依 RestartPolicy 自动拉起 → 新 agentd re-claim（attempt+1、resume=true）→ 终态
     const run2 = await sendMessage(S.sessionId, '修复登录页的样式问题');
@@ -698,9 +724,9 @@ test('WP3b 端到端：真实 runner 镜像 + agentd/worker + mock LLM + 崩溃�
     // issue #43：resume 路径经 loadRunState 恢复（0.7.0 轮号/轮预算拆分语义），终态 status 仍落 session 列。
     // 同一 session 两轮 → 列本身不能区分轮次，故额外用 status 记录的 ts 晚于 run 2 入队时间，
     // 证明它是 **run 2 自己**的 markRunState 写入（否则 run 1 的旧值也能让断言假绿）。
-    assert.equal(psql(`SELECT engine_run_state IS NOT NULL FROM chat_sessions WHERE id='${sessionId}'`), 't', 'run 2 快照仍在 chat_sessions.engine_run_state（resume + saveRunState 链路通）');
-    assert.equal(psql(`SELECT engine_run_state_status->>'status' FROM chat_sessions WHERE id='${sessionId}'`), 'succeeded', 'run 2 引擎终态 status 落 chat_sessions.engine_run_state_status');
-    assert.equal(psql(`SELECT (engine_run_state_status->>'ts')::timestamptz > (SELECT queued_at FROM runs WHERE id='${run2}') FROM chat_sessions WHERE id='${sessionId}'`), 't', 'run 2 终态 status 记录由 run 2 自己写入（ts 晚于入队）');
+    assert.equal(psql(`SELECT engine_run_state IS NOT NULL FROM chat_sessions WHERE id='${S.sessionId}'`), 't', 'run 2 快照仍在 chat_sessions.engine_run_state（resume + saveRunState 链路通）');
+    assert.equal(psql(`SELECT engine_run_state_status->>'status' FROM chat_sessions WHERE id='${S.sessionId}'`), 'succeeded', 'run 2 引擎终态 status 落 chat_sessions.engine_run_state_status');
+    assert.equal(psql(`SELECT (engine_run_state_status->>'ts')::timestamptz > (SELECT queued_at FROM runs WHERE id='${run2}') FROM chat_sessions WHERE id='${S.sessionId}'`), 't', 'run 2 终态 status 记录由 run 2 自己写入（ts 晚于入队）');
 
     // F3（issue #43 评审）sentinel：attempt1 崩溃前的 run_state 已在库中（attempt1 独有写）；
     // 断言恢复侧**确实发生了 loadRunState 读**——agentd 对该方法留痕（仅引擎 resume 路径调用，
@@ -709,7 +735,7 @@ test('WP3b 端到端：真实 runner 镜像 + agentd/worker + mock LLM + 崩溃�
     await waitFor(() => {
       // store key 已切 session 维度（runner/lib/store.js:12-18）：session 路径日志字段是 `session_key`
       // （runner/agentd.js:558），不再是旧 run 作用域的 `run_id`（:568）。restored=true = 真读到了快照。
-      const trace = new RegExp(`"msg":"store loadRunState","fde":"${FDE_NAME}","session_key":"${sessionId}","restored":true`);
+      const trace = new RegExp(`"msg":"store loadRunState","fde":"${FDE_NAME}","session_key":"${S.sessionId}","restored":true`);
       return trace.test(agentdLogs()) ? true : null;
     }, { label: 'run 2 resume 经 loadRunState 恢复（agentd 读痕迹 + restored=true）', timeoutMs: 30000 });
 
@@ -721,6 +747,11 @@ test('WP3b 端到端：真实 runner 镜像 + agentd/worker + mock LLM + 崩溃�
     assert.ok(rcEvents.includes(`:${rcAttempts}:0`), `恢复后 attempt=${rcAttempts} 的事件带自身 attempt 号（前缀 :${rcAttempts}:0）：${rcEvents}`);
     const rcRunEnd = psql(`SELECT type FROM run_events WHERE run_id='${run2}' ORDER BY seq DESC LIMIT 1`);
     assert.equal(rcRunEnd, 'run_end', '崩溃恢复后 run_end 仍为最后一条');
+      } catch (err) { if (!fatal) fatal = err; throw err; }
+    });
+
+    // 任一阶段失败：把首个失败重抛给外层 catch（dump 日志 + rethrow），与原单体行为一致。
+    if (fatal) throw fatal;
 
     // eslint-disable-next-line no-console
     console.log('\n[e2e] WP3b OK: 真实 runner 镜像 + agentd/worker + mock LLM + 崩溃恢复 全部通过');

@@ -1046,6 +1046,33 @@ const singleSourceProblems = [];
       singleSourceProblems.push(`${path.relative(path.resolve(HERE, '../..'), file)}:${hit.line} ${hit.fn}() 的命令串含裸换行——经 sg/JSON.stringify 会变成字面 \\n${hit.sql ? '（psql 实收即 syntax error at or near "\\"，工单 F-6；多行 SQL 请改走 psqlStdin/stdin）' : '（命令里任何换行都会原样抵达下游）'}`);
     }
   }
+  // #227.4：五支隔离 e2e 套件的「phase 子测试」结构闸——只判**形状**（数量），不判语义（全局红线）。
+  // 每支必须有 ≥3 个 `t.test('phase: …')` 子测试（红了能定位到阶段，不再永远 # tests 1），且顶层 `test(` 恰为 1
+  //（巨型 test() 没被拆成多支）。口径：粒度是为定位服务的，本闸只数数量；teardown 留外层等语义靠 review + 真跑保证。
+  for (const script of [...ISOLATION_SCRIPTS, 'wp3b-e2e.mjs']) {
+    const raw = fs.readFileSync(path.join(HERE, script), 'utf8');
+    // 只判形状：先剥块注释与整行注释（注释里提 `phase:` 不算数），再按**出现次数**数 ——
+    // 模板串 t.test(`phase: …`)、多行调用、同行有前置语句的写法都逃不掉。
+    // 不剥 /* */ 块：实测某支的字符串里就带 `/*`，非贪婪一对会吞掉大段代码（自己造出的假红）。
+    // 整行注释过滤已足够：块注释的续行都以 `*` 开头，`//` 行整行丢掉。
+    const code = raw.split('\n').filter((l) => !/^\s*(\/\/|\*|\/\*)/.test(l)).join('\n');
+    const phaseCount = (code.match(/t\.test\(\s*['"`]phase:/g) || []).length;
+    // 顶层测试计数：`test` 与它的别名 `it`（实测 node:test 里 `it === test`）× 三种写法：
+    //   裸调用 / `.only|skip|todo(` / `['only'|'skip'|'todo'](`（R3 补计算属性、R4 补 it 与 todo，
+    //   封顶在此：再往后的注册形态按 `docs/testing.md` §2.2.6 的「记录在案」处理，不再扩闸）。
+    // ⚠ 本闸**故意只做文本形状**：保证「有人把阶段并回一坨巨型 test() 会被抓到」，
+    //   不保证 AST 级严谨（行内注释、不按 `*` 排版的块注释、模板串里的代码样文本都可能误计）。
+    //   要升到解析级就得引 JS parser 依赖 —— 为一条形状闸不值，谁要改请先在 #227 说清理由。
+    const topLevelTestCount = (code.match(/^\s*(?:test|it)\s*\(/gm) || []).length
+      + (code.match(/^\s*(?:test|it)\s*\.\s*(?:only|skip|todo)\s*\(/gm) || []).length
+      + (code.match(/^\s*(?:test|it)\s*\[\s*['"](?:only|skip|todo)['"]\s*\]\s*\(/gm) || []).length;
+    if (phaseCount < 3) {
+      singleSourceProblems.push(`${script}: t.test('phase: 子测试只有 ${phaseCount} 个（<3，#227.4：每支至少 3 个阶段子测试）`);
+    }
+    if (topLevelTestCount !== 1) {
+      singleSourceProblems.push(`${script}: 顶层测试注册计数=${topLevelTestCount}（test/it 合计应为 1，#227.4：粒度用子测试表达，不许拆成多支顶层 test）`);
+    }
+  }
 }
 
 // --- 报告 --------------------------------------------------------------------------------

@@ -226,7 +226,16 @@ test('WP3a 端到端：internal API + run 状态机 + 方案 B re-claim + LiteLL
   };
   t.after(cleanup);
 
+  // #227.4：把巨型 test() 的阶段块包成 t.test('phase: …') 子测试，TAP 就能报 # tests N 并定位到阶段；
+  // 收尾/teardown 仍留在最外层（子测试会因前面失败而不跑，收尾不能被包进去）。
+  // fail-fast 守卫（对齐 wp2a 既有 step 口径）：首个阶段失败 ⇒ 后续阶段整段 skip（不在坏前置上继续跑），
+  // try 末尾把首个失败重新抛出，喂给下面原有的 catch（dump portal/LiteLLM 日志 + rethrow），单体行为不变。
+  let fatal = null;
+
   try {
+    await t.test('phase: ① 预清理 + 起栈 + 等待就绪', async (t2) => {
+      if (fatal) { t2.skip(`前置段已失败，跳过（首个失败：${fatal.message}）`); return; }
+      try {
     // 0) 预清理
     safe(() => compose('down -v'));
     removeDbDir();
@@ -250,7 +259,12 @@ test('WP3a 端到端：internal API + run 状态机 + 方案 B re-claim + LiteLL
       const r = await fetch(`http://127.0.0.1:${LITELLM_HOST_PORT}/health/readiness`).catch(() => null);
       return r && r.status === 200;
     }, { label: `LiteLLM readiness (${STATION_LITELLM_NAME})`, timeoutMs: 120000 });
+      } catch (err) { if (!fatal) fatal = err; throw err; }
+    });
 
+    await t.test('phase: ② 建用户 + provision + 网络/token 断言', async (t2) => {
+      if (fatal) { t2.skip(`前置段已失败，跳过（首个失败：${fatal.message}）`); return; }
+      try {
     // 2) 建用户（provision 前提）+ provision FDE（复用 WP2b 路径）
     psqlStdin(`INSERT INTO users (id, login, display_name, role, fde_name, auth_source, status) VALUES ('${S.userId}', 'alice', 'Alice', 'fde', '${FDE_NAME}', 'local', 'active');`);
     docker(`exec ${STATION_PORTAL_NAME} node portal/src/cli.js provision-fde --fde-name ${FDE_NAME}`);
@@ -292,7 +306,12 @@ test('WP3a 端到端：internal API + run 状态机 + 方案 B re-claim + LiteLL
       adminLogin: 'wp3a-admin',
       adminPassword: 'wp3a-admin-pass-123',
     });
+      } catch (err) { if (!fatal) fatal = err; throw err; }
+    });
 
+    await t.test('phase: ③ internal 路由 + ipAllowList 负向 403', async (t2) => {
+      if (fatal) { t2.skip(`前置段已失败，跳过（首个失败：${fatal.message}）`); return; }
+      try {
     // 3) 等 routes.yml 生成 internal 路由（issue #38 Phase B1 起 LLM 段拆独立文件 llm-routes.yml，
     //    其中 llm-alice 已由上方 helper 等待过；本处只等主文件）
     const routesFile = path.join(S.dynamicRoot, 'routes.yml');
@@ -308,7 +327,12 @@ test('WP3a 端到端：internal API + run 状态机 + 方案 B re-claim + LiteLL
       const c = execSync(curlForbidden, { encoding: 'utf8', stdio: 'pipe' }).trim();
       return c === '403' ? c : null;
     }, { label: '非 FDE 来源 internal 403', timeoutMs: 30000 });
+      } catch (err) { if (!fatal) fatal = err; throw err; }
+    });
 
+    await t.test('phase: ④ happy path（claim → events → finish）', async (t2) => {
+      if (fatal) { t2.skip(`前置段已失败，跳过（首个失败：${fatal.message}）`); return; }
+      try {
     // 5) happy path：claim → running → events（seq 递增）→ finish
     seedRun({ runId: '00000000-0000-0000-0000-000000000100', queueId: '00000000-0000-0000-0000-000000000200' });
     const happy = runFakeAgentd('happy');
@@ -330,7 +354,12 @@ test('WP3a 端到端：internal API + run 状态机 + 方案 B re-claim + LiteLL
     assert.equal(usageCount, '1', 'usage_ledger 一 run 一条');
     const assistant = psql(`SELECT count(*) FROM messages WHERE run_id='00000000-0000-0000-0000-000000000100' AND role='assistant'`);
     assert.equal(assistant, '1', 'assistant 消息回写');
+      } catch (err) { if (!fatal) fatal = err; throw err; }
+    });
 
+    await t.test('phase: ⑤ re-claim + 并发 claim', async (t2) => {
+      if (fatal) { t2.skip(`前置段已失败，跳过（首个失败：${fatal.message}）`); return; }
+      try {
     // 6) 方案 B re-claim：claim(attempt 1) → release → re-claim(attempt 2, resume) → finish
     seedRun({ runId: '00000000-0000-0000-0000-000000000101', queueId: '00000000-0000-0000-0000-000000000201' });
     const reclaim = runFakeAgentd('reclaim');
@@ -357,7 +386,12 @@ test('WP3a 端到端：internal API + run 状态机 + 方案 B re-claim + LiteLL
     assert.equal(concurrent.ok, true, `concurrent phase: ${JSON.stringify(concurrent)}`);
     assert.equal(concurrent.winners, 1);
     assert.equal(concurrent.empty, 1);
+      } catch (err) { if (!fatal) fatal = err; throw err; }
+    });
 
+    await t.test('phase: ⑥ LLM mock_response 注入 + seq 全局不变式', async (t2) => {
+      if (fatal) { t2.skip(`前置段已失败，跳过（首个失败：${fatal.message}）`); return; }
+      try {
     // 8) LiteLLM mock_response 经 Traefik 注入链流式响应（#268 M3：mock-gateway 已随 #117 删除，
     //    mock 响应由 LiteLLM 原生 mock_response 提供；本段保语义换实现）。
     //    链路：fake-agentd 从 FDE /29 内携**伪造 Authorization（STOLEN-KEY）**经 Traefik 打 LLM_HOST；
@@ -384,6 +418,11 @@ test('WP3a 端到端：internal API + run 状态机 + 方案 B re-claim + LiteLL
     const allSeq = psql(`SELECT string_agg(seq::text, ',' ORDER BY seq) FROM (SELECT seq FROM run_events WHERE session_id='${S.sessionId}' UNION SELECT seq FROM messages WHERE session_id='${S.sessionId}') x`);
     const seqList = allSeq.split(',').map(Number);
     assert.ok(seqList.every((v, i) => v === i + 1), `session 级 seq 严格递增无空洞：${allSeq}`);
+      } catch (err) { if (!fatal) fatal = err; throw err; }
+    });
+
+    // 任一阶段失败：把首个失败重抛给外层 catch（dump portal/LiteLLM 日志 + rethrow），与原单体行为一致。
+    if (fatal) throw fatal;
 
     // eslint-disable-next-line no-console
     console.log(`\n[e2e] WP3a OK: internal API + 状态机 + 方案B re-claim + 并发 claim + LiteLLM mock_response 注入链 全部通过`);

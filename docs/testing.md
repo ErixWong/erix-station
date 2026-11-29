@@ -531,6 +531,35 @@ SQL
 同 uid 回读比对，再拿一个**不属于该目录属主的 uid** 走反向腿确认「写不进去时真的会失败」），测试面
 `test/integration-fde-userspace-write.test.js`（先实测 docker/容器在不在，再决定跑还是跳，不许拿注入版冒充真机版）。
 
+#### 2.2.6 隔离 e2e 的 phase 子测试粒度（#227.4）
+
+五支隔离 wp 套件（`wp2a/wp3a/wp3b/wp5/wp6-llm-e2e.mjs`）原本是「每支顶层只有 1 个 `test()`」的巨型单
+体：红了 TAP 永远报 `# tests 1`，定位不到是哪个阶段炸的。现约定：把单体 `test()` 体内的**阶段块**包成
+`t.test('phase: <阶段名>', async (t2) => { … })` 子测试，**每支至少 3 个**，按脚本里现有的分节注释
+（如 build / up+迁移 / 断言组）自然划。效果：TAP 报 `# tests N`（N = 1 顶层 + 各 phase），红了能直接
+对应到阶段名。
+
+- **粒度是为定位服务的，不判语义**：断言内容与顺序、`safe()`/`teardown()` 语义、隔离 env 派生、共享 dev 栈红线
+  均**不变**；只改「形状」（多包一层子测试），不改判据。
+- **收尾 / teardown 必须留在最外层**（`t.after`）：子测试会因前面阶段失败而不跑，把收尾包进子测试就会漏清。
+- **含外层 `t.skip()` 的阶段块不要包**：外层 `t.skip()` 跳整支、子测试里的 skip 只跳该子测试，包进去会改行为；
+  这种阶段原样留外层。
+- **跨阶段共享变量留外层作用域**（cookies / run id / 路径 / 容器名 / binding 等）：搬进子测试会让后续阶段拿不到
+  ⇒ 行为变；需要时把 `const` 提到外层 `let` 再在阶段里赋值。
+- **fail-fast 守卫**（对齐 wp2a 既有 `step` 口径）：外层 `let fatal = null`，每段首行 `if (fatal) { t2.skip(…); return; }`，
+  体用 `try/catch` 存首个失败再 `throw`；首个阶段失败后后续阶段**整段 skip**（不在坏前置上继续跑）。末尾 `if (fatal)
+  throw fatal` 把失败重抛给原 `catch`（有日志 dump 的支靠它保原行为）。
+- **结构闸（只判形状，不判语义）**：`portal/integration/isolation-negative.mjs` 读五支源码，断言
+  `t.test(` + `phase:` 的**出现次数 ≥3**（先丢掉以 `//`、`*`、`/*` 开头的整行；模板串与跨行调用都算数），
+  顶层测试计数**恰为 1**，覆盖 `test`/`it`（实测 `it === test`）× 裸调用 / `.only|skip|todo(` /
+  `['only'|'skip'|'todo'](` 六种写法（R3 补计算属性、R4 补 `it` 与 `todo`；封顶在此，再往后的
+  注册形态按「记录在案」处理，不再扩闸）。**本闸故意只做文本形状**：它保证「有人把阶段并回一坨巨型 `test()` 会
+  被抓」，不保证 AST 级严谨（行内注释、不按 `*` 排版的块注释、模板串里的代码样文本都可能误计）；
+  升到解析级要引 JS parser 依赖，为一条形状闸不值 —— 谁改谁在 #227 说清理由。
+- **这条闸由 `npm test` 跑到**（#227.4 现验：此前 `package.json` 与 CI 都**没引用** `isolation-negative.mjs`，
+  它只在文档里被提过 ⇒ 等于没闸）。现链：`node --test && check-integration-syntax && isolation-negative --strict`。
+- **改形状不代替真跑**：结构闸过 ≠ 真跑过；改动后至少真跑一支，把 TAP 里的 `phase:` 名与 `# tests N` 原样留证。
+
 
 ---
 
