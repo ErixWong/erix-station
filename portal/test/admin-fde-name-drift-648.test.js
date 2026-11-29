@@ -239,3 +239,25 @@ test('#648 格I 活动端口 hostname 与新名一致 ⇒ 不报（反向格，�
   const drift = driftOf(items, A_ID);
   assert.equal(drift.ok, true, `一致的端口不该报：${JSON.stringify(drift.reasons)}`);
 });
+
+test('#648 格J 端口行**缺 port 列**时：正常 hostname 不许误报、前缀碰撞仍要报', async () => {
+  // 评审 #951 复审指出的边界：缺 `port` 时
+  //   ① 只比前缀 ⇒ `alice-p-p-8001.…` 漏报；
+  //   ② 前缀 + 紧跟点 ⇒ 正常的 `alice-p-8001.fde.example` 误报。
+  // 正解是「`-p-` 之后必须是纯数字」，两种形状都要判对。
+  const okPool = new DriftPool(
+    [{ id: A_ID, login: 'alice', fde_name: 'alice' }],
+    { ports: [{ fde_id: A_ID, hostname: 'alice-p-8001.fde.example', released_at: null }] },
+  );
+  const okDrift = driftOf((await listUsers(okPool)).items, A_ID);
+  assert.equal(okDrift.ok, true, `缺 port 的正常 hostname 不该报：${JSON.stringify(okDrift.reasons)}`);
+
+  const collisionPool = new DriftPool(
+    [{ id: A_ID, login: 'alice', fde_name: 'alice' }],
+    { ports: [{ fde_id: A_ID, hostname: 'alice-p-p-8001.fde.example', released_at: null }] },
+  );
+  const collisionDrift = driftOf((await listUsers(collisionPool)).items, A_ID);
+  assert.equal(collisionDrift.ok, false, '缺 port 时前缀碰撞仍必须报');
+  assert.ok(tablesOf(collisionDrift).includes('port_allocations'),
+    `必须点名 port_allocations：${JSON.stringify(collisionDrift.reasons)}`);
+});

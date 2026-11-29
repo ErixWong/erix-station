@@ -188,9 +188,19 @@ async function computeFdeNameDrift(pool) {
     const hasPort = row.port !== null && row.port !== undefined;
     const expectedPrefix = hasPort ? `${row.name}-p-${String(row.port)}` : `${row.name}-p-`;
     const actual = row.actual;
-    const okShape = typeof actual === 'string'
-      && actual.startsWith(expectedPrefix)
-      && (actual.length === expectedPrefix.length || actual[expectedPrefix.length] === '.');
+    // 缺 `port` 时**不能**退回「只比前缀 + 紧跟点」，也不能退回「纯前缀」：
+    //   - 纯前缀 ⇒ `alice-p-p-8001.…` 漏报（前缀碰撞）；
+    //   - 前缀 + 紧跟点 ⇒ 正常的 `alice-p-8001.fde.example` 误报（评审 #951 复审）。
+    // 正解：`<name>-p-` 之后必须是**纯数字**（到点或结尾为止）；有 `port` 时还要求数字
+    // 等于行上的端口。这样 `alice-p-p-8001` 里 `-p-` 后是 `p` ⇒ 报漂移，正常形状 ⇒ 不报。
+    const afterPrefix = typeof actual === 'string' && actual.startsWith(`${row.name}-p-`)
+      ? actual.slice(row.name.length + 3)
+      : null;
+    const portSegment = afterPrefix === null ? null : (afterPrefix.split('.')[0] ?? '');
+    const okShape = afterPrefix !== null
+      && /^\d+$/.test(portSegment)
+      && (afterPrefix.length === portSegment.length || afterPrefix[portSegment.length] === '.')
+      && (!hasPort || portSegment === String(row.port));
     if (!okShape) {
       push(row.user_id, { table: 'port_allocations', expected: hasPort ? `${expectedPrefix}.…` : `${expectedPrefix}…`, actual });
     }
