@@ -484,6 +484,16 @@ export async function ensureFdeNetwork(docker, { name, subnet, gateway, fdeName,
     // #953 回滚：建网络失败时尝试删除刚建的网络（幂等；removeFdeNetwork 404/204 当成功）
     await removeFdeNetwork(docker, name, { log }).catch(() => {});
     const docker_message = (res.data?.message) || JSON.stringify(res.data).slice(0, 500);
+    // #958 B：403 且 docker 报「Pool overlaps with other one on this address space」不是「建网失败」
+    // 这种死路，而是**分配冲突**——换个段就能成（那个段是宿主上别人家的网络，DB 不知情）。
+    // 给调用方一个能判定、能重试的码；`status` / `docker_message` 照旧保留，回滚照旧已经发生。
+    if (res.status === 403 && /overlap/i.test(String(docker_message))) {
+      const overlapErr = new Error(`create network ${name} failed: HTTP ${res.status} ${JSON.stringify(res.data)}`);
+      overlapErr.code = 'ipam_subnet_overlap';
+      overlapErr.status = res.status;
+      overlapErr.docker_message = docker_message;
+      throw overlapErr;
+    }
     const err = new Error(`create network ${name} failed: HTTP ${res.status} ${JSON.stringify(res.data)}`);
     err.code = 'network_create_failed';
     err.status = res.status;
@@ -519,6 +529,84 @@ export async function auditNetworkCreateFailure(pool, {
     log?.log?.(`[provisioner] audit network_create_failed 写入失败（忽略）：${String(err?.message ?? err)}`);
   });
 }
+
+// ---------------------------------------------------------------------------
+// issue #958：docker 的地址空间是宿主全局的 —— 分配前看现场，建网后还能换段重试
+// ---------------------------------------------------------------------------
+
+/**
+ * #958 A：取「docker 实际在用的段」（`docker.listNetworks()` 不带 filters = 全部网络）。
+ *
+ * 为什么必须问 docker、不能只信库：`fde_networks` 只记得**本平台**建的网络，而 docker 的地址
+ * 空间是宿主全局的——另一个平台栈、残留网络、手工建的段都不在库里。分到那些段上，docker
+ * 直接回 403（`invalid pool request: Pool overlaps with other one on this address space`，已实测
+ * 复现），开户当场失败 ⇒ 「库里已占」只是 docker 地址空间的一个**子集**。
+ *
+ * 降级口径（和 `reconcileOnce` 的孤儿网络快照同一个口径：读不到就当成空，不把手上的活弄挂）：
+ * `listNetworks` 抛错或非 200 **不许**让开户失败——docker 是开户的依赖，不是子网分配的前提；
+ * 退回到「只用 `config.reservedSubnets`」+ 一行 warn（真撞上还有 #958 B 的换段重试兼底）。
+ *
+ * 形状过滤：只留 `a.b.c.d/nn` 形态——`ipam.parseCidr` 只认 IPv4，把 IPv6 段传下去会直接抛错
+ * （真宿主上会出现 IPv6 段）；而 IPv6 与 IPv4 池本就不可能重叠，丢掉不损失任何判定。
+ */
+export async function dockerInUseSubnets(docker, { log = console } = {}) {
+  let res = null;
+  let failure = null;
+  try {
+    res = await docker.listNetworks();
+  } catch (err) {
+    failure = String(err?.message ?? err);
+  }
+  if (!failure && res?.status !== 200) failure = `HTTP ${res?.status}`;
+  if (failure) {
+    log.warn?.(`[provisioner] docker listNetworks 不可用（${failure}）：IPAM 降级为只用 config.reservedSubnets 分配`);
+    return [];
+  }
+  const out = [];
+  for (const net of res.data ?? []) {
+    // 一个网络的 IPAM.Config 可以有多条，也可能整个缺失（host/none）。
+    for (const cfg of net?.IPAM?.Config ?? []) {
+      const subnet = typeof cfg?.Subnet === 'string' ? cfg.Subnet.trim() : '';
+      if (subnet && /^\d{1,3}(?:\.\d{1,3}){3}\/\d{1,2}$/.test(subnet)) out.push(subnet);
+    }
+  }
+  return out;
+}
+
+/**
+ * #958 B：进程内的「刚被 docker 判为 overlap 的段」黑名单。
+ *
+ * 只在**本进程**有效，**进程重启即失效——够用**：跳进程的真相本来就有两路在供（`fde_networks`
+ * 与 `dockerInUseSubnets` 的现场），黑名单只管一件事：别让同一个进程里的下一次开户再一头撞回
+ * 同一个刚被证明有坑的段（那种段通常是别人家的网络，短时间内不会消失）。
+ * 容量上限 + FIFO 淘汰：`Set` 保持插入序，超限挤掉最早进来的（越老的段越可能已被回收）。
+ */
+const SUBNET_OVERLAP_BLACKLIST_LIMIT = 64;
+const subnetOverlapBlacklist = new Set();
+
+/** 把一个刚被 docker 判为 overlap 的段拉黑（重复上报 ⇒ 重新排队，保持 FIFO 语义）。 */
+export function noteSubnetOverlap(subnet) {
+  if (!subnet) return subnetOverlapBlacklist.size;
+  subnetOverlapBlacklist.delete(subnet);
+  subnetOverlapBlacklist.add(subnet);
+  while (subnetOverlapBlacklist.size > SUBNET_OVERLAP_BLACKLIST_LIMIT) {
+    subnetOverlapBlacklist.delete(subnetOverlapBlacklist.values().next().value);
+  }
+  return subnetOverlapBlacklist.size;
+}
+
+/** 黑名单快照（每轮分配重取一次：上一轮刚拉黑的段立即生效）。 */
+export function listSubnetOverlapBlacklist() {
+  return [...subnetOverlapBlacklist];
+}
+
+/** 清空黑名单（测试隔离用：模块级状态会跳用例串味）。 */
+export function resetSubnetOverlapBlacklist() {
+  subnetOverlapBlacklist.clear();
+}
+
+/** #958 B：overlap 换段重试的上限——**只重试一次**，不无限重试。 */
+const MAX_NETWORK_OVERLAP_RETRY = 1;
 
 /** 生成 per-container token（原文只注入容器 env，DB 只存哈希，issue #12）。 */
 export function generateRunnerToken() {
@@ -951,11 +1039,23 @@ export async function onboardFde(pool, config, {
       }
     }
 
-    const net = await allocateNetwork(pool, userId, fdeName, {
+    // #958 A：docker 的地址空间是**宿主全局**的——别的平台栈 / 残留网络 / 手工建的网段都不在
+    // `fde_networks` 里 ⇒ 分配前把 docker **现场在用**的段并进 reservedSubnets（否则分到别人家的段上
+    // docker 回 403 overlap，开户当场失败）。docker 调不通时 `dockerInUseSubnets` 自己降级（只留
+    // `config.reservedSubnets` + 一行 warn），不拖挂开户。
+    // #958 B：本进程刚被 docker 判为 overlap 的段也一并避开（每轮重取：上一轮刚拉黑的立即生效）。
+    const dockerSubnets = await dockerInUseSubnets(docker, { log });
+    const allocateFdeNetwork = (reallocate = false) => allocateNetwork(pool, userId, fdeName, {
       poolName: config.fdePool ?? 'default',
-      reservedSubnets: config.reservedSubnets ?? [],
+      reservedSubnets: [...new Set([
+        ...(config.reservedSubnets ?? []),
+        ...dockerSubnets,
+        ...listSubnetOverlapBlacklist(),
+      ])],
+      reallocate, // #958 B 换段重试：不复用活跃行，换一块空闲段并改写同一行
       log,
     });
+    let net = await allocateFdeNetwork();
 
     const containerName = `fde-${fdeName}`;
     // F6：单点 token——检查既有 DB 行与既有容器 env token 是否一致，一致则复用（幂等，不轮换）。
@@ -1082,22 +1182,34 @@ export async function onboardFde(pool, config, {
       await pool.query(`UPDATE containers SET git_provider = $2, updated_at = now() WHERE id = $1`, [containerId, gitHost.provider]);
     }
 
+    // #953 B（评审必修）：`onboardFde` 是**管理 API 与 CLI 的入口**，与 `reconcileOnce` 共用
+    // 同一个建网函数 ⇒ 同一个失败事件必须同样落审计，否则两个入口的审计覆盖不一致。
+    // #958 B：但 docker 报 overlap 不是「建网失败」这种死路，而是**分配冲突** ⇒ 把该段拉进
+    // 进程内黑名单、换一块段再来一次；**只重试一次**，第二次还失败照旧抛出（不无限重试：那只会
+    // 把 daemon 按在同一个坑里反复撞，还会把真故障掩盖成超时）。两种失败码都落审计——运维要能
+    // 在库里看到撞的是哪一段。
+    for (let attempt = 0; ; attempt++) {
+      try {
+        await ensureFdeNetwork(docker, {
+          name: net.network_name, subnet: net.subnet, gateway: net.gateway, fdeName, stackId, log,
+        });
+        break;
+      } catch (netErr) {
+        if (netErr.code === 'network_create_failed' || netErr.code === 'ipam_subnet_overlap') {
+          await auditNetworkCreateFailure(pool, {
+            fdeName, networkName: net.network_name, subnet: net.subnet,
+            status: netErr.status, dockerMessage: netErr.docker_message, log,
+          });
+        }
+        if (netErr?.code !== 'ipam_subnet_overlap' || attempt >= MAX_NETWORK_OVERLAP_RETRY) throw netErr;
+        noteSubnetOverlap(net.subnet);
+        log.warn?.(`[provisioner] ${fdeName}: docker 说 ${net.subnet} 与宿主上别的网络重叠 ⇒ 拉黑该段，换段重试一次`);
+        net = await allocateFdeNetwork(true);
+      }
+    }
     const subnet = net.subnet;
     const gateway = net.gateway;
     const ip = fdeContainerIp(subnet);
-    // #953 B（评审必修）：`onboardFde` 是**管理 API 与 CLI 的入口**，与 `reconcileOnce` 共用
-    // 同一个建网函数 ⇒ 同一个失败事件必须同样落审计，否则两个入口的审计覆盖不一致。
-    try {
-      await ensureFdeNetwork(docker, { name: net.network_name, subnet, gateway, fdeName, stackId, log });
-    } catch (netErr) {
-      if (netErr.code === 'network_create_failed') {
-        await auditNetworkCreateFailure(pool, {
-          fdeName, networkName: net.network_name, subnet,
-          status: netErr.status, dockerMessage: netErr.docker_message, log,
-        });
-      }
-      throw netErr;
-    }
     if (needRecreate) {
       await removeFdeContainer(docker, containerName, { log }); // 删除失配旧容器（若有）
     }
