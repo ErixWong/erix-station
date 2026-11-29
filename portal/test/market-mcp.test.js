@@ -242,6 +242,18 @@ class McpFake {
       this.outbox.push({ fde_id: params[0], op: params[1], revision: params[2] });
       return { rows: [] };
     }
+    // #946 3b：启用闸对 platform 条目改走管理面 `listPlatformCredentials`（看凭据文件在不在）。
+    if (s.includes("FROM capability_items WHERE kind = 'mcp' AND state = 'published' AND manifest->>'resident' = 'platform'")) {
+      return { rows: this.items
+        .filter((i) => i.kind === 'mcp' && i.state === 'published' && i.manifest?.resident === 'platform')
+        .sort((a, b) => (a.slug < b.slug ? -1 : 1))
+        .map((i) => ({ id: i.id, slug: i.slug })) };
+    }
+    if (s.includes('SELECT name, required FROM capability_params WHERE item_id = $1 ORDER BY name')) {
+      return { rows: this.paramsOf(params[0])
+        .map(({ name, required }) => ({ name, required }))
+        .sort((a, b) => (a.name < b.name ? -1 : 1)) };
+    }
     // #946 2b 必修③：updateItem 事务内查既有槽位（有行 ⇒ 400）。
     if (s.includes('SELECT 1 AS one FROM capability_params WHERE item_id = $1 LIMIT 1')) {
       return { rows: this.paramsOf(params[0]).length > 0 ? [{ one: 1 }] : [] };
@@ -709,4 +721,78 @@ test('#946 3a 判据④ secrets 写入路径不许给 platform 条目写值（�
   const writes = calls.filter((c) => /^\s*(INSERT|UPDATE|DELETE)\b/i.test(c.sql));
   assert.equal(writes.length, 0, `任何写之前就必须拦下：${writes.map((c) => c.sql.slice(0, 40))}`);
   assert.ok(calls.some((c) => /FOR UPDATE/.test(c.sql)), '检查前必须锁条目行（串行化 resident 切换）');
+});
+
+// ---------------------------------------------------------------------------
+// #946 阶段 3b：平台常驻条目的启用闸看「凭据文件」而不是 resolveSlots（库里值行）。
+// 判据：① platform 条目声明 required 槽但凭据文件不存在 ⇒ 409 capability_secret_missing；
+//       ② 凭据文件补齐 ⇒ 允许启用（install enabled:true 与 setCapabilityEnabled 都放行）；
+//       ③ 非 platform 条目仍走 resolveSlots（由 MC-6 既有绿格守住，此处不重复）。
+// ---------------------------------------------------------------------------
+
+function credFileOf(dir, slug, slot) { return path.join(dir, `${slug}.${slot}`); }
+
+test('#946 3b 启用闸：platform 条目声明必填槽但无凭据文件 ⇒ 409；写文件后放行（不看库）', async () => {
+  const pool = new McpFake();
+  const root = trackTmp(fs.mkdtempSync(path.join(os.tmpdir(), 'mcp-market-')));
+  const credsDir = path.join(root, 'creds');
+  const config = { userSpaceRoot: root, fdeUid: null, fdeGid: null, mcpCredsDir: credsDir };
+  const fde = { id: 'fde-1', name: 'alice' };
+
+  // 平台常驻 + 声明一个 required 槽：库里没有值行（platform 的值只活在凭据文件里）。
+  const item = await publishItem({
+    pool,
+    fields: MCP_FIELDS('platg', {
+      resident: 'platform',
+      slots: [{ name: 'API_TOKEN', kind: 'secret', inject: 'env', required: true, description: '令牌' }],
+    }),
+  });
+  await setItemState({ pool, itemId: item.id, state: 'published' });
+
+  // ① 凭据文件不存在 ⇒ install(enabled:true) 被 409 拦住，missing=[API_TOKEN]。
+  const blockedInstall = await expectErr(
+    installCapability({ pool, config, fde, slug: 'platg', enabled: true }));
+  assert.equal(blockedInstall.code, 'capability_secret_missing');
+  assert.deepEqual(blockedInstall.details.missing, ['API_TOKEN']);
+
+  // 已安装后，setCapabilityEnabled(enabled:true) 同样被拦（同一道闸的第二个入口）。
+  await installCapability({ pool, config, fde, slug: 'platg' });   // 安装（默认不启用）
+  const blockedEnable = await expectErr(
+    setCapabilityEnabled({ pool, fde, slug: 'platg', enabled: true, config }));
+  assert.equal(blockedEnable.code, 'capability_secret_missing');
+  assert.deepEqual(blockedEnable.details.missing, ['API_TOKEN']);
+
+  // 证明闸真的看了「文件」而不是库里值：库里此刻一行值都没有。
+  assert.equal([...pool.values.values()].filter((v) => v.item_id === item.id).length, 0,
+    'platform 条目库里不该有任何值行');
+
+  // ② 写凭据文件（模拟管理员经 PUT 管理面落盘）⇒ 允许启用。
+  fs.mkdirSync(credsDir, { recursive: true });
+  fs.writeFileSync(credFileOf(credsDir, 'platg', 'API_TOKEN'), 'SECRET-VALUE', { mode: 0o600 });
+
+  const ok = await setCapabilityEnabled({ pool, fde, slug: 'platg', enabled: true, config });
+  assert.equal(ok.enabled, true, '凭据文件齐了 ⇒ 平台条目应能启用');
+  // install(enabled:true) 也应放行（幂等重入这条路径同样过闸）。
+  const okInstall = await installCapability({ pool, config, fde, slug: 'platg', enabled: true, force: true });
+  assert.equal(okInstall.enabled, true, '文件齐 ⇒ enabled:true 安装放行');
+});
+
+test('#946 3b 启用闸：platform 条目非必填槽缺文件不拦（只有 required 才进 missing）', async () => {
+  const pool = new McpFake();
+  const root = trackTmp(fs.mkdtempSync(path.join(os.tmpdir(), 'mcp-market-')));
+  const credsDir = path.join(root, 'creds');
+  const config = { userSpaceRoot: root, fdeUid: null, fdeGid: null, mcpCredsDir: credsDir };
+  const fde = { id: 'fde-1', name: 'alice' };
+
+  const item = await publishItem({
+    pool,
+    fields: MCP_FIELDS('platopt', {
+      resident: 'platform',
+      slots: [{ name: 'OPT', kind: 'secret', inject: 'env', required: false, description: '可选' }],
+    }),
+  });
+  await setItemState({ pool, itemId: item.id, state: 'published' });
+  await installCapability({ pool, config, fde, slug: 'platopt' });
+  const ok = await setCapabilityEnabled({ pool, fde, slug: 'platopt', enabled: true, config });
+  assert.equal(ok.enabled, true, '非必填槽无文件不该拦住启用');
 });
