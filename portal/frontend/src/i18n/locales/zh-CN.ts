@@ -1914,6 +1914,10 @@ export const zhCN = {
       searchPlaceholder: '搜索登录名、显示名或 FDE 名称',
       searchEmpty: '没有匹配的用户。',
       loadingUsers: '正在加载用户',
+      // issue #648：FDE 名漂移（`users.fde_name` 被改名后 5 张表还钉旧名）的标红与展开原因文案。
+      fdeNameDriftTitle: 'FDE 名已漂移（有表还钉在旧名上），点击查看原因',
+      fdeNameDriftReasons: 'FDE 名漂移原因',
+      fdeNameDriftRow: '{table}：期望 {expected}，实际 {actual}',
       createUser: '＋ 创建用户',
       colLogin: '登录名',
       colDisplayName: '显示名',

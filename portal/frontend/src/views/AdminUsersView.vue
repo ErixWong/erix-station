@@ -17,6 +17,9 @@ const auth = useAuthStore();
 const searchTerm = ref('');
 const rowErrors = reactive<Record<string, string>>({});
 const rowMessages = reactive<Record<string, string>>({});
+// issue #648：FDE 名漂移原因展开态（按 user.id 记住开/关）。**只在组件内**，不进 store。
+const driftOpen = ref<Record<string, boolean>>({});
+const toggleDrift = (id: string) => { driftOpen.value = { ...driftOpen.value, [id]: !driftOpen.value[id] }; };
 const busyUserId = ref<string | null>(null);
 const showAddUser = ref(false);
 const showTotp = ref(false);
@@ -932,8 +935,27 @@ onBeforeUnmount(() => {
           </thead>
           <tbody>
             <template v-for="user in filteredUsers" :key="user.id">
-              <tr data-test="user-row" class="border-b border-black/10">
-                <td class="truncate px-3 py-2.5 font-mono font-medium" :title="user.login">{{ user.login }}</td>
+              <tr
+                data-test="user-row"
+                class="border-b border-black/10"
+                :class="user.fde_name_drift?.ok === false ? 'border-l-4 border-l-red-500 bg-red-50/40' : ''"
+              >
+                <td class="px-3 py-2.5 font-mono font-medium">
+                  <!-- issue #648：登录名旁一个 `!`，点开展漂移原因。颜色不是唯一信号：还有 `!` 图标
+                       + aria-label/title + 可展开的文字原因（反向判据：仅 ok===false 才渲染）。 -->
+                  <div class="flex items-center gap-1.5">
+                    <span class="truncate" :title="user.login">{{ user.login }}</span>
+                    <button
+                      v-if="user.fde_name_drift?.ok === false"
+                      type="button"
+                      data-test="fde-drift-toggle"
+                      class="shrink-0 rounded-full border border-red-500 px-1.5 text-xs leading-tight text-red-600 hover:bg-red-50"
+                      :aria-label="t('admin.fde.fdeNameDriftTitle')"
+                      :title="t('admin.fde.fdeNameDriftTitle')"
+                      @click.stop="toggleDrift(user.id)"
+                    >!</button>
+                  </div>
+                </td>
                 <td class="truncate px-3 py-2.5 text-black/65" :title="user.display_name ?? user.login">
                   {{ user.display_name || user.login }}
                 </td>
@@ -1076,6 +1098,18 @@ onBeforeUnmount(() => {
                       @click.stop="openEditModal(user)"
                     ><AppIcon name="pencil" /></button>
                   </div>
+                </td>
+              </tr>
+              <!-- issue #648：点开 `!` 后列每条漂移原因（同 rowErrors 那种跨 11 列整行展开，
+                   只在 `ok===false` 且已展开时出现）。 -->
+              <tr v-if="user.fde_name_drift?.ok === false && driftOpen[user.id]" class="border-b border-black/10 bg-red-50/40">
+                <td colspan="11" class="user-msg-cell px-3 py-1.5 text-xs text-red-700">
+                  <p class="font-medium">{{ t('admin.fde.fdeNameDriftReasons') }}</p>
+                  <ul class="mt-1 space-y-0.5">
+                    <li v-for="(r, i) in user.fde_name_drift?.reasons ?? []" :key="i" data-test="fde-drift-reason">
+                      {{ t('admin.fde.fdeNameDriftRow', { table: r.table, expected: r.expected, actual: r.actual }) }}
+                    </li>
+                  </ul>
                 </td>
               </tr>
               <tr v-if="rowErrors[user.id] || rowMessages[user.id]" class="border-b border-black/10">

@@ -1925,6 +1925,11 @@ export const en = {
       searchPlaceholder: 'Search login, display name, or FDE name',
       searchEmpty: 'No users match your search.',
       loadingUsers: 'Loading users',
+      // issue #648: red marker + expandable reasons for FDE-name drift (users.fde_name renamed while
+      // the 5 seat tables still pin the old name).
+      fdeNameDriftTitle: 'FDE name has drifted (a table still pins the old name); click to see why',
+      fdeNameDriftReasons: 'FDE name drift reasons',
+      fdeNameDriftRow: '{table}: expected {expected}, got {actual}',
       createUser: '＋ Create user',
       colLogin: 'Login',
       colDisplayName: 'Display name',

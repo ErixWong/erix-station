@@ -51,6 +51,10 @@ const safeUser = (row) => ({
   locale: row.locale ?? null,
   role: row.role,
   fde_name: row.fde_name ?? null,
+  // issue #648：FDE 名**漂移**体检结果。只有 `listUsers` 会算并注入它（见 `computeFdeNameDrift`）；
+  // 其余 safeUser 生产点（updateUser / createUser / enrollUserTotp …）不带这个键 ⇒ 透传 `null`，
+  // 前端按「未知 ⇒ 不标红」处理（缺键 / null 都不是漂移）。形状：`{ ok, reasons[] }`。
+  fde_name_drift: row.fde_name_drift ?? null,
   git_host_id: row.git_host_id ?? null,
   auth_source: row.auth_source,
   status: row.status,
@@ -107,6 +111,115 @@ export function recordAdminAudit(pool, actorId, action, target, details = {}) {
   ).catch(() => {});
 }
 
+/**
+ * issue #648：FDE 名**漂移体检**——`users.fde_name` 被改名（psql / 迁移 / 未来代码）后，另有 5 张表里
+ * **嵌着旧名的值**不会跟着变（家目录也按名字拼 ⇒ 工作区变空目录）。用户已裁决**不做 DB 触发器**
+ *（挡不住有写权的人），改为让漂移**立刻可见**：这里逐表比对「按当前名应得的值」与「库里存着的值」，
+ * 只要**行存在且值不对**就记一条原因。行不存在（未开户 / 已注销）不算漂移。
+ *
+ * 实现取向：SQL **只取 joined 原始行**（用 `users.id` 关联，不用名字——名字正是被改的那个），
+ * **判定与豁免全在 JS**——这样「删掉某表判据 ⇒ 对应格红」这类变异能被单测直接抓死。
+ *
+ * 为什么豁免 `usage_ledger`：**它是历史账**——`key_alias` 记的是当时账单的身份，改名不该改写历史，
+ * 把它算成漂移就是**误报**（工单明确豁免），所以这里**根本不查**它。
+ * 同理 `port_allocations` **只算未释放的行**（`released_at IS NULL`）：已释放端口是历史占用记录，
+ * 也不该因改名被标红 ⇒ SQL 里就把它筛掉，JS 拿不到已释放行。
+ * `fde_name IS NULL` 的用户（无工位名）没有可比的值 ⇒ 不产原因（上层折叠成 `ok:true`）。
+ *
+ * @returns {Promise<Map<string, Array<{table:string, expected:string, actual:string}>>>} user_id → 原因列表
+ */
+async function computeFdeNameDrift(pool) {
+  /** user_id -> reasons[]。 */
+  const byUser = new Map();
+  const push = (userId, reason) => {
+    const list = byUser.get(userId) ?? [];
+    list.push(reason);
+    byUser.set(userId, list);
+  };
+
+  // containers：container_name = 'fde-' || users.fde_name；user_id → users.id。
+  const containers = await pool.query(
+    `SELECT u.id AS user_id, u.fde_name AS name,
+            c.container_name AS actual, c.fde_name AS stored_name
+       FROM users u JOIN containers c ON c.user_id = u.id
+      WHERE u.fde_name IS NOT NULL`);
+  for (const row of containers.rows) {
+    // 两条判据都查：容器名里的**派生名**（`fde-<name>`）与容器行上**直接存的** `fde_name`。
+    // 只查前者会漏掉「容器名对、但 `containers.fde_name` 还留着旧名」这一半。
+    const expected = `fde-${row.name}`;
+    if (row.actual !== expected) push(row.user_id, { table: 'containers', expected, actual: row.actual });
+    if (row.stored_name !== undefined && row.stored_name !== null && row.stored_name !== row.name) {
+      push(row.user_id, { table: 'containers', expected: row.name, actual: row.stored_name });
+    }
+  }
+
+  // fde_networks：network_name = 'fde-' || users.fde_name；主键 fde_id = users.id。
+  const networks = await pool.query(
+    `SELECT u.id AS user_id, u.fde_name AS name, n.network_name AS actual
+       FROM users u JOIN fde_networks n ON n.fde_id = u.id
+      WHERE u.fde_name IS NOT NULL`);
+  for (const row of networks.rows) {
+    const expected = `fde-${row.name}`;
+    if (row.actual !== expected) push(row.user_id, { table: 'fde_networks', expected, actual: row.actual });
+  }
+
+  // fde_llm_bindings：key_alias = 'fde-' || users.fde_name；fde_id = users.id。
+  const bindings = await pool.query(
+    `SELECT u.id AS user_id, u.fde_name AS name, b.key_alias AS actual
+       FROM users u JOIN fde_llm_bindings b ON b.fde_id = u.id
+      WHERE u.fde_name IS NOT NULL`);
+  for (const row of bindings.rows) {
+    const expected = `fde-${row.name}`;
+    if (row.actual !== expected) push(row.user_id, { table: 'fde_llm_bindings', expected, actual: row.actual });
+  }
+
+  // port_allocations：hostname LIKE users.fde_name || '-p-%'；fde_id = users.id。**只算未释放的行**
+  //（released_at IS NULL）：已释放端口是历史占用，改名不改历史 ⇒ 即便 hostname 仍是旧名也不算漂移。
+  const ports = await pool.query(
+    `SELECT u.id AS user_id, u.fde_name AS name, p.hostname AS actual, p.port AS port
+       FROM users u JOIN port_allocations p ON p.fde_id = u.id
+      WHERE u.fde_name IS NOT NULL AND p.released_at IS NULL`);
+  for (const row of ports.rows) {
+    // **必须锚到端口号**，不能只比前缀 `<name>-p-`：`fde_name` 允许连字符，
+    // 从 `alice-p` 改名成 `alice` 时旧 hostname `alice-p-p-8001.…` 仍以新前缀
+    // `alice-p-` 开头 ⇒ 只比前缀会**漏报**（评审 #951 必修）。用行上的 `port` 拼
+    // 出 `<name>-p-<port>` 再要求后面紧跟 `.`（或字符串结束），`alice-p-p-8001` 里
+    // `-p-` 之后不是数字 ⇒ 不匹配 ⇒ 如实报漂移。
+    const hasPort = row.port !== null && row.port !== undefined;
+    const expectedPrefix = hasPort ? `${row.name}-p-${String(row.port)}` : `${row.name}-p-`;
+    const actual = row.actual;
+    // 缺 `port` 时**不能**退回「只比前缀 + 紧跟点」，也不能退回「纯前缀」：
+    //   - 纯前缀 ⇒ `alice-p-p-8001.…` 漏报（前缀碰撞）；
+    //   - 前缀 + 紧跟点 ⇒ 正常的 `alice-p-8001.fde.example` 误报（评审 #951 复审）。
+    // 正解：`<name>-p-` 之后必须是**纯数字**（到点或结尾为止）；有 `port` 时还要求数字
+    // 等于行上的端口。这样 `alice-p-p-8001` 里 `-p-` 后是 `p` ⇒ 报漂移，正常形状 ⇒ 不报。
+    const afterPrefix = typeof actual === 'string' && actual.startsWith(`${row.name}-p-`)
+      ? actual.slice(row.name.length + 3)
+      : null;
+    const portSegment = afterPrefix === null ? null : (afterPrefix.split('.')[0] ?? '');
+    const okShape = afterPrefix !== null
+      && /^\d+$/.test(portSegment)
+      && (afterPrefix.length === portSegment.length || afterPrefix[portSegment.length] === '.')
+      // 有 `port` 时按**数值**判等，不按字符串：`alice-p-08001.…` 与行上的 `8001` 是同一个
+      // 端口，字符串比会把它当成漂移（新误报，评审 #951 复审）。「数字等于」就是数字等于。
+      && (!hasPort || Number(portSegment) === Number(row.port));
+    if (!okShape) {
+      push(row.user_id, { table: 'port_allocations', expected: hasPort ? `${expectedPrefix}.…` : `${expectedPrefix}…`, actual });
+    }
+  }
+
+  // fde_offboarding：fde_name = users.fde_name；fde_id = users.id。
+  const offboarding = await pool.query(
+    `SELECT u.id AS user_id, u.fde_name AS name, o.fde_name AS actual
+       FROM users u JOIN fde_offboarding o ON o.fde_id = u.id
+      WHERE u.fde_name IS NOT NULL`);
+  for (const row of offboarding.rows) {
+    if (row.actual !== row.name) push(row.user_id, { table: 'fde_offboarding', expected: row.name, actual: row.actual });
+  }
+
+  return byUser;
+}
+
 /** 用户列表（无**秘密**字段：无 password_hash / totp_secret；email 是管理员可维护的运维信息，已在 DTO 里）。 */
 export async function listUsers(pool) {
   const r = await pool.query(
@@ -134,7 +247,15 @@ export async function listUsers(pool) {
        ) sessions ON sessions.user_id = users.id
       ORDER BY users.created_at ASC, users.login ASC`,
   );
-  return { items: r.rows.map(safeUser) };
+  // issue #648：额外跑一次**漂移体检**（按 users.id 关联，不改上面主查询的字段与排序），
+  // 把结果按 id 注回每一行。无名字 / 无任何漂移的用户 ⇒ `{ ok:true, reasons: [] }`。
+  const drift = await computeFdeNameDrift(pool);
+  return {
+    items: r.rows.map((row) => {
+      const reasons = drift.get(row.id) ?? [];
+      return safeUser({ ...row, fde_name_drift: { ok: reasons.length === 0, reasons } });
+    }),
+  };
 }
 
 export async function writeUserCreatedAudit(pool, {

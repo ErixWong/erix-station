@@ -571,6 +571,12 @@ class AdminActivityPool {
       || sql.includes('DELETE FROM api_tokens') || sql.includes('UPDATE fde_git_accounts')) {
       return { rows: [] };
     }
+    // issue #648：listUsers 的 FDE 名**漂移体检** join（`FROM users u JOIN <seat> …`）。
+    // 本池不建模 containers / fde_networks 等工位表 ⇒ join 诚实回空行（= 无行可比 ⇒ 零漂移），
+    // 不影响上面 last_activity_at 的列清单判据。
+    if (/FROM users u JOIN (containers|fde_networks|fde_llm_bindings|port_allocations|fde_offboarding)/.test(sql)) {
+      return { rows: [] };
+    }
     throw new Error(`AdminActivityPool：未预期的 SQL\n${sql.replace(/\s+/g, ' ').slice(0, 160)}`);
   }
 }
