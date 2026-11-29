@@ -594,8 +594,7 @@ test('WP3b 端到端：真实 runner 镜像 + agentd/worker + mock LLM + 崩溃�
 
     // 事件 seq 无空洞（session 内 messages 锚点行 + run_events 共享 last_seq 原子分配器；
     // transcript_rounds 用 round 而非 seq，不参与本口径）
-    const sessionId = S.sessionId;
-    const allSeq = psql(`SELECT string_agg(seq::text, ',' ORDER BY seq) FROM (SELECT seq FROM run_events WHERE session_id='${sessionId}' UNION SELECT seq FROM messages WHERE session_id='${sessionId}') x`);
+    const allSeq = psql(`SELECT string_agg(seq::text, ',' ORDER BY seq) FROM (SELECT seq FROM run_events WHERE session_id='${S.sessionId}' UNION SELECT seq FROM messages WHERE session_id='${S.sessionId}') x`);
     const seqList = allSeq.split(',').map(Number);
     assert.ok(seqList.length > 0 && seqList.every((v, i) => v === i + 1), `session seq 严格递增无空洞：${allSeq}`);
 
@@ -611,9 +610,9 @@ test('WP3b 端到端：真实 runner 镜像 + agentd/worker + mock LLM + 崩溃�
     // portal/src/internal.js:1242 选列 / 1299 注释）——故断言落在 chat_sessions 两列，
     // runs.run_state/run_state_status 是旧 run 作用域遗留列，新路径恒不写（dev 库实证：
     // runs.run_state_status 全 NULL，runs.run_state 最后写入停在 2026-09-24 的旧 runner 时代）。
-    assert.equal(psql(`SELECT engine_run_state IS NOT NULL FROM chat_sessions WHERE id='${sessionId}'`), 't', 'run 1 快照落 chat_sessions.engine_run_state（saveRunState 链路通）');
-    assert.equal(psql(`SELECT engine_run_state_status->>'status' FROM chat_sessions WHERE id='${sessionId}'`), 'succeeded', '引擎终态 status 落 chat_sessions.engine_run_state_status');
-    assert.ok(psql(`SELECT engine_run_state->>'stateVersion' FROM chat_sessions WHERE id='${sessionId}'`), 'run-state 快照含 stateVersion');
+    assert.equal(psql(`SELECT engine_run_state IS NOT NULL FROM chat_sessions WHERE id='${S.sessionId}'`), 't', 'run 1 快照落 chat_sessions.engine_run_state（saveRunState 链路通）');
+    assert.equal(psql(`SELECT engine_run_state_status->>'status' FROM chat_sessions WHERE id='${S.sessionId}'`), 'succeeded', '引擎终态 status 落 chat_sessions.engine_run_state_status');
+    assert.ok(psql(`SELECT engine_run_state->>'stateVersion' FROM chat_sessions WHERE id='${S.sessionId}'`), 'run-state 快照含 stateVersion');
 
     // 事件含 mock LLM 驱动的 delta + round 事件（worker 经 IPC 回 agentd 批量上报）
     const evTypes = psql(`SELECT string_agg(DISTINCT type, ',' ORDER BY type) FROM run_events WHERE run_id='${run1}'`);
@@ -727,7 +726,7 @@ test('WP3b 端到端：真实 runner 镜像 + agentd/worker + mock LLM + 崩溃�
     // 证明它是 **run 2 自己**的 markRunState 写入（否则 run 1 的旧值也能让断言假绿）。
     assert.equal(psql(`SELECT engine_run_state IS NOT NULL FROM chat_sessions WHERE id='${S.sessionId}'`), 't', 'run 2 快照仍在 chat_sessions.engine_run_state（resume + saveRunState 链路通）');
     assert.equal(psql(`SELECT engine_run_state_status->>'status' FROM chat_sessions WHERE id='${S.sessionId}'`), 'succeeded', 'run 2 引擎终态 status 落 chat_sessions.engine_run_state_status');
-    assert.equal(psql(`SELECT (engine_run_state_status->>'ts')::timestamptz > (SELECT queued_at FROM runs WHERE id='${run2}') FROM chat_sessions WHERE id='${sessionId}'`), 't', 'run 2 终态 status 记录由 run 2 自己写入（ts 晚于入队）');
+    assert.equal(psql(`SELECT (engine_run_state_status->>'ts')::timestamptz > (SELECT queued_at FROM runs WHERE id='${run2}') FROM chat_sessions WHERE id='${S.sessionId}'`), 't', 'run 2 终态 status 记录由 run 2 自己写入（ts 晚于入队）');
 
     // F3（issue #43 评审）sentinel：attempt1 崩溃前的 run_state 已在库中（attempt1 独有写）；
     // 断言恢复侧**确实发生了 loadRunState 读**——agentd 对该方法留痕（仅引擎 resume 路径调用，
