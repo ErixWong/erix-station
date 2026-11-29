@@ -716,10 +716,74 @@ function createHttpTransport({
   };
 }
 
+/**
+ * issue #946 阶段 2b：hub 传输——「平台常驻」MCP（`resident:'platform'`）。**绝不 spawn 子进程、
+ * 不读凭据、不建 stdio 管道**：工具在平台侧执行，本进程只把调用经 `hubCall`（worker 里接 IPC）
+ * 递上去。`tools/list` 直接用 manifest 里的 `server.tools`（清单已由平台下发）；`tools/call`
+ * 直接 `await hubCall({slug,tool,args})`，结果原样返回给上层 `callTool` 走同一套整形（内联/落盘/截断）。
+ * 失败不重试：hub 与 stdio 一样只重试握手（这里 `initialize` 是无操作），`tools/call` 不重试。
+ */
+function createHubTransport({ server, hubCall }) {
+  const slug = server?.name;
+  // 与 stdio 同口径取超时：读条目自己的 `timeout_ms`（缺省 60 s、上限 300 s）。
+  const timeoutMs = resolveTimeoutMs(server?.timeout_ms);
+  return {
+    kind: 'hub',
+    // 无 stdio 握手：hub 不需要 initialize（清单来自 manifest，工具在平台侧跑）。
+    async initialize() {},
+    async request(method, params, { signal } = {}) {
+      if (method === 'tools/list') {
+        return { tools: Array.isArray(server?.tools) ? server.tools.slice() : [] };
+      }
+      if (method === 'tools/call') {
+        if (typeof hubCall !== 'function') {
+          throw mcpError('mcp_hub_unavailable', `hub server ${slug} has no hubCall injector`);
+        }
+        // 把条目超时随调用传上去（agentd 据此钳到 [1000,300000] 再递给平台），否则
+        // agentd 固定 30s ⇒ 条目配 300s 时 FDE 先报错、平台还在跑（#946 2b 必修②）。
+        // 本地再兜一道 `timeout_ms + 5s`：hub 回包丢了也不致于无限等（与 stdio 一样只失败一次、不重试）。
+        return await raceWithAbort(
+          hubCall({ slug, tool: params?.name, args: params?.arguments ?? {}, timeout_ms: timeoutMs }),
+          { method, timeoutMs: timeoutMs + 5_000, signal },
+        );
+      }
+      throw mcpError('mcp_bad_request', `hub transport does not support ${method}`);
+    },
+    async close() {},
+  };
+}
+
+/**
+ * 给一个已在途的 hub 调用兜本地超时/中止（#946 2b 必修②）。语义与 stdio transport 一致：
+ * **只失败一次、不重试**（工具可能已在平台侧执行完副作用）。迟到回包无人认领就自然丢弃。
+ */
+function raceWithAbort(promise, { method, timeoutMs, signal }) {
+  return new Promise((resolve, reject) => {
+    let done = false;
+    const finish = (fn, arg) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      if (signal) signal.removeEventListener('abort', onAbort);
+      fn(arg);
+    };
+    const timer = setTimeout(() => {
+      finish(reject, mcpError(MCP_ERRORS.TIMEOUT, `MCP hub 调用超时（${method}，本地兜底 ${timeoutMs} ms）`));
+    }, timeoutMs);
+    const onAbort = () => finish(reject, mcpError(MCP_ERRORS.ABORTED, `MCP hub 调用被宿主中止（${method}）`));
+    if (signal) {
+      if (signal.aborted) { finish(reject, mcpError(MCP_ERRORS.ABORTED, `MCP hub 调用被宿主中止（${method}）`)); return; }
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+    promise.then((v) => finish(resolve, v), (e) => finish(reject, e));
+  });
+}
+
 /** 传输选择：`transport` 缺省时按有没有 `url` 猜（物化器总会写，缺只是旧条目）。 */
 export function createTransportFor(server, deps) {
   const kind = server?.transport || (server?.url ? 'http' : 'stdio');
   if (kind === 'http') return createHttpTransport({ server, ...deps });
+  if (kind === 'hub') return createHubTransport({ server, hubCall: deps.hubCall });
   if (kind === 'stdio') return createStdioTransport({ server, ...deps });
   throw mcpError(MCP_ERRORS.UNREACHABLE, `MCP transport 不支持：${String(kind)}`);
 }
@@ -749,6 +813,7 @@ export function createMcpClient({
   baseEnv = process.env,
   delay,
   transportFactory = createTransportFor,
+  hubCall = null,
 } = {}) {
   if (!server || typeof server !== 'object') {
     throw mcpError(MCP_ERRORS.UNREACHABLE, 'MCP server 声明缺失');
@@ -768,7 +833,7 @@ export function createMcpClient({
   let closing = null;
 
   const transportDeps = {
-    values, log, spawnImpl, fetchImpl, onProcess, killImpl, baseEnv, delay, timeoutMs,
+    values, log, spawnImpl, fetchImpl, onProcess, killImpl, baseEnv, delay, timeoutMs, hubCall,
     // 子进程自己死了（OOM / 自己退出）：把死因留在 `status()` 上，并把状态从 `ready`
     // 拉下来。我们主动 `close()` 引发的那个 exit **不算故障**（否则正常收尾也会报 error）。
     onExited: (err) => {
@@ -961,6 +1026,7 @@ export function createMcpPool({
   runId = null,
   fsImpl = fs,
   tmpRoot = RESULT_TMP_DIR,
+  hubCall = null,
   clientFactory = createMcpClient,
 } = {}) {
   const clients = new Map();
@@ -968,7 +1034,7 @@ export function createMcpPool({
     if (!server || typeof server.name !== 'string' || server.name === '') continue;
     clients.set(server.name, clientFactory({
       server, resolved: server.resolved ?? { values: server.values ?? {} },
-      log, spawnImpl, fetchImpl, onProcess, runId, fsImpl, tmpRoot,
+      log, spawnImpl, fetchImpl, onProcess, runId, fsImpl, tmpRoot, hubCall,
     }));
   }
   return {

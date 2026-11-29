@@ -43,6 +43,13 @@ export const MSG = {
    * 失败只记日志（回填是优化，不是 run 的依赖）。
    */
   MCP_TOOLS_CACHE: 'mcp_tools_cache',
+  /**
+   * issue #946 阶段 2b：worker → agentd，代跑一次「平台常驻」MCP 工具调用（`transport:'hub'`）。
+   * 为什么绕这一道：hub 的凭据在平台侧，worker 不持 token、也不该看到值——它只把
+   * `{req_id, run_id, slug, tool, args}` 交给 agentd，由 agentd 代发
+   * `POST /api/internal/mcp/hub/call` ⇒ `{req_id, ok, result}` 或 `{req_id, ok:false, error:{code,message}}`。
+   */
+  MCP_HUB_CALL: 'mcp_hub_call',
   // agentd → worker
   RUN_START: 'run_start',
   STORE_RESPONSE: 'store_response',
@@ -64,6 +71,13 @@ export const MSG = {
    * 「本次 run 无 MCP」，**不打死 run**。
    */
   MCP_CONFIG_RESPONSE: 'mcp_config_response',
+  /**
+   * issue #946 阶段 2b：agentd → worker，代 portal 回一次 hub 调用的结果。
+   * `{ req_id, ok, result }`（成功，`result` 即 MCP `tools/call` 结果，平台侧已整形）或
+   * `{ req_id, ok:false, error:{ code, message } }`（失败）。`error.message` 只含错误码/短描述，
+   * **不含 args、不含结果正文**（脱敏口径与 `internal.mcp_hub_call` 审计一致）。
+   */
+  MCP_HUB_CALL_RESPONSE: 'mcp_hub_call_response',
 };
 
 /**

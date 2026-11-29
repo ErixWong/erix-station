@@ -202,7 +202,10 @@ export function renderMcpJson(servers) {
       }
       const base = {
         name: s.name,
-        transport: s.transport === 'http' ? 'http' : 'stdio',
+        // issue #946 阶段 2b：`hub` 必须**原样**写进 mcp.json——runner 按这里的 `transport`
+        // 选传输；写成 `stdio` 会让它拿着 `command:''` 去 spawn（平台常驻的 MCP 根本不该在
+        // FDE 里起进程）。三态：http / hub / stdio。
+        transport: s.transport === 'http' ? 'http' : (s.transport === 'hub' ? 'hub' : 'stdio'),
         exposure: effExposure,
         lifecycle: s.lifecycle === 'run-keep-alive' ? 'run-keep-alive' : 'run',
         timeout_ms: Number.isInteger(s.timeout_ms) ? s.timeout_ms : 60000,
@@ -215,9 +218,11 @@ export function renderMcpJson(servers) {
       if (base.transport === 'stdio') {
         base.command = typeof s.command === 'string' ? s.command : '';
         base.args = (Array.isArray(s.args) ? s.args : []).filter((a) => typeof a === 'string');
-      } else {
+      } else if (base.transport === 'http') {
         base.url = typeof s.url === 'string' ? s.url : '';
       }
+      // hub：**不带 command / args / url**（调用经 agentd 内部通道走，FDE 里没有可执行的
+      // 东西也没有地址可连）。刻意不写这三个键，物化结果逐字节确定。
       return base;
     })
     .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));

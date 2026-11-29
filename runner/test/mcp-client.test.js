@@ -664,3 +664,90 @@ test('MC-25 pool.registerTools 之后 pool.list() 与 status 都反映新工具'
   assert.equal(pool.list()[0].toolCount, 0, 'registerTools 必须能清空（缓存回填是覆盖语义）');
   await pool.closeAll();
 });
+
+// ---------------------------------------------------------------------------
+// #946 阶段 2b：hub 传输（不 spawn、不读凭据，callTool 走 hubCall，失败不重试）
+// ---------------------------------------------------------------------------
+
+const hubServer = {
+  name: 'plat', transport: 'hub', exposure: 'direct', lifecycle: 'run', timeout_ms: 2_000,
+  slots: [], // hub 零槽位
+  tools: [{ name: 'echo', description: '回声', inputSchema: { type: 'object' } }],
+};
+
+test('#946 hub callTool 不 spawn（spawnImpl 零调用）且走 hubCall，结果沿用同一套整形', async () => {
+  const spawnCalls = [];
+  const spawnImpl = (...a) => { spawnCalls.push(a); return new EventEmitter(); };
+  const hubCalls = [];
+  const hubCall = async (payload) => {
+    hubCalls.push(payload);
+    return { content: [{ type: 'text', text: `hub:${payload.tool}:${payload.slug}` }] };
+  };
+  const pool = createMcpPool({ servers: [hubServer], spawnImpl, hubCall, runId: 'r1' });
+  assert.equal(spawnCalls.length, 0, 'hub server 不得在装配期 spawn');
+  const out = await pool.get('plat').callTool('echo', { text: 'hi' });
+  assert.equal(spawnCalls.length, 0, 'hub callTool 绝不 spawn 子进程');
+  assert.equal(hubCalls.length, 1, 'callTool 必须走 hubCall');
+  // #946 2b 必修②：payload 必须带上条目自己的 timeout_ms（= server.timeout_ms，经 resolveTimeoutMs）。
+  assert.deepEqual(hubCalls[0], { slug: 'plat', tool: 'echo', args: { text: 'hi' }, timeout_ms: 2_000 });
+  assert.equal(out.isError, false);
+  assert.ok(out.text.includes('hub:echo:plat'), `hub 结果需经同一套整形：${out.text}`);
+  assert.equal(out.truncated, false);
+  await pool.closeAll();
+});
+
+test('#946【反向】hubCall 抛错 ⇒ 调用失败、不重试（hubCall 只 1 次）、错误不含 args', async () => {
+  const spawnCalls = [];
+  const spawnImpl = (...a) => { spawnCalls.push(a); return new EventEmitter(); };
+  let n = 0;
+  // 现实里 worker 造的 message 只取平台回的错误码（`{ok:false,error:{code}}`），**不含 args**；
+  // 本格验的是：客户端自己不得把 args 拼进错误。args 里埋哨兵，拼了就红。
+  const hubCall = async () => { n += 1; throw new Error('mcp_hub_error:upstream_unreachable'); };
+  const pool = createMcpPool({ servers: [hubServer], spawnImpl, hubCall, runId: 'r1' });
+  let caught;
+  try {
+    await pool.get('plat').callTool('echo', { secret: 'CANARY_ARG_946' });
+  } catch (e) { caught = e; }
+  assert.ok(caught, 'hubCall 抛错必须向上招（与 stdio 不可达同口径，不吞成结果）');
+  assert.equal(n, 1, 'hubCall 失败不得重试（与 tools/call 同口径），只能被调 1 次');
+  assert.equal(spawnCalls.length, 0);
+  assert.ok(!String(caught.message).includes('CANARY_ARG_946'), `错误不得漏出 args：${caught.message}`);
+  await pool.closeAll();
+});
+
+test('#946 2b② hub transport 传出的 timeout_ms 等于 server.timeout_ms（缺省 60s、上限 300s 钳位）', async () => {
+  const seen = [];
+  const hubCall = async (p) => { seen.push(p); return { content: [] }; };
+  // 条目自配 250s ⇒ 原样传出；无 timeout_ms ⇒ 60s 缺省；999999 ⇒ 钳到 300s。
+  const cases = [
+    { in: 250_000, out: 250_000 },
+    { in: undefined, out: 60_000 },
+    { in: 999_999, out: 300_000 },
+  ];
+  for (const c of cases) {
+    const srv = { name: 'plat', transport: 'hub', exposure: 'direct', lifecycle: 'run', slots: [], tools: [{ name: 'echo' }] };
+    if (c.in !== undefined) srv.timeout_ms = c.in;
+    const pool = createMcpPool({ servers: [srv], hubCall, spawnImpl: () => new EventEmitter(), runId: 'r1' });
+    await pool.get('plat').callTool('echo', {});
+    assert.equal(seen[seen.length - 1].timeout_ms, c.out, `timeout_ms=${String(c.in)} 应传出 ${c.out}`);
+    await pool.closeAll();
+  }
+});
+
+test('#946 2b② hub 回包丢失 ⇒ 本地按 timeout_ms+5s 兜底报超时，只失败一次不重试', async () => {
+  const spawnCalls = [];
+  const spawnImpl = (...a) => { spawnCalls.push(a); return new EventEmitter(); };
+  let n = 0;
+  const hubCall = async () => { n += 1; return new Promise(() => {}); };   // 永不 settle
+  const srv = { name: 'plat', transport: 'hub', exposure: 'direct', lifecycle: 'run', timeout_ms: 40, slots: [], tools: [{ name: 'echo' }] };
+  const pool = createMcpPool({ servers: [srv], spawnImpl, hubCall, runId: 'r1' });
+  const t0 = Date.now();
+  let caught;
+  try { await pool.get('plat').callTool('echo', {}); } catch (e) { caught = e; }
+  const dt = Date.now() - t0;
+  assert.ok(caught, 'hub 永不回包必须失败（不能无限等）');
+  assert.equal(caught.code, MCP_ERRORS.TIMEOUT, `应报 mcp_call_timeout，实际 ${String(caught?.code)}`);
+  assert.equal(n, 1, '只允许一次 hubCall（不重试）');
+  assert.ok(dt >= 4_000, `本地兜底应是 timeout_ms+5s（≥ 4s），实为 ${String(dt)}ms`);
+  await pool.closeAll();
+});

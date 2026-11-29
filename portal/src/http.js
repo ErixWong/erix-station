@@ -5956,6 +5956,29 @@ function claimTokenHeader(req) {
   return (req.headers['x-claim-token'] || '').trim();
 }
 
+/**
+ * #946 2b 必修①的 `tools_cache` 惰性补齐 + 复审必修B：**绝不占调用路径的超时预算**。
+ *
+ * 为何要单独成函数并且不 await：agentd 那条 `tools/call` 请求的超时（最长 300s）是和**真实调用**
+ * 共享的——如果在端点里 `await listTools()`，慢启动/慢 `tools/list` 会先把预算耗光，真正的
+ * `tools/call` 可能还没跑完就被断开。所以：
+ *   ① 触发判据不变（授权通过 且 缓存为空，仍是 `toolsCacheIsEmpty` 那一条 SQL）；
+ *   ② 端点里 `void backfillToolsCache(...)`，**不 await**，且放在 `callTool` 返回之后；
+ *   ③ 失败只记 warn（不带凭据、不影响本次调用结果），本函数自己吃掉异常、永不 reject。
+ */
+async function backfillToolsCache({ hub, pool, slug, log } = {}) {
+  try {
+    if (typeof hub?.listTools !== 'function') return;
+    if (!await market.toolsCacheIsEmpty({ pool, slug })) return;
+    const { tools } = await hub.listTools({ slug });
+    if (Array.isArray(tools) && tools.length > 0) {
+      await market.recordToolsCache({ pool, slug, tools });
+    }
+  } catch (err) {
+    log?.warn?.(`[mcp-hub] tools_cache 惰性补齐失败（忽略，不影响本次调用）：${slug}: ${String(err?.code ?? '')} ${String(err?.message ?? err)}`);
+  }
+}
+
 async function handleInternal(req, res, ctx, url) {
   const { pathname } = url;
   const identity = await internal.authenticateContainer(ctx.pool, bearerToken(req));
@@ -6087,6 +6110,9 @@ async function handleInternal(req, res, ctx, url) {
     const hub = ctx.mcpHub ?? mcpHubLib.getSharedMcpHub({ pool: ctx.pool, log: (level, msg, fields) => ctx.log?.[level ?? 'info']?.(`[mcp-hub] ${msg} ${JSON.stringify(fields ?? {})}`) });
     try {
       const result = await hub.callTool({ slug, tool, args: body?.args ?? {} });
+      // #946 2b 必修① + 复审必修B：惰性补齐（仅授权通过且缓存为空时真正干活）**不 await**，
+      // 并且放在 `callTool` 返回之后才触发 ⇒ 慢 `tools/list` 只能自己进后台，绝不延长本次请求。
+      void backfillToolsCache({ hub, pool: ctx.pool, slug, log: ctx.log }).catch(() => {});
       // 成功审计同样**不记 args、不记结果正文**（只记形状：谁、哪个 server、哪个工具、成不成、多久）。
       await auth.audit(ctx.pool, {
         actorId: null,

@@ -13,7 +13,8 @@ process.env.ERIX_STATION_BASE_URL = 'https://station.test/api/internal';
 
 const {
   makeRunCtx, sweepWatchdog, killChildGroups, applyMcpProcess,
-  mcpConfigResponse, mcpToolsCacheAck, testInternalRequest, InternalError,
+  mcpConfigResponse, mcpToolsCacheAck, mcpHubCallResponse, testInternalRequest, InternalError,
+  clampHubTimeoutMs,
 } = await import('../agentd.js');
 import { MSG } from '../lib/ipc.js';
 
@@ -214,4 +215,95 @@ test('AM-8 makeRunCtx 默认带 mcpPgids 账本（新 ctx 漏字段 = 终止路�
   assert.ok(ctx.mcpPgids instanceof Set);
   assert.equal(ctx.mcpPgids.size, 0);
   assert.ok(ctx.shellPgids instanceof Set, '#288 那本账不得被合并掉');
+});
+
+// ---------------------------------------------------------------------------
+// #946 阶段 2b：hub 调用代理（POST /api/internal/mcp/hub/call）
+// ---------------------------------------------------------------------------
+
+test('#946 AH-1 mcpHubCallResponse 代跑 POST /mcp/hub/call，回 {req_id,ok,result}，args 不落日志', async () => {
+  const logs = [];
+  const f = fakeFetch([{ body: { ok: true, result: { content: [{ type: 'text', text: 'done' }] } } }]);
+  const ctx = makeCtx();
+  const out = await withFetch(f.impl, () => mcpHubCallResponse(
+    ctx, { req_id: 11, run_id: RUN_ID, slug: 'plat', tool: 'echo', args: { secret: 'ARG_CANARY_946' } },
+    { request: testInternalRequest, logImpl: (lvl, msg, extra) => logs.push(`${lvl}:${msg}:${JSON.stringify(extra ?? {})}`) },
+  ));
+  assert.equal(f.calls.length, 1);
+  assert.equal(f.calls[0].url, 'https://station.test/api/internal/mcp/hub/call');
+  assert.equal(f.calls[0].method, 'POST');
+  assert.equal(f.calls[0].headers.Authorization, 'Bearer container-token-CANARY',
+    'worker 没 token ⇒ hub 调用也只能由 agentd 戴 token 代跑');
+  assert.deepEqual(JSON.parse(f.calls[0].body), { slug: 'plat', tool: 'echo', args: { secret: 'ARG_CANARY_946' } });
+  assert.deepEqual(out, { req_id: 11, ok: true, result: { content: [{ type: 'text', text: 'done' }] } });
+  assert.deepEqual(ctx.worker.sent, [{
+    type: MSG.MCP_HUB_CALL_RESPONSE, req_id: 11, ok: true, result: { content: [{ type: 'text', text: 'done' }] },
+  }]);
+  assert.ok(logs.every((l) => !l.includes('ARG_CANARY_946')), `args 进日志了：${logs.join('|')}`);
+  assert.ok(logs.some((l) => l.includes('mcp hub call proxied')), '必须留一条记账');
+});
+
+test('#946 AH-2 hub 调用失败 ⇒ ok:false、不抛、不置 dropped；错误不含 args', async () => {
+  const logs = [];
+  const f = fakeFetch([{ status: 502, body: { error: { code: 'upstream_unreachable' } } }]);
+  const ctx = makeCtx();
+  let out;
+  let threw = false;
+  try {
+    out = await withFetch(f.impl, () => mcpHubCallResponse(
+      ctx, { req_id: 12, slug: 'plat', tool: 'echo', args: { secret: 'ARG_CANARY_946' } },
+      { request: testInternalRequest, logImpl: (lvl, msg, extra) => logs.push(`${lvl}:${msg}:${JSON.stringify(extra ?? {})}`) },
+    ));
+  } catch { threw = true; }
+  assert.equal(threw, false, '失败必须在函数内内化成 ok:false，不得冒泡成未处理拒绝');
+  assert.equal(out.ok, false);
+  assert.equal(out.error.code, 'upstream_unreachable');
+  assert.ok(!JSON.stringify(out).includes('ARG_CANARY_946'), `回包不得漏出 args：${JSON.stringify(out)}`);
+  assert.equal(ctx.dropped, false, 'hub 上游失败与 run 生死无关');
+  assert.equal(ctx.worker.sent[0].type, MSG.MCP_HUB_CALL_RESPONSE);
+  assert.equal(ctx.worker.sent[0].ok, false);
+  assert.ok(logs.some((l) => l.startsWith('warn:mcp hub call proxy failed')));
+});
+
+test('#946 AH-3 hub 调用 lease_lost ⇒ 与 mcpConfigResponse 同口径置 ctx.dropped', async () => {
+  const ctx = makeCtx();
+  const out = await withFetch(
+    fakeFetch([{ status: 409, body: { error: { code: 'lease_lost', message: 'stolen' } } }]).impl,
+    () => mcpHubCallResponse(ctx, { req_id: 13, slug: 'plat', tool: 'echo', args: {} },
+      { request: testInternalRequest, logImpl: () => {} }));
+  assert.equal(ctx.dropped, true, 'claim 被抢必须像配置代取那样置 dropped');
+  assert.equal(out.ok, false);
+  assert.equal(out.error.code, 'lease_lost');
+});
+
+// ---------------------------------------------------------------------------
+// #946 2b 必修②：超时从 worker 透传到 internalRequest（钳位 [1000,300000]）
+// ---------------------------------------------------------------------------
+test('#946 AH-4 mcpHubCallResponse 把 msg.timeout_ms 传进 request 的 timeoutMs，并钳到 [1000,300000]', async () => {
+  const captured = [];
+  const request = async (method, path, opts = {}) => {
+    captured.push({ method, path, timeoutMs: opts.timeoutMs });
+    return { status: 200, data: { result: { content: [] } } };
+  };
+  const cases = [
+    { in: 250_000, out: 250_000 },   // 正常透传
+    { in: 999_999, out: 300_000 },   // 上限钳位
+    { in: 100, out: 1_000 },         // 下限钳位
+    { in: undefined, out: 30_000 },  // 缺省退回旧的 30s
+  ];
+  for (const c of cases) {
+    const msg = { req_id: 20, slug: 'plat', tool: 'echo', args: {} };
+    if (c.in !== undefined) msg.timeout_ms = c.in;
+    await mcpHubCallResponse(makeCtx(), msg, { request, logImpl: () => {} });
+    assert.equal(captured[captured.length - 1].timeoutMs, c.out, `timeout_ms=${String(c.in)} 应钳为 ${c.out}`);
+    assert.equal(captured[captured.length - 1].path, '/mcp/hub/call');
+  }
+});
+
+test('#946 AH-4b clampHubTimeoutMs 钳位与缺省', () => {
+  assert.equal(clampHubTimeoutMs(250_000), 250_000);
+  assert.equal(clampHubTimeoutMs(999_999), 300_000, '传 999999 ⇒ 300000');
+  assert.equal(clampHubTimeoutMs(1), 1_000, '低于下限 ⇒ 1000');
+  assert.equal(clampHubTimeoutMs(undefined), 30_000, '缺省退回 30s');
+  assert.equal(clampHubTimeoutMs('bad'), 30_000);
 });
