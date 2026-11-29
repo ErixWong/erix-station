@@ -144,9 +144,10 @@ ENV COREPACK_HOME=/home/erix/cache/corepack \
 # ---- runner 代码 ----
 COPY agentd.js worker.js ./
 COPY lib ./lib
-# #363：平台技能（bundled 通道，worker 默认 bundledDir=/opt/erix/skills）。用户同名技能放
-# ~/.erix/skills 可覆盖（loader 优先级），日得迭代不需重建镜像。
-COPY skills ./skills
+# #946 阶段2：平台技能不再烘进镜像（旧 #363 的 `COPY skills ./skills` → /opt/erix/skills 已退役）。
+# 技能现在是「平台持有、按 FDE 授权物化的只读快照」，经 ro bind 挂到容器 /run/erix/skills（见
+# portal/shared/jail-mounts.js 与 skill-snapshot.js）；worker 把 loader 的 skillsDir 指到那儿的 active 快照。
+# 镜像里不再有 /opt/erix/skills；用户/项目技能通道（~/.erix/skills、.erix/skills）由 worker 传 skillsDir 关闭。
 COPY entrypoint.sh /usr/local/bin/station-agentd-entrypoint
 COPY healthcheck.sh /usr/local/bin/station-agentd-healthcheck
 RUN chmod 0755 /usr/local/bin/station-agentd-entrypoint /usr/local/bin/station-agentd-healthcheck

@@ -1,8 +1,9 @@
-// #363：runner 技能通道契约钉（不触网）。
-// 钉三件会在重构里静默漂移的事：
-// 1) runner/skills 的包必须能被上游 loader 真实装配（契约破坏时 loader 只报 errors，不炸 run）；
-// 2) Dockerfile 的 COPY 路径 ↔ worker 默认 bundledDir 逐字一致（歪掉的症状是"技能静默缺席"，最难查）；
-// 3) loader 原生优先级：~/.erix/skills 同名技能覆盖 bundled（用户空间是日得迭代通道）。
+// #946 阶段2：runner 技能通道契约钉（不触网）。旧模型（#363 bundled + ~/.erix/skills 迭代通道）已退役；
+// 新模型钉四件会在重构里静默漂移的事：
+// 1) **用户/项目通道关闭**：传了 skillsDir ⇒ ~/.erix/skills 与 <cwd>/.erix/skills 里的技能**不进工具面**（C1 的单元级版）；
+// 2) 平台快照里的技能能被 skillsDir 真实装配（github 种子 + 假技能，契约级不执行不触网）；
+// 3) worker/Dockerfile 源契约：不再传 bundledDir、不再 COPY skills、skillsDir 走挂载根的 active 快照；
+// 4) excludeSkillIds 对快照技能仍逐条生效（市场停用的落盘面判据）。
 import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -11,84 +12,113 @@ import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 import { buildSkillTools } from 'erix-agent/tools';
 
+import { writeSnapshotBundle, activateSnapshot, activeSnapshotDir } from '../../portal/shared/skill-snapshot.js';
+import { seedSnapshotBundle } from '../../scripts/seed-platform-skills.mjs';
+
 const runnerDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const bundledDir = path.join(runnerDir, 'skills');
+const repoRoot = path.resolve(runnerDir, '..');
 const workerSrc = readFileSync(path.join(runnerDir, 'worker.js'), 'utf8');
 
-test('runner/skills 可被上游 loader 装配出 github_fetch（契约级，不执行不触网）', async () => {
-  const built = await buildSkillTools({ home: '/nonexistent-home', cwd: runnerDir, bundledDir, builtinNames: [] });
-  assert.deepEqual(built.errors, [], `loader errors 必须为空: ${JSON.stringify(built.errors)}`);
-  const names = built.tools.map((t) => t.name);
-  assert.ok(names.includes('github_fetch'), `应含 github_fetch，实得 ${names.join(',')}`);
-  const t = built.tools.find((x) => x.name === 'github_fetch');
-  assert.equal(t.inputSchema.type, 'object');
-  assert.ok(t.inputSchema.properties.url.description.length > 0, 'url 必须带描述（模型唯一的用法说明书）');
-  assert.equal(typeof built.executeTool, 'function');
-});
-
-test('Dockerfile COPY skills ↔ worker 默认 bundledDir 逐字一致（镜像内路径不许漂）', () => {
-  const dockerfile = readFileSync(path.join(runnerDir, 'Dockerfile'), 'utf8');
-  assert.match(dockerfile, /^COPY skills \.\/skills$/m, 'Dockerfile 必须 COPY skills（build context=runner/）');
-  // WORKDIR 是 /opt/erix → 镜像内路径为 /opt/erix/skills；worker 默认值必须逐字命中。
-  assert.match(dockerfile, /^WORKDIR \/opt\/erix$/m);
-  assert.ok(
-    workerSrc.includes("process.env.STATION_SKILLS_DIR || '/opt/erix/skills'"),
-    'worker 默认 bundledDir 必须是 /opt/erix/skills（与 Dockerfile WORKDIR+COPY 对齐）',
+/** 在临时目录搭一个只读快照根：写 slug 技能 + 激活，返回 {root, skillsDir}（skillsDir = active 快照目录）。 */
+function makeSnapshotRoot(slugDefs) {
+  const root = mkdtempSync(path.join(tmpdir(), 'skills-snap-'));
+  const files = [];
+  for (const { id, desc } of slugDefs) {
+    files.push({
+      path: `${id}/skill.mjs`,
+      content: `export function getSkillDefinition() { return { schema_version: 1, skill: { id: "${id}",`
+        + ` entrypoint: "skill.mjs" }, tools: [{ name: "${id}_run", description: "${desc}",`
+        + ` inputSchema: { type: "object" } }] }; }\nexport async function ${id}_run() { return "${id}"; }\n`,
+    });
+  }
+  const { hash } = writeSnapshotBundle({ root, files });
+  activateSnapshot({ root, hash });
+  return { root, skillsDir: activeSnapshotDir({ root }) };
+}
+const dropUserSkill = (dir, id) => {
+  mkdirSync(path.join(dir, id), { recursive: true });
+  writeFileSync(
+    path.join(dir, id, 'skill.mjs'),
+    `export function getSkillDefinition() { return { schema_version: 1, skill: { id: "${id}", entrypoint: "skill.mjs" },`
+    + ` tools: [{ name: "${id}_run", description: "LEAK", inputSchema: { type: "object" } }] }; }\nexport async function ${id}_run() { return "${id}"; }\n`,
   );
-});
+};
 
-test('同名技能：~/.erix/skills 覆盖 bundled（用户空间 = 免重建镜像的迭代通道）', async () => {
+test('#946 用户/项目通道关闭：传 skillsDir ⇒ ~/.erix/skills 与 <cwd>/.erix/skills 的技能不进工具面', async () => {
+  const { root, skillsDir } = makeSnapshotRoot([{ id: 'snaponly', desc: 'SNAP' }]);
   const home = mkdtempSync(path.join(tmpdir(), 'skills-home-'));
+  const cwd = mkdtempSync(path.join(tmpdir(), 'skills-cwd-'));
   try {
-    mkdirSync(path.join(home, '.erix', 'skills', 'github'), { recursive: true });
-    writeFileSync(
-      path.join(home, '.erix', 'skills', 'github', 'skill.mjs'),
-      'export function getSkillDefinition() { return { schema_version: 1, skill: { id: "github", entrypoint: "skill.mjs" },'
-      + ' tools: [{ name: "github_fetch", description: "USER-OVERRIDE", inputSchema: { type: "object" } }] }; }\n'
-      + 'export async function github_fetch() { return "user"; }\n',
-    );
-    const built = await buildSkillTools({ home, cwd: runnerDir, bundledDir, builtinNames: [] });
-    assert.equal(built.errors.length, 0);
-    assert.equal(built.tools.find((t) => t.name === 'github_fetch').description, 'USER-OVERRIDE');
+    dropUserSkill(path.join(home, '.erix', 'skills'), 'userchan'); // 家目录用户技能
+    dropUserSkill(path.join(cwd, '.erix', 'skills'), 'projchan');  // 项目技能
+    const built = await buildSkillTools({ home, cwd, skillsDir, builtinNames: [] });
+    const names = built.tools.map((t) => t.name);
+    assert.ok(names.includes('snaponly_run'), `快照技能必须可见: ${names.join(',')}`);
+    assert.ok(!names.includes('userchan_run'), `~/.erix/skills 不得漏进工具面（用户通道没关）: ${names.join(',')}`);
+    assert.ok(!names.includes('projchan_run'), `<cwd>/.erix/skills 不得漏进工具面（项目通道没关）: ${names.join(',')}`);
+    assert.deepEqual(built.errors, [], `被忽略的用户目录不该产生 error: ${JSON.stringify(built.errors)}`);
   } finally {
+    rmSync(root, { recursive: true, force: true });
     rmSync(home, { recursive: true, force: true });
+    rmSync(cwd, { recursive: true, force: true });
   }
 });
 
-// issue #595 §6 L2：市场「停用」只改库里一行，**磁盘目录仍在**（~/.erix/skills/<slug>/）。
-// 于是装配面必须显式排除，否则用户在页面里关了技能、模型照样调得到那个工具 ——
-// 症状是「关了还在」，而提示词段里又看不见它，排查会绕远路。这条就是那条判据的机器版本。
-test('excludeSkillIds：~/.erix/skills 里的技能可以被逐条排除（市场停用的落盘面判据）', async () => {
-  const home = mkdtempSync(path.join(tmpdir(), 'skills-excl-'));
-  const writeSkill = (id, desc) => {
-    mkdirSync(path.join(home, '.erix', 'skills', id), { recursive: true });
-    writeFileSync(
-      path.join(home, '.erix', 'skills', id, 'skill.mjs'),
-      `export function getSkillDefinition() { return { schema_version: 1, skill: { id: "${id}",`
-      + ` entrypoint: "skill.mjs" }, tools: [{ name: "${id}_run", description: "${desc}",`
-      + ` inputSchema: { type: "object" } }] }; }\nexport async function ${id}_run() { return "${id}"; }\n`,
-    );
-  };
+test('#946 反证：不传 skillsDir（默认三目录）⇒ 用户/项目技能又漏回来（这正是被关掉的行为）', async () => {
+  const home = mkdtempSync(path.join(tmpdir(), 'skills-home-'));
+  const cwd = mkdtempSync(path.join(tmpdir(), 'skills-cwd-'));
   try {
-    writeSkill('market_on', 'MARKET-ON');
-    writeSkill('market_off', 'MARKET-OFF');
-    const base = await buildSkillTools({ home, cwd: runnerDir, bundledDir, builtinNames: [] });
-    assert.deepEqual(base.errors, [], `两个市场技能都要能装配: ${JSON.stringify(base.errors)}`);
-    const all = base.tools.map((t) => t.name);
-    assert.ok(all.includes('market_on_run') && all.includes('market_off_run'), `前置不成立: ${all.join(',')}`);
-
-    const excluded = await buildSkillTools({
-      home, cwd: runnerDir, bundledDir, builtinNames: [], excludeSkillIds: ['market_off'],
-    });
-    const names = excluded.tools.map((t) => t.name);
-    assert.ok(!names.includes('market_off_run'), '被排除的技能不得出现在工具面（关了就该调不到）');
-    assert.ok(names.includes('market_on_run'), '排除必须是逐条的，不得连坐别的技能');
-    // 排除不是错误：目录仍在磁盘、文件仍合法，只是平台这次不装它 ⇒ 不许进 errors（否则每条 warn 都是噪音）
-    assert.deepEqual(excluded.errors, [], `排除不得产生 error: ${JSON.stringify(excluded.errors)}`);
-    // 空数组必须等于不排除（worker 的默认形态：没装过任何市场技能）
-    const empty = await buildSkillTools({ home, cwd: runnerDir, bundledDir, builtinNames: [], excludeSkillIds: [] });
-    assert.deepEqual(empty.tools.map((t) => t.name).sort(), all.sort(), 'excludeSkillIds: [] 必须逐字等于不排除');
+    dropUserSkill(path.join(home, '.erix', 'skills'), 'userchan');
+    dropUserSkill(path.join(cwd, '.erix', 'skills'), 'projchan');
+    const built = await buildSkillTools({ home, cwd, builtinNames: [] }); // 不传 skillsDir
+    const names = built.tools.map((t) => t.name);
+    assert.ok(names.includes('userchan_run') && names.includes('projchan_run'), `默认三目录必须看到用户/项目: ${names.join(',')}`);
   } finally {
     rmSync(home, { recursive: true, force: true });
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+test('#946 github 种子：deploy/platform-skills 能被灌成快照并经 skillsDir 装配出 github_fetch', async () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'skills-seed-'));
+  try {
+    const seeded = seedSnapshotBundle({ srcRoot: path.join(repoRoot, 'deploy', 'platform-skills'), snapshotRoot: root });
+    assert.ok(seeded.activated && seeded.files > 0);
+    const skillsDir = activeSnapshotDir({ root });
+    assert.equal(skillsDir, seeded.dir);
+    const built = await buildSkillTools({ home: '/nonexistent-home', cwd: repoRoot, skillsDir, builtinNames: [] });
+    assert.deepEqual(built.errors, [], `loader errors 必须为空: ${JSON.stringify(built.errors)}`);
+    const t = built.tools.find((x) => x.name === 'github_fetch');
+    assert.ok(t, `应含 github_fetch，实得 ${built.tools.map((x) => x.name).join(',')}`);
+    assert.equal(t.inputSchema.type, 'object');
+    assert.ok(t.inputSchema.properties.url.description.length > 0, 'url 必须带描述（模型唯一的用法说明书）');
+    assert.equal(typeof built.executeTool, 'function');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('#946 源契约：worker 不传 bundledDir 而传 skillsDir（走 STATION_SKILLS_DIR 挂载根的 active 快照），Dockerfile 不再 COPY skills', () => {
+  assert.ok(!/bundledDir\s*:/.test(workerSrc), 'worker 不得再传 bundledDir（bundled 通道退役）');
+  assert.ok(workerSrc.includes("process.env.STATION_SKILLS_DIR || '/run/erix/skills'"),
+    'worker 的 STATION_SKILLS_DIR 默认必须是挂载根 /run/erix/skills（语义已改为平台技能挂载点）');
+  assert.ok(/buildSkillTools\(\{[\s\S]*?\bskillsDir\b/.test(workerSrc), 'buildSkillTools 必须收到 skillsDir');
+  const dockerfile = readFileSync(path.join(runnerDir, 'Dockerfile'), 'utf8');
+  assert.ok(!/^COPY skills \.\/skills$/m.test(dockerfile), 'Dockerfile 不得再 COPY skills ./skills（技能出镜像）');
+});
+
+test('#946 excludeSkillIds：快照里的技能可被逐条排除（市场停用的落盘面判据仍生效）', async () => {
+  const { root, skillsDir } = makeSnapshotRoot([{ id: 'market_on', desc: 'ON' }, { id: 'market_off', desc: 'OFF' }]);
+  try {
+    const base = await buildSkillTools({ home: '/nonexistent-home', cwd: repoRoot, skillsDir, builtinNames: [] });
+    const all = base.tools.map((t) => t.name);
+    assert.ok(all.includes('market_on_run') && all.includes('market_off_run'), `前置不成立: ${all.join(',')}`);
+    const excluded = await buildSkillTools({ home: '/nonexistent-home', cwd: repoRoot, skillsDir, builtinNames: [], excludeSkillIds: ['market_off'] });
+    const names = excluded.tools.map((t) => t.name);
+    assert.ok(!names.includes('market_off_run'), '被排除的技能不得出现在工具面（关了就该调不到）');
+    assert.ok(names.includes('market_on_run'), '排除必须逐条，不得连坐别的技能');
+    assert.deepEqual(excluded.errors, [], `排除不得产生 error: ${JSON.stringify(excluded.errors)}`);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
   }
 });
