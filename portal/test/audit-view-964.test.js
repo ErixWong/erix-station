@@ -399,9 +399,16 @@ test('#964⑥ 超过 signed bigint 上限的游标 ⇒ 忽略（不得让 `::big
       assert.ok(!/a\.id < /.test(lastSql(srv.pool)), '越界游标不得进入 SQL');
     }
     // 边界内最大合法值仍然要**生效**（不能因为挡越界把边界一起挡掉）。
-    const ok = await get(srv, `?before=${'9223372036854775807'}`);
+    const boundary = '9223372036854775807';
+    const ok = await get(srv, `?before=${boundary}`);
     assert.equal(ok.status, 200);
     assert.match(lastSql(srv.pool), /a\.id < \$\d+::bigint/, '边界内最大游标必须照常进 SQL');
+    // 评审 `cp-2611300632-yvfn3d` 必修：只断言「SQL 里有条件」不够——还要钉住**绑定值本身**
+    // 就是边界值，否则实现可以把游标换成别的数而这条断言照样绿。
+    assert.ok(srv.pool.auditQueries.at(-1).params.includes(boundary),
+      `绑定参数必须恰为 ${boundary}，实际 ${JSON.stringify(srv.pool.auditQueries.at(-1).params)}`);
+    assert.deepEqual(ok.body.items.map((i) => i.id), ['2', '1'],
+      '边界游标（远大于夹具里的 id）⇒ 两行都返回');
   } finally { await srv.close(); }
 });
 
