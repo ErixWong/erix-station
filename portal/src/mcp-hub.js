@@ -261,6 +261,18 @@ export function createMcpHub(options = {}) {
   // 按 pgid 打整组，否则就是「组长走了、后代留着」的孤儿（正是 HA-10 那类）。
   // 只在**显式整组回收**（`killChild` 走完 SIGKILL）时从集合里删，自然退出不删。
   const groups = new Set();      // pgid（= 组长 pid）
+  // 评审 #950 复审②：`groups` 只增不减会有两个风险——**长期运行累积**，以及 PID 被系统
+  // 复用后宿主退出时误杀无关进程组。所以设一个硬上限（FIFO 淘汰最老的）；它是**兜底
+  // 保险**而不是账本：常规路径由 `killChild` 摘除，残留的都是「组长自然退出、后代可能
+  // 还活着」的短命窗口。
+  const GROUPS_CAP = 512;
+  const rememberGroup = (pgid) => {
+    groups.add(pgid);
+    while (groups.size > GROUPS_CAP) {
+      const oldest = groups.values().next().value;
+      groups.delete(oldest);
+    }
+  };
   const killAllLive = () => {
     // 先按 `live` 记录的 kill 打（带 name 便于排障），再对**进程组集合**兜一遍：
     // 组长已自然退出的那些 pgid 只能靠这一遍（`live` 里已经没有它们了）。
@@ -421,7 +433,7 @@ export function createMcpHub(options = {}) {
     e.state = 'starting';
     if (e.pid != null) {
       live.set(e.pid, { kill: killImpl, name: e.slug });
-      groups.add(e.pid);   // 进程组兜底集合：自然退出时**不删**（后代可能还活着）
+      rememberGroup(e.pid);   // 进程组兜底集合：自然退出时**不删**（后代可能还活着）
       installExitHook();
     }
     child.stdout?.setEncoding('utf8');
