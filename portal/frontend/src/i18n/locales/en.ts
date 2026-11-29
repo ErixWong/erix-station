@@ -1815,7 +1815,7 @@ export const en = {
       byErrorClassLabel: 'By error class',
       deniedLabel: 'By policy denial',
       empty: 'None yet',
-      scopeNote: 'Scope: these count the platform-side execution surface (hub) only, and exclude stdio MCP calls made inside FDE containers.',
+      scopeNote: 'Scope: these count the platform-side execution surface (hub) only, and exclude stdio MCP calls made inside FDE containers. They are in-process counters of this portal process: not aggregated across replicas, and reset to zero on restart.',
     },
     llm: {
       sectionTitle: 'LLM providers',

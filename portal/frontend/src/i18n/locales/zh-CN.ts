@@ -1802,7 +1802,7 @@ export const zhCN = {
       byErrorClassLabel: '按错误类分布',
       deniedLabel: '策略拒绝分布',
       empty: '暂无',
-      scopeNote: '口径：这是平台侧执行面（hub）的计数，不含 FDE 容器内 stdio MCP 的调用。',
+      scopeNote: '口径：这是平台侧执行面（hub）的计数，不含 FDE 容器内 stdio MCP 的调用；且是「当前这个 portal 进程」的进程内计数——多副本不聚合、重启归零。',
     },
     llm: {
       sectionTitle: 'LLM 供应商',
