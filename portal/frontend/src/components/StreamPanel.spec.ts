@@ -1378,3 +1378,77 @@ describe('issue #440：foldedFacts（summarySource/summaryText/truncated）驱�
     expect(notice.text()).not.toContain('LLM 语义摘要');
   });
 });
+
+// ===========================================================================
+// issue #816 第⑤步「只看模型看到的」：边界条目内容（②）与点它接原文（③）。
+// 断言只认 DOM / 真 fetch，不用 `w.emitted()`。
+// ===========================================================================
+describe('StreamPanel · 模型视图边界条目（issue #816 第⑤步）', () => {
+  function seedModelView(folds: unknown[], msgRounds: number[]) {
+    const store = useWorkbenchStore();
+    store.sessionId = 's1';
+    store.sessionFolds = folds as never;
+    store.entries = [];
+    for (const r of msgRounds) {
+      store.entries.push({ kind: 'msg', id: `m${r}`, role: 'user', synthetic: false, text: `R${r}`, html: null, sessionId: 's1', round: r });
+    }
+    return store;
+  }
+  function mountModelView() {
+    return mount(StreamPanel, { global: { plugins: [i18n] }, props: { modelViewOnly: true } });
+  }
+
+  it('② 机械折（无 title）：边界条目显示范围 + 工具足迹、且**没有**硬造标题', () => {
+    seedModelView(
+      [
+        {
+          round: 12,
+          from: 1,
+          to: 6,
+          rounds: 6,
+          origin: 'mechanical',
+          // 实测 mechanical 的 title 是把范围又念一遍的模板句 ⇒ 不许当标题渲染
+          title: '早期第 1–6 轮（共 6 轮）已折叠。工具足迹：readFile×40 / shell×1。需要原文请重读文件',
+          toolCalls: [...Array.from({ length: 40 }, () => ({ name: 'readFile' })), { name: 'shell' }],
+        },
+      ],
+      [3, 20],
+    );
+    const wrapper = mountModelView();
+    const b = wrapper.get('[data-test="model-view-boundary"]');
+    // 范围 + 足迹（足迹来自 toolCalls 归并，不是标题）
+    expect(b.get('[data-test="mvb-range"]').text()).toBe('第 1–6 轮');
+    expect(b.get('[data-test="mvb-footprint"]').text()).toContain('readFile');
+    expect(b.get('[data-test="mvb-rounds"]').text()).toContain('6');
+    // 没有硬造标题：headline 位不出，模板句也不被当标题
+    expect(b.find('[data-test="mvb-headline"]').exists()).toBe(false);
+    expect(b.text()).not.toContain('需要原文请重读文件');
+    // 区间内 round 3 被隐藏、round 20 保留 ⇒ 只剩 1 条消息 + 1 条边界
+    expect(wrapper.findAll('.msg')).toHaveLength(1);
+    expect(wrapper.findAll('[data-test="model-view-boundary"]')).toHaveLength(1);
+  });
+
+  it('③ 点边界条目「查看原文」：请求打 folded/<round>，且**没有**带 cursor 的消息分页请求', async () => {
+    seedModelView(
+      [{ round: 12, from: 1, to: 6, rounds: 6, origin: 'semantic', title: '## 调研边界' }],
+      [3, 20],
+    );
+    const urls: string[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      urls.push(url);
+      return new Response(JSON.stringify({ round: 12, turns: [{ role: 'user', text: '第 12 轮原文' }] }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }));
+    const wrapper = mountModelView();
+    // 折叠轮号安全整数 ⇒ 有「查看原文」按钮
+    const btn = wrapper.get('[data-test="mvb-view-original"]');
+    await btn.trigger('click');
+    await flushPromises();
+    // 打到既有折叠原文端点（查询键 = 折叠自身轮号，不是范围）
+    expect(urls.some((u) => u.includes('/api/sessions/s1/folded/12'))).toBe(true);
+    // 没发出带 cursor 的消息分页请求（不推进 next_cursor、不重发历史分页）
+    expect(urls.some((u) => u.includes('cursor='))).toBe(false);
+    // 原文用既有组件渲染出来
+    expect(wrapper.get('.folded-original-turn').text()).toContain('第 12 轮原文');
+  });
+});

@@ -628,7 +628,7 @@ function onFoldNodeClick(index: number): void {
              （真正的滚动仍在 `streamEl`；`overflow-y-hidden` 保证 hover 卡顶到行上沿时不会多一条滚动条）。
              移动端（<768px）整条竖串隐藏，不另做抽屉。 -->
         <section class="flex min-h-0 flex-1 overflow-auto overflow-y-hidden">
-          <div ref="streamEl" class="flex-1 overflow-auto p-3" @scroll="onStreamScroll">
+          <div ref="streamEl" data-test="stream" class="flex-1 overflow-auto p-3" @scroll="onStreamScroll">
             <StreamPanel :model-view-only="modelViewOnly" />
           </div>
           <div

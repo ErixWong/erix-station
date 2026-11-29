@@ -996,8 +996,9 @@ describe('WorkbenchView · 折叠常驻条 / 展开面板 / 右侧竖串（issue
   // 贴底的用户会被顶出视口且 `↓ 最新` 也不会亮 ⇒ 开关面板后必须主动复算一次。
   it('贴底时展开面板 ⇒ 面板抢走高度后仍重新贴底（没有滚动事件也要复算）', async () => {
     const { wrapper } = await mountWithFolds();
-    // 面板未展开 ⇒ 第一个 `section > div` 就是 `streamEl`（refs 在展开前抓住，展开后该选择器会先命中面板）
-    const el = wrapper.find('section > div').element as HTMLElement;
+    // 取 `streamEl`：直接按 `data-test="stream"` 钉住（不依赖「第一个 `section > div`」——
+    // #816⑤ 在常驻条上方加了开关条，那个几何位置不再稳定）。
+    const el = wrapper.find('[data-test="stream"]').element as HTMLElement;
     // jsdom 无布局：只桩三个几何量（scrollHeight/clientHeight 只读 ⇒ defineProperty；scrollTop 直接赋）
     Object.defineProperty(el, 'scrollHeight', { value: 1000, configurable: true });
     Object.defineProperty(el, 'clientHeight', { value: 300, configurable: true });
@@ -1101,5 +1102,69 @@ describe('WorkbenchView · 折叠常驻条 / 展开面板 / 右侧竖串（issue
     await wrapper.get('[data-test="fold-bar"]').trigger('click');
     expect(wrapper.findAll('[data-test="fold-row-range"]').map((row) => row.text()))
       .toEqual(['第 22 轮', '到第 12 轮', '更早的轮次']);
+  });
+});
+
+// ===========================================================================
+// issue #816 第⑤步「只看模型看到的」：流层开关 + 折叠区间过滤 + 边界条目。
+// 断言只认 DOM（`data-test` / `.msg`），不用 `w.emitted()`（NODE_ENV=production 下恒空 ⇒ 假红）。
+// ===========================================================================
+describe('WorkbenchView · 「只看模型看到的」开关与区间过滤（issue #816 第⑤步）', () => {
+  // 4 条折叠：区间 [1-6] [7-12] [13-17] [18-21]，rounds 6/6/5/4，最后一条 truncated。
+  const MODEL_FOLDS: FoldEntry[] = [
+    { round: 12, from: 1, to: 6, rounds: 6, origin: 'mechanical' },
+    { round: 18, from: 7, to: 12, rounds: 6, origin: 'mechanical' },
+    { round: 24, from: 13, to: 17, rounds: 5, origin: 'semantic', title: '## 调研 store 层与投影边界' },
+    { round: 30, from: 18, to: 21, rounds: 4, origin: 'semantic', title: '## 阶段', truncated: true },
+  ];
+  // 6 条消息轮号：3/5∈[1-6]、9∈[7-12]、14∈[13-17]、19∈[18-21] 全被折走；23 不在任何区间 ⇒ 保留。
+  const MSG_ROUNDS = [3, 5, 9, 14, 19, 23];
+
+  async function mountModelView() {
+    const wrapper = await mountWorkbench();
+    const store = useWorkbenchStore();
+    store.sessionId = 's1';
+    store.sessionFolds = MODEL_FOLDS;
+    store.entries = [];
+    for (const r of MSG_ROUNDS) {
+      store.entries.push({ kind: 'msg', id: `m${r}`, role: 'user', synthetic: false, text: `R${r}`, html: null, sessionId: 's1', round: r });
+    }
+    await tick();
+    return { wrapper, store };
+  }
+
+  it('开启开关：区间内消息隐藏到只剩 1 条 + 边界条目条数 = 折叠数 4（数字钉死）', async () => {
+    const { wrapper, store } = await mountModelView();
+    // 关闭态：6 条消息全在、0 边界条目
+    expect(wrapper.findAll('.msg')).toHaveLength(6);
+    expect(wrapper.findAll('[data-test="model-view-boundary"]')).toHaveLength(0);
+    // 会话消息数走 store.entries 计数 ⇒ 与视图过滤无关（判据 2 的旁证）
+    expect(store.sessionStats?.messages).toBe(6);
+
+    await wrapper.get('[data-test="model-view-toggle"]').trigger('click');
+    await tick();
+    // 开启态：只有 round 23（不在任何折叠区间）留下 ⇒ 1 条；边界条目 = 折叠数 = 4
+    expect(wrapper.findAll('.msg')).toHaveLength(1);
+    expect(wrapper.get('.msg').text()).toContain('R23');
+    expect(wrapper.findAll('[data-test="model-view-boundary"]')).toHaveLength(4);
+    // 边界条目不是消息：开了也不改「会话消息数」
+    expect(store.sessionStats?.messages).toBe(6);
+  });
+
+  it('关闭开关：与开启前逐条一致（消息条数与顺序复原、边界条目清空）', async () => {
+    const { wrapper } = await mountModelView();
+    const before = wrapper.findAll('.msg').map((m) => m.text());
+    expect(before).toEqual(['R3', 'R5', 'R9', 'R14', 'R19', 'R23']);
+
+    await wrapper.get('[data-test="model-view-toggle"]').trigger('click');
+    await tick();
+    expect(wrapper.findAll('.msg')).toHaveLength(1);
+    expect(wrapper.findAll('[data-test="model-view-boundary"]')).toHaveLength(4);
+
+    await wrapper.get('[data-test="model-view-toggle"]').trigger('click');
+    await tick();
+    // 复原：条数与顺序逐字一致、边界条目不再出现
+    expect(wrapper.findAll('.msg').map((m) => m.text())).toEqual(before);
+    expect(wrapper.findAll('[data-test="model-view-boundary"]')).toHaveLength(0);
   });
 });
