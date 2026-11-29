@@ -52,12 +52,12 @@
     },
     {
       "key": "ERIX_STATION_TOKEN",
-      "where": "runner/agentd.js:48；注入点 portal/src/provisioner.js:558；读侧 helper portal/src/provisioner.js:493",
+      "where": "runner/agentd.js:48；注入点 portal/src/provisioner.js:562；读侧 helper portal/src/provisioner.js:497",
       "reason": "**每个 FDE 一份的凭据**，由 provisioner 在 create 时生成并注入（`env: [..., `ERIX_STATION_TOKEN=${token}`, ...]`，`provisioner.js:512`），proxy 已放行。compose 腿不适用：没有「一份共享默认值」可写，写进 compose 反而会把所有 FDE 变成同一个 token。坐标口径（返工核对）：`provisioner.js:447` 的 `readContainerEnv(inspectData, key = 'ERIX_STATION_TOKEN')` 是**读侧**（从 docker inspect 的 Config.Env 里读回来对账 hash），**不是注入点** —— 两者都含这个 key，只有前者能当腿的证据。"
     },
     {
       "key": "ERIX_FDE_NAME",
-      "where": "runner/agentd.js:50；注入点 portal/src/provisioner.js:558（proxy 还额外校验它必须等于路径里的 fdeName）",
+      "where": "runner/agentd.js:50；注入点 portal/src/provisioner.js:562（proxy 还额外校验它必须等于路径里的 fdeName）",
       "reason": "**每个 FDE 一份的身份**，与 `fdeName` 绑死（`fde-proxy/server.js` 的 Env 校验会拒绝不等值的注入）。compose 腿不适用，理由同 token：它是实例属性，不是部署属性。"
     },
     {

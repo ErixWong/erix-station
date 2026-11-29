@@ -129,6 +129,7 @@ test('buildContainerConfig：不 publish 端口 / bind mount 只允许本 FDE / 
     '/srv/erix/users/alice/projects:/home/erix/projects',
     '/srv/erix/users/alice/cache:/home/erix/cache',
     '/srv/erix/users/alice/platform/git:/run/erix/git:ro',
+    '/srv/erix/users/alice/platform/skills:/run/erix/skills:ro',
   ]);
   // 只接自己的 /29
   assert.equal(body.HostConfig.NetworkMode, 'fde-alice');
@@ -1310,6 +1311,10 @@ test('#399 ensureUserSpaceMountDirs 建出 platform/git（portal 属主 0755，�
     for (const sub of ['home', 'projects', 'cache']) {
       assert.ok(fs.statSync(path.join(root, 'bob', sub)).isDirectory(), `${sub} 仍要创建`);
     }
+    // #946：platform/skills 也要建出（portal 独占写快照的宿主目录，同 git 的 0755/不给 FDE 写权）
+    const skillsDir = path.join(root, 'bob', 'platform', 'skills');
+    assert.ok(fs.statSync(skillsDir).isDirectory(), 'platform/skills 必须创建');
+    assert.equal(fs.statSync(skillsDir).mode & 0o777, 0o755, 'platform/skills 宿主侧 0755（容器内 worker 穿越+读）');
     // 重跑幂等
     ensureUserSpaceMountDirs({ userSpaceRoot: root, fdeName: 'bob', uid: SELF_UID, gid: SELF_GID, log: { warn() {} } });
   } finally {

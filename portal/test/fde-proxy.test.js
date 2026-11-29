@@ -504,3 +504,36 @@ test('#399 平台凭据 bind 的 source 仍过 USERSPACE_ROOT 白名单（借形
   const reasons = validateCreateBody(body, CFG);
   assert.ok(reasons.some((r) => r.includes('not under USERSPACE_ROOT')), JSON.stringify(reasons));
 });
+
+// #946：平台技能快照的 ro bind—deny-by-default 下必须显式放行，否则 provisioner 发的第 5 条 bind 会被拒。
+test('#946 平台 skills ro bind 合法；五条 bind 全收 = 零拒因', () => {
+  const body = okBody({
+    HostConfig: {
+      ...okBody().HostConfig,
+      Binds: [
+        '/srv/erix/users/alice/home:/home/erix',
+        '/srv/erix/users/alice/projects:/home/erix/projects',
+        '/srv/erix/users/alice/cache:/home/erix/cache',
+        '/srv/erix/users/alice/platform/git:/run/erix/git:ro',
+        '/srv/erix/users/alice/platform/skills:/run/erix/skills:ro',
+      ],
+    },
+  });
+  assert.deepEqual(validateCreateBody(body, CFG), []);
+});
+
+test('#946 平台 skills bind 偏路全拒：rw / 错源 / 借 ro 往 home 外挂', () => {
+  const withBinds = (binds) => okBody({ HostConfig: { ...okBody().HostConfig, Binds: binds } });
+  const cases = [
+    ['/srv/erix/users/alice/platform/skills:/run/erix/skills:rw', /platform skills bind/],
+    ['/srv/erix/users/alice/platform/skills:/run/erix/skills', /platform skills bind/],
+    ['/srv/erix/users/alice/home:/run/erix/skills:ro', /platform skills bind source/],
+    ['/srv/erix/users/alice/platform/skills/active.json:/run/erix/skills:ro', /platform skills bind source/],
+    // git 旧错误串不变（回归）：git 挂成 rw 仍报 git
+    ['/srv/erix/users/alice/platform/git:/run/erix/git:rw', /platform git bind/],
+  ];
+  for (const [bind, re] of cases) {
+    const reasons = validateCreateBody(withBinds([bind]), CFG);
+    assert.ok(reasons.some((r) => re.test(r)), `${bind} 应被拒（期望 ${re}，实际 ${JSON.stringify(reasons)}）`);
+  }
+});
