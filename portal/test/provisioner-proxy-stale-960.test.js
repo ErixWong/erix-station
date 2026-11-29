@@ -135,6 +135,35 @@ test('#960b-A2: 只认 `JAIL_MOUNTS` 里的固定容器目标（用户写错的�
   assert.equal(detectStaleProxyMount({ error: 'create_policy_denied', reasons: [42, null] }), null);
 });
 
+test('#960b-A3: 前缀碰撞不算（`/run/erix/skills-extra` 不是 `/run/erix/skills`）', () => {
+  // 评审 `cp-2611300653-xz8wnu` 必修：子串匹配会把带后缀的目的地误认成固定目标。
+  // 这与 #951 端口主机名的前缀碰撞是同一类错误（`alice-p` vs `alice`），判据必须**精确相等**。
+  const suffix = detectStaleProxyMount({
+    error: 'create_policy_denied',
+    reasons: ['bind destination not under container home: /run/erix/skills-extra'],
+  });
+  assert.equal(suffix, null, '带后缀的目的地不得被认成 /run/erix/skills');
+
+  const suffixMode = detectStaleProxyMount({
+    error: 'create_policy_denied',
+    reasons: ['bind mode must be "rw" or empty: /srv/erix/users/alice/platform/skills-extra:/run/erix/skills-extra:ro'],
+  });
+  assert.equal(suffixMode, null, '`bind mode` 形状同样要精确比');
+
+  const prefix = detectStaleProxyMount({
+    error: 'create_policy_denied',
+    reasons: ['bind destination not under container home: /run/erix/git-old'],
+  });
+  assert.equal(prefix, null, '另一条固定目标也不能被子串吃进来');
+
+  // 正向：`bind mode` 形状的**真**目的地址（活栈第二条 reason）必须认出
+  const real = detectStaleProxyMount({
+    error: 'create_policy_denied',
+    reasons: ['bind mode must be "rw" or empty: /srv/erix/users/alice/platform/skills:/run/erix/skills:ro'],
+  });
+  assert.deepEqual(real, { dest: '/run/erix/skills' });
+});
+
 // ---------------------------------------------------------------------------
 // 格B：端到端（onboardFde）——错误码与可执行提示
 // ---------------------------------------------------------------------------

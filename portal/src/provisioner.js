@@ -651,14 +651,28 @@ export function detectStaleProxyMount(data) {
   const fixedDests = JAIL_MOUNTS.map((m) => m.containerFixed).filter((d) => typeof d === 'string');
   for (const reason of reasons) {
     if (typeof reason !== 'string') continue;
-    for (const dest of fixedDests) {
-      if (!reason.includes(dest)) continue;
-      if (reason.startsWith('bind destination not under container home:')
-        || reason.startsWith('bind mode must be')) {
-        return { dest };
-      }
-    }
+    const dest = parseReasonDest(reason);
+    // ⚠ **精确相等**，不是 `includes`（评审 `cp-2611300653-xz8wnu` 必修）：
+    // `/run/erix/skills-extra` 这种带后缀的目的地不该被当成 `/run/erix/skills`——前缀碰撞
+    // 在 #951 的端口主机名判据上已经咬过一次（`alice-p` vs `alice`），别重犯。
+    if (dest && fixedDests.includes(dest)) return { dest };
   }
+  return null;
+}
+
+/**
+ * 从一条 proxy 的 reason 里**解析出目的地址**（解析不出来就回 null，绝不做子串猜）。
+ *
+ * 两种形状（proxy `server.js` 的原文）：
+ * - `bind destination not under container home: /run/erix/skills`
+ * - `bind mode must be "rw" or empty: /host/src:/run/erix/skills:ro`
+ */
+function parseReasonDest(reason) {
+  const m1 = /^bind destination not under container home: (\S+)$/.exec(reason);
+  if (m1) return m1[1];
+  // `<src>:<dest>[:<mode>]`，src / dest 都是绝对路径（不含冒号），mode 可选（`ro`/`rw`/空）
+  const m2 = /^bind mode must be "[^"]*" or empty: \/[^:]+:(\/[^:]+)(?::\w*)?$/.exec(reason);
+  if (m2) return m2[1];
   return null;
 }
 
