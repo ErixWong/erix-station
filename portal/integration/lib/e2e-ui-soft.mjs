@@ -228,22 +228,28 @@ function parseResolveEntries(raw) {
     .filter(Boolean);
 }
 
+// #932 切片 3（用户裁决 (c)）：旧名 `E2E_HOST_MAP` 已从「迁移期兼容输入」改为「非空即判红」。
+// 停用消息字面里**不许**出现环境级短语（不在跑 / 没在跑 / docker 不可用 / net:: / ENOENT / 里没有 / 缺失），
+// 否则会被调用方 `E2E_UI_SOFT` 的分类器（isEnvironmentLevelReason）判成环境级、把该红降级掉。
+export const HOST_MAP_RETIRED_MESSAGE = 'E2E_HOST_MAP 已停用：改用 E2E_RESOLVE（旧名不再生效）';
+
 /**
  * #932：拼 `--host-resolver-rules` 串（唯一来源）。
  *
- * 取值优先级：`E2E_RESOLVE` →（没有才）`E2E_HOST_MAP`（旧名，只作迁移期兼容；移除条件见 docs/testing.md §1.2.3，不按版本或世代计时）→ 缺省串。
- * 若两个变量**同时存在且不同**：只用 `E2E_RESOLVE`，并在返回结构里给一条 `warning`
- * （旧名已忽略的提示）——纯函数、不写 stdout、不在模块加载时打印，由调用方决定要不要提示。
+ * 取值优先级（#932 切片 3，用户裁决 (c)）：`E2E_RESOLVE` →（没有才）缺省串；**旧名 `E2E_HOST_MAP` 一律不参与取值**。
+ * 旧名已**停用**：只要 `E2E_HOST_MAP` 非空（空串按未提供）就在返回结构里给一条 `retired`（{@link HOST_MAP_RETIRED_MESSAGE}），
+ * 由调用方在自己的「总是跑」用例里 `assert.fail`——**不区分是否同时设了 `E2E_RESOLVE`、也不区分值是否相同**。
+ * 纯函数、不写 stdout、不在模块加载时打印；连停用检测一起删的判据见 docs/testing.md §1.2.3（不按版本或世代计时）。
  *
  * 第二参 `{ fallback }`（#932 切片 2）：调用方各自的缺省映射串并不全同（有的只映 admin，有的 admin+station），
- * 所以**不统一各脚本的缺省串**——调用方把自己的原缺省串作为 `fallback` 传进来，只有在 `E2E_RESOLVE` 与
- * `E2E_HOST_MAP` **都不存在**时才取代模块内的 `DEFAULT_RESOLVE`；只要任一环境变量在，`fallback` 就不参与。
+ * 所以**不统一各脚本的缺省串**——调用方把自己的原缺省串作为 `fallback` 传进来，只有在 `E2E_RESOLVE` **未非空提供**时
+ * 才取代模块内的 `DEFAULT_RESOLVE`；只要 `E2E_RESOLVE` 非空，`fallback` 就不参与（旧名从不参与取值，与 fallback 无关）。
  * 不传第二参 ⇒ 行为与切片 1 逐字一致（仍用 `DEFAULT_RESOLVE`）。
  *
- * 返回 `{ rules, entries, warning }`：
+ * 返回 `{ rules, entries, retired }`：
  *  - `rules`  给 chromium 的 `--host-resolver-rules` 串，形如 `MAP a 1.2.3.4,MAP b 5.6.7.8`（逗号连接）；
  *  - `entries` 解析后的 `[{host, ip}]`（供宿主 HTTP 腿按 host 找映射 IP、以及给人看的诊断复用）；
- *  - `warning` 旧名被忽略的提示串，否则 `null`。
+ *  - `retired` 旧名被使用的停用提示串（{@link HOST_MAP_RETIRED_MESSAGE}，调用方据此判红），否则 `null`。
  */
 export function hostResolverRules(env = process.env, { fallback } = {}) {
   const resolve = env.E2E_RESOLVE;
@@ -251,20 +257,14 @@ export function hostResolverRules(env = process.env, { fallback } = {}) {
   const hasResolve = resolve !== undefined && resolve !== '';
   const hasLegacy = legacy !== undefined && legacy !== '';
 
+  // #932 切片 3（用户裁决 (c)）：旧名非空即判红——retired 只取决于 hasLegacy，与 raw 取值完全解耦。
+  const retired = hasLegacy ? HOST_MAP_RETIRED_MESSAGE : null;
+
   let raw;
-  let warning = null;
   if (hasResolve) {
     raw = resolve;
-    if (hasLegacy && legacy !== resolve) {
-      warning = 'E2E_HOST_MAP（旧名）已忽略：改用 E2E_RESOLVE';
-    }
-  } else if (hasLegacy) {
-    raw = legacy;
-    // 旧名**本次生效**也要报：兼容的前提是「读得到、报得出」，静默用旧名等于把
-    // 移除它的时机无限推迟（没人知道还有谁在用）。
-    warning = 'E2E_HOST_MAP（旧名）本次生效：请改用 E2E_RESOLVE（旧名只作迁移期兼容）';
   } else {
-    // 两者皆无 ⇒ 调用方自带的缺省串优先；没传才退回模块内的 DEFAULT_RESOLVE。
+    // 无 E2E_RESOLVE ⇒ 调用方自带的缺省串优先；没传才退回模块内的 DEFAULT_RESOLVE（旧名一律不参与）。
     raw = (fallback !== undefined && fallback !== '') ? fallback : DEFAULT_RESOLVE;
   }
 
@@ -276,5 +276,5 @@ export function hostResolverRules(env = process.env, { fallback } = {}) {
   for (const e of parseResolveEntries(raw)) byHost.set(e.host, e);
   const entries = [...byHost.values()];
   const rules = entries.map((h) => `MAP ${h.host} ${h.ip}`).join(',');
-  return { rules, entries, warning };
+  return { rules, entries, retired };
 }
