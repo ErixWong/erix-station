@@ -95,7 +95,7 @@ test('hostResolverRules: 只有旧名 E2E_HOST_MAP ⇒ 旧名的值不再进映�
   assert.equal(r.retired, HOST_MAP_RETIRED_MESSAGE, '旧名非空即判红');
   assert.ok(!r.rules.includes('5.6.7.8'), '旧名的值不再进映射');
   assert.equal(
-    shouldSoftSkip({ soft: true, phase: 'probe', message: r.retired }),
+    shouldSoftSkip({ soft: true, phase: 'probe', message: HOST_MAP_RETIRED_MESSAGE }),
     false,
     '判红消息不许被 E2E_UI_SOFT 降级',
   );

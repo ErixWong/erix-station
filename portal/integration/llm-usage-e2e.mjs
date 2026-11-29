@@ -94,8 +94,8 @@ const SHOT_HOST = process.env.E2E_SHOT_HOST || path.join(os.tmpdir(), 'llm-usage
  * `--host-resolver-rules MAP admin.fde.erix.vip 127.0.0.1`）。映射不命中则直连
  * URL 里的 host。用 `E2E_RESOLVE=host=ip,host2=ip2` 可改这张表。
  */
-// #932：解析与拼接已收进 lib（./lib/e2e-ui-soft.mjs）：旧名 `E2E_HOST_MAP` 的兼容、「本次生效 / 已忽略」
-// 的 warning、`MAP a ip,MAP b ip` 的逗号连接都只有一份。本脚本原缺省串（只映 admin）逐字作 `fallback`；
+// #932：解析与拼接已收进 lib（./lib/e2e-ui-soft.mjs）：旧名 `E2E_HOST_MAP` **已停用**（非空即判红）
+// 返回的 `retired` 判红串、`MAP a ip,MAP b ip` 的逗号连接都只有一份。本脚本原缺省串（只映 admin）逐字作 `fallback`；
 // 各脚本缺省串不全同，**不要**为少加参数而统一。优先级仍是 `E2E_RESOLVE` → 旧名 → `fallback`。
 const { rules: HOST_RESOLVER_RULES, entries: HOST_ENTRIES, retired: HOST_MAP_RETIRED } =
   hostResolverRules(process.env, { fallback: 'admin.fde.erix.vip=127.0.0.1' });
@@ -629,14 +629,14 @@ const HEADER_EXPECT = UI_LOCALE === 'en' ? 'Period / usage' : '周期 / 用量';
 const BROWSER_LOCALE = UI_LOCALE === 'en' ? 'en-US' : 'zh-CN';
 
 // ---------------------------------------------------------------------------
-// 诊断腿（**总是跑**：不设 E2E_UI 也跑）。#932：host map 旧名的兼容提示必须与「有没有点名
+// 诊断腿（**总是跑**：不设 E2E_UI 也跑）。#932：host map 旧名的停用检查必须与「有没有点名
 // E2E_UI」无关都能看见——放进 UI 腿里，没点名时那条腿会早退，lib 承诺的「读到就报」就落空。
 // ---------------------------------------------------------------------------
 test('H0 诊断（总是跑）：本次生效的 host map 与旧名停用检查（与是否点名 E2E_UI 无关）',
   { timeout: 60_000 }, (t) => {
-    // 函数体第一件事就报兼容提示（与 admin-nav-cols 的 H0 同口径）。
-    if (HOST_MAP_RETIRED) assert.fail(HOST_MAP_RETIRED);   // #932 切片3 (c)：旧名撞见即判红
+    // 函数体第一件事就做停用检查（与 admin-nav-cols 的 H0 同口径）。
     t.diagnostic(`本次生效的域名映射（给 --host-resolver-rules 的串）：${HOST_RESOLVER_RULES || '(空)'}`);
+    if (HOST_MAP_RETIRED) assert.fail(HOST_MAP_RETIRED);   // #932 切片3 (c)：旧名撞见即判红
     t.diagnostic(`E2E_UI=${process.env.E2E_UI || '(未设)'}，E2E_UI_SOFT=${process.env.E2E_UI_SOFT || '(未设)'}：本腿只报不判`);
   });
 

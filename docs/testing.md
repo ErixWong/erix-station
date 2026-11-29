@@ -171,7 +171,7 @@ PATH=~/.local/node24/bin:$PATH npm test     # 若测试用到 await using（Node
 > `prompts-effective` / `llm-usage` / `user-usage`）各把**自己的原缺省串**作 `hostResolverRules(env, { fallback })` 第二参传入。三点补充：
 > ① `fallback` 只在 `E2E_RESOLVE` **未非空提供**时取代 lib 内的缺省串（切片 3 起旧名一律不参与取值，与 `fallback` 无关）；`E2E_RESOLVE` 被**非空提供**
 > ⇒ `fallback` 不参与（实现里**空串按未提供处理**，见 lib 里 `hasResolve`/`hasLegacy` 的判定；单测钉着这几件事）。
-> ② 这 7 支现在各有一条**总是跑**的诊断腿（`{ timeout: 60_000 }`，函数体第一件事就报兼容提示），所以旧名
+> ② 这 7 支现在各有一条**总是跑**的诊断腿（`{ timeout: 60_000 }`，函数体第一件事先报本次生效的映射、随后做旧名停用检查：非空 ⇒ 判红），所以旧名
 > 提示**与是否点名 `E2E_UI` 无关**都看得见（放进 UI 腿会被那条腿的早退吞掉）。③ UI 腿改成「**先分类再
 > 降级**」后，运行阶段的 `net::` 不再算环境形状——现验：把坐标指到真不通的 `192.0.2.1`，`version-surface`
 > 判红 `# fail 1 / # skipped 0`、RC=1（旧写法在这里会 skip 并拿 RC=0，就是 #878/#884 那个假通过）。⚠ 拿

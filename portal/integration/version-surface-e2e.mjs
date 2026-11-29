@@ -84,9 +84,9 @@ const SHOT_HOST = process.env.E2E_SHOT_HOST || '/tmp/version-surface-e2e.png';
 
 /**
  * #932：**行为变化**——本脚本以前没有 host map，UI 腿完全靠 playwright 容器自身的解析。
- * 现在接上单一来源 lib（./lib/e2e-ui-soft.mjs）：优先级 `E2E_RESOLVE` → 旧名 `E2E_HOST_MAP`
- * （只作迁移期兼容，用了会被报）→ lib 缺省串。本脚本没有自己的旧缺省串 ⇒ 不传 fallback。
- * 旧名兼容提示在总是跑的 H0 腿里报（UI 腿没点名会早退，提示不能跟着消失）。
+ * 现在接上单一来源 lib（./lib/e2e-ui-soft.mjs）：优先级 `E2E_RESOLVE` → lib 缺省串；旧名 `E2E_HOST_MAP` **已停用**
+ * （非空即判红、不参与取值）。本脚本没有自己的旧缺省串 ⇒ 不传 fallback。
+ * 旧名停用检查在总是跑的 H0 腿里做（UI 腿没点名会早退，检查不能跟着消失）。
  */
 const { rules: HOST_RESOLVER_RULES, retired: HOST_MAP_RETIRED } = hostResolverRules(process.env);
 
@@ -532,14 +532,14 @@ process.exit(0);
 `;
 
 // ---------------------------------------------------------------------------
-// 诊断腿（**总是跑**：不设 E2E_UI 也跑）。#932：host map 旧名的兼容提示必须与「有没有点名
+// 诊断腿（**总是跑**：不设 E2E_UI 也跑）。#932：host map 旧名的停用检查必须与「有没有点名
 // E2E_UI」无关都能看见——放进 UI 腿里，没点名时那条腿会早退，lib 承诺的「读到就报」就落空。
 // ---------------------------------------------------------------------------
 test('H0 诊断（总是跑）：本次生效的 host map 与旧名停用检查（与是否点名 E2E_UI 无关）',
   { timeout: 60_000 }, (t) => {
-    // 函数体第一件事就报兼容提示（与 admin-nav-cols 的 H0 同口径）。
-    if (HOST_MAP_RETIRED) assert.fail(HOST_MAP_RETIRED);   // #932 切片3 (c)：旧名撞见即判红
+    // 函数体第一件事就做停用检查（与 admin-nav-cols 的 H0 同口径）。
     t.diagnostic(`本次生效的域名映射（给 --host-resolver-rules 的串）：${HOST_RESOLVER_RULES || '(空)'}`);
+    if (HOST_MAP_RETIRED) assert.fail(HOST_MAP_RETIRED);   // #932 切片3 (c)：旧名撞见即判红
     t.diagnostic(`E2E_UI=${process.env.E2E_UI || '(未设)'}，E2E_UI_SOFT=${process.env.E2E_UI_SOFT || '(未设)'}：本腿只报不判`);
   });
 

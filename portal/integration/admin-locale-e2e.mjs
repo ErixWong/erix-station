@@ -109,9 +109,9 @@ const SHOT2_HOST = process.env.E2E_SHOT2_HOST || withSuffix(SHOT_HOST);
 /**
  * 把域名在 TCP 层映到 IP（SNI/Host 仍用域名）。本腿两个 host 都要映：管理台与用户面各是一条
  * `MAP`，都用 `E2E_RESOLVE=host=ip,host2=ip2` 覆盖。解析/拼接已收进 lib（唯一来源）：
- * 旧名 `E2E_HOST_MAP` 兼容、重复 host 去重、逗号拼接都在那边。
+ * 旧名 `E2E_HOST_MAP` **已停用**（非空即判红、不参与取值）、重复 host 去重、逗号拼接都在那边。
  * 本支原缺省串（两个 host 都映到本机）作为 `fallback` 传入，只在 `E2E_RESOLVE`/`E2E_HOST_MAP`
- * 都**非空**提供时取代 lib 内缺省串；任一变量非空提供 ⇒ fallback 不参与（空串按未提供算）。
+ * **非空**提供时取代 lib 内缺省串；`E2E_RESOLVE` 非空提供 ⇒ fallback 不参与（旧名不算，它已停用）（空串按未提供算）。
  */
 const { rules: HOST_RESOLVER_RULES, retired: HOST_MAP_RETIRED } =
   hostResolverRules(process.env, { fallback: 'admin.fde.erix.vip=127.0.0.1,station.fde.erix.vip=127.0.0.1' });
@@ -655,12 +655,12 @@ try {
 process.stdout.write('\nREPORT:' + JSON.stringify(r) + '\n');
 `;
 
-// #932 切片 2：一条**总是跑**的诊断腿（与是否点名 E2E_UI 无关）：报本次生效的 host map 与旧名兼容提示。
-// 放进 UI 腿会被那条腿的早退（未点名 skip）吞掉，所以单独一条、timeout 60_000，函数体第一件事就报兼容提示。
+// #932 切片 2：一条**总是跑**的诊断腿（与是否点名 E2E_UI 无关）：报本次生效的 host map 与旧名停用检查。
+// 放进 UI 腿会被那条腿的早退（未点名 skip）吞掉，所以单独一条、timeout 60_000，函数体第一件事就做停用检查。
 test('H0 诊断（总是跑）：本次生效的 host map 与旧名停用检查（与是否点名 E2E_UI 无关）',
   { timeout: 60_000 }, (t) => {
-    if (HOST_MAP_RETIRED) assert.fail(HOST_MAP_RETIRED);   // #932 切片3 (c)：旧名撞见即判红
     t.diagnostic(`本次生效的域名映射（给 --host-resolver-rules 的串）：${HOST_RESOLVER_RULES || '(空)'}`);
+    if (HOST_MAP_RETIRED) assert.fail(HOST_MAP_RETIRED);   // #932 切片3 (c)：旧名撞见即判红
     t.diagnostic(`E2E_UI=${process.env.E2E_UI || '(未设)'}，E2E_UI_SOFT=${process.env.E2E_UI_SOFT || '(未设)'}：本腿只报不判`);
   });
 
