@@ -1061,9 +1061,14 @@ const singleSourceProblems = [];
     // ⚠ 本闸**故意只做文本形状**：它保证的是「有人把阶段并回一坨巨型 test() 会被抓到」，
     //   不保证 AST 级严谨（行内注释、不按 `*` 排版的块注释、模板串里的代码样文本都可能误计）。
     //   要升到解析级就得引 JS parser 依赖 —— 为一条形状闸不值，谁要改请先在 #227 说清理由。
-    const topLevelTestCount = (code.match(/^\s*test\s*\(/gm) || []).length
-      + (code.match(/^\s*test\s*\.\s*(?:only|skip)\s*\(/gm) || []).length
-      + (code.match(/^\s*test\s*\[\s*['"](?:only|skip)['"]\s*\]\s*\(/gm) || []).length;
+    // 顶层测试计数：`test` 与它的别名 `it`（实测 node:test 里 it === test）× 三种修饰
+    //（裸 / `.only|skip|todo(` / `['only'|'skip'|'todo'](`）。R3 补计算属性、R4 补 it 与 todo。
+    // ⚠ 本闸**故意只做文本形状**：它保证的是「有人把阶段并回一坨巨型 test() 会被抓到」，
+    //   不保证 AST 级严谨（行内注释、不按 `*` 排版的块注释、模板串里的代码样文本都可能误计）。
+    //   要升到解析级就得引 JS parser 依赖 —— 为一条形状闸不值，谁要改请先在 #227 说清理由。
+    const topLevelTestCount = (code.match(/^\s*(?:test|it)\s*\(/gm) || []).length
+      + (code.match(/^\s*(?:test|it)\s*\.\s*(?:only|skip|todo)\s*\(/gm) || []).length
+      + (code.match(/^\s*(?:test|it)\s*\[\s*['"](?:only|skip|todo)['"]\s*\]\s*\(/gm) || []).length;
     if (phaseCount < 3) {
       singleSourceProblems.push(`${script}: t.test('phase: 子测试只有 ${phaseCount} 个（<3，#227.4：每支至少 3 个阶段子测试）`);
     }
