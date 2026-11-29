@@ -23,7 +23,7 @@ import { test, afterEach } from 'node:test';
 
 import {
   MarketError, MCP_LIMITS, installCapability, listCapabilitiesForFde, listMcpServersForFde, listSlots, publishItem,
-  resolveMcpServersForFde, setCapabilityEnabled, setItemState, setSlotValues, updateItem, validateBundle,
+  missingRequiredSlotsForEnable, resolveMcpServersForFde, setCapabilityEnabled, setItemState, setSlotValues, updateItem, validateBundle,
   validateMcpFields,
 } from '../src/market.js';
 
@@ -795,4 +795,29 @@ test('#946 3b 启用闸：platform 条目非必填槽缺文件不拦（只有 re
   await installCapability({ pool, config, fde, slug: 'platopt' });
   const ok = await setCapabilityEnabled({ pool, fde, slug: 'platopt', enabled: true, config });
   assert.equal(ok.enabled, true, '非必填槽无文件不该拦住启用');
+});
+
+test('#946 3b 启用闸（fail-closed）：retired 的平台条目查不到凭据条目 ⇒ 必填槽按「全缺」拦下', async () => {
+  // 评审 `cp-2611300309-88b8cw` 必修①：`listPlatformCredentials` 只列 published，
+  // 而 `setCapabilityEnabled` 不检查状态 ⇒ 旧写法在查不到 entry 时回 `[]` ⇒ 放行。
+  const calls = [];
+  const pool = {
+    query: async (sql, params) => {
+      calls.push({ sql: String(sql), params });
+      const text = String(sql);
+      if (/FROM capability_params WHERE item_id = \$1 AND required/.test(text)) {
+        return { rows: [{ name: 'API_TOKEN' }] };
+      }
+      if (/FROM capability_items WHERE slug = ANY/.test(text)) return { rows: [] };  // retired ⇒ 列不出来
+      if (/kind = 'mcp' AND state = 'published' AND manifest->>'resident' = 'platform'/.test(text)) return { rows: [] };  // retired ⇒ 列不出来
+      throw new Error(`未预期 SQL：${text.slice(0, 70)}`);
+    },
+  };
+  const missing = await missingRequiredSlotsForEnable({
+    pool,
+    item: { id: 'item-retired', slug: 'gone', manifest: { resident: 'platform' } },
+    fdeId: 'fde-1',
+    config: {},
+  });
+  assert.deepEqual(missing, ['API_TOKEN'], `fail-closed：查不到条目 ⇒ 必填槽全缺，实际 ${JSON.stringify(missing)}`);
 });

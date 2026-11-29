@@ -1272,11 +1272,21 @@ export async function getUserItem({ pool, fdeId, slug }) {
  *   · 其余条目：`resolveSlots` 原样（库里值行），一个字节都不动。
  * @returns {Promise<string[]>} 缺失的槽位名数组（空 ⇒ 可启用）
  */
-async function missingRequiredSlotsForEnable({ pool, item, fdeId, config }) {
+export async function missingRequiredSlotsForEnable({ pool, item, fdeId, config }) {
   if (item.manifest?.resident === 'platform') {
     const { items } = await listPlatformCredentials({ pool, credsDir: config?.mcpCredsDir ?? null });
     const entry = items.find((x) => x.slug === item.slug);
-    return (entry?.slots ?? []).filter((s) => s.required && !s.set).map((s) => s.name);
+    // 评审 `cp-2611300309-88b8cw` 必修①：**找不到条目 ⇒ 不能当成「没有缺槽」**。
+    // `listPlatformCredentials` 只列 `state='published'` 的条目；而 `setCapabilityEnabled`
+    // 不检查状态 ⇒ 一个 retired 的平台条目会查不到 entry ⇒ 旧写法回 `[]` ⇒ 启用闸放行。
+    // 这里是**失败即闭**：查不到就按「该条目声明的必填槽全都缺」处理，让启用被拦下。
+    if (!entry) {
+      const declared = (await pool.query(
+        `SELECT name FROM capability_params WHERE item_id = $1 AND required ORDER BY name`,
+        [item.id])).rows.map((r) => r.name);
+      return declared;
+    }
+    return entry.slots.filter((s) => s.required && !s.set).map((s) => s.name);
   }
   const { missing } = await resolveSlots({ pool, itemId: item.id, fdeId });
   return missing;

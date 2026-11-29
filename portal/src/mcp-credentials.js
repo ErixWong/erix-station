@@ -60,8 +60,14 @@ export function resolveCredsDirFor({ credsDir = null, env = process.env, homedir
 }
 
 async function runAudit(audit, pool, payload) {
+  // 评审 `cp-2611300309-88b8cw` 必修②：审计**不许**把已经生效的文件操作变成 API 失败。
+  // 语义：写/删文件是主体，审计是记账；记账失败只能降级为「这条没记上」，
+  // 否则调用方会以为「没设置成功」而界面显示旧状态（文件其实已经变了）。
+  // 与 `admin.js` 的 `recordAdminAudit`（`.catch(() => {})`）同一口径。
   const fn = audit ?? ((a) => auth.audit(pool, a));
-  await fn(payload);
+  try {
+    await fn(payload);
+  } catch { /* 记账失败不影响主体结果 */ }
 }
 
 function credFileExists(fsImpl, dir, slug, slot) {
