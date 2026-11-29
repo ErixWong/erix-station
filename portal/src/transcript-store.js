@@ -57,9 +57,31 @@ async function readRoundRows(client, key) {
   const res = await client.query(
     // 0.16.0 契约（host-upgrade-guide §1 same-round ordering）：同 round 多行必须按持久化
     // 追加序返回，引擎不再二次排序 → 用 append_seq（迁移 0016，恒非空），不再依赖 created_at。
+    //
+    // issue #346：**引擎侧隐藏「起跑前就被取消」的那句用户输入**（全单唯一一处过滤，就在这个共用入口）。
+    // 病：用户在 run 起跑前点停止，那句输入却已在 POST 事务里落了 `messages` + 本表
+    //   （dedupKey `<sessionId>:input:<messageId>`，`messageId` 就是 `messages.id`）；run 虽从未开始，
+    //   下一个 run 组装上文时它照样在场 ⇒ 模型把它当「还没做的待办」重做（真机：`sleep 240` 被重跑）。
+    // 谓词：只滤掉「能映射到一条 `messages.cancelled_at` 非空行」的 `:input:` 轮。两边都是保守的：
+    //   · 非 `:input:` 行（引擎控制行 / 轮记录）`split_part` 返回空串，永远碰不到 uuid ⇒ 一律保留；
+    //   · 没有 `messages` 行或该行未被标记 ⇒ `NOT EXISTS` 成立 ⇒ 保留（存量会话逐字不变）。
+    // ⚠ 为什么只这一处、为什么 `loadByDedupKey()` **故意不加同一过滤**（一个取舍，不是漏接）：
+    //   · 本函数是 `load()` 与 `loadRawRows()` 的**唯一** SELECT（上面 #501 的不变式：两者必须看到
+    //     同一本账，否则上游 `foldMessageRows(loadRawRows()) === load()` 当场失效）——多一处 SQL 就漂一处。
+    //   · `loadByDedupKey()`（见 `createSessionTranscriptStore`）走的是 `readStoredRecord()` 那条点查，它是
+    //     `appendUserTurn` 的**幂等判据**：用户拿同一 `messageId` 重发时，必须仍能查到自己那一行
+    //     ⇒ 返回 HIT、不重轮。若给它加同一过滤，被取消的那句会变成「从未说过」，重发就**又多插一行**（
+    //     并把上一轮引擎的回复错位接到新 run 上）——那是用 #346 的皮换一个 #333 M2 的回归，不干净。
+    //     取舍：幂等面照旧可见，只有**交给引擎的上文**看不见 ⇒ 既不会重做，也不会重复插行。
+    //   · `loadMaxRound()` 同理不过滤（它只给「下一个 round 从几号起」，多一个空号比复用旧号安全）。
     `SELECT round, dedup_key, record
        FROM transcript_rounds
       WHERE transcript_key = $1
+        AND NOT EXISTS (
+          SELECT 1 FROM messages m
+           WHERE m.cancelled_at IS NOT NULL
+             AND m.id::text = split_part(transcript_rounds.dedup_key, ':input:', 2)
+        )
       ORDER BY round, append_seq`,
     [key],
   );

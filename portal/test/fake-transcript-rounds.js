@@ -29,13 +29,25 @@
 const norm = (sql) => String(sql).replace(/\s+/g, ' ').trim();
 
 /**
+ * PostgreSQL `split_part(str, delim, n)` 的语义：无分隔符 ⇒ 空串；有 ⇒ 第 n-1 与第 n 个分隔符之间
+ * 那一段（只出现一次时 = 后面的全部）。自己解析而不是 `str.split(delim)[n-1]`：分隔符出现多次时
+ * 两者不一致，而 #346 的引擎侧过滤谓词用的就是 `split_part`。导出是为了各 fake 共用一份。 */
+export function splitPart(value, delim, n = 2) {
+  const parts = String(value ?? '').split(delim);
+  return parts[n - 1] ?? '';
+}
+
+/**
  * @param {object} [options]
  * @param {Array<object>} [options.rows] 预先种子的行（真列名形状）；缺省空表
  * @param {() => number} [options.clock] append_seq/自增 id 的计数器（缺省内部自增）
  */
-export function fakeTranscriptRounds({ rows = [], clock = null } = {}) {
+export function fakeTranscriptRounds({ rows = [], clock = null, cancelledMessageIds = [] } = {}) {
   let seq = 0;
   const next = () => (clock ? clock() : (seq += 1));
+  // issue #346：`messages.cancelled_at` 非空的那批 messageId（引擎侧过滤的输入集）。
+  // 缺省为空 ⇒ 既有调用方一字不改、行为逐字不变。
+  const cancelledMessages = new Set(cancelledMessageIds);
   const state = {
     rows,
     /** `INSERT` 语句被执行的次数（含被 ON CONFLICT 跳过的）——「有没有发第二笔写」的断言面。 */
@@ -131,7 +143,16 @@ export function fakeTranscriptRounds({ rows = [], clock = null } = {}) {
         .sort((a, b) => (Number(a.round) - Number(b.round))
           || (Number(a.append_seq ?? a.created_at ?? 0) - Number(b.append_seq ?? b.created_at ?? 0)))
         .map((r) => ({ round: r.round, dedup_key: r.dedup_key, record: r.record }));
-      return { rows, rowCount: rows.length };
+      // issue #346 引擎侧过滤的仿真。谓词从 SQL 文本里读（变异支点）：产品没写 `NOT EXISTS`/`split_part`
+      // 就不仿真 ⇒ 「被取消的那轮不得交给引擎」那条断言会红，而不是「fake 永远替产品过滤」的假绿。
+      const filtersCancelled = /NOT EXISTS/i.test(s) && /FROM messages\b/i.test(s)
+        && /split_part/i.test(s) && s.includes("':input:'");
+      if (!filtersCancelled) return { rows, rowCount: rows.length };
+      const kept = rows.filter((r) => !(
+        String(r.dedup_key ?? '').includes(':input:')
+        && cancelledMessages.has(splitPart(r.dedup_key, ':input:', 2))
+      ));
+      return { rows: kept, rowCount: kept.length };
     }
 
     // ---- 点查/撞键读回（loadByDedupKey 与 appendRound 的读面是同一条 SQL）----
