@@ -1,0 +1,384 @@
+// portal/test/mcp-hub.test.js —— 平台侧 MCP 进程池的判据（issue #946 阶段 2a，契约 docs/design/mcp-integration.md §形态③）
+//
+// 覆盖：
+//   HA-1 授权判据四格（未安装 / enabled=false / 非 published / 非 mcp ⇒ 拒绝，且 reason 是稳定名字）
+//   HA-2 懒启动 + 常驻复用（两次调用同一 pid，假 server 计数 2）
+//   HA-3 崩溃自动重启（第一次调用后自杀 ⇒ 下一次调用重新起来并成功）
+//   HA-4 凭据注入子进程 env，但**不出现在结果正文/错误体**（哨兵值断言）
+//   HA-5 必需凭据缺失 ⇒ 不 spawn、错误里只有槽位名
+//   HA-6 启动失败 ⇒ 指数退避闸门（第二次直接 `mcp_backoff`，零 spawn）
+//   HA-7 调用超时 ⇒ `mcp_call_timeout`（短超时注入，不真等 60 s）
+//   HA-8 `health()` 形状 + `shutdown()` 真回收进程组
+//   HA-9 子进程 env 白名单（平台 `ERIX_*` 不外泄给第三方 server）
+//
+// 不碰真实 DB：`HubFakePool` 只认本文件用到的三条 SQL 形状，遇到不认识的直接抛（缺 handler 不许静默）。
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import test, { afterEach } from 'node:test';
+
+import {
+  DENY_REASONS, HUB_ERRORS, HTTP_STATUS_FOR_HUB_ERROR, STDIO_ENV_ALLOWLIST,
+  authorizeMcpCall, buildStdioEnv, createMcpHub, credFilePath, readSlotCredentials, resolveCredsDir,
+} from '../src/mcp-hub.js';
+
+const FAKE_SERVER = fileURLToPath(new URL('./fake-mcp-server.js', import.meta.url));
+const SENTINEL = 'SENTINEL-CRED-9f3c1a7b';
+
+// ---- 夹具生命周期：mkdtemp 与注册 rm 必须同条用例闭环（#880 口径，同 market-mcp.test.js） ----
+const tmpDirs = [];
+function mkTmp(tag) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), `mcp-hub-${tag}-`));
+  tmpDirs.push(dir);
+  return dir;
+}
+const hubs = [];
+afterEach(async () => {
+  while (hubs.length > 0) {
+    const hub = hubs.pop();
+    await hub.shutdown().catch(() => {});
+  }
+  while (tmpDirs.length > 0) fs.rmSync(tmpDirs.pop(), { recursive: true, force: true, maxRetries: 3 });
+});
+
+function trackedHub(opts) {
+  const hub = createMcpHub(opts);
+  hubs.push(hub);
+  return hub;
+}
+
+// ---------------------------------------------------------------------------
+// fake pool：只认 loadServerSpec / authorizeMcpCall 的 SQL 形状
+// ---------------------------------------------------------------------------
+class HubFakePool {
+  constructor({ items = [] } = {}) {
+    this.items = items;   // [{id, slug, kind, state, manifest, slots, installs:[{fde_id, enabled}]}]
+    this.queries = [];
+  }
+
+  item(slug) { return this.items.find((i) => i.slug === slug); }
+
+  async query(sql, params = []) {
+    const s = String(sql).replace(/\s+/g, ' ').trim();
+    this.queries.push({ sql: s, params });
+    if (/^SELECT id, slug, kind, state, manifest FROM capability_items WHERE slug = \$1$/.test(s)) {
+      const it = this.item(params[0]);
+      if (!it) return { rows: [] };
+      return { rows: [{ id: it.id, slug: it.slug, kind: it.kind, state: it.state, manifest: it.manifest }] };
+    }
+    if (/^SELECT name, inject, required FROM capability_params WHERE item_id = \$1 ORDER BY name$/.test(s)) {
+      const it = this.items.find((i) => i.id === params[0]);
+      return { rows: (it?.slots ?? []).map((sl) => ({ name: sl.name, inject: sl.inject, required: sl.required })) };
+    }
+    if (s.includes('FROM capability_items i') && s.includes('LEFT JOIN fde_capability_installs')) {
+      const [slug, fdeId] = params;
+      const it = this.item(slug);
+      if (!it) return { rows: [] };
+      const inst = (it.installs ?? []).find((x) => x.fde_id === fdeId);
+      return {
+        rows: [{
+          id: it.id,
+          slug: it.slug,
+          kind: it.kind,
+          state: it.state,
+          no_install_row: inst === undefined,
+          installed_and_enabled: inst !== undefined && inst.enabled === true,
+        }],
+      };
+    }
+    throw new Error(`HubFakePool: 未预期的 SQL：${s}`);
+  }
+}
+
+/** 造一条 mcp 条目（默认已发布、已安装且启用）。 */
+function mcpItem({ slug = 'acme-search', slots = [], manifest = {}, state = 'published', installs = [{ fde_id: 'fde-1', enabled: true }], flags = [] } = {}) {
+  return {
+    id: `item-${slug}`,
+    slug,
+    kind: 'mcp',
+    state,
+    installs,
+    slots,
+    manifest: {
+      transport: 'stdio',
+      command: process.execPath,
+      args: [FAKE_SERVER, ...flags],
+      ...manifest,
+    },
+  };
+}
+
+function credDirWith(values = {}) {
+  const dir = mkTmp('creds');
+  for (const [name, value] of Object.entries(values)) {
+    fs.writeFileSync(path.join(dir, name), value, { mode: 0o600 });
+  }
+  return dir;
+}
+
+function counterPath(root, name = 'counter') {
+  return path.join(root, `${name}.count`);
+}
+
+function readCounter(file) {
+  try {
+    return fs.readFileSync(file, 'utf8').trim().split('\n').filter((x) => x !== '').length;
+  } catch {
+    return 0;
+  }
+}
+
+/**
+ * 等一个 pid 真的消失（父进程会自动 reap ⇒ `kill(pid,0)` 抛 ESRCH）。
+ * 为什么需要它：假 server 的自杀是「把回包 flush 完再退」，而下一次调用可能
+ * 在同一个事件轮里就把帧写到那个**将死**的 stdin 上（libuv 的 poll 可以抢在 timer 前）
+ * ⇒ 不等旧进程死透就断言「下次调用是新进程」会随机红。
+ */
+async function waitForGone(pid, timeoutMs = 3000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      process.kill(pid, 0);
+    } catch {
+      return true;
+    }
+    await new Promise((r) => setTimeout(r, 10));
+  }
+  return false;
+}
+
+// ---------------------------------------------------------------------------
+// HA-1 授权判据
+// ---------------------------------------------------------------------------
+test('HA-1 授权判据：三条全成立才放行，否则给出稳定 reason', async () => {
+  const ok = mcpItem({ slug: 'ok-srv' });
+  const pool = new HubFakePool({
+    items: [
+      ok,
+      mcpItem({ slug: 'no-install', installs: [] }),
+      mcpItem({ slug: 'disabled', installs: [{ fde_id: 'fde-1', enabled: false }] }),
+      mcpItem({ slug: 'draft', state: 'draft' }),
+      { ...mcpItem({ slug: 'a-skill' }), kind: 'skill' },
+    ],
+  });
+
+  assert.deepEqual(await authorizeMcpCall({ pool, fdeId: 'fde-1', slug: 'ok-srv' }),
+    { allowed: true, itemId: 'item-ok-srv', slug: 'ok-srv' });
+  assert.deepEqual((await authorizeMcpCall({ pool, fdeId: 'fde-1', slug: 'no-install' })).reason,
+    DENY_REASONS.NOT_INSTALLED);
+  assert.deepEqual((await authorizeMcpCall({ pool, fdeId: 'fde-1', slug: 'disabled' })).reason,
+    DENY_REASONS.DISABLED);
+  assert.deepEqual((await authorizeMcpCall({ pool, fdeId: 'fde-1', slug: 'draft' })).reason,
+    DENY_REASONS.NOT_PUBLISHED);
+  assert.deepEqual((await authorizeMcpCall({ pool, fdeId: 'fde-1', slug: 'a-skill' })).reason,
+    DENY_REASONS.NOT_MCP);
+  assert.deepEqual((await authorizeMcpCall({ pool, fdeId: 'fde-1', slug: 'ghost' })).reason,
+    DENY_REASONS.ITEM_NOT_FOUND);
+  // 别的 FDE 装了不算数（必须是**这个** FDE 的行）
+  assert.deepEqual((await authorizeMcpCall({ pool, fdeId: 'fde-9', slug: 'ok-srv' })).reason,
+    DENY_REASONS.NOT_INSTALLED);
+});
+
+// ---------------------------------------------------------------------------
+// HA-2 懒启动 + 常驻复用
+// ---------------------------------------------------------------------------
+test('HA-2 懒启动并常驻复用：两次调用打在同一个进程上', async () => {
+  const root = mkTmp('reuse');
+  const counter = counterPath(root);
+  const pool = new HubFakePool({ items: [mcpItem({ flags: ['--counter', counter] })] });
+  const hub = trackedHub({ pool, credsDir: credDirWith(), callTimeoutMs: 5000, closeGraceMs: 20 });
+
+  assert.deepEqual(hub.health('acme-search'), { state: 'absent', lastErrorCode: null, lastSeenAt: null });
+  const r1 = await hub.callTool({ slug: 'acme-search', tool: 'echo', args: { q: 'a' } });
+  const pid1 = hub.health('acme-search').pid;
+  const r2 = await hub.callTool({ slug: 'acme-search', tool: 'echo', args: { q: 'b' } });
+  const pid2 = hub.health('acme-search').pid;
+
+  assert.ok(Number.isInteger(pid1) && pid1 > 0, `期望有 pid，实际 ${String(pid1)}`);
+  assert.equal(pid2, pid1, '第二次调用必须复用同一个常驻进程');
+  assert.match(JSON.stringify(r1), /calls=1/);
+  assert.match(JSON.stringify(r2), /calls=2/);
+  assert.equal(readCounter(counter), 2);
+  assert.equal(hub.health('acme-search').state, 'ready');
+  assert.ok(typeof hub.health('acme-search').lastSeenAt === 'string');
+});
+
+// ---------------------------------------------------------------------------
+// HA-3 崩溃自动重启
+// ---------------------------------------------------------------------------
+test('HA-3 崩溃后下一次调用自动重启成功（不是在本次调用里重试）', async () => {
+  const root = mkTmp('crash');
+  const counter = counterPath(root);
+  const pool = new HubFakePool({
+    items: [mcpItem({ flags: ['--counter', counter, '--suicide-after', '1'] })],
+  });
+  const hub = trackedHub({ pool, credsDir: credDirWith(), callTimeoutMs: 5000, closeGraceMs: 20 });
+
+  const first = await hub.callTool({ slug: 'acme-search', tool: 'echo', args: {} });
+  const pid1 = hub.health('acme-search').pid;
+  assert.match(JSON.stringify(first), /calls=1/);
+  assert.ok(await waitForGone(pid1), `假 server 应在回完第一帧后自杀（pid=${String(pid1)}）`);
+  // 进程已死但条目还在 ⇒ `health` 必须如实报 `exited`（不能继续报 `ready`）
+  assert.equal(hub.health('acme-search').state, 'exited');
+
+  // 假 server 回完第一帧就自杀；下一次调用必须自己把它重新拉起来（新 pid、计数从 1 重新开始）
+  const second = await hub.callTool({ slug: 'acme-search', tool: 'echo', args: {} });
+  const pid2 = hub.health('acme-search').pid;
+  assert.match(JSON.stringify(second), /calls=1/, '重启后是个新进程，假 server 的调用计数应归零');
+  assert.notEqual(pid2, pid1, `重启必须换新进程（pid1=${String(pid1)} pid2=${String(pid2)}）`);
+  assert.equal(hub.health('acme-search').state, 'ready');
+  assert.equal(hub.health('acme-search').lastErrorCode, null);
+  assert.equal(readCounter(counter), 2, '两次调用各打一次上游（崩溃的那次没有第二次尝试）');
+});
+
+// ---------------------------------------------------------------------------
+// HA-4 凭据注入但不外流
+// ---------------------------------------------------------------------------
+test('HA-4 凭据只进子进程 env：注入得到证明，且不出现在结果正文与错误体里', async () => {
+  const root = mkTmp('cred');
+  const counter = counterPath(root);
+  const outbox = path.join(root, 'outbox');
+  const creds = credDirWith({ 'acme-search.API_TOKEN': SENTINEL });
+  const pool = new HubFakePool({
+    items: [mcpItem({
+      slots: [{ name: 'API_TOKEN', inject: 'env', required: true }],
+      flags: ['--counter', counter, '--outbox', outbox, '--cred-slot', 'API_TOKEN',
+        '--leak-stderr'],
+    })],
+  });
+  const hub = trackedHub({ pool, credsDir: creds, callTimeoutMs: 5000, closeGraceMs: 20 });
+
+  const result = await hub.callTool({ slug: 'acme-search', tool: 'echo', args: {} });
+  // ① 注入成立：子进程真的看见了这个 env（值只落在测试自己的 outbox 文件里）
+  assert.equal(fs.readFileSync(outbox, 'utf8'), `API_TOKEN=${SENTINEL}`);
+  // ② 结果正文里没有值
+  assert.ok(!JSON.stringify(result).includes(SENTINEL), `结果正文不得含凭据：${JSON.stringify(result)}`);
+  assert.match(JSON.stringify(result), /slot=API_TOKEN present=true/);
+
+  // ③ 死在途：假 server 把凭据值漏进 stderr，而错误消息会带 stderr 尾巴 ⇒
+  //    脱敏必须把它替成 `***API_TOKEN`：错误体里不得出现真值。
+  await hub.callTool({ slug: 'acme-search', tool: 'echo', args: {} });   // 第二次：顺带证明复用正常
+  const err = await hub.callTool({ slug: 'acme-search', tool: 'die', args: {} }).then(() => null, (e) => e);
+  assert.equal(err?.code, HUB_ERRORS.UNREACHABLE);
+  const message = String(err?.message ?? '');
+  assert.ok(message.includes('***API_TOKEN'), `脱敏未生效（应看到 ***API_TOKEN）：${message}`);
+  assert.ok(!JSON.stringify(hub.health('acme-search')).includes(SENTINEL), '条目状态里也不得存着值');
+  assert.ok(!message.includes(SENTINEL), `错误消息不得含凭据值：${message}`);
+});
+
+test('HA-5 必需凭据缺失 ⇒ 不 spawn，错误里只有槽位名', async () => {
+  const root = mkTmp('nocred');
+  const counter = counterPath(root);
+  const pool = new HubFakePool({
+    items: [mcpItem({
+      slots: [{ name: 'API_TOKEN', inject: 'env', required: true }],
+      flags: ['--counter', counter],
+    })],
+  });
+  const hub = trackedHub({ pool, credsDir: credDirWith(), callTimeoutMs: 5000, closeGraceMs: 20 });
+
+  await assert.rejects(() => hub.callTool({ slug: 'acme-search', tool: 'echo', args: {} }),
+    (err) => err.code === HUB_ERRORS.CREDS_MISSING);
+  assert.equal(readCounter(counter), 0, '缺凭据不许把进程拉起来（零上游请求）');
+  assert.equal(hub.health('acme-search').lastErrorCode, HUB_ERRORS.CREDS_MISSING);
+});
+
+// ---------------------------------------------------------------------------
+// HA-6 启动失败退避
+// ---------------------------------------------------------------------------
+test('HA-6 启动失败 ⇒ 退避闸门拦住第二次（零 spawn），有上限', async () => {
+  const root = mkTmp('backoff');
+  const counter = counterPath(root);
+  const pool = new HubFakePool({ items: [mcpItem({ flags: ['--counter', counter, '--start-fail'] })] });
+  const hub = trackedHub({
+    pool, credsDir: credDirWith(), callTimeoutMs: 5000, closeGraceMs: 20,
+    backoffBaseMs: 100_000,          // 故意给一个很长的退避：闸门必须拦得住
+    backoffMaxMs: 400_000,
+  });
+
+  const e1 = await hub.callTool({ slug: 'acme-search', tool: 'echo', args: {} })
+    .then(() => null, (err) => err);
+  assert.equal(e1?.code, HUB_ERRORS.UNREACHABLE, '第一次是启动失败（不是退避）');
+
+  const e2 = await hub.callTool({ slug: 'acme-search', tool: 'echo', args: {} })
+    .then(() => null, (err) => err);
+  assert.equal(e2?.code, HUB_ERRORS.BACKOFF, '退避窗口内的第二次调用必须直接拒，不再 spawn');
+  assert.equal(HTTP_STATUS_FOR_HUB_ERROR[e2.code], 429);
+  assert.equal(readCounter(counter), 0, '假 server 一起就退，counter 恒 0；退避闸门不得让它被反复 spawn');
+  assert.equal(hub.health('acme-search').lastErrorCode, HUB_ERRORS.BACKOFF);
+});
+
+// ---------------------------------------------------------------------------
+// HA-7 超时
+// ---------------------------------------------------------------------------
+test('HA-7 调用超时 ⇒ mcp_call_timeout，并回收挂住的进程', async () => {
+  const root = mkTmp('hang');
+  const counter = counterPath(root);
+  const pool = new HubFakePool({ items: [mcpItem({ flags: ['--counter', counter, '--hang'] })] });
+  const hub = trackedHub({ pool, credsDir: credDirWith(), callTimeoutMs: 300, closeGraceMs: 20 });
+
+  const err = await hub.callTool({ slug: 'acme-search', tool: 'echo', args: {} }).then(() => null, (e) => e);
+  assert.equal(err?.code, HUB_ERRORS.TIMEOUT);
+  assert.equal(HTTP_STATUS_FOR_HUB_ERROR[err.code], 504);
+  assert.equal(readCounter(counter), 1, '挂住的进程确实收到过一次请求（不是没发出去）');
+  assert.equal(hub.health('acme-search').state, 'failed');
+});
+
+// ---------------------------------------------------------------------------
+// HA-8 health 形状 + shutdown 真回收
+// ---------------------------------------------------------------------------
+test('HA-8 shutdown 回收进程组，health 形状稳定', async () => {
+  const root = mkTmp('shutdown');
+  const pool = new HubFakePool({ items: [mcpItem({ flags: ['--counter', counterPath(root)] })] });
+  const hub = trackedHub({ pool, credsDir: credDirWith(), callTimeoutMs: 5000, closeGraceMs: 50 });
+  hubs.pop();   // 本条自己负责关
+
+  await hub.callTool({ slug: 'acme-search', tool: 'echo', args: {} });
+  const pid = hub.health('acme-search').pid;
+  assert.ok(Number.isInteger(pid));
+  const h = hub.health('acme-search');
+  assert.deepEqual(Object.keys(h).sort(), ['lastErrorCode', 'lastSeenAt', 'pid', 'state']);
+
+  await hub.shutdown();
+  await new Promise((r) => setTimeout(r, 120));
+  let alive = true;
+  try {
+    process.kill(pid, 0);
+  } catch {
+    alive = false;
+  }
+  assert.equal(alive, false, `shutdown 之后 pid=${String(pid)} 必须已退出（进程组整组回收）`);
+  assert.deepEqual(hub.health('acme-search'), { state: 'absent', lastErrorCode: null, lastSeenAt: null });
+  await hub.shutdown();   // 幂等
+});
+
+// ---------------------------------------------------------------------------
+// HA-9 env 白名单
+// ---------------------------------------------------------------------------
+test('HA-9 子进程 env 白名单：平台身份不外泄，只有声明过的 env 槽位进得去', () => {
+  const env = buildStdioEnv({
+    spec: { slots: [{ name: 'API_TOKEN', inject: 'env' }, { name: 'X_HDR', inject: 'header' }] },
+    values: { API_TOKEN: 'v1', X_HDR: 'v2' },
+    baseEnv: { PATH: '/usr/bin', HOME: '/home/x', ERIX_FDE_TOKEN: 'secret', STATION_DB_URL: 'postgres://x', LANG: 'en_US.UTF-8' },
+  });
+  assert.deepEqual(env, { PATH: '/usr/bin', HOME: '/home/x', LANG: 'en_US.UTF-8', API_TOKEN: 'v1' });
+  assert.ok(!('ERIX_FDE_TOKEN' in env) && !('STATION_DB_URL' in env));
+  assert.deepEqual([...STDIO_ENV_ALLOWLIST], ['PATH', 'HOME', 'LANG', 'TZ', 'TMPDIR']);
+});
+
+test('HA-9b 凭据目录与文件名的口径（env 覆盖 / ~ 展开 / <slug>.<slot>）', () => {
+  assert.equal(resolveCredsDir({}, '/home/u'), path.join('/home/u', '.config', 'mcp', 'creds'));
+  assert.equal(resolveCredsDir({ MCP_CREDS_DIR: '/srv/creds' }, '/home/u'), '/srv/creds');
+  assert.equal(resolveCredsDir({ MCP_CREDS_DIR: '~/elsewhere' }, '/home/u'), '/home/u/elsewhere');
+  assert.equal(credFilePath('/srv/creds', 'acme', 'API_TOKEN'), '/srv/creds/acme.API_TOKEN');
+  // 只裁行尾换行，不裁值本体（`echo > file` 会留一个 \n）
+  const dir = mkTmp('trim');
+  const file = path.join(dir, 'acme.API_TOKEN');
+  fs.writeFileSync(file, `${SENTINEL}\n`);
+  assert.deepEqual(readSlotCredentials({ dir, slug: 'acme', slots: [{ name: 'API_TOKEN' }] }),
+    { values: { API_TOKEN: SENTINEL }, missing: [] });
+  assert.deepEqual(readSlotCredentials({ dir, slug: 'acme', slots: [{ name: 'NOPE' }] }),
+    { values: {}, missing: ['NOPE'] }, 'missing 只含槽位名，不含值');
+});
