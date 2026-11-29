@@ -161,6 +161,24 @@ export interface SystemMetrics {
    * `points` 没数（`points` 照常是历史点）；反之 `seriesError` 非空也不代表 `disks` 没数——两格互不蕴含。
    */
   disksError: string | null;
+  /**
+   * 能力调用（hub 代打）计数快照（#946 阶段 3d，**additive**）。
+   * 口径硬约束：这是**平台侧执行面（hub）**的计数，**不含** FDE 容器内 stdio MCP 的调用。
+   * 缺失 / 旧后端 ⇒ 全 0 与 `{}`（`emptyCapabilities()`），**不是 undefined**，渲染端可直取。
+   */
+  capabilities: SystemCapabilities;
+}
+
+/**
+ * 能力调用计数 DTO（#946 3c 的后端快照在前端的镜像）。`hub` 是唯一有计数能力的面（形态③代打）。
+ * `calls.ok/error` 与两张分布表都是「拿不到 ⇒ 0 / `{}`」，绝不留 undefined（直取路径不炸）。
+ */
+export interface SystemCapabilities {
+  hub: {
+    calls: { ok: number; error: number };
+    byErrorClass: Record<string, number>;
+    denied: Record<string, number>;
+  };
 }
 
 // ── 归一化原语 ──────────────────────────────────────────────────────────────────────────
@@ -387,6 +405,46 @@ function normalizeDisks(raw: unknown): { disks: DiskSeriesRow[]; dropped: number
   return { disks, dropped };
 }
 
+/** 非负计数：脏 / 负 / 缺 ⇒ `0`（计数语义：「没数」就是 0，与「未知」不同——这里没有未知这一档）。 */
+function countOrZero(value: unknown): number {
+  const n = nonNegativeOrNull(value);
+  return n === null ? 0 : Math.trunc(n);
+}
+
+/** 计数分布表：逐键收成 `{ [key]: number }`；键必须是非空字符串，值走 `countOrZero`；脏条目丢弃。 */
+function countMap(raw: unknown): Record<string, number> {
+  const record = recordOf(raw);
+  if (record === null) return {};
+  const out: Record<string, number> = {};
+  for (const key of Object.keys(record)) {
+    const label = stringOrNull(key);
+    if (label === null) continue;
+    out[label] = countOrZero(record[key]);
+  }
+  return out;
+}
+
+/** 空能力计数（旧后端缺 `capabilities` / 整格脏 ⇒ 全 0 与 `{}`，**不是 undefined**）。 */
+export function emptyCapabilities(): SystemCapabilities {
+  return { hub: { calls: { ok: 0, error: 0 }, byErrorClass: {}, denied: {} } };
+}
+
+/** `capabilities` → DTO。缺 `capabilities` / 缺 `hub` / 脏 ⇒ `emptyCapabilities()`（旧后端不崩）。 */
+export function normalizeCapabilities(raw: unknown): SystemCapabilities {
+  const root = recordOf(raw);
+  if (root === null) return emptyCapabilities();
+  const hub = recordOf(root.hub);
+  if (hub === null) return emptyCapabilities();
+  const calls = recordOf(hub.calls) ?? {};
+  return {
+    hub: {
+      calls: { ok: countOrZero(calls.ok), error: countOrZero(calls.error) },
+      byErrorClass: countMap(hub.byErrorClass),
+      denied: countMap(hub.denied),
+    },
+  };
+}
+
 /** 端点响应 → DTO。入参 `unknown`：服务端换形、桩给半截、字段脏值都不许炸，也不许猜。 */
 export function normalizeSystemMetrics(raw: unknown): SystemMetrics {
   const root = recordOf(raw) ?? {};
@@ -405,6 +463,8 @@ export function normalizeSystemMetrics(raw: unknown): SystemMetrics {
     seriesError,
     // 与 `seriesError` 同样的三态：缺失 / 空串 ⇒ `null`，原因串 ⇒ 原样；**独立**于 `seriesError`。
     disksError,
+    // 能力调用计数（#946 3d，additive）：缺字段 / 旧后端 ⇒ 全 0 与 `{}`，渲染端可直取不炸。
+    capabilities: normalizeCapabilities(root.capabilities),
   };
 }
 

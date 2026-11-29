@@ -1806,6 +1806,17 @@ export const en = {
       diskDropped: '{count} disk row(s) had an unrecognized shape and were dropped',
       caveat: 'Scope: these are **host** readings (read from /proc and statfs inside the portal container, not cgroup-scoped), effective range {range}; they are not the usage of each FDE container.',
     },
+    // Capability-call counts (views/AdminSystemView.vue, #946 phase 3d; additive field of docs/api/portal.md §4.20).
+    // Hard scope: these count the PLATFORM-SIDE execution surface (hub) only, and EXCLUDE stdio MCP calls
+    // made inside FDE containers — the UI must say so, or readers misread it as all-platform MCP volume.
+    metrics: {
+      capabilitiesTitle: 'Capability calls (hub proxy)',
+      callsLabel: 'hub calls (success / error)',
+      byErrorClassLabel: 'By error class',
+      deniedLabel: 'By policy denial',
+      empty: 'None yet',
+      scopeNote: 'Scope: these count the platform-side execution surface (hub) only, and exclude stdio MCP calls made inside FDE containers. They are in-process counters of this portal process: not aggregated across replicas, and reset to zero on restart.',
+    },
     llm: {
       sectionTitle: 'LLM providers',
       emptyProviders: 'No providers yet; add one below.',
