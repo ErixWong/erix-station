@@ -585,3 +585,68 @@ test('#950④ 组长自然退出 ⇒ **当场**对整组补 SIGKILL 并摘掉 pg
   assert.deepEqual(killed, [[-4343, 'SIGKILL']],
     `pgid 必须已摘除，shutdown 不得再打同一组，实际 ${JSON.stringify(killed)}`);
 });
+
+test('#950⑥ 旧代子进程的 exit 回调迟到 ⇒ 不许碰新一代（否则误杀新组、删掉新代的 live 记录）', async () => {
+  const { EventEmitter } = await import('node:events');
+  const killed = [];
+  const mk = (pid) => {
+    const c = new EventEmitter();
+    c.pid = pid;
+    c.stdin = { end() {}, write() {}, writable: true };
+    const st = () => {
+      const s = new EventEmitter();
+      s.setEncoding = () => {};
+      s.destroy = () => {};
+      return s;
+    };
+    c.stdout = st();
+    c.stderr = st();
+    c.kill = () => {};
+    return c;
+  };
+  const first = mk(5001);
+  const second = mk(5002);
+  const queue = [first, second];
+
+  const pool = new HubFakePool({ items: [mcpItem({})] });
+  const hub = createMcpHub({
+    credsDir: credDirWith({}),
+    log: () => {},
+    pool,
+    spawnImpl: () => queue.shift(),
+    killImpl: (pid, sig) => { killed.push([pid, sig]); },
+    closeGraceMs: 1,
+    backoffBaseMs: 0,      // 退避窗口置 0：让第二次调用立刻重启，不 sleep
+    callTimeoutMs: 60_000,
+  });
+
+  // 第一代：起来、握手不回 ⇒ 停在「已 spawn」
+  const p1 = hub.callTool({ slug: 'acme-search', tool: 'echo', args: {} }).catch(() => 'rejected');
+  await new Promise((r) => setImmediate(r));
+  assert.equal(hub.health('acme-search').pid, 5001, '第一代应已登记');
+
+  // 第一代死掉 ⇒ 条目 failed（dead() 当场扫组：-5001 SIGKILL）
+  first.emit('exit', 1, null);
+  await p1;
+  assert.deepEqual(killed, [[-5001, 'SIGKILL']], `第一代退出应扫自己的组，实际 ${JSON.stringify(killed)}`);
+
+  // 第二代：同一 slug 重启
+  const p2 = hub.callTool({ slug: 'acme-search', tool: 'echo', args: {} }).catch(() => 'rejected');
+  await new Promise((r) => setImmediate(r));
+  assert.equal(hub.health('acme-search').pid, 5002, `第二代应已登记，实际 ${JSON.stringify(hub.health('acme-search'))}`);
+
+  // **迟到的旧代 exit**：这正是跨代误杀入口
+  first.emit('exit', 1, null);
+  await new Promise((r) => setImmediate(r));
+  assert.deepEqual(killed, [[-5001, 'SIGKILL']],
+    `旧代回调不得对 -5002 发任何信号，实际 ${JSON.stringify(killed)}`);
+  assert.equal(hub.health('acme-search').pid, 5002, '旧代回调不得抹掉新一代的登记');
+
+  // 新一代仍然可用：它的组长退出时，扫的必须是它自己的组
+  second.emit('exit', 1, null);
+  await new Promise((r) => setImmediate(r));
+  assert.deepEqual(killed, [[-5001, 'SIGKILL'], [-5002, 'SIGKILL']],
+    `新一代退出应扫自己的组，实际 ${JSON.stringify(killed)}`);
+  await p2;
+  await hub.shutdown();
+});

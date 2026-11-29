@@ -454,16 +454,23 @@ export function createMcpHub(options = {}) {
     child.stderr?.on('data', (chunk) => {
       e.stderrTail = appendStderrTail(e.stderrTail, chunk, STDERR_KEEP_BYTES);
     });
+    // 评审 #950 复审⑥：**把清理目标绑到「这一代子进程」**。
+    // `dead`/`error` 是每代 spawn 各自的闭包，但它们读写的是**条目** `e`（跨代共享）。
+    // 若上一代的 `exit` 事件迟到（我们已经 SIGKILL + reset + 重启了新一代），旧回调
+    // 会读到新代的 `e.pid` / `e.ownsGroup` ⇒ **误杀新组**、并把新代的 `live` 记录删掉。
+    // 所以先比 `e.child === child`：条目已经换人 ⇒ 这个回调什么都不做。
+    const myPid = child.pid;
     const dead = (code, signal, prefix) => {
+      if (e.child !== child) return;   // 旧代回调：条目已换人，一个字节都不许改
       e.gone = { code, signal };
-      if (e.pid != null) live.delete(e.pid);
+      if (myPid != null) live.delete(myPid);
       // 评审 #950 复审④：**组长退出的这一刻当场扫一遍整组**，而不是把这个 pgid 留到宿主
       // 退出时再扫。留着的代价是「pgid 在等待期间可能被系统复用 ⇒ 宿主退出时那一发 SIGKILL
       // 打到无关进程组上」，而「只会 ESRCH」并没有保证。当场扫的窗口只有一次 reap 那么长，
       // 扫完立刻置 false ⇒ 这个 pgid 再也不归我们（PID 复用误杀面消失）。
-      if (e.pid != null && e.ownsGroup === true) {
+      if (myPid != null && e.ownsGroup === true) {
         try {
-          killImpl(-e.pid, 'SIGKILL');   // 后代还活着就一起收；整组已空 ⇒ ESRCH
+          killImpl(-myPid, 'SIGKILL');   // 后代还活着就一起收；整组已空 ⇒ ESRCH
         } catch { /* ESRCH：整组已退，正常竞态 */ }
         e.ownsGroup = false;             // 当场扫完 ⇒ 这个 pgid 再也不归我们（复用面消失）
       }
@@ -474,6 +481,7 @@ export function createMcpHub(options = {}) {
     };
     child.on('exit', (code, signal) => dead(code, signal, 'MCP server 进程退出'));
     child.on('error', (err) => {
+      if (e.child !== child) return;   // 同上：旧代回调不许碰条目
       e.gone = { code: null, signal: null };
       settleAll(e, hubError(HUB_ERRORS.UNREACHABLE,
         `MCP 子进程错误：${redactValues(String(err?.message ?? err), e.values)}`));
