@@ -1057,8 +1057,13 @@ const singleSourceProblems = [];
     // 整行注释过滤已足够：块注释的续行都以 `*` 开头，`//` 行整行丢掉。
     const code = raw.split('\n').filter((l) => !/^\s*(\/\/|\*|\/\*)/.test(l)).join('\n');
     const phaseCount = (code.match(/t\.test\(\s*['"`]phase:/g) || []).length;
+    // 顶层测试计数覆盖三种写法：test( / test.only|skip( / test['only'|'skip'](（R3 评审：计算属性会绕过）。
+    // ⚠ 本闸**故意只做文本形状**：它保证的是「有人把阶段并回一坨巨型 test() 会被抓到」，
+    //   不保证 AST 级严谨（行内注释、不按 `*` 排版的块注释、模板串里的代码样文本都可能误计）。
+    //   要升到解析级就得引 JS parser 依赖 —— 为一条形状闸不值，谁要改请先在 #227 说清理由。
     const topLevelTestCount = (code.match(/^\s*test\s*\(/gm) || []).length
-      + (code.match(/^\s*test\.(only|skip)\s*\(/gm) || []).length;
+      + (code.match(/^\s*test\s*\.\s*(?:only|skip)\s*\(/gm) || []).length
+      + (code.match(/^\s*test\s*\[\s*['"](?:only|skip)['"]\s*\]\s*\(/gm) || []).length;
     if (phaseCount < 3) {
       singleSourceProblems.push(`${script}: t.test('phase: 子测试只有 ${phaseCount} 个（<3，#227.4：每支至少 3 个阶段子测试）`);
     }

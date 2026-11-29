@@ -549,10 +549,14 @@ SQL
 - **fail-fast 守卫**（对齐 wp2a 既有 `step` 口径）：外层 `let fatal = null`，每段首行 `if (fatal) { t2.skip(…); return; }`，
   体用 `try/catch` 存首个失败再 `throw`；首个阶段失败后后续阶段**整段 skip**（不在坏前置上继续跑）。末尾 `if (fatal)
   throw fatal` 把失败重抛给原 `catch`（有日志 dump 的支靠它保原行为）。
-- **结构闸（只判形状，不判语义）**：`portal/integration/isolation-negative.mjs` 读五支源码，断言每支
-  `t.test('phase:` 出现行数 **≥3** 且顶层 `^test(` **恰为 1**（巨型 test() 没被拆成多支顶层 test）。
-  它进 `singleSourceProblems` ⇒ `node portal/integration/isolation-negative.mjs --strict` 的 RC 会因此把关；闸只数数量，
-  不审阶段名/断言文案（审文案是全局红线，不写进这里）。
+- **结构闸（只判形状，不判语义）**：`portal/integration/isolation-negative.mjs` 读五支源码，断言
+  `t.test(` + `phase:` 的**出现次数 ≥3**（先丢掉以 `//`、`*`、`/*` 开头的整行；模板串与跨行调用都算数），
+  顶层测试计数**恰为 1**，覆盖 `test(` / `test.only|skip(` / `test['only'|'skip'](` 三种写法（R3 评审：
+  计算属性形态会绕过计数）。**本闸故意只做文本形状**：它保证「有人把阶段并回一坨巨型 `test()` 会
+  被抓」，不保证 AST 级严谨（行内注释、不按 `*` 排版的块注释、模板串里的代码样文本都可能误计）；
+  升到解析级要引 JS parser 依赖，为一条形状闸不值 —— 谁改谁在 #227 说清理由。
+- **这条闸由 `npm test` 跑到**（#227.4 现验：此前 `package.json` 与 CI 都**没引用** `isolation-negative.mjs`，
+  它只在文档里被提过 ⇒ 等于没闸）。现链：`node --test && check-integration-syntax && isolation-negative --strict`。
 - **改形状不代替真跑**：结构闸过 ≠ 真跑过；改动后至少真跑一支，把 TAP 里的 `phase:` 名与 `# tests N` 原样留证。
 
 
