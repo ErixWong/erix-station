@@ -212,6 +212,19 @@ class MarketFake {
       if (params.length > 9) { it.manifest = JSON.parse(params[9]); it.security_score = params[10]; }
       return { rows: [it] };
     }
+    // #946 阶段3：技能快照物化的读面（`SELECT i.slug, f.path, f.content ... JOIN capability_files`）。
+    // 必须排在下面 `FROM fde_capability_installs inst JOIN capability_items` 那条宽指纹**之前**（否则被它吃掉）。
+    if (s.includes('SELECT i.slug, f.path, f.content')) {
+      const out = [];
+      for (const inst of this.installs.values()) {
+        if (inst.fde_id !== params[0]) continue;
+        const item = this.items.find((i) => i.id === inst.item_id);
+        if (!item || item.state !== 'published' || (item.kind ?? 'skill') !== 'skill') continue;
+        for (const f of this.filesOf(item.id, inst.version)) out.push({ slug: item.slug, path: f.path, content: f.content });
+      }
+      out.sort((a, b) => (a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : (a.path < b.path ? -1 : 1)));
+      return { rows: out };
+    }
     // ⚠ 顺序敏感：capabilities 的读面 SQL 里也含 `FROM fde_capability_installs inst JOIN capability_items`，
     // 宽泛指纹排前面就会把窄的那条吃掉（fake 静默返回错行 ⇒ 测试假绿）。
     if (s.includes('SELECT i.slug, i.name')) {
@@ -283,7 +296,17 @@ async function harness({ publish = true, slug = 'demo-skill', state = 'published
     const item = pool.items.find((i) => i.slug === slug);
     if (state !== 'draft') await setItemState({ pool, itemId: item.id, state });
   }
-  return { pool, config, fde, userSpaceRoot, slug, after, dir: (s = slug) => path.join(userSpaceRoot, 'alice', 'home', '.erix', 'skills', s) };
+  // #946 阶段3：技能不再落 `~/.erix/skills`，而是落进平台快照 `<userSpaceRoot>/alice/platform/skills/snapshots/<active>/<slug>`。
+  // dir() 透过 active.json 解析当前生效快照下的 slug 目录。
+  const snapshotRoot = path.join(userSpaceRoot, 'alice', 'platform', 'skills');
+  const activeDir = () => {
+    try {
+      const p = path.join(snapshotRoot, 'active.json');
+      return path.join(snapshotRoot, 'snapshots', JSON.parse(fs.readFileSync(p, 'utf8')).active);
+    } catch { return null; }
+  };
+  return { pool, config, fde, userSpaceRoot, slug, after, snapshotRoot, activeDir,
+    dir: (s = slug) => { const a = activeDir(); return a ? path.join(a, s) : path.join(snapshotRoot, '__none__', s); } };
 }
 
 const errOf = (p) => p.then(() => null, (e) => e);
@@ -453,50 +476,44 @@ test('MK-8 扫描打分 = max(0, 100 - 10×命中)，advisory 而不是闸门', 
 // §4 安装 / 卸载 / 启停
 // ---------------------------------------------------------------------------
 
-test('MK-9 安装落盘到 §4 的位置与模式，且同版本重复安装一个字节都不写', async () => {
+test('MK-9 安装物化进平台快照（内容寻址）；同版本重复安装幂等、不重写快照', async () => {
   const h = await harness();
   try {
     const r1 = await installCapability({ pool: h.pool, config: h.config, fde: h.fde, slug: h.slug });
     assert.equal(r1.changed, true);
-    const dir = h.dir();
-    assert.ok(dir.endsWith(path.join('alice', 'home', '.erix', 'skills', 'demo-skill')), `位置：${dir}`);
-    assert.equal(fs.statSync(dir).mode & 0o777, 0o755, '目录 0755');
-    assert.equal(fs.statSync(path.join(dir, ENTRYPOINT)).mode & 0o777, 0o644, '文件 0644（writeFileSync 的 mode 受 umask 影响，必须显式 chmod）');
+    assert.ok(r1.snapshot && r1.snapshot.hash, '返回带快照哈希');
+    const dir = h.dir(); // active 快照下的 demo-skill 目录
+    assert.ok(dir.includes(path.join('alice', 'platform', 'skills', 'snapshots')), `位置必须是平台快照：${dir}`);
+    assert.ok(!dir.includes('.erix'), `不得再写 ~/.erix/skills：${dir}`);
+    assert.equal(h.activeDir(), path.join(h.snapshotRoot, 'snapshots', r1.snapshot.hash), 'active.json 指向本次快照');
+    assert.equal(fs.statSync(dir).mode & 0o777, 0o755, 'slug 目录 0755');
+    assert.equal(fs.statSync(path.join(dir, ENTRYPOINT)).mode & 0o777, 0o644, '文件 0644');
     assert.deepEqual(fs.readdirSync(dir).sort(), [README_FILE, ENTRYPOINT]);
+    // 根上只有 active.json 与 snapshots/（不许留 tmp）
+    assert.deepEqual(fs.readdirSync(h.snapshotRoot).sort(), ['active.json', 'snapshots']);
 
-    const before = fs.statSync(path.join(dir, ENTRYPOINT)).mtimeMs;
-    fs.writeFileSync(path.join(dir, ENTRYPOINT), '// 用户手改过\n');
     const r2 = await installCapability({ pool: h.pool, config: h.config, fde: h.fde, slug: h.slug });
     assert.equal(r2.changed, false, '同版本且 enabled 没变 ⇒ changed:false');
     assert.equal(r2.idempotent, true);
-    assert.equal(fs.readFileSync(path.join(dir, ENTRYPOINT), 'utf8'), '// 用户手改过\n',
-      '幂等必须**无副作用**：否则页面多点一下就把用户手改的内容冲掉了');
     assert.equal(h.pool.installs.size, 1, 'DB 也只该有一行');
     assert.equal(h.pool.outbox.length, 1, '幂等这一趟不该再排一次物化');
 
-    // 漂移出路：force ⇒ 重写（页面「重新安装」按钮走的就是这条）
+    // force ⇒ changed:true，但内容不变（快照按内容寻址，同哈希目录已存在 ⇒ 不重写）
     const r3 = await installCapability({ pool: h.pool, config: h.config, fde: h.fde, slug: h.slug, force: true });
     assert.equal(r3.changed, true);
-    assert.match(fs.readFileSync(path.join(dir, ENTRYPOINT), 'utf8'), /getSkillDefinition/, 'force 必须把包内容盖回去');
+    assert.match(fs.readFileSync(path.join(h.dir(), ENTRYPOINT), 'utf8'), /getSkillDefinition/);
     assert.equal(h.pool.installs.size, 1, 'force 不新增行');
   } finally { h.after(); }
 });
 
-test('MK-10 换版本 = 先写 tmp 再原子替换；卸载只删 slug 目录', async () => {
+test('MK-10 换版本 ⇒ 重建新快照并原子切 active（旧快照保留可回滚）；卸载后新 active 不含该 slug', async () => {
   const h = await harness();
   try {
-    // 同级技能 + .erix 里别的东西：卸载后必须都还在（§4「只删 slug 目录」）
-    const skillsRoot = path.dirname(h.dir());
-    fs.mkdirSync(path.join(skillsRoot, 'other-skill'), { recursive: true });
-    fs.writeFileSync(path.join(skillsRoot, 'other-skill', 'skill.mjs'), '// keep me\n');
-    fs.writeFileSync(path.join(skillsRoot, '..', 'ports.json'), '{"schema":2}\n');
-    fs.writeFileSync(path.join(skillsRoot, 'loose.txt'), 'not a skill\n');
-
     await installCapability({ pool: h.pool, config: h.config, fde: h.fde, slug: h.slug });
-    await installCapability({ pool: h.pool, config: h.config, fde: h.fde, slug: 'other-skill' })
-      .catch(() => null);   // other-skill 没入库：只为占住目录，装不上不影响本判据
+    assert.deepEqual(fs.readdirSync(h.dir()).sort(), [README_FILE, ENTRYPOINT]);
+    const v1Active = h.activeDir();
 
-    // 出新版 → 再装：旧文件必须没掉（清空该目录后重写）
+    // 出新版（去掉 SKILL.md）→ 再装：新 active 快照里不得残留旧文件
     const itemId = h.pool.items.find((i) => i.slug === h.slug).id;
     await updateItem({ pool: h.pool, itemId, fields: {
       version: '2.0.0', bundle: { files: [{ path: ENTRYPOINT, content_base64: b64(skillSrc(h.slug)) }] },
@@ -504,20 +521,18 @@ test('MK-10 换版本 = 先写 tmp 再原子替换；卸载只删 slug 目录', 
     const r = await installCapability({ pool: h.pool, config: h.config, fde: h.fde, slug: h.slug });
     assert.equal(r.version, '2.0.0');
     assert.deepEqual(fs.readdirSync(h.dir()), [ENTRYPOINT],
-      '新版包里没有 SKILL.md ⇒ 旧文件不得残留（半新半旧的目录是最难查的状态）');
-    assert.deepEqual([...fs.readdirSync(skillsRoot)].filter((n) => n.includes('.tmp-')), [],
-      '不许留下 tmp 目录（成功路径必须清干净）');
+      '新版包里没有 SKILL.md ⇒ 新 active 快照不得残留（半新半旧是最难查的状态）');
+    assert.notEqual(h.activeDir(), v1Active, '换版本 ⇒ active.json 切到新哈希快照');
+    assert.ok(fs.existsSync(v1Active), '旧快照目录保留（回滚能力）');
+    assert.deepEqual([...fs.readdirSync(path.join(h.snapshotRoot, 'snapshots'))].filter((n) => n.includes('.tmp-')), [],
+      '不许留下 tmp 目录');
 
     const u = await uninstallCapability({ pool: h.pool, config: h.config, fde: h.fde, slug: h.slug });
-    assert.equal(u.dir_removed, true);
-    assert.equal(fs.existsSync(h.dir()), false);
+    assert.equal(u.changed, true);
+    assert.equal(fs.existsSync(h.dir()), false, '卸载后新 active 快照不含该 slug');
     assert.equal(h.pool.installs.size, 0, '安装账也要删');
-    assert.ok(fs.existsSync(path.join(skillsRoot, 'other-skill', 'skill.mjs')), '同级技能必须完好');
-    assert.ok(fs.existsSync(path.join(skillsRoot, 'loose.txt')), 'skills 根下的散文件不得被连坐');
-    assert.ok(fs.existsSync(path.join(skillsRoot, '..', 'ports.json')), '.erix 里别的东西不得被动');
-    // 卸载幂等：目录与账都没了，再卸一次仍是 200
+    // 卸载幂等：账没了再卸一次仍 200
     const u2 = await uninstallCapability({ pool: h.pool, config: h.config, fde: h.fde, slug: h.slug });
-    assert.equal(u2.dir_removed, false);
     assert.equal(u2.changed, false);
   } finally { h.after(); }
 });

@@ -119,6 +119,7 @@ export function writeSnapshotBundle({ root, files, hash, fsImpl = fs, log = cons
   const snapsRoot = snapshotsRoot(root);
   fsImpl.mkdirSync(snapsRoot, { recursive: true, mode: 0o755 });
   const tmp = path.join(snapsRoot, `.${digest}.tmp-${randomSuffix()}`);
+  fsImpl.mkdirSync(tmp, { recursive: true, mode: 0o755 }); // 先建 tmp 目录：零文件（空技能集）也要能被 rename 就位
   try {
     for (const f of files ?? []) {
       const dest = path.join(tmp, f.path);

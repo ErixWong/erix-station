@@ -23,6 +23,10 @@ import { assertSafePath, ensureDirSafe, randomHex } from './fsutil.js';
 import { validateFdeName } from './projects.js';
 import { enqueueMaterializeChange } from './outbox.js';
 import { normalizeValue, resolveSlots } from './secrets.js';
+// #946 阶段3：技能不再物化到 `~/.erix/skills`，而是物化成**平台只读快照**（按 FDE 授权）。
+// 快照根与 ro 挂载同源（单一真值），快照/指针逻辑复用与 runner 读侧同款的 skill-snapshot 模块。
+import { jailHostDir } from '../shared/jail-mounts.js';
+import { writeSnapshotBundle, activateSnapshot } from '../shared/skill-snapshot.js';
 
 // ---------------------------------------------------------------------------
 // 常量：§3 的天花板与 §4 的预算，全部集中在这里（HTTP 层与文档引用的必须是同一份）
@@ -609,6 +613,53 @@ export function skillsRootDir(config, fdeName) {
 export function skillDirFor(config, fdeName, slug) {
   if (!SKILL_SLUG_RE.test(String(slug ?? ''))) throw new MarketError(`slug 不合法：${slug}`, { code: 'capability_not_found', httpStatus: 404, details: { slug }, en: `invalid slug: ${slug}` });
   return path.join(skillsRootDir(config, fdeName), slug);
+}
+
+// ---------------------------------------------------------------------------
+// #946 阶段3：平台技能快照物化（新安装走这里；旧的 `~/.erix/skills` 仅留读兼容，loader 不再看见）
+// ---------------------------------------------------------------------------
+
+/**
+ * 平台技能快照的宿主根（= `platform/skills` ro bind 的宿主侧，容器 `/run/erix/skills`）。
+ * 与 jail-mounts 同源（单一真值）：portal 独占写，FDE 只能 ro 读。`fdeName` 必须过 `validateFdeName`。
+ */
+export function skillsSnapshotRoot(config, fdeName) {
+  if (!validateFdeName(fdeName).ok) {
+    throw new MarketError(`FDE 名不合法：${fdeName}`, {
+      code: 'capability_install_failed', httpStatus: 500,
+      details: { reason: 'invalid_fde_name', fde_name: fdeName }, en: `invalid FDE name: ${fdeName}`,
+    });
+  }
+  return jailHostDir(config.userSpaceRoot, fdeName, 'skills');
+}
+
+/**
+ * 把一个 FDE 当前**已安装的全部技能**（含停用的，启用位靠 capabilities.json/excludeSkillIds）
+ * 物化成一份不可变快照并原子激活。**不是按单技能写目录，而是按整个技能集重建一份 bundle**：
+ *   - 同集 ⇒ 同哈希 ⇒ 幂等（不重写、active 不变）；
+ *   - 集变了 ⇒ 新哈希目录就位 + active.json 切过去（旧快照保留 ⇒ 可回滚）。
+ * 写侧无需降权子进程：快照根是 portal 独占写（root，0755）、FDE 无写权 ⇒ 没有 TOCTOU 竞争面。
+ * 读侧（worker）只认 `active.json` 指向的那个目录（见 `runner/lib/skill-snapshot.js`）。
+ * @param {{pool: object, config: object, fdeId: number|string, fdeName: string, fsImpl?: typeof import('node:fs'), log?: object}} p
+ * @returns {{hash: string, dir: string, files: number, skills: number, active: string}}
+ */
+export async function materializeSkillsSnapshotForFde({ pool, config, fdeId, fdeName, fsImpl = fs, log = console }) {
+  // 取已安装技能当前安装版本的包文件（kind=skill、published）；路径拼上 `<slug>/` 前缀 = loader 认的一级技能目录。
+  const rows = (await pool.query(
+    `SELECT i.slug, f.path, f.content
+       FROM fde_capability_installs inst
+       JOIN capability_items i ON i.id = inst.item_id
+       JOIN capability_files f ON f.item_id = i.id AND f.version = inst.version
+      WHERE inst.fde_id = $1 AND i.state = 'published' AND i.kind = 'skill'
+      ORDER BY i.slug, f.path`,
+    [fdeId])).rows;
+  const files = rows.map((r) => ({ path: `${r.slug}/${r.path}`, content: Buffer.from(r.content) }));
+  const snapshotRoot = skillsSnapshotRoot(config, fdeName);
+  const wrote = writeSnapshotBundle({ root: snapshotRoot, files, fsImpl, log });
+  const act = activateSnapshot({ root: snapshotRoot, hash: wrote.hash, fsImpl });
+  const skills = new Set(rows.map((r) => r.slug)).size;
+  log?.info?.(`[market#946] skills snapshot fde=${fdeName} hash=${wrote.hash} skills=${skills} files=${wrote.files} active=${act.active}`);
+  return { hash: wrote.hash, dir: wrote.dir, files: wrote.files, skills, active: act.active };
 }
 
 // ---------------------------------------------------------------------------
@@ -1199,7 +1250,7 @@ export async function installCapability({ pool, config, fde, slug, enabled, forc
     throw new MarketError(`版本 ${item.version} 在库里没有包内容`,
       { code: 'capability_not_published', httpStatus: 409, details: { slug, version: item.version, reason: 'no_files_for_current_version' }, en: `version ${item.version} has no package files in the store` });
   }
-  const dir = writeSkillDir({ config, fdeName: fde.name, slug, files, log });
+  // #946 阶段3：不再按单技能写 `~/.erix/skills/<slug>`，而是先落账、再从库里重建整份快照并激活。
   await withTransaction(pool, async (client) => {
     await client.query(
       `INSERT INTO fde_capability_installs (fde_id, item_id, version, enabled)
@@ -1210,22 +1261,39 @@ export async function installCapability({ pool, config, fde, slug, enabled, forc
     // 落账之后必须让物化面知道：`capabilities.json` 是市场与 runner 之间唯一的通道（§5）。
     await enqueueMaterializeChange(client, { fdeId: fde.id, op: 'upsert' });
   });
-  return { changed: true, slug, version: item.version, enabled: wantEnabled, dir: dir.dir, files: files.length };
+  // 快照在事务**提交后**重建（它要从库里读全量已装技能）。DB 是唯一真相：快照物化失败
+  // 不报错 API（DB 已落账、下次安装/卸载会追平），但留 warn 便于发现“装了但暂不可见”。
+  let snap = null;
+  try {
+    snap = await materializeSkillsSnapshotForFde({ pool, config, fdeId: fde.id, fdeName: fde.name, log });
+  } catch (e) {
+    log?.warn?.(`[market#946] 技能快照物化失败（DB 已落账，下次变更会追平）：${fde.name}/${slug}: ${e.message}`);
+  }
+  return { changed: true, slug, version: item.version, enabled: wantEnabled, files: files.length,
+    snapshot: snap ? { hash: snap.hash, dir: snap.dir } : { error: 'materialize_failed' } };
 }
 
-/** §4 卸载：先删目录再删账（顺序反了会留下「账没了、目录还在」且没人来清）。 */
+/** §4 卸载：删账后重建快照（快照按当前已装集重建，被卸的技能自然从新 active 快照里消失）。 */
 export async function uninstallCapability({ pool, config, fde, slug, log = console }) {
   const item = await selectItemBySlug(pool, slug);
   if (!item) throw notFound(slug);
   const existing = await selectInstall(pool, fde.id, slug);
-  // MCP 条目没有磁盘产物：卸载 = 删一行账（§4）。
-  const removed = item.kind === 'mcp' ? { removed: false } : removeSkillDir({ config, fdeName: fde.name, slug, log });
+  // #946 阶段3：不再单独删目录（旧 removeSkillDir）——卸载 = 删一行账，随后按新的已装集重建快照。
   await withTransaction(pool, async (client) => {
     await client.query('DELETE FROM fde_capability_installs WHERE fde_id = $1 AND item_id = $2', [fde.id, item.id]);
     if (existing) await enqueueMaterializeChange(client, { fdeId: fde.id, op: 'upsert' });
   });
-  // 目录本来就不存在（用户手删过）也是 200：幂等的定义是「结果状态一致」，不是「一定做了动作」。
-  return { changed: Boolean(existing) || removed.removed, slug, dir_removed: removed.removed };
+  // skill 条目且确实卸了东西 ⇒ 事务提交后重建快照（新 active 不再含该 slug）。
+  let snap = null;
+  if (existing && item.kind === 'skill') {
+    try {
+      snap = await materializeSkillsSnapshotForFde({ pool, config, fdeId: fde.id, fdeName: fde.name, log });
+    } catch (e) {
+      log?.warn?.(`[market#946] 卸载后快照重建失败（DB 已删账，下次变更会追平）：${fde.name}/${slug}: ${e.message}`);
+    }
+  }
+  // 账本来就不存在（用户手删过）也是 200：幂等的定义是「结果状态一致」，不是「一定做了动作」。
+  return { changed: Boolean(existing), slug, snapshot: snap ? { hash: snap.hash, dir: snap.dir } : undefined };
 }
 
 /** §4 启停：只改 DB 一行，磁盘一律不动（停用后目录仍在，重新启用不必重下）。 */
