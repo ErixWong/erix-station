@@ -1057,13 +1057,10 @@ const singleSourceProblems = [];
     // 整行注释过滤已足够：块注释的续行都以 `*` 开头，`//` 行整行丢掉。
     const code = raw.split('\n').filter((l) => !/^\s*(\/\/|\*|\/\*)/.test(l)).join('\n');
     const phaseCount = (code.match(/t\.test\(\s*['"`]phase:/g) || []).length;
-    // 顶层测试计数覆盖三种写法：test( / test.only|skip( / test['only'|'skip'](（R3 评审：计算属性会绕过）。
-    // ⚠ 本闸**故意只做文本形状**：它保证的是「有人把阶段并回一坨巨型 test() 会被抓到」，
-    //   不保证 AST 级严谨（行内注释、不按 `*` 排版的块注释、模板串里的代码样文本都可能误计）。
-    //   要升到解析级就得引 JS parser 依赖 —— 为一条形状闸不值，谁要改请先在 #227 说清理由。
-    // 顶层测试计数：`test` 与它的别名 `it`（实测 node:test 里 it === test）× 三种修饰
-    //（裸 / `.only|skip|todo(` / `['only'|'skip'|'todo'](`）。R3 补计算属性、R4 补 it 与 todo。
-    // ⚠ 本闸**故意只做文本形状**：它保证的是「有人把阶段并回一坨巨型 test() 会被抓到」，
+    // 顶层测试计数：`test` 与它的别名 `it`（实测 node:test 里 `it === test`）× 三种写法：
+    //   裸调用 / `.only|skip|todo(` / `['only'|'skip'|'todo'](`（R3 补计算属性、R4 补 it 与 todo，
+    //   封顶在此：再往后的注册形态按 `docs/testing.md` §2.2.6 的「记录在案」处理，不再扩闸）。
+    // ⚠ 本闸**故意只做文本形状**：保证「有人把阶段并回一坨巨型 test() 会被抓到」，
     //   不保证 AST 级严谨（行内注释、不按 `*` 排版的块注释、模板串里的代码样文本都可能误计）。
     //   要升到解析级就得引 JS parser 依赖 —— 为一条形状闸不值，谁要改请先在 #227 说清理由。
     const topLevelTestCount = (code.match(/^\s*(?:test|it)\s*\(/gm) || []).length
@@ -1073,7 +1070,7 @@ const singleSourceProblems = [];
       singleSourceProblems.push(`${script}: t.test('phase: 子测试只有 ${phaseCount} 个（<3，#227.4：每支至少 3 个阶段子测试）`);
     }
     if (topLevelTestCount !== 1) {
-      singleSourceProblems.push(`${script}: 顶层 test( 计数=${topLevelTestCount}（应为 1，#227.4：粒度用子测试表达，不许拆成多支顶层 test）`);
+      singleSourceProblems.push(`${script}: 顶层测试注册计数=${topLevelTestCount}（test/it 合计应为 1，#227.4：粒度用子测试表达，不许拆成多支顶层 test）`);
     }
   }
 }
