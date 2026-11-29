@@ -1118,6 +1118,23 @@ export const en = {
           secret: 'secret (encrypted at rest)',
         },
       },
+      // #946 3b: the platform credential panel for platform-resident entries (manifest.resident==='platform').
+      mcpCreds: {
+        title: 'Platform credentials',
+        hint: 'A platform-resident entry keeps its values only in the platform credential files; the console never reads them back and shows only set / not set.',
+        loading: 'Reading platform credential status…',
+        noSlots: 'This entry declares no slots.',
+        set: 'Set / rotate',
+        revoke: 'Revoke',
+        statusSet: 'Set',
+        statusMissing: 'Not set',
+        setTitle: 'Set platform credential: {name}',
+        setHint: 'The field always starts empty (the old value cannot be read back); saving only tells you it is set.',
+        valueLabel: 'new value',
+        save: 'Write',
+        setResult: '{name} is set (the value is not echoed back).',
+        revokeResult: '{name} was revoked.',
+      },
       // The MCP field group of §8.1 (only rendered when kind='mcp').
       form: {
         mcp: {

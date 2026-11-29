@@ -28,8 +28,10 @@ import { zhCN } from '../i18n/locales/zh-CN';
 import { en } from '../i18n/locales/en';
 import {
   ADMIN_MARKET_ITEMS_PATH,
+  ADMIN_MCP_CREDS_PATH,
   adminMarketItemPath,
   adminMarketSecretsPath,
+  adminMcpCredsPath,
   normalizeMcpSecrets,
 } from '../lib/market';
 
@@ -790,5 +792,93 @@ describe('⑩ MCP 发布面（#608 §8.1）', () => {
     expect(body.slots).toEqual([{
       name: 'SRCH_TOKEN', kind: 'config', inject: 'env', required: true, description: '检索令牌',
     }]);
+  });
+});
+
+// ── ⑪ 平台凭据面板（#946 3b：platform 常驻条目走 /api/admin/mcp/credentials，只显 set，永不回值）──
+
+describe('⑪ 平台凭据面板（#946 3b）', () => {
+  const platformSlug = 'hub';
+
+  function platformCredsEnvelope(): Record<string, unknown> {
+    return {
+      items: [{
+        slug: platformSlug,
+        slots: [
+          { name: 'API_TOKEN', required: true, set: false },
+          { name: 'OTHER', required: false, set: true },
+        ],
+      }],
+    };
+  }
+
+  function platformHandler(): Handler {
+    return (call) => {
+      if (call.method === 'GET'
+        && (call.url === ADMIN_MARKET_ITEMS_PATH || call.url.startsWith(`${ADMIN_MARKET_ITEMS_PATH}?`))) {
+        return json(200, { items: [item('m1', { kind: 'mcp', slug: platformSlug })] });
+      }
+      if (call.method === 'GET' && call.url === adminMarketItemPath('m1')) {
+        return json(200, { item: mcpDetailFixture({ slug: platformSlug, resident: 'platform' }) });
+      }
+      if (call.method === 'GET' && call.url === adminMarketSecretsPath('m1')) {
+        return json(200, { item: { slots: [] } });
+      }
+      if (call.method === 'GET' && call.url === ADMIN_MCP_CREDS_PATH) {
+        return json(200, platformCredsEnvelope());
+      }
+      if (call.method === 'PUT' && call.url.startsWith(`${ADMIN_MCP_CREDS_PATH}/`)) {
+        return json(200, { ok: true, set: true });
+      }
+      if (call.method === 'DELETE' && call.url.startsWith(`${ADMIN_MCP_CREDS_PATH}/`)) {
+        return json(200, { ok: true, set: false });
+      }
+      return undefined;
+    };
+  }
+
+  async function openPlatformFixture(): Promise<{ wrapper: VueWrapper; calls: Recorded[] }> {
+    const mounted = await mountWith(platformHandler());
+    await mounted.wrapper.get(`[data-test="market-detail-${platformSlug}"]`).trigger('click');
+    await flushPromises();
+    return mounted;
+  }
+
+  it('未设置的行有「设置」按钮 ⇒ 点开填值提交发 PUT（URL/方法对），页面上不出现任何值', async () => {
+    const { wrapper, calls } = await openPlatformFixture();
+    expect(exists(wrapper, 'market-platform-creds')).toBe(true);
+    expect(text(wrapper, 'mcpcreds-status-API_TOKEN')).toContain('未设置');
+    expect(exists(wrapper, 'mcpcreds-set-API_TOKEN')).toBe(true);
+    expect(exists(wrapper, 'mcpcreds-revoke-API_TOKEN')).toBe(false);
+    await wrapper.get('[data-test="mcpcreds-set-API_TOKEN"]').trigger('click');
+    await flushPromises();
+    await wrapper.get('[data-test="mcpcreds-value"]').setValue('SENTINEL-PLAIN-9');
+    await wrapper.get('[data-test="mcpcreds-form"]').trigger('submit');
+    await flushPromises();
+    const put = calls.find((c) => c.method === 'PUT');
+    expect(put).toBeDefined();
+    expect((put as Recorded).url).toBe(adminMcpCredsPath(platformSlug, 'API_TOKEN'));
+    // 判据不能只靠「同一个 helper 两边共用」——那样把常量改错测试照样绿（假绿）。
+    // 这里钉一次**字面量**：路径必须以 `/api/admin/mcp/credentials/` 开头、以 `/API_TOKEN` 结尾。
+    const putUrl = String((put as Recorded).url);
+    expect(putUrl.startsWith('/api/admin/mcp/credentials/')).toBe(true);
+    expect(putUrl.endsWith('/API_TOKEN')).toBe(true);
+    expect((put as Recorded).body).toEqual({ value: 'SENTINEL-PLAIN-9' });
+    // 页面上永不出现值（canary）：输入值、回包都不该上屏
+    expect(wrapper.text()).not.toContain('SENTINEL-PLAIN-9');
+  });
+
+  it('已设置的行显示「已设置」+「吊销」按钮 ⇒ 点吊销发 DELETE（URL/方法对）', async () => {
+    const { wrapper, calls } = await openPlatformFixture();
+    expect(text(wrapper, 'mcpcreds-status-OTHER')).toContain('已设置');
+    expect(exists(wrapper, 'mcpcreds-revoke-OTHER')).toBe(true);
+    await wrapper.get('[data-test="mcpcreds-revoke-OTHER"]').trigger('click');
+    await flushPromises();
+    const del = calls.find((c) => c.method === 'DELETE');
+    expect(del).toBeDefined();
+    expect((del as Recorded).url).toBe(adminMcpCredsPath(platformSlug, 'OTHER'));
+    const delUrl = String((del as Recorded).url);
+    expect(delUrl.startsWith('/api/admin/mcp/credentials/')).toBe(true);
+    expect(delUrl.endsWith('/OTHER')).toBe(true);
   });
 });

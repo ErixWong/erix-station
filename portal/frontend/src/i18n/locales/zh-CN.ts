@@ -1123,6 +1123,23 @@ export const zhCN = {
           secret: 'secret（加密存储）',
         },
       },
+      // #946 3b：平台常驻条目（`manifest.resident==='platform'`）的平台凭据面板。
+      mcpCreds: {
+        title: '平台凭据',
+        hint: '平台常驻条目的值只存在平台凭据文件里：管理台永不回读值，只显示「已设置 / 未设置」。',
+        loading: '正在读取平台凭据状态…',
+        noSlots: '这个条目没声明槽位。',
+        set: '设置/轮换',
+        revoke: '吊销',
+        statusSet: '已设置',
+        statusMissing: '未设置',
+        setTitle: '设置平台凭据：{name}',
+        setHint: '输入框永远从空白开始（旧值读不回来）；保存后只会告诉你「已设置」。',
+        valueLabel: '新值',
+        save: '写入',
+        setResult: '{name} 已设置（值不会回显）。',
+        revokeResult: '{name} 已吊销。',
+      },
       // #608 §8.1 的 MCP 字段组（`kind='mcp'` 时才出现）。
       form: {
         mcp: {

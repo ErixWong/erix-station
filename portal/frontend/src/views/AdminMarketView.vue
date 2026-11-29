@@ -25,6 +25,7 @@ import {
   ADMIN_MARKET_ITEMS_PATH,
   adminMarketItemPath,
   adminMarketSecretsPath,
+  adminMcpCredsPath,
   buildBundle,
   buildMcpFields,
   buildSecretPayload,
@@ -47,6 +48,7 @@ import {
   normalizeAdminDetail,
   normalizeAdminItems,
   normalizeMcpSecrets,
+  normalizePlatformCredentials,
   reasonMessageKey,
   stateMessageKey,
   validationFieldOf,
@@ -57,6 +59,7 @@ import {
   type BundlePathIssueCode,
   type McpFormDraft,
   type McpFormIssue,
+  type McpPlatformCredSlot,
   type McpSecretSlot,
 } from '../lib/market';
 import ModalShell from '../components/ModalShell.vue';
@@ -152,11 +155,14 @@ async function openDetail(row: AdminMarketItem): Promise<void> {
   secretSlots.value = [];
   secretsError.value = null;
   secretResult.value = null;
+  resetPlatformCreds();
   try {
     const full = normalizeAdminDetail(await api(adminMarketItemPath(row.id)));
     detail.value = full;
     // 凭据只对 MCP 条目存在（skill 的槽走 `context`，不入加密表）⇒ 不多发一趟注定空读的请求。
     if (full !== null && full.kind === 'mcp') await loadSecrets(full.id || row.id);
+    // 平台常驻条目另走一套管理面（`/api/admin/mcp/credentials`）：只看凭据文件在不在。
+    if (isPlatformResident.value) await loadPlatformCreds(full?.slug ?? row.slug);
   } catch (e) {
     detail.value = null;
     detailError.value = marketErrorText(e);
@@ -171,6 +177,8 @@ function closeDetail(): void {
   secretSlots.value = [];
   secretsError.value = null;
   secretResult.value = null;
+  resetPlatformCreds();
+  closeCredForm();
 }
 
 // ── 凭据设值 modal（#608 §3.1：只写不读）──────────────────────────────
@@ -229,6 +237,92 @@ async function saveSecret(): Promise<void> {
     secretFormError.value = marketErrorText(e);
   } finally {
     secretSaving.value = false;
+  }
+}
+
+// ── 平台凭据面板（#946 3b）：platform 常驻条目的值**只**在平台凭据文件里，
+// 管理面 `GET /api/admin/mcp/credentials` 只回 `set`（是否已配），**永不回值**。界面无任何明文入口。
+const platformCredSlots = ref<McpPlatformCredSlot[]>([]);
+const platformCredLoading = ref(false);
+const platformCredError = ref<string | null>(null);
+/** 上一次写/销的结果句（只会是「已设置 / 已吊销」这类话，**永远不是值**）。 */
+const platformCredResult = ref<string | null>(null);
+/** 只有 `kind='mcp'` 且 `manifest.resident==='platform'` 才开这块面板。 */
+const isPlatformResident = computed(() =>
+  detail.value !== null && detail.value.kind === 'mcp' && detail.value.mcp.resident === 'platform');
+
+async function loadPlatformCreds(slug: string): Promise<void> {
+  platformCredLoading.value = true;
+  platformCredError.value = null;
+  try {
+    platformCredSlots.value = normalizePlatformCredentials(await api(adminMcpCredsPath()), slug);
+  } catch (e) {
+    platformCredSlots.value = [];
+    platformCredError.value = marketErrorText(e);
+  } finally {
+    platformCredLoading.value = false;
+  }
+}
+
+function resetPlatformCreds(): void {
+  platformCredSlots.value = [];
+  platformCredError.value = null;
+  platformCredResult.value = null;
+  platformCredLoading.value = false;
+}
+
+// 设/轮换 modal：输入框 `type=password`，初值永远空（无旧值可读）。
+const credFormOpen = ref(false);
+const credSlotName = ref<string | null>(null);
+const credValue = ref('');
+const credSaving = ref(false);
+const credFormError = ref<string | null>(null);
+
+function openCredForm(name: string): void {
+  credSlotName.value = name;
+  credValue.value = '';
+  credFormError.value = null;
+  credFormOpen.value = true;
+}
+
+function closeCredForm(): void {
+  credFormOpen.value = false;
+  credSlotName.value = null;
+  credValue.value = '';
+}
+
+/** 设/轮换（PUT）：体 `{value}`（空串不提交——空值用「吊销」表达，且后端 VALUE_MIN=1 会拒）。成功后只重读状态。 */
+async function saveCred(): Promise<void> {
+  const name = credSlotName.value;
+  const slug = detail.value?.slug ?? '';
+  if (name === null || slug === '' || credSaving.value) return;
+  const value = credValue.value;
+  if (value === '') return;
+  credSaving.value = true;
+  credFormError.value = null;
+  try {
+    await api(adminMcpCredsPath(slug, name), { method: 'PUT', body: JSON.stringify({ value }) });
+    platformCredResult.value = t('admin.market.mcpCreds.setResult', { name });
+    closeCredForm();
+    await loadPlatformCreds(slug);
+  } catch (e) {
+    credFormError.value = marketErrorText(e);
+  } finally {
+    credSaving.value = false;
+  }
+}
+
+/** 吊销（DELETE）：删平台凭据文件。成功后重读 ⇒ 屏上变的只是 `set` 那一格。 */
+async function revokeCred(name: string): Promise<void> {
+  const slug = detail.value?.slug ?? '';
+  if (slug === '') return;
+  platformCredResult.value = null;
+  try {
+    await api(adminMcpCredsPath(slug, name), { method: 'DELETE' });
+    platformCredResult.value = t('admin.market.mcpCreds.revokeResult', { name });
+    await loadPlatformCreds(slug);
+  } catch (e) {
+    platformCredError.value = marketErrorText(e);
   }
 }
 
@@ -757,6 +851,53 @@ function invalid(key: AdminFieldKey): boolean {
             {{ secretResult }}
           </p>
         </div>
+
+        <!-- #946 3b：平台常驻条目的「平台凭据」面板（值只在平台凭据文件里，面板只显「已设置 / 未设置」）-->
+        <div v-if="isPlatformResident" data-test="market-platform-creds" class="grid gap-1">
+          <h4 class="text-xs font-semibold text-black/55">{{ t('admin.market.mcpCreds.title') }}</h4>
+          <p class="text-[11px] text-black/45">{{ t('admin.market.mcpCreds.hint') }}</p>
+          <p v-if="platformCredLoading" data-test="mcpcreds-loading" class="text-xs text-black/50" role="status">
+            {{ t('admin.market.mcpCreds.loading') }}
+          </p>
+          <p v-if="platformCredError" data-test="mcpcreds-error" class="syserr text-xs" role="alert">
+            {{ platformCredError }}
+          </p>
+          <p
+            v-else-if="!platformCredLoading && platformCredSlots.length === 0"
+            data-test="mcpcreds-none"
+            class="text-xs text-black/45"
+          >{{ t('admin.market.mcpCreds.noSlots') }}</p>
+          <ul v-if="platformCredSlots.length" class="grid gap-1">
+            <li
+              v-for="slot in platformCredSlots"
+              :key="slot.name"
+              :data-test="`mcpcreds-row-${slot.name}`"
+              class="flex flex-wrap items-center gap-2 text-xs text-black/70"
+            >
+              <code class="break-all">{{ slot.name }}</code>
+              <span
+                :data-test="`mcpcreds-status-${slot.name}`"
+                :class="slot.set ? 'text-black/60' : 'text-black/45'"
+              >{{ t(slot.set ? 'admin.market.mcpCreds.statusSet' : 'admin.market.mcpCreds.statusMissing') }}</span>
+              <button
+                :data-test="`mcpcreds-set-${slot.name}`"
+                type="button"
+                class="rounded-md border border-black/20 px-2 py-0.5 text-xs hover:bg-black/5"
+                @click="openCredForm(slot.name)"
+              >{{ t('admin.market.mcpCreds.set') }}</button>
+              <button
+                v-if="slot.set"
+                :data-test="`mcpcreds-revoke-${slot.name}`"
+                type="button"
+                class="rounded-md border border-black/20 px-2 py-0.5 text-xs hover:bg-black/5"
+                @click="revokeCred(slot.name)"
+              >{{ t('admin.market.mcpCreds.revoke') }}</button>
+            </li>
+          </ul>
+          <p v-if="platformCredResult" data-test="mcpcreds-result" class="text-xs text-black/60" role="status">
+            {{ platformCredResult }}
+          </p>
+        </div>
       </template>
     </section>
 
@@ -1168,6 +1309,51 @@ function invalid(key: AdminFieldKey): boolean {
             type="button"
             class="rounded-md border border-black/20 px-3 py-1 text-sm"
             @click="closeSecretForm"
+          >{{ t('admin.market.cancel') }}</button>
+        </div>
+      </form>
+    </ModalShell>
+
+    <!-- #946 3b：平台凭据的设/轮换 modal（`type=password`，永不回填旧值，成功后不显值）-->
+    <ModalShell
+      v-if="credFormOpen"
+      :label="t('admin.market.mcpCreds.setTitle', { name: credSlotName ?? '' })"
+      @close="closeCredForm"
+    >
+      <form
+        data-test="mcpcreds-form"
+        class="grid max-h-[80vh] gap-2 overflow-y-auto p-3"
+        @submit.prevent="saveCred"
+      >
+        <h3 class="text-base font-medium">
+          {{ t('admin.market.mcpCreds.setTitle', { name: credSlotName ?? '' }) }}
+        </h3>
+        <p class="text-xs text-black/55">{{ t('admin.market.mcpCreds.setHint') }}</p>
+        <label class="flex flex-col gap-1 text-xs text-black/55">
+          {{ t('admin.market.mcpCreds.valueLabel') }}
+          <input
+            v-model="credValue"
+            data-test="mcpcreds-value"
+            type="password"
+            autocomplete="new-password"
+            class="rounded-md border border-black/20 px-2 py-1 text-sm"
+          >
+        </label>
+        <p v-if="credFormError" data-test="mcpcreds-form-error" class="syserr text-xs" role="alert">
+          {{ credFormError }}
+        </p>
+        <div class="flex items-center gap-2">
+          <button
+            data-test="mcpcreds-submit"
+            type="submit"
+            class="rounded-md bg-brand px-3 py-1 text-sm text-white disabled:opacity-50"
+            :disabled="credSaving"
+          >{{ t('admin.market.mcpCreds.save') }}</button>
+          <button
+            data-test="mcpcreds-cancel"
+            type="button"
+            class="rounded-md border border-black/20 px-3 py-1 text-sm"
+            @click="closeCredForm"
           >{{ t('admin.market.cancel') }}</button>
         </div>
       </form>

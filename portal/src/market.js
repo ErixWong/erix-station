@@ -23,6 +23,7 @@ import { assertSafePath, ensureDirSafe, randomHex } from './fsutil.js';
 import { validateFdeName } from './projects.js';
 import { enqueueMaterializeChange } from './outbox.js';
 import { normalizeValue, resolveSlots } from './secrets.js';
+import { listPlatformCredentials } from './mcp-credentials.js';
 // #946 阶段3：技能不再物化到 `~/.erix/skills`，而是物化成**平台只读快照**（按 FDE 授权）。
 // 快照根与 ro 挂载同源（单一真值），快照/指针逻辑复用与 runner 读侧同款的 skill-snapshot 模块。
 import { jailHostDir } from '../shared/jail-mounts.js';
@@ -1262,6 +1263,35 @@ export async function getUserItem({ pool, fdeId, slug }) {
  * @param {{pool: object, config: object, fde: {id: string, name: string}, slug: string,
  *          enabled?: boolean, force?: boolean}} p
  */
+/**
+ * 启用闸的「缺哪些必填槽」——分两条真相源：
+ *   · 平台常驻（`manifest.resident === 'platform'`）：值**只**在平台凭据文件里，库里一行值都没有，
+ *     所以**不能**用 `resolveSlots`（它查 `capability_param_values`，对 platform 恒空 ⇒ 永远误判缺凭据）。
+ *     改成复用 3a 的管理面 `listPlatformCredentials`（它已实现 slug/slot 防穿越 + 文件存在判定）：
+ *     缺的必填槽 = 声明了 `required` 但凭据文件不存在（`set:false`）的那些。复用，不造第二份。
+ *   · 其余条目：`resolveSlots` 原样（库里值行），一个字节都不动。
+ * @returns {Promise<string[]>} 缺失的槽位名数组（空 ⇒ 可启用）
+ */
+export async function missingRequiredSlotsForEnable({ pool, item, fdeId, config }) {
+  if (item.manifest?.resident === 'platform') {
+    const { items } = await listPlatformCredentials({ pool, credsDir: config?.mcpCredsDir ?? null });
+    const entry = items.find((x) => x.slug === item.slug);
+    // 评审 `cp-2611300309-88b8cw` 必修①：**找不到条目 ⇒ 不能当成「没有缺槽」**。
+    // `listPlatformCredentials` 只列 `state='published'` 的条目；而 `setCapabilityEnabled`
+    // 不检查状态 ⇒ 一个 retired 的平台条目会查不到 entry ⇒ 旧写法回 `[]` ⇒ 启用闸放行。
+    // 这里是**失败即闭**：查不到就按「该条目声明的必填槽全都缺」处理，让启用被拦下。
+    if (!entry) {
+      const declared = (await pool.query(
+        `SELECT name FROM capability_params WHERE item_id = $1 AND required ORDER BY name`,
+        [item.id])).rows.map((r) => r.name);
+      return declared;
+    }
+    return entry.slots.filter((s) => s.required && !s.set).map((s) => s.name);
+  }
+  const { missing } = await resolveSlots({ pool, itemId: item.id, fdeId });
+  return missing;
+}
+
 export async function installCapability({ pool, config, fde, slug, enabled, force = false, log = console }) {
   const item = await selectItemBySlug(pool, slug);
   if (!item) throw notFound(slug);
@@ -1293,7 +1323,7 @@ export async function installCapability({ pool, config, fde, slug, enabled, forc
   }
   // 显式 `enabled:true` 的安装也要过同一道槽位闸（否则 install 就是 setCapabilityEnabled 的旁路）。
   if (isMcp && wantEnabled) {
-    const { missing } = await resolveSlots({ pool, itemId: item.id, fdeId: fde.id });
+    const missing = await missingRequiredSlotsForEnable({ pool, item, fdeId: fde.id, config });
     if (missing.length > 0) {
       throw new MarketError('还有必填凭据没配置，无法启用（等管理员配置）', {
         code: 'capability_secret_missing', httpStatus: 409, details: { slug, missing },
@@ -1414,7 +1444,7 @@ export async function setCapabilityEnabled({ pool, fde, slug, enabled, config = 
   // 为什么：槽值可能在启用后被管理员删掉（或 key 轮换后解不开），此时「再点一次启用」必须同样拦住，
   // 否则会出现「库里 enabled=true、运行时缺凭据、工具静默不存在」这种最难查的形态。
   if (enabled && isMcp) {
-    const { missing } = await resolveSlots({ pool, itemId: item.id, fdeId: fde.id });
+    const missing = await missingRequiredSlotsForEnable({ pool, item, fdeId: fde.id, config });
     if (missing.length > 0) {
       throw new MarketError('还有必填凭据没配置，无法启用（等管理员配置）', {
         code: 'capability_secret_missing', httpStatus: 409, details: { slug, missing },
