@@ -688,7 +688,18 @@ export async function materializeSkillsSnapshotForFde({ pool, config, fdeId, fde
  * 连作废也失败（快照根不可写 / FDE 名不合法）则只能留 warn，不能把原始错误顶掉。
  * @param {{config: object, fdeName: string, slug?: string, log?: object, err?: Error}} p
  */
-function deactivateSnapshotOrFailClosed({ config, fdeName, slug = '', log = console, err = null }) {
+async function deactivateSnapshotOrFailClosed({ pool, config, fdeId, fdeName, slug = '', log = console, err = null }) {
+  // #947 复审②：**必须在同一把 per-FDE 锁里做**，否则「A 物化失败 → 释放锁 → B 物化成功切好指针
+  // → A 的收尾无条件删 active.json」会把 B 的成果打掉（不必要的零技能，且 B 的调用方还回了成功）。
+  // 收尾策略因此改成「先重试、再作废」：拿到锁后**再物化一次**——成功说明失败是瞬时的（并发/瞬时 IO），
+  // 直接收工；仍失败才作废指针（fail-closed）。这样既不自伤，也保留了「旧指针不许留」的红线。
+  try {
+    await materializeSkillsSnapshotForFde({ pool, config, fdeId, fdeName, log });
+    log?.warn?.(`[market#947] 收尾重试物化成功（${fdeName}/${slug}）：保留 active，不作废`);
+    return;
+  } catch (retryErr) {
+    log?.warn?.(`[market#947] 收尾重试仍失败（${fdeName}/${slug}）：${retryErr?.message ?? retryErr}`);
+  }
   try {
     deactivateSnapshot({ root: skillsSnapshotRoot(config, fdeName) });
     log?.warn?.(`[market#947] 已作废 ${fdeName} 的 active.json（fail-closed：宁可零技能，不要旧集合越权可用${slug ? `：${slug}` : ''}）`);
@@ -1305,7 +1316,7 @@ export async function installCapability({ pool, config, fde, slug, enabled, forc
     snap = await materializeSkillsSnapshotForFde({ pool, config, fdeId: fde.id, fdeName: fde.name, log });
   } catch (e) {
     log?.warn?.(`[market#946] 技能快照物化失败（DB 已落账，下次变更会追平）：${fde.name}/${slug}: ${e.message}`);
-    deactivateSnapshotOrFailClosed({ config, fdeName: fde.name, slug, log, err: e });
+    await deactivateSnapshotOrFailClosed({ pool, config, fdeId: fde.id, fdeName: fde.name, slug, log, err: e });
   }
   return { changed: true, slug, version: item.version, enabled: wantEnabled, files: files.length,
     snapshot: snap ? { hash: snap.hash, dir: snap.dir } : { error: 'materialize_failed' } };
@@ -1330,7 +1341,7 @@ export async function uninstallCapability({ pool, config, fde, slug, log = conso
       log?.warn?.(`[market#946] 卸载后快照重建失败（DB 已删账，下次变更会追平）：${fde.name}/${slug}: ${e.message}`);
       // #947③ **fail-closed**：重建失败时旧 `active.json` 仍指向「还带着被卸技能」的那份快照
       // ⇒ 已卸载的技能照样可调。删掉指针 ⇒ 零技能，下一次变更追平。
-      deactivateSnapshotOrFailClosed({ config, fdeName: fde.name, slug, log, err: e });
+      await deactivateSnapshotOrFailClosed({ pool, config, fdeId: fde.id, fdeName: fde.name, slug, log, err: e });
     }
   }
   // 账本来就不存在（用户手删过）也是 200：幂等的定义是「结果状态一致」，不是「一定做了动作」。

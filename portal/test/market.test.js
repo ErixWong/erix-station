@@ -221,6 +221,7 @@ class MarketFake {
     if (s.includes('SELECT i.slug, f.path, f.content')) {
       // #947③ 可注入的「重建失败」：让读面炸 ⇒ 验证 install/uninstall 的 fail-closed 分支。
       if (this.failSnapshotRead) throw new Error('fake: 快照读面故意失败');
+      if (this.failSnapshotReadOnce) { this.failSnapshotReadOnce = false; throw new Error('fake: 快照读面一次性失败'); }
       const out = [];
       for (const inst of this.installs.values()) {
         if (inst.fde_id !== params[0]) continue;
@@ -633,6 +634,37 @@ test('#947② 快照 = 已启用集合：停用技能不入快照（消除 exclu
     assert.deepEqual(fs.readdirSync(h.activeDir()).sort(), ['on-skill', 'third-skill'],
       '重建后快照只含已启用集合');
   } finally { h.after(); }
+});
+
+test('#947 复审② 收尾不得打掉并发的成功物化：锁内重试成功 ⇒ 保留 active、不作废', async () => {
+  // 竞态原状（复审②指出）：A 物化失败 → 释放锁 → B 物化成功并切好指针 → A 的收尾**无条件**
+  // 删 active.json ⇒ 把 B 的成果打掉，而 B 的调用方已经回了成功。收尾因此改成「拿到同一把锁后
+  // 先重试物化，成功就收工；仍失败才作废」。本格钉的就是「重试成功 ⇒ 指针必须还在」。
+  const h = await harness({ publish: false });
+  const warns = [];
+  const log = { info: () => {}, warn: (m) => warns.push(String(m)), debug: () => {} };
+  try {
+    await publishItem({ pool: h.pool, fields: { ...META('keep-me'), bundle: minimalBundle('keep-me') } });
+    await setItemState({ pool: h.pool, itemId: h.pool.items.at(-1).id, state: 'published' });
+    await installCapability({ pool: h.pool, config: h.config, fde: h.fde, slug: 'keep-me', log });
+    const activePointer = path.join(h.snapshotRoot, 'active.json');
+    assert.ok(fs.existsSync(activePointer), '前置：装好了，指针在');
+
+    // 只失败一次：第一次物化炸（触发收尾），收尾里的重试则成功（模拟「瞬时失败/并发」）。
+    h.pool.failSnapshotReadOnce = true;
+    warns.length = 0;
+    await publishItem({ pool: h.pool, fields: { ...META('second-skill'), bundle: minimalBundle('second-skill') } });
+    await setItemState({ pool: h.pool, itemId: h.pool.items.at(-1).id, state: 'published' });
+    const inst = await installCapability({ pool: h.pool, config: h.config, fde: h.fde, slug: 'second-skill', log });
+
+    assert.equal(fs.existsSync(activePointer), true,
+      '收尾重试成功后指针必须还在（否则并发里后成功的那次会被早失败的那次删掉）');
+    assert.equal(inst.snapshot?.error, 'materialize_failed', '首次物化确实失败过（前提成立）');
+    assert.ok(warns.some((m) => m.includes('收尾重试物化成功')), '必须留下「重试成功」的日志');
+    assert.ok(!warns.some((m) => m.includes('已作废')), '重试成功就不许走作废');
+  } finally {
+    h.after();
+  }
 });
 
 test('#947③ 重建失败 ⇒ fail-closed：active.json 被删（uninstall 与 install 两条路径都是）', async () => {
