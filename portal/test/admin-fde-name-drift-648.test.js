@@ -261,3 +261,12 @@ test('#648 格J 端口行**缺 port 列**时：正常 hostname 不许误报、�
   assert.ok(tablesOf(collisionDrift).includes('port_allocations'),
     `必须点名 port_allocations：${JSON.stringify(collisionDrift.reasons)}`);
 });
+
+test('#648 格K 端口段前导零 ⇒ 同一个端口，不许误报（按数值判等，不按字符串）', async () => {
+  const pool = new DriftPool(
+    [{ id: A_ID, login: 'alice', fde_name: 'alice' }],
+    { ports: [{ fde_id: A_ID, hostname: 'alice-p-08001.fde.example', port: 8001, released_at: null }] },
+  );
+  const drift = driftOf((await listUsers(pool)).items, A_ID);
+  assert.equal(drift.ok, true, `前导零是同一个端口，不该报：${JSON.stringify(drift.reasons)}`);
+});

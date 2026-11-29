@@ -200,7 +200,9 @@ async function computeFdeNameDrift(pool) {
     const okShape = afterPrefix !== null
       && /^\d+$/.test(portSegment)
       && (afterPrefix.length === portSegment.length || afterPrefix[portSegment.length] === '.')
-      && (!hasPort || portSegment === String(row.port));
+      // 有 `port` 时按**数值**判等，不按字符串：`alice-p-08001.…` 与行上的 `8001` 是同一个
+      // 端口，字符串比会把它当成漂移（新误报，评审 #951 复审）。「数字等于」就是数字等于。
+      && (!hasPort || Number(portSegment) === Number(row.port));
     if (!okShape) {
       push(row.user_id, { table: 'port_allocations', expected: hasPort ? `${expectedPrefix}.…` : `${expectedPrefix}…`, actual });
     }
