@@ -1,6 +1,6 @@
 // #946 阶段 3a —— 平台凭据管理面（`portal/src/mcp-credentials.js`）的判据。
 //
-// 隔离约定（docs/testing.md §2.1）：一律注入临时凭据目录（真 fs）或假 fs，绝不碰真实 `~/.config/mcp/creds`。
+// 隔离约定（docs/testing.md §2.1）：一律注入临时凭据目录（真 fs）或假 fs，绝不碰真实 平台凭据目录（解析顺序见 `resolveCredsDir`）。
 //   判据①  PUT 写入后文件存在、mode=600、内容是值；GET 只回 `set:true` 不含值。
 //   判据②  DELETE 后文件不存在；GET 回 `set:false`。
 //   判据③  slug='../../etc/passwd' / slot='a/b' ⇒ 400，且**零写盘**（假 fs 断言无任何 mutating 调用）。

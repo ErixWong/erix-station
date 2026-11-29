@@ -12,7 +12,7 @@
 //      且在**任何写盘之前**判，所以非法名绝不产生磁盘副作用。
 //   3. **原子写**：先写同目录临时文件（0600）再 `rename`，避免读到半截；目录不存在则建（0700）。
 //   4. **credsDir 复用同一个解析函数**：`mcp-hub.js` 的 `resolveCredsDir`（含 `MCP_CREDS_DIR` env 与
-//      `~/.config/mcp/creds` 回退），不造第二份；可被 `ctx.config.mcpCredsDir` 覆盖，测试注入临时目录。
+//      平台凭据目录（解析顺序见 `resolveCredsDir`） 回退），不造第二份；可被 `ctx.config.mcpCredsDir` 覆盖，测试注入临时目录。
 import fs from 'node:fs';
 import * as auth from './auth.js';
 import { resolveCredsDir, credFilePath } from './mcp-hub.js';
@@ -54,7 +54,7 @@ function assertName(field, v) {
   }
 }
 
-/** credsDir：显式 `ctx.config.mcpCredsDir` > `resolveCredsDir`（env `MCP_CREDS_DIR` > `~/.config/mcp/creds`）。 */
+/** credsDir：显式 `ctx.config.mcpCredsDir` > `resolveCredsDir`（env `MCP_CREDS_DIR` > 平台凭据目录（解析顺序见 `resolveCredsDir`））。 */
 export function resolveCredsDirFor({ credsDir = null, env = process.env, homedir } = {}) {
   return credsDir ?? resolveCredsDir(env, homedir);
 }
