@@ -386,6 +386,14 @@ export function createMcpHub(options = {}) {
       resetChild(e);
       return;
     }
+    // 组长**已经自己退出**、且 `dead()` 当场扫过整组（`groups` 里没有它了）⇒ 这一组我们
+    // 已经不再持有，**一个信号都不许再发**：此时 pgid 可能已被系统复用，任何 `-pgid`
+    // 都可能打到无关进程组上（复审④指出的正是这条）。
+    const ownsGroup = groups.has(pid);
+    if (e.gone && !ownsGroup) {
+      resetChild(e);
+      return;
+    }
     try {
       killImpl(-pid, 'SIGTERM');
     } catch { /* ESRCH：自然退出，正常竞态（runner 同口径） */ }
@@ -394,9 +402,13 @@ export function createMcpHub(options = {}) {
     // `if (!e.gone)`：组长被 SIGTERM 收掉后 `e.gone` 置位 ⇒ 跳过 SIGKILL，而同组
     // 后代可能还活着，随后又把唯一的兜底线索 `groups.delete(pid)` 删掉 ⇒ 后代彻底
     // 没人杀。整组 kill 打在已空的组上只会 ESRCH，代价为零。
-    try {
-      killImpl(-pid, 'SIGKILL');
-    } catch { /* ESRCH：整组已退，正常竞态 */ }
+    // 整组补 SIGKILL **只发一次**：组长自己退出时 `dead()` 已经当场扫过并把 pgid 摘掉，
+    // 这里看到 `groups` 里没有它 ⇒ 不再重复打（重复打正是 PID 复用误杀的另一个入口）。
+    if (groups.has(pid)) {
+      try {
+        killImpl(-pid, 'SIGKILL');
+      } catch { /* ESRCH：整组已退，正常竞态 */ }
+    }
     live.delete(pid);
     // 只有**显式整组回收走完**才从进程组集合里删；自然退出不删（见 `groups` 的注释）。
     groups.delete(pid);
@@ -470,6 +482,16 @@ export function createMcpHub(options = {}) {
     const dead = (code, signal, prefix) => {
       e.gone = { code, signal };
       if (e.pid != null) live.delete(e.pid);
+      // 评审 #950 复审④：**组长退出的这一刻当场扫一遍整组**，而不是把这个 pgid 留到宿主
+      // 退出时再扫。留着的代价是「pgid 在等待期间可能被系统复用 ⇒ 宿主退出时那一发 SIGKILL
+      // 打到无关进程组上」，而「只会 ESRCH」并没有保证。当场扫的窗口只有一次 reap 那么长，
+      // 扫完立刻摘除 ⇒ 集合里只剩**活着的**组长，`boundedAdd` 的上限也就退化成纯防御。
+      if (e.pid != null && groups.has(e.pid)) {
+        try {
+          killImpl(-e.pid, 'SIGKILL');   // 后代还活着就一起收；整组已空 ⇒ ESRCH
+        } catch { /* ESRCH：整组已退，正常竞态 */ }
+        groups.delete(e.pid);
+      }
       const why = hubError(HUB_ERRORS.UNREACHABLE,
         `${prefix}（code=${String(code)} signal=${String(signal)}）stderr_tail=`
         + `${redactValues(e.stderrTail, e.values).slice(-200)}`);

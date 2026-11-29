@@ -496,3 +496,46 @@ test('#950③ groups 兜底集合有界：超过上限 FIFO 淘汰最老的（�
   assert.deepEqual([...set], [2, 3], `cap=2 时最老的 1 必须被淘汰，实际 ${JSON.stringify([...set])}`);
   assert.equal(boundedAdd(set, 4, 3).size, 3);
 });
+
+test('#950④ 组长自然退出 ⇒ **当场**对整组补 SIGKILL 并摘掉 pgid（不留长命 stale pgid）', async () => {
+  // 为什么必须当场扫而不是留到宿主退出：留着的 pgid 在等待期间可能被系统复用 ⇒
+  // 宿主退出时那一发 SIGKILL 会打到**无关进程组**上（「只会 ESRCH」没有保证）。
+  const { EventEmitter } = await import('node:events');
+  const killed = [];
+  const child = new EventEmitter();
+  child.pid = 4343;
+  // `write` 必须有：否则 `startLocked` 的握手帧会抛 TypeError ⇒ 直接走进 killChild，
+  // 测不到「组长自己退出」这条路。
+  child.stdin = { end() {}, write() {}, writable: true };
+  const stream = () => {
+    const st = new EventEmitter();
+    st.setEncoding = () => {};
+    st.destroy = () => {};
+    return st;
+  };
+  child.stdout = stream();
+  child.stderr = stream();
+  child.kill = () => {};
+
+  const pool = new HubFakePool({ items: [mcpItem({})] });
+  const hub = createMcpHub({
+    credsDir: credDirWith({}),
+    log: () => {},
+    pool,
+    spawnImpl: () => child,
+    killImpl: (pid, sig) => { killed.push([pid, sig]); },
+    closeGraceMs: 1,
+  });
+  const pending = hub.callTool({ slug: 'acme-search', tool: 'echo', args: {} }).catch(() => 'rejected');
+  await new Promise((r) => setImmediate(r));
+  assert.deepEqual(killed, [], `组长还活着时不该有人被信号，实际 ${JSON.stringify(killed)}`);
+
+  child.emit('exit', 1, null);      // 组长**自己**死了（不是我们杀的）
+  await pending;
+  assert.deepEqual(killed, [[-4343, 'SIGKILL']],
+    `组长退出当场就要对整组补一发 SIGKILL，实际 ${JSON.stringify(killed)}`);
+
+  await hub.shutdown();             // 已摘除 ⇒ 不许再对同一 pgid 发信号（复用面）
+  assert.deepEqual(killed, [[-4343, 'SIGKILL']],
+    `pgid 必须已摘除，shutdown 不得再打同一组，实际 ${JSON.stringify(killed)}`);
+});
