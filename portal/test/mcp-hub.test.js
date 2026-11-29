@@ -17,6 +17,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { spawnSync } from 'node:child_process';
 import test, { afterEach } from 'node:test';
 
 import {
@@ -25,6 +26,7 @@ import {
 } from '../src/mcp-hub.js';
 
 const FAKE_SERVER = fileURLToPath(new URL('./fake-mcp-server.js', import.meta.url));
+
 const SENTINEL = 'SENTINEL-CRED-9f3c1a7b';
 
 // ---- 夹具生命周期：mkdtemp 与注册 rm 必须同条用例闭环（#880 口径，同 market-mcp.test.js） ----
@@ -381,4 +383,34 @@ test('HA-9b 凭据目录与文件名的口径（env 覆盖 / ~ 展开 / <slug>.<
     { values: { API_TOKEN: SENTINEL }, missing: [] });
   assert.deepEqual(readSlotCredentials({ dir, slug: 'acme', slots: [{ name: 'NOPE' }] }),
     { values: {}, missing: ['NOPE'] }, 'missing 只含槽位名，不含值');
+});
+
+// ---------------------------------------------------------------------------
+// HA-10 宿主退出不得留下孤儿 MCP（`process.on('exit')` 兜底）
+// ---------------------------------------------------------------------------
+const FAKE_HOST = fileURLToPath(new URL('./fake-mcp-hub-host.js', import.meta.url));
+
+test('HA-10 宿主不调 shutdown 就退出 ⇒ MCP 子进程被整组 SIGKILL（不留孤儿）', async () => {
+  // 为什么要这条，而不是只看 `shutdown()` 写对了：组长 `detached:true` ⇒ 子进程**不随宿主退出**。
+  // 实测到的后果不是「难看」而是**挂死**：孤儿假 server 拿着继承来的 stdout 写端，
+  // 让 `node --test` 对那支测试文件的读端永远等不到 EOF ⇒ 整片测试卡住（本轮真撞上过）。
+  const dir = mkTmp('orphan');
+  const pidFile = path.join(dir, 'child-pid');
+  const run = spawnSync(process.execPath, [FAKE_HOST, '--fake-server', FAKE_SERVER, '--pid-file', pidFile],
+    { encoding: 'utf8', timeout: 20_000 });
+  assert.equal(run.status, 0, `宿主子进程应正常退出：${String(run.stderr ?? '').slice(0, 400)}`);
+  const pid = Number(fs.readFileSync(pidFile, 'utf8'));
+  assert.ok(Number.isInteger(pid) && pid > 0, `应记录到 MCP 子进程 pid，实际 ${String(pid)}`);
+  assert.ok(await waitForGone(pid), `宿主已退出，pid=${String(pid)} 却还活着（孤儿 = 兜底失效）`);
+});
+
+test('HA-10b 对照组：同一夹具走 shutdown() 时同样不留孤儿（判据不是恒真）', async () => {
+  const dir = mkTmp('orphan');
+  const pidFile = path.join(dir, 'child-pid');
+  const run = spawnSync(process.execPath,
+    [FAKE_HOST, '--fake-server', FAKE_SERVER, '--pid-file', pidFile, '--shutdown'],
+    { encoding: 'utf8', timeout: 20_000 });
+  assert.equal(run.status, 0, `宿主子进程应正常退出：${String(run.stderr ?? '').slice(0, 400)}`);
+  const pid = Number(fs.readFileSync(pidFile, 'utf8'));
+  assert.ok(await waitForGone(pid), `shutdown() 后 pid=${String(pid)} 仍存活`);
 });

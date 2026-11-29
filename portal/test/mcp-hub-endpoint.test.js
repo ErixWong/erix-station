@@ -1,0 +1,309 @@
+// portal/test/mcp-hub-endpoint.test.js —— `POST /api/internal/mcp/hub/call` 的判据（issue #946 阶段 2a）
+//
+// 这一支只管「端点 + 授权 + 审计」那一层（进程池本体在 mcp-hub.test.js）：
+//   EP-1 未安装 / EP-2 `enabled=false` / EP-3 item 非 published ⇒ **403 且假 server 调用计数 = 0**
+//        （计数为 0 是「拒绝 ⇒ 零上游请求」的**实证**，不是读代码读出来的；同时也断言注入的 hub spy 一次没被碰）
+//   EP-4 已授权 ⇒ 200，审计 `internal.mcp_hub_call` 形状正确、**不含 args**
+//   EP-5 凭据不出现在响应体 / 错误体 / 审计里（哨兵值三处断言）
+//   EP-6 崩溃重启：第一次调用后自杀 ⇒ 下一次调用 200（自动重启）
+//   EP-7 拒绝的审计是 `capability_policy_denied`，payload 只有 fde/slug/tool/reason
+//   EP-8 参数校验与容器 token（slug 非法 ⇒ 400；无 token ⇒ 401）
+//
+// fake pool，不碰真实 DB；假 MCP server 是 `fake-mcp-server.js`（不起真 MCP）。
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import test, { afterEach } from 'node:test';
+
+import { createServer } from '../src/http.js';
+import { cookieSettings } from '../src/config.js';
+import { createMcpHub, DENY_REASONS, HUB_ERRORS } from '../src/mcp-hub.js';
+import { seedClaimable } from './fake-internal-pool.js';
+
+const FAKE_SERVER = fileURLToPath(new URL('./fake-mcp-server.js', import.meta.url));
+const CRED_SENTINEL = 'HUBCRED-3d9e2f5a';
+const ARGS_SENTINEL = 'ARGS-SENTINEL-77b1';
+
+const tmpDirs = [];
+function mkTmp(tag) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), `mcp-hub-ep-${tag}-`));
+  tmpDirs.push(dir);
+  return dir;
+}
+const cleanups = [];
+afterEach(async () => {
+  while (cleanups.length > 0) await cleanups.pop()();
+  while (tmpDirs.length > 0) fs.rmSync(tmpDirs.pop(), { recursive: true, force: true, maxRetries: 3 });
+});
+
+const BASE_CONFIG = {
+  sessionTtlSeconds: 604800, sessionRenewIntervalSeconds: 3600, pendingTokenTtlSeconds: 120,
+  totp: { issuer: 'erix-station-test', digits: 6, period: 30, window: 1 },
+  loginRateLimit: { maxFailures: 100, windowMs: 60_000, blockMs: 60_000, maxEntries: 10000 },
+  totpRateLimit: { maxFailures: 100, windowMs: 60_000, blockMs: 60_000, perTokenMaxFailures: 100, maxEntries: 10000 },
+  kdfConcurrency: 2, kdfQueueLimit: 100, kdfQueueTimeoutMs: 30000,
+  maxLoginLength: 128, maxPasswordLength: 256,
+};
+
+/**
+ * 在 `seedClaimable` 的池上补 hub 需要的三条 SQL（未认出的 SQL 仍然直接抛，缺 handler 不许静默）。
+ * `mcpItems` 可按用例改：授权判据的真假就是改这里，而不是改产品代码。
+ */
+function makePool({ items }) {
+  const seeded = seedClaimable();   // 容器 fde_name='alice'，user id='u1'，token='tok_plain'
+  const pool = seeded.pool;
+  pool.mcpItems = items;
+  const base = pool.query.bind(pool);
+  pool.query = async (sql, params = []) => {
+    const s = String(sql).replace(/\s+/g, ' ').trim();
+    if (/^SELECT id, slug, kind, state, manifest FROM capability_items WHERE slug = \$1$/.test(s)) {
+      const it = pool.mcpItems.find((i) => i.slug === params[0]);
+      return { rows: it ? [{ id: it.id, slug: it.slug, kind: it.kind, state: it.state, manifest: it.manifest }] : [] };
+    }
+    if (/^SELECT name, inject, required FROM capability_params WHERE item_id = \$1 ORDER BY name$/.test(s)) {
+      const it = pool.mcpItems.find((i) => i.id === params[0]);
+      return { rows: (it?.slots ?? []).map((sl) => ({ name: sl.name, inject: sl.inject, required: sl.required })) };
+    }
+    if (s.includes('FROM capability_items i') && s.includes('LEFT JOIN fde_capability_installs')) {
+      const [slug, fdeId] = params;
+      const it = pool.mcpItems.find((i) => i.slug === slug);
+      if (!it) return { rows: [] };
+      const inst = (it.installs ?? []).find((x) => x.fde_id === fdeId);
+      return {
+        rows: [{
+          id: it.id, slug: it.slug, kind: it.kind, state: it.state,
+          no_install_row: inst === undefined,
+          installed_and_enabled: inst !== undefined && inst.enabled === true,
+        }],
+      };
+    }
+    return base(sql, params);
+  };
+  return { pool, token: seeded.token, userId: seeded.userId };
+}
+
+function mcpItem({ slug = 'acme-search', slots = [], state = 'published', installs = [{ fde_id: 'u1', enabled: true }], flags = [], manifest = {} } = {}) {
+  return {
+    id: `item-${slug}`, slug, kind: 'mcp', state, installs, slots,
+    manifest: { transport: 'stdio', command: process.execPath, args: [FAKE_SERVER, ...flags], ...manifest },
+  };
+}
+
+/** 起一台带 hub 的 server：hub 的凭据目录指向临时目录，退避/宽限都注成短值。 */
+async function start({ items, creds = {}, hubFlags = {} } = {}) {
+  const { pool, token, userId } = makePool({ items });
+  const credsDir = mkTmp('creds');
+  for (const [name, value] of Object.entries(creds)) fs.writeFileSync(path.join(credsDir, name), value, { mode: 0o600 });
+  const realHub = createMcpHub({ pool, credsDir, callTimeoutMs: 5000, closeGraceMs: 20, ...hubFlags });
+  // spy 包一层：拒绝时**必须一次都没碰 hub**（比「假 server 没被 spawn」更靠前的那道证据）。
+  const spy = { calls: 0 };
+  const hub = {
+    callTool: async (arg) => { spy.calls += 1; return realHub.callTool(arg); },
+    health: (s) => realHub.health(s),
+    shutdown: () => realHub.shutdown(),
+  };
+  const staticDir = mkTmp('static');
+  const server = createServer({
+    pool, mcpHub: hub, config: { ...BASE_CONFIG, cookie: cookieSettings('dev-mcp-hub', 604800), staticDir },
+    log: { warn() {}, info() {}, error() {}, debug() {} },
+  });
+  await new Promise((res) => server.listen(0, '127.0.0.1', res));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  cleanups.push(async () => {
+    server.closeAllConnections?.();
+    await new Promise((res) => server.close(res));
+    await realHub.shutdown();
+  });
+  const call = async (body, { tokenOverride = token } = {}) => {
+    const res = await fetch(`${base}/api/internal/mcp/hub/call`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${tokenOverride}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    return { status: res.status, body: await res.json().catch(() => null), text: null };
+  };
+  const auditRows = () => pool.auditLog.map((p) => ({ actor_id: p[0], action: p[1], target: p[2], details: safeJson(p[3]) }));
+  const hubCalls = () => spy.calls;
+  return { pool, base, call, token, userId, credsDir, auditRows, hubCalls, hub, realHub };
+}
+
+function safeJson(text) {
+  try {
+    return JSON.parse(String(text));
+  } catch {
+    return String(text);
+  }
+}
+
+function counterPath(dir, name = 'counter') {
+  return path.join(dir, `${name}.count`);
+}
+function readCounter(file) {
+  try {
+    return fs.readFileSync(file, 'utf8').trim().split('\n').filter((x) => x !== '').length;
+  } catch {
+    return 0;
+  }
+}
+
+async function waitForGone(pid, timeoutMs = 3000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      process.kill(pid, 0);
+    } catch {
+      return true;
+    }
+    await new Promise((r) => setTimeout(r, 10));
+  }
+  return false;
+}
+
+// ---------------------------------------------------------------------------
+// EP-1..EP-3 三种拒绝 ⇒ 403 + 零上游请求
+// ---------------------------------------------------------------------------
+for (const [name, build, reason] of [
+  ['未安装', () => mcpItem({ installs: [] }), DENY_REASONS.NOT_INSTALLED],
+  ['enabled=false', () => mcpItem({ installs: [{ fde_id: 'u1', enabled: false }] }), DENY_REASONS.DISABLED],
+  ['item 非 published', () => mcpItem({ state: 'draft' }), DENY_REASONS.NOT_PUBLISHED],
+  ['kind 非 mcp', () => ({ ...mcpItem(), kind: 'skill' }), DENY_REASONS.NOT_MCP],
+]) {
+  test(`EP ${name} ⇒ 403 capability_policy_denied（reason=${reason}）且假 server 调用计数 = 0`, async () => {
+    const dir = mkTmp('root');
+    const counter = counterPath(dir);
+    const it = build();
+    it.manifest.args = [FAKE_SERVER, '--counter', counter];   // 把计数文件接进 manifest
+    const s = await start({ items: [it] });
+    s.pool.mcpItems = [it];
+
+    const res = await s.call({ slug: 'acme-search', tool: 'echo', args: { secret: ARGS_SENTINEL } });
+    assert.equal(res.status, 403);
+    assert.deepEqual(res.body, { ok: false, error: { code: 'capability_policy_denied', reason } });
+    assert.equal(readCounter(counter), 0, '假 server 一次也没被打到（零上游请求）');
+    assert.equal(s.hubCalls(), 0, '拒绝路径一次也没碰 hub（连 callTool 都没进）');
+    assert.ok(!JSON.stringify(res.body).includes(ARGS_SENTINEL), '错误体不带 args');
+
+    const denied = s.auditRows().filter((r) => r.action === 'capability_policy_denied');
+    assert.equal(denied.length, 1, `应恰有一条 capability_policy_denied，实有 ${String(denied.length)}`);
+    assert.deepEqual(Object.keys(denied[0].details).sort(), ['fde', 'reason', 'slug', 'tool']);
+    assert.deepEqual(denied[0].details, { fde: 'alice', slug: 'acme-search', tool: 'echo', reason });
+    assert.equal(denied[0].target, 'fde:alice');
+    assert.equal(s.auditRows().filter((r) => r.action === 'internal.mcp_hub_call').length, 0, '被拒的调用不该记成功账');
+  });
+}
+
+// ---------------------------------------------------------------------------
+// EP-4 已授权 ⇒ 200 + 审计形状
+// ---------------------------------------------------------------------------
+test('EP-4 已授权 ⇒ 200 {ok:true,result}，审计记 fde/slug/tool/outcome/durationMs 且不含 args', async () => {
+  const dir = mkTmp('root');
+  const counter = counterPath(dir);
+  const it = mcpItem({ flags: ['--counter', counter] });
+  const s = await start({ items: [it] });
+
+  const res = await s.call({ slug: 'acme-search', tool: 'echo', args: { q: 'hi', blob: ARGS_SENTINEL } });
+  assert.equal(res.status, 200);
+  assert.equal(res.body.ok, true);
+  assert.match(JSON.stringify(res.body.result), /tool=echo/);
+  assert.equal(readCounter(counter), 1);
+  assert.equal(s.hubCalls(), 1);
+
+  const rows = s.auditRows();
+  const ok = rows.filter((r) => r.action === 'internal.mcp_hub_call');
+  assert.equal(ok.length, 1);
+  assert.deepEqual(Object.keys(ok[0].details).sort(), ['durationMs', 'fde', 'outcome', 'slug', 'tool']);
+  assert.equal(ok[0].details.fde, 'alice');
+  assert.equal(ok[0].details.slug, 'acme-search');
+  assert.equal(ok[0].details.tool, 'echo');
+  assert.equal(ok[0].details.outcome, 'ok');
+  assert.equal(typeof ok[0].details.durationMs, 'number');
+  assert.equal(ok[0].target, 'fde:alice');
+  assert.equal(rows.filter((r) => r.action === 'capability_policy_denied').length, 0);
+  assert.ok(!JSON.stringify(rows).includes(ARGS_SENTINEL), `审计里不得出现 args 内容：${JSON.stringify(rows)}`);
+});
+
+// ---------------------------------------------------------------------------
+// EP-5 凭据不外流（响应体 / 错误体 / 审计）
+// ---------------------------------------------------------------------------
+test('EP-5 凭据哨兵不出现在响应体、错误体与审计里', async () => {
+  const dir = mkTmp('root');
+  const counter = counterPath(dir);
+  const outbox = path.join(dir, 'outbox');
+  const it = mcpItem({
+    slots: [{ name: 'API_TOKEN', inject: 'env', required: true }],
+    flags: ['--counter', counter, '--outbox', outbox, '--cred-slot', 'API_TOKEN', '--leak-stderr'],
+  });
+  const s = await start({ items: [it], creds: { 'acme-search.API_TOKEN': CRED_SENTINEL } });
+
+  // ① 成功路径：值确实注进了子进程（outbox 是测试自己收的），但响应体里没有
+  const ok = await s.call({ slug: 'acme-search', tool: 'echo', args: {} });
+  assert.equal(ok.status, 200);
+  assert.equal(fs.readFileSync(outbox, 'utf8'), `API_TOKEN=${CRED_SENTINEL}`);
+  assert.ok(!JSON.stringify(ok.body).includes(CRED_SENTINEL), `响应体含凭据：${JSON.stringify(ok.body)}`);
+
+  // ② 失败路径：假 server 死在途且把值打进 stderr ⇒ 响应只给 code，不给 message
+  const bad = await s.call({ slug: 'acme-search', tool: 'die', args: {} });
+  assert.equal(bad.status, 502);
+  assert.deepEqual(bad.body, { ok: false, error: { code: HUB_ERRORS.UNREACHABLE } });
+  assert.ok(!JSON.stringify(bad.body).includes(CRED_SENTINEL), `错误体含凭据：${JSON.stringify(bad.body)}`);
+
+  // ③ 审计里也没有（两条审计都只记形状）
+  assert.ok(!JSON.stringify(s.auditRows()).includes(CRED_SENTINEL), `审计含凭据：${JSON.stringify(s.auditRows())}`);
+});
+
+// ---------------------------------------------------------------------------
+// EP-6 崩溃重启
+// ---------------------------------------------------------------------------
+test('EP-6 假 server 第一次调用后自杀 ⇒ 下一次调用自动重启并成功', async () => {
+  const dir = mkTmp('root');
+  const counter = counterPath(dir);
+  const it = mcpItem({ flags: ['--counter', counter, '--suicide-after', '1'] });
+  const s = await start({ items: [it] });
+
+  const first = await s.call({ slug: 'acme-search', tool: 'echo', args: {} });
+  assert.equal(first.status, 200);
+  const pid = s.realHub.health('acme-search').pid;
+  assert.ok(await waitForGone(pid), '假 server 应当已自杀');
+
+  const second = await s.call({ slug: 'acme-search', tool: 'echo', args: {} });
+  assert.equal(second.status, 200, `重启后应成功，实际 ${String(second.status)} ${JSON.stringify(second.body)}`);
+  assert.match(JSON.stringify(second.body.result), /calls=1/, '新进程 ⇒ 假 server 计数归零');
+  assert.notEqual(s.realHub.health('acme-search').pid, pid, '必须是新进程');
+  assert.equal(readCounter(counter), 2);
+});
+
+// ---------------------------------------------------------------------------
+// EP-7 失败审计的形状（outcome=error + code，仍不含 args/正文）
+// ---------------------------------------------------------------------------
+test('EP-7 上游失败的审计记 outcome=error 与 code，不带 args 与结果正文', async () => {
+  const dir = mkTmp('root');
+  const it = mcpItem({ flags: ['--counter', counterPath(dir), '--hang'] });
+  const s = await start({ items: [it], hubFlags: { callTimeoutMs: 300 } });
+
+  const res = await s.call({ slug: 'acme-search', tool: 'echo', args: { blob: ARGS_SENTINEL } });
+  assert.equal(res.status, 504);
+  assert.deepEqual(res.body, { ok: false, error: { code: HUB_ERRORS.TIMEOUT } });
+  const rows = s.auditRows().filter((r) => r.action === 'internal.mcp_hub_call');
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].details.outcome, 'error');
+  assert.equal(rows[0].details.code, HUB_ERRORS.TIMEOUT);
+  assert.equal(typeof rows[0].details.durationMs, 'number');
+  assert.ok(!JSON.stringify(rows).includes(ARGS_SENTINEL), '审计不带 args');
+});
+
+// ---------------------------------------------------------------------------
+// EP-8 参数与认证
+// ---------------------------------------------------------------------------
+test('EP-8 slug 非法 ⇒ 400 且不碰 hub；缺 tool ⇒ 400；无 token ⇒ 401', async () => {
+  const s = await start({ items: [mcpItem()] });
+  const bad1 = await s.call({ slug: 'Bad Slug!', tool: 'echo' });
+  assert.equal(bad1.status, 400);
+  assert.equal(bad1.body.error.code, 'validation_failed');   // HttpError 信封（不是 hub 的 {ok:false,error:{code}}）
+  const bad2 = await s.call({ slug: 'acme-search' });
+  assert.equal(bad2.status, 400);
+  assert.equal(s.hubCalls(), 0);
+  const noAuth = await s.call({ slug: 'acme-search', tool: 'echo' }, { tokenOverride: '' });
+  assert.equal(noAuth.status, 401);
+});

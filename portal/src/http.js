@@ -55,6 +55,7 @@ import * as delegation from './delegation.js'; // 子 run（delegation）读侧�
 import * as macroRoutes from './macro-routes.js'; // #526：宏平台 HTTP 业务层（if 链只做「匹配+鉴权+转发」，不再撑大本文件）
 import { MacroError } from './macros.js'; // #526：宏域错误载体（httpStatus 自带在错误上，一处映射）
 import * as market from './market.js'; // #595：能力市场（校验/安装面），本文件只做「匹配+鉴权+转发+审计」
+import * as mcpHubLib from './mcp-hub.js'; // #946 形态③ hub：平台侧 stdio MCP 进程池（本文件只做鉴权+审计+转发）
 import { metricsApiPayload } from './system-metrics.js'; // #650：管理台系统监控（响应本体在那个模块，本文件只做匹配+递旋钮）
 import { resolveRequestLocale } from './locale.js'; // #803 S1：请求语言谈判（错误文案 + 运行时设置 label/hint 共用，纯函数零依赖）
 import { normalizeUserLocale, setUserLocale } from './db.js'; // #828 P1：账号级语言偏好的写侧归一化 + 写库
@@ -887,6 +888,8 @@ export function partialBufferHealth(buffer = partialOutputs) {
 export function createServer({
   pool, config, log = console, docker = null, llmGateway = null, mailerProvider = null,
   tlsConnect = null, tlsRoutePath = '/proc/net/route',
+  // #946 2a：MCP hub 的注入点（生产不传 ⇒ 首次调用时按 `ctx.pool` 懒造单例；单测传一个指到临时凭据目录的池）。
+  mcpHub = null,
 }) {
   const loginLimiter = createRateLimiter(config.loginRateLimit);
   // TOTP 失败限流按「账户 + IP」计数（防换新 pending_token 绕过）；单 token 尝试上限单独计。
@@ -1022,6 +1025,8 @@ export function createServer({
     // #456：最近一次**真机校验**结果（内存态，单实例）。GET 只回缓存，绝不主动连（那是 verify 端点的事）。
     // 上传/回滚成功后会被重置成 `unknown`——旧结果对应的是上一张证书，留着就是撒谎。
     tlsLive: { status: 'unknown', checkedAt: null },
+    // #946 2a：MCP hub 进程池（`null` ⇒ 首次 hub 调用时按本 ctx 的 pool 懒造）。
+    mcpHub,
     llmGateway: llmGateway ?? createLlmGatewayClient({
       adminUrl: config.llmGatewayAdminUrl ?? 'http://station-litellm:4000',
       masterKey: config.llmGatewayMasterKey ?? '',
@@ -6042,6 +6047,68 @@ async function handleInternal(req, res, ctx, url) {
       },
     }).catch(() => {});
     return sendJson(res, 200, out);
+  }
+  // #946 阶段 2a、形态③ hub：FDE 容器把**一次** `tools/call` 交给平台代打。
+  // 为什么要有这个东西：私网 MCP server 的凭据**不下发**（形态② 是把值注进容器 env），
+  // 而拿到凭据就等于拿到“能直连那堆内网”的能力——而“不直连私网”正是要保的边界。
+  // 所以这里只给三样：入口（本端点）、卡尺（下面三条授权判据）、账（两条审计）。
+  if (pathname === '/api/internal/mcp/hub/call') {
+    if (req.method !== 'POST') throw new HttpError(405, 'method_not_allowed', 'method not allowed');
+    requireJson(req);
+    const body = await readJsonBody(req);
+    const slug = typeof body?.slug === 'string' ? body.slug : '';
+    const tool = typeof body?.tool === 'string' ? body.tool : '';
+    if (!market.SKILL_SLUG_RE.test(slug)) {
+      throw new HttpError(400, 'validation_failed', 'slug 不合法', { en: 'invalid slug', details: { field: 'slug', slug } });
+    }
+    if (tool === '') {
+      throw new HttpError(400, 'validation_failed', '缺少 tool', { en: 'tool is required', details: { field: 'tool' } });
+    }
+    // 容器身份 ⇒ FDE（与 `/api/internal/mcp/servers` 同一口径：`fde_name` 在 `container` 上，**不在** `user` 上）。
+    const fde = { id: user.id, name: container?.fde_name };
+    const t0 = Date.now();
+    const duration = () => Date.now() - t0;
+    // 授权判据（三条全成立才放行）：该 FDE 对 item 有安装行且 `enabled = true`
+    // + `capability_items.state = 'published'` + `kind = 'mcp'`。
+    const verdict = fde.name
+      ? await mcpHubLib.authorizeMcpCall({ pool: ctx.pool, fdeId: fde.id, slug })
+      : { allowed: false, reason: mcpHubLib.DENY_REASONS.IDENTITY_MISSING, slug };
+    if (!verdict.allowed) {
+      // 拒绝 ⇒ **零上游请求**：直接 return，一行也没碰 hub（不 spawn、不发帧）。
+      // 审计只记 fde/slug/tool/reason——**不记 args**（参数体里可能带用户数据，而审计是长期留存面）。
+      await auth.audit(ctx.pool, {
+        actorId: null,
+        action: 'capability_policy_denied',
+        target: `fde:${fde.name ?? 'unknown'}`,
+        details: { fde: fde.name ?? null, slug, tool, reason: verdict.reason },
+      }).catch(() => {});
+      return sendJson(res, 403, { ok: false, error: { code: 'capability_policy_denied', reason: verdict.reason } });
+    }
+    const hub = ctx.mcpHub ?? mcpHubLib.getSharedMcpHub({ pool: ctx.pool, log: (level, msg, fields) => ctx.log?.[level ?? 'info']?.(`[mcp-hub] ${msg} ${JSON.stringify(fields ?? {})}`) });
+    try {
+      const result = await hub.callTool({ slug, tool, args: body?.args ?? {} });
+      // 成功审计同样**不记 args、不记结果正文**（只记形状：谁、哪个 server、哪个工具、成不成、多久）。
+      await auth.audit(ctx.pool, {
+        actorId: null,
+        action: 'internal.mcp_hub_call',
+        target: `fde:${fde.name}`,
+        details: { fde: fde.name, slug, tool, outcome: 'ok', durationMs: duration() },
+      }).catch(() => {});
+      res.setHeader('cache-control', 'no-store');
+      return sendJson(res, 200, { ok: true, result });
+    } catch (err) {
+      const code = String(err?.code ?? mcpHubLib.HUB_ERRORS.UNREACHABLE);
+      const status = mcpHubLib.HTTP_STATUS_FOR_HUB_ERROR[code] ?? 502;
+      await auth.audit(ctx.pool, {
+        actorId: null,
+        action: 'internal.mcp_hub_call',
+        target: `fde:${fde.name}`,
+        details: { fde: fde.name, slug, tool, outcome: 'error', durationMs: duration(), code },
+      }).catch(() => {});
+      // 响应只给**错误码**：`err.message` 可能带 stderr 尾巴，不往外递（脱敏已兼一道，但不依赖它）。
+      res.setHeader('cache-control', 'no-store');
+      return sendJson(res, status, { ok: false, error: { code } });
+    }
   }
   if (pathname === '/api/internal/mcp/tools-cache') {
     if (req.method !== 'POST') throw new HttpError(405, 'method_not_allowed', 'method not allowed');

@@ -64,6 +64,8 @@ export const DENY_REASONS = Object.freeze({
   NOT_MCP: 'item_not_mcp',
   NOT_INSTALLED: 'not_installed',
   DISABLED: 'install_disabled',
+  /** 容器身份里没 `fde_name`（无法回答“这个容器属于哪个 FDE”）⇒ 无法判据 ⇒ 只能拒。 */
+  IDENTITY_MISSING: 'container_identity_missing',
 });
 
 /**
@@ -245,6 +247,27 @@ export function createMcpHub(options = {}) {
   const entries = new Map();   // slug -> entry
   let hubClosed = false;
 
+  // **进程表上的子进程登记**（与 `process.on('exit')` 兜底）：组长 `detached:true` 自成进程组
+  // ⇒ 它**不随宿主退出**（runner 同口径，那边靠 agentd 补杀），而平台进程没有 agentd。
+  // 不兜底的话：任何一条没走到 `shutdown()` 的退出路径（测试文件跑完、崩溃、`process.exit`）
+  // 都会留下一个孤儿 MCP，而它**拿着继承来的 stdout 管道写端**⇒ 下游读端永远等不到 EOF
+  //（实测：`node --test` 因一个孤儿假 server 而整片挂死）。
+  const live = new Map();        // pid -> { kill, name }
+  const killAllLive = () => {
+    for (const [pid, rec] of live) {
+      try {
+        rec.kill(-pid, 'SIGKILL');   // 打**进程组**（组长 `detached:true`）
+      } catch { /* ESRCH：整组已退，正常竞态 */ }
+    }
+    live.clear();
+  };
+  let exitHookInstalled = false;
+  const installExitHook = () => {
+    if (exitHookInstalled) return;
+    exitHookInstalled = true;
+    process.on('exit', killAllLive);   // `exit` 里只能跑同步代码 ⇒ SIGKILL（SIGTERM 已来不及）
+  };
+
   const emit = (level, msg, fields = {}) => {
     if (typeof log !== 'function') return;
     try {
@@ -327,6 +350,12 @@ export function createMcpHub(options = {}) {
         killImpl(-pid, 'SIGKILL');
       } catch { /* 同上 */ }
     }
+    live.delete(pid);
+    // 把三个管道销毁：否则杀不干净的子进程会把**继承来的 stdout 写端**握在手里，
+    // 而任何一个拿着同一个写端的进程都能让「读端永远不 EOF」。
+    for (const s of [e.child?.stdin, e.child?.stdout, e.child?.stderr]) {
+      try { s?.destroy?.(); } catch { /* 已销毁 */ }
+    }
     resetChild(e);
   }
 
@@ -369,6 +398,10 @@ export function createMcpHub(options = {}) {
     e.gone = null;
     e.pid = Number.isInteger(child.pid) ? child.pid : null;
     e.state = 'starting';
+    if (e.pid != null) {
+      live.set(e.pid, { kill: killImpl, name: e.slug });
+      installExitHook();
+    }
     child.stdout?.setEncoding('utf8');
     child.stdout?.on('data', (chunk) => {
       e.stdoutBuf += chunk;
@@ -386,6 +419,7 @@ export function createMcpHub(options = {}) {
     });
     const dead = (code, signal, prefix) => {
       e.gone = { code, signal };
+      if (e.pid != null) live.delete(e.pid);
       const why = hubError(HUB_ERRORS.UNREACHABLE,
         `${prefix}（code=${String(code)} signal=${String(signal)}）stderr_tail=`
         + `${redactValues(e.stderrTail, e.values).slice(-200)}`);
@@ -563,6 +597,13 @@ export function createMcpHub(options = {}) {
       e.state = 'closed';
     }
     entries.clear();
+    // 兜底：走到这里还在册的（互斥链里刚报出来的、或销组失败的）直接 SIGKILL，
+    // 并把 `exit` 钩子摘掉（不让一个已关的池把钩子留在进程上）。
+    killAllLive();
+    if (exitHookInstalled) {
+      exitHookInstalled = false;
+      process.removeListener('exit', killAllLive);
+    }
   }
 
   return { callTool, health, shutdown, healthAll: () => [...entries.keys()].map((s) => ({ slug: s, ...health(s) })) };
