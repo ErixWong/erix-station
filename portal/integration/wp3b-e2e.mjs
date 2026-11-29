@@ -432,6 +432,13 @@ test('WP3b 端到端：真实 runner 镜像 + agentd/worker + mock LLM + 崩溃�
   t.after(cleanup);
 
   try {
+    // #227.4：阶段块包成 t.test('phase: …') 子测试（TAP 能报 # tests N 并定位到阶段）；
+    // 跨阶段共享状态都走模块级 S，无需 hoist；fail-fast 守卫（对齐 wp2a 口径）：首个阶段失败⇒后续整段 skip。
+    let fatal = null;
+
+    await t.test('phase: ① 预清理 + 构建 runner 镜像 + 起栈（含 station-litellm）', async (t2) => {
+      if (fatal) { t2.skip(`前置段已失败，跳过（首个失败：${fatal.message}）`); return; }
+      try {
     // 0) 预清理
     safe(() => compose('down -v', {
       ERIX_USERSPACE_ROOT_HOST: S.userspaceRoot,
@@ -485,7 +492,12 @@ test('WP3b 端到端：真实 runner 镜像 + agentd/worker + mock LLM + 崩溃�
       const r = await fetch(`http://127.0.0.1:${LITELLM_HOST_PORT}/health/readiness`).catch(() => null);
       return r && r.status === 200;
     }, { label: `LiteLLM readiness (${STATION_LITELLM_NAME})`, timeoutMs: 120000 });
+      } catch (err) { if (!fatal) fatal = err; throw err; }
+    });
 
+    await t.test('phase: ② 建用户/登录/建会话 + provision FDE + LLM binding', async (t2) => {
+      if (fatal) { t2.skip(`前置段已失败，跳过（首个失败：${fatal.message}）`); return; }
+      try {
     // 3) 建用户 + 两步登录 + 建会话（P5 目录即项目：自动建 ~/projects/proj1 + chat_sessions 行）
     await insertUser();
     await login();
@@ -551,7 +563,12 @@ test('WP3b 端到端：真实 runner 镜像 + agentd/worker + mock LLM + 崩溃�
     // Binding model selection reaches a running FDE on heartbeat; wait two cycles so the
     // first run cannot race the pre-binding placeholder model (matching WP5/WP6 coverage).
     await sleep(2 * 15_000 + 5_000);
+      } catch (err) { if (!fatal) fatal = err; throw err; }
+    });
 
+    await t.test('phase: ③ agentd 接入（ping/心跳/UID） + run 1 全链路与落库断言', async (t2) => {
+      if (fatal) { t2.skip(`前置段已失败，跳过（首个失败：${fatal.message}）`); return; }
+      try {
     // 5) agentd 连上 SSE 收 ping（§4.3）+ 首次心跳（containers.last_heartbeat）
     await waitFor(() => (agentdLogs().includes('sse ping received') ? true : null), { label: 'agentd SSE ping received', timeoutMs: 60000 });
     await waitFor(() => {
@@ -613,11 +630,21 @@ test('WP3b 端到端：真实 runner 镜像 + agentd/worker + mock LLM + 崩溃�
     // worker 以 UID 1002 运行过（run 1 期间 ps 取证：终态后 worker 已退出，取日志/agentd 记录的 pid 侧写）
     const workerUidLog = agentdLogs().match(/"msg":"worker spawned".*"pid":(\d+)/);
     assert.ok(workerUidLog, 'agentd 记录了 worker pid');
+      } catch (err) { if (!fatal) fatal = err; throw err; }
+    });
 
+    await t.test('phase: ④ token 不落盘（容器文件系统无明文 token）', async (t2) => {
+      if (fatal) { t2.skip(`前置段已失败，跳过（首个失败：${fatal.message}）`); return; }
+      try {
     // 8) token 不落盘：容器文件系统内无明文 token（仅 agentd 内存 /proc/<pid>/environ）
     const grepToken = docker(`exec ${FDE_CONTAINER} sh -c "grep -rl '${S.token}' /home /opt 2>/dev/null || true"`).trim();
     assert.equal(grepToken, '', '容器文件系统内无明文 token');
+      } catch (err) { if (!fatal) fatal = err; throw err; }
+    });
 
+    await t.test('phase: ⑤ 崩溃恢复 run 2（kill → 自动拉起 → re-claim → resume/attempt/事件前缀）', async (t2) => {
+      if (fatal) { t2.skip(`前置段已失败，跳过（首个失败：${fatal.message}）`); return; }
+      try {
     // 9) 崩溃恢复：run 2（同一 session 第二轮，贴近真实多轮）进行中 docker kill（SIGKILL，硬崩溃）
     //    → docker 依 RestartPolicy 自动拉起 → 新 agentd re-claim（attempt+1、resume=true）→ 终态
     const run2 = await sendMessage(S.sessionId, '修复登录页的样式问题');
@@ -721,6 +748,11 @@ test('WP3b 端到端：真实 runner 镜像 + agentd/worker + mock LLM + 崩溃�
     assert.ok(rcEvents.includes(`:${rcAttempts}:0`), `恢复后 attempt=${rcAttempts} 的事件带自身 attempt 号（前缀 :${rcAttempts}:0）：${rcEvents}`);
     const rcRunEnd = psql(`SELECT type FROM run_events WHERE run_id='${run2}' ORDER BY seq DESC LIMIT 1`);
     assert.equal(rcRunEnd, 'run_end', '崩溃恢复后 run_end 仍为最后一条');
+      } catch (err) { if (!fatal) fatal = err; throw err; }
+    });
+
+    // 任一阶段失败：把首个失败重抛给外层 catch（dump 日志 + rethrow），与原单体行为一致。
+    if (fatal) throw fatal;
 
     // eslint-disable-next-line no-console
     console.log('\n[e2e] WP3b OK: 真实 runner 镜像 + agentd/worker + mock LLM + 崩溃恢复 全部通过');

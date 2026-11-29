@@ -569,6 +569,14 @@ test('WP6 end-to-end: LiteLLM virtual key injection, model allow-list, and bindi
   t.after(cleanup);
 
   try {
+    // #227.4：跨阶段共享状态 hoist 到外层（binding/virtualKey/keyMask/aliceSubnet/aliceGateway/nextModel 早期建、后续段用）；
+    // 阶段块包成 t.test('phase: …') 子测试；fail-fast 守卫（对齐 wp2a）：首个阶段失败⇒后续整段 skip；收尾留最外层 t.after。
+    let binding, virtualKey, keyMask, aliceSubnet, aliceGateway, nextModel;
+    let fatal = null;
+
+    await t.test('phase: ① 起栈 + 增量迁移对账', async (t2) => {
+      if (fatal) { t2.skip(`前置段已失败，跳过（首个失败：${fatal.message}）`); return; }
+      try {
     safe(() => compose('down -v', composePaths));
     removeDbDir();
     buildFdeImage(FDE_IMAGE);
@@ -616,7 +624,12 @@ test('WP6 end-to-end: LiteLLM virtual key injection, model allow-list, and bindi
         `fde_llm_bindings.${column} exists`,
       );
     }
+      } catch (err) { if (!fatal) fatal = err; throw err; }
+    });
 
+    await t.test('phase: ② admin 引导 + ensureLlmBinding 建虚拟 key + 路由只含注入/网关/ClientIP', async (t2) => {
+      if (fatal) { t2.skip(`前置段已失败，跳过（首个失败：${fatal.message}）`); return; }
+      try {
     const adminTotp = bootstrapAdmin('admin-wp6');
     S.adminCookie = await login('admin-wp6', adminTotp, ADMIN_PASSWORD);
     const gitHost = await adminApi('/api/admin/git-hosts', {
@@ -650,7 +663,7 @@ test('WP6 end-to-end: LiteLLM virtual key injection, model allow-list, and bindi
     }
 
     // All resources, including the virtual key, are created through the product admin API.
-    const binding = await ensureLlmBinding({
+    binding = await ensureLlmBinding({
       docker,
       dynamicDir: S.dynamicRoot,
       fdeName: FDE_NAMES.alice,
@@ -661,8 +674,8 @@ test('WP6 end-to-end: LiteLLM virtual key injection, model allow-list, and bindi
       modelName: 'e2e-mock-model',
       modelResponse: 'E2E-MOCK-OK',
     });
-    const virtualKey = binding.virtualKey;
-    const keyMask = `sk-...${virtualKey.slice(-4)}`;
+    virtualKey = binding.virtualKey;
+    keyMask = `sk-...${virtualKey.slice(-4)}`;
     assert.equal(binding.modelName, 'e2e-mock-model');
     assert.equal(binding.providerName, `e2e-cred-${FDE_NAMES.alice}`);
     assert.equal(binding.bindingConfig.api_key, keyMask, 'PUT response masks the virtual key');
@@ -673,13 +686,13 @@ test('WP6 end-to-end: LiteLLM virtual key injection, model allow-list, and bindi
     assert.equal(getEcho.body.active_run, false, 'there is no active run');
 
     const outsideModel = await createMockModel(binding.providerId, 'e2e-outside-model', 'OUTSIDE');
-    const nextModel = await createMockModel(binding.providerId, 'e2e-mock-model-b', 'E2E-MOCK-B');
+    nextModel = await createMockModel(binding.providerId, 'e2e-mock-model-b', 'E2E-MOCK-B');
     assert.ok(outsideModel.id && nextModel.id);
 
     const networkRow = psql(
       `SELECT n.subnet, n.gateway FROM fde_networks n JOIN users u ON u.id=n.fde_id WHERE u.fde_name='${FDE_NAMES.alice}'`,
     );
-    const [aliceSubnet, aliceGateway] = networkRow.split('|').map((value) => value.trim());
+    [aliceSubnet, aliceGateway] = networkRow.split('|').map((value) => value.trim());
     assert.ok(aliceSubnet, 'alice subnet allocated');
     assert.ok(aliceGateway, 'alice network gateway allocated');
     await waitFor(() => {
@@ -702,7 +715,12 @@ test('WP6 end-to-end: LiteLLM virtual key injection, model allow-list, and bindi
     assert.ok(!routes1.includes('e2e-mock-model'), 'model names do not enter the route file');
     assert.ok(!routes1.includes('e2e-cred-'), 'credential names do not enter the route file');
     assert.equal(llmRoutesMode(), '600', 'llm-routes.yml mode is 600');
+      } catch (err) { if (!fatal) fatal = err; throw err; }
+    });
 
+    await t.test('phase: ③ allow-list 正/负 + GET /v1/models 只见白名单模型', async (t2) => {
+      if (fatal) { t2.skip(`前置段已失败，跳过（首个失败：${fatal.message}）`); return; }
+      try {
     // The FDE's key can call only the selected model; another registered model is denied.
     await waitHeartbeatDownlink(2);
     const allowed = requestFromFde('alice', '/v1/chat/completions', {
@@ -728,7 +746,12 @@ test('WP6 end-to-end: LiteLLM virtual key injection, model allow-list, and bindi
       [binding.modelName],
       'GET /v1/models returns only the allow-listed model',
     );
+      } catch (err) { if (!fatal) fatal = err; throw err; }
+    });
 
+    await t.test('phase: ④ 心跳 run 完成 + 改模型 /key/update 保 key+key_id + routes2', async (t2) => {
+      if (fatal) { t2.skip(`前置段已失败，跳过（首个失败：${fatal.message}）`); return; }
+      try {
     // Heartbeat downlink selects the model at run time; the run completes normally.
     await createSession('alice');
     const run1 = await sendMessageAndWait('alice', 'WP6 allow-listed model should reply normally');
@@ -766,7 +789,12 @@ test('WP6 end-to-end: LiteLLM virtual key injection, model allow-list, and bindi
     assert.ok(routes2.includes(`llm-${FDE_NAMES.alice}:`), 'router remains after model update');
     assert.ok(routes2.includes(`Bearer ${virtualKey}`), 'key injected after model update is unchanged');
     assert.ok(!routes2.includes('e2e-mock-model-b'), 'updated model name still does not enter the route file');
+      } catch (err) { if (!fatal) fatal = err; throw err; }
+    });
 
+    await t.test('phase: ⑤ 非管理员禁管理 API + deprovision 撤 binding/路由', async (t2) => {
+      if (fatal) { t2.skip(`前置段已失败，跳过（首个失败：${fatal.message}）`); return; }
+      try {
     // Non-admins cannot use the management API.
     const forbiddenGet = await api(S.users.alice.cookie, '/api/admin/llm/providers');
     assert.equal(forbiddenGet.status, 403, 'non-admin GET to the admin API is forbidden');
@@ -791,7 +819,12 @@ test('WP6 end-to-end: LiteLLM virtual key injection, model allow-list, and bindi
       'revoked',
       'deprovision revokes the LiteLLM binding',
     );
+      } catch (err) { if (!fatal) fatal = err; throw err; }
+    });
 
+    await t.test('phase: ⑥ 第二账户 bob 创建即带 binding + 首个会话', async (t2) => {
+      if (fatal) { t2.skip(`前置段已失败，跳过（首个失败：${fatal.message}）`); return; }
+      try {
     // The second new account has a binding from its creation form and can start a first conversation.
     await createSession('bob');
     const firstBobRun = await sendMessageAndWait('bob', 'WP6 onboarding-selected model should reply normally');
@@ -801,6 +834,11 @@ test('WP6 end-to-end: LiteLLM virtual key injection, model allow-list, and bindi
     assert.equal(docker(`inspect ${fdeContainer('bob')} --format {{.State.Status}}`).trim(), 'running',
       'FDE container remains running after the first conversation');
     assert.ok(readLlmRoutes().includes(`llm-${FDE_NAMES.bob}`), 'onboarding publishes the FDE LLM route');
+      } catch (err) { if (!fatal) fatal = err; throw err; }
+    });
+
+    // 任一阶段失败：把首个失败重抛给外层 catch（dump 日志 + rethrow），与原单体行为一致。
+    if (fatal) throw fatal;
 
     console.log('[wp6] ✅ onboarding model selection, LiteLLM key injection, allow-list, key stability, and deprovision checks passed');
   } catch (error) {
