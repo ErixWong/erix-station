@@ -45,6 +45,33 @@ async function readStoredRecord(client, key, dedupKey) {
 }
 
 /**
+ * issue #346：**「引擎侧隐藏被取消的用户输入」那一条 SQL 谓词的唯一真相源**（一个常量、两处共用）。
+ *
+ * 病：用户在 run **起跑前**点停止 ⇒ run 直接终态（`termination.detail=cancelled_before_start`），
+ * 但那句输入已在 POST 事务里落了 `messages` + `transcript_rounds`（dedupKey `<key>:input:<messageId>`）。
+ * 下一个 run 组装上文时它照样在场 ⇒ 模型把它当「还没做的待办」重做（真机：`sleep 240` 被重跑，白烧一次 run）。
+ *
+ * 谓词：只滤掉「能映射到一条 `messages.cancelled_at` 非空行」的 `:input:` 轮，两边都保守：
+ *   · 非 `:input:` 行（引擎控制行 / 轮记录）`split_part` 返回空串，永远碰不到 uuid ⇒ 一律保留；
+ *   · 没有 `messages` 行、或该行未被标记 ⇒ `NOT EXISTS` 成立 ⇒ 保留（存量会话逐字不变）。
+ *
+ * ⚠ **为什么是一个导出的常量而不是写死在两处**：交给引擎的上文有**两个读面**，缺一个都漏——
+ *   ① 站内进程内 store 适配器 `readRoundRows()`（`load()` / `loadRawRows()` 的唯一 SELECT）；
+ *   ② 内部 HTTP 端点 `internal.js#getSessionTranscript()`——erix-agent 0.23+ 的 runner 在 FDE 容器里
+ *     经 `agentd` 打这条端点取 resume 上下文，**根本不经过本文件的 store**（真机现验：只改①时
+ *     `load()` 已经看不到那句，run 却仍然跑了 `sleep 60`）。
+ *   两处共用同一份文本 ⇒ 加/撤一处判定只改这里；变异测试（去掉本常量）必须同时让两面变红。
+ *   反面：**界面投影面**（`sessions.js:445` / `session-view.js`）**故意不用本谓词**——人要看得见自己
+ *   说过什么（前端画删除线 +「已取消（未执行）」），只有交给模型的上文看不见。
+ */
+export const CANCELLED_INPUT_ENGINE_EXCLUSION = `
+        AND NOT EXISTS (
+          SELECT 1 FROM messages m
+           WHERE m.cancelled_at IS NOT NULL
+             AND m.id::text = split_part(transcript_rounds.dedup_key, ':input:', 2)
+        )`;
+
+/**
  * `load()` 与 `loadRawRows()` **共用的那一条 SELECT + 同一份行→record 映射**（issue #501 抽出的单一真相源）。
  *
  * 返回**折叠前**的原始行记录数组（round/dedup_key 以权威列合成进 record），按 `round, append_seq` 追加序。
@@ -58,13 +85,8 @@ async function readRoundRows(client, key) {
     // 0.16.0 契约（host-upgrade-guide §1 same-round ordering）：同 round 多行必须按持久化
     // 追加序返回，引擎不再二次排序 → 用 append_seq（迁移 0016，恒非空），不再依赖 created_at。
     //
-    // issue #346：**引擎侧隐藏「起跑前就被取消」的那句用户输入**（全单唯一一处过滤，就在这个共用入口）。
-    // 病：用户在 run 起跑前点停止，那句输入却已在 POST 事务里落了 `messages` + 本表
-    //   （dedupKey `<sessionId>:input:<messageId>`，`messageId` 就是 `messages.id`）；run 虽从未开始，
-    //   下一个 run 组装上文时它照样在场 ⇒ 模型把它当「还没做的待办」重做（真机：`sleep 240` 被重跑）。
-    // 谓词：只滤掉「能映射到一条 `messages.cancelled_at` 非空行」的 `:input:` 轮。两边都是保守的：
-    //   · 非 `:input:` 行（引擎控制行 / 轮记录）`split_part` 返回空串，永远碰不到 uuid ⇒ 一律保留；
-    //   · 没有 `messages` 行或该行未被标记 ⇒ `NOT EXISTS` 成立 ⇒ 保留（存量会话逐字不变）。
+    // issue #346：**引擎侧隐藏「起跑前就被取消」的那句用户输入**——谓词是导出常量
+    //   `CANCELLED_INPUT_ENGINE_EXCLUSION`（与 `internal.js#getSessionTranscript` 共用，理由写在那边）。
     // ⚠ 为什么只这一处、为什么 `loadByDedupKey()` **故意不加同一过滤**（一个取舍，不是漏接）：
     //   · 本函数是 `load()` 与 `loadRawRows()` 的**唯一** SELECT（上面 #501 的不变式：两者必须看到
     //     同一本账，否则上游 `foldMessageRows(loadRawRows()) === load()` 当场失效）——多一处 SQL 就漂一处。
@@ -77,11 +99,7 @@ async function readRoundRows(client, key) {
     `SELECT round, dedup_key, record
        FROM transcript_rounds
       WHERE transcript_key = $1
-        AND NOT EXISTS (
-          SELECT 1 FROM messages m
-           WHERE m.cancelled_at IS NOT NULL
-             AND m.id::text = split_part(transcript_rounds.dedup_key, ':input:', 2)
-        )
+        ${CANCELLED_INPUT_ENGINE_EXCLUSION}
       ORDER BY round, append_seq`,
     [key],
   );
