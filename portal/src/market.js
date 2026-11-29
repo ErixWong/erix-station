@@ -1024,6 +1024,19 @@ export async function updateItem({ pool, actorId = null, itemId, fields = {} }) 
       throw bad('改 transport 必须同时 bump version', { field: 'version', current: cur.version }, 'changing the transport must bump the version as well');
     }
     return withTransaction(pool, async (client) => {
+      // #946 2b 必修③：切到（或保持）平台常驻时，**同一事务内**查库里已有的槽位声明。
+      // 有行 ⇒ 400：否则旧槽位会经 `resolveMcpServersForFde` 把平台凭据下发到 FDE（越权面）。
+      if (merged.resident === 'platform') {
+        const hasSlots = await client.query(
+          `SELECT 1 AS one FROM capability_params WHERE item_id = $1 LIMIT 1`, [itemId]);
+        if (hasSlots.rows?.length > 0) {
+          throw new MarketError('先把槽位删干净再切平台常驻（resident=platform 的条目不得有任何槽位）', {
+            code: 'capability_resident_conflict', httpStatus: 400,
+            details: { field: 'resident', resident: 'platform', item: itemId },
+            en: 'remove all slots before switching to platform residency (a resident=platform entry must not carry any slot)',
+          });
+        }
+      }
       const r = await client.query(
         `UPDATE capability_items
             SET name = $2, summary = $3, when_to_use = $4, description_md = $5, version = $6, author = $7,
@@ -1647,7 +1660,11 @@ export function validateMcpFields(fields, { requireAll = false } = {}) {
   // transport 必须进 manifest（它是 runner 侧选传输的唯一依据；只放 meta 会让物化出来没有传输方式）
   // 只把**真的给了**的字段放进 manifest：`undefined` 进对象后 `JSON.stringify` 会把它丢掉，
   // 但 `{...old, ...new}` 合并那一步已经先把旧值盖成 undefined 了 ⇒ 字段凭空消失（审计必修）。
-  const manifest = { resident: residentVal === 'platform' ? 'platform' : false };
+  // #946 2b 必修③：部分更新（PUT）**没给 resident** 时**不许**填 false——填了就会把已有的
+  // `'platform'` 盖成 false（“编辑一次就漏凭据”那条路的根源）。发布（requireAll）才缺省 false。
+  const manifest = {};
+  if (residentVal !== undefined) manifest.resident = residentVal === 'platform' ? 'platform' : false;
+  else if (requireAll) manifest.resident = false;
   for (const [k, v] of Object.entries({ transport, exposure, lifecycle, timeout_ms: timeoutMs })) {
     if (v !== undefined) manifest[k] = v;
   }
