@@ -104,3 +104,15 @@ test('MM-7 skills 永不被 mcp 挤掉（同一份 capabilities.json 里两段�
   assert.equal(obj.mcp.length, 1);
   assert.deepEqual(Object.keys(obj).sort(), ['mcp', 'skills', 'version']);
 });
+
+test('#946 2b hub 条目物化成 transport:"hub"，且**不带** command/args/url', () => {
+  // 为什么这一格必须在物化层钉：runner 按 mcp.json 里的 `transport` 选传输。写成 `stdio`
+  // 会让它拿 `command:''` 去 spawn —— 平台常驻的 MCP 根本不该在 FDE 里起进程（评审前我自己
+  // 逐文件读 diff 时发现的缺口）。
+  const d = JSON.parse(renderMcpJson([SERVER({ transport: 'hub', command: 'should-not-appear', args: ['x'], url: 'http://nope' })]));
+  const srv = d.servers[0];
+  assert.equal(srv.transport, 'hub');
+  assert.equal('command' in srv, false, `hub 不许带 command：${JSON.stringify(srv)}`);
+  assert.equal('args' in srv, false, `hub 不许带 args：${JSON.stringify(srv)}`);
+  assert.equal('url' in srv, false, `hub 不许带 url：${JSON.stringify(srv)}`);
+});
