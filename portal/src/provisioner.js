@@ -481,10 +481,43 @@ export async function ensureFdeNetwork(docker, { name, subnet, gateway, fdeName,
     return { created: false, id: now.data?.Id ?? null };
   }
   if (res.status !== 201 && res.status !== 200) {
-    throw new Error(`create network ${name} failed: HTTP ${res.status} ${JSON.stringify(res.data)}`);
+    // #953 回滚：建网络失败时尝试删除刚建的网络（幂等；removeFdeNetwork 404/204 当成功）
+    await removeFdeNetwork(docker, name, { log }).catch(() => {});
+    const docker_message = (res.data?.message) || JSON.stringify(res.data).slice(0, 500);
+    const err = new Error(`create network ${name} failed: HTTP ${res.status} ${JSON.stringify(res.data)}`);
+    err.code = 'network_create_failed';
+    err.status = res.status;
+    err.docker_message = docker_message;
+    throw err;
   }
   log.log?.(`[provisioner] network created: ${name} (${subnet})`);
   return { created: true, id: res.data?.Id ?? null };
+}
+
+/**
+ * issue #953 B（评审 `cp-2611300120-czf55q` 必修）：建网络失败的审计。
+ *
+ * **为什么是独立函数而不是内联**：`ensureFdeNetwork` 有**两个**调用方
+ * （`reconcileOnce` 与 `onboardFde`，后者是管理 API 与 CLI 的入口）。内联写一份时
+ * 只有前者会记事件 ⇒ 同一个失败事件在不同入口下有无审计不一致。抽出来两边都调，
+ * 判据也只需钉一处形状。
+ *
+ * best-effort（`.catch(() => {})`）：审计失败不许把「建网络失败」这条真错误盖掉。
+ * `details` **不放任何凭据**（这一层本来就没有）。
+ */
+export async function auditNetworkCreateFailure(pool, {
+  fdeName, networkName, subnet, status, dockerMessage, log = console,
+} = {}) {
+  if (!pool || typeof pool.query !== 'function') return;
+  await pool.query(
+    `INSERT INTO audit_log (actor_id, action, target, details)
+     VALUES (NULL, 'fde.network_create_failed', $1, $2)`,
+    [`fde:${fdeName}`, JSON.stringify({
+      fde: fdeName, network: networkName, subnet, status, docker_message: dockerMessage,
+    })],
+  ).catch((err) => {
+    log?.log?.(`[provisioner] audit network_create_failed 写入失败（忽略）：${String(err?.message ?? err)}`);
+  });
 }
 
 /** 生成 per-container token（原文只注入容器 env，DB 只存哈希，issue #12）。 */
@@ -722,7 +755,18 @@ export async function reconcileOnce(pool, config, { docker, log = console } = {}
           gid: config.fdeGid ?? 1000,
           log,
         });
-        await ensureFdeNetwork(docker, { name: networkName, subnet, gateway, fdeName, stackId, log });
+        // #953 B：建网络失败时写审计并原样重抛（与 `onboardFde` 同一 helper，见上）
+        try {
+          await ensureFdeNetwork(docker, { name: networkName, subnet, gateway, fdeName, stackId, log });
+        } catch (netErr) {
+          if (netErr.code === 'network_create_failed') {
+            await auditNetworkCreateFailure(pool, {
+              fdeName, networkName, subnet,
+              status: netErr.status, dockerMessage: netErr.docker_message, log,
+            });
+          }
+          throw netErr;
+        }
 
         const opts = {
           fdeName,
@@ -1041,7 +1085,19 @@ export async function onboardFde(pool, config, {
     const subnet = net.subnet;
     const gateway = net.gateway;
     const ip = fdeContainerIp(subnet);
-    await ensureFdeNetwork(docker, { name: net.network_name, subnet, gateway, fdeName, stackId, log });
+    // #953 B（评审必修）：`onboardFde` 是**管理 API 与 CLI 的入口**，与 `reconcileOnce` 共用
+    // 同一个建网函数 ⇒ 同一个失败事件必须同样落审计，否则两个入口的审计覆盖不一致。
+    try {
+      await ensureFdeNetwork(docker, { name: net.network_name, subnet, gateway, fdeName, stackId, log });
+    } catch (netErr) {
+      if (netErr.code === 'network_create_failed') {
+        await auditNetworkCreateFailure(pool, {
+          fdeName, networkName: net.network_name, subnet,
+          status: netErr.status, dockerMessage: netErr.docker_message, log,
+        });
+      }
+      throw netErr;
+    }
     if (needRecreate) {
       await removeFdeContainer(docker, containerName, { log }); // 删除失配旧容器（若有）
     }
