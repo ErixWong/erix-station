@@ -1167,4 +1167,59 @@ describe('WorkbenchView · 「只看模型看到的」开关与区间过滤（is
     expect(wrapper.findAll('.msg').map((m) => m.text())).toEqual(before);
     expect(wrapper.findAll('[data-test="model-view-boundary"]')).toHaveLength(0);
   });
+
+  // 上面两格直接往 store.entries push 带 round 的条目，只能证明 modelView.ts 本身；
+  // 本格走**真实形态响应**（消息项 DTO 形状、带 `round`）经 openSession→addMessage 生成条目，
+  // 证明轮号是从响应经 store 落到条目上的（不是靠手工拼的条目形状才生效）。
+  it('② 真实形态响应驱动：消息项带 round 经 addMessage 进条目后，开启开关区间内条目真被隐藏（非靠特殊夹具形状）', async () => {
+    // openSession 收尾会 es.connect ⇒ 给一个不会一 new 就抛的 EventSource 桩（同 #428 组的 FakeES）。
+    class FakeES {
+      closed = false;
+      listeners = new Map<string, ((e: MessageEvent) => void)[]>();
+      constructor(public url: string) {}
+      addEventListener(type: string, fn: (e: MessageEvent) => void) {
+        this.listeners.set(type, [...(this.listeners.get(type) ?? []), fn]);
+      }
+      close() { this.closed = true; }
+    }
+
+    const wrapper = await mountWorkbench();
+    const store = useWorkbenchStore();
+    // 真实形态的消息项（DTO 形状：snake `round`），轮号同 MSG_ROUNDS（3/5∈[1-6]、9∈[7-12]、14∈[13-17]、19∈[18-21] 全在区间内，23 不在）。
+    const messages = MSG_ROUNDS.map((r, i) => ({
+      id: `m${r}`, seq: i + 1, role: 'user', content: `R${r}`, synthetic: false, round: r,
+    }));
+    // 挂载后才重桩 fetch（mountWorkbench 自己的桩已把 /api/me·/api/dirs 吐完），再补 openSession 需要的两个端点。
+    vi.stubGlobal('EventSource', FakeES);
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      if (url.includes('/events/history')) return jsonResponse({ events: [], next_cursor: null });
+      if (url.includes('/api/sessions/s1')) {
+        return jsonResponse({
+          session: { id: 's1', folds: MODEL_FOLDS, active_run_id: null, message_count: messages.length },
+          messages,
+          last_seq: messages.length,
+        });
+      }
+      return jsonResponse({ items: [] });
+    }));
+
+    await store.openSession('s1');
+    await tick();
+
+    // 前置自检：6 条消息条目都在，且每条都带上了 round（证明 addMessage 真的读了 m.round 并写到条目上）。
+    expect(store.entries.filter((e) => e.kind === 'msg')).toHaveLength(6);
+    expect(store.entries.filter((e) => Number.isSafeInteger((e as { round?: number }).round))).toHaveLength(6);
+
+    // 关闭态：6 条全在、无边界条目。
+    expect(wrapper.findAll('.msg')).toHaveLength(6);
+    expect(wrapper.findAll('[data-test="model-view-boundary"]')).toHaveLength(0);
+
+    await wrapper.get('[data-test="model-view-toggle"]').trigger('click');
+    await tick();
+    // 开启态：区间内（round 3/5/9/14/19）真被隐藏，只剩 round 23 ⇒ 1 条；边界条目数 = 折叠数 4（数字钉死）。
+    expect(wrapper.findAll('.msg')).toHaveLength(1);
+    expect(wrapper.get('.msg').text()).toContain('R23');
+    expect(wrapper.findAll('[data-test="model-view-boundary"]')).toHaveLength(MODEL_FOLDS.length);
+  });
 });
