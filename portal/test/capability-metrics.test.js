@@ -1,0 +1,129 @@
+// issue #946 阶段 3c 判据 1：`portal/src/capability-metrics.js` 的形状与累加语义。
+//
+// 这个模块只有一个模块级状态对象，所以本文件的重点是四件事：
+//   格A 空快照的**确定形状**（`deepEqual` 一个字面量期望对象——把「0」与 `{}` 钉死，
+//        钉住它是因为少一个键在消费方就是一条 TypeError，而 `{}` 与 `undefined` 只有一字之差）；
+//   格B 累加正确（ok / error / errorClass / denied 分别落在自己的桶里，互不串）；
+//   格C `reset` 之后回到格A（复位必须**彻底**：桶要真的清空，不是留着旧键写 0）；
+//   格D 键里不含 `slug` / `fde`（基数爆炸 + 身份泄露这条红线，由「传进去也出不来」实证）。
+// 另加三格兜底：键序稳定、快照是深拷贝、非法标签/非法面/非法 outcome 的行为。
+// 判绿只看退出码。
+import test, { afterEach } from 'node:test';
+import assert from 'node:assert/strict';
+
+import {
+  incCapabilityCall, incPolicyDenied, capabilityMetricsSnapshot, resetCapabilityMetrics,
+  CAPABILITY_SURFACES, UNKNOWN_ERROR_CLASS, OTHER_LABEL,
+} from '../src/capability-metrics.js';
+import { DENY_REASONS, HUB_ERRORS } from '../src/mcp-hub.js';
+
+// 状态是模块级的 ⇒ 每条用例从干净开始（这正是 `resetCapabilityMetrics()` 存在的理由）。
+afterEach(() => resetCapabilityMetrics());
+
+/** 格A / 格C 共用的空形状**字面量**（不写成工厂函数：工厂函数会跟着实现一起被改错）。 */
+const EMPTY_SNAPSHOT = {
+  hub: { calls: { ok: 0, error: 0 }, byErrorClass: {}, denied: {} },
+};
+
+test('格A 空快照是确定形状：全 0、byErrorClass/denied 是 {} 而不是 undefined', () => {
+  const snap = capabilityMetricsSnapshot();
+  assert.deepEqual(snap, EMPTY_SNAPSHOT);
+  assert.equal(snap.hub.byErrorClass !== undefined, true, '`{}` 与 `undefined` 的区别：消费方直取路径不许抛');
+  assert.equal(snap.hub.denied !== undefined, true);
+  assert.equal(JSON.stringify(snap), '{"hub":{"calls":{"ok":0,"error":0},"byErrorClass":{},"denied":{}}}',
+    '键序也钉住（ok 在 error 前、hub 是唯一顶层键）：没有随机量、没有时间戳');
+});
+
+test('格B incCapabilityCall / incPolicyDenied 各自累加，不互相串桶', () => {
+  incCapabilityCall({ surface: 'hub', kind: 'mcp', outcome: 'ok' });
+  incCapabilityCall({ surface: 'hub', kind: 'mcp', outcome: 'ok' });
+  incCapabilityCall({ surface: 'hub', kind: 'mcp', outcome: 'error', errorClass: HUB_ERRORS.TIMEOUT });
+  incCapabilityCall({ surface: 'hub', kind: 'mcp', outcome: 'error', errorClass: HUB_ERRORS.TIMEOUT });
+  incCapabilityCall({ surface: 'hub', kind: 'mcp', outcome: 'error', errorClass: HUB_ERRORS.UNREACHABLE });
+  incPolicyDenied({ surface: 'hub', kind: 'mcp', reason: DENY_REASONS.NOT_INSTALLED });
+  incPolicyDenied({ surface: 'hub', kind: 'mcp', reason: DENY_REASONS.NOT_INSTALLED });
+  incPolicyDenied({ surface: 'hub', kind: 'mcp', reason: DENY_REASONS.DISABLED });
+
+  assert.deepEqual(capabilityMetricsSnapshot(), {
+    hub: {
+      calls: { ok: 2, error: 3 },
+      byErrorClass: { [HUB_ERRORS.TIMEOUT]: 2, [HUB_ERRORS.UNREACHABLE]: 1 },
+      denied: { [DENY_REASONS.DISABLED]: 1, [DENY_REASONS.NOT_INSTALLED]: 2 },
+    },
+  });
+  // `calls.error` 是总数，`byErrorClass` 是分布：两者必须自洽（否则看数的人会把分布当总数）。
+  const snap = capabilityMetricsSnapshot();
+  const sum = Object.values(snap.hub.byErrorClass).reduce((a, b) => a + b, 0);
+  assert.equal(sum, snap.hub.calls.error);
+});
+
+test('格C reset 之后回到格A 的形状（桶真清空，不是留旧键写 0）', () => {
+  incCapabilityCall({ surface: 'hub', outcome: 'error', errorClass: HUB_ERRORS.BACKOFF });
+  incPolicyDenied({ surface: 'hub', reason: DENY_REASONS.IDENTITY_MISSING });
+  resetCapabilityMetrics();
+  const snap = capabilityMetricsSnapshot();
+  assert.deepEqual(snap, EMPTY_SNAPSHOT);
+  assert.equal(JSON.stringify(snap), JSON.stringify(EMPTY_SNAPSHOT), '复位后连键序都与格A 逐字节相同');
+  // 复位之后还能继续数（不是把状态对象换成了一个冻结的尸体）。
+  incCapabilityCall({ surface: 'hub', outcome: 'ok' });
+  assert.equal(capabilityMetricsSnapshot().hub.calls.ok, 1);
+});
+
+test('格D slug / fde 传进来也不会出现在快照里（签名允许多余字段，但绝不做键）', () => {
+  incCapabilityCall({ surface: 'hub', kind: 'mcp', outcome: 'ok', slug: 'x', fde: 'y', fde_id: 'u1' });
+  incCapabilityCall({ surface: 'hub', kind: 'mcp', outcome: 'error', errorClass: HUB_ERRORS.UNREACHABLE, slug: 'x', fde: 'y' });
+  incPolicyDenied({ surface: 'hub', kind: 'mcp', reason: DENY_REASONS.NOT_MCP, slug: 'x', fde: 'y' });
+  const text = JSON.stringify(capabilityMetricsSnapshot());
+  for (const leak of ['"x"', '"y"', '"u1"', 'slug', 'fde']) {
+    assert.ok(!text.includes(leak), `快照里出现了 ${leak}：${text}`);
+  }
+  // 数量一条不少：忽略的是**维度**，不是**计数**。
+  assert.deepEqual(capabilityMetricsSnapshot(), {
+    hub: { calls: { ok: 1, error: 1 }, byErrorClass: { [HUB_ERRORS.UNREACHABLE]: 1 }, denied: { [DENY_REASONS.NOT_MCP]: 1 } },
+  });
+});
+
+test('快照是深拷贝且键序稳定：改返回值不改计数器，两次读数逐字节相同', () => {
+  incCapabilityCall({ surface: 'hub', outcome: 'error', errorClass: HUB_ERRORS.BAD_RESPONSE });
+  incPolicyDenied({ surface: 'hub', reason: DENY_REASONS.NOT_PUBLISHED });
+  const a = capabilityMetricsSnapshot();
+  const b = capabilityMetricsSnapshot();
+  assert.equal(JSON.stringify(a), JSON.stringify(b), '键序不许取决于谁先到（否则界面刷新像换了数据）');
+  a.hub.calls.ok = 999;
+  a.hub.byErrorClass[HUB_ERRORS.BAD_RESPONSE] = 999;
+  a.hub.denied.injected = 1;
+  assert.deepEqual(capabilityMetricsSnapshot().hub, {
+    calls: { ok: 0, error: 1 },
+    byErrorClass: { [HUB_ERRORS.BAD_RESPONSE]: 1 },
+    denied: { [DENY_REASONS.NOT_PUBLISHED]: 1 },
+  }, '读一次读数不是一次写');
+});
+
+test('兜底桶：error 没给 errorClass ⇒ unknown；不合格标签 ⇒ other（挡 message 与 slug 撑爆基数）', () => {
+  incCapabilityCall({ surface: 'hub', outcome: 'error' });
+  incCapabilityCall({ surface: 'hub', outcome: 'error', errorClass: '' });
+  incCapabilityCall({ surface: 'hub', outcome: 'error', errorClass: 'boom: ENOENT /srv/x' });   // 整条 message
+  incCapabilityCall({ surface: 'hub', outcome: 'error', errorClass: 'acme-search' });           // slug 当标签
+  incPolicyDenied({ surface: 'hub', reason: null });
+  const snap = capabilityMetricsSnapshot();
+  assert.equal(snap.hub.calls.error, 4, '总数照记：兜底只是不分桶，不是不计数');
+  assert.equal(snap.hub.byErrorClass[UNKNOWN_ERROR_CLASS], 2);
+  assert.equal(snap.hub.byErrorClass[OTHER_LABEL], 2);
+  assert.equal(Object.keys(snap.hub.byErrorClass).length, 2, '基数被夹住：四条脏标签只占两个桶');
+  assert.equal(snap.hub.denied[OTHER_LABEL], 1);
+});
+
+test('未知 surface / 未知 outcome ⇒ 丢弃（快照形状是钉死的，兜底不往 calls 里塞东西）', () => {
+  incCapabilityCall({ surface: 'gateway', outcome: 'ok' });
+  incCapabilityCall({ surface: undefined, outcome: 'ok' });
+  incCapabilityCall({ outcome: 'ok' });
+  incCapabilityCall({ surface: 'hub', outcome: 'maybe' });
+  incCapabilityCall();
+  incPolicyDenied({ surface: 'gateway', reason: DENY_REASONS.DISABLED });
+  incPolicyDenied();
+  assert.deepEqual(capabilityMetricsSnapshot(), EMPTY_SNAPSHOT);
+});
+
+test('surface 常量与 hub 端点用的一致（写错面名 ⇒ 一条都不计）', () => {
+  assert.deepEqual(CAPABILITY_SURFACES, { HUB: 'hub' });
+});
