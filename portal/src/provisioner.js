@@ -364,6 +364,18 @@ export function buildContainerConfig({
         ? [] : [`ERIX_HB_OK_PATH=${passthroughRunnerEnvValue('ERIX_HB_OK_PATH')}`]),
       ...(passthroughRunnerEnvValue('ERIX_PROC_PATH') === undefined
         ? [] : [`ERIX_PROC_PATH=${passthroughRunnerEnvValue('ERIX_PROC_PATH')}`]),
+      // issue #579 里程碑②（批量 / 背压 / TTL 组）腿②：同口径透传；两个 TTL 的 `0` = 禁用语义，
+      // 不改值直透（`archiveTtlHours` 在 agentd 用 `??` 读，显式 0 必须生效）。
+      ...(passthroughRunnerEnvValue('ERIX_BATCH_WINDOW_MS') === undefined
+        ? [] : [`ERIX_BATCH_WINDOW_MS=${passthroughRunnerEnvValue('ERIX_BATCH_WINDOW_MS')}`]),
+      ...(passthroughRunnerEnvValue('ERIX_BATCH_BYTES') === undefined
+        ? [] : [`ERIX_BATCH_BYTES=${passthroughRunnerEnvValue('ERIX_BATCH_BYTES')}`]),
+      ...(passthroughRunnerEnvValue('ERIX_MAX_PENDING_EVENTS') === undefined
+        ? [] : [`ERIX_MAX_PENDING_EVENTS=${passthroughRunnerEnvValue('ERIX_MAX_PENDING_EVENTS')}`]),
+      ...(passthroughRunnerEnvValue('ERIX_RUN_DATA_TTL_HOURS') === undefined
+        ? [] : [`ERIX_RUN_DATA_TTL_HOURS=${passthroughRunnerEnvValue('ERIX_RUN_DATA_TTL_HOURS')}`]),
+      ...(passthroughRunnerEnvValue('ERIX_ARCHIVE_TTL_HOURS') === undefined
+        ? [] : [`ERIX_ARCHIVE_TTL_HOURS=${passthroughRunnerEnvValue('ERIX_ARCHIVE_TTL_HOURS')}`]),
     ],
     Labels: { 'station.managed': 'true', 'fde.name': fdeName, 'station.stack': stackId, ...labels },
     HostConfig: {

@@ -4667,6 +4667,12 @@ const PASSTHROUGH_579 = [
   'ERIX_AGENTD_HB_INIT_MAX_WAIT_MS',
   'ERIX_HB_OK_PATH',
   'ERIX_PROC_PATH',
+  // —— 里程碑②：批量 / 背压 / TTL 组（两个 TTL 的 `0` = 禁用语义，透传链不改值）——
+  'ERIX_BATCH_WINDOW_MS',
+  'ERIX_BATCH_BYTES',
+  'ERIX_MAX_PENDING_EVENTS',
+  'ERIX_RUN_DATA_TTL_HOURS',
+  'ERIX_ARCHIVE_TTL_HOURS',
 ];
 
 /** `buildContainerConfig` 的最小入参（照活一④ 的夹具，本文件同一口径）。 */
