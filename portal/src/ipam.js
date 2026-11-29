@@ -211,10 +211,14 @@ export function nextAvailableSubnet(existingCidrs, { cidr, prefixLen }) {
  * @param client   pg 事务内 client
  * @param userId   users.id（= fde_id）
  * @param fdeName  users.fde_name（网络名 fde-<name>）
- * @param opts     { poolName: 'default'|'large', reservedSubnets: string[], log }
+ * @param opts     { poolName: 'default'|'large', reservedSubnets: string[], log, reallocate: boolean }
+ *
+ * `reallocate`（issue #958 B）：不复用既有活跃行，**换一块空闲段并改写同一行**。用途：docker 用
+ * 403「Pool overlaps with other one on this address space」告诉我们该段在宿主上已被别人占了
+ * （DB 不知情）⇒ 必须换段；行不换（fde_id 是主键）。
  */
 export async function allocateNetworkInTx(client, userId, fdeName, opts = {}) {
-  const { poolName = 'default', reservedSubnets = [], log = console } = opts;
+  const { poolName = 'default', reservedSubnets = [], log = console, reallocate = false } = opts;
   if (!userId || !fdeName) throw new Error('allocateNetwork: userId/fdeName required');
   const poolSpec = POOLS[poolName];
   if (!poolSpec) throw new Error(`unknown pool: ${poolName}`);
@@ -226,7 +230,7 @@ export async function allocateNetworkInTx(client, userId, fdeName, opts = {}) {
        FROM fde_networks WHERE fde_id = $1 AND state IN ('allocated', 'active')`,
     [userId],
   );
-  if (existing.rows.length > 0) return existing.rows[0];
+  if (existing.rows.length > 0 && !reallocate) return existing.rows[0];
   // 收集已占 subnet（含 released 历史行，UNIQUE(subnet) 全局唯一，复用前需腾行）+ 保留网段。
   const taken = await client.query(`SELECT subnet FROM fde_networks`);
   const existingCidrs = taken.rows.map((r) => r.subnet).concat(reservedSubnets);
@@ -248,6 +252,22 @@ export async function allocateNetworkInTx(client, userId, fdeName, opts = {}) {
       [userId, networkName, cand.subnet, cand.prefixLen, cand.gateway, poolName],
     );
     log.log?.(`[ipam] reallocated ${cand.subnet} (${networkName}) for fde=${fdeName}`);
+    await enqueueRouteChange(client, { aggregate: 'fde_network', aggregateId: userId, op: 'upsert', payload: { subnet: cand.subnet, network_name: networkName } });
+    return row.rows[0];
+  }
+
+  // #958 B：reallocate 且本 FDE 已有活跃行 ⇒ 改写**同一行**到新候选段（主键不变，不 INSERT）。
+  // 旧段不必额外排除：它本身就是 `fde_networks` 的一行，已经在上面 `taken` 里。
+  if (reallocate && existing.rows.length > 0) {
+    const row = await client.query(
+      `UPDATE fde_networks
+          SET network_name = $2, subnet = $3, prefix_len = $4, gateway = $5, pool = $6,
+              state = 'allocated', revision = revision + 1, released_at = NULL
+        WHERE fde_id = $1
+        RETURNING fde_id, network_name, subnet, prefix_len, gateway, pool, state`,
+      [userId, networkName, cand.subnet, cand.prefixLen, cand.gateway, poolName],
+    );
+    log.log?.(`[ipam] reallocated ${cand.subnet} (${networkName}) for fde=${fdeName}（换段：docker 说该段在宿主上已被占）`);
     await enqueueRouteChange(client, { aggregate: 'fde_network', aggregateId: userId, op: 'upsert', payload: { subnet: cand.subnet, network_name: networkName } });
     return row.rows[0];
   }

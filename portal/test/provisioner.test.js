@@ -926,7 +926,9 @@ test('issue #38 Phase B1：provision 按容器复用状态同步 LLM + deprovisi
   // F1（Round B 评审）：参数名必须叫 fdeId 且值必须是该 FDE 的 id（userId = users.id =
   // fde_llm_bindings.fde_id）——传 userId 键会被 llm.js 的解构静默丢弃 → fde_id=NULL → 无行命中，
   // 恢复/重发布静默 no-op（曾因此复用容器时 revoked binding 不恢复）。
-  const onboardCall = 'syncFdeLlmBindingOnOnboard(pool, { fdeId: userId, fdeName, restoreRevoked: !needRecreate })';
+  // #958/#959：`restoreRevoked` 必须与「容器是否被重建」同口径——换段重试也算重建
+  // （`subnetChanged`），否则换段后会按"复用"语义去恢复 revoked binding。
+  const onboardCall = 'syncFdeLlmBindingOnOnboard(pool, { fdeId: userId, fdeName, restoreRevoked: !(needRecreate || subnetChanged) })';
   assert.ok(src.includes(onboardCall), `onboardFde 必须调用 LLM 恢复联动且参数名为 fdeId：${onboardCall}`);
   assert.ok(!src.includes('skipLlmSync'), 'onboardFde 不得跳过 LLM sync：容器重建时 active route 必须重新发布');
   assert.ok(src.indexOf(onboardCall) > src.indexOf('const res = await ensureFdeContainer('),
