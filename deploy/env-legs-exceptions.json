@@ -52,12 +52,12 @@
     },
     {
       "key": "ERIX_STATION_TOKEN",
-      "where": "runner/agentd.js:48；注入点 portal/src/provisioner.js:569；读侧 helper portal/src/provisioner.js:504",
+      "where": "runner/agentd.js:48；注入点 portal/src/provisioner.js:595；读侧 helper portal/src/provisioner.js:530",
       "reason": "**not_applicable（实例属性，compose 腿不适用）**：每个 FDE 一份的凭据，由 provisioner 在建容器时随机生成并注入（DB 只存 hash）。compose 是部署级常量表，写进去就意味着「所有 FDE 共用一个 token」，与语义相反。"
     },
     {
       "key": "ERIX_FDE_NAME",
-      "where": "runner/agentd.js:50；注入点 portal/src/provisioner.js:569（proxy 还额外校验它必须等于路径里的 fdeName）",
+      "where": "runner/agentd.js:50；注入点 portal/src/provisioner.js:595（proxy 还额外校验它必须等于路径里的 fdeName）",
       "reason": "**not_applicable（实例属性，compose 腿不适用）**：每个 FDE 一份的身份，与 `fdeName` 绑死（proxy 会拒绝不等值的注入）。没有「一份共享默认值」可写。"
     },
     {
