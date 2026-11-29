@@ -2974,6 +2974,8 @@ function requireAdminReadMethod(req) {
 // issue #964：审计读取面的分页常量（默认页大小 / 硬上限）。
 const AUDIT_LIMIT_DEFAULT = 50;
 const AUDIT_LIMIT_MAX = 200;
+/** 游标只接受十进制字符串（1..19 位）：`bigint` 列按字符串比较，不经 JS 数字。 */
+const AUDIT_CURSOR_RE = /^\d{1,19}$/;
 
 /**
  * GET /api/admin/audit（issue #964：`audit_log` 的只读分页面）。鉴权已由 handleAdminApi 顶部的
@@ -3005,21 +3007,22 @@ async function handleAdminAudit(req, res, ctx, url) {
   const where = [];
   const params = [];
 
-  // before：id 游标（bigint）。非整数 ⇒ 忽略（当作从头）。
+  // before：id 游标。⚠ `audit_log.id` 是 **bigint**，超过 2^53 的值经 `Number` 会失真
+  // （评审 `cp-2611300611-3p85k9` 必修）⇒ 这里**只做十进制字符串校验**，按字符串绑定给
+  // `bigint` 列比较，绝不经过 JS 数字。非十进制/负数/超长 ⇒ 忽略（当作从头）。
   const rawBefore = q.get('before');
-  if (rawBefore !== null && rawBefore !== '') {
-    const b = Number(rawBefore);
-    if (Number.isInteger(b) && b >= 0) {
-      params.push(b);
-      where.push(`a.id < $${params.length}`);
-    }
+  if (rawBefore !== null && rawBefore !== '' && AUDIT_CURSOR_RE.test(rawBefore)) {
+    params.push(rawBefore);
+    where.push(`a.id < $${params.length}::bigint`);
   }
 
-  // action 前缀：`%` 在**参数值**里（`${action}%`），SQL 文本只写 `LIKE $n`——用户传的 `%`/`_` 进不了 SQL。
+  // action 前缀：`%` 在**参数值**里（`${action}%`），SQL 文本只写 `LIKE $n ESCAPE '\\'`。
+  // ⚠ `_` 也是 LIKE 通配符，而审计动作名里**全是下划线**（`admin.fde_sessions_listed`）⇒
+  // 不转义的话用户输 `admin.fde_` 会匹配到 `admin.fdeX`（评审 `cp-2611300611-3p85k9` 第 3 条）。
   const action = q.get('action');
   if (action !== null && action !== '') {
-    params.push(`${action}%`);
-    where.push(`a.action LIKE $${params.length}`);
+    params.push(`${action.replace(/[\\%_]/g, (c) => `\\${c}`)}%`);
+    where.push(`a.action LIKE $${params.length} ESCAPE '\\'`);
   }
 
   // actor：uuid 形态 ⇒ 比 actor_id；否则比 users.login（actor_id 是 uuid 列，不能直接与非 uuid 字符串比较）。

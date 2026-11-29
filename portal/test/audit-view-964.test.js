@@ -64,13 +64,24 @@ class AuditPool extends FakePool {
       this.auditQueries.push({ sql: s, params });
       let rows = [...this.auditRows];
 
-      const mBefore = s.match(/a\.id < \$(\d+)/);
-      if (mBefore) { const b = params[Number(mBefore[1]) - 1]; rows = rows.filter((r) => Number(r.id) < b); }
+      const mBefore = s.match(/a\.id < \$(\d+)::bigint/);
+      if (mBefore) {
+        // bigint 比较：按长度再字典序（等价于数值比较，但不经 JS 数字 ⇒ 2^53 以上也准）。
+        const b = String(params[Number(mBefore[1]) - 1]);
+        const lt = (x, y) => (x.length !== y.length ? x.length < y.length : x < y);
+        rows = rows.filter((r) => lt(String(r.id), b));
+      }
 
       const mLike = s.match(/a\.action LIKE \$(\d+)/);
       if (mLike) {
         const v = params[Number(mLike[1]) - 1];
-        const prefix = String(v).endsWith('%') ? String(v).slice(0, -1) : String(v);
+        // 与 SQL 的 `ESCAPE '\'` 同义：把 `\\<c>` 还原成字面 `<c>`，末尾 `%` 才是通配。
+        const hasEscape = /ESCAPE '\\'/.test(s);
+        let pattern = String(v);
+        if (pattern.endsWith('%')) pattern = pattern.slice(0, -1);
+        const prefix = hasEscape
+          ? pattern.replace(/\\([\\%_])/g, (_, c) => c)
+          : pattern;
         rows = rows.filter((r) => r.action.startsWith(prefix));
       }
 
@@ -81,7 +92,13 @@ class AuditPool extends FakePool {
       if (mLogin) { const v = params[Number(mLogin[1]) - 1]; rows = rows.filter((r) => r.actor_login === v); }
 
       // ORDER BY a.id DESC
-      rows.sort((a, b) => Number(b.id) - Number(a.id));
+      // 与 bigint 语义一致：先长度再字典序（不经 Number，2^53 以上也准）。
+      const key = (r) => String(r.id);
+      rows.sort((a, b) => {
+        const x = key(a); const y = key(b);
+        if (x.length !== y.length) return y.length - x.length;
+        return y < x ? -1 : y > x ? 1 : 0;
+      });
 
       const mLimit = s.match(/LIMIT \$(\d+)/);
       if (mLimit) { const lim = params[Number(mLimit[1]) - 1]; rows = rows.slice(0, lim); }
@@ -202,7 +219,9 @@ test('#964② 用户输入的 `%` 被当前缀字面量，不变成 SQL 通配�
     // 用户传 action="%w" ⇒ 期望前缀 "%w%"，即字面量匹配以 `%w` 开头的动作（% 不被当通配符剥掉）
     const { body } = await get(srv, `?action=${encodeURIComponent('%w')}`);
     assert.deepEqual(body.items.map((i) => i.id), ['2'], '只有字面以 %w 开头的动作命中');
-    assert.ok(srv.pool.auditQueries.at(-1).params.includes('%w%'), '参数就是 %w%（% 是字面量不是注入）');
+    assert.ok(srv.pool.auditQueries.at(-1).params.includes('\\%w%'),
+      '参数是转义后的 `\\%w%`（`%` 由 ESCAPE 还原成字面量，不是通配符）');
+    assert.match(lastSql(srv.pool), /ESCAPE '\\'/, 'SQL 必须声明 ESCAPE，否则转义无效');
   } finally { await srv.close(); }
 });
 
@@ -328,4 +347,56 @@ test('#964⑤b MCP 凭据审计 details 只有 {slot,set}（绝不含值）', ()
       `${action} details 只能是 {slot, set}，实得：{${d.trim()}}`);
     assert.ok(!/\bvalue\b|\btoken\b|\bsecret\b/.test(d), `${action} details 不得含值：${d}`);
   }
+});
+
+// ──────────────────────────────────────
+// ⑥ 评审 `cp-2611300611-3p85k9` 必修：bigint 游标不能经 JS 数字
+// ──────────────────────────────────────
+test('#964⑥ `before` 超过 2^53 时按字符串比较（不经 Number，避免漏行）', async () => {
+  // 判别性用例：游标取 **2^53+1 = 9007199254740993**，夹具里放 **2^53 = 9007199254740992**。
+  // - bigint 语义：`9007199254740992 < 9007199254740993` ⇒ **命中**；
+  // - Number 语义：两者都被舍入成 `9007199254740992` ⇒ `x < x` 为假 ⇒ **漏掉那一行**。
+  // 所以这一格只认「按字符串绑定给 bigint 列比较」的实现。
+  const big = '9007199254740993';
+  const srv = await startServer(new AuditPool([
+    // ⚠ id 用**字符串**字面量：写成数字字面量时，JS 在**构造夹具**这一步就已经失真了
+    // （`9007199254740993` 变成 …992），那样测的就不是被测代码。
+    row(big, 'admin.big'),
+    row('9007199254740992', 'admin.big'),
+    row('9007199254740991', 'admin.big'),
+  ]));
+  try {
+    const { status, body } = await get(srv, `?before=${big}`);
+    assert.equal(status, 200);
+    assert.deepEqual(body.items.map((i) => i.id), ['9007199254740992', '9007199254740991'],
+      '严格小于 2^53+1 的两行都要在（游标自己排除）；漏掉 2^53 那行说明走了 Number');
+    const { sql, params } = srv.pool.auditQueries.at(-1);
+    assert.match(sql, /a\.id < \$\d+::bigint/, '游标必须显式按 bigint 比较');
+    assert.ok(params.includes(big), '游标必须以**字符串**原样绑定（不过 Number）');
+  } finally { await srv.close(); }
+});
+
+test('#964⑥ 非十进制/负数/超长游标 ⇒ 忽略（当作从头），不抛错', async () => {
+  const srv = await startServer(new AuditPool([row(2, 'admin.a'), row(1, 'admin.a')]));
+  try {
+    for (const bad of ['abc', '-5', '1e9', '0x10', '12345678901234567890']) {
+      const { status, body } = await get(srv, `?before=${encodeURIComponent(bad)}`);
+      assert.equal(status, 200, `非法游标 ${bad} 不得 400`);
+      assert.deepEqual(body.items.map((i) => i.id), ['2', '1'], `非法游标 ${bad} 应被忽略`);
+    }
+  } finally { await srv.close(); }
+});
+
+test('#964⑥ `_` 也是 LIKE 通配符：`admin.fde_` 不得匹配 `admin.fdeX`', async () => {
+  const srv = await startServer(new AuditPool([
+    row(3, 'admin.fde_sessions_listed'),
+    row(2, 'admin.fdeXsessions'),
+  ]));
+  try {
+    const { body } = await get(srv, `?action=${encodeURIComponent('admin.fde_')}`);
+    assert.deepEqual(body.items.map((i) => i.id), ['3'],
+      '`_` 必须被 ESCAPE 还原成字面量下划线（否则会匹配到 fdeXsessions）');
+    assert.ok(srv.pool.auditQueries.at(-1).params.includes('admin.fde\\_%'),
+      '参数里 `_` 必须转义成 `\\_`');
+  } finally { await srv.close(); }
 });
