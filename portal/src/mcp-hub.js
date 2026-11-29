@@ -104,6 +104,26 @@ export function credFilePath(dir, slug, slot) {
   return path.join(String(dir), `${String(slug)}.${String(slot)}`);
 }
 
+/** `groups` 兜底集合的默认上限（见 `boundedAdd` 的注释）。 */
+export const DEFAULT_GROUPS_CAP = 512;
+
+/**
+ * 有界加入：Set 超过 `cap` 时 **FIFO 淘汰最老的**（评审 #950 复审③）。
+ *
+ * 为什么需要上限：`groups` 只在「组长自然退出、后代可能还活着」的短命窗口里留痕，
+ * 常规路径由 `killChild` 摘除；但没有上限时它会**长期累积**，而 pgid 会被系统复用 ⇒
+ * 宿主退出时可能对无关进程组发 SIGKILL。这是**兜底保险，不是账本**。
+ * 抽成纯函数是为了让「淘汰行为」有可跑判据（`groups` 本身不可从外部观察）。
+ */
+export function boundedAdd(set, value, cap) {
+  set.add(value);
+  while (set.size > cap) {
+    const oldest = set.values().next().value;
+    set.delete(oldest);
+  }
+  return set;
+}
+
 /** 日志脱敏兜底（与 runner `redactValues` 同口径）：值 → `***<槽位名>`。 */
 export function redactValues(text, values = {}) {
   let out = String(text ?? '');
@@ -265,14 +285,8 @@ export function createMcpHub(options = {}) {
   // 复用后宿主退出时误杀无关进程组。所以设一个硬上限（FIFO 淘汰最老的）；它是**兜底
   // 保险**而不是账本：常规路径由 `killChild` 摘除，残留的都是「组长自然退出、后代可能
   // 还活着」的短命窗口。
-  const GROUPS_CAP = 512;
-  const rememberGroup = (pgid) => {
-    groups.add(pgid);
-    while (groups.size > GROUPS_CAP) {
-      const oldest = groups.values().next().value;
-      groups.delete(oldest);
-    }
-  };
+  const GROUPS_CAP = DEFAULT_GROUPS_CAP;
+  const rememberGroup = (pgid) => boundedAdd(groups, pgid, GROUPS_CAP);
   const killAllLive = () => {
     // 先按 `live` 记录的 kill 打（带 name 便于排障），再对**进程组集合**兜一遍：
     // 组长已自然退出的那些 pgid 只能靠这一遍（`live` 里已经没有它们了）。
@@ -368,7 +382,7 @@ export function createMcpHub(options = {}) {
     try {
       e.child?.stdin?.end();
     } catch { /* 已关 */ }
-    if (!pid || e.gone) {
+    if (!pid) {
       resetChild(e);
       return;
     }
@@ -376,11 +390,13 @@ export function createMcpHub(options = {}) {
       killImpl(-pid, 'SIGTERM');
     } catch { /* ESRCH：自然退出，正常竞态（runner 同口径） */ }
     await delay(closeGraceMs);
-    if (!e.gone) {
-      try {
-        killImpl(-pid, 'SIGKILL');
-      } catch { /* 同上 */ }
-    }
+    // 评审 #950 复审③：**即使 `e.gone` 也要对整组补一发 SIGKILL**。原先写成
+    // `if (!e.gone)`：组长被 SIGTERM 收掉后 `e.gone` 置位 ⇒ 跳过 SIGKILL，而同组
+    // 后代可能还活着，随后又把唯一的兜底线索 `groups.delete(pid)` 删掉 ⇒ 后代彻底
+    // 没人杀。整组 kill 打在已空的组上只会 ESRCH，代价为零。
+    try {
+      killImpl(-pid, 'SIGKILL');
+    } catch { /* ESRCH：整组已退，正常竞态 */ }
     live.delete(pid);
     // 只有**显式整组回收走完**才从进程组集合里删；自然退出不删（见 `groups` 的注释）。
     groups.delete(pid);

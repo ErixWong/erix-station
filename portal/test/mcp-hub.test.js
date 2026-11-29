@@ -22,7 +22,8 @@ import test, { afterEach } from 'node:test';
 
 import {
   DENY_REASONS, HUB_ERRORS, HTTP_STATUS_FOR_HUB_ERROR, STDIO_ENV_ALLOWLIST,
-  authorizeMcpCall, buildStdioEnv, createMcpHub, credFilePath, readSlotCredentials, redactValues, resolveCredsDir,
+  authorizeMcpCall, boundedAdd, buildStdioEnv, createMcpHub, credFilePath, readSlotCredentials,
+  redactValues, resolveCredsDir,
 } from '../src/mcp-hub.js';
 
 const FAKE_SERVER = fileURLToPath(new URL('./fake-mcp-server.js', import.meta.url));
@@ -447,4 +448,51 @@ test('#950② 短凭据经 stderr 外泄时，错误消息里必须是 ***<槽�
   } finally {
     await hub.shutdown();
   }
+});
+
+// ── 评审 #950 复审③：两条各自的可跑判据 ──────────────────────────────────────
+test('#950③ 组长在 grace 期间退出，仍必须对整组补 SIGKILL（否则后代没人杀）', async () => {
+  const { EventEmitter } = await import('node:events');
+  const killed = [];
+  const child = new EventEmitter();
+  child.pid = 4242;
+  child.stdin = { end() {} };
+  const stream = () => {
+    const st = new EventEmitter();
+    st.setEncoding = () => {};
+    st.destroy = () => {};
+    return st;
+  };
+  child.stdout = stream();
+  child.stderr = stream();
+  child.kill = () => {};
+
+  const pool = new HubFakePool({ items: [mcpItem({})] });
+  const hub = createMcpHub({
+    credsDir: credDirWith({}),
+    log: () => {},
+    pool,
+    spawnImpl: () => child,
+    killImpl: (pid, sig) => { killed.push([pid, sig]); },
+    // grace 期间组长退出：`e.gone` 置位——旧代码正是靠它跳过 SIGKILL
+    delay: async () => { child.emit('exit', 0, 'SIGTERM'); },
+    closeGraceMs: 1,
+  });
+  // 让 callTool 走进「已 spawn、等握手」的状态（永不回包 ⇒ 用 shutdown 触发回收）
+  const pending = hub.callTool({ slug: 'acme-search', tool: 'echo', args: {} }).catch(() => 'rejected');
+  await new Promise((r) => setImmediate(r));
+  await hub.shutdown();
+  await pending;
+
+  assert.deepEqual(killed, [[-4242, 'SIGTERM'], [-4242, 'SIGKILL']],
+    `组长在 grace 中退出后仍要对整组补 SIGKILL，实际 ${JSON.stringify(killed)}`);
+});
+
+test('#950③ groups 兜底集合有界：超过上限 FIFO 淘汰最老的（防累积 + PID 复用误杀）', () => {
+  const set = new Set();
+  boundedAdd(set, 1, 2);
+  boundedAdd(set, 2, 2);
+  boundedAdd(set, 3, 2);
+  assert.deepEqual([...set], [2, 3], `cap=2 时最老的 1 必须被淘汰，实际 ${JSON.stringify([...set])}`);
+  assert.equal(boundedAdd(set, 4, 3).size, 3);
 });
