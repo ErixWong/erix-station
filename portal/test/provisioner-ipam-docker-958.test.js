@@ -56,6 +56,7 @@ function makeFakePool({ dbNetworks = [], dbContainers = [] } = {}) {
   const fdeNetworks = dbNetworks.map((r) => ({ ...r }));
   // 既有容器行（评审必修的格G 要「旧容器在、token 一致」这个现场）
   const containers = dbContainers.map((r) => ({ ...r }));
+  const routeOutbox = [];
   const auditEntries = [];
   let portSeq = 0;
 
@@ -111,6 +112,11 @@ function makeFakePool({ dbNetworks = [], dbContainers = [] } = {}) {
     if (s.startsWith('INSERT INTO containers')) return { rows: [{ id: 'c-alice' }] };
     // --- route / materialize outbox（bumpRouteRevision 与 bumpMaterializeRevision 都要拿回 revision）---
     if (s.startsWith('INSERT INTO route_revisions')) return { rows: [{ revision: 1 }] };
+    if (s.startsWith('INSERT INTO route_outbox')) {
+      // 记下路由派生行：换段之后 Traefik 的 backend 必须指向新网段
+      routeOutbox.push({ op: params[2], payload: JSON.parse(params[4]) });
+      return { rows: [] };
+    }
     if (s.startsWith('INSERT INTO materialize_revisions')) return { rows: [{ revision: 1 }] };
     // --- 预览域名号池（#240/#246）：空池 ⇒ 头一块 ---
     if (s.startsWith('SELECT DISTINCT port FROM port_allocations')) return { rows: [] };
@@ -122,6 +128,7 @@ function makeFakePool({ dbNetworks = [], dbContainers = [] } = {}) {
   return {
     fdeNetworks,
     containers,
+    routeOutbox,
     auditEntries,
     pool: { query, connect: async () => client, end: async () => {} },
   };
@@ -425,4 +432,10 @@ test('#958-G: 旧容器在、token 一致、但换段重试成功 ⇒ 旧容器�
   assert.equal(out.subnet, POOL_SECOND, '换段后 DB 记的必须是新段');
   assert.deepEqual(removed, ['fde-alice'], `换段后旧容器必须被删掉重建，实际删除 ${JSON.stringify(removed)}`);
   assert.ok(docker.calls.createContainer >= 1, '重建必须真的建了新容器');
+  // 评审 `cp-2611300423-2fyxku` 第 1 问：换段之后**路由派生必须跟上**（否则 Traefik 的
+  // backend 还指着旧网段）。`ipam.js` 的 reallocate 分支会 enqueue 一条 `fde_network` upsert
+  // ——这里断言它真的发生了，且带的是新网段。
+  const netUpserts = f.routeOutbox.filter((r) => r.payload?.subnet === POOL_SECOND);
+  assert.ok(netUpserts.length >= 1,
+    `换段必须产生指向新网段的路由派生，实际 ${JSON.stringify(f.routeOutbox)}`);
 });
