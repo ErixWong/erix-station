@@ -52,6 +52,18 @@ export function adminMarketSecretsPath(id: string): string {
 }
 
 /**
+ * 平台常驻条目的凭据管理面基址（#946 阶段 3a/3b）：`GET` 回「各槽位是否已配」（`set`），
+ * 永不回值；`PUT`/`DELETE` 按 `slug`+`slot` 写/销。与 FDE 侧的 `…/items/:id/secrets` 是两套地址。
+ */
+export const ADMIN_MCP_CREDS_PATH = '/api/admin/mcp/credentials';
+
+/** 不带参数 = 列表（GET 全量平台常驻条目及其槽位状态）；带 slug+slot = 单槽（PUT/DELETE）。 */
+export function adminMcpCredsPath(slug?: string, slot?: string): string {
+  if (slug === undefined || slot === undefined) return ADMIN_MCP_CREDS_PATH;
+  return `${ADMIN_MCP_CREDS_PATH}/${encodeURIComponent(slug)}/${encodeURIComponent(slot)}`;
+}
+
+/**
  * 单 FDE **启用**技能的上限（§4 的 `MAX_ENABLED_SKILLS`；policy，不是 ops 参数 ⇒ 没有 env 旋钮）。
  * ⚠ 这个数字出现在前端**只为了写文案**：前端不做本地拦截（启用请求照发，409 照接）。
  * 服务端 `details` 里若带了实际生效值，以它为准（见 `budgetLimitOf`）。
@@ -149,6 +161,11 @@ export interface McpConfig {
   slots: McpSlotSpec[];
   /** `manifest.tools_cache_at`（runner 回填的时间戳，§6.6）。`null` = 从没回填过。 */
   toolsCacheAt: string | null;
+  /**
+   * `manifest.resident`（#946 形态③）：`'platform'` = 平台常驻，其余（`false` / 缺键）统一收到空串。
+   * 前端只关心它是不是 `'platform'`（决定要不要开「平台凭据」面板），不需要区分 `false` 与缺席。
+   */
+  resident: string;
 }
 
 /** 管理台「凭据」区的一行（§7.2 的 GET secrets：永不含值）。 */
@@ -161,6 +178,16 @@ export interface McpSecretSlot {
   hasValue: boolean;
   updatedAt: string | null;
   updatedBy: string | null;
+}
+
+/**
+ * 管理台「平台凭据」区的一行（#946 3a/3b）：`GET /api/admin/mcp/credentials` 里某 slug 的一个槽。
+ * `set` = 平台凭据文件在不在；**值不在 DTO 里**（回包只有 `set`），界面只能说「已设置 / 未设置」。
+ */
+export interface McpPlatformCredSlot {
+  name: string;
+  required: boolean;
+  set: boolean;
 }
 
 /** 用户面详情（§7-2：含 `SKILL.md` 正文）。 */
@@ -575,6 +602,7 @@ function mcpOf(row: Record<string, unknown>): McpConfig {
     timeoutMs: countOrNull(pick('timeout_ms') ?? pick('timeoutMs')),
     slots: slotsOf(row),
     toolsCacheAt: str(pick('tools_cache_at') ?? pick('toolsCacheAt')),
+    resident: str(pick('resident')) ?? '',
   };
 }
 
@@ -608,6 +636,33 @@ export function normalizeMcpSecrets(raw: unknown): McpSecretSlot[] {
       updatedBy: str(row.updated_by ?? row.updatedBy),
     }];
   });
+}
+
+/**
+ * `GET /api/admin/mcp/credentials` → 某 slug 的平台凭据槽位状态（#946 3b）。
+ *
+ * 响应形状 `{items:[{slug, slots:[{name, required, set}]}]}`；只取 `slug` 匹配那一项。
+ * **只认白名单键**（`name/required/set`），值不在其中；信封不认识 / slug 不命中 ⇒ 空清单。
+ */
+export function normalizePlatformCredentials(raw: unknown, slug: string): McpPlatformCredSlot[] {
+  const bag = asRecord(raw);
+  const list = Array.isArray(bag?.items) ? (bag?.items as unknown[]) : [];
+  for (const entry of list) {
+    const row = asRecord(entry);
+    if (row === null || str(row.slug) !== slug) continue;
+    const rawSlots = Array.isArray(row.slots) ? (row.slots as unknown[]) : [];
+    return rawSlots.flatMap((slotEntry): McpPlatformCredSlot[] => {
+      const slot = asRecord(slotEntry);
+      const name = slot === null ? null : str(slot.name);
+      if (slot === null || name === null || name === '') return [];
+      return [{
+        name,
+        required: slot.required === true,
+        set: slot.set === true,
+      }];
+    });
+  }
+  return [];
 }
 
 /**
