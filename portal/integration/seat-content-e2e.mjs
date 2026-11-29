@@ -69,10 +69,10 @@ const MISSING_UUID = '00000000-0000-4000-8000-000000000000';
  * URL 里的 host（给真能解析 / 指到 `http://127.0.0.1:18080` 的场景）。
  * 用 `E2E_RESOLVE=host=ip,host2=ip2` 可改这张表。
  */
-// #932：这张表的**解析与拼接已收进 lib**（./lib/e2e-ui-soft.mjs）——旧名 `E2E_HOST_MAP` **已停用**（非空即判红）返回 `retired`、
-// 它那条 `retired` 判红串、以及 `MAP a ip,MAP b ip` 的逗号连接都只有一份实现。
+// #932：这张表的**解析与拼接已收进 lib**（./lib/e2e-ui-soft.mjs）——旧名 `E2E_HOST_MAP` **已停用**（非空即判红），
+// 它返回的 `retired` 判红串、以及 `MAP a ip,MAP b ip` 的逗号连接都只有一份实现。
 // 本脚本原来的缺省串（只映 admin 一条）逐字作为 `fallback` 传入：各脚本缺省串并不全同，
-// **不要**为了少加参数而统一。优先级仍是 `E2E_RESOLVE` → 旧名 → `fallback`。
+// **不要**为了少加参数而统一。优先级只剩 `E2E_RESOLVE` → `fallback`（旧名不参与取值，非空即判红）。
 const { rules: HOST_RESOLVER_RULES, entries: HOST_ENTRIES, retired: HOST_MAP_RETIRED } =
   hostResolverRules(process.env, { fallback: 'admin.fde.erix.vip=127.0.0.1' });
 /** 与 `HOST_RESOLVER_RULES` 同源：宿主 HTTP 腿用它把 TCP 目的换成 IP（SNI/Host 仍是域名）。 */

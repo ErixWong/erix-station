@@ -73,7 +73,7 @@ const SECTION_TITLE = '平台补充约定（由平台管理员撰写）';
  */
 // #932：解析与拼接已收进 lib（./lib/e2e-ui-soft.mjs）：旧名 `E2E_HOST_MAP` **已停用**（非空即判红）
 // 返回的 `retired` 判红串、`MAP a ip,MAP b ip` 的逗号连接都只有一份。本脚本原缺省串（只映 admin）逐字作 `fallback`；
-// 各脚本缺省串不全同，**不要**为少加参数而统一。优先级仍是 `E2E_RESOLVE` → 旧名 → `fallback`。
+// 各脚本缺省串不全同，**不要**为少加参数而统一。优先级只剩 `E2E_RESOLVE` → `fallback`（旧名不参与取值，非空即判红）。
 const { rules: HOST_RESOLVER_RULES, entries: HOST_ENTRIES, retired: HOST_MAP_RETIRED } =
   hostResolverRules(process.env, { fallback: 'admin.fde.erix.vip=127.0.0.1' });
 /** 与 `HOST_RESOLVER_RULES` 同源（playwright 容器跑 host 网络）：宿主腿的 TCP 目的换成 IP，SNI/Host 不变。 */
