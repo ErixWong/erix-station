@@ -71,7 +71,7 @@ const SHOT_NARROW_HOST = path.join(os.tmpdir(), 'admin-nav-cols-e2e-narrow.png')
 // 只覆盖容器内解析，不动宿主 hosts、不写文件。坐标可用 `E2E_RESOLVE` 覆盖：`host=ip,host=ip`。
 // #932：解析与拼接统一到 lib 的 hostResolverRules()——读 E2E_RESOLVE（旧名 E2E_HOST_MAP 只作迁移期兼容，移除条件见 docs/testing.md §1.2.3），
 // 两者皆无时用与现有脚本一致的缺省串；多条规则逗号连接（chromium 实测要求）。HOST_MAP/规则串同源。
-const { entries: HOST_MAP, rules: HOST_RESOLVER_RULES, warning: HOST_MAP_WARNING } = hostResolverRules();
+const { entries: HOST_MAP, rules: HOST_RESOLVER_RULES, retired: HOST_MAP_RETIRED } = hostResolverRules();
 
 const WIDE_VIEWPORT = { width: 1440, height: 900 };
 const NARROW_WIDTH = 820;
@@ -820,7 +820,7 @@ test('H0 不带凭据 `GET /api/admin/users` ⇒ 401（不依赖口令，证明�
   { timeout: 60_000 }, async (t) => {
     // #932：host-map 旧名的兼容提示必须**与是否点名 UI 无关**都能看见——放在 UI 腿里，
     // 没设 E2E_UI 时那条腿会早退，提示就跟着消失了（文档承诺的「读到就报」会落空）。
-    if (HOST_MAP_WARNING) t.diagnostic(`host-map 兼容提示：${HOST_MAP_WARNING}`);
+    if (HOST_MAP_RETIRED) assert.fail(HOST_MAP_RETIRED);   // #932 切片3 (c)：旧名撞见即判红
     let res;
     try {
       res = await fetchJson(BASE + '/api/admin/users', { timeoutMs: 20_000 });
