@@ -17,6 +17,7 @@ import {
   activeSnapshotDir,
   writeSnapshotBundle,
   activateSnapshot,
+  deactivateSnapshot,
 } from '../shared/skill-snapshot.js';
 import { JAIL_MOUNTS, JAIL_RUN_CWD_HOST_SUFFIXES, buildJailBinds, jailMountByKey } from '../shared/jail-mounts.js';
 import { platformSkillsDir } from '../../runner/lib/skill-snapshot.js';
@@ -95,6 +96,55 @@ test('#946 readActiveHash 缺失/坏形 ⇒ null；activeSnapshotDir 跟随指�
   assert.equal(readActiveHash({ root }), null, '坏 JSON ⇒ null');
   fs.writeFileSync(activeFilePath(root), JSON.stringify({ active: '' }), { mode: 0o644 });
   assert.equal(readActiveHash({ root }), null, '空 hash ⇒ null');
+});
+
+// 评审 #947①（安全）：指针内容必须过**形状**校验，否则一个相对路径就把 skillsDir 指回用户目录，
+// 把 #946 刚关掉的 ~/.erix/skills / 项目 .erix/skills 两条通道又打开。
+test('#947① readActiveHash 只认 64 位小写 hex：穿越串/短串/大写/63与65位 ⇒ null', () => {
+  const root = tmp('hashshape');
+  const set = (v) => fs.writeFileSync(activeFilePath(root), JSON.stringify({ active: v }), { mode: 0o644 });
+  const good = computeBundleHash(bundle());
+  assert.match(good, /^[0-9a-f]{64}$/, '基准：真哈希必须是 64 位小写 hex');
+  set(good);
+  assert.equal(readActiveHash({ root }), good, '合法 sha256 hex ⇒ 原样接受');
+  const bad = {
+    '路径穿越（指回用户目录）': '../../../../home/erix/.erix/skills',
+    '短串': 'abc',
+    '大写 hex': good.toUpperCase(),
+    '63 位': 'a'.repeat(63),
+    '65 位': 'a'.repeat(65),
+    '非 hex 字符': 'g'.repeat(64),
+    对象: { active: 1 },
+  };
+  for (const [label, v] of Object.entries(bad)) {
+    set(v);
+    assert.equal(readActiveHash({ root }), null, `${label}（${JSON.stringify(v)}）必须被判为无 active`);
+    assert.equal(activeSnapshotDir({ root }), null, `${label} ⇒ 不得拼出快照目录`);
+    // worker 侧：必须退到占位路径（仍然是「关掉用户/项目通道 + 零技能」），绝不能把那个值透传出去
+    const dir = platformSkillsDir({ root });
+    assert.equal(dir, path.join(snapshotsRoot(root), '.none'), `${label} ⇒ worker 必须拿占位路径`);
+    assert.equal(fs.existsSync(dir), false, `${label} ⇒ 占位路径必须不存在`);
+    assert.ok(!String(dir).includes('home/erix'), `${label} ⇒ 绝不能指回用户目录：${dir}`);
+  }
+});
+
+test('#947③ deactivateSnapshot：删指针 ⇒ 零技能；重复删/本就没有 ⇒ 不报错；不动快照目录', () => {
+  const root = tmp('deactivate');
+  // 本就没有 ⇒ 幂等不报错
+  assert.doesNotThrow(() => deactivateSnapshot({ root }));
+  const { hash } = writeSnapshotBundle({ root, files: bundle() });
+  activateSnapshot({ root, hash });
+  assert.equal(readActiveHash({ root }), hash);
+  deactivateSnapshot({ root });
+  assert.equal(fs.existsSync(activeFilePath(root)), false, 'active.json 已删');
+  assert.equal(readActiveHash({ root }), null);
+  assert.equal(activeSnapshotDir({ root }), null);
+  // worker 侧因此变零技能（而不是报错或指到旧快照）
+  assert.equal(platformSkillsDir({ root }), path.join(snapshotsRoot(root), '.none'));
+  // 快照本体保留（回滚能力）：只删指针不动 snapshots/
+  assert.ok(fs.existsSync(snapshotDirFor(root, hash)), '快照目录不得被删');
+  // 再删一次（已不存在）⇒ 仍然不报错
+  assert.doesNotThrow(() => deactivateSnapshot({ root }));
 });
 
 test('#946 activateSnapshot 只认已存在快照；切 active.json ⇒ activeSnapshotDir 跟着变（回滚）', () => {

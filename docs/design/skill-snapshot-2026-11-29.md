@@ -36,7 +36,10 @@
 <root>/snapshots/<hash>/<slug>/…  ← 快照内每个技能一个 slug 目录（loader 扫的就是这一层）
 ```
 
-- 权威模块：`portal/shared/skill-snapshot.js`（portal 写侧：`computeBundleHash` / `writeSnapshotBundle` / `activateSnapshot` / `readActiveHash` / `activeSnapshotDir`）。
+- 权威模块：`portal/shared/skill-snapshot.js`（portal 写侧：`computeBundleHash` / `writeSnapshotBundle` / `activateSnapshot` / `deactivateSnapshot` / `readActiveHash` / `activeSnapshotDir`）。
+  读侧 `readActiveHash` **只接受 64 位小写 hex**（`/^[0-9a-f]{64}$/`）：`active.json` 是盘上普通文件，
+  里面是什么就被原样拼进 `skillsDir`，一个 `../../../../home/erix/.erix/skills` 就能把刚关掉的用户/项目
+  通道又打开（评审 #947①）；形状不对一律当「没有 active」⇒ worker 拿占位路径、仍是零技能。
 - 只读镜像：`runner/lib/skill-snapshot.js`（runner 读侧；跨镜像构建上下文不通，逐字镜像 + 测试钉同步，沿用 #586 `build-info.js` 先例）。
 - `writeSnapshotBundle`：tmp 目录 + rename 原子就位；同 hash 已存在 ⇒ 幂等不重写。
 - `activateSnapshot`：只认已存在的快照目录；tmp + rename 原子切 `active.json`。
@@ -55,12 +58,20 @@ loader 语义：`skillsDir` **一旦被传就只认那一个目录**（忽略 ho
 
 ## 3. 市场改向（`portal/src/market.js`）
 
-- `materializeSkillsSnapshotForFde`：把某 FDE 当前**全量已装技能**（含停用）从库里读出来，拼 `<slug>/`
+- `materializeSkillsSnapshotForFde`：把某 FDE 当前**已启用**的技能（`inst.enabled = true`）从库里读出来，拼 `<slug>/`
   前缀成一份 bundle，`writeSnapshotBundle` + `activateSnapshot`。**按整个技能集重建一份快照**，不是按单技能写目录。
+- **快照 = 已启用集合**（评审 #947②）：停用的技能**根本不入快照**。旧口径是「全量已装（含停用）都进去，
+  靠 `capabilities.json` 的 `enabled` → worker `excludeSkillIds` 拦装配」，但那是 **fail-open**：
+  `runner/lib/capability-index.js` 在清单缺失/坏形时只会产生**空排除表**，停用技能照样能被装配。
+  不在盘上 ⇒ 这条 fail-open 面消失；`excludeSkillIds` **保留作第二层**（盖「已停用但快照尚未重建」那个窗口）。
 - `installCapability` / `uninstallCapability`：先落账（DB 是唯一真相），事务提交后**重建快照**；
   同集 ⇒ 同哈希 ⇒ 幂等；集变 ⇒ 新哈希就位 + active 切过去，**旧快照保留 ⇒ 可回滚**。
-- 启停只改库一行（`enabled`），**不动快照**（文件集不变）；停用项靠 `capabilities.json` 的 `enabled`
-  → worker 的 `excludeSkillIds` 拦装配（纵深防御）。
+- 重建失败 ⇒ **fail-closed**（评审 #947③）：`deactivateSnapshot` 删掉 `active.json` 指针 ⇒ 该 FDE 这一轮是
+  「零技能」，下一次任何变更追平。旧行为是只 `log.warn` 留着旧指针 ⇒ 刚卸载的技能仍在旧 active 快照里、
+  照样可调（越权且静默）。零技能响亮地失败，比越权静默错好。
+- 启停只改库一行（`enabled`），**不动快照**（重新启用不必重下：内容在库里，下一次重建自然从库取）；
+  停用项在该 FDE 下一次快照重建前仍靠 `capabilities.json` 的 `enabled` → worker 的 `excludeSkillIds`
+  拦装配（纵深防御，第二层）。
 - 旧的 `~/.erix/skills/<slug>/` 写侧函数（`writeSkillDir` / `skillsRootDir`）仅留**读兼容**，
   但 loader 因 `skillsDir` 已覆盖而**不再看见它**——**旧装的东西现在不可见**（阶段1–3 的已知后果，见 §5）。
 

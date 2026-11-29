@@ -33,9 +33,15 @@ export function activeFilePath(root) {
   return path.join(root, SKILL_SNAPSHOT_LAYOUT.activeFile);
 }
 
+/** active hash 的唯一合法形状：sha256 hex（评审 #947①；`active.json` 里别的写法一律视为「没有 active」）。 */
+const ACTIVE_HASH_RE = /^[0-9a-f]{64}$/;
+
 /**
- * 读当前 active hash。指针缺失/坏形/非字符串 ⇒ null（调用方据此判定「无平台技能」，
+ * 读当前 active hash。指针缺失/坏形/非字符串/**不是 sha256 hex** ⇒ null（调用方据此判定「无平台技能」，
  * 但**仍需把 skillsDir 传出去**以关掉用户/项目通道——见 worker 侧注释）。
+ * 为什么必须校验**格式**而不是只判「非空字符串」（#947①，安全）：`active.json` 是盘上的普通文件，
+ * 里面是什么就被原样拼进 `skillsDir`。指回用户目录的值（`../../../../home/erix/.erix/skills`）会把
+ * 刚关掉的用户/项目通道**又打开**——所以只认 sha256 hex，宁缺勿滥。
  * @param {{root: string, fsImpl?: typeof import('node:fs')}} p
  * @returns {string|null}
  */
@@ -44,7 +50,7 @@ export function readActiveHash({ root, fsImpl = fs }) {
     const raw = fsImpl.readFileSync(activeFilePath(root), 'utf8');
     const obj = JSON.parse(raw);
     const hash = obj?.[SKILL_SNAPSHOT_LAYOUT.activeKey];
-    return typeof hash === 'string' && hash.length > 0 ? hash : null;
+    return typeof hash === 'string' && ACTIVE_HASH_RE.test(hash) ? hash : null;
   } catch {
     return null;
   }

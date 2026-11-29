@@ -26,7 +26,7 @@ import { normalizeValue, resolveSlots } from './secrets.js';
 // #946 阶段3：技能不再物化到 `~/.erix/skills`，而是物化成**平台只读快照**（按 FDE 授权）。
 // 快照根与 ro 挂载同源（单一真值），快照/指针逻辑复用与 runner 读侧同款的 skill-snapshot 模块。
 import { jailHostDir } from '../shared/jail-mounts.js';
-import { writeSnapshotBundle, activateSnapshot } from '../shared/skill-snapshot.js';
+import { writeSnapshotBundle, activateSnapshot, deactivateSnapshot } from '../shared/skill-snapshot.js';
 
 // ---------------------------------------------------------------------------
 // 常量：§3 的天花板与 §4 的预算，全部集中在这里（HTTP 层与文档引用的必须是同一份）
@@ -634,8 +634,13 @@ export function skillsSnapshotRoot(config, fdeName) {
 }
 
 /**
- * 把一个 FDE 当前**已安装的全部技能**（含停用的，启用位靠 capabilities.json/excludeSkillIds）
- * 物化成一份不可变快照并原子激活。**不是按单技能写目录，而是按整个技能集重建一份 bundle**：
+ * 把一个 FDE 当前**已启用**的技能（`inst.enabled = true`）物化成一份不可变快照并原子激活。
+ * **快照 = 已启用集合**（评审 #947②）：停用的技能**根本不入快照**，而不是「进快照但靠
+ * `capabilities.json` / `excludeSkillIds` 拦装配」——后者是 **fail-open** 的：runner 侧
+ * `runner/lib/capability-index.js` 在清单缺失/坏形时只会产生**空排除表**，停用技能照样被装配。
+ * 让它不在盘上 ⇒ 这条 fail-open 面直接消失；`excludeSkillIds` **保留作第二层**（管「已停用但快照
+ * 还没重建」那个窗口，见 `setCapabilityEnabled` 不动快照）。
+ * **不是按单技能写目录，而是按整个技能集重建一份 bundle**：
  *   - 同集 ⇒ 同哈希 ⇒ 幂等（不重写、active 不变）；
  *   - 集变了 ⇒ 新哈希目录就位 + active.json 切过去（旧快照保留 ⇒ 可回滚）。
  * 写侧无需降权子进程：快照根是 portal 独占写（root，0755）、FDE 无写权 ⇒ 没有 TOCTOU 竞争面。
@@ -644,13 +649,13 @@ export function skillsSnapshotRoot(config, fdeName) {
  * @returns {{hash: string, dir: string, files: number, skills: number, active: string}}
  */
 export async function materializeSkillsSnapshotForFde({ pool, config, fdeId, fdeName, fsImpl = fs, log = console }) {
-  // 取已安装技能当前安装版本的包文件（kind=skill、published）；路径拼上 `<slug>/` 前缀 = loader 认的一级技能目录。
+  // 取**已启用**技能当前安装版本的包文件（kind=skill、published、enabled）；路径拼上 `<slug>/` 前缀 = loader 认的一级技能目录。
   const rows = (await pool.query(
     `SELECT i.slug, f.path, f.content
        FROM fde_capability_installs inst
        JOIN capability_items i ON i.id = inst.item_id
        JOIN capability_files f ON f.item_id = i.id AND f.version = inst.version
-      WHERE inst.fde_id = $1 AND i.state = 'published' AND i.kind = 'skill'
+      WHERE inst.fde_id = $1 AND i.state = 'published' AND i.kind = 'skill' AND inst.enabled = true
       ORDER BY i.slug, f.path`,
     [fdeId])).rows;
   const files = rows.map((r) => ({ path: `${r.slug}/${r.path}`, content: Buffer.from(r.content) }));
@@ -660,6 +665,22 @@ export async function materializeSkillsSnapshotForFde({ pool, config, fdeId, fde
   const skills = new Set(rows.map((r) => r.slug)).size;
   log?.info?.(`[market#946] skills snapshot fde=${fdeName} hash=${wrote.hash} skills=${skills} files=${wrote.files} active=${act.active}`);
   return { hash: wrote.hash, dir: wrote.dir, files: wrote.files, skills, active: act.active };
+}
+
+/**
+ * 重建快照失败时的 **fail-closed** 收尾（评审 #947③；install / uninstall 两条路径共用）：
+ * 删掉 `active.json` 指针 ⇒ 该 FDE 变「零技能」，下一次变更追平。
+ * 为什么不报错只记日志：调用方已经在「物化失败」的 catch 里，API 该是 200（DB 已是真相）；
+ * 连作废也失败（快照根不可写 / FDE 名不合法）则只能留 warn，不能把原始错误顶掉。
+ * @param {{config: object, fdeName: string, slug?: string, log?: object, err?: Error}} p
+ */
+function deactivateSnapshotOrFailClosed({ config, fdeName, slug = '', log = console, err = null }) {
+  try {
+    deactivateSnapshot({ root: skillsSnapshotRoot(config, fdeName) });
+    log?.warn?.(`[market#947] 已作废 ${fdeName} 的 active.json（fail-closed：宁可零技能，不要旧集合越权可用${slug ? `：${slug}` : ''}）`);
+  } catch (de) {
+    log?.warn?.(`[market#947] 作废 active.json 也失败（${fdeName}/${slug}，仍是旧指针形状）：${de.message}${err ? ` / 原错：${err.message}` : ''}`);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -1261,13 +1282,16 @@ export async function installCapability({ pool, config, fde, slug, enabled, forc
     // 落账之后必须让物化面知道：`capabilities.json` 是市场与 runner 之间唯一的通道（§5）。
     await enqueueMaterializeChange(client, { fdeId: fde.id, op: 'upsert' });
   });
-  // 快照在事务**提交后**重建（它要从库里读全量已装技能）。DB 是唯一真相：快照物化失败
-  // 不报错 API（DB 已落账、下次安装/卸载会追平），但留 warn 便于发现“装了但暂不可见”。
+  // 快照在事务**提交后**重建（它要从库里读全量已启用技能）。DB 是唯一真相：快照物化失败
+  // 不把 API 打成 500（DB 已落账、下次变更会追平），但**必须 fail-closed**（评审 #947③）：
+  // 主动作废 `active.json`，让该 FDE 这一轮是「零技能」——留着旧指针 = 旧集合继续可调，
+  // 比零技能更危险（越权可用且静默）。日志保留，便于发现「装了但暂不可见」。
   let snap = null;
   try {
     snap = await materializeSkillsSnapshotForFde({ pool, config, fdeId: fde.id, fdeName: fde.name, log });
   } catch (e) {
     log?.warn?.(`[market#946] 技能快照物化失败（DB 已落账，下次变更会追平）：${fde.name}/${slug}: ${e.message}`);
+    deactivateSnapshotOrFailClosed({ config, fdeName: fde.name, slug, log, err: e });
   }
   return { changed: true, slug, version: item.version, enabled: wantEnabled, files: files.length,
     snapshot: snap ? { hash: snap.hash, dir: snap.dir } : { error: 'materialize_failed' } };
@@ -1290,6 +1314,9 @@ export async function uninstallCapability({ pool, config, fde, slug, log = conso
       snap = await materializeSkillsSnapshotForFde({ pool, config, fdeId: fde.id, fdeName: fde.name, log });
     } catch (e) {
       log?.warn?.(`[market#946] 卸载后快照重建失败（DB 已删账，下次变更会追平）：${fde.name}/${slug}: ${e.message}`);
+      // #947③ **fail-closed**：重建失败时旧 `active.json` 仍指向「还带着被卸技能」的那份快照
+      // ⇒ 已卸载的技能照样可调。删掉指针 ⇒ 零技能，下一次变更追平。
+      deactivateSnapshotOrFailClosed({ config, fdeName: fde.name, slug, log, err: e });
     }
   }
   // 账本来就不存在（用户手删过）也是 200：幂等的定义是「结果状态一致」，不是「一定做了动作」。

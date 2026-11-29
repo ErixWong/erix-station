@@ -215,9 +215,14 @@ class MarketFake {
     // #946 阶段3：技能快照物化的读面（`SELECT i.slug, f.path, f.content ... JOIN capability_files`）。
     // 必须排在下面 `FROM fde_capability_installs inst JOIN capability_items` 那条宽指纹**之前**（否则被它吃掉）。
     if (s.includes('SELECT i.slug, f.path, f.content')) {
+      // #947③ 可注入的「重建失败」：让读面炸 ⇒ 验证 install/uninstall 的 fail-closed 分支。
+      if (this.failSnapshotRead) throw new Error('fake: 快照读面故意失败');
       const out = [];
       for (const inst of this.installs.values()) {
         if (inst.fde_id !== params[0]) continue;
+        // 与真 SQL 同步（#947②：`AND inst.enabled = true`）：停用的条目**不入快照**。
+        // fake 不按这个过滤就会假绿（停用技能照样被当成在快照里）。
+        if (!inst.enabled) continue;
         const item = this.items.find((i) => i.id === inst.item_id);
         if (!item || item.state !== 'published' || (item.kind ?? 'skill') !== 'skill') continue;
         for (const f of this.filesOf(item.id, inst.version)) out.push({ slug: item.slug, path: f.path, content: f.content });
@@ -586,7 +591,11 @@ test('MK-12 预算闸：启用数上限 12，第 13 个 409；停用的安装不
     // 装成停用 ⇒ 放行且不占预算（§4：预算只管 enabled）
     const r = await installCapability({ pool: h.pool, config: h.config, fde: h.fde, slug: slug13, enabled: false });
     assert.equal(r.enabled, false);
-    assert.ok(fs.existsSync(path.join(h.dir(slug13), ENTRYPOINT)), '停用安装仍然落盘（重新启用不必重下）');
+    // #947② 口径变了：停用项**不入快照**（旧断言是「仍然落盘」，当时靠 excludeSkillIds 拦装配）。
+    // 内容仍在库里，重新启用不需要重下；可见性等下一次重建（见 #947② 那条说明）。
+    assert.ok(!fs.readdirSync(h.activeDir()).includes(slug13), '停用安装不得入快照（快照 = 已启用集合）');
+    assert.equal(h.pool.installs.get(`fde-1|${h.pool.items.find((i) => i.slug === slug13).id}`).enabled, false,
+      '但账本上仍在（重新启用不必重下）');
     // 停用一条 ⇒ 腾出一个位子
     await setCapabilityEnabled({ pool: h.pool, fde: h.fde, slug: 's00', enabled: false });
     const flip = await installCapability({ pool: h.pool, config: h.config, fde: h.fde, slug: slug13, enabled: true });
@@ -596,6 +605,79 @@ test('MK-12 预算闸：启用数上限 12，第 13 个 409；停用的安装不
     // 已启用条目上的重复操作不该被预算挡（它不会让计数 +1）
     const again = await installCapability({ pool: h.pool, config: h.config, fde: h.fde, slug: slug13, enabled: true });
     assert.equal(again.changed, false, '重复安装仍是幂等，不该变成预算错误');
+  } finally { h.after(); }
+});
+
+test('#947② 快照 = 已启用集合：停用技能不入快照（消除 excludeSkillIds 空表那条 fail-open）', async () => {
+  const h = await harness({ publish: false });
+  try {
+    const pub = async (slug) => {
+      await publishItem({ pool: h.pool, fields: { ...META(slug), bundle: minimalBundle(slug) } });
+      await setItemState({ pool: h.pool, itemId: h.pool.items.at(-1).id, state: 'published' });
+    };
+    await pub('on-skill');
+    await pub('off-skill');
+    await pub('third-skill');
+    await installCapability({ pool: h.pool, config: h.config, fde: h.fde, slug: 'on-skill' });
+    await installCapability({ pool: h.pool, config: h.config, fde: h.fde, slug: 'off-skill', enabled: false });
+    // 停用项根本不在快照目录里（不是「在但被排除」）：runner 侧清单坏了也调不到它
+    assert.deepEqual(fs.readdirSync(h.activeDir()), ['on-skill'], '停用项不得出现在 active 快照里');
+    assert.equal(h.pool.installs.size, 2, '但两条账都在（停用不等于卸载，内容仍在库里）');
+
+    // 再装一个 ⇒ 整集重建；停用项仍然不得被「追」进新快照
+    await installCapability({ pool: h.pool, config: h.config, fde: h.fde, slug: 'third-skill' });
+    assert.deepEqual(fs.readdirSync(h.activeDir()).sort(), ['on-skill', 'third-skill'],
+      '重建后快照只含已启用集合');
+  } finally { h.after(); }
+});
+
+test('#947③ 重建失败 ⇒ fail-closed：active.json 被删（uninstall 与 install 两条路径都是）', async () => {
+  const h = await harness({ publish: false });
+  const warns = [];
+  const log = { info: () => {}, warn: (m) => warns.push(String(m)), debug: () => {} };
+  try {
+    await publishItem({ pool: h.pool, fields: { ...META('keep-me'), bundle: minimalBundle('keep-me') } });
+    await setItemState({ pool: h.pool, itemId: h.pool.items.at(-1).id, state: 'published' });
+    await installCapability({ pool: h.pool, config: h.config, fde: h.fde, slug: 'keep-me', log });
+    const activePointer = path.join(h.snapshotRoot, 'active.json');
+    const v1 = h.activeDir();
+    assert.ok(fs.existsSync(activePointer), '前置：装好了，指针在');
+
+    // —— 卸载路径：重建失败 → 旧 active 快照里还带着刚卸的技能 → 必须删指针
+    h.pool.failSnapshotRead = true;
+    const snapsBefore = fs.readdirSync(path.join(h.snapshotRoot, 'snapshots'));
+    warns.length = 0;
+    const u = await uninstallCapability({ pool: h.pool, config: h.config, fde: h.fde, slug: 'keep-me', log });
+    assert.equal(u.changed, true, 'API 仍是 200（DB 是唯一真相，不把物化失败打成报错）');
+    assert.equal(u.snapshot, undefined, '没重建成功就不报快照信息');
+    assert.equal(fs.existsSync(activePointer), false, 'fail-closed：active.json 必须被删 ⇒ 该 FDE 零技能');
+    assert.equal(h.activeDir(), null, '读不到指针 ⇒ worker 只能拿占位路径（零技能）');
+    assert.deepEqual(fs.readdirSync(path.join(h.snapshotRoot, 'snapshots')), snapsBefore,
+      '只删指针：快照本体不动，也不留半截 tmp');
+    assert.ok(fs.existsSync(v1), '旧快照目录保留（回滚能力）');
+    assert.ok(warns.some((m) => m.includes('重建失败')), '原错日志保留');
+    assert.ok(warns.some((m) => m.includes('已作废') && m.includes('active.json')), '作废动作有日志');
+
+    // —— 安装路径：同样 fail-closed（不能只补卸载那半边）
+    h.pool.failSnapshotRead = false;
+    await publishItem({ pool: h.pool, fields: { ...META('later-skill'), bundle: minimalBundle('later-skill') } });
+    await setItemState({ pool: h.pool, itemId: h.pool.items.at(-1).id, state: 'published' });
+    await installCapability({ pool: h.pool, config: h.config, fde: h.fde, slug: 'later-skill', log });
+    assert.ok(fs.existsSync(activePointer), '前置：重新装好了，指针回来');
+    h.pool.failSnapshotRead = true;
+    await publishItem({ pool: h.pool, fields: { ...META('broken-skill'), bundle: minimalBundle('broken-skill') } });
+    await setItemState({ pool: h.pool, itemId: h.pool.items.at(-1).id, state: 'published' });
+    warns.length = 0;
+    const r = await installCapability({ pool: h.pool, config: h.config, fde: h.fde, slug: 'broken-skill', log });
+    assert.deepEqual(r.snapshot, { error: 'materialize_failed' }, '安装面仍返回落账结果 + 标记重建失败');
+    assert.equal(fs.existsSync(activePointer), false, '安装重建失败也删指针（不留旧集合越权可调）');
+    assert.ok(warns.some((m) => m.includes('物化失败')), '安装面的原错日志保留');
+    assert.ok(warns.some((m) => m.includes('已作废')), '安装面也走了 fail-closed');
+
+    // 自愈：下一次成功的变更重新写指针（零技能只是暂时的）
+    h.pool.failSnapshotRead = false;
+    await installCapability({ pool: h.pool, config: h.config, fde: h.fde, slug: 'later-skill', force: true, log });
+    assert.ok(fs.existsSync(activePointer), '下一次变更追平：指针重新就位');
   } finally { h.after(); }
 });
 
