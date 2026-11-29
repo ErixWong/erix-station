@@ -4157,7 +4157,12 @@ DTO 的 `effectiveText` / `templateBytes` 仍用 `example`（那是给人看的�
   "retentionDays": 30,                          // 来自 `config.systemMetrics.retentionDays`；拿不到 ⇒ null
   "seriesError": null,                          // 历史查询失败时是原因字符串，成功时是 null
   "disksError": null,                           // 磁盘那条序列查询失败的原因串（#814）；成功时 null，与 `seriesError` 各自独立
-  "enabled": true                               // 采样器到底开没开（`sampler?.enabled === true`；没有采样器 ⇒ false）
+  "enabled": true,                              // 采样器到底开没开（`sampler?.enabled === true`；没有采样器 ⇒ false）
+  "capabilities": {                             // #946 3c（**additive**）：能力调用（hub 代打）的进程内计数
+    "hub": { "calls": { "ok": 3, "error": 1 },          // 成功 / 失败两桶（被拒的不算调用）
+             "byErrorClass": { "mcp_call_timeout": 1 },  // 失败按**稳定错误码**分桶（`HUB_ERRORS`）
+             "denied": { "not_installed": 2 } }          // 403 按**拒绝原因**分桶（`DENY_REASONS`）
+  }
 }
 ```
 
@@ -4202,6 +4207,15 @@ DTO 的 `effectiveText` / `templateBytes` 仍用 `example`（那是给人看的�
   `sampler` 为 `null`（`SYSTEM_METRICS_ENABLED=0` 时 `cli.js serve` 根本不建它）⇒ `false`。
   为什么需要它而不是让前端从 `latest === null` 反推：那个形状同时兼容「采样已关闭」与「刚重启还没第一拍」
   两个相反结论（前者要去改 env + 重启，后者只要等 30s），前端分不出来 ⇒ 这句话必须由说得出它的一方说。
+
+- `capabilities`（**additive**，#946 阶段 3c）：能力调用（`POST /api/internal/mcp/hub/call` 那条路径）的
+  **进程内**计数快照（本体在 `portal/src/capability-metrics.js`，本端点只是把它原样递出去）。三点口径：
+  ① **为什么不另开 `/metrics`**：portal 今天没有 Prometheus 面，也不为一个观测需求新开公开面（对外入口只有
+  ingress 那一条路，多一个面就多一份鉴权/脱敏/暴露面的账），而本端点已经过了 `requireAdmin`；也**不引入**
+  prom-client 等新依赖。② **基数与身份**：键只有 `outcome` / 错误码 / 拒绝原因三个闭集，**绝不**含 `slug` /
+  `fde` / `fde_id`（一台新 FDE 多一条序列是基数爆炸，而这两个字段本身就是业务身份）；它们已经由审计在记。
+  ③ **形状恒确定**：没人调过 ⇒ 全 `0` 且 `byErrorClass` / `denied` 是 `{}`（不是 `null`、不是缺键），键序按字典序；
+  它是内存读数（重启归零、零 SQL、零降级分支），所以**没有**自己的 `*Error` 字段。
 
 **错误语义（本端点零新错误码，所有降级分支都是 200）**：
 

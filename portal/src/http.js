@@ -58,6 +58,8 @@ import * as market from './market.js'; // #595：能力市场（校验/安装面
 import * as mcpHubLib from './mcp-hub.js'; // #946 形态③ hub：平台侧 stdio MCP 进程池（本文件只做鉴权+审计+转发）
 import * as mcpCreds from './mcp-credentials.js'; // #946 阶段 3a：平台常驻条目的凭据管理面（只回是否已配、永不回读值）
 import { metricsApiPayload } from './system-metrics.js'; // #650：管理台系统监控（响应本体在那个模块，本文件只做匹配+递旋钮）
+// #946 3c：能力调用的进程内计数器（只计数，不往本文件加形状；读数经 `system-metrics.js` 的 `capabilities` 字段下发）
+import { incCapabilityCall, incPolicyDenied } from './capability-metrics.js';
 import { resolveRequestLocale } from './locale.js'; // #803 S1：请求语言谈判（错误文案 + 运行时设置 label/hint 共用，纯函数零依赖）
 import { normalizeUserLocale, setUserLocale } from './db.js'; // #828 P1：账号级语言偏好的写侧归一化 + 写库
 
@@ -6139,6 +6141,10 @@ async function handleInternal(req, res, ctx, url) {
     if (!verdict.allowed) {
       // 拒绝 ⇒ **零上游请求**：直接 return，一行也没碰 hub（不 spawn、不发帧）。
       // 审计只记 fde/slug/tool/reason——**不记 args**（参数体里可能带用户数据，而审计是长期留存面）。
+      // #946 3c 计数：只记「哪个面、哪一类拒绝」——⚠ **绝不**把 `fde` / `fde_id` / `slug` 放进计数器键：
+      // 新增一台 FDE 或多一个条目就会多出一条序列（基数爆炸），而这两个字段本身就是业务身份，
+      // 顺着读数面会漏给看数的人（身份泄露）；它们已经由上面的审计在记，指标不需要再记一遍。
+      incPolicyDenied({ surface: 'hub', kind: 'mcp', reason: verdict.reason });
       await auth.audit(ctx.pool, {
         actorId: null,
         action: 'capability_policy_denied',
@@ -6149,7 +6155,19 @@ async function handleInternal(req, res, ctx, url) {
     }
     const hub = ctx.mcpHub ?? mcpHubLib.getSharedMcpHub({ pool: ctx.pool, log: (level, msg, fields) => ctx.log?.[level ?? 'info']?.(`[mcp-hub] ${msg} ${JSON.stringify(fields ?? {})}`) });
     try {
-      const result = await hub.callTool({ slug, tool, args: body?.args ?? {} });
+      // 评审 `cp-2611300321-e7hq23` 记录在案那条：把 `callTool` 单独包起来，
+      // 这样**后续的补齐/审计/响应**抛错时不会再记一次 `error`（否则一次成功调用会同时
+      // 落进 `ok` 与 `error` 两个桶）。计数器只表示「hub 调用本身的结果」。
+      let result;
+      try {
+        result = await hub.callTool({ slug, tool, args: body?.args ?? {} });
+      } catch (hubErr) {
+        const code = String(hubErr?.code ?? mcpHubLib.HUB_ERRORS.UNREACHABLE);
+        incCapabilityCall({ surface: 'hub', kind: 'mcp', outcome: 'error', errorClass: code });
+        throw hubErr;
+      }
+      // #946 3c 计数：同样**只按 outcome 记一笔**，`slug` / `fde` 不进键（基数 + 身份泄露，理由见上面拒绝分支的注释）。
+      incCapabilityCall({ surface: 'hub', kind: 'mcp', outcome: 'ok' });
       // #946 2b 必修① + 复审必修B：惰性补齐（仅授权通过且缓存为空时真正干活）**不 await**，
       // 并且放在 `callTool` 返回之后才触发 ⇒ 慢 `tools/list` 只能自己进后台，绝不延长本次请求。
       void backfillToolsCache({ hub, pool: ctx.pool, slug, log: ctx.log }).catch(() => {});
@@ -6165,6 +6183,7 @@ async function handleInternal(req, res, ctx, url) {
     } catch (err) {
       const code = String(err?.code ?? mcpHubLib.HUB_ERRORS.UNREACHABLE);
       const status = mcpHubLib.HTTP_STATUS_FOR_HUB_ERROR[code] ?? 502;
+      // （错误计数已在内层 `callTool` 的 try/catch 里记过 ⇒ 这里不再记，避免双计）
       await auth.audit(ctx.pool, {
         actorId: null,
         action: 'internal.mcp_hub_call',
