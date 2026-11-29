@@ -139,12 +139,18 @@ async function computeFdeNameDrift(pool) {
 
   // containers：container_name = 'fde-' || users.fde_name；user_id → users.id。
   const containers = await pool.query(
-    `SELECT u.id AS user_id, u.fde_name AS name, c.container_name AS actual
+    `SELECT u.id AS user_id, u.fde_name AS name,
+            c.container_name AS actual, c.fde_name AS stored_name
        FROM users u JOIN containers c ON c.user_id = u.id
       WHERE u.fde_name IS NOT NULL`);
   for (const row of containers.rows) {
+    // 两条判据都查：容器名里的**派生名**（`fde-<name>`）与容器行上**直接存的** `fde_name`。
+    // 只查前者会漏掉「容器名对、但 `containers.fde_name` 还留着旧名」这一半。
     const expected = `fde-${row.name}`;
     if (row.actual !== expected) push(row.user_id, { table: 'containers', expected, actual: row.actual });
+    if (row.stored_name !== undefined && row.stored_name !== null && row.stored_name !== row.name) {
+      push(row.user_id, { table: 'containers', expected: row.name, actual: row.stored_name });
+    }
   }
 
   // fde_networks：network_name = 'fde-' || users.fde_name；主键 fde_id = users.id。

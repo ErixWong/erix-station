@@ -66,7 +66,15 @@ class DriftPool {
       return { rows: this.users.map(baseRow) };
     }
     if (/JOIN containers c/.test(text)) {
-      return { rows: this.#join(this.containers, 'user_id', (c) => c.container_name) };
+      // containers 有**两列**要查：`container_name`（派生名）与 `fde_name`（直接存的名）。
+      // fake 必须两列都给，否则「只查前者」的缺口测不出来。
+      const rows = this.#join(this.containers, 'user_id', (c) => c.container_name);
+      const byId = new Map(this.users.map((u) => [u.id, u]));
+      for (const row of rows) {
+        const c = this.containers.find((x) => x.user_id === row.user_id);
+        row.stored_name = c?.fde_name ?? byId.get(row.user_id)?.fde_name ?? null;
+      }
+      return { rows };
     }
     if (/JOIN fde_networks n/.test(text)) {
       return { rows: this.#join(this.networks, 'fde_id', (n) => n.network_name) };
@@ -161,4 +169,17 @@ test('#648 格D fde_name IS NULL ⇒ ok:true、reasons 空', async () => {
   const drift = driftOf(items, A_ID);
   assert.equal(drift.ok, true);
   assert.deepEqual(drift.reasons, []);
+});
+
+test('#648 格E containers.fde_name 留旧名、但 container_name 已对新名 ⇒ 仍要报（只查派生名会漏）', async () => {
+  const pool = new DriftPool(
+    [{ id: A_ID, login: 'alice', fde_name: 'alice2' }],
+    { containers: [{ user_id: A_ID, container_name: 'fde-alice2', fde_name: 'alice' }] },
+  );
+  const { items } = await listUsers(pool);
+  const drift = driftOf(items, A_ID);
+  assert.equal(drift.ok, false, 'fde_name 旧值必须报出来');
+  assert.ok(tablesOf(drift).includes('containers'), `必须点名 containers：${JSON.stringify(drift.reasons)}`);
+  assert.ok(drift.reasons.some((r) => r.actual === 'alice' && r.expected === 'alice2'),
+    `原因里要能看出「期望 alice2 / 实际 alice」：${JSON.stringify(drift.reasons)}`);
 });
