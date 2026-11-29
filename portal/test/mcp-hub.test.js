@@ -650,3 +650,73 @@ test('#950⑥ 旧代子进程的 exit 回调迟到 ⇒ 不许碰新一代（否�
   await p2;
   await hub.shutdown();
 });
+
+test('#950⑦ 旧代迟到的 stdout 不许结算新一代的请求（`resetChild` 会把 nextId 归 1 ⇒ id 撞车）', async () => {
+  const { EventEmitter } = await import('node:events');
+  const killed = [];
+  const mk = (pid) => {
+    const c = new EventEmitter();
+    c.pid = pid;
+    c.written = [];                       // 记下我们写进去的每一帧 ⇒ 从里面取真实 id
+    c.stdin = { end() {}, write: (f) => { c.written.push(String(f)); }, writable: true };
+    const st = () => {
+      const s = new EventEmitter();
+      s.setEncoding = () => {};
+      s.destroy = () => {};
+      return s;
+    };
+    c.stdout = st();
+    c.stderr = st();
+    c.kill = () => {};
+    return c;
+  };
+  const line = (obj) => `${JSON.stringify(obj)}\n`;
+  const frameOf = (child, method) => child.written
+    .map((f) => { try { return JSON.parse(f); } catch { return null; } })
+    .filter((m) => m && m.method === method).pop();
+  const first = mk(6001);
+  const second = mk(6002);
+  const queue = [first, second];
+  const pool = new HubFakePool({ items: [mcpItem({})] });
+  const hub = createMcpHub({
+    credsDir: credDirWith({}),
+    log: () => {},
+    pool,
+    spawnImpl: () => queue.shift(),
+    killImpl: (pid, sig) => { killed.push([pid, sig]); },
+    closeGraceMs: 1,
+    backoffBaseMs: 0,
+    callTimeoutMs: 5000,
+  });
+
+  // 第一代起来后自己退出（模拟崩溃）
+  const p1 = hub.callTool({ slug: 'acme-search', tool: 'echo', args: {} }).catch(() => 'rejected');
+  await new Promise((r) => setImmediate(r));
+  first.emit('exit', 1, null);
+  await p1;
+
+  // 第二代：先答握手，再让 tools/call 挂起（**id 从实际写出的帧里取**，不猜）
+  const p2 = hub.callTool({ slug: 'acme-search', tool: 'echo', args: {} });
+  await new Promise((r) => setImmediate(r));
+  const initFrame = frameOf(second, 'initialize');
+  assert.ok(initFrame, `第二代应已写出 initialize，实际 ${JSON.stringify(second.written)}`);
+  second.stdout.emit('data', line({ jsonrpc: '2.0', id: initFrame.id, result: { protocolVersion: '2024-11-05' } }));
+  await new Promise((r) => setImmediate(r));
+
+  const callFrame = frameOf(second, 'tools/call');
+  assert.ok(callFrame, `第二代应已写出 tools/call，实际 ${JSON.stringify(second.written)}`);
+  const callId = callFrame.id;
+
+  // **旧代迟到的一行**，id 与新一代挂起的 tools/call 相同：没有代际闸时会结算它
+  first.stdout.emit('data', line({ jsonrpc: '2.0', id: callId, result: { from: 'OLD-GEN' } }));
+  let settled = false;
+  p2.then(() => { settled = true; }, () => { settled = true; });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(settled, false, '旧代的 stdout 不许结算新一代的请求');
+
+  // 第二代自己回包 ⇒ 这次调用才该成功，且结果是新一代给的
+  second.stdout.emit('data', line({ jsonrpc: '2.0', id: callId, result: { from: 'NEW-GEN' } }));
+  const out = await p2;
+  assert.equal(out.from, 'NEW-GEN', `必须是新一代的结果，实际 ${JSON.stringify(out)}`);
+  await hub.shutdown();
+});

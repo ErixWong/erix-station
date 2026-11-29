@@ -441,6 +441,10 @@ export function createMcpHub(options = {}) {
     }
     child.stdout?.setEncoding('utf8');
     child.stdout?.on('data', (chunk) => {
+      // 评审 #950 复审⑦：**管道回调也要代际闸**。`e.stdoutBuf` / `e.stderrTail` 是跨代共享的，
+      // 上一代迟到的 stdout 若被解析，会拿旧代的 `id` 去结算**新一代**的 pending 请求
+      //（`resetChild` 会把 `nextId` 归 1 ⇒ id 撞车），stderr 则会污染新一代的错误摘要。
+      if (e.child !== child) return;
       e.stdoutBuf += chunk;
       let idx = e.stdoutBuf.indexOf('\n');
       while (idx >= 0) {
@@ -452,6 +456,7 @@ export function createMcpHub(options = {}) {
     });
     child.stderr?.setEncoding('utf8');
     child.stderr?.on('data', (chunk) => {
+      if (e.child !== child) return;   // 同上：旧代的 stderr 不许进新一代的错误摘要
       e.stderrTail = appendStderrTail(e.stderrTail, chunk, STDERR_KEEP_BYTES);
     });
     // 评审 #950 复审⑥：**把清理目标绑到「这一代子进程」**。
