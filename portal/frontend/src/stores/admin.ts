@@ -182,6 +182,13 @@ export interface AdminUser {
   locale?: string | null;
   role: 'fde' | 'admin';
   fde_name: string | null;
+  /**
+   * issue #648：FDE 名**漂移体检**。后端 `listUsers` 逐表比对「按当前名应得的值」与
+   * 5 张表里嵌着的值；`ok:false` 意味着至少一张表还钉在旧名上（⇒ 界面标红 + `!`）。
+   * **可选 + 可 null**：旧后端没这个键，界面必须按「未知 ⇒ 不标红」处理——只有 `ok === false`
+   * 才标红（`true` / 缺键 / `null` 都不算漂移，反向判据）。
+   */
+  fde_name_drift?: { ok: boolean; reasons: Array<{ table: string; expected: string; actual: string }> } | null;
   status: 'active' | 'disabled' | 'awaiting_credential';
   totp_enabled: boolean;
   last_login_at: string | null;

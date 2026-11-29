@@ -676,3 +676,78 @@ describe('issue #817：工位列四态一行 + 状态形状 + 动作图标 + 版
     expect(ob.find('[data-test="offboarding-status"]').attributes('title')).toBe('Docker unavailable');
   });
 });
+
+// ── issue #648：FDE 名漂移——行上红标 + 登录名旁 `!`，点开列原因（mount + fetch 桩）─────
+describe('AdminUsersView FDE 名漂移（标红 + `!` 展开，#648）', () => {
+  // enableAutoUnmount 已在上面开过（同文件调两次会报错），这里只补自己的副作用。
+  beforeEach(() => { setActivePinia(createPinia()); });
+  afterEach(() => { vi.unstubAllGlobals(); });
+
+  const json = (status: number, body: unknown): Response =>
+    new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
+
+  const mkDriftUser = (login: string, drift: unknown): AdminUser => ({
+    id: `u-${login}`, login, display_name: login, email: null, mail_otp_enabled: false,
+    totp_login_enabled: true, file_upload_enabled: false,
+    role: 'fde', fde_name: `${login}-new`, status: 'active', totp_enabled: false,
+    last_login_at: null, last_activity_at: null, onboarding: null, offboarding: null,
+    fde_name_drift: drift,
+  } as unknown as AdminUser);
+
+  async function mountDrift(users: AdminUser[]) {
+    setLocale('zh-CN');
+    const pinia = createPinia();
+    setActivePinia(pinia);
+    void useAdminStore();
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      if (url === '/api/admin/users') return json(200, { items: users });
+      return json(200, { items: [] });
+    }));
+    const w = mount(AdminUsersView, {
+      global: {
+        plugins: [pinia, i18n],
+        stubs: { RouterLink: { template: '<a><slot /></a>' }, 'router-link': { template: '<a><slot /></a>' } },
+      },
+    });
+    await flushPromises();
+    return w;
+  }
+
+  const DRIFT = {
+    ok: false,
+    reasons: [
+      { table: 'containers', expected: 'fde-alice-new', actual: 'fde-alice' },
+      { table: 'fde_networks', expected: 'fde-alice-new', actual: 'fde-alice' },
+    ],
+  };
+
+  it('① 漂移用户 ⇒ 行上有红标 class、有 fde-drift-toggle；点击后原因里能看到 containers', async () => {
+    const w = await mountDrift([mkDriftUser('alice', DRIFT)]);
+    const row = w.find('[data-test="user-row"]');
+    expect(row.attributes('class'), '漂移行必须有红标（左色条）').toContain('border-l-red-500');
+    const toggle = row.find('[data-test="fde-drift-toggle"]');
+    expect(toggle.exists(), '登录名旁必须有 `!`').toBe(true);
+    // 未点击前不展开原因。
+    expect(w.text(), '未展开时不得把原因印出来').not.toContain('containers');
+    await toggle.trigger('click');
+    await flushPromises();
+    expect(w.text(), '展开后必须能看到 containers 这条原因').toContain('containers');
+    expect(w.text()).toContain('fde-alice'); // actual 值也要可见
+    expect(w.text()).toContain('fde-alice-new'); // expected 值也要可见
+  });
+
+  it('② 正常用户 ⇒ 没有 fde-drift-toggle、没有红标（反向判据：ok:true / 缺键 / null 都不标红）', async () => {
+    const w = await mountDrift([
+      mkDriftUser('ok', { ok: true, reasons: [] }),
+      mkDriftUser('null', null),
+      { ...mkDriftUser('missing', null), fde_name_drift: undefined } as AdminUser,
+    ]);
+    const rows = w.findAll('[data-test="user-row"]');
+    expect(rows).toHaveLength(3);
+    for (const row of rows) {
+      expect(row.find('[data-test="fde-drift-toggle"]').exists(), 'ok/缺键/null 都不渲染 `!`').toBe(false);
+      expect(row.attributes('class') ?? '', 'ok/缺键/null 都不标红').not.toContain('border-l-red-500');
+    }
+  });
+});
