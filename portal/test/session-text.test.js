@@ -126,3 +126,25 @@ test('P3 PR②b B2 前瞻规则：synthetic=true 的注入行必须仍写正文�
   // 注：本用例原本还断言「历史上行也保留合成行正文」（fetchConversationTurns）；
   // 该读取点已随 P3 PR③ 文本注入退役而删除，合成行正文约束由上面的 user 读取点继续钉住。
 });
+
+// ── issue #346（评审 #948 必修①）：**被取消的 user 锚点不许进文本读取面** ──
+// 为什么钉这里：`session-text` 是宏审查（`macro-review` 取「原任务」）与标题生成的取数面。
+// 它们不看 run 上下文，但会把 user 轮次**再交给模型**；漏掉这条过滤，一条「起跑前就被取消」
+// 的输入会作为「用户的原任务」回灌给 reviewer。
+test('#346 session-text：user 锚点查询排除 cancelled_at 非空的行', async () => {
+  const seen = [];
+  const executor = {
+    async query(sql, params) {
+      seen.push({ sql: String(sql), params });
+      return { rows: [] };
+    },
+  };
+  const { loadTextContext } = await import('../src/session-text.js');
+  await loadTextContext(executor, { sessionId: 's1' });
+  const userSql = seen.map((q) => q.sql).find((sql) => /role = 'user'/.test(sql));
+  assert.ok(userSql, '前提：确实有一条 user 锚点查询');
+  assert.match(userSql, /cancelled_at IS NULL/,
+    '被取消的 user 锚点必须被排除（否则会作为「用户的原任务」回灌给 reviewer）');
+  const transcriptSql = seen.map((q) => q.sql).find((sql) => /transcript_rounds/.test(sql));
+  assert.ok(transcriptSql, '前提：账本面也读到了（本格只管锚点面）');
+});

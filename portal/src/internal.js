@@ -22,6 +22,9 @@ import { scheduleAutoTitle } from './session-title.js';
 import { fetchInputTextByMessageId, fetchRunAssistantText } from './session-text.js';
 import { samePayload, dedupConflictDetails, DEDUP_CONFLICT_CODE } from './transcript-payload.js';
 import { MAX_ROUND_BYTES } from './transcript-limits.js'; // issue #261123-20 M1：常量下沉叶子模块（§9.7 算术契约注释就在那边）
+// issue #346：引擎侧隐藏「起跑前就被取消」的用户输入——谓词与 `transcript-store.js#readRoundRows` **共用同一份文本**，
+// 本端点是第二个读面（理由与两面都漏一半的现验后果写在那边的 `CANCELLED_INPUT_ENGINE_EXCLUSION` 注释里）。
+import { CANCELLED_INPUT_ENGINE_EXCLUSION } from './transcript-store.js';
 // issue #500：恢复行三个端点复用 store 层的同一套 SQL + 幂等判据（**不在这里重写一份**）：
 // 写路径 / 读路径 / 清盘各只有一处实现，否则会出现「store 适配器幂等、端点不幂等」这种单侧可观测的行为。
 import { createRecoveryRowStore } from './transcript-store.js';
@@ -1915,8 +1918,12 @@ export async function getSessionTranscript(pool, { container, user, key, claimTo
   // append_seq 是 bigint ⇒ **JS 侧全程字符串**（可能超 Number.MAX_SAFE_INTEGER），只在 SQL 侧 ::bigint。
   const [curRound, curSeq] = cursor == null ? ['-1', '-1'] : String(cursor).split(':');
   const res = await pool.query(
+    // issue #346：引擎 resume 取上文的**真路径**就是本端点（runner 在 FDE 容器里经 `agentd` 打过来，
+    // 不经过站内 store 适配器）⇒ 被取消的那句输入必须在这里就滤掉，否则下一个 run 会把它当待办重做。
+    // 谓词只从 `transcript-store.js` 导入，不在这里重写（两个读面必须同一本账）。
     `SELECT round, record, append_seq FROM transcript_rounds
       WHERE transcript_key = $1 AND (round, append_seq) > ($2::int, $3::bigint)
+        ${CANCELLED_INPUT_ENGINE_EXCLUSION}
       ORDER BY round ASC, append_seq ASC
       LIMIT $4`,
     [key, curRound, curSeq, lim],

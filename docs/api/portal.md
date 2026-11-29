@@ -1386,6 +1386,15 @@ curl -sk --resolve admin.fde.erix.vip:9443:127.0.0.1 -H 'Authorization: Bearer s
 }
 ```
 
+> **`cancelled` 只在被「起跑前取消」时出现**（issue #346）：用户在 run **起跑前**点停止 ⇒ 那句输入已落
+> `messages` + 账本，但 run 从未开始（`termination.detail = cancelled_before_start`）。取消路径给该 run 的
+> user 行打 `messages.cancelled_at`（非空 = 删除标记），对话流 DTO 于是带 `"cancelled": true`。
+> **两面口径故意不同**：引擎侧被滤掉（`transcript-store.js#CANCELLED_INPUT_ENGINE_EXCLUSION`，同时作用于
+> 站内 `load()`/`loadRawRows()` 与内部端点 `getSessionTranscript`）⇒ 下一个 run 不会把它当待办重做；
+> **界面侧不过滤**，正文照旧可见并由前端画删除线 +「已取消（未执行）」（`stream.cancelled.label`）。
+> 未标记的消息**不写这个键**（缺席 ≠ `false`，与 `textualized_tool_call` 同规矩），且只可能出现在
+> `role = "user"` 的行上。
+
 > **`synthetic` 必须参与渲染**（规格 §9.2）：`role` 为 `user` 但 `synthetic: true` 的消息是 judge/wrapup 注入的合成消息，UI 必须显著标记（如「系统注入」徽标），不得渲染成用户自己说的话。
 
 ```json

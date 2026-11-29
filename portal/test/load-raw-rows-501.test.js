@@ -21,13 +21,20 @@ import { fakeTranscriptRounds, sessionTranscriptSeedRow } from './fake-transcrip
 const KEY = 'sess-501';
 const norm = (sql) => String(sql).replace(/\s+/g, ' ').trim();
 // `load()` 与 `loadRawRows()` 共用的那一条 SELECT（`readRoundRows`）规范化后的形状。
+// 形状自 #346 起多了一个 `NOT EXISTS`（引擎侧隐藏「起跑前被取消」的那句输入）。本文件三条判据的
+// **口径一字未动**：各自恰好一条查询 + 两者同一条 SQL + 参数只有 `[KEY]`——恰恰是「只能加在
+// 这个共用入口」这条硬约束的机器证明：若把过滤只加到 `load()` 上，判据②（同一条 SQL）当场红；
+// 若只加到 `loadRawRows()` 上同理；若另开一条 SQL，判据②（恰好一条）当场红。
 const FULL_LOAD_SQL = norm(
-  'SELECT round, dedup_key, record FROM transcript_rounds WHERE transcript_key = $1 ORDER BY round, append_seq',
+  `SELECT round, dedup_key, record FROM transcript_rounds WHERE transcript_key = $1
+     AND NOT EXISTS ( SELECT 1 FROM messages m WHERE m.cancelled_at IS NOT NULL
+       AND m.id::text = split_part(transcript_rounds.dedup_key, ':input:', 2) )
+   ORDER BY round, append_seq`,
 );
 
 /** 包一层 fake-transcript-rounds：记录每条 SQL（sql + params），不认的 SQL 记为 {rows:[]}。 */
-function instrumentedClient(rows) {
-  const t = fakeTranscriptRounds({ rows });
+function instrumentedClient(rows, fakeOpts = {}) {
+  const t = fakeTranscriptRounds({ rows, ...fakeOpts });
   const log = [];
   return {
     log,
@@ -156,4 +163,57 @@ test('#501 判据③（正反对照）：同一份种子摘掉 loadRawRows ⇒ �
   assert.deepEqual(result.unsettledToolUses, {
     status: 'refused', reason: 'ledger_probe_absent', toolUseIds: [],
   }, '无探针时引擎必须报 ledger_probe_absent（与判据③形成对照）');
+});
+
+// ---------- 判据 ④（issue #346）：删除标记的过滤加在**共用入口**，所以两条读路必须同时消失 ----------
+test('#346 判据④：被标记的 :input: 轮 load() 与 loadRawRows() 都看不到，且两者仍逐字同源', async () => {
+  const cancelledDedup = `${KEY}:input:msg-cancelled`;
+  const keepDedup = `${KEY}:input:msg-keep`;
+  const engineDedup = `${KEY}:engine:round:5`;
+  const seedInput = (dedupKey, round, text) => sessionTranscriptSeedRow(KEY, {
+    dedupKey, round, append_seq: round,
+    record: {
+      round, roundKey: `${KEY}:round:${round}`, dedupKey,
+      messages: [{ role: 'user', content: [{ type: 'text', text }] }],
+      ts: '2026-11-01T00:00:00.000Z',
+    },
+  });
+  const client = instrumentedClient([
+    seedInput(cancelledDedup, 1, '请执行 shell 命令：sleep 60'),
+    danglingToolUseSeed({ round: 5 }),          // 引擎消息行：不带 `:input:`，一律不许被滤
+    seedInput(keepDedup, 6, '回 ok 即可'),       // 未标记的输入行：照旧在场
+  ], { cancelledMessageIds: ['msg-cancelled'] });
+  const store = createSessionTranscriptStore(client);
+
+  const raw = await store.loadRawRows(KEY);
+  const loaded = await store.load(KEY);
+  const dks = (arr) => arr.map((r) => r.dedupKey ?? r.dedup_key);
+
+  assert.ok(!dks(raw).includes(cancelledDedup), 'loadRawRows 不得把被取消的那轮交给探针');
+  assert.ok(!dks(loaded).includes(cancelledDedup), 'load 不得把被取消的那轮交给引擎上文');
+  assert.ok(dks(raw).includes(keepDedup) && dks(loaded).includes(keepDedup), '未标记的 :input: 行必须照旧在场');
+  assert.ok(dks(raw).includes(engineDedup), '引擎消息行不得被误滤');
+  // 一致性契约（判据①）必须**继续**成立：这既是 #346「只能加在共用入口」的落点，也是它的副作用检查。
+  assert.deepEqual(foldLedgerRecords(raw), loaded, '过滤落在共用入口 ⇒ 折叠同源契约逐字不变');
+});
+
+test('#346 判据⑤：点查（幂等判据）照旧看得见被标记的那一行，且它那条 SQL 里不许出现过滤', async () => {
+  const cancelledDedup = `${KEY}:input:msg-cancelled`;
+  const record = {
+    round: 1, roundKey: `${KEY}:round:1`, dedupKey: cancelledDedup,
+    messages: [{ role: 'user', content: [{ type: 'text', text: '请执行 shell 命令：sleep 60' }] }],
+    ts: '2026-11-01T00:00:00.000Z',
+  };
+  const client = instrumentedClient(
+    [sessionTranscriptSeedRow(KEY, { dedupKey: cancelledDedup, round: 1, record, append_seq: 1 })],
+    { cancelledMessageIds: ['msg-cancelled'] },
+  );
+  const store = createSessionTranscriptStore(client);
+
+  assert.deepEqual(await store.loadByDedupKey(KEY, cancelledDedup), record,
+    '重发同一 messageId 必须仍判为 HIT（引擎侧看不见 ≠ 账本里没这条）');
+  const point = client.log.find((q) => /dedup_key = \$2/.test(q.sql));
+  assert.ok(point, '点查必须真的发出去了');
+  assert.doesNotMatch(point.sql, /NOT EXISTS|split_part|FROM messages/i,
+    '点查不得跟着过滤：只此一处是工单的硬约束，跟着滤会让重发多插一行');
 });

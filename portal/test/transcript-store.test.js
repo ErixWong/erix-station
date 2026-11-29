@@ -16,18 +16,33 @@ import assert from 'node:assert/strict';
 
 import { createSessionTranscriptStore, appendUserInputTurn } from '../src/transcript-store.js';
 import { transcriptRecordKey, payloadFingerprint } from '../src/transcript-payload.js';
+import { splitPart } from './fake-transcript-rounds.js';
 import { transcriptStoreContract } from 'erix-agent/contract-tests';
 
 /** 记录 SQL 流水的内存 client；transcriptRows 模拟部分唯一索引 (transcript_key, dedup_key)。 */
-function fakeClient(rows = []) {
+function fakeClient(rows = [], { cancelledMessageIds = [] } = {}) {
   const state = { rows, insertAttempts: 0 };
+  const cancelled = new Set(cancelledMessageIds);
   const order = [];
   const client = {
     async query(sql, params = []) {
       order.push({ sql, params });
       const s = sql.replace(/\s+/g, ' ').trim();
       if (s.startsWith('SELECT round, dedup_key, record')) {
-        return { rows: state.rows.filter((r) => r.transcript_key === params[0]) };
+        let rows2 = state.rows.filter((r) => r.transcript_key === params[0]);
+        // issue #346 引擎侧过滤的仿真。**两条谓词都从 SQL 文本里读**（变异支点，与 `StopPool.guardOf` 同口径）：
+        // 产品把 `NOT EXISTS` / `split_part(... ':input:' ...)` 删掉或写错，仿真跟着消失 ⇒ 断言才会红，
+        // 而不是「fake 永远过滤、产品怎么写都绿」那种假绿。
+        const hasNotExists = /NOT EXISTS/i.test(s) && /FROM messages\b/i.test(s);
+        const hasSplit = /split_part/i.test(s) && s.includes("':input:'");
+        if (hasNotExists && hasSplit) {
+          // 只滤「是 `:input:` 轮」且「messageId 在已标记集里」的行（两边都是保守判定）。
+          rows2 = rows2.filter((r) => !(
+            String(r.dedup_key ?? '').includes(':input:')
+            && cancelled.has(splitPart(r.dedup_key, ':input:', 2))
+          ));
+        }
+        return { rows: rows2 };
       }
       // 0.17.0 成对快路径探针①（#193）：按 (transcript_key, dedup_key) 等值点查 record 原样。
       if (s.startsWith('SELECT record FROM transcript_rounds')) {
@@ -430,3 +445,73 @@ function contractShapeFixture() {
 }
 
 transcriptStoreContract('station-portal-adapter', async () => contractShapeFixture());
+
+// ===========================================================================
+// issue #346：引擎侧过滤——「起跑前就被取消」的那句用户输入不得交给下一个 run 的模型。
+// 硬约束（工单原文）：过滤**只能**加在 `readRoundRows()` 这个 `load()`/`loadRawRows()` 的共用入口；
+// `loadByDedupKey()` **故意不过滤**（它是 `appendUserTurn` 的幂等判据，滤了重发同一 messageId 就
+// 会多插一行）。下面三条分别钉：滤对了 / 只这一处 / 幂等面没被顺带打破。
+// ===========================================================================
+
+test('#346 load() 与 loadRawRows() 都不交出被标记的 :input: 轮；其余行一字不动', async () => {
+  const { client } = fakeClient([
+    { transcript_key: KEY, dedup_key: `${KEY}:input:m-cancel`, round: 0, record: { round: 0, roundKey: `${KEY}:input:m-cancel` } },
+    { transcript_key: KEY, dedup_key: `${KEY}:engine:round:1`, round: 1, record: { round: 1 } },
+    { transcript_key: KEY, dedup_key: `${KEY}:input:m-keep`, round: 2, record: { round: 2, roundKey: `${KEY}:input:m-keep` } },
+    // 尾巴带同一个 token、但**不是** `:input:` 行的引擎轮：谓词里 `split_part(..., ':input:', 2)` 那一半
+    // 的支点——若产品把分隔符写错（例如退化成「任何 dedup_key 尾段」），这一行会被误滤。
+    { transcript_key: KEY, dedup_key: `${KEY}:round:m-cancel`, round: 3, record: { round: 3 } },
+  ], { cancelledMessageIds: ['m-cancel'] });
+
+  const store = createSessionTranscriptStore(client);
+  const loaded = await store.load(KEY);
+  const raw = await store.loadRawRows(KEY);
+
+  assert.deepEqual(loaded.map((r) => r.round), [1, 2, 3], '被标记的 :input: 轮（round 0）必须不在引擎上文里');
+  assert.ok(!loaded.some((r) => r.dedupKey === `${KEY}:input:m-cancel`), '按 dedupKey 也查不到那一轮');
+  assert.ok(loaded.some((r) => r.dedupKey === `${KEY}:input:m-keep`), '未标记的 :input: 行必须照旧在场');
+  assert.ok(loaded.some((r) => r.dedupKey === `${KEY}:round:m-cancel`), '非 :input: 行不得被误滤');
+  assert.deepEqual(raw.map((r) => r.round), [1, 2, 3],
+    'loadRawRows 必须与 load 看到同一本账（同一个共用入口，#501 的不变式）');
+});
+
+test('#346 只此一处：全量 SELECT 必须带过滤，点查与 MAX(round) 一律不许带', async () => {
+  const { client, order } = fakeClient([
+    { transcript_key: KEY, dedup_key: `${KEY}:input:m-cancel`, round: 0, record: { round: 0 } },
+  ], { cancelledMessageIds: ['m-cancel'] });
+  const store = createSessionTranscriptStore(client);
+
+  await store.load(KEY);
+  await store.loadByDedupKey(KEY, `${KEY}:input:m-cancel`);
+  await store.loadMaxRound(KEY);
+
+  const full = order.filter((q) => q.sql.replace(/\s+/g, ' ').includes('SELECT round, dedup_key, record'));
+  const point = order.filter((q) => q.sql.replace(/\s+/g, ' ').startsWith('SELECT record FROM transcript_rounds'));
+  const maxR = order.filter((q) => q.sql.replace(/\s+/g, ' ').startsWith('SELECT MAX(round)'));
+  assert.equal(full.length, 1);
+  for (const [name, list] of [['全量 load', full], ['点查 loadByDedupKey', point], ['MAX(round)', maxR]]) {
+    assert.equal(list.length, 1, `${name} 应恰好发一条查询`);
+  }
+  assert.match(full[0].sql, /NOT EXISTS[\s\S]*FROM messages[\s\S]*cancelled_at IS NOT NULL/i,
+    '全量 SELECT 必须带 #346 的删除标记过滤');
+  assert.match(full[0].sql, /split_part\(transcript_rounds\.dedup_key, ':input:', 2\)/,
+    '过滤必须按 `:input:<messageId>` 映射到 messages.id');
+  for (const [name, list] of [['点查', point], ['MAX(round)', maxR]]) {
+    assert.doesNotMatch(list[0].sql, /NOT EXISTS|split_part|FROM messages/i,
+      `${name} 不得带同一过滤：幂等判据/轮号推导必须照旧看见全部行（只此一处是工单的硬约束）`);
+  }
+});
+
+test('#346 幂等面没被顺带打破：重发被取消的同一 messageId ⇒ written=false、零 INSERT', async () => {
+  const stored = { round: 0, roundKey: `${KEY}:input:m-cancel`, messages: [{ role: 'user', content: [{ type: 'text', text: '请执行 shell 命令：sleep 60' }] }] };
+  const { client, state } = fakeClient([
+    { transcript_key: KEY, dedup_key: `${KEY}:input:m-cancel`, round: 0, record: stored },
+  ], { cancelledMessageIds: ['m-cancel'] });
+
+  const again = await appendUserInputTurn(client, { key: KEY, text: '请执行 shell 命令：sleep 60', messageId: 'm-cancel' });
+
+  assert.equal(again.written, false, '点查仍必须命中（引擎侧过滤不许蔓延到幂等判据）');
+  assert.deepEqual(again.record, stored);
+  assert.equal(state.insertAttempts, 0, 'HIT 分支不得再插一行（否则同一句话会有两条账）');
+  assert.equal(state.rows.length, 1);
+});

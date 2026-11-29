@@ -145,6 +145,28 @@ cookie 令牌的**哈希**存储（`token_hash` 唯一），可单条吊销（`r
 > **至今没有任何真机数据证明它成立**。改写入点或改 UI 前别把它当已验证前提：要么补一条
 > 覆盖注入行的用例，要么在真机跑出一条 judge/wrapup 注入行再下结论。
 
+> **`cancelled_at` 列语义（迁移 `0050`，issue #346）——用户消息的「删除标记」**：`timestamptz` **可空**，
+> `NULL` = 正常消息；非空 = 这句输入所属的 run **在起跑前就被停止**（一个字都没执行），值为打标记的时刻。
+>
+> * **为什么是标记而不是删行**：本表行是对话流 DTO 的 user 气泡锚点，而 #502 之后 `content` 恒空
+>   （正文只在 `transcript_rounds` 账本里，见上一段）⇒ 删行 = UI 上那句话凭空消失 = 吃掉用户资产。
+>   缺陷本身：那句输入在 POST 事务内就同时落了 `messages` 与账本（`sessions.js#appendUserInputTurn`，
+>   dedupKey `<sessionId>:input:<messageId>`），run 虽从未开始，下一个 run 组装上文时它照样在场
+>   ⇒ 模型把它当「还没做的待办」重做（真机标本：`sleep 240` 被重跑，白烧一次 run）。
+> * **写入点只有一处**：`sessions.js#stopSession` 第 1 步「`queued` 且租约未被领走 ⇒ 直接 `finished`
+>   （`aborted` + `detail='cancelled_before_start'`）」那条 CAS 的**同一事务**，谓词
+>   `run_id = <该 run> AND role = 'user' AND cancelled_at IS NULL`。`running → cancelling` 那条属 #278，
+>   **不打**（已经执行到一半的输入不是「未执行」）。带 `cancelled_at IS NULL` ⇒ 幂等：重复点停止不会
+>   把时间戳刷成新值。
+> * **两条读路，两种可见性**（本列存在的意义）：引擎侧 `transcript-store.js#readRoundRows` 把被标记的
+>   `:input:` 轮**过滤掉** ⇒ 模型的上文里这次请求从未发生（`load()` 与 `loadRawRows()` 共用这一个入口；
+>   `loadByDedupKey()` **不过滤**，否则重发同一 `messageId` 不再幂等）；界面侧（对话流 DTO）不过滤，
+>   只在 user 消息上带 `cancelled: true` ⇒ 人仍然看得见自己说过什么（前端渲染成删除线 + 「已取消（未执行）」）。
+> * **不回填存量行**（存量一律 `NULL` ⇒ 历史行为逐字不变）、**不写 DB CHECK**（「什么算被取消」是策略，
+>   归那条唯一写入路径；写了 CHECK 真机上就没法造「同一 run 重复停止」的幂等标本，与 0048/0049 同一分层）。
+>   本列**不回写 baseline `schema.sql`**：`migrate.js` 对 baseline 记 sha256，改一个字节 = 现存库全部
+>   `baseline checksum mismatch; refusing to start`。
+
 ### 1.9 `port_allocations` — 端口分配（DB 是真相，规格 §8.1）
 
 | 关键字段 | 语义 |
@@ -1065,7 +1087,7 @@ TOTP 是 opt-in（`users.totp_secret` 为空即跳过第二因素），而现网
 
 | 状态 | 产生方 | 消费方 |
 |---|---|---|
-| `queued` | portal：`POST /api/sessions/:id/messages` 创建 run（portal.md §4.3） | agentd：claim 领取并开始（→ `running`，经 internal API，portal.md §9）；portal：stop 端点（**#277：未开始就被停止 → 直接 `finished`（`aborted` + `detail='cancelled_before_start'`）+ 同事务 `run_queue` 出队，不再进 `cancelling`**，portal.md §4.5）、`runs_one_active_per_session` 约束 |
+| `queued` | portal：`POST /api/sessions/:id/messages` 创建 run（portal.md §4.3） | agentd：claim 领取并开始（→ `running`，经 internal API，portal.md §9）；portal：stop 端点（**#277：未开始就被停止 → 直接 `finished`（`aborted` + `detail='cancelled_before_start'`）+ 同事务 `run_queue` 出队，不再进 `cancelling`，**且同事务给该 run 的 `role='user'` 消息打「删除标记」`messages.cancelled_at`（#346：引擎侧不再把它当待办重做，UI 仍看得见）****，portal.md §4.5）、`runs_one_active_per_session` 约束 |
 | `running` | agentd 上报 `markRunState`（规格 §9.3），**portal 落库**（D1'） | portal：SSE 状态展示、`GET /api/runs/:id`；FDE：stop / 审批操作的前置状态 |
 | `cancelling` | portal：`POST /api/sessions/:id/stop` 写 `cancel_requested_at` + 状态（portal.md §4.5）——**仅从 `running` 进入**（#277 收紧：本态含义是「已执行过、正在等 worker 报终态」，未开始的 run 不走本态） | agentd：SSE `stop_request`（主）/ 心跳 `stop_run_ids`（兜底）收到后 abort worker（runner-integration §4.3/§10）；portal：SSE 展示「停止中」 |
 | `finished`（终态） | worker 跑完上报 → agentd 经 internal API 提交终态载荷（含 `termination` / `usage` 汇总，portal.md §5.3-13 / §9），**portal 收敛落库** | portal：消息落 `messages`、用量记 `usage_ledger`、run 级端口释放（→ `released`）；UI：展示 |

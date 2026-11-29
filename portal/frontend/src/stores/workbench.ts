@@ -202,6 +202,10 @@ export interface ChatMessage {
   role: string;
   content: string;
   synthetic?: boolean;
+  // issue #346：这句用户输入所属的 run 在起跑前就被停止（迁移 0050 `messages.cancelled_at`）。
+  // 后端契约：**只有真被标记才写 `cancelled:true`**（未标记不写键，缺席 ≠ false，同 textualized 规矩）；
+  // **界面侧不过滤**（引擎侧的不可见在 store 里）⇒ 这句照旧上屏，只加删除线 + 一行说明。
+  cancelled?: boolean;
   run_id?: string | null;
   seq?: number; // issue #89：刷新后历史归并回放（与 run_events 共用分配器，按 seq 穿插）
   // issue #188：上游投影字段逐字透传（有则出现、无则不写键）。加载/刷新路径据此重建工具卡片与推理。
@@ -250,7 +254,7 @@ export type FoldedOriginalState =
 /** 消息流渲染单元（旧版 DOM 追加序的数组等价）。 */
 export type StreamEntry =
   // issue #282：`createdAt` = DTO `created_at` 原值（缺失就是 undefined ⇒ 消息行不出时刻）。
-  | { kind: 'msg'; id: string; role: string; synthetic: boolean; text: string; html: string | null; sessionId: string | null; createdAt?: string; textualized?: boolean }
+  | { kind: 'msg'; id: string; role: string; synthetic: boolean; text: string; html: string | null; sessionId: string | null; createdAt?: string; textualized?: boolean; cancelled?: boolean }
   // issue #189：折叠横幅独立 entry（**方案说明**：独立 kind 而非在 msg entry 加 folded 字段——
   // msg 分支渲染 .msg 气泡，加字段会诱导把横幅画进气泡内；独立 kind 天然渲染成独立分隔条
   // （非 .msg 类），并与该助手消息绑定（id=消息 id，排在正文气泡前）。renderedIds 去重、
@@ -921,6 +925,9 @@ export const useWorkbenchStore = defineStore('workbench', () => {
       ...(typeof m.created_at === 'string' && m.created_at !== '' ? { createdAt: m.created_at } : {}),
       // issue #243：终局正文是被文本化的工具调用 ⇒ 该气泡带中性状态标记（只在后端写了 true 时；否则不写键）。
       ...(m.textualized_tool_call === true ? { textualized: true } : {}),
+      // issue #346：这句输入在起跑前就被取消 ⇒ 气泡给正文删除线 + 一行说明（同样只在后端写了 true 时）。
+      // 名字用 DTO 原词 `cancelled`（不在宿主侧改名，免得两边口径漂移）。
+      ...(m.cancelled === true ? { cancelled: true } : {}),
     });
   }
 

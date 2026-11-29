@@ -32,7 +32,10 @@ const RESERVED_MIGRATION_NUMS = new Set([]);
 // 账号级语言偏好，NULL=跟随浏览器；值域交应用侧白名单不写 DB CHECK）⇒ head 47 → 48。
 // 现势（issue #850，2026-11-27）：本单追加 `0049-notifications-title-key.sql`（`notifications.title_key text`
 // + `title_params jsonb`，都可空；`title` 的 NOT NULL 不动 ⇒ 存量行逐字不变）⇒ head 48 → 49。
-const MIGRATION_HEAD = 49;
+// 现势（issue #346，2026-11-29）：本单追加 `0050-messages-cancelled-at.sql`（`messages.cancelled_at timestamptz`
+// 可空；NULL=正常消息，非空=「起跑前被取消」的**删除标记**，只由 stopSession 的 queued 直接终态那条路径写；
+// 不删行、不回填存量 ⇒ 存量行逐字不变）⇒ head 49 → 50。
+const MIGRATION_HEAD = 50;
 const MIGRATION_NUMS = Array.from({ length: MIGRATION_HEAD }, (_, i) => i + 1)
   .filter((n) => !RESERVED_MIGRATION_NUMS.has(n));
 
@@ -1120,7 +1123,7 @@ test('迁移 0033-delta-events-not-persisted：形态 M 是纯清理（零 DDL�
   // 0035（`macro-platform`，issue #524）追加之后本行退一支；0037（`notifications-and-origin`，
   // issue #526）再退一支 —— 口径不变：靠**绝对位置**钉住。
   // 而不是「0033 必须永远排末位」——后者已经被上面那 19 处 head 断言接管（它们现在钉 0037）。
-  assert.equal(files[files.length - 17], file, '0033 是倒数第十三支（0034..0042 + 0043-platform-prompts + 0044-system-metrics / 0045-macro-skipped-reason-review-unavailable 追加在它后面，不许回头插队）');
+  assert.equal(files[files.length - 18], file, '0033 是倒数第十八支（0034..0042 + 0043-platform-prompts + 0044-system-metrics / 0045-macro-skipped-reason-review-unavailable / 0050-messages-cancelled-at 追加在它后面，不许回头插队）');
 
   const sql = fs.readFileSync(path.join(dir, file), 'utf8');
   // 只看**去掉整行注释之后**的语句区（头注释里"索引""VACUUM"这些词都会出现，整文件 indexOf 会假绿）。
@@ -1180,7 +1183,7 @@ test('迁移 0034-prune-stale-run-checkpoints：纯清理（零 DDL）、cutoff 
   const file = '0034-prune-stale-run-checkpoints.sql';
   const files = fs.readdirSync(dir).filter((f) => /^\d{4}-.*\.sql$/.test(f)).sort();
   assert.ok(files.includes(file), '0034 存在');
-  assert.equal(files[files.length - 16], file, '0034 是倒数第十三支（新迁移只能追加，不回改已应用的编号）；0035..0045 之后它不再是末位');
+  assert.equal(files[files.length - 17], file, '0034 是倒数第十七支（新迁移只能追加，不回改已应用的编号）；0035..0045 以及 0050 之后它不再是末位');
 
   const sql = fs.readFileSync(path.join(dir, file), 'utf8');
   // 只看**去掉整行注释之后**的语句区（头注释里 "VACUUM""索引""DELETE" 这些词都会出现，整文件判会假绿/假红）。
@@ -1254,7 +1257,7 @@ test('迁移 0035-macro-platform：三表齐全、两条唯一键在、FK 的 ON
   const file = '0035-macro-platform.sql';
   const files = fs.readdirSync(dir).filter((f) => /^\d{4}-.*\.sql$/.test(f)).sort();
   assert.ok(files.includes(file), '0035 存在');
-  assert.equal(files[files.length - 15], file, '0035 是倒数第十二支（0036..0045 追加在它后面；新迁移只能追加，不回改已应用的编号）');
+  assert.equal(files[files.length - 16], file, '0035 是倒数第十六支（0036..0045 与 0050 追加在它后面；新迁移只能追加，不回改已应用的编号）');
 
   const sql = fs.readFileSync(path.join(dir, file), 'utf8');
   // 去掉**整行注释**（保留 `$$ ... $$` 内部语句），否则「注释里提到 DROP TABLE」会被误判。
@@ -1330,7 +1333,7 @@ test('迁移 0038-transcript-recovery-rows：幂等键/append_seq 排序/只新�
   const file = '0038-transcript-recovery-rows.sql';
   const files = fs.readdirSync(dir).filter((f) => /^\d{4}-.*\.sql$/.test(f)).sort();
   assert.ok(files.includes(file), '0038 存在');
-  assert.equal(files[files.length - 12], file, '0038 是倒数第八支（0039-capability-market / 0040-mcp-channel / 0041 / 0042 / 0043-platform-prompts / 0044-system-metrics / 0045-macro-skipped-reason-review-unavailable 追加在它后面）');
+  assert.equal(files[files.length - 13], file, '0038 是倒数第十三支（0039-capability-market / 0040-mcp-channel / 0041 / 0042 / 0043-platform-prompts / 0044-system-metrics / 0045-macro-skipped-reason-review-unavailable / 0050-messages-cancelled-at 追加在它后面）');
   assert.deepEqual(
     files.map((f) => Number(f.slice(0, 4))),
     MIGRATION_NUMS,
@@ -1411,7 +1414,7 @@ test('迁移 0039-capability-market：三表齐全、包内容按 (item,version)
   const file = '0039-capability-market.sql';
   const files = fs.readdirSync(dir).filter((f) => /^\d{4}-.*\.sql$/.test(f)).sort();
   assert.ok(files.includes(file), '0039 存在');
-  assert.equal(files[files.length - 11], file, '0039 是倒数第七支（0040-mcp-channel / 0041-retire / 0042-mcp-plaintext-values / 0043-platform-prompts / 0044-system-metrics / 0045-macro-skipped-reason-review-unavailable 追加在它后面；新迁移只能追加）');
+  assert.equal(files[files.length - 12], file, '0039 是倒数第十二支（0040-mcp-channel / 0041-retire / 0042-mcp-plaintext-values / 0043-platform-prompts / 0044-system-metrics / 0045-macro-skipped-reason-review-unavailable / 0050-messages-cancelled-at 追加在它后面；新迁移只能追加）');
   assert.deepEqual(
     files.map((f) => Number(f.slice(0, 4))),
     MIGRATION_NUMS,
@@ -1536,7 +1539,7 @@ test('迁移 0041-retire-run-checkpoints：DROP 形状四 constraint（IF EXISTS
   const file = '0041-retire-run-checkpoints.sql';
   const files = fs.readdirSync(dir).filter((f) => /^\d{4}-.*\.sql$/.test(f)).sort();
   assert.ok(files.includes(file), '0041 存在');
-  assert.equal(files[files.length - 9], file, '0041 是倒数第五支（0042-mcp-plaintext-values / 0043-platform-prompts / 0044-system-metrics / 0045-macro-skipped-reason-review-unavailable 追加在它后面）');
+  assert.equal(files[files.length - 10], file, '0041 是倒数第六支（0042-mcp-plaintext-values / 0043-platform-prompts / 0044-system-metrics / 0045-macro-skipped-reason-review-unavailable / 0050-messages-cancelled-at 追加在它后面）');
 
   const sql = fs.readFileSync(path.join(dir, file), 'utf8');
   // 只看**语句区**（整行注释剥掉）：头注释里 DROP / VACUUM / BEGIN / CASCADE 这些词都要出现，
@@ -1630,9 +1633,9 @@ test('迁移 0043-platform-prompts：种首行（让 FOR UPDATE 有行可锁）+
   // 本单让号到 0043 后它就是当前末位（0040→#608 mcp-channel、0041→#640 retire、0042→#670 mcp-plaintext 都排在它之前）。
   // #650 追加 `0044-system-metrics.sql` 之后 0043 不再是末位 ⇒ 判据改成「位置固定 + 只能往后追加」
   // （形状同 0033..0041 那几支的位次断言：钉的是「不许回头插队」，不是「永远是最后一支」）。
-  assert.equal(files[files.length - 7], file,
-    '0043 是倒数第三支（0040-mcp-channel、0041-retire-run-checkpoints、0042-mcp-plaintext-values 在它之前，'
-    + '0044-system-metrics 追加在它之后；新迁移只能追加）');
+  assert.equal(files[files.length - 8], file,
+    '0043 是倒数第四支（0040-mcp-channel、0041-retire-run-checkpoints、0042-mcp-plaintext-values 在它之前，'
+    + '0044-system-metrics 与 0050-messages-cancelled-at 追加在它之后；新迁移只能追加）');
   assert.deepEqual(
     files.map((f) => Number(f.slice(0, 4))),
     MIGRATION_NUMS,
@@ -1920,7 +1923,7 @@ test('迁移 0048-users-locale：users.locale 可空 + 值域不写 DB CHECK + �
   const file = '0048-users-locale.sql';
   assert.ok(files.includes(file), '0048-users-locale 存在');
   // #850 追加 0049 后，0048 不再是末位；这里的语义是「0048 号位没被人插走」。
-  assert.ok(files.indexOf(file) === files.length - 2, '0048 仍是倒数第二支（0049 之后）');
+  assert.ok(files.indexOf(file) === files.length - 3, '0048 仍是倒数第三支（0049 与 0050 之后）');
   assert.equal(Number(files[files.length - 1].slice(0, 4)), MIGRATION_HEAD, 'head=0049（连续无空洞）');
 
   const sql = fs.readFileSync(path.join(dir, file), 'utf8');
@@ -1956,7 +1959,9 @@ test('迁移 0049-notifications-title-key：两列可空 + title NOT NULL 不动
   const files = fs.readdirSync(dir).filter((f) => /^\d{4}-.*\.sql$/.test(f)).sort();
   const file = '0049-notifications-title-key.sql';
   assert.ok(files.includes(file), '0049-notifications-title-key 存在');
-  assert.equal(files[files.length - 1], file, '0049 是当前末位迁移（连续无空洞）');
+  // #346 追加 0050 后，0049 不再是末位；这里的语义是「0049 号位没被人插走，且紧接 0048」。
+  assert.ok(files.indexOf(file) === files.length - 2, '0049 仍是倒数第二支（0050 之后）');
+  assert.equal(files[files.indexOf(file) - 1], '0048-users-locale.sql', '0049 紧接在 0048 之后（连续无空洞）');
   assert.equal(Number(files[files.length - 1].slice(0, 4)), MIGRATION_HEAD, 'head=0049');
 
   const sql = fs.readFileSync(path.join(dir, file), 'utf8');
@@ -1978,4 +1983,50 @@ test('迁移 0049-notifications-title-key：两列可空 + title NOT NULL 不动
   const baseline = fs.readFileSync(path.join(HERE, '../../docs/data/schema.sql'), 'utf8');
   assert.ok(!/title_key/.test(baseline), 'baseline 不得回写 title_key（DDL 只走增量迁移）');
   assert.ok(!/title_params/.test(baseline), 'baseline 不得回写 title_params');
+});
+
+// ---------------------------------------------------------------------------
+// 迁移 0050-messages-cancelled-at（issue #346）：`messages.cancelled_at timestamptz` 可空 —— 用户消息的
+// 「删除标记」。NULL = 正常消息；非空 = 这句输入所属的 run **在起跑前就被停止**（一个字都没执行）。
+// 为什么是标记而不是删行：`messages` 行是对话流 DTO 的 user 气泡锚点（#502 之后 content 多是空锚点行，
+// 正文只在 `transcript_rounds` 账本里），删行 = UI 空白 = 吃掉用户资产。标记让两侧各取所需：
+// 引擎侧（`transcript-store.js#readRoundRows`）过滤掉 ⇒ 模型不再把它当待办重做；界面侧不过滤 ⇒ 人仍看得见。
+// 断言：列可空、幂等（ADD COLUMN IF NOT EXISTS）、不写 DB CHECK（语义归写侧那条唯一路径，与 0048/0049 同一分层）、
+// 不回填存量（存量行逐字不变）、lock_timeout、末尾只读 DO 块、不写 BEGIN/COMMIT；
+// 以及 baseline 冻结：schema.sql **不回写** cancelled_at —— 工单里那句「schema.sql 同步」在本仓库的落点是
+// `docs/data/model.md` 的表语义（现势文档）而不是 baseline 文件本身：`migrate.js` 对 baseline 记 sha256，
+// 改一个字节 = 现存库全部 `baseline checksum mismatch; refusing to start`（该文件第 35 行把这条账写死了）。
+// ---------------------------------------------------------------------------
+test('迁移 0050-messages-cancelled-at：messages.cancelled_at 可空 + 不写 CHECK + 幂等 + baseline 不回写', () => {
+  const dir = path.join(HERE, '../../deploy/migrations');
+  const files = fs.readdirSync(dir).filter((f) => /^\d{4}-.*\.sql$/.test(f)).sort();
+  const file = '0050-messages-cancelled-at.sql';
+  assert.ok(files.includes(file), '0050-messages-cancelled-at 存在');
+  assert.equal(files[files.length - 1], file, '0050 是当前末位迁移（连续无空洞）');
+  assert.equal(Number(files[files.length - 1].slice(0, 4)), MIGRATION_HEAD, 'head=0050');
+  assert.deepEqual(
+    files.map((f) => Number(f.slice(0, 4))),
+    MIGRATION_NUMS,
+    '迁移编号 = 1..50 连续（0050 已由本单填上 ⇒ 严格连续）',
+  );
+
+  const sql = fs.readFileSync(path.join(dir, file), 'utf8');
+  assert.match(sql, /ALTER TABLE messages/i, '改的是 messages 表');
+  assert.match(sql, /ADD COLUMN IF NOT EXISTS cancelled_at timestamptz/i, '幂等 ADD COLUMN，类型 timestamptz');
+  assert.doesNotMatch(sql, /ADD COLUMN[^;\n]*NOT NULL/i, '必须可空（NULL = 正常消息）');
+  // 「什么叫被取消」是**策略**（只有 queued 未领走那条直接终态路径该打），故意不写 DB CHECK：
+  // 写了 CHECK 就没法在真机上造「同一 run 重复停止」的幂等标本，判据只剩单测（与 0048/0049 同一分层）。
+  assert.doesNotMatch(sql, /CHECK\s*\(\s*cancelled_at/i, '不得对 cancelled_at 写 DB CHECK');
+  assert.doesNotMatch(sql, /ALTER TABLE messages[^;]*ALTER COLUMN/i, '存量列一律不动');
+  assert.doesNotMatch(sql, /^\s*UPDATE messages\b/im, '不得回填存量行（NULL = 历史行为逐字不变）');
+  assert.match(sql, /SET lock_timeout/, '照 0016 的 lock_timeout 纪律');
+  assert.doesNotMatch(sql, /^\s*BEGIN\s*;/im, '不写 BEGIN（事务边界归 runner）');
+  assert.doesNotMatch(sql, /^\s*COMMIT\s*;/im, '不写 COMMIT');
+  assert.match(sql, /DO \$do\$/, '末尾只读 DO 块打印重放证据');
+  assert.doesNotMatch(sql, /INSERT INTO|UPDATE messages SET/i, 'DO 块只读，不得写库');
+  assert.match(sql, /#346/, '头注释要引用 issue #346');
+
+  // baseline 冻结：只走增量，不写回 baseline（schema.sql 一字节不改，checksum 不漂 ⇒ 现存库照样起得来）
+  const baseline = fs.readFileSync(path.join(HERE, '../../docs/data/schema.sql'), 'utf8');
+  assert.ok(!/cancelled_at/.test(baseline), 'baseline 不得回写 cancelled_at（DDL 只走增量迁移；改 baseline 字节会让现存库拒启）');
 });

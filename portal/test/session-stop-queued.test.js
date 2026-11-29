@@ -194,7 +194,7 @@ class StopPool {
     }
     if (s.includes('INSERT INTO messages')) {
       const row = { id: `m${this.messages.length + 1}`, session_id: params[0], seq: params[1], role: 'user',
-        content: '', attachments: JSON.parse(params[2] ?? '[]'), run_id: null, created_at: new Date() };
+        content: '', attachments: JSON.parse(params[2] ?? '[]'), run_id: null, cancelled_at: null, created_at: new Date() };
       this.messages.push(row);
       return { rows: [{ ...row }], rowCount: 1 };
     }
@@ -202,6 +202,23 @@ class StopPool {
       const m = this.messages.find((x) => x.id === params[0]);
       if (m) m.run_id = params[1];
       return { rows: [], rowCount: m ? 1 : 0 };
+    }
+    // ---- issue #346：起跑前取消 ⇒ 给该 run 的 user 消息打「删除标记」（迁移 0050）----
+    // 谓词逐项从 SQL 文本里读（变异支点，与上面 `guardOf` 同一口径）：产品把 `role = 'user'` 或
+    // `cancelled_at IS NULL` 删掉，仿真跟着变（assistant 行被误伤 / 重复停止把时间戳刷成新值）
+    // ⇒ 断言才会红，而不是红在「fake 不认这条 SQL」。
+    if (s.includes('UPDATE messages SET cancelled_at')) {
+      const onlyUser = s.includes("role = 'user'");
+      const onceOnly = s.includes('cancelled_at IS NULL');
+      let n = 0;
+      for (const m of this.messages) {
+        if (m.run_id !== params[0]) continue;
+        if (onlyUser && m.role !== 'user') continue;
+        if (onceOnly && m.cancelled_at != null) continue;
+        m.cancelled_at = new Date();
+        n += 1;
+      }
+      return { rows: [], rowCount: n };
     }
     // #333 M2：transcript_rounds 走共用仿真件（真库约束行为；旧写法则 INSERT 一律「出行」、
     // 读回一律空 ⇒ 产品把首次预写读成「插入了但取不到正文」，与真库不一致）。
@@ -585,4 +602,99 @@ test('#277-A U2：表外 from 状态 → 仍 409 invalid_transition（护栏没�
     (e) => e.code === 'invalid_transition' && e.status === 409,
   );
   assert.equal(pool.runs[0].status, 'paused');
+});
+
+// ===========================================================================
+// issue #346：用户在 run **起跑前**停止 ⇒ 那句输入必须打「删除标记」（`messages.cancelled_at`，迁移 0050）。
+// 病（真机标本：`sleep 240` 被重跑，白烧一次 run）：那句用户输入在 POST 事务里就已进 `messages` +
+// 账本，run 虽从未开始，下一个 run 组装上文时它照样在场 ⇒ 模型把它当「还没做的待办」重做。
+// 本文件的判据面只管**写侧**（标记打在唯一的起跑前路径上、且与终态同事务）；
+// 引擎侧的不可见（`transcript-store.js#readRoundRows` 过滤 `:input:` 轮）是里程碑②的判据面。
+// ===========================================================================
+
+/** 取某次调用期间新执行的 SQL 序列（同事务断言用，不受同一 pool 上前一个请求的日志干扰）。 */
+const journalSince = (pool, from) => pool.sqlJournal.slice(from).map((e) => e.sql);
+
+test('#346 起跑前停止 ⇒ 那条 user 消息被删标记，且与 runs 终态同事务（BEGIN…COMMIT 之间）', async () => {
+  const pool = new StopPool();
+  await send(pool, '请执行 shell 命令：sleep 60');
+  assert.equal(pool.messages.length, 1, '前置：发消息应留下一条 user 行');
+  assert.equal(pool.messages[0].cancelled_at, null, '前置：未停止前不得有标记');
+
+  const before = pool.sqlJournal.length;
+  const out = await stop(pool);
+  const j = journalSince(pool, before);
+  const idx = (re) => j.findIndex((s) => re.test(s));
+
+  assert.equal(out.run.status, 'finished', '前置：本用例走的就是「起跑前直接终态」那条路');
+  // ① 行仍在 + 标记非空（**不删行**：行是对话流 DTO 的锚点，删了 UI 就空白）
+  assert.equal(pool.messages.length, 1, '必须原地保留 messages 行（删行 = 吃掉用户资产）');
+  assert.ok(pool.messages[0].cancelled_at instanceof Date, 'user 行必须被打上 cancelled_at');
+  // ② 同事务：不能落在 BEGIN 之前，也不能掉到 COMMIT 之后（终态落库而标记没落 = 病没修好）
+  const iBegin = idx(/^\s*BEGIN\b/i);
+  const iCommit = idx(/^\s*COMMIT\b/i);
+  const iFinish = idx(/SET status = 'finished'/i);
+  const iMark = idx(/UPDATE messages SET cancelled_at/i);
+  assert.ok(iBegin >= 0 && iCommit > iBegin, '前置：这一趟有 BEGIN…COMMIT');
+  assert.ok(iMark > iBegin && iMark < iCommit, '打标记必须落在同一事务内（无事务时在此为 -1 或越界）');
+  assert.ok(iFinish < iMark, '打标记必须在 runs 终态 CAS 之后（同事务内的先后只用于可读性，但不得越过 COMMIT）');
+});
+
+test('#346 幂等：重复停止不刷新时间戳、不再发第二条打标记 SQL', async () => {
+  const pool = new StopPool();
+  await send(pool, '回 ok 即可');
+
+  await stop(pool);
+  const marked = pool.messages[0].cancelled_at;
+  assert.ok(marked instanceof Date, '前置：第一次停止已打标记');
+
+  const before = pool.sqlJournal.length;
+  await stop(pool);
+  const j = journalSince(pool, before);
+
+  assert.equal(pool.messages[0].cancelled_at, marked,
+    '第二次停止不得把 cancelled_at 刷成新值（引用必须同一个：`cancelled_at IS NULL` 幂等守卫的支点）');
+  assert.equal(j.filter((s) => /UPDATE messages SET cancelled_at/i.test(s)).length, 0,
+    '重放路径（killedQueued 已 0 行）不得再打一次标记');
+});
+
+test('#346 running 路径（#278）不得打标记：已执行到一半的输入不是「未执行」', async () => {
+  const pool = new StopPool({ run: { id: 'run-r', status: 'running' } });
+  pool.messages.push({ id: 'm-running', session_id: SID, seq: 5, role: 'user', content: '',
+    attachments: [], run_id: 'run-r', cancelled_at: null, created_at: new Date() });
+
+  const out = await stop(pool);
+
+  assert.equal(out.run.status, 'cancelling', '前置：running 走 cancelling（本单不碰 #278）');
+  assert.equal(pool.messages[0].cancelled_at, null, 'running 被停 ⇒ 输入不许被标成「未执行」');
+});
+
+test('#346 已领走但未写 running（走 cancelling）同样不得打标记', async () => {
+  const pool = new StopPool(claimedButQueued());
+  pool.messages.push({ id: 'm-claimed', session_id: SID, seq: 5, role: 'user', content: '',
+    attachments: [], run_id: 'run-x', cancelled_at: null, created_at: new Date() });
+
+  const out = await stop(pool);
+
+  assert.equal(out.run.status, 'cancelling');
+  assert.equal(pool.messages[0].cancelled_at, null, '已领走的 run 已由 worker 执行，不得打「未执行」标记');
+});
+
+test('#346 只打本 run 的 user 行：同 run 的 assistant 行与别的 run 的消息一律不许碰', async () => {
+  const pool = new StopPool();
+  await send(pool, '请执行 shell 命令：sleep 60');
+  const runId = pool.runRow().id;
+  // 同 run 的 assistant 行（真库里这条路径尚未产生，放进来是为了让 `role = 'user'` 谓词有可红面）
+  pool.messages.push({ id: 'm-assist', session_id: SID, seq: 6, role: 'assistant', content: '',
+    attachments: [], run_id: runId, cancelled_at: null, created_at: new Date() });
+  // 上一轮的消息：属于另一个 run，不得被牵连
+  pool.messages.push({ id: 'm-old', session_id: SID, seq: 1, role: 'user', content: '',
+    attachments: [], run_id: 'run-older', cancelled_at: null, created_at: new Date() });
+
+  await stop(pool);
+
+  const byId = Object.fromEntries(pool.messages.map((m) => [m.id, m]));
+  assert.ok(byId.m1.cancelled_at instanceof Date, '本 run 的 user 行必须被标记');
+  assert.equal(byId['m-assist'].cancelled_at, null, 'role = \'user\' 谓词的支点：assistant 行不得被标记');
+  assert.equal(byId['m-old'].cancelled_at, null, '别的 run 的消息不得被牵连');
 });
