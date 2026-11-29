@@ -53,3 +53,23 @@ test('#960 反向格：`skills` 那条必须**两边都在**（防某一侧被�
     `proxy 侧应有 /run/erix/skills：${JSON.stringify(actual)}`);
   assert.equal(actual['/run/erix/skills'], 'platform/skills');
 });
+
+test('#960 分类约束：`readOnly` 的挂载**必须**都是固定容器目标（否则派生规则会静默漏掉它）', () => {
+  // 评审 `cp-2611300446-wv3bej` 必修：上面那条 `deepEqual` 只比「派生出来的集合」，
+  // 而派生规则是 `readOnly === true && containerFixed`。若将来有人加一条**只读但没有
+  // 固定容器目标**的挂载（例如只读挂在 home 下的某个子目录），它会被这条规则**静默跳过**
+  // ——两边都不出现 ⇒ 集合照样相等 ⇒ 闸看不见。所以这里把分类本身也钉住：
+  //   · 只读 ⇒ 必须是固定容器目标（平台 ro 挂载只有这一种形态）；
+  //   · 固定容器目标 ⇒ 必须只读（平台固定挂载都是只读的，不存在可写的固定目标）。
+  const readOnlyWithoutFixed = JAIL_MOUNTS
+    .filter((m) => m.readOnly === true && typeof m.containerFixed !== 'string')
+    .map((m) => m.key);
+  assert.deepEqual(readOnlyWithoutFixed, [],
+    `只读挂载必须是固定容器目标，否则派生规则会漏掉它：${JSON.stringify(readOnlyWithoutFixed)}`);
+
+  const fixedButWritable = JAIL_MOUNTS
+    .filter((m) => typeof m.containerFixed === 'string' && m.readOnly !== true)
+    .map((m) => m.key);
+  assert.deepEqual(fixedButWritable, [],
+    `固定容器目标的挂载必须只读：${JSON.stringify(fixedButWritable)}`);
+});
