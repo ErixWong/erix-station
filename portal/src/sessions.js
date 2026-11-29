@@ -1214,6 +1214,22 @@ export async function stopSession(pool, { userId, sessionId, notify }) {
     // 本来就是 sessions → runs）。后人照抄小事务 B 反而绕远，且会把「终态 + run_end」拆成两次提交。
     const runEnds = [];
     for (const row of killedQueued.rows) {
+      // issue #346：**同一事务**给这条 run 的用户消息打「删除标记」（迁移 0050）。
+      // 为什么打在这里而不是别处：
+      //   ① 只有这一条路径该打——本分支的 run 从未开始（`status='queued'` 且租约未被人领走），
+      //      那句输入确实「一个字都没被执行」；`running → cancelling` 那条（第 2 步）属 #278，
+      //      它已经执行到一半，把它的输入判成「未执行」是撒谎，故**不在这里**。
+      //   ② 必须与本 CAS 同事务：终态落库而标记没落 ⇒ 下次 run 仍把这句话当待办重做（本单的病）；
+      //      标记落库而终态没落 ⇒ 一句正常话被藏进引擎上文之外。两者只能一起成功或一起回滚。
+      //   ③ 只打标记、**不删行**：`messages` 行是对话流 DTO 的锚点（#502 之后 `content` 多是空锚点行，
+      //      正文只在账本里），删行 = UI 空白 = 吃掉用户资产。引擎侧的不可见由
+      //      `transcript-store.js#readRoundRows` 的过滤负责，界面侧继续看得见（带 `cancelled: true`）。
+      // `cancelled_at IS NULL` ⇒ 幂等：重复点停止（重放走到这里时）不会把时间戳刷成新值。
+      await client.query(
+        `UPDATE messages SET cancelled_at = now()
+          WHERE run_id = $1 AND role = 'user' AND cancelled_at IS NULL`,
+        [row.id],
+      );
       const q = await client.query(
         `UPDATE run_queue
             SET status = 'cancelled', claim_token = NULL, owner_container_id = NULL,
