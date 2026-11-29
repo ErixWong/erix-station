@@ -1046,6 +1046,20 @@ const singleSourceProblems = [];
       singleSourceProblems.push(`${path.relative(path.resolve(HERE, '../..'), file)}:${hit.line} ${hit.fn}() 的命令串含裸换行——经 sg/JSON.stringify 会变成字面 \\n${hit.sql ? '（psql 实收即 syntax error at or near "\\"，工单 F-6；多行 SQL 请改走 psqlStdin/stdin）' : '（命令里任何换行都会原样抵达下游）'}`);
     }
   }
+  // #227.4：五支隔离 e2e 套件的「phase 子测试」结构闸——只判**形状**（数量），不判语义（全局红线）。
+  // 每支必须有 ≥3 个 `t.test('phase: …')` 子测试（红了能定位到阶段，不再永远 # tests 1），且顶层 `test(` 恰为 1
+  //（巨型 test() 没被拆成多支）。口径：粒度是为定位服务的，本闸只数数量；teardown 留外层等语义靠 review + 真跑保证。
+  for (const script of [...ISOLATION_SCRIPTS, 'wp3b-e2e.mjs']) {
+    const lines = fs.readFileSync(path.join(HERE, script), 'utf8').split('\n');
+    const phaseCount = lines.filter((l) => l.includes("t.test('phase:")).length;
+    const topLevelTestCount = lines.filter((l) => l.startsWith('test(')).length;
+    if (phaseCount < 3) {
+      singleSourceProblems.push(`${script}: t.test('phase: 子测试只有 ${phaseCount} 个（<3，#227.4：每支至少 3 个阶段子测试）`);
+    }
+    if (topLevelTestCount !== 1) {
+      singleSourceProblems.push(`${script}: 顶层 test( 计数=${topLevelTestCount}（应为 1，#227.4：粒度用子测试表达，不许拆成多支顶层 test）`);
+    }
+  }
 }
 
 // --- 报告 --------------------------------------------------------------------------------
