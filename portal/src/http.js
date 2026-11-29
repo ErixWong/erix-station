@@ -56,6 +56,7 @@ import * as macroRoutes from './macro-routes.js'; // #526：宏平台 HTTP 业�
 import { MacroError } from './macros.js'; // #526：宏域错误载体（httpStatus 自带在错误上，一处映射）
 import * as market from './market.js'; // #595：能力市场（校验/安装面），本文件只做「匹配+鉴权+转发+审计」
 import * as mcpHubLib from './mcp-hub.js'; // #946 形态③ hub：平台侧 stdio MCP 进程池（本文件只做鉴权+审计+转发）
+import * as mcpCreds from './mcp-credentials.js'; // #946 阶段 3a：平台常驻条目的凭据管理面（只回是否已配、永不回读值）
 import { metricsApiPayload } from './system-metrics.js'; // #650：管理台系统监控（响应本体在那个模块，本文件只做匹配+递旋钮）
 import { resolveRequestLocale } from './locale.js'; // #803 S1：请求语言谈判（错误文案 + 运行时设置 label/hint 共用，纯函数零依赖）
 import { normalizeUserLocale, setUserLocale } from './db.js'; // #828 P1：账号级语言偏好的写侧归一化 + 写库
@@ -1142,6 +1143,12 @@ export function createServer({
       if (err instanceof secrets.SecretError) {
         // #608：槽值面的错误（空串 / 超长 / 未声明）有自己的 code 集合，别混进 validation_failed。
         sendJson(res, err.httpStatus ?? 400, errorBody(err.code, pickMessage(err, locale), false, err.details));
+        return;
+      }
+      if (err instanceof mcpCreds.McpCredentialError) {
+        // #946 阶段 3a：平台凭据管理面的错误（slug/slot 防穿越、value 长度）⇒ httpStatus+code 自带，
+        // 一律映 `validation_failed`（零新错误码，口径同 platform-prompts）；details 只有字段名/长度，**不含值**。
+        sendJson(res, err.httpStatus, errorBody(err.code, pickMessage(err, locale), false, err.details));
         return;
       }
       if (err instanceof market.MarketError) {
@@ -2671,6 +2678,39 @@ async function handleAdminApi(req, res, ctx, url) {
         details: { id: item.id, version: item.version, has_bundle: body?.bundle != null },
       });
       return sendJson(res, 200, { item });
+    }
+    throw new HttpError(405, 'method_not_allowed', 'method not allowed');
+  }
+
+  // ---- #946 阶段 3a：平台常驻 MCP 条目的凭据管理面（**只回是否已配、永不回读值**）。
+  // 鉴权：本层入口已统一过 `requireAdmin`。credsDir：`ctx.config.mcpCredsDir` > `resolveCredsDir`（env/默认）。
+  // 防路径穿越与写盘都在 `mcp-credentials.js`（判据必须与 CLI/脚本同一条路，不能只长在 HTTP 上）。
+  if (pathname === '/api/admin/mcp/credentials' && req.method === 'GET') {
+    return sendJson(res, 200, await mcpCreds.listPlatformCredentials({
+      pool: ctx.pool, credsDir: ctx.config?.mcpCredsDir ?? null,
+    }));
+  }
+  const adminMcpCredMatch = pathname.match(/^\/api\/admin\/mcp\/credentials\/([^/]+)\/([^/]+)$/);
+  if (adminMcpCredMatch) {
+    let slug;
+    let slot;
+    try { slug = decodeURIComponent(adminMcpCredMatch[1]); slot = decodeURIComponent(adminMcpCredMatch[2]); }
+    catch { throw new HttpError(400, 'validation_failed', 'slug/slot 编码非法', { en: 'invalid slug/slot encoding' }); }
+    if (req.method === 'PUT') {
+      requireJson(req);
+      const body = await readJsonBody(req);
+      const out = await mcpCreds.putPlatformCredential({
+        slug, slot, value: body?.value, pool: ctx.pool, actorId: session.user.id,
+        credsDir: ctx.config?.mcpCredsDir ?? null,
+      });
+      return sendJson(res, 200, out);   // {ok:true,set:true}，**不含值**
+    }
+    if (req.method === 'DELETE') {
+      const out = await mcpCreds.deletePlatformCredential({
+        slug, slot, pool: ctx.pool, actorId: session.user.id,
+        credsDir: ctx.config?.mcpCredsDir ?? null,
+      });
+      return sendJson(res, 200, out);   // {ok:true,set:false}
     }
     throw new HttpError(405, 'method_not_allowed', 'method not allowed');
   }
