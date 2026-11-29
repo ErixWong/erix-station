@@ -22,7 +22,7 @@ import test, { afterEach } from 'node:test';
 
 import {
   DENY_REASONS, HUB_ERRORS, HTTP_STATUS_FOR_HUB_ERROR, STDIO_ENV_ALLOWLIST,
-  authorizeMcpCall, boundedAdd, buildStdioEnv, createMcpHub, credFilePath, readSlotCredentials,
+  authorizeMcpCall, buildStdioEnv, createMcpHub, credFilePath, readSlotCredentials,
   redactValues, resolveCredsDir,
 } from '../src/mcp-hub.js';
 
@@ -488,13 +488,59 @@ test('#950③ 组长在 grace 期间退出，仍必须对整组补 SIGKILL（否
     `组长在 grace 中退出后仍要对整组补 SIGKILL，实际 ${JSON.stringify(killed)}`);
 });
 
-test('#950③ groups 兜底集合有界：超过上限 FIFO 淘汰最老的（防累积 + PID 复用误杀）', () => {
-  const set = new Set();
-  boundedAdd(set, 1, 2);
-  boundedAdd(set, 2, 2);
-  boundedAdd(set, 3, 2);
-  assert.deepEqual([...set], [2, 3], `cap=2 时最老的 1 必须被淘汰，实际 ${JSON.stringify([...set])}`);
-  assert.equal(boundedAdd(set, 4, 3).size, 3);
+test('#950⑤ 活组数超过任何上限之后，**最早那一组仍归我们**（所有权不是容量问题）', async () => {
+  // 上一版用「有 512 上限的集合」证明所有权 ⇒ 活组数超上限时最老的组被淘汰，
+  // 还活着的组被当成「不归我们」⇒ 后代没人杀。这一格直接把它钉住：造 600 个
+  // 不同 slug 的活组（远超任何上限），再把**第一组**的组长退出，断言整组 SIGKILL 照发。
+  const { EventEmitter } = await import('node:events');
+  const killed = [];
+  const children = new Map();
+  const fakeChild = (pid) => {
+    const c = new EventEmitter();
+    c.pid = pid;
+    c.stdin = { end() {}, write() {}, writable: true };
+    const st = () => {
+      const s = new EventEmitter();
+      s.setEncoding = () => {};
+      s.destroy = () => {};
+      return s;
+    };
+    c.stdout = st();
+    c.stderr = st();
+    c.kill = () => {};
+    children.set(pid, c);
+    return c;
+  };
+
+  const items = Array.from({ length: 600 }, (_, i) => mcpItem({ slug: `s${String(i)}` }));
+  const pool = new HubFakePool({ items });
+  let nextPid = 9000;
+  const hub = createMcpHub({
+    credsDir: credDirWith({}),
+    log: () => {},
+    pool,
+    spawnImpl: () => fakeChild(nextPid++),
+    killImpl: (pid, sig) => { killed.push([pid, sig]); },
+    closeGraceMs: 1,
+    callTimeoutMs: 60_000,
+  });
+
+  // 逐个 slug 起一次调用（握手永远不回 ⇒ 停在「已 spawn、组归我们」的状态）
+  const pendings = [];
+  for (let i = 0; i < 600; i += 1) {
+    pendings.push(hub.callTool({ slug: `s${String(i)}`, tool: 'echo', args: {} }).catch(() => 'rejected'));
+    await new Promise((r) => setImmediate(r));
+  }
+  assert.equal(children.size, 600, `应起满 600 个组，实际 ${String(children.size)}`);
+
+  // **第一组**（最早、最该被任何 FIFO 上限淘汰的那一个）的组长自己退出
+  children.get(9000).emit('exit', 1, null);
+  await new Promise((r) => setImmediate(r));
+  assert.deepEqual(killed, [[-9000, 'SIGKILL']],
+    `最早那一组仍归我们 ⇒ 退出当场必须补 SIGKILL，实际 ${JSON.stringify(killed)}`);
+
+  await hub.shutdown();
+  await Promise.all(pendings);
 });
 
 test('#950④ 组长自然退出 ⇒ **当场**对整组补 SIGKILL 并摘掉 pgid（不留长命 stale pgid）', async () => {

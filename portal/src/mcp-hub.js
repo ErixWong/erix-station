@@ -104,25 +104,6 @@ export function credFilePath(dir, slug, slot) {
   return path.join(String(dir), `${String(slug)}.${String(slot)}`);
 }
 
-/** `groups` 兜底集合的默认上限（见 `boundedAdd` 的注释）。 */
-export const DEFAULT_GROUPS_CAP = 512;
-
-/**
- * 有界加入：Set 超过 `cap` 时 **FIFO 淘汰最老的**（评审 #950 复审③）。
- *
- * 为什么需要上限：`groups` 只在「组长自然退出、后代可能还活着」的短命窗口里留痕，
- * 常规路径由 `killChild` 摘除；但没有上限时它会**长期累积**，而 pgid 会被系统复用 ⇒
- * 宿主退出时可能对无关进程组发 SIGKILL。这是**兜底保险，不是账本**。
- * 抽成纯函数是为了让「淘汰行为」有可跑判据（`groups` 本身不可从外部观察）。
- */
-export function boundedAdd(set, value, cap) {
-  set.add(value);
-  while (set.size > cap) {
-    const oldest = set.values().next().value;
-    set.delete(oldest);
-  }
-  return set;
-}
 
 /** 日志脱敏兜底（与 runner `redactValues` 同口径）：值 → `***<槽位名>`。 */
 export function redactValues(text, values = {}) {
@@ -280,13 +261,6 @@ export function createMcpHub(options = {}) {
   //（`dead()` 里 `live.delete(pid)`），但同组的后代可能还活着；宿主退出时的兜底必须仍能
   // 按 pgid 打整组，否则就是「组长走了、后代留着」的孤儿（正是 HA-10 那类）。
   // 只在**显式整组回收**（`killChild` 走完 SIGKILL）时从集合里删，自然退出不删。
-  const groups = new Set();      // pgid（= 组长 pid）
-  // 评审 #950 复审②：`groups` 只增不减会有两个风险——**长期运行累积**，以及 PID 被系统
-  // 复用后宿主退出时误杀无关进程组。所以设一个硬上限（FIFO 淘汰最老的）；它是**兜底
-  // 保险**而不是账本：常规路径由 `killChild` 摘除，残留的都是「组长自然退出、后代可能
-  // 还活着」的短命窗口。
-  const GROUPS_CAP = DEFAULT_GROUPS_CAP;
-  const rememberGroup = (pgid) => boundedAdd(groups, pgid, GROUPS_CAP);
   const killAllLive = () => {
     // 先按 `live` 记录的 kill 打（带 name 便于排障），再对**进程组集合**兜一遍：
     // 组长已自然退出的那些 pgid 只能靠这一遍（`live` 里已经没有它们了）。
@@ -295,13 +269,7 @@ export function createMcpHub(options = {}) {
         rec.kill(-pid, 'SIGKILL');   // 打**进程组**（组长 `detached:true`）
       } catch { /* ESRCH：整组已退，正常竞态 */ }
     }
-    for (const pgid of groups) {
-      try {
-        process.kill(-pgid, 'SIGKILL');
-      } catch { /* ESRCH：整组已退，正常竞态 */ }
-    }
     live.clear();
-    groups.clear();
   };
   let exitHookInstalled = false;
   const installExitHook = () => {
@@ -372,6 +340,7 @@ export function createMcpHub(options = {}) {
     e.stderrTail = '';
     e.nextId = 1;
     e.pid = null;
+    e.ownsGroup = false;   // 条目重置 ⇒ 旧 pgid 与我们无关（下一条 spawn 会重新置 true）
     e.state = 'idle';
   }
 
@@ -386,10 +355,14 @@ export function createMcpHub(options = {}) {
       resetChild(e);
       return;
     }
-    // 组长**已经自己退出**、且 `dead()` 当场扫过整组（`groups` 里没有它了）⇒ 这一组我们
-    // 已经不再持有，**一个信号都不许再发**：此时 pgid 可能已被系统复用，任何 `-pgid`
-    // 都可能打到无关进程组上（复审④指出的正是这条）。
-    const ownsGroup = groups.has(pid);
+    // 组长**已经自己退出**、且 `dead()` 当场扫过整组（`e.ownsGroup` 已置 false）⇒ 这一组
+    // 我们不再持有，**一个信号都不许再发**：此时 pgid 可能已被系统复用，任何 `-pgid`
+    // 都可能打到无关进程组上（复审④）。
+    //
+    // 评审 #950 复审⑤：所有权**必须是条目自己的布尔**，不能用任何「可淘汰的集合」证明
+    // ——上一版用 `groups.has(pid)`，而那个集合有 512 上限，活组数超上限时最老的会被
+    // 淘汰，于是**还活着**的组被当成「不归我们」⇒ 后代没人杀。所有权是**事实**，不是容量问题。
+    const ownsGroup = e.ownsGroup === true;
     if (e.gone && !ownsGroup) {
       resetChild(e);
       return;
@@ -400,18 +373,20 @@ export function createMcpHub(options = {}) {
     await delay(closeGraceMs);
     // 评审 #950 复审③：**即使 `e.gone` 也要对整组补一发 SIGKILL**。原先写成
     // `if (!e.gone)`：组长被 SIGTERM 收掉后 `e.gone` 置位 ⇒ 跳过 SIGKILL，而同组
-    // 后代可能还活着，随后又把唯一的兜底线索 `groups.delete(pid)` 删掉 ⇒ 后代彻底
+    // 后代可能还活着，随后又把唯一的兜底线索（组所有权）也清掉 ⇒ 后代彻底没人杀。
     // 没人杀。整组 kill 打在已空的组上只会 ESRCH，代价为零。
     // 整组补 SIGKILL **只发一次**：组长自己退出时 `dead()` 已经当场扫过并把 pgid 摘掉，
-    // 这里看到 `groups` 里没有它 ⇒ 不再重复打（重复打正是 PID 复用误杀的另一个入口）。
-    if (groups.has(pid)) {
+    // 这里看到 `ownsGroup` 已为 false ⇒ 不再重复打（重复打正是 PID 复用误杀的另一个入口）。
+    // 注意：这里要**重新读** `e.ownsGroup`，不能用 grace 之前的快照——组长可能在
+    // grace 期间自己退出，`dead()` 已当场扫过整组并把所有权置 false；再用快照就会
+    // 对同一个 pgid 打第二发（复用误杀的另一个入口）。
+    if (e.ownsGroup === true) {
       try {
         killImpl(-pid, 'SIGKILL');
       } catch { /* ESRCH：整组已退，正常竞态 */ }
     }
     live.delete(pid);
-    // 只有**显式整组回收走完**才从进程组集合里删；自然退出不删（见 `groups` 的注释）。
-    groups.delete(pid);
+    e.ownsGroup = false;   // 整组已扫（或本就不归我们）⇒ 从此不再对这个 pgid 发任何信号
     // 把三个管道销毁：否则杀不干净的子进程会把**继承来的 stdout 写端**握在手里，
     // 而任何一个拿着同一个写端的进程都能让「读端永远不 EOF」。
     for (const s of [e.child?.stdin, e.child?.stdout, e.child?.stderr]) {
@@ -461,7 +436,7 @@ export function createMcpHub(options = {}) {
     e.state = 'starting';
     if (e.pid != null) {
       live.set(e.pid, { kill: killImpl, name: e.slug });
-      rememberGroup(e.pid);   // 进程组兜底集合：自然退出时**不删**（后代可能还活着）
+      e.ownsGroup = true;   // 我们 spawn 的组 ⇒ 归我们；只有「整组扫过」才置 false
       installExitHook();
     }
     child.stdout?.setEncoding('utf8');
@@ -485,12 +460,12 @@ export function createMcpHub(options = {}) {
       // 评审 #950 复审④：**组长退出的这一刻当场扫一遍整组**，而不是把这个 pgid 留到宿主
       // 退出时再扫。留着的代价是「pgid 在等待期间可能被系统复用 ⇒ 宿主退出时那一发 SIGKILL
       // 打到无关进程组上」，而「只会 ESRCH」并没有保证。当场扫的窗口只有一次 reap 那么长，
-      // 扫完立刻摘除 ⇒ 集合里只剩**活着的**组长，`boundedAdd` 的上限也就退化成纯防御。
-      if (e.pid != null && groups.has(e.pid)) {
+      // 扫完立刻置 false ⇒ 这个 pgid 再也不归我们（PID 复用误杀面消失）。
+      if (e.pid != null && e.ownsGroup === true) {
         try {
           killImpl(-e.pid, 'SIGKILL');   // 后代还活着就一起收；整组已空 ⇒ ESRCH
         } catch { /* ESRCH：整组已退，正常竞态 */ }
-        groups.delete(e.pid);
+        e.ownsGroup = false;             // 当场扫完 ⇒ 这个 pgid 再也不归我们（复用面消失）
       }
       const why = hubError(HUB_ERRORS.UNREACHABLE,
         `${prefix}（code=${String(code)} signal=${String(signal)}）stderr_tail=`
