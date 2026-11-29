@@ -481,7 +481,14 @@ export async function ensureFdeNetwork(docker, { name, subnet, gateway, fdeName,
     return { created: false, id: now.data?.Id ?? null };
   }
   if (res.status !== 201 && res.status !== 200) {
-    throw new Error(`create network ${name} failed: HTTP ${res.status} ${JSON.stringify(res.data)}`);
+    // #953 回滚：建网络失败时尝试删除刚建的网络（幂等；removeFdeNetwork 404/204 当成功）
+    await removeFdeNetwork(docker, name, { log }).catch(() => {});
+    const docker_message = (res.data?.message) || JSON.stringify(res.data).slice(0, 500);
+    const err = new Error(`create network ${name} failed: HTTP ${res.status} ${JSON.stringify(res.data)}`);
+    err.code = 'network_create_failed';
+    err.status = res.status;
+    err.docker_message = docker_message;
+    throw err;
   }
   log.log?.(`[provisioner] network created: ${name} (${subnet})`);
   return { created: true, id: res.data?.Id ?? null };
@@ -722,7 +729,19 @@ export async function reconcileOnce(pool, config, { docker, log = console } = {}
           gid: config.fdeGid ?? 1000,
           log,
         });
-        await ensureFdeNetwork(docker, { name: networkName, subnet, gateway, fdeName, stackId, log });
+        // #953 B：建网络失败时写审计并原样重抛
+        try {
+          await ensureFdeNetwork(docker, { name: networkName, subnet, gateway, fdeName, stackId, log });
+        } catch (netErr) {
+          if (netErr.code === 'network_create_failed') {
+            await pool.query(
+              `INSERT INTO audit_log (actor_id, action, target, details)
+               VALUES (NULL, 'fde.network_create_failed', $1, $2)`,
+              [`fde:${fdeName}`, JSON.stringify({ fde: fdeName, network: networkName, subnet, status: netErr.status, docker_message: netErr.docker_message })],
+            ).catch(() => {});
+          }
+          throw netErr;
+        }
 
         const opts = {
           fdeName,
