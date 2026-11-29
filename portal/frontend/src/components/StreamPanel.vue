@@ -45,7 +45,7 @@ import {
   MODEL_VIEW_BOUNDARY_KIND,
   type ModelViewItem,
 } from '../lib/modelView';
-import { foldRange, type FoldEntry } from '../lib/foldIndex';
+import { foldFootprint, foldHeadline, foldRange, type FoldEntry } from '../lib/foldIndex';
 
 const { t } = useI18n();
 const store = useWorkbenchStore();
@@ -474,6 +474,15 @@ function boundaryRangeText(fold: FoldEntry): string {
 }
 
 /**
+ * 边界条目的“讲了什么”那半句：复用 `foldHeadline`（机械折恒返 null ⇒ 不拿模板句充当标题），
+ * 再与范围去重（与 WorkbenchView.headlineText 同一口径）。拿不到 ⇒ null ⇒ 不渲染。
+ */
+function boundaryHeadline(fold: FoldEntry): string | null {
+  const headline = foldHeadline(fold);
+  return headline !== null && headline !== boundaryRangeText(fold) ? headline : null;
+}
+
+/**
  * 折叠轮数：优先 `fold.rounds`（安全正整数），否则用 `to - from + 1`（两端都是安全整数才算）。
  * 两者都拿不到 ⇒ `null` ⇒ 不渲染这一行（**不塑一个 0**）。
  */
@@ -638,10 +647,25 @@ function entryKey(en: ModelViewItem, i: number): string {
         <span class="shrink-0 font-semibold text-black/60">🗜</span>
         <span data-test="mvb-range" class="min-w-0 truncate text-black/60">{{ boundaryRangeText(en.fold) }}</span>
         <span
+          v-if="boundaryHeadline(en.fold)"
+          data-test="mvb-headline"
+          class="min-w-0 truncate"
+        >{{ boundaryHeadline(en.fold) }}</span>
+        <span
+          v-if="foldFootprint(en.fold)"
+          data-test="mvb-footprint"
+          class="min-w-0 truncate text-black/40"
+        >{{ foldFootprint(en.fold) }}</span>
+        <span
           v-if="boundaryRounds(en.fold) !== null"
           data-test="mvb-rounds"
           class="shrink-0 text-black/45"
         >{{ t('workbench.modelView.boundaryRounds', { count: boundaryRounds(en.fold)! }) }}</span>
+        <span
+          v-if="en.fold.truncated === true"
+          data-test="mvb-truncated"
+          class="shrink-0 text-black/40"
+        >{{ t('workbench.foldBar.truncated') }}</span>
       </div>
     </div>
     <!-- roundsep / 系统分隔行（judge 事件以 variant='judge' 走黄色面板样式） -->
