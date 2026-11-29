@@ -28,6 +28,8 @@ import { createServer } from '../src/http.js';
 import { cookieSettings } from '../src/config.js';
 import { hashToken } from '../src/auth.js';
 import { FakePool } from './fake-pool.js';
+// #946 3c：`capabilities` 是钉进本 payload 的 additive 字段，需要它的空形状与复位口。
+import { capabilityMetricsSnapshot, resetCapabilityMetrics } from '../src/capability-metrics.js';
 
 // ── 夹具 ─────────────────────────────────────────────────────────────────────────────────
 // `PROC_STAT` 是真机形状（字段数与顺序照原样，含 guest 两列）；采样器用例另用 `STAT_STEPS`，
@@ -1155,6 +1157,61 @@ test('#650 metricsApiPayload：没有采样器 / 采样器被关 ⇒ enabled:fal
   clearSeriesCache();
 });
 
+// #946 3c：能力调用指标以 **additive 字段** 搭本端点的顺风车（不开新面、不改既有字段）。
+// 为什么不开 `/metrics`：portal 今天没有 Prometheus 面，对外入口只有 ingress 那一条路；为了几个
+// 计数器新开一个公开面 = 多一份鉴权/脱敏/暴露面的账，而本端点已经过了 `requireAdmin`。
+// 本单的安全口是**既有字段一个都不许动**，所以这里断的是**整份 payload**而不是只断新字段：
+// `deepEqual` 能拦住多余/缺失/改了名的键，而 `Object.keys` 那一行钉住「新字段只能追加在末尾」。
+test('#946 3c metricsApiPayload：新增 additive 字段 capabilities，其余字段逐字不变（整份 deepEqual）', async () => {
+  clearSeriesCache();
+  resetCapabilityMetrics();
+  const clock = makeClock();
+  const payload = await metricsApiPayload({
+    pool: new MetricsPool(), sampler: { latest: () => makeSample(), enabled: true },
+    retentionDays: 30, range: '1h', now: clock.now,
+  });
+
+  assert.deepEqual(Object.keys(payload),
+    ['latest', 'series', 'range', 'retentionDays', 'seriesError', 'disksError', 'enabled', 'capabilities'],
+    '新字段只能加在末尾，且旧字段的顺序/名字一个不许变');
+
+  const { capabilities, ...rest } = payload;
+  assert.deepEqual(rest, {
+    latest: toApiLatest(makeSample()),
+    // 下面是 `MetricsPool` 桩数据在 `1h` + 固定时钟下的分桶结果（与 #814 那几格同一供数）：
+    // 故意逐字写出来而不是写空对象——只有完整期望才能拦住「新字段把旧字段顶掉了」。
+    series: {
+      bucketSeconds: 30,
+      points: [{
+        t: '2026-11-17T03:00:00.000Z', cpuAvg: 12.34, cpuMax: 33.33, memUsed: 50671616,
+        memAvailable: 40000000, memCached: 50671616, swapUsed: 0, load1: 1.5,
+        containersRunning: 3, samples: 7,
+      }],
+      disks: [
+        { device: '/dev/nvme0n1p2', path: '/srv/erix', points: [
+          { t: '2026-11-17T03:00:00.000Z', usedBytes: 500000, totalBytes: 1900000000, samples: 6 },
+          { t: '2026-11-17T03:05:00.000Z', usedBytes: 501000, totalBytes: 1900000000, samples: 7 },
+        ] },
+        { device: 'overlay', path: '/var/lib/containerd', points: [
+          { t: '2026-11-17T03:00:00.000Z', usedBytes: 8000, totalBytes: 40000, samples: 6 },
+          { t: '2026-11-17T03:05:00.000Z', usedBytes: 8100, totalBytes: 40000, samples: 7 },
+        ] },
+      ],
+      disksDropped: 1,
+    },
+    range: '1h',
+    retentionDays: 30,
+    seriesError: null,
+    disksError: null,
+    enabled: true,
+  }, '既有七个字段的形状一字未改');
+  assert.deepEqual(capabilities, { hub: { calls: { ok: 0, error: 0 }, byErrorClass: {}, denied: {} } },
+    '本文件里没人调 hub ⇒ 计数是全 0 的确实形状（不是 undefined、不是缺键）');
+  // 新字段是**同一份快照**而不是这里另拼一套（否则就是第二份真相）。
+  assert.deepEqual(payload.capabilities, capabilityMetricsSnapshot());
+  clearSeriesCache();
+});
+
 // ─────────────────────────────────────────────────────────────────────────────────────────
 // 9) 读面（HTTP 层）：admin 200 / 非 admin 403 / 降级不报错
 // ─────────────────────────────────────────────────────────────────────────────────────────
@@ -1356,4 +1413,35 @@ test('#650 端点只读：非 GET 不许命中它；baseline schema.sql 没被�
   }
   const schema = fs.readFileSync(new URL('../../docs/data/schema.sql', import.meta.url), 'utf8');
   assert.ok(!/system_metrics/.test(schema), 'baseline schema.sql 冻结：0044 的东西不许回写进 baseline');
+});
+
+// #946 3c：新字段要真的能从 HTTP 上读到（只测 `metricsApiPayload` 只证了一半——`http.js` 那一支
+// 是转发，转发漏一个字段编译器不会报错）。同时钉住它是**零鉴权改动**：非 admin 仍旧 403。
+test('#946 3c GET /api/admin/system/metrics：响应里带 capabilities（additive），旧字段照旧', async () => {
+  clearSeriesCache();
+  resetCapabilityMetrics();
+  const pool = new MetricsHttpPool();
+  const srv = await startServer({ pool, sampler: { latest: () => makeSample() }, retentionDays: 30 });
+  try {
+    const { status, body } = await getMetrics(srv, { cookie: srv.adminCookie });
+    assert.equal(status, 200);
+    assert.deepEqual(body.capabilities, { hub: { calls: { ok: 0, error: 0 }, byErrorClass: {}, denied: {} } });
+    assert.deepEqual(Object.keys(body),
+      ['latest', 'series', 'range', 'retentionDays', 'seriesError', 'disksError', 'enabled', 'capabilities']);
+    assert.equal(body.range, '1h');
+    assert.equal(body.retentionDays, 30);
+    assert.equal(body.latest.cpu.usagePct, 14.6, '旧字段一例没少（新字段不是拿旧字段换的）');
+    assert.equal(pool.seriesQueries.length, 1, 'capabilities 是内存读数：不多打一条 SQL');
+    // 计数真的能流到响应里（而不是永远报空形状）：摸一下计数器再读一次。
+    const { incCapabilityCall } = await import('../src/capability-metrics.js');
+    incCapabilityCall({ surface: 'hub', kind: 'mcp', outcome: 'ok' });
+    const again = await getMetrics(srv, { cookie: srv.adminCookie });
+    assert.equal(again.body.capabilities.hub.calls.ok, 1);
+    // 零鉴权改动：非 admin 仍旧 403，拿不到这个字段。
+    assert.equal((await getMetrics(srv, { cookie: srv.fdeCookie })).status, 403);
+  } finally {
+    await srv.close();
+    resetCapabilityMetrics();
+    clearSeriesCache();
+  }
 });

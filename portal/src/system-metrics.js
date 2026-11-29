@@ -21,6 +21,10 @@
 import fs from 'node:fs';
 
 import { createDockerClient } from './provisioner.js';
+// #946 3c：能力调用指标搭本模块的顺风车（portal **没有** `/metrics` 面，也不为此新开一个公开面：
+// 对外入口只有 ingress 那一条路）。计数本体在 `capability-metrics.js`，这里只是把它的快照以
+// **additive 字段 `capabilities`** 放进 `metricsApiPayload`（既有的 `latest`/`series`/… 一字不改）。
+import { capabilityMetricsSnapshot } from './capability-metrics.js';
 
 // ── 写死的常量（issue #650「刻意不设 env」那一节）─────────────────────────────────────────
 /** 分桶目标点数上限：超过它就把桶宽升到下一档。 */
@@ -628,9 +632,13 @@ export async function metricsApiPayload({
   // 采样器到底开没开（issue #650 前端「采样已关闭」文案的唯一依据）。
   // `sampler` 为 `null`（`ENABLED=0` 时 `cli.js serve` 根本不建它）⇒ `false`；
   // 这一格与 `latest: null` 是**两件事**：前者说「没人采」，后者只说「还没采到」。
+  // `capabilities`（#946 3c，**additive**）：能力调用（hub 代打）的进程内计数快照。放在最后、
+  // 只加键不改已有键的**顺序/名字/类型**；它是纯内存读数（零查询、零降级分支），所以不需要
+  // 自己的 `*Error`：读不到只会是全 0 的形状。形状由 `capabilityMetricsSnapshot()` 钉定。
   return {
     latest, series, range: key, retentionDays: retentionDays ?? null, seriesError, disksError,
     enabled: sampler?.enabled === true,
+    capabilities: capabilityMetricsSnapshot(),
   };
 }
 
