@@ -1024,16 +1024,27 @@ export async function updateItem({ pool, actorId = null, itemId, fields = {} }) 
       throw bad('改 transport 必须同时 bump version', { field: 'version', current: cur.version }, 'changing the transport must bump the version as well');
     }
     return withTransaction(pool, async (client) => {
-      // #946 2b 必修③：切到（或保持）平台常驻时，**同一事务内**查库里已有的槽位声明。
-      // 有行 ⇒ 400：否则旧槽位会经 `resolveMcpServersForFde` 把平台凭据下发到 FDE（越权面）。
+      // #946 2b 必修③（复审第 3 条补强）：切到（或保持）平台常驻时不许有槽位，**两边都要看**：
+      // ① 库里已有的 `capability_params` 行（旧槽位会经 `resolveMcpServersForFde` 把平台凭据下发到
+      //    FDE 容器 ⇒ 越权面）；② 本次请求提交的 `slots`（防回潮把 merged.resident 保持成 'platform'
+      //    时，DB 可能是空的，一次「省略 resident + 带上非空 slots」的 PUT 就会把**新**槽位写进去）。
       if (merged.resident === 'platform') {
         const hasSlots = await client.query(
           `SELECT 1 AS one FROM capability_params WHERE item_id = $1 LIMIT 1`, [itemId]);
-        if (hasSlots.rows?.length > 0) {
-          throw new MarketError('先把槽位删干净再切平台常驻（resident=platform 的条目不得有任何槽位）', {
+        const inDb = hasSlots.rows?.length > 0;
+        const inRequest = Array.isArray(slots) && slots.length > 0;
+        if (inDb || inRequest) {
+          throw new MarketError(
+            inRequest
+              ? '平台常驻条目不得声明槽位（resident=platform 时本次请求的 slots 必须为空，请删掉 slots）'
+              : '先把槽位删干净再切平台常驻（resident=platform 的条目不得有任何槽位）', {
             code: 'capability_resident_conflict', httpStatus: 400,
-            details: { field: 'resident', resident: 'platform', item: itemId },
-            en: 'remove all slots before switching to platform residency (a resident=platform entry must not carry any slot)',
+            details: {
+              field: 'slots', resident: 'platform', item: itemId,
+              source: inRequest ? 'request' : 'database',
+              declaredSlots: Array.isArray(slots) ? slots.length : 0, hadSlotsInDb: inDb,
+            },
+            en: 'a platform-resident entry must not declare slots: remove all existing slots before switching to resident=platform, and do not submit a non-empty slots array',
           });
         }
       }

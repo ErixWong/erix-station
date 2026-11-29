@@ -624,3 +624,22 @@ test('#946③ 格c 已是 platform，只改 summary（不给 resident）⇒ mani
   assert.equal(pool.items.find((x) => x.id === it.id).manifest.resident, 'platform',
     '一次只改描述的编辑不得把 platform 默默盖回 false');
 });
+
+// 复审第 3 条（格d）：防回潮把 merged.resident 保持成 'platform'，但 DB 可能是空的 ⇒
+// 只看库内行会漏接「一次省略 resident + 提交非空 slots」的 PUT，新槽位会被写给 FDE。
+test('#946③ 格d 已是 platform、DB 无槽位，PUT 不给 resident 但带非空 slots ⇒ 400 capability_resident_conflict', async () => {
+  const pool = new McpFake();
+  const it = await publishItem({ pool, fields: MCP_FIELDS('gd', { slots: [] }) });
+  await updateItem({ pool, itemId: it.id, fields: { resident: 'platform' } });
+  assert.equal(pool.items.find((x) => x.id === it.id).manifest.resident, 'platform', '前置：已切 platform');
+  assert.equal(pool.paramsOf(it.id).length, 0, '前置：DB 里确实没有槽位行');
+
+  const err = await expectErr(updateItem({ pool, itemId: it.id, fields: {
+    transport: 'stdio', slots: [{ name: 'X', kind: 'secret', inject: 'env', description: '新槽位' }],   // 不给 resident
+  } }));
+  assert.equal(err.code, 'capability_resident_conflict', `应报 capability_resident_conflict，实际 ${err.code} / ${err.message}`);
+  assert.equal(err.httpStatus, 400);
+  assert.match(err.message, /平台常驻条目不得声明槽位/, `message 要说明冲突：${err.message}`);
+  assert.equal(err.details.source, 'request');
+  assert.equal(pool.paramsOf(it.id).length, 0, '被拒 ⇒ 新槽位不得写库');
+});
