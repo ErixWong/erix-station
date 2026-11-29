@@ -427,7 +427,7 @@ describe('AdminLayout 顶栏语言切换（#804：管理台必须能就地切语
 const ALL_TAB_PATHS = [
   '/admin-users', '/admin-seat-content', '/admin-llm', '/admin-market', '/admin-repos',
   '/admin-mail', '/admin-tls', '/admin-upload', '/admin-prompts', '/admin-runtime',
-  '/admin-system', '/admin-preview-pool', '/admin-macros', '/admin-macro-runs', '/admin-about',
+  '/admin-system', '/admin-preview-pool', '/admin-audit', '/admin-macros', '/admin-macro-runs', '/admin-about',
 ];
 const GROUP_IDS = ['usersSeats', 'models', 'platformAccess', 'platformConfig', 'observe', 'macros'];
 const GROUP_TITLES = ['用户与工位', '模型与能力', '平台接入', '平台配置', '运行观察', '宏'];
@@ -449,13 +449,13 @@ const groupButton = (wrapper: MountedLayout['wrapper'], id: string) =>
   wrapper.get(`[data-test="nav-group-${id}"]`);
 
 describe('AdminLayout 左侧分组侧栏（#818）', () => {
-  it('① 渲染 6 个组标题 + 底部「关于」，且 15 个链接不多不少', async () => {
+  it('① 渲染 6 个组标题 + 底部「关于」，且 16 个链接不多不少', async () => {
     const { wrapper } = await mountAt('/');
     expect(wrapper.findAll('[data-test^="nav-group-"]')).toHaveLength(6);
     expect(wrapper.findAll('[data-test^="nav-group-"]').map((b) => b.text()).map((t) => t.replace(/[▸▾]/, '').trim()))
       .toEqual(GROUP_TITLES);
-    // 15 项不多不少（`nav a` 里只有导航链接：skip 链接在 nav 外，过滤框是 input，折叠键是 button）
-    expect(navLinks(wrapper)).toHaveLength(15);
+    // 16 项不多不少（`nav a` 里只有导航链接：skip 链接在 nav 外，过滤框是 input，折叠键是 button）
+    expect(navLinks(wrapper)).toHaveLength(16);
     expect(navLinks(wrapper).map((l) => l.attributes('href'))).toEqual(ALL_TAB_PATHS);
     // 「关于」是底部固定项：不并进任何组，但仍在同一个 <nav> 里（它属于那 15 项）
     expect(wrapper.find('[data-test="nav-footer"] [data-test="nav-link-admin-about"]').exists()).toBe(true);
@@ -469,7 +469,7 @@ describe('AdminLayout 左侧分组侧栏（#818）', () => {
     // CSS 隐藏/浮层行为归集成腿（admin-nav-cols-e2e 的 S1/S2/S3）。
     const { wrapper } = await mountAt('/');
     const subItems = wrapper.findAll('nav ul li a.nav-item');
-    expect(subItems, '6 个组共 14 个组内子项（底部「关于」不在 ul li 里）').toHaveLength(14);
+    expect(subItems, '6 个组共 15 个组内子项（底部「关于」不在 ul li 里）').toHaveLength(15);
     for (const a of subItems) {
       const label = a.find('span.nav-label');
       expect(label.exists(), `子项 ${a.attributes('data-test')} 必须有 span.nav-label`).toBe(true);
@@ -489,10 +489,10 @@ describe('AdminLayout 左侧分组侧栏（#818）', () => {
     expect(wrapper.get('[data-test="nav-link-admin-macros"]').attributes('aria-current')).toBe('page');
   });
 
-  it('② 没有当前组（落在 /）⇒ 一律收起，但 15 项链接仍在 DOM', async () => {
+  it('② 没有当前组（落在 /）⇒ 一律收起，但 16 项链接仍在 DOM', async () => {
     const { wrapper } = await mountAt('/');
     for (const id of GROUP_IDS) expect(groupButton(wrapper, id).attributes('aria-expanded'), id).toBe('false');
-    expect(navLinks(wrapper)).toHaveLength(15);
+    expect(navLinks(wrapper)).toHaveLength(16);
   });
 
   it('③ 手动收起「宏」后再导航到宏流水：目标组被强制展开', async () => {
@@ -506,7 +506,7 @@ describe('AdminLayout 左侧分组侧栏（#818）', () => {
     expect(wrapper.get('[data-test="nav-link-admin-macro-runs"]').isVisible()).toBe(true);
   });
 
-  it('④「跳到…」：输入即过滤（中英任一命中）、清空恢复 15 项、无匹配给一行提示', async () => {
+  it('④「跳到…」：输入即过滤（中英任一命中）、清空恢复 16 项、无匹配给一行提示', async () => {
     const { wrapper } = await mountAt('/');
     const filter = wrapper.get('[data-test="nav-filter"]');
 
@@ -522,7 +522,7 @@ describe('AdminLayout 左侧分组侧栏（#818）', () => {
     expect(navLinks(wrapper).every((l) => l.isVisible())).toBe(true);
 
     await filter.setValue('');
-    expect(navLinks(wrapper)).toHaveLength(15);
+    expect(navLinks(wrapper)).toHaveLength(16);
     expect(wrapper.find('[data-test="nav-no-match"]').exists()).toBe(false);
 
     await filter.setValue('qqqzzz');

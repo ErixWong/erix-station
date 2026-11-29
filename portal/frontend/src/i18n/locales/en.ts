@@ -956,6 +956,9 @@ export const en = {
       // issue #650: "System" (host CPU / memory / disk / container counts, read-only); views/AdminSystemView.vue.
       // After the capability market and before the pool usage view: both are read-only host snapshots (issue §tab order).
       system: 'System',
+      // issue #964: "Audit log" read-only paginated view of `audit_log`; views/AdminAuditView.vue.
+      // Same read-only observability family as System / Pool; lives in the "Observability" sidebar group.
+      audit: 'Audit',
       // issue #528 (event platform W5): admin tabs for macro templates / macro runs (`07` §21.1 key table).
       macros: 'Macro templates',
       macroRuns: 'Macro runs',
@@ -963,6 +966,20 @@ export const en = {
     // issue #818: the six **group** names of the new left sidebar (the item labels above are untouched,
     // not one character). Order = sidebar render order; group names are new semantics and deliberately
     // do **not** reuse any item label (work-order red line).
+    // issue #964: audit log read-only paginated view (views/AdminAuditView.vue, backend GET /api/admin/audit).
+    // The error prefix reuses `admin.errorPrefix` (no second copy).
+    audit: {
+      title: 'Audit log',
+      colTime: 'Time',
+      colAction: 'Action',
+      colTarget: 'Target',
+      colActor: 'Actor',
+      filterPlaceholder: 'Filter by action prefix',
+      empty: 'No entries',
+      loadMore: 'Load more',
+      loading: 'Loading…',
+      detailsLabel: 'Details',
+    },
     navGroup: {
       usersSeats: 'Users & seats',
       models: 'Models & capability',
