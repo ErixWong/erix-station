@@ -1188,6 +1188,8 @@ export async function onboardFde(pool, config, {
     // 进程内黑名单、换一块段再来一次；**只重试一次**，第二次还失败照旧抛出（不无限重试：那只会
     // 把 daemon 按在同一个坑里反复撞，还会把真故障掩盖成超时）。两种失败码都落审计——运维要能
     // 在库里看到撞的是哪一段。
+    // #958 B / 评审必修：换过段 ⇒ 旧容器不许复用（见下面 `subnetChanged` 的用法）
+    let subnetChanged = false;
     for (let attempt = 0; ; attempt++) {
       try {
         await ensureFdeNetwork(docker, {
@@ -1203,6 +1205,11 @@ export async function onboardFde(pool, config, {
         }
         if (netErr?.code !== 'ipam_subnet_overlap' || attempt >= MAX_NETWORK_OVERLAP_RETRY) throw netErr;
         noteSubnetOverlap(net.subnet);
+        // 评审 `cp-2611300413-cmr95t` 必修：**换段之后旧容器必须重建**。
+        // 理由：复用条件是「DB 行 + 容器 env token 一致」，它**不校验容器的网络配置**；
+        // 而这次重试会把 `fde_networks` 那一行改写成新 subnet ⇒ 若沿用旧容器，就会出现
+        // 「新网段建好了、容器还在旧网段（或挂在已消失的网络上），却报告复用成功」。
+        subnetChanged = true;
         log.warn?.(`[provisioner] ${fdeName}: docker 说 ${net.subnet} 与宿主上别的网络重叠 ⇒ 拉黑该段，换段重试一次`);
         net = await allocateFdeNetwork(true);
       }
@@ -1210,7 +1217,9 @@ export async function onboardFde(pool, config, {
     const subnet = net.subnet;
     const gateway = net.gateway;
     const ip = fdeContainerIp(subnet);
-    if (needRecreate) {
+    if (needRecreate || subnetChanged) {
+      // `subnetChanged`：见上面那条评审必修——换段后旧容器的网络配置与 DB 不再一致，
+      // 必须重建，否则「新网段 + 旧容器」会静默地跑在错的地方。
       await removeFdeContainer(docker, containerName, { log }); // 删除失配旧容器（若有）
     }
     const res = await ensureFdeContainer(

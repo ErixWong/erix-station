@@ -52,8 +52,10 @@ function dockerNet(name, ...subnets) {
 // 假 pool：够跑通 onboardFde 全链（withFdeLock → users → IPAM → containers →
 // 预览域名 → 审计），fde_networks 是**内存表**，分配结果可查（判据都看它）
 // ---------------------------------------------------------------------------
-function makeFakePool({ dbNetworks = [] } = {}) {
+function makeFakePool({ dbNetworks = [], dbContainers = [] } = {}) {
   const fdeNetworks = dbNetworks.map((r) => ({ ...r }));
+  // 既有容器行（评审必修的格G 要「旧容器在、token 一致」这个现场）
+  const containers = dbContainers.map((r) => ({ ...r }));
   const auditEntries = [];
   let portSeq = 0;
 
@@ -104,7 +106,8 @@ function makeFakePool({ dbNetworks = [] } = {}) {
       return { rows: [{ ...r }] };
     }
     // --- containers：没有既有行 ⇒ 走重建路径 ---
-    if (s.includes('FROM containers WHERE user_id')) return { rows: [] };
+    if (s.includes('FROM containers WHERE user_id')) return { rows: containers.map((c) => ({ ...c })) };
+    if (s.includes('UPDATE containers SET')) return { rows: [] };
     if (s.startsWith('INSERT INTO containers')) return { rows: [{ id: 'c-alice' }] };
     // --- route / materialize outbox（bumpRouteRevision 与 bumpMaterializeRevision 都要拿回 revision）---
     if (s.startsWith('INSERT INTO route_revisions')) return { rows: [{ revision: 1 }] };
@@ -118,6 +121,7 @@ function makeFakePool({ dbNetworks = [] } = {}) {
   const client = { query, release() {} };
   return {
     fdeNetworks,
+    containers,
     auditEntries,
     pool: { query, connect: async () => client, end: async () => {} },
   };
@@ -369,4 +373,56 @@ test('#958-G: overlap 黑名单容量上限 64，超限挤掉最早进来的（�
 
   resetSubnetOverlapBlacklist();
   assert.deepEqual(listSubnetOverlapBlacklist(), []);
+});
+
+// ---------------------------------------------------------------------------
+// 格G（评审 `cp-2611300413-cmr95t` 必修）：**换段之后旧容器必须重建**
+// 复用条件是「DB 行 + 容器 env token 一致」，它不校验容器的网络配置；换段会把
+// `fde_networks` 那行改成新 subnet ⇒ 若沿用旧容器，就是「新网段 + 旧容器」还报成功。
+// ---------------------------------------------------------------------------
+test('#958-G: 旧容器在、token 一致、但换段重试成功 ⇒ 旧容器必须被删除重建', async () => {
+  const TOKEN = 'tok-reuse-958g';
+  const { hashToken } = await import('../src/auth.js');
+  // 造「已开户」的现场：DB 行 + 容器 env 里同一个 token（复用路径的必要条件）
+  const f = makeFakePool({
+    dbContainers: [{
+      id: 'ctr-old', user_id: 'u-alice', fde_name: 'alice', container_name: 'fde-alice',
+      runner_token_hash: hashToken(TOKEN), token_generation: 1, status: 'running', revoked_at: null,
+    }],
+    dbNetworks: [{
+      fde_id: 'u-alice', network_name: 'fde-alice', subnet: POOL_FIRST, prefix_len: 29,
+      gateway: '10.200.0.1', pool: 'default', state: 'allocated', revision: 1,
+    }],
+  });
+
+  const removed = [];
+  const docker = makeFakeDocker({
+    networks: [],
+    createNetworkResponses: [OVERLAP_403, CREATED_201],
+  });
+  // 旧容器存在 + env token 一致 ⇒ 旧代码会 `needRecreate=false` 直接复用
+  // 假 docker 必须**自洽**：容器被删掉之后 `inspectContainer` 就该回 404，
+  // 否则 `ensureFdeContainer` 会以为容器还在、直接复用（那样这一格测的就不是重建）。
+  let containerExists = true;
+  docker.inspectContainer = async () => (containerExists
+    ? {
+      status: 200,
+      data: {
+        Id: 'ctr-old',
+        Config: { Env: [`ERIX_STATION_TOKEN=${TOKEN}`, 'ERIX_FDE_NAME=alice'] },
+        NetworkSettings: { Networks: { 'fde-alice': {} } },
+      },
+    }
+    : { status: 404, data: null });
+  docker.removeContainer = async (name) => {
+    removed.push(name);
+    containerExists = false;
+    return { status: 204 };
+  };
+
+  const out = await onboardFde(f.pool, CONFIG, { fdeName: 'alice', docker, log: makeLog() });
+
+  assert.equal(out.subnet, POOL_SECOND, '换段后 DB 记的必须是新段');
+  assert.deepEqual(removed, ['fde-alice'], `换段后旧容器必须被删掉重建，实际删除 ${JSON.stringify(removed)}`);
+  assert.ok(docker.calls.createContainer >= 1, '重建必须真的建了新容器');
 });
