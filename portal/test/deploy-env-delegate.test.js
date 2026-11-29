@@ -4785,3 +4785,28 @@ test('#579-依赖：ERIX_HEARTBEAT_MS 是 HB_INIT 缺省推导的基数 ⇒ 两�
     assert.deepEqual(missingLegsOf(key, LEGS), [], `${key} 三腿不齐 ⇒ 依赖族不许拆着接`);
   }
 });
+
+test('#579-全量闸：11 键全接齐且例外表恰好剩约定 16 条（A 族回潮、B/C/LLM/build-info 被顺手删，都要在这里红）', () => {
+  // 工单 #579 列的 11 个读取点 = PASSTHROUGH_579 全集；将来再加键必须同批接满三腿并同步这张账。
+  const WO = ['ERIX_SHELL_LIVENESS_MS', 'ERIX_AGENTD_WATCHDOG_MS', 'ERIX_HEARTBEAT_MS', 'ERIX_AGENTD_HB_INIT_MAX_WAIT_MS',
+    'ERIX_BATCH_WINDOW_MS', 'ERIX_BATCH_BYTES', 'ERIX_MAX_PENDING_EVENTS', 'ERIX_RUN_DATA_TTL_HOURS',
+    'ERIX_ARCHIVE_TTL_HOURS', 'ERIX_HB_OK_PATH', 'ERIX_PROC_PATH'];
+  assert.deepEqual([...PASSTHROUGH_579].sort(), [...WO].sort(),
+    'PASSTHROUGH_579 必须与工单的 11 个读点一一对应（新增键要同批接三腿，不许先登记后接）');
+  // 扫描器在 runner/ 里看到的每个 #579 键都要有读取点登记（账实相符）；扫描集里的其余键另按活二①的完整口径处置。
+  for (const key of WO) {
+    assert.ok(RUNNER_ENV_KEYS.has(key), `${key} 在扫描结果里没有读取点 —— 读取点移走了要同步改坐标账`);
+  }
+  for (const key of WO) {
+    assert.deepEqual(missingLegsOf(key, LEGS), [], `${key} 三腿不齐：${describeMissing(key, missingLegsOf(key, LEGS))}`);
+  }
+  // 例外表只剩约定遗留：A 族 11 条已随 #579 清空；剩下的每条都有归属（B7/C4 属 #580，LLM4 属四相超时族，build-info 属装机面）。
+  const { entries } = loadEnvLegExceptions();
+  const expected = [
+    'ERIX_AGENT_VERSION', 'ERIX_BUILD_INFO_PATH', 'ERIX_FDE_NAME', 'ERIX_STATION_BASE_URL', 'ERIX_STATION_TOKEN',
+    'ERIX_WORKER_GID', 'ERIX_WORKER_UID', 'FDE_CONTAINER_USER', 'FDE_HOME', 'FDE_WORKER_GID', 'FDE_WORKER_UID', 'STATION_SKILLS_DIR',
+    ...TIMEOUT_KEYS,
+  ];
+  assert.deepEqual(entries.map((e) => e.key).sort(), [...expected].sort(),
+    '例外表只减不增：接了哪根腿就删哪条并同步本断言；新缺口要登记带理由，不许默默加行');
+});
