@@ -320,6 +320,9 @@ function jumpToLatest() {
 
 /** 展开面板的开关是**视图态**（默认收起）；换会话复位——不把上一个会话的展开态留给下一个。 */
 const foldPanelOpen = ref(false);
+// issue #816 第⑤步「只看模型看到的」：流层过滤开关，**视图态、默认关**，与 `foldPanelOpen` 同一处同一层级
+// （**不进 store**；原文缓存复用 store 里既有的 `foldedOriginals`）。换会话随 `foldPanelOpen` 一同复位。
+const modelViewOnly = ref(false);
 const foldPanelEl = ref<HTMLElement | null>(null);
 /**
  * issue #816 第④步a：面板行内的「查看原文」展开态（按**落账轮号**记，视图态）。
@@ -329,7 +332,7 @@ const foldPanelEl = ref<HTMLElement | null>(null);
  * 轮号不是安全整数的折叠行没有可查的轮（拿范围去查端点必然 404）⇒ 连按钮都不渲染。
  */
 const foldOriginalsOpen = ref<Record<number, boolean>>({});
-watch(() => store.sessionId, () => { foldPanelOpen.value = false; foldOriginalsOpen.value = {}; });
+watch(() => store.sessionId, () => { foldPanelOpen.value = false; foldOriginalsOpen.value = {}; modelViewOnly.value = false; });
 
 /** 可用于查询端点的轮号（非安全整数 ⇒ null ⇒ 按钮与原文都不出）。 */
 function foldQueryRound(fold: FoldEntry): number | null {
@@ -539,6 +542,22 @@ function onFoldNodeClick(index: number): void {
       ></div>
 
       <section class="relative flex flex-1 flex-col min-w-0">
+        <!-- issue #816 第⑤步：「只看模型看到的」开关（会话区常驻控件，不随消息流滚走）。
+             开关态是视图态（`modelViewOnly`）；开启后 StreamPanel 隐藏折叠区间内的逐条消息、以边界条目代替（不改变会话消息数）。 -->
+        <div
+          v-if="store.sessionId"
+          class="flex shrink-0 items-center justify-end gap-2 border-b border-black/10 bg-white px-3 py-1 text-sm"
+        >
+          <button
+            type="button"
+            data-test="model-view-toggle"
+            class="rounded-md border px-2 py-0.5 text-xs hover:bg-black/5"
+            :class="modelViewOnly ? 'border-brand bg-brand/10 text-brand' : 'border-black/20 text-black/60'"
+            :aria-pressed="modelViewOnly"
+            :title="t('workbench.modelView.toggleTitle')"
+            @click="modelViewOnly = !modelViewOnly"
+          >{{ t('workbench.modelView.toggle') }}</button>
+        </div>
         <!-- issue #816 常驻条：在滚动容器**之外**（不随消息流滚走），无折叠（`sessionFolds === []`）时
              整条不渲染。它是「这个会话已经丢了多早期细节」的真信号（#197 同源口径），展开才看清单。 -->
         <button
@@ -610,7 +629,7 @@ function onFoldNodeClick(index: number): void {
              移动端（<768px）整条竖串隐藏，不另做抽屉。 -->
         <section class="flex min-h-0 flex-1 overflow-auto overflow-y-hidden">
           <div ref="streamEl" class="flex-1 overflow-auto p-3" @scroll="onStreamScroll">
-            <StreamPanel />
+            <StreamPanel :model-view-only="modelViewOnly" />
           </div>
           <div
             v-if="foldNodes.length > 0"

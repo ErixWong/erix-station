@@ -175,6 +175,12 @@ export const zhCN = {
       // #816④a：面板行内的「查看原文」（懒加载那段折叠前原文；与旧横幅同一个词）
       viewOriginal: '查看原文',
     },
+    // issue #816 第⑤步「只看模型看到的」：流层开关 + 折叠边界条目（范围文案复用 workbench.foldBar.range*）。
+    modelView: {
+      toggle: '只看模型看到的',
+      toggleTitle: '隐藏被折叠区间的逐条消息，每段折叠以一条边界摘要代表（不改变会话消息数）',
+      boundaryRounds: '已折叠 {count} 轮',
+    },
     // composer 占位符（store.inputPlaceholder 计算属性）
     inputPlaceholder: '输入任务，Enter 发送（Shift+Enter 换行）',
     // synthetic 消息前缀（store.addMessage 拼接）

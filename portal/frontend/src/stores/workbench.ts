@@ -217,6 +217,9 @@ export interface ChatMessage {
   // issue #282：锚点行的创建时刻（对话流 DTO 原样透传，`portal/src/session-view.js:473`）。
   // 缺失/脏值一律不猜（`lib/messageTime.formatMessageTime` 只认非空字符串）。
   created_at?: string;
+  // issue #816 第⑤步「只看模型看到的」：这条消息所属的引擎轮号（与实时 `round_start.round` 同一计数器）。
+  // **有则出现、无则不写键**（当前对话流 DTO 尚未带 `round` ⇒ 多数为 undefined ⇒ 模型视图保守保留）。
+  round?: number;
 }
 
 /**
@@ -250,16 +253,16 @@ export type FoldedOriginalState =
 /** 消息流渲染单元（旧版 DOM 追加序的数组等价）。 */
 export type StreamEntry =
   // issue #282：`createdAt` = DTO `created_at` 原值（缺失就是 undefined ⇒ 消息行不出时刻）。
-  | { kind: 'msg'; id: string; role: string; synthetic: boolean; text: string; html: string | null; sessionId: string | null; createdAt?: string; textualized?: boolean }
+  | { kind: 'msg'; id: string; role: string; synthetic: boolean; text: string; html: string | null; sessionId: string | null; createdAt?: string; textualized?: boolean; round?: number }
   // issue #189：折叠横幅独立 entry（**方案说明**：独立 kind 而非在 msg entry 加 folded 字段——
   // msg 分支渲染 .msg 气泡，加字段会诱导把横幅画进气泡内；独立 kind 天然渲染成独立分隔条
   // （非 .msg 类），并与该助手消息绑定（id=消息 id，排在正文气泡前）。renderedIds 去重、
   // 消息顺序、会话切换复位都自动沿用既有链路。）
-  | { kind: 'folded'; id: string; sessionId: string | null; folded: FoldedInfo }
+  | { kind: 'folded'; id: string; sessionId: string | null; folded: FoldedInfo; round?: number }
   | { kind: 'sep'; text: string; variant?: 'judge' }
   | { kind: 'syserr'; text: string }
   | { kind: 'tool'; callId: string }
-  | { kind: 'reasoning'; id: string; text: string }
+  | { kind: 'reasoning'; id: string; text: string; round?: number }
   // copilot 独立验收 #513 的 E 条：`runId` = **这段流式正文属于哪个 run**（`null` = 未知，旧后端
   // 帧不带 `run_id`）。撤掉这份气泡时它是必核对的第二把尺——只比文本会跨 run 误删（见 store 里
   // `deltaIdentity` 旁那段）。写成可选是为了不让一个新增字段去动既有 UI/测试的字面量形状。
@@ -885,10 +888,13 @@ export const useWorkbenchStore = defineStore('workbench', () => {
       if (renderedIds.value.has(m.id)) return; // 去重（refresh 与流式缓冲竞态）
       renderedIds.value.add(m.id);
     }
+    // issue #816 第⑤步：把消息轮号带到条目上，供「只看模型看到的」按 `session.folds[].from..to`
+    // 区间过滤（**只有安全整数才写键**，缺位/脏值不写 ⇒ 该条目在模型视图里保守保留，不隐藏错）。
+    const entryRound = Number.isSafeInteger(m.round) ? { round: m.round as number } : {};
     // issue #188：加载/刷新路径由 DTO 的投影字段重建工具卡片与推理展示（实时/历史事件路径不变）。
     // reasoning 与正文分离、默认收起（StreamPanel 可展开）；仅加载/刷新路径产出（实时推理增量不展示）。
     if (typeof m.reasoning === 'string' && m.reasoning !== '') {
-      entries.value.push({ kind: 'reasoning', id: m.id, text: m.reasoning });
+      entries.value.push({ kind: 'reasoning', id: m.id, text: m.reasoning, ...entryRound });
     }
     // 工具卡片与实时路径**共用同一** es.toolCards Map（按 callId 幂等）→ 历史事件已建卡片时不再占位，
     // 同一调用不会渲染两张卡片；仅凭 DTO（无事件）也能渲染卡片。卡片排在正文气泡前（先工具后答复）。
@@ -906,7 +912,7 @@ export const useWorkbenchStore = defineStore('workbench', () => {
     // refreshSession → addMessage 整体渲染（半截 ``` 不炸布局）。
     // issue #189：有折叠时在正文气泡前推一条独立折叠横幅 entry（绑定消息 id，非 .msg 气泡视觉）。
     if (m.folded && typeof m.folded === 'object' && typeof m.folded.text === 'string') {
-      entries.value.push({ kind: 'folded', id: m.id, sessionId: sessionId.value, folded: m.folded });
+      entries.value.push({ kind: 'folded', id: m.id, sessionId: sessionId.value, folded: m.folded, ...entryRound });
     }
     const isMd = m.role === 'assistant' && !m.synthetic;
     entries.value.push({
@@ -921,6 +927,8 @@ export const useWorkbenchStore = defineStore('workbench', () => {
       ...(typeof m.created_at === 'string' && m.created_at !== '' ? { createdAt: m.created_at } : {}),
       // issue #243：终局正文是被文本化的工具调用 ⇒ 该气泡带中性状态标记（只在后端写了 true 时；否则不写键）。
       ...(m.textualized_tool_call === true ? { textualized: true } : {}),
+      // issue #816 第⑤步：轮号（仅安全整数）——模型视图据此判「这条是否在折叠区间内」。
+      ...entryRound,
     });
   }
 

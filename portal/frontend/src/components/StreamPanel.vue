@@ -38,9 +38,29 @@ import {
   type DelegateBadgeKind,
   type DelegateResult,
 } from '../lib/delegate';
+// issue #816 第⑤步「只看模型看到的」：区间过滤 + 呈现专用边界条目的纯逻辑（lib）；
+// 折叠范围/标题/工具足迹直接复用 #816 已有的 `lib/foldIndex` 纯函数（与常驻条/面板/竖串同一个口径）。
+import {
+  buildModelViewEntries,
+  MODEL_VIEW_BOUNDARY_KIND,
+  type ModelViewItem,
+} from '../lib/modelView';
+import { foldRange, type FoldEntry } from '../lib/foldIndex';
 
 const { t } = useI18n();
 const store = useWorkbenchStore();
+// issue #816 第⑤步：「只看模型看到的」开关——由父级（WorkbenchView）持有的视图态，默认关。
+// 本组件只消费：开启时把 `store.entries` 经 `buildModelViewEntries` 折成「隐藏区间内条目 + 插边界条目」。
+const props = withDefaults(defineProps<{ modelViewOnly?: boolean }>(), { modelViewOnly: false });
+
+/**
+ * 渲染列表（#816 第⑤步）：关→直接是 `store.entries`；开→隐藏折叠区间内条目、每个折叠插一条
+ * **边界条目**。边界条目是**呈现专用**的（见 `lib/modelView` 的 `ModelViewBoundary`）：它只活在这个
+ * 计算属性里，**从不进** `store.entries`／`messages`、**不占** `seq`、**不参与** `renderedIds` 与「会话消息数」计数。
+ */
+const displayItems = computed<ModelViewItem[]>(() =>
+  buildModelViewEntries(store.entries, store.sessionFolds, props.modelViewOnly, store.sessionId),
+);
 // 本组件只读派生视图；1s 时钟由 composable 自己起、自己 `onUnmounted` 清（与 RunStatusBar 各一份，
 // 两条 1s interval 的成本可忽略，换来「谁卸载谁清理」的局部性）。
 const { view: momentumView } = useRunMomentum(store.momentum);
@@ -440,7 +460,36 @@ function partialHtml(text: string): string {
   return renderMarkdown(typeof text === 'string' ? text : '');
 }
 
-function entryKey(en: StreamEntry, i: number): string {
+// ---- issue #816 第⑤步：边界条目的展示辅助（只服务呈现专用条目）----
+// 折叠范围/标题/工具足迹直接复用 `lib/foldIndex` 纯函数，措辞在 i18n `workbench.foldBar.range*`——
+// 与常驻条/面板/竖串同一个写法（身份不变量），边界条目不另造一套口径。
+
+/** 边界条目的范围文本（与 WorkbenchView.rangeText 同一措辞，复用同一组 i18n key）。 */
+function boundaryRangeText(fold: FoldEntry): string {
+  const range = foldRange(fold);
+  if (range.kind === 'range') return t('workbench.foldBar.range', { from: range.from, to: range.to });
+  if (range.kind === 'single') return t('workbench.foldBar.rangeSingle', { to: range.to });
+  if (range.kind === 'tail') return t('workbench.foldBar.rangeTail', { to: range.to });
+  return t('workbench.foldBar.rangeUnknown');
+}
+
+/**
+ * 折叠轮数：优先 `fold.rounds`（安全正整数），否则用 `to - from + 1`（两端都是安全整数才算）。
+ * 两者都拿不到 ⇒ `null` ⇒ 不渲染这一行（**不塑一个 0**）。
+ */
+function boundaryRounds(fold: FoldEntry): number | null {
+  if (Number.isSafeInteger(fold.rounds) && (fold.rounds as number) > 0) return fold.rounds as number;
+  const from = fold.from;
+  const to = fold.to;
+  if (Number.isSafeInteger(from) && Number.isSafeInteger(to)) {
+    const n = (to as number) - (from as number) + 1;
+    if (n > 0) return n;
+  }
+  return null;
+}
+
+function entryKey(en: ModelViewItem, i: number): string {
+  if (en.kind === MODEL_VIEW_BOUNDARY_KIND) return 'b' + en.id;
   switch (en.kind) {
     case 'msg': return 'm' + en.id;
     case 'folded': return 'f' + en.id;
@@ -482,7 +531,7 @@ function entryKey(en: StreamEntry, i: number): string {
     <p class="muted">{{ t('stream.chooseOrNewSession') }}</p>
   </div>
 
-  <template v-for="(en, i) in store.entries" :key="entryKey(en, i)">
+  <template v-for="(en, i) in displayItems" :key="entryKey(en, i)">
     <!-- 消息气泡：渲染本体已抽成 MessageBubble（issue #816 ④b：与折叠「查看原文」共用同一份）。
          终稿 markdown 走 v-html；其余纯文本（{{ }} 插值等价 textContent）——类名/时刻/口径全在组件里。 -->
     <MessageBubble
@@ -576,6 +625,23 @@ function entryKey(en: StreamEntry, i: number): string {
         </div>
         <!-- #816④a：渲染本体抽成 FoldOriginalTurns（与 #816 折叠面板共用一份实现，口径注释在组件里）；可见性/收起按钮/查看原文仍归本横幅。 -->
         <FoldOriginalTurns :state="foldedOriginalState(en)!" :fold="en.folded" @retry="retryOriginal(en)" />
+      </div>
+    </div>
+    <!-- issue #816 第⑤步：模型视图边界条目（呈现专用、**不是消息**，详见 `lib/modelView`）。代表一条折叠：
+         有可读标题用标题；无标题（机械折）⇒ 显示「范围 + 工具足迹」，**不硬造标题**（延续 #440 判据）。 -->
+    <div
+      v-else-if="en.kind === MODEL_VIEW_BOUNDARY_KIND"
+      class="model-view-boundary my-1.5 max-w-[46rem] rounded-md border border-dashed border-black/20 border-l-4 border-l-brand bg-brand/5 px-3 py-1.5 text-sm"
+      data-test="model-view-boundary"
+    >
+      <div class="flex items-baseline gap-2">
+        <span class="shrink-0 font-semibold text-black/60">🗜</span>
+        <span data-test="mvb-range" class="min-w-0 truncate text-black/60">{{ boundaryRangeText(en.fold) }}</span>
+        <span
+          v-if="boundaryRounds(en.fold) !== null"
+          data-test="mvb-rounds"
+          class="shrink-0 text-black/45"
+        >{{ t('workbench.modelView.boundaryRounds', { count: boundaryRounds(en.fold)! }) }}</span>
       </div>
     </div>
     <!-- roundsep / 系统分隔行（judge 事件以 variant='judge' 走黄色面板样式） -->

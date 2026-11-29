@@ -170,6 +170,13 @@ export const en = {
       // #816④a: per-row「查看原文」in the panel (lazy-load the folded original; same wording as the old banner)
       viewOriginal: 'View original',
     },
+    // issue #816 step 5 "show only what the model sees": stream-layer toggle + fold boundary entries
+    // (range wording reuses workbench.foldBar.range*).
+    modelView: {
+      toggle: 'Model view only',
+      toggleTitle: 'Hide per-message content inside folded ranges; each fold is represented by one boundary summary (does not change the session message count)',
+      boundaryRounds: '{count} rounds folded',
+    },
     inputPlaceholder: 'Type a task, Enter to send (Shift+Enter for a newline)',
     systemInjection: '[system] {content}',
     stopRequested: 'Stop requested…',
