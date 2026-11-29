@@ -6155,7 +6155,17 @@ async function handleInternal(req, res, ctx, url) {
     }
     const hub = ctx.mcpHub ?? mcpHubLib.getSharedMcpHub({ pool: ctx.pool, log: (level, msg, fields) => ctx.log?.[level ?? 'info']?.(`[mcp-hub] ${msg} ${JSON.stringify(fields ?? {})}`) });
     try {
-      const result = await hub.callTool({ slug, tool, args: body?.args ?? {} });
+      // 评审 `cp-2611300321-e7hq23` 记录在案那条：把 `callTool` 单独包起来，
+      // 这样**后续的补齐/审计/响应**抛错时不会再记一次 `error`（否则一次成功调用会同时
+      // 落进 `ok` 与 `error` 两个桶）。计数器只表示「hub 调用本身的结果」。
+      let result;
+      try {
+        result = await hub.callTool({ slug, tool, args: body?.args ?? {} });
+      } catch (hubErr) {
+        const code = String(hubErr?.code ?? mcpHubLib.HUB_ERRORS.UNREACHABLE);
+        incCapabilityCall({ surface: 'hub', kind: 'mcp', outcome: 'error', errorClass: code });
+        throw hubErr;
+      }
       // #946 3c 计数：同样**只按 outcome 记一笔**，`slug` / `fde` 不进键（基数 + 身份泄露，理由见上面拒绝分支的注释）。
       incCapabilityCall({ surface: 'hub', kind: 'mcp', outcome: 'ok' });
       // #946 2b 必修① + 复审必修B：惰性补齐（仅授权通过且缓存为空时真正干活）**不 await**，
@@ -6173,9 +6183,7 @@ async function handleInternal(req, res, ctx, url) {
     } catch (err) {
       const code = String(err?.code ?? mcpHubLib.HUB_ERRORS.UNREACHABLE);
       const status = mcpHubLib.HTTP_STATUS_FOR_HUB_ERROR[code] ?? 502;
-      // #946 3c 计数：`errorClass` 就是上面那个**稳定错误码**（`HUB_ERRORS` 闭集），不是 `err.message`；
-      // 消息体每条都不同 ⇒ 每条一个桶（基数爆炸），还可能带路径/stderr 尾巴（身份泄露）。
-      incCapabilityCall({ surface: 'hub', kind: 'mcp', outcome: 'error', errorClass: code });
+      // （错误计数已在内层 `callTool` 的 try/catch 里记过 ⇒ 这里不再记，避免双计）
       await auth.audit(ctx.pool, {
         actorId: null,
         action: 'internal.mcp_hub_call',

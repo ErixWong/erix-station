@@ -127,3 +127,20 @@ test('未知 surface / 未知 outcome ⇒ 丢弃（快照形状是钉死的，�
 test('surface 常量与 hub 端点用的一致（写错面名 ⇒ 一条都不计）', () => {
   assert.deepEqual(CAPABILITY_SURFACES, { HUB: 'hub' });
 });
+
+test('#946 3c 闭集白名单：格式合法但不在枚举里的标签一律进 other（防原型键 + 无界基数）', () => {
+  // 评审 `cp-2611300321-e7hq23` 必修：只校验字符格式不够——`constructor` 这类**格式合法**
+  // 的字符串能过 `LABEL_RE`，落进桶里就是原型键 + 无界基数。
+  resetCapabilityMetrics();
+  incCapabilityCall({ surface: 'hub', kind: 'mcp', outcome: 'error', errorClass: 'constructor' });
+  incCapabilityCall({ surface: 'hub', kind: 'mcp', outcome: 'error', errorClass: '__proto__' });
+  incCapabilityCall({ surface: 'hub', kind: 'mcp', outcome: 'error', errorClass: 'some_new_code' });
+  incPolicyDenied({ surface: 'hub', kind: 'mcp', reason: 'made_up_reason' });
+  const snap = capabilityMetricsSnapshot();
+  assert.deepEqual(Object.keys(snap.hub.byErrorClass), ['other'], `表外错误类必须归 other：${JSON.stringify(snap.hub.byErrorClass)}`);
+  assert.equal(snap.hub.byErrorClass.other, 3);
+  assert.deepEqual(Object.keys(snap.hub.denied), ['other'], `表外拒绝原因必须归 other：${JSON.stringify(snap.hub.denied)}`);
+  // 原型没被污染（无原型桶 + 白名单双保险）
+  assert.equal({}.constructor, Object, 'Object.prototype 不许被污染');
+  assert.equal(Object.keys(snap.hub.byErrorClass).includes('__proto__'), false);
+});

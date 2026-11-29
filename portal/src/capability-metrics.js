@@ -31,6 +31,35 @@ export const UNKNOWN_ERROR_CLASS = 'unknown';
 /** 标签不合格（见 `labelOf`）时的兜底桶。 */
 export const OTHER_LABEL = 'other';
 
+/**
+ * 评审 `cp-2611300321-e7hq23` 必修：`errorClass` / `reason` 必须是**闭集白名单**，
+ * 不能只校验字符格式。
+ *
+ * 为什么格式校验不够：`err.code` 来自运行时的任意异常（`loadServerSpec` 的 DB 错误也会
+ * 冒泡到路由的 catch），`constructor`/`toString` 这类**格式合法**的字符串一样能过
+ * `LABEL_RE`，落进 `{}` 之后就是「原型键 + 无界基数」。观测面的键必须是**有限、稳定**的
+ * 枚举，所以这里显式列白名单，**表外的值一律进 `other`**。
+ */
+export const ERROR_CLASSES = Object.freeze([
+  'mcp_unreachable', 'mcp_call_timeout', 'mcp_bad_response', 'mcp_backoff',
+  'mcp_hub_closed', 'mcp_credential_missing', 'mcp_item_not_found', 'mcp_not_mcp_kind',
+  'capability_policy_denied', 'unknown',
+]);
+/** 拒绝原因：与 `mcp-hub.js` 的 `DENY_REASONS` 取值一致（表外 ⇒ `other`）。 */
+export const DENY_REASON_LABELS = Object.freeze([
+  // 与 mcp-hub.js 的 DENY_REASONS **逐字一致**（不要在这里发明新名字）
+  'item_not_found', 'item_not_published', 'item_not_mcp', 'not_installed', 'install_disabled',
+  'container_identity_missing',
+]);
+const ERROR_CLASS_SET = new Set(ERROR_CLASSES);
+const DENY_REASON_SET = new Set(DENY_REASON_LABELS);
+
+/** 闭集标签：表内 ⇒ 原样；表外/非法 ⇒ `other`。 */
+function closedLabelOf(value, allowed) {
+  const s = String(value ?? '').trim().toLowerCase();
+  return allowed.has(s) ? s : OTHER_LABEL;
+}
+
 // 标签字符集：小写字母/数字/下划线，首字符是字母，长度 ≤64。
 // 为什么这么严：这三个标签会成为**序列的键**，所以只接受「稳定闭集名字」这一种形状。
 // 具体挡掉两类脏东西：① 有人把整条 `err.message`（带空格、冒号、stderr 尾巴）当 `errorClass` 递进来
@@ -49,7 +78,9 @@ function labelOf(value) {
 
 /** 模块级状态（单进程一份）。`resetCapabilityMetrics()` 把它清回复初形状。 */
 const state = {
-  hub: { calls: { ok: 0, error: 0 }, byErrorClass: {}, denied: {} },
+  // `Object.create(null)`：桶的键来自外部标签，普通对象会被 `__proto__` 之类影响；
+  // 无原型对象连这个面都不存在（配合上面的闭集白名单是双保险）。
+  hub: { calls: { ok: 0, error: 0 }, byErrorClass: Object.create(null), denied: Object.create(null) },
 };
 
 /**
@@ -72,7 +103,7 @@ export function incCapabilityCall({ surface, outcome, errorClass } = {}) {
     // `errorClass` 缺失/空 ⇒ 兜底桶：`calls.error` 是总数，桶只是分布，两件事不许互相顶掉。
     const key = errorClass === undefined || errorClass === null || String(errorClass).trim() === ''
       ? UNKNOWN_ERROR_CLASS
-      : labelOf(errorClass);
+      : closedLabelOf(errorClass, ERROR_CLASS_SET);
     state.hub.byErrorClass[key] = (state.hub.byErrorClass[key] ?? 0) + 1;
     return;
   }
@@ -86,7 +117,7 @@ export function incCapabilityCall({ surface, outcome, errorClass } = {}) {
  */
 export function incPolicyDenied({ surface, reason } = {}) {
   if (surface !== CAPABILITY_SURFACES.HUB) return;
-  const key = labelOf(reason);
+  const key = closedLabelOf(reason, DENY_REASON_SET);
   state.hub.denied[key] = (state.hub.denied[key] ?? 0) + 1;
 }
 
