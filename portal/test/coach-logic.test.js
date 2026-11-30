@@ -55,6 +55,18 @@ test('parseCoachVerdict 协议行后有页脚仍成立', () => {
     { verdict: 'done', advice: 'a' });
 });
 
+test('parseCoachVerdict CRLF + 行尾空白仍成立（模型输出常态）', () => {
+  assert.deepEqual(
+    parseCoachVerdict('建议\r\n\r\nCOACH_VERDICT: DONE  \r\n'),
+    { verdict: 'done', advice: '建议' });
+});
+
+test('parseCoachVerdict 协议行前有空行但行内带缩进 ⇒ 仍成立（只 trim 首尾）', () => {
+  assert.deepEqual(
+    parseCoachVerdict('建议\n\n  COACH_VERDICT: BLOCKED'),
+    { verdict: 'blocked', advice: '建议' });
+});
+
 test('parseCoachVerdict 小写不匹配（大小写敏感）⇒ null', () => {
   assert.equal(parseCoachVerdict('x\n\ncoach_verdict: done').verdict, null);
 });
@@ -166,6 +178,10 @@ test('deriveCoachState：disabled_reason 六个自动关原因（优先于 check
       deriveCoachState({ coach: { enabled: false, disabled_reason: r, judging_at: now - 1 }, now, nextCheckAt: now }),
       r);
   }
+});
+
+test('deriveCoachState：enabled=false 且原因缺失（脏行）⇒ off，不显示成已武装', () => {
+  assert.equal(deriveCoachState({ coach: { enabled: false, disabled_reason: null }, now: 1_000_000, nextCheckAt: 2_000_000 }), 'off');
 });
 
 test('deriveCoachState：enabled 分支 checking / degraded / waiting / due', () => {

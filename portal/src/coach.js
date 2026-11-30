@@ -63,11 +63,13 @@ export function shouldTick({ now, coach, lastRunEndedAt, hasActiveRun, hasQueued
 // 机械解析：从后往前找最后一次严格匹配的协议行；紧邻前一行必须是空行（第 0 行除外）。
 // 建议正文 = 那个空行之前的全部内容（压空白、截 500 字）。找不到 ⇒ verdict:null, advice:''（§5.3）。
 export function parseCoachVerdict(text) {
-  const lines = String(text == null ? '' : text).split('\n');
+  // CRLF 归一 + 逐行 trim：模型输出带 `\r\n` 或行尾空格是常态，而"空行"与"协议行"都按**去掉首尾空白**判
+  // （与 pi 的 `parseJudgeVerdict` 同口径）。这不放宽契约：三档取值仍然严格、不做任何语义猜测。
+  const lines = String(text == null ? '' : text).replace(/\r\n?/g, '\n').split('\n');
   for (let i = lines.length - 1; i >= 0; i--) {
-    const m = lines[i].match(COACH_VERDICT_RE);
+    const m = lines[i].trim().match(COACH_VERDICT_RE);
     if (!m) continue;
-    if (i > 0 && lines[i - 1] !== '') continue;               // 紧邻前一行须为空行（第 0 行豁免）
+    if (i > 0 && lines[i - 1].trim() !== '') continue;        // 紧邻前一行须为空行（第 0 行豁免）
     const verdict = m[1].toLowerCase();
     const advice = lines.slice(0, i > 0 ? i - 1 : 0).join('\n').replace(/\s+/g, ' ').trim().slice(0, 500);
     return { verdict, advice };
@@ -102,6 +104,9 @@ export function deriveCoachState({ coach, now, nextCheckAt }) {
   if (r === 'user_stop') return 'user_stop';
   if (r === 'archived') return 'archived';
   if (r === 'degraded') return 'degraded';
+  // 兜底：`enabled=false` 但原因缺失/未知（CHECK 挡住非法写入，这里防的是绕过写侧的脏行）⇒ 按关处理，
+  // 绝不让一行坏数据在面板上显示成「已武装」。
+  if (coach.enabled !== true) return 'off';
   const j = coach.judging_at;
   if (coach.enabled && j != null && (now - Number(j)) < COACH_JUDGE_LEASE_MS) return 'checking';
   const t = coach.ticked_at;
