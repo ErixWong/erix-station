@@ -30,7 +30,7 @@ DDL 全局约定（schema.sql 头部亦有注）：
 | 账号与认证 | `users` / `login_sessions` / `login_pending` / `login_email_codes`（migration 0026，邮箱验证码）/ `api_tokens` / `preview_grants`（预览凭证） | 规格 §7 / portal.md §2.2/§2.3a/§2.7 / issue #449 |
 | 邮件通道配置 | `mail_settings`（migration 0026，单行） | issue #449（SMTP 参数存 DB，管理台维护） |
 | 容器与项目 | `containers` / `projects` | 规格 §4 / §7.2 |
-| 会话与对话 | `chat_sessions` / `runs` / `messages` / `queued_inputs`（migration 0024） | 规格 §9.1 / issue #370 |
+| 会话与对话 | `chat_sessions` / `runs` / `messages` / `queued_inputs`（migration 0024） / `session_coach`（migration 0051） | 规格 §9.1 / issue #370 / issue #974（教练状态独立可选表） |
 | 写操作幂等 | `idempotency_keys` | portal.md §1.4（本轮实现；**仅**由增量迁移 0001 提供，baseline 不含本表） |
 | 端口分配与路由 | `port_allocations` / `route_outbox` / `route_revisions` | 规格 §8 / topology.md §5/§8 |
 | 引擎持久化 | `transcript_rounds` / `transcript_recovery_rows` / `run_events`（~~快照表~~ 已随 #640 由迁移 `0041` 撤） | 规格 §9.2/§9.3 |
@@ -1055,6 +1055,28 @@ TOTP 是 opt-in（`users.totp_secret` 为空即跳过第二因素），而现网
 **值域 / 状态机**：`round ≥ 0`；`dedup_key` ≤ 255 字符；`append_seq` 单调递增（排序真相）。无状态机。
 
 **谁写谁读**：写 = `portal/src/transcript-store.js`（引擎 recovery 落行）；读 = 恢复重放时同一模块按 `append_seq` 有序读。
+
+
+### 1.49 `session_coach` — 会话级教练状态（issue #974，migration 0051）
+
+**用途**：进度教练（会话空闲时让独立判官看一眼「还差什么」，还差就把下一步投回会话）的会话级状态。**一行一会话，且只在用户第一次打开开关时创建**——**没有行 ⇒ 所有读侧按「关」处理**。形状照 `queued_inputs`。与 `chat_sessions` 分表：baseline 冻结，且教练是**可选状态**而非会话固有属性。设计见 `docs/design/coach.md` §3。
+
+**关键字段语义**：
+
+- `enabled` / `disabled_reason`：`CHECK ((enabled) = (disabled_reason IS NULL))`——开 ⇒ 必无原因、关 ⇒ 必有原因；「既没开又没原因」的初始态不可表示。
+- `interval_ms`：基础间隔（毫秒），`CHECK` 限 5 分钟 … 4 小时；生效间隔由纯逻辑层 `effectiveIntervalMs` 按退避翻倍，封顶 4×。
+- `nudge_count`：连续 `CONTINUE` 计数（退避与「连续 6 次升级」都用它）；`fail_count`：连续「判定/投递失败」计数（任一成功判定归零）。
+- **四个时间戳是四件事，不可混用**：`ticked_at`=调度水位线（循环最近一次**评估**，每拍都写，健康判定看它）；`checked_at`=判定水位线（最近一次**成功判出结果**，别拿它判健康）；`nudged_at`=最后一次真的投了督促；`judging_at`=单飞租约（判定在飞，TTL 5 分钟）。
+- `nudged_day` / `nudged_day_count`：会话当日**实际投递**计数（UTC+8 的桶）；日上限会话 20 / 用户 60，超了停到明天、**不关**。
+- `last_verdict` / `last_advice` / `last_error`：最近一次判定结果、那一句建议（≤500 字）、失败的一句话（面板可见，不许静默）。
+
+**值域 / 状态机**：
+
+- `last_verdict` ∈ (`done` / `continue` / `blocked` / `unclassified`)；`unclassified` = 判官输出无法机械解析（协议行缺失）。
+- `disabled_reason` ∈ (`user_off` / `done` / `blocked` / `escalated` / `user_stop` / `degraded` / `archived`)：分别为「用户手动关 / 判 DONE 自动关 / 判 BLOCKED 自动关 / 连续 6 次升级自动关 / 用户按停止 / 判定不可用自动关 / 会话归档顺手关」。开关态转换由应用层执行，DB 层用上述两个 CHECK + `enabled⟺disabled_reason IS NULL` 限定合法组合。
+- 派生的对外 `state`（`off` / `done` / `blocked` / `escalated` / `user_stop` / `archived` / `degraded` / `checking` / `waiting` / `due`）不落库，由 `portal/src/coach.js#deriveCoachState` 按设计稿 §11 优先级派生（面板与 API 都读它）。
+
+**谁写谁读**：写 = `portal/src/coach.js` 的循环与 `PUT`/`check` 路由（S2/S3 接线；本表首次武装由用户开开关时 INSERT）；读 = 教练循环候选查询（`enabled` 部分索引 `session_coach_enabled_idx`）、面板状态派生、以及 §11 的唯一派生函数。
 
 
 ---
