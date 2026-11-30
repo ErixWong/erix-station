@@ -1920,8 +1920,11 @@ function makeCoordChecker(root) {
         return problems;
       }
       if (role === 'injection') {
-        if (offs.some(inSpan)) return problems;
-        problems.push(`${tag} 角色=注入点：${ref.rel} 里 ${key} 的出现**没有一个落在容器 Env 组装位里**`
+        // 注入形：key 紧接 `=`（`KEY=${…}`）——这才是「组装进容器 env」的写形。比「key 出现在组装位」更严：
+        //   既排除同前缀改名（`ERIX_STATION_TOKENX` 的 TOKEN 子串），也排除读侧 helper 默认参数 `'KEY'`。
+        const isInjectForm = (o) => code[o + key.length] === '=';
+        if (offs.some((o) => inSpan(o) && isInjectForm(o))) return problems;
+        problems.push(`${tag} 角色=注入点：${ref.rel} 里 ${key} 的出现**没有一个以注入形 \`${key}=…\` 落在容器 Env 组装位里**`
           + `（现算组装位：${spanDesc}）⇒ **注入点角色没有命中**（那条注入没接上 / 被改名或删了；`
           + `读侧 helper 的默认参数撑不住注入点）。${locatedHint}`);
         return problems;
