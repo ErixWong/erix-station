@@ -133,6 +133,7 @@ docs/       # 文档地图 docs/README.md + design/ + api/ + data/ + ops/ + depl
   措辞用状态词、不给告警底色。**portal 零 git 写**（不 init / commit / push / checkout / 代 clone），
   写一律走 run，「让 AI 收尾」**只预填不自动发**；数据源 `git status --porcelain -uall`，
   **不得用 `-uno`**（实测它会撒谎）。四态语义、实测与成本上界 ⇒ 附录 A.2；**引 `D9` 必带 issue 号**（理由 ⇒ 附录 A.3）
+- **D9 扫描范围与「没扫完」（issue #494）**：灯只扫**项目目录 2 级以内**（root=深度 0，`root/x`=1，`root/x/y`=2；更深的仓库不参与，且不记 `partial`）；**没扫完只作废绿/黄承诺，不作废已见红**（红是亲眼看见的证据，保留 light 与点名；另有未扫完由 `partial` 告知）。
 
 ## 8. erix-agent 依赖与升级
 
