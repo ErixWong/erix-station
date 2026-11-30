@@ -1657,7 +1657,12 @@ function parseWhereRoles(where) {
   const segs = String(where ?? '').split(/[；;]/);
   const out = [];
   for (const seg of segs) {
-    const role = /注入点/.test(seg) ? 'injection' : (/读侧/.test(seg) ? 'read' : null);
+    // ⚠ 一段里**两个角色词并存**不许静默挑一个（复审 `cp-2611301125-rc39t9` 必修）：
+    //   旧写法 `注入点 ? 'injection' : 读侧 ? 'read'` 会让「注入点 …；读侧 …」写在同一段时
+    //   静默按注入点判，读侧那条引用就再也红不了。歧义 ⇒ `'ambiguous'`（上层按 fail-closed 红）。
+    const hasInj = /注入点/.test(seg);
+    const hasRead = /读侧/.test(seg);
+    const role = hasInj && hasRead ? 'ambiguous' : (hasInj ? 'injection' : (hasRead ? 'read' : null));
     for (const ref of parseCoordRefs(seg)) out.push({ ...ref, role });
   }
   return out;
@@ -1913,6 +1918,12 @@ function makeCoordChecker(root) {
       const spanDesc = spans.map((s) => `${s.kind}@${s.fromLine}-${s.toLine}`).join('、') || '空';
       const offs = keyOffsetsIn(code, 0, code.length, key);
       const inSpan = (o) => spans.some((s) => o >= s.from && o < s.to);
+      if (role === 'ambiguous') {
+        problems.push(`${tag} 这一段 \`where\` 里**同时**写了「注入点」和「读侧」两个角色词 ⇒ `
+          + '角色有歧义，闸拒绝猜（**fail-closed**）：把两个引用拆成两段（`；` 分隔），每段只留一个角色词。'
+          + locatedHint);
+        return problems;
+      }
       if (role == null) {
         problems.push(`${tag} 只给了文件却没给出**可判定的角色**（注入点 / 读侧）⇒ **fail-closed**：`
           + '文件级引用不再拿「整文件出现过 key」放行（那会被另一个角色的出现撑绿），必须写明这个引用是注入点还是读侧，'
@@ -1922,7 +1933,12 @@ function makeCoordChecker(root) {
       if (role === 'injection') {
         // 注入形：key 紧接 `=`（`KEY=${…}`）——这才是「组装进容器 env」的写形。比「key 出现在组装位」更严：
         //   既排除同前缀改名（`ERIX_STATION_TOKENX` 的 TOKEN 子串），也排除读侧 helper 默认参数 `'KEY'`。
-        const isInjectForm = (o) => code[o + key.length] === '=';
+        // ⚠ **两侧都要边界**（复审 `cp-2611301125-rc39t9` 必修）：只看右边 `=` 的话，
+        //   `XERIX_STATION_TOKEN=` 这种「同后缀改名」仍会以**子串**命中（`o` 落在 `X` 之后）。
+        //   与 #951 的 `alice-p` / #966 的 `skills-extra` 是同一类前缀/后缀碰撞。
+        const isIdentChar = (c) => c != null && /[A-Za-z0-9_$]/.test(c);
+        const isInjectForm = (o) => code[o + key.length] === '='
+          && !isIdentChar(o > 0 ? code[o - 1] : null);
         if (offs.some((o) => inSpan(o) && isInjectForm(o))) return problems;
         problems.push(`${tag} 角色=注入点：${ref.rel} 里 ${key} 的出现**没有一个以注入形 \`${key}=…\` 落在容器 Env 组装位里**`
           + `（现算组装位：${spanDesc}）⇒ **注入点角色没有命中**（那条注入没接上 / 被改名或删了；`
@@ -2337,6 +2353,38 @@ test('#969-格③ 角色缺失 / 不认识的词 ⇒ fail-closed 红（不默认
     assert.match(noRole, /可判定的角色.*fail-closed/, '文件级引用没写角色就静默放过 ⇒ 必须 fail-closed 红');
     const badRole = whereProblems([{ key: 'ERIX_STATION_TOKEN', reason: 'r', where: 'portal/src/provisioner.js 读入点（不认识的词）' }], new Map(), dir).join('\n');
     assert.match(badRole, /可判定的角色.*fail-closed/, '写成不认识的词（不是「注入点/读侧」）也必须红');
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('#969-格④ 同后缀改名（`XERIX_STATION_TOKEN=`）不得以子串撑绿注入角色', () => {
+  // 复审 `cp-2611301125-rc39t9` 必修：只查右边 `=` 时，`XERIX_STATION_TOKEN=` 里的
+  // `ERIX_STATION_TOKEN` 子串仍落在组装位 ⇒ 注入角色假绿。左边界必须也判。
+  const dir = fixtureRoot({
+    'portal/src/provisioner.js': 'export function c(t) { return buildContainerConfig({ env: [`XERIX_STATION_TOKEN=${t}`] }); }\n',
+  });
+  try {
+    const inj = whereProblems([{ key: 'ERIX_STATION_TOKEN', reason: 'r', where: '注入点 portal/src/provisioner.js' }], new Map(), dir).join('\n');
+    assert.match(inj, /注入点角色没有命中/, '`XERIX_STATION_TOKEN=` 是另一个键，不能当注入点证据');
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('#969-格⑤ 同一段里两个角色词并存 ⇒ fail-closed 红（不许静默挑一个）', () => {
+  const dir = fixtureRoot({
+    'portal/src/provisioner.js': "export function readContainerEnv(i, key = 'ERIX_STATION_TOKEN') { return i; }\n"
+      + 'export function c(t) { return buildContainerConfig({ env: [`ERIX_STATION_TOKEN=${t}`] }); }\n',
+  });
+  try {
+    const both = whereProblems([{
+      key: 'ERIX_STATION_TOKEN', reason: 'r',
+      where: '注入点 portal/src/provisioner.js；读侧 helper portal/src/provisioner.js',
+    }], new Map(), dir);
+    assert.deepEqual(both, [], '拆成两段后应当绿（反向自证：不是一律打红）');
+
+    const ambiguous = whereProblems([{
+      key: 'ERIX_STATION_TOKEN', reason: 'r',
+      where: '注入点 与 读侧 helper 都在 portal/src/provisioner.js',
+    }], new Map(), dir).join('\n');
+    assert.match(ambiguous, /角色有歧义/, '一段里两个角色词并存 ⇒ 必须 fail-closed 红');
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
