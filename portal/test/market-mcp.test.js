@@ -887,6 +887,14 @@ test('#946 声明读取在事务内：读 capability_params 必须排在 FOR UPD
   // 评审 `cp-2611301545-gquge9`：**通道**也要钉——`FOR UPDATE` 走 `pool.query` 等于没锁。
   assert.equal(calls[iLock].via, 'client', 'FOR UPDATE 必须走事务客户端（走 pool 等于事务外，锁不生效）');
   assert.equal(calls[iDecl].via, 'client', '声明读必须走事务客户端（走 pool 就是本单要修的那个 bug）');
+  // 评审 `cp-2611301601-y4vw9c`：**所有**事务内语句都要钉通道——事务边界与写语句也算。
+  //   任何一条走 `pool.query` 就等于在事务外执行：边界失效、写不入事务（回滚不回滚它）。
+  assert.equal(calls[iBegin].via, 'client', 'BEGIN 必须走事务客户端');
+  assert.equal(calls[iCommit].via, 'client', 'COMMIT 必须走事务客户端');
+  const dml = calls.filter((c) => /^\s*(INSERT|UPDATE|DELETE)\b/i.test(c.sql));
+  assert.ok(dml.length > 0, '本格应当至少有一条写语句（否则通道断言是空的）');
+  assert.deepEqual(dml.filter((c) => c.via !== 'client').map((c) => c.sql.slice(0, 40)), [],
+    '写语句必须全部走事务客户端（走 pool 就是事务外写，回滚不回滚它）');
 });
 
 test('#946 错误码优先级：platform 条目 + 未声明槽 ⇒ capability_slot_invalid（不是 resident_conflict）', async () => {
