@@ -109,22 +109,30 @@ test('P3 PR②b B2：content=\'\' 且投影无证据 → 空串（新行不报�
   assert.deepEqual(turns.map((t) => [t.text, t.source]), [['', 'empty']]);
 });
 
-test('P3 PR②b B2 前瞻规则：synthetic=true 的注入行必须仍写正文，读侧取锚点自身文本', async () => {
-  // judge/wrapup 之类宿主注入行在 transcript 里没有对应轮次，正文只能落在 `messages.content`。
-  // 当前无此类写入点（全库 synthetic 恒 false），本用例以构造行钉住这条约束：
-  // 写侧将来实现注入时若误写空串，本用例的读侧形状会先给出可诊断的空正文。
+test('P3 PR②b B2 前瞻规则：synthetic=true 的注入行必须仍写正文，run task 取文路径取到锚点正文', async () => {
+  // 新口径（coach S2b，docs/design/coach.md §7.2）：`fetchUserTextTurns`（AI 改名上文 / 自动标题
+  // 降级链的取数面）按锚点 `synthetic` 过滤——教练督促这类平台替用户说的话**不许**进标题素材、
+  // 不算用户原话。但合成行的「写侧必须写正文」约束不能丢：§7.2 两个「不许动」之一是 run task
+  // 取文路径 `fetchInputTextByMessageId`（不许过滤）⇒ 改由它继续钉住：写侧若误写空串，这里先给出可诊断的空正文。
   const injected = {
     id: 'judge-1', session_id: SESSION_ID, run_id: RUN_1, seq: 2, role: 'user',
     content: 'judge 方向提示正文', synthetic: true, attachments: [],
   };
-  const pool = textPool({ messages: [injected], transcriptRows: [] });
+  const pool = textPool({
+    messages: [injected],
+    // 合成行同样有 `:input:<messageId>` 预写轮（postMessage 的 appendUserInputTurn 写），run task 取的就是它。
+    transcriptRows: [inputTranscriptRow({ sessionId: SESSION_ID, messageId: 'judge-1', text: 'judge 方向提示正文', round: 2 })],
+  });
 
+  const text = await fetchInputTextByMessageId(pool, { sessionId: SESSION_ID, messageId: 'judge-1' });
+  assert.equal(text, 'judge 方向提示正文', '合成行正文仍从 run task 取文路径取回（§7.2：该路径不过滤 synthetic）');
+
+  // 反面：`fetchUserTextTurns` 现在按 §7.2 过滤 synthetic ⇒ 同一条合成锚点不再从这条读取面出现。
   const turns = await fetchUserTextTurns(pool, { sessionId: SESSION_ID });
-  assert.deepEqual(turns.map((t) => [t.text, t.source]), [['judge 方向提示正文', 'anchor']],
-    '合成行正文来自锚点自身（不经投影、不算 legacy）');
+  assert.deepEqual(turns, [], '合成锚点被 fetchUserTextTurns 排除（§7.2：督促文本不进标题素材）');
 
   // 注：本用例原本还断言「历史上行也保留合成行正文」（fetchConversationTurns）；
-  // 该读取点已随 P3 PR③ 文本注入退役而删除，合成行正文约束由上面的 user 读取点继续钉住。
+  // 该读取点已随 P3 PR③ 文本注入退役而删除，合成行正文约束改由上面的 run task 取文路径继续钉住。
 });
 
 // ── issue #346（评审 #948 必修①）：**被取消的 user 锚点不许进文本读取面** ──

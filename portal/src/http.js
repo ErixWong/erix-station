@@ -54,6 +54,7 @@ import * as tlsCert from './tls-cert.js'; // #456：管理台证书生命周期�
 import * as delegation from './delegation.js'; // 子 run（delegation）读侧：名册 + 账本两个只读端点
 import * as macroRoutes from './macro-routes.js'; // #526：宏平台 HTTP 业务层（if 链只做「匹配+鉴权+转发」，不再撑大本文件）
 import { MacroError } from './macros.js'; // #526：宏域错误载体（httpStatus 自带在错误上，一处映射）
+import * as coachRoutes from './coach-routes.js'; // coach S3（工单 §5）：进度教练三端点的 HTTP 业务层（本文件只「匹配+鉴权+转发」，零 SQL）
 import * as market from './market.js'; // #595：能力市场（校验/安装面），本文件只做「匹配+鉴权+转发+审计」
 import * as mcpHubLib from './mcp-hub.js'; // #946 形态③ hub：平台侧 stdio MCP 进程池（本文件只做鉴权+审计+转发）
 import * as mcpCreds from './mcp-credentials.js'; // #946 阶段 3a：平台常驻条目的凭据管理面（只回是否已配、永不回读值）
@@ -1593,6 +1594,16 @@ async function routeApi(req, res, ctx, url) {
   if (req.method === 'POST' && /^\/api\/sessions\/([^/]+)\/ai-title$/.test(pathname)) {
     // issue #114：「AI 改名」——用户主动触发的一次性 LLM 调用（属主鉴权同 PATCH）。
     return handleAiTitle(req, res, ctx, decodeUuid(pathname.match(/^\/api\/sessions\/([^/]+)\/ai-title$/)[1]));
+  }
+  // ---- coach S3（工单 §5）：进度教练三端点（鉴权同 GET /api/sessions/:id，业务全在 coach-routes.js，本文件零 SQL）。----
+  const coachMatch = pathname.match(/^\/api\/sessions\/([^/]+)\/coach$/);
+  if (coachMatch) {
+    const coachSessionId = decodeUuid(coachMatch[1]);
+    if (req.method === 'GET') return handleGetCoach(req, res, ctx, coachSessionId);
+    if (req.method === 'PUT') return handlePutCoach(req, res, ctx, coachSessionId);
+  }
+  if (req.method === 'POST' && /^\/api\/sessions\/([^/]+)\/coach\/check$/.test(pathname)) {
+    return handlePostCoachCheck(req, res, ctx, decodeUuid(pathname.match(/^\/api\/sessions\/([^/]+)\/coach\/check$/)[1]));
   }
   // ---- #370：对话输入队列（portal.md §4.3a/§4.3b）。须在 /messages 之前注册（两条路径不同，
   // 显式排序只为表达「队列入口」与「直发入口」是两条通路，且队列入口的 409 语义更多）。
@@ -3628,6 +3639,40 @@ async function handleAiTitle(req, res, ctx, sessionId) {
     notify: internal.notifySessionEvents,
   });
   return sendJson(res, 200, { session: updated });
+}
+
+/**
+ * coach S3（工单 §5）：三个教练端点。均先 `requireSession`（登录门）⇒ 把属主 id 递给 coach-routes；
+ * 存活性/属主/归档的 404不泄露存在性由 coach-routes 里的 `fetchSession` 统一担（口径同 GET /api/sessions/:id）。
+ * 本文件**零 SQL**：GET 读 / PUT 写 / POST 立即检查全部转发给 coach-routes.js。
+ */
+async function handleGetCoach(req, res, ctx, sessionId) {
+  const session = await requireSession(req, ctx);
+  const out = await coachRoutes.getCoach(ctx.pool, { userId: session.user.id, sessionId });
+  return sendJson(res, 200, out);
+}
+
+async function handlePutCoach(req, res, ctx, sessionId) {
+  const session = await requireSession(req, ctx);
+  requireJson(req);
+  const body = await readJsonBody(req);
+  const out = await coachRoutes.updateCoach(ctx.pool, { userId: session.user.id, sessionId, body });
+  return sendJson(res, 200, out);
+}
+
+async function handlePostCoachCheck(req, res, ctx, sessionId) {
+  const session = await requireSession(req, ctx);
+  requireJson(req);
+  await readJsonBody(req); // 无体（空 JSON {}）；仍读掉保持行为一致
+  const out = await coachRoutes.checkCoach(ctx.pool, {
+    userId: session.user.id, sessionId,
+    // ⚠ 这里**不许**传 `notify: internal.notifySessionEvents`：教练循环的 `notify` 契约是
+    // 「写一条站内通知」（缺省 = `notifications.createNotification`），不是 SSE 推送。
+    // 传错的话 DONE / BLOCKED / degraded 的自动关通知会**静默丢失**（真机实测：disabled_reason 写对了、
+    // notifications 表里一行都没有）。SSE 那一路由 run_end / 消息本身承担。
+    config: ctx.config, log: ctx.log,
+  });
+  return sendJson(res, 200, out);
 }
 
 /**

@@ -506,12 +506,12 @@ COACH_VERDICT: DONE|CONTINUE|BLOCKED
 | 5 | `disabled_reason='user_stop'` | `user_stop` | 你按了停止 |
 | 6 | `disabled_reason='archived'` | `archived` | 会话已归档 |
 | 7 | `disabled_reason='degraded'` | `degraded` | 判定不可用（看 `last_error`） |
-| 8 | `now - ticked_at > 3 × 60s`（或 `ticked_at IS NULL`） | `degraded` | 循环没在跑（平台故障） |
-| 9 | `enabled` ∧ `judging_at` 在 5 分钟租约内 | `checking` | 判定中… |
+| 8 | `enabled` ∧ `judging_at` 在 5 分钟租约内 | `checking` | 判定中… |
+| 9 | `now - ticked_at > 3 × 60s`（或 `ticked_at IS NULL`） | `degraded` | 循环没在跑（平台故障） |
 | 10 | `enabled` ∧ `next_check_at > now` | `waiting` | 已武装，{n} 分钟后检查 |
 | 11 | `enabled` ∧ `next_check_at <= now` | `due` | 已武装，下一拍就判 |
 
-⚠ **健康位（第 8 行）看 `ticked_at` 的 60s 心跳，不看 `checked_at`**：正常等 20 分钟的会话 `checked_at` 可能很旧，
+⚠ **健康位（第 9 行）看 `ticked_at` 的 60s 心跳，不看 `checked_at`**：正常等 20 分钟的会话 `checked_at` 可能很旧，
 但 `ticked_at` 每拍都新（§3 字段纪律）。这一行就是 `09` §2 那张四态表里"水位线陈旧 = 循环没跑"的那一格，
 只是把水位线换成了**每拍都写**的那一个。
 
@@ -555,8 +555,9 @@ npm run check:agents-hotlayer  # 只在改 AGENTS.md 时需要
 
 ### 13.3 真机验收（**判定用桩**，不许靠"让模型恰好判 CONTINUE"）
 
-判定器是注入缝：`COACH_JUDGE_STUB=done|continue|blocked|garbage` **只在 `NODE_ENV !== 'production'` 时生效**，
-生效时面板状态里明写"判定：stub"（不许让人把桩当成真判官）。真机六步全部用桩跑，**另加一步真模型 smoke**（不要求特定判定）。
+判定器是注入缝：`COACH_JUDGE_STUB=done|continue|blocked|garbage` **且** `ERIX_COACH_ALLOW_STUB=1` 才生效
+（两个都要；显式旗标而不是看 `NODE_ENV`——容器里 `NODE_ENV=production` 恒真，拿它当门等于真机验收用不了桩）。
+生效时面板状态里明写"判定：stub"（不许让人把桩当成真判官）。真机六步全部用桩跑**另加一步真模型 smoke**（不要求特定判定）。
 
 1. 开一个会话 → 点开关 → 面板显示"已武装 · N 分钟后检查"。
 2. `COACH_JUDGE_STUB=continue` → 点「现在检查一次」→ 会话里出现一条**系统注入**样式的督促，`last_activity_at` 没变，

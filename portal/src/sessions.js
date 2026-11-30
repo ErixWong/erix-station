@@ -18,6 +18,9 @@ import {
 import { collectTranscriptFacts, projectSessionMessages } from './session-view.js';
 import { projectTranscriptForDisplay } from './display-projection.js';
 import { fetchUserTextTurns } from './session-text.js';
+// coach S3：会话 DTO 的 `coach` 键由 coach.js 的纯逻辑派生（deriveCoachState / effectiveIntervalMs）。
+// ⚠ coach.js 是**零 import 叶子**，本文件引它不构成任何环（coach-routes.js 反过来引本文件，方向单向）。
+import { deriveCoachState, effectiveIntervalMs, COACH_DEFAULT_INTERVAL_MS } from './coach.js';
 // issue #596 片 A：手工改名的 system 从 `platform_prompts` 取（每次现读、无缓存 ⇒ 保存后下一次改名就生效）。
 import { resolveEffectiveTitlePrompt } from './platform-prompts.js';
 import { appendUserInputTurn } from './transcript-store.js';
@@ -393,6 +396,88 @@ export async function createSession(pool, { userId, projectId, title, model, con
   return rowToSession(res.rows[0]);
 }
 
+/** coach DTO 里的时间戳一律出 ISO 字符串（无 ⇒ null）；Date / ISO 串 / epoch ms 都能吃。 */
+function coachIso(v) {
+  if (v == null) return null;
+  const n = v instanceof Date ? v.getTime() : (typeof v === 'number' ? v : Date.parse(String(v)));
+  return Number.isFinite(n) ? new Date(n).toISOString() : null;
+}
+/** coach DTO 派生要毫秒数喂 deriveCoachState（Number(ISO 串)=NaN 会把闸算错，故先归一）。 */
+function coachMs(v) {
+  if (v == null) return null;
+  const n = v instanceof Date ? v.getTime() : (typeof v === 'number' ? v : Date.parse(String(v)));
+  return Number.isFinite(n) ? n : null;
+}
+
+/**
+ * 进度教练 DTO（工单 §3，逐键；三处读侧——GET /coach、PUT /coach、GET /sessions/:id 的 `session.coach`——**共用这一份形状**）。
+ *
+ * - `coach` 缺省（无 `session_coach` 行）⇒ 全默认「关」形状，**不建行**：
+ *   `{enabled:false, interval_ms:1200000, state:'off', nudge_count:0, 其余 null}`。
+ * - `state` 是**派生值**（`deriveCoachState`，设计稿 §11），不是列。
+ * - `next_check_at` = 最后终态 run 的 `ended_at` + `effectiveIntervalMs(coach)`；无 run ⇒ null。
+ *   （传入的 `lastRunEndedAt` 来自读侧那条 LEFT JOIN LATERAL 的 `last_run_ended_at`。）
+ */
+export function buildCoachDto({ coach, lastRunEndedAt, now } = {}) {
+  const nowMs = coachMs(now) ?? Date.now();
+  if (!coach) {
+    return {
+      enabled: false, interval_ms: COACH_DEFAULT_INTERVAL_MS, state: 'off', nudge_count: 0,
+      checked_at: null, ticked_at: null, nudged_at: null, next_check_at: null,
+      last_verdict: null, last_advice: null, last_error: null, disabled_reason: null,
+    };
+  }
+  const endedAt = coachMs(lastRunEndedAt);
+  const nextMs = endedAt == null ? null : endedAt + effectiveIntervalMs(coach);
+  return {
+    enabled: coach.enabled === true,
+    interval_ms: coach.interval_ms ?? COACH_DEFAULT_INTERVAL_MS,
+    state: deriveCoachState({
+      coach: {
+        ...coach,
+        judging_at: coachMs(coach.judging_at),
+        ticked_at: coachMs(coach.ticked_at),
+        created_at: coachMs(coach.created_at),
+      },
+      now: nowMs,
+      nextCheckAt: nextMs,
+    }),
+    nudge_count: Number(coach.nudge_count) || 0,
+    checked_at: coachIso(coach.checked_at),
+    ticked_at: coachIso(coach.ticked_at),
+    nudged_at: coachIso(coach.nudged_at),
+    next_check_at: nextMs == null ? null : new Date(nextMs).toISOString(),
+    last_verdict: coach.last_verdict ?? null,
+    last_advice: coach.last_advice ?? null,
+    last_error: coach.last_error ?? null,
+    disabled_reason: coach.disabled_reason ?? null,
+  };
+}
+
+/**
+ * 读一个会话的教练 DTO（**单条查询**：coach 行 LEFT JOIN LATERAL 最后终态 run 的 `ended_at`）。
+ * 无 `session_coach` 行 ⇒ 0 行 ⇒ 默认「关」DTO，**不建行**（设计稿 §3 / 工单 §3）。
+ * 不做属主校验（getSession 已先 `fetchSession` 挡过）；coach-routes 的 GET 侧同用本函数。
+ */
+export async function fetchCoachDto(pool, sessionId, { now } = {}) {
+  const res = await pool.query(
+    `SELECT c.enabled, c.interval_ms, c.nudge_count, c.fail_count,
+            c.checked_at, c.ticked_at, c.nudged_at, c.judging_at,
+            c.last_verdict, c.last_advice, c.last_error, c.disabled_reason,
+            r.ended_at AS last_run_ended_at
+       FROM session_coach c
+       LEFT JOIN LATERAL (
+         SELECT ended_at FROM runs
+          WHERE session_id = c.session_id AND status IN ('finished','failed')
+          ORDER BY queued_at DESC LIMIT 1
+       ) r ON true
+      WHERE c.session_id = $1`,
+    [sessionId],
+  );
+  const coach = res?.rows?.[0] ?? null;
+  return buildCoachDto({ coach, lastRunEndedAt: coach?.last_run_ended_at ?? null, now });
+}
+
 /**
  * GET /api/sessions/:id —— 会话详情 + 消息列表 + last_seq + active_run_id（§4.1 ChatSession 契约）。
  * 消息 keyset 分页（§1.3）：默认/无 cursor 取**最新** limit 条（升序返回）；cursor=更早一批的最小 seq，取 seq < cursor 的最新一批。
@@ -517,6 +602,9 @@ export async function getSession(
       // 别把两者「统一」成同一种缺席语义。数据源是同一趟 `transcript_rounds` 扫描（`collectTranscriptFacts`
       // 派生），**不受 `messages` 的 LIMIT 窗口限制** ⇒ 折叠落在窗口之外前端也收得到。每项口径复用 `folded.facts`。
       folds: facts.folds,
+      // coach S3（工单 §3）：教练状态 DTO。派生值 + 无行=关不建行，见 buildCoachDto / docs/api/portal.md §4。
+      // 属主/存在性/归档已由上面的 fetchSession 挡过（404 不泄露存在性）；无 coach 行 ⇒ 默认「关」DTO，绝不因此报错。
+      coach: await fetchCoachDto(pool, sessionId, { now: Date.now() }),
     },
     messages: projection,
     last_seq: Number(s.last_seq),
@@ -832,6 +920,14 @@ export async function archiveSession(pool, { userId, sessionId }) {
       throw new SessionError('run_in_progress', 'session has an active run', { httpStatus: 409 });
     }
     await client.query(`UPDATE chat_sessions SET status = 'archived', updated_at = now() WHERE id = $1`, [s.id]);
+    // coach S2b ⑤（§6.1/§7.5）：会话归档 ⇒ 关教练（同 ④ 的理由：run 终态反推不出用户意图）。
+    // 同一事务、COMMIT 之前；会话没有 coach 行 ⇒ 零行更新（合法）。
+    await client.query(
+      `UPDATE session_coach
+          SET enabled = false, disabled_reason = 'archived', nudge_count = 0, updated_at = now()
+        WHERE session_id = $1 AND enabled`,
+      [s.id],
+    );
     await client.query('COMMIT');
     return { archived: true };
   } catch (err) {
@@ -882,6 +978,11 @@ export async function postMessage(pool, {
   //    分槽 ⇒ 必须原样透传、不许包一层。缺省 `null` ⇒ 只过第一道（绑定存在性，三处调用方都硬拦），
   //    与「网关不可达一律放行」同一取向；既有调用方与测试的调用形式一字不改（新增量有默认值）。
   llmGateway = null,
+  // coach S2b ①（docs/design/coach.md §7.1）：`synthetic` = 本次是「平台替用户说的话」（合成锚点行，
+  // 如教练督促），默认 false ⇒ 既有调用方（http 人发消息）行为逐字不变。true 时：messages 写正文
+  // （合成行在 transcript 无对应轮次，读侧取锚点自身）、不回写 users.last_activity_at（见下方守卫）、
+  // 响应体回显 synthetic: true。
+  synthetic = false,
 }) {
   // 体校验（与 handlePostMessage 的前置校验同一函数；此处兜底，保证直接调用者也拿不到非法数据）
   const valid = validateMessageBody({ content, attachments });
@@ -970,21 +1071,40 @@ export async function postMessage(pool, {
     //    节流会把「12:00:03 他说过一句」抹成「12:00:00 他说过话」，而这一列存在的唯一理由就是「他什么时候说的这句话」。
     //  ③ **登录 / run 生命周期 / 改名 / 归档都不写它** ⇒ 它**允许比 `last_login_at` 旧**
     //    （登录了但一句话没说）。那是设计意图，别「顺手」在别处补写。
-    await client.query(`UPDATE users SET last_activity_at = now() WHERE id = $1`, [userId]);
+    // coach S2b ①：本列语义是「用户按下发送那一刻」（见上方三条红线 ①②③）——合成行是**平台替用户
+    // 说的话**，不是人真的拍了发送，故加守卫：只有 `synthetic !== true` 才写。位置**不挪**：仍在同一
+    // client、同一事务、紧贴上面 seq 分配旁（红线 ①），只是从无条件改为条件，绝不挪到别处或另开连接。
+    // ⚠ 判据是**两个字段的并集**（评审 #6）：`synthetic: true` 是本次新加的显式标记，但宏任务
+    // （`macro-scheduled.js:201`）/ 只读审查（`macro-dispatcher.js:288`）/ 宏回灌（`macro-review.js:451`）
+    // 这些**既有**平台调用只传 `triggerKind: 'synthetic'`、不传 `synthetic` ⇒ 只看 `synthetic` 会把它们
+    // 漏掉，它们今天仍在把「平台起的任务」记成「用户活跃」。两个都看，才覆盖全部平台调用方。
+    if (synthetic !== true && triggerKind !== 'synthetic') {
+      await client.query(`UPDATE users SET last_activity_at = now() WHERE id = $1`, [userId]);
+    }
     // P3 PR②b B2（docs/design/conversation-state.md §6）：**停止正文双写**——`messages` 降级为纯锚点行。
     // `content` 恒写空串：用户输入的文本真相已由下方 `appendUserInputTurn` 落在 `transcript_rounds`，
     // 读侧（`session-view.js` / `session-text.js`）一律从官方投影取文，本列对**新行**不再有语义。
     // 列本身仍是 `text NOT NULL`（不改 DDL），故写 `''`。
-    // 前瞻性例外（尚未实现，约束先钉住）：**合成行（`synthetic = true`，宿主注入的 judge/wrapup 之类）
-    // 必须继续写正文**——它在 transcript 里没有对应轮次，读侧取的就是锚点自身文本
+    // 前瞻性例外（coach S2b ① 已实现）：**合成行（`synthetic = true`，平台替用户说的话，如教练督促）
+    // 必须写正文**——它在 transcript 里没有对应轮次，读侧取的就是锚点自身文本
     // （`session-view.js` 的 `anchor.synthetic === true` 分支 + `session-text.js` 的 `CASE WHEN synthetic`）。
-    // 本路径（POST 用户消息）恒为非合成行，故可无条件写空串。
-    const msg = await client.query(
-      `INSERT INTO messages (session_id, seq, role, content, attachments)
-       VALUES ($1, $2, 'user', '', $3)
-       RETURNING id, seq, role, content, attachments, created_at`,
-      [s.id, seq, JSON.stringify(safeAttachments)],
-    );
+    // 本路径：非合成 ⇒ **逐字沿用现状 SQL**（`content` 恒写空串字面量、入参只有锚点元数据），
+    // 既有判据（session-title.test.js:417 「VALUES ($1,$2,'user','',$3)」 + 参数不含正文）才不被惊动；
+    // 合成 ⇒ 另走一条带 `synthetic` 列、`content` 取锚点自身 `safeContent` 的 INSERT。
+    const syntheticRow = synthetic === true;
+    const msg = syntheticRow
+      ? await client.query(
+          `INSERT INTO messages (session_id, seq, role, content, synthetic, attachments)
+           VALUES ($1, $2, 'user', $4, true, $3)
+           RETURNING id, seq, role, content, synthetic, attachments, created_at`,
+          [s.id, seq, JSON.stringify(safeAttachments), safeContent],
+        )
+      : await client.query(
+          `INSERT INTO messages (session_id, seq, role, content, attachments)
+           VALUES ($1, $2, 'user', '', $3)
+           RETURNING id, seq, role, content, attachments, created_at`,
+          [s.id, seq, JSON.stringify(safeAttachments)],
+        );
 
     // P3 契约①（erix-agent 0.15.0 起，写侧由引擎 appendUserTurn 承担）：同事务先将用户输入
     // 落入 session transcript，再创建/入队 run。round 推导（复用现有最大 round，空=0）、
@@ -1101,7 +1221,7 @@ export async function postMessage(pool, {
         // 气泡（portal.md §4.3），写空串会让刚发出的消息渲染成空气泡。此处不违反「不读 messages.content」：
         // 它是调用方刚提交的入参，且下一句 `appendUserInputTurn` 已把它写入 transcript（文本真相）。
         content: safeContent,
-        synthetic: false,
+        synthetic: syntheticRow,
         attachments: safeAttachments,
         created_at: msg.rows[0].created_at?.toISOString?.() ?? msg.rows[0].created_at,
       },
@@ -1299,6 +1419,18 @@ export async function stopSession(pool, { userId, sessionId, notify }) {
       }
       res = replay.rows;
     }
+
+    // coach S2b ④（docs/design/coach.md §6.1/§7.5）：用户按停止 ⇒ 关教练，落在**同一个收口事务内**
+    // （COMMIT 之前，紧贴上面 runs 的收口）。为什么不能从 run 终态反推：`termination.reason='aborted'`
+    // 不唯一指向用户意图——offboarding（offboarding.js:177-185）、重建、lease 丢失都会写 aborted；
+    // 只有这个**用户面动作**才算「你按了停止」。会话没有 coach 行 ⇒ 零行更新（合法，不是错误）。
+    await client.query(
+      `UPDATE session_coach
+          SET enabled = false, disabled_reason = 'user_stop', nudge_count = 0, updated_at = now()
+        WHERE session_id = $1 AND enabled`,
+      [s.id],
+    );
+
     await client.query('COMMIT');
     // SSE 推送必须在 COMMIT **之后**（同 finishRun / postMessage 的 `onSessionTitle`）：
     // 先于落库到达客户端会让前端重取到未提交的旧状态。事件不推也不影响已落库的终态（尽力而为）。
