@@ -697,7 +697,8 @@ test('#946 3a 判据④ secrets 写入路径不许给 platform 条目写值（�
     calls.push({ sql: String(sql), params });
     const text = String(sql);
     if (/^(BEGIN|COMMIT|ROLLBACK)$/.test(text)) return { rows: [] };
-    // 声明查询发生在事务**之前**（`declared` 映射），必须放行，否则测的就不是拦截本身
+    // #946 剩余缺口：声明查询现在发生在事务**之内**（`FOR UPDATE` 之后），仍必须放行——
+    // 本格钉的是 resident 拦截，声明读返回什么不影响它（API_TOKEN 本就声明了）。
     if (/FROM capability_params WHERE item_id/.test(text)) {
       return { rows: [{ name: 'API_TOKEN', kind: 'secret' }] };
     }
@@ -820,4 +821,94 @@ test('#946 3b 启用闸（fail-closed）：retired 的平台条目查不到凭�
     config: {},
   });
   assert.deepEqual(missing, ['API_TOKEN'], `fail-closed：查不到条目 ⇒ 必填槽全缺，实际 ${JSON.stringify(missing)}`);
+});
+
+// ---------------------------------------------------------------------------
+// #946 剩余缺口：`setSlotValues` 的**槽位声明读取必须在事务内、且在 `FOR UPDATE` 之后**。
+// 旧写法在事务外读声明 ⇒ 读完到写入之间若 `updateItem`/删声明把某槽位删掉，写值会撞
+// `capability_param_values` 的复合外键 (item_id,name)→capability_params ON DELETE CASCADE
+// ⇒ Postgres 23503（500，带 SQL 细节），而不是干净的 capability_slot_invalid（400）。
+// 三格：①顺序（读声明在锁之后、BEGIN 之后、COMMIT 之前）；②过期声明（锁内读不到该槽
+// ⇒ 400 capability_slot_invalid 且零写）；③正常路径回归（写入照旧、changed 对、null 走 DELETE）。
+// ---------------------------------------------------------------------------
+
+/**
+ * 记账型假 pool：`pool.query` 与 `client.query` 共用同一函数（与 `McpFake` 同源的
+ * 单连接语义），所有语句按发生顺序记进 `calls`；写语句（开头 INSERT/UPDATE/DELETE）另记进
+ * `writes`，`allowWrites:false` 时**记账后抛**（证明零写，而非假设）。resident 默认非 platform。
+ */
+function declTxPool({ declared, resident = null, allowWrites = true }) {
+  const calls = [];
+  const writes = [];
+  const query = async (sql, params) => {
+    const text = String(sql);
+    calls.push({ sql: text, params });
+    if (/^(BEGIN|COMMIT|ROLLBACK)$/.test(text)) return { rows: [] };
+    if (/SELECT name, kind FROM capability_params WHERE item_id/.test(text)) {
+      return { rows: declared.map((d) => ({ name: d.name, kind: d.kind })) };
+    }
+    if (/SELECT manifest->>'resident'/.test(text)) return { rows: [{ resident }] };
+    if (/^\s*(INSERT|UPDATE|DELETE)\b/i.test(text)) {
+      writes.push({ sql: text, params });
+      if (!allowWrites) throw new Error(`不该发生写语句：${text.slice(0, 60)}`);
+      return { rows: [] };
+    }
+    throw new Error(`未预期 SQL：${text.slice(0, 70)}`);
+  };
+  return { calls, writes, pool: { query, connect: async () => ({ query, release: () => {} }) } };
+}
+
+test('#946 声明读取在事务内：读 capability_params 必须排在 FOR UPDATE 之后、BEGIN 之后、COMMIT 之前', async () => {
+  const { calls, pool } = declTxPool({ declared: [{ name: 'A', kind: 'secret' }] });
+  await setSlotValues({ pool, itemId: 'item-1', scope: 'global', values: { A: 'v' } });
+
+  const iBegin = calls.findIndex((c) => /^BEGIN$/.test(c.sql));
+  const iLock = calls.findIndex((c) => /FOR UPDATE/.test(c.sql));
+  const iDecl = calls.findIndex((c) => /FROM capability_params WHERE item_id/.test(c.sql));
+  const iCommit = calls.findIndex((c) => /^COMMIT$/.test(c.sql));
+
+  assert.ok(iBegin >= 0, '必须 BEGIN');
+  assert.ok(iLock >= 0, '必须锁条目行 FOR UPDATE');
+  assert.ok(iDecl >= 0, '必须读声明 SELECT');
+  assert.ok(iCommit >= 0, '必须 COMMIT');
+  assert.ok(iBegin < iDecl, `读声明必须在 BEGIN 之后（事务内）：begin@${iBegin} decl@${iDecl}`);
+  assert.ok(iLock < iDecl, `读声明必须在 FOR UPDATE 之后（锁内）：lock@${iLock} decl@${iDecl}`);
+  assert.ok(iDecl < iCommit, `读声明必须在 COMMIT 之前：decl@${iDecl} commit@${iCommit}`);
+  // 锁的行必须是 capability_items.id（与 updateItem 的 FOR UPDATE 同一行，才能与「删声明」互斥）。
+  const lockSql = calls[iLock].sql;
+  assert.ok(/FROM capability_items WHERE id = \$1 FOR UPDATE/.test(lockSql), '锁的必须是 capability_items.id 行');
+});
+
+test('#946 过期声明：事务内读不到要写的槽 ⇒ capability_slot_invalid（400）且零写，不是 23503 外键 500', async () => {
+  // 声明里**没有** GONE（模拟「刚被别的请求 updateItem/删声明拿掉」）；任何写都记账后抛。
+  const { calls, writes, pool } = declTxPool({
+    declared: [{ name: 'A', kind: 'secret' }],   // 声明里没有 GONE
+    allowWrites: false,
+  });
+  const err = await expectErr(setSlotValues({ pool, itemId: 'item-1', scope: 'global', values: { GONE: 'SENTINEL-X' } }));
+  assert.equal(err.code, 'capability_slot_invalid', `必须报 capability_slot_invalid（而不是外键 500），实际 ${err.code}`);
+  assert.equal(err.details?.reason, 'undeclared', `reason 应为 undeclared，实际 ${JSON.stringify(err.details)}`);
+  assert.equal(err.httpStatus, 400, `必须 400，实际 ${err.httpStatus}`);
+  assert.ok(!String(err.message).includes('SENTINEL-X'), '错误消息不得含值');
+  assert.equal(writes.length, 0, `零写：${writes.map((w) => w.sql.slice(0, 40))}`);
+  assert.ok(calls.some((c) => /FOR UPDATE/.test(c.sql)), '仍然先锁行再读声明（与声明同锁）');
+});
+
+test('#946 正常路径回归：声明齐全的非 platform 条目 ⇒ 写入成功、changed 计数对、null 仍走 DELETE', async () => {
+  const { calls, writes, pool } = declTxPool({
+    declared: [{ name: 'A', kind: 'secret' }, { name: 'B', kind: 'config' }],
+  });
+  const res = await setSlotValues({ pool, itemId: 'item-1', scope: 'global', values: { A: 'va', B: null } });
+  assert.equal(res.changed, 2, 'changed 应为 2（一个写值 + 一个删除）');
+  assert.equal(res.scope, 'global');
+  assert.equal(res.fde_id, null);
+  assert.ok(calls.some((c) => /^COMMIT$/.test(c.sql)), '正常路径必须 COMMIT');
+
+  const ins = writes.filter((w) => /^\s*INSERT\b/i.test(w.sql));
+  const del = writes.filter((w) => /^\s*DELETE\b/i.test(w.sql));
+  assert.equal(ins.length, 1, 'A 应有一次 INSERT');
+  assert.equal(del.length, 1, 'B=null 应走一次 DELETE');
+  assert.ok(ins[0].params.includes('A'), 'INSERT 针对槽 A');
+  assert.ok(ins[0].params.includes('va'), 'INSERT 写入 A 的值');
+  assert.ok(del[0].params.includes('B'), 'DELETE 针对槽 B');
 });
