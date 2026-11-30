@@ -196,3 +196,40 @@ describe('⑤「加载更多」：走后端 keyset，不满页时隐藏', () => 
     expect(wrapper.find('[data-test="audit-load-more"]').exists()).toBe(false);
   });
 });
+
+/** 最后一次审计请求的 query（供时间区间用例断言）。 */
+function lastAuditQuery(fetchMock: ReturnType<typeof vi.fn>): URLSearchParams {
+  const calls = auditCalls(fetchMock);
+  return new URL(String(calls[calls.length - 1][0]), 'http://x').searchParams;
+}
+
+describe('⑦ 时间区间（#946 ④）：服务端过滤、清游标从第一页重拉', () => {
+  it('时间区间 ⇒ 服务端过滤：from/to 以 ISO 发出，且清掉游标从第一页重拉', async () => {
+    const { wrapper, fetchMock } = await mountAndOpenAudit((url) => {
+      if (url.startsWith(AUDIT_PATH)) return jsonResponse(200, { items: PAGE.items, next_before: '41' });
+      return undefined;
+    });
+    // 首屏不带时间参数
+    expect(auditCalls(fetchMock)[0][0]).not.toContain('from=');
+
+    const from = wrapper.get('[data-test="audit-from"]');
+    await from.setValue('2026-01-02T03:04');
+    await from.trigger('change');
+    await flushPromises();
+    let qs = lastAuditQuery(fetchMock);
+    expect(qs.get('from')).toBe(new Date('2026-01-02T03:04').toISOString());
+    expect(qs.get('to')).toBeNull();
+    expect(qs.has('before')).toBe(false);
+
+    const to = wrapper.get('[data-test="audit-to"]');
+    await to.setValue('2026-01-03T00:00');
+    await to.trigger('change');
+    await flushPromises();
+    qs = lastAuditQuery(fetchMock);
+    expect(qs.get('from')).toBe(new Date('2026-01-02T03:04').toISOString());
+    expect(qs.get('to')).toBe(new Date('2026-01-03T00:00').toISOString());
+    expect(qs.has('before')).toBe(false);
+    // 表格仍然渲染（时间过滤不破坏渲染）
+    expect(wrapper.findAll('[data-test="audit-row"]').length).toBe(PAGE.items.length);
+  });
+});

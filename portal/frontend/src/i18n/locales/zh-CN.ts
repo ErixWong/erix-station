@@ -988,6 +988,8 @@ export const zhCN = {
       loadMore: '加载更多',
       loading: '加载中…',
       detailsLabel: '详情',
+      fromLabel: '起始时间',
+      toLabel: '结束时间',
     },
     navGroup: {
       usersSeats: '用户与工位',
