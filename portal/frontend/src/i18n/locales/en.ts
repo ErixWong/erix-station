@@ -2232,7 +2232,7 @@ export const en = {
     },
     tip: {
       partial: 'This result is incomplete: anything unchecked counts as unknown, not as wrapped up.',
-      partialWithRed: 'This red is a real finding (what was seen is genuinely not saved), but some directories were not scanned, so there may be more problems not yet named.',
+      partialWithRed: 'This red is a real finding (what was seen is genuinely not saved). The check did not finish (too many directories, or some repo could not be judged), so more may be unnamed.',
       truncatedRepos: 'Too many repositories: {count} more directories were not checked.',
       gitUnavailable: 'The server has no git, so uncommitted and untracked cannot be judged.',
       greenHonest: 'Green means matching the remote as your machine knows it; pushes your colleagues made that you have not fetched stay invisible here.',

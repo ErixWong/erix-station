@@ -394,6 +394,37 @@ test('深度 2 的仓库要被看见（root/a/b/.git 脏 ⇒ 红，#494）', asy
   assert.equal(r.partial, false, '深度上限以内 ⇒ 不是 partial');
 });
 
+test('深度 2 的候选目录也要计入预算（预算在 10 次 now() 后到期 ⇒ partial 必须为 true）', async () => {
+  // 评审 `cp-2611301421-p74ugm` 必修：预算检查原先在深度判断**之后**，深度 2 的候选目录
+  // 全都不计入 visited/deadline ⇒ 一个深度 1 目录里塞十万个子目录也不会触发预算。
+  // ⚠ 判据要能区分两种实现：预算在 **第 10 次 now()** 到期。
+  //   · 深度 2 候选也计数 ⇒ 40 个候选会很快把预算吃光 ⇒ partial=true；
+  //   · 不计数（旧实现）⇒ 整个发现过程只调 2~3 次 now() ⇒ partial=false。
+  const { root, projects } = tmpUserspace();
+  const { dir } = makeSyncedRepo(projects, 'p1');
+  const wide = path.join(dir, 'wide'); // 深度 1
+  fs.mkdirSync(wide, { recursive: true });
+  for (let i = 0; i < 40; i += 1) fs.mkdirSync(path.join(wide, `d${i}`), { recursive: true }); // 深度 2 候选
+  let calls = 0;
+  const now = () => (calls++ < 10 ? 1_000_000 : 1_000_000 + 10 ** 9);
+  const r = await light(root, '~/projects/p1', { now });
+  assert.equal(r.partial, true, '深度 2 的候选目录必须计入预算（否则这条永远是 false）');
+});
+
+test('发现阶段就 partial 且一个仓库都没找到 ⇒ partial 如实为 true（不把"没找到"说成"不存在"）', async () => {
+  // 评审 `cp-2611301421-p74ugm` 必修：`found.length === 0` 分支原先硬写 `partial: false`。
+  // 这里让预算在 **第 3 次 now()** 就到期（1=startedAt、2=deadline、3=第一个子目录）。
+  const { root, projects } = tmpUserspace();
+  const dir = path.join(projects, 'p1'); // 根没有 .git
+  fs.mkdirSync(dir, { recursive: true });
+  for (let i = 0; i < 40; i += 1) fs.mkdirSync(path.join(dir, `d${i}`), { recursive: true });
+  let calls = 0;
+  const now = () => (calls++ < 2 ? 1_000_000 : 1_000_000 + 10 ** 9);
+  const r = await light(root, '~/projects/p1', { now });
+  assert.equal(r.reason, 'no_repo');
+  assert.equal(r.partial, true, '预算耗尽时不许宣称"确实没有仓库"');
+});
+
 test('深度 3 的仓库不被发现（root/a/b/c/.git 脏 ⇒ 不算红，且 partial 必须 false，#494）', async () => {
   const { root, projects } = tmpUserspace();
   const { dir } = makeSyncedRepo(projects, 'p1'); // 根仓库干净已推送 ⇒ 本应绿

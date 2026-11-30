@@ -333,11 +333,14 @@ function discoverRepos(rootAbs, { budgetMs, maxDirs, now }) {
       const childRel = rel ? `${rel}/${e.name}` : e.name;
       // 深度 2 及以内的仓库都被发现（childDepth ≤ SCAN_MAX_DEPTH）。
       if (hasDotGit(childAbs)) found.push({ abs: childAbs, rel: childRel });
-      // 深度上限：只有 childDepth < SCAN_MAX_DEPTH 的目录才入队（即只 readdir 深度 0/1），
-      // 深度 2 的目录发现到就停、不再往里看 ⇒ 深度 3 不可见。这是范围边界，**不记 partial**。
-      if (childDepth >= SCAN_MAX_DEPTH) continue;
+      // ⚠ 预算检查必须**先于**深度判断（评审 `cp-2611301421-p74ugm` 必修）：
+      //   深度 2 的候选目录也要算进 `visited`/deadline——否则一个深度 1 目录里有十万个子目录时，
+      //   我们对每一个都 stat 一次 `.git` 却永不触发预算 ⇒ "预算"名存实亡（`partial` 也不会置）。
       if (now() > deadline || visited >= maxDirs) { partial = true; break; }
       visited++;
+      // 深度上限：只有 childDepth < SCAN_MAX_DEPTH 的目录才入队（即只 readdir 深度 0/1），
+      // 深度 2 的目录发现到就停、不再往里看 ⇒ 深度 3 不可见。这是范围边界，**不记** `partial`。
+      if (childDepth >= SCAN_MAX_DEPTH) continue;
       queue.push({ abs: childAbs, rel: childRel, depth: childDepth });
     }
   }
@@ -407,7 +410,9 @@ export async function getGitLight({ userSpaceRoot, fdeName, cwd, gitBin = 'git',
       outer_repo: outer,
       repos: [],
       counts: { red: 0, yellow: 0, grey: 0, green: 0 },
-      partial: false,
+      // 评审 `cp-2611301421-p74ugm` 必修：发现阶段就已经 `partial`（预算耗尽）时，
+      // 不能对外宣称"确实没有仓库"——那会把"没找到"说成"不存在"。
+      partial,
       git_available: true,
       truncated_repos: 0,
       checked_at: new Date(now()).toISOString(),

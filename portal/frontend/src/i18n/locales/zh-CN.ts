@@ -2223,7 +2223,7 @@ export const zhCN = {
     },
     tip: {
       partial: '这是没检查完的结果：未检查的部分按未知处理，不得当成已收工。',
-      partialWithRed: '这个红是亲眼看见的（看到的确实没落地），但另有目录没扫完，可能还有没被点到名的。',
+      partialWithRed: '这个红是亲眼看见的（看到的确实没落地）；本次检查没走完（目录太多、或某个仓库没判完），可能还有没被点到名的。',
       truncatedRepos: '仓库太多，另有 {count} 个目录没检查。',
       gitUnavailable: '服务端没有 git，未提交与未跟踪判不了。',
       greenHonest: '绿只表示与你已知的远端一致；同事推过而你还没 fetch 到的东西，这里看不见。',
