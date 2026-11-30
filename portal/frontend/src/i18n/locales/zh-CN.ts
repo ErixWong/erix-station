@@ -2397,6 +2397,7 @@ export const zhCN = {
       blocked: '教练 · 卡住了',
       userStop: '教练 · 你按了停止',
       degraded: '教练 · 判定不可用',
+      escalated: '教练 · 督促到上限了',
       archived: '教练 · 已归档',
     },
     // 可见文案的拆法（§10.1「一个 pill、两个点击区」）：左半只放品牌词（开关），右半放状态词/倒计时（开面板）。
@@ -2410,6 +2411,7 @@ export const zhCN = {
       blocked: '· 卡住了',
       userStop: '· 你按了停止',
       degraded: '· 判定不可用',
+      escalated: '· 督促到上限了',
       archived: '· 已归档',
     },
     // 判定给的那一句（§5.3 的四个 verdict）：面板状态格里「判「还有活」」插的就是它。

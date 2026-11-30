@@ -2409,6 +2409,7 @@ export const en = {
       blocked: 'Coach · stuck',
       userStop: 'Coach · you stopped it',
       degraded: 'Coach · judging unavailable',
+      escalated: 'Coach · nudges hit the limit',
       archived: 'Coach · archived',
     },
     // How the visible text splits (§10.1: one pill, two click targets): the left half carries only the
@@ -2423,6 +2424,7 @@ export const en = {
       blocked: '· stuck',
       userStop: '· you stopped it',
       degraded: '· judging unavailable',
+      escalated: '· nudges hit the limit',
       archived: '· archived',
     },
     // The one sentence the judge returns (§5.3's four verdicts); the panel's state row interpolates it.
