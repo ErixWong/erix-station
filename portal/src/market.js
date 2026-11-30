@@ -1808,17 +1808,10 @@ export async function setSlotValues({ pool, itemId, actorId = null, scope = 'glo
     // 锁内读声明（#946 剩余缺口）：必须排在上面那条 `FOR UPDATE` **之后**——见函数头注释。
     const declared = new Map((await client.query(
       'SELECT name, kind FROM capability_params WHERE item_id = $1', [itemId])).rows.map((r) => [r.name, r.kind]));
-    if (residentRow.rows?.[0]?.resident === 'platform') {
-      throw new MarketError(
-        '平台常驻条目的值只放平台凭据文件，不进库（用 /api/admin/mcp/credentials 设置）',
-        {
-          code: 'capability_resident_conflict', httpStatus: 400,
-          details: { field: 'values', resident: 'platform', item: itemId },
-          en: 'platform-resident entries keep their values in platform credential files, not in the database',
-        },
-      );
-    }
-    // 校验（#946：语义一字不变，只是从锁外搬进锁内）。顺序：resident 判定之后、写值之前。
+    // 校验（#946：语义一字不变，只是从锁外搬进锁内）。⚠ **顺序必须是「先校验、后 resident 判定」**——
+    //   原先校验在事务外、resident 判定在事务内，所以「platform 条目 + 未声明槽/非字符串值」报的是
+    //   `capability_slot_invalid`（字段错）。搬家时若把 resident 判定提到前面，这类请求会变成
+    //   `capability_resident_conflict`（评审 `cp-2611301545-gquge9` 必修）⇒ 对外错误码语义被改。
     for (const [name, raw] of Object.entries(values)) {
       if (!declared.has(name)) {
         throw new MarketError(`条目没有声明槽位 "${name}"`, {
@@ -1834,6 +1827,17 @@ export async function setSlotValues({ pool, itemId, actorId = null, scope = 'glo
         });
       }
       writes.push({ name, value: normalizeValue({ name, value: raw }) });
+    }
+
+    if (residentRow.rows?.[0]?.resident === 'platform') {
+      throw new MarketError(
+        '平台常驻条目的值只放平台凭据文件，不进库（用 /api/admin/mcp/credentials 设置）',
+        {
+          code: 'capability_resident_conflict', httpStatus: 400,
+          details: { field: 'values', resident: 'platform', item: itemId },
+          en: 'platform-resident entries keep their values in platform credential files, not in the database',
+        },
+      );
     }
     for (const w of writes) {
       if (w.del) {

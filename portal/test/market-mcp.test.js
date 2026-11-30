@@ -840,9 +840,11 @@ test('#946 3b 启用闸（fail-closed）：retired 的平台条目查不到凭�
 function declTxPool({ declared, resident = null, allowWrites = true }) {
   const calls = [];
   const writes = [];
-  const query = async (sql, params) => {
+  // 评审 `cp-2611301545-gquge9`：光记顺序不够——`FOR UPDATE` 若走 `pool.query`（事务外），
+  // 顺序断言照样绿，但锁根本没生效。所以每条都记下**走的是哪条通道**。
+  const makeQuery = (via) => async (sql, params) => {
     const text = String(sql);
-    calls.push({ sql: text, params });
+    calls.push({ sql: text, params, via });
     if (/^(BEGIN|COMMIT|ROLLBACK)$/.test(text)) return { rows: [] };
     if (/SELECT name, kind FROM capability_params WHERE item_id/.test(text)) {
       return { rows: declared.map((d) => ({ name: d.name, kind: d.kind })) };
@@ -855,7 +857,11 @@ function declTxPool({ declared, resident = null, allowWrites = true }) {
     }
     throw new Error(`未预期 SQL：${text.slice(0, 70)}`);
   };
-  return { calls, writes, pool: { query, connect: async () => ({ query, release: () => {} }) } };
+  return {
+    calls,
+    writes,
+    pool: { query: makeQuery('pool'), connect: async () => ({ query: makeQuery('client'), release: () => {} }) },
+  };
 }
 
 test('#946 声明读取在事务内：读 capability_params 必须排在 FOR UPDATE 之后、BEGIN 之后、COMMIT 之前', async () => {
@@ -871,12 +877,35 @@ test('#946 声明读取在事务内：读 capability_params 必须排在 FOR UPD
   assert.ok(iLock >= 0, '必须锁条目行 FOR UPDATE');
   assert.ok(iDecl >= 0, '必须读声明 SELECT');
   assert.ok(iCommit >= 0, '必须 COMMIT');
+  assert.ok(iBegin < iLock, `FOR UPDATE 必须在 BEGIN 之后（锁在事务内才有效）：begin@${iBegin} lock@${iLock}`);
   assert.ok(iBegin < iDecl, `读声明必须在 BEGIN 之后（事务内）：begin@${iBegin} decl@${iDecl}`);
   assert.ok(iLock < iDecl, `读声明必须在 FOR UPDATE 之后（锁内）：lock@${iLock} decl@${iDecl}`);
   assert.ok(iDecl < iCommit, `读声明必须在 COMMIT 之前：decl@${iDecl} commit@${iCommit}`);
   // 锁的行必须是 capability_items.id（与 updateItem 的 FOR UPDATE 同一行，才能与「删声明」互斥）。
   const lockSql = calls[iLock].sql;
-  assert.ok(/FROM capability_items WHERE id = \$1 FOR UPDATE/.test(lockSql), '锁的必须是 capability_items.id 行');
+  assert.ok(/FROM capability_items WHERE id = \$1 FOR UPDATE/.test(lockSql), '锁的必须是 capability_items 那一行');
+  // 评审 `cp-2611301545-gquge9`：**通道**也要钉——`FOR UPDATE` 走 `pool.query` 等于没锁。
+  assert.equal(calls[iLock].via, 'client', 'FOR UPDATE 必须走事务客户端（走 pool 等于事务外，锁不生效）');
+  assert.equal(calls[iDecl].via, 'client', '声明读必须走事务客户端（走 pool 就是本单要修的那个 bug）');
+});
+
+test('#946 错误码优先级：platform 条目 + 未声明槽 ⇒ capability_slot_invalid（不是 resident_conflict）', async () => {
+  // 评审 `cp-2611301545-gquge9` 必修：校验搬到锁内后，若把 resident 判定提到校验之前，
+  // 「platform 条目 + 未声明槽/非字符串值」会从 `capability_slot_invalid`（字段错）变成
+  // `capability_resident_conflict`（常驻冲突）⇒ 对外错误码语义被改。这条钉住原优先级。
+  const { pool } = declTxPool({ declared: [{ name: 'A', kind: 'secret' }], resident: 'platform' });
+  const err = await setSlotValues({ pool, itemId: 'item-1', scope: 'global', values: { NOPE: 'v' } })
+    .then(() => null, (e) => e);
+  assert.ok(err, '必须抛错');
+  assert.equal(err.code, 'capability_slot_invalid', `未声明槽必须先报字段错，实际 ${err.code}`);
+});
+
+test('#946 错误码优先级（反向）：platform 条目 + 已声明槽 ⇒ capability_resident_conflict', async () => {
+  const { pool } = declTxPool({ declared: [{ name: 'A', kind: 'secret' }], resident: 'platform' });
+  const err = await setSlotValues({ pool, itemId: 'item-1', scope: 'global', values: { A: 'v' } })
+    .then(() => null, (e) => e);
+  assert.ok(err);
+  assert.equal(err.code, 'capability_resident_conflict', `已声明槽才轮到常驻冲突，实际 ${err.code}`);
 });
 
 test('#946 过期声明：事务内读不到要写的槽 ⇒ capability_slot_invalid（400）且零写，不是 23503 外键 500', async () => {
