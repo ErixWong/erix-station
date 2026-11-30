@@ -88,7 +88,7 @@ CREATE TABLE session_coach (
   nudge_count     integer NOT NULL DEFAULT 0,                     -- 连续 CONTINUE 计数（退避与升级都用它）
   checked_at      timestamptz,                                    -- 水位线：最后一次**成功判定**（与 09 §1.1 同义）
   nudged_at       timestamptz,                                    -- 最后一次真的投了督促
-  nudged_day      date,                                           -- 日上限的桶（UTC+8 日期，与 macro 的 bucket 同口径）
+  nudged_day      date,                                           -- 日上限的桶：`(now() AT TIME ZONE 'Asia/Shanghai')::date`（与宏的 bucket 同口径）
   nudged_day_count integer NOT NULL DEFAULT 0,                     -- 当日已投次数（跨日首次写时归零）
   last_verdict    text CHECK (last_verdict IN ('done','continue','blocked','unclassified')),
   last_advice     text,                                           -- 判定给的那一句（≤500 字）
@@ -104,7 +104,9 @@ CREATE TABLE session_coach (
 
 - **`checked_at` 只在判定成功后写**（`09` §1.1 的顺序红线：先求值成功、再推进水位线；反过来会把"判定挂了"显示成健康）。
 - **间隔闸用的是 `runs.ended_at`，不是 `checked_at`**："距上次**真的停下**多久"是会话的事实，`checked_at` 只回答"循环最近一次看过它是什么时候"（诊断用）。两个时间别混。
-- **日上限靠 `nudged_day` / `nudged_day_count` 自己记**：不去数 `runs`——`trigger_kind='synthetic'` 的 run 里既有宏任务也有教练督促，数不出归属；而 `macro_runs` 那本账只记宏。跨日首次投递时把 `nudged_day_count` 归零再 ++。
+- **日上限靠 `nudged_day` / `nudged_day_count` 自己记**：不去数 `runs`——`trigger_kind='synthetic'` 的 run 里既有宏任务也有教练督促，数不出归属；而 `macro_runs` 那本账只记宏。
+  跨日归零与自增**在一条 UPDATE 里**（不要先读再写，那是两个事务）：
+  `nudged_day_count = CASE WHEN nudged_day = $today THEN nudged_day_count + 1 ELSE 1 END, nudged_day = $today`。
 - **`nudge_count` 只由 CONTINUE 递增**；DONE / BLOCKED / 升级 / 用户关 ⇒ 清零。
 - **`disabled_reason` 与 `enabled=false` 同生共死**（`CHECK ((enabled) = (disabled_reason IS NULL))`）——"关了但不知道为什么"不可表示。
 - 不进 `chat_sessions`：baseline 冻结（`deploy/migrations/README.md`），且这一行是**可选状态**，不是会话的固有属性。
@@ -117,7 +119,7 @@ CREATE TABLE session_coach (
 ## 4. 循环：一拍做什么
 
 `portal/src/coach.js`，接线在 `portal/src/cli.js`（与 `macro-eval` 同一处），周期 **60s**（复用 `EVAL_INTERVAL_MS` 的口径，
-`portal/shared/macro-kinds.js:120`）。启动即跑一拍（进程重启后最该立刻对账），`unref` 定时器，shutdown 里 `stop()`。
+`portal/shared/macro-kinds.js:129`）。启动即跑一拍（进程重启后最该立刻对账），`unref` 定时器，shutdown 里 `stop()`。
 
 ### 4.1 候选查询（一拍一条 SQL）
 
@@ -161,6 +163,16 @@ SELECT c.session_id, c.interval_ms, c.nudge_count, s.user_id, s.cwd, s.title,
 **退避**：`effectiveIntervalMs = interval_ms × 2^min(nudge_count, 2)`（10→20→40 分钟，封顶 4 倍）。
 真没活 / 判定误判时，不会每 20 分钟尬聊一次（照 pi 的实测结论）。
 
+### 4.3 一拍的处理预算与去重
+
+- **tick 自身去重**：上一拍还没跑完就跳过这一拍，不并发（照 `macro-eval.js:183` 的 `inflight` 写法）。
+- **一拍最多处理 5 个会话**（`COACH_MAX_PER_TICK`），按 `ended_at` 升序（等得最久的先判），剩下的下一拍继续。
+  理由：判定是一次真实 LLM 调用，armed 会话多起来时一拍串行 N 次会把 60s 周期撑爆。
+- 单会话判定失败**不影响**同拍其它会话（逐个 try/catch，`last_error` 各自记）。
+- **单副本前提**（与 SSE hub、`macro-eval` 同一前提）：一拍只有一个进程在跑。**多副本部署时这一条会变成"两个进程各催一次"**——
+  届时必须先加 `pg_advisory_xact_lock(hashtext('coach:' || session_id))`（或给 `postMessage` 传幂等键），否则不许上多副本。
+  判据写在代码注释里，别只写在文档里。
+
 ---
 
 ## 5. 判定
@@ -176,7 +188,9 @@ SELECT c.session_id, c.interval_ms, c.nudge_count, s.user_id, s.cwd, s.title,
 | git 状态 | `getGitLight`（`portal/src/gitlight.js:377`，已含 2 级扫描 + 预算闸 + 部分扫描 `partial`） | light + 各仓库 dirty/untracked 计数 + `partial` 标记 |
 | 教练自己的历史 | `session_coach` | 今日已催 N 次 + 上次判定与建议（防判官每拍给同一句） |
 
-取不到 git（无仓库 / 目录不在 / 无 git）**如实写"无 git 证据"**，不许当成"干净"——`gitlight` 的 `no_repo` / `grey` 语义直接透传。
+取不到 git 的四种情形（会话 `cwd` 为 null / 目录不在 / 无仓库 / 无 git 可执行）**一律如实写"无 git 证据"**，
+不许当成"干净"——`gitlight` 的 `no_repo` / `covered_by_outer_repo` / `grey` / `partial` 语义原样透传给判官。
+判官用的模型 = 该 FDE 的**活绑定**（与 AI 改名同一口径，`title-llm.js:89`），不另配模型。
 
 ### 5.2 提示词契约（判官提示词是本模块的一部分，不许外置成可配文本）
 
@@ -196,7 +210,7 @@ COACH_VERDICT: DONE|CONTINUE|BLOCKED
 照 pi 的 `parseJudgeVerdict` 规则：从后往前找**最后一次**出现的协议行；该行整行严格匹配；
 **紧邻前一行必须是空行**（第 0 行除外）；找不到 ⇒ `null`。建议正文 = 空行之前的全部内容（压空白、截 500 字）。
 
-⚠ 不复用宏审查的"首行判决"（`macro-review.js:35` 的 `VERDICT_LINE_RE`）：那是**首行**、中文词表、四档语义；
+⚠ 不复用宏审查的"首行判决"（`macro-review.js:32` 的 `VERDICT_LINE_RE`）：那是**首行**、中文词表、四档语义；
 教练要的是**末行 + 三档**。两者形状不同，合并会造出"一套正则两种语义"。
 
 ### 5.4 为什么判官在 portal 侧，而不是容器内只读 run
@@ -227,7 +241,7 @@ COACH_VERDICT: DONE|CONTINUE|BLOCKED
 
 | 判定 | 动作 | 账 |
 |---|---|---|
-| `CONTINUE` | `postMessage({ content: 督促文案, triggerKind:'synthetic', synthetic:true })` | `nudge_count++`、`nudged_at=now`、`nudged_day_count++`（跨日先归零）、`last_advice` |
+| `CONTINUE` | `postMessage({ content: 督促文案, triggerKind:'synthetic', synthetic:true })` + 给该 run 的 `run_state` 打 `host_coach: true`（照 `host_max_rounds` / `host_review_only` 的 `\|\|` 合并写法，`portal/src/sessions.js:1073-1087`） | `nudge_count++`、`nudged_at=now`、`nudged_day_count++`（跨日先归零）、`last_advice` |
 | `DONE` | 自动关，`disabled_reason='done'` | 站内通知（`createNotification`，`portal/src/notifications.js:90`） |
 | `BLOCKED` | 自动关，`disabled_reason='blocked'` | 通知 + `last_advice` 里带卡点 |
 | 连续 6 次 `CONTINUE` | 自动关，`disabled_reason='escalated'` | 通知（"同一个卡点没解开"） |
@@ -258,6 +272,8 @@ COACH_VERDICT: DONE|CONTINUE|BLOCKED
 （全仓只有 `postMessage` 与 `enqueueQueuedInput` 两个写入点）。教练投的话不是人说的。
 
 ⇒ **给那条 UPDATE 加守卫**：`triggerKind !== 'synthetic'` 才写。判据：一条 coach 督促后 `last_activity_at` 不变（单测钉死）。
+⚠ 这条守卫同时修正一个**现状 bug**：`scheduled-task` 宏起的 run 也走 `triggerKind='synthetic'`（`macro-scheduled.js:201`），
+今天同样把"平台起的任务"记成了"用户活跃"。修的时候一并给宏那条补用例（同一守卫，两个调用方）。
 
 ### 7.2 会话标题素材
 
@@ -267,7 +283,7 @@ COACH_VERDICT: DONE|CONTINUE|BLOCKED
 （`portal/src/transcript-store.js:464`，上游 `appendUserTurn` 同形），宿主无法声明它是合成的。
 
 ⇒ **按 id 映射排除**（不是按文本嗅探）：`meta.dedupKey` 形如 `<sessionId>:input:<messageId>`，
-`projectSessionMessages` 已经能从它解出锚点 id（`session-view.js:735-750`）。读到该 id 的锚点 `synthetic === true` ⇒
+`projectSessionMessages` 已经能从它解出锚点 id（`session-view.js:737` 调 `inputMessageId`，实现在 `:67`）。读到该 id 的锚点 `synthetic === true` ⇒
 这一轮**不算用户文本**。判据：连续 3 条教练督促后，AI 改名取到的上下文仍是用户原话。
 
 ### 7.3 UI 呈现
@@ -291,7 +307,9 @@ COACH_VERDICT: DONE|CONTINUE|BLOCKED
 | `PUT` | `/api/sessions/:id/coach` | `{ enabled?: boolean, interval_ms?: number }`（只给其一也可） | 同 `GET` |
 | `POST` | `/api/sessions/:id/coach/check` | `{}` | 同 `GET`（判定结果写进 DTO；同步执行，服务端上限 30s，内部判定调用 20s 超时） |
 
-- `state` 是**派生值**（§11），不是列。
+- `state` 是**派生值**（§11），不是列。`next_check_at` = `最后 run 的 ended_at + 生效间隔`（无 run ⇒ `null`）。
+- `PUT` 的两半语义必须分开写清：`enabled:true` ⇒ 清 `disabled_reason`、`nudge_count` 归零，但 **`nudged_day_count` 不清**
+  （否则"关一下再开"就能绕过日上限）；`enabled:false` ⇒ `disabled_reason='user_off'`、`nudge_count` 归零。
 - `POST .../check` 的语义 = 忽略时间闸、退避与日上限跑一次判定（人手点的，不是自动）；**仍要求空闲**
   （有活跃 run ⇒ 409 `run_in_progress`）**且要求已武装**（`enabled=false` ⇒ 409 `coach_disabled`——
   否则"关着的教练也能被点活"，开关就又不诚实了）。
@@ -337,7 +355,8 @@ COACH_VERDICT: DONE|CONTINUE|BLOCKED
 ```
 
 - **必须有**的四格：状态、上次判定 + 建议、下次检查时刻、开关。少任何一格，用户就只能猜（这正是 pi 斜杠命令的病）。
-- **成本**：`今天 3 次 · 1.2k token`（判官调用 + 督促 run 的 `usage` 之和；拿不到就整段不出，不写 `0`）。
+- **成本**：`今天 3 次 · 1.2k token`。token = 当日 `run_state->>'host_coach' = 'true'` 的那些 run 的 `usage` 之和
+  （判官调用不进账，见 §15.1）；拿不到就整段不出，不写 `0`。
 - 关着的时候：状态格显示"没在跑（已关）"，控件只剩开关与间隔 —— **不显示倒计时**（没有倒计时可言）。
 
 ### 10.3 不做
@@ -420,7 +439,7 @@ npm run check:agents-hotlayer  # 只在改 AGENTS.md 时需要
 | 片 | 内容 | 完成判据 |
 |---|---|---|
 | S1 | 迁移 `0051` + `portal/src/coach.js` 纯逻辑层 + `coach-logic.test.js` | `node --test portal/test/coach-logic.test.js` rc=0；`docs/data/model.md` 登记新表 |
-| S2 | 循环 + 判定（假 provider 可注入）+ `postMessage` 的 `synthetic` 选项 + 三处读侧修正（§7）+ `coach-loop`/`coach-side-effects` 测试 | 上述两测 rc=0；`sessions.js` 的 `last_activity_at` 守卫有钉字面测试 |
+| S2 | 循环 + 判定（假 provider 可注入）+ `postMessage` 的 `synthetic` 选项 + 三处读侧修正（§7）+ `coach-loop`/`coach-side-effects` 测试 | 上述两测 rc=0；`sessions.js` 的 `last_activity_at` 守卫有钉字面测试；`session-view` / `session-text` / `session-title` 的**既有**用例全绿（读侧是共享路径，改了必须证明没动别人） |
 | S3 | HTTP 三个端点 + `getSession` DTO 的 `coach` 键 + `coach-routes` 测试 + `docs/api/portal.md` | `npm test` rc=0；`check:doc-impl` rc=0 |
 | S4 | `CoachSwitch.vue` + i18n 成对 + 通知 titleKey + 前端 spec | `npm run check:frontend` rc=0 |
 | S5 | 真机验收（§13.3 六步）+ 面板截图过 vision | 六步逐条留痕（issue 评论） |
@@ -435,7 +454,10 @@ S1/S2 必须串行（同一文件）；S3 依赖 S2 的模块导出；S4 可与 
 2. **判定是"看证据"而不是"跑证据"**：它不能自己 grep / 读文件。若实测误判率高，第一顺位是补证据包（§5.1 加一条"最后 5 次工具调用名"），
    第二顺位才是换容器内审查 run（§5.4 已留缝）。
 3. **跨会话不联动**：教练只管一个会话。同项目多会话并行时，两边可能各催各的（D8 修订后项目目录不锁，这是已知取舍）。
-4. **上游能力缺口**（按 `AGENTS.md` §1 提到 erix-agent，不在本站绕）：引擎没有"模型想停时问宿主一次"的钩子
+4. **没有可靠的"人在不在看"信号**：`macro-kinds.js:105` 的 `human_present` 是**声明了但没人算**的跳过原因，
+   而 portal 侧能拿到的最强信号只有"用户发过消息"（`users.last_activity_at`）与进程内 SSE 连接（多端不可聚合）。
+   ⇒ v1 不做在场判定：用户开着页面但没说话时，教练仍会按间隔催。开关是自选的，这是可接受的代价；要做需先有 presence 面。
+5. **上游能力缺口**（按 `AGENTS.md` §1 提到 erix-agent，不在本站绕）：引擎没有"模型想停时问宿主一次"的钩子
    （`capabilities.hooks.nextUserTurn` 是**每个轮边界**无条件问，拿不到 `end_turn` 时刻）。有了它，教练就能在同一个 run 内接上，
    省掉一次容器往返 + 一次上下文装配。
 
