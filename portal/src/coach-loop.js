@@ -13,7 +13,7 @@
 import { postMessage as sessionsPostMessage } from './sessions.js';
 import { createNotification } from './notifications.js';
 import { getGitLight } from './gitlight.js';
-import { fetchUserTextTurns, fetchRunAssistantText } from './session-text.js';
+import { fetchUserTextTurns, fetchRunAssistantText, loadTextContext } from './session-text.js';
 import { resolveTitleLlmProvider } from './title-llm.js';
 
 import {
@@ -110,6 +110,7 @@ export function startCoachLoop(pool, config = {}, {
   disableCoach,              // 缺省：enabled=false + disabled_reason
   recordJudgeFail,           // 缺省：fail_count+1 + last_error + last_verdict
   markChecked,               // 缺省：写 checked_at
+  markCoachRun,              // 缺省：给教练起的 run 打 run_state.host_coach
 } = {}) {
   const cfg = config || {};
   const q = (sql, params) => pool.query(sql, params);
@@ -133,7 +134,11 @@ export function startCoachLoop(pool, config = {}, {
   loadEvidence ??= async (candidate) => {
     const sessionId = candidate.session_id;
     const runId = candidate.last_run_id ?? null;
-    const context = { sessionId };
+    // ⚠ 这里的 `context` 必须是 `loadTextContext` 的**产物**（`{userAnchors, transcriptRows}`），
+    //   不是 `{sessionId}` 这种壳——`fetchUserTextTurns` 只在 `context` 为空时才自己去 load，
+    //   传个壳进去会让它把壳当产物用（真库实测：`userAnchors is not iterable`，证据包因此静默变空）。
+    let context = null;
+    try { context = await loadTextContext(pool, { sessionId }); } catch (e) { log?.warn?.(`[coach] 读会话文本上下文失败 session=${sessionId}：${e?.message}`); }
     let userTurns = [];
     let assistantText = null;
     try { userTurns = await fetchUserTextTurns(pool, { sessionId, context, limit: 3 }); } catch (e) { log?.warn?.(`[coach] 取用户轮失败 session=${sessionId}：${e?.message}`); }
@@ -191,6 +196,9 @@ export function startCoachLoop(pool, config = {}, {
     `UPDATE session_coach SET fail_count = fail_count + 1, last_error = $2, last_verdict = $3, updated_at = now()
      WHERE session_id = $1`, [sessionId, lastError, lastVerdict]);
   markChecked ??= (sessionId) => q(`UPDATE session_coach SET checked_at = now(), updated_at = now() WHERE session_id = $1`, [sessionId]);
+  markCoachRun ??= (runId) => q(
+    `UPDATE runs SET run_state = COALESCE(run_state, '{}'::jsonb) || jsonb_build_object('host_coach', true) WHERE id = $1`,
+    [runId]);
 
   let stopped = false;
   let inflight = null;
@@ -283,10 +291,17 @@ export function startCoachLoop(pool, config = {}, {
         const minutes = Math.max(1, Math.floor((now() - (endedAtMs ?? now())) / 60_000));
         const content = formatNudge({ minutes, advice: result.advice });
         try {
-          await postMessage({
+          const posted = await postMessage({
             userId: candidate.user_id, sessionId, content,
             triggerKind: 'synthetic', synthetic: true, config: cfg,
           });
+          // §6：给这条 run 打 `run_state.host_coach`（照 host_max_rounds / host_review_only 的 `||` 合并写法）——
+          // 面板上「今天 N 次 · X token」要按这个键把教练起的 run 挑出来（`trigger_kind='synthetic'`
+          // 混着宏任务与审查 run，分不开）。
+          const coachRunId = posted?.run?.id ?? null;
+          if (coachRunId) {
+            try { await markCoachRun(coachRunId); } catch (e) { log?.warn?.(`[coach] 打 host_coach 标记失败 run=${coachRunId}：${e?.message || e}`); }
+          }
         } catch (e) {
           // 409 run_in_progress ⇒ 正常竞态（用户刚发了一条）：静默跳过，fail_count 不变、不投。
           if (e?.code === 'run_in_progress') return { action: 'skipped_run_in_progress' };
