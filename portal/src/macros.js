@@ -37,6 +37,8 @@ import {
   STATUS, TERMINAL_STATUSES, CRITERION, SKIPPED_REASON, VERDICT,
   DURATION_RE, TIME_RE, QUIET_WINDOW_RE,
 } from '../shared/macro-kinds.js';
+// 管理台审计动作名单一真源（issue #986 片 A / `docs/design/admin-audit.md` §3）：写侧只 import 常量与差分口径。
+import { ACTIONS, changes } from '../shared/audit-actions.js';
 
 /** 模板 kinds（单一真源：`shared/macro-kinds.js` 的 `KINDS`）。 */
 export const MACRO_KINDS = KINDS;
@@ -321,7 +323,7 @@ export async function getTemplate(pool, { templateId, includeDeleted = false } =
 
 /** 建模板。`params` 必须是对象（形状校验在这里，语义校验在各宏的实现里——DB 侧只存 jsonb）。 */
 export async function createTemplate(pool, {
-  kind, name, params = {}, audience = 'all', scope, enabled = true, createdBy = null,
+  kind, name, params = {}, audience = 'all', scope, enabled = true, createdBy = null, actorId = null,
 } = {}) {
   const safeKind = validateMacroKind(kind);
   // `07` §1.3：name ≤ 40（用户下拉里看到的字，不是标题）
@@ -337,24 +339,37 @@ export async function createTemplate(pool, {
   //   只调用不接返回值 = 默认值补了又丢，库里仍是 `{}`。
   const safeParams = validateKindParams(safeKind, params);
   const safeCreatedBy = createdBy ?? null;
+  // 审计值面（§3）：created 记形状 {kind,name,audience,scope,enabled}；target = 新模板 id（从 w 取，因 id 由 DB 生）。
+  const details = JSON.stringify({ kind: safeKind, name: safeName, audience: safeAudience, scope: safeScope, enabled: enabled === true });
+  // 单语句数据修改 CTE（同 `git-hosts.js`）：业务 INSERT 与审计 INSERT 同一条语句原子；`SELECT * FROM w` 仍返回业务行。
   const res = await runner(pool).query(
-    `INSERT INTO macro_templates (kind, name, params, audience, scope, enabled, created_by)
-     VALUES ($1, $2, $3::jsonb, $4, $5, $6, $7)
-     RETURNING *`,
-    [safeKind, safeName, JSON.stringify(safeParams), safeAudience, safeScope, enabled === true, safeCreatedBy],
+    `WITH w AS (
+       INSERT INTO macro_templates (kind, name, params, audience, scope, enabled, created_by)
+       VALUES ($1, $2, $3::jsonb, $4, $5, $6, $7)
+       RETURNING *
+     ), a AS (
+       INSERT INTO audit_log (actor_id, action, target, details)
+       SELECT $8, $9, w.id::text, $10::jsonb FROM w RETURNING 1
+     )
+     SELECT * FROM w`,
+    [safeKind, safeName, JSON.stringify(safeParams), safeAudience, safeScope, enabled === true, safeCreatedBy,
+      actorId, ACTIONS.ADMIN_MACRO_TEMPLATE_CREATED, details],
   );
   return toTemplateSnapshot(res.rows[0]);
 }
 
 /** 改模板（只允许这些列；软删过的模板不许改——要改就显式先「恢复」，W2 再说）。 */
-export async function updateTemplate(pool, { templateId, patch = {}, now = new Date() } = {}) {
+export async function updateTemplate(pool, { templateId, patch = {}, now = new Date(), actorId = null } = {}) {
   // ⚠ `kind` / `scope` **不在白名单**（`07` §1.3：建完不可改）。
   // 改 kind 等于换一种语义却留着旧 params；改 scope 会让「它盯什么」静默变掉。
   const allowed = { name: 'name', params: 'params', audience: 'audience', enabled: 'enabled' };
-  // params 要按**现有 kind** 校验 ⇒ 先取一次 kind（同一事务里读，避免改到别的行）
+  // params 要按**现有 kind** 校验 ⇒ 先取一次 kind（顺带取审计要用的旧值 name/params/audience/enabled）
   const kindRow = await runner(pool).query(
-    `SELECT kind FROM macro_templates WHERE id = $1 AND deleted_at IS NULL`, [templateId]);
-  const existingKind = kindRow.rows[0]?.kind ?? null;
+    `SELECT kind, name, params, audience, enabled FROM macro_templates WHERE id = $1 AND deleted_at IS NULL`, [templateId]);
+  const existing = kindRow.rows[0] ?? null;
+  const existingKind = existing?.kind ?? null;
+  // 审计的 `after` 从旧值起步：patch 没写的字段保持旧值 ⇒ `changes` 自然不收它。
+  const after = { name: existing?.name, params: existing?.params, audience: existing?.audience, enabled: existing?.enabled };
   const sets = [];
   const params = [templateId];
   for (const [key, column] of Object.entries(allowed)) {
@@ -370,19 +385,43 @@ export async function updateTemplate(pool, { templateId, patch = {}, now = new D
       else if (value === null || typeof value !== 'object' || Array.isArray(value)) {
         throw new MacroError('validation_failed', 'params 必须是对象', { details: { field: 'params' }, en: 'params must be an object' });
       }
+      after.params = value;
       params.push(JSON.stringify(value));
       sets.push(`params = $${params.length}::jsonb`);
       continue;
     }
+    after[key] = value;
     params.push(value);
     sets.push(`${column} = $${params.length}`);
   }
   if (!sets.length) throw new MacroError('validation_failed', 'patch 里没有任何可改字段', { details: { patch }, en: 'the patch contains no editable fields' });
+  // 审计值面（§3）：updated 只记**变化**的键；params 是 jsonb ⇒ 两边都 JSON.stringify 后比（口径见 audit-actions.changes）。
+  const before = {
+    name: existing?.name, params: JSON.stringify(existing?.params ?? null),
+    audience: existing?.audience, enabled: existing?.enabled,
+  };
+  const afterNorm = {
+    name: after.name, params: JSON.stringify(after.params ?? null),
+    audience: after.audience, enabled: after.enabled,
+  };
+  const details = JSON.stringify(changes(before, afterNorm, ['name', 'params', 'audience', 'enabled']));
   params.push(toInstant('now', now) ?? new Date());
-  const res = await pool.query(
-    `UPDATE macro_templates SET ${sets.join(', ')}, updated_at = $${params.length}
-      WHERE id = $1 AND deleted_at IS NULL
-      RETURNING *`,
+  const updatedAtIdx = params.length;
+  const actorIdx = params.length + 1;
+  const actionIdx = params.length + 2;
+  const detailsIdx = params.length + 3;
+  params.push(actorId, ACTIONS.ADMIN_MACRO_TEMPLATE_UPDATED, details);
+  // 单语句数据修改 CTE（同 `git-hosts.js`）：UPDATE 与审计 INSERT 同一条语句原子；target = templateId（$1::text）。
+  const res = await runner(pool).query(
+    `WITH w AS (
+       UPDATE macro_templates SET ${sets.join(', ')}, updated_at = $${updatedAtIdx}
+         WHERE id = $1 AND deleted_at IS NULL
+         RETURNING *
+     ), a AS (
+       INSERT INTO audit_log (actor_id, action, target, details)
+       SELECT $${actorIdx}, $${actionIdx}, $1::text, $${detailsIdx}::jsonb FROM w RETURNING 1
+     )
+     SELECT * FROM w`,
     params,
   );
   const row = res.rows[0];
@@ -445,12 +484,12 @@ async function countTemplateNotifications(client, templateId) {
  *
  * 返回 `{ mode: 'deleted' | 'deleted_with_assignments' | 'soft', assignmentsRemoved, notifications, macroRuns }`。
  */
-export async function deleteTemplate(pool, { templateId, now = new Date() } = {}) {
+export async function deleteTemplate(pool, { templateId, now = new Date(), actorId = null } = {}) {
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
     // 行锁：同一模板上的并发删除/订阅/执行必须串行（两个 DELETE 都过检查是经典的双删窗口）。
-    const t = await client.query('SELECT id, deleted_at FROM macro_templates WHERE id = $1 FOR UPDATE', [templateId]);
+    const t = await client.query('SELECT id, deleted_at, kind, name FROM macro_templates WHERE id = $1 FOR UPDATE', [templateId]);
     const row = t.rows[0];
     if (!row) {
       await client.query('ROLLBACK');
@@ -460,6 +499,10 @@ export async function deleteTemplate(pool, { templateId, now = new Date() } = {}
       await client.query('COMMIT');
       return { mode: 'soft', alreadyDeleted: true, assignmentsRemoved: 0, notifications: 0, macroRuns: 0 };
     }
+
+    // 审计（§3 同事务）：deleted 记 {kind,name}，target=templateId；写进同一事务、COMMIT 之前 ⇒
+    // 业务删与审计行要么一起提交要么一起回滚（上面已软删的 no-op 分支与 ROLLBACK 分支都不写审计）。
+    const auditArgs = [actorId, ACTIONS.ADMIN_MACRO_TEMPLATE_DELETED, templateId, JSON.stringify({ kind: row.kind, name: row.name })];
 
     const refs = await client.query(
       `SELECT
@@ -479,6 +522,7 @@ export async function deleteTemplate(pool, { templateId, now = new Date() } = {}
           WHERE id = $1 AND deleted_at IS NULL RETURNING *`,
         [templateId, toInstant('now', now) ?? new Date()],
       );
+      await client.query('INSERT INTO audit_log (actor_id, action, target, details) VALUES ($1, $2, $3, $4::jsonb)', auditArgs);
       await client.query('COMMIT');
       return {
         mode: 'soft', assignmentsRemoved: 0,
@@ -489,11 +533,13 @@ export async function deleteTemplate(pool, { templateId, now = new Date() } = {}
       // 分支二：只有订阅 ⇒ 物理删 + 级联删订阅（`macro_assignments.template_id` 是 ON DELETE CASCADE）。
       await client.query('DELETE FROM macro_assignments WHERE template_id = $1', [templateId]);
       await client.query('DELETE FROM macro_templates WHERE id = $1', [templateId]);
+      await client.query('INSERT INTO audit_log (actor_id, action, target, details) VALUES ($1, $2, $3, $4::jsonb)', auditArgs);
       await client.query('COMMIT');
       return { mode: 'deleted_with_assignments', assignmentsRemoved: assignments, notifications: 0, macroRuns: 0 };
     }
     // 分支一：零引用 ⇒ 物理删。
     await client.query('DELETE FROM macro_templates WHERE id = $1', [templateId]);
+    await client.query('INSERT INTO audit_log (actor_id, action, target, details) VALUES ($1, $2, $3, $4::jsonb)', auditArgs);
     await client.query('COMMIT');
     return { mode: 'deleted', assignmentsRemoved: 0, notifications: 0, macroRuns: 0 };
   } catch (e) {

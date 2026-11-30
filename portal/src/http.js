@@ -1992,10 +1992,10 @@ async function handleAdminApi(req, res, ctx, url) {
     const templateId = decodeUuid(adminMacroTemplateMatch[1]);
     if (req.method === 'PATCH') {
       const body = await readJsonBody(req);
-      return sendJson(res, 200, await macroRoutes.adminPatchTemplate({ pool: ctx.pool, templateId, body }));
+      return sendJson(res, 200, await macroRoutes.adminPatchTemplate({ pool: ctx.pool, templateId, body, adminUserId: session.user.id }));
     }
     if (req.method === 'DELETE') {
-      return sendJson(res, 200, await macroRoutes.adminDeleteTemplate({ pool: ctx.pool, templateId }));
+      return sendJson(res, 200, await macroRoutes.adminDeleteTemplate({ pool: ctx.pool, templateId, adminUserId: session.user.id }));
     }
   }
   // ⚠ `summary` 必须排在 `/macro-runs/:id` 之前：否则字面量 `summary` 会被当成 run id 吞掉。
