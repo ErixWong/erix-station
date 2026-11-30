@@ -85,6 +85,9 @@
 | 会话 | `GET /api/sessions/:id` | 会话详情（含消息历史 + `last_seq`） |
 | 会话 | `PATCH /api/sessions/:id` | 改标题 |
 | 会话 | `POST /api/sessions/:id/ai-title` | AI 改名（按需调一次 LLM 生成标题，§4.5a） |
+| 会话 | `GET /api/sessions/:id/coach` | 读进度教练态 CoachDTO（§4.5b） |
+| 会话 | `PUT /api/sessions/:id/coach` | 开/关教练、改间隔（§4.5c） |
+| 会话 | `POST /api/sessions/:id/coach/check` | 立即检查（忽略时间闸，其余闸全保留；§4.5d） |
 | 会话 | `DELETE /api/sessions/:id` | 归档会话 |
 | 对话 | `POST /api/sessions/:id/messages` | 发消息（创建 run） |
 | 对话 | `GET /api/sessions/:id/events` | **SSE 事件流**（§5） |
@@ -2163,6 +2166,87 @@ GET /api/sessions/:id/delegates/:childRunId?runId=<parentRunId>&tail=100
 | 409 | `llm_not_configured` | **只看会话属主 FDE 的 active binding**（#802 现验纠偏）：不存在 `state='active' AND gateway='litellm' AND api_key 非空 AND main_model_id IS NOT NULL` 的行 ⇒ 在**建 run 之前**就拒（判据自 issue #905 起住在 `llm.js` 的 `assertFdeLlmReady`，由**写 `runs` 的唯一出口** `sessions.js` 的 `postMessage` 在开业务事务之前调用 ⇒ 人发消息 / 宏任务 run / 只读审查 run **三条路一并拦**；单测 `portal/test/message-precheck.test.js` 与 `portal/test/llm-precheck-chokepoint.test.js`）。⚠ 旧措辞「**且无启用的 text provider+model**」是已退役 Station provider 目录的遗留（现源码**没有**目录回退，本节正文 `:2112` 早就是 binding-only），别再照旧措辞理解 |
 | 409 | `no_user_messages` | 会话还没有用户消息（无可用上下文） |
 | 502 | `llm_upstream_failed` | 上游超时 / 非 2xx / 响应无可用标题。`details` 给结构化原因（`{reason: 'timeout', timeoutMs}` / `{reason: 'network'}` / `{reason: 'upstream_status', status}`），**只放状态码与耗时上限，绝不含 key**（#255 起沿用的 `details` 附加结构，见 §2 错误体） |
+
+### 4.5b `GET /api/sessions/:id/coach`（coach S3，工单 `feat-261130-17`：读进度教练态）
+
+读该会话的 coach 态，包成 `{ "coach": <CoachDTO> }`。属主鉴权同 §4.2 `PATCH` / §4.5a（非属主 / 不存在 / 已归档 → `404 not_found`，不泄露存在性）。
+
+**CoachDTO**（`GET` / `PUT` / `POST /check` 三处同一形状）：
+
+| 键 | 类型 | 含义 |
+|---|---|---|
+| `enabled` | boolean | 是否武装（有行且 `enabled` 为真） |
+| `interval_ms` | number | 检查间隔（毫秒） |
+| `state` | string | `off`/`done`/`blocked`/`escalated`/`user_stop`/`archived`/`degraded`/`checking`/`waiting`/`due` 之一。**是派生值**：由 `deriveCoachState` 现算，非落库列 |
+| `nudge_count` | number | 本轮已提醒次数 |
+| `checked_at` | string\|null | 最近一次判定完成时刻（ISO） |
+| `ticked_at` | string\|null | 最近一次 tick 时刻 |
+| `nudged_at` | string\|null | 最近一次投递 nudge 的时刻 |
+| `next_check_at` | string\|null | 下一次到点时刻 = 最后终态 run 的 `ended_at` + `effectiveIntervalMs`（无终态 run ⇒ `null`） |
+| `last_verdict` | string\|null | `done`/`continue`/`blocked`/`unclassified` 或 `null` |
+| `last_advice` | string\|null | 上次建议正文 |
+| `last_error` | string\|null | 上次判定/投递错误 |
+| `disabled_reason` | string\|null | `user_off`/`done`/`blocked`/`escalated`/`user_stop`/`degraded`/`archived` 或 `null` |
+
+> **没有 coach 行 = 关**：返回 `{ enabled:false, interval_ms:1200000, state:'off', nudge_count:0, 其余 null }`，**不建行**（读不产生副作用）。
+
+请求：无。
+
+响应 `200`：
+
+```json
+{ "coach": { "enabled": false, "interval_ms": 1200000, "state": "off", "nudge_count": 0, "checked_at": null, "ticked_at": null, "nudged_at": null, "next_check_at": null, "last_verdict": null, "last_advice": null, "last_error": null, "disabled_reason": null } }
+```
+
+错误：
+
+| HTTP | code | 场景 |
+|---|---|---|
+| 404 | `not_found` | session 不存在 / 不属本人 / 已归档 |
+
+### 4.5c `PUT /api/sessions/:id/coach`（coach S3：开关与间隔）
+
+写 coach 配置，响应 `{ "coach": <CoachDTO> }`（来自 `RETURNING`）。属主鉴权同 §4.5b（`404 not_found`）。
+
+请求体（`enabled` / `interval_ms` 均可选，但**不得两者皆缺**）：
+
+- `enabled`：出现则必须是布尔。
+- `interval_ms`：出现则必须是整数且 `300000 ≤ x ≤ 14400000`。
+- 二者皆缺 ⇒ `400 validation_failed`。
+
+语义：
+
+- `enabled:true` 首次 ⇒ 建行并武装（`disabled_reason=NULL`）；曾关过 ⇒ `enabled=true, disabled_reason=NULL, nudge_count=0`（**不清 `nudged_day_count`**，否则关一下再开就绕过日上限）。
+- `enabled:false` ⇒ `enabled=false, disabled_reason='user_off', nudge_count=0`。
+- `interval_ms` 单写只改这一列。
+
+响应 `200`：`{ "coach": <CoachDTO> }`。
+
+错误：
+
+| HTTP | code | 场景 |
+|---|---|---|
+| 400 | `validation_failed` | `enabled` 非布尔 / `interval_ms` 非整数或越界 / 两字段皆缺（`details.field` 指出字段） |
+| 404 | `not_found` | session 不存在 / 不属本人 / 已归档 |
+
+### 4.5d `POST /api/sessions/:id/coach/check`（coach S3：立即检查）
+
+对该会话**立即**跑一次教练判定（同步执行，服务端上限 30s，内部判定调用 20s），响应 `{ "coach": <CoachDTO> }`。属主鉴权同 §4.5b（`404 not_found`）。
+
+- 忽略**时间闸与退避**（`now - ended_at >= effectiveIntervalMs` 这一条），其余闸门（用户/会话/容器/无活跃 run/无排队/有终态 run/单飞租约/日上限）**全保留**；这次投递**也计数**。与自动 tick 共用同一套判定/动作代码。
+
+请求体：无（空 JSON `{}`）。
+
+响应 `200`：`{ "coach": <CoachDTO> }`。
+
+错误：
+
+| HTTP | code | 场景 |
+|---|---|---|
+| 404 | `not_found` | session 不存在 / 不属本人 / 已归档 |
+| 409 | `coach_disabled` | 无 coach 行或 `enabled=false`（未武装） |
+| 409 | `coach_no_evidence` | 会话没有任何终态 run（无判定依据） |
+| 409 | `coach_busy` | 单飞租约在飞（`judging_at` 落在 5 分钟租约窗口内） |
 
 ### 4.6 `GET /api/runs/:id`
 
