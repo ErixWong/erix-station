@@ -313,8 +313,10 @@ COACH_VERDICT: DONE|CONTINUE|BLOCKED
 - `POST .../check` 的语义 = 忽略时间闸、退避与日上限跑一次判定（人手点的，不是自动）；**仍要求空闲**
   （有活跃 run ⇒ 409 `run_in_progress`）**且要求已武装**（`enabled=false` ⇒ 409 `coach_disabled`——
   否则"关着的教练也能被点活"，开关就又不诚实了）。
+- **人手点的那次也计入 `nudge_count` 与 `nudged_day_count`**：否则"多点几次"就绕过退避与日上限，两道刹车同时失效。
 - 错误码：复用 `validation_failed`（`interval_ms` 越界）、`run_in_progress`、`not_found`、
-  `llm_not_configured`（409，照 `sessions.js:1373` 既有映射）；**新增一个** `coach_disabled`（409）。
+  `llm_not_configured`（409，照 `sessions.js:1373` 既有映射）；**新增两个**：`coach_disabled`（409）、
+  `coach_no_evidence`（409：会话还没有任何终态 run，判官没有可判的证据 —— 不许在空证据上催）。
 - **`GET /api/sessions/:id` 的 DTO 加一个 `coach` 键**（与 `POST` 响应同形）：`run_end` 之后前端本来就会
   `refreshSession`（`portal/frontend/src/stores/workbench.ts:504`），**因此不需要新增 SSE 事件类型**——
   SSE 白名单有对账测（`portal/test/event-surface-contract.test.js`），能不加就不加。
