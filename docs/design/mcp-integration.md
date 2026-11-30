@@ -93,8 +93,15 @@ notifications/cancelled   {requestId, reason}     ← 用户点停止时发
 （常驻进程契约 / 权限边界 / 凭据处理 / 用户可见审计）——**没有一样属于「包」**。
 ⇒ skill 包禁止常驻/会话/持久化形状（`skill-authoring.md` §5，发布校验硬拒）。
 
-`resident ∈ {false, container, platform}`：**P1 只接受 `false`**（其余 `409 capability_kind_unsupported`）；
-**现在 `platform` 已被接受**（形态③，见本文开头「现状」那节），`container`（形态②）仍未交付。
+`resident` 的**当前**取值口径（一行说完，别再看旧版的「P1 只接受 `false`」）：
+
+| 取值 | 现状 | 说明 |
+|---|---|---|
+| `false` | ✅ 接受 | 形态①（run 内），默认 |
+| `platform` | ✅ 接受 | 形态③ 已交付（见文首「现状」） |
+| `container` | ❌ `409 capability_kind_unsupported` | 形态② 未交付 |
+
+> 文首「现状」节里的「§2 写着 P1 只接受 `false`」指的是**当时的范围声明**，以本表为准。
 
 ---
 
