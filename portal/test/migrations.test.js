@@ -4,6 +4,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 // 号池常量：迁移 SQL 与 JS 侧必须是同一份数字（漂移 = 分配出池外号）。
@@ -80,6 +81,27 @@ test('迁移 0006-session-transcript：文件存在、编号连续、语句全�
   assert.ok(sql.includes('transcript_rounds_session_dedup_uidx'), '(transcript_key, dedup_key) 部分唯一索引');
   assert.ok(sql.includes('run_checkpoints_session_uidx'), 'run_checkpoints transcript_key 唯一索引');
   assert.ok(sql.includes('engine_run_state jsonb'), 'chat_sessions.engine_run_state 列');
+});
+
+// issue #977（2026-11-30 真机现场）：baseline 冻结的**判据是字节**——`migrate.js` 读
+// `docs/data/schema.sql` 的全文算 `sha256` 与 `schema_migrations.0000_baseline` 比对，失配直接
+// `refusing to start`。但这条约束过去**只写在文档里**：改一行注释（`41dff016`，纯注释）就让所有
+// 既有库对新构建拒绝启动，而当时 `npm test` 全绿——文档管不住手，闸才管得住。
+// ⇒ 这道闸把「改了一个字节」提前到**测试期**暴露。改这个常量**不是**修复手段：
+// 几乎总是改错了文件（新 DDL 应写成新编号迁移）。真要 re-baseline，先按
+// `deploy/migrations/README.md` §「baseline 校验和失配了怎么办」走完运维步骤，再同步改这里。
+const BASELINE_SHA256 = 'sha256:a14283abca97baf907db8e6dd4b58ee81e0401c1f85ee3f1b57946cfe8235d81';
+
+test('baseline 冻结：docs/data/schema.sql 的 sha256 等于登记值（改一个字节都算改历史）', () => {
+  // 与 `migrate.js:287` 同式：读 utf8 全文再 hash（不是 hash 文件字节流，两者对合法 UTF-8 等价）。
+  const sql = fs.readFileSync(path.join(HERE, '../../docs/data/schema.sql'), 'utf8');
+  const actual = `sha256:${createHash('sha256').update(sql, 'utf8').digest('hex')}`;
+  assert.equal(
+    actual, BASELINE_SHA256,
+    'baseline 被改动了：它是对既有库的**历史记录**，改它会让所有既有部署拒绝启动'
+    + '（见 issue #977 / deploy/migrations/README.md）。新 DDL 请写成新编号迁移文件；'
+    + '若确实是误改，把这次改动还原即可（不需要改常量）。',
+  );
 });
 
 test('baseline 冻结：docs/data/schema.sql 不含 0006 的列（DDL 只走增量文件）', () => {

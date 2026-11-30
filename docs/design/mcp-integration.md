@@ -406,6 +406,64 @@ idle ──list/call 需要元数据或调用──▶ starting ──握手成�
 
 ---
 
+## 6.9 运行时契约（MCP runtime，薄）
+
+> 这一节是**裁决**，不是建议：运行时的职责边界就到这里，**不做**调度/配额/多租户策略。
+> 用户口径：「MCP 运行时其实不用管那么多，能注入的注入就好。」
+> 现实现：`portal/src/mcp-hub.js`（形态③ 平台常驻）；`runner/lib/mcp-client.js`（形态① run 内）。
+
+### 6.9.1 五个动词（对外只有这五个）
+
+| 动词 | 语义 | 输入 | 输出 |
+|---|---|---|---|
+| `ensure(key, spec)` | 懒启动；已 `ready` 直接复用 | `key` + `spec`（见 §6.9.2） | `ready` 或抛结构化错误 |
+| `callTool(key, tool, args)` | 转发 `tools/call`，**永不重试**（可能已执行） | key + 工具名 + 参数 | 上游 `result` 原样 |
+| `listTools(key)` | 转发 `tools/list` | key | `[{name, description, inputSchema?}]` |
+| `reap(key)` | 整组回收（`detached:true` ⇒ 杀**进程组**，不是杀 pid） | key | — |
+| `status()` | 状态与最近错误码，**读不触发启动** | — | `{key, state, lastErrorCode, lastSeenAt}` |
+
+- `initialize` / `tools/list` 允许**有限重试**；`tools/call` **一次都不重试**（与 §0 第 6 条一致）。
+- 状态机沿用 §6.4：`idle | starting | ready | failed | closed`。
+
+### 6.9.2 spec：运行时只认这一组字段
+
+```
+{ command, args, env, cwd, timeoutMs, transport: 'stdio' | 'http' | 'hub' }
+```
+
+- **谁拼 spec**：portal（从 `manifest` + 凭据来源拼），运行时**不判断凭据从哪来**；
+- 凭据只以 **env 注入**（形态③ 来自平台凭据文件；形态① 来自 agentd 代取），运行时**不落盘、不进日志、不回显**；
+- `transport='hub'` 时 `command/args/url` 必须为 null（形态③ 由平台代打，runner 侧不 spawn）。
+
+### 6.9.3 key 规则（**这是注入正确性，不是策略**）
+
+> 若两个请求注入了**不同的 env / cwd / 凭据**却命中同一个进程，那就是「A 的凭据被 B 用了」。
+
+`key = hash(slug, cwd, env 指纹, 凭据指纹)`：
+
+- **secret 只以指纹参与 key**（不可逆哈希），**绝不**把明文写进 key / 日志 / 状态面；
+- 形态③ 单一平台凭据 ⇒ 指纹恒定，等价于今天的 `slug` 键（不改变现行为）；
+- 一旦按 FDE 注入自有凭据（形态②）⇒ 指纹不同 ⇒ 自动分进程，**无需另写调度逻辑**。
+
+参考实现（同为「键 = 影响行为的全部要素 + secret 只以指纹入键」）：`opencode/packages/core/src/mcp/pool.ts:43-85`、`qwen-code/packages/core/src/tools/mcp-pool-key.ts:110-178`。
+
+### 6.9.4 明确**不做**（写在这里防止后人加）
+
+| 不做 | 为什么 |
+|---|---|
+| lease / 引用计数（qwen、codex 的做法） | 单人单栈场景没有多持有者；引入即多一套状态 |
+| 空闲 TTL / 硬上限的具体数值 | 数值只能靠真实负载定；先不做，等有需求再按 spec 加字段 |
+| 每会话一个实例 / 每请求一个实例 | 隔离由「起几个进程」决定，而那由 key 决定（§6.9.3），不需要运行时做调度 |
+| 配额、限流、多租户公平性 | 属平台策略层（网关/配额），不是 MCP 运行时 |
+| server 内部语义（如浏览器开几个 context） | 属该 MCP server 自己的实现，平台不介入 |
+
+### 6.9.5 两个已知正确性小洞（未修，登记在此）
+
+1. **`tools/list` 缓存可能被旧结果覆盖**：现实现调用后 `void backfillToolsCache(...)`，无 generation 校验；两次并发回填时旧结果可能盖掉新的。修法：单调 revision 比较（约 10 行）。
+2. **单帧上限缺失**：stdio 分帧已有（跨 chunk newline、`stdoutBuf`），但没有单帧字节上限；上游吐超长单帧时内存无界。参考 `opencode/packages/core/src/mcp/stdio.ts:11-18,80-124`。
+
+---
+
 ## 7. portal 侧实现
 
 ### 7.1 模块
