@@ -833,3 +833,23 @@ test('HA-11b listTools 失败与 callTool 同口径：不重试、退避闸门�
   const e2 = await hub.listTools({ slug: 'acme-search' }).then(() => null, (e) => e);
   assert.equal(e2.code, HUB_ERRORS.BACKOFF, `第二次应被退避闸门拦住，实际 ${String(e2?.code)}`);
 });
+
+// ---------------------------------------------------------------------------
+// #981④ 单请求超时上限：manifest 的 timeout_ms 不再被构造参数 callTimeoutMs 截断
+// 旧写法 `min(clampTimeout(...), callTimeoutMs)` 会把 60–300 s 的 timeout_ms 一律截回 60 s（默认 callTimeoutMs）。
+// 这里把 callTimeoutMs 压到 200 ms、manifest 给 2000 ms、假 server 延迟 600 ms：
+//   修好后 limit = clampTimeout(2000) = 2000 ⇒ 调用成功；
+//   改回 min(...) ⇒ limit = min(2000, 200) = 200 ⇒ 600 ms 响应必超时（这一格转红）。
+// ---------------------------------------------------------------------------
+test('#981④ manifest timeout_ms 大于 callTimeoutMs 时不被截断：600 ms 慢响应仍能成功', async () => {
+  const root = mkTmp('t981-4');
+  const counter = counterPath(root);
+  const pool = new HubFakePool({
+    items: [mcpItem({ manifest: { timeout_ms: 2000 }, flags: ['--counter', counter, '--delay-ms', '600'] })],
+  });
+  const hub = trackedHub({ pool, credsDir: credDirWith(), callTimeoutMs: 200, closeGraceMs: 20 });
+
+  const result = await hub.callTool({ slug: 'acme-search', tool: 'echo', args: { q: 'slow' } });
+  assert.match(JSON.stringify(result), /tool=echo/, '超时上限抬到 2000 ms 后，600 ms 的慢响应必须成功并拿到正文');
+  assert.equal(readCounter(counter), 1, '假 server 确实收到了这一次 tools/call');
+});

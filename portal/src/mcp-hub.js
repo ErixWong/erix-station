@@ -511,7 +511,11 @@ export function createMcpHub(options = {}) {
 
   /** 发一帧并等响应；超时只摘账不重试（`tools/call` 永不重试）。 */
   function request(e, method, params, timeoutMs) {
-    const limit = Math.min(clampTimeout(timeoutMs ?? callTimeoutMs), Math.max(callTimeoutMs, 1));
+    // issue #981 ④：`callTimeoutMs` 只是**缺省值**，不是上限。上限由 `clampTimeout` 统一给
+    // （非法/非正 ⇒ 缺省；否则夹到 `MAX_CALL_TIMEOUT_MS` = 300 s）。
+    // 旧写法 `min(clampTimeout(...), callTimeoutMs)` 会把 manifest 里 60–300 s 的 `timeout_ms`
+    // 一律截回 60 s（默认 `callTimeoutMs`），即「配了也不生效」。
+    const limit = clampTimeout(timeoutMs ?? callTimeoutMs);
     const id = e.nextId++;
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
