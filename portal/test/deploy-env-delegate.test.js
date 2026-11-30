@@ -1936,7 +1936,11 @@ function makeCoordChecker(root) {
         // ⚠ **两侧都要边界**（复审 `cp-2611301125-rc39t9` 必修）：只看右边 `=` 的话，
         //   `XERIX_STATION_TOKEN=` 这种「同后缀改名」仍会以**子串**命中（`o` 落在 `X` 之后）。
         //   与 #951 的 `alice-p` / #966 的 `skills-extra` 是同一类前缀/后缀碰撞。
-        const isIdentChar = (c) => c != null && /[A-Za-z0-9_$]/.test(c);
+        // ⚠ 标识符字符类必须是 **Unicode 感知**的（复审 `cp-2611301140-paxrhc` 必修）：
+        //   `[A-Za-z0-9_$]` 挡不住 `éERIX_STATION_TOKEN=` / `键ERIX_STATION_TOKEN=` —— JS 标识符
+        //   允许 Unicode 字母，那两种前缀同样构成子串假绿。`\p{ID_Continue}` + `$`（JS 允许但
+        //   不在 ID_Continue 里）才是「这个字符能不能接在标识符里」的正确判据。
+        const isIdentChar = (c) => c != null && /[\p{ID_Continue}$]/u.test(c);
         const isInjectForm = (o) => code[o + key.length] === '='
           && !isIdentChar(o > 0 ? code[o - 1] : null);
         if (offs.some((o) => inSpan(o) && isInjectForm(o))) return problems;
@@ -2366,6 +2370,20 @@ test('#969-格④ 同后缀改名（`XERIX_STATION_TOKEN=`）不得以子串撑�
     const inj = whereProblems([{ key: 'ERIX_STATION_TOKEN', reason: 'r', where: '注入点 portal/src/provisioner.js' }], new Map(), dir).join('\n');
     assert.match(inj, /注入点角色没有命中/, '`XERIX_STATION_TOKEN=` 是另一个键，不能当注入点证据');
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('#969-格⑥ Unicode 标识符前缀（`é…` / `键…`）也不得撑绿注入角色', () => {
+  // 复审 `cp-2611301140-paxrhc` 必修：`[A-Za-z0-9_$]` 挡不住 Unicode 前缀，而那两种前缀
+  // 在 JS 里同样是**合法的标识符延续**⇒ 仍会以子串命中 `ERIX_STATION_TOKEN`。
+  for (const prefix of ['é', '键']) {
+    const dir = fixtureRoot({
+      'portal/src/provisioner.js': `export function c(t) { return buildContainerConfig({ env: [\`${prefix}ERIX_STATION_TOKEN=\${t}\`] }); }\n`,
+    });
+    try {
+      const inj = whereProblems([{ key: 'ERIX_STATION_TOKEN', reason: 'r', where: '注入点 portal/src/provisioner.js' }], new Map(), dir).join('\n');
+      assert.match(inj, /注入点角色没有命中/, `\`${prefix}ERIX_STATION_TOKEN=\` 是另一个键，不能当注入点证据`);
+    } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  }
 });
 
 test('#969-格⑤ 同一段里两个角色词并存 ⇒ fail-closed 红（不许静默挑一个）', () => {
