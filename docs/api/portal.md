@@ -3802,7 +3802,8 @@ markdown 渲染器，`null` 会渲染成字面量 "null"）。`slug` 形状不�
 - `transport` 三选一里的两个（`sse` 等一律 400）；`stdio` 必须给 `command` 且**不含空格**
   （`command` 是 argv[0]，不是 shell 串）；`http` 必须给 `url` 且 scheme ∈ {http,https}；两者互斥。
 - `reason` 缺或不在四选一 ⇒ **`capability_reason_required`**（专属码，前端据此高亮那个下拉）。
-- `resident` 只接受 `false`/缺省；其它值 ⇒ `capability_kind_unsupported`（P1 不做常驻容器）。
+- `resident` 接受 `false`（缺省）/`'platform'`；`'container'` 与其它值 ⇒ `capability_kind_unsupported`
+  （形态② 未交付；形态③ 已交付，见 `design/mcp-integration.md` §2 与文首「现状」）。
 - `slots` 上限 16 条；`name` 匹配 `^[A-Z][A-Z0-9_]{0,63}$` 且**不许撞保留名**
   （`PATH`/`HOME`/`ERIX_*`/`MCP_*`/`NODE_*` 等，两侧都判）；`kind:'secret'` 只能 `inject:'env'` 或 `'header'`
   （`context` 一律不许：那是模型可见的上下文，秘密进那里等于写进提示词）；`stdio` 只能 `env`、`http` 才能 `header`；重名 ⇒ `capability_slot_invalid`。
