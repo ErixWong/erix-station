@@ -30,6 +30,13 @@ export const GIT_LIGHT_MAX_REPOS = 20;
 /** 目录发现预算：先到先停。耗尽 ⇒ `partial`（绝不因"没扫完"而显绿）。 */
 export const GIT_LIGHT_SCAN_BUDGET_MS = 300;
 export const GIT_LIGHT_SCAN_MAX_DIRS = 1500;
+/**
+ * 扫描深度上限：**root = 深度 0**，`root/x` = 深度 1，`root/x/y` = 深度 2。
+ * 这是**范围**决定，不是性能决定：我们只对 2 级以内负责，更深的不属于灯的账（#494）。
+ * 表现：深度 0/1 的目录会被 readdir（以便发现深度 2 的 `.git`）；深度 2 的目录不再入队
+ * （深度 3 及其以下一律看不见）。撞这条边界是**设计内**的，**不算** `partial`。
+ */
+export const SCAN_MAX_DEPTH = 2;
 /** 一次请求的总预算（仓库多时逐个 2s 会把请求拖到几十秒，总预算是闸）。 */
 export const GIT_LIGHT_TOTAL_BUDGET_MS = 6000;
 /** 单条 status 的超时与流式早停条数（脏的时候只想知道"有没有 + 前几个"）。 */
@@ -298,33 +305,43 @@ async function inspectRepo({ rel, abs, remainingMs, gitBin, now }) {
 }
 
 /**
- * 找仓库：预算式 BFS。**命中 `.git` 即为一个仓库且不再下钻**（唯一例外：有 `.gitmodules` 的仓库要再往里看——
- * 子模块是被声明的，不是野生的）。跳过 `SCAN_EXCLUDE_DIRS` 与 symlink。预算耗尽 ⇒ `partial`。
- * 为什么不是固定深度：固定 2 层会**无声无息**漏掉 `apps/svc-a`（深度 3）这类容器形状，用户看到的是绿；
- * 预算式 + `partial` 把"漏"变成"明说的漏"（#359 §4.2）。
+ * 找仓库：**深度上限 `SCAN_MAX_DEPTH`** 的预算式 BFS。**命中 `.git` 即为一个仓库且不再下钻**
+ * （唯一例外：有 `.gitmodules` 的仓库要再往里看——子模块是被声明的，不是野生的）。跳过
+ * `SCAN_EXCLUDE_DIRS` 与 symlink。深度 0/1 的目录会被 readdir，深度 2 的目录不再入队（深度 3
+ * 及其以下一律看不见）。深度上限是**范围**决定（root=0，只对 2 级以内负责），**不算** `partial`；
+ * `partial` 只由预算/目录数耗尽触发（#494）。
  */
 function discoverRepos(rootAbs, { budgetMs, maxDirs, now }) {
   const deadline = now() + budgetMs;
   const found = hasDotGit(rootAbs) ? [{ abs: rootAbs, rel: '' }] : [];
-  const queue = [{ abs: rootAbs, rel: '' }];
+  // 队列项带 depth：root=0；一个目录被 readdir 意味着它的深度 ≤ 1（它的子项深度 ≤ 2）。
+  const queue = [{ abs: rootAbs, rel: '', depth: 0 }];
   let visited = 1;
   let partial = false;
   while (queue.length > 0) {
-    const { abs, rel } = queue.shift();
+    const { abs, rel, depth } = queue.shift();
     let entries;
     try { entries = fs.readdirSync(abs, { withFileTypes: true }); } catch { continue; }
     // 命中仓库的目录默认不下钻（里面是它的内部结构，不是平级仓库）；声明了子模块的例外。
     const descendInsideRepo = rel === '' || fs.existsSync(path.join(abs, '.gitmodules'));
+    const childDepth = depth + 1;
     for (const e of entries) {
       if (!e.isDirectory() || e.isSymbolicLink() || !isSafeName(e.name)) continue;
       if (SCAN_EXCLUDE_DIRS.has(e.name)) continue;
       if (!descendInsideRepo && hasDotGit(abs)) continue;
       const childAbs = path.join(abs, e.name);
       const childRel = rel ? `${rel}/${e.name}` : e.name;
+      // 深度 2 及以内的仓库都被发现（childDepth ≤ SCAN_MAX_DEPTH）。
       if (hasDotGit(childAbs)) found.push({ abs: childAbs, rel: childRel });
+      // ⚠ 预算检查必须**先于**深度判断（评审 `cp-2611301421-p74ugm` 必修）：
+      //   深度 2 的候选目录也要算进 `visited`/deadline——否则一个深度 1 目录里有十万个子目录时，
+      //   我们对每一个都 stat 一次 `.git` 却永不触发预算 ⇒ "预算"名存实亡（`partial` 也不会置）。
       if (now() > deadline || visited >= maxDirs) { partial = true; break; }
       visited++;
-      queue.push({ abs: childAbs, rel: childRel });
+      // 深度上限：只有 childDepth < SCAN_MAX_DEPTH 的目录才入队（即只 readdir 深度 0/1），
+      // 深度 2 的目录发现到就停、不再往里看 ⇒ 深度 3 不可见。这是范围边界，**不记** `partial`。
+      if (childDepth >= SCAN_MAX_DEPTH) continue;
+      queue.push({ abs: childAbs, rel: childRel, depth: childDepth });
     }
   }
   return { repos: found, partial, visited };
@@ -393,7 +410,9 @@ export async function getGitLight({ userSpaceRoot, fdeName, cwd, gitBin = 'git',
       outer_repo: outer,
       repos: [],
       counts: { red: 0, yellow: 0, grey: 0, green: 0 },
-      partial: false,
+      // 评审 `cp-2611301421-p74ugm` 必修：发现阶段就已经 `partial`（预算耗尽）时，
+      // 不能对外宣称"确实没有仓库"——那会把"没找到"说成"不存在"。
+      partial,
       git_available: true,
       truncated_repos: 0,
       checked_at: new Date(now()).toISOString(),
@@ -421,7 +440,10 @@ export async function getGitLight({ userSpaceRoot, fdeName, cwd, gitBin = 'git',
     if (hit) { light = want; primary = hit; break; }
   }
   let reason = primary?.reason ?? light;
-  if (notFullyScanned) { light = 'grey'; primary = null; reason = 'unchecked_partial'; }
+  // 红是**证据**（亲眼看见的脏），绿/黄是**承诺**（没扫完就没资格承诺）。#494：
+  // 没扫完只作废承诺（绿/黄压灰），**不作废已证实的红**——红保留 light 与 primary，
+  // 另有未扫完的部分由 `partial: true` 告知（前端拼文案）。
+  if (notFullyScanned && light !== 'red') { light = 'grey'; primary = null; reason = 'unchecked_partial'; }
   else if (light === 'green' && unchecked) { light = 'grey'; primary = null; reason = 'unchecked_partial'; }
 
   return {
@@ -445,7 +467,8 @@ export async function getGitLight({ userSpaceRoot, fdeName, cwd, gitBin = 'git',
     })),
     counts,
     // `partial` 的语义 = 「这不是一个完整结论」（扫描没走完 / 仓库数封顶 / 任一仓库没判完），
-    // 具体差在哪由 `reason` 说；前端拿它当「不得显绿 + 得给 ↻」的总开关。
+    // 具体差在哪由 `reason` 说。前端拿它：① 绿/灰时不得显绿 + 得给 ↻；② **红 + partial 仍显红**
+    // （证据不抹），但展开态额外提示「另有目录未扫完」（#494）。注意：深度上限不算 partial。
     partial: notFullyScanned || unchecked,
     git_available: gitAvailable,
     truncated_repos: truncatedRepos,

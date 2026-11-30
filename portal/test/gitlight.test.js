@@ -8,7 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { getGitLight, SCAN_EXCLUDE_DIRS, GIT_LIGHT_MAX_REPOS, GIT_STATUS_MAX_ENTRIES } from '../src/gitlight.js';
+import { getGitLight, SCAN_EXCLUDE_DIRS, SCAN_MAX_DEPTH, GIT_LIGHT_MAX_REPOS, GIT_STATUS_MAX_ENTRIES } from '../src/gitlight.js';
 import { DirError } from '../src/dirs.js';
 
 const GIT_ID = ['-c', 'user.email=t@t', '-c', 'user.name=t', '-c', 'commit.gpgsign=false'];
@@ -244,19 +244,48 @@ test('没有 git 二进制 ⇒ 干净已推送的仓库也不得显绿（缺数�
   assert.equal(r.reason, 'git_unavailable');
 });
 
-test('扫描预算耗尽 ⇒ partial 落灰，不显绿（"没扫完"必须是明说的漏）', async () => {
+test('没扫完（仓库数封顶）但有已证实的红 ⇒ 保持红、不压灰（红是证据，#494）', async () => {
   const { root, projects } = tmpUserspace();
-  makeSyncedRepo(projects, 'p1');
   const dir = path.join(projects, 'p1');
-  fs.mkdirSync(path.join(dir, 'sub-a'), { recursive: true }); // 有待入队的子目录，预算判据才有东西可判
-  fs.mkdirSync(path.join(dir, 'sub-b'), { recursive: true });
-  // now()：第一次给起点（算 deadline），第二次起直接跳出预算 ⇒ 发现阶段当场 partial
-  let calls = 0;
-  const now = () => (calls++ === 0 ? 1_000_000 : 1_000_000 + 10 ** 9);
-  const r = await light(root, '~/projects/p1', { now });
+  fs.mkdirSync(dir, { recursive: true });
+  git(['init', '-q', '-b', 'main'], dir);
+  fs.writeFileSync(path.join(dir, 'seed.txt'), '1\n');
+  git(['add', '-A'], dir);
+  git(['commit', '-q', '-m', 'seed'], dir);
+  fs.writeFileSync(path.join(dir, 'seed.txt'), 'uncommitted change\n'); // 根仓库脏 ⇒ 已证实的红
+  // 塞够仓库数上限以上的子仓库 ⇒ truncated_repos>0 ⇒ notFullyScanned，但 inspect 预算没动。
+  for (let i = 0; i < GIT_LIGHT_MAX_REPOS + 2; i++) {
+    const sub = path.join(dir, `r${i}`);
+    fs.mkdirSync(sub, { recursive: true });
+    git(['init', '-q', '-b', 'main'], sub);
+  }
+  const r = await light(root);
+  assert.ok(r.truncated_repos > 0, '得有“没扫完”的账');
   assert.equal(r.partial, true);
-  assert.equal(r.light, 'grey');
-  assert.equal(r.reason, 'unchecked_partial', '得如实说"没查完"');
+  assert.equal(r.light, 'red', '红是亲眼看见的证据，没扫完不许把它作废');
+  assert.equal(r.primary.rel, '', '仍要点名脏的那个（根仓库）');
+  assert.equal(r.reason, 'uncommitted');
+});
+
+test('没扫完（仓库数封顶）但无红 ⇒ 压灰（绿/黄是承诺，没扫完没资格承诺，#494）', async () => {
+  const { root, projects } = tmpUserspace();
+  const dir = path.join(projects, 'p1');
+  fs.mkdirSync(dir, { recursive: true });
+  git(['init', '-q', '-b', 'main'], dir);
+  fs.writeFileSync(path.join(dir, 'seed.txt'), '1\n');
+  git(['add', '-A'], dir);
+  git(['commit', '-q', '-m', 'seed'], dir); // 根仓库干净（无红）
+  for (let i = 0; i < GIT_LIGHT_MAX_REPOS + 2; i++) {
+    const sub = path.join(dir, `r${i}`);
+    fs.mkdirSync(sub, { recursive: true });
+    git(['init', '-q', '-b', 'main'], sub); // 空壳子仓库（空目录 ⇒ grey）
+  }
+  const r = await light(root);
+  assert.ok(r.truncated_repos > 0);
+  assert.equal(r.partial, true);
+  assert.notEqual(r.light, 'red', '无红时不得红');
+  assert.equal(r.light, 'grey', '没扫完 ⇒ 绿/黄承诺一律压灰');
+  assert.equal(r.reason, 'unchecked_partial');
 });
 
 test('.git 是读不懂的东西 ⇒ ⚪ unreadable，不 404 也不猜绿', async () => {
@@ -339,24 +368,108 @@ test('一个目录三个子仓库 + 根空壳：脏的那个点名，空壳只�
   assert.ok(r.repos.find((x) => x.rel === 'infra'));
 });
 
-test('嵌套仓库嵌在 3 层深也要被发现（固定深度 2 会无声漏掉 ⇒ 用户看到绿）', async () => {
+// ---------------------------------------------------------------------------
+// 深度上限（#494）：root=0，只对 2 级以内负责；更深的不属于灯的账（且不记 partial）
+// ---------------------------------------------------------------------------
+
+test('深度 2 的仓库要被看见（root/a/b/.git 脏 ⇒ 红，#494）', async () => {
   const { root, projects } = tmpUserspace();
   const dir = path.join(projects, 'p1');
+  fs.mkdirSync(dir, { recursive: true }); // p1 本身不是仓库（深度 0），只是容器
+  const deep = path.join(dir, 'a', 'b'); // a=深度1，b=深度2
+  fs.mkdirSync(deep, { recursive: true });
+  git(['init', '-q', '-b', 'main'], deep);
+  fs.writeFileSync(path.join(deep, 'a.js'), '1\n');
+  git(['add', '-A'], deep);
+  git(['commit', '-q', '-m', 'i'], deep);
+  fs.writeFileSync(path.join(deep, 'dirty.js'), 'x');
+
+  const r = await light(root);
+  assert.equal(SCAN_MAX_DEPTH, 2, '常量口径：上限就是 2');
+  const row = r.repos.find((x) => x.rel === 'a/b');
+  assert.ok(row, '深度 2 的仓库必须被发现');
+  assert.equal(row.light, 'red');
+  assert.equal(r.light, 'red');
+  assert.equal(r.primary.rel, 'a/b');
+  assert.equal(r.partial, false, '深度上限以内 ⇒ 不是 partial');
+});
+
+test('深度 2 的候选目录也要计入预算（预算在 10 次 now() 后到期 ⇒ partial 必须为 true）', async () => {
+  // 评审 `cp-2611301421-p74ugm` 必修：预算检查原先在深度判断**之后**，深度 2 的候选目录
+  // 全都不计入 visited/deadline ⇒ 一个深度 1 目录里塞十万个子目录也不会触发预算。
+  // ⚠ 判据要能区分两种实现：预算在 **第 10 次 now()** 到期。
+  //   · 深度 2 候选也计数 ⇒ 40 个候选会很快把预算吃光 ⇒ partial=true；
+  //   · 不计数（旧实现）⇒ 整个发现过程只调 2~3 次 now() ⇒ partial=false。
+  const { root, projects } = tmpUserspace();
+  const { dir } = makeSyncedRepo(projects, 'p1');
+  const wide = path.join(dir, 'wide'); // 深度 1
+  fs.mkdirSync(wide, { recursive: true });
+  for (let i = 0; i < 40; i += 1) fs.mkdirSync(path.join(wide, `d${i}`), { recursive: true }); // 深度 2 候选
+  let calls = 0;
+  const now = () => (calls++ < 10 ? 1_000_000 : 1_000_000 + 10 ** 9);
+  const r = await light(root, '~/projects/p1', { now });
+  assert.equal(r.partial, true, '深度 2 的候选目录必须计入预算（否则这条永远是 false）');
+});
+
+test('发现阶段就 partial 且一个仓库都没找到 ⇒ partial 如实为 true（不把"没找到"说成"不存在"）', async () => {
+  // 评审 `cp-2611301421-p74ugm` 必修：`found.length === 0` 分支原先硬写 `partial: false`。
+  // 这里让预算在 **第 3 次 now()** 就到期（1=startedAt、2=deadline、3=第一个子目录）。
+  const { root, projects } = tmpUserspace();
+  const dir = path.join(projects, 'p1'); // 根没有 .git
   fs.mkdirSync(dir, { recursive: true });
-  git(['init', '-q', '-b', 'main'], dir);
+  for (let i = 0; i < 40; i += 1) fs.mkdirSync(path.join(dir, `d${i}`), { recursive: true });
+  let calls = 0;
+  const now = () => (calls++ < 2 ? 1_000_000 : 1_000_000 + 10 ** 9);
+  const r = await light(root, '~/projects/p1', { now });
+  assert.equal(r.reason, 'no_repo');
+  assert.equal(r.partial, true, '预算耗尽时不许宣称"确实没有仓库"');
+});
+
+test('深度 3 的仓库不被发现（root/a/b/c/.git 脏 ⇒ 不算红，且 partial 必须 false，#494）', async () => {
+  const { root, projects } = tmpUserspace();
+  const { dir } = makeSyncedRepo(projects, 'p1'); // 根仓库干净已推送 ⇒ 本应绿
+  // 造一个深度 = SCAN_MAX_DEPTH+1 (=3) 的脏仓库：p1/nest/deep/proj
   const deep = path.join(dir, 'nest', 'deep', 'proj');
   fs.mkdirSync(deep, { recursive: true });
   git(['init', '-q', '-b', 'main'], deep);
   fs.writeFileSync(path.join(deep, 'a.js'), '1\n');
   git(['add', '-A'], deep);
-  git(['commit', '-q',  '-m', 'i'], deep);
-  fs.writeFileSync(path.join(deep, 'dirty.js'), 'x');
+  git(['commit', '-q', '-m', 'i'], deep);
+  fs.writeFileSync(path.join(deep, 'dirty.js'), 'x'); // 脏，但藏在深度 3 ⇒ 看不见
 
   const r = await light(root);
-  const deepRow = r.repos.find((x) => x.rel === 'nest/deep/proj');
-  assert.ok(deepRow, '发现规则必须走到任意深度（预算内），不靠固定深度常量');
-  assert.equal(deepRow.light, 'red');
+  assert.equal(r.repos.find((x) => x.rel === 'nest/deep/proj'), undefined, '深度 3 的仓库不得被发现');
+  assert.equal(r.repos.length, 1, '只能看见根仓库那一个');
+  assert.notEqual(r.light, 'red', '深度 3 的脏不得把灯染红');
+  assert.equal(r.light, 'green', '根仓库干净 ⇒ 绿');
+  assert.equal(r.partial, false, '撞深度上限是设计内的边界，不算 partial');
+});
+
+test('深度上限不影响 2 级以内（root/a 干净 + root/a/b 脏 ⇒ 红 primary 指 a/b，#494）', async () => {
+  const { root, projects } = tmpUserspace();
+  const dir = path.join(projects, 'p1');
+  fs.mkdirSync(dir, { recursive: true });
+  const a = path.join(dir, 'a');
+  fs.mkdirSync(a, { recursive: true });
+  git(['init', '-q', '-b', 'main'], a);
+  fs.writeFileSync(path.join(a, 'a.txt'), '1\n');
+  // a 是仓库且默认不下钻；声明了子模块（.gitmodules）才允许再往里看（保留的例外）。
+  // .gitmodules 必须随 a 一起提交，否则它自身未跟踪会把 a 染红、抢走 primary。
+  fs.writeFileSync(path.join(a, '.gitmodules'), '[submodule "b"]\n\tpath = b\n');
+  git(['add', '-A'], a);
+  git(['commit', '-q', '-m', 'i'], a); // a 干净（a.txt 与 .gitmodules 都已提交）
+  const b = path.join(a, 'b'); // 深度 2
+  fs.mkdirSync(b, { recursive: true });
+  git(['init', '-q', '-b', 'main'], b);
+  fs.writeFileSync(path.join(b, 'b.txt'), '1\n');
+  git(['add', '-A'], b);
+  git(['commit', '-q', '-m', 'i'], b);
+  fs.writeFileSync(path.join(b, 'dirty.js'), 'x'); // b 脏
+
+  const r = await light(root);
   assert.equal(r.light, 'red');
+  assert.equal(r.primary.rel, 'a/b', '同一次调用里 2 级以内的脏仓库照旧被发现并点名');
+  assert.equal(r.partial, false);
 });
 
 test('node_modules 里的仓库不参与（与 runner 侧 EXCLUDE_DIRS 同口径）', async () => {
