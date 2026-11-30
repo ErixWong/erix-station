@@ -21,3 +21,6 @@ tasks/
 
 # 无斜杠版本：`node_modules/` 只匹配目录，符号链接曾经因此溜进仓库（见本 PR）
 node_modules
+
+# pi 的扩展状态（coach 等）会落在 cwd/.pi/，含会话正文片段 ⇒ 绝不入库
+.pi/
