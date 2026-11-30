@@ -2314,7 +2314,7 @@ async function handleAdminApi(req, res, ctx, url) {
     if (req.method === 'POST') {
       requireJson(req);
       const body = await readJsonBody(req);
-      const host = await gitHosts.createGitHost(ctx.pool, body);
+      const host = await gitHosts.createGitHost(ctx.pool, body, { actorId: session.user.id });
       return sendJson(res, 201, { host });
     }
     throw new HttpError(405, 'method_not_allowed', 'method not allowed');
@@ -2325,11 +2325,11 @@ async function handleAdminApi(req, res, ctx, url) {
     if (req.method === 'PATCH') {
       requireJson(req);
       const body = await readJsonBody(req);
-      const host = await gitHosts.updateGitHost(ctx.pool, hostId, body);
+      const host = await gitHosts.updateGitHost(ctx.pool, hostId, body, { actorId: session.user.id });
       return sendJson(res, 200, { host });
     }
     if (req.method === 'DELETE') {
-      await gitHosts.deleteGitHost(ctx.pool, hostId);
+      await gitHosts.deleteGitHost(ctx.pool, hostId, { actorId: session.user.id });
       res.writeHead(204);
       res.end();
       return;

@@ -1,5 +1,8 @@
 // Git host 注册表：admin_key 仅在写入时接收，列表与更新响应永远只返回掩码。
 
+// 动作名是跨端面契约（issue #986 片 A / `docs/design/admin-audit.md` §3）：写侧只 import 常量，不再抄字符串。
+import { ACTIONS, changes } from '../shared/audit-actions.js';
+
 const HOST_FIELDS = `id, name, provider, base_url, admin_key, mode, enabled, created_at, updated_at`;
 const PROVIDERS = new Set(['gitea', 'github', 'gitlab']);
 const MINT_PROVIDERS = new Set(['gitea', 'gitlab']);
@@ -110,7 +113,7 @@ export async function listGitHosts(pool) {
   return { items: result.rows.map(toGitHost) };
 }
 
-export async function createGitHost(pool, fields = {}) {
+export async function createGitHost(pool, fields = {}, { actorId = null } = {}) {
   fields = objectInput(fields);
   if (fields.mode !== undefined) fail('mode', 'mode 由 provider 与 admin_key 自动决定', 'mode is determined automatically by provider and admin_key');
   const name = cleanName(fields.name);
@@ -120,12 +123,23 @@ export async function createGitHost(pool, fields = {}) {
   const mode = modeFor(provider, adminKey);
   const enabled = fields.enabled === undefined ? true : fields.enabled;
   if (typeof enabled !== 'boolean') fail('enabled', 'enabled 必须是布尔值', 'enabled must be a boolean');
+  // 审计值面（§3）：created 只记形状，`admin_key` 绝不入 details。
+  const details = JSON.stringify({ name, provider, base_url: baseUrl, mode, enabled });
   try {
+    // 单语句数据修改 CTE（口径同 `platform-prompts.js` 的 SAVE_SQL）：业务 INSERT 与审计 INSERT
+    // 同一条语句 ⇒ 要么都生效要么都不生效（审计 INSERT 失败 ⇒ 业务行也不落），不引入 pool.connect() 事务。
+    // `SELECT * FROM w` 仍返回业务行（列名不变），既有调用方与测试桩的列读取不受影响。
     const result = await pool.query(
-      `INSERT INTO git_hosts (name, provider, base_url, admin_key, mode, enabled)
-       VALUES ($1, $2, $3, $4, $5, $6)
-       RETURNING ${HOST_FIELDS}`,
-      [name, provider, baseUrl, adminKey, mode, enabled],
+      `WITH w AS (
+         INSERT INTO git_hosts (name, provider, base_url, admin_key, mode, enabled)
+         VALUES ($1, $2, $3, $4, $5, $6)
+         RETURNING ${HOST_FIELDS}
+       ), a AS (
+         INSERT INTO audit_log (actor_id, action, target, details)
+         SELECT $7, $8, w.name, $9::jsonb FROM w RETURNING 1
+       )
+       SELECT * FROM w`,
+      [name, provider, baseUrl, adminKey, mode, enabled, actorId, ACTIONS.ADMIN_GIT_HOST_CREATED, details],
     );
     return toGitHost(result.rows[0]);
   } catch (err) {
@@ -134,7 +148,7 @@ export async function createGitHost(pool, fields = {}) {
   }
 }
 
-export async function updateGitHost(pool, id, fields = {}) {
+export async function updateGitHost(pool, id, fields = {}, { actorId = null } = {}) {
   fields = objectInput(fields);
   const currentResult = await pool.query(`SELECT ${HOST_FIELDS} FROM git_hosts WHERE id = $1`, [id]);
   const current = currentResult.rows[0];
@@ -165,14 +179,29 @@ export async function updateGitHost(pool, id, fields = {}) {
     throw new GitHostError('host_in_use', '已有 FDE 使用该 host，不能更改 provider 或 base_url', { httpStatus: 409, en: 'an FDE already uses this host, so provider or base_url cannot be changed' });
   }
 
+  // 审计值面（§3）：updated 只记**变化**的键；`admin_key` 绝不入 details，只给 `admin_key_replaced`。
+  const diff = changes(
+    { name: current.name, provider: current.provider, base_url: current.base_url, mode: current.mode, enabled: current.enabled },
+    { name, provider, base_url: baseUrl, mode, enabled },
+    ['name', 'provider', 'base_url', 'mode', 'enabled'],
+  );
+  const adminKeyReplaced = (current.admin_key ?? null) !== (adminKey ?? null);
+  const details = JSON.stringify({ ...diff, admin_key_replaced: adminKeyReplaced });
   try {
+    // 单语句数据修改 CTE（同 `createGitHost`）：UPDATE 与审计 INSERT 同一条语句，原子；`SELECT * FROM w` 仍返回业务行。
     const result = await pool.query(
-      `UPDATE git_hosts
-          SET name = $2, provider = $3, base_url = $4, admin_key = $5, mode = $6,
-              enabled = $7, updated_at = now()
-        WHERE id = $1
-        RETURNING ${HOST_FIELDS}`,
-      [id, name, provider, baseUrl, adminKey, mode, enabled],
+      `WITH w AS (
+         UPDATE git_hosts
+             SET name = $2, provider = $3, base_url = $4, admin_key = $5, mode = $6,
+                 enabled = $7, updated_at = now()
+           WHERE id = $1
+         RETURNING ${HOST_FIELDS}
+       ), a AS (
+         INSERT INTO audit_log (actor_id, action, target, details)
+         SELECT $8, $9, w.name, $10::jsonb FROM w RETURNING 1
+       )
+       SELECT * FROM w`,
+      [id, name, provider, baseUrl, adminKey, mode, enabled, actorId, ACTIONS.ADMIN_GIT_HOST_UPDATED, details],
     );
     if (!result.rows[0]) throw new GitHostError('not_found', 'git host 不存在', { httpStatus: 404, en: 'the git host does not exist' });
     return toGitHost(result.rows[0]);
@@ -182,13 +211,27 @@ export async function updateGitHost(pool, id, fields = {}) {
   }
 }
 
-export async function deleteGitHost(pool, id) {
+export async function deleteGitHost(pool, id, { actorId = null } = {}) {
   const used = await pool.query('SELECT 1 FROM fde_git_accounts WHERE git_host_id = $1 LIMIT 1', [id]);
   if (used.rows.length > 0) {
     throw new GitHostError('host_in_use', '仍有 FDE 使用该 host，不能删除', { httpStatus: 409, en: 'an FDE still uses this host, so it cannot be deleted' });
   }
+  // 审计需要 `name`/`provider`（deleted 只记这两个），而 DELETE 只 RETURNING id ⇒ 先读一行拿名字。
+  // 读不到（id 不存在）也照常走后面的 DELETE 分支：CTE 命中 0 行 ⇒ 不写审计 ⇒ `SELECT id FROM w` 空 ⇒ 报 not_found。
+  const current = (await pool.query('SELECT name, provider FROM git_hosts WHERE id = $1', [id])).rows[0];
+  const details = JSON.stringify({ name: current?.name, provider: current?.provider });
   try {
-    const result = await pool.query('DELETE FROM git_hosts WHERE id = $1 RETURNING id', [id]);
+    // 单语句数据修改 CTE（同 `createGitHost`）：DELETE 与审计 INSERT 同一条语句，原子。target = host name（参数传，因 w 只有 id）。
+    const result = await pool.query(
+      `WITH w AS (
+         DELETE FROM git_hosts WHERE id = $1 RETURNING id
+       ), a AS (
+         INSERT INTO audit_log (actor_id, action, target, details)
+         SELECT $2, $3, $4, $5::jsonb FROM w RETURNING 1
+       )
+       SELECT id FROM w`,
+      [id, actorId, ACTIONS.ADMIN_GIT_HOST_DELETED, current?.name ?? '', details],
+    );
     if (result.rows.length === 0) throw new GitHostError('not_found', 'git host 不存在', { httpStatus: 404, en: 'the git host does not exist' });
   } catch (err) {
     if (err instanceof GitHostError) throw err;

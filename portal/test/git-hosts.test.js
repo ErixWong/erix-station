@@ -37,7 +37,7 @@ class GitHostPool {
       this.hosts.push(row);
       return { rows: [row] };
     }
-    if (sql.startsWith('DELETE FROM git_hosts')) {
+    if (sql.includes('DELETE FROM git_hosts')) {
       const i = this.hosts.findIndex((host) => host.id === params[0]);
       if (i < 0) return { rows: [] };
       const [row] = this.hosts.splice(i, 1);
@@ -83,7 +83,7 @@ class HttpGitHostPool extends FakePool {
     if (sql.includes('SELECT 1 FROM fde_git_accounts')) {
       return { rows: this.accounts.some((account) => account.git_host_id === params[0]) ? [{ '?column?': 1 }] : [] };
     }
-    if (sql.startsWith('DELETE FROM git_hosts')) {
+    if (sql.includes('DELETE FROM git_hosts')) {
       const index = this.hosts.findIndex((host) => host.id === params[0]);
       if (index < 0) return { rows: [] };
       this.hosts.splice(index, 1);
@@ -92,7 +92,7 @@ class HttpGitHostPool extends FakePool {
     if (sql.includes('FROM git_hosts WHERE id')) {
       return { rows: this.hosts.filter((host) => host.id === params[0]) };
     }
-    if (sql.startsWith('UPDATE git_hosts')) {
+    if (sql.includes('UPDATE git_hosts')) {
       const [id, name, provider, base_url, admin_key, mode, enabled] = params;
       const row = this.hosts.find((host) => host.id === id);
       if (!row) return { rows: [] };
