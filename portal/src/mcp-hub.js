@@ -619,12 +619,20 @@ export function createMcpHub(options = {}) {
     if (hubClosed) throw hubError(HUB_ERRORS.CLOSED, 'MCP hub 已关闭');
     const e = entryFor(key);
     const spec = await loadServerSpec({ pool, slug: key });
+    // issue #981 ③：计时**从进队列那一刻**开始（`withLock` 是按 slug 串行排队，排在别人后面
+    // 等掉的时间也是这次调用的时间）。取到锁时已过期 ⇒ 直接超时，**不得**再发 `tools/call`
+    // ——否则调用方早就放弃了，副作用却照打。
+    const deadline = now() + clampTimeout(spec.timeoutMs ?? callTimeoutMs);
     return withLock(e, async () => {
       if (hubClosed) throw hubError(HUB_ERRORS.CLOSED, 'MCP hub 已关闭');
+      const remaining = deadline - now();
+      if (remaining <= 0) {
+        throw hubError(HUB_ERRORS.TIMEOUT,
+          `MCP 请求超时（排队已耗尽 ${clampTimeout(spec.timeoutMs ?? callTimeoutMs)} ms 期限，未发出）`);
+      }
       try {
         await ensureReadyLocked(e, spec);
-        const result = await request(e, 'tools/call', { name: tool, arguments: args ?? {} },
-          spec.timeoutMs ?? callTimeoutMs);
+        const result = await request(e, 'tools/call', { name: tool, arguments: args ?? {} }, remaining);
         e.lastSeenAt = new Date(now()).toISOString();
         e.lastErrorCode = null;
         return result;
@@ -651,11 +659,18 @@ export function createMcpHub(options = {}) {
     if (hubClosed) throw hubError(HUB_ERRORS.CLOSED, 'MCP hub 已关闭');
     const e = entryFor(key);
     const spec = await loadServerSpec({ pool, slug: key });
+    // issue #981 ③：同 `callTool`——计时从进队列那刻开始，取锁时已过期 ⇒ 直接超时且**不发帧**。
+    const deadline = now() + clampTimeout(spec.timeoutMs ?? callTimeoutMs);
     return withLock(e, async () => {
       if (hubClosed) throw hubError(HUB_ERRORS.CLOSED, 'MCP hub 已关闭');
+      const remaining = deadline - now();
+      if (remaining <= 0) {
+        throw hubError(HUB_ERRORS.TIMEOUT,
+          `MCP 请求超时（排队已耗尽 ${clampTimeout(spec.timeoutMs ?? callTimeoutMs)} ms 期限，未发出）`);
+      }
       try {
         await ensureReadyLocked(e, spec);
-        const result = await request(e, 'tools/list', {}, spec.timeoutMs ?? callTimeoutMs);
+        const result = await request(e, 'tools/list', {}, remaining);
         e.lastSeenAt = new Date(now()).toISOString();
         e.lastErrorCode = null;
         return { tools: Array.isArray(result?.tools) ? result.tools : [] };
