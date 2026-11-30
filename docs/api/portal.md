@@ -146,7 +146,7 @@
 | 宏（管理台） | `GET /api/admin/macro-runs` | 全局执行账（keyset 倒序）：`?templateId=&status=&verdict=&userId=&from=&to=&limit=&cursor=`；行内**不含** `sessionId`/`childSessionId`（§4.24.12）|
 | 宏（管理台） | `GET /api/admin/macro-runs/:id` | 单条执行账详情（与列表行同形，同一个白名单；查无 ⇒ `404`，§4.24.12）|
 | 宏（管理台） | `GET /api/admin/macro-runs/summary` | 判决汇总（**跟着同一组筛选变**）：`{triggered, done, skipped, failed, byVerdict, usage}`；`byVerdict` 的分母是 `done`，不是 `triggered`（§4.24.12）|
-| 审计 | `GET /api/admin/audit` | **审计日志只读分页**（#964，§4.25：keyset `?before=&action=&actor=&limit=`；`action` 前缀匹配、`limit` 缺省 50 上限 200、非法回落默认；管理员） |
+| 审计 | `GET /api/admin/audit` | **审计日志只读分页**（#964，§4.25：keyset `?before=&action=&actor=&from=&to=&limit=`；`action` 前缀匹配、`limit` 缺省 50 上限 200、非法回落默认；管理员） |
 
 > LLM 管理这条线**其余**端点（`GET/PUT /api/admin/fdes/:name/llm`、
 > `POST /api/admin/fdes/:name/llm/heartbeat`、`GET /api/admin/llm/model-catalog`、
@@ -4996,6 +4996,9 @@ registry 默认 `60`**，并留**一次热读最多一条**点名 warn（`hotRea
   不用 `OFFSET`。`before` 非整数 ⇒ 忽略（从头）。
 - **`action`**：**前缀**匹配；通配符 `%` 只作**参数值**递驱动（`LIKE $n`），绝不拼进 SQL 文本（防注入）。
 - **`actor`**：表里存的是 `actor_id`（uuid）——传 uuid ⇒ 直接比 `actor_id`；否则按 `users.login` 解析（`LEFT JOIN users`）。
+- **`from` / `to`**（issue #946 ④）：按 `ts` 的**闭区间**过滤（`ts >= from` ∧ `ts <= to`）。值可以是 ISO 8601
+  或任何 `new Date()` 能解析的时刻；**非法值 ⇒ 静默忽略**（同本面其余参数，不报 400）；`from > to` ⇒ 空结果、不报错。
+  `audit_log.ts` 上有 `audit_log_ts_idx`。⚠ 边界是**精确时刻**：前端按分钟粒度选 ⇒ 要含 `12:00` 这一整分钟，`to` 得选到 `12:01`。
 - **`limit`**：缺省 50、上限 200；非法/非正 ⇒ 静默回落默认（这是一条“看历史”的读面，不是写入口，不报 400）。
 - **响应**：`{ items: [{ id, at, actor, action, target, details }], next_before }`。
   `at` 由 `ts` 格式化为 ISO；`actor` 优先给可解析的 `login`、否则回落 `actor_id`、否则 `null`；
