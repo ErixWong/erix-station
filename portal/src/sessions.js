@@ -882,6 +882,11 @@ export async function postMessage(pool, {
   //    分槽 ⇒ 必须原样透传、不许包一层。缺省 `null` ⇒ 只过第一道（绑定存在性，三处调用方都硬拦），
   //    与「网关不可达一律放行」同一取向；既有调用方与测试的调用形式一字不改（新增量有默认值）。
   llmGateway = null,
+  // coach S2b ①（docs/design/coach.md §7.1）：`synthetic` = 本次是「平台替用户说的话」（合成锚点行，
+  // 如教练督促），默认 false ⇒ 既有调用方（http 人发消息）行为逐字不变。true 时：messages 写正文
+  // （合成行在 transcript 无对应轮次，读侧取锚点自身）、不回写 users.last_activity_at（见下方守卫）、
+  // 响应体回显 synthetic: true。
+  synthetic = false,
 }) {
   // 体校验（与 handlePostMessage 的前置校验同一函数；此处兜底，保证直接调用者也拿不到非法数据）
   const valid = validateMessageBody({ content, attachments });
@@ -970,21 +975,36 @@ export async function postMessage(pool, {
     //    节流会把「12:00:03 他说过一句」抹成「12:00:00 他说过话」，而这一列存在的唯一理由就是「他什么时候说的这句话」。
     //  ③ **登录 / run 生命周期 / 改名 / 归档都不写它** ⇒ 它**允许比 `last_login_at` 旧**
     //    （登录了但一句话没说）。那是设计意图，别「顺手」在别处补写。
-    await client.query(`UPDATE users SET last_activity_at = now() WHERE id = $1`, [userId]);
+    // coach S2b ①：本列语义是「用户按下发送那一刻」（见上方三条红线 ①②③）——合成行是**平台替用户
+    // 说的话**，不是人真的拍了发送，故加守卫：只有 `synthetic !== true` 才写。位置**不挪**：仍在同一
+    // client、同一事务、紧贴上面 seq 分配旁（红线 ①），只是从无条件改为条件，绝不挪到别处或另开连接。
+    if (synthetic !== true) {
+      await client.query(`UPDATE users SET last_activity_at = now() WHERE id = $1`, [userId]);
+    }
     // P3 PR②b B2（docs/design/conversation-state.md §6）：**停止正文双写**——`messages` 降级为纯锚点行。
     // `content` 恒写空串：用户输入的文本真相已由下方 `appendUserInputTurn` 落在 `transcript_rounds`，
     // 读侧（`session-view.js` / `session-text.js`）一律从官方投影取文，本列对**新行**不再有语义。
     // 列本身仍是 `text NOT NULL`（不改 DDL），故写 `''`。
-    // 前瞻性例外（尚未实现，约束先钉住）：**合成行（`synthetic = true`，宿主注入的 judge/wrapup 之类）
-    // 必须继续写正文**——它在 transcript 里没有对应轮次，读侧取的就是锚点自身文本
+    // 前瞻性例外（coach S2b ① 已实现）：**合成行（`synthetic = true`，平台替用户说的话，如教练督促）
+    // 必须写正文**——它在 transcript 里没有对应轮次，读侧取的就是锚点自身文本
     // （`session-view.js` 的 `anchor.synthetic === true` 分支 + `session-text.js` 的 `CASE WHEN synthetic`）。
-    // 本路径（POST 用户消息）恒为非合成行，故可无条件写空串。
-    const msg = await client.query(
-      `INSERT INTO messages (session_id, seq, role, content, attachments)
-       VALUES ($1, $2, 'user', '', $3)
-       RETURNING id, seq, role, content, attachments, created_at`,
-      [s.id, seq, JSON.stringify(safeAttachments)],
-    );
+    // 本路径：非合成 ⇒ **逐字沿用现状 SQL**（`content` 恒写空串字面量、入参只有锚点元数据），
+    // 既有判据（session-title.test.js:417 「VALUES ($1,$2,'user','',$3)」 + 参数不含正文）才不被惊动；
+    // 合成 ⇒ 另走一条带 `synthetic` 列、`content` 取锚点自身 `safeContent` 的 INSERT。
+    const syntheticRow = synthetic === true;
+    const msg = syntheticRow
+      ? await client.query(
+          `INSERT INTO messages (session_id, seq, role, content, synthetic, attachments)
+           VALUES ($1, $2, 'user', $4, true, $3)
+           RETURNING id, seq, role, content, synthetic, attachments, created_at`,
+          [s.id, seq, JSON.stringify(safeAttachments), safeContent],
+        )
+      : await client.query(
+          `INSERT INTO messages (session_id, seq, role, content, attachments)
+           VALUES ($1, $2, 'user', '', $3)
+           RETURNING id, seq, role, content, attachments, created_at`,
+          [s.id, seq, JSON.stringify(safeAttachments)],
+        );
 
     // P3 契约①（erix-agent 0.15.0 起，写侧由引擎 appendUserTurn 承担）：同事务先将用户输入
     // 落入 session transcript，再创建/入队 run。round 推导（复用现有最大 round，空=0）、
@@ -1101,7 +1121,7 @@ export async function postMessage(pool, {
         // 气泡（portal.md §4.3），写空串会让刚发出的消息渲染成空气泡。此处不违反「不读 messages.content」：
         // 它是调用方刚提交的入参，且下一句 `appendUserInputTurn` 已把它写入 transcript（文本真相）。
         content: safeContent,
-        synthetic: false,
+        synthetic: syntheticRow,
         attachments: safeAttachments,
         created_at: msg.rows[0].created_at?.toISOString?.() ?? msg.rows[0].created_at,
       },

@@ -212,7 +212,7 @@ export async function evaluateAutoTitle(pool, {
     if (!first) return null; // 会话内还没有用户消息（不应发生：触发点是终态 run）
     // 新 user 轮数 = seq > auto_title_seq（NULL 游标 = 从未自动更新 → 按全部 user 消息计）
     const newRes = await pool.query(
-      `SELECT count(*)::int AS n FROM messages WHERE session_id = $1 AND role = 'user' AND seq > $2`,
+      `SELECT count(*)::int AS n FROM messages WHERE session_id = $1 AND role = 'user' AND seq > $2 AND synthetic = false`,
       [sessionId, s.auto_title_seq ?? 0],
     );
     const newUserCount = Number(newRes.rows?.[0]?.n ?? 0);

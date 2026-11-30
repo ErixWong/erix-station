@@ -137,11 +137,16 @@ export async function fetchUserTextTurns(executor, { sessionId, context, limit =
         ORDER BY seq ${order}${n !== null ? ` LIMIT $${params.length}` : ''}`,
     params,
   });
-  const turns = rows.map(({ row, anchor }) => ({
-    messageId: row.id,
-    seq: Number(row.seq),
-    ...withLegacy(anchor, row.content),
-  }));
+  // coach S2b ②（§7.1）：合成锚点（`synthetic === true`，如教练督促）在 transcript 里没有对应轮次、
+  // 不是用户真的说的话，故跳过——它不该进入 AI 改名上下文 / 自动标题降级链的 user 文本。
+  // ⚠ 只跳这里的展示/上文投影；`fetchInputTextByMessageId`（run task 取文路径）不跳，合成督促仍要能作为 task 交给 agent。
+  const turns = rows
+    .filter(({ row, anchor }) => !(anchor?.synthetic === true || row?.synthetic === true))
+    .map(({ row, anchor }) => ({
+      messageId: row.id,
+      seq: Number(row.seq),
+      ...withLegacy(anchor, row.content),
+    }));
   return desc ? turns.reverse() : turns;
 }
 
