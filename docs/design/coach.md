@@ -384,8 +384,11 @@ COACH_VERDICT: DONE|CONTINUE|BLOCKED
 - **`GET /api/sessions/:id` 的 DTO 加一个 `coach` 键**（与 `PUT` 响应同形）：`run_end` 之后前端本来就会
   `refreshSession`（`portal/frontend/src/stores/workbench.ts:504`），**因此不需要新增 SSE 事件类型**——
   SSE 白名单有对账测（`portal/test/event-surface-contract.test.js`），能不加就不加。
-  ⚠ 但 DONE/BLOCKED/escalated/user_stop/degraded 这些**自动关不产生新 run**，所以它们不会触发 `refreshSession`：
-  面板**打开期间按 15s 轮询** `GET /api/sessions/:id/coach`（面板是短命浮层，成本可忽略）；关掉面板即停。
+  ⚠ 但 DONE/BLOCKED/escalated/user_stop/degraded 这些**自动关不产生新 run**，所以它们不会触发 `refreshSession`。
+  ⇒ 两档轮询，缺一 chip 就会说谎：
+  - **chip 处于 armed 态时每 60s 拉一次** `GET /api/sessions/:id/coach`（与倒计时的本地时钟同一个 tick；
+    关掉会话即停）。没有这一档，"12m 后"会在自动关之后一直挂在那里。
+  - **面板打开期间每 15s 拉一次**（面板是短命浮层，成本可忽略）；关掉面板即停。
 
 ---
 
@@ -410,9 +413,11 @@ COACH_VERDICT: DONE|CONTINUE|BLOCKED
 | 关（含从没开过） | `教练 关` | 中性灰，不是告警色 |
 | 开，未到点 | `教练 · 12m 后` | 距下次检查 > 1 分钟显示剩余整分 |
 | 开，已到点（下一拍就判） | `教练 · 即将检查` | ≤ 1 分钟 |
+| 开，判定在飞 | `教练 · 判定中` | `judging_at` 在 5 分钟租约内（**跨请求可见**，所以刷新后也显示它） |
 | 已自动关 | `教练 · 已完成` / `· 卡住了` / `· 你按了停止` / `· 判定不可用` / `· 已归档` | 可一键重开；`title` 里带原因与建议 |
 
-（"正在判定"不做成 chip 状态——它只在同步请求期间存在，跨请求不可见；那是面板里按钮的 loading 态。）
+（`判定中` 是**真的** chip 状态：`judging_at` 是落库的租约（§4.4），所以刷新、换标签页、换设备都看得到它。
+进程崩溃留下的租约最多显示 5 分钟，之后按 `due` 处理。）
 
 ### 10.2 面板（点 chip 打开，520px 以内浮层）
 
@@ -426,6 +431,8 @@ COACH_VERDICT: DONE|CONTINUE|BLOCKED
 ```
 
 - **必须有**的四格：状态、上次判定 + 建议、下次检查时刻、开关。少任何一格，用户就只能猜（这正是 pi 斜杠命令的病）。
+- **数据来源只有一个**：`GET /api/sessions/:id/coach`（打开面板即拉一次，之后 15s 一次）。**不做乐观更新**——
+  开关与间隔都以 `PUT` 的**响应体**为准（它来自 `RETURNING`，说的是库里现在的值），本地不自己造状态。
 - **成本**：`今天 3 次 · 1.2k token`。token = 当日 `run_state->>'host_coach' = 'true'` 的那些 run 的 `usage` 之和
   （判官调用不进账，见 §15.1）；拿不到就整段不出，不写 `0`。
 - 关着的时候：状态格显示"没在跑（已关）"+ 原因，控件只剩开关与间隔 —— **不显示倒计时**（没有倒计时可言）。
@@ -466,8 +473,9 @@ COACH_VERDICT: DONE|CONTINUE|BLOCKED
 | 6 | `disabled_reason='archived'` | `archived` | 会话已归档 |
 | 7 | `disabled_reason='degraded'` | `degraded` | 判定不可用（看 `last_error`） |
 | 8 | `now - ticked_at > 3 × 60s`（或 `ticked_at IS NULL`） | `degraded` | 循环没在跑（平台故障） |
-| 9 | `enabled` ∧ `next_check_at > now` | `waiting` | 已武装，{n} 分钟后检查 |
-| 10 | `enabled` ∧ `next_check_at <= now` | `due` | 已武装，下一拍就判 |
+| 9 | `enabled` ∧ `judging_at` 在 5 分钟租约内 | `checking` | 判定中… |
+| 10 | `enabled` ∧ `next_check_at > now` | `waiting` | 已武装，{n} 分钟后检查 |
+| 11 | `enabled` ∧ `next_check_at <= now` | `due` | 已武装，下一拍就判 |
 
 ⚠ **健康位（第 8 行）看 `ticked_at` 的 60s 心跳，不看 `checked_at`**：正常等 20 分钟的会话 `checked_at` 可能很旧，
 但 `ticked_at` 每拍都新（§3 字段纪律）。这一行就是 `09` §2 那张四态表里"水位线陈旧 = 循环没跑"的那一格，
@@ -535,7 +543,7 @@ npm run check:agents-hotlayer  # 只在改 AGENTS.md 时需要
 | S1 | 迁移 `0051` + `portal/src/coach.js` 纯逻辑层（`shouldTick` / `effectiveIntervalMs` / `parseCoachVerdict` / `nextAction` / `formatNudge`）+ `coach-logic.test.js` | `node --test portal/test/coach-logic.test.js` rc=0；`docs/data/model.md` 登记新表 |
 | S2 | 循环 + 判定（`judge()` 可注入 + `COACH_JUDGE_STUB`）+ 单飞租约 + 失败退避 + `postMessage` 的 `synthetic` 选项 + `stopSession` 写 `user_stop` + 归档写 `archived` + §7 四处读侧修正 | `coach-loop` / `coach-side-effects` rc=0；`session-view` / `session-text` / `session-title` / `macro-review` 的**既有**用例全绿（读侧是共享路径，改了必须证明没动别人） |
 | S3 | HTTP 三个端点 + `getSession` DTO 的 `coach` 键 + `coach-routes` 测试 + `docs/api/portal.md` | `npm test` rc=0；`check:doc-impl` rc=0 |
-| S4 | `CoachSwitch.vue` + 面板 15s 轮询 + i18n 成对 + 通知 titleKey + 前端 spec + §10.3 的 409 降级兜底 | `npm run check:frontend` rc=0 |
+| S4 | `CoachSwitch.vue` + 两档轮询（chip armed 60s / 面板 15s）+ 会话级复位（照 `sessionCompaction` / `sessionFolds` 逐处对齐，不得串会话/串账号残留）+ i18n 成对 + 通知 titleKey + 前端 spec + §10.3 的 409 降级兜底 | `npm run check:frontend` rc=0；切会话后不残留上一个会话的 coach 态 |
 | S5 | 真机验收（§13.3 八步）+ 面板截图过 vision | 八步逐条留痕（issue 评论） |
 
 S1 → S2 → S3 串行；S4 依赖 S3 的 API 形状，但可与 S3 的测试并行写。
