@@ -18,6 +18,9 @@ import {
 import { collectTranscriptFacts, projectSessionMessages } from './session-view.js';
 import { projectTranscriptForDisplay } from './display-projection.js';
 import { fetchUserTextTurns } from './session-text.js';
+// coach S3：会话 DTO 的 `coach` 键由 coach.js 的纯逻辑派生（deriveCoachState / effectiveIntervalMs）。
+// ⚠ coach.js 是**零 import 叶子**，本文件引它不构成任何环（coach-routes.js 反过来引本文件，方向单向）。
+import { deriveCoachState, effectiveIntervalMs, COACH_DEFAULT_INTERVAL_MS } from './coach.js';
 // issue #596 片 A：手工改名的 system 从 `platform_prompts` 取（每次现读、无缓存 ⇒ 保存后下一次改名就生效）。
 import { resolveEffectiveTitlePrompt } from './platform-prompts.js';
 import { appendUserInputTurn } from './transcript-store.js';
@@ -393,6 +396,83 @@ export async function createSession(pool, { userId, projectId, title, model, con
   return rowToSession(res.rows[0]);
 }
 
+/** coach DTO 里的时间戳一律出 ISO 字符串（无 ⇒ null）；Date / ISO 串 / epoch ms 都能吃。 */
+function coachIso(v) {
+  if (v == null) return null;
+  const n = v instanceof Date ? v.getTime() : (typeof v === 'number' ? v : Date.parse(String(v)));
+  return Number.isFinite(n) ? new Date(n).toISOString() : null;
+}
+/** coach DTO 派生要毫秒数喂 deriveCoachState（Number(ISO 串)=NaN 会把闸算错，故先归一）。 */
+function coachMs(v) {
+  if (v == null) return null;
+  const n = v instanceof Date ? v.getTime() : (typeof v === 'number' ? v : Date.parse(String(v)));
+  return Number.isFinite(n) ? n : null;
+}
+
+/**
+ * 进度教练 DTO（工单 §3，逐键；三处读侧——GET /coach、PUT /coach、GET /sessions/:id 的 `session.coach`——**共用这一份形状**）。
+ *
+ * - `coach` 缺省（无 `session_coach` 行）⇒ 全默认「关」形状，**不建行**：
+ *   `{enabled:false, interval_ms:1200000, state:'off', nudge_count:0, 其余 null}`。
+ * - `state` 是**派生值**（`deriveCoachState`，设计稿 §11），不是列。
+ * - `next_check_at` = 最后终态 run 的 `ended_at` + `effectiveIntervalMs(coach)`；无 run ⇒ null。
+ *   （传入的 `lastRunEndedAt` 来自读侧那条 LEFT JOIN LATERAL 的 `last_run_ended_at`。）
+ */
+export function buildCoachDto({ coach, lastRunEndedAt, now } = {}) {
+  const nowMs = coachMs(now) ?? Date.now();
+  if (!coach) {
+    return {
+      enabled: false, interval_ms: COACH_DEFAULT_INTERVAL_MS, state: 'off', nudge_count: 0,
+      checked_at: null, ticked_at: null, nudged_at: null, next_check_at: null,
+      last_verdict: null, last_advice: null, last_error: null, disabled_reason: null,
+    };
+  }
+  const endedAt = coachMs(lastRunEndedAt);
+  const nextMs = endedAt == null ? null : endedAt + effectiveIntervalMs(coach);
+  return {
+    enabled: coach.enabled === true,
+    interval_ms: coach.interval_ms ?? COACH_DEFAULT_INTERVAL_MS,
+    state: deriveCoachState({
+      coach: { ...coach, judging_at: coachMs(coach.judging_at), ticked_at: coachMs(coach.ticked_at) },
+      now: nowMs,
+      nextCheckAt: nextMs,
+    }),
+    nudge_count: Number(coach.nudge_count) || 0,
+    checked_at: coachIso(coach.checked_at),
+    ticked_at: coachIso(coach.ticked_at),
+    nudged_at: coachIso(coach.nudged_at),
+    next_check_at: nextMs == null ? null : new Date(nextMs).toISOString(),
+    last_verdict: coach.last_verdict ?? null,
+    last_advice: coach.last_advice ?? null,
+    last_error: coach.last_error ?? null,
+    disabled_reason: coach.disabled_reason ?? null,
+  };
+}
+
+/**
+ * 读一个会话的教练 DTO（**单条查询**：coach 行 LEFT JOIN LATERAL 最后终态 run 的 `ended_at`）。
+ * 无 `session_coach` 行 ⇒ 0 行 ⇒ 默认「关」DTO，**不建行**（设计稿 §3 / 工单 §3）。
+ * 不做属主校验（getSession 已先 `fetchSession` 挡过）；coach-routes 的 GET 侧同用本函数。
+ */
+export async function fetchCoachDto(pool, sessionId, { now } = {}) {
+  const res = await pool.query(
+    `SELECT c.enabled, c.interval_ms, c.nudge_count, c.fail_count,
+            c.checked_at, c.ticked_at, c.nudged_at, c.judging_at,
+            c.last_verdict, c.last_advice, c.last_error, c.disabled_reason,
+            r.ended_at AS last_run_ended_at
+       FROM session_coach c
+       LEFT JOIN LATERAL (
+         SELECT ended_at FROM runs
+          WHERE session_id = c.session_id AND status IN ('finished','failed')
+          ORDER BY queued_at DESC LIMIT 1
+       ) r ON true
+      WHERE c.session_id = $1`,
+    [sessionId],
+  );
+  const coach = res?.rows?.[0] ?? null;
+  return buildCoachDto({ coach, lastRunEndedAt: coach?.last_run_ended_at ?? null, now });
+}
+
 /**
  * GET /api/sessions/:id —— 会话详情 + 消息列表 + last_seq + active_run_id（§4.1 ChatSession 契约）。
  * 消息 keyset 分页（§1.3）：默认/无 cursor 取**最新** limit 条（升序返回）；cursor=更早一批的最小 seq，取 seq < cursor 的最新一批。
@@ -517,6 +597,9 @@ export async function getSession(
       // 别把两者「统一」成同一种缺席语义。数据源是同一趟 `transcript_rounds` 扫描（`collectTranscriptFacts`
       // 派生），**不受 `messages` 的 LIMIT 窗口限制** ⇒ 折叠落在窗口之外前端也收得到。每项口径复用 `folded.facts`。
       folds: facts.folds,
+      // coach S3（工单 §3）：教练状态 DTO。派生值 + 无行=关不建行，见 buildCoachDto / docs/api/portal.md §4。
+      // 属主/存在性/归档已由上面的 fetchSession 挡过（404 不泄露存在性）；无 coach 行 ⇒ 默认「关」DTO，绝不因此报错。
+      coach: await fetchCoachDto(pool, sessionId, { now: Date.now() }),
     },
     messages: projection,
     last_seq: Number(s.last_seq),
