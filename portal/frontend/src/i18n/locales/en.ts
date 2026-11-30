@@ -2393,6 +2393,82 @@ export const en = {
       chooseTemplate: 'Choose a template',
     },
   },
+  // coach (progress coach, feat-261130-17, `docs/design/coach.md` §10): top-bar pill + panel + send→queue fallback.
+  // Wording discipline (D9): state words only (finished / stuck / you stopped it / judging unavailable /
+  // archived) — never alarm words like "error" or "failure". Saying "stuck" reports the session's state;
+  // it does not raise an alert.
+  coach: {
+    // The **whole** pill sentence: goes into `title` / `aria-label` and is what the unit tests pin.
+    // (The two visible button halves are split out in `chipPart`.)
+    chip: {
+      off: 'Coach off',
+      waiting: 'Coach · in {left}',
+      soon: 'Coach · checking soon',
+      checking: 'Coach · judging',
+      done: 'Coach · finished',
+      blocked: 'Coach · stuck',
+      userStop: 'Coach · you stopped it',
+      degraded: 'Coach · judging unavailable',
+      archived: 'Coach · archived',
+    },
+    // How the visible text splits (§10.1: one pill, two click targets): the left half carries only the
+    // brand word (the switch), the right half carries the state word / countdown (opens the panel).
+    // `off` has no right half — there is nothing to count down to — so the left half is the whole sentence.
+    chipPart: {
+      brand: 'Coach',
+      waiting: '· in {left}',
+      soon: '· checking soon',
+      checking: '· judging',
+      done: '· finished',
+      blocked: '· stuck',
+      userStop: '· you stopped it',
+      degraded: '· judging unavailable',
+      archived: '· archived',
+    },
+    // The one sentence the judge returns (§5.3's four verdicts); the panel's state row interpolates it.
+    state: {
+      done: 'done',
+      continue: 'still has work',
+      blocked: 'blocked',
+      unclassified: 'not classified',
+    },
+    // The seven `disabled_reason` values (§3): when it is off, say **who** turned it off (D9: a statement,
+    // not an accusation).
+    reason: {
+      user_off: 'you turned it off',
+      done: 'judged done',
+      blocked: 'judged blocked',
+      escalated: 'nudges hit the limit',
+      user_stop: 'you stopped it',
+      degraded: 'judging unavailable',
+      archived: 'session archived',
+    },
+    panel: {
+      title: 'Progress coach',
+      aria: 'Progress coach panel',
+      hint: 'After {interval} of idle time an independent judge looks at what is still missing; if anything is, it just keeps going and closes itself when done.',
+      stateLabel: 'State',
+      adviceLabel: 'Advice',
+      intervalLabel: 'Interval',
+      armed: 'Armed · last judged "{verdict}" at {last} · next {next} · {count} today',
+      armedNeverJudged: 'Armed · never judged yet · next {next} · {count} today',
+      armedNoNext: 'Armed · last judged "{verdict}" at {last} · nothing scheduled yet · {count} today',
+      off: 'Not running (off)',
+      offWithReason: 'Not running (off) · {reason}',
+      checkNow: 'Check now',
+      checkHint: 'Run one pass immediately instead of waiting for the interval; if a judgement is already in flight it asks you to wait.',
+      checkOffHint: 'Cannot check while off: turn the switch on first.',
+      error: 'Nothing changed: {message}',
+      switchOn: 'Turn coach on',
+      switchOff: 'Turn coach off',
+      openPanel: 'Open coach panel',
+      closePanel: 'Close coach panel',
+    },
+    // §10.3: a send that collides with a running run degrades into the queue instead of failing. The
+    // parenthetical keeps `errors.runInProgress`'s wording — one fact, one phrasing (the rule set when
+    // #276 took errorMap apart).
+    queuedInstead: 'Queued instead (a run is already in progress): it gets picked up when that run ends, and your input is kept.',
+  },
   // `07` §21.3: a dedicated `notifications` table plus a bell in the top bar (not the message stream).
   notifications: {
     title: 'Notifications',
@@ -2408,6 +2484,13 @@ export const en = {
     macroTriggered: 'Macro "{name}"',
     reviewUnavailable: 'Review-on-completion is not enabled yet',
     macroFailed: 'Macro "{name}" failed to run',
+    // coach §9 (feat-261130-17): the auto-off families do not create a run and produce no SSE frame, so
+    // "the user must hear about it" rests entirely on these in-app notifications — same key + params
+    // convention as #850, rendered in the reader's language. Wording follows D9: state words, no alarms.
+    coachDone: 'Progress coach: judged done',
+    coachBlocked: 'Progress coach: stuck',
+    coachEscalated: 'Progress coach: nudges hit the limit',
+    coachDegraded: 'Progress coach: judging unavailable',
   },
   // `07` §21.4: a separate collapsed "Automation" group in the sidebar; sessions inside are read-only.
   macroSidebar: {
