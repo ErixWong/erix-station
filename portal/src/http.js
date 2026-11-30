@@ -3666,7 +3666,11 @@ async function handlePostCoachCheck(req, res, ctx, sessionId) {
   await readJsonBody(req); // 无体（空 JSON {}）；仍读掉保持行为一致
   const out = await coachRoutes.checkCoach(ctx.pool, {
     userId: session.user.id, sessionId,
-    config: ctx.config, log: ctx.log, notify: internal.notifySessionEvents,
+    // ⚠ 这里**不许**传 `notify: internal.notifySessionEvents`：教练循环的 `notify` 契约是
+    // 「写一条站内通知」（缺省 = `notifications.createNotification`），不是 SSE 推送。
+    // 传错的话 DONE / BLOCKED / degraded 的自动关通知会**静默丢失**（真机实测：disabled_reason 写对了、
+    // notifications 表里一行都没有）。SSE 那一路由 run_end / 消息本身承担。
+    config: ctx.config, log: ctx.log,
   });
   return sendJson(res, 200, out);
 }

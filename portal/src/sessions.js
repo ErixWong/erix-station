@@ -433,7 +433,12 @@ export function buildCoachDto({ coach, lastRunEndedAt, now } = {}) {
     enabled: coach.enabled === true,
     interval_ms: coach.interval_ms ?? COACH_DEFAULT_INTERVAL_MS,
     state: deriveCoachState({
-      coach: { ...coach, judging_at: coachMs(coach.judging_at), ticked_at: coachMs(coach.ticked_at) },
+      coach: {
+        ...coach,
+        judging_at: coachMs(coach.judging_at),
+        ticked_at: coachMs(coach.ticked_at),
+        created_at: coachMs(coach.created_at),
+      },
       now: nowMs,
       nextCheckAt: nextMs,
     }),

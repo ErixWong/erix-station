@@ -110,7 +110,16 @@ export function deriveCoachState({ coach, now, nextCheckAt }) {
   const j = coach.judging_at;
   if (coach.enabled && j != null && (now - Number(j)) < COACH_JUDGE_LEASE_MS) return 'checking';
   const t = coach.ticked_at;
-  if (t == null || (now - Number(t)) > COACH_STALE_MS) return 'degraded';
+  // `ticked_at` 为空有两种含义，别混：
+  //   ① 行**刚建**（用户刚开开关，循环还没跑到它）⇒ 正常，是 `waiting`（否则开关一开就显示「判定不可用」= 说谎）；
+  //   ② 行建了很久却从没被评估过 / 最后一次评估超过 3 分钟 ⇒ 循环没在跑（平台故障）⇒ `degraded`。
+  // 判据 = 行创建时刻（`created_at`，可选）：拿不到创建时刻时退回旧口径（空 ⇒ degraded）。
+  const created = coach.created_at == null ? null : Number(coach.created_at);
+  if (t == null) {
+    if (created != null && (now - created) <= COACH_STALE_MS) return coach.enabled ? 'waiting' : 'off';
+    return 'degraded';
+  }
+  if ((now - Number(t)) > COACH_STALE_MS) return 'degraded';
   if (coach.enabled && Number(nextCheckAt) > now) return 'waiting';
   return 'due';
 }

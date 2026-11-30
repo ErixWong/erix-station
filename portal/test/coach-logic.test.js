@@ -180,6 +180,19 @@ test('deriveCoachState：disabled_reason 六个自动关原因（优先于 check
   }
 });
 
+test('deriveCoachState：刚建的行（从没 tick 过）⇒ waiting，不是 degraded（开关一开就显示"判定不可用"是说谎）', () => {
+  const now = 1_000_000;
+  assert.equal(deriveCoachState({
+    coach: { enabled: true, disabled_reason: null, ticked_at: null, created_at: now - 5_000 },
+    now, nextCheckAt: now + 600_000,
+  }), 'waiting');
+  // 建了超过 3 分钟仍没 tick ⇒ 循环没在跑
+  assert.equal(deriveCoachState({
+    coach: { enabled: true, disabled_reason: null, ticked_at: null, created_at: now - 600_000 },
+    now, nextCheckAt: now + 600_000,
+  }), 'degraded');
+});
+
 test('deriveCoachState：enabled=false 且原因缺失（脏行）⇒ off，不显示成已武装', () => {
   assert.equal(deriveCoachState({ coach: { enabled: false, disabled_reason: null }, now: 1_000_000, nextCheckAt: 2_000_000 }), 'off');
 });
