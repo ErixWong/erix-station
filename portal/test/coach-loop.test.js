@@ -300,3 +300,23 @@ test('COACH_CANDIDATE_SQL 形状钉（7 个关键片段齐备）', () => {
     assert.ok(COACH_CANDIDATE_SQL.includes(frag), `候选 SQL 缺片段：${frag}`);
   }
 });
+
+// 评审 #1 回归钉：证据包必须吃**真实返回形状**（`{messageId,seq,text,source}`），不是 `{content}`。
+// 这两条红过：读侧取 `t.content` ⇒ 用户轮全空；助手正文传对象 ⇒ 渲染成 `[object Object]`，判官等于瞎判。
+test('buildEvidencePack：吃真实返回形状（{text} / 字符串），不得出现 [object Object] 或空用户轮', () => {
+  const pack = buildEvidencePack({
+    title: 'Chat', cwd: '~/projects/demo',
+    userTurns: [
+      { messageId: 'm1', seq: 1, text: '第一条用户话', source: 'transcript' },
+      { messageId: 'm2', seq: 3, text: '第二条用户话', source: 'transcript' },
+    ],
+    assistantText: '助手最后一句正文',
+    lastRun: { termination: { reason: 'end_turn' }, ended_at: '2026-11-30T00:00:00Z' },
+    gitLight: null,
+    coach: { nudge_count: 1, nudged_day: '2026-11-30', nudged_day_count: 1 },
+  });
+  assert.ok(pack.includes('第一条用户话') && pack.includes('第二条用户话'), '用户轮正文必须在证据包里');
+  assert.ok(pack.includes('助手最后一句正文'), '助手正文必须在证据包里');
+  assert.equal(pack.includes('[object Object]'), false, '不许把对象渲染进证据包');
+  assert.equal(pack.includes('【最近用户轮】无'), false, '有用户轮时不许写「无」');
+});

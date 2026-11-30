@@ -1074,7 +1074,11 @@ export async function postMessage(pool, {
     // coach S2b ①：本列语义是「用户按下发送那一刻」（见上方三条红线 ①②③）——合成行是**平台替用户
     // 说的话**，不是人真的拍了发送，故加守卫：只有 `synthetic !== true` 才写。位置**不挪**：仍在同一
     // client、同一事务、紧贴上面 seq 分配旁（红线 ①），只是从无条件改为条件，绝不挪到别处或另开连接。
-    if (synthetic !== true) {
+    // ⚠ 判据是**两个字段的并集**（评审 #6）：`synthetic: true` 是本次新加的显式标记，但宏任务
+    // （`macro-scheduled.js:201`）/ 只读审查（`macro-dispatcher.js:288`）/ 宏回灌（`macro-review.js:451`）
+    // 这些**既有**平台调用只传 `triggerKind: 'synthetic'`、不传 `synthetic` ⇒ 只看 `synthetic` 会把它们
+    // 漏掉，它们今天仍在把「平台起的任务」记成「用户活跃」。两个都看，才覆盖全部平台调用方。
+    if (synthetic !== true && triggerKind !== 'synthetic') {
       await client.query(`UPDATE users SET last_activity_at = now() WHERE id = $1`, [userId]);
     }
     // P3 PR②b B2（docs/design/conversation-state.md §6）：**停止正文双写**——`messages` 降级为纯锚点行。

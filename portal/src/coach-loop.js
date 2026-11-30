@@ -23,9 +23,20 @@ import {
 import { buildEvidencePack, judgeOnce } from './coach-judge.js';
 
 /** 候选查询（设计稿 §4.1 / 工单 §4.1，逐字）。一拍一条，时间闸在 JS 里算（退避判定依赖 nudge/fail）。 */
-export const COACH_CANDIDATE_SQL = `SELECT c.session_id, c.interval_ms, c.nudge_count, c.fail_count, c.nudged_day, c.nudged_day_count,
-       c.judging_at, c.ticked_at, s.user_id, s.cwd, s.title,
-       r.id AS last_run_id, r.termination, r.ended_at
+export const COACH_CANDIDATE_SQL = `SELECT c.session_id, c.enabled, c.interval_ms, c.nudge_count, c.fail_count,
+       c.nudged_day, c.nudged_day_count, c.judging_at, c.ticked_at, c.checked_at, c.nudged_at,
+       c.last_verdict, c.last_advice, c.last_error, c.disabled_reason,
+       s.user_id, s.cwd, s.title,
+       r.id AS last_run_id, r.termination, r.ended_at,
+       EXISTS (SELECT 1 FROM runs ar
+                WHERE ar.session_id = c.session_id AND ar.status IN ('queued','running','cancelling')) AS has_active_run,
+       EXISTS (SELECT 1 FROM queued_inputs q
+                WHERE q.session_id = c.session_id AND q.status IN ('pending','delivering')) AS has_queued_input,
+       EXISTS (SELECT 1 FROM containers ct
+                WHERE ct.user_id = s.user_id AND ct.status <> 'removed' AND ct.revoked_at IS NULL) AS has_container,
+       (s.status = 'active') AS session_active,
+       (u.status = 'active') AS user_active,
+       (s.origin = 'human')  AS is_human_session
   FROM session_coach c
   JOIN chat_sessions s ON s.id = c.session_id
   JOIN users u         ON u.id = s.user_id
@@ -35,17 +46,11 @@ export const COACH_CANDIDATE_SQL = `SELECT c.session_id, c.interval_ms, c.nudge_
      ORDER BY queued_at DESC LIMIT 1
   ) r ON true
  WHERE c.enabled
-   AND s.status = 'active'
-   AND u.status = 'active'
-   AND s.origin = 'human'
-   AND EXISTS (SELECT 1 FROM containers ct
-                WHERE ct.user_id = s.user_id AND ct.status <> 'removed' AND ct.revoked_at IS NULL)
-   AND NOT EXISTS (SELECT 1 FROM runs ar
-                    WHERE ar.session_id = c.session_id AND ar.status IN ('queued','running','cancelling'))
-   AND NOT EXISTS (SELECT 1 FROM queued_inputs q
-                    WHERE q.session_id = c.session_id AND q.status IN ('pending','delivering'))
    AND (c.judging_at IS NULL OR c.judging_at < now() - interval '5 minutes')
-   AND r.ended_at IS NOT NULL
+   AND r.ended_at <= now() - (
+         c.interval_ms
+         * GREATEST(power(2, least(c.nudge_count, 2)), power(2, least(c.fail_count, 2)))
+         * interval '1 millisecond')
  ORDER BY r.ended_at ASC
  LIMIT 5`;
 
@@ -151,9 +156,11 @@ function makeDefaultDeps(pool, cfg, log, now) {
       try { context = await loadTextContext(pool, { sessionId }); } catch (e) { log?.warn?.(`[coach] 读会话文本上下文失败 session=${sessionId}：${e?.message}`); }
       let userTurns = [];
       let assistantText = null;
-      try { userTurns = await fetchUserTextTurns(pool, { sessionId, context, limit: 3 }); } catch (e) { log?.warn?.(`[coach] 取用户轮失败 session=${sessionId}：${e?.message}`); }
+      // `desc: true` = 取**最近** 3 条（缺省是取最早的 3 条，对判官毫无用处）；返回值是 `{messageId,seq,text,source}`。
+      try { userTurns = await fetchUserTextTurns(pool, { sessionId, context, limit: 3, desc: true }); } catch (e) { log?.warn?.(`[coach] 取用户轮失败 session=${sessionId}：${e?.message}`); }
       if (runId) {
-        try { assistantText = await fetchRunAssistantText(pool, { sessionId, runId, context }); } catch (e) { log?.warn?.(`[coach] 取助手正文失败 session=${sessionId}：${e?.message}`); }
+        // 返回 `{messageId,seq,text,source}`；证据包要的是**正文串**，不是对象（否则会渲染成 `[object Object]`）。
+        try { const got = await fetchRunAssistantText(pool, { sessionId, runId, context }); assistantText = typeof got?.text === 'string' ? got.text : null; } catch (e) { log?.warn?.(`[coach] 取助手正文失败 session=${sessionId}：${e?.message}`); }
       }
       // ⚠ getGitLight 会抛错（cwd 非法 / 目录缺失 / 缺 userSpaceRoot / 无 git），四种取不到一律 ⇒ null（设计稿 §5.1）。
       let gitLight = null;
@@ -199,9 +206,13 @@ function makeDefaultDeps(pool, cfg, log, now) {
       const res = await q(CAS_NUDGE_SQL, [candidate.session_id, today, advice, candidate.nudge_count]);
       return res.rowCount > 0;
     },
-    disableCoach: (sessionId, reason) => q(
-      `UPDATE session_coach SET enabled = false, disabled_reason = $2, judging_at = NULL, updated_at = now()
-       WHERE session_id = $1 AND enabled`, [sessionId, reason]),
+    // 终态动作要**连判定结果一起落账**（§3/§6）：`last_verdict` / `last_advice` / `fail_count=0` 缺一不可——
+    // 否则「失败一次后判 DONE」会留下残留 fail_count（用户重开后一次失败就被停用），面板还会显示旧建议。
+    disableCoach: (sessionId, reason, extra = {}) => q(
+      `UPDATE session_coach SET enabled = false, disabled_reason = $2, judging_at = NULL,
+              last_verdict = COALESCE($3, last_verdict), last_advice = COALESCE($4, last_advice),
+              fail_count = 0, checked_at = COALESCE($5::timestamptz, checked_at), updated_at = now()
+       WHERE session_id = $1 AND enabled`, [sessionId, reason, extra.verdict ?? null, extra.advice ?? null, extra.checkedAt ?? null]),
     recordJudgeFail: ({ sessionId, lastError, lastVerdict }) => q(
       `UPDATE session_coach SET fail_count = fail_count + 1, last_error = $2, last_verdict = $3, updated_at = now()
        WHERE session_id = $1`, [sessionId, lastError, lastVerdict]),
@@ -281,7 +292,8 @@ async function processCandidate(ctx, candidate, userNudgesToday, { ignoreTimeGat
       } catch (e) {
         result = { verdict: null, advice: '', raw: '', error: String(e?.code || e?.message || e || 'judge_failed') };
       }
-      judged = true;
+      // `checked_at` 的定义是「最后一次**成功判定**」⇒ 只有拿到合法 verdict 才算（判官失败 / 未按协议答都不算）。
+      judged = result?.verdict != null;
       verdict = result?.verdict ?? null;
 
       // ④ 判官没按协议答 / 调用失败 ⇒ fail+1、last_error、last_verdict='unclassified'，**不投**；连续 2 次 ⇒ 关 + 通知。
@@ -303,17 +315,17 @@ async function processCandidate(ctx, candidate, userNudgesToday, { ignoreTimeGat
       // ⑤ 成功判定（含 done/blocked）⇒ 走动作；投递成功路径里 CAS 会把 fail_count 归零。
       const action = nextAction({ verdict: result.verdict, nudgeCount: candidate.nudge_count, escalateAt: COACH_ESCALATE_AT });
       if (action === 'sleep') {
-        await disableCoach(sessionId, 'done');
+        await disableCoach(sessionId, 'done', { verdict: result.verdict, advice: result.advice, checkedAt: new Date(now()) });
         await makeNotify(notify, candidate, { titleKey: 'notifications.coachDone', title: '教练：判定已完成，已自动停止督促', body: result.advice || '' });
         return { action: 'done', verdict };
       }
       if (action === 'blocked') {
-        await disableCoach(sessionId, 'blocked');
+        await disableCoach(sessionId, 'blocked', { verdict: result.verdict, advice: result.advice, checkedAt: new Date(now()) });
         await makeNotify(notify, candidate, { titleKey: 'notifications.coachBlocked', title: '教练：判定需人工，已自动停止督促', body: result.advice || '' });
         return { action: 'blocked', verdict };
       }
       if (action === 'escalate') {
-        await disableCoach(sessionId, 'escalated');
+        await disableCoach(sessionId, 'escalated', { verdict: result.verdict, advice: result.advice, checkedAt: new Date(now()) });
         await makeNotify(notify, candidate, { titleKey: 'notifications.coachEscalated', title: `教练：连续 ${COACH_ESCALATE_AT} 次都还有活，已停止自动督促`, body: result.advice || '' });
         return { action: 'escalated', verdict };
       }

@@ -96,13 +96,18 @@ export function buildEvidencePack({ title, cwd, userTurns, assistantText, lastRu
     parts.push('【最近用户轮】无');
   } else {
     const turnLines = turns.map((t, i) => {
-      const text = typeof t === 'string' ? t : (t?.content ?? '');
+      // 真实返回形状是 `{messageId, seq, text, source}`（`session-text.js:fetchUserTextTurns`），
+      // 不是 `{content}`。两种都收（评审 #1：只认 `content` ⇒ 用户轮全空，判官等于瞎判）。
+      const text = typeof t === 'string' ? t : (t?.text ?? t?.content ?? '');
       return `  [${i + 1}] ${clipChars(text, 500)}`;
     });
     parts.push(`【最近 ${turns.length} 条用户轮】\n${turnLines.join('\n')}`);
   }
 
-  parts.push(`【最后助手正文】\n${assistantText ? clipChars(assistantText, 4000) : '（无）'}`);
+  const assistantStr = typeof assistantText === 'string'
+    ? assistantText
+    : (assistantText?.text ?? '');
+  parts.push(`【最后助手正文】\n${assistantStr ? clipChars(assistantStr, 4000) : '（无）'}`);
 
   if (lastRun) {
     const reason = lastRun.termination?.reason ?? lastRun.termination ?? '未知';
