@@ -88,7 +88,8 @@
 - DNS 泛解析能力；证书方式（Let's Encrypt DNS-01 / 内部 CA / 自签）
 - 网络可达性：是否 VPN-only；公司出口是否有正向代理（会影响安全团队出口策略的落地方式，issue #3）
 - 宿主机：CPU / 内存 / 磁盘；Docker 版本；是否已有 Portainer（是）
-- SSO：OIDC provider 的 issuer / client 注册方式 / group claim 名称；或「先用本地账号」
+- SSO：OIDC provider 的 issuer / client 注册方式；或「先用本地账号」
+  （**group claim 不需要**：`role` 由平台本地指派，不从 claim 同步 —— 裁决 `2026-11-30`）
 - 端口占用现状（80/443/8080/5432 是否可用）
 - 已有的命名约定（容器前缀、卷目录）
 

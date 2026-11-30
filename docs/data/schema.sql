@@ -78,7 +78,8 @@ CREATE TABLE users (
   email         text UNIQUE,                       -- OIDC JIT 建档依据（规格 §7.1）；本地账号可空
   display_name  text NOT NULL DEFAULT '',
   role          text NOT NULL DEFAULT 'fde'
-                CHECK (role IN ('fde', 'admin')),  -- OIDC 后来自 group claim，不在 UI 手点（规格 §7.1）
+                CHECK (role IN ('fde', 'admin')),  -- 由平台**本地指派**（管理台 / bootstrap-admin），
+                                                   -- OIDC 只做认证、不同步 role（裁决 2026-11-30，规格 §7.1）
   fde_name      text UNIQUE
                 CHECK (fde_name ~ '^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$'),
                 -- 容器名 fde-<name> 的 <name>、预览域名首段（DNS 标签，≤63，规格 §8.5）；未建容器时 NULL

@@ -328,13 +328,15 @@ portal 的 `/api/forward-auth` 逻辑：**解析 `X-Forwarded-Host` → 精确�
 
 | | FDE 日常 | 本地 admin |
 |---|---|---|
-| 来源 | OIDC（JIT provisioning：首次登录按 email 建档，group claim 映射角色） | portal 本地表 |
+| 来源 | OIDC（JIT provisioning：首次登录按 email 建档；**role 不由 claim 决定**） | portal 本地表 |
 | 凭据 | 公司 SSO | 口令哈希 + **强制 TOTP**（目标 argon2id；P1 骨架暂用 `crypto.scrypt`，迁移项见 portal.md §2.9.4） |
 | 数量 | N | 1~2 个（写进值班文档） |
 | 用途 | 日常 | break-glass、初始 bootstrap（第一个 admin 只能本地建） |
 | 审计 | 常规 | **每次登录/操作强制审计 + 告警**（本地账号登录本身即异常信号） |
 
-角色来自 group claim（`fde` / `admin`），不在 UI 手点。
+**`role` 由平台本地指派**（管理台 / `bootstrap-admin`），IdP 的 group claim **不参与授权**（裁决 `2026-11-30`）：
+SSO 只回答「你是谁」（按 email JIT 建档），「你能做什么」只在 portal 本地表里决定。
+⇒ OIDC 接入**不依赖** group claim 名称，只需要 issuer + client 注册；管理台的角色下拉是本项目的授权入口，不是待删除的临时件。
 
 两条**身份护栏**（issue #648）：
 - **最后一名 active admin 不会死于一次 PATCH**：把某账号的 `role` 改成非 `admin` 或把 `status` 改成 `disabled`，只要改完之后库里不再存在 active admin ⇒ `409 last_admin`。判据按**目标账号**判、与 actor 是不是 admin 无关；**但 `actor` 就是目标本身（自降级/自停用）时不可用确认位豁免**——降完再没人能把自己升回管理台，所以 `confirm_last_admin: true` 也照样拦（`details.field` 指真正在改的那一格）。只有**另一名** admin 处置最后一名 active admin 时，才靠 `confirm_last_admin: true` 放行并另落一行审计。契约见 portal.md §`PATCH /api/admin/users/:id`。表格里的「数量 1~2 个」靠它兜住：break-glass 账号不致于在误点后彻底没人能进管理台。
