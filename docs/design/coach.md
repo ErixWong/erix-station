@@ -555,8 +555,9 @@ npm run check:agents-hotlayer  # 只在改 AGENTS.md 时需要
 
 ### 13.3 真机验收（**判定用桩**，不许靠"让模型恰好判 CONTINUE"）
 
-判定器是注入缝：`COACH_JUDGE_STUB=done|continue|blocked|garbage` **只在 `NODE_ENV !== 'production'` 时生效**，
-生效时面板状态里明写"判定：stub"（不许让人把桩当成真判官）。真机六步全部用桩跑，**另加一步真模型 smoke**（不要求特定判定）。
+判定器是注入缝：`COACH_JUDGE_STUB=done|continue|blocked|garbage` **且** `ERIX_COACH_ALLOW_STUB=1` 才生效
+（两个都要；显式旗标而不是看 `NODE_ENV`——容器里 `NODE_ENV=production` 恒真，拿它当门等于真机验收用不了桩）。
+生效时面板状态里明写"判定：stub"（不许让人把桩当成真判官）。真机六步全部用桩跑**另加一步真模型 smoke**（不要求特定判定）。
 
 1. 开一个会话 → 点开关 → 面板显示"已武装 · N 分钟后检查"。
 2. `COACH_JUDGE_STUB=continue` → 点「现在检查一次」→ 会话里出现一条**系统注入**样式的督促，`last_activity_at` 没变，
