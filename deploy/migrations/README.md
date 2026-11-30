@@ -6,11 +6,45 @@
 >
 > **baseline 已冻结**：`docs/data/schema.sql`（`version='0000_baseline'`）自 P1 起不可再改——
 > 改它会让 `00-init.sh`/runner 记录的真实 `sha256` 失配，runner 直接拒绝启动（§3.2 防改历史）。
-> 新增 DDL 一律写成新编号迁移文件（本目录），**不**回写 baseline。
+> **连注释都不能改**（2026-11-30 实测：纯注释改动 `41dff016` 就让所有既有库对新构建拒绝启动，issue #977）；
+> 闸 = `portal/test/migrations.test.js` 里钉住 sha256 的那条用例。
+> 新增 DDL 一律写成新编号迁移文件（本目录），**不**回写 baseline；失配的恢复路径见下。
 >
 > **已应用的迁移文件同样不可再改（2026-10-08 实测确认）**：runner 对**每个**已应用迁移记录 `sha256`
 > （`schema_migrations.checksum`），失配即拒绝启动——**连注释都不能改**。因此「补一句说明/修一个 typo」
 > 的正确做法是写进本文档或新迁移，**绝不回改历史迁移文件**；排查线索也写在这里（见文末「排障」）。
+
+### baseline 校验和失配了怎么办（恢复路径，issue #977）
+
+症状（`docker logs` / 启动即退出）：
+
+```
+[migrate] failed: baseline checksum mismatch (stored=sha256:…, expected=sha256:…); refusing to start
+```
+
+含义：**镜像里的 `schema.sql` 与库里记的那份不是同一份字节**。要么冻结件被人改了（绝大多数），
+要么镜像版本比库新/旧。两种情况的处置不同：
+
+1. **先判断是谁变了**：拿报错里两个哈希去比
+   `git log --oneline -- docs/data/schema.sql`（库里那份对应哪个提交）与镜像的构建提交。
+2. **冻结件被改了 ⇒ 还原那个提交**（首选）。冻结件是对既有库的历史记录，改它等于给所有部署制造停机。
+   `portal/test/migrations.test.js` 里有一条钉住它 sha256 的闸，改动的当场就会红。
+3. **确实需要重定基线**（例如冻结件在引入 checksum 之前就被改过、库里记的是旧值）⇒ 让 runner
+   **自己重算**，不要手抄哈希：把该行改成哨兵值，下次启动时 runner 会写入当前镜像的真实哈希
+
+   ```sql
+   UPDATE schema_migrations
+      SET checksum = 'sha256:<computed-by-migration-runner>'
+    WHERE version = '0000_baseline';
+   ```
+
+   哨兵常量在 `portal/src/migrate.js:22`（`BASELINE_SENTINEL`），回填逻辑在 `migrate.js:302-317`。
+   **前提**：跑这条 SQL 的人必须和随后启动的镜像用**同一份** `schema.sql`，否则回填的还是错的。
+4. 回填成功后启动会打印 `[migrate] baseline checksum recorded (sha256:…)`，把这行哈希与
+   `npm test` 里那道闸的常量对一次，两边必须一致。
+
+> 为什么不能「让 runner 在失配时自动重写」：那样就没人能发现冻结件被改过了——
+> 校验和的意义就是**停下来**。哨兵路径是有意留的人工口子，不是自动愈合。
 
 ## 目录职责
 
