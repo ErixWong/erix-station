@@ -3012,6 +3012,7 @@ function isValidAuditCursor(raw) {
  * - `action`：**前缀**匹配；⚠ 通配符 `%` 只作为**参数值**递驱动，绝不拼进 SQL 文本（防注入）；
  * - `actor`：表里存的是 `actor_id`（uuid）——传 uuid ⇒ 直接比 `actor_id`；否则按 `users.login` 解析（走 LEFT JOIN）；
  * - `limit`：默认 50，**上限 200**；非法/非正 ⇒ 回落默认。
+ * - `from` / `to`：按 `ts` 的**闭区间**过滤（`>=` / `<=`）；非法时刻 ⇒ 静默忽略（不报 400），`from > to` ⇒ 空结果。
  *
  * `details` **原样透传**（不改形状）；写侧已保证值面只存形状不存值（hub 调用那条不记 args/结果，
  * 凭据那条只有 `{slot,set}`）——这一约束由 `test/audit-view-964.test.js` 钉住。
@@ -3054,6 +3055,18 @@ async function handleAdminAudit(req, res, ctx, url) {
     const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(actor);
     params.push(actor);
     where.push(isUuid ? `a.actor_id = $${params.length}` : `u.login = $${params.length}`);
+  }
+
+  // from / to（issue #946 ④）：按 `ts` 闭区间过滤。非法时刻 ⇒ 静默忽略（本面是读面，不因手改 URL 报 400）。
+  // `audit_log.ts` 上有 `audit_log_ts_idx`；显式 `::timestamptz` 是为了让绑定值与列类型对得上，
+  // 不依赖驱动对 JS Date 的序列化口径。
+  for (const [name, op] of [['from', '>='], ['to', '<=']]) {
+    const raw = q.get(name);
+    if (raw === null || raw === '') continue;
+    const d = new Date(raw);
+    if (Number.isNaN(d.getTime())) continue;
+    params.push(d.toISOString());
+    where.push(`a.ts ${op} $${params.length}::timestamptz`);
   }
 
   params.push(limit);
