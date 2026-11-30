@@ -1943,9 +1943,14 @@ function makeCoordChecker(root) {
         //   星平面字符（如 `𐐀`）的后半个代理项会被当成边界。
         //   ⇒ 改成**带 `u` 标志的反向断言正则**：由引擎按**码点**判「前面不是标识符延续」，
         //   一次性覆盖 BMP / 星平面 / ZWNJ / ZWJ，不留"再补一个字符"的口子。
+        // ③ 还有一类**源码转义**形态（复审 `cp-2611301206-m6fp8h`）：模板串里写
+        //   `` `\u{10400}ERIX_STATION_TOKEN=` `` 时，前一个**原文**字符是 `}`，看着像边界，
+        //   但运行时的键名并不是 `ERIX_STATION_TOKEN`。要精确判它得解转义（等于写个词法器），
+        //   代价与收益不成比例 ⇒ 这里把 `\` 与 `}` 也划进「不许做前缀」的集合：判据**只会更严**
+        //   （真注入形前面是 `[` 或 `(` 或空白，不会被这两者挡掉）。
         const escRe = (t) => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
         const injectRe = new RegExp(
-          `(?<![\\p{ID_Continue}$\\u200C\\u200D])${escRe(key)}=`,
+          `(?<![\\p{ID_Continue}$\\u200C\\u200D\\\\}])${escRe(key)}=`,
           'gu',
         );
         const injectOffsets = [...code.matchAll(injectRe)].map((m) => m.index);
@@ -2376,6 +2381,21 @@ test('#969-格④ 同后缀改名（`XERIX_STATION_TOKEN=`）不得以子串撑�
     const inj = whereProblems([{ key: 'ERIX_STATION_TOKEN', reason: 'r', where: '注入点 portal/src/provisioner.js' }], new Map(), dir).join('\n');
     assert.match(inj, /注入点角色没有命中/, '`XERIX_STATION_TOKEN=` 是另一个键，不能当注入点证据');
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('#969-格⑦ 源码转义前缀（`\u{10400}` / `\x41`）也不得撑绿注入角色', () => {
+  // 复审 `cp-2611301206-m6fp8h`：模板串里写 `\u{10400}ERIX_STATION_TOKEN=` 时，前一个**原文**
+  // 字符是 `}`（看着像边界），但运行时键名不是 `ERIX_STATION_TOKEN`。判据把 `\` 与 `}`
+  // 也算进「不许做前缀」的集合 ⇒ 只会更严，不会误伤真注入形（真注入形前面是 `[`/`(`/空白）。
+  for (const prefix of ['\\u{10400}', '\\x41', '\\u0041']) {
+    const dir = fixtureRoot({
+      'portal/src/provisioner.js': 'export function c(t) { return buildContainerConfig({ env: [`' + prefix + 'ERIX_STATION_TOKEN=${t}`] }); }\n',
+    });
+    try {
+      const inj = whereProblems([{ key: 'ERIX_STATION_TOKEN', reason: 'r', where: '注入点 portal/src/provisioner.js' }], new Map(), dir).join('\n');
+      assert.match(inj, /注入点角色没有命中/, `\`${prefix}ERIX_STATION_TOKEN=\` 是另一个键，不能当注入点证据`);
+    } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  }
 });
 
 test('#969-格⑥ 非 ASCII 标识符前缀（`é` / `键` / ZWNJ / 星平面）也不得撑绿注入角色', () => {
