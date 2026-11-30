@@ -196,3 +196,81 @@ describe('⑤「加载更多」：走后端 keyset，不满页时隐藏', () => 
     expect(wrapper.find('[data-test="audit-load-more"]').exists()).toBe(false);
   });
 });
+
+/** 最后一次审计请求的 query（供时间区间用例断言）。 */
+function lastAuditQuery(fetchMock: ReturnType<typeof vi.fn>): URLSearchParams {
+  const calls = auditCalls(fetchMock);
+  return new URL(String(calls[calls.length - 1][0]), 'http://x').searchParams;
+}
+
+describe('⑦ 时间区间（#946 ④）：服务端过滤、清游标从第一页重拉', () => {
+  it('时间区间 ⇒ 服务端过滤：from/to 以 ISO 发出，且清掉游标从第一页重拉', async () => {
+    const { wrapper, fetchMock } = await mountAndOpenAudit((url) => {
+      if (url.startsWith(AUDIT_PATH)) return jsonResponse(200, { items: PAGE.items, next_before: '41' });
+      return undefined;
+    });
+    // 首屏不带时间参数
+    expect(auditCalls(fetchMock)[0][0]).not.toContain('from=');
+
+    const from = wrapper.get('[data-test="audit-from"]');
+    await from.setValue('2026-01-02T03:04');
+    await from.trigger('change');
+    await flushPromises();
+    let qs = lastAuditQuery(fetchMock);
+    expect(qs.get('from')).toBe(new Date('2026-01-02T03:04').toISOString());
+    expect(qs.get('to')).toBeNull();
+    expect(qs.has('before')).toBe(false);
+
+    const to = wrapper.get('[data-test="audit-to"]');
+    await to.setValue('2026-01-03T00:00');
+    await to.trigger('change');
+    await flushPromises();
+    qs = lastAuditQuery(fetchMock);
+    expect(qs.get('from')).toBe(new Date('2026-01-02T03:04').toISOString());
+    expect(qs.get('to')).toBe(new Date('2026-01-03T00:00').toISOString());
+    expect(qs.has('before')).toBe(false);
+    // 表格仍然渲染（时间过滤不破坏渲染）
+    expect(wrapper.findAll('[data-test="audit-row"]').length).toBe(PAGE.items.length);
+  });
+
+  it('连续改区间 ⇒ 先发的旧请求晚到时不得覆盖新结果（乱序响应）', async () => {
+    // 首屏立即返回；带 from/to 的两条区间请求挂起，由本格控制完成顺序。
+    const pending: Array<(r: Response) => void> = [];
+    const { wrapper } = await mountAndOpenAudit((url) => {
+      if (!url.startsWith(AUDIT_PATH)) return undefined;
+      if (url.includes('from=') || url.includes('to=')) {
+        return new Promise<Response>((resolve) => { pending.push(resolve); });
+      }
+      return jsonResponse(200, { items: PAGE.items, next_before: '41' });
+    });
+
+    // `setValue` 对 `datetime-local` 会同时触发 input（v-model）与 change（本组件的重拉），
+    // 所以这里**不要**再补一次 `trigger('change')`——那会多发一次请求。
+    const from = wrapper.get('[data-test="audit-from"]');
+    await from.setValue('2026-01-02T03:04');
+    await flushPromises();
+    const to = wrapper.get('[data-test="audit-to"]');
+    await to.setValue('2026-01-03T00:00');
+    await flushPromises();
+    expect(pending.length).toBe(2);
+
+    const stale = {
+      id: '7', at: '2026-01-02T03:04:05.000Z', actor: null,
+      action: 'stale.action', target: '', details: {},
+    };
+    const fresh = {
+      id: '8', at: '2026-01-03T00:00:00.000Z', actor: null,
+      action: 'fresh.action', target: '', details: {},
+    };
+    // 新请求（结束时间那条）先落地，旧请求（起始时间那条）后落地
+    pending[1](jsonResponse(200, { items: [fresh], next_before: null }));
+    await flushPromises();
+    pending[0](jsonResponse(200, { items: [stale], next_before: '7' }));
+    await flushPromises();
+
+    const actions = wrapper.findAll('[data-test="audit-cell-action"]').map((c) => c.text());
+    expect(actions).toEqual(['fresh.action']);
+    // 旧响应的 next_before 也不许落地（否则「加载更多」会把旧区间的游标带进新区间）
+    expect(wrapper.find('[data-test="audit-load-more"]').exists()).toBe(false);
+  });
+});

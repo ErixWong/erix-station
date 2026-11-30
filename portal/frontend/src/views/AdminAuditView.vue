@@ -6,6 +6,7 @@
 //   ① 分页走后端 keyset：`加载更多` 带上一页 `next_before` 再发一次请求；不满页时后端给 `null` ⇒ 按钮隐藏。
 //   ② 动作前缀过滤是**纯客户端**的（只在已加载的行里 `startsWith` 筛），不发请求——
 //      真正的历史翻页仍由「加载更多」这条 keyset 通道负责。
+//      ②' 时间区间（from/to）是**服务端**过滤：改了就从第一页重拉（与 ② 的客户端前缀过滤不同，别混）。
 //   ③ `details` 原样 `<pre>` 折叠展示，前端不改形状（写侧已保证值面只存形状不存值）。
 //   ④ 错误态口径同其余管理页：`admin.errorPrefix` + 服务端 `error.message` **原文**（不翻译）。
 import { computed, onMounted, ref } from 'vue';
@@ -36,6 +37,9 @@ const loadError = ref<string | null>(null);
 const expanded = ref<Set<string>>(new Set());
 /** 动作前缀过滤（客户端，不发请求）。 */
 const actionFilter = ref('');
+/** 时间区间（**服务端**过滤：改了就换数据集 ⇒ 必须清游标、从第一页重拉，不能只在已加载行里筛）。 */
+const fromLocal = ref('');
+const toLocal = ref('');
 
 function normalizeItems(raw: unknown): AuditItem[] {
   const list = (raw as { items?: unknown })?.items;
@@ -58,28 +62,57 @@ function errorText(e: unknown): string {
   return `${t('admin.errorPrefix')}${message}`;
 }
 
+/** `datetime-local` 的 `2026-11-16T08:30` → ISO（后端 `new Date()` 可解析；非法/空 ⇒ null ⇒ 不发该参数）。 */
+function toIso(local: string): string | null {
+  if (!local) return null;
+  const d = new Date(local);
+  return Number.isNaN(d.getTime()) ? null : d.toISOString();
+}
+
 function auditUrl(before: string | null): string {
   const qs = new URLSearchParams({ limit: String(PAGE_LIMIT) });
   if (before !== null) qs.set('before', before);
+  const from = toIso(fromLocal.value);
+  if (from) qs.set('from', from);
+  const to = toIso(toLocal.value);
+  if (to) qs.set('to', to);
   return `${AUDIT_PATH}?${qs.toString()}`;
 }
 
+/** 时间区间变化 ⇒ 数据集变了：游标归零、从第一页重拉（`加载更多` 只在同一区间内翻页）。 */
+function onRangeChange(): void {
+  void load(false);
+}
+
+/**
+ * 请求序号：只有**最新一次**请求的响应能落地。连续改时间区间时（选完起始再选结束）
+ * 两个请求同时在飞，先发的那条可能后到——它的 `items`/`next_before` 属于旧区间，
+ * 一旦写进去，页面就会拿旧区间的行配上新区间的筛选（评审 `cp-2611302045` major）。
+ */
+let loadSeq = 0;
+
 /** 拉一页。`append=true` 时接到已有列表尾部（加载更多）。 */
 async function load(append = false): Promise<void> {
+  const seq = ++loadSeq;
   loading.value = true;
   loadError.value = null;
+  // 换数据集（非追加）时先作废旧游标：否则请求失败后残留的旧 `next_before`
+  // 会让「加载更多」把**旧区间**的游标带进新区间。
+  if (!append) nextBefore.value = null;
   try {
     const body = await api<{ items?: unknown; next_before?: unknown }>(
       auditUrl(append ? nextBefore.value : null),
     );
+    if (seq !== loadSeq) return;
     const page = normalizeItems(body);
     items.value = append ? [...items.value, ...page] : page;
     nextBefore.value = typeof body?.next_before === 'string' ? body.next_before : null;
   } catch (e) {
+    if (seq !== loadSeq) return;
     if (!append) items.value = [];
     loadError.value = errorText(e);
   } finally {
-    loading.value = false;
+    if (seq === loadSeq) loading.value = false;
   }
 }
 
@@ -127,13 +160,35 @@ function loadMore(): void {
   <section data-test="admin-audit" class="space-y-4">
     <header class="flex flex-wrap items-center justify-between gap-2">
       <h2 class="text-lg font-semibold">{{ t('admin.audit.title') }}</h2>
-      <input
-        v-model="actionFilter"
-        data-test="audit-filter"
-        type="search"
-        class="rounded border px-2 py-1 text-sm"
-        :placeholder="t('admin.audit.filterPlaceholder')"
-      />
+      <div class="flex flex-wrap items-center gap-2">
+        <label class="flex items-center gap-1 text-xs opacity-70">
+          {{ t('admin.audit.fromLabel') }}
+          <input
+            v-model="fromLocal"
+            data-test="audit-from"
+            type="datetime-local"
+            class="rounded border px-2 py-1 text-sm"
+            @change="onRangeChange"
+          />
+        </label>
+        <label class="flex items-center gap-1 text-xs opacity-70">
+          {{ t('admin.audit.toLabel') }}
+          <input
+            v-model="toLocal"
+            data-test="audit-to"
+            type="datetime-local"
+            class="rounded border px-2 py-1 text-sm"
+            @change="onRangeChange"
+          />
+        </label>
+        <input
+          v-model="actionFilter"
+          data-test="audit-filter"
+          type="search"
+          class="rounded border px-2 py-1 text-sm"
+          :placeholder="t('admin.audit.filterPlaceholder')"
+        />
+      </div>
     </header>
 
     <p v-if="loadError" class="syserr" data-test="audit-error" role="alert">{{ loadError }}</p>

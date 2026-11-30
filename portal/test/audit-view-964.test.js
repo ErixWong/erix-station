@@ -91,6 +91,17 @@ class AuditPool extends FakePool {
       const mLogin = s.match(/u\.login = \$(\d+)/);
       if (mLogin) { const v = params[Number(mLogin[1]) - 1]; rows = rows.filter((r) => r.actor_login === v); }
 
+      const mFrom = s.match(/a\.ts >= \$(\d+)::timestamptz/);
+      if (mFrom) {
+        const v = Date.parse(String(params[Number(mFrom[1]) - 1]));
+        rows = rows.filter((r) => new Date(r.ts).getTime() >= v);
+      }
+      const mTo = s.match(/a\.ts <= \$(\d+)::timestamptz/);
+      if (mTo) {
+        const v = Date.parse(String(params[Number(mTo[1]) - 1]));
+        rows = rows.filter((r) => new Date(r.ts).getTime() <= v);
+      }
+
       // ORDER BY a.id DESC
       // 与 bigint 语义一致：先长度再字典序（不经 Number，2^53 以上也准）。
       const key = (r) => String(r.id);
@@ -423,5 +434,70 @@ test('#964⑥ `_` 也是 LIKE 通配符：`admin.fde_` 不得匹配 `admin.fdeX`
       '`_` 必须被 ESCAPE 还原成字面量下划线（否则会匹配到 fdeXsessions）');
     assert.ok(srv.pool.auditQueries.at(-1).params.includes('admin.fde\\_%'),
       '参数里 `_` 必须转义成 `\\_`');
+  } finally { await srv.close(); }
+});
+
+// ───────────────────────────────────────────────────────────────────────────────
+// ⑦ issue #946 ④：`from` / `to` 时间区间（闭区间、服务端过滤、非法静默忽略）
+// ───────────────────────────────────────────────────────────────────────────────
+test('#946④ from/to 按 ts 闭区间过滤（两端都含）', async () => {
+  const srv = await startServer(new AuditPool([
+    row(4, 'admin.a', { ts: new Date('2026-01-03T00:00:00.000Z') }),
+    row(3, 'admin.a', { ts: new Date('2026-01-02T12:00:00.000Z') }),
+    row(2, 'admin.a', { ts: new Date('2026-01-02T00:00:00.000Z') }),
+    row(1, 'admin.a', { ts: new Date('2026-01-01T00:00:00.000Z') }),
+  ]));
+  try {
+    const from = '2026-01-02T00:00:00.000Z';
+    const to = '2026-01-02T12:00:00.000Z';
+    const { status, body } = await get(srv, `?from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}`);
+    assert.equal(status, 200);
+    assert.deepEqual(body.items.map((i) => i.id), ['3', '2'], '边界上的两行都要在（闭区间）');
+    const { sql, params } = srv.pool.auditQueries.at(-1);
+    assert.match(sql, /a\.ts >= \$\d+::timestamptz/, 'from 必须落 ts 下界');
+    assert.match(sql, /a\.ts <= \$\d+::timestamptz/, 'to 必须落 ts 上界');
+    assert.ok(params.includes(from) && params.includes(to),
+      `绑定值必须是 ISO 字符串，实际 ${JSON.stringify(params)}`);
+  } finally { await srv.close(); }
+});
+
+test('#946④ 只给 from ⇒ 只有下界；非法时刻 ⇒ 静默忽略（不报 400、不拼进 SQL）', async () => {
+  const srv = await startServer(new AuditPool([
+    row(2, 'admin.a', { ts: new Date('2026-01-02T00:00:00.000Z') }),
+    row(1, 'admin.a', { ts: new Date('2026-01-01T00:00:00.000Z') }),
+  ]));
+  try {
+    const only = await get(srv, '?from=2026-01-02T00:00:00.000Z');
+    assert.equal(only.status, 200);
+    assert.deepEqual(only.body.items.map((i) => i.id), ['2']);
+    assert.match(lastSql(srv.pool), /a\.ts >= \$\d+::timestamptz/, 'from 生效');
+    assert.ok(!/a\.ts <= /.test(lastSql(srv.pool)), '没给 to 就不得出现上界条件');
+
+    for (const bad of ['abc', 'yesterday', '2026-13-45']) {
+      const { status, body } = await get(srv, `?from=${encodeURIComponent(bad)}&to=${encodeURIComponent(bad)}`);
+      assert.equal(status, 200, `非法时刻 ${bad} 不得 400`);
+      assert.deepEqual(body.items.map((i) => i.id), ['2', '1'], `非法时刻 ${bad} 应被忽略`);
+      assert.ok(!/a\.ts /.test(lastSql(srv.pool)), `非法时刻 ${bad} 不得进入 SQL`);
+    }
+  } finally { await srv.close(); }
+});
+
+test('#946④ from > to ⇒ 空结果（不报错）；区间与 keyset 并存', async () => {
+  const srv = await startServer(new AuditPool([
+    row(3, 'admin.a', { ts: new Date('2026-01-02T03:00:00.000Z') }),
+    row(2, 'admin.a', { ts: new Date('2026-01-02T02:00:00.000Z') }),
+    row(1, 'admin.a', { ts: new Date('2026-01-02T01:00:00.000Z') }),
+  ]));
+  try {
+    const empty = await get(srv, '?from=2026-01-03T00:00:00.000Z&to=2026-01-01T00:00:00.000Z');
+    assert.equal(empty.status, 200);
+    assert.deepEqual(empty.body.items, []);
+    assert.equal(empty.body.next_before, null);
+
+    const page = await get(srv, '?from=2026-01-02T00:00:00.000Z&to=2026-01-02T23:59:59.000Z&limit=2');
+    assert.deepEqual(page.body.items.map((i) => i.id), ['3', '2']);
+    assert.equal(page.body.next_before, '2', '区间内满页 ⇒ 游标仍是末条 id');
+    const next = await get(srv, `?from=2026-01-02T00:00:00.000Z&to=2026-01-02T23:59:59.000Z&limit=2&before=${page.body.next_before}`);
+    assert.deepEqual(next.body.items.map((i) => i.id), ['1'], '翻页后仍在区间内');
   } finally { await srv.close(); }
 });

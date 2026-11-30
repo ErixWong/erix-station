@@ -979,6 +979,8 @@ export const en = {
       loadMore: 'Load more',
       loading: 'Loading…',
       detailsLabel: 'Details',
+      fromLabel: 'From',
+      toLabel: 'To',
     },
     navGroup: {
       usersSeats: 'Users & seats',
