@@ -1030,8 +1030,11 @@ test('#322 结构锁：portal 侧「发一次对话」只有一个构造点，�
   const callers = fs.readdirSync(srcDir)
     .filter((n) => n.endsWith('.js'))
     .filter((n) => callOf(read(n)) > 0);
-  assert.deepEqual(callers, ['title-llm.js'],
-    '除定义处外，`chatCompletion(` 的调用点只能有 `title-llm.js` 一个 = portal 侧只有一条标题生成路径');
+  // issue #974：教练判官（`coach-judge.js`）是**第二个**业务消费者。锁要守的不变式不是"只有一个消费者"，
+  // 而是"**只有 `llm-chat.js` 一个构造点**"（URL / max_tokens / 超时 / key 头都在那里）⇒ 允许清单按名字列，
+  // 新增消费者必须改这张清单（一次显式裁决），而不是让它悄悄多一处。`title-llm.js` 仍是标题的唯一入口。
+  assert.deepEqual(callers, ['coach-judge.js', 'title-llm.js'],
+    '`chatCompletion(` 的业务消费者只有这两个（标题生成 / 教练判官）；新增必须改这张清单');
   assert.equal(callOf(read('llm-chat.js')), 0, 'llm-chat.js 自己不再调用（它是出口，不是消费者）');
 
   const titleLlm = read('title-llm.js');
