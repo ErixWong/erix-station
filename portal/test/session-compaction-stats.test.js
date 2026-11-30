@@ -262,9 +262,10 @@ test('#451 判据 5（成本红线）：一次 getSession 对 transcript_rounds 
   const transcriptQueries = pool.sqlLog.filter((sql) => sql.replace(/\s+/g, ' ').includes('FROM transcript_rounds'));
   assert.equal(transcriptQueries.length, 1, '聚合并入既有的那一次扫描，不许另起一笔');
   // 整条读取链的查询数一并钉住：任何「为聚合多打一条 SQL」的改动都会在这里红。
-  // 5 = chat_sessions / messages / user 锚点 / transcript_rounds / runs
+  // 6 = chat_sessions / messages / user 锚点 / transcript_rounds / runs / session_coach
   // （tool_calls 那条只在锚点带 run_id 时才发，本用例的锚点 run_id 为 null ⇒ 不发）。
-  assert.equal(pool.sqlLog.length, 5, `读取链共 5 条 SQL，实得 ${pool.sqlLog.length}`);
+  // session_coach 那条 = coach S3（feat-261130-17）在 DTO 里挂 `session.coach`（fetchCoachDto 单条 LEFT JOIN 查询）。
+  assert.equal(pool.sqlLog.length, 6, `读取链共 6 条 SQL，实得 ${pool.sqlLog.length}`);
 });
 
 // ---------------------------------------------------------------------------
