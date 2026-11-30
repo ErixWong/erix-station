@@ -8,8 +8,10 @@
 //   * **失败不抛**：抛错 / 非 2xx / 超时一律收敛成 `{ verdict:null, advice:'', raw:'', error:'…' }`
 //     （设计稿 §5.5：不降级、不静默、由循环层记 `fail_count` / `last_error`）。
 //
-// 桩（测试 / 验收用，不许靠"让模型恰好判 CONTINUE"）：`resolveJudgeStub` 只在非 production 读
-//   `COACH_JUDGE_STUB`，命中即**不调模型**直接返回固定判定。
+// 桩（测试 / 真机验收用，不许靠"让模型恰好判 CONTINUE"）：`resolveJudgeStub` 需**两把门同开**才生效：
+//   合法的 `COACH_JUDGE_STUB` 值 **且** 显式 `ERIX_COACH_ALLOW_STUB=1`。命中即**不调模型**直接返回固定判定。
+// ⚠ 门用显式 allow 旗标而**不是 `NODE_ENV`**（主 agent 裁决，覆盖工单 §3）：容器里 `NODE_ENV=production` 恒真，
+//   拿它当门等于「真机验收永远用不了桩」；显式 allow 旗标让生产默认仍拒绝桩、验收时手动开。
 
 import { chatCompletion } from './llm-chat.js';
 import { parseCoachVerdict } from './coach.js';
@@ -139,14 +141,16 @@ export function buildJudgePrompt(evidence) {
 const STUB_VALUES = new Set(['done', 'continue', 'blocked', 'garbage']);
 
 /**
- * 判定桩：只在**非 production** 读 `COACH_JUDGE_STUB`。
- * 取值 `done|continue|blocked|garbage`；其它值或 production ⇒ `null`（= 不桩）。
+ * 判定桩：**两把门同开**才返回桩值，否则 `null`（不桩）：
+ *   ① `env.COACH_JUDGE_STUB` 是 `done|continue|blocked|garbage` 之一；
+ *   ② `env.ERIX_COACH_ALLOW_STUB === '1'`（显式开关，缺省关）。
+ * 理由见文件头：**不用 `NODE_ENV` 当门**（容器恒 production 会让真机验收用不了桩）。
  */
 export function resolveJudgeStub(env = process.env) {
   const e = env || {};
-  if (e.NODE_ENV === 'production') return null;
+  if (String(e.ERIX_COACH_ALLOW_STUB ?? '') !== '1') return null; // ② 显式 allow 旗标，缺省关
   const v = String(e.COACH_JUDGE_STUB ?? '').trim().toLowerCase();
-  return STUB_VALUES.has(v) ? v : null;
+  return STUB_VALUES.has(v) ? v : null; // ① 四值合法，其它 ⇒ null
 }
 
 /** 桩命中时的返回值（不调模型）：`garbage` ⇒ verdict null。 */
