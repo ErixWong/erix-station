@@ -833,3 +833,89 @@ test('HA-11b listTools 失败与 callTool 同口径：不重试、退避闸门�
   const e2 = await hub.listTools({ slug: 'acme-search' }).then(() => null, (e) => e);
   assert.equal(e2.code, HUB_ERRORS.BACKOFF, `第二次应被退避闸门拦住，实际 ${String(e2?.code)}`);
 });
+
+// ---------------------------------------------------------------------------
+// #981④ 单请求超时上限：manifest 的 timeout_ms 不再被构造参数 callTimeoutMs 截断
+// 旧写法 `min(clampTimeout(...), callTimeoutMs)` 会把 60–300 s 的 timeout_ms 一律截回 60 s（默认 callTimeoutMs）。
+// 这里把 callTimeoutMs 压到 200 ms、manifest 给 2000 ms、假 server 延迟 600 ms：
+//   修好后 limit = clampTimeout(2000) = 2000 ⇒ 调用成功；
+//   改回 min(...) ⇒ limit = min(2000, 200) = 200 ⇒ 600 ms 响应必超时（这一格转红）。
+// ---------------------------------------------------------------------------
+test('#981④ manifest timeout_ms 大于 callTimeoutMs 时不被截断：600 ms 慢响应仍能成功', async () => {
+  const root = mkTmp('t981-4');
+  const counter = counterPath(root);
+  const pool = new HubFakePool({
+    items: [mcpItem({ manifest: { timeout_ms: 2000 }, flags: ['--counter', counter, '--delay-ms', '600'] })],
+  });
+  const hub = trackedHub({ pool, credsDir: credDirWith(), callTimeoutMs: 200, closeGraceMs: 20 });
+
+  const result = await hub.callTool({ slug: 'acme-search', tool: 'echo', args: { q: 'slow' } });
+  assert.match(JSON.stringify(result), /tool=echo/, '超时上限抬到 2000 ms 后，600 ms 的慢响应必须成功并拿到正文');
+  assert.equal(readCounter(counter), 1, '假 server 确实收到了这一次 tools/call');
+});
+
+// ---------------------------------------------------------------------------
+// #981③ 排队时间计入同一调用期限：排在别人后面等掉的期限也算超，过期请求**一帧都不发**
+// `withLock` 按 slug 串行排队。第一条（timeout_ms=5000 + 假 server 延迟 400 ms）占住同一 slug 的锁；
+// 第二条把 manifest timeout_ms 改成 50 ⇒ 排在第一条后面，取到锁时 50 ms 期限早已耗尽
+//   ⇒ mcp_call_timeout，且**不得**再发 tools/call（判据：假 server counter 恰为 1 = 只有第一条发出去）。
+// 变异自证：把 deadline 计算挤进 withLock 回调（取锁后才算）⇒ 第二条 remaining=50>0 ⇒ 会发帧
+//   ⇒ counter 变 2 ⇒ 本格转红。
+// ---------------------------------------------------------------------------
+test('#981③ 排队耗尽期限 ⇒ mcp_call_timeout 且过期那条一帧都不发（counter 恰 1）', async () => {
+  const root = mkTmp('t981-3');
+  const counter = counterPath(root);
+  const item = mcpItem({ manifest: { timeout_ms: 5000 }, flags: ['--counter', counter, '--delay-ms', '400'] });
+  const pool = new HubFakePool({ items: [item] });
+  const hub = trackedHub({ pool, credsDir: credDirWith(), callTimeoutMs: 5000, closeGraceMs: 20 });
+
+  // 第一条：期限 5000 ms 远大于 400 ms 延迟 ⇒ 会成功并占住锁整段 400 ms（不先 await）。
+  const p1 = hub.callTool({ slug: 'acme-search', tool: 'echo', args: { q: 'a' } }).then((r) => ({ ok: r }), (e) => ({ err: e }));
+
+  // 等第一条确实把 tools/call 发出去（counter==1）⇒ 此刻锁被占、假 server 正在 400 ms 延迟中，
+  // 且第一条已读到 timeout_ms=5000（此时改 manifest 不会再影响它）。
+  const until = Date.now() + 3000;
+  while (readCounter(counter) < 1 && Date.now() < until) await new Promise((r) => setTimeout(r, 10));
+  assert.equal(readCounter(counter), 1, '前置：第一条必须已把 tools/call 发到假 server（占住锁）');
+
+  // 现在把期限压到 50 ms 再发第二条：它会排在第一条后面，取到锁时期限早已耗尽（400 ms ≫ 50 ms）。
+  item.manifest.timeout_ms = 50;
+  const p2 = hub.callTool({ slug: 'acme-search', tool: 'echo', args: { q: 'b' } }).then((r) => ({ ok: r }), (e) => ({ err: e }));
+
+  const r2 = await p2;
+  assert.ok(r2.err, `第二条必须 reject，实际 ${JSON.stringify(r2)}`);
+  assert.equal(r2.err.code, HUB_ERRORS.TIMEOUT, `第二条错误码必须是 mcp_call_timeout，实际 ${String(r2.err && r2.err.code)}`);
+
+  const r1 = await p1;
+  assert.ok(r1.ok, `第一条（期限 5000 ms）必须成功，实际 ${JSON.stringify(r1)}`);
+
+  // 关键：第二条一帧都没发 ⇒ 假 server 只收到第一条那一个 tools/call。
+  assert.equal(readCounter(counter), 1, '排队过期的第二条不得再发帧，假 server 必须只收到 1 个 tools/call');
+});
+
+// ---------------------------------------------------------------------------
+// #981③（评审必修④）`listTools` 走的是**另一条** deadline/request 路径，必须同样钉住：
+// 排队过期 ⇒ mcp_call_timeout 且一帧 `tools/list` 都不发（假 server 只收到第一条那一个 tools/call）。
+// ---------------------------------------------------------------------------
+test('#981③ listTools 排队过期同样不发帧，且写入 lastErrorCode', async () => {
+  const root = mkTmp('t981-3b');
+  const counter = counterPath(root);
+  const item = mcpItem({ manifest: { timeout_ms: 5000 }, flags: ['--counter', counter, '--delay-ms', '400'] });
+  const pool = new HubFakePool({ items: [item] });
+  const hub = trackedHub({ pool, credsDir: credDirWith(), callTimeoutMs: 5000, closeGraceMs: 20 });
+
+  const p1 = hub.callTool({ slug: 'acme-search', tool: 'echo', args: { q: 'a' } }).then((r) => ({ ok: r }), (e) => ({ err: e }));
+  const until = Date.now() + 3000;
+  while (readCounter(counter) < 1 && Date.now() < until) await new Promise((r) => setTimeout(r, 10));
+  assert.equal(readCounter(counter), 1, '前置：第一条必须已把 tools/call 发到假 server（占住锁）');
+
+  item.manifest.timeout_ms = 50;
+  const err = await hub.listTools({ slug: 'acme-search' }).then(() => null, (e) => e);
+  assert.equal(err?.code, HUB_ERRORS.TIMEOUT, `listTools 排队过期必须 mcp_call_timeout，实际 ${String(err?.code)}`);
+  assert.equal(hub.health('acme-search').lastErrorCode, HUB_ERRORS.TIMEOUT,
+    '排队过期要写进 lastErrorCode（管理面看得见），但不许回收还活着的进程');
+
+  const r1 = await p1;
+  assert.ok(r1.ok, `第一条（期限 5000 ms）必须成功，实际 ${JSON.stringify(r1)}`);
+  assert.equal(readCounter(counter), 1, 'listTools 排队过期那一帧不得发出，假 server 仍只收到 1 个 tools/call');
+});

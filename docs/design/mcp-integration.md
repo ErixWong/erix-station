@@ -473,9 +473,18 @@ idle ──list/call 需要元数据或调用──▶ starting ──握手成�
 
 **但"不做"不许砍掉正确性**，以下三条属于正确性、必须在运行时内保证：
 
-1. **排队时间计入同一调用期限**：hub 的 `withLock` 是按 key 串行排队，**超时计时必须在取锁之前开始**；取到锁时已过期的请求**不得再发出去**。
+1. **排队时间计入同一调用期限**（已落地，issue #981 ③）：hub 的 `withLock` 按 key 串行排队，
+   `callTool` / `listTools` **在取锁之前**算 deadline；取到锁时已过期 ⇒ 直接 `mcp_call_timeout`，**一帧都不发**。
+   锁内的**冷启动**（spawn + initialize）同样占掉调用方的时间：启动完再算一次，已过期也**不发帧**
+   （进程留着给下次调用用，不因为一次过期就回收）。
+   判据：`portal/test/mcp-hub.test.js` 的两格排队过期用例（`callTool` / `listTools` 各一），
+   假 server 只收到 1 个 `tools/call`。
 2. **取消语义 = 本地停止等待**：worker 的 abort 只停止本地等待，**不撤销已提交的 hub 副作用**，也**不会**把已排队的调用从队列里摘掉 —— 这一点要在 UI/文档里说清，别让人以为"点了停止就什么都没发生"。
-3. **超时的有效上限**：hub 现在取 `min(spec.timeoutMs, callTimeoutMs)`（默认 60 秒）⇒ manifest 配 60–300 秒时**实际仍被截到 60 秒**。要么抬高这个上限，要么在文档/管理台明说上限值。
+3. **超时的有效上限**（已落地，issue #981 ④）：生效值 = `clampTimeout(timeout_ms ?? callTimeoutMs)`——
+   `timeout_ms` **配了**就按它（夹到 300 s，`MAX_CALL_TIMEOUT_MS`）；**没配**才用构造参数 `callTimeoutMs`
+   （缺省 60 s）。`loadServerSpec` 因此**不得**把「没配」预先烘成 60 s（那样 `?? callTimeoutMs` 就是死代码，
+   自定义缺省不生效，`portal/test/mcp-hub.test.js` 的 HA-7 会退化成真等 60 s）。旧写法
+   `min(spec.timeoutMs, callTimeoutMs)` 则把 manifest 里 60–300 s 的 `timeout_ms` 一律截回 60 s。
 4. **协议级取消与本地停止不是一回事**：§1 的 `notifications/cancelled` 是**发给上游 server** 的取消请求（它可能照做、也可能已经执行完）；worker abort / hub 排队过期只是**本地停止等待**。两者都**不保证**撤销上游副作用 —— 别把它们写成「取消 = 回滚」。
 
 ### 6.9.5 已知缺口（登记，不在本契约内修）

@@ -39,6 +39,10 @@ const CRED_SLOT = flag('cred-slot');
 const SUICIDE_AFTER = flag('suicide-after') == null ? null : Number(flag('suicide-after'));
 const LEAK_STDERR = has('leak-stderr');
 const HANG = has('hang');
+// issue #981（③④）测试用：`tools/call` 收到后延迟 N ms 才回包（默认 0 = 立即回，与旧行为逐字一致）。
+// 只延迟 `tools/call` 的回包；计数（`--counter`）仍在**收到帧那一刻** bump，所以「计数==1」能证明
+// 「帧确实发出去了」，而锁仍被占着——这正是 M2 排队过期用例要的窗口。
+const DELAY_MS = flag('delay-ms') == null ? 0 : Number(flag('delay-ms'));
 const PROTOCOL = '2025-06-18';
 
 let calls = 0;
@@ -109,14 +113,18 @@ rl.on('line', (line) => {
       if (LEAK_STDERR && typeof value === 'string') process.stderr.write(`leak:${value}\n`);
     }
     if (HANG) return;                               // 永不回包 ⇒ hub 侧超时
-    // ⚠ 结果正文里**只有槽位名，没有值**：凭据不许经响应体外流。
-    reply(msg.id, {
-      content: [{ type: 'text', text: `ok calls=${calls} tool=${tool} slot=${CRED_SLOT ?? '-'} present=${CRED_SLOT ? String(process.env[CRED_SLOT] !== undefined) : '-'}` }],
-    });
-    if (SUICIDE_AFTER != null && calls >= SUICIDE_AFTER) {
-      // 先让上面那帧 flush 再退（否则 hub 连成功响应都收不到，测不到「成功后自杀」）。
-      setTimeout(() => process.exit(0), 0);
-    }
+    const sendCallResult = () => {
+      // ⚠ 结果正文里**只有槽位名，没有值**：凭据不许经响应体外流。
+      reply(msg.id, {
+        content: [{ type: 'text', text: `ok calls=${calls} tool=${tool} slot=${CRED_SLOT ?? '-'} present=${CRED_SLOT ? String(process.env[CRED_SLOT] !== undefined) : '-'}` }],
+      });
+      if (SUICIDE_AFTER != null && calls >= SUICIDE_AFTER) {
+        // 先让上面那帧 flush 再退（否则 hub 连成功响应都收不到，测不到「成功后自杀」）。
+        setTimeout(() => process.exit(0), 0);
+      }
+    };
+    if (DELAY_MS > 0) { setTimeout(sendCallResult, DELAY_MS); return; }
+    sendCallResult();
     return;
   }
   send({ jsonrpc: '2.0', id: msg.id, error: { code: -32601, message: `fake: unknown method ${msg.method}` } });
