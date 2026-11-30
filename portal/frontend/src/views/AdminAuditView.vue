@@ -84,22 +84,35 @@ function onRangeChange(): void {
   void load(false);
 }
 
+/**
+ * 请求序号：只有**最新一次**请求的响应能落地。连续改时间区间时（选完起始再选结束）
+ * 两个请求同时在飞，先发的那条可能后到——它的 `items`/`next_before` 属于旧区间，
+ * 一旦写进去，页面就会拿旧区间的行配上新区间的筛选（评审 `cp-2611302045` major）。
+ */
+let loadSeq = 0;
+
 /** 拉一页。`append=true` 时接到已有列表尾部（加载更多）。 */
 async function load(append = false): Promise<void> {
+  const seq = ++loadSeq;
   loading.value = true;
   loadError.value = null;
+  // 换数据集（非追加）时先作废旧游标：否则请求失败后残留的旧 `next_before`
+  // 会让「加载更多」把**旧区间**的游标带进新区间。
+  if (!append) nextBefore.value = null;
   try {
     const body = await api<{ items?: unknown; next_before?: unknown }>(
       auditUrl(append ? nextBefore.value : null),
     );
+    if (seq !== loadSeq) return;
     const page = normalizeItems(body);
     items.value = append ? [...items.value, ...page] : page;
     nextBefore.value = typeof body?.next_before === 'string' ? body.next_before : null;
   } catch (e) {
+    if (seq !== loadSeq) return;
     if (!append) items.value = [];
     loadError.value = errorText(e);
   } finally {
-    loading.value = false;
+    if (seq === loadSeq) loading.value = false;
   }
 }
 
