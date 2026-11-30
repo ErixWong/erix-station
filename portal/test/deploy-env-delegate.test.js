@@ -1936,14 +1936,20 @@ function makeCoordChecker(root) {
         // ⚠ **两侧都要边界**（复审 `cp-2611301125-rc39t9` 必修）：只看右边 `=` 的话，
         //   `XERIX_STATION_TOKEN=` 这种「同后缀改名」仍会以**子串**命中（`o` 落在 `X` 之后）。
         //   与 #951 的 `alice-p` / #966 的 `skills-extra` 是同一类前缀/后缀碰撞。
-        // ⚠ 标识符字符类必须是 **Unicode 感知**的（复审 `cp-2611301140-paxrhc` 必修）：
-        //   `[A-Za-z0-9_$]` 挡不住 `éERIX_STATION_TOKEN=` / `键ERIX_STATION_TOKEN=` —— JS 标识符
-        //   允许 Unicode 字母，那两种前缀同样构成子串假绿。`\p{ID_Continue}` + `$`（JS 允许但
-        //   不在 ID_Continue 里）才是「这个字符能不能接在标识符里」的正确判据。
-        const isIdentChar = (c) => c != null && /[\p{ID_Continue}$]/u.test(c);
-        const isInjectForm = (o) => code[o + key.length] === '='
-          && !isIdentChar(o > 0 ? code[o - 1] : null);
-        if (offs.some((o) => inSpan(o) && isInjectForm(o))) return problems;
+        // ⚠ 注入形判据必须**整词**匹配，不能靠「取前一个字符看看是不是标识符」
+        //   （复审 `cp-2611301140-paxrhc` / `cp-2611301153-vex9y8` 两轮必修）。手工取 `code[o-1]`
+        //   有两个洞：① 字符类容易漏（`é`/`键` 是 ID_Continue，`\u200C`/`\u200D` 不在
+        //   ID_Continue 里但 ECMAScript **允许**出现在标识符中）；② `code[o-1]` 是 **UTF-16 码元**，
+        //   星平面字符（如 `𐐀`）的后半个代理项会被当成边界。
+        //   ⇒ 改成**带 `u` 标志的反向断言正则**：由引擎按**码点**判「前面不是标识符延续」，
+        //   一次性覆盖 BMP / 星平面 / ZWNJ / ZWJ，不留"再补一个字符"的口子。
+        const escRe = (t) => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        const injectRe = new RegExp(
+          `(?<![\\p{ID_Continue}$\\u200C\\u200D])${escRe(key)}=`,
+          'gu',
+        );
+        const injectOffsets = [...code.matchAll(injectRe)].map((m) => m.index);
+        if (injectOffsets.some((o) => inSpan(o))) return problems;
         problems.push(`${tag} 角色=注入点：${ref.rel} 里 ${key} 的出现**没有一个以注入形 \`${key}=…\` 落在容器 Env 组装位里**`
           + `（现算组装位：${spanDesc}）⇒ **注入点角色没有命中**（那条注入没接上 / 被改名或删了；`
           + `读侧 helper 的默认参数撑不住注入点）。${locatedHint}`);
@@ -2372,10 +2378,11 @@ test('#969-格④ 同后缀改名（`XERIX_STATION_TOKEN=`）不得以子串撑�
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
-test('#969-格⑥ Unicode 标识符前缀（`é…` / `键…`）也不得撑绿注入角色', () => {
-  // 复审 `cp-2611301140-paxrhc` 必修：`[A-Za-z0-9_$]` 挡不住 Unicode 前缀，而那两种前缀
-  // 在 JS 里同样是**合法的标识符延续**⇒ 仍会以子串命中 `ERIX_STATION_TOKEN`。
-  for (const prefix of ['é', '键']) {
+test('#969-格⑥ 非 ASCII 标识符前缀（`é` / `键` / ZWNJ / 星平面）也不得撑绿注入角色', () => {
+  // 复审 `cp-2611301140-paxrhc` + `cp-2611301153-vex9y8`：手工取 `code[o-1]` 有两个洞——
+  // ① 字符类漏（`é`/`键` 在 ID_Continue；`\u200C`/`\u200D` 不在 ID_Continue 但 ECMAScript 允许）；
+  // ② `code[o-1]` 是 UTF-16 **码元**，星平面字符（`𐐀` = U+10400）的后半个代理项会被当成边界。
+  for (const prefix of ['é', '键', '\u200C', '\u{10400}']) {
     const dir = fixtureRoot({
       'portal/src/provisioner.js': `export function c(t) { return buildContainerConfig({ env: [\`${prefix}ERIX_STATION_TOKEN=\${t}\`] }); }\n`,
     });
@@ -2384,6 +2391,14 @@ test('#969-格⑥ Unicode 标识符前缀（`é…` / `键…`）也不得撑绿
       assert.match(inj, /注入点角色没有命中/, `\`${prefix}ERIX_STATION_TOKEN=\` 是另一个键，不能当注入点证据`);
     } finally { fs.rmSync(dir, { recursive: true, force: true }); }
   }
+  // 反向自证：真·注入形（前面是 `[` 或 `(`）仍必须绿，证明不是"一律打红"。
+  const dir = fixtureRoot({
+    'portal/src/provisioner.js': 'export function c(t) { return buildContainerConfig({ env: [`ERIX_STATION_TOKEN=${t}`] }); }\n',
+  });
+  try {
+    assert.deepEqual(whereProblems([{ key: 'ERIX_STATION_TOKEN', reason: 'r', where: '注入点 portal/src/provisioner.js' }], new Map(), dir), [],
+      '真注入形必须绿');
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
 test('#969-格⑤ 同一段里两个角色词并存 ⇒ fail-closed 红（不许静默挑一个）', () => {
