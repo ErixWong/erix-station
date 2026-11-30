@@ -14,6 +14,7 @@ import { startOffboardingLoop } from './offboarding.js';
 import { startRoutesLoop } from './routes.js';
 import { startRouteDriftMonitor } from './routesdrift.js';
 import { startMacroEvalLoop } from './macro-eval.js';
+import { startCoachLoop } from './coach-loop.js';
 // issue #616：意图消费者（dispatcher）与超时回收 loop——评估循环只产意图，执行/收尾在这里接线。
 import { createIntentDispatcher, startPendingSweepLoop } from './macro-dispatcher.js';
 import { startReaperLoop, notifySessionEvents } from './internal.js';
@@ -111,6 +112,9 @@ async function serve() {
   effectiveConfig.onMacroIntents = (intents) => intentDispatcher.dispatch(intents);
   // issue #616 要求④：超时回收清扫单独起 loop（职责与评估不同，不合并）；pending 超阈→failed。
   const macroSweepLoop = startPendingSweepLoop(pool, effectiveConfig);
+  // 进度教练（issue #974）：**单副本前提**同 SSE hub / macro-eval——一拍只有一个进程在跑。
+  // 多副本部署前先加 `pg_advisory_xact_lock('coach:'||session_id)` 或给 postMessage 传幂等键，否则两个进程各催一次。
+  const coachLoop = startCoachLoop(pool, effectiveConfig);
   const provisionerLoop = startProvisionerLoop(pool, effectiveConfig);
   // issue #650：宿主指标的保留期清理**不单开循环**，挂 reaper 已有的小时级清理槽（一小时一个事务）。
   // `ENABLED=0` 时也照清：采样停了但旧行还得按保留期缩，否则「关掉采样」反而让表永远堆在那儿。
@@ -157,6 +161,7 @@ async function serve() {
     { name: 'routes', ...routesLoop },
     { name: 'routes-drift', ...driftMonitor },
     { name: 'macro-eval', ...macroEvalLoop },
+    { name: 'coach', ...coachLoop },
     { name: 'macro-sweep', ...macroSweepLoop },
     { name: 'provisioner', ...provisionerLoop },
     { name: 'reaper', ...reaperLoop },
