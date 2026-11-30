@@ -50,7 +50,11 @@ const ago = computed(() => (props.payload ? checkedAgo(props.payload.checked_at)
 /** 一句话完整口径：状态 + 原因 + 该说的补充（没查完 / 服务端没 git / 绿的诚实声明 / 本次失败）。 */
 const tip = computed(() => {
   const parts = [`${label.value}：${reasonText.value}`];
-  if (props.payload?.partial) parts.push(t('gitLight.tip.partial'));
+  // #494：红是**证据**，没扫完只作废承诺（绿/黄）不作废红 ⇒ 红保留红。但红 + partial 时，
+  // 展开态/提示要能看出「另有目录未扫完」：红走 partialWithRed，其余 partial 走原 tip.partial。
+  if (props.payload?.partial) {
+    parts.push(t(display.value.state === 'red' ? 'gitLight.tip.partialWithRed' : 'gitLight.tip.partial'));
+  }
   if (props.payload && props.payload.truncated_repos > 0) {
     parts.push(t('gitLight.tip.truncatedRepos', { count: props.payload.truncated_repos }));
   }

@@ -109,6 +109,12 @@ describe('显示口径：⚪ 不得显绿', () => {
     expect(d.needsAction).toBe(false);
   });
 
+  it('**红 + partial ⇒ 仍是红**（#494：红是证据，没扫完只作废承诺不作废已证实的红，不压灰）', () => {
+    const d = gitLightDisplay(payloadOf({ light: 'red', reason: 'uncommitted', partial: true }));
+    expect(d.state).toBe('red');
+    expect(d.needsAction).toBe(true);
+  });
+
   it('服务端给不认识的颜色 ⇒ grey（不落到绿的分支）', () => {
     expect(gitLightDisplay(payloadOf({ light: 'magenta' })).state).toBe('grey');
   });
