@@ -87,7 +87,7 @@ notifications/cancelled   {requestId, reason}     ← 用户点停止时发
 |---|---|---|---|---|
 | **① run 内** | worker（一 run 一 fork，`agentd.js:1106`） | run 结束 kill 进程组 | 本次 run 内的连接/会话 | ✅ |
 | **② FDE 容器内常驻** | agentd（跨 run） | 空闲回收 / 崩溃重启 | 跨 run 的连接、会话、PTY、后台任务 | ❌ P2 |
-| **③ 平台侧共享 hub** | 平台（跨 FDE） | 平台运维 | 跨 run + 跨 FDE，凭据与审计集中、配额 | ❌ P3（#609） |
+| **③ 平台侧共享 hub** | 平台（跨 FDE） | 平台运维 | 跨 run + 跨 FDE，凭据与审计集中（**已交付**，见文首「现状」；**不含配额承诺**） |
 
 **反例入库**：`touwaka/data/skills/erix-ssh`（frozen draft，`is_resident: 1`）自述等四样东西
 （常驻进程契约 / 权限边界 / 凭据处理 / 用户可见审计）——**没有一样属于「包」**。
@@ -397,6 +397,8 @@ idle ──list/call 需要元数据或调用──▶ starting ──握手成�
 
 ### 6.8 收尾与进程组（审计必修 7）
 
+> ⚠ **本节只适用于形态①（run 内）**：进程组由 worker spawn、agentd 回收。形态③ 的 hub 进程由 **portal 自己所有并负责回收**（`mcp-hub.js` 的 `killChild`/`process.on('exit')`），**不要**把 `reap(key)` 读成两者共享的所有权机制。
+
 - worker 收尾 `finally`：`pool.closeAll()` —— `stdin.end()` → `SIGTERM`（组）→ 200 ms → `SIGKILL`（组）。
 - **但 `finally` 覆盖不到 watchdog 的 SIGKILL**（`agentd.js:1027-1030` 已有同款教训）⇒ 必须复用
   #288 的机制：worker 在 spawn 时发 `MSG.MCP_PROCESS {phase:'spawn', pgid, name}`、退出时发
@@ -409,58 +411,79 @@ idle ──list/call 需要元数据或调用──▶ starting ──握手成�
 ## 6.9 运行时契约（MCP runtime，薄）
 
 > 这一节是**裁决**，不是建议：运行时的职责边界就到这里，**不做**调度/配额/多租户策略。
-> 用户口径：「MCP 运行时其实不用管那么多，能注入的注入就好。」
-> 现实现：`portal/src/mcp-hub.js`（形态③ 平台常驻）；`runner/lib/mcp-client.js`（形态① run 内）。
+> 用户口径：「MCP 运行时其实不用管那么多，**能注入的注入就好**」+「MCP 进程应该独立运行，应该有个 MCP 模块」。
+> 现实现：`portal/src/mcp-hub.js`（形态③）、`runner/lib/mcp-client.js`（形态①②）。
 
 ### 6.9.1 五个动词（对外只有这五个）
 
 | 动词 | 语义 | 输入 | 输出 |
 |---|---|---|---|
-| `ensure(key, spec)` | 懒启动；已 `ready` 直接复用 | `key` + `spec`（见 §6.9.2） | `ready` 或抛结构化错误 |
+| `ensure(key, spec)` | 懒启动；已 `ready` 直接复用（**握手 `initialize` 在它内部完成**） | `key` + `spec`（§6.9.2） | `ready` 或抛结构化错误 |
 | `callTool(key, tool, args)` | 转发 `tools/call`，**永不重试**（可能已执行） | key + 工具名 + 参数 | 上游 `result` 原样 |
 | `listTools(key)` | 转发 `tools/list` | key | `[{name, description, inputSchema?}]` |
 | `reap(key)` | 整组回收（`detached:true` ⇒ 杀**进程组**，不是杀 pid） | key | — |
 | `status()` | 状态与最近错误码，**读不触发启动** | — | `{key, state, lastErrorCode, lastSeenAt}` |
 
-- `initialize` / `tools/list` 允许**有限重试**；`tools/call` **一次都不重试**（与 §0 第 6 条一致）。
-- 状态机沿用 §6.4：`idle | starting | ready | failed | closed`。
+- **重试口径（现状，别写成承诺）**：`tools/call` 一律不重试；`initialize`/`tools/list` **当前实现也不重试**（`mcp-hub.js`）。契约允许有限重试，但**改不改是另一件事**，别在文档里假设它已经有。
+- **状态词（与 §6.4 的映射）**：hub 用 `idle | starting | ready | failed | closed`；§6.4 的 `error` / 熔断（`fused`）是**形态① run 内**的词。两者不是同一套：形态① 熔断到 run 结束，形态③ 失败即整组回收、下次调用再起。文档不要混用。
+- 五个动词是**运行时内部语义边界，不是新增的 HTTP/IPC 端点**。
 
-### 6.9.2 spec：运行时只认这一组字段
+### 6.9.2 spec：按形态分开，别混成一张表
 
-```
-{ command, args, env, cwd, timeoutMs, transport: 'stdio' | 'http' | 'hub' }
-```
+| 形态 | spec 字段 | 谁拼 |
+|---|---|---|
+| ① runner stdio | `command / args / cwd / env / timeoutMs` | agentd（凭据由 agentd 代取后注入 env） |
+| ① runner HTTP | `url / headers / timeoutMs` | agentd（**凭据走 header，不是 env**） |
+| ③ platform hub | `slug / timeoutMs`（平台侧再从 manifest 读 `command/args/env`） | portal |
+| ② FDE 常驻（未交付） | 同 ① 的 stdio 形状，进程由 agentd 持有 | agentd |
 
-- **谁拼 spec**：portal（从 `manifest` + 凭据来源拼），运行时**不判断凭据从哪来**；
-- 凭据只以 **env 注入**（形态③ 来自平台凭据文件；形态① 来自 agentd 代取），运行时**不落盘、不进日志、不回显**；
-- `transport='hub'` 时 `command/args/url` 必须为 null（形态③ 由平台代打，runner 侧不 spawn）。
+- **`transport:'hub'` 是 runner 侧的调用路由，不是平台子进程的协议**：物化器不向 FDE 带 `command/args/url`，FDE 只发 `tools/call`；
+- **`cwd` 当前是继承值**：`mcp-hub.js` 的 `spawn` 没显式传 `cwd`（继承 portal 进程的 cwd）。要在 spec 里写 `cwd`，得先让 portal 显式传；
+- **形态③ 当前只支持 stdio**：`resident='platform'` + `transport='http'` 现在能过字段校验、也会被物化成 `hub`，但 hub 只认 stdio ⇒ 这是个**已知缺口**（见 §6.9.5 第 4 条），不是设计意图；
+- 凭据只以**对应注入面**进入（stdio ⇒ env；HTTP ⇒ header），**不落盘、不进日志、不回显**。
 
-### 6.9.3 key 规则（**这是注入正确性，不是策略**）
+### 6.9.3 key 规则（这是**注入正确性**，不是策略）
 
-> 若两个请求注入了**不同的 env / cwd / 凭据**却命中同一个进程，那就是「A 的凭据被 B 用了」。
+**现状（形态③）**：`mcp-hub.js` 的进程池以 **`slug`** 为键，单一平台凭据下等价于"一个 server 一个进程"。
 
-`key = hash(slug, cwd, env 指纹, 凭据指纹)`：
+**为什么现在不引入泛化 hash**：泛化 `hash(slug, cwd, env 指纹, 凭据指纹)` 有两个坑——① 把 `PATH`/`HOME` 这类环境值逐次纳入指纹会**每次调用都新起进程**（永不命中）；② 凭据轮换会让键变，但**旧进程还在跑**（见下条），键变了也没用。
 
-- **secret 只以指纹参与 key**（不可逆哈希），**绝不**把明文写进 key / 日志 / 状态面；
-- 形态③ 单一平台凭据 ⇒ 指纹恒定，等价于今天的 `slug` 键（不改变现行为）；
-- 一旦按 FDE 注入自有凭据（形态②）⇒ 指纹不同 ⇒ 自动分进程，**无需另写调度逻辑**。
+**承诺与边界**：
 
-参考实现（同为「键 = 影响行为的全部要素 + secret 只以指纹入键」）：`opencode/packages/core/src/mcp/pool.ts:43-85`、`qwen-code/packages/core/src/tools/mcp-pool-key.ts:110-178`。
+- 同一个池要承载**多个执行身份**（按 FDE 注入自有凭据）之前，**不引入** session/request 级 key、lease 或引用计数；
+- 那时才做指纹，且**只对显式注入的值与影响启动的配置**（`command/args/cwd/transport`）取稳定指纹，**不哈希整个 ambient env**；
+- **凭据轮换/撤销的生效时机必须明说**：现状是「已启动的进程继续用旧 env，直到进程被回收」⇒ 撤销后**不会立即失效**。这是缺口（§6.9.5 第 3 条），不是承诺。
 
 ### 6.9.4 明确**不做**（写在这里防止后人加）
 
 | 不做 | 为什么 |
 |---|---|
-| lease / 引用计数（qwen、codex 的做法） | 单人单栈场景没有多持有者；引入即多一套状态 |
+| lease / 引用计数 | 单人单栈没有多持有者；引入即多一套状态 |
 | 空闲 TTL / 硬上限的具体数值 | 数值只能靠真实负载定；先不做，等有需求再按 spec 加字段 |
-| 每会话一个实例 / 每请求一个实例 | 隔离由「起几个进程」决定，而那由 key 决定（§6.9.3），不需要运行时做调度 |
-| 配额、限流、多租户公平性 | 属平台策略层（网关/配额），不是 MCP 运行时 |
-| server 内部语义（如浏览器开几个 context） | 属该 MCP server 自己的实现，平台不介入 |
+| 每会话/每请求一实例 | 隔离由「起几个进程」决定（§6.9.3），不需要运行时调度 |
+| 配额、限流、多租户公平性 | 属平台策略层，不是 MCP 运行时 |
+| server 内部语义（浏览器开几个 context 之类） | 属该 server 自己的实现 |
 
-### 6.9.5 两个已知正确性小洞（未修，登记在此）
+**但"不做"不许砍掉正确性**，以下三条属于正确性、必须在运行时内保证：
 
-1. **`tools/list` 缓存可能被旧结果覆盖**：现实现调用后 `void backfillToolsCache(...)`，无 generation 校验；两次并发回填时旧结果可能盖掉新的。修法：单调 revision 比较（约 10 行）。
-2. **单帧上限缺失**：stdio 分帧已有（跨 chunk newline、`stdoutBuf`），但没有单帧字节上限；上游吐超长单帧时内存无界。参考 `opencode/packages/core/src/mcp/stdio.ts:11-18,80-124`。
+1. **排队时间计入同一调用期限**：hub 的 `withLock` 是按 key 串行排队，**超时计时必须在取锁之前开始**；取到锁时已过期的请求**不得再发出去**。
+2. **取消语义 = 本地停止等待**：worker 的 abort 只停止本地等待，**不撤销已提交的 hub 副作用**，也**不会**把已排队的调用从队列里摘掉 —— 这一点要在 UI/文档里说清，别让人以为"点了停止就什么都没发生"。
+3. **超时的有效上限**：hub 现在取 `min(spec.timeoutMs, callTimeoutMs)`（默认 60 秒）⇒ manifest 配 60–300 秒时**实际仍被截到 60 秒**。要么抬高这个上限，要么在文档/管理台明说上限值。
+
+### 6.9.5 已知缺口（登记，不在本契约内修）
+
+| # | 缺口 | 现实现 | 修法方向 |
+|---|---|---|---|
+| 1 | `tools/list` 回填可能被旧结果覆盖 | 调用后 `void backfillToolsCache(...)`，无代际校验；两次并发回填可乱序写回 | **DB 级 generation/CAS**：回填前取代号，提交时"代号仍匹配"才写；不要只写"单调 revision"（跨副本竞争时内存 revision 不够） |
+| 2 | stdio 无**单帧字节上限** | runner 与 hub 都对"迟迟没有换行的 `stdoutBuf`"无上限 | 按**字节**设上限；超限即**失败并回收进程组**，不要尝试从半帧里恢复 |
+| 3 | 凭据/配置更新不使旧进程失效 | 轮换/撤销只改文件；已 `ready` 的子进程继续用旧 env | 二选一并写清：更新时**主动失效该 slug 的进程**（撤销立即生效），或明确"下次启动生效" |
+| 4 | `resident='platform'` + `transport='http'` 通过校验但 hub 只支持 stdio | 字段校验与 hub 能力不一致 | 二选一：校验层拒（`409`），或 hub 支持 HTTP |
+
+### 6.9.6 三句"防扩写"
+
+1. **五个动词是运行时内部语义边界，不是新增的 HTTP/IPC 端点**；握手仍由 `ensure` 内部完成。
+2. **当前形态③ 按 `slug` 复用**；没有真实的多身份共享池需求前，**不引入** session/request 级 key、lease 或引用计数。
+3. **取消与回收遵循进程所有权**：worker abort 不等于撤销已提交的 hub 副作用；不要据此扩写成通用调度、健康探测或闲置回收框架。
 
 ---
 
