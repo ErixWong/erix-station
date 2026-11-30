@@ -832,6 +832,14 @@ export async function archiveSession(pool, { userId, sessionId }) {
       throw new SessionError('run_in_progress', 'session has an active run', { httpStatus: 409 });
     }
     await client.query(`UPDATE chat_sessions SET status = 'archived', updated_at = now() WHERE id = $1`, [s.id]);
+    // coach S2b ⑤（§6.1/§7.5）：会话归档 ⇒ 关教练（同 ④ 的理由：run 终态反推不出用户意图）。
+    // 同一事务、COMMIT 之前；会话没有 coach 行 ⇒ 零行更新（合法）。
+    await client.query(
+      `UPDATE session_coach
+          SET enabled = false, disabled_reason = 'archived', nudge_count = 0, updated_at = now()
+        WHERE session_id = $1 AND enabled`,
+      [s.id],
+    );
     await client.query('COMMIT');
     return { archived: true };
   } catch (err) {
@@ -1319,6 +1327,18 @@ export async function stopSession(pool, { userId, sessionId, notify }) {
       }
       res = replay.rows;
     }
+
+    // coach S2b ④（docs/design/coach.md §6.1/§7.5）：用户按停止 ⇒ 关教练，落在**同一个收口事务内**
+    // （COMMIT 之前，紧贴上面 runs 的收口）。为什么不能从 run 终态反推：`termination.reason='aborted'`
+    // 不唯一指向用户意图——offboarding（offboarding.js:177-185）、重建、lease 丢失都会写 aborted；
+    // 只有这个**用户面动作**才算「你按了停止」。会话没有 coach 行 ⇒ 零行更新（合法，不是错误）。
+    await client.query(
+      `UPDATE session_coach
+          SET enabled = false, disabled_reason = 'user_stop', nudge_count = 0, updated_at = now()
+        WHERE session_id = $1 AND enabled`,
+      [s.id],
+    );
+
     await client.query('COMMIT');
     // SSE 推送必须在 COMMIT **之后**（同 finishRun / postMessage 的 `onSessionTitle`）：
     // 先于落库到达客户端会让前端重取到未提交的旧状态。事件不推也不影响已落库的终态（尽力而为）。

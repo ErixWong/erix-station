@@ -6,7 +6,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
-import { postMessage } from '../src/sessions.js';
+import { postMessage, stopSession, archiveSession } from '../src/sessions.js';
 import { fetchUserTextTurns, fetchInputTextByMessageId } from '../src/session-text.js';
 import { createSessionTextHandler, inputTranscriptRow } from './fake-session-text.js';
 import { fakeTranscriptRounds } from './fake-transcript-rounds.js';
@@ -173,4 +173,70 @@ test('③ session-title.js 的新 user 轮计数 SQL 含 `synthetic = false`（�
     normalized.includes("FROM messages WHERE session_id = $1 AND role = 'user' AND seq > $2 AND synthetic = false"),
     '计数 SQL 末尾必须带 `AND synthetic = false`',
   );
+});
+
+// ---------------------------------------------------------------------------
+// ④ ⑤ —— stopSession / archiveSession 在收口事务里关教练
+// ---------------------------------------------------------------------------
+
+/**
+ * 记录型 session 事务 fake：驱动 stopSession / archiveSession 走到 COMMIT，并原样记下每条 SQL。
+ * 只保证「能走到收口」（killedQueued 命中一行 run ⇒ 不误 409）；本判据只读记录到的 SQL。
+ */
+function recordingSessionPool() {
+  const sqls = [];
+  const sessionRow = {
+    id: SESSION_ID, user_id: USER_ID, project_id: null, cwd: '~/projects/p',
+    title: '既有标题', title_source: 'manual', model: null, status: 'active', last_seq: 10,
+    created_at: new Date('2026-10-01T00:00:00.000Z'), updated_at: new Date('2026-10-01T00:00:00.000Z'),
+  };
+  const client = {
+    async query(sql, params = []) {
+      const s = sql.replace(/\s+/g, ' ').trim();
+      sqls.push({ sql: s, params });
+      if (/^(BEGIN|COMMIT|ROLLBACK)$/.test(s)) return { rows: [] };
+      if (s.includes('FROM chat_sessions s') && s.includes('FOR UPDATE')) return { rows: [sessionRow] };
+      if (s.includes('FROM runs WHERE session_id')) return { rows: [] }; // archiveSession 活跃 run 检查：无活跃
+      if (s.includes('UPDATE runs') && s.includes("SET status = 'finished'")) return { rows: [{ id: 'r1' }] }; // stop 第1步命中
+      if (s.includes('UPDATE runs') && s.includes("SET status = 'cancelling'")) return { rows: [{ id: 'r1' }] };
+      if (s.startsWith('UPDATE messages SET cancelled_at')) return { rows: [] };
+      if (s.startsWith('UPDATE run_queue')) return { rows: [{ attempts: 1 }] };
+      if (s.includes('UPDATE chat_sessions SET last_seq')) return { rows: [{ last_seq: 11 }] }; // allocSeq
+      if (s.startsWith('INSERT INTO run_events')) return { rows: [] };
+      if (s.startsWith('UPDATE chat_sessions SET status')) return { rows: [] }; // archived
+      if (s.startsWith('UPDATE session_coach')) return { rows: [] };
+      throw new Error(`unexpected SQL: ${sql}`);
+    },
+    release() {},
+  };
+  return { pool: { connect: async () => client }, sqls };
+}
+
+test('④⑤ stopSession / archiveSession 在收口事务里发 UPDATE session_coach（user_stop / archived）', async () => {
+  // ④ 用户按停止 ⇒ disabled_reason='user_stop'，且在 COMMIT 之前（同一个收口事务）
+  const stop = recordingSessionPool();
+  const stopped = await stopSession(stop.pool, { userId: USER_ID, sessionId: SESSION_ID });
+  assert.ok(stopped.run, 'stopSession 正常返回');
+  const stopCoach = stop.sqls.filter((e) => e.sql.includes('UPDATE session_coach'));
+  assert.equal(stopCoach.length, 1, 'stopSession 发且仅发一条 session_coach 关教练 UPDATE');
+  assert.match(stopCoach[0].sql, /SET enabled = false, disabled_reason = 'user_stop', nudge_count = 0, updated_at = now\(\)/);
+  assert.match(stopCoach[0].sql, /WHERE session_id = \$1 AND enabled/);
+  assert.deepEqual(stopCoach[0].params, [SESSION_ID]);
+  const stopCoachIdx = stop.sqls.findIndex((e) => e.sql.includes('UPDATE session_coach'));
+  const stopCommitIdx = stop.sqls.findIndex((e) => e.sql === 'COMMIT');
+  assert.ok(stopCoachIdx !== -1 && stopCommitIdx !== -1 && stopCoachIdx < stopCommitIdx,
+    'session_coach 更新在 COMMIT 之前（同一事务，不是事后另开连接）');
+
+  // ⑤ 会话归档 ⇒ disabled_reason='archived'
+  const arch = recordingSessionPool();
+  const archived = await archiveSession(arch.pool, { userId: USER_ID, sessionId: SESSION_ID });
+  assert.deepEqual(archived, { archived: true });
+  const archCoach = arch.sqls.filter((e) => e.sql.includes('UPDATE session_coach'));
+  assert.equal(archCoach.length, 1, 'archiveSession 发且仅发一条 session_coach 关教练 UPDATE');
+  assert.match(archCoach[0].sql, /SET enabled = false, disabled_reason = 'archived', nudge_count = 0, updated_at = now\(\)/);
+  assert.match(archCoach[0].sql, /WHERE session_id = \$1 AND enabled/);
+  const archCoachIdx = arch.sqls.findIndex((e) => e.sql.includes('UPDATE session_coach'));
+  const archCommitIdx = arch.sqls.findIndex((e) => e.sql === 'COMMIT');
+  assert.ok(archCoachIdx !== -1 && archCommitIdx !== -1 && archCoachIdx < archCommitIdx,
+    '归档的 session_coach 更新也在 COMMIT 之前');
 });

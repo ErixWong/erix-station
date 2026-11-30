@@ -246,6 +246,11 @@ class StopPool {
       if (hit) return hit;
     }
 
+    // coach S2b ④/⑤：stopSession / archiveSession 收口事务里新增的关教练 UPDATE
+    // （`UPDATE session_coach SET enabled = false, disabled_reason = …, nudge_count = 0 …`）。
+    // 与本文件「停止」判据无关，零行更新即可（真库无 coach 行时同样 0 行）；不把它当未知语句抛错。
+    if (s.includes('UPDATE session_coach')) return { rows: [], rowCount: 0 };
+
     throw new Error(`StopPool：未预期的 SQL\n${sql}`);
   }
 
