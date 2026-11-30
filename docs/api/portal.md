@@ -295,7 +295,7 @@
 
 ### 2.1 登录方式（P1）
 
-**P1 用本地账号**：口令哈希 + TOTP 第二因素（规格 §7.1 本地通道的同一套机制；P1 骨架暂用 Node 内置 `crypto.scrypt`，目标 argon2id 按 §2.9.4 平滑迁移；env §4 ⚠️ 待决策者确认：OIDC provider 事实缺失，OIDC 接入延后到 P2，届时按规格 §7.1 走 JIT provisioning，角色来自 group claim）。
+**P1 用本地账号**：口令哈希 + TOTP 第二因素（规格 §7.1 本地通道的同一套机制；P1 骨架暂用 Node 内置 `crypto.scrypt`，目标 argon2id 按 §2.9.4 平滑迁移；env §4 ⚠️ 待决策者确认：OIDC provider 事实缺失，OIDC 接入延后到 P2，届时按规格 §7.1 走 JIT provisioning；**角色仍由平台本地指派**，不从 claim 同步（裁决 `2026-11-30`））。
 
 - **两步登录的适用范围（现状）**：**已注册 TOTP**（`users.totp_secret` 非 NULL/空串）的本地账号走两步（§2.2 → §2.3）；**未注册 TOTP**（`totp_secret` 为 NULL 或空串）的本地账号——**邮件通道启用时走邮箱验证码**（§2.2 → §2.3a/§2.3b，issue #449），**邮件通道未启用时口令直通建会话**（§2.2 直接返回 `authenticated`，没有第二步）——用户决策 2026-09-22，实现 d605015。**TOTP 是 opt-in**：现网账号都没注册 TOTP，所以第二因素实际由邮箱码这一层承担（前提是管理台把 `mail_settings` 配成 `transport='smtp'`，§2.3a）。规格 §7.1「强制 TOTP」是**设计目标**，此处为已落地的偏离：CLI 建号（§2.9.1/§2.9.2）与 `reset-totp` 一律下发种子，故经 CLI 创建的账号仍是强制两步；偏离只对「种子为空」的账号生效（原语义下第二步必然失败 = 账号永久锁死）。
 - 第一个 admin 由部署 bootstrap 在本地建（规格 §7.1）；**TOTP 种子由 bootstrap 流程生成下发，不走公开 API**（P1 契约不含注册/自助找回端点）。
@@ -662,7 +662,7 @@ cookie 值为**不透明会话令牌**（无 `sub`/无结构）：服务端只�
 
 | 字段 | 说明 |
 |---|---|
-| `role` | `fde` \| `admin`。P1 本地账号在本地表维护；OIDC 接入后来自 group claim（规格 §7.1，⚠️ 待决策者确认） |
+| `role` | `fde` \| `admin`。**平台本地指派**（管理台 / `bootstrap-admin`）；OIDC 只做认证、不从 claim 同步（裁决 2026-11-30，规格 §7.1，⚠️ 待决策者确认） |
 | `fde_name` | 该用户的 FDE 标识（= 容器名 `fde-<name>` 的 `<name>`、预览域名首段），无容器时为 `null` |
 | `auth_source` | `local` \| `oidc`（P1 恒为 `local`） |
 | `must_change_password`（#255，纯 additive）| 当前会话是否**受限**（与 §2.2 登录响应的 `password_change_required` 同源同值，只是载体不同）。本端点在 §2.11a 的放行清单里，因此它是 **SPA 刷新后重建改密屏的唯一数据源**——挡住它，前端就只能看到一片 403 而不知道该把用户送去哪儿 |

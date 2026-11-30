@@ -91,9 +91,9 @@ Traefik 侧对应配置：`certificatesResolvers.le.acme.dnsChallenge`，凭据�
 
 | 参数 | 语义 | 取值来源 | 示例值 |
 |---|---|---|---|
-| OIDC provider 事实 | issuer / client 注册方式 / group claim 名称 | 决策者提供 ⚠️ | 未发现可用的公司 SSO 事实（均未实测） |
+| OIDC provider 事实 | issuer / client 注册方式（**不需要 group claim**：`role` 本地指派） | 决策者提供 ⚠️ | 未发现可用的公司 SSO 事实（均未实测） |
 | P1 认证方案 | portal 本地表 + `crypto.scrypt` 口令哈希（P1 骨架；argon2id 待决策者确认后按自描述哈希平滑迁移，portal §2.9.4）+ 强制 TOTP（规格 §7.1 本地 admin 通道的同一套机制）；第一个 admin 只能本地建（bootstrap） | 平台规范固定（倾向，依据 principles §4 Q3 倾向 (a)：本地账号仅破窗 + bootstrap） | 先用本地账号：在没有 IdP 事实前，P1 不阻塞于 SSO |
-| OIDC 接入 | 拿到 issuer / client 注册方式 / group claim 名称后接入（建议 P2）：JIT provisioning，角色来自 group claim（`fde` / `admin`），不在 UI 手点 | 平台规范固定（规格 §7.1 / D2 已定方向），接入时点取决于决策者提供事实 | 延后到 P2 |
+| OIDC 接入 | 拿到 issuer / client 注册方式后接入（建议 P2）：JIT provisioning（按 email 建档）；**角色由平台本地指派**，不从 claim 同步（裁决 `2026-11-30`） | 平台规范固定（规格 §7.1 / D2 已定方向），接入时点取决于决策者提供事实 | 延后到 P2 |
 
 ### 4.1 邮件通道（issue #449：登录第二因素「邮箱验证码」）
 
@@ -618,7 +618,7 @@ Portainer 与本平台的关系（平台规范固定，不随环境变化）：P
 | 4 | 出口无强制正向代理 | 按「无」设计；若有，影响安全团队 egress 策略的落地方式与 LLM 网关上游连通性（§3） | 部署前确认 |
 | 4a | （已移出本清单）出口管控不再是设计侧待确认项：已定外部依赖（安全团队），作为部署前置条件见 §9 第 14 项（issue #3） | — | — |
 | 5 | 端口冲突时的处理方案选择（若目标环境 443 被占用）（🕓 部署期事项，P1 开发不需要） | 方案 1（迁移占用者）；过渡期方案 2（8443），见 §5.1 | 部署前检查项，**非设计硬阻塞** |
-| 6 | SSO provider 事实（issuer/client/group claim） | P1 先本地账号 + TOTP | P2 前必须确认 |
+| 6 | SSO provider 事实（issuer/client；**role 不从 claim 同步**） | P1 先本地账号 + TOTP | P2 前必须确认 |
 | 7 | ACME_EMAIL / DNS provider token | 决策者提供 | deploy 变量 |
 
 ## 附录 B：⚠️ 目标环境待探测清单（环境侧）

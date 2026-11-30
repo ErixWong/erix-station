@@ -53,7 +53,7 @@ DDL 全局约定（schema.sql 头部亦有注）：
 
 | 关键字段 | 语义 |
 |---|---|
-| `role` | `fde` / `admin`。OIDC 接入后来自 group claim，不在 UI 手点（规格 §7.1）；P1 本地账号在本地表维护（env §4 ⚠️） |
+| `role` | `fde` / `admin`。**平台本地指派**（管理台 / `bootstrap-admin`），OIDC 只做认证、不从 claim 同步（裁决 2026-11-30，规格 §7.1）；P1 本地账号在本地表维护（env §4 ⚠️） |
 | `fde_name` | FDE 标识 = 容器名 `fde-<name>` 的 `<name>`、预览域名首段；未建容器时 `NULL`。全表唯一 |
 | `auth_source` / `oidc_sub` | `local` / `oidc`；OIDC JIT 建档按 `email` + `oidc_sub`（规格 §7.1）。P1 恒为 `local`（portal.md §2.1） |
 | `password_hash` / `totp_secret` | 本地账号：argon2id 哈希 + **强制 TOTP**（规格 §7.1）；TOTP 种子只经 bootstrap 下发，不走公开 API（portal.md §2.1） |
