@@ -2383,6 +2383,79 @@ export const zhCN = {
       chooseTemplate: '选择模板',
     },
   },
+  // coach（进度教练，feat-261130-17，`docs/design/coach.md` §10）：顶栏 pill + 面板 + 发送降级排队。
+  // 措辞纪律（D9）：只说状态词（已完成 / 卡住了 / 你按了停止 / 判定不可用 / 已归档），
+  // 不用「异常」「失败」这类告警词——教练说「卡住了」是在陈述会话的状态，不是在报警。
+  coach: {
+    // 顶栏 pill 的**整句**：进 `title` / `aria-label`，也是单测钉的那一份（两颗 button 的可见文案拆在 `chipPart`）。
+    chip: {
+      off: '教练 关',
+      waiting: '教练 · {left} 后',
+      soon: '教练 · 即将检查',
+      checking: '教练 · 判定中',
+      done: '教练 · 已完成',
+      blocked: '教练 · 卡住了',
+      userStop: '教练 · 你按了停止',
+      degraded: '教练 · 判定不可用',
+      escalated: '教练 · 督促到上限了',
+      archived: '教练 · 已归档',
+    },
+    // 可见文案的拆法（§10.1「一个 pill、两个点击区」）：左半只放品牌词（开关），右半放状态词/倒计时（开面板）。
+    // `off` 没有右半（没有倒计时可言），那一态左半直接是整句 `chip.off`。
+    chipPart: {
+      brand: '教练',
+      waiting: '· {left} 后',
+      soon: '· 即将检查',
+      checking: '· 判定中',
+      done: '· 已完成',
+      blocked: '· 卡住了',
+      userStop: '· 你按了停止',
+      degraded: '· 判定不可用',
+      escalated: '· 督促到上限了',
+      archived: '· 已归档',
+    },
+    // 判定给的那一句（§5.3 的四个 verdict）：面板状态格里「判「还有活」」插的就是它。
+    state: {
+      done: '完成了',
+      continue: '还有活',
+      blocked: '卡住了',
+      unclassified: '没判出来',
+    },
+    // `disabled_reason` 的七个值（§3）：关着的时候要说清**是谁**把它关的（D9：陈述，不追责）。
+    reason: {
+      user_off: '你关掉了',
+      done: '判到完成了',
+      blocked: '判到卡住了',
+      escalated: '督促到上限了',
+      user_stop: '你按了停止',
+      degraded: '判定不可用',
+      archived: '会话已归档',
+    },
+    panel: {
+      title: '进度教练',
+      aria: '进度教练面板',
+      hint: '空闲超过 {interval} 就请一个独立判定看还差什么；还差就直接接着做，判完自动关。',
+      stateLabel: '状态',
+      adviceLabel: '建议',
+      intervalLabel: '间隔',
+      armed: '已武装 · 上次 {last} 判「{verdict}」· 下次 {next} · 今天 {count} 次',
+      armedNeverJudged: '已武装 · 还没判过 · 下次 {next} · 今天 {count} 次',
+      armedNoNext: '已武装 · 上次 {last} 判「{verdict}」· 还没有可排的下次 · 今天 {count} 次',
+      off: '没在跑（已关）',
+      offWithReason: '没在跑（已关）· {reason}',
+      checkNow: '现在检查一次',
+      checkHint: '不等间隔，现在跑一拍；判定已在飞时会让你等一等。',
+      checkOffHint: '关着不能手动检查：先把开关打开。',
+      error: '没改成：{message}',
+      switchOn: '打开教练',
+      switchOff: '关掉教练',
+      openPanel: '打开教练面板',
+      closePanel: '关闭教练面板',
+    },
+    // §10.3：发送撞上在飞的 run ⇒ 降级成排队。这个括注沿用 `errors.runInProgress` 的说法
+    //（同一件事只有一种说法，#276 拆 errorMap 时立的规矩）。
+    queuedInstead: '这条已排进队列（已有进行中任务），那轮跑完会自动接上；输入框里的内容没丢。',
+  },
   // `07` §21.3：独立 `notifications` 表 + 顶铃铛（不复用会话流）。
   notifications: {
     title: '通知',
@@ -2397,6 +2470,13 @@ export const zhCN = {
     macroTriggered: '宏「{name}」',
     reviewUnavailable: '完成审查暂未启用',
     macroFailed: '宏「{name}」执行失败',
+    // coach §9（feat-261130-17）：教练**自动关**的那几族不产生新 run、也没有 SSE 帧，「必须让人知道」
+    // 这一笔全押在站内通知上 ⇒ 四条标题同样存键 + 参数（#850 的口径），按读者语言拼。
+    // 措辞照 D9：状态词，不带「异常/失败」。
+    coachDone: '进度教练：判到完成了',
+    coachBlocked: '进度教练：卡住了',
+    coachEscalated: '进度教练：督促到上限了',
+    coachDegraded: '进度教练：判定不可用',
   },
   // `07` §21.4：侧栏单独分组「自动化」，默认折叠，组内会话**不允许发消息**。
   macroSidebar: {

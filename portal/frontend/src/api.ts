@@ -136,3 +136,149 @@ export function postSessionAiTitle(
 ): Promise<{ session: { id: string; title: string | null; title_source?: string | null } }> {
   return api(`/api/sessions/${encodeURIComponent(sessionId)}/ai-title`, { method: 'POST', body: '{}' });
 }
+
+// ---- coach（进度教练，feat-261130-17，`docs/design/coach.md` §3 状态模型 / §8 API 契约）----
+
+/**
+ * §11 派生状态的**全部**十个字面值。收窄只认这张表：不认识的值 ⇒ `'off'`
+ * （与后端「不认识的值一律按最中性的一态处理」同口径，也守住 §10.1 的文案面：
+ * 未知状态画不出 chip，宁可显示「关」也不要编一个没依据的倒计时）。
+ */
+export const COACH_STATES = [
+  'off', 'done', 'blocked', 'escalated', 'user_stop', 'archived', 'degraded', 'checking', 'waiting', 'due',
+] as const;
+export type CoachState = (typeof COACH_STATES)[number];
+
+/** §5.3 的四种判定（`null` = 从没判过）。 */
+export const COACH_VERDICTS = ['done', 'continue', 'blocked', 'unclassified'] as const;
+export type CoachVerdict = (typeof COACH_VERDICTS)[number];
+
+/** §3 的 `disabled_reason` 七值（`null` = 开着，或从没开过）。 */
+export const COACH_DISABLED_REASONS = [
+  'user_off', 'done', 'blocked', 'escalated', 'user_stop', 'degraded', 'archived',
+] as const;
+export type CoachDisabledReason = (typeof COACH_DISABLED_REASONS)[number];
+
+/** 后端 `interval_ms` 的缺省值（迁移 0051 的 DEFAULT，也是面板四个档位之外的兜底）。 */
+export const COACH_INTERVAL_DEFAULT_MS = 1200000;
+
+/**
+ * `session_coach` 的读侧 DTO（§8 端点响应体里那个 `coach`，逐键）。
+ *
+ * ⚠ 与 `session.compaction` 同一纪律：**这是网络来的值，`unknown` 才是诚实类型**，
+ * 界面只吃 {@link normalizeCoach} 收窄后的这一份。三个端点（GET / PUT / coach/check）与
+ * `GET /api/sessions/:id` 的 `session.coach` **同形**，所以收窄只此一处。
+ */
+export interface CoachDTO {
+  enabled: boolean;
+  interval_ms: number;
+  state: CoachState;
+  nudge_count: number;
+  checked_at: string | null;
+  ticked_at: string | null;
+  nudged_at: string | null;
+  next_check_at: string | null;
+  last_verdict: CoachVerdict | null;
+  last_advice: string | null;
+  last_error: string | null;
+  disabled_reason: CoachDisabledReason | null;
+}
+
+function coachTextOrNull(value: unknown): string | null {
+  return typeof value === 'string' && value.trim() !== '' ? value : null;
+}
+
+function coachCount(value: unknown): number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? Math.floor(value) : 0;
+}
+
+function coachOneOf<T extends string>(value: unknown, table: readonly T[]): T | null {
+  return typeof value === 'string' && (table as readonly string[]).includes(value) ? (value as T) : null;
+}
+
+/**
+ * 网络来的 coach → {@link CoachDTO}（脏值一律退化成「没有」，绝不补出半个数字）。
+ *
+ * 退化的口径：
+ *  - 整个键缺席 / 非对象（旧后端、被中间层改写过）⇒ 一个「关着、从没判过」的 DTO，chip 因此画 `教练 关`；
+ *  - 不认识的状态/判定/原因 ⇒ `off` / `null`（上面注释里说了为什么不能猜）；
+ *  - 时间戳只认非空字符串（`null` 就是 `null`，不参与任何倒计时）；
+ *  - `interval_ms` 必须是非负有限数，否则退回后端的缺省 20 分钟（面板上会看见它退回，而不是拿 0 去算）。
+ */
+export function normalizeCoach(raw: unknown): CoachDTO {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
+    return {
+      enabled: false,
+      interval_ms: COACH_INTERVAL_DEFAULT_MS,
+      state: 'off',
+      nudge_count: 0,
+      checked_at: null,
+      ticked_at: null,
+      nudged_at: null,
+      next_check_at: null,
+      last_verdict: null,
+      last_advice: null,
+      last_error: null,
+      disabled_reason: null,
+    };
+  }
+  const v = raw as Record<string, unknown>;
+  const interval = typeof v.interval_ms === 'number' && Number.isFinite(v.interval_ms) && v.interval_ms > 0
+    ? Math.floor(v.interval_ms)
+    : COACH_INTERVAL_DEFAULT_MS;
+  return {
+    enabled: v.enabled === true,
+    interval_ms: interval,
+    state: coachOneOf(v.state, COACH_STATES) ?? 'off',
+    nudge_count: coachCount(v.nudge_count),
+    checked_at: coachTextOrNull(v.checked_at),
+    ticked_at: coachTextOrNull(v.ticked_at),
+    nudged_at: coachTextOrNull(v.nudged_at),
+    next_check_at: coachTextOrNull(v.next_check_at),
+    last_verdict: coachOneOf(v.last_verdict, COACH_VERDICTS),
+    last_advice: coachTextOrNull(v.last_advice),
+    last_error: coachTextOrNull(v.last_error),
+    disabled_reason: coachOneOf(v.disabled_reason, COACH_DISABLED_REASONS),
+  };
+}
+
+/** 三个 coach 端点共用的一条收口：信封照旧（{@link api}），只把 `coach` 键收窄一遍。 */
+async function coachRequest(path: string, opts: RequestInit): Promise<{ coach: CoachDTO }> {
+  const body = await api<{ coach?: unknown }>(path, opts);
+  // 工单钉的响应信封是 `{ coach: <DTO> }`；而设计稿 §8 的表把字段直列在顶层（后端那片正在并行实现）。
+  // 两种都收：`coach` 键在就用它，缺席就整体当 DTO——认死一种会让 chip 永远画「关」，那是**说谎**而非报错。
+  return { coach: normalizeCoach(body && typeof body === 'object' && 'coach' in body ? body.coach : body) };
+}
+
+/**
+ * `GET /api/sessions/:id/coach`（§8）。**恒 200**：没有行就是「关」，返回 `{ enabled: false }`。
+ * 这是 pill 的 60s 轮询与面板的 15s 轮询唯一的取数口（面板数据只有这一个来源，§10.2）。
+ */
+export function getSessionCoach(sessionId: string): Promise<{ coach: CoachDTO }> {
+  return coachRequest(`/api/sessions/${encodeURIComponent(sessionId)}/coach`, {});
+}
+
+/**
+ * `PUT /api/sessions/:id/coach`（§8）：body 只带要改的键（`{enabled}` / `{interval_ms}`）。
+ * 响应体是 `RETURNING` 出来的库里现值 ⇒ **界面以它为准，不做乐观更新**（§10.2）。
+ * 失败抛 {@link ApiError}：400 `validation_failed`（间隔越界，上限 4 小时）/ 404 `not_found`。
+ */
+export function putSessionCoach(
+  sessionId: string,
+  body: { enabled?: boolean; interval_ms?: number },
+): Promise<{ coach: CoachDTO }> {
+  return coachRequest(`/api/sessions/${encodeURIComponent(sessionId)}/coach`, {
+    method: 'PUT',
+    body: JSON.stringify(body),
+  });
+}
+
+/**
+ * `POST /api/sessions/:id/coach/check`（§8，手动跑一拍，§4.4 的租约与自动同一条路）。
+ * 失败抛 {@link ApiError}：409 `coach_disabled`（关着，UI 应先禁用）/ 409 `coach_no_evidence` /
+ * 409 `coach_busy`（判定已在飞，**等一等再点**）/ 409 `run_in_progress`（人的 run 在飞）/
+ * 404 `not_found` / 409 `llm_not_configured`（未配判定模型）。
+ */
+export function postSessionCoachCheck(sessionId: string): Promise<{ coach: CoachDTO }> {
+  return coachRequest(`/api/sessions/${encodeURIComponent(sessionId)}/coach/check`, { method: 'POST', body: '{}' });
+}

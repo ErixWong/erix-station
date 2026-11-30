@@ -10,8 +10,8 @@
 // vue-router，见 M3）；store 通过 onClearRoute 钩子请视图清路由（等价旧 clearRoute()）。
 // SSE 协议状态在 useEventStream composable 内（M1）。
 import { defineStore } from 'pinia';
-import { computed, ref, watch } from 'vue';
-import { api, ApiError, patchSessionTitle, postSessionAiTitle, toDisplayText } from '../api';
+import { computed, onScopeDispose, ref, watch } from 'vue';
+import { api, ApiError, getSessionCoach, normalizeCoach, patchSessionTitle, postSessionAiTitle, toDisplayText, type CoachDTO } from '../api';
 import { projectionRoundToken, runSegment, toolCardKey as buildToolCardKey } from '../lib/toolCardKey';
 import { i18n } from '../i18n';
 import { useEventStream, RUN_FAIL_REASONS, type CardAlias, type ReplayMode, type RunEndPayload, type RunHistoryEvent, type StreamStatus } from '../composables/useEventStream';
@@ -101,6 +101,10 @@ export interface Session {
    *  「键缺席而非零」不同）。形状 `{round,from,to,rounds,title?,summary?,origin?,toolCalls?,truncated?}`，
    *  同样声明成 `unknown`：网络来的 DTO 一律过 `normalizeSessionFolds` 收窄，不信类型。 */
   folds?: unknown;
+  /** coach（feat-261130-17，设计稿 §8）：进度教练态，与 `PUT /api/sessions/:id/coach` 的响应**同形**。
+   *  **仅会话详情带；列表不带**（同 `compaction` 那一族的口径），旧后端缺这个键 ⇒ 当没有（chip 画「关」）。
+   *  同样声明成 `unknown`：网络来的 DTO 一律过 `api.ts` 的 `normalizeCoach` 收窄，不信类型。 */
+  coach?: unknown;
 }
 
 /**
@@ -400,6 +404,68 @@ export const useWorkbenchStore = defineStore('workbench', () => {
     }
     return max;
   });
+  // ---- coach（进度教练，feat-261130-17）：会话级教练态 + 设计稿 §8「两档轮询」的第一档 ----
+  /**
+   * 本会话的教练态。来源只有两个：会话详情的 `session.coach`（openSession / refreshSession）与
+   * `CoachSwitch` 面板拿到的 GET/PUT 响应（经 `setSessionCoach` 回写）。
+   *
+   * `null` = 还没取到（未打开会话 / 旧后端无 `coach` 键）——**不是**「关」也不是「不知道」：
+   * 渲染侧（`CoachSwitch`）把 `null` 经 `normalizeCoach` 退化成「关着、从没判过」，chip 因此画 `教练 关`。
+   *
+   * ⚠ 会话级状态：复位点与 `sessionCompaction` / `sessionFolds` **逐处对齐**（不得串会话/串账号残留）。
+   */
+  const sessionCoach = ref<CoachDTO | null>(null);
+  /** armed（武装）态的轮询周期（§8：与后端循环同一个 60s 节奏）。 */
+  const COACH_POLL_INTERVAL_MS = 60_000;
+  let coachPollTimer: ReturnType<typeof setInterval> | null = null;
+
+  function stopCoachPoll(): void {
+    if (coachPollTimer === null) return;
+    clearInterval(coachPollTimer);
+    coachPollTimer = null;
+  }
+
+  /**
+   * 一拍轮询：只认「还是不是那个会话」（口径同 `openSession` 的代次守卫，这里只有会话 id 这一维）。
+   * 拉失败**不报界面**：轮询是后台对账，一次网络抖动不该在消息流里插一条红行；下一拍再试。
+   * 拉到 `enabled:false`（自动关 / 在别处关了）就当场停轮询——那一档的使命已经完成（§8）。
+   */
+  async function coachTick(): Promise<void> {
+    const sid = sessionId.value;
+    if (!sid) return stopCoachPoll();
+    try {
+      const { coach } = await getSessionCoach(sid);
+      if (sessionId.value !== sid) return; // 迟到的响应不得写进下一个会话
+      sessionCoach.value = coach;
+    } catch { /* 下一拍再试 */ }
+    if (sessionCoach.value?.enabled !== true) stopCoachPoll();
+  }
+
+  /** 轮询的唯一收口：armed 且有会话 ⇒ 上定时器（幂等）；其余一律拆掉。 */
+  function syncCoachPoll(): void {
+    if (!(sessionCoach.value?.enabled === true && sessionId.value !== null)) return stopCoachPoll();
+    if (coachPollTimer !== null) return;
+    coachPollTimer = setInterval(() => { void coachTick(); }, COACH_POLL_INTERVAL_MS);
+    // Node（预渲染/测试环境）下定时器会把进程吊住 ⇒ 能 unref 就 unref；浏览器里 `.unref` 不存在，?.() 自然 no-op。
+    (coachPollTimer as unknown as { unref?: () => void }).unref?.();
+  }
+
+  /** 面板写回（`CoachSwitch` 的 PUT/GET 响应是库里的现值，§10.2「不做乐观更新」⇒ 写它就是写界面）。 */
+  function setSessionCoach(coach: CoachDTO | null): void {
+    sessionCoach.value = coach;
+    syncCoachPoll();
+  }
+
+  // 上面那个表达式同时看着 `sessionId` 与 `enabled`，所以“切走/关会话/自动关”三种脱离 armed 的路径
+  // 都经这里收口；复位点另外显式调 `stopCoachPoll()`，不赌 watch 的微任务时序（定时器不能靠 watch 拆）。
+  watch(
+    () => (sessionCoach.value?.enabled === true && sessionId.value !== null ? 'armed' : 'idle'),
+    () => syncCoachPoll(),
+  );
+  // 卸载（路由离开工作台且 pinia 作用域销毁）即停：`onScopeDispose` 挂在 pinia 的作用域上，
+  // 与 `useDelegateActivity` 同一个口径（见下方 §592 那段注释）——两份轮询都不许泄漏。
+  onScopeDispose(stopCoachPoll);
+
   // 试用台账 #10：更早消息历史分页。消息**从未丢**——后端 getSession 早就是 keyset 分页
   // （默认只给最新 20 条），病根是前端从不消费 next_cursor ⇒ 长会话开头永远看不见，
   // 用户误读成「压缩把消息吃了」。olderMessagesCursor = 后端 next_cursor（已加载窗口最老
@@ -1178,6 +1244,8 @@ export const useWorkbenchStore = defineStore('workbench', () => {
     sessionMessageCount.value = null; // #197：同 resetSessionView——离开会话不得残留旧计数
     sessionCompaction.value = null; // #451：压缩累计同属会话级状态
     sessionFolds.value = []; // #816：折叠索引同属会话级状态——复位位置与 sessionCompaction 逐处对齐（不得串会话/串账号残留）
+    sessionCoach.value = null; // coach：教练态同属会话级状态——复位位置与 sessionCompaction 逐处对齐（不得串会话/串账号残留）
+    stopCoachPoll(); // coach：关会话 / 切走 / 换账号 ⇒ 60s 轮询当场停（§8「关掉会话即停」，不许泄漏）
     es.resetStreamState();
     momentum.reset(); // issue #282：离开/切换会话不复用上一个会话的动量数字
     clearRetryFace(); // issue #261B：离开/换开会话（selectDir / openSession / createDir / resetSessionView）⇒ 重试面重置
@@ -1221,6 +1289,8 @@ export const useWorkbenchStore = defineStore('workbench', () => {
     sessionMessageCount.value = null; // #197：先清旧会话的计数，加载失败/竞态丢弃时不得串会话残留
     sessionCompaction.value = null; // #451：压缩累计同属会话级状态，不得串会话残留
     sessionFolds.value = []; // #816：折叠索引同属会话级状态——复位位置与 sessionCompaction 逐处对齐（不得串会话/串账号残留）
+    sessionCoach.value = null; // coach：教练态同属会话级状态——复位位置与 sessionCompaction 逐处对齐（不得串会话/串账号残留）
+    stopCoachPoll(); // coach：关会话 / 切走 / 换账号 ⇒ 60s 轮询当场停（§8「关掉会话即停」，不许泄漏）
     olderMessagesCursor.value = null; // 试用台账 #10：旧会话的游标不得泄漏到新会话（加载成功后重赋）
     olderEventsCursor.value = null;
     let data: SessionDetail;
@@ -1257,6 +1327,9 @@ export const useWorkbenchStore = defineStore('workbench', () => {
     sessionCompaction.value = normalizeSessionCompaction(data.session?.compaction);
     // #816：折叠索引与压缩累计**同处**取（首屏与 run 终态补拉都是这两个端点字段；旧后端无 folds 键 ⇒ normalize 退化成 [] ⇒ 常驻条一个字节都不出）。
     sessionFolds.value = normalizeSessionFolds(data.session?.folds);
+    // coach（§8）：详情带 `coach` 键就取（旧后端缺键 ⇒ null ⇒ pill 画「关」，不猜）；armed 则顺手挂上 60s 轮询。
+    sessionCoach.value = data.session?.coach === undefined ? null : normalizeCoach(data.session.coach);
+    syncCoachPoll();
     // issue #370：刷新 / 切会话 / 断线重连后的队列补齐（`queue_update` 是 live-only、不落库，
     // 没有这一行，刷新后队列条就会凭空消失）。blocked 不在详情里——它只在有队列时才有意义，
     // 由下一帧 queue_update 带上；这里先清，免得留着上个会话的原因。
@@ -1401,6 +1474,8 @@ export const useWorkbenchStore = defineStore('workbench', () => {
     sessionMessageCount.value = null; // #197：同 resetSessionView——离开会话不得残留旧计数
     sessionCompaction.value = null; // #451：压缩累计同属会话级状态
     sessionFolds.value = []; // #816：折叠索引同属会话级状态——复位位置与 sessionCompaction 逐处对齐（不得串会话/串账号残留）
+    sessionCoach.value = null; // coach：教练态同属会话级状态——复位位置与 sessionCompaction 逐处对齐（不得串会话/串账号残留）
+    stopCoachPoll(); // coach：关会话 / 切走 / 换账号 ⇒ 60s 轮询当场停（§8「关掉会话即停」，不许泄漏）
     es.resetStreamState();
     momentum.reset(); // issue #282：离开/切换会话不复用上一个会话的动量数字
     clearRetryFace(); // issue #261B：离开/换开会话（selectDir / openSession / createDir / resetSessionView）⇒ 重试面重置
@@ -1549,6 +1624,8 @@ export const useWorkbenchStore = defineStore('workbench', () => {
     sessionMessageCount.value = null; // #197：无选中会话 → 不得复用旧会话的计数
     sessionCompaction.value = null; // #451：无选中会话 → 压缩累计一并清（否则切走再切回会看到上一个会话的数）
     sessionFolds.value = []; // #816：折叠索引同属会话级状态——复位位置与 sessionCompaction 逐处对齐（不得串会话/串账号残留）
+    sessionCoach.value = null; // coach：教练态同属会话级状态——复位位置与 sessionCompaction 逐处对齐（不得串会话/串账号残留）
+    stopCoachPoll(); // coach：关会话 / 切走 / 换账号 ⇒ 60s 轮询当场停（§8「关掉会话即停」，不许泄漏）
     applyQueueSnapshot({ steering: [], follow_up: [] }); // #370：队列同样是会话级状态
     olderMessagesCursor.value = null; // 试用台账 #10：分页游标同属会话级状态，一并清
     olderEventsCursor.value = null;
@@ -1605,6 +1682,8 @@ export const useWorkbenchStore = defineStore('workbench', () => {
     sessionMessageCount.value = null;
     sessionCompaction.value = null; // #451：换账号复位——上一个账号的压缩累计不得留到新账号
     sessionFolds.value = []; // #816：折叠索引同属会话级状态——复位位置与 sessionCompaction 逐处对齐（不得串会话/串账号残留）
+    sessionCoach.value = null; // coach：教练态同属会话级状态——复位位置与 sessionCompaction 逐处对齐（不得串会话/串账号残留）
+    stopCoachPoll(); // coach：关会话 / 切走 / 换账号 ⇒ 60s 轮询当场停（§8「关掉会话即停」，不许泄漏）
     updateAvailability(); // 目录已清 ⇒ noDir=true；新账号挂载后由 initWorkspace 重算
     // ⑤ 输入面：草稿是「上一个账号打了一半的话」，绝不能出现在新账号的输入框里
     //    （`drafts` 按 sessionId 键，同 id 理论上不会撞，但整个 Map 必须跟着人走）。
@@ -1708,6 +1787,21 @@ export const useWorkbenchStore = defineStore('workbench', () => {
       if (ctx !== ctxSeq.value || sessionId.value !== sid) return;
       if (!override) inputValue.value = content; // issue #42：发送失败回填输入，已输入内容不丢
       const err = e instanceof ApiError ? e : null;
+      // coach §10.3（feat-261130-17，**通用改进不是教练专属**）：撞上「已有 run 在飞」（多半是教练
+      // 刚抢了一拍建了 run）不再是「报错了事」——降级走既有的队列通路 `sendQueued('follow_up')`
+      //（后端在同一事务里原子分岔，见 #370），用户的话不丢也不 dup。
+      // 只认 `run_in_progress` 且**非 override**：override 是 retryLast 的「把那句原话重发一次」，
+      // 把它塞进队列会静默丢掉要重发的那句（与上面「override 不进队列」同一条理由）。
+      // 其余错误码的行为逐字不变（下面那个三元一个字都没动）。
+      if (err?.code === 'run_in_progress' && !override) {
+        await sendQueued('follow_up');
+        // 只有真交出去了才说「已排进队列」：sendQueued 成交会清空输入框，失败则自己推一条
+        // `errors.sendFailed` 并把话放回去 ⇒ 拿输入框判成交，不拿「没报错」判成交。
+        if (inputValue.value.trim() === '') {
+          entries.value.push({ kind: 'syserr', text: t('coach.queuedInstead') });
+        }
+        return;
+      }
       entries.value.push({
         kind: 'syserr',
         // issue #41：LLM 未绑定预检 409 → 友好指引（fde 角色可能无 /admin 权限 → 措辞兜底「联系管理员」）。
@@ -1942,6 +2036,11 @@ export const useWorkbenchStore = defineStore('workbench', () => {
       sessionCompaction.value = normalizeSessionCompaction(data.session?.compaction);
       // #816：折叠索引与压缩累计**同处**取（首屏与 run 终态补拉都是这两个端点字段；旧后端无 folds 键 ⇒ normalize 退化成 [] ⇒ 常驻条一个字节都不出）。
       sessionFolds.value = normalizeSessionFolds(data.session?.folds);
+      // coach（§8/§9）：`run_end` 之后的这次补拉「顺路」拿到 coach——这正是不加 SSE 事件类型的依据。
+      // 自动关那一族（done/blocked/escalated/user_stop/degraded）不产生新 run ⇒ 不会走到这里，
+      // 由 pill 的 60s 轮询兜住（§8 两档轮询，缺一 chip 就会说谎）。
+      sessionCoach.value = data.session?.coach === undefined ? null : normalizeCoach(data.session.coach);
+      syncCoachPoll();
       const msgs = data.messages.filter((m) => m.run_id === runId && m.role === 'assistant' && !m.synthetic);
       for (const m of msgs) addMessage(m);
       await loadSessions();
@@ -2014,6 +2113,9 @@ export const useWorkbenchStore = defineStore('workbench', () => {
     sessionCompaction,
     // #816：折叠索引（常驻条 / 展开面板 / 竖串三件都读这一份）+ 两个派生量（WorkbenchView 不自己 .at(-1)）
     sessionFolds, latestFold, foldedThroughRound,
+    // coach（feat-261130-17）：本会话的教练态（pill / 面板的唯一读口）+ 面板写回入口。
+    // 轮询不导出：它是实现细节，导出只会诱使组件再开一份（两份实例 = 两份轮询）。
+    sessionCoach, setSessionCoach,
     // issue #282：动量状态机（RunStatusBar / StreamPanel 的 1s 时钟各自 useRunMomentum 读它）
     momentum,
     // issue #592：子 run 活动面（徽标 + 面板）与**共享的**子 run 抽屉状态。

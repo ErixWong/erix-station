@@ -37,6 +37,8 @@ import UsageBadge from '../components/UsageBadge.vue';
 import MacroMenu from '../components/MacroMenu.vue';
 import MacroDrawer from '../components/MacroDrawer.vue';
 import MacroBell from '../components/MacroBell.vue';
+// coach（feat-261130-17，§10.1）：顶栏右簇第一项——进度教练的开关 + 倒计时（面板在它自己里）。
+import CoachSwitch from '../components/CoachSwitch.vue';
 import { useMacroStore } from '../stores/macro';
 import { useGitLight } from '../composables/useGitLight';
 import { useMyUsage } from '../composables/useMyUsage';
@@ -481,6 +483,16 @@ function onFoldNodeClick(index: number): void {
         @refresh-usage="myUsage.loadUsage()"
       />
       <span class="flex-1"></span>
+      <!-- coach（feat-261130-17，设计稿 §10.1）：右簇第一项，与「宏 / 铃铛」读作一组。
+           ⚠ 它的根节点是 `<div>`（里面两颗 button）——下面那批 `header > button` 断言拿的是
+           **直接子元素**序列（登出必须最后一颗，#595 那段注释同一口径），写成裸 button 会假红。
+           数据只读 store 那一份 `sessionCoach`（两份实例 = 两份轮询，#592 的同一坑）；
+           面板拿到的响应经 `setSessionCoach` 写回，pill 与面板永远说同一句话。 -->
+      <CoachSwitch
+        :session-id="store.sessionId"
+        :coach="store.sessionCoach"
+        @update="store.setSessionCoach($event)"
+      />
       <!-- issue #595 M1：能力市场入口（`#/market`）。用 `<a>` 而不是 `<button>`：既有顶栏单测拿的是
            `header > button` 序列（登出必须是最后一颗），多一颗 button 会把那些用例假红。 -->
       <router-link
