@@ -1646,6 +1646,23 @@ function parseCoordRefs(text) {
   }));
 }
 
+/**
+ * #969 复审：把 `where` 拆成**段**（`；`/`;` 分），每段派生一个**角色**再段内取引用，
+ * 返回与 `parseCoordRefs(where)` **同序同长**的引用数组，每个引用多带 `role` 字段：
+ *   `注入点` ⇒ `'injection'`；`读侧`（含「读侧 helper」）⇒ `'read'`；段里两个词都没有 ⇒ `null`（调用方 fail-closed）。
+ * 角色是**可判定的输入**，不再是说明文字：文件级引用靠它决定「命中必须落在 / 不落在容器 Env 组装位」。
+ * ⚠ 全局 `j` 序必须和 `parseCoordRefs(where)` 一致（段按出现序、段内按匹配序），否则 tag「第 N 个引用」会错标。
+ */
+function parseWhereRoles(where) {
+  const segs = String(where ?? '').split(/[；;]/);
+  const out = [];
+  for (const seg of segs) {
+    const role = /注入点/.test(seg) ? 'injection' : (/读侧/.test(seg) ? 'read' : null);
+    for (const ref of parseCoordRefs(seg)) out.push({ ...ref, role });
+  }
+  return out;
+}
+
 function splitCoord(at) {
   const m = /^(.*):(\d+)$/.exec(String(at ?? '').trim());
   return m ? { rel: m[1], line: Number(m[2]) } : { rel: String(at ?? '').trim(), line: null };
@@ -1885,12 +1902,41 @@ function makeCoordChecker(root) {
           + locatedHint);
         return problems;
       }
-      // #587 族 B 三轮①：**文件级**引用也必须带豁免选项（旧代码在这里漏传 ⇒ 豁免下
-      // 文件级引用照样吃裸串，审计实测可绕过）
-      if (key != null && mentionsKeyIn(code, masked, 0, code.length, key, { allowBareString: !opts.waiverDeclared })) return problems;
-      if (key == null) return problems;
-      problems.push(`${tag} 只给了文件，而整个文件的**代码**（剥掉注释、抹掉串正文后）里没有 ${key} ⇒ 坐标过期`
-        + locatedHint);
+      // #969 复审：非 runner 文件级引用不再数「整文件出现过 key」（那会被**另一角色**的出现撑绿——
+      //   ERIX_STATION_TOKEN 的假绿：删注入点 :729，被读侧 helper 默认参数 :618 撑住）。改成**按角色现算**：
+      //   注入点 ⇒ 命中必须落在容器 Env 组装位（envAssemblySpans）里；读侧 ⇒ 必须有一行在组装位**之外**的
+      //   代码/值位证据。角色由 `where` 段的「注入点 / 读侧」词决定，解析不出 ⇒ fail-closed 红。
+      //   复用影子分类器同一套机器（envAssemblySpans + keyOffsetsIn + mentionsKeyIn），不自创第三套。
+      if (key == null) return problems;   // 理由引用（siteIndex / unsupported）没有 key 上下文，沿用旧口径
+      const role = opts.role;
+      const spans = envAssemblySpans(root, ref.rel);
+      const spanDesc = spans.map((s) => `${s.kind}@${s.fromLine}-${s.toLine}`).join('、') || '空';
+      const offs = keyOffsetsIn(code, 0, code.length, key);
+      const inSpan = (o) => spans.some((s) => o >= s.from && o < s.to);
+      if (role == null) {
+        problems.push(`${tag} 只给了文件却没给出**可判定的角色**（注入点 / 读侧）⇒ **fail-closed**：`
+          + '文件级引用不再拿「整文件出现过 key」放行（那会被另一个角色的出现撑绿），必须写明这个引用是注入点还是读侧，'
+          + `闸按角色现算位置。${locatedHint}`);
+        return problems;
+      }
+      if (role === 'injection') {
+        if (offs.some(inSpan)) return problems;
+        problems.push(`${tag} 角色=注入点：${ref.rel} 里 ${key} 的出现**没有一个落在容器 Env 组装位里**`
+          + `（现算组装位：${spanDesc}）⇒ **注入点角色没有命中**（那条注入没接上 / 被改名或删了；`
+          + `读侧 helper 的默认参数撑不住注入点）。${locatedHint}`);
+        return problems;
+      }
+      // role === 'read'：必须有某行含该 key 的**组装位之外**证据（代码位 / 值位串），只活在注入位里不算读
+      const readLines = [];
+      for (let ln = 1; ln <= total; ln += 1) {
+        const span = lineRange(code, ln);
+        if (!span || !mentionsKeyIn(code, masked, span[0], span[1], key, { allowBareString: !opts.waiverDeclared })) continue;
+        if (keyOffsetsIn(code, span[0], span[1], key).some((o) => !inSpan(o))) readLines.push(ln);
+        if (readLines.length >= 8) break;
+      }
+      if (readLines.length > 0) return problems;
+      problems.push(`${tag} 角色=读侧：${ref.rel} 里 ${key} 的证据**全落在容器 Env 组装位里**`
+        + `（现算组装位：${spanDesc}）⇒ **读侧角色没有命中**（读侧 helper / 取值点没了，只剩注入）。${locatedHint}`);
       return problems;
     }
     if (ref.to != null && ref.to < ref.from) {
@@ -2096,7 +2142,7 @@ function whereProblems(entries, sources, root = REPO_ROOT) {
     const at = `exceptions[${i}]`;
     const where = typeof e?.where === 'string' ? e.where.trim() : '';
     if (where === '') { problems.push(`${at}（key=${e?.key}）**缺 where**：没有可校验坐标的例外等于没取证`); return; }
-    const refs = parseCoordRefs(where);
+    const refs = parseWhereRoles(where);
     if (refs.length === 0) {
       problems.push(`${at}（key=${e.key}）的 where 里没有任何 \`路径.js[:行]\` 引用 ⇒ 「${where}」是**说明文字**，`
         + '不是坐标：判据扫不到它，它会随改动自己变成假的');
@@ -2112,7 +2158,7 @@ function whereProblems(entries, sources, root = REPO_ROOT) {
       const range = ref.from == null ? '' : `:${ref.from}${ref.to != null && ref.to !== ref.from ? `-${ref.to}` : ''}`;
       const tag = `${at}（key=${e.key}）where 的第 ${j + 1} 个引用 ${ref.rel}${range}`;
       if (isTestFace(ref.rel) && waiver !== null) usedWaiver = true;
-      problems.push(...coord(ref, { key: e.key, sources, tag, waiverDeclared: waiver !== null }));
+      problems.push(...coord(ref, { key: e.key, sources, tag, waiverDeclared: waiver !== null, role: ref.role }));
     });
     if (waiver !== null && !usedWaiver) {
       problems.push(`${at}（key=${e.key}）声明了 \`whereTest\` 豁免，但坐标里没有一个在测试面 ⇒ **死豁免**（第二本账），删掉它`);
@@ -2247,6 +2293,58 @@ test('活二⑥ 那条被推翻的登记：现坐标 ⇒ 绿；退回登记时�
   const problems = whereProblems([stale], RUNNER_ENV_KEYS).join('\n');
   assert.match(problems, /没发现对 ERIX_AGENT_VERSION 的活读/, `旧的第一坐标必须红，实际：\n${problems}`);
   assert.match(problems, /不含该 key/, `旧的第二个坐标必须红，实际：\n${problems}`);
+});
+
+// #969 复审：文件级引用必须带**可判定的角色**，否则「整文件出现过 key」会被另一角色的出现撑绿。
+//   三格变异都用**临时目录里的假 provisioner**（不碰真产品），key = 'ERIX_STATION_TOKEN'。
+
+test('#969-格① 注入点假绿：删掉注入点行（只留 readContainerEnv 默认参数）⇒ 注入点角色必须红，读侧角色仍绿', () => {
+  // 只剩读侧 helper 的默认参数声明位，**没有**任何容器 Env 组装位（envAssemblySpans 为空）
+  const dir = fixtureRoot({
+    'portal/src/provisioner.js': "export function readContainerEnv(inspectData, key = 'ERIX_STATION_TOKEN') {\n  return inspectData[key];\n}\n",
+  });
+  try {
+    const inj = whereProblems([{ key: 'ERIX_STATION_TOKEN', reason: 'r', where: '注入点 portal/src/provisioner.js' }], new Map(), dir).join('\n');
+    assert.match(inj, /注入点角色没有命中/, '删了注入点却被读侧 helper 默认参数撑绿 ⇒ 就是评审点名的假绿，必须红');
+    // 反向：同一夹具，读侧引用必须**绿**（证明不是「一律打红」）
+    assert.deepEqual(whereProblems([{ key: 'ERIX_STATION_TOKEN', reason: 'r', where: '读侧 helper portal/src/provisioner.js' }], new Map(), dir), [],
+      '读侧 helper 默认参数就是读侧证据，必须绿');
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('#969-格② 反向：注入点在、读侧 helper 被删（只剩注入位）⇒ 读侧角色必须红，注入点角色仍绿', () => {
+  // env 组装位（buildContainerConfig({ env: [...] })）里有 key，但没有组装位之外的读侧证据
+  const dir = fixtureRoot({
+    'portal/src/provisioner.js': 'export function c(t) { return buildContainerConfig({ env: [`ERIX_STATION_TOKEN=${t}`] }); }\n',
+  });
+  try {
+    const red = whereProblems([{ key: 'ERIX_STATION_TOKEN', reason: 'r', where: '读侧 helper portal/src/provisioner.js' }], new Map(), dir).join('\n');
+    assert.match(red, /读侧角色没有命中/, '只剩注入位却被当读侧 ⇒ 必须红');
+    assert.deepEqual(whereProblems([{ key: 'ERIX_STATION_TOKEN', reason: 'r', where: '注入点 portal/src/provisioner.js' }], new Map(), dir), [],
+      '注入点在容器 Env 组装位里，必须绿');
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('#969-格③ 角色缺失 / 不认识的词 ⇒ fail-closed 红（不默认放过）', () => {
+  const dir = fixtureRoot({
+    'portal/src/provisioner.js': 'export function c(t) { return buildContainerConfig({ env: [`ERIX_STATION_TOKEN=${t}`] }); }\n',
+  });
+  try {
+    const noRole = whereProblems([{ key: 'ERIX_STATION_TOKEN', reason: 'r', where: 'portal/src/provisioner.js 只是随便一句' }], new Map(), dir).join('\n');
+    assert.match(noRole, /可判定的角色.*fail-closed/, '文件级引用没写角色就静默放过 ⇒ 必须 fail-closed 红');
+    const badRole = whereProblems([{ key: 'ERIX_STATION_TOKEN', reason: 'r', where: 'portal/src/provisioner.js 读入点（不认识的词）' }], new Map(), dir).join('\n');
+    assert.match(badRole, /可判定的角色.*fail-closed/, '写成不认识的词（不是「注入点/读侧」）也必须红');
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('#969-反向自证：同一文件注入点与读侧 helper 都在 ⇒ 两个角色引用都绿（证明角色约束不是一律打红）', () => {
+  const dir = fixtureRoot({
+    'portal/src/provisioner.js': "export function readContainerEnv(inspectData, key = 'ERIX_STATION_TOKEN') {\n  return inspectData[key];\n}\nexport function c(t) { return buildContainerConfig({ env: [`ERIX_STATION_TOKEN=${t}`] }); }\n",
+  });
+  try {
+    assert.deepEqual(whereProblems([{ key: 'ERIX_STATION_TOKEN', reason: 'r', where: '注入点 portal/src/provisioner.js；读侧 helper portal/src/provisioner.js' }], new Map(), dir), [],
+      '注入点在组装位、读侧在组装位外 ⇒ 两个角色引用都应绿');
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
 test('活一⑤ 数据表驱动的 env 名必须进枚举；名字是从表里读的（本文件源码里不出现那几个字面量）', () => {
@@ -3709,7 +3807,7 @@ function hostSourceSitesOf(index, key) {
  * 顺序 = 由特指到宽泛：同一行可能同时像两样（`config.js:406` 既是对象成员、又是 helper 调用点），
  * 越具体的越先判 ⇒ `host-source` 必须排在 `mention-only` 前面（变异 M-2 就换这条顺序）。
  */
-function shadowGapSemantic(key, coord, { root = REPO_ROOT, index = REPO_SITE_INDEX } = {}) {
+function shadowGapSemantic(key, coord, { root = REPO_ROOT, index = REPO_SITE_INDEX, role = null } = {}) {
   const { rel, line } = splitCoord(coord);
   const f = srcFacts(root, rel);
   if (!f) return { kind: null, via: 'none', why: `${rel} 读不到 ⇒ 没有源码事实可查` };
@@ -3778,6 +3876,7 @@ function shadowGapSemantic(key, coord, { root = REPO_ROOT, index = REPO_SITE_IND
   // #967 键驱动：坐标**没有行号** ⇒ 由本函数**现算**候选行（含该 key 的代码行），按
   // **注入 > host-source > mention-only** 的具体度取第一个命中的类别；注入位最具体先返回，
   // 其余两类记下、扫完再按优先级取。命中即带**现算行号**（要求：行号能打印、但不作为输入）。
+  const wantRole = role;   // #969：'injection' | 'read' | null
   const totalLines = f.code.split('\n').length;
   let hostHit = null;
   let mentionHit = null;
@@ -3786,13 +3885,19 @@ function shadowGapSemantic(key, coord, { root = REPO_ROOT, index = REPO_SITE_IND
     if (!span || keyOffsetsIn(f.code, span[0], span[1], key).length === 0) continue;
     const hit = judgeLine(ln);
     if (!hit || !hit.kind) continue;
+    // #969 与主闸同一套角色判定：注入点引用只认注入位；读侧引用只认组装位**之外**（host-source /
+    //   mention-only），注入位的命中不许撑绿读侧。undefined（带行号 / 非差异调用）沿用旧的「注入优先」。
+    if (wantRole === 'injection' && hit.kind !== 'injection') continue;
+    if (wantRole === 'read' && hit.kind === 'injection') continue;
     if (hit.kind === 'injection') return hit;
     if (hit.kind === 'host-source' && !hostHit) hostHit = hit;
     if (hit.kind === 'mention-only' && !mentionHit) mentionHit = hit;
   }
   if (hostHit || mentionHit) return hostHit ?? mentionHit;
+  const missHint = wantRole === 'injection' ? '（角色=注入点：没有任何一处落在容器 Env 组装位里）'
+    : wantRole === 'read' ? '（角色=读侧：没有任何组装位之外的 helper 间接读 / 声明位证据）' : '';
   return { kind: null, via: 'none',
-    why: `坐标没有行号，且 ${rel} 里没有任何一行让三条语义判据认账（现算候选行都不像注入 / helper 间接读 / 声明值）` };
+    why: `坐标没有行号，且 ${rel} 里没有任何一行让三条语义判据认账${missHint}（现算候选行都不像该角色）` };
 }
 
 /**
@@ -3842,8 +3947,12 @@ test('#587-S1-⑧ 影子对照真树：影子尺只会更严，多杀的必须�
   const stats = { fallbackCount: 0, fallbackHits: [] };
   for (const id of onlyShadow) {
     const [key, rest] = id.split('@');
+    const refIdx = Number((/#(\d+)$/.exec(rest) ?? [])[1] ?? 0);
     const coord = rest.replace(/#\d+$/, '');
-    const { kind, why, via } = shadowGapClass(key, coord, { stats });
+    // #969 同口径：影子分类器按**该引用的角色**分类（从 id 的 ref 序号反查 where 段）。
+    const entry = entries.find((e) => e.key === key);
+    const role = entry ? (parseWhereRoles(entry.where)[refIdx - 1]?.role ?? null) : null;
+    const { kind, why, via } = shadowGapClass(key, coord, { stats, role });
     if (kind === null) { unexplained.push(`${id} —— ${why}`); continue; }
     if (!buckets.has(kind)) buckets.set(kind, []);
     buckets.get(kind).push(id);
@@ -3868,14 +3977,14 @@ test('#587-S1-⑧ 影子对照真树：影子尺只会更严，多杀的必须�
     `差异分类里有 ${stats.fallbackCount} 条走了**形状兜底**（语义判据决定不了）⇒ 必须显式处理：`
     + `\n${stats.fallbackHits.join('\n')}`);
   // 三类的**现值**（第 2/3 步落地后这里必须跟着变，变的时候就是「可以切了」的信号）
-  // ⚙ #967（键驱动返工）：例外清单的 `where` 不再写死行号后，影子尺对「同一文件既是注入点、
-  //   又是读侧 helper（readContainerEnv 默认参数声明位）」的 ERIX_STATION_TOKEN 无法再靠行区分两个
-  //   引用——无行号时 `shadowGapSemantic` 按 **注入 > host > 声明** 的具体度取第一个命中 ⇒ 那条原本
-  //   归 mention-only 的读 helper 引用现在并归 injection。故分布从 `{1,4,9}` 变成 `{1,5,0}`：
-  //   mention-only 清零（读 helper 那几条靠行号才能单独认出的声明位现并入注入/绿）。
-  //   ⚠ 这不是闸变松：闸（旧尺 whereProblems）仍要求 key 能在被引用文件里现算定位；变的只是这条
-  //   **元判据**的分类粒度（输入 `where` 变粗），真读/注入/宿主三类事实仍逐条语义可查（fallback=0）。
-  const want = { 'host-source': 1, injection: 5 };
+  // ⚙ #969 复审：影子分类器改成与主闸**同一套角色判定**后，`ERIX_STATION_TOKEN` 在 provisioner 的
+  //   两个引用被正确分开：`注入点` 那引用→injection（命中必须落在容器 Env 组装位）；`读侧 helper` 那引用→
+  //   mention-only（readContainerEnv 默认参数声明位，真读在 runner 别处）——注入位的命中不再撑绿读侧。
+  //   故分布从 #967 时的 `{host-source:1,injection:5,mention-only:0}` 回到真值
+  //   `{host-source:1,injection:4,mention-only:1}`（mention-only 从 0 回 1：那条读 helper 靠角色重新分离出来）。
+  //   ⚠ 这不是闸变松：注入/读侧/宿主三类事实仍逐条语义可查（fallback=0），变的只是不再把
+  //   同一文件的注入位误当成读侧引用（那正是评审点名的假绿形状）。
+  const want = { 'host-source': 1, injection: 4, 'mention-only': 1 };
   assert.deepEqual(counts, want,
     `影子差异的分布变了（现在 ${JSON.stringify(counts)}）⇒ 有人动了例外清单/产品代码，或索引判定漂了`
     + '：按 SHADOW-DIFF 逐条定性，然后把这里的期望值改成新现实（并更新工单报告），不许反着改登记');
