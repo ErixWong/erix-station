@@ -929,6 +929,11 @@ test('#946 过期声明：事务内读不到要写的槽 ⇒ capability_slot_inv
   assert.ok(!String(err.message).includes('SENTINEL-X'), '错误消息不得含值');
   assert.equal(writes.length, 0, `零写：${writes.map((w) => w.sql.slice(0, 40))}`);
   assert.ok(calls.some((c) => /FOR UPDATE/.test(c.sql)), '仍然先锁行再读声明（与声明同锁）');
+  // 评审 `cp-2611301614-nkrxja`：**失败路径**也要钉通道——回滚走 `pool.query` 就等于
+  //   没回滚（错误被吞、事务留在半截状态）。本格必然抛错，正好是 ROLLBACK 的现场。
+  const iRollback = calls.findIndex((c) => /^ROLLBACK$/.test(c.sql));
+  assert.ok(iRollback >= 0, '抛错后必须 ROLLBACK');
+  assert.equal(calls[iRollback].via, 'client', 'ROLLBACK 必须走事务客户端（走 pool 等于没回滚）');
 });
 
 test('#946 正常路径回归：声明齐全的非 platform 条目 ⇒ 写入成功、changed 计数对、null 仍走 DELETE', async () => {
