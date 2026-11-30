@@ -5,94 +5,91 @@
     "规矩（判据钉的，不是习俗）：① 每条必须有非空 `reason`，**没有理由的例外不算例外**（去掉 `reason` 字段判据就红）；",
     "② 同一个键只能一条（重复 = 停泊位）；③ 登记的键必须真的在枚举里（过期条目红）；④ 已经三腿齐的键不许留在这里（停泊红）；",
     "⑤ 三腿齐的键一个都不许写在这里 —— 所以这张表**只增不减就是腐烂**的反向指标：接上一条腿，就该删掉一行。",
-    "⑥ `where` 是**可校验坐标**，不是说明文字（#557 返工活二）：每个 `路径.js[:行]` 引用都必须存在，带行的那一行必须**在代码里**（剥掉注释后）",
-    "   含该 key 的字面量、或含一个能解析到它的常量名；只给文件不给行时，扫描器必须在那个文件里发现对该 key 的**活读**。",
-    "   为什么升到硬判据：本仓实测有过**注释背书的登记** —— `ERIX_AGENT_VERSION` 的 where 原先指 `runner/agentd.js:52`，",
-    "   那一行是**注释正文**里引用的旧代码（真读取早在 `runner/lib/build-info.js:84`，另一形 `env.X`），扫描器不认那形、",
-    "   判据不核 for 在不在，于是「假坐标 + 真理由」静默活了三天；同一个 PR 还把 `provisioner.js:257` 挪到了",
-    "   `ERIX_FINAL_TEXT_TOOLCALL_MARKERS` 那一行 ⇒ **行号看着合理**的坐标会随时间自己变成假的。",
+    "⑥ `where` 是**「文件 + 说明」，不再是行号坐标**（#967 键驱动）：每个 `路径.js` 引用都必须存在、必须是 JS 源文件、必须不在测试面；闸**按 key 自己在文件里现算定位**注入点/读侧 —— 行号可有可无，写了也**只作说明、不作输入**（在注入点之前插任意多行都不用再改这份 JSON）。",
+    "   定位口径与旧核对一致：只有代码位 / 值位串里的 env 名才算，注释正文、串正文、正则正文都不算；闸仍会**把现算出的行号打进失败信息**供人去看（行号是输出，不是输入）。",
+    "   为什么不再把行号当坐标：写死行号 ⇒ 在注入点之前插一行就要手改这里。#966 一个 PR 因此连踩三次（同一个注入点 `683→712→726→729`），每次漏改都红 5 格。现在行号由闸按 key 现算，漂移不再红；#557 那条「注释背书的登记」的教训仍在（坐标必须落在真读取上，闸按 key 现算的就是那个真位置）。",
     "⑦ 读取形状**解析不出字面量名**的（运行期拼名那类）必须登记进 `unsupported` 段并写理由：读形认得、名字认不出 ⇒ 静默；",
     "   登记要花钱，所以「扫不出来」这件事不再是免费的（fail closed）。坐标同样要现跑核对。"
   ],
   "exceptions": [
     {
       "key": "FDE_CONTAINER_USER",
-      "where": "runner/agentd.js:56",
+      "where": "runner/agentd.js 读侧（runner 直接读环境变量；行号由闸按 key 现算）",
       "reason": "**地基常量（不可投）**：容器内用户名，决定 agentd 拼出的 HOME 与「以谁的身份看家目录」。它由 FDE 镜像的 `/etc/passwd` 写死（erix 1000 / erix-agentd 1001 / erix-worker 1002），而 bind 的**容器侧目标**由 portal 侧 `shared/jail-mounts.js` 决定（`homeUser` 在 `provisioner.js` 是硬编码的 `erix`）⇒ 宿主改它只会让 agentd 的视角指向一个**没有挂载**的目录，用户数据写进镜像层、容器一重建就没。真要改必须同时动：镜像 `/etc/passwd`、`entrypoint.sh` 的 `setpriv` 字面量、`jail-mounts.js` 的 bind 目标、`provisioner.js` 的 `homeUser` 与卷属主、以及写死 bind 形状的测试。"
     },
     {
       "key": "FDE_HOME",
-      "where": "runner/agentd.js:57",
+      "where": "runner/agentd.js 读侧（行号由闸按 key 现算）",
       "reason": "**地基常量（不可投）**：容器内 HOME。它必须恒等于 bind 的容器侧目标（`/home/<homeUser>`），而那个目标在 portal 侧算、不由 env 决定 ⇒ 单独改它就是「agentd 的 HOME 与挂载面脱钩」，`~/projects` 写进无 bind 的镜像层。改法与 `FDE_CONTAINER_USER` 同一组（见该条）。"
     },
     {
       "key": "FDE_WORKER_GID",
-      "where": "runner/agentd.js:59",
+      "where": "runner/agentd.js 读侧（行号由闸按 key 现算）",
       "reason": "**地基常量（不可投）**：写权限模型的承重点——三个容器用户**同 GID 1000** + `umask 0002` + 目录 2770(setgid)，改 GID 会让这套共享组通道失效（worker 写不了 agentd 建的工作目录）。改法与 `FDE_WORKER_UID` 同一组。"
     },
     {
       "key": "FDE_WORKER_UID",
-      "where": "runner/agentd.js:58；compose 的那一行喂的是 portal/src/config.js:399",
+      "where": "runner/agentd.js 读侧；compose 那一行喂的是 portal/src/config.js（宿主侧把 key 当字符串实参传给 helper）",
       "reason": "**地基常量（不可投）**，且**同名不同源**：compose `station-portal` 里的 `FDE_WORKER_UID` 喂的是 **portal**（`portal/src/config.js` 用它算 FDE 容器的 `--user` 与卷属主），容器内 `agentd.js:58` 的同名读才是 worker 的 UID。只放开一侧 = 容器进程 UID 与卷属主错开；两侧一起改 = 要重建镜像（`/etc/passwd`、`setpriv` 字面量）、改卷 chown、改三个写死形状的测试，并**重建全部 FDE 容器**（容器名/网络名/卷属主都钉在旧值上）。漏一处的症状是 worker 写 `~/projects` 直接 EPERM（agentd drop 后没有 CAP_CHOWN）。"
     },
     {
       "key": "ERIX_WORKER_UID",
-      "where": "runner/agentd.js:58",
+      "where": "runner/agentd.js 读侧（行号由闸按 key 现算）",
       "reason": "**地基常量（不可投）**：`FDE_WORKER_UID` 的**旧名兜底**（`FDE_WORKER_UID || ERIX_WORKER_UID || 1002`）。它不是独立旋钮——给它接三腿等于给同一个旋钮开两个名字，只会制造「设了旧名、新名压着」的谜题。"
     },
     {
       "key": "ERIX_WORKER_GID",
-      "where": "runner/agentd.js:59",
+      "where": "runner/agentd.js 读侧（行号由闸按 key 现算）",
       "reason": "**地基常量（不可投）**：`FDE_WORKER_GID` 的旧名兜底，理由同 `ERIX_WORKER_UID`。"
     },
     {
       "key": "STATION_SKILLS_DIR",
-      "where": "runner/worker.js:777",
+      "where": "runner/worker.js 读侧（行号由闸按 key 现算）",
       "reason": "**地基常量（不可投）**：`#946` 之后它的语义是**平台技能只读快照的挂载根**（容器 `/run/erix/skills`，由 `shared/jail-mounts.js` 的 `platform/skills` 条目定为固定容器路径）。它不是部署旋钮：改它只会让 loader 去扫一个没有挂载的目录（技能面变空）。要换位置必须改 jail-mounts 的 `containerFixed` + provisioner 的 bind + proxy 的放行判据（三处同一批）。"
     },
     {
       "key": "ERIX_STATION_TOKEN",
-      "where": "runner/agentd.js:48；注入点 portal/src/provisioner.js:729；读侧 helper portal/src/provisioner.js:618",
+      "where": "runner/agentd.js 读侧；注入点 portal/src/provisioner.js；读侧 helper readContainerEnv 同在 portal/src/provisioner.js（按 key 现算）",
       "reason": "**not_applicable（实例属性，compose 腿不适用）**：每个 FDE 一份的凭据，由 provisioner 在建容器时随机生成并注入（DB 只存 hash）。compose 是部署级常量表，写进去就意味着「所有 FDE 共用一个 token」，与语义相反。"
     },
     {
       "key": "ERIX_FDE_NAME",
-      "where": "runner/agentd.js:50；注入点 portal/src/provisioner.js:729（proxy 还额外校验它必须等于路径里的 fdeName）",
+      "where": "runner/agentd.js 读侧；注入点 portal/src/provisioner.js（proxy 还额外校验它必须等于路径里的 fdeName）",
       "reason": "**not_applicable（实例属性，compose 腿不适用）**：每个 FDE 一份的身份，与 `fdeName` 绑死（proxy 会拒绝不等值的注入）。没有「一份共享默认值」可写。"
     },
     {
       "key": "ERIX_STATION_BASE_URL",
-      "where": "runner/agentd.js:49；注入点 portal/src/provisioner.js:321",
+      "where": "runner/agentd.js 读侧；注入点 portal/src/provisioner.js（按 key 现算）",
       "reason": "**not_applicable（实例属性，compose 腿不适用）**：值由 provisioner 从 `PORTAL_PUBLIC_BASE_URL` 推导（拼 `/api/internal` + 按 dev/prod 定 scheme/host）。宿主侧的入口是**另一个键**，同名插值不适用（接了就是两个键管一件事）。"
     },
     {
       "key": "ERIX_AGENT_VERSION",
-      "where": "runner/lib/build-info.js:84；注入点 portal/src/provisioner.js:408",
+      "where": "runner/lib/build-info.js 读侧 helper；注入点 portal/src/provisioner.js（按 key 现算）",
       "reason": "**not_applicable（实例属性，compose 腿不适用）**：宿主侧入口是 compose 的 `FDE_AGENT_VERSION`（版本 pin 的真值在 `deploy/.env` 与发版流程），portal 折算后按实例注入 ⇒ compose 腿是**换了名字**，不是漏了。"
     },
     {
       "key": "ERIX_LLM_TIMEOUT_FIRST_BYTE_MS",
-      "where": "runner/lib/llm-timeouts.js:58；env 名来自数据表 runner/lib/llm-timeouts.js:58",
+      "where": "runner/lib/llm-timeouts.js 读侧；env 名来自同文件的 LLM_TIMEOUT_ENV 数据表 + 动态下标读 env[名]（按 key 现算）",
       "reason": "issue #261 的四相超时之一（首字节预算）。**这条是返工才扫出来的**：读取点 `env?.[envName]`（`:103`）里**没有 env 名的字面量**，名字来自同文件的数据表 `LLM_TIMEOUT_ENV`（`:57`），旧扫描器只认字面量读形 ⇒ 静默漏扫。三腿全无 ⇒ 与 #557 **同形的已知缺口**，登记为**已知未接**，别读成已修。四项必须**一起接**（只接一项 = 一次 LLM call 的四个预算分叉），接完删掉这四条。"
     },
     {
       "key": "ERIX_LLM_TIMEOUT_STREAM_IDLE_MS",
-      "where": "runner/lib/llm-timeouts.js:59；env 名来自数据表 runner/lib/llm-timeouts.js:59",
+      "where": "runner/lib/llm-timeouts.js 读侧；env 名来自同文件的 LLM_TIMEOUT_ENV 数据表 + 动态下标读 env[名]（按 key 现算）",
       "reason": "四相超时的流空闲预算（#261）。扫出路径与登记理由同 `ERIX_LLM_TIMEOUT_FIRST_BYTE_MS`（同一次 `env?.[envName]` 读形 + 同一张表），**不许只接这一项**。登记为已知未接，别读成已修。"
     },
     {
       "key": "ERIX_LLM_TIMEOUT_STREAM_TOTAL_MS",
-      "where": "runner/lib/llm-timeouts.js:60；env 名来自数据表 runner/lib/llm-timeouts.js:60",
+      "where": "runner/lib/llm-timeouts.js 读侧；env 名来自同文件的 LLM_TIMEOUT_ENV 数据表 + 动态下标读 env[名]（按 key 现算）",
       "reason": "四相超时的流总时长预算（#261）。同族登记：见 `ERIX_LLM_TIMEOUT_FIRST_BYTE_MS` 那条的口径，四项一起接。"
     },
     {
       "key": "ERIX_LLM_TIMEOUT_REQUEST_MS",
-      "where": "runner/lib/llm-timeouts.js:61；env 名来自数据表 runner/lib/llm-timeouts.js:61",
+      "where": "runner/lib/llm-timeouts.js 读侧；env 名来自同文件的 LLM_TIMEOUT_ENV 数据表 + 动态下标读 env[名]（按 key 现算）",
       "reason": "四相超时的整请求预算（#261）；它正是「显式传相 ⇒ 引擎关掉 legacyTimeoutMs 绝对死线」那一条的关键项，改它改的是重放/死线语义 ⇒ 同族登记（见 `ERIX_LLM_TIMEOUT_FIRST_BYTE_MS`），四项一起接。"
     },
     {
       "key": "ERIX_BUILD_INFO_PATH",
-      "where": "runner/lib/build-info.js:55",
+      "where": "runner/lib/build-info.js 读侧（行号由闸按 key 现算）",
       "reason": "容器内 `build-info.json` 的**路径** override。路径由镜像布局写死（`runner/Dockerfile` 构建期写进 `/opt/erix/build-info.json`，代码默认值就是那个路径），宿主设了也要镜像里真有那个文件 ⇒ 装机面不是旋钮，与 `ERIX_HB_OK_PATH` / `ERIX_PROC_PATH` 同族。它同样是**返工才扫出来的**：读取形是 `readBuildInfo({ env = process.env })` 里的 `env.ERIX_BUILD_INFO_PATH`（别名点号），旧扫描器只认 `process.env.` 前缀 ⇒ 这个键以前根本不在枚举面上。"
     }
   ],

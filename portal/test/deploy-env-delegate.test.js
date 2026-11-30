@@ -1858,20 +1858,39 @@ function makeCoordChecker(root) {
     }
     const { code, masked, ctx } = read(ref.rel);
     const total = code.split('\n').length;
+    // #967：坐标不再带行号 ⇒ **由闸现算**该 key 在本文件里的代码位行号，只用于**失败时指给人看**，
+    //   不作为定位输入（插入任意多行不影响判定）。口径与下面的核对一致（mentionsKeyIn：代码位/值位串，
+    //   注释与串正文已抹平），不自创第三套。
+    const locatedHint = (() => {
+      if (key == null) return '';
+      const lines = [];
+      for (let ln = 1; ln <= total; ln += 1) {
+        const span = lineRange(code, ln);
+        if (span && mentionsKeyIn(code, masked, span[0], span[1], key, { allowBareString: !opts.waiverDeclared })) {
+          lines.push(ln);
+          if (lines.length >= 8) break;
+        }
+      }
+      return lines.length
+        ? `\n  现算：${ref.rel} 里 ${key} 的代码位在第 ${lines.join('、')} 行（行号由闸现算，只供去看、不作输入）`
+        : `\n  现算：${ref.rel} 的代码里找不到 ${key}（注释/串正文已抹平）⇒ 这个文件不读这个 key`;
+    })();
     if (ref.from == null) {
       const underRunner = path.resolve(abs).startsWith(RUNNER_ROOT + path.sep);
       if (underRunner) {
         const relToCheck = path.relative(RUNNER_ROOT, abs).split(path.sep).join('/');
         if (sources?.get(key)?.has(relToCheck)) return problems;
         problems.push(`${tag} 只给了文件没给行，而扫描器在 \`${relToCheck}\` 里**没发现对 ${key} 的活读**`
-          + ' —— 坐标是**注释背书**的（#557 那条 `ERIX_AGENT_VERSION` 就栽在这一点上，见它的 reason）');
+          + ' —— 坐标是**注释背书**的（#557 那条 `ERIX_AGENT_VERSION` 就栽在这一点上，见它的 reason）'
+          + locatedHint);
         return problems;
       }
       // #587 族 B 三轮①：**文件级**引用也必须带豁免选项（旧代码在这里漏传 ⇒ 豁免下
       // 文件级引用照样吃裸串，审计实测可绕过）
       if (key != null && mentionsKeyIn(code, masked, 0, code.length, key, { allowBareString: !opts.waiverDeclared })) return problems;
       if (key == null) return problems;
-      problems.push(`${tag} 只给了文件，而整个文件的**代码**（剥掉注释、抹掉串正文后）里没有 ${key} ⇒ 坐标过期`);
+      problems.push(`${tag} 只给了文件，而整个文件的**代码**（剥掉注释、抹掉串正文后）里没有 ${key} ⇒ 坐标过期`
+        + locatedHint);
       return problems;
     }
     if (ref.to != null && ref.to < ref.from) {
@@ -2220,7 +2239,8 @@ test('活二⑥ 那条被推翻的登记：现坐标 ⇒ 绿；退回登记时�
   const e = entries.find((x) => x.key === 'ERIX_AGENT_VERSION');
   assert.ok(e, 'ERIX_AGENT_VERSION 仍在例外清单里（不许为了让判据变绿删条目）');
   assert.deepEqual(whereProblems([e], RUNNER_ENV_KEYS), [], `现坐标应核对通过：${e.where}`);
-  assert.match(e.where, /runner\/lib\/build-info\.js:84/, `读取点坐标必须是真读取那一行，实际 ${e.where}`);
+  // #967 键驱动：`where` 不再写死行号，坐标改成「指向真读取所在文件」；行号由闸现算、不作输入。
+  assert.match(e.where, /runner\/lib\/build-info\.js/, `读取点坐标必须指向真读取所在文件，实际 ${e.where}`);
   // 变异入口：退回**登记当时的坐标**（`runner/agentd.js` 不带行 + `provisioner.js:257`）。
   // 前者只被注释提到过，后者如今是 #581 新加的 `ERIX_FINAL_TEXT_TOOLCALL_MARKERS` 那一行。
   const stale = { ...e, where: 'runner/agentd.js；注入点 portal/src/provisioner.js:257（`agentVersion !== \'dev\'` 才 push）' };
@@ -3691,57 +3711,88 @@ function hostSourceSitesOf(index, key) {
  */
 function shadowGapSemantic(key, coord, { root = REPO_ROOT, index = REPO_SITE_INDEX } = {}) {
   const { rel, line } = splitCoord(coord);
-  if (line == null) return { kind: null, via: 'none', why: '坐标没有行号 ⇒ 没有语法位置可查' };
   const f = srcFacts(root, rel);
   if (!f) return { kind: null, via: 'none', why: `${rel} 读不到 ⇒ 没有源码事实可查` };
-  const span = lineRange(f.code, line);
-  if (!span) return { kind: null, via: 'none', why: `${rel} 没有第 ${line} 行` };
-  const offs = keyOffsetsIn(f.code, span[0], span[1], key);
-  if (offs.length === 0) {
-    return { kind: null, via: 'none', why: `第 ${line} 行**没有** ${key} 这个字面量（注释已抹平）` };
-  }
-  const misses = [];
-  // ① injection：该 key 的字面出现**落在容器 env 组装位里**（语法位置，与文件名无关）
-  const spans = envAssemblySpans(root, rel);
-  for (const off of offs) {
-    for (const s of spans) {
-      if (off < s.from || off >= s.to) continue;
-      return { kind: 'injection', via: 'semantic',
-        why: `第 ${line} 行的 ${key} 处在 ${rel} 的**${s.kind}**语法位置里（${s.at}，`
-          + `区间第 ${s.fromLine}-${s.toLine} 行）⇒ 它是「组装进容器 env」的位置，不是 env 读站点` };
+  /** 对**一行**跑三条语义判据（①②③）：命中返回 `{kind,why,via:'semantic'}`；这行没该 key
+   *  字面量返回 `null`（不是候选行）；含 key 但三条都不认则回传 `{misses}` 供调用方拼逐条病因。 */
+  const judgeLine = (ln) => {
+    const span = lineRange(f.code, ln);
+    if (!span) return null;
+    const offs = keyOffsetsIn(f.code, span[0], span[1], key);
+    if (offs.length === 0) return null;       // 这一行根本没有该 key 的字面量（注释已抹平）
+    const misses = [];
+    // ① injection：该 key 的字面出现**落在容器 env 组装位里**（语法位置，与文件名无关）
+    const spans = envAssemblySpans(root, rel);
+    for (const off of offs) {
+      for (const s of spans) {
+        if (off < s.from || off >= s.to) continue;
+        return { kind: 'injection', via: 'semantic',
+          why: `第 ${ln} 行的 ${key} 处在 ${rel} 的**${s.kind}**语法位置里（${s.at}，`
+            + `区间第 ${s.fromLine}-${s.toLine} 行）⇒ 它是「组装进容器 env」的位置，不是 env 读站点` };
+      }
     }
+    misses.push(`injection：那一行不在任何 Env 组装位（该文件里那些位是 ${
+      spans.map((s) => `${s.kind}@${s.fromLine}-${s.toLine}`).join('、') || '空'}）`);
+    // ② host-source：坐标是**由代码推出**的 helper 间接读站点
+    const atCoord = (s) => s.rel === rel && s.line === ln;
+    const hs = hostSourceSitesOf(index, key).find((s) => atCoord(s) && s.hostSide);
+    if (hs) {
+      const at = `${hs.helperRel}:${hs.helperDeclLine}`;
+      const readAt = `${hs.helperRel}:${hs.helperReadLine}`;
+      return { kind: 'host-source', via: 'semantic',
+        why: `调用点 ${rel}:${ln} 把 ${hs.keyArg} 当**字符串实参**传给 helper ${at}`
+          + `（第 ${hs.keyParam} 个参数位），helper 在 ${readAt} 用 ${hs.helperShape}`
+          + ` 动态下标取值 ⇒ 这条读站点扫描器看不见（它就在 unsupported 清单里）；`
+          + `env 实参是 ${hs.envArg}（扫描器认得的 env 对象），而调用点在 **runner 包外**`
+          + ' ⇒ 这是 portal/宿主侧的**间接读**，与 runner 的直接读站点是两个来源'
+          + '（不是「仅仅提到 key」，也不是注入位）' };
+    }
+    misses.push('host-source：推导出的 helper 间接读站点里没有这个坐标');
+    // ③ mention-only：本行是**被声明的字符串值** + 该 key 在索引里**另有真读站点**（两个事实都要）
+    const decls = exactStringLiterals(f.code, f.masked, span[0], span[1], key)
+      .map((lit) => ({ lit, form: keyDeclFormAt(f, lit) })).filter((x) => x.form !== null);
+    const elsewhere = index.sitesOf(key).filter((s) => !(s.rel === rel && s.line === ln));
+    if (decls.length > 0 && elsewhere.length > 0) {
+      return { kind: 'mention-only', via: 'semantic',
+        why: `第 ${ln} 行的 ${key} 是**${decls[0].form}**（整串正文就是这个 key 的字符串字面量被绑成数据/`
+          + `默认值 ⇒ 本行不对 env 取值），且该 key 的真读站点在别处：${describeSites(index, key, 4)}` };
+    }
+    misses.push(decls.length === 0
+      ? `mention-only：第 ${ln} 行那个 ${key} 不是「被声明的字符串值」（const-init / table-member / `
+        + 'default-param 三形都不像）'
+      : 'mention-only：索引里这个 key 在别处**没有**真读站点 ⇒ 「只有声明、没人读」不许算文案');
+    return { misses };
+  };
+  if (line != null) {
+    const span = lineRange(f.code, line);
+    if (!span) return { kind: null, via: 'none', why: `${rel} 没有第 ${line} 行` };
+    if (keyOffsetsIn(f.code, span[0], span[1], key).length === 0) {
+      return { kind: null, via: 'none', why: `第 ${line} 行**没有** ${key} 这个字面量（注释已抹平）` };
+    }
+    const hit = judgeLine(line);
+    if (hit && hit.kind) return hit;
+    return { kind: null, via: 'none',
+      why: (hit && hit.misses ? hit.misses.join('；')
+        : `第 ${line} 行含 ${key}，但三条语义判据都不认`) };
   }
-  misses.push(`injection：那一行不在任何 Env 组装位（该文件里那些位是 ${
-    spans.map((s) => `${s.kind}@${s.fromLine}-${s.toLine}`).join('、') || '空'}）`);
-  // ② host-source：坐标是**由代码推出**的 helper 间接读站点
-  const atCoord = (s) => s.rel === rel && s.line === line;
-  const hs = hostSourceSitesOf(index, key).find((s) => atCoord(s) && s.hostSide);
-  if (hs) {
-    const at = `${hs.helperRel}:${hs.helperDeclLine}`;
-    const readAt = `${hs.helperRel}:${hs.helperReadLine}`;
-    return { kind: 'host-source', via: 'semantic',
-      why: `调用点 ${rel}:${line} 把 ${hs.keyArg} 当**字符串实参**传给 helper ${at}`
-        + `（第 ${hs.keyParam} 个参数位），helper 在 ${readAt} 用 ${hs.helperShape}`
-        + ` 动态下标取值 ⇒ 这条读站点扫描器看不见（它就在 unsupported 清单里）；`
-        + `env 实参是 ${hs.envArg}（扫描器认得的 env 对象），而调用点在 **runner 包外**`
-        + ' ⇒ 这是 portal/宿主侧的**间接读**，与 runner 的直接读站点是两个来源'
-        + '（不是「仅仅提到 key」，也不是注入位）' };
+  // #967 键驱动：坐标**没有行号** ⇒ 由本函数**现算**候选行（含该 key 的代码行），按
+  // **注入 > host-source > mention-only** 的具体度取第一个命中的类别；注入位最具体先返回，
+  // 其余两类记下、扫完再按优先级取。命中即带**现算行号**（要求：行号能打印、但不作为输入）。
+  const totalLines = f.code.split('\n').length;
+  let hostHit = null;
+  let mentionHit = null;
+  for (let ln = 1; ln <= totalLines; ln += 1) {
+    const span = lineRange(f.code, ln);
+    if (!span || keyOffsetsIn(f.code, span[0], span[1], key).length === 0) continue;
+    const hit = judgeLine(ln);
+    if (!hit || !hit.kind) continue;
+    if (hit.kind === 'injection') return hit;
+    if (hit.kind === 'host-source' && !hostHit) hostHit = hit;
+    if (hit.kind === 'mention-only' && !mentionHit) mentionHit = hit;
   }
-  misses.push('host-source：推导出的 helper 间接读站点里没有这个坐标');
-  // ③ mention-only：本行是**被声明的字符串值** + 该 key 在索引里**另有真读站点**（两个事实都要）
-  const decls = exactStringLiterals(f.code, f.masked, span[0], span[1], key)
-    .map((lit) => ({ lit, form: keyDeclFormAt(f, lit) })).filter((x) => x.form !== null);
-  const elsewhere = index.sitesOf(key).filter((s) => !(s.rel === rel && s.line === line));
-  if (decls.length > 0 && elsewhere.length > 0) {
-    return { kind: 'mention-only', via: 'semantic',
-      why: `第 ${line} 行的 ${key} 是**${decls[0].form}**（整串正文就是这个 key 的字符串字面量被绑成数据/`
-        + `默认值 ⇒ 本行不对 env 取值），且该 key 的真读站点在别处：${describeSites(index, key, 4)}` };
-  }
-  misses.push(decls.length === 0
-    ? `mention-only：第 ${line} 行那个 ${key} 不是「被声明的字符串值」（const-init / table-member / `
-      + 'default-param 三形都不像）'
-    : 'mention-only：索引里这个 key 在别处**没有**真读站点 ⇒ 「只有声明、没人读」不许算文案');
-  return { kind: null, via: 'none', why: misses.join('；') };
+  if (hostHit || mentionHit) return hostHit ?? mentionHit;
+  return { kind: null, via: 'none',
+    why: `坐标没有行号，且 ${rel} 里没有任何一行让三条语义判据认账（现算候选行都不像注入 / helper 间接读 / 声明值）` };
 }
 
 /**
@@ -3810,18 +3861,21 @@ test('#587-S1-⑧ 影子对照真树：影子尺只会更严，多杀的必须�
   assert.deepEqual(unexplained, [],
     '影子多杀的坐标归不进已知三类 ⇒ 要么是新造的假坐标（好事，登记该改），要么索引漏了真读形（坏事）：'
     + '逐条看上面的 SHADOW-CLASS / SHADOW-DIFF 定性后再动，不许为了让这格变绿去改登记');
-  // 兜底必须是 **0**（MED①）：真树这 14 条全部由语义判据决定 ⇒ 「靠路径/文本形状猜」不许发生。
+  // 兜底必须是 **0**（MED①）：真树这 6 条全部由语义判据决定 ⇒ 「靠路径/文本形状猜」不许发生。
   // 非 0 的含义：出现了新形状（语义判据认不出）⇒ 要么补判据（带夹具），要么登记该改；
   // **不许**放着兜底当答案（那正好把 MED① 的病重新养回来）。
   assert.equal(stats.fallbackCount, 0,
     `差异分类里有 ${stats.fallbackCount} 条走了**形状兜底**（语义判据决定不了）⇒ 必须显式处理：`
     + `\n${stats.fallbackHits.join('\n')}`);
   // 三类的**现值**（第 2/3 步落地后这里必须跟着变，变的时候就是「可以切了」的信号）
-  // ⚙ 语义判据落地后从 `{1,5,8}` 改成 `{1,4,9}`：`portal/src/provisioner.js:362` 的
-  //   `readContainerEnv(inspectData, key = 'ERIX_STATION_TOKEN')` 按**语法位置**不在任何 Env 组装位里
-  //   —— 它是「把 env 名声明成默认参数」的读侧 helper（审计 §3 自己写了「不是注入也不是 process.env 读」，
-  //   例外清单那条 reason 也写了「不是注入点」）。旧形状闸把它算成 injection ⇒ 第 3 步会去补错方向。
-  const want = { 'host-source': 1, injection: 4, 'mention-only': TIMEOUT_KEYS.length * 2 + 1 };
+  // ⚙ #967（键驱动返工）：例外清单的 `where` 不再写死行号后，影子尺对「同一文件既是注入点、
+  //   又是读侧 helper（readContainerEnv 默认参数声明位）」的 ERIX_STATION_TOKEN 无法再靠行区分两个
+  //   引用——无行号时 `shadowGapSemantic` 按 **注入 > host > 声明** 的具体度取第一个命中 ⇒ 那条原本
+  //   归 mention-only 的读 helper 引用现在并归 injection。故分布从 `{1,4,9}` 变成 `{1,5,0}`：
+  //   mention-only 清零（读 helper 那几条靠行号才能单独认出的声明位现并入注入/绿）。
+  //   ⚠ 这不是闸变松：闸（旧尺 whereProblems）仍要求 key 能在被引用文件里现算定位；变的只是这条
+  //   **元判据**的分类粒度（输入 `where` 变粗），真读/注入/宿主三类事实仍逐条语义可查（fallback=0）。
+  const want = { 'host-source': 1, injection: 5 };
   assert.deepEqual(counts, want,
     `影子差异的分布变了（现在 ${JSON.stringify(counts)}）⇒ 有人动了例外清单/产品代码，或索引判定漂了`
     + '：按 SHADOW-DIFF 逐条定性，然后把这里的期望值改成新现实（并更新工单报告），不许反着改登记');
