@@ -53,8 +53,15 @@ function makePool() {
       created_at: new Date(), expires_at: new Date(Date.now() + 86_400_000), last_seen_at: new Date(), revoked_at: null,
     });
   }
+  // #946：`setSlotValues` 把声明读取搬进了事务内（`FOR UPDATE` 之后经 `client.query` 读），
+  // 所以「已声明槽」桩必须在**事务客户端**上也应答（旧写法只在 `pool.query` 应答，那时
+  // 声明读在事务外）。抽成共享函数，两条路径都接；否则声明读会拿到空 ⇒ 先撞 undeclared。
+  const declRows = (sql) => (typeof sql === 'string' && /FROM\s+capability_params\b/.test(sql)
+    ? { rows: [{ name: 'API_TOKEN', kind: 'secret' }], rowCount: 1 } : null);
   const wrapClient = (c) => ({
     query: (sql, params) => {
+      const d = declRows(sql);
+      if (d) return Promise.resolve(d);
       if (typeof sql === 'string' && sql.includes('INSERT INTO upload_settings')) {
         return Promise.resolve({ rows: [{ max_file_bytes: null, updated_at: null, updated_by: null }], rowCount: 1 });
       }
@@ -64,9 +71,8 @@ function makePool() {
   });
   return {
     query: (sql, params) => {
-      if (typeof sql === 'string' && /FROM\s+capability_params\b/.test(sql)) {
-        return Promise.resolve({ rows: [{ name: 'API_TOKEN', kind: 'secret' }], rowCount: 1 });
-      }
+      const d = declRows(sql);
+      if (d) return Promise.resolve(d);
       return base.query(sql, params);
     },
     connect: async () => wrapClient(await base.connect()),

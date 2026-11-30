@@ -1791,31 +1791,44 @@ export async function setSlotValues({ pool, itemId, actorId = null, scope = 'glo
   // 能绕过它（管理员给 platform 条目 PUT 值 ⇒ 值进 `capability_param_values` ⇒ 与平台
   // 凭据文件形成两份真相，且 `resolveSlots` 有再次下发的风险）。所以在写入口也拦一次：
   // 平台常驻的**值**只走凭据管理面（`mcp-credentials.js`），不进库。
-  const declared = new Map((await pool.query(
-    'SELECT name, kind FROM capability_params WHERE item_id = $1', [itemId])).rows.map((r) => [r.name, r.kind]));
+  // #946 剩余缺口：槽位**声明读取必须在事务内、且在 FOR UPDATE 之后**（评审本单）。
+  // 原先 `declared` 在事务**外**读 ⇒ 「读完声明 → 别的请求 updateItem/删声明把某槽位删掉 →
+  // 这里按过期声明写值」这个竞态窗口里，写值会撞 `capability_param_values` 的复合外键
+  // (item_id, name) → capability_params(item_id, name) ON DELETE CASCADE ⇒ Postgres 抛 23503
+  // （HTTP 500，且错误里带 SQL 细节），而不是干净的 `capability_slot_invalid`（400）。
+  // 所以声明改到锁内读（见下方 `declared`）。
   const writes = [];
-  for (const [name, raw] of Object.entries(values)) {
-    if (!declared.has(name)) {
-      throw new MarketError(`条目没有声明槽位 "${name}"`, {
-        code: 'capability_slot_invalid', httpStatus: 400, details: { field: 'values', name, reason: 'undeclared' },
-        en: `the entry does not declare a slot named "${name}"`,
-      });
-    }
-    if (raw === null) { writes.push({ name, del: true }); continue; }
-    if (typeof raw !== 'string') {
-      throw new MarketError(`槽位 ${name} 的值必须是字符串或 null（null = 删除）`, {
-        code: 'capability_slot_invalid', httpStatus: 400, details: { field: 'values', name },
-        en: `the value of slot ${name} must be a string or null (null = delete)`,
-      });
-    }
-    writes.push({ name, value: normalizeValue({ name, value: raw }) });
-  }
   await withTransaction(pool, async (client) => {
     // 评审 `cp-2611300231-awcx3v` 必修：检查与写入必须在**同一事务**里，并且先锁条目行——
     // 否则「读 resident → 别的请求切 platform → 这里写入」这个交错仍能造出
-    // 「platform 条目带值」。锁的行与 `updateItem` 里那处 `FOR UPDATE` 是同一条。
+    // 「platform 条目带值」。锁的行与 `updateItem` 里那处 `FOR UPDATE` 是同一条
+    // （`capability_items.id`），于是「删声明」的写者与「写值」的写者互斥。
     const residentRow = await client.query(
       `SELECT manifest->>'resident' AS resident FROM capability_items WHERE id = $1 FOR UPDATE`, [itemId]);
+    // 锁内读声明（#946 剩余缺口）：必须排在上面那条 `FOR UPDATE` **之后**——见函数头注释。
+    const declared = new Map((await client.query(
+      'SELECT name, kind FROM capability_params WHERE item_id = $1', [itemId])).rows.map((r) => [r.name, r.kind]));
+    // 校验（#946：语义一字不变，只是从锁外搬进锁内）。⚠ **顺序必须是「先校验、后 resident 判定」**——
+    //   原先校验在事务外、resident 判定在事务内，所以「platform 条目 + 未声明槽/非字符串值」报的是
+    //   `capability_slot_invalid`（字段错）。搬家时若把 resident 判定提到前面，这类请求会变成
+    //   `capability_resident_conflict`（评审 `cp-2611301545-gquge9` 必修）⇒ 对外错误码语义被改。
+    for (const [name, raw] of Object.entries(values)) {
+      if (!declared.has(name)) {
+        throw new MarketError(`条目没有声明槽位 "${name}"`, {
+          code: 'capability_slot_invalid', httpStatus: 400, details: { field: 'values', name, reason: 'undeclared' },
+          en: `the entry does not declare a slot named "${name}"`,
+        });
+      }
+      if (raw === null) { writes.push({ name, del: true }); continue; }
+      if (typeof raw !== 'string') {
+        throw new MarketError(`槽位 ${name} 的值必须是字符串或 null（null = 删除）`, {
+          code: 'capability_slot_invalid', httpStatus: 400, details: { field: 'values', name },
+          en: `the value of slot ${name} must be a string or null (null = delete)`,
+        });
+      }
+      writes.push({ name, value: normalizeValue({ name, value: raw }) });
+    }
+
     if (residentRow.rows?.[0]?.resident === 'platform') {
       throw new MarketError(
         '平台常驻条目的值只放平台凭据文件，不进库（用 /api/admin/mcp/credentials 设置）',
