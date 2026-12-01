@@ -327,6 +327,7 @@ test('LLM binding 失败只标记独立步骤，不阻断开户；可单独重�
 
   const retry = await retryOnboarding(pool, FDE_ID);
   assert.equal(retry.state, 'pending');
+  assert.equal(retry.retried, true, 'done+llm-binding 失败：真执行了 UPDATE ⇒ retried:true');
   assert.equal(retry.step, 'llm-binding');
   assert.deepEqual(pool.onboarding.steps['llm-binding'], {
     state: 'pending',
@@ -367,7 +368,8 @@ test('retryOnboarding 只把 failed 任务重新排队并跳过已完成步骤',
   pool.onboarding.last_error = 'write failed';
   const result = await retryOnboarding(pool, FDE_ID);
 
-  assert.deepEqual(result, { state: 'pending', step: 'materialize', error: null });
+  // 必修1（四轮）：响应 DTO 新增 additive 字段 `retried`；真重排路径为 true。
+  assert.deepEqual(result, { state: 'pending', step: 'materialize', error: null, retried: true });
   assert.equal(pool.onboarding.steps.provision.state, 'done');
   assert.equal(pool.onboarding.steps.materialize.state, 'pending');
   assert.equal(pool.onboarding.last_error, null);

@@ -424,6 +424,34 @@ describe('⑨ 动作列：registry label + 次要原动作名 + 无映射回落�
     expect(rows[1].get('[data-test="audit-action-label"]').text()).toBe('internal.mcp_hub_call');
     expect(rows[1].find('[data-test="audit-action-raw"]').exists()).toBe(false);
   });
+
+  it('回填后有 labelKey 但**无对应 i18n 文案**：主显示回落原动作名（不显成键名）、无控制台告警、下拉也回落', async () => {
+    // 片 C 回填 registry 后大量动作有 labelKey（`audit.action.*`）但 i18n 尚无文案。
+    // 旧写法 `t(labelKey)` 会把键名当值显示并刷告警；新写法先 `te()` 判存在性。
+    // `admin.mail_test_sent` 的 labelKey 在 locales 里**不存在**（只登记了旧 17 条）。
+    const fixture = [{
+      action: 'admin.mail_test_sent', labelKey: 'audit.action.admin.mail_test_sent', severity: 'normal', fields: ['to', 'at'],
+    }];
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const page = {
+      items: [{ id: '7', at: '2026-01-02T03:04:05.000Z', actor: 'admin', action: 'admin.mail_test_sent', target: 'mail_settings', details: {} }],
+      next_before: null,
+    };
+    const { wrapper } = await mountAndOpenAudit((url) => {
+      if (url.startsWith(AUDIT_ACTIONS_PATH)) return jsonResponse(200, fixture);
+      if (url.startsWith(AUDIT_PATH)) return jsonResponse(200, page);
+      return undefined;
+    });
+    const row = wrapper.get('[data-test="audit-row"]');
+    // 主显示：回落成原动作名，而不是键名 `audit.action.admin.mail_test_sent`
+    expect(row.get('[data-test="audit-action-label"]').text()).toBe('admin.mail_test_sent');
+    // 下拉选项同样回落原动作名（而不是键名）
+    const opt = wrapper.findAll('[data-test="audit-filter-action"] option').find((o) => o.text().includes('mail_test_sent'));
+    expect(opt?.text()).toBe('admin.mail_test_sent');
+    // 无「缺键」告警（te 判存在性后不调 t ⇒ 不触发 vue-i18n missing 告警）
+    expect(warn.mock.calls.some((args) => args.some((a) => String(a).includes('admin.mail_test_sent')))).toBe(false);
+    warn.mockRestore();
+  });
 });
 
 describe('⑩ details 按 fields 顺序渲染、fields 外的键列末尾（不丢信息）', () => {

@@ -419,6 +419,8 @@ export async function runOffboardingOnce(pool, config, {
   }
 }
 
+// 返回值带显式 `retried` 布尔（必修1 四轮）：`true` 仅当真的执行了 `UPDATE … SET state='pending'`；
+// 早退 no-op（原状态非 failed，含原状态就是 pending）为 `false`。调用方不许用 `state` 猜是否发生过 UPDATE。
 export async function retryOffboarding(pool, fdeId) {
   return withTransaction(pool, async (client) => {
     const result = await client.query(
@@ -428,7 +430,7 @@ export async function retryOffboarding(pool, fdeId) {
     );
     const row = result.rows[0];
     if (!row) return null;
-    if (row.state !== 'failed') return offboardingStatus(row);
+    if (row.state !== 'failed') return { ...offboardingStatus(row), retried: false };
     const steps = parseSteps(row.steps);
     const failedStep = STEPS.find((step) => steps[step]?.state === 'failed');
     if (failedStep) {
@@ -442,7 +444,7 @@ export async function retryOffboarding(pool, fdeId) {
         RETURNING state, steps, last_error, workspace_purge_after`,
       [fdeId, JSON.stringify(steps)],
     );
-    return offboardingStatus(updated.rows[0] ?? { state: 'pending', steps });
+    return { ...offboardingStatus(updated.rows[0] ?? { state: 'pending', steps }), retried: true };
   });
 }
 

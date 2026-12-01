@@ -1307,3 +1307,16 @@ test('MK-22b 落盘子进程失败：错误体 details 只剩机器可读字段�
     fs.rmSync(userSpaceRoot, { recursive: true, force: true });
   }
 });
+
+// 防漂移：market 的状态动词集（stateForVerb / STATE_VERBS）必须与 http.js 里的审计动作映射
+//   ADMIN_CAPABILITY_STATE_ACTION_BY_VERB 的键集完全一致——否则新加一个动词会路由能进但漏记账。
+test('键集一致性：STATE_VERBS 的动词 === ADMIN_CAPABILITY_STATE_ACTION_BY_VERB 的键（防漏审计）', () => {
+  const httpSrc = fs.readFileSync(
+    path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'src', 'http.js'), 'utf8');
+  const m = httpSrc.match(/ADMIN_CAPABILITY_STATE_ACTION_BY_VERB\s*=\s*Object\.freeze\(\{([\s\S]*?)\n\}\)/);
+  assert.ok(m, '找不到 ADMIN_CAPABILITY_STATE_ACTION_BY_VERB 定义（改名/改形请同步此断言）');
+  const httpVerbs = [...m[1].matchAll(/^\s*([A-Za-z_]\w*)\s*:/gm)].map((x) => x[1]);
+  const marketVerbs = Object.keys(STATE_VERBS);
+  assert.deepEqual([...httpVerbs].sort(), [...marketVerbs].sort(),
+    `market 状态动词(${marketVerbs.join(',')}) 与 http 审计映射(${httpVerbs.join(',')}) 键集必须一致`);
+});
