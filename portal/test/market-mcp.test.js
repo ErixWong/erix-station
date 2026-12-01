@@ -648,6 +648,21 @@ test('#946 3a 判据② DB 有值行 ⇒ 400 capability_resident_conflict（值�
   assert.notEqual(pool.items.find((x) => x.id === it.id).manifest.resident, 'platform', '被拒 ⇒ 不该写库');
 });
 
+// ---------------------------------------------------------------------------
+// #981①（评审必修）：**发布状态闸门**是第三条路——存量/直接改库造成的 platform+http 条目，
+// 可以靠 publish 动词绕过 `validateMcpFields` 与 `updateItem` 两处校验，必须在 state 闸门再判一次。
+// ---------------------------------------------------------------------------
+test('#981① 存量 platform+http 条目不能靠「发布」绕过校验', async () => {
+  const pool = new McpFake();
+  const it = await publishItem({ pool, fields: MCP_FIELDS('h3', { slots: [] }) });
+  // 模拟「校验层拒之前就写进库的存量行」：直接改 fake 里的 manifest，绕过全部校验路径。
+  pool.items.find((x) => x.id === it.id).manifest = { resident: 'platform', transport: 'http', url: 'https://x.test/mcp' };
+  const err = await expectErr(setItemState({ pool, itemId: it.id, state: 'published' }));
+  assert.equal(err.code, 'capability_kind_unsupported', `应报 capability_kind_unsupported，实际 ${err.code}`);
+  assert.equal(err.httpStatus, 409);
+  assert.notEqual(pool.items.find((x) => x.id === it.id).state, 'published', '被拒 ⇒ 不得落 published');
+});
+
 test('#946③ 格b DB 无槽位 ⇒ 允许切 platform，且 manifest.resident=platform', async () => {
   const pool = new McpFake();
   const it = await publishItem({ pool, fields: MCP_FIELDS('gb', { slots: [] }) });   // 无槽位
@@ -661,7 +676,7 @@ test('#946③ 格b DB 无槽位 ⇒ 允许切 platform，且 manifest.resident=p
 // #981①（评审补盲区）：**部分更新**只改一侧也必须拒——判据落在 `updateItem` 合并后的 manifest 上。
 // 只测 `validateMcpFields` 会漏掉这条：请求里两个字段根本不同时出现（一个来自请求、一个来自库里）。
 // ---------------------------------------------------------------------------
-test('#981① 已发布的 http 条目，PUT 只把 resident 改成 platform ⇒ 409（合并后 platform+http）', async () => {
+test('#981① 已存在的 http 条目，PUT 只把 resident 改成 platform ⇒ 409（合并后 platform+http）', async () => {
   const pool = new McpFake();
   const it = await publishItem({ pool, fields: MCP_FIELDS('h1', {
     // http 传输只允许 inject ∈ header（stdio 的 env 槽位在这里不合法）⇒ 这一格用空槽位
@@ -674,7 +689,7 @@ test('#981① 已发布的 http 条目，PUT 只把 resident 改成 platform ⇒
   assert.notEqual(pool.items.find((x) => x.id === it.id).manifest.resident, 'platform', '被拒 ⇒ 不该写库');
 });
 
-test('#981① 已发布的 platform 条目，PUT 只把 transport 改成 http ⇒ 409（合并后 platform+http）', async () => {
+test('#981① 已存在的 platform 条目，PUT 只把 transport 改成 http ⇒ 409（合并后 platform+http）', async () => {
   const pool = new McpFake();
   const it = await publishItem({ pool, fields: MCP_FIELDS('h2', { slots: [] }) });
   await updateItem({ pool, itemId: it.id, fields: { resident: 'platform' } });

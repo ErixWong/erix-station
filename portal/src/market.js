@@ -1136,6 +1136,10 @@ export async function setItemState({ pool, itemId, state }) {
       // §4 MCP 的发布闸门不是「有包」而是「配置完整」：transport 必须有 command 或 url，
       // 否则 runner 拿到一条什么都起不来的配置（症状是「装了但 list 里什么都没有」）。
       const m = asJson(cur.manifest, {});
+      // issue #981 ①（评审必修）：**存量**条目可能是在校验层拒之前就写进去的 `platform+http`
+      // （或先 draft 后被直接改库）。发布是最后一道闸门，必须在这里再判一次，否则
+      // 「改状态」这条动词能绕过 `validateMcpFields` 与 `updateItem` 两处新校验。
+      assertPlatformResidentTransport(m);
       const ok = (m.transport === 'stdio' && typeof m.command === 'string' && m.command !== '')
         || (m.transport === 'http' && typeof m.url === 'string' && m.url !== '');
       if (!ok) {
