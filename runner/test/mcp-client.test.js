@@ -17,6 +17,7 @@ import {
   RESULT_INLINE_BYTES,
   STDIO_ENV_ALLOWLIST,
   STDERR_KEEP_BYTES,
+  MCP_MAX_FRAME_BYTES,
   appendStderrTail,
   buildStdioEnv,
   buildHttpHeaders,
@@ -97,7 +98,13 @@ function fakeStdioSpawn(behaviour = {}) {
           // 账上记的是**收到的帧**（请求与通知）：重试次数、握手顺序、取消通知全靠它数。
           frames.push(msg);
           const handled = behaviour.onRequest ? behaviour.onRequest(msg, send) : false;
-          if (!handled) defaultReply(msg, send);
+          // issue #981 ⑥：`behaviour.floodNoNewline` 非空时，收到 `tools/call` 后往 stdout 灌
+          // <bytes> 个 'x'、**不写换行也不回包**（直写 `stdout.write`，绕开会补换行的 `send`）。
+          if (!handled && msg.method === 'tools/call' && behaviour.floodNoNewline != null) {
+            stdout.write('x'.repeat(behaviour.floodNoNewline));
+          } else if (!handled) {
+            defaultReply(msg, send);
+          }
         }
         i = buf.indexOf('\n');
       }
@@ -441,8 +448,10 @@ function redirectResponse(location) {
   };
 }
 
-/** SSE 响应：逐帧喂（`for await` 可迭代），命中请求 id 的那帧在中间。 */
-function sseResponse(frames, { headers = {} } = {}) {
+/** SSE 响应：逐帧喂（`for await` 可迭代），命中请求 id 的那帧在中间。
+ * `spy`（评审 B5）：选填 `{cancelled:number}`——真 Response 的 body 被提前 break/抛出时，`for await`
+ * 会调迭代器的 `return()` 取消剩余流（= 释放连接）；假 body 必须也有这个方法，否则「取消」无从断言。 */
+function sseResponse(frames, { headers = {}, spy = null } = {}) {
   const map = new Map(Object.entries({ 'content-type': 'text/event-stream', ...headers }));
   return {
     ok: true,
@@ -455,6 +464,38 @@ function sseResponse(frames, { headers = {} } = {}) {
           next: async () => (i < frames.length
             ? { value: frames[i++], done: false }
             : { value: undefined, done: true }),
+          return: async () => {
+            if (spy) spy.cancelled += 1;
+            return { value: undefined, done: true };
+          },
+        };
+      },
+    },
+  };
+}
+
+/**
+ * 非流式 JSON 响应，但 body 是**异步迭代器**（评审必修③）：有界读必须逐 chunk 累加判长，
+ * 不许走 `res.text()`（那会把整个 body 先缓存进内存，限长等于没防）。
+ * `__spy` 供断言：`textCalled` 必须为 false，超限时 `cancelled` 必须 ≥ 1。
+ */
+function jsonResponseChunks(chunks, { headers = {} } = {}) {
+  const map = new Map(Object.entries({ 'content-type': 'application/json', ...headers }));
+  const spy = { textCalled: false, cancelled: 0 };
+  return {
+    ok: true,
+    status: 200,
+    __spy: spy,
+    headers: { get: (k) => map.get(String(k).toLowerCase()) ?? null },
+    text: async () => { spy.textCalled = true; return chunks.join(''); },
+    body: {
+      [Symbol.asyncIterator]: () => {
+        let i = 0;
+        return {
+          next: async () => (i < chunks.length
+            ? { value: chunks[i++], done: false }
+            : { value: undefined, done: true }),
+          return: async () => { spy.cancelled += 1; return { value: undefined, done: true }; },
         };
       },
     },
@@ -750,4 +791,164 @@ test('#946 2b② hub 回包丢失 ⇒ 本地按 timeout_ms+5s 兜底报超时，
   assert.equal(n, 1, '只允许一次 hubCall（不重试）');
   assert.ok(dt >= 4_000, `本地兜底应是 timeout_ms+5s（≥ 4s），实为 ${String(dt)}ms`);
   await pool.closeAll();
+});
+
+// ---------------------------------------------------------------------------
+// #981⑥ 单帧字节上限（runner 侧 stdio 与 SSE 拼帧缓冲）
+// ---------------------------------------------------------------------------
+test('#981⑥ 常量钉死：MCP_MAX_FRAME_BYTES 恰为 32 MiB（与 portal 同名同值；评审必修④：8 MiB 会截断合法的大工具结果）', () => {
+  assert.equal(MCP_MAX_FRAME_BYTES, 32 * 1024 * 1024);
+});
+
+test('#981⑥ stdio：无换行的巨帧 ⇒ mcp_frame_too_large + 整组回收(SIGTERM) + 下次调用重起新 child', async () => {
+  const behaviour = { floodNoNewline: 131072 };   // 128 KiB 个 'x'，无换行、不回包
+  const srv = fakeStdioSpawn(behaviour);
+  const kills = [];
+  const client = createMcpClient({
+    server: stdioServer,
+    resolved: { values: { ECHO_PREFIX: 'P' } },
+    spawnImpl: srv.spawnImpl,
+    killImpl: (pid, sig) => { kills.push([pid, sig]); },
+    delay: () => Promise.resolve(),
+    maxFrameBytes: 64 * 1024,
+  });
+
+  // ① 第一次调用：拼帧缓冲超上限 ⇒ 以 mcp_frame_too_large 失败
+  const err = await client.callTool('echo', {}).then(() => null, (e) => e);
+  assert.ok(err, '洪水帧必须让调用失败，不得静默成功');
+  assert.equal(err.code, MCP_ERRORS.FRAME_TOO_LARGE,
+    `期望 mcp_frame_too_large，实得 ${String(err?.code)}：${String(err?.message ?? err)}`);
+
+  // ② 整组回收：假 child 收到过打向进程组的 SIGTERM（-pgid）
+  const pid1 = srv.children[0].pid;
+  assert.ok(kills.some(([p, s]) => s === 'SIGTERM' && p === -pid1),
+    `必须对进程组打 SIGTERM（-${String(pid1)}），实得 ${JSON.stringify(kills)}`);
+
+  // ③ 关掉洪水 ⇒ 下一次调用起**新 child** 并成功（证明回收后能重起，而不是把 client 毒死）
+  behaviour.floodNoNewline = null;
+  const second = await client.callTool('echo', { text: 'hi' });
+  assert.match(second.text, /echo:hi/, '重起的新 child 应正常回包');
+  assert.ok(srv.children.length >= 2, `重起必须 spawn 新 child，children=${String(srv.children.length)}`);
+  assert.equal(srv.children[1].pid, srv.children[0].pid + 1, '新 child 是新 pid');
+});
+
+test('#981⑥ SSE：body 只吐一大段不含 \\n\\n 的字节 ⇒ mcp_frame_too_large（HTTP 无子进程，直接抛）', async () => {
+  const big = 'x'.repeat(131072);   // 128 KiB，无帧分隔符
+  const { impl } = fakeFetch([okInit(), okNotify(), () => sseResponse([big])]);
+  const client = createMcpClient({
+    server: httpServer,
+    resolved: { values: { AUTHORIZATION: 'Bearer t' } },
+    fetchImpl: impl,
+    maxFrameBytes: 64 * 1024,
+  });
+  const err = await client.callTool('search', {}).then(() => null, (e) => e);
+  assert.ok(err, '超限 SSE 帧必须让调用失败');
+  assert.equal(err.code, MCP_ERRORS.FRAME_TOO_LARGE,
+    `期望 mcp_frame_too_large，实得 ${String(err?.code)}：${String(err?.message ?? err)}`);
+});
+
+test('#981⑥（评审 B3）stdio 超限 ⇒ 回收走完整条链：SIGTERM → killGraceMs → SIGKILL（各恰好一次、顺序正确）', async () => {
+  const srv = fakeStdioSpawn({ floodNoNewline: 131072 });
+  const kills = [];
+  const client = createMcpClient({
+    server: stdioServer,
+    resolved: { values: { ECHO_PREFIX: 'P' } },
+    spawnImpl: srv.spawnImpl,
+    killImpl: (pid, sig) => { kills.push([pid, sig]); },
+    killGraceMs: 5,          // 评审 B3：把宽限注成 5 ms，否则这条链要么真烧 200 ms 要么测不到 SIGKILL
+    maxFrameBytes: 64 * 1024,
+  });
+  const err = await client.callTool('echo', {}).then(() => null, (e) => e);
+  assert.equal(err?.code, MCP_ERRORS.FRAME_TOO_LARGE,
+    `期望 mcp_frame_too_large，实得 ${String(err?.code)}：${String(err?.message ?? err)}`);
+
+  const pid1 = srv.children[0].pid;
+  const seq = kills.filter(([p]) => p === -pid1).map(([, s]) => s);
+  assert.ok(seq.includes('SIGTERM'), `必须先对进程组打 SIGTERM：${JSON.stringify(kills)}`);
+  await tick(40);           // 跨过 5 ms 宽限（真 setTimeout），SIGKILL 才能发出来
+  assert.deepEqual(kills.filter(([p]) => p === -pid1).map(([, s]) => s), ['SIGTERM', 'SIGKILL'],
+    `SIGTERM 与 SIGKILL 必须**各恰好一次**且顺序正确，实得 ${JSON.stringify(kills)}`);
+});
+
+test('#981⑥（评审必修②/B4）超限后 status().error 是「单帧超限」，真实退出事件不得把它改写成「进程退出」', async () => {
+  const srv = fakeStdioSpawn({ floodNoNewline: 131072 });
+  const client = createMcpClient({
+    server: stdioServer,
+    resolved: { values: { ECHO_PREFIX: 'P' } },
+    spawnImpl: srv.spawnImpl,
+    killImpl: () => {},
+    delay: () => Promise.resolve(),
+    maxFrameBytes: 64 * 1024,
+  });
+  const err = await client.callTool('echo', {}).then(() => null, (e) => e);
+  assert.equal(err?.code, MCP_ERRORS.FRAME_TOO_LARGE);
+
+  // ① 超限那一刻就必须把原因报给上层：`status()` 不得还停在 ready（否则下一次 `ensureReady`
+  //    的放行判据 `state === 'ready' && transport` 会把这条将死的 transport 再复用一次）。
+  assert.equal(client.status().state, 'error', '超限后状态必须立刻从 ready 掉下来');
+  assert.match(client.status().error, /单帧超过上限/);
+
+  // ② 随后子进程真的退了（SIGTERM 生效）：`on('exit')` 不得把「单帧超限」覆盖成「进程退出」。
+  srv.lastChild().emit('exit', null, 'SIGTERM');
+  await tick();
+  const st = client.status();
+  assert.match(st.error, /单帧超过上限/, `超限原因不得被退出事件覆盖：${String(st.error)}`);
+  assert.doesNotMatch(st.error, /进程退出/, `不得变成「进程退出」：${String(st.error)}`);
+  assert.equal(st.state, 'error');
+});
+
+test('#981⑥（评审必修②/B4 同形）超限后子进程报 error 事件也不得覆盖原因', async () => {
+  const srv = fakeStdioSpawn({ floodNoNewline: 131072 });
+  const client = createMcpClient({
+    server: stdioServer,
+    resolved: { values: { ECHO_PREFIX: 'P' } },
+    spawnImpl: srv.spawnImpl,
+    killImpl: () => {},
+    delay: () => Promise.resolve(),
+    maxFrameBytes: 64 * 1024,
+  });
+  const err = await client.callTool('echo', {}).then(() => null, (e) => e);
+  assert.equal(err?.code, MCP_ERRORS.FRAME_TOO_LARGE);
+  srv.lastChild().emit('error', new Error('EPIPE'));
+  await tick();
+  assert.match(client.status().error, /单帧超过上限/);
+  assert.doesNotMatch(client.status().error, /子进程错误/);
+});
+
+test('#981⑥（评审 B5）SSE 超限 ⇒ body 迭代器被**取消**（`return()` 被调，连接释放）', async () => {
+  const spy = { cancelled: 0 };
+  const big = 'x'.repeat(131072);   // 128 KiB，无 `\n\n` 帧分隔符
+  const { impl } = fakeFetch([okInit(), okNotify(), () => sseResponse([big], { spy })]);
+  const client = createMcpClient({
+    server: httpServer,
+    resolved: { values: { AUTHORIZATION: 'Bearer t' } },
+    fetchImpl: impl,
+    maxFrameBytes: 64 * 1024,
+  });
+  const err = await client.callTool('search', {}).then(() => null, (e) => e);
+  assert.equal(err?.code, MCP_ERRORS.FRAME_TOO_LARGE);
+  assert.ok(spy.cancelled >= 1,
+    '抛错离开 `for await` 时必须走到迭代器的 `return()`（= 取消剩余流），否则这条 SSE 连接一直挂着');
+});
+
+test('#981⑥（评审必修③）非流式 JSON 响应走**有界流式读**：超限即弃、从不 `res.text()` 整包缓冲', async () => {
+  const chunks = [
+    '{"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":"',
+    'x'.repeat(65536),
+    '"}]}}',
+  ];   // 整包 ≈ 64.1 KiB > 64 KiB，但 `content-length` 可以不实：判长必须按 chunk 累加
+  const res = jsonResponseChunks(chunks);
+  const { impl } = fakeFetch([okInit(), okNotify(), () => res]);
+  const client = createMcpClient({
+    server: httpServer,
+    resolved: { values: { AUTHORIZATION: 'Bearer t' } },
+    fetchImpl: impl,
+    maxFrameBytes: 64 * 1024,
+  });
+  const err = await client.callTool('search', {}).then(() => null, (e) => e);
+  assert.equal(err?.code, MCP_ERRORS.FRAME_TOO_LARGE,
+    `期望 mcp_frame_too_large，实得 ${String(err?.code)}：${String(err?.message ?? err)}`);
+  assert.equal(res.__spy.textCalled, false,
+    '必须逐 chunk 累加判长：调过 `res.text()` 就等于先把整包读进内存（那正是必修③要修的）');
+  assert.ok(res.__spy.cancelled >= 1, '放弃响应时必须取消 body 迭代（释放连接）');
 });

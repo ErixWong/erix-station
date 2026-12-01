@@ -354,7 +354,7 @@ export function createMcpTool({ pool, log })
 |---|---|---|
 | `list` | 列 server：`name / exposure / status / 工具数`；对 `tools` 为空的 server **触发一次 `tools/list`**（懒启动）并回填 DB（§6.6） | 单 server 失败只影响该条 |
 | `search` | 在**本地缓存**（`mcp.json` 的 `tools`）上做不区分大小写子串匹配（server 名 + 工具名 + 描述）；返回 `server + tool + 一行描述`；`hidden` 永不出现 | 无命中 ⇒ 明说「无命中；若该 server 从未连过，先 `list` 触发发现」 |
-| `call` | **必须**给 `server` + `tool`；缓存里该 server 存在该工具才允许（防歧义与越权）；懒启动后 `tools/call` | `mcp_tool_unknown` / `mcp_tool_hidden` / `mcp_call_timeout` / `mcp_unreachable` |
+| `call` | **必须**给 `server` + `tool`；缓存里该 server 存在该工具才允许（防歧义与越权）；懒启动后 `tools/call` | `mcp_tool_unknown` / `mcp_tool_hidden` / `mcp_call_timeout` / `mcp_unreachable` / `mcp_frame_too_large` |
 | `status` | 每 server `{state, lastError, toolsCached}`，不触发连接 | — |
 
 **同名工具歧义**：不同 server 有同名工具时，`call` 必须带 `server`；只给 `tool` ⇒
@@ -495,7 +495,7 @@ idle ──list/call 需要元数据或调用──▶ starting ──握手成�
 | # | 缺口 | 现实现 | 修法方向 |
 |---|---|---|---|
 | 1 | `tools/list` 回填可能被旧结果覆盖 | 调用后 `void backfillToolsCache(...)`，无代际校验；两次并发回填可乱序写回 | **DB 级 generation/CAS**：回填前取代号，提交时"代号仍匹配"才写；不要只写"单调 revision"（跨副本竞争时内存 revision 不够） |
-| 2 | stdio 无**单帧字节上限** | runner 与 hub 都对"迟迟没有换行的 `stdoutBuf`"无上限 | 按**字节**设上限；超限即**失败并回收进程组**，不要尝试从半帧里恢复 |
+| 2 | ~~stdio / SSE 无**单帧字节上限**~~ **已落地（issue #981 ⑥）** | 两侧同名常量 `MCP_MAX_FRAME_BYTES = 32 MiB`（`portal/src/mcp-hub.js` / `runner/lib/mcp-client.js`；不是 8 MiB，因为 runner 的 `clipLargeResult` 从 20 KiB 起就落盘 ⇒ 大工具结果合法，**代价**：>32 MiB 的单帧合法结果被拒，那种规模该走 artifact / 分片）；拼帧缓冲超限 ⇒ `mcp_frame_too_large` + **整组回收**，不从半帧恢复；回收**同步挡复用**（hub 走 `invalidate()` 同一套闸：代际 +1 + `invalidating`；runner 同步 `onExited` 把状态从 `ready` 拉到 `error`），否则宽限窗口里下一次调用会复用正在被杀的进程；判据：两侧 `#981⑥` 用例（注入超限无换行字节 ⇒ 该错误码 + 进程被回收 + 下一次调用能重起） |
 | 3 | ~~凭据/配置更新不使旧进程失效~~ **已落地（issue #981 ②⑦，PR 见该 issue）** | 轮换/撤销凭据、更新条目 manifest 后**立即**整组回收该 slug 的常驻进程（`mcp-hub.js` 的 `invalidate(slug)`，不取互斥锁：撤销不能等挂住的在飞调用）；在飞那一次以 `mcp_unreachable` 失败，下一次调用用新凭据/新 spec 起新进程 | 判据：`mcp-hub.test.js` 的 `#981②` 三格 + `mcp-hub-endpoint.test.js` 的 PUT 凭据换进程格（假 server 的 `--outbox` 从旧值变新值） |
 | 4 | ~~`resident='platform'` + `transport='http'` 通过校验但 hub 只支持 stdio~~ **已落地（issue #981 ①，校验层拒）** | `validateMcpFields` 当场 `409 capability_kind_unsupported`（`details.field='transport'`）；**部分更新**由 `updateItem` 对**合并后** manifest 再判一次（只改 transport 或只改 resident 都逃不掉） | 判据：`market-mcp.test.js` 的 `#981①` 三格 + 发布面零物化行格 |
 
@@ -557,6 +557,7 @@ idle ──list/call 需要元数据或调用──▶ starting ──握手成�
 | `capability_package_shape` | 400 | skill 包命中 §4.5 |
 | `capability_slot_invalid` | 400 | 槽值空串 / 超过 1024 字符 / 槽未声明 |
 | `mcp_unreachable` / `mcp_call_timeout` | 502 / 504 | 运行期（不进市场 API） |
+| `mcp_frame_too_large` | 502 | 运行期单帧超 32 MiB（server 不吐换行）⇒ 进程被回收（不进市场 API） |
 | `mcp_tool_unknown` / `mcp_tool_ambiguous` / `mcp_tool_hidden` | 运行期工具错误 | 见 §6.3 |
 
 ---

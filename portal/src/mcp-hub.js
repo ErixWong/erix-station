@@ -45,6 +45,18 @@ export const BACKOFF_CEILING_FAILURES = 8;
 export const MCP_PROTOCOL_VERSION = '2025-06-18';
 export const MCP_CLIENT_INFO = Object.freeze({ name: 'station-portal-mcp-hub', version: '1.0.0' });
 
+/**
+ * issue #981 ⑥：**单帧字节上限**。stdio 的 `stdoutBuf` 与 SSE 的 `buf` 都是「攒到分隔符才解析」，
+ * 没有上限时一个不吐换行的 server 就能把宿主内存吃满。
+ * 定在 32 MiB（评审必修④）：一帧超过 32 MiB 基本只可能是 server 在吐垃圾；而旧默认的 8 MiB 会
+ * **截断既有的大工具结果通路**（runner 的 `clipLargeResult` 从 20 KiB 起就落盘，说明「大结果」合法）。
+ * **代价**：合法的超大工具结果（>32 MiB 单帧）会被拒——需要那种规模就该走 artifact / 分片通路，
+ * 不是靠一帧 JSON-RPC 硬扛。
+ * 超限**直接失败并回收进程组**，不尝试从半帧恢复（半帧里的内容不可信）。
+ * 与 `runner/lib/mcp-client.js` 的 `MCP_MAX_FRAME_BYTES` **同名同值**。
+ */
+export const MCP_MAX_FRAME_BYTES = 32 * 1024 * 1024;
+
 /** 稳定错误码：端点把它原样放进 `{ ok:false, error:{ code } }`，绝不放值。 */
 export const HUB_ERRORS = Object.freeze({
   UNREACHABLE: 'mcp_unreachable',
@@ -55,6 +67,8 @@ export const HUB_ERRORS = Object.freeze({
   CREDS_MISSING: 'mcp_credential_missing',
   ITEM_NOT_FOUND: 'mcp_item_not_found',
   NOT_MCP: 'mcp_not_mcp_kind',
+  /** issue #981 ⑥：拼帧缓冲（stdio `stdoutBuf` / SSE `buf`）超过单帧上限 ⇒ 整组回收，不从半帧恢复。 */
+  FRAME_TOO_LARGE: 'mcp_frame_too_large',
 });
 
 /** 授权拒绝的 reason（进审计，只有这几个稳定名字）。 */
@@ -77,6 +91,8 @@ export const HTTP_STATUS_FOR_HUB_ERROR = Object.freeze({
   [HUB_ERRORS.BACKOFF]: 429,
   [HUB_ERRORS.UNREACHABLE]: 502,
   [HUB_ERRORS.BAD_RESPONSE]: 502,
+  // issue #981 ⑥：单帧超限是「上游没给出可用响应」的一种（server 不吐换行）⇒ 同 502。
+  [HUB_ERRORS.FRAME_TOO_LARGE]: 502,
   [HUB_ERRORS.CREDS_MISSING]: 502,
   [HUB_ERRORS.ITEM_NOT_FOUND]: 404,
   [HUB_ERRORS.NOT_MCP]: 404,
@@ -252,6 +268,8 @@ export function createMcpHub(options = {}) {
     closeGraceMs = CLOSE_GRACE_MS,
     backoffBaseMs = BACKOFF_BASE_MS,
     backoffMaxMs = BACKOFF_MAX_MS,
+    // issue #981 ⑥：单帧字节上限。**只为测试注入短上限**；生产不传（走 `MCP_MAX_FRAME_BYTES`）。
+    maxFrameBytes = MCP_MAX_FRAME_BYTES,
   } = options;
 
   const entries = new Map();   // slug -> entry
@@ -470,6 +488,25 @@ export function createMcpHub(options = {}) {
         e.stdoutBuf = e.stdoutBuf.slice(idx + 1);
         handleLine(e, line);
         idx = e.stdoutBuf.indexOf('\n');
+      }
+      // issue #981 ⑥：完整行已经消费完，剩下的就是「还没等到换行的残帧」。超过单帧上限 ⇒
+      // 这个 server 要么在吐垃圾、要么根本不打算换行 ⇒ 失败并回收整组，**不**尝试从半帧恢复。
+      if (Buffer.byteLength(e.stdoutBuf, 'utf8') > maxFrameBytes) {
+        e.stdoutBuf = '';
+        // issue #981 ⑥（评审必修①）：回收必须**同步**登记——否则宽限窗口里下一次调用会复用
+        // 正在被杀的进程（`e.state` 还是 'ready'）。复用 `invalidate()` 的同一套闸：
+        // 代际 +1（排队中的调用据此重读 spec）、置 `invalidating`、`ensureReadyLocked` 会等它结束。
+        e.generation += 1;
+        if (!e.invalidating) {
+          e.state = 'invalidating';
+          e.invalidating = killChild(e, hubError(HUB_ERRORS.FRAME_TOO_LARGE,
+            `MCP 单帧超过上限（${maxFrameBytes} 字节，未等到换行），进程已回收`))
+            .finally(() => {
+              e.invalidating = null;
+              e.lastErrorCode = HUB_ERRORS.FRAME_TOO_LARGE;
+              e.state = 'failed';
+            });
+        }
       }
     });
     child.stderr?.setEncoding('utf8');
