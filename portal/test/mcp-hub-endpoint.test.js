@@ -626,3 +626,12 @@ test('#981② PUT 凭据 ⇒ 立即失效 ⇒ 下一次调用用新凭据起新�
   assert.equal(r2.status, 200, `失效后下一次调用应 200，实际 ${JSON.stringify(r2)}`);
   assert.equal(fs.readFileSync(outbox, 'utf8'), 'API_TOKEN=new', '旧进程已被换掉：新进程必须拿新凭据');
 });
+
+// 评审必修③：market 更新路径的失效必须排在写审计之前（审计抛错不能短路失效）。源码级顺序断言。
+test('#981②评审 market 更新：失效必须排在写审计之前（审计抛错不得短路失效）', () => {
+  const src = fs.readFileSync(new URL('../src/http.js', import.meta.url), 'utf8');
+  const iInvalidate = src.indexOf("invalidateMcpSlug(item.slug, '条目配置已更新')");
+  const iAudit = src.indexOf("action: 'admin.capability_updated'");
+  assert.ok(iInvalidate > 0 && iAudit > 0 && iInvalidate < iAudit,
+    `失效必须在写审计之前（iInvalidate=${iInvalidate} iAudit=${iAudit}）`);
+});

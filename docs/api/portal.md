@@ -3855,6 +3855,7 @@ markdown 渲染器，`null` 会渲染成字面量 "null"）。`slug` 形状不�
 > **轮换/撤销会立即失效常驻进程**（issue #981 ②/⑦）：PUT/DELETE 成功后平台 hub 会整组回收该 `slug` 的子进程，
 > 下一次调用用新凭据（或新 manifest）起新进程；正在跑的那一次调用会以 `mcp_unreachable` 失败。
 > 条目 manifest 更新（`PUT /api/admin/market/items/:id`）同样触发失效。
+> **失效失败只记 warn**（凭据/条目已写成功，不把 200 变 500）：失效是「安全方向」的收尾，不能把已写成功的请求回成失败；降级事实留给管理面 health 看。
 
 - 审计：写 `admin.mcp_credential_rotated` / 删 `admin.mcp_credential_revoked`，`target: capability:<slug>`，
   `details` 只有 `{slot, set}`，**绝不含值**（连长度都不记）。
