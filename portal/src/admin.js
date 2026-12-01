@@ -454,8 +454,8 @@ export async function createUser(pool, { actorId = null, login, display_name, pa
 
   const duplicateLogin = await pool.query(
     existing
-      ? `SELECT 1 FROM users WHERE login = $1 AND id <> $2`
-      : `SELECT 1 FROM users WHERE login = $1`,
+      ? `SELECT 1 FROM users WHERE lower(login) = lower($1) AND id <> $2`
+      : `SELECT 1 FROM users WHERE lower(login) = lower($1)`,
     existing ? [trimmedLogin, existing.id] : [trimmedLogin],
   );
   if (duplicateLogin.rows.length > 0) {
@@ -465,8 +465,8 @@ export async function createUser(pool, { actorId = null, login, display_name, pa
   }
   const duplicateEmail = await pool.query(
     existing
-      ? `SELECT 1 FROM users WHERE email = $1 AND id <> $2`
-      : `SELECT 1 FROM users WHERE email = $1`,
+      ? `SELECT 1 FROM users WHERE lower(email) = lower($1) AND id <> $2`
+      : `SELECT 1 FROM users WHERE lower(email) = lower($1)`,
     existing ? [trimmedEmail, existing.id] : [trimmedEmail],
   );
   if (duplicateEmail.rows.length > 0) {
@@ -534,12 +534,16 @@ export async function createUser(pool, { actorId = null, login, display_name, pa
   } catch (err) {
     if (err instanceof AdminError) throw err;
     if (err?.code === '23505') {
-      if (err.constraint === 'users_login_key' || String(err.detail ?? '').includes('(login)')) {
+      // 表达式唯一索引 0053 生效后，唯一冲突的约束名变成索引名 users_login_lower_ux。
+      // detail 子串兜底保留，但它是**巧合式命中**（实测表达式索引报错形如 `Key (lower(login))=(eric) already exists.`，
+      // `(lower(login))` 里恰含 `(login)`），不能当判据——判据是点名下面的新索引名。
+      if (err.constraint === 'users_login_lower_ux' || String(err.detail ?? '').includes('(login)')) {
         throw new AdminError('login_conflict', `login ${trimmedLogin} 已被占用`, { en: `login ${trimmedLogin} is already taken`,
           httpStatus: 409, details: { field: 'login' },
         });
       }
-      if (err.constraint === 'users_email_key' || String(err.detail ?? '').includes('(email)')) {
+      // 同上：email 唯一冲突现落在表达式索引 users_email_lower_ux（旧名 users_email_key 已被 0053 删除）。
+      if (err.constraint === 'users_email_lower_ux' || String(err.detail ?? '').includes('(email)')) {
         throw new AdminError('email_conflict', `email ${trimmedEmail} 已被占用`, { en: `email ${trimmedEmail} is already taken`, httpStatus: 409 });
       }
       if (err.constraint === 'users_fde_name_key' || String(err.detail ?? '').includes('(fde_name)')) {
@@ -820,7 +824,8 @@ export async function updateUser(pool, userId, updates, { actorId = null } = {})
         throw new AdminError('fde_name_conflict', `fde_name ${updates.fde_name} 已被占用`, { en: `fde_name ${updates.fde_name} is already taken`, httpStatus: 409 });
       }
       // 并发下「先查后写」会漏（两个请求同时通过上面的 SELECT）⇒ 唯一索引是最后一道，映射成同一个错误码。
-      if (err?.code === '23505' && err?.constraint === 'users_email_key') {
+      // 0053 后唯一载体是表达式索引 users_email_lower_ux（旧名 users_email_key 已删）；这里漏点名就会暴成 500。
+      if (err?.code === '23505' && err?.constraint === 'users_email_lower_ux') {
         throw new AdminError('email_conflict', `email ${trimmedEmail} 已被占用`, { en: `email ${trimmedEmail} is already taken`, httpStatus: 409 });
       }
       throw err;

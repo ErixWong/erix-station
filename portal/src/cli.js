@@ -248,7 +248,7 @@ async function bootstrapAdmin(values) {
     process.exit(1);
   }
   try {
-    const loginTaken = await pool.query(`SELECT 1 FROM users WHERE login = $1`, [login]);
+    const loginTaken = await pool.query(`SELECT 1 FROM users WHERE lower(login) = lower($1)`, [login]);
     if (loginTaken.rows.length > 0) {
       // eslint-disable-next-line no-console
       console.error(`login ${login} 已存在`);

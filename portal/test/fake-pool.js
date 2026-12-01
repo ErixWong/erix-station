@@ -76,10 +76,10 @@ export class FakePool {
       return { rows: [{ version: '0000_baseline' }] };
     }
 
-    // authenticate：按 login 查活跃用户
-    if (sql.includes('FROM users WHERE login')) {
-      const login = params[0];
-      const u = this.users.find((x) => x.login === login && x.status === 'active');
+    // authenticate：按 login 查活跃用户（#1011 后 SQL 走 `lower(login) = lower($1)` ⇒ fake 同步按小写比）。
+    if (sql.includes('FROM users WHERE lower(login) = lower($1)')) {
+      const login = String(params[0] ?? '').toLowerCase();
+      const u = this.users.find((x) => x.login.toLowerCase() === login && x.status === 'active');
       // #472 合并注记：两边都在修同一类问题——**fake 必须按 SQL 的列清单回列**，不许用整行兼平。
       // origin/main 那版（#449 回归）把投影做成通用的（从 SELECT 里解析列名），比本分支原来的
       // 单列 `projectFileUpload` 更强 ⇒ 这里取通用版；`projectFileUpload` 仍服务另外三处分支
@@ -89,7 +89,7 @@ export class FakePool {
       // 而过去这里直接回整行 ⇒ 「SELECT 漏掉 mail_otp_enabled」这类 bug 在单测里永远看不见
       // （生产上 `row.mail_otp_enabled` 恒 undefined ⇒ per-user 邮件验证码开关整条死掉）。
       // 同理覆盖 #472 的 `file_upload_enabled`：漏选该列 ⇒ 行里没有它 ⇒ `=== true` 得 false ⇒ 用例红。
-      const m = /SELECT ([\s\S]*?) FROM users WHERE login/.exec(sql);
+      const m = /SELECT ([\s\S]*?) FROM users WHERE lower\(login\)/.exec(sql);
       if (!m) return { rows: [u] };
       const cols = m[1].split(',').map((c) => {
         const t = c.trim();

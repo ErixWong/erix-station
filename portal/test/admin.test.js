@@ -92,6 +92,8 @@ class AdminPool extends FakePool {
     this.onboardings = seed.onboardings ?? [];
     this.offboardings = seed.offboardings ?? [];
     this.forceEmailConflict = false;
+    // #1011 反向断言用：伪造旧约束名 users_email_key（无 detail），验证映射已锈在新索引名上。
+    this.forceLegacyEmailConflict = false;
     this.apiTokens = seed.apiTokens ?? [];
     this.sessions.push({
       id: 'ls-admin', user_id: ADMIN.id, token_hash: auth.hashToken(ADMIN_TOKEN),
@@ -101,11 +103,13 @@ class AdminPool extends FakePool {
 
   async query(sql, params = []) {
     this.sqlLog.push({ sql, params });
-    // 建用户：login / fde_name 唯一性核查（含非 active 行——真实 DB 有 UNIQUE 约束）
-    if (sql.includes('SELECT 1 FROM users WHERE login')) {
+    // 建用户：login / fde_name 唯一性核查（含非 active 行——真实 DB 有 UNIQUE 约束）。
+    // 0053 后 login 预检走 `lower(login) = lower($1)`（大小写无关）⇒ fake 同步按小写比，与下方 email 预检同口径。
+    if (sql.includes('SELECT 1 FROM users WHERE lower(login) = lower($1)')) {
+      const needle = String(params[0] ?? '').toLowerCase();
       return {
         rows: this.users
-          .filter((u) => u.login === params[0] && (!sql.includes('id <>') || u.id !== params[1]))
+          .filter((u) => u.login.toLowerCase() === needle && (!sql.includes('id <>') || u.id !== params[1]))
           .map(() => ({ '?column?': 1 })),
       };
     }
@@ -263,7 +267,7 @@ class AdminPool extends FakePool {
           if (session.user_id === user.id && session.revoked_at === null) session.revoked_at = new Date();
         }
       }
-      // 唯一索引的模拟（真库是 `users_email_key`）：先查后写会漏并发，映射的是同一条约束。
+      // 唯一索引的模拟（真库 0053 后是表达式索引 `users_email_lower_ux`）：先查后写会漏并发，映射的是同一条约束。
       const emailValue = field('email');
       if (emailValue !== undefined && emailValue !== null) {
         const clash = this.users.some((u) => u.id !== user.id
@@ -271,7 +275,7 @@ class AdminPool extends FakePool {
         if (clash) {
           const error = new Error('duplicate email');
           error.code = '23505';
-          error.constraint = 'users_email_key';
+          error.constraint = 'users_email_lower_ux';
           throw error;
         }
       }
@@ -401,6 +405,13 @@ class AdminPool extends FakePool {
     if (sql.includes('INSERT INTO users (login, email, display_name, role, auth_source, status, password_hash, totp_secret, fde_name')) {
       if (this.forceEmailConflict) {
         const error = new Error('duplicate email');
+        error.code = '23505';
+        error.constraint = 'users_email_lower_ux';
+        throw error;
+      }
+      // #1011 反向断言：旧约束名 users_email_key（无 detail）——映射不再当它是 email 冲突（不锈旧名）。
+      if (this.forceLegacyEmailConflict) {
+        const error = new Error('duplicate email (legacy constraint name)');
         error.code = '23505';
         error.constraint = 'users_email_key';
         throw error;
@@ -834,6 +845,21 @@ test('admin 用户管理：email / fde_name 必填校验与重复 login、email 
     });
     assert.equal(res.status, 409);
     assert.equal((await res.json()).error.code, 'email_conflict');
+    // #1011 反向断言：伪造旧约束名 `users_email_key`（无 detail）时不再被当 email 冲突。
+    // 旧世界：createUser 靠 `constraint === 'users_email_key'` 会把它映成 409 email_conflict；
+    // 0053 后唯一载体是 users_email_lower_ux，旧名既不命中名字判据也无 detail 子串可兜 ⇒ 不再当冲突。
+    // （这不是自我实现：只有当映射确实锈在新索引名上、且旧名不再被点名时才会成立。）
+    pool.forceEmailConflict = false;
+    pool.forceLegacyEmailConflict = true;
+    res = await fetch(`${base}/api/admin/users`, {
+      method: 'POST', headers: H,
+      body: JSON.stringify({
+        email: 'legacy@example.test', git_host_id: TEST_GIT_HOST_ID, llm: TEST_LLM,
+        login: 'legacy-race', password: 'whatever-1', fde_name: 'legacy-race',
+      }),
+    });
+    assert.notEqual(res.status, 409, '旧约束名不得再被映成 409 email_conflict');
+    assert.notEqual((await res.json()).error.code, 'email_conflict', '旧约束名不再归为 email_conflict（应暴成未映射的 500）');
   } finally {
     await close();
   }
