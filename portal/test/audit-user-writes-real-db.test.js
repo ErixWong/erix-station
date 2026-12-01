@@ -148,7 +148,10 @@ test('真库：updateUser 审计 INSERT 失败 ⇒ ROLLBACK ⇒ mail_otp_enabled
 test('真库（#986 A4 必修2）：两名 active admin 被并发各降级一个 ⇒ 恰一个成功、一个 409 last_admin（invariant 不破）',
   { skip: SKIP }, async () => {
     await withFreshDb(async (pool) => {
-      const actorId = await seedUser(pool, 'adv');
+      // actor 必须是**非 admin**（seedUser 缺省 role='admin' ⇒ 会把 actor 也变成 active admin，
+      // 那就变成「三名 admin 里降级两名、还剩 actor」⇒ 两条都合法成功）。这里把库里 active admin
+      // 集合**恰好**锁成下面要并发降级的那两名。
+      const actorId = await seedUser(pool, 'adv', 'fde');
       // 仅剩的两名 active admin（显式写 status='active'，不靠 DEFAULT）。
       const adminCols = `INSERT INTO users (login, role, status) VALUES ($1, 'admin', 'active') RETURNING id`;
       const admin1 = (await pool.query(adminCols, ['au986ad1'])).rows[0].id;
