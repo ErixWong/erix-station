@@ -198,6 +198,53 @@ function csvLines(text) {
   return text.split('\r\n').filter((l) => l !== '');
 }
 
+/**
+ * 最小 **引号感知** CSV 解析（RFC4180 口径），返回 `{ rows, quoted }`：
+ * `rows` 是单元格文本二维数组，`quoted[r][c]` 表示该格在原文里**是否被双引号包裹过**。
+ *
+ * 为什么不用 `csvLines`（评审 `cp-26120106` 建议 5）：直接按 CRLF 拆行会把
+ * `"a\r\nb"` 这类**引号内的换行**拆成两行，把引号内的 `,` 也当成列分隔——断言会变成
+ * “grep 子串”，假阳/假阴都可能。这里逐字符扫，才能断言“包裹后的值能**往返**回原值”。
+ */
+function parseCsv(text) {
+  const rows = [];
+  const quoted = [];
+  let row = [];
+  let qrow = [];
+  let field = '';
+  let fieldQuoted = false;
+  let inQuotes = false;
+  const pushField = () => { row.push(field); qrow.push(fieldQuoted); field = ''; fieldQuoted = false; };
+  const pushRow = () => { pushField(); rows.push(row); quoted.push(qrow); row = []; qrow = []; };
+  let i = 0;
+  while (i < text.length) {
+    const c = text[i];
+    if (inQuotes) {
+      if (c === '"') {
+        if (text[i + 1] === '"') { field += '"'; i += 2; continue; } // 双写的 `""` ⇒ 一个真引号
+        inQuotes = false; i += 1; continue;
+      }
+      field += c; i += 1; continue; // 引号内的 `,` CRLF 都是数据，不是分隔符
+    }
+    if (c === '"' && field === '' && !fieldQuoted) { inQuotes = true; fieldQuoted = true; i += 1; continue; }
+    if (c === ',') { pushField(); i += 1; continue; }
+    if (c === '\r') { if (text[i + 1] === '\n') i += 1; pushRow(); i += 1; continue; }
+    if (c === '\n') { pushRow(); i += 1; continue; }
+    field += c; i += 1; continue;
+  }
+  if (field !== '' || fieldQuoted || row.length > 0) pushRow(); // 无尾随 CRLF 时收尾
+  return { rows, quoted };
+}
+
+/** 导出 CSV 的目标列索引（列固定 `id,ts,actor,action,target,details`）。 */
+const CSV_COL_TARGET = 4;
+
+/** 取 CSV 正文行（跳过表头），返 `Map<id, 整行单元格>`，供按 id 断言某一列。 */
+function rowsById(text) {
+  const { rows } = parseCsv(text);
+  return new Map(rows.slice(1).map((r) => [r[0], r]));
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // ① limit：上限夹到 200、非法回落默认 50
 // ─────────────────────────────────────────────────────────────────────────────
@@ -618,6 +665,29 @@ test('#986⑧ format=csv：防公式注入（= + - @ 开头的单元格前置单
     assert.ok(r.text.includes("'+cmd"), 'target 以 `+` 开头必须前置 \'');
     const line = csvLines(r.text).find((l) => l.includes('SUM'));
     assert.ok(!/(^|,)=[A-Z]/.test(line), '不得出现未转义的公式单元格（以逗号紧接 = 开字段）');
+  } finally { await srv.close(); }
+});
+
+// 评审 `cp-26120106` 必修 1：旧正则只看**首字符**，`" =1+1"` 这种前导空白就绕过了；
+// 而 Excel / Google Sheets / LibreOffice 导入时会忽略前导空白再判公式 ⇒ 仍被执行。
+test("#986⑧ format=csv：前导空白/控制字符不得绕过公式注入判定（' =1+1'、'\\t=1+1'、' -2' 都前置 '）", async () => {
+  const srv = await startServer(new AuditPool([
+    row(6, 'admin.a', { target: ' =1+1' }),
+    row(5, 'admin.a', { target: '\t=1+1' }),
+    row(4, 'admin.a', { target: ' -2' }),
+    row(3, 'admin.a', { target: '\r@SUM(1)' }),
+    row(2, 'admin.a', { target: '   ' }),
+    row(1, 'admin.a', { target: 'plain' }),
+  ]));
+  try {
+    const r = await getRaw(srv, '?format=csv');
+    const byId = rowsById(r.text);
+    assert.ok(byId.get('6')[CSV_COL_TARGET].startsWith("'"), `前导空格 + \`=\` 必须前置 '，实得：${JSON.stringify(byId.get('6')[CSV_COL_TARGET])}`);
+    assert.ok(byId.get('5')[CSV_COL_TARGET].startsWith("'"), '前导 \\t 后的 = 同样要前置 \'');
+    assert.ok(byId.get('4')[CSV_COL_TARGET].startsWith("'"), "' -2' 也必须前置 '——这是**刻意的误伤**：宁可多一个引号，不可漏一个公式");
+    assert.ok(byId.get('3')[CSV_COL_TARGET].startsWith("'"), '前导 \\r 后的 @ 同样要前置 \'');
+    assert.equal(byId.get('2')[CSV_COL_TARGET], '   ', '纯空白单元格不是公式 ⇒ 不得误伤');
+    assert.equal(byId.get('1')[CSV_COL_TARGET], 'plain', '普通值原样（不加前缀）');
   } finally { await srv.close(); }
 });
 
