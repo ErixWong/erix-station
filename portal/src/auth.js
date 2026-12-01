@@ -457,7 +457,16 @@ export async function audit(pool, { actorId = null, action, target = '', details
  *   - 这是**唯一**允许「远端已生效而账可能缺」的类别——不许静默（必留 error 级日志）；
  *   - 写侧**禁止**再在本函数外复制一份 try/catch（retry / error 日志的口径只在这里有一份）。
  *
- * `log` 是 console-like（`{ log, error }`，`createServer({ log = console })`）；用 `log?.error?.()` 兼容缺位。
+ * `log` 是 console-like（`{ log, error }`，`createServer({ log = console })`）。但 logger 是调用方传的，
+ * **可能没有 `error` 方法**（例如只实现了 `log` 的薄 logger）——那种情况下 `log?.error?.()` 是
+ * **什么都不做**，失败就被静默吞掉、直接违背上面第一条红线。⇒ 本函数在 `log.error` 不可调用时
+ * **回退 `console.error`**：日志一定落地，代价只是「落在 stdout 而不是调用方的 logger」。**不许**改回可选调用。
+ *
+ * ⚠ 已知代价（评审建议，**故意不修**）：retry 那一次面对的是「INSERT 已提交、但响应在网络上丢了」
+ *   （连接被切断 / 超时）这种局面——此时重投会**重复记一条**审计。口径是**宁可重复、不可缺**：
+ *   类 3 少一条账就是「谁改的查不到」，多一条账只是「同一改动看到两行」，且重复可由
+ *   `action` + `target` + `ts` 的邻近（通常同一秒内）人工识别。真正的去重要加幂等键
+ *   （DDL 唯一约束），那是另一张单的改动，**这里不引入**。
  */
 export async function auditBestEffort(pool, log, { actorId = null, action, target = '', details = {} } = {}) {
   const payload = { actorId, action, target, details };
@@ -469,7 +478,9 @@ export async function auditBestEffort(pool, log, { actorId = null, action, targe
       await audit(pool, payload); // retry 1 次
       return;
     } catch (retryErr) {
-      log?.error?.('audit_write_failed', {
+      // error 日志本身也不许静默：调用方的 logger 缺 `error` 时回退 `console.error`（见头注）。
+      const logger = typeof log?.error === 'function' ? log : console;
+      logger.error('audit_write_failed', {
         action,
         target,
         error: retryErr?.message ?? String(retryErr),
