@@ -61,6 +61,61 @@ export const AUDIT_ACTIONS = Object.freeze([
     readAudit: 'not_required', labelKey: 'audit.action.admin.macro_template_deleted',
     fields: Object.freeze(['kind', 'name', 'audience', 'scope', 'enabled']),
   }),
+  // ── issue #986 片 A2：LLM 管理面四类写操作（providers / models / block-unblock / budget）。
+  // 这些写操作打的是远端 LiteLLM（providers/models/block-unblock）或本地 fde_llm_bindings（budget），
+  // 审计一律走 §5 **类 3**（远端已生效 ⇒ `auditBestEffort` best-effort + error 日志）；值面照 §3「只记形状不记值」：
+  // **凭据 / api_key 值永不入 details**，只记键名（`credential_keys`）或布尔形状（`credential_rotated`）。
+  Object.freeze({
+    action: 'admin.llm_provider_created', namespace: 'admin', severity: 'normal',
+    readAudit: 'not_required', labelKey: 'audit.action.admin.llm_provider_created',
+    // `credential_keys` 只列 credential_values 的**键名**；值（api_key 等）绝不入账。`enabled` 可能为 null
+    // （LiteLLM credential 无启停语义，body 没带就是 null）。
+    fields: Object.freeze(['name', 'base_url', 'enabled', 'credential_keys']),
+  }),
+  Object.freeze({
+    action: 'admin.llm_provider_updated', namespace: 'admin', severity: 'normal',
+    readAudit: 'not_required', labelKey: 'audit.action.admin.llm_provider_updated',
+    // `fields` = 本次 patch 里出现的**键名**；`base_url_changed`/`credential_rotated` 是布尔形状
+    // （base_url 值可记但这里只给「改没改」；凭据值一律不记，只给 `credential_rotated`）。
+    fields: Object.freeze(['fields', 'base_url_changed', 'credential_rotated']),
+  }),
+  Object.freeze({
+    action: 'admin.llm_provider_deleted', namespace: 'admin', severity: 'normal',
+    readAudit: 'not_required', labelKey: 'audit.action.admin.llm_provider_deleted',
+    fields: Object.freeze(['name']),
+  }),
+  Object.freeze({
+    action: 'admin.llm_model_created', namespace: 'admin', severity: 'normal',
+    readAudit: 'not_required', labelKey: 'audit.action.admin.llm_model_created',
+    // `call_name` = 数据面调用名（顶层 `model_name`，#296 口径）；**不记任何 api key / 凭据**。
+    fields: Object.freeze(['model_id', 'provider_id', 'call_name', 'enabled']),
+  }),
+  Object.freeze({
+    action: 'admin.llm_model_updated', namespace: 'admin', severity: 'normal',
+    readAudit: 'not_required', labelKey: 'audit.action.admin.llm_model_updated',
+    fields: Object.freeze(['model_id', 'provider_id', 'call_name', 'enabled']),
+  }),
+  Object.freeze({
+    action: 'admin.llm_model_deleted', namespace: 'admin', severity: 'normal',
+    readAudit: 'not_required', labelKey: 'audit.action.admin.llm_model_deleted',
+    fields: Object.freeze(['model_id']),
+  }),
+  Object.freeze({
+    action: 'admin.llm_model_blocked', namespace: 'admin', severity: 'normal',
+    readAudit: 'not_required', labelKey: 'audit.action.admin.llm_model_blocked',
+    fields: Object.freeze(['model_id']),
+  }),
+  Object.freeze({
+    action: 'admin.llm_model_unblocked', namespace: 'admin', severity: 'normal',
+    readAudit: 'not_required', labelKey: 'audit.action.admin.llm_model_unblocked',
+    fields: Object.freeze(['model_id']),
+  }),
+  Object.freeze({
+    action: 'admin.llm_budget_updated', namespace: 'admin', severity: 'normal',
+    readAudit: 'not_required', labelKey: 'audit.action.admin.llm_budget_updated',
+    // 额度是本地 DB 写（金额可记、非凭据）；`previous_*` 让「改了什么」可读出旧值（§3 新旧值口径）。
+    fields: Object.freeze(['budget_usd', 'budget_period', 'previous_budget_usd', 'previous_budget_period']),
+  }),
 ]);
 
 /** `admin.git_host_created` → `ADMIN_GIT_HOST_CREATED`（点号转下划线后大写）。 */

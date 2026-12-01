@@ -442,3 +442,39 @@ export async function audit(pool, { actorId = null, action, target = '', details
     [actorId, action, target, JSON.stringify(details)],
   );
 }
+
+/**
+ * 类 3（远端网关类，`docs/design/admin-audit.md` §5）的审计写入口：
+ * **远端已生效而账可能缺**——这是**唯一**允许这种形状的类别。
+ *
+ * 为什么存在：llm providers / models / block-unblock / budget 写的是远端 LiteLLM（或本地 binding），
+ * 远端改动无法与本地审计同事务，也无法回滚。回 500 会让管理员以为没改成、反复重试（provider 名
+ * 唯一约束会撞）。所以口径是：**远端成功 → 尽力补一条本地审计**；失败 **retry 1 次**；仍失败则记
+ * `log.error('audit_write_failed', {action, target, error})` 并**不抛**（继续返回业务成功）。
+ * 与类 1/类 2 的「同事务、审计失败即回滚」相反：这里是「best-effort + 可观测」，**不再** `.catch(() => {})` 静默。
+ *
+ * ⚠ 两条红线：
+ *   - 这是**唯一**允许「远端已生效而账可能缺」的类别——不许静默（必留 error 级日志）；
+ *   - 写侧**禁止**再在本函数外复制一份 try/catch（retry / error 日志的口径只在这里有一份）。
+ *
+ * `log` 是 console-like（`{ log, error }`，`createServer({ log = console })`）；用 `log?.error?.()` 兼容缺位。
+ */
+export async function auditBestEffort(pool, log, { actorId = null, action, target = '', details = {} } = {}) {
+  const payload = { actorId, action, target, details };
+  try {
+    await audit(pool, payload);
+    return;
+  } catch (firstErr) {
+    try {
+      await audit(pool, payload); // retry 1 次
+      return;
+    } catch (retryErr) {
+      log?.error?.('audit_write_failed', {
+        action,
+        target,
+        error: retryErr?.message ?? String(retryErr),
+      });
+      // 不抛：远端已生效，账缺了靠 error 日志 + 覆盖闸 + 定期对账兜底（§5）。
+    }
+  }
+}
