@@ -1992,6 +1992,24 @@ async function handleAdminApi(req, res, ctx, url) {
   const { pathname } = url;
   const session = await requireAdmin(req, ctx); // 所有 /api/admin/* 端点统一先鉴权
 
+  // issue #981 ②/⑦：凭据轮换/撤销、条目配置更新后**立即**失效该 slug 的常驻 MCP 进程。
+  // hub 解析口径与 `/api/internal/mcp/tools/call` 那处一致（`ctx.mcpHub` 注入优先，否则共享单例）。
+  // ⚠ 必须定义在**本函数最前面**：下面的 market 条目 PUT 在凭据面之前就会用到它，
+  // 而 `const` 有 TDZ ⇒ 放到后面会让那条路 ReferenceError（不是「未定义」，是「还没初始化」）。
+  const invalidateMcpSlug = async (slug, why) => {
+    try {
+      const hub = ctx.mcpHub ?? mcpHubLib.getSharedMcpHub({
+        pool: ctx.pool,
+        log: (level, msg, fields) => ctx.log?.[level ?? 'info']?.(`[mcp-hub] ${msg} ${JSON.stringify(fields ?? {})}`),
+      });
+      await hub.invalidate(slug, { why });
+    } catch (err) {
+      // 评审必修④：**凭据/条目已经写成功了**，失效失败不能把 200 变成 500（客户端会以为没写进去、
+      // 重试写一次）。这里只记 warn（不含凭据值），降级事实留给管理面 health 看。
+      ctx.log?.warn?.(`[mcp-hub] invalidate 失败 slug=${slug} why=${why}：${String(err?.message ?? err)}`);
+    }
+  };
+
   // ---- issue #586：「关于」面板（平台自述的版本三格）------------------------------------
   // **只读、零副作用、零新错误码**：读镜像里烘的 build-info.json（前两格）+ `containers.agent_version`
   // （第三格，派生副本）。存在的理由就是本单的事故：三个版本号此前**只在人脑里分开**，
@@ -2892,6 +2910,10 @@ async function handleAdminApi(req, res, ctx, url) {
       requireJson(req);
       const body = await readJsonBody(req, market.BUNDLE_MAX_BODY_BYTES);
       const item = await market.updateItem({ pool: ctx.pool, actorId: session.user.id, itemId, fields: body });
+      // issue #981 ⑦：mcp 条目的 manifest/命令/参数变了 ⇒ 已启动的进程还按旧 spec 跑，必须失效。
+      // 评审必修③：失效是「安全方向」的收尾（不能让旧凭据/旧 spec 的进程继续跑），**必须排在写审计之前**：
+      // 审计抛错不能短路失效，否则账已成功、进程还是旧的。
+      if (item.kind === 'mcp') await invalidateMcpSlug(item.slug, '条目配置已更新');
       await auth.audit(ctx.pool, {
         actorId: session.user.id,
         action: 'admin.capability_updated',
@@ -2928,6 +2950,7 @@ async function handleAdminApi(req, res, ctx, url) {
         slug, slot, value: body?.value, pool: ctx.pool, actorId: session.user.id,
         credsDir: ctx.config?.mcpCredsDir ?? null,
       });
+      await invalidateMcpSlug(slug, '凭据已轮换');   // issue #981 ②：轮换立即失效旧进程
       return sendJson(res, 200, out);   // {ok:true,set:true}，**不含值**
     }
     if (req.method === 'DELETE') {
@@ -2936,6 +2959,7 @@ async function handleAdminApi(req, res, ctx, url) {
         slug, slot, pool: ctx.pool, actorId: session.user.id,
         credsDir: ctx.config?.mcpCredsDir ?? null,
       });
+      await invalidateMcpSlug(slug, '凭据已撤销');   // issue #981 ②：撤销立即失效旧进程
       return sendJson(res, 200, out);   // {ok:true,set:false}
     }
     throw new HttpError(405, 'method_not_allowed', 'method not allowed');
