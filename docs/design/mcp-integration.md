@@ -446,7 +446,8 @@ idle ──list/call 需要元数据或调用──▶ starting ──握手成�
 
 - **`transport:'hub'` 是 runner 侧的调用路由，不是平台子进程的协议**：物化器不向 FDE 带 `command/args/url`，FDE 只发 `tools/call`；
 - **`cwd` 当前是继承值**：`mcp-hub.js` 的 `spawn` 没显式传 `cwd`（继承 portal 进程的 cwd）。要在 spec 里写 `cwd`，得先让 portal 显式传；
-- **形态③ 当前只支持 stdio**：`resident='platform'` + `transport='http'` 现在能过字段校验、也会被物化成 `hub`，但 hub 只认 stdio ⇒ 这是个**已知缺口**（见 §6.9.5 第 4 条），不是设计意图；
+- **形态③ 当前只支持 stdio**：hub 只认 stdio，`resident='platform'` + `transport='http'` 已由**校验层当场拒**（`409 capability_kind_unsupported`，
+  部分更新按合并后的 manifest 判；issue #981 ① / §6.9.5 第 4 条）；这是设计意图，不是缺口；
 - 凭据只以**对应注入面**进入（stdio ⇒ env；HTTP ⇒ header），**不落盘、不进日志、不回显**。
 
 ### 6.9.3 key 规则（这是**注入正确性**，不是策略）

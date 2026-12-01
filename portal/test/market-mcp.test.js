@@ -657,6 +657,38 @@ test('#946③ 格b DB 无槽位 ⇒ 允许切 platform，且 manifest.resident=p
   assert.equal(pool.items.find((x) => x.id === it.id).manifest.resident, 'platform');
 });
 
+// ---------------------------------------------------------------------------
+// #981①（评审补盲区）：**部分更新**只改一侧也必须拒——判据落在 `updateItem` 合并后的 manifest 上。
+// 只测 `validateMcpFields` 会漏掉这条：请求里两个字段根本不同时出现（一个来自请求、一个来自库里）。
+// ---------------------------------------------------------------------------
+test('#981① 已发布的 http 条目，PUT 只把 resident 改成 platform ⇒ 409（合并后 platform+http）', async () => {
+  const pool = new McpFake();
+  const it = await publishItem({ pool, fields: MCP_FIELDS('h1', {
+    // http 传输只允许 inject ∈ header（stdio 的 env 槽位在这里不合法）⇒ 这一格用空槽位
+    transport: 'http', url: 'https://x.test/mcp', command: undefined, args: undefined, slots: [],
+  }) });
+  const err = await expectErr(updateItem({ pool, itemId: it.id, fields: { resident: 'platform' } }));
+  assert.equal(err.code, 'capability_kind_unsupported', `应报 capability_kind_unsupported，实际 ${err.code}`);
+  assert.equal(err.httpStatus, 409);
+  assert.equal(err.details?.field, 'transport', 'details.field 要点名 transport（是它没有 hub 实现）');
+  assert.notEqual(pool.items.find((x) => x.id === it.id).manifest.resident, 'platform', '被拒 ⇒ 不该写库');
+});
+
+test('#981① 已发布的 platform 条目，PUT 只把 transport 改成 http ⇒ 409（合并后 platform+http）', async () => {
+  const pool = new McpFake();
+  const it = await publishItem({ pool, fields: MCP_FIELDS('h2', { slots: [] }) });
+  await updateItem({ pool, itemId: it.id, fields: { resident: 'platform' } });
+  assert.equal(pool.items.find((x) => x.id === it.id).manifest.resident, 'platform', '前置：已切 platform');
+  const cur = pool.items.find((x) => x.id === it.id).version;
+  const err = await expectErr(updateItem({ pool, itemId: it.id, fields: {
+    transport: 'http', url: 'https://x.test/mcp', command: undefined, args: undefined,
+    version: `${cur}-bump`,   // 改 transport 本来就必须 bump version，否则先撞另一条校验
+  } }));
+  assert.equal(err.code, 'capability_kind_unsupported', `应报 capability_kind_unsupported，实际 ${err.code}`);
+  assert.equal(err.httpStatus, 409);
+  assert.equal(pool.items.find((x) => x.id === it.id).manifest.transport, 'stdio', '被拒 ⇒ manifest 不该被改成 http');
+});
+
 test('#946③ 格c 已是 platform，只改 summary（不给 resident）⇒ manifest.resident 仍是 platform', async () => {
   const pool = new McpFake();
   const it = await publishItem({ pool, fields: MCP_FIELDS('gc', { slots: [] }) });
