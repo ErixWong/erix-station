@@ -68,9 +68,11 @@ export const AUDIT_ACTIONS = Object.freeze([
   Object.freeze({
     action: 'admin.llm_provider_created', namespace: 'admin', severity: 'normal',
     readAudit: 'not_required', labelKey: 'audit.action.admin.llm_provider_created',
-    // `credential_keys` 只列 credential_values 的**键名**；值（api_key 等）绝不入账。`enabled` 可能为 null
-    // （LiteLLM credential 无启停语义，body 没带就是 null）。
-    fields: Object.freeze(['name', 'base_url', 'enabled', 'credential_keys']),
+    // `credential_keys` 只列 credential_values 的**键名**；值（api_key 等）绝不入账。
+    // `base_url_host` 只到 host（`new URL(...).host`）：`base_url` 是全自由串，userinfo / query 都是合法的
+    // （`https://user:pass@host/v1?token=…`），整串入账就是把凭据记进审计。不可解析 / 未传 ⇒ null。
+    // **没有 `enabled`**：LiteLLM credential 无启停语义（`llm.createProvider` 根本不读这个字段）。
+    fields: Object.freeze(['name', 'base_url_host', 'credential_keys']),
   }),
   Object.freeze({
     action: 'admin.llm_provider_updated', namespace: 'admin', severity: 'normal',
@@ -88,12 +90,16 @@ export const AUDIT_ACTIONS = Object.freeze([
     action: 'admin.llm_model_created', namespace: 'admin', severity: 'normal',
     readAudit: 'not_required', labelKey: 'audit.action.admin.llm_model_created',
     // `call_name` = 数据面调用名（顶层 `model_name`，#296 口径）；**不记任何 api key / 凭据**。
-    fields: Object.freeze(['model_id', 'provider_id', 'call_name', 'enabled']),
+    // `call_name` / `provider_id` / `blocked` 均取**创建结果**（不是请求体）：`createModel` 会 trim 模型名，
+    // 且调用方给了 `litellm_params` 时请求里的 `provider_id` 不会被采纳成凭据名——记请求体就是记错值。
+    // `blocked` 是事实值 `model_info.blocked ?? null`（不用 `!blocked` 反推：`model_info` 缺失时那会记出一个编造的 true）。
+    fields: Object.freeze(['model_id', 'provider_id', 'call_name', 'blocked']),
   }),
   Object.freeze({
     action: 'admin.llm_model_updated', namespace: 'admin', severity: 'normal',
     readAudit: 'not_required', labelKey: 'audit.action.admin.llm_model_updated',
-    fields: Object.freeze(['model_id', 'provider_id', 'call_name', 'enabled']),
+    // 与 created 同口径：`blocked` 取 `model_info.blocked ?? null`（事实值，读不到不猜）。
+    fields: Object.freeze(['model_id', 'provider_id', 'call_name', 'blocked']),
   }),
   Object.freeze({
     action: 'admin.llm_model_deleted', namespace: 'admin', severity: 'normal',

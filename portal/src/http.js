@@ -1848,6 +1848,26 @@ async function requireAdmin(req, ctx) {
 }
 
 /**
+ * 审计用的 `base_url` 投影：**只留 host**（含端口），整串 URL 不入账。
+ *
+ * 为什么不能直接记 `body.base_url`：它是调用方自由填写的字符串，而 userinfo / query 是
+ * 完全合法的位——`https://user:pass@host/v1?token=abc` 里就带着凭据。整串入账 = 把凭据
+ * 写进 `audit_log.details`，直接撞 §3「凭据值永不入 details」那条红线（provider created 本来
+ * 只打算记 `credential_keys` 键名）。host 是「打到哪台机器」的形状信息，不携带凭据。
+ *
+ * 取 `new URL(value).host`（= hostname + 端口）：userinfo、path、query、fragment 一律丢掉。
+ * 未传 / 非字符串 / 非空但**不可解析**（例如写成了裸 `host:443`）⇒ `null`：不拿猜的值当事实。
+ */
+function auditBaseUrlHost(value) {
+  if (typeof value !== 'string' || !value.trim()) return null;
+  try {
+    return new URL(value.trim()).host || null;
+  } catch {
+    return null;
+  }
+}
+
+/**
  * #736：管理台代 FDE 签发 / 列表 / 吊销 API 令牌（§2.13）。
  * 只有 admin 能签（代 FDE）；目标用户按 login 解析，查不到 404。
  * 审计只记 `{token_id, name, user}`，绝不含 hash/明文。列表不审计。
@@ -2063,8 +2083,11 @@ async function handleAdminApi(req, res, ctx, url) {
       const body = await readJsonBody(req);
       const provider = await llm.createProvider(ctx.llmGateway, body);
       // §5 类3：远端 credential 已建 ⇒ 尽力补一条本地审计（auditBestEffort，不阻断、失败留 error 日志）。
-      // 值面只记形状：name/base_url/enabled + `credential_keys`（**只列 body.credential_values 的键名**，
-      // 值（api_key 等）绝不入账）。target/details.name = createProvider 注册的 credential 名（与后续 URL 同源）。
+      // 值面只记形状：name / `base_url_host`（只到 host，见 `auditBaseUrlHost`）+ `credential_keys`
+      // （**只列 body.credential_values 的键名**，值（api_key 等）绝不入账）。target/details.name = createProvider
+      // 注册的 credential 名（与后续 URL 同源）。
+      // **不记 `enabled`**：`llm.createProvider` 根本不读这个字段（LiteLLM credential 无启停语义），
+      // 从请求体抄进来就是把「前端传了什么」记成「系统是什么状态」——本来就不存在的值，记了是编造。
       const providerName = String(body?.credential_name ?? body?.name ?? '').trim();
       await auth.auditBestEffort(ctx.pool, ctx.log, {
         actorId: session.user.id,
@@ -2072,8 +2095,7 @@ async function handleAdminApi(req, res, ctx, url) {
         target: providerName,
         details: {
           name: providerName,
-          base_url: body?.base_url ?? null,
-          enabled: body?.enabled ?? null,
+          base_url_host: auditBaseUrlHost(body?.base_url),
           credential_keys: Object.keys(body?.credential_values ?? {}),
         },
       });
@@ -2125,7 +2147,17 @@ async function handleAdminApi(req, res, ctx, url) {
       provider_id: providerId,
     });
     // §5 类3：远端 model 已建 ⇒ 尽力补审计。target = model id（createModel 返回网关原始 created，id 取 model_info.id??id）。
-    // details 只记标量真值（provider/call_name/enabled）；call_name = 数据面调用名（顶层 model_name，#296）；**不记任何 api key/凭据**。
+    // details 只记标量真值；**不记任何 api key/凭据**。
+    //
+    // ⚠ 三个值一律从**创建结果**取，不从请求体取（`createModel` 返回的是网关原始 `created`，**不走** `toModel` 映射）：
+    //   - `call_name` ← `model.model_name`（顶层）：`createModel` 发出去的是 `modelName.trim()`，请求体里可能带空白，
+    //     记账要的是**真落到网关的那个名**（#296：数据面就认它）。
+    //   - `provider_id` ← `model.litellm_params.litellm_credential_name`（原始形状上的凭据名路径）：
+    //     `createModel` 只在 `input.litellm_params == null` 时才用 `input.provider_id` 当凭据名；调用方给了
+    //     `litellm_params` 时请求里的 `provider_id` **根本没被采纳** ⇒ 记它就是记一个错值。网关没回该键
+    //     才退 `providerId`（路径参，至多是「我们请的是谁」）。
+    //   - `blocked` ← `model.model_info.blocked ?? null`：之前写的是 `!(blocked === true)`，`model_info`
+    //     缺失时会记出一个编造的 `true`（「没挡」是猜的，不是读到的）⇒ 改记**事实值**，读不到就是 null。
     const createdModelId = model?.model_info?.id ?? model?.id ?? null;
     await auth.auditBestEffort(ctx.pool, ctx.log, {
       actorId: session.user.id,
@@ -2133,9 +2165,9 @@ async function handleAdminApi(req, res, ctx, url) {
       target: String(createdModelId ?? ''),
       details: {
         model_id: createdModelId,
-        provider_id: providerId,
-        call_name: body?.model_name ?? body?.model_id ?? null,
-        enabled: !(model?.model_info?.blocked === true),
+        provider_id: model?.litellm_params?.litellm_credential_name ?? providerId,
+        call_name: model?.model_name ?? null,
+        blocked: model?.model_info?.blocked ?? null,
       },
     });
     return sendJson(res, 201, { model });
@@ -2164,6 +2196,7 @@ async function handleAdminApi(req, res, ctx, url) {
       }
       // §5 类3：远端 model 已改 ⇒ 尽力补审计（在改名对账之后、返回之前）。target = model id（路径参）。
       // details 取 updateModel 回的 toModel 标量真值（已 redactCredential，无凭据）；call_name = model_name。
+      // `blocked` 同样取**事实值** `model_info.blocked ?? null`（与 created 同口径；`model_info` 缺时不猜）。
       await auth.auditBestEffort(ctx.pool, ctx.log, {
         actorId: session.user.id,
         action: ACTIONS.ADMIN_LLM_MODEL_UPDATED,
@@ -2172,7 +2205,7 @@ async function handleAdminApi(req, res, ctx, url) {
           model_id: model?.id ?? modelId,
           provider_id: model?.provider_id ?? null,
           call_name: model?.model_name ?? null,
-          enabled: model?.enabled ?? null,
+          blocked: model?.model_info?.blocked ?? null,
         },
       });
       return sendJson(res, 200, { model });
