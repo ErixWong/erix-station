@@ -872,6 +872,65 @@ test('admin 用户管理：开户重试只重排 failed，running 返回 409，�
   }
 });
 
+// 必修1（三轮 fail-closed）：只有真的重排（UPDATE → state='pending'）才记重试审计；no-op（返回原状态、无 UPDATE）不记账。
+test('必修1 三轮：onboarding 重试真重排(→pending)记一条 admin.onboarding_retried，no-op(→done)不记账', async () => {
+  // 真重排：failed → UPDATE state='pending' ⇒ 记一笔。
+  const t = await startAdminServer();
+  try {
+    const H = { cookie: t.cookie, 'content-type': 'application/json' };
+    t.pool.onboardings.push({
+      fde_id: FDE_USER.id, state: 'failed',
+      steps: { provision: { state: 'failed', error: 'docker unavailable' }, materialize: { state: 'pending' } },
+      last_error: 'docker unavailable', attempt: 1,
+    });
+    const res = await fetch(`${t.base}/api/admin/users/${FDE_USER.id}/onboard/retry`, { method: 'POST', headers: H });
+    assert.equal(res.status, 200);
+    assert.equal((await res.json()).onboarding.state, 'pending');
+    const retried = t.pool.audit.filter((e) => e.action === 'admin.onboarding_retried');
+    assert.equal(retried.length, 1, `真重排应写一条 admin.onboarding_retried，实际 ${retried.length}`);
+  } finally {
+    await t.close();
+  }
+
+  // no-op：done（非 failed、无 llm-binding 失败）⇒ retryOnboarding 原样返回 done、没有 UPDATE ⇒ 不记账。
+  const t2 = await startAdminServer();
+  try {
+    const H = { cookie: t2.cookie, 'content-type': 'application/json' };
+    t2.pool.onboardings.push({
+      fde_id: FDE_USER.id, state: 'done',
+      steps: { provision: { state: 'done' }, materialize: { state: 'done' } },
+      last_error: null, attempt: 1,
+    });
+    const res = await fetch(`${t2.base}/api/admin/users/${FDE_USER.id}/onboard/retry`, { method: 'POST', headers: H });
+    assert.equal(res.status, 200);
+    assert.equal((await res.json()).onboarding.state, 'done', 'no-op 原样返回 done');
+    assert.equal(t2.pool.audit.filter((e) => e.action === 'admin.onboarding_retried').length, 0,
+      'no-op 不是变更 ⇒ 不写审计');
+  } finally {
+    await t2.close();
+  }
+});
+
+test('必修1 三轮：offboarding 重试 no-op（非 failed → 原状态）不记 admin.offboarding_retried', async () => {
+  const { base, cookie, pool, close } = await startAdminServer({
+    seed: {
+      offboardings: [{
+        fde_id: FDE_USER.id, fde_name: FDE_USER.fde_name, state: 'done',
+        steps: { 'stop-container': { state: 'done' } }, last_error: null, workspace_purge_after: null,
+      }],
+    },
+  });
+  try {
+    const res = await fetch(`${base}/api/admin/users/${FDE_USER.id}/offboarding/retry`, { method: 'POST', headers: { cookie } });
+    assert.equal(res.status, 200);
+    assert.equal((await res.json()).offboarding.state, 'done', 'no-op 原样返回原状态');
+    assert.equal(pool.audit.filter((e) => e.action === 'admin.offboarding_retried').length, 0,
+      'offboarding no-op 不是变更 ⇒ 不写审计');
+  } finally {
+    await close();
+  }
+});
+
 test('admin 用户管理：PATCH 更新资料并在禁用时吊销会话；重新启用清空 disabled_at', async () => {
   const { base, cookie, pool, close } = await startAdminServer();
   pool.sessions.push(

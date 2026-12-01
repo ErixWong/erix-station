@@ -2382,15 +2382,19 @@ async function handleAdminApi(req, res, ctx, url) {
       if (result.state === 'running') {
         throw new admin.AdminError('onboarding_running', '开户任务正在运行', { httpStatus: 409, en: 'the onboarding task is already running' });
       }
-      // 必修1：retryOnboarding 确实 UPDATE fde_onboarding SET state='pending'（真写库）⇒ 成功返回后记一笔 best-effort。
-      // target 取 login；resolveLoginForAudit 已内建「查不到/抛错 ⇒ String(userId)」回退（见本文件 resolveLoginForAudit），无需再手写回退。
-      const retriedLogin = await resolveLoginForAudit(ctx.pool, userId);
-      await auth.auditBestEffort(ctx.pool, ctx.log, {
-        actorId: session.user.id,
-        action: ACTIONS.ADMIN_ONBOARDING_RETRIED,
-        target: retriedLogin,
-        details: { state: result.state },
-      });
+      // 必修1（三轮 fail-closed）：retryOnboarding **真的重排**才 UPDATE ... SET state='pending' ⇒ 返回值 state==='pending'；
+      //   no-op（原状态非 failed 且无 llm-binding 失败）直接返回**原状态、没有 UPDATE、没有任何变更** ⇒ 不记账
+      //   （no-op 不是变更，不记账）。running 已在上方抛 409。故仅当 result.state === 'pending' 才记这笔 best-effort。
+      // target 取 login；resolveLoginForAudit 已内建「查不到/抛错 ⇒ String(userId)」回退（见本文件 resolveLoginForAudit）。
+      if (result.state === 'pending') {
+        const retriedLogin = await resolveLoginForAudit(ctx.pool, userId);
+        await auth.auditBestEffort(ctx.pool, ctx.log, {
+          actorId: session.user.id,
+          action: ACTIONS.ADMIN_ONBOARDING_RETRIED,
+          target: retriedLogin,
+          details: { state: result.state },
+        });
+      }
       return sendJson(res, 200, { onboarding: result });
     }
     if (action === 'offboarding/retry' && req.method === 'POST') {
@@ -2403,15 +2407,19 @@ async function handleAdminApi(req, res, ctx, url) {
       if (result.state === 'running') {
         throw new admin.AdminError('offboarding_running', '下线任务正在运行', { httpStatus: 409, en: 'the offboarding task is already running' });
       }
-      // 必修1：retryOffboarding 确实 UPDATE fde_offboarding SET state='pending'（真写库）⇒ 成功返回后记一笔 best-effort。
+      // 必修1（三轮 fail-closed）：retryOffboarding **真的重排**才 UPDATE ... SET state='pending' ⇒ 返回值 state==='pending'；
+      //   no-op（原状态非 failed）直接返回**原状态、没有 UPDATE、没有任何变更** ⇒ 不记账（no-op 不是变更，不记账）。
+      //   running 已在上方抛 409。故仅当 result.state === 'pending' 才记这笔 best-effort。
       // target 取 login；resolveLoginForAudit 已内建 String(userId) 回退（见本文件 resolveLoginForAudit）。
-      const retriedLogin = await resolveLoginForAudit(ctx.pool, userId);
-      await auth.auditBestEffort(ctx.pool, ctx.log, {
-        actorId: session.user.id,
-        action: ACTIONS.ADMIN_OFFBOARDING_RETRIED,
-        target: retriedLogin,
-        details: { state: result.state },
-      });
+      if (result.state === 'pending') {
+        const retriedLogin = await resolveLoginForAudit(ctx.pool, userId);
+        await auth.auditBestEffort(ctx.pool, ctx.log, {
+          actorId: session.user.id,
+          action: ACTIONS.ADMIN_OFFBOARDING_RETRIED,
+          target: retriedLogin,
+          details: { state: result.state },
+        });
+      }
       return sendJson(res, 200, { offboarding: result });
     }
     if (action === 'reset-password' && req.method === 'POST') {
@@ -5820,8 +5828,10 @@ async function auditLoginSuccess(pool, user, method) {
  * 要与 `auth.login_success` 同形（= login）才能被读侧一起筛。这里 best-effort 取一下 login；
  * **取不到就回退成 `String(userId)`，绝不报错**——审计查不到 target 不能把一次 401 拖成 500。
  *
- * 已知不一致：回退 `String(userId)` 会让失败行 target 与成功行（= login）不同形。
- * 仅在「DB 查不到 / 抛错」时出现，而那种情况下审计写入本身大概率也失败，实际影响极小。
+ * 已知不一致（保留现状，已评审）：这条 best-effort SELECT 与后面的审计 INSERT 是两条独立查询；
+ * 当 users 查不到 / 抛错时回退 `String(userId)`，会让该行 target 与成功行（= login）不同形。
+ * 这种不一致**只可能来自 lookup 本身**（DB 通常还活着 ⇒ 审计 INSERT 往往照样成功），并非「审计大概率也失败」；
+ * 影响是那一行按 login 筛不到、按 UUID 形态留存，可接受，故保留这次额外查询不删。
  */
 async function resolveLoginForAudit(pool, userId) {
   try {
