@@ -5,6 +5,9 @@ import { enqueueMaterializeChange, enqueueRouteChange } from './outbox.js';
 import { removeFdeContainer, removeFdeNetwork, createDockerClient, withFdeProvisioningLock } from './provisioner.js';
 import { revokeFdeLlmConfigTx } from './llm.js';
 import { removeGitCredentialFile } from './git-credential.js';
+// issue #1001：复用 admin.js 的「最后一名 active admin」advisory 锁与 WHERE 护栏（同一把锁）。
+// 循环依赖（admin.js↔offboarding.js）安全：两个导出都是函数声明、只在调用时取。
+import { lockLastAdminGuard, lastAdminGuardSql } from './admin.js';
 import { assertSafePath } from './fsutil.js';
 import { validateFdeName } from './projects.js';
 import { disableGiteaAccount } from './git-mint.js';
@@ -173,11 +176,36 @@ async function saveFailure(pool, fdeId, stepName, value, error) {
 }
 
 async function disableUser(pool, fdeId) {
-  await pool.query(
-    `UPDATE users SET status = 'disabled', disabled_at = COALESCE(disabled_at, now())
-      WHERE id = $1`,
-    [fdeId],
-  );
+  // issue #1001：下线把用户置 disabled ⇒ 若目标恰为最后一名 active admin，就会清空集合。
+  // 只把「第一条 UPDATE 及其护栏」包进事务（事务内先取同一把 advisory 锁，在任何判定之前）。
+  // ⚠ 后面的删 session / 删 pending / 取消 runs 保持原样（独立的 pool.query）：它们本就
+  //   不在同一事务、也非同一原子单元（即使本次 UPDATE 被护栏拦下报错，这些清理语句本来
+  //   就不会跑到），不顺手并入同一事务，以免扩大回滚副作用面。
+  // ⚠ 重试路径：`retryOffboarding` 把 failed 置回 pending 后重跑 step 机，disable-user 一步会**再次
+  //   走本函数** ⇒ 同样受新护栏保护。（admin.js:403-406 只挡 pending/running，failed 可被重激活——
+  //   那个越权重试用例超出本单范围，#1001 不修；但无论初次还是重试，disableUser 都会被拦住。）
+  await withTransaction(pool, async (client) => {
+    await lockLastAdminGuard(client);
+    const r = await client.query(
+      `UPDATE users SET status = 'disabled', disabled_at = COALESCE(disabled_at, now())
+        WHERE id = $1 ${lastAdminGuardSql('users')}
+        RETURNING id`,
+      [fdeId],
+    );
+    // 0 行：护栏把目标过滤掉，或用户行根本不存在（原本就是幂等 no-op）。同事务补判定区分二者：
+    // 目标此刻确为唯一 active admin ⇒ 抛 last_admin（offboarding 无专错类，按本文件惯例 plain
+    // Error + .code/.httpStatus；本事务回滚 ⇒ status 仍为 active）。
+    if (r.rows.length === 0) {
+      const still = await client.query(`SELECT role, status FROM users WHERE id = $1`, [fdeId]);
+      if (still.rows[0]?.role === 'admin' && still.rows[0]?.status === 'active') {
+        const err = new Error('this is the last active administrator, so offboarding (disabling) this account would leave no one in the admin console');
+        err.code = 'last_admin';
+        err.httpStatus = 409;
+        err.details = { userId: fdeId };
+        throw err;
+      }
+    }
+  });
   await pool.query(`DELETE FROM login_sessions WHERE user_id = $1`, [fdeId]);
   await pool.query(`DELETE FROM login_pending WHERE user_id = $1`, [fdeId]);
   await pool.query(

@@ -24,6 +24,9 @@ import { broadcastRevoke, drainQueueAfterRun, runEndPartialKeys, retirePartialBu
 import { buildJailBinds, JAIL_MOUNTS, JAIL_RUN_CWD_HOST_SUFFIXES } from '../shared/jail-mounts.js';
 import { revokeFdeLlmConfigTx, syncFdeLlmBindingOnOnboard } from './llm.js';
 import { removeGitCredentialFile, setGitCredential, platformCredentialPresent, migrateLegacyCredential } from './git-credential.js';
+// issue #1001：复用 admin.js 的「最后一名 active admin」advisory 锁与 WHERE 护栏（同一把锁）。
+// 循环依赖（admin.js→offboarding.js→provisioner.js→admin.js）安全：两个导出都是函数声明、只在调用时取。
+import { lockLastAdminGuard, lastAdminGuardSql } from './admin.js';
 import { mintGitAccount } from './git-mint.js';
 import { attachLoopWatch, envInt, idleDelayMs, MAX_BACKOFF_MS_SAFE, sleepCancellable } from './loop-timing.js';
 // #677 P3 第六批：对账的空闲退避上限是**现读**的（不是启动快照）。
@@ -1068,6 +1071,24 @@ export async function reconcileOnce(pool, config, { docker, log = console } = {}
   return stats;
 }
 
+// issue #1001：provisioner 以前无事务助手（所有写走 pool.query）。只为「最后一名 active admin」
+// 护栏引入与仓内既有实现（market.js / offboarding.js）**同形**的 withTransaction——只包下面那一条
+// UPDATE，**不把整个 onboardFde 流程包进事务**（副作用面太大）。
+async function withTransaction(pool, work) {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const out = await work(client);
+    await client.query('COMMIT');
+    return out;
+  } catch (e) {
+    try { await client.query('ROLLBACK'); } catch { /* 连接已断，回滚失败不改写原始错误 */ }
+    throw e;
+  } finally {
+    client.release();
+  }
+}
+
 /** onboarding：分配子网（IPAM）→ 可选配置 Git host → 建网络 + 容器。幂等。 */
 export async function onboardFde(pool, config, {
   fdeName, gitHostId = null, previousTokenRef = null, docker, log = console,
@@ -1246,7 +1267,29 @@ export async function onboardFde(pool, config, {
           await pool.query(`UPDATE users SET status = 'active' WHERE id = $1 AND status = 'awaiting_credential'`, [userId]);
           accountStatus = 'active';
         } else {
-          await pool.query(`UPDATE users SET status = 'awaiting_credential' WHERE id = $1 AND status = 'active'`, [userId]);
+          // issue #1001：active→awaiting_credential 会把 active admin 集合减一人 ⇒ 需护栏。
+          // 本条以前不在事务里（pool.query）；只把这一条 UPDATE 及其护栏包进事务（不包整个流程）。
+          await withTransaction(pool, async (client) => {
+            await lockLastAdminGuard(client);
+            const r = await client.query(
+              `UPDATE users SET status = 'awaiting_credential'
+                WHERE id = $1 AND status = 'active' ${lastAdminGuardSql('users')}
+                RETURNING id`, [userId]);
+            // 0 行：护栏把目标过滤掉，或目标本就非 active（幂等）。同事务补判定区分二者：
+            // 目标此刻确为唯一 active admin ⇒ 抛 last_admin（provisioner 无专错类，按本文件惯例
+            // 用 plain Error + .code/.httpStatus；http 层 provision 端点会把它扫成 500 provision_failed，
+            // 但写已回滚、status 仍为 active——自锁死已在库层拦住）。
+            if (r.rows.length === 0) {
+              const still = await client.query(`SELECT role, status FROM users WHERE id = $1`, [userId]);
+              if (still.rows[0]?.role === 'admin' && still.rows[0]?.status === 'active') {
+                const err = new Error('this is the last active administrator, so aligning the git credential to awaiting_credential would leave no one in the admin console');
+                err.code = 'last_admin';
+                err.httpStatus = 409;
+                err.details = { userId };
+                throw err;
+              }
+            }
+          });
           accountStatus = 'awaiting_credential';
         }
       }

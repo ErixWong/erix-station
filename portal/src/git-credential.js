@@ -8,6 +8,9 @@ import {
   upsertGitCliConfig,
 } from './git-cli-config.js';
 import { enqueueMaterializeChange } from './outbox.js';
+// issue #1001：复用 admin.js 的「最后一名 active admin」advisory 锁与 WHERE 护栏（同一把锁，
+// 绝不另起）。循环依赖（admin.js↔git-credential.js）安全：两个导出都是函数声明、只在调用时取。
+import { lockLastAdminGuard, lastAdminGuardSql } from './admin.js';
 
 // #399：平台托管凭据从 FDE 可写的 `home/.git-credentials` 搬进平台独占目录：
 //   宿主 <userSpaceRoot>/<fde>/platform/git/credentials → 容器 /run/erix/git/credentials（ro bind）。
@@ -320,12 +323,32 @@ async function updateAssignedAccount(pool, fdeName, host, username, configured) 
           WHERE fde_id = $1 AND git_host_id = $2 AND token_ref IS NULL`,
         [row.fde_id, row.git_host_id, configured ? username : null],
       );
+      // issue #1001：只有 active→awaiting_credential（configured===false）会让 active admin 集合变小，
+      // 反方向（configured===true）只会把集合变大 ⇒ 只在缩集合方向取锁 + 拼护栏。
+      const shrinkSet = configured === false;
+      if (shrinkSet) {
+        // 取锁在任何判定之前（与 admin.js updateUser 同序）；复用同一把 advisory 锁。
+        await lockLastAdminGuard(client);
+      }
       const flipped = await client.query(
         `UPDATE users SET status = $2
           WHERE id = $1 AND status = $3
+          ${shrinkSet ? lastAdminGuardSql('users') : ''}
           RETURNING id`,
         [row.fde_id, configured ? 'active' : 'awaiting_credential', configured ? 'awaiting_credential' : 'active'],
       );
+      // issue #1001：护栏把目标行过滤掉 ⇒ 0 行。但 0 行在本路径**原本**就是「状态本就不是 $3」
+      // 的正常幂等路径，不能一律报错——只在「目标此刻确为唯一 active admin」时翻成 409 last_admin
+      // （补判定同事务内、取护栏刚拦下的那一行，与 admin.js 的选错误码回查同法）。
+      if (shrinkSet && flipped.rows.length === 0) {
+        const still = await client.query(`SELECT role, status FROM users WHERE id = $1`, [row.fde_id]);
+        if (still.rows[0]?.role === 'admin' && still.rows[0]?.status === 'active') {
+          throw new GitCredentialError('last_admin',
+            '这是最后一名 active 管理员，撤销/未配置凭据会把他移出 active admin 集合（管理台将无人可进）',
+            { en: 'this is the last active administrator, so removing the credential would move them out of the active admin set (no one would be left in the admin console)',
+              httpStatus: 409, details: { userId: row.fde_id } });
+        }
+      }
       // 仅「凭据到达且确实从 awaiting_credential 翻到 active」时补物化（同事务）。
       if (configured && flipped.rows.length > 0 && !materializeEnqueued.has(row.fde_id)) {
         await enqueueMaterializeChange(client, { fdeId: row.fde_id, op: 'upsert' });
