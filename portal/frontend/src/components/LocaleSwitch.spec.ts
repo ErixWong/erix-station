@@ -165,6 +165,18 @@ describe('#1009 seedLocaleCookie：启动把界面语言回写 cookie（三条�
     expect(readLocaleCookie()).toBe('en'); // 确实写了 locale
     expect(readLocaleChosenCookie()).toBe(false); // 但没碰 locale_chosen
   });
+
+  // 评审（copilot cp-2612020016-787kn2 建议①）：「不碰标记」只测了「原本没有」，挡不住
+  // 「顺手把已有标记清掉」这种变异——那会让「用户亲自选过语言」这条判据凭空失效
+  // （账号默认语言重新开始抢界面）。这里补上「已有标记必须原样留着」。
+  it('已有 locale_chosen 标记时，seedLocaleCookie 不把它清掉', () => {
+    setLocale('en', { fromUser: true }); // 用户真的点过开关 ⇒ 标记立起来
+    expect(readLocaleChosenCookie()).toBe(true);
+    clearLocaleCookie(); // 只清偏好，标记留着（模拟「偏好载体丢了、标记还在」）
+    seedLocaleCookie();
+    expect(readLocaleCookie()).toBe('en');
+    expect(readLocaleChosenCookie()).toBe(true); // 标记必须原样留着
+  });
 });
 
 // #828 P2：已登录时切换器顺手回写 PATCH /api/me/locale（失败静默）；未登录不发。
