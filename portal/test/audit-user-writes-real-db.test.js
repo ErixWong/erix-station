@@ -15,7 +15,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { createPgFixture, SKIP_WITHOUT_PG } from './pg-fixture.js';
-import { updateUser, writeUserCreatedAudit, createUser } from '../src/admin.js';
+import { deleteUser, updateUser, writeUserCreatedAudit, createUser } from '../src/admin.js';
 
 const URL_VALUE = (process.env.TEST_DATABASE_URL || '').trim();
 const SKIP = URL_VALUE ? false : SKIP_WITHOUT_PG;
@@ -160,6 +160,13 @@ test('真库（#986 A4 必修2）：两名 active admin 被并发各降级一个
       // 两个连接同时各把一名 admin 降级。updateUser 各自 pool.connect() 自开事务；
       // 事务级 advisory lock（LAST_ADMIN_LOCK_KEY）由 PG 强制串行：拿到锁者先提交，
       // 另一个的 UPDATE 语句快照读到「已没别的 active admin」⇒ WHERE 过滤 ⇒ 0 行 ⇒ 409 last_admin。
+      //
+      // ⚠ 诚实口径（三轮评审建议2）：**这条只验「该时序下的结果」，不是「锁机制必要性的证明」**。
+      //   并发调度不可控：去掉 advisory lock 后，updateUser 的 lastAdminGuard（EXISTS 写在 UPDATE 的
+      //   WHERE 里、共用语句快照）在该时序下也**可能**恰好拦住第二个（上一轮实测就是这种「仍绿」）——
+      //   那只能说明「这个具体交错下不变量没破」，不能反证锁可省。锁的**必要性**由**单测的顺序断言**
+      //   覆盖（`admin.test.js` #986 A4：advisory lock 必须出现在 UPDATE 之前、且带固定键位参数）；
+      //   本条的真库价值是「在真 PG 的 MVCC/行锁下，不变量确实不会被并发清空」这条端到端兜底。
       const settled = await Promise.allSettled([
         updateUser(pool, admin1, { role: 'fde' }, { actorId }),
         updateUser(pool, admin2, { role: 'fde' }, { actorId }),
@@ -178,5 +185,39 @@ test('真库（#986 A4 必修2）：两名 active admin 被并发各降级一个
       );
       assert.ok(stillAdmin.rows[0].n >= 1,
         `active admin 集合不得被并发清空（最后一名 admin 不变量），实剩 ${stillAdmin.rows[0].n}`);
+    });
+  });
+
+test('真库（#986 A4 必修）：两名 active admin 被并发各 deleteUser 对方 ⇒ 恰一个成功、一个 409 last_admin（deleteUser 与 updateUser 共用同一把锁）',
+  { skip: SKIP }, async () => {
+    await withFreshDb(async (pool) => {
+      // actor 必须是**非 admin**（否则 actor 自己也是 active admin ⇒ 库里剩三人、两条都合法成功）。
+      const actorId = await seedUser(pool, 'dlv', 'fde');
+      // 仅剩的两名 active admin：无 fde_name / 无资源 ⇒ deleteUser 走直接停用分支（非 offboarding）。
+      const adminCols = `INSERT INTO users (login, role, status) VALUES ($1, 'admin', 'active') RETURNING id`;
+      const admin1 = (await pool.query(adminCols, ['au986dl1'])).rows[0].id;
+      const admin2 = (await pool.query(adminCols, ['au986dl2'])).rows[0].id;
+
+      // 两个连接同时各把一名 admin 停用。deleteUser 各自 pool.connect() 自开事务；目标行 FOR UPDATE
+      // 锁的是**不同**行（互不阻塞）、self_delete 因 actor≠target 拦不住 ⇒ 全靠复用 updateUser 那把
+      // 事务级 advisory lock（LAST_ADMIN_LOCK_KEY）串行：拿到锁者先提交，另一个锁内 count 除自己外
+      // active admin 归 0 ⇒ 抛 last_admin ⇒ ROLLBACK，目标仍是 active。
+      const dl = (userId) => deleteUser(pool, {
+        actorId, userId, config: { userSpaceRoot: '/nonexistent-dl-legs' }, log: { warn() {} },
+      });
+      const settled = await Promise.allSettled([dl(admin1), dl(admin2)]);
+      const rejected = settled.filter((r) => r.status === 'rejected');
+      const fulfilled = settled.filter((r) => r.status === 'fulfilled');
+      assert.equal(fulfilled.length, 1, `应恰一个成功，实成 ${fulfilled.length}`);
+      assert.equal(rejected.length, 1, `应恰一个被拒，实拒 ${rejected.length}`);
+      assert.equal(rejected[0].reason?.code, 'last_admin',
+        `被拒的那个必须是 409 last_admin，实得 code=${rejected[0].reason?.code}`);
+      assert.equal(rejected[0].reason?.httpStatus, 409, 'last_admin 应是 409');
+
+      const stillAdmin = await pool.query(
+        `SELECT count(*)::int AS n FROM users WHERE role = 'admin' AND status = 'active'`,
+      );
+      assert.ok(stillAdmin.rows[0].n >= 1,
+        `active admin 集合不得被并发清空（deleteUser 侧），实剩 ${stillAdmin.rows[0].n}`);
     });
   });
