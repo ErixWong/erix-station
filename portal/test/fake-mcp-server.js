@@ -43,6 +43,19 @@ const HANG = has('hang');
 // 只延迟 `tools/call` 的回包；计数（`--counter`）仍在**收到帧那一刻** bump，所以「计数==1」能证明
 // 「帧确实发出去了」，而锁仍被占着——这正是 M2 排队过期用例要的窗口。
 const DELAY_MS = flag('delay-ms') == null ? 0 : Number(flag('delay-ms'));
+// issue #981 ⑥：`--flood-no-newline <bytes>` ⇒ 收到 `tools/call` 后灌 <bytes> 个 `'x'`、**不写换行也不回包**
+//（钉「拼帧缓冲超限 ⇒ mcp_frame_too_large」）。默认不传时行为逐字不变。
+// `COUNTER_HAD_HISTORY` 在**进程启动时**读一次 counter：首进程此时无历史 ⇒ 洪水；
+// 重启的新进程会看到首进程写的历史行 ⇒ 正常回包 ⇒ 证明 hub 是「回收 + 重起」而不是把条目毒死。
+const FLOOD_BYTES = flag('flood-no-newline') == null ? null : Number(flag('flood-no-newline'));
+const COUNTER_HAD_HISTORY = (() => {
+  if (!COUNTER) return false;
+  try {
+    return fs.readFileSync(COUNTER, 'utf8').trim() !== '';
+  } catch {
+    return false;
+  }
+})();
 const PROTOCOL = '2025-06-18';
 
 let calls = 0;
@@ -103,6 +116,12 @@ rl.on('line', (line) => {
     }
     calls += 1;
     bumpCounter(`call=${calls} tool=${tool}`);
+    // issue #981 ⑥：洪水模式（仅首进程，counter 无历史时）：灌 <bytes> 个 'x'、无换行、不回包，
+    // 让「拼帧缓冲超限」成为唯一的失败来源（bumpCounter 已同步落盘 ⇒ 重启的新进程能看到历史行）。
+    if (FLOOD_BYTES != null && !COUNTER_HAD_HISTORY) {
+      process.stdout.write('x'.repeat(FLOOD_BYTES));
+      return;
+    }
     if (CRED_SLOT) {
       const value = process.env[CRED_SLOT];
       if (OUTBOX) {

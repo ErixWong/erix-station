@@ -17,6 +17,7 @@ import {
   RESULT_INLINE_BYTES,
   STDIO_ENV_ALLOWLIST,
   STDERR_KEEP_BYTES,
+  MCP_MAX_FRAME_BYTES,
   appendStderrTail,
   buildStdioEnv,
   buildHttpHeaders,
@@ -97,7 +98,13 @@ function fakeStdioSpawn(behaviour = {}) {
           // 账上记的是**收到的帧**（请求与通知）：重试次数、握手顺序、取消通知全靠它数。
           frames.push(msg);
           const handled = behaviour.onRequest ? behaviour.onRequest(msg, send) : false;
-          if (!handled) defaultReply(msg, send);
+          // issue #981 ⑥：`behaviour.floodNoNewline` 非空时，收到 `tools/call` 后往 stdout 灌
+          // <bytes> 个 'x'、**不写换行也不回包**（直写 `stdout.write`，绕开会补换行的 `send`）。
+          if (!handled && msg.method === 'tools/call' && behaviour.floodNoNewline != null) {
+            stdout.write('x'.repeat(behaviour.floodNoNewline));
+          } else if (!handled) {
+            defaultReply(msg, send);
+          }
         }
         i = buf.indexOf('\n');
       }
@@ -750,4 +757,58 @@ test('#946 2b② hub 回包丢失 ⇒ 本地按 timeout_ms+5s 兜底报超时，
   assert.equal(n, 1, '只允许一次 hubCall（不重试）');
   assert.ok(dt >= 4_000, `本地兜底应是 timeout_ms+5s（≥ 4s），实为 ${String(dt)}ms`);
   await pool.closeAll();
+});
+
+// ---------------------------------------------------------------------------
+// #981⑥ 单帧字节上限（runner 侧 stdio 与 SSE 拼帧缓冲）
+// ---------------------------------------------------------------------------
+test('#981⑥ 常量钉死：MCP_MAX_FRAME_BYTES 恰为 8 MiB（与 portal 同名同值）', () => {
+  assert.equal(MCP_MAX_FRAME_BYTES, 8 * 1024 * 1024);
+});
+
+test('#981⑥ stdio：无换行的巨帧 ⇒ mcp_frame_too_large + 整组回收(SIGTERM) + 下次调用重起新 child', async () => {
+  const behaviour = { floodNoNewline: 131072 };   // 128 KiB 个 'x'，无换行、不回包
+  const srv = fakeStdioSpawn(behaviour);
+  const kills = [];
+  const client = createMcpClient({
+    server: stdioServer,
+    resolved: { values: { ECHO_PREFIX: 'P' } },
+    spawnImpl: srv.spawnImpl,
+    killImpl: (pid, sig) => { kills.push([pid, sig]); },
+    delay: () => Promise.resolve(),
+    maxFrameBytes: 64 * 1024,
+  });
+
+  // ① 第一次调用：拼帧缓冲超上限 ⇒ 以 mcp_frame_too_large 失败
+  const err = await client.callTool('echo', {}).then(() => null, (e) => e);
+  assert.ok(err, '洪水帧必须让调用失败，不得静默成功');
+  assert.equal(err.code, MCP_ERRORS.FRAME_TOO_LARGE,
+    `期望 mcp_frame_too_large，实得 ${String(err?.code)}：${String(err?.message ?? err)}`);
+
+  // ② 整组回收：假 child 收到过打向进程组的 SIGTERM（-pgid）
+  const pid1 = srv.children[0].pid;
+  assert.ok(kills.some(([p, s]) => s === 'SIGTERM' && p === -pid1),
+    `必须对进程组打 SIGTERM（-${String(pid1)}），实得 ${JSON.stringify(kills)}`);
+
+  // ③ 关掉洪水 ⇒ 下一次调用起**新 child** 并成功（证明回收后能重起，而不是把 client 毒死）
+  behaviour.floodNoNewline = null;
+  const second = await client.callTool('echo', { text: 'hi' });
+  assert.match(second.text, /echo:hi/, '重起的新 child 应正常回包');
+  assert.ok(srv.children.length >= 2, `重起必须 spawn 新 child，children=${String(srv.children.length)}`);
+  assert.equal(srv.children[1].pid, srv.children[0].pid + 1, '新 child 是新 pid');
+});
+
+test('#981⑥ SSE：body 只吐一大段不含 \\n\\n 的字节 ⇒ mcp_frame_too_large（HTTP 无子进程，直接抛）', async () => {
+  const big = 'x'.repeat(131072);   // 128 KiB，无帧分隔符
+  const { impl } = fakeFetch([okInit(), okNotify(), () => sseResponse([big])]);
+  const client = createMcpClient({
+    server: httpServer,
+    resolved: { values: { AUTHORIZATION: 'Bearer t' } },
+    fetchImpl: impl,
+    maxFrameBytes: 64 * 1024,
+  });
+  const err = await client.callTool('search', {}).then(() => null, (e) => e);
+  assert.ok(err, '超限 SSE 帧必须让调用失败');
+  assert.equal(err.code, MCP_ERRORS.FRAME_TOO_LARGE,
+    `期望 mcp_frame_too_large，实得 ${String(err?.code)}：${String(err?.message ?? err)}`);
 });

@@ -21,7 +21,7 @@ import { spawnSync } from 'node:child_process';
 import test, { afterEach } from 'node:test';
 
 import {
-  DENY_REASONS, HUB_ERRORS, HTTP_STATUS_FOR_HUB_ERROR, STDIO_ENV_ALLOWLIST,
+  DENY_REASONS, HUB_ERRORS, HTTP_STATUS_FOR_HUB_ERROR, STDIO_ENV_ALLOWLIST, MCP_MAX_FRAME_BYTES,
   authorizeMcpCall, buildStdioEnv, createMcpHub, credFilePath, readSlotCredentials,
   redactValues, resolveCredsDir,
 } from '../src/mcp-hub.js';
@@ -1050,4 +1050,44 @@ test('#981②评审 排队调用取锁后按代际重读 spec（不得用排队�
   assert.equal(p2Settled, 'ok', `排队调用应在新 args 下成功，实际 ${JSON.stringify(p2Settled)}`);
   assert.equal(readCounter(aPath), 1, '排队调用绝不能用旧 spec 起进程 ⇒ a 不得增加');
   assert.equal(readCounter(bPath), 1, '排队调用必须用新 args ⇒ b 恰 1');
+});
+
+// ---------------------------------------------------------------------------
+// #981⑥ 单帧字节上限（portal 侧 stdio 拼帧缓冲没有上限 ⇒ 一个不吐换行的 server 吃满内存）
+// ---------------------------------------------------------------------------
+test('#981⑥ 常量钉死：MCP_MAX_FRAME_BYTES 恰为 8 MiB（改这个数要么写理由要么别改）', () => {
+  assert.equal(MCP_MAX_FRAME_BYTES, 8 * 1024 * 1024);
+});
+
+test('#981⑥ 无换行的巨帧 ⇒ mcp_frame_too_large + 整组回收，且下次调用能重起（不是把条目毒死）', async () => {
+  const root = mkTmp('flood');
+  const counter = counterPath(root);
+  // 假 server：`--flood-no-newline 131072` ⇒ 首个进程收到 tools/call 后灌 128 KiB 个 'x' 且不写换行；
+  // counter 作跨进程标记 ⇒ 重启的新进程正常回包。
+  const pool = new HubFakePool({
+    items: [mcpItem({ flags: ['--counter', counter, '--flood-no-newline', '131072'] })],
+  });
+  const hub = trackedHub({
+    pool, credsDir: credDirWith(), maxFrameBytes: 64 * 1024, closeGraceMs: 20, callTimeoutMs: 5000,
+  });
+
+  // ① 第一次调用：拼帧缓冲超上限 ⇒ 以 mcp_frame_too_large 失败
+  const err = await hub.callTool({ slug: 'acme-search', tool: 'echo', args: {} })
+    .then(() => null, (e) => e);
+  assert.ok(err, '洪水帧必须让调用失败，不得静默成功');
+  assert.equal(err.code, HUB_ERRORS.FRAME_TOO_LARGE,
+    `期望 mcp_frame_too_large，实得 ${String(err?.code)}：${String(err?.message ?? err)}`);
+  assert.equal(hub.health('acme-search').lastErrorCode, HUB_ERRORS.FRAME_TOO_LARGE);
+  // ② 进程已回收 ⇒ 条目 state 变 failed
+  assert.equal(hub.health('acme-search').state, 'failed');
+  // 端点映射：该错误码必须落 502（上游没给出可用响应的一种）
+  assert.equal(HTTP_STATUS_FOR_HUB_ERROR[HUB_ERRORS.FRAME_TOO_LARGE], 502);
+  assert.equal(readCounter(counter), 1, '洪水那次确实把请求发到了 server（不是没发出去）');
+
+  // ③ 再调一次：假 server 这次正常回包 ⇒ 证明是「回收 + 下次重起」而不是把条目毒死
+  const second = await hub.callTool({ slug: 'acme-search', tool: 'echo', args: {} });
+  assert.match(JSON.stringify(second), /calls=1/, '重起后是个新进程，调用计数归零');
+  assert.equal(hub.health('acme-search').state, 'ready');
+  assert.equal(hub.health('acme-search').lastErrorCode, null);
+  assert.equal(readCounter(counter), 2, '两次调用各打一次上游');
 });
