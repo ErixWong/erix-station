@@ -5,6 +5,8 @@
 //   ① 分页走后端 keyset：`加载更多` 带上一页 `next_before` 再发一次请求；不满页时后端给 `null` ⇒ 按钮隐藏。
 //   ② 筛选**全部服务端**（action 下拉 + actor/target 输入 + from/to）：改任一项 ⇒ 清游标、从第一页重拉。
 //      输入类 300ms debounce；下拉/时间区间立即重拉。**不再有客户端前缀过滤**（一份真相）。
+//      debounce 窗口内**旧请求与旧游标立即作废**（序号 +1、`next_before` 清空、列表清空并置 loading）：
+//      否则旧响应晚到会覆盖新结果，且「加载更多」会把**新筛选 + 旧游标**拼在一起（评审 `cp-26120106` 必修 2）。
 //   ②' 动作/字段的展示元数据来自 `GET /api/admin/audit/actions`（registry 只读投影、零审计）：
 //      动作列主显示 `t(labelKey)`、次要小字保留原动作名（可 grep）；映射里没有的动作回落显示原动作名（不报错、不吞行）。
 //   ③ `details` 按 registry 的 `fields` 顺序渲染成 key-value 小表；`fields` 里没有的键仍原样列在末尾（不丢信息）。
@@ -125,10 +127,12 @@ function onRangeChange(): void {
   void load(false);
 }
 
-/** 输入类筛选的 debounce 重拉：连打只发最后一次；同样清游标（`load(false)`）。 */
+/** 输入类筛选的 debounce 重拉：**请求**等 debounce，**作废**不等（见 `invalidateInFlight`）。 */
 let reloadTimer: ReturnType<typeof setTimeout> | null = null;
 function scheduleReload(): void {
   if (reloadTimer !== null) clearTimeout(reloadTimer);
+  // 数据集从输入这一刻起就已经变了：不能等 300ms 才作废（评审 `cp-26120106` 必修 2）。
+  invalidateInFlight();
   reloadTimer = setTimeout(() => {
     reloadTimer = null;
     void load(false);
@@ -141,6 +145,24 @@ function scheduleReload(): void {
  * 一旦写进去，页面就会拿旧筛选的行配上新区间的筛选（评审 `cp-2611302045` major）。
  */
 let loadSeq = 0;
+
+/**
+ * **立即**作废在飞请求与旧游标（debounce 窗口里也要生效）——评审 `cp-26120106` 必修 2。
+ * 只设定时器不作废会有两条串味路径：
+ *   ① 旧筛选的请求还在飞，它**后到**就会把旧行/旧 `next_before` 写进新数据集
+ *      （靠递增 `loadSeq` 挡住：旧请求回来时 `seq !== loadSeq` ⇒ 直接丢弃）；
+ *   ② 窗口里旧游标还在、「加载更多」还可点 ⇒ 用户一点就把**新筛选 + 旧游标**拼起来
+ *      追加到旧结果尾部（筛选变了，旧游标是旧数据集的第 N 页，语义不成立）。
+ * 所以输入变化这一刻就做三件事：递增序号、清游标（按钮 `v-if="nextBefore !== null"` 随之消失，
+ * `loadMore()` 也因游标为空而空转）、清列表并置 loading；请求本身仍等 debounce 到点才发。
+ */
+function invalidateInFlight(): void {
+  loadSeq += 1;
+  nextBefore.value = null;
+  items.value = [];
+  loadError.value = null;
+  loading.value = true;
+}
 
 /** 拉一页。`append=true` 时接到已有列表尾部（加载更多）。 */
 async function load(append = false): Promise<void> {

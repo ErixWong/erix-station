@@ -177,6 +177,82 @@ describe('⑧ 筛选全走服务端（#986 片 B）：actor/target 入 URL、改
     expect(qs.has('before')).toBe(false);
     expect(qs.get('actor')).toBe('bob');
   });
+
+  // 评审 `cp-26120106` 必修 2：debounce 的 300ms 窗口里，旧请求与旧游标必须**立即**作废。
+  // 下面两条分别钉住两条串味路径（旧游标被拼进新筛选 / 旧响应晚到覆盖新结果）。
+  it('输入 ⇒ 立刻点「加载更多」：窗口内旧游标已作废（按钮消失、不会请求旧页），列表只来自新筛选', async () => {
+    vi.useFakeTimers();
+    const oldFirst = { id: '9', at: '2026-01-02T00:00:00.000Z', actor: 'a', action: 'old.first', target: 't', details: {} };
+    const oldPage2 = { id: '8', at: '2026-01-01T00:00:00.000Z', actor: 'a', action: 'old.page2', target: 't', details: {} };
+    const fresh = { id: '5', at: '2026-01-02T06:00:00.000Z', actor: 'carol', action: 'fresh.only', target: 't', details: {} };
+    const { wrapper, fetchMock } = await mountAndOpenAudit((url) => {
+      if (!url.startsWith(AUDIT_PATH)) return undefined;
+      const qs = new URL(url, 'http://x').searchParams;
+      // 旧游标 9 被拼进任何请求都当作「旧数据集的第二页」返回，一旦出现在列表里就能被发现
+      if (qs.get('before') === '9') return jsonResponse(200, { items: [oldPage2], next_before: null });
+      if (qs.get('actor') === 'carol') return jsonResponse(200, { items: [fresh], next_before: null });
+      return jsonResponse(200, { items: [oldFirst], next_before: '9' });
+    });
+    expect(wrapper.find('[data-test="audit-load-more"]').exists()).toBe(true);
+
+    await wrapper.get('[data-test="audit-filter-actor"]').setValue('carol');
+    // 不等 debounce：旧游标已作废 ⇒ 按钮消失、列表已清空并置 loading
+    expect(wrapper.find('[data-test="audit-load-more"]').exists()).toBe(false);
+    expect(wrapper.findAll('[data-test="audit-row"]')).toHaveLength(0);
+    expect(wrapper.find('[data-test="audit-loading"]').exists()).toBe(true);
+
+    await vi.advanceTimersByTimeAsync(300);
+    await flushPromises();
+    const qs = lastAuditQuery(fetchMock);
+    expect(qs.get('actor')).toBe('carol');
+    expect(qs.has('before')).toBe(false);
+    // 旧游标绝不允许被拼进新筛选的请求（任何一条分页请求都不能带 before=9）
+    expect(auditCalls(fetchMock).some((c) => String(c[0]).includes('before=9'))).toBe(false);
+    expect(wrapper.findAll('[data-test="audit-cell-action"]').map((c) => c.text())).toEqual(['fresh.only']);
+    vi.useRealTimers();
+  });
+
+  it('输入 ⇒ 在飞的旧筛选响应晚到：不得覆盖新结果，也不得把旧 next_before 落地', async () => {
+    vi.useFakeTimers();
+    const pending: Array<(r: Response) => void> = [];
+    const initial = { id: '9', at: '2026-01-02T00:00:00.000Z', actor: 'a', action: 'init', target: 't', details: {} };
+    const stale = { id: '7', at: '2026-01-02T01:00:00.000Z', actor: 'b', action: 'stale.b', target: 't', details: {} };
+    const fresh = { id: '6', at: '2026-01-02T02:00:00.000Z', actor: 'bo', action: 'fresh.bo', target: 't', details: {} };
+    const { wrapper } = await mountAndOpenAudit((url) => {
+      if (!url.startsWith(AUDIT_PATH)) return undefined;
+      const actor = new URL(url, 'http://x').searchParams.get('actor');
+      // actor=b 这条挂起（模拟慢响应）；actor=bo 这条立即返回
+      if (actor === 'b') return new Promise<Response>((resolve) => { pending.push(resolve); });
+      if (actor === 'bo') return jsonResponse(200, { items: [fresh], next_before: null });
+      return jsonResponse(200, { items: [initial], next_before: '9' });
+    });
+
+    // ① 输入 `b` ⇒ debounce 后发出 R1（挂起，还在飞）
+    await wrapper.get('[data-test="audit-filter-actor"]').setValue('b');
+    await vi.advanceTimersByTimeAsync(300);
+    await flushPromises();
+    expect(pending).toHaveLength(1);
+
+    // ② 再输入一个字符 ⇒ 旧结果/旧游标**当场**作废（列表已空、按钮已消失）
+    await wrapper.get('[data-test="audit-filter-actor"]').setValue('bo');
+    expect(wrapper.findAll('[data-test="audit-row"]')).toHaveLength(0);
+    expect(wrapper.find('[data-test="audit-load-more"]').exists()).toBe(false);
+
+    // ③ 旧筛选 R1 在 **debounce 窗口内**返回（新请求还没发出 ⇒ 仅靠 `load()` 里的序号保护顶不住）
+    pending[0](jsonResponse(200, { items: [stale], next_before: '7' }));
+    await flushPromises();
+    // 旧响应的行不得写进来（窗口内落地也算旧）
+    expect(wrapper.findAll('[data-test="audit-cell-action"]').map((c) => c.text())).toEqual([]);
+    // 旧响应的 next_before 不得落地（否则会把旧数据集游标带进新筛选）
+    expect(wrapper.find('[data-test="audit-load-more"]').exists()).toBe(false);
+
+    // ④ debounce 到点 ⇒ 新筛选结果落地
+    await vi.advanceTimersByTimeAsync(300);
+    await flushPromises();
+    expect(wrapper.findAll('[data-test="audit-cell-action"]').map((c) => c.text())).toEqual(['fresh.bo']);
+    expect(wrapper.find('[data-test="audit-load-more"]').exists()).toBe(false);
+    vi.useRealTimers();
+  });
 });
 
 describe('② 空态：无数据时显示「暂无」，不伪装成错误', () => {
