@@ -2695,6 +2695,8 @@ async function handleAdminApi(req, res, ctx, url) {
       text: body.text,
       actorId: session.user.id,
       log: ctx.log,
+      locale: resolveRequestLocale(req),
+      // 响应里那份 DTO 的内置文本按**请求语言**渲染（issue #1008 方案 A）。
     });
     // 保存已成 ⇒ 这次真会扇出 ⇒ 计一次（越界/形状错的 400 在上面已抛 ⇒ 不走到这里 ⇒ 不计）。
     ctx.platformPromptsLimiter.recordFailure(promptLimitKey);

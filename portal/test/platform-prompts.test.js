@@ -1995,3 +1995,19 @@ test('D1 两头说法：env 旋钮登记进 env.md 与 .env.example，端点与 
     assert.deepEqual(bad, [], `不许误伤「${label}」：${JSON.stringify(bad)}`);
   }
 });
+
+// ---- issue #1008 方案 A：管理台 DTO 的内置文本按请求语言渲染（HTTP 层 locale 由主 agent 真机验）----
+import * as PP1008 from '../src/platform-prompts.js';
+import * as MM1008 from '../src/materializer.js';
+import { test as test1008b } from 'node:test';
+import assert1008 from 'node:assert/strict';
+
+test1008b('#1008-M3 toPlatformPromptsDto(locale=en) ⇒ 内置那份是英文', () => {
+  const resolved = { addendum: '', override: '', titlePrompt: '' };
+  const en = PP1008.toPlatformPromptsDto({ resolved, row: null, locale: 'en' });
+  const zh = PP1008.toPlatformPromptsDto({ resolved, row: null });
+  assert1008.equal(en.titlePrompt.defaultText, TITLE_SYSTEM_PROMPT_EN);
+  assert1008.ok(en.agentsMd.effectiveText.startsWith('# FDE Seat Conventions'));
+  assert1008.ok(zh.agentsMd.effectiveText.startsWith('# FDE 工位约定'));
+  assert1008.ok(zh.titlePrompt.defaultText.includes('不超过 30 个字符'));
+});

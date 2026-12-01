@@ -610,7 +610,10 @@ export async function enqueueMaterializeForAllFdes({ pool, log = console } = {})
  * @throws {PlatformPromptsError} `400 validation_failed`（形状/越界/渲染超限，**都不落库**）
  *   / `500 internal`（写了却没审计 = 有人把 `aud` 改成可跳过的形状）。
  */
-export async function updatePlatformPrompts({ pool, field, text, actorId = null, log = console } = {}) {
+export async function updatePlatformPrompts({ pool, field, text, actorId = null, log = console,
+  // 响应 DTO 里「内置默认文本」按请求语言渲染（issue #1008）；默认中文 = 今天行为。
+  locale = 'zh-CN',
+} = {}) {
   const spec = PROMPT_FIELDS[field];
   if (!spec) fail('field', `未知字段：${String(field)}（只支持 addendum / agentsMd / titlePrompt）`, undefined, `unknown field: ${String(field)} (only addendum / agentsMd / titlePrompt are supported)`);
   const value = cleanTextField(field, { text });
@@ -678,7 +681,7 @@ export async function updatePlatformPrompts({ pool, field, text, actorId = null,
     agents_md_override: row.agents_md_override,
     title_prompt: row.title_prompt,
   }, {});
-  const dto = toResponseDto(toPlatformPromptsDto({ resolved, row }));
+  const dto = toResponseDto(toPlatformPromptsDto({  resolved, row, locale }));
   // `title-prompt` 不涉物化 ⇒ 不入队（`materializeEnqueued` 恒 0，键仍在：前端只有一套形状）。
   const materializeEnqueued = spec.materialize
     ? await enqueueMaterializeForAllFdes({ pool, log })
