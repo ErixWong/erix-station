@@ -751,3 +751,19 @@ describe('AdminUsersView FDE 名漂移（标红 + `!` 展开，#648）', () => {
     }
   });
 });
+
+// #1011：删号确认框的确认判据改成大小写无关（口径与后端 SQL 侧 lower 一致；UI 层 JS 归一）。
+// 手法：沿用本文件主体的源码级结构判据（钉具体字面，不写空断言）。
+describe('#1011 删号确认框：确认判据走大小写无关比较', () => {
+  const start = adminUsersViewSource.indexOf('const deleteMatchesLogin');
+  const block = start === -1 ? '' : adminUsersViewSource.slice(start, adminUsersViewSource.indexOf(');', start));
+  it('deleteMatchesLogin 对两侧都 toLowerCase() 后再比', () => {
+    expect(start, 'deleteMatchesLogin 计算属性必须还在').toBeGreaterThan(-1);
+    expect(block).toContain('deleteConfirmation.value.toLowerCase()');
+    expect(block).toContain('deleteUser.value.login.toLowerCase()');
+  });
+  it('不得再用区分大小写的原样等值（旧形态 deleteConfirmation.value === deleteUser.value.login）', () => {
+    expect(start, 'deleteMatchesLogin 计算属性必须还在').toBeGreaterThan(-1);
+    expect(block).not.toContain('deleteConfirmation.value === deleteUser.value.login');
+  });
+});
