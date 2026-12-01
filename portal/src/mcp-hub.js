@@ -311,6 +311,8 @@ export function createMcpHub(options = {}) {
         consecutiveStartFailures: 0,
         nextStartAt: 0,          // 退避闸门：now() < 它 ⇒ 直接 429，不 spawn
         lock: Promise.resolve(), // per-slug 互斥（同 slug 并发不重复 spawn）
+        invalidating: null,      // Promise|null：正在进行的失效回收（启动前必须等它结束）
+        generation: 0,           // 每次 invalidate +1（**没有子进程也加**）：调用方据此判断「我读到的 spec 已过期」
       };
       entries.set(slug, e);
     }
@@ -353,12 +355,15 @@ export function createMcpHub(options = {}) {
   /** 整组回收（幂等）：`stdin.end()` → `SIGTERM(-pgid)` → grace → `SIGKILL(-pgid)`。 */
   async function killChild(e, why) {
     settleAll(e, why);
-    const pid = e.child?.pid ?? null;
+    // 评审必修①：**捕获本代 child**——宽限窗口里并发的 `ensureReadyLocked` 可能已 `startLocked`
+    // 改写 `e.child` 为新一代；后续所有对管道的操作必须打在**这一代**上，不得误伤新一代。
+    const child = e.child;
+    const pid = child?.pid ?? null;
     try {
-      e.child?.stdin?.end();
+      child?.stdin?.end();
     } catch { /* 已关 */ }
     if (!pid) {
-      resetChild(e);
+      if (e.child === child) resetChild(e);
       return;
     }
     // 组长**已经自己退出**、且 `dead()` 当场扫过整组（`e.ownsGroup` 已置 false）⇒ 这一组
@@ -370,7 +375,7 @@ export function createMcpHub(options = {}) {
     // 淘汰，于是**还活着**的组被当成「不归我们」⇒ 后代没人杀。所有权是**事实**，不是容量问题。
     const ownsGroup = e.ownsGroup === true;
     if (e.gone && !ownsGroup) {
-      resetChild(e);
+      if (e.child === child) resetChild(e);
       return;
     }
     try {
@@ -395,10 +400,10 @@ export function createMcpHub(options = {}) {
     e.ownsGroup = false;   // 整组已扫（或本就不归我们）⇒ 从此不再对这个 pgid 发任何信号
     // 把三个管道销毁：否则杀不干净的子进程会把**继承来的 stdout 写端**握在手里，
     // 而任何一个拿着同一个写端的进程都能让「读端永远不 EOF」。
-    for (const s of [e.child?.stdin, e.child?.stdout, e.child?.stderr]) {
+    for (const s of [child?.stdin, child?.stdout, child?.stderr]) {
       try { s?.destroy?.(); } catch { /* 已销毁 */ }
     }
-    resetChild(e);
+    if (e.child === child) resetChild(e);
   }
 
   function handleLine(e, line) {
@@ -610,6 +615,9 @@ export function createMcpHub(options = {}) {
 
   /** 懒启动 + 常驻复用：已 ready 就直接复用同一个 child。 */
   async function ensureReadyLocked(e, spec) {
+    // issue #981 ②（评审必修①）：回收正在进行时**必须等它结束**再判断——否则会复用/重建一个正在被杀掉的进程，
+    // 而旧回收随后会把新一代的管道销毁、把条目置空 ⇒ 孤儿进程组。
+    if (e.invalidating) await e.invalidating;
     if (e.child && !e.gone && e.state === 'ready') return;
     await startLocked(e, spec);
   }
@@ -624,7 +632,8 @@ export function createMcpHub(options = {}) {
     if (typeof tool !== 'string' || tool === '') throw hubError(HUB_ERRORS.BAD_RESPONSE, '缺少 tool');
     if (hubClosed) throw hubError(HUB_ERRORS.CLOSED, 'MCP hub 已关闭');
     const e = entryFor(key);
-    const spec = await loadServerSpec({ pool, slug: key });
+    const gen = e.generation;
+    let spec = await loadServerSpec({ pool, slug: key });
     // issue #981 ③：计时**从进队列那一刻**开始（`withLock` 是按 slug 串行排队，排在别人后面
     // 等掉的时间也是这次调用的时间）。取到锁时已过期 ⇒ 直接超时，**不得**再发 `tools/call`
     // ——否则调用方早就放弃了，副作用却照打。
@@ -632,6 +641,9 @@ export function createMcpHub(options = {}) {
     const deadline = now() + limit;
     return withLock(e, async () => {
       if (hubClosed) throw hubError(HUB_ERRORS.CLOSED, 'MCP hub 已关闭');
+      // issue #981 ②（评审必修②）：排队期间条目可能被改过（manifest 更新/凭据轮换）⇒ 代际变了就重读 spec，
+      // 别拿排队前的旧 spec 去 spawn。deadline 仍按**进入时**的期限算（不因重读而延长调用方的时间预算）。
+      if (e.generation !== gen) spec = await loadServerSpec({ pool, slug: key });
       // 评审必修②：锁内**冷启动**（spawn + initialize）也占掉调用方的时间 ⇒ 启动完再算一次，
       // 已过期同样不发帧（进程留着，下次调用照用）。
       const expired = (phase) => {
@@ -670,12 +682,16 @@ export function createMcpHub(options = {}) {
     if (!key) throw hubError(HUB_ERRORS.ITEM_NOT_FOUND, '缺少 slug');
     if (hubClosed) throw hubError(HUB_ERRORS.CLOSED, 'MCP hub 已关闭');
     const e = entryFor(key);
-    const spec = await loadServerSpec({ pool, slug: key });
+    const gen = e.generation;
+    let spec = await loadServerSpec({ pool, slug: key });
     // issue #981 ③：同 `callTool`——计时从进队列那刻开始；取锁时/冷启动后已过期 ⇒ 直接超时且**不发帧**。
     const limit = clampTimeout(spec.timeoutMs ?? callTimeoutMs);
     const deadline = now() + limit;
     return withLock(e, async () => {
       if (hubClosed) throw hubError(HUB_ERRORS.CLOSED, 'MCP hub 已关闭');
+      // issue #981 ②（评审必修②）：排队期间条目可能被改过（manifest 更新/凭据轮换）⇒ 代际变了就重读 spec，
+      // 别拿排队前的旧 spec 去 spawn。deadline 仍按**进入时**的期限算（不因重读而延长调用方的时间预算）。
+      if (e.generation !== gen) spec = await loadServerSpec({ pool, slug: key });
       const expired = (phase) => {
         e.lastErrorCode = HUB_ERRORS.TIMEOUT;
         e.lastFailureAt = new Date(now()).toISOString();
@@ -714,8 +730,18 @@ export function createMcpHub(options = {}) {
   async function invalidate(slug, { why = '凭据或条目配置已更新，常驻进程已回收' } = {}) {
     const e = entries.get(String(slug ?? ''));
     if (!e) return { invalidated: false, state: 'absent' };
+    // 代际**先**加：即使没有子进程也要让排队中的调用知道「它手里的 spec 已经过期」（评审必修②）。
+    e.generation += 1;
     if (!e.child) return { invalidated: false, state: e.state };
-    await killChild(e, hubError(HUB_ERRORS.UNREACHABLE, why));
+    if (!e.invalidating) {
+      e.state = 'invalidating';
+      e.invalidating = killChild(e, hubError(HUB_ERRORS.UNREACHABLE, why))
+        .finally(() => {
+          e.invalidating = null;
+          if (e.state === 'invalidating') e.state = 'idle';
+        });
+    }
+    await e.invalidating;
     return { invalidated: true, state: e.state };
   }
 
