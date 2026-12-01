@@ -692,10 +692,48 @@ test("#986⑧ format=csv：前导空白/控制字符不得绕过公式注入判�
 });
 
 test('#986⑧ format=csv：RFC4180 转义（details JSON 含逗号/引号 ⇒ 双引号包裹、内部 " 双写）', async () => {
-  const srv = await startServer(new AuditPool([row(1, 'admin.a', { details: { note: 'a,b' } })]));
+  const details = { note: 'a,b', q: 'he said "hi"' };
+  const srv = await startServer(new AuditPool([row(1, 'admin.a', { details })]));
   try {
     const r = await getRaw(srv, '?format=csv');
-    assert.ok(r.text.includes('"{""note"":""a,b""}"'), `RFC4180 转义必须到位，实得：${r.text}`);
+    assert.ok(r.text.includes('"{""note"":""a,b""'), `字面转义形状必须在位，实得：${r.text}`);
+    // 真解析（不是 grep 子串）：该格必须被包裹、解回来等于 `JSON.stringify(details)`、且能 JSON.parse 回去
+    const { rows, quoted } = parseCsv(r.text);
+    assert.equal(rows.length, 2, '一行表头 + 一行数据');
+    assert.equal(rows[1].length, 6, '列数仍为 6（引号内的逗号不得被当成列分隔）');
+    assert.equal(quoted[1][5], true, 'details 格必须被双引号包裹');
+    assert.equal(rows[1][5], JSON.stringify(details), '解回来的值等于原 JSON（引号双写可逆）');
+    assert.deepEqual(JSON.parse(rows[1][5]), details, 'JSON 往返：解出的单元格能 parse 回原对象');
+  } finally { await srv.close(); }
+});
+
+// 评审 `cp-26120106` 建议 5：单元格里的 `,` `"` CRLF 必须被包裹且**能往返**，
+// 而直接按 CRLF 拆行的 `csvLines` 对这种行会拆错——这里两者一起钉住。
+test('#986⑧ format=csv：target 含逗号/引号/CRLF ⇒ 被 RFC4180 包裹且解回来是原值（朴拆行会拆错）', async () => {
+  const weird = 'a,b"c\r\nd';
+  const srv = await startServer(new AuditPool([row(1, 'admin.a', { target: weird })]));
+  try {
+    const r = await getRaw(srv, '?format=csv');
+    const { rows, quoted } = parseCsv(r.text);
+    assert.equal(rows.length, 2, '单元格内的 CRLF 不得被当成行分隔（仍是一行数据）');
+    assert.equal(rows[1].length, 6, '单元格内的逗号不得被当成列分隔');
+    assert.equal(quoted[1][CSV_COL_TARGET], true, '含特殊字符的 target 必须被双引号包裹');
+    assert.equal(rows[1][CSV_COL_TARGET], weird, '解回来的 target 等于原值（包括内部的 " 与 CRLF）');
+    // 反面证据：朴拆行会把这一行拆成 3 段 ⇒ 断言不能只靠 grep 子串
+    assert.ok(csvLines(r.text).length === 3, '朴拆行得 3 段（说明为什么需要引号感知解析）');
+  } finally { await srv.close(); }
+});
+
+test('#986⑧ format=csv：details 里的 JSON 含引号与换行 ⇒ 包裹后解析往返不损', async () => {
+  // `JSON.stringify` 会把换行转成 `\n` 两字面字符，所以行而不乱；但内部 `"` 必须双写且可逆
+  const details = { note: 'line1\nline2\r\nline3', nested: { msg: 'say "ok"' } };
+  const srv = await startServer(new AuditPool([row(1, 'admin.a', { details })]));
+  try {
+    const r = await getRaw(srv, '?format=csv');
+    const { rows, quoted } = parseCsv(r.text);
+    assert.equal(rows.length, 2, '一行表头 + 一行数据（转义后的 JSON 不带真换行）');
+    assert.equal(quoted[1][5], true, 'details 格被包裹');
+    assert.deepEqual(JSON.parse(rows[1][5]), details, '往返：CSV 解出的单元格 parse 回原对象（换行/引号都不损）');
   } finally { await srv.close(); }
 });
 
@@ -707,12 +745,30 @@ test('#986⑧ format=csv：超 10000 行截断 + X-Audit-Truncated:1（不静默
     const r = await getRaw(srv, '?format=csv&target=exp');
     assert.equal(r.status, 200);
     assert.equal(r.headers.get('x-audit-truncated'), '1', '超限必须带截断头');
-    assert.equal(csvLines(r.text).length, 10001, '表头 + 恰好 10000 数据行（上限截断）');
+    assert.equal(parseCsv(r.text).rows.length, 10001, '表头 + 恰好 10000 数据行（引号感知解析计数，不靠拆行）');
     const d = exportedRow(srv);
     assert.equal(d.rows, 10000, '记账 rows 是截断后的 10000');
     assert.equal(d.truncated, true, '记账 truncated=true');
     assert.deepEqual(d.filter, { action: null, actor: null, target: 'exp', from: null, to: null },
       '记账 filter 是导出时生效的筛选形状');
+  } finally { await srv.close(); }
+});
+
+// 评审 `cp-26120106` 建议 5：**恰好** 10000 行是边界（不超限）——必须不带截断头。
+test('#986⑧ format=csv：恰好 10000 行 ⇒ 不截断（无 X-Audit-Truncated、truncated=false、全量写进文件）', async () => {
+  const rows = [];
+  for (let i = 1; i <= 10000; i += 1) rows.push(row(String(i), 'admin.edge', { target: 'edge' }));
+  const srv = await startServer(new AuditPool(rows));
+  try {
+    const r = await getRaw(srv, '?format=csv&target=edge');
+    assert.equal(r.status, 200);
+    assert.equal(r.headers.get('x-audit-truncated'), null, '恰好到上限不算截断 ⇒ 不得带截断头');
+    const parsed = parseCsv(r.text);
+    assert.equal(parsed.rows.length, 10001, '表头 + 恰好 10000 行（一行不少）');
+    assert.equal(parsed.rows[1].length, 6, '每行仍是 6 列');
+    const d = exportedRow(srv);
+    assert.equal(d.rows, 10000);
+    assert.equal(d.truncated, false, '记账 truncated=false（边界不记成截断）');
   } finally { await srv.close(); }
 });
 

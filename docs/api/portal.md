@@ -5044,8 +5044,11 @@ registry 默认 `60`**，并留**一次热读最多一条**点名 warn（`hotRea
   鉴权同其余 `/api/admin/*`（非管理员 `403`，无会话 `401`）。前端用 `labelKey` 做动作名翻译，
   映射里没有的动作（历史行 / 新动作）回落显示原动作名，不报错、不吞行。
 
-口径与测试：`portal/test/audit-view-964.test.js`（⑧ 组：target 前缀/转义、CSV 响应头/列/公式注入/RFC4180/
-截断头/导出记账、`/actions` 全量投影与零审计）。
+口径与测试：`portal/test/audit-view-964.test.js`（⑧ 组：target 前缀/转义、CSV 响应头/列/防公式注入（含**前导空白**
+绕过与纯空白不误伤）/RFC4180（用**引号感知**解析验往返，不按 CRLF 拆行）/截断（10001 行截断 + **恰好 10000 行**
+不截断的边界）/导出记账（`filter` 只记生效值、非法 `from` ⇒ `null`、actor/target 去控制字符并截 256）、
+`/actions` 全量投影与零审计）；前端 debounce 窗口内作废旧请求/旧游标的两条交错用例见
+`portal/frontend/src/views/AdminAuditView.spec.ts`。
 
 ## 5. SSE 事件流（`GET /api/sessions/:id/events`）
 
