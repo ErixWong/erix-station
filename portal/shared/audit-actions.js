@@ -29,22 +29,22 @@
 export const AUDIT_ACTIONS = Object.freeze([
   Object.freeze({
     action: 'admin.git_host_created', namespace: 'admin', severity: 'normal',
-    readAudit: 'not_required', labelKey: 'audit.action.admin.git_host_created',
+    readAudit: 'not_required', why: 'git host 配置写操作，非读他人私域；写侧已同事务记审计。', labelKey: 'audit.action.admin.git_host_created',
     fields: Object.freeze(['name', 'provider', 'base_url', 'mode', 'enabled', 'admin_key_replaced']),
   }),
   Object.freeze({
     action: 'admin.git_host_updated', namespace: 'admin', severity: 'normal',
-    readAudit: 'not_required', labelKey: 'audit.action.admin.git_host_updated',
+    readAudit: 'not_required', why: 'git host 配置写操作，非读他人私域；写侧已同事务记审计。', labelKey: 'audit.action.admin.git_host_updated',
     fields: Object.freeze(['name', 'provider', 'base_url', 'mode', 'enabled', 'admin_key_replaced']),
   }),
   Object.freeze({
     action: 'admin.git_host_deleted', namespace: 'admin', severity: 'normal',
-    readAudit: 'not_required', labelKey: 'audit.action.admin.git_host_deleted',
+    readAudit: 'not_required', why: 'git host 配置写操作，非读他人私域；写侧已同事务记审计。', labelKey: 'audit.action.admin.git_host_deleted',
     fields: Object.freeze(['name', 'provider', 'base_url', 'mode', 'enabled', 'admin_key_replaced']),
   }),
   Object.freeze({
     action: 'admin.macro_template_created', namespace: 'admin', severity: 'normal',
-    readAudit: 'not_required', labelKey: 'audit.action.admin.macro_template_created',
+    readAudit: 'not_required', why: '宏模板写操作，列表读不涉他人私域；写侧同事务记审计。', labelKey: 'audit.action.admin.macro_template_created',
     // ⚠ **不加** `params`：`fields` 是「可能出现的键集」，而 createTemplate 的 details 恒为
     // {kind,name,audience,scope,enabled} 固定形状、从不记 params（create 无差分语义，值面见 macros.js）。
     // 加一个「实际永不出现」的键会让读侧列/覆盖闸（片 C）预期一个从不出现的键 ⇒ 契约失真。
@@ -52,13 +52,13 @@ export const AUDIT_ACTIONS = Object.freeze([
   }),
   Object.freeze({
     action: 'admin.macro_template_updated', namespace: 'admin', severity: 'normal',
-    readAudit: 'not_required', labelKey: 'audit.action.admin.macro_template_updated',
+    readAudit: 'not_required', why: '宏模板写操作，列表读不涉他人私域；写侧同事务记审计。', labelKey: 'audit.action.admin.macro_template_updated',
     // `params` 参与差分（jsonb ⇒ 比较走 `changes` 的 `canonical` 口径），键序见 `stableStringify`。
     fields: Object.freeze(['kind', 'name', 'params', 'audience', 'scope', 'enabled']),
   }),
   Object.freeze({
     action: 'admin.macro_template_deleted', namespace: 'admin', severity: 'normal',
-    readAudit: 'not_required', labelKey: 'audit.action.admin.macro_template_deleted',
+    readAudit: 'not_required', why: '宏模板写操作，列表读不涉他人私域；写侧同事务记审计。', labelKey: 'audit.action.admin.macro_template_deleted',
     fields: Object.freeze(['kind', 'name', 'audience', 'scope', 'enabled']),
   }),
   // ── issue #986 片 A2：LLM 管理面四类写操作（providers / models / block-unblock / budget）。
@@ -67,7 +67,7 @@ export const AUDIT_ACTIONS = Object.freeze([
   // **凭据 / api_key 值永不入 details**，只记键名（`credential_keys`）或布尔形状（`credential_rotated`）。
   Object.freeze({
     action: 'admin.llm_provider_created', namespace: 'admin', severity: 'normal',
-    readAudit: 'not_required', labelKey: 'audit.action.admin.llm_provider_created',
+    readAudit: 'not_required', why: 'LLM 管理面写操作（远端网关），非读他人私域；§5 类3 best-effort 记账。', labelKey: 'audit.action.admin.llm_provider_created',
     // `credential_keys` 只列 credential_values 的**键名**；值（api_key 等）绝不入账。
     // `base_url_host` 只到 host（`new URL(...).host`）：`base_url` 是全自由串，userinfo / query 都是合法的
     // （`https://user:pass@host/v1?token=…`），整串入账就是把凭据记进审计。不可解析 / 未传 ⇒ null。
@@ -76,19 +76,19 @@ export const AUDIT_ACTIONS = Object.freeze([
   }),
   Object.freeze({
     action: 'admin.llm_provider_updated', namespace: 'admin', severity: 'normal',
-    readAudit: 'not_required', labelKey: 'audit.action.admin.llm_provider_updated',
+    readAudit: 'not_required', why: 'LLM 管理面写操作（远端网关），非读他人私域；§5 类3 best-effort 记账。', labelKey: 'audit.action.admin.llm_provider_updated',
     // `fields` = 本次 patch 里出现的**键名**；`base_url_changed`/`credential_rotated` 是布尔形状
     // （base_url 值可记但这里只给「改没改」；凭据值一律不记，只给 `credential_rotated`）。
     fields: Object.freeze(['fields', 'base_url_changed', 'credential_rotated']),
   }),
   Object.freeze({
     action: 'admin.llm_provider_deleted', namespace: 'admin', severity: 'normal',
-    readAudit: 'not_required', labelKey: 'audit.action.admin.llm_provider_deleted',
+    readAudit: 'not_required', why: 'LLM 管理面写操作（远端网关），非读他人私域；§5 类3 best-effort 记账。', labelKey: 'audit.action.admin.llm_provider_deleted',
     fields: Object.freeze(['name']),
   }),
   Object.freeze({
     action: 'admin.llm_model_created', namespace: 'admin', severity: 'normal',
-    readAudit: 'not_required', labelKey: 'audit.action.admin.llm_model_created',
+    readAudit: 'not_required', why: 'LLM 模型管理面写操作（远端网关），非读他人私域；§5 类3 best-effort 记账。', labelKey: 'audit.action.admin.llm_model_created',
     // `call_name` = 数据面调用名（顶层 `model_name`，#296 口径）；**不记任何 api key / 凭据**。
     // `call_name` / `provider_id` / `blocked` 均取**创建结果**（不是请求体）：`createModel` 会 trim 模型名，
     // 且调用方给了 `litellm_params` 时请求里的 `provider_id` 不会被采纳成凭据名——记请求体就是记错值。
@@ -97,28 +97,28 @@ export const AUDIT_ACTIONS = Object.freeze([
   }),
   Object.freeze({
     action: 'admin.llm_model_updated', namespace: 'admin', severity: 'normal',
-    readAudit: 'not_required', labelKey: 'audit.action.admin.llm_model_updated',
+    readAudit: 'not_required', why: 'LLM 模型管理面写操作（远端网关），非读他人私域；§5 类3 best-effort 记账。', labelKey: 'audit.action.admin.llm_model_updated',
     // 与 created 同口径：`blocked` 取 `model_info.blocked ?? null`（事实值，读不到不猜）。
     fields: Object.freeze(['model_id', 'provider_id', 'call_name', 'blocked']),
   }),
   Object.freeze({
     action: 'admin.llm_model_deleted', namespace: 'admin', severity: 'normal',
-    readAudit: 'not_required', labelKey: 'audit.action.admin.llm_model_deleted',
+    readAudit: 'not_required', why: 'LLM 模型管理面写操作（远端网关），非读他人私域；§5 类3 best-effort 记账。', labelKey: 'audit.action.admin.llm_model_deleted',
     fields: Object.freeze(['model_id']),
   }),
   Object.freeze({
     action: 'admin.llm_model_blocked', namespace: 'admin', severity: 'normal',
-    readAudit: 'not_required', labelKey: 'audit.action.admin.llm_model_blocked',
+    readAudit: 'not_required', why: 'LLM 模型启停写操作（远端网关），非读他人私域；§5 类3 best-effort 记账。', labelKey: 'audit.action.admin.llm_model_blocked',
     fields: Object.freeze(['model_id']),
   }),
   Object.freeze({
     action: 'admin.llm_model_unblocked', namespace: 'admin', severity: 'normal',
-    readAudit: 'not_required', labelKey: 'audit.action.admin.llm_model_unblocked',
+    readAudit: 'not_required', why: 'LLM 模型启停写操作（远端网关），非读他人私域；§5 类3 best-effort 记账。', labelKey: 'audit.action.admin.llm_model_unblocked',
     fields: Object.freeze(['model_id']),
   }),
   Object.freeze({
     action: 'admin.llm_budget_updated', namespace: 'admin', severity: 'normal',
-    readAudit: 'not_required', labelKey: 'audit.action.admin.llm_budget_updated',
+    readAudit: 'not_required', why: 'FDE LLM 额度写操作（本地额度表），非读他人私域内容；写侧同事务记审计。', labelKey: 'audit.action.admin.llm_budget_updated',
     // 额度是本地 DB 写（金额可记、非凭据）；`previous_*` 让「改了什么」可读出旧值（§3 新旧值口径）。
     fields: Object.freeze(['budget_usd', 'budget_period', 'previous_budget_usd', 'previous_budget_period']),
   }),
@@ -136,15 +136,393 @@ export const AUDIT_ACTIONS = Object.freeze([
   //   —— `method` 是成功侧的概念，失败侧无会话、无 method，去重计数才是失败侧真正需要的形状（用户 2026-12-01 现验事实「直接改」）。
   Object.freeze({
     action: 'auth.login_failed', namespace: 'auth', severity: 'high',
-    readAudit: 'not_required', labelKey: 'audit.action.auth.login_failed',
+    readAudit: 'not_required', why: '登录失败是写侧安全信号，本身不是读他人私域，无需读面反记账。', labelKey: 'audit.action.auth.login_failed',
     fields: Object.freeze(['reason', 'suppressed_count']),
   }),
   // #986 片 B：审计读面**导出**自身的记账（审计页 CSV 导出）。它读的是别人私域操作记录 ⇒ 每次导出记一行。
   // `filter` 是导出时生效的筛选形状（见 http.js handleAdminAudit）。读面动作，`readAudit: not_required`。
   Object.freeze({
     action: 'admin.audit_exported', namespace: 'admin', severity: 'normal',
-    readAudit: 'not_required', labelKey: 'audit.action.admin.audit_exported',
+    readAudit: 'not_required', why: '导出动作已在处理内显式记一行（每次导出记一行），不需 readAudit 反向要求。', labelKey: 'audit.action.admin.audit_exported',
     fields: Object.freeze(['rows', 'truncated', 'filter']),
+  }),
+
+  // ══════════════════════════════════════════════════════════════════════
+  // issue #986 片 C：全量回填——代码里真实写了 `INSERT INTO audit_log` / `audit(` /
+  // `recordAdminAudit(` / `writeUserCreatedAudit(` 的其余动作全部登记（此前只登了片 A/A2/D 的 17 条）。
+  // 每条 `fields` 是**从写侧源码逐个核出的 `details` 键集**（不猜）；`severity: 'high'` 只给
+  // 安全信号（登录/令牌/凭据/TLS/口令/TOTP/删除），其余 `normal`；`readAudit: 'required'` 只给
+  // 「读他人私域内容」的那批 `admin.fde_*` 读端点，其余 `not_required` 并写 `why`。
+  // ══════════════════════════════════════════════════════════════════════
+
+  // ── admin.user_*：用户生命周期写操作（`portal/src/admin.js`）。口令/TOTP/删除/下线属安全信号 ⇒ high。
+  Object.freeze({
+    action: 'admin.user_created', namespace: 'admin', severity: 'normal',
+    readAudit: 'not_required', why: '建号是写操作，非读他人私域；写侧同事务记审计。', labelKey: 'audit.action.admin.user_created',
+    // 值面：`login`/`fde_name` 是身份事实，可记；不含口令/种子。
+    fields: Object.freeze(['login', 'fde_name']),
+  }),
+  Object.freeze({
+    action: 'admin.user_reactivated', namespace: 'admin', severity: 'normal',
+    readAudit: 'not_required', why: '复用既存行重激活，是写操作；建号路径同事务记审计。', labelKey: 'audit.action.admin.user_reactivated',
+    fields: Object.freeze(['login', 'fde_name', 'reactivated']),
+  }),
+  Object.freeze({
+    action: 'admin.user_updated', namespace: 'admin', severity: 'normal',
+    readAudit: 'not_required', why: '改用户属性是写操作，非读他人私域；写侧记审计。', labelKey: 'audit.action.admin.user_updated',
+    // `fields` = 本次改动涉及的**字段名数组**（排除 login）；只记改了哪些键，不记值。
+    fields: Object.freeze(['fields']),
+  }),
+  Object.freeze({
+    action: 'admin.user_last_admin_confirmed', namespace: 'admin', severity: 'normal',
+    readAudit: 'not_required', why: '「最后一个管理员」确认位的留痕，写操作；#648 B 真救下拦截才记。', labelKey: 'audit.action.admin.user_last_admin_confirmed',
+    fields: Object.freeze(['confirm_last_admin', 'remaining_active_admins', 'role', 'status']),
+  }),
+  Object.freeze({
+    action: 'admin.user_locale_updated', namespace: 'admin', severity: 'normal',
+    readAudit: 'not_required', why: '语言偏好写操作，非读他人私域；#828 单独留一行。', labelKey: 'audit.action.admin.user_locale_updated',
+    fields: Object.freeze(['locale']),
+  }),
+  Object.freeze({
+    action: 'admin.user_offboarding_started', namespace: 'admin', severity: 'normal',
+    readAudit: 'not_required', why: '有 FDE 资源用户排队下线，是写操作；只记发起，非读私域。', labelKey: 'audit.action.admin.user_offboarding_started',
+    fields: Object.freeze(['user_id', 'fde_name']),
+  }),
+  Object.freeze({
+    action: 'admin.user_disabled', namespace: 'admin', severity: 'normal',
+    readAudit: 'not_required', why: '无资源用户立即禁用，是写操作；用户行永久保留（非硬删）。', labelKey: 'audit.action.admin.user_disabled',
+    fields: Object.freeze(['user_id']),
+  }),
+  Object.freeze({
+    action: 'admin.user_password_reset', namespace: 'admin', severity: 'high',
+    readAudit: 'not_required', why: '管理员重置口令是安全信号（high），写操作；不记口令值只记发生。', labelKey: 'audit.action.admin.user_password_reset',
+    // 无 details（`recordAdminAudit` 默认 `{}`）：重置动作本身即信号，口令明文/哈希一律不入账。
+    fields: Object.freeze([]),
+  }),
+  Object.freeze({
+    action: 'admin.user_totp_enroll', namespace: 'admin', severity: 'normal',
+    readAudit: 'not_required', why: '绑 TOTP 写操作；种子仅本次响应下发、不入账（非 reset 类安全信号，normal）。', labelKey: 'audit.action.admin.user_totp_enroll',
+    fields: Object.freeze([]),
+  }),
+  Object.freeze({
+    action: 'admin.user_totp_reset', namespace: 'admin', severity: 'high',
+    readAudit: 'not_required', why: '清除 TOTP 是安全信号（绕过二因子），high；不记种子。', labelKey: 'audit.action.admin.user_totp_reset',
+    fields: Object.freeze([]),
+  }),
+
+  // ── admin.fde_*：管理台**读他人私域内容**的读面留痕（§2 口径，readAudit: required）。
+  // 这批是 GET：admin 看别人的目录/会话/文件，必须反记一行；否则「谁在何时读了谁的内容」查无实据。
+  Object.freeze({
+    action: 'admin.fde_dirs_listed', namespace: 'admin', severity: 'normal',
+    readAudit: 'required', labelKey: 'audit.action.admin.fde_dirs_listed',
+    fields: Object.freeze(['fde_name', 'item_count']),
+  }),
+  Object.freeze({
+    action: 'admin.fde_sessions_listed', namespace: 'admin', severity: 'normal',
+    readAudit: 'required', labelKey: 'audit.action.admin.fde_sessions_listed',
+    fields: Object.freeze(['fde_name', 'item_count', 'cwd', 'include_archived']),
+  }),
+  Object.freeze({
+    action: 'admin.fde_session_read', namespace: 'admin', severity: 'normal',
+    readAudit: 'required', labelKey: 'audit.action.admin.fde_session_read',
+    // 会话详情与事件历史两条 GET 都用这个动作（同形状：读了谁的哪个会话）。
+    fields: Object.freeze(['fde_name', 'session_id']),
+  }),
+  Object.freeze({
+    action: 'admin.fde_folded_read', namespace: 'admin', severity: 'normal',
+    readAudit: 'required', labelKey: 'audit.action.admin.fde_folded_read',
+    fields: Object.freeze(['fde_name', 'session_id', 'round']),
+  }),
+  Object.freeze({
+    action: 'admin.fde_files_tree', namespace: 'admin', severity: 'normal',
+    readAudit: 'required', labelKey: 'audit.action.admin.fde_files_tree',
+    fields: Object.freeze(['fde_name', 'path', 'item_count']),
+  }),
+  Object.freeze({
+    action: 'admin.fde_file_read', namespace: 'admin', severity: 'normal',
+    readAudit: 'required', labelKey: 'audit.action.admin.fde_file_read',
+    // 只记 path + mode，不记文件内容（读的是内容，但审计只记「读了哪个」的形状）。
+    fields: Object.freeze(['fde_name', 'path', 'mode']),
+  }),
+  Object.freeze({
+    action: 'admin.fde_ports_listed', namespace: 'admin', severity: 'normal',
+    readAudit: 'required', labelKey: 'audit.action.admin.fde_ports_listed',
+    // 读某台 FDE 的端口分配 = 读他人资源 ⇒ required。
+    fields: Object.freeze(['fde_name', 'item_count']),
+  }),
+  // 端口**改块（搬迁）**是 POST 写操作，非 GET 读面 ⇒ not_required（readAudit 是读面概念，写侧不受其约束）。
+  Object.freeze({
+    action: 'admin.fde_ports_block_moved', namespace: 'admin', severity: 'normal',
+    readAudit: 'not_required', why: '端口改块搬迁是 POST 写操作，非读他人私域内容；仅真搬了才记。', labelKey: 'audit.action.admin.fde_ports_block_moved',
+    fields: Object.freeze(['fde_name', 'from_block_start', 'to_block_start', 'released_allocations', 'inserted_allocations', 'revoked_grants']),
+  }),
+  // 号池占用总览读的是**平台全局快照**（不是某个特定他人的私域），故 not_required；仍在 GET 处理内主动记一行。
+  Object.freeze({
+    action: 'admin.preview_ports_usage_listed', namespace: 'admin', severity: 'normal',
+    readAudit: 'not_required', why: '读的是平台号池全局快照，非某个他人的私域内容；已在 GET 处理内主动记一行。', labelKey: 'audit.action.admin.preview_ports_usage_listed',
+    fields: Object.freeze(['total_blocks', 'free_count', 'occupied_block_count', 'limit']),
+  }),
+
+  // ── admin 凭据 / 密钥类写操作（安全信号 ⇒ high）。凭据值一律不入账，只记形状。
+  Object.freeze({
+    action: 'admin.git_credential_set', namespace: 'admin', severity: 'high',
+    readAudit: 'not_required', why: '设 FDE git 凭据是安全信号（high）；token 明文绝不入 details。', labelKey: 'audit.action.admin.git_credential_set',
+    fields: Object.freeze(['fde_name', 'host']),
+  }),
+  Object.freeze({
+    action: 'admin.git_credential_deleted', namespace: 'admin', severity: 'high',
+    readAudit: 'not_required', why: '删 FDE git 凭据是安全信号（high）；只记 host + 是否真删。', labelKey: 'audit.action.admin.git_credential_deleted',
+    fields: Object.freeze(['fde_name', 'host', 'deleted']),
+  }),
+  Object.freeze({
+    action: 'admin.mcp_credential_rotated', namespace: 'admin', severity: 'high',
+    readAudit: 'not_required', why: '轮转 MCP 凭据是安全信号（high）；target=capability:slug，值不入账只记 slot。', labelKey: 'audit.action.admin.mcp_credential_rotated',
+    fields: Object.freeze(['slot', 'set']),
+  }),
+  Object.freeze({
+    action: 'admin.mcp_credential_revoked', namespace: 'admin', severity: 'high',
+    readAudit: 'not_required', why: '吊销 MCP 凭据是安全信号（high）；只记 slot + set=false。', labelKey: 'audit.action.admin.mcp_credential_revoked',
+    fields: Object.freeze(['slot', 'set']),
+  }),
+
+  // ── admin 平台配置写操作（本地单行配置，同事务记审计）。
+  Object.freeze({
+    action: 'admin.runtime_settings_updated', namespace: 'admin', severity: 'normal',
+    readAudit: 'not_required', why: '运行时设置写操作，类1同事务记审计；非读他人私域。', labelKey: 'audit.action.admin.runtime_settings_updated',
+    // `previous_value` 让「改了什么」可读旧值（§3 新旧值口径）。
+    fields: Object.freeze(['key', 'value', 'previous_value']),
+  }),
+  Object.freeze({
+    action: 'admin.upload_settings_updated', namespace: 'admin', severity: 'normal',
+    readAudit: 'not_required', why: '上传上限写操作，类1同事务记审计；非读他人私域。', labelKey: 'audit.action.admin.upload_settings_updated',
+    fields: Object.freeze(['max_file_bytes', 'previous_max_bytes', 'previous_source']),
+  }),
+  Object.freeze({
+    action: 'admin.platform_prompts_updated', namespace: 'admin', severity: 'normal',
+    readAudit: 'not_required', why: '平台提示词写操作，类1同事务记审计；只记 sha/字节数不记全文。', labelKey: 'audit.action.admin.platform_prompts_updated',
+    // 只记形状：`text_sha256`/`previous_sha256` + 字节数，绝不把 addendum/override 全文抄进账。
+    fields: Object.freeze(['field', 'text_bytes', 'text_sha256', 'previous_bytes', 'previous_sha256']),
+  }),
+
+  // ── admin 邮件 / TLS / capability 市场写操作。
+  Object.freeze({
+    action: 'admin.mail_settings_updated', namespace: 'admin', severity: 'normal',
+    readAudit: 'not_required', why: 'SMTP 配置写操作；口令明文不入账，只记改了哪些键 + 口令是否变。', labelKey: 'audit.action.admin.mail_settings_updated',
+    fields: Object.freeze(['changed', 'password_changed', 'transport']),
+  }),
+  Object.freeze({
+    action: 'admin.mail_test_sent', namespace: 'admin', severity: 'normal',
+    readAudit: 'not_required', why: '发测试邮件成功；不含正文/口令，只记收件人与时刻。', labelKey: 'audit.action.admin.mail_test_sent',
+    fields: Object.freeze(['to', 'at']),
+  }),
+  Object.freeze({
+    action: 'admin.mail_test_failed', namespace: 'admin', severity: 'normal',
+    readAudit: 'not_required', why: '发测试邮件失败；只记 reason 摘要，不含正文/口令。', labelKey: 'audit.action.admin.mail_test_failed',
+    fields: Object.freeze(['to', 'at', 'reason']),
+  }),
+  Object.freeze({
+    action: 'admin.tls_updated', namespace: 'admin', severity: 'high',
+    readAudit: 'not_required', why: '换 TLS 证书是安全信号（high）；只有元数据，PEM/私钥绝不入账。', labelKey: 'audit.action.admin.tls_updated',
+    fields: Object.freeze(['subjectCN', 'sans', 'fingerprintSha256', 'notAfter', 'backupCreated', 'chainWarnings']),
+  }),
+  Object.freeze({
+    action: 'admin.tls_rolled_back', namespace: 'admin', severity: 'high',
+    readAudit: 'not_required', why: '回滚 TLS 证书是安全信号（high）；只回滚不产生新备份（backupCreated 恒 false）。', labelKey: 'audit.action.admin.tls_rolled_back',
+    fields: Object.freeze(['subjectCN', 'sans', 'fingerprintSha256', 'notAfter', 'backupCreated']),
+  }),
+  Object.freeze({
+    action: 'admin.capability_created', namespace: 'admin', severity: 'normal',
+    readAudit: 'not_required', why: '能力市场上架写操作；只记账面事实，不含包内容/base64。', labelKey: 'audit.action.admin.capability_created',
+    fields: Object.freeze(['id', 'version', 'state', 'security_score']),
+  }),
+  // 模板字面量 `admin.capability_${publish|retire}`（`http.js` 的 `adminMarketStateMatch`）展开成下面两条真名。
+  Object.freeze({
+    action: 'admin.capability_publish', namespace: 'admin', severity: 'normal',
+    readAudit: 'not_required', why: '能力发布（draft→published）写操作；只记 id + 状态。', labelKey: 'audit.action.admin.capability_publish',
+    fields: Object.freeze(['id', 'state']),
+  }),
+  Object.freeze({
+    action: 'admin.capability_retire', namespace: 'admin', severity: 'normal',
+    readAudit: 'not_required', why: '能力退役（→retired）写操作；只记 id + 状态。', labelKey: 'audit.action.admin.capability_retire',
+    fields: Object.freeze(['id', 'state']),
+  }),
+  Object.freeze({
+    action: 'admin.capability_updated', namespace: 'admin', severity: 'normal',
+    readAudit: 'not_required', why: '能力更新写操作；`has_bundle` 区分「只改文案」与「出了新版」。', labelKey: 'audit.action.admin.capability_updated',
+    fields: Object.freeze(['id', 'version', 'has_bundle']),
+  }),
+  Object.freeze({
+    action: 'admin.capability_secrets_updated', namespace: 'admin', severity: 'high',
+    readAudit: 'not_required', why: '写能力凭据槽是安全信号（high）；只记改了哪几个槽 + 作用域，绝不记值/长度。', labelKey: 'audit.action.admin.capability_secrets_updated',
+    fields: Object.freeze(['scope', 'fde_id', 'names', 'changed']),
+  }),
+
+  // ── admin 路由面（生成拒绝 / 漂移 / 漂移恢复）：只记文件名/阶段/sha8/字节数，绝不记内容。
+  Object.freeze({
+    action: 'admin.routes_generation_rejected', namespace: 'admin', severity: 'normal',
+    readAudit: 'not_required', why: '路由生成被拒的运维留痕；红线只允许 file/stage/reason/count，不记内容。', labelKey: 'audit.action.admin.routes_generation_rejected',
+    fields: Object.freeze(['file', 'stage', 'reason', 'count']),
+  }),
+  Object.freeze({
+    action: 'admin.routes_drift_detected', namespace: 'admin', severity: 'normal',
+    readAudit: 'not_required', why: '路由文件漂移被检出的运维留痕；只记 sha8/字节数，不记文件内容。', labelKey: 'audit.action.admin.routes_drift_detected',
+    // `mode_*`/`owner_*` 仅在有期望值比对时才出现（见 `routesdrift.driftAuditDetails`）。
+    fields: Object.freeze(['file', 'kind', 'stage', 'sha_before8', 'sha_after8', 'bytes', 'mode_expected', 'mode_actual', 'owner_expected', 'owner_actual']),
+  }),
+  Object.freeze({
+    action: 'admin.routes_drift_cleared', namespace: 'admin', severity: 'normal',
+    readAudit: 'not_required', why: '上一轮漂移本轮恢复干净的运维留痕；同 detected 形状。', labelKey: 'audit.action.admin.routes_drift_cleared',
+    fields: Object.freeze(['file', 'kind', 'stage', 'sha_before8', 'sha_after8', 'bytes', 'mode_expected', 'mode_actual', 'owner_expected', 'owner_actual']),
+  }),
+
+  // ── auth 命名空间：令牌 / 邮箱验证码 / 转发鉴权 / 预览票 / 登录成功。
+  Object.freeze({
+    action: 'auth.token_created', namespace: 'auth', severity: 'high',
+    readAudit: 'not_required', why: '代 FDE 签发 API 令牌是安全信号（high）；记 hash 不记令牌明文。', labelKey: 'audit.action.auth.token_created',
+    fields: Object.freeze(['token_id', 'name', 'user']),
+  }),
+  Object.freeze({
+    action: 'auth.token_revoked', namespace: 'auth', severity: 'high',
+    readAudit: 'not_required', why: '吊销 API 令牌是安全信号（high）；只记 token_id/name/user。', labelKey: 'audit.action.auth.token_revoked',
+    fields: Object.freeze(['token_id', 'name', 'user']),
+  }),
+  Object.freeze({
+    action: 'auth.csrf_denied', namespace: 'auth', severity: 'high',
+    readAudit: 'not_required', why: 'CSRF 拒绝本身就是安全信号（high）；§2 明列的「本身就是信号的拒绝」。', labelKey: 'audit.action.auth.csrf_denied',
+    fields: Object.freeze([]),
+  }),
+  Object.freeze({
+    action: 'auth.login_malformed_hash', namespace: 'auth', severity: 'normal',
+    readAudit: 'not_required', why: '登录哈希格式非法的拒绝留痕（未认证面）；不记哈希原文，只记 login。', labelKey: 'audit.action.auth.login_malformed_hash',
+    fields: Object.freeze(['login']),
+  }),
+  Object.freeze({
+    action: 'auth.login_success', namespace: 'auth', severity: 'normal',
+    readAudit: 'not_required', why: '登录成功（写侧）；非读他人私域。与 `auth.login_failed` 成对。', labelKey: 'audit.action.auth.login_success',
+    fields: Object.freeze(['login', 'method', 'at']),
+  }),
+  Object.freeze({
+    action: 'auth.forward_auth', namespace: 'auth', severity: 'normal',
+    readAudit: 'not_required', why: '每次转发鉴权判定都记（§2.7）；不记 ticket/cookie 明文与 query，只记 path。', labelKey: 'audit.action.auth.forward_auth',
+    fields: Object.freeze(['uri', 'method', 'exposure', 'result', 'grant_kind', 'subject_id', 'issuer_id', 'grant_id']),
+  }),
+  Object.freeze({
+    action: 'auth.preview_ticket_issued', namespace: 'auth', severity: 'normal',
+    readAudit: 'not_required', why: '签发预览票写操作；记 hash 前缀不记票明文。', labelKey: 'audit.action.auth.preview_ticket_issued',
+    fields: Object.freeze(['grant_kind', 'allocation_id', 'port', 'token_hash_prefix', 'expires_at']),
+  }),
+  Object.freeze({
+    action: 'auth.email_code_sent', namespace: 'auth', severity: 'normal',
+    readAudit: 'not_required', why: '邮箱验证码下发写侧留痕；记脱敏收件人 + 码哈希前缀，绝不出现明文码。', labelKey: 'audit.action.auth.email_code_sent',
+    fields: Object.freeze(['login', 'email_hint', 'code_hash_prefix', 'expires_at', 'at']),
+  }),
+  Object.freeze({
+    action: 'auth.email_code_verified', namespace: 'auth', severity: 'normal',
+    readAudit: 'not_required', why: '邮箱验证码校验通过（写侧）；不记码，只记 method/at。', labelKey: 'audit.action.auth.email_code_verified',
+    fields: Object.freeze(['login', 'method', 'at']),
+  }),
+  Object.freeze({
+    action: 'auth.email_code_failed', namespace: 'auth', severity: 'normal',
+    readAudit: 'not_required', why: '邮箱通道失败（发信失败 / 校验不可用）；只记 reason，不记码。', labelKey: 'audit.action.auth.email_code_failed',
+    fields: Object.freeze(['login', 'reason', 'at']),
+  }),
+  Object.freeze({
+    action: 'auth.email_code_reused', namespace: 'auth', severity: 'normal',
+    readAudit: 'not_required', why: '复用未过期码（免重发）留痕；记哈希前缀不记明文码。', labelKey: 'audit.action.auth.email_code_reused',
+    fields: Object.freeze(['login', 'email_hint', 'code_hash_prefix', 'reused_from_code_id', 'expires_at', 'at']),
+  }),
+
+  // ── user 命名空间：自助改密 + 用户面能力市场动作。
+  Object.freeze({
+    action: 'user.password_changed', namespace: 'user', severity: 'normal',
+    readAudit: 'not_required', why: '本人自助改密（写侧）；actor 是本人，非读他人私域。', labelKey: 'audit.action.user.password_changed',
+    fields: Object.freeze(['login', 'self_service', 'sessions_revoked']),
+  }),
+  // 模板字面量 `user.capability_${install|uninstall|enabled}`（`http.js` marketActionMatch）展开成下面三条真名。
+  Object.freeze({
+    action: 'user.capability_install', namespace: 'user', severity: 'normal',
+    readAudit: 'not_required', why: '用户面装能力写操作；只记结果与版本，不记磁盘路径。', labelKey: 'audit.action.user.capability_install',
+    fields: Object.freeze(['changed', 'version', 'enabled']),
+  }),
+  Object.freeze({
+    action: 'user.capability_uninstall', namespace: 'user', severity: 'normal',
+    readAudit: 'not_required', why: '用户面卸能力写操作；只记结果与版本。', labelKey: 'audit.action.user.capability_uninstall',
+    fields: Object.freeze(['changed', 'version', 'enabled']),
+  }),
+  Object.freeze({
+    action: 'user.capability_enabled', namespace: 'user', severity: 'normal',
+    readAudit: 'not_required', why: '用户面启用/停用能力写操作；只记结果与版本。', labelKey: 'audit.action.user.capability_enabled',
+    fields: Object.freeze(['changed', 'version', 'enabled']),
+  }),
+
+  // ── llm 命名空间：FDE 侧 LLM 配置（绑定）写操作。
+  Object.freeze({
+    action: 'llm.config_updated', namespace: 'llm', severity: 'normal',
+    readAudit: 'not_required', why: 'FDE LLM 绑定写操作；记模型名/虚拟 key 动作形状，不记 api key 值。', labelKey: 'audit.action.llm.config_updated',
+    fields: Object.freeze(['fde_name', 'provider_id', 'main_model', 'embedding_model', 'vision_model', 'virtual_key_action', 'virtual_key_rotated']),
+  }),
+  Object.freeze({
+    action: 'llm.config_deleted', namespace: 'llm', severity: 'normal',
+    readAudit: 'not_required', why: 'FDE LLM 绑定删除写操作；只记 fde_name。', labelKey: 'audit.action.llm.config_deleted',
+    fields: Object.freeze(['fde_name']),
+  }),
+
+  // ── run / approval 命名空间：runner 领取 / 收尾 / 释放、审批创建（`internal.js`，best-effort）。
+  Object.freeze({
+    action: 'run.claim', namespace: 'run', severity: 'normal',
+    readAudit: 'not_required', why: 'runner 领取任务的运行时事件；target=run.id，非读他人私域。', labelKey: 'audit.action.run.claim',
+    fields: Object.freeze(['attempt']),
+  }),
+  Object.freeze({
+    action: 'run.finish', namespace: 'run', severity: 'normal',
+    readAudit: 'not_required', why: '任务收尾的运行时事件；只记状态与队列态。', labelKey: 'audit.action.run.finish',
+    fields: Object.freeze(['state', 'queue_status']),
+  }),
+  Object.freeze({
+    action: 'run.release', namespace: 'run', severity: 'normal',
+    readAudit: 'not_required', why: '任务释放的运行时事件；只记 reason/outcome。', labelKey: 'audit.action.run.release',
+    fields: Object.freeze(['reason', 'outcome']),
+  }),
+  Object.freeze({
+    action: 'approval.create', namespace: 'approval', severity: 'normal',
+    readAudit: 'not_required', why: '审批请求创建的运行时事件；只记 run_id/tool_call_id。', labelKey: 'audit.action.approval.create',
+    fields: Object.freeze(['run_id', 'tool_call_id']),
+  }),
+
+  // ── container / network / fde 命名空间：provisioner 自愈与失败留痕（actor NULL）。
+  Object.freeze({
+    action: 'container.orphan_removed', namespace: 'container', severity: 'normal',
+    readAudit: 'not_required', why: '孤儿容器清理的运维事件；只记 reason，非读他人私域。', labelKey: 'audit.action.container.orphan_removed',
+    fields: Object.freeze(['reason']),
+  }),
+  Object.freeze({
+    action: 'network.orphan_removed', namespace: 'network', severity: 'normal',
+    readAudit: 'not_required', why: '孤儿网络清理的运维事件；只记 reason。', labelKey: 'audit.action.network.orphan_removed',
+    fields: Object.freeze(['reason']),
+  }),
+  Object.freeze({
+    action: 'fde.network_create_failed', namespace: 'fde', severity: 'normal',
+    readAudit: 'not_required', why: '建 FDE 网络失败的运维留痕（#953）；本层无凭据，details 无密钥。', labelKey: 'audit.action.fde.network_create_failed',
+    fields: Object.freeze(['fde', 'network', 'subnet', 'status', 'docker_message']),
+  }),
+
+  // ── internal 命名空间：MCP hub 解析 / 调用 / 策略拒绝（actor NULL，best-effort，不记 args）。
+  Object.freeze({
+    action: 'internal.mcp_servers_resolved', namespace: 'internal', severity: 'normal',
+    readAudit: 'not_required', why: '解析 FDE 可用 MCP server 的运行面事件；只记 server/slot 名与缺失项。', labelKey: 'audit.action.internal.mcp_servers_resolved',
+    fields: Object.freeze(['servers', 'slots', 'missing']),
+  }),
+  Object.freeze({
+    action: 'internal.mcp_hub_call', namespace: 'internal', severity: 'normal',
+    readAudit: 'not_required', why: 'MCP hub 工具调用留痕；只记形状（谁/哪个 server/工具/成不成/多久），不记 args。', labelKey: 'audit.action.internal.mcp_hub_call',
+    // `code` 仅错误分支出现（成功形状无此键）。
+    fields: Object.freeze(['fde', 'slug', 'tool', 'outcome', 'durationMs', 'code']),
+  }),
+  // ⚠ 无点号前缀的动作名：历史遗留（`capability_policy_denied`），namespace 归 `internal`（hub 面的策略执行）。
+  Object.freeze({
+    action: 'capability_policy_denied', namespace: 'internal', severity: 'normal',
+    readAudit: 'not_required', why: '能力策略拒绝的 403 留痕；只记 fde/slug/tool/reason，不记 args。', labelKey: 'audit.action.capability_policy_denied',
+    fields: Object.freeze(['fde', 'slug', 'tool', 'reason']),
   }),
 ]);
 
