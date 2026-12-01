@@ -16,7 +16,7 @@ import { onMounted, ref } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { api, ApiError } from '../api';
 
-const { t } = useI18n();
+const { t, te } = useI18n();
 
 /** 后端返回的审计条目形状（`details` 是不定形 jsonb，前端不猜结构）。 */
 interface AuditItem {
@@ -217,10 +217,12 @@ function labelKeyFor(action: string): string | null {
   return m && typeof m.labelKey === 'string' && m.labelKey !== '' ? m.labelKey : null;
 }
 
-/** 动作主显示：有 labelKey ⇒ `t(labelKey)`；否则回落原动作名（不报错、不吞行）。 */
+/** 动作主显示：有 labelKey 且 **该 i18n 文案存在** ⇒ `t(labelKey)`；否则回落原动作名。
+ * ⚠ 回填 registry 后大量动作有 labelKey 但**没有**对应文案（`audit.action.*`）：
+ *   直接 `t(labelKey)` 会把键名当值显示（“显示成键名”）并刷控制台告警 ⇒ 先 `te()` 判存在性，不存在就回落原动作名（不报错、不吞行）。 */
 function actionLabel(action: string): string {
   const key = labelKeyFor(action);
-  return key ? t(key) : action;
+  return key && te(key) ? t(key) : action;
 }
 
 /** `details` 单元格值收成展示字符串：对象/数组 JSON，其余 String；null ⇒ 'null'。 */
@@ -306,7 +308,7 @@ function exportCsv(): void {
           >
             <option value="">{{ t('admin.audit.actionAllOption') }}</option>
             <option v-for="opt in actionOptions" :key="opt.action" :value="opt.action">
-              {{ t(opt.labelKey) }}
+              {{ te(opt.labelKey) ? t(opt.labelKey) : opt.action }}
             </option>
           </select>
         </label>
