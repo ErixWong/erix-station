@@ -702,6 +702,24 @@ export function createMcpHub(options = {}) {
   }
 
   /**
+   * 主动失效某个 slug 的常驻进程（issue #981 ②/⑦）：凭据轮换/撤销、条目 manifest 更新后调用。
+   *
+   * **不取互斥锁**：撤销要**立即**生效，不能等一个可能挂住的在飞调用跑完（单请求上限 300 s）。
+   * 代价说清：在飞的那一次调用会以 `mcp_unreachable` 失败（`settleAll` 带这条 why），
+   * 下一次调用重新 spawn ⇒ 读到新凭据 / 新 spec。
+   *
+   * 幂等：没条目 / 没子进程 ⇒ `{ invalidated: false }`，不抛。
+   * @returns {Promise<{invalidated: boolean, state: string}>}
+   */
+  async function invalidate(slug, { why = '凭据或条目配置已更新，常驻进程已回收' } = {}) {
+    const e = entries.get(String(slug ?? ''));
+    if (!e) return { invalidated: false, state: 'absent' };
+    if (!e.child) return { invalidated: false, state: e.state };
+    await killChild(e, hubError(HUB_ERRORS.UNREACHABLE, why));
+    return { invalidated: true, state: e.state };
+  }
+
+  /**
    * 管理面用（阶段 3）：`{ state, lastErrorCode, lastSeenAt, pid? }`。
    * ⚠ `state` **如实反映进程表实**：child 在但已 exit ⇒ `exited`（而不是继续报 `ready`）——
    * 否则运维看管理面会得到一个与事实相反的答案（runner `mcp-client.js:455` 同口径）。
@@ -739,7 +757,7 @@ export function createMcpHub(options = {}) {
     }
   }
 
-  return { callTool, listTools, health, shutdown, healthAll: () => [...entries.keys()].map((s) => ({ slug: s, ...health(s) })) };
+  return { callTool, listTools, health, invalidate, shutdown, healthAll: () => [...entries.keys()].map((s) => ({ slug: s, ...health(s) })) };
 }
 
 /** stdio 子进程 env：白名单 + 槽位值（`ERIX_*`/`STATION_*` 不传，runner §10.9 同口径）。 */
