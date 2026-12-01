@@ -24,7 +24,7 @@ import { test, afterEach } from 'node:test';
 import {
   MarketError, MCP_LIMITS, installCapability, listCapabilitiesForFde, listMcpServersForFde, listSlots, publishItem,
   missingRequiredSlotsForEnable, resolveMcpServersForFde, setCapabilityEnabled, setItemState, setSlotValues, updateItem, validateBundle,
-  assertPlatformResidentTransport, validateMcpFields,
+  assertPlatformResidentTransport, validateMcpFields, readToolsCacheState, recordToolsCache,
 } from '../src/market.js';
 
 
@@ -1055,5 +1055,183 @@ test('#981①发布 platform+http：publishItem 被拒且零物化行（不写 c
   const inserts = pool.sqlLog.filter((q) => q.includes('INSERT INTO capability_items'));
   assert.equal(inserts.length, 0, `应零物化行，实际 SQL:\n${pool.sqlLog.join('\n')}`);
   assert.equal(pool.items.length, 0, '内存里也不应多出一条 item');
+});
+
+
+// ---------------------------------------------------------------------------
+// issue #981 ⑤：`tools_cache_gen` 的 DB 级 CAS（回填不能被旧结果覆盖）
+// 专用假 pool：只认本单需要的两条形状（readToolsCacheState 的 SELECT、recordToolsCache
+// 的 CAS/非 CAS UPDATE），别的 SQL 直接抛（照本文件 McpFake 的口径：只实现自己声称的谓词）。
+// ---------------------------------------------------------------------------
+class ToolsCasFake {
+  constructor(manifest = {}) {
+    this.row = { id: 'item-1', slug: 'hub.demo', kind: 'mcp', manifest: { ...manifest } };
+    this.writes = [];   // 记录每次真正落库的 tools_cache，便于断言「谁覆盖了谁」
+  }
+
+  // 库里当前的 tools_cache_gen（缺省 '0'），模拟 DB 里的 COALESCE(manifest->>'tools_cache_gen','0')。
+  curGen() {
+    const g = this.row.manifest.tools_cache_gen;
+    return g === undefined || g === null ? '0' : String(g);
+  }
+
+  // 复刻实现里的脏值闸（必修②）：非 1..9 位十进制一律当 0（CAS 比较）/ +1 归 1（genExpr）。
+  static isCleanGen(t) { return /^[0-9]{1,9}$/.test(t); }
+  static nextGenOf(t) { return ToolsCasFake.isCleanGen(t) ? String(Number(t) + 1) : '1'; }
+  static casGenOf(t) { return ToolsCasFake.isCleanGen(t) ? t : '0'; }
+
+  async query(sql, params = []) {
+    const s = sql.replace(/\s+/g, ' ').trim();
+
+    // readToolsCacheState 的 SELECT（同时取 tools_cache 与 tools_cache_gen）。
+    if (s.includes("SELECT manifest->'tools_cache' AS tools_cache")
+      && s.includes("COALESCE(manifest->>'tools_cache_gen', '0') AS tools_cache_gen")) {
+      return { rows: [{ tools_cache: this.row.manifest.tools_cache ?? null, tools_cache_gen: this.curGen() }] };
+    }
+
+    // recordToolsCache 的 UPDATE（CAS 与非 CAS 两种形状）。
+    if (s.startsWith('UPDATE capability_items SET manifest = jsonb_set') && s.includes("'{tools_cache}'")) {
+      // 必修③（假 pool 不许替实现兜底，§8.14）：这条 UPDATE 必须**自己**更新 tools_cache_gen。
+      // 实现要是把 '{tools_cache_gen}' 那段从 SET 里删了，这里必须抛——fake 不替它把代号补上。
+      if (!s.includes("'{tools_cache_gen}'") || !s.includes('to_jsonb')) {
+        throw new Error('fake: 实现没有更新 tools_cache_gen');
+      }
+      // CAS 形状的识别认的是**谓词本身**（`... END = $2`），不是参数位置：
+      // 删掉 CAS 谓词就该退化成无条件写（TC-1/TC-4 转红）——这正是想要的变异灵敏度。
+      const isCas = s.includes('END = $2');
+      if (isCas && ToolsCasFake.casGenOf(this.curGen()) !== String(params[1])) return { rows: [] };   // 代号已变 ⇒ 0 行（CAS 落空）
+      const toolsParamIdx = isCas ? 2 : 1;   // CAS: [slug, expectedGen, tools]；非 CAS: [slug, tools]
+      const nextGen = ToolsCasFake.nextGenOf(this.curGen());   // 复刻脏值安全的 genExpr（必修②）
+      this.row.manifest.tools_cache = JSON.parse(params[toolsParamIdx]);
+      this.row.manifest.tools_cache_gen = nextGen;
+      this.writes.push(JSON.parse(params[toolsParamIdx]));
+      return { rows: [{ id: this.row.id, slug: this.row.slug }] };
+    }
+
+    throw new Error(`ToolsCasFake 不认识的 SQL：${s}`);
+  }
+}
+
+test('TC-1 CAS 落空：读到的代号被别人抢先 +1 ⇒ recordToolsCache 放弃写（stale、不抛），库里保持别人的值', async () => {
+  const pool = new ToolsCasFake({ tools_cache: [] });
+  const st = await readToolsCacheState({ pool, slug: 'hub.demo' });
+  assert.equal(st.exists, true);
+  assert.equal(st.empty, true);
+  assert.equal(st.gen, '0');
+
+  // 模拟别的副本先写：库里 tools_cache 变成「别人的」，代号 +1。
+  pool.row.manifest.tools_cache = [{ name: 'other', description: '' }];
+  pool.row.manifest.tools_cache_gen = '1';
+
+  const out = await recordToolsCache({ pool, slug: 'hub.demo', tools: [{ name: 'mine' }], expectedGen: st.gen });
+  assert.equal(out.written, false, `应放弃写：${JSON.stringify(out)}`);
+  assert.equal(out.reason, 'stale');
+  assert.equal(out.slug, 'hub.demo');
+  assert.equal(out.tools, 1);
+  // 库里 tools_cache 没被动过（仍是别人的），代号也没被这条落空的写 +1。
+  assert.deepEqual(pool.row.manifest.tools_cache, [{ name: 'other', description: '' }]);
+  assert.equal(pool.row.manifest.tools_cache_gen, '1');
+});
+
+test('TC-2 CAS 命中：代号未变 ⇒ 写入新值并把 tools_cache_gen +1', async () => {
+  const pool = new ToolsCasFake({ tools_cache: [] });
+  const st = await readToolsCacheState({ pool, slug: 'hub.demo' });
+  assert.equal(st.gen, '0');
+  const out = await recordToolsCache({ pool, slug: 'hub.demo', tools: [{ name: 'a' }], expectedGen: st.gen });
+  assert.equal(out.written, true);
+  assert.equal(out.tools, 1);
+  assert.deepEqual(pool.row.manifest.tools_cache, [{ name: 'a', description: '' }]);
+  assert.equal(pool.row.manifest.tools_cache_gen, '1');
+});
+
+test('TC-3 runner 上报路径（无 expectedGen）⇒ 无条件写成功，代号仍 +1（让后续 CAS 正确失效）', async () => {
+  const pool = new ToolsCasFake({ tools_cache: [{ name: 'old', description: '' }], tools_cache_gen: '2' });
+  const out = await recordToolsCache({ pool, slug: 'hub.demo', tools: [{ name: 'runner' }] });
+  assert.equal(out.written, true);
+  assert.deepEqual(pool.row.manifest.tools_cache, [{ name: 'runner', description: '' }]);
+  assert.equal(pool.row.manifest.tools_cache_gen, '3');
+});
+
+test('TC-4 两个回填乱序（本单正题）：旧结果后提交 ⇒ 库里是先提交那份，旧的回填报 stale 且不覆盖', async () => {
+  const pool = new ToolsCasFake({ tools_cache: [] });
+  // 两个回填都在慢操作前读到同一个代号（gen '0'）。
+  const stA = await readToolsCacheState({ pool, slug: 'hub.demo' });
+  const stB = await readToolsCacheState({ pool, slug: 'hub.demo' });
+  assert.equal(stA.gen, '0');
+  assert.equal(stB.gen, '0');
+
+  // 「新结果」B 先提交：CAS 命中 ⇒ 写入 B、代号→'1'。
+  const outB = await recordToolsCache({ pool, slug: 'hub.demo', tools: [{ name: 'B-fresh' }], expectedGen: stB.gen });
+  assert.equal(outB.written, true);
+
+  // 「旧结果」A（携带旧 tools）后提交，仍带旧代号 '0' ⇒ CAS 落空。
+  const outA = await recordToolsCache({ pool, slug: 'hub.demo', tools: [{ name: 'A-stale' }], expectedGen: stA.gen });
+  assert.equal(outA.written, false, `后提交的旧结果应落空：${JSON.stringify(outA)}`);
+  assert.equal(outA.reason, 'stale');
+
+  // 最终库里是**先提交**那份 B；旧结果 A 没有覆盖它。
+  assert.deepEqual(pool.row.manifest.tools_cache, [{ name: 'B-fresh', description: '' }]);
+  assert.equal(pool.row.manifest.tools_cache_gen, '1');
+  assert.equal(pool.writes.length, 1, '只应有 B 一次真正落库');
+});
+
+// 必修②：代号被手改成非数字（脏值）时，写表达式必须自己兜住，不能把回填变成 500。
+test('TC-5 脏代号（库里被改成非数字）⇒ 无代号上报路径不抛、写成功且代号归 1', async () => {
+  const pool = new ToolsCasFake({ tools_cache: [{ name: 'old', description: '' }], tools_cache_gen: 'abc' });
+  const out = await recordToolsCache({ pool, slug: 'hub.demo', tools: [{ name: 'runner' }] });
+  assert.equal(out.written, true, `脏代号不该抛，应写成功：${JSON.stringify(out)}`);
+  assert.deepEqual(pool.row.manifest.tools_cache, [{ name: 'runner', description: '' }]);
+  assert.equal(pool.row.manifest.tools_cache_gen, '1', '脏值 ⇒ 归 1（不是 NaN，也不抛 22P02）');
+});
+
+// 必修②：CAS 谓词比较也要同口径——脏值当 0，所以携 expectedGen '0' 的 CAS 写能命中脏行。
+test('TC-6 脏代号下的 CAS 写：谓词把脏值当 0 ⇒ expectedGen=0 命中、写成功且代号归 1', async () => {
+  const pool = new ToolsCasFake({ tools_cache: [], tools_cache_gen: 'abc' });
+  const st = await readToolsCacheState({ pool, slug: 'hub.demo' });
+  assert.equal(st.gen, '0', '读侧把脏代号当 0');
+  const out = await recordToolsCache({ pool, slug: 'hub.demo', tools: [{ name: 'a' }], expectedGen: st.gen });
+  assert.equal(out.written, true, `脏值被谓词归 0 ⇒ 应命中：${JSON.stringify(out)}`);
+  assert.equal(pool.row.manifest.tools_cache_gen, '1', '脏值 ⇒ +1 归 1');
+});
+
+// ---------------------------------------------------------------------------
+// 必修①：updateItem 必须拿**锁内重读**的 manifest 做合并基线，不能让旧快照把代号写回去。
+// 假 pool：锁前读与锁内读返回**不同**的 manifest（锁内那份代号已被回填推进到 5）。
+// ---------------------------------------------------------------------------
+class GenRegressionFake {
+  constructor() {
+    this.staleManifest = { transport: 'stdio', command: 'node', args: [], reason: 'stateful', tools_cache: [], tools_cache_gen: '0' };
+    this.freshManifest = { transport: 'stdio', command: 'node', args: [], reason: 'stateful', tools_cache: [{ name: 'fresh', description: '' }], tools_cache_gen: '5' };
+    this.writtenManifest = null;
+  }
+  async connect() { return { query: (sql, params) => this.query(sql, params), release: () => {} }; }
+  async query(sql, params = []) {
+    const s = String(sql).replace(/\s+/g, ' ').trim();
+    if (/^(BEGIN|COMMIT|ROLLBACK)$/.test(s)) return { rows: [] };
+    if (s === 'SELECT id FROM capability_items WHERE id = $1 FOR UPDATE') return { rows: [{ id: 'item-1' }] };
+    // 锁内重读（必修①新加的那条）：返回被回填推进后的**新**快照。
+    if (s === 'SELECT manifest FROM capability_items WHERE id = $1') return { rows: [{ manifest: this.freshManifest }] };
+    if (s.includes('SELECT 1 AS one FROM capability_param_values')) return { rows: [] };
+    if (s.includes('UPDATE capability_items') && s.includes('manifest = $10::jsonb')) {
+      this.writtenManifest = JSON.parse(params[9]);
+      return { rows: [{ id: 'item-1', kind: 'mcp', slug: 'hub', name: params[1], summary: params[2], when_to_use: params[3], description_md: params[4], version: params[5], author: params[6], tags: params[7], license: params[8], state: 'published', manifest: this.writtenManifest, security_score: null, security_warnings: [], created_by: null, published_at: new Date(), retired_at: null, created_at: new Date(), updated_at: new Date() }] };
+    }
+    // 事务外的锁前读（多列）：返回回填**之前**的旧快照（代号 0）。
+    if (s.includes('FROM capability_items WHERE id = $1')) {
+      return { rows: [{ id: 'item-1', kind: 'mcp', slug: 'hub', name: '名字', summary: '旧摘要', when_to_use: 'w', description_md: '', version: '1.0.0', author: null, tags: [], license: null, state: 'published', manifest: this.staleManifest, security_score: null, security_warnings: [], created_by: null, published_at: new Date(), retired_at: null, created_at: new Date(), updated_at: new Date() }] };
+    }
+    throw new Error(`GenRegressionFake 不认识：${s}`);
+  }
+}
+
+test('UR-1 updateItem 锁前读到旧快照 ⇒ 落库必须是锁内重读那份，代号不回退（必修①）', async () => {
+  const pool = new GenRegressionFake();
+  await updateItem({ pool, itemId: 'item-1', fields: { summary: '新摘要' } });
+  assert.ok(pool.writtenManifest, '应发生一次落库');
+  assert.equal(pool.writtenManifest.tools_cache_gen, '5',
+    `落库的代号必须是锁内重读到的 '5'（不回退）；写成 '0' 说明用了锁前快照：${JSON.stringify(pool.writtenManifest)}`);
+  assert.deepEqual(pool.writtenManifest.tools_cache, [{ name: 'fresh', description: '' }],
+    'tools_cache 也必须是锁内那份，不能被旧快照抹掉');
+  assert.equal(pool.writtenManifest.summary === undefined, true, 'summary 是列不是 manifest，不该混进 manifest');
 });
 

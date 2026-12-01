@@ -6632,10 +6632,16 @@ function claimTokenHeader(req) {
 async function backfillToolsCache({ hub, pool, slug, log } = {}) {
   try {
     if (typeof hub?.listTools !== 'function') return;
-    if (!await market.toolsCacheIsEmpty({ pool, slug })) return;
+    // issue #981 ⑤：代号要在**慢操作之前**读——`listTools` 可能几秒，这期间别的副本/请求
+    // 可能已经写入了更新的结果；写的时候拿这个代号当 CAS 谓词，落空就放弃（先提交的赢）。
+    const st = await market.readToolsCacheState({ pool, slug });
+    if (!st.exists || !st.empty) return;
     const { tools } = await hub.listTools({ slug });
     if (Array.isArray(tools) && tools.length > 0) {
-      await market.recordToolsCache({ pool, slug, tools });
+      const out = await market.recordToolsCache({ pool, slug, tools, expectedGen: st.gen });
+      if (out.written === false) {
+        log?.debug?.(`[mcp-hub] tools_cache 回填落空（代号已变，放弃写）：${slug}`);
+      }
     }
   } catch (err) {
     log?.warn?.(`[mcp-hub] tools_cache 惰性补齐失败（忽略，不影响本次调用）：${slug}: ${String(err?.code ?? '')} ${String(err?.message ?? err)}`);

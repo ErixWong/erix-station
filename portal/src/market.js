@@ -1038,7 +1038,17 @@ export async function updateItem({ pool, actorId = null, itemId, fields = {} }) 
       // → A 写入值 ⇒ platform 条目带值。两个方向都锁同一条 `capability_items` 行
       // （`FOR UPDATE`）即可，因为值写入那一侧也会先锁它（见 `setSlotValues`）。
       await client.query('SELECT id FROM capability_items WHERE id = $1 FOR UPDATE', [itemId]);
-      if (merged.resident === 'platform') {
+      // issue #981 ⑤（评审必修①）：**拿到行锁后重读 manifest** 再合并。
+      // 锁前读到的 `cur.manifest` 可能是旧的：这期间回填可能把 `tools_cache_gen` 推进了（甚至写了新的
+      // `tools_cache`）；把旧快照整体写回会让代号**回退**，之前读到旧代号的回填就能再次命中 CAS
+      // ⇒ CAS 形同虚设。所以合并基线必须是锁内这一份。
+      const freshRow = (await client.query(
+        'SELECT manifest FROM capability_items WHERE id = $1', [itemId])).rows[0];
+      const freshManifest = asJson(freshRow?.manifest, {});
+      const mergedFresh = { ...freshManifest, ...mcpManifest };
+      // 合并面再判一次（①②：platform+http）——基线换了，判据必须跟着换。
+      assertPlatformResidentTransport(mergedFresh);
+      if (mergedFresh.resident === 'platform') {
         const hasValues = await client.query(
           `SELECT 1 AS one FROM capability_param_values WHERE item_id = $1 LIMIT 1`, [itemId]);
         if (hasValues.rows?.length > 0) {
@@ -1059,7 +1069,7 @@ export async function updateItem({ pool, actorId = null, itemId, fields = {} }) 
                 tags = $8, license = $9, manifest = $10::jsonb, updated_at = now()
           WHERE id = $1 RETURNING ${ITEM_COLUMNS}`,
         [itemId, next.name, next.summary, next.when_to_use, next.description_md ?? '', next.version,
-          next.author ?? null, next.tags ?? [], next.license ?? null, JSON.stringify(merged)]);
+          next.author ?? null, next.tags ?? [], next.license ?? null, JSON.stringify(mergedFresh)]);
       if (fields.slots !== undefined) await replaceParams(client, { itemId, slots });
       return toAdminItemDto(r.rows[0]);
     });
@@ -1968,20 +1978,35 @@ export async function mcpSecretsReadyMap(pool, fdeId, itemIds) {
 }
 
 /**
+ * 读 hub 条目的 tools_cache 状态（issue #981 ⑤ 的 CAS 前置）：`{ exists, empty, gen }`。
+ * `gen` = manifest 里的 `tools_cache_gen`（由 `to_jsonb(int)` 存成 **JSON 数字**，读时经 `->>` 取成文本，缺省 `'0'`）——
+ * 回填方在**慢操作（listTools）之前**读它，写的时候把它当 CAS 谓词。
+ */
+export async function readToolsCacheState({ pool, slug }) {
+  const r = await pool.query(
+    `SELECT manifest->'tools_cache' AS tools_cache,
+            COALESCE(manifest->>'tools_cache_gen', '0') AS tools_cache_gen
+       FROM capability_items WHERE slug = $1 AND kind = 'mcp'`, [slug]);
+  const row = r.rows?.[0];
+  if (!row) return { exists: false, empty: false, gen: '0' };
+  const tc = asJson(row.tools_cache, null);
+  const empty = !(Array.isArray(tc) && tc.length > 0);
+  const gen = typeof row.tools_cache_gen === 'string' && /^\d{1,18}$/.test(row.tools_cache_gen)
+    ? row.tools_cache_gen : '0';
+  return { exists: true, empty, gen };
+}
+
+/**
  * 某 hub 条目的 `manifest.tools_cache` 是否为空（#946 2b 必修①惰性补齐的判据）。
  * 空 = 无行 / manifest 非对象 / `tools_cache` 非数组或长度为 0。只读不改。
  */
 export async function toolsCacheIsEmpty({ pool, slug }) {
-  const r = await pool.query(
-    `SELECT manifest->'tools_cache' AS tools_cache FROM capability_items WHERE slug = $1 AND kind = 'mcp'`, [slug]);
-  const row = r.rows?.[0];
-  if (!row) return false;   // 条目不存在 ⇒ 不当作「需补齐」（交给主流程去报错）
-  const tc = asJson(row.tools_cache, null);
-  return !(Array.isArray(tc) && tc.length > 0);
+  const st = await readToolsCacheState({ pool, slug });
+  return st.exists ? st.empty : false;
 }
 
 /** §6.6 元数据回填：runner 连上某个 server 后把 tools 报回来。 */
-export async function recordToolsCache({ pool, slug, tools }) {
+export async function recordToolsCache({ pool, slug, tools, expectedGen = null }) {
   if (!Array.isArray(tools) || tools.length > 200) throw bad('tools 必须是 ≤200 条的数组', { field: 'tools' }, 'tools must be an array of at most 200 entries');
   const clean = tools
     .filter((t) => t && typeof t.name === 'string' && t.name !== '')
@@ -1990,14 +2015,40 @@ export async function recordToolsCache({ pool, slug, tools }) {
       description: typeof t.description === 'string' ? t.description.slice(0, 500) : '',
       ...(t.inputSchema && typeof t.inputSchema === 'object' ? { inputSchema: t.inputSchema } : {}),
     }));
-  const r = await pool.query(
-    `UPDATE capability_items
-        SET manifest = jsonb_set(jsonb_set(manifest, '{tools_cache}', $2::jsonb), '{tools_cache_at}', to_jsonb(now()::text)),
-            updated_at = now()
-      WHERE slug = $1 AND kind = 'mcp'
-      RETURNING id, slug`, [slug, JSON.stringify(clean)]);
-  if (!r.rows[0]) throw notFound(slug);
-  return { slug, tools: clean.length };
+  // issue #981 ⑤：**DB 级 CAS**。`expectedGen` 非空时，只有「库里代号仍是它」才写，
+  // 写成功顺带把代号 +1（单调）；代号已变 ⇒ 放弃（`written:false, reason:'stale'`），**不抛**。
+  // 为什么必须落 DB：回填是跨副本并发的（多个 portal 实例都会触发），进程内 revision 挡不住。
+  // issue #981 ⑤（评审必修②）：代号是「我们自己的单调计数器」，但库里可能被手改/历史数据污染 ⇒ 表达式必须自己兜住脏值：
+  // 非 1..9 位十进制一律当作 0（⇒ +1 = 1），避免 `::int` 在库侧抛 22P02/22003 把回填（含无代号的上报路径）变成 500。
+  const genText = `COALESCE(manifest->>'tools_cache_gen', '0')`;
+  const genExpr = `to_jsonb(CASE WHEN ${genText} ~ '^[0-9]{1,9}$' THEN (${genText})::int + 1 ELSE 1 END)`;
+  const casSql = expectedGen === null
+    ? `UPDATE capability_items
+          SET manifest = jsonb_set(jsonb_set(jsonb_set(manifest, '{tools_cache}', $2::jsonb),
+                                            '{tools_cache_at}', to_jsonb(now()::text)),
+                                   '{tools_cache_gen}', ${genExpr}),
+              updated_at = now()
+        WHERE slug = $1 AND kind = 'mcp'
+        RETURNING id, slug`
+    : `UPDATE capability_items
+          SET manifest = jsonb_set(jsonb_set(jsonb_set(manifest, '{tools_cache}', $3::jsonb),
+                                            '{tools_cache_at}', to_jsonb(now()::text)),
+                                   '{tools_cache_gen}', ${genExpr}),
+              updated_at = now()
+        WHERE slug = $1 AND kind = 'mcp'
+          AND CASE WHEN ${genText} ~ '^[0-9]{1,9}$' THEN ${genText} ELSE '0' END = $2
+        RETURNING id, slug`;
+  const params = expectedGen === null ? [slug, JSON.stringify(clean)] : [slug, String(expectedGen), JSON.stringify(clean)];
+  const r = await pool.query(casSql, params);
+  if (!r.rows[0]) {
+    if (expectedGen !== null) {
+      // 代号已变（别人先写了）或条目被删：CAS 落空 ⇒ 放弃写，让**先提交的那份**留下。
+      // 条目真的没了的话，调用方本来就会在下一次读到 `exists:false`，这里不重复报 notFound。
+      return { slug, tools: clean.length, written: false, reason: 'stale' };
+    }
+    throw notFound(slug);
+  }
+  return { slug, tools: clean.length, written: true };
 }
 
 /**
