@@ -47,11 +47,15 @@ export const MCP_CLIENT_INFO = Object.freeze({ name: 'station-portal-mcp-hub', v
 
 /**
  * issue #981 ⑥：**单帧字节上限**。stdio 的 `stdoutBuf` 与 SSE 的 `buf` 都是「攒到分隔符才解析」，
- * 没有上限时一个不吐换行的 server 就能把宿主内存吃满。8 MiB 是「正常一帧不可能到这」的量级；
+ * 没有上限时一个不吐换行的 server 就能把宿主内存吃满。
+ * 定在 32 MiB（评审必修④）：一帧超过 32 MiB 基本只可能是 server 在吐垃圾；而旧默认的 8 MiB 会
+ * **截断既有的大工具结果通路**（runner 的 `clipLargeResult` 从 20 KiB 起就落盘，说明「大结果」合法）。
+ * **代价**：合法的超大工具结果（>32 MiB 单帧）会被拒——需要那种规模就该走 artifact / 分片通路，
+ * 不是靠一帧 JSON-RPC 硬扛。
  * 超限**直接失败并回收进程组**，不尝试从半帧恢复（半帧里的内容不可信）。
  * 与 `runner/lib/mcp-client.js` 的 `MCP_MAX_FRAME_BYTES` **同名同值**。
  */
-export const MCP_MAX_FRAME_BYTES = 8 * 1024 * 1024;
+export const MCP_MAX_FRAME_BYTES = 32 * 1024 * 1024;
 
 /** 稳定错误码：端点把它原样放进 `{ ok:false, error:{ code } }`，绝不放值。 */
 export const HUB_ERRORS = Object.freeze({
@@ -489,9 +493,20 @@ export function createMcpHub(options = {}) {
       // 这个 server 要么在吐垃圾、要么根本不打算换行 ⇒ 失败并回收整组，**不**尝试从半帧恢复。
       if (Buffer.byteLength(e.stdoutBuf, 'utf8') > maxFrameBytes) {
         e.stdoutBuf = '';
-        void killChild(e, hubError(HUB_ERRORS.FRAME_TOO_LARGE,
-          `MCP 单帧超过上限（${maxFrameBytes} 字节，未等到换行），进程已回收`))
-          .then(() => { e.lastErrorCode = HUB_ERRORS.FRAME_TOO_LARGE; e.state = 'failed'; });
+        // issue #981 ⑥（评审必修①）：回收必须**同步**登记——否则宽限窗口里下一次调用会复用
+        // 正在被杀的进程（`e.state` 还是 'ready'）。复用 `invalidate()` 的同一套闸：
+        // 代际 +1（排队中的调用据此重读 spec）、置 `invalidating`、`ensureReadyLocked` 会等它结束。
+        e.generation += 1;
+        if (!e.invalidating) {
+          e.state = 'invalidating';
+          e.invalidating = killChild(e, hubError(HUB_ERRORS.FRAME_TOO_LARGE,
+            `MCP 单帧超过上限（${maxFrameBytes} 字节，未等到换行），进程已回收`))
+            .finally(() => {
+              e.invalidating = null;
+              e.lastErrorCode = HUB_ERRORS.FRAME_TOO_LARGE;
+              e.state = 'failed';
+            });
+        }
       }
     });
     child.stderr?.setEncoding('utf8');

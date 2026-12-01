@@ -3913,7 +3913,7 @@ markdown 渲染器，`null` 会渲染成字面量 "null"）。`slug` 形状不�
 | 未安装 / `enabled=false` / 条目非 `published` / `kind≠mcp` / 容器身份缺 `fde_name` | `403` | `capability_policy_denied`（附 `reason`） |
 | `slug` 非法 / `tool` 缺失 | `400` | `validation_failed`（HttpError 信封，不是 `ok:false` 形状） |
 | 上游挂了 / 必填凭据缺 / 坏响应 | `502` | `mcp_unreachable` / `mcp_credential_missing` / `mcp_bad_response` |
-| 单帧超过 8 MiB（server 不吐换行）⇒ 进程被回收 | `502` | `mcp_frame_too_large` |
+| 单帧超过 32 MiB（server 不吐换行）⇒ 进程被回收 | `502` | `mcp_frame_too_large` |
 | 上游超时 | `504` | `mcp_call_timeout` |
 | 崩溃重启退避窗口内 | `429` | `mcp_backoff` |
 | hub 已关闭 | `503` | `mcp_hub_closed` |

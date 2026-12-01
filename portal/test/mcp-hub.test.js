@@ -1055,8 +1055,8 @@ test('#981②评审 排队调用取锁后按代际重读 spec（不得用排队�
 // ---------------------------------------------------------------------------
 // #981⑥ 单帧字节上限（portal 侧 stdio 拼帧缓冲没有上限 ⇒ 一个不吐换行的 server 吃满内存）
 // ---------------------------------------------------------------------------
-test('#981⑥ 常量钉死：MCP_MAX_FRAME_BYTES 恰为 8 MiB（改这个数要么写理由要么别改）', () => {
-  assert.equal(MCP_MAX_FRAME_BYTES, 8 * 1024 * 1024);
+test('#981⑥ 常量钉死：MCP_MAX_FRAME_BYTES 恰为 32 MiB（改这个数要么写理由要么别改；评审必修④：8 MiB 会截断合法的大工具结果）', () => {
+  assert.equal(MCP_MAX_FRAME_BYTES, 32 * 1024 * 1024);
 });
 
 test('#981⑥ 无换行的巨帧 ⇒ mcp_frame_too_large + 整组回收，且下次调用能重起（不是把条目毒死）', async () => {
@@ -1090,4 +1090,70 @@ test('#981⑥ 无换行的巨帧 ⇒ mcp_frame_too_large + 整组回收，且下
   assert.equal(hub.health('acme-search').state, 'ready');
   assert.equal(hub.health('acme-search').lastErrorCode, null);
   assert.equal(readCounter(counter), 2, '两次调用各打一次上游');
+});
+
+test('#981⑥（评审 A1 边界）洪水字节数**恰好等于** maxFrameBytes ⇒ 不触发（比较符是 `>`），调用以超时收尾', async () => {
+  const root = mkTmp('flood-edge');
+  const counter = counterPath(root);
+  // 洪水恰好 65536 = maxFrameBytes（一个字节不多），且不写换行也不回包。
+  const pool = new HubFakePool({
+    items: [mcpItem({ flags: ['--counter', counter, '--flood-no-newline', '65536'] })],
+  });
+  const hub = trackedHub({
+    pool, credsDir: credDirWith(), maxFrameBytes: 64 * 1024, closeGraceMs: 20, callTimeoutMs: 1500,
+  });
+  const err = await hub.callTool({ slug: 'acme-search', tool: 'echo', args: {} })
+    .then(() => null, (e) => e);
+  assert.ok(err, '边界值不触发超限 ⇒ 在飞请求继续等，最终只能以超时收尾（不得静默成功）');
+  assert.notEqual(err.code, HUB_ERRORS.FRAME_TOO_LARGE,
+    `恰好等于上限不得判为超限（那是 `>` 不是 `>=`）：${String(err?.code)}`);
+  assert.equal(err.code, HUB_ERRORS.TIMEOUT,
+    `期望正常超时，实得 ${String(err?.code)}：${String(err?.message ?? err)}`);
+  assert.equal(hub.health('acme-search').lastErrorCode, HUB_ERRORS.TIMEOUT);
+  assert.equal(readCounter(counter), 1, '洪水确实发到了 server（不是没发出去）');
+});
+
+test('#981⑥（评审 A2）一个 chunk 里「完整帧 + 未超限残帧」且整块超过上限 ⇒ 正常成功（判据是**剩余残帧**）', async () => {
+  const root = mkTmp('mixed-frame');
+  const counter = counterPath(root);
+  // 一次 write：完整帧（~1.1 KiB，带换行）+ 16000 个无换行残帧 ⇒ 整块 ≈ 17.1 KiB > 16 KiB 上限，
+  // 但消费完完整帧后**剩下的**只有 16000 < 16384 ⇒ 不得判超限。
+  const pool = new HubFakePool({
+    items: [mcpItem({ flags: ['--counter', counter, '--frame-then-partial', '16000'] })],
+  });
+  const hub = trackedHub({
+    pool, credsDir: credDirWith(), maxFrameBytes: 16 * 1024, closeGraceMs: 20, callTimeoutMs: 5000,
+  });
+  const result = await hub.callTool({ slug: 'acme-search', tool: 'echo', args: {} });
+  assert.match(JSON.stringify(result), /mixed-frame calls=1/,
+    '完整帧必须能结算在飞请求（整块超限不得误伤它）');
+  assert.equal(hub.health('acme-search').state, 'ready', '残帧未超限 ⇒ 进程不得被回收');
+  assert.equal(hub.health('acme-search').lastErrorCode, null);
+  assert.equal(readCounter(counter), 1);
+});
+
+test('#981⑥（评审必修①）超限回收**同步挡复用**：宽限窗口里的下一次调用不得复用正在被杀的 child', async () => {
+  const root = mkTmp('flood-reuse');
+  const counter = counterPath(root);
+  const pool = new HubFakePool({
+    items: [mcpItem({ flags: ['--counter', counter, '--flood-no-newline', '131072'] })],
+  });
+  // closeGraceMs 故意比一次 spawn 长很多：让「回收还没结束」这个窗口足够宽，下一次调用一定落在里面。
+  const hub = trackedHub({
+    pool, credsDir: credDirWith(), maxFrameBytes: 64 * 1024, closeGraceMs: 120, callTimeoutMs: 1200,
+  });
+  const first = await hub.callTool({ slug: 'acme-search', tool: 'echo', args: {} })
+    .then(() => null, (e) => e);
+  assert.equal(first?.code, HUB_ERRORS.FRAME_TOO_LARGE);
+
+  // 此刻 `killChild` 还在 SIGTERM 宽限窗口里（`e.child` 尚未 reset）：下一次调用必须**等回收结束**
+  // 再重新 spawn，而不是把帧写到那条已经 `stdin.end()`、马上要 SIGKILL 的 transport 上干等到超时。
+  const t0 = Date.now();
+  const second = await hub.callTool({ slug: 'acme-search', tool: 'echo', args: {} });
+  const waited = Date.now() - t0;
+  assert.match(JSON.stringify(second), /calls=1/, '复用的是新进程（调用计数归零）');
+  assert.ok(waited < 1000,
+    `等回收+重起应在百毫秒量级，实得 ${String(waited)} ms（把旧 transport 又复用了一次 ⇒ 挂到超时）`);
+  assert.equal(hub.health('acme-search').state, 'ready');
+  assert.equal(hub.health('acme-search').lastErrorCode, null);
 });
