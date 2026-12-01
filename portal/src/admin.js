@@ -113,6 +113,23 @@ export function recordAdminAudit(pool, actorId, action, target, details = {}) {
 }
 
 /**
+ * 严格写审计：与 `recordAdminAudit` 同一条 INSERT，但**不吞错**——失败向上抛，供同事务调用方 ROLLBACK。
+ *
+ * 用途是类 1 / 类 2 的「写与审计同生共死」：调用方在 `BEGIN`…`COMMIT` 之间用它，审计写失败 ⇒ 事务回滚 ⇒
+ * 业务写一并撤销，不留「改成了而账没记」的窗口（#986 片 A3：updateUser 正是这条）。
+ * ⚠ 与 `recordAdminAudit` 的分工是**有意的**：读审计那批（`admin.fde_*_listed` 等）是「读了别人的资源留个痕」
+ * 的反记账，失败无害，继续走 `recordAdminAudit` 的吞错语义；不要把读审计也换成会抛的它。
+ *
+ * @param {{query: Function}} db pool 或事务 client 皆可（同 `writeUserCreatedAudit`）。
+ */
+export async function writeAuditOrThrow(db, actorId, action, target, details = {}) {
+  await db.query(
+    `INSERT INTO audit_log (actor_id, action, target, details) VALUES ($1, $2, $3, $4)`,
+    [actorId, action, target, JSON.stringify(details)],
+  );
+}
+
+/**
  * issue #648：FDE 名**漂移体检**——`users.fde_name` 被改名（psql / 迁移 / 未来代码）后，另有 5 张表里
  * **嵌着旧名的值**不会跟着变（家目录也按名字拼 ⇒ 工作区变空目录）。用户已裁决**不做 DB 触发器**
  *（挡不住有写权的人），改为让漂移**立刻可见**：这里逐表比对「按当前名应得的值」与「库里存着的值」，
@@ -575,258 +592,279 @@ export async function updateUser(pool, userId, updates, { actorId = null } = {})
   }
   // 两条交叉防护（都在写库之前）：开了开关却没邮箱 / 清空邮箱却还开着开关 ⇒ 都会让人**登不进去**
   // （`chooseSecondFactor` 走 `email_not_registered` 那条 409）。这里拒绝保存，而不是让它在登录时才炸。
-  if (Object.hasOwn(updates, 'mail_otp_enabled') || Object.hasOwn(updates, 'email')) {
-    const current = await pool.query(
-      `SELECT email, mail_otp_enabled FROM users WHERE id = $1`,
+  // #986 片 A3（第三方评审 MERGE_NO 必修）：updateUser 过去完全不在事务里——SELECT 与 UPDATE 之间没有
+  // BEGIN/COMMIT，审计又走 `recordAdminAudit` 的 `.catch(() => {})` ⇒ 审计失败时用户已改、账缺失；并发
+  // PATCH 下 SELECT 到的旧值会过期（`from === to` 还会把真实变化滤成不记）。现按类 1 形状重做：
+  // `BEGIN` → 行锁读（`FOR UPDATE`，并发 PATCH 串行、from 不再过期）→ 写 → 严格审计 → `COMMIT`；
+  // 任一步失败 `ROLLBACK` 并抛（写与审计同生共死）。纯校验（字段白名单 / 布尔 / 邮箱格式 / 语言）留在
+  // 事务外——它们不碰库，没必要为一次 400 占用一条连接与行锁；交叉校验的这次读要进事务（改成 client）。
+  let client;
+  try {
+    client = await pool.connect();
+    await client.query('BEGIN');
+    if (Object.hasOwn(updates, 'mail_otp_enabled') || Object.hasOwn(updates, 'email')) {
+      const current = await client.query(
+        `SELECT email, mail_otp_enabled FROM users WHERE id = $1`,
+        [userId],
+      );
+      const row = current.rows[0];
+      if (row) {
+        const nextEnabled = Object.hasOwn(updates, 'mail_otp_enabled')
+          ? updates.mail_otp_enabled
+          : Boolean(row.mail_otp_enabled);
+        const nextEmail = Object.hasOwn(updates, 'email') ? trimmedEmail : (row.email ?? null);
+        if (nextEnabled === true && (typeof nextEmail !== 'string' || nextEmail.trim() === '')) {
+          throw new AdminError('validation_failed', '启用邮件验证码前必须先填写邮箱', { en: 'an email address is required before enabling email verification codes',
+            details: { field: 'mail_otp_enabled' },
+          });
+        }
+      }
+    }
+    if (Object.hasOwn(updates, 'role') && !['fde', 'admin'].includes(updates.role)) {
+      throw new AdminError('validation_failed', "role 只允许 'fde' 或 'admin'", { en: "role must be 'fde' or 'admin'", details: { field: 'role' } });
+    }
+    if (Object.hasOwn(updates, 'status') && !['active', 'disabled'].includes(updates.status)) {
+      throw new AdminError('validation_failed', "status 只允许 'active' 或 'disabled'", { en: "status must be 'active' or 'disabled'", details: { field: 'status' } });
+    }
+    if (Object.hasOwn(updates, 'fde_name')
+        && updates.fde_name !== null
+        && !projects.validateFdeName(updates.fde_name).ok) {
+      throw new AdminError('validation_failed', 'fde_name 非法（小写字母/数字/连字符，≤63）', { en: 'invalid fde_name (lowercase letters, digits, hyphens, ≤63)', details: { field: 'fde_name' } });
+    }
+    if (Object.hasOwn(updates, 'display_name') && typeof updates.display_name !== 'string') {
+      throw new AdminError('validation_failed', 'display_name 必须是字符串', { en: 'display_name must be a string', details: { field: 'display_name' } });
+    }
+
+    // #986 片 A3：这条 SELECT 是**审计 before 的唯一来源**（不为审计再查一次库），故把可审计列全读齐；
+    // fde_name 兼作改名判据、login 兼作 target。`FOR UPDATE` 是行锁：并发 PATCH 在此串行，读到的
+    // before 与本事务即将改的行一致 ⇒ changes 的 from 不再过期（评审必修的第一半）。
+    const existing = await client.query(
+      `SELECT id, login, display_name, email, mail_otp_enabled, file_upload_enabled, totp_login_enabled,
+              role, fde_name, status, locale FROM users WHERE id = $1 FOR UPDATE`,
       [userId],
     );
-    const row = current.rows[0];
-    if (row) {
-      const nextEnabled = Object.hasOwn(updates, 'mail_otp_enabled')
-        ? updates.mail_otp_enabled
-        : Boolean(row.mail_otp_enabled);
-      const nextEmail = Object.hasOwn(updates, 'email') ? trimmedEmail : (row.email ?? null);
-      if (nextEnabled === true && (typeof nextEmail !== 'string' || nextEmail.trim() === '')) {
-        throw new AdminError('validation_failed', '启用邮件验证码前必须先填写邮箱', { en: 'an email address is required before enabling email verification codes',
-          details: { field: 'mail_otp_enabled' },
+    if (!existing.rows[0]) throw new AdminError('not_found', '用户不存在', { en: 'user does not exist', httpStatus: 404 });
+    const current = existing.rows[0];
+    const changesFdeName = Object.hasOwn(updates, 'fde_name') && updates.fde_name !== current.fde_name;
+
+    if (changesFdeName && updates.fde_name != null) {
+      const duplicate = await client.query(
+        `SELECT 1 FROM users WHERE fde_name = $1 AND id <> $2`,
+        [updates.fde_name, userId],
+      );
+      if (duplicate.rows.length > 0) {
+        throw new AdminError('fde_name_conflict', `fde_name ${updates.fde_name} 已被占用`, { en: `fde_name ${updates.fde_name} is already taken`, httpStatus: 409 });
+      }
+    }
+
+    const params = [userId];
+    const assignments = [];
+    // #986 片 A3：镜像「本次真正写进去的值」，供 changes(before,after) 的 after；只收写过的列。
+    const auditAfter = {};
+    const setField = (column, value) => {
+      params.push(value);
+      assignments.push(`${column} = $${params.length}`);
+      auditAfter[column] = value;
+    };
+    if (Object.hasOwn(updates, 'display_name')) {
+      const value = updates.display_name.trim();
+      setField('display_name', value || current.login);
+    }
+    if (Object.hasOwn(updates, 'email')) {
+      if (trimmedEmail !== null) {
+        const duplicate = await client.query(
+          `SELECT 1 FROM users WHERE lower(email) = lower($1) AND id <> $2`,
+          [trimmedEmail, userId],
+        );
+        if (duplicate.rows.length > 0) {
+          throw new AdminError('email_conflict', `email ${trimmedEmail} 已被占用`, { en: `email ${trimmedEmail} is already taken`, httpStatus: 409 });
+        }
+      }
+      setField('email', trimmedEmail);
+    }
+    if (Object.hasOwn(updates, 'mail_otp_enabled')) setField('mail_otp_enabled', updates.mail_otp_enabled);
+    if (Object.hasOwn(updates, 'file_upload_enabled')) setField('file_upload_enabled', updates.file_upload_enabled);
+    if (Object.hasOwn(updates, 'totp_login_enabled')) setField('totp_login_enabled', updates.totp_login_enabled);
+    if (Object.hasOwn(updates, 'locale')) setField('locale', nextLocale);
+    if (Object.hasOwn(updates, 'role')) setField('role', updates.role);
+    if (Object.hasOwn(updates, 'fde_name')) setField('fde_name', updates.fde_name);
+    if (Object.hasOwn(updates, 'status')) {
+      params.push(updates.status);
+      assignments.push(`status = $${params.length}`);
+      auditAfter.status = updates.status; // 与 setField 同口径（status 走原始 push，不经 setField）
+      assignments.push(`disabled_at = CASE WHEN $${params.length} = 'disabled' THEN now() ELSE NULL END`);
+    }
+
+    let result;
+    // #648 B（判据来自 issue #648）：**最后一名 active admin 不能消失**。
+    //   本次更新会把这一行移出「role='admin' AND status='active'」集合时——**降级与停用同一条判据**（关心的是
+    //   “改完之后还有没有 active admin”，与它是被降级还是被停用无关）——必须还有第二名 active admin 留下。
+    //   按**目标账号**判，不按 actor：actor 自己是不是 admin 与本判据无关（既有的 `self_delete` 在 deleteUser
+    //   里、只管“不能停用自己”；这里新增的是“不能把最后一名 admin 改没了”，两条互不干涉）。
+    // ⚠ **同一条 SQL**：「还有没有别人」写在 UPDATE 的 WHERE 里，而不是先 SELECT 数一遍再 UPDATE。
+    //   先查后改在并发下会双双通过（两个请求各自降级一名 admin，数的时候对方都还活着）；写进 WHERE 后
+    //   判定与写入共用同一语句快照，不留下跨往返的窗口。
+    //   `users.role`/`users.status` 在 UPDATE 的 WHERE 里看到的是**改前值**（PG 语义），子查询里那个同名表
+    //   同理——所以子查询必须 `id <> users.id` 把目标行本身排掉，否则“它自己”会被当成“还有别人”。
+    // 两个触发条件**分开留名**：错误里的 `details.field` 必须指到**真正在改的那一格**
+    // （`docs/api/portal.md` PATCH 用户端点写的就是这个口径）。只看「请求里有没有 role」会指错：
+    // `{role:'admin', status:'disabled'}` 里 role 根本没离开集合，触发者是 status。
+    const leavesByRole = Object.hasOwn(updates, 'role') && updates.role !== 'admin';
+    const leavesByStatus = Object.hasOwn(updates, 'status') && updates.status !== 'active';
+    const leavesActiveAdminSet = leavesByRole || leavesByStatus;
+    // #648 D：actor 自己就是目标 ⇒ 自降级/自停用。最后一名 active admin 把自己改没了以后，
+    //   管理台只有 admin 进得去 ⇒ 再没人能把他升回来，这一刀不可逆。`confirm_last_admin` 是为
+    //   「另一名 admin 处置最后一名 admin」设计的，救不了自锁死 ⇒ 对**自**降级确认位不生效，
+    //   护栏照旧（即使 confirmLastAdmin === true 也必须把自降级拦下）。
+    const isSelf = actorId != null && String(actorId) === String(userId);
+    const lastAdminGuard = leavesActiveAdminSet && (confirmLastAdmin !== true || isSelf)
+      ? `AND (users.role <> 'admin' OR users.status <> 'active'
+              OR EXISTS (SELECT 1 FROM users last_admin_guard
+                          WHERE last_admin_guard.role = 'admin'
+                            AND last_admin_guard.status = 'active'
+                            AND last_admin_guard.id <> users.id))`
+      : '';
+    try {
+      const offboardingGuard = updates.status === 'active' || changesFdeName
+        ? `AND NOT EXISTS (SELECT 1 FROM fde_offboarding WHERE fde_id = users.id)`
+        : '';
+      // #648 A：工位（seat）一旦实体化，`fde_name` 就是它的物理身份——`containers.fde_name`
+      //   （schema.sql:148 冗余列）、`containers.container_name = fde-<name>`、`fde_networks.network_name = fde-<name>`、
+      //   家目录 `userSpaceRoot/<fde_name>`、以及 docker 容器/网络本体，全部钉在旧名上。portal 事务里只改
+      //   `users.fde_name` 一列会留下新旧名并存的静默不一致；要诚实连带就得改 docker + 文件系统，那是
+      //   runner/deploy 的范畴（本单红线），不是这一列能原子带走的 ⇒ 对已实体化的工位**拒绝改名**。
+      //   未实体化（无容器/无网络，例如尚未 provisioning 的账号）时名字还没绑到任何物理资源 ⇒ 允许，
+      //   `fde_name_conflict` 查重路径原样不变。判据写进 UPDATE 的 WHERE（与 offboarding 护栏同法），
+      //   判定与写入共用同一语句快照，不留跨往返窗口。
+      const immutableGuard = changesFdeName
+        ? `AND NOT EXISTS (SELECT 1 FROM containers WHERE user_id = users.id)
+               AND NOT EXISTS (SELECT 1 FROM fde_networks WHERE fde_id = users.id)`
+        : '';
+      result = await client.query(
+        `WITH updated AS (
+           UPDATE users SET ${assignments.join(', ')}
+            WHERE id = $1 ${offboardingGuard} ${immutableGuard} ${lastAdminGuard}
+            RETURNING id, login, display_name, email, mail_otp_enabled, file_upload_enabled, totp_login_enabled, role, fde_name, auth_source, status, created_at, last_activity_at, locale,
+                      (totp_secret IS NOT NULL) AS totp_enabled
+         ), revoked AS (
+           UPDATE login_sessions SET revoked_at = now()
+            WHERE user_id = (SELECT id FROM updated)
+              AND revoked_at IS NULL
+              AND EXISTS (SELECT 1 FROM updated WHERE status = 'disabled')
+            RETURNING id
+         )
+         -- issue #497：last_activity_at 已在上面 RETURNING 的列清单里（它是 users 的真列 ⇒ 拿真实值）。
+         -- 这里不许再补 NULL::timestamptz AS last_activity_at：同名列会赢过真值
+         --   （node-pg 里重复列名后者覆盖前者）⇒ DTO 永远报「从未活动」，而库里明明存着时刻。
+         --   last_login_at 必须继续写 NULL：它不是列，是 listUsers 里从 login_sessions 聚合出来的派生量。
+         SELECT updated.*, NULL::timestamptz AS last_login_at FROM updated`,
+        params,
+      );
+    } catch (err) {
+      if (err?.code === '23505' && err?.constraint === 'users_fde_name_key') {
+        throw new AdminError('fde_name_conflict', `fde_name ${updates.fde_name} 已被占用`, { en: `fde_name ${updates.fde_name} is already taken`, httpStatus: 409 });
+      }
+      // 并发下「先查后写」会漏（两个请求同时通过上面的 SELECT）⇒ 唯一索引是最后一道，映射成同一个错误码。
+      if (err?.code === '23505' && err?.constraint === 'users_email_key') {
+        throw new AdminError('email_conflict', `email ${trimmedEmail} 已被占用`, { en: `email ${trimmedEmail} is already taken`, httpStatus: 409 });
+      }
+      throw err;
+    }
+    if (!result.rows[0]) {
+      const offboarding = updates.status === 'active' || changesFdeName
+        ? await client.query(`SELECT 1 FROM fde_offboarding WHERE fde_id = $1`, [userId])
+        : { rows: [] };
+      if (offboarding.rows.length > 0) {
+        throw new AdminError('user_offboarding', '用户正在下线或处于保留期，不能重新启用或修改 FDE 名称', { en: 'the user is being offboarded or in the retention period, so re-enabling or changing the FDE name is not allowed', httpStatus: 409 });
+      }
+      // #648 A：改名一格未命中且不是下线中 ⇒ 是因为工位已实体化（容器/网络存在）。
+      //   回查只为选对错误码（判据本身已在上面 UPDATE 的 WHERE 里跑过，与 offboarding 同法）。
+      if (changesFdeName) {
+        const seat = await client.query(
+          `SELECT 1 AS hit FROM containers WHERE user_id = $1
+           UNION ALL
+           SELECT 1 AS hit FROM fde_networks WHERE fde_id = $1
+           LIMIT 1`,
+          [userId],
+        );
+        if (seat.rows.length > 0) {
+          throw new AdminError('fde_name_immutable',
+            '工位名不可改，需新建（改名要连带迁移 docker 容器/网络与家目录，本端点不跨 runner/deploy）',
+            { en: 'the workstation (FDE) name cannot be renamed once provisioned—renaming it would have to migrate the Docker container/network and home directory, which this endpoint does not do across runner/deploy; create a new one instead',
+              httpStatus: 409, details: { field: 'fde_name' } });
+        }
+      }
+      // UPDATE 一行没命中 ⇒ 回查一次，只为**选对错误码**（判据本身已经在上面那条语句里跑过了，
+      // 与 offboarding 那条既有写法同法）。护栏没参与时不多花这一次查询。
+      if (lastAdminGuard) {
+        const lastOne = await client.query(
+          `SELECT 1 FROM users guarded
+            WHERE guarded.id = $1
+              AND guarded.role = 'admin' AND guarded.status = 'active'
+              AND NOT EXISTS (SELECT 1 FROM users other
+                               WHERE other.role = 'admin' AND other.status = 'active'
+                                 AND other.id <> guarded.id)`,
+          [userId],
+        );
+        if (lastOne.rows.length > 0) {
+          // #648 D：目标就是自己 ⇒ 确认位也救不了（降完没人能把自己升回），文案据 isSelf 分支；
+          //   错误码仍是 `last_admin`（与「另一名 admin 处置最后一名」共用同一条判据与同一码，
+          //   契约不为 D 新增码），但自降级的文案不再建议「带 confirm」，因为它带不上。
+          throw new AdminError('last_admin',
+            isSelf
+              ? '这是最后一名 active 管理员，不能把自己降级或停用（降完无人能把你升回管理台，确认位也救不了）'
+              : '这是最后一名 active 管理员，降级或停用后无人在管理台（确认请带 confirm_last_admin: true）',
+            { en: isSelf
+              ? 'this is the last active administrator, so you cannot demote or disable your own account (no one would be left to restore it; confirm_last_admin does not override)'
+              : 'this is the last active administrator, so demoting or disabling the account would leave no one in the admin console (send confirm_last_admin: true to override)',
+              httpStatus: 409,
+              details: { field: leavesByRole ? 'role' : 'status' } });
+        }
+      }
+      throw new AdminError('not_found', '用户不存在', { en: 'user does not exist', httpStatus: 404 });
+    }
+    await writeAuditOrThrow(client, actorId, 'admin.user_updated', current.login, {
+      // #986 片 A3：details 记「改成了什么」而非只记字段名。before=current（更新前读到的行），
+      // after=auditAfter（本次写库值），键集=auditAfter 的键（= 真正写过的列；changes 会滤掉没变的）。
+      // sensitive 目前为空：updateUser 不能改口令/种子，可审计列全是短标量 ⇒ 记真值。
+      // ⚠ 若将来加入凭据类字段（口令 / TOTP 种子 / API key 等），必须把它的列名放进 sensitive：
+      //    changes() 对它只记 {changed:true}，绝不把值写进账上（§3/§8 脱敏红线）。
+      changes: changes(current, auditAfter, Object.keys(auditAfter), { sensitive: [] }),
+    });
+    // #648 B：显式确认位**真的救下了一次拦截**才多落这一行。#986 片 A3：这行**也在同一事务里、同样严格**
+    // （走 `writeAuditOrThrow`）——过去它跟 `admin.user_updated` 一样是 COMMIT 后吞错的 `recordAdminAudit`，
+    // 审计失败时确认台账会缺。事实仍取**更新之后**的存量数，不拿请求体当事实：带确认位但本来就没拦住
+    //（库里还有别人）时不多写一行假台账。
+    if (confirmLastAdmin === true && leavesActiveAdminSet) {
+      const remaining = await client.query(
+        `SELECT count(*)::int AS active_admins FROM users WHERE role = 'admin' AND status = 'active'`,
+      );
+      if (Number(remaining.rows[0]?.active_admins ?? 0) === 0) {
+        await writeAuditOrThrow(client, actorId, 'admin.user_last_admin_confirmed', current.login, {
+          confirm_last_admin: true,
+          remaining_active_admins: 0,
+          role: result.rows[0].role,
+          status: result.rows[0].status,
         });
       }
     }
-  }
-  if (Object.hasOwn(updates, 'role') && !['fde', 'admin'].includes(updates.role)) {
-    throw new AdminError('validation_failed', "role 只允许 'fde' 或 'admin'", { en: "role must be 'fde' or 'admin'", details: { field: 'role' } });
-  }
-  if (Object.hasOwn(updates, 'status') && !['active', 'disabled'].includes(updates.status)) {
-    throw new AdminError('validation_failed', "status 只允许 'active' 或 'disabled'", { en: "status must be 'active' or 'disabled'", details: { field: 'status' } });
-  }
-  if (Object.hasOwn(updates, 'fde_name')
-      && updates.fde_name !== null
-      && !projects.validateFdeName(updates.fde_name).ok) {
-    throw new AdminError('validation_failed', 'fde_name 非法（小写字母/数字/连字符，≤63）', { en: 'invalid fde_name (lowercase letters, digits, hyphens, ≤63)', details: { field: 'fde_name' } });
-  }
-  if (Object.hasOwn(updates, 'display_name') && typeof updates.display_name !== 'string') {
-    throw new AdminError('validation_failed', 'display_name 必须是字符串', { en: 'display_name must be a string', details: { field: 'display_name' } });
-  }
-
-  // #986 片 A3：这条 SELECT 是**审计 before 的唯一来源**（不为审计再查一次库），故把可审计列全读齐；
-  // fde_name 兼作改名判据、login 兼作 target。
-  const existing = await pool.query(
-    `SELECT id, login, display_name, email, mail_otp_enabled, file_upload_enabled, totp_login_enabled,
-            role, fde_name, status, locale FROM users WHERE id = $1`,
-    [userId],
-  );
-  if (!existing.rows[0]) throw new AdminError('not_found', '用户不存在', { en: 'user does not exist', httpStatus: 404 });
-  const current = existing.rows[0];
-  const changesFdeName = Object.hasOwn(updates, 'fde_name') && updates.fde_name !== current.fde_name;
-
-  if (changesFdeName && updates.fde_name != null) {
-    const duplicate = await pool.query(
-      `SELECT 1 FROM users WHERE fde_name = $1 AND id <> $2`,
-      [updates.fde_name, userId],
-    );
-    if (duplicate.rows.length > 0) {
-      throw new AdminError('fde_name_conflict', `fde_name ${updates.fde_name} 已被占用`, { en: `fde_name ${updates.fde_name} is already taken`, httpStatus: 409 });
-    }
-  }
-
-  const params = [userId];
-  const assignments = [];
-  // #986 片 A3：镜像「本次真正写进去的值」，供 changes(before,after) 的 after；只收写过的列。
-  const auditAfter = {};
-  const setField = (column, value) => {
-    params.push(value);
-    assignments.push(`${column} = $${params.length}`);
-    auditAfter[column] = value;
-  };
-  if (Object.hasOwn(updates, 'display_name')) {
-    const value = updates.display_name.trim();
-    setField('display_name', value || current.login);
-  }
-  if (Object.hasOwn(updates, 'email')) {
-    if (trimmedEmail !== null) {
-      const duplicate = await pool.query(
-        `SELECT 1 FROM users WHERE lower(email) = lower($1) AND id <> $2`,
-        [trimmedEmail, userId],
-      );
-      if (duplicate.rows.length > 0) {
-        throw new AdminError('email_conflict', `email ${trimmedEmail} 已被占用`, { en: `email ${trimmedEmail} is already taken`, httpStatus: 409 });
-      }
-    }
-    setField('email', trimmedEmail);
-  }
-  if (Object.hasOwn(updates, 'mail_otp_enabled')) setField('mail_otp_enabled', updates.mail_otp_enabled);
-  if (Object.hasOwn(updates, 'file_upload_enabled')) setField('file_upload_enabled', updates.file_upload_enabled);
-  if (Object.hasOwn(updates, 'totp_login_enabled')) setField('totp_login_enabled', updates.totp_login_enabled);
-  if (Object.hasOwn(updates, 'locale')) setField('locale', nextLocale);
-  if (Object.hasOwn(updates, 'role')) setField('role', updates.role);
-  if (Object.hasOwn(updates, 'fde_name')) setField('fde_name', updates.fde_name);
-  if (Object.hasOwn(updates, 'status')) {
-    params.push(updates.status);
-    assignments.push(`status = $${params.length}`);
-    auditAfter.status = updates.status; // 与 setField 同口径（status 走原始 push，不经 setField）
-    assignments.push(`disabled_at = CASE WHEN $${params.length} = 'disabled' THEN now() ELSE NULL END`);
-  }
-
-  let result;
-  // #648 B（判据来自 issue #648）：**最后一名 active admin 不能消失**。
-  //   本次更新会把这一行移出「role='admin' AND status='active'」集合时——**降级与停用同一条判据**（关心的是
-  //   “改完之后还有没有 active admin”，与它是被降级还是被停用无关）——必须还有第二名 active admin 留下。
-  //   按**目标账号**判，不按 actor：actor 自己是不是 admin 与本判据无关（既有的 `self_delete` 在 deleteUser
-  //   里、只管“不能停用自己”；这里新增的是“不能把最后一名 admin 改没了”，两条互不干涉）。
-  // ⚠ **同一条 SQL**：「还有没有别人」写在 UPDATE 的 WHERE 里，而不是先 SELECT 数一遍再 UPDATE。
-  //   先查后改在并发下会双双通过（两个请求各自降级一名 admin，数的时候对方都还活着）；写进 WHERE 后
-  //   判定与写入共用同一语句快照，不留下跨往返的窗口。
-  //   `users.role`/`users.status` 在 UPDATE 的 WHERE 里看到的是**改前值**（PG 语义），子查询里那个同名表
-  //   同理——所以子查询必须 `id <> users.id` 把目标行本身排掉，否则“它自己”会被当成“还有别人”。
-  // 两个触发条件**分开留名**：错误里的 `details.field` 必须指到**真正在改的那一格**
-  // （`docs/api/portal.md` PATCH 用户端点写的就是这个口径）。只看「请求里有没有 role」会指错：
-  // `{role:'admin', status:'disabled'}` 里 role 根本没离开集合，触发者是 status。
-  const leavesByRole = Object.hasOwn(updates, 'role') && updates.role !== 'admin';
-  const leavesByStatus = Object.hasOwn(updates, 'status') && updates.status !== 'active';
-  const leavesActiveAdminSet = leavesByRole || leavesByStatus;
-  // #648 D：actor 自己就是目标 ⇒ 自降级/自停用。最后一名 active admin 把自己改没了以后，
-  //   管理台只有 admin 进得去 ⇒ 再没人能把他升回来，这一刀不可逆。`confirm_last_admin` 是为
-  //   「另一名 admin 处置最后一名 admin」设计的，救不了自锁死 ⇒ 对**自**降级确认位不生效，
-  //   护栏照旧（即使 confirmLastAdmin === true 也必须把自降级拦下）。
-  const isSelf = actorId != null && String(actorId) === String(userId);
-  const lastAdminGuard = leavesActiveAdminSet && (confirmLastAdmin !== true || isSelf)
-    ? `AND (users.role <> 'admin' OR users.status <> 'active'
-            OR EXISTS (SELECT 1 FROM users last_admin_guard
-                        WHERE last_admin_guard.role = 'admin'
-                          AND last_admin_guard.status = 'active'
-                          AND last_admin_guard.id <> users.id))`
-    : '';
-  try {
-    const offboardingGuard = updates.status === 'active' || changesFdeName
-      ? `AND NOT EXISTS (SELECT 1 FROM fde_offboarding WHERE fde_id = users.id)`
-      : '';
-    // #648 A：工位（seat）一旦实体化，`fde_name` 就是它的物理身份——`containers.fde_name`
-    //   （schema.sql:148 冗余列）、`containers.container_name = fde-<name>`、`fde_networks.network_name = fde-<name>`、
-    //   家目录 `userSpaceRoot/<fde_name>`、以及 docker 容器/网络本体，全部钉在旧名上。portal 事务里只改
-    //   `users.fde_name` 一列会留下新旧名并存的静默不一致；要诚实连带就得改 docker + 文件系统，那是
-    //   runner/deploy 的范畴（本单红线），不是这一列能原子带走的 ⇒ 对已实体化的工位**拒绝改名**。
-    //   未实体化（无容器/无网络，例如尚未 provisioning 的账号）时名字还没绑到任何物理资源 ⇒ 允许，
-    //   `fde_name_conflict` 查重路径原样不变。判据写进 UPDATE 的 WHERE（与 offboarding 护栏同法），
-    //   判定与写入共用同一语句快照，不留跨往返窗口。
-    const immutableGuard = changesFdeName
-      ? `AND NOT EXISTS (SELECT 1 FROM containers WHERE user_id = users.id)
-             AND NOT EXISTS (SELECT 1 FROM fde_networks WHERE fde_id = users.id)`
-      : '';
-    result = await pool.query(
-      `WITH updated AS (
-         UPDATE users SET ${assignments.join(', ')}
-          WHERE id = $1 ${offboardingGuard} ${immutableGuard} ${lastAdminGuard}
-          RETURNING id, login, display_name, email, mail_otp_enabled, file_upload_enabled, totp_login_enabled, role, fde_name, auth_source, status, created_at, last_activity_at, locale,
-                    (totp_secret IS NOT NULL) AS totp_enabled
-       ), revoked AS (
-         UPDATE login_sessions SET revoked_at = now()
-          WHERE user_id = (SELECT id FROM updated)
-            AND revoked_at IS NULL
-            AND EXISTS (SELECT 1 FROM updated WHERE status = 'disabled')
-          RETURNING id
-       )
-       -- issue #497：last_activity_at 已在上面 RETURNING 的列清单里（它是 users 的真列 ⇒ 拿真实值）。
-       -- 这里不许再补 NULL::timestamptz AS last_activity_at：同名列会赢过真值
-       --   （node-pg 里重复列名后者覆盖前者）⇒ DTO 永远报「从未活动」，而库里明明存着时刻。
-       --   last_login_at 必须继续写 NULL：它不是列，是 listUsers 里从 login_sessions 聚合出来的派生量。
-       SELECT updated.*, NULL::timestamptz AS last_login_at FROM updated`,
-      params,
-    );
-  } catch (err) {
-    if (err?.code === '23505' && err?.constraint === 'users_fde_name_key') {
-      throw new AdminError('fde_name_conflict', `fde_name ${updates.fde_name} 已被占用`, { en: `fde_name ${updates.fde_name} is already taken`, httpStatus: 409 });
-    }
-    // 并发下「先查后写」会漏（两个请求同时通过上面的 SELECT）⇒ 唯一索引是最后一道，映射成同一个错误码。
-    if (err?.code === '23505' && err?.constraint === 'users_email_key') {
-      throw new AdminError('email_conflict', `email ${trimmedEmail} 已被占用`, { en: `email ${trimmedEmail} is already taken`, httpStatus: 409 });
-    }
-    throw err;
-  }
-  if (!result.rows[0]) {
-    const offboarding = updates.status === 'active' || changesFdeName
-      ? await pool.query(`SELECT 1 FROM fde_offboarding WHERE fde_id = $1`, [userId])
-      : { rows: [] };
-    if (offboarding.rows.length > 0) {
-      throw new AdminError('user_offboarding', '用户正在下线或处于保留期，不能重新启用或修改 FDE 名称', { en: 'the user is being offboarded or in the retention period, so re-enabling or changing the FDE name is not allowed', httpStatus: 409 });
-    }
-    // #648 A：改名一格未命中且不是下线中 ⇒ 是因为工位已实体化（容器/网络存在）。
-    //   回查只为选对错误码（判据本身已在上面 UPDATE 的 WHERE 里跑过，与 offboarding 同法）。
-    if (changesFdeName) {
-      const seat = await pool.query(
-        `SELECT 1 AS hit FROM containers WHERE user_id = $1
-         UNION ALL
-         SELECT 1 AS hit FROM fde_networks WHERE fde_id = $1
-         LIMIT 1`,
-        [userId],
-      );
-      if (seat.rows.length > 0) {
-        throw new AdminError('fde_name_immutable',
-          '工位名不可改，需新建（改名要连带迁移 docker 容器/网络与家目录，本端点不跨 runner/deploy）',
-          { en: 'the workstation (FDE) name cannot be renamed once provisioned—renaming it would have to migrate the Docker container/network and home directory, which this endpoint does not do across runner/deploy; create a new one instead',
-            httpStatus: 409, details: { field: 'fde_name' } });
-      }
-    }
-    // UPDATE 一行没命中 ⇒ 回查一次，只为**选对错误码**（判据本身已经在上面那条语句里跑过了，
-    // 与 offboarding 那条既有写法同法）。护栏没参与时不多花这一次查询。
-    if (lastAdminGuard) {
-      const lastOne = await pool.query(
-        `SELECT 1 FROM users guarded
-          WHERE guarded.id = $1
-            AND guarded.role = 'admin' AND guarded.status = 'active'
-            AND NOT EXISTS (SELECT 1 FROM users other
-                             WHERE other.role = 'admin' AND other.status = 'active'
-                               AND other.id <> guarded.id)`,
-        [userId],
-      );
-      if (lastOne.rows.length > 0) {
-        // #648 D：目标就是自己 ⇒ 确认位也救不了（降完没人能把自己升回），文案据 isSelf 分支；
-        //   错误码仍是 `last_admin`（与「另一名 admin 处置最后一名」共用同一条判据与同一码，
-        //   契约不为 D 新增码），但自降级的文案不再建议「带 confirm」，因为它带不上。
-        throw new AdminError('last_admin',
-          isSelf
-            ? '这是最后一名 active 管理员，不能把自己降级或停用（降完无人能把你升回管理台，确认位也救不了）'
-            : '这是最后一名 active 管理员，降级或停用后无人在管理台（确认请带 confirm_last_admin: true）',
-          { en: isSelf
-            ? 'this is the last active administrator, so you cannot demote or disable your own account (no one would be left to restore it; confirm_last_admin does not override)'
-            : 'this is the last active administrator, so demoting or disabling the account would leave no one in the admin console (send confirm_last_admin: true to override)',
-            httpStatus: 409,
-            details: { field: leavesByRole ? 'role' : 'status' } });
-      }
-    }
-    throw new AdminError('not_found', '用户不存在', { en: 'user does not exist', httpStatus: 404 });
-  }
-  await recordAdminAudit(pool, actorId, 'admin.user_updated', current.login, {
-    // #986 片 A3：details 记「改成了什么」而非只记字段名。before=current（更新前读到的行），
-    // after=auditAfter（本次写库值），键集=auditAfter 的键（= 真正写过的列；changes 会滤掉没变的）。
-    // sensitive 目前为空：updateUser 不能改口令/种子，可审计列全是短标量 ⇒ 记真值。
-    // ⚠ 若将来加入凭据类字段（口令 / TOTP 种子 / API key 等），必须把它的列名放进 sensitive：
-    //    changes() 对它只记 {changed:true}，绝不把值写进账上（§3/§8 脱敏红线）。
-    changes: changes(current, auditAfter, Object.keys(auditAfter), { sensitive: [] }),
-  });
-  // #648 B：显式确认位**真的救下了一次拦截**才多落这一行（沿用 `recordAdminAudit` 的既有写法：写失败只
-  // warn，不阻断保存）。事实取**更新之后**的存量数，不拿请求体当事实：带确认位但本来就没拦住
-  //（库里还有别人）时不多写一行假台账。
-  if (confirmLastAdmin === true && leavesActiveAdminSet) {
-    const remaining = await pool.query(
-      `SELECT count(*)::int AS active_admins FROM users WHERE role = 'admin' AND status = 'active'`,
-    );
-    if (Number(remaining.rows[0]?.active_admins ?? 0) === 0) {
-      await recordAdminAudit(pool, actorId, 'admin.user_last_admin_confirmed', current.login, {
-        confirm_last_admin: true,
-        remaining_active_admins: 0,
-        role: result.rows[0].role,
-        status: result.rows[0].status,
+    // #828 P1：语言偏好单独留一条台账。值写**人读**名称：`null` 记成「跟随浏览器」而不是字符串
+    // "null"——否则审计里「清除」与「设成字符串 null」分不清，运维考古会读错。
+    if (Object.hasOwn(updates, 'locale')) {
+      await writeAuditOrThrow(client, actorId, 'admin.user_locale_updated', current.login, {
+        locale: nextLocale === null ? '跟随浏览器' : nextLocale,
       });
     }
+    await client.query('COMMIT');
+    return { user: safeUser(result.rows[0]) };
+  } catch (err) {
+    // 任一步失败（校验/写/严格审计）⇒ 回滚，业务写与审计一并撤销，再原样抛给上层（PATCH 处理器）映射成响应。
+    // 这里绝不吞：吞了就是「到底改没改成」无人知晓，正是评审要修的那个病。
+    await client?.query('ROLLBACK').catch(() => {});
+    throw err;
+  } finally {
+    client?.release();
   }
-  // #828 P1：语言偏好单独留一条台账。值写**人读**名称：`null` 记成「跟随浏览器」而不是字符串
-  // "null"——否则审计里「清除」与「设成字符串 null」分不清，运维考古会读错。
-  if (Object.hasOwn(updates, 'locale')) {
-    await recordAdminAudit(pool, actorId, 'admin.user_locale_updated', current.login, {
-      locale: nextLocale === null ? '跟随浏览器' : nextLocale,
-    });
-  }
-  return { user: safeUser(result.rows[0]) };
 }
 
 /** 有 FDE 资源时排队下线；无资源用户立即禁用。用户行永久保留。 */

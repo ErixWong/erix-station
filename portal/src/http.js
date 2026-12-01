@@ -2453,6 +2453,9 @@ async function handleAdminApi(req, res, ctx, url) {
     }
     if (action === null && req.method === 'PATCH') {
       // audit: 委托 — admin.updateUser（admin.js）事务内记 admin.user_updated（及 locale / 末位管理员确认等）。
+      // #986 片 A3 修正：updateUser 现在**真的**自开事务（`BEGIN` → `SELECT … FOR UPDATE` 行锁 → UPDATE →
+      // 严格审计 → `COMMIT`，任一步失败 `ROLLBACK` 并抛），审计写失败连带用户修改一起回滚。
+      // 此句以前只是愿望（函数当时根本不在事务里）；本轮补上，措辞已与实现一致。
       requireJson(req);
       const body = await readJsonBody(req);
       // 2026-11-06：打开「邮件验证码」开关前必须确认 SMTP 真能用。
