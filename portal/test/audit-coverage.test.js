@@ -186,20 +186,25 @@ test('① 写分支（POST）标 // audit: none ⇒ 红（none 已从本闸写�
     `写分支标 none 应红并点名分支（第 3 行），实际：${JSON.stringify(errors)}`);
 });
 
-test('③ 只读分支（read-only + 只有校验/只读调用）⇒ 通过（零写信号）', () => {
-  // 三轮必修3：POST 写方法但确为只读 ⇒ 用 read-only 标记；体里只有校验/抛错/发送，零写信号 ⇒ 绿。
+test('③ 只读分支（read-only + 零 DB 写信号）⇒ 绿 + 可见 warn（四轮必修2 降级）', () => {
+  // 三轮必修3 + 四轮必修2：POST 写方法但确为只读 ⇒ read-only 标记不再决定成败（不红），但必须打印可见 warn。
+  //   同行附带两个规范化正例：`(n + 1) / 2` 的 `/` 判为除号；`if (ok) /ab/` 语句位的 `/` 判为正则（均不报红）。
   const http = [
     'async function handleAdminApi() {',
     "  const m = pathname.match(/^\\/api\\/admin\\/things$/);",
     "  if (m && req.method === 'POST') {",
     '    // audit: read-only — 只校验不改状态',
     "    if (!id) throw new HttpError(400, 'bad', 'bad');",
+    '    const half = (n + 1) / 2;',
+    '    if (ok) /ab/.test(x);',
     '    return sendJson(res, 200, {});',
     '  }',
     '}',
   ].join('\n');
-  const { errors } = withTree({ 'http.js': http }, [entry('admin.thing_done')], {}, runChecks);
-  assert.deepEqual(errors, [], `read-only 且体里只有校验/只读调用应全绿，实际：${JSON.stringify(errors)}`);
+  const { errors, warnings } = withTree({ 'http.js': http }, [entry('admin.thing_done')], {}, runChecks);
+  assert.deepEqual(errors, [], `read-only 且零 DB 写信号应全绿，实际：${JSON.stringify(errors)}`);
+  assert.ok((warnings ?? []).some((w) => /read-only 声明（需人工核对）/.test(w) && /http\.js:4\s/.test(w) && /只校验不改状态/.test(w)),
+    `read-only 声明必须逐条打印 warn（含 file:line 与理由），实际：${JSON.stringify(warnings)}`);
 });
 
 // ── 二轮评审必修2/3 的固化负向测试（临时目录 + finally rmSync 由 withTree 保证）─────
@@ -255,8 +260,8 @@ test('③ POST || PATCH 外层只有 POST 分支审计 ⇒ 红（PATCH 未各自
     `POST||PATCH 只审计 POST 应判 PATCH 未覆盖，实际：${JSON.stringify(errors)}`);
 });
 
-test('② 只读分支（read-only）体里有写信号 return docker.removeContainer(id) ⇒ 红', () => {
-  // 三轮必修3：read-only 判据 = 分支体（含委托 handle* 体）零写信号；出现 docker. 即红。
+test('② 非写分支（GET）标 read-only 但体里有 docker. ⇒ 不红，转带信号的 warn（四轮必修2）', () => {
+  // 四轮必修2：read-only 声明不再判红（静态判不了真只读）；写信号出现在 span 里时只在 warn 文本里点名线索。
   const http = [
     'async function handleAdminApi() {',
     "  const m = pathname.match(/^\\/api\\/admin\\/things$/);",
@@ -266,9 +271,41 @@ test('② 只读分支（read-only）体里有写信号 return docker.removeCont
     '  }',
     '}',
   ].join('\n');
+  const { errors, warnings } = withTree({ 'http.js': http }, [entry('admin.thing_done')], {}, runChecks);
+  assert.ok(!errors.some((e) => /read-only/.test(e)), `read-only 不再因写信号判红，实际：${JSON.stringify(errors)}`);
+  assert.ok((warnings ?? []).some((w) => /read-only 声明（需人工核对）/.test(w) && /docker\./.test(w)),
+    `写信号应出现在 warn 文本里供人核对，实际：${JSON.stringify(warnings)}`);
+});
+
+test('②b 写方法分支（POST）标 read-only 但体里有 DB 写信号 ⇒ 红：read-only 不能豁免写分支（变异②判据）', () => {
+  // 四轮必修2 判据的另一半：写方法分支上的 read-only 声明仅当 span（含委托体）零 DB 写信号才算覆盖；
+  //   有 DB 写信号（这里是写动词被调用名 deleteThing(）⇒ 红，提示缺审计、read-only 只适用于非写分支。
+  const http = [
+    'async function handleAdminApi() {',
+    "  const m = pathname.match(/^\\/api\\/admin\\/things$/);",
+    "  if (m && req.method === 'POST') { // audit: read-only — 假装只读",
+    '    const out = await svc.deleteThing(ctx.pool, {});',
+    '    return sendJson(res, 200, out);',
+    '  }',
+    '}',
+  ].join('\n');
   const { errors } = withTree({ 'http.js': http }, [entry('admin.thing_done')], {}, runChecks);
-  assert.ok(errors.some((e) => /read-only/.test(e) && /http\.js:3:/.test(e)),
-    `read-only 分支含 docker. 写信号应红，实际：${JSON.stringify(errors)}`);
+  assert.ok(errors.some((e) => /http\.js:3:/.test(e) && /不能靠 `read-only` 豁免/.test(e)),
+    `POST 写分支标 read-only 但含 DB 写信号必须红，实际：${JSON.stringify(errors)}`);
+});
+
+test('②c read-only 标记缺非空理由 ⇒ 仍红（畸形标记不受降级保护）', () => {
+  const http = [
+    'async function handleAdminApi() {',
+    "  const m = pathname.match(/^\\/api\\/admin\\/things$/);",
+    "  if (m && req.method === 'GET') { // audit: read-only",
+    '    return sendJson(res, 200, {});',
+    '  }',
+    '}',
+  ].join('\n');
+  const { errors } = withTree({ 'http.js': http }, [entry('admin.thing_done')], {}, runChecks);
+  assert.ok(errors.some((e) => /read-only/.test(e) && /缺非空理由/.test(e)),
+    `缺理由的 read-only 标记应红，实际：${JSON.stringify(errors)}`);
 });
 
 test('⑤ 三元写分支⇒红（不支持非 if 写分支）', () => {
@@ -312,4 +349,63 @@ test('⑧ 归一化文本里花括号不配平（多余的 `}`）⇒ 无法安�
   const { errors } = withTree({ 'http.js': http }, [entry('admin.thing_done')], {}, runChecks);
   assert.ok(errors.some((e) => /无法安全解析/.test(e)),
     `花括号不配平应报「无法安全解析」，实际：${JSON.stringify(errors)}`);
+});
+
+// ── 四轮必修3（fail-closed 补口）：`)` 后 `/` 的歧义与未闭合串/块注释必须判红 ─────
+
+test('⑨ `)` 后跟正则且括号配对异常（歧义无法判定）⇒ 无法安全解析 ⇒ 红', () => {
+  // 旧规则把 `)` 后的 `/` 一律当除号：`if (ok) /[//]/.test(x)` 里的 `//` 被当行注释，同一行写分支被藏掉。
+  //   四轮必修3：调用/值括号后⇒除号、控制流括号后⇒正则都可定；仅括号配对异常（多余的 `)`）才是真歧义 ⇒ 红。
+  const http = [
+    'async function handleAdminApi() {',
+    "  const m = pathname.match(/^\/api\/admin\/things$/);",
+    '  const half = (n)) / 2;',
+    '  if (m) { return sendJson(res, 200, {}); }',
+    '}',
+  ].join('\n');
+  const { errors } = withTree({ 'http.js': http }, [entry('admin.thing_done')], {}, runChecks);
+  assert.ok(errors.some((e) => /无法安全解析/.test(e) && /无法确定 `\)` 后的 `\/`/.test(e) && /http\.js:3:/.test(e)),
+    '`)` 后 `/` 配对歧义应报「无法安全解析」并点名行，实际：' + JSON.stringify(errors));
+});
+
+test('⑨b `)` 后正则里的 `//` 不再被当行注释：同行写信号被看到 ⇒ 写分支假只读仍红', () => {
+  // 反例回归：旧规范化把 `if (ok) /[//]/.test(x); svc.deleteThing(…);` 里 `//` 之后整段当注释吞掉，
+  //   deleteThing 被藏 ⇒ 假绿。新规范化把语句位 `/` 判为正则：deleteThing 可见 ⇒ read-only 假声明仍红。
+  const http = [
+    'async function handleAdminApi() {',
+    "  const m = pathname.match(/^\/api\/admin\/things$/);",
+    "  if (m && req.method === 'POST') { // audit: read-only — 假装只读",
+    '    if (ok) /[//]/.test(x); svc.deleteThing(ctx.pool);',
+    '    return sendJson(res, 200, {});',
+    '  }',
+    '}',
+  ].join('\n');
+  const { errors } = withTree({ 'http.js': http }, [entry('admin.thing_done')], {}, runChecks);
+  assert.ok(errors.some((e) => /http\.js:3:/.test(e) && /不能靠 `read-only` 豁免/.test(e)),
+    `同行写信号不应被正则里的 // 藏掉，实际：${JSON.stringify(errors)}`);
+});
+
+test('⑩ 块注释未闭合（到文件尾没等到 `*/`）⇒ 无法安全解析 ⇒ 整份判红', () => {
+  const http = [
+    'async function handleAdminApi() {',
+    '  /* 这条块注释忘了闭合',
+    '  return sendJson(res, 200, {});',
+    '}',
+  ].join('\n');
+  const { errors } = withTree({ 'http.js': http }, [entry('admin.thing_done')], {}, runChecks);
+  assert.ok(errors.some((e) => /无法安全解析/.test(e) && /块注释未闭合/.test(e)),
+    `未闭合块注释应整份判红，实际：${JSON.stringify(errors)}`);
+});
+
+test('⑪ 字符串未闭合（到文件尾没等到引号）⇒ 无法安全解析 ⇒ 整份判红', () => {
+  const http = [
+    'async function handleAdminApi() {',
+    "  const m = pathname.match(/^\/api\/admin\/things$/);",
+    "  const s = '忘了闭合的字符串;,",
+    '  if (m) { return sendJson(res, 200, {}); }',
+    '}',
+  ].join('\n');
+  const { errors } = withTree({ 'http.js': http }, [entry('admin.thing_done')], {}, runChecks);
+  assert.ok(errors.some((e) => /无法安全解析/.test(e) && /字符串未闭合/.test(e)),
+    `未闭合字符串应整份判红，实际：${JSON.stringify(errors)}`);
 });

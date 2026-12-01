@@ -21,21 +21,30 @@
 //   都在 normalize() 把「注释 + 字符串 + 模板字面量的内容」替成等长空白（保留换行）后的文本上跑。
 //   ⇒ 注释里写 `async function handleFoo(` / `auth.audit(` 不能骗过闸；块注释/模板串/字符串里的花括号不能扰动 blockEnd。
 //
-// **fail-closed 立场（三轮必修2）**：规范化器**遇到无法安全判定的构造就判红**（退出码 1 + 点名 `file:line` + 说明
-//   「本闸无法安全解析此文件，请人工核对或简化写法」），绝不「猜一个结果继续跑」——**宁可红不可假绿**是本闸的底线。
-//   已知会判红的三种无法安全解析形态：
+// **fail-closed 立场（三轮必修2 + 四轮必修3）**：规范化器**遇到无法安全判定的构造就判红**（退出码 1 + 点名
+//   `file:line` + 说明「本闸无法安全解析此文件，请人工核对或简化写法」），绝不「猜一个结果继续跑」——
+//   **宁可红不可假绿**是本闸的底线。已知会判红的无法安全解析形态：
 //     ① 正则字面量 vs 除号：`/` 既不能归一到「确定是正则」（文件首 / 运算符后 / 关键字 `return`·`typeof`·`in`… 后）、
-//        也不能归一到「确定是除号」（值/串/正则/模板之后、`)`·`]`、普通标识符或数字）时 ⇒ 判红。
+//        也不能归一到「确定是除号」（值/串/正则/模板之后、`]`、普通标识符或数字）时 ⇒ 判红。
 //        （关键字表专门消除 `return /['}]/` 这类歧义：旧规则会把 `'` 当字符串起点、级联清空大片代码。）
+//        四轮必修3 补上 `)` 后 `/` 的处理：语法上可判——该 `)` 配对的 `(` 紧跟控制流关键字（if/while/for/switch/catch）
+//        ⇒ 语句位置，`/` 是正则；否则（调用 `foo(…)` / 值括号组 `(a+b)`）⇒ 表达式位置，`/` 是除号；仅当 `(` 找不到配对
+//        （括号配对异常）才是「无法确定」⇒ 判红（旧规则一律当除号，会把 `if (ok) /[//]/.test(x)` 里的 `//` 当行注释，
+//        藏掉同一行的写分支）。
 //     ② 模板里再嵌模板（`${ … \`…\` … }`）：替换扫描到 `${}` 内出现反引号 ⇒ 判红，请拆成变量或简化写法。
 //     ③ 花括号在归一化文本里不配平（某行越负 / 收尾非 0，多半是上述漏网构造外泄了 `}`）⇒ 判红。
+//     ④ （四轮必修3 补）未闭合的字符串或块注释（走到文件尾仍未闭合）⇒ 判红——静默吞下会让其后所有内容
+//        被错位解析还继续参与判定，属于假绿。
 //   普通注释 / 字符串 / 不含嵌套的模板仍按现有逻辑正常规范化（保留既有正确路径）。
 //
-// **写信号 = 启发式判据**（非完备判定）：判「一个标 `// audit: none` 的分支是否真可能写库」用的是
-//   「分支体里是否出现 `await <obj>.<method>(` 或 `.query(`」这条启发式——宁可要求你标 `delegated`，
-//   也不放行一个可能写库的分支（`retryOnboarding` 就是旧动词名单漏网、逼出这条改动的例子）。
+// **read-only 降级为 warn（四轮必修2，立场）**：本闸只对「有没有调审计」这件事下判决；「这段代码是否真的只读」
+//   超出静态判定的能力（写信号名单永远非完备：除 `.query(`/`fetch(` 外，`client.post(`、`https.request(`、
+//   `ctx.<name> =`、`recordFailure(` 等都在写）。所以：语法完备的 `// audit: read-only — <理由>` **不决定成败**，
+//   每条打印成可见的 warn 行 `⚠ read-only 声明（需人工核对）：<file:line> <理由>`（写信号名单命中时仅在 warn 文本里
+//   追加线索供人核对）——不假装判得了「真只读」。但**写方法分支（POST/PUT/PATCH/DELETE）不能靠 read-only 豁免**：
+//   仍要么体内调审计、要么标 `delegated — <handler>`（可核验），否则照样红。
 //
-// 测试钩子：核心逻辑封进 `runChecks({ httpJs, srcDir, registry, actionConsts, ... })`，返回 `{ errors }`；
+// 测试钩子：核心逻辑封进 `runChecks({ httpJs, srcDir, registry, actionConsts, ... })`，返回 `{ errors, warnings }`；
 //   负向测试（portal/test/audit-coverage.test.js）用临时小树注入假 http.js / 假 registry 断言各失败路径。
 
 import fs from 'node:fs';
@@ -66,11 +75,29 @@ const READ_ONLY_MARKER_LOOSE = /\/\/\s*audit:\s*read-only/i;
 const READ_ONLY_MARKER = /\/\/\s*audit:\s*read-only\s*(?:—|–|-)\s*(\S[^\n]*)/;
 // 从分支体里提 `return handler(` / `return await handler(` 的同文件 handler 名（供只读核验追到委托体）。
 const RETURN_HANDLER = /\breturn\s+(?:await\s+)?([A-Za-z_$][\w$]*)\s*\(/g;
-// 「只读分支不得含写信号」判据（三轮必修3）：**启发式 + fail-closed**。一条标 read-only 的分支/其委托体里
-//   出现下列任一发端 ⇒ 它其实在写 ⇒ 红：成员访问信号（.query(/.execute(/docker./fs./fetch(/provisioner.）
-//   + 动词作为被调用名（<verb>( 或 .verb(，verb 取写动词表）。宁可多红，也不放行一个可能写库的分支。
-//   已知不可判形态（放行靠人保证）：动态方法名 `obj[name](…)`、拼出来的调用、以及只读路径里恰好拿这些动词做变量名。
-const READ_ONLY_WRITE_SIGNAL = /\.\s*(?:query|execute)\s*\(|\bdocker\s*\.|\bfs\s*\.|\bfetch\s*\(|\bprovisioner\s*\.|\b(?:onboard|offboard|retry|set|create|delete|update|rotate|revoke|reset|publish|retire|assign|unassign)\w*\s*\(/;
+// read-only 声明的写信号名单（四轮必修2）分**两层**：
+//   · 严格集 READ_ONLY_DB_WRITE_SIGNAL（**决定成败**）：b) 用它判「写方法分支上的 read-only 声明是否零 DB 写信号」——
+//     命中即红（写分支不能靠 read-only 豁免，变异②验这条）；零命中 ⇒ 按声明处理，转 2c 的 warn 请人核对。
+//     形态：成员访问（.query(/.execute(/.post(即 client.post(）+ docker./fs./fetch(/provisioner./https.request(/axios + 写动词作被调用名。
+//   · 扩展集 READ_ONLY_WRITE_SIGNAL = 严格集 + 评审点名的内存/限流形态（`ctx.<属性> =` 属性赋值、`recordFailure(`），
+//     **只用于 2c warn 文本线索**（名单必然非完备，命中与否都不决定成败，漏了靠人保证）。
+const READ_ONLY_DB_WRITE_SIGNAL = /\.\s*(?:query|execute|post)\s*\(|\bdocker\s*\.|\bfs\s*\.|\bfetch\s*\(|\bprovisioner\s*\.|https\s*\.\s*request\s*\(|\baxios\b|\b(?:onboard|offboard|retry|set|create|delete|update|rotate|revoke|reset|publish|retire|assign|unassign)\w*\s*\(/;
+const READ_ONLY_WRITE_SIGNAL = new RegExp(READ_ONLY_DB_WRITE_SIGNAL.source + '|\\bctx\\.[\\w$]+\\s*=(?!=)|\\brecordFailure\\s*\\(');
+// span 文本 + 其中 `return handle*(` 指向的同文件 handler 体（只读核验与 warn 信号扫描共用）。
+function scanSpanWithDelegated(lines, code) {
+  let scanned = code;
+  RETURN_HANDLER.lastIndex = 0;
+  const seenH = new Set();
+  let hm;
+  while ((hm = RETURN_HANDLER.exec(scanned))) {
+    const h = hm[1];
+    if (seenH.has(h) || !/^handle[A-Z]/.test(h)) continue;
+    seenH.add(h);
+    const body = findFunctionBody(lines, h);
+    if (body) scanned += '\n' + lines.slice(body[0], body[1] + 1).join('\n');
+  }
+  return scanned;
+}
 // 路由头行（缩进 2 空格）：`if`/`const` + admin 路径 + `pathname ===` / `pathname.match`。
 const isRouteHead = (l) => /^  (if|const)\b/.test(l) && ADMIN_PATH.test(l) && /pathname\s*===|pathname\.match/.test(l);
 
@@ -127,6 +154,11 @@ class NormalizeError extends Error {
 // 有了这张表，`return /['}]/` 里的 `'` / `}` 不会因「把 `/` 误当除号 → 把 `'` 误当字符串起点」而级联清空大片代码。
 const REGEX_KEYWORDS = new Set(['return', 'typeof', 'instanceof', 'in', 'of', 'new', 'delete', 'void', 'throw', 'case', 'do', 'else', 'yield', 'await']);
 
+// `)` 后 `/` 的语法判定（四轮必修3）：配对 `(` 紧跟这些控制流关键字 ⇒ `)` 后是语句位置，`/` 必为正则；
+//   其它 `(`（调用 `foo(…)` / 值括号组 `(a+b)`）⇒ 表达式位置，`/` 必为除号；无配对 `(` ⇒ 无法确定 ⇒ NormalizeError。
+const CONTROL_HEADS = new Set(['if', 'while', 'for', 'switch', 'catch']);
+const identBefore = (src, idx) => { const m = src.slice(0, idx).match(/[A-Za-z_$][\w$]*[ \t]*$/); return m ? m[0].trim() : ''; };
+
 function normalize(src, { keepLineComment = false, blankStrings = true, blankTemplates = true } = {}) {
   const REGEX_AFTER = new Set(['(', '{', '}', '[', ',', ';', ':', '=', '!', '&', '|', '?', '<', '>', '+', '-', '*', '%', '~', '^']);
   const out = [];
@@ -134,6 +166,8 @@ function normalize(src, { keepLineComment = false, blankStrings = true, blankTem
   let i = 0;
   let prev = undefined;   // 上一个非空白实质字符（'value' = 刚结束一个值/串，之后 `/` 当除法）
   let lastWord = '';      // 紧接 prev 的标识符词（仅当 prev 是标识符字符时有意义），用于关键字感知
+  const parenStack = [];  // 真代码里的 `(` 位置（串/注释/正则/模板文本里的 `(` 走各自分支，不入栈）
+  let lastCloseOpen = -2; // 最近一个 `)` 配对的 `(` 下标；-1=无配对；-2=还没见过 `)`
   // 归一到「确定是正则」：undefined(文件首) / REGEX_AFTER(运算符或开括号) / 关键字后的标识符。
   // 归一到「确定是除号」：'value'(刚结束值/串/正则/模板) / 普通标识符或数字 / ')' / ']'。
   const regexAllowed = (p, word) => {
@@ -141,7 +175,7 @@ function normalize(src, { keepLineComment = false, blankStrings = true, blankTem
     if (p === 'value') return false;
     if (REGEX_AFTER.has(p)) return true;
     if (/[\w$]/.test(p)) return REGEX_KEYWORDS.has(word);
-    return false;                                  // ')' / ']' 等：保守当除号（与旧行为一致）
+    return false;                                  // `)` 由主循环的控制流括号配对处理；`]` 从不闭合控制流括号 ⇒ 确定除号
   };
   while (i < n) {
     const c = src[i];
@@ -151,13 +185,25 @@ function normalize(src, { keepLineComment = false, blankStrings = true, blankTem
       else { while (i < n && src[i] !== '\n') { out.push(' '); i++; } }
       continue;                                                    // prev 不变（注释不改表达式语境）
     }
-    if (c === '/' && d === '*') {                                  // 块注释（总空白，保留换行）
+    if (c === '/' && d === '*') {                                  // 块注释（总空白，保留换行）；未闭合 ⇒ 判红（四轮必修3）
+      const cmtStart = i;
       out.push(' '); out.push(' '); i += 2;
       while (i < n && !(src[i] === '*' && src[i + 1] === '/')) { out.push(src[i] === '\n' ? '\n' : ' '); i++; }
-      if (i < n) { out.push(' '); out.push(' '); i += 2; }
+      if (i >= n) throw new NormalizeError('本闸无法安全解析此文件：块注释未闭合（已到文件尾）——请人工核对或简化写法', cmtStart);
+      out.push(' '); out.push(' '); i += 2;
       continue;                                                    // prev 不变
     }
-    if (c === '/' && regexAllowed(prev, lastWord)) {              // 正则字面量：原样拷贝（不让内部引号触发字符串模式）
+    if (c === '/' && prev === ')') {                               // 四轮必修3：`)` 后的 `/`——语法判定，配对异常才红
+      if (lastCloseOpen < 0) {
+        throw new NormalizeError('本闸无法安全解析此文件：无法确定 `)` 后的 `/` 是正则还是除号（括号配对异常）——请人工核对或简化写法', i);
+      }
+      if (!CONTROL_HEADS.has(identBefore(src, lastCloseOpen))) {   // 调用/值括号组 ⇒ 表达式位置 ⇒ 确定是除号
+        out.push(c); i++; prev = '/'; lastWord = '';
+        continue;
+      }
+      /* 控制流括号 ⇒ 语句位置，`/` 是正则，落入下面正则分支 */
+    }
+    if (c === '/' && (regexAllowed(prev, lastWord) || prev === ')')) {              // 正则字面量：原样拷贝（不让内部引号触发字符串模式）
       out.push(c); i++;
       let inClass = false;
       while (i < n) {
@@ -173,14 +219,16 @@ function normalize(src, { keepLineComment = false, blankStrings = true, blankTem
       prev = 'value'; lastWord = '';
       continue;
     }
-    if (c === '"' || c === "'") {                                  // 单/双引号串
+    if (c === '"' || c === "'") {                                  // 单/双引号串；未闭合 ⇒ 判红（四轮必修3）
+      const strStart = i;
       out.push(c); i++;
       while (i < n && src[i] !== c) {
         if (src[i] === '\\') { out.push(blankStrings ? ' ' : '\\'); out.push(blankStrings ? ' ' : (i + 1 < n ? src[i + 1] : '')); i += 2; continue; }
         if (src[i] === '\n') { out.push('\n'); i++; continue; }
         out.push(blankStrings ? ' ' : src[i]); i++;
       }
-      if (i < n) { out.push(src[i]); i++; }
+      if (i >= n) throw new NormalizeError('本闸无法安全解析此文件：字符串未闭合（已到文件尾）——请人工核对或简化写法', strStart);
+      out.push(src[i]); i++;
       prev = 'value'; lastWord = '';
       continue;
     }
@@ -197,6 +245,7 @@ function normalize(src, { keepLineComment = false, blankStrings = true, blankTem
       let braceDepth = 0;   // >0 ⇒ 处于 ${...} 内（这段当代码处理）
       let closed = false;
       let tprev = undefined; let tword = '';
+      const tparen = []; let tlastCloseOpen = -2;   // ${...} 内的括号配对（同主循环规则）
       while (i < n) {
         const tc = src[i]; const td = src[i + 1];
         if (tc === '\\') { out.push(' '); if (i + 1 < n) out.push(' '); i += 2; continue; }
@@ -213,7 +262,13 @@ function normalize(src, { keepLineComment = false, blankStrings = true, blankTem
         if (tc === '}') { out.push(' '); braceDepth--; i++; tprev = '}'; tword = ''; continue; }
         if (tc === '/' && td === '/') { while (i < n && src[i] !== '\n') { out.push(' '); i++; } continue; }
         if (tc === '/' && td === '*') { out.push(' '); out.push(' '); i += 2; while (i < n && !(src[i] === '*' && src[i + 1] === '/')) { out.push(src[i] === '\n' ? '\n' : ' '); i++; } if (i < n) { out.push(' '); out.push(' '); i += 2; } continue; }
-        if (tc === '/' && regexAllowed(tprev, tword)) {                                // ${} 内的正则：整段空白，防内部引号/花括号扰动
+        if (tc === '/' && tprev === ')') {                         // 四轮必修3：`${...}` 内同规则
+          if (tlastCloseOpen < 0) {
+            throw new NormalizeError('本闸无法安全解析此文件：无法确定模板 `${...}` 内 `)` 后的 `/` 是正则还是除号（括号配对异常）——请人工核对或简化写法', i);
+          }
+          if (!CONTROL_HEADS.has(identBefore(src, tlastCloseOpen))) { out.push(' '); i++; tprev = '/'; tword = ''; continue; }  // 确定除号（空白化）
+        }
+        if (tc === '/' && (regexAllowed(tprev, tword) || tprev === ')')) {                                // ${} 内的正则：整段空白，防内部引号/花括号扰动
           out.push(' '); i++;
           let rcls = false;
           while (i < n) {
@@ -236,6 +291,8 @@ function normalize(src, { keepLineComment = false, blankStrings = true, blankTem
           tprev = 'value'; tword = ''; continue;
         }
         out.push(tc === '\n' ? '\n' : ' ');
+        if (tc === '(') tparen.push(i);
+        else if (tc === ')') tlastCloseOpen = tparen.length ? tparen.pop() : -1;
         if (!/\s/.test(tc)) { tprev = tc; tword = /[\w$]/.test(tc) ? tword + tc : ''; }
         i++;
       }
@@ -244,6 +301,8 @@ function normalize(src, { keepLineComment = false, blankStrings = true, blankTem
       continue;
     }
     out.push(c);
+    if (c === '(') parenStack.push(i);
+    else if (c === ')') lastCloseOpen = parenStack.length ? parenStack.pop() : -1;
     if (!/\s/.test(c)) { prev = c; lastWord = /[\w$]/.test(c) ? lastWord + c : ''; }
     i++;
   }
@@ -266,7 +325,7 @@ function writeMethods(condLine) {
 //   · 若分支写成 `return handle*(...)` 且标 `delegated — <handler>`：必须能在 http.js 找到同名函数且其体内有审计调用。
 //   · 「块级 marker 不再覆盖多个分支」= 我们只认「落在某分支 span 内」的标记；块头/分支之间的孤立标记不算。
 //     （整块都不写、且块内无 method 分支的块：本检查根本不会产生写分支要求，天然通过，无需块级标记。）
-function checkHttpRoutes(httpJs, fail, repoRoot) {
+function checkHttpRoutes(httpJs, fail, repoRoot, warn) {
   if (!fs.existsSync(httpJs)) { fail(httpJs, 0, 'http.js 不存在'); return; }
   const src = fs.readFileSync(httpJs, 'utf8');
   // 必修2/3：先规范化出三个视图（都保留换行、行号与原文一致）：
@@ -338,13 +397,28 @@ function checkHttpRoutes(httpJs, fail, repoRoot) {
     // b) 覆盖判定（三轮必修3）：写分支（POST/PUT/PATCH/DELETE）只接受——
     //    ① 体内有审计调用；② 同文件 `delegated — handler`（上面 a) 已核验其体内有审计）；③ 审计发生在别处模块的人工断言标记；
     //    以及“确为只读”的 `read-only — <理由>`（其零写信号由下面 2c 复核）。`// audit: none` 已从写分支移除（写方法天然变更）⇒ 命中即红。
-    const hasMarker = AUDIT_MARKER.test(spanCmt);
+    //    四轮必修2：hasMarker 剔除 read-only 行后再算；read-only 能否算覆盖由下面专分支按「零 DB 写信号」判据单独定。
+    const nonReadOnlyCmt = spanCmt.split('\n').filter((l) => !READ_ONLY_MARKER_LOOSE.test(l)).join('\n');
+    const hasMarker = AUDIT_MARKER.test(nonReadOnlyCmt);
     let covered = false;
     if (AUDIT_CALL.test(spanCode)) covered = true;             // ① 分支体内真有审计调用
     else if (/\/\/\s*audit:\s*none\b/i.test(spanCmt)) {
       fail(httpJs, i + 1, `写方法分支（第 ${i + 1} 行，POST/PUT/PATCH/DELETE）不得标 \`// audit: none\`：写方法必然变更 ⇒ 要么在体内记审计、要么 \`delegated — <handler>\`（同文件可核验）、要么确为只读改用 \`read-only — <理由>\`；\`none\` 已从本闸的写分支移除`);
       continue;
-    } else if (hasMarker) covered = true;                       // ③别处模块人工断言 / read-only（由 2c 复核）/ delegated 其它写法
+    } else if (READ_ONLY_MARKER_LOOSE.test(spanCmt)) {
+      // 四轮必修2 判据（头注「read-only 降级为 warn」段与本文件报告同源）：写方法分支上的 read-only 声明**仅当**
+      //   span（含其 `return handle*(` 委托体）里**零 DB 写信号**（严格集 READ_ONLY_DB_WRITE_SIGNAL）才算覆盖；
+      //   出现 DB 写信号 ⇒ 它真是写分支 ⇒ read-only 不能豁免 ⇒ 红（变异②验的就是这条：删审计改 read-only 仍红）。
+      //   内存/限流信号（ctx.<属性> =、recordFailure(）不拦这里，只进 2c 的 warn 文本供人核对。
+      const roScanned = scanSpanWithDelegated(lines, spanCode);
+      const dbWs = roScanned.match(READ_ONLY_DB_WRITE_SIGNAL);
+      if (dbWs) {
+        fail(httpJs, i + 1, `/api/admin 写方法分支（第 ${i + 1} 行，POST/PUT/PATCH/DELETE）缺审计：分支体（含委托体）出现 DB 写信号 ${dbWs[0].trim()} ⇒ 这是写分支，不能靠 \`read-only\` 豁免——要么体内调审计、要么标 \`delegated — <handler>\`（可核验）；\`read-only\` 只适用于非写分支（且会转 warn 请人核对）`);
+        continue;   // 已点名「缺审计 + 写信号」，不再叠加下面那条泛化「无标记」消息（避免同一分支双报）
+      } else {
+        covered = true;   // 零 DB 写信号 ⇒ 按只读声明处理，下面 2c 会打印 warn 请人核对
+      }
+    } else if (hasMarker) covered = true;                       // ③别处模块人工断言 / delegated 其它写法
 
     if (!covered) {
       if (!isIf) {
@@ -395,13 +469,15 @@ function checkHttpRoutes(httpJs, fail, repoRoot) {
     else if (!hasAuditCall(lines.slice(body[0], body[1] + 1).join('\n'))) fail(httpJs, i + 1, `delegated 标记指向 ${handler}，但该函数体内没有审计调用`);
   }
 
-  // 2c) `read-only` 标记核验（三轮必修3）：凡标 `// audit: read-only — <理由>` 的分支，其分支 span + 其
-  //     `return handle*(…)` 委托到的同文件 handler 体内，**不得出现任何写信号**（见 READ_ONLY_WRITE_SIGNAL 定义与头注）。
-  //     fail-closed：缺非空理由同样红；命中一个写信号就红，抓不到才放行。
+  // 2c) `read-only` 声明 ⇒ **可见 warn**（四轮必修2）：本闸不判「真只读与否」（超出静态判定能力），每条语法完备的
+  //     标记都打印 `⚠ read-only 声明（需人工核对）：<file:line> <理由>`；写信号名单命中分支 span（含其
+  //     `return handle*(…)` 委托体）里的信号时，只在 warn 文本追加线索，**不再决定成败**（名单必然非完备）。
+  //     写方法分支不能靠 read-only 豁免（见 b) 的 fail）；缺非空理由仍是畸形标记 ⇒ 仍 fail。
   //     已知不递归进非 `handle*` 的辅助函数（如 sendJson/verifyLiveCertificate）——动态/拼接调用靠人保证。
   for (let i = 0; i < cmtLines.length; i++) {
     if (!READ_ONLY_MARKER_LOOSE.test(cmtLines[i])) continue;
-    if (!READ_ONLY_MARKER.test(cmtLines[i])) {
+    const rm = cmtLines[i].match(READ_ONLY_MARKER);
+    if (!rm) {
       fail(httpJs, i + 1, '标记 `// audit: read-only` 缺非空理由（须写成 `// audit: read-only — <为什么只读>`）——fail-closed，缺理由不放行');
       continue;
     }
@@ -410,22 +486,11 @@ function checkHttpRoutes(httpJs, fail, repoRoot) {
     while (anchor < lines.length && lines[anchor].trim() === '') anchor++;
     if (anchor >= lines.length) continue;
     const roEnd = blockEnd(lines, anchor);
-    let scanned = lines.slice(anchor, roEnd + 1).join('\n');
-    // 追加：span 里 `return handle*(` 指向的同文件 handler 体（委托体一并核）。
-    RETURN_HANDLER.lastIndex = 0;
-    const seenH = new Set();
-    let hm;
-    while ((hm = RETURN_HANDLER.exec(scanned))) {
-      const h = hm[1];
-      if (seenH.has(h) || !/^handle[A-Z]/.test(h)) continue;
-      seenH.add(h);
-      const body = findFunctionBody(lines, h);
-      if (body) scanned += '\n' + lines.slice(body[0], body[1] + 1).join('\n');
-    }
+    // 追加：span 里 `return handle*(` 指向的同文件 handler 体（委托体一并扫，供 warn 线索）。
+    const scanned = scanSpanWithDelegated(lines, lines.slice(anchor, roEnd + 1).join('\n'));
     const ws = scanned.match(READ_ONLY_WRITE_SIGNAL);
-    if (ws) {
-      fail(httpJs, i + 1, `标「audit: read-only」但分支体（含其委托 handler）出现写信号 ${ws[0].trim()}：这条分支其实在写 ⇒ 改真审计 / delegated，或去掉写操作后再声明只读`);
-    }
+    const note = ws ? `（span 含写信号 ${ws[0].trim()}，请重点核对这里是否真的只读）` : '';
+    warn(`read-only 声明（需人工核对）：${path.relative(repoRoot, httpJs)}:${i + 1} ${rm[1].trim()}${note}`);
   }
 }
 
@@ -506,8 +571,10 @@ export function runChecks(opts = {}) {
   } = opts;
 
   const errors = [];
+  const warnings = [];
   const rel = (f) => path.relative(repoRoot, f) || f;
   const fail = (file, line, msg) => errors.push(`${rel(file)}:${line}: ${msg}`);
+  const warn = (msg) => warnings.push(msg);
 
   const KNOWN = new Set(registry.map((e) => e.action));
 
@@ -523,8 +590,8 @@ export function runChecks(opts = {}) {
     }
   }
 
-  // 检查 1：admin 写分支逐块审计/标记 + 委托校验。
-  checkHttpRoutes(httpJs, fail, repoRoot);
+  // 检查 1：admin 写分支逐块审计/标记 + 委托校验 + read-only 声明的 warn 清单。
+  checkHttpRoutes(httpJs, fail, repoRoot, warn);
 
   // 检查 2 + 3a：源码动作名登记 + 模板动作拒绝 + required 读面记账。
   const { referenced } = scanSourceForActions(srcDir, KNOWN, actionConsts, fail);
@@ -537,12 +604,14 @@ export function runChecks(opts = {}) {
     }
   }
 
-  return { errors };
+  return { errors, warnings };
 }
 
 // CLI 入口：被直接执行时用默认路径跑，并据退出码判定。
 function main() {
-  const { errors } = runChecks();
+  const { errors, warnings } = runChecks();
+  // read-only 声明逐条打印（四轮必修2：降级为可见 warn，不决定成败）。
+  for (const w of warnings) process.stdout.write(`⚠ ${w}\n`);
   if (errors.length > 0) {
     process.stderr.write(`审计覆盖闸：${errors.length} 项不通过\n\n`);
     for (const e of errors) process.stderr.write(`  ✗ ${e}\n`);
