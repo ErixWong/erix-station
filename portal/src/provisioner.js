@@ -1198,6 +1198,13 @@ export async function onboardFde(pool, config, {
           log.warn?.(`[provisioner] ${fdeName}: platform git credential line missing for ${hostName}; re-minting (revoking old token_ref=${lostTokenRef})`);
         }
         if (!gitAccount?.token_ref || lostTokenRef) {
+          // #996 reactivation fix: reactivation clears fde_git_accounts.remote_login/token_ref but
+          // hands back the old token_ref as previousTokenRef, so a re-employment can have NO ledger
+          // row yet still be platform-owned. Ownership therefore = a ledger row is present OR we
+          // hold a prior token_ref sourced from the platform's own ledger (previousTokenRef from
+          // reactivation / lostTokenRef from a missing credential line). Passing Boolean(remote_login)
+          // alone would make mintGitea fail such an account closed as git_login_not_platform_owned.
+          const ledgerOwned = Boolean(gitAccount?.remote_login) || previousTokenRef != null || lostTokenRef != null;
           const minted = await mintGitAccount({
             provider: gitHost.provider,
             mode: gitHost.mode,
@@ -1205,6 +1212,7 @@ export async function onboardFde(pool, config, {
             adminKey: gitHost.admin_key,
             login: fdeName,
             previousTokenRef: previousTokenRef ?? lostTokenRef,
+            locallyRegistered: ledgerOwned,
           });
           await setGitCredential({
             pool,

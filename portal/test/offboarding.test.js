@@ -494,6 +494,42 @@ test('offboarding disables minted Gitea accounts but leaves user-managed account
   assert.match(gitlabPool.job.steps['revoke-git-account-access'].note, /GitLab.*deferred/);
 });
 
+test('offboarding notes a not_platform_owned Gitea account and still completes (#996)', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'station-offboarding-git-notowned-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const pool = new OffboardingPool({
+    gitAccount: {
+      remote_login: 'alice',
+      provider: 'gitea',
+      mode: 'minted',
+      base_url: 'https://gitea.example',
+      admin_key: 'gitea-admin-key',
+    },
+  });
+  const calls = [];
+  const options = {
+    docker: fakeDocker(),
+    lockFde: async (_pool, _name, work) => work(),
+    disableGitAccount: async (input) => {
+      calls.push(input);
+      return { disabled: false, reason: 'not_platform_owned' };
+    },
+    log: { warn() {} },
+  };
+  const config = { userSpaceRoot: root, workspaceRetentionDays: 0, dockerHost: 'unused' };
+
+  const completed = await runOffboardingOnce(pool, config, options);
+  assert.deepEqual(calls, [{
+    baseUrl: 'https://gitea.example',
+    adminKey: 'gitea-admin-key',
+    login: 'alice',
+  }]);
+  assert.equal(pool.job.steps['revoke-git-account-access'].state, 'done');
+  assert.match(pool.job.steps['revoke-git-account-access'].note, /not platform-owned/i);
+  // Offboarding must not fail over an account we declined to disable.
+  assert.equal(completed.state, 'done');
+});
+
 test('offboarding retries a failed upstream Gitea access revocation', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'station-offboarding-git-retry-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));

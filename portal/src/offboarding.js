@@ -344,11 +344,11 @@ async function revokeGitAccountAccess(pool, fdeId, disableAccount = disableGitea
     adminKey: account.admin_key,
     login: account.remote_login,
   });
-  return {
-    note: outcome.reason === 'absent'
-      ? 'Gitea account is already absent'
-      : 'Gitea account access disabled with prohibit_login',
-  };
+  if (outcome.reason === 'absent') return { note: 'Gitea account is already absent' };
+  // #996: the ownership gate declined to touch a non-platform account -> note it and keep
+  // offboarding successful; never fail the whole offboarding over an account we won't disable.
+  if (outcome.reason === 'not_platform_owned') return { note: 'Skipped: Git account is not platform-owned' };
+  return { note: 'Gitea account access disabled with prohibit_login' };
 }
 
 /**
