@@ -11,6 +11,7 @@ import { onboardingStatus } from './onboarding.js';
 import { enqueueOffboarding, offboardingStatus, workspaceExists } from './offboarding.js';
 import { removeGitCredentialFile } from './git-credential.js';
 import { normalizeUserLocale } from './db.js'; // #828 P1：语言偏好写侧归一化（纯函数，db.js 只依 pg，无环）
+import { enqueueMaterializeChange } from './outbox.js'; // #1008：语言变了要按新语言重物化该工位的 `~/AGENTS.md`
 import { changes } from '../shared/audit-actions.js'; // #986 片 A3：admin.user_updated 的新旧值差分唯一口径（纯函数、零 IO）
 
 export class AdminError extends Error {
@@ -887,6 +888,12 @@ export async function updateUser(pool, userId, updates, { actorId = null } = {})
       await writeAuditOrThrow(client, actorId, 'admin.user_locale_updated', current.login, {
         locale: nextLocale === null ? '跟随浏览器' : nextLocale,
       });
+      // #1008：语言变了 ⇒ 该工位的 `~/AGENTS.md` 要按新语言重物化（物化时才读 `users.locale`）。
+      // 与语言写入**同一条事务**：要么「改了语言且排了重物化」，要么两件事一起回滚——
+      // 否则会出现「库里已是英文、盘上永远中文」那种没人看得出来的不一致。
+      if (result.rows[0]?.fde_name) {
+        await enqueueMaterializeChange(client, { fdeId: result.rows[0].id, op: 'upsert' });
+      }
     }
     await client.query('COMMIT');
     return { user: safeUser(result.rows[0]) };

@@ -1092,3 +1092,29 @@ test('#1008-M2 写侧预算取两种语言的最坏情况', () => {
     );
   }
 });
+
+// 评审（copilot cp-2612020101-6c9mqj 建议①）：形状判据挡不住「语义漂移」——比如英文把中文那句
+// 「同目录/同仓库的旧实例」的范围限定丢了，行数与条目形状照样对得上。这里按**具体字面**钉住那些
+// 「丢了就会让 agent 做错事」的禁令与限定（文本语义不设脚本闸，要验就钉字面期望，见 principles §3）。
+test('#1008-M2 英文正文的关键禁令与范围限定逐条在场（丢了就有人会做错事）', () => {
+  const en = M1008.AGENTS_MD_TEMPLATE_BODY_EN;
+  const mustHave = [
+    // 8 条预览链路的硬约束里最容易漏掉的三个「禁令 / 限定」
+    '**never `allowedHosts: true` / `"all"`**',        // 禁令：别一把梭放开主机白名单
+    'in the same directory/repo',                       // 限定：只停同目录/同仓库的旧实例
+    'binding `127.0.0.1` means nobody answers',         // 理由：绑回环等于没人接
+    // 原样保留的字面量（改一个字 agent 就会照抄错的命令 / 配置键）
+    '`~/.erix/ports.json`', '`credentials:\'include\'`', '`preview_ticket_required`',
+    '`server.allowedHosts`', '`devServer.allowedHosts`', '`0.0.0.0`',
+    '`~/cache`', '`/ms-playwright`', '`git init -b main`', '`codeload.github.com`',
+    // 交叉引用：第 8 条讲的仍是第 6 条那件事（每条 host 各需一次放行）
+    'per item 6',
+  ];
+  for (const needle of mustHave) {
+    assert.ok(en.includes(needle), `英文正文缺了这条（或字面被改）：${needle}`);
+  }
+  // 反向：平台**不分配**端口这句假事实不许出现在英文里（中文原意是「从清单取，不要自己挑」）
+  assert.ok(!/platform does not assign ports/i.test(en), '英文不许凭空加「平台不分配端口」这条与中文相反的事实');
+  // 容器用户名必须是插值来的（手抄就会在常量改掉之后漂移）
+  assert.ok(en.includes(`(container user ${M1008.FDE_CONTAINER_USER})`), '容器用户名必须走 FDE_CONTAINER_USER 插值');
+});

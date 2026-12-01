@@ -373,7 +373,7 @@ export const AGENTS_MD_TEMPLATE_BODY_EN = [
   `- One project = \`~/projects/<project>\` (container user ${FDE_CONTAINER_USER}) — the directory is the project, no registry`,
   "- A run works directly in `~/projects/<project>`; deliverables stay inside it",
   "- **Always take ports from `~/.erix/ports.json`** — never pick your own; bind the dev server to `0.0.0.0`",
-  "- **Check the old process before reusing a port**: if a manifest number is held by an earlier dev server of yours, stop it first and **restart on the same number**; don't take a new one — two ports on one project and the user can't tell which preview URL is live (the port panel shows both listeners; zombies only add confusion)",
+  "- **Check the old process before reusing a port**: if a manifest number is held by an earlier dev server of yours (an old instance in the same directory/repo), stop it first and **restart on the same number**; don't take a new one — two ports on one project and the user can't tell which preview URL is live (the port panel shows both listeners; zombies only add confusion)",
   "- Preview domains are **issued as a whole block** when the seat opens (10 by default, each with its real `url`): **the `~/.erix/ports.json` manifest is the only truth** — never guess a port, never ask for more; if it runs out, reuse entries",
   "- Changes flow back by fork/PR; never edit the trunk",
   "- `node_modules` is per project; dependency caches (npm cache / pnpm store / corepack / pip) are **already pointed at `~/cache` by the image** — never move store/cache under `~/projects` (it grows `.pnpm-store`-style dirs into the project list) and never create `.pnpm-store` in a project",

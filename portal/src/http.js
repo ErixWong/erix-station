@@ -65,6 +65,7 @@ import { metricsApiPayload } from './system-metrics.js'; // #650：管理台系�
 import { incCapabilityCall, incPolicyDenied } from './capability-metrics.js';
 import { resolveRequestLocale } from './locale.js'; // #803 S1：请求语言谈判（错误文案 + 运行时设置 label/hint 共用，纯函数零依赖）
 import { normalizeUserLocale, setUserLocale } from './db.js'; // #828 P1：账号级语言偏好的写侧归一化 + 写库
+import { enqueueMaterializeChange } from './outbox.js'; // #1008：语言变了要按新语言重物化该工位的 `~/AGENTS.md`
 
 /**
  * **全站 JSON 请求体默认上限（内存护栏 + scrypt 保护）。**
@@ -1442,6 +1443,17 @@ async function routeApi(req, res, ctx, url) {
       throw new HttpError(400, 'validation_failed', "locale 只允许 'zh-CN'、'en' 或 null", { en: "locale must be 'zh-CN', 'en', or null", details: { field: 'locale' } });
     }
     const stored = await setUserLocale(ctx.pool, session.user.id, norm.value);
+    // #1008：`~/AGENTS.md` 的内置文本在**物化时**按属主 `users.locale` 选语言 ⇒ 语言变了必须让这个
+    // 工位重物化一次。不入队的话，文件会一直停在旧语言，直到别的什么事件顺带触发一次物化（可能是几天后），
+    // 而界面/预览已经按新语言显示——那正是本单要消除的「界面与实际注入不一致」。
+    // 入队失败只记 warn：语言本身已经写进去了，不该因为一次 outbox 写失败给用户 500（下次事件会补上）。
+    if (session.user.fde_name) {
+      try {
+        await enqueueMaterializeChange(ctx.pool, { fdeId: session.user.id, op: 'upsert' });
+      } catch (err) {
+        ctx.log?.warn?.(`[me/locale] 重物化入队失败 fde=${session.user.id}: ${err?.message ?? err}`);
+      }
+    }
     return sendJson(res, 200, { locale: stored });
   }
   if (pathname === '/api/me/git-credential') {
