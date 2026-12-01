@@ -2346,6 +2346,15 @@ async function handleAdminApi(req, res, ctx, url) {
           llm: llmSelection,
           previousTokenRef: previousGitHostId === gitHostId ? previousTokenRef : null,
         });
+        // #986 片 A3：建用户审计**挪进事务、COMMIT 之前**，用同一 client ⇒ 审计 INSERT 失败会连带
+        // 用户 INSERT 一起 ROLLBACK（用户不存在），消灭旧「COMMIT 后才写审计 + 吞错」造出的
+        // 「建号成功而账缺」窗口（与 #698 在 settings 上修的是同一个病）。
+        await admin.writeUserCreatedAudit(client, {
+          actorId: session.user.id,
+          login: created.user.login,
+          fde_name: created.user.fde_name,
+          reactivated: created.reactivated,
+        });
         await client.query('COMMIT');
       } catch (err) {
         await client.query('ROLLBACK').catch(() => {});
@@ -2353,12 +2362,6 @@ async function handleAdminApi(req, res, ctx, url) {
       } finally {
         client.release();
       }
-      await admin.writeUserCreatedAudit(ctx.pool, {
-        actorId: session.user.id,
-        login: created.user.login,
-        fde_name: created.user.fde_name,
-        reactivated: created.reactivated,
-      });
       // 创建与补绑各自只在对应响应下发种子（红线）；列表/其它端点永不回显。
       return sendJson(res, 201, { ...created, onboarding: onboardingStatus });
     }
@@ -2454,6 +2457,9 @@ async function handleAdminApi(req, res, ctx, url) {
     }
     if (action === null && req.method === 'PATCH') {
       // audit: 委托 — admin.updateUser（admin.js）事务内记 admin.user_updated（及 locale / 末位管理员确认等）。
+      // #986 片 A3 修正：updateUser 现在**真的**自开事务（`BEGIN` → `SELECT … FOR UPDATE` 行锁 → UPDATE →
+      // 严格审计 → `COMMIT`，任一步失败 `ROLLBACK` 并抛），审计写失败连带用户修改一起回滚。
+      // 此句以前只是愿望（函数当时根本不在事务里）；本轮补上，措辞已与实现一致。
       requireJson(req);
       const body = await readJsonBody(req);
       // 2026-11-06：打开「邮件验证码」开关前必须确认 SMTP 真能用。

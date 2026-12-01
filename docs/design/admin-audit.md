@@ -1,6 +1,6 @@
 # 管理台审计：覆盖、可查性、原子性（设计稿）
 
-> 状态：设计稿 v2（2026-12-01，含当日用户裁决；见 §10）。**片 A 已合并**（PR #989），**A2 在跑**，B/C/D 未开工，判据见 §9。
+> 状态：设计稿 v2（2026-12-01，含当日用户裁决；见 §10）。**各片均已落地**：A（PR #989）/A2（llm 类 3）/A3（updateUser 同事务 + changes{from,to}）/A4（PR #995：updateUser + deleteUser 共用末位 admin 的 `pg_advisory_xact_lock` + `last_admin` 护栏）/B（读面）/C（覆盖闸 + `0052` target 索引）/D（登录失败审计 #992）——逐片判据见 §9。
 > 上游：规格 [`fde-platform.md`](fde-platform.md) §7.1（「本地 admin 的每次登录/操作强制审计 + 告警」）、
 > §14（保留 10 年，`:359`）；原理 [`principles.md`](principles.md) 原理二（授权集中才可能审计）。
 > 已有实现：读面 #964（`GET /api/admin/audit` + `AdminAuditView.vue`）、时间区间 #946 ④。
@@ -34,8 +34,8 @@
 
 | 端点 / 数据层函数 | 现状 | 证据 |
 |---|---|---|
-| `POST /api/admin/users`（建用户） | ✅ `admin.user_created` / `admin.user_reactivated` | `admin.js:261`；注意 `deferAudit` ⇒ **COMMIT 之后**才写（§5 类 2） |
-| `PATCH /api/admin/users/:id` | ⚠️ 只记**字段名** | `admin.js:777`：`details = { fields: [...] }`，**不记旧值/新值** ⇒ 「谁把开关打开了」答得出一半（知道动了 `mail_otp_enabled`，读不出是开还是关） |
+| `POST /api/admin/users`（建用户） | ✅ `admin.user_created` / `admin.user_reactivated` | `admin.js` `writeUserCreatedAudit`；**#986 片 A3 已落地**：`deferAudit` 保留，但 `http.js` 在**同一 client 事务、`COMMIT` 之前**写审计且不再吞错（§5 类 2） |
+| `PATCH /api/admin/users/:id` | ✅ `admin.user_updated` 带 `details.changes{from,to}`（**#986 片 A3 已落地**） | `admin.js` `updateUser`（行锁 + 严格审计**同事务**）：`details = { changes: { <field>: { from, to } } }`，旧 `fields` 键已删（一份事实一个源：`changes` 的键集就是「改了哪些字段」）⇒「谁把开关从关打开」答得出全貌。`before` 取 `FOR UPDATE` 锁内行（#986 片 A4：邮箱/邮件验证码交叉校验也读锁内 `current`）、`after` 取本次真正写库值，口径走 `shared/audit-actions.js` 的 `changes()` |
 | `DELETE /api/admin/users/:id` | ✅ `admin.user_deleted` / `admin.user_offboarding_started` | 现网 8 / 19 行 |
 | `reset-password` / `totp-reset` / `totp-enroll` | ✅ | 现网 5 / 2 / 4 行 |
 | `PUT /api/admin/runtime-settings/:key`、`fde-env-settings/:key` | ✅ 同事务 | `runtime-settings.js:1521` `AUDIT_SQL`、`:1771` |
@@ -74,10 +74,13 @@
 `changed_by` 只会是同一个人 ⇒「哪个平台管理员改的」在那一侧**不可得**。
 ⇒ LLM provider / model / 预算的改动仍必须写进本站 `audit_log`（§9 片 A2）。
 
-**第二类缺口（有账但答不了问题）**：`admin.user_updated` 只记字段名不记新旧值（`admin.js:777`）。
+**第二类缺口（有账但答不了问题）——#986 片 A3 已落地**：`admin.user_updated` 过去只记字段名不记新旧值（`{fields:[…]}`）。
 审计的用途是回答「谁在什么时候把 X 从 A 改成了 B」，只记「改了 X」等于把最关键的那格留白。
-⇒ 写侧统一带 `changes: { <field>: { from, to } }`，值面纪律不变：
-**布尔 / 枚举 / 短标量（预算、周期、开关、白名单 id）记真值；口令 / 密钥 / token 只记 `{changed: true}`**。
+⇒ 现写侧 `updateUser` 统一带 `details = { changes: { <field>: { from, to } } }`（旧 `fields` 键已删，一份事实一个源：
+`changes` 的键集合就是「改了哪些字段」）。`before` 取更新前读到的当前行（`updateUser` 一次读齐可审计列，不为审计再查库），
+`after` 取本次真正写库值，走 `shared/audit-actions.js` 的 `changes()` 唯一口径。值面纪律不变：
+**布尔 / 枚举 / 短标量（开关、`role`、`status`、`locale`、`email` 等）记真值；口令 / 密钥 / token 只记 `{changed: true}`**。
+本函数当前无可审计的凭据列（`updateUser` 不能改口令）⇒ `sensitive` 为空数组，但**保留参数位**：将来加入凭据类字段必须放进去。
 
 ### 1.4 读面缺口（现验）
 
@@ -171,19 +174,37 @@
 
 ## 5. 原子性：三类写侧，三种口径（**待拍板 ①**）
 
-现状不齐：配置类已经同事务，用户类 `deferAudit` 是「提交后再写」，网关类是「后置写 + 吞错」。
+现状（**#986 片 A3：建、改已同事务；A4 四轮评审：删也已同事务**）：配置类（类 1）已同事务；users 的**建**（`http.js` 建用户 handler 在同一 client 上调 `writeUserCreatedAudit` 后再 `COMMIT`，A3 已落地）与**改**（`admin.js` `updateUser` 自开 client：`BEGIN` → `SELECT … FOR UPDATE` 行锁 → UPDATE → 严格审计 `writeAuditOrThrow` → `COMMIT`，任一步失败 `ROLLBACK`；**本轮落地**）已同事务；users 的**删**（`deleteUser`）业务写（含 `enqueueOffboarding`）本就在一个 client 事务里；**A4 四轮评审已把两笔审计也移进同一事务、`COMMIT` 之前**（offboarding 分支写 `admin.user_offboarding_started`、非 offboarding 分支写 `admin.user_disabled`，各分支内各自用 `writeAuditOrThrow`）——审计失败即整笔 `ROLLBACK`，用户仍是 active（下表写明）。网关类（类 3）是「后置写 + retry + `log.error`」。
 
 | 类 | 成员 | 口径 |
 |---|---|---|
 | **类 1 本地单行配置（已同事务，保持）** | upload_settings / platform_prompts / runtime_settings | `BEGIN` → 行锁 → upsert → 审计 → `COMMIT`；审计行数 ≠ 1 ⇒ `ROLLBACK` + 500。**调用方不得再补一笔** |
-| **类 2 本地 DB 写（改为同事务）** | git_hosts / macro_templates / users 的建改删 | 审计与业务写进**同一个 client 事务**。`admin.createUser` 的 `deferAudit` 保留（建用户跨多表且要拿 `previousTokenRef`），但**审计改在 `COMMIT` 之前**写，失败即 `ROLLBACK`（现在 `admin.js:484` 是提交后写） |
+| **类 2 本地 DB 写** | git_hosts / macro_templates / users 的建、改（删见下行） | 审计与业务写进**同一个 client 事务**。**建**（**#986 A3 已落地**）：`admin.createUser` 的 `deferAudit` 保留（建用户跨多表且要拿 `previousTokenRef`），`http.js` 建用户 handler 在同一 client 上调 `writeUserCreatedAudit`（签名改 `db`＝pool 或 client、去 `.catch` 不再吞错）后再 `COMMIT`，审计失败即 `ROLLBACK`。**改**（**本轮落地**）：`updateUser` 自开 client，`BEGIN` → `SELECT … FOR UPDATE`（行锁，并发 PATCH 串行、`from` 不再过期）→ UPDATE → `writeAuditOrThrow`（严格写、不吞错）→ `COMMIT`，任一步失败 `ROLLBACK` 并抛；`admin.user_last_admin_confirmed` 同事务同严格。 |
+| **类 2′ 删用户（业务与审计同事务，A4 四轮评审已收档）** | `deleteUser`（`DELETE /api/admin/users/:id`） | 业务写与审计**同在**一个 client 事务：`BEGIN` → `SELECT … FOR UPDATE`（行锁）+ 末位 admin 的 `pg_advisory_xact_lock` → `enqueueOffboarding(client)`（`fde_offboarding` 行随本次 `COMMIT` 提交）→ 禁用/撤会话/撤 token/撤 grant → **在各自分支内用 `writeAuditOrThrow` 写审计（offboarding 分支只写 `admin.user_offboarding_started`、非 offboarding 分支只写 `admin.user_disabled`）→ `COMMIT`**。任一步（含审计 INSERT）失败即 `ROLLBACK` 并抛 ⇒ 用户仍是 active，不再「已禁用而账缺」（旧写法是 `COMMIT` 后 `recordAdminAudit` 吞错，**本轮已改**）。真库实证见 `audit-user-writes-real-db.test.js`：`ALTER TABLE audit_log ADD CONSTRAINT … CHECK (action <> 'admin.user_disabled')` 让审计必失败 ⇒ `deleteUser` 抛错且 `status` 仍是 `active`。 |
 | **类 3 远端网关（无法同事务）** | llm providers / models / block-unblock / budget | 远端已成 → 本地审计一条。**失败 retry 1 次，仍失败记 `log.error('audit_write_failed', {action, target})` 并继续返回成功**（远端已生效，回滚不了）。这是**唯一**允许「已生效而账可能缺」的类别，且必须留 error 级日志，不再 `.catch(() => {})` 静默 |
 
 **为什么类 3 不 fail-closed**：网关侧改动已经生效，回 500 会让管理员以为没改成、反复重试（provider 名唯一约束会撞）。
 把「账可能缺」变成**可观测**（error 日志 + §6 的覆盖闸 + 现网零行的定期对账）比假装原子更诚实。
 
-**为什么类 2 必须同事务**：`admin.user_created` 现在在 COMMIT 之后写（`admin.js:484`），`writeUserCreatedAudit`
-自己还 `.catch(() => {})`（`admin.js:266`）——**建号成功而账缺**，正是 #698 在 settings 上已经修掉的那个病，用户类还没修。
+**为什么类 2 必须同事务（#986 片 A3 已修）**：旧实现里 `admin.user_created` 在 COMMIT **之后**才写，`writeUserCreatedAudit`
+自己还 `.catch(() => {})`——**建号成功而账缺**，正是 #698 在 settings 上已经修掉、用户类当时漏的那个病。
+现：审计移进 `COMMIT` 前、去吞错 ⇒ 审计 INSERT 失败连带用户 INSERT 一起 `ROLLBACK`，用户不存在。
+真库实证见 `portal/test/audit-user-writes-real-db.test.js`（用 `ALTER TABLE audit_log ADD CONSTRAINT … CHECK` 让审计必失败）。
+
+**为什么改用户也必须同事务（本轮修）**：旧 `updateUser` **根本不在事务里**——SELECT、UPDATE、审计全是各自独立的 `pool.query`，
+中间无 `BEGIN`/`COMMIT`，审计又走 `recordAdminAudit` 的 `.catch(() => {})` ⇒ **改成功而账缺**；且并发 PATCH 下 SELECT 与 UPDATE
+之间被人改过会使 `changes` 的 `from` 过期（甚至 `from === to` 把真实变化滤成不记）。本文档与 `http.js` 的 marker 曾声称「用户建
+改删现也同事务」——对**改**而言当时是假的。现：`updateUser` 自开 `client`，`BEGIN` → `SELECT … FOR UPDATE`（行锁串行）→ UPDATE
+→ `writeAuditOrThrow`（严格写、不吞错）→ `COMMIT`，失败 `ROLLBACK` 并抛。真库实证：`audit-user-writes-real-db.test.js` 里让
+`admin.user_updated` 的审计 INSERT 必失败 ⇒ `updateUser` 抛错且 `mail_otp_enabled` 仍是旧值（真库上「改」确实随 `ROLLBACK` 回滚）。
+
+**末位 active admin 不变量与 advisory lock 的覆盖范围（A4 四轮评审现状声明，非本单修）**：`updateUser`（降级/停用）与
+`deleteUser`（停用）共用同一把全局事务级 `pg_advisory_xact_lock`（`admin.js` 的 `LAST_ADMIN_LOCK_KEY=74452313`），串行「会让
+ active admin 集合变小」的写，配合锁内 count 的 `last_admin` 护栏，保证「至少留一名 active admin」不被这两条管理台路径
+并发清零。**但这把锁目前只覆盖这两条路径**：`provisioner.js`（自动开通/对齐写 `users.status`/`role`）、`git-credential.js`
+（重置凭据可能停用/降级目标）、`offboarding.js`（下线流水将用户置非 active）这三条自动路径同样能把用户移出 active admin
+集合，却**尚未取这把锁**——跨路径仍可并发把集合清零。本单只记录该缺口、不接这三条入锁；**接入由 issue #1001 承接**（谁还没
+接入：provisioner / git-credential / offboarding）。在此之前，「全平台都守住了末位 admin」这句话并不成立。
 
 ---
 
@@ -200,6 +221,12 @@
 现网 `admin GET` 的一致性问题（§1.3 末三行）由 registry 的 `readAudit: 'required'` 字段 + 同一脚本第三项检查：
 `/api/admin` 下的 GET 分支若被 registry 标为 required 却没写审计 ⇒ 失败；标 `not_required` 必须在 registry 里
 写明理由（字段 `why: string`）。
+
+**闸边界（第五轮评审建议，已落地）**：一个块标了 `read-only`（或 `not_required`）但块内 span 含**写方法名信号**（如
+`recordFailure(` 这类以写动词命中的函数调用）**却没有真正的持久写信号**（`INSERT`/`UPDATE`/`DELETE`/`audit(` 等）时，
+闸**不报失败，而是 `⚠` warn 提示人工核对后放行**（退出码仍 0）。原因：管理台有几个 GET 分支会调内存态的
+`recordFailure(`（限流计数）等写形状的方法，它们并不落库⇒ 不是审计洞；硬报错会误伤，静默又会漏真洞，故折中为
+warn：既不阻断绿，又把可疑块顶到人眼前。
 
 ---
 
@@ -233,8 +260,9 @@
 |---|---|---|
 | **A（先做）** | `portal/shared/audit-actions.js` + 6 类漏掉的写侧补洞（§1.3 加粗行）+ `changes` 新旧值口径 + 类 2 改同事务 + 类 3 的 error 日志 | ① `node --test portal/test/audit-coverage-writes.test.js` 绿：每类一个用例，断言「调用 → `audit_log` 多恰好一行、action/target/details 键形状对」；② 防漂用例绿（§3）；③ 建用户失败注入：审计 INSERT 失败 ⇒ 用户不存在（同事务） |
 | **A2** | §1.3 剩余两类：llm providers / models / `block|unblock` / `fdes/:n/llm/budget`（**类 3**：远端已生效 ⇒ best-effort + retry 1 + `log.error`，不静默）；`admin.user_updated` 的 `changes{from,to}`（口令/密钥类只记 `{changed:true}`）+ 建用户审计移进 `COMMIT` 前 | ① `portal/test/audit-llm-writes.test.js` 绿（9 个动作 + 凭据明文不入账 + 「审计失败不抛且重试一次」）；② `admin.user_updated` 的 `details.changes` 能读出「开关从 false 变 true」；③ 建用户时让审计 INSERT 失败 ⇒ 用户不存在 |
-| **B** | 读面 §4（`target` 筛、`actions` 端点、CSV 导出、前端改服务端筛 + label + fields） | ① `node --test portal/test/audit-view-964.test.js` 扩格（新增 T1..Tn 覆盖 target/export/actions）；② `npm run check:frontend` 绿；③ 真机：管理台改一次 runtime setting → 审计页按 `target` 与 `action` 各筛出这一条 |
-| **C** | §6 覆盖闸 + §7 迁移与索引 | ① `node scripts/check-audit-coverage.mjs` 在当前树 exit 0；② 故意删掉一处 `audit(` ⇒ 它 exit≠0 并点名块行号（变异验证由主 agent 做）；③ `psql -f` 迁移在空库可执行 |
+| **A3（已落地）** | 从 A2 拆出的用户类两块：`admin.user_updated` 的 `details` 从 `{fields}` 改 `{changes:{from,to}}`（无凭据列⇒`sensitive` 空但保留参数位；`audit-actions.js` 的 `fields` 同步 `['fields']`→`['changes']`）+ 建用户审计移进 `COMMIT` 前且 `writeUserCreatedAudit` 去吞错（签名 `pool`→`db`） | ① `admin.test.js`：`updateUser` 断言 `changes.mail_otp_enabled={from:false,to:true}`、未改字段不出现、`details` 无 `fields` 键；② 建用户审计 INSERT 失败 ⇒ 用户未落库（假池事务桩验 `ROLLBACK`）；③ 真库腿 `audit-user-writes-real-db.test.js`：`updateUser` 改 `mail_otp_enabled` ⇒ 真库 `changes` 是 `{from:false,to:true}`；建用户时 `ALTER TABLE audit_log ADD CONSTRAINT` 让审计必失败 ⇒ 用户行不存在（无 `TEST_DATABASE_URL` 整文件 skip） |
+| **B（已落地）** | 读面 §4（`target` 筛、`actions` 端点、CSV 导出、前端改服务端筛 + label + fields） | ① `node --test portal/test/audit-view-964.test.js` 扩格（新增 T1..Tn 覆盖 target/export/actions）；② `npm run check:frontend` 绿；③ 真机：管理台改一次 runtime setting → 审计页按 `target` 与 `action` 各筛出这一条 |
+| **C（已落地：覆盖闸 + 迁移 `0052-audit-indexes.sql` 的 `audit_log_target_ts_idx`）** | §6 覆盖闸 + §7 迁移与索引 | ① `node scripts/check-audit-coverage.mjs` 在当前树 exit 0；② 故意删掉一处 `audit(` ⇒ 它 exit≠0 并点名块行号（变异验证由主 agent 做）；③ `psql -f` 迁移在空库可执行 |
 | **D（已落地，PR #992）** | §2 第四类缺口：登录失败审计。**实际收敲成 4 类 + 1 变体**：`invalid_credentials`（口令错 / 用户不存在 / 账号停用，**三者同形、审计里不许区分**——区分就是向未认证者泄漏「这个账号存在」）/ `totp_invalid` / `totp_replay` / `email_code_invalid` / `rate_limited`。**`pending_expired` 不记**：用户离开页面 >2 分钟的常态，不是凭据失败，记了只会淹掉真信号。防刷：同一 `login+IP` 10 分钟窗口内只记第 1 次、自上次入账再满 10 次、以及距上次 ≥ 60s；被合并的条数累计进 `suppressed_count`；表有界 5000。`details = {reason, suppressed_count}`（原草图的 `method?` 作废：失败侧无会话、无 method）。写账 best-effort，**审计写失败不许把 401 变 500** | `portal/test/login-audit.test.js`：四个 reason 各一条 / 连打 20 次 ⇒ **恰好 2 条**（第 1 次 + 第 11 次，第二条 `suppressed_count=9`）/ 成功清零 / 不同 IP 不互相去重 / 红线（details 不含口令码）/ 有界 / HTTP 级口令错 ⇒ 401 且多一行 |
 
 **顺序理由**：A 让「谁打开了开关」有账；B 让账能查；C 防止下次又漏；D 补登录失败（用户 2026-12-01 点名）。

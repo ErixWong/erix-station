@@ -170,8 +170,9 @@ export const AUDIT_ACTIONS = Object.freeze([
   Object.freeze({
     action: 'admin.user_updated', namespace: 'admin', severity: 'normal',
     readAudit: 'not_required', why: '改用户属性是写操作，非读他人私域；写侧记审计。', labelKey: 'audit.action.admin.user_updated',
-    // `fields` = 本次改动涉及的**字段名数组**（排除 login）；只记改了哪些键，不记值。
-    fields: Object.freeze(['fields']),
+    // `changes` = 本次**真正改动**的字段 → `{from,to}`（凭据类字段只记 `{changed:true}`）；
+    // 没改的键不进账。它的键集合就是「改了哪些字段」，不再另存 `fields`（一份事实一个源）。
+    fields: Object.freeze(['changes']),
   }),
   Object.freeze({
     action: 'admin.user_last_admin_confirmed', namespace: 'admin', severity: 'normal',

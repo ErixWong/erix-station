@@ -472,6 +472,24 @@ class AdminActivityPool {
 
   find(id) { return this.users.find((u) => u.id === id); }
 
+  /**
+   * #986 片 A3：`updateUser` 现在自开事务（`pool.connect()` → `BEGIN` → 行锁 SELECT → UPDATE
+   * → 严格审计 → `COMMIT`）⇒ 本假池必须能 `connect()`。事务本身不模拟回滚（本文件的用例
+   * 走的是提交路径，审计 INSERT 不爆）：`BEGIN`/`COMMIT`/`ROLLBACK` 一律回空，其余语句
+   * 委托 `this.query`（BEGIN 不在 `this.query` 的处理面里，不先拦会直接抵「未预期的 SQL」）。
+   */
+  connect() {
+    const pool = this;
+    return {
+      async query(sql, params = []) {
+        const head = String(sql).trim().split(/\s+/)[0].toUpperCase();
+        if (head === 'BEGIN' || head === 'COMMIT' || head === 'ROLLBACK') return { rows: [] };
+        return pool.query(sql, params);
+      },
+      release() {},
+    };
+  }
+
   #returning(sql, user) {
     const segment = /RETURNING([\s\S]*?)(?:\n\s*\)|$)/.exec(sql)?.[1] ?? '';
     const row = {
@@ -567,9 +585,12 @@ class AdminActivityPool {
     if (/SELECT 1 FROM users WHERE (login|email|fde_name)/.test(sql)) return { rows: [] };
     if (sql.includes('lower(email) = lower($1)')) return { rows: [] };
     if (sql.includes('SELECT state FROM fde_offboarding')) return { rows: [] };
-    if (sql.includes('SELECT id, login, fde_name FROM users WHERE id')) {
+    if (sql.includes('SELECT id, login, display_name, email, mail_otp_enabled')) {
       const u = this.find(params[0]);
-      return { rows: u ? [{ id: u.id, login: u.login, fde_name: u.fde_name ?? null }] : [] };
+      return { rows: u ? [{ id: u.id, login: u.login, display_name: u.display_name ?? null, email: u.email ?? null,
+        mail_otp_enabled: u.mail_otp_enabled ?? false, file_upload_enabled: u.file_upload_enabled ?? false,
+        totp_login_enabled: u.totp_login_enabled ?? false, role: u.role ?? null, fde_name: u.fde_name ?? null,
+        status: u.status ?? 'active', locale: u.locale ?? null }] : [] };
     }
     if (sql.includes('DELETE FROM login_sessions') || sql.includes('DELETE FROM login_pending')
       || sql.includes('DELETE FROM api_tokens') || sql.includes('UPDATE fde_git_accounts')) {

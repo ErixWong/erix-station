@@ -49,9 +49,12 @@ class SeatPool extends FakePool {
     this.statements.push({ sql: text, params });
 
     // updateUser 的前置读（既有产品 SQL）。
-    if (/SELECT id, login, fde_name FROM users WHERE id/.test(text)) {
+    if (/SELECT id, login, display_name, email, mail_otp_enabled/.test(text)) {
       const u = this.users.find((x) => x.id === params[0]);
-      return { rows: u ? [{ id: u.id, login: u.login, fde_name: u.fde_name ?? null }] : [] };
+      return { rows: u ? [{ id: u.id, login: u.login, display_name: u.display_name ?? null, email: u.email ?? null,
+        mail_otp_enabled: u.mail_otp_enabled ?? false, file_upload_enabled: u.file_upload_enabled ?? false,
+        totp_login_enabled: u.totp_login_enabled ?? false, role: u.role ?? null, fde_name: u.fde_name ?? null,
+        status: u.status ?? 'active', locale: u.locale ?? null }] : [] };
     }
 
     // 改名的查重（既有产品 SQL，先于 UPDATE）。

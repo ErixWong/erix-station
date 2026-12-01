@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { deleteUser } from '../src/admin.js';
+import { deleteUser, updateUser } from '../src/admin.js';
 import { createServer } from '../src/http.js';
 import { cookieSettings } from '../src/config.js';
 import * as auth from '../src/auth.js';
@@ -140,9 +140,30 @@ class AdminPool extends FakePool {
       const user = this.users.find((u) => u.id === params[0]);
       return { rows: user ? [{ id: user.id, login: user.login }] : [] };
     }
-    if (sql.includes('SELECT id, login, fde_name FROM users WHERE id')) {
+    // #986 片 A3：updateUser 的「更新前当前行」（审计 before 唯一源）现在一次读齐可审计列。
+    // fake 按真库 DEFAULT 诚实兜底：布尔列缺省 false、可空文本列缺省 null（否则 before 会是
+    // undefined ⇒ JSON.stringify 把 `from: undefined` 丢掉，审计口径在单测里就失真了）。
+    if (sql.includes('SELECT id, login, display_name, email, mail_otp_enabled, file_upload_enabled, totp_login_enabled')) {
       const user = this.users.find((u) => u.id === params[0]);
-      return { rows: user ? [{ id: user.id, login: user.login, fde_name: user.fde_name ?? null }] : [] };
+      return {
+        rows: user ? [{
+          id: user.id, login: user.login, display_name: user.display_name ?? null,
+          email: user.email ?? null, mail_otp_enabled: user.mail_otp_enabled ?? false,
+          file_upload_enabled: user.file_upload_enabled ?? false, totp_login_enabled: user.totp_login_enabled ?? false,
+          role: user.role ?? null, fde_name: user.fde_name ?? null, status: user.status ?? 'active', locale: user.locale ?? null,
+        }] : [],
+      };
+    }
+    // deleteUser 的目标行（#986 A4：现在多读 `role, status` 供末位 admin 护栏判定）。
+    if (sql.includes('SELECT id, login, fde_name, role, status FROM users WHERE id')) {
+      const user = this.users.find((u) => u.id === params[0]);
+      return { rows: user ? [{ id: user.id, login: user.login, fde_name: user.fde_name ?? null,
+        role: user.role ?? null, status: user.status ?? 'active' }] : [] };
+    }
+    // deleteUser 的末位 admin 护栏（#986 A4）：锁内数「除目标外还有几名 active admin」。
+    if (sql.includes('remaining_active_admins')) {
+      const n = this.users.filter((u) => u.role === 'admin' && u.status === 'active' && u.id !== params[0]).length;
+      return { rows: [{ remaining_active_admins: n }] };
     }
     if (sql.includes('SELECT id, provider, enabled FROM git_hosts WHERE id')) {
       return { rows: this.gitHosts.filter((host) => host.id === params[0]) };
@@ -228,7 +249,7 @@ class AdminPool extends FakePool {
         return match ? params[Number(match[1]) - 1] : undefined;
       };
       // 2026-11-06：email 也在这条 SET 里（可改可清）；fake 按 SQL 的列清单走，不自己另写一套。
-      for (const name of ['display_name', 'email', 'role', 'fde_name', 'file_upload_enabled']) {
+      for (const name of ['display_name', 'email', 'role', 'fde_name', 'file_upload_enabled', 'mail_otp_enabled', 'totp_login_enabled', 'locale']) {
         const value = field(name);
         if (value !== undefined) user[name] = value;
       }
@@ -314,9 +335,9 @@ class AdminPool extends FakePool {
         || this.offboardings.some((row) => row.fde_id === userId);
       return { rows: [{ has_resources: hasResources }] };
     }
-    if (sql.includes('SELECT id, login, fde_name FROM users WHERE id = $1 FOR UPDATE')) {
+    if (sql.includes('SELECT id, login, fde_name, role, status FROM users WHERE id = $1 FOR UPDATE')) {
       const user = this.users.find((u) => u.id === params[0]);
-      return { rows: user ? [{ id: user.id, login: user.login, fde_name: user.fde_name }] : [] };
+      return { rows: user ? [{ id: user.id, login: user.login, fde_name: user.fde_name, role: user.role ?? null, status: user.status ?? 'active' }] : [] };
     }
     if (sql.includes('SELECT state FROM fde_onboarding WHERE fde_id = $1 FOR UPDATE')) {
       const row = this.onboardings.find((item) => item.fde_id === params[0]);
@@ -396,6 +417,14 @@ class AdminPool extends FakePool {
         must_change_password: insertSetsMustChange(sql),
       };
       this.users.push(row);
+      // #986 片 A3：事务里的用户 INSERT 记一条撤销 ⇒ ROLLBACK 真把用户撤掉，使「审计 INSERT 失败
+      // ⇒ 用户未落库」这个判据在假池里可表示（与 fake-pool 的 audit 撤销、#698b 的上传设置撤销同族）。
+      if (this._txUndo) {
+        this._txUndo.push(() => {
+          const i = this.users.indexOf(row);
+          if (i >= 0) this.users.splice(i, 1);
+        });
+      }
       // 2026-11-06：RETURNING 里有 email 就回 email（fake 按 SQL 说的做，不自己另写一套形状）。
       const returningHasEmail = /RETURNING[^`]*\bemail\b/.test(sql);
       return {
@@ -468,11 +497,10 @@ class AdminPool extends FakePool {
   }
 
   async connect() {
-    const pool = this;
-    return {
-      query: (sql, params) => pool.query(sql, params),
-      release() {},
-    };
+    // #986 片 A3：委托基类 FakePool.connect()——它才带事务撤销账（BEGIN 开账 / COMMIT 丢账 /
+    // ROLLBACK 逐条撤销）与 `_txUndo` 窗口。旧的裸 client 把事务当普通透传 ⇒「审计失败 ⇒ 用户
+    // ROLLBACK」在假池里不可表示。基类 wrapper 内部调 `this.query`（= AdminPool.query），列覆盖全保留。
+    return super.connect();
   }
 }
 
@@ -1191,12 +1219,12 @@ test('admin 用户管理：offboarding 失败任务可重试且不可重新启�
 
 function makeDeleteUserPool(fdeName) {
   const calls = [];
-  const user = { id: FDE_USER.id, login: FDE_USER.login, fde_name: fdeName, status: 'active' };
+  const user = { id: FDE_USER.id, login: FDE_USER.login, fde_name: fdeName, role: 'fde', status: 'active' };
   const client = {
     async query(sql, params = []) {
       calls.push(sql);
       if (sql === 'BEGIN' || sql === 'COMMIT' || sql === 'ROLLBACK') return { rows: [] };
-      if (sql.includes('SELECT id, login, fde_name FROM users WHERE id = $1 FOR UPDATE')) {
+      if (sql.includes('SELECT id, login, fde_name, role, status FROM users WHERE id = $1 FOR UPDATE')) {
         return { rows: [user] };
       }
       if (sql.includes('AS has_resources')) return { rows: [{ has_resources: false }] };
@@ -1207,6 +1235,8 @@ function makeDeleteUserPool(fdeName) {
         user.status = 'disabled';
         return { rows: [] };
       }
+      // #986 片 A4 四轮评审必修3：审计已挪进事务内（COMMIT 前）走 client，不再是 COMMIT 后的 pool 吞错写。
+      if (sql.includes('INSERT INTO audit_log')) return { rows: [] };
       throw new Error(`Unexpected transaction query: ${sql}`);
     },
     release() {},
@@ -1259,39 +1289,26 @@ test('deleteUser：用户空间已不存在时凭据清理按幂等成功处理'
   assert.equal(warnings.length, 0, 'workspace 根目录或凭据已不存在时按幂等清理成功处理');
 });
 
-test('deleteUser：审计写入失败不回滚已提交的停用，用户行永久保留', async () => {
+test('deleteUser（#986 片 A4 四轮评审必修3）：审计 INSERT 抛 ⇒ deleteUser 抛错、用户 status 仍是 active（审计已挪进事务内、COMMIT 前，失败即整笔回滚）', async () => {
   const calls = [];
-  const auditError = Object.assign(new Error('audit foreign key violation'), { code: '23503' });
-  let transactionAborted = false;
-  let deletedInTransaction = false;
-  let userStillExists = true;
+  const auditError = Object.assign(new Error('audit insert failed'), { code: '25P02' });
+  // 事务语义模拟：pending 写只在 COMMIT 时落地、ROLLBACK 丢弃 ⇒ 忠实复现「审计失败 ⇒ 停用一并撤销」。
+  let pendingStatus = 'active';
   let userStatus = 'active';
   const client = {
     async query(sql) {
       calls.push({ executor: 'client', sql });
       if (sql === 'BEGIN') return { rows: [] };
-      if (sql.includes('SELECT id, login, fde_name FROM users WHERE id = $1 FOR UPDATE')) {
-        return { rows: [{ id: 'deleted-user', login: 'alice', fde_name: null }] };
+      if (sql.includes('SELECT id, login, fde_name, role, status FROM users WHERE id = $1 FOR UPDATE')) {
+        return { rows: [{ id: 'deleted-user', login: 'alice', fde_name: null, role: 'fde', status: 'active' }] };
       }
       if (sql.includes('AS has_resources')) return { rows: [{ has_resources: false }] };
-      if (sql.includes("UPDATE users SET status = 'disabled'")) {
-        userStatus = 'disabled';
-        return { rows: [] };
-      }
-      if (sql.includes('DELETE FROM users WHERE id')) {
-        deletedInTransaction = true;
-        return { rows: [{ id: 'deleted-user' }] };
-      }
-      if (sql.includes('INSERT INTO audit_log')) {
-        transactionAborted = true;
-        throw auditError;
-      }
-      if (sql === 'COMMIT') {
-        // PostgreSQL treats COMMIT in an aborted transaction as ROLLBACK without throwing.
-        if (!transactionAborted) userStillExists = !deletedInTransaction;
-        return { rows: [] };
-      }
-      if (sql === 'ROLLBACK' || sql.includes('DELETE FROM login_sessions') || sql.includes('DELETE FROM login_pending')
+      if (sql.includes("UPDATE users SET status = 'disabled'")) { pendingStatus = 'disabled'; return { rows: [] }; }
+      // 审计已在事务内（writeAuditOrThrow），直接抛 ⇒ 事务进 aborted 态。
+      if (sql.includes('INSERT INTO audit_log')) throw auditError;
+      if (sql === 'COMMIT') { userStatus = pendingStatus; return { rows: [] }; }
+      if (sql === 'ROLLBACK') { pendingStatus = userStatus; return { rows: [] }; }
+      if (sql.includes('DELETE FROM login_sessions') || sql.includes('DELETE FROM login_pending')
         || sql.includes('DELETE FROM api_tokens') || sql.includes('UPDATE preview_grants')) {
         return { rows: [] };
       }
@@ -1307,24 +1324,27 @@ test('deleteUser：审计写入失败不回滚已提交的停用，用户行永�
     },
     async query(sql, params) {
       calls.push({ executor: 'pool', sql, params });
-      if (sql.includes('INSERT INTO audit_log')) {
-        throw auditError;
-      }
       throw new Error(`Unexpected pool query: ${sql}`);
     },
   };
 
-  assert.deepEqual(await deleteUser(pool, { actorId: 'missing-admin', userId: 'deleted-user' }), { ok: true });
-  assert.equal(userStillExists, true);
-  assert.equal(userStatus, 'disabled');
-  const commitIndex = calls.findIndex((call) => call.executor === 'client' && call.sql === 'COMMIT');
-  const releaseIndex = calls.findIndex((call) => call.executor === 'client' && call.sql === 'RELEASE');
-  const auditIndex = calls.findIndex((call) => call.executor === 'pool' && call.sql.includes('INSERT INTO audit_log'));
-  assert.ok(commitIndex >= 0 && commitIndex < releaseIndex && releaseIndex < auditIndex);
-  assert.equal(calls.some((call) => call.executor === 'client' && call.sql.includes('INSERT INTO audit_log')), false);
-  assert.deepEqual(calls[auditIndex].params, [
-    'missing-admin', 'admin.user_disabled', 'alice', JSON.stringify({ user_id: 'deleted-user' }),
-  ]);
+  await assert.rejects(
+    () => deleteUser(pool, { actorId: 'missing-admin', userId: 'deleted-user' }),
+    (err) => err === auditError || err?.code === '25P02',
+    '审计 INSERT 抛 ⇒ deleteUser 必须把错向上抛（不再吞错）',
+  );
+  assert.equal(userStatus, 'active', '审计失败 ⇒ 整笔回滚 ⇒ 用户仍是 active，不留「已停用而账没记」');
+  // 顺序断言：审计 INSERT 走事务内 client，且在 ROLLBACK、RELEASE 之前，COMMIT 根本不出现。
+  const auditIndex = calls.findIndex((c) => c.executor === 'client' && c.sql.includes('INSERT INTO audit_log'));
+  const commitIndex = calls.findIndex((c) => c.executor === 'client' && c.sql === 'COMMIT');
+  const rollbackIndex = calls.findIndex((c) => c.executor === 'client' && c.sql === 'ROLLBACK');
+  const releaseIndex = calls.findIndex((c) => c.executor === 'client' && c.sql === 'RELEASE');
+  assert.ok(auditIndex >= 0, '审计必须走事务内 client（writeAuditOrThrow），不是 COMMIT 后的 pool');
+  assert.ok(commitIndex === -1, '审计抛后不得 COMMIT');
+  assert.ok(rollbackIndex >= 0 && auditIndex < rollbackIndex, '审计抛 ⇒ 必须 ROLLBACK（整笔回滚）');
+  assert.ok(releaseIndex >= 0 && rollbackIndex < releaseIndex, 'finally 必须 release');
+  assert.equal(calls.some((c) => c.executor === 'pool' && c.sql.includes('INSERT INTO audit_log')), false,
+    '不得再出现 COMMIT 后用 pool 吞错写的审计（变异①回退成 recordAdminAudit 则此处变红）');
 });
 
 test('admin 用户管理：重置口令校验长度、更新 scrypt hash 并吊销会话', async () => {
@@ -1771,4 +1791,313 @@ test('admin 面错误文案双语：英文态出英文、缺省出中文原文�
   } finally {
     await close();
   }
+});
+
+// ---- #986 片 A3：admin.user_updated 记 changes{from,to} + 建用户审计同事务 ----
+
+test('#986 A3 updateUser 审计记 changes{from,to}：mail_otp_enabled false→true、未改字段不出现、无 fields 键', async () => {
+  // #986 片 A4：开 mail_otp_enabled 的交叉校验现在读锁内行——目标必须真有邮箱才会成功
+  // （与真库 A3 用例同口径，那条真库用例本就给 target 配了 email）。这里给目标补邮箱、保留 FDE_USER.id。
+  const pool = new AdminPool({ users: [ADMIN, { ...FDE_USER, email: 'a4audit@erix.test' }] });
+  // alice（FDE_USER）默认 mail_otp_enabled=false（假池按真库 DEFAULT 兜底）。
+  await updateUser(pool, FDE_USER.id, { mail_otp_enabled: true }, { actorId: ADMIN.id });
+  const row = pool.audit.find((entry) => entry.action === 'admin.user_updated');
+  assert.ok(row, '必须写恰好一条 admin.user_updated');
+  const details = JSON.parse(row.details);
+  assert.ok(!('fields' in details), 'details 不再含 fields 键（一份事实一个源）');
+  assert.deepEqual(
+    Object.keys(details.changes), ['mail_otp_enabled'],
+    'changes 只收录真正改动的字段，没改的一律不出现',
+  );
+  assert.deepEqual(
+    details.changes.mail_otp_enabled, { from: false, to: true },
+    '必须读得出「开关从 false 变成 true」',
+  );
+});
+
+test('#986 A3 updateUser 审计：改了 role 时 changes 只含 role（from→to 真值），且不影响 mail_otp_enabled', async () => {
+  const pool = new AdminPool();
+  await updateUser(pool, FDE_USER.id, { role: 'admin' }, { actorId: ADMIN.id });
+  const details = JSON.parse(pool.audit.find((entry) => entry.action === 'admin.user_updated').details);
+  assert.deepEqual(details.changes, { role: { from: 'fde', to: 'admin' } });
+});
+
+test('#986 A3 建用户审计与用户 INSERT 同事务：审计 INSERT 失败 ⇒ 用户未落库（ROLLBACK）', async () => {
+  const { base, cookie, pool, close } = await startAdminServer();
+  try {
+    pool.failAudit = true;
+    const res = await fetch(`${base}/api/admin/users`, {
+      method: 'POST', headers: { cookie, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        login: 'zoe', display_name: 'Zoe', password: 'secret-pass-9',
+        email: 'zoe@example.test', fde_name: 'zoe', git_host_id: TEST_GIT_HOST_ID, llm: TEST_LLM,
+      }),
+    });
+    assert.ok(res.status >= 400, `审计写失败应报错，实际 ${res.status}`);
+    assert.ok(!pool.users.some((u) => u.login === 'zoe'), '审计 INSERT 失败 ⇒ 用户不得落库（同事务 ROLLBACK）');
+    assert.ok(!pool.audit.some((e) => e.action === 'admin.user_created'), '审计写失败 ⇒ 不得有 admin.user_created 行');
+  } finally {
+    pool.failAudit = false;
+    await close();
+  }
+});
+
+// ---- #986 A3（评审 MERGE_NO 必修）：updateUser 必须在事务里（行锁 + 严格审计同事务）----
+
+// 从完整语句流水里按谓词取首次出现的下标（没有 ⇒ -1）。
+// AdminPool.query 在顶部无条件把每一条进来的语句（含 BEGIN/COMMIT/ROLLBACK）推进 sqlLog，
+// 而 updateUser 现在走 client（base connect 内部调 this.query）⇒ 事务语句也在这一条流水里。
+const firstIdx = (sqlLog, pred) => sqlLog.findIndex(({ sql }) => pred(sql));
+
+test('#986 A3 updateUser SQL 顺序：BEGIN → SELECT … FOR UPDATE → UPDATE → INSERT INTO audit_log → COMMIT', async () => {
+  // #986 片 A4：开开关的交叉校验读锁内行 ⇒ 目标需带邮箱才能走到 UPDATE（同真库 A3 用例）。
+  const pool = new AdminPool({ users: [ADMIN, { ...FDE_USER, email: 'a4order@erix.test' }] });
+  await updateUser(pool, FDE_USER.id, { mail_otp_enabled: true }, { actorId: ADMIN.id });
+  const log = pool.sqlLog;
+  const begin = firstIdx(log, (s) => s.trim() === 'BEGIN');
+  const lock = firstIdx(log, (s) => /FROM users WHERE id = \$1\s+FOR UPDATE\b/.test(s));
+  const upd = firstIdx(log, (s) => s.includes('WITH updated AS') && s.includes('UPDATE users SET'));
+  const audit = firstIdx(log, (s) => s.includes('INSERT INTO audit_log'));
+  const commit = firstIdx(log, (s) => s.trim() === 'COMMIT');
+  assert.ok(begin >= 0, '必须发 BEGIN');
+  assert.ok(lock >= 0, '审计 before 的那条 SELECT 必须带 FOR UPDATE（行锁）');
+  assert.ok(upd >= 0, '必须发 UPDATE');
+  assert.ok(audit >= 0, '必须发 INSERT INTO audit_log');
+  assert.ok(commit >= 0, '必须发 COMMIT');
+  assert.ok(begin < lock && lock < upd && upd < audit && audit < commit,
+    `事务顺序必须 BEGIN→锁→写→审计→COMMIT，实际下标 begin=${begin} lock=${lock} update=${upd} audit=${audit} commit=${commit}`);
+});
+
+test('#986 A3 updateUser 失败注入：审计 INSERT 抛 ⇒ updateUser 抛错且 ROLLBACK 被调用（无 COMMIT）', async () => {
+  // #986 片 A4：开开关的交叉校验读锁内行 ⇒ 目标需带邮箱才能走到 UPDATE/审计（同真库 A3 用例）。
+  const pool = new AdminPool({ users: [ADMIN, { ...FDE_USER, email: 'a4fail@erix.test' }] });
+  pool.failAudit = true; // base fake：INSERT INTO audit_log 在事务里注入失败
+  try {
+    await assert.rejects(
+      () => updateUser(pool, FDE_USER.id, { mail_otp_enabled: true }, { actorId: ADMIN.id }),
+      /audit_log 写入失败/,
+      '审计写失败必须向上抛（不再吞错）',
+    );
+  } finally {
+    pool.failAudit = false;
+  }
+  const log = pool.sqlLog;
+  assert.ok(firstIdx(log, (s) => s.trim() === 'BEGIN') >= 0, '事务已 BEGIN');
+  assert.ok(firstIdx(log, (s) => /FROM users WHERE id = \$1\s+FOR UPDATE\b/.test(s)) >= 0, '已拿到行锁');
+  assert.ok(firstIdx(log, (s) => s.includes('WITH updated AS') && s.includes('UPDATE users SET')) >= 0, '已发 UPDATE');
+  assert.ok(firstIdx(log, (s) => s.includes('INSERT INTO audit_log')) >= 0, '已尝试写审计');
+  assert.ok(firstIdx(log, (s) => s.trim() === 'ROLLBACK') >= 0, '审计失败必须 ROLLBACK');
+  assert.equal(firstIdx(log, (s) => s.trim() === 'COMMIT'), -1, '审计失败 ⇒ 绝不能有 COMMIT');
+});
+
+
+// ============================================================================
+// #986 片 A4（二轮评审 MERGE_NO）：邮箱/邮件验证码交叉校验必须读**锁内**行；
+// 「会让 active admin 集合变小」的更新必须先拿 advisory lock 再写。
+// ============================================================================
+
+// 两条 seed 行：一条库里没邮箱，一条有邮箱（其余形状同 AdminPool 约定）。
+const A4_NOEMAIL = {
+  id: 'd0000000-0000-4000-8000-000000000001', login: 'novel', display_name: 'NoEmail',
+  role: 'fde', fde_name: 'novel', auth_source: 'local', status: 'active', email: null, mail_otp_enabled: false,
+};
+const A4_WITHEMAIL = {
+  id: 'd0000000-0000-4000-8000-000000000002', login: 'withmail', display_name: 'WithMail',
+  role: 'fde', fde_name: 'withmail', auth_source: 'local', status: 'active', email: 'have@erix.test', mail_otp_enabled: false,
+};
+const A4_ADMIN1 = {
+  id: 'd0000000-0000-4000-8000-000000000003', login: 'adm1', display_name: 'Adm1',
+  role: 'admin', fde_name: null, auth_source: 'local', status: 'active', email: null, mail_otp_enabled: false,
+};
+const A4_ADMIN2 = {
+  id: 'd0000000-0000-4000-8000-000000000004', login: 'adm2', display_name: 'Adm2',
+  role: 'admin', fde_name: null, auth_source: 'local', status: 'active', email: null, mail_otp_enabled: false,
+};
+
+// 变异②判据：邮箱交叉校验被挪回「拿锁之前」时，admin.js 会重新发出那条**不带 FOR UPDATE 的
+// 两列预读**（`SELECT email, mail_otp_enabled FROM users WHERE id = $1`）——这条谓词只认那种形状，
+// 认不出 FOR UPDATE 那条（它以 `SELECT id, login,` 开头）。
+const UNLOCKED_EMAIL_PREREAD = (sql) => /^\s*SELECT\s+email,\s*mail_otp_enabled\s+FROM users\b/i.test(sql);
+
+test('#986 A4 必修1 库里 email 为空 ⇒ PATCH {mail_otp_enabled:true} 被拒 400（读锁内 current 而非事务外快照）', async () => {
+  const pool = new AdminPool({ users: [A4_NOEMAIL, ADMIN] });
+  await assert.rejects(
+    () => updateUser(pool, A4_NOEMAIL.id, { mail_otp_enabled: true }, { actorId: ADMIN.id }),
+    (err) => err.code === 'validation_failed'
+      && err.httpStatus === 400
+      && err.details && err.details.field === 'mail_otp_enabled',
+    '应 400 validation_failed + details.field=mail_otp_enabled',
+  );
+  const log = pool.sqlLog;
+  assert.ok(firstIdx(log, (s) => /FROM users WHERE id = \$1\s+FOR UPDATE\b/.test(s)) >= 0,
+    '交叉校验前必须已拿到 FOR UPDATE 行锁（读的是锁内 current）');
+  assert.ok(firstIdx(log, (s) => s.includes('WITH updated AS') && s.includes('UPDATE users SET')) === -1,
+    '校验失败必须拦在 UPDATE 之前，绝不落库');
+  assert.ok(firstIdx(log, (s) => s.trim() === 'ROLLBACK') >= 0, '校验失败 ⇒ 事务 ROLLBACK');
+});
+
+test('#986 A4 必修1 库里 email 非空、同一次 PATCH 同时清空 email ⇒ {mail_otp_enabled:true, email:null} 被拒 400', async () => {
+  const pool = new AdminPool({ users: [A4_WITHEMAIL, ADMIN] });
+  await assert.rejects(
+    () => updateUser(pool, A4_WITHEMAIL.id, { mail_otp_enabled: true, email: null }, { actorId: ADMIN.id }),
+    (err) => err.code === 'validation_failed'
+      && err.httpStatus === 400
+      && err.details && err.details.field === 'mail_otp_enabled',
+    '应 400 validation_failed + details.field=mail_otp_enabled',
+  );
+});
+
+test('#986 A4 必修1 变异②判据：开开关的交叉校验读的是 FOR UPDATE 锁内行，不再有事务外两列预读', async () => {
+  const pool = new AdminPool({ users: [A4_WITHEMAIL, ADMIN] });
+  // 库里确有邮箱 ⇒ 开开关成功。
+  await updateUser(pool, A4_WITHEMAIL.id, { mail_otp_enabled: true }, { actorId: ADMIN.id });
+  const log = pool.sqlLog;
+  assert.ok(firstIdx(log, (s) => /FROM users WHERE id = \$1\s+FOR UPDATE\b/.test(s)) >= 0,
+    '交叉校验所依据的读必须来自 FOR UPDATE 行锁');
+  assert.ok(firstIdx(log, (s) => s.includes('WITH updated AS') && s.includes('UPDATE users SET')) >= 0,
+    '有邮箱时开开关应真正落库');
+  assert.equal(firstIdx(log, UNLOCKED_EMAIL_PREREAD), -1,
+    '不得再有「拿锁之前的两列非锁预读」——校验已移到锁内；若此断言变红，说明交叉校验被挪回了 FOR UPDATE 之前');
+});
+
+test('#986 A4 必修2 advisory lock：会让 active admin 集合变小的更新 ⇒ 写之前先 SELECT pg_advisory_xact_lock', async () => {
+  const pool = new AdminPool({ users: [A4_ADMIN1, A4_ADMIN2] });
+  await updateUser(pool, A4_ADMIN1.id, { role: 'fde' }, { actorId: A4_ADMIN2.id });
+  const log = pool.sqlLog;
+  const advisory = firstIdx(log, (s) => s.includes('pg_advisory_xact_lock'));
+  const upd = firstIdx(log, (s) => s.includes('WITH updated AS') && s.includes('UPDATE users SET'));
+  assert.ok(advisory >= 0, '降级（离开 active admin 集合）必须先发 advisory lock');
+  assert.ok(upd >= 0, '必须有 UPDATE');
+  assert.ok(advisory < upd, `advisory lock 必须在 UPDATE 之前，实际 advisory=${advisory} update=${upd}`);
+  assert.strictEqual(log[advisory].params?.[0], 74452313,
+    `advisory lock 必须带固定键位 74452313（LAST_ADMIN_LOCK_KEY），实得 ${log[advisory].params?.[0]}`);
+});
+
+test('#986 A4 必修2 advisory lock：不涉及 admin 集合变化的 PATCH 不得出现 pg_advisory_xact_lock（不能把所有更新都串行化）', async () => {
+  const cases = [
+    { label: 'display_name', updates: { display_name: 'Renamed' } },
+    { label: "role:'admin'（仍是 admin，未离开集合）", updates: { role: 'admin' } },
+    { label: 'mail_otp_enabled', updates: { mail_otp_enabled: false } },
+  ];
+  for (const { label, updates } of cases) {
+    const pool = new AdminPool({ users: [A4_ADMIN1, A4_ADMIN2] });
+    await updateUser(pool, A4_ADMIN1.id, updates, { actorId: A4_ADMIN2.id });
+    assert.equal(firstIdx(pool.sqlLog, (s) => s.includes('pg_advisory_xact_lock')), -1,
+      `「${label}」不涉及 active admin 集合变小 ⇒ 不该上全局 advisory lock`);
+  }
+});
+
+// ============================================================================
+// #986 片 A4（三轮评审 MERGE_NO 必修）：`deleteUser` 与 `updateUser` 共用同一把
+// advisory lock + 同一条「末位 active admin」护栏。判据（全部走记录型假池 + 直调 deleteUser）：
+//   ① 唯一 active admin 被下线（无资源/有资源两条分支）⇒ 409 last_admin、status 仍 active、
+//      未落停用 UPDATE、未 enqueue offboarding，且**确实取过** pg_advisory_xact_lock；
+//   ② 目标是非 admin(fde) ⇒ 正常停用，SQL 里**绝不含** pg_advisory_xact_lock，也不跑末位计数；
+//   ③ 目标是 admin 但还有别的 active admin ⇒ 取同一把锁、正常放行（护栏不误伤）。
+// 真库并发（两名 admin 互删）见 `audit-user-writes-real-db.test.js`。
+// ============================================================================
+
+const DL_ROOT = () => path.join(os.tmpdir(), `dl-nosuch-${process.pid}-${Math.random().toString(36).slice(2)}`);
+const DL_LOG = { warn() {} };
+// 唯一 active admin（无 fde_name / 无资源）→ direct-disable 分支。
+const DL_SOLO_ADMIN = {
+  id: 'e0000000-0000-4000-8000-0000000000a1', login: 'dlsole', display_name: 'DlSole',
+  role: 'admin', fde_name: null, auth_source: 'local', status: 'active',
+};
+// 唯一 active admin 但带资源（containers + 合法 fde_name）→ enqueueOffboarding 分支。
+const DL_SOLO_ADMIN_RES = {
+  id: 'e0000000-0000-4000-8000-0000000000a2', login: 'dlsolres', display_name: 'DlSolRes',
+  role: 'admin', fde_name: 'dlsolres', auth_source: 'local', status: 'active',
+};
+// 非 admin 的 actor（删 admin 时用；deleteUser 不校验 actor 角色，只拦 actor===target）。
+const DL_FDE_ACTOR = {
+  id: 'e0000000-0000-4000-8000-0000000000b1', login: 'dlactor', display_name: 'DlActor',
+  role: 'fde', fde_name: 'dlactor', auth_source: 'local', status: 'active',
+};
+// 非 admin 目标（fde）：验证「非 admin 不取锁」。
+const DL_FDE_TARGET = {
+  id: 'e0000000-0000-4000-8000-0000000000b2', login: 'dltgt', display_name: 'DlTgt',
+  role: 'fde', fde_name: 'dltgt', auth_source: 'local', status: 'active',
+};
+// 两名 active admin：一名作目标、一名作 actor（互删时序的单元近似）。
+const DL_ADMIN_A = {
+  id: 'e0000000-0000-4000-8000-0000000000c1', login: 'dladma', display_name: 'DlAdmA',
+  role: 'admin', fde_name: null, auth_source: 'local', status: 'active',
+};
+const DL_ADMIN_B = {
+  id: 'e0000000-0000-4000-8000-0000000000c2', login: 'dladmb', display_name: 'DlAdmB',
+  role: 'admin', fde_name: null, auth_source: 'local', status: 'active',
+};
+// 有资源的非末位 admin：验证 enqueueOffboarding 分支正常放行。
+const DL_ADMIN_RES = {
+  id: 'e0000000-0000-4000-8000-0000000000c3', login: 'dladmres', display_name: 'DlAdmRes',
+  role: 'admin', fde_name: 'dladmres', auth_source: 'local', status: 'active',
+};
+
+test('#986 A4 deleteUser 末位 admin：唯一 active admin（无资源）⇒ 409 last_admin、status 仍 active、取了 advisory lock 却不落停用', async () => {
+  const pool = new AdminPool({ users: [DL_SOLO_ADMIN, DL_FDE_ACTOR] });
+  await assert.rejects(
+    () => deleteUser(pool, { actorId: DL_FDE_ACTOR.id, userId: DL_SOLO_ADMIN.id, config: { userSpaceRoot: DL_ROOT() }, log: DL_LOG }),
+    (err) => err.code === 'last_admin' && err.httpStatus === 409
+      && err.details && err.details.field === 'status',
+    '唯一 active admin 被下线必须 409 last_admin（details.field=status）',
+  );
+  assert.equal(pool.users.find((u) => u.id === DL_SOLO_ADMIN.id).status, 'active',
+    '被拒 ⇒ status 仍是 active（没被停用）');
+  const advisory = firstIdx(pool.sqlLog, (s) => s.includes('pg_advisory_xact_lock'));
+  assert.ok(advisory >= 0, '删 active admin 必须先取 advisory lock（与 updateUser 同一把）');
+  assert.strictEqual(pool.sqlLog[advisory].params?.[0], 74452313,
+    `advisory lock 必须带与 updateUser 同一把的固定键位 74452313，实得 ${pool.sqlLog[advisory].params?.[0]}`);
+  assert.equal(firstIdx(pool.sqlLog, (s) => s.includes("UPDATE users SET status = 'disabled'")), -1,
+    '护栏必须在置 disabled 之前 ⇒ 绝不发停用 UPDATE');
+});
+
+test('#986 A4 deleteUser 末位 admin：唯一 active admin（有资源）⇒ 409 last_admin、未 enqueue offboarding（护栏挡在两条分支之前）', async () => {
+  const pool = new AdminPool({
+    users: [DL_SOLO_ADMIN_RES, DL_FDE_ACTOR],
+    containers: [{ user_id: DL_SOLO_ADMIN_RES.id, status: 'active' }],
+  });
+  await assert.rejects(
+    () => deleteUser(pool, { actorId: DL_FDE_ACTOR.id, userId: DL_SOLO_ADMIN_RES.id, config: { userSpaceRoot: DL_ROOT() }, log: DL_LOG }),
+    (err) => err.code === 'last_admin' && err.httpStatus === 409,
+    '有资源的唯一 active admin 被下线也必须 409 last_admin',
+  );
+  assert.equal(pool.users.find((u) => u.id === DL_SOLO_ADMIN_RES.id).status, 'active', '被拒 ⇒ 未停用');
+  assert.equal(pool.offboardings.length, 0, '护栏先于 enqueueOffboarding ⇒ 不得入下线队列');
+  assert.ok(firstIdx(pool.sqlLog, (s) => s.includes('pg_advisory_xact_lock')) >= 0, '删 active admin 必须取 advisory lock');
+});
+
+test('#986 A4 deleteUser：目标是非 admin(fde) ⇒ 正常停用，SQL 里绝不含 pg_advisory_xact_lock（非 admin 不取锁）', async () => {
+  const pool = new AdminPool({ users: [DL_ADMIN_A, DL_FDE_TARGET] });
+  const res = await deleteUser(pool, { actorId: DL_ADMIN_A.id, userId: DL_FDE_TARGET.id, config: { userSpaceRoot: DL_ROOT() }, log: DL_LOG });
+  assert.deepEqual(res, { ok: true });
+  assert.equal(pool.users.find((u) => u.id === DL_FDE_TARGET.id).status, 'disabled', 'fde 正常下线');
+  assert.equal(firstIdx(pool.sqlLog, (s) => s.includes('pg_advisory_xact_lock')), -1,
+    '删 fde 不得取全局 advisory lock（变异②判据：让 fde 也取锁则此断言变红）');
+  assert.equal(firstIdx(pool.sqlLog, (s) => s.includes('remaining_active_admins')), -1,
+    '删 fde 不得跑末位 admin 计数');
+});
+
+test('#986 A4 deleteUser：目标是 admin 但还有别的 active admin ⇒ 取同一把 advisory lock、正常停用（护栏不误伤）', async () => {
+  const pool = new AdminPool({ users: [DL_ADMIN_A, DL_ADMIN_B] });
+  const res = await deleteUser(pool, { actorId: DL_ADMIN_B.id, userId: DL_ADMIN_A.id, config: { userSpaceRoot: DL_ROOT() }, log: DL_LOG });
+  assert.deepEqual(res, { ok: true });
+  assert.equal(pool.users.find((u) => u.id === DL_ADMIN_A.id).status, 'disabled', '还有别人 ⇒ 允许停用');
+  const advisory = firstIdx(pool.sqlLog, (s) => s.includes('pg_advisory_xact_lock'));
+  assert.ok(advisory >= 0, '删 admin（即便不是最后一名）也必须先取同一把 advisory lock');
+  assert.strictEqual(pool.sqlLog[advisory].params?.[0], 74452313,
+    `advisory lock 带固定键位 74452313，实得 ${pool.sqlLog[advisory].params?.[0]}`);
+});
+
+test('#986 A4 deleteUser：目标是有资源的非末位 admin ⇒ enqueueOffboarding 分支正常执行、取 advisory lock', async () => {
+  const pool = new AdminPool({
+    users: [DL_ADMIN_RES, DL_ADMIN_B],
+    containers: [{ user_id: DL_ADMIN_RES.id, status: 'active' }],
+  });
+  const res = await deleteUser(pool, { actorId: DL_ADMIN_B.id, userId: DL_ADMIN_RES.id, config: { userSpaceRoot: DL_ROOT() }, log: DL_LOG });
+  assert.equal(res.ok, true, '有资源非末位 admin ⇒ 正常返回 ok');
+  assert.ok(res.offboarding, '有资源 ⇒ 返回 offboarding');
+  assert.equal(pool.offboardings.length, 1, '有资源 ⇒ 入下线队列');
+  assert.equal(pool.users.find((u) => u.id === DL_ADMIN_RES.id).status, 'disabled');
+  assert.ok(firstIdx(pool.sqlLog, (s) => s.includes('pg_advisory_xact_lock')) >= 0, '删 admin ⇒ 取 advisory lock');
 });

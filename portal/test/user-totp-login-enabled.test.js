@@ -124,9 +124,12 @@ class TotpLoginPool extends FakePool {
       };
     }
 
-    if (sql.includes('SELECT id, login, fde_name FROM users WHERE id')) {
+    if (sql.includes('SELECT id, login, display_name, email, mail_otp_enabled')) {
       const u = this.users.find((x) => x.id === params[0]);
-      return { rows: u ? [{ id: u.id, login: u.login, fde_name: u.fde_name ?? null }] : [] };
+      return { rows: u ? [{ id: u.id, login: u.login, display_name: u.display_name ?? null, email: u.email ?? null,
+        mail_otp_enabled: u.mail_otp_enabled ?? false, file_upload_enabled: u.file_upload_enabled ?? false,
+        totp_login_enabled: u.totp_login_enabled ?? false, role: u.role ?? null, fde_name: u.fde_name ?? null,
+        status: u.status ?? 'active', locale: u.locale ?? null }] : [] };
     }
     if (sql.includes('SELECT email, mail_otp_enabled FROM users WHERE id')) {
       const u = this.users.find((x) => x.id === params[0]);
