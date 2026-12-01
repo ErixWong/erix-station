@@ -278,7 +278,7 @@ export async function adminCreateTemplate({ pool, body = {}, adminUserId }) {
   const template = await createTemplate(pool, {
     kind: body?.kind, name: body?.name, params: body?.params ?? {},
     audience: body?.audience, scope: body?.scope, enabled: body?.enabled,
-    createdBy: adminUserId,
+    createdBy: adminUserId, actorId: adminUserId,
   });
   return { template };
 }
@@ -287,18 +287,18 @@ export async function adminCreateTemplate({ pool, body = {}, adminUserId }) {
  * PATCH 白名单：`{ name?, params?, audience?, enabled? }`。
  * `kind`/`scope` **出现在 body 里就 400**——静默丢弃会让前端以为改成了，实际没改。
  */
-export async function adminPatchTemplate({ pool, templateId, body = {} }) {
+export async function adminPatchTemplate({ pool, templateId, body = {}, adminUserId }) {
   for (const forbidden of ['kind', 'scope']) {
     if (body && forbidden in body) {
       throw new MacroError('validation_failed', `${forbidden} 不可修改`, { details: { field: forbidden }, en: `${forbidden} cannot be modified` });
     }
   }
-  const template = await updateTemplate(pool, { templateId, patch: body ?? {} });
+  const template = await updateTemplate(pool, { templateId, patch: body ?? {}, actorId: adminUserId });
   return { template };
 }
 
-export async function adminDeleteTemplate({ pool, templateId }) {
-  return deleteTemplate(pool, { templateId });
+export async function adminDeleteTemplate({ pool, templateId, adminUserId }) {
+  return deleteTemplate(pool, { templateId, actorId: adminUserId });
 }
 
 /**
