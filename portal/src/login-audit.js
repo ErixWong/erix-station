@@ -92,20 +92,30 @@ export async function recordLoginFailure({ pool, log, login, ip, reason, now = D
   const isNew = entry == null || now - entry.windowStart >= WINDOW_MS;
   if (isNew) {
     evictIfNeeded(now); // 先腾地方再插，保证新键不被随即 clear 掉
-    entry = { count: 0, windowStart: now, lastRecordedAt: 0, suppressed: 0 };
+    entry = { count: 0, sinceRecord: 0, windowStart: now, lastRecordedAt: 0, recorded: false, suppressed: 0 };
   }
   entry.count += 1;
+  entry.sinceRecord += 1;
 
+  // 去重三条件（满足其一才入账）：
+  //   ① 窗口内第 1 次（`count === 1`）——爆破开始的信号；
+  //   ② 自上次入账**再满 10 次**（`sinceRecord % 10 === 0`，入账后归零）——爆破「仍在继续」的证据；
+  //   ③ 距上次入账 ≥ 60s——慢速但持续的尝试，靠时间兜住。
+  // ⚙ ② 用「自上次入账」的计数（入账即归零）而非全局计数：否则 20 次会在 1/10/20 各记一条（共 3 条）。
+  //   归零后窗口内 20 次只会落在第 1 次与第 11 次（首条之后的第 10 次）——**恰好 2 条**，
+  //   第 2 条 `suppressed_count=9`（合并了第 2..10 次），与工单「第 1 次 + 第 10 次 / 8~9」的意图一致。
   const shouldRecord =
     entry.count === 1 ||
-    entry.count % RECORD_EVERY === 0 ||
-    (entry.lastRecordedAt !== 0 && now - entry.lastRecordedAt >= RECORD_INTERVAL_MS);
+    (entry.sinceRecord >= RECORD_EVERY && entry.sinceRecord % RECORD_EVERY === 0) ||
+    (entry.recorded && now - entry.lastRecordedAt >= RECORD_INTERVAL_MS);
 
   let suppressedCount = 0;
   if (shouldRecord) {
     suppressedCount = entry.suppressed; // 上一次入账到现在被合并掉的条数
     entry.lastRecordedAt = now;
+    entry.recorded = true; // 显式旗标：不用 `lastRecordedAt !== 0` 判「是否已记过」（`now=0` 时会误判）
     entry.suppressed = 0;
+    entry.sinceRecord = 0; // ② 的计数自入账起重新累加
   } else {
     entry.suppressed += 1;
   }
