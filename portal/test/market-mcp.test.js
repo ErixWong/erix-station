@@ -24,7 +24,7 @@ import { test, afterEach } from 'node:test';
 import {
   MarketError, MCP_LIMITS, installCapability, listCapabilitiesForFde, listMcpServersForFde, listSlots, publishItem,
   missingRequiredSlotsForEnable, resolveMcpServersForFde, setCapabilityEnabled, setItemState, setSlotValues, updateItem, validateBundle,
-  validateMcpFields,
+  assertPlatformResidentTransport, validateMcpFields,
 } from '../src/market.js';
 
 
@@ -648,6 +648,21 @@ test('#946 3a 判据② DB 有值行 ⇒ 400 capability_resident_conflict（值�
   assert.notEqual(pool.items.find((x) => x.id === it.id).manifest.resident, 'platform', '被拒 ⇒ 不该写库');
 });
 
+// ---------------------------------------------------------------------------
+// #981①（评审必修）：**发布状态闸门**是第三条路——存量/直接改库造成的 platform+http 条目，
+// 可以靠 publish 动词绕过 `validateMcpFields` 与 `updateItem` 两处校验，必须在 state 闸门再判一次。
+// ---------------------------------------------------------------------------
+test('#981① 存量 platform+http 条目不能靠「发布」绕过校验', async () => {
+  const pool = new McpFake();
+  const it = await publishItem({ pool, fields: MCP_FIELDS('h3', { slots: [] }) });
+  // 模拟「校验层拒之前就写进库的存量行」：直接改 fake 里的 manifest，绕过全部校验路径。
+  pool.items.find((x) => x.id === it.id).manifest = { resident: 'platform', transport: 'http', url: 'https://x.test/mcp' };
+  const err = await expectErr(setItemState({ pool, itemId: it.id, state: 'published' }));
+  assert.equal(err.code, 'capability_kind_unsupported', `应报 capability_kind_unsupported，实际 ${err.code}`);
+  assert.equal(err.httpStatus, 409);
+  assert.notEqual(pool.items.find((x) => x.id === it.id).state, 'published', '被拒 ⇒ 不得落 published');
+});
+
 test('#946③ 格b DB 无槽位 ⇒ 允许切 platform，且 manifest.resident=platform', async () => {
   const pool = new McpFake();
   const it = await publishItem({ pool, fields: MCP_FIELDS('gb', { slots: [] }) });   // 无槽位
@@ -655,6 +670,38 @@ test('#946③ 格b DB 无槽位 ⇒ 允许切 platform，且 manifest.resident=p
   const updated = await updateItem({ pool, itemId: it.id, fields: { resident: 'platform' } });
   assert.ok(updated, '无槽位时应放行');
   assert.equal(pool.items.find((x) => x.id === it.id).manifest.resident, 'platform');
+});
+
+// ---------------------------------------------------------------------------
+// #981①（评审补盲区）：**部分更新**只改一侧也必须拒——判据落在 `updateItem` 合并后的 manifest 上。
+// 只测 `validateMcpFields` 会漏掉这条：请求里两个字段根本不同时出现（一个来自请求、一个来自库里）。
+// ---------------------------------------------------------------------------
+test('#981① 已存在的 http 条目，PUT 只把 resident 改成 platform ⇒ 409（合并后 platform+http）', async () => {
+  const pool = new McpFake();
+  const it = await publishItem({ pool, fields: MCP_FIELDS('h1', {
+    // http 传输只允许 inject ∈ header（stdio 的 env 槽位在这里不合法）⇒ 这一格用空槽位
+    transport: 'http', url: 'https://x.test/mcp', command: undefined, args: undefined, slots: [],
+  }) });
+  const err = await expectErr(updateItem({ pool, itemId: it.id, fields: { resident: 'platform' } }));
+  assert.equal(err.code, 'capability_kind_unsupported', `应报 capability_kind_unsupported，实际 ${err.code}`);
+  assert.equal(err.httpStatus, 409);
+  assert.equal(err.details?.field, 'transport', 'details.field 要点名 transport（是它没有 hub 实现）');
+  assert.notEqual(pool.items.find((x) => x.id === it.id).manifest.resident, 'platform', '被拒 ⇒ 不该写库');
+});
+
+test('#981① 已存在的 platform 条目，PUT 只把 transport 改成 http ⇒ 409（合并后 platform+http）', async () => {
+  const pool = new McpFake();
+  const it = await publishItem({ pool, fields: MCP_FIELDS('h2', { slots: [] }) });
+  await updateItem({ pool, itemId: it.id, fields: { resident: 'platform' } });
+  assert.equal(pool.items.find((x) => x.id === it.id).manifest.resident, 'platform', '前置：已切 platform');
+  const cur = pool.items.find((x) => x.id === it.id).version;
+  const err = await expectErr(updateItem({ pool, itemId: it.id, fields: {
+    transport: 'http', url: 'https://x.test/mcp', command: undefined, args: undefined,
+    version: `${cur}-bump`,   // 改 transport 本来就必须 bump version，否则先撞另一条校验
+  } }));
+  assert.equal(err.code, 'capability_kind_unsupported', `应报 capability_kind_unsupported，实际 ${err.code}`);
+  assert.equal(err.httpStatus, 409);
+  assert.equal(pool.items.find((x) => x.id === it.id).manifest.transport, 'stdio', '被拒 ⇒ manifest 不该被改成 http');
 });
 
 test('#946③ 格c 已是 platform，只改 summary（不给 resident）⇒ manifest.resident 仍是 platform', async () => {
@@ -954,3 +1001,59 @@ test('#946 正常路径回归：声明齐全的非 platform 条目 ⇒ 写入成
   assert.ok(ins[0].params.includes('va'), 'INSERT 写入 A 的值');
   assert.ok(del[0].params.includes('B'), 'DELETE 针对槽 B');
 });
+
+// ---------------------------------------------------------------------------
+// issue #981 ①：平台常驻（形态③）+ transport='http' 在校验层当场 409
+// ---------------------------------------------------------------------------
+
+test('#981① 平台常驻+http 被拒：同时给两字段 ⇒ 409 capability_kind_unsupported；stdio 仍放行；部分更新合并后判', () => {
+  // 格 1：发布/全量提交（requireAll）——两个字段同时给 ⇒ validateMcpFields 当场拒。
+  let err;
+  try {
+    validateMcpFields({
+      ...MCP_FIELDS('a'), resident: 'platform', transport: 'http', url: 'https://x.test/mcp', command: undefined,
+    }, { requireAll: true });
+  } catch (e) { err = e; }
+  assert.ok(err, 'platform + http 应被拒');
+  assert.ok(err instanceof MarketError, `应抛 MarketError，实际 ${err?.name}: ${err?.message}`);
+  assert.equal(err.code, 'capability_kind_unsupported', `code 不符：${err.code}`);
+  assert.equal(err.httpStatus, 409);
+  assert.equal(err.details.field, 'transport');
+  assert.equal(err.details.resident, 'platform');
+  assert.equal(err.details.transport, 'http');
+
+  // 格 2：平台常驻 + stdio 仍然放行（回归面，照 #946 3a 的写法）。
+  const ok = validateMcpFields(MCP_FIELDS('plat', { resident: 'platform' }), { requireAll: true });
+  assert.equal(ok.manifest.resident, 'platform');
+  assert.equal(ok.manifest.transport, 'stdio');
+
+  // 格 3：部分更新合并后拒（单元层）——直接叫 assertPlatformResidentTransport。
+  let mergedErr;
+  try { assertPlatformResidentTransport({ resident: 'platform', transport: 'http' }); } catch (e) { mergedErr = e; }
+  assert.ok(mergedErr, '{platform, http} 应抛');
+  assert.equal(mergedErr.code, 'capability_kind_unsupported');
+  assert.equal(mergedErr.httpStatus, 409);
+  assert.equal(mergedErr.details.field, 'transport');
+  // 两种合法形态不抛：platform+stdio、非常驻+http。
+  assertPlatformResidentTransport({ resident: 'platform', transport: 'stdio' });
+  assertPlatformResidentTransport({ resident: false, transport: 'http' });
+});
+
+test('#981①发布 platform+http：publishItem 被拒且零物化行（不写 capability_items）', async () => {
+  const pool = new RecordingMcpFake();
+  const e = await expectErr(publishItem({
+    pool, actorId: null,
+    fields: {
+      ...MCP_FIELDS('x'), resident: 'platform', transport: 'http', url: 'https://x.test/mcp', command: undefined,
+    },
+  }));
+  assert.equal(e.code, 'capability_kind_unsupported', `code 不符：${e.code}`);
+  assert.equal(e.httpStatus, 409);
+  assert.equal(e.details.field, 'transport');
+
+  // 零写：没有任何一条 INSERT INTO capability_items，也没有新条目入内存。
+  const inserts = pool.sqlLog.filter((q) => q.includes('INSERT INTO capability_items'));
+  assert.equal(inserts.length, 0, `应零物化行，实际 SQL:\n${pool.sqlLog.join('\n')}`);
+  assert.equal(pool.items.length, 0, '内存里也不应多出一条 item');
+});
+

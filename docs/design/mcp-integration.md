@@ -446,7 +446,8 @@ idle ──list/call 需要元数据或调用──▶ starting ──握手成�
 
 - **`transport:'hub'` 是 runner 侧的调用路由，不是平台子进程的协议**：物化器不向 FDE 带 `command/args/url`，FDE 只发 `tools/call`；
 - **`cwd` 当前是继承值**：`mcp-hub.js` 的 `spawn` 没显式传 `cwd`（继承 portal 进程的 cwd）。要在 spec 里写 `cwd`，得先让 portal 显式传；
-- **形态③ 当前只支持 stdio**：`resident='platform'` + `transport='http'` 现在能过字段校验、也会被物化成 `hub`，但 hub 只认 stdio ⇒ 这是个**已知缺口**（见 §6.9.5 第 4 条），不是设计意图；
+- **形态③ 当前只支持 stdio**：hub 只认 stdio，`resident='platform'` + `transport='http'` 已由**校验层当场拒**（`409 capability_kind_unsupported`，
+  部分更新按合并后的 manifest 判；issue #981 ① / §6.9.5 第 4 条）；这是设计意图，不是缺口；
 - 凭据只以**对应注入面**进入（stdio ⇒ env；HTTP ⇒ header），**不落盘、不进日志、不回显**。
 
 ### 6.9.3 key 规则（这是**注入正确性**，不是策略）
@@ -496,7 +497,7 @@ idle ──list/call 需要元数据或调用──▶ starting ──握手成�
 | 1 | `tools/list` 回填可能被旧结果覆盖 | 调用后 `void backfillToolsCache(...)`，无代际校验；两次并发回填可乱序写回 | **DB 级 generation/CAS**：回填前取代号，提交时"代号仍匹配"才写；不要只写"单调 revision"（跨副本竞争时内存 revision 不够） |
 | 2 | stdio 无**单帧字节上限** | runner 与 hub 都对"迟迟没有换行的 `stdoutBuf`"无上限 | 按**字节**设上限；超限即**失败并回收进程组**，不要尝试从半帧里恢复 |
 | 3 | ~~凭据/配置更新不使旧进程失效~~ **已落地（issue #981 ②⑦，PR 见该 issue）** | 轮换/撤销凭据、更新条目 manifest 后**立即**整组回收该 slug 的常驻进程（`mcp-hub.js` 的 `invalidate(slug)`，不取互斥锁：撤销不能等挂住的在飞调用）；在飞那一次以 `mcp_unreachable` 失败，下一次调用用新凭据/新 spec 起新进程 | 判据：`mcp-hub.test.js` 的 `#981②` 三格 + `mcp-hub-endpoint.test.js` 的 PUT 凭据换进程格（假 server 的 `--outbox` 从旧值变新值） |
-| 4 | `resident='platform'` + `transport='http'` 通过校验但 hub 只支持 stdio | 字段校验与 hub 能力不一致 | 二选一：校验层拒（`409`），或 hub 支持 HTTP |
+| 4 | ~~`resident='platform'` + `transport='http'` 通过校验但 hub 只支持 stdio~~ **已落地（issue #981 ①，校验层拒）** | `validateMcpFields` 当场 `409 capability_kind_unsupported`（`details.field='transport'`）；**部分更新**由 `updateItem` 对**合并后** manifest 再判一次（只改 transport 或只改 resident 都逃不掉） | 判据：`market-mcp.test.js` 的 `#981①` 三格 + 发布面零物化行格 |
 
 ### 6.9.6 三句"防扩写"
 
