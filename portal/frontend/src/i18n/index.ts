@@ -116,6 +116,27 @@ export function detectLocale(): AppLocale {
   return nav.toLowerCase().startsWith('zh') ? 'zh-CN' : 'en';
 }
 
+/**
+ * #1009：把**启动时检测到的语言**回写到 `locale` cookie。
+ *
+ * 为什么必须有这一步：cookie 是服务端决定下发文案语言的唯一客户端信号（`portal/src/locale.js`
+ * 的 `resolveRequestLocale` 只认 `Cookie: locale=` → `Accept-Language`），而 `setLocale()` 只在
+ * 「用户亲手点开关」与「账号语言种子」两条路上写它。若界面语言来自 `localStorage`（#804 之前
+ * 只存 localStorage 的老载体），cookie 恒空 ⇒ 中文浏览器下服务端按 `Accept-Language` 回落中文，
+ * 界面英文而报错中文（登录失败提示是用户最先撞到的那个）。
+ *
+ * 三条边界：
+ * - **已有合法 cookie ⇒ 什么都不做**：不重写（避免每次加载都给 Max-Age 续期）、也不碰 `locale_chosen`。
+ * - **不写 `locale_chosen` 标记**：那枚标记的语义是「用户亲自点过开关」，由 `setLocale(fromUser)`
+ *   独占；这里只是把已经生效的界面语言同步给服务端，不构成用户选择。
+ * - 写失败（隐私模式 / 禁 cookie）静默：`writeLocaleCookie` 自带 try/catch，本次会话仍按内存里的
+ *   locale 走，与 `setLocale` 的降级口径一致。
+ */
+export function seedLocaleCookie(): void {
+  if (isAppLocale(readLocaleCookie())) return; // 已有合法值：不动（脏值才会被覆盖成当前界面语言）
+  writeLocaleCookie(i18n.global.locale.value);
+}
+
 /** 构造 i18n 实例（单测用它模拟「刷新后按持久化偏好初始化」）。 */
 export function createAppI18n() {
   return createI18n<[MessageSchema], AppLocale, false>({
@@ -174,3 +195,6 @@ export function setLocale(locale: AppLocale, opts?: { fromUser?: boolean }): voi
 
 // 初始加载同步 <html lang>（index.html 静态值为 zh-CN，需按检测结果纠正）。
 document.documentElement.lang = i18n.global.locale.value;
+
+// #1009：启动即把检测到的语言同步给服务端（详见 seedLocaleCookie 的头注）。
+seedLocaleCookie();
