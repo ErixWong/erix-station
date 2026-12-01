@@ -1235,6 +1235,8 @@ function makeDeleteUserPool(fdeName) {
         user.status = 'disabled';
         return { rows: [] };
       }
+      // #986 片 A4 四轮评审必修3：审计已挪进事务内（COMMIT 前）走 client，不再是 COMMIT 后的 pool 吞错写。
+      if (sql.includes('INSERT INTO audit_log')) return { rows: [] };
       throw new Error(`Unexpected transaction query: ${sql}`);
     },
     release() {},
@@ -1287,12 +1289,11 @@ test('deleteUser：用户空间已不存在时凭据清理按幂等成功处理'
   assert.equal(warnings.length, 0, 'workspace 根目录或凭据已不存在时按幂等清理成功处理');
 });
 
-test('deleteUser：审计写入失败不回滚已提交的停用，用户行永久保留', async () => {
+test('deleteUser（#986 片 A4 四轮评审必修3）：审计 INSERT 抛 ⇒ deleteUser 抛错、用户 status 仍是 active（审计已挪进事务内、COMMIT 前，失败即整笔回滚）', async () => {
   const calls = [];
-  const auditError = Object.assign(new Error('audit foreign key violation'), { code: '23503' });
-  let transactionAborted = false;
-  let deletedInTransaction = false;
-  let userStillExists = true;
+  const auditError = Object.assign(new Error('audit insert failed'), { code: '25P02' });
+  // 事务语义模拟：pending 写只在 COMMIT 时落地、ROLLBACK 丢弃 ⇒ 忠实复现「审计失败 ⇒ 停用一并撤销」。
+  let pendingStatus = 'active';
   let userStatus = 'active';
   const client = {
     async query(sql) {
@@ -1302,24 +1303,12 @@ test('deleteUser：审计写入失败不回滚已提交的停用，用户行永�
         return { rows: [{ id: 'deleted-user', login: 'alice', fde_name: null, role: 'fde', status: 'active' }] };
       }
       if (sql.includes('AS has_resources')) return { rows: [{ has_resources: false }] };
-      if (sql.includes("UPDATE users SET status = 'disabled'")) {
-        userStatus = 'disabled';
-        return { rows: [] };
-      }
-      if (sql.includes('DELETE FROM users WHERE id')) {
-        deletedInTransaction = true;
-        return { rows: [{ id: 'deleted-user' }] };
-      }
-      if (sql.includes('INSERT INTO audit_log')) {
-        transactionAborted = true;
-        throw auditError;
-      }
-      if (sql === 'COMMIT') {
-        // PostgreSQL treats COMMIT in an aborted transaction as ROLLBACK without throwing.
-        if (!transactionAborted) userStillExists = !deletedInTransaction;
-        return { rows: [] };
-      }
-      if (sql === 'ROLLBACK' || sql.includes('DELETE FROM login_sessions') || sql.includes('DELETE FROM login_pending')
+      if (sql.includes("UPDATE users SET status = 'disabled'")) { pendingStatus = 'disabled'; return { rows: [] }; }
+      // 审计已在事务内（writeAuditOrThrow），直接抛 ⇒ 事务进 aborted 态。
+      if (sql.includes('INSERT INTO audit_log')) throw auditError;
+      if (sql === 'COMMIT') { userStatus = pendingStatus; return { rows: [] }; }
+      if (sql === 'ROLLBACK') { pendingStatus = userStatus; return { rows: [] }; }
+      if (sql.includes('DELETE FROM login_sessions') || sql.includes('DELETE FROM login_pending')
         || sql.includes('DELETE FROM api_tokens') || sql.includes('UPDATE preview_grants')) {
         return { rows: [] };
       }
@@ -1335,24 +1324,27 @@ test('deleteUser：审计写入失败不回滚已提交的停用，用户行永�
     },
     async query(sql, params) {
       calls.push({ executor: 'pool', sql, params });
-      if (sql.includes('INSERT INTO audit_log')) {
-        throw auditError;
-      }
       throw new Error(`Unexpected pool query: ${sql}`);
     },
   };
 
-  assert.deepEqual(await deleteUser(pool, { actorId: 'missing-admin', userId: 'deleted-user' }), { ok: true });
-  assert.equal(userStillExists, true);
-  assert.equal(userStatus, 'disabled');
-  const commitIndex = calls.findIndex((call) => call.executor === 'client' && call.sql === 'COMMIT');
-  const releaseIndex = calls.findIndex((call) => call.executor === 'client' && call.sql === 'RELEASE');
-  const auditIndex = calls.findIndex((call) => call.executor === 'pool' && call.sql.includes('INSERT INTO audit_log'));
-  assert.ok(commitIndex >= 0 && commitIndex < releaseIndex && releaseIndex < auditIndex);
-  assert.equal(calls.some((call) => call.executor === 'client' && call.sql.includes('INSERT INTO audit_log')), false);
-  assert.deepEqual(calls[auditIndex].params, [
-    'missing-admin', 'admin.user_disabled', 'alice', JSON.stringify({ user_id: 'deleted-user' }),
-  ]);
+  await assert.rejects(
+    () => deleteUser(pool, { actorId: 'missing-admin', userId: 'deleted-user' }),
+    (err) => err === auditError || err?.code === '25P02',
+    '审计 INSERT 抛 ⇒ deleteUser 必须把错向上抛（不再吞错）',
+  );
+  assert.equal(userStatus, 'active', '审计失败 ⇒ 整笔回滚 ⇒ 用户仍是 active，不留「已停用而账没记」');
+  // 顺序断言：审计 INSERT 走事务内 client，且在 ROLLBACK、RELEASE 之前，COMMIT 根本不出现。
+  const auditIndex = calls.findIndex((c) => c.executor === 'client' && c.sql.includes('INSERT INTO audit_log'));
+  const commitIndex = calls.findIndex((c) => c.executor === 'client' && c.sql === 'COMMIT');
+  const rollbackIndex = calls.findIndex((c) => c.executor === 'client' && c.sql === 'ROLLBACK');
+  const releaseIndex = calls.findIndex((c) => c.executor === 'client' && c.sql === 'RELEASE');
+  assert.ok(auditIndex >= 0, '审计必须走事务内 client（writeAuditOrThrow），不是 COMMIT 后的 pool');
+  assert.ok(commitIndex === -1, '审计抛后不得 COMMIT');
+  assert.ok(rollbackIndex >= 0 && auditIndex < rollbackIndex, '审计抛 ⇒ 必须 ROLLBACK（整笔回滚）');
+  assert.ok(releaseIndex >= 0 && rollbackIndex < releaseIndex, 'finally 必须 release');
+  assert.equal(calls.some((c) => c.executor === 'pool' && c.sql.includes('INSERT INTO audit_log')), false,
+    '不得再出现 COMMIT 后用 pool 吞错写的审计（变异①回退成 recordAdminAudit 则此处变红）');
 });
 
 test('admin 用户管理：重置口令校验长度、更新 scrypt hash 并吊销会话', async () => {

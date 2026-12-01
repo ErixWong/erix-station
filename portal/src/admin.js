@@ -990,6 +990,13 @@ export async function deleteUser(pool, { actorId, userId, config, log = console 
               OR allocation_id IN (SELECT id FROM port_allocations WHERE fde_id = $1))`,
         [userId],
       );
+      // #986 片 A4（四轮评审 MERGE_NO 必修3）：offboarding 审计与「置 disabled」同事务、COMMIT 之前，
+      // 用本文件既有的 writeAuditOrThrow（与 updateUser 同口径）。旧写法在 COMMIT 之后走吞错的
+      // recordAdminAudit ⇒ 用户已停用而 `admin.user_offboarding_started` 可能缺失，正是本单在修的病。
+      await writeAuditOrThrow(client, actorId, 'admin.user_offboarding_started', userLogin, {
+        user_id: userId,
+        fde_name: fdeName,
+      });
     } else {
       await client.query(
         `UPDATE users SET status = 'disabled', disabled_at = COALESCE(disabled_at, now()) WHERE id = $1`,
@@ -1005,6 +1012,9 @@ export async function deleteUser(pool, { actorId, userId, config, log = console 
           WHERE state = 'active' AND (user_id = $1 OR issuer_id = $1)`,
         [userId],
       );
+      // 同上（#986 片 A4 四轮评审必修3）：立即禁用的审计也在同事务、COMMIT 前写，失败 ⇒ 整笔回滚
+      // ⇒ 用户仍是 active，不留「已停用而账没记」窗口。每个分支各写自己那一笔，绝不两笔都写。
+      await writeAuditOrThrow(client, actorId, 'admin.user_disabled', userLogin, { user_id: userId });
     }
     await client.query('COMMIT');
   } catch (err) {
@@ -1017,13 +1027,7 @@ export async function deleteUser(pool, { actorId, userId, config, log = console 
   } finally {
     client?.release();
   }
-  if (offboarding) {
-    await recordAdminAudit(pool, actorId, 'admin.user_offboarding_started', userLogin, {
-      user_id: userId,
-      fde_name: fdeName,
-    });
-    return { ok: true, offboarding };
-  }
+  if (offboarding) return { ok: true, offboarding };
   if (fdeName) {
     try {
       removeGitCredentialFile({ config, fdeName });
@@ -1031,7 +1035,6 @@ export async function deleteUser(pool, { actorId, userId, config, log = console 
       log.warn?.(`[admin] disabled user git credential cleanup failed for ${fdeName}: ${String(err?.message ?? err)}`);
     }
   }
-  await recordAdminAudit(pool, actorId, 'admin.user_disabled', userLogin, { user_id: userId });
   return { ok: true };
 }
 

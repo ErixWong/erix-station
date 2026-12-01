@@ -145,6 +145,41 @@ test('真库：updateUser 审计 INSERT 失败 ⇒ ROLLBACK ⇒ mail_otp_enabled
     });
   });
 
+test('真库（#986 片 A4 四轮评审必修3）：deleteUser 审计 INSERT 失败 ⇒ ROLLBACK ⇒ 用户 status 仍是 active（同事务实证）',
+  { skip: SKIP }, async () => {
+    await withFreshDb(async (pool) => {
+      const actorId = await seedUser(pool, 'delf', 'fde');
+      // 目标：fde、无 fde_name、无资源 ⇒ deleteUser 走「立即禁用」分支（非 offboarding），写 admin.user_disabled。
+      const targetId = (await pool.query(
+        `INSERT INTO users (login, role, status) VALUES ($1, 'fde', 'active') RETURNING id`,
+        ['au986deltgt'],
+      )).rows[0].id;
+
+      // 让 admin.user_disabled 的审计 INSERT 在**真库**必然失败（CHECK 违反，SQLSTATE 23514）。
+      await pool.query(
+        `ALTER TABLE audit_log ADD CONSTRAINT aud986_fail_user_disabled CHECK (action <> 'admin.user_disabled')`,
+      );
+
+      // deleteUser 现在自开事务：BEGIN → SELECT…FOR UPDATE → UPDATE disabled → 撤会话/令牌 → 严格审计（此处必爆）→ COMMIT。
+      // 审计爆 ⇒ 函数必须向上抛，且停用 UPDATE 随 ROLLBACK 一起撤销。
+      await assert.rejects(
+        () => deleteUser(pool, {
+          actorId, userId: targetId, config: { userSpaceRoot: '/nonexistent-delf-legs' }, log: { warn() {} },
+        }),
+        (err) => err && (err.code === '23514' || /check constraint/i.test(String(err.message))),
+        '审计写失败必须抛（不再吞错），实得应为 23514 CHECK 违反',
+      );
+
+      const after = await pool.query(`SELECT status FROM users WHERE id = $1`, [targetId]);
+      assert.equal(after.rows[0].status, 'active',
+        `审计失败 ⇒ status 必须仍是 active（同事务 ROLLBACK），实得 ${after.rows[0].status}`);
+      const audits = await pool.query(
+        `SELECT 1 FROM audit_log WHERE action = 'admin.user_disabled' AND target = 'au986deltgt'`,
+      );
+      assert.equal(audits.rows.length, 0, '审计失败 ⇒ 不得有 admin.user_disabled 行');
+    });
+  });
+
 test('真库（#986 A4 必修2）：两名 active admin 被并发各降级一个 ⇒ 恰一个成功、一个 409 last_admin（invariant 不破）',
   { skip: SKIP }, async () => {
     await withFreshDb(async (pool) => {
