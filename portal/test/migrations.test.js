@@ -39,7 +39,7 @@ const RESERVED_MIGRATION_NUMS = new Set([]);
 // 现势（issue #974，2026-11-30）：本单追加 `0051-session-coach.sql`（`session_coach` 会话级教练状态一行一会话，
 // 只在用户第一次打开开关时建行；`CHECK ((enabled) = (disabled_reason IS NULL))`；不动既有表）⇒ head 50 → 51。
 // 现势（issue #986 片 C，2026-12-01）：本单追加 `0052-audit-indexes.sql`（`audit_log` 的
-// `audit_log_action_ts_idx(action text_pattern_ops, ts DESC)` + `audit_log_target_ts_idx(target text_pattern_ops, ts DESC)`；
+// `audit_log_action_ts_idx(action text_pattern_ops)` + `audit_log_target_ts_idx(target text_pattern_ops)`（单列，不带 ts DESC）；
 // 纯新增索引、`IF NOT EXISTS` 幂等、不动既有表与 baseline）⇒ head 51 → 52。
 const MIGRATION_HEAD = 52;
 const MIGRATION_NUMS = Array.from({ length: MIGRATION_HEAD }, (_, i) => i + 1)
@@ -2078,6 +2078,10 @@ test('迁移 0052-audit-indexes：action/target 两条前缀索引 + text_patter
   assert.match(sql, /CREATE INDEX IF NOT EXISTS audit_log_target_ts_idx/);
   assert.match(sql, /action text_pattern_ops/);
   assert.match(sql, /target text_pattern_ops/);
+  // 0052 只留单列索引：去注释后的 DDL 不得带 ts DESC 第二列（读面是 ORDER BY a.id DESC，前缀 range scan 给不出全局 id 序，
+  //   加 ts DESC 对不上排序、又多背一列写入——建议 4）。只看可执行语句（注释里会提到 ts DESC 作对比，故先剔行注释）。
+  const ddlOnly = sql.replace(/^\s*--.*$/gm, '');
+  assert.doesNotMatch(ddlOnly, /ts\s+DESC/i, '0052 索引 DDL 不得带 ts DESC 第二列（只服务前缀筛选，排序靠查询自身 ORDER BY a.id）');
   // 纯新增索引 DDL：只允许 CREATE INDEX（IF NOT EXISTS），不得夹写/删/改既有结构
   const statements = sql.split(';').map((s) => s.replace(/^\s*--.*$/gm, '').trim()).filter((s) => s.length > 0);
   for (const stmt of statements) {

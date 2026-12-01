@@ -208,9 +208,9 @@
 - **保留期：永久**（规格 §14 / `model.md:1344`；合规口径「审计至少 10 年」`fde-platform.md:359`）。
   现网 4 千行、日增 ~10 行量级 ⇒ **本单不引入 reaper**，也不分区。判据：真到需要清理时，先拿
   `pg_total_relation_size('audit_log')` 与日增斜率说话（不预支）。
-- **索引**（迁移 `0052-audit-indexes.sql`）：`CREATE INDEX audit_log_action_ts_idx ON audit_log (action text_pattern_ops, ts DESC)`
+- **索引**（迁移 `0052-audit-indexes.sql`）：`CREATE INDEX audit_log_action_ts_idx ON audit_log (action text_pattern_ops)`
   —— `action LIKE 'admin.%'` 才走得动（默认 collation 下 `text` 的 btree 对前缀 LIKE 不生效）；
-  `audit_log_target_ts_idx ON audit_log (target text_pattern_ops, ts DESC)` 供 §4.1 的 `target` 筛选用。
+  `audit_log_target_ts_idx ON audit_log (target text_pattern_ops)` 供 §4.1 的 `target` 筛选用。两条都是**单列**：只服务前缀/等值筛选，**排序不靠本索引**（读面 `ORDER BY a.id DESC`，前缀 range scan 给不出全局 id 序，故不带 `ts DESC` 第二列）。
 - `details` 不加 GIN：现网没人按 details 查，加了就是纯写放大。
 
 ---
