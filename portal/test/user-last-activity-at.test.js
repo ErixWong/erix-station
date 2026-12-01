@@ -472,6 +472,24 @@ class AdminActivityPool {
 
   find(id) { return this.users.find((u) => u.id === id); }
 
+  /**
+   * #986 片 A3：`updateUser` 现在自开事务（`pool.connect()` → `BEGIN` → 行锁 SELECT → UPDATE
+   * → 严格审计 → `COMMIT`）⇒ 本假池必须能 `connect()`。事务本身不模拟回滚（本文件的用例
+   * 走的是提交路径，审计 INSERT 不爆）：`BEGIN`/`COMMIT`/`ROLLBACK` 一律回空，其余语句
+   * 委托 `this.query`（BEGIN 不在 `this.query` 的处理面里，不先拦会直接抵「未预期的 SQL」）。
+   */
+  connect() {
+    const pool = this;
+    return {
+      async query(sql, params = []) {
+        const head = String(sql).trim().split(/\s+/)[0].toUpperCase();
+        if (head === 'BEGIN' || head === 'COMMIT' || head === 'ROLLBACK') return { rows: [] };
+        return pool.query(sql, params);
+      },
+      release() {},
+    };
+  }
+
   #returning(sql, user) {
     const segment = /RETURNING([\s\S]*?)(?:\n\s*\)|$)/.exec(sql)?.[1] ?? '';
     const row = {
