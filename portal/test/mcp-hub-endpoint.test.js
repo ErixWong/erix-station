@@ -353,21 +353,27 @@ test('EP-9 缓存为空的 hub 条目 ⇒ 一次成功调用后 tools_cache 被�
   let cachedTools = [];                 // 初始 tools_cache 为空
   let gen = '0';                        // manifest.tools_cache_gen 缺省（issue #981 ⑤）
   const recorded = [];
+  const order = [];                        // 记录读代号（SELECT）与 listTools 的先后（必修③.2）
   let updateSql = ''; let updateParams = null;   // 捕获回填写出的 SQL 与参数，供 CAS 断言
   pool.query = async (sql, params = []) => {
     const s = String(sql).replace(/\s+/g, ' ').trim();
     if (s.startsWith("SELECT manifest->'tools_cache' AS tools_cache") && s.includes("FROM capability_items WHERE slug = $1 AND kind = 'mcp'")) {
+      order.push('select');
       return { rows: [{ tools_cache: cachedTools, tools_cache_gen: gen }] };
     }
     if (s.startsWith("UPDATE capability_items SET manifest = jsonb_set") && s.includes("'{tools_cache}'")) {
-      const isCas = s.includes("COALESCE(manifest->>'tools_cache_gen', '0') = $2");
+      // 必修③（fake 不替实现兜底）：SET 里必须自己更新代号，缺了就直接抛。
+      if (!s.includes("'{tools_cache_gen}'") || !s.includes('to_jsonb')) {
+        throw new Error('fake: 实现没有更新 tools_cache_gen');
+      }
+      const isCas = s.includes('END = $2');
       if (isCas && String(params[1]) !== gen) return { rows: [] };   // 代号已变 ⇒ CAS 落空
       const toolsIdx = isCas ? 2 : 1;
       updateSql = s; updateParams = params;
       const clean = JSON.parse(params[toolsIdx]);
       recorded.push({ slug: params[0], tools: clean });
       cachedTools = clean;
-      gen = String(Number(gen) + 1);
+      gen = String(Number(gen) + 1);   // 本 harness 的 gen 恒为干净数字
       return { rows: [{ id: 'item-acme-search', slug: params[0] }] };
     }
     return base(sql, params);
@@ -376,6 +382,7 @@ test('EP-9 缓存为空的 hub 条目 ⇒ 一次成功调用后 tools_cache 被�
   const fakeHub = {
     callTool: async () => ({ content: [{ type: 'text', text: 'ok' }] }),
     listTools: async ({ slug }) => {
+      order.push('listTools');
       listCalls += 1;
       assert.equal(slug, 'acme-search');
       return { tools: [{ name: 'echo', description: '回显', inputSchema: { type: 'object' } }] };
@@ -404,9 +411,68 @@ test('EP-9 缓存为空的 hub 条目 ⇒ 一次成功调用后 tools_cache 被�
   assert.deepEqual(recorded[0].tools, [{ name: 'echo', description: '回显', inputSchema: { type: 'object' } }]);
   // issue #981 ⑤：回填写出的 SQL 必须带 CAS 谓词，且绑定参数里含读到的代号（gen '0' 在 $2）。
   assert.ok(updateSql.includes("manifest->>'tools_cache_gen'"), `回填 UPDATE 应带 tools_cache_gen CAS 谓词：${updateSql}`);
-  assert.ok(updateSql.includes("COALESCE(manifest->>'tools_cache_gen', '0') = $2"), `回填 UPDATE 应带 = $2 的 CAS 谓词：${updateSql}`);
+  assert.ok(updateSql.includes("END = $2"), `回填 UPDATE 应带脏值安全的 CAS 谓词（... END = $2）：${updateSql}`);
+  assert.ok(updateSql.includes("'{tools_cache_gen}'") && updateSql.includes('to_jsonb'), `回填 UPDATE 应在 SET 里自己更新代号：${updateSql}`);
   assert.equal(updateParams[1], '0', `CAS 谓词 $2 应为读到的代号 '0'：${JSON.stringify(updateParams)}`);
   assert.ok(updateParams.includes('0'), `绑定参数里应含读到的代号 '0'：${JSON.stringify(updateParams)}`);
+  // 必修③.2：读代号必须发生在 listTools **之前**（慢操作前读、写时拿它当 CAS 谓词）。
+  assert.ok(order.includes('select') && order.includes('listTools'), `应同时记录到 select 与 listTools：${order.join(',')}`);
+  assert.ok(order.indexOf('select') < order.indexOf('listTools'), `读代号必须早于 listTools（慢操作前读）：${order.join(',')}`);
+});
+
+// 必修③.3：慢操作窗口的真实形状——listTools 很慢，这期间别的副本把库里的代号推进了。
+test('EP-9b listTools 期间代号被别的副本推进 ⇒ 回填 CAS 落空、库里保持别人那份', async () => {
+  const { pool, token } = makePool({ items: [mcpItem({ manifest: { transport: 'stdio', command: process.execPath, args: [] } })] });
+  const base = pool.query.bind(pool);
+  let cachedTools = [];   // 初始空 ⇒ 触发补齐
+  let gen = '0';          // 回填在 listTools 前读到的代号
+  const recorded = [];
+  pool.query = async (sql, params = []) => {
+    const s = String(sql).replace(/\s+/g, ' ').trim();
+    if (s.startsWith("SELECT manifest->'tools_cache' AS tools_cache") && s.includes("FROM capability_items WHERE slug = $1 AND kind = 'mcp'")) {
+      return { rows: [{ tools_cache: cachedTools, tools_cache_gen: gen }] };
+    }
+    if (s.startsWith('UPDATE capability_items SET manifest = jsonb_set') && s.includes("'{tools_cache}'")) {
+      const isCas = s.includes('END = $2');
+      if (isCas && String(params[1]) !== gen) return { rows: [] };   // 代号已被推进 ⇒ CAS 落空，不写
+      const toolsIdx = isCas ? 2 : 1;
+      const clean = JSON.parse(params[toolsIdx]);
+      recorded.push({ slug: params[0], tools: clean });
+      cachedTools = clean;
+      gen = String(Number(gen) + 1);
+      return { rows: [{ id: 'item-acme-search', slug: params[0] }] };
+    }
+    return base(sql, params);
+  };
+  let listCalls = 0;
+  const fakeHub = {
+    callTool: async () => ({ content: [{ type: 'text', text: 'ok' }] }),
+    listTools: async ({ slug }) => {
+      listCalls += 1;
+      // 慢操作期间，别的副本抢先写完整的一轮：库里 tools_cache 变成「别人的」，代号 '0'→'1'。
+      cachedTools = [{ name: 'other', description: '别人那份' }];
+      gen = '1';
+      return { tools: [{ name: 'echo', description: '回显', inputSchema: { type: 'object' } }] };
+    },
+    health: () => ({ state: 'ready' }),
+    shutdown: async () => {},
+  };
+  const staticDir = mkTmp('static');
+  const server = createServer({ pool, mcpHub: fakeHub, config: { ...BASE_CONFIG, cookie: cookieSettings('dev-mcp-hub', 604800), staticDir }, log: { warn() {}, info() {}, error() {}, debug() {} } });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const base2 = `http://127.0.0.1:${server.address().port}`;
+  cleanups.push(async () => { server.closeAllConnections?.(); await new Promise((r) => server.close(r)); });
+  const res = await fetch(`${base2}/api/internal/mcp/hub/call`, {
+    method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ slug: 'acme-search', tool: 'echo', args: {} }),
+  });
+  assert.equal(res.status, 200);
+  assert.ok(await waitFor(() => listCalls >= 1), 'listTools 应被触发');
+  await settle(30);
+  assert.equal(listCalls, 1);
+  assert.equal(recorded.length, 0, `回填应因 CAS 落空而不写库（读到的代号 '0' 已不是库里的 '1'）：${JSON.stringify(recorded)}`);
+  assert.deepEqual(cachedTools, [{ name: 'other', description: '别人那份' }], '库里保持别人那份，旧回填写不进去');
+  assert.equal(gen, '1', '代号仍是别人推进后的 1，没被这条落空的写覆盖');
 });
 
 test('EP-10 缓存非空的 hub 条目 ⇒ 不再调 listTools（惰性补齐只在空缓存时发生）', async () => {
@@ -455,7 +521,7 @@ async function startFakeHubHarness({ initialCache = [], fakeHub, log = {} } = {}
       return { rows: [{ tools_cache: cachedTools, tools_cache_gen: '0' }] };
     }
     if (s.startsWith('UPDATE capability_items SET manifest = jsonb_set') && s.includes("'{tools_cache}'")) {
-      const isCas = s.includes("COALESCE(manifest->>'tools_cache_gen', '0') = $2");
+      const isCas = s.includes('END = $2');
       if (isCas && String(params[1]) !== '0') return { rows: [] };   // 代号已变 ⇒ CAS 落空
       const clean = JSON.parse(params[isCas ? 2 : 1]);
       recorded.push({ slug: params[0], tools: clean });

@@ -1038,7 +1038,17 @@ export async function updateItem({ pool, actorId = null, itemId, fields = {} }) 
       // → A 写入值 ⇒ platform 条目带值。两个方向都锁同一条 `capability_items` 行
       // （`FOR UPDATE`）即可，因为值写入那一侧也会先锁它（见 `setSlotValues`）。
       await client.query('SELECT id FROM capability_items WHERE id = $1 FOR UPDATE', [itemId]);
-      if (merged.resident === 'platform') {
+      // issue #981 ⑤（评审必修①）：**拿到行锁后重读 manifest** 再合并。
+      // 锁前读到的 `cur.manifest` 可能是旧的：这期间回填可能把 `tools_cache_gen` 推进了（甚至写了新的
+      // `tools_cache`）；把旧快照整体写回会让代号**回退**，之前读到旧代号的回填就能再次命中 CAS
+      // ⇒ CAS 形同虚设。所以合并基线必须是锁内这一份。
+      const freshRow = (await client.query(
+        'SELECT manifest FROM capability_items WHERE id = $1', [itemId])).rows[0];
+      const freshManifest = asJson(freshRow?.manifest, {});
+      const mergedFresh = { ...freshManifest, ...mcpManifest };
+      // 合并面再判一次（①②：platform+http）——基线换了，判据必须跟着换。
+      assertPlatformResidentTransport(mergedFresh);
+      if (mergedFresh.resident === 'platform') {
         const hasValues = await client.query(
           `SELECT 1 AS one FROM capability_param_values WHERE item_id = $1 LIMIT 1`, [itemId]);
         if (hasValues.rows?.length > 0) {
@@ -1059,7 +1069,7 @@ export async function updateItem({ pool, actorId = null, itemId, fields = {} }) 
                 tags = $8, license = $9, manifest = $10::jsonb, updated_at = now()
           WHERE id = $1 RETURNING ${ITEM_COLUMNS}`,
         [itemId, next.name, next.summary, next.when_to_use, next.description_md ?? '', next.version,
-          next.author ?? null, next.tags ?? [], next.license ?? null, JSON.stringify(merged)]);
+          next.author ?? null, next.tags ?? [], next.license ?? null, JSON.stringify(mergedFresh)]);
       if (fields.slots !== undefined) await replaceParams(client, { itemId, slots });
       return toAdminItemDto(r.rows[0]);
     });
@@ -2008,7 +2018,10 @@ export async function recordToolsCache({ pool, slug, tools, expectedGen = null }
   // issue #981 ⑤：**DB 级 CAS**。`expectedGen` 非空时，只有「库里代号仍是它」才写，
   // 写成功顺带把代号 +1（单调）；代号已变 ⇒ 放弃（`written:false, reason:'stale'`），**不抛**。
   // 为什么必须落 DB：回填是跨副本并发的（多个 portal 实例都会触发），进程内 revision 挡不住。
-  const genExpr = `to_jsonb(COALESCE((manifest->>'tools_cache_gen')::int, 0) + 1)`;
+  // issue #981 ⑤（评审必修②）：代号是「我们自己的单调计数器」，但库里可能被手改/历史数据污染 ⇒ 表达式必须自己兜住脏值：
+  // 非 1..9 位十进制一律当作 0（⇒ +1 = 1），避免 `::int` 在库侧抛 22P02/22003 把回填（含无代号的上报路径）变成 500。
+  const genText = `COALESCE(manifest->>'tools_cache_gen', '0')`;
+  const genExpr = `to_jsonb(CASE WHEN ${genText} ~ '^[0-9]{1,9}$' THEN (${genText})::int + 1 ELSE 1 END)`;
   const casSql = expectedGen === null
     ? `UPDATE capability_items
           SET manifest = jsonb_set(jsonb_set(jsonb_set(manifest, '{tools_cache}', $2::jsonb),
@@ -2023,7 +2036,7 @@ export async function recordToolsCache({ pool, slug, tools, expectedGen = null }
                                    '{tools_cache_gen}', ${genExpr}),
               updated_at = now()
         WHERE slug = $1 AND kind = 'mcp'
-          AND COALESCE(manifest->>'tools_cache_gen', '0') = $2
+          AND CASE WHEN ${genText} ~ '^[0-9]{1,9}$' THEN ${genText} ELSE '0' END = $2
         RETURNING id, slug`;
   const params = expectedGen === null ? [slug, JSON.stringify(clean)] : [slug, String(expectedGen), JSON.stringify(clean)];
   const r = await pool.query(casSql, params);
