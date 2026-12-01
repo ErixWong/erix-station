@@ -2365,7 +2365,6 @@ async function handleAdminApi(req, res, ctx, url) {
     const userId = decodeAdminUserUuid(adminUserMatch[1]);
     const action = adminUserMatch[2] ?? null;
     if (action === 'onboard/retry' && req.method === 'POST') {
-      // audit: none — 重试只把已存在的一次性开户任务重置为待跑（retryOnboarding 不新记一笔，开户进度由后台引擎自行落账）；非新增资源变更 ⇒ 不记。
       const offboardingRow = await ctx.pool.query(
         `SELECT 1 FROM fde_offboarding
           WHERE fde_id = $1 AND state IN ('pending', 'running')`,
@@ -2383,10 +2382,18 @@ async function handleAdminApi(req, res, ctx, url) {
       if (result.state === 'running') {
         throw new admin.AdminError('onboarding_running', '开户任务正在运行', { httpStatus: 409, en: 'the onboarding task is already running' });
       }
+      // 必修1：retryOnboarding 确实 UPDATE fde_onboarding SET state='pending'（真写库）⇒ 成功返回后记一笔 best-effort。
+      // target 取 login；resolveLoginForAudit 已内建「查不到/抛错 ⇒ String(userId)」回退（见本文件 resolveLoginForAudit），无需再手写回退。
+      const retriedLogin = await resolveLoginForAudit(ctx.pool, userId);
+      await auth.auditBestEffort(ctx.pool, ctx.log, {
+        actorId: session.user.id,
+        action: 'admin.onboarding_retried',
+        target: retriedLogin,
+        details: { state: result.state },
+      });
       return sendJson(res, 200, { onboarding: result });
     }
     if (action === 'offboarding/retry' && req.method === 'POST') {
-      // audit: none — 重试只把已存在的一次性下线任务重置为待跑（retryOffboarding 不新记一笔，下线进度由后台引擎自行落账）；非新增资源变更 ⇒ 不记。
       const result = await offboarding.retryOffboarding(ctx.pool, userId);
       if (!result) {
         const user = await ctx.pool.query(`SELECT 1 FROM users WHERE id = $1`, [userId]);
@@ -2396,6 +2403,15 @@ async function handleAdminApi(req, res, ctx, url) {
       if (result.state === 'running') {
         throw new admin.AdminError('offboarding_running', '下线任务正在运行', { httpStatus: 409, en: 'the offboarding task is already running' });
       }
+      // 必修1：retryOffboarding 确实 UPDATE fde_offboarding SET state='pending'（真写库）⇒ 成功返回后记一笔 best-effort。
+      // target 取 login；resolveLoginForAudit 已内建 String(userId) 回退（见本文件 resolveLoginForAudit）。
+      const retriedLogin = await resolveLoginForAudit(ctx.pool, userId);
+      await auth.auditBestEffort(ctx.pool, ctx.log, {
+        actorId: session.user.id,
+        action: 'admin.offboarding_retried',
+        target: retriedLogin,
+        details: { state: result.state },
+      });
       return sendJson(res, 200, { offboarding: result });
     }
     if (action === 'reset-password' && req.method === 'POST') {
@@ -2797,12 +2813,13 @@ async function handleAdminApi(req, res, ctx, url) {
     //   直接传 `publish` 会被 `setItemState` 的域校验拒成 400 `validation_failed`（真机发布过这条路）。
     //   映射表在 `market.STATE_VERBS`（单一真相，单测 MK-23 钉住），未知动词 ⇒ 405。
     const state = market.stateForVerb(adminMarketStateMatch[2]);
-    const item = await market.setItemState({ pool: ctx.pool, itemId, state });
+    // 必修4：先查映射再改状态——否则 setItemState 已提交、动作名却取不到 ⇒ 状态已改、审计没写、还回 400。
     // 动词→动作名显式映射（不再模板拼接）；正则已限定 publish|retire，取不到=不变式破了。
     const stateAction = ADMIN_CAPABILITY_STATE_ACTION_BY_VERB[adminMarketStateMatch[2]];
     if (!stateAction) {
       throw new HttpError(400, 'validation_failed', '未知市场状态动词', { en: 'unknown market state verb', details: { verb: adminMarketStateMatch[2] } });
     }
+    const item = await market.setItemState({ pool: ctx.pool, itemId, state });
     await auth.audit(ctx.pool, {
       actorId: session.user.id,
       action: stateAction,

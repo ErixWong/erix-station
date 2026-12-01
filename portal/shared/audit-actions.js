@@ -188,6 +188,18 @@ export const AUDIT_ACTIONS = Object.freeze([
     readAudit: 'not_required', why: '有 FDE 资源用户排队下线，是写操作；只记发起，非读私域。', labelKey: 'audit.action.admin.user_offboarding_started',
     fields: Object.freeze(['user_id', 'fde_name']),
   }),
+  // 必修1（issue #986 片 C 二轮）：重试**真写库**（retryOnboarding/retryOffboarding 里
+  // `UPDATE … SET state = 'pending'`），不是「只重置不写」——故不豁免，各记一笔 best-effort 审计。
+  Object.freeze({
+    action: 'admin.onboarding_retried', namespace: 'admin', severity: 'normal',
+    readAudit: 'not_required', why: '重试把已存在的开户任务重置为待跑（UPDATE fde_onboarding SET state=pending），是真写库；非读他人私域，§5 类3 best-effort 记账。', labelKey: 'audit.action.admin.onboarding_retried',
+    fields: Object.freeze(['state']),
+  }),
+  Object.freeze({
+    action: 'admin.offboarding_retried', namespace: 'admin', severity: 'normal',
+    readAudit: 'not_required', why: '重试把已存在的下线任务重置为待跑（UPDATE fde_offboarding SET state=pending），是真写库；非读他人私域，§5 类3 best-effort 记账。', labelKey: 'audit.action.admin.offboarding_retried',
+    fields: Object.freeze(['state']),
+  }),
   Object.freeze({
     action: 'admin.user_disabled', namespace: 'admin', severity: 'normal',
     readAudit: 'not_required', why: '无资源用户立即禁用，是写操作；用户行永久保留（非硬删）。', labelKey: 'audit.action.admin.user_disabled',
