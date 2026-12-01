@@ -17,6 +17,14 @@
 // 它**不猜**「动作名起得好不好 / 中文对不对」——只看「分支里有没有审计调用 / 标记」「名字在不在清单」。
 // 失败 ⇒ 退出码 1 并点名 `file:line`。挂在 `package.json` 的 `test` 链上。
 //
+// **源码规范化（必修2/3）**：一切结构分析（花括号配对 / findFunctionBody / hasAuditCall / 方法字面量）
+//   都在 normalize() 把「注释 + 字符串 + 模板字面量的内容」替成等长空白（保留换行）后的文本上跑。
+//   ⇒ 注释里写 `async function handleFoo(` / `auth.audit(` 不能骗过闸；块注释/模板串/字符串里的花括号不能扰动 blockEnd。
+//
+// **写信号 = 启发式判据**（非完备判定）：判「一个标 `// audit: none` 的分支是否真可能写库」用的是
+//   「分支体里是否出现 `await <obj>.<method>(` 或 `.query(`」这条启发式——宁可要求你标 `delegated`，
+//   也不放行一个可能写库的分支（`retryOnboarding` 就是旧动词名单漏网、逼出这条改动的例子）。
+//
 // 测试钩子：核心逻辑封进 `runChecks({ httpJs, srcDir, registry, actionConsts, ... })`，返回 `{ errors }`；
 //   负向测试（portal/test/audit-coverage.test.js）用临时小树注入假 http.js / 假 registry 断言各失败路径。
 
@@ -32,18 +40,23 @@ const REG_PATH = path.join(REPO, 'portal', 'shared', 'audit-actions.js');
 
 // ── 正则 ───────────────────────────────────────────────────────────────────
 const ADMIN_PATH = /api\\?\/admin/;
-// 一个「写 method 分支」= 一行 `if ( ... req.method === 'POST|PUT|PATCH|DELETE' ... )`（含 `XMatch && req.method===`）。
+// 一个「写 method 分支」= 一行含 `req.method === 'POST|PUT|PATCH|DELETE'`（`if` 或三元都算，见 checkHttpRoutes）。
 const WRITE_BRANCH = /\bif\s*\(.*req\.method\s*===\s*'(?:POST|PUT|PATCH|DELETE)'/;
+// 逐个抓一行里的写方法字面量（在**规范化后的 cond 视图**上跑——字符串被保留，故 'POST' 等可见）。
+// 用它取代旧的「只认 if」写法：三元/赋值里的方法比较也能被发现。
+const METHOD_WRITE = /req\.method\s*===\s*'(POST|PUT|PATCH|DELETE)'/g;
 // 审计调用：`audit(` / `auditBestEffort(` / `record*Audit(` / `writeUserCreatedAudit(`（`auth.audit(` 里的 `audit(` 也算）。
 const AUDIT_CALL = /\b(?:audit|auditBestEffort|writeUserCreatedAudit|record\w*Audit)\s*\(/;
 // 一行审计标记：`// audit: <非空理由>`。
 const AUDIT_MARKER = /\/\/\s*audit:\s*\S/;
 // 委托标记：`// audit: delegated — <handler>`（破折号认 — / – / -）。捕获 handler 名。
 const DELEGATED_MARKER = /\/\/\s*audit:\s*delegated\s*(?:—|–|-)\s*([A-Za-z_$][\w$]*)/;
-// 「写信号」：一个看起来会改状态的调用（词边界 + 动词 + `(`）。用于区分**合法**的 `// audit: none`
-// （确无写操作）与**假**的 none（明明是写操作却拿 none 盖）。`retryOnboarding(` 因词边界不命中
-// `onboard`（在 retry 后）→不触发；`onboardFde(` 命中 `onboard` →触发。判据写进下面 none 分支。
-const MUTATION_SIGNAL = /\b(?:create|update|delete|remove|rotate|revoke|reset|enroll|provision|onboard|install|uninstall|save|publish|retire|move|disable|enable|patch|upsert|insert|add)\w*\s*\(/i;
+// 「写信号」启发式判据（issue #986 片 C 二轮必修3）：**这只是一条启发式，不是完备判定**。
+//   判据从旧的「动词名单」改成「分支体里出现任何 await 模块函数调用（`await obj.method(`）或 `.query(`」
+//   —— 因为 `retryOnboarding` 这类不在旧动词表里却真写库。宁可要求作者标 `delegated`，
+//   也不放行一个可能写库的分支；`// audit: none` 因此只允许用在「体里只有校验/只读/抛错」的分支上。
+//   （副作用：纯只读却走 `pool.query('SELECT…')` 的分支也会被要求标 delegated/记审计——可接受，偏向红。）
+const MUTATION_SIGNAL = /\bawait\s+[A-Za-z_$][\w$]*\s*\.\s*[A-Za-z_$][\w$]*\s*\(|\.query\s*\(/;
 // 路由头行（缩进 2 空格）：`if`/`const` + admin 路径 + `pathname ===` / `pathname.match`。
 const isRouteHead = (l) => /^  (if|const)\b/.test(l) && ADMIN_PATH.test(l) && /pathname\s*===|pathname\.match/.test(l);
 
@@ -85,6 +98,91 @@ function hasAuditCall(text) {
   return AUDIT_CALL.test(text.split('\n').map(stripLineComments).join('\n'));
 }
 
+// ── 源码规范化（必修2/3）：把注释 / 字符串 / 模板字面量的**内容**替成等长空白，保留换行（行号不变）。
+//   之后花括号配对、findFunctionBody、hasAuditCall、MUTATION_SIGNAL、方法字面量检测全在规范化文本上跑，
+//   因而：注释里的 `async function handleFoo(` / `auth.audit(` 不再骗人；块注释/模板串/字符串里的花括号不再扰动 blockEnd。
+//   选项：keepLineComment（保留行注释，供 marker 扫描）、blankStrings=false（保留单/双引号串内容，
+//   供方法字面量 'POST' 与路由头 '/api/admin' 可见）、blankTemplates=false（保留模板内容，供动作名扫描）。
+//   正则字面量**原样拷贝**（其中可能有 `[",\r\n]` 这类引号，若误入字符串模式会级联清空大片代码）。
+function normalize(src, { keepLineComment = false, blankStrings = true, blankTemplates = true } = {}) {
+  const REGEX_AFTER = new Set(['(', '{', '}', '[', ',', ';', ':', '=', '!', '&', '|', '?', '<', '>', '+', '-', '*', '%', '~', '^']);
+  const out = [];
+  const n = src.length;
+  let i = 0;
+  let prev = undefined; // 上一个非空白实质字符（'value' = 刚结束一个值/串，之后 `/` 当除法）
+  const regexAllowed = (p) => p === undefined || (p !== 'value' && REGEX_AFTER.has(p));
+  while (i < n) {
+    const c = src[i];
+    const d = src[i + 1];
+    if (c === '/' && d === '/') {                                  // 行注释
+      if (keepLineComment) { while (i < n && src[i] !== '\n') { out.push(src[i]); i++; } }
+      else { while (i < n && src[i] !== '\n') { out.push(' '); i++; } }
+      continue;                                                    // prev 不变（注释不改表达式语境）
+    }
+    if (c === '/' && d === '*') {                                  // 块注释（总空白，保留换行）
+      out.push(' '); out.push(' '); i += 2;
+      while (i < n && !(src[i] === '*' && src[i + 1] === '/')) { out.push(src[i] === '\n' ? '\n' : ' '); i++; }
+      if (i < n) { out.push(' '); out.push(' '); i += 2; }
+      continue;                                                    // prev 不变
+    }
+    if (c === '/' && regexAllowed(prev)) {                         // 正则字面量：原样拷贝（不让内部引号触发字符串模式）
+      out.push(c); i++;
+      let inClass = false;
+      while (i < n) {
+        const rc = src[i];
+        if (rc === '\\') { out.push(rc); out.push(i + 1 < n ? src[i + 1] : ''); i += 2; continue; }
+        if (rc === '[') { inClass = true; out.push(rc); i++; continue; }
+        if (rc === ']') { inClass = false; out.push(rc); i++; continue; }
+        if (rc === '\n') break;                                    // 未闭合（安全兵）：当普通字符处理
+        if (rc === '/' && !inClass) { out.push(rc); i++; break; }
+        out.push(rc); i++;
+      }
+      while (i < n && /[gimsuy]/.test(src[i])) { out.push(src[i]); i++; } // 标志位
+      prev = 'value';
+      continue;
+    }
+    if (c === '"' || c === "'") {                                  // 单/双引号串
+      out.push(c); i++;
+      while (i < n && src[i] !== c) {
+        if (src[i] === '\\') { out.push(blankStrings ? ' ' : '\\'); out.push(blankStrings ? ' ' : (i + 1 < n ? src[i + 1] : '')); i += 2; continue; }
+        if (src[i] === '\n') { out.push('\n'); i++; continue; }
+        out.push(blankStrings ? ' ' : src[i]); i++;
+      }
+      if (i < n) { out.push(src[i]); i++; }
+      prev = 'value';
+      continue;
+    }
+    if (c === '`') {                                               // 模板字面量
+      if (!blankTemplates) {                                       // 保留内容：整段原样拷（包括 ${...}）
+        out.push(c); i++;
+        while (i < n) { if (src[i] === '\\') { out.push(src[i]); out.push(i + 1 < n ? src[i + 1] : ''); i += 2; continue; } if (src[i] === '`') { out.push('`'); i++; break; } out.push(src[i]); i++; }
+        prev = 'value'; continue;
+      }
+      out.push('`'); i++;                                          // 空白整段（含 ${...}），只留反引号与换行
+      while (i < n && src[i] !== '`') {
+        if (src[i] === '\\') { out.push(' '); if (i + 1 < n) out.push(' '); i += 2; continue; }
+        out.push(src[i] === '\n' ? '\n' : ' '); i++;
+      }
+      if (i < n) { out.push('`'); i++; }
+      prev = 'value';
+      continue;
+    }
+    out.push(c);
+    if (!/\s/.test(c)) prev = c;
+    i++;
+  }
+  return out.join('');
+}
+
+// 抓一行里的写方法字面量集合（在 cond 视图上调）。
+function writeMethods(condLine) {
+  const set = new Set();
+  METHOD_WRITE.lastIndex = 0;
+  let m;
+  while ((m = METHOD_WRITE.exec(condLine))) set.add(m[1]);
+  return set;
+}
+
 // ── 检查 1：每个 /api/admin 写分支块必须调审计或有标记（块级标记不再覆盖多分支）──────
 // 规则（写清，供维护者判断）：
 //   · 一个「写分支」= 位于某 admin 路由块内、且匹配 WRITE_BRANCH 的行。判定**逐分支**，不按块。
@@ -94,34 +192,42 @@ function hasAuditCall(text) {
 //     （整块都不写、且块内无 method 分支的块：本检查根本不会产生写分支要求，天然通过，无需块级标记。）
 function checkHttpRoutes(httpJs, fail, repoRoot) {
   if (!fs.existsSync(httpJs)) { fail(httpJs, 0, 'http.js 不存在'); return; }
-  const lines = fs.readFileSync(httpJs, 'utf8').split('\n');
+  const src = fs.readFileSync(httpJs, 'utf8');
+  // 必修2/3：先规范化出三个视图（都保留换行、行号与原文一致）：
+  //   cond = 注释+模板规范化、留字符串 → method 比较 / admin 域判定（'POST'、'/api/admin' 可见）
+  //   code = 注释+字符串+模板全规范化 → 花括号配对 / 审计调用 / 写信号 / 函数体
+  //   cmt  = 仅规范化块注释与字符串/模板、留行注释 → marker（marker 就是行注释）
+  const condLines = normalize(src, { blankStrings: false, blankTemplates: true }).split('\n');
+  const lines     = normalize(src, { blankStrings: true,  blankTemplates: true }).split('\n');
+  const cmtLines  = normalize(src, { keepLineComment: true, blankStrings: true, blankTemplates: true }).split('\n');
 
-  // 1) 收集所有 admin 路由块 [start,end]，标出哪些行「属于某 admin 块」。
+  // 1) 收集所有 admin 路由块 [start,end]（路由头在 cond 视图上判，'/api/admin' 可见）。
   const adminRows = new Set();
-  for (let i = 0; i < lines.length; i++) {
-    if (!isRouteHead(lines[i])) continue;
+  for (let i = 0; i < condLines.length; i++) {
+    if (!isRouteHead(condLines[i])) continue;
     const end = blockEnd(lines, i);
     for (let k = i; k <= end; k++) adminRows.add(k);
   }
 
-  // 2) 逐行找写分支（去重），判定。
+  // 2) 逐行找写 method 比较（`if` 或三元都算，去重），判定。
   const seen = new Set();
-  for (let i = 0; i < lines.length; i++) {
-    if (!WRITE_BRANCH.test(lines[i])) continue;
+  for (let i = 0; i < condLines.length; i++) {
+    const methods = writeMethods(condLines[i]);
+    if (methods.size === 0) continue;
     if (!adminRows.has(i)) continue;                 // 只管 admin 路由里的写分支
     if (seen.has(i)) continue;
     seen.add(i);
 
-    // 分支 span：本行开 `{` → 配到闭合；否则单语句 if（如 `if (m && req.method==='POST') return h(...)`）即本行。
-    const opensBrace = braceCode(lines[i]).includes('{');
+    const isIf = /\bif\b/.test(condLines[i]);
+    // 分支 span：`if` 且本行开 `{` → 配到闭合；否则（单语句 if / 非 if 三元）即本行。
+    const opensBrace = isIf && braceCode(lines[i]).includes('{');
     const spanEnd = opensBrace ? blockEnd(lines, i) : i;
-    const spanLines = lines.slice(i, spanEnd + 1);
-    const spanCode = spanLines.map(stripLineComments).join('\n');
-    const spanRaw = spanLines.join('\n');
+    const spanCode = lines.slice(i, spanEnd + 1).join('\n');    // 已规范化：注释/字符串/模板都是空白
+    const spanCmt  = cmtLines.slice(i, spanEnd + 1).join('\n'); // 行注释可见，marker 落在这
 
-    if (AUDIT_CALL.test(spanCode)) continue;         // 有审计调用 ⇒ OK
-
-    const dMatch = spanRaw.match(DELEGATED_MARKER);
+    // a) 委托标记：跳函数核验 handler 体内确有审计（findFunctionBody 在 code 视图上跑，注释里的
+    //    `async function handleFoo(` 已被规范化掉 → 不会被误认，必修2）。
+    const dMatch = spanCmt.match(DELEGATED_MARKER);
     if (dMatch) {
       const handler = dMatch[1];
       const body = findFunctionBody(lines, handler);
@@ -133,20 +239,46 @@ function checkHttpRoutes(httpJs, fail, repoRoot) {
       continue;
     }
 
-    if (AUDIT_MARKER.test(spanRaw)) {
-      // 区分合法标记与假标记：`// audit: none`（声称无状态变更）只在分支内**确实没写信号**时成立；
-      //   否则写侧用 none 盖住真实写操作 = 免死金牌，报错。其它非 none 标记（如 `委托 — 模块.fn 记 x.y`）
-      //   视为人工断言（审计发生在另一个模块的 SQL CTE 里等），闸不跨文件核验，接受。
-      if (/\/\/\s*audit:\s*none\b/i.test(spanRaw)) {
+    // b) 有审计调用 ⇒ 本分支被覆盖（hasAuditCall/AUDIT_CALL 在 code 视图上跑，注释里的
+    //    `/* auth.audit() */` 已被规范化掉 → 不算真调用，必修2）。
+    const hasMarker = AUDIT_MARKER.test(spanCmt);
+    let covered = false;
+    if (AUDIT_CALL.test(spanCode)) covered = true;
+    else if (hasMarker) {
+      // `// audit: none` 只在「体里无任何 await 模块函数调用 / .query」时成立（必修3 新启发式，见头注）；
+      //   命中写信号 ⇒ 红（宁可要求标 delegated，也不放行一个可能写库的分支）。其它非 none 标记视为人工断言。
+      if (/\/\/\s*audit:\s*none\b/i.test(spanCmt)) {
         const mut = spanCode.match(MUTATION_SIGNAL);
         if (mut) {
-          fail(httpJs, i + 1, `本分支标 \`// audit: none\` 却含状态写操作（\`${mut[0].trim()}\`）：none 只允许用于确无写操作的分支——写侧要么记审计、要么委托到会记账的 handler`);
+          fail(httpJs, i + 1, `本分支标 \`// audit: none\` 却含疑似状态写操作（\`${mut[0].trim()}\`）：none 只允许用于只有校验/只读/抛错的分支——写侧要么记审计、要么标 \`delegated\``);
+          continue;
         }
+      }
+      covered = true; // none（无写信号）或其它人工断言 marker
+    }
+
+    if (!covered) {
+      if (!isIf) {
+        // 必修3：三元/非 `if` 写分支没有可核验的 span 边界 ⇒ 宁可红，不可假绿（显式提示改成 if）。
+        fail(httpJs, i + 1, `写 method 比较落在非 \`if\` 语句（如三元 \`? :\`）里，本闸不支持这种写分支（无法界定其审计 span）——请改成 \`if\` 分支并在其内调审计或加 \`// audit:\` 标记`);
+      } else {
+        fail(httpJs, i + 1, `/api/admin 写分支（第 ${i + 1} 行）既未调用审计函数，也没有落在本分支内的 \`// audit:\` 标记（块级标记不再覆盖此分支）`);
       }
       continue;
     }
 
-    fail(httpJs, i + 1, `/api/admin 写分支（第 ${i + 1} 行）既未调用审计函数，也没有落在本分支内的 \`// audit:\` 标记（块级标记不再覆盖此分支）`);
+    // c) 组合写分支（同行 >=2 个方法字面量，如 `POST || PATCH`）：仅凭「有一处审计」放过会漏掉没被审计的那个方法
+    //    （必修3：A||B 视为两个都要）。要求每个方法字面量各自被覆盖——除非本分支用 marker 显式声明。
+    if (methods.size >= 2 && !hasMarker) {
+      for (const m of methods) {
+        let child = false;
+        for (let j = i + 1; j <= spanEnd; j++) { if (writeMethods(condLines[j]).has(m)) { child = true; break; } }
+        if (!child) {
+          fail(httpJs, i + 1, `组合写分支一次放行 ${[...methods].map((x) => `'${x}'`).join(' || ')}，但方法 '${m}' 没有自己的独立写子分支单独审计/标记（本闸要求每个方法字面量各自被覆盖）——请拆成各自带审计的 \`if\` 分支，或给整条加 marker`);
+          break;
+        }
+      }
+    }
   }
 
   // 2b) 外部分派路由：单行 `if (<var>) return handle*(...)`（行内看不到 method，整条路由派到 http.js 内另一个 handler）。
@@ -154,17 +286,17 @@ function checkHttpRoutes(httpJs, fail, repoRoot) {
   //     `// audit: delegated — <handler>`，且 <handler> 必须是 http.js 里体内含审计调用的函数（否则假 marker）。
   //     这正是 `/api/admin/users/:login/tokens → handleUserApiTokens` 的形态（必修2 的盲区）。
   const DISPATCH = /^\s*if\s*\(\s*\w+\s*\)\s*return\s+(handle\w+)\s*\(/;
-  for (let i = 0; i < lines.length; i++) {
-    const dm = lines[i].match(DISPATCH);
+  for (let i = 0; i < condLines.length; i++) {
+    const dm = condLines[i].match(DISPATCH);
     if (!dm) continue;
     const handler = dm[1];
     // admin 域判定：本行或前 4 行内出现 admin 路径（matchVar 由上一行 `pathname.match(/api/admin...)` 定义）。
     let adminScoped = false;
     for (let k = Math.max(0, i - 4); k <= i; k++) {
-      if (ADMIN_PATH.test(lines[k])) { adminScoped = true; break; }
+      if (ADMIN_PATH.test(condLines[k])) { adminScoped = true; break; }
     }
     if (!adminScoped) continue;
-    const m = lines[i].match(DELEGATED_MARKER);
+    const m = cmtLines[i].match(DELEGATED_MARKER);
     if (!m || m[1] !== handler) {
       fail(httpJs, i + 1, `外部分派路由把整条路由交给 ${handler}，但同行缺 \`// audit: delegated — ${handler}\`（需就地声明供闸跨函数核验）`);
       continue;
@@ -201,8 +333,9 @@ function scanSourceForActions(srcDir, KNOWN, actionConsts, fail) {
 
   for (const file of SRC_FILES) {
     const raw = fs.readFileSync(file, 'utf8');
-    // 注释里也可能出现 `action: 'x.y'` 或模板形态的示例文本；扫描时**先逐行剔行注释**，避免把注释当实参。
-    const text = raw.split('\n').map(stripLineComments).join('\n');
+    // 必修2：“在一切分析之前先规范化”——这里只剔注释（块+行），保留字符串与模板（动作名就写在字符串里、
+    //   模板动作拒绝靠模板原文）。这样 `/* action:'x.y' */` 这类注释里的示例不会被当实参。
+    const text = normalize(raw, { blankStrings: false, blankTemplates: false });
     const checkConcrete = (name, at) => {
       referenced.add(name);
       if (!KNOWN.has(name)) fail(file, lineOf(text, at), `动作名 ${name} 未在 audit-actions.js 登记`);

@@ -170,13 +170,13 @@ test('负向：模板拼接动作一律判失败（必修3）', () => {
 });
 
 test('负向：// audit: none 盖住有写操作的分支 ⇒ 有 error（marker 非免死金牌）', () => {
-  // onboardThing( 命中写信号：none 声称无状态变更但分支内确有写 ⇒ 假 marker，报错。
+  // 新启发式判据（必修3）：体里出现 `await obj.method(` （svc.onboardThing）即视为可能写库 ⇒ 不许标 none。
   const http = [
     'async function handleAdminApi() {',
     "  const m = pathname.match(/^\\/api\\/admin\\/things$/);",
     "  if (m && req.method === 'POST') {",
     '    // audit: none — 声称不改状态',
-    '    const out = await onboardThing(ctx.pool, {});',
+    '    const out = await svc.onboardThing(ctx.pool, {});',
     '    return sendJson(res, 200, out);',
     '  }',
     '}',
@@ -187,17 +187,99 @@ test('负向：// audit: none 盖住有写操作的分支 ⇒ 有 error（marker
 });
 
 test('正向：// audit: none 用于确无写操作的分支 ⇒ 无 error', () => {
-  // verifyThing( 不命中写信号，none 合法。
+  // 体里只有校验/抛错，无 `await obj.method(` 也无 `.query(` ⇒ none 合法。
   const http = [
     'async function handleAdminApi() {',
     "  const m = pathname.match(/^\\/api\\/admin\\/things$/);",
     "  if (m && req.method === 'POST') {",
     '    // audit: none — 只校验不改状态',
-    '    const out = await verifyThing(ctx.pool, {});',
-    '    return sendJson(res, 200, out);',
+    "    if (!id) throw new HttpError(400, 'bad', 'bad');",
+    '    return sendJson(res, 200, {});',
     '  }',
     '}',
   ].join('\n');
   const { errors } = withTree({ 'http.js': http }, [entry('admin.thing_done')], {}, runChecks);
   assert.deepEqual(errors, [], `none 用于只读校验分支应全绿，实际：${JSON.stringify(errors)}`);
+});
+
+// ── 二轮评审必修2/3 的固化负向测试（临时目录 + finally rmSync 由 withTree 保证）─────
+
+test('① 块注释 /* auth.audit(...) */ 不算真审计 ⇒ 分支无审计 ⇒ 有 error', () => {
+  // 规范化后注释内容被空白掉 → 注释里的 auth.audit( 不会当作真调用。
+  const http = [
+    'async function handleAdminApi() {',
+    "  const m = pathname.match(/^\\/api\\/admin\\/things$/);",
+    "  if (m && req.method === 'POST') {",
+    "    /* auth.audit(ctx.pool, { actorId: 1, action: 'admin.thing_done', target: '' }) */",
+    '    return sendJson(res, 200, {});',
+    '  }',
+    '}',
+  ].join('\n');
+  const { errors } = withTree({ 'http.js': http }, [entry('admin.thing_done')], {}, runChecks);
+  assert.ok(errors.some((e) => /http\.js:3:/.test(e) && /审计/.test(e)),
+    `注释里的 audit( 不算审计→应报缺审计，实际：${JSON.stringify(errors)}`);
+});
+
+test('② 注释里写 async function handleFoo( 不能骗过委托核验 ⇒ 有 error', () => {
+  // delegated 目标 handleFoo 只存在于注释里；真函数叫 handleBar（体内有审计）。
+  // 未去注释的 findFunctionBody 会被注释里那行撑到 EOF → 被 handleBar 的审计误满足（旧 bug）。
+  const http = [
+    'async function handleAdminApi() {',
+    "  const adminXMatch = pathname.match(/^\\/api\\/admin\\/x$/);",
+    '  if (adminXMatch) return handleFoo(req, res); // audit: delegated — handleFoo',
+    '}',
+    '// async function handleFoo( 这是注释里的伪造',
+    'async function handleBar() {',
+    "  await auth.audit(ctx.pool, { actorId: 1, action: 'admin.thing_done', target: '' });",
+    '}',
+  ].join('\n');
+  const { errors } = withTree({ 'http.js': http }, [entry('admin.thing_done')], {}, runChecks);
+  assert.ok(errors.some((e) => /handleFoo/.test(e) && (/找不到/.test(e) || /没有审计/.test(e))),
+    `注释里的 async function handleFoo( 不应骗过委托核验，实际：${JSON.stringify(errors)}`);
+});
+
+test('③ POST || PATCH 外层只有 POST 分支审计 ⇒ 红（PATCH 未各自覆盖）', () => {
+  const http = [
+    'async function handleAdminApi() {',
+    "  const m = pathname.match(/^\\/api\\/admin\\/things$/);",
+    "  if (m && (req.method === 'POST' || req.method === 'PATCH')) {",
+    "    if (req.method === 'POST') {",
+    "      await auth.audit(ctx.pool, { actorId: 1, action: 'admin.thing_done', target: '' });",
+    '    }',
+    '    return sendJson(res, 200, {});',
+    '  }',
+    '}',
+  ].join('\n');
+  const { errors } = withTree({ 'http.js': http }, [entry('admin.thing_done')], {}, runChecks);
+  assert.ok(errors.some((e) => /组合写分支/.test(e) && /PATCH/.test(e)),
+    `POST||PATCH 只审计 POST 应判 PATCH 未覆盖，实际：${JSON.stringify(errors)}`);
+});
+
+test('④ 标 none 但体里调 pool.query( ⇒ 红（启发式写信号）', () => {
+  const http = [
+    'async function handleAdminApi() {',
+    "  const m = pathname.match(/^\\/api\\/admin\\/things$/);",
+    "  if (m && req.method === 'POST') {",
+    '    // audit: none — 假称不写库',
+    "    await ctx.pool.query('UPDATE t SET x = 1');",
+    '    return sendJson(res, 200, {});',
+    '  }',
+    '}',
+  ].join('\n');
+  const { errors } = withTree({ 'http.js': http }, [entry('admin.thing_done')], {}, runChecks);
+  assert.ok(errors.some((e) => /none/.test(e) && /写操作/.test(e) && /http\.js:3:/.test(e)),
+    `none 分支里 .query( 应被判疑似写操作，实际：${JSON.stringify(errors)}`);
+});
+
+test('⑤ 三元写分支⇒红（不支持非 if 写分支）', () => {
+  const http = [
+    'async function handleAdminApi() {',
+    "  const m = pathname.match(/^\\/api\\/admin\\/things$/);",
+    "  const done = m && req.method === 'POST' ? handlePost(req, res) : null;",
+    '  return done;',
+    '}',
+  ].join('\n');
+  const { errors } = withTree({ 'http.js': http }, [entry('admin.thing_done')], {}, runChecks);
+  assert.ok(errors.some((e) => /http\.js:3:/.test(e) && (/三元/.test(e) || /非 `if`/.test(e))),
+    `三元写分支应被显式拒绝，实际：${JSON.stringify(errors)}`);
 });
