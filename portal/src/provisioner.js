@@ -1205,6 +1205,7 @@ export async function onboardFde(pool, config, {
             adminKey: gitHost.admin_key,
             login: fdeName,
             previousTokenRef: previousTokenRef ?? lostTokenRef,
+            locallyRegistered: Boolean(gitAccount?.remote_login),
           });
           await setGitCredential({
             pool,

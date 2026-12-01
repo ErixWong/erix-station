@@ -84,7 +84,10 @@ async function assertGiteaReuse(loginName, expectedLoginName) {
     }
     if (call.method === 'GET' && call.path === '/api/v1/users/alice') {
       assert.match(call.auth, /^token gitea-admin-key$/);
-      return jsonResponse(200, { id: 42, login: 'alice', login_name: loginName, source_id: 0 });
+      return jsonResponse(200, {
+        id: 42, login: 'alice', login_name: loginName, source_id: 0,
+        email: 'station-0123456789abcdef01234567@users.invalid', is_admin: false,
+      });
     }
     if (call.method === 'PATCH' && call.path === '/api/v1/admin/users/alice') {
       assert.equal(call.body.login_name, expectedLoginName);
@@ -112,6 +115,7 @@ async function assertGiteaReuse(loginName, expectedLoginName) {
     baseUrl: 'https://gitea.example',
     adminKey: 'gitea-admin-key',
     login: 'alice',
+    locallyRegistered: true,
     fetchImpl,
   });
 
@@ -141,7 +145,72 @@ test('Gitea falls back to username when the existing user login_name is whitespa
   await assertGiteaReuse('  ', 'alice');
 });
 
-test('Gitea reuse revokes only Station tokens by name before minting a replacement', async () => {
+// #996 ownership gate. A name collision is a READ-only decision point: it must fail closed
+// with git_login_not_platform_owned and issue ZERO write requests. The "zero writes" proof
+// is twofold: (a) the recorded call sequence is EXACTLY the create attempt plus the
+// ownership GET, and (b) the stub above would assert.fail on any PATCH/DELETE/POST tokens.
+function collisionStub(existingUser, calls = []) {
+  const fetchImpl = async (url, options) => {
+    const call = { method: options.method, path: new URL(url).pathname };
+    calls.push(call);
+    if (call.method === 'POST' && call.path === '/api/v1/admin/users') {
+      return jsonResponse(422, { message: 'user already exists' });
+    }
+    if (call.method === 'GET' && call.path === '/api/v1/users/alice') {
+      return jsonResponse(200, existingUser);
+    }
+    assert.fail(`unexpected write request: ${call.method} ${call.path}`);
+  };
+  return { fetchImpl, calls };
+}
+
+async function assertCollisionFailsClosed(existingUser, locallyRegistered) {
+  const { fetchImpl, calls } = collisionStub(existingUser);
+  let captured;
+  await assert.rejects(
+    mintGiteaAccount({
+      baseUrl: 'https://gitea.example',
+      adminKey: 'gitea-admin-key',
+      login: 'alice',
+      locallyRegistered,
+      fetchImpl,
+    }),
+    (err) => {
+      captured = err;
+      return err instanceof GitMintError && err.code === 'git_login_not_platform_owned';
+    },
+  );
+  assert.deepEqual(calls.map(({ method, path }) => `${method} ${path}`), [
+    'POST /api/v1/admin/users',
+    'GET /api/v1/users/alice',
+  ]);
+  assert.equal(captured.httpStatus, 409);
+  assert.ok(captured.message.includes('per_fde_pat'));
+  assert.ok(!captured.message.includes('gitea-admin-key'));
+}
+
+test('Gitea collision on an unregistered login fails closed with zero writes (#996)', async () => {
+  await assertCollisionFailsClosed({
+    id: 42, login: 'alice', login_name: 'alice', source_id: 0,
+    email: 'station-0123456789abcdef01234567@users.invalid', is_admin: false,
+  }, false);
+});
+
+test('Gitea collision on a registered login owned by a real human email fails closed with zero writes (#996)', async () => {
+  await assertCollisionFailsClosed({
+    id: 42, login: 'alice', login_name: 'alice', source_id: 0,
+    email: 'alice@corp.example', is_admin: false,
+  }, true);
+});
+
+test('Gitea collision on a site-admin account fails closed with zero writes (#996)', async () => {
+  await assertCollisionFailsClosed({
+    id: 42, login: 'alice', login_name: 'alice', source_id: 0,
+    email: 'station-0123456789abcdef01234567@users.invalid', is_admin: true,
+  }, true);
+});
+
+test('Gitea reuse revokes only the token_ref token and leaves an unregistered erix-station token intact (#996)', async () => {
   const calls = [];
   const fetchImpl = async (url, options) => {
     const call = {
@@ -155,7 +224,10 @@ test('Gitea reuse revokes only Station tokens by name before minting a replaceme
       return jsonResponse(422, { message: 'user already exists' });
     }
     if (call.method === 'GET' && call.path === '/api/v1/users/alice') {
-      return jsonResponse(200, { id: 42, login: 'alice', login_name: 'alice', source_id: 0 });
+      return jsonResponse(200, {
+        id: 42, login: 'alice', login_name: 'alice', source_id: 0,
+        email: 'station-0123456789abcdef01234567@users.invalid', is_admin: false,
+      });
     }
     if (call.method === 'PATCH' && call.path === '/api/v1/admin/users/alice') {
       return jsonResponse(200, {});
@@ -164,14 +236,13 @@ test('Gitea reuse revokes only Station tokens by name before minting a replaceme
       const credentials = Buffer.from(call.auth.slice('Basic '.length), 'base64').toString();
       assert.equal(credentials, `alice:${calls[2].body.password}`);
       return jsonResponse(200, [
+        // id 91 is an UNREGISTERED erix-station-* token (its name is prefixed but it is
+        // NOT the local ledger's token_ref) -> it must survive (#996 production incident).
         { id: 91, name: 'erix-station-old-one' },
+        // id 92 == previousTokenRef -> the only token to delete.
         { id: 92, name: 'legacy-platform-token' },
         { id: 93, name: 'tea-personal-token' },
       ]);
-    }
-    if (call.method === 'DELETE' && call.path === '/api/v1/users/alice/tokens/erix-station-old-one') {
-      assert.equal(Buffer.from(call.auth.slice('Basic '.length), 'base64').toString(), `alice:${calls[2].body.password}`);
-      return new Response(null, { status: 204 });
     }
     if (call.method === 'DELETE' && call.path === '/api/v1/users/alice/tokens/legacy-platform-token') {
       assert.equal(Buffer.from(call.auth.slice('Basic '.length), 'base64').toString(), `alice:${calls[2].body.password}`);
@@ -188,21 +259,82 @@ test('Gitea reuse revokes only Station tokens by name before minting a replaceme
     adminKey: 'gitea-admin-key',
     login: 'alice',
     previousTokenRef: '92',
+    locallyRegistered: true,
     fetchImpl,
   });
 
+  // Only id 92 (legacy-platform-token) is deleted; erix-station-old-one (id 91) and the
+  // personal token (id 93) are NOT, because the scan is now driven purely by token_ref.
   assert.deepEqual(calls.map(({ method, path }) => `${method} ${path}`), [
     'POST /api/v1/admin/users',
     'GET /api/v1/users/alice',
     'PATCH /api/v1/admin/users/alice',
     'GET /api/v1/users/alice/tokens',
-    'DELETE /api/v1/users/alice/tokens/erix-station-old-one',
     'DELETE /api/v1/users/alice/tokens/legacy-platform-token',
     'POST /api/v1/users/alice/tokens',
   ]);
 });
 
-test('Gitea reuse without previousTokenRef still removes named Station tokens and preserves personal tokens', async () => {
+test('Gitea reuse of a platform-owned account resets password, deletes only token_ref, then mints (#996)', async () => {
+  const calls = [];
+  const fetchImpl = async (url, options) => {
+    const call = {
+      method: options.method,
+      path: new URL(url).pathname,
+      auth: options.headers.authorization,
+      body: options.body ? JSON.parse(options.body) : null,
+    };
+    calls.push(call);
+    if (call.method === 'POST' && call.path === '/api/v1/admin/users') {
+      return jsonResponse(422, { message: 'user already exists' });
+    }
+    if (call.method === 'GET' && call.path === '/api/v1/users/alice') {
+      return jsonResponse(200, {
+        id: 42, login: 'alice', login_name: 'alice', source_id: 0,
+        email: 'station-aabbccddeeff001122334455@users.invalid', is_admin: false,
+      });
+    }
+    if (call.method === 'PATCH' && call.path === '/api/v1/admin/users/alice') {
+      assert.equal(call.body.must_change_password, false);
+      assert.equal(call.body.prohibit_login, false);
+      assert.ok(call.body.password.length >= 32);
+      return jsonResponse(200, {});
+    }
+    if (call.method === 'GET' && call.path === '/api/v1/users/alice/tokens') {
+      return jsonResponse(200, [
+        { id: 70, name: 'erix-station-aaaaaaaa' },
+        { id: 71, name: 'the-tracked-token' },
+      ]);
+    }
+    if (call.method === 'DELETE' && call.path === '/api/v1/users/alice/tokens/the-tracked-token') {
+      return new Response(null, { status: 204 });
+    }
+    if (call.method === 'POST' && call.path === '/api/v1/users/alice/tokens') {
+      return jsonResponse(201, { id: 99, sha1: 'fresh-platform-token' });
+    }
+    assert.fail(`unexpected request: ${call.method} ${call.path}`);
+  };
+
+  const result = await mintGiteaAccount({
+    baseUrl: 'https://gitea.example',
+    adminKey: 'gitea-admin-key',
+    login: 'alice',
+    previousTokenRef: '71',
+    locallyRegistered: true,
+    fetchImpl,
+  });
+  assert.deepEqual(result, { remoteLogin: 'alice', tokenRef: '99', tokenPlaintext: 'fresh-platform-token' });
+  assert.deepEqual(calls.map(({ method, path }) => `${method} ${path}`), [
+    'POST /api/v1/admin/users',
+    'GET /api/v1/users/alice',
+    'PATCH /api/v1/admin/users/alice',
+    'GET /api/v1/users/alice/tokens',
+    'DELETE /api/v1/users/alice/tokens/the-tracked-token',
+    'POST /api/v1/users/alice/tokens',
+  ]);
+});
+
+test('Gitea reuse without previousTokenRef deletes no token at all, even erix-station-named ones (#996)', async () => {
   const calls = [];
   const fetchImpl = async (url, options) => {
     const call = {
@@ -215,7 +347,10 @@ test('Gitea reuse without previousTokenRef still removes named Station tokens an
       return jsonResponse(422, { message: 'user already exists' });
     }
     if (call.method === 'GET' && call.path === '/api/v1/users/alice') {
-      return jsonResponse(200, { id: 42, login: 'alice', login_name: 'alice', source_id: 0 });
+      return jsonResponse(200, {
+        id: 42, login: 'alice', login_name: 'alice', source_id: 0,
+        email: 'station-0123456789abcdef01234567@users.invalid', is_admin: false,
+      });
     }
     if (call.method === 'PATCH' && call.path === '/api/v1/admin/users/alice') return jsonResponse(200, {});
     if (call.method === 'GET' && call.path === '/api/v1/users/alice/tokens') {
@@ -223,9 +358,6 @@ test('Gitea reuse without previousTokenRef still removes named Station tokens an
         { id: 95, name: 'erix-station-legacy' },
         { id: 96, name: 'tea-personal-token' },
       ]);
-    }
-    if (call.method === 'DELETE' && call.path === '/api/v1/users/alice/tokens/erix-station-legacy') {
-      return new Response(null, { status: 204 });
     }
     if (call.method === 'POST' && call.path === '/api/v1/users/alice/tokens') {
       return jsonResponse(201, { id: 97, sha1: 'new-platform-token' });
@@ -237,14 +369,15 @@ test('Gitea reuse without previousTokenRef still removes named Station tokens an
     baseUrl: 'https://gitea.example',
     adminKey: 'gitea-admin-key',
     login: 'alice',
+    locallyRegistered: true,
     fetchImpl,
   });
+  // No previousTokenRef -> revokePlatformGiteaTokens deletes nothing, so no DELETE is issued.
   assert.deepEqual(calls.map(({ method, path }) => `${method} ${path}`), [
     'POST /api/v1/admin/users',
     'GET /api/v1/users/alice',
     'PATCH /api/v1/admin/users/alice',
     'GET /api/v1/users/alice/tokens',
-    'DELETE /api/v1/users/alice/tokens/erix-station-legacy',
     'POST /api/v1/users/alice/tokens',
   ]);
 });
@@ -331,7 +464,10 @@ test('Gitea does not delete a reused user when token minting fails', async () =>
       return jsonResponse(422, { message: 'user already exists' });
     }
     if (call.method === 'GET' && call.path === '/api/v1/users/alice') {
-      return jsonResponse(200, { id: 42, login: 'alice', login_name: 'alice', source_id: 0 });
+      return jsonResponse(200, {
+        id: 42, login: 'alice', login_name: 'alice', source_id: 0,
+        email: 'station-0123456789abcdef01234567@users.invalid', is_admin: false,
+      });
     }
     if (call.method === 'PATCH' && call.path === '/api/v1/admin/users/alice') {
       return jsonResponse(200, {});
@@ -350,6 +486,7 @@ test('Gitea does not delete a reused user when token minting fails', async () =>
       baseUrl: 'https://gitea.example',
       adminKey: 'gitea-admin-key',
       login: 'alice',
+      locallyRegistered: true,
       fetchImpl,
     }),
     (err) => err instanceof GitMintError && err.code === 'git_host_request_failed',

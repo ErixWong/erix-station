@@ -118,7 +118,16 @@ function giteaExistingUser(data) {
   // returns login_name: ""; PATCH /admin/users/{login} requires a non-empty LoginName
   // (422 [LoginName]: Required), so fall back to the username.
   const loginName = data.login_name.trim() ? data.login_name : data.login;
-  return { login: data.login, loginName, sourceId: data.source_id };
+  // #996 ownership signal: minted accounts always carry a synthetic
+  // station-<24hex>@users.invalid email and are never site admins. The same GET
+  // already returns these, so surface them for the ownership gate in mintGitea.
+  return {
+    login: data.login,
+    loginName,
+    sourceId: data.source_id,
+    email: typeof data.email === 'string' ? data.email : '',
+    isAdmin: data.is_admin === true,
+  };
 }
 
 async function revokePlatformGiteaTokens({
@@ -137,24 +146,27 @@ async function revokePlatformGiteaTokens({
     throw new GitMintError('git_host_invalid_response', 'gitea API returned invalid token list');
   }
 
-  for (const token of tokens) {
-    if (typeof token?.name !== 'string' || token.name === '') continue;
-    const isPreviousToken = previousTokenRef !== undefined && previousTokenRef !== null
-      && String(previousTokenRef) !== '' && String(token.id) === String(previousTokenRef);
-    if (!token.name.startsWith('erix-station-') && !isPreviousToken) continue;
-    await requestJson({
-      fetchImpl,
-      timeoutMs,
-      provider: 'gitea',
-      url: apiUrl(base, `/api/v1/users/${encodeURIComponent(login)}/tokens/${encodeURIComponent(token.name)}`),
-      method: 'DELETE',
-      headers: { authorization: userAuthorization },
-    });
-  }
+  // #996: revoke ONLY the token the local ledger still references (token_ref).
+  // A name-prefix scan used to sweep every erix-station-* token, which could destroy
+  // a real user's own station-prefixed token that this FDE never registered. Gitea's
+  // DELETE addresses tokens by name (not id), so resolve the id to its name first.
+  const hasPrevious = previousTokenRef !== undefined && previousTokenRef !== null
+    && String(previousTokenRef) !== '';
+  if (!hasPrevious) return;
+  const target = tokens.find((token) => String(token?.id) === String(previousTokenRef));
+  if (!target || typeof target.name !== 'string' || target.name === '') return;
+  await requestJson({
+    fetchImpl,
+    timeoutMs,
+    provider: 'gitea',
+    url: apiUrl(base, `/api/v1/users/${encodeURIComponent(login)}/tokens/${encodeURIComponent(target.name)}`),
+    method: 'DELETE',
+    headers: { authorization: userAuthorization },
+  });
 }
 
 async function mintGitea({
-  baseUrl, adminKey, login, previousTokenRef, fetchImpl = fetch, timeoutMs = DEFAULT_TIMEOUT_MS,
+  baseUrl, adminKey, login, previousTokenRef, locallyRegistered = false, fetchImpl = fetch, timeoutMs = DEFAULT_TIMEOUT_MS,
 }) {
   const base = inputBase(baseUrl, adminKey, login);
   const password = randomPassword();
@@ -192,6 +204,23 @@ async function mintGitea({
         headers: { authorization },
       }));
       remoteLogin = existing.login;
+
+      // #996: a name collision only proves the login is TAKEN, not that the platform minted it.
+      // Before any write, confirm ownership. Fail-closed on all three gates, with ZERO write
+      // requests (no PATCH / no DELETE / no POST tokens) so a real person's account is never
+      // password-reset or token-stripped by a stray collision:
+      //   1. the local ledger must actually own this login (fde_git_accounts.remote_login),
+      //   2. the account must not be a site admin,
+      //   3. its email must be the synthetic platform mint marker (legacy-pollution backstop).
+      const platformOwned = locallyRegistered === true
+        && existing.isAdmin !== true
+        && /^station-[0-9a-f]{24}@users\.invalid$/.test(existing.email);
+      if (!platformOwned) {
+        throw new GitMintError('git_login_not_platform_owned',
+          '该 Git 登录名已被一个并非平台代铸的账号占用，无法安全改密或撤销其 token；请改用 per_fde_pat 提供自有 PAT'
+          + ' (this Git login is not platform-owned; provide your own PAT via per_fde_pat)',
+          { httpStatus: 409 });
+      }
 
       // Gitea has no admin endpoint to mint another user's token; its user token endpoint
       // requires that user's password, and exchanging an existing token returns 401.
