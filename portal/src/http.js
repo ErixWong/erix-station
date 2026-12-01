@@ -1796,9 +1796,14 @@ async function routeApi(req, res, ctx, url) {
         pool: ctx.pool, fde, slug, enabled: body?.enabled, config: ctx.config,
       });
     }
+    // 动词→动作名走显式映射表（不再模板拼接）；表里没有即 400（正则已限定三动词，取不到=不变式破了）。
+    const capabilityAction = USER_CAPABILITY_ACTION_BY_VERB[action];
+    if (!capabilityAction) {
+      throw new HttpError(400, 'validation_failed', '未知能力动作', { en: 'unknown capability action', details: { verb: action } });
+    }
     await auth.audit(ctx.pool, {
       actorId: s.user.id,
-      action: `user.capability_${action === 'enabled' ? 'enabled' : action}`,
+      action: capabilityAction,
       target: `capability:${slug}`,
       // 只记结果与版本：磁盘路径是平台内部事实，进了审计就会变成第二份真相。
       details: { changed: result.changed, version: result.version ?? null, enabled: result.enabled ?? null },
@@ -1813,7 +1818,7 @@ async function routeApi(req, res, ctx, url) {
   // 放在 `handleAdminApi` 的 blanket 分派**之前**：那层的 `requireAdmin` 对非 admin 产
   // `forbidden`，而 §2.13 契约要的是 `insufficient_role`；且签发要单独限流（`auth-token-mint`）。
   const apiTokenMatch = TOKEN_ROUTES_ENABLED ? pathname.match(/^\/api\/admin\/users\/([^/]+)\/tokens(?:\/([^/]+))?$/) : null;
-  if (apiTokenMatch) return handleUserApiTokens(req, res, ctx, apiTokenMatch);
+  if (apiTokenMatch) return handleUserApiTokens(req, res, ctx, apiTokenMatch); // audit: delegated — handleUserApiTokens（签/吊销令牌在该 handler 内 auth.audit）
 
   // ---- admin LLM 配置（issue #38 Phase A；requireAdmin 鉴权） ----
   if (pathname.startsWith('/api/admin/')) {
@@ -1867,6 +1872,19 @@ function auditBaseUrlHost(value) {
     return null;
   }
 }
+
+// 能力状态动词 → registry 动作常量的**显式映射**（#986 片C 必修3：写侧不再用模板拼动作名）。
+//   以前用模板拼动作名（形如 user.capability_ 加变量后缀），闸只能按前缀放行；将来多一个动词变体而 registry
+//   未登记时，拼接会静默造出一个未登记的动作名。改成查表：取不到就抛错（宁错不静默）。
+const USER_CAPABILITY_ACTION_BY_VERB = Object.freeze({
+  install: ACTIONS.USER_CAPABILITY_INSTALL,
+  uninstall: ACTIONS.USER_CAPABILITY_UNINSTALL,
+  enabled: ACTIONS.USER_CAPABILITY_ENABLED,
+});
+const ADMIN_CAPABILITY_STATE_ACTION_BY_VERB = Object.freeze({
+  publish: ACTIONS.ADMIN_CAPABILITY_PUBLISH,
+  retire: ACTIONS.ADMIN_CAPABILITY_RETIRE,
+});
 
 /**
  * #736：管理台代 FDE 签发 / 列表 / 吊销 API 令牌（§2.13）。
@@ -2764,9 +2782,14 @@ async function handleAdminApi(req, res, ctx, url) {
     //   映射表在 `market.STATE_VERBS`（单一真相，单测 MK-23 钉住），未知动词 ⇒ 405。
     const state = market.stateForVerb(adminMarketStateMatch[2]);
     const item = await market.setItemState({ pool: ctx.pool, itemId, state });
+    // 动词→动作名显式映射（不再模板拼接）；正则已限定 publish|retire，取不到=不变式破了。
+    const stateAction = ADMIN_CAPABILITY_STATE_ACTION_BY_VERB[adminMarketStateMatch[2]];
+    if (!stateAction) {
+      throw new HttpError(400, 'validation_failed', '未知市场状态动词', { en: 'unknown market state verb', details: { verb: adminMarketStateMatch[2] } });
+    }
     await auth.audit(ctx.pool, {
       actorId: session.user.id,
-      action: `admin.capability_${adminMarketStateMatch[2]}`,
+      action: stateAction,
       target: `capability:${item.slug}`,
       details: { id: item.id, state: item.state },
     });
