@@ -2382,11 +2382,11 @@ async function handleAdminApi(req, res, ctx, url) {
       if (result.state === 'running') {
         throw new admin.AdminError('onboarding_running', '开户任务正在运行', { httpStatus: 409, en: 'the onboarding task is already running' });
       }
-      // 必修1（三轮 fail-closed）：retryOnboarding **真的重排**才 UPDATE ... SET state='pending' ⇒ 返回值 state==='pending'；
-      //   no-op（原状态非 failed 且无 llm-binding 失败）直接返回**原状态、没有 UPDATE、没有任何变更** ⇒ 不记账
-      //   （no-op 不是变更，不记账）。running 已在上方抛 409。故仅当 result.state === 'pending' 才记这笔 best-effort。
-      // target 取 login；resolveLoginForAudit 已内建「查不到/抛错 ⇒ String(userId)」回退（见本文件 resolveLoginForAudit）。
-      if (result.state === 'pending') {
+      // 必修1（四轮）：审计以**数据层显式返回的 `retried === true`** 为准——只有真的执行了那条
+      //   `UPDATE … SET state='pending'` 才为 true，早退 no-op 为 false。**不靠 `state` 猜**：
+      //   原状态本来就可能就是 pending（那时 state==='pending' 并不代表发生了 UPDATE）。
+      //   running 已在上方抛 409。target 取 login；resolveLoginForAudit 已内建 String(userId) 回退（见本文件 resolveLoginForAudit）。
+      if (result.retried === true) {
         const retriedLogin = await resolveLoginForAudit(ctx.pool, userId);
         await auth.auditBestEffort(ctx.pool, ctx.log, {
           actorId: session.user.id,
@@ -2407,11 +2407,11 @@ async function handleAdminApi(req, res, ctx, url) {
       if (result.state === 'running') {
         throw new admin.AdminError('offboarding_running', '下线任务正在运行', { httpStatus: 409, en: 'the offboarding task is already running' });
       }
-      // 必修1（三轮 fail-closed）：retryOffboarding **真的重排**才 UPDATE ... SET state='pending' ⇒ 返回值 state==='pending'；
-      //   no-op（原状态非 failed）直接返回**原状态、没有 UPDATE、没有任何变更** ⇒ 不记账（no-op 不是变更，不记账）。
-      //   running 已在上方抛 409。故仅当 result.state === 'pending' 才记这笔 best-effort。
-      // target 取 login；resolveLoginForAudit 已内建 String(userId) 回退（见本文件 resolveLoginForAudit）。
-      if (result.state === 'pending') {
+      // 必修1（四轮）：审计以**数据层显式返回的 `retried === true`** 为准——只有真的执行了那条
+      //   `UPDATE … SET state='pending'` 才为 true，早退 no-op 为 false。**不靠 `state` 猜**：
+      //   原状态本来就可能就是 pending（那时 state==='pending' 并不代表发生了 UPDATE）。
+      //   running 已在上方抛 409。target 取 login；resolveLoginForAudit 已内建 String(userId) 回退（见本文件 resolveLoginForAudit）。
+      if (result.retried === true) {
         const retriedLogin = await resolveLoginForAudit(ctx.pool, userId);
         await auth.auditBestEffort(ctx.pool, ctx.log, {
           actorId: session.user.id,

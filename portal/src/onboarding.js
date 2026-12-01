@@ -271,7 +271,13 @@ export async function runOnboardingOnce(pool, config, {
   }
 }
 
-/** Re-queue failed workflow steps, including an independent LLM failure on a terminal onboarding. */
+/**
+ * Re-queue failed workflow steps, including an independent LLM failure on a terminal onboarding.
+ *
+ * 返回值带显式 `retried` 布尔（必修1 四轮）：`true` 仅当本函数真的执行了
+ * `UPDATE … SET state='pending'`；早退 no-op（原状态本就无需重排，含原状态就是 pending）为 `false`。
+ * 调用方**不许**用 `state === 'pending'` 猜是否发生过 UPDATE——原状态可能就是 pending。
+ */
 export async function retryOnboarding(pool, fdeId) {
   return withTransaction(pool, async (client) => {
     const result = await client.query(
@@ -284,7 +290,7 @@ export async function retryOnboarding(pool, fdeId) {
     const hasFailedLlmBinding = steps['llm-binding']?.state === 'failed';
     if (row.state !== 'failed' && !(
       hasFailedLlmBinding && ['done', 'awaiting_credential'].includes(row.state)
-    )) return onboardingStatus(row);
+    )) return { ...onboardingStatus(row), retried: false };
 
     const failedStep = STEPS.find((step) => steps[step]?.state === 'failed');
     if (failedStep) {
@@ -298,7 +304,7 @@ export async function retryOnboarding(pool, fdeId) {
         RETURNING state, steps, last_error`,
       [fdeId, JSON.stringify(steps)],
     );
-    return onboardingStatus(updated.rows[0] ?? { state: 'pending', steps, last_error: null });
+    return { ...onboardingStatus(updated.rows[0] ?? { state: 'pending', steps, last_error: null }), retried: true };
   });
 }
 

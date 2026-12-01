@@ -856,7 +856,7 @@ test('admin 用户管理：开户重试只重排 failed，running 返回 409，�
     });
     let response = await fetch(`${base}/api/admin/users/${FDE_USER.id}/onboard/retry`, { method: 'POST', headers: H });
     assert.equal(response.status, 200);
-    assert.deepEqual((await response.json()).onboarding, { state: 'pending', step: 'provision', error: null });
+    assert.deepEqual((await response.json()).onboarding, { state: 'pending', step: 'provision', error: null, retried: true });
     assert.equal(pool.onboardings[0].steps.provision.state, 'pending');
 
     pool.onboardings[0].state = 'running';
@@ -926,6 +926,95 @@ test('必修1 三轮：offboarding 重试 no-op（非 failed → 原状态）不
     assert.equal((await res.json()).offboarding.state, 'done', 'no-op 原样返回原状态');
     assert.equal(pool.audit.filter((e) => e.action === 'admin.offboarding_retried').length, 0,
       'offboarding no-op 不是变更 ⇒ 不写审计');
+  } finally {
+    await close();
+  }
+});
+
+// 四轮必修1：`state === 'pending'` 不能证明真的 UPDATE 了——判据改用数据层显式返回的 `retried` 布尔。
+test('四轮必修1：onboarding 重试原状态就是 pending（no-op，retried:false）不记账', async () => {
+  const { base, cookie, pool, close } = await startAdminServer();
+  try {
+    pool.onboardings.push({
+      fde_id: FDE_USER.id, state: 'pending',
+      steps: { provision: { state: 'pending' }, materialize: { state: 'pending' } },
+      last_error: null, attempt: 0,
+    });
+    const res = await fetch(`${base}/api/admin/users/${FDE_USER.id}/onboard/retry`, { method: 'POST', headers: { cookie } });
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.onboarding.state, 'pending', '返回原状态 pending（根本没有 UPDATE）');
+    assert.equal(body.onboarding.retried, false, '数据层明确报告：没有重排');
+    assert.equal(pool.audit.filter((e) => e.action === 'admin.onboarding_retried').length, 0,
+      '原状态就是 pending ⇒ state==="pending" 不能证明 UPDATE ⇒ 不得记账');
+  } finally {
+    await close();
+  }
+});
+
+test('四轮必修1：onboarding 重试 done+llm-binding 失败（真 UPDATE，retried:true）记一条', async () => {
+  const { base, cookie, pool, close } = await startAdminServer();
+  try {
+    pool.onboardings.push({
+      fde_id: FDE_USER.id, state: 'done',
+      steps: {
+        provision: { state: 'done' }, materialize: { state: 'done' },
+        'llm-binding': { state: 'failed', error: 'LLM binding setup failed; check LiteLLM' },
+      },
+      last_error: null, attempt: 1,
+    });
+    const res = await fetch(`${base}/api/admin/users/${FDE_USER.id}/onboard/retry`, { method: 'POST', headers: { cookie } });
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.onboarding.state, 'pending');
+    assert.equal(body.onboarding.retried, true, 'done 上 llm-binding 失败也会真执行 UPDATE ⇒ retried:true');
+    assert.equal(pool.audit.filter((e) => e.action === 'admin.onboarding_retried').length, 1,
+      '真重排 ⇒ 记一条 admin.onboarding_retried');
+  } finally {
+    await close();
+  }
+});
+
+test('四轮必修1：offboarding 重试原状态就是 pending（no-op，retried:false）不记账', async () => {
+  const { base, cookie, pool, close } = await startAdminServer({
+    seed: {
+      offboardings: [{
+        fde_id: FDE_USER.id, fde_name: FDE_USER.fde_name, state: 'pending',
+        steps: { 'stop-container': { state: 'pending' } }, last_error: null, workspace_purge_after: null,
+      }],
+    },
+  });
+  try {
+    const res = await fetch(`${base}/api/admin/users/${FDE_USER.id}/offboarding/retry`, { method: 'POST', headers: { cookie } });
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.offboarding.state, 'pending', '返回原状态 pending（根本没有 UPDATE）');
+    assert.equal(body.offboarding.retried, false, '数据层明确报告：没有重排');
+    assert.equal(pool.audit.filter((e) => e.action === 'admin.offboarding_retried').length, 0,
+      '原状态就是 pending ⇒ 不能证明 UPDATE ⇒ 不得记账');
+  } finally {
+    await close();
+  }
+});
+
+test('四轮必修1：offboarding 重试 failed→真重排（retried:true）记一条 admin.offboarding_retried', async () => {
+  const { base, cookie, pool, close } = await startAdminServer({
+    seed: {
+      offboardings: [{
+        fde_id: FDE_USER.id, fde_name: FDE_USER.fde_name, state: 'failed',
+        steps: { 'stop-container': { state: 'failed', error: 'docker unavailable' } },
+        last_error: 'docker unavailable', workspace_purge_after: null,
+      }],
+    },
+  });
+  try {
+    const res = await fetch(`${base}/api/admin/users/${FDE_USER.id}/offboarding/retry`, { method: 'POST', headers: { cookie } });
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.offboarding.state, 'pending');
+    assert.equal(body.offboarding.retried, true);
+    assert.equal(pool.audit.filter((e) => e.action === 'admin.offboarding_retried').length, 1,
+      '真重排 ⇒ 记一条 admin.offboarding_retried');
   } finally {
     await close();
   }
