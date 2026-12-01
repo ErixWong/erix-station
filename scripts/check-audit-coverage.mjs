@@ -61,12 +61,16 @@ const AUDIT_CALL = /\b(?:audit|auditBestEffort|writeUserCreatedAudit|record\w*Au
 const AUDIT_MARKER = /\/\/\s*audit:\s*\S/;
 // 委托标记：`// audit: delegated — <handler>`（破折号认 — / – / -）。捕获 handler 名。
 const DELEGATED_MARKER = /\/\/\s*audit:\s*delegated\s*(?:—|–|-)\s*([A-Za-z_$][\w$]*)/;
-// 「写信号」启发式判据（issue #986 片 C 二轮必修3）：**这只是一条启发式，不是完备判定**。
-//   判据从旧的「动词名单」改成「分支体里出现任何 await 模块函数调用（`await obj.method(`）或 `.query(`」
-//   —— 因为 `retryOnboarding` 这类不在旧动词表里却真写库。宁可要求作者标 `delegated`，
-//   也不放行一个可能写库的分支；`// audit: none` 因此只允许用在「体里只有校验/只读/抛错」的分支上。
-//   （副作用：纯只读却走 `pool.query('SELECT…')` 的分支也会被要求标 delegated/记审计——可接受，偏向红。）
-const MUTATION_SIGNAL = /\bawait\s+[A-Za-z_$][\w$]*\s*\.\s*[A-Za-z_$][\w$]*\s*\(|\.query\s*\(/;
+// 「read-only」标记（三轮必修3）：`// audit: read-only — <非空理由>`。LOOSE 用于发现（含缺理由的写错形式），严格式捕获理由。
+const READ_ONLY_MARKER_LOOSE = /\/\/\s*audit:\s*read-only/i;
+const READ_ONLY_MARKER = /\/\/\s*audit:\s*read-only\s*(?:—|–|-)\s*(\S[^\n]*)/;
+// 从分支体里提 `return handler(` / `return await handler(` 的同文件 handler 名（供只读核验追到委托体）。
+const RETURN_HANDLER = /\breturn\s+(?:await\s+)?([A-Za-z_$][\w$]*)\s*\(/g;
+// 「只读分支不得含写信号」判据（三轮必修3）：**启发式 + fail-closed**。一条标 read-only 的分支/其委托体里
+//   出现下列任一发端 ⇒ 它其实在写 ⇒ 红：成员访问信号（.query(/.execute(/docker./fs./fetch(/provisioner.）
+//   + 动词作为被调用名（<verb>( 或 .verb(，verb 取写动词表）。宁可多红，也不放行一个可能写库的分支。
+//   已知不可判形态（放行靠人保证）：动态方法名 `obj[name](…)`、拼出来的调用、以及只读路径里恰好拿这些动词做变量名。
+const READ_ONLY_WRITE_SIGNAL = /\.\s*(?:query|execute)\s*\(|\bdocker\s*\.|\bfs\s*\.|\bfetch\s*\(|\bprovisioner\s*\.|\b(?:onboard|offboard|retry|set|create|delete|update|rotate|revoke|reset|publish|retire|assign|unassign)\w*\s*\(/;
 // 路由头行（缩进 2 空格）：`if`/`const` + admin 路径 + `pathname ===` / `pathname.match`。
 const isRouteHead = (l) => /^  (if|const)\b/.test(l) && ADMIN_PATH.test(l) && /pathname\s*===|pathname\.match/.test(l);
 
@@ -331,23 +335,16 @@ function checkHttpRoutes(httpJs, fail, repoRoot) {
       continue;
     }
 
-    // b) 有审计调用 ⇒ 本分支被覆盖（hasAuditCall/AUDIT_CALL 在 code 视图上跑，注释里的
-    //    `/* auth.audit() */` 已被规范化掉 → 不算真调用，必修2）。
+    // b) 覆盖判定（三轮必修3）：写分支（POST/PUT/PATCH/DELETE）只接受——
+    //    ① 体内有审计调用；② 同文件 `delegated — handler`（上面 a) 已核验其体内有审计）；③ 审计发生在别处模块的人工断言标记；
+    //    以及“确为只读”的 `read-only — <理由>`（其零写信号由下面 2c 复核）。`// audit: none` 已从写分支移除（写方法天然变更）⇒ 命中即红。
     const hasMarker = AUDIT_MARKER.test(spanCmt);
     let covered = false;
-    if (AUDIT_CALL.test(spanCode)) covered = true;
-    else if (hasMarker) {
-      // `// audit: none` 只在「体里无任何 await 模块函数调用 / .query」时成立（必修3 新启发式，见头注）；
-      //   命中写信号 ⇒ 红（宁可要求标 delegated，也不放行一个可能写库的分支）。其它非 none 标记视为人工断言。
-      if (/\/\/\s*audit:\s*none\b/i.test(spanCmt)) {
-        const mut = spanCode.match(MUTATION_SIGNAL);
-        if (mut) {
-          fail(httpJs, i + 1, `本分支标 \`// audit: none\` 却含疑似状态写操作（\`${mut[0].trim()}\`）：none 只允许用于只有校验/只读/抛错的分支——写侧要么记审计、要么标 \`delegated\``);
-          continue;
-        }
-      }
-      covered = true; // none（无写信号）或其它人工断言 marker
-    }
+    if (AUDIT_CALL.test(spanCode)) covered = true;             // ① 分支体内真有审计调用
+    else if (/\/\/\s*audit:\s*none\b/i.test(spanCmt)) {
+      fail(httpJs, i + 1, `写方法分支（第 ${i + 1} 行，POST/PUT/PATCH/DELETE）不得标 \`// audit: none\`：写方法必然变更 ⇒ 要么在体内记审计、要么 \`delegated — <handler>\`（同文件可核验）、要么确为只读改用 \`read-only — <理由>\`；\`none\` 已从本闸的写分支移除`);
+      continue;
+    } else if (hasMarker) covered = true;                       // ③别处模块人工断言 / read-only（由 2c 复核）/ delegated 其它写法
 
     if (!covered) {
       if (!isIf) {
@@ -396,6 +393,39 @@ function checkHttpRoutes(httpJs, fail, repoRoot) {
     const body = findFunctionBody(lines, handler);
     if (!body) fail(httpJs, i + 1, `delegated 标记指向 ${handler}，但 http.js 里找不到 \`function ${handler}\``);
     else if (!hasAuditCall(lines.slice(body[0], body[1] + 1).join('\n'))) fail(httpJs, i + 1, `delegated 标记指向 ${handler}，但该函数体内没有审计调用`);
+  }
+
+  // 2c) `read-only` 标记核验（三轮必修3）：凡标 `// audit: read-only — <理由>` 的分支，其分支 span + 其
+  //     `return handle*(…)` 委托到的同文件 handler 体内，**不得出现任何写信号**（见 READ_ONLY_WRITE_SIGNAL 定义与头注）。
+  //     fail-closed：缺非空理由同样红；命中一个写信号就红，抓不到才放行。
+  //     已知不递归进非 `handle*` 的辅助函数（如 sendJson/verifyLiveCertificate）——动态/拼接调用靠人保证。
+  for (let i = 0; i < cmtLines.length; i++) {
+    if (!READ_ONLY_MARKER_LOOSE.test(cmtLines[i])) continue;
+    if (!READ_ONLY_MARKER.test(cmtLines[i])) {
+      fail(httpJs, i + 1, '标记 `// audit: read-only` 缺非空理由（须写成 `// audit: read-only — <为什么只读>`）——fail-closed，缺理由不放行');
+      continue;
+    }
+    // 锚到真正承载代码的行（marker 可能单独成行）：跳过规范化后为空的行（纯注释/空行）。
+    let anchor = i;
+    while (anchor < lines.length && lines[anchor].trim() === '') anchor++;
+    if (anchor >= lines.length) continue;
+    const roEnd = blockEnd(lines, anchor);
+    let scanned = lines.slice(anchor, roEnd + 1).join('\n');
+    // 追加：span 里 `return handle*(` 指向的同文件 handler 体（委托体一并核）。
+    RETURN_HANDLER.lastIndex = 0;
+    const seenH = new Set();
+    let hm;
+    while ((hm = RETURN_HANDLER.exec(scanned))) {
+      const h = hm[1];
+      if (seenH.has(h) || !/^handle[A-Z]/.test(h)) continue;
+      seenH.add(h);
+      const body = findFunctionBody(lines, h);
+      if (body) scanned += '\n' + lines.slice(body[0], body[1] + 1).join('\n');
+    }
+    const ws = scanned.match(READ_ONLY_WRITE_SIGNAL);
+    if (ws) {
+      fail(httpJs, i + 1, `标「audit: read-only」但分支体（含其委托 handler）出现写信号 ${ws[0].trim()}：这条分支其实在写 ⇒ 改真审计 / delegated，或去掉写操作后再声明只读`);
+    }
   }
 }
 

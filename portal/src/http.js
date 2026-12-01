@@ -2528,14 +2528,14 @@ async function handleAdminApi(req, res, ctx, url) {
     throw new HttpError(405, 'method_not_allowed', 'method not allowed');
   }
   if (pathname === '/api/admin/tls/verify') {
-    // audit: none — 只读校验当前证书有效性、不改任何状态（无状态变更 ⇒ 不记）。
-    if (req.method === 'POST') return handleAdminTlsVerify(req, res, ctx, session); // audit: none — 只读校验证书有效性，不改任何状态（handleAdminTlsVerify 不记账）
+    // 只读校验当前证书有效性、不改任何状态（无状态变更 ⇒ 不记）；正确性由下行 inline read-only 标记的零写信号判据保证。
+    if (req.method === 'POST') return handleAdminTlsVerify(req, res, ctx, session); // audit: read-only — 只读校验证书有效性、不改任何状态（handleAdminTlsVerify 不写库，闸核其体内零写信号）
     throw new HttpError(405, 'method_not_allowed', 'method not allowed');
   }
   // #456 M2：**解析但不落盘**（唯一允许的后端追加）。给「粘贴 → 抽出域名 → 确认后才装」的两步交互用。
   if (pathname === '/api/admin/tls/inspect') {
-    // audit: none — 只解析粘贴的证书文本、不落盘不改状态（#456 M2 唯一允许的只解析端点）。
-    if (req.method === 'POST') return handleAdminTlsInspect(req, res, ctx, session); // audit: none — 只解析粘贴的证书文本、不落盘不改状态（#456 M2 唯一允许的只解析端点）
+    // 只解析粘贴的证书文本、不落盘不改状态（#456 M2 唯一允许的只解析端点）；正确性由下行 inline read-only 标记的零写信号判据保证。
+    if (req.method === 'POST') return handleAdminTlsInspect(req, res, ctx, session); // audit: read-only — 只解析粘贴的证书文本、不落盘不改状态（handleAdminTlsInspect 不写库，闸核其体内零写信号）
     throw new HttpError(405, 'method_not_allowed', 'method not allowed');
   }
   if (pathname === '/api/admin/tls/rollback') {

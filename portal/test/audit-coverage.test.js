@@ -169,8 +169,8 @@ test('负向：模板拼接动作一律判失败（必修3）', () => {
     `模板动作应在第 4 行报错，实际：${JSON.stringify(errors)}`);
 });
 
-test('负向：// audit: none 盖住有写操作的分支 ⇒ 有 error（marker 非免死金牌）', () => {
-  // 新启发式判据（必修3）：体里出现 `await obj.method(` （svc.onboardThing）即视为可能写库 ⇒ 不许标 none。
+test('① 写分支（POST）标 // audit: none ⇒ 红（none 已从本闸写分支移除）', () => {
+  // 三轮必修3：写方法分支天然会变更 ⇒ none 已从写分支移除，命中即红（不再看体里有无写信号）。
   const http = [
     'async function handleAdminApi() {',
     "  const m = pathname.match(/^\\/api\\/admin\\/things$/);",
@@ -182,24 +182,24 @@ test('负向：// audit: none 盖住有写操作的分支 ⇒ 有 error（marker
     '}',
   ].join('\n');
   const { errors } = withTree({ 'http.js': http }, [entry('admin.thing_done')], {}, runChecks);
-  assert.ok(errors.some((e) => /none/.test(e) && /写操作/.test(e) && /http\.js:3:/.test(e)),
-    `none 盖写操作应报错并点名分支，实际：${JSON.stringify(errors)}`);
+  assert.ok(errors.some((e) => /none/.test(e) && /http\.js:3:/.test(e)),
+    `写分支标 none 应红并点名分支（第 3 行），实际：${JSON.stringify(errors)}`);
 });
 
-test('正向：// audit: none 用于确无写操作的分支 ⇒ 无 error', () => {
-  // 体里只有校验/抛错，无 `await obj.method(` 也无 `.query(` ⇒ none 合法。
+test('③ 只读分支（read-only + 只有校验/只读调用）⇒ 通过（零写信号）', () => {
+  // 三轮必修3：POST 写方法但确为只读 ⇒ 用 read-only 标记；体里只有校验/抛错/发送，零写信号 ⇒ 绿。
   const http = [
     'async function handleAdminApi() {',
     "  const m = pathname.match(/^\\/api\\/admin\\/things$/);",
     "  if (m && req.method === 'POST') {",
-    '    // audit: none — 只校验不改状态',
+    '    // audit: read-only — 只校验不改状态',
     "    if (!id) throw new HttpError(400, 'bad', 'bad');",
     '    return sendJson(res, 200, {});',
     '  }',
     '}',
   ].join('\n');
   const { errors } = withTree({ 'http.js': http }, [entry('admin.thing_done')], {}, runChecks);
-  assert.deepEqual(errors, [], `none 用于只读校验分支应全绿，实际：${JSON.stringify(errors)}`);
+  assert.deepEqual(errors, [], `read-only 且体里只有校验/只读调用应全绿，实际：${JSON.stringify(errors)}`);
 });
 
 // ── 二轮评审必修2/3 的固化负向测试（临时目录 + finally rmSync 由 withTree 保证）─────
@@ -255,20 +255,20 @@ test('③ POST || PATCH 外层只有 POST 分支审计 ⇒ 红（PATCH 未各自
     `POST||PATCH 只审计 POST 应判 PATCH 未覆盖，实际：${JSON.stringify(errors)}`);
 });
 
-test('④ 标 none 但体里调 pool.query( ⇒ 红（启发式写信号）', () => {
+test('② 只读分支（read-only）体里有写信号 return docker.removeContainer(id) ⇒ 红', () => {
+  // 三轮必修3：read-only 判据 = 分支体（含委托 handle* 体）零写信号；出现 docker. 即红。
   const http = [
     'async function handleAdminApi() {',
     "  const m = pathname.match(/^\\/api\\/admin\\/things$/);",
-    "  if (m && req.method === 'POST') {",
-    '    // audit: none — 假称不写库',
-    "    await ctx.pool.query('UPDATE t SET x = 1');",
+    "  if (m && req.method === 'GET') { // audit: read-only — 声称只读",
+    '    return docker.removeContainer(id);',
     '    return sendJson(res, 200, {});',
     '  }',
     '}',
   ].join('\n');
   const { errors } = withTree({ 'http.js': http }, [entry('admin.thing_done')], {}, runChecks);
-  assert.ok(errors.some((e) => /none/.test(e) && /写操作/.test(e) && /http\.js:3:/.test(e)),
-    `none 分支里 .query( 应被判疑似写操作，实际：${JSON.stringify(errors)}`);
+  assert.ok(errors.some((e) => /read-only/.test(e) && /http\.js:3:/.test(e)),
+    `read-only 分支含 docker. 写信号应红，实际：${JSON.stringify(errors)}`);
 });
 
 test('⑤ 三元写分支⇒红（不支持非 if 写分支）', () => {
