@@ -259,10 +259,20 @@ export async function listUsers(pool) {
   };
 }
 
-export async function writeUserCreatedAudit(pool, {
+/**
+ * 建用户 / 重激活的审计。**#986 片 A3：不再吞错**——旧 `.catch(() => {})` 会造出
+ * 「建号成功而账缺」（正是 #698 在 settings 上修掉、用户类一直漏的同一个病）。
+ *
+ * @param {{query: Function}} db **pool 或事务 client 皆可**（旧签名叫 `pool`，现改名 `db` 以明志）：
+ *   - CLI / 脚本（`createUser` 内 `deferAudit=false`）传 pool ⇒ 本函数自己发一条独立 INSERT；
+ *     写失败现在会向上抛（不再静默）。
+ *   - HTTP 建用户（`deferAudit=true`）由 `http.js` 在**同一事务 client 上、COMMIT 之前**调用 ⇒
+ *     审计 INSERT 失败连带用户 INSERT 一起 ROLLBACK（用户不存在），不再有「号在、账没」的窗口。
+ */
+export async function writeUserCreatedAudit(db, {
   actorId = null, login, fde_name, reactivated = false,
 } = {}) {
-  await pool.query(
+  await db.query(
     `INSERT INTO audit_log (actor_id, action, target, details) VALUES ($1, $2, $3, $4)`,
     [
       actorId,
@@ -270,7 +280,7 @@ export async function writeUserCreatedAudit(pool, {
       login,
       JSON.stringify({ login, fde_name, ...(reactivated ? { reactivated: true } : {}) }),
     ],
-  ).catch(() => {});
+  );
 }
 
 /**

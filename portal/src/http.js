@@ -2342,6 +2342,15 @@ async function handleAdminApi(req, res, ctx, url) {
           llm: llmSelection,
           previousTokenRef: previousGitHostId === gitHostId ? previousTokenRef : null,
         });
+        // #986 片 A3：建用户审计**挪进事务、COMMIT 之前**，用同一 client ⇒ 审计 INSERT 失败会连带
+        // 用户 INSERT 一起 ROLLBACK（用户不存在），消灭旧「COMMIT 后才写审计 + 吞错」造出的
+        // 「建号成功而账缺」窗口（与 #698 在 settings 上修的是同一个病）。
+        await admin.writeUserCreatedAudit(client, {
+          actorId: session.user.id,
+          login: created.user.login,
+          fde_name: created.user.fde_name,
+          reactivated: created.reactivated,
+        });
         await client.query('COMMIT');
       } catch (err) {
         await client.query('ROLLBACK').catch(() => {});
@@ -2349,12 +2358,6 @@ async function handleAdminApi(req, res, ctx, url) {
       } finally {
         client.release();
       }
-      await admin.writeUserCreatedAudit(ctx.pool, {
-        actorId: session.user.id,
-        login: created.user.login,
-        fde_name: created.user.fde_name,
-        reactivated: created.reactivated,
-      });
       // 创建与补绑各自只在对应响应下发种子（红线）；列表/其它端点永不回显。
       return sendJson(res, 201, { ...created, onboarding: onboardingStatus });
     }
