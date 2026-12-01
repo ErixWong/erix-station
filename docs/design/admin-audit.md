@@ -174,13 +174,13 @@
 
 ## 5. 原子性：三类写侧，三种口径（**待拍板 ①**）
 
-现状（**#986 片 A3：建、改已同事务；删的审计仍后置**）：配置类（类 1）已同事务；users 的**建**（`http.js` 建用户 handler 在同一 client 上调 `writeUserCreatedAudit` 后再 `COMMIT`，A3 已落地）与**改**（`admin.js` `updateUser` 自开 client：`BEGIN` → `SELECT … FOR UPDATE` 行锁 → UPDATE → 严格审计 `writeAuditOrThrow` → `COMMIT`，任一步失败 `ROLLBACK`；**本轮落地**）已同事务；users 的**删**（`deleteUser`）业务写（含 `enqueueOffboarding`）确实在一个 client 事务里、`COMMIT` 前完成，但**审计在 `COMMIT` 之后**以 `recordAdminAudit` 吞错落账——**不同事务**（下表写明）。网关类（类 3）是「后置写 + retry + `log.error`」。
+现状（**#986 片 A3：建、改已同事务；A4 四轮评审：删也已同事务**）：配置类（类 1）已同事务；users 的**建**（`http.js` 建用户 handler 在同一 client 上调 `writeUserCreatedAudit` 后再 `COMMIT`，A3 已落地）与**改**（`admin.js` `updateUser` 自开 client：`BEGIN` → `SELECT … FOR UPDATE` 行锁 → UPDATE → 严格审计 `writeAuditOrThrow` → `COMMIT`，任一步失败 `ROLLBACK`；**本轮落地**）已同事务；users 的**删**（`deleteUser`）业务写（含 `enqueueOffboarding`）本就在一个 client 事务里；**A4 四轮评审已把两笔审计也移进同一事务、`COMMIT` 之前**（offboarding 分支写 `admin.user_offboarding_started`、非 offboarding 分支写 `admin.user_disabled`，各分支内各自用 `writeAuditOrThrow`）——审计失败即整笔 `ROLLBACK`，用户仍是 active（下表写明）。网关类（类 3）是「后置写 + retry + `log.error`」。
 
 | 类 | 成员 | 口径 |
 |---|---|---|
 | **类 1 本地单行配置（已同事务，保持）** | upload_settings / platform_prompts / runtime_settings | `BEGIN` → 行锁 → upsert → 审计 → `COMMIT`；审计行数 ≠ 1 ⇒ `ROLLBACK` + 500。**调用方不得再补一笔** |
 | **类 2 本地 DB 写** | git_hosts / macro_templates / users 的建、改（删见下行） | 审计与业务写进**同一个 client 事务**。**建**（**#986 A3 已落地**）：`admin.createUser` 的 `deferAudit` 保留（建用户跨多表且要拿 `previousTokenRef`），`http.js` 建用户 handler 在同一 client 上调 `writeUserCreatedAudit`（签名改 `db`＝pool 或 client、去 `.catch` 不再吞错）后再 `COMMIT`，审计失败即 `ROLLBACK`。**改**（**本轮落地**）：`updateUser` 自开 client，`BEGIN` → `SELECT … FOR UPDATE`（行锁，并发 PATCH 串行、`from` 不再过期）→ UPDATE → `writeAuditOrThrow`（严格写、不吞错）→ `COMMIT`，任一步失败 `ROLLBACK` 并抛；`admin.user_last_admin_confirmed` 同事务同严格。 |
-| **类 2′ 删用户（业务同事务、审计后置）** | `deleteUser`（`DELETE /api/admin/users/:id`） | 业务写**已在一个 client 事务内**：`BEGIN` → `SELECT … FOR UPDATE` → `enqueueOffboarding(client)`（`fde_offboarding` 行随本次 `COMMIT` 提交）→ 禁用/撤会话/撤 token/撤 grant → `COMMIT`。**但**审计 `admin.user_offboarding_started` / `admin.user_disabled` 在 **`COMMIT` 之后**用 `recordAdminAudit`（吞错）落——**不同事务**（失败即「已禁用而账缺」，但下线是可观测的、`fde_offboarding` 行已在，所以暂后置）。若要收到与建/改同档，需把它换成 `writeAuditOrThrow` 并进 `COMMIT` 前——**本轮未做**（评审只必修建/改）。 |
+| **类 2′ 删用户（业务与审计同事务，A4 四轮评审已收档）** | `deleteUser`（`DELETE /api/admin/users/:id`） | 业务写与审计**同在**一个 client 事务：`BEGIN` → `SELECT … FOR UPDATE`（行锁）+ 末位 admin 的 `pg_advisory_xact_lock` → `enqueueOffboarding(client)`（`fde_offboarding` 行随本次 `COMMIT` 提交）→ 禁用/撤会话/撤 token/撤 grant → **在各自分支内用 `writeAuditOrThrow` 写审计（offboarding 分支只写 `admin.user_offboarding_started`、非 offboarding 分支只写 `admin.user_disabled`）→ `COMMIT`**。任一步（含审计 INSERT）失败即 `ROLLBACK` 并抛 ⇒ 用户仍是 active，不再「已禁用而账缺」（旧写法是 `COMMIT` 后 `recordAdminAudit` 吞错，**本轮已改**）。真库实证见 `audit-user-writes-real-db.test.js`：`ALTER TABLE audit_log ADD CONSTRAINT … CHECK (action <> 'admin.user_disabled')` 让审计必失败 ⇒ `deleteUser` 抛错且 `status` 仍是 `active`。 |
 | **类 3 远端网关（无法同事务）** | llm providers / models / block-unblock / budget | 远端已成 → 本地审计一条。**失败 retry 1 次，仍失败记 `log.error('audit_write_failed', {action, target})` 并继续返回成功**（远端已生效，回滚不了）。这是**唯一**允许「已生效而账可能缺」的类别，且必须留 error 级日志，不再 `.catch(() => {})` 静默 |
 
 **为什么类 3 不 fail-closed**：网关侧改动已经生效，回 500 会让管理员以为没改成、反复重试（provider 名唯一约束会撞）。
@@ -197,6 +197,14 @@
 改删现也同事务」——对**改**而言当时是假的。现：`updateUser` 自开 `client`，`BEGIN` → `SELECT … FOR UPDATE`（行锁串行）→ UPDATE
 → `writeAuditOrThrow`（严格写、不吞错）→ `COMMIT`，失败 `ROLLBACK` 并抛。真库实证：`audit-user-writes-real-db.test.js` 里让
 `admin.user_updated` 的审计 INSERT 必失败 ⇒ `updateUser` 抛错且 `mail_otp_enabled` 仍是旧值（真库上「改」确实随 `ROLLBACK` 回滚）。
+
+**末位 active admin 不变量与 advisory lock 的覆盖范围（A4 四轮评审现状声明，非本单修）**：`updateUser`（降级/停用）与
+`deleteUser`（停用）共用同一把全局事务级 `pg_advisory_xact_lock`（`admin.js` 的 `LAST_ADMIN_LOCK_KEY=74452313`），串行「会让
+ active admin 集合变小」的写，配合锁内 count 的 `last_admin` 护栏，保证「至少留一名 active admin」不被这两条管理台路径
+并发清零。**但这把锁目前只覆盖这两条路径**：`provisioner.js`（自动开通/对齐写 `users.status`/`role`）、`git-credential.js`
+（重置凭据可能停用/降级目标）、`offboarding.js`（下线流水将用户置非 active）这三条自动路径同样能把用户移出 active admin
+集合，却**尚未取这把锁**——跨路径仍可并发把集合清零。本单只记录该缺口、不接这三条入锁；**接入由 issue #1001 承接**（谁还没
+接入：provisioner / git-credential / offboarding）。在此之前，「全平台都守住了末位 admin」这句话并不成立。
 
 ---
 

@@ -28,6 +28,16 @@ export class AdminError extends Error {
 // 因为它们争的是同一条全局不变量「至少留一名 active admin」。与仓内既有先例同形（
 // ipam.js 的 `IPAM_LOCK_KEY=74452312` / migrate.js 的 `MIGRATION_LOCK_KEY=74452311`），本键取
 // 下一个未占用的 74452313，不撞既有键位。
+//
+// ⚠ 锁的覆盖范围（四轮评审必修1，**现状声明、非本单修**）：这把锁目前**只覆盖管理台的
+// `updateUser` / `deleteUser` 两条路径**（它们会把一名 active admin 踢出集合）。**还有三条自动路径
+// 同样能把用户移出 active admin 集合却尚未取这把锁**：
+//   • `git-credential.js`（重置凭据时可能停用/降级目标）、
+//   • `provisioner.js`（自动开通/对齐时写 users.status/role）、
+//   • `offboarding.js`（下线流水将用户置非 active）。
+// 这三条与上述两条争的是**同一条**全局不变量，却不走同一把锁 ⇒ 跨路径仍可并发把集合清零。
+// 本单只记录这个缺口、不接这三条入锁；**接入由 issue #1001 承接**（谁还没接入：provisioner /
+// git-credential / offboarding；issue 号：#1001）。
 const LAST_ADMIN_LOCK_KEY = 74452313;
 
 const safeUser = (row) => ({
