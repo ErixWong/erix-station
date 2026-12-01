@@ -3886,6 +3886,13 @@ markdown 渲染器，`null` 会渲染成字面量 "null"）。`slug` 形状不�
 `tools_cache` 的用途有两个：`deferred` 档让模型先「按需检索」到工具名再调网关；管理台/用户面显示
 「这个 server 有几个工具、分别叫什么」。它是**缓存**（可被下一次 `list` 覆盖），不是真相源。
 
+> **issue #981 ⑤（`recordToolsCache` 的并发语义）**：`manifest` 里新增单调计数器 `tools_cache_gen`
+> （jsonb 存字符串化整数，缺省视为 `0`）。hub 惰性回填在 `listTools` **之前**读代号，写时带
+> `WHERE COALESCE(manifest->>'tools_cache_gen','0') = $expected` 且 SET 里 +1；代号已变 ⇒ 放弃写
+> （`{written:false, reason:'stale'}`，不抛），避免旧结果覆盖新结果（先提交的赢）。本端点（runner 主动
+> 上报）无 expected 代号 ⇒ **无条件写但仍 +1**，让后续回填的 CAS 正确失效。响应体新增 `written`（及
+> 落空时的 `reason`）；旧调用方只用 `slug`/`tools` 时不受影响（additive）。
+
 - 鉴权：per-container token（`X-Station-Token`，与其它 `/api/internal/*` 同一条中间件）；
   **FDE 身份只从 token 推出**，不接受 query/body 指定 ⇒ 拿不到别人的槽值。
 - 槽值解析失败（缺 key / 解密失败 / 条目被停用）**不让 run 死**：降级成「这台 FDE 一个 MCP 都没有」
