@@ -2932,11 +2932,12 @@ async function handleAdminApi(req, res, ctx, url) {
     if (req.method === 'PUT') {
       requireJson(req);
       const body = await readJsonBody(req);
-      // 旧额度：先读一次 DB 真相（getFdeBudget 的 budget_usd/budget_period 取自 fde_llm_bindings）。
-      // 容错：只为审计取旧值，若网关 keyInfo 偶发抖动读失败不阻断 PUT（setFdeBudget 才是权威写）⇒ previous_* 退 null。
+      // 旧额度：**只读本地 DB**（`getFdeBudgetFromDb`）——审计取旧值**不许**打网关：
+      // `getFdeBudget` 会 keyInfo，既为记一笔账多一次 LiteLLM 调用，又会在网关抖动时把已知的
+      // DB 旧值记成 null（而 null 又跟「不限额」同形）。无用户 / 无 binding ⇒ null（不抛）。
       let prevQuota = null;
       try {
-        prevQuota = await llm.getFdeBudget(ctx.pool, { fdeName, gateway: ctx.llmGateway });
+        prevQuota = await llm.getFdeBudgetFromDb(ctx.pool, { fdeName });
       } catch { prevQuota = null; }
       // 额度/周期直接交给 setFdeBudget 校验（金额：null 或 ≤ 上限的有限正数；周期：白名单 '1d'/'1mo'）；
       // 非法值⇒ LlmError validation_failed→ 400。budget_period 缺省⇒ setFdeBudget 内部默认 '1mo'。
@@ -2948,7 +2949,7 @@ async function handleAdminApi(req, res, ctx, url) {
       });
       // §5：budget 的真相在本地 DB（`fde_llm_bindings`），但写的时候要同步 LiteLLM 侧（那一步失败会抛、整个 PUT 失败）
       // ⇒ 它**不是**类 1 的「同事务回滚」形状：审计写在 `setFdeBudget` 成功之后即可，用 auditBestEffort（不额外造事务）。
-      // details 新旧值都可读（金额非凭据），previous_* 取自上面的 prevQuota（读不到则 null）。
+      // details 新旧值都可读（金额非凭据），previous_* 取自上面的 prevQuota（DB 真相；无 binding 则 null）。
       await auth.auditBestEffort(ctx.pool, ctx.log, {
         actorId: session.user.id,
         action: ACTIONS.ADMIN_LLM_BUDGET_UPDATED,
