@@ -3335,10 +3335,12 @@ async function handleAdminAudit(req, res, ctx, url, session) {
     }
   }
   params.push(limit);
+  // 必修2：拆出 whereSql，避免「模板里再嵌模板」（本闸规范化器对模板套模板判红，宁可拆也不留歧义）。
+  const whereSql = where.length ? `WHERE ${where.join(' AND ')}\n` : '';
   const sql = `SELECT a.id, a.ts, a.actor_id, u.login AS actor_login, a.action, a.target, a.details
 FROM audit_log a
 LEFT JOIN users u ON u.id = a.actor_id
-${where.length ? `WHERE ${where.join(' AND ')}\n` : ''}ORDER BY a.id DESC
+${whereSql}ORDER BY a.id DESC
 LIMIT $${params.length}`;
 
   const result = await ctx.pool.query(sql, params);
@@ -3353,7 +3355,9 @@ LIMIT $${params.length}`;
 
 /** action/target 前缀的 LIKE 转义：转义 `\ % _` 三个元字符后追加 `%`（action 与 target 共用这一条口径）。 */
 function escapeLikePrefix(raw) {
-  return `${String(raw).replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
+  // 必修2：用字符串拼接代替「模板套模板」（`\\${c}`），本闸规范化器对嵌套模板判红；语义等价（反斜杠 + 被转义字符）。
+  const escaped = String(raw).replace(/[\\%_]/g, (c) => '\\' + c);
+  return `${escaped}%`;
 }
 
 /**

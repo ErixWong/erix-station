@@ -21,6 +21,16 @@
 //   都在 normalize() 把「注释 + 字符串 + 模板字面量的内容」替成等长空白（保留换行）后的文本上跑。
 //   ⇒ 注释里写 `async function handleFoo(` / `auth.audit(` 不能骗过闸；块注释/模板串/字符串里的花括号不能扰动 blockEnd。
 //
+// **fail-closed 立场（三轮必修2）**：规范化器**遇到无法安全判定的构造就判红**（退出码 1 + 点名 `file:line` + 说明
+//   「本闸无法安全解析此文件，请人工核对或简化写法」），绝不「猜一个结果继续跑」——**宁可红不可假绿**是本闸的底线。
+//   已知会判红的三种无法安全解析形态：
+//     ① 正则字面量 vs 除号：`/` 既不能归一到「确定是正则」（文件首 / 运算符后 / 关键字 `return`·`typeof`·`in`… 后）、
+//        也不能归一到「确定是除号」（值/串/正则/模板之后、`)`·`]`、普通标识符或数字）时 ⇒ 判红。
+//        （关键字表专门消除 `return /['}]/` 这类歧义：旧规则会把 `'` 当字符串起点、级联清空大片代码。）
+//     ② 模板里再嵌模板（`${ … \`…\` … }`）：替换扫描到 `${}` 内出现反引号 ⇒ 判红，请拆成变量或简化写法。
+//     ③ 花括号在归一化文本里不配平（某行越负 / 收尾非 0，多半是上述漏网构造外泄了 `}`）⇒ 判红。
+//   普通注释 / 字符串 / 不含嵌套的模板仍按现有逻辑正常规范化（保留既有正确路径）。
+//
 // **写信号 = 启发式判据**（非完备判定）：判「一个标 `// audit: none` 的分支是否真可能写库」用的是
 //   「分支体里是否出现 `await <obj>.<method>(` 或 `.query(`」这条启发式——宁可要求你标 `delegated`，
 //   也不放行一个可能写库的分支（`retryOnboarding` 就是旧动词名单漏网、逼出这条改动的例子）。
@@ -104,13 +114,31 @@ function hasAuditCall(text) {
 //   选项：keepLineComment（保留行注释，供 marker 扫描）、blankStrings=false（保留单/双引号串内容，
 //   供方法字面量 'POST' 与路由头 '/api/admin' 可见）、blankTemplates=false（保留模板内容，供动作名扫描）。
 //   正则字面量**原样拷贝**（其中可能有 `[",\r\n]` 这类引号，若误入字符串模式会级联清空大片代码）。
+// fail-closed：规范化器遇到「无法安全判定的构造」就抛错（不再猜一个结果继续跑），由调用方转成「本闸无法安全解析」红。
+class NormalizeError extends Error {
+  constructor(msg, index) { super(msg); this.name = 'NormalizeError'; this.index = index; }
+}
+
+// 正则关键字：这些词之后出现的 `/` 必是正则（如 `return /['}]/`、`typeof /x/.test`）；而普通标识符/数字之后的 `/` 才是除号。
+// 有了这张表，`return /['}]/` 里的 `'` / `}` 不会因「把 `/` 误当除号 → 把 `'` 误当字符串起点」而级联清空大片代码。
+const REGEX_KEYWORDS = new Set(['return', 'typeof', 'instanceof', 'in', 'of', 'new', 'delete', 'void', 'throw', 'case', 'do', 'else', 'yield', 'await']);
+
 function normalize(src, { keepLineComment = false, blankStrings = true, blankTemplates = true } = {}) {
   const REGEX_AFTER = new Set(['(', '{', '}', '[', ',', ';', ':', '=', '!', '&', '|', '?', '<', '>', '+', '-', '*', '%', '~', '^']);
   const out = [];
   const n = src.length;
   let i = 0;
-  let prev = undefined; // 上一个非空白实质字符（'value' = 刚结束一个值/串，之后 `/` 当除法）
-  const regexAllowed = (p) => p === undefined || (p !== 'value' && REGEX_AFTER.has(p));
+  let prev = undefined;   // 上一个非空白实质字符（'value' = 刚结束一个值/串，之后 `/` 当除法）
+  let lastWord = '';      // 紧接 prev 的标识符词（仅当 prev 是标识符字符时有意义），用于关键字感知
+  // 归一到「确定是正则」：undefined(文件首) / REGEX_AFTER(运算符或开括号) / 关键字后的标识符。
+  // 归一到「确定是除号」：'value'(刚结束值/串/正则/模板) / 普通标识符或数字 / ')' / ']'。
+  const regexAllowed = (p, word) => {
+    if (p === undefined) return true;
+    if (p === 'value') return false;
+    if (REGEX_AFTER.has(p)) return true;
+    if (/[\w$]/.test(p)) return REGEX_KEYWORDS.has(word);
+    return false;                                  // ')' / ']' 等：保守当除号（与旧行为一致）
+  };
   while (i < n) {
     const c = src[i];
     const d = src[i + 1];
@@ -125,7 +153,7 @@ function normalize(src, { keepLineComment = false, blankStrings = true, blankTem
       if (i < n) { out.push(' '); out.push(' '); i += 2; }
       continue;                                                    // prev 不变
     }
-    if (c === '/' && regexAllowed(prev)) {                         // 正则字面量：原样拷贝（不让内部引号触发字符串模式）
+    if (c === '/' && regexAllowed(prev, lastWord)) {              // 正则字面量：原样拷贝（不让内部引号触发字符串模式）
       out.push(c); i++;
       let inClass = false;
       while (i < n) {
@@ -138,7 +166,7 @@ function normalize(src, { keepLineComment = false, blankStrings = true, blankTem
         out.push(rc); i++;
       }
       while (i < n && /[gimsuy]/.test(src[i])) { out.push(src[i]); i++; } // 标志位
-      prev = 'value';
+      prev = 'value'; lastWord = '';
       continue;
     }
     if (c === '"' || c === "'") {                                  // 单/双引号串
@@ -149,26 +177,70 @@ function normalize(src, { keepLineComment = false, blankStrings = true, blankTem
         out.push(blankStrings ? ' ' : src[i]); i++;
       }
       if (i < n) { out.push(src[i]); i++; }
-      prev = 'value';
+      prev = 'value'; lastWord = '';
       continue;
     }
     if (c === '`') {                                               // 模板字面量
-      if (!blankTemplates) {                                       // 保留内容：整段原样拷（包括 ${...}）
+      if (!blankTemplates) {                                       // 保留内容：整段原样拷（包括 ${...}），不在此判嵌套
         out.push(c); i++;
         while (i < n) { if (src[i] === '\\') { out.push(src[i]); out.push(i + 1 < n ? src[i + 1] : ''); i += 2; continue; } if (src[i] === '`') { out.push('`'); i++; break; } out.push(src[i]); i++; }
-        prev = 'value'; continue;
+        prev = 'value'; lastWord = ''; continue;
       }
-      out.push('`'); i++;                                          // 空白整段（含 ${...}），只留反引号与换行
-      while (i < n && src[i] !== '`') {
-        if (src[i] === '\\') { out.push(' '); if (i + 1 < n) out.push(' '); i += 2; continue; }
-        out.push(src[i] === '\n' ? '\n' : ' '); i++;
+      // 空白整段，但**替换感知**：`${...}` 里的花括号被吃掉不外泄（否则 blockEnd 会提前收块）；
+      //   `${...}` 内再正确跳过字符串/注释/正则；一旦碰到反引号 ⇒ 「模板套模板」⇒ 本闸无法安全判定 ⇒ 判红。
+      const tplStart = i;
+      out.push('`'); i++;
+      let braceDepth = 0;   // >0 ⇒ 处于 ${...} 内（这段当代码处理）
+      let closed = false;
+      let tprev = undefined; let tword = '';
+      while (i < n) {
+        const tc = src[i]; const td = src[i + 1];
+        if (tc === '\\') { out.push(' '); if (i + 1 < n) out.push(' '); i += 2; continue; }
+        if (braceDepth === 0) {
+          if (tc === '`') { out.push('`'); i++; closed = true; break; }                 // 真正的模板收尾
+          if (tc === '$' && td === '{') { out.push(' '); out.push(' '); i += 2; braceDepth = 1; tprev = '{'; tword = ''; continue; }
+          out.push(tc === '\n' ? '\n' : ' '); i++; continue;                            // 模板文本字符（空白化）
+        }
+        // —— ${...} 内部（代码）——
+        if (tc === '`') {                                                              // 模板套模板 ⇒ fail-closed
+          throw new NormalizeError('本闸无法安全解析此文件：模板字面量里嵌套了模板（`${ … \`…\` … }`）——请拆成变量或简化写法', tplStart);
+        }
+        if (tc === '{') { out.push(' '); braceDepth++; i++; tprev = '{'; tword = ''; continue; }
+        if (tc === '}') { out.push(' '); braceDepth--; i++; tprev = '}'; tword = ''; continue; }
+        if (tc === '/' && td === '/') { while (i < n && src[i] !== '\n') { out.push(' '); i++; } continue; }
+        if (tc === '/' && td === '*') { out.push(' '); out.push(' '); i += 2; while (i < n && !(src[i] === '*' && src[i + 1] === '/')) { out.push(src[i] === '\n' ? '\n' : ' '); i++; } if (i < n) { out.push(' '); out.push(' '); i += 2; } continue; }
+        if (tc === '/' && regexAllowed(tprev, tword)) {                                // ${} 内的正则：整段空白，防内部引号/花括号扰动
+          out.push(' '); i++;
+          let rcls = false;
+          while (i < n) {
+            const rc = src[i];
+            if (rc === '\\') { out.push(' '); if (i + 1 < n) out.push(' '); i += 2; continue; }
+            if (rc === '[') { rcls = true; out.push(' '); i++; continue; }
+            if (rc === ']') { rcls = false; out.push(' '); i++; continue; }
+            if (rc === '\n') break;
+            if (rc === '/' && !rcls) { out.push(' '); i++; break; }
+            out.push(rc === '\n' ? '\n' : ' '); i++;
+          }
+          while (i < n && /[gimsuy]/.test(src[i])) { out.push(' '); i++; }
+          tprev = 'value'; tword = '';
+          continue;
+        }
+        if (tc === '"' || tc === "'") {                                               // ${} 内的字符串：整段空白
+          out.push(' '); i++;
+          while (i < n && src[i] !== tc) { if (src[i] === '\\') { out.push(' '); if (i + 1 < n) out.push(' '); i += 2; continue; } out.push(src[i] === '\n' ? '\n' : ' '); i++; }
+          if (i < n) { out.push(' '); i++; }
+          tprev = 'value'; tword = ''; continue;
+        }
+        out.push(tc === '\n' ? '\n' : ' ');
+        if (!/\s/.test(tc)) { tprev = tc; tword = /[\w$]/.test(tc) ? tword + tc : ''; }
+        i++;
       }
-      if (i < n) { out.push('`'); i++; }
-      prev = 'value';
+      if (!closed) throw new NormalizeError('本闸无法安全解析此文件：模板字面量未闭合', tplStart);
+      prev = 'value'; lastWord = '';
       continue;
     }
     out.push(c);
-    if (!/\s/.test(c)) prev = c;
+    if (!/\s/.test(c)) { prev = c; lastWord = /[\w$]/.test(c) ? lastWord + c : ''; }
     i++;
   }
   return out.join('');
@@ -197,9 +269,29 @@ function checkHttpRoutes(httpJs, fail, repoRoot) {
   //   cond = 注释+模板规范化、留字符串 → method 比较 / admin 域判定（'POST'、'/api/admin' 可见）
   //   code = 注释+字符串+模板全规范化 → 花括号配对 / 审计调用 / 写信号 / 函数体
   //   cmt  = 仅规范化块注释与字符串/模板、留行注释 → marker（marker 就是行注释）
-  const condLines = normalize(src, { blankStrings: false, blankTemplates: true }).split('\n');
-  const lines     = normalize(src, { blankStrings: true,  blankTemplates: true }).split('\n');
-  const cmtLines  = normalize(src, { keepLineComment: true, blankStrings: true, blankTemplates: true }).split('\n');
+  let condLines, lines, cmtLines;
+  try {
+    condLines = normalize(src, { blankStrings: false, blankTemplates: true }).split('\n');
+    lines     = normalize(src, { blankStrings: true,  blankTemplates: true }).split('\n');
+    cmtLines  = normalize(src, { keepLineComment: true, blankStrings: true, blankTemplates: true }).split('\n');
+  } catch (e) {
+    // fail-closed：规范化器遇到无法安全判定的构造（嵌套模板 / 未闭合）抛错 ⇒ 点名 file:line 并红，不猜结果继续跑。
+    if (e instanceof NormalizeError) { fail(httpJs, lineOf(src, e.index), e.message); return; }
+    throw e;
+  }
+
+  // fail-closed（花括号）：整档归一化文本必须在任一行都不越负、收尾归零；否则说明有某种无法安全解析的构造漏了括号（如 blockEnd 提前收块）⇒ 判红，绝不带着可疑结构继续。
+  {
+    let depth = 0; let negLine = 0;
+    for (let k = 0; k < lines.length && !negLine; k++) {
+      for (const ch of braceCode(lines[k])) {
+        if (ch === '{') depth++;
+        else if (ch === '}') { depth--; if (depth < 0) { negLine = k + 1; break; } }
+      }
+    }
+    if (negLine) { fail(httpJs, negLine, '本闸无法安全解析此文件：归一化文本里花括号配平失败（出现多余的 `}` ⇒ 多半是某种无法安全解析的构造漏了括号）——请人工核对或简化写法'); return; }
+    if (depth !== 0) { fail(httpJs, lines.length, `本闸无法安全解析此文件：归一化文本整体花括号不配平（收尾深度 ${depth}）——请人工核对或简化写法`); return; }
+  }
 
   // 1) 收集所有 admin 路由块 [start,end]（路由头在 cond 视图上判，'/api/admin' 可见）。
   const adminRows = new Set();
@@ -335,7 +427,14 @@ function scanSourceForActions(srcDir, KNOWN, actionConsts, fail) {
     const raw = fs.readFileSync(file, 'utf8');
     // 必修2：“在一切分析之前先规范化”——这里只剔注释（块+行），保留字符串与模板（动作名就写在字符串里、
     //   模板动作拒绝靠模板原文）。这样 `/* action:'x.y' */` 这类注释里的示例不会被当实参。
-    const text = normalize(raw, { blankStrings: false, blankTemplates: false });
+    let text;
+    try {
+      text = normalize(raw, { blankStrings: false, blankTemplates: false });
+    } catch (e) {
+      // 该模式（保留模板原文）理论上不抛；防御性兜住 NormalizeError ⇒ 转成“无法安全解析”红，不拖成崩溃。
+      if (e instanceof NormalizeError) { fail(file, lineOf(raw, e.index), e.message); continue; }
+      throw e;
+    }
     const checkConcrete = (name, at) => {
       referenced.add(name);
       if (!KNOWN.has(name)) fail(file, lineOf(text, at), `动作名 ${name} 未在 audit-actions.js 登记`);

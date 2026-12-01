@@ -283,3 +283,33 @@ test('⑤ 三元写分支⇒红（不支持非 if 写分支）', () => {
   assert.ok(errors.some((e) => /http\.js:3:/.test(e) && (/三元/.test(e) || /非 `if`/.test(e))),
     `三元写分支应被显式拒绝，实际：${JSON.stringify(errors)}`);
 });
+
+// ── 三轮必修2（fail-closed）：无法安全解析的源码必须判红，绝不猜一个结果继续跑 ─────
+
+test('⑥ 模板里嵌套模板（${} 内再套模板）⇒ 无法安全解析 ⇒ 红', () => {
+  const http = [
+    'async function handleAdminApi() {',
+    "  const m = pathname.match(/^\/api\/admin\/things$/);",
+    '  if (m) {',
+    '    const t = `outer ${`inner } text`} tail`;',
+    '    return sendJson(res, 200, {});',
+    '  }',
+    '}',
+  ].join('\n');
+  const { errors } = withTree({ 'http.js': http }, [entry('admin.thing_done')], {}, runChecks);
+  assert.ok(errors.some((e) => /无法安全解析/.test(e) && /模板/.test(e)),
+    `嵌套模板应报「无法安全解析」，实际：${JSON.stringify(errors)}`);
+});
+
+test('⑧ 归一化文本里花括号不配平（多余的 `}`）⇒ 无法安全解析 ⇒ 红', () => {
+  // 一个结构上多一个 `}` 的小文件（归一化后收尾深度不为 0）。
+  const http = [
+    'async function handleAdminApi() {',
+    "  const m = pathname.match(/^\/api\/admin\/things$/);",
+    '  if (m) { return sendJson(res, 200, {}); } }',
+    '}',
+  ].join('\n');
+  const { errors } = withTree({ 'http.js': http }, [entry('admin.thing_done')], {}, runChecks);
+  assert.ok(errors.some((e) => /无法安全解析/.test(e)),
+    `花括号不配平应报「无法安全解析」，实际：${JSON.stringify(errors)}`);
+});
