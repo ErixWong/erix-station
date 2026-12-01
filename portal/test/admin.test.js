@@ -1840,3 +1840,49 @@ test('#986 A3 建用户审计与用户 INSERT 同事务：审计 INSERT 失败 �
     await close();
   }
 });
+
+// ---- #986 A3（评审 MERGE_NO 必修）：updateUser 必须在事务里（行锁 + 严格审计同事务）----
+
+// 从完整语句流水里按谓词取首次出现的下标（没有 ⇒ -1）。
+// AdminPool.query 在顶部无条件把每一条进来的语句（含 BEGIN/COMMIT/ROLLBACK）推进 sqlLog，
+// 而 updateUser 现在走 client（base connect 内部调 this.query）⇒ 事务语句也在这一条流水里。
+const firstIdx = (sqlLog, pred) => sqlLog.findIndex(({ sql }) => pred(sql));
+
+test('#986 A3 updateUser SQL 顺序：BEGIN → SELECT … FOR UPDATE → UPDATE → INSERT INTO audit_log → COMMIT', async () => {
+  const pool = new AdminPool();
+  await updateUser(pool, FDE_USER.id, { mail_otp_enabled: true }, { actorId: ADMIN.id });
+  const log = pool.sqlLog;
+  const begin = firstIdx(log, (s) => s.trim() === 'BEGIN');
+  const lock = firstIdx(log, (s) => /FROM users WHERE id = \$1\s+FOR UPDATE\b/.test(s));
+  const upd = firstIdx(log, (s) => s.includes('WITH updated AS') && s.includes('UPDATE users SET'));
+  const audit = firstIdx(log, (s) => s.includes('INSERT INTO audit_log'));
+  const commit = firstIdx(log, (s) => s.trim() === 'COMMIT');
+  assert.ok(begin >= 0, '必须发 BEGIN');
+  assert.ok(lock >= 0, '审计 before 的那条 SELECT 必须带 FOR UPDATE（行锁）');
+  assert.ok(upd >= 0, '必须发 UPDATE');
+  assert.ok(audit >= 0, '必须发 INSERT INTO audit_log');
+  assert.ok(commit >= 0, '必须发 COMMIT');
+  assert.ok(begin < lock && lock < upd && upd < audit && audit < commit,
+    `事务顺序必须 BEGIN→锁→写→审计→COMMIT，实际下标 begin=${begin} lock=${lock} update=${upd} audit=${audit} commit=${commit}`);
+});
+
+test('#986 A3 updateUser 失败注入：审计 INSERT 抛 ⇒ updateUser 抛错且 ROLLBACK 被调用（无 COMMIT）', async () => {
+  const pool = new AdminPool();
+  pool.failAudit = true; // base fake：INSERT INTO audit_log 在事务里注入失败
+  try {
+    await assert.rejects(
+      () => updateUser(pool, FDE_USER.id, { mail_otp_enabled: true }, { actorId: ADMIN.id }),
+      /audit_log 写入失败/,
+      '审计写失败必须向上抛（不再吞错）',
+    );
+  } finally {
+    pool.failAudit = false;
+  }
+  const log = pool.sqlLog;
+  assert.ok(firstIdx(log, (s) => s.trim() === 'BEGIN') >= 0, '事务已 BEGIN');
+  assert.ok(firstIdx(log, (s) => /FROM users WHERE id = \$1\s+FOR UPDATE\b/.test(s)) >= 0, '已拿到行锁');
+  assert.ok(firstIdx(log, (s) => s.includes('WITH updated AS') && s.includes('UPDATE users SET')) >= 0, '已发 UPDATE');
+  assert.ok(firstIdx(log, (s) => s.includes('INSERT INTO audit_log')) >= 0, '已尝试写审计');
+  assert.ok(firstIdx(log, (s) => s.trim() === 'ROLLBACK') >= 0, '审计失败必须 ROLLBACK');
+  assert.equal(firstIdx(log, (s) => s.trim() === 'COMMIT'), -1, '审计失败 ⇒ 绝不能有 COMMIT');
+});
