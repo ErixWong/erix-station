@@ -5948,9 +5948,10 @@ async function handleForwardAuth(req, res, ctx) {
   const accessControlRequestMethod = req.headers['access-control-request-method'] ?? null;
 
   // #677 P3 第五批：预览会话 TTL 现在是**可热改的运行时旋钮**（`preview.session_ttl_seconds`）。
-  // 与第二批签票同口径：**同一请求只现读一次**，下面透传给 authorizeForwardAuth（算 expires_at）
-  // 与两处 Set-Cookie（算 Max-Age）——会话真到期与 cookie Max-Age 必须同源，否则界面 cookie 还
-  // 没过期但库内已过期（或反之）。`readPreviewSessionTtlSeconds` 带 5s 缓存 + 同池在飞合并。
+  // 与第二批签票同口径：**同一请求只现读一次**，透传给 authorizeForwardAuth → `preview.js` 算库内
+  // `expires_at`。#997：预览 cookie 是会话 cookie（不发 `Max-Age`），所以这里只剩 `expires_at` 一个
+  // 消费点——原来那句「cookie 与库内到期必须同源」在 cookie 不带倒计时之后自动成立。
+  // `readPreviewSessionTtlSeconds` 带 5s 缓存 + 同池在飞合并。
   const sessionTtlSeconds = await runtimeSettings.readPreviewSessionTtlSeconds({
     pool: ctx.pool, config: ctx.config, log: ctx.log,
   });

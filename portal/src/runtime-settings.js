@@ -401,9 +401,10 @@ export function validateAutoTitleMinNew(value) {
 }
 
 // --- preview.session_ttl_seconds 专用闸（P3 第五批：预览会话有效期进 DB） ----------------
-// 语义：预览 session（点开 ticket 后签发的滚动续期 cookie 对应的会话 grant）的有效期秒数，
-// 是**签发/续期预览会话时**用的（消费者 `preview.js` 的 `handleTicket` / `handleSessionCookie`
-// 算 `expires_at`，`http.js` 的 `handleForwardAuth` 发 `Set-Cookie` 的 `Max-Age`）。区间 `60..86400`，
+// 语义：预览 session（点开 ticket 后签发的会话 grant）的**服务端闲置**有效期秒数，
+// 是**签发/续期预览会话时**用的（现读点在 `http.js` 的 `handleForwardAuth`，消费者是 `preview.js`
+// 的 `handleTicket` / `handleSessionCookie`——算库内 `expires_at`）。#997 起预览 cookie 是会话 cookie
+//（不发 `Max-Age`），故 `expires_at` 是本旋钮唯一消费点。区间 `60..86400`，
 // 理由：
 //   * 下界 60（1 分钟）：预览会话是「人开着面板连续操作」的滚动会话，比一次性预览票（1..3600）
 //     长，但短于 1 分钟会让正常阅读/操作节奏下 cookie 频繁过期、体验碎；`0` 同预览票——签出来
@@ -2547,8 +2548,8 @@ export function readAutoTitleMinNew(options = {}) {
 
 /**
  * `preview.session_ttl_seconds` 的**热读**入口（P3 第五批；调用方是 `http.js` 的
- * `handleForwardAuth`，同一请求现读一次后透传给 `preview.authorizeForwardAuth`（算 `expires_at`）
- * 与两处 `Set-Cookie`（算 `Max-Age`）。
+ * `handleForwardAuth`，同一请求现读一次后透传给 `preview.authorizeForwardAuth`，由 `preview.js`
+ * 算库内 `expires_at`。#997 起它不再进 `Set-Cookie`（预览 cookie 是会话 cookie，不带 `Max-Age`）。
  *
  * 口径与上面四格同一套（同一工厂）：DB 有效值 > env（过闸）> registry 默认（900），
  * 5s 缓存 + 同池在飞合并 + 写路径失效，**读侧永不抛**，一次热读最多一条 warn。

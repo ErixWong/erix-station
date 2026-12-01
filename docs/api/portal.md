@@ -5425,7 +5425,7 @@ portal 自身限流（登录爆破等，§2）也用 `429 rate_limited`，统一
 | 5 | 任务下发 push→pull 演进 | **拉模型为终态**；push 仅作 P2 优化后置（⚠️ 待决策者确认，不作默认契约） | §6.3（`container_unreachable` 出现条件） |
 | 6 | `run.cost` 记账口径 | 依赖 Q1/Q4 | §4.1（P1 可为 `null`） |
 | 7 | 预览 ticket TTL 秒数 | **60s** | §2.8 |
-| 8 | 预览 cookie TTL（是否滚动续期） | **15min，滚动** | §2.7 / §2.8 |
+| 8 | 预览会话（服务端 grant）TTL（是否滚动续期） | **15min，滚动**（#997：滚动只在服务端 `expires_at`，cookie 不带 `Max-Age`） | §2.7 / §2.8 |
 | 9 | 开发期 cookie 切换方式 | `COOKIE_PROFILE=prod\|dev-http` | §2.5（已落地 env §10） |
 | 10 | argon2id 参数 / 口令长度下限 | `m=19MiB,t=2,p=1` / 长度 ≥ 12 | §2.9.4 |
 | 11 | 本地 admin 数量上限 | 1~2（或收紧为 1） | §2.9.1 |
