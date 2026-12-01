@@ -1797,7 +1797,9 @@ test('admin 面错误文案双语：英文态出英文、缺省出中文原文�
 // ---- #986 片 A3：admin.user_updated 记 changes{from,to} + 建用户审计同事务 ----
 
 test('#986 A3 updateUser 审计记 changes{from,to}：mail_otp_enabled false→true、未改字段不出现、无 fields 键', async () => {
-  const pool = new AdminPool();
+  // #986 片 A4：开 mail_otp_enabled 的交叉校验现在读锁内行——目标必须真有邮箱才会成功
+  // （与真库 A3 用例同口径，那条真库用例本就给 target 配了 email）。这里给目标补邮箱、保留 FDE_USER.id。
+  const pool = new AdminPool({ users: [ADMIN, { ...FDE_USER, email: 'a4audit@erix.test' }] });
   // alice（FDE_USER）默认 mail_otp_enabled=false（假池按真库 DEFAULT 兜底）。
   await updateUser(pool, FDE_USER.id, { mail_otp_enabled: true }, { actorId: ADMIN.id });
   const row = pool.audit.find((entry) => entry.action === 'admin.user_updated');
@@ -1849,7 +1851,8 @@ test('#986 A3 建用户审计与用户 INSERT 同事务：审计 INSERT 失败 �
 const firstIdx = (sqlLog, pred) => sqlLog.findIndex(({ sql }) => pred(sql));
 
 test('#986 A3 updateUser SQL 顺序：BEGIN → SELECT … FOR UPDATE → UPDATE → INSERT INTO audit_log → COMMIT', async () => {
-  const pool = new AdminPool();
+  // #986 片 A4：开开关的交叉校验读锁内行 ⇒ 目标需带邮箱才能走到 UPDATE（同真库 A3 用例）。
+  const pool = new AdminPool({ users: [ADMIN, { ...FDE_USER, email: 'a4order@erix.test' }] });
   await updateUser(pool, FDE_USER.id, { mail_otp_enabled: true }, { actorId: ADMIN.id });
   const log = pool.sqlLog;
   const begin = firstIdx(log, (s) => s.trim() === 'BEGIN');
@@ -1867,7 +1870,8 @@ test('#986 A3 updateUser SQL 顺序：BEGIN → SELECT … FOR UPDATE → UPDATE
 });
 
 test('#986 A3 updateUser 失败注入：审计 INSERT 抛 ⇒ updateUser 抛错且 ROLLBACK 被调用（无 COMMIT）', async () => {
-  const pool = new AdminPool();
+  // #986 片 A4：开开关的交叉校验读锁内行 ⇒ 目标需带邮箱才能走到 UPDATE/审计（同真库 A3 用例）。
+  const pool = new AdminPool({ users: [ADMIN, { ...FDE_USER, email: 'a4fail@erix.test' }] });
   pool.failAudit = true; // base fake：INSERT INTO audit_log 在事务里注入失败
   try {
     await assert.rejects(

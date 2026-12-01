@@ -597,29 +597,14 @@ export async function updateUser(pool, userId, updates, { actorId = null } = {})
   // PATCH 下 SELECT 到的旧值会过期（`from === to` 还会把真实变化滤成不记）。现按类 1 形状重做：
   // `BEGIN` → 行锁读（`FOR UPDATE`，并发 PATCH 串行、from 不再过期）→ 写 → 严格审计 → `COMMIT`；
   // 任一步失败 `ROLLBACK` 并抛（写与审计同生共死）。纯校验（字段白名单 / 布尔 / 邮箱格式 / 语言）留在
-  // 事务外——它们不碰库，没必要为一次 400 占用一条连接与行锁；交叉校验的这次读要进事务（改成 client）。
+  // 事务外——它们不碰库，没必要为一次 400 占用一条连接与行锁；依赖存量行值的交叉校验（邮箱×邮件
+  // 验证码）不在这里做——它要读锁内的行，已移到 `FOR UPDATE` 读到 `current` 之后（#986 片 A4 必修1）。
   let client;
   try {
     client = await pool.connect();
     await client.query('BEGIN');
-    if (Object.hasOwn(updates, 'mail_otp_enabled') || Object.hasOwn(updates, 'email')) {
-      const current = await client.query(
-        `SELECT email, mail_otp_enabled FROM users WHERE id = $1`,
-        [userId],
-      );
-      const row = current.rows[0];
-      if (row) {
-        const nextEnabled = Object.hasOwn(updates, 'mail_otp_enabled')
-          ? updates.mail_otp_enabled
-          : Boolean(row.mail_otp_enabled);
-        const nextEmail = Object.hasOwn(updates, 'email') ? trimmedEmail : (row.email ?? null);
-        if (nextEnabled === true && (typeof nextEmail !== 'string' || nextEmail.trim() === '')) {
-          throw new AdminError('validation_failed', '启用邮件验证码前必须先填写邮箱', { en: 'an email address is required before enabling email verification codes',
-            details: { field: 'mail_otp_enabled' },
-          });
-        }
-      }
-    }
+    // 邮箱 / 邮件验证码的交叉校验**依赖存量行值**，已下移到下方 `FOR UPDATE` 读到锁内 `current` 之后
+    // 重验（#986 片 A4 二轮评审必修1）：放在拿锁之前读的是事务外非锁快照，并发下不可信。
     if (Object.hasOwn(updates, 'role') && !['fde', 'admin'].includes(updates.role)) {
       throw new AdminError('validation_failed', "role 只允许 'fde' 或 'admin'", { en: "role must be 'fde' or 'admin'", details: { field: 'role' } });
     }
@@ -645,6 +630,24 @@ export async function updateUser(pool, userId, updates, { actorId = null } = {})
     );
     if (!existing.rows[0]) throw new AdminError('not_found', '用户不存在', { en: 'user does not exist', httpStatus: 404 });
     const current = existing.rows[0];
+    // #986 片 A4（二轮评审 MERGE_NO 必修1）：邮箱 / 邮件验证码的交叉校验**依赖存量行值**，必须
+    // 在 `FOR UPDATE` 读到锁内 `current` **之后**做。放在拿锁之前读的是事务外非锁快照：并发下
+    // 「A 开 `mail_otp_enabled`（当时有邮箱）× B 同时清空 `email`」两个请求的前置校验会双双通过，
+    // 落库成「开关开着、邮箱为空、登不进去」。两条输入都以**锁内值**为准：
+    //   · 有效邮箱 = 本次写了 email 用本次归一后的 `trimmedEmail`（清空⇒null），没写用 `current.email`；
+    //   · 有效开关 = 本次写了 `mail_otp_enabled` 用本次值，没写用 `current.mail_otp_enabled`。
+    // 判据不变：有效开关 `=== true` 时要求有效邮箱非空。失败照旧 400 `validation_failed` + `details.field`。
+    if (Object.hasOwn(updates, 'mail_otp_enabled') || Object.hasOwn(updates, 'email')) {
+      const nextEnabled = Object.hasOwn(updates, 'mail_otp_enabled')
+        ? updates.mail_otp_enabled
+        : Boolean(current.mail_otp_enabled);
+      const nextEmail = Object.hasOwn(updates, 'email') ? trimmedEmail : (current.email ?? null);
+      if (nextEnabled === true && (typeof nextEmail !== 'string' || nextEmail.trim() === '')) {
+        throw new AdminError('validation_failed', '启用邮件验证码前必须先填写邮箱', { en: 'an email address is required before enabling email verification codes',
+          details: { field: 'mail_otp_enabled' },
+        });
+      }
+    }
     const changesFdeName = Object.hasOwn(updates, 'fde_name') && updates.fde_name !== current.fde_name;
 
     if (changesFdeName && updates.fde_name != null) {
