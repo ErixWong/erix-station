@@ -2647,7 +2647,7 @@ async function handleAdminApi(req, res, ctx, url) {
   if (pathname === '/api/admin/prompts') {
     if (req.method === 'GET') {
       return sendJson(res, 200, await platformPrompts.getPlatformPrompts({
-        pool: ctx.pool, log: ctx.log,
+        pool: ctx.pool, log: ctx.log, locale: resolveRequestLocale(req),
       }));
     }
     throw new HttpError(405, 'method_not_allowed', 'method not allowed');

@@ -1,3 +1,4 @@
+import assert from 'node:assert/strict';
 // 单测：materializer.js（渲染 / manifest generation / 原子写 / 幂等 / 删除清理）+ fsutil 原子写。
 // P5 去项目化（directory-as-project §5）：项目级物化退役——平台文件 = 家目录骨架 +
 // FDE 级 ~/.erix/ports.json；旧项目脚手架靠 stale 清理（manifest 机制）自然移除。
@@ -5,7 +6,7 @@
 import test, { afterEach } from 'node:test';
 import { mock } from 'node:test';
 import { spawnSync } from 'node:child_process';
-import assert from 'node:assert/strict';
+
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -1002,5 +1003,65 @@ test('#595 市场读失败 ⇒ capabilities.json 降级成空清单 + 一条 war
     assert.ok(fs.existsSync(configJsonPath(root)), 'config.json 不得被市场读失败连带拖死');
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+// ---- issue #1008 方案 A：`~/AGENTS.md` 内置文本双语（英文正文 + 按工位属主 locale 选）----
+import * as M1008 from '../src/materializer.js';
+
+
+
+const cls1008 = (s) => (s.startsWith('#') ? '#'
+  : (s.startsWith('- ') ? '-' : (/^[0-9]\./.test(s) ? 'n' : (s === '' ? 'e' : (s.startsWith(' ') ? 'c' : 't')))));
+
+test('#1008-M2 不传 locale / locale=zh-CN ⇒ 逐字节等于今天', () => {
+  assert.equal(M1008.renderHomeAgentsMd({ fdeName: 'x' }), M1008.renderHomeAgentsMd({ fdeName: 'x', locale: 'zh-CN' }));
+  assert.ok(M1008.renderHomeAgentsMd({ fdeName: 'x' }).includes('（FDE 标识：x）'));
+});
+
+test('#1008-M2 locale=en ⇒ 英文标题行 + 英文标识行，且不含中文模板首行', () => {
+  const en = M1008.renderHomeAgentsMd({ fdeName: 'x', locale: 'en' });
+  assert.ok(en.startsWith('# FDE Seat Conventions'));
+  assert.ok(en.includes('(FDE identity: x)'));
+  assert.ok(!en.includes('# FDE 工位约定'));
+});
+
+test('#1008-M2 英文正文与中文正文条数一一对应（机械形状判据）', () => {
+  const zh = M1008.AGENTS_MD_TEMPLATE_BODY.split('\n');
+  const en = M1008.AGENTS_MD_TEMPLATE_BODY_EN.split('\n');
+  assert.equal(en.length, zh.length);
+  assert.equal(en.map(cls1008).join(''), zh.map(cls1008).join(''));
+  assert.ok(Buffer.byteLength(M1008.AGENTS_MD_TEMPLATE_BODY_EN, 'utf8') <= Buffer.byteLength(M1008.AGENTS_MD_TEMPLATE_BODY, 'utf8'));
+  const hzh = M1008.AGENTS_MD_ADDENDUM_HEADER.split('\n');
+  const hen = M1008.AGENTS_MD_ADDENDUM_HEADER_EN.split('\n');
+  assert.deepEqual(hen.map((s) => s === ''), hzh.map((s) => s === ''));
+});
+
+test('#1008-M2 override 非空时不看 locale（正文逐字节照搬，只差标识行）', () => {
+  const o = '# 管理员覆盖正文\n内容';
+  const zh = M1008.renderHomeAgentsMd({ fdeName: 'x', override: o, locale: 'zh-CN' });
+  const en = M1008.renderHomeAgentsMd({ fdeName: 'x', override: o, locale: 'en' });
+  assert.ok(zh.startsWith(o));
+  assert.ok(en.startsWith(o));
+  assert.equal(zh.replace('（FDE 标识：x）', 'I'), en.replace('(FDE identity: x)', 'I'));
+  const ad = '补充正文逐字节';
+  assert.ok(M1008.renderHomeAgentsMd({ fdeName: 'x', addendum: ad, locale: 'en' }).includes(ad));
+  assert.ok(M1008.renderHomeAgentsMd({ fdeName: 'x', addendum: ad, locale: 'en' }).includes('## Platform addendum'));
+});
+
+test('#1008-M2 写侧预算取两种语言的最坏情况', () => {
+  for (const name of ['x', 'a'.repeat(63)]) {
+    const b = M1008.agentsMdRenderBudget({ fdeName: name });
+    assert.equal(b.templateBytes, Math.max(
+      Buffer.byteLength(M1008.AGENTS_MD_TEMPLATE_BODY, 'utf8'),
+      Buffer.byteLength(M1008.AGENTS_MD_TEMPLATE_BODY_EN, 'utf8')
+    ));
+    assert.equal(
+      b.identityTailBytes,
+      2 + Math.max(
+        Buffer.byteLength(M1008.agentsMdIdentityLine(name, 'zh-CN'), 'utf8'),
+        Buffer.byteLength(M1008.agentsMdIdentityLine(name, 'en'), 'utf8')
+      ) + 1
+    );
   }
 });

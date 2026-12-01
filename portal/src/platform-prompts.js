@@ -404,13 +404,19 @@ async function ownerLocaleOfFde(pool, fdeName, { log, timeoutMs } = {}) {
  * 它才是模板的真相源；`text` 是同一份渲染的结果，给 DTO / 单测 / 排障看）。
  */
 export async function resolveEffectiveAgentsMd({
-  pool, fdeName = AGENTS_MD_EXAMPLE_FDE_NAME, log, timeoutMs,
+  pool, fdeName = AGENTS_MD_EXAMPLE_FDE_NAME, locale, log, timeoutMs,
 } = {}) {
   const { resolved } = await loadResolved({ pool, log, timeoutMs });
   return {
     ...resolved,
     fdeName,
-    text: renderHomeAgentsMd({ fdeName, addendum: resolved.addendum, override: resolved.override }),
+    text: renderHomeAgentsMd({
+      fdeName,
+      addendum: resolved.addendum,
+      override: resolved.override,
+      // 没显式传 locale ⇒ 按工位属主的 `users.locale` 选内置文本（读不到 / 脏值 ⇒ 中文 = 今天行为）。
+      locale: locale ?? (await ownerLocaleOfFde(pool, fdeName, { log, timeoutMs })) ?? 'zh-CN',
+    }),
   };
 }
 
@@ -438,15 +444,15 @@ export async function resolveEffectiveTitlePrompt({ pool, userId, log, timeoutMs
 }
 
 /** 管理台 DTO（契约 §6 那个形状；键名 camelCase）。`reason` 是 additive 的排障位。 */
-export function toPlatformPromptsDto({ resolved, row = null }) {
+export function toPlatformPromptsDto({ resolved, row = null, locale = 'zh-CN' }) {
   // ★ `__budget` 是**写侧闸要用那份**（标识行按最长合法工位名），不是下面预览那一份：
   //   单测要钉的是「送进 SQL 的常量是哪一份」，拿预览那份当 `__budget` 就把这件事自证了。
   const budget = agentsMdGateRenderBudget();
   // 下面三份文本/字节是**给人看的预览** ⇒ 用示例名 `example`（契约 §6）；与写侧闸用哪份预算是两件事。
   const effectiveText = renderHomeAgentsMd({
-    fdeName: AGENTS_MD_EXAMPLE_FDE_NAME, addendum: resolved.addendum, override: resolved.override,
+    fdeName: AGENTS_MD_EXAMPLE_FDE_NAME, addendum: resolved.addendum, override: resolved.override, locale,
   });
-  const templateText = renderHomeAgentsMd({ fdeName: AGENTS_MD_EXAMPLE_FDE_NAME });
+  const templateText = renderHomeAgentsMd({ fdeName: AGENTS_MD_EXAMPLE_FDE_NAME, locale });
   return {
     addendum: {
       text: resolved.addendum,
@@ -468,7 +474,7 @@ export function toPlatformPromptsDto({ resolved, row = null }) {
     titlePrompt: {
       text: resolved.titlePrompt,
       isDefault: resolved.titlePrompt === '',
-      defaultText: TITLE_SYSTEM_PROMPT,
+      defaultText: titleSystemPromptFor(locale),
       maxBytes: TITLE_PROMPT_MAX_BYTES,
       bytes: utf8Bytes(resolved.titlePrompt),
     },
@@ -493,9 +499,9 @@ export function toResponseDto(dto) {
 }
 
 /** `GET /api/admin/prompts`。表不存在 / 读失败也回 200（配置面坏了不该让这一页白屏）。 */
-export async function getPlatformPrompts({ pool, log = console } = {}) {
+export async function getPlatformPrompts({ pool, locale = 'zh-CN', log = console } = {}) {
   const { resolved, row } = await loadResolved({ pool, log });
-  return toResponseDto(toPlatformPromptsDto({ resolved, row }));
+  return toResponseDto(toPlatformPromptsDto({ resolved, row, locale }));
 }
 
 /**
