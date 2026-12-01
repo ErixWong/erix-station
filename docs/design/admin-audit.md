@@ -174,12 +174,13 @@
 
 ## 5. 原子性：三类写侧，三种口径（**待拍板 ①**）
 
-现状（**#986 片 A3 已把用户类收敲到与配置类同档**）：配置类已经同事务，用户建改删现也同事务（审计挪进 `COMMIT` 前、去吞错），网关类是「后置写 + retry + `log.error`」。
+现状（**#986 片 A3：建、改已同事务；删的审计仍后置**）：配置类（类 1）已同事务；users 的**建**（`http.js` 建用户 handler 在同一 client 上调 `writeUserCreatedAudit` 后再 `COMMIT`，A3 已落地）与**改**（`admin.js` `updateUser` 自开 client：`BEGIN` → `SELECT … FOR UPDATE` 行锁 → UPDATE → 严格审计 `writeAuditOrThrow` → `COMMIT`，任一步失败 `ROLLBACK`；**本轮落地**）已同事务；users 的**删**（`deleteUser`）业务写（含 `enqueueOffboarding`）确实在一个 client 事务里、`COMMIT` 前完成，但**审计在 `COMMIT` 之后**以 `recordAdminAudit` 吞错落账——**不同事务**（下表写明）。网关类（类 3）是「后置写 + retry + `log.error`」。
 
 | 类 | 成员 | 口径 |
 |---|---|---|
 | **类 1 本地单行配置（已同事务，保持）** | upload_settings / platform_prompts / runtime_settings | `BEGIN` → 行锁 → upsert → 审计 → `COMMIT`；审计行数 ≠ 1 ⇒ `ROLLBACK` + 500。**调用方不得再补一笔** |
-| **类 2 本地 DB 写（已改同事务）** | git_hosts / macro_templates / users 的建改删 | 审计与业务写进**同一个 client 事务**。`admin.createUser` 的 `deferAudit` 保留（建用户跨多表且要拿 `previousTokenRef`），但**审计在 `COMMIT` 之前**写、失败即 `ROLLBACK`（**#986 片 A3 已落地**：`http.js` 建用户 handler 在同一 client 上调 `writeUserCreatedAudit` 后再 `COMMIT`；`writeUserCreatedAudit` 签名改 `db`＝pool 或 client，且去掉 `.catch` 不再吞错） |
+| **类 2 本地 DB 写** | git_hosts / macro_templates / users 的建、改（删见下行） | 审计与业务写进**同一个 client 事务**。**建**（**#986 A3 已落地**）：`admin.createUser` 的 `deferAudit` 保留（建用户跨多表且要拿 `previousTokenRef`），`http.js` 建用户 handler 在同一 client 上调 `writeUserCreatedAudit`（签名改 `db`＝pool 或 client、去 `.catch` 不再吞错）后再 `COMMIT`，审计失败即 `ROLLBACK`。**改**（**本轮落地**）：`updateUser` 自开 client，`BEGIN` → `SELECT … FOR UPDATE`（行锁，并发 PATCH 串行、`from` 不再过期）→ UPDATE → `writeAuditOrThrow`（严格写、不吞错）→ `COMMIT`，任一步失败 `ROLLBACK` 并抛；`admin.user_last_admin_confirmed` 同事务同严格。 |
+| **类 2′ 删用户（业务同事务、审计后置）** | `deleteUser`（`DELETE /api/admin/users/:id`） | 业务写**已在一个 client 事务内**：`BEGIN` → `SELECT … FOR UPDATE` → `enqueueOffboarding(client)`（`fde_offboarding` 行随本次 `COMMIT` 提交）→ 禁用/撤会话/撤 token/撤 grant → `COMMIT`。**但**审计 `admin.user_offboarding_started` / `admin.user_disabled` 在 **`COMMIT` 之后**用 `recordAdminAudit`（吞错）落——**不同事务**（失败即「已禁用而账缺」，但下线是可观测的、`fde_offboarding` 行已在，所以暂后置）。若要收到与建/改同档，需把它换成 `writeAuditOrThrow` 并进 `COMMIT` 前——**本轮未做**（评审只必修建/改）。 |
 | **类 3 远端网关（无法同事务）** | llm providers / models / block-unblock / budget | 远端已成 → 本地审计一条。**失败 retry 1 次，仍失败记 `log.error('audit_write_failed', {action, target})` 并继续返回成功**（远端已生效，回滚不了）。这是**唯一**允许「已生效而账可能缺」的类别，且必须留 error 级日志，不再 `.catch(() => {})` 静默 |
 
 **为什么类 3 不 fail-closed**：网关侧改动已经生效，回 500 会让管理员以为没改成、反复重试（provider 名唯一约束会撞）。
@@ -189,6 +190,13 @@
 自己还 `.catch(() => {})`——**建号成功而账缺**，正是 #698 在 settings 上已经修掉、用户类当时漏的那个病。
 现：审计移进 `COMMIT` 前、去吞错 ⇒ 审计 INSERT 失败连带用户 INSERT 一起 `ROLLBACK`，用户不存在。
 真库实证见 `portal/test/audit-user-writes-real-db.test.js`（用 `ALTER TABLE audit_log ADD CONSTRAINT … CHECK` 让审计必失败）。
+
+**为什么改用户也必须同事务（本轮修）**：旧 `updateUser` **根本不在事务里**——SELECT、UPDATE、审计全是各自独立的 `pool.query`，
+中间无 `BEGIN`/`COMMIT`，审计又走 `recordAdminAudit` 的 `.catch(() => {})` ⇒ **改成功而账缺**；且并发 PATCH 下 SELECT 与 UPDATE
+之间被人改过会使 `changes` 的 `from` 过期（甚至 `from === to` 把真实变化滤成不记）。本文档与 `http.js` 的 marker 曾声称「用户建
+改删现也同事务」——对**改**而言当时是假的。现：`updateUser` 自开 `client`，`BEGIN` → `SELECT … FOR UPDATE`（行锁串行）→ UPDATE
+→ `writeAuditOrThrow`（严格写、不吞错）→ `COMMIT`，失败 `ROLLBACK` 并抛。真库实证：`audit-user-writes-real-db.test.js` 里让
+`admin.user_updated` 的审计 INSERT 必失败 ⇒ `updateUser` 抛错且 `mail_otp_enabled` 仍是旧值（真库上「改」确实随 `ROLLBACK` 回滚）。
 
 ---
 
