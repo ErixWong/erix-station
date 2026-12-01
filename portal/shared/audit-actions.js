@@ -262,6 +262,14 @@ export const AUDIT_ACTIONS = Object.freeze([
     readAudit: 'not_required', why: '读的是平台号池全局快照，非某个他人的私域内容；已在 GET 处理内主动记一行。', labelKey: 'audit.action.admin.preview_ports_usage_listed',
     fields: Object.freeze(['total_blocks', 'free_count', 'occupied_block_count', 'limit']),
   }),
+  // FDE provision 是 POST 写操作（管理员建了一张 FDE 网络 + 一台容器）——属 §2 必须审计的变更；
+  //   写侧不受 readAudit 约束，故 not_required（不是「读他人私域」，是建资源）。失败侧另有
+  //   provisioner 的 fde.network_create_failed；成功侧只在这一处记，details 只记形状（网络/子网/容器名/状态/来源），无凭据。
+  Object.freeze({
+    action: 'admin.fde_provisioned', namespace: 'admin', severity: 'normal',
+    readAudit: 'not_required', why: '管理员 provision 建 FDE 网络+容器是 POST 写操作，非读他人私域内容；只记资源形状，不含凭据。', labelKey: 'audit.action.admin.fde_provisioned',
+    fields: Object.freeze(['fde_name', 'network', 'subnet', 'container', 'status', 'git_provider']),
+  }),
 
   // ── admin 凭据 / 密钥类写操作（安全信号 ⇒ high）。凭据值一律不入账，只记形状。
   Object.freeze({

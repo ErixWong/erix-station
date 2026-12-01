@@ -2868,7 +2868,6 @@ async function handleAdminApi(req, res, ctx, url) {
   // FDE 容器 provision（调查结论：portal serve 进程有 config.dockerHost，client 懒建，端点可实现）
   const adminProvisionMatch = pathname.match(/^\/api\/admin\/fdes\/([^/]+)\/provision$/);
   if (adminProvisionMatch && req.method === 'POST') {
-    // audit: none — onboardFde 编排建网络/容器；失败侧由 provisioner 记 fde.network_create_failed，成功侧目前无独立动作（#986 后续补，本闸不新增写侧动作）。
     const fdeName = decodeURIComponent(adminProvisionMatch[1]);
     if (!projects.validateFdeName(fdeName).ok) {
       throw new HttpError(400, 'validation_failed', 'fde_name 非法', { en: 'invalid fde_name', details: { field: 'fde_name' } });
@@ -2887,6 +2886,22 @@ async function handleAdminApi(req, res, ctx, url) {
       // 对账循环仍在后台跑，失败不致命——把原因回给 admin（无敏感信息）。
       throw new HttpError(500, 'provision_failed', String(err?.message ?? err));
     }
+    // 成功侧审计：管理员建了一张 FDE 网络 + 一台容器（§2 必须审计的变更）。
+    //   只在 onboardFde 成功返回后记——失败已在上面 catch 里 throw 出去（失败侧由 provisioner 记 fde.network_create_failed）。
+    //   best-effort：建资源已成功，审计写失败不应把成功翻成 500（留 error 日志，口径同 §5 类3）。
+    await auth.auditBestEffort(ctx.pool, ctx.log, {
+      actorId: session.user.id,
+      action: ACTIONS.ADMIN_FDE_PROVISIONED,
+      target: fdeName,
+      details: {
+        fde_name: fdeName,
+        network: out.networkName,
+        subnet: out.subnet,
+        container: out.containerName,
+        status: out.status,
+        git_provider: out.gitProvider,
+      },
+    });
     return sendJson(res, 200, {
       fde: fdeName,
       network: out.networkName,
