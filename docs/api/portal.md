@@ -601,7 +601,7 @@
 
 ### 2.4 `POST /api/auth/logout`
 
-- 响应 `204`，删除服务端 `login_sessions` 记录，并下发过期 cookie 清除客户端副本。
+- 响应 `204`，**吊销**服务端 `login_sessions` 行（`auth.revokeSession()` 是 `UPDATE … revoked_at = now()`，**不删行**），并下发过期 cookie 清除客户端副本。
 - 未登录调用返回 `401 unauthorized`。
 - **#429（方案 B「凭证血缘」）：登出同时回收本次登录会话签发的预览凭证。**同一事务形状的
   单语句 CTE：吊销 `login_sessions` 行 + 按 `preview_grants.login_session_id` 血缘把**仍
@@ -615,7 +615,7 @@
   - **多设备语义**：血缘按 `login_session_id` 命中，不按 `user_id` 连坐——A 在设备 1 登出，
     设备 2 的登录会话所签预览票不受影响。
   - **发布窗口**：`login_session_id` 可空（迁移 `0025`，不回填）。血缘缺失的存量活跃凭证登出救不了，
-    最迟 `expires_at`（session ≤15min 滚动）自然到期，一次性窗口、无数据修复。
+    最迟闲置满 TTL 由 `expires_at` 到期（session 默认 15min **闲置**口径，#997 起 cookie 不带 `Max-Age`；⚠️ 这是闲置上限**不是**绝对寿命，见 §2.8「绝对上限」行），一次性窗口、无数据修复。
   - 其它回收路径不变：用户 `disabled` 撤销该用户**全部** active grant（§2.9.3，含代签），
     allocation `released` 撤销该 allocation 上全部 active（§2.8）；登出这条是**按血缘**的窄口径。
 
@@ -788,7 +788,7 @@ Traefik 对 `<FDE_WILDCARD_HOST>`（`*.fde.<BASE_DOMAIN>`）的每个请求先�
    - `private`：`user_id == allocation.fde_id` **或** `users(user_id).role == 'admin'`（**显式 admin 例外，写审计 + 告警**）；否则 `403 forbidden`
    - `org-visible`：任意**有效且 `users.status='active'`** 的已认证用户 → 通过
    - `public`：不要求凭证（跳过第 3/4 步的凭证校验，但仍须过第 1/2 步 allocation 校验）；**默认不给**（规格 §6.5，仅 admin 可开）
-   - 额外：`users.status='disabled'` 的用户一律拒绝（`403 forbidden`）。
+   - 额外：`users.status='disabled'` 的用户一律拒绝（`403 forbidden`）。⚠️ 这条判的是**有凭证的主体**；`public` 不要求凭证、无主体可判 ⇒ 被禁用用户的 `public` 预览页仍可达（既有语义，非 #998 引入；带凭证那条由 `disabled` 撤销该用户全部 active grant 兜住，§2.9.3）
 6. **ticket 通过（bootstrap）→ 换取预览 cookie（crash-safe，单事务）**：
    - **同一 DB 事务**内完成：① 原子消费 ticket（`UPDATE preview_grants SET state='used', used_at=now() WHERE id=$id AND state='active' AND used_at IS NULL`，影响 0 行 = 已被消费，走重放分支）；② 派生 session token（**确定性**：`session_token = "s_" + base64url(HMAC-SHA256(session_signing_key, "preview-session:" + ticket))`，**不存明文**；`session_signing_key` 为 portal 服务端密钥、永不下发）；③ 幂等创建 session grant（`INSERT ... (token_hash=sha256(session_token), kind='session', user_id, allocation_id, issuer_id, parent_ticket_id, expires_at=now()+15min) ON CONFLICT (token_hash) DO NOTHING`）并记录 **ticket→session 关联**（`parent_ticket_id`）。
    - **响应丢失后的安全重放**：ticket 已被消费（第①步 0 行）但浏览器未收到 cookie 时，同一 ticket 再次到来 → 查 `parent_ticket_id=$id` 的 session 行：若存在且 `state='active'` 未过期 → **返回同一 bootstrap 结果**（同样的 `Set-Cookie` + `Location`，因 token 确定性派生）——**不产生第二个 session token、不改状态、不 403**；若该 session 已 `revoked`/`expired`（真·重放）→ `403 preview_ticket_used`。
@@ -878,6 +878,7 @@ Traefik 对 `<FDE_WILDCARD_HOST>`（`*.fde.<BASE_DOMAIN>`）的每个请求先�
 | 生成 | ticket 首次校验通过后，forwardAuth 在**同一事务**内消费 ticket 并**确定性派生** session token（`HMAC-SHA256(session_signing_key, "preview-session:" + ticket)`，不存明文），存 `preview_grants`（`kind='session'`，记 `parent_ticket_id`），并 `302` 下发 `Set-Cookie`（§2.7 第 6 步） |
 | 名称 / 属性 | `__Host-fde_preview`；`Secure`/`HttpOnly`/`SameSite=Lax`/`Path=/`、**不设 `Domain`（host-only 于当前预览 host）**；开发期纯 HTTP 按 §2.5 同法去 `__Host-` 前缀并关 `Secure`；**不带 `Max-Age`/`Expires`**（会话 cookie，#997——`Max-Age` 只有 bootstrap 那次能落地，落地即成绝对时钟） |
 | TTL | 失效时机**只由服务端 `preview_grants.expires_at` 决定**：默认 **15 分钟无请求即过期**（`preview.session_ttl_seconds`，热改），每次 forwardAuth 放行都刷新 `expires_at`/`last_seen_at` ⇒ 语义是**闲置**满 TTL 才失效。⚠️ **#997**：cookie 本身**不带 `Max-Age`**——Traefik 放行（2xx）不透传认证响应的 `Set-Cookie`（dev 栈实测：只有 3xx/4xx 原样透传），`Max-Age` 落地就变成「从点开那一刻起算的绝对时钟」，与「滚动」承诺相反。**15 分钟这个数不变，仍标 ⚠️ 待决策者确认** |
+| 绝对上限 | **没有**。`preview_grants` 只有 `expires_at`（`docs/data/schema.sql`），每次 forwardAuth 放行都把它刷成 `now()+TTL` ⇒ 只要两次请求的间隔短于 TTL，一枚凭证可以一直续下去，直到显式登出（血缘）、`disabled` / allocation `released` 回收。⚠️ **#998 的取舍**：改动前 cookie 带 `Max-Age`，浏览器侧意外有一条「从点开起算的绝对 TTL」上界（但它本来就不续期、也管不住库内 grant）；会话 cookie 化去掉了这条意外上界。**要不要一条真正的绝对寿命上限是另一件事**（`#429` 标题里「无绝对上限」那一半边没在本单解决，需要新列 + 迁移），本单不承诺 |
 | 撤销 | `revoked_at` 置位 / TTL 过期 / allocation `released` / 用户 `disabled` / **签发会话登出（#429，按 `login_session_id` 血缘，见 §2.4）** 均失效（前三项 forwardAuth 每请求重查；登出撤销是写侧回收，forwardAuth 只看到 `state='revoked'`） |
 | 上游可见性 | **预览 cookie 与 portal session cookie 都绝不到达预览上游**：二者 host-only、只在各自 host 发送；Traefik `strip-cookie` 中间件在放行后删除 `Cookie`（fde-platform §6.4）——上游 dev server 收到的请求头里**没有 `Cookie`** |
 

@@ -1339,15 +1339,20 @@ test('#997 预览 cookie 不带 Max-Age（会话 cookie）；TTL 现读只作用
         },
       });
       assert.equal(res.status, 200, `cookie 路径应放行，实际 ${res.status}`);
-      const setCookie = res.headers.get('set-cookie') ?? '';
-      // #997：预览 cookie 是会话 cookie —— 不带 Max-Age/Expires（属性照旧）。
-      assert.doesNotMatch(setCookie, /Max-Age=/i,
-        `预览 cookie 必须是会话 cookie，不得带 Max-Age（实得 ${setCookie}）`);
-      assert.doesNotMatch(setCookie, /Expires=/i,
-        `预览 cookie 必须是会话 cookie，不得带 Expires（实得 ${setCookie}）`);
-      assert.match(setCookie, /HttpOnly/);
-      assert.match(setCookie, /SameSite=Lax/);
-      assert.match(setCookie, /Path=\//);
+      // #997：预览 cookie 是会话 cookie —— 每条 Set-Cookie 都不带 Max-Age/Expires（属性照旧）。
+      // 用 getSetCookie() 逐条查：`headers.get('set-cookie')` 给的是**合并后**的值，多枚时只看
+      // 合并串会漏掉「另塞一枚带 Max-Age 的 cookie」这种形状（评审 #998 建议①）。
+      const setCookies = res.headers.getSetCookie();
+      assert.equal(setCookies.length, 1, `预览路径只该发一枚 cookie，实发 ${setCookies.length} 枚：${JSON.stringify(setCookies)}`);
+      for (const setCookie of setCookies) {
+        assert.doesNotMatch(setCookie, /Max-Age=/i,
+          `预览 cookie 必须是会话 cookie，不得带 Max-Age（实得 ${setCookie}）`);
+        assert.doesNotMatch(setCookie, /Expires=/i,
+          `预览 cookie 必须是会话 cookie，不得带 Expires（实得 ${setCookie}）`);
+        assert.match(setCookie, /HttpOnly/);
+        assert.match(setCookie, /SameSite=Lax/);
+        assert.match(setCookie, /Path=\//);
+      }
       // 现读没退化回启动快照：库内 expires_at = now + 4321s（runtime_settings 的现读值），而非 900。
       assert.ok(grantExpiryUpdates.length >= 1,
         `应捕获到至少一次 UPDATE preview_grants SET expires_at，实得 ${grantExpiryUpdates.length} 次`);
@@ -1789,13 +1794,17 @@ test('#997 bootstrap 302 下发的预览 cookie 不带 Max-Age（会话 cookie�
       redirect: 'manual',
     });
     assert.equal(res.status, 302, `ticket 兑换应 302，实际 ${res.status}`);
-    const setCookie = res.headers.get('set-cookie') ?? '';
-    assert.doesNotMatch(setCookie, /Max-Age=/i,
-      `bootstrap 302 的预览 cookie 必须是会话 cookie，不得带 Max-Age（实得 ${setCookie}）`);
-    assert.doesNotMatch(setCookie, /Expires=/i,
-      `bootstrap 302 的预览 cookie 必须是会话 cookie，不得带 Expires（实得 ${setCookie}）`);
-    assert.match(setCookie, /Path=\//);
-    assert.match(setCookie, /HttpOnly/);
+    // 逐条查（同上：合并值会掩盖多枚 cookie）。bootstrap 这一跳是唯一能把 cookie 递到浏览器的一格。
+    const setCookies = res.headers.getSetCookie();
+    assert.equal(setCookies.length, 1, `兑换只该发一枚 cookie，实发 ${setCookies.length} 枚：${JSON.stringify(setCookies)}`);
+    for (const setCookie of setCookies) {
+      assert.doesNotMatch(setCookie, /Max-Age=/i,
+        `bootstrap 302 的预览 cookie 必须是会话 cookie，不得带 Max-Age（实得 ${setCookie}）`);
+      assert.doesNotMatch(setCookie, /Expires=/i,
+        `bootstrap 302 的预览 cookie 必须是会话 cookie，不得带 Expires（实得 ${setCookie}）`);
+      assert.match(setCookie, /Path=\//);
+      assert.match(setCookie, /HttpOnly/);
+    }
   } finally {
     await s.close();
   }

@@ -4256,6 +4256,12 @@ test('#587-S1-⑩ portal helper 间接读由**代码推出**并归 host-source�
     assert.ok(workerUidLine > 0, '真树里找不到 `workerUid: intEnv(env, \'FDE_WORKER_UID\', …)` 那一行');
     assert.equal(workerUidLine, WORKER_UID_SITE_PIN,
       `坐标登记漂了：真树现值 ${workerUidLine}，登记值 ${WORKER_UID_SITE_PIN} ⇒ 同步这一格与下面点名调用点的 why 断言`);
+    // 第二把尺**直接对账**：扫描器自己派生出的那条站点，行号必须等于朴素行尺算出的现值。
+    // 光靠下面 `shadowGapSemantic` 的语义分类红，看不出是「行号口径漂」还是「判据退化」；这一条点名到尺子。
+    const derivedUid = realDerived.find((s) => s.key === 'FDE_WORKER_UID' && s.rel === 'portal/src/config.js');
+    assert.ok(derivedUid, `扫描器没推出 config.js 里那条 FDE_WORKER_UID 间接读（推出的是：${realDerived.map(siteTag).join('、') || '空'}）`);
+    assert.equal(derivedUid.line, workerUidLine,
+      `行号口径分叉：扫描器给 ${derivedUid.line}，朴素行尺给 ${workerUidLine}（lineAt 那一族 off-by-one 在这里点名）`);
     const real = shadowGapSemantic('FDE_WORKER_UID', `portal/src/config.js:${workerUidLine}`);
     assert.equal(real.kind, 'host-source',
       `config.js:${workerUidLine} 是合法的 portal 间接读，不是「仅仅提到 key」（实际 ${real.kind}：${real.why}）`);
