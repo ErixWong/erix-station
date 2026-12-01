@@ -139,6 +139,13 @@ export const AUDIT_ACTIONS = Object.freeze([
     readAudit: 'not_required', labelKey: 'audit.action.auth.login_failed',
     fields: Object.freeze(['reason', 'suppressed_count']),
   }),
+  // #986 片 B：审计读面**导出**自身的记账（审计页 CSV 导出）。它读的是别人私域操作记录 ⇒ 每次导出记一行。
+  // `filter` 是导出时生效的筛选形状（见 http.js handleAdminAudit）。读面动作，`readAudit: not_required`。
+  Object.freeze({
+    action: 'admin.audit_exported', namespace: 'admin', severity: 'normal',
+    readAudit: 'not_required', labelKey: 'audit.action.admin.audit_exported',
+    fields: Object.freeze(['rows', 'truncated', 'filter']),
+  }),
 ]);
 
 /** `admin.git_host_created` → `ADMIN_GIT_HOST_CREATED`（点号转下划线后大写）。 */
