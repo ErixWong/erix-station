@@ -23,7 +23,7 @@ import { FakePool } from './fake-pool.js';
 import { createSessionTextHandler, engineTranscriptRow, inputTranscriptRow } from './fake-session-text.js';
 import { generateAiTitle } from '../src/sessions.js';
 import { generateAutoTitle } from '../src/session-title.js';
-import { TITLE_SYSTEM_PROMPT } from '../src/title-llm.js';
+import { TITLE_SYSTEM_PROMPT, TITLE_SYSTEM_PROMPT_EN, titleSystemPromptFor } from '../src/title-llm.js';
 import {
   renderHomeAgentsMd,
   agentsMdRenderBudget,
@@ -66,17 +66,21 @@ function captureLog() {
  * 并把迁移 0043 的 DB 事实当约束执行：只能有一行（`id = 1`）。
  * 注入位：`failSelect`（读抛错 = 表不存在）、`hangSelect`（读不返回 = 超时）、`failAudit`
  * （审计写失败 ⇒ 整条语句失败而设置**一格没变** = 语句级原子）、`failEnqueue`（入队抛错）、
- * `concurrent: N`（判据 `P12` 用：把「N 条保存同时在飞」建模进来，口径见 `query()` 里那段注释）。
+ * `concurrent: N`（判据 `P12` 用：把「N 条保存同时在飞」建模进来，口径见 `query()` 里那段注释）、
+ * `users: [{ id, fde_name, locale }]` + `failUsers` / `hangUsers`（判据 `P16` 用：#1008 的属主语言读取）。
  */
 class PromptsFakePool {
   constructor({
     row = null, fdes = [], failSelect = null, hangSelect = false, failAudit = false, failEnqueue = false,
-    concurrent = 0, failSaveWith = null,
+    concurrent = 0, failSaveWith = null, users = [], failUsers = null, hangUsers = false,
   } = {}) {
     this.row = row;          // 单行表的当前行（null = 无行 = 三块全跟随内置）
     this.fdes = fdes;        // 启用中的 FDE id 列表（`enqueueMaterializeForAllFdes` 要列的就是这个集合）
+    this.users = users;      // #1008 属主语言读取的靶子（`users` 表的最小切片：id / fde_name / locale）
     this.failSelect = failSelect;
     this.hangSelect = hangSelect;
+    this.failUsers = failUsers;
+    this.hangUsers = hangUsers;
     this.failAudit = failAudit;
     this.failEnqueue = failEnqueue;
     this.failSaveWith = failSaveWith;   // 判据 `P15`：保存那条语句炸在**驱动**手里（约束/表名）
@@ -205,6 +209,28 @@ class PromptsFakePool {
       if (this.hangSelect) return new Promise(() => {});          // 发出去而**不返回**（超时判据用）
       if (this.failSelect) throw this.failSelect;                 // 表不存在 / 连接拒
       return { rows: this.row ? [{ ...this.row }] : [] };
+    }
+
+    // —— 属主语言（#1008 `P16`：`ownerLocaleOfUser` / `ownerLocaleOfFde` 各一条 SELECT）——
+    // ★ 必须排在下面「启用中的 FDE」那条**前面**：工位名那条的 SQL 里也含 `FROM users`
+    //   与 `fde_name IS NOT NULL`，两条谓词都命中的语句先匹配谁就归谁。
+    if (s.startsWith('SELECT locale FROM users')) {
+      if (this.failUsers) throw this.failUsers;
+      if (this.hangUsers) return new Promise(() => {});        // 发出去而不返回 ⇒ 按读不到处理
+      if (s.includes('fde_name = $1')) {
+        if (!/WHERE fde_name = \$1 AND fde_name IS NOT NULL/.test(s)) {
+          throw new Error('fake：按工位名取属主语言必须带 `fde_name = $1 AND fde_name IS NOT NULL`');
+        }
+        const rows = this.users
+          .filter((u) => u.fde_name != null && u.fde_name === params[0])
+          .map((u) => ({ locale: u.locale }));
+        return { rows };
+      }
+      if (!/WHERE id = \$1$/.test(s)) {
+        throw new Error('fake：按用户 id 取属主语言必须是 `WHERE id = $1`');
+      }
+      const rows = this.users.filter((u) => u.id === params[0]).map((u) => ({ locale: u.locale }));
+      return { rows };
     }
 
     // —— 保存后的通知面（`enqueueMaterializeForAllFdes` + `outbox.js`）——
@@ -391,6 +417,110 @@ test('P14 「从未保存过」的定义是没有写者：迁移种的那一行�
   assert.equal(saved.updatedAt, seededAt.toISOString(), '有写者 ⇒ 时间必须照出（不许连坐成 null）');
   assert.equal(saved.updatedBy, ACTOR, '有写者 ⇒ 操作人必须照出');
   assert.equal(saved.addendum.isDefault, false, '反例那一行确实不是默认态（不然两个绿都是空跑）');
+});
+
+// ---------------------------------------------------------------------------
+// 1b. `#1008P16` 内置标题提示词的双语（只翻内置，管理员那份逐字节照搬）
+// ---------------------------------------------------------------------------
+
+const OWNER_EN = '00000000-0000-4000-8000-0000000000e1';
+const OWNER_ZH = '00000000-0000-4000-8000-0000000000e2';
+const OWNER_DIRTY = '00000000-0000-4000-8000-0000000000e3';
+const OWNER_NULL = '00000000-0000-4000-8000-0000000000e4';
+
+/** 一条英文属主 + 一条中文属主 + 一条脏值 + 一条 `locale` 为 NULL 的 `users` 表切片。 */
+function localeUsers() {
+  return [
+    { id: OWNER_EN, fde_name: 'alice', locale: 'en' },
+    { id: OWNER_ZH, fde_name: 'bob', locale: 'zh-CN' },
+    { id: OWNER_DIRTY, fde_name: null, locale: 'fr' },      // 脏值：值域外的语言（`normalizeUserLocale` 判非法）
+    { id: OWNER_NULL, fde_name: null, locale: null },       // 没设过语言
+  ];
+}
+
+test('#1008P16a 属主 locale=en ⇒ resolveEffectiveTitlePrompt 的 text 逐字节等于 TITLE_SYSTEM_PROMPT_EN', async () => {
+  const pool = new PromptsFakePool({ users: localeUsers() });
+  const title = await resolveEffectiveTitlePrompt({ pool, userId: OWNER_EN, log: console });
+  assert.equal(title.isDefault, true, '无覆写行 ⇒ 仍是内置（语言只改内置的哪一种，不改 source）');
+  assert.equal(title.text, TITLE_SYSTEM_PROMPT_EN, '英文属主 ⇒ 英文内置');
+  // 常驻反例：同一个池里中文属主拿到的必须还是中文那份（两条绿不是「随便什么都绿」）。
+  const zh = await resolveEffectiveTitlePrompt({ pool, userId: OWNER_ZH, log: console });
+  assert.equal(zh.text, TITLE_SYSTEM_PROMPT, '中文属主 ⇒ 中文内置（与今天逐字节相同）');
+});
+
+test('#1008P16b 属主 locale=null 或脏值（fr）⇒ text 逐字节等于中文内置（与今天一字不差）', async () => {
+  const pool = new PromptsFakePool({ users: localeUsers() });
+  for (const userId of [OWNER_NULL, OWNER_DIRTY]) {
+    const title = await resolveEffectiveTitlePrompt({ pool, userId, log: console });
+    assert.equal(title.text, TITLE_SYSTEM_PROMPT, `${userId} 的语言不是 'en' ⇒ 必须落中文`);
+  }
+  // 纯函数那一层同口径：`'en'` 之外的一切（含 `null` / 脏值 / 没传）都落中文。
+  for (const locale of [null, undefined, '', 'fr', 'de-DE', 42, {}, 'en-XA']) {
+    assert.equal(titleSystemPromptFor(locale), TITLE_SYSTEM_PROMPT, `locale=${JSON.stringify(locale)} 必须落中文`);
+  }
+  assert.equal(titleSystemPromptFor('en'), TITLE_SYSTEM_PROMPT_EN);
+  assert.equal(titleSystemPromptFor('zh-CN'), TITLE_SYSTEM_PROMPT);
+});
+
+test('#1008P16c 管理员覆写（title_prompt 非空）⇒ 无论属主语言，text 都是 override 原文（逐字节）', async () => {
+  const OVERRIDE = 'Only answer in Klingon. Keep it under 30 characters.';
+  const pool = new PromptsFakePool({
+    users: localeUsers(),
+    row: { agents_md_addendum: '', agents_md_override: '', title_prompt: OVERRIDE, updated_at: null, updated_by: ACTOR },
+  });
+  for (const userId of [OWNER_EN, OWNER_ZH, OWNER_DIRTY]) {
+    const title = await resolveEffectiveTitlePrompt({ pool, userId, log: console });
+    assert.equal(title.isDefault, false);
+    assert.equal(title.text, OVERRIDE, '管理员写的是什么就是什么，语言不参与任何加工');
+  }
+  assert.ok(
+    !pool.statements.some((st) => st.sql.startsWith('SELECT locale FROM users')),
+    '既然不用内置，就不该为语言去查库（语言只在 isDefault 时才读）',
+  );
+});
+
+test('#1008P16d 不传 userId ⇒ 中文内置（向后兼容）且一条语言查询也不发', async () => {
+  const pool = new PromptsFakePool({ users: localeUsers() });
+  const title = await resolveEffectiveTitlePrompt({ pool, log: console });
+  assert.equal(title.text, TITLE_SYSTEM_PROMPT, '既有调用点与既有单测吃的是这一格，一个字节不许变');
+  assert.equal(
+    pool.statements.filter((st) => st.sql.startsWith('SELECT locale FROM users')).length, 0,
+    '没传属主 ⇒ 不查 users（兼容路径零额外语句）',
+  );
+});
+
+test('#1008P16e 查 users 抛错 / 不返回 ⇒ 不抛、落中文（与读侧「永不抛」契约一致）', async () => {
+  const { warns, debugs, log } = captureLog();
+  const throwPool = new PromptsFakePool({ users: localeUsers(), failUsers: new Error('users 表不可达（注入）') });
+  const t1 = await resolveEffectiveTitlePrompt({ pool: throwPool, userId: OWNER_EN, log });
+  assert.equal(t1.text, TITLE_SYSTEM_PROMPT, '查语言炸了不能拖挂改名，也不能拖挂整个解析');
+
+
+  const hangPool = new PromptsFakePool({ users: localeUsers(), hangUsers: true });
+  const t2 = await resolveEffectiveTitlePrompt({ pool: hangPool, userId: OWNER_EN, log, timeoutMs: 5 });
+  assert.equal(t2.text, TITLE_SYSTEM_PROMPT, '到点不返回 ⇒ 按读不到处理（落中文，不挂死）');
+
+  assert.equal(warns.length, 0, '语言读不到是文案开关降级，不该刷 warn（口径同读超时）');
+  assert.ok(debugs.some((m) => m.includes('读属主语言')), '但要在 debug 里留得出一条线索');
+});
+
+test('#1008P16f 英文内置的逐字形状：与中文那份同要求、不含 CJK、不超 title_prompt 上限', () => {
+  // 英文文案本身是契约的一部分：改一个词就要在这里改一次（否则「翻了但翻错了」没人拦）。
+  assert.equal(
+    TITLE_SYSTEM_PROMPT_EN,
+    'You name chat sessions. Given the session snippet below, produce a short title for this session. '
+    + 'Requirements: at most 30 characters; match the language of the input text; '
+    + 'output only the title itself — no quotes, no numbering, no explanation, no trailing punctuation.',
+  );
+  assert.doesNotMatch(TITLE_SYSTEM_PROMPT_EN, /[\u4e00-\u9fff]/, '英文那份不许混进汉字');
+  assert.ok(
+    Buffer.byteLength(TITLE_SYSTEM_PROMPT_EN, 'utf8') <= TITLE_PROMPT_MAX_BYTES,
+    '内置英文自己要先装得下写侧上限（否则英文属主的默认值比管理员能写的还长）',
+  );
+  // 同一条要求的三格都在（长度 / 语言一致 / 只输出标题）：与中文那份逐格对得上。
+  for (const needle of ['at most 30 characters', 'match the language of the input text', 'no quotes, no numbering, no explanation, no trailing punctuation']) {
+    assert.ok(TITLE_SYSTEM_PROMPT_EN.includes(needle), `英文那份缺了要求的一格：${needle}`);
+  }
 });
 
 // ---------------------------------------------------------------------------
@@ -1339,9 +1469,9 @@ function fakeChatFetch(content = '一个标题') {
   return { calls, fetchImpl };
 }
 
-/** 改名链路的最小 fake 会话池：锚点 + transcript + 活绑定 + `platform_prompts`（判据就是最后一项）。 */
+/** 改名链路的最小 fake 会话池：锚点 + transcript + 活绑定 + `platform_prompts`（判据就是最后一项）+ 属主语言（#1008）。 */
 class TitlePool {
-  constructor({ prompts = null } = {}) {
+  constructor({ prompts = null, locale = null } = {}) {
     this.sessionRow = {
       id: TITLE_SESSION_ID, user_id: TITLE_USER_ID, project_id: null, cwd: '~/projects/demo',
       title: '', title_source: 'auto', model: null, status: 'active', last_seq: 3,
@@ -1358,6 +1488,7 @@ class TitlePool {
       },
     ];
     this.prompts = prompts;
+    this.locale = locale;      // 会话属主的 `users.locale`（null = 没设过 ⇒ 内置落中文）
     this.updates = [];
     this.text = createSessionTextHandler({
       messages: anchored,
@@ -1374,6 +1505,9 @@ class TitlePool {
     const hit = this.text(s, params);
     if (hit) return hit;
     if (s.includes('FROM platform_prompts')) return { rows: this.prompts ? [{ ...this.prompts }] : [] };
+    if (s.startsWith('SELECT locale FROM users')) {
+      return { rows: this.locale == null ? [] : [{ locale: this.locale }] };
+    }
     if (s.includes('FROM chat_sessions s')) return { rows: [{ ...this.sessionRow }] };
     if (s.includes('SELECT id, user_id, title, title_source')) return { rows: [{ ...this.sessionRow }] };
     if (s.includes('FROM fde_llm_bindings')) return { rows: [TITLE_BINDING] };
@@ -1448,6 +1582,38 @@ test('T1b 改名链路：读面炸了也不影响改名（永不抛 ⇒ 手工�
   });
   assert.equal(row.title, '照常起名', '配置面读不到 ≠ 改名失败');
   assert.equal(f.calls[0].body.messages[0].content, TITLE_SYSTEM_PROMPT);
+});
+
+test('#1008T1c 两条改名链路都把**会话属主**传下去：属主 locale=en ⇒ 请求里的 system 就是英文内置', async () => {
+  // 这条钉的是**接线**：`sessions.js` / `session-title.js` 的调用点必须把 `userId` 喂给解析面。
+  // 少了那一个入参，#1008P16a–e 五条全绿而真机上英文用户永远只能收到中文（参数漂在默认值里）。
+  const pool = new TitlePool({ prompts: null, locale: 'en' });
+
+  const manual = fakeChatFetch('fix white screen');
+  await generateAiTitle(pool, {
+    userId: TITLE_USER_ID, sessionId: TITLE_SESSION_ID,
+    gatewayUrl: 'http://127.0.0.1:4100', fetchImpl: manual.fetchImpl, log: { warn() {}, info() {} },
+  });
+  assert.equal(manual.calls[0].body.messages[0].content, TITLE_SYSTEM_PROMPT_EN,
+    '手工改名：属主是英文 ⇒ 发到网关的 system 必须是英文内置');
+
+  const auto = fakeChatFetch('white screen fixed');
+  await generateAutoTitle(pool, {
+    sessionId: TITLE_SESSION_ID, runId: 'r1', userId: TITLE_USER_ID,
+    gatewayUrl: 'http://127.0.0.1:4100', fetchImpl: auto.fetchImpl,
+    log: { warn() {}, info() {} }, timeoutMs: 1000,
+  });
+  assert.equal(auto.calls[0].body.messages[0].content, TITLE_SYSTEM_PROMPT_EN,
+    '自动改名：同一条解析路径 ⇒ 两条链路不能一条翻一条不翻');
+
+  // 常驻反例：同一套链路、属主没设语言 ⇒ 中文那份逐字节不变（否则“接线”可以靠固定返英文糊过去）。
+  const zh = new TitlePool({ prompts: null, locale: null });
+  const zhFetch = fakeChatFetch('标题');
+  await generateAiTitle(zh, {
+    userId: TITLE_USER_ID, sessionId: TITLE_SESSION_ID,
+    gatewayUrl: 'http://127.0.0.1:4100', fetchImpl: zhFetch.fetchImpl, log: { warn() {}, info() {} },
+  });
+  assert.equal(zhFetch.calls[0].body.messages[0].content, TITLE_SYSTEM_PROMPT);
 });
 
 // ---------------------------------------------------------------------------

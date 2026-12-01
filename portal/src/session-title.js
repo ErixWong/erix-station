@@ -149,7 +149,8 @@ export async function generateAutoTitle(pool, {
       provider,
       // #596：DB 生效值（`''` ⇒ 内置 `TITLE_SYSTEM_PROMPT`）。与手工改名吃的是**同一条解析路径**，
       // 两条链路不可能再长开（#322 收口的就是这件事）。仍不是守卫：外面照旧 `sanitizeTitle`。
-      systemPrompt: (await resolveEffectiveTitlePrompt({ pool, log })).text,
+      // #1008：内置那份按会话属主 `userId` 的 `users.locale` 选语言（与手工改名同一口径）。
+      systemPrompt: (await resolveEffectiveTitlePrompt({ pool, userId, log })).text,
       userPrompt: buildAutoTitlePrompt(snippet),
       // 默认吃 `title-llm.js` 的现值（= `llm-chat.js` 的 15s）；显式传只服务于单测（假 fetch 超时要快）。
       ...(timeoutMs ? { timeoutMs } : {}),
