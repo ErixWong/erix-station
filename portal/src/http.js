@@ -2030,6 +2030,7 @@ async function handleAdminApi(req, res, ctx, url) {
       return sendJson(res, 200, await macroRoutes.adminTemplates({ pool: ctx.pool, query: url.searchParams }));
     }
     if (req.method === 'POST') {
+      // audit: 委托 — macroRoutes.adminCreateTemplate → macros.js 在同一数据修改 CTE 语句内 INSERT audit_log 记 admin.macro_template_created。
       const body = await readJsonBody(req);
       return sendJson(res, 200, await macroRoutes.adminCreateTemplate({ pool: ctx.pool, body, adminUserId: session.user.id }));
     }
@@ -2039,10 +2040,12 @@ async function handleAdminApi(req, res, ctx, url) {
     // audit: 委托 — macros.js updateTemplate/deleteTemplate 同事务记 admin.macro_template_updated/deleted。
     const templateId = decodeUuid(adminMacroTemplateMatch[1]);
     if (req.method === 'PATCH') {
+      // audit: 委托 — macroRoutes.adminPatchTemplate → macros.js 同事务 INSERT audit_log 记 admin.macro_template_updated。
       const body = await readJsonBody(req);
       return sendJson(res, 200, await macroRoutes.adminPatchTemplate({ pool: ctx.pool, templateId, body, adminUserId: session.user.id }));
     }
     if (req.method === 'DELETE') {
+      // audit: 委托 — macroRoutes.adminDeleteTemplate → macros.js 同事务 INSERT audit_log 记 admin.macro_template_deleted。
       return sendJson(res, 200, await macroRoutes.adminDeleteTemplate({ pool: ctx.pool, templateId, adminUserId: session.user.id }));
     }
   }
@@ -2075,6 +2078,7 @@ async function handleAdminApi(req, res, ctx, url) {
       return sendJson(res, 200, result);
     }
     if (req.method === 'PUT') {
+      // audit: 委托 — gitCredential.setGitCredential（git-credential.js）事务内 INSERT audit_log 记 admin.git_credential_set。
       requireJson(req);
       const body = await readJsonBody(req);
       const result = await gitCredential.setGitCredential({
@@ -2089,6 +2093,7 @@ async function handleAdminApi(req, res, ctx, url) {
       return sendJson(res, 200, result);
     }
     if (req.method === 'DELETE') {
+      // audit: 委托 — gitCredential.deleteGitCredential（git-credential.js）事务内 INSERT audit_log 记 admin.git_credential_deleted。
       const result = await gitCredential.deleteGitCredential({
         pool: ctx.pool,
         actorId: session.user.id,
@@ -2360,6 +2365,7 @@ async function handleAdminApi(req, res, ctx, url) {
     const userId = decodeAdminUserUuid(adminUserMatch[1]);
     const action = adminUserMatch[2] ?? null;
     if (action === 'onboard/retry' && req.method === 'POST') {
+      // audit: none — 重试只把已存在的一次性开户任务重置为待跑（retryOnboarding 不新记一笔，开户进度由后台引擎自行落账）；非新增资源变更 ⇒ 不记。
       const offboardingRow = await ctx.pool.query(
         `SELECT 1 FROM fde_offboarding
           WHERE fde_id = $1 AND state IN ('pending', 'running')`,
@@ -2380,6 +2386,7 @@ async function handleAdminApi(req, res, ctx, url) {
       return sendJson(res, 200, { onboarding: result });
     }
     if (action === 'offboarding/retry' && req.method === 'POST') {
+      // audit: none — 重试只把已存在的一次性下线任务重置为待跑（retryOffboarding 不新记一笔，下线进度由后台引擎自行落账）；非新增资源变更 ⇒ 不记。
       const result = await offboarding.retryOffboarding(ctx.pool, userId);
       if (!result) {
         const user = await ctx.pool.query(`SELECT 1 FROM users WHERE id = $1`, [userId]);
@@ -2392,6 +2399,7 @@ async function handleAdminApi(req, res, ctx, url) {
       return sendJson(res, 200, { offboarding: result });
     }
     if (action === 'reset-password' && req.method === 'POST') {
+      // audit: 委托 — admin.resetUserPassword（admin.js）事务内记 admin.user_password_reset。
       requireJson(req);
       const body = await readJsonBody(req);
       const resetMaxPasswordLength = await runtimeSettings.readMaxPasswordLength({
@@ -2404,10 +2412,12 @@ async function handleAdminApi(req, res, ctx, url) {
       return sendJson(res, 200, result);
     }
     if (action === 'totp-reset' && req.method === 'POST') {
+      // audit: 委托 — admin.resetUserTotp（admin.js）记 admin.user_totp_reset。
       const result = await admin.resetUserTotp(ctx.pool, userId, { actorId: session.user.id });
       return sendJson(res, 200, result);
     }
     if (action === 'totp-enroll' && req.method === 'POST') {
+      // audit: 委托 — admin.enrollUserTotp（admin.js）记 admin.user_totp_enroll。
       const result = await admin.enrollUserTotp(ctx.pool, userId, {
         actorId: session.user.id,
         totpIssuer: ctx.config.totp?.issuer,
@@ -2415,6 +2425,7 @@ async function handleAdminApi(req, res, ctx, url) {
       return sendJson(res, 200, result);
     }
     if (action === null && req.method === 'PATCH') {
+      // audit: 委托 — admin.updateUser（admin.js）事务内记 admin.user_updated（及 locale / 末位管理员确认等）。
       requireJson(req);
       const body = await readJsonBody(req);
       // 2026-11-06：打开「邮件验证码」开关前必须确认 SMTP 真能用。
@@ -2432,6 +2443,7 @@ async function handleAdminApi(req, res, ctx, url) {
       return sendJson(res, 200, await admin.updateUser(ctx.pool, userId, body, { actorId: session.user.id }));
     }
     if (action === null && req.method === 'DELETE') {
+      // audit: 委托 — admin.deleteUser（admin.js）事务内记 admin.user_disabled（或触发下线时 admin.user_offboarding_started）。
       const result = await admin.deleteUser(ctx.pool, {
         actorId: session.user.id,
         userId,
@@ -2453,6 +2465,7 @@ async function handleAdminApi(req, res, ctx, url) {
       return sendJson(res, 200, await gitHosts.listGitHosts(ctx.pool));
     }
     if (req.method === 'POST') {
+      // audit: 委托 — gitHosts.createGitHost（git-hosts.js）在同一数据修改 CTE 语句内 INSERT audit_log 记 admin.git_host_created。
       requireJson(req);
       const body = await readJsonBody(req);
       const host = await gitHosts.createGitHost(ctx.pool, body, { actorId: session.user.id });
@@ -2465,12 +2478,14 @@ async function handleAdminApi(req, res, ctx, url) {
     // audit: 委托 — git-hosts.js updateGitHost/deleteGitHost 同一 CTE 语句记 admin.git_host_updated/deleted。
     const hostId = decodeUuid(adminGitHostMatch[1]);
     if (req.method === 'PATCH') {
+      // audit: 委托 — gitHosts.updateGitHost（git-hosts.js）同一 CTE 语句 INSERT audit_log 记 admin.git_host_updated。
       requireJson(req);
       const body = await readJsonBody(req);
       const host = await gitHosts.updateGitHost(ctx.pool, hostId, body, { actorId: session.user.id });
       return sendJson(res, 200, { host });
     }
     if (req.method === 'DELETE') {
+      // audit: 委托 — gitHosts.deleteGitHost（git-hosts.js）同一 CTE 语句 INSERT audit_log 记 admin.git_host_deleted。
       await gitHosts.deleteGitHost(ctx.pool, hostId, { actorId: session.user.id });
       res.writeHead(204);
       res.end();
@@ -2485,23 +2500,23 @@ async function handleAdminApi(req, res, ctx, url) {
   if (pathname === '/api/admin/tls') {
     // audit: 委托 — handleAdminTlsPut（同文件下方）记 admin.tls_updated。
     if (req.method === 'GET') return handleAdminTlsGet(req, res, ctx);
-    if (req.method === 'PUT') return handleAdminTlsPut(req, res, ctx, session);
+    if (req.method === 'PUT') return handleAdminTlsPut(req, res, ctx, session); // audit: delegated — handleAdminTlsPut（同文件下方，体内 auth.audit 记 admin.tls_updated）
     throw new HttpError(405, 'method_not_allowed', 'method not allowed');
   }
   if (pathname === '/api/admin/tls/verify') {
     // audit: none — 只读校验当前证书有效性、不改任何状态（无状态变更 ⇒ 不记）。
-    if (req.method === 'POST') return handleAdminTlsVerify(req, res, ctx, session);
+    if (req.method === 'POST') return handleAdminTlsVerify(req, res, ctx, session); // audit: none — 只读校验证书有效性，不改任何状态（handleAdminTlsVerify 不记账）
     throw new HttpError(405, 'method_not_allowed', 'method not allowed');
   }
   // #456 M2：**解析但不落盘**（唯一允许的后端追加）。给「粘贴 → 抽出域名 → 确认后才装」的两步交互用。
   if (pathname === '/api/admin/tls/inspect') {
     // audit: none — 只解析粘贴的证书文本、不落盘不改状态（#456 M2 唯一允许的只解析端点）。
-    if (req.method === 'POST') return handleAdminTlsInspect(req, res, ctx, session);
+    if (req.method === 'POST') return handleAdminTlsInspect(req, res, ctx, session); // audit: none — 只解析粘贴的证书文本、不落盘不改状态（#456 M2 唯一允许的只解析端点）
     throw new HttpError(405, 'method_not_allowed', 'method not allowed');
   }
   if (pathname === '/api/admin/tls/rollback') {
     // audit: 委托 — handleAdminTlsRollback（同文件下方）记 admin.tls_rolled_back。
-    if (req.method === 'POST') return handleAdminTlsRollback(req, res, ctx, session);
+    if (req.method === 'POST') return handleAdminTlsRollback(req, res, ctx, session); // audit: delegated — handleAdminTlsRollback（同文件下方，体内 auth.audit 记 admin.tls_rolled_back）
     throw new HttpError(405, 'method_not_allowed', 'method not allowed');
   }
 
@@ -2539,7 +2554,7 @@ async function handleAdminApi(req, res, ctx, url) {
   }
   if (pathname === '/api/admin/mail/test') {
     // audit: 委托 — handleAdminMailTest（同文件下方）记 admin.mail_test_sent/failed。
-    if (req.method === 'POST') return handleAdminMailTest(req, res, ctx, session);
+    if (req.method === 'POST') return handleAdminMailTest(req, res, ctx, session); // audit: delegated — handleAdminMailTest（同文件下方，体内 auth.audit 记 admin.mail_test_sent/failed）
     throw new HttpError(405, 'method_not_allowed', 'method not allowed');
   }
 
@@ -2553,6 +2568,7 @@ async function handleAdminApi(req, res, ctx, url) {
       }));
     }
     if (req.method === 'PUT') {
+      // audit: 委托 — uploadSettings.updateUploadSettings（upload-settings.js）事务内 INSERT audit_log 记 admin.upload_settings_updated。
       requireJson(req);
       const body = await readJsonBody(req);
       const result = await uploadSettings.updateUploadSettings({
@@ -2870,6 +2886,7 @@ async function handleAdminApi(req, res, ctx, url) {
     try { slug = decodeURIComponent(adminMcpCredMatch[1]); slot = decodeURIComponent(adminMcpCredMatch[2]); }
     catch { throw new HttpError(400, 'validation_failed', 'slug/slot 编码非法', { en: 'invalid slug/slot encoding' }); }
     if (req.method === 'PUT') {
+      // audit: 委托 — mcpCreds.putPlatformCredential（mcp-credentials.js）事务内记 admin.mcp_credential_rotated。
       requireJson(req);
       const body = await readJsonBody(req);
       const out = await mcpCreds.putPlatformCredential({
@@ -2879,6 +2896,7 @@ async function handleAdminApi(req, res, ctx, url) {
       return sendJson(res, 200, out);   // {ok:true,set:true}，**不含值**
     }
     if (req.method === 'DELETE') {
+      // audit: 委托 — mcpCreds.deletePlatformCredential（mcp-credentials.js）事务内记 admin.mcp_credential_revoked。
       const out = await mcpCreds.deletePlatformCredential({
         slug, slot, pool: ctx.pool, actorId: session.user.id,
         credsDir: ctx.config?.mcpCredsDir ?? null,
@@ -2956,6 +2974,7 @@ async function handleAdminApi(req, res, ctx, url) {
       return sendJson(res, 200, { config, active_run: activeRun });
     }
     if (req.method === 'PUT') {
+      // audit: 委托 — llm.setFdeLlmConfig（llm.js）事务内 INSERT audit_log 记 llm.config_updated。
       requireJson(req);
       const body = await readJsonBody(req);
       const config = await llm.setFdeLlmConfig(ctx.pool, {
@@ -3071,7 +3090,7 @@ async function handleAdminApi(req, res, ctx, url) {
   if (adminFdePortsBlockMatch) {
     // audit: 委托 — handleAdminMoveFdePortsBlock（同文件下方）记 admin.fde_ports_block_moved。
     const fdeName = decodeAdminFdeName(adminFdePortsBlockMatch[1]);
-    if (req.method === 'POST') return handleAdminMoveFdePortsBlock(req, res, ctx, session, fdeName);
+    if (req.method === 'POST') return handleAdminMoveFdePortsBlock(req, res, ctx, session, fdeName); // audit: delegated — handleAdminMoveFdePortsBlock（同文件下方，体内 auth.audit 记 admin.fde_ports_block_moved）
     throw new HttpError(405, 'method_not_allowed', 'method not allowed');
   }
 
