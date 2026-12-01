@@ -61,6 +61,67 @@ export const AUDIT_ACTIONS = Object.freeze([
     readAudit: 'not_required', labelKey: 'audit.action.admin.macro_template_deleted',
     fields: Object.freeze(['kind', 'name', 'audience', 'scope', 'enabled']),
   }),
+  // ── issue #986 片 A2：LLM 管理面四类写操作（providers / models / block-unblock / budget）。
+  // 这些写操作打的是远端 LiteLLM（providers/models/block-unblock）或本地 fde_llm_bindings（budget），
+  // 审计一律走 §5 **类 3**（远端已生效 ⇒ `auditBestEffort` best-effort + error 日志）；值面照 §3「只记形状不记值」：
+  // **凭据 / api_key 值永不入 details**，只记键名（`credential_keys`）或布尔形状（`credential_rotated`）。
+  Object.freeze({
+    action: 'admin.llm_provider_created', namespace: 'admin', severity: 'normal',
+    readAudit: 'not_required', labelKey: 'audit.action.admin.llm_provider_created',
+    // `credential_keys` 只列 credential_values 的**键名**；值（api_key 等）绝不入账。
+    // `base_url_host` 只到 host（`new URL(...).host`）：`base_url` 是全自由串，userinfo / query 都是合法的
+    // （`https://user:pass@host/v1?token=…`），整串入账就是把凭据记进审计。不可解析 / 未传 ⇒ null。
+    // **没有 `enabled`**：LiteLLM credential 无启停语义（`llm.createProvider` 根本不读这个字段）。
+    fields: Object.freeze(['name', 'base_url_host', 'credential_keys']),
+  }),
+  Object.freeze({
+    action: 'admin.llm_provider_updated', namespace: 'admin', severity: 'normal',
+    readAudit: 'not_required', labelKey: 'audit.action.admin.llm_provider_updated',
+    // `fields` = 本次 patch 里出现的**键名**；`base_url_changed`/`credential_rotated` 是布尔形状
+    // （base_url 值可记但这里只给「改没改」；凭据值一律不记，只给 `credential_rotated`）。
+    fields: Object.freeze(['fields', 'base_url_changed', 'credential_rotated']),
+  }),
+  Object.freeze({
+    action: 'admin.llm_provider_deleted', namespace: 'admin', severity: 'normal',
+    readAudit: 'not_required', labelKey: 'audit.action.admin.llm_provider_deleted',
+    fields: Object.freeze(['name']),
+  }),
+  Object.freeze({
+    action: 'admin.llm_model_created', namespace: 'admin', severity: 'normal',
+    readAudit: 'not_required', labelKey: 'audit.action.admin.llm_model_created',
+    // `call_name` = 数据面调用名（顶层 `model_name`，#296 口径）；**不记任何 api key / 凭据**。
+    // `call_name` / `provider_id` / `blocked` 均取**创建结果**（不是请求体）：`createModel` 会 trim 模型名，
+    // 且调用方给了 `litellm_params` 时请求里的 `provider_id` 不会被采纳成凭据名——记请求体就是记错值。
+    // `blocked` 是事实值 `model_info.blocked ?? null`（不用 `!blocked` 反推：`model_info` 缺失时那会记出一个编造的 true）。
+    fields: Object.freeze(['model_id', 'provider_id', 'call_name', 'blocked']),
+  }),
+  Object.freeze({
+    action: 'admin.llm_model_updated', namespace: 'admin', severity: 'normal',
+    readAudit: 'not_required', labelKey: 'audit.action.admin.llm_model_updated',
+    // 与 created 同口径：`blocked` 取 `model_info.blocked ?? null`（事实值，读不到不猜）。
+    fields: Object.freeze(['model_id', 'provider_id', 'call_name', 'blocked']),
+  }),
+  Object.freeze({
+    action: 'admin.llm_model_deleted', namespace: 'admin', severity: 'normal',
+    readAudit: 'not_required', labelKey: 'audit.action.admin.llm_model_deleted',
+    fields: Object.freeze(['model_id']),
+  }),
+  Object.freeze({
+    action: 'admin.llm_model_blocked', namespace: 'admin', severity: 'normal',
+    readAudit: 'not_required', labelKey: 'audit.action.admin.llm_model_blocked',
+    fields: Object.freeze(['model_id']),
+  }),
+  Object.freeze({
+    action: 'admin.llm_model_unblocked', namespace: 'admin', severity: 'normal',
+    readAudit: 'not_required', labelKey: 'audit.action.admin.llm_model_unblocked',
+    fields: Object.freeze(['model_id']),
+  }),
+  Object.freeze({
+    action: 'admin.llm_budget_updated', namespace: 'admin', severity: 'normal',
+    readAudit: 'not_required', labelKey: 'audit.action.admin.llm_budget_updated',
+    // 额度是本地 DB 写（金额可记、非凭据）；`previous_*` 让「改了什么」可读出旧值（§3 新旧值口径）。
+    fields: Object.freeze(['budget_usd', 'budget_period', 'previous_budget_usd', 'previous_budget_period']),
+  }),
 ]);
 
 /** `admin.git_host_created` → `ADMIN_GIT_HOST_CREATED`（点号转下划线后大写）。 */

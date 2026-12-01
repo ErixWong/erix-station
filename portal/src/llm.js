@@ -1553,6 +1553,36 @@ export async function getFdeBudget(pool, { fdeName, gateway } = {}) {
   return projectQuota(config.budget_usd ?? null, config.budget_period ?? null, info);
 }
 
+/**
+ * **只为审计取旧额度**：只读本地 DB（`fde_llm_bindings.budget_usd / budget_period`），**绝不打网关**。
+ *
+ * 为什么不是 `getFdeBudget`（PR #991 返修 / issue #986）：`getFdeBudget` 为了投影额度明细（spend /
+ * remaining / reset_at）会拿 binding 的 api_key 去 `getGatewayClient(gateway).keyInfo(...)`。拿它取审计
+ * 旧值有两个代价：
+ *   1. **为记一笔账多打一次 LiteLLM**（写操作本身已经打过 updateKey，读侧再搭一次）；
+ *   2. keyInfo 抖一下会抛 ⇒ `previous_*` 被记成 `null`，而 `null` 在额度面里同时是「不限额」的
+ *      意思——「网关没读到」与「本来就没额度」被混成一坨，把一个**已知的** DB 真相记成了假账。
+ *
+ * 口径：用户不存在 / 无 active litellm binding ⇒ `null`，**不抛**（审计取旧值失败不许影响业务写）。
+ * 只 SELECT 那两列：不拉 api_key（本函数的理由就是「不碰凭据、不打网关」），不拼 quota 视图。
+ */
+export async function getFdeBudgetFromDb(pool, { fdeName } = {}) {
+  const u = await pool.query(`SELECT id FROM users WHERE fde_name = $1 AND status = 'active'`, [fdeName]);
+  if (u.rows.length === 0) return null;
+  const b = await pool.query(
+    `SELECT budget_usd, budget_period FROM fde_llm_bindings
+      WHERE fde_id = $1 AND state = 'active' AND gateway = 'litellm'`,
+    [u.rows[0].id],
+  );
+  const row = b.rows[0];
+  if (!row) return null;
+  // NUMERIC 列 PG 以字符串回，与 `getFdeLlmConfig` 同口径转数字；未设额度⇒ null（不猜 0）。
+  return {
+    budget_usd: row.budget_usd == null ? null : Number(row.budget_usd),
+    budget_period: row.budget_period ?? null,
+  };
+}
+
 /** 近 N 天（默认 30，上限 90）每日用量，读 LiteLLM 自己的聚合端点；日期区间按本地 UTC+8（timezone=480）。 */
 export async function getFdeBudgetUsage(pool, { fdeName, gateway, days = 30 } = {}) {
   const d = Number.isFinite(days) && days >= 1 ? Math.min(Math.floor(days), 90) : 30;

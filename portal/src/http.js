@@ -20,6 +20,7 @@ import * as internal from './internal.js';
 import { partialOutputs } from './run-partial-buffer.js'; // issue #502 D-5：补发侧读的就是写入侧喂的那份缓冲
 import * as artifacts from './artifacts.js';
 import * as llm from './llm.js';
+import { ACTIONS } from '../shared/audit-actions.js';
 import { createLlmGatewayClient, LlmGatewayError } from './llm-gateway.js';
 import * as admin from './admin.js';
 import * as seatContent from './admin-seat-content.js'; // #727：管理台按 FDE 只读浏览会话/文件
@@ -1847,6 +1848,26 @@ async function requireAdmin(req, ctx) {
 }
 
 /**
+ * 审计用的 `base_url` 投影：**只留 host**（含端口），整串 URL 不入账。
+ *
+ * 为什么不能直接记 `body.base_url`：它是调用方自由填写的字符串，而 userinfo / query 是
+ * 完全合法的位——`https://user:pass@host/v1?token=abc` 里就带着凭据。整串入账 = 把凭据
+ * 写进 `audit_log.details`，直接撞 §3「凭据值永不入 details」那条红线（provider created 本来
+ * 只打算记 `credential_keys` 键名）。host 是「打到哪台机器」的形状信息，不携带凭据。
+ *
+ * 取 `new URL(value).host`（= hostname + 端口）：userinfo、path、query、fragment 一律丢掉。
+ * 未传 / 非字符串 / 非空但**不可解析**（例如写成了裸 `host:443`）⇒ `null`：不拿猜的值当事实。
+ */
+function auditBaseUrlHost(value) {
+  if (typeof value !== 'string' || !value.trim()) return null;
+  try {
+    return new URL(value.trim()).host || null;
+  } catch {
+    return null;
+  }
+}
+
+/**
  * #736：管理台代 FDE 签发 / 列表 / 吊销 API 令牌（§2.13）。
  * 只有 admin 能签（代 FDE）；目标用户按 login 解析，查不到 404。
  * 审计只记 `{token_id, name, user}`，绝不含 hash/明文。列表不审计。
@@ -2061,6 +2082,23 @@ async function handleAdminApi(req, res, ctx, url) {
       requireJson(req);
       const body = await readJsonBody(req);
       const provider = await llm.createProvider(ctx.llmGateway, body);
+      // §5 类3：远端 credential 已建 ⇒ 尽力补一条本地审计（auditBestEffort，不阻断、失败留 error 日志）。
+      // 值面只记形状：name / `base_url_host`（只到 host，见 `auditBaseUrlHost`）+ `credential_keys`
+      // （**只列 body.credential_values 的键名**，值（api_key 等）绝不入账）。target/details.name = createProvider
+      // 注册的 credential 名（与后续 URL 同源）。
+      // **不记 `enabled`**：`llm.createProvider` 根本不读这个字段（LiteLLM credential 无启停语义），
+      // 从请求体抄进来就是把「前端传了什么」记成「系统是什么状态」——本来就不存在的值，记了是编造。
+      const providerName = String(body?.credential_name ?? body?.name ?? '').trim();
+      await auth.auditBestEffort(ctx.pool, ctx.log, {
+        actorId: session.user.id,
+        action: ACTIONS.ADMIN_LLM_PROVIDER_CREATED,
+        target: providerName,
+        details: {
+          name: providerName,
+          base_url_host: auditBaseUrlHost(body?.base_url),
+          credential_keys: Object.keys(body?.credential_values ?? {}),
+        },
+      });
       return sendJson(res, 201, { provider });
     }
   }
@@ -2071,10 +2109,29 @@ async function handleAdminApi(req, res, ctx, url) {
       requireJson(req);
       const body = await readJsonBody(req);
       const provider = await llm.updateProvider(ctx.llmGateway, providerId, body);
+      // §5 类3：远端 credential 已改 ⇒ 尽力补审计。**不记凭据内容**：`fields` 只列本次 patch 的键名，
+      // `base_url_changed`/`credential_rotated` 是布尔形状（base_url 新值可记但这里只给「改没改」，凭据值一律不记）。
+      await auth.auditBestEffort(ctx.pool, ctx.log, {
+        actorId: session.user.id,
+        action: ACTIONS.ADMIN_LLM_PROVIDER_UPDATED,
+        target: providerId,
+        details: {
+          fields: Object.keys(body ?? {}),
+          base_url_changed: body?.base_url !== undefined,
+          credential_rotated: body?.credential_values !== undefined,
+        },
+      });
       return sendJson(res, 200, { provider });
     }
     if (req.method === 'DELETE') {
       await llm.deleteProvider(ctx.llmGateway, providerId);
+      // §5 类3：远端 credential 已删 ⇒ 尽力补审计（target/details.name = 被删的 provider 名）。
+      await auth.auditBestEffort(ctx.pool, ctx.log, {
+        actorId: session.user.id,
+        action: ACTIONS.ADMIN_LLM_PROVIDER_DELETED,
+        target: providerId,
+        details: { name: providerId },
+      });
       res.writeHead(204);
       res.end();
       return;
@@ -2084,9 +2141,34 @@ async function handleAdminApi(req, res, ctx, url) {
   if (adminProviderModelsMatch && req.method === 'POST') {
     requireJson(req);
     const body = await readJsonBody(req);
+    const providerId = decodeURIComponent(adminProviderModelsMatch[1]);
     const model = await llm.createModel(ctx.llmGateway, {
       ...body,
-      provider_id: decodeURIComponent(adminProviderModelsMatch[1]),
+      provider_id: providerId,
+    });
+    // §5 类3：远端 model 已建 ⇒ 尽力补审计。target = model id（createModel 返回网关原始 created，id 取 model_info.id??id）。
+    // details 只记标量真值；**不记任何 api key/凭据**。
+    //
+    // ⚠ 三个值一律从**创建结果**取，不从请求体取（`createModel` 返回的是网关原始 `created`，**不走** `toModel` 映射）：
+    //   - `call_name` ← `model.model_name`（顶层）：`createModel` 发出去的是 `modelName.trim()`，请求体里可能带空白，
+    //     记账要的是**真落到网关的那个名**（#296：数据面就认它）。
+    //   - `provider_id` ← `model.litellm_params.litellm_credential_name`（原始形状上的凭据名路径）：
+    //     `createModel` 只在 `input.litellm_params == null` 时才用 `input.provider_id` 当凭据名；调用方给了
+    //     `litellm_params` 时请求里的 `provider_id` **根本没被采纳** ⇒ 记它就是记一个错值。网关没回该键
+    //     才退 `providerId`（路径参，至多是「我们请的是谁」）。
+    //   - `blocked` ← `model.model_info.blocked ?? null`：之前写的是 `!(blocked === true)`，`model_info`
+    //     缺失时会记出一个编造的 `true`（「没挡」是猜的，不是读到的）⇒ 改记**事实值**，读不到就是 null。
+    const createdModelId = model?.model_info?.id ?? model?.id ?? null;
+    await auth.auditBestEffort(ctx.pool, ctx.log, {
+      actorId: session.user.id,
+      action: ACTIONS.ADMIN_LLM_MODEL_CREATED,
+      target: String(createdModelId ?? ''),
+      details: {
+        model_id: createdModelId,
+        provider_id: model?.litellm_params?.litellm_credential_name ?? providerId,
+        call_name: model?.model_name ?? null,
+        blocked: model?.model_info?.blocked ?? null,
+      },
     });
     return sendJson(res, 201, { model });
   }
@@ -2112,10 +2194,31 @@ async function handleAdminApi(req, res, ctx, url) {
         const rename = await llm.reconcileDataPlaneNameRename(ctx.pool, ctx.llmGateway, modelId);
         ctx.log.log('[llm] model rename reconcile', { model_id: modelId, ...rename });
       }
+      // §5 类3：远端 model 已改 ⇒ 尽力补审计（在改名对账之后、返回之前）。target = model id（路径参）。
+      // details 取 updateModel 回的 toModel 标量真值（已 redactCredential，无凭据）；call_name = model_name。
+      // `blocked` 同样取**事实值** `model_info.blocked ?? null`（与 created 同口径；`model_info` 缺时不猜）。
+      await auth.auditBestEffort(ctx.pool, ctx.log, {
+        actorId: session.user.id,
+        action: ACTIONS.ADMIN_LLM_MODEL_UPDATED,
+        target: modelId,
+        details: {
+          model_id: model?.id ?? modelId,
+          provider_id: model?.provider_id ?? null,
+          call_name: model?.model_name ?? null,
+          blocked: model?.model_info?.blocked ?? null,
+        },
+      });
       return sendJson(res, 200, { model });
     }
     if (req.method === 'DELETE') {
       await llm.deleteModel(ctx.llmGateway, modelId);
+      // §5 类3：远端 model 已删 ⇒ 尽力补审计（target/details.model_id = 被删的 model id）。
+      await auth.auditBestEffort(ctx.pool, ctx.log, {
+        actorId: session.user.id,
+        action: ACTIONS.ADMIN_LLM_MODEL_DELETED,
+        target: modelId,
+        details: { model_id: modelId },
+      });
       res.writeHead(204);
       res.end();
       return;
@@ -2124,9 +2227,17 @@ async function handleAdminApi(req, res, ctx, url) {
   const adminModelBlockMatch = pathname.match(/^\/api\/admin\/llm\/models\/([^/]+)\/(block|unblock)$/);
   if (adminModelBlockMatch && req.method === 'POST') {
     const modelId = decodeURIComponent(adminModelBlockMatch[1]);
-    if (adminModelBlockMatch[2] === 'block') await ctx.llmGateway.blockModel(modelId);
+    const block = adminModelBlockMatch[2] === 'block';
+    if (block) await ctx.llmGateway.blockModel(modelId);
     else await ctx.llmGateway.unblockModel(modelId);
-    return sendJson(res, 200, { model_id: modelId, enabled: adminModelBlockMatch[2] === 'unblock' });
+    // §5 类3：远端 block/unblock 已生效 ⇒ 尽力补审计（target/details.model_id = model id）。
+    await auth.auditBestEffort(ctx.pool, ctx.log, {
+      actorId: session.user.id,
+      action: block ? ACTIONS.ADMIN_LLM_MODEL_BLOCKED : ACTIONS.ADMIN_LLM_MODEL_UNBLOCKED,
+      target: modelId,
+      details: { model_id: modelId },
+    });
+    return sendJson(res, 200, { model_id: modelId, enabled: !block });
   }
 
   // admin 用户管理（issue #38 Phase B2 admin UI）
@@ -2821,6 +2932,13 @@ async function handleAdminApi(req, res, ctx, url) {
     if (req.method === 'PUT') {
       requireJson(req);
       const body = await readJsonBody(req);
+      // 旧额度：**只读本地 DB**（`getFdeBudgetFromDb`）——审计取旧值**不许**打网关：
+      // `getFdeBudget` 会 keyInfo，既为记一笔账多一次 LiteLLM 调用，又会在网关抖动时把已知的
+      // DB 旧值记成 null（而 null 又跟「不限额」同形）。无用户 / 无 binding ⇒ null（不抛）。
+      let prevQuota = null;
+      try {
+        prevQuota = await llm.getFdeBudgetFromDb(ctx.pool, { fdeName });
+      } catch { prevQuota = null; }
       // 额度/周期直接交给 setFdeBudget 校验（金额：null 或 ≤ 上限的有限正数；周期：白名单 '1d'/'1mo'）；
       // 非法值⇒ LlmError validation_failed→ 400。budget_period 缺省⇒ setFdeBudget 内部默认 '1mo'。
       const quota = await llm.setFdeBudget(ctx.pool, {
@@ -2828,6 +2946,20 @@ async function handleAdminApi(req, res, ctx, url) {
         budgetUsd: body?.budget_usd,
         budgetPeriod: body?.budget_period,
         gateway: ctx.llmGateway,
+      });
+      // §5：budget 的真相在本地 DB（`fde_llm_bindings`），但写的时候要同步 LiteLLM 侧（那一步失败会抛、整个 PUT 失败）
+      // ⇒ 它**不是**类 1 的「同事务回滚」形状：审计写在 `setFdeBudget` 成功之后即可，用 auditBestEffort（不额外造事务）。
+      // details 新旧值都可读（金额非凭据），previous_* 取自上面的 prevQuota（DB 真相；无 binding 则 null）。
+      await auth.auditBestEffort(ctx.pool, ctx.log, {
+        actorId: session.user.id,
+        action: ACTIONS.ADMIN_LLM_BUDGET_UPDATED,
+        target: fdeName,
+        details: {
+          budget_usd: quota?.budget_usd ?? null,
+          budget_period: quota?.budget_period ?? null,
+          previous_budget_usd: prevQuota?.budget_usd ?? null,
+          previous_budget_period: prevQuota?.budget_period ?? null,
+        },
       });
       return sendJson(res, 200, { quota });
     }
