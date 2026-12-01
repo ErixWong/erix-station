@@ -1992,6 +1992,18 @@ async function handleAdminApi(req, res, ctx, url) {
   const { pathname } = url;
   const session = await requireAdmin(req, ctx); // 所有 /api/admin/* 端点统一先鉴权
 
+  // issue #981 ②/⑦：凭据轮换/撤销、条目配置更新后**立即**失效该 slug 的常驻 MCP 进程。
+  // hub 解析口径与 `/api/internal/mcp/tools/call` 那处一致（`ctx.mcpHub` 注入优先，否则共享单例）。
+  // ⚠ 必须定义在**本函数最前面**：下面的 market 条目 PUT 在凭据面之前就会用到它，
+  // 而 `const` 有 TDZ ⇒ 放到后面会让那条路 ReferenceError（不是「未定义」，是「还没初始化」）。
+  const invalidateMcpSlug = async (slug, why) => {
+    const hub = ctx.mcpHub ?? mcpHubLib.getSharedMcpHub({
+      pool: ctx.pool,
+      log: (level, msg, fields) => ctx.log?.[level ?? 'info']?.(`[mcp-hub] ${msg} ${JSON.stringify(fields ?? {})}`),
+    });
+    await hub.invalidate(slug, { why });
+  };
+
   // ---- issue #586：「关于」面板（平台自述的版本三格）------------------------------------
   // **只读、零副作用、零新错误码**：读镜像里烘的 build-info.json（前两格）+ `containers.agent_version`
   // （第三格，派生副本）。存在的理由就是本单的事故：三个版本号此前**只在人脑里分开**，
@@ -2906,16 +2918,6 @@ async function handleAdminApi(req, res, ctx, url) {
     }
     throw new HttpError(405, 'method_not_allowed', 'method not allowed');
   }
-
-  // issue #981 ②/⑦：凭据轮换/撤销、条目配置更新后**立即**失效该 slug 的常驻 MCP 进程。
-  // hub 解析口径与 `/api/internal/mcp/tools/call` 那处一致（`ctx.mcpHub` 注入优先，否则共享单例）。
-  const invalidateMcpSlug = async (slug, why) => {
-    const hub = ctx.mcpHub ?? mcpHubLib.getSharedMcpHub({
-      pool: ctx.pool,
-      log: (level, msg, fields) => ctx.log?.[level ?? 'info']?.(`[mcp-hub] ${msg} ${JSON.stringify(fields ?? {})}`),
-    });
-    await hub.invalidate(slug, { why });
-  };
 
   // ---- #946 阶段 3a：平台常驻 MCP 条目的凭据管理面（**只回是否已配、永不回读值**）。
   // 鉴权：本层入口已统一过 `requireAdmin`。credsDir：`ctx.config.mcpCredsDir` > `resolveCredsDir`（env/默认）。
