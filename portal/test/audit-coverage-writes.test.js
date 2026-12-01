@@ -12,7 +12,7 @@ import assert from 'node:assert/strict';
 
 import { createGitHost, updateGitHost, deleteGitHost } from '../src/git-hosts.js';
 import { createTemplate, updateTemplate, deleteTemplate } from '../src/macros.js';
-import { ACTIONS, changes, isKnownAction } from '../shared/audit-actions.js';
+import { ACTIONS, changes, isKnownAction, stableStringify } from '../shared/audit-actions.js';
 
 const ACTOR = '00000000-0000-4000-8000-000000000a01';
 const TEMPLATE_ID = '00000000-0000-4000-8000-000000000b02';
@@ -249,6 +249,26 @@ test('changes()：改的键给 from/to、没改的不出现、sensitive 只给 {
   const gitDiff = changes({ admin_key: 'old-k', enabled: true }, { admin_key: 'new-k', enabled: false }, ['enabled']);
   assert.ok(!('admin_key' in gitDiff) && !JSON.stringify(gitDiff).includes('old-k') && !JSON.stringify(gitDiff).includes('new-k'));
   assert.deepEqual(gitDiff, { enabled: { from: true, to: false } });
+  // ── canonical（PR #989 返修）：jsonb 键序无语义 ⇒ 用 stableStringify 比较，输出存**原值** ──
+  // 键序不同、值相同 ⇒ 判「没改」（旧口径 JSON.stringify 直比会假账；不传 canonical 时同形对象恒判「改了」）。
+  assert.deepEqual(
+    changes({ p: { a: 1, b: { c: 2, d: 3 } } }, { p: { b: { d: 3, c: 2 }, a: 1 } }, ['p'], { canonical: ['p'] }),
+    {}, 'canonical 键：键序不同、值相同 ⇒ 没改，不记（假账回归位）');
+  assert.ok('p' in changes({ p: { a: 1 } }, { p: { a: 1 } }, ['p']),
+    '对照组：同一对值不进 canonical 则按 !== 恒判「改了」（对象身份比较）');
+  const canonDiff = changes({ p: { a: 1 } }, { p: { z: { y: 1 }, a: 1 } }, ['p'], { canonical: ['p'] });
+  assert.deepEqual(canonDiff, { p: { from: { a: 1 }, to: { z: { y: 1 }, a: 1 } } },
+    'canonical 键真改了 ⇒ 存**原对象**而非序列化串');
+  assert.equal(typeof canonDiff.p.to, 'object', 'to 是对象不是字符串');
+  // stableStringify 自身口径：对象键递归排序、数组保序、null/标量原样。
+  assert.equal(stableStringify({ b: 2, a: { d: 4, c: 3 } }), stableStringify({ a: { c: 3, d: 4 }, b: 2 }),
+    '嵌套对象键序无关');
+  assert.notEqual(stableStringify([1, 2]), stableStringify([2, 1]), '数组保序：换序即不同');
+  assert.equal(stableStringify({ l: [1, { x: 1, y: 2 }, 3] }), stableStringify({ l: [1, { y: 2, x: 1 }, 3] }),
+    '数组内部的对象同样被递归排序（键序无关，但元素序保留）');
+  assert.equal(stableStringify(null), 'null');
+  assert.equal(stableStringify(7), '7');
+  assert.equal(stableStringify('s'), '"s"');
   // 登记健全性（顺带）：6 个动作已登记、ACTIONS 常量与 isKnownAction 对齐。
   assert.equal(isKnownAction(ACTIONS.ADMIN_GIT_HOST_CREATED), true);
   assert.equal(isKnownAction('admin.nope'), false);

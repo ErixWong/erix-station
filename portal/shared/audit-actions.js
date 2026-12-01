@@ -45,12 +45,16 @@ export const AUDIT_ACTIONS = Object.freeze([
   Object.freeze({
     action: 'admin.macro_template_created', namespace: 'admin', severity: 'normal',
     readAudit: 'not_required', labelKey: 'audit.action.admin.macro_template_created',
+    // ⚠ **不加** `params`：`fields` 是「可能出现的键集」，而 createTemplate 的 details 恒为
+    // {kind,name,audience,scope,enabled} 固定形状、从不记 params（create 无差分语义，值面见 macros.js）。
+    // 加一个「实际永不出现」的键会让读侧列/覆盖闸（片 C）预期一个从不出现的键 ⇒ 契约失真。
     fields: Object.freeze(['kind', 'name', 'audience', 'scope', 'enabled']),
   }),
   Object.freeze({
     action: 'admin.macro_template_updated', namespace: 'admin', severity: 'normal',
     readAudit: 'not_required', labelKey: 'audit.action.admin.macro_template_updated',
-    fields: Object.freeze(['kind', 'name', 'audience', 'scope', 'enabled']),
+    // `params` 参与差分（jsonb ⇒ 比较走 `changes` 的 `canonical` 口径），键序见 `stableStringify`。
+    fields: Object.freeze(['kind', 'name', 'params', 'audience', 'scope', 'enabled']),
   }),
   Object.freeze({
     action: 'admin.macro_template_deleted', namespace: 'admin', severity: 'normal',
@@ -82,6 +86,30 @@ export function isKnownAction(action) {
   return KNOWN.has(action);
 }
 
+/** 递归重排对象键（数组保序；带 `toJSON` 的值如 Date 原样交给 JSON.stringify 处理）。 */
+function canonicalize(value) {
+  if (Array.isArray(value)) return value.map(canonicalize);
+  if (value !== null && typeof value === 'object' && typeof value.toJSON !== 'function') {
+    const out = {};
+    for (const key of Object.keys(value).sort()) out[key] = canonicalize(value[key]);
+    return out;
+  }
+  return value;
+}
+
+/**
+ * 顺序无关的稳定序列化（PR #989 返修 / issue #986）：对象键**递归排序**后再 `JSON.stringify`，
+ * 数组**保序**（数组的序有语义），`null`/标量原样。
+ *
+ * 为什么需要它：`params` 这类 jsonb 列里**键序无语义**（PG jsonb 本就不按键序比较），
+ * 而 `JSON.stringify` 的输出跟 JS 对象的键插入序走——同一个值换一种键插入序，
+ * 朴素 `JSON.stringify(a) === JSON.stringify(b)` 会判成「改了」⇒ **没改却记成改了（假账）**。
+ * 纯函数、零依赖（本文件会被前端 vite 原样打进浏览器包）。
+ */
+export function stableStringify(value) {
+  return JSON.stringify(canonicalize(value));
+}
+
 /**
  * 新旧值差分的**唯一口径**（§3「记什么/不记什么」）。纯函数、零 IO，单测直接钉（不碰 DB）。
  *
@@ -91,21 +119,28 @@ export function isKnownAction(action) {
  * `sensitive` 里的键**只记形状不记值**：返回 `{ changed: true }` 而非 `{from,to}`。
  * 口令 / 密钥 / ticket 这类值一旦 `{from,to}` 回显，就把 §8「脱敏重放」那条红线翻回来了。
  *
- * ⚠ 复杂值（如 jsonb 的 `params`）的比较**由调用方归一化后再传进来**（例如两边都 `JSON.stringify`），
- *   本函数只认 `!==`——它不猜「两个形状不同的对象算不算相等」，猜就会漂。
+ * ⚠ 复杂值（如 jsonb 的 `params`）：把键名放进 `canonical` 即可——这些键的比较改用
+ *   `stableStringify(before[k]) === stableStringify(after[k])`（jsonb 键序无语义，键序不同、值相同
+ *   必须判「没改」，否则就是假账）；但**输出仍存原值**（`{from: <原对象>, to: <原对象>}`，
+ *   不是字符串）。没进 `canonical` 的键一律只认 `!==`——本函数不猜「两个形状不同的对象算不算
+ *   相等」，猜就会漂。
  *
  * @param {Record<string, unknown>} before 旧值
  * @param {Record<string, unknown>} after 新值
  * @param {string[]} keys 参与比较的键（其余键一律不看）
- * @param {{sensitive?: string[]}} [opts] `sensitive` 中的键只记形状
+ * @param {{sensitive?: string[], canonical?: string[]}} [opts] `sensitive` 中的键只记形状；`canonical` 中的键用 `stableStringify` 比较、输出存原值
  * @returns {Record<string, {from: unknown, to: unknown} | {changed: true}>}
  */
-export function changes(before = {}, after = {}, keys = [], { sensitive = [] } = {}) {
+export function changes(before = {}, after = {}, keys = [], { sensitive = [], canonical = [] } = {}) {
   const sensitiveSet = new Set(sensitive);
+  const canonicalSet = new Set(canonical);
   const out = {};
   for (const key of keys) {
-    if (before[key] !== after[key]) {
-      out[key] = sensitiveSet.has(key) ? { changed: true } : { from: before[key], to: after[key] };
+    const from = before[key];
+    const to = after[key];
+    const changed = canonicalSet.has(key) ? stableStringify(from) !== stableStringify(to) : from !== to;
+    if (changed) {
+      out[key] = sensitiveSet.has(key) ? { changed: true } : { from, to };
     }
   }
   return out;

@@ -395,16 +395,20 @@ export async function updateTemplate(pool, { templateId, patch = {}, now = new D
     sets.push(`${column} = $${params.length}`);
   }
   if (!sets.length) throw new MacroError('validation_failed', 'patch 里没有任何可改字段', { details: { patch }, en: 'the patch contains no editable fields' });
-  // 审计值面（§3）：updated 只记**变化**的键；params 是 jsonb ⇒ 两边都 JSON.stringify 后比（口径见 audit-actions.changes）。
+  // 审计值面（§3）：updated 只记**变化**的键；params 是 jsonb ⇒ 两边传**原对象**，比较交给
+  // `changes` 的 `canonical: ['params']`（内部用 `stableStringify` 规范化）：jsonb 键序无语义，
+  // 旧的「两边都 JSON.stringify 后比」受 JS 键插入序影响 ⇒ 同一个值换一种键序会被记成改了（假账）。
+  // 输出仍存原值（`{from: <原对象>, to: <原对象>}`），不是序列化串。
   const before = {
-    name: existing?.name, params: JSON.stringify(existing?.params ?? null),
+    name: existing?.name, params: existing?.params ?? null,
     audience: existing?.audience, enabled: existing?.enabled,
   };
   const afterNorm = {
-    name: after.name, params: JSON.stringify(after.params ?? null),
+    name: after.name, params: after.params ?? null,
     audience: after.audience, enabled: after.enabled,
   };
-  const details = JSON.stringify(changes(before, afterNorm, ['name', 'params', 'audience', 'enabled']));
+  const details = JSON.stringify(
+    changes(before, afterNorm, ['name', 'params', 'audience', 'enabled'], { canonical: ['params'] }));
   params.push(toInstant('now', now) ?? new Date());
   const updatedAtIdx = params.length;
   const actorIdx = params.length + 1;
