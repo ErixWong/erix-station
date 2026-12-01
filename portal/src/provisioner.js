@@ -23,7 +23,7 @@ import { broadcastRevoke, drainQueueAfterRun, runEndPartialKeys, retirePartialBu
 // issue #676：bind mount 表（含宿主子目录 / 容器目标）的单一真值——不再在本文件拄一遍。
 import { buildJailBinds, JAIL_MOUNTS, JAIL_RUN_CWD_HOST_SUFFIXES } from '../shared/jail-mounts.js';
 import { revokeFdeLlmConfigTx, syncFdeLlmBindingOnOnboard } from './llm.js';
-import { removeGitCredentialFile, setGitCredential, platformCredentialPresent, migrateLegacyCredential } from './git-credential.js';
+import { removeGitCredentialFile, setGitCredential, platformCredentialPresent, migrateLegacyCredential, assertNotLastActiveAdminOnDeactivate } from './git-credential.js';
 // issue #1001：复用 admin.js 的「最后一名 active admin」advisory 锁与 WHERE 护栏（同一把锁）。
 // 循环依赖（admin.js→offboarding.js→provisioner.js→admin.js）安全：两个导出都是函数声明、只在调用时取。
 import { lockLastAdminGuard, lastAdminGuardSql } from './admin.js';
@@ -1123,6 +1123,16 @@ export async function onboardFde(pool, config, {
       }
     }
 
+    // issue #1001（评审必修③）：下面「对齐 git 状态」那段（else→else 的 active→awaiting_credential）
+    // 可能撞 last_admin；而它**前面**的分配网络（`allocateFdeNetwork` 走独立事务）与
+    // `INSERT INTO containers` 都是**已提交**的副作用 ⇒ 409 若只在护栏事务里报，网络行/容器行已经落库。
+    // 这里在分配网络**之前**做一次**只读**预判，把拒绝尽量推到副作用之前；权威判定仍在护栏事务里
+    // （纵深防御，两道都保留）。与下方同条件：只有「拿不到 remote_login 也拿不到 token_ref」那一支
+    // 会把 active 翻成 awaiting_credential（minted 模式与已有账户那一支只会置 active）。
+    if (gitHost && gitHost.mode !== 'minted' && !(gitAccount?.token_ref || gitAccount?.remote_login)) {
+      await assertNotLastActiveAdminOnDeactivate(pool, userId, { host: new URL(gitHost.base_url).host });
+    }
+
     // #958 A：docker 的地址空间是**宿主全局**的——别的平台栈 / 残留网络 / 手工建的网段都不在
     // `fde_networks` 里 ⇒ 分配前把 docker **现场在用**的段并进 reservedSubnets（否则分到别人家的段上
     // docker 回 403 overlap，开户当场失败）。docker 调不通时 `dockerInUseSubnets` 自己降级（只留
@@ -1270,6 +1280,9 @@ export async function onboardFde(pool, config, {
           // issue #1001：active→awaiting_credential 会把 active admin 集合减一人 ⇒ 需护栏。
           // 本条以前不在事务里（pool.query）；只把这一条 UPDATE 及其护栏包进事务（不包整个流程）。
           await withTransaction(pool, async (client) => {
+            // issue #1001（评审必修①）：锁序与管理台一致（先目标行 `FOR UPDATE`、后 advisory），
+            // 否则与 admin.js updateUser/deleteUser（FOR UPDATE → pg_advisory_xact_lock）互等成环。
+            await client.query(`SELECT id FROM users WHERE id = $1 FOR UPDATE`, [userId]);
             await lockLastAdminGuard(client);
             const r = await client.query(
               `UPDATE users SET status = 'awaiting_credential'

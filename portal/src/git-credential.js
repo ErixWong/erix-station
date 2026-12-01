@@ -328,6 +328,11 @@ async function updateAssignedAccount(pool, fdeName, host, username, configured) 
       const shrinkSet = configured === false;
       if (shrinkSet) {
         // 取锁在任何判定之前（与 admin.js updateUser 同序）；复用同一把 advisory 锁。
+        // issue #1001（评审必修①）：**锁序必须与管理台路径一致**——先目标行 `FOR UPDATE`、后
+        // advisory。admin.js 的 updateUser/deleteUser 恒定是「FOR UPDATE → pg_advisory_xact_lock」
+        // （admin.js:670→771、938→962）；反过来（先 advisory、后行锁）会与它们互等成环 ⇒ PG 判死
+        // 锁并回滚其中一个请求。行锁在此不改变语义：紧跟其后的 UPDATE 本就要拿同一把行锁。
+        await client.query(`SELECT id FROM users WHERE id = $1 FOR UPDATE`, [row.fde_id]);
         await lockLastAdminGuard(client);
       }
       const flipped = await client.query(
@@ -356,6 +361,33 @@ async function updateAssignedAccount(pool, fdeName, host, username, configured) 
       }
     }
   });
+}
+
+/**
+ * issue #1001（评审必修②）：目标若为「唯一 active admin」且这次操作会把它置非 active ⇒ 抛 last_admin（409）。
+ * 只读、无副作用；用在**不可回滚的副作用之前**（文件删除 / 审计写入），权威判定仍在事务里
+ * （`updateAssignedAccount` 的行锁 + advisory + WHERE 护栏 + 补判定）——两道判据都保留（纵深防御）。
+ *
+ * ⚠ 第二参是 **`users.id`**（uuid），不是 fde_name：本模块对外的 `fdeName` 一直是 `users.fde_name`
+ *   （`updateAssignedAccount` 靠 `WHERE u.fde_name = $1` 再 join 出 id），调用方必须先解析成 id。
+ *
+ * @param {import('pg').Pool} pool
+ * @param {string} fdeId users.id
+ * @param {{ host?: string|null }} [opts] host 只进错误体 details（帮助定位是哪个凭据），不参与判定。
+ */
+export async function assertNotLastActiveAdminOnDeactivate(pool, fdeId, { host = null } = {}) {
+  const r = await pool.query(
+    `SELECT role, status, (SELECT count(*) FROM users o
+                            WHERE o.role = 'admin' AND o.status = 'active' AND o.id <> users.id)::int AS others
+       FROM users WHERE id = $1`, [fdeId],
+  );
+  const row = r.rows?.[0];
+  if (row && row.role === 'admin' && row.status === 'active' && Number(row.others) === 0) {
+    throw new GitCredentialError('last_admin',
+      '这是最后一名 active 管理员，撤销/未配置凭据会把他移出 active admin 集合（管理台将无人可进）',
+      { en: 'this is the last active administrator, so removing its credential (which deactivates the account) would leave no one in the admin console',
+        httpStatus: 409, details: { userId: fdeId, ...(host ? { host } : {}) } });
+  }
 }
 
 function validateUsername(username) {
@@ -502,6 +534,18 @@ export async function deleteGitCredential({ pool, actorId = null, config, fdeNam
   const platformLines = fileLines(platformContents);
   const nextPlatformLines = platformLines.filter((line) => credentialHost(line) !== normalizedHost);
   const deleted = nextPlatformLines.length !== platformLines.length;
+  // 取到 `deleted`（纯读计算结果）后立即预判，**仍在任何写盘/审计之前**。
+  // issue #1001（评审必修②）：**先判能不能删**——last-admin 的拒绝必须发生在不可回滚的
+  // 文件删除与审计写入之前，否则请求失败但凭据文件已经没了、审计也记了「删了」。
+  // 只在「确实会缩集合」时才拦：只有 `deleted === true` 才会把 active 翻成 awaiting_credential
+  // （走 `updateAssignedAccount(..., false)`）；`deleted === false` 时本次一个字段也不改。
+  // 这里只读不写；真正的权威判定仍在 `updateAssignedAccount` 的事务里（纵深防御，两次判都保留）。
+  // ⚠ 本文件的 `fdeName` 是 `users.fde_name`（不是 uuid），而预判按 `users.id` 查 ⇒ 先解析。
+  if (deleted) {
+    const account = await pool.query(`SELECT id FROM users WHERE fde_name = $1`, [fdeName]);
+    const assignedUserId = account.rows?.[0]?.id ?? null;
+    if (assignedUserId) await assertNotLastActiveAdminOnDeactivate(pool, assignedUserId, { host: normalizedHost });
+  }
   atomicWriteFile(platformTarget, serializeLines(nextPlatformLines), { mode: PLATFORM_FILE_MODE, root: platformRoot });
   // 遗留文件里的同 host 行一并清（历史上两处都可能写过）。
   const legacy = getCredentialPath(config, fdeName);

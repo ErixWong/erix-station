@@ -185,6 +185,10 @@ async function disableUser(pool, fdeId) {
   //   走本函数** ⇒ 同样受新护栏保护。（admin.js:403-406 只挡 pending/running，failed 可被重激活——
   //   那个越权重试用例超出本单范围，#1001 不修；但无论初次还是重试，disableUser 都会被拦住。）
   await withTransaction(pool, async (client) => {
+    // issue #1001（评审必修①）：锁序与管理台一致（先目标行 `FOR UPDATE`、后 advisory）。admin.js
+    // updateUser/deleteUser 都是 FOR UPDATE → pg_advisory_xact_lock（:670→771、938→962）；本路径若
+    // 反过来会与之互等成环（一边持行锁等 advisory、另一边持 advisory 等行锁）⇒ PG 回滚其中一个。
+    await client.query(`SELECT id FROM users WHERE id = $1 FOR UPDATE`, [fdeId]);
     await lockLastAdminGuard(client);
     const r = await client.query(
       `UPDATE users SET status = 'disabled', disabled_at = COALESCE(disabled_at, now())
