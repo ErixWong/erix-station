@@ -109,3 +109,38 @@ test('真库：建用户审计与用户 INSERT 同事务、审计 INSERT 失败 
       assert.equal(audits.rows.length, 0, '审计写失败 ⇒ 不得有 admin.user_created 行');
     });
   });
+
+test('真库：updateUser 审计 INSERT 失败 ⇒ ROLLBACK ⇒ mail_otp_enabled 仍是旧值（同事务实证，评审必修）',
+  { skip: SKIP }, async () => {
+    await withFreshDb(async (pool) => {
+      const actorId = await seedUser(pool, 'rb');
+      // 目标用户：显式把 mail_otp_enabled 落成 false（不靠 DEFAULT），旧值铁板钉钉；
+      // 带 email ⇒ 通过 updateUser「开开关须先有邮箱」的交叉校验。
+      const targetId = (await pool.query(
+        `INSERT INTO users (login, role, email, mail_otp_enabled) VALUES ($1, 'fde', $2, false) RETURNING id`,
+        ['au986rbtgt', 'rbtgt@erix.test'],
+      )).rows[0].id;
+
+      // 让 admin.user_updated 的审计 INSERT 在**真库**必然失败（CHECK 违反，SQLSTATE 23514）。
+      await pool.query(
+        `ALTER TABLE audit_log ADD CONSTRAINT aud986_fail_user_updated CHECK (action <> 'admin.user_updated')`,
+      );
+
+      // updateUser 现在自开事务：BEGIN → SELECT … FOR UPDATE → UPDATE → 严格审计（此处必爆）→ COMMIT。
+      // 审计爆 ⇒ 函数必须向上抛，且 UPDATE 随 ROLLBACK 一起撤销。
+      await assert.rejects(
+        () => updateUser(pool, targetId, { mail_otp_enabled: true }, { actorId }),
+        (err) => err && (err.code === '23514' || /check constraint/i.test(String(err.message))),
+        '审计写失败必须抛（不再吞错），实得应为 23514 CHECK 违反',
+      );
+
+      // 真库实证同事务：用户修改必须随审计一起回滚，mail_otp_enabled 仍是旧值 false。
+      const after = await pool.query(`SELECT mail_otp_enabled FROM users WHERE id = $1`, [targetId]);
+      assert.equal(after.rows[0].mail_otp_enabled, false,
+        `审计失败 ⇒ mail_otp_enabled 必须仍是旧值 false（同事务 ROLLBACK），实得 ${after.rows[0].mail_otp_enabled}`);
+      const audits = await pool.query(
+        `SELECT 1 FROM audit_log WHERE action = 'admin.user_updated' AND target = 'au986rbtgt'`,
+      );
+      assert.equal(audits.rows.length, 0, '审计失败 ⇒ 不得有 admin.user_updated 行');
+    });
+  });
