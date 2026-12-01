@@ -4246,10 +4246,20 @@ test('#587-S1-⑩ portal helper 间接读由**代码推出**并归 host-source�
     const uidSites = realDerived.filter((s) => s.key === 'FDE_WORKER_UID').map(siteTag).join('、');
     console.log(`# HOST-SITES 真树推出 ${realDerived.length} 条 helper 间接读站点（由 unsupported 反推，`
       + `非手抄）；FDE_WORKER_UID ⇒ ${uidSites || '没推出'}`);
-    const real = shadowGapSemantic('FDE_WORKER_UID', 'portal/src/config.js:399');
+    // 坐标登记（不抄快照）：调用点行号会随 `portal/src/config.js` 上方增删漂移 ⇒ **先现查再对账**。
+    // 尺子有两条：下面用朴素的按行切分算出真树现值，`shadowGapSemantic` 的理由里是扫描器自己的 `lineAt`；
+    // 两者不等 ⇒ 红（fix-261201-09 实测：删掉预览 cookie 的 TTL 形参就让这里漂了 1 行）。
+    const WORKER_UID_SITE_PIN = 398;   // review 记下的调用点：`workerUid: intEnv(env, 'FDE_WORKER_UID', 1002)`
+    const realCfg = srcFacts(REPO_ROOT, 'portal/src/config.js');
+    const workerUidLine = realCfg.code.split('\n')
+      .findIndex((ln) => ln.includes('FDE_WORKER_UID') && ln.includes('intEnv(')) + 1;
+    assert.ok(workerUidLine > 0, '真树里找不到 `workerUid: intEnv(env, \'FDE_WORKER_UID\', …)` 那一行');
+    assert.equal(workerUidLine, WORKER_UID_SITE_PIN,
+      `坐标登记漂了：真树现值 ${workerUidLine}，登记值 ${WORKER_UID_SITE_PIN} ⇒ 同步这一格与下面点名调用点的 why 断言`);
+    const real = shadowGapSemantic('FDE_WORKER_UID', `portal/src/config.js:${workerUidLine}`);
     assert.equal(real.kind, 'host-source',
-      `config.js:406 是合法的 portal 间接读，不是「仅仅提到 key」（实际 ${real.kind}：${real.why}）`);
-    assert.match(real.why, /config\.js:399/, '理由要点名调用点（review 要的那一句）');
+      `config.js:${workerUidLine} 是合法的 portal 间接读，不是「仅仅提到 key」（实际 ${real.kind}：${real.why}）`);
+    assert.match(real.why, new RegExp(String.raw`config\.js:${workerUidLine}\b`), '理由要点名调用点（review 要的那一句）；不等 ⇒ 扫描器的行号与真树现值分叉');
     assert.match(real.why, /config\.js:12\b/, '理由要点名 helper `intEnv` 的声明行 :12');
     assert.match(real.why, /config\.js:13\b/, '还要点名真正取值的 `env[key]` 那一行');
     assert.equal(real.why.includes('mention-only'), false, '理由里不许同时出现另一个类别名');
