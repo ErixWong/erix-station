@@ -608,3 +608,23 @@ export function changes(before = {}, after = {}, keys = [], { sensitive = [], ca
   }
   return out;
 }
+
+/**
+ * 全部已登记动作名的有序清单（数组感知：`AUDIT_ACTIONS` 是数组，这里取其 `action` 投影）。
+ * 覆盖闸的模板字面量前缀展开校验要用「展开值 ⊆ 全集」，需要这份可枚举的清单。
+ */
+export const AUDIT_ACTION_LIST = Object.freeze(AUDIT_ACTIONS.map((entry) => entry.action));
+
+/**
+ * 某动作 `details` 里允许的键集（读侧据此渲染列、覆盖闸据此核对形状）；未登记动作返回 `[]`。
+ * `fields` 是「允许的键集」不是「每条必有的键」——`updated` 只记变化的键（见 `changes`）。
+ */
+export function readAuditFields(action) {
+  const entry = AUDIT_ACTIONS.find((e) => e.action === action);
+  return entry ? entry.fields : [];
+}
+
+/** 全部 labelKey（前端 i18n 自检用：登记了动作却没补文案时，前端按 `te()` 回落到原动作名）。 */
+export function auditActionLabelKeys() {
+  return AUDIT_ACTIONS.map((entry) => entry.labelKey);
+}
