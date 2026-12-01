@@ -1290,8 +1290,10 @@ export async function onboardFde(pool, config, {
                 RETURNING id`, [userId]);
             // 0 行：护栏把目标过滤掉，或目标本就非 active（幂等）。同事务补判定区分二者：
             // 目标此刻确为唯一 active admin ⇒ 抛 last_admin（provisioner 无专错类，按本文件惯例
-            // 用 plain Error + .code/.httpStatus；http 层 provision 端点会把它扫成 500 provision_failed，
-            // 但写已回滚、status 仍为 active——自锁死已在库层拦住）。
+            // 用 plain Error + .code/.httpStatus；**http 层的 provision 端点有专支，把它映射成 409
+            // `last_admin`**（http.js 的 catch 排在 `500 provision_failed` 兜底之前），而不是被扫成 500。
+            // 本条 UPDATE 已回滚 ⇒ status 仍为 active；但更早在 onboardFde 里的网络分配/容器行可能已提交
+            // （任何失败都有的既有形状，不是 last_admin 特有）。
             if (r.rows.length === 0) {
               const still = await client.query(`SELECT role, status FROM users WHERE id = $1`, [userId]);
               if (still.rows[0]?.role === 'admin' && still.rows[0]?.status === 'active') {
