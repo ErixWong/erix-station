@@ -24,7 +24,7 @@ import { test, afterEach } from 'node:test';
 import {
   MarketError, MCP_LIMITS, installCapability, listCapabilitiesForFde, listMcpServersForFde, listSlots, publishItem,
   missingRequiredSlotsForEnable, resolveMcpServersForFde, setCapabilityEnabled, setItemState, setSlotValues, updateItem, validateBundle,
-  validateMcpFields,
+  assertPlatformResidentTransport, validateMcpFields,
 } from '../src/market.js';
 
 
@@ -954,3 +954,41 @@ test('#946 正常路径回归：声明齐全的非 platform 条目 ⇒ 写入成
   assert.ok(ins[0].params.includes('va'), 'INSERT 写入 A 的值');
   assert.ok(del[0].params.includes('B'), 'DELETE 针对槽 B');
 });
+
+// ---------------------------------------------------------------------------
+// issue #981 ①：平台常驻（形态③）+ transport='http' 在校验层当场 409
+// ---------------------------------------------------------------------------
+
+test('#981① 平台常驻+http 被拒：同时给两字段 ⇒ 409 capability_kind_unsupported；stdio 仍放行；部分更新合并后判', () => {
+  // 格 1：发布/全量提交（requireAll）——两个字段同时给 ⇒ validateMcpFields 当场拒。
+  let err;
+  try {
+    validateMcpFields({
+      ...MCP_FIELDS('a'), resident: 'platform', transport: 'http', url: 'https://x.test/mcp', command: undefined,
+    }, { requireAll: true });
+  } catch (e) { err = e; }
+  assert.ok(err, 'platform + http 应被拒');
+  assert.ok(err instanceof MarketError, `应抛 MarketError，实际 ${err?.name}: ${err?.message}`);
+  assert.equal(err.code, 'capability_kind_unsupported', `code 不符：${err.code}`);
+  assert.equal(err.httpStatus, 409);
+  assert.equal(err.details.field, 'transport');
+  assert.equal(err.details.resident, 'platform');
+  assert.equal(err.details.transport, 'http');
+
+  // 格 2：平台常驻 + stdio 仍然放行（回归面，照 #946 3a 的写法）。
+  const ok = validateMcpFields(MCP_FIELDS('plat', { resident: 'platform' }), { requireAll: true });
+  assert.equal(ok.manifest.resident, 'platform');
+  assert.equal(ok.manifest.transport, 'stdio');
+
+  // 格 3：部分更新合并后拒（单元层）——直接叫 assertPlatformResidentTransport。
+  let mergedErr;
+  try { assertPlatformResidentTransport({ resident: 'platform', transport: 'http' }); } catch (e) { mergedErr = e; }
+  assert.ok(mergedErr, '{platform, http} 应抛');
+  assert.equal(mergedErr.code, 'capability_kind_unsupported');
+  assert.equal(mergedErr.httpStatus, 409);
+  assert.equal(mergedErr.details.field, 'transport');
+  // 两种合法形态不抛：platform+stdio、非常驻+http。
+  assertPlatformResidentTransport({ resident: 'platform', transport: 'stdio' });
+  assertPlatformResidentTransport({ resident: false, transport: 'http' });
+});
+

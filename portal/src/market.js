@@ -1020,6 +1020,8 @@ export async function updateItem({ pool, actorId = null, itemId, fields = {} }) 
   if (cur.kind === 'mcp') {
     const { manifest: mcpManifest, slots } = validateMcpFields(fields, { requireAll: false });
     const merged = { ...manifest, ...mcpManifest };
+    // issue #981 ①：部分更新时两个字段可能分别来自请求与库里 ⇒ 必须对**合并后**的 manifest 再判一次。
+    assertPlatformResidentTransport(merged);
     if (fields.transport !== undefined && fields.transport !== asJson(cur.manifest, {}).transport
         && !meta.version) {
       throw bad('改 transport 必须同时 bump version', { field: 'version', current: cur.version }, 'changing the transport must bump the version as well');
@@ -1627,6 +1629,20 @@ export function validateSlots(slots, { kind, transport }) {
 }
 
 /**
+ * issue #981 ①：`resident='platform'` 只支持 stdio（平台 hub 没有 HTTP 实现）。
+ * ⚠ 同时给两个字段时才看得见；**部分更新**要靠 `updateItem` 对**合并后**的 manifest 再判一次。
+ */
+export function assertPlatformResidentTransport(manifest) {
+  if (manifest?.resident === 'platform' && manifest?.transport === 'http') {
+    throw new MarketError('平台常驻（形态③）今天只支持 stdio 命令，http 传输还没有 hub 实现', {
+      code: 'capability_kind_unsupported', httpStatus: 409,
+      details: { field: 'transport', resident: 'platform', transport: 'http' },
+      en: 'platform-resident entries support only stdio today; http transport has no hub implementation',
+    });
+  }
+}
+
+/**
  * §4.1/§4.3/§4.4：MCP 条目的字段面校验。
  * 与 skill 的 `validateBundle` 互补：这里只校验**配置**，不碰包内容（MCP 没有包）。
  * @returns {{meta: object, manifest: object, slots: Array<object>}}
@@ -1668,6 +1684,10 @@ export function validateMcpFields(fields, { requireAll = false } = {}) {
     // （2b 那句「不得声明任何槽位」是错的）。禁的是「有值行」——那在 updateItem 落库处按
     // `capability_param_values` 拦（capability_resident_conflict）。本处只校验 resident 取值本身。
   }
+  // issue #981 ①：平台常驻（形态③）今天只有 stdio 实现——`mcp-hub.js` 的 `loadServerSpec`/`spawn`
+  // 只处理 command+args，`transport:'http'` 会被物化成 `transport:'hub'` 但**没有消费者**。
+  // 校验层当场拒，别让管理员发布一条「装完调用才炸」的条目。
+  assertPlatformResidentTransport({ resident: residentVal, transport });
   const reasonRaw = pick('reason');
   const reason = typeof reasonRaw === 'string' && reasonRaw.trim() !== '' ? reasonRaw.trim() : undefined;
   if (reason === undefined && requireAll) {
