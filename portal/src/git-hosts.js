@@ -216,21 +216,21 @@ export async function deleteGitHost(pool, id, { actorId = null } = {}) {
   if (used.rows.length > 0) {
     throw new GitHostError('host_in_use', '仍有 FDE 使用该 host，不能删除', { httpStatus: 409, en: 'an FDE still uses this host, so it cannot be deleted' });
   }
-  // 审计需要 `name`/`provider`（deleted 只记这两个），而 DELETE 只 RETURNING id ⇒ 先读一行拿名字。
-  // 读不到（id 不存在）也照常走后面的 DELETE 分支：CTE 命中 0 行 ⇒ 不写审计 ⇒ `SELECT id FROM w` 空 ⇒ 报 not_found。
-  const current = (await pool.query('SELECT name, provider FROM git_hosts WHERE id = $1', [id])).rows[0];
-  const details = JSON.stringify({ name: current?.name, provider: current?.provider });
+  // 审计需要 `name`/`provider`（deleted 只记这两个）。**不要在 DELETE 之前再 SELECT 一行拿名字**：
+  // 两条语句之间并发改名/删除 ⇒ 账上记的是旧名字（或记了一个已经删掉的行）。让 `DELETE … RETURNING`
+  // 自己带回 name/provider，`details` 用 `jsonb_build_object` 在**同一条语句**里由 w 拼出来。
   try {
-    // 单语句数据修改 CTE（同 `createGitHost`）：DELETE 与审计 INSERT 同一条语句，原子。target = host name（参数传，因 w 只有 id）。
+    // 单语句数据修改 CTE（同 `createGitHost`）：DELETE 与审计 INSERT 同一条语句，原子。
+    // target 与 details 都取自 `w`（被删那一行的真值），不依赖任何预读。
     const result = await pool.query(
       `WITH w AS (
-         DELETE FROM git_hosts WHERE id = $1 RETURNING id
+         DELETE FROM git_hosts WHERE id = $1 RETURNING id, name, provider
        ), a AS (
          INSERT INTO audit_log (actor_id, action, target, details)
-         SELECT $2, $3, $4, $5::jsonb FROM w RETURNING 1
+         SELECT $2, $3, w.name, jsonb_build_object('name', w.name, 'provider', w.provider) FROM w RETURNING 1
        )
        SELECT id FROM w`,
-      [id, actorId, ACTIONS.ADMIN_GIT_HOST_DELETED, current?.name ?? '', details],
+      [id, actorId, ACTIONS.ADMIN_GIT_HOST_DELETED],
     );
     if (result.rows.length === 0) throw new GitHostError('not_found', 'git host 不存在', { httpStatus: 404, en: 'the git host does not exist' });
   } catch (err) {

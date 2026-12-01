@@ -110,7 +110,7 @@ test('admin.git_host_updated：只记变化的键、admin_key 绝不出现、只
 });
 
 // ── git_host_deleted ──────────────────────────────────────────────────────────
-test('admin.git_host_deleted：DELETE 包成 CTE、target=name、details={name,provider}', async () => {
+test('admin.git_host_deleted：DELETE 包成 CTE、target/details 都取自 w（不预读、无竞态）', async () => {
   const store = { hosts: [{ id: 'h1', name: 'GitLab', provider: 'gitlab', base_url: 'https://gl.example.test', admin_key: null, mode: 'per_fde_pat', enabled: true }] };
   const pool = new RecorderPool((sql, params) => {
     if (sql.includes('SELECT 1 FROM fde_git_accounts')) return { rows: [] };
@@ -118,20 +118,23 @@ test('admin.git_host_deleted：DELETE 包成 CTE、target=name、details={name,p
       const row = store.hosts.find((h) => h.id === params[0]);
       return { rows: row ? [{ id: row.id }] : [] };
     }
-    if (sql.includes('FROM git_hosts WHERE id')) return { rows: store.hosts.filter((h) => h.id === params[0]) };
     return { rows: [] };
   });
   await deleteGitHost(pool, 'h1', { actorId: ACTOR });
 
+  // 预读已拆掉：DELETE 之前不该再有第二条 SELECT（否则并发改名会让账上记旧名字）。
+  assert.equal(pool.calls.filter((c) => /SELECT[\s\S]*FROM git_hosts WHERE id/.test(c.sql)).length, 0,
+    '不得在 DELETE 之前预读 host 行（DELETE 自己就是 `DELETE FROM git_hosts WHERE id`，故只抓 SELECT）');
   const { sql, params } = firstAuditCall(pool);
   assert.ok(sql.trim().startsWith('WITH') && /DELETE FROM git_hosts/.test(sql) && /INSERT INTO audit_log/.test(sql), 'DELETE 与审计同条 CTE');
   assert.ok(/SELECT id FROM w/.test(sql), 'delete 只回 id');
-  // 参数：[id, actorId, action, target(name), details]
+  assert.ok(/RETURNING id, name, provider/.test(sql), 'name/provider 由 DELETE 自己带回（不预读）');
+  assert.ok(/w\.name/.test(sql) && /jsonb_build_object\('name', w\.name, 'provider', w\.provider\)/.test(sql),
+    'target 与 details 都取自 w 的真值');
+  // 参数：[id, actorId, action]
   assert.equal(params[1], ACTOR, 'actor_id = 传入 actorId');
   assert.equal(params[2], ACTIONS.ADMIN_GIT_HOST_DELETED, 'action 字面量正确');
-  assert.equal(params[3], 'GitLab', 'target = host name（DELETE 只 RETURNING id ⇒ 走参数）');
-  const details = JSON.parse(params[4]);
-  assert.deepEqual(details, { name: 'GitLab', provider: 'gitlab' });
+  assert.equal(params.length, 3, '不再有 target/details 的绑定参数（都从 w 拼）');
 });
 
 // ── macro_template_created ────────────────────────────────────────────────────
