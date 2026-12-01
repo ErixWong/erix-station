@@ -21,6 +21,7 @@ import { partialOutputs } from './run-partial-buffer.js'; // issue #502 D-5：�
 import * as artifacts from './artifacts.js';
 import * as llm from './llm.js';
 import { ACTIONS } from '../shared/audit-actions.js';
+import * as loginAudit from './login-audit.js'; // issue #986 片 D：登录失败审计（去重 + best-effort）
 import { createLlmGatewayClient, LlmGatewayError } from './llm-gateway.js';
 import * as admin from './admin.js';
 import * as seatContent from './admin-seat-content.js'; // #727：管理台按 FDE 只读浏览会话/文件
@@ -4837,6 +4838,8 @@ async function handleLoginStep1(req, res, ctx) {
   const rlKey = `login:${ip}:${login}`;
   const check = ctx.loginLimiter.check(rlKey);
   if (!check.allowed) {
+    // 片 D：限流打满是最强的爆破信号，也要记（`rate_limited`）。best-effort，绝不改变 429 响应。
+    await loginAudit.recordLoginFailure({ pool, log: ctx.log, login, ip, reason: 'rate_limited' });
     throw new HttpError(429, 'rate_limited', '尝试过于频繁，请稍后再试', {
       en: 'Too many attempts, please try again later',
       retryable: true,
@@ -4868,8 +4871,13 @@ async function handleLoginStep1(req, res, ctx) {
   if (!result.ok) {
     ctx.loginLimiter.recordFailure(rlKey);
     if (result.reason === 'malformed_hash') {
+      // malformed_hash 是独立信号，保留既有独立审计、不进 login_failed（避免把坏哈希也算成凭据爆破）。
       ctx.log.warn?.(`[auth] malformed password_hash for login=${JSON.stringify(login)}`);
       await auth.audit(pool, { action: 'auth.login_malformed_hash', target: login, details: { login } }).catch(() => {});
+    } else {
+      // 片 D：口令错 / 用户不存在 / 账号停用三者同形 ⇒ 统一 reason='invalid_credentials'，
+      // **不许区分**（区分 = 向未认证者泄漏「这个账号存在」）。best-effort，绝不改变 401。
+      await loginAudit.recordLoginFailure({ pool, log: ctx.log, login, ip, reason: 'invalid_credentials' });
     }
     throw new HttpError(401, 'invalid_credentials', '用户名或口令错误', { en: 'Invalid username or password' });
   }
@@ -4936,6 +4944,8 @@ async function handleLoginStep1(req, res, ctx) {
     });
     // #449：method 明确写出「这一层没做第二因素」（邮件通道未配置）——审计能区分「有两层」与「只有一层」。
     await auditLoginSuccess(pool, result.user, 'password_direct_no_second_factor');
+    // 片 D：登录成功 ⇒ 清掉该 login+IP 的去重键（否则这人下一次失败会被上一轮计数吃掉）。
+    loginAudit.resetLoginFailure(login, ip);
     return sendJson(res, 200, {
       status: 'authenticated',
       // #255（纯 additive）：登录时就告诉前端「这枚会话是受限的」，不必等它去碰第一个 403。
@@ -5277,6 +5287,10 @@ async function handleLoginEmailCode(req, res, ctx) {
   });
   if (!result.ok) {
     ctx.emailCodeLimiter.recordFailure(limiterKey);
+    // 片 D：邮箱码失败要记。此处只有 userId（pending 第二步尚无 login），best-effort 取 login 作 target；
+    // **绝不因审计查不到 login 而改变 401**（reason 固定 'email_code_invalid'：不区分「码错」与「码不存在」，防探测）。
+    const failedLogin = await resolveLoginForAudit(pool, userId);
+    await loginAudit.recordLoginFailure({ pool, log: ctx.log, login: failedLogin, ip, reason: 'email_code_invalid' });
     const message = result.reason === 'too_many_attempts'
       ? '验证码尝试次数已用尽，请重新登录获取新验证码'
       : '验证码错误或已失效';
@@ -5311,6 +5325,8 @@ async function handleLoginEmailCode(req, res, ctx) {
     && loaded.totpLoginEnabled !== false;
   const loginMethod = totpWasUsable ? 'email_code_alt' : 'email_code';
   await auditLoginSuccess(pool, loaded.user, loginMethod);
+  // 片 D：邮件码第二因素成功 ⇒ 清去重键（用 DB 的 login，与该步失败时解析出的 login 同形）。
+  loginAudit.resetLoginFailure(loaded.user.login, ip);
   await auth.audit(pool, {
     actorId: loaded.user.id,
     action: 'auth.email_code_verified',
@@ -5506,6 +5522,10 @@ async function handleLoginTotp(req, res, ctx) {
   if (!result.ok) {
     ctx.totpLimiter.recordFailure(accountKey);
     ctx.totpTokenLimiter.recordFailure(tokenKey);
+    // 片 D：TOTP 失败要记；`verifyTotpForUser` 会把重放单独报成 'totp_replay'（并发/重放攻击的信号）——
+    // 直接把它的 reason 透传给审计（'totp_invalid' | 'totp_replay'），两者都记；但 HTTP 响应仍统一 401 totp_invalid（不回显重放细节）。
+    const failedLogin = await resolveLoginForAudit(pool, userId);
+    await loginAudit.recordLoginFailure({ pool, log: ctx.log, login: failedLogin, ip, reason: result.reason });
     throw new HttpError(401, 'totp_invalid', 'TOTP 校验失败', { en: 'TOTP verification failed' });
   }
 
@@ -5525,6 +5545,8 @@ async function handleLoginTotp(req, res, ctx) {
     ttlSeconds,
   });
   await auditLoginSuccess(pool, result.user, 'totp');
+  // 片 D：TOTP 第二因素成功 ⇒ 清去重键（用 result.user.login，与该步失败时解析的 login 同形）。
+  loginAudit.resetLoginFailure(result.user.login, ip);
   const cookieHeader = sessionCookieHeader({ ...config.cookie, maxAge: ttlSeconds }, session.token);
   // #255：与上一直通分支同口径——第二步才是本分支真正发会话的地方，受限旗标必须在这里带出去
   // （否则注册了 TOTP 的受限账号只能靠「第一个请求返 403」发现自己要改密）。
@@ -5551,6 +5573,21 @@ async function auditLoginSuccess(pool, user, method) {
       details: { login: user.login, method, at: new Date().toISOString() },
     })
     .catch(() => {});
+}
+
+/**
+ * 片 D 辅助：第二因素失败点（TOTP / 邮箱码）手里只有 `userId`、没有 `login`，而审计 `target`
+ * 要与 `auth.login_success` 同形（= login）才能被读侧一起筛。这里 best-effort 取一下 login；
+ * **取不到就回退成 `String(userId)`，绝不报错**——审计查不到 target 不能把一次 401 拖成 500。
+ */
+async function resolveLoginForAudit(pool, userId) {
+  try {
+    const res = await pool.query('SELECT login FROM users WHERE id = $1', [userId]);
+    const login = res.rows?.[0]?.login;
+    return typeof login === 'string' && login !== '' ? login : String(userId);
+  } catch {
+    return String(userId);
+  }
 }
 
 /**
