@@ -130,8 +130,9 @@ export function cookieSettings(profile = 'prod', ttlSeconds = DEFAULT_SESSION_TT
  * 预览 cookie（host-only）属性随 COOKIE_PROFILE 切换（portal.md §2.8）。
  * - prod     -> __Host-fde_preview + Secure=true（host-only 于当前预览 host）
  * - dev-http -> fde_preview_dev + Secure=false（仅本机 HTTP 联调）
+ * 预览 cookie 不带 `Max-Age`（会话 cookie，#997），故本工厂不再收 TTL。
  */
-export function previewCookieSettings(profile = 'prod', ttlSeconds = 15 * 60) {
+export function previewCookieSettings(profile = 'prod') {
   if (profile === 'dev-http') {
     return {
       name: 'fde_preview_dev',
@@ -139,7 +140,6 @@ export function previewCookieSettings(profile = 'prod', ttlSeconds = 15 * 60) {
       httpOnly: true,
       sameSite: 'Lax',
       path: '/',
-      maxAge: ttlSeconds,
     };
   }
   return {
@@ -148,7 +148,6 @@ export function previewCookieSettings(profile = 'prod', ttlSeconds = 15 * 60) {
     httpOnly: true,
     sameSite: 'Lax',
     path: '/',
-    maxAge: ttlSeconds,
   };
 }
 
@@ -402,7 +401,7 @@ export function loadConfig(env = process.env) {
     // 预览 ticket/session（portal.md §2.8）。
     previewTicketTtlSeconds: intEnv(env, 'PREVIEW_TICKET_TTL_SECONDS', 60),
     previewSessionTtlSeconds: intEnv(env, 'PREVIEW_SESSION_TTL_SECONDS', 15 * 60),
-    previewCookie: previewCookieSettings(cookieProfile, intEnv(env, 'PREVIEW_SESSION_TTL_SECONDS', 15 * 60)),
+    previewCookie: previewCookieSettings(cookieProfile),
     // 预览 session 派生密钥（HMAC-SHA256，portal.md §2.7 第 6 步）；生产必须显式注入，开发期仅联调占位。
     previewSessionSigningKey: signingKeyRaw || 'erix-station-dev-signing-key-change-me',
     // 预览 ticket 签发限流（portal.md §6.1：按用户 + IP）。

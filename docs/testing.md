@@ -847,7 +847,7 @@ P1 交付完成 = 同时满足：
 
 > ⚠️ **P1 是否含预览/真实 LLM（待决策者确认）**：按 deploy §7.2 已定 **P1 不含**预览 iframe、多 FDE、**真实 LLM 网关**（归 P2/P3）；**P1 对话验收走无真实凭据的 mock 网关（deploy §7.3 + §3.9）**。因此：
 > - **若按「P1 不含预览/真实 LLM」**（当前文档定稿）：§3.2 B（preview ticket）、§3.1 N4 的「多 FDE」完整版、真实 LLM 注入（topology §4-L7）**不属于 P1 验收**，归 P2/P3；P1 只须保证「未部署预览路由 = fail-closed」（`*.fde.<base>` 无路由 → 404/不可达）这一条，对话链路用 §3.9 的 mock 断言。
-> - **若决策者改判「P1 含预览」**：把 §3.2 B 与 §3.5 T1（预览路由端到端）提入 P1 验收，并要求 preview ticket TTL（60s ⚠️）、预览 cookie TTL（15min ⚠️）先拍板（portal §2.8 ⚠️）。**若「P1 含真实 LLM」**：把 topology §4-L7 的真实 LLM 注入验收（A 子网拿 alice key / B 子网拿 bob key / 伪造 Authorization 被覆盖 / 无匹配来源 404，topology §10 证据 8）提入 P1，且需真实 LLM 网关（LiteLLM）——这会引入「真实 LLM 配额」依赖（§5），须决策者明确接受。
+> - **若决策者改判「P1 含预览」**：把 §3.2 B 与 §3.5 T1（预览路由端到端）提入 P1 验收，并要求 preview ticket TTL（60s ⚠️）、预览会话（服务端 `expires_at`）TTL（15min ⚠️）先拍板（portal §2.8 ⚠️）。**若「P1 含真实 LLM」**：把 topology §4-L7 的真实 LLM 注入验收（A 子网拿 alice key / B 子网拿 bob key / 伪造 Authorization 被覆盖 / 无匹配来源 404，topology §10 证据 8）提入 P1，且需真实 LLM 网关（LiteLLM）——这会引入「真实 LLM 配额」依赖（§5），须决策者明确接受。
 
 ### 4.2 哪些测试必须真机跑（不能只单测）
 
@@ -883,7 +883,7 @@ P1 交付完成 = 同时满足：
 | 2 | **目标环境网络策略（出口管控）** | 外部依赖（安全团队，issue #3），本机开发机未实施 | N5（FDE→互联网）目标环境实测；「改 endpoint 无效」（P3 验收）依赖安全团队策略，未实施时降级为审计+告警（规格 §11.4） |
 | 3 | **LLM 注入真实虚拟 key 覆盖伪造头**（topology §4-L7/§10 证据 8） | P3 才部署 `llm-gateway` + LLM 注入路由（deploy §7.2） | 归 P3 验收；P1 不测（不假通过） |
 | 4 | **config provider 契约未跑**（`modelConfigProviderContract` 本站 0 个使用者） | 引擎侧**有**该导出（261128 现读 0.34.0 的 `erix-agent/contract-tests` 导出面含它；0.33.0 同含），但本站没有任何测试用它 ⇒ 本文此前写的「`erix-agent` 依赖未安装」已过期（根与 `runner/package.json` 均 pin `0.33.0`，`transcriptStoreContract` / `fileToolsContract` / `toolResultEnvelopeContract` 三个套件已在 `npm test` 面里跑） | 显式标**未验收**：补上「跑物化 `config.json` 的 config provider 契约」后才能转「已测」（落点与判据 ⇒ §3.6.3）；不拿「其它套件已绿」冒充这条绿 |
-| 5 | **预览 ticket/cookie 的 TTL 实测**（60s/15min ⚠️） | 参数待决策者确认（portal §2.8） | 拍板后按值测；未拍板前只测「过期即拒」的方向性断言，不测具体秒数 |
+| 5 | **预览 ticket / 会话 grant 的服务端 TTL 实测**（60s/15min ⚠️） | 参数待决策者确认（portal §2.8） | 拍板后按值测；未拍板前只测「过期即拒」的方向性断言，不测具体秒数（PR #998 的真机腿用 60s 压测窗口实测过两个方向：闲置满 TTL → `401 preview_session_expired`；期间每次放行把 `expires_at` 刷成 now+TTL） |
 | 6 | **多 FDE 全量隔离**（30 FDE 规模） | P2（deploy §7.2「多 FDE」），P1 单 FDE | P1 只测「单 FDE + 假容器」的拓扑隔离；30 FDE 规模/批量 offboarding 归 P2 |
 | 7 | **DNS-01 / 真实证书 / VPN-only / 公网可达**（env §1/§2/§3 🕓 部署期） | 部署期事项，P1 开发不需要 | 开发期用 hosts/localhost 变通 + 自签/http；部署期按 env §9 探测后实测 |
 | 8 | **告警通知通道**（邮件/IM） | P2+ 延后（user-space §7.3 / 规格 §14） | 只断言「告警**状态**落库可查」，不测「收到通知」 |
@@ -899,7 +899,7 @@ P1 交付完成 = 同时满足：
 | # | 事项 | 当前倾向（引用） | 影响 |
 |---|---|---|---|
 | 1 | P1 是否含预览/真实 LLM | 不含预览/真实 LLM；对话验收走 mock 网关（deploy §7.3） | §4.1 分支 |
-| 2 | preview ticket TTL / 预览 cookie TTL | 60s / 15min 滚动（portal §2.8 ⚠️） | §3.2 B、§5-5 |
+| 2 | preview ticket TTL / 预览会话（服务端 grant）TTL | 60s / 15min（`expires_at` 闲置滚动；#997 起 cookie 不带 `Max-Age`）（portal §2.8 ⚠️） | §3.2 B、§5-5 |
 | 3 | 租约/心跳/事件批量/背压/spool 配额/capacity | 90s/15s/250ms·2KB/10000·4MB/256MB·1GB/4（env §11.1 + runner §15 ⚠️） | §3.4 R7/R8 |
 | 4 | materializer outbox 复用 `route_outbox` 还是新增表 | ✅ 已定稿：新增 `materialize_outbox` + `materialize_revisions`（A7，不复用 `route_outbox`，schema.sql §9 / model §1.22） | §3.3 物化测试的 outbox 落点 |
 | 5 | argon2id 参数 / 口令长度 / TOTP 强制 | `m=19MiB,t=2,p=1` / ≥12 / 强制（portal §2.9.4 ⚠️） | §3.2 A |

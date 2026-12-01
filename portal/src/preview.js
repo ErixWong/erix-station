@@ -239,8 +239,10 @@ async function handleSessionCookie(pool, config, {
   const exposureDeny = await checkExposure(pool, allocation, g.user_id);
   if (exposureDeny) return { ...exposureDeny, ...audit };
 
-  // 滚动续期（刷新 expires_at / last_seen_at 并重发 cookie）。
-  // #677 P3 第五批：TTL 同样取现读入参（缺省 = 启动快照），与 Set-Cookie 的 Max-Age 同源。
+  // 滚动续期（刷新服务端 expires_at / last_seen_at）。cookie 照原样重发，但**放行（2xx）路径的
+  // Set-Cookie 到不了浏览器**（#997）⇒ 续期的实际效果只有下面这一条 UPDATE。
+  // #677 P3 第五批：TTL 取现读入参（缺省 = 启动快照）；#997 起 `expires_at` 是本旋钮**唯一**消费点
+  //（预览 cookie 不带 Max-Age ⇒ 浏览器侧没有自己的倒计时，原来那句「与 Max-Age 同源」自动成立）。
   const expiresAt = new Date(now.getTime() + sessionTtlSeconds * 1000);
   await pool.query(
     `UPDATE preview_grants SET expires_at = $2, last_seen_at = $3 WHERE id = $1`,

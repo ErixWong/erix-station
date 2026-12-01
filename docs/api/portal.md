@@ -601,7 +601,7 @@
 
 ### 2.4 `POST /api/auth/logout`
 
-- 响应 `204`，删除服务端 `login_sessions` 记录，并下发过期 cookie 清除客户端副本。
+- 响应 `204`，**吊销**服务端 `login_sessions` 行（`auth.revokeSession()` 是 `UPDATE … revoked_at = now()`，**不删行**），并下发过期 cookie 清除客户端副本。
 - 未登录调用返回 `401 unauthorized`。
 - **#429（方案 B「凭证血缘」）：登出同时回收本次登录会话签发的预览凭证。**同一事务形状的
   单语句 CTE：吊销 `login_sessions` 行 + 按 `preview_grants.login_session_id` 血缘把**仍
@@ -615,7 +615,7 @@
   - **多设备语义**：血缘按 `login_session_id` 命中，不按 `user_id` 连坐——A 在设备 1 登出，
     设备 2 的登录会话所签预览票不受影响。
   - **发布窗口**：`login_session_id` 可空（迁移 `0025`，不回填）。血缘缺失的存量活跃凭证登出救不了，
-    最迟 `expires_at`（session ≤15min 滚动）自然到期，一次性窗口、无数据修复。
+    最迟闲置满 TTL 由 `expires_at` 到期（session 默认 15min **闲置**口径，#997 起 cookie 不带 `Max-Age`；⚠️ 这是闲置上限**不是**绝对寿命，见 §2.8「绝对上限」行），一次性窗口、无数据修复。
   - 其它回收路径不变：用户 `disabled` 撤销该用户**全部** active grant（§2.9.3，含代签），
     allocation `released` 撤销该 allocation 上全部 active（§2.8）；登出这条是**按血缘**的窄口径。
 
@@ -778,7 +778,7 @@ Traefik 对 `<FDE_WILDCARD_HOST>`（`*.fde.<BASE_DOMAIN>`）的每个请求先�
 3. **取凭证**：先查 `X-Forwarded-Uri` 的 `preview_ticket` 参数；无 ticket 再查 `__Host-fde_preview` cookie；两者皆无 → `403 forbidden`（`preview_ticket_required`）。ticket 签发 / 预览 cookie 校验 / `allocated→active` 升级已由 WP2b 实现。
 4. **校验凭证（按哈希查库，不解析 `sub`；所有凭证查询显式带 `state='active'`）**：
    - ticket（bootstrap）：`h = sha256(ticket)` → 查 `preview_grants`（`kind='ticket'`）。必须满足：存在、`state='active'`、未 `revoked_at`、未过期（`expires_at > now()`）、`allocation_id` == 第 1 步的 allocation。任一不满足 → 失败分支（见下）。
-   - 预览 cookie（steady-state）：`h = sha256(cookie)` → 查 `preview_grants`（`kind='session'`）。必须满足：存在、`state='active'`、未 `revoked_at`、未过期、`allocation_id` 匹配；否则 `401 unauthorized`（`preview_session_invalid` / `preview_session_expired`）。校验通过则滚动续期（刷新 `expires_at`/`last_seen_at` 并重发 cookie）。
+   - 预览 cookie（steady-state）：`h = sha256(cookie)` → 查 `preview_grants`（`kind='session'`）。必须满足：存在、`state='active'`、未 `revoked_at`、未过期、`allocation_id` 匹配；否则 `401 unauthorized`（`preview_session_invalid` / `preview_session_expired`）。校验通过则滚动续期（刷新服务端 `expires_at`/`last_seen_at`）。⚠️ **#997**：放行是 2xx，Traefik 不会把认证响应的 `Set-Cookie` 透传给浏览器，所以「重发 cookie」在服务端记账、不在浏览器生效——续期的效果全部落在 `expires_at` 上，cookie 本身不带 `Max-Age`（见 §2.8「预览 cookie 语义」TTL 行）。
    - ticket 失败分支：
      - 不存在 / 已过期 / 格式非法 → `401 unauthorized`（`preview_ticket_invalid` / `preview_ticket_expired`）
      - 已撤销（`state='revoked'`）→ `403 forbidden`（`preview_ticket_revoked`）
@@ -788,11 +788,11 @@ Traefik 对 `<FDE_WILDCARD_HOST>`（`*.fde.<BASE_DOMAIN>`）的每个请求先�
    - `private`：`user_id == allocation.fde_id` **或** `users(user_id).role == 'admin'`（**显式 admin 例外，写审计 + 告警**）；否则 `403 forbidden`
    - `org-visible`：任意**有效且 `users.status='active'`** 的已认证用户 → 通过
    - `public`：不要求凭证（跳过第 3/4 步的凭证校验，但仍须过第 1/2 步 allocation 校验）；**默认不给**（规格 §6.5，仅 admin 可开）
-   - 额外：`users.status='disabled'` 的用户一律拒绝（`403 forbidden`）。
+   - 额外：`users.status='disabled'` 的用户一律拒绝（`403 forbidden`）。⚠️ 这条判的是**有凭证的主体**；`public` 不要求凭证、无主体可判 ⇒ 被禁用用户的 `public` 预览页仍可达（既有语义，非 #998 引入；带凭证那条由 `disabled` 撤销该用户全部 active grant 兜住，§2.9.3）
 6. **ticket 通过（bootstrap）→ 换取预览 cookie（crash-safe，单事务）**：
    - **同一 DB 事务**内完成：① 原子消费 ticket（`UPDATE preview_grants SET state='used', used_at=now() WHERE id=$id AND state='active' AND used_at IS NULL`，影响 0 行 = 已被消费，走重放分支）；② 派生 session token（**确定性**：`session_token = "s_" + base64url(HMAC-SHA256(session_signing_key, "preview-session:" + ticket))`，**不存明文**；`session_signing_key` 为 portal 服务端密钥、永不下发）；③ 幂等创建 session grant（`INSERT ... (token_hash=sha256(session_token), kind='session', user_id, allocation_id, issuer_id, parent_ticket_id, expires_at=now()+15min) ON CONFLICT (token_hash) DO NOTHING`）并记录 **ticket→session 关联**（`parent_ticket_id`）。
    - **响应丢失后的安全重放**：ticket 已被消费（第①步 0 行）但浏览器未收到 cookie 时，同一 ticket 再次到来 → 查 `parent_ticket_id=$id` 的 session 行：若存在且 `state='active'` 未过期 → **返回同一 bootstrap 结果**（同样的 `Set-Cookie` + `Location`，因 token 确定性派生）——**不产生第二个 session token、不改状态、不 403**；若该 session 已 `revoked`/`expired`（真·重放）→ `403 preview_ticket_used`。
-   - 返回 `302 Found` + `Set-Cookie: __Host-fde_preview=<session_token>; Secure; HttpOnly; SameSite=Lax; Path=/; Max-Age=<TTL>`（**不设 `Domain`**，host-only 于当前预览 host）+ `Location: <原 URL 的绝对形式，剔除 preview_ticket 参数与 fragment>`。浏览器跟随重定向后带预览 cookie 再请求，命中第 2 种凭证。
+   - 返回 `302 Found` + `Set-Cookie: __Host-fde_preview=<session_token>; Secure; HttpOnly; SameSite=Lax; Path=/`（**不设 `Domain`**，host-only 于当前预览 host；**不带 `Max-Age`/`Expires`**——预览 cookie 是**会话 cookie**，理由见 §2.8 预览 cookie 语义的 TTL 行与 issue #997）+ `Location: <原 URL 的绝对形式，剔除 preview_ticket 参数与 fragment>`。浏览器跟随重定向后带预览 cookie 再请求，命中第 2 种凭证。
 7. **预览 cookie 通过（steady-state）→ 放行**：`200` + 响应头 `X-Auth-User: <fde_name>`（Traefik `authResponseHeaders` 透传给上游；`public` 放行同样带 `X-Auth-User: <fde_name>`，取自 allocation）。
 
 | 响应 | 含义 |
@@ -876,8 +876,9 @@ Traefik 对 `<FDE_WILDCARD_HOST>`（`*.fde.<BASE_DOMAIN>`）的每个请求先�
 | 项 | 取值 / 语义 |
 |---|---|
 | 生成 | ticket 首次校验通过后，forwardAuth 在**同一事务**内消费 ticket 并**确定性派生** session token（`HMAC-SHA256(session_signing_key, "preview-session:" + ticket)`，不存明文），存 `preview_grants`（`kind='session'`，记 `parent_ticket_id`），并 `302` 下发 `Set-Cookie`（§2.7 第 6 步） |
-| 名称 / 属性 | `__Host-fde_preview`；`Secure`/`HttpOnly`/`SameSite=Lax`/`Path=/`、**不设 `Domain`（host-only 于当前预览 host）**；开发期纯 HTTP 按 §2.5 同法去 `__Host-` 前缀并关 `Secure` |
-| TTL | `Max-Age` 与 `expires_at` 一致：**15 分钟 ⚠️ 待决策者确认**，滚动续期（每次 forwardAuth 成功刷新） |
+| 名称 / 属性 | `__Host-fde_preview`；`Secure`/`HttpOnly`/`SameSite=Lax`/`Path=/`、**不设 `Domain`（host-only 于当前预览 host）**；开发期纯 HTTP 按 §2.5 同法去 `__Host-` 前缀并关 `Secure`；**不带 `Max-Age`/`Expires`**（会话 cookie，#997——`Max-Age` 只有 bootstrap 那次能落地，落地即成绝对时钟） |
+| TTL | 失效时机**只由服务端 `preview_grants.expires_at` 决定**：默认 **15 分钟无请求即过期**（`preview.session_ttl_seconds`，热改），每次 forwardAuth 放行都刷新 `expires_at`/`last_seen_at` ⇒ 语义是**闲置**满 TTL 才失效。⚠️ **#997**：cookie 本身**不带 `Max-Age`**——Traefik 放行（2xx）不透传认证响应的 `Set-Cookie`（dev 栈实测：只有 3xx/4xx 原样透传），`Max-Age` 落地就变成「从点开那一刻起算的绝对时钟」，与「滚动」承诺相反。**15 分钟这个数不变，仍标 ⚠️ 待决策者确认** |
+| 绝对上限 | **没有**。`preview_grants` 只有 `expires_at`（`docs/data/schema.sql`），每次 forwardAuth 放行都把它刷成 `now()+TTL` ⇒ 只要两次请求的间隔短于 TTL，一枚凭证可以一直续下去，直到显式登出（血缘）、`disabled` / allocation `released` 回收。⚠️ **#998 的取舍**：改动前 cookie 带 `Max-Age`，浏览器侧意外有一条「从点开起算的绝对 TTL」上界（但它本来就不续期、也管不住库内 grant）；会话 cookie 化去掉了这条意外上界。**要不要一条真正的绝对寿命上限是另一件事**（`#429` 标题里「无绝对上限」那一半边没在本单解决，需要新列 + 迁移），本单不承诺 |
 | 撤销 | `revoked_at` 置位 / TTL 过期 / allocation `released` / 用户 `disabled` / **签发会话登出（#429，按 `login_session_id` 血缘，见 §2.4）** 均失效（前三项 forwardAuth 每请求重查；登出撤销是写侧回收，forwardAuth 只看到 `state='revoked'`） |
 | 上游可见性 | **预览 cookie 与 portal session cookie 都绝不到达预览上游**：二者 host-only、只在各自 host 发送；Traefik `strip-cookie` 中间件在放行后删除 `Cookie`（fde-platform §6.4）——上游 dev server 收到的请求头里**没有 `Cookie`** |
 
@@ -4335,7 +4336,7 @@ DTO 的 `effectiveText` / `templateBytes` 仍用 `example`（那是给人看的�
 | --- | --- | --- | --- | --- |
 | `session.ttl_seconds` | `SESSION_TTL_SECONDS` | 整数 `60..2592000` 秒 | `hot` | 登录建会话 / 续期时现读 |
 | `workspace.retention_days` | `ERIX_WORKSPACE_RETENTION_DAYS` | 整数 `0..3650` 天（**`0` 是有效值** = 不自动清理） | `hot` | offboarding 循环每一拍现读 |
-| `preview.session_ttl_seconds` | `PREVIEW_SESSION_TTL_SECONDS` | 整数 `60..86400` 秒（默认 `900`；**`0` 非法**：签出来即过期） | `hot` | `handleForwardAuth` 签发 / 续期预览 cookie 时现读（`preview.js` 算 `expires_at` + `http.js` 的 `Set-Cookie` `Max-Age`，同一请求共用一次） |
+| `preview.session_ttl_seconds` | `PREVIEW_SESSION_TTL_SECONDS` | 整数 `60..86400` 秒（默认 `900`；**`0` 非法**：签出来即过期） | `hot` | `handleForwardAuth` 现读一次后传下去（`http.js`），由 `preview.js` 算库内 `expires_at`，同一请求共用一次；⚠️ **#997 起 `Set-Cookie` 不再带 `Max-Age`**，本旋钮只剩 `expires_at` 这一个消费点 |
 | `preview.ticket_ttl_seconds` | `PREVIEW_TICKET_TTL_SECONDS` | 整数 `1..3600` 秒（**`0` 非法**：签出来即过期） | `hot` | 签预览票时现读（批量整批共用一次） |
 | `session.auto_title_min_new` | `ERIX_SESSION_AUTO_TITLE_MIN_NEW` | 整数 `1..100` 轮（默认 `3`；**`0` 非法**：每拍重算标题） | `hot` | `evaluateAutoTitle()` 每次评估标题时现读（`session-title.js`） |
 | `loop.onboarding_idle_backoff_ms` | `ONBOARDING_IDLE_BACKOFF_MAX_MS` | 整数 `1..60000` 毫秒（默认 `30000`；**`0` 非法**：每拍空转） | `hot` | onboarding 循环**每一拍**在决定 sleep 之前现读 |
@@ -5425,7 +5426,7 @@ portal 自身限流（登录爆破等，§2）也用 `429 rate_limited`，统一
 | 5 | 任务下发 push→pull 演进 | **拉模型为终态**；push 仅作 P2 优化后置（⚠️ 待决策者确认，不作默认契约） | §6.3（`container_unreachable` 出现条件） |
 | 6 | `run.cost` 记账口径 | 依赖 Q1/Q4 | §4.1（P1 可为 `null`） |
 | 7 | 预览 ticket TTL 秒数 | **60s** | §2.8 |
-| 8 | 预览 cookie TTL（是否滚动续期） | **15min，滚动** | §2.7 / §2.8 |
+| 8 | 预览会话（服务端 grant）TTL（是否滚动续期） | **15min，滚动**（#997：滚动只在服务端 `expires_at`，cookie 不带 `Max-Age`） | §2.7 / §2.8 |
 | 9 | 开发期 cookie 切换方式 | `COOKIE_PROFILE=prod\|dev-http` | §2.5（已落地 env §10） |
 | 10 | argon2id 参数 / 口令长度下限 | `m=19MiB,t=2,p=1` / 长度 ≥ 12 | §2.9.4 |
 | 11 | 本地 admin 数量上限 | 1~2（或收紧为 1） | §2.9.1 |
