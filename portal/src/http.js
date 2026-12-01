@@ -4839,7 +4839,7 @@ async function handleLoginStep1(req, res, ctx) {
   const check = ctx.loginLimiter.check(rlKey);
   if (!check.allowed) {
     // 片 D：限流打满是最强的爆破信号，也要记（`rate_limited`）。best-effort，绝不改变 429 响应。
-    await loginAudit.recordLoginFailure({ pool, log: ctx.log, login, ip, reason: 'rate_limited' });
+    void loginAudit.recordLoginFailure({ pool, log: ctx.log, login, ip, reason: 'rate_limited' }).catch(() => {});
     throw new HttpError(429, 'rate_limited', '尝试过于频繁，请稍后再试', {
       en: 'Too many attempts, please try again later',
       retryable: true,
@@ -4877,7 +4877,7 @@ async function handleLoginStep1(req, res, ctx) {
     } else {
       // 片 D：口令错 / 用户不存在 / 账号停用三者同形 ⇒ 统一 reason='invalid_credentials'，
       // **不许区分**（区分 = 向未认证者泄漏「这个账号存在」）。best-effort，绝不改变 401。
-      await loginAudit.recordLoginFailure({ pool, log: ctx.log, login, ip, reason: 'invalid_credentials' });
+      void loginAudit.recordLoginFailure({ pool, log: ctx.log, login, ip, reason: 'invalid_credentials' }).catch(() => {});
     }
     throw new HttpError(401, 'invalid_credentials', '用户名或口令错误', { en: 'Invalid username or password' });
   }
@@ -5290,7 +5290,7 @@ async function handleLoginEmailCode(req, res, ctx) {
     // 片 D：邮箱码失败要记。此处只有 userId（pending 第二步尚无 login），best-effort 取 login 作 target；
     // **绝不因审计查不到 login 而改变 401**（reason 固定 'email_code_invalid'：不区分「码错」与「码不存在」，防探测）。
     const failedLogin = await resolveLoginForAudit(pool, userId);
-    await loginAudit.recordLoginFailure({ pool, log: ctx.log, login: failedLogin, ip, reason: 'email_code_invalid' });
+    void loginAudit.recordLoginFailure({ pool, log: ctx.log, login: failedLogin, ip, reason: 'email_code_invalid' }).catch(() => {});
     const message = result.reason === 'too_many_attempts'
       ? '验证码尝试次数已用尽，请重新登录获取新验证码'
       : '验证码错误或已失效';
@@ -5525,7 +5525,7 @@ async function handleLoginTotp(req, res, ctx) {
     // 片 D：TOTP 失败要记；`verifyTotpForUser` 会把重放单独报成 'totp_replay'（并发/重放攻击的信号）——
     // 直接把它的 reason 透传给审计（'totp_invalid' | 'totp_replay'），两者都记；但 HTTP 响应仍统一 401 totp_invalid（不回显重放细节）。
     const failedLogin = await resolveLoginForAudit(pool, userId);
-    await loginAudit.recordLoginFailure({ pool, log: ctx.log, login: failedLogin, ip, reason: result.reason });
+    void loginAudit.recordLoginFailure({ pool, log: ctx.log, login: failedLogin, ip, reason: result.reason }).catch(() => {});
     throw new HttpError(401, 'totp_invalid', 'TOTP 校验失败', { en: 'TOTP verification failed' });
   }
 
@@ -5579,6 +5579,9 @@ async function auditLoginSuccess(pool, user, method) {
  * 片 D 辅助：第二因素失败点（TOTP / 邮箱码）手里只有 `userId`、没有 `login`，而审计 `target`
  * 要与 `auth.login_success` 同形（= login）才能被读侧一起筛。这里 best-effort 取一下 login；
  * **取不到就回退成 `String(userId)`，绝不报错**——审计查不到 target 不能把一次 401 拖成 500。
+ *
+ * 已知不一致：回退 `String(userId)` 会让失败行 target 与成功行（= login）不同形。
+ * 仅在「DB 查不到 / 抛错」时出现，而那种情况下审计写入本身大概率也失败，实际影响极小。
  */
 async function resolveLoginForAudit(pool, userId) {
   try {

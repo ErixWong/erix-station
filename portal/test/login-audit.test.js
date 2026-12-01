@@ -21,6 +21,7 @@ import {
   resetLoginFailure,
   resetLoginAuditForTest,
   __size,
+  __drain,
   LOGIN_FAILURE_LIMITS,
 } from '../src/login-audit.js';
 import { createServer } from '../src/http.js';
@@ -61,6 +62,7 @@ test('四个 reason 各一条：action / target / actor_id=null / details 恰为
     resetLoginAuditForTest();
     const pool = new RecorderPool();
     await recordLoginFailure({ pool, log: QUIET_LOG, login: 'alice', ip: '1.2.3.4', reason, now: 1000 });
+    await __drain();
     const audits = auditCalls(pool);
     assert.equal(audits.length, 1, `${reason}：应恰好写一条 audit_log`);
     const a = decodeAudit(audits[0]);
@@ -74,6 +76,7 @@ test('四个 reason 各一条：action / target / actor_id=null / details 恰为
 test('totp_replay 也是合法 reason（重放信号，与 totp_invalid 并列）', async () => {
   const pool = new RecorderPool();
   await recordLoginFailure({ pool, log: QUIET_LOG, login: 'bob', ip: '5.6.7.8', reason: 'totp_replay', now: 1000 });
+  await __drain();
   const a = decodeAudit(auditCalls(pool)[0]);
   assert.equal(a.action, 'auth.login_failed');
   assert.deepEqual(a.details, { reason: 'totp_replay', suppressed_count: 0 });
@@ -85,6 +88,7 @@ test('防刷：同一 login+IP 连打 20 次 ⇒ 账上恰好 2 条，第 2 条 
   for (let i = 0; i < 20; i++) {
     await recordLoginFailure({ pool, log: QUIET_LOG, login: 'alice', ip: '1.2.3.4', reason: 'invalid_credentials', now: 1_000_000 + i });
   }
+  await __drain();
   const audits = auditCalls(pool);
   // 语义写死：去重条件 ② 是「自上次入账再满 10 次」（入账后计数归零），故 20 次落在**第 1 次与第 11 次**
   //（第 1 次之后的第 10 次失败），**恰好 2 条**——这正对应工单「第 1 次 + 第 10 次」的意图；
@@ -99,6 +103,7 @@ test('成功清零：失败 1 次 → resetLoginFailure → 再失败 1 次 ⇒ 
   await recordLoginFailure({ pool, log: QUIET_LOG, login: 'alice', ip: '1.2.3.4', reason: 'invalid_credentials', now: 900_000 });
   resetLoginFailure('alice', '1.2.3.4');
   await recordLoginFailure({ pool, log: QUIET_LOG, login: 'alice', ip: '1.2.3.4', reason: 'invalid_credentials', now: 900_001 });
+  await __drain();
   const audits = auditCalls(pool);
   assert.equal(audits.length, 2, '成功清键后下一次失败重新记（否则被去重吃掉）');
   // 两条都应是「第 1 次」形态（suppressed_count=0），证明计数确实被 reset 归零。
@@ -110,6 +115,7 @@ test('不同 IP 不互相去重：同 login 两个 ip 各 1 次 ⇒ 2 条', asyn
   const pool = new RecorderPool();
   await recordLoginFailure({ pool, log: QUIET_LOG, login: 'alice', ip: '1.2.3.4', reason: 'invalid_credentials', now: 5000 });
   await recordLoginFailure({ pool, log: QUIET_LOG, login: 'alice', ip: '9.9.9.9', reason: 'invalid_credentials', now: 5000 });
+  await __drain();
   assert.equal(auditCalls(pool).length, 2, '去重键含 ip ⇒ 不同源各记一条');
 });
 
@@ -117,6 +123,7 @@ test('红线：details 的 JSON 里只有 {reason, suppressed_count}，不含口
   const pool = new RecorderPool();
   const SECRET = 'hunter2-topsecret-totp-9931';
   await recordLoginFailure({ pool, log: QUIET_LOG, login: 'alice', ip: '1.2.3.4', reason: 'invalid_credentials', now: 6000 });
+  await __drain();
   const call = auditCalls(pool)[0];
   const a = decodeAudit(call);
   // 键集合封闭：只有 reason + suppressed_count，给不了口令/验证码留位置。
@@ -131,7 +138,7 @@ test('有界：造 MAX+2 个不同键 ⇒ 去重表封顶（__size() ≤ MAX_ENT
   const pool = new RecorderPool();
   const MAX = LOGIN_FAILURE_LIMITS.MAX_ENTRIES;
   assert.equal(MAX, 5000, '上限常量按里程碑 2 定为 5000');
-  // 同一个 now ⇒ 没有「已过期」项可清 ⇒ 触发的是「到顶整体 clear」这条兜底路径。
+  // 同一个 now ⇒ 没有「已过期」项可清 ⇒ 触发的是「到顶 FIFO 淘汰最旧」这条兜底路径。
   for (let i = 0; i < MAX + 2; i++) {
     await recordLoginFailure({ pool, log: QUIET_LOG, login: `u${i}`, ip: '1.1.1.1', reason: 'rate_limited', now: 7000 });
   }
@@ -177,6 +184,7 @@ test('HTTP：口令错 ⇒ 401 且写一行 auth.login_failed（details 不含�
       body: JSON.stringify({ login: 'alice', password: wrongPassword }),
     });
     assert.equal(res.status, 401, '口令错 ⇒ 401');
+    await __drain();
     const failed = pool.audit.filter((a) => a.action === 'auth.login_failed');
     assert.equal(failed.length, before + 1, 'audit_log 应多恰好一行 auth.login_failed');
     const row = failed[failed.length - 1];
@@ -190,4 +198,66 @@ test('HTTP：口令错 ⇒ 401 且写一行 auth.login_failed（details 不含�
     await new Promise((res) => server.close(res));
     fs.rmSync(staticDir, { recursive: true, force: true });
   }
+});
+
+// ── 新增：容量淘汰 / 控制字符 / __drain() ────────────────────────────────────
+
+test('容量淘汰：FIFO 只淘汰最旧一批，不牵连其他键（vs 旧 clear() 会清空全部）', async () => {
+  const pool = new RecorderPool();
+  const MAX = LOGIN_FAILURE_LIMITS.MAX_ENTRIES;
+  // 造满 MAX 个键，每个第 1 次即入账，用固定 now 避免过期。
+  for (let i = 0; i < MAX; i++) {
+    await recordLoginFailure({ pool, log: QUIET_LOG, login: `u${i}`, ip: '1.1.1.1', reason: 'rate_limited', now: 7000 });
+  }
+  assert.equal(__size(), MAX, '刚好填满，尚未触发淘汰');
+  // 再加 1 个新键 ⇒ 触发 FIFO 淘汰（最旧的先走）。
+  await recordLoginFailure({ pool, log: QUIET_LOG, login: 'newcomer', ip: '1.1.1.1', reason: 'rate_limited', now: 7000 });
+  await __drain();
+  const size = __size();
+  assert.ok(size <= MAX, `size=${size} 必须 ≤ MAX=${MAX}`);
+  assert.ok(size > MAX * 0.8, `size=${size} 应 > MAX*0.8=${MAX * 0.8}（FIFO 只淘汰一批，不是全部）`);
+  // 最早那个键已被淘汰：再次 recordLoginFailure 它应该是「第 1 次」并立刻入账。
+  const before = auditCalls(pool).length;
+  await recordLoginFailure({ pool, log: QUIET_LOG, login: 'u0', ip: '1.1.1.1', reason: 'rate_limited', now: 7000 });
+  await __drain();
+  const after = auditCalls(pool).length;
+  assert.equal(after, before + 1, 'u0 被淘汰后重新从第 1 次起算，应立刻入账');
+  // 但未被淘汰的键仍保留计数：u4999 不应重新入账。
+  await recordLoginFailure({ pool, log: QUIET_LOG, login: 'u4999', ip: '1.1.1.1', reason: 'rate_limited', now: 7000 });
+  await __drain();
+  assert.equal(auditCalls(pool).length, after, 'u4999 仍在表中（计数=2），被去重吃掉，不写新行');
+});
+
+test('控制字符过滤：login 带 \\u0000/\\u001f 时被规范化，去重键与 target 同用规范化值', async () => {
+  const pool = new RecorderPool();
+  // 'a\u0000b\u001f' → auditLogin → 'ab'
+  await recordLoginFailure({ pool, log: QUIET_LOG, login: 'a\u0000b\u001f', ip: '1.2.3.4', reason: 'invalid_credentials', now: 8000 });
+  await __drain();
+  const audits = auditCalls(pool);
+  assert.equal(audits.length, 1);
+  const a = decodeAudit(audits[0]);
+  assert.equal(a.target, 'ab', 'target 应为去控制字符后的值');
+  // 同 IP + login='ab' 应与上面的键完全相同（共享计数），不写新行。
+  await recordLoginFailure({ pool, log: QUIET_LOG, login: 'ab', ip: '1.2.3.4', reason: 'invalid_credentials', now: 8001 });
+  await __drain();
+  assert.equal(auditCalls(pool).length, 1, '规范化后同一键 ⇒ 去重生效，不写第二条');
+  // resetLoginFailure('ab', ip) 应能清掉 'a\u0000b\u001f' 的键（二者规范化后相同）。
+  resetLoginFailure('ab', '1.2.3.4');
+  await recordLoginFailure({ pool, log: QUIET_LOG, login: 'a\u0000b\u001f', ip: '1.2.3.4', reason: 'invalid_credentials', now: 8002 });
+  await __drain();
+  assert.equal(auditCalls(pool).length, 2, 'resetLoginFailure(‘ab’) 清掉了 a\u0000b\u001f 的键 ⇒ 重新从第 1 次起算');
+});
+
+test('__drain()：fire-and-forget 后 await __drain() 可看到写入', async () => {
+  const pool = new RecorderPool();
+  // recordLoginFailure 现在「入队即返回」，不阻塞；此时 INSERT 尚未执行。
+  await recordLoginFailure({ pool, log: QUIET_LOG, login: 'drain-test', ip: '9.8.7.6', reason: 'invalid_credentials', now: 9000 });
+  // fire-and-forget：此时 DB 写可能还没跑完（取决于微任务调度）。
+  // 等待链尾确保写入完成。
+  await __drain();
+  const audits = auditCalls(pool);
+  assert.equal(audits.length, 1, '__drain() 后应能看到写入');
+  const a = decodeAudit(audits[0]);
+  assert.equal(a.target, 'drain-test');
+  assert.equal(a.action, 'auth.login_failed');
 });

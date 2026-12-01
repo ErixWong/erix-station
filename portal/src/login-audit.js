@@ -20,6 +20,18 @@
  * 审计写失败**绝不允许**把一次 401 变成 500 或让登录响应形状漂移。代价（账可能缺）靠 error 日志兜底，
  * 口径同 `docs/design/admin-audit.md` §5 类 3。
  *
+ * ── 不阻塞认证响应（fire-and-forget 链）──────────────────────────────────
+ * `recordLoginFailure` 做纯内存去重后立即返回（入队即返回）；审计 INSERT 挂在模块级 `lastWrite`
+ * 链上（`lastWrite = lastWrite.then(() => doWrite(…)).catch(() => {})`），**不 await、不阻塞
+ * 401/429 响应**。进程退出时可能丢最后几条（best-effort 口径，可接受）；**不要**为了「不丢」
+ * 又改回 await。测试用 `__drain()` 等所有待写完成再断言。
+ *
+ * ── 控制字符过滤（`auditLogin`）──────────────────────────────────────────
+ * `login` 先过 `auditLogin()`：去 `[\u0000-\u001f\u007f]` 再截 256 字符。
+ * 控制字符既污染账本又会撞去重键——`\u0000` 是键分隔符，login 里带它就能与别的键
+ * 碰撞（`a\u0000b` + ip `c` 与 `a` + ip `b\u0000c` 同键）。去重键与 `target` 都用
+ * 规范化后的值，否则同一账号的成功清零（`resetLoginFailure`）与失败计数会对不上。
+ *
  * ── 为什么 `ip` 只作去重键、不入账 ─────────────────────────────────────
  * `ip` 是去重维度的天然一部分（同一 login 从不同 IP 来 = 不同攻击源，各自独立去重）。但 `details`
  * 只登记 `{reason, suppressed_count}`（registry 的 `fields`）：IP 属会话/连接元数据，`login_sessions`
@@ -50,29 +62,59 @@ const RECORD_INTERVAL_MS = 60 * 1000;
 const RECORD_EVERY = 10;
 /**
  * 表体积硬上限：这张表的键含 `login`，理论上可被「拿一堆用户名扫」无限堆高，而它只服务 10 分钟窗口。
- * 超上限先清所有过期项；清完仍到顶就整体 `clear()`（宁可少去重几行，也不让一个失败面把内存当自由存储）。
+ * 超上限先清所有过期项；清完仍到顶就按 Map 插入顺序 FIFO 淘汰最旧的（删到 `size < MAX * 0.9`），
+ * 一次淘汰一批、**不一次性清空**——`clear()` 会让攻击者用一批随机 login+IP 打满一次就能把全体
+ * 活跃计数打回零（防刷失效），FIFO 只影响被淘汰的那一个键，不牵连别的键。
  * 口径照 `portal/src/admin-seat-content.js` 的 `evictAuditDedup`；唯一差别：这里用 `>= MAX` 触发，
  * 保证 `__size()` **永不超过** `MAX_ENTRIES`（硬上限，便于测试与内存预期）。
  */
 const MAX_ENTRIES = 5000;
 
-/** 进程内去重表：键 = `login + '\u0000' + ip`，值 = 计数/窗口/上次入账/待合并计数。 */
+/**
+ * 规范化 login：去控制字符 `[\u0000-\u001f\u007f]` + 截 256 字符。
+ * 去重键与 `target` 都走这个，保证同一账号的失败计数与成功清零对得上。
+ */
+function auditLogin(login) {
+  return String(login).replace(/[\u0000-\u001f\u007f]/g, '').slice(0, 256);
+}
+
+/** 进程内去重表：键 = `auditLogin(login) + '\u0000' + ip`，值 = 计数/窗口/上次入账/待合并计数。 */
 const dedup = new Map();
 
 /**
+ * fire-and-forget 写入链：每次 `recordLoginFailure` 需要入账时把 INSERT 追加到链尾，
+ * 链上每段自带 `.catch(() => {})`，永不抛。进程退出时链尾可能丢（best-effort 口径）。
+ */
+let lastWrite = Promise.resolve();
+
+/**
  * 体积兜底（**不是 LRU**）：见 `MAX_ENTRIES` 注释。在**插入新键之前**调用，
- * 这样整体 `clear()` 之后仍能保住即将写入的那一条新键。
+ * 这样 FIFO 淘汰之后仍能保住即将写入的那一条新键。
+ *
+ * 1) 先扫一遍删过期项；
+ * 2) 仍 `>= MAX_ENTRIES` 时按 Map 插入顺序（最旧→最新）FIFO 淘汰，删到 `size < MAX * 0.9`。
+ *    FIFO 代价：被淘汰的键下一次会重新记第 1 条，但它**不牵连别的键**。
+ *    旧版 `dedup.clear()` 把全体打回零——攻击者拿 5000 个不同 login+IP 打满一次 ⇒
+ *    所有活跃计数归零 ⇒ 受害者刚被打到第 9 次，下一次又变成「第 1 次」重新入账。
  */
 function evictIfNeeded(now) {
   if (dedup.size < MAX_ENTRIES) return;
   for (const [key, entry] of dedup) {
     if (now - entry.windowStart >= WINDOW_MS) dedup.delete(key);
   }
-  if (dedup.size >= MAX_ENTRIES) dedup.clear();
+  if (dedup.size < MAX_ENTRIES) return;
+  // FIFO：Map 保持插入顺序，从最旧的开始删，一批淘汰到 90% 水位。
+  const watermark = MAX_ENTRIES * 0.9;
+  for (const key of dedup.keys()) {
+    if (dedup.size < watermark) break;
+    dedup.delete(key);
+  }
 }
 
 /**
  * 记录一次登录失败。best-effort：**永不抛**（内部走 `auditBestEffort`），绝不改变调用方的响应。
+ * 去重逻辑是纯内存、同步完成；审计 INSERT 挂在 `lastWrite` 链上，**不 await**（入队即返回）。
+ * 调用方用 `void recordLoginFailure(…).catch(() => {})` 即可，无需 await 响应路径。
  *
  * 去重规则（满足其一才入账，与模块头注一致）：
  *   ① 窗口内第 1 次；② `count % 10 === 0`；③ 距上次入账 ≥ 60s。
@@ -81,17 +123,18 @@ function evictIfNeeded(now) {
  * @param {object} args
  * @param {object} args.pool    pg 池（或测试里的 RecorderPool）；只经 `auditBestEffort` 用于 INSERT
  * @param {object} [args.log]   console-like（`{ error }`），透传给 `auditBestEffort`
- * @param {string} args.login   目标登录名（= 审计 target，也是去重键的一半）
+ * @param {string} args.login   目标登录名（= 审计 target，也是去重键的一半；经 `auditLogin` 规范化）
  * @param {string|null} args.ip 客户端 IP（只作去重键，**不入账**；可为 null）
  * @param {string} args.reason  'invalid_credentials' | 'totp_invalid' | 'totp_replay' | 'email_code_invalid' | 'rate_limited'
  * @param {number} [args.now]   当前毫秒（测试注入以便确定化窗口/间隔）
  */
 export async function recordLoginFailure({ pool, log, login, ip, reason, now = Date.now() }) {
-  const key = `${login}\u0000${ip}`;
+  const sanitized = auditLogin(login);
+  const key = `${sanitized}\u0000${ip}`;
   let entry = dedup.get(key);
   const isNew = entry == null || now - entry.windowStart >= WINDOW_MS;
   if (isNew) {
-    evictIfNeeded(now); // 先腾地方再插，保证新键不被随即 clear 掉
+    evictIfNeeded(now); // 先腾地方再插，保证新键不被随即淘汰掉
     entry = { count: 0, sinceRecord: 0, windowStart: now, lastRecordedAt: 0, recorded: false, suppressed: 0 };
   }
   entry.count += 1;
@@ -123,27 +166,29 @@ export async function recordLoginFailure({ pool, log, login, ip, reason, now = D
 
   if (!shouldRecord) return;
 
-  // best-effort：`auditBestEffort` 自带 retry + 失败 error 日志、**不抛**；这里再兜一层同步抛出，
-  // 保证「审计这侧无论怎么坏，登录失败响应都不受影响」。
-  try {
-    await auditBestEffort(pool, log, {
-      action: ACTIONS.AUTH_LOGIN_FAILED,
-      target: login,
-      details: { reason, suppressed_count: suppressedCount },
-    });
-  } catch (err) {
-    const logger = typeof log?.error === 'function' ? log : console;
-    logger.error('login_audit_write_failed', { reason, target: login, error: err?.message ?? String(err) });
-  }
+  // fire-and-forget：INSERT 挂链尾，不 await ⇒ 不阻塞调用方（401/429 响应路径）。
+  // `auditBestEffort` 自带 retry + 失败 error 日志、**不抛**；链上 `.catch(() => {})` 兜最后一道。
+  lastWrite = lastWrite.then(() => auditBestEffort(pool, log, {
+    action: ACTIONS.AUTH_LOGIN_FAILED,
+    target: sanitized,
+    details: { reason, suppressed_count: suppressedCount },
+  })).catch(() => {});
 }
 
 /**
- * 登录成功时清掉该 `login+IP` 的去重键。
+ * 登录成功时清掉该 `login+IP` 的去重键（纯内存，同步）。
  * 为什么必须清：不清的话，这个人**下一次**登录失败会落进上一轮的计数里被去重吃掉——
  * 而成功已经证明了「这是真人」，他随后的失败应当重新开始记录。清键后计数从 1 重新起算。
  */
 export function resetLoginFailure(login, ip) {
-  dedup.delete(`${login}\u0000${ip}`);
+  dedup.delete(`${auditLogin(login)}\u0000${ip}`);
+}
+
+/**
+ * 仅供测试：返回 `lastWrite` 链尾，`await __drain()` 等所有待写完成后再断言。
+ */
+export function __drain() {
+  return lastWrite;
 }
 
 /**
@@ -155,9 +200,10 @@ export function __size() {
   return dedup.size;
 }
 
-/** 单测用：清空整张去重表（模块级 Map 在测试进程里会跨用例残留）。 */
+/** 单测用：清空整张去重表与写入链（模块级状态在测试进程里会跨用例残留）。 */
 export function resetLoginAuditForTest() {
   dedup.clear();
+  lastWrite = Promise.resolve();
 }
 
 /** 导出常量供测试引用（窗口 / 间隔 / 计数步长 / 上限），避免测试里再抄一遍字面量。 */
