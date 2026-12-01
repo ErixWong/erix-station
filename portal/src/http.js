@@ -2007,6 +2007,7 @@ async function handleAdminApi(req, res, ctx, url) {
 
   // ---- #526 宏平台管理台（契约 10 篇 §3.3；业务在 macro-routes.js，本处只转发）----
   if (pathname === '/api/admin/macro-templates') {
+    // audit: 委托 — macros.js createTemplate 在同一数据修改 CTE 语句内记 admin.macro_template_created。
     if (req.method === 'GET') {
       return sendJson(res, 200, await macroRoutes.adminTemplates({ pool: ctx.pool, query: url.searchParams }));
     }
@@ -2017,6 +2018,7 @@ async function handleAdminApi(req, res, ctx, url) {
   }
   const adminMacroTemplateMatch = pathname.match(/^\/api\/admin\/macro-templates\/([^/]+)$/);
   if (adminMacroTemplateMatch) {
+    // audit: 委托 — macros.js updateTemplate/deleteTemplate 同事务记 admin.macro_template_updated/deleted。
     const templateId = decodeUuid(adminMacroTemplateMatch[1]);
     if (req.method === 'PATCH') {
       const body = await readJsonBody(req);
@@ -2040,6 +2042,7 @@ async function handleAdminApi(req, res, ctx, url) {
 
   const adminGitCredentialMatch = pathname.match(/^\/api\/admin\/fdes\/([^/]+)\/git-credential$/);
   if (adminGitCredentialMatch) {
+    // audit: 委托 — git-credential.js setGitCredential/deleteGitCredential 事务内记 admin.git_credential_set/deleted。
     let fdeName;
     try {
       fdeName = decodeURIComponent(adminGitCredentialMatch[1]);
@@ -2335,6 +2338,7 @@ async function handleAdminApi(req, res, ctx, url) {
   }
   const adminUserMatch = pathname.match(/^\/api\/admin\/users\/([^/]+)(?:\/(reset-password|totp-reset|totp-enroll|onboard\/retry|offboarding\/retry))?$/);
   if (adminUserMatch) {
+    // audit: 委托 — admin.js updateUser/resetUserPassword/enrollUserTotp/resetUserTotp/deleteUser 各记 admin.user_*。
     const userId = decodeAdminUserUuid(adminUserMatch[1]);
     const action = adminUserMatch[2] ?? null;
     if (action === 'onboard/retry' && req.method === 'POST') {
@@ -2426,6 +2430,7 @@ async function handleAdminApi(req, res, ctx, url) {
 
   // Git host 注册表（issue #118）。
   if (pathname === '/api/admin/git-hosts') {
+    // audit: 委托 — git-hosts.js createGitHost 在同一数据修改 CTE 语句内记 admin.git_host_created。
     if (req.method === 'GET') {
       return sendJson(res, 200, await gitHosts.listGitHosts(ctx.pool));
     }
@@ -2439,6 +2444,7 @@ async function handleAdminApi(req, res, ctx, url) {
   }
   const adminGitHostMatch = pathname.match(/^\/api\/admin\/git-hosts\/([^/]+)$/);
   if (adminGitHostMatch) {
+    // audit: 委托 — git-hosts.js updateGitHost/deleteGitHost 同一 CTE 语句记 admin.git_host_updated/deleted。
     const hostId = decodeUuid(adminGitHostMatch[1]);
     if (req.method === 'PATCH') {
       requireJson(req);
@@ -2459,20 +2465,24 @@ async function handleAdminApi(req, res, ctx, url) {
   // 四个端点全部已在 handleAdminApi 入口过 `requireAdmin`；盘上证书是真相，DB 只是台账。
   // 响应一律由 `tls-cert.js#describeTls` **逐键白名单**拼装（私钥/PEM 原文永不出现）。
   if (pathname === '/api/admin/tls') {
+    // audit: 委托 — handleAdminTlsPut（同文件下方）记 admin.tls_updated。
     if (req.method === 'GET') return handleAdminTlsGet(req, res, ctx);
     if (req.method === 'PUT') return handleAdminTlsPut(req, res, ctx, session);
     throw new HttpError(405, 'method_not_allowed', 'method not allowed');
   }
   if (pathname === '/api/admin/tls/verify') {
+    // audit: none — 只读校验当前证书有效性、不改任何状态（无状态变更 ⇒ 不记）。
     if (req.method === 'POST') return handleAdminTlsVerify(req, res, ctx, session);
     throw new HttpError(405, 'method_not_allowed', 'method not allowed');
   }
   // #456 M2：**解析但不落盘**（唯一允许的后端追加）。给「粘贴 → 抽出域名 → 确认后才装」的两步交互用。
   if (pathname === '/api/admin/tls/inspect') {
+    // audit: none — 只解析粘贴的证书文本、不落盘不改状态（#456 M2 唯一允许的只解析端点）。
     if (req.method === 'POST') return handleAdminTlsInspect(req, res, ctx, session);
     throw new HttpError(405, 'method_not_allowed', 'method not allowed');
   }
   if (pathname === '/api/admin/tls/rollback') {
+    // audit: 委托 — handleAdminTlsRollback（同文件下方）记 admin.tls_rolled_back。
     if (req.method === 'POST') return handleAdminTlsRollback(req, res, ctx, session);
     throw new HttpError(405, 'method_not_allowed', 'method not allowed');
   }
@@ -2510,6 +2520,7 @@ async function handleAdminApi(req, res, ctx, url) {
     throw new HttpError(405, 'method_not_allowed', 'method not allowed');
   }
   if (pathname === '/api/admin/mail/test') {
+    // audit: 委托 — handleAdminMailTest（同文件下方）记 admin.mail_test_sent/failed。
     if (req.method === 'POST') return handleAdminMailTest(req, res, ctx, session);
     throw new HttpError(405, 'method_not_allowed', 'method not allowed');
   }
@@ -2517,6 +2528,7 @@ async function handleAdminApi(req, res, ctx, url) {
   // 管理台「上传上限」（issue #485 片 A，契约 portal.md §4.15）：GET 读生效值 + 来源 / PUT 写。
   // 与 mail/settings 不同：无需 `invalidate()` —— 上传端点本就每次现读 DB（无缓存），改完立即生效。
   if (pathname === '/api/admin/upload/settings') {
+    // audit: 委托 — upload-settings.js saveUploadSettings 事务内记 admin.upload_settings_updated。
     if (req.method === 'GET') {
       return sendJson(res, 200, await uploadSettings.getUploadSettings({
         pool: ctx.pool, config: ctx.config, log: ctx.log,
@@ -2829,6 +2841,7 @@ async function handleAdminApi(req, res, ctx, url) {
   }
   const adminMcpCredMatch = pathname.match(/^\/api\/admin\/mcp\/credentials\/([^/]+)\/([^/]+)$/);
   if (adminMcpCredMatch) {
+    // audit: 委托 — mcp-credentials.js rotate/revoke 记 admin.mcp_credential_rotated/revoked。
     let slug;
     let slot;
     try { slug = decodeURIComponent(adminMcpCredMatch[1]); slot = decodeURIComponent(adminMcpCredMatch[2]); }
@@ -2855,6 +2868,7 @@ async function handleAdminApi(req, res, ctx, url) {
   // FDE 容器 provision（调查结论：portal serve 进程有 config.dockerHost，client 懒建，端点可实现）
   const adminProvisionMatch = pathname.match(/^\/api\/admin\/fdes\/([^/]+)\/provision$/);
   if (adminProvisionMatch && req.method === 'POST') {
+    // audit: none — onboardFde 编排建网络/容器；失败侧由 provisioner 记 fde.network_create_failed，成功侧目前无独立动作（#986 后续补，本闸不新增写侧动作）。
     const fdeName = decodeURIComponent(adminProvisionMatch[1]);
     if (!projects.validateFdeName(fdeName).ok) {
       throw new HttpError(400, 'validation_failed', 'fde_name 非法', { en: 'invalid fde_name', details: { field: 'fde_name' } });
@@ -2886,6 +2900,7 @@ async function handleAdminApi(req, res, ctx, url) {
   // per-FDE LLM 配置（虚拟 key 由服务端铸造；响应只回显掩码，不接受上游 api_key）
   const adminFdeLlmMatch = pathname.match(/^\/api\/admin\/fdes\/([^/]+)\/llm$/);
   if (adminFdeLlmMatch) {
+    // audit: 委托 — llm.js saveConfig/deleteConfig 事务内记 llm.config_updated/deleted。
     const fdeName = decodeURIComponent(adminFdeLlmMatch[1]);
     if (!projects.validateFdeName(fdeName).ok) {
       throw new HttpError(400, 'validation_failed', 'fde_name 非法', { en: 'invalid fde_name', details: { field: 'fde_name' } });
@@ -3016,6 +3031,7 @@ async function handleAdminApi(req, res, ctx, url) {
   }
   const adminFdePortsBlockMatch = pathname.match(/^\/api\/admin\/fdes\/([^/]+)\/ports\/block$/);
   if (adminFdePortsBlockMatch) {
+    // audit: 委托 — handleAdminMoveFdePortsBlock（同文件下方）记 admin.fde_ports_block_moved。
     const fdeName = decodeAdminFdeName(adminFdePortsBlockMatch[1]);
     if (req.method === 'POST') return handleAdminMoveFdePortsBlock(req, res, ctx, session, fdeName);
     throw new HttpError(405, 'method_not_allowed', 'method not allowed');
