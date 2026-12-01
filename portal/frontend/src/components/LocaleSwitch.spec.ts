@@ -5,8 +5,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils';
 import { createPinia, setActivePinia } from 'pinia';
 import LocaleSwitch from './LocaleSwitch.vue';
-import { LOCALE_STORAGE_KEY, LOCALE_USER_CHOSEN_KEY, createAppI18n, detectLocale, i18n, setLocale } from '../i18n';
-import { clearLocaleCookie, readLocaleCookie, writeLocaleCookie } from '../lib/localeCookie';
+import { LOCALE_STORAGE_KEY, LOCALE_USER_CHOSEN_KEY, createAppI18n, detectLocale, i18n, seedLocaleCookie, setLocale } from '../i18n';
+import { clearLocaleCookie, readLocaleChosenCookie, readLocaleCookie, writeLocaleCookie } from '../lib/localeCookie';
 import { useAuthStore } from '../stores/auth';
 
 function mountSwitch(): VueWrapper {
@@ -132,6 +132,38 @@ describe('locale 检测优先级（i18n 基建）', () => {
     setLocale('en');
     expect(i18n.global.locale.value).toBe('en');
     expect(document.documentElement.lang).toBe('en');
+  });
+});
+
+describe('#1009 seedLocaleCookie：启动把界面语言回写 cookie（三条边界）', () => {
+  it('localStorage 来的界面语言（cookie 空）会被回写成合法 cookie', () => {
+    setLocale('en'); // 界面=en（老载体下同时落了 localStorage）
+    clearLocaleCookie(); // 模拟老载体尚未回写 cookie
+    expect(readLocaleCookie()).toBeNull();
+    seedLocaleCookie();
+    expect(readLocaleCookie()).toBe('en');
+  });
+
+  it('cookie 已有合法值⇒不重写（不被当前界面语言覆盖、不续期）', () => {
+    setLocale('en'); // 界面=en
+    writeLocaleCookie('zh-CN'); // cookie 已有合法值，且与界面语言不同
+    seedLocaleCookie();
+    expect(readLocaleCookie()).toBe('zh-CN');
+  });
+
+  it('cookie 是脏值⇒被覆盖成当前界面语言的合法值', () => {
+    setLocale('en'); // 界面=en
+    document.cookie = 'locale=fr; Path=/'; // 脏值：不是受支持的语言
+    seedLocaleCookie();
+    expect(readLocaleCookie()).toBe('en');
+  });
+
+  it('seedLocaleCookie 不写 locale_chosen 标记（那枚标记由 setLocale(fromUser) 独占）', () => {
+    setLocale('en');
+    clearLocaleCookie(); // 清空⇒seedLocaleCookie 会真的写 locale
+    seedLocaleCookie();
+    expect(readLocaleCookie()).toBe('en'); // 确实写了 locale
+    expect(readLocaleChosenCookie()).toBe(false); // 但没碰 locale_chosen
   });
 });
 
@@ -272,5 +304,20 @@ describe('LocaleSwitch · #828 回写账号语言', () => {
     expect(useAuthStore().localeSyncFailed).toBe(false);
     expect(w.find('[data-test="locale-sync-failed"]').exists()).toBe(false); // 提示消失
     expect(calls.filter((c) => c.url === '/api/me/locale')).toHaveLength(2); // 两次尝试都发了
+  });
+});
+
+describe('#1009 启动路径：模块初始化真的调了 seedLocaleCookie', () => {
+  it('重建模块后启动即把 localStorage 的界面语言回写 cookie', async () => {
+    vi.resetModules(); // 清掉模块注册表，重新评估 i18n 模块初始化
+    localStorage.setItem('locale', 'en'); // 界面语言来自 localStorage（老载体）
+    clearLocaleCookie();
+    expect(readLocaleCookie()).toBeNull();
+    await import('../i18n'); // 模块顶层跑 detectLocale()=en + seedLocaleCookie()
+    expect(readLocaleCookie()).toBe('en'); // 启动就回写了，而不是只导出一个没人用的函数
+
+    // 本例会重建 i18n 单例并改全局态，跑完清干净，不污染同文件其它用例。
+    localStorage.removeItem('locale');
+    clearLocaleCookie();
   });
 });
