@@ -38,6 +38,13 @@ export const STDIO_ENV_ALLOWLIST = Object.freeze(['PATH', 'HOME', 'LANG', 'TZ', 
 export const CIRCUIT_BREAK_FAILURES = 3;
 /** `close()` 的 SIGTERM → SIGKILL 宽限（§6.8）。 */
 export const CLOSE_GRACE_MS = 200;
+/**
+ * issue #981 ⑥：**单帧字节上限**。stdio 的 `stdoutBuf` 与 SSE 的 `buf` 都是「攒到分隔符才解析」，
+ * 没有上限时一个不吐换行的 server 就能把宿主内存吃满。8 MiB 是「正常一帧不可能到这」的量级；
+ * 超限**直接失败并回收进程组**，不尝试从半帧恢复（半帧里的内容不可信）。
+ * 与 `portal/src/mcp-hub.js` 的 `MCP_MAX_FRAME_BYTES` **同名同值**。
+ */
+export const MCP_MAX_FRAME_BYTES = 8 * 1024 * 1024;
 
 /** 运行期错误码（§7.3 运行期那一组 + 取消/坏响应两类本地细分）。 */
 export const MCP_ERRORS = Object.freeze({
@@ -45,6 +52,8 @@ export const MCP_ERRORS = Object.freeze({
   TIMEOUT: 'mcp_call_timeout',
   ABORTED: 'mcp_aborted',
   BAD_RESPONSE: 'mcp_bad_response',
+  /** issue #981 ⑥：拼帧缓冲（stdio `stdoutBuf` / SSE `buf`）超过单帧上限 ⇒ 整组回收，不从半帧恢复。 */
+  FRAME_TOO_LARGE: 'mcp_frame_too_large',
 });
 
 function emitLog(log, level, msg, fields) {
@@ -214,7 +223,7 @@ export function clipLargeResult(text, { runId, tmpRoot = RESULT_TMP_DIR, fsImpl 
 /**
  * @param {{server: object, values?: object, log?: Function, spawnImpl?: Function,
  *   onProcess?: Function, killImpl?: Function, killGraceMs?: number, baseEnv?: object,
- *   delay?: Function, timeoutMs?: number}} options
+ *   delay?: Function, timeoutMs?: number, maxFrameBytes?: number}} options
  */
 function createStdioTransport({
   server,
@@ -231,6 +240,8 @@ function createStdioTransport({
   // promise 还挂着」= 测试里成批 `cancelledByParent`，生产里 = worker 可能在请求在途时提前退出。
   delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
   timeoutMs = DEFAULT_TIMEOUT_MS,
+  // issue #981 ⑥：单帧字节上限。**只为测试注入短上限**；生产不传（走 `MCP_MAX_FRAME_BYTES`）。
+  maxFrameBytes = MCP_MAX_FRAME_BYTES,
 } = {}) {
   let child = null;
   let stdoutBuf = '';
@@ -311,6 +322,25 @@ function createStdioTransport({
         stdoutBuf = stdoutBuf.slice(idx + 1);
         handleLine(line);
         idx = stdoutBuf.indexOf('\n');
+      }
+      // issue #981 ⑥：完整行已经消费完，剩下的就是「还没等到换行的残帧」。超过单帧上限 ⇒
+      // 这个 server 要么在吐垃圾、要么根本不打算换行 ⇒ 失败并**整组回收**，**不**尝试从半帧恢复。
+      // 回收走与 `close()` 同一条 SIGTERM→grace→SIGKILL，但**不置 `closed`**：只置 `gone`，
+      // 上层 `callTool` 会 `markBroken` ⇒ 丢弃本 transport，下次调用 `ensureReady` 重起新进程。
+      if (Buffer.byteLength(stdoutBuf, 'utf8') > maxFrameBytes) {
+        stdoutBuf = '';
+        const why = mcpError(MCP_ERRORS.FRAME_TOO_LARGE,
+          `MCP 单帧超过上限（${maxFrameBytes} 字节，未等到换行），进程已回收`);
+        const pid = child?.pid ?? null;
+        gone = { code: null, signal: 'frame_too_large' };   // 这一代已死：既防误用，也让 close() 不重复补刀
+        settleAll(why);                                      // 在飞请求以 `mcp_frame_too_large` reject
+        try { child?.stdin?.end(); } catch { /* 已关 */ }
+        if (pid) {
+          try { killImpl(-pid, 'SIGTERM'); } catch { /* ESRCH：自然退出，正常竞态 */ }
+          void delay(killGraceMs).then(() => {
+            try { killImpl(-pid, 'SIGKILL'); } catch { /* 同上 */ }
+          });
+        }
       }
     });
     child.stderr?.setEncoding('utf8');
@@ -476,7 +506,7 @@ function createStdioTransport({
  * 遇到 id 匹配的 JSON-RPC 响应就结束并**取消流**（服务端常把 SSE 一直开着，
  * 不主动结束就等于每条请求挂一条永远不关的连接）。
  */
-async function readJsonRpcFromResponse(res, id, { log = null } = {}) {
+async function readJsonRpcFromResponse(res, id, { log = null, maxFrameBytes = MCP_MAX_FRAME_BYTES } = {}) {
   const contentType = String(res.headers?.get?.('content-type') ?? '');
   if (!contentType.includes('text/event-stream')) {
     const text = await (res.text ? res.text() : Promise.resolve(''));
@@ -522,9 +552,21 @@ async function readJsonRpcFromResponse(res, id, { log = null } = {}) {
         if (hit) return finish(hit);
         sep = buf.indexOf('\n\n');
       }
+      // issue #981 ⑥：完整帧（`\n\n` 分隔）已消费完，剩下的是没等到分隔符的残帧 ⇒ 超限即抛。
+      // HTTP 路径没有子进程可回收，直接抛给上层（上层会丢弃本次响应、按错误码处理）。
+      if (Buffer.byteLength(buf, 'utf8') > maxFrameBytes) {
+        throw mcpError(MCP_ERRORS.FRAME_TOO_LARGE,
+          `MCP SSE 单帧超过上限（${maxFrameBytes} 字节，未等到帧分隔符），已放弃该响应`);
+      }
     }
   } else if (typeof res.text === 'function') {
-    const hit = handleFrame(await res.text());
+    // issue #981 ⑥：非流式分支在解析前先判整包长度（同一上限，半包不解析）。
+    const text = await res.text();
+    if (Buffer.byteLength(text, 'utf8') > maxFrameBytes) {
+      throw mcpError(MCP_ERRORS.FRAME_TOO_LARGE,
+        `MCP HTTP 整包响应超过单帧上限（${maxFrameBytes} 字节），已放弃该响应`);
+    }
+    const hit = handleFrame(text);
     if (hit) return hit;
   }
   throw mcpError(MCP_ERRORS.BAD_RESPONSE, 'MCP SSE 流里没有匹配的 JSON-RPC 响应');
@@ -549,6 +591,8 @@ function createHttpTransport({
   log = null,
   fetchImpl = (...args) => fetch(...args),
   timeoutMs = DEFAULT_TIMEOUT_MS,
+  // issue #981 ⑥：单帧字节上限。**只为测试注入短上限**；生产不传（走 `MCP_MAX_FRAME_BYTES`）。
+  maxFrameBytes = MCP_MAX_FRAME_BYTES,
 } = {}) {
   assertHttpUrl(server.url);
   let sessionId = null;
@@ -647,7 +691,7 @@ function createHttpTransport({
       if (!res.ok) {
         throw mcpError(MCP_ERRORS.UNREACHABLE, `MCP 握手失败：HTTP ${res.status}`);
       }
-      const msg = await readJsonRpcFromResponse(res, req.id, { log });
+      const msg = await readJsonRpcFromResponse(res, req.id, { log, maxFrameBytes });
       if (msg?.error) {
         throw mcpError(MCP_ERRORS.BAD_RESPONSE, `MCP 握手被拒：${String(msg.error?.message ?? '?')}`);
       }
@@ -680,7 +724,7 @@ function createHttpTransport({
       if (!res.ok) {
         throw mcpError(MCP_ERRORS.UNREACHABLE, `MCP HTTP ${res.status}（${method}）`);
       }
-      const msg = await readJsonRpcFromResponse(res, id, { log });
+      const msg = await readJsonRpcFromResponse(res, id, { log, maxFrameBytes });
       if (!msg) return null;
       if (msg.error) {
         throw mcpError(
@@ -814,6 +858,9 @@ export function createMcpClient({
   delay,
   transportFactory = createTransportFor,
   hubCall = null,
+  // issue #981 ⑥：单帧字节上限。**只为测试注入短上限**；生产不传（走 `MCP_MAX_FRAME_BYTES`）。
+  // 经 `transportDeps` 透传给 stdio / http 两侧 transport。
+  maxFrameBytes = MCP_MAX_FRAME_BYTES,
 } = {}) {
   if (!server || typeof server !== 'object') {
     throw mcpError(MCP_ERRORS.UNREACHABLE, 'MCP server 声明缺失');
@@ -834,6 +881,7 @@ export function createMcpClient({
 
   const transportDeps = {
     values, log, spawnImpl, fetchImpl, onProcess, killImpl, baseEnv, delay, timeoutMs, hubCall,
+    maxFrameBytes,
     // 子进程自己死了（OOM / 自己退出）：把死因留在 `status()` 上，并把状态从 `ready`
     // 拉下来。我们主动 `close()` 引发的那个 exit **不算故障**（否则正常收尾也会报 error）。
     onExited: (err) => {
