@@ -23,6 +23,13 @@ export class AdminError extends Error {
   }
 }
 
+// #986 片 A4（二轮评审 MERGE_NO 必修2）：串行化「会让 active admin 集合变小」的更新的
+// **事务级 advisory lock** 固定键。用单一全局键把所有此类更新串到一条队上（不区分具体用户），
+// 因为它们争的是同一条全局不变量「至少留一名 active admin」。与仓内既有先例同形（
+// ipam.js 的 `IPAM_LOCK_KEY=74452312` / migrate.js 的 `MIGRATION_LOCK_KEY=74452311`），本键取
+// 下一个未占用的 74452313，不撞既有键位。
+const LAST_ADMIN_LOCK_KEY = 74452313;
+
 const safeUser = (row) => ({
   id: row.id,
   login: row.login,
@@ -715,6 +722,19 @@ export async function updateUser(pool, userId, updates, { actorId = null } = {})
     const leavesByRole = Object.hasOwn(updates, 'role') && updates.role !== 'admin';
     const leavesByStatus = Object.hasOwn(updates, 'status') && updates.status !== 'active';
     const leavesActiveAdminSet = leavesByRole || leavesByStatus;
+    // #986 片 A4（二轮评审 MERGE_NO 必修2）：把「会让 active admin 集合变小」的更新在全局串行化。
+    //   为什么需要它：`lastAdminGuard` 的 `EXISTS（还有没有别的 active admin）` 写在 UPDATE 的 WHERE 里，
+    //   旧注释以为「写进 WHERE 就不留跨往返窗口」——这在 READ COMMITTED 下**不成立**：两个事务各自降级
+    //   仅剩的两名 admin 时，双方语句快照里对方都还 active ⇒ 双双通过 ⇒ 最后 0 个 admin。
+    //   `pg_advisory_xact_lock` 是事务级锁（COMMIT/ROLLBACK 才释放）；拿到它之后再跑 UPDATE，`EXISTS`
+    //   读到的一定是**前一个已提交事务**的结果 ⇒ 第二个事务看到「已没别人」⇒ WHERE 过滤 ⇒ 0 行 ⇒ 409。
+    //   为什么只在这条路径加：只有「让 active admin 集合变小」的更新会动摇这条不变量；普通改昵称/邮箱
+    //   等不涉及集合缩小，若也上这把全局锁会把所有用户更新白白串行化。判据 `leavesActiveAdminSet` 只由
+    //   请求体（role/status）决定、不依赖存量行值，故能在拿锁前算出。锁序固定为「先 FOR UPDATE 行锁、
+    //   后这把 advisory」，且本路径是唯一持有者且顺序恒定 ⇒ 无死锁。WHERE 里的 lastAdminGuard 保留作纵深防御。
+    if (leavesActiveAdminSet) {
+      await client.query('SELECT pg_advisory_xact_lock($1)', [LAST_ADMIN_LOCK_KEY]);
+    }
     // #648 D：actor 自己就是目标 ⇒ 自降级/自停用。最后一名 active admin 把自己改没了以后，
     //   管理台只有 admin 进得去 ⇒ 再没人能把他升回来，这一刀不可逆。`confirm_last_admin` 是为
     //   「另一名 admin 处置最后一名 admin」设计的，救不了自锁死 ⇒ 对**自**降级确认位不生效，

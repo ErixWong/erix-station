@@ -1890,3 +1890,99 @@ test('#986 A3 updateUser 失败注入：审计 INSERT 抛 ⇒ updateUser 抛错�
   assert.ok(firstIdx(log, (s) => s.trim() === 'ROLLBACK') >= 0, '审计失败必须 ROLLBACK');
   assert.equal(firstIdx(log, (s) => s.trim() === 'COMMIT'), -1, '审计失败 ⇒ 绝不能有 COMMIT');
 });
+
+
+// ============================================================================
+// #986 片 A4（二轮评审 MERGE_NO）：邮箱/邮件验证码交叉校验必须读**锁内**行；
+// 「会让 active admin 集合变小」的更新必须先拿 advisory lock 再写。
+// ============================================================================
+
+// 两条 seed 行：一条库里没邮箱，一条有邮箱（其余形状同 AdminPool 约定）。
+const A4_NOEMAIL = {
+  id: 'd0000000-0000-4000-8000-000000000001', login: 'novel', display_name: 'NoEmail',
+  role: 'fde', fde_name: 'novel', auth_source: 'local', status: 'active', email: null, mail_otp_enabled: false,
+};
+const A4_WITHEMAIL = {
+  id: 'd0000000-0000-4000-8000-000000000002', login: 'withmail', display_name: 'WithMail',
+  role: 'fde', fde_name: 'withmail', auth_source: 'local', status: 'active', email: 'have@erix.test', mail_otp_enabled: false,
+};
+const A4_ADMIN1 = {
+  id: 'd0000000-0000-4000-8000-000000000003', login: 'adm1', display_name: 'Adm1',
+  role: 'admin', fde_name: null, auth_source: 'local', status: 'active', email: null, mail_otp_enabled: false,
+};
+const A4_ADMIN2 = {
+  id: 'd0000000-0000-4000-8000-000000000004', login: 'adm2', display_name: 'Adm2',
+  role: 'admin', fde_name: null, auth_source: 'local', status: 'active', email: null, mail_otp_enabled: false,
+};
+
+// 变异②判据：邮箱交叉校验被挪回「拿锁之前」时，admin.js 会重新发出那条**不带 FOR UPDATE 的
+// 两列预读**（`SELECT email, mail_otp_enabled FROM users WHERE id = $1`）——这条谓词只认那种形状，
+// 认不出 FOR UPDATE 那条（它以 `SELECT id, login,` 开头）。
+const UNLOCKED_EMAIL_PREREAD = (sql) => /^\s*SELECT\s+email,\s*mail_otp_enabled\s+FROM users\b/i.test(sql);
+
+test('#986 A4 必修1 库里 email 为空 ⇒ PATCH {mail_otp_enabled:true} 被拒 400（读锁内 current 而非事务外快照）', async () => {
+  const pool = new AdminPool({ users: [A4_NOEMAIL, ADMIN] });
+  await assert.rejects(
+    () => updateUser(pool, A4_NOEMAIL.id, { mail_otp_enabled: true }, { actorId: ADMIN.id }),
+    (err) => err.code === 'validation_failed'
+      && err.httpStatus === 400
+      && err.details && err.details.field === 'mail_otp_enabled',
+    '应 400 validation_failed + details.field=mail_otp_enabled',
+  );
+  const log = pool.sqlLog;
+  assert.ok(firstIdx(log, (s) => /FROM users WHERE id = \$1\s+FOR UPDATE\b/.test(s)) >= 0,
+    '交叉校验前必须已拿到 FOR UPDATE 行锁（读的是锁内 current）');
+  assert.ok(firstIdx(log, (s) => s.includes('WITH updated AS') && s.includes('UPDATE users SET')) === -1,
+    '校验失败必须拦在 UPDATE 之前，绝不落库');
+  assert.ok(firstIdx(log, (s) => s.trim() === 'ROLLBACK') >= 0, '校验失败 ⇒ 事务 ROLLBACK');
+});
+
+test('#986 A4 必修1 库里 email 非空、同一次 PATCH 同时清空 email ⇒ {mail_otp_enabled:true, email:null} 被拒 400', async () => {
+  const pool = new AdminPool({ users: [A4_WITHEMAIL, ADMIN] });
+  await assert.rejects(
+    () => updateUser(pool, A4_WITHEMAIL.id, { mail_otp_enabled: true, email: null }, { actorId: ADMIN.id }),
+    (err) => err.code === 'validation_failed'
+      && err.httpStatus === 400
+      && err.details && err.details.field === 'mail_otp_enabled',
+    '应 400 validation_failed + details.field=mail_otp_enabled',
+  );
+});
+
+test('#986 A4 必修1 变异②判据：开开关的交叉校验读的是 FOR UPDATE 锁内行，不再有事务外两列预读', async () => {
+  const pool = new AdminPool({ users: [A4_WITHEMAIL, ADMIN] });
+  // 库里确有邮箱 ⇒ 开开关成功。
+  await updateUser(pool, A4_WITHEMAIL.id, { mail_otp_enabled: true }, { actorId: ADMIN.id });
+  const log = pool.sqlLog;
+  assert.ok(firstIdx(log, (s) => /FROM users WHERE id = \$1\s+FOR UPDATE\b/.test(s)) >= 0,
+    '交叉校验所依据的读必须来自 FOR UPDATE 行锁');
+  assert.ok(firstIdx(log, (s) => s.includes('WITH updated AS') && s.includes('UPDATE users SET')) >= 0,
+    '有邮箱时开开关应真正落库');
+  assert.equal(firstIdx(log, UNLOCKED_EMAIL_PREREAD), -1,
+    '不得再有「拿锁之前的两列非锁预读」——校验已移到锁内；若此断言变红，说明交叉校验被挪回了 FOR UPDATE 之前');
+});
+
+test('#986 A4 必修2 advisory lock：会让 active admin 集合变小的更新 ⇒ 写之前先 SELECT pg_advisory_xact_lock', async () => {
+  const pool = new AdminPool({ users: [A4_ADMIN1, A4_ADMIN2] });
+  await updateUser(pool, A4_ADMIN1.id, { role: 'fde' }, { actorId: A4_ADMIN2.id });
+  const log = pool.sqlLog;
+  const advisory = firstIdx(log, (s) => s.includes('pg_advisory_xact_lock'));
+  const upd = firstIdx(log, (s) => s.includes('WITH updated AS') && s.includes('UPDATE users SET'));
+  assert.ok(advisory >= 0, '降级（离开 active admin 集合）必须先发 advisory lock');
+  assert.ok(upd >= 0, '必须有 UPDATE');
+  assert.ok(advisory < upd, `advisory lock 必须在 UPDATE 之前，实际 advisory=${advisory} update=${upd}`);
+  assert.ok(Number.isFinite(log[advisory].params?.[0]), 'advisory lock 必须带固定键位参数');
+});
+
+test('#986 A4 必修2 advisory lock：不涉及 admin 集合变化的 PATCH 不得出现 pg_advisory_xact_lock（不能把所有更新都串行化）', async () => {
+  const cases = [
+    { label: 'display_name', updates: { display_name: 'Renamed' } },
+    { label: "role:'admin'（仍是 admin，未离开集合）", updates: { role: 'admin' } },
+    { label: 'mail_otp_enabled', updates: { mail_otp_enabled: false } },
+  ];
+  for (const { label, updates } of cases) {
+    const pool = new AdminPool({ users: [A4_ADMIN1, A4_ADMIN2] });
+    await updateUser(pool, A4_ADMIN1.id, updates, { actorId: A4_ADMIN2.id });
+    assert.equal(firstIdx(pool.sqlLog, (s) => s.includes('pg_advisory_xact_lock')), -1,
+      `「${label}」不涉及 active admin 集合变小 ⇒ 不该上全局 advisory lock`);
+  }
+});

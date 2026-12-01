@@ -144,3 +144,36 @@ test('真库：updateUser 审计 INSERT 失败 ⇒ ROLLBACK ⇒ mail_otp_enabled
       assert.equal(audits.rows.length, 0, '审计失败 ⇒ 不得有 admin.user_updated 行');
     });
   });
+
+test('真库（#986 A4 必修2）：两名 active admin 被并发各降级一个 ⇒ 恰一个成功、一个 409 last_admin（invariant 不破）',
+  { skip: SKIP }, async () => {
+    await withFreshDb(async (pool) => {
+      const actorId = await seedUser(pool, 'adv');
+      // 仅剩的两名 active admin（显式写 status='active'，不靠 DEFAULT）。
+      const adminCols = `INSERT INTO users (login, role, status) VALUES ($1, 'admin', 'active') RETURNING id`;
+      const admin1 = (await pool.query(adminCols, ['au986ad1'])).rows[0].id;
+      const admin2 = (await pool.query(adminCols, ['au986ad2'])).rows[0].id;
+
+      // 两个连接同时各把一名 admin 降级。updateUser 各自 pool.connect() 自开事务；
+      // 事务级 advisory lock（LAST_ADMIN_LOCK_KEY）由 PG 强制串行：拿到锁者先提交，
+      // 另一个的 UPDATE 语句快照读到「已没别的 active admin」⇒ WHERE 过滤 ⇒ 0 行 ⇒ 409 last_admin。
+      const settled = await Promise.allSettled([
+        updateUser(pool, admin1, { role: 'fde' }, { actorId }),
+        updateUser(pool, admin2, { role: 'fde' }, { actorId }),
+      ]);
+      const rejected = settled.filter((r) => r.status === 'rejected');
+      const fulfilled = settled.filter((r) => r.status === 'fulfilled');
+      assert.equal(fulfilled.length, 1, `应恰一个成功，实成 ${fulfilled.length}`);
+      assert.equal(rejected.length, 1, `应恰一个被拒，实拒 ${rejected.length}`);
+      assert.equal(rejected[0].reason?.code, 'last_admin',
+        `被拒的那个必须是 409 last_admin，实得 code=${rejected[0].reason?.code}`);
+      assert.equal(rejected[0].reason?.httpStatus, 409, 'last_admin 应是 409');
+
+      // 不变量的终极判据：库里 active admin 至少还剩一名。
+      const stillAdmin = await pool.query(
+        `SELECT count(*)::int AS n FROM users WHERE role = 'admin' AND status = 'active'`,
+      );
+      assert.ok(stillAdmin.rows[0].n >= 1,
+        `active admin 集合不得被并发清空（最后一名 admin 不变量），实剩 ${stillAdmin.rows[0].n}`);
+    });
+  });
