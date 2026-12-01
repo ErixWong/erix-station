@@ -32,6 +32,8 @@ import {
   agentsMdGateFdeName,
   AGENTS_MD_EXAMPLE_FDE_NAME,
   AGENTS_MD_ADDENDUM_HEADER,
+  AGENTS_MD_ADDENDUM_HEADER_EN,
+  AGENTS_MD_TEMPLATE_BODY,
 } from '../src/materializer.js';
 // `P13`：写侧闸的最坏情况标识行必须从 `FDE_NAME_RE` 这条单一真相导出（不是手抄的 63）。
 import { FDE_NAME_MAX_LEN, FDE_NAME_RE } from '../src/projects.js';
@@ -589,11 +591,13 @@ test('P3 保存追加段 ⇒ 渲染含平台写的节 + 引言与正文**恰为�
   assert.equal(blankLinesBetween(`X\n\n${adminText}`, 'X', adminText), 1, '反向自证的正例那一档必须是 1');
 
   // 追加段的开销字节 = 节标题 + 引言（含末尾那个空行）+ 两个分隔（口径与写侧预算同一处算）
+  // #1008：写侧预算取**两门语言的逐项最大值**（保存时不知道将来渲染给哪种语言的工位）⇒ 这里对的是
+  // 那份最大值；中文那一份的字节数与形状由上面几条（以及 `AGENTS_MD_ADDENDUM_HEADER` 自己的断言）钉住。
   const budget = agentsMdRenderBudget({ fdeName: 'example' });
   assert.equal(
     budget.addendumOverheadBytes,
-    2 + bytes(AGENTS_MD_ADDENDUM_HEADER),
-    '追加段开销 = 前置空行 + 节标题与引言（正文另计）',
+    2 + Math.max(bytes(AGENTS_MD_ADDENDUM_HEADER), bytes(AGENTS_MD_ADDENDUM_HEADER_EN)),
+    '追加段开销 = 前置空行 + 节标题与引言（正文另计；按两门语言取大）',
   );
   // 那个空行的**字节账**：+1 字节就来自「引言最后一行之后」（从 `\n` 变成 `\n\n`），
   // 所以下面三条必须同时成立：预算里那一段尾长恰好 2 字节；而渲染出来的整份文件比预算多一个
@@ -604,11 +608,16 @@ test('P3 保存追加段 ⇒ 渲染含平台写的节 + 引言与正文**恰为�
     2,
     '引言最后一行之后只剩 2 个字节（行尾 `\n` + 空行 `\n`）——这就是评审 R5 那 +1 字节的位置');
   const aliceBudget = agentsMdRenderBudget({ fdeName: 'alice' });
-  assert.equal(
-    bytes(eff.text),
-    agentsMdRenderedBytes(aliceBudget, { addendum: adminText, override: '' }),
-    '预算算式与 `alice` 那一档的真渲染逐字节同数（那 1 字节在常量侧与渲染侧是同一处，没走两份）',
-  );
+  // #1008：写侧预算按**两门语言的逐项最大值**算（模板 / 节标题 / 标识行各自取大）⇒ 与任何**单门语言**的
+  // 真渲染相比它是个**上界**（三项的最大值未必来自同一门语言，所以永远差那几字节的「混算松弛」）。
+  // 这里钉两件事：① 不得低估任何一门语言（闸的安全属性）；② 松弛在几十字节量级（不是把某项拍大了）。
+  const aliceFormula = agentsMdRenderedBytes(aliceBudget, { addendum: adminText, override: '' });
+  const aliceZhReal = bytes(eff.text);
+  const aliceEnReal = bytes(renderHomeAgentsMd({ fdeName: 'alice', addendum: adminText, locale: 'en' }));
+  assert.ok(aliceFormula >= aliceZhReal && aliceFormula >= aliceEnReal,
+    `预算算式不得低估这一档的真渲染（算子 ${aliceFormula}B / 中文 ${aliceZhReal}B / 英文 ${aliceEnReal}B）`);
+  assert.ok(aliceFormula - Math.max(aliceZhReal, aliceEnReal) <= 100,
+    '混算松弛必须在几十字节量级（大起来就说明有人把某项预算拍大了，而不是「两门语言逐项取大」）');
 });
 
 test('P4 保存整段覆写 ⇒ 正文主体换掉、标识行仍在、内置那 8 条不再出现', async () => {
@@ -704,6 +713,50 @@ test('P6 渲染超限（8 KiB 追加段 + 内置模板 > 16 KiB）⇒ 400 且**�
   assert.equal(pool2.audit.length, 0, '同上：被拒的保存不写审计');
 });
 
+// #1008 方案 A（D2）：写侧闸按**两门语言的最坏情况**算。只取中文那份模板/节标题/标识行就会留一个
+// 「中文装得下、英文节标题把那 49 字节顶过 16 KiB」的洞。本格子就是堵洞的证据：中文真渲染在线内、
+// 最坏情况在线外 ⇒ 必须拒（而中文渲染在线内这一半由本用例自己的前提断言钉住，不是靠常量推算）。
+test('P6c 最坏情况超限：中文预算装得下、逐项取大装不下 ⇒ 仍然 400', async () => {
+  const budget = agentsMdGateRenderBudget();
+  const fdeName = agentsMdGateFdeName();
+  const base = bytes(renderHomeAgentsMd({ fdeName }));
+  // 节标题与分隔的净开销：用 1 字节追加段现算（不在测试里手抄 244 / 291 这类常量）。
+  const overheadZh = bytes(renderHomeAgentsMd({ fdeName, addendum: 'x' })) - base - 1;
+  // 「只按中文算」的那份预算（= 本单之前的口径）：模板用中文、节标题用中文。
+  const zhOnly = {
+    ...budget,
+    templateBytes: bytes(AGENTS_MD_TEMPLATE_BODY),
+    addendumOverheadBytes: 2 + bytes(AGENTS_MD_ADDENDUM_HEADER),
+  };
+  // 往下退 20 字节（< 两项取大的净差 61B）：让**只按中文算**的那份预算装得下，逐项取大装不下。
+  const L = AGENTS_MD_INJECT_MAX_BYTES - base - overheadZh - 20;
+  assert.ok(L > 0 && L <= ADDENDUM_MAX_BYTES, `靶子长度 ${L} 必须落在追加段字段上限内`);
+  const text = 'x'.repeat(L);
+
+  assert.equal(
+    bytes(renderHomeAgentsMd({ fdeName, addendum: text })),
+    AGENTS_MD_INJECT_MAX_BYTES - 20,
+    '前提：**中文**那份装得下（差 20 字节到上限）',
+  );
+  assert.ok(
+    agentsMdRenderedBytes(zhOnly, { addendum: text, override: '' }) <= AGENTS_MD_INJECT_MAX_BYTES,
+    '前提：只按中文算的那份预算**装得下**（否则本用例证明不了「取大」这一项在拦人）',
+  );
+  assert.ok(
+    agentsMdRenderedBytes(budget, { addendum: text, override: '' }) > AGENTS_MD_INJECT_MAX_BYTES,
+    '前提：逐项取大已经超了（英文节标题比中文长，这 49 字节就是本用例要堵的洞）',
+  );
+
+  const pool = new PromptsFakePool({ row: { agents_md_addendum: '', agents_md_override: '', title_prompt: '' } });
+  await assert.rejects(
+    () => updatePlatformPrompts({ pool, field: 'addendum', text, actorId: ACTOR }),
+    (e) => e.code === 'validation_failed' && e.details.render_limit_bytes === AGENTS_MD_INJECT_MAX_BYTES,
+    '最坏情况超限必须拒（否则英文属主的工位会被注入侧静默截断）',
+  );
+  assert.equal(pool.row.agents_md_addendum, '', '不落库');
+  assert.equal(pool.audit.length, 0, '被拒的保存不写审计');
+});
+
 test('P6b 等价性：SQL 侧那条渲染算术与 renderHomeAgentsMd 的真实字节逐组同数', () => {
   // 逐组钉「JS 算子 ≡ JS 真渲染」（口径同 0036 的 US-20）。两份预算各配**同名**的渲染：
   // 写侧闸那份配最坏情况名，DTO 预览那份配示例名。
@@ -728,15 +781,21 @@ test('P6b 等价性：SQL 侧那条渲染算术与 renderHomeAgentsMd 的真实�
   for (const [label, budget, fdeName] of legs) {
     for (const [addendum, override] of cases) {
       const formula = agentsMdRenderedBytes(budget, { addendum, override });
-      const real = bytes(renderHomeAgentsMd({ fdeName, addendum, override }));
-      assert.equal(formula, real,
-        `${label}：addendum=${bytes(addendum)}B override=${bytes(override)}B 时算子必须与真渲染同数`);
+      // #1008 方案 A：预算常量按**两门语言的逐项最大值**算（模板 / 节标题 / 标识行各自取大）⇒
+      // 算子是「两门语言各自渲染的上界」，而**不是**某一次具体渲染的字节数：模板最大那份与标识行
+      // 最大那份未必来自同一门语言（现在模板是英文大、标识行是中文大），混算的松弛最多几字节。
+      // 所以这里钉的是**不得低估**（这才是闸的安全属性），不是逐字节相等。
+      const zhBytes = bytes(renderHomeAgentsMd({ fdeName, addendum, override }));
+      const enBytes = bytes(renderHomeAgentsMd({ fdeName, addendum, override, locale: 'en' }));
+      assert.ok(formula >= zhBytes && formula >= enBytes,
+        `${label}：addendum=${bytes(addendum)}B override=${bytes(override)}B 时算子不得低估任何一门语言`
+        + `（算子 ${formula}B，中文 ${zhBytes}B，英文 ${enBytes}B）`);
     }
-    // 默认态：预算常量本身就等于那一档名字下今天那份文件的字节数
-    assert.equal(
-      budget.templateBytes + budget.identityTailBytes,
-      bytes(renderHomeAgentsMd({ fdeName })),
-      `${label}：默认态的预算常量就是那份文件的字节数`,
+    // 默认态：预算常量必须**至少**装得下那一档名字下的两份文件（中文那份逐字节不变由 M1 钉住）。
+    const tail = budget.templateBytes + budget.identityTailBytes;
+    assert.ok(
+      tail >= bytes(renderHomeAgentsMd({ fdeName })) && tail >= bytes(renderHomeAgentsMd({ fdeName, locale: 'en' })),
+      `${label}：默认态的预算常量必须装得下两门语言那份文件`,
     );
   }
 });

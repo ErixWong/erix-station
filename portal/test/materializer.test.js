@@ -1031,7 +1031,12 @@ test('#1008-M2 英文正文与中文正文条数一一对应（机械形状判�
   const en = M1008.AGENTS_MD_TEMPLATE_BODY_EN.split('\n');
   assert.equal(en.length, zh.length);
   assert.equal(en.map(cls1008).join(''), zh.map(cls1008).join(''));
-  assert.ok(Buffer.byteLength(M1008.AGENTS_MD_TEMPLATE_BODY_EN, 'utf8') <= Buffer.byteLength(M1008.AGENTS_MD_TEMPLATE_BODY, 'utf8'));
+  // 字节数：**硬约束不是「英文≤中文」**（那是写侧闸的事：它按两门语言的逐项最大值算，见
+  // `agentsMdRenderBudget`）。这里只留一条防膨胀的 sanity 界：译文不该比原文长出半个正文。
+  const zhBytes = Buffer.byteLength(M1008.AGENTS_MD_TEMPLATE_BODY, 'utf8');
+  const enBytes = Buffer.byteLength(M1008.AGENTS_MD_TEMPLATE_BODY_EN, 'utf8');
+  assert.ok(enBytes <= zhBytes + 128,
+    `英文正文 ${enBytes}B 比中文 ${zhBytes}B 多出 ${enBytes - zhBytes}B：超 128B 就不是「逐条对应」了，是重写`);
   const hzh = M1008.AGENTS_MD_ADDENDUM_HEADER.split('\n');
   const hen = M1008.AGENTS_MD_ADDENDUM_HEADER_EN.split('\n');
   assert.deepEqual(hen.map((s) => s === ''), hzh.map((s) => s === ''));

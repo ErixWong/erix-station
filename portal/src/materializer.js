@@ -370,9 +370,9 @@ export const AGENTS_MD_TEMPLATE_BODY_EN = [
   "",
   "## Directory conventions",
   "",
-  "- One project = `~/projects/<project>` (container user erix) — the directory is the project, no registry",
+  `- One project = \`~/projects/<project>\` (container user ${FDE_CONTAINER_USER}) — the directory is the project, no registry`,
   "- A run works directly in `~/projects/<project>`; deliverables stay inside it",
-  "- **Always take ports from `~/.erix/ports.json`**, then bind them yourself; **the platform does not assign ports for you**",
+  "- **Always take ports from `~/.erix/ports.json`** — never pick your own; bind the dev server to `0.0.0.0`",
   "- **Check the old process before reusing a port**: if a manifest number is held by an earlier dev server of yours, stop it first and **restart on the same number**; don't take a new one — two ports on one project and the user can't tell which preview URL is live (the port panel shows both listeners; zombies only add confusion)",
   "- Preview domains are **issued as a whole block** when the seat opens (10 by default, each with its real `url`): **the `~/.erix/ports.json` manifest is the only truth** — never guess a port, never ask for more; if it runs out, reuse entries",
   "- Changes flow back by fork/PR; never edit the trunk",
@@ -383,8 +383,8 @@ export const AGENTS_MD_TEMPLATE_BODY_EN = [
   "> The platform brings the request in but **doesn't police ports inside the container**: all 8 items below are yours, each missing one fails its own way (missing item 8 doesn't error — the user just gets no clickable address).",
   "",
   "1. **Take ports from `~/.erix/ports.json`** — frontend and backend each take one entry; don't invent ports or guess. `in_use: true` = a process listens right now (platform-observed, may lag), **prefer to avoid it**; on a real collision `bind` throws and you retry the next entry. `in_use: null` = no observation data, **never read it as free**.",
-  "2. **Listen on `0.0.0.0`** (in the container `localhost` = the container itself, not the user's machine)",
-  "3. **The dev server's own host allowlist must include the preview host**: take the host from that entry's `url` (**start narrow** — list every host you use). Suffix matching (the whole subdomain tree) is fine but comment that it opens all subdomains. Option names differ per framework — Vite `server.allowedHosts`, webpack-dev-server `devServer.allowedHosts`; check your version, don't assume one `allowedHosts`.",
+  "2. **Listen on `0.0.0.0`** (inside the container); binding `127.0.0.1` means nobody answers.",
+  "3. **The dev server's own host allowlist must include the preview host**: take the host from that entry's `url` (**start narrow** — list every host you use). Suffix matching (the whole subdomain tree) is fine but comment that it opens all subdomains; **never `allowedHosts: true` / `\"all\"`**. Option names differ per framework — Vite `server.allowedHosts`, webpack-dev-server `devServer.allowedHosts`; check your version, don't assume one `allowedHosts`.",
   "4. **Cross-preview-port calls must carry credentials**: pass `credentials:'include'` in `fetch` (XHR: `withCredentials`). The platform's pass credential is a **host-only `HttpOnly` cookie per host**; an uncredentialed request gets `403` at the edge, body `code`=`preview_ticket_required`.",
   "5. **Backend CORS must not answer `*`**: credentialed requests must **echo the request `Origin`**, carry `Access-Control-Allow-Credentials: true` and `Vary: Origin` (`*` is incompatible with credentials). An `OPTIONS` preflight carries **no credentials** per spec and must be answered **before** auth, or \"missing preview ticket\" reads as \"app CORS misconfigured\".",
   "6. **Each preview host needs its own grant**: a preview ticket for the frontend host doesn't mean the backend has one. Today the user must click \"Open preview\" per entry; before self-testing a cross-host call, grant each host you use.",
@@ -397,7 +397,7 @@ export const AGENTS_MD_TEMPLATE_BODY_EN = [
   "- `403` + body like `{\"error\":{\"code\":\"preview_ticket_required\",…}}` ⇒ **the platform edge produced it** (preview-ticket / credential chain, items 4 and 6)",
   "- `502 Bad Gateway` ⇒ the platform granted access but **nobody listens on that port** (back to items 1 and 2: port from the manifest, bind `0.0.0.0`).",
   "- A `POST` login succeeds, then `GET` is not-logged-in/401 ⇒ **the app's own cookie session was stripped by the edge** (item 7) — not platform auth (a missing ticket gives `403` + a `preview_ticket_required` body).",
-  "- The frontend renders the response's `code`/`message`; putting the response object into a template yields `[object Object]`, swallowing the clues above.",
+  "- When rendering an error, show the response's `code`/`message`; putting the response object into a template yields `[object Object]` and swallows the clues above.",
   "",
   "## How to clone",
   "",
@@ -516,7 +516,12 @@ export function agentsMdRenderBudget({ fdeName = AGENTS_MD_EXAMPLE_FDE_NAME } = 
       Buffer.byteLength(AGENTS_MD_TEMPLATE_BODY_EN)
     ),
     // 追加段里除管理员正文本身之外的一切：前面的分隔 + 节标题与引言。
-    addendumOverheadBytes: sepBytes + Buffer.byteLength(AGENTS_MD_ADDENDUM_HEADER),
+    // #1008：节标题也分语言（英文那份 291 B > 中文 242 B）⇒ 同样按最坏情况取大。
+    // 少了这一格，「中文装得下、英文节标题把那 49 B 顶过 16 KiB」的输入会被放过（= D2 的洞）。
+    addendumOverheadBytes: sepBytes + Math.max(
+      Buffer.byteLength(AGENTS_MD_ADDENDUM_HEADER),
+      Buffer.byteLength(AGENTS_MD_ADDENDUM_HEADER_EN),
+    ),
     // 尾部：分隔 + 标识行 + 文件末尾那个换行。
     identityTailBytes: sepBytes
       + Math.max(

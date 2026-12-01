@@ -249,6 +249,7 @@ GET DTO（键名 camelCase，与本仓其它管理台 DTO 一致）：
   **`null` / 脏值 / 读不到 / 读失败 ⇒ 落 `zh-CN`**（= 本单之前的逐字节行为，既有判据不动）。
   管理台 DTO 与 HTTP 响应里的「内置默认文本」按**请求语言**（`resolveRequestLocale(req)`）渲染。
 - **写侧字节闸取最坏情况**：保存时不知道这份内容将来会渲染给哪种语言的工位 ⇒
-  `agentsMdRenderBudget()` 的 `templateBytes` 取两种语言里**更大**的那份、标识行取**更长**的那种
-  （同一 `fdeName` 下按字节取 max）。英文正文的自律口径是**条数与中文一一对应、字节数不超过中文**，
+  `agentsMdRenderBudget()` 的 `templateBytes` 取两种语言里**更大**的那份、追加段节标题
+  （`addendumOverheadBytes`）同样取大、标识行取**更长**的那种（同一 `fdeName` 下按字节取 max）。
+  英文正文的自律口径是**条数与中文一一对应、字节数不超过中文**，
   **不靠抬高 `AGENTS_MD_INJECT_MAX_BYTES`** 绕过写侧闸。
