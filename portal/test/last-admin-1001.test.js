@@ -289,3 +289,19 @@ test('#1001 防漂移：三条路径都调 lockLastAdminGuard，锁键仅 admin.
   // 抽出的导出确实是同一把键
   assert.equal(LAST_ADMIN_LOCK_KEY, 74452313);
 });
+
+// ---------------------------------------------------------------------------
+// issue #1001（主 agent 补）：provision 端点的错误映射——`last_admin` 必须是 409 同码，
+// 不能被扫成 500 `provision_failed`（否则管理员看到的是「provision 失败」，而库里什么都没变）。
+// 端到端夹具要造「唯一 active admin + 走 git-credential 分支」，成本过高 ⇒ 这里用源码级控制流断言
+// （可机械判定的形状：映射分支必须存在且排在 500 之前）。
+// ---------------------------------------------------------------------------
+test('#1001 provision 端点：last_admin 映射到 409 且排在 provision_failed 之前', async () => {
+  const src = fs.readFileSync(new URL('../src/http.js', import.meta.url), 'utf8');
+  const iMap = src.indexOf("if (err?.code === 'last_admin')");
+  const i500 = src.indexOf("throw new HttpError(500, 'provision_failed'");
+  assert.ok(iMap > 0, 'provision 的 catch 必须先把 last_admin 映射出去');
+  assert.ok(i500 > 0, 'provision_failed 的 500 兜底必须还在');
+  assert.ok(iMap < i500, 'last_admin 的映射必须排在 500 兜底之前（否则永远走不到）');
+  assert.ok(src.slice(iMap, iMap + 400).includes('409'), '映射出来的状态码必须是 409');
+});

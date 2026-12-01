@@ -2983,6 +2983,12 @@ async function handleAdminApi(req, res, ctx, url) {
         fdeName, gitHostId, docker: ctx.adminDocker(), log: ctx.log,
       });
     } catch (err) {
+      // issue #1001：`last_admin` 是**可操作**的拒绝（这次 provision 会把最后一名 active admin 踢出集合），
+      // 不能被扫成 500 `provision_failed`——否则管理员只看到「provision 失败」，而库里其实**什么都没变**
+      // （那一条 UPDATE 已在事务里回滚，status 仍是 active）。错误码与 `updateUser`/`deleteUser` 同码。
+      if (err?.code === 'last_admin') {
+        throw new HttpError(err.httpStatus ?? 409, 'last_admin', String(err.message ?? err), { details: err.details });
+      }
       // 对账循环仍在后台跑，失败不致命——把原因回给 admin（无敏感信息）。
       throw new HttpError(500, 'provision_failed', String(err?.message ?? err));
     }
