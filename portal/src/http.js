@@ -3164,6 +3164,10 @@ async function handleAdminAudit(req, res, ctx, url, session) {
 
   const where = [];
   const params = [];
+  // **实际生效**的筛选（导出记账用，评审 `cp-26120106` 建议 3）：只有真的进了 `where` 的值才记，
+  // 空/非法（被静默忽略的）一律 `null`。否则 `from=not-a-date` 明明没参与过滤，账上却写着它，
+  // 取证时会误以为「当时真的按这个时间筛过」。
+  const filterUsed = { action: null, actor: null, target: null, from: null, to: null };
 
   // before：id 游标（keyset）。⚠ `audit_log.id` 是 **bigint**，超过 2^53 的值经 `Number` 会失真
   // （评审 `cp-2611300611-3p85k9` 必修）⇒ 这里**只做十进制字符串校验**，按字符串绑定给
@@ -3184,6 +3188,7 @@ async function handleAdminAudit(req, res, ctx, url, session) {
   if (action !== null && action !== '') {
     params.push(escapeLikePrefix(action));
     where.push(`a.action LIKE $${params.length} ESCAPE '\\'`);
+    filterUsed.action = action;
   }
 
   // target 前缀（#986 片 B 新增）：与 action **同一条转义口径**（`%`/`_` 转义 + `ESCAPE '\\'`）。
@@ -3192,6 +3197,8 @@ async function handleAdminAudit(req, res, ctx, url, session) {
   if (target !== null && target !== '') {
     params.push(escapeLikePrefix(target));
     where.push(`a.target LIKE $${params.length} ESCAPE '\\'`);
+    // 记账前规范化（去控制字符 + 截 256）；SQL 仍拿原值，不改变筛选行为。
+    filterUsed.target = auditFilterText(target);
   }
 
   // actor：uuid 形态 ⇒ 比 actor_id；否则比 users.login（actor_id 是 uuid 列，不能直接与非 uuid 字符串比较）。
@@ -3200,6 +3207,7 @@ async function handleAdminAudit(req, res, ctx, url, session) {
     const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(actor);
     params.push(actor);
     where.push(isUuid ? `a.actor_id = $${params.length}` : `u.login = $${params.length}`);
+    filterUsed.actor = auditFilterText(actor);
   }
 
   // from / to（issue #946 ④）：按 `ts` 闭区间过滤。非法时刻 ⇒ 静默忽略（本面是读面，不因手改 URL 报 400）。
@@ -3212,6 +3220,8 @@ async function handleAdminAudit(req, res, ctx, url, session) {
     if (Number.isNaN(d.getTime())) continue;
     params.push(d.toISOString());
     where.push(`a.ts ${op} $${params.length}::timestamptz`);
+    // 记的是**真正递进 SQL 的那个时刻**（规范化后的 ISO），不是用户原样写的那串。
+    filterUsed[name] = d.toISOString();
   }
 
   // limit：CSV ⇒ 取上限 +1（多一条**只为判「是否被截断」**，写回前裁掉）；分页 JSON ⇒ 默认 50、非法回落、夹到 200。
@@ -3235,7 +3245,7 @@ LIMIT $${params.length}`;
 
   const result = await ctx.pool.query(sql, params);
 
-  if (isCsv) return sendAuditCsv(res, ctx, session, q, result.rows);
+  if (isCsv) return sendAuditCsv(res, ctx, session, filterUsed, result.rows);
 
   const items = result.rows.map(auditRowDto);
   // 满页 ⇒ 末条 id 作为下一页游标；不满页 ⇒ null（前端据此隐藏“加载更多”）。
@@ -3246,6 +3256,16 @@ LIMIT $${params.length}`;
 /** action/target 前缀的 LIKE 转义：转义 `\ % _` 三个元字符后追加 `%`（action 与 target 共用这一条口径）。 */
 function escapeLikePrefix(raw) {
   return `${String(raw).replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
+}
+
+/**
+ * 导出记账里 `filter.actor` / `filter.target` 的规范化：去控制字符 `[\u0000-\u001f\u007f]` + 截 256。
+ * 口径跟 `login-audit.js` 的 `auditLogin` 一致（理由也同一份）：控制字符会把审计 `details` 的
+ * JSON 撑出无法展示/无法 grep 的碎片，超长输入（手改 URL 或脚本循环）会把长期留存的账本顶肥。
+ * **只影响记账文本**：参与 SQL 的仍是原值（不静默改变筛选结果）。
+ */
+function auditFilterText(value) {
+  return String(value).replace(/[\u0000-\u001f\u007f]/g, '').slice(0, 256);
 }
 
 /** 审计行 → 读面 DTO（id 转字符串防 2^53 失真、ts 转 ISO、actor 回落 actor_id）。 */
@@ -3264,21 +3284,16 @@ function auditRowDto(row) {
  * GET /api/admin/audit?format=csv（#986 片 B）：把**当前筛选**的结果导出为 CSV（上限 `AUDIT_EXPORT_MAX`）。
  * 超限**截断**并在响应头 `X-Audit-Truncated: 1` 告知（不静默）。导出本身写一条 `admin.audit_exported`
  * （它是「把别人的私域操作记录带走」⇒ 要记账）；best-effort，审计写失败不阻断已生成的下载。
+ * `filter` 是 `handleAdminAudit` 里逐个判定后得出的**实际生效**筛选（没生效的已置 `null`，
+ * actor/target 已去控制字符并截 256）⇒ 本函数不再回退去读原始 query，避免把无效输入记成筛过。
  */
-async function sendAuditCsv(res, ctx, session, q, rows) {
+async function sendAuditCsv(res, ctx, session, filter, rows) {
   let truncated = false;
   if (rows.length > AUDIT_EXPORT_MAX) {
     truncated = true;
     rows = rows.slice(0, AUDIT_EXPORT_MAX);
   }
   const csv = buildAuditCsv(rows);
-  const filter = {
-    action: q.get('action') ?? null,
-    actor: q.get('actor') ?? null,
-    target: q.get('target') ?? null,
-    from: q.get('from') ?? null,
-    to: q.get('to') ?? null,
-  };
   // 导出记账（best-effort：审计写失败不许把一次已生成的下载变成 500）。
   await auth.auditBestEffort(ctx.pool, ctx.log, {
     actorId: session?.user?.id ?? null,

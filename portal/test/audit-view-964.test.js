@@ -732,6 +732,43 @@ test('#986⑧ format=csv：未超限 ⇒ 无截断头、truncated=false、filter
   } finally { await srv.close(); }
 });
 
+// 评审 `cp-26120106` 建议 3：`filter` 必须是**实际生效**的筛选，不是原始 query。
+test('#986⑧ format=csv：非法 from ⇒ filter.from=null（没参与过滤就不记）；合法的那端记真正进 SQL 的 ISO', async () => {
+  const srv = await startServer(new AuditPool([row(1, 'admin.a', { target: 't' })]));
+  try {
+    await getRaw(srv, '?format=csv&from=not-a-date');
+    assert.deepEqual(exportedRow(srv).filter,
+      { action: null, actor: null, target: null, from: null, to: null },
+      '非法 from 被静默忽略 ⇒ 记账必须是 null（不能把无效输入记成「筛过」）');
+    assert.ok(!/a\.ts >= /.test(lastSql(srv.pool)), '非法 from 不得进 SQL（与 filter.from=null 一致）');
+  } finally { await srv.close(); }
+
+  const srv2 = await startServer(new AuditPool([row(1, 'admin.a', { target: 't' })]));
+  try {
+    await getRaw(srv2, '?format=csv&from=2026-01-02T00%3A00%3A00.000Z&to=not-a-date');
+    const f = exportedRow(srv2).filter;
+    assert.equal(f.from, '2026-01-02T00:00:00.000Z', '生效的 from 记的是规范化后的 ISO（真正递进 SQL 的值）');
+    assert.equal(f.to, null, '同一查询里非法的那端仍记 null');
+  } finally { await srv2.close(); }
+});
+
+test('#986⑧ format=csv：filter 的 actor/target 去控制字符并截 256（口径同 login-audit），但 SQL 仍用原值', async () => {
+  const srv = await startServer(new AuditPool([row(1, 'admin.a', { target: 'user:\u0000alice' })]));
+  try {
+    const actor = `ali\u0001\u007fce${'t'.repeat(300)}`;
+    const target = 'user:\u0000alice';
+    const r = await getRaw(srv, `?format=csv&actor=${encodeURIComponent(actor)}&target=${encodeURIComponent(target)}`);
+    assert.equal(r.status, 200);
+    const f = exportedRow(srv).filter;
+    assert.ok(!(/[\u0000-\u001f\u007f]/.test(f.actor)), `记账 actor 不得带控制字符：${JSON.stringify(f.actor.slice(0, 12))}`);
+    assert.equal(f.actor.length, 256, '超长 actor 被截到 256（不拿 300 字顶肥账本）');
+    assert.equal(f.target, 'user:alice', 'target 去控制字符后的值入账');
+    // 规范化只影响记账：参与 SQL 的仍是原值，不静默改变筛选行为
+    assert.ok(srv.pool.auditQueries.at(-1).params.some((p) => typeof p === 'string' && p.includes('\u0000')),
+      'SQL 参数仍带原控制字符（不因记账规范化而改变筛选）');
+  } finally { await srv.close(); }
+});
+
 test('#986⑧ format=csv：非管理员⇒ 403（继承 requireAdmin，不先写导出审计）', async () => {
   const srv = await startServer(new AuditPool([row(1, 'admin.a')]));
   try {
