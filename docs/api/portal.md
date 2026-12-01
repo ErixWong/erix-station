@@ -5015,8 +5015,11 @@ registry 默认 `60`**，并留**一次热读最多一条**点名 warn（`hotRea
 
 - **`target`**（新增）：**前缀**匹配，与 `action` **同一条转义口径**——`
   %`、`_` 先转义再拼 `%`，SQL 文本只写 `a.target LIKE $n ESCAPE '\\'`（`%`/`_` 只作参数值，
-  绝不拼进 SQL 文本）。读面：空 / 非法 ⇒ **忽略**（不报 400）。索引 `audit_log_target_ts_idx`（见
-  `docs/design/admin-audit.md` §7）。
+  绝不拼进 SQL 文本）。读面：**空值忽略**（不报 400）；**非空一律当前缀，不做格式校验**（没有「非法 `target`」
+  这个概念：任何非空字符串都是一个合法前缀，包不上就返回空集）。
+  **索引**：现网只有 `audit_log_ts_idx` 与 `audit_log_actor_idx`（`docs/data/schema.sql:481-482`）；
+  `audit_log_target_ts_idx` 是**片 C** 才加的迁移（计划见 `docs/design/admin-audit.md` §7）——在那之前
+  `target LIKE` 走**全表扫**，现量级 ~4 千行可接受（不是已落地的优化，别当成现有索引在承诺里）。
 - **`format=csv`**（新增）：导出**当前筛选**的结果（不带 `before`，不分页）。
   - 上限常量 `AUDIT_EXPORT_MAX = 10000` 行；**超限截断**并在响应头 **`X-Audit-Truncated: 1`** 告知（不静默）；
     未超限则不带该头。
@@ -5024,11 +5027,17 @@ registry 默认 `60`**，并留**一次热读最多一条**点名 warn（`hotRea
     （时间取 **UTC+8**）。
   - **列固定** `id,ts,actor,action,target,details`（行分隔 CRLF）；`details` 先 `JSON.stringify` 再按 **RFC4180**
     转义（含 `,` `"` CR LF ⇒ 双引号包裹、内部 `"` 双写）。
-  - **防 CSV 公式注入**：单元格以 `=` `+` `-` `@` `\t` `\r` 开头 ⇒ 前置 `'` 抑制（导出的都是**别人**的行，
-    不能赌其中没有以这些字符开头的 target/actor）。
+  - **防 CSV 公式注入**：单元格**跳过前导空白/控制字符**后，首个非空白字符 ∈ `=` `+` `-` `@` ⇒ 前置 `'` 抑制
+    （导出的都是**别人**的行，不能赌其中没有以这些字符开头的 target/actor）。为什么要跳过前导空白：
+    `" =1+1"` 首字符是空格，只看首字符就不会加 `'`，而 Excel / Google Sheets / LibreOffice 导入时会
+    **忽略前导空白**再判公式 ⇒ 照样被执行。纯空白/纯控制字符单元格不算公式（不被误伤）；`" -2"` 这类
+    **刻意误伤**——宁可多一个引号，不可漏一个公式。
   - **导出本身写一条审计** `admin.audit_exported`（`actor_id`=导出者，`details = { rows, truncated, filter:
     { action, actor, target, from, to } }`）——导出是「把别人的私域操作记录带走」，要记账；best-effort，
-    审计写失败**不会**把已生成的下载变成 500。
+    审计写失败**不会**把已生成的下载变成 500。`filter` 记的是**实际生效**的筛选（与 SQL 的 `WHERE` 一一对应）：
+    空值与非法 `from`/`to` 一律 `null`（没参与过滤就不记，不能把无效输入记成「筛过」），生效的那端记
+    规范化后的 ISO；`actor`/`target` 入账前去控制字符 `[\u0000-\u001f\u007f]` 并截 256（口径同
+    `portal/src/login-audit.js` 的 `auditLogin`；**只影响记账文本**，参与 SQL 的仍是原值）。
 - **`GET /api/admin/audit/actions`**（新增）：返回 registry（`portal/shared/audit-actions.js` 的 `AUDIT_ACTIONS`）
   全部动作的只读投影 `[{ action, labelKey, severity, fields }]`（响应根就是数组），供前端做动作下拉与
   `details` 列的 `fields` 渲染。**只读、零审计**（每次挂载都发，同 `prompts/effective-agents-md` 口径）；

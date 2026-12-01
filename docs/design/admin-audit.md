@@ -156,10 +156,15 @@
 ### 4.2 前端 `AdminAuditView.vue`
 
 - 筛选全部改**服务端**（`action` 下拉 + `actor` 输入 + `target` 输入 + from/to），改任一项 ⇒ 清游标、从第一页重拉
-  （与现有 from/to 同一条路径，`onRangeChange` 的现成模式）；输入类 300ms debounce。
+  （与现有 from/to 同一条路径，`onRangeChange` 的现成模式）；输入类 300ms debounce。**debounce 的等待窗口内旧请求
+  与旧游标也要立即作废**（序号 +1、`next_before` 清空、列表清空并置 loading），否则旧响应晚到会覆盖新结果、
+  「加载更多」会把新筛选 + 旧游标拼在一起。
 - 动作列：`t(labelKey)`，旁边保留原动作名（`title` 或次要小字）——**可读性与可 grep 性都要**。
 - `details` 列：按 registry `fields` 渲染成 key-value 小表；不在 `fields` 里的键仍原样列在末尾（不丢信息）。
-- 新增「导出 CSV」按钮，走 `format=csv`，文件名带筛选摘要。
+- 新增「导出 CSV」按钮，走 `format=csv`。**文件名不带筛选摘要**（以实现为准修正本稿）：实现是
+  `audit-<YYYYMMDD-HHmmss>.csv`（时间取 **UTC+8**，管理员可读的本地时刻）。为什么这样定：文件名里塞用户
+  输入的筛选值等于新开一个**文件名注入面**（`/` `\` `"` CR LF `..` 都会进 `Content-Disposition`，还得为它
+  另做一套转义），而筛选信息在 CSV 内容里与 `admin.audit_exported` 的 `details.filter` 都看得到，不必挤进文件名。
 - 既有四条口径（keyset 分页 / 空态与错误态不互相伪装 / 详情折叠 / 错误文案原文）**全部保留**。
 
 ---
