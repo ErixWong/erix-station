@@ -2983,6 +2983,15 @@ async function handleAdminApi(req, res, ctx, url) {
         fdeName, gitHostId, docker: ctx.adminDocker(), log: ctx.log,
       });
     } catch (err) {
+      // issue #1001：`last_admin` 是**可操作**的拒绝（这次 provision 会把最后一名 active admin 踢出集合），
+      // 不能被扫成 500 `provision_failed`——否则管理员只看到「provision 失败」而不是「为什么被拒」。
+      // 副作用口径（评审必修⑤，别说成「库里什么都没变」）：护栏那条 UPDATE 已在事务里回滚，
+      // **`users.status` 这一格确实不变**；但 `onboardFde` 更早的步骤（IPAM 网络分配走独立事务、
+      // `INSERT INTO containers`）在判定之前就已提交 ⇒ 它们可能已落库。那是任何 onboardFde 失败
+      // 都有的既有形状（不是 last_admin 特有），残留由对账循环收敛。错误码与 `updateUser`/`deleteUser` 同码。
+      if (err?.code === 'last_admin') {
+        throw new HttpError(err.httpStatus ?? 409, 'last_admin', String(err.message ?? err), { details: err.details });
+      }
       // 对账循环仍在后台跑，失败不致命——把原因回给 admin（无敏感信息）。
       throw new HttpError(500, 'provision_failed', String(err?.message ?? err));
     }

@@ -29,16 +29,41 @@ export class AdminError extends Error {
 // ipam.js 的 `IPAM_LOCK_KEY=74452312` / migrate.js 的 `MIGRATION_LOCK_KEY=74452311`），本键取
 // 下一个未占用的 74452313，不撞既有键位。
 //
-// ⚠ 锁的覆盖范围（四轮评审必修1，**现状声明、非本单修**）：这把锁目前**只覆盖管理台的
-// `updateUser` / `deleteUser` 两条路径**（它们会把一名 active admin 踢出集合）。**还有三条自动路径
-// 同样能把用户移出 active admin 集合却尚未取这把锁**：
-//   • `git-credential.js`（重置凭据时可能停用/降级目标）、
-//   • `provisioner.js`（自动开通/对齐时写 users.status/role）、
-//   • `offboarding.js`（下线流水将用户置非 active）。
-// 这三条与上述两条争的是**同一条**全局不变量，却不走同一把锁 ⇒ 跨路径仍可并发把集合清零。
-// 本单只记录这个缺口、不接这三条入锁；**接入由 issue #1001 承接**（谁还没接入：provisioner /
-// git-credential / offboarding；issue 号：#1001）。
-const LAST_ADMIN_LOCK_KEY = 74452313;
+// ⚠ 锁的覆盖范围（四轮评审必修1，现状声明）：这把锁覆盖管理台的 `updateUser` / `deleteUser`
+// 两条路径，以及**三条自动写路径**（issue #1001 已接入：下面导出的 `lockLastAdminGuard` /
+// `lastAdminGuardSql` 与**同一把** `LAST_ADMIN_LOCK_KEY`，绝不另起新键）：
+//   • `git-credential.js`（`updateAssignedAccount` 撤销凭据 active→awaiting_credential）、
+//   • `provisioner.js`（`onboardFde` 对齐 git 状态 active→awaiting_credential）、
+//   • `offboarding.js`（`disableUser` 下线流水置 disabled）。
+// 这五条争的是**同一条**全局不变量「至少留一名 role='admin' AND status='active'」，故必须走
+// 同一把锁；任一条漏取锁 ⇒ 跨路径仍可并发把集合清零。
+export const LAST_ADMIN_LOCK_KEY = 74452313;
+
+/**
+ * issue #1001：把「最后一名 active admin」的全局串行锁抽成导出，供三条自动写路径复用
+ * （git-credential / provisioner / offboarding）。
+ *
+ * ⚠ 必须是**同一把** advisory 锁（键位 = `LAST_ADMIN_LOCK_KEY`，绝不另起）——新键＝两条路径
+ * 各锁各的、跨路径照样能把 active admin 集合清零。事务级锁（`_xact_`），COMMIT/ROLLBACK 才释放；
+ * **必须在事务内、在任何「集合是否会被清空」的判定之前取**（与 admin.js 的 updateUser/deleteUser 同序）。
+ */
+export async function lockLastAdminGuard(client) {
+  await client.query('SELECT pg_advisory_xact_lock($1)', [LAST_ADMIN_LOCK_KEY]);
+}
+
+/**
+ * issue #1001：拼进 UPDATE 的 WHERE 片段——目标行若会让 active admin 集合清零 ⇒ 过滤掉它。
+ * 与 `updateUser` 里那段逐字同义（默认 alias=`users` 时与原片段字节一致）。0 行由调用方翻成
+ * 409 `last_admin`（补判定见各调用点）。子查询用独立别名 `last_admin_guard` 并 `id <> <alias>.id`
+ * 把目标行自己排掉，否则「它自己」会被当成「还有别人」。
+ */
+export function lastAdminGuardSql(alias = 'users') {
+  return `AND (${alias}.role <> 'admin' OR ${alias}.status <> 'active'
+              OR EXISTS (SELECT 1 FROM users last_admin_guard
+                          WHERE last_admin_guard.role = 'admin'
+                            AND last_admin_guard.status = 'active'
+                            AND last_admin_guard.id <> ${alias}.id))`;
+}
 
 const safeUser = (row) => ({
   id: row.id,
@@ -743,7 +768,7 @@ export async function updateUser(pool, userId, updates, { actorId = null } = {})
     //   请求体（role/status）决定、不依赖存量行值，故能在拿锁前算出。锁序固定为「先 FOR UPDATE 行锁、
     //   后这把 advisory」，且本路径是唯一持有者且顺序恒定 ⇒ 无死锁。WHERE 里的 lastAdminGuard 保留作纵深防御。
     if (leavesActiveAdminSet) {
-      await client.query('SELECT pg_advisory_xact_lock($1)', [LAST_ADMIN_LOCK_KEY]);
+      await lockLastAdminGuard(client);   // issue #1001：抽成导出（行为不变），三条自动路径复用同一把锁
     }
     // #648 D：actor 自己就是目标 ⇒ 自降级/自停用。最后一名 active admin 把自己改没了以后，
     //   管理台只有 admin 进得去 ⇒ 再没人能把他升回来，这一刀不可逆。`confirm_last_admin` 是为
@@ -751,11 +776,7 @@ export async function updateUser(pool, userId, updates, { actorId = null } = {})
     //   护栏照旧（即使 confirmLastAdmin === true 也必须把自降级拦下）。
     const isSelf = actorId != null && String(actorId) === String(userId);
     const lastAdminGuard = leavesActiveAdminSet && (confirmLastAdmin !== true || isSelf)
-      ? `AND (users.role <> 'admin' OR users.status <> 'active'
-              OR EXISTS (SELECT 1 FROM users last_admin_guard
-                          WHERE last_admin_guard.role = 'admin'
-                            AND last_admin_guard.status = 'active'
-                            AND last_admin_guard.id <> users.id))`
+      ? lastAdminGuardSql('users')   // issue #1001：抽成导出（默认 alias='users' 时与原片段逐字同义，行为不变）
       : '';
     try {
       const offboardingGuard = updates.status === 'active' || changesFdeName
@@ -938,7 +959,7 @@ export async function deleteUser(pool, { actorId, userId, config, log = console 
     // 同口径）；上面的 `self_delete` 自停用护栏**保留**——两者互不替代（self_delete 管“别停自己”，
     // 本护栏管“别把最后一名停掉”，交叠但不等价）。
     if (target.rows[0].role === 'admin' && target.rows[0].status === 'active') {
-      await client.query('SELECT pg_advisory_xact_lock($1)', [LAST_ADMIN_LOCK_KEY]);
+      await lockLastAdminGuard(client);   // issue #1001：抽成导出（行为不变），与 updateUser 复用同一把锁
       // 判定用**锁内**事实，不是请求体（请求体里没有集合信息）。目标行已被本事务 `FOR UPDATE` 锁住、
       // advisory 又把其它“缩集合”写者挡在门外 ⇒ 这个 count 在本事务提交前不会变。数的是“除目标外还有
       // 几名 active admin”：0 ⇒ 这次停用会让集合归零 ⇒ 拒。与 updateUser 的 `last_admin` 同码、同 409、
