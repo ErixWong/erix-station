@@ -58,7 +58,7 @@
 | **`POST/PATCH/DELETE /api/admin/macro-templates`** | ❌ 零审计 | `macros.js` 全文无 `audit`；`http.js:1981-2000` |
 | 读他人私域：`fdes/:n/{sessions,files,dirs,ports}` | ✅ `admin.fde_*_listed` / `_read` | `admin.js:281/293` 等 |
 | 读他人私域：`GET /api/admin/llm/key-usage`、`GET /api/admin/mail/settings`、`GET /api/admin/mcp/credentials` | ❌ 不审计 | `admin.js:279` 的注释自己承认「评审已查实现有 admin GET 并未一致落实审计」 |
-| **登录失败（口令错 / TOTP 错 / 邮箱码错 / 账号停用）** | ❌ 不审计 | `http.js:4742` 口令错只 `recordFailure` 限流计数，不写账；全仓只有 `auth.login_malformed_hash`（`:4740`，哈希损坏这条异常路径）与 `auth.login_success`（`:5417`）。现网实测：`auth.*` 里**没有**任何 `login_failed` 动作 |
+| **登录失败（口令错 / TOTP 错 / 邮箱码错 / 账号停用 / 限流打满）** | ✅ 已补（片 D，PR #992） | 当时现验：`http.js:4742` 口令错只 `recordFailure` 限流计数，不写账；全仓只有 `auth.login_malformed_hash` 与 `auth.login_success`，现网 `auth.*` 里**没有**任何 `login_failed` 动作 |
 
 **根因**：没有「哪些动作必须被审计」的单一清单，也没有机械闸 ⇒ 新端点靠人记得加。上述 6 类漏掉的端点
 分布在 4 个模块、由不同时期的不同人写，症状一致：**功能能跑，账本没写**。
@@ -230,7 +230,7 @@
 | **A2** | §1.3 剩余两类：llm providers / models / `block|unblock` / `fdes/:n/llm/budget`（**类 3**：远端已生效 ⇒ best-effort + retry 1 + `log.error`，不静默）；`admin.user_updated` 的 `changes{from,to}`（口令/密钥类只记 `{changed:true}`）+ 建用户审计移进 `COMMIT` 前 | ① `portal/test/audit-llm-writes.test.js` 绿（9 个动作 + 凭据明文不入账 + 「审计失败不抛且重试一次」）；② `admin.user_updated` 的 `details.changes` 能读出「开关从 false 变 true」；③ 建用户时让审计 INSERT 失败 ⇒ 用户不存在 |
 | **B** | 读面 §4（`target` 筛、`actions` 端点、CSV 导出、前端改服务端筛 + label + fields） | ① `node --test portal/test/audit-view-964.test.js` 扩格（新增 T1..Tn 覆盖 target/export/actions）；② `npm run check:frontend` 绿；③ 真机：管理台改一次 runtime setting → 审计页按 `target` 与 `action` 各筛出这一条 |
 | **C** | §6 覆盖闸 + §7 迁移与索引 | ① `node scripts/check-audit-coverage.mjs` 在当前树 exit 0；② 故意删掉一处 `audit(` ⇒ 它 exit≠0 并点名块行号（变异验证由主 agent 做）；③ `psql -f` 迁移在空库可执行 |
-| **D（新增，登录失败）** | §2 第四类缺口：登录失败审计（口令错 / TOTP 错 / 邮箱码错 / 待定令牌过期 / 账号停用），**含防刷口径**（同一 `login+IP` 在窗口内只记首条与每 N 条，否则爆破会把账本灌爆） | ① 每条失败分支各一条用例：断言 `action='auth.login_failed'`、`target=login`、`details={reason, method?}`、**不记口令/验证码**；② 防刷用例：窗口内 20 次失败 ⇒ 账上 1 条 + 计数键；③ 真机：口令错一次 ⇒ 审计页按 `action=auth.login_failed` 能筛到 |
+| **D（已落地，PR #992）** | §2 第四类缺口：登录失败审计。**实际收敲成 4 类 + 1 变体**：`invalid_credentials`（口令错 / 用户不存在 / 账号停用，**三者同形、审计里不许区分**——区分就是向未认证者泄漏「这个账号存在」）/ `totp_invalid` / `totp_replay` / `email_code_invalid` / `rate_limited`。**`pending_expired` 不记**：用户离开页面 >2 分钟的常态，不是凭据失败，记了只会淹掉真信号。防刷：同一 `login+IP` 10 分钟窗口内只记第 1 次、自上次入账再满 10 次、以及距上次 ≥ 60s；被合并的条数累计进 `suppressed_count`；表有界 5000。`details = {reason, suppressed_count}`（原草图的 `method?` 作废：失败侧无会话、无 method）。写账 best-effort，**审计写失败不许把 401 变 500** | `portal/test/login-audit.test.js`：四个 reason 各一条 / 连打 20 次 ⇒ **恰好 2 条**（第 1 次 + 第 11 次，第二条 `suppressed_count=9`）/ 成功清零 / 不同 IP 不互相去重 / 红线（details 不含口令码）/ 有界 / HTTP 级口令错 ⇒ 401 且多一行 |
 
 **顺序理由**：A 让「谁打开了开关」有账；B 让账能查；C 防止下次又漏；D 补登录失败（用户 2026-12-01 点名）。
 **原片 D（外发告警）已按用户裁决删除**，不再排期。
