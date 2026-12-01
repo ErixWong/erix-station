@@ -493,7 +493,7 @@ idle ──list/call 需要元数据或调用──▶ starting ──握手成�
 |---|---|---|---|
 | 1 | `tools/list` 回填可能被旧结果覆盖 | 调用后 `void backfillToolsCache(...)`，无代际校验；两次并发回填可乱序写回 | **DB 级 generation/CAS**：回填前取代号，提交时"代号仍匹配"才写；不要只写"单调 revision"（跨副本竞争时内存 revision 不够） |
 | 2 | stdio 无**单帧字节上限** | runner 与 hub 都对"迟迟没有换行的 `stdoutBuf`"无上限 | 按**字节**设上限；超限即**失败并回收进程组**，不要尝试从半帧里恢复 |
-| 3 | 凭据/配置更新不使旧进程失效 | 轮换/撤销只改文件；已 `ready` 的子进程继续用旧 env | 二选一并写清：更新时**主动失效该 slug 的进程**（撤销立即生效），或明确"下次启动生效" |
+| 3 | ~~凭据/配置更新不使旧进程失效~~ **已落地（issue #981 ②⑦，PR 见该 issue）** | 轮换/撤销凭据、更新条目 manifest 后**立即**整组回收该 slug 的常驻进程（`mcp-hub.js` 的 `invalidate(slug)`，不取互斥锁：撤销不能等挂住的在飞调用）；在飞那一次以 `mcp_unreachable` 失败，下一次调用用新凭据/新 spec 起新进程 | 判据：`mcp-hub.test.js` 的 `#981②` 三格 + `mcp-hub-endpoint.test.js` 的 PUT 凭据换进程格（假 server 的 `--outbox` 从旧值变新值） |
 | 4 | `resident='platform'` + `transport='http'` 通过校验但 hub 只支持 stdio | 字段校验与 hub 能力不一致 | 二选一：校验层拒（`409`），或 hub 支持 HTTP |
 
 ### 6.9.6 三句"防扩写"

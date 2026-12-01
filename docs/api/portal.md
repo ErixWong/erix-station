@@ -3852,6 +3852,10 @@ markdown 渲染器，`null` 会渲染成字面量 "null"）。`slug` 形状不�
 | `/api/admin/mcp/credentials/:slug/:slot` | `PUT` | body `{"value": "<1..4096 字符>"}` ⇒ 写 `<credsDir>/<slug>.<slot>`（`0600`，先临时文件后 `rename`，目录缺省建 `0700`）⇒ `200 {"ok":true,"set":true}`，**不含值** |
 | `/api/admin/mcp/credentials/:slug/:slot` | `DELETE` | 删文件（不存在也算成功）⇒ `200 {"ok":true,"set":false}` |
 
+> **轮换/撤销会立即失效常驻进程**（issue #981 ②/⑦）：PUT/DELETE 成功后平台 hub 会整组回收该 `slug` 的子进程，
+> 下一次调用用新凭据（或新 manifest）起新进程；正在跑的那一次调用会以 `mcp_unreachable` 失败。
+> 条目 manifest 更新（`PUT /api/admin/market/items/:id`）同样触发失效。
+
 - 审计：写 `admin.mcp_credential_rotated` / 删 `admin.mcp_credential_revoked`，`target: capability:<slug>`，
   `details` 只有 `{slot, set}`，**绝不含值**（连长度都不记）。
 - 值长度 `1..4096`；空串/非字符串/超长 ⇒ `400 validation_failed`（`details.field=value`）。
