@@ -1,3 +1,4 @@
+import assert from 'node:assert/strict';
 // 单测：materializer.js（渲染 / manifest generation / 原子写 / 幂等 / 删除清理）+ fsutil 原子写。
 // P5 去项目化（directory-as-project §5）：项目级物化退役——平台文件 = 家目录骨架 +
 // FDE 级 ~/.erix/ports.json；旧项目脚手架靠 stale 清理（manifest 机制）自然移除。
@@ -5,7 +6,7 @@
 import test, { afterEach } from 'node:test';
 import { mock } from 'node:test';
 import { spawnSync } from 'node:child_process';
-import assert from 'node:assert/strict';
+
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -1003,4 +1004,117 @@ test('#595 市场读失败 ⇒ capabilities.json 降级成空清单 + 一条 war
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
+});
+
+// ---- issue #1008 方案 A：`~/AGENTS.md` 内置文本双语（英文正文 + 按工位属主 locale 选）----
+import * as M1008 from '../src/materializer.js';
+
+
+
+const cls1008 = (s) => (s.startsWith('#') ? '#'
+  : (s.startsWith('- ') ? '-' : (/^[0-9]\./.test(s) ? 'n' : (s === '' ? 'e' : (s.startsWith(' ') ? 'c' : 't')))));
+
+// 主 agent 评审补：`locale` 必须真的透到**盘上那份文件**——`resolveEffectiveAgentsMd` 算出来的
+// `text` 只是预览/排障用，真正写盘的是 `buildFilePlan`，它只能从 `platformPrompts.locale` 拿语言。
+// （漏传的话英文属主的工作区里躺的仍是中文模板，而所有单测都是绿的：本条就是那个洞的钉子。）
+test('#1008-M2 buildFilePlan 把 locale 透到盘上那份 AGENTS.md', () => {
+  const plan = (platformPrompts) => buildFilePlan({
+    fdeName: 'alice', baseDomain: 'example.test', llmBaseUrl: 'http://llm.example.test:4000',
+    allocations: [], root: '/tmp/unused', generation: 1, ...(platformPrompts ? { platformPrompts } : {}),
+  }).find((f) => f.containerPath === '/home/erix/AGENTS.md');
+
+  const en = plan({ addendum: '', override: '', locale: 'en' });
+  assert.ok(en, 'file plan 必须包含 AGENTS.md');
+  assert.ok(en.content.startsWith('# FDE Seat Conventions'), '英文属主 ⇒ 盘上那份是英文正文');
+  assert.ok(en.content.includes('(FDE identity: alice)'));
+
+  const zh = plan({ addendum: '', override: '', locale: 'zh-CN' });
+  assert.ok(zh.content.startsWith('# FDE 工位约定'), '中文属主 ⇒ 逐字节仍是今天那份');
+
+  // 兼容：不传 platformPrompts（或它没有 locale 这个键）⇒ 中文，与改动前一字不差
+  assert.equal(plan(null).content, zh.content);
+  assert.equal(plan({ addendum: '', override: '' }).content, zh.content);
+});
+
+test('#1008-M2 不传 locale / locale=zh-CN ⇒ 逐字节等于今天', () => {
+  assert.equal(M1008.renderHomeAgentsMd({ fdeName: 'x' }), M1008.renderHomeAgentsMd({ fdeName: 'x', locale: 'zh-CN' }));
+  assert.ok(M1008.renderHomeAgentsMd({ fdeName: 'x' }).includes('（FDE 标识：x）'));
+});
+
+test('#1008-M2 locale=en ⇒ 英文标题行 + 英文标识行，且不含中文模板首行', () => {
+  const en = M1008.renderHomeAgentsMd({ fdeName: 'x', locale: 'en' });
+  assert.ok(en.startsWith('# FDE Seat Conventions'));
+  assert.ok(en.includes('(FDE identity: x)'));
+  assert.ok(!en.includes('# FDE 工位约定'));
+});
+
+test('#1008-M2 英文正文与中文正文条数一一对应（机械形状判据）', () => {
+  const zh = M1008.AGENTS_MD_TEMPLATE_BODY.split('\n');
+  const en = M1008.AGENTS_MD_TEMPLATE_BODY_EN.split('\n');
+  assert.equal(en.length, zh.length);
+  assert.equal(en.map(cls1008).join(''), zh.map(cls1008).join(''));
+  // 字节数：**硬约束不是「英文≤中文」**（那是写侧闸的事：它按两门语言的逐项最大值算，见
+  // `agentsMdRenderBudget`）。这里只留一条防膨胀的 sanity 界：译文不该比原文长出半个正文。
+  const zhBytes = Buffer.byteLength(M1008.AGENTS_MD_TEMPLATE_BODY, 'utf8');
+  const enBytes = Buffer.byteLength(M1008.AGENTS_MD_TEMPLATE_BODY_EN, 'utf8');
+  assert.ok(enBytes <= zhBytes + 128,
+    `英文正文 ${enBytes}B 比中文 ${zhBytes}B 多出 ${enBytes - zhBytes}B：超 128B 就不是「逐条对应」了，是重写`);
+  const hzh = M1008.AGENTS_MD_ADDENDUM_HEADER.split('\n');
+  const hen = M1008.AGENTS_MD_ADDENDUM_HEADER_EN.split('\n');
+  assert.deepEqual(hen.map((s) => s === ''), hzh.map((s) => s === ''));
+});
+
+test('#1008-M2 override 非空时不看 locale（正文逐字节照搬，只差标识行）', () => {
+  const o = '# 管理员覆盖正文\n内容';
+  const zh = M1008.renderHomeAgentsMd({ fdeName: 'x', override: o, locale: 'zh-CN' });
+  const en = M1008.renderHomeAgentsMd({ fdeName: 'x', override: o, locale: 'en' });
+  assert.ok(zh.startsWith(o));
+  assert.ok(en.startsWith(o));
+  assert.equal(zh.replace('（FDE 标识：x）', 'I'), en.replace('(FDE identity: x)', 'I'));
+  const ad = '补充正文逐字节';
+  assert.ok(M1008.renderHomeAgentsMd({ fdeName: 'x', addendum: ad, locale: 'en' }).includes(ad));
+  assert.ok(M1008.renderHomeAgentsMd({ fdeName: 'x', addendum: ad, locale: 'en' }).includes('## Platform addendum'));
+});
+
+test('#1008-M2 写侧预算取两种语言的最坏情况', () => {
+  for (const name of ['x', 'a'.repeat(63)]) {
+    const b = M1008.agentsMdRenderBudget({ fdeName: name });
+    assert.equal(b.templateBytes, Math.max(
+      Buffer.byteLength(M1008.AGENTS_MD_TEMPLATE_BODY, 'utf8'),
+      Buffer.byteLength(M1008.AGENTS_MD_TEMPLATE_BODY_EN, 'utf8')
+    ));
+    assert.equal(
+      b.identityTailBytes,
+      2 + Math.max(
+        Buffer.byteLength(M1008.agentsMdIdentityLine(name, 'zh-CN'), 'utf8'),
+        Buffer.byteLength(M1008.agentsMdIdentityLine(name, 'en'), 'utf8')
+      ) + 1
+    );
+  }
+});
+
+// 评审（copilot cp-2612020101-6c9mqj 建议①）：形状判据挡不住「语义漂移」——比如英文把中文那句
+// 「同目录/同仓库的旧实例」的范围限定丢了，行数与条目形状照样对得上。这里按**具体字面**钉住那些
+// 「丢了就会让 agent 做错事」的禁令与限定（文本语义不设脚本闸，要验就钉字面期望，见 principles §3）。
+test('#1008-M2 英文正文的关键禁令与范围限定逐条在场（丢了就有人会做错事）', () => {
+  const en = M1008.AGENTS_MD_TEMPLATE_BODY_EN;
+  const mustHave = [
+    // 8 条预览链路的硬约束里最容易漏掉的三个「禁令 / 限定」
+    '**never `allowedHosts: true` / `"all"`**',        // 禁令：别一把梭放开主机白名单
+    'in the same directory/repo',                       // 限定：只停同目录/同仓库的旧实例
+    'binding `127.0.0.1` means nobody answers',         // 理由：绑回环等于没人接
+    // 原样保留的字面量（改一个字 agent 就会照抄错的命令 / 配置键）
+    '`~/.erix/ports.json`', '`credentials:\'include\'`', '`preview_ticket_required`',
+    '`server.allowedHosts`', '`devServer.allowedHosts`', '`0.0.0.0`',
+    '`~/cache`', '`/ms-playwright`', '`git init -b main`', '`codeload.github.com`',
+    // 交叉引用：第 8 条讲的仍是第 6 条那件事（每条 host 各需一次放行）
+    'per item 6',
+  ];
+  for (const needle of mustHave) {
+    assert.ok(en.includes(needle), `英文正文缺了这条（或字面被改）：${needle}`);
+  }
+  // 反向：平台**不分配**端口这句假事实不许出现在英文里（中文原意是「从清单取，不要自己挑」）
+  assert.ok(!/platform does not assign ports/i.test(en), '英文不许凭空加「平台不分配端口」这条与中文相反的事实');
+  // 容器用户名必须是插值来的（手抄就会在常量改掉之后漂移）
+  assert.ok(en.includes(`(container user ${M1008.FDE_CONTAINER_USER})`), '容器用户名必须走 FDE_CONTAINER_USER 插值');
 });

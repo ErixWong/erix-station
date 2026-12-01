@@ -1549,7 +1549,8 @@ export async function generateAiTitle(pool, {
   // 在 `title-llm.js` 有一份，自动改名吃的是完全同一份。
   // #596：`systemPrompt` = DB 生效值（读不到 ⇒ 内置 `TITLE_SYSTEM_PROMPT`，`resolveEffectiveTitlePrompt`
   // 永不抛）。提示词**不是守卫**：下面照旧 `sanitizeTitle` 后才落库。
-  const titlePrompt = await resolveEffectiveTitlePrompt({ pool, log });
+  // #1008：内置那份按**会话属主**（`userId`，本作用域已有）的 `users.locale` 选语言；管理员覆写不看语言。
+  const titlePrompt = await resolveEffectiveTitlePrompt({ pool, userId, log });
   const text = await generateTitle({
     provider,
     systemPrompt: titlePrompt.text,

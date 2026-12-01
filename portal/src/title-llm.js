@@ -45,6 +45,33 @@ export const TITLE_SYSTEM_PROMPT =
   '你是会话命名助手。根据下面给出的会话内容片段，为这次会话生成一个简短标题。'
   + '要求：不超过 30 个字符；与输入文本的语言一致；只输出标题本身，不要引号、序号、解释或结尾标点。';
 
+/**
+ * 标题生成系统提示的**英文版**（issue #1008 方案 A：只翻平台内置默认文本）。
+ *
+ * 与中文版是**同一条要求的两种语言**（≤30 字符、与输入语言一致、只输出标题本身），不是两份语义：
+ * 「与输入文本的语言一致」这条在两种语言的提示里都写着 ⇒ 英文提示同样要求跟着会话内容走，
+ * 只是把**指令本身**换成属主看得懂的语言。
+ *
+ * 选语言的口径在 `platform-prompts.js`（`titleSystemPromptFor` + 属主 `users.locale`）；
+ * 管理员覆写（`platform_prompts.title_prompt` 非空）时**两种语言都不看**，逐字节用管理员那份。
+ */
+export const TITLE_SYSTEM_PROMPT_EN =
+  'You name chat sessions. Given the session snippet below, produce a short title for this session. '
+  + 'Requirements: at most 30 characters; match the language of the input text; '
+  + 'output only the title itself — no quotes, no numbering, no explanation, no trailing punctuation.';
+
+/**
+ * 按属主语言选内置标题系统提示（纯函数，无 IO）。
+ *
+ * 口径：`'en'` 之外的**一切**都落中文——包括 `null`（属主没设过语言）、脏值、`undefined`（没传属主 id
+ * 因而读不到语言）。这条不对称是**兼容判据**：判据 `M1` / 既有单测与全部既有调用点都在
+ * 「不传 locale」这一格里，它们今天拿到的就是中文那份，一个字节都不许变。
+ * @param {string|null|undefined} locale 已归一化的属主语言（`normalizeUserLocale` 的值域）
+ */
+export function titleSystemPromptFor(locale) {
+  return locale === 'en' ? TITLE_SYSTEM_PROMPT_EN : TITLE_SYSTEM_PROMPT;
+}
+
 /** 手工「AI 改名」的上下文：会话最早的 N 条 user 消息（单条折叠空白后截 TITLE_CONTEXT_MAX_LEN 字符）。 */
 export const TITLE_CONTEXT_MESSAGES = 3;
 export const TITLE_CONTEXT_MAX_LEN = 200;
