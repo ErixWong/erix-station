@@ -1,6 +1,6 @@
 # 管理台审计：覆盖、可查性、原子性（设计稿）
 
-> 状态：设计稿 v1（2026-12-01）。**实现未开工**，判据见 §9。
+> 状态：设计稿 v2（2026-12-01，含当日用户裁决；见 §10）。**片 A 已合并**（PR #989），**A2 在跑**，B/C/D 未开工，判据见 §9。
 > 上游：规格 [`fde-platform.md`](fde-platform.md) §7.1（「本地 admin 的每次登录/操作强制审计 + 告警」）、
 > §14（保留 10 年，`:359`）；原理 [`principles.md`](principles.md) 原理二（授权集中才可能审计）。
 > 已有实现：读面 #964（`GET /api/admin/audit` + `AdminAuditView.vue`）、时间区间 #946 ④。
@@ -58,9 +58,21 @@
 | **`POST/PATCH/DELETE /api/admin/macro-templates`** | ❌ 零审计 | `macros.js` 全文无 `audit`；`http.js:1981-2000` |
 | 读他人私域：`fdes/:n/{sessions,files,dirs,ports}` | ✅ `admin.fde_*_listed` / `_read` | `admin.js:281/293` 等 |
 | 读他人私域：`GET /api/admin/llm/key-usage`、`GET /api/admin/mail/settings`、`GET /api/admin/mcp/credentials` | ❌ 不审计 | `admin.js:279` 的注释自己承认「评审已查实现有 admin GET 并未一致落实审计」 |
+| **登录失败（口令错 / TOTP 错 / 邮箱码错 / 账号停用）** | ❌ 不审计 | `http.js:4742` 口令错只 `recordFailure` 限流计数，不写账；全仓只有 `auth.login_malformed_hash`（`:4740`，哈希损坏这条异常路径）与 `auth.login_success`（`:5417`）。现网实测：`auth.*` 里**没有**任何 `login_failed` 动作 |
 
 **根因**：没有「哪些动作必须被审计」的单一清单，也没有机械闸 ⇒ 新端点靠人记得加。上述 6 类漏掉的端点
 分布在 4 个模块、由不同时期的不同人写，症状一致：**功能能跑，账本没写**。
+
+**第四类缺口（登录失败无痕）**：成功登录每个分支都写 `auth.login_success`（现网 1531 行），**失败一律不写**
+——口令错只进限流计数（`http.js:4742`），TOTP 错（`:5377`）、邮箱码错（`:5151`）、待定令牌过期（`:5127`）
+都不落账。后果：「有人在爆破某个账号」「某个管理员连续登不进去」这两件最该被看见的事，账本里**一条都没有**。
+用户裁决（2026-12-01）：**admin 的每次登录都要记，包括登录失败**。
+
+**为什么不能拿 LiteLLM 自己的账替代（现验，2026-12-01）**：`litellm` 库里确有 `LiteLLM_AuditLog`
+（列 `changed_by` / `before_value` / `updated_values`，形状正是我们要的），但 **现网实测 0 行**；
+且即使填满也答不了本题：portal 调 LiteLLM 用的是**同一把** `masterKey`（`llm.js:104`），
+`changed_by` 只会是同一个人 ⇒「哪个平台管理员改的」在那一侧**不可得**。
+⇒ LLM provider / model / 预算的改动仍必须写进本站 `audit_log`（§9 片 A2）。
 
 **第二类缺口（有账但答不了问题）**：`admin.user_updated` 只记字段名不记新旧值（`admin.js:777`）。
 审计的用途是回答「谁在什么时候把 X 从 A 改成了 B」，只记「改了 X」等于把最关键的那格留白。
@@ -88,7 +100,7 @@
 2. **管理员或用户改变了他人状态**（建号/改号/删号/重置口令/重置 TOTP/下线/重试开户）。
 3. **读了他人私域内容**（会话正文、项目文件、端口清单、folded 快照）。
 
-**明确不审计**（避免噪声与下一轮争论）：
+**明确不审计**（用户裁决 2026-12-01：「只记录变更 + 读了他人私域内容」，见 §10）：
 
 - **聚合列表读**：`GET /api/admin/users`、`market/items` 列表、`macro-runs` 列表——它们不含他人私域内容，
   且每次开页面一行会把真事件淹掉（现网 `admin.fde_sessions_listed` 418 行已经占了 10%，是上限不是起点）。
@@ -202,7 +214,7 @@
 
 | 不做 | 理由 |
 |---|---|
-| 审计行**外发告警**（邮件/webhook/宏） | 规格 §7.1 的「+ 告警」先落成 `severity: 'high'` 标记 + 面板高亮。外发通道要选（邮件已通、宏已通），属于另一个决策面；先把账写全，再谈喊人 |
+| 审计行**外发告警**（邮件/webhook/宏） | **用户裁决 2026-12-01：不做**。规格 §7.1 的「+ 告警」不再兑现成外发通道：先把账写全、能查（登录成功/失败都在账上），喊人另议 |
 | 审计行**防篡改**（哈希链 / 只追加权限 / WORM） | 需要先回答「谁有 DB 写权」——有写权的人能改账，哈希链也拦不住他改链。真要做得先落权限模型，属独立单 |
 | 把 `forward_auth` 行**降采样** | 规格明确要求每次判定都写；降采样会破「谁在什么时候看了哪个端口」 |
 | 审计行**脱敏重放**（回显旧值全文） | 现口径是「只记形状不记值」（口令/密钥/ticket），回显旧值会把这个红线翻回来 |
@@ -215,17 +227,21 @@
 | 片 | 内容 | 判据（可跑） |
 |---|---|---|
 | **A（先做）** | `portal/shared/audit-actions.js` + 6 类漏掉的写侧补洞（§1.3 加粗行）+ `changes` 新旧值口径 + 类 2 改同事务 + 类 3 的 error 日志 | ① `node --test portal/test/audit-coverage-writes.test.js` 绿：每类一个用例，断言「调用 → `audit_log` 多恰好一行、action/target/details 键形状对」；② 防漂用例绿（§3）；③ 建用户失败注入：审计 INSERT 失败 ⇒ 用户不存在（同事务） |
+| **A2** | §1.3 剩余两类：llm providers / models / `block|unblock` / `fdes/:n/llm/budget`（**类 3**：远端已生效 ⇒ best-effort + retry 1 + `log.error`，不静默）；`admin.user_updated` 的 `changes{from,to}`（口令/密钥类只记 `{changed:true}`）+ 建用户审计移进 `COMMIT` 前 | ① `portal/test/audit-llm-writes.test.js` 绿（9 个动作 + 凭据明文不入账 + 「审计失败不抛且重试一次」）；② `admin.user_updated` 的 `details.changes` 能读出「开关从 false 变 true」；③ 建用户时让审计 INSERT 失败 ⇒ 用户不存在 |
 | **B** | 读面 §4（`target` 筛、`actions` 端点、CSV 导出、前端改服务端筛 + label + fields） | ① `node --test portal/test/audit-view-964.test.js` 扩格（新增 T1..Tn 覆盖 target/export/actions）；② `npm run check:frontend` 绿；③ 真机：管理台改一次 runtime setting → 审计页按 `target` 与 `action` 各筛出这一条 |
 | **C** | §6 覆盖闸 + §7 迁移与索引 | ① `node scripts/check-audit-coverage.mjs` 在当前树 exit 0；② 故意删掉一处 `audit(` ⇒ 它 exit≠0 并点名块行号（变异验证由主 agent 做）；③ `psql -f` 迁移在空库可执行 |
-| **D（后置，未排期）** | `severity:'high'` 外发告警 | 挂账：registry 里 high 动作清单先定，通道选择另议 |
+| **D（新增，登录失败）** | §2 第四类缺口：登录失败审计（口令错 / TOTP 错 / 邮箱码错 / 待定令牌过期 / 账号停用），**含防刷口径**（同一 `login+IP` 在窗口内只记首条与每 N 条，否则爆破会把账本灌爆） | ① 每条失败分支各一条用例：断言 `action='auth.login_failed'`、`target=login`、`details={reason, method?}`、**不记口令/验证码**；② 防刷用例：窗口内 20 次失败 ⇒ 账上 1 条 + 计数键；③ 真机：口令错一次 ⇒ 审计页按 `action=auth.login_failed` 能筛到 |
 
-**顺序理由**：A 让「谁打开了开关」有账；B 让账能查；C 防止下次又漏。D 是锦上添花，且要先有 A 的清单。
+**顺序理由**：A 让「谁打开了开关」有账；B 让账能查；C 防止下次又漏；D 补登录失败（用户 2026-12-01 点名）。
+**原片 D（外发告警）已按用户裁决删除**，不再排期。
 
 ---
 
-## 10. 待拍板
+## 10. 决策记录（2026-12-01 用户裁决，已定）
 
-1. **§5 类 3 的口径**：远端网关类允许「已生效 + 审计 best-effort + error 日志」，还是要求 fail-closed（回 500 让管理员重试）？
-   本文推荐前者（理由见 §5）。
-2. **§2 的「聚合列表读不审计」**：确认这条口径，否则下次又会有人问「为什么看用户列表不记账」。
-3. **§8 的「告警后置」**：规格 §7.1 写了「+ 告警」，本文把它拆到片 D 挂账——是否接受。
+1. **审计范围 = 变更 + 读他人私域内容**。用户原话：「只记录变更 + 读了他人私域内容」。
+   ⇒ 聚合列表读**不记**（§2）；§5 类 3 的远端网关类仍要记（它是变更，不是「LLM 调用日志」），
+   写失败按 best-effort + error 日志（fail-closed 会造出「报错与事实相反」，见 §5）。
+2. **不做外发告警**（用户原话：「告警没必要吧」）。§8 已改；片 D 换成登录失败审计。
+3. **登录成功与失败都要记**（用户原话：「记录一下 admin 啥时候登录的是有必要的，包括登录失败」）。
+   现状：成功已记（1531 行），**失败一条都没有** ⇒ 新片 D（§9）。
