@@ -2913,8 +2913,8 @@ async function handleAdminApi(req, res, ctx, url) {
         budgetPeriod: body?.budget_period,
         gateway: ctx.llmGateway,
       });
-      // §5：budget 是本地 DB 写（非远端「已生效」形状），但 LiteLLM 侧同步失败会招⇒**不是**类 1 的
-      // 「同事务回滚」；口径上审计写在 setFdeBudget 成功之后即可，用 auditBestEffort（不额外造事务）。
+      // §5：budget 的真相在本地 DB（`fde_llm_bindings`），但写的时候要同步 LiteLLM 侧（那一步失败会抛、整个 PUT 失败）
+      // ⇒ 它**不是**类 1 的「同事务回滚」形状：审计写在 `setFdeBudget` 成功之后即可，用 auditBestEffort（不额外造事务）。
       // details 新旧值都可读（金额非凭据），previous_* 取自上面的 prevQuota（读不到则 null）。
       await auth.auditBestEffort(ctx.pool, ctx.log, {
         actorId: session.user.id,
