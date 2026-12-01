@@ -35,7 +35,7 @@
 | 端点 / 数据层函数 | 现状 | 证据 |
 |---|---|---|
 | `POST /api/admin/users`（建用户） | ✅ `admin.user_created` / `admin.user_reactivated` | `admin.js` `writeUserCreatedAudit`；**#986 片 A3 已落地**：`deferAudit` 保留，但 `http.js` 在**同一 client 事务、`COMMIT` 之前**写审计且不再吞错（§5 类 2） |
-| `PATCH /api/admin/users/:id` | ⚠️ 只记**字段名** | `admin.js:777`：`details = { fields: [...] }`，**不记旧值/新值** ⇒ 「谁把开关打开了」答得出一半（知道动了 `mail_otp_enabled`，读不出是开还是关） |
+| `PATCH /api/admin/users/:id` | ✅ `admin.user_updated` 带 `details.changes{from,to}`（**#986 片 A3 已落地**） | `admin.js` `updateUser`（行锁 + 严格审计**同事务**）：`details = { changes: { <field>: { from, to } } }`，旧 `fields` 键已删（一份事实一个源：`changes` 的键集就是「改了哪些字段」）⇒「谁把开关从关打开」答得出全貌。`before` 取 `FOR UPDATE` 锁内行（#986 片 A4：邮箱/邮件验证码交叉校验也读锁内 `current`）、`after` 取本次真正写库值，口径走 `shared/audit-actions.js` 的 `changes()` |
 | `DELETE /api/admin/users/:id` | ✅ `admin.user_deleted` / `admin.user_offboarding_started` | 现网 8 / 19 行 |
 | `reset-password` / `totp-reset` / `totp-enroll` | ✅ | 现网 5 / 2 / 4 行 |
 | `PUT /api/admin/runtime-settings/:key`、`fde-env-settings/:key` | ✅ 同事务 | `runtime-settings.js:1521` `AUDIT_SQL`、`:1771` |
