@@ -1,6 +1,6 @@
 # 管理台审计：覆盖、可查性、原子性（设计稿）
 
-> 状态：设计稿 v2（2026-12-01，含当日用户裁决；见 §10）。**片 A 已合并**（PR #989），**A2 在跑**，B/C/D 未开工，判据见 §9。
+> 状态：设计稿 v2（2026-12-01，含当日用户裁决；见 §10）。**各片均已落地**：A（PR #989）/A2（llm 类 3）/A3（updateUser 同事务 + changes{from,to}）/A4（PR #995：updateUser + deleteUser 共用末位 admin 的 `pg_advisory_xact_lock` + `last_admin` 护栏）/B（读面）/C（覆盖闸 + `0052` target 索引）/D（登录失败审计 #992）——逐片判据见 §9。
 > 上游：规格 [`fde-platform.md`](fde-platform.md) §7.1（「本地 admin 的每次登录/操作强制审计 + 告警」）、
 > §14（保留 10 年，`:359`）；原理 [`principles.md`](principles.md) 原理二（授权集中才可能审计）。
 > 已有实现：读面 #964（`GET /api/admin/audit` + `AdminAuditView.vue`）、时间区间 #946 ④。
@@ -253,8 +253,8 @@ warn：既不阻断绿，又把可疑块顶到人眼前。
 | **A（先做）** | `portal/shared/audit-actions.js` + 6 类漏掉的写侧补洞（§1.3 加粗行）+ `changes` 新旧值口径 + 类 2 改同事务 + 类 3 的 error 日志 | ① `node --test portal/test/audit-coverage-writes.test.js` 绿：每类一个用例，断言「调用 → `audit_log` 多恰好一行、action/target/details 键形状对」；② 防漂用例绿（§3）；③ 建用户失败注入：审计 INSERT 失败 ⇒ 用户不存在（同事务） |
 | **A2** | §1.3 剩余两类：llm providers / models / `block|unblock` / `fdes/:n/llm/budget`（**类 3**：远端已生效 ⇒ best-effort + retry 1 + `log.error`，不静默）；`admin.user_updated` 的 `changes{from,to}`（口令/密钥类只记 `{changed:true}`）+ 建用户审计移进 `COMMIT` 前 | ① `portal/test/audit-llm-writes.test.js` 绿（9 个动作 + 凭据明文不入账 + 「审计失败不抛且重试一次」）；② `admin.user_updated` 的 `details.changes` 能读出「开关从 false 变 true」；③ 建用户时让审计 INSERT 失败 ⇒ 用户不存在 |
 | **A3（已落地）** | 从 A2 拆出的用户类两块：`admin.user_updated` 的 `details` 从 `{fields}` 改 `{changes:{from,to}}`（无凭据列⇒`sensitive` 空但保留参数位；`audit-actions.js` 的 `fields` 同步 `['fields']`→`['changes']`）+ 建用户审计移进 `COMMIT` 前且 `writeUserCreatedAudit` 去吞错（签名 `pool`→`db`） | ① `admin.test.js`：`updateUser` 断言 `changes.mail_otp_enabled={from:false,to:true}`、未改字段不出现、`details` 无 `fields` 键；② 建用户审计 INSERT 失败 ⇒ 用户未落库（假池事务桩验 `ROLLBACK`）；③ 真库腿 `audit-user-writes-real-db.test.js`：`updateUser` 改 `mail_otp_enabled` ⇒ 真库 `changes` 是 `{from:false,to:true}`；建用户时 `ALTER TABLE audit_log ADD CONSTRAINT` 让审计必失败 ⇒ 用户行不存在（无 `TEST_DATABASE_URL` 整文件 skip） |
-| **B** | 读面 §4（`target` 筛、`actions` 端点、CSV 导出、前端改服务端筛 + label + fields） | ① `node --test portal/test/audit-view-964.test.js` 扩格（新增 T1..Tn 覆盖 target/export/actions）；② `npm run check:frontend` 绿；③ 真机：管理台改一次 runtime setting → 审计页按 `target` 与 `action` 各筛出这一条 |
-| **C** | §6 覆盖闸 + §7 迁移与索引 | ① `node scripts/check-audit-coverage.mjs` 在当前树 exit 0；② 故意删掉一处 `audit(` ⇒ 它 exit≠0 并点名块行号（变异验证由主 agent 做）；③ `psql -f` 迁移在空库可执行 |
+| **B（已落地）** | 读面 §4（`target` 筛、`actions` 端点、CSV 导出、前端改服务端筛 + label + fields） | ① `node --test portal/test/audit-view-964.test.js` 扩格（新增 T1..Tn 覆盖 target/export/actions）；② `npm run check:frontend` 绿；③ 真机：管理台改一次 runtime setting → 审计页按 `target` 与 `action` 各筛出这一条 |
+| **C（已落地：覆盖闸 + 迁移 `0052-audit-indexes.sql` 的 `audit_log_target_ts_idx`）** | §6 覆盖闸 + §7 迁移与索引 | ① `node scripts/check-audit-coverage.mjs` 在当前树 exit 0；② 故意删掉一处 `audit(` ⇒ 它 exit≠0 并点名块行号（变异验证由主 agent 做）；③ `psql -f` 迁移在空库可执行 |
 | **D（已落地，PR #992）** | §2 第四类缺口：登录失败审计。**实际收敲成 4 类 + 1 变体**：`invalid_credentials`（口令错 / 用户不存在 / 账号停用，**三者同形、审计里不许区分**——区分就是向未认证者泄漏「这个账号存在」）/ `totp_invalid` / `totp_replay` / `email_code_invalid` / `rate_limited`。**`pending_expired` 不记**：用户离开页面 >2 分钟的常态，不是凭据失败，记了只会淹掉真信号。防刷：同一 `login+IP` 10 分钟窗口内只记第 1 次、自上次入账再满 10 次、以及距上次 ≥ 60s；被合并的条数累计进 `suppressed_count`；表有界 5000。`details = {reason, suppressed_count}`（原草图的 `method?` 作废：失败侧无会话、无 method）。写账 best-effort，**审计写失败不许把 401 变 500** | `portal/test/login-audit.test.js`：四个 reason 各一条 / 连打 20 次 ⇒ **恰好 2 条**（第 1 次 + 第 11 次，第二条 `suppressed_count=9`）/ 成功清零 / 不同 IP 不互相去重 / 红线（details 不含口令码）/ 有界 / HTTP 级口令错 ⇒ 401 且多一行 |
 
 **顺序理由**：A 让「谁打开了开关」有账；B 让账能查；C 防止下次又漏；D 补登录失败（用户 2026-12-01 点名）。
