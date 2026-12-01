@@ -11,6 +11,7 @@ import { onboardingStatus } from './onboarding.js';
 import { enqueueOffboarding, offboardingStatus, workspaceExists } from './offboarding.js';
 import { removeGitCredentialFile } from './git-credential.js';
 import { normalizeUserLocale } from './db.js'; // #828 P1：语言偏好写侧归一化（纯函数，db.js 只依 pg，无环）
+import { changes } from '../shared/audit-actions.js'; // #986 片 A3：admin.user_updated 的新旧值差分唯一口径（纯函数、零 IO）
 
 export class AdminError extends Error {
   constructor(code, message, { httpStatus = 400, details, en } = {}) {
@@ -597,7 +598,13 @@ export async function updateUser(pool, userId, updates, { actorId = null } = {})
     throw new AdminError('validation_failed', 'display_name 必须是字符串', { en: 'display_name must be a string', details: { field: 'display_name' } });
   }
 
-  const existing = await pool.query(`SELECT id, login, fde_name FROM users WHERE id = $1`, [userId]);
+  // #986 片 A3：这条 SELECT 是**审计 before 的唯一来源**（不为审计再查一次库），故把可审计列全读齐；
+  // fde_name 兼作改名判据、login 兼作 target。
+  const existing = await pool.query(
+    `SELECT id, login, display_name, email, mail_otp_enabled, file_upload_enabled, totp_login_enabled,
+            role, fde_name, status, locale FROM users WHERE id = $1`,
+    [userId],
+  );
   if (!existing.rows[0]) throw new AdminError('not_found', '用户不存在', { en: 'user does not exist', httpStatus: 404 });
   const current = existing.rows[0];
   const changesFdeName = Object.hasOwn(updates, 'fde_name') && updates.fde_name !== current.fde_name;
@@ -614,9 +621,12 @@ export async function updateUser(pool, userId, updates, { actorId = null } = {})
 
   const params = [userId];
   const assignments = [];
+  // #986 片 A3：镜像「本次真正写进去的值」，供 changes(before,after) 的 after；只收写过的列。
+  const auditAfter = {};
   const setField = (column, value) => {
     params.push(value);
     assignments.push(`${column} = $${params.length}`);
+    auditAfter[column] = value;
   };
   if (Object.hasOwn(updates, 'display_name')) {
     const value = updates.display_name.trim();
@@ -643,6 +653,7 @@ export async function updateUser(pool, userId, updates, { actorId = null } = {})
   if (Object.hasOwn(updates, 'status')) {
     params.push(updates.status);
     assignments.push(`status = $${params.length}`);
+    auditAfter.status = updates.status; // 与 setField 同口径（status 走原始 push，不经 setField）
     assignments.push(`disabled_at = CASE WHEN $${params.length} = 'disabled' THEN now() ELSE NULL END`);
   }
 
@@ -775,7 +786,12 @@ export async function updateUser(pool, userId, updates, { actorId = null } = {})
     throw new AdminError('not_found', '用户不存在', { en: 'user does not exist', httpStatus: 404 });
   }
   await recordAdminAudit(pool, actorId, 'admin.user_updated', current.login, {
-    fields: fields.filter((field) => field !== 'login'),
+    // #986 片 A3：details 记「改成了什么」而非只记字段名。before=current（更新前读到的行），
+    // after=auditAfter（本次写库值），键集=auditAfter 的键（= 真正写过的列；changes 会滤掉没变的）。
+    // sensitive 目前为空：updateUser 不能改口令/种子，可审计列全是短标量 ⇒ 记真值。
+    // ⚠ 若将来加入凭据类字段（口令 / TOTP 种子 / API key 等），必须把它的列名放进 sensitive：
+    //    changes() 对它只记 {changed:true}，绝不把值写进账上（§3/§8 脱敏红线）。
+    changes: changes(current, auditAfter, Object.keys(auditAfter), { sensitive: [] }),
   });
   // #648 B：显式确认位**真的救下了一次拦截**才多落这一行（沿用 `recordAdminAudit` 的既有写法：写失败只
   // warn，不阻断保存）。事实取**更新之后**的存量数，不拿请求体当事实：带确认位但本来就没拦住

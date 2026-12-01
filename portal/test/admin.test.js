@@ -140,6 +140,20 @@ class AdminPool extends FakePool {
       const user = this.users.find((u) => u.id === params[0]);
       return { rows: user ? [{ id: user.id, login: user.login }] : [] };
     }
+    // #986 片 A3：updateUser 的「更新前当前行」（审计 before 唯一源）现在一次读齐可审计列。
+    // fake 按真库 DEFAULT 诚实兜底：布尔列缺省 false、可空文本列缺省 null（否则 before 会是
+    // undefined ⇒ JSON.stringify 把 `from: undefined` 丢掉，审计口径在单测里就失真了）。
+    if (sql.includes('SELECT id, login, display_name, email, mail_otp_enabled, file_upload_enabled, totp_login_enabled')) {
+      const user = this.users.find((u) => u.id === params[0]);
+      return {
+        rows: user ? [{
+          id: user.id, login: user.login, display_name: user.display_name ?? null,
+          email: user.email ?? null, mail_otp_enabled: user.mail_otp_enabled ?? false,
+          file_upload_enabled: user.file_upload_enabled ?? false, totp_login_enabled: user.totp_login_enabled ?? false,
+          role: user.role ?? null, fde_name: user.fde_name ?? null, status: user.status ?? 'active', locale: user.locale ?? null,
+        }] : [],
+      };
+    }
     if (sql.includes('SELECT id, login, fde_name FROM users WHERE id')) {
       const user = this.users.find((u) => u.id === params[0]);
       return { rows: user ? [{ id: user.id, login: user.login, fde_name: user.fde_name ?? null }] : [] };
@@ -228,7 +242,7 @@ class AdminPool extends FakePool {
         return match ? params[Number(match[1]) - 1] : undefined;
       };
       // 2026-11-06：email 也在这条 SET 里（可改可清）；fake 按 SQL 的列清单走，不自己另写一套。
-      for (const name of ['display_name', 'email', 'role', 'fde_name', 'file_upload_enabled']) {
+      for (const name of ['display_name', 'email', 'role', 'fde_name', 'file_upload_enabled', 'mail_otp_enabled', 'totp_login_enabled', 'locale']) {
         const value = field(name);
         if (value !== undefined) user[name] = value;
       }
