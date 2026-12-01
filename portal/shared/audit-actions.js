@@ -122,6 +122,23 @@ export const AUDIT_ACTIONS = Object.freeze([
     // 额度是本地 DB 写（金额可记、非凭据）；`previous_*` 让「改了什么」可读出旧值（§3 新旧值口径）。
     fields: Object.freeze(['budget_usd', 'budget_period', 'previous_budget_usd', 'previous_budget_period']),
   }),
+  // ── issue #986 片 D：登录失败审计（用户 2026-12-01 点名「包括登录失败」，§2 第四类 / §9 片 D）。
+  // 现状只有 `auth.login_success` / `auth.login_malformed_hash`，失败一条不记 ⇒ 补这一条。
+  // `severity:'high'` 只作 UI 高亮，**不触发外发告警**（§10 决策 2：「告警没必要」）。
+  // `readAudit:'not_required'`：登录失败本身不是「读他人私域」，不需反记账。
+  // `fields`（= `details` 的键集合，片 C 覆盖闸按它核对）：
+  //   - `reason`：`invalid_credentials`（口令错 / 用户不存在 / 账号停用，三者同形、**审计里不许区分**，
+  //     否则等于泄漏「这个账号存在」）/ `totp_invalid` / `totp_replay` / `email_code_invalid` / `rate_limited`；
+  //   - `suppressed_count`：防刷去重期间被合并掉、未单独入账的条数（0 = 本次未去重）。
+  // ⚠ 只记形状：口令 / TOTP 码 / 邮箱验证码 / pending token / cookie **一律不入 `details`**；
+  //   `ip` 只作去重键、**不入账**（见 `portal/src/login-audit.js` 头注）。
+  // ⚠ 设计 §9 的粗略草图写 `details={reason, method?}`；实现按现验口径收敛成 `{reason, suppressed_count}`
+  //   —— `method` 是成功侧的概念，失败侧无会话、无 method，去重计数才是失败侧真正需要的形状（用户 2026-12-01 现验事实「直接改」）。
+  Object.freeze({
+    action: 'auth.login_failed', namespace: 'auth', severity: 'high',
+    readAudit: 'not_required', labelKey: 'audit.action.auth.login_failed',
+    fields: Object.freeze(['reason', 'suppressed_count']),
+  }),
 ]);
 
 /** `admin.git_host_created` → `ADMIN_GIT_HOST_CREATED`（点号转下划线后大写）。 */
