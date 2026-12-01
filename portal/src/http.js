@@ -702,13 +702,17 @@ function sessionCookieHeader(cookie, token) {
 }
 
 /** 预览 cookie（host-only，无 Domain）——ticket 换取 / 滚动续期重发（portal.md §2.7/§2.8）。 */
-function previewCookieHeader(cookie, token, maxAgeSeconds = cookie.maxAge) {
+// #997：预览 cookie 是**会话 cookie**，不发 `Max-Age`/`Expires`。
+// 理由（dev 栈真机实测）：Traefik forwardAuth 只在认证响应**非 2xx** 时把它原样透传给浏览器，
+// 放行（2xx）返回的是**上游**的响应头 ⇒ 放行分支重发的 Set-Cookie 到不了浏览器，`Max-Age` 只有
+// bootstrap 那次 302 落地 ⇒ 它变成「从点开那一刻起算的绝对时钟」，与契约承诺的「滚动续期」相反。
+// 失效时机改由服务端 `preview_grants.expires_at` 决定（`preview.js` 每次放行刷成 now+TTL，热旋钮
+// `preview.session_ttl_seconds` 照旧生效），于是语义 = **闲置**满 TTL 才过期。
+function previewCookieHeader(cookie, token) {
   const parts = [`${cookie.name}=${token}`, `Path=${cookie.path}`];
   if (cookie.httpOnly) parts.push('HttpOnly');
   if (cookie.secure) parts.push('Secure');
-  // #677 P3 第五批：cookie 属性照旧，但 `Max-Age` 用现读值（`config.previewCookie.maxAge` 是启动
-  // 时算死的快照，热改 `preview.session_ttl_seconds` 后必须跟着变，否则会话与 cookie 两套真相）。
-  parts.push(`SameSite=${cookie.sameSite}`, `Max-Age=${maxAgeSeconds}`);
+  parts.push(`SameSite=${cookie.sameSite}`);
   return parts.join('; ');
 }
 
@@ -5999,7 +6003,7 @@ async function handleForwardAuth(req, res, ctx) {
   if (result.outcome === 'redirect') {
     const headers = {
       'Set-Cookie': previewCookieHeader(
-        ctx.config.previewCookie, result.sessionToken, sessionTtlSeconds),
+        ctx.config.previewCookie, result.sessionToken),
       Location: result.location,
       'Cache-Control': 'private, no-store',
       'Referrer-Policy': 'no-referrer',
@@ -6009,11 +6013,11 @@ async function handleForwardAuth(req, res, ctx) {
     return;
   }
 
-  // allow：200 + X-Auth-User（Traefik authResponseHeaders 透传）；session 续期重发 Set-Cookie。
+  // allow：200 + X-Auth-User（Traefik authResponseHeaders 透传）；放行路径重发的 Set-Cookie 到不了浏览器（#997），cookie 不带 Max-Age，续期只刷服务端 expires_at。
   const headers = { 'X-Auth-User': result.fdeName || '' };
   if (result.cookieToken) {
     headers['Set-Cookie'] = previewCookieHeader(
-      ctx.config.previewCookie, result.cookieToken, sessionTtlSeconds);
+      ctx.config.previewCookie, result.cookieToken);
   }
   sendJson(res, 200, {}, headers);
 }

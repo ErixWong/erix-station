@@ -1285,14 +1285,16 @@ test('forward-auth：Host 带端口（dev :8090）——cookie 已签发路径 2
   }
 });
 
-test('#677 P3④ forward-auth 的 Set-Cookie Max-Age 用现读值（非 previewCookie.maxAge 快照）',
+test('#997 预览 cookie 不带 Max-Age（会话 cookie）；TTL 现读只作用于库内 expires_at',
   async () => {
-    // 变异①的另一半：http.js `previewCookieHeader` 若改回 `cookie.maxAge`（启动快照），
-    // `config.previewCookie.maxAge` 是 `config.js:412` 启动时算死的 ⇒ 热改旋钮后 cookie
-    // 会与新 `expires_at` 分叉。本格让 DB 现读 4321（与快照 900 拉开）⇒ Set-Cookie 必须
-    // `Max-Age=4321`；改回快照就变 900 ⇒ 这一格点名红。
+    // 现读的变异钉法从 cookie 属性搬进库内 `expires_at`：http.js `handleForwardAuth` 的现读若退化回
+    // 启动快照（`config.js` 启动时算死的那套 900），`UPDATE preview_grants SET expires_at` 就会写成
+    // now+900s 而不是 now+4321s ⇒ 本格点名红。cookie 本身则必须**不带** `Max-Age`/`Expires`：
+    // 放行（2xx）的 Set-Cookie 到不了浏览器（#997），会话寿命只由服务端 `expires_at` 决定
+    // ⇒ 语义 = 闲置满 TTL 才过期。
     const HOST = 'alice-p-4000.fde.erix.vip';
     const sessionToken = 's_hot_ttl_cookie_http';
+    const grantExpiryUpdates = [];
     const grants = new Map([[hashToken(sessionToken), {
       id: 'g1', token_hash: hashToken(sessionToken), user_id: 'u1', allocation_id: 'pa1',
       kind: 'session', state: 'active', revoked_at: null,
@@ -1315,6 +1317,10 @@ test('#677 P3④ forward-auth 的 Set-Cookie Max-Age 用现读值（非 previewC
         if (/FROM runtime_settings/.test(String(sql))) {
           return { rows: [{ key: 'preview.session_ttl_seconds', value: 4321 }], rowCount: 1 };
         }
+        if (/UPDATE preview_grants SET expires_at/.test(String(sql))) {
+          grantExpiryUpdates.push(params[1]);
+          return { rows: [], rowCount: 1 };
+        }
         return { rows: [] };
       },
       async end() {},
@@ -1334,14 +1340,22 @@ test('#677 P3④ forward-auth 的 Set-Cookie Max-Age 用现读值（非 previewC
       });
       assert.equal(res.status, 200, `cookie 路径应放行，实际 ${res.status}`);
       const setCookie = res.headers.get('set-cookie') ?? '';
-      assert.match(setCookie, /Max-Age=4321/,
-        `Max-Age 必须是现读的 4321（实得 ${setCookie}；= 改回了 previewCookie.maxAge 快照 900）`);
-      assert.doesNotMatch(setCookie, /Max-Age=900\b/,
-        '不许是启动快照的 900（= Set-Cookie 没接现读）');
-      // 属性照旧：HttpOnly / SameSite / Path 仍在（只换 maxAge，不改其他 cookie 属性）。
+      // #997：预览 cookie 是会话 cookie —— 不带 Max-Age/Expires（属性照旧）。
+      assert.doesNotMatch(setCookie, /Max-Age=/i,
+        `预览 cookie 必须是会话 cookie，不得带 Max-Age（实得 ${setCookie}）`);
+      assert.doesNotMatch(setCookie, /Expires=/i,
+        `预览 cookie 必须是会话 cookie，不得带 Expires（实得 ${setCookie}）`);
       assert.match(setCookie, /HttpOnly/);
       assert.match(setCookie, /SameSite=Lax/);
       assert.match(setCookie, /Path=\//);
+      // 现读没退化回启动快照：库内 expires_at = now + 4321s（runtime_settings 的现读值），而非 900。
+      assert.ok(grantExpiryUpdates.length >= 1,
+        `应捕获到至少一次 UPDATE preview_grants SET expires_at，实得 ${grantExpiryUpdates.length} 次`);
+      const ttlSeconds = Math.round((new Date(grantExpiryUpdates.at(-1)).getTime() - Date.now()) / 1000);
+      assert.ok(Math.abs(ttlSeconds - 4321) <= 5,
+        `expires_at 必须是现读的 now+4321s，实得 now+${ttlSeconds}s（若接近 900 ⇒ 现读退化回了启动快照）`);
+      assert.ok(Math.abs(ttlSeconds - 900) > 5,
+        `expires_at 不得等于启动快照 900（实得 now+${ttlSeconds}s ⇒ Set-Cookie/续期没接现读）`);
     } finally {
       await s.close();
     }
@@ -1699,6 +1713,89 @@ test('#429 登出撤销本登录会话签发的预览凭证；旧 cookie 打 for
       '另一登录会话的预览 cookie 不得被连坐（方案 B 的多设备语义）');
     // 设备 1 自己的登录态也确实没了（登出本身语义不回归）。
     assert.equal((await fetch(`${s.base}/api/me`, { headers: { Cookie: 'fde_session_dev=loginTok1' } })).status, 401);
+  } finally {
+    await s.close();
+  }
+});
+
+// #997：bootstrap（ticket → 302）是整条链路里唯一能把 Set-Cookie 递到浏览器的一格（Traefik 只透传非 2xx），
+// 所以它下发的预览 cookie 必须是**会话 cookie**：否则 Max-Age 会变成「从点开那一刻起算的绝对时钟」。
+test('#997 bootstrap 302 下发的预览 cookie 不带 Max-Age（会话 cookie）', async () => {
+  const HOST = 'alice-p-4000.fde.erix.vip';
+  const grants = [];
+  let grantSeq = 1;
+  const sessions = [];
+  const user = {
+    id: 'u1', login: 'alice', display_name: 'Alice', role: 'fde', fde_name: 'alice',
+    auth_source: 'local', status: 'active', password_hash: null, totp_secret: null, last_totp_step: null,
+  };
+  const hashOf = (t) => hashToken(t);
+  const pool = {
+    async query(sql, params = []) {
+      if (sql.includes('schema_migrations')) return { rows: [{ version: '0000_baseline' }] };
+      if (sql.includes('FROM users WHERE login')) return { rows: [{ ...user, password_hash: 'x' }] };
+      if (sql.includes('INSERT INTO login_sessions')) {
+        sessions.push({ id: `ls${params[1]}`, user_id: user.id, token_hash: params[1], revoked_at: null, expires_at: new Date(Date.now() + 3.6e6), last_seen_at: new Date() });
+        return { rows: [] };
+      }
+      if (sql.includes('FROM login_sessions s') && sql.includes('JOIN users')) {
+        const h = params[0];
+        const s = sessions.find((x) => x.token_hash === h && x.revoked_at === null);
+        if (!s) return { rows: [] };
+        return { rows: [{ id: user.id, login: user.login, display_name: user.display_name, role: user.role, fde_name: user.fde_name, auth_source: user.auth_source, status: user.status, must_change_password: false, session_id: s.id, expires_at: s.expires_at, last_seen_at: s.last_seen_at }] };
+      }
+      if (sql.includes('FROM port_allocations WHERE id = $1')) {
+        return { rows: [{ id: 'pa1', fde_id: user.id, state: 'allocated', exposure: 'private', hostname: HOST, url: `https://${HOST}` }] };
+      }
+      if (sql.includes('INSERT INTO preview_grants')) {
+        grants.push({ id: `g${grantSeq++}`, token_hash: params[0], user_id: params[1], issuer_id: params[2] ?? null, allocation_id: sql.includes("'session'") ? params[2] : params[3], kind: sql.includes("'session'") ? 'session' : 'ticket', state: 'active', expires_at: new Date(Date.now() + 900_000), used_at: null, revoked_at: null, parent_ticket_id: sql.includes("'session'") ? params[3] : null, login_session_id: sql.includes("'session'") ? params[5] : params[7] });
+        return { rows: [] };
+      }
+      if (sql.includes('FROM port_allocations a')) {
+        return { rows: [{ id: 'pa1', fde_id: user.id, state: 'active', exposure: 'private', hostname: HOST, fde_name: 'alice', user_status: 'active' }] };
+      }
+      if (sql.includes("FROM preview_grants WHERE token_hash = $1 AND kind = 'ticket'")) {
+        const g = grants.find((x) => x.token_hash === params[0] && x.kind === 'ticket');
+        return { rows: g ? [{ ...g }] : [] };
+      }
+      if (sql.includes("SET state = 'used', used_at = now()")) {
+        const g = grants.find((x) => x.id === params[0]);
+        if (g && g.state === 'active' && g.used_at == null) { g.state = 'used'; g.used_at = new Date(); return { rows: [{ id: g.id }] }; }
+        return { rows: [] };
+      }
+      if (sql.includes('SELECT id, role, status FROM users WHERE id = $1')) return { rows: [{ id: user.id, role: user.role, status: user.status }] };
+      if (sql.includes('UPDATE preview_grants SET expires_at')) return { rows: [] };
+      return { rows: [] };
+    },
+    async connect() { return { query: (s, p) => this.query(s, p), release() {} }; },
+    async end() {},
+  };
+  // override 里的 maxAge: 900 故意留着：实现已不再读它（会话 cookie，#997）。
+  const s = await startServer({ pool, overrides: {
+    previewTicketTtlSeconds: 60,
+    previewSessionTtlSeconds: 900,
+    previewSessionSigningKey: 'test-key-997-boot',
+    previewCookie: { name: 'fde_preview_dev', secure: false, httpOnly: true, sameSite: 'Lax', path: '/', maxAge: 900 },
+    cookie: { name: 'fde_session_dev', secure: false, httpOnly: true, sameSite: 'Lax', path: '/', maxAge: 3600 },
+  } });
+  try {
+    sessions.push({ id: 'ls-dev1', user_id: user.id, token_hash: hashOf('loginTok1'), revoked_at: null, expires_at: new Date(Date.now() + 3.6e6), last_seen_at: new Date() });
+    const t1 = await fetch(`${s.base}/api/ports/pa1/preview-ticket`, { method: 'POST', headers: { 'Content-Type': 'application/json', Cookie: 'fde_session_dev=loginTok1' }, body: '{}' });
+    assert.equal(t1.status, 201, `签票应 201，实际 ${t1.status}`);
+    const { ticket } = await t1.json();
+    // redirect: 'manual'：302 的 Location 指向预览域名，fetch 不许自动跟。
+    const res = await fetch(`${s.base}/api/forward-auth`, {
+      headers: { 'x-forwarded-host': HOST, 'x-forwarded-uri': `/?preview_ticket=${ticket}` },
+      redirect: 'manual',
+    });
+    assert.equal(res.status, 302, `ticket 兑换应 302，实际 ${res.status}`);
+    const setCookie = res.headers.get('set-cookie') ?? '';
+    assert.doesNotMatch(setCookie, /Max-Age=/i,
+      `bootstrap 302 的预览 cookie 必须是会话 cookie，不得带 Max-Age（实得 ${setCookie}）`);
+    assert.doesNotMatch(setCookie, /Expires=/i,
+      `bootstrap 302 的预览 cookie 必须是会话 cookie，不得带 Expires（实得 ${setCookie}）`);
+    assert.match(setCookie, /Path=\//);
+    assert.match(setCookie, /HttpOnly/);
   } finally {
     await s.close();
   }
