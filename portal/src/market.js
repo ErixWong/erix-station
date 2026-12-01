@@ -1979,7 +1979,7 @@ export async function mcpSecretsReadyMap(pool, fdeId, itemIds) {
 
 /**
  * 读 hub 条目的 tools_cache 状态（issue #981 ⑤ 的 CAS 前置）：`{ exists, empty, gen }`。
- * `gen` = manifest 里的 `tools_cache_gen`（jsonb 存字符串化整数，缺省 `'0'`）——
+ * `gen` = manifest 里的 `tools_cache_gen`（由 `to_jsonb(int)` 存成 **JSON 数字**，读时经 `->>` 取成文本，缺省 `'0'`）——
  * 回填方在**慢操作（listTools）之前**读它，写的时候把它当 CAS 谓词。
  */
 export async function readToolsCacheState({ pool, slug }) {
