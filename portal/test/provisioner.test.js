@@ -948,6 +948,20 @@ test('issue #38 Phase B1：provision 按容器复用状态同步 LLM + deprovisi
     'LLM 吊销必须位于 ① 前置事务块内、COMMIT 之前（不得挪到独立连接/独立事务）');
 });
 
+test('issue #996：onboardFde 的 locallyRegistered 必须认旧 token 引用（重聘不被归属闸误杀）', async () => {
+  const src = await import('node:fs').then((fs) => fs.promises.readFile(
+    new URL('../src/provisioner.js', import.meta.url), 'utf8'));
+  // 重聘会清空 fde_git_accounts.remote_login/token_ref 但把旧 token_ref 作为 previousTokenRef 传回；
+  // 归属信号必须同时认 previousTokenRef/lostTokenRef，否则平台自有账号会被 mintGitea 判
+  // git_login_not_platform_owned（回归）。钉住 ledgerOwned 计算与传参形状（源码契约锚点）。
+  const ledgerExpr = 'const ledgerOwned = Boolean(gitAccount?.remote_login) || previousTokenRef != null || lostTokenRef != null;';
+  assert.ok(src.includes(ledgerExpr), `mintGitAccount 前必须算 ledgerOwned 并认旧 token 引用：${ledgerExpr}`);
+  assert.ok(src.includes('locallyRegistered: ledgerOwned,'), 'mintGitAccount 必须以 locallyRegistered: ledgerOwned 传入');
+  // ledgerOwned 必须先于该传参出现（先算后传）。
+  assert.ok(src.indexOf(ledgerExpr) < src.indexOf('locallyRegistered: ledgerOwned,'),
+    'ledgerOwned 必须在 mintGitAccount 调用之前计算');
+});
+
 // ---------------------------------------------------------------------------
 // F1（Round B 评审）：走真实函数链路验证 onboard 联动的参数语义——
 // syncFdeLlmBindingOnOnboard 收到的 fdeId 必须命中 fde_llm_bindings.fde_id（WHERE fde_id = $1），

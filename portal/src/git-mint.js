@@ -131,7 +131,7 @@ function giteaExistingUser(data) {
 }
 
 async function revokePlatformGiteaTokens({
-  base, login, password, previousTokenRef, fetchImpl, timeoutMs,
+  base, login, password, previousTokenRef, sweepStationTokens = false, fetchImpl, timeoutMs,
 }) {
   const userAuthorization = `Basic ${Buffer.from(`${login}:${password}`).toString('base64')}`;
   const tokens = await requestJson({
@@ -146,23 +146,39 @@ async function revokePlatformGiteaTokens({
     throw new GitMintError('git_host_invalid_response', 'gitea API returned invalid token list');
   }
 
-  // #996: revoke ONLY the token the local ledger still references (token_ref).
-  // A name-prefix scan used to sweep every erix-station-* token, which could destroy
-  // a real user's own station-prefixed token that this FDE never registered. Gitea's
-  // DELETE addresses tokens by name (not id), so resolve the id to its name first.
+  // Two deletion sources, resolved to names first (Gitea's DELETE addresses tokens by name):
+  //   (a) always (when present) the single token whose id == previousTokenRef, i.e. the one the
+  //       local ledger still references; and
+  //   (b) ONLY when sweepStationTokens is set, every remaining erix-station-* token. The caller
+  //       sets that flag only after #996's ownership gate has PROVEN the account is platform-
+  //       minted, so any erix-station-* token on it is platform's own and must not be left live:
+  //       #148 confirms old tokens revive once prohibit_login=false. When the gate has not passed
+  //       mintGitea throws earlier, so this function is never reached and issues zero writes.
+  const toDelete = [];
   const hasPrevious = previousTokenRef !== undefined && previousTokenRef !== null
     && String(previousTokenRef) !== '';
-  if (!hasPrevious) return;
-  const target = tokens.find((token) => String(token?.id) === String(previousTokenRef));
-  if (!target || typeof target.name !== 'string' || target.name === '') return;
-  await requestJson({
-    fetchImpl,
-    timeoutMs,
-    provider: 'gitea',
-    url: apiUrl(base, `/api/v1/users/${encodeURIComponent(login)}/tokens/${encodeURIComponent(target.name)}`),
-    method: 'DELETE',
-    headers: { authorization: userAuthorization },
-  });
+  if (hasPrevious) {
+    const target = tokens.find((token) => String(token?.id) === String(previousTokenRef));
+    if (target && typeof target.name === 'string' && target.name !== '') toDelete.push(target.name);
+  }
+  if (sweepStationTokens) {
+    for (const token of tokens) {
+      if (typeof token?.name === 'string' && token.name.startsWith('erix-station-')
+          && !toDelete.includes(token.name)) {
+        toDelete.push(token.name);
+      }
+    }
+  }
+  for (const name of toDelete) {
+    await requestJson({
+      fetchImpl,
+      timeoutMs,
+      provider: 'gitea',
+      url: apiUrl(base, `/api/v1/users/${encodeURIComponent(login)}/tokens/${encodeURIComponent(name)}`),
+      method: 'DELETE',
+      headers: { authorization: userAuthorization },
+    });
+  }
 }
 
 async function mintGitea({
@@ -250,11 +266,15 @@ async function mintGitea({
       // Gitea 1.27.2 repro: old tokens become valid again after prohibit_login=false.
       // Its token DELETE endpoint addresses tokens by name (not id) and needs Basic auth,
       // so list/revoke platform tokens with the password just reset above before minting.
+      // sweepStationTokens=true is safe here ONLY because the ownership gate above has already
+      // proven this is a platform-minted account (#996), so every erix-station-* token on it is
+      // platform's own and must not survive to revive (#148); the token_ref row is always removed.
       await revokePlatformGiteaTokens({
         base,
         login: remoteLogin,
         password,
         previousTokenRef,
+        sweepStationTokens: true,
         fetchImpl,
         timeoutMs,
       });
@@ -387,6 +407,14 @@ export async function disableGiteaAccount({
   } catch (err) {
     if (httpErrorResponses.get(err)?.status === 404) return { disabled: false, reason: 'absent' };
     throw err;
+  }
+
+  // #996: offboarding must not strip a real person's login either. A legacy reuse could have
+  // registered a human account, so before prohibiting, re-check the same platform-mint markers:
+  // a site admin or a non-station email means this account is not platform-owned -> skip the
+  // PATCH entirely (no upstream write) rather than disable someone's real login.
+  if (existing.isAdmin === true || !/^station-[0-9a-f]{24}@users\.invalid$/.test(existing.email)) {
+    return { disabled: false, reason: 'not_platform_owned' };
   }
 
   await requestJson({
