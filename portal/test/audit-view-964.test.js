@@ -21,6 +21,7 @@ import { createServer } from '../src/http.js';
 import { cookieSettings } from '../src/config.js';
 import { hashToken } from '../src/auth.js';
 import { FakePool } from './fake-pool.js';
+import { AUDIT_ACTIONS } from '../shared/audit-actions.js';
 
 const SRC_DIR = path.dirname(fileURLToPath(import.meta.url));
 const ADMIN_ID = '00000000-0000-4000-8000-0000000000a1';
@@ -83,6 +84,19 @@ class AuditPool extends FakePool {
           ? pattern.replace(/\\([\\%_])/g, (_, c) => c)
           : pattern;
         rows = rows.filter((r) => r.action.startsWith(prefix));
+      }
+
+      // target 前缀（#986 片 B）：与 action 同一条转义口径（`ESCAPE '\'`），故这里复用同一段解包。
+      const mTarget = s.match(/a\.target LIKE \$(\d+)/);
+      if (mTarget) {
+        const v = params[Number(mTarget[1]) - 1];
+        const hasEscape = /ESCAPE '\\'/.test(s);
+        let pattern = String(v);
+        if (pattern.endsWith('%')) pattern = pattern.slice(0, -1);
+        const prefix = hasEscape
+          ? pattern.replace(/\\([\\%_])/g, (_, c) => c)
+          : pattern;
+        rows = rows.filter((r) => String(r.target ?? '').startsWith(prefix));
       }
 
       const mActorId = s.match(/a\.actor_id = \$(\d+)/);
@@ -164,6 +178,24 @@ async function get(srv, qs = '', cookie = srv.adminCookie) {
   const res = await fetch(`${srv.base}/api/admin/audit${qs}`, { headers: cookie ? { cookie } : {} });
   const text = await res.text();
   return { status: res.status, body: text === '' ? null : JSON.parse(text) };
+}
+
+/** 原始响应（不断 JSON）：CSV 导出要断状态码/响应头/文本。 */
+async function getRaw(srv, qs = '', cookie = srv.adminCookie) {
+  const res = await fetch(`${srv.base}/api/admin/audit${qs}`, { headers: cookie ? { cookie } : {} });
+  return { status: res.status, headers: res.headers, text: await res.text() };
+}
+
+/** `GET /api/admin/audit/actions` 的只读投影。 */
+async function getActions(srv, cookie = srv.adminCookie) {
+  const res = await fetch(`${srv.base}/api/admin/audit/actions`, { headers: cookie ? { cookie } : {} });
+  const text = await res.text();
+  return { status: res.status, body: text === '' ? null : JSON.parse(text) };
+}
+
+/** CSV 拆行（按 CRLF，丢尾部空行）；首行是表头。 */
+function csvLines(text) {
+  return text.split('\r\n').filter((l) => l !== '');
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -499,5 +531,174 @@ test('#946④ from > to ⇒ 空结果（不报错）；区间与 keyset 并存',
     assert.equal(page.body.next_before, '2', '区间内满页 ⇒ 游标仍是末条 id');
     const next = await get(srv, `?from=2026-01-02T00:00:00.000Z&to=2026-01-02T23:59:59.000Z&limit=2&before=${page.body.next_before}`);
     assert.deepEqual(next.body.items.map((i) => i.id), ['1'], '翻页后仍在区间内');
+  } finally { await srv.close(); }
+});
+
+// ───────────────────────────────────────────────────────────────────
+// ⑧ #986 片 B：`target` 前缀筛选（与 action 同一条转义口径、读面非法/空⇒忽略）
+// ───────────────────────────────────────────────────────────────────
+test('#986⑧ target 前缀把 `%` 作为参数而非拼进 SQL，且命中前缀行', async () => {
+  const srv = await startServer(new AuditPool([
+    row(3, 'admin.a', { target: 'user:alice' }),
+    row(2, 'admin.a', { target: 'host:git-1' }),
+    row(1, 'admin.a', { target: 'user:bob' }),
+  ]));
+  try {
+    const { status, body } = await get(srv, '?target=user%3A');
+    assert.equal(status, 200);
+    assert.deepEqual(body.items.map((i) => i.id), ['3', '1'], '前缀 user: 命中两条、按 id 降序');
+    const { sql, params } = srv.pool.auditQueries.at(-1);
+    assert.match(sql, /a\.target LIKE \$\d+ ESCAPE '\\'/, 'target 必须写 LIKE 占位 + ESCAPE');
+    assert.ok(!sql.includes('user:'), 'SQL 文本不得拼进用户输入（前缀 `user:` 不进 SQL）');
+    assert.ok(params.includes('user:%'), `参数必须是转义后的 user:%，实得 ${JSON.stringify(params)}`);
+  } finally { await srv.close(); }
+});
+
+test('#986⑧ target 的 `%` / `_` 被当字面量，不变 LIKE 通配符', async () => {
+  const srv = await startServer(new AuditPool([
+    row(3, 'admin.a', { target: 'a%b' }),
+    row(2, 'admin.a', { target: 'aXb' }),
+    row(1, 'admin.a', { target: 'a_b' }),
+  ]));
+  try {
+    // target='a%' ⇒ 字面前缀 `a%`，只命中 `a%b`（% 不被当通配符）
+    const p = await get(srv, `?target=${encodeURIComponent('a%')}`);
+    assert.deepEqual(p.body.items.map((i) => i.id), ['3'], '`%` 必须是字面量前缀');
+    assert.ok(srv.pool.auditQueries.at(-1).params.includes('a\\%%'), `参数必须是转义后的 a\\%%，实得 ${JSON.stringify(srv.pool.auditQueries.at(-1).params)}`);
+    // target='a_' ⇒ 字面下划线，只命中 `a_b`（不命中 aXb）
+    const u = await get(srv, `?target=${encodeURIComponent('a_')}`);
+    assert.deepEqual(u.body.items.map((i) => i.id), ['1'], '`_` 必须被 ESCAPE 还原成字面下划线');
+    assert.ok(srv.pool.auditQueries.at(-1).params.includes('a\\_%'), `参数必须是转义后的 a\\_%，实得 ${JSON.stringify(srv.pool.auditQueries.at(-1).params)}`);
+  } finally { await srv.close(); }
+});
+
+test('#986⑧ target 空⇒忽略（不报 400、不进 SQL）', async () => {
+  const srv = await startServer(new AuditPool([row(2, 'admin.a', { target: 'x' }), row(1, 'admin.a', { target: 'y' })]));
+  try {
+    const { status, body } = await get(srv, '?target=');
+    assert.equal(status, 200, '空 target 读面不得 400');
+    assert.deepEqual(body.items.map((i) => i.id), ['2', '1'], '空 target 被忽略⇒全量');
+    assert.ok(!/a\.target /.test(lastSql(srv.pool)), '空 target 不得进 SQL');
+  } finally { await srv.close(); }
+});
+
+// ───────────────────────────────────────────────────────────────────
+// ⑧ format=csv：响应头 / 列 / RFC4180 / 防公式注入 / 截断不静默 / 导出记账
+// ───────────────────────────────────────────────────────────────────
+function exportedRow(srv) {
+  const rows = srv.pool.audit.filter((a) => a.action === 'admin.audit_exported');
+  assert.equal(rows.length, 1, `导出必须恰好落一行 admin.audit_exported，实得 ${rows.length}`);
+  return JSON.parse(rows[0].details);
+}
+
+test('#986⑧ format=csv：Content-Type / 下载文件名 / 固定列头', async () => {
+  const srv = await startServer(new AuditPool([row(1, 'admin.a', { target: 't' })]));
+  try {
+    const r = await getRaw(srv, '?format=csv');
+    assert.equal(r.status, 200);
+    assert.equal(r.headers.get('content-type'), 'text/csv; charset=utf-8');
+    assert.match(
+      r.headers.get('content-disposition') ?? '',
+      /^attachment; filename="audit-\d{8}-\d{6}\.csv"$/,
+      '文件名必须是 audit-<YYYYMMDD-HHmmss>.csv',
+    );
+    assert.equal(csvLines(r.text)[0], 'id,ts,actor,action,target,details', '列固定六列');
+    assert.equal(r.headers.get('x-audit-truncated'), null, '未超限不得带截断头');
+  } finally { await srv.close(); }
+});
+
+test('#986⑧ format=csv：防公式注入（= + - @ 开头的单元格前置单引号）', async () => {
+  const srv = await startServer(new AuditPool([
+    row(2, 'admin.a', { target: '=SUM(A1:A2)' }),
+    row(1, 'admin.a', { target: '+cmd' }),
+  ]));
+  try {
+    const r = await getRaw(srv, '?format=csv');
+    assert.ok(r.text.includes("'=SUM(A1:A2)"), 'target 以 `=` 开头必须前置 \'');
+    assert.ok(r.text.includes("'+cmd"), 'target 以 `+` 开头必须前置 \'');
+    const line = csvLines(r.text).find((l) => l.includes('SUM'));
+    assert.ok(!/(^|,)=[A-Z]/.test(line), '不得出现未转义的公式单元格（以逗号紧接 = 开字段）');
+  } finally { await srv.close(); }
+});
+
+test('#986⑧ format=csv：RFC4180 转义（details JSON 含逗号/引号 ⇒ 双引号包裹、内部 " 双写）', async () => {
+  const srv = await startServer(new AuditPool([row(1, 'admin.a', { details: { note: 'a,b' } })]));
+  try {
+    const r = await getRaw(srv, '?format=csv');
+    assert.ok(r.text.includes('"{""note"":""a,b""}"'), `RFC4180 转义必须到位，实得：${r.text}`);
+  } finally { await srv.close(); }
+});
+
+test('#986⑧ format=csv：超 10000 行截断 + X-Audit-Truncated:1（不静默）+ 导出记账 rows/truncated', async () => {
+  const rows = [];
+  for (let i = 1; i <= 10001; i += 1) rows.push(row(String(i), 'admin.exp', { target: 'exp' }));
+  const srv = await startServer(new AuditPool(rows));
+  try {
+    const r = await getRaw(srv, '?format=csv&target=exp');
+    assert.equal(r.status, 200);
+    assert.equal(r.headers.get('x-audit-truncated'), '1', '超限必须带截断头');
+    assert.equal(csvLines(r.text).length, 10001, '表头 + 恰好 10000 数据行（上限截断）');
+    const d = exportedRow(srv);
+    assert.equal(d.rows, 10000, '记账 rows 是截断后的 10000');
+    assert.equal(d.truncated, true, '记账 truncated=true');
+    assert.deepEqual(d.filter, { action: null, actor: null, target: 'exp', from: null, to: null },
+      '记账 filter 是导出时生效的筛选形状');
+  } finally { await srv.close(); }
+});
+
+test('#986⑧ format=csv：未超限 ⇒ 无截断头、truncated=false、filter 带齐筛选', async () => {
+  const srv = await startServer(new AuditPool([
+    row(2, 'admin.user_created', { target: 'user:alice', actor_login: 'admin' }),
+    row(1, 'admin.user_created', { target: 'user:bob', actor_login: 'admin' }),
+  ]));
+  try {
+    const r = await getRaw(srv, `?format=csv&action=admin.user_created&actor=admin`);
+    assert.equal(r.headers.get('x-audit-truncated'), null);
+    assert.equal(csvLines(r.text).length, 3, '表头 + 2 行（筛选未超上限）');
+    const d = exportedRow(srv);
+    assert.equal(d.rows, 2);
+    assert.equal(d.truncated, false);
+    assert.deepEqual(d.filter, { action: 'admin.user_created', actor: 'admin', target: null, from: null, to: null });
+  } finally { await srv.close(); }
+});
+
+test('#986⑧ format=csv：非管理员⇒ 403（继承 requireAdmin，不先写导出审计）', async () => {
+  const srv = await startServer(new AuditPool([row(1, 'admin.a')]));
+  try {
+    const r = await getRaw(srv, '?format=csv', srv.fdeCookie);
+    assert.equal(r.status, 403);
+    assert.equal(srv.pool.audit.length, 0, '鉴权失败不得写 admin.audit_exported');
+  } finally { await srv.close(); }
+});
+
+// ───────────────────────────────────────────────────────────────────
+// ⑧ GET /api/admin/audit/actions：registry 全量投影、零审计
+// ───────────────────────────────────────────────────────────────────
+test('#986⑧ /actions 返回 registry 全量投影（逐条 action/labelKey/severity/fields）', async () => {
+  const srv = await startServer(new AuditPool([row(1, 'admin.a')]));
+  try {
+    const { status, body } = await getActions(srv);
+    assert.equal(status, 200);
+    assert.ok(Array.isArray(body), '响应根就是动作数组');
+    assert.equal(body.length, AUDIT_ACTIONS.length, '条数等于 registry 全量');
+    const expected = AUDIT_ACTIONS.map((a) => ({
+      action: a.action, labelKey: a.labelKey, severity: a.severity, fields: [...a.fields],
+    }));
+    assert.deepEqual(body, expected, '逐条与 AUDIT_ACTIONS 投影相等（不另拄一份清单）');
+    assert.ok(body.some((a) => a.action === 'admin.audit_exported'), '含新增动作 admin.audit_exported');
+  } finally { await srv.close(); }
+});
+
+test('#986⑧ /actions 零审计（不碰 audit_log）、非管理员⇒ 403', async () => {
+  const srv = await startServer(new AuditPool([row(1, 'admin.a')]));
+  try {
+    await getActions(srv);
+    assert.equal(srv.pool.audit.length, 0, '只读零审计：不得写任何审计行');
+    assert.equal(srv.pool.auditQueries.length, 0, '只读零审计：不得发任何 audit_log 查询');
+
+    const anon = await getActions(srv, '');
+    assert.equal(anon.status, 401, '无会话⇒ 401');
+    const fde = await getActions(srv, srv.fdeCookie);
+    assert.equal(fde.status, 403, 'FDE⇒ 403（继承 requireAdmin）');
   } finally { await srv.close(); }
 });
