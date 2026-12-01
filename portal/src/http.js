@@ -2900,10 +2900,22 @@ async function handleAdminApi(req, res, ctx, url) {
         // 号，那是不够的，还得知道哪一次请求真正带了包。
         details: { id: item.id, version: item.version, has_bundle: body?.bundle != null },
       });
+      // issue #981 ⑦：mcp 条目的 manifest/命令/参数变了 ⇒ 已启动的进程还按旧 spec 跑，必须失效。
+      if (item.kind === 'mcp') await invalidateMcpSlug(item.slug, '条目配置已更新');
       return sendJson(res, 200, { item });
     }
     throw new HttpError(405, 'method_not_allowed', 'method not allowed');
   }
+
+  // issue #981 ②/⑦：凭据轮换/撤销、条目配置更新后**立即**失效该 slug 的常驻 MCP 进程。
+  // hub 解析口径与 `/api/internal/mcp/tools/call` 那处一致（`ctx.mcpHub` 注入优先，否则共享单例）。
+  const invalidateMcpSlug = async (slug, why) => {
+    const hub = ctx.mcpHub ?? mcpHubLib.getSharedMcpHub({
+      pool: ctx.pool,
+      log: (level, msg, fields) => ctx.log?.[level ?? 'info']?.(`[mcp-hub] ${msg} ${JSON.stringify(fields ?? {})}`),
+    });
+    await hub.invalidate(slug, { why });
+  };
 
   // ---- #946 阶段 3a：平台常驻 MCP 条目的凭据管理面（**只回是否已配、永不回读值**）。
   // 鉴权：本层入口已统一过 `requireAdmin`。credsDir：`ctx.config.mcpCredsDir` > `resolveCredsDir`（env/默认）。
@@ -2928,6 +2940,7 @@ async function handleAdminApi(req, res, ctx, url) {
         slug, slot, value: body?.value, pool: ctx.pool, actorId: session.user.id,
         credsDir: ctx.config?.mcpCredsDir ?? null,
       });
+      await invalidateMcpSlug(slug, '凭据已轮换');   // issue #981 ②：轮换立即失效旧进程
       return sendJson(res, 200, out);   // {ok:true,set:true}，**不含值**
     }
     if (req.method === 'DELETE') {
@@ -2936,6 +2949,7 @@ async function handleAdminApi(req, res, ctx, url) {
         slug, slot, pool: ctx.pool, actorId: session.user.id,
         credsDir: ctx.config?.mcpCredsDir ?? null,
       });
+      await invalidateMcpSlug(slug, '凭据已撤销');   // issue #981 ②：撤销立即失效旧进程
       return sendJson(res, 200, out);   // {ok:true,set:false}
     }
     throw new HttpError(405, 'method_not_allowed', 'method not allowed');
