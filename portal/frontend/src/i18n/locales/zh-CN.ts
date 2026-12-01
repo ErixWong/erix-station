@@ -990,6 +990,14 @@ export const zhCN = {
       detailsLabel: '详情',
       fromLabel: '起始时间',
       toLabel: '结束时间',
+      filterActionLabel: '动作',
+      filterActorLabel: '操作者',
+      filterTargetLabel: '目标',
+      actionAllOption: '全部动作',
+      actorPlaceholder: '按 login 或 uuid',
+      targetPlaceholder: '目标前缀',
+      exportCsv: '导出 CSV',
+      exportFailed: '导出失败（弹窗被拦截，请允许弹出窗口后重试）',
     },
     navGroup: {
       usersSeats: '用户与工位',
@@ -2160,6 +2168,34 @@ export const zhCN = {
       credentialToken: 'Personal access token',
       saveCredential: '保存凭据',
       credentialSaved: '凭据已保存，FDE 账号已启用。',
+    },
+  },
+  // #986 片 B：审计动作名。labelKey 由后端 registry（portal/shared/audit-actions.js）给出，
+  // 形如 `audit.action.<namespace>.<name>`（点号是 vue-i18n 的嵌套分隔符）。动作名是契约
+  // （docs/design/admin-audit.md §3）：逐条对应 AUDIT_ACTIONS，一条不漏；两语言键集必须对齐。
+  audit: {
+    action: {
+      admin: {
+        git_host_created: '创建 Git 主机',
+        git_host_updated: '更新 Git 主机',
+        git_host_deleted: '删除 Git 主机',
+        macro_template_created: '创建宏模板',
+        macro_template_updated: '更新宏模板',
+        macro_template_deleted: '删除宏模板',
+        llm_provider_created: '创建 LLM 供应商',
+        llm_provider_updated: '更新 LLM 供应商',
+        llm_provider_deleted: '删除 LLM 供应商',
+        llm_model_created: '创建 LLM 模型',
+        llm_model_updated: '更新 LLM 模型',
+        llm_model_deleted: '删除 LLM 模型',
+        llm_model_blocked: '封禁 LLM 模型',
+        llm_model_unblocked: '解封 LLM 模型',
+        llm_budget_updated: '更新 LLM 预算',
+        audit_exported: '导出审计日志',
+      },
+      auth: {
+        login_failed: '登录失败',
+      },
     },
   },
   // 运行时错误/兜底提示（api.ts + workbench store + 目录树）

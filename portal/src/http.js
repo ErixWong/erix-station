@@ -20,7 +20,7 @@ import * as internal from './internal.js';
 import { partialOutputs } from './run-partial-buffer.js'; // issue #502 D-5：补发侧读的就是写入侧喂的那份缓冲
 import * as artifacts from './artifacts.js';
 import * as llm from './llm.js';
-import { ACTIONS } from '../shared/audit-actions.js';
+import { ACTIONS, AUDIT_ACTIONS } from '../shared/audit-actions.js';
 import * as loginAudit from './login-audit.js'; // issue #986 片 D：登录失败审计（去重 + best-effort）
 import { createLlmGatewayClient, LlmGatewayError } from './llm-gateway.js';
 import * as admin from './admin.js';
@@ -1996,7 +1996,13 @@ async function handleAdminApi(req, res, ctx, url) {
   // ---- issue #964：审计日志**读取面**（`audit_log` 一直在写，却从没被读过）。----
   // 只读、零副作用；鉴权继承上面的 requireAdmin（非 admin 已 403，不重复加）。keyset 分页见 `handleAdminAudit`。
   if (pathname === '/api/admin/audit' && req.method === 'GET') {
-    return handleAdminAudit(req, res, ctx, url);
+    return handleAdminAudit(req, res, ctx, url, session);
+  }
+
+  // ---- #986 片 B：审计动作 registry 的只读投影（供前端下拉 + 列渲染）。----
+  // 只读、**零审计**（每次挂载都发，同 prompts/effective-agents-md 口径）；直接由 AUDIT_ACTIONS 投影，不另拄一份清单。
+  if (pathname === '/api/admin/audit/actions' && req.method === 'GET') {
+    return handleAdminAuditActions(req, res);
   }
 
   // ---- #526 宏平台管理台（契约 10 篇 §3.3；业务在 macro-routes.js，本处只转发）----
@@ -3118,6 +3124,8 @@ function requireAdminReadMethod(req) {
 // issue #964：审计读取面的分页常量（默认页大小 / 硬上限）。
 const AUDIT_LIMIT_DEFAULT = 50;
 const AUDIT_LIMIT_MAX = 200;
+// #986 片 B：CSV 导出的行数上限。超限**截断**并在响应头 `X-Audit-Truncated: 1` 告知（不静默）。
+const AUDIT_EXPORT_MAX = 10000;
 /**
  * 游标合法性：十进制字符串（1..19 位）**且不超过 signed bigint 上限**。
  *
@@ -3150,27 +3158,27 @@ function isValidAuditCursor(raw) {
  * `details` **原样透传**（不改形状）；写侧已保证值面只存形状不存值（hub 调用那条不记 args/结果，
  * 凭据那条只有 `{slot,set}`）——这一约束由 `test/audit-view-964.test.js` 钉住。
  */
-async function handleAdminAudit(req, res, ctx, url) {
+async function handleAdminAudit(req, res, ctx, url, session) {
   const q = url.searchParams;
-
-  // limit：非法（非整数/非正）⇒ 回落默认；合法 ⇒ 夹到上限 200。
-  let limit = AUDIT_LIMIT_DEFAULT;
-  const rawLimit = q.get('limit');
-  if (rawLimit !== null && rawLimit !== '') {
-    const n = Number(rawLimit);
-    if (Number.isInteger(n) && n >= 1) limit = Math.min(n, AUDIT_LIMIT_MAX);
-  }
+  const isCsv = q.get('format') === 'csv';
 
   const where = [];
   const params = [];
+  // **实际生效**的筛选（导出记账用，评审 `cp-26120106` 建议 3）：只有真的进了 `where` 的值才记，
+  // 空/非法（被静默忽略的）一律 `null`。否则 `from=not-a-date` 明明没参与过滤，账上却写着它，
+  // 取证时会误以为「当时真的按这个时间筛过」。
+  const filterUsed = { action: null, actor: null, target: null, from: null, to: null };
 
-  // before：id 游标。⚠ `audit_log.id` 是 **bigint**，超过 2^53 的值经 `Number` 会失真
+  // before：id 游标（keyset）。⚠ `audit_log.id` 是 **bigint**，超过 2^53 的值经 `Number` 会失真
   // （评审 `cp-2611300611-3p85k9` 必修）⇒ 这里**只做十进制字符串校验**，按字符串绑定给
   // `bigint` 列比较，绝不经过 JS 数字。非十进制/负数/超长 ⇒ 忽略（当作从头）。
-  const rawBefore = q.get('before');
-  if (rawBefore !== null && rawBefore !== '' && isValidAuditCursor(rawBefore)) {
-    params.push(rawBefore);
-    where.push(`a.id < $${params.length}::bigint`);
+  // CSV 导出是「当前筛选的全量（上限 AUDIT_EXPORT_MAX）」、不分页 ⇒ 忽略 before。
+  if (!isCsv) {
+    const rawBefore = q.get('before');
+    if (rawBefore !== null && rawBefore !== '' && isValidAuditCursor(rawBefore)) {
+      params.push(rawBefore);
+      where.push(`a.id < $${params.length}::bigint`);
+    }
   }
 
   // action 前缀：`%` 在**参数值**里（`${action}%`），SQL 文本只写 `LIKE $n ESCAPE '\\'`。
@@ -3178,8 +3186,19 @@ async function handleAdminAudit(req, res, ctx, url) {
   // 不转义的话用户输 `admin.fde_` 会匹配到 `admin.fdeX`（评审 `cp-2611300611-3p85k9` 第 3 条）。
   const action = q.get('action');
   if (action !== null && action !== '') {
-    params.push(`${action.replace(/[\\%_]/g, (c) => `\\${c}`)}%`);
+    params.push(escapeLikePrefix(action));
     where.push(`a.action LIKE $${params.length} ESCAPE '\\'`);
+    filterUsed.action = action;
+  }
+
+  // target 前缀（#986 片 B 新增）：与 action **同一条转义口径**（`%`/`_` 转义 + `ESCAPE '\\'`）。
+  // 读面：空/非法 ⇒ 忽略（不报 400）。
+  const target = q.get('target');
+  if (target !== null && target !== '') {
+    params.push(escapeLikePrefix(target));
+    where.push(`a.target LIKE $${params.length} ESCAPE '\\'`);
+    // 记账前规范化（去控制字符 + 截 256）；SQL 仍拿原值，不改变筛选行为。
+    filterUsed.target = auditFilterText(target);
   }
 
   // actor：uuid 形态 ⇒ 比 actor_id；否则比 users.login（actor_id 是 uuid 列，不能直接与非 uuid 字符串比较）。
@@ -3188,6 +3207,7 @@ async function handleAdminAudit(req, res, ctx, url) {
     const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(actor);
     params.push(actor);
     where.push(isUuid ? `a.actor_id = $${params.length}` : `u.login = $${params.length}`);
+    filterUsed.actor = auditFilterText(actor);
   }
 
   // from / to（issue #946 ④）：按 `ts` 闭区间过滤。非法时刻 ⇒ 静默忽略（本面是读面，不因手改 URL 报 400）。
@@ -3200,8 +3220,22 @@ async function handleAdminAudit(req, res, ctx, url) {
     if (Number.isNaN(d.getTime())) continue;
     params.push(d.toISOString());
     where.push(`a.ts ${op} $${params.length}::timestamptz`);
+    // 记的是**真正递进 SQL 的那个时刻**（规范化后的 ISO），不是用户原样写的那串。
+    filterUsed[name] = d.toISOString();
   }
 
+  // limit：CSV ⇒ 取上限 +1（多一条**只为判「是否被截断」**，写回前裁掉）；分页 JSON ⇒ 默认 50、非法回落、夹到 200。
+  let limit;
+  if (isCsv) {
+    limit = AUDIT_EXPORT_MAX + 1;
+  } else {
+    limit = AUDIT_LIMIT_DEFAULT;
+    const rawLimit = q.get('limit');
+    if (rawLimit !== null && rawLimit !== '') {
+      const n = Number(rawLimit);
+      if (Number.isInteger(n) && n >= 1) limit = Math.min(n, AUDIT_LIMIT_MAX);
+    }
+  }
   params.push(limit);
   const sql = `SELECT a.id, a.ts, a.actor_id, u.login AS actor_login, a.action, a.target, a.details
 FROM audit_log a
@@ -3210,18 +3244,134 @@ ${where.length ? `WHERE ${where.join(' AND ')}\n` : ''}ORDER BY a.id DESC
 LIMIT $${params.length}`;
 
   const result = await ctx.pool.query(sql, params);
-  const items = result.rows.map((row) => ({
+
+  if (isCsv) return sendAuditCsv(res, ctx, session, filterUsed, result.rows);
+
+  const items = result.rows.map(auditRowDto);
+  // 满页 ⇒ 末条 id 作为下一页游标；不满页 ⇒ null（前端据此隐藏“加载更多”）。
+  const next_before = items.length === limit ? items[items.length - 1].id : null;
+  return sendJson(res, 200, { items, next_before });
+}
+
+/** action/target 前缀的 LIKE 转义：转义 `\ % _` 三个元字符后追加 `%`（action 与 target 共用这一条口径）。 */
+function escapeLikePrefix(raw) {
+  return `${String(raw).replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
+}
+
+/**
+ * 导出记账里 `filter.actor` / `filter.target` 的规范化：去控制字符 `[\u0000-\u001f\u007f]` + 截 256。
+ * 口径跟 `login-audit.js` 的 `auditLogin` 一致（理由也同一份）：控制字符会把审计 `details` 的
+ * JSON 撑出无法展示/无法 grep 的碎片，超长输入（手改 URL 或脚本循环）会把长期留存的账本顶肥。
+ * **只影响记账文本**：参与 SQL 的仍是原值（不静默改变筛选结果）。
+ */
+function auditFilterText(value) {
+  return String(value).replace(/[\u0000-\u001f\u007f]/g, '').slice(0, 256);
+}
+
+/** 审计行 → 读面 DTO（id 转字符串防 2^53 失真、ts 转 ISO、actor 回落 actor_id）。 */
+function auditRowDto(row) {
+  return {
     id: String(row.id),
     at: new Date(row.ts).toISOString(),
     actor: row.actor_login ?? row.actor_id ?? null,
     action: row.action,
     target: row.target,
     details: row.details,
-  }));
+  };
+}
 
-  // 满页 ⇒ 末条 id 作为下一页游标；不满页 ⇒ null（前端据此隐藏“加载更多”）。
-  const next_before = items.length === limit ? items[items.length - 1].id : null;
-  return sendJson(res, 200, { items, next_before });
+/**
+ * GET /api/admin/audit?format=csv（#986 片 B）：把**当前筛选**的结果导出为 CSV（上限 `AUDIT_EXPORT_MAX`）。
+ * 超限**截断**并在响应头 `X-Audit-Truncated: 1` 告知（不静默）。导出本身写一条 `admin.audit_exported`
+ * （它是「把别人的私域操作记录带走」⇒ 要记账）；best-effort，审计写失败不阻断已生成的下载。
+ * `filter` 是 `handleAdminAudit` 里逐个判定后得出的**实际生效**筛选（没生效的已置 `null`，
+ * actor/target 已去控制字符并截 256）⇒ 本函数不再回退去读原始 query，避免把无效输入记成筛过。
+ */
+async function sendAuditCsv(res, ctx, session, filter, rows) {
+  let truncated = false;
+  if (rows.length > AUDIT_EXPORT_MAX) {
+    truncated = true;
+    rows = rows.slice(0, AUDIT_EXPORT_MAX);
+  }
+  const csv = buildAuditCsv(rows);
+  // 导出记账（best-effort：审计写失败不许把一次已生成的下载变成 500）。
+  await auth.auditBestEffort(ctx.pool, ctx.log, {
+    actorId: session?.user?.id ?? null,
+    action: 'admin.audit_exported',
+    target: '',
+    details: { rows: rows.length, truncated, filter },
+  });
+  const headers = {
+    'Content-Type': 'text/csv; charset=utf-8',
+    'Content-Disposition': `attachment; filename="audit-${auditExportStamp()}.csv"`,
+  };
+  if (truncated) headers['X-Audit-Truncated'] = '1';
+  const payload = Buffer.from(csv, 'utf8');
+  headers['Content-Length'] = payload.byteLength;
+  res.writeHead(200, headers);
+  res.end(payload);
+  return undefined;
+}
+
+/**
+ * 审计 CSV：列固定 `id,ts,actor,action,target,details`；行分隔 CRLF（RFC4180）。
+ * `details` 先 `JSON.stringify` 再按单元格转义。
+ */
+function buildAuditCsv(rows) {
+  const lines = ['id,ts,actor,action,target,details'];
+  for (const row of rows) {
+    lines.push([
+      csvCell(String(row.id)),
+      csvCell(new Date(row.ts).toISOString()),
+      csvCell(row.actor_login ?? row.actor_id ?? ''),
+      csvCell(row.action ?? ''),
+      csvCell(row.target ?? ''),
+      csvCell(JSON.stringify(row.details ?? null)),
+    ].join(','));
+  }
+  return `${lines.join('\r\n')}\r\n`;
+}
+
+/**
+ * CSV 公式注入前导判定：**跳过前导空白/控制字符**后，首个非空白字符 ∈ `= + - @` ⇒ 会被电子表格
+ * 当公式执行 ⇒ 前置 `'` 抑制。
+ *
+ * 为什么必须跳过前导空白（评审 `cp-26120106` 必修 1）：`target` 是用户可控的，写成 `" =1+1"`
+ * 时首字符是空格，只看首字符的旧口径（`/^[=+\-@\t\r]/`）不会加 `'`；而 Excel / Google Sheets /
+ * LibreOffice 导入 CSV 时会**忽略前导空白**再判定公式 ⇒ `" =1+1"` 照样被执行，注入面没堵上。
+ * `\s` 覆盖空格/`\t`/`\r`/`\n`/`\v`/`\f`/NBSP 等，`\u0000-\u001f` 兜住其余 C0 控制字符。
+ * 关键是 `[=+\-@]` 在星号**之后**：纯空白/纯控制字符单元格匹配不上（它本来就不是公式），不会被误伤。
+ */
+const CSV_FORMULA_LEAD = /^[\s\u0000-\u001f]*[=+\-@]/;
+/**
+ * 单个 CSV 单元格：① 防公式注入（跳过前导空白后以 `= + - @` 开头 ⇒ 前置 `'`）；② RFC4180 转义
+ * （含 `,` `"` CR LF ⇒ 双引号包裹、内部 `"` 双写）。顺序：先防注入再决定引号（`'` 是内容首字符）。
+ * 注：前缀 `'` 加在**最前面**（在原有前导空白之前），否则表格软件仍会先忽略空白再看到 `=`。
+ * 刻意误伤：`" -2"` 这类看着像数字的也前置 `'`——宁可多一个引号，不可漏一个公式。
+ */
+function csvCell(value) {
+  let s = value == null ? '' : String(value);
+  if (CSV_FORMULA_LEAD.test(s)) s = `'${s}`;
+  if (/[",\r\n]/.test(s)) s = `"${s.replace(/"/g, '""')}"`;
+  return s;
+}
+
+/** 导出文件名时间戳：`YYYYMMDD-HHmmss`，**UTC+8**（用户可读的本地时刻）。 */
+function auditExportStamp(date = new Date()) {
+  const t = new Date(date.getTime() + 8 * 3600_000);
+  const p = (n) => String(n).padStart(2, '0');
+  return `${t.getUTCFullYear()}${p(t.getUTCMonth() + 1)}${p(t.getUTCDate())}-${p(t.getUTCHours())}${p(t.getUTCMinutes())}${p(t.getUTCSeconds())}`;
+}
+
+/** GET /api/admin/audit/actions：registry 全部动作的只读投影（零审计，见路由注释）；直接由 AUDIT_ACTIONS 投出，不另拄一份清单。 */
+function handleAdminAuditActions(req, res) {
+  const actions = AUDIT_ACTIONS.map((a) => ({
+    action: a.action,
+    labelKey: a.labelKey,
+    severity: a.severity,
+    fields: [...a.fields],
+  }));
+  return sendJson(res, 200, actions);
 }
 
 /**

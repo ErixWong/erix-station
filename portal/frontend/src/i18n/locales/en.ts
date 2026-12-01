@@ -981,6 +981,14 @@ export const en = {
       detailsLabel: 'Details',
       fromLabel: 'From',
       toLabel: 'To',
+      filterActionLabel: 'Action',
+      filterActorLabel: 'Actor',
+      filterTargetLabel: 'Target',
+      actionAllOption: 'All actions',
+      actorPlaceholder: 'by login or uuid',
+      targetPlaceholder: 'target prefix',
+      exportCsv: 'Export CSV',
+      exportFailed: 'Export failed (popup was blocked; allow popups and try again)',
     },
     navGroup: {
       usersSeats: 'Users & seats',
@@ -2167,6 +2175,35 @@ export const en = {
       credentialToken: 'Personal access token',
       saveCredential: 'Save credential',
       credentialSaved: 'Credential saved; the FDE account is active.',
+    },
+  },
+  // #986 slice B: audit action names. The labelKey is emitted by the backend registry
+  // (portal/shared/audit-actions.js) as `audit.action.<namespace>.<name>` (the dot is vue-i18n's nesting
+  // separator). Action names are a contract (docs/design/admin-audit.md §3): one entry per AUDIT_ACTIONS
+  // action, none missing; the two locales' key sets must stay aligned.
+  audit: {
+    action: {
+      admin: {
+        git_host_created: 'Created Git host',
+        git_host_updated: 'Updated Git host',
+        git_host_deleted: 'Deleted Git host',
+        macro_template_created: 'Created macro template',
+        macro_template_updated: 'Updated macro template',
+        macro_template_deleted: 'Deleted macro template',
+        llm_provider_created: 'Created LLM provider',
+        llm_provider_updated: 'Updated LLM provider',
+        llm_provider_deleted: 'Deleted LLM provider',
+        llm_model_created: 'Created LLM model',
+        llm_model_updated: 'Updated LLM model',
+        llm_model_deleted: 'Deleted LLM model',
+        llm_model_blocked: 'Blocked LLM model',
+        llm_model_unblocked: 'Unblocked LLM model',
+        llm_budget_updated: 'Updated LLM budget',
+        audit_exported: 'Exported audit log',
+      },
+      auth: {
+        login_failed: 'Login failed',
+      },
     },
   },
   errors: {
