@@ -154,9 +154,16 @@ class AdminPool extends FakePool {
         }] : [],
       };
     }
-    if (sql.includes('SELECT id, login, fde_name FROM users WHERE id')) {
+    // deleteUser 的目标行（#986 A4：现在多读 `role, status` 供末位 admin 护栏判定）。
+    if (sql.includes('SELECT id, login, fde_name, role, status FROM users WHERE id')) {
       const user = this.users.find((u) => u.id === params[0]);
-      return { rows: user ? [{ id: user.id, login: user.login, fde_name: user.fde_name ?? null }] : [] };
+      return { rows: user ? [{ id: user.id, login: user.login, fde_name: user.fde_name ?? null,
+        role: user.role ?? null, status: user.status ?? 'active' }] : [] };
+    }
+    // deleteUser 的末位 admin 护栏（#986 A4）：锁内数「除目标外还有几名 active admin」。
+    if (sql.includes('remaining_active_admins')) {
+      const n = this.users.filter((u) => u.role === 'admin' && u.status === 'active' && u.id !== params[0]).length;
+      return { rows: [{ remaining_active_admins: n }] };
     }
     if (sql.includes('SELECT id, provider, enabled FROM git_hosts WHERE id')) {
       return { rows: this.gitHosts.filter((host) => host.id === params[0]) };
@@ -328,9 +335,9 @@ class AdminPool extends FakePool {
         || this.offboardings.some((row) => row.fde_id === userId);
       return { rows: [{ has_resources: hasResources }] };
     }
-    if (sql.includes('SELECT id, login, fde_name FROM users WHERE id = $1 FOR UPDATE')) {
+    if (sql.includes('SELECT id, login, fde_name, role, status FROM users WHERE id = $1 FOR UPDATE')) {
       const user = this.users.find((u) => u.id === params[0]);
-      return { rows: user ? [{ id: user.id, login: user.login, fde_name: user.fde_name }] : [] };
+      return { rows: user ? [{ id: user.id, login: user.login, fde_name: user.fde_name, role: user.role ?? null, status: user.status ?? 'active' }] : [] };
     }
     if (sql.includes('SELECT state FROM fde_onboarding WHERE fde_id = $1 FOR UPDATE')) {
       const row = this.onboardings.find((item) => item.fde_id === params[0]);
@@ -1212,12 +1219,12 @@ test('admin 用户管理：offboarding 失败任务可重试且不可重新启�
 
 function makeDeleteUserPool(fdeName) {
   const calls = [];
-  const user = { id: FDE_USER.id, login: FDE_USER.login, fde_name: fdeName, status: 'active' };
+  const user = { id: FDE_USER.id, login: FDE_USER.login, fde_name: fdeName, role: 'fde', status: 'active' };
   const client = {
     async query(sql, params = []) {
       calls.push(sql);
       if (sql === 'BEGIN' || sql === 'COMMIT' || sql === 'ROLLBACK') return { rows: [] };
-      if (sql.includes('SELECT id, login, fde_name FROM users WHERE id = $1 FOR UPDATE')) {
+      if (sql.includes('SELECT id, login, fde_name, role, status FROM users WHERE id = $1 FOR UPDATE')) {
         return { rows: [user] };
       }
       if (sql.includes('AS has_resources')) return { rows: [{ has_resources: false }] };
@@ -1291,8 +1298,8 @@ test('deleteUser：审计写入失败不回滚已提交的停用，用户行永�
     async query(sql) {
       calls.push({ executor: 'client', sql });
       if (sql === 'BEGIN') return { rows: [] };
-      if (sql.includes('SELECT id, login, fde_name FROM users WHERE id = $1 FOR UPDATE')) {
-        return { rows: [{ id: 'deleted-user', login: 'alice', fde_name: null }] };
+      if (sql.includes('SELECT id, login, fde_name, role, status FROM users WHERE id = $1 FOR UPDATE')) {
+        return { rows: [{ id: 'deleted-user', login: 'alice', fde_name: null, role: 'fde', status: 'active' }] };
       }
       if (sql.includes('AS has_resources')) return { rows: [{ has_resources: false }] };
       if (sql.includes("UPDATE users SET status = 'disabled'")) {
@@ -1985,4 +1992,117 @@ test('#986 A4 必修2 advisory lock：不涉及 admin 集合变化的 PATCH 不�
     assert.equal(firstIdx(pool.sqlLog, (s) => s.includes('pg_advisory_xact_lock')), -1,
       `「${label}」不涉及 active admin 集合变小 ⇒ 不该上全局 advisory lock`);
   }
+});
+
+// ============================================================================
+// #986 片 A4（三轮评审 MERGE_NO 必修）：`deleteUser` 与 `updateUser` 共用同一把
+// advisory lock + 同一条「末位 active admin」护栏。判据（全部走记录型假池 + 直调 deleteUser）：
+//   ① 唯一 active admin 被下线（无资源/有资源两条分支）⇒ 409 last_admin、status 仍 active、
+//      未落停用 UPDATE、未 enqueue offboarding，且**确实取过** pg_advisory_xact_lock；
+//   ② 目标是非 admin(fde) ⇒ 正常停用，SQL 里**绝不含** pg_advisory_xact_lock，也不跑末位计数；
+//   ③ 目标是 admin 但还有别的 active admin ⇒ 取同一把锁、正常放行（护栏不误伤）。
+// 真库并发（两名 admin 互删）见 `audit-user-writes-real-db.test.js`。
+// ============================================================================
+
+const DL_ROOT = () => path.join(os.tmpdir(), `dl-nosuch-${process.pid}-${Math.random().toString(36).slice(2)}`);
+const DL_LOG = { warn() {} };
+// 唯一 active admin（无 fde_name / 无资源）→ direct-disable 分支。
+const DL_SOLO_ADMIN = {
+  id: 'e0000000-0000-4000-8000-0000000000a1', login: 'dlsole', display_name: 'DlSole',
+  role: 'admin', fde_name: null, auth_source: 'local', status: 'active',
+};
+// 唯一 active admin 但带资源（containers + 合法 fde_name）→ enqueueOffboarding 分支。
+const DL_SOLO_ADMIN_RES = {
+  id: 'e0000000-0000-4000-8000-0000000000a2', login: 'dlsolres', display_name: 'DlSolRes',
+  role: 'admin', fde_name: 'dlsolres', auth_source: 'local', status: 'active',
+};
+// 非 admin 的 actor（删 admin 时用；deleteUser 不校验 actor 角色，只拦 actor===target）。
+const DL_FDE_ACTOR = {
+  id: 'e0000000-0000-4000-8000-0000000000b1', login: 'dlactor', display_name: 'DlActor',
+  role: 'fde', fde_name: 'dlactor', auth_source: 'local', status: 'active',
+};
+// 非 admin 目标（fde）：验证「非 admin 不取锁」。
+const DL_FDE_TARGET = {
+  id: 'e0000000-0000-4000-8000-0000000000b2', login: 'dltgt', display_name: 'DlTgt',
+  role: 'fde', fde_name: 'dltgt', auth_source: 'local', status: 'active',
+};
+// 两名 active admin：一名作目标、一名作 actor（互删时序的单元近似）。
+const DL_ADMIN_A = {
+  id: 'e0000000-0000-4000-8000-0000000000c1', login: 'dladma', display_name: 'DlAdmA',
+  role: 'admin', fde_name: null, auth_source: 'local', status: 'active',
+};
+const DL_ADMIN_B = {
+  id: 'e0000000-0000-4000-8000-0000000000c2', login: 'dladmb', display_name: 'DlAdmB',
+  role: 'admin', fde_name: null, auth_source: 'local', status: 'active',
+};
+// 有资源的非末位 admin：验证 enqueueOffboarding 分支正常放行。
+const DL_ADMIN_RES = {
+  id: 'e0000000-0000-4000-8000-0000000000c3', login: 'dladmres', display_name: 'DlAdmRes',
+  role: 'admin', fde_name: 'dladmres', auth_source: 'local', status: 'active',
+};
+
+test('#986 A4 deleteUser 末位 admin：唯一 active admin（无资源）⇒ 409 last_admin、status 仍 active、取了 advisory lock 却不落停用', async () => {
+  const pool = new AdminPool({ users: [DL_SOLO_ADMIN, DL_FDE_ACTOR] });
+  await assert.rejects(
+    () => deleteUser(pool, { actorId: DL_FDE_ACTOR.id, userId: DL_SOLO_ADMIN.id, config: { userSpaceRoot: DL_ROOT() }, log: DL_LOG }),
+    (err) => err.code === 'last_admin' && err.httpStatus === 409
+      && err.details && err.details.field === 'status',
+    '唯一 active admin 被下线必须 409 last_admin（details.field=status）',
+  );
+  assert.equal(pool.users.find((u) => u.id === DL_SOLO_ADMIN.id).status, 'active',
+    '被拒 ⇒ status 仍是 active（没被停用）');
+  const advisory = firstIdx(pool.sqlLog, (s) => s.includes('pg_advisory_xact_lock'));
+  assert.ok(advisory >= 0, '删 active admin 必须先取 advisory lock（与 updateUser 同一把）');
+  assert.ok(Number.isFinite(pool.sqlLog[advisory].params?.[0]), 'advisory lock 必须带固定键位参数');
+  assert.equal(firstIdx(pool.sqlLog, (s) => s.includes("UPDATE users SET status = 'disabled'")), -1,
+    '护栏必须在置 disabled 之前 ⇒ 绝不发停用 UPDATE');
+});
+
+test('#986 A4 deleteUser 末位 admin：唯一 active admin（有资源）⇒ 409 last_admin、未 enqueue offboarding（护栏挡在两条分支之前）', async () => {
+  const pool = new AdminPool({
+    users: [DL_SOLO_ADMIN_RES, DL_FDE_ACTOR],
+    containers: [{ user_id: DL_SOLO_ADMIN_RES.id, status: 'active' }],
+  });
+  await assert.rejects(
+    () => deleteUser(pool, { actorId: DL_FDE_ACTOR.id, userId: DL_SOLO_ADMIN_RES.id, config: { userSpaceRoot: DL_ROOT() }, log: DL_LOG }),
+    (err) => err.code === 'last_admin' && err.httpStatus === 409,
+    '有资源的唯一 active admin 被下线也必须 409 last_admin',
+  );
+  assert.equal(pool.users.find((u) => u.id === DL_SOLO_ADMIN_RES.id).status, 'active', '被拒 ⇒ 未停用');
+  assert.equal(pool.offboardings.length, 0, '护栏先于 enqueueOffboarding ⇒ 不得入下线队列');
+  assert.ok(firstIdx(pool.sqlLog, (s) => s.includes('pg_advisory_xact_lock')) >= 0, '删 active admin 必须取 advisory lock');
+});
+
+test('#986 A4 deleteUser：目标是非 admin(fde) ⇒ 正常停用，SQL 里绝不含 pg_advisory_xact_lock（非 admin 不取锁）', async () => {
+  const pool = new AdminPool({ users: [DL_ADMIN_A, DL_FDE_TARGET] });
+  const res = await deleteUser(pool, { actorId: DL_ADMIN_A.id, userId: DL_FDE_TARGET.id, config: { userSpaceRoot: DL_ROOT() }, log: DL_LOG });
+  assert.deepEqual(res, { ok: true });
+  assert.equal(pool.users.find((u) => u.id === DL_FDE_TARGET.id).status, 'disabled', 'fde 正常下线');
+  assert.equal(firstIdx(pool.sqlLog, (s) => s.includes('pg_advisory_xact_lock')), -1,
+    '删 fde 不得取全局 advisory lock（变异②判据：让 fde 也取锁则此断言变红）');
+  assert.equal(firstIdx(pool.sqlLog, (s) => s.includes('remaining_active_admins')), -1,
+    '删 fde 不得跑末位 admin 计数');
+});
+
+test('#986 A4 deleteUser：目标是 admin 但还有别的 active admin ⇒ 取同一把 advisory lock、正常停用（护栏不误伤）', async () => {
+  const pool = new AdminPool({ users: [DL_ADMIN_A, DL_ADMIN_B] });
+  const res = await deleteUser(pool, { actorId: DL_ADMIN_B.id, userId: DL_ADMIN_A.id, config: { userSpaceRoot: DL_ROOT() }, log: DL_LOG });
+  assert.deepEqual(res, { ok: true });
+  assert.equal(pool.users.find((u) => u.id === DL_ADMIN_A.id).status, 'disabled', '还有别人 ⇒ 允许停用');
+  const advisory = firstIdx(pool.sqlLog, (s) => s.includes('pg_advisory_xact_lock'));
+  assert.ok(advisory >= 0, '删 admin（即便不是最后一名）也必须先取同一把 advisory lock');
+  assert.ok(Number.isFinite(pool.sqlLog[advisory].params?.[0]), 'advisory lock 带固定键位参数');
+});
+
+test('#986 A4 deleteUser：目标是有资源的非末位 admin ⇒ enqueueOffboarding 分支正常执行、取 advisory lock', async () => {
+  const pool = new AdminPool({
+    users: [DL_ADMIN_RES, DL_ADMIN_B],
+    containers: [{ user_id: DL_ADMIN_RES.id, status: 'active' }],
+  });
+  const res = await deleteUser(pool, { actorId: DL_ADMIN_B.id, userId: DL_ADMIN_RES.id, config: { userSpaceRoot: DL_ROOT() }, log: DL_LOG });
+  assert.equal(res.ok, true, '有资源非末位 admin ⇒ 正常返回 ok');
+  assert.ok(res.offboarding, '有资源 ⇒ 返回 offboarding');
+  assert.equal(pool.offboardings.length, 1, '有资源 ⇒ 入下线队列');
+  assert.equal(pool.users.find((u) => u.id === DL_ADMIN_RES.id).status, 'disabled');
+  assert.ok(firstIdx(pool.sqlLog, (s) => s.includes('pg_advisory_xact_lock')) >= 0, '删 admin ⇒ 取 advisory lock');
 });

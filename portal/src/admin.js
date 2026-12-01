@@ -904,12 +904,51 @@ export async function deleteUser(pool, { actorId, userId, config, log = console 
     client = await pool.connect();
     await client.query('BEGIN');
     const target = await client.query(
-      `SELECT id, login, fde_name FROM users WHERE id = $1 FOR UPDATE`,
+      `SELECT id, login, fde_name, role, status FROM users WHERE id = $1 FOR UPDATE`,
       [userId],
     );
     if (!target.rows[0]) throw new AdminError('not_found', '用户不存在', { en: 'user does not exist', httpStatus: 404 });
     userLogin = target.rows[0].login;
     fdeName = target.rows[0].fde_name;
+
+    // #986 片 A4（三轮评审 MERGE_NO 必修）：`deleteUser` 与 `updateUser` 共用同一把 advisory lock。
+    // 为什么必须共用：`deleteUser` 把目标置 `status = 'disabled'`——一名 active admin 被停用就是从
+    // active admin 集合里减一人，它争的是与 `updateUser` 的 `lastAdminGuard` **同一条**全局不变量
+    // 「users 里至少留一名 `role='admin' AND status='active'`」。两条入口必须落到**同一把**锁上
+    // （复用 `LAST_ADMIN_LOCK_KEY`，绝不再起新键——新键＝没串行化：两条路径各锁各的，照样能清零）。
+    // 反例：两名 active admin 互相 `deleteUser` 对方——两个事务锁的是**不同**的用户行（行锁互不阻塞），
+    // `self_delete` 又因 actor ≠ target 拦不住 ⇒ 缺这把锁就是各自提交、0 名 active admin。
+    //
+    // 锁序（防死锁）：先目标行 `... FOR UPDATE`（上面已取），后这把 `pg_advisory_xact_lock`——与
+    // `updateUser` 恒定同序（它也是 FOR UPDATE 之后才取 advisory）。两条路径取锁顺序一致 ⇒ 不会交叉
+    // 等待 ⇒ 无死锁；advisory 是事务级（`_xact_`），COMMIT/ROLLBACK 才释放，绝不跨事务持有。
+    //
+    // 只在目标**当前确为 active admin** 时才上锁：目标本就不是 admin、或早已停用 ⇒ 减不出人，既无需
+    // 串行化，也不该为一台无关账号的下线上一把全局锁。护栏按**目标账号**判、不按 actor（与 updateUser
+    // 同口径）；上面的 `self_delete` 自停用护栏**保留**——两者互不替代（self_delete 管“别停自己”，
+    // 本护栏管“别把最后一名停掉”，交叠但不等价）。
+    if (target.rows[0].role === 'admin' && target.rows[0].status === 'active') {
+      await client.query('SELECT pg_advisory_xact_lock($1)', [LAST_ADMIN_LOCK_KEY]);
+      // 判定用**锁内**事实，不是请求体（请求体里没有集合信息）。目标行已被本事务 `FOR UPDATE` 锁住、
+      // advisory 又把其它“缩集合”写者挡在门外 ⇒ 这个 count 在本事务提交前不会变。数的是“除目标外还有
+      // 几名 active admin”：0 ⇒ 这次停用会让集合归零 ⇒ 拒。与 updateUser 的 `last_admin` 同码、同 409、
+      // 同 details.field='status'（前端已能处理）。
+      const remaining = await client.query(
+        `SELECT count(*)::int AS remaining_active_admins
+           FROM users
+          WHERE role = 'admin' AND status = 'active' AND id <> $1`,
+        [userId],
+      );
+      if (Number(remaining.rows[0]?.remaining_active_admins ?? 0) === 0) {
+        throw new AdminError('last_admin',
+          '这是最后一名 active 管理员，停用（下线）后无人在管理台',
+          {
+            en: 'this is the last active administrator, so disabling this account would leave no one in the admin console',
+            httpStatus: 409,
+            details: { field: 'status' },
+          });
+      }
+    }
 
     const resources = await client.query(
       `SELECT (
