@@ -992,3 +992,21 @@ test('#981① 平台常驻+http 被拒：同时给两字段 ⇒ 409 capability_k
   assertPlatformResidentTransport({ resident: false, transport: 'http' });
 });
 
+test('#981①发布 platform+http：publishItem 被拒且零物化行（不写 capability_items）', async () => {
+  const pool = new RecordingMcpFake();
+  const e = await expectErr(publishItem({
+    pool, actorId: null,
+    fields: {
+      ...MCP_FIELDS('x'), resident: 'platform', transport: 'http', url: 'https://x.test/mcp', command: undefined,
+    },
+  }));
+  assert.equal(e.code, 'capability_kind_unsupported', `code 不符：${e.code}`);
+  assert.equal(e.httpStatus, 409);
+  assert.equal(e.details.field, 'transport');
+
+  // 零写：没有任何一条 INSERT INTO capability_items，也没有新条目入内存。
+  const inserts = pool.sqlLog.filter((q) => q.includes('INSERT INTO capability_items'));
+  assert.equal(inserts.length, 0, `应零物化行，实际 SQL:\n${pool.sqlLog.join('\n')}`);
+  assert.equal(pool.items.length, 0, '内存里也不应多出一条 item');
+});
+
