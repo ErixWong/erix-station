@@ -234,9 +234,16 @@ test('真库（#986 A4 必修）：两名 active admin 被并发各 deleteUser �
       const admin2 = (await pool.query(adminCols, ['au986dl2'])).rows[0].id;
 
       // 两个连接同时各把一名 admin 停用。deleteUser 各自 pool.connect() 自开事务；目标行 FOR UPDATE
-      // 锁的是**不同**行（互不阻塞）、self_delete 因 actor≠target 拦不住 ⇒ 全靠复用 updateUser 那把
+      // 锁的是**不同**行（互不阻塞）、self_delete 因 actor≠target 拦不住 ⇒ 靠复用 updateUser 那把
       // 事务级 advisory lock（LAST_ADMIN_LOCK_KEY）串行：拿到锁者先提交，另一个锁内 count 除自己外
       // active admin 归 0 ⇒ 抛 last_admin ⇒ ROLLBACK，目标仍是 active。
+      //
+      // ⚠ 诚实口径（四轮评审建议2，与上面 updateUser 并发用例同口径）：**这条只验「该时序下的结果」，
+      //   不是「锁机制必要性的证明」**。并发调度不可控：去掉 advisory lock 后，两条 deleteUser 也
+      //   **可能**恰好一提交一回滚而仍是「一成功一被拒」——那只能说明这个具体交错下不变量没破，不能
+      //   反证锁可省（无同步屏障 ⇒ 去掉锁也可能绿）。锁的**必要性**由**单测的顺序断言**覆盖
+      //   （`admin.test.js` #986 A4：advisory lock 必须出现在停用之前、且带固定键位 74452313）；本条的
+      //   真库价值是「在真 PG 的 MVCC/行锁下，不变量确实不会被并发清空」这条端到端兜底。
       const dl = (userId) => deleteUser(pool, {
         actorId, userId, config: { userSpaceRoot: '/nonexistent-dl-legs' }, log: { warn() {} },
       });

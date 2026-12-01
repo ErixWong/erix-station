@@ -1969,7 +1969,8 @@ test('#986 A4 必修2 advisory lock：会让 active admin 集合变小的更新 
   assert.ok(advisory >= 0, '降级（离开 active admin 集合）必须先发 advisory lock');
   assert.ok(upd >= 0, '必须有 UPDATE');
   assert.ok(advisory < upd, `advisory lock 必须在 UPDATE 之前，实际 advisory=${advisory} update=${upd}`);
-  assert.ok(Number.isFinite(log[advisory].params?.[0]), 'advisory lock 必须带固定键位参数');
+  assert.strictEqual(log[advisory].params?.[0], 74452313,
+    `advisory lock 必须带固定键位 74452313（LAST_ADMIN_LOCK_KEY），实得 ${log[advisory].params?.[0]}`);
 });
 
 test('#986 A4 必修2 advisory lock：不涉及 admin 集合变化的 PATCH 不得出现 pg_advisory_xact_lock（不能把所有更新都串行化）', async () => {
@@ -2045,7 +2046,8 @@ test('#986 A4 deleteUser 末位 admin：唯一 active admin（无资源）⇒ 40
     '被拒 ⇒ status 仍是 active（没被停用）');
   const advisory = firstIdx(pool.sqlLog, (s) => s.includes('pg_advisory_xact_lock'));
   assert.ok(advisory >= 0, '删 active admin 必须先取 advisory lock（与 updateUser 同一把）');
-  assert.ok(Number.isFinite(pool.sqlLog[advisory].params?.[0]), 'advisory lock 必须带固定键位参数');
+  assert.strictEqual(pool.sqlLog[advisory].params?.[0], 74452313,
+    `advisory lock 必须带与 updateUser 同一把的固定键位 74452313，实得 ${pool.sqlLog[advisory].params?.[0]}`);
   assert.equal(firstIdx(pool.sqlLog, (s) => s.includes("UPDATE users SET status = 'disabled'")), -1,
     '护栏必须在置 disabled 之前 ⇒ 绝不发停用 UPDATE');
 });
@@ -2083,7 +2085,8 @@ test('#986 A4 deleteUser：目标是 admin 但还有别的 active admin ⇒ 取�
   assert.equal(pool.users.find((u) => u.id === DL_ADMIN_A.id).status, 'disabled', '还有别人 ⇒ 允许停用');
   const advisory = firstIdx(pool.sqlLog, (s) => s.includes('pg_advisory_xact_lock'));
   assert.ok(advisory >= 0, '删 admin（即便不是最后一名）也必须先取同一把 advisory lock');
-  assert.ok(Number.isFinite(pool.sqlLog[advisory].params?.[0]), 'advisory lock 带固定键位参数');
+  assert.strictEqual(pool.sqlLog[advisory].params?.[0], 74452313,
+    `advisory lock 带固定键位 74452313，实得 ${pool.sqlLog[advisory].params?.[0]}`);
 });
 
 test('#986 A4 deleteUser：目标是有资源的非末位 admin ⇒ enqueueOffboarding 分支正常执行、取 advisory lock', async () => {
