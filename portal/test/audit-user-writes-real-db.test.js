@@ -1,0 +1,111 @@
+/**
+ * issue #986 片 A3：用户管理审计写侧的**真库腿**（`admin.user_updated` 的 `changes` + 建用户同事务）。
+ *
+ * 为什么要有这个文件（口径同 `audit-writes-real-db.test.js` / `upload-settings-real-db.test.js`）：
+ * `admin.test.js` 的记录型假池能钉住「发出去的 SQL 与参数」，但钉不住两件事——
+ * ① `admin.user_updated` 的 `details.changes` 在**真 PG 的 jsonb** 上是否真的落成 `{from:false,to:true}`
+ *    （假池只回放参数，jsonb 往返、`undefined` 被 `JSON.stringify` 丢弃这类失真只有真库能暴露）；
+ * ② 「建用户审计挪进 COMMIT 前」的**原子性**在真 PG 上是否真的成立——假池里「审计 INSERT 抛」是人为
+ *    建模，真库里让审计 INSERT 必然失败（`CHECK` 约束）才能证明「用户行确实随 `ROLLBACK` 一起消失」。
+ *
+ * ⚠ **无 `TEST_DATABASE_URL` 时整文件 skip（`SKIP_WITHOUT_PG`），不是假通过**：
+ *    口径见 `docs/testing.md` §2.2.1 与本目录 `pg-fixture.js`；随手跑：`./scripts/real-db-legs.sh`。
+ */
+import test from 'node:test';
+import assert from 'node:assert/strict';
+
+import { createPgFixture, SKIP_WITHOUT_PG } from './pg-fixture.js';
+import { updateUser, writeUserCreatedAudit, createUser } from '../src/admin.js';
+
+const URL_VALUE = (process.env.TEST_DATABASE_URL || '').trim();
+const SKIP = URL_VALUE ? false : SKIP_WITHOUT_PG;
+const fixture = URL_VALUE ? createPgFixture(URL_VALUE, { prefix: 'audu986' }) : null;
+
+const withFreshDb = (fn) => fixture.withFreshDatabase(({ pool }) => fn(pool), { log: () => {} });
+
+/** 真 `users` 行（audit_log.actor_id 是 FK ⇒ 假池里随便编的 uuid 在这里过不了）。 */
+async function seedUser(pool, tag, role = 'admin') {
+  const res = await pool.query(
+    `INSERT INTO users (login, role) VALUES ($1, $2) RETURNING id`,
+    [`au986${tag}`, role],
+  );
+  return res.rows[0].id;
+}
+
+/** 按 action+target 取审计行（details 是 jsonb，pg 驱动已解析为对象）。 */
+async function auditRows(pool, action, target) {
+  const res = await pool.query(
+    `SELECT actor_id, action, target, details FROM audit_log WHERE action = $1 AND target = $2 ORDER BY id`,
+    [action, target],
+  );
+  return res.rows;
+}
+
+test('真库：updateUser 改 mail_otp_enabled ⇒ audit_log 里 changes.mail_otp_enabled 是 {from:false,to:true}',
+  { skip: SKIP }, async () => {
+    await withFreshDb(async (pool) => {
+      const actorId = await seedUser(pool, 'act');
+      // 目标用户：显式把 mail_otp_enabled 落成 false（不靠 DEFAULT），from 侧才是铁板钉钉的 false；
+      // 带 email ⇒ 通过 updateUser「开开关须先有邮箱」的交叉校验（admin.js:567 那条守卫）。
+      const targetId = (await pool.query(
+        `INSERT INTO users (login, role, email, mail_otp_enabled) VALUES ($1, 'fde', $2, false) RETURNING id`,
+        ['au986tgt', 'tgt@erix.test'],
+      )).rows[0].id;
+
+      await updateUser(pool, targetId, { mail_otp_enabled: true }, { actorId });
+
+      const rows = await auditRows(pool, 'admin.user_updated', 'au986tgt');
+      assert.equal(rows.length, 1, `admin.user_updated 恰好一行，实得 ${rows.length}`);
+      const details = rows[0].details;
+      assert.ok(!('fields' in details), 'details 不再含 fields 键');
+      // 真 jsonb 往返后：changes 只有真正改动的 mail_otp_enabled，且读得出 false→true。
+      assert.deepEqual(
+        Object.keys(details.changes), ['mail_otp_enabled'],
+        '只收录真正改动的字段，没改的一律不出现',
+      );
+      assert.deepEqual(
+        details.changes.mail_otp_enabled, { from: false, to: true },
+        `真库读得出「开关从 false 变成 true」，实得 ${JSON.stringify(details.changes.mail_otp_enabled)}`,
+      );
+    });
+  });
+
+test('真库：建用户审计与用户 INSERT 同事务、审计 INSERT 失败 ⇒ ROLLBACK ⇒ 用户行不存在',
+  { skip: SKIP }, async () => {
+    await withFreshDb(async (pool) => {
+      const actorId = await seedUser(pool, 'ct');
+      // 让 admin.user_created 的审计 INSERT 在**真库**必然失败（CHECK 违反，SQLSTATE 23514）。
+      await pool.query(
+        `ALTER TABLE audit_log ADD CONSTRAINT aud986_fail_user_created CHECK (action <> 'admin.user_created')`,
+      );
+
+      // 复刻 http.js 建用户的顺序：BEGIN → createUser(deferAudit) → 同一 client 上写审计（COMMIT 之前）。
+      const client = await pool.connect();
+      let committed = false;
+      try {
+        await client.query('BEGIN');
+        const created = await createUser(client, {
+          actorId, login: 'au986zoe', display_name: 'Zoe', password: 'correct-horse-battery-staple-9',
+          email: 'zoe@erix.test', fde_name: 'au986zoe', deferAudit: true,
+        });
+        await writeUserCreatedAudit(client, {
+          actorId, login: created.user.login, fde_name: created.user.fde_name, reactivated: created.reactivated,
+        });
+        await client.query('COMMIT');
+        committed = true;
+      } catch (err) {
+        await client.query('ROLLBACK').catch(() => {});
+        assert.equal(committed, false, '审计写失败后不应走到 COMMIT');
+        assert.ok(err && (err.code === '23514' || /check constraint/i.test(String(err.message))),
+          `应因 CHECK 违反（23514）抛错，实得 code=${err?.code} msg=${err?.message}`);
+      } finally {
+        client.release();
+      }
+
+      assert.equal(committed, false, '审计 INSERT 必须失败 ⇒ committed 恒为 false');
+      const still = await pool.query(`SELECT 1 FROM users WHERE login = 'au986zoe'`);
+      assert.equal(still.rows.length, 0, '审计失败 ⇒ 用户不得落库（同事务 ROLLBACK，真库实证）');
+      const audits = await pool.query(`SELECT 1 FROM audit_log WHERE action = 'admin.user_created'`);
+      assert.equal(audits.rows.length, 0, '审计写失败 ⇒ 不得有 admin.user_created 行');
+    });
+  });

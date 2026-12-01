@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { deleteUser } from '../src/admin.js';
+import { deleteUser, updateUser } from '../src/admin.js';
 import { createServer } from '../src/http.js';
 import { cookieSettings } from '../src/config.js';
 import * as auth from '../src/auth.js';
@@ -410,6 +410,14 @@ class AdminPool extends FakePool {
         must_change_password: insertSetsMustChange(sql),
       };
       this.users.push(row);
+      // #986 片 A3：事务里的用户 INSERT 记一条撤销 ⇒ ROLLBACK 真把用户撤掉，使「审计 INSERT 失败
+      // ⇒ 用户未落库」这个判据在假池里可表示（与 fake-pool 的 audit 撤销、#698b 的上传设置撤销同族）。
+      if (this._txUndo) {
+        this._txUndo.push(() => {
+          const i = this.users.indexOf(row);
+          if (i >= 0) this.users.splice(i, 1);
+        });
+      }
       // 2026-11-06：RETURNING 里有 email 就回 email（fake 按 SQL 说的做，不自己另写一套形状）。
       const returningHasEmail = /RETURNING[^`]*\bemail\b/.test(sql);
       return {
@@ -482,11 +490,10 @@ class AdminPool extends FakePool {
   }
 
   async connect() {
-    const pool = this;
-    return {
-      query: (sql, params) => pool.query(sql, params),
-      release() {},
-    };
+    // #986 片 A3：委托基类 FakePool.connect()——它才带事务撤销账（BEGIN 开账 / COMMIT 丢账 /
+    // ROLLBACK 逐条撤销）与 `_txUndo` 窗口。旧的裸 client 把事务当普通透传 ⇒「审计失败 ⇒ 用户
+    // ROLLBACK」在假池里不可表示。基类 wrapper 内部调 `this.query`（= AdminPool.query），列覆盖全保留。
+    return super.connect();
   }
 }
 
@@ -1783,6 +1790,53 @@ test('admin 面错误文案双语：英文态出英文、缺省出中文原文�
     assert.equal(noDetails.error.code, 'not_found');
     assert.equal(noDetails.error.retryable, false);
   } finally {
+    await close();
+  }
+});
+
+// ---- #986 片 A3：admin.user_updated 记 changes{from,to} + 建用户审计同事务 ----
+
+test('#986 A3 updateUser 审计记 changes{from,to}：mail_otp_enabled false→true、未改字段不出现、无 fields 键', async () => {
+  const pool = new AdminPool();
+  // alice（FDE_USER）默认 mail_otp_enabled=false（假池按真库 DEFAULT 兜底）。
+  await updateUser(pool, FDE_USER.id, { mail_otp_enabled: true }, { actorId: ADMIN.id });
+  const row = pool.audit.find((entry) => entry.action === 'admin.user_updated');
+  assert.ok(row, '必须写恰好一条 admin.user_updated');
+  const details = JSON.parse(row.details);
+  assert.ok(!('fields' in details), 'details 不再含 fields 键（一份事实一个源）');
+  assert.deepEqual(
+    Object.keys(details.changes), ['mail_otp_enabled'],
+    'changes 只收录真正改动的字段，没改的一律不出现',
+  );
+  assert.deepEqual(
+    details.changes.mail_otp_enabled, { from: false, to: true },
+    '必须读得出「开关从 false 变成 true」',
+  );
+});
+
+test('#986 A3 updateUser 审计：改了 role 时 changes 只含 role（from→to 真值），且不影响 mail_otp_enabled', async () => {
+  const pool = new AdminPool();
+  await updateUser(pool, FDE_USER.id, { role: 'admin' }, { actorId: ADMIN.id });
+  const details = JSON.parse(pool.audit.find((entry) => entry.action === 'admin.user_updated').details);
+  assert.deepEqual(details.changes, { role: { from: 'fde', to: 'admin' } });
+});
+
+test('#986 A3 建用户审计与用户 INSERT 同事务：审计 INSERT 失败 ⇒ 用户未落库（ROLLBACK）', async () => {
+  const { base, cookie, pool, close } = await startAdminServer();
+  try {
+    pool.failAudit = true;
+    const res = await fetch(`${base}/api/admin/users`, {
+      method: 'POST', headers: { cookie, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        login: 'zoe', display_name: 'Zoe', password: 'secret-pass-9',
+        email: 'zoe@example.test', fde_name: 'zoe', git_host_id: TEST_GIT_HOST_ID, llm: TEST_LLM,
+      }),
+    });
+    assert.ok(res.status >= 400, `审计写失败应报错，实际 ${res.status}`);
+    assert.ok(!pool.users.some((u) => u.login === 'zoe'), '审计 INSERT 失败 ⇒ 用户不得落库（同事务 ROLLBACK）');
+    assert.ok(!pool.audit.some((e) => e.action === 'admin.user_created'), '审计写失败 ⇒ 不得有 admin.user_created 行');
+  } finally {
+    pool.failAudit = false;
     await close();
   }
 });
