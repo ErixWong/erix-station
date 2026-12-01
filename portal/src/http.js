@@ -2387,7 +2387,7 @@ async function handleAdminApi(req, res, ctx, url) {
       const retriedLogin = await resolveLoginForAudit(ctx.pool, userId);
       await auth.auditBestEffort(ctx.pool, ctx.log, {
         actorId: session.user.id,
-        action: 'admin.onboarding_retried',
+        action: ACTIONS.ADMIN_ONBOARDING_RETRIED,
         target: retriedLogin,
         details: { state: result.state },
       });
@@ -2408,7 +2408,7 @@ async function handleAdminApi(req, res, ctx, url) {
       const retriedLogin = await resolveLoginForAudit(ctx.pool, userId);
       await auth.auditBestEffort(ctx.pool, ctx.log, {
         actorId: session.user.id,
-        action: 'admin.offboarding_retried',
+        action: ACTIONS.ADMIN_OFFBOARDING_RETRIED,
         target: retriedLogin,
         details: { state: result.state },
       });
