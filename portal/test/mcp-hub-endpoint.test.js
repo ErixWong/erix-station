@@ -351,16 +351,23 @@ test('EP-9 缓存为空的 hub 条目 ⇒ 一次成功调用后 tools_cache 被�
   const { pool, token } = makePool({ items: [mcpItem({ manifest: { transport: 'stdio', command: process.execPath, args: [] } })] });
   const base = pool.query.bind(pool);
   let cachedTools = [];                 // 初始 tools_cache 为空
+  let gen = '0';                        // manifest.tools_cache_gen 缺省（issue #981 ⑤）
   const recorded = [];
+  let updateSql = ''; let updateParams = null;   // 捕获回填写出的 SQL 与参数，供 CAS 断言
   pool.query = async (sql, params = []) => {
     const s = String(sql).replace(/\s+/g, ' ').trim();
-    if (/^SELECT manifest->'tools_cache' AS tools_cache FROM capability_items WHERE slug = \$1 AND kind = 'mcp'$/.test(s)) {
-      return { rows: [{ tools_cache: cachedTools }] };
+    if (s.startsWith("SELECT manifest->'tools_cache' AS tools_cache") && s.includes("FROM capability_items WHERE slug = $1 AND kind = 'mcp'")) {
+      return { rows: [{ tools_cache: cachedTools, tools_cache_gen: gen }] };
     }
     if (s.startsWith("UPDATE capability_items SET manifest = jsonb_set") && s.includes("'{tools_cache}'")) {
-      const clean = JSON.parse(params[1]);
+      const isCas = s.includes("COALESCE(manifest->>'tools_cache_gen', '0') = $2");
+      if (isCas && String(params[1]) !== gen) return { rows: [] };   // 代号已变 ⇒ CAS 落空
+      const toolsIdx = isCas ? 2 : 1;
+      updateSql = s; updateParams = params;
+      const clean = JSON.parse(params[toolsIdx]);
       recorded.push({ slug: params[0], tools: clean });
       cachedTools = clean;
+      gen = String(Number(gen) + 1);
       return { rows: [{ id: 'item-acme-search', slug: params[0] }] };
     }
     return base(sql, params);
@@ -395,6 +402,11 @@ test('EP-9 缓存为空的 hub 条目 ⇒ 一次成功调用后 tools_cache 被�
   assert.equal(recorded.length, 1, 'recordToolsCache 的 UPDATE 应被调用恰好一次');
   assert.equal(recorded[0].slug, 'acme-search');
   assert.deepEqual(recorded[0].tools, [{ name: 'echo', description: '回显', inputSchema: { type: 'object' } }]);
+  // issue #981 ⑤：回填写出的 SQL 必须带 CAS 谓词，且绑定参数里含读到的代号（gen '0' 在 $2）。
+  assert.ok(updateSql.includes("manifest->>'tools_cache_gen'"), `回填 UPDATE 应带 tools_cache_gen CAS 谓词：${updateSql}`);
+  assert.ok(updateSql.includes("COALESCE(manifest->>'tools_cache_gen', '0') = $2"), `回填 UPDATE 应带 = $2 的 CAS 谓词：${updateSql}`);
+  assert.equal(updateParams[1], '0', `CAS 谓词 $2 应为读到的代号 '0'：${JSON.stringify(updateParams)}`);
+  assert.ok(updateParams.includes('0'), `绑定参数里应含读到的代号 '0'：${JSON.stringify(updateParams)}`);
 });
 
 test('EP-10 缓存非空的 hub 条目 ⇒ 不再调 listTools（惰性补齐只在空缓存时发生）', async () => {
@@ -404,8 +416,8 @@ test('EP-10 缓存非空的 hub 条目 ⇒ 不再调 listTools（惰性补齐只
   let updates = 0;
   pool.query = async (sql, params = []) => {
     const s = String(sql).replace(/\s+/g, ' ').trim();
-    if (/^SELECT manifest->'tools_cache' AS tools_cache FROM capability_items WHERE slug = \$1 AND kind = 'mcp'$/.test(s)) {
-      return { rows: [{ tools_cache: cachedTools }] };
+    if (s.startsWith("SELECT manifest->'tools_cache' AS tools_cache") && s.includes("FROM capability_items WHERE slug = $1 AND kind = 'mcp'")) {
+      return { rows: [{ tools_cache: cachedTools, tools_cache_gen: '0' }] };
     }
     if (s.startsWith("UPDATE capability_items SET manifest = jsonb_set") && s.includes("'{tools_cache}'")) { updates += 1; return { rows: [{ id: 'x', slug: params[0] }] }; }
     return base(sql, params);
@@ -439,11 +451,13 @@ async function startFakeHubHarness({ initialCache = [], fakeHub, log = {} } = {}
   const recorded = [];
   pool.query = async (sql, params = []) => {
     const s = String(sql).replace(/\s+/g, ' ').trim();
-    if (/^SELECT manifest->'tools_cache' AS tools_cache FROM capability_items WHERE slug = \$1 AND kind = 'mcp'$/.test(s)) {
-      return { rows: [{ tools_cache: cachedTools }] };
+    if (s.startsWith("SELECT manifest->'tools_cache' AS tools_cache") && s.includes("FROM capability_items WHERE slug = $1 AND kind = 'mcp'")) {
+      return { rows: [{ tools_cache: cachedTools, tools_cache_gen: '0' }] };
     }
     if (s.startsWith('UPDATE capability_items SET manifest = jsonb_set') && s.includes("'{tools_cache}'")) {
-      const clean = JSON.parse(params[1]);
+      const isCas = s.includes("COALESCE(manifest->>'tools_cache_gen', '0') = $2");
+      if (isCas && String(params[1]) !== '0') return { rows: [] };   // 代号已变 ⇒ CAS 落空
+      const clean = JSON.parse(params[isCas ? 2 : 1]);
       recorded.push({ slug: params[0], tools: clean });
       cachedTools = clean;
       return { rows: [{ id: 'item-acme-search', slug: params[0] }] };

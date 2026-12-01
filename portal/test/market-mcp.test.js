@@ -24,7 +24,7 @@ import { test, afterEach } from 'node:test';
 import {
   MarketError, MCP_LIMITS, installCapability, listCapabilitiesForFde, listMcpServersForFde, listSlots, publishItem,
   missingRequiredSlotsForEnable, resolveMcpServersForFde, setCapabilityEnabled, setItemState, setSlotValues, updateItem, validateBundle,
-  assertPlatformResidentTransport, validateMcpFields,
+  assertPlatformResidentTransport, validateMcpFields, readToolsCacheState, recordToolsCache,
 } from '../src/market.js';
 
 
@@ -1055,5 +1055,111 @@ test('#981①发布 platform+http：publishItem 被拒且零物化行（不写 c
   const inserts = pool.sqlLog.filter((q) => q.includes('INSERT INTO capability_items'));
   assert.equal(inserts.length, 0, `应零物化行，实际 SQL:\n${pool.sqlLog.join('\n')}`);
   assert.equal(pool.items.length, 0, '内存里也不应多出一条 item');
+});
+
+
+// ---------------------------------------------------------------------------
+// issue #981 ⑤：`tools_cache_gen` 的 DB 级 CAS（回填不能被旧结果覆盖）
+// 专用假 pool：只认本单需要的两条形状（readToolsCacheState 的 SELECT、recordToolsCache
+// 的 CAS/非 CAS UPDATE），别的 SQL 直接抛（照本文件 McpFake 的口径：只实现自己声称的谓词）。
+// ---------------------------------------------------------------------------
+class ToolsCasFake {
+  constructor(manifest = {}) {
+    this.row = { id: 'item-1', slug: 'hub.demo', kind: 'mcp', manifest: { ...manifest } };
+    this.writes = [];   // 记录每次真正落库的 tools_cache，便于断言「谁覆盖了谁」
+  }
+
+  // 库里当前的 tools_cache_gen（缺省 '0'），模拟 DB 里的 COALESCE(manifest->>'tools_cache_gen','0')。
+  curGen() {
+    const g = this.row.manifest.tools_cache_gen;
+    return g === undefined || g === null ? '0' : String(g);
+  }
+
+  async query(sql, params = []) {
+    const s = sql.replace(/\s+/g, ' ').trim();
+
+    // readToolsCacheState 的 SELECT（同时取 tools_cache 与 tools_cache_gen）。
+    if (s.includes("SELECT manifest->'tools_cache' AS tools_cache")
+      && s.includes("COALESCE(manifest->>'tools_cache_gen', '0') AS tools_cache_gen")) {
+      return { rows: [{ tools_cache: this.row.manifest.tools_cache ?? null, tools_cache_gen: this.curGen() }] };
+    }
+
+    // recordToolsCache 的 UPDATE（CAS 与非 CAS 两种形状）。
+    if (s.startsWith('UPDATE capability_items SET manifest = jsonb_set') && s.includes("'{tools_cache}'")) {
+      const isCas = s.includes("COALESCE(manifest->>'tools_cache_gen', '0') = $2");
+      if (isCas && this.curGen() !== String(params[1])) return { rows: [] };   // 代号已变 ⇒ 0 行（CAS 落空）
+      const toolsParamIdx = isCas ? 2 : 1;   // CAS: [slug, expectedGen, tools]；非 CAS: [slug, tools]
+      const nextGen = String(Number(this.curGen()) + 1);   // 模拟 SET 里的 COALESCE(...)::int + 1
+      this.row.manifest.tools_cache = JSON.parse(params[toolsParamIdx]);
+      this.row.manifest.tools_cache_gen = nextGen;
+      this.writes.push(JSON.parse(params[toolsParamIdx]));
+      return { rows: [{ id: this.row.id, slug: this.row.slug }] };
+    }
+
+    throw new Error(`ToolsCasFake 不认识的 SQL：${s}`);
+  }
+}
+
+test('TC-1 CAS 落空：读到的代号被别人抢先 +1 ⇒ recordToolsCache 放弃写（stale、不抛），库里保持别人的值', async () => {
+  const pool = new ToolsCasFake({ tools_cache: [] });
+  const st = await readToolsCacheState({ pool, slug: 'hub.demo' });
+  assert.equal(st.exists, true);
+  assert.equal(st.empty, true);
+  assert.equal(st.gen, '0');
+
+  // 模拟别的副本先写：库里 tools_cache 变成「别人的」，代号 +1。
+  pool.row.manifest.tools_cache = [{ name: 'other', description: '' }];
+  pool.row.manifest.tools_cache_gen = '1';
+
+  const out = await recordToolsCache({ pool, slug: 'hub.demo', tools: [{ name: 'mine' }], expectedGen: st.gen });
+  assert.equal(out.written, false, `应放弃写：${JSON.stringify(out)}`);
+  assert.equal(out.reason, 'stale');
+  assert.equal(out.slug, 'hub.demo');
+  assert.equal(out.tools, 1);
+  // 库里 tools_cache 没被动过（仍是别人的），代号也没被这条落空的写 +1。
+  assert.deepEqual(pool.row.manifest.tools_cache, [{ name: 'other', description: '' }]);
+  assert.equal(pool.row.manifest.tools_cache_gen, '1');
+});
+
+test('TC-2 CAS 命中：代号未变 ⇒ 写入新值并把 tools_cache_gen +1', async () => {
+  const pool = new ToolsCasFake({ tools_cache: [] });
+  const st = await readToolsCacheState({ pool, slug: 'hub.demo' });
+  assert.equal(st.gen, '0');
+  const out = await recordToolsCache({ pool, slug: 'hub.demo', tools: [{ name: 'a' }], expectedGen: st.gen });
+  assert.equal(out.written, true);
+  assert.equal(out.tools, 1);
+  assert.deepEqual(pool.row.manifest.tools_cache, [{ name: 'a', description: '' }]);
+  assert.equal(pool.row.manifest.tools_cache_gen, '1');
+});
+
+test('TC-3 runner 上报路径（无 expectedGen）⇒ 无条件写成功，代号仍 +1（让后续 CAS 正确失效）', async () => {
+  const pool = new ToolsCasFake({ tools_cache: [{ name: 'old', description: '' }], tools_cache_gen: '2' });
+  const out = await recordToolsCache({ pool, slug: 'hub.demo', tools: [{ name: 'runner' }] });
+  assert.equal(out.written, true);
+  assert.deepEqual(pool.row.manifest.tools_cache, [{ name: 'runner', description: '' }]);
+  assert.equal(pool.row.manifest.tools_cache_gen, '3');
+});
+
+test('TC-4 两个回填乱序（本单正题）：旧结果后提交 ⇒ 库里是先提交那份，旧的回填报 stale 且不覆盖', async () => {
+  const pool = new ToolsCasFake({ tools_cache: [] });
+  // 两个回填都在慢操作前读到同一个代号（gen '0'）。
+  const stA = await readToolsCacheState({ pool, slug: 'hub.demo' });
+  const stB = await readToolsCacheState({ pool, slug: 'hub.demo' });
+  assert.equal(stA.gen, '0');
+  assert.equal(stB.gen, '0');
+
+  // 「新结果」B 先提交：CAS 命中 ⇒ 写入 B、代号→'1'。
+  const outB = await recordToolsCache({ pool, slug: 'hub.demo', tools: [{ name: 'B-fresh' }], expectedGen: stB.gen });
+  assert.equal(outB.written, true);
+
+  // 「旧结果」A（携带旧 tools）后提交，仍带旧代号 '0' ⇒ CAS 落空。
+  const outA = await recordToolsCache({ pool, slug: 'hub.demo', tools: [{ name: 'A-stale' }], expectedGen: stA.gen });
+  assert.equal(outA.written, false, `后提交的旧结果应落空：${JSON.stringify(outA)}`);
+  assert.equal(outA.reason, 'stale');
+
+  // 最终库里是**先提交**那份 B；旧结果 A 没有覆盖它。
+  assert.deepEqual(pool.row.manifest.tools_cache, [{ name: 'B-fresh', description: '' }]);
+  assert.equal(pool.row.manifest.tools_cache_gen, '1');
+  assert.equal(pool.writes.length, 1, '只应有 B 一次真正落库');
 });
 
