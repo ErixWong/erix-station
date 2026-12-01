@@ -146,7 +146,8 @@
 | 宏（管理台） | `GET /api/admin/macro-runs` | 全局执行账（keyset 倒序）：`?templateId=&status=&verdict=&userId=&from=&to=&limit=&cursor=`；行内**不含** `sessionId`/`childSessionId`（§4.24.12）|
 | 宏（管理台） | `GET /api/admin/macro-runs/:id` | 单条执行账详情（与列表行同形，同一个白名单；查无 ⇒ `404`，§4.24.12）|
 | 宏（管理台） | `GET /api/admin/macro-runs/summary` | 判决汇总（**跟着同一组筛选变**）：`{triggered, done, skipped, failed, byVerdict, usage}`；`byVerdict` 的分母是 `done`，不是 `triggered`（§4.24.12）|
-| 审计 | `GET /api/admin/audit` | **审计日志只读分页**（#964，§4.25：keyset `?before=&action=&actor=&from=&to=&limit=`；`action` 前缀匹配、`limit` 缺省 50 上限 200、非法回落默认；管理员） |
+| 审计 | `GET /api/admin/audit` | **审计日志只读分页**（#964 + #986 片 B，§4.25/§4.25a：keyset `?before=&action=&actor=&target=&from=&to=&limit=&format=csv`；`action`/`target` 前缀匹配、`limit` 缺省 50 上限 200、非法回落默认；`format=csv` 导出当前筛选（上限 10000、超限带 `X-Audit-Truncated: 1`、防公式注入、导出记 `admin.audit_exported`）；管理员） |
+| 审计 | `GET /api/admin/audit/actions` | **审计动作 registry 只读投影**（#986 片 B，§4.25a：返回 `AUDIT_ACTIONS` 全量 `[{action,labelKey,severity,fields}]`；只读、**零审计**；管理员） |
 
 > LLM 管理这条线**其余**端点（`GET/PUT /api/admin/fdes/:name/llm`、
 > `POST /api/admin/fdes/:name/llm/heartbeat`、`GET /api/admin/llm/model-catalog`、
@@ -5007,6 +5008,35 @@ registry 默认 `60`**，并留**一次热读最多一条**点名 warn（`hotRea
 **写侧约定（前端展示时不得重新往 `details` 里添值）**：hub 调用那条只记形状（`fde`/`slug`/`tool`/`outcome`/`durationMs`，
 **不含** `args` 与结果正文）；MCP 凭据那条只有 `{ slot, set }`（**绝不**含明文的值）。本约束由
 `portal/test/audit-view-964.test.js` 的源码级断言钉住。
+
+#### 4.25a 片 B 增量（#986：`target` 筛 + `format=csv` 导出 + `actions` 投影）
+
+在 §4.25 的读面上**只增不改**（既有参数语义一字不动）：
+
+- **`target`**（新增）：**前缀**匹配，与 `action` **同一条转义口径**——`
+  %`、`_` 先转义再拼 `%`，SQL 文本只写 `a.target LIKE $n ESCAPE '\\'`（`%`/`_` 只作参数值，
+  绝不拼进 SQL 文本）。读面：空 / 非法 ⇒ **忽略**（不报 400）。索引 `audit_log_target_ts_idx`（见
+  `docs/design/admin-audit.md` §7）。
+- **`format=csv`**（新增）：导出**当前筛选**的结果（不带 `before`，不分页）。
+  - 上限常量 `AUDIT_EXPORT_MAX = 10000` 行；**超限截断**并在响应头 **`X-Audit-Truncated: 1`** 告知（不静默）；
+    未超限则不带该头。
+  - `Content-Type: text/csv; charset=utf-8`；`Content-Disposition: attachment; filename="audit-<YYYYMMDD-HHmmss>.csv"`
+    （时间取 **UTC+8**）。
+  - **列固定** `id,ts,actor,action,target,details`（行分隔 CRLF）；`details` 先 `JSON.stringify` 再按 **RFC4180**
+    转义（含 `,` `"` CR LF ⇒ 双引号包裹、内部 `"` 双写）。
+  - **防 CSV 公式注入**：单元格以 `=` `+` `-` `@` `\t` `\r` 开头 ⇒ 前置 `'` 抑制（导出的都是**别人**的行，
+    不能赌其中没有以这些字符开头的 target/actor）。
+  - **导出本身写一条审计** `admin.audit_exported`（`actor_id`=导出者，`details = { rows, truncated, filter:
+    { action, actor, target, from, to } }`）——导出是「把别人的私域操作记录带走」，要记账；best-effort，
+    审计写失败**不会**把已生成的下载变成 500。
+- **`GET /api/admin/audit/actions`**（新增）：返回 registry（`portal/shared/audit-actions.js` 的 `AUDIT_ACTIONS`）
+  全部动作的只读投影 `[{ action, labelKey, severity, fields }]`（响应根就是数组），供前端做动作下拉与
+  `details` 列的 `fields` 渲染。**只读、零审计**（每次挂载都发，同 `prompts/effective-agents-md` 口径）；
+  鉴权同其余 `/api/admin/*`（非管理员 `403`，无会话 `401`）。前端用 `labelKey` 做动作名翻译，
+  映射里没有的动作（历史行 / 新动作）回落显示原动作名，不报错、不吞行。
+
+口径与测试：`portal/test/audit-view-964.test.js`（⑧ 组：target 前缀/转义、CSV 响应头/列/公式注入/RFC4180/
+截断头/导出记账、`/actions` 全量投影与零审计）。
 
 ## 5. SSE 事件流（`GET /api/sessions/:id/events`）
 
