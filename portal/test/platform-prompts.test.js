@@ -525,10 +525,39 @@ test('#1008P16f 英文内置的逐字形状：与中文那份同要求、不含 
   }
 });
 
+// 主 agent 评审补：`~/AGENTS.md` 这一半也要有「按属主 locale 选」的判据——而且不止 `text`（那是预览/排障用的），
+// **盘上那份文件**由 `buildFilePlan` 写，它只能从 `platformPrompts.locale` 拿语言。
+test('#1008P16g resolveEffectiveAgentsMd 按工位属主选语言，并把 locale 随返回值带出去', async () => {
+  const pool = new PromptsFakePool({ users: localeUsers() });
+  const en = await resolveEffectiveAgentsMd({ pool, fdeName: 'alice', log: console });
+  assert.equal(en.locale, 'en', '返回值必须带出 locale（buildFilePlan 靠它写盘）');
+  assert.ok(en.text.startsWith('# FDE Seat Conventions'), '英文属主 ⇒ 英文内置正文');
+  assert.ok(en.text.includes('(FDE identity: alice)'), '标识行也跟着语言走');
+
+  const zh = await resolveEffectiveAgentsMd({ pool, fdeName: 'bob', log: console });
+  assert.equal(zh.locale, 'zh-CN');
+  assert.ok(zh.text.startsWith('# FDE 工位约定'), '中文属主 ⇒ 与今天逐字节相同的那份');
+
+  const unknown = await resolveEffectiveAgentsMd({ pool, fdeName: 'nobody-here', log: console });
+  assert.equal(unknown.locale, 'zh-CN', '查不到属主 ⇒ 落中文（= 今天行为）');
+
+  const forced = await resolveEffectiveAgentsMd({ pool, fdeName: 'bob', locale: 'en', log: console });
+  assert.equal(forced.locale, 'en', '显式 locale 优先于属主值（供预览/测试钉语言）');
+  assert.ok(forced.text.startsWith('# FDE Seat Conventions'));
+
+  // 管理员覆写：语言不参与加工，逐字节就是管理员那份（只差标识行）
+  const OVERRIDE = '# 我们自己的约定\n\n- 一条就够。';
+  const pool2 = new PromptsFakePool({
+    users: localeUsers(), row: { agents_md_override: OVERRIDE, agents_md_addendum: '', title_prompt: '' },
+  });
+  const enOverridden = await resolveEffectiveAgentsMd({ pool: pool2, fdeName: 'alice', log: console });
+  assert.ok(enOverridden.text.startsWith(OVERRIDE), '覆写文逐字节照搬（不因属主是英文而翻译）');
+  assert.ok(enOverridden.text.endsWith('(FDE identity: alice)\n'), '标识行仍按语言追加');
+});
+
 // ---------------------------------------------------------------------------
 // 2. 写侧：渲染规则与两条闸（`P3`–`P6`）
 // ---------------------------------------------------------------------------
-
 /**
  * 引言那一行与管理员正文之间的**空行数**（判据 `P3` 的分隔形状本体，也是常驻反向自证的入口）。
  * 返回 `0` = 正文紧贴引言（评审 R5 在真机宿主文件里看到的形状），`1` = 契约 §5 样例那一档。

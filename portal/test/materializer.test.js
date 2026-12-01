@@ -1014,6 +1014,28 @@ import * as M1008 from '../src/materializer.js';
 const cls1008 = (s) => (s.startsWith('#') ? '#'
   : (s.startsWith('- ') ? '-' : (/^[0-9]\./.test(s) ? 'n' : (s === '' ? 'e' : (s.startsWith(' ') ? 'c' : 't')))));
 
+// 主 agent 评审补：`locale` 必须真的透到**盘上那份文件**——`resolveEffectiveAgentsMd` 算出来的
+// `text` 只是预览/排障用，真正写盘的是 `buildFilePlan`，它只能从 `platformPrompts.locale` 拿语言。
+// （漏传的话英文属主的工作区里躺的仍是中文模板，而所有单测都是绿的：本条就是那个洞的钉子。）
+test('#1008-M2 buildFilePlan 把 locale 透到盘上那份 AGENTS.md', () => {
+  const plan = (platformPrompts) => buildFilePlan({
+    fdeName: 'alice', baseDomain: 'example.test', llmBaseUrl: 'http://llm.example.test:4000',
+    allocations: [], root: '/tmp/unused', generation: 1, ...(platformPrompts ? { platformPrompts } : {}),
+  }).find((f) => f.containerPath === '/home/erix/AGENTS.md');
+
+  const en = plan({ addendum: '', override: '', locale: 'en' });
+  assert.ok(en, 'file plan 必须包含 AGENTS.md');
+  assert.ok(en.content.startsWith('# FDE Seat Conventions'), '英文属主 ⇒ 盘上那份是英文正文');
+  assert.ok(en.content.includes('(FDE identity: alice)'));
+
+  const zh = plan({ addendum: '', override: '', locale: 'zh-CN' });
+  assert.ok(zh.content.startsWith('# FDE 工位约定'), '中文属主 ⇒ 逐字节仍是今天那份');
+
+  // 兼容：不传 platformPrompts（或它没有 locale 这个键）⇒ 中文，与改动前一字不差
+  assert.equal(plan(null).content, zh.content);
+  assert.equal(plan({ addendum: '', override: '' }).content, zh.content);
+});
+
 test('#1008-M2 不传 locale / locale=zh-CN ⇒ 逐字节等于今天', () => {
   assert.equal(M1008.renderHomeAgentsMd({ fdeName: 'x' }), M1008.renderHomeAgentsMd({ fdeName: 'x', locale: 'zh-CN' }));
   assert.ok(M1008.renderHomeAgentsMd({ fdeName: 'x' }).includes('（FDE 标识：x）'));

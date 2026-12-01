@@ -687,9 +687,11 @@ export function buildFilePlan({ fdeName, baseDomain, llmBaseUrl, allocations, ob
 
   // #596 片 A：`AGENTS.md` 的追加段 / 覆写段来自 `platform_prompts`（由调用方从 DB 取好传进来 ⇒
   // 本函数**仍是纯函数**：同 DB 快照 → 字节级相同输出，物化幂等判据不受影响）。不传 = 内置模板。
+  // #1008：`locale` 也必须从这里传进去——**盘上那份文件**的语言由 `resolveEffectiveAgentsMd` 按工位
+  // 属主定好并随 `platformPrompts` 下来；漏传 ⇒ 中文属主与英文属主都会写中文模板（本单最容易漏的一格）。
   const prompts = platformPrompts ?? {};
   add(`${CONTAINER_HOME}/AGENTS.md`, renderHomeAgentsMd({
-    fdeName, addendum: prompts.addendum ?? '', override: prompts.override ?? '',
+    fdeName, addendum: prompts.addendum ?? '', override: prompts.override ?? '', locale: prompts.locale,
   }));
   add(`${CONTAINER_HOME}/bin/github-pinproxy.py`, GITHUB_PINPROXY_SCRIPT);
   add(`${CONTAINER_HOME}/.erix/config.json`, renderConfigJson({ llmBaseUrl }));

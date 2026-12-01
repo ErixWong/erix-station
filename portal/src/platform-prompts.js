@@ -407,15 +407,19 @@ export async function resolveEffectiveAgentsMd({
   pool, fdeName = AGENTS_MD_EXAMPLE_FDE_NAME, locale, log, timeoutMs,
 } = {}) {
   const { resolved } = await loadResolved({ pool, log, timeoutMs });
+  // #1008：没显式传 locale ⇒ 按工位属主的 `users.locale` 选内置文本（读不到 / 脏值 ⇒ 中文 = 今天行为）。
+  // 这个 locale 必须**随返回值一起出去**：`buildFilePlan` 才是真写盘那一层，它只能从 `platformPrompts`
+  // 拿到语言（否则盘上那份永远是中文模板，而 `text` 只是预览/排障用的那一份）。
+  const effectiveLocale = locale ?? (await ownerLocaleOfFde(pool, fdeName, { log, timeoutMs })) ?? 'zh-CN';
   return {
     ...resolved,
     fdeName,
+    locale: effectiveLocale,
     text: renderHomeAgentsMd({
       fdeName,
       addendum: resolved.addendum,
       override: resolved.override,
-      // 没显式传 locale ⇒ 按工位属主的 `users.locale` 选内置文本（读不到 / 脏值 ⇒ 中文 = 今天行为）。
-      locale: locale ?? (await ownerLocaleOfFde(pool, fdeName, { log, timeoutMs })) ?? 'zh-CN',
+      locale: effectiveLocale,
     }),
   };
 }
