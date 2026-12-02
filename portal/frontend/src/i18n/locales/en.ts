@@ -32,11 +32,9 @@ export const en = {
     accountSaveFailed: "Couldn't save the language preference to your account",
   },
   login: {
-    workbenchEntrySeatlessAdmin: 'This is a platform administrator without a workstation — the workbench has nothing for it. Please sign in at the admin console.',
-    goToAdminConsole: 'Go to the admin console →',
-    adminEntryFdeOnly: 'This account is not an administrator and cannot sign in here. Use the workbench link above.',
+    workbenchEntrySeatlessAdmin: 'This account has no workstation and cannot use the workbench.',
+    adminEntryFdeOnly: 'This account is not an administrator and cannot sign in here.',
     adminEntryNotice: 'This is the admin console entry (administrators only). Sign-in state is not shared between the two entries (by design), so each entry needs its own sign-in.',
-    adminEntryWorkbench: 'Go to the FDE workbench →',
     title: 'Sign in to FDE Station',
     loginName: 'Login name',
     password: 'Password',
@@ -916,7 +914,6 @@ export const en = {
   },
   admin: {
     title: 'FDE Station Admin Console',
-    backToWorkbench: '← Back to workbench',
     errorPrefix: 'Error: ',
     enabled: 'Enabled',
     disabled: 'Disabled',

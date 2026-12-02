@@ -7,6 +7,7 @@ import { createPinia, setActivePinia } from 'pinia';
 import { createMemoryHistory } from 'vue-router';
 import App from '../App.vue';
 import { createAppRouter } from '../router';
+import { useSiteStore } from '../stores/site';
 import { i18n, setLocale } from '../i18n';
 
 const ADMIN_USER = {
@@ -78,6 +79,9 @@ function defaultHandler(url: string): Response | undefined {
   return undefined;
 }
 
+/** 两面严格隔离后 admin UI 只在管理台 host 渲染：测试假装地址栏与站点都指向管理台。 */
+const ADMIN_ORIGIN = 'https://admin.test';
+
 async function mountAdminPorts(handler: Handler) {
   const pinia = createPinia();
   setActivePinia(pinia);
@@ -88,7 +92,9 @@ async function mountAdminPorts(handler: Handler) {
     });
   });
   vi.stubGlobal('fetch', fetchMock);
-  const router = createAppRouter(createMemoryHistory());
+  useSiteStore().info = { adminBaseUrl: ADMIN_ORIGIN };
+  const router = createAppRouter(createMemoryHistory(), { currentOrigin: () => ADMIN_ORIGIN });
+
   await router.push('/admin/users');
   await router.isReady();
   const wrapper = mount(App, { global: { plugins: [pinia, router, i18n] }, attachTo: document.body });
