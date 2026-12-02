@@ -6109,6 +6109,12 @@ function baseUrlHostname(baseUrl) {
  * 取请求所打在的 hostname：`X-Forwarded-Host` 优先、其次 `Host`；取第一个值、剥端口、小写。
  * 与 `entryBaseFromRequest` 不同——这里不依赖 `X-Forwarded-Proto`，只要知道「请求打在哪个 host」即可判面。
  * 拿不到（直连测试桩没 Host）⇒ null。
+ *
+ * 可信边界（#1018 评审 minor 的答复，不改行为）：这两个头只决定「回哪一个键」，伪造它最多多拿一个
+ * **本面之外**的 base URL。公共入口上 Traefik **不信任**入站 `X-Forwarded-*`（`deploy/traefik/traefik.yml`
+ * 头注与 `docs/design/topology.md` §「public entryPoint 不配 forwardedHeaders.insecure」），它会按真实
+ * `Host` 重写这些头 ⇒ 公网请求无法用伪造头翻面。能伪造的只剩「直连 portal 的发布端口」的调用方，
+ * 而那个端口只发布在宿主回环（`deploy/docker-compose.yml`）—— 本来就在宿主上，不构成对 FDE 用户的暴露。
  */
 function requestHostname(req) {
   const pick = (v) => (typeof v === 'string' ? v.split(',')[0].trim() : '');

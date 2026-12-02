@@ -96,6 +96,29 @@ describe('AdminLayout 顶栏登出（#431 收口链路的那颗按钮）', () =>
   });
 });
 
+// feat-261202-01：两面严格隔离——管理台**不得**再向用户面给任何链接（旧「← 返回工作台」已删）。
+// 这是一条负向回归守卫：以后谁把链接加回来，本用例红（删用例不会让这条约束静默失效）。
+describe('AdminLayout 顶栏：没有任何跨面链接（两面严格隔离）', () => {
+  it('顶栏没有「返回工作台」、也没有任何绝对地址链接', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(null, { status: 204 })));
+    const auth = useAuthStore();
+    auth.user = ADMIN_WITH_SEAT as never;
+    auth.ready = true;
+    const router = makeRouter();
+    router.push('/');
+    await router.isReady();
+    const wrapper = mount(AdminLayout, { global: { plugins: [router, i18n] } });
+
+    expect(wrapper.find('[data-test="back-to-workbench"]').exists()).toBe(false);
+    expect(wrapper.get('header').text()).not.toContain('返回工作台');
+    // 跨面链接只可能是绝对地址（用户面是另一个 host）⇒ 顶栏里一条都不许有
+    const absolute = wrapper.findAll('header a')
+      .map((a) => a.attributes('href') ?? '')
+      .filter((href) => /^https?:\/\//.test(href));
+    expect(absolute).toEqual([]);
+  });
+});
+
 // issue #449：新 tab 「邮件通道」必须真在导航里，且指向 `admin-mail`（只加路由不加 tab ⇒ 这页没入口）。
 describe('AdminLayout tab 导航（#449 邮件通道）', () => {
   it('导航里有「邮件通道」，指向 admin-mail，且排在仓库管理之后、号池之前', async () => {

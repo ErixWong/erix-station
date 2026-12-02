@@ -40,27 +40,24 @@ function isHttpUrl(value: unknown): value is string {
 }
 
 /**
- * 响应体 → `SiteInfo`；**按面下发**所以两个键都是可选的，但规则收紧：
- *   · 至少出现一个键；
- *   · 每个**出现**的键必须是可解析的 http(s) URL。
- * 否则（空对象 / 脏键 / 非对象）一律 `null`（= 不可用）。纯函数，单测直接调。
+ * 响应体 → `SiteInfo`。契约是**按面下发、每面恰好一个键**（§2.12），所以这里按契约**严格校验**：
+ *   · 恰好一个键，且必须是 `userBaseUrl` / `adminBaseUrl` 之一（多键、未知键、空对象 ⇒ `null`）；
+ *   · 值必须是可解析的 http(s) URL。
+ * 否则（含非对象 / 数组 / 脏键）一律 `null` = 不可用 ⇒ 调用方 fail-open（不改道、不跳转）。
+ *
+ * 为什么严格（feat-261202-01 评审）：多键响应意味着「服务端把对面地址也发了」——那正是本单要治的
+ * 东西。宽松接受会让「服务端漏改 / 回退到旧形状」在客户端静默生效，两边都不报错。
  */
 export function parseSiteInfo(body: unknown): SiteInfo | null {
-  if (body === null || typeof body !== 'object') return null;
+  if (body === null || typeof body !== 'object' || Array.isArray(body)) return null;
   const rec = body as Record<string, unknown>;
-  const out: SiteInfo = {};
-  let any = false;
-  if ('userBaseUrl' in rec) {
-    if (!isHttpUrl(rec.userBaseUrl)) return null;
-    out.userBaseUrl = (rec.userBaseUrl as string).trim();
-    any = true;
-  }
-  if ('adminBaseUrl' in rec) {
-    if (!isHttpUrl(rec.adminBaseUrl)) return null;
-    out.adminBaseUrl = (rec.adminBaseUrl as string).trim();
-    any = true;
-  }
-  return any ? out : null;
+  const keys = Object.keys(rec);
+  if (keys.length !== 1) return null;
+  const key = keys[0];
+  if (key !== 'userBaseUrl' && key !== 'adminBaseUrl') return null;
+  const value = rec[key];
+  if (!isHttpUrl(value)) return null;
+  return { [key]: value.trim() } as SiteInfo;
 }
 
 export const useSiteStore = defineStore('site', {

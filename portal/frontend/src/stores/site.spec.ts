@@ -6,8 +6,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createPinia, setActivePinia } from 'pinia';
 import { SITE_FAILURE_TTL_MS, SITE_PATH, parseSiteInfo, useSiteStore } from './site';
 
+// 契约：**按面下发、每面恰好一个键**（§2.12）。夹具按面各一份，旧的双键形状是**非法**的（见脏值用例）。
 const SITE = {
   userBaseUrl: 'http://station.fde.erix.vip:8090',
+};
+const ADMIN_SITE = {
   adminBaseUrl: 'https://admin.fde.erix.vip:9443',
 };
 
@@ -63,7 +66,7 @@ describe('#450 A2 site store：单飞', () => {
     release();
     const results = await Promise.all(all);
     expect(urls).toEqual([SITE_PATH]);
-    expect(results.every((r) => r?.adminBaseUrl === SITE.adminBaseUrl)).toBe(true);
+    expect(results.every((r) => r?.userBaseUrl === SITE.userBaseUrl)).toBe(true);
   });
 });
 
@@ -126,14 +129,15 @@ describe('#450 A2 site store：脏值 / 无键 ⇒ 不可用（按面下发：�
       { adminBaseUrl: 'not-a-url' },
       { adminBaseUrl: 123 },
       { adminBaseUrl: 'ftp://admin.fde.erix.vip' },
-      { userBaseUrl: SITE.userBaseUrl, adminBaseUrl: '' },
-      { userBaseUrl: SITE.userBaseUrl, adminBaseUrl: 'not-a-url' },
-      { userBaseUrl: SITE.userBaseUrl, adminBaseUrl: 123 },
-      { userBaseUrl: SITE.userBaseUrl, adminBaseUrl: 'ftp://admin.fde.erix.vip' },
-      { userBaseUrl: '', adminBaseUrl: SITE.adminBaseUrl },
-      { userBaseUrl: 'javascript:alert(1)', adminBaseUrl: SITE.adminBaseUrl },
+      { userBaseUrl: '' },
+      { userBaseUrl: 'javascript:alert(1)' },
+      // 多键（旧的双键形状）/ 未知键 ⇒ 都不是「按面下发」，一律作废（评审 minor：宽松接受会让服务端漏改静默生效）
+      { ...SITE, ...ADMIN_SITE },
+      { ...SITE, extra: 'ignored' },
+      { ...SITE, ...ADMIN_SITE, extra: 'x' },
       null,
       'oops',
+      [],
     ]) {
       setActivePinia(createPinia());
       stubFetch(() => jsonResponse(200, body));
@@ -144,30 +148,31 @@ describe('#450 A2 site store：脏值 / 无键 ⇒ 不可用（按面下发：�
     }
   });
 
-  it('按面下发：只一个键也是可用形状（用户面只 userBaseUrl / 管理台面只 adminBaseUrl）', async () => {
+  it('按面下发：只一个键才是合法形状（用户面只 userBaseUrl / 管理台面只 adminBaseUrl）', async () => {
     // 纯函数层
     expect(parseSiteInfo({ userBaseUrl: SITE.userBaseUrl })).toEqual({ userBaseUrl: SITE.userBaseUrl });
-    expect(parseSiteInfo({ adminBaseUrl: SITE.adminBaseUrl })).toEqual({ adminBaseUrl: SITE.adminBaseUrl });
+    expect(parseSiteInfo({ adminBaseUrl: ADMIN_SITE.adminBaseUrl })).toEqual({ adminBaseUrl: ADMIN_SITE.adminBaseUrl });
     // store 层：管理台面回包只有 adminBaseUrl ⇒ 可用、不 unavailable
     setActivePinia(createPinia());
-    stubFetch(() => jsonResponse(200, { adminBaseUrl: SITE.adminBaseUrl }));
+    stubFetch(() => jsonResponse(200, ADMIN_SITE));
     const site = useSiteStore();
-    expect(await site.ensureSite()).toEqual({ adminBaseUrl: SITE.adminBaseUrl });
+    expect(await site.ensureSite()).toEqual(ADMIN_SITE);
     expect(site.unavailable).toBe(false);
   });
 
-  it('parseSiteInfo 是纯函数：形状对才返回，且值 trim 过；两个键都在时都保留', () => {
+  it('parseSiteInfo 是纯函数：恰好一个已知键才返回，且值 trim 过；双键/未知键 ⇒ null', () => {
     expect(parseSiteInfo(SITE)).toEqual(SITE);
-    expect(parseSiteInfo({ userBaseUrl: ` ${SITE.userBaseUrl} `, adminBaseUrl: SITE.adminBaseUrl }))
-      .toEqual(SITE);
-    expect(parseSiteInfo({ ...SITE, extra: 'ignored' })).toEqual(SITE);
+    expect(parseSiteInfo({ userBaseUrl: ` ${SITE.userBaseUrl} ` })).toEqual(SITE);
+    expect(parseSiteInfo(ADMIN_SITE)).toEqual(ADMIN_SITE);
     expect(parseSiteInfo(undefined)).toBeNull();
-    expect(parseSiteInfo({ userBaseUrl: 'javascript:alert(1)', adminBaseUrl: SITE.adminBaseUrl })).toBeNull();
+    // 旧的双键形状 + 未知键：契约是「每面恰好一个键」，所以这不是可用形状（评审 minor）。
+    expect(parseSiteInfo({ ...SITE, ...ADMIN_SITE })).toBeNull();
+    expect(parseSiteInfo({ ...SITE, extra: 'x' })).toBeNull();
   });
 });
 
 describe('#450 A2 site store：状态机边界', () => {
-  it('拿到之后失败不会把已有的两个 URL 抹掉（缓存值优先，导航不必重打）', async () => {
+  it('拿到之后失败不会把已有的 URL 抹掉（缓存值优先，导航不必重打）', async () => {
     let fail = false;
     stubFetch(() => (fail ? jsonResponse(500, {}) : jsonResponse(200, SITE)));
     const site = useSiteStore();

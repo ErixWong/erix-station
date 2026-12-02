@@ -14,6 +14,8 @@ import { useI18n } from 'vue-i18n';
 import { useAuthStore, afterLoginRoute, type LoginSecondFactor } from '../stores/auth';
 import { useSiteStore } from '../stores/site';
 import { hasNoSeat } from '../lib/seat';
+// feat-261202-01：判「这是不是用户面」只认**正面证据**（`userBaseUrl` 命中当前 host），与 router 同一口径。
+import { isOnUserHost } from '../lib/hostGate';
 import LocaleSwitch from '../components/LocaleSwitch.vue';
 
 const { t } = useI18n();
@@ -35,6 +37,14 @@ const isAdminEntry = computed(() => {
     return false;
   }
 });
+/**
+ * 「这是用户面」的**正面证据**（`userBaseUrl` 的 hostname 命中当前地址栏）。
+ *
+ * 为什么不写成「不是管理台 ⇒ 就是用户面」（feat-261202-01 评审 blocker）：`/api/site` 只按面下发，
+ * 管理台面拿不到 `adminBaseUrl` 时（端点抖动 / 形状不对）`isAdminEntry` 也为假，那种写法会把
+ * **管理台的无工位管理员**当成用户面用户登出——管理台最常见的账号直接登不进来。判不出就放行（fail-open）。
+ */
+const onUserFace = computed(() => isOnUserHost(window.location.origin, site.info?.userBaseUrl));
 void site.ensureSite();
 
 // 2026-11-06（真机环）：**管理台入口只接受管理员**。
@@ -44,6 +54,8 @@ void site.ensureSite();
 const entryRoleError = ref('');
 async function guardEntryRole(): Promise<boolean> {
   if (!auth.user) return true;
+  // 判面要先有站点信息（`ensureSite` 永不抛、已有值时不发请求；失败 ⇒ null ⇒ 面未知 ⇒ 下面两条都不动作）。
+  await site.ensureSite();
   // ① 管理台入口：只接受管理员（否则会话种在管理台 host，而 FDE 落地页在用户面 ⇒ 立刻 401 被踢回）。
   if (isAdminEntry.value) {
     if (auth.user.role === 'admin') return true;
@@ -54,7 +66,8 @@ async function guardEntryRole(): Promise<boolean> {
   }
   // ② 用户面：**无工位**（admin 与 fde 都算，#648）在这里没有任何可用功能（工作台每条 API 都会因缺
   //   fde_name 而 500/400）。两面严格隔离 ⇒ 不再把他送去管理台，只登出 + 一句**不带管理台地址**的提示。
-  if (hasNoSeat(auth.user)) {
+  //   ⚠ 只在**确认是用户面**时执行（评审 blocker）：面未知时放行，否则管理台的无工位管理员会被误登出。
+  if (onUserFace.value && hasNoSeat(auth.user)) {
     const message = t('login.workbenchEntrySeatlessAdmin');
     await auth.logout();
     entryRoleError.value = message;
