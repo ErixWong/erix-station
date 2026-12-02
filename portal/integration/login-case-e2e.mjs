@@ -27,6 +27,9 @@ const PASSWORD_FILE_CANDIDATES = (process.env.ADMIN_PASSWORD_FILE
 const PASSWORD_FILE_HINT = PASSWORD_FILE_CANDIDATES.join(' 或 ');
 const UI_ENABLED = process.env.E2E_UI === '1';
 // E2E_SHOT=<宿主机路径> ⇒ 浏览器腿把 PNG 回拷到该路径（只在真机跑时用；不进 CI，CI 无浏览器）。
+// 严格真机验收的跑法：**设 `E2E_UI=1`，并且不要设 `E2E_UI_SOFT=1`**——后者会把「浏览器环境不齐」
+// 降级成 skip（整条腿仍可 rc=0，但第 7 格根本没跑）。旧路径 `/api/login` 的 307 归应用层覆盖
+//（`portal/test/http.test.js:804`），本腿只管管理台入口这一条路，不兼顾旧路径。
 const SHOT_HOST = process.env.E2E_SHOT ? path.resolve(process.env.E2E_SHOT) : '';
 const SHOT_REMOTE_BASE = `/tmp/login-case-e2e-shot-${process.pid}-${crypto.randomBytes(4).toString('hex')}.png`;
 const UI_SOFT = uiSoft();
@@ -524,9 +527,13 @@ test('login/email case-insensitive live-stack acceptance (#1011)', { timeout: 30
         if (SHOT_HOST) {
           assert.equal(report.shotError, undefined, `浏览器没拍出截图：${report.shotError}`);
           dockerRun(['cp', `${PW_CONTAINER}:${SHOT_REMOTE_BASE}`, SHOT_HOST], { timeout: 30_000 });
-          const size = fs.statSync(SHOT_HOST).size;
-          assert.ok(size > 20_000, `回拷的截图太小（${size} 字节），不像真渲染面：${SHOT_HOST}`);
-          console.log(`[login-case-e2e] 证据截图：${SHOT_HOST}（${size} 字节）`);
+          const buf = fs.readFileSync(SHOT_HOST);
+          // 这是**证据交付**判据，不是产品判据：断「拿到了一张 PNG」，不拿字节数当门槛
+          //（压缩尺寸随内容与视口变，拿 20KB 当闸会造成「功能绿、证据红」的假红）。
+          const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+          assert.ok(buf.subarray(0, 8).equals(PNG_SIGNATURE),
+            `回拷的文件不是 PNG（前 8 字节 ${buf.subarray(0, 8).toString('hex')}）：${SHOT_HOST}`);
+          console.log(`[login-case-e2e] 证据截图：${SHOT_HOST}（${buf.length} 字节）`);
         }
       } finally {
         try {
@@ -559,8 +566,16 @@ test('login/email case-insensitive live-stack acceptance (#1011)', { timeout: 30
             method: 'DELETE',
             cookies: adminCookies,
           });
-          assert.ok(deleted.status === 204 || deleted.status === 202,
-            `删除测试账号失败：${statusMessage(deleted)}`);
+          // 返回码不是「两个都行」：`http.js:2517-2519` 的契约是**排了下线才 202**，
+          // 没排就 204。本腿建的号带 onboarding 行 ⇒ 按契约必须 202 + 带 offboarding 回执；
+          // 收 204 会把「只停用、没排下线」这一回归放过去（资源留在原地，腿照样绿）。
+          // 首步与状态是真机实测值：`{"state":"pending","step":"disable-user"}`。
+          assert.equal(deleted.status, 202,
+            `测试账号带 onboarding 资源，删除必须排下线并返 202（返 204 = 没排下线）：${statusMessage(deleted)}`);
+          assert.equal(deleted.json?.offboarding?.state, 'pending',
+            `下线任务没排队（缺 offboarding.state=pending）：${JSON.stringify(deleted.json)}`);
+          assert.equal(deleted.json?.offboarding?.step, 'disable-user',
+            `下线任务首步不是 disable-user：${JSON.stringify(deleted.json?.offboarding)}`);
         }
         const afterDelete = await requestJson('/api/admin/users', { cookies: adminCookies });
         assert.equal(afterDelete.status, 200, `删除后用户列表回读失败：${statusMessage(afterDelete)}`);
