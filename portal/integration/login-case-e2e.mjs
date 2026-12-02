@@ -26,6 +26,9 @@ const PASSWORD_FILE_CANDIDATES = (process.env.ADMIN_PASSWORD_FILE
   .map((file) => file.replace(/^~/, os.homedir()));
 const PASSWORD_FILE_HINT = PASSWORD_FILE_CANDIDATES.join(' 或 ');
 const UI_ENABLED = process.env.E2E_UI === '1';
+// E2E_SHOT=<宿主机路径> ⇒ 浏览器腿把 PNG 回拷到该路径（只在真机跑时用；不进 CI，CI 无浏览器）。
+const SHOT_HOST = process.env.E2E_SHOT ? path.resolve(process.env.E2E_SHOT) : '';
+const SHOT_REMOTE_BASE = `/tmp/login-case-e2e-shot-${process.pid}-${crypto.randomBytes(4).toString('hex')}.png`;
 const UI_SOFT = uiSoft();
 const PW_CONTAINER = process.env.PLAYWRIGHT_CONTAINER || 'erix_station_playwright';
 const PW_MODULE = '/app/node_modules/playwright/index.mjs';
@@ -245,6 +248,16 @@ try {
     return button && !button.disabled;
   }, null, { timeout: 10000 });
   report.confirmEnabledAfter = !(await confirm.isDisabled());
+  // 证据产物（可选）：断言全过之后拍一张，喂给「看图」这一腿（playwright → 截图 → vision）。
+  // 截图失败**不算产品红**：它是证据不是判据，拍不到就如实记 shotError。
+  if (cfg.shotRemote) {
+    try {
+      await page.screenshot({ path: cfg.shotRemote });
+      report.shot = cfg.shotRemote;
+    } catch (shotError) {
+      report.shotError = String(shotError && shotError.message || shotError).split('\n')[0].slice(0, 200);
+    }
+  }
 } catch (error) {
   report.fatal = String(error && error.message || error).split('\n')[0].slice(0, 400);
 } finally {
@@ -483,6 +496,7 @@ test('login/email case-insensitive live-stack acceptance (#1011)', { timeout: 30
         login,
         upperLogin: login.toUpperCase(),
         hostResolverRules: HOST_RESOLVER_RULES,
+        ...(SHOT_HOST ? { shotRemote: SHOT_REMOTE_BASE } : {}),
       };
       let cleanupError = null;
       try {
@@ -504,9 +518,16 @@ test('login/email case-insensitive live-stack acceptance (#1011)', { timeout: 30
         assert.equal(report.confirmDisabledBefore, true, '确认框未输入时删除按钮应禁用');
         assert.equal(report.confirmationValue, login.toUpperCase(), '确认框应逐字填入全大写 login');
         assert.equal(report.confirmEnabledAfter, true, '输入全大写 login 后确认删除按钮应可用');
+        if (SHOT_HOST) {
+          assert.equal(report.shotError, undefined, `浏览器没拍出截图：${report.shotError}`);
+          dockerRun(['cp', `${PW_CONTAINER}:${SHOT_REMOTE_BASE}`, SHOT_HOST], { timeout: 30_000 });
+          const size = fs.statSync(SHOT_HOST).size;
+          assert.ok(size > 20_000, `回拷的截图太小（${size} 字节），不像真渲染面：${SHOT_HOST}`);
+          console.log(`[login-case-e2e] 证据截图：${SHOT_HOST}（${size} 字节）`);
+        }
       } finally {
         try {
-          dockerRun(['exec', PW_CONTAINER, 'rm', '-f', scriptRemote, configRemote], { timeout: 15_000 });
+          dockerRun(['exec', PW_CONTAINER, 'rm', '-f', scriptRemote, configRemote, SHOT_REMOTE_BASE], { timeout: 15_000 });
         } catch (error) {
           cleanupError = error;
         }
