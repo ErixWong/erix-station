@@ -13,7 +13,7 @@ import { FORCE_PASSWORD_PATH, createRedirectBudget, restrictedNavigationDecision
 // #332/#648 / feat-261202-01：工位判据（用户面：无工位 ⇒ 守卫就地登出）。判据本体在 lib/seat.ts，这里只接线。
 import { hasNoSeat } from './lib/seat';
 // #450 A2 / feat-261202-01：host 闸（只管管理台 host，同 host 改道）+ 用户面 `/admin*` 回 `/`。判据在 lib/hostGate.ts。
-import { hostGateDecision, isAdminPath, isOnAdminHost } from './lib/hostGate';
+import { hostGateDecision, isAdminPath, isOnAdminHost, isOnUserHost } from './lib/hostGate';
 import { setRestrictedSessionListener } from './lib/restrictedSession';
 
 // #255 强制改密屏的路径：唯一真相在 lib/forcePasswordGuard.ts（守卫判据与它同处）。
@@ -229,8 +229,12 @@ export function createAppRouter(
     if (gate.action === 'rewrite') return { path: gate.path };
 
     // ② 用户面 host 上访问 `/admin*` ⇒ 回 `/`（用户面不渲染管理台，也不把人送去另一个 host）。
-    const onAdmin = isOnAdminHost(currentOrigin(), siteInfo?.adminBaseUrl);
-    if (!onAdmin && isAdminPath(to.path)) return { path: '/' };
+    //    ⚠ 只认**正面证据**（`userBaseUrl` 命中当前 host）：判不出 host 时不能把「不是管理台」当成
+    //    「就是用户面」——管理台面 `adminBaseUrl` 拿不到时那样做会把 `/admin*` 全弹走、管理台直接打不开。
+    const here = currentOrigin();
+    const onAdmin = isOnAdminHost(here, siteInfo?.adminBaseUrl);
+    const onUser = isOnUserHost(here, siteInfo?.userBaseUrl);
+    if (onUser && isAdminPath(to.path)) return { path: '/' };
 
     // ③ 首次导航探测身份（host 判定已在上面完成，不白跑；只有确认要渲染本面才花这次往返）。
     if (!auth.ready) {
@@ -253,7 +257,8 @@ export function createAppRouter(
         return { path: '/login' };
       }
       // 用户面 host 挂着无工位会话（admin 与 fde 都算）⇒ 登出（用户面每个 API 都会因缺 fde_name 报错）。
-      if (!onAdmin && hasNoSeat(auth.user)) {
+      // 同样只认正面证据（见上面 ② 的 fail-open 理由）。
+      if (onUser && hasNoSeat(auth.user)) {
         await auth.logout();
         return { path: '/login' };
       }

@@ -74,10 +74,31 @@ export function isOnAdminHost(
   currentOrigin: string | null | undefined,
   adminBaseUrl: string | null | undefined,
 ): boolean {
-  const here = parseHostname(currentOrigin);
-  const admin = parseHostname(adminBaseUrl);
-  if (here === null || admin === null) return false;
-  return here === admin;
+  return sameHostname(currentOrigin, adminBaseUrl);
+}
+
+/**
+ * 当前 origin 是否打在**用户面 host** 上（按 hostname 比较；任一侧解析不出 ⇒ `false`）。
+ *
+ * 为什么「确认是用户面」比「不是管理台」更严格（feat-261202-01 审查修正）：`/api/site` 只按面下发，
+ * 判不出 host 时（站点抖动 / 管理台面 `adminBaseUrl` 拿不到）若用 `!isOnAdminHost` 当作「在用户面」，
+ * 用户面的 `/admin*` → `/` 与「无工位登出」就会在**管理台面**误触发——管理台的所有 `/admin*` 被弹到 `/`，
+ * 整个管理台打不开。所以两条用户面规则都要求**正面证据**（`userBaseUrl` 的 hostname 命中当前 host），
+ * 判不出 ⇒ 一律 fail-open（留在原地）。
+ */
+export function isOnUserHost(
+  currentOrigin: string | null | undefined,
+  userBaseUrl: string | null | undefined,
+): boolean {
+  return sameHostname(currentOrigin, userBaseUrl);
+}
+
+/** 两个 `scheme://host[:port]` 的 hostname 是否相同（解析不出 / 空 ⇒ false）。 */
+function sameHostname(a: string | null | undefined, b: string | null | undefined): boolean {
+  const left = parseHostname(a);
+  const right = parseHostname(b);
+  if (left === null || right === null) return false;
+  return left === right;
 }
 
 /**

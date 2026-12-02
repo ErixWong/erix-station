@@ -43,6 +43,8 @@ const SEATLESS_FDE = {
 } as AuthUser;
 
 const WORKBENCH_MARKER = '[data-test="sidebar-aside"]';
+/** 用户面 host（地址栏与 `/api/site` 的 `userBaseUrl` 必须一致，守卫才认得出「这是用户面」）。 */
+const USER_ORIGIN = 'http://station.test';
 /** 工单 §二.2 点名要省下的那三趟。 */
 const WORKBENCH_FETCHES = ['/api/dirs', '/api/sessions', '/api/me/ports'];
 
@@ -54,9 +56,10 @@ function jsonResponse(status: number, body: unknown): Response {
 async function mountAppAt(initialPath: string, user: AuthUser) {
   const pinia = createPinia();
   setActivePinia(pinia);
-  // 两面严格隔离后「用户面无工位 ⇒ 就地登出」只在站点可用（有 userBaseUrl）时由守卫 ④ 判定；
-  // 这里把站点预置成**用户面**（默认地址栏 hostname 与管理台不同 ⇒ isOnAdminHost=false）。
-  useSiteStore().info = { userBaseUrl: 'http://station.test' };
+  // 两面严格隔离后「用户面无工位 ⇒ 就地登出」只在**确认是用户面**（`userBaseUrl` 的 hostname 命中当前
+  // 地址栏）时由守卫 ④ 判定——判不出 host 一律 fail-open（见 `lib/hostGate.ts` 的 `isOnUserHost`）。
+  // 所以这里站点与地址栏都假成同一个用户面 host。
+  useSiteStore().info = { userBaseUrl: USER_ORIGIN };
   const urls: string[] = [];
   vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
     const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
@@ -81,7 +84,7 @@ async function mountAppAt(initialPath: string, user: AuthUser) {
   const auth = useAuthStore();
   auth.user = user;
   auth.ready = true; // 已探测过 ⇒ 守卫不再打 /api/me（本文件只数那三趟，多不多打 /api/me 无关）
-  const router = createAppRouter(createMemoryHistory());
+  const router = createAppRouter(createMemoryHistory(), { currentOrigin: () => USER_ORIGIN });
   // A 类（夹具级订阅）：导航由**本夹具这一发 push** 触发 ⇒ 必须在 push **之前**订阅，
   // 拿到的就是这一次导航的落地地址（#473 family B：原先用例里用 vi.waitFor 墙钟轮询，默认 1000ms）。
   const landed = nextRouteLanding(router);

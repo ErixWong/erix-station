@@ -11,6 +11,7 @@ import {
   hostGateDecision,
   isAdminPath,
   isOnAdminHost,
+  isOnUserHost,
   parseHostname,
   pathOf,
   type HostGateDecision,
@@ -92,6 +93,26 @@ describe('#450 A2 hostGate：isOnAdminHost 矩阵', () => {
     expect(parseHostname('')).toBeNull();
     expect(parseHostname('station.fde.erix.vip')).toBeNull(); // 缺协议
     expect(parseHostname('ftp://admin.fde.erix.vip')).toBeNull();
+  });
+});
+
+describe('feat-261202-01：isOnUserHost 矩阵（用户面规则的正面证据）', () => {
+  it('当前 origin 是用户面 host（http 8090 / https 8443 / 隐式端口）⇒ true（只比 hostname）', () => {
+    expect(isOnUserHost(USER_BASE, USER_BASE)).toBe(true);
+    expect(isOnUserHost(USER_HTTPS, USER_BASE)).toBe(true);
+    expect(isOnUserHost('http://station.fde.erix.vip', USER_BASE)).toBe(true);
+  });
+
+  it('当前 origin 是管理台 host / 陌生 host ⇒ false', () => {
+    expect(isOnUserHost(ADMIN_ORIGIN, USER_BASE)).toBe(false);
+    expect(isOnUserHost('https://someone-else.example.com', USER_BASE)).toBe(false);
+  });
+
+  it('任一侧缺失或不可解析 ⇒ false（判不出就 fail-open，**不许**把「不是管理台」当成「就是用户面」）', () => {
+    expect(isOnUserHost(null, USER_BASE)).toBe(false);
+    expect(isOnUserHost(USER_BASE, null)).toBe(false);
+    expect(isOnUserHost(USER_BASE, undefined)).toBe(false);
+    expect(isOnUserHost(USER_BASE, 'station.fde.erix.vip')).toBe(false); // 缺协议
   });
 });
 

@@ -115,22 +115,28 @@ describe('全局路由守卫', () => {
   });
 
   it('非 admin 访问 /admin → 回工作台 /', { timeout: 20_000 }, async () => {
-    fetchMe(200, { user: FDE_USER });
-    const router = await freshRouter();
+    // 两面严格隔离：「用户面不渲染管理台」只认**正面证据**（`userBaseUrl` 命中当前 host），
+    // 所以这几条必须假成用户面 host（site 拿不到时守卫 fail-open，不替用户改道）。
+    stubApiByPath({ site: { status: 200, body: USER_SITE_BODY }, me: { status: 200, body: { user: FDE_USER } } });
+    const { router } = await freshHostRouter(USER_ORIGIN);
     await router.push('/admin');
     expect(router.currentRoute.value.path).toBe('/');
   });
 
   it('用户面 admin 访问 /admin → 也回工作台 /（两面严格隔离，用户面不渲染管理台）', { timeout: 20_000 }, async () => {
-    fetchMe(200, { user: ADMIN_USER });
-    const router = await freshRouter();
+    // 夹具用**有工位**的 admin（第 ② 类人）：无工位 admin 会先被守卫 ④ 登出到 /login（见上面 #332 那组）。
+    stubApiByPath({
+      site: { status: 200, body: USER_SITE_BODY },
+      me: { status: 200, body: { user: { ...ADMIN_USER, fde_name: 'root' } } },
+    });
+    const { router } = await freshHostRouter(USER_ORIGIN);
     await router.push('/admin');
     expect(router.currentRoute.value.path).toBe('/');
   });
 
   it('非 admin 访问任一管理台 tab → 回工作台', { timeout: 20_000 }, async () => {
-    fetchMe(200, { user: FDE_USER });
-    const router = await freshRouter();
+    stubApiByPath({ site: { status: 200, body: USER_SITE_BODY }, me: { status: 200, body: { user: FDE_USER } } });
+    const { router } = await freshHostRouter(USER_ORIGIN);
     await router.push('/admin/llm');
     expect(router.currentRoute.value.path).toBe('/');
   });
@@ -421,6 +427,15 @@ describe('#450 A2 host 闸的守卫接线（只管管理台 host）', () => {
     const { router } = await freshHostRouter(ADMIN_ORIGIN);
     expect(await router.push('/session/abc')).toBeUndefined();
     expect(router.currentRoute.value.path).toBe('/session/abc');
+  });
+
+  it('管理台 host 但判不出管理台（site 只回 userBaseUrl）⇒ /admin* 不被弹走（fail-open，不把管理台弹死）', { timeout: 20_000 }, async () => {
+    // 对应变异：把 ② 的 `onUser` 退回 `!onAdmin` ⇒ `/admin/users` 会被弹回 `/`（整个管理台打不开）。
+    stubApiByPath({ site: { status: 200, body: USER_SITE_BODY }, me: { status: 200, body: { user: ADMIN_USER } } });
+    const { router } = await freshHostRouter(ADMIN_ORIGIN);
+    expect(await router.push('/admin/users')).toBeUndefined();
+    expect(router.currentRoute.value.path).toBe('/admin/users');
+    expect(router.currentRoute.value.name).toBe('admin-users');
   });
 
   it('用户面 host + /admin/users ⇒ 回 /（用户面 host 不进 host 闸，一次都不换 host）', { timeout: 20_000 }, async () => {

@@ -1102,7 +1102,7 @@ station-portal user enable  --login <login>
 
 **错误**：非 `GET` ⇒ `405 method_not_allowed`（与 `/healthz` 同口径，**不新增错误码**）。其余情况下本端点不产生业务错误。
 
-**客户端口径（前端 `stores/site.ts` + `lib/hostGate.ts`）**：拿不到（网络 / 5xx / 超时 / 缺字段）⇒ **fail-open，不跳**（跳错方向比不跳更糟：管理台不可达时会把用户踢到死地址）；失败后缓存 30s 再重试，并发导航只发一次请求（单飞）。判据与落点见 `portal/frontend/src/lib/hostGate.ts`（纯函数，六行矩阵逐条单测）。
+**客户端口径（前端 `stores/site.ts` + `lib/hostGate.ts`）**：拿不到（网络 / 5xx / 超时 / 形状不对）⇒ **fail-open，不改道、不跳转**（判不出自己在哪个面就不替用户换地址）；失败后缓存 30s 再重试，并发导航只发一次请求（单飞）。判据与落点见 `portal/frontend/src/lib/hostGate.ts`（纯函数，四行矩阵逐条单测：不在管理台 host ⇒ `allow`、`/login` / `/change-password` ⇒ `allow`、`/admin*` ⇒ `allow`、其余 ⇒ **同 host** 改道 `/admin/users`）。用户面那一半在 `router.ts`：`#/admin*` ⇒ 回 `/`，**只认正面证据**（`userBaseUrl` 的 hostname 命中当前 host）；判不出 host 一律 fail-open（否则管理台面 `adminBaseUrl` 拿不到时会把 `/admin*` 全弹走、管理台直接打不开）。
 
 **附：请求语言（locale）——服务端下发的文案按它出语言（#803 S1）**。这一条是全请求级的通用行为（不只影响本端点），登记在此是因为它是唯一面向匿名客户端、讲「客户端怎么告知服务端自己要什么」的入口小节。谈判顺序：`Cookie: locale=`（白名单 `zh-CN` | `en`，脏值忽略）→ `Accept-Language`（按 q 值，`zh*` ⇒ `zh-CN`、`en*` ⇒ `en`，`*` 与其他语言落回）→ 缺省 `zh-CN`（**缺省必须还是 `zh-CN`**，是既有契约）。这套谈判只适用于「带得上请求头」的浏览器面；内部通道 `/api/internal/*` 的语言另有来源（按该请求所属用户的 `users.locale`，#845，见本节末段）。它决定两类**服务端拼装、随响应下发**的文案的语言：
 
