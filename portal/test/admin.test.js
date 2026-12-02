@@ -113,13 +113,9 @@ class AdminPool extends FakePool {
           .map(() => ({ '?column?': 1 })),
       };
     }
-    if (sql.includes('SELECT 1 FROM users WHERE email')) {
-      return {
-        rows: this.users
-          .filter((u) => u.email === params[0] && (!sql.includes('id <>') || u.id !== params[1]))
-          .map(() => ({ '?column?': 1 })),
-      };
-    }
+    // #1011：删了旧的 `SELECT 1 FROM users WHERE email` 分支——新 SQL 文案是
+    // `SELECT 1 FROM users WHERE lower(email) = lower($1)`，该子串已不命中（死分支）；
+    // email 占用预检统一由下面那个按小写比的 handler 接住（createUser / updateUser 两条都适配）。
     if (sql.includes('SELECT id, status FROM users WHERE fde_name')) {
       const user = this.users.find((u) => u.fde_name === params[0]);
       return { rows: user ? [{ id: user.id, status: user.status }] : [] };

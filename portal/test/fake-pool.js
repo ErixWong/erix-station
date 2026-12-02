@@ -76,6 +76,23 @@ export class FakePool {
       return { rows: [{ version: '0000_baseline' }] };
     }
 
+    // #1011：管理员开户/改号的**按名占用预检**（`SELECT 1 FROM users WHERE lower(login|email) = lower($1)`，
+    // 重激活/改号时带 `AND id <> $2`）。以前基类不建模它 ⇒ 各测试文件各自补、补不到就静默回空
+    //（= “永远不撞”，在单测里根本测不出大小写无关）。现在基类统一按小写比建模。
+    // ❗ 必须排在下面 authenticate 那条**之前**：占用查询的字面同样含 `FROM users WHERE lower(login) = lower($1)`，
+    // 晚一步就会被那条分支当“查活跃用户”接走、回错形状。
+    if (sql.includes('SELECT 1 FROM users WHERE lower(login) = lower($1)')
+        || sql.includes('SELECT 1 FROM users WHERE lower(email) = lower($1)')) {
+      const byLogin = sql.includes('lower(login)');
+      const needle = String(params[0] ?? '').toLowerCase();
+      const excludeId = params.length > 1 ? params[1] : undefined;
+      const hit = this.users.some((u) => (excludeId === undefined || u.id !== excludeId)
+        && (byLogin
+          ? typeof u.login === 'string' && u.login.toLowerCase() === needle
+          : typeof u.email === 'string' && u.email.toLowerCase() === needle));
+      return { rows: hit ? [{ '?column?': 1 }] : [] };
+    }
+
     // authenticate：按 login 查活跃用户（#1011 后 SQL 走 `lower(login) = lower($1)` ⇒ fake 同步按小写比）。
     if (sql.includes('FROM users WHERE lower(login) = lower($1)')) {
       const login = String(params[0] ?? '').toLowerCase();
@@ -712,6 +729,16 @@ export class FakePool {
     if (sql.includes('FROM tls_certificates')) {
       const rows = [...this.tlsCerts].sort((a, b) => b.uploaded_at - a.uploaded_at);
       return { rows, rowCount: rows.length };
+    }
+
+    // #1011：兵底不再对**按名（login/email）查 users** 的查询静默回空。旧写法的问题：改了 SQL 措辞
+    // （比如加 `lower()` 归一）⇒ 上面所有分支都不再命中 ⇒ 那条查询在假库里悄悄变空结果——
+    // 不报错也不红，「按名查人」这类判据就在单测里失去意义（假绿）。现在当场抛错。
+    // ❗ 范围刻意收窄到「按 login/email 归一化文案查 users」：实测把条件放宽到全部 `FROM users`
+    // 会把全量闸从 4 格红顶到 30 格（12 个文件，形状多为 `WHERE fde_name` / `WHERE id` 的既有假绿，
+    // 与 #1011 无关）——那条清理单独开单（见 issue #1011 回帖），别混进本 PR。
+    if (/\bFROM\s+users\b/i.test(sql) && /\blower\(\s*(?:u\.)?(?:login|email)\s*\)/i.test(sql)) {
+      throw new Error(`fake：未认领的按名 users 查询——SQL 文案变了就补建模分支，别放行：${sql.replace(/\s+/g, ' ').slice(0, 180)}`);
     }
 
     return { rows: [] };

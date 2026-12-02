@@ -131,8 +131,13 @@ class AdminCreateHttpPool extends FakePool {
     if (sql.includes('SELECT id, provider, enabled FROM git_hosts WHERE id')) {
       return { rows: this.gitHosts.filter((host) => host.id === params[0]) };
     }
-    if (sql.includes('SELECT 1 FROM users WHERE email')) {
-      return { rows: this.users.filter((user) => user.email === params[0]).map(() => ({ '?column?': 1 })) };
+    // #1011：占用预检在 SQL 侧走 `lower(email) = lower($1)` ⇒ 假库也按小写比（NULL 不参与）。
+    // 不改这一条，“换个大小写算不算撞”在单测里永远测不出来（不报错，只是恒不撞）。
+    if (sql.includes('SELECT 1 FROM users WHERE lower(email) = lower($1)')) {
+      const needle = String(params[0] ?? '').toLowerCase();
+      return { rows: this.users
+        .filter((user) => typeof user.email === 'string' && user.email.toLowerCase() === needle)
+        .map(() => ({ '?column?': 1 })) };
     }
     if (sql.includes('INSERT INTO fde_onboarding')) {
       const [fdeId, steps] = params;
@@ -986,7 +991,8 @@ test('KDF 队列满 → 503 kdf_busy（快速失败，不无限排队）', async
   const pool = {
     async query(sql) {
       if (sql.includes('schema_migrations')) return { rows: [{ version: '0000_baseline' }] };
-      if (sql.includes('FROM users WHERE login')) {
+      // #1011：0053 后登录查询文案变 `lower(login) = lower($1)`，旧子串已不命中。
+      if (sql.includes('FROM users WHERE lower(login) = lower($1)')) {
         await gate; // 持有 KDF 信号量，制造并发
         return {
           rows: [{ id: 'u1', login: 'alice', display_name: 'Alice', role: 'admin', fde_name: null, auth_source: 'local', status: 'active', password_hash: passwordHash }],
@@ -1480,7 +1486,7 @@ test('POST /api/ports/:id/preview-ticket：无会话 401；有会话 201 且存�
     grants,
     async query(sql, params = []) {
       if (sql.includes('schema_migrations')) return { rows: [{ version: '0000_baseline' }] };
-      if (sql.includes('FROM users WHERE login')) return { rows: [user] };
+      if (sql.includes('FROM users WHERE lower(login) = lower($1)')) return { rows: [user] };
       if (sql.includes('FROM users WHERE id') && sql.includes('totp_secret')) return { rows: [user] };
       if (sql.includes('INSERT INTO login_pending')) {
         this.pending = { user_id: user.id, token_hash: params[1], created_at: params[2], expires_at: params[3], used_at: null };
@@ -1615,7 +1621,8 @@ test('#429 登出撤销本登录会话签发的预览凭证；旧 cookie 打 for
   const pool = {
     async query(sql, params = []) {
       if (sql.includes('schema_migrations')) return { rows: [{ version: '0000_baseline' }] };
-      if (sql.includes('FROM users WHERE login')) return { rows: [{ ...user, password_hash: 'x' }] };
+      // #1011：删了这里的 `FROM users WHERE login` 假分支——本用例不登录（session 直接注入），
+      // 变异验证（保留条件、只把函数体换成 throw）证明它已不被喂到任何 SQL。
       if (sql.includes('INSERT INTO login_sessions')) {
         sessions.push({ id: `ls${sessionSeq++}`, user_id: user.id, token_hash: params[1], revoked_at: null, expires_at: new Date(Date.now() + 3.6e6), last_seen_at: new Date() });
         return { rows: [] };
@@ -1738,7 +1745,7 @@ test('#997 bootstrap 302 下发的预览 cookie 不带 Max-Age（会话 cookie�
   const pool = {
     async query(sql, params = []) {
       if (sql.includes('schema_migrations')) return { rows: [{ version: '0000_baseline' }] };
-      if (sql.includes('FROM users WHERE login')) return { rows: [{ ...user, password_hash: 'x' }] };
+      // #1011：同上——本用例也不登录，那条 login 假分支已删（变异验证过：不被喂到）。
       if (sql.includes('INSERT INTO login_sessions')) {
         sessions.push({ id: `ls${params[1]}`, user_id: user.id, token_hash: params[1], revoked_at: null, expires_at: new Date(Date.now() + 3.6e6), last_seen_at: new Date() });
         return { rows: [] };
