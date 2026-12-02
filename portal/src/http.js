@@ -1357,9 +1357,10 @@ async function routeApi(req, res, ctx, url) {
   }
 
   // ---- #450 A2：GET /api/site（公开、零秘密）----
-  // 前端要知道「用户面与管理台各自的对外 URL」（跨 host 跳转的落点），而**登录页也要用**它 ⇒ 不能要求会话。
-  // 只回这两个 URL：不含版本号 / 镜像 / host 清单 / ADMIN_IP_ALLOWLIST 等运维面信息（零秘密）。
-  // 两个值都来自既有配置（`resolvePublicBaseUrl` 的产物与 A1 的 `adminPublicBaseUrl`），handler 里**不另拼 URL**
+  // 前端要知道「本面的对外 URL」，而**登录页也要用**它 ⇒ 不能要求会话。
+  // 每面只回一个 URL（不含版本号 / 镜像 / host 清单 / ADMIN_IP_ALLOWLIST 等运维面信息 ⇒ 零秘密）：
+  //   两面严格隔离——用户面拿不到管理台地址、管理台拿不到用户面地址，这是设计，不是降级。
+  // 值都来自既有配置（`resolvePublicBaseUrl` 的产物与 A1 的 `adminPublicBaseUrl`），handler 里**不另拼 URL**
   // ——拼第二套就一定会与 agentd 拿到的 base URL / 预览 URL 漂移。
   // 两个入口都可达：管理台入口侧靠 routes.js 的 `admin-auth` 允许面 + `admin-deny-api` 的排除列表
   //（两份列表严格互补，`portal/test/routes.test.js` 用规则求值器钉住「/api/site 命中 admin-auth 而非 deny」）。
@@ -1367,13 +1368,17 @@ async function routeApi(req, res, ctx, url) {
     if (req.method !== 'GET') {
       throw new HttpError(405, 'method_not_allowed', 'method not allowed');
     }
+    const adminHostname = baseUrlHostname(config.adminPublicBaseUrl);
+    if (adminHostname && requestHostname(req) === adminHostname) {
+      // 管理台面：只回 adminBaseUrl（单键）。管理台不知道、也不需要知道用户面地址。
+      return sendJson(res, 200, { adminBaseUrl: config.adminPublicBaseUrl });
+    }
+    // 用户面（含判不出 host 的直连 / 测试桩 ⇒ requestHostname 为 null）：只回 userBaseUrl（单键），
+    // **跟随请求入口**（2026-11-06 真机：从 https:8443 进来却被告知用户面在 `http://…:8090` ⇒ 从 https 掉回 http）。
+    // 只在「请求确实打在用户面 host 上」时才跟随，否则退回配置（不拿别的 host 去拼用户面 URL）。
     return sendJson(res, 200, {
-      // `userBaseUrl` **跟随请求入口**（2026-11-06 真机：从 https:8443 进来却被告知用户面在
-      // `http://…:8090`，于是「回工作台」把人从 https 送回 http）。只在「请求确实打在用户面 host 上」
-      // 时才跟随；管理台 host 来问时仍报配置值（它不知道用户平时用哪个入口）。
-      userBaseUrl: entryBaseFromRequest(req, { expectHost: configuredUserHostname(config.portalPublicBaseUrl) })
+      userBaseUrl: entryBaseFromRequest(req, { expectHost: baseUrlHostname(config.portalPublicBaseUrl) })
         ?? config.portalPublicBaseUrl,
-      adminBaseUrl: config.adminPublicBaseUrl,
     });
   }
 
@@ -6093,13 +6098,32 @@ async function handleForwardAuth(req, res, ctx) {
  * `expectHost` 给了就只在「请求确实打在这个 host 上」时才跟随——管理台 host 问
  * 「用户面在哪」时不能拿管理台的 host 去拼用户面 URL。
  */
-/** 配置里的用户面 hostname（解析不出来 ⇒ null，`entryBaseFromRequest` 就不做 host 校验）。 */
-function configuredUserHostname(publicBaseUrl) {
+/** base URL 的 hostname（解析不出来 ⇒ null；用于 host 比较与 `entryBaseFromRequest` 的 host 校验）。 */
+function baseUrlHostname(baseUrl) {
   try {
-    return new URL(publicBaseUrl).hostname;
+    return new URL(baseUrl).hostname;
   } catch {
     return null;
   }
+}
+
+/**
+ * 取请求所打在的 hostname：`X-Forwarded-Host` 优先、其次 `Host`；取第一个值、剥端口、小写。
+ * 与 `entryBaseFromRequest` 不同——这里不依赖 `X-Forwarded-Proto`，只要知道「请求打在哪个 host」即可判面。
+ * 拿不到（直连测试桩没 Host）⇒ null。
+ *
+ * 可信边界（#1018 评审 minor 的答复，不改行为）：这两个头只决定「回哪一个键」，伪造它最多多拿一个
+ * **本面之外**的 base URL。公共入口上 Traefik **不信任**入站 `X-Forwarded-*`（`deploy/traefik/traefik.yml`
+ * 头注与 `docs/design/topology.md` §「public entryPoint 不配 forwardedHeaders.insecure」），它会按真实
+ * `Host` 重写这些头 ⇒ 公网请求无法用伪造头翻面。能伪造的只剩「直连 portal 的发布端口」的调用方，
+ * 而那个端口只发布在宿主回环（`deploy/docker-compose.yml`）—— 本来就在宿主上，不构成对 FDE 用户的暴露。
+ */
+function requestHostname(req) {
+  const pick = (v) => (typeof v === 'string' ? v.split(',')[0].trim() : '');
+  const host = pick(req.headers['x-forwarded-host']) || pick(req.headers.host);
+  if (!host) return null;
+  const hostname = /^\[/.test(host) ? host.slice(0, host.indexOf(']') + 1) : host.split(':')[0];
+  return hostname ? hostname.toLowerCase() : null;
 }
 
 function entryBaseFromRequest(req, { expectHost = null } = {}) {

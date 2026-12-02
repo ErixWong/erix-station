@@ -167,19 +167,24 @@ describe('LoginView 交互', () => {
     expect(auth.pendingToken).toBeNull();
   });
 
-  it('平台管理员直通：跳到 /admin/users（afterLoginRoute + 默认管理台路由）', async () => {
-    vi.stubGlobal('fetch', fetchMock(() => jsonResponse(200, { status: 'authenticated', user: ADMIN_USER })));
-    const { wrapper, router } = await mountLogin();
+  it('用户面 + 无工位 admin 登录 ⇒ 就地登出、不进管理台（两面严格隔离，用户面不渲染管理台）', async () => {
+    // 判面只认**正面证据**（`userBaseUrl` 的 hostname 命中当前地址栏）⇒ 这里把 /api/site 假成
+    // 「就是当前这个 origin 的用户面」。ADMIN_USER 无工位 ⇒ guardEntryRole() 就地 logout + 提示，
+    // 且不执行 `router.replace(loginRedirect())` ⇒ 停在登录页。
+    vi.stubGlobal('fetch', fetchMock((url) => {
+      if (url.includes('/api/site')) return jsonResponse(200, { userBaseUrl: window.location.origin });
+      if (url.includes('/api/auth/logout')) return jsonResponse(204, {});
+      return jsonResponse(200, { status: 'authenticated', user: ADMIN_USER });
+    }));
+    const { wrapper, router, auth } = await mountLogin();
     await wrapper.find('#loginName').setValue('root');
     await wrapper.find('#loginPass').setValue('secret');
     await wrapper.find('form').trigger('submit.prevent');
     await flushPromises();
-    // B 类（实测结论，不是投机）：本例的提交**根本不产生导航** —— 桩把每个 URL（含 /api/site）都回成
-    // 同一个 body ⇒ isAdminEntry 为假，而 ADMIN_USER 是无工位管理员 ⇒ LoginView 的 guardEntryRole()
-    // 就地 logout 并 return false，`router.replace(loginRedirect())` 那行走不到。而 /admin/users 早在
-    // 夹具那次**已 await** 的导航里就落地了（/login 已登录 ⇒ 守卫改写 / ⇒ #332 再改写 /admin/users）。
-    // ⇒ 拿 nextRouteLanding 订阅会永远等不到（实测 5000ms 超时），直接断言当前路由才是这里的显式判据。
-    expect(router.currentRoute.value.path).toBe('/admin/users');
+    // 精确断言：停在 /login（不是「不是 /admin/users」这种弱断言）
+    expect(router.currentRoute.value.path).toBe('/login');
+    expect(auth.user).toBeNull();
+    expect(wrapper.find('#loginName').exists()).toBe(true); // 仍停在登录页
   });
 
   it('语言切换到 English：登录页文案全量变英文并持久化', async () => {
@@ -462,7 +467,8 @@ describe('#449 TOTP 分支未被改动', () => {
 // 管理台登录页并要求再登录一次。不解释一句，用户看到的就是「我明明刚登录过」。
 // ---------------------------------------------------------------------------
 describe('LoginView 入口提示（管理台 vs 工作台）', () => {
-  const SITE = { userBaseUrl: 'http://station.fde.erix.vip:8090', adminBaseUrl: 'https://admin.fde.erix.vip:9443' };
+  // 按面下发：管理台面只回 adminBaseUrl（严格解析下双键/缺键都算不可用）
+  const SITE = { adminBaseUrl: 'https://admin.fde.erix.vip:9443' };
 
   function stubSite() {
     vi.stubGlobal('fetch', fetchMock((url) => (
@@ -474,7 +480,7 @@ describe('LoginView 入口提示（管理台 vs 工作台）', () => {
     const original = window.location;
     Object.defineProperty(window, 'location', {
       configurable: true,
-      value: { ...original, hostname },
+      value: { ...original, hostname, origin: `${original.protocol}//${hostname}` },
     });
     try {
       return await fn();
@@ -483,7 +489,7 @@ describe('LoginView 入口提示（管理台 vs 工作台）', () => {
     }
   }
 
-  it('管理台 host ⇒ 显示入口提示 + 工作台链接（href 就是 /api/site 的 userBaseUrl）', async () => {
+  it('管理台 host ⇒ 显示入口提示（不含任何跨面链接：两面严格隔离）', async () => {
     stubSite();
     const wrapper = await withHostname('admin.fde.erix.vip', async () => {
       const { wrapper } = await mountLogin();
@@ -494,7 +500,7 @@ describe('LoginView 入口提示（管理台 vs 工作台）', () => {
     expect(notice.exists()).toBe(true);
     expect(notice.text()).toContain('管理台入口');
     expect(notice.text()).toContain('互不相通');
-    expect(notice.find('a').attributes('href')).toBe(SITE.userBaseUrl);
+    expect(notice.find('a').exists()).toBe(false); // 提示里不再有「前往 FDE 工作台 →」链接
   });
 
   it('用户面 host ⇒ **不显示**入口提示（工作台登录页不该有这段话）', async () => {
@@ -521,11 +527,12 @@ describe('LoginView 入口提示（管理台 vs 工作台）', () => {
 // 2026-11-06（真机环）：管理台 host 上用 **FDE 账号** 登录 ⇒ 会话 cookie 种在管理台 host（host-only），
 // 而 FDE 落地页 `/` 在用户面 ⇒ 跳过去 401 ⇒ 回登录页 ⇒ 来回重定向。修法：登录页直接拦住 + 说清楚。
 describe('LoginView 管理台入口拒绝非管理员（真机环回归）', () => {
-  const SITE = { userBaseUrl: 'http://station.fde.erix.vip:8090', adminBaseUrl: 'https://admin.fde.erix.vip:9443' };
+  // 按面下发：管理台面只回 adminBaseUrl
+  const SITE = { adminBaseUrl: 'https://admin.fde.erix.vip:9443' };
 
   async function withHostname<T>(hostname: string, fn: () => Promise<T>): Promise<T> {
     const original = window.location;
-    Object.defineProperty(window, 'location', { configurable: true, value: { ...original, hostname } });
+    Object.defineProperty(window, 'location', { configurable: true, value: { ...original, hostname, origin: `${original.protocol}//${hostname}` } });
     try { return await fn(); } finally { Object.defineProperty(window, 'location', { configurable: true, value: original }); }
   }
 
@@ -588,18 +595,18 @@ describe('LoginView 管理台入口拒绝非管理员（真机环回归）', () 
   });
 });
 
-// 2026-11-06（真机蹦极，用户报「8443 登录进去在 admin console 来回跳」）：
-// **无工位管理员**（role=admin + fde_name 空）在用户面登录 ⇒ 他在这里没有任何可用功能（#332 会把
-// 每条工作台路径改写到管理台），而两个 host 的会话互不相通 ⇒ 让他登录成功再跳过去 = 登录两次 +
-// 两个入口之间来回。修法：直接说清「去管理台登录」并撤掉这个用不上的会话。
-describe('LoginView 用户面拒绝无工位管理员（真机蹦极回归）', () => {
-  const SITE = { userBaseUrl: 'http://station.fde.erix.vip:8090', adminBaseUrl: 'https://admin.fde.erix.vip:9443' };
+// 2026-11-06（真机蹦极）+ feat-261202-01：**无工位账号**（fde_name 空，admin 或 fde 都算）在用户面
+// 登录 ⇒ 他在这里没有任何可用功能，而两面严格隔离（用户面拿不到管理台地址）⇒ 直接撤掉会话、
+// 给一句不带管理台 URL 的提示，不跳转。
+describe('LoginView 用户面拒绝无工位账号（真机蹦极回归）', () => {
+  const SITE = { userBaseUrl: 'http://station.fde.erix.vip:8090' };
   const SEATLESS_ADMIN = { ...ADMIN_USER, fde_name: null };
+  const SEATLESS_FDE = { ...FDE_USER, id: 'u4', login: 'carol', display_name: 'Carol', fde_name: '' };
   const ADMIN_WITH_SEAT = { ...ADMIN_USER, fde_name: 'ops' };
 
   async function withHostname<T>(hostname: string, fn: () => Promise<T>): Promise<T> {
     const original = window.location;
-    Object.defineProperty(window, 'location', { configurable: true, value: { ...original, hostname } });
+    Object.defineProperty(window, 'location', { configurable: true, value: { ...original, hostname, origin: `${original.protocol}//${hostname}` } });
     try { return await fn(); } finally { Object.defineProperty(window, 'location', { configurable: true, value: original }); }
   }
 
@@ -621,18 +628,82 @@ describe('LoginView 用户面拒绝无工位管理员（真机蹦极回归）', 
     });
   }
 
-  it('用户面 + 无工位管理员 ⇒ 提示 + 指向管理台的链接 + **不跳转**', async () => {
+  it('用户面 + 无工位管理员 ⇒ 提示（含「没有工位」、不含任何管理台链接）+ 不跳转', async () => {
     const wrapper = await loginAs(SEATLESS_ADMIN);
     const err = wrapper.find('[data-test="login-entry-role-error"]');
     expect(err.exists()).toBe(true);
     expect(err.text()).toContain('没有工位');
-    expect(err.find('a').attributes('href')).toBe(SITE.adminBaseUrl);
+    expect(err.find('a').exists()).toBe(false); // 两面严格隔离：提示里不得出现管理台链接
     expect(wrapper.find('#loginName').exists()).toBe(true); // 仍停在登录页
+  });
+
+  it('用户面 + 无工位 fde ⇒ 同样被拦（提示 + 不跳转）', async () => {
+    const wrapper = await loginAs(SEATLESS_FDE);
+    expect(wrapper.find('[data-test="login-entry-role-error"]').exists()).toBe(true);
+    expect(wrapper.find('#loginName').exists()).toBe(true);
   });
 
   it('用户面 + **有工位**的管理员 ⇒ 不拦（他确实能用工位）', async () => {
     const wrapper = await loginAs(ADMIN_WITH_SEAT);
     expect(wrapper.find('[data-test="login-entry-role-error"]').exists()).toBe(false);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// feat-261202-01 评审 blocker：判面只认**正面证据**（`userBaseUrl` 命中当前 host）。
+// 面未知时（`/api/site` 不可用 / 回了对面的形状）**不许**把管理台的无工位管理员当用户面用户登出——
+// 管理台最常见的账号就是「无工位 admin」，误拦等于管理台登不进去。
+// ---------------------------------------------------------------------------
+describe('LoginView 判不出面 ⇒ 放行（fail-open，不误伤管理台的无工位管理员）', () => {
+  const SEATLESS_ADMIN = { ...ADMIN_USER, fde_name: null };
+
+  async function withHostname<T>(hostname: string, fn: () => Promise<T>): Promise<T> {
+    const original = window.location;
+    Object.defineProperty(window, 'location', {
+      configurable: true,
+      value: { ...original, hostname, origin: `${original.protocol}//${hostname}` },
+    });
+    try { return await fn(); } finally { Object.defineProperty(window, 'location', { configurable: true, value: original }); }
+  }
+
+  async function loginOnAdminHost(siteResponse: () => Response) {
+    vi.stubGlobal('fetch', fetchMock((url) => {
+      if (url.includes('/api/site')) return siteResponse();
+      if (url.includes('/api/auth/login')) return jsonResponse(200, { status: 'authenticated', user: SEATLESS_ADMIN });
+      if (url.includes('/api/auth/logout')) return jsonResponse(204, {});
+      return jsonResponse(404, {});
+    }));
+    return withHostname('admin.fde.erix.vip', async () => {
+      const { wrapper, router, auth } = await mountLogin();
+      await flushPromises();
+      await wrapper.find('#loginName').setValue('root');
+      await wrapper.find('#loginPass').setValue('pw');
+      await wrapper.find('form').trigger('submit.prevent');
+      await flushPromises();
+      return { wrapper, router, auth };
+    });
+  }
+
+  it('/api/site 不可用（500）+ 无工位 admin ⇒ 正常登录（不登出、不报错）', async () => {
+    const { wrapper, auth } = await loginOnAdminHost(() => jsonResponse(500, {}));
+    expect(wrapper.find('[data-test="login-entry-role-error"]').exists()).toBe(false);
+    expect(auth.user).not.toBeNull();
+  });
+
+  it('/api/site 回用户面形状（判不出管理台）+ 无工位 admin ⇒ 正常登录', async () => {
+    const { wrapper, auth } = await loginOnAdminHost(
+      () => jsonResponse(200, { userBaseUrl: 'http://station.fde.erix.vip:8090' }),
+    );
+    expect(wrapper.find('[data-test="login-entry-role-error"]').exists()).toBe(false);
+    expect(auth.user).not.toBeNull();
+  });
+
+  it('正面证据那一格：adminBaseUrl 命中当前 host + 无工位 admin ⇒ 正常登录（管理台的本职）', async () => {
+    const { wrapper, auth } = await loginOnAdminHost(
+      () => jsonResponse(200, { adminBaseUrl: 'https://admin.fde.erix.vip:9443' }),
+    );
+    expect(wrapper.find('[data-test="login-entry-role-error"]').exists()).toBe(false);
+    expect(auth.user).not.toBeNull();
   });
 });
 

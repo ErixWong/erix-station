@@ -13,6 +13,9 @@ import { useRoute, useRouter } from 'vue-router';
 import { useI18n } from 'vue-i18n';
 import { useAuthStore, afterLoginRoute, type LoginSecondFactor } from '../stores/auth';
 import { useSiteStore } from '../stores/site';
+import { hasNoSeat } from '../lib/seat';
+// feat-261202-01：判「这是不是用户面」只认**正面证据**（`userBaseUrl` 命中当前 host），与 router 同一口径。
+import { isOnUserHost } from '../lib/hostGate';
 import LocaleSwitch from '../components/LocaleSwitch.vue';
 
 const { t } = useI18n();
@@ -23,7 +26,7 @@ const site = useSiteStore();
 
 // 2026-11-06：**入口提示**。管理台是独立 host（`admin.<伞域>:9443`），而登录 cookie 是 host-only 的
 // （`#6` 的隔离设计）⇒ 「在用户面登录了管理员账号」会被送到这里、且**还要再登录一次**。
-// 不解释一句，用户看到的就是「我明明刚登录过，怎么又让我登」。判据只读 `/api/site` 的两个公开 URL，
+// 不解释一句，用户看到的就是「我明明刚登录过，怎么又让我登」。判据只读 `/api/site` 的管理台公开 URL，
 // 拿不到就不显示（fail-open，与 host 闸同口径）。
 const isAdminEntry = computed(() => {
   const base = site.info?.adminBaseUrl;
@@ -34,8 +37,14 @@ const isAdminEntry = computed(() => {
     return false;
   }
 });
-const userEntryUrl = computed(() => (typeof site.info?.userBaseUrl === 'string' ? site.info.userBaseUrl : null));
-const adminEntryUrl = computed(() => (typeof site.info?.adminBaseUrl === 'string' ? site.info.adminBaseUrl : null));
+/**
+ * 「这是用户面」的**正面证据**（`userBaseUrl` 的 hostname 命中当前地址栏）。
+ *
+ * 为什么不写成「不是管理台 ⇒ 就是用户面」（feat-261202-01 评审 blocker）：`/api/site` 只按面下发，
+ * 管理台面拿不到 `adminBaseUrl` 时（端点抖动 / 形状不对）`isAdminEntry` 也为假，那种写法会把
+ * **管理台的无工位管理员**当成用户面用户登出——管理台最常见的账号直接登不进来。判不出就放行（fail-open）。
+ */
+const onUserFace = computed(() => isOnUserHost(window.location.origin, site.info?.userBaseUrl));
 void site.ensureSite();
 
 // 2026-11-06（真机环）：**管理台入口只接受管理员**。
@@ -45,6 +54,8 @@ void site.ensureSite();
 const entryRoleError = ref('');
 async function guardEntryRole(): Promise<boolean> {
   if (!auth.user) return true;
+  // 判面要先有站点信息（`ensureSite` 永不抛、已有值时不发请求；失败 ⇒ null ⇒ 面未知 ⇒ 下面两条都不动作）。
+  await site.ensureSite();
   // ① 管理台入口：只接受管理员（否则会话种在管理台 host，而 FDE 落地页在用户面 ⇒ 立刻 401 被踢回）。
   if (isAdminEntry.value) {
     if (auth.user.role === 'admin') return true;
@@ -53,10 +64,10 @@ async function guardEntryRole(): Promise<boolean> {
     entryRoleError.value = message; // logout 之后设，免得被它清掉
     return false;
   }
-  // ② 用户面：**没有工位的管理员**在这里没有任何可用功能（#332 会把每条工作台路径都改写到管理台），
-  //   而两个 host 的会话互不相通 ⇒ 让他登录成功再跳过去，等于让他登录两次、还要在两个入口之间来回。
-  //   直接说清楚「去管理台登录」，并把这个用不上的会话撤掉。
-  if (auth.user.role === 'admin' && !auth.user.fde_name) {
+  // ② 用户面：**无工位**（admin 与 fde 都算，#648）在这里没有任何可用功能（工作台每条 API 都会因缺
+  //   fde_name 而 500/400）。两面严格隔离 ⇒ 不再把他送去管理台，只登出 + 一句**不带管理台地址**的提示。
+  //   ⚠ 只在**确认是用户面**时执行（评审 blocker）：面未知时放行，否则管理台的无工位管理员会被误登出。
+  if (onUserFace.value && hasNoSeat(auth.user)) {
     const message = t('login.workbenchEntrySeatlessAdmin');
     await auth.logout();
     entryRoleError.value = message;
@@ -200,11 +211,9 @@ onUnmounted(stopCooldownTicker);
         <!-- 入口提示（2026-11-06）：管理台入口 + 工作台入口是两个登录态，说清楚免得「刚登录又要登录」 -->
         <p v-if="isAdminEntry" data-test="login-entry-notice" class="mb-3 rounded-md bg-black/[0.03] px-3 py-2 text-xs leading-relaxed text-black/60">
           {{ t('login.adminEntryNotice') }}
-          <a v-if="userEntryUrl" :href="userEntryUrl" class="underline hover:text-black">{{ t('login.adminEntryWorkbench') }}</a>
         </p>
         <p v-if="entryRoleError" data-test="login-entry-role-error" class="syserr mb-3 text-xs" role="alert">
           {{ entryRoleError }}
-          <a v-if="!isAdminEntry && adminEntryUrl" :href="adminEntryUrl" class="underline">{{ t('login.goToAdminConsole') }}</a>
         </p>
 
         <!-- 第一步：login + password -->

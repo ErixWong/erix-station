@@ -1044,7 +1044,7 @@ station-portal user enable  --login <login>
 | `POST /api/auth/logout` | 登出永远可达：不想改密的人至少能换账号/退出；挡住它会把人钉在一个自己进不去的会话里 |
 | `POST /api/auth/login`、`POST /api/auth/login/totp`、`POST /api/auth/login/email-code`、`POST /api/auth/login/email-code/resend` | 登录的三个第二步与重发不得被挡（§2.2/§2.3/§2.3a/§2.3b）：第一步此刻还没有会话，本门对无会话请求本就无效；列进来是防「受限用户重新登录」被自己的旧会话形状误伤（受限账号的旧 cookie 会跟着新登录请求一起发出），也让清单与 §0.1 端点表对齐 |
 | `POST /api/login`、`POST /api/logout`（**旧路径**）| ⚠ **新旧两条都覆盖**：`POST /api/login → 307 → /api/auth/login`（§0.1）这对重写在本门**之后**，所以旧路径**确实会走到本门**（不是「到不了所以不用列」）。不列，一个还带着旧会话 cookie 的受限用户连「重新登录」「退出」这两个动作本身都会被 403 锁死 |
-| `GET /api/site` | #450 A2 的 host 信息端点（§2.12）**本身就是公开端点**（无会话也 200、只回两个对外 base URL），拿「欠不欠改密」去挡它不自洽；而它被挡的后果不是 403 而是**静默降级**——前端路由守卫把「site 不可用」当成 fail-open（不跨 host 跳），于是受限会话在错的 host 上照样渲染出一片 404 的页面 |
+| `GET /api/site` | #450 A2 的 host 信息端点（§2.12）**本身就是公开端点**（无会话也 200、只回**本面那一个**对外 base URL），拿「欠不欠改密」去挡它不自洽；而它被挡的后果不是 403 而是**静默降级**——前端路由守卫把「site 不可用」当成 fail-open（不改道、不跳转），于是受限会话在错的 host 上照样渲染出一片 404 的页面 |
 | `* /api/forward-auth` | ⚠ **本单最大的雷**：Traefik forwardAuth 回调（§2.7）。`routes.js` 的 `authRequestHeaders` 白名单带 `Cookie` ⇒ 浏览器 cookie 会原样进这条回调；而它的语义是「这片预览该不该放行」，被门挡成 403 `password_change_required` 时 **Traefik 只把它当成认证失败** ⇒ 该用户 `*.fde.<base>` 名下**全部**预览端口一起挂，而他要改的只是口令 |
 | `* /api/internal/*`（前缀）| 容器 → portal（§9）：per-container Bearer token 鉴权、**不带登录 cookie**，改密状态与它无关（与 #234 的豁免同一批理由）|
 
@@ -1067,35 +1067,42 @@ station-portal user enable  --login <login>
 
 **残余风险**：① 前端未交付 ⇒ 被代设口令的用户目前只能靠 API 自己改密（§2.6a），若忘了这一步会以为自己被锁死；② 门只覆盖 `/api/*`，**不覆盖**已经签出去的预览 ticket / 预览 cookie（§2.8）——受限用户手上已有的预览 cookie 在 TTL 内照样能用，这与「预览归预览、门户归门户」的既有口径一致，本单不收紧。
 
-### 2.12 `GET /api/site`（#450 A2：两个入口的对外 URL，**公开、零秘密**）
+### 2.12 `GET /api/site`（#450 A2 / feat-261202-01：**按面下发**的对外 URL，**公开、零秘密、两面互不暴露**）
 
-**要治的是什么**：#450 的 A1 把**边缘**隔离做实了（用户入口 `/api/admin/*` ⇒ 404、管理台入口除白名单外的 `/api/*` ⇒ 404，见 [`../deploy/edge-routing.md`](../deploy/edge-routing.md) §2），但**前端还不知道自己在哪个 host 上**：SPA 是同一份、hash 路由不变，两个 host 都把它发下去。于是「在用户 host 上打开 `#/admin/users`」的观感是「页面在、API 全 404」。A2 只做一件事：**发现自己在错的 host 上就跳到对的 host**——而跳转落点必须先知道「两个 host 各自的对外 URL」，本端点就是那个唯一来源。
+**要治的是什么**：#450 的 A1 把**边缘**隔离做实了（用户入口 `/api/admin/*` ⇒ 404、管理台入口除白名单外的 `/api/*` ⇒ 404，见 [`../deploy/edge-routing.md`](../deploy/edge-routing.md) §2），但**前端还不知道自己在哪个 host 上**：SPA 是同一份、hash 路由不变，两个 host 都把它发下去。于是「在用户 host 上打开 `#/admin/users`」的观感是「页面在、API 全 404」。A2 只做一件事：**让每个 host 只服务一个应用、彼此严格隔离**——本端点按**请求 host** 只下发「这一面」的对外 URL（用户面 `userBaseUrl`、管理台面 `adminBaseUrl`），前端据此判定「我在不在管理台 host」：不在 ⇒ 用户面对 `#/admin*` 直接回 `/`；在 ⇒ 管理台面上把非管理台路径**同 host 路由改道** `/admin/users`。**不再有跨 host 跳转**，两面**互不暴露对方地址**（用户面拿不到管理台 URL 是**设计**，不是降级）。
 
 **请求**：`GET /api/site`（无参数、无 body）。
 
-**响应** `200 application/json`：
+**响应** `200 application/json`——**按面下发，只含一个键**（两面严格隔离、互不暴露对方地址）：
+
+- 用户面（请求 host ≠ `config.adminPublicBaseUrl` 的 host）：
 
 ```json
-{
-  "userBaseUrl": "http://station.fde.erix.vip:8090",
-  "adminBaseUrl": "https://admin.fde.erix.vip:9443"
-}
+{ "userBaseUrl": "http://station.fde.erix.vip:8090" }
 ```
+
+- 管理台面（请求 host = `config.adminPublicBaseUrl` 的 host）：
+
+```json
+{ "adminBaseUrl": "https://admin.fde.erix.vip:9443" }
+```
+
+判面只看请求 host（`X-Forwarded-Host` 优先、其次 `Host`，取第一个值、剥端口、小写）；判不出 host 的直连与测试桩按**用户面**处理。
 
 | 字段 | 语义 | 来源（**不新增配置项**） |
 |---|---|---|
-| `userBaseUrl` | 用户面（`station.<伞域>`）的对外 base URL，`scheme://host[:port]` | `config.portalPublicBaseUrl`，即 `resolvePublicBaseUrl()` 的产物——**就是今天喂给 agentd 的 `ERIX_STATION_BASE_URL` 那一个**（§9），前端/容器/预览 URL 共用同一口径 |
-| `adminBaseUrl` | 管理台（`admin.<伞域>:9443`）的对外 base URL | `config.adminPublicBaseUrl`（A1 的 `resolveAdminPublicBaseUrl`：`https://<adminHost>[:<adminPort>]`，**443 时不带端口**，与 websecure 分支同口径） |
+| `userBaseUrl` | 用户面（`station.<伞域>`）的对外 base URL，`scheme://host[:port]` | `config.portalPublicBaseUrl`，即 `resolvePublicBaseUrl()` 的产物——**就是今天喂给 agentd 的 `ERIX_STATION_BASE_URL` 那一个**（§9），前端/容器/预览 URL 共用同一口径；**只在用户面下发**，管理台面不出现本键 |
+| `adminBaseUrl` | 管理台（`admin.<伞域>:9443`）的对外 base URL | `config.adminPublicBaseUrl`（A1 的 `resolveAdminPublicBaseUrl`：`https://<adminHost>[:<adminPort>]`，**443 时不带端口**，与 websecure 分支同口径）；**只在管理台面下发**，用户面不出现本键 |
 
 **三条口径（都写进了单测）**：
 
 1. **公开**：无 session cookie 也 `200`。登录页在**跳转之前**就要用它（否则「在管理台 host 上不知道自己是管理台」= 死锁），所以它不可能要求会话。同理它也在 #255 受限会话门的放行清单里（§2.11a）：公开端点拿「欠不欠改密」去挡，既不自洽，后果又只是**静默降级**（前端 host 闸 fail-open）。
-2. **零秘密**：响应键集合**恰好两个**（`portal/test/http.test.js` 逐字钉住）。不回版本号、镜像、host 清单、`ADMIN_IP_ALLOWLIST` 或任何运维面信息——这个端点对匿名访问者可见，多一个字段就是多一条信息泄露面。
+2. **零秘密 + 严格隔离**：响应**按面下发、只含一个键**——用户面键集合恰好 `['userBaseUrl']`、管理台面恰好 `['adminBaseUrl']`（`portal/test/http.test.js` 逐字钉住）。**两面互不暴露对方地址**：用户面拿不到 `adminBaseUrl` 是**设计**，不是降级。不回版本号、镜像、host 清单、`ADMIN_IP_ALLOWLIST` 或任何运维面信息——这个端点对匿名访问者可见，多一个字段就是多一条信息泄露面。
 3. **两个入口都可达**：用户入口由 portal 的 catch-all 直接命中；管理台入口由 `routes.js` 的 `admin-auth` 允许面（`/api/auth`、`/api/me`、`/api/site`）命中，并在 `admin-deny-api` 的排除列表里**逐条互补**（deny 优先级 300 > 允许 200，漏一条就是「deny 把允许的那条吃掉」）。`portal/test/routes.test.js` 用**规则求值器**（不是字符串匹配）断言「管理台入口上 `/api/site` 的赢家是 `admin-auth` 而非 `admin-deny-api`」。
 
 **错误**：非 `GET` ⇒ `405 method_not_allowed`（与 `/healthz` 同口径，**不新增错误码**）。其余情况下本端点不产生业务错误。
 
-**客户端口径（前端 `stores/site.ts` + `lib/hostGate.ts`）**：拿不到（网络 / 5xx / 超时 / 缺字段）⇒ **fail-open，不跳**（跳错方向比不跳更糟：管理台不可达时会把用户踢到死地址）；失败后缓存 30s 再重试，并发导航只发一次请求（单飞）。判据与落点见 `portal/frontend/src/lib/hostGate.ts`（纯函数，六行矩阵逐条单测）。
+**客户端口径（前端 `stores/site.ts` + `lib/hostGate.ts`）**：拿不到（网络 / 5xx / 超时 / 形状不对）⇒ **fail-open，不改道、不跳转**（判不出自己在哪个面就不替用户换地址）；失败后缓存 30s 再重试，并发导航只发一次请求（单飞）。判据与落点见 `portal/frontend/src/lib/hostGate.ts`（纯函数，四行矩阵逐条单测：不在管理台 host ⇒ `allow`、`/login` / `/change-password` ⇒ `allow`、`/admin*` ⇒ `allow`、其余 ⇒ **同 host** 改道 `/admin/users`）。用户面那一半在 `router.ts`：`#/admin*` ⇒ 回 `/`，**只认正面证据**（`userBaseUrl` 的 hostname 命中当前 host）；判不出 host 一律 fail-open（否则管理台面 `adminBaseUrl` 拿不到时会把 `/admin*` 全弹走、管理台直接打不开）。
 
 **附：请求语言（locale）——服务端下发的文案按它出语言（#803 S1）**。这一条是全请求级的通用行为（不只影响本端点），登记在此是因为它是唯一面向匿名客户端、讲「客户端怎么告知服务端自己要什么」的入口小节。谈判顺序：`Cookie: locale=`（白名单 `zh-CN` | `en`，脏值忽略）→ `Accept-Language`（按 q 值，`zh*` ⇒ `zh-CN`、`en*` ⇒ `en`，`*` 与其他语言落回）→ 缺省 `zh-CN`（**缺省必须还是 `zh-CN`**，是既有契约）。这套谈判只适用于「带得上请求头」的浏览器面；内部通道 `/api/internal/*` 的语言另有来源（按该请求所属用户的 `users.locale`，#845，见本节末段）。它决定两类**服务端拼装、随响应下发**的文案的语言：
 

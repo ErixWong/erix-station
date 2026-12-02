@@ -8,8 +8,6 @@ import { computed, ref, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { useRoute, useRouter } from 'vue-router';
 import { useAuthStore } from '../stores/auth';
-import { useSiteStore } from '../stores/site';
-import { hashUrl } from '../lib/hostGate';
 // #804：管理台必须自己挂语言切换。它是独立 origin（`admin.<伞域>:<端口>`），偏好不跟用户面共享；
 // 且 #450 边缘隔离之后「先在用户面切好再进来」这条前提已不成立（两个 host 各发一份 SPA）。
 import LocaleSwitch from '../components/LocaleSwitch.vue';
@@ -24,19 +22,9 @@ const { t } = useI18n();
 const route = useRoute();
 const router = useRouter();
 const auth = useAuthStore();
-const site = useSiteStore();
 
-// #450 A2：「← 返回工作台」是**跨 host** 链接（管理台 `admin.<伞域>:9443` → 用户面 `station.<伞域>`）。
-// A1 之后同一份 SPA 仍会从两个 host 下发，而 `/` 在当前 origin 上就是「管理台 host 上的工作台」=
-// 页面渲染得出来、API 全 404。所以这里必须用 `site` store 的 `userBaseUrl` 拼**绝对地址**。
-// 拿不到 site 信息（fail-open）时退回相对 hash `#/`：同 origin 的 hash 链接，行为与改动前完全一致
-// （host 闸自己会在下一次导航里决定要不要换 host）。
-const backToWorkbenchHref = computed(() => hashUrl(site.info?.userBaseUrl, '/') ?? '#/');
-// 2026-11-06（真机蹦极）：**没有工位的管理员（#332 第①类人）不该看到这个链接**。
-// 他点过去 ⇒ 用户面 `#/` ⇒ workbenchGate 改写 `/admin/users` ⇒ 跨 host 送回管理台 ⇒
-// 而两个 host 的登录 cookie 互不相通（host-only，`#6`）⇒ 送回去就是登录页 ⇒ 登录完又只能点回来。
-// 「Back to workbench」对一个没有工作台的人本来就是空承诺。
-const hasWorkbench = computed(() => !!auth.user?.fde_name);
+// 两面严格隔离（feat-261202-01）：**没有「返回工作台」链接**。用户面是另一个 host，管理台不向它暴露
+// 任何地址/链接；无工位/非管理员会话由路由守卫就地登出，不在这里跨面送人。
 
 const who = computed(() => {
   const user = auth.user;
@@ -265,7 +253,6 @@ async function onLogout() {
     <header class="flex items-center gap-3 border-b border-black/10 px-3 py-2">
       <h1 class="text-xl font-medium mb-0">{{ t('admin.title') }}</h1>
       <span class="flex-1 text-black/50 text-sm">{{ who }}</span>
-      <a v-if="hasWorkbench" data-test="back-to-workbench" :href="backToWorkbenchHref" class="text-sm underline">{{ t('admin.backToWorkbench') }}</a>
       <!-- ⚠ 必须插在登出**之前**：本仓库 `AdminLayout.spec.ts` 用 `findAll('header button').at(-1)` 取登出那颗，
            插到它之后会把登出按钮「换掉」（收口判据当场失真）。侧栏那颗折叠按钮在 `<aside>` 里，同理不进 header。 -->
       <LocaleSwitch />

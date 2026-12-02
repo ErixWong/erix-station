@@ -5,6 +5,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import http from 'node:http';
 import { createServer } from '../src/http.js';
 import { corsDenyHeaders } from '../src/http.js';
 import { cookieSettings } from '../src/config.js';
@@ -816,8 +817,26 @@ test('旧路径 /api/login、/api/logout → 307 到新路径', async () => {
   }
 });
 
-// #450 A2：`GET /api/site`——公开、零秘密、值全部来自既有配置（不在这里另拼 URL）。
-test('#450 A2：GET /api/site 公开（无 cookie 也 200）+ 零秘密（键集合恰好两个）+ 值原样来自配置', async () => {
+// #450 A2：`GET /api/site`——公开、零秘密、**按面下发**（每面只回一个 URL）。
+// fetch 不能设 Host、也不能不发 Host ⇒ 判面用例用 node:http 手工发（setHost:false 可去掉 Host 头）。
+function rawSite(base, headers = {}, { setHost = true } = {}) {
+  return new Promise((resolve, reject) => {
+    const u = new URL('/api/site', base);
+    const req = http.request(
+      { hostname: u.hostname, port: u.port, path: u.pathname, method: 'GET', headers, setHost },
+      (res) => {
+        let text = '';
+        res.setEncoding('utf8');
+        res.on('data', (c) => { text += c; });
+        res.on('end', () => resolve({ status: res.statusCode, body: JSON.parse(text) }));
+      },
+    );
+    req.on('error', reject);
+    req.end();
+  });
+}
+
+test('#450 A2：GET /api/site 公开（无 cookie 也 200）+ 按面下发（每面恰好一键）+ 值原样来自配置', async () => {
   const s = await startServer({
     overrides: {
       portalPublicBaseUrl: 'http://station.fde.erix.vip:8090',
@@ -825,14 +844,24 @@ test('#450 A2：GET /api/site 公开（无 cookie 也 200）+ 零秘密（键集
     },
   });
   try {
+    // 用户面（fetch 到 127.0.0.1：Host 既不是管理台 host ⇒ 判为用户面）
     const r = await fetch(`${s.base}/api/site`); // ⚠ 不带 cookie
     assert.equal(r.status, 200, '登录页也要用它 ⇒ 不能要求会话');
     assert.match(r.headers.get('content-type') ?? '', /application\/json/);
-    const body = await r.json();
-    assert.deepEqual(Object.keys(body).sort(), ['adminBaseUrl', 'userBaseUrl'],
-      '零秘密：响应键集合恰好两个（多一个字段就是多一条运维面信息）');
-    assert.equal(body.userBaseUrl, 'http://station.fde.erix.vip:8090', 'userBaseUrl 取自 resolvePublicBaseUrl 的产物');
-    assert.equal(body.adminBaseUrl, 'https://admin.fde.erix.vip:9443', 'adminBaseUrl 取自 A1 的 adminPublicBaseUrl');
+    const user = await r.json();
+    assert.deepEqual(Object.keys(user), ['userBaseUrl'],
+      '用户面零秘密：键集合恰好一个 userBaseUrl（管理台地址不外泄）');
+    assert.equal(user.userBaseUrl, 'http://station.fde.erix.vip:8090', 'userBaseUrl 取自 resolvePublicBaseUrl 的产物（无 proto ⇒ 不跟随）');
+
+    // 管理台 host（X-Forwarded-Host）⇒ 只回 adminBaseUrl
+    const admin = (await rawSite(s.base, { 'x-forwarded-host': 'admin.fde.erix.vip:9443' })).body;
+    assert.deepEqual(Object.keys(admin), ['adminBaseUrl'],
+      '管理台面零秘密：键集合恰好一个 adminBaseUrl（用户面地址不外泄）');
+    assert.equal(admin.adminBaseUrl, 'https://admin.fde.erix.vip:9443', 'adminBaseUrl 取自 A1 的 adminPublicBaseUrl');
+
+    // 判不出 host（Host 头存在但为空 ⇒ requestHostname 剥端口后为空 ⇒ null）⇒ 按用户面
+    const noHost = (await rawSite(s.base, { host: '' }, { setHost: false })).body;
+    assert.deepEqual(Object.keys(noHost), ['userBaseUrl'], '判不出 host ⇒ 按用户面下发');
 
     // 非 GET：405（与 /healthz 同口径，不新增错误码）
     const post = await fetch(`${s.base}/api/site`, {
@@ -844,7 +873,7 @@ test('#450 A2：GET /api/site 公开（无 cookie 也 200）+ 零秘密（键集
   }
 });
 
-test('#450 A2：GET /api/site 原样回 443 形态（不带端口）——handler 不自己拼端口', async () => {
+test('#450 A2：GET /api/site 管理台面 443 形态（不带端口）——handler 不自己拼端口', async () => {
   const s = await startServer({
     overrides: {
       portalPublicBaseUrl: 'https://station.fde.erix.vip',
@@ -852,8 +881,8 @@ test('#450 A2：GET /api/site 原样回 443 形态（不带端口）——handle
     },
   });
   try {
-    const body = await (await fetch(`${s.base}/api/site`)).json();
-    assert.equal(body.userBaseUrl, 'https://station.fde.erix.vip');
+    const body = (await rawSite(s.base, { 'x-forwarded-host': 'admin.fde.erix.vip' })).body;
+    assert.deepEqual(Object.keys(body), ['adminBaseUrl'], '管理台面只回一个键');
     assert.equal(body.adminBaseUrl, 'https://admin.fde.erix.vip', '443 时不带端口（与 resolveAdminPublicBaseUrl 同口径）');
   } finally {
     await s.close();

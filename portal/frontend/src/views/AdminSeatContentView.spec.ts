@@ -12,6 +12,7 @@ import { createPinia, setActivePinia } from 'pinia';
 import { createMemoryHistory, type Router } from 'vue-router';
 import App from '../App.vue';
 import { createAppRouter } from '../router';
+import { useSiteStore } from '../stores/site';
 import { nextRouteLanding } from '../test-utils/navigation';
 import { i18n, setLocale } from '../i18n';
 
@@ -119,6 +120,9 @@ class EventSourceSpy {
   }
 }
 
+/** 两面严格隔离后 admin UI 只在管理台 host 渲染：测试假装地址栏与站点都指向管理台。 */
+const ADMIN_ORIGIN = 'https://admin.test';
+
 async function mountSeat(handler: Handler = () => undefined, path = '/admin/users') {
   const pinia = createPinia();
   setActivePinia(pinia);
@@ -130,7 +134,9 @@ async function mountSeat(handler: Handler = () => undefined, path = '/admin/user
   vi.stubGlobal('fetch', fetchMock);
   EventSourceSpy.count = 0;
   vi.stubGlobal('EventSource', EventSourceSpy);
-  const router = createAppRouter(createMemoryHistory());
+  useSiteStore().info = { adminBaseUrl: ADMIN_ORIGIN };
+  const router = createAppRouter(createMemoryHistory(), { currentOrigin: () => ADMIN_ORIGIN });
+
   await router.push(path);
   await router.isReady();
   const wrapper = mount(App, { global: { plugins: [pinia, router, i18n] }, attachTo: document.body });

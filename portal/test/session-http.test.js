@@ -425,12 +425,12 @@ test('#236 统一闸：同一放宽对其它 JSON 端点（POST /ai-title）同�
 // ---------------------------------------------------------------------------
 
 // ---------------------------------------------------------------------------
-// 2026-11-06（真机）：`/api/site` 的 `userBaseUrl` 必须**跟随请求入口**。
-// 病根：用户面有 `http://…:8090` 与 `https://…:8443` 两个入口，而配置里只有一个 PUBLIC_BASE_URL
-// ⇒ 从 https 进来却被告知「用户面在 http:8090」，于是「回工作台」把人从 https 送回 http。
-// 判据：① 用户面 host 上的请求 ⇒ 跟随；② 管理台 host 来问 ⇒ 仍报配置值（它不知道用户平时用哪个入口）；
-//      ③ 没有 X-Forwarded-Proto（直连/测试桩）⇒ 配置值（旧行为逐字不变）。
-// ⚠ 用 node:http 手工发（`fetch` 不允许设 `Host` 头 ——  那条坑）。
+// `/api/site` 按面下发 + 用户面 userBaseUrl **跟随请求入口**。
+// 病根（2026-11-06 真机）：用户面有 `http://…:8090` 与 `https://…:8443` 两个入口，而配置里只有一个 PUBLIC_BASE_URL
+// ⇒ 从 https 进来却被告知「用户面在 http:8090」，于是把人从 https 送回 http。
+// 两面严格隔离（新口径）：① 用户面 host + 有 X-Forwarded-Proto ⇒ userBaseUrl 跟随；② 管理台 host ⇒
+//      只回 adminBaseUrl（互不暴露对方地址）；③ 无 X-Forwarded-Proto（直连/测试桩）⇒ 用户面退回配置（不猜）。
+// ⚠ 用 node:http 手工发（`fetch` 不允许设 `Host` 头）。
 // ---------------------------------------------------------------------------
 function getSiteWithHeaders(base, headers) {
   return new Promise((resolve, reject) => {
@@ -449,7 +449,7 @@ function getSiteWithHeaders(base, headers) {
   });
 }
 
-test('/api/site：userBaseUrl 跟随请求入口（用户面 host）／管理台 host 仍报配置', async () => {
+test('/api/site：按面下发（用户面 userBaseUrl 跟随入口 / 管理台面只回 adminBaseUrl）', async () => {
   const configured = 'http://station.fde.erix.vip:8090';
   const admin = 'https://admin.fde.erix.vip:9443';
   const s = await startServer({ portalPublicBaseUrl: configured, adminPublicBaseUrl: admin });
@@ -458,14 +458,15 @@ test('/api/site：userBaseUrl 跟随请求入口（用户面 host）／管理台
 
     const viaHttps = await getSiteWithHeaders(s.base, { 'x-forwarded-proto': 'https', host: `${cfgHost}:8443` });
     assert.equal(viaHttps.status, 200);
+    assert.deepEqual(Object.keys(viaHttps.body), ['userBaseUrl'], '用户面只回 userBaseUrl（不外泄管理台地址）');
     assert.equal(viaHttps.body.userBaseUrl, `https://${cfgHost}:8443`, 'https 入口 ⇒ 报 https（不再把人送回 http）');
-    assert.equal(viaHttps.body.adminBaseUrl, admin, '管理台地址不跟随');
 
     const viaHttp = await getSiteWithHeaders(s.base, { 'x-forwarded-proto': 'http', host: `${cfgHost}:8090` });
     assert.equal(viaHttp.body.userBaseUrl, `http://${cfgHost}:8090`, 'http 入口 ⇒ 旧行为不变');
 
     const fromAdmin = await getSiteWithHeaders(s.base, { 'x-forwarded-proto': 'https', host: 'admin.fde.erix.vip:9443' });
-    assert.equal(fromAdmin.body.userBaseUrl, configured, '管理台 host 来问 ⇒ 报配置值（不拿管理台 host 去拼用户面 URL）');
+    assert.deepEqual(Object.keys(fromAdmin.body), ['adminBaseUrl'], '管理台面只回 adminBaseUrl（不外泄用户面地址）');
+    assert.equal(fromAdmin.body.adminBaseUrl, admin, '管理台面回 A1 配置值');
 
     const noProto = await getSiteWithHeaders(s.base, { host: `${cfgHost}:8090` });
     assert.equal(noProto.body.userBaseUrl, configured, '无 X-Forwarded-Proto ⇒ 配置值（不猜）');

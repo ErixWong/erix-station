@@ -18,6 +18,7 @@ import { createMemoryHistory } from 'vue-router';
 import App from '../App.vue';
 import { createAppRouter } from '../router';
 import { useAuthStore, type AuthUser } from '../stores/auth';
+import { useSiteStore } from '../stores/site';
 import { i18n, setLocale } from '../i18n';
 import { nextRouteLanding } from '../test-utils/navigation';
 
@@ -42,6 +43,8 @@ const SEATLESS_FDE = {
 } as AuthUser;
 
 const WORKBENCH_MARKER = '[data-test="sidebar-aside"]';
+/** 用户面 host（地址栏与 `/api/site` 的 `userBaseUrl` 必须一致，守卫才认得出「这是用户面」）。 */
+const USER_ORIGIN = 'http://station.test';
 /** 工单 §二.2 点名要省下的那三趟。 */
 const WORKBENCH_FETCHES = ['/api/dirs', '/api/sessions', '/api/me/ports'];
 
@@ -53,6 +56,10 @@ function jsonResponse(status: number, body: unknown): Response {
 async function mountAppAt(initialPath: string, user: AuthUser) {
   const pinia = createPinia();
   setActivePinia(pinia);
+  // 两面严格隔离后「用户面无工位 ⇒ 就地登出」只在**确认是用户面**（`userBaseUrl` 的 hostname 命中当前
+  // 地址栏）时由守卫 ④ 判定——判不出 host 一律 fail-open（见 `lib/hostGate.ts` 的 `isOnUserHost`）。
+  // 所以这里站点与地址栏都假成同一个用户面 host。
+  useSiteStore().info = { userBaseUrl: USER_ORIGIN };
   const urls: string[] = [];
   vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
     const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
@@ -77,7 +84,7 @@ async function mountAppAt(initialPath: string, user: AuthUser) {
   const auth = useAuthStore();
   auth.user = user;
   auth.ready = true; // 已探测过 ⇒ 守卫不再打 /api/me（本文件只数那三趟，多不多打 /api/me 无关）
-  const router = createAppRouter(createMemoryHistory());
+  const router = createAppRouter(createMemoryHistory(), { currentOrigin: () => USER_ORIGIN });
   // A 类（夹具级订阅）：导航由**本夹具这一发 push** 触发 ⇒ 必须在 push **之前**订阅，
   // 拿到的就是这一次导航的落地地址（#473 family B：原先用例里用 vi.waitFor 墙钟轮询，默认 1000ms）。
   const landed = nextRouteLanding(router);
@@ -99,19 +106,19 @@ beforeEach(() => {
 });
 afterEach(() => vi.unstubAllGlobals());
 
-describe('#332 无工位平台管理员：工作台整棵子树不挂载（§二.2 零空请求）', () => {
-  it('访问 / ⇒ 落地就是 #/admin/users，工作台标记不存在，三趟各 0 条', async () => {
+describe('#332 用户面无工位账号：就地登出、工作台整棵子树不挂载（§二.2 零空请求）', () => {
+  it('用户面访问 / ⇒ 登出到 /login，工作台标记不存在，三趟各 0 条', async () => {
     const { wrapper, urls, landed } = await mountAppAt('/', SEATLESS_ADMIN);
-    expect(await landed).toBe('/admin/users');
+    expect(await landed).toBe('/login');
     expect(wrapper.find(WORKBENCH_MARKER).exists()).toBe(false);
     for (const path of WORKBENCH_FETCHES) {
       expect(countOf(urls, path), `${path} 被请求了 ${countOf(urls, path)} 次（应为 0）`).toBe(0);
     }
   });
 
-  it('深链 /session/:id（别人名下的会话）⇒ 同样落管理台，三趟各 0 条（§二.3 的新落点）', async () => {
+  it('用户面深链 /session/:id（别人名下的会话）⇒ 同样登出到 /login，三趟各 0 条', async () => {
     const { wrapper, urls, landed } = await mountAppAt('/session/alice-session-1', SEATLESS_ADMIN);
-    expect(await landed).toBe('/admin/users');
+    expect(await landed).toBe('/login');
     expect(wrapper.find(WORKBENCH_MARKER).exists()).toBe(false);
     for (const path of WORKBENCH_FETCHES) {
       expect(countOf(urls, path), `${path} 被请求了 ${countOf(urls, path)} 次（应为 0）`).toBe(0);
@@ -140,18 +147,18 @@ describe('#332 无工位平台管理员：工作台整棵子树不挂载（§二
   // ---- #648：第 ④ 类人（`role='fde'` 且 `fde_name` 为 null）同样没有工位 ----
   // 他以前能进来，代价是工单点名的那三趟：`/api/dirs` ⇒ 500 `internal`（dirs.js:57）、
   // `/api/sessions` ⇒ `validation_failed`（sessions.js:333）。断言形状照抄上面 ③ 类人那三条。
-  it('#648 第 ④ 类人访 / ⇒ 工作台不挂载，三趟各 0 条', async () => {
+  it('#648 第 ④ 类人（无工位 fde）访 / ⇒ 登出到 /login，工作台不挂载，三趟各 0 条', async () => {
     const { wrapper, urls, landed } = await mountAppAt('/', SEATLESS_FDE);
-    expect(await landed).toBe('/admin/users');
+    expect(await landed).toBe('/login');
     expect(wrapper.find(WORKBENCH_MARKER).exists()).toBe(false);
     for (const path of WORKBENCH_FETCHES) {
       expect(countOf(urls, path), `${path} 被请求了 ${countOf(urls, path)} 次（应为 0）`).toBe(0);
     }
   });
 
-  it('#648 第 ④ 类人深链 /session/:id ⇒ 同样被改写走，三趟各 0 条', async () => {
+  it('#648 第 ④ 类人深链 /session/:id ⇒ 同样登出到 /login，三趟各 0 条', async () => {
     const { wrapper, urls, landed } = await mountAppAt('/session/carol-session-1', SEATLESS_FDE);
-    expect(await landed).toBe('/admin/users');
+    expect(await landed).toBe('/login');
     expect(wrapper.find(WORKBENCH_MARKER).exists()).toBe(false);
     for (const path of WORKBENCH_FETCHES) {
       expect(countOf(urls, path), `${path} 被请求了 ${countOf(urls, path)} 次（应为 0）`).toBe(0);
