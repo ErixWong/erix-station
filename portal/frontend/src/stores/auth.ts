@@ -7,7 +7,7 @@
 // portal.md §2.2/§2.3a/§2.3b）。两条通道共用同一枚 `pending_token`，故它的生命周期只由本 store 决定。
 import { defineStore } from 'pinia';
 import { api, ApiError, toDisplayText } from '../api';
-import { seatAwareLanding } from '../lib/workbenchGate';
+import { seatAwareLanding } from '../lib/seat';
 // issue #431：「本轮用户结束」的应用级信号（接回工作台认领，详见 lib/userScope.ts）。
 import { notifyUserScopeReset } from '../lib/userScope';
 // #449：非组件上下文取词（与 workbench store 同一口径：i18n.global.t，随 locale 响应式取值）。

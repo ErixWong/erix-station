@@ -118,16 +118,20 @@ describe('#450 A2 site store：失败 fail-open + 30s 冷却', () => {
   });
 });
 
-describe('#450 A2 site store：缺字段 / 脏值 ⇒ 不可用（不许拼出 `undefined#/x`）', () => {
-  it('响应少一个键 ⇒ 视为不可用', async () => {
+describe('#450 A2 site store：脏值 / 无键 ⇒ 不可用（按面下发：单键合法、脏键整体作废）', () => {
+  it('无键 / 脏键 ⇒ 视为不可用（一个脏键就足以拼出 `undefined#/x`）', async () => {
     for (const body of [
       {},
-      { userBaseUrl: SITE.userBaseUrl },
-      { adminBaseUrl: SITE.adminBaseUrl },
+      { adminBaseUrl: '' },
+      { adminBaseUrl: 'not-a-url' },
+      { adminBaseUrl: 123 },
+      { adminBaseUrl: 'ftp://admin.fde.erix.vip' },
       { userBaseUrl: SITE.userBaseUrl, adminBaseUrl: '' },
       { userBaseUrl: SITE.userBaseUrl, adminBaseUrl: 'not-a-url' },
       { userBaseUrl: SITE.userBaseUrl, adminBaseUrl: 123 },
       { userBaseUrl: SITE.userBaseUrl, adminBaseUrl: 'ftp://admin.fde.erix.vip' },
+      { userBaseUrl: '', adminBaseUrl: SITE.adminBaseUrl },
+      { userBaseUrl: 'javascript:alert(1)', adminBaseUrl: SITE.adminBaseUrl },
       null,
       'oops',
     ]) {
@@ -140,7 +144,19 @@ describe('#450 A2 site store：缺字段 / 脏值 ⇒ 不可用（不许拼出 `
     }
   });
 
-  it('parseSiteInfo 是纯函数：形状对才返回，且值 trim 过', () => {
+  it('按面下发：只一个键也是可用形状（用户面只 userBaseUrl / 管理台面只 adminBaseUrl）', async () => {
+    // 纯函数层
+    expect(parseSiteInfo({ userBaseUrl: SITE.userBaseUrl })).toEqual({ userBaseUrl: SITE.userBaseUrl });
+    expect(parseSiteInfo({ adminBaseUrl: SITE.adminBaseUrl })).toEqual({ adminBaseUrl: SITE.adminBaseUrl });
+    // store 层：管理台面回包只有 adminBaseUrl ⇒ 可用、不 unavailable
+    setActivePinia(createPinia());
+    stubFetch(() => jsonResponse(200, { adminBaseUrl: SITE.adminBaseUrl }));
+    const site = useSiteStore();
+    expect(await site.ensureSite()).toEqual({ adminBaseUrl: SITE.adminBaseUrl });
+    expect(site.unavailable).toBe(false);
+  });
+
+  it('parseSiteInfo 是纯函数：形状对才返回，且值 trim 过；两个键都在时都保留', () => {
     expect(parseSiteInfo(SITE)).toEqual(SITE);
     expect(parseSiteInfo({ userBaseUrl: ` ${SITE.userBaseUrl} `, adminBaseUrl: SITE.adminBaseUrl }))
       .toEqual(SITE);

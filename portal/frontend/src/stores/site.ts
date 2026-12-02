@@ -1,7 +1,8 @@
-// #450 A2：`GET /api/site` 的客户端状态（pinia）。**只放两个 URL**（工单红线：不在前端存任何服务端秘密）。
+// #450 A2 / feat-261202-01：`GET /api/site` 的客户端状态（pinia）。**只放对外 base URL**（工单红线：不在前端存任何服务端秘密）。
 //
-// 契约见 `docs/api/portal.md` §2.12：`{ userBaseUrl, adminBaseUrl }`，公开、零秘密、两个入口都可达。
-// 本 store 的职责只有一个：给 `router.ts` 的 host 闸（`lib/hostGate.ts`）提供那两个 URL，并且
+// 契约见 `docs/api/portal.md` §2.12：`/api/site` **按面下发**——用户面只回 `{ userBaseUrl }`、
+// 管理台面只回 `{ adminBaseUrl }`（每面恰好一个键，公开、零秘密）。
+// 本 store 的职责只有一个：给 `router.ts` 的 host 闸（`lib/hostGate.ts`）提供它拿到的那个 URL，并且
 // **绝不把「拿不到」变成「导航失败」**——拿不到就是 `unavailable`，host 闸据此 fail-open（不跳）。
 //
 // 三条口径（工单 §2 的「三条硬要求」在 store 这一侧的落点）：
@@ -9,8 +10,8 @@
 //     调一次 `ensureSite()`，重定向链一次就能进好几趟——不单飞就是一次导航打 3 个 `/api/site`。
 //  ② **失败缓存 30s**：失败后不永久放弃（网络恢复后要能自愈），也不每次导航都重打（离线时每个点击
 //     都多一条 5xx）。30s 是「人感知不到、又不会把后端刷爆」的刻度。
-//  ③ **缺字段 ⇒ 不可用**：响应少一个键 / 值不是可解析的 http(s) URL ⇒ 按不可用处理。
-//     否则 host 闸会拼出 `undefined#/admin/users` 这种死地址（跳错方向比不跳更糟）。
+//  ③ **形状校验收紧**：响应至少有一个键（`userBaseUrl` / `adminBaseUrl`），且**每个出现的键**都必须是
+//     可解析的 http(s) URL，否则整体按不可用处理（一个脏键就足以拼出 `undefined#/x` 死地址）。
 import { defineStore } from 'pinia';
 import { markRaw } from 'vue';
 import { api } from '../api';
@@ -22,10 +23,10 @@ export const SITE_PATH = '/api/site';
 export const SITE_FAILURE_TTL_MS = 30_000;
 
 export interface SiteInfo {
-  /** 用户面（`station.<伞域>`）的对外 base URL，`scheme://host[:port]`。 */
-  userBaseUrl: string;
-  /** 管理台（`admin.<伞域>:9443`）的对外 base URL，`scheme://host[:port]`。 */
-  adminBaseUrl: string;
+  /** 用户面（`station.<伞域>`）的对外 base URL，`scheme://host[:port]`；仅用户面响应里出现。 */
+  userBaseUrl?: string;
+  /** 管理台（`admin.<伞域>:9443`）的对外 base URL，`scheme://host[:port]`；仅管理台面响应里出现。 */
+  adminBaseUrl?: string;
 }
 
 function isHttpUrl(value: unknown): value is string {
@@ -39,14 +40,27 @@ function isHttpUrl(value: unknown): value is string {
 }
 
 /**
- * 响应体 → `SiteInfo`；形状不对（少键 / 非 URL / 非对象）一律 `null`（= 不可用）。
- * 纯函数，单测直接调（与 store 分开，好钉「缺字段」这类边界）。
+ * 响应体 → `SiteInfo`；**按面下发**所以两个键都是可选的，但规则收紧：
+ *   · 至少出现一个键；
+ *   · 每个**出现**的键必须是可解析的 http(s) URL。
+ * 否则（空对象 / 脏键 / 非对象）一律 `null`（= 不可用）。纯函数，单测直接调。
  */
 export function parseSiteInfo(body: unknown): SiteInfo | null {
   if (body === null || typeof body !== 'object') return null;
-  const { userBaseUrl, adminBaseUrl } = body as Record<string, unknown>;
-  if (!isHttpUrl(userBaseUrl) || !isHttpUrl(adminBaseUrl)) return null;
-  return { userBaseUrl: userBaseUrl.trim(), adminBaseUrl: adminBaseUrl.trim() };
+  const rec = body as Record<string, unknown>;
+  const out: SiteInfo = {};
+  let any = false;
+  if ('userBaseUrl' in rec) {
+    if (!isHttpUrl(rec.userBaseUrl)) return null;
+    out.userBaseUrl = (rec.userBaseUrl as string).trim();
+    any = true;
+  }
+  if ('adminBaseUrl' in rec) {
+    if (!isHttpUrl(rec.adminBaseUrl)) return null;
+    out.adminBaseUrl = (rec.adminBaseUrl as string).trim();
+    any = true;
+  }
+  return any ? out : null;
 }
 
 export const useSiteStore = defineStore('site', {
