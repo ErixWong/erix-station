@@ -26,17 +26,36 @@ import { FakePool } from './fake-pool.js';
 test('auth.authenticate 的按名查询走 lower(login) = lower($1)', async () => {
   const pool = new FakePool(); // 空库：查不到人，但 SQL 已进流水
   await auth.authenticate(pool, 'Eric', 'whatever-1');
-  const loginSql = pool.statements.find((s) => /FROM users/.test(s.sql))?.sql ?? '';
+  const sent = pool.statements.find((s) => /FROM users/.test(s.sql));
+  const loginSql = sent?.sql ?? '';
   assert.match(loginSql, /lower\(login\)\s*=\s*lower\(\$1\)/, '登录查询必须按 lower(login)=lower($1) 归一');
   assert.ok(/status = 'active'/.test(loginSql), '仍保留 status = active 过滤');
+  // 补刀（评审建议）：**参数必须是原样输入**。只断 SQL 文案含 `lower()` 分不出「PG 归一」与
+  // 「JS 先小写化再发」——后者文案照样通过，而那条路正是本单实测否掉的（PG `lower('İ')`=`i`、
+  // JS `'İ'.toLowerCase()`=`i̇`，两边各归一一次会造出登不进去的账号）。
+  assert.equal(sent?.params?.[0], 'Eric', '发给驱动的必须是原样输入：归一化只发生在 SQL 侧');
 });
 
 // —— ② 契约：管理员代签令牌按 login 找人，同样 SQL 侧归一 ——
 test('apiTokens.findUserIdByLogin 的按名查询走 lower(login) = lower($1)', async () => {
   const pool = new FakePool();
   await apiTokens.findUserIdByLogin(pool, 'Eric');
-  const sql = pool.statements.find((s) => /FROM users/.test(s.sql))?.sql ?? '';
+  const sent = pool.statements.find((s) => /FROM users/.test(s.sql));
+  const sql = sent?.sql ?? '';
   assert.match(sql, /lower\(login\)\s*=\s*lower\(\$1\)/, 'findUserIdByLogin 必须按 lower(login)=lower($1) 归一');
+  assert.equal(sent?.params?.[0], 'Eric', '同样：参数原样下发，不在 JS 侧预归一');
+});
+
+// —— ②b 行为：按名找用户 id 也大小写无关（不能只钉 SQL 文案）——
+test('库里存 eric，用 ERIC 找用户 id ⇒ 拿到同一个人', async () => {
+  const pool = new FakePool();
+  pool.users.push({
+    id: 'u-eric2', login: 'eric', display_name: '', role: 'fde', fde_name: 'eric',
+    auth_source: 'local', status: 'active', email: 'eric@example.test',
+    mail_otp_enabled: false, file_upload_enabled: false, totp_login_enabled: false, locale: null,
+  });
+  const id = await apiTokens.findUserIdByLogin(pool, 'ERIC');
+  assert.equal(id, 'u-eric2', '管理员代签令牌不能因大小写而 404');
 });
 
 // —— ③ 行为：原样存 + 大小写无关命中 ——

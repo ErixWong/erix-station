@@ -92,6 +92,9 @@ class AdminPool extends FakePool {
     this.onboardings = seed.onboardings ?? [];
     this.offboardings = seed.offboardings ?? [];
     this.forceEmailConflict = false;
+    // #1011：login 侧的唯一载体同样是表达式索引（真库实测 23505 就报 `users_login_lower_ux`），
+    // 要能单独造出“预检没命中、INSERT 撞索引”的并发形状。
+    this.forceLoginConflict = false;
     // #1011 反向断言用：伪造旧约束名 users_email_key（无 detail），验证映射已锈在新索引名上。
     this.forceLegacyEmailConflict = false;
     this.apiTokens = seed.apiTokens ?? [];
@@ -399,6 +402,13 @@ class AdminPool extends FakePool {
     if (sql.includes('DELETE FROM users')) assert.fail('user rows must never be deleted');
     // 建用户 INSERT（RETURNING 安全字段）
     if (sql.includes('INSERT INTO users (login, email, display_name, role, auth_source, status, password_hash, totp_secret, fde_name')) {
+      // #1011：「先查后写」漏掉的并发只能靠索引兵→ 必须映成 409 `login_conflict`，而不是 500。
+      if (this.forceLoginConflict) {
+        const error = new Error('duplicate login');
+        error.code = '23505';
+        error.constraint = 'users_login_lower_ux';
+        throw error;
+      }
       if (this.forceEmailConflict) {
         const error = new Error('duplicate email');
         error.code = '23505';
@@ -845,6 +855,20 @@ test('admin 用户管理：email / fde_name 必填校验与重复 login、email 
     // 旧世界：createUser 靠 `constraint === 'users_email_key'` 会把它映成 409 email_conflict；
     // 0053 后唯一载体是 users_email_lower_ux，旧名既不命中名字判据也无 detail 子串可兜 ⇒ 不再当冲突。
     // （这不是自我实现：只有当映射确实锈在新索引名上、且旧名不再被点名时才会成立。）
+    // #1011：login 侧同样要测到。真库 0053 后唯一载体是 `users_login_lower_ux`；
+    // 预检没命中而 INSERT 撞索引时，必须落 409 `login_conflict`（不是 500）。
+    pool.forceEmailConflict = false;
+    pool.forceLoginConflict = true;
+    res = await fetch(`${base}/api/admin/users`, {
+      method: 'POST', headers: H,
+      body: JSON.stringify({
+        email: 'login-race@example.test', git_host_id: TEST_GIT_HOST_ID, llm: TEST_LLM,
+        login: 'login-race', password: 'whatever-1', fde_name: 'login-race',
+      }),
+    });
+    assert.equal(res.status, 409, '并发撞 login 索引必须 409');
+    assert.equal((await res.json()).error.code, 'login_conflict', '必须映射成 login_conflict');
+    pool.forceLoginConflict = false;
     pool.forceEmailConflict = false;
     pool.forceLegacyEmailConflict = true;
     res = await fetch(`${base}/api/admin/users`, {

@@ -734,10 +734,13 @@ export class FakePool {
     // #1011：兵底不再对**按名（login/email）查 users** 的查询静默回空。旧写法的问题：改了 SQL 措辞
     // （比如加 `lower()` 归一）⇒ 上面所有分支都不再命中 ⇒ 那条查询在假库里悄悄变空结果——
     // 不报错也不红，「按名查人」这类判据就在单测里失去意义（假绿）。现在当场抛错。
-    // ❗ 范围刻意收窄到「按 login/email 归一化文案查 users」：实测把条件放宽到全部 `FROM users`
-    // 会把全量闸从 4 格红顶到 30 格（12 个文件，形状多为 `WHERE fde_name` / `WHERE id` 的既有假绿，
-    // 与 #1011 无关）——那条清理单独开单（见 issue #1011 回帖），别混进本 PR。
-    if (/\bFROM\s+users\b/i.test(sql) && /\blower\(\s*(?:u\.)?(?:login|email)\s*\)/i.test(sql)) {
+    // ❗ 范围 = 「users 查询里带 login/email 谓词」（`lower(col)=…`、裸 `col =`、任意表别名都算）。
+    // 实测这个宽度**全量闸零代价**（4214 tests / 0 fail），所以不再只认 `lower()` 形状：
+    // 若将来有人把归一化退回裸等值，即使那条查询在别处没建模，也会在这里当场抛，而不是静默回空。
+    // 再往外扩（`WHERE fde_name` / `WHERE id` 查 users）实测会把全量闸从 4 格红顶到 30 格 / 12 文件，
+    // 那些是本单之外的既有假绿 ⇒ 记 issue #1015，不在这里还债。
+    if (/\bFROM\s+users\b/i.test(sql)
+        && (/(?:\w+\.)?\b(?:login|email)\s*=/i.test(sql) || /lower\(\s*(?:\w+\.)?(?:login|email)\s*\)\s*=/i.test(sql))) {
       throw new Error(`fake：未认领的按名 users 查询——SQL 文案变了就补建模分支，别放行：${sql.replace(/\s+/g, ' ').slice(0, 180)}`);
     }
 
