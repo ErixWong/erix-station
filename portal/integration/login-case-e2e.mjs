@@ -349,7 +349,11 @@ test('login/email case-insensitive live-stack acceptance (#1011)', { timeout: 30
     await t.test('2. 全小写与全大写 login 都能用正确口令登录并取得会话', async () => {
       for (const variant of [login.toLowerCase(), login.toUpperCase()]) {
         const userCookies = new Map();
-        const response = await requestJson('/api/login', {
+        // 路径必须是 `/api/auth/login`。旧路径 `/api/login` 在**管理台入口**上没有路由：
+        // 9443 只放行 `/api/admin`、`/api/auth`、`/api/me`、`/api/site`（`deploy/traefik/dynamic/routes.yml`
+        // 的 admin-auth / admin-api / admin-spa 三条规则），旧路径的 307 门只挂在用户面那个入口上
+        // ⇒ 在 9443 打 `/api/login` 实测是 Traefik 404，不是应用的 307。
+        const response = await requestJson('/api/auth/login', {
           method: 'POST',
           body: { login: variant, password },
           cookies: userCookies,
@@ -364,7 +368,7 @@ test('login/email case-insensitive live-stack acceptance (#1011)', { timeout: 30
     });
 
     await t.test('3. 小写 login 配错口令仍返回 401', async () => {
-      const response = await requestJson('/api/login', {
+      const response = await requestJson('/api/auth/login', {
         method: 'POST',
         body: { login: login.toLowerCase(), password: `${password}-wrong` },
         cookies: new Map(),
@@ -514,7 +518,7 @@ test('login/email case-insensitive live-stack acceptance (#1011)', { timeout: 30
     });
   } finally {
     if (login && adminCookies.size > 0) {
-      await t.test('8. 删除本次创建的用户并回读确认列表无该 login', async (cleanupTest) => {
+      await t.test('8. 删除本次创建的用户（软停用）并回读确认 status=disabled 且 login 仍原样', async (cleanupTest) => {
         const beforeDelete = await requestJson('/api/admin/users', { cookies: adminCookies });
         assert.equal(beforeDelete.status, 200, `收尾前用户列表回读失败：${statusMessage(beforeDelete)}`);
         assert.ok(Array.isArray(beforeDelete.json?.items), '收尾前用户列表没有 items');
@@ -537,8 +541,19 @@ test('login/email case-insensitive live-stack acceptance (#1011)', { timeout: 30
         const afterDelete = await requestJson('/api/admin/users', { cookies: adminCookies });
         assert.equal(afterDelete.status, 200, `删除后用户列表回读失败：${statusMessage(afterDelete)}`);
         assert.ok(Array.isArray(afterDelete.json?.items), '删除后用户列表没有 items');
-        assert.equal(matchingLogin(afterDelete.json.items, login).length, 0,
-          `DELETE 后列表仍包含测试账号 ${login}（该接口可能只停用账号）`);
+        // 契约（**现验**于 `portal/src/admin.js:958` 与 `listUsers` 的 SQL：无 status 过滤）：
+        // `DELETE /api/admin/users/:id` 是**软停用 + 排下线**（返 202 带 `offboarding`，实测
+        // `{state:'pending',step:'disable-user'}`），行照旧在列表里。上一版这里断「列表里已无该
+        // login」= 断了一个产品从未承诺的事，会让本腿永久红在错的地方。
+        // 现在断真实契约：行在、`status=disabled`，且 `login` 仍是提交时的原样大小写
+        //（「原样存」不因停用而变 —— 顺带再证一次 #1011 的存储语义）。
+        const rows = matchingLogin(afterDelete.json.items, login);
+        assert.equal(rows.length, 1, `软停用后该 login 应仍在列表里（实测契约），实际 ${rows.length} 行`);
+        assert.equal(rows[0]?.status, 'disabled',
+          `软停用没把 status 置成 disabled，实际 ${JSON.stringify(rows[0]?.status)}`);
+        assert.equal(rows[0]?.login, login,
+          `停用行的 login 应仍是原样大小写，实际 ${JSON.stringify(rows[0]?.login)}`);
+        console.log(`[login-case-e2e] 收尾：本腿在库里留一条 disabled 的 ${login}（与存量 e2e 号同类，软停用不摸行）`);
       });
     }
   }
