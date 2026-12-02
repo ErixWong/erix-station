@@ -362,10 +362,13 @@ test('login/email case-insensitive live-stack acceptance (#1011)', { timeout: 30
     await t.test('2. 全小写与全大写 login 都能用正确口令登录并取得会话', async () => {
       for (const variant of [login.toLowerCase(), login.toUpperCase()]) {
         const userCookies = new Map();
-        // 路径必须是 `/api/auth/login`。旧路径 `/api/login` 在**管理台入口**上没有路由：
-        // 9443 只放行 `/api/admin`、`/api/auth`、`/api/me`、`/api/site`（`deploy/traefik/dynamic/routes.yml`
-        // 的 admin-auth / admin-api / admin-spa 三条规则），旧路径的 307 门只挂在用户面那个入口上
-        // ⇒ 在 9443 打 `/api/login` 实测是 Traefik 404，不是应用的 307。
+        // 路径必须是 `/api/auth/login`。旧路径 `/api/login` 在**管理台入口**上没路由：
+        // 那条入口的允许面由 `portal/src/routes.js:343` 生成（`admin-auth` = `/api/auth` | `/api/me`
+        // | `/api/site`，另有 `admin-api` = `/api/admin`），旧路径那道 307 门只挂在用户面入口上
+        // ⇒ 在管理台入口打 `/api/login` 实测是 Traefik **404**（不是应用的 307）。
+        // 同一机制的先例写在 `routes.js:340-342`：「A1 真机矩阵里 `/api/sessions` 在管理台入口 404
+        // 就是这个机制」。（注：`deploy/traefik/dynamic/routes.yml` 是**运行时生成物**，不在仓库里，
+        // 要改允许面得改 `routes.js`，别去改那个文件。）
         const response = await requestJson('/api/auth/login', {
           method: 'POST',
           body: { login: variant, password },
