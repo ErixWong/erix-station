@@ -102,8 +102,10 @@ class AuditPool extends FakePool {
       const mActorId = s.match(/a\.actor_id = \$(\d+)/);
       if (mActorId) { const v = params[Number(mActorId[1]) - 1]; rows = rows.filter((r) => r.actor_id === v); }
 
-      const mLogin = s.match(/u\.login = \$(\d+)/);
-      if (mLogin) { const v = params[Number(mLogin[1]) - 1]; rows = rows.filter((r) => r.actor_login === v); }
+      // #1011：SQL 侧改成 `lower(u.login) = lower($N)` ⇒ 假库必须两侧折小写再比，
+      // 否则「按 actor 的 login 筛」这件事在单测里根本没说清（旧写法只认字面相等）。
+      const mLogin = s.match(/lower\(u\.login\) = lower\(\$(\d+)\)/);
+      if (mLogin) { const v = String(params[Number(mLogin[1]) - 1] ?? '').toLowerCase(); rows = rows.filter((r) => String(r.actor_login ?? '').toLowerCase() === v); }
 
       const mFrom = s.match(/a\.ts >= \$(\d+)::timestamptz/);
       if (mFrom) {
@@ -372,7 +374,9 @@ test('#964⑤ actor 传 login ⇒ 按 u.login 过滤，响应 actor 给 login', 
     const { body } = await get(srv, '?actor=alice');
     assert.deepEqual(body.items.map((i) => i.id), ['2']);
     assert.equal(body.items[0].actor, 'alice', '响应 actor 优先给可解析的 login');
-    assert.match(lastSql(srv.pool), /u\.login = \$\d+/, '非 uuid ⇒ 按 login 过滤');
+    // （#1011）这里原本还断了一句 `lastSql =~ /u\.login = \$\d+/`——扫的是发给驱动的 SQL 字面，
+    // 属「脚本查文本」：它既不能证明筛得对，又在 SQL 措辞变化时假红。上面的 id 集合 + actor 解析
+    // 已是行为判据 ⇒ 删掉那条形状断言。
   } finally { await srv.close(); }
 });
 

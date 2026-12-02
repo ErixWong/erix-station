@@ -751,3 +751,74 @@ describe('AdminUsersView FDE 名漂移（标红 + `!` 展开，#648）', () => {
     }
   });
 });
+
+// #1011：删号确认框的确认判据改成大小写无关（口径与后端一致；UI 层是 JS 归一，
+// 真正唯一性以 SQL 侧 lower() 为准）。
+// 手法：真 mount + 请求桩的 DOM 断言（同本文件 #800 那批）。**不再断源码切片**：
+// 上一版这里用 `adminUsersViewSource.indexOf('const deleteMatchesLogin')` + `toContain('toLowerCase()')`，
+// 那是拿实现形状当判据——写个等价的其它实现就假红，形状在而行为错掉就假绿。
+describe('#1011 删号确认框：确认判据大小写无关（mount + DOM）', () => {
+  // 本文件已在 #800 那批里调过 enableAutoUnmount(afterEach)（一个文件只能调一次），这里直接复用。
+  afterEach(() => { vi.unstubAllGlobals(); });
+
+  const json = (status: number, body: unknown): Response =>
+    new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
+
+  const userOf = (login: string): AdminUser => ({
+    id: `u-${login}`, login, display_name: login, email: null, mail_otp_enabled: false,
+    totp_login_enabled: true, file_upload_enabled: false,
+    role: 'fde', fde_name: login, status: 'active', totp_enabled: false,
+    last_login_at: null, last_activity_at: null, onboarding: null, offboarding: null,
+  } as unknown as AdminUser);
+
+  /**  mount 到“删号确认框已打开”这一步（编辑抽屉 → 危险区 → 删除入口）。 */
+  async function mountWithDeleteModal(login: string) {
+    setLocale('zh-CN');
+    const pinia = createPinia();
+    setActivePinia(pinia);
+    void useAdminStore();
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      if (url === '/api/admin/users') return json(200, { items: [userOf(login)] });
+      return json(200, { items: [] });
+    }));
+    const w = mount(AdminUsersView, {
+      global: {
+        plugins: [pinia, i18n],
+        stubs: { RouterLink: { template: '<a><slot /></a>' }, 'router-link': { template: '<a><slot /></a>' } },
+      },
+    });
+    await flushPromises();
+    await w.find('[data-test="edit-user"]').trigger('click');
+    await flushPromises();
+    await w.find('[data-test="edit-tab-danger"]').trigger('click');
+    await flushPromises();
+    const opener = w.find('[data-test="open-user-delete"]');
+    expect(opener.exists(), '危险区里要有「删除用户」入口').toBe(true);
+    await opener.trigger('click');
+    await flushPromises();
+    expect(w.find('[data-test="user-delete-modal"]').exists(), '确认框要打开').toBe(true);
+    return w;
+  }
+
+  it('填大小写变体（ERic）即解禁确认按钮；原样填写照常解禁；填错名字仍禁用', async () => {
+    const w = await mountWithDeleteModal('eric');
+    const input = w.find('[data-test="delete-login-confirmation"]');
+    const btn = () => w.find('[data-test="confirm-user-delete"]');
+
+    expect(btn().attributes('disabled'), '什么都没填时按钮应禁用').toBeDefined();
+
+    await input.setValue('ERic');
+    await flushPromises();
+    expect(btn().attributes('disabled'),
+      '库里是 eric，填 `ERic` 必须解禁——这正是本单修的缺陷').toBeUndefined();
+
+    await input.setValue('eric');
+    await flushPromises();
+    expect(btn().attributes('disabled'), '原样填写照常解禁（放宽不是只认大写输入）').toBeUndefined();
+
+    await input.setValue('erica');
+    await flushPromises();
+    expect(btn().attributes('disabled'), '填错名字仍须禁用（放宽的只是大小写）').toBeDefined();
+  });
+});

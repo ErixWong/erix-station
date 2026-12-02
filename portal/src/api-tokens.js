@@ -171,7 +171,7 @@ export async function revokeToken(pool, { userId, tokenId }) {
 export async function findUserIdByLogin(pool, login) {
   if (!login || typeof login !== 'string') return null;
   const res = await pool.query(
-    'SELECT id FROM users WHERE login = $1',
+    'SELECT id FROM users WHERE lower(login) = lower($1)',
     [login],
   );
   return res.rows?.[0]?.id ?? null;

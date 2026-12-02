@@ -152,7 +152,7 @@ export async function authenticate(pool, login, password, { log } = {}) {
   // #449：同理多读 `email`（只用于第二因素选择与发信，**不进 user DTO**）。
   const res = await pool.query(
     `SELECT id, login, display_name, role, fde_name, auth_source, status, password_hash, must_change_password, email, mail_otp_enabled, file_upload_enabled, totp_login_enabled, locale
-       FROM users WHERE login = $1 AND status = 'active'`,
+       FROM users WHERE lower(login) = lower($1) AND status = 'active'`,
     [login],
   );
   const row = res.rows?.[0];

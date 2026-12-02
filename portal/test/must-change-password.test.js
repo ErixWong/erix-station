@@ -86,17 +86,25 @@ class MustChangePool extends FakePool {
       const user = this.users.find((u) => u.fde_name === params[0]);
       return { rows: user ? [{ id: user.id, status: user.status }] : [] };
     }
-    if (sql.includes('SELECT 1 FROM users WHERE login')) {
+    // #1011：占用预检已改 SQL 侧 `lower(...) = lower($1)` ⇒ 假库必须两侧折小写再比。
+    // 条件文案也得跟着改，否则这里不命中 → 落到 `super.query` 静默回空（= “永远不撞”）。
+    if (sql.includes('SELECT 1 FROM users WHERE lower(login) = lower($1)')) {
+      const needle = String(params[0] ?? '').toLowerCase();
       return {
         rows: this.users
-          .filter((u) => u.login === params[0] && (!sql.includes('id <>') || u.id !== params[1]))
+          .filter((u) => typeof u.login === 'string'
+            && u.login.toLowerCase() === needle
+            && (!sql.includes('id <>') || u.id !== params[1]))
           .map(() => ({ '?column?': 1 })),
       };
     }
-    if (sql.includes('SELECT 1 FROM users WHERE email')) {
+    if (sql.includes('SELECT 1 FROM users WHERE lower(email) = lower($1)')) {
+      const needle = String(params[0] ?? '').toLowerCase();
       return {
         rows: this.users
-          .filter((u) => u.email === params[0] && (!sql.includes('id <>') || u.id !== params[1]))
+          .filter((u) => typeof u.email === 'string'
+            && u.email.toLowerCase() === needle
+            && (!sql.includes('id <>') || u.id !== params[1]))
           .map(() => ({ '?column?': 1 })),
       };
     }

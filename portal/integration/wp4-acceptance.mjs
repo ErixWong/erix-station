@@ -31,7 +31,7 @@
 //   · LLM binding / mock LLM runner（旧 ⑤⑥ 的前置）→ **wp5 / wp6**
 //
 // 运行（必须带隔离 env，否则护栏在第一条 docker 之前硬失败；见 lib/isolated-env.mjs）：
-//   rm -rf /tmp/station-db-<栈id>        # 必清：上一轮 alice 残留会撞 users_login_key + 旧 TOTP 让 step2 401
+//   rm -rf /tmp/station-db-<栈id>        # 必清：上一轮 alice 残留会撞 users_login_lower_ux + 旧 TOTP 让 step2 401
 //   source <隔离 env>
 //   node portal/integration/wp4-acceptance.mjs
 

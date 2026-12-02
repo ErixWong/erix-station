@@ -3361,7 +3361,7 @@ async function handleAdminAudit(req, res, ctx, url, session) {
   if (actor !== null && actor !== '') {
     const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(actor);
     params.push(actor);
-    where.push(isUuid ? `a.actor_id = $${params.length}` : `u.login = $${params.length}`);
+    where.push(isUuid ? `a.actor_id = $${params.length}` : `lower(u.login) = lower($${params.length})`);
     filterUsed.actor = auditFilterText(actor);
   }
 
@@ -5144,7 +5144,9 @@ async function handleLoginStep1(req, res, ctx) {
   }
 
   const ip = clientIp(req);
-  const rlKey = `login:${ip}:${login}`;
+  // 限流键里的 login 用 JS toLowerCase() 归一：这是**近似归一**——限流在查库前构造，拿不到 PG 的
+  // lower()；身份判定仍以 SQL 侧 lower() 为准（auth.js 走 lower(login)=lower($1)）。别以为限流键与身份匹配同键。
+  const rlKey = `login:${ip}:${login.toLowerCase()}`;
   const check = ctx.loginLimiter.check(rlKey);
   if (!check.allowed) {
     // 片 D：限流打满是最强的爆破信号，也要记（`rate_limited`）。best-effort，绝不改变 429 响应。
