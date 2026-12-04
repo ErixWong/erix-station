@@ -121,15 +121,16 @@ test('#438-B1 策略仍是 fold-llm（经引擎缺省分支），且 `keepRounds
     + '并在本文件里补一条负例判据');
 });
 
-test('#392-A3 行为实证：本站不传 strategy 时引擎走的那条缺省路，折叠后**必须**在消息流里留下替代物', async () => {
+test('#392-A3 行为实证：本站不传 strategy 时引擎走的那条缺省路，折叠后**必须**产出替代物（0.35 的落点是 foldSummary，不是消息）', async () => {
   const context = workerContextOption();
   // `fold-llm` 的工厂**必须**拿到 summarizer（0.34 的名字形态由引擎自动注入本 run 的 provider 摘要器；
   // 0.35 起这条注入发生在 `resolveCompactionStrategy(undefined, { foldLlmOptions })` 的缺省分支里）。
   // 这里注入一个桩：本格证的是「本站这份 context（不传 strategy）真能产出替代物」，引擎侧的接线由
   // `runner/test/fold-notes-e2e.test.js`（真 runToolLoop）负责，两层各管各的。
+  const SUMMARY_BODY = '已把 runner 的折叠策略切到 fold-llm 并跑过测试。';
   const strategy = resolveCompactionStrategy(undefined, {
     foldLlmOptions: {
-      summarizer: async () => '## 阶段\n已把 runner 的折叠策略切到 fold-llm 并跑过测试。',
+      summarizer: async () => `## 阶段\n${SUMMARY_BODY}`,
     },
   });
   const messages = makeRounds(12);
@@ -139,18 +140,37 @@ test('#392-A3 行为实证：本站不传 strategy 时引擎走的那条缺省�
   assert.ok(result.foldedRounds > 0, '前置：这一格必须真的折了（否则下面的断言是空断言）');
   assert.ok(Array.isArray(result.messages));
 
-  const joined = result.messages.map(textOf).join('\n');
-  assert.match(joined, /已把 runner 的折叠策略切到 fold-llm/,
-    '替代物缺席 ⇒ 又回到「模型不知道自己少了什么」（这是 A 片存在的理由）');
-  assert.doesNotMatch(joined, /摘要失败，已降级为统计摘要/,
-    '桩摘要器没抛错，却出现了降级标记 ⇒ 这条路上 fold-llm 没真跑（降级形态由 A2 的 e2e 单独证）');
   // foldSummary 的形态：source 必须是 llm（= 账本里 foldedFacts.origin 会是 semantic，不是 mechanical）
   assert.equal(result.foldSummary?.source, 'llm',
     `foldSummary.source 应为 "llm"（实得 ${JSON.stringify(result.foldSummary?.source)}）⇒ `
     + '账本的 foldedFacts.origin 会跟着从 mechanical 变成 semantic');
 
-  // **尾窗真的被读**（行为面，不靠字面量）：keepRounds=6 ⇒ 保留 10 条消息；keepRounds=0（全折）⇒ 只剩
-  // 摘要那一条。两发用**同一个桩摘要器**，差异只能来自那个数字。
+  // ① 「替代物真的产出了」在 0.35 的**落点**：`foldSummary.text`。
+  // erix-agent 0.35 起摘要**不再是一条消息**：`compact()` 返回的 `messages` 里没有摘要正文，摘要住在
+  // `foldSummary.text`（+ 被折原文 `foldedPayload`，随账本走），由引擎在**请求组装时**以「历史块」
+  // 插入（`src/loop/orchestrator.js:4703-4745`，块前缀 `HISTORY_BLOCK_PREFIX`）⇒ 请求层那一半由
+  // `fold-notes-e2e.test.js` 的 E1/E1b 证，本格只管策略层这一半。
+  assert.match(String(result.foldSummary?.text ?? ''), /已把 runner 的折叠策略切到 fold-llm/,
+    '替代物缺席 ⇒ 又回到「模型不知道自己少了什么」（这是 A 片存在的理由）');
+
+  // ② **反向判据（钉住 0.35 的新事实）**：`messages` 里**不含**摘要正文。
+  // 理由：摘要在 0.35 只有一个落点（请求组装时的历史块）。如果有人把摘要又塞回 `messages`（0.34 及
+  // 更早的形态），它会**渲染两次**（历史块一份 + 消息一份），既白烧预算又让「上下文里有多少历史」
+  // 无法账目化。同时钉「没有任何新造消息对象」：orchestrator 用**对象身份**判「本次折叠造出来的
+  // 摘要」，而 0.35 的策略不再靠新对象交摘要（现跑：新对象数 0）。
+  const joined = result.messages.map(textOf).join('\n');
+  assert.doesNotMatch(joined, /已把 runner 的折叠策略切到 fold-llm/,
+    '摘要正文出现在 messages 里 ⇒ 有人把摘要又塞回消息流，会与引擎的历史块重复渲染（0.35 的落点是历史块，不是消息）');
+  assert.equal(result.messages.filter((m) => !inputSet.has(m)).length, 0,
+    '0.35 的 compact() 不往 messages 里新造携带摘要的消息对象（落点改了，不许退回旧形态）');
+
+  // ③ 降级标记：桩没抛错 ⇒ 任何地方都不该出现降级文案（扫**整个 result**，因为 0.35 里摘要不在
+  // messages，只扫 joined 会扫不到）。降级形态（真抛错）由 A2 的 e2e 与 E8 单独证。
+  assert.doesNotMatch(JSON.stringify(result), /摘要失败，已降级为统计摘要/,
+    '桩摘要器没抛错却出现降级标记 ⇒ 这条路上 fold-llm 没真跑');
+
+  // **尾窗真的被读**（行为面，不靠字面量）：keepRounds=6 与 keepRounds=0（全折）两发用**同一个桩
+  // 摘要器**，差异只能来自那个数字。
   // ⚠ 探针不能拿「最后那轮的正文字符串」去搜：折叠的保真层会**逐字引用**被折原文（锚点节）⇒ 字符串
   //   在折完之后仍可能命中，拿它当判据会得出假绿/假红（E 片 §8.67 同形教训）。用**条数与折走轮数**。
   const allFolded = await strategy.compact(makeRounds(12), { keepRounds: 0 });
@@ -160,14 +180,11 @@ test('#392-A3 行为实证：本站不传 strategy 时引擎走的那条缺省�
   assert.ok(allFolded.messages.length < result.messages.length,
     `keepRounds=0 的消息条数应更少（实得 ${allFolded.messages.length} vs ${result.messages.length}）`);
   assert.equal(allFolded.messages.length, 1,
-    'keepRounds=0 = 「折掉除最后一轮以外的全部」（尾窗为 0 ⇒ 只剩摘要那一条）');
-
-  // 「会进账本」的口径代理：orchestrator 判「本次折叠造出来、确实进了请求的那份摘要」用的是
-  // **对象身份**（`!preCompactionMessages.has(message)`）⇒ 摘要必须是**新对象**才满足 ⇒
-  // `fedSummaryText !== ""` 成立 ⇒ `record.foldedSummary` 落账。
-  const carried = result.messages.filter((m) => !inputSet.has(m) && /fold-llm/.test(textOf(m)));
-  assert.ok(carried.length >= 1,
-    '摘要必须是折叠新造的消息对象，否则 orchestrator 的对象身份判据拿不到它 ⇒ 不进账本');
+    'keepRounds=0 = 尾窗清到底，只剩 1 条消息（那一条是留下的**原文**，不是摘要——摘要在 foldSummary.text）');
+  assert.equal(allFolded.foldSummary?.source, 'llm',
+    '全折那一发同样必须交 LLM 替代物（尾窗大小不得改变「有没有替代物」）');
+  assert.doesNotMatch(allFolded.messages.map(textOf).join('\n'), /已把 runner 的折叠策略切到 fold-llm/,
+    '全折时摘要同样不许出现在 messages 里（反向判据对两种尾窗都成立）');
 });
 
 // ── #392-A4（整格退役，erix-agent 0.35.0 / 工单 261204-01 S1）───────────────────
