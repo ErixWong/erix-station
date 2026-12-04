@@ -327,3 +327,57 @@ test('#1074 ③（源码级锁）：worker 失败路径同时打包装码与根�
   assert.match(worker, /level: 'warn',\s*\n\s*msg: `run failed: code=/,
     '级别是 warn（运维按级别过滤）');
 });
+
+// ---------- erix-agent #1101（工单 261204-07 / S7）：摘要器超时的预算事实原样透传 ----------
+// 0.36.0（纯加法版）给终局 summarizer_failed 的 error.details 加了一组**可选**预算事实（全可选键，
+// 没有那个事实就没那个键）：budgetMs / spentMs / timeoutMs / perCallTimeoutMs / instanceTimeoutMs。
+// 本层不读不洗这些键——只钉「原样透传 + 不发明」。真形状（引擎真会产出这些键）见
+// runner/test/summarizer-budget-facts.test.js 的真 runToolLoop 格。
+
+test('261204-07 ①（预算事实正向）：details 带五个预算键 ⇒ 逐键逐字相等 + 同一引用，rootErrorCode 逐字相等', () => {
+  const details = {
+    kind: 'timeout',
+    budgetMs: 30000,
+    spentMs: 12411,
+    timeoutMs: 9000,
+    perCallTimeoutMs: 9000,
+    instanceTimeoutMs: 30000,
+  };
+  const err = Object.assign(
+    new Error('fold-llm 摘要失败（timeout）：summarizer timed out'), {
+      code: 'summarizer_failed',
+      termination: { reason: 'failed', detail: 'fold failed', errorCode: 'summarizer_failed' },
+      errorCode: 'summarizer_timeout',
+      details,
+    },
+  );
+  const env = buildFailureEnvelope({ err });
+  assert.deepEqual(
+    env.error.details,
+    { kind: 'timeout', budgetMs: 30000, spentMs: 12411, timeoutMs: 9000, perCallTimeoutMs: 9000, instanceTimeoutMs: 30000 },
+    '五个预算事实键一个不许掉、一个不许改值',
+  );
+  assert.strictEqual(env.error.details, details, '原样透传 = 同一引用，不拷贝不洗字段');
+  assert.equal(env.error.rootErrorCode, 'summarizer_timeout', '根因码逐字相等');
+  assert.equal(env.error.code, 'summarizer_failed', '包装码层不受影响');
+  assert.deepEqual(Object.keys(env.error.details).sort(),
+    ['budgetMs', 'instanceTimeoutMs', 'kind', 'perCallTimeoutMs', 'spentMs', 'timeoutMs']);
+});
+
+test('261204-07 ②（反向：0.35 时代的形状）：details 只有 { kind } ⇒ 仍原样透传，**不发明** budgetMs 类键', () => {
+  const details = { kind: 'timeout' };
+  const err = Object.assign(
+    new Error('fold-llm 摘要失败（timeout）'), {
+      code: 'summarizer_failed',
+      termination: { reason: 'failed', detail: 'fold failed', errorCode: 'summarizer_failed' },
+      errorCode: 'summarizer_timeout',
+      details,
+    },
+  );
+  const env = buildFailureEnvelope({ err });
+  assert.deepEqual(env.error.details, { kind: 'timeout' }, '0.35 时代的形状：只有 kind');
+  assert.strictEqual(env.error.details, details, '仍是同一引用');
+  assert.deepEqual(Object.keys(env.error.details), ['kind'], '宿主不发明 budgetMs/spentMs/timeoutMs 等键');
+  assert.ok(!('budgetMs' in env.error.details), 'details 里没有 budgetMs 就不能凭空多出一个');
+  assert.equal(env.error.rootErrorCode, 'summarizer_timeout');
+});
