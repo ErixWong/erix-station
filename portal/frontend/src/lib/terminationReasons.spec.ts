@@ -94,7 +94,19 @@ describe('termination reason 单一常量（issue #212）', () => {
     // ⇒ 下面九值断言一字未改（不放宽任何断言，§8.27 先例）。
     // ⚠ `RUN_RETRYABLE_ERROR_CODES` 里的 `checkpoint_failed` 在 0.33.0 已**不再产出**，但旧档案里
     // 已经写着这个码的 run 仍要判可重试 ⇒ 本单**值域不动**，只是注释说明了它为何留着。
-    expect(ENGINE_VERSION_FOR_TERMINATION_REASONS).toBe('0.34.0');
+    // 0.34.0 → 0.35.0（工单 **261204-06**）**十度核**，按**装着的** 0.35.0 现查（不是照抄旧注释）：
+    // `node_modules/erix-agent/src/loop/orchestrator.js` 的 `termination` typedef 今天在 `:811`，
+    // 取到的仍是**同一组九值、同一声明顺序**：`"end_turn"|"no_tool"|"stall"|"max_rounds_cap"|` 后接
+    // `"judge_done"|"continuation_exhausted"|"final_guard_unverified"|"aborted"|"failed"`；
+    // `src/loop/termination.js` 的 reason 字面值 `grep -oE … | sort -u` 取到的也是那九个；第十个值
+    // `persistence_failed` 仍由 `fail()` 定（`orchestrator.js:1663-1667` 那个 `? "failed" :
+    // "persistence_failed"` 定值三元仍在）⇒ **reason 值域零增删**，0.35 的新增全在**事件面**
+    //（那 5 类 `LoopEvent`，见 `useEventStream.ts` 里 S1 那一段）⇒ 下面十值断言一字未改，
+    // 本 tripwire 只做它该做的那一半：追版本号。
+    // ⚠ 为什么必须**重核**而不是只改字面量：这个常量唯一的用途就是逼人重读一遍 reason 全集——
+    // 只改字面量等于把 tripwire 拆了：它会一直绿，哪怕上游哪天多产一个 reason，前端就会拿**没有
+    // 文案的 reason** 上屏（#236 那条「任何 reason 都不许裸英文上屏」的红线随之破）。
+    expect(ENGINE_VERSION_FOR_TERMINATION_REASONS).toBe('0.35.0');
     for (const legacy of LEGACY_TERMINATION_REASONS) expect(TERMINATION_REASON_SET.has(legacy)).toBe(false);
   });
 
