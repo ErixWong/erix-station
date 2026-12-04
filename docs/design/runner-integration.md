@@ -90,16 +90,14 @@ worker 侧对上游的**全部**依赖面（D4'，再没有别的）：
    契约面由本站自有的格承担：`file-tools.test.js` / `file-tools-contract.test.js` / `masked-paths.test.js`
    / `vendor-provenance.test.js`（+ `system-prompt.test.js` 的工具面描述）。**上游升版不再自动验收本站的
    文件工具面**，升引擎时要手动跑这五个格。
-2. `runner/lib/file-tools.js` 里那行工厂 import 改了来源，而 `runner/test/abort-signal.test.js`（#211 那格）
-   钉的是字面 `import { createFileTools as createUpstreamFileTools } from 'erix-agent/tools'` ⇒ 本站把那行
-   以**历史行注释**的形式留在装配层文件里（那格仍绿；该格防的是「退回本地 fork」，本站没收敛成本地 fork，
-   只是把上游实现搬进来）。该格归其主下轮翻成「来源可以是 vendored 件」。
-3. 两件本站白名单外的连带红，已知、有归属，**不在本单修**：
-   `portal/test/engine-upgrade-299.test.js` 判据③（钉 `file-tools-contract.test.js` 里必须有
-   `fileToolsContract`）——随步骤 3 的退役要翻；`portal/test/deploy-env-delegate.test.js` 活二①（扫
-   `runner/lib/**` 的 `process.env.*`）——vendored 件把上游自带的 knob **`ERIX_FILE_READ_MAX_BYTES`** 带进了
-   扫描面（本站不注入它，§5 的口径不变），要么补 `deploy/**` 三腿，要么进那格的例外清单（两者都在
-   `deploy/**` + portal 测试面，属 S4/部署面）。
+2. `runner/test/abort-signal.test.js`（#211 那格）原先钉的是工厂 import 的**字面来源**
+   `'erix-agent/tools'`，来源换成收编件后该格必须同批翻成「来源 = `./vendor/erix-file-tools-0.34.0.js`」
+   （并单钉 `classifyFileToolResult` 仍取上游）。**不许**把旧字面留在装配层注释里糊过正则——那是「注释绿」，
+   已在本单复核时改掉并写进该格注记。
+3. 两处随包面随收编同批翻（复核时落地，不是遗留）：`portal/test/engine-upgrade-299.test.js` 判据③的
+   套件登记册移除 `fileToolsContract`（有意替换，契约面转由本站自有格承担）；
+   `deploy/env-legs-exceptions.json` 登记 vendored 件自带的 `ERIX_FILE_READ_MAX_BYTES`（本站**从不注入**，
+   §5 口径不变 ⇒ 三腿一条不补），并同步 `#579` 全量闸的例外表清单（16→17）。
 
 ---
 
