@@ -116,6 +116,27 @@ export const EVENT_TYPES = [
   // / `http.js` 的 `HISTORY_EVENT_TYPES`；决定与理由钉在 `portal/test/event-surface-contract.test.js` 的豁免表。
   'final_text_textualized_tool_call',
   'deliverable_blind',
+  // 工单 261204-05 / S1（erix-agent 0.35.0）：`LoopEvent` 联合类型今天解析到 **32 类**（本站从已安装
+  // 引擎源码现算，不手抄）。与 0.34 相比**多这 5 类**（另有 3 条 `continuity_*` 已被上游整条删掉，
+  // 处置见下面 S6 那段与 `portal/test/event-surface-contract.test.js` 里的记账注释）。
+  // 这 5 类本站以前一类都订不到 ⇒ 写入侧照旧往 `run_events` 里写、读侧三个集合里没它们 = #421 那颗坑。
+  // 逐类决定（理由同时钉在同一张测的豁免表里，S2 要求「写了才算决定」）：
+  //   · `resume_input_dropped` —— **进时间线**（发射点 0.35.0 `orchestrator.js:2840`，载荷 `fields: string[]`）：
+  //     续跑把调用方这次递进来的输入丢了。本站 `resume` 会传 task ⇒ 这是用户看得见的损失，刷新后也必须在
+  //     ⇒ 同时进下面的 `HISTORY_REPLAY_TYPES` 与 `http.js` 的 `HISTORY_EVENT_TYPES`（三处只加一边就是
+  //     「实时收不到」或「刷新后消失」，#288 老坑）。
+  //   · 其余 4 类（`round_usage` / `board_rejected` / `store_folds_channel_absent` / `history_block_budget`）
+  //     —— **豁免**（订得到、不刷行、不回放）：`round_usage` 是 `round_end` 已带的那本账的逐轮重复、
+  //     `board_rejected` 是引擎内部白板闸（`detail` 只有两个枚举值、用户没有可操作对象）、
+  //     `store_folds_channel_absent` 在本站**结构上每跑必发**（本站 store 不实现 `appendFold`）、
+  //     `history_block_budget` 是四个数值组成的诊断账。逐条理由写在豁免表里（S3 还钉着「不许偷进回放」）。
+  //     runner 侧也**不**为它们建 notice（`runner/lib/engine-notices.js` 保持 11 类）：前三类分别是每轮 /
+  //     每跑事件，建成 notice 就是 LOG 刷屏 —— 这是一条**决定**，不是漏做。
+  // 渲染不在本单：中性分隔行的中英双语文案要落 `src/i18n/locales/{zh-CN,en}.ts`，那两个文件不在本单
+  // 白名单里 ⇒ 在那之前 `resume_input_dropped` 是「订得到 + 回放得到、暂时不刷行」，与 `textualized_tool_call`
+  // 第一次进集合时的形态同类（上面 #243 那段写的就是同一个口径）。
+  'round_usage', 'board_rejected', 'store_folds_channel_absent',
+  'resume_input_dropped', 'history_block_budget',
 ] as const;
 
 // issue #42：run_end 分级文案的异常终止集合（end_turn 之外的正常/未知原因保持灰色中性）。
@@ -171,6 +192,12 @@ const HISTORY_REPLAY_TYPES = new Set([
   // 它是展示类、不驱动运行态状态机：红色面仍只由 `run_end` 负责（这条事件本身说的是「请求已原样发出」，
   // 不是「本轮失败」）。
   'user_turn_guard_unrecoverable',
+  // 工单 261204-05 / S1（erix-agent 0.35.0）：续跑丢掉调用方这次递进来的输入（载荷 `fields`）——
+  // 本站 `resume` 会传 task，所以这是用户看得见的事实，**刷新后也必须看得到**。
+  // 与上面 `EVENT_TYPES`、下面 `http.js` 的 `HISTORY_EVENT_TYPES` **同步**加（三处只加一边就分别得到
+  // 「实时收不到」或「刷新后消失」；S4 要求两个集合逐项相等）。它是展示类、不驱动运行态状态机：
+  // 红色面仍只由 `run_end` 负责。渲染文案（双语）在下一步落（locale 文件不在本单白名单，见 `EVENT_TYPES` 那段）。
+  'resume_input_dropped',
   // issue #243：与 `http.js` 的 `HISTORY_EVENT_TYPES`、上面 `EVENT_TYPES` **同步**加（三处只加一边
   // 就分别得到「实时收不到」或「刷新后消失」；对账判据 `portal/test/event-surface-contract.test.js`
   // 的 S4 要求两个集合逐项相等）。上游 erix-agent #182 的教训正是「实时看得见、刷新后消失」。
@@ -1144,6 +1171,42 @@ export function useEventStream(hooks: EventStreamHooks) {
           channel: noticeToken(d.channel),
           reason: noticeToken(d.reason),
         }));
+        return;
+      // ---- 工单 261204-05 / S1（erix-agent 0.35.0）：联合类型新增的 5 类 ----
+      // 载荷形状逐条对着 0.35.0 的发射点写（不凭记忆造键；推测键的后果是**永不触发**，不是报错）：
+      //   round_usage                 {round, outputTokens, inputTokens?}       orchestrator.js:6385
+      //   board_rejected              {round, detail}（detail 只有 over-limit /
+      //                               empty-over-nonempty 两值）                orchestrator.js:4443（闸在 run-state.js:708-725）
+      //   store_folds_channel_absent  专用 folds 通道被跳过                      orchestrator.js:1499 / :1509 / :1527
+      //   resume_input_dropped        {fields: string[], …}                     orchestrator.js:2840
+      //   history_block_budget        {apiInputBefore, apiEstimateBefore,
+      //                               apiInputAfter, tokensAfter}               orchestrator.js:4762
+      case 'resume_input_dropped':
+        // **进时间线**（决定在 `EVENT_TYPES` 与 `HISTORY_REPLAY_TYPES` 两段里；它**不在**豁免表，
+        // S2 要验证的正是「进时间线的不能同时在豁免表里」）：续跑丢了调用方这次递进来的输入，
+        // 本站 `resume` 会传 task ⇒ 不是「结构上不产生」那一类。
+        // 本行**暂时不刷**：中性分隔行的双语文案要落 `src/i18n/locales/{zh-CN,en}.ts`，那两个文件不在
+        // 本单白名单 ⇒ 渲染在下一步落（口径同 `textualized_tool_call` 首次进集合时那一次）。
+        return;
+      case 'round_usage':
+        // **豁免**：`round_end` 已经带同一轮的 usage（载荷里就有），逐轮再来一行是把同一本账说两遍；
+        // 本站的水位线 / 动量观察面在 `dispatch` 顶部的 `hooks.onEvent` 上 ⇒ 订得到就够（真要看逐轮
+        // 用量，去 `run_events` 里查这一类，不必在时间线里排一行）。
+        return;
+      case 'board_rejected':
+        // **豁免**：引擎内部「白板」（board）更新被闸挡下，`detail` 只有 `over-limit` /
+        // `empty-over-nonempty` 两个值 ⇒ 用户没有任何可操作对象；事实本身在 `run_events` 与引擎
+        // run state 两处都留了账（要看去那两处）。
+        return;
+      case 'store_folds_channel_absent':
+        // **豁免**：本站 store **结构上**不实现 `appendFold` / `loadFolds` ⇒ 专用 folds 通道被跳过，
+        // 这条**每跑必发**（三个发射点都在通道探测上），进时间线就是每跑一行固定噪声；
+        // 折叠本身仍落轮记录，用户看到的折叠可见性由历史块负责。
+        return;
+      case 'history_block_budget':
+        // **豁免**：四个数（`apiInputBefore` / `apiEstimateBefore` / `apiInputAfter` / `tokensAfter`）
+        // 是「历史块装进请求后的 token 账」= 诊断量，不是用户可行动的事实；时间线里 `compaction` 行
+        // 已经把「折了 / 没折」说给用户在案，runner 侧 E1b 也钉了「块被丢要响」。
         return;
       case 'tool_output_aggregate':
       case 'final_guard_extend':

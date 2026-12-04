@@ -153,6 +153,14 @@ const EXEMPT_FROM_TIMELINE = {
   // issue #895（erix-agent 0.34.0，上游 #862）：引擎新增两类事件，本站已有自己的用户面，不进时间线。
   final_text_textualized_tool_call: '引擎侧文本化散文事件，与本站同一终态事务合成的 textualized_tool_call（#243/#895）是同一事实两种载体，时间线再加=说两遍；订得到不进回放不下发',
   deliverable_blind: '引擎内部「散文文本不算交付物」判定信号（§2.2），无独立用户动作；用户面已由 textualized_tool_call 承担；订得到不进回放不下发',
+  // 工单 261204-05 / S1（erix-agent 0.35.0）：`LoopEvent` 联合类型新增 5 类，其中 4 类在本站裁定为
+  // 「订得到、不刷行、不回放」。共同前提：它们都**不进** runner 的 notice（`runner/lib/engine-notices.js`
+  // 保持 11 类）——前三类是每轮 / 每跑事件，建成 notice 就是 LOG 刷屏；第四条的载荷只是四个诊断数，
+  // 没用户可行动信息。这也是一条**决定**（不是漏做），写在下面每条的理由里。
+  round_usage: '每轮 token 用量（round/outputTokens/可选 inputTokens，发射点 0.35.0 orchestrator.js:6385）：round_end 已带同一轮的 usage，逐轮再来一行是把同一本账说两遍；订得到即可（水位线/诊断要用时去 run_events 查这一类）；runner 侧不建 notice（每轮事件会刷屏）；不进回放不下发',
+  board_rejected: '引擎内部「白板」更新被闸挡下（发射点 0.35.0 orchestrator.js:4443，闸在 run-state.js:708-725），detail 只有 over-limit / empty-over-nonempty 两个枚举值 ⇒ 用户没有任何可操作对象；事实已在 run_events 与引擎 run state 两处留账（要看去那两处）；不进回放不下发',
+  store_folds_channel_absent: 'store 没实现 appendFold/loadFolds ⇒ 专用 folds 通道被跳过（三个发射点 0.35.0 orchestrator.js:1499/:1509/:1527 都在通道探测上），而本站 store 结构上就是这样 ⇒ **每跑必发**；进时间线就是每跑一行固定噪声，折叠仍落轮记录、用户看的折叠可见性由历史块负责；runner 侧不建 notice（每跑事件会刷屏）；不进回放不下发',
+  history_block_budget: '历史块装进请求后的 token 账（apiInputBefore/apiEstimateBefore/apiInputAfter/tokensAfter，发射点 0.35.0 orchestrator.js:4762）是诊断量而非用户可行动事实；时间线里 compaction 行已在说「折了/没折」，runner 侧 S3b 的 E1b 已钉「块被丢要响」；runner 侧不建 notice（每轮事件会刷屏）；不进回放不下发',
 };
 
 /** 引擎真发、本站**故意不订**的事件（不进 `EVENT_TYPES`）。0.30.0 起**为空**。 */

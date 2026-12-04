@@ -4438,6 +4438,14 @@ export const HISTORY_EVENT_TYPES = new Set([
   // 用户刷新来看「这次怎么失败了」时必须看得到。与前端 `EVENT_TYPES` + `HISTORY_REPLAY_TYPES` 是
   // **三处独立存亡的集合**（#288 教训），本单同改。
   'user_turn_guard_unrecoverable',
+  // 工单 261204-05 / S1（erix-agent 0.35.0，发射点 `orchestrator.js:2840`）：`resume_input_dropped`
+  // ——续跑把调用方这次递进来的输入（`fields: string[]`）丢了。本站 `resume` 会传 task ⇒ 这条事件在
+  // 本站**真会发**，而它说的是「你这次给的话没生效」，用户刷新来看这次 run 时必须看得到。
+  // 与前端 `EVENT_TYPES` + `HISTORY_REPLAY_TYPES` **三处独立存亡**（#288 教训），本单同改；
+  // S4 要求前端回放集合与本表逐项相等 ⇒ 只加一边必红。其余 4 个 0.35 新类型是显式豁免
+  //（`round_usage` / `board_rejected` / `store_folds_channel_absent` / `history_block_budget`），
+  // 理由逐条写在 `portal/test/event-surface-contract.test.js` 的豁免表里，S3 钉着它们不许进本表。
+  'resume_input_dropped',
   // issue #243：`textualized_tool_call`（**本站自造**，由 `internal.js#finishRun` 在终态事务里合成）
   // ——「这次终局正文是一段被文本化的工具调用」= 交付报告可能没生成。它**必须进本白名单**：
   // 上游 erix-agent #182 的教训就是「实时看得见、刷新后消失」，而这条事件说的恰恰是
