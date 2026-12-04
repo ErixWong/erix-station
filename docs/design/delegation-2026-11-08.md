@@ -111,7 +111,7 @@ AGENTS.md 已注入、预览端口规则，对子全是噪音且会诱导它调�
   2. `store = createFileTranscriptStore({ dir: transcriptsDir })`（包根导出，已验）
   3. `runToolLoop({ config: { run: { runId: request.runId, parentRunId, cwd: childCwd,
      maxRounds: childMaxRounds, stream: true, replayPolicy: 'per-tool-declaration' },
-     metadata: {...}, tuning: { maxTokens }, folding: { context: { strategy:'fold-llm', keepRounds: 6 } },
+     metadata: {...}, tuning: { maxTokens }, folding: { context: { keepRounds: 6 } },   // erix-agent 0.35.0 起 strategy 名字形态已删（缺省即 fold-llm）
      timing: { deadlineMs: Date.now() + (request.deadlineMs ?? childDeadlineMs) } },
      provider, tools: childTools, executeTool, store, signal,
      onEvent: (e) => onChildLiveness(request.runId),   // 只刷保活，**不转发事件**

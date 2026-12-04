@@ -1190,9 +1190,17 @@ async function startRun(msg) {
           //      · `estimatedTokens / budgetTokens > 2` 时引擎把它收紧成 `Math.min(配置值, 2)`
           //        （`orchestrator.js:3858-3859`）⇒ **小窗口高负载下实际会掉到 2，这是设计**，
           //        不是本站配错。
+          // **显式传**的两条摘要死线（工单 261204-03 / S3c，实测证据见下）：
+          //   · `summarizerTimeoutMs: 60_000`（单发上限）+ `summarizerBudgetMs: 300_000`（整条摘要步骤的死线）。
+          //     为什么破例写死（§8.73 本来是「省略 = 用上游默认」）：**默认值会整条 run 打死**。上游缺省是
+          //     单发 30s（`provider-summarizer.js:170`）+ 整步 30s（`fold-llm.js:618`），而这两条是**首发与超窗
+          //     重试共享**的一条死线 ⇒ 大折叠（本次账本 ~13.6 万 token 上下文）在重试那一发只剩 7.5–9.1s。
+          //     实测两次（同一 runId，`fold summarizer timed out after 7569ms` / `9081ms`）⇒ 0.35 把摘要器失败
+          //     定成**终态错误**（不是降级）⇒ 整条 run 死。上游自己的 `scripts/fold-e2e.mjs` 也正是因为这条
+          //     显式写 60s / 300s（注释原话：「默认单步预算 30s / 单发 30s 会中途超时 ⇒ summarizer_failed、
+          //     整个折叠回滚」）。代价：单次折叠最坏从 30s 变 300s（只在真折叠时发生）。
           // 仍然**不传**（各自一条负例判据钉住「不在场」，`fold-strategy.test.js` A5/A6）：
-          //   · 四个上限（`summarizerTimeoutMs` / `firstByteTimeoutMs` / `maxSummaryBytes` /
-          //     `maxSummaryTokens`）——上游缺省即本站裁定值（§8.73 口径）；
+          //   · 其余上限（`firstByteTimeoutMs` / `maxSummaryBytes` / `maxSummaryTokens`）——上游缺省即本站裁定值；
           //   · `workingSetRecentRounds`（上游默认关；#612 实测打开更贵，只在主 agent 的测量里当对照臂）；
           //   · `foldAtRatio`、`config.continuity.handoff`。
           // 不给 env 旋钮：策略与尾窗不是运维参数（改它要改的是判据不是配置），且 #331 的前例摆在那儿。
@@ -1211,6 +1219,8 @@ async function startRun(msg) {
           /* #392:context-strategy:start */
           context: assertCompactContext({
             keepRounds: 6,
+            summarizerTimeoutMs: 60_000,
+            summarizerBudgetMs: 300_000,
           }),
           /* #392:context-strategy:end */
           // ── issue #440：工具结果折叠的两个旋钮（A/B 的开关）─────────────────────────────────

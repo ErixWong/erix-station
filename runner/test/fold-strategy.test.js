@@ -115,7 +115,8 @@ test('#438-B1 策略仍是 fold-llm（经引擎缺省分支），且 `keepRounds
     + '引擎会收紧成 `Math.min(配置值, 2)` ⇒ 小窗口高负载下实际会掉到 2，**这是设计不是 bug**');
   // 除这一项之外一个键都不许有（#331 死光纤守卫 + 切片 B「仍然不传」的正面表述；
   // 0.35.0 起 `strategy` 已不是合法键 ⇒ 混进来同样在这格红）
-  assert.deepEqual(Object.keys(context).sort(), ['keepRounds'],
+  assert.deepEqual(Object.keys(context).sort(),
+    ['keepRounds', 'summarizerBudgetMs', 'summarizerTimeoutMs'],
     'context 里出现了本片没有裁定的键：每加一个键都要先证明引擎真读它（#331 那根「没人读的光纤」），'
     + '并在本文件里补一条负例判据');
 });
@@ -188,8 +189,10 @@ test('#392-A3 行为实证：本站不传 strategy 时引擎走的那条缺省�
 // ⚠ 判据方向是**负例**：它们一旦出现在 `context` 里就红（哪怕值恰好等于缺省），
 // 因为「写死」与「省略」在漂移时是两件事。
 const NOT_PASSED = [
-  // 四个上限（erix-agent #488/#493）：上游缺省即本站裁定值
-  'summarizerTimeoutMs', 'firstByteTimeoutMs', 'maxSummaryBytes', 'maxSummaryTokens',
+  // 其余上限（erix-agent #488/#493）：上游缺省即本站裁定值。
+  // ⚠ `summarizerTimeoutMs` 与 `summarizerBudgetMs` 已从本清单**移出**：工单 261204-03 / S3c 起它们
+  //   必须显式在场（默认 30s/30s 会把整条 run 打死，实测见下面 B2b）。
+  'firstByteTimeoutMs', 'maxSummaryBytes', 'maxSummaryTokens',
   // 工作集地板（#612 默认关）/ 折叠触发比例（默认 1.0）
   'workingSetRecentRounds', 'foldAtRatio',
 ];
@@ -203,7 +206,23 @@ test('#438-B2 四个上限 / workingSetRecentRounds / foldAtRatio 仍然**不在
   // 反向：白名单**必须**认得它们（将来主 agent 量完要写死时，不能被本站自己的校验器拦下）
   const block = read('worker.js').match(STRATEGY_MARKERS);
   const context2 = new Function('assertCompactContext', `return {${block[1]}}`)(assertCompactContext).context;
-  assert.deepEqual(Object.keys(context2).sort(), ['keepRounds']);
+  assert.deepEqual(Object.keys(context2).sort(),
+    ['keepRounds', 'summarizerBudgetMs', 'summarizerTimeoutMs']);
+});
+
+// ── B2b（工单 261204-03 / S3c）：摘要器的两条死线必须显式抬到 60s / 300s ──────────────────
+// 为什么破例写死（§8.73 本来是「省略 = 用上游默认」）：**默认值会整条 run 打死**。
+// 上游缺省 = 单发 30s（`provider-summarizer.js:170`）+ 整步 30s（`fold-llm.js:618`），而这两条是
+// **首发与超窗重试共享**的一条死线 ⇒ 大折叠（实测账本 ~13.6 万 token 上下文）重试那一发只剩 7.5–9.1s。
+// 实测两次同一 runId：`fold summarizer timed out after 7569ms` / `9081ms`；0.35 把摘要器失败定成
+// **终态错误**（不是降级）⇒ 整条 run 死。上游 `scripts/fold-e2e.mjs` 同样显式写 60s / 300s。
+// 代价（写清，别当没发生）：单次折叠最坏从 30s 变 300s（只在真折叠时发生）。
+test('#261204-03 摘要器两条死线显式在场且逐字等于 60s / 300s（默认 30s/30s 会整条 run 打死）', () => {
+  const context = workerContextOption();
+  assert.equal(context.summarizerTimeoutMs, 60_000,
+    'summarizerTimeoutMs 必须是 60000（单发上限）；删掉这一行 ⇒ 退回引擎缺省 30s');
+  assert.equal(context.summarizerBudgetMs, 300_000,
+    'summarizerBudgetMs 必须是 300000（整条摘要步骤死线，首发与超窗重试共享）；删掉 ⇒ 退回 30s');
 });
 
 test('#438-B3 `config.continuity` / `capabilities.hooks.continuityProvider` 一个都不传（handoff 默认 off）', () => {
