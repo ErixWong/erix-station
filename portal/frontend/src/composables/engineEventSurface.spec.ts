@@ -232,4 +232,54 @@ describe('#421 四类诊断事件的文案', () => {
     expect(dirty).toContain('?');
     expect(dirty).not.toContain('[object Object]');
   });
+
+  // 工单 **261204-06**（erix-agent 0.35.0）：`resume_input_dropped`。上一单只把它加进了三处集合，
+  // **渲染欠着**（locale 文件不在当时那单的白名单）⇒ 「订得到 + 回放得到但不刷行」是 S4 当时留下的
+  // 口径没兑现。本单补成真刷行，所以这里钉三件事：实时帧刷、**回放帧也刷**（漏在
+  // `HISTORY_REPLAY_TYPES` 就是「刷新后消失」，#288 老坑），行里带着被丢掉的**字段名**（不写就等于
+  // 只说「丢了」而不说丢了什么，用户无从行动），而且是**中性行**（`onSysErr` 一次都不许多——它
+  // 说的是「这次输入没进来」，不是「本轮失败」，红色面仍只由 `run_end` 负责）。
+  // 载荷对着发射点写：0.35.0 `orchestrator.js:2840` = `{ type, runId, round: 0, fields: string[] }`。
+  it('resume_input_dropped：实时帧与回放帧都刷同一行中性分隔行，行里带被丢掉的字段名', () => {
+    const hooks = makeHooks();
+    const s = useEventStream(hooks);
+    s.connect('sess-1');
+    lastES().emit('resume_input_dropped', { runId: 'r1', round: 0, fields: ['task', 'images'] });
+    expect(hooks.onSep.mock.calls.length).toBe(1);
+    const line = hooks.onSep.mock.calls[0][0] as string;
+    for (const needle of ['task', 'images']) expect(line, needle).toContain(needle);
+    hooks.onSep.mockClear();
+    s.replayEvent({ seq: 1, run_id: 'r1', type: 'resume_input_dropped', payload: { runId: 'r1', round: 0, fields: ['task'] } });
+    expect(hooks.onSep.mock.calls.length, '漏在 HISTORY_REPLAY_TYPES ⇒ 刷新后消失').toBe(1);
+    expect(hooks.onSysErr).not.toHaveBeenCalled(); // 全是中性行：它不是失败
+  });
+
+  // 清洗口径同 #261 / #283，只是这次面是**数组**：脏元素不渗 `[object Object]`；整份缺失写 `?`。
+  // 反面钉住「不许拿 0 冒充」：载荷里 `round` 恒为 0 ⇒ 行里只要出现孤立的 0，就说明把引擎的占位值
+  // 当轮号上了屏（那不是事实，是个假数）。
+  it('resume_input_dropped：脏字段名退 ?，fields 缺失也写 ?（不拿 0 或空串冒充）', () => {
+    const hooks = makeHooks();
+    useEventStream(hooks).connect('sess-1');
+    lastES().emit('resume_input_dropped', { round: 0, fields: [{ nope: 1 }, 'a b;rm -rf'] });
+    const dirty = hooks.onSep.mock.calls[0][0] as string;
+    expect(dirty).toContain('?');
+    expect(dirty).not.toContain('[object Object]');
+    hooks.onSep.mockClear();
+    lastES().emit('resume_input_dropped', { round: 0 });
+    const bare = hooks.onSep.mock.calls[0][0] as string;
+    expect(bare).toContain('?');
+    expect(bare).not.toMatch(/(^|[^0-9])0([^0-9]|$)/);
+  });
+
+  // 双语同步（缺 en key 会回落中文 ⇒ 本行就带中文，这条会红）。同时钉住分隔符不是 `、`：
+  // 字段列表若用 CJK 标点拼，en 文案就被染上中文了。
+  it('resume_input_dropped：en 语言下也有文案（i18n 两份语言同步；缺 key 会回落中文 ⇒ 这条会红）', () => {
+    setLocale('en');
+    const hooks = makeHooks();
+    useEventStream(hooks).connect('sess-1');
+    lastES().emit('resume_input_dropped', { round: 0, fields: ['task', 'images'] });
+    const line = hooks.onSep.mock.calls[0][0] as string;
+    expect(line).not.toMatch(/[\u4e00-\u9fff]/);
+    for (const needle of ['task', 'images']) expect(line, needle).toContain(needle);
+  });
 });

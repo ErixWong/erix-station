@@ -135,9 +135,9 @@ export const EVENT_TYPES = [
   //     `history_block_budget` 是四个数值组成的诊断账。逐条理由写在豁免表里（S3 还钉着「不许偷进回放」）。
   //     runner 侧也**不**为它们建 notice（`runner/lib/engine-notices.js` 保持 11 类）：前三类分别是每轮 /
   //     每跑事件，建成 notice 就是 LOG 刷屏 —— 这是一条**决定**，不是漏做。
-  // 渲染不在本单：中性分隔行的中英双语文案要落 `src/i18n/locales/{zh-CN,en}.ts`，那两个文件不在本单
-  // 白名单里 ⇒ 在那之前 `resume_input_dropped` 是「订得到 + 回放得到、暂时不刷行」，与 `textualized_tool_call`
-  // 第一次进集合时的形态同类（上面 #243 那段写的就是同一个口径）。
+  // 渲染已在工单 **261204-06** 落齐：双语文案 `stream.event.resumeInputDropped` + `dispatch` 里的中性分隔行。
+  // 上一单交付时它只是「订得到 + 回放得到、暂时不刷行」（locale 文件不在当时那单的白名单里），形态与上面
+  // #243 写的 `textualized_tool_call` 首次进集合那一次同类——现在不再是那个形态了。
   'round_usage', 'board_rejected', 'store_folds_channel_absent',
   'resume_input_dropped', 'history_block_budget',
 ] as const;
@@ -202,7 +202,7 @@ const HISTORY_REPLAY_TYPES = new Set([
   // 本站 `resume` 会传 task，所以这是用户看得见的事实，**刷新后也必须看得到**。
   // 与上面 `EVENT_TYPES`、下面 `http.js` 的 `HISTORY_EVENT_TYPES` **同步**加（三处只加一边就分别得到
   // 「实时收不到」或「刷新后消失」；S4 要求两个集合逐项相等）。它是展示类、不驱动运行态状态机：
-  // 红色面仍只由 `run_end` 负责。渲染文案（双语）在下一步落（locale 文件不在本单白名单，见 `EVENT_TYPES` 那段）。
+  // 红色面仍只由 `run_end` 负责。渲染文案（双语）已落 `stream.event.resumeInputDropped`（工单 261204-06）。
   'resume_input_dropped',
   // issue #243：与 `http.js` 的 `HISTORY_EVENT_TYPES`、上面 `EVENT_TYPES` **同步**加（三处只加一边
   // 就分别得到「实时收不到」或「刷新后消失」；对账判据 `portal/test/event-surface-contract.test.js`
@@ -426,6 +426,17 @@ function noticeNum(v: unknown): string {
 const NOTICE_TOKEN_RE = /^[A-Za-z][A-Za-z0-9_.]{0,63}$/;
 function noticeToken(v: unknown): string {
   return typeof v === 'string' && NOTICE_TOKEN_RE.test(v) ? v : '?';
+}
+
+// 工单 261204-06：`resume_input_dropped` 的 `fields: string[]`（0.35.0 `orchestrator.js:2840` 发的是
+// 字段名数组）。数组面同样只有 `noticeToken` 这一条路：逐个过形状闸（#261），脏元素（对象 /
+// 带空格的整句话 / 超长串）不渗进用户可见文案；**整份缺失**（不是数组 / 空数组 / 全是脏元素）退 `?`，
+// 绝不写 `0` 冒充「一个字段都没丢」，也不拿空串冒充「没有字段」（#283 口径）。
+// 分隔符用 ` / ` 而不是 `、`：本行在中英两种语言下都要刷，CJK 标点会把 en 文案染上中文（判据在
+// `engineEventSurface.spec.ts` 的双语格）。
+function noticeFieldList(v: unknown): string {
+  const kept = Array.isArray(v) ? v.map(noticeToken).filter((token) => token !== '?') : [];
+  return kept.length > 0 ? kept.join(' / ') : '?';
 }
 
 function judgeOptionalDash(value: unknown, max: number): string {
@@ -1184,11 +1195,13 @@ export function useEventStream(hooks: EventStreamHooks) {
       //   history_block_budget        {apiInputBefore, apiEstimateBefore,
       //                               apiInputAfter, tokensAfter}               orchestrator.js:4762
       case 'resume_input_dropped':
-        // **进时间线**（决定在 `EVENT_TYPES` 与 `HISTORY_REPLAY_TYPES` 两段里；它**不在**豁免表，
-        // S2 要验证的正是「进时间线的不能同时在豁免表里」）：续跑丢了调用方这次递进来的输入，
-        // 本站 `resume` 会传 task ⇒ 不是「结构上不产生」那一类。
-        // 本行**暂时不刷**：中性分隔行的双语文案要落 `src/i18n/locales/{zh-CN,en}.ts`，那两个文件不在
-        // 本单白名单 ⇒ 渲染在下一步落（口径同 `textualized_tool_call` 首次进集合时那一次）。
+        // **进时间线**（中性分隔行，与 `user_turn_guard_unrecoverable` 同一手法；决定在 `EVENT_TYPES` 与
+        // `HISTORY_REPLAY_TYPES` 两段里，它**不在**豁免表，S2 钉的正是「进时间线的不能同时在豁免表里」）：
+        // 续跑丢了调用方这次递进来的输入——本站 `resume` 会传 task ⇒ 不是「结构上不产生」那一类，而是
+        // **用户看得见的损失**：不刷行，用户就以为刚才补的那句已经生效了（这正是刷行的理由）。
+        // 载荷 0.35.0 `orchestrator.js:2840`：`{ type, runId, round: 0, fields: string[] }`。**不渲染 `round`**：
+        // 引擎在那里写的是常量 0（占位），把它当轮号上屏就是拿一个假数冒充事实（#283 的反面）。
+        hooks.onSep(t('stream.event.resumeInputDropped', { fields: noticeFieldList(d.fields) }));
         return;
       case 'round_usage':
         // **豁免**：`round_end` 已经带同一轮的 usage（载荷里就有），逐轮再来一行是把同一本账说两遍；
