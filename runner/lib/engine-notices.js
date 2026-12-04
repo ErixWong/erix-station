@@ -9,6 +9,11 @@
 // 也必须能看见这五件事，否则「界面没接」就变成「世界上没人知道」。
 // #438 切片 B 又把 0.29 新增的三类接进本文件（`compaction_deferred` / `budget_below_working_set` /
 // `config_override_conflict`），口径同上：级别按「每轮都有就 info，异常才 warn」判。
+// 上段之后的补充（erix-agent 0.35.0，工单 261204-01 S1）：`compaction_strategy_fallback` 已从本文件接的
+// 清单里摘除 ⇒ 本文件接的订得到的诊断从 **13 类降到 12 类**。理由：0.35 起 `context.strategy` 的名字形态
+// 删除、缺省策略恒为引擎内置 fold-llm ⇒「本站配的策略没生效」这个前提没了；引擎源码写明该诊断已随
+// `sliding-window` 策略一起删除（`src/loop/orchestrator.js:4097` 与 `:4192` 的注释），不再从引擎发出
+// （类型名仍留在 `LoopEvent` 联合类型里，只是永不产生；`src/loop/event-tiers.js` 仍给它登记了档位）。
 //
 // 口径与 `worker.js` 的 `foldDegradeNotice` 完全一致：
 //   · **只描述事实，不改终态、不改事件**（这些都是诊断，不是 run 失败）；
@@ -36,16 +41,6 @@ const token = (v) => (typeof v === 'string' && TOKEN_RE.test(v) ? v : '?');
 export function engineDiagnosticNotice(event) {
   if (!event || typeof event !== 'object') return null;
   switch (event.type) {
-    // 配的策略没生效，实际跑的是引擎库层默认 `sliding-window`（整轮丢头、不摘要）。
-    // 发射点 `orchestrator.js:3193`，载荷 `{ runId?, round, detail }`。
-    // ⚠ 本站恒配 `context.strategy` ⇒ 这条响了就说明**本站的配置没送到引擎**，
-    //    正是 #392 那个回归的机读信号（上游 #464-A 专门造的）。
-    case 'compaction_strategy_fallback':
-      return {
-        level: 'warn',
-        msg: `compaction strategy fallback: the configured context.strategy did NOT take effect; `
-          + `engine default "sliding-window" is dropping whole head rounds without summarising (round ${num(event.round)})`,
-      };
     // 模型元数据取不到 ⇒ 压缩闸门与聚合输出预算整条 run 关闭。发射点 `orchestrator.js:1040`，
     // 载荷 `{ runId, detail }`——**没有 `round`**，别编一个。
     // 本站的 #309/#316 行为级测早就把它当判据（"压缩关掉必须是可观测的"），但今天只有测试看得见。

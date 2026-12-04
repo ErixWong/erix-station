@@ -18,7 +18,6 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import {
-  createJsonFileModelConfigProvider,
   createOpenAIProvider,
   runToolLoop,
   // issue #309 切片 2b：上游预算闸（与 runToolLoop 同源，包根导出）。只作为**依赖注入**传给
@@ -27,6 +26,7 @@ import {
 } from 'erix-agent';
 import { createToolRegistry, buildSkillTools } from 'erix-agent/tools';
 import { MSG, createReqIdGenerator, sendIpc, lastSendError } from './lib/ipc.js';
+import { createModelConfigProvider } from './lib/model-config.js';
 import {
   parseMaxRounds, isDelegateEnabled, parseDelegateMax,
   parseDelegateChildRounds, parseDelegateChildTimeoutMs,
@@ -585,7 +585,7 @@ async function startRun(msg) {
   });
 
   // 1) provider（§6.3-1：config.json 占位 key + endpoint；真实 key 由 Traefik 注入）。
-  const modelProvider = createJsonFileModelConfigProvider({ path: modelConfigPath });
+  const modelProvider = createModelConfigProvider({ path: modelConfigPath });
   const defaultCfg = await modelProvider.resolve('default');
   // issue #38 Phase B2：RUN_START 带下行模型集（run 边界生效的快照）→ 请求体 model 字段用下行真模型名；
   // 旧 agentd / 无配置（msg 无 models）→ 占位 config 的 model 名（现状行为）。endpoint/key 始终走占位文件。
@@ -803,7 +803,7 @@ async function startRun(msg) {
       msg: `skills unavailable, run continues without them: ${String(err?.message ?? err)}`,
     });
   }
-  const skillToolNames = new Set(skillTools.tools.map((t) => t.name));
+  const skillToolNames = new Set(skillTools.definitions.map((t) => t.name));
   // issue #608 §6.2：MCP 装配。三个设计点：
   //   ① **一次 run 只取一次配置**（§6.1）：槽值经 agentd 代理拿，不热更新；
   //   ② 装配失败只降级：本段在 `runToolLoop` 之前，抛出去 = worker 死 = requeue（#451 F1b）；
@@ -890,7 +890,7 @@ async function startRun(msg) {
   const baseToolSchemas = reviewOnly
     ? filterReviewSchemas(fileTools.schemas)
     : [
-      ...fileTools.schemas, ...shellTools.schemas, ...noteTools.schemas, ...skillTools.tools,
+      ...fileTools.schemas, ...shellTools.schemas, ...noteTools.schemas, ...skillTools.definitions,
       ...(mcpTool ? mcpTool.schemas : []),
     ];
   const noteToolNames = new Set(noteTools.schemas.map((s) => s.name));
@@ -1210,7 +1210,6 @@ async function startRun(msg) {
           // 0.28 起它的住址是 `config.folding.context`（值本身逐字节不变）。
           /* #392:context-strategy:start */
           context: assertCompactContext({
-            strategy: 'fold-llm',
             keepRounds: 6,
           }),
           /* #392:context-strategy:end */

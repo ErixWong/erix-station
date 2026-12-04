@@ -311,7 +311,7 @@ export function createStationDelegation(o = {}) {
               tuning: { ...(childMaxTokens ? { maxTokens: childMaxTokens } : {}) },
             }
             : {}),
-          folding: { context: { strategy: 'fold-llm', keepRounds: 6 } },
+          folding: { context: { keepRounds: 6 } },
           // ⚠ **绝对时刻**：库里那个 `deadlineMs` 是时长（名册的 `deadlineAt = now + deadlineMs`），
           // 引擎读的是 epoch 毫秒 ⇒ 换算只在这一处（工单 §5 判据 9）。
           timing: { deadlineMs: clock() + budgetMs },
@@ -366,14 +366,14 @@ export function createStationDelegation(o = {}) {
   });
 
   return {
-    definition: tool.definition,
+    definition: tool.definitions[0],
     /** 名字集合（判据 8 用；子的工具面里不该有 delegate / note_* / skills）。 */
     childToolNames,
     rosterDir,
     leaseDir,
     transcriptsDir,
     transcriptPathFor,
-    execute: (input, context) => tool.execute(input, context ?? {}),
+    execute: (input, context) => tool.executeTool('delegate', input, context ?? {}),
     /** 取走并清零子的 usage（worker 在 `RUN_FINISHED` 之前调一次）。 */
     takeChildUsage() {
       const taken = childUsage;
