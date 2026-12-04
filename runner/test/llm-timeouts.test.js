@@ -99,7 +99,11 @@ const REPO_ROOT = path.join(RUNNER_DIR, '..');
 //   `isContextWindowExceededBody`），`RETRYABLE_CODES` 两版逐字仍是
 //   `new Set(["timeout", "rate_limited", "server", "disconnect"])`；
 //   ⇒ 本文件下面所有断言一字未改，仍然只追版本号（§8.27 先例）。
-const ENGINE_VERSION_PINNED = '0.35.0';
+// · **0.35.0 → 0.36.0**（工单 261204-07 / S7）：本 worktree 现跑 `diff -rq`——两版 `src/` 仅
+//   `compact/fold-llm.js` 与 `compact/provider-summarizer.js` 两文件不同（上游纯加法版，只给
+//   `error.details` 加预算事实），`src/providers/` 目录**逐字节相同**（本文件深路径加载的
+//   `payload.js` / `timeout.js` 一字未动）⇒ 超时相语义零变化，下面断言一字未改，只追版本号。
+const ENGINE_VERSION_PINNED = '0.36.0';
 
 // 决策者定稿的四相默认值（工单 /tmp/TICKET-261.md）——本文件里**唯一**的期望值来源是 helper，
 // 数值本身在 ① 里逐键钉一次，改数值必须同时改 docs/env.md §10.4（⑤ 会盯）。

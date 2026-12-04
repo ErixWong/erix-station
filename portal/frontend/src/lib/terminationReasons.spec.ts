@@ -106,7 +106,7 @@ describe('termination reason 单一常量（issue #212）', () => {
     // ⚠ 为什么必须**重核**而不是只改字面量：这个常量唯一的用途就是逼人重读一遍 reason 全集——
     // 只改字面量等于把 tripwire 拆了：它会一直绿，哪怕上游哪天多产一个 reason，前端就会拿**没有
     // 文案的 reason** 上屏（#236 那条「任何 reason 都不许裸英文上屏」的红线随之破）。
-    expect(ENGINE_VERSION_FOR_TERMINATION_REASONS).toBe('0.35.0');
+    expect(ENGINE_VERSION_FOR_TERMINATION_REASONS).toBe('0.36.0'); // 工单 261204-07 / S7：0.36.0 追号（已重核 reason 全集与 RETRYABLE_CODES，本版只动 compact/ 两件）
     for (const legacy of LEGACY_TERMINATION_REASONS) expect(TERMINATION_REASON_SET.has(legacy)).toBe(false);
   });
 

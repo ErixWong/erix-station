@@ -138,8 +138,18 @@
 //        （`timeout` / `rate_limited` / `server` / `disconnect`）。
 //     ⇒ 同样**只追版本号，不放宽任何断言**（§8.27 / §8.65 先例），下面那个常量是本站这一族的 tripwire。
 
+//   * **0.35.0 → 0.36.0**（工单 261204-07 / S7，本 worktree 现跑）：0.36.0 为**纯加法版**（上游只动
+//     `compact/fold-llm.js` 与 `compact/provider-summarizer.js`，只给终局 `summarizer_failed` 的
+//     `error.details` 加**可选预算事实**）。本 worktree 现验：`src/loop/orchestrator.d.ts` 里
+//     `termination.reason` 联合仍是那 9 值一字未动（`end_turn`/`no_tool`/`stall`/`max_rounds_cap`/
+//     `judge_done`/`continuation_exhausted`/`final_guard_unverified`/`aborted`/`failed`），
+//     `persistence_failed` 仍是抛错路径上的 termination.reason，`src/providers/errors.js` 的
+//     `RETRYABLE_CODES` 仍 = `timeout`/`rate_limited`/`server`/`disconnect` ⇒ 本族零变化。
+//     ⇒ **0.36.0 复核：本版只动 `compact/` 两件，reason 全集与 `RETRYABLE_CODES` 未变**；
+//     同样**只追版本号、不放宽任何断言**。
+
 /** 常量对齐的引擎版本（升级 erix-agent 时必须重跑防漂移测试并按需重开 issue）。 */
-export const ENGINE_VERSION_FOR_TERMINATION_REASONS = '0.35.0';
+export const ENGINE_VERSION_FOR_TERMINATION_REASONS = '0.36.0';
 
 /**
  * 引擎 `termination.reason` 全集（顺序 = 引擎 typedef 声明顺序，`persistence_failed` 追加在末尾）。

@@ -12,7 +12,7 @@
 //      「写进注释里提醒自己」是文档，不是依赖——本文件自己的注释里就写着 `createAnthropicProvider`。
 //      ⚠ **上游删了也不许撤这一条**：将来上游把某个名字加回来时，Z1 是第一道（也是唯一一道）防线。
 //   ② **导出面硬判据**（0.31.0 起）：这 16 个名字在 `.` 与 `./tools` 两个入口上**必须一个都不在**。
-//      快照常量 `SURFACE_SNAPSHOT_0_35_0` 两个入口都是 `[]`（0.31.0 实测，0.32.0 / 0.33.0 / 0.34.0 / 0.35.0 各重量一次，**五次都是两个 `[]`**），
+//      快照常量 `SURFACE_SNAPSHOT_0_36_0` 两个入口都是 `[]`（0.31.0 实测，0.32.0 / 0.33.0 / 0.34.0 / 0.35.0 / 0.36.0 各重量一次，**六次都是两个 `[]`**），
 //      现算结果与它逐名相等；
 //      `ENGINE_VERSION_MEASURED` 给快照盖版本章，升 pin 时强制重新量一遍。
 //
@@ -87,8 +87,8 @@
 //   **16 个已删名字逐条重新决定（0.35.0 现算）**：`exportedNames('.')` 的 89 个与
 //   `exportedNames('./tools')` 的 49 个导出名里**没有一个**在 16 名单上 ⇒ 十六行全部
 //   **继续钉不在场**，没有任何一个被加回来 ⇒ Z1 的「本站零消费者」结论不变（Z1 本身也绿）。
-//   故 `SURFACE_SNAPSHOT_0_35_0` 仍 = 两个 `[]`（与 0.31/0.32/0.33/0.34 同形：快照只钉「这 16 个
-//   名字的在场集合」，不随总长度变）；常量名按命名口径改成本次依据的版本号（原 `…_0_33_0`）。
+//   故 `SURFACE_SNAPSHOT_0_36_0` 仍 = 两个 `[]`（与 0.31/0.32/0.33/0.34/0.35 同形：快照只钉「这 16 个
+//   名字的在场集合」，不随总长度变）；常量名按命名口径改成本次依据的版本号（原 `…_0_35_0`）。
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -139,7 +139,10 @@ const ZERO_CONSUMER_EXPORTS = [
 
 /** 快照盖的版本章：这一份「导出面上有谁」是在哪个引擎版本上量的。 */
 // 工单 261204-05 / Z2：重量日期 2026-12-04，依据版本 erix-agent **0.35.0**（见文件头 0.35.0 重量那节）。
-const ENGINE_VERSION_MEASURED = '0.35.0';
+// 工单 261204-07 / S7：0.36.0 追号重量（同日）——0.36.0 是**纯加法版**（只动 `compact/fold-llm.js` +
+// `compact/provider-summarizer.js`，给 `error.details` 加可选预算事实，未动导出面/默认值/事件面）。
+// 现验：`.` 仍 **89** / `./tools` 仍 **49**，与 0.35.0 逐字相同，16 个零消费者名仍全部不在场 ⇒ 快照仍是两个空数组。
+const ENGINE_VERSION_MEASURED = '0.36.0';
 
 /**
  * **0.35.0 实测快照**：这 16 个名字里，哪些真的出现在导出面上（按入口分组）。
@@ -154,7 +157,7 @@ const ENGINE_VERSION_MEASURED = '0.35.0';
  * **上游把名字加回来了**，那时本站在这些名字上的「零消费者」结论要重新评估（Z1 是闸门）。
  * 改这一格 = 重新评估，不是「修测试」（常量名里的版本号 = 重量依据的版本，下次升 pin 重量时同步改名）。
  */
-const SURFACE_SNAPSHOT_0_35_0 = {
+const SURFACE_SNAPSHOT_0_36_0 = {
   '.': [],
   './tools': [],
 };
@@ -322,7 +325,7 @@ test('Z1 这 16 个零消费者导出：本站源码里一个都不 import / 不
 test('Z2 导出面快照盖的是**当前装着的**引擎版本（升 pin 后必须重新量一遍）', () => {
   assert.equal(engineVersion, ENGINE_VERSION_MEASURED,
     `引擎已从 ${ENGINE_VERSION_MEASURED} 升到 ${engineVersion}：`
-    + '`SURFACE_SNAPSHOT_0_35_0` 与 `ENGINE_VERSION_MEASURED` 必须在新版本上**重新量**，'
+    + '`SURFACE_SNAPSHOT_0_36_0` 与 `ENGINE_VERSION_MEASURED` 必须在新版本上**重新量**，'
     + '并重新决定这 16 个名字是「仍然已删（继续钉不在场）」还是「被加回来了（重评 Z1）」。');
 });
 
@@ -338,10 +341,10 @@ test('Z3 这 16 个名字必须**一个都不在**导出面上（0.31.0 起是�
       .filter((item) => item.entries.includes(entry))
       .map((item) => item.name);
     const measured = names.filter((name) => surface[entry].has(name)).sort();
-    assert.deepEqual(measured, SURFACE_SNAPSHOT_0_35_0[entry],
+    assert.deepEqual(measured, SURFACE_SNAPSHOT_0_36_0[entry],
       `${entry} 入口上这 16 个名字的**在场情况**与 0.35.0 实测快照（应为空）不一致：\n`
       + `  现算 = ${JSON.stringify(measured)}\n`
-      + `  快照 = ${JSON.stringify(SURFACE_SNAPSHOT_0_35_0[entry])}\n`
+      + `  快照 = ${JSON.stringify(SURFACE_SNAPSHOT_0_36_0[entry])}\n`
       + '上游把名字加回来了 ⇒ 本站在这些名字上的「零消费者」结论要重新评估（Z1 是闸门）：\n'
       + '要么把新用途登记进 AGENTS.md 并重开一张工单，要么把调用点改掉；\n'
       + '⚠ 不许为了让它变绿把 Z3 改回去/删掉——它是「这 16 个名字不许出现在导出面」的唯一可执行断言。');
@@ -366,7 +369,7 @@ test('Z4 名单自身自洽：16 个名字、无重复、入口只有 `.` / `./t
   assert.deepEqual(twoEntry.map((item) => item.name), ['NOTE_VALUE_MAX_CHARS'],
     '两入口名字有且只有 NOTE_VALUE_MAX_CHARS 一个');
   assert.deepEqual(twoEntry[0].entries, ['.', './tools']);
-  assert.deepEqual(Object.keys(SURFACE_SNAPSHOT_0_35_0).sort(), ['.', './tools']);
-  assert.deepEqual(SURFACE_SNAPSHOT_0_35_0['.'], []);
-  assert.deepEqual(SURFACE_SNAPSHOT_0_35_0['./tools'], []);
+  assert.deepEqual(Object.keys(SURFACE_SNAPSHOT_0_36_0).sort(), ['.', './tools']);
+  assert.deepEqual(SURFACE_SNAPSHOT_0_36_0['.'], []);
+  assert.deepEqual(SURFACE_SNAPSHOT_0_36_0['./tools'], []);
 });
