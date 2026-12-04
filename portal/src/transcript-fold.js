@@ -434,13 +434,28 @@ export function foldTranscriptRows(rows, { recordOf, withRecord = defaultWithRec
       ? { ...record, cancelled: true }
       : record));
   const plan = planFold(projected, keyOf);
-  if (plan === null) return rows;
+  // 把投影落到行上：只有目标 record 被换过（`projected[index] !== records[index]`）才重建该行，
+  // 否则原样交出。这是「取消投影在行级读侧不丢」的唯一执行点（0.36 #1013 行级回归，工单 261204-08 R1-1）：
+  // 上游 `foldMessageRows` 是**先用投影副本替换整个 records 数组**再往下走 ⇒ 它天然不丢；本站这一份
+  // 靠下标把正文写回行，所以下面两条**不走 `withRecord`** 的路径必须各自补上这一步。
+  const withProjectedRecord = (index) => (projected[index] === records[index]
+    ? rows[index]
+    : { ...rows[index], record: projected[index] });
+  if (plan === null) {
+    // 有 cancel 标记但没有可折叠行 ⇒ 仍要交出投影后的行（否则 `cancelled: true` 丢失）。
+    // 无标记 ⇒ `projected === records` ⇒ 一字节都不动 ⇒ **返回入参本身（同一数组引用）**：这是既有
+    // 硬契约（`session-view.js:724` 注释 + `session-view-fold` 测试钉着），不许破坏（工单 261204-08 R1-1）。
+    if (projected === records) return rows;
+    return rows.map((row, index) => withProjectedRecord(index));
+  }
   const folded = [];
   for (let index = 0; index < rows.length; index += 1) {
     if (plan.consumed.has(index)) continue;
     const messages = plan.attached.get(index);
+    // 这一行没挂折叠正文（`messages === undefined`）也要吃投影：目标行往往是载体行、正文早已在
+    // `row.record.messages` 上、这一轮没有新正文要拼回 ⇒ 走不到 `withRecord` ⇒ 不补就是原样返回、`cancelled` 丢。
     folded.push(messages === undefined
-      ? rows[index]
+      ? withProjectedRecord(index)
       : withRecord(rows[index], messages.map(withoutPositionKeys), projected[index]));
   }
   return folded;

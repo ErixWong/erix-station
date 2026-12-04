@@ -140,13 +140,18 @@ test('0.36 真引擎：摘要器超时 ⇒ 终局 summarizer_failed + error.deta
   assert.ok(Number.isFinite(details.spentMs), 'spentMs 必须是有限数（从死线建立算到失败，含超窗重试）');
   assert.ok(details.spentMs >= 0, `spentMs 不能是负数，实拿 ${details.spentMs}`);
 
-  // 关系式（指南 §2.2）：只钉真实在场的键 + 关系式，**不要求五个键全在**（§2.4：宿主注入 summarizer 时
-  // timeoutMs / instanceTimeoutMs 会缺席）。这里走的是引擎自带的 provider-summarizer（我们只给 provider），
-  // 所以 timeoutMs / perCallTimeoutMs 都在——关系式必须成立，方向不许反。
-  if (typeof details.timeoutMs === 'number' && typeof details.perCallTimeoutMs === 'number') {
-    assert.ok(details.timeoutMs > 0, `timeoutMs 必须 > 0，实拿 ${details.timeoutMs}`);
-    assert.ok(details.timeoutMs <= details.perCallTimeoutMs,
-      `必须 timeoutMs <= perCallTimeoutMs（这一发实际生效超时不得大于调用方传下去的剩余预算），`
-      + `实拿 timeoutMs=${details.timeoutMs} perCallTimeoutMs=${details.perCallTimeoutMs}`);
-  }
+  // 关系式（指南 §2.2）：这一格走的是**引擎自带的 provider-summarizer**（我们只给 provider，没注入自己的
+  // summarizer）。按上游指南 §2.4，内置摘要器分支里 `timeoutMs` / `perCallTimeoutMs` **必定在场** ⇒ 两键在场是
+  // **硬断言**（typeof number 且 > 0），不再「缺席就静默跳过」——那会假绿（工单 261204-08 R1-2）。
+  // 记账（改口径留账）：将来若把本格改成**宿主注入 summarizer**，这两个键会按 §2.4 转为**缺席**，届时这一格
+  // 要换成**缺席断言**（`assert.ok(!('timeoutMs' in details))` 一类），而不是把下面的关系式判据整段删掉。
+  assert.equal(typeof details.timeoutMs, 'number',
+    `timeoutMs 必须在场且为 number（内置摘要器路径 §2.4），实拿 ${typeof details.timeoutMs}`);
+  assert.equal(typeof details.perCallTimeoutMs, 'number',
+    `perCallTimeoutMs 必须在场且为 number（内置摘要器路径 §2.4），实拿 ${typeof details.perCallTimeoutMs}`);
+  assert.ok(details.timeoutMs > 0, `timeoutMs 必须 > 0，实拿 ${details.timeoutMs}`);
+  assert.ok(details.perCallTimeoutMs > 0, `perCallTimeoutMs 必须 > 0，实拿 ${details.perCallTimeoutMs}`);
+  assert.ok(details.timeoutMs <= details.perCallTimeoutMs,
+    `必须 timeoutMs <= perCallTimeoutMs（这一发实际生效超时不得大于调用方传下去的剩余预算），`
+    + `实拿 timeoutMs=${details.timeoutMs} perCallTimeoutMs=${details.perCallTimeoutMs}`);
 });

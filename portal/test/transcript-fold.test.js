@@ -15,7 +15,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 
-import { foldLedgerRecords, isFoldableMessageRow, MESSAGE_ROW_KIND } from '../src/transcript-fold.js';
+import { foldLedgerRecords, foldTranscriptRows, isFoldableMessageRow, MESSAGE_ROW_KIND } from '../src/transcript-fold.js';
 
 const UPSTREAM_PATH = new URL('../../node_modules/erix-agent/src/store/message-rows.js', import.meta.url);
 let upstream;
@@ -525,4 +525,45 @@ test('#1013 没有 cancel 行 ⇒ 返回入参同一引用（老账本零改写�
   assert.equal(foldLedgerRecords(records, { keyOf }) === records, false, '有可折叠行 ⇒ 本来就要新数组');
   const legacy = clone(FIXTURES.find((fixture) => fixture.name.startsWith('无消息行旧账本')).records);
   assert.equal(foldLedgerRecords(legacy, { keyOf }) === legacy, true, '老账本 ⇒ 同一个数组引用');
+});
+
+
+// ================= 工单 261204-08 R1-1：行级读侧取消投影（不丢 cancelled）=================
+// 上游 `foldMessageRows` 是**先用投影副本替换整个 records 数组**再往下走 ⇒ 取消投影天然不丢；本站
+// `foldTranscriptRows` 靠下标把正文写回行，所以「有 cancel 标记但走不到 `withRecord`」的两条路径此前会
+// 把 `cancelled: true` 丢掉。下面两格各钉一条，另加一条反向钉「无标记 ⇒ 同一数组引用」的既有硬契约。
+const rowOf = (record) => ({ record });
+const recordOfRow = (row) => row.record;
+
+test('R1-1 行级：有 cancel 标记但**无可折叠行** ⇒ 目标行仍拿到 cancelled:true，其余行逐字段不变', () => {
+  const rows = [
+    carrier(3, { messages: [asstText('已折好的正文')] }), // 载体（非可折叠消息行）⇒ plan===null
+    { kind: 'cancel', targetKey: `${KEY}:engine:round:3`, round: 3 },
+  ].map(rowOf);
+  const folded = foldTranscriptRows(rows, { recordOf: recordOfRow, keyOf });
+  assert.equal(folded.length, 2, '标记行不被吃掉 ⇒ 不丢行');
+  assert.equal(folded[0].record.cancelled, true, '目标行（载体）拿到 cancelled:true（此前 plan===null 直接 return rows 会丢）');
+  assert.equal(folded[1], rows[1], 'cancel 标记行自身原样穿过（未被改写）');
+  assert.deepEqual({ ...folded[0].record, cancelled: undefined },
+    { ...rows[0].record, cancelled: undefined }, '除 cancelled 外，目标 record 逐字段不变');
+});
+
+test('R1-1 行级：有折叠计划、但目标行**没挂折叠正文** ⇒ 仍带 cancelled:true', () => {
+  const rows = [
+    carrier(1),
+    msg(1, 0, [toolUse('c1', 'readFile')]),
+    msg(1, 1, [toolResult('c1', 'body')]),
+    carrier(2, { messages: [asstText('二轮已折正文')] }), // 目标：round2 载体，无新正文 ⇒ 走不到 withRecord
+    { kind: 'cancel', targetKey: `${KEY}:engine:round:2`, round: 2 },
+  ].map(rowOf);
+  const folded = foldTranscriptRows(rows, { recordOf: recordOfRow, keyOf });
+  const target = folded.find((r) => r.record?.dedupKey === `${KEY}:engine:round:2`);
+  assert.ok(target, '目标行（round2 载体）仍在输出里');
+  assert.equal(target.record.cancelled, true, '没走 withRecord（无新正文）也要吃到 cancelled:true');
+});
+
+test('R1-1 反向：无 cancel 标记且无可折叠行 ⇒ 返回入参**同一数组引用**（老账本零改写契约不破）', () => {
+  const legacy = [carrier(1), carrier(2)].map(rowOf); // 无 msg 行、无 cancel ⇒ projected===records 且 plan===null
+  assert.equal(foldTranscriptRows(legacy, { recordOf: recordOfRow, keyOf }) === legacy, true,
+    '无标记且无可折叠行 ⇒ 必须同一个数组引用（session-view.js:724 钉着的硬契约）');
 });

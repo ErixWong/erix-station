@@ -34,15 +34,37 @@ export function createModelConfigProvider({ path } = {}) {
   return {
     async resolve(name) {
       const slot = name ?? 'default';
-      let parsed;
+      // ① 读文件与解析**分两步**（工单 261204-08 R1-4）：此前两步共用一个 catch ⇒ 坏 JSON 也被抛成
+      //    `config_missing`（文案说「文件不存在」），运维按缺文件去查永远查不到。现在：读失败（含 ENOENT）
+      //    ⇒ `config_missing`；读到了但 JSON.parse 抛 ⇒ `config_invalid`（点名「不是合法 JSON」+ 解析器原话）。
+      let raw;
       try {
-        parsed = JSON.parse(fs.readFileSync(path, 'utf8'));
+        raw = fs.readFileSync(path, 'utf8');
       } catch (error) {
         throw new ModelConfigError('config_missing', `读不到模型配置 ${path}：${String(error?.message ?? error)}`);
+      }
+      let parsed;
+      try {
+        parsed = JSON.parse(raw);
+      } catch (error) {
+        throw new ModelConfigError(
+          'config_invalid',
+          `模型配置 ${path} 不是合法 JSON：${String(error?.message ?? error)}`,
+        );
       }
       const slots = parsed?.slots;
       if (slots === null || typeof slots !== 'object' || Array.isArray(slots)) {
         throw new ModelConfigError('config_invalid', `模型配置 ${path} 缺少 slots 对象`);
+      }
+      // ② 只认**自有属性**（工单 261204-08 R1-3）：`slots['__proto__']` 拿到的是 `Object.prototype`（对象、
+      //    非数组）会混过形状检查、返回 `{}` 而不是既承诺的 `config_invalid`；`constructor` / `toString` 同理。
+      //    先用 `typeof slot === 'string' && Object.hasOwn(slots, slot)` 把关，不满足就走既有 `config_invalid`。
+      //    槽名照原样回显（`__proto__` 这类名字原样打出来便于诊断）；`available` 用 `Object.keys` 只列自有键。
+      if (typeof slot !== 'string' || !Object.hasOwn(slots, slot)) {
+        throw new ModelConfigError(
+          'config_invalid',
+          `模型配置里没有槽位 "${slot}"（available: ${Object.keys(slots).join(', ')}）`,
+        );
       }
       const entry = slots[slot];
       if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) {
