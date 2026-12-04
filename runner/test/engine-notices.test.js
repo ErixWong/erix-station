@@ -28,11 +28,10 @@ function engineRootOrNull() {
   return null;
 }
 
-test('E1 四类诊断事件各出一条 warn，且关键字段进文案（不许静默）', () => {
+test('E1 三类诊断事件各出一条 warn，且关键字段进文案（不许静默）', () => {
   const cases = [
-    // 载荷逐条对着**装着的 0.33.0** 发射点写：orchestrator.js:3193 / :1040 / :1346・:1355 / :3072
-    { event: { type: 'compaction_strategy_fallback', round: 7, detail: 'engine compaction fallback in effect' },
-      must: ['sliding-window', 'round 7'] },
+    // 载荷逐条对着引擎发射点写：orchestrator.js:1040 / :1346・:1355 / :3072
+    // （原第一条 `compaction_strategy_fallback` 已删：0.35.0 起引擎不再发该事件，见 E6）
     { event: { type: 'model_metadata_missing', detail: 'contextWindowTokens/maxOutputTokens unavailable' },
       must: ['model metadata missing', 'disabled for this run'] },
     // ⚠ 0.33.0（#530）：样例 `method` 从 `saveRunSnapshot` 换成 `appendRecoveryRow`——
@@ -88,13 +87,13 @@ test('E2b issue #438 切片 B：0.29 新增的三类各有一条嘴，级别按�
   assert.match(dirtyPath.msg, /\(\?\)/);
 });
 
-test('E2c issue #442（0.30.0）：27 类里新接的 5 个运维嘴，级别按「结构上不该发生 ⇒ warn / 正常形态 ⇒ info」判', () => {
+test('E2c issue #442（0.30.0）：27 类里新接的运维嘴（0.35.0 起 4 条），级别按「结构上不该发生 ⇒ warn / 正常形态 ⇒ info」判', () => {
   // 载荷逐条对着引擎发射点写（不凭记忆造键）：
   //   final_guard_extend     orchestrator.js:4744 / :4849
   //   context_unknown_option assembly.js:999
   //   tool_output_aggregate  run-snapshot-executor.js:218
-  //   continuity_write_failed orchestrator.js:3277/3355/3401
   //   user_turn_guard_unrecoverable orchestrator.js:2716
+  // （原第五条 `continuity_write_failed` 已随 erix-agent 0.35.0 摘除：引擎不再发，理由见 lib/engine-notices.js 头）
   const guardExtend = engineDiagnosticNotice({
     type: 'final_guard_extend', round: 4, from_max_rounds: 12, to_max_rounds: 16, guard_extension: true,
   });
@@ -128,12 +127,6 @@ test('E2c issue #442（0.30.0）：27 类里新接的 5 个运维嘴，级别按
   for (const needle of ['round 6', 'archived', 'round_budget_exceeded', 'bash', '51200', 'contentLength=51200', 'inline=9100/budget=8000']) {
     assert.ok(aggregate.msg.includes(needle), `文案里必须有「${needle}」，实得：${aggregate.msg}`);
   }
-
-  const writeFailed = engineDiagnosticNotice({ type: 'continuity_write_failed', round: 9 });
-  assert.ok(writeFailed);
-  assert.equal(writeFailed.level, 'warn');
-  assert.match(writeFailed.msg, /round 9/);
-  assert.match(writeFailed.msg, /handoff=off/);
 
   const unrecoverable = engineDiagnosticNotice({
     type: 'user_turn_guard_unrecoverable', round: 3, channel: 'request', reason: 'no_user_turn',
@@ -170,8 +163,6 @@ test('E3 数字没给就写 ?，绝不拿 0 冒充（#283 口径）', () => {
   assert.match(a.msg, /\? tool result\(s\)/);
   assert.match(a.msg, /crash round \?/);
   assert.doesNotMatch(a.msg, /0 tool result|round 0\b/, '缺失必须显式成 ?，写成 0 就是编数据');
-  const b = engineDiagnosticNotice({ type: 'compaction_strategy_fallback' });
-  assert.match(b.msg, /round \?/);
   const c = engineDiagnosticNotice({ type: 'run_outcome' });
   assert.match(c.msg, /reason=\? rounds=\? judgeRecords=\?/);
 });
@@ -258,19 +249,19 @@ test('E5 非诊断类型返回 null（本模块不许什么都接，否则每轮
   }
 });
 
-test('E6 【防推测键】本模块接的 13 类，已安装引擎必须真发（源码对账）', (t) => {
+test('E6 【防推测键】本模块接的 11 类，已安装引擎必须真发（源码对账）', (t) => {
   const root = engineRootOrNull();
   if (!root) return t.skip('未安装 erix-agent，无从对账');
   const read = (rel) => fs.readFileSync(path.join(root, rel), 'utf8');
   const loop = read('src/loop/orchestrator.js');
   const records = read('src/loop/judge-record.js');
   // 发射点逐条对：上游哪天不发这类事件，本站这条嘴就该跟着删（留着 = 永不触发的死支）。
-  for (const kind of ['compaction_strategy_fallback', 'model_metadata_missing',
+  for (const kind of ['model_metadata_missing',
     'persistence_capability_degraded', 'resume_journal_skipped',
     // issue #438 切片 B（0.29.0 的 LoopEvent 新增三类）
     'compaction_deferred', 'budget_below_working_set', 'config_override_conflict',
     // issue #442（0.30.0）：这四条住在 `orchestrator.js`
-    'final_guard_extend', 'continuity_write_failed', 'user_turn_guard_unrecoverable']) {
+    'final_guard_extend', 'user_turn_guard_unrecoverable']) {
     assert.match(loop, new RegExp(`type: "${kind}"`),
       `引擎源码里已找不到 type: "${kind}" 的发射点：本站这条嘴该删`);
   }

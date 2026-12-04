@@ -126,9 +126,20 @@
 //     语义）。本单只改注释，**值域一项不动**（`runner/lib/termination.js` 的镜像常量同步不动）。
 //     ⇒ **只追版本号，不放宽任何断言**（§8.27 / §8.65 先例）。
 //   * `reflection_stop` 已不是引擎取值（旧文档残留），只可能出现在历史数据行里，故**不在**本集合。
+//   * **0.34.0 → 0.35.0**（工单 261204-01 S1，本 worktree 现跑；对照面 = `npm pack` 解包的
+//     `/tmp/up34/package` 与 `/tmp/up35/package`）：
+//     ① `src/loop/orchestrator.d.ts` 里 `termination:{ reason: … }` 那一行两版 `cmp` **逐字节相同**
+//        （`end_turn` / `no_tool` / `stall` / `max_rounds_cap` / `judge_done` /
+//        `continuation_exhausted` / `final_guard_unverified` / `aborted` / `failed`，9 值一字未动）；
+//     ② `diff -u src/loop/termination.js` 只有两个语义点：#926（本模块不再 import `markStablePrefix`，
+//        Anthropic 缓存断点随协议适配器退役）与 #1029（「被文本化的工具调用」不算终稿 +
+//        强制收尾指令补一句）⇒ 两者都不动 reason 全集；
+//     ③ `src/providers/errors.js` 新增的是 #930 的上下文超窗指纹，`RETRYABLE_CODES` 两版逐字相同
+//        （`timeout` / `rate_limited` / `server` / `disconnect`）。
+//     ⇒ 同样**只追版本号，不放宽任何断言**（§8.27 / §8.65 先例），下面那个常量是本站这一族的 tripwire。
 
 /** 常量对齐的引擎版本（升级 erix-agent 时必须重跑防漂移测试并按需重开 issue）。 */
-export const ENGINE_VERSION_FOR_TERMINATION_REASONS = '0.34.0';
+export const ENGINE_VERSION_FOR_TERMINATION_REASONS = '0.35.0';
 
 /**
  * 引擎 `termination.reason` 全集（顺序 = 引擎 typedef 声明顺序，`persistence_failed` 追加在末尾）。

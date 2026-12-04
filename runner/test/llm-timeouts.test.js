@@ -88,7 +88,18 @@ const REPO_ROOT = path.join(RUNNER_DIR, '..');
 //   0.33 是 `payload.js` / `openai.js` 也一起不动，`src/providers/` 全目录零变更；
 // · 于是四相超时语义、legacy 120s 总闸、streamTotal 默认 300s、`RETRYABLE_CODES` 可重试码面
 //   **全部逐字节同一**，本文件下面所有断言一字未改，仍然只追版本号（§8.27 先例）。
-const ENGINE_VERSION_PINNED = '0.34.0';
+// 0.34.0 → **0.35.0** 复核结果（工单 261204-01 S1，本 worktree 现跑，对照面 = `npm pack` 解包的
+// `/tmp/up34/package`（0.34.0）与 `/tmp/up35/package`（0.35.0））：
+// · `diff -rq <0.34>/src/providers <0.35>/src/providers` 报四类：`anthropic.js` 仅在 0.34 有（适配器退役）、
+//   `errors.{js,d.ts}` 与 `payload.{js,d.ts}` 变；`cmp` 对 **`openai.js` 逐字节相同**、`timeout.js` 逐字节相同
+//   ⇒ 四相超时语义、legacy 120s 总闸、streamTotal 默认 300s 一字未动；
+// · `payload.js` 的唯一实质差异是 `PROVIDER_NAMES = new Set(["openai", "anthropic"])` 变成
+//   `new Set(["openai"])`（余下全是注释 / JSDoc 里的类型字面量），与超时相语义无关；
+// · `errors.js` 新增的是 #930 的上下文超窗指纹（`CONTEXT_WINDOW_EXCEEDED_PATTERN` /
+//   `isContextWindowExceededBody`），`RETRYABLE_CODES` 两版逐字仍是
+//   `new Set(["timeout", "rate_limited", "server", "disconnect"])`；
+//   ⇒ 本文件下面所有断言一字未改，仍然只追版本号（§8.27 先例）。
+const ENGINE_VERSION_PINNED = '0.35.0';
 
 // 决策者定稿的四相默认值（工单 /tmp/TICKET-261.md）——本文件里**唯一**的期望值来源是 helper，
 // 数值本身在 ① 里逐键钉一次，改数值必须同时改 docs/env.md §10.4（⑤ 会盯）。

@@ -9,11 +9,15 @@
 // 也必须能看见这五件事，否则「界面没接」就变成「世界上没人知道」。
 // #438 切片 B 又把 0.29 新增的三类接进本文件（`compaction_deferred` / `budget_below_working_set` /
 // `config_override_conflict`），口径同上：级别按「每轮都有就 info，异常才 warn」判。
-// 上段之后的补充（erix-agent 0.35.0，工单 261204-01 S1）：`compaction_strategy_fallback` 已从本文件接的
-// 清单里摘除 ⇒ 本文件接的订得到的诊断从 **13 类降到 12 类**。理由：0.35 起 `context.strategy` 的名字形态
-// 删除、缺省策略恒为引擎内置 fold-llm ⇒「本站配的策略没生效」这个前提没了；引擎源码写明该诊断已随
-// `sliding-window` 策略一起删除（`src/loop/orchestrator.js:4097` 与 `:4192` 的注释），不再从引擎发出
-// （类型名仍留在 `LoopEvent` 联合类型里，只是永不产生；`src/loop/event-tiers.js` 仍给它登记了档位）。
+// 上段之后的补充（erix-agent 0.35.0，工单 261204-01 S1）：本文件接的订得到的诊断从 **13 类降到 11 类**，
+// 两条同时摘除（判据 `test/engine-notices.test.js` E6 的发射点对账把它们红出来的）：
+//   · `compaction_strategy_fallback`：0.35 起 `context.strategy` 的名字形态删除、缺省策略恒为引擎内置
+//     fold-llm ⇒「本站配的策略没生效」这个前提没了；引擎源码写明该诊断已随 `sliding-window` 策略一起
+//     删除（`src/loop/orchestrator.js:4097` 与 `:4192` 的注释）。类型名仍留在 `LoopEvent` 联合类型里，
+//     只是永不产生（`src/loop/event-tiers.js` 仍给它登记了档位）。
+//   · `continuity_write_failed`：装的 0.35.0 全包 `src/` 里搜不到任何发射点（0.34 的 orchestrator.js 里还有
+//     3 处），即续接块落盘失败这条诊断本身进了包。按本文件既定口径（E6：「引擎不再发 ⇒ 本站这条嘴该删，
+//     留着 = 永不触发的死支」）直接摘除；本站本来也跑在 `continuity.handoff=off` 上。
 //
 // 口径与 `worker.js` 的 `foldDegradeNotice` 完全一致：
 //   · **只描述事实，不改终态、不改事件**（这些都是诊断，不是 run 失败）；
@@ -133,7 +137,8 @@ export function engineDiagnosticNotice(event) {
           + ` (${paths === '' ? '?' : paths}); config.* wins, the flat spelling is still accepted`,
       };
     }
-    // ---- issue #442（erix-agent 0.30.0）：`LoopEvent` 27 类里的 5 个新类型（运维那一半）----
+    // ---- issue #442（erix-agent 0.30.0）：`LoopEvent` 27 类里的 5 个新类型（运维那一半；0.35.0 起其中
+    //      `continuity_write_failed` 已摘除 ⇒ 本块接 4 条，理由见文件头）----
     // 其中前三个在本站**结构上不产生**，接它们是为了「一响就是宿主代码出错了」这个信号不被吞：
     //   · `final_guard_extend`：guard 专属（两个发射点都在 guard 裁决后的扩轮路径：
     //     `orchestrator.js:4744` 的 revise 补跑 / `:4849` 的交付物补齐）。本站**不传 `finalGuard`**
@@ -141,7 +146,7 @@ export function engineDiagnosticNotice(event) {
     //   · `context_unknown_option`：唯一发射点在 `createAssemblyPort`（`assembly.js:999`，走 `port.emit`）。
     //     本站从不走装配口（直连 `runToolLoop`，见 `lib/compact-knobs.js`）⇒ 同样结构上不产生。
     //   · `tool_output_aggregate`：正常形态、每轮可多条 ⇒ `info`（不占 warn 面）。
-    //   · `continuity_write_failed`：要 `config.continuity.handoff` 打开才走得到 ⇒ `warn`（真响了就是落盘失败）。
+    //   · `continuity_write_failed`：0.30~0.34 接的，**0.35.0 起引擎已不发** ⇒ 本文件也摘了（见文件头）。
     // ⚠ `continuity_written` / `continuity_injection_skipped` **故意不接**：它们是「续接块写了 / 本轮没注入」的
     //   展示类事实（且本站 handoff=off ⇒ 永不发生），不是告警。不接 = 明确豁免，不是漏（理由在
     //   `portal/test/event-surface-contract.test.js` 的豁免表）。
@@ -173,14 +178,6 @@ export function engineDiagnosticNotice(event) {
         msg: `tool output aggregate: round ${num(event.round)} output ${token(event.action)}`
           + ` (reason=${token(event.reason)}, name=${token(event.name)}, contentLength=${num(event.contentLength)},`
           + ` inline=${num(event.inlineTokens)}/budget=${num(event.budgetTokens)} tokens)`,
-      };
-    case 'continuity_write_failed':
-      // 发射点 `orchestrator.js:3277` / `:3355` / `:3401`（只在 `config.continuity.handoff` 打开时走）。
-      // 本站 handoff=off ⇒ 永不发生；一响就是「有人开了 continuity 且落盘失败」。
-      return {
-        level: 'warn',
-        msg: `continuity write failed (round ${num(event.round)}): the handoff block was not persisted;`
-          + ' the next resume may lack it (this host runs with continuity.handoff=off, so this is unexpected)',
       };
     // 发射点 `orchestrator.js:2716`，载荷 `{ runId?, parentRunId?, round, channel, reason, detail }`。
     // 语义：请求视图违反「必须有 user 轮」不变式且所有回补都失败 ⇒ **请求原样发出**，上游多半 400。

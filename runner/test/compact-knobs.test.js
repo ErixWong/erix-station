@@ -31,20 +31,21 @@ const TTL_MARKERS = /\/\* #440:ttl-knobs:start \*\/([\s\S]*?)\/\* #440:ttl-knobs
 
 // ── ① A4：校验器本体的口径 ────────────────────────────────────────────────────
 test('K1 本站现在真传的那份 context 必须过校验（否则 worker 起跑即崩）', () => {
-  // #438 切片 B：真传的是 `{ strategy: 'fold-llm', keepRounds: 6 }`（从 worker 抠，不另抄）。
+  // #438 切片 B 起真传的是 `{ keepRounds: 6 }`（从 worker 抠，不另抄）；0.35.0 起 `strategy`
+  // 只接受策略对象（名字形态被删），本站不传 ⇒ 真传的那份只剩这一个子键。
   const block = read('worker.js').match(CTX_MARKERS);
   assert.ok(block, 'worker.js 的 #392:context-strategy 标记没了');
   const real = new Function('assertCompactContext', `return {${block[1]}}`)(assertCompactContext).context;
   assert.deepEqual(collectCompactContextProblems(real), [],
     `worker 真传的那份 context 过不了本站校验：${JSON.stringify(real)}`);
-  assert.equal(assertCompactContext(real).strategy, 'fold-llm');
+  assert.ok(!('strategy' in real), '0.35 起 context.strategy 只接受策略对象，本站不传（缺省即引擎内置 fold-llm）');
   assert.deepEqual(collectCompactContextProblems(undefined), [], '不传 context 是合法形态（引擎自己兜底）');
 });
 
 test('K2 键名拼错当场红——直连路径上它是**静默**的，本站是唯一能拦住的地方', () => {
   // 三个都是"看起来对"的错法：少了 Ms、单复数、少 s
   for (const typo of ['summarizerTimeout', 'maxSummarizerInputByte', 'maxSummaryToken', 'keepRound', 'budgetToken']) {
-    const problems = collectCompactContextProblems({ strategy: 'fold-llm', [typo]: 1000 });
+    const problems = collectCompactContextProblems({ [typo]: 1000 });
     assert.equal(problems.length, 1, `${typo} 应当被拦，实际 ${JSON.stringify(problems)}`);
     assert.match(problems[0], /unknown context option/);
   }
@@ -53,7 +54,7 @@ test('K2 键名拼错当场红——直连路径上它是**静默**的，本站�
 test('K3 旋钮值只认「安全正整数」：0 / 负数 / 小数 / 字符串 / null / NaN / 超出安全整数全红', () => {
   for (const bad of [0, -1, 1.5, '1000', null, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1]) {
     for (const key of ['summarizerTimeoutMs', 'summarizerBudgetMs', 'maxSummarizerInputBytes', 'maxPriorSummaryBytes', 'maxSummaryTokens']) {
-      const problems = collectCompactContextProblems({ strategy: 'fold-llm', [key]: bad });
+      const problems = collectCompactContextProblems({ [key]: bad });
       assert.equal(problems.length, 1, `${key}=${String(bad)} 应红，实际 ${JSON.stringify(problems)}`);
       assert.match(problems[0], new RegExp(`^${key} must be a positive integer`));
     }
@@ -62,9 +63,9 @@ test('K3 旋钮值只认「安全正整数」：0 / 负数 / 小数 / 字符串 
 
 test('K4 省略 = 用引擎默认（本站当前的裁定）；`keepRounds: 0` 是合法值不能按「>0」判', () => {
   assert.deepEqual(collectCompactContextProblems({
-    strategy: 'fold-llm', summarizerTimeoutMs: undefined, maxSummaryTokens: undefined,
+    summarizerTimeoutMs: undefined, maxSummaryTokens: undefined,
   }), []);
-  assert.deepEqual(collectCompactContextProblems({ strategy: 'fold-llm', keepRounds: 0 }), [],
+  assert.deepEqual(collectCompactContextProblems({ keepRounds: 0 }), [],
     'keepRounds=0 的含义是「折掉除最后一轮以外的全部」，不是没给');
   // #438 切片 B（M2.2）：判据是**非负整数**，且必须是**安全整数**。
   // 四个具名负例（工单 §2 M2.2 点名）：-1 / 1.5 / '3'（字符串）/ NaN，再加安全整数上界。
@@ -78,15 +79,15 @@ test('K4 省略 = 用引擎默认（本站当前的裁定）；`keepRounds: 0` �
     ['null', null],
   ];
   for (const [label, bad] of negatives) {
-    const problems = collectCompactContextProblems({ strategy: 'fold-llm', keepRounds: bad });
+    const problems = collectCompactContextProblems({ keepRounds: bad });
     assert.equal(problems.length, 1, `keepRounds=${label} 应红，实际 ${JSON.stringify(problems)}`);
     assert.match(problems[0], /^keepRounds must be a non-negative integer/,
       `keepRounds=${label} 的报错文案要能看出「非负整数」这条口径`);
-    assert.throws(() => assertCompactContext({ strategy: 'fold-llm', keepRounds: bad }), TypeError);
+    assert.throws(() => assertCompactContext({ keepRounds: bad }), TypeError);
   }
   // 正向：0 与 6 都合法（0 是「全折」，不是「没给」）
   for (const good of [0, 1, 6, Number.MAX_SAFE_INTEGER]) {
-    assert.deepEqual(collectCompactContextProblems({ strategy: 'fold-llm', keepRounds: good }), [],
+    assert.deepEqual(collectCompactContextProblems({ keepRounds: good }), [],
       `keepRounds=${good} 应合法`);
   }
 });
@@ -94,7 +95,6 @@ test('K4 省略 = 用引擎默认（本站当前的裁定）；`keepRounds: 0` �
 test('K5 上游给本站定的那批默认值都能过（将来写死时不会被自己拦下）', () => {
   // erix-agent #488/#490/#493 的默认值 = 本站的裁定值 ⇒ 省略与写死等价；写死也要能过这道门。
   assert.deepEqual(collectCompactContextProblems({
-    strategy: 'fold-llm',
     summarizerTimeoutMs: 30_000,
     summarizerBudgetMs: 30_000,
     maxSummarizerInputBytes: 49_152,
@@ -125,7 +125,7 @@ test('K6 【真链路】同样的错在 0.29.0 的**直连路径**上也会被�
         maxRounds: 2, reflection: false, completion: false, stallDetection: false,
       },
       // 一个拼错的键 + 一个非法值
-      folding: { context: { strategy: 'fold-statistical', summarizerTimeout: 5000, maxSummaryTokens: 'abc' } },
+      folding: { context: { summarizerTimeout: 5000, maxSummaryTokens: 'abc' } },
     },
   }).then((r) => ({ ok: r }), (err) => ({ err }));
   // ⚠ 口径在 0.29.0 上**变了，而且是变严**：0.26.0 时直连路径对这个错**一声不响**
@@ -141,8 +141,8 @@ test('K6 【真链路】同样的错在 0.29.0 的**直连路径**上也会被�
     '非法值那一半同样要被点名');
   assert.ok(run.err instanceof TypeError, '语义相的抛错类型仍是 TypeError（两条路一致）');
   // 反向确认：本站校验器对同一份入参是**红**的
-  assert.equal(collectCompactContextProblems({ strategy: 'fold-statistical', summarizerTimeout: 5000, maxSummaryTokens: 'abc' }).length, 2);
-  assert.throws(() => assertCompactContext({ strategy: 'fold-statistical', summarizerTimeout: 5000 }), TypeError);
+  assert.equal(collectCompactContextProblems({ summarizerTimeout: 5000, maxSummaryTokens: 'abc' }).length, 2);
+  assert.throws(() => assertCompactContext({ summarizerTimeout: 5000 }), TypeError);
 });
 
 test('K7 worker 真的把 context 包在 assertCompactContext 里（删掉那层包装就红，不靠注释自觉）', () => {
@@ -152,7 +152,10 @@ test('K7 worker 真的把 context 包在 assertCompactContext 里（删掉那层
     'worker 里的 context 又变成裸对象了 ⇒ 本站侧校验失效，拼错键名重新变成静默');
   // 注入真校验器求值 worker 那段真代码，而不是抄一份字面量
   const context = new Function('assertCompactContext', `return {${block[1]}}`)(assertCompactContext).context;
-  assert.equal(context.strategy, 'fold-llm');
+  // 0.35.0（工单 261204-01 S1）：`strategy` 已不是合法键（只接受策略对象）⇒ 判据翻成「缺席」。
+  assert.ok(!('strategy' in context),
+    `worker 又回装了 \`strategy\`（实得：${JSON.stringify(context.strategy)}）⇒ 直连路径上引擎会当场抛 TypeError`
+    + '（名字形态已删，缺省就是引擎内置 fold-llm）');
   assert.equal(context.keepRounds, 6);
 });
 
@@ -562,10 +565,11 @@ test('#440-K13c folding 旋钮被引擎**接受**的形态：省略 / undefined 
     + `键：${JSON.stringify(Object.keys(workerContext ?? {}))}）⇒ 这说明**标记区间解析空了 / 区间里的写法变了**`
     + '（`context:` 那行被删、或不再是 `context: assertCompactContext({…})` 那形），**不是引擎问题**'
     + '：本用例的输入是从源码解析的，区间一空就等于在测一份不存在的配置（顶层键那条挡不住这种空）');
-  // worker 真传的就是这两个子键（值本身另由 fold-strategy B4/B5 与 K1 钉，这里只钉**在场与类型**）。
-  assert.ok(Object.hasOwn(workerContext, 'strategy'),
-    `解析出的 context 没有 \`strategy\` 子键（实得键：${JSON.stringify(Object.keys(workerContext))}）`
-    + '⇒ 这说明标记区间解析空了 / 区间里的写法变了，不是引擎问题');
+  // worker 真传的就是 `keepRounds` 这一个子键（值本身另由 fold-strategy B4/B5 与 K1 钉，这里只钉**在场与类型**）。
+  // 0.35.0：`strategy` 已从本站口径与引擎白名单一起退场 ⇒ 判据是它**必须缺席**。
+  assert.ok(!Object.hasOwn(workerContext, 'strategy'),
+    `解析出的 context 里出现了 \`strategy\` 子键（实得值：${JSON.stringify(workerContext.strategy)}）`
+    + '⇒ 0.35 起它已不是合法键（只接受策略对象），worker 回装了就是起跑即崩');
   assert.ok(Object.hasOwn(workerContext, 'keepRounds'),
     `解析出的 context 没有 \`keepRounds\` 子键（实得键：${JSON.stringify(Object.keys(workerContext))}）`
     + '⇒ 这说明标记区间解析空了 / 区间里的写法变了，不是引擎问题');
@@ -642,7 +646,7 @@ test('#440-K13d folding 拼错键名由 unknown config option 那层拦（文案
   //   **那时**才谈得上把 K2 那条降级成注释。
   await assertFoldingAccepted(
     'context 内层拼错的 keepRound 竞被拦',
-    { context: { strategy: 'fold-llm', keepRound: 6 } },
+    { context: { keepRound: 6 } },
     '上游把 keepRounds 收进了 context 合法名单 ⇒ 本站 K2 那条可以降级（先改 K2 再改这里）');
   // 另一张嘴：`folding.context` 给**非对象**时文案是 `context must be an object`——**不带**
   // `config.folding.` 前缀（与 K13/K13b 那条完整路径不同形，排查时看不出它是哪个组的）。
