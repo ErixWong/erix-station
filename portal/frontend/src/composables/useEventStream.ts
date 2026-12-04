@@ -56,7 +56,10 @@ export const EVENT_TYPES = [
   // `run_events` 里写，而读侧三个集合里没它们 ⇒ 实时没有、刷新后也没有（#371-A 同形状）。
   // 本数组是 EventSource 逐类型 `addEventListener` 的唯一来源，漏加就是实时一条都收不到。
   // 哪一类进回放、哪一类显式豁免，判据在 `engineEventSurface.spec.ts`（它把 16 类清单钉在测里）。
-  'compaction_strategy_fallback', 'model_metadata_missing', 'persistence_capability_degraded',
+  // ⚠ 工单 261204-05 / S5（erix-agent 0.35.0）：这一族原本的 `compaction_strategy_fallback` 已从本数组
+  // **摘掉**：0.35 全 `src/` 扫描**零发射点**（`strategy` 名字形态整条退役），本站订阅它是永不触发的
+  // 死支。注意它**仍在** `LoopEvent` 联合类型里在册 ⇒「在册」不等于「真发」，S5 已按这条事实改写。
+  'model_metadata_missing', 'persistence_capability_degraded',
   'resume_journal_skipped', 'run_outcome',
   // issue #438 切片 B（erix-agent 0.29.0）：`LoopEvent` 联合类型从 16 类长到 **19 类**，多出来的
   // 三类在这里逐类决定（对账口径见 `portal/test/event-surface-contract.test.js`，那份清单是从
@@ -70,23 +73,23 @@ export const EVENT_TYPES = [
   //     宿主代码 bug，账在 runner 的 warn LOG 里（`runner/lib/engine-notices.js`），时间线上没有
   //     任何用户可行动信息 ⇒ 不进回放、不刷行（理由同 `run_outcome` 的豁免表）。
   'compaction_deferred', 'budget_below_working_set', 'config_override_conflict',
-  // issue #438 切片 B：`continuity_injection_skipped` **经 `onEvent` 真发、但不在 `LoopEvent` 联合类型里**
-  // （引擎漏登记，0.29.0 实测）。本站的显式决定 = **订得到、不刷行、不回放**：本站在 `config.continuity`
-  // 与 `capabilities.hooks.continuityProvider` 上**都不传**（`continuity.handoff` 默认 `off`）⇒ 引擎连
-  // 注入分支都进不去，本事件在本站结构上不可能出现；订它是为了让「将来开 continuity」那天不必重新
-  // 发现一次（同 `run_outcome`：订得到但今天没有读者）。理由钉在 `portal/test/event-surface-contract.test.js`
-  // 的豁免表里，**不靠巧合漏掉**。
-  'continuity_injection_skipped',
+  // ⚠ 工单 261204-05 / S6（erix-agent 0.35.0）：这里原本订着 `continuity_injection_skipped`
+  //（0.29 时代它是「经 `onEvent` 真发但不在联合类型里」，0.30 被上游补进联合类型，当时本站裁定
+  // 「订得到、不刷行、不回放」）。但 0.35.0 起引擎**三条 `continuity_*` 全不再发**：既不在 `LoopEvent`
+  // 联合类型的 32 类里，全 `src/` 扫描也**零发射点** ⇒ 本站不再订阅（留着就是一条永不触发的死支，
+  // S5/S6 正是为这个红的）。记账写在 `portal/test/event-surface-contract.test.js` 豁免表旁；
+  // `ENGINE_UNPROMISED_EVENTS` 仍是**空集**（不需要逃生口）。
   // issue #442（erix-agent 0.29.0 → 0.30.0）：`LoopEvent` 联合类型从 **19 类涨到 27 类**（+8，无一移除）。
   // 下面 6 类本站以前一类都订不到（写入侧不过白名单 ⇒ `run_events` 里有行，读侧三个集合里没它）。
   // 逐类决定见 `portal/test/event-surface-contract.test.js` 的三张表（它从**已安装引擎源码**现算 27 类）：
   //   · `user_turn_guard_unrecoverable` —— **进时间线**（中性分隔行）：请求视图违反「必须有 user 轮」
   //     且所有回补都失败 ⇒ 请求**原样发出**，上游多半 400。它是那次 400 的唯一归因信号，必须留痕。
-  //   · `tool_output_aggregate` / `continuity_written` / `continuity_write_failed` /
-  //     `final_guard_extend` / `context_unknown_option` —— **豁免**（订得到、不刷行、不回放），
-  //     理由逐条写在豁免表里（stub 正文已在工具卡片可见 / handoff=off 结构上不产生 /
+  //   · `tool_output_aggregate` / `final_guard_extend` / `context_unknown_option` —— **豁免**
+  //     （订得到、不刷行、不回放），理由逐条写在豁免表里（stub 正文已在工具卡片可见 /
   //     本站不传 finalGuard / 本站从不走装配口）。账在 runner 的 LOG（`runner/lib/engine-notices.js`）。
-  'tool_output_aggregate', 'continuity_written', 'continuity_write_failed',
+  // ⚠ 工单 261204-05 / S6：上面那一条原本还列着 `continuity_written` / `continuity_write_failed`，
+  // 0.35.0 起引擎不再发这三条 `continuity_*` ⇒ 已从本数组摘掉（记账在 `portal/test/event-surface-contract.test.js`）。
+  'tool_output_aggregate',
   'final_guard_extend', 'context_unknown_option', 'user_turn_guard_unrecoverable',
   // issue #499（erix-agent 0.31.0 → 0.32.0）：`LoopEvent` 联合类型从 **27 类涨到 28 类**（+1，无一移除）。
   // `host_steer_injected`（载荷 `round` / `chars`，发射点 0.32.0 `orchestrator.js:3300`）是运行中「转向」
@@ -179,7 +182,10 @@ const HISTORY_REPLAY_TYPES = new Set([
   // 状态机：红色的面仍只由 `run_end` 负责。
   // `run_outcome` **故意不在这里**：它与 `run_end` 语义重叠（rounds / 终局），今天没有读者，
   // 把它放进回放只会让刷新时多送一堆没人看的行（豁免理由在 `portal/test/event-surface-contract.test.js`）。
-  'compaction_strategy_fallback', 'model_metadata_missing', 'persistence_capability_degraded',
+  // ⚠ 工单 261204-05 / S5（erix-agent 0.35.0）：`compaction_strategy_fallback` 已从本集合摘掉
+  //（0.35 零发射点 ⇒ 回放侧也是一个永不命中的分支；`http.js` 的 `HISTORY_EVENT_TYPES` 同步摘，
+  // S4 要求两个集合逐项相等）。
+  'model_metadata_missing', 'persistence_capability_degraded',
   'resume_journal_skipped',
   // issue #438 切片 B（erix-agent 0.29.0）：这两类**进回放**（与 `http.js` 的 HISTORY_EVENT_TYPES 同步）。
   // 只加一边 = 「实时收不到」或「刷新后消失」（#288 的老坑）。两者都是展示类，不驱动运行态状态机。
@@ -1095,14 +1101,14 @@ export function useEventStream(hooks: EventStreamHooks) {
       // ---- issue #421：引擎承诺、本站以前订不到的 4 类诊断事件（均为中性分隔行）----
       // 载荷形状逐条对着引擎发射点写的（不凭记忆造键——本站在 `payload.chars` 与
       // `foldSummary.unshrinkable` 上各栽过一次，推测键的后果是**永不触发**，不是报错）：
-      //   compaction_strategy_fallback   {runId?, round, detail}      orchestrator.js:3193
       //   model_metadata_missing         {runId, detail}（**无 round**）orchestrator.js:1040
       //   persistence_capability_degraded {runId, method, detail}      orchestrator.js:1011
       //   resume_journal_skipped         {runId, round, reason, count} orchestrator.js:2525
       // 都不刷红：它们说的事实是“配置没生效 / 能力缺失 / 这批没入账”，不是“本轮失败”。
-      case 'compaction_strategy_fallback':
-        hooks.onSep(t('stream.event.strategyFallback', { round: noticeNum(d.round) }));
-        return;
+      // ⚠ 工单 261204-05 / S5（erix-agent 0.35.0）：本族原本的 `compaction_strategy_fallback`
+      //（旧注释记的发射点是 0.34 的 orchestrator.js:3193）已连同分支一起摘掉：0.35 全 `src/` 扫描
+      // **零发射点**（`strategy` 名字形态整条退役），分支永不触发 ⇒ 是推测键，不是「还没接」。
+      // 双语文案 `stream.event.strategyFallback` 暂留在 locale 文件里（不在本单白名单），文案本体清理归下一单。
       case 'model_metadata_missing':
         hooks.onSep(t('stream.event.metadataMissing'));
         return;
@@ -1149,20 +1155,16 @@ export function useEventStream(hooks: EventStreamHooks) {
         // 启动期一次性的配置冲突，本站只写 `config.<组>.<叶>` ⇒ 结构上不可能出现；真响了就是宿主
         // 代码 bug，账在 runner 的 warn LOG 里，时间线上没有用户可行动的信息。
         return;
-      case 'continuity_injection_skipped':
-        // **豁免**：本站不传 `continuity`（`config.continuity.handoff` 默认 `off`、也不传
-        // `continuityProvider`）⇒ 引擎连注入分支都进不去。
-        // issue #442（0.30.0）：它**已进 `LoopEvent` 联合类型**（0.29 时是「联合外真发」，
-        // 理由里的那一半已失效），故豁免理由只剩「本站结构上不产生」这一半。
-        return;
+      // ⚠ 工单 261204-05 / S6（erix-agent 0.35.0）：这里原本挂着 `continuity_injection_skipped` 的豁免
+      // 分支（理由曾靠两半：本站不传 continuity 结构上不产生 + 它当时已在联合类型里）。
+      // 0.35.0 起引擎**三条 `continuity_*` 全不再发**（联合类型 32 类里没有它们，全 `src/` 零发射点）
+      // ⇒ 分支连同 `EVENT_TYPES` 里的订阅一起摘；记账在 `portal/test/event-surface-contract.test.js`。
       // ---- issue #442（erix-agent 0.30.0）：`LoopEvent` 27 类里的 6 个新类型 ----
       // 载荷形状逐条对着引擎发射点写（不凭记忆造键；推测键的后果是**永不触发**，不是报错）：
       //   user_turn_guard_unrecoverable {runId?, parentRunId?, round, channel, reason, detail}  orchestrator.js:2716
       //   tool_output_aggregate        {round, toolUseId, name, action, reason, budgetTokens, …}  run-snapshot-executor.js:218
       //   final_guard_extend           {round, from_max_rounds, to_max_rounds, guard_extension, …} orchestrator.js:4744 / :4849
       //   context_unknown_option       {keys:[…], note}                                  assembly.js:999
-      //   continuity_written           {round, …}（handoff 打开才有）                      orchestrator.js:3390
-      //   continuity_write_failed      {round, …}（同上）                                  orchestrator.js:3277/3355/3401
       case 'user_turn_guard_unrecoverable':
         // **进时间线**（中性分隔行，不是红面）：它是随后那次上游 400 的**唯一归因信号**——
         // 引擎在请求发出**之前**就发它，说明「请求视图违反 user 轮不变式、所有回补都失败、请求照原样发出」。
@@ -1211,12 +1213,14 @@ export function useEventStream(hooks: EventStreamHooks) {
       case 'tool_output_aggregate':
       case 'final_guard_extend':
       case 'context_unknown_option':
-      case 'continuity_written':
-      case 'continuity_write_failed':
         // **豁免**（理由逐条在 `portal/test/event-surface-contract.test.js` 的豁免表里）：
-        // 前三个在本站结构上不产生（聚合层的 stub 正文本身就在工具卡片里可见 / 本站不传 finalGuard /
-        // 本站从不走 `createAssemblyPort`），后两个要 `config.continuity.handoff` 打开才会走到。
-        // 账在 runner 的 LOG（`runner/lib/engine-notices.js`）——只读日志的人也看得见。
+        // 这三条在本站结构上不产生（聚合层的 stub 正文本身就在工具卡片里可见 / 本站不传 finalGuard /
+        // 本站从不走 `createAssemblyPort`）。账在 runner 的 LOG（`runner/lib/engine-notices.js`）——
+        // 只读日志的人也看得见。
+        // ⚠ 工单 261204-05 / S6：这里原本还挂着 `continuity_written` / `continuity_write_failed` 两条
+        //（旧注释记的发射点是 orchestrator.js:3390 与 :3277/:3355/:3401，要 handoff 打开才会走到）——
+        // 0.35.0 起引擎**三条 `continuity_*` 全不再发**（联合类型 32 类里也没有它们）⇒ 已摘，
+        // 记账在 `portal/test/event-surface-contract.test.js` 的豁免表旁。
         return;
       case 'recovering':
         observeRound(d.run_id, d.round, olderPage); // 同 attempt：轮内重试，轮号仍是当前轮（#279）
