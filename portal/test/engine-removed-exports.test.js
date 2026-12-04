@@ -246,7 +246,14 @@ function sourceFiles() {
   return files;
 }
 
-const scan = sourceFiles().filter((file) => file !== SELF).map((file) => ({
+// ⚠ 工单 261204-02 / S2：`runner/lib/vendor/**` 是**逐字收编的上游源码**（sha256 与 provenance 由
+//   `runner/test/vendor-provenance.test.js` 钉），不是本站的依赖面 —— 它里面**定义**（而不是 import）
+//   了上游自己的符号（例：v0.34.0 `src/tokens.js` 的 `estimateMessagesTokens`）。Z1 的靶子是
+//   「本站还在依赖被上游摘掉的导出」，vendored 副本不属于这一面，故排除；排除面**只有这一层**。
+const VENDOR_DIR = path.join('runner', 'lib', 'vendor') + path.sep;
+const scan = sourceFiles()
+  .filter((file) => file !== SELF && !path.relative(ROOT, file).startsWith(VENDOR_DIR))
+  .map((file) => ({
   file: path.relative(ROOT, file),
   text: stripComments(fs.readFileSync(file, 'utf8')),
 }));

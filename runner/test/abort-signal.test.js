@@ -75,10 +75,15 @@ test('issue #211：shell/file 工具执行器都从 context 取 signal（链路�
   const fileSrc = read('lib/file-tools.js');
   // issue #228：fork 的四个 executor 已退役，file 工具的真中断实现搬到上游，所以本文件的
   // 「下游」分成三段钉：装配层入口查中止 + context/signal 真的下给上游 + 上游自己仍在遍历内检查。
-  // 0.20.0 起同一行还导入 `classifyFileToolResult`（四形态判别式）⇒ 允许花括号里有别的名字，
-  // 但仍**逐项要求** `createFileTools as createUpstreamFileTools` 与来源子路径（不得退回本地 fork）。
-  assert.match(fileSrc, /import \{[^}]*\bcreateFileTools as createUpstreamFileTools\b[^}]*\} from 'erix-agent\/tools'/,
-    'file 工具必须装配上游 erix-agent/tools 的 createFileTools（不得退回本地 fork）');
+  // 0.35.0（工单 261204-02 / S2）起工厂来源变了：上游删了 allowRead/allowWrite（#1051），本站收编
+  // v0.34.0 的实现（`runner/lib/vendor/erix-file-tools-0.34.0.js`，逐字 + 2 行 import 适配，sha256 与
+  // provenance 由 `runner/test/vendor-provenance.test.js` 钉）。本格靶子随之翻成「来源必须是那个收编件」，
+  // 仍然防「退回本站自造 fork」；`classifyFileToolResult`（四形态判别式）**仍取上游**，两者分开钉。
+  assert.match(fileSrc,
+    /import \{ createFileTools as createUpstreamFileTools \} from '\.\/vendor\/erix-file-tools-0\.34\.0\.js'/,
+    'file 工具必须装配上游实现：0.35.0 起是收编件 ./vendor/erix-file-tools-0.34.0.js（不得退回本站自造 fork）');
+  assert.match(fileSrc, /import \{ classifyFileToolResult \} from 'erix-agent\/tools'/,
+    '四形态判别式（classifyFileToolResult）仍必须从上游 erix-agent/tools 取');
   assert.match(fileSrc, /throwIfAborted\(signal\)/,
     '装配层必须在入口检查中止（上游 readFile/writeFile/edit 不接 context，这一枪只能宿主补）');
   assert.match(fileSrc, /isStructuredCall\(firstArg\)[\s\S]{0,120}firstArg\.signal[\s\S]{0,80}firstArg\.context\?\.signal/,

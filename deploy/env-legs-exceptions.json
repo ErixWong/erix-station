@@ -92,6 +92,11 @@
       "key": "ERIX_BUILD_INFO_PATH",
       "where": "runner/lib/build-info.js 读侧（行号由闸按 key 现算）",
       "reason": "容器内 `build-info.json` 的**路径** override。路径由镜像布局写死（`runner/Dockerfile` 构建期写进 `/opt/erix/build-info.json`，代码默认值就是那个路径），宿主设了也要镜像里真有那个文件 ⇒ 装机面不是旋钮，与 `ERIX_HB_OK_PATH` / `ERIX_PROC_PATH` 同族。它同样是**返工才扫出来的**：读取形是 `readBuildInfo({ env = process.env })` 里的 `env.ERIX_BUILD_INFO_PATH`（别名点号），旧扫描器只认 `process.env.` 前缀 ⇒ 这个键以前根本不在枚举面上。"
+    },
+    {
+      "key": "ERIX_FILE_READ_MAX_BYTES",
+      "where": "runner/lib/vendor/erix-file-tools-0.34.0.js 读侧（收编件自带的旋钮；本站不注入）",
+      "reason": "**vendored 件自带、本站不投**：这个 knob 属于上游 `createFileTools` 的 `readFile` 有界读上限（默认 262144 字节）。本站自 0.35.0 起收编 v0.34.0 的实现（`runner/lib/vendor/erix-file-tools-0.34.0.js`，工单 261204-02 / S2；原因与纪律见 `docs/design/runner-integration.md` §1.4），于是上游那行 `process.env.ERIX_FILE_READ_MAX_BYTES` 随文件进了扫描面。但**本站从不下发这个 env**（`docs/design/runner-integration.md` §5 的口径：「本站不注入」，限额就是上游默认值）⇒ 三腿（compose / provisioner / proxy ENV_KEY_ALLOW）一条都不该补：补了等于把一个「谁都没打算调」的旋钮投进容器，反而多一条会漂的配置面。真要调，先改 §5 的口径并同批补三腿。"
     }
   ],
   "unsupported": [

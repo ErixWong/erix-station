@@ -439,7 +439,9 @@ test('D9b 子的 run 配置：真 runId / parentRunId / 轮数 / 折叠策略与
   assert.equal(cfg.run.maxRounds, 3);
   assert.equal(cfg.run.stream, true);
   assert.equal(cfg.run.replayPolicy, 'per-tool-declaration');
-  assert.deepEqual(cfg.folding.context, { strategy: 'fold-llm', keepRounds: 6 });
+  // 0.35.0（S1）起不再传 strategy：名字形态已删（上游 #898），缺省策略就是引擎内置 fold-llm，
+  // 且自己造策略对象反而拿不到 foldLlmOptions（summarizer 在里面）。行为不变的等价性见 worker.js 同段注记。
+  assert.deepEqual(cfg.folding.context, { keepRounds: 6 });
   assert.equal(cfg.input.initialUserMessage, 't', '子的任务必须作为种子用户消息进去');
   assert.equal(Object.hasOwn(cfg, 'metadata'), false, '没给 modelMetadata / maxTokens ⇒ 整组缺席（不要写一个空对象上去）');
 

@@ -34,10 +34,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 // `classifyFileToolResult` 仍从上游取（四形态判别式，erix-agent 0.20.0 / #220）。
-// 工厂（`createFileTools as createUpstreamFileTools`）自 0.35.0 起改指本站收编件（上方注记）；
-// 0.34.0 及之前它是这一句（`runner/test/abort-signal.test.js` 的 #211 那格钉的就是这句字面，
-// 防的是「退回本地 fork」——本站没退，只是把上游实现搬进来继续喂谓词）：
-//   import { createFileTools as createUpstreamFileTools } from 'erix-agent/tools';
+// 工厂（`createFileTools as createUpstreamFileTools`）自 0.35.0 起改指本站收编件（上方注记）。
+// ⚠ 别把「0.34 那行的字面」写回本文件的注释里：`runner/test/abort-signal.test.js` 的 #211 那格
+//   是**源码正则**判据，注释里出现同样的字面会让它「靠注释变绿」——那正是本仓最忌讳的假绿。
 import { classifyFileToolResult } from 'erix-agent/tools';
 import { createFileTools as createUpstreamFileTools } from './vendor/erix-file-tools-0.34.0.js';
 import { throwIfAborted } from './abort.js';

@@ -5069,7 +5069,7 @@ test('#579-依赖：ERIX_HEARTBEAT_MS 是 HB_INIT 缺省推导的基数 ⇒ 两�
   }
 });
 
-test('#579-全量闸：11 键全接齐且例外表恰好剩约定 16 条（A 族回潮、B/C/LLM/build-info 被顺手删，都要在这里红）', () => {
+test('#579-全量闸：11 键全接齐且例外表恰好剩约定 17 条（A 族回潮、B/C/LLM/build-info 被顺手删，都要在这里红）', () => {
   // 工单 #579 列的 11 个读取点 = PASSTHROUGH_579 全集；将来再加键必须同批接满三腿并同步这张账。
   const WO = ['ERIX_SHELL_LIVENESS_MS', 'ERIX_AGENTD_WATCHDOG_MS', 'ERIX_HEARTBEAT_MS', 'ERIX_AGENTD_HB_INIT_MAX_WAIT_MS',
     'ERIX_BATCH_WINDOW_MS', 'ERIX_BATCH_BYTES', 'ERIX_MAX_PENDING_EVENTS', 'ERIX_RUN_DATA_TTL_HOURS',
@@ -5089,6 +5089,10 @@ test('#579-全量闸：11 键全接齐且例外表恰好剩约定 16 条（A 族
     'ERIX_AGENT_VERSION', 'ERIX_BUILD_INFO_PATH', 'ERIX_FDE_NAME', 'ERIX_STATION_BASE_URL', 'ERIX_STATION_TOKEN',
     'ERIX_WORKER_GID', 'ERIX_WORKER_UID', 'FDE_CONTAINER_USER', 'FDE_HOME', 'FDE_WORKER_GID', 'FDE_WORKER_UID', 'STATION_SKILLS_DIR',
     ...TIMEOUT_KEYS,
+    // 工单 261204-02 / S2：vendored 件自带的旋钮（`runner/lib/vendor/erix-file-tools-0.34.0.js` 的 readFile
+    // 有界读上限）。本站**从不注入**它（`docs/design/runner-integration.md` §5「本站不注入」）⇒ 三腿一条都不补，
+    // 理由写在 `deploy/env-legs-exceptions.json` 的同名条里；真要投，先改 §5 口径再同批补三腿。
+    'ERIX_FILE_READ_MAX_BYTES',
   ];
   assert.deepEqual(entries.map((e) => e.key).sort(), [...expected].sort(),
     '例外表只减不增：接了哪根腿就删哪条并同步本断言；新缺口要登记带理由，不许默默加行');
