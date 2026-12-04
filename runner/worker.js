@@ -1183,13 +1183,14 @@ async function startRun(msg) {
           //      **已发版 ⇒ 满足**；②③（隔离实例真长会话看 `degradeKind` / `finishReason` / 摘要
           //      字节数 / 横幅，并量住每轮多花的时间与字节）**由主 agent 真机量**，量不过就一行退回
           //      `fold-statistical`（本行 + `runner/test/fold-strategy.test.js` 的判据同改）。
-          //   ④ **`keepRounds: 6` 必须显式传**（决策者定；不靠引擎缺省）。两条事实不许写错：
-          //      · 引擎缺省是 `compactionContext.keepRounds ?? 6`（`orchestrator.js:3856`）
-          //        ⇒ **不传不等于 0**，也正因为「不传也等于 6」，只有显式写出来才能被
-          //        `fold-strategy.test.js` A2 的「删掉这一行必须红」钉住；
-          //      · `estimatedTokens / budgetTokens > 2` 时引擎把它收紧成 `Math.min(配置值, 2)`
-          //        （`orchestrator.js:3858-3859`）⇒ **小窗口高负载下实际会掉到 2，这是设计**，
-          //        不是本站配错。
+          //   ④ **`keepRounds: 6` 必须显式传**（决策者定；不靠引擎缺省）。两条事实按 0.36 现读，不许写错：
+          //      · 0.35/0.36 **已删掉**旧的 `compactionContext.keepRounds ?? 6` 缺省（上游 issue 261201-06）
+          //        ⇒ **未配置 = 根本不注入这个键** ⇒ 策略走**比例路径**（`orchestrator.js:4232-4241`：注释原话
+          //        「旧代码写死 `?? 6` 会让策略永远看到 "explicit"、比例路径从引擎入口走不到」）。本站**显式传 6**
+          //        ⇒ 策略看到 explicit；正因如此，只有显式写出来才能被 `fold-strategy.test.js` A2 的
+          //        「删掉这一行必须红」钉住——删了会掉进比例路径，**不是**「行为没变」。
+          //      · 即便显式传了，`estimatedTokens / budgetTokens > 2` 时引擎仍把它收紧成 `Math.min(配置值, 2)`
+          //        （`orchestrator.js:4239-4241`）⇒ **小窗口高负载下实际会掉到 2，这是设计**，不是本站配错。
           // **显式传**的两条摘要死线（工单 261204-03 / S3c，实测证据见下）：
           //   · `summarizerTimeoutMs: 60_000`（单发上限）+ `summarizerBudgetMs: 300_000`（整条摘要步骤的死线）。
           //     为什么破例写死（§8.73 本来是「省略 = 用上游默认」）：**默认值会整条 run 打死**。上游缺省是
@@ -1229,9 +1230,12 @@ async function startRun(msg) {
           // 运维参数，A/B 由主 agent 改这一处 + 重新部署来做）。
           //
           // 三条事实（判据会查，`runner/test/fold-strategy.test.js` B4/B5）：
-          //   ① 引擎默认：`toolResultTtl = 2` / `toolResultFoldMinTokens = 4000`
-          //      （`src/loop/tool-result-ttl.js:16-17`；读侧 `orchestrator.js:794` / `:703` 都是裸 `??` 缺省
-          //      ⇒ **不传就等于用 2 / 4000**，而本站此前从没传过）。
+          //   ① 引擎默认（0.36 现读：读侧不是「一个裸 `??`」而是**三分支**，`orchestrator.js:936-938` =
+          //      `resolvedToolResultTtl = toolResultTtl === undefined && cacheCapable === true ? 0 : toolResultTtl ?? TOOL_RESULT_TTL_DEFAULT`）：
+          //      · **未配置 + `cacheCapable === true` ⇒ 0**（**不是** 2：缓存感知时默认就把工具结果折掉）；
+          //      · 未配置 + 非 cacheCapable ⇒ `TOOL_RESULT_TTL_DEFAULT`（= 2，`src/loop/tool-result-ttl.js:16-17`）；
+          //      · 配了 ⇒ 原样用。`toolResultFoldMinTokens` 那侧才是裸 `??` 缺省 4000。
+          //      本站两个旋钮**都显式传**（见下方 #440 标记区间），所以「未配置」那两支对本站都不生效——但注释口径必须写全）。
           //   ② 为什么本站想调大：**机制上的理由，不是实测结论**。多轮任务里 `ttl = 2` 意味着工具结果
           //      **两轮后**就变成占位符 ⇒ 模型要回头引用同一份内容时**可能重读**（重复 token）；
           //      而 `minTokens = 4000` 让大结果先被 TTL 层折掉、策略层（fold-llm）可能因此**从不触发**

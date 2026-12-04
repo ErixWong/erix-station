@@ -22,8 +22,9 @@
 //
 // 三条与本行绑定的口径（细节写在 worker.js 那段注释里，这里只钉成可执行的）：
 //   ① 换策略**只**为了产出替代物，不改变折叠量（erix-agent#464 C 档未做）；
-//   ② `keepRounds` 在 0.26.0 起**真被引擎读**（`orchestrator.js:3856` 的 `?? 6`）⇒ 显式传才有意义，
-//      且「不传」不等于 0、也不等于「没配」；
+//   ② `keepRounds` 在 0.26.0 起**真被引擎读**；但 0.35/0.36 **已删掉** `?? 6` 缺省（上游 261201-06）⇒
+//      「未配置」= 不注入这个键、策略走**比例路径**（`orchestrator.js:4232-4241`），既不是 0 也不是「配了 6」；
+//      本站显式传 6 ⇒ 策略看到 explicit ⇒ 显式传才有意义（下面 A2 钉「键必须在场 + 值 = 6」）；
 //   ③ （0.34.0 及以前）名字必须是引擎自己承认的内置名；0.35.0 起名字形态被删 ⇒ 这一③翻成「不许出现名字」。
 //      等价性依据：0.34 的 `strategy: 'fold-llm'` 等价于 `factory({...options, ...foldLlmOptions})`，
 //      而 0.35 的缺省路径 `resolveCompactionStrategy(undefined, …)` 是**同一条**
@@ -104,8 +105,8 @@ test('#438-B1 策略仍是 fold-llm（经引擎缺省分支），且 `keepRounds
     `context 里出现了 strategy（实得 ${JSON.stringify(context.strategy)}）：0.35 起它是非法值 ⇒ `
     + '要改策略只能传策略对象，而传对象就拿不到 foldLlmOptions（默认 summarizer 与三个策略层上限都在里面）');
   // keepRounds：**测的是「显式写」，不是「引擎缺省也是 6」**。
-  // 引擎缺省是 `compactionContext.keepRounds ?? 6`（orchestrator.js:3856）⇒ 删掉这一行，行为上
-  // 看起来没变，所以只有「键必须在场 + 值必须等于 6」这一条能把它钉住。
+  // 0.35/0.36 已删 `?? 6` 缺省（上游 261201-06）⇒ 删掉 worker 里这行会**掉进比例路径**（策略不再看到
+  // explicit），行为**确实会变**；「键必须在场 + 值必须等于 6」这条把「必须显式传」钉住（A2 存在的全部理由）。
   assert.ok(Object.hasOwn(context, 'keepRounds'),
     'worker 里 `keepRounds: 6` 这一行被删了：引擎缺省也是 6，但那是**引擎的**决定，不是本站的'
     + '（决策者要求显式传）。删掉这行就红是这条判据存在的全部理由');

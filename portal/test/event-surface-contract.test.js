@@ -202,10 +202,48 @@ function liveSet() { return literalsIn(feSource(), 'export const EVENT_TYPES = [
 function replaySet() { return literalsIn(feSource(), 'const HISTORY_REPLAY_TYPES = new Set(['); }
 function backendSet() { return literalsIn(fs.readFileSync(HTTP, 'utf8'), 'const HISTORY_EVENT_TYPES = new Set(['); }
 
-/** 引擎源码里是否存在 `type: "<name>"` 的发射点（= 引擎真会发它）。 */
-function engineEmits(name) {
-  return new RegExp(`type: "${name}"`).test(engine.emissions);
+/**
+ * 按行剥掉**整行注释**（`trim()` 后以 `//`、`*`、`/*` 开头的行跳过）。
+ * 工单 261204-08 R1-7：`engine.emissions` 是**未剥注释的整份引擎源码**，`type: "…"` 在注释里也会命中
+ * （实测 src/ 里 240 行命中、其中 15 行在注释里）⇒ 某类型若只在注释里出现，`engineEmits` 会**假绿**，
+ * 而「在册但不真发」（`continuity_*` 那一类）正是要靠它抓的。
+ * ⚠ **残留口径（刻意的保守选择）**：**代码行尾的注释仍会被算进去**（`go(); // type: "x"` 里的字面量仍判
+ *   true）——宁可留一点假绿风险，也不为了精确剥注释去写半吊子词法器；真要精确时再上 AST。
+ */
+function stripWholeLineComments(src) {
+  return src
+    .split('\n')
+    .filter((line) => {
+      const t = line.trim();
+      return !(t.startsWith('//') || t.startsWith('*') || t.startsWith('/*'));
+    })
+    .join('\n');
 }
+
+/** 在**给定源码**里判 `type: "<name>"` 发射点（已剥整行注释）——纯函数，便于把剥注释行为本身钉住一格。 */
+function emitsInSource(src, name) {
+  return new RegExp(`type: "${name}"`).test(stripWholeLineComments(src));
+}
+
+/** 引擎源码里是否存在 `type: "<name>"` 的发射点（= 引擎真会发它；已剥整行注释，见 stripWholeLineComments）。 */
+function engineEmits(name) {
+  return emitsInSource(engine.emissions, name);
+}
+
+test('R1-7 engineEmits 会剥掉整行注释：只在注释里出现的 type 不算发射点（真代码行里的算）', () => {
+  // 只在**行注释**里 ⇒ 必须 false（此前会假绿）。
+  assert.equal(emitsInSource('  // 说明见文档 type: "only_in_line_comment" 之类\nfoo();', 'only_in_line_comment'), false,
+    '行注释里的 type 字面量不得算发射点');
+  // 只在 **块/JSDoc 注释**（以 /* 或 * 开头的行）里 ⇒ 同样 false。
+  assert.equal(emitsInSource('/**\n * type: "only_in_block_comment"\n */\nbar();', 'only_in_block_comment'), false,
+    '块注释里的 type 字面量不得算发射点');
+  // 在**真代码行**里 ⇒ 必须 true。
+  assert.equal(emitsInSource('yield { type: "real_code_emit", x: 1 };', 'real_code_emit'), true,
+    '真代码行里的发射点必须算数');
+  // 残留口径：代码行尾的注释里的字面量**仍算** true（刻意的保守选择，见 stripWholeLineComments 注释）。
+  assert.equal(emitsInSource('go(); // type: "trailing_comment"', 'trailing_comment'), true,
+    '行尾注释里的字面量仍判 true（保守口径，宁可留一点假绿风险）');
+});
 
 /**
  * **只订不回放下发**的运行态语义事件（#89 红线：历史回放绝不驱动运行态状态机）。

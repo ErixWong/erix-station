@@ -126,8 +126,8 @@
 //     语义）。本单只改注释，**值域一项不动**（`runner/lib/termination.js` 的镜像常量同步不动）。
 //     ⇒ **只追版本号，不放宽任何断言**（§8.27 / §8.65 先例）。
 //   * `reflection_stop` 已不是引擎取值（旧文档残留），只可能出现在历史数据行里，故**不在**本集合。
-//   * **0.34.0 → 0.35.0**（工单 261204-01 S1，本 worktree 现跑；对照面 = `npm pack` 解包的
-//     `/tmp/up34/package` 与 `/tmp/up35/package`）：
+//   * **0.34.0 → 0.35.0**（工单 261204-01 S1，本 worktree 现跑；对照面 = 上游 0.34.0 与 0.35.0 两个包
+//     各自 `npm pack` 解包后逐字节对拍）：
 //     ① `src/loop/orchestrator.d.ts` 里 `termination:{ reason: … }` 那一行两版 `cmp` **逐字节相同**
 //        （`end_turn` / `no_tool` / `stall` / `max_rounds_cap` / `judge_done` /
 //        `continuation_exhausted` / `final_guard_unverified` / `aborted` / `failed`，9 值一字未动）；
