@@ -578,8 +578,9 @@ test('#438-B4 DTO：fold-llm 真折叠 ⇒ folded.foldedRoundRange 是整数区�
 // 与 #438-B4 同一套取证：真跑 `runToolLoop`，把真账本行按生产列形状装成 `transcript_rounds` 再投影。
 // 手工喂 DTO 的单测证明不了接线（§8.67 的教训）。
 
-/** 真跑一次指定策略的折叠（`fold-statistical` 不需要摘要器那一发）。`summary` 可给长文本以便真夹断。 */
-async function runRealFoldLedger(strategyName, summary = '【LLM 摘要】已折走早期轮次，细节去 transcript 查。') {
+/** 真跑一次折叠（策略**不传**：0.35 起 `context.strategy` 已不在白名单，不传即引擎缺省内置 fold-llm）。
+ * `summary` 可给长文本以便真夹断。 */
+async function runRealFoldLedger(summary = '【LLM 摘要】已折走早期轮次，细节去 transcript 查。', { maxSummaryTokens } = {}) {
   const records = {};
   const main = [];
   const provider = {
@@ -600,14 +601,19 @@ async function runRealFoldLedger(strategyName, summary = '【LLM 摘要】已折
     config: {
       input: { messages: foldHistory(14), initialUserMessage: '继续收尾' },
       run: { runId: SESSION_ID, maxRounds: 6, completion: false },
-      folding: { context: assertCompactContext({ strategy: strategyName, keepRounds: 6 }) },
+      folding: {
+        context: assertCompactContext({
+          keepRounds: 6,
+          ...(maxSummaryTokens === undefined ? {} : { maxSummaryTokens }),
+        }),
+      },
       metadata: { task: 't', modelMetadata: { contextWindowTokens: 6000, maxOutputTokens: 200 } },
       tuning: { maxTokens: 200 },
     },
   });
   const rows = records[SESSION_ID] ?? [];
   const foldRow = rows.find((row) => row.folded === true);
-  assert.ok(foldRow, `${strategyName} 前置：这一跑必须真的折过一次（否则下面的 DTO 断言全是空断言）`);
+  assert.ok(foldRow, '前置：这一跑必须真的折过一次（否则下面的 DTO 断言全是空断言）');
   return { rows, foldRow };
 }
 
@@ -639,11 +645,19 @@ test('#440-D1 真 fold-llm 账本 ⇒ DTO 透传 summarySource/summaryText/trunc
     '`hasSummary` 不许被 #440 改成读 `foldedFacts.text`（#390-A 钉着；D1 与 D3 各从一个方向拦它）');
 });
 
-test('#440-D1b 语义摘要被 2048 B 上界真夹断 ⇒ DTO 的 truncated === true（横幅据此说「被夹断」）', async () => {
-  // 真机标本（#440）就是这一格：`text` 2048 B、`truncated:true`、`bytesBefore:3076`。
-  // ⚠ 用长 ASCII 正文而不是重复中文：`maxSummaryTokens` 会先把超预算的中文摘要「修剪」成恢复提示
-  //   （`[已修剪]`），那样测到的是修剪层、不是 `buildFoldedFacts` 的字节夹断。ASCII 长文不会触发修剪。
-  const { rows, foldRow } = await runRealFoldLedger('fold-llm', `【LLM 摘要】${'x'.repeat(3000)}`);
+test('#440-D1b 语义摘要被 FOLDED_FACTS_MAX_BYTES（0.35 起 4096 B）真夹断 ⇒ DTO 的 truncated === true', async () => {
+  // 真机标本（#440）是 2048 B 时代的那一格（`text` 2048 B、`truncated:true`、`bytesBefore:3076`）。
+  // ⚠ **0.35.0 把这个上界抬了一倍**：`FOLDED_FACTS_MAX_BYTES = 4096`（`erix-agent/src/compact/
+  //   fold-summary-journal.js:211`，CHANGELOG「fold-summary-journal: FOLDED_FACTS_MAX_BYTES 2048→4096」）
+  //   ⇒ 夹具正文必须超过 4096 字节才会真夹断，否则前置断言先红（本格就是这么红的）。
+  // ⚠ 两个上界**一起**才逼出这一格（0.35 现读）：
+  //   · 字节上界 `FOLDED_FACTS_MAX_BYTES = 4096`（`fold-summary-journal.js:211`）⇒ 正文必须 > 4096 字节；
+  //   · token 上界 `DEFAULT_SUMMARY_MAX_TOKENS = 1400`（`fold-llm.js:626`）⇒ 超了会先被「修剪」成恢复提示
+  //     （`[已修剪]`），那样测到的是修剪层、字节夹断永远轮不到。
+  //   ⇒ 实测：3000 / 5000 / 6000 字符都拿不到 `truncated`（前两个够不着字节上界，后一个先被 token 修剪成
+  //   恢复提示）。所以这一格**必须把 token 上界抬起来**，否则字节夹断这一层根本不可达：
+  //   `maxSummaryTokens: 4000` + 6000 字符 ASCII（> 4096 字节）⇒ 真夹断。
+  const { rows, foldRow } = await runRealFoldLedger(`【LLM 摘要】${'x'.repeat(6000)}`, { maxSummaryTokens: 4000 });
   assert.equal(foldRow.foldedFacts?.truncated, true,
     `前置：超长语义摘要必须被 FOLDED_FACTS_MAX_BYTES 夹断（实得 ${JSON.stringify(foldRow.foldedFacts?.truncated)}）`);
   assert.ok(Number.isSafeInteger(foldRow.foldedFacts.bytesBefore) && foldRow.foldedFacts.bytesBefore > foldRow.foldedFacts.bytes,
@@ -653,13 +667,26 @@ test('#440-D1b 语义摘要被 2048 B 上界真夹断 ⇒ DTO 的 truncated === 
   const folded = dto.find((message) => message.role === 'assistant')?.folded;
   assert.equal(folded.truncated, true, '账本 `truncated:true` ⇒ DTO 必须透传 true（删掉这一键 ⇒ 横幅不再提示被夹断）');
   assert.equal(folded.summarySource, 'llm');
-  assert.equal(folded.summaryText, foldRow.foldedFacts.text, 'summaryText 仍是账本那份（夹断后的 2048 B 正文）');
+  assert.equal(folded.summaryText, foldRow.foldedFacts.text,
+    'summaryText 仍是账本那份（夹断后的正文；上界由引擎的 FOLDED_FACTS_MAX_BYTES 决定，不在这里写死字节数）');
 });
 
 test('#440-D2 只有机械替代物（fold-statistical）⇒ summarySource=statistical，且不冒充 truncated', async () => {
-  const { rows, foldRow } = await runRealFoldLedger('fold-statistical');
+  // 工单 261204-04 / S3b：**0.35.0 起 `createFoldStatisticalStrategy` 不再从包根导出**（上游 #898 第二刀：
+  // 「折叠必须由 LLM 完成」，机械策略只剩引擎内部的预算兜底、没有公开入口）⇒ 这一格**跑不出**真
+  // fold-statistical 账本。但 DTO 那条分支（`summarySource` 白名单里含 `statistical`）仍在，且**仍可能有
+  // 旧账本生产者**（0.34 及之前折的存量数据），所以改成**手造账本夹具**而不是退役这一格。
+  // 夹具取真 fold-llm 账本的一条折叠行，只把 `foldedFacts.source`/`origin` 改成机械那一支的形状
+  // （`buildFoldedFacts` 的 statistical 形态：`source:'statistical'`、`origin:'mechanical'`）。
+  const { rows: llmRows, foldRow: llmFoldRow } = await runRealFoldLlmLedger();
+  const statisticalFoldRow = {
+    ...llmFoldRow,
+    foldedFacts: { ...llmFoldRow.foldedFacts, source: 'statistical', origin: 'mechanical' },
+  };
+  const rows = llmRows.map((row) => (row === llmFoldRow ? statisticalFoldRow : row));
+  const foldRow = statisticalFoldRow;
   assert.equal(foldRow.foldedFacts?.source, 'statistical',
-    '前置：真 fold-statistical 的 foldedFacts.source 必须是 statistical');
+    '前置：夹具的 foldedFacts.source 必须是 statistical（DTO 白名单里那一支）');
 
   const dto = project([inputRow(), ...toTranscriptRows(rows)]);
   const folded = dto.find((message) => message.role === 'assistant')?.folded;
