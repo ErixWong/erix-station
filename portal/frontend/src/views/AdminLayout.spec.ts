@@ -12,7 +12,6 @@ import { createMemoryHistory, createRouter } from 'vue-router';
 import AdminLayout from './AdminLayout.vue';
 import LocaleSwitch from '../components/LocaleSwitch.vue';
 import { useAuthStore } from '../stores/auth';
-import { useSiteStore } from '../stores/site';
 import { i18n, setLocale } from '../i18n';
 import { clearLocaleCookie } from '../lib/localeCookie';
 import { routes } from '../router';
@@ -94,6 +93,29 @@ describe('AdminLayout 顶栏登出（#431 收口链路的那颗按钮）', () =>
     expect(calls.filter((u) => u.startsWith('/api/auth/logout'))).toHaveLength(1);
     expect(router.currentRoute.value.path).toBe('/login');
     expect(notified, '这颗按钮必须汇到 auth.logout()——否则从管理台登出时上一账号的 SSE 没人关').toBe(1);
+  });
+});
+
+// feat-261202-01：两面严格隔离——管理台**不得**再向用户面给任何链接（旧「← 返回工作台」已删）。
+// 这是一条负向回归守卫：以后谁把链接加回来，本用例红（删用例不会让这条约束静默失效）。
+describe('AdminLayout 顶栏：没有任何跨面链接（两面严格隔离）', () => {
+  it('顶栏没有「返回工作台」、也没有任何绝对地址链接', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(null, { status: 204 })));
+    const auth = useAuthStore();
+    auth.user = ADMIN_WITH_SEAT as never;
+    auth.ready = true;
+    const router = makeRouter();
+    router.push('/');
+    await router.isReady();
+    const wrapper = mount(AdminLayout, { global: { plugins: [router, i18n] } });
+
+    expect(wrapper.find('[data-test="back-to-workbench"]').exists()).toBe(false);
+    expect(wrapper.get('header').text()).not.toContain('返回工作台');
+    // 跨面链接只可能是绝对地址（用户面是另一个 host）⇒ 顶栏里一条都不许有
+    const absolute = wrapper.findAll('header a')
+      .map((a) => a.attributes('href') ?? '')
+      .filter((href) => /^https?:\/\//.test(href));
+    expect(absolute).toEqual([]);
   });
 });
 
@@ -309,65 +331,6 @@ describe('AdminLayout tab 导航（#650 系统监控）', () => {
     expect(systemRoute.path).toBe('system');
     expect(systemRoute.meta).toEqual({ requiresRole: 'admin' });
     expect(typeof systemRoute.component).toBe('function');
-  });
-});
-
-// #450 A2：「← 返回工作台」是**跨 host** 链接（管理台 `admin.<伞域>:9443` → 用户面 `station.<伞域>`）。
-// A1 之后同一份 SPA 也从用户 host 下发，若这颗按钮还是 `router-link to="/"`，它会把人送到
-// 「管理台 host 上的工作台」——页面渲染得出来、所有用户 API 全 404。判据：href 来自 site store 的 userBaseUrl。
-describe('AdminLayout「← 返回工作台」（#450 A2：跨 host 绝对地址）', () => {
-  it('site 有值 ⇒ userBaseUrl#/；拿不到 ⇒ 退回相对 hash `#/`（fail-open）', async () => {
-    vi.stubGlobal('fetch', vi.fn(async () => new Response(null, { status: 204 })));
-    const auth = useAuthStore();
-    auth.user = ADMIN_WITH_SEAT as never;
-    auth.ready = true;
-    const router = makeRouter();
-    router.push('/');
-    await router.isReady();
-    const wrapper = mount(AdminLayout, { global: { plugins: [router, i18n] } });
-    const link = () => wrapper.get('[data-test="back-to-workbench"]');
-
-    expect(link().attributes('href')).toBe('#/');
-
-    useSiteStore().info = {
-      userBaseUrl: 'http://station.fde.erix.vip:8090',
-      adminBaseUrl: 'https://admin.fde.erix.vip:9443',
-    };
-    await flushPromises();
-    expect(link().attributes('href')).toBe('http://station.fde.erix.vip:8090#/');
-    // 文案不变（issue #101 的 i18n 键仍是唯一真相）
-    expect(link().text()).toBe('← 返回工作台');
-  });
-});
-
-// 2026-11-06（真机蹦极）：无工位管理员不该看到「Back to workbench」——点过去必被打回管理台，
-// 而两个 host 的登录 cookie 互不相通 ⇒ 只会让他登录两次、在两个入口之间来回。
-describe('AdminLayout：Back to workbench 只给**有工位**的人', () => {
-  async function mountWith(user: Record<string, unknown>) {
-    vi.stubGlobal('fetch', vi.fn(async () => new Response(null, { status: 204 })));
-    const auth = useAuthStore();
-    auth.user = user as never;
-    auth.ready = true;
-    useSiteStore().info = {
-      userBaseUrl: 'http://station.example.test:8090',
-      adminBaseUrl: 'https://admin.example.test:9443',
-    };
-    const router = makeRouter();
-    router.push('/');
-    await router.isReady();
-    return mount(AdminLayout, { global: { plugins: [router, i18n] } });
-  }
-
-  it('无工位管理员（fde_name 空）⇒ 不渲染该链接', async () => {
-    const wrapper = await mountWith({ ...ADMIN_WITH_SEAT, fde_name: null });
-    expect(wrapper.find('[data-test="back-to-workbench"]').exists()).toBe(false);
-  });
-
-  it('有工位的管理员 ⇒ 渲染，且 href 是 userBaseUrl 的绝对地址（跨 host）', async () => {
-    const wrapper = await mountWith(ADMIN_WITH_SEAT);
-    const link = wrapper.find('[data-test="back-to-workbench"]');
-    expect(link.exists()).toBe(true);
-    expect(link.attributes('href')).toBe('http://station.example.test:8090#/');
   });
 });
 

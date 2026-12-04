@@ -22,6 +22,7 @@ import test, { afterEach } from 'node:test';
 import { createServer } from '../src/http.js';
 import { cookieSettings } from '../src/config.js';
 import { createMcpHub, DENY_REASONS, HUB_ERRORS } from '../src/mcp-hub.js';
+import { hashToken } from '../src/auth.js';   // #981②：给管理面写方法造 admin 会话（findSessionUser 按 token_hash 查）
 // #946 3c：端点计数的读数面（EP-13..EP-16）。计数器是**进程内全局**的 ⇒ 每格开头先 `reset` 再断言，
 // 不依赖前面的用例留下了什么（`node --test` 同文件内逐条跑，但依赖前格状态 = 后面加一格就全红）。
 import { capabilityMetricsSnapshot, resetCapabilityMetrics } from '../src/capability-metrics.js';
@@ -30,6 +31,8 @@ import { seedClaimable } from './fake-internal-pool.js';
 const FAKE_SERVER = fileURLToPath(new URL('./fake-mcp-server.js', import.meta.url));
 const CRED_SENTINEL = 'HUBCRED-3d9e2f5a';
 const ARGS_SENTINEL = 'ARGS-SENTINEL-77b1';
+// #981②：管理面 PUT/DELETE 凭据需 admin 会话；该 token 的 hash 会在 `makePool` 里被认成 admin。
+const ADMIN_SESSION_TOKEN = 'hub-admin-cookie-981';
 
 const tmpDirs = [];
 function mkTmp(tag) {
@@ -84,6 +87,18 @@ function makePool({ items }) {
         }],
       };
     }
+    // #981②：管理面（PUT/DELETE 凭据）需要 admin 会话——补 `findSessionUser` 的那条 login_sessions 查表。
+    if (s.includes('FROM login_sessions s') && s.includes('JOIN users u')) {
+      if (params[0] === hashToken(ADMIN_SESSION_TOKEN)) {
+        return { rows: [{
+          id: 'admin-1', login: 'admin', display_name: 'Admin', role: 'admin', fde_name: null,
+          auth_source: 'local', status: 'active', must_change_password: false,
+          file_upload_enabled: false, locale: 'zh-CN', session_id: 'admin-session-1',
+          expires_at: new Date(Date.now() + 600_000), last_seen_at: new Date(),
+        }] };
+      }
+      return { rows: [] };
+    }
     return base(sql, params);
   };
   return { pool, token: seeded.token, userId: seeded.userId };
@@ -104,14 +119,18 @@ async function start({ items, creds = {}, hubFlags = {} } = {}) {
   const realHub = createMcpHub({ pool, credsDir, callTimeoutMs: 5000, closeGraceMs: 20, ...hubFlags });
   // spy 包一层：拒绝时**必须一次都没碰 hub**（比「假 server 没被 spawn」更靠前的那道证据）。
   const spy = { calls: 0 };
+  // #981②：spy 转发 `invalidate` 给真 hub 并记一笔，供断言「PUT/DELETE 凭据后确实触发了失效」。
+  const invalidated = [];
   const hub = {
     callTool: async (arg) => { spy.calls += 1; return realHub.callTool(arg); },
     health: (s) => realHub.health(s),
+    invalidate: async (slug, opts) => { invalidated.push({ slug, why: opts?.why }); return realHub.invalidate(slug, opts); },
     shutdown: () => realHub.shutdown(),
   };
   const staticDir = mkTmp('static');
+  const cookie = cookieSettings('dev-mcp-hub', 604800);
   const server = createServer({
-    pool, mcpHub: hub, config: { ...BASE_CONFIG, cookie: cookieSettings('dev-mcp-hub', 604800), staticDir },
+    pool, mcpHub: hub, config: { ...BASE_CONFIG, cookie, mcpCredsDir: credsDir, staticDir },
     log: { warn() {}, info() {}, error() {}, debug() {} },
   });
   await new Promise((res) => server.listen(0, '127.0.0.1', res));
@@ -131,7 +150,7 @@ async function start({ items, creds = {}, hubFlags = {} } = {}) {
   };
   const auditRows = () => pool.auditLog.map((p) => ({ actor_id: p[0], action: p[1], target: p[2], details: safeJson(p[3]) }));
   const hubCalls = () => spy.calls;
-  return { pool, base, call, token, userId, credsDir, auditRows, hubCalls, hub, realHub };
+  return { pool, base, call, token, userId, credsDir, auditRows, hubCalls, hub, realHub, invalidated, adminCookie: `${cookie.name}=${ADMIN_SESSION_TOKEN}` };
 }
 
 function safeJson(text) {
@@ -332,16 +351,29 @@ test('EP-9 缓存为空的 hub 条目 ⇒ 一次成功调用后 tools_cache 被�
   const { pool, token } = makePool({ items: [mcpItem({ manifest: { transport: 'stdio', command: process.execPath, args: [] } })] });
   const base = pool.query.bind(pool);
   let cachedTools = [];                 // 初始 tools_cache 为空
+  let gen = '0';                        // manifest.tools_cache_gen 缺省（issue #981 ⑤）
   const recorded = [];
+  const order = [];                        // 记录读代号（SELECT）与 listTools 的先后（必修③.2）
+  let updateSql = ''; let updateParams = null;   // 捕获回填写出的 SQL 与参数，供 CAS 断言
   pool.query = async (sql, params = []) => {
     const s = String(sql).replace(/\s+/g, ' ').trim();
-    if (/^SELECT manifest->'tools_cache' AS tools_cache FROM capability_items WHERE slug = \$1 AND kind = 'mcp'$/.test(s)) {
-      return { rows: [{ tools_cache: cachedTools }] };
+    if (s.startsWith("SELECT manifest->'tools_cache' AS tools_cache") && s.includes("FROM capability_items WHERE slug = $1 AND kind = 'mcp'")) {
+      order.push('select');
+      return { rows: [{ tools_cache: cachedTools, tools_cache_gen: gen }] };
     }
     if (s.startsWith("UPDATE capability_items SET manifest = jsonb_set") && s.includes("'{tools_cache}'")) {
-      const clean = JSON.parse(params[1]);
+      // 必修③（fake 不替实现兜底）：SET 里必须自己更新代号，缺了就直接抛。
+      if (!s.includes("'{tools_cache_gen}'") || !s.includes('to_jsonb')) {
+        throw new Error('fake: 实现没有更新 tools_cache_gen');
+      }
+      const isCas = s.includes('END = $2');
+      if (isCas && String(params[1]) !== gen) return { rows: [] };   // 代号已变 ⇒ CAS 落空
+      const toolsIdx = isCas ? 2 : 1;
+      updateSql = s; updateParams = params;
+      const clean = JSON.parse(params[toolsIdx]);
       recorded.push({ slug: params[0], tools: clean });
       cachedTools = clean;
+      gen = String(Number(gen) + 1);   // 本 harness 的 gen 恒为干净数字
       return { rows: [{ id: 'item-acme-search', slug: params[0] }] };
     }
     return base(sql, params);
@@ -350,6 +382,7 @@ test('EP-9 缓存为空的 hub 条目 ⇒ 一次成功调用后 tools_cache 被�
   const fakeHub = {
     callTool: async () => ({ content: [{ type: 'text', text: 'ok' }] }),
     listTools: async ({ slug }) => {
+      order.push('listTools');
       listCalls += 1;
       assert.equal(slug, 'acme-search');
       return { tools: [{ name: 'echo', description: '回显', inputSchema: { type: 'object' } }] };
@@ -376,6 +409,70 @@ test('EP-9 缓存为空的 hub 条目 ⇒ 一次成功调用后 tools_cache 被�
   assert.equal(recorded.length, 1, 'recordToolsCache 的 UPDATE 应被调用恰好一次');
   assert.equal(recorded[0].slug, 'acme-search');
   assert.deepEqual(recorded[0].tools, [{ name: 'echo', description: '回显', inputSchema: { type: 'object' } }]);
+  // issue #981 ⑤：回填写出的 SQL 必须带 CAS 谓词，且绑定参数里含读到的代号（gen '0' 在 $2）。
+  assert.ok(updateSql.includes("manifest->>'tools_cache_gen'"), `回填 UPDATE 应带 tools_cache_gen CAS 谓词：${updateSql}`);
+  assert.ok(updateSql.includes("END = $2"), `回填 UPDATE 应带脏值安全的 CAS 谓词（... END = $2）：${updateSql}`);
+  assert.ok(updateSql.includes("'{tools_cache_gen}'") && updateSql.includes('to_jsonb'), `回填 UPDATE 应在 SET 里自己更新代号：${updateSql}`);
+  assert.equal(updateParams[1], '0', `CAS 谓词 $2 应为读到的代号 '0'：${JSON.stringify(updateParams)}`);
+  assert.ok(updateParams.includes('0'), `绑定参数里应含读到的代号 '0'：${JSON.stringify(updateParams)}`);
+  // 必修③.2：读代号必须发生在 listTools **之前**（慢操作前读、写时拿它当 CAS 谓词）。
+  assert.ok(order.includes('select') && order.includes('listTools'), `应同时记录到 select 与 listTools：${order.join(',')}`);
+  assert.ok(order.indexOf('select') < order.indexOf('listTools'), `读代号必须早于 listTools（慢操作前读）：${order.join(',')}`);
+});
+
+// 必修③.3：慢操作窗口的真实形状——listTools 很慢，这期间别的副本把库里的代号推进了。
+test('EP-9b listTools 期间代号被别的副本推进 ⇒ 回填 CAS 落空、库里保持别人那份', async () => {
+  const { pool, token } = makePool({ items: [mcpItem({ manifest: { transport: 'stdio', command: process.execPath, args: [] } })] });
+  const base = pool.query.bind(pool);
+  let cachedTools = [];   // 初始空 ⇒ 触发补齐
+  let gen = '0';          // 回填在 listTools 前读到的代号
+  const recorded = [];
+  pool.query = async (sql, params = []) => {
+    const s = String(sql).replace(/\s+/g, ' ').trim();
+    if (s.startsWith("SELECT manifest->'tools_cache' AS tools_cache") && s.includes("FROM capability_items WHERE slug = $1 AND kind = 'mcp'")) {
+      return { rows: [{ tools_cache: cachedTools, tools_cache_gen: gen }] };
+    }
+    if (s.startsWith('UPDATE capability_items SET manifest = jsonb_set') && s.includes("'{tools_cache}'")) {
+      const isCas = s.includes('END = $2');
+      if (isCas && String(params[1]) !== gen) return { rows: [] };   // 代号已被推进 ⇒ CAS 落空，不写
+      const toolsIdx = isCas ? 2 : 1;
+      const clean = JSON.parse(params[toolsIdx]);
+      recorded.push({ slug: params[0], tools: clean });
+      cachedTools = clean;
+      gen = String(Number(gen) + 1);
+      return { rows: [{ id: 'item-acme-search', slug: params[0] }] };
+    }
+    return base(sql, params);
+  };
+  let listCalls = 0;
+  const fakeHub = {
+    callTool: async () => ({ content: [{ type: 'text', text: 'ok' }] }),
+    listTools: async ({ slug }) => {
+      listCalls += 1;
+      // 慢操作期间，别的副本抢先写完整的一轮：库里 tools_cache 变成「别人的」，代号 '0'→'1'。
+      cachedTools = [{ name: 'other', description: '别人那份' }];
+      gen = '1';
+      return { tools: [{ name: 'echo', description: '回显', inputSchema: { type: 'object' } }] };
+    },
+    health: () => ({ state: 'ready' }),
+    shutdown: async () => {},
+  };
+  const staticDir = mkTmp('static');
+  const server = createServer({ pool, mcpHub: fakeHub, config: { ...BASE_CONFIG, cookie: cookieSettings('dev-mcp-hub', 604800), staticDir }, log: { warn() {}, info() {}, error() {}, debug() {} } });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const base2 = `http://127.0.0.1:${server.address().port}`;
+  cleanups.push(async () => { server.closeAllConnections?.(); await new Promise((r) => server.close(r)); });
+  const res = await fetch(`${base2}/api/internal/mcp/hub/call`, {
+    method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ slug: 'acme-search', tool: 'echo', args: {} }),
+  });
+  assert.equal(res.status, 200);
+  assert.ok(await waitFor(() => listCalls >= 1), 'listTools 应被触发');
+  await settle(30);
+  assert.equal(listCalls, 1);
+  assert.equal(recorded.length, 0, `回填应因 CAS 落空而不写库（读到的代号 '0' 已不是库里的 '1'）：${JSON.stringify(recorded)}`);
+  assert.deepEqual(cachedTools, [{ name: 'other', description: '别人那份' }], '库里保持别人那份，旧回填写不进去');
+  assert.equal(gen, '1', '代号仍是别人推进后的 1，没被这条落空的写覆盖');
 });
 
 test('EP-10 缓存非空的 hub 条目 ⇒ 不再调 listTools（惰性补齐只在空缓存时发生）', async () => {
@@ -385,8 +482,8 @@ test('EP-10 缓存非空的 hub 条目 ⇒ 不再调 listTools（惰性补齐只
   let updates = 0;
   pool.query = async (sql, params = []) => {
     const s = String(sql).replace(/\s+/g, ' ').trim();
-    if (/^SELECT manifest->'tools_cache' AS tools_cache FROM capability_items WHERE slug = \$1 AND kind = 'mcp'$/.test(s)) {
-      return { rows: [{ tools_cache: cachedTools }] };
+    if (s.startsWith("SELECT manifest->'tools_cache' AS tools_cache") && s.includes("FROM capability_items WHERE slug = $1 AND kind = 'mcp'")) {
+      return { rows: [{ tools_cache: cachedTools, tools_cache_gen: '0' }] };
     }
     if (s.startsWith("UPDATE capability_items SET manifest = jsonb_set") && s.includes("'{tools_cache}'")) { updates += 1; return { rows: [{ id: 'x', slug: params[0] }] }; }
     return base(sql, params);
@@ -420,11 +517,13 @@ async function startFakeHubHarness({ initialCache = [], fakeHub, log = {} } = {}
   const recorded = [];
   pool.query = async (sql, params = []) => {
     const s = String(sql).replace(/\s+/g, ' ').trim();
-    if (/^SELECT manifest->'tools_cache' AS tools_cache FROM capability_items WHERE slug = \$1 AND kind = 'mcp'$/.test(s)) {
-      return { rows: [{ tools_cache: cachedTools }] };
+    if (s.startsWith("SELECT manifest->'tools_cache' AS tools_cache") && s.includes("FROM capability_items WHERE slug = $1 AND kind = 'mcp'")) {
+      return { rows: [{ tools_cache: cachedTools, tools_cache_gen: '0' }] };
     }
     if (s.startsWith('UPDATE capability_items SET manifest = jsonb_set') && s.includes("'{tools_cache}'")) {
-      const clean = JSON.parse(params[1]);
+      const isCas = s.includes('END = $2');
+      if (isCas && String(params[1]) !== '0') return { rows: [] };   // 代号已变 ⇒ CAS 落空
+      const clean = JSON.parse(params[isCas ? 2 : 1]);
       recorded.push({ slug: params[0], tools: clean });
       cachedTools = clean;
       return { rows: [{ id: 'item-acme-search', slug: params[0] }] };
@@ -568,4 +667,51 @@ test('EP-16 计数不泄露身份：调用后快照 JSON 里查不到 slug / fde
   assert.ok(!text.includes('alice'), `读数里出现了 fde 名：${text}`);
   const snap = capabilityMetricsSnapshot();
   assert.deepEqual(snap.hub.calls, { ok: 1, error: 1 }, '不记维度但一条计数不少');
+});
+
+// ---------------------------------------------------------------------------
+// #981② PUT 凭据 ⇒ 立即失效常驻进程 ⇒ 下一次调用用**新凭据**起**新进程**。
+// 判据落在假 server 的 outbox：旧进程拿的是旧值，若没失效 outbox 会停在 old；
+// 失效 ⇒ 新进程重读凭据文件（已变 new）⇒ outbox 变 new，这是「旧进程已被换掉」的实证。
+// ---------------------------------------------------------------------------
+test('#981② PUT 凭据 ⇒ 立即失效 ⇒ 下一次调用用新凭据起新进程', async () => {
+  const dir = mkTmp('t981-2ep');
+  const outbox = path.join(dir, 'outbox');
+  const counter = counterPath(dir);
+  const it = mcpItem({
+    slots: [{ name: 'API_TOKEN', inject: 'env', required: true }],
+    flags: ['--counter', counter, '--outbox', outbox, '--cred-slot', 'API_TOKEN'],
+  });
+  const s = await start({ items: [it], creds: { 'acme-search.API_TOKEN': 'old' } });
+
+  // 前置：第一次调用起进程 A，outbox 记旧值。
+  const r1 = await s.call({ slug: 'acme-search', tool: 'echo', args: {} });
+  assert.equal(r1.status, 200, `前置调用应 200，实际 ${JSON.stringify(r1)}`);
+  assert.equal(fs.readFileSync(outbox, 'utf8'), 'API_TOKEN=old', '第一次调用应拿到旧凭据');
+
+  // 管理员轮换凭据为 new（带 admin cookie + Origin；PUT 是写方法，Origin 必须同源）。
+  const put = await fetch(`${s.base}/api/admin/mcp/credentials/acme-search/API_TOKEN`, {
+    method: 'PUT',
+    headers: { cookie: s.adminCookie, 'Content-Type': 'application/json', Origin: s.base },
+    body: JSON.stringify({ value: 'new' }),
+  });
+  assert.equal(put.status, 200, `PUT 凭据应 200，实际 ${put.status}`);
+
+  // 恰好一次失效，且指向该 slug。
+  assert.equal(s.invalidated.length, 1, `应恰有一次失效，实际 ${JSON.stringify(s.invalidated)}`);
+  assert.equal(s.invalidated[0].slug, 'acme-search', `失效必须打在 acme-search 上，实际 ${JSON.stringify(s.invalidated[0])}`);
+
+  // 下一次调用 ⇒ 新进程重读新凭据 ⇒ outbox 变新值（若未失效则仍停在 old）。
+  const r2 = await s.call({ slug: 'acme-search', tool: 'echo', args: {} });
+  assert.equal(r2.status, 200, `失效后下一次调用应 200，实际 ${JSON.stringify(r2)}`);
+  assert.equal(fs.readFileSync(outbox, 'utf8'), 'API_TOKEN=new', '旧进程已被换掉：新进程必须拿新凭据');
+});
+
+// 评审必修③：market 更新路径的失效必须排在写审计之前（审计抛错不能短路失效）。源码级顺序断言。
+test('#981②评审 market 更新：失效必须排在写审计之前（审计抛错不得短路失效）', () => {
+  const src = fs.readFileSync(new URL('../src/http.js', import.meta.url), 'utf8');
+  const iInvalidate = src.indexOf("invalidateMcpSlug(item.slug, '条目配置已更新')");
+  const iAudit = src.indexOf("action: 'admin.capability_updated'");
+  assert.ok(iInvalidate > 0 && iAudit > 0 && iInvalidate < iAudit,
+    `失效必须在写审计之前（iInvalidate=${iInvalidate} iAudit=${iAudit}）`);
 });

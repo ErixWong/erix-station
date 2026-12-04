@@ -354,7 +354,7 @@ export function createMcpTool({ pool, log })
 |---|---|---|
 | `list` | 列 server：`name / exposure / status / 工具数`；对 `tools` 为空的 server **触发一次 `tools/list`**（懒启动）并回填 DB（§6.6） | 单 server 失败只影响该条 |
 | `search` | 在**本地缓存**（`mcp.json` 的 `tools`）上做不区分大小写子串匹配（server 名 + 工具名 + 描述）；返回 `server + tool + 一行描述`；`hidden` 永不出现 | 无命中 ⇒ 明说「无命中；若该 server 从未连过，先 `list` 触发发现」 |
-| `call` | **必须**给 `server` + `tool`；缓存里该 server 存在该工具才允许（防歧义与越权）；懒启动后 `tools/call` | `mcp_tool_unknown` / `mcp_tool_hidden` / `mcp_call_timeout` / `mcp_unreachable` |
+| `call` | **必须**给 `server` + `tool`；缓存里该 server 存在该工具才允许（防歧义与越权）；懒启动后 `tools/call` | `mcp_tool_unknown` / `mcp_tool_hidden` / `mcp_call_timeout` / `mcp_unreachable` / `mcp_frame_too_large` |
 | `status` | 每 server `{state, lastError, toolsCached}`，不触发连接 | — |
 
 **同名工具歧义**：不同 server 有同名工具时，`call` 必须带 `server`；只给 `tool` ⇒
@@ -446,7 +446,8 @@ idle ──list/call 需要元数据或调用──▶ starting ──握手成�
 
 - **`transport:'hub'` 是 runner 侧的调用路由，不是平台子进程的协议**：物化器不向 FDE 带 `command/args/url`，FDE 只发 `tools/call`；
 - **`cwd` 当前是继承值**：`mcp-hub.js` 的 `spawn` 没显式传 `cwd`（继承 portal 进程的 cwd）。要在 spec 里写 `cwd`，得先让 portal 显式传；
-- **形态③ 当前只支持 stdio**：`resident='platform'` + `transport='http'` 现在能过字段校验、也会被物化成 `hub`，但 hub 只认 stdio ⇒ 这是个**已知缺口**（见 §6.9.5 第 4 条），不是设计意图；
+- **形态③ 当前只支持 stdio**：hub 只认 stdio，`resident='platform'` + `transport='http'` 已由**校验层当场拒**（`409 capability_kind_unsupported`，
+  部分更新按合并后的 manifest 判；issue #981 ① / §6.9.5 第 4 条）；这是设计意图，不是缺口；
 - 凭据只以**对应注入面**进入（stdio ⇒ env；HTTP ⇒ header），**不落盘、不进日志、不回显**。
 
 ### 6.9.3 key 规则（这是**注入正确性**，不是策略）
@@ -459,7 +460,9 @@ idle ──list/call 需要元数据或调用──▶ starting ──握手成�
 
 - 同一个池要承载**多个执行身份**（按 FDE 注入自有凭据）之前，**不引入** session/request 级 key、lease 或引用计数；
 - 那时才做指纹，且**只对显式注入的值与影响启动的配置**（`command/args/cwd/transport`）取稳定指纹，**不哈希整个 ambient env**；
-- **凭据轮换/撤销的生效时机必须明说**：现状是「已启动的进程继续用旧 env，直到进程被回收」⇒ 撤销后**不会立即失效**。这是缺口（§6.9.5 第 3 条），不是承诺。
+- **凭据轮换/撤销的生效时机必须明说**：**已落地为「更新即失效」**（issue #981 ②⑦）——轮换/撤销凭据、更新条目 manifest 后，
+  平台 hub **立即**整组回收该 slug 的常驻进程，下一次调用用新凭据/新 spec 起新进程；正在跑的那一次以 `mcp_unreachable` 失败。
+  不取互斥锁是刻意的：撤销不能等一个可能挂住的在飞调用跑完（单请求上限 300 s）。
 
 ### 6.9.4 明确**不做**（写在这里防止后人加）
 
@@ -491,10 +494,10 @@ idle ──list/call 需要元数据或调用──▶ starting ──握手成�
 
 | # | 缺口 | 现实现 | 修法方向 |
 |---|---|---|---|
-| 1 | `tools/list` 回填可能被旧结果覆盖 | 调用后 `void backfillToolsCache(...)`，无代际校验；两次并发回填可乱序写回 | **DB 级 generation/CAS**：回填前取代号，提交时"代号仍匹配"才写；不要只写"单调 revision"（跨副本竞争时内存 revision 不够） |
-| 2 | stdio 无**单帧字节上限** | runner 与 hub 都对"迟迟没有换行的 `stdoutBuf`"无上限 | 按**字节**设上限；超限即**失败并回收进程组**，不要尝试从半帧里恢复 |
-| 3 | 凭据/配置更新不使旧进程失效 | 轮换/撤销只改文件；已 `ready` 的子进程继续用旧 env | 二选一并写清：更新时**主动失效该 slug 的进程**（撤销立即生效），或明确"下次启动生效" |
-| 4 | `resident='platform'` + `transport='http'` 通过校验但 hub 只支持 stdio | 字段校验与 hub 能力不一致 | 二选一：校验层拒（`409`），或 hub 支持 HTTP |
+| 1 | ~~`tools/list` 回填可能被旧结果覆盖~~ **已落地（issue #981 ⑤，DB 级 CAS）** | manifest 里 `tools_cache_gen` 单调计数器；回填方在 `listTools` **之前**读代号，写时 `WHERE COALESCE(manifest->>'tools_cache_gen','0') = $expected` 且 SET 里 +1；落空 ⇒ 放弃写（先提交的赢）。runner 主动上报（`POST /api/internal/mcp/tools-cache`）无代号 ⇒ 无条件写但仍 +1 | 判据：`market-mcp.test.js` 的 CAS 四格（命中/落空/无代号/乱序） |
+| 2 | ~~stdio / SSE 无**单帧字节上限**~~ **已落地（issue #981 ⑥）** | 两侧同名常量 `MCP_MAX_FRAME_BYTES = 32 MiB`（`portal/src/mcp-hub.js` / `runner/lib/mcp-client.js`；不是 8 MiB，因为 runner 的 `clipLargeResult` 从 20 KiB 起就落盘 ⇒ 大工具结果合法，**代价**：>32 MiB 的单帧合法结果被拒，那种规模该走 artifact / 分片）；拼帧缓冲超限 ⇒ `mcp_frame_too_large` + **整组回收**，不从半帧恢复；回收**同步挡复用**（hub 走 `invalidate()` 同一套闸：代际 +1 + `invalidating`；runner 同步 `onExited` 把状态从 `ready` 拉到 `error`），否则宽限窗口里下一次调用会复用正在被杀的进程；判据：两侧 `#981⑥` 用例（注入超限无换行字节 ⇒ 该错误码 + 进程被回收 + 下一次调用能重起） |
+| 3 | ~~凭据/配置更新不使旧进程失效~~ **已落地（issue #981 ②⑦，PR 见该 issue）** | 轮换/撤销凭据、更新条目 manifest 后**立即**整组回收该 slug 的常驻进程（`mcp-hub.js` 的 `invalidate(slug)`，不取互斥锁：撤销不能等挂住的在飞调用）；在飞那一次以 `mcp_unreachable` 失败，下一次调用用新凭据/新 spec 起新进程 | 判据：`mcp-hub.test.js` 的 `#981②` 三格 + `mcp-hub-endpoint.test.js` 的 PUT 凭据换进程格（假 server 的 `--outbox` 从旧值变新值） |
+| 4 | ~~`resident='platform'` + `transport='http'` 通过校验但 hub 只支持 stdio~~ **已落地（issue #981 ①，校验层拒）** | `validateMcpFields` 当场 `409 capability_kind_unsupported`（`details.field='transport'`）；**部分更新**由 `updateItem` 对**合并后** manifest 再判一次（只改 transport 或只改 resident 都逃不掉） | 判据：`market-mcp.test.js` 的 `#981①` 三格 + 发布面零物化行格 |
 
 ### 6.9.6 三句"防扩写"
 
@@ -554,6 +557,7 @@ idle ──list/call 需要元数据或调用──▶ starting ──握手成�
 | `capability_package_shape` | 400 | skill 包命中 §4.5 |
 | `capability_slot_invalid` | 400 | 槽值空串 / 超过 1024 字符 / 槽未声明 |
 | `mcp_unreachable` / `mcp_call_timeout` | 502 / 504 | 运行期（不进市场 API） |
+| `mcp_frame_too_large` | 502 | 运行期单帧超 32 MiB（server 不吐换行）⇒ 进程被回收（不进市场 API） |
 | `mcp_tool_unknown` / `mcp_tool_ambiguous` / `mcp_tool_hidden` | 运行期工具错误 | 见 §6.3 |
 
 ---

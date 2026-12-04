@@ -115,23 +115,28 @@ describe('全局路由守卫', () => {
   });
 
   it('非 admin 访问 /admin → 回工作台 /', { timeout: 20_000 }, async () => {
-    fetchMe(200, { user: FDE_USER });
-    const router = await freshRouter();
+    // 两面严格隔离：「用户面不渲染管理台」只认**正面证据**（`userBaseUrl` 命中当前 host），
+    // 所以这几条必须假成用户面 host（site 拿不到时守卫 fail-open，不替用户改道）。
+    stubApiByPath({ site: { status: 200, body: USER_SITE_BODY }, me: { status: 200, body: { user: FDE_USER } } });
+    const { router } = await freshHostRouter(USER_ORIGIN);
     await router.push('/admin');
     expect(router.currentRoute.value.path).toBe('/');
   });
 
-  it('admin 访问 /admin → 重定向到用户管理页', { timeout: 20_000 }, async () => {
-    fetchMe(200, { user: ADMIN_USER });
-    const router = await freshRouter();
+  it('用户面 admin 访问 /admin → 也回工作台 /（两面严格隔离，用户面不渲染管理台）', { timeout: 20_000 }, async () => {
+    // 夹具用**有工位**的 admin（第 ② 类人）：无工位 admin 会先被守卫 ④ 登出到 /login（见上面 #332 那组）。
+    stubApiByPath({
+      site: { status: 200, body: USER_SITE_BODY },
+      me: { status: 200, body: { user: { ...ADMIN_USER, fde_name: 'root' } } },
+    });
+    const { router } = await freshHostRouter(USER_ORIGIN);
     await router.push('/admin');
-    expect(router.currentRoute.value.path).toBe('/admin/users');
-    expect(router.currentRoute.value.name).toBe('admin-users');
+    expect(router.currentRoute.value.path).toBe('/');
   });
 
   it('非 admin 访问任一管理台 tab → 回工作台', { timeout: 20_000 }, async () => {
-    fetchMe(200, { user: FDE_USER });
-    const router = await freshRouter();
+    stubApiByPath({ site: { status: 200, body: USER_SITE_BODY }, me: { status: 200, body: { user: FDE_USER } } });
+    const { router } = await freshHostRouter(USER_ORIGIN);
     await router.push('/admin/llm');
     expect(router.currentRoute.value.path).toBe('/');
   });
@@ -174,98 +179,68 @@ describe('全局路由守卫', () => {
   });
 });
 
-// issue #332：工作台**准入闸的接线**用例。与 lib/workbenchGate.spec.ts 的分工：那里测「判据算得对」
-// （纯函数），这里测「守卫里真的调了它、并且接在挂载前」。
-// 对应变异：删掉 `router.ts:124-125` 的
-//   const gate = workbenchGateDecision({ user: auth.user, toPath: to.path });
-//   if (gate.action === 'rewrite') return { path: gate.path };
-// ⇒ 前两条必红（线上表现：无工位的管理员照样落在 #/ 上，并白打 /api/dirs + /api/sessions + /api/me/ports）。
-// 第三、四条是反向保险：判据若被写成「role==='admin' 就挡」（漏掉 `!fde_name`）⇒ 第三条红；
-// 若被写成「无条件改写」⇒ 第四条红。（无工位管理员访 /admin 不改写这件事由上面的
-// 「admin 访问 /admin → 重定向到用户管理页」钉着——它的夹具正是无工位的 root。）
-describe('#332 工作台准入闸的守卫接线', () => {
-  /** 第 ③ 类人：`role='admin'` 且 `fde_name` 为 null ⇒ 没有工位，不得停留工作台。 */
+// feat-261202-01：用户面「无工位一律在登录闸拦下」的守卫接线。与 lib/seat.ts + lib/hostGate.spec.ts
+// 的分工：那里测「判据算得对」（纯函数、无 pinia、无 router），这里测「守卫真的按新顺序接上了」：
+//   ① host 闸（用户面 host 上 isOnAdminHost=false ⇒ fail-open）→ ② 用户面 /admin* ⇒ / → ③ ensureMe
+//   → ④ !onAdmin && hasNoSeat ⇒ 登出 + /login。
+// 关键变化：用户面不再把无工位的人改写去 /admin（那是管理台面内部的事），一律登出送回 /login；
+// 于是老 bug（无工位 fde 在 / ⇄ /admin 死环、熍断后空屏）从根上没有了。
+// ⚠ 站点必须**可用**（用户面只回 userBaseUrl）④ 才会跑到；站点不可用时 ④ 整体跳过（fail-open）。
+describe('#332 用户面无工位准入闸的守卫接线', () => {
+  /** 第 ③ 类人：`role='admin'` 且 `fde_name` 为 null ⇒ 没有工位。 */
   const SEATLESS_ADMIN = {
     id: 'u0', login: 'root', display_name: 'Root', role: 'admin', fde_name: null, auth_source: 'local',
   } as AuthUser;
-  /** 第 ② 类人：`role='admin'` 但 `fde_name` 有值 ⇒ 有工位，本单必须放他进工作台。 */
-  const ADMIN_WITH_SEAT = {
-    ...SEATLESS_ADMIN, id: 'u9', login: 'root2', display_name: 'Root2', fde_name: 'root',
-  } as AuthUser;
-  /** 第 ④ 类人（#648）：`role='fde'` 且 `fde_name` 为 null ⇒ 同样没有工位。 */
-  const SEATLESS_FDE = {
-    id: 'u4', login: 'carol', display_name: 'Carol', role: 'fde', fde_name: null, auth_source: 'local',
-  } as AuthUser;
+  /** 第 ② 类人：`role='admin'` 但 `fde_name` 有值 ⇒ 有工位，必须放他进工作台。 */
+  const ADMIN_WITH_SEAT = { ...SEATLESS_ADMIN, id: 'u9', login: 'root2', display_name: 'Root2', fde_name: 'root' } as AuthUser;
+  /** 第 ④ 类人：`role='fde'` 且 `fde_name` 为 null ⇒ 同样没有工位。 */
+  const SEATLESS_FDE = { ...FDE_USER, id: 'u4', login: 'carol', display_name: 'Carol', fde_name: null } as AuthUser;
 
-  it('第 ③ 类人访问 / → 落到管理台（#/admin/users），不是工作台 #/', { timeout: 20_000 }, async () => {
-    fetchMe(200, { user: SEATLESS_ADMIN });
-    const router = await freshRouter();
+  /** 用户面 router：站点可用（只有 userBaseUrl），/api/me 一律回指定 user。 */
+  function atUserFace(user: unknown) {
+    stubApiByPath({ site: { status: 200, body: USER_SITE_BODY }, me: { status: 200, body: { user } } });
+    return freshHostRouter(USER_ORIGIN);
+  }
+
+  it('第 ③ 类人无工位 admin 进 / → 登出 + /login（不再改写去 /admin）', { timeout: 20_000 }, async () => {
+    const { router } = await atUserFace(SEATLESS_ADMIN);
     await router.push('/');
-    expect(router.currentRoute.value.path).toBe('/admin/users');
-    expect(router.currentRoute.value.name).toBe('admin-users');
+    expect(router.currentRoute.value.path).toBe('/login');
+    expect(useAuthStore().user).toBeNull();
   });
 
-  it('第 ③ 类人深链 /session/:id（别人名下的会话）→ 同样落到管理台（工单 §二.3：不再踢回 #/）', { timeout: 20_000 }, async () => {
-    fetchMe(200, { user: SEATLESS_ADMIN });
-    const router = await freshRouter();
+  it('第 ④ 类人无工位 fde 进 / → 登出 + /login（历史空档）', { timeout: 20_000 }, async () => {
+    const { router } = await atUserFace(SEATLESS_FDE);
+    await router.push('/');
+    expect(router.currentRoute.value.path).toBe('/login');
+  });
+
+  it('无工位 fde 的深链 /session/:id → 同样 /login（不渲染空工作台）', { timeout: 20_000 }, async () => {
+    const { router } = await atUserFace(SEATLESS_FDE);
     await router.push('/session/someone-elses-session');
-    expect(router.currentRoute.value.path).toBe('/admin/users');
+    expect(router.currentRoute.value.path).toBe('/login');
   });
 
-  it('第 ② 类人（admin + 有 fde_name）访 / 与 /session/:id → 照常落地（挡的是「没工位」不是 admin）', { timeout: 20_000 }, async () => {
-    fetchMe(200, { user: ADMIN_WITH_SEAT });
-    const router = await freshRouter();
+  it('第 ② 类人有工位 admin 进 / 与 /session/:id → 照常落地（挡的是没工位，不是 admin）', { timeout: 20_000 }, async () => {
+    const { router } = await atUserFace(ADMIN_WITH_SEAT);
     await router.push('/');
     expect(router.currentRoute.value.path).toBe('/');
-    expect(router.currentRoute.value.name).toBe('workbench');
     await router.push('/session/s1');
     expect(router.currentRoute.value.path).toBe('/session/s1');
-    expect(router.currentRoute.value.name).toBe('session');
   });
 
-  it('FDE 访 / 与 /session/:id → 落地不受影响（零回归）', { timeout: 20_000 }, async () => {
-    fetchMe(200, { user: FDE_USER });
-    const router = await freshRouter();
+  it('有工位 fde 进 / 与 /session/:id → 落地不受影响（零回归）', { timeout: 20_000 }, async () => {
+    const { router } = await atUserFace(FDE_USER);
     await router.push('/');
     expect(router.currentRoute.value.path).toBe('/');
     await router.push('/session/s2');
     expect(router.currentRoute.value.path).toBe('/session/s2');
   });
 
-  // #648：第 ④ 类人（`fde` 且无 `fde_name`）同样没有工位 ⇒ 守卫必须也把他改写走。
-  // 对应变异：判据退回 `role === 'admin' && !fde_name` ⇒ 前两条红（线上表现：他的 `/` 就是
-  // `/api/dirs` 的 500 与 `/api/sessions` 的 400）。
-  it('#648 第 ④ 类人访 / 与深链 /session/:id → 都落到管理台（不再是 #/）', { timeout: 20_000 }, async () => {
-    fetchMe(200, { user: SEATLESS_FDE });
-    const router = await freshRouter();
-    await router.push('/');
-    expect(router.currentRoute.value.path).toBe('/admin/users');
-    await router.push('/session/someone-elses-session');
-    expect(router.currentRoute.value.path).toBe('/admin/users');
-  });
-
-  // 本文件新增的 `requiresRole` 退让条件（`&& !hasNoSeat(auth.user)`）的双向钉：
-  //  • 没有工位的人访管理台 ⇒ **留在管理台**（把他踢回 `/` 会被准入闸再送回 `/admin`，
-  //    两闸互踢 ⇒ `/` ⇄ `/admin/users` 无限环，实测 vue-router 中止导航 ⇒ 空屏）；
-  //  • 有工位的 fde 访管理台 ⇒ 照旧踢回 `/`（既有行为一格没变，见上面「非 admin 访问 /admin → 回工作台 /」）。
-  it('#648 第 ④ 类人访 /admin/users ⇒ 停在那儿（requiresRole 不再把他踢回一个会被改写的 `/`）', { timeout: 20_000 }, async () => {
-    fetchMe(200, { user: SEATLESS_FDE });
-    const router = await freshRouter();
+  it('用户面 /admin/users → 回 /（② 在 ensureMe 之前，一次都不换 host）', { timeout: 20_000 }, async () => {
+    const { router } = await atUserFace(ADMIN_WITH_SEAT);
     await router.push('/admin/users');
-    expect(router.currentRoute.value.path).toBe('/admin/users');
-    expect(router.currentRoute.value.name).toBe('admin-users');
-  });
-
-  // 两道已有的跳转与准入闸的关系（#648 把它们拼在一起跑一遗）：登录页与改密屏都会把已登录的人
-  // 送回**落地页**（`seatAwareLanding`），而 ④ 类人的落地页现在也是管理台 ⇒ 链条必须收敛，
-  // 不能出现「`/login` → 落地页 → 准入闸 → 管理台 → requiresRole → `/` → …」那类互踢。
-  it('#648 第 ④ 类人访 /login 与 /change-password ⇒ 链条收敛在管理台（无第二道环）', { timeout: 20_000 }, async () => {
-    fetchMe(200, { user: SEATLESS_FDE });
-    const router = await freshRouter();
-    await router.push('/login');
-    expect(router.currentRoute.value.path).toBe('/admin/users');
-    await router.push('/change-password');
-    expect(router.currentRoute.value.path).toBe('/admin/users');
+    expect(router.currentRoute.value.path).toBe('/');
   });
 });
 
@@ -339,7 +314,7 @@ describe('#255 守卫重定向链条的熔断接线', () => {
 
     let failure: unknown;
     try {
-      failure = await router.push('/admin');
+      failure = await router.push('/session/other');
     } catch (err) {
       failure = err; // 熔断被拿掉且环被测试自己的上界解开时，这一跳会「成功落地」⇒ 下面的断言红。
     }
@@ -367,26 +342,28 @@ describe('#255 守卫重定向链条的熔断接线', () => {
 
 
 // ---------------------------------------------------------------------------
-// #450 A2：host 闸的**守卫接线**用例。
+// #450 A2 / feat-261202-01：host 闸的**守卫接线**（host 闸现在**只管管理台 host**）。
 //
-// 与 `lib/hostGate.spec.ts` 的分工：那里测「判据算得对」（纯函数、六行矩阵、防环、fail-open），
-// 这里测「守卫真的调了它、排在 `ensureMe()` 之前、跳完终止导航」——四条接线各自对应一条变异：
-//  · 删掉 `router.ts` 里那段 host 闸 ⇒ 第一、二条必红；
-//  · 把 `return false` 换成 `return { path: to.path }`（在错的 origin 上继续导航）⇒ 第一、二条的
-//    「导航被终止」断言红；
-//  · 把 host 闸挪到 `auth.ensureMe()` 之后 ⇒ 「跳转前只打了 /api/site」那条红；
-//  · 让 `ensureSite()` 失败时抛（fail-closed）⇒ 第三条红。
+// 两面严格隔离后，用户面 host 根本不进 host 闸（isOnAdminHost=false ⇒ fail-open），host 闸也
+// **不再跨 host 跳转**（管理台面的非管理台路径是**同 host 路由改写 /admin/users**，所以 RouterDeps
+// 里那个跨 host 的 navigate 没有了）。与 lib/hostGate.spec.ts 的分工：那里测判据矩阵，这里测接线：
+//  · 删掉 host 闸 ⇒ 「管理台面非管理台路径 → /admin/users」那批红；
+//  · 把 isOnAdminHost 的第一实参写反 / 只比 baseUrl 字符串 ⇒ 整批红；
+//  · 让 ensureSite() 失败时抛（fail-closed）⇒ 「site 不可用不跳」红；
+//  · 把 admin 角色闸写成 role === 'admin'（反了）⇒ 「管理台面 fde → 登出 + /login」红。
 // ---------------------------------------------------------------------------
 
 /** 现网形态（docs/deploy/edge-routing.md §1/§4）。 */
 const USER_ORIGIN = 'http://station.fde.erix.vip:8090';
 const ADMIN_ORIGIN = 'https://admin.fde.erix.vip:9443';
-const SITE_BODY = { userBaseUrl: USER_ORIGIN, adminBaseUrl: ADMIN_ORIGIN };
+// 站点信息**按面下发**：用户面只有 userBaseUrl，管理台面只有 adminBaseUrl（互不暴露对方地址）。
+const USER_SITE_BODY = { userBaseUrl: USER_ORIGIN };
+const ADMIN_SITE_BODY = { adminBaseUrl: ADMIN_ORIGIN };
 
 /**
  * 按路径分流的 fetch 桩：`/api/site` 与 `/api/me` 各自回各自的东西。
  * ⚠ 不能用本文件既有的 `fetchMe`（它对**所有** URL 回同一个 body）：那样 `/api/site` 会拿到 `{user}`，
- * 于是 site store 永远是 unavailable，host 闸永远 fail-open —— 用例就测不到跳转了。
+ * 于是 site store 永远是 unavailable，host 闸永远 fail-open —— 用例就测不到判据了。
  */
 function stubApiByPath({ site, me }: {
   site: { status: number; body: unknown };
@@ -403,68 +380,43 @@ function stubApiByPath({ site, me }: {
   return calls;
 }
 
-/** 带上 host 闸的两个副作用桩（`navigate` 收集落点、`currentOrigin` 假装地址栏）。 */
+/** 带上 host 闸侧依赖（`currentOrigin`，地址栏由测试假装）的 router；两面严格隔离后没有跨 host 副作用要桩。 */
 async function freshHostRouter(currentOrigin: string) {
   setActivePinia(createPinia());
-  const navigations: string[] = [];
-  const router = createAppRouter(createMemoryHistory(), {
-    navigate: (url) => navigations.push(url),
-    currentOrigin: () => currentOrigin,
-  });
-  return { router, navigations };
+  return { router: createAppRouter(createMemoryHistory(), { currentOrigin: () => currentOrigin }) };
 }
 
-describe('#450 A2 host 闸的守卫接线', () => {
-  it('用户 host 上打开 #/admin/users ⇒ 跨 host 跳管理台，且本次导航被终止（不在错的 origin 上落地）', { timeout: 20_000 }, async () => {
-    const calls = stubApiByPath({ site: { status: 200, body: SITE_BODY }, me: { status: 200, body: { user: ADMIN_USER } } });
-    const { router, navigations } = await freshHostRouter(USER_ORIGIN);
-
-    const failure = await router.push('/admin/users');
-
-    expect(navigations).toEqual([`${ADMIN_ORIGIN}#/admin/users`]);
-    expect(
-      isNavigationFailure(failure, NavigationFailureType.aborted),
-      `期望 NAVIGATION_ABORTED（跳完就停），实际：${String(failure)}`,
-    ).toBe(true);
-    expect(router.currentRoute.value.path).not.toBe('/admin/users');
-    // 2026-11-06 变更：`/admin*` 的跨 host 决策**需要登录态**（未登录 / 非管理员不该被送进管理台——
-    // 跨 host 登录必然丢会话，会形成「送过去、登进去、再被踢回来」的环）。所以这条路径会先打一次
-    // `/api/me`。**其它路径仍然只打 `/api/site`**（见下面那条「非 admin 路径不白跑」的用例）。
-    expect(calls).toEqual(['/api/me', '/api/site']);
-  });
-
-  it('用户 host + **未登录** + #/admin/users ⇒ 留在本 host 登录（不跨 host，跨过去必丢会话）', { timeout: 20_000 }, async () => {
-    stubApiByPath({ site: { status: 200, body: SITE_BODY }, me: { status: 401, body: { error: { code: 'unauthenticated' } } } });
-    const { router, navigations } = await freshHostRouter(USER_ORIGIN);
-
-    await router.push('/admin/users');
-
-    expect(navigations).toEqual([]); // 一次都没换 host
-    expect(router.currentRoute.value.path).toBe('/login');
-    expect(router.currentRoute.value.query.redirect).toBe('/admin/users');
-  });
-
-  it('用户 host + **FDE 账号** + #/admin/users ⇒ 回工作台（不把人送去他进不去的入口）', { timeout: 20_000 }, async () => {
-    stubApiByPath({ site: { status: 200, body: SITE_BODY }, me: { status: 200, body: { user: FDE_USER } } });
-    const { router, navigations } = await freshHostRouter(USER_ORIGIN);
-
-    await router.push('/admin/users');
-
-    expect(navigations).toEqual([]);
-    expect(router.currentRoute.value.path).toBe('/');
-  });
-
-  it('管理台 host 上打开 #/session/x ⇒ **同 host** 改道 /admin/users（不跨 host —— 那是无限环的根因）', { timeout: 20_000 }, async () => {
-    // 2026-11-06 真机「8443 ↔ 9443 疯狂跳转」：管理台 host 的非 admin 路径原来会跨 host 回用户面，
-    // 而用户面又把 admin 路径送回来（两个 host 的会话可以是不同账号）⇒ 环。
-    stubApiByPath({ site: { status: 200, body: SITE_BODY }, me: { status: 200, body: { user: FDE_USER } } });
-    const { router, navigations } = await freshHostRouter(ADMIN_ORIGIN);
-
+describe('#450 A2 host 闸的守卫接线（只管管理台 host）', () => {
+  it('管理台 host + 非管理台路径 /session/abc?tab=diff ⇒ 同 host 路由改写 /admin/users（query 剥掉）', { timeout: 20_000 }, async () => {
+    stubApiByPath({ site: { status: 200, body: ADMIN_SITE_BODY }, me: { status: 200, body: { user: { ...ADMIN_USER, fde_name: 'root' } } } });
+    const { router } = await freshHostRouter(ADMIN_ORIGIN);
     await router.push('/session/abc?tab=diff');
+    expect(router.currentRoute.value.path).toBe('/admin/users');
+    expect(router.currentRoute.value.query).toEqual({});
+  });
 
-    expect(navigations, '一次都不许换 host').toEqual([]);
-    // 管理台上挂着 FDE 会话 ⇒ 守卫把它**登出**并停在登录页（他在管理台没有目的地，任何跳转都会成环）。
+  it('管理台 host + / ⇒ 同 host 路由改写 /admin/users', { timeout: 20_000 }, async () => {
+    stubApiByPath({ site: { status: 200, body: ADMIN_SITE_BODY }, me: { status: 200, body: { user: ADMIN_USER } } });
+    const { router } = await freshHostRouter(ADMIN_ORIGIN);
+    await router.push('/');
+    expect(router.currentRoute.value.path).toBe('/admin/users');
+  });
+
+  it('管理台 host 上 admin 访问 admin 路由 ⇒ 不改写、照常落地（防重定向环）', { timeout: 20_000 }, async () => {
+    stubApiByPath({ site: { status: 200, body: ADMIN_SITE_BODY }, me: { status: 200, body: { user: ADMIN_USER } } });
+    const { router } = await freshHostRouter(ADMIN_ORIGIN);
+    expect(await router.push('/admin/users')).toBeUndefined();
+    expect(router.currentRoute.value.name).toBe('admin-users');
+  });
+
+  it('管理台 host 上的 FDE（已登录）⇒ 登出并停在 /login（他在管理台没有目的地）', { timeout: 20_000 }, async () => {
+    const calls = stubApiByPath({ site: { status: 200, body: ADMIN_SITE_BODY }, me: { status: 200, body: { user: FDE_USER } } });
+    const { router } = await freshHostRouter(ADMIN_ORIGIN);
+    await router.push('/session/abc');
     expect(router.currentRoute.value.path).toBe('/login');
+    expect(useAuthStore().user).toBeNull();
+    // 登出只清本地状态：不能替用户撤销会话（那会连另一面的登录一起撤掉）。
+    expect(calls.filter((u) => u.startsWith('/api/me'))).toHaveLength(1);
   });
 
   it('site 不可用（5xx）⇒ 不跳，原导航继续（fail-open）', { timeout: 20_000 }, async () => {
@@ -472,43 +424,31 @@ describe('#450 A2 host 闸的守卫接线', () => {
       site: { status: 503, body: { error: { code: 'unavailable', message: 'down' } } },
       me: { status: 200, body: { user: FDE_USER } },
     });
-    const { router, navigations } = await freshHostRouter(ADMIN_ORIGIN);
-
-    // 管理台 host 上本来「该跳」的那一格（/session/*）：site 拿不到就必须留在原地照常渲染。
+    const { router } = await freshHostRouter(ADMIN_ORIGIN);
     expect(await router.push('/session/abc')).toBeUndefined();
-    expect(navigations).toEqual([]);
     expect(router.currentRoute.value.path).toBe('/session/abc');
   });
 
-  it('管理台 host 上已经在对的 host ⇒ 不跳（防重定向环）', { timeout: 20_000 }, async () => {
-    stubApiByPath({ site: { status: 200, body: SITE_BODY }, me: { status: 200, body: { user: ADMIN_USER } } });
-    const { router, navigations } = await freshHostRouter(ADMIN_ORIGIN);
-
+  it('管理台 host 但判不出管理台（site 只回 userBaseUrl）⇒ /admin* 不被弹走（fail-open，不把管理台弹死）', { timeout: 20_000 }, async () => {
+    // 对应变异：把 ② 的 `onUser` 退回 `!onAdmin` ⇒ `/admin/users` 会被弹回 `/`（整个管理台打不开）。
+    stubApiByPath({ site: { status: 200, body: USER_SITE_BODY }, me: { status: 200, body: { user: ADMIN_USER } } });
+    const { router } = await freshHostRouter(ADMIN_ORIGIN);
     expect(await router.push('/admin/users')).toBeUndefined();
-    expect(navigations).toEqual([]);
+    expect(router.currentRoute.value.path).toBe('/admin/users');
     expect(router.currentRoute.value.name).toBe('admin-users');
   });
 
-  it('#332 × #450：无工位管理员在**用户 host** 上最终落到 adminBaseUrl#/admin/users（不是 #/，也不是裸 /admin）', { timeout: 20_000 }, async () => {
-    const SEATLESS = {
-      id: 'u0', login: 'root', display_name: 'Root', role: 'admin', fde_name: null, auth_source: 'local',
-    } as AuthUser;
-    stubApiByPath({ site: { status: 200, body: SITE_BODY }, me: { status: 200, body: { user: SEATLESS } } });
-    const { router, navigations } = await freshHostRouter(USER_ORIGIN);
-
-    await router.push('/');
-    // 2026-11-06：用户面上挂着**无工位管理员**会话 ⇒ 守卫先把它登出（不清就会与另一侧的会话互相送回），
-    // 再送去管理台 —— 目标仍然明确（他唯一的入口）。
-    expect(navigations).toEqual([`${ADMIN_ORIGIN}#/admin/users`]);
+  it('用户面 host + /admin/users ⇒ 回 /（用户面 host 不进 host 闸，一次都不换 host）', { timeout: 20_000 }, async () => {
+    stubApiByPath({ site: { status: 200, body: USER_SITE_BODY }, me: { status: 200, body: { user: { ...ADMIN_USER, fde_name: 'root' } } } });
+    const { router } = await freshHostRouter(USER_ORIGIN);
+    await router.push('/admin/users');
+    expect(router.currentRoute.value.path).toBe('/');
   });
 
-  it('管理台 host 上 FDE 用户登录成功（落地 /）⇒ **登出 + 停在登录页**（不跨 host：那是环的一半）', { timeout: 20_000 }, async () => {
-    stubApiByPath({ site: { status: 200, body: SITE_BODY }, me: { status: 200, body: { user: FDE_USER } } });
-    const { router, navigations } = await freshHostRouter(ADMIN_ORIGIN);
-
-    // LoginView 的 `router.replace(loginRedirect())`：FDE 的 afterLoginRoute 是 `/`。
+  it('管理台 host + FDE 登录成功落地 / ⇒ 登出 + 停在 /login（不跨 host）', { timeout: 20_000 }, async () => {
+    stubApiByPath({ site: { status: 200, body: ADMIN_SITE_BODY }, me: { status: 200, body: { user: FDE_USER } } });
+    const { router } = await freshHostRouter(ADMIN_ORIGIN);
     await router.push('/');
-    expect(navigations, '不跨 host').toEqual([]);
     expect(router.currentRoute.value.path).toBe('/login');
   });
 });

@@ -15,6 +15,7 @@ import { createPinia, setActivePinia } from 'pinia';
 import { createMemoryHistory, type Router } from 'vue-router';
 import App from '../App.vue';
 import { createAppRouter } from '../router';
+import { useSiteStore } from '../stores/site';
 import { nextRouteLanding } from '../test-utils/navigation';
 import { useAdminStore } from '../stores/admin';
 import { i18n, setLocale } from '../i18n';
@@ -88,6 +89,9 @@ function defaultHandler(url: string): Response | undefined {
   return undefined;
 }
 
+/** 两面严格隔离后 admin UI 只在管理台 host 渲染：测试假装地址栏与站点都指向管理台。 */
+const ADMIN_ORIGIN = 'https://admin.test';
+
 async function mountAdmin(handler: Handler = () => undefined, path = '/admin/users') {
   const pinia = createPinia();
   setActivePinia(pinia);
@@ -97,7 +101,9 @@ async function mountAdmin(handler: Handler = () => undefined, path = '/admin/use
       ?? jsonResponse(404, { error: { code: 'not_found', message: 'not found' } });
   });
   vi.stubGlobal('fetch', fetchMock);
-  const router = createAppRouter(createMemoryHistory());
+  useSiteStore().info = { adminBaseUrl: ADMIN_ORIGIN };
+  const router = createAppRouter(createMemoryHistory(), { currentOrigin: () => ADMIN_ORIGIN });
+
   await router.push(path);
   await router.isReady();
   const wrapper = mount(App, { global: { plugins: [pinia, router, i18n] }, attachTo: document.body });

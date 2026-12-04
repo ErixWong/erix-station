@@ -5,6 +5,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import http from 'node:http';
 import { createServer } from '../src/http.js';
 import { corsDenyHeaders } from '../src/http.js';
 import { cookieSettings } from '../src/config.js';
@@ -131,8 +132,13 @@ class AdminCreateHttpPool extends FakePool {
     if (sql.includes('SELECT id, provider, enabled FROM git_hosts WHERE id')) {
       return { rows: this.gitHosts.filter((host) => host.id === params[0]) };
     }
-    if (sql.includes('SELECT 1 FROM users WHERE email')) {
-      return { rows: this.users.filter((user) => user.email === params[0]).map(() => ({ '?column?': 1 })) };
+    // #1011：占用预检在 SQL 侧走 `lower(email) = lower($1)` ⇒ 假库也按小写比（NULL 不参与）。
+    // 不改这一条，“换个大小写算不算撞”在单测里永远测不出来（不报错，只是恒不撞）。
+    if (sql.includes('SELECT 1 FROM users WHERE lower(email) = lower($1)')) {
+      const needle = String(params[0] ?? '').toLowerCase();
+      return { rows: this.users
+        .filter((user) => typeof user.email === 'string' && user.email.toLowerCase() === needle)
+        .map(() => ({ '?column?': 1 })) };
     }
     if (sql.includes('INSERT INTO fde_onboarding')) {
       const [fdeId, steps] = params;
@@ -811,8 +817,26 @@ test('旧路径 /api/login、/api/logout → 307 到新路径', async () => {
   }
 });
 
-// #450 A2：`GET /api/site`——公开、零秘密、值全部来自既有配置（不在这里另拼 URL）。
-test('#450 A2：GET /api/site 公开（无 cookie 也 200）+ 零秘密（键集合恰好两个）+ 值原样来自配置', async () => {
+// #450 A2：`GET /api/site`——公开、零秘密、**按面下发**（每面只回一个 URL）。
+// fetch 不能设 Host、也不能不发 Host ⇒ 判面用例用 node:http 手工发（setHost:false 可去掉 Host 头）。
+function rawSite(base, headers = {}, { setHost = true } = {}) {
+  return new Promise((resolve, reject) => {
+    const u = new URL('/api/site', base);
+    const req = http.request(
+      { hostname: u.hostname, port: u.port, path: u.pathname, method: 'GET', headers, setHost },
+      (res) => {
+        let text = '';
+        res.setEncoding('utf8');
+        res.on('data', (c) => { text += c; });
+        res.on('end', () => resolve({ status: res.statusCode, body: JSON.parse(text) }));
+      },
+    );
+    req.on('error', reject);
+    req.end();
+  });
+}
+
+test('#450 A2：GET /api/site 公开（无 cookie 也 200）+ 按面下发（每面恰好一键）+ 值原样来自配置', async () => {
   const s = await startServer({
     overrides: {
       portalPublicBaseUrl: 'http://station.fde.erix.vip:8090',
@@ -820,14 +844,24 @@ test('#450 A2：GET /api/site 公开（无 cookie 也 200）+ 零秘密（键集
     },
   });
   try {
+    // 用户面（fetch 到 127.0.0.1：Host 既不是管理台 host ⇒ 判为用户面）
     const r = await fetch(`${s.base}/api/site`); // ⚠ 不带 cookie
     assert.equal(r.status, 200, '登录页也要用它 ⇒ 不能要求会话');
     assert.match(r.headers.get('content-type') ?? '', /application\/json/);
-    const body = await r.json();
-    assert.deepEqual(Object.keys(body).sort(), ['adminBaseUrl', 'userBaseUrl'],
-      '零秘密：响应键集合恰好两个（多一个字段就是多一条运维面信息）');
-    assert.equal(body.userBaseUrl, 'http://station.fde.erix.vip:8090', 'userBaseUrl 取自 resolvePublicBaseUrl 的产物');
-    assert.equal(body.adminBaseUrl, 'https://admin.fde.erix.vip:9443', 'adminBaseUrl 取自 A1 的 adminPublicBaseUrl');
+    const user = await r.json();
+    assert.deepEqual(Object.keys(user), ['userBaseUrl'],
+      '用户面零秘密：键集合恰好一个 userBaseUrl（管理台地址不外泄）');
+    assert.equal(user.userBaseUrl, 'http://station.fde.erix.vip:8090', 'userBaseUrl 取自 resolvePublicBaseUrl 的产物（无 proto ⇒ 不跟随）');
+
+    // 管理台 host（X-Forwarded-Host）⇒ 只回 adminBaseUrl
+    const admin = (await rawSite(s.base, { 'x-forwarded-host': 'admin.fde.erix.vip:9443' })).body;
+    assert.deepEqual(Object.keys(admin), ['adminBaseUrl'],
+      '管理台面零秘密：键集合恰好一个 adminBaseUrl（用户面地址不外泄）');
+    assert.equal(admin.adminBaseUrl, 'https://admin.fde.erix.vip:9443', 'adminBaseUrl 取自 A1 的 adminPublicBaseUrl');
+
+    // 判不出 host（Host 头存在但为空 ⇒ requestHostname 剥端口后为空 ⇒ null）⇒ 按用户面
+    const noHost = (await rawSite(s.base, { host: '' }, { setHost: false })).body;
+    assert.deepEqual(Object.keys(noHost), ['userBaseUrl'], '判不出 host ⇒ 按用户面下发');
 
     // 非 GET：405（与 /healthz 同口径，不新增错误码）
     const post = await fetch(`${s.base}/api/site`, {
@@ -839,7 +873,7 @@ test('#450 A2：GET /api/site 公开（无 cookie 也 200）+ 零秘密（键集
   }
 });
 
-test('#450 A2：GET /api/site 原样回 443 形态（不带端口）——handler 不自己拼端口', async () => {
+test('#450 A2：GET /api/site 管理台面 443 形态（不带端口）——handler 不自己拼端口', async () => {
   const s = await startServer({
     overrides: {
       portalPublicBaseUrl: 'https://station.fde.erix.vip',
@@ -847,8 +881,8 @@ test('#450 A2：GET /api/site 原样回 443 形态（不带端口）——handle
     },
   });
   try {
-    const body = await (await fetch(`${s.base}/api/site`)).json();
-    assert.equal(body.userBaseUrl, 'https://station.fde.erix.vip');
+    const body = (await rawSite(s.base, { 'x-forwarded-host': 'admin.fde.erix.vip' })).body;
+    assert.deepEqual(Object.keys(body), ['adminBaseUrl'], '管理台面只回一个键');
     assert.equal(body.adminBaseUrl, 'https://admin.fde.erix.vip', '443 时不带端口（与 resolveAdminPublicBaseUrl 同口径）');
   } finally {
     await s.close();
@@ -986,7 +1020,8 @@ test('KDF 队列满 → 503 kdf_busy（快速失败，不无限排队）', async
   const pool = {
     async query(sql) {
       if (sql.includes('schema_migrations')) return { rows: [{ version: '0000_baseline' }] };
-      if (sql.includes('FROM users WHERE login')) {
+      // #1011：0053 后登录查询文案变 `lower(login) = lower($1)`，旧子串已不命中。
+      if (sql.includes('FROM users WHERE lower(login) = lower($1)')) {
         await gate; // 持有 KDF 信号量，制造并发
         return {
           rows: [{ id: 'u1', login: 'alice', display_name: 'Alice', role: 'admin', fde_name: null, auth_source: 'local', status: 'active', password_hash: passwordHash }],
@@ -1480,7 +1515,7 @@ test('POST /api/ports/:id/preview-ticket：无会话 401；有会话 201 且存�
     grants,
     async query(sql, params = []) {
       if (sql.includes('schema_migrations')) return { rows: [{ version: '0000_baseline' }] };
-      if (sql.includes('FROM users WHERE login')) return { rows: [user] };
+      if (sql.includes('FROM users WHERE lower(login) = lower($1)')) return { rows: [user] };
       if (sql.includes('FROM users WHERE id') && sql.includes('totp_secret')) return { rows: [user] };
       if (sql.includes('INSERT INTO login_pending')) {
         this.pending = { user_id: user.id, token_hash: params[1], created_at: params[2], expires_at: params[3], used_at: null };
@@ -1615,7 +1650,8 @@ test('#429 登出撤销本登录会话签发的预览凭证；旧 cookie 打 for
   const pool = {
     async query(sql, params = []) {
       if (sql.includes('schema_migrations')) return { rows: [{ version: '0000_baseline' }] };
-      if (sql.includes('FROM users WHERE login')) return { rows: [{ ...user, password_hash: 'x' }] };
+      // #1011：删了这里的 `FROM users WHERE login` 假分支——本用例不登录（session 直接注入），
+      // 变异验证（保留条件、只把函数体换成 throw）证明它已不被喂到任何 SQL。
       if (sql.includes('INSERT INTO login_sessions')) {
         sessions.push({ id: `ls${sessionSeq++}`, user_id: user.id, token_hash: params[1], revoked_at: null, expires_at: new Date(Date.now() + 3.6e6), last_seen_at: new Date() });
         return { rows: [] };
@@ -1738,7 +1774,7 @@ test('#997 bootstrap 302 下发的预览 cookie 不带 Max-Age（会话 cookie�
   const pool = {
     async query(sql, params = []) {
       if (sql.includes('schema_migrations')) return { rows: [{ version: '0000_baseline' }] };
-      if (sql.includes('FROM users WHERE login')) return { rows: [{ ...user, password_hash: 'x' }] };
+      // #1011：同上——本用例也不登录，那条 login 假分支已删（变异验证过：不被喂到）。
       if (sql.includes('INSERT INTO login_sessions')) {
         sessions.push({ id: `ls${params[1]}`, user_id: user.id, token_hash: params[1], revoked_at: null, expires_at: new Date(Date.now() + 3.6e6), last_seen_at: new Date() });
         return { rows: [] };

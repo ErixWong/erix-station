@@ -602,6 +602,17 @@ class AdminActivityPool {
     if (/FROM users u JOIN (containers|fde_networks|fde_llm_bindings|port_allocations|fde_offboarding)/.test(sql)) {
       return { rows: [] };
     }
+    // #1011：createUser 会先发**按名占用预检**（`SELECT 1 FROM users WHERE lower(login|email) = lower($1)`）。
+    // 本池是严格分派（认不到就抛），旧文案 `WHERE login = $1` 已不命中 ⇒ 当场报“未预期的 SQL”。
+    // 建模口径与基类一致：两侧折小写比，`id <> $2` 排掉目标行自己，NULL 不参与比较。
+    if (/SELECT 1 FROM users WHERE lower\((login|email)\) = lower\(\$1\)/.test(sql)) {
+      const col = /lower\(login\)/.test(sql) ? 'login' : 'email';
+      const needle = String(params[0] ?? '').toLowerCase();
+      const excludeId = params.length > 1 ? params[1] : undefined;
+      const hit = this.users.some((u) => (excludeId === undefined || u.id !== excludeId)
+        && typeof u[col] === 'string' && u[col].toLowerCase() === needle);
+      return { rows: hit ? [{ '?column?': 1 }] : [] };
+    }
     throw new Error(`AdminActivityPool：未预期的 SQL\n${sql.replace(/\s+/g, ' ').slice(0, 160)}`);
   }
 }

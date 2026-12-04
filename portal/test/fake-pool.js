@@ -76,10 +76,27 @@ export class FakePool {
       return { rows: [{ version: '0000_baseline' }] };
     }
 
-    // authenticate：按 login 查活跃用户
-    if (sql.includes('FROM users WHERE login')) {
-      const login = params[0];
-      const u = this.users.find((x) => x.login === login && x.status === 'active');
+    // #1011：管理员开户/改号的**按名占用预检**（`SELECT 1 FROM users WHERE lower(login|email) = lower($1)`，
+    // 重激活/改号时带 `AND id <> $2`）。以前基类不建模它 ⇒ 各测试文件各自补、补不到就静默回空
+    //（= “永远不撞”，在单测里根本测不出大小写无关）。现在基类统一按小写比建模。
+    // ❗ 必须排在下面 authenticate 那条**之前**：占用查询的字面同样含 `FROM users WHERE lower(login) = lower($1)`，
+    // 晚一步就会被那条分支当“查活跃用户”接走、回错形状。
+    if (sql.includes('SELECT 1 FROM users WHERE lower(login) = lower($1)')
+        || sql.includes('SELECT 1 FROM users WHERE lower(email) = lower($1)')) {
+      const byLogin = sql.includes('lower(login)');
+      const needle = String(params[0] ?? '').toLowerCase();
+      const excludeId = params.length > 1 ? params[1] : undefined;
+      const hit = this.users.some((u) => (excludeId === undefined || u.id !== excludeId)
+        && (byLogin
+          ? typeof u.login === 'string' && u.login.toLowerCase() === needle
+          : typeof u.email === 'string' && u.email.toLowerCase() === needle));
+      return { rows: hit ? [{ '?column?': 1 }] : [] };
+    }
+
+    // authenticate：按 login 查活跃用户（#1011 后 SQL 走 `lower(login) = lower($1)` ⇒ fake 同步按小写比）。
+    if (sql.includes('FROM users WHERE lower(login) = lower($1)')) {
+      const login = String(params[0] ?? '').toLowerCase();
+      const u = this.users.find((x) => x.login.toLowerCase() === login && x.status === 'active');
       // #472 合并注记：两边都在修同一类问题——**fake 必须按 SQL 的列清单回列**，不许用整行兼平。
       // origin/main 那版（#449 回归）把投影做成通用的（从 SELECT 里解析列名），比本分支原来的
       // 单列 `projectFileUpload` 更强 ⇒ 这里取通用版；`projectFileUpload` 仍服务另外三处分支
@@ -89,7 +106,7 @@ export class FakePool {
       // 而过去这里直接回整行 ⇒ 「SELECT 漏掉 mail_otp_enabled」这类 bug 在单测里永远看不见
       // （生产上 `row.mail_otp_enabled` 恒 undefined ⇒ per-user 邮件验证码开关整条死掉）。
       // 同理覆盖 #472 的 `file_upload_enabled`：漏选该列 ⇒ 行里没有它 ⇒ `=== true` 得 false ⇒ 用例红。
-      const m = /SELECT ([\s\S]*?) FROM users WHERE login/.exec(sql);
+      const m = /SELECT ([\s\S]*?) FROM users WHERE lower\(login\)/.exec(sql);
       if (!m) return { rows: [u] };
       const cols = m[1].split(',').map((c) => {
         const t = c.trim();
@@ -712,6 +729,19 @@ export class FakePool {
     if (sql.includes('FROM tls_certificates')) {
       const rows = [...this.tlsCerts].sort((a, b) => b.uploaded_at - a.uploaded_at);
       return { rows, rowCount: rows.length };
+    }
+
+    // #1011：兵底不再对**按名（login/email）查 users** 的查询静默回空。旧写法的问题：改了 SQL 措辞
+    // （比如加 `lower()` 归一）⇒ 上面所有分支都不再命中 ⇒ 那条查询在假库里悄悄变空结果——
+    // 不报错也不红，「按名查人」这类判据就在单测里失去意义（假绿）。现在当场抛错。
+    // ❗ 范围 = 「users 查询里带 login/email 谓词」（`lower(col)=…`、裸 `col =`、任意表别名都算）。
+    // 实测这个宽度**全量闸零代价**（4214 tests / 0 fail），所以不再只认 `lower()` 形状：
+    // 若将来有人把归一化退回裸等值，即使那条查询在别处没建模，也会在这里当场抛，而不是静默回空。
+    // 再往外扩（`WHERE fde_name` / `WHERE id` 查 users）实测会把全量闸从 4 格红顶到 30 格 / 12 文件，
+    // 那些是本单之外的既有假绿 ⇒ 记 issue #1015，不在这里还债。
+    if (/\bFROM\s+users\b/i.test(sql)
+        && (/(?:\w+\.)?\b(?:login|email)\s*=/i.test(sql) || /lower\(\s*(?:\w+\.)?(?:login|email)\s*\)\s*=/i.test(sql))) {
+      throw new Error(`fake：未认领的按名 users 查询——SQL 文案变了就补建模分支，别放行：${sql.replace(/\s+/g, ' ').slice(0, 180)}`);
     }
 
     return { rows: [] };

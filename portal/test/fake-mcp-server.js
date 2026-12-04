@@ -11,6 +11,8 @@
 //   --cred-slot NAME    要观察的 env 变量名
 //   --suicide-after N   第 N 次 `tools/call` 回完之后 `process.exit(0)`（测崩溃重启）
 //   --leak-stderr       把凭据值打进 stderr（测错误体里的脱敏）
+//   --flood-no-newline N  收到 `tools/call` 后灌 N 个 'x'，不写换行也不回包（测拼帧超限）
+//   --frame-then-partial N 一次 write：完整帧 + N 个无换行残帧（整块超限、残帧不超 ⇒ 应正常成功）
 //   --hang              `tools/call` 永不回包（测超时）
 //   --start-fail        一起来就 exit(3)（测启动退避）
 //   --bad-init          `initialize` 回 JSON-RPC error（测握手失败退避）
@@ -43,6 +45,24 @@ const HANG = has('hang');
 // 只延迟 `tools/call` 的回包；计数（`--counter`）仍在**收到帧那一刻** bump，所以「计数==1」能证明
 // 「帧确实发出去了」，而锁仍被占着——这正是 M2 排队过期用例要的窗口。
 const DELAY_MS = flag('delay-ms') == null ? 0 : Number(flag('delay-ms'));
+// issue #981 ⑥：`--flood-no-newline <bytes>` ⇒ 收到 `tools/call` 后灌 <bytes> 个 `'x'`、**不写换行也不回包**
+//（钉「拼帧缓冲超限 ⇒ mcp_frame_too_large」）。默认不传时行为逐字不变。
+// `COUNTER_HAD_HISTORY` 在**进程启动时**读一次 counter：首进程此时无历史 ⇒ 洪水；
+// 重启的新进程会看到首进程写的历史行 ⇒ 正常回包 ⇒ 证明 hub 是「回收 + 重起」而不是把条目毒死。
+const FLOOD_BYTES = flag('flood-no-newline') == null ? null : Number(flag('flood-no-newline'));
+// issue #981 ⑥（评审必修①的配套用例 A2）：`--frame-then-partial <bytes>` ⇒ 收到 `tools/call` 后**一次**
+// write 里先给一个**完整帧**（带换行、能结算在飞请求）、紧接着 <bytes> 个**无换行残帧**，整块字节数
+// 超过单帧上限而**剩余残帧**没超 ⇒ hub 必须正常成功（钉「判据是剩余残帧，不是整块」）。
+// 默认不传时行为逐字不变（与 `--flood-no-newline` 同一个「仅首进程」闸门）。
+const FRAME_THEN_PARTIAL = flag('frame-then-partial') == null ? null : Number(flag('frame-then-partial'));
+const COUNTER_HAD_HISTORY = (() => {
+  if (!COUNTER) return false;
+  try {
+    return fs.readFileSync(COUNTER, 'utf8').trim() !== '';
+  } catch {
+    return false;
+  }
+})();
 const PROTOCOL = '2025-06-18';
 
 let calls = 0;
@@ -103,6 +123,21 @@ rl.on('line', (line) => {
     }
     calls += 1;
     bumpCounter(`call=${calls} tool=${tool}`);
+    // issue #981 ⑥：洪水模式（仅首进程，counter 无历史时）：灌 <bytes> 个 'x'、无换行、不回包，
+    // 让「拼帧缓冲超限」成为唯一的失败来源（bumpCounter 已同步落盘 ⇒ 重启的新进程能看到历史行）。
+    if (FLOOD_BYTES != null && !COUNTER_HAD_HISTORY) {
+      process.stdout.write('x'.repeat(FLOOD_BYTES));
+      return;
+    }
+    // 评审 A2：完整帧 + 残帧**同一次** write（帧本身带 pad，所以整块能越过上限而残帧不会）。
+    if (FRAME_THEN_PARTIAL != null && !COUNTER_HAD_HISTORY) {
+      const frame = JSON.stringify({
+        jsonrpc: '2.0', id: msg.id,
+        result: { content: [{ type: 'text', text: `mixed-frame calls=${calls} ${'p'.repeat(1024)}` }] },
+      });
+      process.stdout.write(`${frame}\n${'x'.repeat(FRAME_THEN_PARTIAL)}`);
+      return;
+    }
     if (CRED_SLOT) {
       const value = process.env[CRED_SLOT];
       if (OUTBOX) {

@@ -11,6 +11,7 @@ import { onboardingStatus } from './onboarding.js';
 import { enqueueOffboarding, offboardingStatus, workspaceExists } from './offboarding.js';
 import { removeGitCredentialFile } from './git-credential.js';
 import { normalizeUserLocale } from './db.js'; // #828 P1：语言偏好写侧归一化（纯函数，db.js 只依 pg，无环）
+import { enqueueMaterializeChange } from './outbox.js'; // #1008：语言变了要按新语言重物化该工位的 `~/AGENTS.md`
 import { changes } from '../shared/audit-actions.js'; // #986 片 A3：admin.user_updated 的新旧值差分唯一口径（纯函数、零 IO）
 
 export class AdminError extends Error {
@@ -29,16 +30,41 @@ export class AdminError extends Error {
 // ipam.js 的 `IPAM_LOCK_KEY=74452312` / migrate.js 的 `MIGRATION_LOCK_KEY=74452311`），本键取
 // 下一个未占用的 74452313，不撞既有键位。
 //
-// ⚠ 锁的覆盖范围（四轮评审必修1，**现状声明、非本单修**）：这把锁目前**只覆盖管理台的
-// `updateUser` / `deleteUser` 两条路径**（它们会把一名 active admin 踢出集合）。**还有三条自动路径
-// 同样能把用户移出 active admin 集合却尚未取这把锁**：
-//   • `git-credential.js`（重置凭据时可能停用/降级目标）、
-//   • `provisioner.js`（自动开通/对齐时写 users.status/role）、
-//   • `offboarding.js`（下线流水将用户置非 active）。
-// 这三条与上述两条争的是**同一条**全局不变量，却不走同一把锁 ⇒ 跨路径仍可并发把集合清零。
-// 本单只记录这个缺口、不接这三条入锁；**接入由 issue #1001 承接**（谁还没接入：provisioner /
-// git-credential / offboarding；issue 号：#1001）。
-const LAST_ADMIN_LOCK_KEY = 74452313;
+// ⚠ 锁的覆盖范围（四轮评审必修1，现状声明）：这把锁覆盖管理台的 `updateUser` / `deleteUser`
+// 两条路径，以及**三条自动写路径**（issue #1001 已接入：下面导出的 `lockLastAdminGuard` /
+// `lastAdminGuardSql` 与**同一把** `LAST_ADMIN_LOCK_KEY`，绝不另起新键）：
+//   • `git-credential.js`（`updateAssignedAccount` 撤销凭据 active→awaiting_credential）、
+//   • `provisioner.js`（`onboardFde` 对齐 git 状态 active→awaiting_credential）、
+//   • `offboarding.js`（`disableUser` 下线流水置 disabled）。
+// 这五条争的是**同一条**全局不变量「至少留一名 role='admin' AND status='active'」，故必须走
+// 同一把锁；任一条漏取锁 ⇒ 跨路径仍可并发把集合清零。
+export const LAST_ADMIN_LOCK_KEY = 74452313;
+
+/**
+ * issue #1001：把「最后一名 active admin」的全局串行锁抽成导出，供三条自动写路径复用
+ * （git-credential / provisioner / offboarding）。
+ *
+ * ⚠ 必须是**同一把** advisory 锁（键位 = `LAST_ADMIN_LOCK_KEY`，绝不另起）——新键＝两条路径
+ * 各锁各的、跨路径照样能把 active admin 集合清零。事务级锁（`_xact_`），COMMIT/ROLLBACK 才释放；
+ * **必须在事务内、在任何「集合是否会被清空」的判定之前取**（与 admin.js 的 updateUser/deleteUser 同序）。
+ */
+export async function lockLastAdminGuard(client) {
+  await client.query('SELECT pg_advisory_xact_lock($1)', [LAST_ADMIN_LOCK_KEY]);
+}
+
+/**
+ * issue #1001：拼进 UPDATE 的 WHERE 片段——目标行若会让 active admin 集合清零 ⇒ 过滤掉它。
+ * 与 `updateUser` 里那段逐字同义（默认 alias=`users` 时与原片段字节一致）。0 行由调用方翻成
+ * 409 `last_admin`（补判定见各调用点）。子查询用独立别名 `last_admin_guard` 并 `id <> <alias>.id`
+ * 把目标行自己排掉，否则「它自己」会被当成「还有别人」。
+ */
+export function lastAdminGuardSql(alias = 'users') {
+  return `AND (${alias}.role <> 'admin' OR ${alias}.status <> 'active'
+              OR EXISTS (SELECT 1 FROM users last_admin_guard
+                          WHERE last_admin_guard.role = 'admin'
+                            AND last_admin_guard.status = 'active'
+                            AND last_admin_guard.id <> ${alias}.id))`;
+}
 
 const safeUser = (row) => ({
   id: row.id,
@@ -428,8 +454,8 @@ export async function createUser(pool, { actorId = null, login, display_name, pa
 
   const duplicateLogin = await pool.query(
     existing
-      ? `SELECT 1 FROM users WHERE login = $1 AND id <> $2`
-      : `SELECT 1 FROM users WHERE login = $1`,
+      ? `SELECT 1 FROM users WHERE lower(login) = lower($1) AND id <> $2`
+      : `SELECT 1 FROM users WHERE lower(login) = lower($1)`,
     existing ? [trimmedLogin, existing.id] : [trimmedLogin],
   );
   if (duplicateLogin.rows.length > 0) {
@@ -439,8 +465,8 @@ export async function createUser(pool, { actorId = null, login, display_name, pa
   }
   const duplicateEmail = await pool.query(
     existing
-      ? `SELECT 1 FROM users WHERE email = $1 AND id <> $2`
-      : `SELECT 1 FROM users WHERE email = $1`,
+      ? `SELECT 1 FROM users WHERE lower(email) = lower($1) AND id <> $2`
+      : `SELECT 1 FROM users WHERE lower(email) = lower($1)`,
     existing ? [trimmedEmail, existing.id] : [trimmedEmail],
   );
   if (duplicateEmail.rows.length > 0) {
@@ -508,12 +534,16 @@ export async function createUser(pool, { actorId = null, login, display_name, pa
   } catch (err) {
     if (err instanceof AdminError) throw err;
     if (err?.code === '23505') {
-      if (err.constraint === 'users_login_key' || String(err.detail ?? '').includes('(login)')) {
+      // 表达式唯一索引 0053 生效后，唯一冲突的约束名变成索引名 users_login_lower_ux。
+      // detail 子串兜底保留，但它是**巧合式命中**（实测表达式索引报错形如 `Key (lower(login))=(eric) already exists.`，
+      // `(lower(login))` 里恰含 `(login)`），不能当判据——判据是点名下面的新索引名。
+      if (err.constraint === 'users_login_lower_ux' || String(err.detail ?? '').includes('(login)')) {
         throw new AdminError('login_conflict', `login ${trimmedLogin} 已被占用`, { en: `login ${trimmedLogin} is already taken`,
           httpStatus: 409, details: { field: 'login' },
         });
       }
-      if (err.constraint === 'users_email_key' || String(err.detail ?? '').includes('(email)')) {
+      // 同上：email 唯一冲突现落在表达式索引 users_email_lower_ux（旧名 users_email_key 已被 0053 删除）。
+      if (err.constraint === 'users_email_lower_ux' || String(err.detail ?? '').includes('(email)')) {
         throw new AdminError('email_conflict', `email ${trimmedEmail} 已被占用`, { en: `email ${trimmedEmail} is already taken`, httpStatus: 409 });
       }
       if (err.constraint === 'users_fde_name_key' || String(err.detail ?? '').includes('(fde_name)')) {
@@ -743,7 +773,7 @@ export async function updateUser(pool, userId, updates, { actorId = null } = {})
     //   请求体（role/status）决定、不依赖存量行值，故能在拿锁前算出。锁序固定为「先 FOR UPDATE 行锁、
     //   后这把 advisory」，且本路径是唯一持有者且顺序恒定 ⇒ 无死锁。WHERE 里的 lastAdminGuard 保留作纵深防御。
     if (leavesActiveAdminSet) {
-      await client.query('SELECT pg_advisory_xact_lock($1)', [LAST_ADMIN_LOCK_KEY]);
+      await lockLastAdminGuard(client);   // issue #1001：抽成导出（行为不变），三条自动路径复用同一把锁
     }
     // #648 D：actor 自己就是目标 ⇒ 自降级/自停用。最后一名 active admin 把自己改没了以后，
     //   管理台只有 admin 进得去 ⇒ 再没人能把他升回来，这一刀不可逆。`confirm_last_admin` 是为
@@ -751,11 +781,7 @@ export async function updateUser(pool, userId, updates, { actorId = null } = {})
     //   护栏照旧（即使 confirmLastAdmin === true 也必须把自降级拦下）。
     const isSelf = actorId != null && String(actorId) === String(userId);
     const lastAdminGuard = leavesActiveAdminSet && (confirmLastAdmin !== true || isSelf)
-      ? `AND (users.role <> 'admin' OR users.status <> 'active'
-              OR EXISTS (SELECT 1 FROM users last_admin_guard
-                          WHERE last_admin_guard.role = 'admin'
-                            AND last_admin_guard.status = 'active'
-                            AND last_admin_guard.id <> users.id))`
+      ? lastAdminGuardSql('users')   // issue #1001：抽成导出（默认 alias='users' 时与原片段逐字同义，行为不变）
       : '';
     try {
       const offboardingGuard = updates.status === 'active' || changesFdeName
@@ -798,7 +824,8 @@ export async function updateUser(pool, userId, updates, { actorId = null } = {})
         throw new AdminError('fde_name_conflict', `fde_name ${updates.fde_name} 已被占用`, { en: `fde_name ${updates.fde_name} is already taken`, httpStatus: 409 });
       }
       // 并发下「先查后写」会漏（两个请求同时通过上面的 SELECT）⇒ 唯一索引是最后一道，映射成同一个错误码。
-      if (err?.code === '23505' && err?.constraint === 'users_email_key') {
+      // 0053 后唯一载体是表达式索引 users_email_lower_ux（旧名 users_email_key 已删）；这里漏点名就会暴成 500。
+      if (err?.code === '23505' && err?.constraint === 'users_email_lower_ux') {
         throw new AdminError('email_conflict', `email ${trimmedEmail} 已被占用`, { en: `email ${trimmedEmail} is already taken`, httpStatus: 409 });
       }
       throw err;
@@ -887,6 +914,12 @@ export async function updateUser(pool, userId, updates, { actorId = null } = {})
       await writeAuditOrThrow(client, actorId, 'admin.user_locale_updated', current.login, {
         locale: nextLocale === null ? '跟随浏览器' : nextLocale,
       });
+      // #1008：语言变了 ⇒ 该工位的 `~/AGENTS.md` 要按新语言重物化（物化时才读 `users.locale`）。
+      // 与语言写入**同一条事务**：要么「改了语言且排了重物化」，要么两件事一起回滚——
+      // 否则会出现「库里已是英文、盘上永远中文」那种没人看得出来的不一致。
+      if (result.rows[0]?.fde_name) {
+        await enqueueMaterializeChange(client, { fdeId: result.rows[0].id, op: 'upsert' });
+      }
     }
     await client.query('COMMIT');
     return { user: safeUser(result.rows[0]) };
@@ -938,7 +971,7 @@ export async function deleteUser(pool, { actorId, userId, config, log = console 
     // 同口径）；上面的 `self_delete` 自停用护栏**保留**——两者互不替代（self_delete 管“别停自己”，
     // 本护栏管“别把最后一名停掉”，交叠但不等价）。
     if (target.rows[0].role === 'admin' && target.rows[0].status === 'active') {
-      await client.query('SELECT pg_advisory_xact_lock($1)', [LAST_ADMIN_LOCK_KEY]);
+      await lockLastAdminGuard(client);   // issue #1001：抽成导出（行为不变），与 updateUser 复用同一把锁
       // 判定用**锁内**事实，不是请求体（请求体里没有集合信息）。目标行已被本事务 `FOR UPDATE` 锁住、
       // advisory 又把其它“缩集合”写者挡在门外 ⇒ 这个 count 在本事务提交前不会变。数的是“除目标外还有
       // 几名 active admin”：0 ⇒ 这次停用会让集合归零 ⇒ 拒。与 updateUser 的 `last_admin` 同码、同 409、

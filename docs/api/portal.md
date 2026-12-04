@@ -438,7 +438,7 @@
 |---|---|
 | `password_change_required`（#255，工单 `feat-261013-03`，纯 additive）| `true` ⇒ 本次下发的会话是**受限会话**（`users.must_change_password=true`：口令由管理员开户/重置时代设，还没经过本人之手），除 §2.11a 放行清单外的 `/api/*` 一律 `403 password_change_required`（§1.2）。**前端应在拿到 cookie 的那一刻就把用户弹到改密屏**，而不是先碰一个 403 再猜。`false` 也必须**出现**（恒为布尔，不靠缺省省掉）。两个**发会话**的分支都有（本分支与 §2.3 第二步）；`totp_required` 中间响应与所有失败响应（401）**都不带**——还没会话的人谈不上受限，发了反而泄露「这个账号欠一次改密」 |
 
-请求约束（S3）：`Content-Type` 必须为 `application/json`（否则 `400 validation_failed`）；`login` ≤ 128、`password` ≤ 256 字符（否则 `400 validation_failed`）；请求体超过上限（默认 64KiB，`Content-Length` 或流式字节）→ `413 payload_too_large`（标准错误信封）。
+请求约束（S3）：`Content-Type` 必须为 `application/json`（否则 `400 validation_failed`）；`login` ≤ 128、`password` ≤ 256 字符（否则 `400 validation_failed`）；请求体超过上限（默认 64KiB，`Content-Length` 或流式字节）→ `413 payload_too_large`（标准错误信封）。`login` 匹配**大小写无关**（`ERIC` / `Eric` 均命中 `eric`，#1011）：归一化在 SQL 侧 `lower(login) = lower($1)` 完成，库里**保留输入的原始大小写**（显示保真，不在写侧小写化入库）。
 
 错误：
 
@@ -1044,7 +1044,7 @@ station-portal user enable  --login <login>
 | `POST /api/auth/logout` | 登出永远可达：不想改密的人至少能换账号/退出；挡住它会把人钉在一个自己进不去的会话里 |
 | `POST /api/auth/login`、`POST /api/auth/login/totp`、`POST /api/auth/login/email-code`、`POST /api/auth/login/email-code/resend` | 登录的三个第二步与重发不得被挡（§2.2/§2.3/§2.3a/§2.3b）：第一步此刻还没有会话，本门对无会话请求本就无效；列进来是防「受限用户重新登录」被自己的旧会话形状误伤（受限账号的旧 cookie 会跟着新登录请求一起发出），也让清单与 §0.1 端点表对齐 |
 | `POST /api/login`、`POST /api/logout`（**旧路径**）| ⚠ **新旧两条都覆盖**：`POST /api/login → 307 → /api/auth/login`（§0.1）这对重写在本门**之后**，所以旧路径**确实会走到本门**（不是「到不了所以不用列」）。不列，一个还带着旧会话 cookie 的受限用户连「重新登录」「退出」这两个动作本身都会被 403 锁死 |
-| `GET /api/site` | #450 A2 的 host 信息端点（§2.12）**本身就是公开端点**（无会话也 200、只回两个对外 base URL），拿「欠不欠改密」去挡它不自洽；而它被挡的后果不是 403 而是**静默降级**——前端路由守卫把「site 不可用」当成 fail-open（不跨 host 跳），于是受限会话在错的 host 上照样渲染出一片 404 的页面 |
+| `GET /api/site` | #450 A2 的 host 信息端点（§2.12）**本身就是公开端点**（无会话也 200、只回**本面那一个**对外 base URL），拿「欠不欠改密」去挡它不自洽；而它被挡的后果不是 403 而是**静默降级**——前端路由守卫把「site 不可用」当成 fail-open（不改道、不跳转），于是受限会话在错的 host 上照样渲染出一片 404 的页面 |
 | `* /api/forward-auth` | ⚠ **本单最大的雷**：Traefik forwardAuth 回调（§2.7）。`routes.js` 的 `authRequestHeaders` 白名单带 `Cookie` ⇒ 浏览器 cookie 会原样进这条回调；而它的语义是「这片预览该不该放行」，被门挡成 403 `password_change_required` 时 **Traefik 只把它当成认证失败** ⇒ 该用户 `*.fde.<base>` 名下**全部**预览端口一起挂，而他要改的只是口令 |
 | `* /api/internal/*`（前缀）| 容器 → portal（§9）：per-container Bearer token 鉴权、**不带登录 cookie**，改密状态与它无关（与 #234 的豁免同一批理由）|
 
@@ -1067,35 +1067,42 @@ station-portal user enable  --login <login>
 
 **残余风险**：① 前端未交付 ⇒ 被代设口令的用户目前只能靠 API 自己改密（§2.6a），若忘了这一步会以为自己被锁死；② 门只覆盖 `/api/*`，**不覆盖**已经签出去的预览 ticket / 预览 cookie（§2.8）——受限用户手上已有的预览 cookie 在 TTL 内照样能用，这与「预览归预览、门户归门户」的既有口径一致，本单不收紧。
 
-### 2.12 `GET /api/site`（#450 A2：两个入口的对外 URL，**公开、零秘密**）
+### 2.12 `GET /api/site`（#450 A2 / feat-261202-01：**按面下发**的对外 URL，**公开、零秘密、两面互不暴露**）
 
-**要治的是什么**：#450 的 A1 把**边缘**隔离做实了（用户入口 `/api/admin/*` ⇒ 404、管理台入口除白名单外的 `/api/*` ⇒ 404，见 [`../deploy/edge-routing.md`](../deploy/edge-routing.md) §2），但**前端还不知道自己在哪个 host 上**：SPA 是同一份、hash 路由不变，两个 host 都把它发下去。于是「在用户 host 上打开 `#/admin/users`」的观感是「页面在、API 全 404」。A2 只做一件事：**发现自己在错的 host 上就跳到对的 host**——而跳转落点必须先知道「两个 host 各自的对外 URL」，本端点就是那个唯一来源。
+**要治的是什么**：#450 的 A1 把**边缘**隔离做实了（用户入口 `/api/admin/*` ⇒ 404、管理台入口除白名单外的 `/api/*` ⇒ 404，见 [`../deploy/edge-routing.md`](../deploy/edge-routing.md) §2），但**前端还不知道自己在哪个 host 上**：SPA 是同一份、hash 路由不变，两个 host 都把它发下去。于是「在用户 host 上打开 `#/admin/users`」的观感是「页面在、API 全 404」。A2 只做一件事：**让每个 host 只服务一个应用、彼此严格隔离**——本端点按**请求 host** 只下发「这一面」的对外 URL（用户面 `userBaseUrl`、管理台面 `adminBaseUrl`），前端据此判定「我在不在管理台 host」：不在 ⇒ 用户面对 `#/admin*` 直接回 `/`；在 ⇒ 管理台面上把非管理台路径**同 host 路由改道** `/admin/users`。**不再有跨 host 跳转**，两面**互不暴露对方地址**（用户面拿不到管理台 URL 是**设计**，不是降级）。
 
 **请求**：`GET /api/site`（无参数、无 body）。
 
-**响应** `200 application/json`：
+**响应** `200 application/json`——**按面下发，只含一个键**（两面严格隔离、互不暴露对方地址）：
+
+- 用户面（请求 host ≠ `config.adminPublicBaseUrl` 的 host）：
 
 ```json
-{
-  "userBaseUrl": "http://station.fde.erix.vip:8090",
-  "adminBaseUrl": "https://admin.fde.erix.vip:9443"
-}
+{ "userBaseUrl": "http://station.fde.erix.vip:8090" }
 ```
+
+- 管理台面（请求 host = `config.adminPublicBaseUrl` 的 host）：
+
+```json
+{ "adminBaseUrl": "https://admin.fde.erix.vip:9443" }
+```
+
+判面只看请求 host（`X-Forwarded-Host` 优先、其次 `Host`，取第一个值、剥端口、小写）；判不出 host 的直连与测试桩按**用户面**处理。
 
 | 字段 | 语义 | 来源（**不新增配置项**） |
 |---|---|---|
-| `userBaseUrl` | 用户面（`station.<伞域>`）的对外 base URL，`scheme://host[:port]` | `config.portalPublicBaseUrl`，即 `resolvePublicBaseUrl()` 的产物——**就是今天喂给 agentd 的 `ERIX_STATION_BASE_URL` 那一个**（§9），前端/容器/预览 URL 共用同一口径 |
-| `adminBaseUrl` | 管理台（`admin.<伞域>:9443`）的对外 base URL | `config.adminPublicBaseUrl`（A1 的 `resolveAdminPublicBaseUrl`：`https://<adminHost>[:<adminPort>]`，**443 时不带端口**，与 websecure 分支同口径） |
+| `userBaseUrl` | 用户面（`station.<伞域>`）的对外 base URL，`scheme://host[:port]` | `config.portalPublicBaseUrl`，即 `resolvePublicBaseUrl()` 的产物——**就是今天喂给 agentd 的 `ERIX_STATION_BASE_URL` 那一个**（§9），前端/容器/预览 URL 共用同一口径；**只在用户面下发**，管理台面不出现本键 |
+| `adminBaseUrl` | 管理台（`admin.<伞域>:9443`）的对外 base URL | `config.adminPublicBaseUrl`（A1 的 `resolveAdminPublicBaseUrl`：`https://<adminHost>[:<adminPort>]`，**443 时不带端口**，与 websecure 分支同口径）；**只在管理台面下发**，用户面不出现本键 |
 
 **三条口径（都写进了单测）**：
 
 1. **公开**：无 session cookie 也 `200`。登录页在**跳转之前**就要用它（否则「在管理台 host 上不知道自己是管理台」= 死锁），所以它不可能要求会话。同理它也在 #255 受限会话门的放行清单里（§2.11a）：公开端点拿「欠不欠改密」去挡，既不自洽，后果又只是**静默降级**（前端 host 闸 fail-open）。
-2. **零秘密**：响应键集合**恰好两个**（`portal/test/http.test.js` 逐字钉住）。不回版本号、镜像、host 清单、`ADMIN_IP_ALLOWLIST` 或任何运维面信息——这个端点对匿名访问者可见，多一个字段就是多一条信息泄露面。
+2. **零秘密 + 严格隔离**：响应**按面下发、只含一个键**——用户面键集合恰好 `['userBaseUrl']`、管理台面恰好 `['adminBaseUrl']`（`portal/test/http.test.js` 逐字钉住）。**两面互不暴露对方地址**：用户面拿不到 `adminBaseUrl` 是**设计**，不是降级。不回版本号、镜像、host 清单、`ADMIN_IP_ALLOWLIST` 或任何运维面信息——这个端点对匿名访问者可见，多一个字段就是多一条信息泄露面。
 3. **两个入口都可达**：用户入口由 portal 的 catch-all 直接命中；管理台入口由 `routes.js` 的 `admin-auth` 允许面（`/api/auth`、`/api/me`、`/api/site`）命中，并在 `admin-deny-api` 的排除列表里**逐条互补**（deny 优先级 300 > 允许 200，漏一条就是「deny 把允许的那条吃掉」）。`portal/test/routes.test.js` 用**规则求值器**（不是字符串匹配）断言「管理台入口上 `/api/site` 的赢家是 `admin-auth` 而非 `admin-deny-api`」。
 
 **错误**：非 `GET` ⇒ `405 method_not_allowed`（与 `/healthz` 同口径，**不新增错误码**）。其余情况下本端点不产生业务错误。
 
-**客户端口径（前端 `stores/site.ts` + `lib/hostGate.ts`）**：拿不到（网络 / 5xx / 超时 / 缺字段）⇒ **fail-open，不跳**（跳错方向比不跳更糟：管理台不可达时会把用户踢到死地址）；失败后缓存 30s 再重试，并发导航只发一次请求（单飞）。判据与落点见 `portal/frontend/src/lib/hostGate.ts`（纯函数，六行矩阵逐条单测）。
+**客户端口径（前端 `stores/site.ts` + `lib/hostGate.ts`）**：拿不到（网络 / 5xx / 超时 / 形状不对）⇒ **fail-open，不改道、不跳转**（判不出自己在哪个面就不替用户换地址）；失败后缓存 30s 再重试，并发导航只发一次请求（单飞）。判据与落点见 `portal/frontend/src/lib/hostGate.ts`（纯函数，四行矩阵逐条单测：不在管理台 host ⇒ `allow`、`/login` / `/change-password` ⇒ `allow`、`/admin*` ⇒ `allow`、其余 ⇒ **同 host** 改道 `/admin/users`）。用户面那一半在 `router.ts`：`#/admin*` ⇒ 回 `/`，**只认正面证据**（`userBaseUrl` 的 hostname 命中当前 host）；判不出 host 一律 fail-open（否则管理台面 `adminBaseUrl` 拿不到时会把 `/admin*` 全弹走、管理台直接打不开）。
 
 **附：请求语言（locale）——服务端下发的文案按它出语言（#803 S1）**。这一条是全请求级的通用行为（不只影响本端点），登记在此是因为它是唯一面向匿名客户端、讲「客户端怎么告知服务端自己要什么」的入口小节。谈判顺序：`Cookie: locale=`（白名单 `zh-CN` | `en`，脏值忽略）→ `Accept-Language`（按 q 值，`zh*` ⇒ `zh-CN`、`en*` ⇒ `en`，`*` 与其他语言落回）→ 缺省 `zh-CN`（**缺省必须还是 `zh-CN`**，是既有契约）。这套谈判只适用于「带得上请求头」的浏览器面；内部通道 `/api/internal/*` 的语言另有来源（按该请求所属用户的 `users.locale`，#845，见本节末段）。它决定两类**服务端拼装、随响应下发**的文案的语言：
 
@@ -3806,6 +3813,8 @@ markdown 渲染器，`null` 会渲染成字面量 "null"）。`slug` 形状不�
 - `reason` 缺或不在四选一 ⇒ **`capability_reason_required`**（专属码，前端据此高亮那个下拉）。
 - `resident` 接受 `false`（缺省）/`'platform'`；`'container'` 与其它值 ⇒ `capability_kind_unsupported`
   （形态② 未交付；形态③ 已交付，见 `design/mcp-integration.md` §2 与文首「现状」）。
+- `resident='platform'` **只支持 `transport='stdio'`**（平台 hub 没有 HTTP 实现）：同时给两者 ⇒ `409 capability_kind_unsupported`，
+  `details.field='transport'`；部分更新只改其中一侧也拒（按合并后的 manifest 判，issue #981 ①）。
 - `slots` 上限 16 条；`name` 匹配 `^[A-Z][A-Z0-9_]{0,63}$` 且**不许撞保留名**
   （`PATH`/`HOME`/`ERIX_*`/`MCP_*`/`NODE_*` 等，两侧都判）；`kind:'secret'` 只能 `inject:'env'` 或 `'header'`
   （`context` 一律不许：那是模型可见的上下文，秘密进那里等于写进提示词）；`stdio` 只能 `env`、`http` 才能 `header`；重名 ⇒ `capability_slot_invalid`。
@@ -3852,6 +3861,11 @@ markdown 渲染器，`null` 会渲染成字面量 "null"）。`slug` 形状不�
 | `/api/admin/mcp/credentials/:slug/:slot` | `PUT` | body `{"value": "<1..4096 字符>"}` ⇒ 写 `<credsDir>/<slug>.<slot>`（`0600`，先临时文件后 `rename`，目录缺省建 `0700`）⇒ `200 {"ok":true,"set":true}`，**不含值** |
 | `/api/admin/mcp/credentials/:slug/:slot` | `DELETE` | 删文件（不存在也算成功）⇒ `200 {"ok":true,"set":false}` |
 
+> **轮换/撤销会立即失效常驻进程**（issue #981 ②/⑦）：PUT/DELETE 成功后平台 hub 会整组回收该 `slug` 的子进程，
+> 下一次调用用新凭据（或新 manifest）起新进程；正在跑的那一次调用会以 `mcp_unreachable` 失败。
+> 条目 manifest 更新（`PUT /api/admin/market/items/:id`）同样触发失效。
+> **失效失败只记 warn**（凭据/条目已写成功，不把 200 变 500）：失效是「安全方向」的收尾，不能把已写成功的请求回成失败；降级事实留给管理面 health 看。
+
 - 审计：写 `admin.mcp_credential_rotated` / 删 `admin.mcp_credential_revoked`，`target: capability:<slug>`，
   `details` 只有 `{slot, set}`，**绝不含值**（连长度都不记）。
 - 值长度 `1..4096`；空串/非字符串/超长 ⇒ `400 validation_failed`（`details.field=value`）。
@@ -3878,6 +3892,16 @@ markdown 渲染器，`null` 会渲染成字面量 "null"）。`slug` 形状不�
 
 `tools_cache` 的用途有两个：`deferred` 档让模型先「按需检索」到工具名再调网关；管理台/用户面显示
 「这个 server 有几个工具、分别叫什么」。它是**缓存**（可被下一次 `list` 覆盖），不是真相源。
+
+> **issue #981 ⑤（`recordToolsCache` 的并发语义）**：`manifest` 里新增单调计数器 `tools_cache_gen`
+> （由 `to_jsonb(int)` 写入 ⇒ 存的是 **JSON 数字**，读时靠 `manifest->>'tools_cache_gen'` 取成文本；缺省视为
+> `0`）。该表达式对脏值安全：非 1..9 位十进制（手改/历史污染）一律当 `0`（+1 ⇒ `1`），不让 `::int` 在库侧
+> 抛 22P02/22003 把回填变成 500。hub 惰性回填在 `listTools` **之前**读代号，写时带脏值安全的 CAS 谓词
+> `WHERE CASE WHEN … ~ '^[0-9]{1,9}$' THEN … ELSE '0' END = $expected` 且 SET 里 +1；代号已变 ⇒ 放弃写
+> （`{written:false, reason:'stale'}`，不抛），避免旧结果覆盖新结果（先提交的赢）。
+> ⚠ **`reason:'stale'` 只出现在回填（带代号、走 CAS）路径**。本端点（runner 主动上报）**不传代号**，
+> 走**无条件写但仍 +1**（让后续回填的 CAS 正确失效），因此**永远不会返 `stale`**；条目不存在仍是 `notFound`（404）。
+> 响应体新增 `written`（仅回填落空时附 `reason`）；旧调用方只用 `slug`/`tools` 时不受影响（additive）。
 
 - 鉴权：per-container token（`X-Station-Token`，与其它 `/api/internal/*` 同一条中间件）；
   **FDE 身份只从 token 推出**，不接受 query/body 指定 ⇒ 拿不到别人的槽值。
@@ -3906,6 +3930,7 @@ markdown 渲染器，`null` 会渲染成字面量 "null"）。`slug` 形状不�
 | 未安装 / `enabled=false` / 条目非 `published` / `kind≠mcp` / 容器身份缺 `fde_name` | `403` | `capability_policy_denied`（附 `reason`） |
 | `slug` 非法 / `tool` 缺失 | `400` | `validation_failed`（HttpError 信封，不是 `ok:false` 形状） |
 | 上游挂了 / 必填凭据缺 / 坏响应 | `502` | `mcp_unreachable` / `mcp_credential_missing` / `mcp_bad_response` |
+| 单帧超过 32 MiB（server 不吐换行）⇒ 进程被回收 | `502` | `mcp_frame_too_large` |
 | 上游超时 | `504` | `mcp_call_timeout` |
 | 崩溃重启退避窗口内 | `429` | `mcp_backoff` |
 | hub 已关闭 | `503` | `mcp_hub_closed` |
@@ -4345,7 +4370,7 @@ DTO 的 `effectiveText` / `templateBytes` 仍用 `example`（那是给人看的�
 | `auth.pending_token_ttl_seconds` | `PENDING_TOKEN_TTL_SECONDS` | 整数 `1..3600` 秒（默认 `120`；**`0` 非法**：签发即过期的待决令牌） | `hot` | 登录第二步签发待决令牌 / 邮箱码重发时现读（`http.js` 的 `expires_in` 与落库 `ttlSeconds` 同一请求共用一次） |
 | `auth.session_renew_interval_seconds` | `SESSION_RENEW_INTERVAL_SECONDS` | 整数 `1..86400` 秒（默认 `3600`；>1 天滚动续期名存实亡） | `hot` | `/api/me` 续期时现读（算 `renewIntervalMs`） |
 | `auth.max_password_length` | `MAX_PASSWORD_LENGTH` | 整数 `1..4096` 字符（默认 `256`；下界 1 = 代码只校非空+≤上限、无最小长度常量；上界护 scrypt 代价） | `hot` | 登录 / 建用户 / 改密时现读（喂 `admin.validatePassword`） |
-| `auth.max_login_length` | `MAX_LOGIN_LENGTH` | 整数 `1..512` 字符（默认 `128`；login 进限流键/主机名种子 ⇒ 封顶防哈希内存面） | `hot` | 登录 / 建用户时现读（喂 `admin.validateLogin`） |
+| `auth.max_login_length` | `MAX_LOGIN_LENGTH` | 整数 `1..512` 字符（默认 `128`；login 进限流键与 `otpauth` label ⇒ 封顶防哈希内存面；预览主机名首段取 `fde_name`（`admin.js` 的开户逻辑 + 路由），**不由 login 决定**） | `hot` | 登录侧 `http.js` 现读（登录第一步的长度校验）、建用户侧 `admin.js#createUser` 内联长度校验（**没有**独立的 `validateLogin` 函数） |
 | `delegate.max` | `ERIX_DELEGATE_MAX` | 整数 `1..8` 路（默认 `2`；`0` 非法：关掉 delegate 是 `ERIX_DELEGATE_ENABLED` 的活） | `restart` | **每建一个 FDE 容器**时现读（`provisioner.js#buildContainerConfig` 把它写进容器 env，容器内的 runner 读它）⇒ 只影响之后新建的容器，**已在跑的容器要重建才生效** |
 | `delegate.child_rounds` | `ERIX_DELEGATE_CHILD_ROUNDS` | 整数 `1..32` 轮（默认 `8`；`0` 非法：子 run 派出去就是立刻结束） | `restart` | 同上：建容器时现读并注入容器 env ⇒ 只影响之后新建的 FDE 容器，已在跑的容器要重建才生效 |
 | `delegate.child_timeout_ms` | `ERIX_DELEGATE_CHILD_TIMEOUT_MS` | 整数 `1000..240000` 毫秒（默认 `240000`；**上界必须 < agentd 的 300s watchdog**：子 run 执行期父 worker 靠子的心跳刷 `lastIpcAt`，预算超过 watchdog 而心跳没来 ⇒ 父 worker 被 SIGKILL 并**重放整条命令**，#288） | `restart` | 同上：建容器时现读并注入容器 env ⇒ 只影响之后新建的 FDE 容器，已在跑的容器要重建才生效 |
@@ -6327,6 +6352,8 @@ Response `200`:
 
 Removes all stored credential lines for the exact host from the platform credential file (and the legacy home file if the host still has a line there), leaving other hosts intact; the platform file remains present even when empty. Response `200` is `{ "host": "github.com", "deleted": true }`. Audit details contain the host and deletion result, never token text.
 
+When the deletion would take the **last active administrator** out of the active-admin set (a credential line is actually removed and the account behind it is `role='admin' AND status='active'` with no other active admin), the endpoint returns `409 last_admin` with `details={userId, host}` (`code='last_admin'`, issue #1001). The rejection is decided **before** the file write and the audit insert, so a rejected request leaves the credential file **and** the audit log untouched (`users.status` is unchanged either way — the authoritative check runs inside the same transaction as the guarded `UPDATE`).
+
 ## 11. Admin Git host registry (issue #118)
 
 All routes require the existing `requireAdmin` authorization. `git_hosts.mode` is derived by the server; clients must not set it. `admin_key` is accepted only on create or when replacing the key, and responses contain only a masked value plus `admin_key_configured`. The key is never included in audit details. `provider='azure'` remains reserved in the database constraint but is rejected when creating a host. GitHub is supported in `per_fde_pat` mode: the platform cannot mint credentials for it, so each FDE supplies its own PAT, and configuring an `admin_key` on a GitHub host returns `400 admin_key_unsupported`. Enterprise-internal deployments can still use Gitea or GitLab with platform-minted credentials.
@@ -6350,6 +6377,8 @@ Returns `204` when deleted; returns `409 host_in_use` while `fde_git_accounts` r
 ### `POST /api/admin/fdes/:fdeName/provision`
 
 The JSON body may contain `git_host_id`. The selected provider is recorded in `containers.git_provider`. `minted` hosts provision an account and scoped token; token plaintext is written to the FDE `.git-credentials` file and never stored in the database. `per_fde_pat` hosts finish with `users.status='awaiting_credential'` until the administrator writes the FDE's PAT through the Git credential endpoint. The response includes `status` and `git_provider`.
+
+When the status alignment would take the **last active administrator** out of the active-admin set, the endpoint returns `409 last_admin` (`details.userId`, issue #1001) — the provision catch maps that code explicitly, so it is **not** swept into `500 provision_failed`. Side-effect state after such a rejection: `users.status` is unchanged (the guarded `UPDATE` is rolled back), while earlier steps of `onboardFde` (the IPAM network row, allocated in its own transaction, and the `containers` row) may already be committed — that shape is shared by **any** `onboardFde` failure and is not specific to `last_admin`; the reconcile loop converges on retry.
 
 ## 12. Admin user management (issues #128, #139)
 
@@ -6408,6 +6437,8 @@ With the default `false`, `totp_secret` is stored as `NULL`, the response contai
 
 If the requested `fde_name` belongs to a disabled user, this route reactivates that same `users` row instead of inserting another one and returns `"reactivated": true`; a normal insert returns `"reactivated": false`. Login, email, display name, password hash, and TOTP are updated from the request, `disabled_at` is cleared, and a login already owned by another row returns `409 login_conflict` with `details.field = "login"`. Old `login_sessions`, `login_pending`, and `api_tokens` are removed transactionally. The existing `fde_onboarding` workflow is reset to pending with all steps queued again, and `fde_git_accounts.remote_login` / `token_ref` are cleared so provisioning can reissue Git credentials. The historical `fde_offboarding` row remains. Reactivation is rejected with `409 user_offboarding` while an offboarding task is pending or running.
 
+**Login / email 占用唯一（#1011，迁移 0053）：大小写无关。** `POST` 建号与 `PATCH` 改号对 `login` / `email` 的占用检查走 SQL 侧 `lower(col) = lower($1)`，故 `login_conflict` / `email_conflict` 都是**大小写无关**的——库里已有 `eric` 时再建 `Eric` / `ERIC` 命中同一格，返回 `409 login_conflict`（`details.field = "login"`）；`email` 同理返回 `409 email_conflict`。库里**保留输入的原始大小写**（显示保真），归一化只在 SQL 侧做一份（写侧不预小写，否则与 PG 的 `lower()` 不一致会造出「登不进去」的账号）。「不同人共用同一 email」仍不允许（唯一性保留，只是变成大小写无关）。`email` 为 `NULL` 的账号**可有多行**（Postgres 唯一约束/唯一索引都不管 `NULL`，多个无邮箱账号不互斥）。唯一性载体见 `docs/data/model.md` §1.1（表达式唯一索引 `users_login_lower_ux` / `users_email_lower_ux`）。
+
 Reactivation starts a new provisioning pass for the retained identity, including container recreation, LLM binding/key restoration, and Git credential delivery. For a reused Gitea account, the platform first proves ownership: a name collision only shows the login is taken, so the account is touched only when it is platform-owned — that is, either the local `fde_git_accounts.remote_login` ledger owns the login **or** provisioning carries a prior `token_ref` from the platform's own ledger (a reactivation clears `remote_login`/`token_ref` but hands the old `token_ref` back as `previousTokenRef`, and a re-mint after a lost credential line carries `lostTokenRef`) — and the account's `email` matches the platform mint marker `station-<hex>@users.invalid` and `is_admin` is not true. Any failing check raises `git_login_not_platform_owned` **with no write requests issued** and tells the operator to supply a PAT through `per_fde_pat` instead. This code is not itself an HTTP response code: the create route has already returned `201` plus the onboarding status, so the failure surfaces as a failed onboarding step rather than a synchronous `409`; when the same provisioning path is driven synchronously through `POST /api/admin/fdes/:name/provision`, `http.js` maps the error to `500 provision_failed`. When ownership holds, Station resets the password, sets `prohibit_login=false`, lists tokens with the new password, then deletes the token whose id matches the prior `token_ref` **and** sweeps any remaining `erix-station-*` token before minting a replacement (Gitea's delete endpoint addresses tokens by name, so each id is resolved through that listing). The prefix sweep runs **only after** the ownership gate has passed — it is required because Gitea 1.27.2 reactivates old tokens once login is unprohibited, and is safe because the gate just proved every `erix-station-*` token on the account is platform-minted. Tokens that are neither the `token_ref` nor `erix-station-*` (e.g. a human's own token) are retained.
 
 ### `PATCH /api/admin/users/:id`
@@ -6421,6 +6452,8 @@ Accepts one or more of `display_name` (trimmed; blank falls back to `login`), `e
 - **与 UPDATE 同一条 SQL**：「还有没有别人」是写在 `UPDATE ... WHERE` 里的谓词（数 `role='admin' AND status='active'` 且排除目标行自己），不是「先 SELECT 数一遍再 UPDATE」——先查后改在并发下会让两个各自降级一名 admin 的请求双双通过。
 - **显式确认位 `confirm_last_admin`**（纯增量：旧客户端不传 ⇒ 行为一字不变）：`true` 放行，并在成功之后另落一行审计 `admin.user_last_admin_confirmed`（`details` = `{confirm_last_admin: true, remaining_active_admins: 0, role, status}`，存量数取**更新之后**的事实，因此「带了确认位但本来就没拦住」不会写假台账）。只认真布尔：`false` 等于没确认（该拦照拦），`'true'` / `1` / `null` ⇒ `400 validation_failed` + `details.field="confirm_last_admin"`。库里还有第二名 active admin 时**不多要**确认位，也不写那一行审计。`role` 的值域校验行为不变（`role: "root"` 仍是 `400 validation_failed` + `details.field="role"`）。
 - **自降级/自停用不可用确认位豁免（#648 D）**：`actor` 就是目标本身时，把最后一名 active admin 改成非 admin 或非 active ⇒ 即便带 `confirm_last_admin: true` 也照样 `409 last_admin`（`details.field` 同口径），文案改为「不能把自己降级」。理由：降完再没人能把自己升回管理台，确认位救不了。错误码仍**复用 `last_admin`**（与「另一名 admin 处置最后一名」共用一条判据与同一码，不为 D 新增码），仅文案按 self / 非 self 分支；`confirm_last_admin: true` 的放行 + `admin.user_last_admin_confirmed` 审计只对**非 self**（另一名 actor，例如 DBA 直接改 status 的形状）有效。
+- **也覆盖 git-credential / provisioner / offboarding 三条自动写路径（issue #1001）**：除上面两条管理台入口外，还有三条自动写路径同样会把用户移出 active admin 集合（其中 git-credential 那条**同时是管理端点的后端**，另两条是后台流程）；它们现已接入与上面**同一把**事务级 advisory 锁 + 同一条 `UPDATE ... WHERE` 护栏（绝不另起新锁键），**取锁次序也与管理台同序**（先取目标行 `... FOR UPDATE`、再取 `pg_advisory_xact_lock`——反着来会与 `updateUser`/`deleteUser` 互等成死锁环），触发时同样以 `code='last_admin'` / `httpStatus=409` 抛出（`details.userId`）、目标行**一格不落库**（status 保持 `active`）：`git-credential.js` 的 `updateAssignedAccount`（撤销/未配置凭据 active→awaiting_credential）、`provisioner.js` 的 `onboardFde`（对齐 git 状态 active→awaiting_credential）、`offboarding.js` 的 `disableUser`（下线流水置 disabled）。HTTP 侧的口径不一样：**git-credential 那条是管理端点 `DELETE /api/admin/fdes/:name/git-credential?host=…` 的后端**（`http.js:2086-2129`，`GitCredentialError.httpStatus` 直穿 ⇒ 就是 `409 last_admin`）；provisioner 那条由 `POST /api/admin/fdes/:name/provision` 的 catch **专支映射成 `409 last_admin`**（不会被扫成 `500 provision_failed`）；offboarding 那条是后台 step 机，没有 HTTP 响应，只把该步置 `failed` + `last_error`。
+  被拒后的副作用状态要分开看，别笼统写成「什么都没变」：`users.status` 这一格**一定不变**（护栏 UPDATE 在同事务里回滚）；`DELETE …/git-credential` 把 last-admin 预判提到了文件删除与审计**之前**，所以被拒时凭据文件与审计日志也都不动；而 `POST …/provision` 被拒时，`onboardFde` 更早的步骤（IPAM 网络分配、`containers` 行）**可能已经提交**——那是**任何** `onboardFde` 失败都有的既有形状（不是 `last_admin` 特有），残留由对账循环收敛。
 
 **`file_upload_enabled`（#472 片 A，issue #472）**：非布尔（`'true'` / `1` / `null`）⇒ `400 validation_failed` + `details.field: "file_upload_enabled"`。它**只能在这里打开**：`POST /api/admin/users`（开户）**不接受**该入参，开户一律 `false`（开户是批量/脚本路径，多一个可选参数就多一条「脚本写错把上传开给所有人」的路）。⚠ **重新开户 = 重新授权**：同名 disabled 行被重新开户时（§12 `POST /api/admin/users` 的 UPDATE 分支）本列被**显式清零**，不继承上一个任期的权限（否则「曾开过上传 → 停用 → 再开户」会静默保留写盘能力）。服务端下发的 user DTO 里该键恒为布尔；管理台对**缺键**（旧后端 / 读不到）显示「未知」并禁用保存，不折叠成「已关闭」。
 

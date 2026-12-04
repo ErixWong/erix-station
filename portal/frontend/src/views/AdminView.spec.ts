@@ -4,6 +4,7 @@ import { createPinia, setActivePinia } from 'pinia';
 import { createMemoryHistory } from 'vue-router';
 import App from '../App.vue';
 import { createAppRouter } from '../router';
+import { useSiteStore } from '../stores/site';
 import { useAdminStore, type AdminUser } from '../stores/admin';
 import { useAuthStore } from '../stores/auth';
 import { i18n, setLocale } from '../i18n';
@@ -94,12 +95,17 @@ function defaultHandler(url: string): Response {
   return jsonResponse(404, { error: { code: 'not_found', message: 'not found' } });
 }
 
+/** 两面严格隔离后 admin UI 只在管理台 host 渲染：测试假装地址栏与站点都指向管理台。 */
+const ADMIN_ORIGIN = 'https://admin.test';
+
 async function mountAdmin(path = '/admin/users', extra?: Handler) {
   const pinia = createPinia();
   setActivePinia(pinia);
   const fetchFn = fetchMock(extra ?? (() => undefined));
   vi.stubGlobal('fetch', fetchFn);
-  const router = createAppRouter(createMemoryHistory());
+  useSiteStore().info = { adminBaseUrl: ADMIN_ORIGIN };
+  const router = createAppRouter(createMemoryHistory(), { currentOrigin: () => ADMIN_ORIGIN });
+
   await router.push(path);
   await router.isReady();
   expect(router.currentRoute.value.path).toBe(path === '/admin' ? '/admin/users' : path);
@@ -157,7 +163,9 @@ describe('Admin console routing and layout', () => {
       expect(wrapper.find('a[aria-current="page"]').text()).toBe('LLM 管理');
 
       wrapper.unmount();
-      const refreshedRouter = createAppRouter(createMemoryHistory());
+      useSiteStore().info = { adminBaseUrl: ADMIN_ORIGIN };
+      const refreshedRouter = createAppRouter(createMemoryHistory(), { currentOrigin: () => ADMIN_ORIGIN });
+
       await refreshedRouter.push('/admin/llm');
       await refreshedRouter.isReady();
       const refreshed = mount(App, { global: { plugins: [pinia, refreshedRouter, i18n] }, attachTo: document.body });
@@ -1777,7 +1785,6 @@ describe('AdminView · FDE 用户', () => {
     await flushPromises();
     expect(wrapper.get('h1').text()).toBe('FDE Station Admin Console');
     expect(wrapper.get('header').text()).toContain('root (admin / alice)');
-    expect(wrapper.get('header').text()).toContain('← Back to workbench');
     expect(wrapper.find('a[aria-current="page"]').text()).toBe('User management');
     wrapper.unmount();
   });

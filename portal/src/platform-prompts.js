@@ -48,7 +48,8 @@ import {
   AGENTS_MD_EXAMPLE_FDE_NAME,
 } from './materializer.js';
 import { enqueueMaterializeChange } from './outbox.js';
-import { TITLE_SYSTEM_PROMPT } from './title-llm.js';
+import { TITLE_SYSTEM_PROMPT, titleSystemPromptFor } from './title-llm.js';
+import { normalizeUserLocale } from './db.js';
 import { FDE_NAME_RE } from './projects.js';
 
 /**
@@ -334,19 +335,92 @@ async function loadResolved({ pool, log, timeoutMs } = {}) {
   return { resolved: resolveFromRow(row, { readError: error, timedOut }), row };
 }
 
+// ---------------------------------------------------------------------------
+// 属主语言（issue #1008 方案 A：只翻平台内置默认文本）
+//
+// 选语言的**唯一依据**是属主账号的 `users.locale`（迁移 0048；写侧归一见 `db.js#normalizeUserLocale`）。
+// 两个入口分别服务两块内置文本：会话命名提示词按**会话属主 id** 取，`~/AGENTS.md` 按**工位属主**
+// （按 `fde_name` 查）取。
+//
+// 为什么不自己再写一份归一：值域与「怎么折」已经由 `normalizeUserLocale` 定死（`en`/`en-US`/`en_GB` ⇒
+// `en`；`zh*` ⇒ `zh-CN`；其余 ⇒ 非法），这里再手抄一份就是长出第二个会过期的真相源。
+// 这里只补它没管的那两格：**无行**与**非法值**都归成 `null`，由调用方落回 `zh-CN`（= 今天的行为）。
+//
+// 超时/抛错一律 `null`（与 `resolveEffectiveTitlePrompt` 既有的「永不抛」契约一致）：语言只是文案开关，
+// 它读不到时最坏的后果是「文案不是你要的那门语言」，不是「改名/物化挂了」。日志只留 debug：
+// 这条读取在**每次改名、每次物化**的路径上，一个没设语言的库不该把日志刷满（口径同读超时）。
+// 故这两个函数**永不抛**，也不区分「无行」与「查失败」——两者落到的都是中文，分开没有可动作的差别。
+//
+// 模块内部工具，**不导出**：调用方只有本文件的三个解析入口（`resolveEffectiveTitlePrompt` /
+// `resolveEffectiveAgentsMd` / `getEffectiveAgentsMd`）与 `toPlatformPromptsDto` 的 locale 入参；
+// 导出去会让 `http.js` 自己拼「先查语言再渲染」的两步，而这两步的顺序只该有一份。
+// ---------------------------------------------------------------------------
+
+const USER_LOCALE_BY_ID_SQL = 'SELECT locale FROM users WHERE id = $1';
+const USER_LOCALE_BY_FDE_SQL = 'SELECT locale FROM users WHERE fde_name = $1 AND fde_name IS NOT NULL';
+
+/** 一行查询结果 → 归一化语言；无行 / `NULL` / 脏值 ⇒ `null`（调用方落回 `zh-CN`）。 */
+function localeOfRow(rows) {
+  const raw = rows?.[0]?.locale;
+  if (raw == null) return null;
+  const normalized = normalizeUserLocale(raw);
+  return normalized.ok ? normalized.value : null;
+}
+
+/** 两个入口共用的读取体：抛错与超时都折成 `null`，永不抛。 */
+async function readOwnerLocale(pool, sql, arg, { log = console, timeoutMs = readTimeoutMs({ log }) } = {}) {
+  let result;
+  try {
+    result = await withReadTimeout(pool.query(sql, [arg]), timeoutMs);
+  } catch (err) {
+    log?.debug?.(
+      `[platform-prompts] 读属主语言（${sql === USER_LOCALE_BY_FDE_SQL ? 'fde_name' : 'user id'}=${arg}）失败`
+      + ` ⇒ 内置文本落中文（${err?.code ?? err?.message ?? err}）`,
+    );
+    return null;
+  }
+  if (result === READ_TIMEOUT) {
+    log?.debug?.(`[platform-prompts] 读属主语言超过 ${timeoutMs}ms 未返回 ⇒ 内置文本落中文`);
+    return null;
+  }
+  return localeOfRow(result?.rows);
+}
+
+/** 属主语言：读不到 / 无行 / 脏值 ⇒ null（调用方落回 zh-CN）。永不抛。 */
+async function ownerLocaleOfUser(pool, userId, { log, timeoutMs } = {}) {
+  if (userId == null || userId === '') return null;      // 没传属主 ⇒ 不查库（既有调用点零额外查询）
+  return readOwnerLocale(pool, USER_LOCALE_BY_ID_SQL, userId, { log, timeoutMs });
+}
+
+/** 工位属主语言（按 `fde_name` 查）：读不到 / 无行 / 脏值 ⇒ null。永不抛。 */
+async function ownerLocaleOfFde(pool, fdeName, { log, timeoutMs } = {}) {
+  if (typeof fdeName !== 'string' || fdeName === '') return null;
+  return readOwnerLocale(pool, USER_LOCALE_BY_FDE_SQL, fdeName, { log, timeoutMs });
+}
+
 /**
  * materializer 用：该工位这一份 `~/AGENTS.md` 的**生效文本**与它的两个输入。
  * 返回 `addendum` / `override` 是给 `buildFilePlan()` 传的（渲染本身由 `materializer.js` 做，
  * 它才是模板的真相源；`text` 是同一份渲染的结果，给 DTO / 单测 / 排障看）。
  */
 export async function resolveEffectiveAgentsMd({
-  pool, fdeName = AGENTS_MD_EXAMPLE_FDE_NAME, log, timeoutMs,
+  pool, fdeName = AGENTS_MD_EXAMPLE_FDE_NAME, locale, log, timeoutMs,
 } = {}) {
   const { resolved } = await loadResolved({ pool, log, timeoutMs });
+  // #1008：没显式传 locale ⇒ 按工位属主的 `users.locale` 选内置文本（读不到 / 脏值 ⇒ 中文 = 今天行为）。
+  // 这个 locale 必须**随返回值一起出去**：`buildFilePlan` 才是真写盘那一层，它只能从 `platformPrompts`
+  // 拿到语言（否则盘上那份永远是中文模板，而 `text` 只是预览/排障用的那一份）。
+  const effectiveLocale = locale ?? (await ownerLocaleOfFde(pool, fdeName, { log, timeoutMs })) ?? 'zh-CN';
   return {
     ...resolved,
     fdeName,
-    text: renderHomeAgentsMd({ fdeName, addendum: resolved.addendum, override: resolved.override }),
+    locale: effectiveLocale,
+    text: renderHomeAgentsMd({
+      fdeName,
+      addendum: resolved.addendum,
+      override: resolved.override,
+      locale: effectiveLocale,
+    }),
   };
 }
 
@@ -354,28 +428,35 @@ export async function resolveEffectiveAgentsMd({
  * 改名链路用：**下一次改名**就吃到新值（每次现读、无缓存）。
  * `''` = 用内置 `TITLE_SYSTEM_PROMPT` ⇒ `text` 直接给成内置值，调用方只管把它当 system 发出去
  * （提示词**不是守卫**：落库前仍然 `sanitizeTitle`，那条口径在本单零改动）。
+ *
+ * #1008：内置那份**按会话属主的 `users.locale` 选语言**（`userId` 入参）——`'en'` ⇒ 英文内置，
+ * `null`/脏值/读不到/**不传 `userId`** ⇒ 中文内置（逐字节等于今天）。管理员覆写非空时
+ * `text` 就是库里那份原文，**语言不参与**（逐字节照搬）。
+ * 多付的代价是至多一条 `SELECT locale`；不传 `userId` 时一条都不付（既有调用点形状不变）。
  */
-export async function resolveEffectiveTitlePrompt({ pool, log, timeoutMs } = {}) {
+export async function resolveEffectiveTitlePrompt({ pool, userId, log, timeoutMs } = {}) {
   const { resolved } = await loadResolved({ pool, log, timeoutMs });
   const isDefault = resolved.titlePrompt === '';
+  // 只在要用内置时才去读语言：管理员覆写了就不看语言，那条 SELECT 也不发。
+  const locale = isDefault ? await ownerLocaleOfUser(pool, userId, { log, timeoutMs }) : null;
   return {
     source: resolved.source,
     reason: resolved.reason,
     isDefault,
-    text: isDefault ? TITLE_SYSTEM_PROMPT : resolved.titlePrompt,
+    text: isDefault ? titleSystemPromptFor(locale) : resolved.titlePrompt,
   };
 }
 
 /** 管理台 DTO（契约 §6 那个形状；键名 camelCase）。`reason` 是 additive 的排障位。 */
-export function toPlatformPromptsDto({ resolved, row = null }) {
+export function toPlatformPromptsDto({ resolved, row = null, locale = 'zh-CN' }) {
   // ★ `__budget` 是**写侧闸要用那份**（标识行按最长合法工位名），不是下面预览那一份：
   //   单测要钉的是「送进 SQL 的常量是哪一份」，拿预览那份当 `__budget` 就把这件事自证了。
   const budget = agentsMdGateRenderBudget();
   // 下面三份文本/字节是**给人看的预览** ⇒ 用示例名 `example`（契约 §6）；与写侧闸用哪份预算是两件事。
   const effectiveText = renderHomeAgentsMd({
-    fdeName: AGENTS_MD_EXAMPLE_FDE_NAME, addendum: resolved.addendum, override: resolved.override,
+    fdeName: AGENTS_MD_EXAMPLE_FDE_NAME, addendum: resolved.addendum, override: resolved.override, locale,
   });
-  const templateText = renderHomeAgentsMd({ fdeName: AGENTS_MD_EXAMPLE_FDE_NAME });
+  const templateText = renderHomeAgentsMd({ fdeName: AGENTS_MD_EXAMPLE_FDE_NAME, locale });
   return {
     addendum: {
       text: resolved.addendum,
@@ -397,7 +478,7 @@ export function toPlatformPromptsDto({ resolved, row = null }) {
     titlePrompt: {
       text: resolved.titlePrompt,
       isDefault: resolved.titlePrompt === '',
-      defaultText: TITLE_SYSTEM_PROMPT,
+      defaultText: titleSystemPromptFor(locale),
       maxBytes: TITLE_PROMPT_MAX_BYTES,
       bytes: utf8Bytes(resolved.titlePrompt),
     },
@@ -422,9 +503,9 @@ export function toResponseDto(dto) {
 }
 
 /** `GET /api/admin/prompts`。表不存在 / 读失败也回 200（配置面坏了不该让这一页白屏）。 */
-export async function getPlatformPrompts({ pool, log = console } = {}) {
+export async function getPlatformPrompts({ pool, locale = 'zh-CN', log = console } = {}) {
   const { resolved, row } = await loadResolved({ pool, log });
-  return toResponseDto(toPlatformPromptsDto({ resolved, row }));
+  return toResponseDto(toPlatformPromptsDto({ resolved, row, locale }));
 }
 
 /**
@@ -533,7 +614,10 @@ export async function enqueueMaterializeForAllFdes({ pool, log = console } = {})
  * @throws {PlatformPromptsError} `400 validation_failed`（形状/越界/渲染超限，**都不落库**）
  *   / `500 internal`（写了却没审计 = 有人把 `aud` 改成可跳过的形状）。
  */
-export async function updatePlatformPrompts({ pool, field, text, actorId = null, log = console } = {}) {
+export async function updatePlatformPrompts({ pool, field, text, actorId = null, log = console,
+  // 响应 DTO 里「内置默认文本」按请求语言渲染（issue #1008）；默认中文 = 今天行为。
+  locale = 'zh-CN',
+} = {}) {
   const spec = PROMPT_FIELDS[field];
   if (!spec) fail('field', `未知字段：${String(field)}（只支持 addendum / agentsMd / titlePrompt）`, undefined, `unknown field: ${String(field)} (only addendum / agentsMd / titlePrompt are supported)`);
   const value = cleanTextField(field, { text });
@@ -601,7 +685,7 @@ export async function updatePlatformPrompts({ pool, field, text, actorId = null,
     agents_md_override: row.agents_md_override,
     title_prompt: row.title_prompt,
   }, {});
-  const dto = toResponseDto(toPlatformPromptsDto({ resolved, row }));
+  const dto = toResponseDto(toPlatformPromptsDto({  resolved, row, locale }));
   // `title-prompt` 不涉物化 ⇒ 不入队（`materializeEnqueued` 恒 0，键仍在：前端只有一套形状）。
   const materializeEnqueued = spec.materialize
     ? await enqueueMaterializeForAllFdes({ pool, log })

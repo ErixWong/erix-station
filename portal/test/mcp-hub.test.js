@@ -21,7 +21,7 @@ import { spawnSync } from 'node:child_process';
 import test, { afterEach } from 'node:test';
 
 import {
-  DENY_REASONS, HUB_ERRORS, HTTP_STATUS_FOR_HUB_ERROR, STDIO_ENV_ALLOWLIST,
+  DENY_REASONS, HUB_ERRORS, HTTP_STATUS_FOR_HUB_ERROR, STDIO_ENV_ALLOWLIST, MCP_MAX_FRAME_BYTES,
   authorizeMcpCall, buildStdioEnv, createMcpHub, credFilePath, readSlotCredentials,
   redactValues, resolveCredsDir,
 } from '../src/mcp-hub.js';
@@ -918,4 +918,242 @@ test('#981③ listTools 排队过期同样不发帧，且写入 lastErrorCode', 
   const r1 = await p1;
   assert.ok(r1.ok, `第一条（期限 5000 ms）必须成功，实际 ${JSON.stringify(r1)}`);
   assert.equal(readCounter(counter), 1, 'listTools 排队过期那一帧不得发出，假 server 仍只收到 1 个 tools/call');
+});
+
+// ---------------------------------------------------------------------------
+// #981② 主动失效常驻进程 `hub.invalidate(slug)`：三格。
+// ---------------------------------------------------------------------------
+test('#981② invalidate：ready 后失效 ⇒ 下一次调用起新进程', async () => {
+  const root = mkTmp('t981-2a');
+  const counter = counterPath(root);
+  const pool = new HubFakePool({ items: [mcpItem({ flags: ['--counter', counter] })] });
+  const hub = trackedHub({ pool, credsDir: credDirWith(), callTimeoutMs: 5000, closeGraceMs: 20 });
+
+  // 前置：先起一个常驻进程（假 server 持久计数到 1）。
+  await hub.callTool({ slug: 'acme-search', tool: 'echo', args: { q: 'a' } });
+  const pid1 = hub.health('acme-search').pid;
+  assert.ok(Number.isInteger(pid1) && pid1 > 0, `前置：第一次调用后应有 pid，实际 ${String(pid1)}`);
+  assert.equal(hub.health('acme-search').state, 'ready');
+  assert.equal(readCounter(counter), 1);
+
+  // 失效 ⇒ 整组回收；返回体是 `{invalidated:true, state:'idle'}`（killChild 内部 resetChild）。
+  const res = await hub.invalidate('acme-search');
+  assert.deepEqual(res, { invalidated: true, state: 'idle' },
+    `invalidate 应报已回收且重置为 idle，实际 ${JSON.stringify(res)}`);
+  assert.equal(hub.health('acme-search').pid, undefined, '失效后条目已重置，health 不应再有 pid');
+
+  // 下一次调用重新 spawn ⇒ 新 pid；持久计数变 2（证明是新进程，内存计数归零但文件累计）。
+  await hub.callTool({ slug: 'acme-search', tool: 'echo', args: { q: 'b' } });
+  const pid2 = hub.health('acme-search').pid;
+  assert.ok(Number.isInteger(pid2) && pid2 > 0, `失效后应重新 spawn，实际 pid=${String(pid2)}`);
+  assert.notEqual(pid2, pid1, `必须换新进程（pid1=${String(pid1)} pid2=${String(pid2)}）`);
+  assert.equal(readCounter(counter), 2, '新进程重新 spawn，持久计数应为 2');
+});
+
+test('#981② invalidate 幂等：不存在的 slug ⇒ {invalidated:false,state:absent}，不抛', async () => {
+  const pool = new HubFakePool({ items: [mcpItem()] });
+  const hub = trackedHub({ pool, credsDir: credDirWith(), callTimeoutMs: 5000, closeGraceMs: 20 });
+
+  const res = await hub.invalidate('nope');
+  assert.deepEqual(res, { invalidated: false, state: 'absent' },
+    `不存在的 slug 必须幂等返回 absent，实际 ${JSON.stringify(res)}`);
+});
+
+test('#981② invalidate：条目存在但无子进程 ⇒ {invalidated:false}，不抛', async () => {
+  const root = mkTmp('t981-2c');
+  const counter = counterPath(root);
+  // 必需凭据缺失 ⇒ startLocked 在 spawn 前抛 CREDS_MISSING ⇒ 条目已在册但 child 从未起来。
+  const pool = new HubFakePool({
+    items: [mcpItem({ slots: [{ name: 'API_TOKEN', inject: 'env', required: true }], flags: ['--counter', counter] })],
+  });
+  const hub = trackedHub({ pool, credsDir: credDirWith(), callTimeoutMs: 5000, closeGraceMs: 20 });
+
+  await assert.rejects(() => hub.callTool({ slug: 'acme-search', tool: 'echo', args: {} }),
+    (err) => err.code === HUB_ERRORS.CREDS_MISSING);
+  assert.equal(hub.health('acme-search').pid, undefined, '缺凭据未 spawn，条目应无 pid');
+
+  const res = await hub.invalidate('acme-search');
+  assert.equal(res.invalidated, false, `无子进程不得报 invalidated:true，实际 ${JSON.stringify(res)}`);
+  assert.notEqual(res.state, 'absent', '条目已在册（非 absent）');
+  assert.equal(readCounter(counter), 0, '失效一个没子进程的条目不得起任何上游进程');
+});
+
+// 评审必修①：回收（killChild 的宽限窗口）与并发调用交错时，旧回收必须只打**本代** child，
+// 且新调用在 `ensureReadyLocked` 里必须**等回收结束**——否则会误毁新一代的管道、把条目置空 ⇒ 孤儿。
+// 断言只看**行为**（成功/失败 + counter），不碰内部字段。
+test('#981②评审 回收窗口内并发调用不得毁掉新一代（不留孤儿、无重复 spawn）', async () => {
+  const root = mkTmp('t981-2r1');
+  const counter = counterPath(root);
+  const pool = new HubFakePool({ items: [mcpItem({ flags: ['--counter', counter] })] });
+  const hub = trackedHub({ pool, credsDir: credDirWith(), callTimeoutMs: 5000, closeGraceMs: 60 });
+
+  // 前置：先起一个常驻进程，记下第一代 pid 与一次成功。
+  await hub.callTool({ slug: 'acme-search', tool: 'echo', args: { q: 'a' } });
+  const pid1 = hub.health('acme-search').pid;
+  assert.ok(Number.isInteger(pid1) && pid1 > 0, `前置应有 pid，实际 ${String(pid1)}`);
+  let successes = 1;
+
+  // 回收进行中（不 await）就紧接一次调用：它排在回收的宽限窗口里。
+  const pInv = hub.invalidate('acme-search');
+  const pCall = hub.callTool({ slug: 'acme-search', tool: 'echo', args: { q: 'b' } });
+  const invSettled = await pInv.then(() => 'ok', (e) => e);
+  assert.equal(invSettled, 'ok', `invalidate 自身不应抛，实际 ${String(invSettled?.message ?? invSettled)}`);
+  const callSettled = await pCall.then(() => { successes += 1; return 'ok'; }, (e) => e);
+  assert.equal(callSettled, 'ok', `窗口内的并发调用必须成功（回收窗口已保护），实际 ${String(callSettled?.message ?? callSettled)}`);
+
+  // 再来一次：应复用刚起来的新一代（不重复 spawn）。
+  await hub.callTool({ slug: 'acme-search', tool: 'echo', args: { q: 'c' } });
+  successes += 1;
+
+  const h = hub.health('acme-search');
+  assert.ok(Number.isInteger(h.pid) && h.pid > 0, `失效后应有一个活的新一代，实际 ${JSON.stringify(h)}`);
+  assert.notEqual(h.pid, pid1, `必须已换成新一代进程（pid1=${String(pid1)} 现=${String(h.pid)}）`);
+  // 行为判据一：持久计数 == 成功调用次数（多出来即孤儿多接了一次上游）。
+  assert.equal(readCounter(counter), successes,
+    `持久计数必须等于成功调用次数（${successes}），实际 ${String(readCounter(counter))}`);
+  // 行为判据二（真正的区分量）：假 server **每个新进程第一次收到调用时**写 `call=1 `（进程内计数从 0 起）。
+  // 定态：第一代(call1) + 新一代(pCall 起、call3 复用) = **恰好 2 个新进程** ⇒ 恰 2 行 `call=1 `。
+  // 旧 bug（无失效闸）会在宽限窗口里多 spawn 一代 ⇒ 出现第 3 行 `call=1 `（孤儿重复 spawn）。
+  const freshStarts = fs.readFileSync(counter, 'utf8').split('\n').filter((x) => x.startsWith('call=1 ')).length;
+  assert.equal(freshStarts, 2, `必须恰好两代进程（旧代 + 新一代），多出一代即宽限窗口里的孤儿重复 spawn，实际 ${String(freshStarts)}`);
+});
+
+// 评审必修②：取锁前读到的 spec 可能已过期（排队期间 manifest 被改）；取锁后必须按**代际**重读，
+// 别拿排队前的旧 args 去 spawn。本格钉的是「排队那半」：一条慢调用占锁 + 一条排队，排队期间改 args 并失效。
+test('#981②评审 排队调用取锁后按代际重读 spec（不得用排队前的旧 args 起进程）', async () => {
+  const root = mkTmp('t981-2r2');
+  const aPath = counterPath(root, 'a');
+  const bPath = counterPath(root, 'b');
+  // 初始 args 用 --counter a，且 --delay-ms 占住锁一段时间。
+  const item = mcpItem({ flags: ['--counter', aPath, '--delay-ms', '300'] });
+  const pool = new HubFakePool({ items: [item] });
+  const hub = trackedHub({ pool, credsDir: credDirWith(), callTimeoutMs: 5000, closeGraceMs: 20 });
+
+  // 第一条慢调用：占住锁（回包延迟 300 ms），但 counter a 在**收到帧那一刻**就 +1。
+  const p1 = hub.callTool({ slug: 'acme-search', tool: 'echo', args: { q: 'slow' } });
+  // 等 a 出现第一条 ⇒ 确认子进程已起、帧已送达（锁此刻被 p1 持有）。
+  for (let i = 0; readCounter(aPath) < 1 && i < 600; i += 1) await new Promise((r) => setTimeout(r, 5));
+  assert.equal(readCounter(aPath), 1, `前置：第一条慢调用应已写入 a，实际 ${String(readCounter(aPath))}`);
+
+  // 第二条：取锁前读到旧 spec（a），随后被排在 p1 之后（gen 在同步段就已捕获）。
+  const p2 = hub.callTool({ slug: 'acme-search', tool: 'echo', args: { q: 'queued' } });
+  // 让 p2 的**初始** loadServerSpec 先读完（拿到旧 spec=a）再排队；否则初始读会与下面的 mutation 抢跑。
+  await new Promise((r) => setTimeout(r, 20));
+
+  // 模拟「manifest 更新」：条目 args 改成 --counter b，然后失效（代际 +1）——都在 p2 已排队之后。
+  item.manifest.args = [FAKE_SERVER, '--role', 'stdio', '--counter', bPath];
+  await hub.invalidate('acme-search');
+
+  // p1 可能被 settleAll 判失败（回收打断在飞调用，属预期），不关心其结果；p2 必须走新 args。
+  await p1.then(() => 'ok', () => 'err');
+  const p2Settled = await p2.then(() => 'ok', (e) => ({ msg: String(e?.message ?? e) }));
+  assert.equal(p2Settled, 'ok', `排队调用应在新 args 下成功，实际 ${JSON.stringify(p2Settled)}`);
+  assert.equal(readCounter(aPath), 1, '排队调用绝不能用旧 spec 起进程 ⇒ a 不得增加');
+  assert.equal(readCounter(bPath), 1, '排队调用必须用新 args ⇒ b 恰 1');
+});
+
+// ---------------------------------------------------------------------------
+// #981⑥ 单帧字节上限（portal 侧 stdio 拼帧缓冲没有上限 ⇒ 一个不吐换行的 server 吃满内存）
+// ---------------------------------------------------------------------------
+test('#981⑥ 常量钉死：MCP_MAX_FRAME_BYTES 恰为 32 MiB（改这个数要么写理由要么别改；评审必修④：8 MiB 会截断合法的大工具结果）', () => {
+  assert.equal(MCP_MAX_FRAME_BYTES, 32 * 1024 * 1024);
+});
+
+test('#981⑥ 无换行的巨帧 ⇒ mcp_frame_too_large + 整组回收，且下次调用能重起（不是把条目毒死）', async () => {
+  const root = mkTmp('flood');
+  const counter = counterPath(root);
+  // 假 server：`--flood-no-newline 131072` ⇒ 首个进程收到 tools/call 后灌 128 KiB 个 'x' 且不写换行；
+  // counter 作跨进程标记 ⇒ 重启的新进程正常回包。
+  const pool = new HubFakePool({
+    items: [mcpItem({ flags: ['--counter', counter, '--flood-no-newline', '131072'] })],
+  });
+  const hub = trackedHub({
+    pool, credsDir: credDirWith(), maxFrameBytes: 64 * 1024, closeGraceMs: 20, callTimeoutMs: 5000,
+  });
+
+  // ① 第一次调用：拼帧缓冲超上限 ⇒ 以 mcp_frame_too_large 失败
+  const err = await hub.callTool({ slug: 'acme-search', tool: 'echo', args: {} })
+    .then(() => null, (e) => e);
+  assert.ok(err, '洪水帧必须让调用失败，不得静默成功');
+  assert.equal(err.code, HUB_ERRORS.FRAME_TOO_LARGE,
+    `期望 mcp_frame_too_large，实得 ${String(err?.code)}：${String(err?.message ?? err)}`);
+  assert.equal(hub.health('acme-search').lastErrorCode, HUB_ERRORS.FRAME_TOO_LARGE);
+  // ② 进程已回收 ⇒ 条目 state 变 failed
+  assert.equal(hub.health('acme-search').state, 'failed');
+  // 端点映射：该错误码必须落 502（上游没给出可用响应的一种）
+  assert.equal(HTTP_STATUS_FOR_HUB_ERROR[HUB_ERRORS.FRAME_TOO_LARGE], 502);
+  assert.equal(readCounter(counter), 1, '洪水那次确实把请求发到了 server（不是没发出去）');
+
+  // ③ 再调一次：假 server 这次正常回包 ⇒ 证明是「回收 + 下次重起」而不是把条目毒死
+  const second = await hub.callTool({ slug: 'acme-search', tool: 'echo', args: {} });
+  assert.match(JSON.stringify(second), /calls=1/, '重起后是个新进程，调用计数归零');
+  assert.equal(hub.health('acme-search').state, 'ready');
+  assert.equal(hub.health('acme-search').lastErrorCode, null);
+  assert.equal(readCounter(counter), 2, '两次调用各打一次上游');
+});
+
+test('#981⑥（评审 A1 边界）洪水字节数**恰好等于** maxFrameBytes ⇒ 不触发（比较符是 `>`），调用以超时收尾', async () => {
+  const root = mkTmp('flood-edge');
+  const counter = counterPath(root);
+  // 洪水恰好 65536 = maxFrameBytes（一个字节不多），且不写换行也不回包。
+  const pool = new HubFakePool({
+    items: [mcpItem({ flags: ['--counter', counter, '--flood-no-newline', '65536'] })],
+  });
+  const hub = trackedHub({
+    pool, credsDir: credDirWith(), maxFrameBytes: 64 * 1024, closeGraceMs: 20, callTimeoutMs: 1500,
+  });
+  const err = await hub.callTool({ slug: 'acme-search', tool: 'echo', args: {} })
+    .then(() => null, (e) => e);
+  assert.ok(err, '边界值不触发超限 ⇒ 在飞请求继续等，最终只能以超时收尾（不得静默成功）');
+  assert.notEqual(err.code, HUB_ERRORS.FRAME_TOO_LARGE,
+    `恰好等于上限不得判为超限（那是 `>` 不是 `>=`）：${String(err?.code)}`);
+  assert.equal(err.code, HUB_ERRORS.TIMEOUT,
+    `期望正常超时，实得 ${String(err?.code)}：${String(err?.message ?? err)}`);
+  assert.equal(hub.health('acme-search').lastErrorCode, HUB_ERRORS.TIMEOUT);
+  assert.equal(readCounter(counter), 1, '洪水确实发到了 server（不是没发出去）');
+});
+
+test('#981⑥（评审 A2）一个 chunk 里「完整帧 + 未超限残帧」且整块超过上限 ⇒ 正常成功（判据是**剩余残帧**）', async () => {
+  const root = mkTmp('mixed-frame');
+  const counter = counterPath(root);
+  // 一次 write：完整帧（~1.1 KiB，带换行）+ 16000 个无换行残帧 ⇒ 整块 ≈ 17.1 KiB > 16 KiB 上限，
+  // 但消费完完整帧后**剩下的**只有 16000 < 16384 ⇒ 不得判超限。
+  const pool = new HubFakePool({
+    items: [mcpItem({ flags: ['--counter', counter, '--frame-then-partial', '16000'] })],
+  });
+  const hub = trackedHub({
+    pool, credsDir: credDirWith(), maxFrameBytes: 16 * 1024, closeGraceMs: 20, callTimeoutMs: 5000,
+  });
+  const result = await hub.callTool({ slug: 'acme-search', tool: 'echo', args: {} });
+  assert.match(JSON.stringify(result), /mixed-frame calls=1/,
+    '完整帧必须能结算在飞请求（整块超限不得误伤它）');
+  assert.equal(hub.health('acme-search').state, 'ready', '残帧未超限 ⇒ 进程不得被回收');
+  assert.equal(hub.health('acme-search').lastErrorCode, null);
+  assert.equal(readCounter(counter), 1);
+});
+
+test('#981⑥（评审必修①）超限回收**同步挡复用**：宽限窗口里的下一次调用不得复用正在被杀的 child', async () => {
+  const root = mkTmp('flood-reuse');
+  const counter = counterPath(root);
+  const pool = new HubFakePool({
+    items: [mcpItem({ flags: ['--counter', counter, '--flood-no-newline', '131072'] })],
+  });
+  // closeGraceMs 故意比一次 spawn 长很多：让「回收还没结束」这个窗口足够宽，下一次调用一定落在里面。
+  const hub = trackedHub({
+    pool, credsDir: credDirWith(), maxFrameBytes: 64 * 1024, closeGraceMs: 120, callTimeoutMs: 1200,
+  });
+  const first = await hub.callTool({ slug: 'acme-search', tool: 'echo', args: {} })
+    .then(() => null, (e) => e);
+  assert.equal(first?.code, HUB_ERRORS.FRAME_TOO_LARGE);
+
+  // 此刻 `killChild` 还在 SIGTERM 宽限窗口里（`e.child` 尚未 reset）：下一次调用必须**等回收结束**
+  // 再重新 spawn，而不是把帧写到那条已经 `stdin.end()`、马上要 SIGKILL 的 transport 上干等到超时。
+  const t0 = Date.now();
+  const second = await hub.callTool({ slug: 'acme-search', tool: 'echo', args: {} });
+  const waited = Date.now() - t0;
+  assert.match(JSON.stringify(second), /calls=1/, '复用的是新进程（调用计数归零）');
+  assert.ok(waited < 1000,
+    `等回收+重起应在百毫秒量级，实得 ${String(waited)} ms（把旧 transport 又复用了一次 ⇒ 挂到超时）`);
+  assert.equal(hub.health('acme-search').state, 'ready');
+  assert.equal(hub.health('acme-search').lastErrorCode, null);
 });

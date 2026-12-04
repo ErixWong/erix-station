@@ -133,6 +133,21 @@ class LocalePool extends FakePool {
       const u = this.users.find((x) => x.id === params[0]);
       return { rows: u ? [{ email: u.email ?? null, mail_otp_enabled: u.mail_otp_enabled ?? false }] : [] };
     }
+    // #1008：语言变更会入队一次重物化（`enqueueMaterializeChange`）⇒ 这两条写语句必须真模拟。
+    // 不模拟的话 `bumpMaterializeRevision` 会拿到空 rows（=> `rows[0].revision` 抛错），产品侧就会
+    // 走「入队失败只记 warn」那条降级分支 ⇒ 「到底有没有入队」这个判据就永远绿，等于没测。
+    if (sql.includes('INSERT INTO materialize_revisions')) {
+      const fdeId = params[0];
+      this.materializeRevisions ??= new Map();
+      const next = (this.materializeRevisions.get(fdeId) ?? 0) + 1;
+      this.materializeRevisions.set(fdeId, next);
+      return { rows: [{ revision: next }] };
+    }
+    if (sql.includes('INSERT INTO materialize_outbox')) {
+      this.materializeOutbox ??= [];
+      this.materializeOutbox.push({ fdeId: params[0], op: params[1], revision: params[2], payload: params[3] });
+      return { rows: [], rowCount: 1 };
+    }
     return super.query(sql, params);
   }
 }
@@ -346,4 +361,85 @@ test('管理台建用户不接受 locale：admin.createUser 的 INSERT 不带 lo
   const insert = pool.sqlLog.find((e) => e.sql.includes('INSERT INTO users'));
   assert.ok(insert, '确有一条 INSERT INTO users');
   assert.ok(!/\blocale\b/.test(insert.sql), 'INSERT 列清单不含 locale（与 file_upload_enabled 同「不在创建面」先例）');
+});
+
+// ---- #1008：语言变了必须让该工位重物化（`~/AGENTS.md` 的内置文本按属主 `users.locale` 选语言）----
+// 物化时才读 `users.locale` ⇒ 不在写入口入队，盘上那份会一直停在旧语言，而界面/预览已按新语言显示。
+test('#1008 本人改语言 ⇒ 该工位入队一次重物化；没有工位的账号一条都不发', async () => {
+  const s = await startServer({ users: [] });
+  try {
+    // ① 有工位（makeUser 的 fde_name = login）⇒ 改语言后必须有一条 materialize_outbox 入队
+    const { password, id } = await makeUser(s, { login: 'alice', locale: null });
+    const { cookie } = await login(s, 'alice', password);
+    s.pool.sqlLog.length = 0;
+    const r = await fetch(`${s.base}/api/me/locale`, {
+      method: 'PATCH', headers: { cookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ locale: 'en' }),
+    });
+    assert.equal(r.status, 200);
+    const enqueued = s.pool.sqlLog.filter((e) => e.sql.includes('INSERT INTO materialize_outbox'));
+    assert.equal(enqueued.length, 1, '改语言必须给该工位排一次重物化（否则盘上那份永远停在旧语言）');
+    assert.equal(enqueued[0].params[0], id, '入队的 fde_id 必须是这个用户自己的 id');
+    assert.ok(
+      s.pool.sqlLog.some((e) => e.sql.includes('INSERT INTO materialize_revisions')),
+      'revision head 也要跟着 bump（与其余入队点同形：`enqueueMaterializeChange`）',
+    );
+
+    // ② 没有工位（fde_name 为 null）⇒ 不入队：他没有 `~/AGENTS.md` 可物化
+    const noSeat = {
+      id: 'u-noseat', login: 'noseat', display_name: 'noseat', role: 'fde', fde_name: null,
+      auth_source: 'local', status: 'active', password_hash: await auth.hashPassword('secret-pass-9'),
+      totp_secret: null, last_totp_step: null, locale: null,
+    };
+    s.pool.users.push(noSeat);
+    const second = await login(s, 'noseat', 'secret-pass-9');
+    s.pool.sqlLog.length = 0;
+    const r2 = await fetch(`${s.base}/api/me/locale`, {
+      method: 'PATCH', headers: { cookie: second.cookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ locale: 'en' }),
+    });
+    assert.equal(r2.status, 200);
+    assert.equal(
+      s.pool.sqlLog.filter((e) => e.sql.includes('INSERT INTO materialize_outbox')).length, 0,
+      '没有工位的账号不该入队（入队也物化不出东西）',
+    );
+  } finally { await s.close(); }
+});
+
+test('#1008 管理台改语言 ⇒ 与语言写入同一事务里入队重物化', async () => {
+  const adminToken = 'tok-locale-enqueue';
+  const ADMIN_ID = 'a0000000-0000-4000-8000-0000000000c1';
+  const TGT_ID = 'b0000000-0000-4000-8000-0000000000c2';
+  const adminUser = {
+    id: ADMIN_ID, login: 'root2', display_name: 'root2', role: 'admin', fde_name: null,
+    auth_source: 'local', status: 'active', password_hash: 'x', totp_secret: null, last_totp_step: null,
+  };
+  const target = {
+    id: TGT_ID, login: 'fde2', display_name: 'fde2', role: 'fde', fde_name: 'fde2',
+    auth_source: 'local', status: 'active', password_hash: 'x', totp_secret: null, last_totp_step: null, locale: null,
+  };
+  const s = await startServer({ pool: new LocalePool({ users: [adminUser, target] }) });
+  try {
+    s.pool.sessions.push({
+      id: 'ls-adm2', user_id: ADMIN_ID, token_hash: auth.hashToken(adminToken),
+      created_at: new Date(), expires_at: new Date(Date.now() + 86_400_000), last_seen_at: new Date(), revoked_at: null,
+    });
+    const H = { cookie: `${s.config.cookie.name}=${adminToken}`, 'Content-Type': 'application/json' };
+    s.pool.sqlLog.length = 0;
+    const r = await fetch(`${s.base}/api/admin/users/${TGT_ID}`, {
+      method: 'PATCH', headers: H, body: JSON.stringify({ locale: 'en' }),
+    });
+    assert.equal(r.status, 200);
+
+    const log = s.pool.sqlLog;
+    const enqueued = log.filter((e) => e.sql.includes('INSERT INTO materialize_outbox'));
+    assert.equal(enqueued.length, 1, '管理台改语言也要排重物化');
+    assert.equal(enqueued[0].params[0], TGT_ID);
+    // 同事务：入队必须落在 BEGIN…COMMIT 之间（否则「语言改了、物化没排」可以各自成败）
+    const beginAt = log.findIndex((e) => /^BEGIN$/i.test(e.sql.trim()));
+    const commitAt = log.findIndex((e) => /^COMMIT$/i.test(e.sql.trim()));
+    const enqueueAt = log.findIndex((e) => e.sql.includes('INSERT INTO materialize_outbox'));
+    assert.ok(beginAt >= 0 && commitAt > beginAt, '这条路径本来就该在事务里');
+    assert.ok(enqueueAt > beginAt && enqueueAt < commitAt, '入队必须在同一事务内（COMMIT 之前）');
+  } finally { await s.close(); }
 });

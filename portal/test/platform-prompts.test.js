@@ -23,7 +23,7 @@ import { FakePool } from './fake-pool.js';
 import { createSessionTextHandler, engineTranscriptRow, inputTranscriptRow } from './fake-session-text.js';
 import { generateAiTitle } from '../src/sessions.js';
 import { generateAutoTitle } from '../src/session-title.js';
-import { TITLE_SYSTEM_PROMPT } from '../src/title-llm.js';
+import { TITLE_SYSTEM_PROMPT, TITLE_SYSTEM_PROMPT_EN, titleSystemPromptFor } from '../src/title-llm.js';
 import {
   renderHomeAgentsMd,
   agentsMdRenderBudget,
@@ -32,6 +32,8 @@ import {
   agentsMdGateFdeName,
   AGENTS_MD_EXAMPLE_FDE_NAME,
   AGENTS_MD_ADDENDUM_HEADER,
+  AGENTS_MD_ADDENDUM_HEADER_EN,
+  AGENTS_MD_TEMPLATE_BODY,
 } from '../src/materializer.js';
 // `P13`：写侧闸的最坏情况标识行必须从 `FDE_NAME_RE` 这条单一真相导出（不是手抄的 63）。
 import { FDE_NAME_MAX_LEN, FDE_NAME_RE } from '../src/projects.js';
@@ -66,17 +68,21 @@ function captureLog() {
  * 并把迁移 0043 的 DB 事实当约束执行：只能有一行（`id = 1`）。
  * 注入位：`failSelect`（读抛错 = 表不存在）、`hangSelect`（读不返回 = 超时）、`failAudit`
  * （审计写失败 ⇒ 整条语句失败而设置**一格没变** = 语句级原子）、`failEnqueue`（入队抛错）、
- * `concurrent: N`（判据 `P12` 用：把「N 条保存同时在飞」建模进来，口径见 `query()` 里那段注释）。
+ * `concurrent: N`（判据 `P12` 用：把「N 条保存同时在飞」建模进来，口径见 `query()` 里那段注释）、
+ * `users: [{ id, fde_name, locale }]` + `failUsers` / `hangUsers`（判据 `P16` 用：#1008 的属主语言读取）。
  */
 class PromptsFakePool {
   constructor({
     row = null, fdes = [], failSelect = null, hangSelect = false, failAudit = false, failEnqueue = false,
-    concurrent = 0, failSaveWith = null,
+    concurrent = 0, failSaveWith = null, users = [], failUsers = null, hangUsers = false,
   } = {}) {
     this.row = row;          // 单行表的当前行（null = 无行 = 三块全跟随内置）
     this.fdes = fdes;        // 启用中的 FDE id 列表（`enqueueMaterializeForAllFdes` 要列的就是这个集合）
+    this.users = users;      // #1008 属主语言读取的靶子（`users` 表的最小切片：id / fde_name / locale）
     this.failSelect = failSelect;
     this.hangSelect = hangSelect;
+    this.failUsers = failUsers;
+    this.hangUsers = hangUsers;
     this.failAudit = failAudit;
     this.failEnqueue = failEnqueue;
     this.failSaveWith = failSaveWith;   // 判据 `P15`：保存那条语句炸在**驱动**手里（约束/表名）
@@ -205,6 +211,28 @@ class PromptsFakePool {
       if (this.hangSelect) return new Promise(() => {});          // 发出去而**不返回**（超时判据用）
       if (this.failSelect) throw this.failSelect;                 // 表不存在 / 连接拒
       return { rows: this.row ? [{ ...this.row }] : [] };
+    }
+
+    // —— 属主语言（#1008 `P16`：`ownerLocaleOfUser` / `ownerLocaleOfFde` 各一条 SELECT）——
+    // ★ 必须排在下面「启用中的 FDE」那条**前面**：工位名那条的 SQL 里也含 `FROM users`
+    //   与 `fde_name IS NOT NULL`，两条谓词都命中的语句先匹配谁就归谁。
+    if (s.startsWith('SELECT locale FROM users')) {
+      if (this.failUsers) throw this.failUsers;
+      if (this.hangUsers) return new Promise(() => {});        // 发出去而不返回 ⇒ 按读不到处理
+      if (s.includes('fde_name = $1')) {
+        if (!/WHERE fde_name = \$1 AND fde_name IS NOT NULL/.test(s)) {
+          throw new Error('fake：按工位名取属主语言必须带 `fde_name = $1 AND fde_name IS NOT NULL`');
+        }
+        const rows = this.users
+          .filter((u) => u.fde_name != null && u.fde_name === params[0])
+          .map((u) => ({ locale: u.locale }));
+        return { rows };
+      }
+      if (!/WHERE id = \$1$/.test(s)) {
+        throw new Error('fake：按用户 id 取属主语言必须是 `WHERE id = $1`');
+      }
+      const rows = this.users.filter((u) => u.id === params[0]).map((u) => ({ locale: u.locale }));
+      return { rows };
     }
 
     // —— 保存后的通知面（`enqueueMaterializeForAllFdes` + `outbox.js`）——
@@ -394,9 +422,142 @@ test('P14 「从未保存过」的定义是没有写者：迁移种的那一行�
 });
 
 // ---------------------------------------------------------------------------
-// 2. 写侧：渲染规则与两条闸（`P3`–`P6`）
+// 1b. `#1008P16` 内置标题提示词的双语（只翻内置，管理员那份逐字节照搬）
 // ---------------------------------------------------------------------------
 
+const OWNER_EN = '00000000-0000-4000-8000-0000000000e1';
+const OWNER_ZH = '00000000-0000-4000-8000-0000000000e2';
+const OWNER_DIRTY = '00000000-0000-4000-8000-0000000000e3';
+const OWNER_NULL = '00000000-0000-4000-8000-0000000000e4';
+
+/** 一条英文属主 + 一条中文属主 + 一条脏值 + 一条 `locale` 为 NULL 的 `users` 表切片。 */
+function localeUsers() {
+  return [
+    { id: OWNER_EN, fde_name: 'alice', locale: 'en' },
+    { id: OWNER_ZH, fde_name: 'bob', locale: 'zh-CN' },
+    { id: OWNER_DIRTY, fde_name: null, locale: 'fr' },      // 脏值：值域外的语言（`normalizeUserLocale` 判非法）
+    { id: OWNER_NULL, fde_name: null, locale: null },       // 没设过语言
+  ];
+}
+
+test('#1008P16a 属主 locale=en ⇒ resolveEffectiveTitlePrompt 的 text 逐字节等于 TITLE_SYSTEM_PROMPT_EN', async () => {
+  const pool = new PromptsFakePool({ users: localeUsers() });
+  const title = await resolveEffectiveTitlePrompt({ pool, userId: OWNER_EN, log: console });
+  assert.equal(title.isDefault, true, '无覆写行 ⇒ 仍是内置（语言只改内置的哪一种，不改 source）');
+  assert.equal(title.text, TITLE_SYSTEM_PROMPT_EN, '英文属主 ⇒ 英文内置');
+  // 常驻反例：同一个池里中文属主拿到的必须还是中文那份（两条绿不是「随便什么都绿」）。
+  const zh = await resolveEffectiveTitlePrompt({ pool, userId: OWNER_ZH, log: console });
+  assert.equal(zh.text, TITLE_SYSTEM_PROMPT, '中文属主 ⇒ 中文内置（与今天逐字节相同）');
+});
+
+test('#1008P16b 属主 locale=null 或脏值（fr）⇒ text 逐字节等于中文内置（与今天一字不差）', async () => {
+  const pool = new PromptsFakePool({ users: localeUsers() });
+  for (const userId of [OWNER_NULL, OWNER_DIRTY]) {
+    const title = await resolveEffectiveTitlePrompt({ pool, userId, log: console });
+    assert.equal(title.text, TITLE_SYSTEM_PROMPT, `${userId} 的语言不是 'en' ⇒ 必须落中文`);
+  }
+  // 纯函数那一层同口径：`'en'` 之外的一切（含 `null` / 脏值 / 没传）都落中文。
+  for (const locale of [null, undefined, '', 'fr', 'de-DE', 42, {}, 'en-XA']) {
+    assert.equal(titleSystemPromptFor(locale), TITLE_SYSTEM_PROMPT, `locale=${JSON.stringify(locale)} 必须落中文`);
+  }
+  assert.equal(titleSystemPromptFor('en'), TITLE_SYSTEM_PROMPT_EN);
+  assert.equal(titleSystemPromptFor('zh-CN'), TITLE_SYSTEM_PROMPT);
+});
+
+test('#1008P16c 管理员覆写（title_prompt 非空）⇒ 无论属主语言，text 都是 override 原文（逐字节）', async () => {
+  const OVERRIDE = 'Only answer in Klingon. Keep it under 30 characters.';
+  const pool = new PromptsFakePool({
+    users: localeUsers(),
+    row: { agents_md_addendum: '', agents_md_override: '', title_prompt: OVERRIDE, updated_at: null, updated_by: ACTOR },
+  });
+  for (const userId of [OWNER_EN, OWNER_ZH, OWNER_DIRTY]) {
+    const title = await resolveEffectiveTitlePrompt({ pool, userId, log: console });
+    assert.equal(title.isDefault, false);
+    assert.equal(title.text, OVERRIDE, '管理员写的是什么就是什么，语言不参与任何加工');
+  }
+  assert.ok(
+    !pool.statements.some((st) => st.sql.startsWith('SELECT locale FROM users')),
+    '既然不用内置，就不该为语言去查库（语言只在 isDefault 时才读）',
+  );
+});
+
+test('#1008P16d 不传 userId ⇒ 中文内置（向后兼容）且一条语言查询也不发', async () => {
+  const pool = new PromptsFakePool({ users: localeUsers() });
+  const title = await resolveEffectiveTitlePrompt({ pool, log: console });
+  assert.equal(title.text, TITLE_SYSTEM_PROMPT, '既有调用点与既有单测吃的是这一格，一个字节不许变');
+  assert.equal(
+    pool.statements.filter((st) => st.sql.startsWith('SELECT locale FROM users')).length, 0,
+    '没传属主 ⇒ 不查 users（兼容路径零额外语句）',
+  );
+});
+
+test('#1008P16e 查 users 抛错 / 不返回 ⇒ 不抛、落中文（与读侧「永不抛」契约一致）', async () => {
+  const { warns, debugs, log } = captureLog();
+  const throwPool = new PromptsFakePool({ users: localeUsers(), failUsers: new Error('users 表不可达（注入）') });
+  const t1 = await resolveEffectiveTitlePrompt({ pool: throwPool, userId: OWNER_EN, log });
+  assert.equal(t1.text, TITLE_SYSTEM_PROMPT, '查语言炸了不能拖挂改名，也不能拖挂整个解析');
+
+
+  const hangPool = new PromptsFakePool({ users: localeUsers(), hangUsers: true });
+  const t2 = await resolveEffectiveTitlePrompt({ pool: hangPool, userId: OWNER_EN, log, timeoutMs: 5 });
+  assert.equal(t2.text, TITLE_SYSTEM_PROMPT, '到点不返回 ⇒ 按读不到处理（落中文，不挂死）');
+
+  assert.equal(warns.length, 0, '语言读不到是文案开关降级，不该刷 warn（口径同读超时）');
+  assert.ok(debugs.some((m) => m.includes('读属主语言')), '但要在 debug 里留得出一条线索');
+});
+
+test('#1008P16f 英文内置的逐字形状：与中文那份同要求、不含 CJK、不超 title_prompt 上限', () => {
+  // 英文文案本身是契约的一部分：改一个词就要在这里改一次（否则「翻了但翻错了」没人拦）。
+  assert.equal(
+    TITLE_SYSTEM_PROMPT_EN,
+    'You name chat sessions. Given the session snippet below, produce a short title for this session. '
+    + 'Requirements: at most 30 characters; match the language of the input text; '
+    + 'output only the title itself — no quotes, no numbering, no explanation, no trailing punctuation.',
+  );
+  assert.doesNotMatch(TITLE_SYSTEM_PROMPT_EN, /[\u4e00-\u9fff]/, '英文那份不许混进汉字');
+  assert.ok(
+    Buffer.byteLength(TITLE_SYSTEM_PROMPT_EN, 'utf8') <= TITLE_PROMPT_MAX_BYTES,
+    '内置英文自己要先装得下写侧上限（否则英文属主的默认值比管理员能写的还长）',
+  );
+  // 同一条要求的三格都在（长度 / 语言一致 / 只输出标题）：与中文那份逐格对得上。
+  for (const needle of ['at most 30 characters', 'match the language of the input text', 'no quotes, no numbering, no explanation, no trailing punctuation']) {
+    assert.ok(TITLE_SYSTEM_PROMPT_EN.includes(needle), `英文那份缺了要求的一格：${needle}`);
+  }
+});
+
+// 主 agent 评审补：`~/AGENTS.md` 这一半也要有「按属主 locale 选」的判据——而且不止 `text`（那是预览/排障用的），
+// **盘上那份文件**由 `buildFilePlan` 写，它只能从 `platformPrompts.locale` 拿语言。
+test('#1008P16g resolveEffectiveAgentsMd 按工位属主选语言，并把 locale 随返回值带出去', async () => {
+  const pool = new PromptsFakePool({ users: localeUsers() });
+  const en = await resolveEffectiveAgentsMd({ pool, fdeName: 'alice', log: console });
+  assert.equal(en.locale, 'en', '返回值必须带出 locale（buildFilePlan 靠它写盘）');
+  assert.ok(en.text.startsWith('# FDE Seat Conventions'), '英文属主 ⇒ 英文内置正文');
+  assert.ok(en.text.includes('(FDE identity: alice)'), '标识行也跟着语言走');
+
+  const zh = await resolveEffectiveAgentsMd({ pool, fdeName: 'bob', log: console });
+  assert.equal(zh.locale, 'zh-CN');
+  assert.ok(zh.text.startsWith('# FDE 工位约定'), '中文属主 ⇒ 与今天逐字节相同的那份');
+
+  const unknown = await resolveEffectiveAgentsMd({ pool, fdeName: 'nobody-here', log: console });
+  assert.equal(unknown.locale, 'zh-CN', '查不到属主 ⇒ 落中文（= 今天行为）');
+
+  const forced = await resolveEffectiveAgentsMd({ pool, fdeName: 'bob', locale: 'en', log: console });
+  assert.equal(forced.locale, 'en', '显式 locale 优先于属主值（供预览/测试钉语言）');
+  assert.ok(forced.text.startsWith('# FDE Seat Conventions'));
+
+  // 管理员覆写：语言不参与加工，逐字节就是管理员那份（只差标识行）
+  const OVERRIDE = '# 我们自己的约定\n\n- 一条就够。';
+  const pool2 = new PromptsFakePool({
+    users: localeUsers(), row: { agents_md_override: OVERRIDE, agents_md_addendum: '', title_prompt: '' },
+  });
+  const enOverridden = await resolveEffectiveAgentsMd({ pool: pool2, fdeName: 'alice', log: console });
+  assert.ok(enOverridden.text.startsWith(OVERRIDE), '覆写文逐字节照搬（不因属主是英文而翻译）');
+  assert.ok(enOverridden.text.endsWith('(FDE identity: alice)\n'), '标识行仍按语言追加');
+});
+
+// ---------------------------------------------------------------------------
+// 2. 写侧：渲染规则与两条闸（`P3`–`P6`）
+// ---------------------------------------------------------------------------
 /**
  * 引言那一行与管理员正文之间的**空行数**（判据 `P3` 的分隔形状本体，也是常驻反向自证的入口）。
  * 返回 `0` = 正文紧贴引言（评审 R5 在真机宿主文件里看到的形状），`1` = 契约 §5 样例那一档。
@@ -459,11 +620,13 @@ test('P3 保存追加段 ⇒ 渲染含平台写的节 + 引言与正文**恰为�
   assert.equal(blankLinesBetween(`X\n\n${adminText}`, 'X', adminText), 1, '反向自证的正例那一档必须是 1');
 
   // 追加段的开销字节 = 节标题 + 引言（含末尾那个空行）+ 两个分隔（口径与写侧预算同一处算）
+  // #1008：写侧预算取**两门语言的逐项最大值**（保存时不知道将来渲染给哪种语言的工位）⇒ 这里对的是
+  // 那份最大值；中文那一份的字节数与形状由上面几条（以及 `AGENTS_MD_ADDENDUM_HEADER` 自己的断言）钉住。
   const budget = agentsMdRenderBudget({ fdeName: 'example' });
   assert.equal(
     budget.addendumOverheadBytes,
-    2 + bytes(AGENTS_MD_ADDENDUM_HEADER),
-    '追加段开销 = 前置空行 + 节标题与引言（正文另计）',
+    2 + Math.max(bytes(AGENTS_MD_ADDENDUM_HEADER), bytes(AGENTS_MD_ADDENDUM_HEADER_EN)),
+    '追加段开销 = 前置空行 + 节标题与引言（正文另计；按两门语言取大）',
   );
   // 那个空行的**字节账**：+1 字节就来自「引言最后一行之后」（从 `\n` 变成 `\n\n`），
   // 所以下面三条必须同时成立：预算里那一段尾长恰好 2 字节；而渲染出来的整份文件比预算多一个
@@ -474,11 +637,16 @@ test('P3 保存追加段 ⇒ 渲染含平台写的节 + 引言与正文**恰为�
     2,
     '引言最后一行之后只剩 2 个字节（行尾 `\n` + 空行 `\n`）——这就是评审 R5 那 +1 字节的位置');
   const aliceBudget = agentsMdRenderBudget({ fdeName: 'alice' });
-  assert.equal(
-    bytes(eff.text),
-    agentsMdRenderedBytes(aliceBudget, { addendum: adminText, override: '' }),
-    '预算算式与 `alice` 那一档的真渲染逐字节同数（那 1 字节在常量侧与渲染侧是同一处，没走两份）',
-  );
+  // #1008：写侧预算按**两门语言的逐项最大值**算（模板 / 节标题 / 标识行各自取大）⇒ 与任何**单门语言**的
+  // 真渲染相比它是个**上界**（三项的最大值未必来自同一门语言，所以永远差那几字节的「混算松弛」）。
+  // 这里钉两件事：① 不得低估任何一门语言（闸的安全属性）；② 松弛在几十字节量级（不是把某项拍大了）。
+  const aliceFormula = agentsMdRenderedBytes(aliceBudget, { addendum: adminText, override: '' });
+  const aliceZhReal = bytes(eff.text);
+  const aliceEnReal = bytes(renderHomeAgentsMd({ fdeName: 'alice', addendum: adminText, locale: 'en' }));
+  assert.ok(aliceFormula >= aliceZhReal && aliceFormula >= aliceEnReal,
+    `预算算式不得低估这一档的真渲染（算子 ${aliceFormula}B / 中文 ${aliceZhReal}B / 英文 ${aliceEnReal}B）`);
+  assert.ok(aliceFormula - Math.max(aliceZhReal, aliceEnReal) <= 100,
+    '混算松弛必须在几十字节量级（大起来就说明有人把某项预算拍大了，而不是「两门语言逐项取大」）');
 });
 
 test('P4 保存整段覆写 ⇒ 正文主体换掉、标识行仍在、内置那 8 条不再出现', async () => {
@@ -574,6 +742,50 @@ test('P6 渲染超限（8 KiB 追加段 + 内置模板 > 16 KiB）⇒ 400 且**�
   assert.equal(pool2.audit.length, 0, '同上：被拒的保存不写审计');
 });
 
+// #1008 方案 A（D2）：写侧闸按**两门语言的最坏情况**算。只取中文那份模板/节标题/标识行就会留一个
+// 「中文装得下、英文节标题把那 49 字节顶过 16 KiB」的洞。本格子就是堵洞的证据：中文真渲染在线内、
+// 最坏情况在线外 ⇒ 必须拒（而中文渲染在线内这一半由本用例自己的前提断言钉住，不是靠常量推算）。
+test('P6c 最坏情况超限：中文预算装得下、逐项取大装不下 ⇒ 仍然 400', async () => {
+  const budget = agentsMdGateRenderBudget();
+  const fdeName = agentsMdGateFdeName();
+  const base = bytes(renderHomeAgentsMd({ fdeName }));
+  // 节标题与分隔的净开销：用 1 字节追加段现算（不在测试里手抄 244 / 291 这类常量）。
+  const overheadZh = bytes(renderHomeAgentsMd({ fdeName, addendum: 'x' })) - base - 1;
+  // 「只按中文算」的那份预算（= 本单之前的口径）：模板用中文、节标题用中文。
+  const zhOnly = {
+    ...budget,
+    templateBytes: bytes(AGENTS_MD_TEMPLATE_BODY),
+    addendumOverheadBytes: 2 + bytes(AGENTS_MD_ADDENDUM_HEADER),
+  };
+  // 往下退 20 字节（< 两项取大的净差 61B）：让**只按中文算**的那份预算装得下，逐项取大装不下。
+  const L = AGENTS_MD_INJECT_MAX_BYTES - base - overheadZh - 20;
+  assert.ok(L > 0 && L <= ADDENDUM_MAX_BYTES, `靶子长度 ${L} 必须落在追加段字段上限内`);
+  const text = 'x'.repeat(L);
+
+  assert.equal(
+    bytes(renderHomeAgentsMd({ fdeName, addendum: text })),
+    AGENTS_MD_INJECT_MAX_BYTES - 20,
+    '前提：**中文**那份装得下（差 20 字节到上限）',
+  );
+  assert.ok(
+    agentsMdRenderedBytes(zhOnly, { addendum: text, override: '' }) <= AGENTS_MD_INJECT_MAX_BYTES,
+    '前提：只按中文算的那份预算**装得下**（否则本用例证明不了「取大」这一项在拦人）',
+  );
+  assert.ok(
+    agentsMdRenderedBytes(budget, { addendum: text, override: '' }) > AGENTS_MD_INJECT_MAX_BYTES,
+    '前提：逐项取大已经超了（英文节标题比中文长，这 49 字节就是本用例要堵的洞）',
+  );
+
+  const pool = new PromptsFakePool({ row: { agents_md_addendum: '', agents_md_override: '', title_prompt: '' } });
+  await assert.rejects(
+    () => updatePlatformPrompts({ pool, field: 'addendum', text, actorId: ACTOR }),
+    (e) => e.code === 'validation_failed' && e.details.render_limit_bytes === AGENTS_MD_INJECT_MAX_BYTES,
+    '最坏情况超限必须拒（否则英文属主的工位会被注入侧静默截断）',
+  );
+  assert.equal(pool.row.agents_md_addendum, '', '不落库');
+  assert.equal(pool.audit.length, 0, '被拒的保存不写审计');
+});
+
 test('P6b 等价性：SQL 侧那条渲染算术与 renderHomeAgentsMd 的真实字节逐组同数', () => {
   // 逐组钉「JS 算子 ≡ JS 真渲染」（口径同 0036 的 US-20）。两份预算各配**同名**的渲染：
   // 写侧闸那份配最坏情况名，DTO 预览那份配示例名。
@@ -598,15 +810,21 @@ test('P6b 等价性：SQL 侧那条渲染算术与 renderHomeAgentsMd 的真实�
   for (const [label, budget, fdeName] of legs) {
     for (const [addendum, override] of cases) {
       const formula = agentsMdRenderedBytes(budget, { addendum, override });
-      const real = bytes(renderHomeAgentsMd({ fdeName, addendum, override }));
-      assert.equal(formula, real,
-        `${label}：addendum=${bytes(addendum)}B override=${bytes(override)}B 时算子必须与真渲染同数`);
+      // #1008 方案 A：预算常量按**两门语言的逐项最大值**算（模板 / 节标题 / 标识行各自取大）⇒
+      // 算子是「两门语言各自渲染的上界」，而**不是**某一次具体渲染的字节数：模板最大那份与标识行
+      // 最大那份未必来自同一门语言（现在模板是英文大、标识行是中文大），混算的松弛最多几字节。
+      // 所以这里钉的是**不得低估**（这才是闸的安全属性），不是逐字节相等。
+      const zhBytes = bytes(renderHomeAgentsMd({ fdeName, addendum, override }));
+      const enBytes = bytes(renderHomeAgentsMd({ fdeName, addendum, override, locale: 'en' }));
+      assert.ok(formula >= zhBytes && formula >= enBytes,
+        `${label}：addendum=${bytes(addendum)}B override=${bytes(override)}B 时算子不得低估任何一门语言`
+        + `（算子 ${formula}B，中文 ${zhBytes}B，英文 ${enBytes}B）`);
     }
-    // 默认态：预算常量本身就等于那一档名字下今天那份文件的字节数
-    assert.equal(
-      budget.templateBytes + budget.identityTailBytes,
-      bytes(renderHomeAgentsMd({ fdeName })),
-      `${label}：默认态的预算常量就是那份文件的字节数`,
+    // 默认态：预算常量必须**至少**装得下那一档名字下的两份文件（中文那份逐字节不变由 M1 钉住）。
+    const tail = budget.templateBytes + budget.identityTailBytes;
+    assert.ok(
+      tail >= bytes(renderHomeAgentsMd({ fdeName })) && tail >= bytes(renderHomeAgentsMd({ fdeName, locale: 'en' })),
+      `${label}：默认态的预算常量必须装得下两门语言那份文件`,
     );
   }
 });
@@ -1339,9 +1557,9 @@ function fakeChatFetch(content = '一个标题') {
   return { calls, fetchImpl };
 }
 
-/** 改名链路的最小 fake 会话池：锚点 + transcript + 活绑定 + `platform_prompts`（判据就是最后一项）。 */
+/** 改名链路的最小 fake 会话池：锚点 + transcript + 活绑定 + `platform_prompts`（判据就是最后一项）+ 属主语言（#1008）。 */
 class TitlePool {
-  constructor({ prompts = null } = {}) {
+  constructor({ prompts = null, locale = null } = {}) {
     this.sessionRow = {
       id: TITLE_SESSION_ID, user_id: TITLE_USER_ID, project_id: null, cwd: '~/projects/demo',
       title: '', title_source: 'auto', model: null, status: 'active', last_seq: 3,
@@ -1358,6 +1576,7 @@ class TitlePool {
       },
     ];
     this.prompts = prompts;
+    this.locale = locale;      // 会话属主的 `users.locale`（null = 没设过 ⇒ 内置落中文）
     this.updates = [];
     this.text = createSessionTextHandler({
       messages: anchored,
@@ -1374,6 +1593,9 @@ class TitlePool {
     const hit = this.text(s, params);
     if (hit) return hit;
     if (s.includes('FROM platform_prompts')) return { rows: this.prompts ? [{ ...this.prompts }] : [] };
+    if (s.startsWith('SELECT locale FROM users')) {
+      return { rows: this.locale == null ? [] : [{ locale: this.locale }] };
+    }
     if (s.includes('FROM chat_sessions s')) return { rows: [{ ...this.sessionRow }] };
     if (s.includes('SELECT id, user_id, title, title_source')) return { rows: [{ ...this.sessionRow }] };
     if (s.includes('FROM fde_llm_bindings')) return { rows: [TITLE_BINDING] };
@@ -1448,6 +1670,38 @@ test('T1b 改名链路：读面炸了也不影响改名（永不抛 ⇒ 手工�
   });
   assert.equal(row.title, '照常起名', '配置面读不到 ≠ 改名失败');
   assert.equal(f.calls[0].body.messages[0].content, TITLE_SYSTEM_PROMPT);
+});
+
+test('#1008T1c 两条改名链路都把**会话属主**传下去：属主 locale=en ⇒ 请求里的 system 就是英文内置', async () => {
+  // 这条钉的是**接线**：`sessions.js` / `session-title.js` 的调用点必须把 `userId` 喂给解析面。
+  // 少了那一个入参，#1008P16a–e 五条全绿而真机上英文用户永远只能收到中文（参数漂在默认值里）。
+  const pool = new TitlePool({ prompts: null, locale: 'en' });
+
+  const manual = fakeChatFetch('fix white screen');
+  await generateAiTitle(pool, {
+    userId: TITLE_USER_ID, sessionId: TITLE_SESSION_ID,
+    gatewayUrl: 'http://127.0.0.1:4100', fetchImpl: manual.fetchImpl, log: { warn() {}, info() {} },
+  });
+  assert.equal(manual.calls[0].body.messages[0].content, TITLE_SYSTEM_PROMPT_EN,
+    '手工改名：属主是英文 ⇒ 发到网关的 system 必须是英文内置');
+
+  const auto = fakeChatFetch('white screen fixed');
+  await generateAutoTitle(pool, {
+    sessionId: TITLE_SESSION_ID, runId: 'r1', userId: TITLE_USER_ID,
+    gatewayUrl: 'http://127.0.0.1:4100', fetchImpl: auto.fetchImpl,
+    log: { warn() {}, info() {} }, timeoutMs: 1000,
+  });
+  assert.equal(auto.calls[0].body.messages[0].content, TITLE_SYSTEM_PROMPT_EN,
+    '自动改名：同一条解析路径 ⇒ 两条链路不能一条翻一条不翻');
+
+  // 常驻反例：同一套链路、属主没设语言 ⇒ 中文那份逐字节不变（否则“接线”可以靠固定返英文糊过去）。
+  const zh = new TitlePool({ prompts: null, locale: null });
+  const zhFetch = fakeChatFetch('标题');
+  await generateAiTitle(zh, {
+    userId: TITLE_USER_ID, sessionId: TITLE_SESSION_ID,
+    gatewayUrl: 'http://127.0.0.1:4100', fetchImpl: zhFetch.fetchImpl, log: { warn() {}, info() {} },
+  });
+  assert.equal(zhFetch.calls[0].body.messages[0].content, TITLE_SYSTEM_PROMPT);
 });
 
 // ---------------------------------------------------------------------------
@@ -1828,4 +2082,20 @@ test('D1 两头说法：env 旋钮登记进 env.md 与 .env.example，端点与 
     const bad = [...danglingRefs(one, '4.16'), ...danglingRefs(one, '4.18')];
     assert.deepEqual(bad, [], `不许误伤「${label}」：${JSON.stringify(bad)}`);
   }
+});
+
+// ---- issue #1008 方案 A：管理台 DTO 的内置文本按请求语言渲染（HTTP 层 locale 由主 agent 真机验）----
+import * as PP1008 from '../src/platform-prompts.js';
+import * as MM1008 from '../src/materializer.js';
+import { test as test1008b } from 'node:test';
+import assert1008 from 'node:assert/strict';
+
+test1008b('#1008-M3 toPlatformPromptsDto(locale=en) ⇒ 内置那份是英文', () => {
+  const resolved = { addendum: '', override: '', titlePrompt: '' };
+  const en = PP1008.toPlatformPromptsDto({ resolved, row: null, locale: 'en' });
+  const zh = PP1008.toPlatformPromptsDto({ resolved, row: null });
+  assert1008.equal(en.titlePrompt.defaultText, TITLE_SYSTEM_PROMPT_EN);
+  assert1008.ok(en.agentsMd.effectiveText.startsWith('# FDE Seat Conventions'));
+  assert1008.ok(zh.agentsMd.effectiveText.startsWith('# FDE 工位约定'));
+  assert1008.ok(zh.titlePrompt.defaultText.includes('不超过 30 个字符'));
 });

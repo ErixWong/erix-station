@@ -10,10 +10,10 @@ import {
 import { useAuthStore } from './stores/auth';
 import { useSiteStore } from './stores/site';
 import { FORCE_PASSWORD_PATH, createRedirectBudget, restrictedNavigationDecision } from './lib/forcePasswordGuard';
-// #332/#648：工作台准入闸（没有工位 ⇒ 送管理台）。判据本体在 lib/workbenchGate.ts，这里只接线。
-import { hasNoSeat, workbenchGateDecision } from './lib/workbenchGate';
-// #450 A2：host 闸（在错的 host 上就跳到对的 host）。判据本体在 lib/hostGate.ts，这里只接线。
-import { hashUrl, hostGateDecision } from './lib/hostGate';
+// #332/#648 / feat-261202-01：工位判据（用户面：无工位 ⇒ 守卫就地登出）。判据本体在 lib/seat.ts，这里只接线。
+import { hasNoSeat } from './lib/seat';
+// #450 A2 / feat-261202-01：host 闸（只管管理台 host，同 host 改道）+ 用户面 `/admin*` 回 `/`。判据在 lib/hostGate.ts。
+import { hostGateDecision, isAdminPath, isOnAdminHost, isOnUserHost } from './lib/hostGate';
 import { setRestrictedSessionListener } from './lib/restrictedSession';
 
 // #255 强制改密屏的路径：唯一真相在 lib/forcePasswordGuard.ts（守卫判据与它同处）。
@@ -176,88 +176,34 @@ export const routes: RouteRecordRaw[] = [
 ];
 
 // history 可注入（单测用 createMemoryHistory）；默认 hash 模式。
-// #450 A2：`deps` 只为一件事存在——**跨 origin 跳转的两个副作用**（换地址、读当前 origin）必须可在单测里
-// 打桩：`window.location.replace()` 在 jsdom 里是「未实现」的导航（静默无效），而真跳会让用例跑出进程。
-// 生产路径两个缺省值就是 `window.location.replace` / `window.location.origin`，没有别的分支。
+// #450 A2 / feat-261202-01：`deps` 只为「读当前页面 origin」这一件事存在——两面严格隔离后**不再有跨 host
+// 整页跳转**（host 闸只做同 host 的路由改写），所以 `navigate` / `window.location.replace` 已删；仍要能在单测
+// 里桩 `window.location.origin`（判「我在哪个面」用它）。生产缺省 `window.location.origin`，没有别的分支。
 export interface RouterDeps {
-  /** 跳转落点（缺省 `window.location.replace`）。**跨 origin**：vue-router 管不到。 */
-  navigate?: (url: string) => void;
   /** 当前页面 origin（缺省 `window.location.origin`）。 */
   currentOrigin?: () => string;
-}
-
-/**
- * 跨 host 跳转熔断（2026-11-06）。
- *
- * 为什么需要它：`hostGate` 的每一跳单看都合法，但**两个 host 的登录 cookie 是 host-only ⇒ 可以是不同账号**
- * （8443=admin、9443=<fde_name> 是真实状态），于是「各自把自己认为不该在这里的路径送走」会互相撞成一个环。
- * 根因已在 `hostGate.ts` 修掉（管理台 host 不再跨 host 跳转），这里是**与具体路径无关的上界**：
- * 10 秒窗口内超过 3 次跨 host 跳转就停住 + console.error（诊断能截图给运维）。
- *
- * 存 `sessionStorage` 的理由：跨 host 是**整页导航**，内存变量会清零；而 sessionStorage 按 tab 保留。
- * 拿不到（隐私模式 / 被禁）⇒ fail-open，不拦（宁可多跳，也不要因为存储不可用而白屏）。
- */
-const HOST_HOP_KEY = 'station.hostGate.hops';
-const HOST_HOP_LIMIT = 3;
-const HOST_HOP_WINDOW_MS = 10_000;
-
-/** `scheme://host[:port]` 的 hostname（解析失败 ⇒ null）。判「我在哪个面」用它（与 hostGate 同口径）。 */
-function hostnameOf(value: string): string | null {
-  try {
-    return new URL(value).hostname.toLowerCase();
-  } catch {
-    return null;
-  }
-}
-
-/** `url` 与 `origin` 是否同源（用 URL 解析比，不做字符串前缀比较——443 与显式端口是同一 origin）。 */
-function sameOriginAs(url: string, origin: string): boolean {
-  try {
-    return new URL(url).origin === new URL(origin).origin;
-  } catch {
-    return false;
-  }
-}
-
-function allowHostHop(now = Date.now()): boolean {
-  try {
-    const raw = sessionStorage.getItem(HOST_HOP_KEY);
-    const prev = raw ? JSON.parse(raw) : null;
-    const inWindow = prev && typeof prev.at === 'number' && now - prev.at < HOST_HOP_WINDOW_MS;
-    const n = inWindow ? prev.n + 1 : 1;
-    sessionStorage.setItem(HOST_HOP_KEY, JSON.stringify({ n, at: now }));
-    return n <= HOST_HOP_LIMIT;
-  } catch {
-    return true;
-  }
-}
-
-function resetHostHopBudget(): void {
-  try {
-    sessionStorage.removeItem(HOST_HOP_KEY);
-  } catch {
-    /* 存储不可用：本来就没计数，无需复位 */
-  }
 }
 
 export function createAppRouter(
   history: RouterHistory = createWebHashHistory(),
   deps: RouterDeps = {},
 ): Router {
-  const navigate = deps.navigate ?? ((url: string) => { window.location.replace(url); });
   const currentOrigin = deps.currentOrigin ?? (() => window.location.origin);
   const router = createRouter({
     history,
     routes,
   });
 
-  // 全局守卫（auth = session cookie；/api/me 401/403 → /login）：
-  //   ⓪ #450 A2 host 闸：发现自己在错的 host 上 ⇒ 换 origin（跳完 `return false`，本次导航终止）；
-  //   ① 首次导航先探测 /api/me；② 已登录访问 /login → 回工作台；
-  //   ③ 未登录访问受保护路由 → /login；④ requiresRole 不满足 → 工作台（旧版 /admin 403 的 SPA 等价）。
-  //   ⑤ #255 受限会话：一切导航先被改写到 /change-password（「绕不过」的第二道机制，第一道在 App.vue）：
-  //      手改 URL、深链 #/session/<id>、前进/后退、已登录访问 /login 全部算「别处」；
-  //      旗标清掉后再访 /change-password 则送回落地页（不给正常用户留一个空屏）。
+  // 全局守卫（auth = session cookie；/api/me 401/403 → /login）——**两面严格隔离**（feat-261202-01）：
+  //   ① host 闸（只管管理台 host，判据在 lib/hostGate.ts）：在管理台 host 上把不属于管理台的路径**在同一个
+  //      host 上**改道 `/admin/users`（`return { path }` = 同 host 路由改写；**不再有跨 host 整页跳转**）。
+  //      排在 `ensureMe()` 之前：「我在哪个 host」与「我是谁」是两件事，前者不该先花一次 `/api/me` 往返。
+  //      `ensureSite()` **永不抛**：拿不到 `/api/site` ⇒ null ⇒ host 闸 fail-open（不跳）。
+  //   ② 用户面不知道管理台：用户面 host 上访问 `/admin*` ⇒ 回 `/`（不渲染管理台、不跨 host）。
+  //   ③ 首次导航探测 /api/me；已登录访问 /login → 回落地页。
+  //   ④ 身份 × 入口不符 ⇒ **就地登出 + /login**：管理台 host 挂着非管理员会话、用户面挂着无工位会话
+  //      （admin 或 fde 都算）都在本面毫无用处，留着只会被守卫推来推去成环；登出后下一跳是干净登录页。
+  //   ⑤ #255 受限会话：一切导航先被改写到 /change-password（「绕不过」的第二道机制，第一道在 App.vue）。
   // 死循环熔断（判据与理由见 lib/forcePasswordGuard.createRedirectBudget）：环转不起来 ⇒ 测试变红、
   // 线上停住 + 一条 warn，而不是把 CPU 与 CI 预算一起烧掉。
   const budget = createRedirectBudget();
@@ -267,61 +213,30 @@ export function createAppRouter(
       console.warn(`[router] 守卫重定向链条超过预算，已终止本次导航（目标 ${to.fullPath}）`);
       return false;
     }
-    // #450 A2：**host 闸排在最前面**（在 `auth.ensureMe()` 之前）——「我在哪个 host 上」与「我是谁」
-    // 是两件事，前者不该先花一次 `/api/me` 的往返（错的 host 上那个请求也会白跑一趟）。
-    // 判据本体在 lib/hostGate.ts（六行矩阵 + 防环 + fail-open 都有单测），这里只负责接线：
-    //  · `ensureSite()` **永不抛**：拿不到 `/api/site` ⇒ null ⇒ 判据 fail-open（不跳）。
-    //  · 命中 redirect 时用 `navigate`（= `window.location.replace`）换地址，并 **`return false` 终止本次导航**。
-    //    ⚠ 绝不能 `return { path }`：那是「在**当前** origin 上继续导航」，而我们刚刚决定这个 origin 是错的。
-    // ⚠ 唯一例外：`/admin*` 的跨 host 决策**需要登录态**——「未登录 / 非管理员访管理台」应当**留在本 host**
-    // 处理（跨 host 登录必然丢会话：cookie host-only ⇒ 送过去、登进去、再被踢回来的环，2026-11-06 真机复现）。
-    // 只有这条路径值得多花一次 `/api/me`；其它路径仍保持「先判 host、不白跑」的既有口径。
     const auth = useAuthStore();
-    const adminTarget = to.path.startsWith('/admin');
-    if (adminTarget && !auth.ready) {
-      try {
-        await auth.ensureMe();
-      } catch {
-        auth.user = null;
-      }
-    }
+    // ① host 闸（只管管理台 host）：**同 host 路由改写**（管理台 host 的非管理路径 ⇒ /admin/users），
+    //    不跨 host、不整页重载，所以 `return { path }` 就是对的（不存在「当前 origin 是错的」这回事）。
+    //    `ensureSite()` **永不抛**：拿不到 ⇒ siteInfo null ⇒ hostGate fail-open（allow）。排在 ensureMe 前：
+    //    判 host 不该先花一次 `/api/me` 往返。
     const siteInfo = await useSiteStore().ensureSite();
-    const hostGate = hostGateDecision({
+    const gate = hostGateDecision({
       currentOrigin: currentOrigin(),
-      userBaseUrl: siteInfo?.userBaseUrl,
+      // `siteInfo` 为 null（端点挂 / 超时 / 形状不对）⇒ `undefined` ⇒ hostGate fail-open（allow）。
       adminBaseUrl: siteInfo?.adminBaseUrl,
-      // `fullPath`（路径 + query）原样进 hash：`#/session/<id>?tab=x` 的深链不能被吃掉。
+      // `fullPath`（路径 + query）参与判定：`/login?redirect=…` 不能因带 query 被误改道（hostGate 内部剥 query 比较）。
       toPath: to.fullPath,
     });
-    if (hostGate.action === 'redirect') {
-      // 跨 host 跳转熔断（2026-11-06 真机「8443 ↔ 9443 疯狂跳转」的兜底）。
-      // 任何单侧判据都可能自洽却互相对撞（两个 host 的会话可以是不同账号），所以除了修根因，
-      // 还要有一条**与具体路径无关**的上界：10 秒内跨 host 跳转超过 3 次 ⇒ 停住并留诊断。
-      // 判据用 sessionStorage（同一 tab 内跨整页导航仍在），拿不到就 fail-open（不拦）。
-      if (!allowHostHop()) {
-        console.error('[router] host 闸跳转熔断：10s 内已跨 host 跳转 3 次，停在当前页', {
-          from: currentOrigin(),
-          to: hostGate.url,
-          path: to.fullPath,
-        });
-        return false;
-      }
-      // ① 未登录 + 目标是管理路径 ⇒ 就在**本 host** 登录（登录后是管理员再跨过去）。
-      if (adminTarget && !auth.user) return { path: '/login', query: { redirect: to.fullPath } };
-      // ② 已登录但**不是管理员** + 管理路径 ⇒ 回工作台（不把人送去一个他进不去的入口）。
-      if (adminTarget && auth.user && auth.user.role !== 'admin') return { path: '/' };
-      // 同 host 改道（如管理台 host 的 `/` ⇒ `/admin/users`）走 **hash 内导航**，不整页重载：
-      // 跨 host 才需要 `window.location.replace`（那是换 origin 的唯一办法）。
-      // 判据用 `new URL().origin`（443 与显式端口的等价性靠它，不靠字符串前缀）。
-      const sameHost = sameOriginAs(hostGate.url, currentOrigin());
-      if (sameHost) {
-        const target = new URL(hostGate.url);
-        return { path: target.hash.replace(/^#/, '') || '/' };
-      }
-      navigate(hostGate.url);
-      return false;
-    }
-    resetHostHopBudget();
+    if (gate.action === 'rewrite') return { path: gate.path };
+
+    // ② 用户面 host 上访问 `/admin*` ⇒ 回 `/`（用户面不渲染管理台，也不把人送去另一个 host）。
+    //    ⚠ 只认**正面证据**（`userBaseUrl` 命中当前 host）：判不出 host 时不能把「不是管理台」当成
+    //    「就是用户面」——管理台面 `adminBaseUrl` 拿不到时那样做会把 `/admin*` 全弹走、管理台直接打不开。
+    const here = currentOrigin();
+    const onAdmin = isOnAdminHost(here, siteInfo?.adminBaseUrl);
+    const onUser = isOnUserHost(here, siteInfo?.userBaseUrl);
+    if (onUser && isAdminPath(to.path)) return { path: '/' };
+
+    // ③ 首次导航探测身份（host 判定已在上面完成，不白跑；只有确认要渲染本面才花这次往返）。
     if (!auth.ready) {
       try {
         await auth.ensureMe();
@@ -330,36 +245,25 @@ export function createAppRouter(
         auth.user = null;
       }
     }
-    // 「身份 × 入口」不符 ⇒ **就地登出**（2026-11-06 真机无限环的第二个来源）。
-    //
-    // 两个 host 的登录 cookie 是 host-only ⇒ 它们可以是**不同账号**。管理台上挂着一个 FDE 会话时：
-    // 每条 `/admin*` 都被 requiresRole 踢回 `/`，而 `/` 又被 hostGate 改道回 `/admin/users` ⇒ 环；
-    // 用户面上挂着一个无工位 admin 会话同理（`/` ⇄ `/admin/users`）。这类会话在本入口**毫无用处**
-    // （管理台入口对非 admin 的所有 API 都是 403/404），留着只会让守卫把它推来推去。
-    // 登出后 `auth.user` 变 null，下一跳就是干净的登录页，环自然断掉。
+
+    // ④ 两面严格隔离：不属于本面的会话**就地登出 + /login**（两面互不给地址，不做跨面送人）。
+    //    为什么用登出而不是改写：留着会被守卫推去本面一个并不存在的目的地（改写目标又被守卫再改写），
+    //    最终撞上预算。登出后下一跳是干净的登录页，**没有环**。
+    //    只在**拿到了 site 信息**时执行（判不出 host 就不知道自己在哪个面 ⇒ 宁可不拦）。
     if (siteInfo && auth.user) {
-      const hereHost = hostnameOf(currentOrigin());
-      const adminHost = hostnameOf(siteInfo.adminBaseUrl);
-      const userHost = hostnameOf(siteInfo.userBaseUrl);
-      const onAdmin = !!(hereHost && adminHost && hereHost === adminHost);
-      const onUser = !!(hereHost && userHost && hereHost === userHost);
-      // ① 管理台上挂着非管理员会话 ⇒ 登出，停在登录页（他在管理台没有目的地，任何跳转都会成环）。
+      // 管理台 host 挂着非管理员会话 ⇒ 登出（他在管理台没有目的地，任何跳转都会成环）。
       if (onAdmin && auth.user.role !== 'admin') {
         await auth.logout();
         return { path: '/login' };
       }
-      // ② 用户面上挂着**无工位管理员**会话 ⇒ 登出后送去管理台（他唯一的入口，目标明确）。
-      //    先登出是必须的：不清掉用户面这份会话，管理台那边若挂着别人又会互相送回。
-      if (onUser && auth.user.role === 'admin' && !auth.user.fde_name) {
+      // 用户面 host 挂着无工位会话（admin 与 fde 都算）⇒ 登出（用户面每个 API 都会因缺 fde_name 报错）。
+      // 同样只认正面证据（见上面 ② 的 fail-open 理由）。
+      if (onUser && hasNoSeat(auth.user)) {
         await auth.logout();
-        const adminTarget = hashUrl(siteInfo.adminBaseUrl, '/admin/users');
-        if (adminTarget !== null) {
-          navigate(adminTarget);
-          return false;
-        }
         return { path: '/login' };
       }
     }
+
     // 受限态（服务端旗标）：除改密屏本身，其余一律拦回去。判据本体在 lib/forcePasswordGuard.ts
     // （可直接单测，不靠挂载），这里只负责接线。**它排在 public 判定之前**，
     // 所以 /login 也不能成为绕过口（登录后访问 /login 会被改写到改密屏）。
@@ -382,25 +286,14 @@ export function createAppRouter(
     }
     // 未登录访问受保护路由 → /login，并带 redirect 回跳（登录后恢复原目标，如深链会话）。
     if (!auth.user) return { path: '/login', query: { redirect: to.fullPath } };
-    // #332：没有工位的平台管理员（`role==='admin' && !fde_name`）不得停留在工作台（`/`、`/session/:id`）
-    // ⇒ 一律改写去管理台。接在「未登录 → /login」之后、「requiresRole」之前：
-    //  • 排在这里 ⇒ 拦在**挂载前**，WorkbenchView 的 onMounted（GET /api/dirs + /api/sessions + /api/me/ports）
-    //    根本不跑，三趟空请求一条都不发（工单 §二.2）；深链 `#/session/<id>`（别人的会话）也因此
-    //    不再先踢回 `#/` 再被工作台空转一次（§二.3）。
-    //  • 与 requiresRole 互不干扰：/admin* 不是工作台路由（判据直接 next），而 fde 访 /admin 的回退仍走下面那条。
-    const gate = workbenchGateDecision({ user: auth.user, toPath: to.path });
-    if (gate.action === 'rewrite') return { path: gate.path };
-    // #648：`requiresRole` 的回退不能把人送回「他根本进不去的工作台」，否则与上面的准入闸构成无限环。
-    // 第 ④ 类人（`fde` 且无 `fde_name`）被准入闸改写去 `/admin`，而 `/admin*` 的 requiresRole 又把他踢回
-    // `/` ⇒ `/` ⇄ `/admin/users`（实测：挂载级用例里 vue-router 直接中止导航，熔断器 `createRedirectBudget`
-    // 烧到底 + 一条 warn，用户拿到的是一个空屏 —— 比 500 更难查）。
-    // ⇒ **没有工位的人留在管理台**（两害相权：管理台对非 admin 是 403 空壳，工作台对他是一进去就
-    //   `/api/dirs` 500 + `/api/sessions` 400）。有工位的 fde 访 `/admin*` 照旧踢回 `/`（行为不变）。
-    if (to.meta.requiresRole && auth.user.role !== to.meta.requiresRole && !hasNoSeat(auth.user)) {
+    // requiresRole 不满足 → 回工作台（旧版 /admin 403 的 SPA 等价）。两面隔离后无工位/非管理员会话已在④
+    // 被就地登出，能走到这条的要么是命中的 admin、要么是有工位的人访了别的 requiresRole 路由 ⇒ 不再需要 `!hasNoSeat` 兜环。
+    if (to.meta.requiresRole && auth.user.role !== to.meta.requiresRole) {
       return { path: '/' };
     }
     return true;
   });
+
 
   // 链条只在「一次导航真正落地」后归零（重定向期间 beforeEach 反复进来，afterEach 不会跑）。
   router.afterEach(() => budget.reset());

@@ -101,7 +101,11 @@ const filteredUsers = computed(() => {
   );
 });
 const deleteMatchesLogin = computed(() =>
-  Boolean(deleteUser.value && deleteConfirmation.value === deleteUser.value.login),
+  // 口径与后端一致（大小写无关）：UI 层是 JS 归一，仅用于确认框（真正唯一性以 SQL 侧 lower() 为准）。
+  Boolean(
+    deleteUser.value
+    && deleteConfirmation.value.toLowerCase() === deleteUser.value.login.toLowerCase(),
+  ),
 );
 const onboardableGitHosts = computed(() =>
   admin.gitHosts.filter((host) => host.enabled && host.provider !== 'azure'),

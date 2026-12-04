@@ -237,3 +237,19 @@ GET DTO（键名 camelCase，与本仓其它管理台 DTO 一致）：
 「实际发出去那一份」的另一半是**注入链**：某次具体 run 到底吃的是哪一份、经哪个会话。本期押后，因为它要一个**坐标**才能定位——
 要选一个会话或一个目录（见 `sessions.cwd`）才谈得上「这一次 run 用的是哪份」。本页只给**按工位**的两份账（文件级真相），
 不给**按会话/按 run** 的注入回放。谁要那半截，请另开单并**指明坐标来源**（会话 id 或 `sessions.cwd`），别再默认「页面能选出来」。
+
+## §5/§6 增补（issue #1008 方案 A：内置默认文本双语）
+
+- **内置模板双语**：`AGENTS_MD_TEMPLATE_BODY` / `AGENTS_MD_ADDENDUM_HEADER` / `TITLE_SYSTEM_PROMPT`
+  各有一份英文件（`AGENTS_MD_TEMPLATE_BODY_EN` / `AGENTS_MD_ADDENDUM_HEADER_EN` /
+  `TITLE_SYSTEM_PROMPT_EN`），中文原件逐字节不动。管理员的 override / addendum **逐字节照搬**，
+  语言不参与任何加工（`override !== ''` 时不看 locale）。
+- **选择口径**：`~/AGENTS.md` 那一份按**工位属主**的 `users.locale`（按 `fde_name` 查）选，
+  会话命名 system prompt 按**会话属主**的 `users.locale` 选；值一律过 `normalizeUserLocale()`，
+  **`null` / 脏值 / 读不到 / 读失败 ⇒ 落 `zh-CN`**（= 本单之前的逐字节行为，既有判据不动）。
+  管理台 DTO 与 HTTP 响应里的「内置默认文本」按**请求语言**（`resolveRequestLocale(req)`）渲染。
+- **写侧字节闸取最坏情况**：保存时不知道这份内容将来会渲染给哪种语言的工位 ⇒
+  `agentsMdRenderBudget()` 的 `templateBytes` 取两种语言里**更大**的那份、追加段节标题
+  （`addendumOverheadBytes`）同样取大、标识行取**更长**的那种（同一 `fdeName` 下按字节取 max）。
+  英文正文的自律口径是**条数与中文一一对应、字节数不超过中文**，
+  **不靠抬高 `AGENTS_MD_INJECT_MAX_BYTES`** 绕过写侧闸。

@@ -42,6 +42,7 @@ export const OTHER_LABEL = 'other';
  */
 export const ERROR_CLASSES = Object.freeze([
   'mcp_unreachable', 'mcp_call_timeout', 'mcp_bad_response', 'mcp_backoff',
+  'mcp_frame_too_large',
   'mcp_hub_closed', 'mcp_credential_missing', 'mcp_item_not_found', 'mcp_not_mcp_kind',
   'unknown',
 ]);

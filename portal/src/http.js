@@ -65,6 +65,7 @@ import { metricsApiPayload } from './system-metrics.js'; // #650：管理台系�
 import { incCapabilityCall, incPolicyDenied } from './capability-metrics.js';
 import { resolveRequestLocale } from './locale.js'; // #803 S1：请求语言谈判（错误文案 + 运行时设置 label/hint 共用，纯函数零依赖）
 import { normalizeUserLocale, setUserLocale } from './db.js'; // #828 P1：账号级语言偏好的写侧归一化 + 写库
+import { enqueueMaterializeChange } from './outbox.js'; // #1008：语言变了要按新语言重物化该工位的 `~/AGENTS.md`
 
 /**
  * **全站 JSON 请求体默认上限（内存护栏 + scrypt 保护）。**
@@ -1356,9 +1357,10 @@ async function routeApi(req, res, ctx, url) {
   }
 
   // ---- #450 A2：GET /api/site（公开、零秘密）----
-  // 前端要知道「用户面与管理台各自的对外 URL」（跨 host 跳转的落点），而**登录页也要用**它 ⇒ 不能要求会话。
-  // 只回这两个 URL：不含版本号 / 镜像 / host 清单 / ADMIN_IP_ALLOWLIST 等运维面信息（零秘密）。
-  // 两个值都来自既有配置（`resolvePublicBaseUrl` 的产物与 A1 的 `adminPublicBaseUrl`），handler 里**不另拼 URL**
+  // 前端要知道「本面的对外 URL」，而**登录页也要用**它 ⇒ 不能要求会话。
+  // 每面只回一个 URL（不含版本号 / 镜像 / host 清单 / ADMIN_IP_ALLOWLIST 等运维面信息 ⇒ 零秘密）：
+  //   两面严格隔离——用户面拿不到管理台地址、管理台拿不到用户面地址，这是设计，不是降级。
+  // 值都来自既有配置（`resolvePublicBaseUrl` 的产物与 A1 的 `adminPublicBaseUrl`），handler 里**不另拼 URL**
   // ——拼第二套就一定会与 agentd 拿到的 base URL / 预览 URL 漂移。
   // 两个入口都可达：管理台入口侧靠 routes.js 的 `admin-auth` 允许面 + `admin-deny-api` 的排除列表
   //（两份列表严格互补，`portal/test/routes.test.js` 用规则求值器钉住「/api/site 命中 admin-auth 而非 deny」）。
@@ -1366,13 +1368,17 @@ async function routeApi(req, res, ctx, url) {
     if (req.method !== 'GET') {
       throw new HttpError(405, 'method_not_allowed', 'method not allowed');
     }
+    const adminHostname = baseUrlHostname(config.adminPublicBaseUrl);
+    if (adminHostname && requestHostname(req) === adminHostname) {
+      // 管理台面：只回 adminBaseUrl（单键）。管理台不知道、也不需要知道用户面地址。
+      return sendJson(res, 200, { adminBaseUrl: config.adminPublicBaseUrl });
+    }
+    // 用户面（含判不出 host 的直连 / 测试桩 ⇒ requestHostname 为 null）：只回 userBaseUrl（单键），
+    // **跟随请求入口**（2026-11-06 真机：从 https:8443 进来却被告知用户面在 `http://…:8090` ⇒ 从 https 掉回 http）。
+    // 只在「请求确实打在用户面 host 上」时才跟随，否则退回配置（不拿别的 host 去拼用户面 URL）。
     return sendJson(res, 200, {
-      // `userBaseUrl` **跟随请求入口**（2026-11-06 真机：从 https:8443 进来却被告知用户面在
-      // `http://…:8090`，于是「回工作台」把人从 https 送回 http）。只在「请求确实打在用户面 host 上」
-      // 时才跟随；管理台 host 来问时仍报配置值（它不知道用户平时用哪个入口）。
-      userBaseUrl: entryBaseFromRequest(req, { expectHost: configuredUserHostname(config.portalPublicBaseUrl) })
+      userBaseUrl: entryBaseFromRequest(req, { expectHost: baseUrlHostname(config.portalPublicBaseUrl) })
         ?? config.portalPublicBaseUrl,
-      adminBaseUrl: config.adminPublicBaseUrl,
     });
   }
 
@@ -1442,6 +1448,17 @@ async function routeApi(req, res, ctx, url) {
       throw new HttpError(400, 'validation_failed', "locale 只允许 'zh-CN'、'en' 或 null", { en: "locale must be 'zh-CN', 'en', or null", details: { field: 'locale' } });
     }
     const stored = await setUserLocale(ctx.pool, session.user.id, norm.value);
+    // #1008：`~/AGENTS.md` 的内置文本在**物化时**按属主 `users.locale` 选语言 ⇒ 语言变了必须让这个
+    // 工位重物化一次。不入队的话，文件会一直停在旧语言，直到别的什么事件顺带触发一次物化（可能是几天后），
+    // 而界面/预览已经按新语言显示——那正是本单要消除的「界面与实际注入不一致」。
+    // 入队失败只记 warn：语言本身已经写进去了，不该因为一次 outbox 写失败给用户 500（下次事件会补上）。
+    if (session.user.fde_name) {
+      try {
+        await enqueueMaterializeChange(ctx.pool, { fdeId: session.user.id, op: 'upsert' });
+      } catch (err) {
+        ctx.log?.warn?.(`[me/locale] 重物化入队失败 fde=${session.user.id}: ${err?.message ?? err}`);
+      }
+    }
     return sendJson(res, 200, { locale: stored });
   }
   if (pathname === '/api/me/git-credential') {
@@ -1991,6 +2008,24 @@ async function handleUserApiTokens(req, res, ctx, match) {
 async function handleAdminApi(req, res, ctx, url) {
   const { pathname } = url;
   const session = await requireAdmin(req, ctx); // 所有 /api/admin/* 端点统一先鉴权
+
+  // issue #981 ②/⑦：凭据轮换/撤销、条目配置更新后**立即**失效该 slug 的常驻 MCP 进程。
+  // hub 解析口径与 `/api/internal/mcp/tools/call` 那处一致（`ctx.mcpHub` 注入优先，否则共享单例）。
+  // ⚠ 必须定义在**本函数最前面**：下面的 market 条目 PUT 在凭据面之前就会用到它，
+  // 而 `const` 有 TDZ ⇒ 放到后面会让那条路 ReferenceError（不是「未定义」，是「还没初始化」）。
+  const invalidateMcpSlug = async (slug, why) => {
+    try {
+      const hub = ctx.mcpHub ?? mcpHubLib.getSharedMcpHub({
+        pool: ctx.pool,
+        log: (level, msg, fields) => ctx.log?.[level ?? 'info']?.(`[mcp-hub] ${msg} ${JSON.stringify(fields ?? {})}`),
+      });
+      await hub.invalidate(slug, { why });
+    } catch (err) {
+      // 评审必修④：**凭据/条目已经写成功了**，失效失败不能把 200 变成 500（客户端会以为没写进去、
+      // 重试写一次）。这里只记 warn（不含凭据值），降级事实留给管理面 health 看。
+      ctx.log?.warn?.(`[mcp-hub] invalidate 失败 slug=${slug} why=${why}：${String(err?.message ?? err)}`);
+    }
+  };
 
   // ---- issue #586：「关于」面板（平台自述的版本三格）------------------------------------
   // **只读、零副作用、零新错误码**：读镜像里烘的 build-info.json（前两格）+ `containers.agent_version`
@@ -2629,7 +2664,7 @@ async function handleAdminApi(req, res, ctx, url) {
   if (pathname === '/api/admin/prompts') {
     if (req.method === 'GET') {
       return sendJson(res, 200, await platformPrompts.getPlatformPrompts({
-        pool: ctx.pool, log: ctx.log,
+        pool: ctx.pool, log: ctx.log, locale: resolveRequestLocale(req),
       }));
     }
     throw new HttpError(405, 'method_not_allowed', 'method not allowed');
@@ -2677,6 +2712,8 @@ async function handleAdminApi(req, res, ctx, url) {
       text: body.text,
       actorId: session.user.id,
       log: ctx.log,
+      locale: resolveRequestLocale(req),
+      // 响应里那份 DTO 的内置文本按**请求语言**渲染（issue #1008 方案 A）。
     });
     // 保存已成 ⇒ 这次真会扇出 ⇒ 计一次（越界/形状错的 400 在上面已抛 ⇒ 不走到这里 ⇒ 不计）。
     ctx.platformPromptsLimiter.recordFailure(promptLimitKey);
@@ -2892,6 +2929,10 @@ async function handleAdminApi(req, res, ctx, url) {
       requireJson(req);
       const body = await readJsonBody(req, market.BUNDLE_MAX_BODY_BYTES);
       const item = await market.updateItem({ pool: ctx.pool, actorId: session.user.id, itemId, fields: body });
+      // issue #981 ⑦：mcp 条目的 manifest/命令/参数变了 ⇒ 已启动的进程还按旧 spec 跑，必须失效。
+      // 评审必修③：失效是「安全方向」的收尾（不能让旧凭据/旧 spec 的进程继续跑），**必须排在写审计之前**：
+      // 审计抛错不能短路失效，否则账已成功、进程还是旧的。
+      if (item.kind === 'mcp') await invalidateMcpSlug(item.slug, '条目配置已更新');
       await auth.audit(ctx.pool, {
         actorId: session.user.id,
         action: 'admin.capability_updated',
@@ -2928,6 +2969,7 @@ async function handleAdminApi(req, res, ctx, url) {
         slug, slot, value: body?.value, pool: ctx.pool, actorId: session.user.id,
         credsDir: ctx.config?.mcpCredsDir ?? null,
       });
+      await invalidateMcpSlug(slug, '凭据已轮换');   // issue #981 ②：轮换立即失效旧进程
       return sendJson(res, 200, out);   // {ok:true,set:true}，**不含值**
     }
     if (req.method === 'DELETE') {
@@ -2936,6 +2978,7 @@ async function handleAdminApi(req, res, ctx, url) {
         slug, slot, pool: ctx.pool, actorId: session.user.id,
         credsDir: ctx.config?.mcpCredsDir ?? null,
       });
+      await invalidateMcpSlug(slug, '凭据已撤销');   // issue #981 ②：撤销立即失效旧进程
       return sendJson(res, 200, out);   // {ok:true,set:false}
     }
     throw new HttpError(405, 'method_not_allowed', 'method not allowed');
@@ -2959,6 +3002,15 @@ async function handleAdminApi(req, res, ctx, url) {
         fdeName, gitHostId, docker: ctx.adminDocker(), log: ctx.log,
       });
     } catch (err) {
+      // issue #1001：`last_admin` 是**可操作**的拒绝（这次 provision 会把最后一名 active admin 踢出集合），
+      // 不能被扫成 500 `provision_failed`——否则管理员只看到「provision 失败」而不是「为什么被拒」。
+      // 副作用口径（评审必修⑤，别说成「库里什么都没变」）：护栏那条 UPDATE 已在事务里回滚，
+      // **`users.status` 这一格确实不变**；但 `onboardFde` 更早的步骤（IPAM 网络分配走独立事务、
+      // `INSERT INTO containers`）在判定之前就已提交 ⇒ 它们可能已落库。那是任何 onboardFde 失败
+      // 都有的既有形状（不是 last_admin 特有），残留由对账循环收敛。错误码与 `updateUser`/`deleteUser` 同码。
+      if (err?.code === 'last_admin') {
+        throw new HttpError(err.httpStatus ?? 409, 'last_admin', String(err.message ?? err), { details: err.details });
+      }
       // 对账循环仍在后台跑，失败不致命——把原因回给 admin（无敏感信息）。
       throw new HttpError(500, 'provision_failed', String(err?.message ?? err));
     }
@@ -3314,7 +3366,7 @@ async function handleAdminAudit(req, res, ctx, url, session) {
   if (actor !== null && actor !== '') {
     const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(actor);
     params.push(actor);
-    where.push(isUuid ? `a.actor_id = $${params.length}` : `u.login = $${params.length}`);
+    where.push(isUuid ? `a.actor_id = $${params.length}` : `lower(u.login) = lower($${params.length})`);
     filterUsed.actor = auditFilterText(actor);
   }
 
@@ -5112,7 +5164,9 @@ async function handleLoginStep1(req, res, ctx) {
   }
 
   const ip = clientIp(req);
-  const rlKey = `login:${ip}:${login}`;
+  // 限流键里的 login 用 JS toLowerCase() 归一：这是**近似归一**——限流在查库前构造，拿不到 PG 的
+  // lower()；身份判定仍以 SQL 侧 lower() 为准（auth.js 走 lower(login)=lower($1)）。别以为限流键与身份匹配同键。
+  const rlKey = `login:${ip}:${login.toLowerCase()}`;
   const check = ctx.loginLimiter.check(rlKey);
   if (!check.allowed) {
     // 片 D：限流打满是最强的爆破信号，也要记（`rate_limited`）。best-effort，绝不改变 429 响应。
@@ -6059,13 +6113,32 @@ async function handleForwardAuth(req, res, ctx) {
  * `expectHost` 给了就只在「请求确实打在这个 host 上」时才跟随——管理台 host 问
  * 「用户面在哪」时不能拿管理台的 host 去拼用户面 URL。
  */
-/** 配置里的用户面 hostname（解析不出来 ⇒ null，`entryBaseFromRequest` 就不做 host 校验）。 */
-function configuredUserHostname(publicBaseUrl) {
+/** base URL 的 hostname（解析不出来 ⇒ null；用于 host 比较与 `entryBaseFromRequest` 的 host 校验）。 */
+function baseUrlHostname(baseUrl) {
   try {
-    return new URL(publicBaseUrl).hostname;
+    return new URL(baseUrl).hostname;
   } catch {
     return null;
   }
+}
+
+/**
+ * 取请求所打在的 hostname：`X-Forwarded-Host` 优先、其次 `Host`；取第一个值、剥端口、小写。
+ * 与 `entryBaseFromRequest` 不同——这里不依赖 `X-Forwarded-Proto`，只要知道「请求打在哪个 host」即可判面。
+ * 拿不到（直连测试桩没 Host）⇒ null。
+ *
+ * 可信边界（#1018 评审 minor 的答复，不改行为）：这两个头只决定「回哪一个键」，伪造它最多多拿一个
+ * **本面之外**的 base URL。公共入口上 Traefik **不信任**入站 `X-Forwarded-*`（`deploy/traefik/traefik.yml`
+ * 头注与 `docs/design/topology.md` §「public entryPoint 不配 forwardedHeaders.insecure」），它会按真实
+ * `Host` 重写这些头 ⇒ 公网请求无法用伪造头翻面。能伪造的只剩「直连 portal 的发布端口」的调用方，
+ * 而那个端口只发布在宿主回环（`deploy/docker-compose.yml`）—— 本来就在宿主上，不构成对 FDE 用户的暴露。
+ */
+function requestHostname(req) {
+  const pick = (v) => (typeof v === 'string' ? v.split(',')[0].trim() : '');
+  const host = pick(req.headers['x-forwarded-host']) || pick(req.headers.host);
+  if (!host) return null;
+  const hostname = /^\[/.test(host) ? host.slice(0, host.indexOf(']') + 1) : host.split(':')[0];
+  return hostname ? hostname.toLowerCase() : null;
 }
 
 function entryBaseFromRequest(req, { expectHost = null } = {}) {
@@ -6623,10 +6696,16 @@ function claimTokenHeader(req) {
 async function backfillToolsCache({ hub, pool, slug, log } = {}) {
   try {
     if (typeof hub?.listTools !== 'function') return;
-    if (!await market.toolsCacheIsEmpty({ pool, slug })) return;
+    // issue #981 ⑤：代号要在**慢操作之前**读——`listTools` 可能几秒，这期间别的副本/请求
+    // 可能已经写入了更新的结果；写的时候拿这个代号当 CAS 谓词，落空就放弃（先提交的赢）。
+    const st = await market.readToolsCacheState({ pool, slug });
+    if (!st.exists || !st.empty) return;
     const { tools } = await hub.listTools({ slug });
     if (Array.isArray(tools) && tools.length > 0) {
-      await market.recordToolsCache({ pool, slug, tools });
+      const out = await market.recordToolsCache({ pool, slug, tools, expectedGen: st.gen });
+      if (out.written === false) {
+        log?.debug?.(`[mcp-hub] tools_cache 回填落空（代号已变，放弃写）：${slug}`);
+      }
     }
   } catch (err) {
     log?.warn?.(`[mcp-hub] tools_cache 惰性补齐失败（忽略，不影响本次调用）：${slug}: ${String(err?.code ?? '')} ${String(err?.message ?? err)}`);
