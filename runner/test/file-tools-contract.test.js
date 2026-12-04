@@ -1,20 +1,24 @@
-// 上游文件工具契约（erix-agent/contract-tests）跑在 station 装配工厂上（工单 D3 / M1）。
-// 契约面（29 项）钉的是「换个实现也会坑调用方」的事：executeTool 两种调用形态、谓词以绝对路径被
-// 调用且**越界返回错误文本而非抛**、readFile 单次返回不超过 max_bytes、vendor/隐藏目录默认跳过且
-// 带排除账、无命中统一口径、遍历可被 context.signal 中止、searchText/rg/grep 命中正文逐字相等。
-// 契约不覆盖的 station 特有行为（maskedPaths 遮蔽、白名单工具面、jail 谓词与调用方谓词**相与**、
-// issue #211 的入口中止检查）在本文件后半部分自带用例钉住。
-// 隔离约定：契约套件自带 tmp cwd 注入，不碰真实环境。
+// station 文件工具契约格（本站自有；工单 261204-02 / S2 后本文件不再跑上游套件）。
+//
+// 为什么上游 `fileToolsContract` 已退役（一句话）：**0.35 的套件钉的是「没有谓词、核心集含 glob」
+// 的工厂（传 `allowRead` 要抛 `TypeError`），与本站收编 v0.34.0 后故意保留的语义相反**；契约面改由
+// 本站自有的格承担（本文件 + `file-tools.test.js` / `masked-paths.test.js` / `vendor-provenance.test.js`）。
+// 上游升级不再自动验收本站的文件工具面——这是收编的**已计代价**（见 `runner/lib/file-tools.js` 文件头
+// 与 `runner/lib/vendor/erix-file-tools-0.34.0.js` 的 provenance 头）。
+//
+// 本文件自有格钉的面（一条没删、一条没放宽）：工具面白名单（名称与 executors 逐字对）、
+// `createToolRegistry` 能接本站的 executors/schemas、maskedPaths 遮蔽、jail 谓词与调用方谓词**相与**、
+// issue #211 的入口中止检查、issue #259 只读例外的读/写两侧与「遮蔽落在例外里仍藏得住密钥」。
+// 隔离约定：临时目录自带 tmp cwd（realpath 后比对），不碰真实环境。
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileToolsContract } from 'erix-agent/contract-tests';
 import { createToolRegistry } from 'erix-agent/tools';
 import { createJail, createStationFileTools, STATION_FILE_TOOL_NAMES } from '../lib/file-tools.js';
 
-/** 装配 station 工厂成契约套件期望的 createFileTools 形状（jail 根 = 注入的 cwd）。 */
+/** 本站自有用例的装配助手：jail 根 = 注入的 cwd，其余透传给 `createStationFileTools`。 */
 function createFileTools(options = {}) {
   const cwd = options.cwd ?? process.cwd();
   const jail = createJail({ root: cwd, writable: [cwd], maskedPaths: options.maskedPaths });
@@ -27,10 +31,8 @@ function createFileTools(options = {}) {
   });
 }
 
-fileToolsContract('station', { createFileTools });
-
 // ---------------------------------------------------------------------------
-// station 特有行为（契约套件不覆盖的面）
+// station 特有行为（原契约套件不覆盖的面；现在是本文件的主体）
 // ---------------------------------------------------------------------------
 
 /** tmp 目录（realpath 后交给断言，避免 /var→/private/var 这类符号链接根因干扰路径比对）。 */

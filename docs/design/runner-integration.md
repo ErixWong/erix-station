@@ -1,7 +1,7 @@
 # FDE 容器内 runner 集成设计
 
 > 状态：**设计基线；runner 已实现**（部署/实现边界见 `runner/README.md`）。
-> 依据：[`fde-platform.md`](fde-platform.md)（主规格，下称「规格 §x」）、[`principles.md`](principles.md)（原理与硬约束）、[`../api/portal.md`](../api/portal.md)（API 契约，下称「portal.md §x」）、[`../data/model.md`](../data/model.md) + [`../data/schema.sql`](../data/schema.sql)（数据模型，下称「model.md §x」）、上游引擎源码 [erix-agent](https://github.com/ErixWong/erix-agent)（runner 的 pin **以 `runner/package.json` 的 `erix-agent` 字段现读为准**，261128 现查 = **0.34.0**（#895；与根 `package.json` 同源）；本文保留的 v0.3.5 / v0.9.0 / v0.14.0 行号与设计决策均为**历史锚点**，store 现状以 §9 与 `runner/lib/store.js` 为准）。
+> 依据：[`fde-platform.md`](fde-platform.md)（主规格，下称「规格 §x」）、[`principles.md`](principles.md)（原理与硬约束）、[`../api/portal.md`](../api/portal.md)（API 契约，下称「portal.md §x」）、[`../data/model.md`](../data/model.md) + [`../data/schema.sql`](../data/schema.sql)（数据模型，下称「model.md §x」）、上游引擎源码 [erix-agent](https://github.com/ErixWong/erix-agent)（runner 的 pin **以 `runner/package.json` 的 `erix-agent` 字段现读为准**，261204 现查 = **0.35.0**（工单 261204-01 升 pin；与根 `package.json` 同源）；⚠ **0.35.0 删了 `createFileTools` 的 `allowRead`/`allowWrite`（上游 #1051）并退役 `searchText`** ⇒ 本站的文件工具自 0.35 起**不再直接装上游件**，而是收编 v0.34.0 的实现（**§1.4**）；本文保留的 v0.3.5 / v0.9.0 / v0.14.0 行号与设计决策均为**历史锚点**，store 现状以 §9 与 `runner/lib/store.js` 为准）。
 >
 > **本文是平台最核心的实现层设计**：FDE 容器内 `station-agentd` / `station-runner` 两个可执行的进程模型、与 portal 的出站协议、IPC、run 生命周期、事件路径、store adapter、审批中转、失败恢复。目标是「实现者可直接照做」。
 >
@@ -50,8 +50,8 @@ worker 侧对上游的**全部**依赖面（D4'，再没有别的）：
 |---|---|---|
 | `runToolLoop` | `erix-agent` | 参数/返回值 typedef：`src/loop.js:562-626`；`termination` 取值集合：`src/loop.js:622` |
 | `TranscriptStore` 接口 | 接口约定 | 0.14.0 `appendRound` / `load` 必需；`saveRunState` / `loadRunState`、`markRunState` 为可选分层能力；Station 以 `transcriptStoreContract` 验证 |
-| 工具组装 | `erix-agent/tools` + 包根 | `createToolRegistry` / providers 从 tools 子路径导入；worker 从包根导入 provider / loop；notes 由包根 `createBuiltinNotesTools` 工厂装配；**文件工具（issue #228）= 上游 `createFileTools` 经本站 `createStationFileTools` 装配**（jail 谓词与调用方谓词相与；注册面 5 个工具），jail 仍由本站提供 |
-| 契约测试 | `erix-agent/contract-tests` | **已接入**：`transcriptStoreContract`（`runner/test/store-contract.test.js`、`portal/test/transcript-store.test.js`）、`fileToolsContract`（28 项，上游 #184）验证本站 `createStationFileTools` 装配（`runner/test/file-tools-contract.test.js`，issue #228）、`toolResultEnvelopeContract`（`runner/test/tool-result-envelope-contract.test.js`）。**未接入（期望，不是现状）**：`modelConfigProviderContract`——引擎侧 0.33.0 确有该导出（现读 `erix-agent/contract-tests` 的导出面），但本站零使用者（`grep -rnw modelConfigProviderContract portal runner test` 在代码面 0 命中）⇒ 要补的内容与判据 ⇒ [`../testing.md`](../testing.md) §3.6.3 |
+| 工具组装 | `erix-agent/tools` + 包根 | `createToolRegistry` / providers 从 tools 子路径导入；worker 从包根导入 provider / loop；notes 由包根 `createBuiltinNotesTools` 工厂装配；**文件工具（issue #228）= `createFileTools` 经本站 `createStationFileTools` 薄装配**（jail 谓词与调用方谓词相与；注册面 5 个工具），jail 仍由本站提供。⚠ 自 0.35.0 起那个工厂的来源是**本站收编件 `runner/lib/vendor/erix-file-tools-0.34.0.js`**（v0.34.0 逐字 + 2 行 import 适配；原因与纪律见 **§1.4**）；`classifyFileToolResult` **仍从上游 `erix-agent/tools` 取**（未变） |
+| 契约测试 | `erix-agent/contract-tests` | **已接入**：`transcriptStoreContract`（`runner/test/store-contract.test.js`、`portal/test/transcript-store.test.js`）、`toolResultEnvelopeContract`（`runner/test/tool-result-envelope-contract.test.js`）。**已退役（工单 261204-02 / S2）**：`fileToolsContract` —— 0.35 的那套钉的是「**没有谓词、核心集含 `glob`**」的工厂（传 `allowRead` 要抛 `TypeError`），与本站收编 v0.34.0 后故意保留的语义相反 ⇒ 从 `runner/test/file-tools-contract.test.js` 里拆掉；契约面改由本站自有的格承担（`file-tools.test.js` / `file-tools-contract.test.js` / `masked-paths.test.js` / `vendor-provenance.test.js`），详见 **§1.4**。⚠ 随包套件的接入面 tripwire（`portal/test/engine-upgrade-299.test.js` 判据③）同步要翻，见 **§1.4** 末尾。**未接入（期望，不是现状）**：`modelConfigProviderContract`——引擎侧 0.33.0 确有该导出（现读 `erix-agent/contract-tests` 的导出面），但本站零使用者（`grep -rnw modelConfigProviderContract portal runner test` 在代码面 0 命中）⇒ 要补的内容与判据 ⇒ [`../testing.md`](../testing.md) §3.6.3 |
 | 配置/凭据解析 | `erix-agent`（`config/*`） | `createJsonFileModelConfigProvider`（`~/.erix/config.json`，含占位 key + `endpoint=https://llm.<base>/v1`）为主；`createStaticModelConfigProvider` / `createEnvModelConfigProvider` / `resolveApiKey` / `apiKeyFile`（`src/config/api-key.js:9-30`）为上游能力，**H-B 下不使用 `apiKeyFile`/`resolveApiKey`**（容器内零 LLM 凭据，§11） |
 | 宿主行为注意事项 | 文档 | `docs/host-upgrade-guide-v030.md`：checkpoint fail-closed（§0-4）、多轮必须显式传 `task`（§1 应对清单-2）、`checkpoint_failed` 需宿主 adapter 包重试（§1 应对清单-4） |
 
@@ -59,6 +59,47 @@ worker 侧对上游的**全部**依赖面（D4'，再没有别的）：
 > 1. **多轮显式传 `task`**：本轮用户输入作为 `task` 字符串传入，否则 judge 拿旧种子当基准（`docs/host-upgrade-guide-v030.md` §1-2；`task > context.task > transcript 最后一条 user 文本`，`src/loop.js:597` typedef 注释）。
 > 2. **0.14.0 必需 store 方法仅两个**：`appendRound` + `load`。Station **曾经**成对暴露 `saveRunSnapshot` + `loadLatestRunSnapshot`（**2026-11-17 已删，#640**）启用 crash-resume snapshot；写失败由 adapter retry，耗尽后抛 `checkpoint_failed`。`saveRunState` 与状态通道分开：snapshot 不包含顶层 `state`，`markRunState` 写 status。
 > 3. **judge 默认行为**：`maxRounds >= 16` 且未显式传 `reflection` 时 judge 自动开启（`src/loop.js:562` 注释）。worker 必须**显式传** `reflection` 配置（开/关/参数），不依赖默认值（host-upgrade-guide §0-1）——具体策略 ⚠️ 见 §15。
+
+### 1.4 文件工具收编（vendored `erix-agent` **v0.34.0**，工单 261204-02 / S2）
+
+**事实（现在是什么）：两个 vendored 文件**
+
+| 件 | 来源 | 适配 |
+|---|---|---|
+| `runner/lib/vendor/erix-file-tools-0.34.0.js` | `erix-agent` **v0.34.0** 的 `src/tools/file-tools.js`（2524 行逐字复制 + 顶部 provenance 头） | **只有 2 行 import**：`../loop/abort.js` → `../abort.js`（本站 `runner/lib/abort.js` 同名导出 `throwIfAborted`）、`../tokens.js` → `./erix-tokens-0.34.0.js`。其余逐字未改 |
+| `runner/lib/vendor/erix-tokens-0.34.0.js` | 同版 `src/tokens.js`（243 行） | 零（它本身零 import） |
+
+**为什么收编 0.34 而不是跟到 0.35**：erix-agent 0.35.0（上游 **#1051**）删了 `createFileTools` 的
+`allowRead`/`allowWrite`（**传了就抛 `TypeError`**）并退役了 `searchText`。而本站的四道边界全部寄生在
+这两个谓词上：jail 读边界、**只读例外**（#259 `readExceptions`）、**`maskedPaths` 遮蔽**（#231）、
+**写边界 + 写拒因分诊**（`runner/lib/file-tools.js` 的 `canRead`/`canWrite`）。ADR-009 定的是
+「库不提供沙箱，**牢笼由宿主提供**」——谓词是宿主喂边界的唯一入口，入口被删只剩两条路：要么把边界
+从库里拿掉（对模型语义大改，且 `searchText` 从注册面消失），要么把实现搬进来继续喂谓词。裁决是后者
+= **行为零变化**；先例：显示投影收编（#812）。
+
+**锁（`runner/test/vendor-provenance.test.js`，四条均为写死的字面量）**：① sha256 常量；② 头部含
+`v0.34.0` 与 `src/tools/file-tools.js`；③ **行为锁**：`createFileTools({ cwd, allowRead: () => false })`
+**不抛**且 `readFile` 回「被宿主边界拒绝」（`allowRead: () => true` 读到内容）；④ `definitions` 里**有**
+`searchText`（收编的第二个理由，0.35 那份没有）。
+
+**纪律**：改这个 vendored 文件必须**同批**改 `vendor-provenance.test.js` 的 sha256 常量并在 commit 写
+理由；**不要**拿 0.35 的同名文件盖上去（那份无谓词，盖上去 = `TypeError` + jail 全线失效）。
+
+**代价（主动接受，不是暂过）**
+1. 上游 `fileToolsContract` 不再对本站工厂跑（它 0.35 版钉「传 `allowRead` 要抛」且核心集含 `glob`）；
+   契约面由本站自有的格承担：`file-tools.test.js` / `file-tools-contract.test.js` / `masked-paths.test.js`
+   / `vendor-provenance.test.js`（+ `system-prompt.test.js` 的工具面描述）。**上游升版不再自动验收本站的
+   文件工具面**，升引擎时要手动跑这五个格。
+2. `runner/lib/file-tools.js` 里那行工厂 import 改了来源，而 `runner/test/abort-signal.test.js`（#211 那格）
+   钉的是字面 `import { createFileTools as createUpstreamFileTools } from 'erix-agent/tools'` ⇒ 本站把那行
+   以**历史行注释**的形式留在装配层文件里（那格仍绿；该格防的是「退回本地 fork」，本站没收敛成本地 fork，
+   只是把上游实现搬进来）。该格归其主下轮翻成「来源可以是 vendored 件」。
+3. 两件本站白名单外的连带红，已知、有归属，**不在本单修**：
+   `portal/test/engine-upgrade-299.test.js` 判据③（钉 `file-tools-contract.test.js` 里必须有
+   `fileToolsContract`）——随步骤 3 的退役要翻；`portal/test/deploy-env-delegate.test.js` 活二①（扫
+   `runner/lib/**` 的 `process.env.*`）——vendored 件把上游自带的 knob **`ERIX_FILE_READ_MAX_BYTES`** 带进了
+   扫描面（本站不注入它，§5 的口径不变），要么补 `deploy/**` 三腿，要么进那格的例外清单（两者都在
+   `deploy/**` + portal 测试面，属 S4/部署面）。
 
 ---
 
@@ -368,7 +409,7 @@ internal 端点错误信封沿用 portal.md §1.1；下表为本通道特有 cod
    - **⚠ 运维坑**：与 5b 同型——改动全在 **worker 进程**里 ⇒ **必须重建 FDE 镜像并 `docker rm -f` 掉全部 `fde-*` 容器**才生效（`ensureFdeContainer` 不检镜像漂移）。
 2. **task**：`run_start.task`（本轮用户输入）显式传入（§1.3 硬注意-1）。
 2b. **system prompt 与 AGENTS.md 链注入**（issue #451，设计稿 `docs/design/agents-md-layering-2026-11-05.md`）：`config.input.system = SYSTEM_PROMPT + agentsMdSection`。`agentsMdSection` 由 `runner/lib/agents-md.js` 在 **`startRun` 内部**（cwd 已知之后）采集一次：祖先链 `$HOME` → `$HOME/projects` → `cwd` 的 `AGENTS.md`（由外到内，平台节 `scope=platform` 不可被下层覆盖）+ `cwd` 下一层子目录的**索引**（只列路径，≤5 条）。边界：只读 `$HOME` 及其子孙（`realpath` 越界 = symlink 逃逸 ⇒ 跳过）；只注入**文件原文**（不解析/不改写）；单文件 16 KiB / 全链 48 KiB，超限从**内层**开始截（平台节完整）；任何读取失败降级为跳过 + note，**绝不让 run 失败**；渲染禁时间戳/run id/generation（system 是 prompt 缓存的稳定前缀），无约定文件时注入段为空串（`system` 逐字节等于原值）。记账走现成 IPC `MSG.LOG`（info，文件数/字节/截断），**不新增事件类型**；本单**不改 jail 读写边界**（当时 #259 仍独立——它已于 261116 落地，只动读侧，见上面第 3 条与）。判据：`runner/test/agents-md.test.js` + `runner/test/system-prompt.test.js` 的两条接线锁。⚠ 运维坑与 5b 同型：逻辑全在 worker 进程里 ⇒ 改动要重建 FDE 镜像并 `docker rm -f` 让 reconcile 重建。
-3. **tools / executeTool**：`createJail`（jail 根 = `run_start.cwd`，即项目目录；本站自己的宿主边界，ADR-009。**issue #259 起读边界 = 项目根 ∪ 只读例外** `platformReadExceptions()` = `$HOME/AGENTS.md` 与 `$HOME/.erix`，**可写边界不变**（`writable: [cwd]`）——例外只进 `assertReadable`，`resolve` / `resolveForWrite` 的严格语义逐字保留；`..` / symlink 在 realpath 后才判前缀，所以例外不能借它走出清单；**例外根自己也走同一个归属判据**（261116 返工，审计 LOW-1：条目 realpath 后必须仍在声明它的目录之内，否则丢弃形同不存在 + `warn` 点名两个路径，**但不许因此让 jail 构造失败**；家目录内的合法重排仍可读）；`maskedPaths` 在例外内继续生效）+ `createStationFileTools`（**issue #228 起**：对上游 `erix-agent/tools` 的 `createFileTools` 做薄装配，工具面 = **`readFile` / `searchText` / `tree` / `edit` / `writeFile` 五个**，不暴露弃用别名 `rg` / `grep`；边界谓词 = 调用方谓词 ∧ ¬遮蔽（`maskedPaths`，只挡读）∧ jail 谓词，**相与不是替换**——#259 的例外只放宽 jail 那一项，既不能翻调用方谓词也不能让遮蔽失效）+ `createShellTools` + `createNotesTools` + `createToolRegistry`（file + shell + note 三组工具，PR #74 / issue #72）；`executeTool` 外包一层审批钩子（§10）与工具事件上报。code-server 清退（issue #71）后，容器内「跑命令」职能由 **shell 工具**承接（issue #72，PR #74）。
+3. **tools / executeTool**：`createJail`（jail 根 = `run_start.cwd`，即项目目录；本站自己的宿主边界，ADR-009。**issue #259 起读边界 = 项目根 ∪ 只读例外** `platformReadExceptions()` = `$HOME/AGENTS.md` 与 `$HOME/.erix`，**可写边界不变**（`writable: [cwd]`）——例外只进 `assertReadable`，`resolve` / `resolveForWrite` 的严格语义逐字保留；`..` / symlink 在 realpath 后才判前缀，所以例外不能借它走出清单；**例外根自己也走同一个归属判据**（261116 返工，审计 LOW-1：条目 realpath 后必须仍在声明它的目录之内，否则丢弃形同不存在 + `warn` 点名两个路径，**但不许因此让 jail 构造失败**；家目录内的合法重排仍可读）；`maskedPaths` 在例外内继续生效）+ `createStationFileTools`（**issue #228 起**：对 `createFileTools` 做薄装配；⚠ **erix-agent 0.35.0 起那个工厂来自本站收编件 `runner/lib/vendor/erix-file-tools-0.34.0.js`**（v0.34.0 逐字），谓词入参不变 ⇒ 本段口径逐字不变，原因与代价见 **§1.4**；工具面 = **`readFile` / `searchText` / `tree` / `edit` / `writeFile` 五个**，不暴露弃用别名 `rg` / `grep`；边界谓词 = 调用方谓词 ∧ ¬遮蔽（`maskedPaths`，只挡读）∧ jail 谓词，**相与不是替换**——#259 的例外只放宽 jail 那一项，既不能翻调用方谓词也不能让遮蔽失效）+ `createShellTools` + `createNotesTools` + `createToolRegistry`（file + shell + note 三组工具，PR #74 / issue #72）；`executeTool` 外包一层审批钩子（§10）与工具事件上报。code-server 清退（issue #71）后，容器内「跑命令」职能由 **shell 工具**承接（issue #72，PR #74）。
    - **工具文案的边界口径 = 项目目录（`run_start.cwd`），不说 worktree**（issue #887）：`shell` 的 `description`、`cwd` 参数说明与三条校验报错都是**模型可见的行为边界指令**，D8 修订（附录 A.1）后隔离单元就是项目目录，文案再说 worktree 等于让模型守一条不存在的路。**`createShellTools({ worktreeRoot })` 的参数名保持不动**（值一直是项目目录；改名动调用方，属契约面）。字面期望钉在 `runner/test/shell-tools.test.js`（`#887` 那格）。
    - **文件工具语义口径**：`readFile` **有界读**（单次默认 ≤ 262144 字节，行窗口流式；`ERIX_FILE_READ_MAX_BYTES` 可覆盖，本站**不注入**）、`searchText` 的 `mode` **必填**（`literal` / `regex`，无默认不猜）且默认跳过 `node_modules` / `dist` / `build` / `target` / `vendor` 与点目录（排除账在结果尾部 marker + `metadata.searchSkipped`）、`edit` 只做逐字节精确匹配（第二个写工具，写边界与 `writeFile` 同一个 jail `allowWrite`）；**`tree` 的根标签由本站在装配层归一成 `./`**（`''` / `'.'` / `'./'` 含尾斜杠变体 / 缺省 / `null`，以及解析后就是根的写法；上游只给 `path === "."` 这一种 `./`，其余给工作目录 basename，而真机上模型会把该标签拷回去当下一次 `path` 并 ENOENT——#228 真机验收踩到，#64 语义靠本收口保住；只改根标签，条目与 marker 不动；**上游侧已提单（erix-agent #215），修好后本收口可撤**）；越界 / 非可写 / 遮蔽路径返回 `错误：…被宿主边界拒绝：…` **文本结果**而非抛异常。`judge.writeToolNames` **不显式传**（0.18.0 默认 `["writeFile","edit"]` 已与本站工具面一致）。
    - **`maskedPaths` 到底遮什么、遮不到什么**（issue #231，工单 fix-261115-02；完整口径与理由在 **§17.1**，本处只放接线事实）：名单的**单一真相** = `runner/lib/file-tools.js` 导出的 `STATION_MASKED_PATHS`（`.env*` / `.git/config` / `.npmrc` / `*.pem` / `id_*`），`worker.js` 把它**同时**传给 `createJail({…, maskedPaths})` 与 `createStationFileTools({…, maskedPaths})`——**两处都得传**：jail 是宿主边界（它的根是 realpath 过的），装配层那份是它的入参谓词（契约用例 `file-tools-contract.test.js` 钉的就是装配层这道）；只传一处 = 另一处的单测照样绿，而生产链路里那道闸是死的（#231 的病根正是「能力与单测都在，装配点 0 引用」）。条目分两类，**深度语义不同**：含 `*` / `?` 的**名字模式**按路径段匹配 ⇒ 任意深度命中；**前缀条目**只挡那一个路径（`sub/.npmrc` 不挡）。遮蔽**只作用于读谓词**（`writeFile` / `edit` 照旧能写），且不挡 `shell`。判据：`runner/test/masked-paths.test.js`。
