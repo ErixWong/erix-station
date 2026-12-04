@@ -1475,6 +1475,16 @@ async function startRun(msg) {
     if (summarizerFailure) {
       sendIpc(process, { type: MSG.LOG, run_id: runId, level: summarizerFailure.level, msg: summarizerFailure.msg });
     }
+    // issue #1074（工单 261204-04 / S3b）：包装码与根因码**都要进 LOG**。上面那条只讲「是不是摘要器
+    // 失败」这一类；这条给的是**所有**失败路径的统一运维锚点——只读 LOG 的人要能一眼看到
+    // `rootErrorCode`（信封里键缺席时打 `(absent)`，与「键缺席」同口径，不把缺席伪装成 'unknown'）。
+    // ⚠ 同一处、同一条 `MSG.LOG` 通道：不新增事件类型、**不改上面那条的文案**。
+    sendIpc(process, {
+      type: MSG.LOG,
+      run_id: runId,
+      level: 'warn',
+      msg: `run failed: code=${error.code} rootErrorCode=${error.rootErrorCode ?? '(absent)'}`,
+    });
     sendIpc(process, {
       type: MSG.RUN_FINISHED,
       run_id: runId,

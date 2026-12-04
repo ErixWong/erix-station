@@ -99,10 +99,44 @@ export function buildRunTermination({ termination, aborted = false, steered = fa
 }
 
 /**
+ * issue #1074（工单 261204-04 / S3b）：失败信封的**根因面**（additive，只在探到时给键）。
+ *
+ * 引擎的折叠摘要器失败是**两层码**（`erix-agent/src/compact/fold-llm.js` 的 `summarizerFailure()`：
+ * 先 `new KitError("summarizer_failed", …)` 作**包装层**，再 `Object.assign(failure, { errorCode:
+ * terminationErrorCodeForError(error), details: { kind, droppedMessages?, droppedRounds?, attempts?,
+ * budgetExhausted? } })` 挂**根因层**）。异常一路上抛到 worker 的 catch，于是两层挂在
+ * **同一个错误对象**上：
+ *   · `termination.errorCode` 与这里 `error.code` = **包装码**（如 `summarizer_failed`）；
+ *   · `error.rootErrorCode` = **根因码**（如 `summarizer_timeout`）。
+ * ⚠ 两个码**同名不同层**，所以新键另起名：**不改 `termination.errorCode`**——宿主（portal）已按它
+ * 分流，改名 = breaking。
+ *
+ * 背景（上游 issue #1074）：这两个键缺席时，宿主只能去解析 `message` 文案里的毫秒才能知道「是
+ * 超时」，根因进不了结构化面。
+ *
+ * 口径（与 `final_text_fallback` 同）：探不到就**不写这个键**——不发明 `'unknown'`、不写 `undefined`，
+ * 「引擎没给」和「给了个空值」都表现为键缺席，宿主一句 `'rootErrorCode' in error` 就能判。
+ *
+ * @param {any} err worker catch 到的错误（引擎错误 / 非引擎错误 / undefined 都要能吞）
+ * @returns {{ rootErrorCode?: string, details?: object }} 直接展开进 `error` 子对象
+ */
+function rootCauseFieldsForError(err) {
+  const rootErrorCode = err?.errorCode;
+  const details = err?.details;
+  return {
+    ...(typeof rootErrorCode === 'string' && rootErrorCode.trim() !== '' ? { rootErrorCode } : {}),
+    // 原样透传（**同一引用**，不拷贝、不挑字段）：`details.kind` 的取值是引擎四类原值，本层不解释语义。
+    ...(typeof details === 'object' && details !== null && !Array.isArray(details) ? { details } : {}),
+  };
+}
+
+/**
  * 构造 `run_finished`（IPC）的失败终态片段：`termination` + `error` + `usage` + `rounds`。
  * `noLlmBinding`（issue #802）原样透传给 buildRunTermination（只补 detail，见那里的口径）。
+ * issue #1074：`error` 子对象**新增两个 additive 键** `rootErrorCode` / `details`（见上面的
+ * `rootCauseFieldsForError`）；既有键（`code` / `message` / `retryable`）的语义与形状一字未改。
  * @param {{ err: any, aborted?: boolean, steered?: boolean, noLlmBinding?: boolean }} input
- * @returns {{ termination: Record<string, unknown>, error: { code: string, message: string, retryable: boolean }, usage: Record<string, unknown>, rounds: number }}
+ * @returns {{ termination: Record<string, unknown>, error: { code: string, message: string, retryable: boolean, rootErrorCode?: string, details?: object }, usage: Record<string, unknown>, rounds: number }}
  */
 export function buildFailureEnvelope({ err, aborted = false, steered = false, noLlmBinding = false } = {}) {
   const code = aborted ? 'aborted' : (err?.code ?? 'failed');
@@ -113,6 +147,9 @@ export function buildFailureEnvelope({ err, aborted = false, steered = false, no
       message: String(err?.message ?? err),
       // 上游显式标记优先，其余按码表判（issue #212：此前只认 checkpoint_failed / rate_limited）。
       retryable: err?.retryable === true || isRetryableErrorCode(code),
+      // issue #1074：根因面。`rootErrorCode` = 根因码、`details` = 结构化细节，两者都**只在探到时给键**。
+      // 与 `code` 的区别见 `rootCauseFieldsForError`：同名不同层，**`termination.errorCode` 一字不改**。
+      ...rootCauseFieldsForError(err),
     },
     // erix-agent #180（0.18.0 兑现）：`fail()` 上抛的错误除了 `termination`，还挂与
     // `makeResult` **同一对象口径**的 `usage`/`rounds`/`finalText`

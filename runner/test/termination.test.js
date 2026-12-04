@@ -257,3 +257,73 @@ test('#180 ④：引擎 usage 含额外字段（cache/total 类）→ 原样透�
   assert.equal(env.usage.cacheRead, 640, '引擎新增计量维度不能在本层被洗掉');
   assert.equal(env.rounds, 9);
 });
+
+// ---------- issue #1074（工单 261204-04 / S3b）：失败信封接上根因面 ----------
+// 引擎摘要器失败是两层码：`code`（= 包装码，如 summarizer_failed）与 `err.errorCode`
+// （= 根因码，如 summarizer_timeout）+ `err.details`（结构化细节）。两键都只在探到时给。
+
+test('#1074 ①：错误带 errorCode + details ⇒ 信封里两个键都在且逐字相等（additive，既有键不动）', () => {
+  const details = { kind: 'timeout', droppedMessages: 12, droppedRounds: 3, attempts: 2, budgetExhausted: true };
+  const err = Object.assign(
+    new Error('fold-llm 摘要失败（timeout）：summarizer timed out after 30000ms'), {
+      code: 'summarizer_failed',
+      termination: { reason: 'failed', detail: 'fold failed', errorCode: 'summarizer_failed' },
+      errorCode: 'summarizer_timeout',
+      details,
+    },
+  );
+  const env = buildFailureEnvelope({ err });
+  assert.equal(env.error.rootErrorCode, 'summarizer_timeout', '根因码逐字相等');
+  assert.deepEqual(
+    env.error.details,
+    { kind: 'timeout', droppedMessages: 12, droppedRounds: 3, attempts: 2, budgetExhausted: true },
+    'details 原样透传，引擎的四个诊断字段一个不许掉',
+  );
+  assert.strictEqual(env.error.details, details, '原样透传 = 同一引用，不拷贝不洗字段');
+  // 同名不同层：包装码那一层（既有键）的语义一字不许变——宿主已按它分流
+  assert.equal(env.error.code, 'summarizer_failed', 'error.code 仍是包装码');
+  assert.equal(env.termination.errorCode, 'summarizer_failed', 'termination.errorCode 不得被根因码顶掉');
+  assert.equal(env.error.message, 'fold-llm 摘要失败（timeout）：summarizer timed out after 30000ms');
+  assert.equal(env.error.retryable, false);
+  assert.deepEqual(Object.keys(env.error).sort(), ['code', 'details', 'message', 'retryable', 'rootErrorCode']);
+});
+
+test('#1074 ②：探不到就**键缺席**——不是 undefined、不是 \'unknown\'、不是空对象', () => {
+  // 完全没有：旧引擎 / runToolLoop 之前抛错 / 非引擎错误
+  for (const err of [new Error('boom'), { message: 'm', code: 'server' }, 'boom', undefined]) {
+    const env = buildFailureEnvelope({ err });
+    assert.ok(!('rootErrorCode' in env.error), `rootErrorCode 必须缺席：${JSON.stringify(err ?? null)}`);
+    assert.ok(!('details' in env.error), `details 必须缺席：${JSON.stringify(err ?? null)}`);
+    assert.ok(!Object.keys(env.error).includes('rootErrorCode'));
+    assert.deepEqual(Object.keys(env.error).sort(), ['code', 'message', 'retryable'], '没有根因面时形状一字不变');
+  }
+  // 有但不是可用形状 ⇒ 同样算「没有」（不发明 'unknown'，不把数组/字符串当细节）
+  const cases = [
+    { err: { message: 'm', code: 'summarizer_failed', errorCode: '', details: { kind: 'timeout' } }, root: false, details: true },
+    { err: { message: 'm', code: 'summarizer_failed', errorCode: '   ', details: { kind: 'timeout' } }, root: false, details: true },
+    { err: { message: 'm', code: 'summarizer_failed', errorCode: 42, details: { kind: 'timeout' } }, root: false, details: true },
+    { err: { message: 'm', code: 'summarizer_failed', errorCode: 'summarizer_timeout', details: [] }, root: true, details: false },
+    { err: { message: 'm', code: 'summarizer_failed', errorCode: 'summarizer_timeout', details: null }, root: true, details: false },
+    { err: { message: 'm', code: 'summarizer_failed', errorCode: 'summarizer_timeout', details: 'timeout' }, root: true, details: false },
+    { err: { message: 'm', code: 'summarizer_failed', errorCode: 'summarizer_timeout', details: 7 }, root: true, details: false },
+  ];
+  for (const { err, root, details } of cases) {
+    const env = buildFailureEnvelope({ err });
+    assert.equal('rootErrorCode' in env.error, root, JSON.stringify(err));
+    assert.equal('details' in env.error, details, JSON.stringify(err));
+    assert.notEqual(env.error.rootErrorCode, 'unknown', '本层绝不发明 unknown（引擎才写 unknown，那是包装码层）');
+    assert.equal(env.error.code, 'summarizer_failed', '包装码层不受根因面影响');
+  }
+});
+
+test('#1074 ③（源码级锁）：worker 失败路径同时打包装码与根因码', () => {
+  const worker = fs.readFileSync(path.join(HERE, '../worker.js'), 'utf8');
+  assert.match(worker, /rootErrorCode=/,
+    'worker 的失败路径必须把 rootErrorCode 打进 LOG（运维 grep 锚点）');
+  assert.match(worker, /run failed: code=\$\{error\.code\} rootErrorCode=\$\{error\.rootErrorCode \?\? '\(absent\)'\}/,
+    '文案必须是「code=… rootErrorCode=…」，键缺席时打 (absent)（不把缺席伪装成 unknown）');
+  assert.match(worker, /type: MSG\.LOG,[\s\S]{0,200}rootErrorCode=/,
+    '这条必须走既有的 MSG.LOG 通道（不新增事件类型）');
+  assert.match(worker, /level: 'warn',\s*\n\s*msg: `run failed: code=/,
+    '级别是 warn（运维按级别过滤）');
+});
