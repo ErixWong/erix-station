@@ -668,8 +668,9 @@ test('RS-7 P3 边界：registry 有 session.ttl_seconds + workspace.retention_da
       'delegate.max', 'delegate.child_rounds', 'delegate.child_timeout_ms',
       'run.max_rounds', 'shell.timeout_ms', 'shell.max_timeout_ms',
       'shell.output_max_bytes', 'artifact.capture_budget_ms',
-      'mcp.config_timeout_ms', 'agentd.capacity'],
-    '只许迁这二十二格（#795 删了 preview.kk_base_url；#677 第八批 +7：FDE env 旋钮）');
+      'mcp.config_timeout_ms', 'agentd.capacity',
+       'runner.recall_subagent_max_tool_calls'],
+    '只许迁这二十三格（#795 删了 preview.kk_base_url；#677 第八批 +7：FDE env 旋钮）');
   assert.ok(Object.isFrozen(RUNTIME_SETTING_REGISTRY), 'registry 必须冻结（运行期没人能塞旋钮进来）');
   const entry = RUNTIME_SETTING_REGISTRY['session.ttl_seconds'];
   assert.ok(Object.isFrozen(entry), '条目也必须冻结');
@@ -1305,7 +1306,7 @@ test('RS-16 管理台读侧 listRuntimeSettingsAdmin：source 三档如实 + 读
   const fromDb = await listRuntimeSettingsAdmin({
     pool: dbPool, config: CONFIG_ENV, env: {}, log: silentLog,
   });
-  assert.equal(fromDb.items.length, 22);
+  assert.equal(fromDb.items.length, 23);
   assert.deepEqual(Object.keys(fromDb.items[0]).sort(),
     ['applyMode', 'key', 'label', 'reason', 'source', 'updatedAt', 'updatedBy', 'value'].sort());
   assert.deepEqual(fromDb.items[0], {
@@ -1365,7 +1366,7 @@ test('RS-16 管理台读侧 listRuntimeSettingsAdmin：source 三档如实 + 读
     pool: ttlPool({ throwOnSelect: Object.assign(new Error('relation "runtime_settings" does not exist'), { code: '42P01' }) }),
     config: CONFIG_ENV, log: deadLog,
   });
-  assert.equal(dead.items.length, 22, '读失败时二十二格都要给得出来（不是只给前几格）');
+  assert.equal(dead.items.length, 23, '读失败时二十三格都要给得出来（不是只给前几格）');
   assert.equal(dead.items[0].source, 'env');
   assert.equal(dead.items[0].reason, 'read_failed');
   assert.equal(deadLog.seen.warn.length, 1, '有人在屏幕前等答案 ⇒ 读失败要 warn（不像启动路径只能 debug）');
@@ -2366,7 +2367,7 @@ test('RS-29 第二格的 hint：registry 登记了才进 DTO，没登记的那�
   // GET 两格：登记了的那格原样带出，没登记的那格**不许**出现这个键（缺席 ≠ null ≠ 空串）。
   const cfg = { workspaceRetentionDays: 30, workspaceRetentionDaysSource: 'env' };
   const list = await listRuntimeSettingsAdmin({ pool: ttlPool(), config: cfg, env: {}, log: silentLog });
-  assert.equal(list.items.length, 22);
+  assert.equal(list.items.length, 23);
   const retItem = list.items.find((i) => i.key === WORKSPACE_RETENTION_KEY);
   assert.equal(retItem.hint, WORKSPACE_RETENTION_HINT,
     'DTO 必须逐字透出 registry 那句话（前端自己另写一份 = 第二份真相）');
@@ -4218,15 +4219,15 @@ test('RS-64 注册表 label/hint ⇒ labelEn/hintEn parity（有中文必有英�
       assert.ok(entry.hintEn === undefined, `${key}: 没 hint 就不该有 hintEn（否则界面凭空多一行提示）`);
     }
   }
-  assert.equal(labels, 22, '产品 registry 有 22 条 label（#677 P3 第七批 +3：delegate 三格；#677 第八批 +7：FDE env 旋钮）');
-  assert.equal(hints, 21, '产品 registry 有 21 条 hint（第一格 session.ttl_seconds 无 hint；#677 P3 第七批 +3；#677 第八批 +7）');
+  assert.equal(labels, 23, '产品 registry 有 23 条 label（#677 P3 第七批 +3：delegate 三格；#677 第八批 +7：FDE env 旋钮）');
+  assert.equal(hints, 22, '产品 registry 有 22 条 hint（第一格 session.ttl_seconds 无 hint；#677 P3 第七批 +3；#677 第八批 +7）');
 });
 
 test('RS-65 管理台 locale=en：15 条 label、14 条 hint 全英文且不含 CJK', async () => {
   const { items } = await listRuntimeSettingsAdmin({
     pool: ttlPool(), config: {}, log: silentLog, locale: 'en',
   });
-  assert.equal(items.length, 22);
+  assert.equal(items.length, 23);
   const byKey = Object.fromEntries(items.map((i) => [i.key, i]));
   for (const [key, entry] of Object.entries(RUNTIME_SETTING_REGISTRY)) {
     const item = byKey[key];
