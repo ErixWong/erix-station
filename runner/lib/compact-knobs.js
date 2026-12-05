@@ -29,7 +29,17 @@ export const COMPACT_CONTEXT_KEYS = Object.freeze([
   'maxPriorSummaryBytes', 'maxSummaryTokens',
   // 引擎自己在 budget.js:81-91 读的宿主上下文键（漏一个就是把合法配置打成错）
   'toolContext', 'expert', 'user', 'session', 'requestId',
+  // 工单 261204-09（erix-agent 0.35/0.36 的 recall 能力）：引擎从 `config.folding.context` 读这六个键
+  //   （逐字核对 orchestrator.js:2068-2081 的 `context?.recallXxx === undefined ? {} : {…}`），
+  //   本站走**直连 runToolLoop**、不经装配口 ⇒ 不补进白名单就会被 `assertCompactContext` 当非法键拒掉。
+  //   拼写以 orchestrator.js 现读为准（非工单抄件）；`recallScanOnly` **不在列**（261202-13 的测量开关，
+  //   引擎明确「不透传进宿主配置面」，接进来只会诱使误开一条已知更差的路）。
+  'recallTimeoutMs', 'recallContextWindowTokens', 'recallProtocol',
+  'recallSubagentMaxToolCalls', 'recallSubagentBudgetTokens', 'recallSliceTokens',
 ]);
+
+/** `recallProtocol` 的合法枚举（引擎 recall-ask.js:165：缺省=subagent；唯一显式值 `"pointers"`=旧一次性路）。 */
+const RECALL_PROTOCOL_VALUES = Object.freeze(['pointers']);
 
 /**
  * 需要「安全正整数」的那几个键。两层超时的语义**刻意不同**，别合并：
@@ -40,6 +50,9 @@ export const COMPACT_POSITIVE_INT_KEYS = Object.freeze([
   'summarizerTimeoutMs', 'summarizerBudgetMs', 'maxSummarizerInputBytes',
   'maxPriorSummaryBytes', 'maxSummaryTokens', 'budgetTokens', 'keepRounds',
   'maxFoldedPayloadBytes', 'maxFoldedFactsBytes',
+  // recall 的五个数值旋钮（同「安全正整数」口径；`recallProtocol` 是字符串枚举，**不在这里**，见上）
+  'recallTimeoutMs', 'recallContextWindowTokens',
+  'recallSubagentMaxToolCalls', 'recallSubagentBudgetTokens', 'recallSliceTokens',
 ]);
 
 const KEY_SET = new Set(COMPACT_CONTEXT_KEYS);
@@ -77,6 +90,13 @@ export function collectCompactContextProblems(context) {
       && (!Number.isSafeInteger(value) || value < 0)) {
       // `keepRounds: 0` 合法（语义归折叠策略那侧，见上方注释），负数没意义。
       problems.push(`keepRounds must be a non-negative integer, got ${JSON.stringify(value)}`);
+    }
+    // `recallProtocol` = 字符串枚举（不是正整数、也不是自由串）：省略 = 走引擎缺省（subagent），
+    // 显式只认 `"pointers"`。写错值（如 `"pointer"`）引擎读侧 `!== "pointers"` 会静默当缺省
+    // ⇒ 自以为是 pointers、跑的其实是 subagent，故这里 fail-fast。
+    if (key === 'recallProtocol' && value !== undefined
+      && !RECALL_PROTOCOL_VALUES.includes(value)) {
+      problems.push(`recallProtocol must be one of ${JSON.stringify(RECALL_PROTOCOL_VALUES)}, got ${JSON.stringify(value)}`);
     }
   }
   return problems;
