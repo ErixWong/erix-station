@@ -24,7 +24,7 @@ import {
   // resolveModelMetadata——本文件不自己算预算，也不把它的返回值当数据用（只看它抛不抛）。
   computeBudget,
 } from 'erix-agent';
-import { createToolRegistry, buildSkillTools } from 'erix-agent/tools';
+import { createToolRegistry, buildSkillTools, createBuiltinRecallTools, createRecallAskTool } from 'erix-agent/tools';
 import { MSG, createReqIdGenerator, sendIpc, lastSendError } from './lib/ipc.js';
 import { createModelConfigProvider } from './lib/model-config.js';
 import {
@@ -443,6 +443,56 @@ export function foldDegradeNotice(compaction) {
   const strategy = typeof compaction?.strategyName === 'string' && compaction.strategyName !== ''
     ? compaction.strategyName : '?';
   return `fold summary weak: strategy=${strategy} foldedRounds=${compaction?.foldedRounds ?? '?'} ${parts.join(' ')}`;
+}
+
+/**
+ * 工单 261204-09：recall 能力的纯装配 helper（无副作用、不起真容器 ⇒ 可直接单测）。
+ *
+ * 产出两件事：① 两个工具（`recall_read` 零模型成本 + `recall_ask` 回忆子代理，都需宿主显式挂载）；
+ * ② `recall_ask` 用的 `recallProvider` 端口（经 `capabilities.ports.recallProvider` 交给引擎）。
+ *
+ * 三条隔离/降级纪律（#943 裁定，照做）：
+ *  · **审查 run 连工具带端口一起不给**（`reviewOnly` ⇒ 空工具面 + `recallProviderPort: undefined`）：
+ *    审查 run 是本站机制（`RUN_REVIEW_ONLY=1`，工具面已砍成只读三件套），它审活目录 + 工作包，
+ *    不需要翻自己历史 ⇒ 不挂工具也不接端口（与只读三件套同一条隔离纪律）。
+ *  · **recall 用 `fold` 槽的模型**，端口取不到就**不接端口**，而不是拿主模型顶（决策 #7：
+ *    `recallProvider` 没有主 provider 兜底，取不到就 `recall_ask` 报 `unavailable`）。今天的槽位表
+ *    （`parseHeartbeatModels` 只认 `main`/`embedding`/`vision`）**没有 `fold`** ⇒ `foldSlot` 恒 undefined
+ *    ⇒ `recallProviderPort` 恒 undefined（不接）。代码写成「有 fold 槽就接」为将来预留，不假接。
+ *  · **`record.recallEvidence` 不接**（决策 #6）：它是**轮记录里的字段**（不是 store 层），引擎零读者、
+ *    宿主无注入点，落账只能 merge record ⇒ 违反「`transcript_rounds.record` 全量原样」红线。
+ *    代价：`recall_read` 的 `evidenceRef` 回验模式只在拿到 ref 那一轮可用（不跨 run 持久）。
+ *
+ * @param {{ reviewOnly: boolean, foldSlot?: {model?: string}, modelCfg: {endpoint: string, apiKey: string},
+ *   readLedgerRows: () => Promise<any[]>|any[] }} args
+ * @returns {{ schemas: object[], readTools: any|null, askTools: any|null, recallProviderPort: any|undefined }}
+ */
+export function buildRecallAssembly({ reviewOnly, foldSlot, modelCfg, readLedgerRows }) {
+  // 审查 run：连工具带端口一起不给（决策 #3）——不构工具、不造端口，与只读三件套同纪律。
+  if (reviewOnly) {
+    return { schemas: [], readTools: null, askTools: null, recallProviderPort: undefined };
+  }
+  // `readLedgerRows` = `() => store.load(transcriptKey)`：store.load 返回的就是折叠后的账本行数组
+  // （store.js:105 `return foldLedgerRecords(records)`），不是包了一层的对象（两个工具工厂都校
+  // `typeof accessor === 'function'`，否则抛 TypeError）。
+  const readTools = createBuiltinRecallTools({ readLedgerRows });
+  // `createRecallAskTool` **不传** `recordEvidence`：见上方决策 #6，不接 record.recallEvidence。
+  const askTools = createRecallAskTool({ readLedgerRows });
+  // fold 槽 → provider（复用主 provider 同一条构造路径 `createOpenAIProvider`：endpoint/apiKey 同占位
+  // 文件，只把 model 名换成 fold 槽的）。foldSlot 取不到（今天恒如斯）⇒ 不接端口、不拿主模型顶。
+  const foldModel = typeof foldSlot?.model === 'string' && foldSlot.model.length > 0 ? foldSlot.model : null;
+  const recallProviderPort = foldModel === null ? undefined : createOpenAIProvider({
+    endpoint: modelCfg.endpoint,
+    apiKey: modelCfg.apiKey,
+    model: foldModel,
+    timeouts: resolveLlmTimeouts(process.env),
+  });
+  return {
+    schemas: [...readTools.definitions, ...askTools.definitions],
+    readTools,
+    askTools,
+    recallProviderPort,
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -886,12 +936,26 @@ async function startRun(msg) {
     }
   }
   const mcpToolNames = new Set(mcpTool ? mcpTool.schemas.map((s) => s.name) : []);
+  // 工单 261204-09：recall 工具 + recallProvider 端口装配（纯 helper，见上方 `buildRecallAssembly`）。
+  //   审查 run（`reviewOnly`）⇒ 空工具面 + 端口 undefined（下面 `capabilities` 不会接）。
+  //   `foldSlot = msg.models?.fold`：今天的槽位表（parseHeartbeatModels 只认 main/embedding/vision）
+  //   没有 fold ⇒ 端口不接（决策 #7）；endpoint/apiKey 复用主 provider 的占位文件（defaultCfg）。
+  const recallAssembly = buildRecallAssembly({
+    reviewOnly,
+    foldSlot: msg.models?.fold,
+    modelCfg: { endpoint: defaultCfg.endpoint, apiKey: defaultCfg.apiKey },
+    readLedgerRows: () => store.load(transcriptKey),
+  });
+  const recallToolNames = new Set(recallAssembly.schemas.map((s) => s.name));
   // issue #537 装配点②（baseToolSchemas，送给模型的面）：**必须与装配点①同口径**——只改一处等于没改。
   const baseToolSchemas = reviewOnly
     ? filterReviewSchemas(fileTools.schemas)
     : [
       ...fileTools.schemas, ...shellTools.schemas, ...noteTools.schemas, ...skillTools.definitions,
       ...(mcpTool ? mcpTool.schemas : []),
+      // 工单 261204-09：两个 recall 工具（recall_read 零模型成本 + recall_ask 回忆子代理）。
+      //   审查 run 已在上面的 `filterReviewSchemas` 分支隔掉（那里不加 recall）。
+      ...recallAssembly.schemas,
     ];
   const noteToolNames = new Set(noteTools.schemas.map((s) => s.name));
   /** delegation 实例（开关关 ⇒ 恒 null；声明在 executeTool 之前，因为路由分支要读它）。 */
@@ -929,6 +993,20 @@ async function startRun(msg) {
     // 第三方 server 还在跑」，与 #211 那条 shell 的老账同一个病。
     if (!reviewOnly && mcpTool !== null && mcpToolNames.has(options.name)) {
       return mcpTool.executeTool(options.name, options.input, { signal: options.signal, runId });
+    }
+    // 工单 261204-09：两个 recall 工具。`recallProvider` 端口经 `capabilities.ports.recallProvider` 由
+    // 引擎注入进 `options.context`（orchestrator.js:2065）——本处只转发 context，不自己接端口。
+    //   · `recall_read`（零模型成本）：吃结构化 options（{name,input,context}），无需 context 也能跑。
+    //   · `recall_ask`（花钱的子代理）：引擎把 signal 放在顶层 options.signal（run-snapshot-executor.js:298），
+    //     而子代理的 abort 读 `context.signal`——故用位置形态 executeTool(name, input, {...context, signal})
+    //     把 signal 搭进 context（与 mcp 那行同口径：signal 不能丢）。审查 run 已隔（工具面本就没这两名）。
+    if (!reviewOnly && recallToolNames.has(options.name)) {
+      if (options.name === 'recall_ask') {
+        return recallAssembly.askTools.executeTool(
+          options.name, options.input, { ...options.context, signal: options.signal },
+        );
+      }
+      return recallAssembly.readTools.executeTool(options);
     }
     // issue #211：abort signal 必须转交。引擎契约把 run 的 signal 放在 executeTool 的**顶层**
     // options.signal（erix-agent 0.17.0 orchestrator.js:324 声明 + run-snapshot-executor.js:237
@@ -1222,6 +1300,29 @@ async function startRun(msg) {
             keepRounds: 6,
             summarizerTimeoutMs: 60_000,
             summarizerBudgetMs: 300_000,
+            // ── 工单 261204-09：recall 的两条 context 键 ──
+            // 审查 run（RUN_REVIEW_ONLY=1）连这两条 context 键都不写，与「只读三件套」同一隔离纪律
+            // （审查 run 不需翻自己历史）。守卫的写法有两层原因，缺一不可：
+            //   ① 用 `typeof reviewOnly` 不是洁癖：这段块被 compact-knobs.test.js K1/K7 与
+            //     fold-strategy.test.js #438-B1/B2 用 `new Function('assertCompactContext', …)` 求值，
+            //     那个作用域里没有 `reviewOnly`，裸引用会 ReferenceError；`typeof` 在未声明时不抛。
+            //   ② 条件写成 `reviewOnly === false`（而不是 `!reviewOnly`）：上面那批测试**不传**
+            //     `reviewOnly` ⇒ `typeof … !== 'undefined'` 为假 ⇒ 短路取 `{}` ⇒ recall 键**不进块**，
+            //     而 B1/B2 对块内键集做 `deepEqual(Object.keys(context).sort(), 恰好三个键)` 的守卫
+            //     （#331「没人读的光纤」）因此**不破**。真 worker：非审查 run ⇒ `reviewOnly === false`
+            //     成立 ⇒ 两键进 folding.context；审查 run ⇒ `reviewOnly === true` ⇒ 不进。
+            //   （本单自己的 recall-wiring.test.js 把 `reviewOnly` 作为 new Function 形参传进去，
+            //   两态都能逐字断言。）
+            ...(typeof reviewOnly !== 'undefined' && reviewOnly === false ? {
+              // 写死 60_000（决策者定，与 summarizerTimeoutMs 同一族：不给 env 旋钮。
+              //   不给的话引擎不注入该键 ⇒ 走「每次子调用不带超时」。
+              recallTimeoutMs: 60_000,
+              // 写死 4（引擎缺省 6，本站按成本收到 4）。`runner.recall_subagent_max_tool_calls`
+              //   的 registry 格已建（管理员可见可改可校验），但**今天还没有到 runner 的下发
+              //   路径**（心跳/配置通道里没有 runner 面旋钮的先例，见交付报告「未做」节）
+              //   ⇒ 不假接一根线，worker 侧用写死的 4。
+              recallSubagentMaxToolCalls: 4,
+            } : {}),
           }),
           /* #392:context-strategy:end */
           // ── issue #440：工具结果折叠的两个旋钮（A/B 的开关）─────────────────────────────────
@@ -1377,6 +1478,14 @@ async function startRun(msg) {
       },
       tools,
       executeTool,
+      // 工单 261204-09：`recall_ask` 的回忆端口经 `capabilities.ports.recallProvider` 交给引擎（它透传
+      // 进工具上下文 orchestrator.js:2065）。**只在真取到端口时才写 `capabilities`**：端口 undefined
+      // （审查 run 不挂工具 / 或今天 fold 槽取不到）⇒ 不写这个键，引擎不注入 `context.recallProvider`
+      // ⇒ `recall_ask` 返 `status:"unavailable"`、不拿主模型顶（决策 #7）。端口形状由引擎校验：
+      // `createOpenAIProvider` 返回带 `chat` 的对象，落在它认的 `{chat}`/函数两形态之一。
+      ...(recallAssembly.recallProviderPort
+        ? { capabilities: { ports: { recallProvider: recallAssembly.recallProviderPort } } }
+        : {}),
       // ADR-015：notes 工厂 semanticStateProvider 透传——引擎在
       // context 折叠重建 run state 时回调（宿主契约 §Run state），返回 {text, version, status}
       // 注入 run-state 的 semantic 段；undefined/非函数时引擎按「未提供」跳过（工厂加载失败的
