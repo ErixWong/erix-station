@@ -477,11 +477,18 @@ export function buildRecallAssembly({ reviewOnly, foldSlot, readLedgerRows }) {
   const askTools = createRecallAskTool({ readLedgerRows });
   // fold 槽 → provider：**与主 provider 同一条构造路径**（`createOpenAIProvider` 的四个入参 endpoint / apiKey /
   // model / timeouts）；前三个全取自 `resolve('fold')` 那一行（不从主 provider 借）。取不到 ⇒ 不接端口、**绝不拿 main 顶**。
-  const foldModel = typeof foldSlot?.model === 'string' && foldSlot.model.length > 0 ? foldSlot.model : null;
-  const foldEndpoint = typeof foldSlot?.endpoint === 'string' && foldSlot.endpoint.length > 0 ? foldSlot.endpoint : null;
-  const recallProviderPort = foldModel === null || foldEndpoint === null ? undefined : createOpenAIProvider({
+  // 三个**身份字段**任一取不到（非字符串 / 空 / 全空白）⇒ 整支不接端口。必须连 `apiKey` 一起检：
+  // `createOpenAIProvider` 同步跑 `validateProviderConfig`（erix-agent `src/providers/openai.js:248` →
+  // `src/providers/errors.js:72-86`），它对 endpoint / apiKey / model **一律**要求「非空字符串」，而本函数
+  // 的调用点（worker.js `buildRecallAssembly(...)`）在 `resolve('fold')` 那个 try/catch **之外** ⇒ 少检一个
+  // 字段就不是「不接端口、继续跑」，而是抛出去把**整条 run** 打死（261204-11 R2-1）。
+  const foldIdentityField = (value) => (typeof value === 'string' && value.trim() !== '' ? value : null);
+  const foldModel = foldIdentityField(foldSlot?.model);
+  const foldEndpoint = foldIdentityField(foldSlot?.endpoint);
+  const foldApiKey = foldIdentityField(foldSlot?.apiKey);
+  const recallProviderPort = foldModel === null || foldEndpoint === null || foldApiKey === null ? undefined : createOpenAIProvider({
     endpoint: foldEndpoint,
-    apiKey: foldSlot?.apiKey,
+    apiKey: foldApiKey,
     model: foldModel,
     timeouts: resolveLlmTimeouts(process.env),
   });

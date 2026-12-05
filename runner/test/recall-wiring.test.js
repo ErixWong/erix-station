@@ -167,6 +167,28 @@ test('recall-3b fold 槽取不到 ⇒ 不接端口，且 recall_ask 不挂（但
   });
   assert.equal(noEndpoint.recallProviderPort, undefined, '槽里没有 endpoint ⇒ 不接端口');
   assert.ok(!noEndpoint.schemas.map((s) => s.name).includes('recall_ask'), '同理 recall_ask 不挂');
+  // R2-1 回归锁（261204-11）：槽有 model+endpoint 但 **apiKey 缺失/空/全空白** ⇒ 同样不接端口，且
+  // **装配不抛**。修前这一格是抛：`createOpenAIProvider` 同步跑 `validateProviderConfig`（erix-agent
+  // `src/providers/openai.js:248` → `src/providers/errors.js:72-86`：endpoint/apiKey/model 一律要非空字符串），
+  // 而 worker 的调用点在 `resolve('fold')` 的 try/catch **之外** ⇒ 抛出来就是整条 run 死，不是「不接端口继续跑」。
+  for (const [label, slot] of [
+    ['缺 apiKey', { model: 'm-fold', endpoint: 'http://x/v1' }],
+    ['apiKey 是空串', { model: 'm-fold', endpoint: 'http://x/v1', apiKey: '' }],
+    ['apiKey 全空白', { model: 'm-fold', endpoint: 'http://x/v1', apiKey: '   ' }],
+  ]) {
+    let threw = null;
+    let assembly;
+    try {
+      assembly = buildRecallAssembly({ reviewOnly: false, foldSlot: slot, readLedgerRows: () => [] });
+    } catch (err) {
+      threw = err;
+    }
+    assert.equal(threw, null, `${label} ⇒ 装配不许抛（抛了就会打死整条 run）：${threw?.message ?? ''}`);
+    assert.equal(assembly.recallProviderPort, undefined, `${label} ⇒ 不接端口（与 model/endpoint 同一支路）`);
+    const partialNames = assembly.schemas.map((s) => s.name);
+    assert.ok(!partialNames.includes('recall_ask'), `${label} ⇒ recall_ask 不得占工具位`);
+    assert.ok(partialNames.includes('recall_read'), `${label} ⇒ 零成本的 recall_read 照挂`);
+  }
 });
 
 test('recall-3c 调用点：resolve("fold") 抛错不抛到 run 层 ⇒ 装配继续、端口 undefined、recall_ask 不挂', async () => {
