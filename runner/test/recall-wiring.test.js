@@ -225,22 +225,32 @@ test('recall-4 端口缺席 ⇒ recall_ask status=unavailable 且一条 provider
   const { executeTool } = createRecallAskTool({
     readLedgerRows: async () => { ledgerReads += 1; return []; },
   });
-  // context **不带 recallProvider**（端口没接）——engine 只在端口 defined 时才注入该键。
+  // 无端口那格（261204-11 R2-2）：context **不带 recallProvider**（engine 只在端口 defined 时才注入该键，
+  // recall-ask.js:120 `context?.recallProvider`），但**必须**把计数桩塞进所有可能被当回退位的键。
+  // 原来给的是空对象 `context: {}` ⇒ 桩根本不可达、`providerCalls === 0` **恒真**（假绿）：将来有人默默
+  // 回退到 `context.provider` / `context.recallProviderPort` 这类位，本格一行也看不出来。
+  const fallbackCandidates = {
+    recallProviderPort: countingProvider, // recall-runner 的 deps 键名（最容易被当回退位，recall-runner.js:584/916）
+    provider: countingProvider,
+    modelProvider: countingProvider,
+    mainProvider: countingProvider,
+    llmProvider: countingProvider,
+  };
   const out = await executeTool({
     name: 'recall_ask',
     input: { question: '之前定的模型名是什么', fromRound: 1, toRound: 3 },
-    context: {}, // 没有 recallProvider
+    context: { ...fallbackCandidates }, // 没有 recallProvider，但桩在可回退键上**真的可达**
   });
   const parsed = JSON.parse(out);
   assert.equal(parsed.status, 'unavailable', '端口缺席必须 unavailable，而不是降级到主 provider');
   assert.equal(ledgerReads, 0, '端口缺席须在读账本**之前**短路（recall-ask.js provider 检查早于 accessor）');
-  assert.equal(providerCalls, 0, '一条 provider 都没被调（计数桩）');
-  // 反向自证：把 countingProvider 放进 context ⇒ 端口在、才可能调它（这里账本空 ⇒ 子代理 found/insufficient，
-  // 但 provider 至少被起过一次，证明「端口在 ≠ unavailable」这条对照成立）。
+  assert.equal(providerCalls, 0, '一条 provider 都没被调（桩已摆在五个可回退键上 ⇒ 这个 0 是**测出来的**，不是测不到的）');
+  // 成对的反证格（证明上一行的 0 不是恒真）：同一个 context 上**多**一个 recallProvider 把桩真接上
+  // ⇒ 计数必须 +1。只有「无端口 ⇒ 0」与「有端口 ⇒ ≥1」成对，才能说 0 证明的是「没降级」。
   const withPort = await executeTool({
     name: 'recall_ask',
     input: { question: 'q', fromRound: 1, toRound: 2 },
-    context: { recallProvider: countingProvider },
+    context: { ...fallbackCandidates, recallProvider: countingProvider },
   });
   assert.notEqual(JSON.parse(withPort).status, 'unavailable', '端口在 ⇒ 不该报 unavailable');
   assert.ok(providerCalls > 0, '端口在 ⇒ provider 被起过（与端口缺席的 0 次对照）');

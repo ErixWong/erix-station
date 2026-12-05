@@ -4194,7 +4194,7 @@ test('RS-63 Tier 2A 真库腿：保存⇒热读立即新值、删行⇒回落 en
 // 三条各钉一件事，红法都是「双语机制被改坏」：
 //   RS-64 parity：registry 里 `label` 有 ⇒ `labelEn` 必有、`hint` 有 ⇒ `hintEn` 必有；
 //                 原本没 `hint` 的那格不许凭空造 `hintEn`。
-//   RS-65 locale=en：12 条 label、11 条 hint 全出英文且**不含 CJK**。
+//   RS-65 locale=en：23 条 label、22 条 hint 全出英文且**不含 CJK**。
 //   RS-66 缺省（不传 locale）：输出与「显式 `zh-CN`」以及「当前 registry 的中文」逐字相同
 //                 （三者都出自当前实现 ⇒ 它钉的是「缺省语言不许漂成 en / 不许丢 hint 键」）。
 //   RS-67 中文原文硬编码钉子：三格 label + 一句 hint 的**中文字面量**逐字写死在本文件里，
