@@ -5,14 +5,15 @@
 //   是贯穿三面的一条纪律——把它们放一起测，才能让「少接一面」当场变红。compact-knobs.test.js 管键名值域，
 //   fold-strategy.test.js 管折叠策略，都不是「recall 是否挂上/端口是否不降级」的归属地。
 //
-// 钉死的五件事（对应工单任务四）：
+// 钉死的六件事（对应工单任务三；261204-10 把「端口取错源 + 端口缺席还挂工具」两个缺陷的判据接上）：
 //   1. 白名单：六个 recall context 键都能过 `assertCompactContext`；拼错（`recallTimeout`）仍被拒并点名。
 //   2. 审查 run 不给：`RUN_REVIEW_ONLY=1` ⇒ 工具面没有 recall_read/recall_ask、端口不给、
 //      folding.context 没有 recallTimeoutMs（三面一起断，缺一即红）。
-//   3. 正常 run 给：工具面有那两个工具（直接调 worker 的纯装配 helper，不起真容器）；
-//      端口在 fold 槽可取时接上、取不到时不接。
-//   4. 端口缺席 ⇒ `recall_ask` 不可用且**一条 provider 都没被调**（计数桩；钉「不降级」）。
-//   5. `recallTimeoutMs` 写死 60_000（源码级 + 装配后逐字）。
+//   3. 正常 run 给：`recall_read` 恒挂；`recall_ask` **只在端口真接上时**才挂（工具与依赖同生共死，
+//      工单 261204-10）；端口在 config.json 的 `fold` 槽可取时接上（model 用 fold 槽的）、取不到时不接。
+//   4. 调用点（worker 里取 fold 槽那一段）：`resolve('fold')` 抛错**不抛到 run 层**（缺槽是正常形态）。
+//   5. 端口缺席 ⇒ `recall_ask` 工具本身不可用且**一条 provider 都没被调**（计数桩；钉「不降级」）。
+//   6. `recallTimeoutMs` 写死 60_000（源码级 + 装配后逐字）。
 //
 // 不起真容器/真 provider：工具面/端口/端口缺席全部用纯函数与计数桩（`buildRecallAssembly` 是 worker
 // 导出的纯装配 helper；`createRecallAskTool` 是引擎工厂）。
@@ -33,6 +34,8 @@ import { createRecallAskTool } from '../../node_modules/erix-agent/src/tools/rec
 
 const workerPath = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'worker.js');
 const STRATEGY_MARKERS = /\/\* #392:context-strategy:start \*\/([\s\S]*?)\/\* #392:context-strategy:end \*\//;
+// worker 调用点那段：取 `fold` 槽（try/catch）+ 调 `buildRecallAssembly`——配对标记之间可整段求值。
+const FOLD_SLOT_MARKERS = /\/\* #261204-10:fold-slot:start \*\/([\s\S]*?)\/\* #261204-10:fold-slot:end \*\//;
 
 // 引擎现读（orchestrator.js:2068-2081）的六个 recall context 键——拼写以引擎为准，不是工单抄件。
 const RECALL_CONTEXT_KEYS = [
@@ -47,6 +50,19 @@ function evalContextBlock(reviewOnly) {
   const block = readFileSync(workerPath, 'utf8').match(STRATEGY_MARKERS);
   assert.ok(block, 'worker.js 必须有配对的 #392:context-strategy 标记');
   return new Function('assertCompactContext', 'reviewOnly', `return {${block[1]}}`)(assertCompactContext, reviewOnly).context;
+}
+
+// 把 worker 的**调用点**（取 fold 槽 + 装配）在桩 modelProvider 下真跑一遍：那段有 `await`，故用
+// AsyncFunction（`new Function` 会报 await 语法错）。钉的是「调用点真行为」而不是手抄一遍形状：
+// resolve 抛错时会不会冒到 run 层、审查 run 会不会去碰 fold 槽。
+const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+function runFoldSlotCallSite({ modelProvider, reviewOnly }) {
+  const src = readFileSync(workerPath, 'utf8').match(FOLD_SLOT_MARKERS);
+  assert.ok(src, 'worker.js 必须有配对的 #261204-10:fold-slot 标记（调用点可测面）');
+  return new AsyncFunction(
+    'modelProvider', 'reviewOnly', 'store', 'transcriptKey', 'buildRecallAssembly',
+    `${src[1]}\nreturn recallAssembly;`,
+  )(modelProvider, reviewOnly, { load: async () => [] }, 'transcript-key', buildRecallAssembly);
 }
 
 // ── 1) 白名单：六个键都能过；拼错仍被拒并点名 ──────────────────────────────────────────
@@ -92,11 +108,11 @@ test('recall-1c recall 数值键值域照「安全正整数」；recallProtocol 
 });
 
 // ── 2) 审查 run 一个都不给（工具面 + 端口 + folding.context 键，三面一起断）──────────────
-test('recall-2 审查 run：工具面无 recall_read/recall_ask、端口不给、folding.context 无 recallTimeoutMs', () => {
+test('recall-2 审查 run：工具面无 recall_read/recall_ask、端口不给、folding.context 无 recallTimeoutMs', async () => {
   // 工具面 + 端口：buildRecallAssembly 的 reviewOnly 分支 ⇒ 空 schemas、null 执行器、端口 undefined。
   const a = buildRecallAssembly({
-    reviewOnly: true, foldSlot: { model: 'fold-x' },
-    modelCfg: { endpoint: 'http://x', apiKey: 'k' }, readLedgerRows: () => [],
+    reviewOnly: true, foldSlot: { model: 'm-fold', endpoint: 'http://fold/v1', apiKey: 'k' },
+    readLedgerRows: () => [],
   });
   const names = a.schemas.map((s) => s.name);
   assert.ok(!names.includes('recall_read'), '审查 run 工具面不得有 recall_read');
@@ -107,41 +123,78 @@ test('recall-2 审查 run：工具面无 recall_read/recall_ask、端口不给�
   const ctxTrue = evalContextBlock(true);
   assert.ok(!('recallTimeoutMs' in ctxTrue), '审查 run folding.context 不得有 recallTimeoutMs');
   assert.ok(!('recallSubagentMaxToolCalls' in ctxTrue), '审查 run folding.context 不得有 recallSubagentMaxToolCalls');
+  // 调用点：审查 run 连 `resolve('fold')` 都不调（不碰 config.json 的 fold 槽，三面一起不给）。
+  let reviewResolveCalls = 0;
+  const r = await runFoldSlotCallSite({
+    modelProvider: { resolve: async () => { reviewResolveCalls += 1; return { model: 'm-fold', endpoint: 'http://fold/v1', apiKey: 'k' }; } },
+    reviewOnly: true,
+  });
+  assert.equal(reviewResolveCalls, 0, '审查 run 不得取 fold 槽');
+  assert.equal(r.recallProviderPort, undefined, '审查 run 调用点产物：端口 undefined');
+  assert.equal(r.schemas.length, 0, '审查 run 调用点产物：一个 recall 工具也不挂');
 });
 
-// ── 3) 正常 run 给：两个工具挂上；端口 fold 槽可取才接、取不到不接 ──────────────────────
-test('recall-3a 正常 run 挂上 recall_read + recall_ask（纯装配 helper，不起真容器）', () => {
+// ── 3) 正常 run：recall_read 恒挂；端口只在 config.json 的 fold 槽可取时接，recall_ask 与端口同生共死
+test('recall-3a fold 槽可取 ⇒ 端口接上（model 是 fold 槽的）且 recall_read + recall_ask 都在工具面', () => {
   const a = buildRecallAssembly({
-    reviewOnly: false, foldSlot: { model: 'fold-x' },
-    modelCfg: { endpoint: 'http://x', apiKey: 'k' }, readLedgerRows: () => [],
+    reviewOnly: false, foldSlot: { model: 'm-fold', endpoint: 'http://x/v1', apiKey: 'k' },
+    readLedgerRows: () => [],
   });
   const names = a.schemas.map((s) => s.name);
   assert.ok(names.includes('recall_read'), '工具面必须有 recall_read');
-  assert.ok(names.includes('recall_ask'), '工具面必须有 recall_ask');
+  assert.ok(names.includes('recall_ask'), '端口接上 ⇒ 工具面必须有 recall_ask');
   assert.equal(typeof a.readTools.executeTool, 'function');
   assert.equal(typeof a.askTools.executeTool, 'function');
+  assert.ok(a.recallProviderPort, 'fold 槽可取 ⇒ 端口接上');
+  // 端口形状 = 引擎认的 `{chat}` 对象（capabilities.ports.recallProvider 只接函数或 {chat}）。
+  assert.equal(typeof a.recallProviderPort.chat, 'function', '端口须是带 chat 的 provider 对象');
+  // 端口用的是 **fold 槽那一行**的模型名（不是主模型的名；决策 #7：无主 provider 兜底）。
+  assert.equal(a.recallProviderPort.model, 'm-fold', '端口的 model 必须是 fold 槽的 model');
 });
 
-test('recall-3b 端口：fold 槽可取时接上、取不到时不接（不拿主模型顶）', () => {
-  const withFold = buildRecallAssembly({
-    reviewOnly: false, foldSlot: { model: 'fold-x' },
-    modelCfg: { endpoint: 'http://x', apiKey: 'k' }, readLedgerRows: () => [],
-  });
-  assert.ok(withFold.recallProviderPort, 'fold 槽可取 ⇒ 端口接上');
-  // 端口形状 = 引擎认的 `{chat}` 对象（capabilities.ports.recallProvider 只接函数或 {chat}）。
-  assert.equal(typeof withFold.recallProviderPort.chat, 'function', '端口须是带 chat 的 provider 对象');
-
-  // 今天的槽位表（parseHeartbeatModels 只认 main/embedding/vision）没有 fold ⇒ foldSlot undefined ⇒ 不接。
+test('recall-3b fold 槽取不到 ⇒ 不接端口，且 recall_ask 不挂（但 recall_read 照挂）', () => {
   const noFold = buildRecallAssembly({
-    reviewOnly: false, foldSlot: undefined,
-    modelCfg: { endpoint: 'http://x', apiKey: 'k' }, readLedgerRows: () => [],
+    reviewOnly: false, foldSlot: undefined, readLedgerRows: () => [],
   });
-  assert.equal(noFold.recallProviderPort, undefined, 'fold 槽取不到 ⇒ 不接端口（决策 #7）');
-  // 但工具仍挂（工具与端口是两件事：工具挂上、端口缺席 ⇒ recall_ask 会报 unavailable）。
-  assert.ok(noFold.schemas.map((s) => s.name).includes('recall_ask'), '端口不接不影响 recall_ask 挂上');
+  assert.equal(noFold.recallProviderPort, undefined, 'fold 槽取不到 ⇒ 不接端口（决策 #7，不拿 main 顶）');
+  // 工具与依赖同生共死（本单修的第二个缺陷）：端口没接就别给模型一把永远报 unavailable 的工具。
+  const names = noFold.schemas.map((s) => s.name);
+  assert.ok(!names.includes('recall_ask'), '端口缺席 ⇒ recall_ask 不得占工具位');
+  assert.ok(names.includes('recall_read'), 'recall_read 零模型成本、只依赖 readLedgerRows ⇒ 恒挂');
+  // 槽在但形态不完整（没 endpoint）同样不接：不能造一个打不到上游的端口。
+  const noEndpoint = buildRecallAssembly({
+    reviewOnly: false, foldSlot: { model: 'm-fold' }, readLedgerRows: () => [],
+  });
+  assert.equal(noEndpoint.recallProviderPort, undefined, '槽里没有 endpoint ⇒ 不接端口');
+  assert.ok(!noEndpoint.schemas.map((s) => s.name).includes('recall_ask'), '同理 recall_ask 不挂');
+});
+
+test('recall-3c 调用点：resolve("fold") 抛错不抛到 run 层 ⇒ 装配继续、端口 undefined、recall_ask 不挂', async () => {
+  // 桩：config.json 缺 fold 槽 / 文件坏 ⇒ `resolve('fold')` 即抛（lib/model-config.js 缺槽抛、绝不回落）。
+  const boom = {
+    resolve: async (name) => {
+      if (name === 'fold') throw new Error('模型配置里没有槽位 "fold"（available: default, audit）');
+      return { model: 'm-main', endpoint: 'http://main/v1', apiKey: 'k-main' };
+    },
+  };
+  const a = await runFoldSlotCallSite({ modelProvider: boom, reviewOnly: false });
+  assert.equal(a.recallProviderPort, undefined, 'resolve 抛错 ⇒ 不接端口（也不拿 main 顶）');
+  const names = a.schemas.map((s) => s.name);
+  assert.ok(!names.includes('recall_ask'), '抛错后 recall_ask 不挂');
+  assert.ok(names.includes('recall_read'), '抛错不影响零成本的 recall_read');
+  // 反向对照（同一段调用点代码）：resolve 成功 ⇒ 端口接上且 recall_ask 挂上——钉「不是恒不接」。
+  const ok = await runFoldSlotCallSite({
+    modelProvider: { resolve: async () => ({ model: 'm-fold', endpoint: 'http://fold/v1', apiKey: 'k-fold' }) },
+    reviewOnly: false,
+  });
+  assert.equal(ok.recallProviderPort?.model, 'm-fold', 'resolve 成功 ⇒ 端口用 fold 槽的模型');
+  assert.ok(ok.schemas.map((s) => s.name).includes('recall_ask'), '端口接上 ⇒ recall_ask 挂上');
 });
 
 // ── 4) 端口缺席 ⇒ recall_ask 不可用、一条 provider 都没被调（钉「不降级」）────────────────
+// ⚠ 本格直接对**工具工厂**产出的工具断言（与装配层脱钩，工单 261204-10）：装配层现在根本不会在端口缺席
+// 时把 recall_ask 挂上去（见 recall-3b），所以「不可用」钉的是工具内核对 `context.recallProvider` 缺席的
+// 行为，不再经由装配层。
 test('recall-4 端口缺席 ⇒ recall_ask status=unavailable 且一条 provider 都没被调（不降级）', async () => {
   let ledgerReads = 0;
   let providerCalls = 0;
