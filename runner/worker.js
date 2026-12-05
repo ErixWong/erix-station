@@ -456,18 +456,31 @@ export function foldDegradeNotice(compaction) {
  *    审查 run 是本站机制（`RUN_REVIEW_ONLY=1`，工具面已砍成只读三件套），它审活目录 + 工作包，
  *    不需要翻自己历史 ⇒ 不挂工具也不接端口（与只读三件套同一条隔离纪律）。
  *  · **recall 用 `fold` 槽的模型**，端口取不到就**不接端口**，而不是拿主模型顶（决策 #7：
- *    `recallProvider` 没有主 provider 兜底，取不到就 `recall_ask` 报 `unavailable`）。今天的槽位表
- *    （`parseHeartbeatModels` 只认 `main`/`embedding`/`vision`）**没有 `fold`** ⇒ `foldSlot` 恒 undefined
- *    ⇒ `recallProviderPort` 恒 undefined（不接）。代码写成「有 fold 槽就接」为将来预留，不假接。
+ *    `recallProvider` 没有主 provider 兜底，取不到就 `recall_ask` 报 `unavailable`）。
+ *    ⚠ **工单 261204-10 改源**：`fold` 槽**不在心跳下行里**——`parseHeartbeatModels`
+ *    （`lib/llm-models.js:80`）只遍历 `['main','embedding','vision']` ⇒ `msg.models?.fold` 恒 undefined；
+ *    但它**在容器 config.json 里**——portal `src/materializer.js` 的 `renderConfigJson` 把
+ *    `slots: { default, audit, fold }` 三槽物化进 `<home>/.erix/config.json`，worker 读的就是这个文件
+ *    （`modelConfigPath`，见下方 `createModelConfigProvider`）⇒ **正确取法是调用方
+ *    `await modelProvider.resolve('fold')`**（与主 provider 同一个实例、同一个文件），不是 `msg.models.fold`。
+ *    `resolve()` 缺槽即抛（`lib/model-config.js`：未知槽名抛 `config_invalid`，绝不回落 default）⇒
+ *    调用方包 try/catch，取不到传 `undefined` 进来，本函数不接端口。
+ *  · **工具与它的依赖同生共死**（工单 261204-10）：`recall_ask` **只在端口真接上时**才进 `schemas`。
+ *    引擎口径是「端口不给 ⇒ `recall_ask` 返回 `status:"unavailable"`」——端口缺席还挂工具，等于给模型
+ *    一把**永远失败的**工具：白占工具位、还诱导它去调。`recall_read` 零模型成本、只依赖
+ *    `readLedgerRows` ⇒ **永远挂**（与端口无关）。
  *  · **`record.recallEvidence` 不接**（决策 #6）：它是**轮记录里的字段**（不是 store 层），引擎零读者、
  *    宿主无注入点，落账只能 merge record ⇒ 违反「`transcript_rounds.record` 全量原样」红线。
  *    代价：`recall_read` 的 `evidenceRef` 回验模式只在拿到 ref 那一轮可用（不跨 run 持久）。
  *
- * @param {{ reviewOnly: boolean, foldSlot?: {model?: string}, modelCfg: {endpoint: string, apiKey: string},
+ * @param {{ reviewOnly: boolean,
+ *   foldSlot?: {model: string, endpoint: string, apiKey: string}|null,
  *   readLedgerRows: () => Promise<any[]>|any[] }} args
+ *   `foldSlot` = 调用方 `await modelProvider.resolve('fold')` 的返回值（缺槽/文件坏 ⇒ 传 undefined）。
  * @returns {{ schemas: object[], readTools: any|null, askTools: any|null, recallProviderPort: any|undefined }}
+ *   `schemas`：`recall_read` 恒在；`recall_ask` 仅当 `recallProviderPort !== undefined` 时在内。
  */
-export function buildRecallAssembly({ reviewOnly, foldSlot, modelCfg, readLedgerRows }) {
+export function buildRecallAssembly({ reviewOnly, foldSlot, readLedgerRows }) {
   // 审查 run：连工具带端口一起不给（决策 #3）——不构工具、不造端口，与只读三件套同纪律。
   if (reviewOnly) {
     return { schemas: [], readTools: null, askTools: null, recallProviderPort: undefined };
@@ -478,17 +491,23 @@ export function buildRecallAssembly({ reviewOnly, foldSlot, modelCfg, readLedger
   const readTools = createBuiltinRecallTools({ readLedgerRows });
   // `createRecallAskTool` **不传** `recordEvidence`：见上方决策 #6，不接 record.recallEvidence。
   const askTools = createRecallAskTool({ readLedgerRows });
-  // fold 槽 → provider（复用主 provider 同一条构造路径 `createOpenAIProvider`：endpoint/apiKey 同占位
-  // 文件，只把 model 名换成 fold 槽的）。foldSlot 取不到（今天恒如斯）⇒ 不接端口、不拿主模型顶。
+  // fold 槽 → provider：**与主 provider 同一条构造路径**（`createOpenAIProvider({endpoint, apiKey, model,
+  // timeouts})`），三个入参全部来自 `resolve('fold')` 的返回（同一占位文件里的 fold 槽自己那一套
+  // endpoint/apiKey/model，不从主 provider 借）。foldSlot 取不到 ⇒ 不接端口、**绝不拿 main 顶**。
   const foldModel = typeof foldSlot?.model === 'string' && foldSlot.model.length > 0 ? foldSlot.model : null;
-  const recallProviderPort = foldModel === null ? undefined : createOpenAIProvider({
-    endpoint: modelCfg.endpoint,
-    apiKey: modelCfg.apiKey,
+  const foldEndpoint = typeof foldSlot?.endpoint === 'string' && foldSlot.endpoint.length > 0 ? foldSlot.endpoint : null;
+  const recallProviderPort = foldModel === null || foldEndpoint === null ? undefined : createOpenAIProvider({
+    endpoint: foldEndpoint,
+    apiKey: foldSlot?.apiKey,
     model: foldModel,
     timeouts: resolveLlmTimeouts(process.env),
   });
+  // 工具与端口同生共死：端口缺席 ⇒ `recall_ask` 不进工具面（引擎会让它恒返 `unavailable`，
+  // 挂上去就是白占工具位）。`recall_read` 零模型成本，恒挂。
   return {
-    schemas: [...readTools.definitions, ...askTools.definitions],
+    schemas: recallProviderPort === undefined
+      ? [...readTools.definitions]
+      : [...readTools.definitions, ...askTools.definitions],
     readTools,
     askTools,
     recallProviderPort,
@@ -936,16 +955,28 @@ async function startRun(msg) {
     }
   }
   const mcpToolNames = new Set(mcpTool ? mcpTool.schemas.map((s) => s.name) : []);
-  // 工单 261204-09：recall 工具 + recallProvider 端口装配（纯 helper，见上方 `buildRecallAssembly`）。
+  // 工单 261204-09 / 261204-10：recall 工具 + recallProvider 端口装配（纯 helper，见上方 `buildRecallAssembly`）。
   //   审查 run（`reviewOnly`）⇒ 空工具面 + 端口 undefined（下面 `capabilities` 不会接）。
-  //   `foldSlot = msg.models?.fold`：今天的槽位表（parseHeartbeatModels 只认 main/embedding/vision）
-  //   没有 fold ⇒ 端口不接（决策 #7）；endpoint/apiKey 复用主 provider 的占位文件（defaultCfg）。
+  //   `foldSlot` **取来于 config.json 的 `fold` 槽**（`modelProvider.resolve('fold')`，与主 provider 同一个
+  //   provider 实例、同一个文件）——**不是** `msg.models?.fold`：`parseHeartbeatModels` 只认
+  //   main/embedding/vision，心跳下行里根本没有 fold，而 portal 的 `renderConfigJson` 确实写了
+  //   `slots.fold`。取不到（旧容器 / 手改文件缺该槽 / JSON 坏）是**正常形态** ⇒ try/catch 里只置
+  //   `undefined`：不抛到 run 层、**不新增事件类型**、不刷 LOG（可选能力，缺了不算错），也**绝不拿
+  //   main 顶**（决策 #7）。端口缺席时 `buildRecallAssembly` 连 `recall_ask` 都不挂（工具与依赖同生共死）。
+  let foldSlot;
+  if (!reviewOnly) {
+    try {
+      foldSlot = await modelProvider.resolve('fold');
+    } catch {
+      foldSlot = undefined;
+    }
+  }
   const recallAssembly = buildRecallAssembly({
     reviewOnly,
-    foldSlot: msg.models?.fold,
-    modelCfg: { endpoint: defaultCfg.endpoint, apiKey: defaultCfg.apiKey },
+    foldSlot,
     readLedgerRows: () => store.load(transcriptKey),
   });
+  // 路由集与工具面同源：`recall_ask` 未挂（端口缺席）时不在集里 ⇒ 即使被叫到也不走 recall 分支。
   const recallToolNames = new Set(recallAssembly.schemas.map((s) => s.name));
   // issue #537 装配点②（baseToolSchemas，送给模型的面）：**必须与装配点①同口径**——只改一处等于没改。
   const baseToolSchemas = reviewOnly
@@ -1480,8 +1511,9 @@ async function startRun(msg) {
       executeTool,
       // 工单 261204-09：`recall_ask` 的回忆端口经 `capabilities.ports.recallProvider` 交给引擎（它透传
       // 进工具上下文 orchestrator.js:2065）。**只在真取到端口时才写 `capabilities`**：端口 undefined
-      // （审查 run 不挂工具 / 或今天 fold 槽取不到）⇒ 不写这个键，引擎不注入 `context.recallProvider`
-      // ⇒ `recall_ask` 返 `status:"unavailable"`、不拿主模型顶（决策 #7）。端口形状由引擎校验：
+      // （审查 run 不挂工具 / config.json 取不到 `fold` 槽）⇒ 不写这个键，引擎不注入
+      // `context.recallProvider` ⇒ 工具本身返 `status:"unavailable"`、不拿主模型顶（决策 #7）；
+      // 而工具面已经同批收掉 `recall_ask`，模型根本看不见它（工单 261204-10）。端口形状由引擎校验：
       // `createOpenAIProvider` 返回带 `chat` 的对象，落在它认的 `{chat}`/函数两形态之一。
       ...(recallAssembly.recallProviderPort
         ? { capabilities: { ports: { recallProvider: recallAssembly.recallProviderPort } } }
