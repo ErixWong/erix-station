@@ -46,8 +46,10 @@ function foldHistory(n) {
   return messages;
 }
 
-/** 真跑一次 `fold-llm`，返回引擎经 `appendRound` 落下的原始行 + 那条折叠载体行（= 生产 `record`）。 */
-async function runRealFoldLedger(strategyName, summary = '【LLM 摘要】已折走早期轮次，细节去 transcript 查。') {
+/** 真跑一次折叠，返回引擎经 `appendRound` 落下的原始行 + 那条折叠载体行（= 生产 `record`）。
+ * 策略**不传**（erix-agent 0.35 起 `context.strategy` 不在白名单，名字形态已删）：不传即引擎缺省
+ * 分支 = 内置 `fold-llm`，这正是 worker.js 的生产形态。 */
+async function runRealFoldLedger(summary = '【LLM 摘要】已折走早期轮次，细节去 transcript 查。') {
   const records = {};
   const main = [];
   const provider = {
@@ -68,14 +70,14 @@ async function runRealFoldLedger(strategyName, summary = '【LLM 摘要】已折
     config: {
       input: { messages: foldHistory(14), initialUserMessage: '继续收尾' },
       run: { runId: SESSION_ID, maxRounds: 6, completion: false },
-      folding: { context: assertCompactContext({ strategy: strategyName, keepRounds: 6 }) },
+      folding: { context: assertCompactContext({ keepRounds: 6 }) },
       metadata: { task: 't', modelMetadata: { contextWindowTokens: 6000, maxOutputTokens: 200 } },
       tuning: { maxTokens: 200 },
     },
   });
   const rows = records[SESSION_ID] ?? [];
   const foldRow = rows.find((row) => row.folded === true);
-  assert.ok(foldRow, `${strategyName} 前置：这一跑必须真的折过一次（否则下面的 DTO 断言全是空断言）`);
+  assert.ok(foldRow, '前置：这一跑必须真的折过一次（否则下面的 DTO 断言全是空断言）');
   return { rows, foldRow };
 }
 
@@ -125,7 +127,7 @@ function project(transcriptRows) {
 // 整轮只跑一次真账本（`project` 对入参是纯函数，逐例只换 `foldedFacts`）。
 let basePromise = null;
 function base() {
-  basePromise ??= runRealFoldLedger('fold-llm');
+  basePromise ??= runRealFoldLedger();
   return basePromise;
 }
 

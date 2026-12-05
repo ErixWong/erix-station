@@ -15,7 +15,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 
-import { foldLedgerRecords, isFoldableMessageRow, MESSAGE_ROW_KIND } from '../src/transcript-fold.js';
+import { foldLedgerRecords, foldTranscriptRows, isFoldableMessageRow, MESSAGE_ROW_KIND } from '../src/transcript-fold.js';
 
 const UPSTREAM_PATH = new URL('../../node_modules/erix-agent/src/store/message-rows.js', import.meta.url);
 let upstream;
@@ -30,6 +30,22 @@ const { foldMessageRows } = upstream;
 const KEY = 'sess-1';
 const keyOf = (record) => record?.dedupKey ?? record?.roundKey ?? '';
 const clone = (value) => structuredClone(value);
+
+/**
+ * 剥掉消息上的**档案信封**（`ts` 与 0.35.0 的行主键三键 `round_no` / `msg_seq` / `row_key`），
+ * 与上游 `withoutJournalTs` 同口径。0.35.0 起折叠会给每条正文盖三键 ⇒ 「正文形状」的逐字段断言
+ * 得先剥信封（那些键不是正文身份）；**三键本身另有专门用例钉住**（见下面 `#261127-15` 那一组），
+ * 不是这里不assert就没人管。
+ */
+const withoutEnvelope = (message) => {
+  if (message === null || typeof message !== 'object' || Array.isArray(message)) return message;
+  const rest = { ...message };
+  delete rest.ts;
+  delete rest.round_no;
+  delete rest.msg_seq;
+  delete rest.row_key;
+  return rest;
+};
 
 /** 消息行（引擎写侧形状）：`<key>:msg:<round>:<seq>`。 */
 const msg = (round, seq, messages, extra = {}) => ({
@@ -292,7 +308,7 @@ test('#337 `keyOf` 缺省口径 = `dedupKey ?? roundKey`（与上游 rowKey 同�
   ];
   const folded = foldLedgerRecords(clone(roundKeyOnly), { keyOf });
   assert.equal(folded.length, 1);
-  assert.deepEqual(folded[0].messages, [asstText('宿主键')]);
+  assert.deepEqual(folded[0].messages.map(withoutEnvelope), [asstText('宿主键')]);
 });
 
 // ============================================================================
@@ -341,39 +357,41 @@ test('#341 链式 partOf（三分片）⇒ 折回恰好 1 条聚合消息（含 
   assert.equal(aggregate.role, 'user');
   assert.equal(aggregate.content.length, 3, '聚合消息必须含 3 个 tool_result block');
   assert.deepEqual(aggregate.content.map((block) => block.tool_use_id), ['a', 'b', 'c'], '分片顺序按 seq');
-  // 与 0.22 那条聚合消息**逐字段相等**（引擎 `validateMessages` 要求的形状）。
-  assert.deepEqual(messages, aggregateMessages(['a', 'b', 'c']),
+  // 与 0.22 那条聚合消息**逐字段相等**（引擎 `validateMessages` 要求的形状）；先剥 0.35.0 的信封。
+  assert.deepEqual(messages.map(withoutEnvelope), aggregateMessages(['a', 'b', 'c']),
     '折叠结果必须与 0.22 的聚合消息逐字段相等（否则 resume 会 invalid_messages）');
 });
 
 test('#341 链长 3（四分片）：链上任意一跳都能解回链头', () => {
   const folded = foldLedgerRecords(clone(chainRecords(['a', 'b', 'c', 'd'])), { keyOf });
   assert.equal(folded.length, 1);
-  assert.deepEqual(folded[0].messages, aggregateMessages(['a', 'b', 'c', 'd']));
+  assert.deepEqual(folded[0].messages.map(withoutEnvelope), aggregateMessages(['a', 'b', 'c', 'd']));
 });
 
 test('#341 无链夹具输出与改前逐字节相同（sha256 快照）', () => {
-  // 快照取自**改动前**的实现（`2970391` 的 `portal/src/transcript-fold.js`），逐条 `JSON.stringify`
-  // 后 sha256。它是「解链这步只影响链」的**反向判据**：无链夹具里没有任何行的 key 被后来者
+  // 快照历史：最初取自「解链之前」的实现（`2970391` 的 `portal/src/transcript-fold.js`）；**0.35.0
+  // 已按新口径重算**（行主键三键进了正文 ⇒ 14 条 hash 变了，「无消息行旧账本」与「只有分片无载体」
+  // 这两条不折的不变——那两条本身就是「老账本零改写」的旁证）。那是**故意**的口径变更，不是回归。
+  // 它是「解链这步只影响链」的**反向判据**：无链夹具里没有任何行的 key 被后来者
   // `partOf` 引用 ⇒ 多登记一个 key 不可能改变输出。
   // 红了怎么办：先确认是不是**故意的口径变更**（那就同步重算快照并在 PR 里说明），否则就是回归。
   const GOLDEN = {
-    '单工具轮：一条 assistant 正文 + 一条 tool_result，折回轮行': '9512c48013c40dab77518dbf0d9497fdedd4660444b519b7d52487e4027401eb',
-    '一轮多工具：两个 tool_use 在同一 assistant 消息，两个结果各一条消息': '4231053b011ad9f094c32d5322a9ff98b784bb06d3435b376b693efc05db1ca2',
-    '一结果多片：第二条结果用 partOf 指认第一条，拼回**同一条**消息': '77482789d169e9b715b4e30962f06501c2aca67c1645060ff503c3880ed67759',
-    '`partOf` 指认了，但分片行带两条消息：不满足单消息条件 ⇒ 不当分片（上游同一支路）': 'accb1fbb091feeef7363b4c283994c4ad9cb3a0b2d38d3814debac125b785f3b',
-    '控制行（`:control:<slot>`）与 seed 行都在场：控制行不是载体、seed 不是载体': '698a3352254d38b8ed1056b0cd92b0500bc6105307e5d05b7d9763e20ce3d48a',
-    '`:resume` 载体：`<key>:engine:round:<n>:resume` 也算载体': '1cf6cb65aa02eb3d269a1bb374e81313e76ed2698d4fd5613eabfbc44c0e5843',
-    '宿主默认键载体：`<key>:round:<n>` 也是载体': 'a8808d214c0d823193ec9a9cff5d42c57a42c2a7de205783ed562ea784b3d377',
+    '单工具轮：一条 assistant 正文 + 一条 tool_result，折回轮行': 'ccac076a7e2abc68c22b934a7fffc28b2280ecc2e11352b420822f8e13b1d490',
+    '一轮多工具：两个 tool_use 在同一 assistant 消息，两个结果各一条消息': '63ea10d3c7d9e1b22c228938d2ebad6d42897162c52ff26ed27c2ec72a5a85fb',
+    '一结果多片：第二条结果用 partOf 指认第一条，拼回**同一条**消息': '53fded6c24cf503c51ead7c402183b8631b7eb0989b8a87004dbebf65dd217b7',
+    '`partOf` 指认了，但分片行带两条消息：不满足单消息条件 ⇒ 不当分片（上游同一支路）': 'c6c7bd81b3bbe9bde4384c3f9df2880301fd523515a94fb4f2b4f05694735ea6',
+    '控制行（`:control:<slot>`）与 seed 行都在场：控制行不是载体、seed 不是载体': 'caafa0e2db0297545db6ae3e095e0f265758bc13328e6abf2161fb82f7115703',
+    '`:resume` 载体：`<key>:engine:round:<n>:resume` 也算载体': '91442f1057ccdb56fdb81acb2c606fb2935d4fb583fdf8940b6d4eec173ca596',
+    '宿主默认键载体：`<key>:round:<n>` 也是载体': 'd644859836c626f19f2a2d87c86319e5364e3d44875f77ca59cd15bd902feb24',
     '无消息行旧账本（0.22 形状）：原样透传，连数组引用都不换': '8641ad9d7ace6d1c543624baf953909540180b45a823e53c80ebc39af8d3e6d0',
     '只有分片无载体（分页切在轮中间）：分片原样留着，key 与 round 都不动、内容一字不丢': '26882a5a6e17c35eac506f45798a74a7c6fd95f0e6ec6a2170f10db64ed392f1',
-    'seq 缺号乱序：按 seq 升序拼，不按落盘序': 'fe98379a8a15ac0d6208409e52f5b7d9579180e35ee96266d8f5613f56ae7331',
-    '非整数 seq：`1.5` / 字符串 `"2"` 都不是可折叠行（谓词要求安全整数）': '2a8c5b5b0c51f53841decff2c19bc71bde44d5ceac128e0d0dc998352e2ac230',
-    '空 messages：`messages: []` 不是可折叠行（谓词要求非空）': 'c42f83bd5a59f7655cc1042280e5f30622d1c6dc1d46bca6e8ba934e8d578108',
-    '非消息行但带 seq 与 messages（宿主自有行）：`kind` 不是 message ⇒ 不折': 'd1f1755e38708987b8bbfa9f6fc854b1c159e45f0a7e23941609b981411545eb',
-    '重复 dedupKey：两行同 key 同 seq 都参与折叠（不静默丢一条）': '013d1623585b9d36e4c62878c54d16dd56a3850050d9d5722f4d41bcd77b02c2',
-    '跨轮多组：两轮各自折回自己的载体': '023c1ddaaad8ebe0ce9588c11dcf9a86756ca6a8deef2283d1c176b5e94fa52a',
-    '无 round 的消息行（无法分组）：不折，原样留着': '20a8380036986c55c42a74e1cb7a9868b05cbab690d994f11205f54c9680e002',
+    'seq 缺号乱序：按 seq 升序拼，不按落盘序': '5b81dcac9b8512e87b2a33650f517dab64a7d2ccf19eb75b2cd2f6fefe60e7c7',
+    '非整数 seq：`1.5` / 字符串 `"2"` 都不是可折叠行（谓词要求安全整数）': 'ff35da35cca002fc410705f601f55c942c0ae994802e6bb2604f46d10bc7ab46',
+    '空 messages：`messages: []` 不是可折叠行（谓词要求非空）': '12cef40c825c6bd300bb3e167298abe5f5258897965099567ee2ff5dfbdd303f',
+    '非消息行但带 seq 与 messages（宿主自有行）：`kind` 不是 message ⇒ 不折': '7c470fd43cba45a54008a8f8145ccf4d3593780167c49afec6c71073eedc564d',
+    '重复 dedupKey：两行同 key 同 seq 都参与折叠（不静默丢一条）': '9890c58ff0b14e64bcbff9945e881e4e387164357232e6630ba976f5efe6ce1f',
+    '跨轮多组：两轮各自折回自己的载体': 'c7ce4d10e30c211cc1b12e45b2d32c4ad10c8ac7de1e89abf08fe474fa5fffa3',
+    '无 round 的消息行（无法分组）：不折，原样留着': 'a25135b61877457ead0b2379a640edaffc7beb6f3ee294134be5f647b73a857d',
   };
   assert.equal(Object.keys(GOLDEN).length, FIXTURES.length, '快照必须覆盖对拍表每一条（否则本条空转）');
   for (const fixture of FIXTURES) {
@@ -385,24 +403,167 @@ test('#341 无链夹具输出与改前逐字节相同（sha256 快照）', () =>
   }
 });
 
-test('#341 源码级哨兵：上游 message-rows.js 仍未在分片分支登记 key（红了不是回归，是提示撤闸）', () => {
-  // ⚠ **红了不是回归，是提示撤闸**：上游 erix-agent #415 修好（把 `parts.set` 挪到 `continue` 之前）
-  // 并升 pin 之后，本站 `planFold` 里那行「分片行也登记 key」就是多余的一份 ⇒ 按 `transcript-fold.js`
-  // 文件头的撤闸说明整体撤掉，并把本条哨兵按当时的真件重写（先例：§8.28 撤 #283 计时闸）。
+test('#341 源码级哨兵：上游 assembleLogicalMessages 仍未在分片分支登记 key（红了不是回归，是提示撤闸）', () => {
+  // ⚠ **红了不是回归，是提示撤闸**：上游 erix-agent #415 修好（在分片分支里、`continue` **之前**就
+  // 登记分片行的 key）并升 pin 之后，本站 `assembleLogicalMessages` 里那行「分片行也登记 key」就是
+  // 多余的一份 ⇒ 按 `transcript-fold.js` 文件头的撤闸说明把**两份镜像同时**撤掉，并把本条与
+  // `runner/test/store-load-fold.test.js` 的同款哨兵按当时的真件重写（先例：§8.28 撤 #283 计时闸）。
+  // 锚点：0.35.0 起这段装配逻辑已从 `foldMessageRows` 内联循环**搬进 `assembleLogicalMessages`**
+  // ⇒ 本条哨兵跟着搬到这里（判据语义一字未松：仍是「分片分支体内无 `parts.set`、整个装配函数里
+  // `parts.set` 恰好一处且在 `continue` 之后」）。
   const source = fs.readFileSync(UPSTREAM_PATH, 'utf8');
-  assert.ok(source.includes('export function foldMessageRows'), '上游仍应有 foldMessageRows（否则折叠口径整体重核）');
-  const branchStart = source.indexOf('if (partTargetIndex >= 0 && row.messages.length === 1) {');
+  assert.ok(source.includes('export function foldMessageRows'),
+    '上游仍应有 foldMessageRows（折叠入口挪走 ⇒ 折叠口径整体重核）');
+  const fnStart = source.indexOf('export function assembleLogicalMessages');
+  assert.ok(fnStart >= 0,
+    '上游 0.35.0 的装配函数 `assembleLogicalMessages` 找不到了（改名/挪文件/搬回去）⇒ 先重核折叠口径再判本条');
+  const fnEnd = source.indexOf('\n}\n', fnStart);
+  assert.ok(fnEnd > fnStart, '上游 assembleLogicalMessages 的函数体切不出来 ⇒ 形状变了，先重核口径');
+  const fnBody = source.slice(fnStart, fnEnd);
+  const branchStart = fnBody.indexOf('if (partTargetIndex >= 0 && rowMessages.length === 1) {');
   assert.ok(branchStart >= 0,
-    '上游分片分支的形状变了（找不到 `if (partTargetIndex >= 0 && row.messages.length === 1) {`）'
-    + ' ⇒ 请重新核对上游折叠口径，并据此决定本闸是否该撤');
-  const branchEnd = source.indexOf('continue;', branchStart);
+    '上游分片分支的形状变了（在 `assembleLogicalMessages` 里找不到 '
+    + '`if (partTargetIndex >= 0 && rowMessages.length === 1) {`）⇒ 请重新核对上游折叠口径，并据此决定本闸是否该撤');
+  const branchEnd = fnBody.indexOf('continue;', branchStart);
   assert.ok(branchEnd > branchStart, '上游分片分支应仍以 `continue;` 结束');
-  const branchBody = source.slice(branchStart, branchEnd);
+  const branchBody = fnBody.slice(branchStart, branchEnd);
   assert.doesNotMatch(branchBody, /parts\.set\s*\(/,
-    '上游已在分片分支登记 key ⇒ #415 已落地：本站的解链闸该撤了（删 planFold 里那行 parts.set + 文件头注释）');
-  // 非空操作自证：上游整个折叠函数里 `parts.set` 仍**恰好一处**（在分片分支之外）。
-  const foldStart = source.indexOf('export function foldMessageRows');
-  const foldBody = source.slice(foldStart);
-  assert.equal(foldBody.match(/parts\.set\s*\(/g)?.length, 1,
-    '上游 `foldMessageRows` 里 `parts.set` 应恰好一处；数量变了说明口径已动，请重核本闸');
+    '上游已在分片分支登记 key ⇒ #415 已落地：本站的解链闸该撤了（删两份镜像里那行 parts.set + 文件头注释）');
+  // 非空操作自证：整个装配函数里 `parts.set` 仍**恰好一处**，且它在分片分支的 `continue` **之后**。
+  const sets = fnBody.match(/parts\.set\s*\(/g) ?? [];
+  assert.equal(sets.length, 1,
+    '上游 `assembleLogicalMessages` 里 `parts.set` 应恰好一处；数量变了说明口径已动，请重核本闸');
+  assert.ok(fnBody.indexOf('parts.set(') > branchEnd,
+    '上游唯一的 `parts.set` 必须在分片分支 `continue` 之后（挪到之前 ⇒ #415 已修 ⇒ 该撤闸）');
+});
+
+// ============================================================================
+// erix-agent 0.35.0（上游 issue #261127-15 / #1013）：行主键三键 + cancel 投影 + 守卫剥信封
+// ============================================================================
+
+test('#261127-15 消息行折出的正文盖三键：round_no=row.round、row_key=行 key、msg_seq=轮内 seq', () => {
+  const folded = foldLedgerRecords(clone([
+    carrier(1),
+    msg(1, 0, [asstText('甲')]),
+    msg(1, 1, [toolResult('c1', 'A')]),
+  ]), { keyOf });
+  assert.equal(folded.length, 1);
+  assert.deepEqual(folded[0].messages.map((item) => [item.round_no, item.row_key, item.msg_seq]),
+    [[1, `${KEY}:msg:1:0`, 0], [1, `${KEY}:msg:1:1`, 1]],
+    '三键是上游 `recallEvidence` 的寻址坐标：行号 + 行身份 + 轮内序号');
+});
+
+test('#261127-15 轮载体那条坐标系从 MSG_SEQ_CARRIER_BASE（2^31）起，与消息行的轮内 seq 不撞值', () => {
+  // 本站折叠路径只把**消息行**交给装配（载体自己的正文不重折），所以载体分支在折叠里不会被触发；
+  // 但两份镜像与上游同件，这个分支与常量必须在（上游读侧 `recall_read` 靠它给载体正文编号）。
+  const core = fs.readFileSync(new URL('../src/transcript-fold.js', import.meta.url), 'utf8');
+  assert.match(core, /export const MSG_SEQ_CARRIER_BASE = 2 \*\* 31;/,
+    '载体 `msg_seq` 起点必须与上游同值（2^31）');
+  assert.match(core,
+    /return Number\.isSafeInteger\(index\)\s*\?\s*\{ round_no: roundNo, row_key: key, msg_seq: MSG_SEQ_CARRIER_BASE \+ index \}/,
+    '非消息行（轮载体）取 `MSG_SEQ_CARRIER_BASE + index`，与消息行取 `row.seq` 分成两套坐标系');
+});
+
+test('#261127-15 已有三键的消息**不改写**（幂等）：折过的载体与原始消息行两份都在 ⇒ 正文不翻倍、位置不动', () => {
+  const stamped = { ...asstText('甲'), ts: '2026-01-01T00:00:00.000Z', round_no: 1, row_key: `${KEY}:msg:1:0`, msg_seq: 0 };
+  const records = [
+    carrier(1, { messages: [stamped] }),
+    msg(1, 0, [asstText('甲')], { ts: '2026-01-01T00:00:00.000Z' }),
+  ];
+  const folded = foldLedgerRecords(clone(records), { keyOf });
+  assert.equal(folded.length, 1, '原始消息行当重复副本丢掉（正文不得拼第二遍）');
+  assert.deepEqual(folded[0].messages, [stamped], '载体已有的三键一个字节都不改');
+});
+
+test('#261127-15 守卫两侧都剥信封：旧载体没被 stamp 过 ⇒ 升级现场正文不翻倍', () => {
+  // 上游 0.35 把守卫的比较从「两侧只剥 `ts`」改成「再剥三键」（`withoutJournalTs`）：旧账本的载体
+  // 没被 stamp 过，新折出的消息带三键 ⇒ 不剥就判不等 ⇒ 同一轮正文拼第二遍（#439 同形状）。
+  const folded = foldLedgerRecords(clone([
+    carrier(1, { messages: [asstText('甲')] }),
+    msg(1, 0, [asstText('甲')]),
+  ]), { keyOf });
+  assert.equal(folded.length, 1, '载体已带这一轮正文 ⇒ 消息行是重复副本');
+  assert.deepEqual(folded[0].messages.map(withoutEnvelope), [asstText('甲')]);
+  assert.equal(folded[0].messages.length, 1, '没有拼第二遍');
+});
+
+test('#261127-15 取不到稳定位置 ⇒ **缺键**（宁可不带也不猜下标）：无 round / 无 key / 消息行无安全整数 seq', () => {
+  const folded = foldLedgerRecords(clone([
+    carrier(1),
+    { round: 1, kind: MESSAGE_ROW_KIND, seq: 0, messages: [asstText('无行 key')] },
+  ]), { keyOf });
+  assert.equal(folded.length, 1, '没有 key 的消息行照样被折进载体（不能因为缺键就丢正文）');
+  const [first] = folded[0].messages;
+  assert.equal(first.round_no, undefined, '行 key 取不到 ⇒ 不 stamp 三键');
+  assert.equal(first.row_key, undefined);
+  assert.equal(first.msg_seq, undefined);
+  assert.deepEqual(withoutEnvelope(first), asstText('无行 key'), '正文一字不丢');
+});
+
+test('#1013 cancel 标记行：折叠**前**投影成目标行 cancelled:true，标记行自身不吃进输出', () => {
+  const folded = foldLedgerRecords(clone([
+    carrier(1),
+    msg(1, 0, [asstText('甲')]),
+    { kind: 'cancel', targetKey: `${KEY}:msg:1:0`, round: 1 },
+  ]), { keyOf });
+  assert.equal(folded.length, 1, '标记行被吃掉、消息行被吸收 ⇒ 只剩载体');
+  assert.equal(JSON.stringify(folded).includes('"cancel"'), false, '输出里不再有 cancel 行');
+  assert.equal(folded[0].cancelled, undefined, '目标行是载体而不是消息行时不凭空挂 cancelled');
+
+  const hit = foldLedgerRecords(clone([
+    carrier(3, { messages: [asstText('已折好的正文')] }),
+    { kind: 'cancel', targetKey: `${KEY}:engine:round:3`, round: 3 },
+  ]), { keyOf });
+  assert.equal(hit.length, 1, '标记行不吃进输出');
+  assert.equal(hit[0].cancelled, true, '目标行（这里是载体行）拿到 cancelled:true');
+  // 口径说明（与上游同）：目标是**消息行**时，`cancelled` 挂在该消息行上，而消息行随后被吸收进
+  // 载体 ⇒ flag 不单独出现在输出里（上游 `foldMessageRows` 先投影后折叠，同一个形状）。
+});
+
+test('#1013 没有 cancel 行 ⇒ 返回入参同一引用（老账本零改写），与「无可折叠行」同一承诺', () => {
+  const records = clone(FIXTURES.find((fixture) => fixture.name.startsWith('单工具轮')).records);
+  assert.equal(foldLedgerRecords(records, { keyOf }) === records, false, '有可折叠行 ⇒ 本来就要新数组');
+  const legacy = clone(FIXTURES.find((fixture) => fixture.name.startsWith('无消息行旧账本')).records);
+  assert.equal(foldLedgerRecords(legacy, { keyOf }) === legacy, true, '老账本 ⇒ 同一个数组引用');
+});
+
+
+// ================= 工单 261204-08 R1-1：行级读侧取消投影（不丢 cancelled）=================
+// 上游 `foldMessageRows` 是**先用投影副本替换整个 records 数组**再往下走 ⇒ 取消投影天然不丢；本站
+// `foldTranscriptRows` 靠下标把正文写回行，所以「有 cancel 标记但走不到 `withRecord`」的两条路径此前会
+// 把 `cancelled: true` 丢掉。下面两格各钉一条，另加一条反向钉「无标记 ⇒ 同一数组引用」的既有硬契约。
+const rowOf = (record) => ({ record });
+const recordOfRow = (row) => row.record;
+
+test('R1-1 行级：有 cancel 标记但**无可折叠行** ⇒ 目标行仍拿到 cancelled:true，其余行逐字段不变', () => {
+  const rows = [
+    carrier(3, { messages: [asstText('已折好的正文')] }), // 载体（非可折叠消息行）⇒ plan===null
+    { kind: 'cancel', targetKey: `${KEY}:engine:round:3`, round: 3 },
+  ].map(rowOf);
+  const folded = foldTranscriptRows(rows, { recordOf: recordOfRow, keyOf });
+  assert.equal(folded.length, 2, '标记行不被吃掉 ⇒ 不丢行');
+  assert.equal(folded[0].record.cancelled, true, '目标行（载体）拿到 cancelled:true（此前 plan===null 直接 return rows 会丢）');
+  assert.equal(folded[1], rows[1], 'cancel 标记行自身原样穿过（未被改写）');
+  assert.deepEqual({ ...folded[0].record, cancelled: undefined },
+    { ...rows[0].record, cancelled: undefined }, '除 cancelled 外，目标 record 逐字段不变');
+});
+
+test('R1-1 行级：有折叠计划、但目标行**没挂折叠正文** ⇒ 仍带 cancelled:true', () => {
+  const rows = [
+    carrier(1),
+    msg(1, 0, [toolUse('c1', 'readFile')]),
+    msg(1, 1, [toolResult('c1', 'body')]),
+    carrier(2, { messages: [asstText('二轮已折正文')] }), // 目标：round2 载体，无新正文 ⇒ 走不到 withRecord
+    { kind: 'cancel', targetKey: `${KEY}:engine:round:2`, round: 2 },
+  ].map(rowOf);
+  const folded = foldTranscriptRows(rows, { recordOf: recordOfRow, keyOf });
+  const target = folded.find((r) => r.record?.dedupKey === `${KEY}:engine:round:2`);
+  assert.ok(target, '目标行（round2 载体）仍在输出里');
+  assert.equal(target.record.cancelled, true, '没走 withRecord（无新正文）也要吃到 cancelled:true');
+});
+
+test('R1-1 反向：无 cancel 标记且无可折叠行 ⇒ 返回入参**同一数组引用**（老账本零改写契约不破）', () => {
+  const legacy = [carrier(1), carrier(2)].map(rowOf); // 无 msg 行、无 cancel ⇒ projected===records 且 plan===null
+  assert.equal(foldTranscriptRows(legacy, { recordOf: recordOfRow, keyOf }) === legacy, true,
+    '无标记且无可折叠行 ⇒ 必须同一个数组引用（session-view.js:724 钉着的硬契约）');
 });

@@ -19,9 +19,9 @@
 
 /** 本站与引擎都会读的 `context` 子键全集（写错键名 ⇒ 静默用默认值，这里当场抛）。 */
 export const COMPACT_CONTEXT_KEYS = Object.freeze([
-  // 折叠策略与预算（本站现状只用到 strategy / budgetTokens / keepRounds）
-  'strategy', 'budgetTokens', 'keepRounds', 'recoveryHint', 'stubFor',
-  'summaryRole', 'protectedMessage', 'stripHistoricalImages',
+  // 折叠预算（本站现状只用到 budgetTokens / keepRounds；0.35 起 strategy 只接受策略对象，本站不传）
+  'budgetTokens', 'keepRounds', 'recoveryHint', 'stubFor',
+  'summaryRole', 'stripHistoricalImages',
   'onBeforeFold', 'onAfterFold', 'maxFoldedPayloadBytes', 'maxFoldedFactsBytes',
   'channel', 'task',
   // 折叠摘要的五个上限（erix-agent #469 B1 + #493；本站当前**全部省略**，省略即引擎默认）
@@ -63,7 +63,8 @@ export function collectCompactContextProblems(context) {
     }
     // `keepRounds: 0` 是**合法值**（引擎 `selectFoldedRounds` 用 `Math.max(0, …)` 明确为它留了口子），
     // 所以这里不能用「> 0 才算给」。
-    // ⚠ 别在这里给它写语义：折几轮还取决于 `protectedMessage` / `workingSetRecentRounds`。
+    // ⚠ 别在这里给它写语义：折几轮还取决于 `workingSetRecentRounds`。
+    //   0.35 起 `protectedMessage` 三入口已退役（上游 #898），传了是 `invalid_option`。
     //   2026-11-10 实测裸调 `selectFoldedRounds(8 轮, 0)` = 折 8 保留 0，与本节旧注释
     //   「折掉除最后一轮以外的全部」**不符** ⇒ 语义归折叠策略那侧，这里只管值域。
     if (POSITIVE_INT_SET.has(key) && key !== 'keepRounds') {

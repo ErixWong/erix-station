@@ -8,11 +8,11 @@
 //
 // #438 切片 B 把这一行从 `fold-statistical` 翻成 **`fold-llm`**，并**显式**加 `keepRounds: 6`。
 // 判据方向跟着翻，**强度只增不减**：
-//   · A1 名字必须是引擎承认的内置名（上游改名 ⇒ 红，而不是等 run 起来炸）；
+//   · A1 `strategy` 键**必须缺席**（0.35.0 起只接受策略对象，本站不传 ⇒ 在场即红）；
 //   · A2 **钉死策略名 = `fold-llm`**，且 `keepRounds` **必须显式在场且等于 6**（删掉这一行就红 ——
 //     它测的是「显式写」，不是「引擎缺省也是 6」）；同格钉住「除这两项之外一个键都不许有」；
 //   · A3 行为实证：这个策略真能在消息流里留下替代物（且是 LLM 那份，不是降级那份）；
-//   · A4 对照组：引擎兜底那条路确实**什么都不产**（换策略的理由不过期）；
+//   · A4（对照组「不传 context 会落到 sliding-window 兜底」）已在 0.35.0 **整格退役**，理由写在那一格的原位；
 //   · A5/A6 负例：本站**故意不传**的旋钮逐个钉「不在场」（四个上限 / `workingSetRecentRounds` /
 //     `foldAtRatio` / `continuity.handoff`）。
 //
@@ -22,19 +22,22 @@
 //
 // 三条与本行绑定的口径（细节写在 worker.js 那段注释里，这里只钉成可执行的）：
 //   ① 换策略**只**为了产出替代物，不改变折叠量（erix-agent#464 C 档未做）；
-//   ② `keepRounds` 在 0.26.0 起**真被引擎读**（`orchestrator.js:3856` 的 `?? 6`）⇒ 显式传才有意义，
-//      且「不传」不等于 0、也不等于「没配」；
-//   ③ 名字必须是引擎自己承认的内置名（上游改名 ⇒ 本文件红，而不是等 run 起来炸）。
+//   ② `keepRounds` 在 0.26.0 起**真被引擎读**；但 0.35/0.36 **已删掉** `?? 6` 缺省（上游 261201-06）⇒
+//      「未配置」= 不注入这个键、策略走**比例路径**（`orchestrator.js:4232-4241`），既不是 0 也不是「配了 6」；
+//      本站显式传 6 ⇒ 策略看到 explicit ⇒ 显式传才有意义（下面 A2 钉「键必须在场 + 值 = 6」）；
+//   ③ （0.34.0 及以前）名字必须是引擎自己承认的内置名；0.35.0 起名字形态被删 ⇒ 这一③翻成「不许出现名字」。
+//      等价性依据：0.34 的 `strategy: 'fold-llm'` 等价于 `factory({...options, ...foldLlmOptions})`，
+//      而 0.35 的缺省路径 `resolveCompactionStrategy(undefined, …)` 是**同一条**
+//      （装的 0.35.0：`src/compact/strategy-resolution.js:26-29`）。
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import {
-  BUILTIN_COMPACTION_STRATEGIES,
-  BUILTIN_COMPACTION_STRATEGY_NAMES,
-  createSlidingWindowStrategy,
-} from 'erix-agent';
+// 0.35.0 起包根不再有 `BUILTIN_COMPACTION_STRATEGIES` / `BUILTIN_COMPACTION_STRATEGY_NAMES` /
+// `createSlidingWindowStrategy`（策略名字形态与 sliding-window 的导出面一起退场）；仍在包根的是
+// `resolveCompactionStrategy` —— 本站不传 `strategy` 时引擎走的正是它那条缺省分支。
+import { resolveCompactionStrategy } from 'erix-agent';
 import { assertCompactContext } from '../lib/compact-knobs.js';
 
 const RUNNER_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -80,26 +83,30 @@ const textOf = (message) => {
   return blocks.filter((b) => b?.type === 'text').map((b) => String(b.text ?? '')).join('\n');
 };
 
-test('#392-A1 worker 传出的 context.strategy 必须是引擎承认的内置名', () => {
+test('#392-A1 worker 传出的 context 里 `strategy` 键必须**缺席**（0.35 起只接受策略对象）', () => {
   const context = workerContextOption();
   assert.ok(context && typeof context === 'object', 'worker 必须真的传 context（不是 undefined）');
-  assert.equal(typeof context.strategy, 'string',
-    'context.strategy 必须是**名字字符串**（对象形态要改的是整段装配，不是这里换个值）');
-  assert.ok(BUILTIN_COMPACTION_STRATEGY_NAMES.includes(context.strategy),
-    `context.strategy="${context.strategy}" 不在引擎内置名里（合法值：`
-    + `${BUILTIN_COMPACTION_STRATEGY_NAMES.join(' | ')}）——上游改名或未注册，启动期就是 TypeError`);
+  // 0.35.0 起 `context.strategy` 只接受**策略对象**或 `undefined`（名字形态已删）。本站不传 ⇒
+  // 引擎缺省分支就是内置 fold-llm，且 `foldLlmOptions`（默认 summarizer + 三个策略层上限）由引擎注入。
+  // ⇒ 判据从「是不是内置名字」翻成「这个键必须不在场」：在场即红（传字符串 = 起跑即抛）。
+  assert.ok(!('strategy' in context),
+    `worker 又把 strategy 传回 context 了（实得 ${JSON.stringify(context.strategy)}）⇒ 0.35 起字符串形态会抛 `
+    + 'TypeError（引擎文案：the built-in strategy **name** form was removed）');
 });
 
-test('#438-B1 策略名钉死 `fold-llm`，且 `keepRounds` **必须显式在场并等于 6**', () => {
+test('#438-B1 策略仍是 fold-llm（经引擎缺省分支），且 `keepRounds` **必须显式在场并等于 6**', () => {
   const context = workerContextOption();
   // 策略方向：切片 B 的决策（2026-11-02 决策者拍）——三处为 fold-llm 建好的面（#392-C 折叠写注 /
   // #392-D 横幅两态 / A2 降级告警）在 fold-statistical 下**结构上不可达**。翻回去 = 那三处又变死代码。
-  assert.equal(context.strategy, 'fold-llm',
-    '折叠策略被翻回去了：`fold-llm` 是决策者 2026-11-02 定的值；翻回去必须同时把 '
-    + 'runner/test/fold-notes-e2e.test.js（E1/E2 的 llm 形态）与该策略的闸门状态一起改');
+  // 0.35.0 起这个决策不再靠**本站传名字**表达：缺省策略就是引擎内置 fold-llm（A3 用
+  // `resolveCompactionStrategy(undefined, { foldLlmOptions: { summarizer } })` 实证同一条路），
+  // 而传字符串反而起跑即抛 ⇒ 判据是「strategy 缺席」。
+  assert.ok(!('strategy' in context),
+    `context 里出现了 strategy（实得 ${JSON.stringify(context.strategy)}）：0.35 起它是非法值 ⇒ `
+    + '要改策略只能传策略对象，而传对象就拿不到 foldLlmOptions（默认 summarizer 与三个策略层上限都在里面）');
   // keepRounds：**测的是「显式写」，不是「引擎缺省也是 6」**。
-  // 引擎缺省是 `compactionContext.keepRounds ?? 6`（orchestrator.js:3856）⇒ 删掉这一行，行为上
-  // 看起来没变，所以只有「键必须在场 + 值必须等于 6」这一条能把它钉住。
+  // 0.35/0.36 已删 `?? 6` 缺省（上游 261201-06）⇒ 删掉 worker 里这行会**掉进比例路径**（策略不再看到
+  // explicit），行为**确实会变**；「键必须在场 + 值必须等于 6」这条把「必须显式传」钉住（A2 存在的全部理由）。
   assert.ok(Object.hasOwn(context, 'keepRounds'),
     'worker 里 `keepRounds: 6` 这一行被删了：引擎缺省也是 6，但那是**引擎的**决定，不是本站的'
     + '（决策者要求显式传）。删掉这行就红是这条判据存在的全部理由');
@@ -107,19 +114,25 @@ test('#438-B1 策略名钉死 `fold-llm`，且 `keepRounds` **必须显式在场
     `keepRounds 必须是 6（实得 ${JSON.stringify(context.keepRounds)}）。`
     + '⚠ 两个不许写错的事实：① 不传 ≠ 0（引擎 `?? 6`）；② `estimatedTokens / budgetTokens > 2` 时'
     + '引擎会收紧成 `Math.min(配置值, 2)` ⇒ 小窗口高负载下实际会掉到 2，**这是设计不是 bug**');
-  // 除这两项之外一个键都不许有（#331 死光纤守卫 + 切片 B「仍然不传」的正面表述）
-  assert.deepEqual(Object.keys(context).sort(), ['keepRounds', 'strategy'],
+  // 除这一项之外一个键都不许有（#331 死光纤守卫 + 切片 B「仍然不传」的正面表述；
+  // 0.35.0 起 `strategy` 已不是合法键 ⇒ 混进来同样在这格红）
+  assert.deepEqual(Object.keys(context).sort(),
+    ['keepRounds', 'summarizerBudgetMs', 'summarizerTimeoutMs'],
     'context 里出现了本片没有裁定的键：每加一个键都要先证明引擎真读它（#331 那根「没人读的光纤」），'
     + '并在本文件里补一条负例判据');
 });
 
-test('#392-A3 行为实证：worker 抠出的那个名字，折叠后**必须**在消息流里留下替代物', async () => {
+test('#392-A3 行为实证：本站不传 strategy 时引擎走的那条缺省路，折叠后**必须**产出替代物（0.35 的落点是 foldSummary，不是消息）', async () => {
   const context = workerContextOption();
-  // `fold-llm` 的工厂**必须**拿到 summarizer（引擎在名字形态下自动注入本 run 的 provider 摘要器）。
-  // 这里注入一个桩：本格证的是「这个名字 + 这份 context 真能产出替代物」，引擎侧的接线由
+  // `fold-llm` 的工厂**必须**拿到 summarizer（0.34 的名字形态由引擎自动注入本 run 的 provider 摘要器；
+  // 0.35 起这条注入发生在 `resolveCompactionStrategy(undefined, { foldLlmOptions })` 的缺省分支里）。
+  // 这里注入一个桩：本格证的是「本站这份 context（不传 strategy）真能产出替代物」，引擎侧的接线由
   // `runner/test/fold-notes-e2e.test.js`（真 runToolLoop）负责，两层各管各的。
-  const strategy = BUILTIN_COMPACTION_STRATEGIES[context.strategy]({
-    summarizer: async () => '## 阶段\n已把 runner 的折叠策略切到 fold-llm 并跑过测试。',
+  const SUMMARY_BODY = '已把 runner 的折叠策略切到 fold-llm 并跑过测试。';
+  const strategy = resolveCompactionStrategy(undefined, {
+    foldLlmOptions: {
+      summarizer: async () => `## 阶段\n${SUMMARY_BODY}`,
+    },
   });
   const messages = makeRounds(12);
   const inputSet = new Set(messages);
@@ -128,18 +141,37 @@ test('#392-A3 行为实证：worker 抠出的那个名字，折叠后**必须**�
   assert.ok(result.foldedRounds > 0, '前置：这一格必须真的折了（否则下面的断言是空断言）');
   assert.ok(Array.isArray(result.messages));
 
-  const joined = result.messages.map(textOf).join('\n');
-  assert.match(joined, /已把 runner 的折叠策略切到 fold-llm/,
-    '替代物缺席 ⇒ 又回到「模型不知道自己少了什么」（这是 A 片存在的理由）');
-  assert.doesNotMatch(joined, /摘要失败，已降级为统计摘要/,
-    '桩摘要器没抛错，却出现了降级标记 ⇒ 这条路上 fold-llm 没真跑（降级形态由 A2 的 e2e 单独证）');
   // foldSummary 的形态：source 必须是 llm（= 账本里 foldedFacts.origin 会是 semantic，不是 mechanical）
   assert.equal(result.foldSummary?.source, 'llm',
     `foldSummary.source 应为 "llm"（实得 ${JSON.stringify(result.foldSummary?.source)}）⇒ `
     + '账本的 foldedFacts.origin 会跟着从 mechanical 变成 semantic');
 
-  // **尾窗真的被读**（行为面，不靠字面量）：keepRounds=6 ⇒ 保留 10 条消息；keepRounds=0（全折）⇒ 只剩
-  // 摘要那一条。两发用**同一个桩摘要器**，差异只能来自那个数字。
+  // ① 「替代物真的产出了」在 0.35 的**落点**：`foldSummary.text`。
+  // erix-agent 0.35 起摘要**不再是一条消息**：`compact()` 返回的 `messages` 里没有摘要正文，摘要住在
+  // `foldSummary.text`（+ 被折原文 `foldedPayload`，随账本走），由引擎在**请求组装时**以「历史块」
+  // 插入（`src/loop/orchestrator.js:4703-4745`，块前缀 `HISTORY_BLOCK_PREFIX`）⇒ 请求层那一半由
+  // `fold-notes-e2e.test.js` 的 E1/E1b 证，本格只管策略层这一半。
+  assert.match(String(result.foldSummary?.text ?? ''), /已把 runner 的折叠策略切到 fold-llm/,
+    '替代物缺席 ⇒ 又回到「模型不知道自己少了什么」（这是 A 片存在的理由）');
+
+  // ② **反向判据（钉住 0.35 的新事实）**：`messages` 里**不含**摘要正文。
+  // 理由：摘要在 0.35 只有一个落点（请求组装时的历史块）。如果有人把摘要又塞回 `messages`（0.34 及
+  // 更早的形态），它会**渲染两次**（历史块一份 + 消息一份），既白烧预算又让「上下文里有多少历史」
+  // 无法账目化。同时钉「没有任何新造消息对象」：orchestrator 用**对象身份**判「本次折叠造出来的
+  // 摘要」，而 0.35 的策略不再靠新对象交摘要（现跑：新对象数 0）。
+  const joined = result.messages.map(textOf).join('\n');
+  assert.doesNotMatch(joined, /已把 runner 的折叠策略切到 fold-llm/,
+    '摘要正文出现在 messages 里 ⇒ 有人把摘要又塞回消息流，会与引擎的历史块重复渲染（0.35 的落点是历史块，不是消息）');
+  assert.equal(result.messages.filter((m) => !inputSet.has(m)).length, 0,
+    '0.35 的 compact() 不往 messages 里新造携带摘要的消息对象（落点改了，不许退回旧形态）');
+
+  // ③ 降级标记：桩没抛错 ⇒ 任何地方都不该出现降级文案（扫**整个 result**，因为 0.35 里摘要不在
+  // messages，只扫 joined 会扫不到）。降级形态（真抛错）由 A2 的 e2e 与 E8 单独证。
+  assert.doesNotMatch(JSON.stringify(result), /摘要失败，已降级为统计摘要/,
+    '桩摘要器没抛错却出现降级标记 ⇒ 这条路上 fold-llm 没真跑');
+
+  // **尾窗真的被读**（行为面，不靠字面量）：keepRounds=6 与 keepRounds=0（全折）两发用**同一个桩
+  // 摘要器**，差异只能来自那个数字。
   // ⚠ 探针不能拿「最后那轮的正文字符串」去搜：折叠的保真层会**逐字引用**被折原文（锚点节）⇒ 字符串
   //   在折完之后仍可能命中，拿它当判据会得出假绿/假红（E 片 §8.67 同形教训）。用**条数与折走轮数**。
   const allFolded = await strategy.compact(makeRounds(12), { keepRounds: 0 });
@@ -149,27 +181,24 @@ test('#392-A3 行为实证：worker 抠出的那个名字，折叠后**必须**�
   assert.ok(allFolded.messages.length < result.messages.length,
     `keepRounds=0 的消息条数应更少（实得 ${allFolded.messages.length} vs ${result.messages.length}）`);
   assert.equal(allFolded.messages.length, 1,
-    'keepRounds=0 = 「折掉除最后一轮以外的全部」（尾窗为 0 ⇒ 只剩摘要那一条）');
-
-  // 「会进账本」的口径代理：orchestrator 判「本次折叠造出来、确实进了请求的那份摘要」用的是
-  // **对象身份**（`!preCompactionMessages.has(message)`）⇒ 摘要必须是**新对象**才满足 ⇒
-  // `fedSummaryText !== ""` 成立 ⇒ `record.foldedSummary` 落账。
-  const carried = result.messages.filter((m) => !inputSet.has(m) && /fold-llm/.test(textOf(m)));
-  assert.ok(carried.length >= 1,
-    '摘要必须是折叠新造的消息对象，否则 orchestrator 的对象身份判据拿不到它 ⇒ 不进账本');
+    'keepRounds=0 = 尾窗清到底，只剩 1 条消息（那一条是留下的**原文**，不是摘要——摘要在 foldSummary.text）');
+  assert.equal(allFolded.foldSummary?.source, 'llm',
+    '全折那一发同样必须交 LLM 替代物（尾窗大小不得改变「有没有替代物」）');
+  assert.doesNotMatch(allFolded.messages.map(textOf).join('\n'), /已把 runner 的折叠策略切到 fold-llm/,
+    '全折时摘要同样不许出现在 messages 里（反向判据对两种尾窗都成立）');
 });
 
-test('#392-A4 对照组：引擎兜底那条路（不传 context 的后果）确实**什么都不产**', async () => {
-  // 这一格钉的是「换策略的理由」。上游若哪天把兜底也补上摘要，本格会红——那是**口径过期**信号，
-  // 届时应把 worker 那段注释与本文件的理由一起改写，而不是把断言放宽。
-  const result = await createSlidingWindowStrategy().compact(makeRounds(12), {});
-  assert.ok(result.foldedRounds > 0, '前置：兜底路径同样会折（它只是不产替代物）');
-  const joined = result.messages.map(textOf).join('\n');
-  assert.doesNotMatch(joined, /工具足迹：/,
-    '兜底路径居然产出了工具足迹 ⇒ 上游改了 sliding-window，A 片的理由需要同步复核');
-  assert.ok(result.foldSummary === undefined,
-    '兜底路径不应带 foldSummary；带上了说明本站可以直接回退到「不传 context」');
-});
+// ── #392-A4（整格退役，erix-agent 0.35.0 / 工单 261204-01 S1）───────────────────
+// 原格：`createSlidingWindowStrategy().compact(makeRounds(12), {})` 断言「引擎兜底那条路什么都不产」，
+// 作为 A1/A2 存在理由的另一半。**这里是删格，不是放宽断言**，三条理由各自都让对照对象消失：
+//   ① `context.strategy` 的**名字形态已删除**（`resolveCompactionStrategy` 只收对象或 undefined，
+//      见装的 0.35.0 `src/compact/strategy-resolution.js:26-31`）⇒ 无法再把名字与兜底做对照；
+//   ② `sliding-window` **不再从包根导出**（`createSlidingWindowStrategy` 不在 0.35 的导出面上；
+//      模块仍在引擎内，只用于预算兜底那条路）⇒ 测试连对照对象也拿不到；
+//   ③ 缺省策略恒为引擎内置 fold-llm ⇒「不传 context 就会落到机械兜底、什么都不产」这个**前提**
+//      本身已不成立（装的 0.35.0 `src/loop/orchestrator.js:4186-4196` 写明机械兜底与安全层
+//      截断已删除，`compaction_strategy_fallback` 诊断也随之消失）。
+// ⇒ 曾经的判据（A1/A2 的理由另一半）由 A1/B1 的「strategy 键必须缺席」+ A2/A3 的替代物断言承担。
 
 // ── A5/A6：本站**故意不传**的旋钮逐个钉「不在场」 ─────────────────────────────
 // 为什么不传：这些键的引擎缺省**就是**本站的裁定值（§8.73 口径：省略 = 用上游默认，写死 = 多一份
@@ -178,8 +207,10 @@ test('#392-A4 对照组：引擎兜底那条路（不传 context 的后果）确
 // ⚠ 判据方向是**负例**：它们一旦出现在 `context` 里就红（哪怕值恰好等于缺省），
 // 因为「写死」与「省略」在漂移时是两件事。
 const NOT_PASSED = [
-  // 四个上限（erix-agent #488/#493）：上游缺省即本站裁定值
-  'summarizerTimeoutMs', 'firstByteTimeoutMs', 'maxSummaryBytes', 'maxSummaryTokens',
+  // 其余上限（erix-agent #488/#493）：上游缺省即本站裁定值。
+  // ⚠ `summarizerTimeoutMs` 与 `summarizerBudgetMs` 已从本清单**移出**：工单 261204-03 / S3c 起它们
+  //   必须显式在场（默认 30s/30s 会把整条 run 打死，实测见下面 B2b）。
+  'firstByteTimeoutMs', 'maxSummaryBytes', 'maxSummaryTokens',
   // 工作集地板（#612 默认关）/ 折叠触发比例（默认 1.0）
   'workingSetRecentRounds', 'foldAtRatio',
 ];
@@ -193,7 +224,23 @@ test('#438-B2 四个上限 / workingSetRecentRounds / foldAtRatio 仍然**不在
   // 反向：白名单**必须**认得它们（将来主 agent 量完要写死时，不能被本站自己的校验器拦下）
   const block = read('worker.js').match(STRATEGY_MARKERS);
   const context2 = new Function('assertCompactContext', `return {${block[1]}}`)(assertCompactContext).context;
-  assert.deepEqual(Object.keys(context2).sort(), ['keepRounds', 'strategy']);
+  assert.deepEqual(Object.keys(context2).sort(),
+    ['keepRounds', 'summarizerBudgetMs', 'summarizerTimeoutMs']);
+});
+
+// ── B2b（工单 261204-03 / S3c）：摘要器的两条死线必须显式抬到 60s / 300s ──────────────────
+// 为什么破例写死（§8.73 本来是「省略 = 用上游默认」）：**默认值会整条 run 打死**。
+// 上游缺省 = 单发 30s（`provider-summarizer.js:170`）+ 整步 30s（`fold-llm.js:618`），而这两条是
+// **首发与超窗重试共享**的一条死线 ⇒ 大折叠（实测账本 ~13.6 万 token 上下文）重试那一发只剩 7.5–9.1s。
+// 实测两次同一 runId：`fold summarizer timed out after 7569ms` / `9081ms`；0.35 把摘要器失败定成
+// **终态错误**（不是降级）⇒ 整条 run 死。上游 `scripts/fold-e2e.mjs` 同样显式写 60s / 300s。
+// 代价（写清，别当没发生）：单次折叠最坏从 30s 变 300s（只在真折叠时发生）。
+test('#261204-03 摘要器两条死线显式在场且逐字等于 60s / 300s（默认 30s/30s 会整条 run 打死）', () => {
+  const context = workerContextOption();
+  assert.equal(context.summarizerTimeoutMs, 60_000,
+    'summarizerTimeoutMs 必须是 60000（单发上限）；删掉这一行 ⇒ 退回引擎缺省 30s');
+  assert.equal(context.summarizerBudgetMs, 300_000,
+    'summarizerBudgetMs 必须是 300000（整条摘要步骤死线，首发与超窗重试共享）；删掉 ⇒ 退回 30s');
 });
 
 test('#438-B3 `config.continuity` / `capabilities.hooks.continuityProvider` 一个都不传（handoff 默认 off）', () => {

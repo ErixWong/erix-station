@@ -428,6 +428,15 @@ export const en = {
       // the sole attribution signal for the upstream 400 that may follow, so it renders as a neutral
       // separator (not an error line: "the request was sent unchanged" is not "this round failed").
       userTurnGuardUnrecoverable: 'the request view still has no user turn (every fallback failed, round {round}, {channel}/{reason}): the request was sent unchanged and the upstream may reject it',
+      // ticket 261204-06 (erix-agent 0.35.0): `resume_input_dropped` (emitted at 0.35.0
+      // `orchestrator.js:2840`, payload `{ runId, round: 0, fields: string[] }`) — the input the caller
+      // handed to this resume was dropped. This host does pass a task on resume, so the loss is
+      // user-visible ("the line I just added never took effect"), and it stays visible after a refresh.
+      // Neutral separator, not an error line: "this input did not make it in" is not "this round failed".
+      // `{fields}` arrives pre-gated by shape (#261) and a wholly missing list arrives as "?" (#283), so
+      // this text must not invent field names or numbers (`round` in the payload is always 0 — the engine's
+      // placeholder, not "round 0").
+      resumeInputDropped: 'resume input dropped: the {fields} the caller passed for this resume never reached the continued request, so the model cannot see it',
       recovering: 'Retrying ({attempt}/{max})',
       recovered: 'Retry succeeded',
       // issue #321 (erix-station): the judge is forever only an **opinion**, never an acceptance — shown on

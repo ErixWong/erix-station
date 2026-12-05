@@ -19,12 +19,26 @@
 //   密钥子目录」成为**有生产者的用法**；名字模式那一路仍是词法 + realpath **双向**比（建个软链拆不掉遮蔽）。
 //
 // 文件工具（本文件后半，issue #228）：曾经的 0.3.5 fork executor（readFile/rg/tree/writeFile）已于
-// issue #228 退役，改为装配上游 erix-agent 0.18.0 的 `createFileTools`（`createStationFileTools`）。
-// jail 不是 fork 的一部分，它是宿主边界；fork 演进的终点见 docs/design/runner-integration.md。
+// issue #228 退役，改为**薄装配**上游 `createFileTools`（`createStationFileTools` 只供谓词与收口）。
+// 当前事实（工单 261204-02 / S2）：erix-agent **0.35.0（上游 #1051）删除了 `allowRead`/`allowWrite`**
+// （传了抛 `TypeError`）**并退役 `searchText`** ⇒ 本站自 0.35 起**收编** v0.34.0 的实现于
+// `./vendor/erix-file-tools-0.34.0.js`（同版 tokens 同收），谓词与工具面（readFile/searchText/tree/
+// edit/writeFile 五个）逐字保留。ADR-009：路径边界只能由宿主提供，谓词入口没了就只能把实现搬进来。
+// 代价（记清，别当没发生）：上游的 `fileToolsContract` 契约套件**不再对本站工厂跑**——它的 0.35 版
+// 钉的是「传 `allowRead` 要抛 `TypeError`」且核心工具集含 `glob`，与本站故意保留的语义相反；契约面
+// 改由本站自有的 5 个文件工具测试承担（`file-tools.test.js` / `file-tools-contract.test.js` /
+// `masked-paths.test.js` / `vendor-provenance.test.js` / `system-prompt.test.js`）。上游升级不再自动
+// 验收本站的文件工具面，这是一个**主动接受的代价**，不是暂过。 jail 不是 fork 的一部分，它是宿主边界；
+// fork 演进的终点见 docs/design/runner-integration.md。
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { createFileTools as createUpstreamFileTools, classifyFileToolResult } from 'erix-agent/tools';
+// `classifyFileToolResult` 仍从上游取（四形态判别式，erix-agent 0.20.0 / #220）。
+// 工厂（`createFileTools as createUpstreamFileTools`）自 0.35.0 起改指本站收编件（上方注记）。
+// ⚠ 别把「0.34 那行的字面」写回本文件的注释里：`runner/test/abort-signal.test.js` 的 #211 那格
+//   是**源码正则**判据，注释里出现同样的字面会让它「靠注释变绿」——那正是本仓最忌讳的假绿。
+import { classifyFileToolResult } from 'erix-agent/tools';
+import { createFileTools as createUpstreamFileTools } from './vendor/erix-file-tools-0.34.0.js';
 import { throwIfAborted } from './abort.js';
 
 function isWithin(root, target) {

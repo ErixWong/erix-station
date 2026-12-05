@@ -52,7 +52,7 @@ test('#946 用户/项目通道关闭：传 skillsDir ⇒ ~/.erix/skills 与 <cwd
     dropUserSkill(path.join(home, '.erix', 'skills'), 'userchan'); // 家目录用户技能
     dropUserSkill(path.join(cwd, '.erix', 'skills'), 'projchan');  // 项目技能
     const built = await buildSkillTools({ home, cwd, skillsDir, builtinNames: [] });
-    const names = built.tools.map((t) => t.name);
+    const names = built.definitions.map((t) => t.name);
     assert.ok(names.includes('snaponly_run'), `快照技能必须可见: ${names.join(',')}`);
     assert.ok(!names.includes('userchan_run'), `~/.erix/skills 不得漏进工具面（用户通道没关）: ${names.join(',')}`);
     assert.ok(!names.includes('projchan_run'), `<cwd>/.erix/skills 不得漏进工具面（项目通道没关）: ${names.join(',')}`);
@@ -71,7 +71,7 @@ test('#946 反证：不传 skillsDir（默认三目录）⇒ 用户/项目技能
     dropUserSkill(path.join(home, '.erix', 'skills'), 'userchan');
     dropUserSkill(path.join(cwd, '.erix', 'skills'), 'projchan');
     const built = await buildSkillTools({ home, cwd, builtinNames: [] }); // 不传 skillsDir
-    const names = built.tools.map((t) => t.name);
+    const names = built.definitions.map((t) => t.name);
     assert.ok(names.includes('userchan_run') && names.includes('projchan_run'), `默认三目录必须看到用户/项目: ${names.join(',')}`);
   } finally {
     rmSync(home, { recursive: true, force: true });
@@ -88,8 +88,8 @@ test('#946 github 种子：deploy/platform-skills 能被灌成快照并经 skill
     assert.equal(skillsDir, seeded.dir);
     const built = await buildSkillTools({ home: '/nonexistent-home', cwd: repoRoot, skillsDir, builtinNames: [] });
     assert.deepEqual(built.errors, [], `loader errors 必须为空: ${JSON.stringify(built.errors)}`);
-    const t = built.tools.find((x) => x.name === 'github_fetch');
-    assert.ok(t, `应含 github_fetch，实得 ${built.tools.map((x) => x.name).join(',')}`);
+    const t = built.definitions.find((x) => x.name === 'github_fetch');
+    assert.ok(t, `应含 github_fetch，实得 ${built.definitions.map((x) => x.name).join(',')}`);
     assert.equal(t.inputSchema.type, 'object');
     assert.ok(t.inputSchema.properties.url.description.length > 0, 'url 必须带描述（模型唯一的用法说明书）');
     assert.equal(typeof built.executeTool, 'function');
@@ -111,10 +111,10 @@ test('#946 excludeSkillIds：快照里的技能可被逐条排除（市场停用
   const { root, skillsDir } = makeSnapshotRoot([{ id: 'market_on', desc: 'ON' }, { id: 'market_off', desc: 'OFF' }]);
   try {
     const base = await buildSkillTools({ home: '/nonexistent-home', cwd: repoRoot, skillsDir, builtinNames: [] });
-    const all = base.tools.map((t) => t.name);
+    const all = base.definitions.map((t) => t.name);
     assert.ok(all.includes('market_on_run') && all.includes('market_off_run'), `前置不成立: ${all.join(',')}`);
     const excluded = await buildSkillTools({ home: '/nonexistent-home', cwd: repoRoot, skillsDir, builtinNames: [], excludeSkillIds: ['market_off'] });
-    const names = excluded.tools.map((t) => t.name);
+    const names = excluded.definitions.map((t) => t.name);
     assert.ok(!names.includes('market_off_run'), '被排除的技能不得出现在工具面（关了就该调不到）');
     assert.ok(names.includes('market_on_run'), '排除必须逐条，不得连坐别的技能');
     assert.deepEqual(excluded.errors, [], `排除不得产生 error: ${JSON.stringify(excluded.errors)}`);

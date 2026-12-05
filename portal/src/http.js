@@ -4470,12 +4470,18 @@ export const HISTORY_EVENT_TYPES = new Set([
   // 刷新后也没有」（#371-A）。三处集合（前端 `EVENT_TYPES` / 前端 `HISTORY_REPLAY_TYPES` / 本表）
   // 仍独立存亡，只加一边就得到两种可见性不一致（#288），16 类的对账测在 `engineEventSurface.spec.ts`。
   // 只剩 `run_outcome` **显式不进**（与 `run_end` 语义重叠且今天无读者，豁免理由同在下测里写出）。
-  'compaction_strategy_fallback', 'persistence_capability_degraded', 'resume_journal_skipped',
+  // ⚠ 工单 261204-05 / S5（erix-agent 0.35.0）：这一族原本的 `compaction_strategy_fallback` 已从
+  // 本表**摘掉**：0.35 全 `src/` 扫描**零发射点**（`strategy` 名字形态整条退役）⇒ 它不再落库也不再
+  // 发，留在本表就是一个永不下发的死键；前端 `EVENT_TYPES` 与 `HISTORY_REPLAY_TYPES` 同步摘
+  //（S4 要求两个集合逐项相等）。它**仍在** `LoopEvent` 联合类型里在册 ⇒「在册」不等于「真发」。
+  'persistence_capability_degraded', 'resume_journal_skipped',
   // issue #438 切片 B（erix-agent 0.29.0）：`LoopEvent` 联合类型从 16 类长到 **19 类**，这两类是
-  // 本站裁定「进时间线」的那部分（第三类 `config_override_conflict` 与联合外的
-  // `continuity_injection_skipped` **显式豁免**，理由在 `portal/test/event-surface-contract.test.js`
-  // 的豁免表与 `useEventStream.ts` 的 EVENT_TYPES 段）。三处集合仍各自独立存亡（#288）：
-  // 只加一边就是「实时收不到」或「刷新后消失」。
+  // 本站裁定「进时间线」的那部分（第三类 `config_override_conflict` **显式豁免**，理由在
+  // `portal/test/event-surface-contract.test.js` 的豁免表与 `useEventStream.ts` 的 EVENT_TYPES 段）。
+  // 本段原本还列着 `continuity_injection_skipped`（当时被当作「联合外真发」）——工单 261204-05 / S6
+  // 起它连同另外两条 `continuity_*` 一起从本站退场：0.35.0 引擎三条全不再发 ⇒ 不再订阅也不下历史，
+  // 记账在同一张测里（判据未放宽：订阅的每一类都必须有发射点，或在豁免/不订表里写理由）。
+  // 三处集合仍各自独立存亡（#288）：只加一边就是「实时收不到」或「刷新后消失」。
   'compaction_deferred', 'budget_below_working_set',
   // issue #371-A：`persistence_error`（引擎 erix-agent#461 起的落盘失败告警，带 `fatal`）此前
   // **库里存着、读不出来**：写入侧不过白名单（`internal.js` 直接 INSERT），展示侧不过 ⇒ 刷新后
@@ -4485,11 +4491,20 @@ export const HISTORY_EVENT_TYPES = new Set([
   // `HISTORY_REPLAY_TYPES` 是**三处独立存亡的集合**（#288 教训），本单同改。
   'persistence_error',
   // issue #442（erix-agent 0.30.0）：`LoopEvent` 联合类型 19 类 → **27 类**。8 个新类型里本站只把
-  // `user_turn_guard_unrecoverable` 裁定为**进时间线**（其余 5 个新类型 + `continuity_injection_skipped`
-  // 是豁免，`forced_final` 早已在册）：它是随后那次上游 400 的**唯一归因信号**（引擎在请求发出之前就发它），
+  // `user_turn_guard_unrecoverable` 裁定为**进时间线**（当时其余 5 个新类型与 `continuity_injection_skipped`
+  // 都是豁免；工单 261204-05 / S6 起那三条 `continuity_*` 已整条退场，0.35 不再发它们）：
+  // 它是随后那次上游 400 的**唯一归因信号**（引擎在请求发出之前就发它），
   // 用户刷新来看「这次怎么失败了」时必须看得到。与前端 `EVENT_TYPES` + `HISTORY_REPLAY_TYPES` 是
   // **三处独立存亡的集合**（#288 教训），本单同改。
   'user_turn_guard_unrecoverable',
+  // 工单 261204-05 / S1（erix-agent 0.35.0，发射点 `orchestrator.js:2840`）：`resume_input_dropped`
+  // ——续跑把调用方这次递进来的输入（`fields: string[]`）丢了。本站 `resume` 会传 task ⇒ 这条事件在
+  // 本站**真会发**，而它说的是「你这次给的话没生效」，用户刷新来看这次 run 时必须看得到。
+  // 与前端 `EVENT_TYPES` + `HISTORY_REPLAY_TYPES` **三处独立存亡**（#288 教训），本单同改；
+  // S4 要求前端回放集合与本表逐项相等 ⇒ 只加一边必红。其余 4 个 0.35 新类型是显式豁免
+  //（`round_usage` / `board_rejected` / `store_folds_channel_absent` / `history_block_budget`），
+  // 理由逐条写在 `portal/test/event-surface-contract.test.js` 的豁免表里，S3 钉着它们不许进本表。
+  'resume_input_dropped',
   // issue #243：`textualized_tool_call`（**本站自造**，由 `internal.js#finishRun` 在终态事务里合成）
   // ——「这次终局正文是一段被文本化的工具调用」= 交付报告可能没生成。它**必须进本白名单**：
   // 上游 erix-agent #182 的教训就是「实时看得见、刷新后消失」，而这条事件说的恰恰是

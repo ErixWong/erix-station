@@ -29,6 +29,15 @@
 // ⚠ 预算下界不是自由参数：引擎算 `budget = cw - maxOutput - max(2000, ⌈cw×比例⌉)`
 //   （`src/compact/budget.js:23-25`），预留硬底 2000 ⇒ `cw: 900` 直接 `Computed context budget must be
 //   positive (got -1300)`，四格空转。`cw: 6000` 是"够小所以必然折叠、又不至于被硬底打死"的取值。
+//
+// ⚠ erix-agent 0.35（工单 261204-04 / S3b）重写了 E1 并新增 E1b，因为两个前提变了：
+//   ① **摘要不在消息里**：`compact()` 交回的摘要住在 `foldSummary.text`，由引擎在请求组装时以
+//      「历史块」插入（前缀 `HISTORY_BLOCK_PREFIX`）⇒ 旧 E1 在消息流里找摘要正文 = 结构性失配；
+//   ② **历史块装不下就整块丢**：`orchestrator.js:4716-4745` 先退 `CANNOT_FIT_NOTE`，仍超预算 ⇒
+//      `blockText = ""` 并发 `onObserverError(channel:"history_render", reason:"degrade_still_over_budget")`
+//      ⇒ 极小窗口下「看不到摘要」是预算事实。于是 E1 用真预算（`cw: 200_000` + 400 轮长正文）证
+//      「折叠对模型真的发生了」，E1b 用紧预算（`cw: 6000` + 每轮正文大到保留窗自身就超预算）证
+//      「块被丢时必须响」——#392「不许静默硬删」在 0.35 只剩这一条防线。
 import test, { afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -89,13 +98,51 @@ function workerFoldingContext() {
 /** 摘要那一发的可识别正文（用来在请求里认出「LLM 摘要真的进了上下文」）。 */
 const SUMMARY_MARKER = '【LLM 摘要】已完成：把折叠策略切到 fold-llm；验证项 A/B/C 全过。';
 
-/** 造 n 轮真形态历史（user → tool_use → tool_result），文本足够长以便真折得动。 */
-function historyRounds(n) {
+// ── erix-agent 0.35：历史块（工单 261204-04 / S3b）─────────────────────────────────────
+// 0.35 起「摘要进上下文」的唯一落点是**历史块**（`orchestrator.js:4703-4745` 在请求组装时插入，
+// 前缀是引擎常量 `HISTORY_BLOCK_PREFIX`），而块本身是**行表**（`src/compact/history-render.js`）：
+// 一折一行，只渲染「标题」列 + `## 遗留` 首行 + 白板层。
+// ⇒ 摘要桩必须按引擎要求的元信息格式（`src/compact/fold-llm.js:36-56` 的 `标题：` / `描述：` /
+//   分节 / `白板：`）回，否则 `titleMissing` ⇒ 行表里只剩轮区间 ⇒ 「请求里有摘要正文」这个探针
+// 永远捕不到东西（那是 0.35 的行表形态，不是「折叠没发生」）。
+//
+// `HISTORY_BLOCK_PREFIX` **不是包根导出**（装的 0.35.0：包根 `src/index.js` 没有它，`package.json`
+// 的 `exports` 只开 `.` / `./tools` / `./contract-tests` ⇒ 深路径 import 走不通），所以这里用它在
+// 引擎里的**字面值**。出处：`node_modules/erix-agent/src/compact/history-block.js:7`
+// → `export const HISTORY_BLOCK_PREFIX = "【历史层·v1】";`（工单写的 history-render.js 里只有
+// `CANNOT_FIT_NOTE` 等同族常量，前缀住在 history-block.js；E9 那一格守的就是这类字面值不过期）。
+const HISTORY_BLOCK_PREFIX = '【历史层·v1】';
+
+// 预算装不下时顶替历史层的说明行（**同样不是包根导出**）。出处：
+// `node_modules/erix-agent/src/compact/history-render.js:53`
+// → `export const CANNOT_FIT_NOTE = "（历史层：预算装不下任何记录）";`。
+const CANNOT_FIT_NOTE = '（历史层：预算装不下任何记录）';
+
+/** 行表里能认出的桩摘要探针（标题列与白板层——这两处才是 0.35 历史块真的渲染的东西）。 */
+const SUMMARY_TITLE_MARKER = '【E1摘要】折叠已发生：策略 fold-llm，验证 A/B/C 全过';
+const SUMMARY_LEGACY_MARKER = '【E1摘要】遗留：portal DTO 三份测试待去过期键';
+const SUMMARY_BOARD_MARKER = '折叠已发生，桩摘要器工作正常。';
+
+/** 按引擎出厂格式写的摘要桩正文（E1 / E1b 用；其余格仍用 `SUMMARY_MARKER`）。 */
+const SUMMARIZER_V1_TEXT = [
+  `标题：${SUMMARY_TITLE_MARKER}`,
+  '描述：runner 的折叠策略已从 fold-statistical 切到 fold-llm；本段由桩摘要器逐字返回，用作请求体探针。',
+  '## 行动',
+  '跑了 runner 全量测试；折叠与注投递都验过。',
+  '## 遗留',
+  SUMMARY_LEGACY_MARKER,
+  '## 关键词',
+  'fold-llm 折叠 摘要器 历史块',
+  '白板：## 事实\n折叠已发生，桩摘要器工作正常。',
+].join('\n');
+
+/** 造 n 轮真形态历史（user → tool_use → tool_result），文本长度可调以便真折得动。 */
+function historyRounds(n, padUser = 500, padResult = 700) {
   const messages = [];
   for (let i = 1; i <= n; i += 1) {
-    messages.push({ role: 'user', content: [{ type: 'text', text: `第 ${i} 轮任务 ${'u'.repeat(500)}` }] });
+    messages.push({ role: 'user', content: [{ type: 'text', text: `第 ${i} 轮任务 ${'u'.repeat(padUser)}` }] });
     messages.push({ role: 'assistant', content: [{ type: 'tool_use', id: `h-t${i}`, name: 'noop', input: { round: i } }] });
-    messages.push({ role: 'user', content: [{ type: 'tool_result', tool_use_id: `h-t${i}`, content: `第 ${i} 轮结果 ${'r'.repeat(700)}` }] });
+    messages.push({ role: 'user', content: [{ type: 'tool_result', tool_use_id: `h-t${i}`, content: `第 ${i} 轮结果 ${'r'.repeat(padResult)}` }] });
   }
   return messages;
 }
@@ -110,7 +157,7 @@ function historyRounds(n) {
  *
  * `summarizer: 'throw'` / `'empty'` 用来造**真降级形态**（`degradeKind: timeout` / `empty_summary`）。
  */
-function recordingProvider({ toolCalls = 5, summarizer = 'ok' } = {}) {
+function recordingProvider({ toolCalls = 5, summarizer = 'ok', summarizerText = SUMMARY_MARKER } = {}) {
   const requests = [];
   const mainRequests = [];
   const summarizerRequests = [];
@@ -130,7 +177,7 @@ function recordingProvider({ toolCalls = 5, summarizer = 'ok' } = {}) {
           return { content: [{ type: 'text', text: '   ' }], stopReason: 'end_turn' };
         }
         return {
-          content: [{ type: 'text', text: SUMMARY_MARKER }],
+          content: [{ type: 'text', text: summarizerText }],
           stopReason: 'end_turn',
           usage: { input_tokens: 100, output_tokens: 20 },
         };
@@ -145,19 +192,34 @@ function recordingProvider({ toolCalls = 5, summarizer = 'ok' } = {}) {
 
 /**
  * 一次完整现场。`semanticEnabled: false` 用来做 E5 的对照组（不接 semanticStateProvider）。
- * 返回里带 `semantic`（provider 被调次数与返回值）——归因要靠它，不能只看"请求里有注"。
+ * 返回里带 `semantic`（provider 被调次数与返回值）——归因要靠它，不能只看「请求里有注」。
  * `events` 是**真 `onEvent`** 收到的事件流（M3.2/M3.3 要的是引擎真发的形状，不是手写的）。
+ *
+ * 工单 261204-04 新增旋钮（E1 / E1b 用）：`contextWindowTokens` / `rounds` / `padUser` / `padResult`
+ * + `summarizerText`。**默认值逐字保持原现场**（cw 6000 / 14 轮 / 500·700 / 原文案）⇒ E2–E9 不受
+ * 影响；新格自己选预算量级：真预算（E1）还是紧预算（E1b）。
+ * `observerErrors` 是真 `onObserverError` 收到的 `(error, context)` 对（E1b 要的就是这个）。
  */
-async function runFoldingScene({ semanticEnabled = true, summarizer = 'ok' } = {}) {
+async function runFoldingScene({
+  semanticEnabled = true,
+  summarizer = 'ok',
+  contextWindowTokens = 6000,
+  rounds = 14,
+  padUser = 500,
+  padResult = 700,
+  summarizerText = SUMMARY_MARKER,
+} = {}) {
   const notesDir = trackTmp(fs.mkdtempSync(path.join(os.tmpdir(), 'fold-e2e-')));
   const sessionId = 'sess-e2e-1';
   const noteTools = await createNotesTools({ scopeRef: sessionId, notesDir });
   const deliveries = [];
   const sink = createFoldNoteSink({ noteTools, runId: 'run-e2e', onDeliveryError: (e) => deliveries.push(e) });
-  const provider = recordingProvider({ summarizer });
+  const provider = recordingProvider({ summarizer, summarizerText });
   const store = createMemoryTranscriptStore();
   const semantic = { calls: 0, returns: [] };
   const events = [];
+  /** 真 `onObserverError` 记账处（E1b：紧预算下历史块被丢「必须响」判的就是这里）。 */
+  const observerErrors = [];
   const semanticStateProvider = async (arg) => {
     semantic.calls += 1;
     const r = await noteTools.semanticStateProvider(arg);
@@ -175,19 +237,21 @@ async function runFoldingScene({ semanticEnabled = true, summarizer = 'ok' } = {
     onFoldSummary: sink.onFoldSummary,
     // 真 `onEvent`（与 worker.js 同一条通道）：M3.2/M3.3 的判据吃的是引擎真发的形状。
     onEvent: (event) => { events.push(event); },
+    // 引擎的错账户（与 worker.js:1371 同一条钩子）：历史装不下时「响不响」只看这里。
+    onObserverError: (error, context) => { observerErrors.push({ error, context }); },
     // erix-agent 0.28.0：数据只能写进 `config.<组>.<叶>`（扁平 `runId` / `maxRounds` /
     // `completion` / `initialMessages` / `initialUserMessage` / `context` 现在启动期就抛；
     // `initialMessages` 的叶子名是 `config.input.messages`，唯一登记过的别名）。
     config: {
       input: {
-        messages: historyRounds(14),
+        messages: historyRounds(rounds, padUser, padResult),
         initialUserMessage: '继续收尾',
       },
       run: { runId: sessionId, maxRounds: 8, completion: false },
       // **与生产同一份 context**（策略名与尾窗都从 worker.js 抠）
       folding: { context: workerFoldingContext() },
-      // 生产同一条元数据装配式（metadata / tuning 两组）
-      ...workerEngineModelParams({ context_window: 6000, max_output_tokens: 200 }).config,
+      // 生产同一条元数据装配式（metadata / tuning 两组）；窗口可调（E1 要真预算，E1b 要紧预算）
+      ...workerEngineModelParams({ context_window: contextWindowTokens, max_output_tokens: 200 }).config,
     },
   });
 
@@ -204,23 +268,116 @@ async function runFoldingScene({ semanticEnabled = true, summarizer = 'ok' } = {
   const compactionEvents = events.filter((e) => e?.type === 'compaction');
   return {
     result, requestsText, notesFiles, deliveries, sink, notesDir, records, sessionId, semantic,
-    events, compactionEvents, provider,
+    events, compactionEvents, provider, observerErrors,
   };
 }
 
 const foldNoteFile = (files) => files.find((p) => /\/fold-[^/]+\.json$/.test(p));
 
+/**
+ * 从一份真请求里取出**引擎插入的历史块正文**（以 `HISTORY_BLOCK_PREFIX` 开头的那条 text 块）。
+ * 必须从块本体里探，不能对整份请求 JSON 搜标记：桩摘要的正文也会被**注小抄**（E4 的对象）带进
+ * 请求，在 JSON 里搜会拿到「注带回来的」当成「历史块带回来的」（假绿）。
+ */
+function historyBlockOf(request) {
+  for (const message of request?.messages ?? []) {
+    const content = message?.content;
+    const blocks = typeof content === 'string' ? [{ type: 'text', text: content }]
+      : (Array.isArray(content) ? content : []);
+    for (const block of blocks) {
+      if (block?.type === 'text' && typeof block.text === 'string' && block.text.startsWith(HISTORY_BLOCK_PREFIX)) {
+        return block.text;
+      }
+    }
+  }
+  return null;
+}
+
 // ── E1 前置：折叠在这个 run 里**真的发生了**，且喂给模型的是 **LLM 摘要**（不是降级/机械） ──
-test('E1 小预算 + fold-llm：run 里真发生了折叠，模型看见的是 LLM 摘要（不是降级、不是机械替代物）', async () => {
-  const { requestsText, provider } = await runFoldingScene();
+//
+// erix-agent 0.35 重写（工单 261204-04）：旧格用 `cw: 6000` 逼折叠，并在**消息流**里找摘要正文。
+// 两个前提在 0.35 都不成立了：
+//   ① 摘要不再是一条消息：它住在 `foldSummary.text`，由引擎在请求组装时以**历史块**插入（
+//      `orchestrator.js:4703-4745`）⇒ 旧探针「某份请求里出现摘要正文」结构性捕不到东西；
+//   ② 历史块在**预算装不下**时会被**整块丢掉**（先退 `CANNOT_FIT_NOTE`，仍超 ⇒ `blockText = ""` +
+//      `reportObserverError('history_render', { reason: 'degrade_still_over_budget' })`，
+//      `orchestrator.js:4716-4745`）⇒ 极小窗口下「看不到摘要」是**装不下**，不是回归。
+// ⇒ 本格改用最真实预算（200_000，与生产同量级）+ 「轮数够多、每轮正文够长」触发折叠，断言请求体
+// 里出现 `HISTORY_BLOCK_PREFIX` 段**且含桩摘要正文**（折叠对模型真的发生了）。紧预算那一半见 E1b。
+test('E1 真预算 + fold-llm：run 里真发生了折叠，摘要以历史块进了请求体（0.35 的落点是块不是消息）', async () => {
+  const { requestsText, provider, result, observerErrors } = await runFoldingScene({
+    contextWindowTokens: 200_000,
+    rounds: 400,
+    padUser: 900,
+    padResult: 1300,
+    summarizerText: SUMMARIZER_V1_TEXT,
+  });
   assert.ok(provider.summarizerRequests.length >= 1,
     `摘要器一次都没被调用（实得 ${provider.summarizerRequests.length}）⇒ 折叠走的是机械路径或根本没折`);
   assert.ok(requestsText.length >= 2, `桩 run 至少要有两次请求（实得 ${requestsText.length}）`);
-  const summarizedAt = requestsText.findIndex((t, i) => i >= 1 && t.includes(SUMMARY_MARKER));
-  assert.ok(summarizedAt >= 0,
-    '从第 2 份请求起没有任何 LLM 摘要正文 ⇒ 摘要没进上下文（折叠对模型等于没发生），下游断言全部失去对象');
-  assert.doesNotMatch(requestsText[summarizedAt], /摘要失败，已降级为统计摘要/,
+  assert.ok((result?.compactionStats ?? []).some((s) => s.foldedRounds > 0),
+    '前置：引擎账上必须有折走的轮（否则下面的断言证的是「没折」而不是「折了并可见」）');
+
+  // 真发生了折叠还不够：必须在**喂给模型的请求体**里认出引擎插的历史块，且块里带着桩摘要的行表内容。
+  // 从块本体里探（见 `historyBlockOf` 的注释）：0.35 的行表把桩摘要带回上下文的有**两处**——标题列
+  // （`history-render.js` 的 `rowLine` 只给语义折写 title）与**白板层**（`白板：` 那一段）。
+  // ⚠ `## 遗留` 行不在此列：它从折记录的 `description` 里提（`extractLegacy`），不是从摘要正文分节里提。
+  const blocks = provider.mainRequests.map(historyBlockOf).filter((t) => t !== null);
+  assert.ok(blocks.length >= 1,
+    '没有任何一份请求带 `HISTORY_BLOCK_PREFIX` 段 ⇒ 摘要没进上下文（折叠对模型等于没发生，下游断言全失去对象）');
+  const block = blocks[0];
+  assert.match(block, new RegExp(SUMMARY_TITLE_MARKER.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')),
+    '历史块里没有桩摘要的标题行 ⇒ 语义折的 title 没上行表（替代物对模型不可见）');
+  assert.match(block, new RegExp(SUMMARY_BOARD_MARKER.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')),
+    '历史块里没有桩摘要的白板层 ⇒ 行表的白板段没渲染（只剩一个轮区间）');
+  assert.doesNotMatch(block, /摘要失败，已降级为统计摘要/,
     '摘要器明明回了正文，上下文里却是降级标记 ⇒ 这条路上 fold-llm 没真跑');
+  // 装得下 ⇒ 不许响（与 E1b 构成一对：同一钩子，一个静默一个响）
+  assert.equal(observerErrors.filter((o) => o.context?.reason === 'degrade_still_over_budget').length, 0,
+    `真预算下历史块却被判「装不下」（实得 ${JSON.stringify(observerErrors.map((o) => o.context))}）`);
+});
+
+// ── E1b 紧预算：块被丢是预算事实，但**必须响**（#392「不许静默硬删」在 0.35 的另一半） ──────
+// #392 那条「折叠必须留替代物、不许静默硬删」在 0.35 只在**预算装得下**时成立：装不下时引擎会把
+// 整个历史块丢掉（`blockText = ""`），上下文里一个字的替代物也不剩。那时唯一的防线就是
+// `onObserverError` 必须响 ⇒ 响不了就是真静默硬删。现跑现场：cw 6000 + 每轮正文够长 ⇒ 保留窗
+// 自身就超预算（`compactionStats.tokensAfter` 10554 > 预算 3800）⇒ 连 `CANNOT_FIT_NOTE` 都装不下。
+test('E1b 紧预算：历史块整块被丢 ⇒ 必须响（onObserverError history_render / degrade_still_over_budget）', async () => {
+  const { requestsText, provider, observerErrors } = await runFoldingScene({
+    contextWindowTokens: 6000,
+    rounds: 8,
+    padUser: 12_000,
+    padResult: 20_000,
+    summarizerText: SUMMARIZER_V1_TEXT,
+  });
+  assert.ok(provider.summarizerRequests.length >= 1,
+    '前置：摘要器必须真被叫过（否则本格证的是「没折」，不是「折了但块装不下」）');
+  assert.ok(requestsText.length >= 2, `桩 run 至少要有两次请求（实得 ${requestsText.length}）`);
+
+  // ① 块被丢：每一份请求里都找不到以引擎前缀开头的历史块（连 `CANNOT_FIT_NOTE` 那一行也没留 ⇒
+  //    `blockText === ""`，不是「插了一行说明」）。⚠ 不探「请求里完全没有摘要正文」：桩摘要正文还会
+  //    经**注小抄**回来（E4 的对象），那不是历史块，拿它当探针会把两件事混成一件。
+  const blocks = provider.mainRequests.map(historyBlockOf).filter((t) => t !== null);
+  assert.equal(blocks.length, 0,
+    `紧预算下仍有 ${blocks.length} 份请求带历史块（首块：${JSON.stringify(String(blocks[0] ?? '').slice(0, 120))}）`);
+  assert.ok(!requestsText.some((t) => t.includes(CANNOT_FIT_NOTE)),
+    '连 CANNOT_FIT_NOTE 都在请求里 ⇒ 引擎没走到「整块丢」那条分支（夹具或引擎行为变了）');
+
+  // ② 必须响：错账户上拿到 `channel === "history_render"` + `reason === "degrade_still_over_budget"`
+  //    （载荷见 `orchestrator.js:4726-4733`：`{ channel, reason, round, budgetTokens }`）
+  const degraded = observerErrors.filter((o) => o.context?.channel === 'history_render'
+    && o.context?.reason === 'degrade_still_over_budget');
+  assert.ok(degraded.length >= 1,
+    `块被丢了却没响（静默硬删，#392 的下界被破）。实得 observerErrors：`
+    + JSON.stringify(observerErrors.map((o) => ({ channel: o.context?.channel, reason: o.context?.reason })))
+    + `；请求数 ${requestsText.length}`);
+  for (const o of degraded) {
+    assert.equal(typeof o.context.round, 'number', '响的时候必须带上是哪一轮');
+    assert.ok(typeof o.context.budgetTokens === 'number' && o.context.budgetTokens > 0,
+      '响的时候必须带上当时的预算（运维据此判「是预算小了还是历史大了」）');
+    assert.match(String(o.error?.message ?? ''), /history block degraded to CANNOT_FIT_NOTE/,
+      '文案锚：退到 CANNOT_FIT_NOTE 仍超预算才会走到这一格');
+  }
 });
 
 // ── E2 折一次记一次：注由**真折叠**写出，落会话作用域，形态是 llm ────────────────────

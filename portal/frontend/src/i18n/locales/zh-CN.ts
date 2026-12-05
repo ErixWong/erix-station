@@ -437,6 +437,13 @@ export const zhCN = {
       // issue #442（erix-agent 0.30.0）：`LoopEvent` 27 类里唯一「进时间线」的新类型。它是随后那次上游 400
       // 的**唯一归因信号**，所以用中性分隔行（不是红面：「请求已原样发出」不是「本轮已失败」）。
       userTurnGuardUnrecoverable: '请求视图仍缺 user 轮（回补全失败，第 {round} 轮，{channel}/{reason}）：请求已原样发出，上游可能拒绝它',
+      // 工单 261204-06（erix-agent 0.35.0）：`resume_input_dropped`（发射点 0.35.0 `orchestrator.js:2840`，
+      // 载荷 `{ runId, round: 0, fields: string[] }`）——**续跑时调用方这次递进来的输入被丢掉了**。本站
+      // `resume` 会传 task ⇒ 这是用户看得见的损失（「我刚才补的那句没生效」），所以进时间线、且刷新后仍在。
+      // 中性分隔行而非红面：它说的是「这次输入没进来」，不是「本轮已失败」。`{fields}` 由调用方逐个过
+      // 形状闸（#261）后交出，整份缺失是 `?`（#283）⇒ 文案不得再自己编字段名或补数（载荷里 `round` 恒为 0，
+      // 那是引擎的占位值，不是「第 0 轮」）。
+      resumeInputDropped: '续跑输入被丢弃：调用方这次递进来的 {fields} 没有进入本次续跑的请求，模型看不到它',
       recovering: '重试中（{attempt}/{max}）',
       recovered: '重试成功',
       // issue #321（erix-station）：judge 永远只是**意见**，不是验收——分轴展示（工具审计 / 目标判断 /

@@ -70,7 +70,8 @@ async function runRealFoldRow() {
     config: {
       input: { messages: foldHistory(14), initialUserMessage: '继续收尾' },
       run: { runId: SESSION_ID, maxRounds: 6, completion: false },
-      folding: { context: assertCompactContext({ strategy: 'fold-llm', keepRounds: 6 }) },
+      // 策略**不传**（0.35 起 `strategy` 不在白名单）：不传 = 引擎缺省内置 fold-llm（生产形态）。
+      folding: { context: assertCompactContext({ keepRounds: 6 }) },
       metadata: { task: 't', modelMetadata: { contextWindowTokens: 6000, maxOutputTokens: 200 } },
       tuning: { maxTokens: 200 },
     },

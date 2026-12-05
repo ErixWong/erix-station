@@ -337,7 +337,7 @@ test('#351 两份读侧折叠（runner ↔ portal）的 SHARED-FOLD-CORE 区间�
   assert.equal(runnerCore, portalCore,
     '折叠口径只能有一把尺：FDE 镜像里没有 portal 源码 ⇒ 只能镜像，但口径必须两边一起改');
   assert.ok(runnerCore.includes('parts.set(key, partTargetIndex)'),
-    '#341 解链闸必须在（撤闸要两份同时撤，见 portal 侧源码级哨兵用例）');
+    '#341 解链闸必须在（0.35.0 起它在 `assembleLogicalMessages` 里；撤闸要两份同时撤，见下方两条源码级哨兵）');
 });
 
 test('#351 与上游真件对拍：无链账本两边输出逐字段相同（上游改了口径要看得见）', async () => {
@@ -355,6 +355,12 @@ test('#351 与上游真件对拍：无链账本两边输出逐字段相同（上
     ],
     '夹着 :input: 行': [carrierRow(4), inputRow(4, 'm', '追问')],
     '只有轮记录（老账本）': [carrierRow(5)],
+    // 0.35.0 #1013：取消标记行投影也在对拍范围内（标记行不吃进输出、目标行带 cancelled:true）。
+    '取消标记行（cancel 投影）': [
+      msgRow(3, 0, { role: 'assistant', content: [text('甲')] }),
+      carrierRow(3),
+      { round: 3, kind: 'cancel', targetKey: `${K}:engine:round:3` },
+    ],
   };
   for (const [name, rows] of Object.entries(fixtures)) {
     assert.deepEqual(foldLedgerRecords(structuredClone(rows)),
@@ -363,12 +369,25 @@ test('#351 与上游真件对拍：无链账本两边输出逐字段相同（上
   }
 });
 
-test('#351 源码级哨兵：上游仍未在分片分支登记 key（**红了不是回归，是提示撤两份闸**）', () => {
+test('#351 源码级哨兵：上游 assembleLogicalMessages 仍未在分片分支登记 key（**红了不是回归，是提示撤两份闸**）', () => {
+  // 与 `portal/test/transcript-fold.test.js` 的 #341 哨兵同一条事实（两份闸一起撤）。
+  // **锚点在 `assembleLogicalMessages`**：0.35.0 起 `partOf` 合片从 `foldMessageRows` 的内联循环搬进了
+  // 这个装配函数 ⇒ 本条跟着改锚（判据语义一字未松：仍是「分片分支体内无 `parts.set`、整个装配函数
+  // 里 `parts.set` 恰好一处且在 `continue` 之后」）。
   const source = fs.readFileSync(UPSTREAM_PATH, 'utf8');
-  const body = /export function foldMessageRows\([\s\S]*?\n\}/.exec(source)?.[0] ?? '';
-  assert.ok(body.length > 0, '上游 foldMessageRows 函数体找不到了（改名/挪文件）⇒ 先修对拍，再判本条');
+  const body = /export function assembleLogicalMessages\([\s\S]*?\n\}/.exec(source)?.[0] ?? '';
+  assert.ok(body.length > 0,
+    '上游 assembleLogicalMessages 函数体找不到了（改名/挪文件/搬回 foldMessageRows）⇒ 先修对拍，再判本条');
+  const branch = /if \(partTargetIndex >= 0 && rowMessages\.length === 1\) \{[\s\S]*?\n\s*continue;/.exec(body)?.[0] ?? '';
+  assert.ok(branch.length > 0,
+    '上游分片分支的形状变了（在 `assembleLogicalMessages` 里找不到 `if (partTargetIndex >= 0 && rowMessages.length === 1) {` 到 `continue;`）'
+    + ' ⇒ 重新核对上游折叠口径，并据此决定两份闸是否该撤');
+  assert.doesNotMatch(branch, /parts\.set\s*\(/,
+    '上游已在分片分支登记 key ⇒ #415 已落地：本站的解链闸该撤了');
   const sets = body.match(/parts\.set\(/g) ?? [];
   assert.equal(sets.length, 1,
-    '上游 `parts.set` 数量变了 ⇒ erix-agent #415 可能已落地：撤闸动作 = 同时删 runner/portal 两份镜像里'
-    + ' `planFold` 的那行 `parts.set(key, partTargetIndex)` 与 portal/test、本文件的解链断言');
+    '上游 `assembleLogicalMessages` 里 `parts.set` 数量变了 ⇒ erix-agent #415 可能已落地：撤闸动作 = 同时删 runner/portal 两份镜像里'
+    + ' `assembleLogicalMessages` 的那行 `parts.set(key, partTargetIndex)` 与 portal/test、本文件的解链断言');
+  assert.ok(body.indexOf('parts.set(') > body.indexOf('continue;'),
+    '上游唯一的 `parts.set` 必须在分片分支 `continue` 之后（挪到之前 ⇒ #415 已修 ⇒ 该撤闸）');
 });
