@@ -1066,7 +1066,9 @@ describe('WorkbenchView · 折叠常驻条 / 展开面板 / 右侧竖串（issue
 // 也不能在挂载时发出宏相关请求（入口的数据拉取也应随之消失）。
 // ---------------------------------------------------------------------------
 describe('WorkbenchView · automation 用户面入口已撤（issue #1043）', () => {
-  it('挂载后无任何 macro 入口 DOM，且 fetch 里无 /api/macro-templates / /api/macro-runs 请求', async () => {
+  it('挂载后 4 个已知 macro 入口选择器均不存在，且 fetch 里无 /api/macro-templates / /api/macro-runs 请求', async () => {
+    // ⚠ 覆盖面只到「已知的 4 个 data-test 钩子 + 2 条宏 API 路径」：换标记的新入口它拦不住。
+    // 真正的兜底是三个组件文件已被删（`grep MacroMenu|MacroDrawer|MacroBell` 零命中）。
     const wrapper = await mountWorkbench();
     for (const sel of ['[data-test="macro-menu"]', '[data-test="macro-chip"]', '[data-test="macro-bell"]', '[data-test="macro-drawer"]']) {
       expect(wrapper.find(sel).exists()).toBe(false);
