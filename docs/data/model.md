@@ -533,25 +533,25 @@ Optional `Idempotency-Key` deduplication for POST write endpoints: a repeated su
 
 Concurrent requests with the same key (first come, first served): a later request during the placeholder window (< 5 minutes) → `409 idempotency_conflict` (`retryable: true`, the fn is **not executed**); if execution throws → the placeholder row is deleted to release the key; a resend after the first execution completed → replays the first result. **Accounting and the business write share one transaction** (`record()` inside the fn's transaction) → at most one side effect per key; callers not wired to `record` fall back to the "back-fill after the business commit" path (a residue window remains, portal.md §1.4). Writer = portal (HTTP-layer wrapper, `portal/src/idempotency.js`); reader = likewise only this table for the hit check (no other consumer, it does not take part in SSE/state machines).
 
-### 1.26 `git_hosts` — Git host 注册表（issue #118）
+### 1.26 `git_hosts` — Git host registry (issue #118)
 
-来源为 [`deploy/migrations/0011-git-hosts.sql`](../../deploy/migrations/0011-git-hosts.sql)，baseline 冻结、不回写 `schema.sql`。
+The source is [`deploy/migrations/0011-git-hosts.sql`](../../deploy/migrations/0011-git-hosts.sql); the baseline is frozen and is not written back into `schema.sql`.
 
-| 关键字段 | 语义 |
+| Key fields | Semantics |
 |---|---|
-| `provider` | 支持 `gitea` / `github` / `gitlab`；CHECK 保留 `azure`，但当前 portal API 明确拒绝创建 Azure host |
-| `base_url` | Git 服务 API 根地址；仅接受无 URL 凭据、查询与片段的 `http(s)` URL |
-| `admin_key` | 可选管理凭据。只对 Gitea/GitLab 用于代建账号与铸 token；API 仅掩码回显、不进日志/审计。`CHECK ((mode='minted') = (admin_key IS NOT NULL))` 保证 key 与 mode 一致 |
-| `mode` | 应用按 provider 能力与 admin key 自动计算：支持代铸且有 key → `minted`；否则 `per_fde_pat` |
-| `enabled` | 禁用 host 后不可用于新的 FDE provisioning；已有绑定保留 |
+| `provider` | Supports `gitea` / `github` / `gitlab`; the CHECK keeps `azure`, but the current portal API explicitly refuses to create an Azure host |
+| `base_url` | API root of the Git service; only `http(s)` URLs without URL credentials, query, or fragment are accepted |
+| `admin_key` | Optional admin credential. Used only for Gitea/GitLab to create accounts on behalf of users and mint tokens; the API echoes a mask only and it never enters logs/audit. `CHECK ((mode='minted') = (admin_key IS NOT NULL))` guarantees key and mode agree |
+| `mode` | Computed automatically by the application from provider capability and the admin key: minting supported and a key present → `minted`; otherwise `per_fde_pat` |
+| `enabled` | Once a host is disabled it cannot be used for new FDE provisioning; existing bindings are kept |
 
-### 1.27 `fde_git_accounts` — FDE 与远端 Git 账号绑定（issue #118）
+### 1.27 `fde_git_accounts` — Binding of an FDE to a remote Git account (issue #118)
 
-每个 FDE 最多绑定一个注册 host；删除 host 前检查本表引用。`token_ref` 是远端 token ID（吊销用），不是 token 内容；`remote_login` 只记远端用户名。`per_fde_pat` 等待管理员设置凭据时两者可空；PAT 内容仅写入 FDE 用户空间 `.git-credentials`，绝不落数据库。设置匹配 host 的凭据后用户状态从 `awaiting_credential` 恢复 `active`。
+Each FDE binds at most one registered host; the references of this table are checked before a host is deleted. `token_ref` is the remote token ID (for revocation), not the token content; `remote_login` records only the remote username. While `per_fde_pat` waits for an admin to set credentials both may be empty; the PAT content is written only into the FDE user space's `.git-credentials` and never lands in the database. After credentials matching the host are set, the user's state recovers from `awaiting_credential` to `active`.
 
-### 1.28 `fde_offboarding` — FDE 下线任务（issue #110）
+### 1.28 `fde_offboarding` — FDE offboarding tasks (issue #110)
 
-由 `deploy/migrations/0013-offboarding.sql` 增量创建；不设到 `users` 的外键。用户行与 offboarding 记录永久保留，便于长期审计。
+Created incrementally by `deploy/migrations/0013-offboarding.sql`; there is no foreign key to `users`. The user row and the offboarding record are kept permanently, for long-term auditing.
 
 | 关键字段 | 语义 |
 |---|---|
