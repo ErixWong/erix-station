@@ -1,202 +1,197 @@
-# Data model specification (model.md)
+# 数据模型说明（model.md）
 
-> **Language:** English · [简体中文](model.zh.md)
-
-> Status: **contract baseline (blocks P1)**
-> Basis: [`../design/fde-platform.md`](../design/fde-platform.md) §8/§9/§10 (the spec, referred to below as “Spec §x”), [`../design/principles.md`](../design/principles.md) (principles), [`../design/runner-integration.md`](../design/runner-integration.md) (runner integration design: internal endpoints / leases / idempotency keys, referred to below as “runner-integration §x”), [`../env.md`](../env.md) (environment facts, referred to below as “env §x”).
+> 状态：**契约基线（阻塞 P1）**
+> 依据：[`../design/fde-platform.md`](../design/fde-platform.md) §8/§9/§10（规格，下称「规格 §x」）、[`../design/principles.md`](../design/principles.md)（原理）、[`../design/runner-integration.md`](../design/runner-integration.md)（runner 集成设计：internal 端点 / 租约 / 幂等键，下称「runner-integration §x」）、[`../env.md`](../env.md)（环境事实，下称「env §x」）。
 >
-> **Write-authority principle (decision-maker 2026-09, issue #3 comment, D1'/D2')**: **The only business write-authority to Postgres is portal**; containers (agentd/worker) do not hold DB credentials and do not connect directly to DB; all run-side writes go through the portal internal API (portal.md §9) to land in the database. Every table’s “who writes” below follows this rule.
-> Companion: executable DDL lives in [`schema.sql`](schema.sql) (`psql -f` against an empty database, verified); field-level contracts align with [`../api/portal.md`](../api/portal.md) (referred to below as “portal.md §x”).
+> **写入方总原则（决策者 2026-09，issue #3 评论，D1'/D2'）**：**Postgres 的业务写方只有 portal**；容器（agentd/worker）不持有 DB 凭据、不直连 DB，一切 run 侧写入经 portal internal API（portal.md §9）落库。下文各表「谁写」均按此口径。
+> 配套：可执行 DDL 在 [`schema.sql`](schema.sql)（`psql -f` 空库可执行，已实测）；API 层字段口径与 [`../api/portal.md`](../api/portal.md) 对齐（下称「portal.md §x」）。
 >
-> **This document only supplements contract details; it does not redesign**: Spec §9.1 provides table names + field sketches; this document together with schema.sql turns them into an executable model. In case of conflict with the spec, the spec takes precedence and an issue is filed.
+> **本文只补契约细节，不重新设计**：规格 §9.1 是表名 + 字段草图，本文与 schema.sql 把它落成可执行模型。与规格冲突时以规格为准并提 issue。
 
 ---
 
-## 0. Overview
+## 0. 总览
 
-Environment facts (env.md): DB is an independent `station-db` container, **postgres:16** (env §10), reachable only within the `backend` network (H-B: `control` has been cancelled), not published to the host (env §5), data directory `/docker/station-db/` (env §6).
+环境事实（env.md）：DB 为独立 `station-db` 容器，**postgres:16**（env §10），仅 `backend` 网络内可达（H-B：`control` 已取消）、不 publish 宿主机（env §5），数据目录 `/docker/station-db/`（env §6）。
 
-DDL global conventions (also noted in the schema.sql header):
+DDL 全局约定（schema.sql 头部亦有注）：
 
-| Convention | Value | Rationale |
+| 约定 | 取值 | 理由 |
 |---|---|---|
-| Enum | `text` + `CHECK` (no ENUM type) | additive evolution does not require `ALTER TYPE`; same upstream additive principle as Spec §13.2-3 |
-| Time | always `timestamptz` | multi-client / cross-timezone; Spec §14 dashboard aggregation depends on it |
-| Primary key | `uuid` + `gen_random_uuid()` (PG13+ built-in) | multi-node / offline generation without coordination; **exception: `runs.id` has no default value, portal must explicitly generate the UUID and deliver it to the container** (Spec §9.3-3: runId uses UUID, cwd-derived is forbidden) |
-| Recyclable uniqueness | partial unique index (`WHERE state <> 'released'` etc.) | historical records do not block reuse, active records remain unique (port reuse, project rebuild) |
+| 枚举 | `text` + `CHECK`（不用 ENUM 类型） | additive 演进不需 `ALTER TYPE`；规格 §13.2-3 的上游 additive 原则同构 |
+| 时间 | 一律 `timestamptz` | 多端/跨时区；规格 §14 看板聚合依赖 |
+| 主键 | `uuid` + `gen_random_uuid()`（PG13+ 内建） | 多节点/离线生成无协调；**例外：`runs.id` 无默认值，必须由 portal 显式生成 UUID 并下发容器**（规格 §9.3-3：runId 用 UUID，禁止 cwd 派生） |
+| 可回收唯一性 | 部分唯一索引（`WHERE state <> 'released'` 等） | 历史记录不挡复用，活跃记录保持唯一（端口复用、项目重建） |
 
-Table groups overview (write authority / read authority: see each table entry; “do-not-mix” boundaries: see §3):
+表分组一览（写入方 / 读取方见各表条目；「不混」边界见 §3）：
 
-| Group | Tables | Source |
+| 组 | 表 | 来源 |
 |---|---|---|
-| Accounts and authentication | `users` / `login_sessions` / `login_pending` / `login_email_codes` (migration 0026, email verification codes) / `api_tokens` / `preview_grants` (preview credentials) | Spec §7 / portal.md §2.2/§2.3a/§2.7 / issue #449 |
-| Mail channel configuration | `mail_settings` (migration 0026, single row) | issue #449 (SMTP parameters stored in DB, maintained via admin console) |
-| Containers and projects | `containers` / `projects` | Spec §4 / §7.2 |
-| Sessions and conversations | `chat_sessions` / `runs` / `messages` / `queued_inputs` (migration 0024) / `session_coach` (migration 0051) | Spec §9.1 / issue #370 / issue #974 (coach state in a separate optional table) |
-| Write-operation idempotency | `idempotency_keys` | portal.md §1.4 (implemented this round; **only** provided by incremental migration 0001, not included in baseline) |
-| Port allocation and routing | `port_allocations` / `route_outbox` / `route_revisions` | Spec §8 / topology.md §5/§8 |
-| Engine persistence | `transcript_rounds` / `transcript_recovery_rows` / `run_events` (~~snapshot table~~ removed by migration `0041` per #640) | Spec §9.2/§9.3 |
-| Tools and approvals | `tool_calls` / `tool_outputs` / `judge_decisions` / `approvals` / `artifacts` | Spec §9.1 / topology.md §9 |
-| Usage and audit | `usage_ledger` / `audit_log` | Spec §11.4 / §14 |
-| Task queue | `run_queue` (includes lease fields) | runner-integration §4.2/§6 (pull model, claim long-polling) |
-| Networking and IPAM | `fde_networks` | topology.md §3 (H-B D-10) |
-| LLM configuration | `fde_llm_bindings` (model catalogue and upstream credentials belong to LiteLLM; legacy `llm_providers` / `llm_models` renamed to `_retired` in migration 0010, **removed by migration 0032** — the database no longer has these two tables, the old catalogue can only be recovered from a dump) | issue #117 phase 2 / #503 |
-| Git host configuration | `git_hosts` / `fde_git_accounts` (migration 0011) | issue #118 (multi Git host, per-host capability selects mint-on-behalf or per-FDE credentials) |
-| User offboarding | `fde_offboarding` (migration 0013) | Spec §7.3 / issue #110 |
-| User-space materialization | `materialize_outbox` / `materialize_revisions` | user-space.md §7.1 (A7 finalized) |
-| Event platform (macros) | `macro_templates` / `macro_assignments` / `macro_runs` (migration 0035) | issue #524 (W1 data layer) / 09-observability.md §7 / 07-surfaces-and-panel.md §2.3 |
-| Migration ledger | `schema_migrations` | deploy-contract.md §3 (A6 finalized) |
+| 账号与认证 | `users` / `login_sessions` / `login_pending` / `login_email_codes`（migration 0026，邮箱验证码）/ `api_tokens` / `preview_grants`（预览凭证） | 规格 §7 / portal.md §2.2/§2.3a/§2.7 / issue #449 |
+| 邮件通道配置 | `mail_settings`（migration 0026，单行） | issue #449（SMTP 参数存 DB，管理台维护） |
+| 容器与项目 | `containers` / `projects` | 规格 §4 / §7.2 |
+| 会话与对话 | `chat_sessions` / `runs` / `messages` / `queued_inputs`（migration 0024） / `session_coach`（migration 0051） | 规格 §9.1 / issue #370 / issue #974（教练状态独立可选表） |
+| 写操作幂等 | `idempotency_keys` | portal.md §1.4（本轮实现；**仅**由增量迁移 0001 提供，baseline 不含本表） |
+| 端口分配与路由 | `port_allocations` / `route_outbox` / `route_revisions` | 规格 §8 / topology.md §5/§8 |
+| 引擎持久化 | `transcript_rounds` / `transcript_recovery_rows` / `run_events`（~~快照表~~ 已随 #640 由迁移 `0041` 撤） | 规格 §9.2/§9.3 |
+| 工具与审批 | `tool_calls` / `tool_outputs` / `judge_decisions` / `approvals` / `artifacts` | 规格 §9.1 / topology.md §9 |
+| 用量与审计 | `usage_ledger` / `audit_log` | 规格 §11.4 / §14 |
+| 任务队列 | `run_queue`（含租约字段） | runner-integration §4.2/§6（拉模型，claim 长轮询） |
+| 网络与 IPAM | `fde_networks` | topology.md §3（H-B D-10） |
+| LLM 配置 | `fde_llm_bindings`（模型目录与上游凭据归 LiteLLM；旧 `llm_providers` / `llm_models` 于 migration 0010 改名为 `_retired`，**已由 migration 0032 撤除**——库里不再有这两张表，旧目录只能从 dump 恢复） | issue #117 phase 2 / #503 |
+| Git host 配置 | `git_hosts` / `fde_git_accounts`（migration 0011） | issue #118（多 Git host、按 host 能力选择代铸或逐 FDE 凭据） |
+| 用户下线 | `fde_offboarding`（migration 0013） | 规格 §7.3 / issue #110 |
+| 用户空间物化 | `materialize_outbox` / `materialize_revisions` | user-space.md §7.1（A7 定稿） |
+| 事件平台（宏） | `macro_templates` / `macro_assignments` / `macro_runs`（migration 0035） | issue #524（W1 数据层）/ 09-observability.md §7 / 07-surfaces-and-panel.md §2.3 |
+| 迁移台账 | `schema_migrations` | deploy-contract.md §3（A6 定稿） |
 
 ---
 
-## 1. Table descriptions
+## 1. 表说明
 
-### 1.1 `users` — Users (the landing point of Spec §7.1 dual-channel)
+### 1.1 `users` — 用户（规格 §7.1 双通道的落点）
 
-| Key field | Semantics |
+| 关键字段 | 语义 |
 |---|---|
-| `login` | Login name. **The database preserves the original casing as entered** (display fidelity); uniqueness is **case-insensitive** (#1011): the carrier is an expression unique index `users_login_lower_ux` (built on `lower(login)`, incremental migration `0053`); `users_login_key` (the original column uniqueness constraint) in baseline `docs/data/schema.sql` is a **frozen artifact** — after 0053 `DROP CONSTRAINT` it is **not written back** to baseline. All name lookups go through SQL-side `lower(login) = lower($1)` (normalization has only one implementation: PG) |
-| `email` | Email. Also stored **as-is**; uniqueness is **case-insensitive**: the carrier is an expression unique index `users_email_lower_ux` (built on `lower(email)`, migration `0053`); baseline's `users_email_key` is frozen, not written back. "Different users sharing the same email" is still **not allowed** (uniqueness retained, just made case-insensitive); `email` being `NULL` **may have multiple rows** (Postgres unique constraints / unique indexes do not govern `NULL`, that is the current state, 0053 does not change it) |
-| `role` | `fde` / `admin`. **Assigned locally by the platform** (admin console / `bootstrap-admin`), OIDC only performs authentication and does not sync from claims (adjudication 2026-11-30, Spec §7.1); P1 local accounts are maintained in the local table (env §4 ⚠️) |
-| `fde_name` | FDE identifier = the `<name>` in container name `fde-<name>`, first segment of the preview domain; `NULL` when no container has been created. Unique across the table |
-| `auth_source` / `oidc_sub` | `local` / `oidc`; OIDC JIT provisioning matches by `email` + `oidc_sub` (Spec §7.1). Always `local` in P1 (portal.md §2.1) |
-| `password_hash` / `totp_secret` | Local accounts: argon2id hash + **mandatory TOTP** (Spec §7.1); TOTP seed is delivered only via bootstrap, never through the public API (portal.md §2.1) |
-| `last_totp_step` | TOTP single-code replay prevention (portal.md §2.9.4): the most recent successfully verified time step (`bigint`, `floor(unix_seconds/30)`); the same code within the same time window (step <= recorded value) is rejected; a successful verification advances it atomically |
-| `status` / `disabled_at` | `active` / `disabled` / `awaiting_credential`. After per-FDE PAT host onboarding the status is temporarily `awaiting_credential`; it returns to `active` once the corresponding Git credential is successfully written; offboarding disables (Spec §7.3) |
-| `mail_otp_enabled` | Per-user "email verification code" toggle (migration `0028`, `NOT NULL DEFAULT false`). **Defaults to false**: enabling the global mail channel no longer automatically requires all users to go through email codes; the admin must turn it on individually (portal.md §2.2). Only `PATCH /api/admin/users/:id` can change it (§12) |
-| `file_upload_enabled` | Per-user "file upload" toggle (migration `0029`, `NOT NULL DEFAULT false`, issue #472). **Defaults to false** with **zero backfill**: upload is a capability that writes to the user's disk, same policy as TOTP / email verification codes, the admin must explicitly turn it on in the admin console Edit → Security. Who can change: only `PATCH /api/admin/users/:id` (`createUser` does not accept this parameter, provisioning always sets false); **re-provisioning (reactivating a same-name disabled row) explicitly resets to zero** ⇒ does not inherit the previous term's permissions. Consumers: the upload endpoint's 403 gate (slice B) and user DTO delivery (portal.md §2.6); hiding in the UI is not a gate, the server is |
-| `last_activity_at` | The user's **most recent moment of speaking** = the instant they hit send (migration `0031`, `timestamptz`, issue #497 plan A3). **Nullable with no default**: newly provisioned or never-spoken accounts are `NULL` (must not use `now()` as a stand-in for activity). **Only two write points** (no third is added): `sessions.js#postMessage` (the site's sole send path, both direct-send and queue delivery go through it) and `queued-inputs.js#enqueueQueuedInput` (hitting Enter during a run is activity). **Not** counted as activity: agent execution (run lifecycle and terminal state), page refresh/reload, session rename and archive, preview access, programmatic tokens (`api_tokens`), and **login itself** ⇒ it **is allowed to be older than `last_login_at`** (logged in but said nothing): two independent timelines, **must not** opportunistically write it on the login path. One-time backfill only touches rows where `last_activity_at IS NULL` (takes `MAX(created_at)` from `messages` where `role='user' AND synthetic=false`, joins `chat_sessions` for `user_id`); accounts still with no user messages after backfill remain `NULL`, do not substitute `last_login_at`/`created_at`. **No index** (output column only, does not participate in filtering/sorting, same policy as `last_login_at`). **Re-provisioning (reactivating a same-name `disabled` row) does NOT clear this column** — the opposite of the explicit reset in `file_upload_enabled` above: permissions are reset because permissions do not inherit across terms, but this column is a **fact**, facts do not need to be erased (that history actually happened). Consumers: admin console user DTO (`admin.js#safeUser` / `listUsers`, portal.md §12; `GET /api/me` and the two login endpoints' §2.6 DTO **do not include** this column) and admin console user list cell 8 (primary line = last activity, secondary small text = `Logged in at …`, null values render as "never active" rather than "today") |
-| `must_change_password` | boolean `NOT NULL DEFAULT false` (migration `0021`, issue #614): true ⇒ restricted session (`RESTRICTED_SESSION_ALLOWLIST`), only a few routes such as password change are allowed; cleared back to false after `POST /api/me/password` succeeds. **New user provisioning and admin password reset set it to true**, forcing the user to change their password on first login; `bootstrap-admin` does not set it (takes the default false) |
-| `totp_login_enabled` | boolean `NOT NULL DEFAULT true` (migration `0030`, issue #500): whether the login TOTP second factor is enabled for this user. Kept **separate** from `totp_enabled` (= secret is bound) — "bound" ≠ "login uses it"; disabling login **does not clear `totp_secret`** (re-enabling restores it immediately) |
-| `locale` | Per-user account-level language preference (migration `0048`, `VARCHAR(8)`, **nullable**, issue #828 P1). `NULL` = "not set" = **follow the browser** (not a third sentinel value; "explicitly chose Chinese" vs "not set" is distinguished by this); non-null accepts only `zh-CN` / `en`. **No DB CHECK on the value domain** (same layering as `0036`/`0046`: putting it in CHECK makes the "DB value invalid ⇒ fall back to browser" criterion unreachable on a real machine); normalization is delegated to the write-side whitelist `db.js#normalizeUserLocale` (`en-US`/`en-GB`→`en`, `zh`/`zh-Hans`/`zh_CN`→`zh-CN`, empty string/`null`→`null`). Priority (same order front and back end): account value > cookie > localStorage > browser language > `zh-CN`. Who can change: self via `PATCH /api/me/locale` or admin via `PATCH /api/admin/users/:id` (`createUser` does not accept this parameter, provisioning always sets `NULL`). **The server does not query the DB to determine language** (the DB is the cross-device truth, the cookie is the per-request carrier; after login the front end feeds the former into the latter). Consumers: the login response and `GET /api/me` user DTO include `locale` (may be `null`, P2 front end uses it to set the cookie; portal.md §2.6) |
+| `login` | 登录名。**库里保留输入的原始大小写**（显示保真），唯一性**大小写无关**（#1011）：载体是表达式唯一索引 `users_login_lower_ux`（建在 `lower(login)` 上，增量迁移 `0053`）；baseline `docs/data/schema.sql` 里的 `users_login_key`（原样列唯一约束）是**冻结件**，被 0053 `DROP CONSTRAINT` 后**不回写** baseline。所有按名查找走 SQL 侧 `lower(login) = lower($1)`（归一化只有 PG 一份实现） |
+| `email` | 邮箱。同样**原样存**、唯一性**大小写无关**：载体是表达式唯一索引 `users_email_lower_ux`（建在 `lower(email)` 上，迁移 `0053`），baseline 的 `users_email_key` 冻结不回写。「不同人共用同一 email」仍**不允许**（唯一性保留，只是变成大小写无关）；`email` 为 `NULL` **可多行**（Postgres 唯一约束/唯一索引都不管 `NULL`，现状即如此，0053 不改） |
+| `role` | `fde` / `admin`。**平台本地指派**（管理台 / `bootstrap-admin`），OIDC 只做认证、不从 claim 同步（裁决 2026-11-30，规格 §7.1）；P1 本地账号在本地表维护（env §4 ⚠️） |
+| `fde_name` | FDE 标识 = 容器名 `fde-<name>` 的 `<name>`、预览域名首段；未建容器时 `NULL`。全表唯一 |
+| `auth_source` / `oidc_sub` | `local` / `oidc`；OIDC JIT 建档按 `email` + `oidc_sub`（规格 §7.1）。P1 恒为 `local`（portal.md §2.1） |
+| `password_hash` / `totp_secret` | 本地账号：argon2id 哈希 + **强制 TOTP**（规格 §7.1）；TOTP 种子只经 bootstrap 下发，不走公开 API（portal.md §2.1） |
+| `last_totp_step` | TOTP 单码防重放（portal.md §2.9.4）：最近成功校验的时间步长（`bigint`，`floor(unix_seconds/30)`）；同时间窗内同码（步长 ≤ 已记录值）拒绝，成功校验原子推进 |
+| `status` / `disabled_at` | `active` / `disabled` / `awaiting_credential`。per-FDE PAT host 开户后暂为 `awaiting_credential`；对应 Git 凭据成功写入后恢复 `active`；offboarding 停用（规格 §7.3） |
+| `mail_otp_enabled` | per-user「邮箱验证码」开关（迁移 `0028`，`NOT NULL DEFAULT false`）。**默认 false**：全局邮件通道开启不再自动要求所有人走邮箱码，需管理员逐个打开（portal.md §2.2）。只有 `PATCH /api/admin/users/:id` 能改（§12） |
+| `file_upload_enabled` | per-user「文件上传」开关（迁移 `0029`，`NOT NULL DEFAULT false`，issue #472）。**默认 false** 且**零回填**：上传是写用户磁盘的能力，与 TOTP / 邮件验证码同一口径，由管理员在管理台 Edit → Security 显式打开。谁能改：只有 `PATCH /api/admin/users/:id`（`createUser` 不接受该入参，开户一律 false）；**重新开户（同名 disabled 行再激活）会显式清零** ⇒ 不继承上一个任期的权限。消费方：上传端点的 403 闸（片 B）与 user DTO 下发（portal.md §2.6）；界面隐藏不是闸，服务端才是 |
+| `last_activity_at` | 该用户**最近一次亲口说话**的时刻 = 按下发送那一刻（迁移 `0031`，`timestamptz`，issue #497 方案 A3）。**可空且无默认值**：新开户与从未说过话的账号就是 `NULL`（不能拿 `now()` 充当活动）。**写入点只有两处**（不新增第三处）：`sessions.js#postMessage`（本站唯一发送路，直发与队列投递都走它）与 `queued-inputs.js#enqueueQueuedInput`（运行中按回车那一刻就是活动）。**不算**活动：agent 跑动（run 生命周期与终态）、页面刷新/重开、会话改名与归档、预览访问、程序化 token（`api_tokens`）、以及**登录本身** ⇒ 它**允许比 `last_login_at` 旧**（登录了但一句话没说）：两条独立时间线，**不得**在登录路径顺手补写。一次性回填只动 `last_activity_at IS NULL` 的行（取 `messages` 里 `role='user' AND synthetic=false` 的 `MAX(created_at)`，join `chat_sessions` 拿 `user_id`）；回填后仍无用户消息的账号保持 `NULL`，不拿 `last_login_at`/`created_at` 冒充。**不建索引**（只作返回列，不参与过滤/排序，口径同 `last_login_at`）。**重新开户（同名 `disabled` 行再激活）不清本列**——与上一行 `file_upload_enabled` 的显式清零**相反**：权限清零是因为权限不继承任期，而这一列是**事实**，事实不需要被抹掉（那段历史真的发生过）。消费方：管理台 user DTO（`admin.js#safeUser` / `listUsers`，portal.md §12；`GET /api/me` 与两个登录端点的 §2.6 DTO **不带**本列）与管理台用户列表第 8 格（主行=最后活动、副行小字=`登录于 …`，空值渲染成「从未活动」而不是「今天」） |
+| `must_change_password` | boolean `NOT NULL DEFAULT false`（迁移 `0021`，issue #614）：true ⇒ 受限会话（`RESTRICTED_SESSION_ALLOWLIST`），只允许改密码等极少数路由；`POST /api/me/password` 改密成功后清回 false。**新建用户与管理员重置密码会置 true**，强制本人首次登录改密；`bootstrap-admin` 不置（吃默认 false） |
+| `totp_login_enabled` | boolean `NOT NULL DEFAULT true`（迁移 `0030`，issue #500）：per-user 登录是否启用 TOTP 第二步。与 `totp_enabled`（=已绑密钥）**分开**——「已绑定」≠「登录要用」，关掉登录**不清 `totp_secret`**（重新开启即恢复） |
+| `locale` | per-user 账号级语言偏好（迁移 `0048`，`VARCHAR(8)`，**可空**，issue #828 P1）。`NULL` = 「没设过」= **跟随浏览器**（不是第三个哨兵值；「显式选了中文」与「没设过」由此区分）；非空只收 `zh-CN` / `en` 两档。**值域不写 DB CHECK**（同 `0036`/`0046` 分层：写进 CHECK，「DB 值非法 ⇒ 回落浏览器」那条判据在真机上就进不去），归一化交写侧白名单 `db.js#normalizeUserLocale`（`en-US`/`en-GB`→`en`、`zh`/`zh-Hans`/`zh_CN`→`zh-CN`、空串/`null`→`null`）。优先级（前后端同序）：账号值 > cookie > localStorage > 浏览器语言 > `zh-CN`。谁能改：本人 `PATCH /api/me/locale` 或管理员 `PATCH /api/admin/users/:id`（`createUser` 不接受该入参，开户一律 `NULL`）。**服务端不查库定语言**（库是跨设备真相、cookie 是每请求载体，登录后由前端把前者灌进后者）。消费方：登录响应与 `GET /api/me` 的 user DTO 带 `locale`（可能 `null`，P2 前端据此落 cookie；portal.md §2.6） |
 
-**State machine**: normal accounts `active → disabled`; Git onboarding `active → awaiting_credential → active` (must write a PAT to the designated host); offboarding can transition from any state to `disabled`.
-Producers: onboarding workflow / Git credential management / reconciliation task; Consumers: login, forward-auth, container scheduling (only `active` may run).
+**状态机**：常规账号 `active → disabled`；Git 开户 `active → awaiting_credential → active`（必须写入指定 host 的 PAT）；offboarding 可从任一态转为 `disabled`。
+产生方：onboarding workflow / Git credential 管理 / 对账任务；消费方：登录、forward-auth、容器调度（仅 `active` 可运行）。
 
-### 1.2 `login_sessions` — Login sessions
+### 1.2 `login_sessions` — 登录会话
 
-Cookie tokens are stored as their **hash** (`token_hash` is unique), individually revocable (`revoked_at`) — offboarding "invalidate login sessions" depends on this property (Spec §7.3; portal.md §2.5). 7-day rolling renewal: `expires_at` is refreshed on every active request.
+cookie 令牌的**哈希**存储（`token_hash` 唯一），可单条吊销（`revoked_at`）——offboarding「失效登录会话」依赖此性质（规格 §7.3；portal.md §2.5）。7 天滚动续期：`expires_at` 每次活跃请求刷新。
 
-### 1.3 `api_tokens` — Programmatic access tokens
+### 1.3 `api_tokens` — 程序化访问令牌
 
-For non-browser clients (scripts / agents / long-lived runners; portal.md §2.13). **Current state (after #736 landed)**: the database stores only the hex of `sha256(plaintext)` (same policy as session `token_hash`, `portal/src/auth.js`); plaintext = `st_` + base64url(32 random bytes), **appears only once in the issuance response**. The authentication seam is `Authorization: Bearer <plaintext>`. `scopes` is `text[]` but **always empty this phase** (issuance only supports an empty array; passing a non-empty value ⇒ `400 scopes_unsupported`); the array column is reserved for the future, not an implemented capability. **No expiry**: the table has no `expires_at` column (no column is added this phase), **relies on revocation** (`revoked_at`). **No `created_by` column**: "who issued it" is recorded only in the audit log (`auth.token_created`). `UNIQUE(user_id, name)` facilitates name-based management; **revocation does not delete the row**, so the same name is not freed (re-issuing with the same name ⇒ `409 token_name_taken`). `last_used_at` is written with a conditional UPDATE throttled to "never used or more than 5 minutes since last write". ⚠️ **`id` is `uuid` (default `gen_random_uuid()`)**, deviating from the global §3.4 rule "primary keys always use string prefixes" — the reason is `api_tokens` was created before that convention (baseline `docs/data/schema.sql:128`), this ticket does not change the PK.
+非浏览器客户端用（脚本 / agent / 长期 runner；portal.md §2.13）。**现状（#736 落地后）**：库里只存 `sha256(明文)` 的 hex（与会话 `token_hash` 同口径，`portal/src/auth.js`），明文 = `st_` + base64url(32 字节随机)，**只在签发响应里出现一次**。认证缝是 `Authorization: Bearer <明文>`。`scopes` 是 `text[]` 但**本期恒为空**（签发只支持空数组，给了非空 ⇒ `400 scopes_unsupported`）；数组列是为将来预留，不是已实现的能力。**不设过期**：表里没有 `expires_at`（本期不加列），**靠吊销**（`revoked_at`）。**无 `created_by` 列**：「谁签的」只记在审计（`auth.token_created`）里。`UNIQUE(user_id, name)` 便于按名管理；**吊销不删行**，所以同名也不释放（再签同名 ⇒ `409 token_name_taken`）。`last_used_at` 只在「从未用过或距上次超 5 分钟」时用一条条件 UPDATE 节流写。⚠️ **`id` 是 `uuid`（默认 `gen_random_uuid()`）**，偏离全局 §3.4「主键一律字符串前缀」的口径——原因是 `api_tokens` 建表早于该约定（baseline `docs/data/schema.sql:128`），本单不动 PK。
 
-### 1.4 `containers` — FDE containers (one row per FDE)
+### 1.4 `containers` — FDE 容器（每 FDE 一行）
 
-| Key field | Semantics |
+| 关键字段 | 语义 |
 |---|---|
-| `fde_name` / `container_name` | Both unique; `container_name = fde-<name>` (docker container name). That container name resolves only within its own `/29` network via docker DNS (for its own services); portal does **not** access it by container name / container IP — all platform-channel traffic is outbound through Traefik (H-B, topology.md §2/§4; `control` has been cancelled) |
-| `runner_token_hash` / `token_generation` / `revoked_at` / `rotated_at` | Per-container token (Spec §10.3 / issue #12): **only the hash is stored**. The plaintext is generated at container creation time and injected into the container env `ERIX_STATION_TOKEN`; the **container presents the plaintext one-way to portal** (internal API Bearer), portal only verifies the hash and never presents it back to the container. `token_generation` is the epoch counter (rotation/rebuild +1), `revoked_at` / `rotated_at` record the revocation/rotation moment — stale epoch hash mismatch → `401 token_revoked` (atomic revocation, topology.md §6 rule 9). On offboarding revocation, `runner_token_hash` is set to `NULL` and the epoch incremented (nullable provided by migration 0013). Plaintext in DB/logs/image/repository is strictly forbidden (principles §5 checklist). **The container holds no other platform credentials, in particular no DB credentials** (D1') |
-| `status` | `creating / running / stopped / exited / removed` (state machine: see §2.4) |
-| `agent_version` | **The erix-agent version actually running** (build artifact, recorded with heartbeats, issue #404 closed). The old semantics were "version pin / canary record point"; in practice that only stored a static `.env` value no one ever updated, and **rebuild does not fix it**, deprecated; if canary is truly needed, a separate "desired version" column must be added, placed side-by-side with "actual" to reveal drift |
-| `git_provider` | The Git host provider chosen during onboarding (`gitea` / `github` / `gitlab`); detailed host bindings see `fde_git_accounts` |
-| `last_heartbeat` | agentd heartbeat (15s ⚠️, reported via internal API, recorded by portal, runner-integration §4.2 U4); 3 consecutive misses (45s ⚠️) declare the container dead (treated as `exited`), run-level handling goes through lease expiry re-claim (runner-integration §6.4) |
+| `fde_name` / `container_name` | 均唯一；`container_name = fde-<name>`（docker 容器名）。该容器名只在其自己的 `/29` 网络内按 docker DNS 解析（供其自有服务）；portal **不**按容器名/容器 IP 访问它——平台通道全出站经 Traefik（H-B，topology.md §2/§4；`control` 已取消） |
+| `runner_token_hash` / `token_generation` / `revoked_at` / `rotated_at` | per-container token（规格 §10.3 / issue #12）：**仅存哈希**。建容器时生成原文、注入容器 env `ERIX_STATION_TOKEN`；**容器 → portal 单向出示原文**（internal API Bearer），portal 只校验哈希、不再向容器出示。`token_generation` 是代次（轮换/重建 +1），`revoked_at` / `rotated_at` 记录吊销/轮换时刻——旧代次哈希失配 → `401 token_revoked`（原子吊销，topology.md §6 第 9 条）。Offboarding 吊销时将 `runner_token_hash` 置 `NULL` 并增加代次（nullable 由 migration 0013 提供）。严禁明文入 DB/日志/镜像/仓库（原理 §5 清单）。**容器除此之外无任何平台凭据，尤其没有 DB 凭据**（D1'） |
+| `status` | `creating / running / stopped / exited / removed`（状态机见 §2.4） |
+| `agent_version` | **实际在跑的 erix-agent 版本**（构建产物，随心跳落账，issue #404 结案）。旧语义是「版本 pin / canary 记录点」，实测那样只会存着一个没人再动的 `.env` 静态值、且**重建也不修正**，已弃用；canary 若真要做，需另开「期望版本」列，与「实际」并排才看得出漂移 |
+| `git_provider` | onboarding 选定的 Git host provider（`gitea` / `github` / `gitlab`）；host 详细绑定见 `fde_git_accounts` |
+| `last_heartbeat` | agentd 心跳（15s ⚠️，经 internal API 上报、portal 落库，runner-integration §4.2 U4）；3 次丢失（45s ⚠️）判容器死（视 `exited`），run 级处置走租约到期 re-claim（runner-integration §6.4） |
 
-### 1.5 `projects` — Projects (repository directories inside a container)
+### 1.5 `projects` — 项目（容器内仓库目录）
 
-| Key field | Semantics |
+| 关键字段 | 语义 |
 |---|---|
-| `name` | The `CHECK` constraining `[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?` (trailing `-` not allowed) **only serves this retired, read-only table**: from P5 onward the hostname does not contain the project name (migration `0008`), directory names are no longer constrained by it — the server-side hard boundary for directory names is only "one-level directory under `~/projects/` + no path traversal" (`chat_sessions.cwd` has no CHECK; portal.md §4.2) |
-| `slot` | Project port-block sequence number, determines starting port `4000 + slot*8` (Spec §8.2). `user_id + slot` is unique among active rows |
-| `deleted_at` | Deletion = soft delete + port reclamation (same transaction, portal.md §3.6); after soft delete name/slot can be reused |
+| `name` | 该 `CHECK` 限定 `[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?`（不允许尾随 `-`）**只服务这张已退役、只读的表**：P5 起 hostname 不含项目名（迁移 `0008`），目录名不再由它约束——目录名的服务端硬边界只有「`~/projects/` 一级目录 + 无路径穿越」（`chat_sessions.cwd` 无 CHECK；portal.md §4.2） |
+| `slot` | 项目端口块序号，决定起始端口 `4000 + slot*8`（规格 §8.2）。`user_id + slot` 活跃唯一 |
+| `deleted_at` | 删除 = 软删除 + 回收端口（同一事务，portal.md §3.6）；软删后 name/slot 可复用 |
 
-### 1.6 `chat_sessions` — Chat sessions (UI concept)
+### 1.6 `chat_sessions` — 对话会话（UI 概念）
 
-| Key field | Semantics |
+| 关键字段 | 语义 |
 |---|---|
-| `status` | `active / archived`; archiving is forbidden when a run is in progress (portal.md §4.2 `409 run_in_progress`) |
-| `last_seq` | **Session-level seq allocator**: both `messages.seq` and `run_events.seq` are allocated from it (same transaction `UPDATE ... SET last_seq = last_seq + 1 ... RETURNING`), guaranteeing SSE `Last-Event-ID` semantics (portal.md §5.1/§5.2). This is the landing point of Principle 3 "state lives in the center" at the real-time layer |
-| `title` / `title_source` | Session title (issue #88). `title_source` ∈ `auto`/`manual` (default `auto`, migration `0009-session-auto-title.sql`): explicitly passing a title at session creation or PATCHing a title → `manual` (manual takes precedence, auto-update **only writes `auto` rows**); generated on the worker side (revised 2026-09-25: the agent side uses an existing provider for lightweight completion ≤30 characters, reported with `run_finished`), portal asynchronously evaluates and persists it after the run's terminal event (fallback chain: truncate first user message → cwd basename), pushed to the front end via session SSE `session_updated` |
-| `auto_title_seq` | Snapshot of `last_seq` at the last auto-title update (migration 0009; `NULL` = never auto-updated) — the cursor for the debounce criterion "at least N new user messages since last update" (`ERIX_SESSION_AUTO_TITLE_MIN_NEW` adjusts N, `ERIX_SESSION_AUTO_TITLE=0` disables the feature) |
-| `origin` | Session origin marker (migration `0037`, `text NOT NULL DEFAULT 'human'`): ordinary human sessions are `human`; sessions derived from macros write `macro:<template-name>` (e.g. `macro:run-review`) ⇒ panels and cleanup can distinguish human vs macro sessions accordingly, macro sessions are grouped by origin name |
+| `status` | `active / archived`；有进行中 run 时禁止归档（portal.md §4.2 `409 run_in_progress`） |
+| `last_seq` | **session 级 seq 分配器**：`messages.seq` 与 `run_events.seq` 都由它分配（同事务 `UPDATE ... SET last_seq = last_seq + 1 ... RETURNING`），保证 SSE 的 `Last-Event-ID` 语义（portal.md §5.1/§5.2）。这是原理三「状态在中心」在实时层的落点 |
+| `title` / `title_source` | 会话标题（issue #88）。`title_source` ∈ `auto`/`manual`（默认 `auto`，迁移 `0009-session-auto-title.sql`）：建会话显式传 title 或 PATCH 改 title → `manual`（手工优先，自动更新**只写 `auto` 行**）；worker 侧生成（2026-09-25 修订：agent 侧用既有 provider 轻量补全 ≤30 字符，随 `run_finished` 上报），portal 在 run 终态事件后异步评估落库（降级链：首条用户消息截断 → cwd basename），经 session SSE `session_updated` 推送前端 |
+| `auto_title_seq` | 上次自动标题更新时的 `last_seq` 快照（迁移 0009；`NULL` = 从未自动更新）——防抖判据「距上次更新 ≥ N 轮新 user 消息」的游标（`ERIX_SESSION_AUTO_TITLE_MIN_NEW` 调 N，`ERIX_SESSION_AUTO_TITLE=0` 关开关） |
+| `origin` | 会话来源标记（迁移 `0037`，`text NOT NULL DEFAULT 'human'`）：普通人工会话为 `human`；宏（macro）派生的会话写成 `macro:<template-name>`（如 `macro:run-review`）⇒ 面板与清理可据此区分人工与宏会话，宏会话按来源名归组 |
 
-`active_run_id` (portal.md §4.1) is **not stored as a column**; it is derived from the running run covered by the `runs_one_active_per_session` partial unique index — avoiding two sources of truth (isomorphic to Principle 5: single source of truth).
+`active_run_id`（portal.md §4.1）**不落列**，由 `runs_one_active_per_session` 部分唯一索引覆盖的运行中 run 推导——避免两份真相（原理五同构：单一事实源）。
 
-### 1.7 `runs` — One `runToolLoop` lifecycle
+### 1.7 `runs` — 一次 `runToolLoop` 生命周期
 
-| Key field | Semantics |
+| 关键字段 | 语义 |
 |---|---|
-| `id` | **UUID generated by portal**, delivered to the container with the task; cwd-derived is forbidden (Spec §9.3-3: multi-user collisions) |
-| `status` | State machine: see §2.1 |
-| `termination` | Passed through from the `runToolLoop` return value at run end: an **object** `{reason, detail?}` jsonb (`persistence_failed` additionally carries `{operation, phase, sideEffect}`, see note below). <!-- DRIFT:termination-reason:begin -->Current 0.18.0 `reason ∈ {end_turn, no_tool, stall, max_rounds_cap, judge_done, continuation_exhausted, final_guard_unverified, aborted, failed, persistence_failed}`<!-- DRIFT:termination-reason:end --> (basis: `erix-agent/src/loop/orchestrator.js:511` typedef’s 9 values + same file `:973-977` actual output not yet written into typedef: `persistence_failed`; `final_guard_unverified` means finalGuard revision retries exhausted fail-closed). **Historical data may retain legacy `reflection_stop` — it is no longer an engine value, only residual old rows, must not be listed as an enum value**; `NULL` while running |
-| `usage` / `cost` | `usage` is `{input_tokens, output_tokens}` jsonb (run_end summary); `cost` ⚠️ pending decision-maker confirmation (Q1/Q4, P1 nullable, see §5) |
-| `run_state` | Engine run-state snapshot (0.14.0 `saveRunState` / `loadRunState` optional capability; DDL: `deploy/migrations/0003-run-state.sql`, **baseline is frozen so not written into schema.sql**); top-level `state` is stripped on merged write. At terminal state, `markRunState` writes an independent `run_state_status` (migration `0014-run-state-status.sql`) rather than a snapshot; `loadRunStateStatus` reads the new status column first, falls back to the legacy snapshot `state` (no backfill), and throws on corrupt state. `runs.status` terminal state is still converged by U2; this column is the engine-side checkpoint/recovery fact (invariant 3). The session-scoped counterpart columns are `chat_sessions.engine_run_state` and `engine_run_state_status` |
-| `error` | On failure: `{code, message, retryable}`; run-level error codes see portal.md §6.4 (`rate_limited` / `checkpoint_failed` / `container_exited` / …) |
-| `cancel_requested_at` | Stop marker: written by portal, polled by runner (`AbortController` cannot cross processes, Spec §10.3). **Since issue #370, a steer also writes it** (the `kind='steer'` branch of `POST …/queued-inputs`), but **only writes the timestamp, does not touch `status`** — `status='cancelling'` is the switch for “worker immediately SIGKILLs the running tool”, while a steer means “finish this round then stop”. “Is this abort a steer or did the user press stop” is not determined here, but by `queued_inputs.interrupted_run_id` |
-| `trigger_kind` | **Who triggered this run** (migration 0024, issue #370): `user_send` (default, user manually sent) \| `queued_steer` \| `queued_follow_up` \| `synthetic`. The reason for its existence is concrete: each follow-up is **a new run**, each carrying its own `maxRounds` (default 16, ≥16 auto-enables reflection) + judge/wrapup/finalGuard fixed overhead — without separating them you can never know “why one conversation burned 4 budget allocations”, nor decide whether to merge delivery. Existing rows DEFAULT `user_send` (no backfill, they truly were all manually sent). The default value is a contract; the migration tail has a guard (refuses to start if drifted) |
-| `error_code` | The error code on failure, e.g. `lease_expired` / `worker_died` (portal.md §9) |
-**termination semantics note (issue #212, 2026-10-09)**
-| `finished_at` | Written by the worker at terminal state (`finished_at` is `run_queue.leased_at` / runner-integration §6); portal-side `run_queue` state also transitions in the same transaction |
-* **Source-of-truth chain**: engine actual values → single code constant `portal/frontend/src/lib/terminationReasons.ts` (`TERMINATION_REASONS`) → this document §1.7 and `docs/api/portal.md` §4.1/§5.3 enum tables. All three being item-by-item consistent is asserted by `portal/test/termination-contract.test.js` (including directly reading `erix-agent` package source to cross-check typedef and `persistence_failed` literals).
-* **Why `persistence_failed` carries the heaviest semantics**: it means **transcript ledger / run-state write failure** (`markRunState` etc.); **run snapshot was retired on 2026-11-17 per #640, it is no longer a cause** (`orchestrator.js:973-977` fixed value, `:986-990` attaches `operation`/`phase`/`sideEffect` to termination) — the DB is not the complete truth of this run, **crash recovery may re-execute tool side effects**, so it must be distinguished from `failed` and shown as a red alert on the dashboard (front-end red set `RUN_FAIL_REASONS`). `final_guard_unverified` = final draft not verified by final guard, the user must see it, also in the red set. ⚠ since issue #236, “UI turns red” has a separate **derived set** `RUN_TERMINATION_SYSERR_REASONS` = `RUN_FAIL_REASONS` **minus `aborted`** (user pressing “stop” is not a fault ⇒ neutral separator); `RUN_FAIL_REASONS` itself is unchanged (it still governs “retry last message” and “pull history after terminal state”).
-* **`termination.errorCode` (new in erix-agent 0.18.0, upstream #176)**: the structured error code from engine terminal state, **consumption gate is `status IN ("error","aborted")`** (meaningful only in terminal state, not written in other states). **The value domain is the engine-side enum, not the DB CHECK** (this column has no CHECK, same layering as `stop_reason`): the engine may add values without a migration; consumers follow "recognized codes get dedicated handling, unrecognized codes fall back to `error_detail` text".
+| `id` | **portal 生成的 UUID**，随任务下发给容器；禁止 cwd 派生（规格 §9.3-3：多用户会撞） |
+| `status` | 状态机见 §2.1 |
+| `termination` | run 结束时由 `runToolLoop` 返回值透传：**对象** `{reason, detail?}` jsonb（`persistence_failed` 额外带 `{operation, phase, sideEffect}`，见下方注）。<!-- DRIFT:termination-reason:begin -->当前 0.18.0 `reason ∈ {end_turn, no_tool, stall, max_rounds_cap, judge_done, continuation_exhausted, final_guard_unverified, aborted, failed, persistence_failed}`<!-- DRIFT:termination-reason:end -->（依据：`erix-agent/src/loop/orchestrator.js:511` typedef 的 9 值 + 同文件 `:973-977` 实际产出但未写进 typedef 的 `persistence_failed`；`final_guard_unverified` 表示 finalGuard 修订重试耗尽 fail-closed）。**历史数据可能保留旧版 `reflection_stop`——它已不是引擎取值，只是旧行的残留，不得当枚举真值列出**；运行中为 `NULL` |
+| `usage` / `cost` | `usage` 为 `{input_tokens, output_tokens}` jsonb（run_end 汇总）；`cost` ⚠️ 待决策者确认（Q1/Q4，P1 可空，见 §5） |
+| `run_state` | 引擎 run-state 快照（0.14.0 `saveRunState` / `loadRunState` 可选能力；DDL：`deploy/migrations/0003-run-state.sql`，**baseline 已冻结故不写入 schema.sql**）；合并写时剔除顶层 `state`。终态由 `markRunState` 写入独立 `run_state_status`（migration `0014-run-state-status.sql`），而非快照；`loadRunStateStatus` 先读新状态列，若缺失则兼容读取 legacy 快照 `state`（不回填），损坏状态抛错。`runs.status` 终态仍由 U2 收敛，本列是引擎侧断点/恢复事实（不变式 3）。会话作用域对应列为 `chat_sessions.engine_run_state` 与 `engine_run_state_status` |
+| `error` | 失败时为 `{code, message, retryable}`；run 级错误码见 portal.md §6.4（`rate_limited` / `checkpoint_failed` / `container_exited` / …） |
+| `cancel_requested_at` | 停止标记：portal 写、runner 轮询（`AbortController` 跨不了进程，规格 §10.3）。**issue #370 起转向也写它**（`POST …/queued-inputs` 的 `kind='steer'` 分支），但**只写时间戳、不动 `status`**——`status='cancelling'` 是「worker 立刻 SIGKILL 正在跑的工具」的开关，而转向要「本轮跑完再停」。「这次 abort 是转向还是用户按了停止」不看这里，看 `queued_inputs.interrupted_run_id` | 
+| `trigger_kind` | **这个 run 是谁叫起来的**（migration 0024，issue #370）：`user_send`（默认，用户手发）\| `queued_steer` \| `queued_follow_up` \| `synthetic`。存在的理由很具体：每条 follow-up 都是**一个新 run**，各带一份 `maxRounds`（默认 16，≥16 自动开 reflection）+ judge/wrapup/finalGuard 固定开销——不分出来就永远不知道「一次对话为什么烧了 4 份预算」，也就无法决定是否要合并投递。存量行 DEFAULT `user_send`（不回填，它们确实都是手发的）。默认值是契约，迁移尾部有守卫（漂了拒启动）|
 
-* **`docs/data/schema.sql` the comment on this column is not a source of truth**: that comment is a historical snapshot left when baseline was frozen (still says v0.3.5 and the no-longer-existing `reflection_stop`). Reason: see `portal/src/migrate.js`: `:138` computes sha256 over **the entire `schema.sql` file text (including comments)**, `:154-172` fails with `refusing to start` if the checksum does not match the baseline checksum in `schema_migrations`, and this verification happens **before** the incremental migration loop (`:185`) — "add a migration to UPDATE the checksum" cannot save it. Hence this repository never modifies `schema.sql` (comments included); terminology changes are written only in this document and `docs/api/portal.md`, DDL changes go only through `deploy/migrations/*.sql`.
+**termination 口径注（issue #212，2026-10-09）**
 
-`run_type` and `chat_engine` **do not add redundant columns on `chat_sessions`** (`runs.session_id → chat_sessions.id` is the unique path): session-level “chat” semantics = **EXISTS a run belonging to it with `run_type='chat'`**. The reason is the same as §1.6 `active_run_id` not being stored as a column — **the DB is the source of truth; run-level facts are not projected upward as column copies, only the query path is provided**.
+* **真值链**：引擎实际取值 → 代码单一常量 `portal/frontend/src/lib/terminationReasons.ts`（`TERMINATION_REASONS`）→ 本文 §1.7 与 `docs/api/portal.md` §4.1/§5.3 的枚举表。三者逐项一致由 `portal/test/termination-contract.test.js` 断言（含直接读 `erix-agent` 包源码交叉核对 typedef 与 `persistence_failed` 字面量）。
+* **`persistence_failed` 为什么语义最重**：它表示 **transcript 账本 / run-state 写失败**（`markRunState` 等）；**run snapshot 已于 2026-11-17 随 #640 退役，不再是它的成因**（`orchestrator.js:973-977` 定值，`:986-990` 把 `operation`/`phase`/`sideEffect` 挂在 termination 上）——DB 不是这次 run 的完整真相，**崩溃恢复可能重复执行工具副作用**，因此必须与 `failed` 区分并在工作台以红色告警显示（前端红色集合 `RUN_FAIL_REASONS`）。`final_guard_unverified` = 终稿未经 final guard 核验，用户必须看见，同列红色。⚠ issue #236 起「界面刷红」另有**派生集合** `RUN_TERMINATION_SYSERR_REASONS` = `RUN_FAIL_REASONS` **减掉 `aborted`**（用户按「停止」不是故障 ⇒ 中性分隔条）；`RUN_FAIL_REASONS` 本体不变（它仍决定「重试上一条」与「终态后补拉 history」）。
+* **`termination.errorCode`（erix-agent 0.18.0 新增，上游 #176）**：仅 `reason === 'failed'` 的终局额外带 additive 字段 `errorCode`——引擎把错误上已有的分类码（`KitError.code`：`timeout` / `rate_limited` / `auth` / `server` / `checkpoint_failed` / …）原样透出，错误上没有分类码时引擎回落 `unknown`；**值域由引擎定义**，宿主不解释语义、不维护第二份枚举。station 是「原样透传引擎 termination」（`runner/lib/termination.js`），运行时零改动即已下发，因此本列的 jsonb 可能含 `errorCode` 键；其余 reason 的终局形状不变。依据：`erix-agent/src/loop/termination.js:43-49` `terminationErrorCodeForError` + `:52-57` `withErrorCode`（只认 `failed`），在 `src/loop/orchestrator.js:981-984` 的 `fail()` 里调用。
+* **`docs/data/schema.sql` 内该列的注释不作为真值来源**：那段注释是 baseline 冻结时留下的历史快照（还写着 v0.3.5 与已不存在的 `reflection_stop`）。原因见 `portal/src/migrate.js`：`:138` 对**整个 `schema.sql` 文件文本（含注释）**算 sha256，`:154-172` 与库中 `schema_migrations` 里 baseline 的 checksum 不符就 `refusing to start`，而这段校验发生在增量迁移循环（`:185`）**之前**——「加一条迁移去 UPDATE checksum」救不了它。故本仓一律不改 `schema.sql`（含注释），口径变更只写本文与 `docs/api/portal.md`，DDL 只走 `deploy/migrations/*.sql`。
 
-**`chat_engine`**: which engine this run used. Four columns are the same fact across four planes (the run row is the DB plane): **engine identity is unique, four planes must not drift apart**; consumers of any other plane must verify against the `runs.chat_engine` column (the DB is the single source of truth). **The write side is a single hard gate**: `chat_engine` is written only in `portal/src/services/run-dispatch.js` (dispatch decides `run_type` at the same time), no other module may write it. **All three value domains are closed**; adding a value requires “adding a migration CHECK = adding an action = adding a consumer”: `echo` = the built-in echo engine (does not call LLM, returns fixed text); `native` = erix-native AgentEngine (the process-local engine of issue #1022, `engine: 'native'` in the task envelope); `pi` = pi runtime (the third engine, `engine: 'pi'` in the task envelope). The worker consumes the engine field in the envelope (`engine` / `pi` boolean), the value domain is `native | pi` (echo never dispatches, see `chat-echo-engine-scope.md`).
+**容器侧 run 数据目录（文件真相的归档层，issue #64 R1 配套 / conversation-state.md §5 P1）**：DB 是状态真相（不变式 3），容器内需单独管理的文件包括 **run 产物**（v0.1.x 写的是「worktree 产物」：D8 修订后捕获目标 = 项目目录（worker cwd），终态捕获为 artifact bundle 入 `artifacts` 表 + portal 持久卷，§1.13）与 run 数据目录中的 notes（**#392 B 片起为会话作用域**：`<home>/sessions/<sessionId>/notes`，跨该会话每个 run 可见；session transcript 仍按 conversation-state.md 设计存于 DB）。后者生命周期两层（`runner/lib/run-data.js`）：`<home>/runs/<runId>/` 活跃层跨 attempt 保留；活跃 worker 存续期间 agentd 每次心跳刷新 run 目录顶层 mtime，以免深层 notes 写入不更新父目录；未确认终态的异常残留由 agentd **启动时**按该顶层 mtime 和 `ERIX_RUN_DATA_TTL_HOURS`（默认 24h，自最近心跳起算，`0` 禁用）清扫。**终态确认后不物理删除**，而是整体归档（同盘 rename）到 `<home>/runs-archive/<runId>/` 并刷新归档目录 mtime；agentd 启动 sweep 仅在该 mtime 超过 `ERIX_ARCHIVE_TTL_HOURS`（默认 168h=7 天，`0` 禁用清扫）时物理删除整棵目录树。该 168h 是 run 目录（`runs/` → `runs-archive/`）的保留阈值，与 notes 的保留**已经分家**：notes 在 #392 B 片抬到会话作用域后不再随 run 归档搬走，也**不在**上述两条 sweep 的覆盖里 —— 它与会话同命，回收归**会话生命周期**（portal 删会话时连带删目录，见 `runner/lib/run-data.js:60-62`）。若需更长保留 run 目录本身，调大 `ERIX_ARCHIVE_TTL_HOURS`；设为 `0` 可禁用归档清扫。sweep 只在 agentd 启动时运行，过期目录会保留到下一次启动；未归档异常残留则使用独立的 24h 默认阈值。
 
-**`engine_session_id` / `engine_transcript_path`** (migration `0037`, issue #624): the conversation identifier produced by the run-side engine (pi / native), written back to the DB by portal during the worker `init` callback. **The DB stores only “engine conversation coordinates” (identity + path), not transcript content — transcript files live on the FDE disk**, the DB is the routing table. Purpose: session continuation (`sessions.js#runPi` reads it as `resumeSessionId`, **only consumes `chat_engine='pi'` runs**) and transcript recovery (the run is terminal but the file is not yet archived, locate it by path). **Consumption gate is the combination `chat_engine='pi' AND engine_session_id IS NOT NULL`** (the two conditions must be checked together); `engine_transcript_path` is a second consumption point, its consumption gate is `chat_engine='native'`. Two columns must not be confused: the former is the engine conversation id (resume), the latter is a file path (recovery).
-**`transcript_state`** (migration `0042`, issue #801): transcript lifecycle status, three values `available / archived / purged` (the value domain is identical to `transcript_recovery_rows.state`’s, **two columns same name, same domain, independently mutable, no foreign key**). It is the lifecycle marker for “where this run’s transcript files are now” — not the archive ledger itself (the ledger is the `run_transcript_archives` table, see §1.17). **Write sides (two, each is sole for its transition)**: ① `archived` — `portal/src/services/run-transcript-archiver.js` writes it after a successful archive; ② `purged` — `portal/src/services/run-service.js#finalizeRun` writes it at run terminal state when “the file never materialized (empty run / creation failure)”. **`available` has no explicit write** (the default value is the source of truth, no code path sets it). Consumer: the `transcriptState` field on the admin-console run detail page (run-api.js, null = not migrated = “not managed”). **This column does not feed “does this session have a resumable engine”** — that judgment reads `engine_session_id` (previous paragraph), two independent facts.
-### 1.8 `messages` — Layer 1: the conversation humans see
+**降级路径（run 作用域 notes，仅当无 `session_id` 或会话目录预建失败）**：正常终态由 notes `onRunComplete()` 将 active 记录标为 done；实际文件位于 `<home>/runs-archive/<runId>/notes/run/<runId>/<key>.json`。Station 不另调 `store.purge()`，因为归档 sweep 会删除整个 run 目录，包括记录、tombstone 与空 scope 目录。未终态 run 的异常残留由上述 TTL 粗粒度删除整份 run-scope 文件树，不执行上游的 list/revoke orphan 循环或保留 revoked tombstone；这是文件层最终回收，不等价于语义撤销。终态归档失败也会留在 `runs/`，记录 warn 后由残留 sweep 兜底。当前 agentd 在 `session_id` 可用且预建成功时下行 `<home>/sessions/<sessionId>/notes`（**会话作用域**），否则退回 `<home>/runs/<runId>/notes`（run 作用域）并 warn；旧 agentd 缺少 `notes_dir` 时，worker 兼容回退到 `<cwd>/.notes`，该路径及历史遗留的 cwd-local `.notes` 均不受 run 目录 sweep 管理，也不会自动迁移。v0.1.x 该处还写「worktree 照旧随 run 回收（D8 执行隔离物，非真相层）」——D8 修订后 run 的工作目录就是**项目目录（用户资产，不随 run 回收）**，已无 worktree 可回收（⇒ [`../design/fde-platform.md`](../design/fde-platform.md) 附录 A.1）；产物捕获发生在 run 目录归档之前，归档不拦截产物回收。
 
-See §3 boundary description. Key points: `role` is only `user / assistant`; `synthetic` defaults to `false`, synthetic messages injected by judge/wrapup are set to `true`, **the UI must mark them prominently** (Spec §9.2 red line); `seq` shares the `chat_sessions.last_seq` allocator with `run_events`, `UNIQUE(session_id, seq)`; `run_id` links to `runs.id` (nullable, set to NULL when the message is unrelated to any run).
+### 1.8 `messages` — 第①层：人看的对话
 
-> **`content` column semantics (P3 PR②b B2, conversation-state.md §6)**: this table has been downgraded to a **pure anchor row** — two columns remain: `content` (a placeholder empty string written at insertion, not the conversation body) and `cancelled_at` (a deletion marker, see below). The body text lives in the `transcript_rounds` ledger (`record` jsonb); `messages` only provides the positioning anchor for the UI conversation stream. → Host-injected row body (“user messages not typed by the user”, e.g. judge/wrapup) may only land in this column — the ledger is engine-side append-only and host must not write into it.
+见 §3 边界说明。要点：`role` 仅 `user / assistant`；`synthetic` 默认 `false`，judge/wrapup 注入的合成消息置 `true`，**UI 必须显著标记**（规格 §9.2 红线）；`seq` 与 `run_events` 共用 `chat_sessions.last_seq` 分配器，`UNIQUE(session_id, seq)`；`run_id` 关联产生它的 run（用户消息 = 它触发的 run）。
 
-> ⚠ **261113 spot-check adds an unverified fact**: among the 391 rows of `messages` in this database, `content` is an empty string in **297 rows**, and **all 94 non-empty rows fall within 2026-09-21…09-25**; rows written after 10-08 are **uniformly empty strings** — consistent with this section’s rule (body text is in `transcript_rounds.record`). **However, rows with `synthetic = true` number 0 in this dev database**, so the half-rule “host-injected row body can only land in this column” has **no real-machine data proving it holds to this day**. Before changing write points or the UI, do not treat it as a verified premise: either add a test case covering injected rows, or produce a judge/wrapup injection row on a real machine before drawing conclusions.
-> 391 rows of ,  is empty string in **297 rows**, and **all 94 non-empty rows fall within 2026-09-21…09-25**,
-> rows written after 10-08 are **uniformly empty strings** — consistent with this section’s rule (body text is in ).
-> But **rows with  number 0 in this dev database**, so the half-rule “host-injected row body can only land in this column”
-> has **no real-machine data proving it holds to this day**. Before changing write points or the UI, do not treat it as a verified premise: either add a test case covering injected rows, or produce a judge/wrapup injection row on a real machine before drawing conclusions.
-> **`cancelled_at` column semantics (migration `0050`, issue #346) — the “deletion marker” for user messages**: `timestamptz` nullable, `NULL` = normal message; non-null = the run to which this input belongs **was stopped before it started** (nothing was ever executed); the message stays in the table but carries this marker.
+> **`content` 列语义（P3 PR②b B2，conversation-state.md §6）**：本表已降级为**纯锚点行**——两个写入点（POST 用户行 / 终态 assistant 行）的 `content` 恒写空串（列仍是 `text NOT NULL`，baseline `schema.sql` 冻结不改），正文单一来源是 `transcript_rounds.record`（UI 文本由官方展示投影派生）。因此 `content` **只对两类行有意义**：`synthetic = true` 的宿主注入行（judge/wrapup，transcript 里无对应轮次，正文只能落在本列）与迁移 0015/B2 之前的 **legacy 老行**（仅供 `portal/src/session-text.js` 的 legacy 兜底读）。上表「内容」列描述的仍是**人读层的语义归属**（本行代表哪段对话），而非正文的物理存储位置。
+
+> ⚠ **261113 现查补一条未证事实**：本库 `messages`
+> 391 行里 `content` 空串 **297 行**，且**非空的 94 行全部落在 2026-09-21…09-25**，
+> 10-08 之后写入的行**一律空串** —— 与本段口径一致（正文在 `transcript_rounds.record`）。
+> 但 **`synthetic = true` 的行在本 dev 库 0 行**，所以「宿主注入行正文只能落本列」这半条
+> **至今没有任何真机数据证明它成立**。改写入点或改 UI 前别把它当已验证前提：要么补一条
+> 覆盖注入行的用例，要么在真机跑出一条 judge/wrapup 注入行再下结论。
+
+> **`cancelled_at` 列语义（迁移 `0050`，issue #346）——用户消息的「删除标记」**：`timestamptz` **可空**，
+> `NULL` = 正常消息；非空 = 这句输入所属的 run **在起跑前就被停止**（一个字都没执行），值为打标记的时刻。
 >
-> * **Why a marker and not row deletion**: rows in this table are user-bubble anchors in the conversation stream DTO, and since #502 `content` is always an empty string (body text is only in the `transcript_rounds` ledger, see previous paragraph) ⇒ deleting the row = that sentence vanishes from the UI = user input is swallowed. The defect itself: that input lands in both `messages` and the ledger within the POST transaction (`sessions.js#appendUserInputTurn`, dedupKey `<sessionId>:input:<messageId>`); the run never started, but the next run’s context assembly will include it as-is ⇒ the model treats it as a “pending TODO” and redoes it (real-machine specimen: `sleep 240` was re-run, burning a full run for nothing).
-> * **Only one write point**: `sessions.js#stopSession` step 1, the CAS for “`queued` and lease not yet claimed ⇒ directly `finished` (`aborted` + `detail='cancelled_before_start'`)” — within the **same transaction**, predicate `run_id = <that run> AND role = 'user' AND cancelled_at IS NULL`. The `running → cancelling` path belongs to #278, **does not mark** (input already half-executed is not “not executed”). The `cancelled_at IS NULL` clause ⇒ idempotent: repeated stop does not refresh the timestamp to a new value.
-> * **Two read paths, two visibility levels** (the reason this column exists): engine-side `transcript-store.js#readRoundRows` **filters out** cancelled `:input:` rounds ⇒ in the model’s context this request never happened (`load()` and `loadRawRows()` share this filter; `loadByDedupKey()` **does not filter**, otherwise resending the same `messageId` would not be idempotent); UI-side (conversation stream DTO) does **not filter**, only carries `cancelled: true` on user messages ⇒ humans can still see what they said (front end renders with strikethrough + “cancelled” label).
-> * **Why a marker and not row deletion**: rows in this table are user-bubble anchors in the conversation stream DTO, and since #502 `content` is always an empty string (body text is only in the `transcript_rounds` ledger, see previous paragraph) ⇒ deleting the row = that sentence vanishes from the UI = user input is swallowed.
->   The defect itself: that input lands in both `messages` and the ledger within the POST transaction (`sessions.js#appendUserInputTurn`,
->   dedupKey `<sessionId>:input:<messageId>`); the run never started, but the next run’s context assembly will include it as-is
->   ⇒ the model treats it as a “pending TODO” and redoes it (real-machine specimen: `sleep 240` was re-run, burning a full run for nothing).
-> * **Only one write point**: `sessions.js#stopSession` step 1, the CAS for “`queued` and lease not yet claimed ⇒ directly `finished`
->   (`aborted` + `detail='cancelled_before_start'`)” — within the **same transaction**, predicate
->   `run_id = <that run> AND role = 'user' AND cancelled_at IS NULL`. The `running → cancelling` path belongs to #278,
->   **does not mark** (input already half-executed is not “not executed”). The `cancelled_at IS NULL` clause ⇒ idempotent: repeated stop does not
->   refresh the timestamp to a new value.
-> * **Two read paths, two visibility levels** (the reason this column exists): engine-side `transcript-store.js#readRoundRows` **filters out** marked
->   `:input:` rounds ⇒ in the model’s context this request never happened (`load()` and `loadRawRows()` share this filter;
->   `loadByDedupKey()` **does not filter**, otherwise resending the same `messageId` would not be idempotent); UI-side (conversation stream DTO) does not filter,
->   only carries `cancelled: true` on user messages ⇒ humans can still see what they said (front end renders with strikethrough + “cancelled (not executed)” label).
-> * **No backfill of existing rows** (existing rows are all `NULL` ⇒ historical behavior is byte-for-byte unchanged), **no DB CHECK** (“what counts as cancelled” is policy,
->   governed by that single write path; a CHECK makes it impossible on a real machine to construct an idempotent specimen of “repeated stop on the same run”, same 0048/0049 layering).
->   **This column is not written back to baseline `schema.sql`**: `migrate.js` records the baseline sha256, changing one byte = all existing databases fail with
->   `baseline checksum mismatch; refusing to start`.
+> * **为什么是标记而不是删行**：本表行是对话流 DTO 的 user 气泡锚点，而 #502 之后 `content` 恒空
+>   （正文只在 `transcript_rounds` 账本里，见上一段）⇒ 删行 = UI 上那句话凭空消失 = 吃掉用户资产。
+>   缺陷本身：那句输入在 POST 事务内就同时落了 `messages` 与账本（`sessions.js#appendUserInputTurn`，
+>   dedupKey `<sessionId>:input:<messageId>`），run 虽从未开始，下一个 run 组装上文时它照样在场
+>   ⇒ 模型把它当「还没做的待办」重做（真机标本：`sleep 240` 被重跑，白烧一次 run）。
+> * **写入点只有一处**：`sessions.js#stopSession` 第 1 步「`queued` 且租约未被领走 ⇒ 直接 `finished`
+>   （`aborted` + `detail='cancelled_before_start'`）」那条 CAS 的**同一事务**，谓词
+>   `run_id = <该 run> AND role = 'user' AND cancelled_at IS NULL`。`running → cancelling` 那条属 #278，
+>   **不打**（已经执行到一半的输入不是「未执行」）。带 `cancelled_at IS NULL` ⇒ 幂等：重复点停止不会
+>   把时间戳刷成新值。
+> * **两条读路，两种可见性**（本列存在的意义）：引擎侧 `transcript-store.js#readRoundRows` 把被标记的
+>   `:input:` 轮**过滤掉** ⇒ 模型的上文里这次请求从未发生（`load()` 与 `loadRawRows()` 共用这一个入口；
+>   `loadByDedupKey()` **不过滤**，否则重发同一 `messageId` 不再幂等）；界面侧（对话流 DTO）不过滤，
+>   只在 user 消息上带 `cancelled: true` ⇒ 人仍然看得见自己说过什么（前端渲染成删除线 + 「已取消（未执行）」）。
+> * **不回填存量行**（存量一律 `NULL` ⇒ 历史行为逐字不变）、**不写 DB CHECK**（「什么算被取消」是策略，
+>   归那条唯一写入路径；写了 CHECK 真机上就没法造「同一 run 重复停止」的幂等标本，与 0048/0049 同一分层）。
+>   本列**不回写 baseline `schema.sql`**：`migrate.js` 对 baseline 记 sha256，改一个字节 = 现存库全部
 >   `baseline checksum mismatch; refusing to start`。
 
-### 1.9 `port_allocations` — Port allocations (DB is the source of truth, Spec §8.1)
+### 1.9 `port_allocations` — 端口分配（DB 是真相，规格 §8.1）
 
-| Key field | Semantics |
+| 关键字段 | 语义 |
 |---|---|
-| `fde_id` | → `users.id`, the **FDE user** (forward-auth resolves `user_id` by preview-credential hash via `preview_grants`, then compares against this column, portal.md §2.7) |
-| `scope` / `run_id` | `scope` three-value `CHECK (scope IN ('project','run','fde'))` (the third value `fde` added by migration `0018`); `run_id` is non-null only when `scope='run'` |
-| `port` | Dev port inside the container; baseline’s `CHECK (port BETWEEN 4000 AND 4999)` **replaced by migration 0019 with a state-branching version**: active rows `BETWEEN 4000 AND 4999`, released rows unrestricted (port reclamation does not require the value to stay in range) |
-| `hostname` / `url` | Generated **from the same source as Traefik routing** by portal (Spec §8.1); the front end only displays/redirects `url`, never concatenates it (portal.md §4.7) |
-| `exposure` | `private` (default) / `org-visible` / `public` (Spec §6.5; non-admin requesting `public` is rejected, portal.md §4.7) |
-| `state` | State machine: see §2.2 |
+| `fde_id` | → `users.id`，**FDE 用户**（forward-auth 按预览凭证哈希查 `preview_grants` 解析 `user_id` 后与此列比对，portal.md §2.7；不解析 `cookie.sub`，旧口径作废） |
+| `scope` / `run_id` | `scope` 三值 `CHECK (scope IN ('project','run','fde'))`（第三值 `fde` 由迁移 `0018` 追加：FDE 主机级端口占用，`run_id` 恒 NULL）。条件约束 `CHECK ((scope='run') = (run_id IS NOT NULL))` **原样保留**：`run` 级必带 `run_id`，`project` / `fde` 级 `run_id` 必空（与 `fde` 行 `run_id` 恒 NULL 自洽）。⚠️ Q5 早期记「P1 先只做项目级，字段先行保留」（principles §4 Q5 倾向 (b)）；`fde` 值已由 0018 落地 |
+| `port` | 容器内 dev 端口，baseline 的 `CHECK (port BETWEEN 4000 AND 4999)` **已被迁移 0019 换成按状态分支**：活行 `BETWEEN 22000 AND 29999`（全局号池，#246），`state='released'` 行放宽到 `BETWEEN 4000 AND 29999` 以保留历史号码；原 3001 code-server / 3000 runner 内部 API 容器固定端口角色均已取消（规格 §12.3，issue #71 / issue #3 评论，决策者 2026-09）——容器平台通道零监听，不入表 |
+| `hostname` / `url` | 由 portal **与 Traefik 路由同源生成**（规格 §8.1）；前端只展示/跳转 `url`，永不拼接（portal.md §8-4） |
+| `exposure` | `private`（默认）/ `org-visible` / `public`（规格 §6.5；非 admin 申请 `public` 被拒，portal.md §4.7） |
+| `state` | 状态机见 §2.2 |
 
-**Uniqueness design (core of this table)**:
+**唯一性设计（本表核心）**：
 
-- `port_allocations_live_port_key`: partial unique index `(fde_id, port) WHERE state <> 'released'` — one port is unique within the same FDE container
-- `port_allocations_live_global_port_key` (**added by migration 0019**, #246): partial unique index `(port) WHERE state <> 'released'` — cross-FDE global uniqueness (two containers on the same host cannot share the same host-mapped port)
-- `port_allocations_live_hostname_key`: active hostname is globally unique — forward-auth queries by exact hostname match (portal.md §2.7)
-- `port_allocations_reaper_idx`: supports the reaper in reclaiming expired `released_at` entries (Spec §8.2).
+- `port_allocations_live_port_key`：部分唯一索引 `(fde_id, port) WHERE state <> 'released'`——同一 FDE 容器内一个端口同一时刻至多一条未释放分配；**并发申请靠它 + 事务兜底**（规格 §8.1），释放后端口可复用。
+- `port_allocations_live_global_port_key`（**迁移 0019 新增**，#246）：部分唯一索引 `(port) WHERE state <> 'released'`——端口在**全部活行范围内**唯一（跨 FDE 不重叠是硬不变式，由 DB 而非应用层保证）；`released` 行不占位 ⇒ 号码可回收复用。写侧 `ON CONFLICT` 仍需带谓词指向 `(fde_id, port)` 那条（同 FDE 幂等），跨 FDE 撞号则由本索引抛 `23505`。
+- `port_allocations_live_hostname_key`：活跃 hostname 全局唯一——forward-auth 按 hostname 精确查（portal.md §2.7 第 1 步），「路由表里没有 = 不可达」（原理二）。
+- `port_allocations_reaper_idx`：支撑 reaper 回收 `released_at` 过期项（规格 §8.2）。
 
-### 1.10 `transcript_rounds` — Layer 2: canonical messages
+### 1.10 `transcript_rounds` — 第②层：canonical 消息
 
-See §3. `UNIQUE(run_id, round)`. **`record` jsonb stores the full upstream RoundRecord verbatim, it is the complete source of truth** — store’s `load()` returns it as-is; the query side extracts only the fields it needs (principle: append-only, never mutate).
+见 §3。`UNIQUE(run_id, round)`。**`record` jsonb 存上游 RoundRecord 全量原样，是全量真相**——store 的 `load()` 原样返回它（resume / fold 的输入）；`messages` / `folded` / `folded_payload` 是**派生/加速列**，供 SQL 查询与 UI 使用（决策者 2026-09，D2' 对齐；上游 RoundRecord 形状见 runner-integration §9.1）。fold 只影响视图，**档案完整不删**（规格 §9.2）；fold 后原轮 `UPDATE`（`folded=true` + `folded_payload`），不插新行（runner-integration §9.3）。写入方 = portal internal 端点（`PUT .../transcript/rounds/:round`，按 round 幂等 + `dedupKey` 双保险）；runner 侧是 HTTP adapter 调用方，不直连 DB。
 
-**`append_seq` and same-round ordering (migration 0016, erix-agent 0.16.0)**: the same `(transcript_key, round)` may have multiple rows (CLI line-number reuse + concurrent append); `append_seq` is the monotonically increasing write sequence, **the only sort key for rows within the same round** (`ORDER BY append_seq`); consumers must not rely on insertion time or `ctid` to infer order — the DB is the source of truth, ordering can only be carried by a column, never assumed from the storage engine.
+**`append_seq` 与同 round 保序（迁移 0016，erix-agent 0.16.0）**：同一 `(transcript_key, round)` 可有多行（CLI 行号复用 + 引擎 `:resume` 补跑重落盘；session 行 `run_id IS NULL` 不受 `UNIQUE(run_id, round)` 限制）。`append_seq bigint`（默认 `nextval`）是**持久化追加序列**，新行由序列保证严格追加序；存量行按 `created_at, id` 确定性回填（历史行近似还原）。`load()` 契约要求按追加序返回同 round 记录（引擎不再二次排序），故 `getSessionTranscript` / legacy `getTranscript` 用 `ORDER BY round ASC, append_seq ASC`——不得依赖 `created_at`、执行计划或主键扫描顺序（真机已存在 `created_at` 完全相同的同轮行）。
 
 ### 1.11 快照表（run snapshot，crash-resume 的落点）**【已退役：迁移 `0041`，issue #640】**
 
