@@ -981,28 +981,28 @@ Primary key: `PRIMARY KEY (item_id, name)`. Additional `CHECK (kind <> 'secret' 
 
 **Who writes, who reads**: write = `portal/src/market.js`; read = `portal/src/secrets.js` (assembling the injection).
 
-### 1.45 `capability_param_values` — 参数槽的实际取值（issue #608，migration 0040/0042）
+### 1.45 `capability_param_values` — the actual values of parameter slots (issue #608, migration 0040/0042)
 
-**用途**：参数槽在某作用域（全局或某 FDE）的实际值。⚠ **最终列是 `value_plain` 明文**；`value_encrypted` 已由 `0042` 删除，**没有密文列**。
+**Purpose**: the actual value of a parameter slot in a given scope (global, or one FDE). ⚠ **the final column is `value_plain`, in plaintext**; `value_encrypted` was dropped by `0042`, there is **no ciphertext column**.
 
-**列定义**（0040 建、0042 改后的最终形态）：
+**Column definitions** (the final shape, created by 0040 and altered by 0042):
 
-| 列 | 类型 | 约束 | 说明 |
+| Column | Type | Constraint | Notes |
 |---|---|---|---|
-| `id` | `uuid` | `PRIMARY KEY DEFAULT gen_random_uuid()` | 值行 id |
-| `item_id` | `uuid` | `NOT NULL REFERENCES capability_items(id) ON DELETE CASCADE` | 所属能力 |
-| `name` | `text` | `NOT NULL` | 参数名（与 `item_id` 一起 FK 回 `capability_params`） |
-| `scope` | `text` | `NOT NULL CHECK (scope IN ('global','fde'))` | 作用域 |
-| `fde_id` | `uuid` | `REFERENCES users(id) ON DELETE CASCADE` | `scope='fde'` 才给 |
-| `value_plain` | `text` | `NOT NULL`（0042 加） | 明文值；0040 建时为 `value_encrypted bytea`，0042 `ADD value_plain` + `DROP value_encrypted` + `SET NOT NULL` |
-| `updated_by` | `uuid` | `REFERENCES users(id) ON DELETE SET NULL` | 改动人 |
-| `updated_at` | `timestamptz` | `NOT NULL DEFAULT now()` | 改时刻 |
+| `id` | `uuid` | `PRIMARY KEY DEFAULT gen_random_uuid()` | the value row's id |
+| `item_id` | `uuid` | `NOT NULL REFERENCES capability_items(id) ON DELETE CASCADE` | the capability it belongs to |
+| `name` | `text` | `NOT NULL` | the parameter name (together with `item_id` it is an FK back to `capability_params`) |
+| `scope` | `text` | `NOT NULL CHECK (scope IN ('global','fde'))` | the scope |
+| `fde_id` | `uuid` | `REFERENCES users(id) ON DELETE CASCADE` | only supplied when `scope='fde'` |
+| `value_plain` | `text` | `NOT NULL` (added by 0042) | the plaintext value; when 0040 created the table it was `value_encrypted bytea`, 0042 `ADD value_plain` + `DROP value_encrypted` + `SET NOT NULL` |
+| `updated_by` | `uuid` | `REFERENCES users(id) ON DELETE SET NULL` | who changed it |
+| `updated_at` | `timestamptz` | `NOT NULL DEFAULT now()` | when it was updated |
 
-其他约束：`FOREIGN KEY (item_id, name) REFERENCES capability_params(item_id, name) ON DELETE CASCADE`；`CHECK ((scope = 'fde') = (fde_id IS NOT NULL))`；partial 唯一索引 `capability_param_values_global_uq (item_id, name) WHERE scope = 'global'` 与 `capability_param_values_fde_uq (item_id, name, fde_id) WHERE scope = 'fde'`。
+Other constraints: `FOREIGN KEY (item_id, name) REFERENCES capability_params(item_id, name) ON DELETE CASCADE`; `CHECK ((scope = 'fde') = (fde_id IS NOT NULL))`; partial unique indexes `capability_param_values_global_uq (item_id, name) WHERE scope = 'global'` and `capability_param_values_fde_uq (item_id, name, fde_id) WHERE scope = 'fde'`.
 
-**值域 / 状态机**：`scope ∈ {global, fde}`，且与 `fde_id` 是否非空同真同假；「没有值」只能用「没有行」表达（明文拒空串）。无状态机。
+**Value domain / state machine**: `scope ∈ {global, fde}`, and it is true exactly when `fde_id` is non-NULL; "no value" can only be expressed as "no row" (the plaintext column rejects the empty string). No state machine.
 
-**谁写谁读**：写 = `portal/src/secrets.js` / `market.js`；读 = 注入装配时按 `(item_id, name, scope)` 取值。
+**Who writes, who reads**: write = `portal/src/secrets.js` / `market.js`; read = the value is fetched by `(item_id, name, scope)` while injections are assembled.
 
 ### 1.46 `platform_prompts` — 平台文案 / 提示词覆写（单行表）（issue #596，migration 0043）
 
