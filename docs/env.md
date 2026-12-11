@@ -574,41 +574,41 @@ Note for the ops session: if the ops/agent session on the target environment is 
 
 > The parameters in the table above that carry `⚠️` semantics (capacity, the back-pressure thresholds, the spool quota etc.) keep the current inclination values from runner-integration.md §15; **no new number was invented**; before implementation the decision-maker reviews them against §9/runbook.
 
-### 11.2 DB 运行时参数（连接池 / statement / lock 超时）
+### 11.2 DB runtime parameters (connection pool / statement / lock timeouts)
 
-> 中心 DB 是全平台单点（规格 §14）；以下参数是「DB 抖动不把慢查询/死锁放大成平台级故障」的 P1 基线。**DB 侧**参数以 `station_portal` 运行时角色（model.md §3）在 `ALTER ROLE ... SET` 或每连接 `SET` 下发；**portal 侧**连接池参数在 portal 配置下发。
+> The central DB is a single point for the whole platform (spec §14); the parameters below are the P1 baseline for making sure DB jitter does not amplify slow queries / deadlocks into a platform-level failure. The **DB-side** parameters are issued under the `station_portal` runtime role (model.md §3) with `ALTER ROLE ... SET` or a per-connection `SET`; the **portal-side** connection-pool parameters are issued through the portal configuration.
 
-| 参数 | 默认值 | 单位 | 上限 | 配置来源 | 超时/错误表现 | 监控指标 |
+| Parameter | Default | Unit | Ceiling | Configuration source | Timeout / error behaviour | Monitoring metric |
 |---|---|---|---|---|---|---|
-| portal → DB 连接池大小 | 20 | 连接 | 与 DB `max_connections` 匹配（默认 100，预留运维连接） | portal 配置 | 池耗尽 → 等待队列 / 请求 `503`；internal 通道 5xx 由 agentd 无限退避重试兜底（runner §4.5） | 池使用率、等待时长 |
-| DB `statement_timeout` | 30 | s | — | `ALTER ROLE station_portal SET statement_timeout`（或每连接） | 超时 → `57014 query_canceled` → 该事务失败回滚 → portal `5xx`（可重试） | 慢查询数、被取消查询数 |
-| DB `lock_timeout` | 10 | s | — | 同上 | 等锁超时 → `55P03 lock_not_available` → 事务回滚（不阻塞死等） | 锁等待次数、锁等待时长 |
-| DB `idle_in_transaction_session_timeout` | 60 | s | — | 同上 | 超时 → 会话被终止（`25P03` / 连接断开）→ 应用层重试 | 空闲事务会话数、被终止会话数 |
-| DB `max_connections` | 100 | 连接 | 按内存/规模评估 | postgres 容器参数（`postgresql.conf` / command） | 超限 → 新连接拒绝（`53300 too_many_connections`） | 连接数 / 上限 |
+| portal → DB connection pool size | 20 | connections | matched to DB `max_connections` (default 100, with ops connections reserved) | portal configuration | pool exhausted ⇒ waiting queue / request `503`; 5xx on the internal channel is covered by agentd's unbounded back-off retries (runner §4.5) | pool utilisation, wait duration |
+| DB `statement_timeout` | 30 | s | — | `ALTER ROLE station_portal SET statement_timeout` (or per connection) | timeout → `57014 query_canceled` → that transaction fails and rolls back → portal `5xx` (retryable) | slow queries, cancelled queries |
+| DB `lock_timeout` | 10 | s | — | same as above | the lock wait times out → `55P03 lock_not_available` → transaction rollback (no blocking dead wait) | number of lock waits, lock wait duration |
+| DB `idle_in_transaction_session_timeout` | 60 | s | — | same as above | timeout → the session is terminated (`25P03` / the connection drops) → the application layer retries | idle-in-transaction sessions, terminated sessions |
+| DB `max_connections` | 100 | connections | assessed against memory / scale | the postgres container parameter (`postgresql.conf` / command) | over the limit ⇒ new connections refused (`53300 too_many_connections`) | connections / the ceiling |
 
-### 11.3 时间权威来源（统一口径）
+### 11.3 The authoritative source of time (a unified stance)
 
-- **所有平台时间戳一律 UTC**（ISO 8601 `…Z`；schema.sql 全部 `timestamptz`，portal.md §0）。
-- **权威时钟 = DB `now()`**（station-db 的 PostgreSQL 时钟）：portal 落库的 `seq` 分配、`created_at` / `lease_until` / `released_at` / `claimed_at` 等一律以 DB `now()`（`DEFAULT now()` 已落 schema.sql）为准；租约、reaper、对账、记账（`day` 按 UTC 日历日）全部以 DB 时钟为准。
-- **worker/agentd 上报的事件 `ts` 仅作展示**：它记录「事件在容器内产生的时刻」，**不参与** seq 排序、租约判定、reaper、对账。权威时序恒为 DB 侧 `now()` 分配的 `seq` / 时间列。
-- **时钟漂移对账**：reconciler/定时任务比对「宿主时钟 ↔ DB 时钟 ↔ 容器上报 `ts`」的漂移，超阈值（如 30s）告警（告警通道为 P2 延后事项，但状态落库可查）。
+- **All platform timestamps are UTC, no exceptions** (ISO 8601 `…Z`; schema.sql uses `timestamptz` throughout, portal.md §0).
+- **The authoritative clock = DB `now()`** (the PostgreSQL clock of station-db): the `seq` allocation and `created_at` / `lease_until` / `released_at` / `claimed_at` that portal writes are all governed by DB `now()` (`DEFAULT now()` is already landed in schema.sql); leases, the reaper, reconciliation and accounting (`day` by the UTC calendar day) all follow the DB clock.
+- **The `ts` of events reported by worker/agentd is for display only**: it records “the moment the event was produced inside the container” and **does not take part** in seq ordering, lease judgement, the reaper, or reconciliation. The authoritative ordering is always the `seq` / time columns assigned by `now()` on the DB side.
+- **Clock-drift reconciliation**: the reconciler / scheduled tasks compare the drift between “the host clock ↔ the DB clock ↔ the `ts` reported by containers” and alert past a threshold (e.g. 30s) (the alert channel is a P2 deferred item, but the state is stored in the DB and can be queried).
 
-### 11.4 日志位置与轮转
+### 11.4 Log locations and rotation
 
-| 组件 | 位置 | 轮转 |
+| Component | Location | Rotation |
 |---|---|---|
-| portal | `docker logs station-portal`（json-file driver） | docker json-file `max-size` + `max-file`（如 `10m` / `3`） |
-| station-db | `docker logs station-db`（postgres 默认 stderr） | 同上 |
-| Traefik | access log → `/docker/station-edge/logs/`（文件）+ 容器 stdout | 文件由 host `logrotate` 轮转（`daily` + `compress` + `rotate 7`）；stdout 由 docker json-file |
+| portal | `docker logs station-portal` (the json-file driver) | docker json-file `max-size` + `max-file` (e.g. `10m` / `3`) |
+| station-db | `docker logs station-db` (postgres defaults to stderr) | same as above |
+| Traefik | access log → `/docker/station-edge/logs/` (files) + container stdout | the files are rotated by the host's `logrotate` (`daily` + `compress` + `rotate 7`); stdout by docker json-file |
 | socket-proxy | `docker logs station-docker-proxy` | json-file `max-size`/`max-file` |
-| FDE 容器（agentd/worker） | `docker logs fde-<name>`（agentd 单行 JSON 统一输出，runner §14） | 同上 |
-| 排障真相 | 事件/工具调用/judge/审批/用量/审计在 DB（原理三），日志只是**原始**记录、**不作审计依据**（topology §5.2） | — |
+| the FDE containers (agentd/worker) | `docker logs fde-<name>` (agentd emits single-line JSON uniformly, runner §14) | same as above |
+| The troubleshooting truth | events / tool calls / judge / approvals / usage / audits live in the DB (principle three); the logs are only **raw** records and **are not an audit basis** (topology §5.2) | — |
 
-> 日志轮转的 `max-size`/`max-file` 与 `logrotate` 周期为运维约定（⚠️ 待决策者确认具体数值）；本文只定「位置 + 必须轮转 + 日志≠审计」三点，不虚构轮转数值。docker daemon 级 `log-driver`/`log-opts` 由 `deploy/` 的 daemon.json 或 compose `logging:` 段设置（deploy-contract.md §2）。
+> The `max-size`/`max-file` of log rotation and the `logrotate` cadence are an operational agreement (⚠️ the concrete numbers await the decision-maker's confirmation); this document fixes only the three points “the location + rotation is mandatory + logs ≠ audit” and invents no rotation numbers. The docker daemon-level `log-driver`/`log-opts` are set by the daemon.json under `deploy/` or the `logging:` section of compose (deploy-contract.md §2).
 
 ---
 
-## 附录 A：⚠️ 待决策者确认清单（设计侧）
+## Appendix A: ⚠️ checklist awaiting the decision-maker’s confirmation (the design side)
 
 > 设计侧问题：与环境无关，需要决策者拍板；不定则对应 deploy 变量无法最终定值。
 
