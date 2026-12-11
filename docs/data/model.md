@@ -822,26 +822,26 @@ The orchestration is interruptible and resumable; after a process restart it kee
 
 **Who writes, who reads**: write = `portal/src/portalloc.js` / `portal/src/materializer.js` (the heartbeat lands observations); read = `portal/src/routesdrift.js` (route-drift reconciliation).
 
-### 1.38 `preview_miss_stats` — 预览未命中的按天计数（issue #366，migration 0023）
+### 1.38 `preview_miss_stats` — per-day counts of preview misses (issue #366, migration 0023)
 
-**用途**：记录预览里「点了但不该被预览」的文件类型，按 `(kind, ext, day)` 聚合，回答「哪类文件在被点」。
+**Purpose**: records the file types in the preview that were "clicked but should not have been previewed", aggregated by `(kind, ext, day)`, answering "which kinds of files are being clicked".
 
-**列定义**：
+**Column definitions**:
 
-| 列 | 类型 | 约束 | 说明 |
+| Column | Type | Constraint | Notes |
 |---|---|---|---|
-| `kind` | `text` | `NOT NULL CHECK (kind IN ('binary', 'too_large'))` | `binary` = 415 `unsupported_file_type`；`too_large` = 413 `file_too_large` |
-| `ext` | `text` | `NOT NULL` | 归一化小写扩展名（无点；无扩展名 / 不可识别为 `''`） |
-| `day` | `date` | `NOT NULL` | 按天聚合（写侧 `current_date` 归一） |
-| `hits` | `bigint` | `NOT NULL DEFAULT 0` | 当日命中数 |
-| `last_user_id` | `uuid` | `REFERENCES users(id) ON DELETE SET NULL` | 当日最后一次点击者（注销不挡计数） |
-| `created_at` / `last_seen_at` | `timestamptz` | `NOT NULL DEFAULT now()` | 建行 / 最近见到时刻 |
+| `kind` | `text` | `NOT NULL CHECK (kind IN ('binary', 'too_large'))` | `binary` = 415 `unsupported_file_type`; `too_large` = 413 `file_too_large` |
+| `ext` | `text` | `NOT NULL` | normalized lowercase extension (no dot; no extension / unrecognizable is `''`) |
+| `day` | `date` | `NOT NULL` | aggregated per day (normalized by `current_date` on the write side) |
+| `hits` | `bigint` | `NOT NULL DEFAULT 0` | hit count for that day |
+| `last_user_id` | `uuid` | `REFERENCES users(id) ON DELETE SET NULL` | who clicked last that day (account deletion does not block the counting) |
+| `created_at` / `last_seen_at` | `timestamptz` | `NOT NULL DEFAULT now()` | row creation / most recently seen time |
 
-主键：`PRIMARY KEY (kind, ext, day)`。
+Primary key: `PRIMARY KEY (kind, ext, day)`.
 
-**值域 / 状态机**：`kind` 二值 `binary` / `too_large`；`ext` 允许 `''`。无状态机。
+**Value domain / state machine**: `kind` is two-valued, `binary` / `too_large`; `ext` allows `''`. No state machine.
 
-**谁写谁读**：写 = `portal/src/previewmiss.js`（点中即按 `(kind, ext, day)` 累加 `hits`）；读 = 管理台按窗口求和。
+**Who writes, who reads**: write = `portal/src/previewmiss.js` (a click increments `hits` for its `(kind, ext, day)`); read = the admin console summing over a window.
 
 ### 1.39 `upload_settings` — 文件上传大小上限（单行表）（issue #485，migration 0036）
 
