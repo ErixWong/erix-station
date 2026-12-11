@@ -1,6 +1,6 @@
-> **Language:** English · [简体中文](AGENTS.zh.md)
-
 # erix-station — Project AGENTS.md
+
+> **Language:** English · [简体中文](AGENTS.zh.md)
 
 > Project-specific rules; shared conventions live in `~/projects/AGENTS.md` (global). This file ships with the repo.
 > Remote `https://github.com/ErixWong/erix-station.git` (public); **issues / PRs live on GitHub**, not Gitea.

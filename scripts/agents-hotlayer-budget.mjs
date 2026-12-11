@@ -28,8 +28,12 @@ const BANNED = [
   },
   {
     name: 'hand-copied-suite-count',
-    // 中文分支保留；英文分支：a/b 计数、suite|test|case|spec 邻近大数、大数+tests/cases/specs
-    re: /(2\d{3}\s*\/\s*2\d{3}|\d{3,}\s*\/\s*\d{3,}|项数\s*[:=]\s*\d{3,}|测试\s*\d{3,}\s*(项|条|个)|(suite|test|case|spec)s?[^\n]{0,16}\d{3,}|\d{3,}\s+(tests?|cases?|specs?))/i,
+    // 中文分支保留；英文分支只认**明确在计数**的形状：
+    //   - `2\d{3} / \d{3,}` 是套件计数形态（2136 / 2132），不写成 `\d{3,} / \d{3,}`——后者会把
+    //     **权限的成对写法** `0755 / 0644` 也报成手抄计数（假阳性）；
+    //   - `suite|test|case|spec` 必须紧跟计数词或直接跟数字，不写 `[^\n]{0,16}` 这种滑窗——
+    //     否则「cases where 1024 bytes matter」这类散文会被误报。
+    re: /(2\d{3}\s*\/\s*2\d{3}|2\d{3}\s*\/\s*\d{3,}|项数\s*[:=]\s*\d{3,}|测试\s*\d{3,}\s*(项|条|个)|(suite|test|case|spec)s?\s*(counts?|:|=|is|of|total|passed|failed|pass)?\s*\d{3,}|\d{3,}\s+(tests?|cases?|specs?))/i,
     hint: '门禁现价由 docs/ops/ci-release.md §1 单独持有，热层只放指针',
   },
   {
@@ -73,6 +77,7 @@ function selfTest() {
     ['1200 tests in the suite', 'hand-copied-suite-count'],
     ['the test suite has 2132 cases', 'hand-copied-suite-count'],
     ['the gateway exposes 28 tools', 'hand-copied-tool-count'],
+    ['suite: 2136 passing', 'hand-copied-suite-count'],
     // 反向：这些必须**不**被抓
     ['- pin 以 `package.json` 的 `erix-agent` 字段现读为准，本页不写死版本号', null],
     ['门禁现价由 `docs/ops/ci-release.md` §1 单独持有', null],
@@ -83,6 +88,9 @@ function selfTest() {
     ['listen on 9443 and 9444', null],
     ['use chmod 0700 for keys', null],
     ['released 2026-11-25, no version pinned here', null],
+    // 假阳性哨兵（#1026 主 agent 复核发现：宽分支会把这两种合法写法报成手抄计数）
+    ['modes 0755 / 0644', null],
+    ['cases where 1024 bytes matter', null],
   ];
   let red = 0;
   for (const [line, want] of cases) {
