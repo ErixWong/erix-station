@@ -283,7 +283,7 @@ See §3. Append-only; `seq` is assigned by the portal at write time from `chat_s
 > **Event ordering and attempt semantics (issue #8)**: `seq` is only a **replay cursor** (session-global, assigned in arrival order, strictly increasing; **since #502 gaps are allowed**, see below), **not** the logical order within a run; the logical order is encoded by `client_event_id`'s `(attempt, counter)`. The attempt component means that a new worker's counter resetting to zero after re-claim cannot collide with an old attempt's `client_event_id`. Out-of-order **arrival** does not affect correctness (per-event idempotence + self-containment); strict increase holds only for the `seq` cursor. See runner-integration §7.3/§7.5 for details.
 >
 > **After #502 'no holes' no longer holds; gaps are legal** (two sources: ① the stream tier does not assign `seq`; ② the write loop dropped
-> the 'SELECT first to check for duplicates, then INSERT' pre-check, so a duplicate delivery burns a few `seq` values and is then dropped by `ON CONFLICT DO NOTHING`).
+> the 'first `SELECT` to check for duplicates, then INSERT' pre-check, so a duplicate delivery burns a few `seq` values and is then dropped by `ON CONFLICT DO NOTHING`).
 > `chat_sessions.last_seq` stays monotonic as before, `UNIQUE(session_id, seq)` still backs it, and **clients must not treat a gap as a reconnect trigger**
 > (this #25 ruling was already in place before, and now it is an even harder fact).
 
