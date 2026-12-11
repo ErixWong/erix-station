@@ -1040,196 +1040,196 @@ Other constraints: `FOREIGN KEY (item_id, name) REFERENCES capability_params(ite
 
 **Who writes, who reads**: write = `portal/src/cli.js` / `portal/src/http.js`; read = `portal/src/preview.js` and the other consumers.
 
-### 1.48 `transcript_recovery_rows` — transcript 恢复行的落库（issue #500，migration 0038）
+### 1.48 `transcript_recovery_rows` — persisted transcript recovery rows (issue #500, migration 0038)
 
-**用途**：引擎 recovery 事件的落库行（session 作用域），供崩溃恢复重放。
+**Purpose**: the persisted rows of engine recovery events (session-scoped), replayed on crash recovery.
 
-**列定义**：
+**Column definitions**:
 
-| 列 | 类型 | 约束 | 说明 |
+| Column | Type | Constraint | Notes |
 |---|---|---|---|
-| `transcript_key` | `text` | `NOT NULL` | 引擎 store key = `sessionId`（只有 session 语义，无 run 作用域） |
-| `dedup_key` | `text` | `NOT NULL CHECK (length(dedup_key) <= 255)` | 事件键 `<runId>:engine:round:<n>:recovery:<event>:<判别子>` |
-| `round` | `integer` | `NOT NULL CHECK (round >= 0)` | 事件所属轮号 |
-| `record` | `jsonb` | `NOT NULL` | 引擎 record 原样（不剥字段） |
-| `append_seq` | `bigserial` | `NOT NULL` | 持久化追加序（排序唯一真相） |
+| `transcript_key` | `text` | `NOT NULL` | engine store key = `sessionId` (session semantics only, no run scope) |
+| `dedup_key` | `text` | `NOT NULL CHECK (length(dedup_key) <= 255)` | event key `<runId>:engine:round:<n>:recovery:<event>:<discriminator>` |
+| `round` | `integer` | `NOT NULL CHECK (round >= 0)` | the round number the event belongs to |
+| `record` | `jsonb` | `NOT NULL` | the engine record verbatim (no fields stripped) |
+| `append_seq` | `bigserial` | `NOT NULL` | durable append sequence (the sole source of truth for ordering) |
 
-主键：`PRIMARY KEY (transcript_key, dedup_key)`。
+Primary key: `PRIMARY KEY (transcript_key, dedup_key)`.
 
-**值域 / 状态机**：`round ≥ 0`；`dedup_key` ≤ 255 字符；`append_seq` 单调递增（排序真相）。无状态机。
+**Value domain / state machine**: `round ≥ 0`; `dedup_key` ≤ 255 characters; `append_seq` increases monotonically (the ordering truth). No state machine.
 
-**谁写谁读**：写 = `portal/src/transcript-store.js`（引擎 recovery 落行）；读 = 恢复重放时同一模块按 `append_seq` 有序读。
+**Who writes, who reads**: write = `portal/src/transcript-store.js` (persisting engine recovery rows); read = during recovery replay, the same module reads them in `append_seq` order.
 
 
-### 1.49 `session_coach` — 会话级教练状态（issue #974，migration 0051）
+### 1.49 `session_coach` — session-level coach state (issue #974, migration 0051)
 
-**用途**：进度教练（会话空闲时让独立判官看一眼「还差什么」，还差就把下一步投回会话）的会话级状态。**一行一会话，且只在用户第一次打开开关时创建**——**没有行 ⇒ 所有读侧按「关」处理**。形状照 `queued_inputs`。与 `chat_sessions` 分表：baseline 冻结，且教练是**可选状态**而非会话固有属性。设计见 `docs/design/coach.md` §3。
+**Purpose**: session-level state for the progress coach (when a session is idle, an independent judge takes one look at "what is still missing", and if something is, the next step is posted back into the session). **One row per session, created only when the user turns the switch on for the first time** — **no row ⇒ every read side treats it as "off"**. The shape follows `queued_inputs`. It is a separate table from `chat_sessions`: the baseline is frozen, and the coach is **optional state rather than an inherent session attribute**. Design: `docs/design/coach.md` §3.
 
-**关键字段语义**：
+**Key field semantics**:
 
-- `enabled` / `disabled_reason`：`CHECK ((enabled) = (disabled_reason IS NULL))`——开 ⇒ 必无原因、关 ⇒ 必有原因；「既没开又没原因」的初始态不可表示。
-- `interval_ms`：基础间隔（毫秒），`CHECK` 限 5 分钟 … 4 小时；生效间隔由纯逻辑层 `effectiveIntervalMs` 按退避翻倍，封顶 4×。
-- `nudge_count`：连续 `CONTINUE` 计数（退避与「连续 6 次升级」都用它）；`fail_count`：连续「判定/投递失败」计数（任一成功判定归零）。
-- **四个时间戳是四件事，不可混用**：`ticked_at`=调度水位线（循环最近一次**评估**，每拍都写，健康判定看它）；`checked_at`=判定水位线（最近一次**成功判出结果**，别拿它判健康）；`nudged_at`=最后一次真的投了督促；`judging_at`=单飞租约（判定在飞，TTL 5 分钟）。
-- `nudged_day` / `nudged_day_count`：会话当日**实际投递**计数（UTC+8 的桶）；日上限会话 20 / 用户 60，超了停到明天、**不关**。
-- `last_verdict` / `last_advice` / `last_error`：最近一次判定结果、那一句建议（≤500 字）、失败的一句话（面板可见，不许静默）。
+- `enabled` / `disabled_reason`: `CHECK ((enabled) = (disabled_reason IS NULL))` — on ⇒ there must be no reason, off ⇒ there must be one; the initial state "neither on nor with a reason" is unrepresentable.
+- `interval_ms`: the base interval in milliseconds, `CHECK`-bounded to 5 minutes … 4 hours; the effective interval is doubled per backoff by the pure-logic layer `effectiveIntervalMs`, capped at 4×.
+- `nudge_count`: the consecutive-`CONTINUE` counter (used by both the backoff and the "6 in a row ⇒ escalate" rule); `fail_count`: the consecutive "judgment/delivery failure" counter (any successful judgment resets it to zero).
+- **the four timestamps are four different things and must not be conflated**: `ticked_at` = the scheduling watermark (the loop's latest **evaluation**, written on every tick; health is judged by it); `checked_at` = the judgment watermark (the last time a judgment **succeeded with a verdict**; never judge health by it); `nudged_at` = the last time a nudge was actually delivered; `judging_at` = the single-flight lease (a judgment in flight, TTL 5 minutes).
+- `nudged_day` / `nudged_day_count`: the session's **actually delivered** nudge count for the day (a UTC+8 bucket); the daily caps are 20 per session / 60 per user — over the cap it pauses until tomorrow and **does not turn off**.
+- `last_verdict` / `last_advice` / `last_error`: the latest judgment verdict, that one advice sentence (≤500 characters), and a one-line failure message (visible in the panel; silence is not allowed).
 
-**值域 / 状态机**：
+**Value domain / state machine**:
 
-- `last_verdict` ∈ (`done` / `continue` / `blocked` / `unclassified`)；`unclassified` = 判官输出无法机械解析（协议行缺失）。
-- `disabled_reason` ∈ (`user_off` / `done` / `blocked` / `escalated` / `user_stop` / `degraded` / `archived`)：分别为「用户手动关 / 判 DONE 自动关 / 判 BLOCKED 自动关 / 连续 6 次升级自动关 / 用户按停止 / 判定不可用自动关 / 会话归档顺手关」。开关态转换由应用层执行，DB 层用上述两个 CHECK + `enabled⟺disabled_reason IS NULL` 限定合法组合。
-- 派生的对外 `state`（`off` / `done` / `blocked` / `escalated` / `user_stop` / `archived` / `degraded` / `checking` / `waiting` / `due`）不落库，由 `portal/src/coach.js#deriveCoachState` 按设计稿 §11 优先级派生（面板与 API 都读它）。
+- `last_verdict` ∈ (`done` / `continue` / `blocked` / `unclassified`); `unclassified` = the judge's output could not be parsed mechanically (the protocol line is missing).
+- `disabled_reason` ∈ (`user_off` / `done` / `blocked` / `escalated` / `user_stop` / `degraded` / `archived`): respectively "user turned it off manually / auto-off after a DONE verdict / auto-off after a BLOCKED verdict / auto-off after escalating 6 in a row / the user pressed stop / auto-off because judging is unavailable / turned off in passing when the session was archived". On/off transitions are executed by the application layer; the DB layer confines the combinations to legal ones with the two CHECKs above plus `enabled⟺disabled_reason IS NULL`.
+- the derived outward-facing `state` (`off` / `done` / `blocked` / `escalated` / `user_stop` / `archived` / `degraded` / `checking` / `waiting` / `due`) is not persisted; it is derived by `portal/src/coach.js#deriveCoachState` per the priority order of design doc §11 (both the panel and the API read it).
 
-**谁写谁读**：写 = `portal/src/coach.js` 的循环与 `PUT`/`check` 路由（S2/S3 接线；本表首次武装由用户开开关时 INSERT）；读 = 教练循环候选查询（`enabled` 部分索引 `session_coach_enabled_idx`）、面板状态派生、以及 §11 的唯一派生函数。
+**Who writes, who reads**: write = the loop in `portal/src/coach.js` plus the `PUT`/`check` routes (S2/S3 wiring; this table's first arming is an INSERT when the user turns the switch on); read = the coach loop's candidate query (the `enabled` partial index `session_coach_enabled_idx`), panel state derivation, and §11's single derivation function.
 
 
 ---
 
-## 2. 状态机
+## 2. State machines
 
-> 验收锚点：**每个状态都列出产生方与消费方**。转换由应用层执行，DB 层用 CHECK 限定取值集合；「非法转换」的强制在应用层（portal / runner 各自只写自己负责的转换，见各表「写入方」）。
+> Acceptance anchor: **every state lists its producer and its consumer**. Transitions are executed by the application layer, and the DB layer confines the value set with CHECKs; "illegal transition" enforcement lives in the application layer (portal / runner each write only the transitions they own, see each table's "who writes").
 
 ### 2.1 `runs.status`
 
 ```
-                 ┌──────────┐  停止：未开始 ⇒ portal 直接终态  ┌──────────┐
-                 │  queued  │ ───────────────────────────▶ │ finished │（termination.reason='aborted'，
-                 └────┬─────┘   （#277：同时 run_queue → cancelled）│ detail='cancelled_before_start'）
-        runner 领取/开始│                                        └──────────┘
-                 ┌────▼─────┐   POST /stop（cancel_requested）
+                 ┌──────────┐  stop: never started ⇒ portal writes the terminal state directly  ┌──────────┐
+                 │  queued  │ ───────────────────────────▶ │ finished │ (termination.reason='aborted',
+                 └────┬─────┘   (#277: run_queue → cancelled at the same time) │ detail='cancelled_before_start')
+        runner claims/starts │                                        └──────────┘
+                 ┌────▼─────┐   POST /stop (cancel_requested)
                  │ running  │ ─────────────────────────────▶ cancelling  ──┐
-                 └────┬─────┘   （已执行过，等 worker 报终态；A2：不回 running）│
-        run_end 正常  │  异常（persistence_failed 重试耗尽 / rate_limited / max_attempts_exceeded；`checkpoint_failed` 已于 #640 退役）
-                 ┌────▼────┐   ┌────────┐                        worker abort 后 U2 收敛 ─┤
+                 └────┬─────┘   (already executed, waiting for the worker to report its terminal state; A2: never back to running) │
+        run_end normal  │  abnormal (persistence_failed retries exhausted / rate_limited / max_attempts_exceeded; `checkpoint_failed` retired since #640)
+                 ┌────▼────┐   ┌────────┐                        U2 convergence after worker abort ─┤
                  │ finished│   │ failed │                             → finished / failed
                  └─────────┘   └────────┘
-   cancelling 口径（#277 收紧）：**已执行过（被 worker 领起过）、正在等 worker 报终态**；从未执行的 run 被停止不进本态（见 §2.1 表 `queued` 行）
-   cancelling 收敛：runner 终止后 → finished（termination.reason='aborted'）或 failed
-   （崩溃 ≠ 直接终态：worker/agentd 崩 → §2.8 崩溃恢复，attempts 内 re-claim 续跑）
-   （例外 A2：容器已死 + cancelling → portal（reaper）收敛 finished/aborted，绝不回 pending 续跑）
+   cancelling semantics (#277 tightened): **already executed (once claimed by a worker), now waiting for the worker to report its terminal state**; a run that was never executed does not enter this state when stopped (see the `queued` row of the §2.1 table)
+   cancelling convergence: after the runner terminates → finished (termination.reason='aborted') or failed
+   (a crash ≠ an immediate terminal state: worker/agentd crash → §2.8 crash recovery, re-claim and continue within attempts)
+   (exception A2: container already dead + cancelling → portal (reaper) converges to finished/aborted, never back to pending to continue)
 ```
 
-> UI 上「已取消」是**宿主展示态**：由 `cancel_requested_at` + `termination.reason='aborted'` 推导，不是独立的引擎 termination 值（当前引擎 reason 集合见 §1.7）。
+> In the UI, "cancelled" is a **host-side display state**: derived from `cancel_requested_at` + `termination.reason='aborted'`, not an independent engine termination value (for the engine's current reason set see §1.7).
 
-| 状态 | 产生方 | 消费方 |
+| State | Producer | Consumer |
 |---|---|---|
-| `queued` | portal：`POST /api/sessions/:id/messages` 创建 run（portal.md §4.3） | agentd：claim 领取并开始（→ `running`，经 internal API，portal.md §9）；portal：stop 端点（**#277：未开始就被停止 → 直接 `finished`（`aborted` + `detail='cancelled_before_start'`）+ 同事务 `run_queue` 出队，不再进 `cancelling`，**且同事务给该 run 的 `role='user'` 消息打「删除标记」`messages.cancelled_at`（#346：引擎侧不再把它当待办重做，UI 仍看得见）****，portal.md §4.5）、`runs_one_active_per_session` 约束 |
-| `running` | agentd 上报 `markRunState`（规格 §9.3），**portal 落库**（D1'） | portal：SSE 状态展示、`GET /api/runs/:id`；FDE：stop / 审批操作的前置状态 |
-| `cancelling` | portal：`POST /api/sessions/:id/stop` 写 `cancel_requested_at` + 状态（portal.md §4.5）——**仅从 `running` 进入**（#277 收紧：本态含义是「已执行过、正在等 worker 报终态」，未开始的 run 不走本态） | agentd：SSE `stop_request`（主）/ 心跳 `stop_run_ids`（兜底）收到后 abort worker（runner-integration §4.3/§10）；portal：SSE 展示「停止中」 |
-| `finished`（终态） | worker 跑完上报 → agentd 经 internal API 提交终态载荷（含 `termination` / `usage` 汇总，portal.md §5.3-13 / §9），**portal 收敛落库** | portal：消息落 `messages`、用量记 `usage_ledger`、run 级端口释放（→ `released`）；UI：展示 |
-| `failed`（终态） | **仅终态、不可回退（A5 定稿）**：attempt 级失败**绝不**写 `runs.status='failed'`（记入 `run_queue.attempts` + `audit_log`，`runs.status` 保持 `queued/running`）；`failed` 只由**非重试性错误**（`checkpoint_failed` 重试耗尽 / `rate_limited`）或崩溃循环耗尽（`max_attempts_exceeded`）产生（§2.8/§2.9） | portal：错误展示与通知（规格 §14 长任务通知）、用量/端口收尾；FDE：可手动重新提交（新 run，非自动 resume） |
+| `queued` | portal: `POST /api/sessions/:id/messages` creates the run (portal.md §4.3) | agentd: claim picks it up and starts it (→ `running`, via the internal API, portal.md §9); portal: the stop endpoint (**#277: stopped before it ever started → straight to `finished` (`aborted` + `detail='cancelled_before_start'`) + `run_queue` dequeue in the same transaction, no longer entering `cancelling`, **and in that same transaction the `role='user'` messages of this run get the deletion marker `messages.cancelled_at` (#346: the engine side no longer redoes them as pending work, the UI still shows them)****, portal.md §4.5), the `runs_one_active_per_session` constraint |
+| `running` | agentd reports `markRunState` (spec §9.3), **portal persists it** (D1') | portal: SSE status display, `GET /api/runs/:id`; FDE: the pre-state for stop / approval operations |
+| `cancelling` | portal: `POST /api/sessions/:id/stop` writes `cancel_requested_at` + the state (portal.md §4.5) — **entered only from `running`** (#277 tightened: this state means "already executed, waiting for the worker to report its terminal state"; a run that never started does not go through it) | agentd: on receiving SSE `stop_request` (primary) / the heartbeat's `stop_run_ids` (fallback) it aborts the worker (runner-integration §4.3/§10); portal: SSE shows "stopping" |
+| `finished` (terminal state) | the worker finishes and reports → agentd submits the terminal payload via the internal API (carrying the `termination` / `usage` summaries, portal.md §5.3-13 / §9), **portal converges and persists it** | portal: messages land in `messages`, usage is recorded in `usage_ledger`, run-scoped ports are released (→ `released`); UI: display |
+| `failed` (terminal state) | **terminal only, no rollback (A5 final)**: attempt-level failures **never** write `runs.status='failed'` (they are recorded in `run_queue.attempts` + `audit_log`, and `runs.status` stays `queued/running`); `failed` is produced only by **non-retryable errors** (`checkpoint_failed` retries exhausted / `rate_limited`) or an exhausted crash loop (`max_attempts_exceeded`) (§2.8/§2.9) | portal: error display and notification (spec §14 long-task notifications), usage/port wrap-up; FDE: may resubmit manually (a new run, not an automatic resume) |
 
-> 终态不可再变（无产生新状态的出边）；`cancelling` 的收敛者**恒为 runner**，**唯一例外**是「容器已死（心跳 3 次丢失）且租约过期」——此时 runner 已不存在，由 portal（reaper）收敛 `finished`（`termination.reason='aborted'`，A2），不留悬挂 `cancelling`。
+> A terminal state can never change again (no outgoing edges that produce a new state); the converger of `cancelling` is **always the runner**, the **sole exception** being "container already dead (3 heartbeat losses) and the lease expired" — at that point the runner no longer exists, so portal (reaper) converges it to `finished` (`termination.reason='aborted'`, A2), leaving no dangling `cancelling`.
 
 ### 2.2 `port_allocations.state`
 
 ```
- 创建（项目/run 端口分配：同一 DB 事务写 port_allocations + route outbox）
+ created (project/run port allocation: one DB transaction writes port_allocations + the route outbox)
         │
-   ┌────▼─────┐  首次 forward-auth 放行（幂等升级）   ┌────────┐
+   ┌────▼─────┐  first forward-auth pass-through (idempotent upgrade)   ┌────────┐
    │ allocated│ ──────────────────────────────────────▶ │ active │
    └────┬─────┘                                         └───┬────┘
-        │        项目删除 / run 结束 / 配额回收（同一 DB 事务写 outbox tombstone）      │
+        │        project deleted / run ended / quota reclaimed (one DB transaction writes an outbox tombstone)      │
         └──────────────────────┬────────────────────────────┘
                             ┌──▼──────┐
-                            │ released│（released_at 必填，reaper 定期清理）
+                            │ released│ (released_at required, the reaper cleans up periodically)
                             └─────────┘
 ```
 
-| 状态 | 产生方 | 消费方 |
+| State | Producer | Consumer |
 |---|---|---|
-| `allocated` | portal：项目创建 / run 启动时的分配事务（规格 §7.2 第 3 步 / §8.2） | forward-auth：放行（portal.md §2.7 第 2 步）；portal：同一 DB 事务写 `port_allocations`（desired state）+ route outbox；`ports.json` 由 portal 在事务提交后原子写 bind mount；reconciler 异步幂等发布 Traefik 路由（同源，规格 §8.1） |
-| `active` | portal：首次 forward-auth 放行（`200 + X-Auth-User`）后幂等升级（`UPDATE ... WHERE state='allocated'`，规格 §8.6） | forward-auth：放行；UI：预览卡片「在线」展示；报表 |
-| `released`（终态） | portal：项目删除 / run 结束 / reaper 回收（规格 §8.2） | forward-auth：**403**（portal.md §2.7）；分配器：端口与 hostname 可复用（部分唯一索引不再覆盖）；reaper：过期清理 |
+| `allocated` | portal: the allocation transaction at project creation / run start (spec §7.2 step 3 / §8.2) | forward-auth: pass-through (portal.md §2.7 step 2); portal: one DB transaction writes `port_allocations` (desired state) + the route outbox; `ports.json` is written atomically by portal to the bind mount after the transaction commits; the reconciler publishes Traefik routes asynchronously and idempotently (same source, spec §8.1) |
+| `active` | portal: the idempotent upgrade after the first forward-auth pass-through (`200 + X-Auth-User`) (`UPDATE ... WHERE state='allocated'`, spec §8.6) | forward-auth: pass-through; UI: the "online" display on the preview card; reports |
+| `released` (terminal state) | portal: project deletion / run end / reaper reclamation (spec §8.2) | forward-auth: **403** (portal.md §2.7); the allocator: the port and hostname become reusable (the partial unique index no longer covers them); reaper: expiry cleanup |
 
-> 已定稿（规格 §8.6）：`allocated → active` 由**首次 forward-auth 放行**触发（`200 + X-Auth-User`）。portal 在放行判定通过后的同次处理内幂等升级（`UPDATE ... SET state='active' WHERE id=$1 AND state='allocated'`）：首次放行才升级、后续放行影响 0 行、已 `released` 不会误升级；升级**不写 route outbox、不重发路由**（`allocated` / `active` 转发语义一致，规格 §8.6）。`active` 状态在 DB（原理三），FDE 容器 / Traefik 路由 / `ports.json` 重建后**不回落**，唯一回退路径是 `released`（无 `active → allocated` 逆转换）。P1 无预览路由，故 P1 期间 allocation 恒为 `allocated`，`active` 只在 P2 预览启用后出现。
+> Finalized (spec §8.6): `allocated → active` is triggered by the **first forward-auth pass-through** (`200 + X-Auth-User`). In the same request handling after the pass-through decision passes, portal upgrades idempotently (`UPDATE ... SET state='active' WHERE id=$1 AND state='allocated'`): only the first pass-through upgrades, later ones affect 0 rows, and an already `released` row is never upgraded by mistake; the upgrade **does not write the route outbox and does not re-publish routes** (the forwarding semantics of `allocated` / `active` are identical, spec §8.6). The `active` state lives in the DB (principle three) and does **not fall back** after the FDE container / Traefik route / `ports.json` is rebuilt; the only rollback path is `released` (there is no reverse `active → allocated` transition). P1 has no preview routes, so during P1 an allocation is always `allocated`, and `active` only appears once P2 preview is enabled.
 
 ### 2.3 `approvals.status`
 
 ```
- runner 工具拦截 / judge 要求审批
+ runner tool interception / the judge requires approval
         │
-   ┌────▼────┐   FDE 决定（POST /api/approvals/:id）
+   ┌────▼────┐   the FDE decides (POST /api/approvals/:id)
    │ pending │ ─────────────┬──────────────┐
    └────┬─────┘        ┌────▼────┐   ┌────▼───┐
-        │ 10min 无决定    │ approved│   │ denied │
-        │（portal 打标）  └────┘   └────────┘
+        │ no decision in 10min    │ approved│   │ denied │
+        │ (portal stamps it)  └────┘   └────────┘
    ┌────▼────┐
-   │ expired │（终态，修 #10 审计失真；迟到决定被拒）
+   │ expired │ (terminal state, fixes the #10 audit distortion; late decisions are rejected)
    └─────────┘
 ```
 
-| 状态 | 产生方 | 消费方 |
+| State | Producer | Consumer |
 |---|---|---|
-| `pending` | worker 侧 judge/工具拦截产生，经 agentd 中转、portal 建单（规格 §9.1；portal.md §4.8/§9） | FDE：`GET /api/approvals?status=pending` 列表与决定；通知（规格 §14「需审批时通知」）；审批 reaper：10min 超时 → `expired` |
-| `approved`（终态） | FDE：`POST /api/approvals/:id`（`decision=approve`） | worker：经 agentd 中转（SSE 快通道 + 轮询兜底，runner-integration §10）收到决定后继续执行该工具调用；审计 |
-| `denied`（终态） | 同上（`decision=deny`） | worker：不抛错，把「被拒绝」作为 tool_result 反馈引擎（runner-integration §10.1）；审计 |
-| `expired`（终态） | portal 审批 reaper：`pending` 挂起 **10 分钟** ⚠️ 无决定 → 置 `expired`（写 `expired_at`，#10 / topology.md §4-L6） | worker：agentd 本地 10min 超时按 denied 收敛（不等 portal 打标）；FDE：迟到决定被拒（`409 approval_expired`，portal.md §9.10）；审计 |
+| `pending` | produced by the worker-side judge / tool interception, relayed via agentd, ticket created by portal (spec §9.1; portal.md §4.8/§9) | FDE: the `GET /api/approvals?status=pending` list and decision; notification (spec §14 "notify when approval is needed"); the approval reaper: 10min timeout → `expired` |
+| `approved` (terminal state) | FDE: `POST /api/approvals/:id` (`decision=approve`) | worker: after receiving the decision via the agentd relay (SSE fast lane + polling fallback, runner-integration §10) it continues executing that tool call; audit |
+| `denied` (terminal state) | same as above (`decision=deny`) | worker: does not throw, feeds "denied" back to the engine as the tool_result (runner-integration §10.1); audit |
+| `expired` (terminal state) | portal approval reaper: `pending` hanging for **10 minutes** ⚠️ with no decision → set to `expired` (writes `expired_at`, #10 / topology.md §4-L6) | worker: agentd's local 10min timeout converges as denied (does not wait for portal to stamp it); FDE: late decisions are rejected (`409 approval_expired`, portal.md §9.10); audit |
 
-> `409 already_decided` / `409 approval_expired`（portal.md §4.8/§9.10）由条件更新（`UPDATE ... WHERE status='pending'`）兜底；终态无出边。
+> `409 already_decided` / `409 approval_expired` (portal.md §4.8/§9.10) are backstopped by the conditional update (`UPDATE ... WHERE status='pending'`); terminal states have no outgoing edges.
 
-### 2.4 次要状态机（一览）
+### 2.4 Secondary state machines (overview)
 
-| 表.字段 | 状态集合 | 产生方 → 消费方（要点） |
+| table.column | State set | Producer → Consumer (key points) |
 |---|---|---|
-| `containers.status` | `creating / running / stopped / exited / removed` | portal 生命周期操作产生（规格 §7.2/§7.3）；消费：任务下发（拉模型：消息落库即 202、容器恢复后自行 claim，portal.md §6.3）、心跳检测（`running` 长时无心跳 → 视 `exited`，3 次丢失 ≈45s ⚠️，runner-integration §4.2） |
-| `chat_sessions.status` | `active / archived` | FDE 归档操作产生；消费：列表过滤、SSE 首连策略 |
-| `users.status` | `active / disabled / awaiting_credential` | onboarding / offboarding / IdP 对账（规格 §7.3）产生；消费：登录与 forward-auth 拒绝、容器停止 |
-| `run_queue.status` | `pending / claimed / done / cancelled` | portal 入队产生 `pending`；agentd claim（→ `claimed`，`claimed_at`/`lease_until`/`owner_container_id`/`claim_token` 必填由 CHECK 强制，attempts+1）→ 完成 `done` / 取消 `cancelled`；租约过期由 reaper 回收（A1/A2 定稿）：`runs.status='cancelling'` → `cancelled` + runs `finished`（aborted）；否则 `attempts < max_attempts` → 回 `pending`（**attempts 不变**），`attempts >= max_attempts` → `done` + runs `failed`（`max_attempts_exceeded`，§2.8） |
-| `queued_inputs.status` | `pending / delivering / delivered / recalled / discarded` | `pending` 由 `POST …/queued-inputs` 产生（会话行锁内，同事务判活跃 run）；`delivering` 由终态出队的 CAS 认领产生（0 行 = 被别人抢先，放弃本轮）；`delivered` 由投递成功后回写（带 `run_id`）；`recalled` 由 `DELETE …/queued-inputs` 整队取回产生；投递失败**退回 `pending`**（下一次终态再来），只有会话已 404 才 `discarded`。消费方：会话详情 `queued_messages` 快照、`queue_update` SSE、上限校验计数。**过期 `delivering` 算可认领**（判据见 §1.29 `claimed_at` 行）且**算在上限里** | 
-| `preview_grants.state` | `active / used / revoked / expired` | `active` 由 portal 签发（ticket）/ forwardAuth 换取（session）产生；`used` 由 forwardAuth 首次校验 ticket 同事务置位；`revoked` 由显式吊销 / allocation released / 用户 disabled 置位；`expired` 由 reaper 按 `expires_at` 懒打标 |
-| `macro_runs.status` | `pending / running / done / skipped / failed / superseded` | **生命周期轴**（`criterion` 是另一轴：判据五值，写完不变、进幂等键，不是状态机 ⇒ 见 §1.33）。`pending` 由 `macros.js#claimMacroRun` 产生（`INSERT … ON CONFLICT DO NOTHING`，抢不到返回 `null`）；`running`/`done`/`failed` 由 W2 执行器经 `finishMacroRun` 推进（进终态补 `finished_at`）；`skipped` = 被门禁挡下，**必带 `skipped_reason`**（九种穷举：`budget_exhausted` / `quiet_hours` / `human_present` / `run_in_progress` / `deferred` / `deferred_timeout` / `active_run_in_cwd` / `cancelled_by_user` / `review_unavailable`（审查暂不可用，迁移 `0045` 追加，`verdict` 保持 NULL 不冒充 done）——「为什么没跑」是面板要分组的维度，不留自由文本）；`superseded` = 同桶被更新的一次取代。**W1 只有 `pending` 与手工收口，没有主动执行** |
-| `macro_runs.verdict` | `pass / red / no-op-claim / needs-human / unclassified` | **结果判定轴**（不是生命周期：`status` 是另一行，两轴不得合一列）。单一真源 = `portal/shared/macro-kinds.js` 的 `VERDICT`（`macros.js` 的 `MACRO_VERDICTS` 只是它的导出别名）；DB 侧 `CHECK` 允许 `NULL`（只有 `done` 才该有判决）。产生方：`macro-review.js` 把模型**首行**判决映射成归一化口径（`VERDICT_BY_LABEL`：`通过→pass`、`整改→red`、`未证实有改动→no-op-claim`、`需人工→needs-human`；正则锚定首行、**fail closed**——缺行 / BOM / Markdown / 大小写或空格变化 / 未知值 ⇒ `unclassified` 且原话进 `verdict_raw` + `review_unclassified` 通知）。`macros.js#finishMacroRun` 另有一条语义闸：`status='done'` 而 `verdict` 没给 ⇒ **补 `unclassified`**（宁可显式承认没分类，也不留 NULL 让面板把「没判过」与「判不了」混成一个数）；`skipped`（含 `review_unavailable`，迁移 `0045`）时 `verdict` **保持 NULL**，不冒充 done。**消费口径**：只有 `red` 触发回灌整改 run（`needs-human` 转人工 + 通知，`pass`/`no-op-claim` 都不回灌）；`verdict` 与 `verdict_raw` 分存两列，就是为了口径改了以后能从原话重算 |
+| `containers.status` | `creating / running / stopped / exited / removed` | produced by portal lifecycle operations (spec §7.2/§7.3); consumed by: task dispatch (pull model: the message landing returns 202 immediately, the container claims it itself once recovered, portal.md §6.3), heartbeat detection (a long `running` stretch with no heartbeat → treated as `exited`, 3 losses ≈45s ⚠️, runner-integration §4.2) |
+| `chat_sessions.status` | `active / archived` | produced by the FDE archive operation; consumed by: list filtering, the SSE first-connection strategy |
+| `users.status` | `active / disabled / awaiting_credential` | produced by onboarding / offboarding / IdP reconciliation (spec §7.3); consumed by: login and forward-auth rejection, container stop |
+| `run_queue.status` | `pending / claimed / done / cancelled` | portal enqueuing produces `pending`; agentd claim (→ `claimed`, `claimed_at`/`lease_until`/`owner_container_id`/`claim_token` required, enforced by a CHECK, attempts+1) → completion `done` / cancellation `cancelled`; expired leases are reclaimed by the reaper (A1/A2 final): `runs.status='cancelling'` → `cancelled` + runs `finished` (aborted); otherwise `attempts < max_attempts` → back to `pending` (**attempts unchanged**), `attempts >= max_attempts` → `done` + runs `failed` (`max_attempts_exceeded`, §2.8) |
+| `queued_inputs.status` | `pending / delivering / delivered / recalled / discarded` | `pending` is produced by `POST …/queued-inputs` (inside the session row lock, deciding the active run in the same transaction); `delivering` is produced by the CAS claim on terminal-state dequeue (0 rows = someone else got there first, give up this round); `delivered` is written back after a successful delivery (carrying `run_id`); `recalled` is produced by `DELETE …/queued-inputs` taking back the whole queue; a failed delivery **goes back to `pending`** (the next terminal state tries again), and only when the session already 404s does it become `discarded`. Consumers: the session-detail `queued_messages` snapshot, the `queue_update` SSE, and the cap-check count. **An expired `delivering` counts as claimable** (criteria: the `claimed_at` row of §1.29) **and counts toward the cap** | 
+| `preview_grants.state` | `active / used / revoked / expired` | `active` is produced by portal issuing (ticket) / forwardAuth exchanging (session); `used` is set by forwardAuth in the same transaction when it validates a ticket for the first time; `revoked` is set by explicit revocation / the allocation becoming released / the user being disabled; `expired` is lazily stamped by the reaper per `expires_at` |
+| `macro_runs.status` | `pending / running / done / skipped / failed / superseded` | **the lifecycle axis** (`criterion` is the other axis: five criterion values, unchanged once written, part of the idempotency key, not a state machine ⇒ see §1.33). `pending` is produced by `macros.js#claimMacroRun` (`INSERT … ON CONFLICT DO NOTHING`, returns `null` when the race is lost); `running`/`done`/`failed` are advanced by the W2 executor via `finishMacroRun` (filling in `finished_at` on entering a terminal state); `skipped` = blocked by a gate, **always carrying `skipped_reason`** (all nine enumerated: `budget_exhausted` / `quiet_hours` / `human_present` / `run_in_progress` / `deferred` / `deferred_timeout` / `active_run_in_cwd` / `cancelled_by_user` / `review_unavailable` (review temporarily unavailable, added by migration `0045`, `verdict` stays NULL and does not pose as done) — "why it did not run" is a grouping dimension the panel needs, no free text left for it); `superseded` = replaced by a newer run in the same bucket. **W1 has only `pending` and manual wrap-up, no active execution** |
+| `macro_runs.verdict` | `pass / red / no-op-claim / needs-human / unclassified` | **the outcome-verdict axis** (not a lifecycle: `status` is a separate row, the two axes must not be merged into one column). Single source of truth = `VERDICT` in `portal/shared/macro-kinds.js` (`MACRO_VERDICTS` in `macros.js` is merely its exported alias); the DB-side `CHECK` allows `NULL` (only `done` should carry a verdict). Producer: `macro-review.js` maps the model's **first line** verdict into the normalized taxonomy (`VERDICT_BY_LABEL`: pass, rectify, unproven-changes and needs-human labels respectively; the regex anchors on the first line and **fails closed** — a missing line / BOM / Markdown / case or spacing variation / unknown value ⇒ `unclassified` with the original wording kept in `verdict_raw` plus a `review_unclassified` notification). `macros.js#finishMacroRun` adds a semantic gate: `status='done'` while `verdict` is not given ⇒ **fill in `unclassified`** (better to explicitly admit no classification than to leave a NULL that lets the panel merge "never judged" and "could not judge" into one number); when `skipped` (including `review_unavailable`, migration `0045`) `verdict` **stays NULL**, not posing as done. **Consumption rules**: only `red` triggers a feed-back remediation run (`needs-human` escalates to a human + notification, `pass`/`no-op-claim` neither feeds back); `verdict` and `verdict_raw` are stored in two separate columns precisely so that the outcome can be recomputed from the original wording after the taxonomy changes |
 
 ### 2.5 `route_outbox.state`
 
 ```
- portal 写 desired state + outbox 行 + 同事务递增 route_revisions（revision 递增）
+ portal writes desired state + the outbox row + increments route_revisions in the same transaction (revision increases)
         │
-   ┌────▼─────┐   reconciler 领取（FOR UPDATE SKIP LOCKED，写 claimed_at/lease_until/worker_id）   ┌────────────┐
+   ┌────▼─────┐   reconciler claim (FOR UPDATE SKIP LOCKED, writes claimed_at/lease_until/worker_id)   ┌────────────┐
    │ pending  │ ────────────────────────────────────────────────────────────────────────────────▶ │ processing │
    └──────────┘                                                                                    └─────┬──────┘
-                         租约到期未完成 → reaper 回收 pending（attempts+1）│
-                                              发布失败且 attempts < max → 退回 pending（退避重试，attempts+1）
-                                                         发布成功│  发布失败且 attempts 耗尽
+                         lease expired without completion → the reaper reclaims it to pending (attempts+1) │
+                                              publish failed and attempts < max → back to pending (backoff retry, attempts+1)
+                                                         publish succeeded│  publish failed and attempts exhausted
                                                         ┌───────▼──┐   ┌───────┐
-                                                        │ published│   │ failed │（终态：人工介入）
+                                                        │ published│   │ failed │ (terminal state: manual intervention)
                                                         └──────────┘   └───────┘
 ```
 
-| 状态 | 产生方 | 消费方 |
+| State | Producer | Consumer |
 |---|---|---|
-| `pending` | portal：任何写 desired state 的事务同时写一行 outbox（revision 递增，见 `route_revisions`）；reaper 把过期 `processing` 回收；reconciler 发布失败且 `attempts < max` 时退回 | reconciler：领取并处理 |
-| `processing` | reconciler：领取（原子，`FOR UPDATE SKIP LOCKED` + 写 `claimed_at`/`lease_until`/`worker_id`，避免重复消费） | reconciler 自身：发布成功后置 `published` |
-| `published` | reconciler：Traefik 动态配置生成 + 校验 + 原子替换 + reload 成功后 | 对账任务：与 file provider 比对（四向对账，topology.md §8） |
-| `failed` | reconciler：发布失败且 `attempts` 耗尽（≥5 ⚠️）或不可重试 | **终态**：告警 + 人工介入；**不自动回 `pending`** |
+| `pending` | portal: any transaction that writes desired state also writes one outbox row at the same time (revision increasing, see `route_revisions`); the reaper reclaims expired `processing`; the reconciler returns it when publishing fails and `attempts < max` | reconciler: claim and process |
+| `processing` | reconciler: claiming (atomic, `FOR UPDATE SKIP LOCKED` + writing `claimed_at`/`lease_until`/`worker_id`, to avoid double consumption) | the reconciler itself: sets `published` after a successful publish |
+| `published` | reconciler: after Traefik dynamic-config generation + validation + atomic replacement + a successful reload | the reconciliation job: compared against the file provider (four-way reconciliation, topology.md §8) |
+| `failed` | reconciler: publishing failed and `attempts` exhausted (≥5 ⚠️) or not retryable | **terminal state**: alert + manual intervention; **does not automatically go back to `pending`** |
 
-> **完整状态机（与 schema.sql 注释一致）**：`pending → processing → published`；`processing` 发布失败且 `attempts < max` → 退回 `pending` 退避重试（1s→2s→5s→10s→30s 封顶，attempts+1）；`attempts` 耗尽 → `failed`（人工介入**终态**，不自动重试）。租约到期未完成的 `processing` 由 reaper 回收为 `pending`（attempts+1）。
-> **版本单调 + latest-wins**：reconciler 消费前先查 `route_revisions`（`FOR UPDATE`）取当前 head，**只接受 `revision = head.revision` 的行**；`revision < head` 的晚到旧事件（含小 revision 后到达的 delete tombstone）**一律丢弃、不发布**。`published` 行是追加历史（保留审计/对账）；desired state 再次变更时 portal 再写一行更高 revision 的 outbox，reconciler 只发布新 head。
-> **latest-wins 丢弃不写 `audit_log`**：`revision < head` 的晚到旧事件被丢弃属 reconciler 幂等收敛的**内部行为**（非对外状态变更），故不逐行写审计；漂移/异常由四向对账（topology.md §8）告警覆盖。⚠️ 待决策者确认（如需完整丢弃轨迹可另加审计）。
-> **崩溃恢复**：reconciler 启动时 + 定时任务把 `state='processing' AND lease_until < now()` 回收为 `pending`（attempts+1），防 worker 崩溃后孤儿锁死。
-> 幂等保证：`UNIQUE(aggregate, aggregate_id, revision)` + 生成文件为**纯函数**（同 revision 同输出）→ 重复消费/重试安全。失败保留上一版本文件（原子替换只在新文件校验通过后发生，topology.md §8）。
+> **Complete state machine (matching the schema.sql comments)**: `pending → processing → published`; from `processing`, a publish failure with `attempts < max` → back to `pending` for a backoff retry (1s→2s→5s→10s→30s capped, attempts+1); `attempts` exhausted → `failed` (the **terminal state** for manual intervention, no automatic retry). A `processing` row whose lease expired without completion is reclaimed by the reaper to `pending` (attempts+1).
+> **Monotonic version + latest-wins**: before consuming, the reconciler first queries `route_revisions` (`FOR UPDATE`) for the current head and **accepts only rows with `revision = head.revision`**; late old events with `revision < head` (including a delete tombstone arriving later with a smaller revision) are **discarded across the board and never published**. `published` rows are append-only history (kept for audit/reconciliation); when desired state changes again, portal writes another outbox row with a higher revision, and the reconciler publishes only the new head.
+> **latest-wins discards do not write `audit_log`**: discarding a late old event with `revision < head` is **internal behaviour** of the reconciler's idempotent convergence (not an outward state change), so no per-row audit is written; drift/anomalies are covered by the four-way reconciliation alerts (topology.md §8). ⚠️ pending the decision-maker's confirmation (if a full discard trail is wanted, separate auditing can be added).
+> **Crash recovery**: at reconciler startup plus a scheduled job reclaim `state='processing' AND lease_until < now()` back to `pending` (attempts+1), preventing orphaned locks after a worker crash.
+> Idempotency guarantee: `UNIQUE(aggregate, aggregate_id, revision)` + the generated file is a **pure function** (same revision, same output) → repeated consumption/retries are safe. A failure keeps the previous version of the file (the atomic replacement only happens after the new file passes validation, topology.md §8).
 
 ### 2.6 `fde_networks.state`
 
 ```
- onboarding 分配子网（写 fde_networks + docker network create）
+ onboarding allocates the subnet (writes fde_networks + docker network create)
         │
-   ┌────▼─────┐  容器起好/首次可达（reconciler 观测）   ┌────────┐
+   ┌────▼─────┐  container up / first reachable (observed by the reconciler)   ┌────────┐
    │ allocated│ ─────────────────────────────────────▶ │ active │
    └────┬─────┘                                       └───┬────┘
-        │        offboarding 回收子网（state→released + released_at） │
+        │        offboarding reclaims the subnet (state→released + released_at) │
         └───────────────────────────────────────────────┘
                                         ┌──▼──────┐
-                                        │ released│（released_at 必填；块可复用）
+                                        │ released│ (released_at required; the block is reusable)
                                         └─────────┘
 ```
 
-| 状态 | 产生方 | 消费方 |
+| State | Producer | Consumer |
 |---|---|---|
-| `allocated` | portal/reconciler：onboarding 分配子网（DB 写行 + `docker network create --subnet`） | reconciler：建网 + 起容器；IPAM：该 subnet 被占用（`UNIQUE(subnet)` 挡并发） |
-| `active` | reconciler：容器已起、网络可达（观测到容器接入） | 连通矩阵/对账：视为在役网络 |
-| `released`（终态） | portal/reconciler：offboarding **先吊销 token + 释放网段（同事务，审计 #34 F-B）** → 停容器 → 删网络 | IPAM：块可复用（复用前先腾出该行，见 §1.17）；对账：不再有对应 docker 网络 |
+| `allocated` | portal/reconciler: onboarding allocates the subnet (DB row write + `docker network create --subnet`) | reconciler: builds the network + starts the container; IPAM: this subnet is taken (`UNIQUE(subnet)` blocks concurrency) |
+| `active` | reconciler: the container is up and the network reachable (the container attaching is observed) | the connectivity matrix / reconciliation: treated as an in-service network |
+| `released` (terminal state) | portal/reconciler: offboarding **first revokes the token + releases the network block (same transaction, audit #34 F-B)** → stops the container → deletes the network | IPAM: the block is reusable (free this row up before reuse, see §1.17); reconciliation: there is no longer a corresponding docker network |
 
 ### 2.7 `fde_llm_bindings.state`
 
