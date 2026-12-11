@@ -1274,20 +1274,20 @@ One `run` (`runs.id`) = one logical task, which can span multiple container life
 
 **The cost of Plan B and the A5 reading (finalized)**: `runs.status` does **not** go `running ↔ failed` repeatedly before the terminal state — attempt-level failures (crash / re-claim) **do not write `runs.status`**, they are recorded only in `run_queue.attempts` (incremented at claim time) and in `audit_log` (`run.claim` / `run.lease_superseded` / `run.released` / `run.attempt_exhausted`); `runs.status` stays `queued`/`running` throughout crash recovery, and **only** exhaustion (`max_attempts_exceeded`) or a non-retryable error (`checkpoint_failed` retries exhausted / `rate_limited`, §2.9) sets the terminal `failed`. After the terminal `failed` there is no automatic resume (if cross-run continuation is needed, that is Plan A's `resume_from_run_id`, not done this iteration). The UI's "Nth attempt" is shown from `run_end.payload.attempt` and `audit_log`, not from `runs.status` jumping back.
 
-### 2.9 `checkpoint_failed` 恢复口径（A3 定稿）**【历史口径：0.33.0 起不再产出该错误码】**
+### 2.9 `checkpoint_failed` recovery reading (A3 finalized) **[retired reading: since 0.33.0 this error code is no longer produced]**
 
-> ⚠ 本节整条是**旧档案读法**（表已由 `0041` 撤，见 §1.11）。留着的原因：`checkpoint_failed` 仍在
-> 可重试码值域里（旧 run 的 `runs.error_code` / `termination.errorCode` 写着它，重试判定读旧账时要用，
-> 理由见 `runner/lib/termination.js`）。**新 run 的同类失败叫 `persistence_failed`**（落的是账本写失败，
-> phase 可能是 `transcript` / `run_state`，也可能是旧档案里的 `checkpoint_before_tool` / `checkpoint_after_tool`）。
+> ⚠ This entire section is the **legacy-archive reading** (the table was already dropped by `0041`, see §1.11). The reason it is kept: `checkpoint_failed` is still
+> in the retryable code domain (old runs carry it in their `runs.error_code` / `termination.errorCode`, and retry decisions need it when reading the old ledger,
+> see `runner/lib/termination.js` for the reason). **For a new run the same class of failure is called `persistence_failed`** (what fails is a ledger write,
+> the phase may be `transcript` / `run_state`, or, in a legacy archive, `checkpoint_before_tool` / `checkpoint_after_tool`).
 
-| 项 | 结论 |
+| Item | Conclusion |
 |---|---|
-| 谁置 `checkpoint_failed` | **worker**：`runToolLoop` 在工具执行前/后 checkpoint 写失败时 fail-closed 抛错（adapter 已按 runner-integration §9.2 做 3 次重试，耗尽后透传）→ agentd 经 U2 终态上报 `failed`，`error={code:'checkpoint_failed', retryable:true}`；portal 落库 |
-| 是否可重试 | **adapter 层可重试**（3 次，1s/2s/5s）；**run 层不自动 re-claim**——它是引擎 fail-closed 判定而非进程崩溃，存储故障持续时 re-claim 只会原地重演；因此直接终态 `failed`（与 A1 的崩溃耗尽、A2 的 cancelling 并列的终态来源，不冲突） |
-| 恢复时 checkpoint 取哪一份 | **最新已持久化那一份**：快照表单行，U9 返回的 `snapshot + revision`。失败的那次 save 没有落库（revision CAS 拒旧/失败不写），不存在「半份 checkpoint」；`runs.status='failed'` 终态后不可 resume（终态 barrier） |
-| 与 revision CAS 的关系 | 失败写不改变快照表的 `revision`（要么 0 行更新被拒、要么网络失败未达库）；U9 读回的是上一个成功 revision；若将来启用同 run resume，从 `revision+1` 续计，不冲突 |
-| 是否需人工介入 | **是**：存储恢复 + 用户重发（`POST /messages` 产生新 run）。本期无跨 run resume（方案 A 不做），「进度未丢失」仅指 checkpoint/transcript 数据仍完整保留在 DB、可供未来 resume 或人工检查，**不**自动续跑 |
+| Who sets `checkpoint_failed` | **worker**: `runToolLoop` throws fail-closed when the checkpoint write before/after tool execution fails (the adapter has already done 3 retries per runner-integration §9.2, passing the error through once they are exhausted) → agentd reports `failed` as the U2 terminal state with `error={code:'checkpoint_failed', retryable:true}`; portal persists it |
+| Retryable? | **retryable at the adapter layer** (3 times, 1s/2s/5s); **no automatic re-claim at the run layer** — it is an engine fail-closed verdict, not a process crash; while the storage failure persists, a re-claim would only replay the same spot in place; therefore it goes straight to the terminal `failed` (a terminal-state source alongside A1's crash exhaustion and A2's cancelling, no conflict) |
+| Which checkpoint does recovery take | **the latest persisted one**: the single row of the snapshot table, the `snapshot + revision` returned by U9. The failed save never reached the DB (revision CAS rejects stale writes / a failed write writes nothing), there is no "half a checkpoint"; after the `runs.status='failed'` terminal state, resume is not possible (terminal-state barrier) |
+| Relation to revision CAS | a failed write does not change the snapshot table's `revision` (either the update touches 0 rows and is rejected, or the network fails and the write never reaches the DB); U9 reads back the last successful revision; if same-run resume is ever enabled, counting continues from `revision+1`, no conflict |
+| Does it need manual intervention | **Yes**: storage recovery + the user resends (`POST /messages` produces a new run). There is no cross-run resume this iteration (Plan A is not implemented); "progress not lost" only means the checkpoint/transcript data is still fully retained in the DB, available for a future resume or manual inspection — it does **not** continue running automatically |
 
 ---
 
