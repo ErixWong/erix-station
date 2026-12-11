@@ -91,6 +91,7 @@ export const zhCN = {
     loginLabel: '登录名',
     loginPlaceholder: '你的登录名',
     submit: '发送验证码',
+    verifySubmit: '重设口令',
     submitting: '处理中…',
     codeSent: '如果该账号存在并绑定了邮箱，验证码已发出',
     verifyTitle: '输入验证码并设置新口令',

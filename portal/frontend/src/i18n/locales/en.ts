@@ -80,6 +80,7 @@ export const en = {
     loginLabel: 'Login name',
     loginPlaceholder: 'Your login name',
     submit: 'Send code',
+    verifySubmit: 'Set the new password',
     submitting: 'Working…',
     codeSent: 'If the account exists and has an email address bound, a verification code has been sent',
     verifyTitle: 'Enter the code and set a new password',
