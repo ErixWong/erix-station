@@ -236,56 +236,56 @@ that row is pure dead weight (the evidence is in the header comment of `deploy/m
 > the only durable read surface now is the **ledger** (`transcript_rounds` / `run_events` / `transcript_recovery_rows`);
 > snapshots no longer take part in persistence or recovery. For the upstream wording see §2 of `docs/host-upgrade-guide-0.33.0.md` in `erix-agent`.
 
-### 1.12 `run_events` — 第③层：流式事件日志
+### 1.12 `run_events` — layer ③: the streaming event log
 
-见 §3。只追加；`seq` 由 portal 落库时从 `chat_sessions.last_seq` 分配（session 内单调递增，portal.md §5.1）；**`client_event_id` 为客户端幂等键**（worker 生成 `run_id:attempt:单调计数`，attempt 为本次 start 次数、计数为该 attempt 内单调递增），`UNIQUE(run_id, client_event_id)` + `ON CONFLICT DO NOTHING` 支撑 agentd 批量上报的 at-least-once 去重（runner-integration §7.3）；`session_id` 为冗余列，支撑 SSE 按 session 补发（`Last-Event-ID`）；`UNIQUE(session_id, seq)`；`type` 清单见 portal.md §5.3，上游 additive 新类型原样透传（故 DB 层不对 `type` 做 CHECK 枚举）。
+See §3. Append-only; `seq` is assigned by the portal at write time from `chat_sessions.last_seq` (monotonically increasing within a session, portal.md §5.1); **`client_event_id` is the client-side idempotency key** (the worker generates `run_id:attempt:monotonic counter`, where attempt is the start count of this run and the counter increases monotonically within that attempt), and `UNIQUE(run_id, client_event_id)` + `ON CONFLICT DO NOTHING` support the at-least-once dedup of agentd's batch reporting (runner-integration §7.3); `session_id` is a redundant column that supports SSE replay per session (`Last-Event-ID`); `UNIQUE(session_id, seq)`; the `type` list is in portal.md §5.3, and upstream additive new types are passed through unchanged (so the DB layer puts no CHECK enum on `type`).
 
-> **只有 durable 档落库（issue #502）**：引擎给每个事件类型标了档位（`erix-agent` 的
-> `eventTierOf` / `EVENT_TIER_STREAM`），stream 档三型 `assistant_delta` / `reasoning_delta` /
-> `tool_call_delta` 在 U3 写循环里**既不 INSERT 也不分配 `seq`**，只转发给浏览器。判据是引擎的表，
-> 本站不再手抄类型清单（上游 additive 新碎片类型自动继承同一命运）。
-> **下面那组体积读数是「`0033` 迁移前」的历史基线**（dev 真库 2026-11-13 现查，清存量与 VACUUM 都还没跑）：
-> `run_events` 884,163 行里 **877,155 行是这三型**（99.2 %），表体 472 MB；平均每行 ≈ 560 B、
-> `assistant_delta` 的 `payload.text` 平均 **2.09 个字符**（`SELECT avg(length(payload->>'text'))
-> WHERE type='assistant_delta'` 现查；工单 #502 正文里那个 3.82 是同一条 SQL 的旧读数，本次没复现出来，
-> 以现查为准）——即「一次事务 + 五次索引更新」换两个字符。**别拿它们当现在的量级。**
-> **迁移后实测（2026-11-14：`0033` 跑完 + `VACUUM (FULL, ANALYZE) run_events` 之后）**：`run_events` **7,008 行**、`pg_total_relation_size`
-> **5,578,752 B（5.3 MB）**、每行 **802 B**（五条索引全留）、全库 `pg_database_size`
-> **48,389,143 B（46.1 MB）**，碎片行此后保持 **0**。
-> ⇒ 每行字节反而**变大**（802 vs 560）是预期的：被删掉的正好是**最短**的那批行，留下的 durable 行本就更大
-> ⇒ **不要**拿「每行字节」当「修法没生效」的证据，**行数与表体才是**。
-> 碎片的**内容**去向只有两条（形态 M 的落点，**零新类型、零新索引**）：
-> ① **进程内累加器**（`portal/src/run-partial-buffer.js`，per-process ⇒ 重启即失、多副本不共享）只服务
->    断线补发，且**只存当前那一轮**（`round_start` 一到就换槽，正文按轮重置、`reasoning` 独立累加）；
-> ② 终态时若这次 run **没有 assistant 锚点**，那段未定稿正文**并进既有 `run_end` 的载荷**：
->    `payload.partial_text` + `payload.partial_round` + `payload.partial_truncated`（**第三个键是 #513 加的**，
->    取缓冲**正文槽自己**的截断位，不是两路共用的那个观测位；与合成 `run_end` 的**同一条 INSERT**，
->    `internal.js#runEndPartialKeys`，六个终态点共用一个 helper）。**没有新增事件行**，也没有
->    「一个 run 至多一行部分正文」的库面约束——那条约束本来就由**既有**的
->    `run_events_run_end_key (run_id) WHERE type='run_end'` 提供（一个 run 至多一条 `run_end`），
->    形态 M 因此**不新增也不删除任何索引**；曾经计划的部分唯一索引 `run_events_run_partial_key`
->    随它服务的那个行类型一起放弃。
-> ⇒ 「这次 run 说过的话」的 durable 来源只有两处：已完成轮次的 `round_end.payload.final_text`
->    + 被停住那半轮的 `run_end.payload.partial_text`；历史投影（portal.md §4.4a-1）只读这两处拼正文，
->    两处都空则给一条**占位合成项**（`placeholder: true`，#278 不空白红线的唯一落点）。
-> **B/C 的索引与键都保留**：`(run_id, client_event_id)` 的幂等键对 durable 档仍然承重（at-least-once
-> 重投照旧顶回），五条索引服务的是仍在落库的那些行——碎片不落库不等于索引可以为碎片让路。
-> 存量清理由迁移 `0033` 分批完成（`FOR UPDATE SKIP LOCKED` + `SET LOCAL lock_timeout/statement_timeout`，
-> **纯清理：语句区零 CREATE/DROP/ALTER**）。
-> **部署顺序是硬约束**：`0033` 把「残留 stream 档碎片」的观测从 `RAISE WARNING` 改成了 **`RAISE EXCEPTION`**
-> ⇒ **必须先上代码、再跑迁移**；顺序反了（旧版 portal 还在往库里写碎片）迁移会失败而不是带病通过
-> ——失败可重放，不是死局，但会把起栈卡住。
+> **Only the durable tier is persisted (issue #502)**: the engine tags every event type with a tier (in `erix-agent`:
+> `eventTierOf` / `EVENT_TIER_STREAM`), and the three stream-tier types `assistant_delta` / `reasoning_delta` /
+> `tool_call_delta` are **neither INSERTed nor given a `seq`** in the U3 write loop — they are only forwarded to the browser. The authority is the engine's table;
+> this site no longer hand-copies the type list (upstream additive new fragment types inherit the same fate automatically).
+> **The size readings below are the pre-`0033` historical baseline** (read live on the dev real DB on 2026-11-13, with neither the pruning nor VACUUM run yet):
+> of `run_events`' 884,163 rows, **877,155 rows were these three types** (99.2 %), table body 472 MB; ≈ 560 B per row on average, and
+> `assistant_delta`'s `payload.text` averaged **2.09 characters** (`SELECT avg(length(payload->>'text'))
+> WHERE type='assistant_delta'` read live; the 3.82 in the body of issue #502 is an older reading of the same SQL and did not reproduce this time —
+> the live reading is authoritative) — i.e. 'one transaction + five index updates' bought two characters. **Do not treat them as the current magnitude.**
+> **Measured after the migration (2026-11-14: after `0033` finished + `VACUUM (FULL, ANALYZE) run_events`)**: `run_events` **7,008 rows**, `pg_total_relation_size`
+> **5,578,752 B (5.3 MB)**, **802 B per row** (all five indexes kept), whole-DB `pg_database_size`
+> **48,389,143 B (46.1 MB)**, and the fragment rows have stayed at **0** ever since.
+> ⇒ bytes per row actually **grew** (802 vs 560), which is expected: the rows deleted were exactly the **shortest** ones, and the durable rows that remain were always larger
+> ⇒ **do not** use 'bytes per row' as evidence that 'the fix did not take effect' — **row count and table body are what matter**.
+> The fragment **content** has only two destinations (the landing points of form M, **zero new types, zero new indexes**):
+> ① an **in-process accumulator** (`portal/src/run-partial-buffer.js`, per-process ⇒ lost on restart, not shared across replicas) that serves
+>    disconnect replay only, and it **stores only the current round** (the slot swaps as soon as `round_start` arrives; the body resets per round and `reasoning` accumulates separately);
+> ② at terminal state, if this run **has no assistant anchor**, that un-finalized body text is **merged into the existing `run_end` payload**:
+>    `payload.partial_text` + `payload.partial_round` + `payload.partial_truncated` (**the third key was added by #513**,
+>    taking the truncation flag of the buffer's **body slot itself**, not the observation flag shared by both paths; in the **same INSERT** as the synthetic `run_end`,
+>    `internal.js#runEndPartialKeys`, one helper shared by the six terminal points). **No new event row** was added, and there is no
+>    DB-side constraint of 'at most one partial-body row per run' either — that constraint was already provided by the **existing**
+>    `run_events_run_end_key (run_id) WHERE type='run_end'` (at most one `run_end` per run), so
+>    form M therefore **adds no index and drops no index**; the once-planned partial unique index `run_events_run_partial_key`
+>    was abandoned together with the row type it served.
+> ⇒ The durable source of 'what this run said' is only two places: `round_end.payload.final_text` of completed rounds
+>    + `run_end.payload.partial_text` of the half-round that was stopped; the history projection (portal.md §4.4a-1) reads only these two to assemble the body,
+>    and when both are empty it emits a **placeholder synthetic item** (`placeholder: true`, the only landing point of #278's no-blank red line).
+> **B/C's indexes and keys are all kept**: the `(run_id, client_event_id)` idempotency key still bears load for the durable tier (at-least-once
+> redelivery is still pushed back as before), and the five indexes serve the rows that are still persisted — fragments not being persisted does not mean the indexes can give way to fragments.
+> The cleanup of existing rows was completed in batches by migration `0033` (`FOR UPDATE SKIP LOCKED` + `SET LOCAL lock_timeout/statement_timeout`,
+> **pure pruning: zero CREATE/DROP/ALTER in the statement region**).
+> **Deployment order is a hard constraint**: `0033` changed the observation of 'leftover stream-tier fragments' from `RAISE WARNING` to **`RAISE EXCEPTION`**
+> ⇒ **the code must ship first, then the migration**; if the order is reversed (an older portal still writing fragments into the DB) the migration fails rather than passing while unwell
+> — a failure is replayable, not a dead end, but it will block stack startup.
 
-**`run_end` 唯一性与来源（A4 定稿）**：`type='run_end'` 是 portal 在 U2 终态事务内**合成**的 run 内最后一条事件（worker 不再经 U3 发 `run_end`，runner-integration §7.6），其 `client_event_id` 为确定性值 `run_id:final:run_end`。schema 额外有部分唯一索引 `UNIQUE (run_id) WHERE type='run_end'`（`run_events_run_end_key`），保证**即使 client_event_id 不同，每个 run 也至多一条 `run_end`**；U2 终态重试用 `ON CONFLICT (run_id, client_event_id) DO NOTHING` 去重（同载荷幂等）。
+**`run_end` uniqueness and origin (A4 final)**: `type='run_end'` is the last event within a run, **synthesized** by the portal inside the U2 terminal transaction (the worker no longer sends `run_end` through U3, runner-integration §7.6), and its `client_event_id` is the deterministic value `run_id:final:run_end`. The schema additionally has the partial unique index `UNIQUE (run_id) WHERE type='run_end'` (`run_events_run_end_key`), which guarantees that **even if client_event_id differs, each run has at most one `run_end`**; U2 terminal retries dedupe with `ON CONFLICT (run_id, client_event_id) DO NOTHING` (idempotent for the same payload).
 
-> **展示类历史读取通路（issue #89）**：`GET /api/sessions/:id/events/history`（portal.md §4.4a）按 seq 升序返回白名单内的展示类事件（工具卡片 / judge / round / compaction 等），供前端刷新后走与 SSE 实时**同一渲染路径**重建展示层；运行态语义事件（`run_end`/`usage`/`checkpoint` 等）不下发——历史回放不驱动运行态状态机。
+> **Display-oriented history read path (issue #89)**: `GET /api/sessions/:id/events/history` (portal.md §4.4a) returns the whitelisted display events (tool cards / judge / round / compaction, etc.) in ascending seq order, so that after a refresh the front end rebuilds the display layer through the **same rendering path** as live SSE; runtime-semantics events (`run_end`/`usage`/`checkpoint`, etc.) are not sent down — history replay does not drive the runtime state machine.
 
-> **事件排序与 attempt 语义（issue #8）**：`seq` 只是**回放游标**（session 全局、按到达顺序分配、严格递增；**自 #502 起允许跳号**，见下），**不是** run 内逻辑顺序；逻辑顺序由 `client_event_id` 的 `(attempt, 计数)` 编码。attempt 使 re-claim 后新 worker 的计数归零也不会与旧 attempt 的 `client_event_id` 碰撞。乱序**到达**不影响正确性（逐事件幂等 + 自包含）；严格递增只对 `seq` 游标成立。详见 runner-integration §7.3/§7.5。
+> **Event ordering and attempt semantics (issue #8)**: `seq` is only a **replay cursor** (session-global, assigned in arrival order, strictly increasing; **since #502 gaps are allowed**, see below), **not** the logical order within a run; the logical order is encoded by `client_event_id`'s `(attempt, counter)`. The attempt component means that a new worker's counter resetting to zero after re-claim cannot collide with an old attempt's `client_event_id`. Out-of-order **arrival** does not affect correctness (per-event idempotence + self-containment); strict increase holds only for the `seq` cursor. See runner-integration §7.3/§7.5 for details.
 >
-> **#502 之后「无空洞」不再成立，跳号是合法的**（两个来源：① stream 档不分配 `seq`；② 写循环去掉了
-> 「先 `SELECT` 查重再 INSERT」的预检，重复投递会烧掉几个 `seq` 再被 `ON CONFLICT DO NOTHING` 丢掉）。
-> `chat_sessions.last_seq` 照旧单调，`UNIQUE(session_id, seq)` 照旧兜底，**客户端不得拿跳号当重连触发条件**
-> （这条 #25 的裁决原来就在，如今更是硬事实）。
+> **After #502 'no holes' no longer holds; gaps are legal** (two sources: ① the stream tier does not assign `seq`; ② the write loop dropped
+> the 'SELECT first to check for duplicates, then INSERT' pre-check, so a duplicate delivery burns a few `seq` values and is then dropped by `ON CONFLICT DO NOTHING`).
+> `chat_sessions.last_seq` stays monotonic as before, `UNIQUE(session_id, seq)` still backs it, and **clients must not treat a gap as a reconnect trigger**
+> (this #25 ruling was already in place before, and now it is an even harder fact).
 
 ### 1.13 `tool_calls` / `judge_decisions` / `approvals` / `artifacts`
 
