@@ -553,31 +553,31 @@ Each FDE binds at most one registered host; the references of this table are che
 
 Created incrementally by `deploy/migrations/0013-offboarding.sql`; there is no foreign key to `users`. The user row and the offboarding record are kept permanently, for long-term auditing.
 
-| 关键字段 | 语义 |
+| Key fields | Semantics |
 |---|---|
-| `fde_id` / `fde_name` | 被下线用户的稳定 ID 与名称快照；workspace sweep 只使用已完成任务中的名称并经真实路径校验 |
-| `state` / `steps` | `pending → running → done` 或 `failed`；JSONB 保存各个幂等步骤状态，管理员 retry 只重置失败步骤 |
-| `attempt` / `last_error` | 每次 claim 增加尝试次数；最近失败原因用于管理台排障 |
-| `workspace_purge_after` | `ERIX_WORKSPACE_RETENTION_DAYS=0`（默认）时保持 `NULL`；显式正数才设置到期时间。到期 sweep 只删 workspace 目录，用户、Git 绑定、此任务及其他 DB 行均永久保留 |
+| `fde_id` / `fde_name` | The stable ID and the name snapshot of the user being offboarded; the workspace sweep uses only names from completed tasks and validates them against the real path |
+| `state` / `steps` | `pending → running → done` or `failed`; JSONB stores the state of each idempotent step, an admin retry resets only the failed steps |
+| `attempt` / `last_error` | Each claim increments the attempt count; the most recent failure reason serves troubleshooting in the admin console |
+| `workspace_purge_after` | Stays `NULL` when `ERIX_WORKSPACE_RETENTION_DAYS=0` (the default); only an explicit positive number sets an expiry time. The due sweep deletes only the workspace directory; the user, the Git bindings, this task and all other DB rows are kept permanently |
 
-### 1.29 `queued_inputs` — 运行中说的话（issue #370，migration 0024）
+### 1.29 `queued_inputs` — What is said while the run is going (issue #370, migration 0024)
 
-任务在跑时用户照常说话，话先进这里，**不进 `messages`、不进 `transcript_rounds`**。
+While a task is running the user keeps talking as usual; what they say goes in here first, **not into `messages`, not into `transcript_rounds`**.
 
-| 关键字段 | 语义 |
+| Key fields | Semantics |
 |---|---|
-| `kind` | `steer`（**转向**：当前轮跑完就停下，用这句话继续）\| `follow_up`（**排队**：当前任务正常结束后按顺序发）。就这两个值，CHECK 钉死 |
-| `status` | `pending → delivering → delivered`；`pending → recalled`（用户整队取回）；`discarded`（预留位，当前实现不 discard）。**`delivering` 不是装饰**：认领与建 run 跨两次提交（`postMessage` 自开事务并锁 `chat_sessions`，同事务内调它会自锁），中间必须有一个「已被认领」的可见状态，否则并发终态出队会把同一条投两次。`delivering → delivered` 那一次推 `queue_update` 额外带 `delivered_run_id`（portal.md §5.3 第 17 类）——那是前端知道「有一个它没亲手发出去的 run」的**唯一推送路径**（它平时只能从 POST 响应或会话详情得知活跃 run，队列投递两条都不经过）|
-| `position` | `bigserial`——FIFO 的真相。不用 `now()`：同毫秒入队也要有确定先后，且不依赖时钟 |
-| `interrupted_run_id` | 仅 `steer`：它入队时**打断**的那个 run。**「这次 abort 是转向还是用户按了停止」的唯一判据**——所以 run 状态机零改动（不新增 status、不新增 termination reason），判定完全落在队列侧 |
-| `run_id` | 投递成功后它触发的那个 run |
-| `claimed_at` | 进入 `delivering` 的时刻。**过期（`CLAIM_STALE_MS` = 60s，服务端 `make_interval` 换算）可被重新认领**——判据同时写在出队扫描的 pick 与认领 CAS 两条语句里（两处必须同判据，否则「选得出来却永远抢不到」）。这条判据的存在理由：认领与建 run 跨两次提交，中间崩一次那行就停在 `delivering`——既不投递、也取不回（`recall` 只动 `pending`）、还算在 20 条上限里，界面上毫无线索。**判据在 SQL 里，单测的假池自己实现了一份同判据的 JS ⇒ 行为测试测不到它**，故另有源码级断言（`queued-inputs-wiring.test.js`；变异「pick 改回只认 pending」实测必须红，前例见 #331 那根死光纤）|
+| `kind` | `steer` (**steering**: the current round runs to completion and stops, then this utterance continues) \| `follow_up` (**queuing**: sent in order after the current task ends normally). Exactly these two values, nailed down by a CHECK |
+| `status` | `pending → delivering → delivered`; `pending → recalled` (the user takes the whole queue back); `discarded` (a reserved slot, the current implementation never discards). **`delivering` is not decoration**: claiming and creating the run span two commits (`postMessage` opens its own transaction and locks `chat_sessions`, calling it inside that transaction would self-lock), so in between there must be a visible state "already claimed", otherwise concurrent terminal-state dequeuing would deliver the same row twice. That `delivering → delivered` push of `queue_update` carries an extra `delivered_run_id` (portal.md §5.3, kind 17) — that is the **only push path** by which the frontend learns "there is a run it did not send itself" (normally it learns of an active run only from the POST response or the session detail, and queue delivery goes through neither)|
+| `position` | `bigserial` — the truth of FIFO. Not `now()`: enqueues within the same millisecond must still have a definite order, and it must not depend on the clock |
+| `interrupted_run_id` | Only for `steer`: the run it **interrupted** at the moment it was enqueued. **The sole criterion for "is this abort a steering action, or did the user press stop"** — hence the run state machine has zero changes (no new status, no new termination reason), and the decision falls entirely on the queue side |
+| `run_id` | The run it triggered after successful delivery |
+| `claimed_at` | The moment it enters `delivering`. **Once expired (`CLAIM_STALE_MS` = 60s, converted server-side with `make_interval`) it can be re-claimed** — the criterion is written into both the pick of the dequeue scan and the claiming CAS, two statements (both places must use the same criterion, otherwise "it can be selected but never claimed"). Why this criterion exists: claiming and creating the run span two commits, so one crash in between leaves that row stuck in `delivering` — neither delivered, nor taken back (`recall` only touches `pending`), and it still counts against the 20-row cap, with no clue at all in the UI. **The criterion lives in SQL, and the fake pool of the unit tests implements its own JS copy of the same criterion ⇒ behavior tests cannot reach it**, hence a separate source-level assertion (`queued-inputs-wiring.test.js`; the mutation "pick reverted to recognizing only pending" was measured to go red, prior case: the dead-fiber wire of #331)|
 
-**为什么落 DB 而不是照抄 pi 的内存队列**（`pi-agent-core` `Agent.steeringQueue`）：pi 的队列随进程消失（其自身注释："dead wrapper (no state) means the queue is gone"），而本站不变式 3「DB 是状态真相」+ 容器是牲口 ⇒ 用户打进来的话不能随进程或页面消失。实测症状：关页面 = 那句话蒸发；容器重启 = 排好的队全没了。
+**Why it lands in the DB instead of copying pi's in-memory queue** (`pi-agent-core` `Agent.steeringQueue`): pi's queue disappears with the process (its own comment: "dead wrapper (no state) means the queue is gone"), whereas this site's invariant 3 "the DB is the state truth" + containers are disposable ⇒ what users type in must not vanish with the process or the page. Measured symptoms: closing the page = that utterance evaporates; a container restart = the whole queued line is gone.
 
-**红线**：入队**只写本表**。提前写 `messages` 会破坏 #77 P3 PR②b B2 的「`messages` = 纯锚点行」；提前 `appendUserInputTurn` 更糟——**还没说出口的话**就进了模型上下文，并被读侧渲染成已发送。投递时才走 `postMessage` 那条唯一发送路（#261B）。
+**Red line**: enqueuing **writes only this table**. Writing `messages` ahead of time would break #77 P3 PR②b B2's "`messages` = pure anchor rows"; calling `appendUserInputTurn` ahead of time is worse — **an utterance not yet spoken** enters the model context and gets rendered by the read side as already sent. Only at delivery does it go through `postMessage`, the single send path (#261B).
 
-**投递判定**（`drainQueuedInputs`，由 run 终态的**五处**产出点驱动，漏一处即队列卡死）：队头是 `steer` ⇒ 无条件投；队头是 `follow_up` 且正常终态（`end_turn` / `no_tool` / `judge_done`）⇒ 投；`follow_up` + `aborted` 且**存在 `kind='steer' AND interrupted_run_id = 本 run`** ⇒ 投（用户意图就是接着说）；其余（用户按停止 / `failed` / `persistence_failed` / `max_rounds_cap`…）⇒ **不投，留在队列**——别把排队的话烧在一个坏 run 上。另加容器存活闸门：容器不在 ⇒ 不投、**不丢**，快照带 `blocked='container_not_running'` 让界面说清「为什么还没发」。
+**Delivery decision** (`drainQueuedInputs`, driven by the **five** production points of a run's terminal state; missing one jams the queue): the queue head is `steer` ⇒ deliver unconditionally; the queue head is `follow_up` and the terminal state is normal (`end_turn` / `no_tool` / `judge_done`) ⇒ deliver; `follow_up` + `aborted` and **there exists `kind='steer' AND interrupted_run_id = this run`** ⇒ deliver (the user's intent is exactly to keep talking); everything else (the user pressed stop / `failed` / `persistence_failed` / `max_rounds_cap`…) ⇒ **do not deliver, leave it in the queue** — do not burn a queued utterance on a broken run. A container-liveness gate is added on top: the container is not running ⇒ do not deliver and **do not drop**, the snapshot carries `blocked='container_not_running'` so the UI can state clearly "why it has not been sent yet".
 
 ### 1.30 `login_email_codes` — 登录第二因素「邮箱验证码」（issue #449，migration 0026）
 
