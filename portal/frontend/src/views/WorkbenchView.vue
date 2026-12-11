@@ -218,7 +218,8 @@ onMounted(async () => {
 // ---- issue #55 B4：移动端抽屉（≤768px，Tailwind max-md: 变体替代旧 offcanvas 桥接）----
 const drawerOpen = ref(false);
 // 切目录/切会话（离开会话）时收起抽屉——旧 switchProject/openSession 的 classList.remove('drawer-open')。
-watch([() => store.dirCwd, () => store.sessionId], () => { drawerOpen.value = false; });
+// #1044 F3：同时清预览目标——否则面板继续显示旧目录的文件（v-if 仍真、cwd 已陈旧）。
+watch([() => store.dirCwd, () => store.sessionId], () => { drawerOpen.value = false; previewTarget.value = null; });
 
 // ---- issue #1041：文件预览面板的目标（由 SidebarPanel emit preview-file 递上来）----
 // 状态为何在视图：面板要是 <main> 内消息 <section> 的**兄弟**（桌面 inline、移动全屏 sheet），
@@ -560,7 +561,7 @@ function onFoldNodeClick(index: number): void {
         @keydown="sidebar.onHandleKeydown"
       ></div>
 
-      <section class="relative flex flex-1 flex-col min-w-0 md:min-w-[24rem]">
+      <section class="relative flex flex-1 flex-col min-w-0" :class="previewTarget ? 'lg:min-w-[24rem]' : ''">
         <!-- issue #816 常驻条：在滚动容器**之外**（不随消息流滚走），无折叠（`sessionFolds === []`）时
              整条不渲染。它是「这个会话已经丢了多早期细节」的真信号（#197 同源口径），展开才看清单。 -->
         <button

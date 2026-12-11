@@ -1138,4 +1138,30 @@ describe('WorkbenchView · 文件预览面板挂载位（#1041）', () => {
     expect(wrapper.find('[role="region"]').exists()).toBe(false);
     expect(document.body.style.overflow).toBe(overflowBefore);
   });
+
+  it('#1044 F1：消息 section 的 lg:min-w-[24rem] 只在面板打开时绑——无面板不带、有面板才带', async () => {
+    const wrapper = await mountWorkbench();
+    const main = wrapper.get('main').element as HTMLElement;
+    const msgSection = () => main.querySelector(':scope > section') as HTMLElement;
+    // 未打开：消息区可自由收缩，不能带 min-w-[24rem]（否则窄视口无面板也会横向溢出）
+    expect(msgSection().className).not.toContain('lg:min-w-[24rem]');
+    expect(msgSection().className).not.toContain('md:min-w-[24rem]');
+    wrapper.findComponent(SidebarPanel).vm.$emit('preview-file', { cwd: '~/projects/demo', path: 'sub/note.txt' });
+    await tick();
+    // 打开：消息区下限抬到 24rem，与面板的 lg:shrink 配合
+    expect(msgSection().className).toContain('lg:min-w-[24rem]');
+  });
+
+  it('#1044 F3：面板开着时改 dirCwd ⇒ previewTarget 清空、面板卸载（不留旧目录文件）', async () => {
+    const wrapper = await mountWorkbench();
+    wrapper.findComponent(SidebarPanel).vm.$emit('preview-file', { cwd: '~/projects/demo', path: 'sub/note.txt' });
+    await tick();
+    expect(wrapper.find('[role="region"]').exists()).toBe(true);
+    const store = useWorkbenchStore();
+    store.dirCwd = '~/projects/other';
+    await tick();
+    // 切目录 ⇒ 面板整个卸载（region / dialog 都不在），不继续显示旧 cwd 的文件
+    expect(wrapper.find('[role="region"]').exists()).toBe(false);
+    expect(wrapper.find('[role="dialog"]').exists()).toBe(false);
+  });
 });

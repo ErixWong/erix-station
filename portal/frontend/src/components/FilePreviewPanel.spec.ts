@@ -337,8 +337,8 @@ describe('FilePreviewPanel（issue #84 P6 文件预览）', () => {
     await tick();
     await wrapper.find('[role="region"]').trigger('keydown', { key: 'Escape' });
     expect(onClose).toHaveBeenCalledTimes(1);
-    // 遮罩类名带 max-md: 前缀（桌面不渲染遮罩）：CSS 选择器里的 `:` 与 `/` 都要转义
-    await wrapper.find('.max-md\\:bg-black\\/40').trigger('click');
+    // 遮罩类名带 max-lg: 前缀（桌面不渲染遮罩）：CSS 选择器里的 `:` 与 `/` 都要转义
+    await wrapper.find('.max-lg\\:bg-black\\/40').trigger('click');
     expect(onClose).toHaveBeenCalledTimes(2);
     wrapper.unmount();
   });
@@ -498,23 +498,31 @@ describe('FilePreviewPanel 右侧面板形态（#1041）', () => {
     wrapper.unmount();
   });
 
-  it('两档形态的类名都在：桌面 md:w-[42rem] 可被压缩 满高左边框；移动 max-md:fixed max-md:inset-0 max-md:z-50', async () => {
+  it('两档形态的类名都在（#1044 F1 抬到 lg 断点）：桌面 lg:w-[42rem] 可被压缩 满高左边框；移动 max-lg:fixed max-lg:inset-0 max-lg:z-50；md: 前缀彻底消失', async () => {
     vi.stubGlobal('fetch', vi.fn(async () => okFile('text', 'hi')));
     const wrapper = mountPanel();
     await tick();
-    // 外层容器（面板的父元素）：移动全屏固定层，桌面 md:contents ⇒ 面板直接成 <main> 的 flex item
+    // 外层容器（面板的父元素）：移动全屏固定层，桌面 lg:contents ⇒ 面板直接成 <main> 的 flex item
     // （根容器前有注释节点 ⇒ 组件是 fragment，wrapper.element 不可靠，用 region 的 parentElement 定位）
     const shell = wrapper.find('[role="region"]').element.parentElement as HTMLElement;
     const shellCls = shell.className;
-    for (const cls of ['max-md:fixed', 'max-md:inset-0', 'max-md:z-50', 'md:contents']) {
+    for (const cls of ['max-lg:fixed', 'max-lg:inset-0', 'max-lg:z-50', 'lg:contents']) {
       expect(shellCls).toContain(cls);
     }
+    // 旧 md: 断点（=768px）已抬到 lg（=1024px）：768–1023 塞不下「侧栏 480 + 消息 24rem + 面板」
+    for (const dead of ['max-md:fixed', 'max-md:inset-0', 'max-md:z-50', 'md:contents']) {
+      expect(shellCls).not.toContain(dead);
+    }
     const panelCls = (wrapper.find('[role="region"]').element as HTMLElement).className;
-    for (const cls of ['md:shrink', 'md:w-[42rem]', 'md:h-full', 'md:border-l', 'md:border-black/10']) {
+    for (const cls of ['lg:shrink', 'lg:w-[42rem]', 'lg:h-full', 'lg:border-l', 'lg:border-black/10']) {
       expect(panelCls).toContain(cls);
     }
-    for (const cls of ['max-md:absolute', 'max-md:inset-x-0', 'max-md:bottom-0', 'max-md:rounded-t-lg']) {
+    for (const cls of ['max-lg:absolute', 'max-lg:inset-x-0', 'max-lg:bottom-0']) {
       expect(panelCls).toContain(cls);
+    }
+    // 面板上任何形态类都不再带 md: / max-md: 前缀（断点已整体抬到 lg）
+    for (const dead of ['md:shrink', 'md:w-[42rem]', 'md:h-full', 'md:border-l', 'max-md:absolute', 'max-md:inset-x-0', 'max-md:bottom-0']) {
+      expect(panelCls).not.toContain(dead);
     }
     // 旧的居中定位必须彻底消失（inline 面板不再居中浮层）
     for (const dead of ['md:left-1/2', 'md:top-1/2', 'md:-translate-x-1/2', 'md:-translate-y-1/2', 'md:h-[80vh]', 'md:max-w-[92vw]']) {
@@ -523,7 +531,7 @@ describe('FilePreviewPanel 右侧面板形态（#1041）', () => {
     wrapper.unmount();
   });
 
-  it('遮罩只在 max-md 下存在：遮罩元素只带 max-md: 前缀类，桌面 md:hidden', async () => {
+  it('遮罩只在 max-lg 下存在：遮罩元素只带 max-lg: 前缀类，桌面 lg:hidden（无 md: 残留）', async () => {
     vi.stubGlobal('fetch', vi.fn(async () => okFile('text', 'hi')));
     const wrapper = mountPanel();
     await tick();
@@ -531,12 +539,15 @@ describe('FilePreviewPanel 右侧面板形态（#1041）', () => {
     const overlay = shell.firstElementChild as HTMLElement;
     expect(overlay).toBeTruthy();
     const cls = overlay.className;
-    for (const c of ['max-md:absolute', 'max-md:inset-0', 'max-md:bg-black/40', 'md:hidden']) {
+    for (const c of ['max-lg:absolute', 'max-lg:inset-0', 'max-lg:bg-black/40', 'lg:hidden']) {
       expect(cls).toContain(c);
     }
     // 无前缀的 absolute / bg-black/40 不许留：留着等于桌面无条件画一层遮罩
     expect(cls).not.toMatch(/(^|\s)absolute(\s|$)/);
     expect(cls).not.toMatch(/(^|\s)bg-black\/40(\s|$)/);
+    // md: / max-md: 前缀已全部换成 lg: / max-lg:
+    expect(cls).not.toContain('max-md:');
+    expect(cls).not.toMatch(/(^|\s)md:/);
     wrapper.unmount();
   });
 
