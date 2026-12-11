@@ -22,6 +22,7 @@ const WHITELIST = [
   'docs/design/principles.md',
   'docs/ops/ci-release.md',
   'docs/ops/ledger-brick-inspection.md',
+  'docs/env.md',
 ];
 
 function runRepo() {
@@ -60,6 +61,11 @@ const GREEN_FILES = {
     '# English\n\n> **Language:** English · [简体中文](ledger-brick-inspection.zh.md)\n\nBody.\n',
   'docs/ops/ledger-brick-inspection.zh.md':
     '# 中文\n\n> **语言：** [English](ledger-brick-inspection.md) · 简体中文\n\n正文。\n',
+  // T2-片E-1：docs/env.md 语言对——夹具跟着白名单走。
+  'docs/env.md':
+    '# English\n\n> **Language:** English · [简体中文](env.zh.md)\n\nBody.\n',
+  'docs/env.zh.md':
+    '# 中文\n\n> **语言：** [English](env.md) · 简体中文\n\n正文。\n',
 };
 
 /** @param {{ files?: Record<string, string> }} [spec] */
