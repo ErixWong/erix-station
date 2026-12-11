@@ -111,7 +111,7 @@ test('余量告警带：预算内但余量 ≤1024 时报 WARN，且不影响退
 });
 
 test('英文形态手抄断言：正向夹具必须被抓（pin / suite-count / test-count / tool-count）', (t) => {
-  const agents = '# fixture\n\ncurrent pin: 0.36.0\n\nsuite counts 2136 / 2132\n\n1200 tests in the suite\n\nsuite: 2136 passing\n\nthe gateway exposes 28 tools\n';
+  const agents = '# fixture\n\ncurrent pin: 0.36.0\n\nThe erix-agent pin is 0.36.0\n\nsuite counts 2136 / 2132\n\n1200 tests in the suite\n\nsuite: 2136 passing\n\nCI reports 2136 passed and 4 skipped.\n\nthe gateway exposes 28 tools\n';
   const dir = makeFixture({ agents });
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const r = runCapture(dir, []);
@@ -119,10 +119,12 @@ test('英文形态手抄断言：正向夹具必须被抓（pin / suite-count / 
   assert.match(r.out, /^RED\s+hand-copied-pin:/m);
   assert.match(r.out, /^RED\s+hand-copied-suite-count:/m);
   assert.match(r.out, /^RED\s+hand-copied-tool-count:/m);
+  // 「pin is 0.36.0」这类无新鲜度词的写法也必须被抓（评审 cp-2612112359 第 2 条）
+  assert.match(r.out, /AGENTS\.md 5: The erix-agent pin is 0\.36\.0/);
 });
 
-test('英文合法数字：反向夹具必须放过（>= 22 / postgres:16 / §6.1 / 端口 / 0700 / 日期 / 权限成对 / 散文里的数字）', (t) => {
-  const agents = '# fixture\n\nrequires >= 22 of them\n\npostgres:16 is the default\n\nsee §6.1\n\nlisten on 9443 and 9444\n\nchmod 0700 keys\n\nreleased 2026-11-25\n\nmodes 0755 / 0644 are the defaults\n\ncases where 1024 bytes matter\n';
+test('英文合法数字：反向夹具必须放过（>= 22 / postgres:16 / §6.1 / 端口 / 0700 / 日期 / 权限成对 / 尺寸与举例）', (t) => {
+  const agents = '# fixture\n\nrequires >= 22 of them\n\npostgres:16 is the default\n\nsee §6.1\n\nlisten on 9443 and 9444\n\nchmod 0700 keys\n\nreleased 2026-11-25\n\nmodes 0755 / 0644 are the defaults\n\ncases where 1024 bytes matter\n\nNow select version 1.2.3 in the sample manifest.\n\nThe test is 1024 bytes long.\n\nThis tutorial uses 2 tools as placeholders.\n';
   const dir = makeFixture({ agents });
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const r = runCapture(dir, []);
