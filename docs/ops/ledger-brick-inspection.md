@@ -14,7 +14,7 @@ Three mistakes repeat across all the shapes, so they are the real content of thi
 
 | Shape | Where it bites | Recognition criterion | Expected value |
 |---|---|---|---|
-| Chained `partOf` | read side: what `store.load()` hands the engine fails `validate_messages` ⇒ `invalid_messages`, and every resume fails | a row whose `partOf` target **also** carries `partOf`. The write side stamps `partOf` with "the row I just wrote", so the several `tool_result` shards of one logical message form a chain instead of all pointing at the head row | the read-only query returns **0 rows** |
+| Chained `partOf` | read side: **before #351**, what `store.load()` handed the engine failed `validate_messages` ⇒ `invalid_messages` and every resume failed. Since the fold is wired into `store.load()` (#351) existing rows self-heal on read ⇒ a hit names a **shape in the ledger**, not a session that is broken right now | a row whose `partOf` target **also** carries `partOf`. The write side stamps `partOf` with "the row I just wrote", so the several `tool_result` shards of one logical message form a chain instead of all pointing at the head row | the read-only query returns **0 rows** |
 | `:input:` row insertion | read side, same symptom, and **invisible** to the chained-`partOf` query | an `…:input:…` row **overtaken inside its own round**: another row of the same `transcript_key` + `round` that carries `record->>'seq'` has a higher `append_seq`. The host pre-writes the user row at send time (that pre-write is #162) while that round's `tool_result` is only persisted at the next resume, so the ordering key inverts within the round | **0 rows** |
 | Write-side oversized round record | the **write** itself: the run ends `persistence_failed`, and the portal reports the round body over the **1 MiB** cap (#371 / #375 / erix-agent #460) | measure the `record` in **bytes** with `octet_length()` — never `length()`, which counts **characters**; CJK costs 3 bytes per character, so `length()` under-reports by roughly a fifth and says "still has room" after the byte cap is already crossed. The resulting `400` is not in the runner's retry set, so it terminates without a single retry | the largest folded `record` per session stays under the cap |
 
@@ -24,15 +24,13 @@ Three mistakes repeat across all the shapes, so they are the real content of thi
   return 0.
 - Neither read-side predicate detects the write-side shape: both can return 0 while the session is still broken — that
   one is judged by **size**, out of band.
-- A fourth shape exists (a `:resume` carrier replaying a `tool_use` already settled in another round); it is found by matching event rows against ledger rows and has its own inspection query.
+- A fourth shape exists (a `:resume` carrier replaying a `tool_use` whose `tool_result` is absent from the same `(transcript_key, round)` but settled in another round). Its predicate reads **ledger rows only** — `transcript_rounds.record->'messages'`, `tool_use` against `tool_result`, with **both `EXISTS` clauses required**: drop the first and every normal multi-row round from 0.23+ shows up, drop the second and it turns into "the result never landed", a different fault. Expect **0 rows**. The snapshot classifies it as a **historical fossil**, not a shape the current write side still produces.
 
 Details and the day's evidence: [`transcript-ledger-inspection.md`](transcript-ledger-inspection.md) §0, §1.1, §5, §5.1, §6, §7.1 (Chinese).
 
 ## 2. Running the inspection (read-only)
 
-- **Chains**: select rows where `record->>'partOf'` is present **and** the row addressed by that value also has
-  `record->>'partOf'`; expect **0 rows**. A non-zero count is a statement about shape, not about health: once the fold
-  is wired into the engine-facing `store.load()`, chained rows are tolerated at read time.
+- **Chains**: count rows where `record ? 'partOf'` holds **and** the row it points at — matched inside the same `transcript_key` by `b.record->>'dedupKey' = a.record->>'partOf'` — itself carries `partOf`. Mind the shape of the expectation: the **counting** form returns one row holding `0`, the **detail** form returns no rows; do not write "expect 0 rows" about a count. A non-zero count is a statement about shape, not about health: since #351 wired the fold into the engine-facing `store.load()`, chained rows are tolerated at read time.
 - **Overtaken `:input:` rows**: the predicate of §5.1 of the snapshot — same `transcript_key` and `round`, a row where
   `record ? 'seq'` holds at a higher `append_seq`; expect **0 rows**.
 - **Oversized records**: per session, list `round`, `octet_length(record::text)` and the folded-payload byte length for
@@ -50,20 +48,15 @@ Details and the day's evidence: [`transcript-ledger-inspection.md`](transcript-l
 
 Before touching the ledger — the three prerequisites of §2.0, in that order:
 
-1. **Back up** into a dedicated backup table holding the id plus exactly the columns about to change (`dedup_key` /
-   `append_seq` / the whole `record`), created `IF NOT EXISTS` and filled under a `NOT EXISTS … WHERE b.id = t.id` guard:
-   that guard is what stops a rerun from overwriting the first backup, hence what keeps rollback alive.
-2. **Rehearse on a throwaway copy**: `pg_dump` → restore into a scratch database → run the repair there → run the same
-   verification there. Do not touch the real one until the rehearsal is green; `pg_dump` serialises, which is also how
-   the "no writes while inspecting" rule is actually met — not by hoping the window stays quiet.
+1. **Back up** into a dedicated backup table holding the locating columns plus **only the column that shape actually changes**: the chained shape changes `record` (the snapshot's own backup is `SELECT id, transcript_key, round, record … WHERE record ? 'partOf'`), the insertion shape changes `append_seq` and leaves `record` byte-identical (§5.2). **No repair rewrites `dedup_key`** — it is the idempotency key, and naming it as a backed-up column hides which repair you ran. Create `IF NOT EXISTS` and fill under a `NOT EXISTS … WHERE b.id = t.id` guard: that guard is what stops a rerun from overwriting the first backup, hence what keeps rollback alive.
+2. **Rehearse on an isolated scratch copy**: `createdb station_rehearsal` + `docs/data/schema.sql` and `deploy/migrations/*`, or `pg_dump | pg_restore` off the backup; run the repair and the same verification there, and do not touch the real database until the rehearsal is green. ⚠ `pg_dump` yields a **point-in-time consistent** dump — it does **not** stop the live database from taking further writes. The "no writes while inspecting" rule is met by the inspection being `SELECT`-only (§2); whether to quiesce writes before a repair is a separate decision (a maintenance window), not something `pg_dump` does for you.
 3. **Read the diff first**: the rehearsal must print how many rows it would change **and** the real before/after values
    (each chained shard, the `partOf` it holds now, the chain head it should hold, and that head's `dedup_key` +
    `append_seq`, so they can be cross-checked against the rows located in §2). "The script ran" is not a result.
 
 Then the four steps, each with its own job:
 
-- **Rehearse (read-only)** — compute the target, change nothing: walk the chain with `WITH RECURSIVE … UNBOUNDABLE`
-  following `partOf` hop by hop (a one-hop join is not enough) and list the rows with their target values.
+- **Rehearse (read-only)** — compute the target, change nothing: walk the chain with `WITH RECURSIVE` following `partOf` hop by hop (a one-hop join is not enough) **and keep the cycle guard** `AND hop.depth < 32` (PostgreSQL has no `UNBOUNDABLE` syntax; the real chain is at most as long as that round's parallel tool calls, so 32 is ample, and without the guard a cycle never terminates). Then list the rows with their target values — §2.1 of the snapshot is the read-only version of exactly this query.
 - **Repair (replayable, idempotent)** — change only what the shape requires: rewrite `record.partOf` of the chained
   rows **in place** to the chain head's `dedupKey`, or, for the insertion shape, move only the ordering key with
   `append_seq = nextval('transcript_rounds_append_seq_seq')`. No added rows, no deletes, no DDL. The predicate that
@@ -97,7 +90,8 @@ Details and the day's evidence: [`transcript-ledger-inspection.md`](transcript-l
 |---|---|
 | Who writes the shape (why chains appear at all) | upstream engine, erix-agent's write side (`src/loop/orchestrator.js`) |
 | Reading the shape back (the one-hop fold) | upstream engine (`foldMessageRows`), tracked as erix-agent #415 |
-| The station's conversation projection | erix-station `portal/src/transcript-fold.js` (`planFold`) — a stopgap to delete once upstream lands, kept only while the ledger still holds chains (#341) |
+| The station's display projection | erix-station `portal/src/display-projection.js` (`projectTranscriptForDisplay`) — the read-side text / blocks / reasoning / fold projection; the living spec is [`conversation-state.md`](../design/conversation-state.md) |
+| Carrier selection over the ledger | erix-station `portal/src/transcript-fold.js` (`isRoundCarrier` + `planFold`) — the **single landing point** for which row carries a round. The engine read path is supposed to become its **second consumer**; it is not a stopgap to delete once upstream lands |
 | The engine's own resume path | erix-station `runner/lib/store.js` (`load`), reusing that unfolding, so rows already in the ledger self-heal on read (#351) |
 | The ledger rows themselves | operations: the inspection and the repair above; no code change is required for existing rows |
 
