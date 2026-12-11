@@ -263,3 +263,92 @@ test('login-email-code 与 idempotency 的内部断言（RangeError/Error/TypeEr
   // 结论：http.js catch 中这三类都落最后兜底，兜底现按语言挑 sendJson(res, 500, errorBody('internal', locale === 'en' ? 'internal error' : '服务器内部错误'))，
   // 中文断言文案永远不会出现在客户端响应体里，无需补 en。
 });
+
+// ---------------------------------------------------------------------------
+// #1031 返修：预览 host 的 deny 文案（`preview.js#deny` → `http.js#denyMessage`）
+//
+// 为什么单独一条：deny 的结果**不经** `pickMessage`（那是 Error 的口），走的是
+// `errorBody(result.code, result.message)` 直写。所以它的语言选择是另一条代码路径，
+// 上面 CASES 那套（都经 pickMessage）覆盖不到它。
+// 预览 host 的 deny 是**用户面**：用户在浏览器里直接打开 `<fde>-p-<port>.<域名>` 看到的就是它。
+// ---------------------------------------------------------------------------
+
+/** 只有 forward-auth 需要的最小池：一条 allocated 的 port_allocation + 审计槽。 */
+class ForwardAuthPool extends FakePool {
+  constructor() {
+    super({ users: [] });
+  }
+
+  async query(sql, params = []) {
+    if (sql.includes('INSERT INTO audit_log')) return { rows: [] };
+    if (sql.includes('FROM port_allocations a')) {
+      return {
+        rows: [{
+          id: 'pa1', fde_id: 'u1', state: 'allocated', exposure: 'private',
+          hostname: 'alice-p-4100.fde.erix.vip', fde_name: 'alice', user_status: 'active',
+        }],
+      };
+    }
+    return super.query(sql, params);
+  }
+}
+
+async function startForwardAuthServer() {
+  const staticDir = trackTmp(fs.mkdtempSync(path.join(os.tmpdir(), 'station-http-msg-static-')));
+  const config = {
+    cookie: cookieSettings('dev-msg-fa', 604800),
+    sessionTtlSeconds: 604800, sessionRenewIntervalSeconds: 3600,
+    loginRateLimit: { maxFailures: 100, windowMs: 60_000, blockMs: 60_000, maxEntries: 10000 },
+    totpRateLimit: { maxFailures: 100, windowMs: 60_000, blockMs: 60_000, perTokenMaxFailures: 100, maxEntries: 10000 },
+    kdfConcurrency: 2, kdfQueueLimit: 100, kdfQueueTimeoutMs: 30000,
+    maxLoginLength: 128, maxPasswordLength: 256,
+    totp: { issuer: 'erix-station-test', digits: 6, period: 30, window: 1 },
+    dockerHost: 'tcp://127.0.0.1:1', staticDir,
+  };
+  const server = createServer({
+    pool: new ForwardAuthPool(), config, docker: null,
+    llmGateway: { async listCredentials() { return { credentials: [] }; }, async listModels() { return { data: [] }; } },
+    log: { error: () => {}, warn: () => {}, log: () => {} },
+  });
+  await new Promise((res) => server.listen(0, '127.0.0.1', res));
+  return { base: `http://127.0.0.1:${server.address().port}`, close: () => new Promise((res) => server.close(res)) };
+}
+
+async function hitForwardAuth(base, headers) {
+  const res = await fetch(`${base}/api/forward-auth`, {
+    method: 'POST',
+    headers: {
+      'x-forwarded-host': 'alice-p-4100.fde.erix.vip',
+      'x-forwarded-uri': '/',
+      'x-forwarded-method': 'GET',
+      'x-forwarded-proto': 'https',
+      ...headers,
+    },
+  });
+  return { status: res.status, error: (await res.json())?.error };
+}
+
+test('#1031 预览 deny 双语：无票访问 ⇒ 中文腿（默认）与英文腿（Cookie: locale=en）逐字各自成立', async () => {
+  const s = await startForwardAuthServer();
+  try {
+    // 中文腿：不带任何语言线索 ⇒ DEFAULT_LOCALE(zh-CN)，中文原文。
+    const zh = await hitForwardAuth(s.base, {});
+    assert.equal(zh.status, 403);
+    assert.equal(zh.error.code, 'preview_ticket_required', '错误码不变（形状不动）');
+    assert.equal(zh.error.message, '需要预览票才能访问', '中文腿逐字');
+    assert.equal('en' in zh.error, false, '`en` 不许外泄到错误体');
+
+    // 英文腿：`Cookie: locale=en`。
+    const en = await hitForwardAuth(s.base, { cookie: 'locale=en' });
+    assert.equal(en.status, 403);
+    assert.equal(en.error.code, 'preview_ticket_required');
+    assert.equal(en.error.message, 'preview ticket required', '英文腿逐字');
+
+    // 第二根腿：`Accept-Language`（没设过 locale cookie 的用户走这条；它靠 routes.js 的
+    // `authRequestHeaders` 白名单被转发进来——白名单缺它这条就会恒落回中文）。
+    const byHeader = await hitForwardAuth(s.base, { 'accept-language': 'en-US,en;q=0.9' });
+    assert.equal(byHeader.error.message, 'preview ticket required', 'Accept-Language 腿');
+  } finally {
+    await s.close();
+  }
+});

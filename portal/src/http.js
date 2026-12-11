@@ -162,6 +162,21 @@ function pickMessage(err, locale) {
   return err.message;
 }
 
+/**
+ * 预览 host 的 deny 文案（#1031）：`preview.js#deny()` 返回的是**普通对象**（不是 Error），
+ * 而它的结果由 `handleForwardAuth` 用 `errorBody(code, message)` **直写**进响应——那条路不经
+ * `pickMessage`，所以语言选择必须在这里显式做一次。形状与 `pickMessage` 同口径：
+ * `locale === 'en'` 且有 `en` 对就出英文，否则出中文 `message`。
+ *
+ * ⚠ 依赖 `routes.js` 的 `authRequestHeaders` 白名单：auth 子请求只拿得到白名单里的头。
+ *   `Cookie`（带 `locale`）与 `Accept-Language` 都在列，否则本函数会恒落回中文。
+ */
+function denyMessage(result, req) {
+  const locale = resolveRequestLocale(req);
+  if (locale === 'en' && typeof result?.en === 'string' && result.en !== '') return result.en;
+  return result?.message;
+}
+
 function getCookie(req, name) {
   const header = req.headers.cookie;
   if (!header) return null;
@@ -6410,7 +6425,7 @@ async function handleForwardAuth(req, res, ctx) {
     // #241：deny 也带 CORS 头（状态码与错误信封不变）。落点在 portal：实测 Traefik v3.7.13
     // 会把 auth 子响应的头透给客户端，所以无需在边缘再加 cors 中间件（避免与上游应用自带的
     // ACAO 重复，那会让浏览器报「multiple values」而打断本已正常的带凭据请求）。
-    return sendJson(res, result.status, errorBody(result.code, result.message), corsDenyHeaders(origin));
+    return sendJson(res, result.status, errorBody(result.code, denyMessage(result, req)), corsDenyHeaders(origin));
   }
 
   // 放行 → allocated→active 幂等升级（fde-platform §8.6）；不写 route outbox、不重发路由。
