@@ -197,6 +197,23 @@ export class FakePool {
       return { rows: p ? [{ user_id: p.user_id }] : [] };
     }
 
+    // #1034 #3：重设口令事务里作废该用户全部**未消费**的待决登录（按 `user_id` 命中，非 token_hash）。
+    //   必须排在下面 consumePendingToken 那条**之前**：那条把 `params[0]` 当 token_hash 解读，会把这条误接走。
+    //   事务内的写要登记 `_txUndo`（fix#6「审计写失败⇒全回滚」要求回滚后 pending 仍未消费）。
+    if (sql.includes('UPDATE login_pending SET used_at') && sql.includes('user_id = $1')) {
+      const [userId, now] = params;
+      let n = 0;
+      for (const p of this.pending) {
+        if (p.user_id === userId && p.used_at === null) {
+          const before = p.used_at;
+          p.used_at = now;
+          n += 1;
+          if (this._txUndo) this._txUndo.push(() => { p.used_at = before; });
+        }
+      }
+      return { rows: [], rowCount: n };
+    }
+
     // consumePendingToken：单次消费 + 过期校验
     if (sql.includes('UPDATE login_pending SET used_at')) {
       const [tokenHash, now] = params;

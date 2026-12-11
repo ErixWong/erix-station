@@ -64,9 +64,33 @@ export function generateCode({ random } = {}) {
   return String(n).padStart(PASSWORD_RESET_CODE_LENGTH, '0');
 }
 
-/** `sha256(code)` hex —— 与 `login-email-code.hashEmailCode` / `auth.hashToken` 同一写法（不引入第二套哈希）。 */
-export function hashCode(code) {
-  return crypto.createHash('sha256').update(String(code)).digest('hex');
+/**
+ * 重设码的哈希：**HMAC-SHA256**（不是裸 `sha256`）。密钥是服务端已有的 `SESSION_SIGNING_KEY`
+ * （由调用方 `http.js` 从 `config.previewSessionSigningKey` 取出注入——本模块仍**不读 env**）。
+ *
+ * 为什么这里**必须**是带密钥的 HMAC，而登录邮箱码那侧裸 sha256 就够（别被「登录也是 sha256」说服）：
+ *   * 6 位码只有 10^6 种，任何拿得到 `password_reset_codes` 表（或一份 DB 备份）的人都能**离线**把
+ *     每行反解回明文码——1 秒内穷举完，再拿公开 `verify` 端点直接改口令。在线尝试上限（5 次/码）
+ *     拦不住离线穷举，因为离线没有计数器。
+ *   * 登录邮箱码那侧同样的低熵，但它的哈希行挂在 `pending_token_hash` 下，而 pending token 本身是
+ *     **高熵秘密**、攻击者没有 ⇒ 光有表反解出码也没用（凑不齐那一步的凭证）。重设码行只挂
+ *     `user_id`（**不是秘密**）⇒ **这张表本身**就够攻击者用，所以重设码比登录码更该加密钥。
+ *   * HMAC 把「没有 pepper 就无法离线验证」变成硬防线：没有 `SESSION_SIGNING_KEY`，拿到整张表也
+ *     只能对着每行盲猜 10^6 次而**没有判据**，离线穷举的「判据」这一环被摘掉。
+ *
+ * 把 `userId` 与一个**域分隔前缀**一并绑进 HMAC 输入（不是只签码本身）：
+ *   * `userId` 绑定 ⇒ 同一枚码对不同用户是不同摘要，且一枚码不能跨用户行挪用（按行校验时 pepper+userId 都对得上才算）。
+ *   * `password-reset-code-v1` 前缀 ⇒ 与将来可能复用同一 pepper 的其它用途做域分隔，避免跨用途摘要碰撞/重放。
+ *
+ * pepper 缺失 / 空串 ⇒ **抛错**（宁可炸，也不静默退化成无盐——那正是这条要修的洞）。
+ */
+export function hashCode(code, { userId, pepper } = {}) {
+  if (typeof pepper !== 'string' || pepper === '') {
+    throw new Error('hashCode 需要非空 pepper（缺失会静默退化成无盐哈希，#1034 HIGH）');
+  }
+  return crypto.createHmac('sha256', pepper)
+    .update(`password-reset-code-v1\n${userId}\n${String(code)}`)
+    .digest('hex');
 }
 
 /** 等长 hex 常量时间比对；长度不等/非 hex 先返回 false（绝不让 timingSafeEqual 抛长度错误）。 */
@@ -115,10 +139,11 @@ export async function createCode(
     resendCount = 0,
     ip = null,
     userAgent = null,
+    pepper,
     now = new Date(),
   } = {},
 ) {
-  const codeHash = hashCode(code);
+  const codeHash = hashCode(code, { userId, pepper });
   const expiresAt = new Date(new Date(now).getTime() + ttlSeconds * 1000);
   const res = await pool.query(
     `INSERT INTO password_reset_codes
@@ -144,7 +169,7 @@ const SELECT_LATEST_UNCONSUMED = `SELECT id, code_hash, expires_at, attempts, ma
  * HTTP 层把这四种**一律**映射成同一个 `401 password_reset_code_invalid`（与「账号不存在」同形），
  * 否则「码错」与「账号不存在」的差别就成了账号存在性探针。
  */
-export async function verifyCode(pool, { userId, code, now = new Date() } = {}) {
+export async function verifyCode(pool, { userId, code, pepper, now = new Date() } = {}) {
   if (userId == null || userId === '') return { ok: false, reason: 'not_found' };
   const { rows } = await pool.query(SELECT_LATEST_UNCONSUMED, [userId]);
   const row = rows?.[0];
@@ -164,7 +189,7 @@ export async function verifyCode(pool, { userId, code, now = new Date() } = {}) 
     return { ok: false, reason: 'too_many_attempts' };
   }
 
-  const codeHash = hashCode(code);
+  const codeHash = hashCode(code, { userId, pepper });
   if (!safeEqualHex(codeHash, row.code_hash)) {
     // 码错：必须落 attempts；达到上限时同一条语句作废（否则第 6 次还能接着试）。
     await pool.query(
@@ -177,6 +202,25 @@ export async function verifyCode(pool, { userId, code, now = new Date() } = {}) 
     return { ok: false, reason: 'mismatch' };
   }
   return { ok: true, codeHash };
+}
+
+/**
+ * 按 id 精确作废**本次那一枚**码（#1034 #4：发信失败的回滚）。
+ *
+ * 为何需要它：重发时先 `createCode` 插新行再发信；若发信失败，新行仍在库里，而校验侧只认
+ * 「最新一条未消费」⇒ 用户手上那封旧邮件里的码会被这枚**没送到**的新码遮蔽而失效。
+ * 把本次这枚按 id 消费掉 ⇒ 先前仍有效的旧码重新成为「最新未消费」而恢复可用。
+ *
+ * 只按主键 `id` + `consumed_at IS NULL` 精确命中本次那一行（别误删同账号其它行）；幂等（已消费则无行可改）。
+ * 与 `verifyCode` 里「尝试用尽」那条同形 SQL（复用同一条假库分支）。
+ */
+export async function discardCode(pool, { id, now = new Date() } = {}) {
+  if (id == null) return { rowCount: 0 };
+  const res = await pool.query(
+    `UPDATE password_reset_codes SET consumed_at = $2 WHERE id = $1 AND consumed_at IS NULL`,
+    [id, now],
+  );
+  return { rowCount: res.rowCount ?? res.rows?.length ?? 0 };
 }
 
 /**
@@ -201,7 +245,7 @@ export async function invalidateOtherCodes(pool, { userId, keepCodeHash, now = n
 
 /**
  * **一个事务**里办完重设：① 原子消费码 → ② 换口令（并清 `must_change_password`）→
- * ③ 全量吊销该用户的会话 → ④ 写审计。任一步失败 ⇒ `ROLLBACK`，库里一格不变。
+ * ③ 全量吊销该用户的会话 → ③b 作废该用户全部未消费的待决登录（`login_pending`）→ ④ 写审计。任一步失败 ⇒ `ROLLBACK`，库里一格不变。
  *
  * 三条不是随手凑的口径，每条都有理由：
  *   * **先消费再改口令**：消费那条 `UPDATE` 会给码行加行锁，并发/重放的第二个人 `rowCount = 0`
@@ -262,6 +306,15 @@ export async function completePasswordReset(pool, {
            SET revoked_at = now()
          WHERE user_id = $1 AND revoked_at IS NULL`,
       [userId],
+    );
+    // ③b 作废该用户全部**未消费**的待决登录（#1034 #3）：「用旧口令过了第一步、还没走完二因素」
+    //    的那枚 `login_pending` 在重设后不能再换出会话——否则旧口令留下的半程登录能绕过新口令。
+    //    口径与 `consumePendingToken` 同（消费 = 置 `used_at`）；只按 user_id + `used_at IS NULL` 命中未消费的。
+    await client.query(
+      `UPDATE login_pending
+           SET used_at = $2
+         WHERE user_id = $1 AND used_at IS NULL`,
+      [userId, now],
     );
     // ④ 审计（严格写：不 catch，失败就让上面的写一起回滚）。
     if (audit) {

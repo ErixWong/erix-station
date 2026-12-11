@@ -144,6 +144,8 @@ async function startServer({
     maxPasswordLength: 256,
     staticDir,
     mail: { killSwitch: false },
+    // #1034 #1：重设码的 HMAC pepper 来源（生产是 SESSION_SIGNING_KEY，测试给个固定假值即可）。
+    previewSessionSigningKey: 'test-pepper',
     loginEmailCode: { ttlSeconds: 600, maxAttempts: 5, resendCooldownSeconds: 60, maxResends: 3 },
     ...(passwordResetCode ? { passwordResetCode } : {}),
     ...(sendCooldownMaxFailures
@@ -160,7 +162,10 @@ async function startServer({
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   openServers.add(server);
   const base = `http://127.0.0.1:${server.address().port}`;
-  return { server, pool, config, base, close: () => closeServer(server) };
+  // #1034 #2：`drain()` 等在飞发信任务落定（响应先走、发信后走 ⇒ 断言 sent/审计前必须先 drain）。
+  const ctx = server.ctx;
+  const drain = () => Promise.all([...ctx.passwordResetSends].map((p) => Promise.resolve(p).catch(() => {})));
+  return { server, pool, config, base, ctx, drain, close: async () => { await drain(); await closeServer(server); } };
 }
 
 /** 一条链路的常用夹具：一台 server + 一个 fake mailer + 一个可用账号。 */
@@ -201,9 +206,11 @@ function lastCode(state) {
 }
 
 /** 发码 + 拿码（本单的发码端点每账号每次都铸新码，冷却靠限流器，不靠库里查重）。 */
-async function requestAndCode(base, state, login = 'alice', headers) {
+async function requestAndCode(base, state, login = 'alice', headers, h) {
   const res = await requestReset(base, login, headers);
   assert.equal(res.status, 200, '发码必须 200');
+  // #1034 #2：发信已移到响应之后的异步任务 ⇒ 取码前必须 drain 在飞任务（邮件在任务里才写入 fake mailer）。
+  if (h?.drain) await h.drain();
   return lastCode(state);
 }
 
@@ -225,6 +232,7 @@ test('#1034① 存在的账号 ⇒ 200 恒形状 + 一封含 6 位码的邮件 +
     assert.equal(res.status, 200);
     assert.deepEqual(await res.json(), { status: 'code_sent' }, '响应体必须只有这一键（多一个键就多一条枚举信号）');
 
+    await h.drain(); // #1034 #2：发信与码行都在异步任务里落定（重发作废/审计），断言前先 drain。
     assert.equal(h.mailState.sent.length, 1, '必须恰好发出一封');
     const mail = h.mailState.sent[0];
     assert.equal(mail.to, 'alice@example.com');
@@ -234,7 +242,8 @@ test('#1034① 存在的账号 ⇒ 200 恒形状 + 一封含 6 位码的邮件 +
     const row = h.pool.passwordResetCodes[0];
     assert.equal(row.user_id, 'u1');
     assert.notEqual(row.code_hash, code, '库里绝不能是明文码');
-    assert.equal(row.code_hash, passwordReset.hashCode(code), '存的是 sha256(code) hex');
+    // #1034 #1：存的是 HMAC-SHA256（带 pepper + 绑 userId），不再是裸 sha256。
+    assert.equal(row.code_hash, passwordReset.hashCode(code, { userId: 'u1', pepper: 'test-pepper' }), '存的是 HMAC(code|userId|pepper) hex');
     assert.match(row.code_hash, /^[0-9a-f]{64}$/);
     assert.equal(row.max_attempts, 5);
     assert.equal(row.consumed_at, null);
@@ -251,9 +260,12 @@ test('#1034② 不存在的账号 ⇒ 200 且与存在账号**逐字节同形**�
     const unknown = await requestReset(h.base, 'carol-does-not-exist');
     assert.equal(known.status, 200);
     assert.equal(unknown.status, 200);
+    const knownBody = await known.json();
+    const unknownBody = await unknown.json();
+    await h.drain(); // #1034 #2：alice 的发信与审计都在异步任务里落定 ⇒ 断言 sent/审计前先 drain。
     assert.equal(
-      JSON.stringify(await known.json()),
-      JSON.stringify(await unknown.json()),
+      JSON.stringify(knownBody),
+      JSON.stringify(unknownBody),
       '两种账号的响应体必须逐字节相同',
     );
     assert.equal(h.mailState.sent.length, 1, '只有存在的账号会发信');
@@ -308,6 +320,7 @@ test('#1034⑤ 发信失败 ⇒ 仍 200 同形 + log.warn + 审计 sent:false（
     const res = await requestReset(h.base, 'alice');
     assert.equal(res.status, 200);
     assert.deepEqual(await res.json(), { status: 'code_sent' }, '发信失败与发信成功同形');
+    await h.drain(); // #1034 #2：发信失败走异步任务（warn + discardCode + 审计）⇒ 断言前先 drain。
     assert.ok(warns.some((w) => w.includes('password reset code send failed')), '必须留 log.warn');
     const details = JSON.parse(h.pool.audit.find((a) => a.action === 'auth.password_reset_requested').details);
     assert.deepEqual(details, { login: 'alice', sent: false, reason: 'smtp_unreachable' });
@@ -515,7 +528,7 @@ test('#1034⑮ 非 POST ⇒ 405 method_not_allowed（新口径：中文文案 + 
 test('#1034⑯ 审计两条在册：details 只有 login/sent/reason，序列化后搜不到明文码', async () => {
   const h = await harness();
   try {
-    const code = await requestAndCode(h.base, h.mailState);
+    const code = await requestAndCode(h.base, h.mailState, 'alice', undefined, h);
     assert.equal((await verifyReset(h.base, { code })).status, 200);
     const requested = h.pool.audit.find((a) => a.action === 'auth.password_reset_requested');
     const completed = h.pool.audit.find((a) => a.action === 'auth.password_reset_completed');
@@ -523,6 +536,6 @@ test('#1034⑯ 审计两条在册：details 只有 login/sent/reason，序列化
     assert.deepEqual(Object.keys(JSON.parse(requested.details)).sort(), ['login', 'reason', 'sent']);
     const all = JSON.stringify(h.pool.audit);
     assert.ok(!all.includes(code), `审计里搜不到明文码 ${code}：${all}`);
-    assert.ok(!all.includes(passwordReset.hashCode(code)), '连码哈希都不记（与登录码不同：这枚码能直接改口令）');
+    assert.ok(!all.includes(passwordReset.hashCode(code, { userId: 'u1', pepper: 'test-pepper' })), '连码哈希都不记（与登录码不同：这枚码能直接改口令）');
   } finally { await h.close(); }
 });
