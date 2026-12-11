@@ -211,18 +211,18 @@ Key points of credential injection (fixed by the platform spec, does not vary wi
 - `docker.sock` is **mounted only into `station-docker-proxy`** (never mounted directly into portal); portal reaches it via `DOCKER_HOST=tcp://station-docker-proxy:2375`, and the path allow-list is in deploy-contract §5.1 (in-house admission proxy: 12 contract paths plus create-parameter-level validation; `VOLUMES` is not granted, bind mounts do not need the volume API)
 - The superuser password (`POSTGRES_PASSWORD`) and the two role passwords (`PLATFORM_DB_PASSWORD`/`PORTAL_DB_PASSWORD`) are generated at deploy time and then stored in `deploy/.env` (600)
 
-## 7. 运行时与资源要求
+## 7. Runtime and resource requirements
 
-| 参数 | 语义 | 取值来源 | 示例值 |
+| Parameter | Semantics | Source of the value | Example value |
 |---|---|---|---|
-| Docker Server 版本 | 编排与 Docker API 依赖的运行时版本 | 目标环境探测（命令见 §9） | 参考实例 A：**29.1.3** |
-| 编排形态 | 裸 Linux host + Docker（无 K8s）；编排层留 `RunnerBackend` 抽象 | 平台规范固定（规格 Q6 已定） | — |
-| CPU / 内存 / 磁盘 | 容器成本不是约束（规格 §1）；FDE 容器模板含 chromium（≈1 GB/容器，规格 §12.4），需按目标规模估算磁盘 | 目标环境探测（命令见 §9） | 参考实例 A 实测值 |
-| Portainer 是否存在 | 目标环境上是否已有 Portainer（运维观察面） | 目标环境探测（命令见 §9） | 参考实例 A：已存在 |
+| Docker Server version | Runtime version that the orchestration and the Docker API depend on | Probed on the target environment (commands in §9) | Reference instance A: **29.1.3** |
+| Orchestration form | Bare Linux host + Docker (no K8s); the orchestration layer keeps a `RunnerBackend` abstraction | Fixed by the platform spec (spec Q6 is settled) | — |
+| CPU / memory / disk | Container cost is not a constraint (spec §1); the FDE container template includes chromium (≈1 GB per container, spec §12.4), so disk must be estimated against the target scale | Probed on the target environment (commands in §9) | Measured values on reference instance A |
+| Whether Portainer exists | Whether the target environment already has Portainer (an ops observation surface) | Probed on the target environment (commands in §9) | Reference instance A: already present |
 
-Portainer 与本平台的关系（平台规范固定，不随环境变化）：Portainer 是**运维观察面**（看容器、日志），不是控制面——FDE 容器生命周期一律由 portal 经 Docker API 管理（规格 §14），不允许在 Portainer 里手工增删 FDE 容器（会绕过 DB 真相与端口分配事务）。
+The relationship between Portainer and this platform (fixed by the platform spec, does not vary with the environment): Portainer is an **ops observation surface** (looking at containers and logs), not a control plane — the lifecycle of FDE containers is always managed by portal through the Docker API (spec §14); manually adding or removing FDE containers in Portainer is not allowed (it bypasses the DB as the source of truth and the port-allocation transaction).
 
-运维会话注意事项：若目标环境上运维/agent 会话不在 `docker` 组，bash 中执行 docker 命令需用会话组切换方式绕过（如重登/newgrp；本机具体绕过命令见冷层 `~/projects/docs/station-dev-machine.md`，参考实例 A 上实测出现过；写 runbook / 运维脚本时按目标环境实际情况引用，D6 任务应引用）。
+Note for the ops session: if the ops/agent session on the target environment is not in the `docker` group, docker commands run in bash need a session-group-switch workaround (e.g. log in again / newgrp; the concrete workaround command on this machine is in the cold layer `~/projects/docs/station-dev-machine.md`, and it was observed in practice on reference instance A; when writing the runbook / ops scripts, refer to it according to the actual situation of the target environment, the D6 task should reference it).
 
 ## 8. 参考实例 A（开发机）
 
