@@ -919,25 +919,25 @@ and if a key is not registered it falls back to `title`); the two columns **may 
 
 **Who writes, who reads**: write = `portal/src/market.js`; read = `portal/src/http.js` (the marketplace list / detail routes).
 
-### 1.42 `capability_files` — 能力条目的文件原文（issue #595，migration 0039）
+### 1.42 `capability_files` — the raw file bytes of a capability entry (issue #595, migration 0039)
 
-**用途**：某能力某版本的文件内容（字节），随条目级联删。
+**Purpose**: the file content (bytes) of one version of one capability; cascade-deleted with the entry.
 
-**列定义**：
+**Column definitions**:
 
-| 列 | 类型 | 约束 | 说明 |
+| Column | Type | Constraint | Notes |
 |---|---|---|---|
-| `item_id` | `uuid` | `NOT NULL REFERENCES capability_items(id) ON DELETE CASCADE` | 所属条目 |
-| `version` | `text` | `NOT NULL` | 版本 |
-| `path` | `text` | `NOT NULL` | 相对路径，已校验（无绝对路径 / 无 `..` / 无符号链接） |
-| `content` | `bytea` | `NOT NULL` | 文件原文 |
-| `bytes` | `int` | `NOT NULL` | 字节数 |
+| `item_id` | `uuid` | `NOT NULL REFERENCES capability_items(id) ON DELETE CASCADE` | the entry it belongs to |
+| `version` | `text` | `NOT NULL` | the version |
+| `path` | `text` | `NOT NULL` | the relative path, validated (no absolute path / no `..` / no symlinks) |
+| `content` | `bytea` | `NOT NULL` | the file's raw bytes |
+| `bytes` | `int` | `NOT NULL` | the byte count |
 
-主键：`PRIMARY KEY (item_id, version, path)`。
+Primary key: `PRIMARY KEY (item_id, version, path)`.
 
-**值域 / 状态机**：`path` 必须是相对路径；无状态机。
+**Value domain / state machine**: `path` must be a relative path; no state machine.
 
-**谁写谁读**：写 = `portal/src/market.js`；读 = 装填能力时由 `market.js` 按 `(item_id, version)` 取文件。
+**Who writes, who reads**: write = `portal/src/market.js`; read = when a capability is loaded, `market.js` fetches the files by `(item_id, version)`.
 
 ### 1.43 `fde_capability_installs` — FDE ↔ 能力安装关系（issue #595，migration 0039）
 
