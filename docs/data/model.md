@@ -431,153 +431,153 @@ Dispatch = **pull**: agentd long-polls `POST /api/internal/claim` (hold ≤30s �
 > **The `tool_call_id` canonical rule (consistent across `tool_outputs` / `approvals`)**: external ID = `tool_calls.call_id` (the `tool_call_id` of the event stream's `tool_use`/`tool_result`/`tool_call_delta`, a string such as `tc_301`); `tool_calls.id` is the **internal primary key (uuid), never exposed and never entering API payloads**. Both tables relate through the composite foreign key `(run_id, tool_call_id) REFERENCES tool_calls (run_id, call_id)` (`tool_calls` has `UNIQUE(run_id, call_id)`).
 > ⚠️ **The approval contract (issue #10)**: the timeout semantics are settled (`pending → expired`, tagged by portal, topology.md §4-L6); whether `tool_call_id` will be re-judged as a UUID still awaits confirmation in #10 — if it is, both `approvals` and `tool_outputs` are updated in step.
 
-### 1.20 `fde_llm_bindings` — FDE ↔ LiteLLM 虚拟 key 绑定（规格 §11.3，migration 0010）
+### 1.20 `fde_llm_bindings` — FDE ↔ LiteLLM virtual key bindings (spec §11.3, migration 0010)
 
-| 关键字段 | 语义 |
+| Key fields | Semantics |
 |---|---|
-| `fde_id` | → `users.id`，主键：每 FDE 一行 |
-| `gateway` / `gateway_user_id` | 固定为 `litellm`；LiteLLM user id 用于同一 FDE 后续轮换 key 时复用用户 |
-| `key_id` / `key_alias` | LiteLLM key id 与业务别名 `fde-<fde_name>`，供用量对账映射 |
-| `state` / `generation` | 状态机见 §2.7；`generation` 为虚拟 key 代次（轮换 +1，旧 key 在 LiteLLM 删除） |
-| `revoked_at` / `rotated_at` | 吊销/轮换时刻 |
-| `provider_id` | LiteLLM credential 名称（兼容旧列名；无本地表外键） |
-| `api_key` | LiteLLM per-FDE 虚拟 key 明文，供 portal 注入 Traefik；上游凭据仅存在 LiteLLM credential。`NULL` = 未配置 |
-| `main_model_id` / `embedding_model_id` / `vision_model_id` | LiteLLM `model_info.id` 字符串（`text`，无外键）；`main` 必须是未 block、支持 `tool_calling` 的**对话类**模型（`type` 为 `text` 或 `vision`——后者是能看图的对话模型，fix-261211-05），由应用层校验 |
-| `main_model_name` / `embedding_model_name` / `vision_model_name` | 对应 LiteLLM `model_name`（数据面请求体使用的别名）；与 `model_info.id` 分开保存，因为二者不是同一标识 |
-| `budget_usd` / `budget_period` | 每个 FDE 的「周期 LLM 额度（USD / 周期）」（迁移 `0047`，issue #719；由旧 `daily_budget_usd` 改造成金额+周期两列）。`budget_usd` = `numeric(12,6)` **可空、无默认**：`NULL` = 该 FDE 不限额（≠ 0，0 会被 LiteLLM 当「一分钱都不能花」全拒）；下发到 key 的 `max_budget`，key 重铸时从此列恢复（不变式 3，DB 是真相 / key 是牲口）。`budget_period` = `text` 枚举 `CHECK (budget_period IN ('1d','1mo'))`（`1d` 每天本地零点重置、`1mo` 每月 1 日重置；只原样透传 LiteLLM `budget_duration`，portal 绝不自算周期）。**成对 NULL CHECK**（约束名 `fde_llm_bindings_budget_pair_null_check`）：`CHECK ((budget_usd IS NULL) = (budget_period IS NULL))`，金额与周期同生同灭，杜绝「有金额没周期」的半吊子 |
+| `fde_id` | → `users.id`, primary key: one row per FDE |
+| `gateway` / `gateway_user_id` | Fixed to `litellm`; the LiteLLM user id lets later key rotations for the same FDE reuse the same user |
+| `key_id` / `key_alias` | The LiteLLM key id and the business alias `fde-<fde_name>`, used for usage-reconciliation mapping |
+| `state` / `generation` | State machine: see §2.7; `generation` is the virtual key generation (rotation +1, the old key is deleted in LiteLLM) |
+| `revoked_at` / `rotated_at` | Revocation / rotation timestamps |
+| `provider_id` | LiteLLM credential name (kept for old column-name compatibility; no foreign key to a local table) |
+| `api_key` | Plaintext of the LiteLLM per-FDE virtual key, injected by portal into Traefik; upstream credentials exist only in the LiteLLM credential. `NULL` = not configured |
+| `main_model_id` / `embedding_model_id` / `vision_model_id` | LiteLLM `model_info.id` strings (`text`, no foreign key); `main` must be an unblocked model that supports `tool_calling` and is a **conversational** model (`type` is `text` or `vision` — the latter is a conversational model that can see images, fix-261211-05); validated at the application layer |
+| `main_model_name` / `embedding_model_name` / `vision_model_name` | The corresponding LiteLLM `model_name` (the alias used in data-plane request bodies); stored separately from `model_info.id` because the two are not the same identifier |
+| `budget_usd` / `budget_period` | The per-FDE "periodic LLM budget (USD / period)" (migration `0047`, issue #719; refactored from the old `daily_budget_usd` into two columns: amount + period). `budget_usd` = `numeric(12,6)`, **nullable, no default**: `NULL` = that FDE has no limit (≠ 0; 0 would be treated by LiteLLM as "not a cent may be spent" and reject everything); it is pushed down to the key's `max_budget`, and is restored from this column when the key is re-minted (invariant 3, the DB is the truth / the key is disposable). `budget_period` = `text` enum `CHECK (budget_period IN ('1d','1mo'))` (`1d` resets at local midnight every day, `1mo` resets on day 1 of each month; passed through verbatim to LiteLLM `budget_duration`, portal never computes the period itself). **Paired NULL CHECK** (constraint name `fde_llm_bindings_budget_pair_null_check`): `CHECK ((budget_usd IS NULL) = (budget_period IS NULL))`, amount and period live and die together, ruling out the half-baked "amount without period" |
 
-**凭据边界（issue #117 phase 2）**：上游 API key 与 `api_base` 由 LiteLLM credential 管理；Station 只存 LiteLLM 虚拟 key，不把上游明文复制进自身 DB。虚拟 key 只由 portal 用于 Traefik 动态配置（文件 mode 600），容器不持有；管理 API 回显掩码，日志/审计/错误信息不含 key。`llm_providers` 与 `llm_models` 在 migration 0010 中改名为 `llm_providers_retired` / `llm_models_retired` 留作回滚与人工核对；**这两张退役表已由 migration `0032` 撤除（issue #503）**，口径见下一段。
+**Credential boundary (issue #117 phase 2)**: the upstream API key and `api_base` are managed by the LiteLLM credential; Station stores only the LiteLLM virtual key and never copies the upstream plaintext into its own DB. The virtual key is used by portal only for Traefik dynamic configuration (file mode 600); containers do not hold it; the admin API echoes a mask, and logs/audit/error messages contain no key. `llm_providers` and `llm_models` were renamed in migration 0010 to `llm_providers_retired` / `llm_models_retired` and kept for rollback and manual cross-checks; **these two retired tables were dropped by migration `0032` (issue #503)**, see the next paragraph for the ruling.
 
-**已撤的退役表（migration `0032`，issue #503）**：`llm_models_retired` / `llm_providers_retired`（0002 建为 `llm_models` / `llm_providers`，0010 改名保留）与 `transcript_rounds_shape4_bak_20261027`（2026-10-27 shape4 修数据的手工备份夹具，**不在任何迁移里**，见 `docs/ops/transcript-ledger-inspection.md` §7）三张表已由 `0032-drop-retired-tables.sql` 撤除。**代码零引用**（`grep -rn "llm_providers_retired\|llm_models_retired\|shape4_bak" portal runner scripts` 只命中 `portal/test/migrations.test.js` 里断言 **0010 文件文本** 的两条）+ **DB 零访问**（PG 自己记的 `last_idx_scan` 停在 0010 改名那天）两条判据都成立才撤；后者是**每库自己的**统计，其它部署撤前自己跑一遍（SQL 在迁移头注释里）。⚠ **这是单向门**：撤后「重放 0010 那条 `RENAME` 把旧目录要回来」这条路就没了，旧供应商行 / 模型目录行 / shape4 那次的 `record_before` 原件**只能从 dump 恢复** ⇒ 撤前必须 `pg_dump` 这三张表并落到部署记录。读侧无影响：模型目录的真相在 LiteLLM，本表只存 `model_info.id` / `model_name` / 虚拟 key（无外键）。
+**Dropped retired tables (migration `0032`, issue #503)**: the three tables `llm_models_retired` / `llm_providers_retired` (created in 0002 as `llm_models` / `llm_providers`, renamed and kept in 0010) and `transcript_rounds_shape4_bak_20261027` (the manual backup fixture of the 2026-10-27 shape4 data fix, **not in any migration**, see `docs/ops/transcript-ledger-inspection.md` §7) have been dropped by `0032-drop-retired-tables.sql`. The drop was made only after both criteria held: **zero code references** (`grep -rn "llm_providers_retired\|llm_models_retired\|shape4_bak" portal runner scripts` hits only the two assertions in `portal/test/migrations.test.js` that test the **text of the 0010 file**) + **zero DB access** (the `last_idx_scan` that PG itself records stopped on the day of the 0010 rename); the latter is a **per-database** statistic, so other deployments must run it themselves before dropping (the SQL is in the migration's header comment). ⚠ **This is a one-way door**: after the drop, the path "replay that `RENAME` in 0010 to get the old catalog back" is gone, and the old provider rows / model-catalog rows / the `record_before` originals of that shape4 run **can only be restored from a dump** ⇒ before dropping you must `pg_dump` these three tables and file them in the deployment record. No impact on the read side: the truth of the model catalog lives in LiteLLM, and this table stores only `model_info.id` / `model_name` / the virtual key (no foreign keys).
 
-**退役表留下的枚举字面量（`check:doc-impl` 的 schema 轴会抖到它们，#777 A5 显式登记）**：上面两张已撤的表在迁移面留下了两个 `CHECK`，**库里已不存在、但字面量仍是活的口径**：
+**Enum literals left behind by the retired tables (the schema axis of `check:doc-impl` still shakes them out, #777 A5 registered explicitly)**: the two dropped tables above left two `CHECK`s in the migration surface, **no longer present in the database, but the literals are still the live ruling**:
 
-| 退役 `CHECK` | 取值 | 当前实现里的同一口径 |
+| Retired `CHECK` | Values | The same ruling in the current implementation |
 |---|---|---|
-| `llm_providers.api_format`（`0002-llm-config.sql:23`，`NOT NULL DEFAULT 'openai'`）| **只有一个值** `openai` | 同名硬编码仍在：`portal/src/llm.js` 的 `toProvider()` 把每个 credential 的 `api_format` 写成字面量 `'openai'`（上游格式不再入库，所以它只能是常量）——口径见 portal.md §4.9-1 |
-| `llm_models.type`（`0002-llm-config.sql:35`）| `text` / `embedding` / `vision` / `rerank` / `audio-tts` / `audio-stt` / `image-gen`（七值）| **七值逐字仍在用**：`portal/src/llm.js` 的 `LLM_MODEL_TYPES` 就是这七项，`typeToMode()` 把它们映到 LiteLLM 的 `chat` / `embedding` / `rerank` / `audio_speech` / `audio_transcription` / `image_generation`（反向映射在 `modelType`（`portal/src/llm.js:119-128`，按显式 `type` → mode 回退 → 缺省 `text`），如 `mode === 'image_generation' → image-gen`）——**表已撤，分类口径没撤**，它现在是「portal 给模型打的能力类型标签」，不是库约束 |
+| `llm_providers.api_format` (`0002-llm-config.sql:23`, `NOT NULL DEFAULT 'openai'`) | **exactly one value** `openai` | The same-named hardcoding is still there: `toProvider()` in `portal/src/llm.js` writes each credential's `api_format` as the literal `'openai'` (the upstream format no longer enters the database, so it can only be a constant) — ruling: see portal.md §4.9-1 |
+| `llm_models.type` (`0002-llm-config.sql:35`) | `text` / `embedding` / `vision` / `rerank` / `audio-tts` / `audio-stt` / `image-gen` (seven values) | **All seven values are still in use verbatim**: `LLM_MODEL_TYPES` in `portal/src/llm.js` is exactly these seven items, and `typeToMode()` maps them to LiteLLM's `chat` / `embedding` / `rerank` / `audio_speech` / `audio_transcription` / `image_generation` (the reverse mapping is in `modelType` (`portal/src/llm.js:119-128`, by explicit `type` → mode fallback → default `text`), e.g. `mode === 'image_generation' → image-gen`) — **the tables are dropped, the classification ruling is not**, it is now "the capability-type tag portal puts on a model", not a database constraint |
 
-> 这两行是**历史事实 + 当前实现**的对账，不是「补回旧表」：库里不会再出现 `llm_providers` / `llm_models`（**两路证据**：迁移链 `0010-litellm-bindings.sql:26-27` 把它们改名为 `*_retired`、`0032-drop-retired-tables.sql:52,55` 再 `DROP`；**实查 catalog** `select tablename from pg_tables where tablename like 'llm%'` ⇒ **0 行**，同一条查询里只剩 `macro_*` 三张），`api_format` 与 `type` 也**不是** `fde_llm_bindings` 的列（本表只有 `provider_id` 与三个 `*_model_id` / `*_model_name`，见上面 §1.20 字段表）。旧目录行本身只能从 dump 恢复（上一段的单向门）。
+> These two rows reconcile **historical fact + current implementation**, they are not a call to "restore the old tables": `llm_providers` / `llm_models` will never appear in the database again (**two lines of evidence**: the migration chain `0010-litellm-bindings.sql:26-27` renames them to `*_retired`, and `0032-drop-retired-tables.sql:52,55` then `DROP`s them; **catalog queried live** `select tablename from pg_tables where tablename like 'llm%'` ⇒ **0 rows**, with only the three `macro_*` tables left in the same query), and `api_format` and `type` are **not** columns of `fde_llm_bindings` either (this table has only `provider_id` and the three `*_model_id` / `*_model_name`, see the §1.20 field table above). The old catalog rows themselves can only be restored from a dump (the one-way door in the previous paragraph).
 
-**运行中变更守卫**：`PUT /api/admin/fdes/:name/llm` 在活跃 run（queued/running/cancelling）期间若改变 credential 或任一模型槽（该槽变化会轮换 LiteLLM key 白名单），返回 `409 active_run_conflict`；管理员显式传 `force: true` 才放行。相同 binding 为幂等重试，不重复铸 key 或写 outbox。上游 API key 不能经 FDE binding API 提交，需在 LiteLLM credential 管理入口更新。
+**Change guard while runs are active**: if `PUT /api/admin/fdes/:name/llm` changes the credential or any model slot (a change to that slot rotates the LiteLLM key allowlist) while a run is active (queued/running/cancelling), it returns `409 active_run_conflict`; it goes through only when the admin explicitly passes `force: true`. The same binding is an idempotent retry, it does not mint a key or write an outbox row twice. The upstream API key cannot be submitted through the FDE binding API; it must be updated at the LiteLLM credential management entry.
 
-### 1.21 `preview_grants` — 预览授权凭证（portal.md §2.7/§2.8）
+### 1.21 `preview_grants` — Preview grant credentials (portal.md §2.7/§2.8)
 
-forwardAuth 按「预览 token 的哈希」查本表解析 `user_id` 后做 exposure 判定（**不解析 `cookie.sub`，旧口径作废**）；portal 自身会话的登录态才查 `login_sessions`（§1.2），与本表互不相干。两种凭证：`kind='ticket'`（一次性预览 ticket）与 `kind='session'`（host-only 预览 cookie）。
+forwardAuth looks up this table by "the hash of the preview token", resolves `user_id`, and then makes the exposure decision (**it does not resolve `cookie.sub`; the old ruling is void**); only portal's own session login state queries `login_sessions` (§1.2), which is unrelated to this table. Two kinds of credential: `kind='ticket'` (one-time preview ticket) and `kind='session'` (host-only preview cookie).
 
-| 关键字段 | 语义 |
+| Key fields | Semantics |
 |---|---|
-| `token_hash` | 唯一；`sha256(token)`，不存明文（与 `login_sessions.token_hash` 同口径） |
-| `user_id` / `allocation_id` | 凭证**主体（被授权访问的身份）**与目标 allocation（`allocation_id → port_allocations.id`）；`user_id` 是 exposure 判定身份（≠ 签发者，见 `issuer_id`） |
-| `issuer_id` | ticket 的**签发者**（登录用户，`→ users.id`）；session 为系统派生、**可空**（portal.md §2.7/§2.8 B4）。普通 FDE 自签 = issuer = subject = owner；admin 代签他人 private = subject = admin、issuer = admin |
-| `parent_ticket_id` | ticket→session 关联（`→ preview_grants.id` 自引用，**可空**）：session 行指向派生它的 ticket；ticket 行为 `NULL`。安全重放分支按 `parent_ticket_id=$ticket_id` 查派生 session（portal.md §2.7 第 6 步） |
-| `kind` | `ticket`（一次性）/ `session`（host-only 预览 cookie，滚动续期） |
-| `state` | `active / used / revoked / expired`（状态机见 §2.4）；`used` 仅 ticket 有（`CHECK (kind='session') = (used_at IS NULL)`） |
-| `expires_at` | TTL 截止时刻：ticket **60s** ⚠️、session **15min** ⚠️ 滚动（portal.md §2.8） |
-| `used_at` | ticket 首次校验同事务原子置位（单次有效，重放 → `403 preview_ticket_used`） |
-| `revoked_at` | 显式吊销 / allocation `released` / 用户 `disabled`（portal.md §2.8/§2.9.3）/ **签发会话登出（#429，按 `login_session_id` 血缘回收，§2.4）** |
-| `last_seen_at` | session 最近一次校验通过（滚动续期刷新） |
-| `login_session_id` | **凭证血缘（#429，migration 0025）**：签发该凭证的登录会话（`→ login_sessions.id`，`ON DELETE SET NULL`，可空不回填）；ticket 行签发时写入，session 行兑换时继承 ticket 的值。登出撤销沿此列命中（portal.md §2.4）；列缺失（存量行）= 登出救不了，靠 TTL 自然到期 |
+| `token_hash` | Unique; `sha256(token)`, plaintext is not stored (same ruling as `login_sessions.token_hash`) |
+| `user_id` / `allocation_id` | The credential's **subject (the identity granted access)** and the target allocation (`allocation_id → port_allocations.id`); `user_id` is the identity the exposure decision is made on (≠ the issuer, see `issuer_id`) |
+| `issuer_id` | The ticket's **issuer** (a logged-in user, `→ users.id`); a session is system-derived and **nullable** (portal.md §2.7/§2.8 B4). An ordinary FDE self-signing = issuer = subject = owner; an admin signing for someone else's private = subject = admin, issuer = admin |
+| `parent_ticket_id` | ticket→session link (`→ preview_grants.id` self-reference, **nullable**): the session row points at the ticket it was derived from; ticket rows are `NULL`. The safe-replay branch queries the derived session by `parent_ticket_id=$ticket_id` (portal.md §2.7 step 6) |
+| `kind` | `ticket` (one-time) / `session` (host-only preview cookie, rolling renewal) |
+| `state` | `active / used / revoked / expired` (state machine: see §2.4); `used` exists only for tickets (`CHECK (kind='session') = (used_at IS NULL)`) |
+| `expires_at` | TTL deadline: ticket **60s** ⚠️, session **15min** ⚠️ rolling (portal.md §2.8) |
+| `used_at` | Set atomically in the same transaction as the ticket's first successful check (single use, replay → `403 preview_ticket_used`) |
+| `revoked_at` | Explicit revocation / allocation `released` / user `disabled` (portal.md §2.8/§2.9.3) / **logout of the issuing session (#429, reclaimed along the `login_session_id` lineage, §2.4)** |
+| `last_seen_at` | The session's most recent successful check (refreshed by rolling renewal) |
+| `login_session_id` | **Credential lineage (#429, migration 0025)**: the login session that issued the credential (`→ login_sessions.id`, `ON DELETE SET NULL`, nullable and not backfilled); written when a ticket row is issued, and inherited from the ticket's value when a session row is exchanged. Logout revocation hits along this column (portal.md §2.4); the column is missing a value (pre-existing rows) = logout cannot save it, it relies on the TTL expiring naturally |
 
-**与 allocation 释放的联动**：allocation 为软删除（`state → released`），释放事务由 portal 应用层**同事务**把该 allocation 的 `active` 凭证置 `revoked`；forwardAuth 每请求重查 allocation `state` 双保险（portal.md §2.8）。外键为普通引用（无级联）：物理删除 allocation（reaper 硬删 released 过期行，§4）前须先清空引用它的本表行（grant reaper 先删过期/已吊销/已消耗行，或显式按 `allocation_id` 删）。`expired` 由 reaper 周期性懒打标；forwardAuth 有效性判定同时查 `state` 与 `expires_at > now()`（打标前窗口仍拒绝，双保险）。
+**Coupling with allocation release**: an allocation is soft-deleted (`state → released`); in the release transaction the portal application layer sets that allocation's `active` credentials to `revoked` **in the same transaction**; as a double safeguard forwardAuth re-queries the allocation `state` on every request (portal.md §2.8). The foreign key is a plain reference (no cascade): before an allocation is physically deleted (the reaper hard-deletes expired `released` rows, §4), the rows of this table referencing it must be cleared first (the grant reaper deletes expired/revoked/consumed rows first, or deletes explicitly by `allocation_id`). `expired` is lazily tagged by the reaper on a schedule; the forwardAuth validity check queries both `state` and `expires_at > now()` (the window before tagging is still rejected, double safeguard).
 
-### 1.22 `materialize_revisions` / `materialize_outbox` — 用户空间物化 outbox（A7 定稿）
+### 1.22 `materialize_revisions` / `materialize_outbox` — User-space materialization outbox (A7 finalized)
 
-与 `route_outbox`/`route_revisions` 同构但**独立成表**（不复用 `route_outbox`，避免与路由 reconciler 争抢同一行/同一租约/同一键空间）。聚合键 = **FDE**（`fde_id` = `users.id`），详见 user-space.md §7.1 与 schema.sql §9。
+Isomorphic to `route_outbox`/`route_revisions` but **a separate table** (`route_outbox` is not reused, to avoid contending with the routing reconciler over the same row/same lease/same key space). The aggregation key = **FDE** (`fde_id` = `users.id`), see user-space.md §7.1 and schema.sql §9 for details.
 
-| 关键字段 | 语义 |
+| Key fields | Semantics |
 |---|---|
-| `materialize_revisions.fde_id` | 主键：每 FDE 一个版本 head |
-| `materialize_revisions.revision` | 该 FDE 物化版本 head，单调递增 |
-| `materialize_outbox.fde_id` / `revision` | 聚合键与版本；`UNIQUE(fde_id, revision)`（同 FDE 同版本至多一条） |
-| `materialize_outbox.op` | `upsert` / `delete`；`delete` 用 tombstone（revision 递增 + op=delete，不物理删行） |
-| `materialize_outbox.state` | `pending / processing / published / failed`（状态机同 `route_outbox`，§2.5 语义同构） |
-| `materialize_outbox.attempts` / `lease_until` / `worker_id` | 物化租约与重试：领取 `pending→processing` 写 `claimed_at/lease_until/worker_id`；成功 `published`；失败 `attempts+1` 退回 `pending` 退避重试；耗尽 `failed`+告警；崩溃恢复由 reaper 回收过期 `processing` |
+| `materialize_revisions.fde_id` | Primary key: one version head per FDE |
+| `materialize_revisions.revision` | The materialization version head of that FDE, monotonically increasing |
+| `materialize_outbox.fde_id` / `revision` | The aggregation key and version; `UNIQUE(fde_id, revision)` (at most one row per FDE per version) |
+| `materialize_outbox.op` | `upsert` / `delete`; `delete` uses a tombstone (revision incremented + op=delete, the row is not physically deleted) |
+| `materialize_outbox.state` | `pending / processing / published / failed` (state machine same as `route_outbox`, §2.5 isomorphic semantics) |
+| `materialize_outbox.attempts` / `lease_until` / `worker_id` | Materialization lease and retry: claiming `pending→processing` writes `claimed_at/lease_until/worker_id`; on success `published`; on failure `attempts+1` returns the row to `pending` for backoff retry; when exhausted `failed` + alert; crash recovery is handled by the reaper reclaiming expired `processing` rows |
 
-**消费语义（快照隔离 + 同 FDE 串行 + latest-wins）**：materializer 只领取 `revision = materialize_revisions.revision`（head）的行（`FOR UPDATE SKIP LOCKED`）；渲染以**当前 DB desired state 重读**为唯一输入（纯函数，不依赖 payload 增量），因此每个 FDE 同时只有一个 head 被领取 → 同 FDE 并发物化天然串行；`revision < head` 的晚到旧事件/旧 tombstone 一律丢弃（latest-wins）。已删除文件（项目删除 → 该项目 `ports.json`/`.erix/AGENTS.md`/`.gitignore` 等）由 materializer 在消费时落盘清理（user-space.md §7.1）。
+**Consumption semantics (snapshot isolation + serialized per FDE + latest-wins)**: the materializer claims only rows with `revision = materialize_revisions.revision` (the head) (`FOR UPDATE SKIP LOCKED`); rendering takes **the current DB desired state re-read** as its sole input (a pure function, it does not depend on payload deltas), so per FDE only one head is claimed at a time → concurrent materialization for the same FDE is naturally serialized; late-arriving old events / old tombstones with `revision < head` are dropped outright (latest-wins). Deleted files (project deleted → that project's `ports.json`/`.erix/AGENTS.md`/`.gitignore` etc.) are cleaned up on disk by the materializer at consumption time (user-space.md §7.1).
 
-### 1.23 `schema_migrations` — 迁移台账（A6 定稿）
+### 1.23 `schema_migrations` — Migration ledger (A6 finalized)
 
-`version text PK` / `checksum text NOT NULL` / `applied_at timestamptz NOT NULL DEFAULT now()`（deploy-contract.md §3）。本文件（schema.sql）即 baseline，记录 `version='0000_baseline'`；baseline 的 checksum 由迁移 runner 在应用后写入真实 sha256（文件无法包含自身哈希，哨兵值见 schema.sql §10）。写入方 = 迁移 runner（`station_platform`）；读取方 = portal readiness（`station_portal` 只读本表，判「迁移到 head」——对比实际 migration head：baseline + `deploy/migrations/*.sql` 全部版本）。
+`version text PK` / `checksum text NOT NULL` / `applied_at timestamptz NOT NULL DEFAULT now()` (deploy-contract.md §3). This file (schema.sql) is the baseline, recorded as `version='0000_baseline'`; the baseline's checksum is written by the migration runner with the real sha256 after it applies the baseline (a file cannot contain its own hash, see schema.sql §10 for the sentinel value). Writer = the migration runner (`station_platform`); reader = portal readiness (`station_portal` reads only this table, deciding "migrated to head" — compared against the actual migration head: the baseline + all versions in `deploy/migrations/*.sql`).
 
-### 1.24 `login_pending` — 两步登录第一步的待决令牌（portal.md §2.2）
+### 1.24 `login_pending` — Pending token of the first step of two-step login (portal.md §2.2)
 
-口令校验成功后**仅**发短期 `pending_token`（默认 120s、单次消费），**不发 cookie**；`/api/auth/login/totp` 校验 TOTP 成功后才建立 `login_sessions` 并下发 session cookie。
+After the password check succeeds it issues **only** a short-lived `pending_token` (120s by default, consumed once) and **issues no cookie**; only after `/api/auth/login/totp` verifies the TOTP successfully does it create `login_sessions` and deliver the session cookie.
 
-| 关键字段 | 语义 |
+| Key fields | Semantics |
 |---|---|
-| `token_hash` | `sha256(pending_token)`，唯一；**只存哈希不存原文**（与 `login_sessions.token_hash` 同口径） |
-| `user_id` | 绑定用户（`→ users.id`）；令牌不能跨用户使用 |
-| `expires_at` | 短期 TTL（默认 120s）；过期后消费失败 → `401 pending_expired` |
-| `used_at` | 单次消费标记：原子 `UPDATE ... SET used_at=now() WHERE token_hash=$1 AND used_at IS NULL AND expires_at > now()`，影响 0 行 = 过期/已用/不存在 |
-| `created_ip` / `created_ua` | 签发来源（审计/排障） |
+| `token_hash` | `sha256(pending_token)`, unique; **only the hash is stored, not the raw token** (same ruling as `login_sessions.token_hash`) |
+| `user_id` | Bound to the user (`→ users.id`); the token cannot be used across users |
+| `expires_at` | Short-lived TTL (120s by default); consuming after expiry fails → `401 pending_expired` |
+| `used_at` | Single-consumption marker: atomic `UPDATE ... SET used_at=now() WHERE token_hash=$1 AND used_at IS NULL AND expires_at > now()`, 0 rows affected = expired / already used / does not exist |
+| `created_ip` / `created_ua` | Origin of issuance (audit/troubleshooting) |
 
-写入方 = portal（登录第一步）；消费方 = portal（登录第二步，单次原子消费）。
+Writer = portal (login step one); consumer = portal (login step two, single atomic consumption).
 
-### 1.25 `idempotency_keys` — 写操作幂等键台账（portal.md §1.4）
+### 1.25 `idempotency_keys` — Idempotency-key ledger for write operations (portal.md §1.4)
 
-> **来源：增量迁移 [`deploy/migrations/0001-idempotency-keys.sql`](../../deploy/migrations/0001-idempotency-keys.sql)（唯一来源）**。
-> baseline `docs/data/schema.sql` 自 P1 冻结、**不包含本表**（改 baseline 会破坏 `0000_baseline` 的 checksum，见 deploy-contract §3.3）。
-> 即：新库不会从 baseline 得到本表，必须应用迁移（`cli.js migrate` / `MIGRATE_ON_START=1`）。
+> **Source: the incremental migration [`deploy/migrations/0001-idempotency-keys.sql`](../../deploy/migrations/0001-idempotency-keys.sql) (the only source)**.
+> The baseline `docs/data/schema.sql` has been frozen since P1 and **does not contain this table** (changing the baseline would break the checksum of `0000_baseline`, see deploy-contract §3.3).
+> That is: a new database does not get this table from the baseline, it must apply the migration (`cli.js migrate` / `MIGRATE_ON_START=1`).
 
-POST 写端点的可选 `Idempotency-Key` 去重：同 `(user_id, endpoint, key)` 重复提交返回**首次结果**，不产生重复副作用（当前唯一使用者 `POST /api/sessions/:id/messages`，防断网重发产生两条 user 消息）。
+Optional `Idempotency-Key` deduplication for POST write endpoints: a repeated submission with the same `(user_id, endpoint, key)` returns **the first result** and produces no duplicate side effect (the only current user is `POST /api/sessions/:id/messages`, preventing a network resend from creating two user messages).
 
-| 关键字段 | 语义 |
+| Key fields | Semantics |
 |---|---|
-| `PRIMARY KEY (user_id, endpoint, key)` | 幂等键空间：按用户 + **具体端点（含路径参数）** + 客户端 key 隔离（同 key 跨 session 不串号） |
-| `request_hash` | 规范化请求体（`content` + `attachments[{kind,path,name}]`）的 `sha256`；命中且不一致 → `409 idempotency_key_reuse`（不重复执行副作用） |
-| `state` | `'in_progress'` 占位行 → 完成行 `'done'`（默认）。**先占位后执行**：并发同 key 只有一个请求能占到占位；`in_progress` 超过 5 分钟（`IDEMPOTENCY_IN_PROGRESS_STALE_MINUTES`）视为持有者崩溃残留，可被后续请求 UPDATE 抢回（否则该 key 被一次崩溃永久钉死） |
-| `claim_token` | **owner fencing** 标识：占位/抢回时写入 `crypto.randomUUID()`（抢占回会改写它）。台账转 `done`、补记与释放一律带 `AND claim_token = $` 条件，故被抢回的旧持有者的迟到写入一律 0 行（旧持有者 `record` 命中 0 行 → `409 idempotency_conflict`，其业务事务回滚）。`done` 行保留最后一次占位的值 |
-| `status_code` / `response` | 首次响应的状态码与响应体，回放时原样返回（`POST .../messages` = `202`）；**占位行为 NULL**（结果尚未产生，回放只读 `done` 行，故不会回放出占位态）。写入时机：与业务写入**同事务**（fn 在自身事务内调 `record(client, …)`，portal.md §1.4），故没有「有台账无业务写入」的窗口 |
-| `created_at` | 双用途：① TTL 基准——命中判定带 `created_at > now() - interval '24 hours'`；② `in_progress` 陈旧判定基准。过期行由 portal reaper 低频（≈1h）物理 `DELETE`（`idempotency.js` `purgeExpired`）；`idempotency_keys_created_idx` 供该扫描 |
+| `PRIMARY KEY (user_id, endpoint, key)` | Idempotency key space: isolated by user + **the concrete endpoint (including path parameters)** + the client key (the same key does not cross sessions) |
+| `request_hash` | `sha256` of the canonicalized request body (`content` + `attachments[{kind,path,name}]`); hit but mismatched → `409 idempotency_key_reuse` (side effects are not executed twice) |
+| `state` | `'in_progress'` placeholder row → completion row `'done'` (default). **Placeholder first, then execute**: among concurrent requests with the same key only one can take the placeholder; an `in_progress` older than 5 minutes (`IDEMPOTENCY_IN_PROGRESS_STALE_MINUTES`) is treated as residue from a crashed holder and can be UPDATE-d back by a later request (otherwise that key is pinned forever by one crash) |
+| `claim_token` | **owner fencing** identifier: `crypto.randomUUID()` is written when the placeholder is taken or seized back (a seize-back rewrites it). The ledger transition to `done`, the back-fill, and the release all carry the `AND claim_token = $` condition, so a late write by an old holder that has been seized back always affects 0 rows (the old holder's `record` hits 0 rows → `409 idempotency_conflict`, and its business transaction rolls back). A `done` row keeps the value of the last placeholder take |
+| `status_code` / `response` | The status code and response body of the first response, returned verbatim on replay (`POST .../messages` = `202`); **the placeholder row is NULL** (the result has not been produced yet, replay only reads `done` rows, so a placeholder state is never replayed). Write timing: **in the same transaction** as the business write (the fn calls `record(client, …)` inside its own transaction, portal.md §1.4), so there is no window of "ledger row present but business write absent" |
+| `created_at` | Dual purpose: ① TTL basis — the hit check carries `created_at > now() - interval '24 hours'`; ② the basis for the `in_progress` staleness check. Expired rows are physically `DELETE`d by the portal reaper at low frequency (≈1h) (`idempotency.js` `purgeExpired`); `idempotency_keys_created_idx` serves that scan |
 
-并发同 key（先到先得）：占位期间（< 5 分钟）的后续请求 → `409 idempotency_conflict`（`retryable: true`，**不执行** fn）；执行抛错 → 删除占位行释放 key；首执行完成后重发 → 回放首次结果。**记账与业务写入同事务**（fn 事务内 `record()`）→ 同 key 至多一次副作用；未接入 `record` 的调用方退回「业务提交后补记」路径（仍有残留窗口，portal.md §1.4）。写入方 = portal（HTTP 层包装，`portal/src/idempotency.js`）；读取方 = 同样只读本表命中判定（无其它消费者，不参与 SSE/状态机）。
+Concurrent requests with the same key (first come, first served): a later request during the placeholder window (< 5 minutes) → `409 idempotency_conflict` (`retryable: true`, the fn is **not executed**); if execution throws → the placeholder row is deleted to release the key; a resend after the first execution completed → replays the first result. **Accounting and the business write share one transaction** (`record()` inside the fn's transaction) → at most one side effect per key; callers not wired to `record` fall back to the "back-fill after the business commit" path (a residue window remains, portal.md §1.4). Writer = portal (HTTP-layer wrapper, `portal/src/idempotency.js`); reader = likewise only this table for the hit check (no other consumer, it does not take part in SSE/state machines).
 
-### 1.26 `git_hosts` — Git host 注册表（issue #118）
+### 1.26 `git_hosts` — Git host registry (issue #118)
 
-来源为 [`deploy/migrations/0011-git-hosts.sql`](../../deploy/migrations/0011-git-hosts.sql)，baseline 冻结、不回写 `schema.sql`。
+The source is [`deploy/migrations/0011-git-hosts.sql`](../../deploy/migrations/0011-git-hosts.sql); the baseline is frozen and is not written back into `schema.sql`.
 
-| 关键字段 | 语义 |
+| Key fields | Semantics |
 |---|---|
-| `provider` | 支持 `gitea` / `github` / `gitlab`；CHECK 保留 `azure`，但当前 portal API 明确拒绝创建 Azure host |
-| `base_url` | Git 服务 API 根地址；仅接受无 URL 凭据、查询与片段的 `http(s)` URL |
-| `admin_key` | 可选管理凭据。只对 Gitea/GitLab 用于代建账号与铸 token；API 仅掩码回显、不进日志/审计。`CHECK ((mode='minted') = (admin_key IS NOT NULL))` 保证 key 与 mode 一致 |
-| `mode` | 应用按 provider 能力与 admin key 自动计算：支持代铸且有 key → `minted`；否则 `per_fde_pat` |
-| `enabled` | 禁用 host 后不可用于新的 FDE provisioning；已有绑定保留 |
+| `provider` | Supports `gitea` / `github` / `gitlab`; the CHECK keeps `azure`, but the current portal API explicitly refuses to create an Azure host |
+| `base_url` | API root of the Git service; only `http(s)` URLs without URL credentials, query, or fragment are accepted |
+| `admin_key` | Optional admin credential. Used only for Gitea/GitLab to create accounts on behalf of users and mint tokens; the API echoes a mask only and it never enters logs/audit. `CHECK ((mode='minted') = (admin_key IS NOT NULL))` guarantees key and mode agree |
+| `mode` | Computed automatically by the application from provider capability and the admin key: minting supported and a key present → `minted`; otherwise `per_fde_pat` |
+| `enabled` | Once a host is disabled it cannot be used for new FDE provisioning; existing bindings are kept |
 
-### 1.27 `fde_git_accounts` — FDE 与远端 Git 账号绑定（issue #118）
+### 1.27 `fde_git_accounts` — Binding of an FDE to a remote Git account (issue #118)
 
-每个 FDE 最多绑定一个注册 host；删除 host 前检查本表引用。`token_ref` 是远端 token ID（吊销用），不是 token 内容；`remote_login` 只记远端用户名。`per_fde_pat` 等待管理员设置凭据时两者可空；PAT 内容仅写入 FDE 用户空间 `.git-credentials`，绝不落数据库。设置匹配 host 的凭据后用户状态从 `awaiting_credential` 恢复 `active`。
+Each FDE binds at most one registered host; the references of this table are checked before a host is deleted. `token_ref` is the remote token ID (for revocation), not the token content; `remote_login` records only the remote username. While `per_fde_pat` waits for an admin to set credentials both may be empty; the PAT content is written only into the FDE user space's `.git-credentials` and never lands in the database. After credentials matching the host are set, the user's state recovers from `awaiting_credential` to `active`.
 
-### 1.28 `fde_offboarding` — FDE 下线任务（issue #110）
+### 1.28 `fde_offboarding` — FDE offboarding tasks (issue #110)
 
-由 `deploy/migrations/0013-offboarding.sql` 增量创建；不设到 `users` 的外键。用户行与 offboarding 记录永久保留，便于长期审计。
+Created incrementally by `deploy/migrations/0013-offboarding.sql`; there is no foreign key to `users`. The user row and the offboarding record are kept permanently, for long-term auditing.
 
-| 关键字段 | 语义 |
+| Key fields | Semantics |
 |---|---|
-| `fde_id` / `fde_name` | 被下线用户的稳定 ID 与名称快照；workspace sweep 只使用已完成任务中的名称并经真实路径校验 |
-| `state` / `steps` | `pending → running → done` 或 `failed`；JSONB 保存各个幂等步骤状态，管理员 retry 只重置失败步骤 |
-| `attempt` / `last_error` | 每次 claim 增加尝试次数；最近失败原因用于管理台排障 |
-| `workspace_purge_after` | `ERIX_WORKSPACE_RETENTION_DAYS=0`（默认）时保持 `NULL`；显式正数才设置到期时间。到期 sweep 只删 workspace 目录，用户、Git 绑定、此任务及其他 DB 行均永久保留 |
+| `fde_id` / `fde_name` | The stable ID and the name snapshot of the user being offboarded; the workspace sweep uses only names from completed tasks and validates them against the real path |
+| `state` / `steps` | `pending → running → done` or `failed`; JSONB stores the state of each idempotent step, an admin retry resets only the failed steps |
+| `attempt` / `last_error` | Each claim increments the attempt count; the most recent failure reason serves troubleshooting in the admin console |
+| `workspace_purge_after` | Stays `NULL` when `ERIX_WORKSPACE_RETENTION_DAYS=0` (the default); only an explicit positive number sets an expiry time. The due sweep deletes only the workspace directory; the user, the Git bindings, this task and all other DB rows are kept permanently |
 
-### 1.29 `queued_inputs` — 运行中说的话（issue #370，migration 0024）
+### 1.29 `queued_inputs` — What is said while the run is going (issue #370, migration 0024)
 
-任务在跑时用户照常说话，话先进这里，**不进 `messages`、不进 `transcript_rounds`**。
+While a task is running the user keeps talking as usual; what they say goes in here first, **not into `messages`, not into `transcript_rounds`**.
 
-| 关键字段 | 语义 |
+| Key fields | Semantics |
 |---|---|
-| `kind` | `steer`（**转向**：当前轮跑完就停下，用这句话继续）\| `follow_up`（**排队**：当前任务正常结束后按顺序发）。就这两个值，CHECK 钉死 |
-| `status` | `pending → delivering → delivered`；`pending → recalled`（用户整队取回）；`discarded`（预留位，当前实现不 discard）。**`delivering` 不是装饰**：认领与建 run 跨两次提交（`postMessage` 自开事务并锁 `chat_sessions`，同事务内调它会自锁），中间必须有一个「已被认领」的可见状态，否则并发终态出队会把同一条投两次。`delivering → delivered` 那一次推 `queue_update` 额外带 `delivered_run_id`（portal.md §5.3 第 17 类）——那是前端知道「有一个它没亲手发出去的 run」的**唯一推送路径**（它平时只能从 POST 响应或会话详情得知活跃 run，队列投递两条都不经过）|
-| `position` | `bigserial`——FIFO 的真相。不用 `now()`：同毫秒入队也要有确定先后，且不依赖时钟 |
-| `interrupted_run_id` | 仅 `steer`：它入队时**打断**的那个 run。**「这次 abort 是转向还是用户按了停止」的唯一判据**——所以 run 状态机零改动（不新增 status、不新增 termination reason），判定完全落在队列侧 |
-| `run_id` | 投递成功后它触发的那个 run |
-| `claimed_at` | 进入 `delivering` 的时刻。**过期（`CLAIM_STALE_MS` = 60s，服务端 `make_interval` 换算）可被重新认领**——判据同时写在出队扫描的 pick 与认领 CAS 两条语句里（两处必须同判据，否则「选得出来却永远抢不到」）。这条判据的存在理由：认领与建 run 跨两次提交，中间崩一次那行就停在 `delivering`——既不投递、也取不回（`recall` 只动 `pending`）、还算在 20 条上限里，界面上毫无线索。**判据在 SQL 里，单测的假池自己实现了一份同判据的 JS ⇒ 行为测试测不到它**，故另有源码级断言（`queued-inputs-wiring.test.js`；变异「pick 改回只认 pending」实测必须红，前例见 #331 那根死光纤）|
+| `kind` | `steer` (**steering**: the current round runs to completion and stops, then this utterance continues) \| `follow_up` (**queuing**: sent in order after the current task ends normally). Exactly these two values, nailed down by a CHECK |
+| `status` | `pending → delivering → delivered`; `pending → recalled` (the user takes the whole queue back); `discarded` (a reserved slot, the current implementation never discards). **`delivering` is not decoration**: claiming and creating the run span two commits (`postMessage` opens its own transaction and locks `chat_sessions`, calling it inside that transaction would self-lock), so in between there must be a visible state "already claimed", otherwise concurrent terminal-state dequeuing would deliver the same row twice. That `delivering → delivered` push of `queue_update` carries an extra `delivered_run_id` (portal.md §5.3, kind 17) — that is the **only push path** by which the frontend learns "there is a run it did not send itself" (normally it learns of an active run only from the POST response or the session detail, and queue delivery goes through neither)|
+| `position` | `bigserial` — the truth of FIFO. Not `now()`: enqueues within the same millisecond must still have a definite order, and it must not depend on the clock |
+| `interrupted_run_id` | Only for `steer`: the run it **interrupted** at the moment it was enqueued. **The sole criterion for "is this abort a steering action, or did the user press stop"** — hence the run state machine has zero changes (no new status, no new termination reason), and the decision falls entirely on the queue side |
+| `run_id` | The run it triggered after successful delivery |
+| `claimed_at` | The moment it enters `delivering`. **Once expired (`CLAIM_STALE_MS` = 60s, converted server-side with `make_interval`) it can be re-claimed** — the criterion is written into both the pick of the dequeue scan and the claiming CAS, two statements (both places must use the same criterion, otherwise "it can be selected but never claimed"). Why this criterion exists: claiming and creating the run span two commits, so one crash in between leaves that row stuck in `delivering` — neither delivered, nor taken back (`recall` only touches `pending`), and it still counts against the 20-row cap, with no clue at all in the UI. **The criterion lives in SQL, and the fake pool of the unit tests implements its own JS copy of the same criterion ⇒ behavior tests cannot reach it**, hence a separate source-level assertion (`queued-inputs-wiring.test.js`; the mutation "pick reverted to recognizing only pending" was measured to go red, prior case: the dead-fiber wire of #331)|
 
-**为什么落 DB 而不是照抄 pi 的内存队列**（`pi-agent-core` `Agent.steeringQueue`）：pi 的队列随进程消失（其自身注释："dead wrapper (no state) means the queue is gone"），而本站不变式 3「DB 是状态真相」+ 容器是牲口 ⇒ 用户打进来的话不能随进程或页面消失。实测症状：关页面 = 那句话蒸发；容器重启 = 排好的队全没了。
+**Why it lands in the DB instead of copying pi's in-memory queue** (`pi-agent-core` `Agent.steeringQueue`): pi's queue disappears with the process (its own comment: "dead wrapper (no state) means the queue is gone"), whereas this site's invariant 3 "the DB is the state truth" + containers are disposable ⇒ what users type in must not vanish with the process or the page. Measured symptoms: closing the page = that utterance evaporates; a container restart = the whole queued line is gone.
 
-**红线**：入队**只写本表**。提前写 `messages` 会破坏 #77 P3 PR②b B2 的「`messages` = 纯锚点行」；提前 `appendUserInputTurn` 更糟——**还没说出口的话**就进了模型上下文，并被读侧渲染成已发送。投递时才走 `postMessage` 那条唯一发送路（#261B）。
+**Red line**: enqueuing **writes only this table**. Writing `messages` ahead of time would break #77 P3 PR②b B2's "`messages` = pure anchor rows"; calling `appendUserInputTurn` ahead of time is worse — **an utterance not yet spoken** enters the model context and gets rendered by the read side as already sent. Only at delivery does it go through `postMessage`, the single send path (#261B).
 
-**投递判定**（`drainQueuedInputs`，由 run 终态的**五处**产出点驱动，漏一处即队列卡死）：队头是 `steer` ⇒ 无条件投；队头是 `follow_up` 且正常终态（`end_turn` / `no_tool` / `judge_done`）⇒ 投；`follow_up` + `aborted` 且**存在 `kind='steer' AND interrupted_run_id = 本 run`** ⇒ 投（用户意图就是接着说）；其余（用户按停止 / `failed` / `persistence_failed` / `max_rounds_cap`…）⇒ **不投，留在队列**——别把排队的话烧在一个坏 run 上。另加容器存活闸门：容器不在 ⇒ 不投、**不丢**，快照带 `blocked='container_not_running'` 让界面说清「为什么还没发」。
+**Delivery decision** (`drainQueuedInputs`, driven by the **five** production points of a run's terminal state; missing one jams the queue): the queue head is `steer` ⇒ deliver unconditionally; the queue head is `follow_up` and the terminal state is normal (`end_turn` / `no_tool` / `judge_done`) ⇒ deliver; `follow_up` + `aborted` and **there exists `kind='steer' AND interrupted_run_id = this run`** ⇒ deliver (the user's intent is exactly to keep talking); everything else (the user pressed stop / `failed` / `persistence_failed` / `max_rounds_cap`…) ⇒ **do not deliver, leave it in the queue** — do not burn a queued utterance on a broken run. A container-liveness gate is added on top: the container is not running ⇒ do not deliver and **do not drop**, the snapshot carries `blocked='container_not_running'` so the UI can state clearly "why it has not been sent yet".
 
 ### 1.30 `login_email_codes` — 登录第二因素「邮箱验证码」（issue #449，migration 0026）
 
