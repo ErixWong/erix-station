@@ -747,36 +747,36 @@ Writer = only `portal/src/system-metrics.js` (`writeSample`, writing both tables
 Cases: `portal/test/system-metrics.test.js`; "a fresh database runs through + replay is idempotent" lives in `portal/test/migrate-fresh-db.test.js`.
 
 
-### 1.35 `system_metrics_disks` — 同一拍里的逐盘行（issue #650，migration 0044）
+### 1.35 `system_metrics_disks` — per-disk rows within the same tick (issue #650, migration 0044)
 
-**表用途**：一行 = **一块物理盘（一个文件系统）在一拍里的读数**。`sampled_at` 是 FK →
-`system_metrics (sampled_at)` 且 **`ON DELETE CASCADE`**（保留期清理只删主表，磁盘行跟着走 ⇒
-只有一句 `DELETE`，不会出现「主表清了、磁盘表还在堆」的半于状态）。
+**Table purpose**: one row = **one physical disk (one filesystem) and its readings within one tick**. `sampled_at` is a FK →
+`system_metrics (sampled_at)` with **`ON DELETE CASCADE`** (retention cleanup deletes only the main table, disk rows follow along ⇒
+there is only one `DELETE` statement, so the half-done state of "main table purged, disk table still piling up" cannot occur).
 
-**主键是 `(sampled_at, device)`，不是 `(sampled_at, path)`**——这是本表存在的语义：
-同一个文件系统上 bind 了多个路径时，`statfs` 的结果**完全相同**（它们本来就是同一个盘），
-按 path 当键会让面板出现「三行一模一样的 937G」，还会让「已监控 N 个文件系统」的 N 变成谎。所以
-写侧按设备去重（`diskRows()`）：`/proc/mounts` → 只留**真块设备**（`REAL_BLOCK_DEVICE_PREFIXES`，
-并排除 `/dev/loop*`、`/dev/ram*`、`/dev/zram*` 这类伪设备）→ 同设备多路径取**最短 path**
-（最短 = 最接近挂载根，面板上给人看的那一行要的是挂载点而不是某个嵌套 bind）。
+**The primary key is `(sampled_at, device)`, not `(sampled_at, path)`** — this is the very semantics this table exists for:
+when several paths are bind-mounted onto the same filesystem, the `statfs` results are **identical** (they are the same disk to begin with),
+keying by path would put "three identical 937G rows" on the panel, and would turn the N in "N filesystems monitored" into a lie. So the
+write side deduplicates by device (`diskRows()`): `/proc/mounts` → keep only **real block devices** (`REAL_BLOCK_DEVICE_PREFIXES`,
+and exclude pseudo-devices such as `/dev/loop*`, `/dev/ram*`, `/dev/zram*`) → for several paths on one device, take the **shortest path**
+(shortest = closest to the mount root; the row a human reads on the panel should be the mount point, not some nested bind).
 
-| 列 | 语义 |
+| Column | Semantics |
 |---|---|
-| `device text` | `/proc/mounts` 的**来源设备**——bind mount 下报的是**宿主**设备（实测），所以它能当「同一块盘」的身份证。挂载表**先过 `isRealBlockDevice()`**：只留 `/dev/sd*`、`/dev/nvme*`、`/dev/vd*`、`/dev/mapper/*`、`/dev/md*` 五族，并再挡一遍 `/dev/loop*`/`ram*`/`zram*`。前缀匹配不到（典型：容器里的 `/` 是 overlay，source 不是 `/dev/`）⇒ `device='unknown'`、`fs='unknown'`，**这一行仍然出**（只是说不清它是谁） |
-| `path text` | 容器内**被 `statfs` 的那个路径**（来自 `SYSTEM_METRICS_DISK_PATHS`，同设备取最短，等长再按字典序⇒ 确定性）。它是展示用的引用，**不是键**——换一条 env 路径不会换一行历史 |
-| `fs text` | `ext4` / `overlay` / `xfs` …，直接透传 mounts 表的 fstype |
-| `total_bytes` / `used_bytes` / `avail_bytes bigint` | `statfs` 的 `df` 口径：`total = blocks*bsize`、`used = total - bfree*bsize`、`avail = bavail*bsize`（**拿 `bavail` 当 free 去算 used** 会把 root 预留那几十 G 算成「没人用」，与 `df -h` 差一截）；四个源字段任何一个缺失 ⇒ 整行不写（`NOT NULL` 三列不能写「不知道」），该路径落到 `diskUnreadable`；usedPct 在 API 层现算，表里不存百分比 |
+| `device text` | the **source device** from `/proc/mounts` — under a bind mount it reports the **host** device (measured in practice), so it can serve as the identity of "the same disk". The mount table **first goes through `isRealBlockDevice()`**: keep only the five families `/dev/sd*`, `/dev/nvme*`, `/dev/vd*`, `/dev/mapper/*`, `/dev/md*`, and block `/dev/loop*`/`ram*`/`zram*` once more. If no prefix matches (typical: `/` inside a container is overlay, whose source is not `/dev/`) ⇒ `device='unknown'`, `fs='unknown'`, **this row is still emitted** (it just cannot say who it is) |
+| `path text` | **the path that `statfs` is called on** inside the container (from `SYSTEM_METRICS_DISK_PATHS`; for one device the shortest is taken, ties broken lexicographically ⇒ deterministic). It is a display reference, **not a key** — changing an env path does not change a row of history |
+| `fs text` | `ext4` / `overlay` / `xfs` …, passed through verbatim from the fstype of the mounts table |
+| `total_bytes` / `used_bytes` / `avail_bytes bigint` | `statfs` in the `df` convention: `total = blocks*bsize`, `used = total - bfree*bsize`, `avail = bavail*bsize` (**using `bavail` as free to compute used** would count the tens of G reserved for root as "nobody is using them", landing a span away from `df -h`); if any of the four source fields is missing ⇒ the whole row is not written (the three `NOT NULL` columns cannot store "unknown"), and that path falls into `diskUnreadable`; usedPct is computed on the fly at the API layer, the table stores no percentage |
 
-**边界（写进数据层而不是只写进面板）**：未挂进 portal 容器的盘**不会自动出现在这里**——容器看不见
-宿主挂载表，能 `statfs` 的只有 `SYSTEM_METRICS_DISK_PATHS` 里写了、且容器内真实存在的路径。
-配了但读不到的路径不会静默消失：它进 `latest.diskUnreadable[]`（带 `reason`）露面，只是**不落库**
-（一行读不到字节数的磁盘行在历史图上只会变成贴底的假线）。
+**Boundary (written into the data layer, not only into the panel)**: a disk not mounted into the portal container **does not automatically show up here** — the container cannot see
+the host's mount table; the only paths it can `statfs` are those listed in `SYSTEM_METRICS_DISK_PATHS` that really exist inside the container.
+A configured path that cannot be read does not vanish silently: it surfaces in `latest.diskUnreadable[]` (with `reason`), it simply **is not persisted**
+(a disk row with no readable byte counts would only become a fake floor-hugging line on the history chart).
 
-写入方与 §1.34 同一处（`disksInsertSql()` 的多值 `INSERT … ON CONFLICT (sampled_at, device) DO NOTHING`，
-与主表那一行共用同一个写事务）。**读侧自 #814 起不再是空**：新增 `seriesDisksSql()`（`portal/src/system-metrics.js`）
-在本表上做「桶 × 设备」分桶查询（`GROUP BY 1, 2` + `min(path)`），经 `queryDiskSeries()` 按设备归组后由
-`docs/api/portal.md` §4.20 的 `series.disks[]` 下发 ⇒ 本表从「只写不读」变成**有历史读面**（窗口与桶宽与
-§1.34 的主序列查询完全同一对参数，两张图共用一条时间轴）。
+The writer is the same place as §1.34 (`disksInsertSql()`'s multi-row `INSERT … ON CONFLICT (sampled_at, device) DO NOTHING`,
+sharing the same write transaction as that main-table row). **The read side is no longer empty since #814**: `seriesDisksSql()` (`portal/src/system-metrics.js`)
+was added, doing a "bucket × device" bucketed query on this table (`GROUP BY 1, 2` + `min(path)`); after `queryDiskSeries()` groups it by device it is
+served as `series.disks[]` in `docs/api/portal.md` §4.20 ⇒ this table went from "written but never read" to **having a historical read surface** (the window and the bucket width are
+exactly the same pair of parameters as the main-series query of §1.34; the two charts share one time axis).
 
 ### 1.36 `fde_onboarding` — FDE 开户编排状态（issue #111，migration 0012）
 
