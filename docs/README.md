@@ -18,6 +18,7 @@
 |---|---|---|
 | [`../README.md`](../README.md) | Project positioning, the three invariants | ✅ |
 | [`../AGENTS.md`](../AGENTS.md) | Project-specific rules (boundaries / structure / ports / process / settled decisions) | ✅ |
+| [`../AGENTS.zh.md`](../AGENTS.zh.md) | **The Chinese mirror of the project-rules page**: changed together with the English version; the language switch line sits at the top of both files | ✅ mirror (follows the English version) |
 | [`design/fde-platform.md`](design/fde-platform.md) | **The main specification**: topology, networking and isolation, access control, account lifecycle, port allocation, data model, event stream, LLM access, container template, deployment, phasing, decisions D1~D10 | ✅ |
 | [`design/topology.md`](design/topology.md) | **The H-B network and access topology, final (single source of truth)**: topology, IPAM, links L1–L10, routing model, hardening checklist, connectivity matrix, reconciler duties, measured evidence (decision-maker 2026-09, issue #5) | ✅ |
 | [`design/principles.md`](design/principles.md) | **Design rationale**: five core principles, rule comparison, rejected options, the decision framework for open questions, hard constraints for implementers | ✅ |

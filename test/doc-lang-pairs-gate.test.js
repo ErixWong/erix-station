@@ -12,8 +12,8 @@ import path from 'node:path';
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const CLI = path.join(ROOT, 'scripts', 'check-doc-lang-pairs.mjs');
 
-/** 白名单（真仓库）：与脚本里的常量保持一致——改名绕过会同时被 missing-* 抓到。 */
-const WHITELIST = ['README.md', 'docs/README.md'];
+/** 白名单（真仓库）：与脚本里的常量保持一致（#1026 起含 AGENTS.md）——改名绕过会同时被 missing-* 抓到。 */
+const WHITELIST = ['README.md', 'docs/README.md', 'AGENTS.md'];
 
 function runRepo() {
   return execFileSync(process.execPath, [CLI], { cwd: ROOT, encoding: 'utf8' });
@@ -38,6 +38,8 @@ const GREEN_FILES = {
   'README.zh.md': '# 中文\n\n> **语言：** [English](README.md) · 简体中文\n\n正文。\n',
   'docs/README.md': '# Map (English)\n\n> **Language:** English · [简体中文](README.zh.md)\n\nBody.\n',
   'docs/README.zh.md': '# 文档地图（中文）\n\n> **语言：** [English](README.md) · 简体中文\n\n正文。\n',
+  'AGENTS.md': '# English\n\n> **Language:** English · [简体中文](AGENTS.zh.md)\n\nBody.\n',
+  'AGENTS.zh.md': '# 中文\n\n> **语言：** [English](AGENTS.md) · 简体中文\n\n正文。\n',
 };
 
 /** @param {{ files?: Record<string, string> }} [spec] */
@@ -69,7 +71,7 @@ test('夹具绿例：两份都成对且互相点名', (t) => {
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const r = runCapture(dir);
   assert.equal(r.rc, 0, `该绿却红：\n${r.out}`);
-  assert.match(r.out, new RegExp('VERDICT ok（白名单 2 对 / 成对且互相点名 2 对）'));
+  assert.match(r.out, new RegExp('VERDICT ok（白名单 3 对 / 成对且互相点名 3 对）'));
 });
 
 test('红例 1：中文镜像缺失必须点名 missing-zh', (t) => {

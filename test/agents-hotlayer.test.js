@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 
 // 热层预算闸的落地覆盖（与 scripts/agents-hotlayer-budget.mjs 同源，这里只保证它在 npm test /
-// CI 里真的被跑到，并且反向自证成立）。规矩本身见 AGENTS.md §6。
+// CI 里真的被跑到，并且反向自证成立）。规矩本身见 AGENTS.md §6（本页已转英文权威版，节号不变）。
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const CLI = path.join(ROOT, 'scripts', 'agents-hotlayer-budget.mjs');
 
@@ -32,13 +32,14 @@ function runCapture(dir, cliArgs) {
 
 /**
  * 造一个独立的小夹具目录：只有把 CLI 复制进 `<夹具>/scripts/`，它的 ROOT 才会指到夹具。
- * @param {{ agents?: string, budget?: number }} [spec]
+ * @param {{ agents?: string, readme?: string, budget?: number }} [spec]
  */
 function makeFixture(spec = {}) {
   const dir = mkdtempSync(path.join(tmpdir(), 'hotlayer-gate-'));
   mkdirSync(path.join(dir, 'scripts'), { recursive: true });
   copyFileSync(CLI, path.join(dir, 'scripts', 'agents-hotlayer-budget.mjs'));
   writeFileSync(path.join(dir, 'AGENTS.md'), spec.agents ?? '# 夹具热层\n\n判据若干，不写死当下数字。\n');
+  writeFileSync(path.join(dir, 'README.md'), spec.readme ?? '# 夹具 README\n\n不写死当下数字。\n');
   writeFileSync(path.join(dir, 'scripts', 'agents-hotlayer-budget.json'), JSON.stringify({
     hotBytesBudget: spec.budget ?? 20480,
     measuredHotBytes: 0,
@@ -67,7 +68,7 @@ test('热层预算闸：反向自证——三类手抄当下断言必须被抓�
   const out = run(['--self-test']);
   assert.doesNotMatch(out, /^RED /m, `自证失败：\n${out}`);
   const n = out.split('\n').filter((l) => l.startsWith('ok   self-test')).length;
-  assert.ok(n >= 6, `自证用例太少（${n}）：\n${out}`);
+  assert.ok(n >= 18, `自证用例太少（${n}）：\n${out}`);
 });
 
 test('字节预算：超预算必须报红且点名；--sync 写入实测值后恢复绿', (t) => {
@@ -95,7 +96,7 @@ test('手抄当下断言：真跑一次闸必须点名 file:line', (t) => {
   const r = runCapture(dir, []);
   assert.equal(r.rc, 1, `手抄 pin 没被抓：\n${r.out}`);
   assert.match(r.out, /^RED\s+hand-copied-pin:/m);
-  assert.match(r.out, /hand-copied-pin: 3:/);
+  assert.match(r.out, /hand-copied-pin: AGENTS.md 3:/);
 });
 
 test('余量告警带：预算内但余量 ≤1024 时报 WARN，且不影响退出码', (t) => {
@@ -107,4 +108,34 @@ test('余量告警带：预算内但余量 ≤1024 时报 WARN，且不影响退
   assert.equal(r.rc, 0, `WARN 不该影响退出码：\n${r.out}`);
   assert.match(r.out, /WARN hot-byte-headroom: 余量只剩 512 字节/);
   assert.match(r.out, /VERDICT ok/);
+});
+
+test('英文形态手抄断言：正向夹具必须被抓（pin / suite-count / test-count / tool-count）', (t) => {
+  const agents = '# fixture\n\ncurrent pin: 0.36.0\n\nThe erix-agent pin is 0.36.0\n\nsuite counts 2136 / 2132\n\n1200 tests in the suite\n\nsuite: 2136 passing\n\nCI reports 2136 passed and 4 skipped.\n\nthe gateway exposes 28 tools\n';
+  const dir = makeFixture({ agents });
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const r = runCapture(dir, []);
+  assert.equal(r.rc, 1, `英文手抄断言未被抓：\n${r.out}`);
+  assert.match(r.out, /^RED\s+hand-copied-pin:/m);
+  assert.match(r.out, /^RED\s+hand-copied-suite-count:/m);
+  assert.match(r.out, /^RED\s+hand-copied-tool-count:/m);
+  // 「pin is 0.36.0」这类无新鲜度词的写法也必须被抓（评审 cp-2612112359 第 2 条）
+  assert.match(r.out, /AGENTS\.md 5: The erix-agent pin is 0\.36\.0/);
+});
+
+test('英文合法数字：反向夹具必须放过（>= 22 / postgres:16 / §6.1 / 端口 / 0700 / 日期 / 权限成对 / 尺寸与举例）', (t) => {
+  const agents = '# fixture\n\nrequires >= 22 of them\n\npostgres:16 is the default\n\nsee §6.1\n\nlisten on 9443 and 9444\n\nchmod 0700 keys\n\nreleased 2026-11-25\n\nmodes 0755 / 0644 are the defaults\n\ncases where 1024 bytes matter\n\nNow select version 1.2.3 in the sample manifest.\n\nThe test is 1024 bytes long.\n\nThis tutorial uses 2 tools as placeholders.\n';
+  const dir = makeFixture({ agents });
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const r = runCapture(dir, []);
+  assert.equal(r.rc, 0, `合法数字误报：\n${r.out}`);
+  assert.match(r.out, /VERDICT ok/);
+});
+
+test('反手抄正则扫描面扩到 README.md：AGENTS.md 干净但 README.md 脏必须报红并点名 README', (t) => {
+  const dir = makeFixture({ agents: '# fixture\n\n判据，不写死当下数字。\n', readme: '# readme\n\ncurrent pin: 0.36.0\n' });
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const r = runCapture(dir, []);
+  assert.equal(r.rc, 1, `README.md 脏却没报红：\n${r.out}`);
+  assert.match(r.out, /hand-copied-pin: README.md 3:/);
 });
