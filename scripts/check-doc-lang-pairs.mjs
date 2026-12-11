@@ -29,6 +29,7 @@ const PAIR_WHITELIST = [
   'docs/ops/ci-release.md',
   'docs/ops/ledger-brick-inspection.md',
   'docs/env.md',
+  'docs/data/model.md',
 ];
 
 /** `X.md` → 同目录的 `X.zh.md` */

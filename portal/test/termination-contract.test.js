@@ -128,7 +128,14 @@ test('文档枚举表与常量逐项一致（DRIFT 锚点）', () => {
 
 test('文档写明 schema.sql 注释不作真值来源（baseline 冻结，方案 A：一个字节都不改）', () => {
   const model = fs.readFileSync(path.join(ROOT, 'docs/data/model.md'), 'utf8');
-  assert.match(model, /schema\.sql[^\n]*注释[^\n]*不作为真值来源/);
+  // #1027：docs/data/model.md 已转英文，中文关键词锁改钉 ZH 镜像（两份的对齐由 check:doc-lang-pairs 守）。
+  const modelZh = fs.readFileSync(path.join(ROOT, 'docs/data/model.zh.md'), 'utf8');
+  assert.match(modelZh, /schema\.sql[^\n]*注释[^\n]*不作为真值来源/,
+    'docs/data/model.zh.md 必须保留该句');
+  assert.match(model, /The comments on this column inside `docs\/data\/schema\.sql` are not a truth source/,
+    'docs/data/model.md（英文正文）必须有对应英文口径');
+  assert.match(modelZh, /baseline 冻结/,
+    'docs/data/model.zh.md 必须保留 baseline 冻结');
   assert.match(model, /baseline 冻结/);
   assert.match(model, /refusing to start/);
   // 红线本身：schema.sql 里那段历史注释（v0.3.5 + reflection_stop）必须还在，说明它没被改过
