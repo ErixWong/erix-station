@@ -44,8 +44,10 @@ const AsyncLoading = defineComponent({
 const SourceCodeView = defineAsyncComponent({
   loader: () => import('./SourceCodeView.vue'),
   loadingComponent: AsyncLoading,
-  // delay 200ms：chunk 已在缓存里的快速路径不闪占位（#1033 二轮评审：delay:0 会立刻具备渲染资格）。
-  delay: 200,
+  // delay **必须为 0**：Vue 的 delay 是「延迟多久才显示占位」，不是「最快显示多久」。
+  // 设 200 会让 chunk 未到的前 200ms 内容区**一片空白**（三处评审 #1033 二轮的反例），
+  // 与「不得留白」直接矛盾；0 = chunk 没到就立刻显示「加载中」，宁可短暂占位也不给空白。
+  delay: 0,
 });
 
 // issue #101 P2：用户可见文案走 i18n（preview.* / common.*）；错误 message 来自后端（原样展示）。
