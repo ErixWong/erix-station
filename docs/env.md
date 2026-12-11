@@ -229,30 +229,30 @@ Note for the ops session: if the ops/agent session on the target environment is 
 > Measured values for this machine / the reference instance are not in this repository ⇒ see `~/projects/docs/station-dev-machine.md` (source pi-tools, self-hosted, not on the public internet).
 > Values for the target environment must always be verified on the spot according to §9.
 
-## 9. 目标环境核实项 checklist（部署前必做）
+## 9. Target-environment verification checklist (mandatory before deployment)
 
-> 运维/决策者在**目标环境**上逐项执行探测命令并填「实测值」列；填完即得到 §10 中所有「目标环境探测」类变量的取值。任何一项不满足期望值，先解决再继续部署。
+> Ops / the decision maker run the probe commands item by item **on the target environment** and fill in the "measured value" column; once filled in you obtain the values of every "probed on the target environment" variable in §10. If any item fails to meet the expected value, resolve it first and only then continue the deployment.
 >
-> 🕓 **P1 本地开发期无需执行本表**（开发环境最小集见 §0）；其中第 6、10、11 项为纯**部署期事项**（决策者 2026-09，issue #3 评论），其余各项（Docker 版本、资源、路径可写等）在开发机上通常随手可查，亦不作 P1 阻塞。
+> 🕓 **This table need not be run during the P1 local development phase** (the minimal development-environment set is in §0); items 6, 10 and 11 are purely **deployment-phase matters** (decision maker 2026-09, issue #3 comment), while the remaining items (Docker version, resources, path writability, etc.) can usually be checked off-hand on a development machine and are likewise not P1 blockers.
 
-| # | 核实项 | 探测命令 | 期望值 / 记录内容 | 对应参数 | 实测值 |
+| # | Verification item | Probe command | Expected value / what to record | Related parameter | Measured value |
 |---|---|---|---|---|---|
-| 1 | Docker Server 版本 | `docker version --format '{{.Server.Version}}'` | 记录版本号 | §7 Docker 版本 | |
-| 2 | 运维会话是否在 docker 组 | `docker ps`；若权限不足则用会话组切换方式重试 | 可直连，或记录需组切换绕过（具体命令见冷层） | §7 运维会话注意 | |
-| 3 | CPU 核数 | `nproc` | 记录核数 | §7 资源 | |
-| 4 | 内存 | `free -h` | 记录总量/可用 | §7 资源 | |
-| 5 | 磁盘 | `df -h /`；及 `df -h <DATA_ROOT> <USER_SPACE_ROOT>` | 按目标规模估算是否充裕 | §7 资源 / §6 路径 | |
-| 6 | ingress 端口可用性（🕓 部署期事项，P1 开发无需执行） | `ss -tlnp \| grep -E ':(80\|443)\b'` | 80/443 无监听，或占用者已按 §5.1 评估 | §5 `TRAEFIK_WEB_PORT` / `TRAEFIK_WEBSECURE_PORT` | |
-| 7 | 其他端口占用 | `ss -tlnp \| grep -E ':(8080\|4100\|5432)\b'` | portal publish `127.0.0.1:8080`、LiteLLM `127.0.0.1:${LITELLM_HOST_PORT:-4100}`（回环，需对应端口空闲）；station-db 不 publish，理论上无冲突 | §5 | |
-| 8 | Portainer 是否存在 | `docker ps --format '{{.Names}} {{.Ports}}' \| grep -i portainer` | 记录容器名/监听地址 | §7 Portainer | |
-| 9 | 既有容器命名冲突 | `docker ps -a --format '{{.Names}}' \| grep -E '^(station-\|fde-)'` | 无输出，或冲突容器已评估 | §6 容器命名 | |
-| 10 | DNS 泛解析（✅ 已配，2026-10-08 #57：`*.fde.erix.vip → 宿主 tailnet IP`（取值见冷层）） | `dig test-9527.fde.erix.vip`（任意子名）；异常时对照 `dig … @223.5.5.5` 区分本地/路由器负缓存 | 解析到宿主 tailnet IP（取值见冷层）；若仅本机解析不出而公共 DNS 正常，是递归解析器负缓存，等 TTL 或重启路由器 dnsmasq | §1 DNS 泛解析 | |
-| 11 | 公网 DNS zone 可 API 操作（🕓 部署期事项，P1 开发无需执行） | 决策者确认 DNS provider 及其 API 能力 | 支持则 DNS-01；不支持则内部 CA | §2 证书方式 | |
-| 12 | 出口正向代理 | `env \| grep -i proxy`；`curl -sI --max-time 5 https://registry.npmjs.org/` | 无强制代理可直连；有代理则记录代理地址，影响 §3 egress 落地 | §3 正向代理 | |
-| 13 | 路径可写 | `ls -ld <DATA_ROOT> <USER_SPACE_ROOT>`；不存在则 `mkdir -p` 验证 | 可创建且归属 docker 可写用户 | §6 路径 | |
-| 14 | 安全团队出口策略已实施 | 与安全团队确认（非命令探测） | 记录：策略覆盖的网段 / 标识方式（IP、网络名、label）/ 白名单内容 / 负责人 | §3 出口管控 | |
-| 15 | Docker 默认地址池已配置 | `docker info --format '{{json .DefaultAddressPools}}'` | 含 `10.200.0.0/16` size 29（§5.2）；未配置则改 daemon.json 并 reload（P1 开发机建议同步配置） | §5.2 地址池 | |
-| 16 | `backend` 独立子网可用性 | `docker network ls` + 既有 bridge 子网核对（`docker network inspect` 或 `ip -4 addr show type bridge`） | `172.30.0.0/24` 与既有 bridge（如 `172.19/20/23/26/27/29/31`）及 FDE 池（`10.200/16`、`10.201/16`）无重叠 | §5.2 `backend` 子网 | |
+| 1 | Docker Server version | `docker version --format '{{.Server.Version}}'` | Record the version number | §7 Docker version | |
+| 2 | Whether the ops session is in the docker group | `docker ps`; if the permission is insufficient, retry with the session-group-switch workaround | Can connect directly, or record that a group-switch workaround is needed (the concrete command is in the cold layer) | §7 ops-session note | |
+| 3 | CPU core count | `nproc` | Record the core count | §7 resources | |
+| 4 | Memory | `free -h` | Record the total / available amount | §7 resources | |
+| 5 | Disk | `df -h /`; and `df -h <DATA_ROOT> <USER_SPACE_ROOT>` | Whether it is ample, estimated against the target scale | §7 resources / §6 paths | |
+| 6 | Availability of the ingress ports (🕓 deployment-phase matter, no need to run during P1 development) | `ss -tlnp \| grep -E ':(80\|443)\b'` | Nothing listens on 80/443, or the occupant has already been assessed per §5.1 | §5 `TRAEFIK_WEB_PORT` / `TRAEFIK_WEBSECURE_PORT` | |
+| 7 | Other port occupancy | `ss -tlnp \| grep -E ':(8080\|4100\|5432)\b'` | portal publish `127.0.0.1:8080`, LiteLLM `127.0.0.1:${LITELLM_HOST_PORT:-4100}` (loopback, the corresponding port must be free); station-db is not published, so in principle there is no conflict | §5 | |
+| 8 | Whether Portainer exists | `docker ps --format '{{.Names}} {{.Ports}}' \| grep -i portainer` | Record the container name / listening address | §7 Portainer | |
+| 9 | Naming conflicts with existing containers | `docker ps -a --format '{{.Names}}' \| grep -E '^(station-\|fde-)'` | No output, or the conflicting containers have already been assessed | §6 container naming | |
+| 10 | DNS wildcard resolution (✅ already configured, 2026-10-08 #57: `*.fde.erix.vip → host tailnet IP` (value in the cold layer)) | `dig test-9527.fde.erix.vip` (any subname); when it misbehaves, compare with `dig … @223.5.5.5` to tell local / router negative caching apart | Resolves to the host tailnet IP (value in the cold layer); if only this machine fails to resolve while public DNS is fine, it is the recursive resolver's negative cache — wait for the TTL or restart the router's dnsmasq | §1 DNS wildcard | |
+| 11 | The public DNS zone can be operated through its API (🕓 deployment-phase matter, no need to run during P1 development) | The decision maker confirms the DNS provider and its API capabilities | Supported ⇒ DNS-01; not supported ⇒ internal CA | §2 certificate method | |
+| 12 | Outbound forward proxy | `env \| grep -i proxy`; `curl -sI --max-time 5 https://registry.npmjs.org/` | With no mandatory proxy you can connect directly; if there is a proxy, record its address, because it affects how §3 egress is implemented | §3 forward proxy | |
+| 13 | Path writability | `ls -ld <DATA_ROOT> <USER_SPACE_ROOT>`; if a path does not exist, verify with `mkdir -p` | Can be created and belongs to a docker-writable user | §6 paths | |
+| 14 | The security team's egress policy is already implemented | Confirm with the security team (not a command probe) | Record: the network ranges the policy covers / how identities are expressed (IP, network name, label) / the allow-list contents / the owner | §3 egress control | |
+| 15 | The Docker default address pool is configured | `docker info --format '{{json .DefaultAddressPools}}'` | Contains `10.200.0.0/16` size 29 (§5.2); if it is not configured, change daemon.json and reload (it is recommended to configure it on the P1 development machine as well) | §5.2 address pool | |
+| 16 | Availability of a dedicated `backend` subnet | `docker network ls` plus a cross-check of the existing bridge subnets (`docker network inspect` or `ip -4 addr show type bridge`) | `172.30.0.0/24` must not overlap the existing bridges (e.g. `172.19/20/23/26/27/29/31`) or the FDE pools (`10.200/16`, `10.201/16`) | §5.2 `backend` subnet | |
 
 ## 10. deploy 变量一览（验收锚点）
 
