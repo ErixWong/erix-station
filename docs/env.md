@@ -47,37 +47,37 @@ P1 local development (writing code, bringing the stack up for joint debugging) o
 
 ---
 
-## 1. 域名与 DNS 参数
+## 1. Domain and DNS parameters
 
-> 本节域名规则采用**伞域**语义（2026-10-08 定稿，issue #57）：`BASE_DOMAIN` = 伞域 `fde.<registrable domain>`，portal / LLM / 预览全部直接挂在伞域下、由**同一条**泛解析 `*.fde.erix.vip` 覆盖——「DNS 泛解析是部署期事项（P1 开发不需要）」的旧口径已废：**开发期即使用真域名**（2026-10-08 已配，见下表 DNS 行），dev 与生产同一代码路径（URL 的 scheme/端口按公开入口生成）。
+> The domain rules of this section use **umbrella domain** semantics (finalised 2026-10-08, issue #57): `BASE_DOMAIN` = the umbrella domain `fde.<registrable domain>`, with portal / LLM / previews all hanging directly under the umbrella domain and covered by **one and the same** wildcard `*.fde.erix.vip` — the old stance "DNS wildcard resolution is a deployment-time matter (not needed for P1 development)" is retired: **development already uses real domains** (configured on 2026-10-08, see the DNS row in the table below), and dev and production share the same code path (the URL's scheme / port are generated from the public entry).
 
-| 参数 | 语义 | 取值来源 | 示例值 |
+| Parameter | Semantics | Where the value comes from | Example value |
 |---|---|---|---|
-| `BASE_DOMAIN` | **伞域** = `fde.` + registrable domain；portal/LLM/预览的公共后缀（#57 定稿，旧语义「可注册域」作废） | 决策者定稿（2026-10-08） | `fde.erix.vip` |
-| `PORTAL_HOST` | portal 域名 = `station.` + 伞域 | 平台规范固定（规格 §6.3） | `station.fde.erix.vip` |
-| `FDE_WILDCARD_HOST` | 预览泛域名 = `*.<伞域>`（伞域名恰含 `fde`，不再额外拼 `.fde.` 段——`buildHostname` 的 `.fde.` 硬编码已随 #57 拆除）；必须与 portal 同 registrable domain，否则 SameSite 打死 iframe | 平台规范固定（规格 §6.3） | `*.fde.erix.vip`（#246 号池后的实际形态如 `alice-p-22000.fde.erix.vip`，grammar=`<fde>-p-<portLabel>.<伞域>`） |
-| DNS 泛解析 | ✅ **已配置（2026-10-08）**：一条 A 记录 `*.fde.erix.vip → 宿主 tailnet IP`（取值见冷层）（宿主机 Tailscale IP）即覆盖 portal/llm/预览全部名字（`*.` 不覆盖裸域，平台无服务落裸域）。原「两条内网 A 记录 + 部署期事项」口径作废；解析器负缓存（路由器 dnsmasq 负 TTL）为唯一已知 dev 期坑，公共 DNS 正常 | 已落地 | 全球生效实测（权威 NS/阿里/Google 一致） |
-| `llm.<伞域>`（LLM 数据面域名） | 解析双通道：容器内恒用 hosts 注入（`--add-host llm.<伞域>:<该 FDE 网关 IP>`）解析到 Traefik，**不依赖 DNS**（机制不变）；伞域收敛后该名字（`llm.fde.erix.vip`）也**顺带被 `*.fde.erix.vip` 泛解析覆盖**（浏览器偶访可达，dev http 下够用），无需单独 A 记录 | 平台规范固定（topology.md §4-L7，H-B） | `llm.fde.erix.vip` |
-| 代码托管（git host） | **git host 中立**：GitHub / Gitea / 其他自托管均可，平台不假设具体 git host；平台不代为 clone。Git 凭据可由 FDE 自行配置，或由 admin 通过 portal 凭据端点 write-through 到用户空间文件（见 `design/user-space.md` §4.1.1） | 决策者提供 | 内网自托管 Gitea（主机名见冷层——**仅为参考实例 A 的情况**，非设计约束） |
+| `BASE_DOMAIN` | **umbrella domain** = `fde.` + registrable domain; the common suffix of portal / LLM / preview (#57 finalised; the old semantics "registrable domain" is void) | decision-maker finalisation (2026-10-08) | `fde.erix.vip` |
+| `PORTAL_HOST` | portal domain = `station.` + umbrella domain | fixed by the platform specification (spec §6.3) | `station.fde.erix.vip` |
+| `FDE_WILDCARD_HOST` | preview wildcard domain = `*.<umbrella domain>` (the umbrella-domain name already contains `fde`, so no extra `.fde.` segment is appended — the hardcoded `.fde.` inside `buildHostname` was removed together with #57); it must share the registrable domain with portal, otherwise SameSite kills the iframe | fixed by the platform specification (spec §6.3) | `*.fde.erix.vip` (after the #246 port pool the actual shape is e.g. `alice-p-22000.fde.erix.vip`, grammar=`<fde>-p-<portLabel>.<umbrella domain>`) |
+| DNS wildcard resolution | ✅ **configured (2026-10-08)**: a single A record `*.fde.erix.vip → host tailnet IP` (value in the cold layer) (the host's Tailscale IP) covers every portal / llm / preview name (`*.` does not cover the bare domain, and no platform service lands on the bare domain). The former stance "two internal-network A records + a deployment-time matter" is void; resolver negative caching (the router's dnsmasq negative TTL) is the only known dev-phase pitfall, and public DNS behaves normally | already landed | measured as globally effective (authoritative NS / Ali / Google agree) |
+| `llm.<umbrella domain>` (the LLM data-plane domain) | resolution has two channels: inside the container it always resolves to Traefik through the injected hosts mapping (`--add-host llm.<umbrella domain>:<that FDE's gateway IP>`) and **does not depend on DNS** (the mechanism is unchanged); after the umbrella-domain consolidation this name (`llm.fde.erix.vip`) is **also covered by the `*.fde.erix.vip` wildcard resolution in passing** (reachable on occasional browser visits, sufficient under dev http), so no separate A record is needed | fixed by the platform specification (topology.md §4-L7, H-B) | `llm.fde.erix.vip` |
+| Code hosting (git host) | **git-host neutral**: GitHub / Gitea / any other self-hosted deployment is fine, the platform assumes no particular git host; the platform does not clone on anyone's behalf. Git credentials can be configured by the FDE itself, or written through by admin into the user-space file via portal's credential endpoint (see `design/user-space.md` §4.1.1) | provided by the decision maker | self-hosted Gitea on the internal network (the hostname is in the cold layer — **only the situation of reference instance A**, not a design constraint) |
 
-## 2. 证书参数
+## 2. Certificate parameters
 
-> 🕓 **本节整体为部署期事项（P1 开发不需要）**：开发期 TLS 自签或直接 http，见 §0（决策者 2026-09，issue #3 评论）。
+> 🕓 **This entire section is a deployment-time matter (not needed for P1 development)**: during development, TLS is self-signed or plain http is used, see §0 (decision maker 2026-09, comment on issue #3).
 
-| 参数 | 语义 | 取值来源 | 示例值 |
+| Parameter | Semantics | Where the value comes from | Example value |
 |---|---|---|---|
-| 证书方式 | 预览域名是泛域名，HTTP-01 无法签泛域名证书；DNS-01 是唯一免费方案。**伞域收敛后 SAN 简化为一张通配 `*.fde.erix.vip`**——`station.*`/`llm.*`/全部预览都落在同一单标签覆盖内（旧三条 SAN `station.<base>`+`*.fde.<base>`+`llm.<base>` 并集口径作废，#57）；所有 router 统一 `tls.domains=[{main:"*.fde.erix.vip"}]` 共享同一张证，规避 per-host 签发限速 | 决策者定稿方向（2026-10-08） | **Let's Encrypt DNS-01**（SAN=`*.fde.erix.vip`）。前提：`erix.vip` zone 可 API 操作（DNSPod，已确认 NS）；DNS-01 纯出站，**与 A 记录指向无关**（tailnet IP 取值见冷层，不影响签发/续期）。**降级方案**：zone 不可 API 操作时改内部 CA（自签根下发到设备）；自签仅作本地兜底 |
-| `ACME_EMAIL` | ACME 账号注册邮箱 | 决策者提供 ⚠️ | 待填 |
-| `DNS_PROVIDER` / DNS-01 API token | DNS-01 的 provider 名称与 API 凭据；凭据经环境变量注入（见 §6），不写进配置文件 | 决策者提供 ⚠️，凭据文件注入 | 待填 |
+| Certificate method | the preview domain is a wildcard domain, and HTTP-01 cannot sign a wildcard certificate; DNS-01 is the only free option. **After the umbrella-domain consolidation the SAN simplifies to one single wildcard `*.fde.erix.vip`** — `station.*`/`llm.*`/all previews fall inside the same single-label coverage (the old union-of-three-SANs stance `station.<base>`+`*.fde.<base>`+`llm.<base>` is void, #57); every router uniformly sets `tls.domains=[{main:"*.fde.erix.vip"}]` and shares the one same certificate, sidestepping the per-host issuance rate limit | decision-maker finalised direction (2026-10-08) | **Let's Encrypt DNS-01** (SAN=`*.fde.erix.vip`). Precondition: the `erix.vip` zone is operable via API (DNSPod, NS confirmed); DNS-01 is purely outbound, **regardless of what the A record points at** (the tailnet IP value is in the cold layer and does not affect issuance / renewal). **Fallback**: when the zone is not API-operable, switch to an internal CA (a self-signed root distributed to devices); a self-signed certificate serves only as a local last resort |
+| `ACME_EMAIL` | the e-mail address used to register the ACME account | provided by the decision maker ⚠️ | to be filled |
+| `DNS_PROVIDER` / DNS-01 API token | the DNS-01 provider name and API credential; the credential is injected via an environment variable (see §6) and is not written into the configuration file | provided by the decision maker ⚠️, injected from a credential file | to be filled |
 
-Traefik 侧对应配置：`certificatesResolvers.le.acme.dnsChallenge`，凭据经环境变量注入，不写进配置文件。
+The corresponding Traefik-side configuration: `certificatesResolvers.le.acme.dnsChallenge`, with credentials injected via environment variables and not written into the configuration file.
 
-> **⚠️ 2026-11-05 修订（issue #450 决策记录）：ACME / DNS-01 那条**今天**没有实现，本仓也没有
-> `certificatesResolvers` 段。已落地的只有「**证书由运维手工放置、到期人工更换**」这一条：
-> 证书文件放 `<TRAEFIK_DYNAMIC_DIR_HOST>/certs/tls.crt` + `tls.key`（644 / 600），portal 的
-> `tlsassets` 会把它们物化成 `dynamic/tls.yml`（两文件齐才生成，缺任一就删掉该文件）。
-> 管理台入口 `adminsecure` 用它；上传/校验/回滚是 #456 的范围。细节见
-> [`deploy/edge-routing.md`](deploy/edge-routing.md) §5。上面三行保留为**未实现的既定方向**，不是现状。
+> **⚠️ Revision of 2026-11-05 (decision record of issue #450): the ACME / DNS-01 line is** today **not
+> **implemented**, and this repository has no `certificatesResolvers` section either. The only thing that has
+> landed is "**certificates are placed by ops by hand and replaced manually at expiry**": the certificate
+> files live at `<TRAEFIK_DYNAMIC_DIR_HOST>/certs/tls.crt` + `tls.key` (644 / 600), and portal's
+> `tlsassets` materialises them into `dynamic/tls.yml` (generated only when both files are present; if
+> either is missing the file is deleted). `adminsecure`, the admin console entry, uses it; upload / validation / rollback are in the scope of #456. For details see [`deploy/edge-routing.md`](deploy/edge-routing.md) §5. The three rows above are kept as **an established direction that is not implemented**, not the present state.
 
 ## 3. 网络可达性与出口参数
 
