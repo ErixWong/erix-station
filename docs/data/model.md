@@ -1040,25 +1040,25 @@ Other constraints: `FOREIGN KEY (item_id, name) REFERENCES capability_params(ite
 
 **Who writes, who reads**: write = `portal/src/cli.js` / `portal/src/http.js`; read = `portal/src/preview.js` and the other consumers.
 
-### 1.48 `transcript_recovery_rows` — transcript 恢复行的落库（issue #500，migration 0038）
+### 1.48 `transcript_recovery_rows` — persisted transcript recovery rows (issue #500, migration 0038)
 
-**用途**：引擎 recovery 事件的落库行（session 作用域），供崩溃恢复重放。
+**Purpose**: the persisted rows of engine recovery events (session-scoped), replayed on crash recovery.
 
-**列定义**：
+**Column definitions**:
 
-| 列 | 类型 | 约束 | 说明 |
+| Column | Type | Constraint | Notes |
 |---|---|---|---|
-| `transcript_key` | `text` | `NOT NULL` | 引擎 store key = `sessionId`（只有 session 语义，无 run 作用域） |
-| `dedup_key` | `text` | `NOT NULL CHECK (length(dedup_key) <= 255)` | 事件键 `<runId>:engine:round:<n>:recovery:<event>:<判别子>` |
-| `round` | `integer` | `NOT NULL CHECK (round >= 0)` | 事件所属轮号 |
-| `record` | `jsonb` | `NOT NULL` | 引擎 record 原样（不剥字段） |
-| `append_seq` | `bigserial` | `NOT NULL` | 持久化追加序（排序唯一真相） |
+| `transcript_key` | `text` | `NOT NULL` | engine store key = `sessionId` (session semantics only, no run scope) |
+| `dedup_key` | `text` | `NOT NULL CHECK (length(dedup_key) <= 255)` | event key `<runId>:engine:round:<n>:recovery:<event>:<discriminator>` |
+| `round` | `integer` | `NOT NULL CHECK (round >= 0)` | the round number the event belongs to |
+| `record` | `jsonb` | `NOT NULL` | the engine record verbatim (no fields stripped) |
+| `append_seq` | `bigserial` | `NOT NULL` | durable append sequence (the sole source of truth for ordering) |
 
-主键：`PRIMARY KEY (transcript_key, dedup_key)`。
+Primary key: `PRIMARY KEY (transcript_key, dedup_key)`.
 
-**值域 / 状态机**：`round ≥ 0`；`dedup_key` ≤ 255 字符；`append_seq` 单调递增（排序真相）。无状态机。
+**Value domain / state machine**: `round ≥ 0`; `dedup_key` ≤ 255 characters; `append_seq` increases monotonically (the ordering truth). No state machine.
 
-**谁写谁读**：写 = `portal/src/transcript-store.js`（引擎 recovery 落行）；读 = 恢复重放时同一模块按 `append_seq` 有序读。
+**Who writes, who reads**: write = `portal/src/transcript-store.js` (persisting engine recovery rows); read = during recovery replay, the same module reads them in `append_seq` order.
 
 
 ### 1.49 `session_coach` — 会话级教练状态（issue #974，migration 0051）
