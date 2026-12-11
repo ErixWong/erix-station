@@ -109,6 +109,7 @@ docs/       # docs map docs/README.md + design/ + api/ + data/ + ops/ + deploy/ 
 - **Evidence and rationale state the shape, not the value**: acceptance bookkeeping writes "sent to the email bound to that account and received", **not** the email address /
   hostname / absolute path / port; a comment writes "the stock has ones with underscores", **not** the real directory name / container name / entry address.
   **Evidence paragraphs are the concentration camp of identity and coordinates.**
+- **Handoff notes (`docs/ops/handoff-*.md`) are written in English** — title and date format unchanged; existing handoffs are not backfilled, they keep the dated-snapshot banner (#1029).
 
 ### 6.1 Code PR Review Requirements (the main agent must finish these personally before merging; doc PRs are not required)
 
