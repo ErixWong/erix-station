@@ -25,7 +25,6 @@ import type { Session } from '../stores/workbench';
 import { SESSION_TITLE_MAX_LEN } from '../lib/constants';
 import DirSelect from './DirSelect.vue';
 import DirectoryTree from './DirectoryTree.vue';
-import FilePreviewPanel from './FilePreviewPanel.vue';
 import NewDirectoryModal from './NewDirectoryModal.vue';
 import { listenerItemsForProject } from '../lib/previewPorts';
 import PreviewPortsPanel from './PreviewPortsPanel.vue';
@@ -41,6 +40,9 @@ const emit = defineEmits<{
   // issue #472：目录树上传成功 ⇒ 磁盘上多了文件。本组件只做**透传**（判定的语义属树，动作的语义属视图：
   // WorkbenchView 拿它重判收工灯）。不在这里自己调 git-light：灯的数据所有权在视图侧的 useGitLight。
   (e: 'files-changed'): void;
+  // issue #1041：文件预览从本组件上提到 WorkbenchView——面板要是 <main> 里消息流的**兄弟**，
+  // 而本组件在 <aside> 内，挂在这里就变不回 inline。这里只把「点了哪个文件」递上去。
+  (e: 'preview-file', payload: { cwd: string; path: string }): void;
 }>();
 
 // ---- ↻ 单按钮双刷：/api/dirs（store.refreshDirs）+ 目录树（组件 reload → 全折叠重载根层）----
@@ -103,11 +105,11 @@ const poolUsageTitle = computed(() => (poolUsage.value === null ? '' : t('previe
 // load() 自带 try/catch/finally（失败落 listError），不会产生未捕获拒绝（AGENTS §4 / #281）。
 onMounted(() => { void ports.load(); });
 
-// ---- issue #84 P6：目录树文件点击 → 文件预览 modal（cwd 上下文 = store.dirCwd）----
-const previewTarget = ref<{ cwd: string; path: string } | null>(null);
-function onFileClick(path: string) {
-  if (!store.dirCwd) return; // 无目录时树面板本不可交互，防御性兜底
-  previewTarget.value = { cwd: store.dirCwd, path };
+// ---- issue #84 P6：目录树文件点击 → 文件预览（cwd 上下文 = store.dirCwd）----
+// #1041：本组件不再持有 previewTarget、也不挂预览面板（已上提到 WorkbenchView），只 emit。
+function onPreviewFile(path: string) {
+  if (!store.dirCwd) return; // 无目录时树面板本不可交互，防御性兜底：cwd 为空不 emit
+  emit('preview-file', { cwd: store.dirCwd, path });
 }
 
 // ---- issue #94：会话选择 modal（固定头 🔍 入口；Ctrl/⌘+K 由 WorkbenchView 提供）----
@@ -573,25 +575,17 @@ function messageCountSuffix(s: Session): string {
         </div>
       </div>
 
-      <!-- ③-b 目录树面板（默认收起，懒展开；文件点击 → P6 预览 modal）：与端口段同栈、恒在最后 -->
+      <!-- ③-b 目录树面板（默认收起，懒展开；文件点击 → emit preview-file，#1041 由视图开预览面板）：与端口段同栈、恒在最后 -->
       <!-- issue #308：树自己那层 max-h-[40vh] overflow-y-auto 已撤（滚动预算只留底部栈一层），
            shrink-0 / mt-3 / border-t 的分隔与「不缩列表」语义保留。 -->
       <DirectoryTree
         ref="treeRef"
         class="shrink-0"
         :cwd="store.dirCwd"
-        @file-click="onFileClick"
+        @file-click="onPreviewFile"
         @files-changed="emit('files-changed')"
       />
     </div>
-
-    <!-- issue #84 P6：文件预览 modal（v-if 挂载：打开才发 /api/file，关闭即卸载归还焦点） -->
-    <FilePreviewPanel
-      v-if="previewTarget"
-      :cwd="previewTarget.cwd"
-      :path="previewTarget.path"
-      @close="previewTarget = null"
-    />
 
     <NewDirectoryModal
       v-if="newDirOpen"

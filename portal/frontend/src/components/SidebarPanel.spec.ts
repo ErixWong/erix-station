@@ -1539,3 +1539,57 @@ describe('SidebarPanel · 会话隐藏（issue #488）', () => {
     expect(wrapper.text()).not.toContain('这个会话');
   });
 });
+
+// ---------------------------------------------------------------------------
+// issue #1041：预览面板从侧栏内部的居中 modal 改成 WorkbenchView 里 <main> 的右侧面板。
+//   侧栏这一环的新契约只有一句：树的 file-click ⇒ 向上 emit preview-file（载荷 cwd 取 store.dirCwd），
+//   自己**不再**持有 previewTarget、**不再**挂面板、**不再**为预览发请求。照 #496 的先例读宿主 DOM
+//   复述（不读 emitted()）。
+// ---------------------------------------------------------------------------
+describe('SidebarPanel 文件点击 → emit preview-file（#1041）', () => {
+  const DIR_A: DirInfo[] = [{ name: 'a', cwd: '~/projects/a', running_count: 0, queued_count: 0 }];
+
+  async function mountHostWithPreview(opts: { dirs?: DirInfo[] } = {}) {
+    const router = await setupPanel(opts);
+    const seen = reactive({ count: 0, cwd: '', path: '' });
+    const Host = defineComponent({
+      setup() {
+        return () =>
+          h('div', [
+            h(SidebarPanel, {
+              onPreviewFile: (p: { cwd: string; path: string }) => {
+                seen.count += 1;
+                seen.cwd = p.cwd;
+                seen.path = p.path;
+              },
+            }),
+            h('span', { 'data-test': 'host-preview-file' }, `${seen.count}:${seen.cwd}:${seen.path}`),
+          ]);
+      },
+    });
+    const wrapper = mount(Host, { global: { plugins: [router, i18n] } });
+    await flushPromises();
+    return wrapper;
+  }
+
+  it('树 emit file-click ⇒ 侧栏 emit preview-file（cwd=store.dirCwd），侧栏内不再有预览面板', async () => {
+    const wrapper = await mountHostWithPreview({ dirs: DIR_A });
+    expect(wrapper.get('[data-test="host-preview-file"]').text()).toBe('0::');
+
+    wrapper.findComponent(DirectoryTree).vm.$emit('file-click', 'sub/note.txt');
+    await flushPromises();
+
+    expect(wrapper.get('[data-test="host-preview-file"]').text()).toBe('1:~/projects/a:sub/note.txt');
+    // 面板已搬去 <main>：侧栏里不该有预览的 region 容器，也不该为预览发 /api/file
+    expect(wrapper.find('[role="region"]').exists()).toBe(false);
+    const urls = vi.mocked(fetch).mock.calls.map(([u]) => (typeof u === 'string' ? u : u instanceof URL ? u.href : u.url));
+    expect(urls.some((u) => u.startsWith('/api/file')), '侧栏不该越过视图去拉预览').toBe(false);
+  });
+
+  it('store.dirCwd 为空 ⇒ 不 emit（无目录时树本不可交互，防御性兜底）', async () => {
+    const wrapper = await mountHostWithPreview({ dirs: [] });
+    wrapper.findComponent(DirectoryTree).vm.$emit('file-click', 'sub/note.txt');
+    await flushPromises();
+    expect(wrapper.get('[data-test="host-preview-file"]').text()).toBe('0::');
+  });
+});

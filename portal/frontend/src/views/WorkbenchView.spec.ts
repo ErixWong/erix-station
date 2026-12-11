@@ -1103,3 +1103,39 @@ describe('WorkbenchView · 折叠常驻条 / 展开面板 / 右侧竖串（issue
       .toEqual(['第 22 轮', '到第 12 轮', '更早的轮次']);
   });
 });
+
+// ---------------------------------------------------------------------------
+// issue #1041：预览状态从侧栏上提到本视图——面板必须是 <main> 内消息 section 的**兄弟**，
+// 这样桌面才谈得上「压缩消息流」而不是「浮在上面遮住」。jsdom 没有 matchMedia/布局，所以这里
+// 钉的是**树形与副作用**（挂载位置 + 兄弟顺序 + 不锁背景滚动），几何由真机截图验收。
+// ---------------------------------------------------------------------------
+describe('WorkbenchView · 文件预览面板挂载位（#1041）', () => {
+  it('侧栏 emit preview-file ⇒ 面板挂进 <main> 且紧跟消息 section；关闭后消失且不锁滚动', async () => {
+    const wrapper = await mountWorkbench();
+    // 基线快照而不是字面 ''：同一文件里其它用例会开 SessionPicker/ModalShell 这类**真锁滚动**的弹窗，
+    // jsdom 的 body 在同一文件内是共享的。本面板的契约是「一个字都不动」，所以比基线而非比空串。
+    const overflowBefore = document.body.style.overflow;
+    expect(wrapper.find('[role="region"]').exists()).toBe(false); // 未打开 ⇒ v-if 不挂载
+
+    wrapper.findComponent(SidebarPanel).vm.$emit('preview-file', { cwd: '~/projects/demo', path: 'sub/note.txt' });
+    await tick();
+
+    const panel = wrapper.find('[role="region"]');
+    expect(panel.exists()).toBe(true);
+    const main = wrapper.get('main').element as HTMLElement;
+    // 面板根是「外层容器 div + region」两层（组件根前有注释节点⇒fragment），
+    // 要挂进 <main> 的是那层容器，所以从 region 往上走一层再比父级。
+    const panelRoot = (panel.element as HTMLElement).parentElement as HTMLElement;
+    expect(panelRoot.parentElement).toBe(main);
+    const messageSection = main.querySelector(':scope > section') as HTMLElement;
+    expect(messageSection).toBeTruthy();
+    expect(Array.from(main.children).indexOf(messageSection))
+      .toBeLessThan(Array.from(main.children).indexOf(panelRoot)); // 面板在消息流**之后**（右侧）
+    expect(document.body.style.overflow, 'inline 面板不锁背景滚动').toBe(overflowBefore);
+
+    panel.trigger('keydown', { key: 'Escape' });
+    await flushPromises();
+    expect(wrapper.find('[role="region"]').exists()).toBe(false);
+    expect(document.body.style.overflow).toBe(overflowBefore);
+  });
+});
