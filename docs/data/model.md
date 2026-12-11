@@ -888,157 +888,157 @@ Indexes: `(user_id, created_at DESC)` (the main pagination path) + a partial `(u
 **The language of the title (#850)**: `title_key`/`title_params` are **rendered on the read side in the reader's current language** (`portal/frontend/src/components/MacroBell.vue`,
 and if a key is not registered it falls back to `title`); the two columns **may appear optionally** in the API response (when absent the key is simply not carried, no `null` shell) ⇒ existing behavior stays verbatim unchanged. Contract addendum ⇒ `docs/api/portal.md` §4.23.
 
-### 1.41 `capability_items` — 能力市场条目（skill / mcp）（issue #595，migration 0039）
+### 1.41 `capability_items` — capability marketplace entries (skill / mcp) (issue #595, migration 0039)
 
-**用途**：能力市场目录主表，一条 = 一个 skill / mcp 能力。
+**Purpose**: the capability marketplace catalog's main table, one row = one skill / mcp capability.
 
-**列定义**：
+**Column definitions**:
 
-| 列 | 类型 | 约束 | 说明 |
+| Column | Type | Constraint | Notes |
 |---|---|---|---|
-| `id` | `uuid` | `PRIMARY KEY DEFAULT gen_random_uuid()` | 条目 id |
-| `kind` | `text` | `NOT NULL DEFAULT 'skill' CHECK (kind IN ('skill','mcp'))` | 能力类别 |
-| `slug` | `text` | `NOT NULL UNIQUE` | 目录名，`^[a-z0-9][a-z0-9-]{0,63}$`（校验在 `market.js`） |
-| `name` | `text` | `NOT NULL` | 展示名 |
-| `summary` | `text` | `NOT NULL` | 一句话（列表卡片） |
-| `when_to_use` | `text` | `NOT NULL` | 「何时用」，L3 路由信号 |
-| `description_md` | `text` | `NOT NULL DEFAULT ''` | 详情页正文 |
-| `version` | `text` | `NOT NULL` | 版本 |
-| `author` | `text` | 可空 | 作者 |
-| `tags` | `text[]` | `NOT NULL DEFAULT '{}'` | 标签 |
-| `license` | `text` | 可空 | 许可 |
-| `state` | `text` | `NOT NULL DEFAULT 'draft' CHECK (state IN ('draft','published','retired'))` | 生命周期 |
-| `manifest` | `jsonb` | `NOT NULL` | 清单 `{skill_id, entrypoint, tools:[…], files:[…]}` |
-| `security_score` | `int` | `NOT NULL DEFAULT 100` | 安全分 |
+| `id` | `uuid` | `PRIMARY KEY DEFAULT gen_random_uuid()` | the entry id |
+| `kind` | `text` | `NOT NULL DEFAULT 'skill' CHECK (kind IN ('skill','mcp'))` | the capability category |
+| `slug` | `text` | `NOT NULL UNIQUE` | the catalog name, `^[a-z0-9][a-z0-9-]{0,63}$` (validation lives in `market.js`) |
+| `name` | `text` | `NOT NULL` | the display name |
+| `summary` | `text` | `NOT NULL` | one sentence (the list card) |
+| `when_to_use` | `text` | `NOT NULL` | "when to use", the L3 routing signal |
+| `description_md` | `text` | `NOT NULL DEFAULT ''` | the detail-page body |
+| `version` | `text` | `NOT NULL` | the version |
+| `author` | `text` | nullable | the author |
+| `tags` | `text[]` | `NOT NULL DEFAULT '{}'` | tags |
+| `license` | `text` | nullable | the license |
+| `state` | `text` | `NOT NULL DEFAULT 'draft' CHECK (state IN ('draft','published','retired'))` | the lifecycle |
+| `manifest` | `jsonb` | `NOT NULL` | the manifest `{skill_id, entrypoint, tools:[…], files:[…]}` |
+| `security_score` | `int` | `NOT NULL DEFAULT 100` | the security score |
 | `security_warnings` | `jsonb` | `NOT NULL DEFAULT '[]'` | `[{code, path, line, note}]` |
-| `created_by` | `uuid` | `REFERENCES users(id)` | 创建人 |
-| `published_at` / `retired_at` | `timestamptz` | 可空 | 上架 / 退役时刻 |
-| `created_at` / `updated_at` | `timestamptz` | `NOT NULL DEFAULT now()` | 建 / 更时刻 |
+| `created_by` | `uuid` | `REFERENCES users(id)` | the creator |
+| `published_at` / `retired_at` | `timestamptz` | nullable | the publish / retire time |
+| `created_at` / `updated_at` | `timestamptz` | `NOT NULL DEFAULT now()` | create / update time |
 
-**值域 / 状态机**：`kind ∈ {skill, mcp}`；`state` 三值 `draft → published → retired`（转换由应用层执行）。
+**Value domain / state machine**: `kind ∈ {skill, mcp}`; `state` has three values `draft → published → retired` (the transitions are enforced by the application layer).
 
-**谁写谁读**：写 = `portal/src/market.js`；读 = `portal/src/http.js`（市场列表 / 详情路由）。
+**Who writes, who reads**: write = `portal/src/market.js`; read = `portal/src/http.js` (the marketplace list / detail routes).
 
-### 1.42 `capability_files` — 能力条目的文件原文（issue #595，migration 0039）
+### 1.42 `capability_files` — the raw file bytes of a capability entry (issue #595, migration 0039)
 
-**用途**：某能力某版本的文件内容（字节），随条目级联删。
+**Purpose**: the file content (bytes) of one version of one capability; cascade-deleted with the entry.
 
-**列定义**：
+**Column definitions**:
 
-| 列 | 类型 | 约束 | 说明 |
+| Column | Type | Constraint | Notes |
 |---|---|---|---|
-| `item_id` | `uuid` | `NOT NULL REFERENCES capability_items(id) ON DELETE CASCADE` | 所属条目 |
-| `version` | `text` | `NOT NULL` | 版本 |
-| `path` | `text` | `NOT NULL` | 相对路径，已校验（无绝对路径 / 无 `..` / 无符号链接） |
-| `content` | `bytea` | `NOT NULL` | 文件原文 |
-| `bytes` | `int` | `NOT NULL` | 字节数 |
+| `item_id` | `uuid` | `NOT NULL REFERENCES capability_items(id) ON DELETE CASCADE` | the entry it belongs to |
+| `version` | `text` | `NOT NULL` | the version |
+| `path` | `text` | `NOT NULL` | the relative path, validated (no absolute path / no `..` / no symlinks) |
+| `content` | `bytea` | `NOT NULL` | the file's raw bytes |
+| `bytes` | `int` | `NOT NULL` | the byte count |
 
-主键：`PRIMARY KEY (item_id, version, path)`。
+Primary key: `PRIMARY KEY (item_id, version, path)`.
 
-**值域 / 状态机**：`path` 必须是相对路径；无状态机。
+**Value domain / state machine**: `path` must be a relative path; no state machine.
 
-**谁写谁读**：写 = `portal/src/market.js`；读 = 装填能力时由 `market.js` 按 `(item_id, version)` 取文件。
+**Who writes, who reads**: write = `portal/src/market.js`; read = when a capability is loaded, `market.js` fetches the files by `(item_id, version)`.
 
-### 1.43 `fde_capability_installs` — FDE ↔ 能力安装关系（issue #595，migration 0039）
+### 1.43 `fde_capability_installs` — the FDE ↔ capability install relation (issue #595, migration 0039)
 
-**用途**：哪个 FDE 装了哪个能力哪个版本，带启停开关。
+**Purpose**: which FDE installed which version of which capability, with an enable / disable switch.
 
-**列定义**：
+**Column definitions**:
 
-| 列 | 类型 | 约束 | 说明 |
+| Column | Type | Constraint | Notes |
 |---|---|---|---|
-| `fde_id` | `uuid` | `NOT NULL REFERENCES users(id) ON DELETE CASCADE` | 装到哪个 FDE |
-| `item_id` | `uuid` | `NOT NULL REFERENCES capability_items(id) ON DELETE CASCADE` | 装哪个能力 |
-| `version` | `text` | `NOT NULL` | 装的版本 |
-| `enabled` | `boolean` | `NOT NULL DEFAULT true` | 启 / 停开关 |
-| `installed_at` / `updated_at` | `timestamptz` | `NOT NULL DEFAULT now()` | 装 / 更时刻 |
+| `fde_id` | `uuid` | `NOT NULL REFERENCES users(id) ON DELETE CASCADE` | which FDE it is installed on |
+| `item_id` | `uuid` | `NOT NULL REFERENCES capability_items(id) ON DELETE CASCADE` | which capability is installed |
+| `version` | `text` | `NOT NULL` | the installed version |
+| `enabled` | `boolean` | `NOT NULL DEFAULT true` | the enable / disable switch |
+| `installed_at` / `updated_at` | `timestamptz` | `NOT NULL DEFAULT now()` | install / update time |
 
-主键：`PRIMARY KEY (fde_id, item_id)`（每 FDE 对每能力一行）。
+Primary key: `PRIMARY KEY (fde_id, item_id)` (one row per FDE per capability).
 
-**值域 / 状态机**：`enabled` 二值，是「启 / 停」而非「装 / 卸」（卸载 = 删行，不是置 `false`）。
+**Value domain / state machine**: `enabled` is two-valued; it means "enabled / disabled", not "installed / uninstalled" (uninstall = delete the row, not set `false`).
 
-**谁写谁读**：写 = `portal/src/market.js`；读 = `market.js`（列已装 / 装填注入）。
+**Who writes, who reads**: write = `portal/src/market.js`; read = `market.js` (listing what is installed / load-time injection).
 
-### 1.44 `capability_params` — 能力的参数槽声明（issue #608，migration 0040）
+### 1.44 `capability_params` — capability parameter-slot declarations (issue #608, migration 0040)
 
-**用途**：一个能力声明它需要哪些注入参数（配置 / 密钥）及注入位置。
+**Purpose**: a capability declares which injected parameters (config / secret) it needs, and where they are injected.
 
-**列定义**：
+**Column definitions**:
 
-| 列 | 类型 | 约束 | 说明 |
+| Column | Type | Constraint | Notes |
 |---|---|---|---|
-| `item_id` | `uuid` | `NOT NULL REFERENCES capability_items(id) ON DELETE CASCADE` | 所属能力 |
-| `name` | `text` | `NOT NULL` | 注入名，`^[A-Z][A-Z0-9_]{0,63}$` |
-| `kind` | `text` | `NOT NULL CHECK (kind IN ('config','secret'))` | 配置 / 密钥 |
-| `inject` | `text` | `NOT NULL CHECK (inject IN ('context','env','header'))` | 注入位置 |
-| `required` | `boolean` | `NOT NULL DEFAULT true` | 是否必填 |
-| `description` | `text` | `NOT NULL DEFAULT ''` | 说明 |
-| `created_at` / `updated_at` | `timestamptz` | `NOT NULL DEFAULT now()` | 建 / 更时刻 |
+| `item_id` | `uuid` | `NOT NULL REFERENCES capability_items(id) ON DELETE CASCADE` | the capability it belongs to |
+| `name` | `text` | `NOT NULL` | the injection name, `^[A-Z][A-Z0-9_]{0,63}$` |
+| `kind` | `text` | `NOT NULL CHECK (kind IN ('config','secret'))` | config / secret |
+| `inject` | `text` | `NOT NULL CHECK (inject IN ('context','env','header'))` | the injection target |
+| `required` | `boolean` | `NOT NULL DEFAULT true` | whether it is required |
+| `description` | `text` | `NOT NULL DEFAULT ''` | the description |
+| `created_at` / `updated_at` | `timestamptz` | `NOT NULL DEFAULT now()` | create / update time |
 
-主键：`PRIMARY KEY (item_id, name)`。额外 `CHECK (kind <> 'secret' OR inject IN ('env','header'))`：密钥只能注到 `env` / `header`。
+Primary key: `PRIMARY KEY (item_id, name)`. Additional `CHECK (kind <> 'secret' OR inject IN ('env','header'))`: a secret may only be injected into `env` / `header`.
 
-**值域 / 状态机**：`kind ∈ {config, secret}`；`inject ∈ {context, env, header}`；`secret` 被约束为只能 `env` / `header`。无状态机。
+**Value domain / state machine**: `kind ∈ {config, secret}`; `inject ∈ {context, env, header}`; `secret` is constrained to `env` / `header` only. No state machine.
 
-**谁写谁读**：写 = `portal/src/market.js`；读 = `portal/src/secrets.js`（注入装配）。
+**Who writes, who reads**: write = `portal/src/market.js`; read = `portal/src/secrets.js` (assembling the injection).
 
-### 1.45 `capability_param_values` — 参数槽的实际取值（issue #608，migration 0040/0042）
+### 1.45 `capability_param_values` — the actual values of parameter slots (issue #608, migration 0040/0042)
 
-**用途**：参数槽在某作用域（全局或某 FDE）的实际值。⚠ **最终列是 `value_plain` 明文**；`value_encrypted` 已由 `0042` 删除，**没有密文列**。
+**Purpose**: the actual value of a parameter slot in a given scope (global, or one FDE). ⚠ **the final column is `value_plain`, in plaintext**; `value_encrypted` was dropped by `0042`, there is **no ciphertext column**.
 
-**列定义**（0040 建、0042 改后的最终形态）：
+**Column definitions** (the final shape, created by 0040 and altered by 0042):
 
-| 列 | 类型 | 约束 | 说明 |
+| Column | Type | Constraint | Notes |
 |---|---|---|---|
-| `id` | `uuid` | `PRIMARY KEY DEFAULT gen_random_uuid()` | 值行 id |
-| `item_id` | `uuid` | `NOT NULL REFERENCES capability_items(id) ON DELETE CASCADE` | 所属能力 |
-| `name` | `text` | `NOT NULL` | 参数名（与 `item_id` 一起 FK 回 `capability_params`） |
-| `scope` | `text` | `NOT NULL CHECK (scope IN ('global','fde'))` | 作用域 |
-| `fde_id` | `uuid` | `REFERENCES users(id) ON DELETE CASCADE` | `scope='fde'` 才给 |
-| `value_plain` | `text` | `NOT NULL`（0042 加） | 明文值；0040 建时为 `value_encrypted bytea`，0042 `ADD value_plain` + `DROP value_encrypted` + `SET NOT NULL` |
-| `updated_by` | `uuid` | `REFERENCES users(id) ON DELETE SET NULL` | 改动人 |
-| `updated_at` | `timestamptz` | `NOT NULL DEFAULT now()` | 改时刻 |
+| `id` | `uuid` | `PRIMARY KEY DEFAULT gen_random_uuid()` | the value row's id |
+| `item_id` | `uuid` | `NOT NULL REFERENCES capability_items(id) ON DELETE CASCADE` | the capability it belongs to |
+| `name` | `text` | `NOT NULL` | the parameter name (together with `item_id` it is an FK back to `capability_params`) |
+| `scope` | `text` | `NOT NULL CHECK (scope IN ('global','fde'))` | the scope |
+| `fde_id` | `uuid` | `REFERENCES users(id) ON DELETE CASCADE` | only supplied when `scope='fde'` |
+| `value_plain` | `text` | `NOT NULL` (added by 0042) | the plaintext value; when 0040 created the table it was `value_encrypted bytea`, 0042 `ADD value_plain` + `DROP value_encrypted` + `SET NOT NULL` |
+| `updated_by` | `uuid` | `REFERENCES users(id) ON DELETE SET NULL` | who changed it |
+| `updated_at` | `timestamptz` | `NOT NULL DEFAULT now()` | when it was updated |
 
-其他约束：`FOREIGN KEY (item_id, name) REFERENCES capability_params(item_id, name) ON DELETE CASCADE`；`CHECK ((scope = 'fde') = (fde_id IS NOT NULL))`；partial 唯一索引 `capability_param_values_global_uq (item_id, name) WHERE scope = 'global'` 与 `capability_param_values_fde_uq (item_id, name, fde_id) WHERE scope = 'fde'`。
+Other constraints: `FOREIGN KEY (item_id, name) REFERENCES capability_params(item_id, name) ON DELETE CASCADE`; `CHECK ((scope = 'fde') = (fde_id IS NOT NULL))`; partial unique indexes `capability_param_values_global_uq (item_id, name) WHERE scope = 'global'` and `capability_param_values_fde_uq (item_id, name, fde_id) WHERE scope = 'fde'`.
 
-**值域 / 状态机**：`scope ∈ {global, fde}`，且与 `fde_id` 是否非空同真同假；「没有值」只能用「没有行」表达（明文拒空串）。无状态机。
+**Value domain / state machine**: `scope ∈ {global, fde}`, and it is true exactly when `fde_id` is non-NULL; "no value" can only be expressed as "no row" (the plaintext column rejects the empty string). No state machine.
 
-**谁写谁读**：写 = `portal/src/secrets.js` / `market.js`；读 = 注入装配时按 `(item_id, name, scope)` 取值。
+**Who writes, who reads**: write = `portal/src/secrets.js` / `market.js`; read = the value is fetched by `(item_id, name, scope)` while injections are assembled.
 
-### 1.46 `platform_prompts` — 平台文案 / 提示词覆写（单行表）（issue #596，migration 0043）
+### 1.46 `platform_prompts` — platform copy / prompt overrides (single-row table) (issue #596, migration 0043)
 
-**用途**：管理员覆写三处平台文本（AGENTS.md 补充节、AGENTS.md 覆写主体、标题生成提示词）。
+**Purpose**: an administrator overrides three pieces of platform text (the AGENTS.md addendum, the AGENTS.md overriding body, the title-generation prompt).
 
-**列定义**：
+**Column definitions**:
 
-| 列 | 类型 | 约束 | 说明 |
+| Column | Type | Constraint | Notes |
 |---|---|---|---|
-| `id` | `int` | `PRIMARY KEY DEFAULT 1 CHECK (id = 1)` | 单行表哨兵 |
-| `agents_md_addendum` | `text` | `NOT NULL DEFAULT ''` | 追加到 `~/AGENTS.md` 末尾的正文；`''` = 不加该节 |
-| `agents_md_override` | `text` | `NOT NULL DEFAULT ''` | 整段替换内置模板正文主体；`''` = 用内置 |
-| `title_prompt` | `text` | `NOT NULL DEFAULT ''` | 会话标题生成的 system 提示词；`''` = 用内置默认 |
-| `updated_at` | `timestamptz` | `NOT NULL DEFAULT now()` | 改时刻 |
-| `updated_by` | `uuid` | 可空 | 改动人 |
+| `id` | `int` | `PRIMARY KEY DEFAULT 1 CHECK (id = 1)` | the single-row table sentinel |
+| `agents_md_addendum` | `text` | `NOT NULL DEFAULT ''` | the body appended to the end of `~/AGENTS.md`; `''` = do not add that section |
+| `agents_md_override` | `text` | `NOT NULL DEFAULT ''` | replaces the built-in template's body wholesale; `''` = use the built-in |
+| `title_prompt` | `text` | `NOT NULL DEFAULT ''` | the system prompt for session title generation; `''` = use the built-in default |
+| `updated_at` | `timestamptz` | `NOT NULL DEFAULT now()` | when it was updated |
+| `updated_by` | `uuid` | nullable | who changed it |
 
-**值域 / 状态机**：三个文本列空串 = 回落到内置；无状态机。
+**Value domain / state machine**: an empty string in the three text columns = fall back to the built-in; no state machine.
 
-**谁写谁读**：写 = `portal/src/http.js`（管理台改）；读 = `portal/src/session-title.js`（标题）+ `portal/src/materializer.js`（生成 `AGENTS.md`）。
+**Who writes, who reads**: write = `portal/src/http.js` (changed from the admin console); read = `portal/src/session-title.js` (the title) + `portal/src/materializer.js` (generating `AGENTS.md`).
 
-### 1.47 `runtime_settings` — 运行时旋钮的 DB 真相（issue #677，migration 0046）
+### 1.47 `runtime_settings` — the DB source of truth for runtime knobs (issue #677, migration 0046)
 
-**用途**：把 registry 旋钮的稳定值落库；读侧要的是「它是个 JSON 标量」这个类型事实。
+**Purpose**: persist the stable values of registry knobs to the DB; what the read side needs is the type fact "it is a JSON scalar".
 
-**列定义**：
+**Column definitions**:
 
-| 列 | 类型 | 约束 | 说明 |
+| Column | Type | Constraint | Notes |
 |---|---|---|---|
-| `key` | `text` | `PRIMARY KEY` | 旋钮稳定标识 = registry key（例 `demo.limit`） |
-| `value` | `jsonb` | `NOT NULL` | 值；写侧只收 number / boolean / string；对象 / 数组读侧判非法并回落 |
-| `updated_at` | `timestamptz` | `NOT NULL DEFAULT now()` | 改时刻 |
-| `updated_by` | `uuid` | 可空 | 改动人 |
+| `key` | `text` | `PRIMARY KEY` | the knob's stable identity = the registry key (example `demo.limit`) |
+| `value` | `jsonb` | `NOT NULL` | the value; the write side only accepts number / boolean / string; objects / arrays are judged invalid by the read side and fall back |
+| `updated_at` | `timestamptz` | `NOT NULL DEFAULT now()` | when it was updated |
+| `updated_by` | `uuid` | nullable | who changed it |
 
-**值域 / 状态机**：`value` 必须是 JSON 标量（number / boolean / string）；无状态机。
+**Value domain / state machine**: `value` must be a JSON scalar (number / boolean / string); no state machine.
 
-**谁写谁读**：写 = `portal/src/cli.js` / `portal/src/http.js`；读 = `portal/src/preview.js` 等各消费方。
+**Who writes, who reads**: write = `portal/src/cli.js` / `portal/src/http.js`; read = `portal/src/preview.js` and the other consumers.
 
 ### 1.48 `transcript_recovery_rows` — transcript 恢复行的落库（issue #500，migration 0038）
 
