@@ -1291,24 +1291,24 @@ One `run` (`runs.id`) = one logical task, which can span multiple container life
 
 ---
 
-## 3. 三份数据的边界与「不混」的落地方式
+## 3. The boundaries of the three data sets and how "never mixing them" is implemented
 
-规格 §9.2 的三层划分（**①≠②≠③，直接混用的后果见规格原文**）：
+The three-layer split in spec §9.2 (**①≠②≠③; for the consequences of mixing them directly, see the spec original text**):
 
-| 层 | 表 | 内容 | 谁写 | 谁读 | 可折叠 |
+| Layer | Table | Content | Who writes | Who reads | Collapsible |
 |---|---|---|---|---|---|
-| ① 人看的对话 | `messages` | 用户输入 + assistant 最终回复（含 `synthetic` 标记的合成消息） | **portal**：用户消息（POST 时）；assistant 回复 = worker 终态上报、portal 落库（D1'） | **UI 唯一对话来源** | 否 |
-| ② canonical 消息 | `transcript_rounds` | 模型上下文 + resume 源（含 judge 注入、wrapup、nudge）；`record` = RoundRecord 全量真相，其余列派生 | **仅 portal internal 端点**（`appendRound` 映射，runner-integration §9.1）；runner 是 HTTP adapter 调用方，不直连 DB | **仅 `runToolLoop`**（resume / fold，经 `GET .../transcript`） | 是（fold 只影响视图） |
-| ③ 流式事件日志 | `run_events` | 带 seq 的事件信封（portal.md §5.3 全类型） | **仅 portal**（agentd 批量上报事件，portal 分配 seq 落库，runner-integration §7） | 前端 SSE / 断线重放 | 否 |
+| ① human-facing conversation | `messages` | user input + the assistant's final reply (including synthetic messages marked with `synthetic`) | **portal**: user messages (at POST time); the assistant reply = reported by the worker at its terminal state and persisted by portal (D1') | **the UI's only conversation source** | no |
+| ② canonical messages | `transcript_rounds` | model context + the resume source (including judge injections, wrapup, nudge); `record` = the full truth of the RoundRecord, the other columns are derived | **only portal's internal endpoint** (the `appendRound` mapping, runner-integration §9.1); the runner is an HTTP adapter caller and does not connect to the DB directly | **only `runToolLoop`** (resume / fold, via `GET .../transcript`) | yes (fold only affects the view) |
+| ③ streaming event log | `run_events` | event envelopes carrying seq (all types in portal.md §5.3) | **only portal** (agentd reports events in batches, portal assigns seq and persists, runner-integration §7) | front-end SSE / disconnect replay | no |
 
-「不混」不是纪律口号，落地方式有四层：
+"Never mixing them" is not a disciplinary slogan; it is implemented in four layers:
 
-1. **物理分表**：三层各自一张表，schema 上没有共用列可互相污染；唯一桥接是 `run_id` / `session_id` 外键（关联 ≠ 混合）。
-2. **写入路径单一**：每张表只有一个代码写入方（见上表「谁写」）。UI 渲染**只读 `messages`**；引擎 resume **只读 `transcript_rounds`**；SSE **只读 `run_events`**。代码评审时任何跨层读写（如 UI 直接渲染 transcript）即为 bug。
-3. **合成消息的显式标记**：judge 在 transcript 里注入的是 user role 合成消息（规格 §9.2）；凡需进入人读层的合成内容，落 `messages` 时必须 `synthetic = true`（DB 层 `NOT NULL DEFAULT false` + 应用层显式置位），UI 显著标记——不借道、不隐式。
-4. **DB 角色（A6 已落地）**：**portal 是 Postgres 唯一业务写方**。两个角色已落地：`station_platform`（DDL/迁移专用，schema.sql 表 owner）+ `station_portal`（运行时 DML 专用，最小 GRANT：只授业务表 `SELECT/INSERT/UPDATE/DELETE` 与序列 `USAGE/SELECT`，不授 DDL；对 `schema_migrations` 只读）。角色由 `docs/data/schema.sql` 开头**幂等创建**（自包含，空库可单独执行）；`docs/data/bootstrap.sql` 是生产环境的附加初始化（schema 级授权 + 口令/ownership 等环境特有设置，可重复执行）；对象级 DML GRANT 在 schema.sql §10（`station_platform` 授出）。**runner 不连 DB，因此不需要 `station_runner` 角色**（容器侧根本没有 DB 凭据可发）。「不混」在 DB 层由「internal 端点写入路径唯一（第 2 层）+ 运行时角色只 DML」双重保证。
+1. **Physically separate tables**: each of the three layers has its own table, and at the schema level there are no shared columns that could pollute one another; the only bridge is the `run_id` / `session_id` foreign keys (association ≠ mixing).
+2. **Single write path**: each table has exactly one code-side writer (see the "Who writes" column above). UI rendering reads **only `messages`**; engine resume reads **only `transcript_rounds`**; SSE reads **only `run_events`**. In code review, any cross-layer read or write (e.g. the UI rendering transcript directly) is a bug.
+3. **Explicit marking of synthetic messages**: what judge injects into the transcript are user-role synthetic messages (spec §9.2); any synthetic content that must enter the human-readable layer must carry `synthetic = true` when written into `messages` (DB-level `NOT NULL DEFAULT false` + an explicit set at the application layer), and the UI marks it prominently — no borrowing the channel, nothing implicit.
+4. **DB roles (A6 already landed)**: **portal is Postgres's only business writer**. Two roles have landed: `station_platform` (DDL/migration only, table owner in schema.sql) + `station_portal` (runtime DML only, minimal GRANT: only `SELECT/INSERT/UPDATE/DELETE` on business tables and `USAGE/SELECT` on sequences, no DDL granted; read-only on `schema_migrations`). The roles are **created idempotently** at the top of `docs/data/schema.sql` (self-contained, runnable standalone against an empty database); `docs/data/bootstrap.sql` is additional production initialization (schema-level grants + environment-specific settings such as passwords/ownership, repeatable); object-level DML GRANTs live in schema.sql §10 (granted by `station_platform`). **The runner does not connect to the DB, so no `station_runner` role is needed** (the container side simply has no DB credentials to hand out). At the DB layer, "never mixing them" is guaranteed twice over: "the internal endpoint's write path is unique (layer 2) + runtime roles are DML only".
 
-> seq 统一：`messages.seq` 与 `run_events.seq` 共用 `chat_sessions.last_seq` 分配器（同事务递增），三层各自的序互不依赖、但对 UI 呈现（消息与事件交错的时间线）有一致的单调序。
+> seq unification: `messages.seq` and `run_events.seq` share the `chat_sessions.last_seq` allocator (incremented in the same transaction); the three layers' own orderings are mutually independent, yet they provide a consistent monotonic order for the UI presentation (the interleaved timeline of messages and events).
 
 ---
 
