@@ -59,6 +59,7 @@
 | [`api/portal.md`](api/portal.md) | **portal API 契约**：认证、端点请求/响应 schema、SSE 事件信封类型清单、错误语义 | ✅ |
 | [`data/schema.sql`](data/schema.sql) | **可执行建表 DDL**：约束/索引/外键齐全，postgres:16 空库实测 `psql -f` 可执行 | ✅ |
 | [`data/model.md`](data/model.md) | **数据模型说明**：表用途、字段语义、状态机、三份数据边界、归档与记账口径 | ✅ |
+| [`data/model.zh.md`](data/model.zh.md) | **[`data/model.md`](data/model.md) 的中文镜像** —— 同一文档的语言切换对（英文文件是权威版，本文为逐字中文镜像） | ✅ |
 | [`testing.md`](testing.md) | **测试与验收契约（D5）**：测试分层与命令表、隔离约定（路径注入/临时栈/伪造 FDE 容器）、必测清单（网络隔离/认证/文件物化/崩溃恢复/路由发布/API 契约/浏览器验证）、验收判定与门禁、已知不可测项 | ✅ |
 | [`ops/deployment-2026-10-10.md`](ops/deployment-2026-10-10.md) | **实际部署成了什么样**（与 `design/deploy-contract.md` 的「应该是什么样」对照）：服务/镜像/端口/凭据与已接受偏差 | 📌 某日快照（2026-10-10 首部署，v0.1.0/v0.1.1）：镜像/端口/凭据那些值已过期。发布与 digest 口径看 [`ops/ci-release.md`](ops/ci-release.md) |
 | [`deploy/edge-routing.zh.md`](deploy/edge-routing.zh.md) | **[`deploy/edge-routing.md`](deploy/edge-routing.md) 的中文镜像** —— 同一文档的语言切换对（英文文件是权威版，本文为逐字中文镜像） | ✅ |

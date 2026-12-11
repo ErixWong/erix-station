@@ -1,5 +1,7 @@
 # 数据模型说明（model.md）
 
+> **Language:** English · [简体中文](model.zh.md)
+
 > 状态：**契约基线（阻塞 P1）**
 > 依据：[`../design/fde-platform.md`](../design/fde-platform.md) §8/§9/§10（规格，下称「规格 §x」）、[`../design/principles.md`](../design/principles.md)（原理）、[`../design/runner-integration.md`](../design/runner-integration.md)（runner 集成设计：internal 端点 / 租约 / 幂等键，下称「runner-integration §x」）、[`../env.md`](../env.md)（环境事实，下称「env §x」）。
 >
