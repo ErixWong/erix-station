@@ -656,7 +656,8 @@ test('RS-7 P3 边界：registry 有 session.ttl_seconds + workspace.retention_da
   // P1 时这一格钉的是「registry 是空对象」；P2a 迁了第一格 ⇒ 判据改成「只迁了这一格」；
   // P3 各批逐格迁到八格；#677 Tier 2A 一次迁四个「无状态、每请求读」的认证旋钮；
   // P3 第七批迁 delegate 三格（**第一批不是热改的**，见下面钉 applyMode）
-  // ⇒ 判据改成「就这十五格，不多不少」。
+  // #677 P3 第八批迁 FDE env 七格；工单 261204-09 曾加 recall 一格、261204-12 又撤掉（策略参数不暴露）
+  // ⇒ 判据改成「就这**二十二格**，不多不少」（数字按现树实测：格数 22 / labelEn 22 / hintEn 21）。
   // 它红了的读法不变：有人顺手多迁了一格（或把热读口径弄丢了）。
   assert.deepEqual(Object.keys(RUNTIME_SETTING_REGISTRY),
     ['session.ttl_seconds', 'workspace.retention_days', 'preview.ticket_ttl_seconds',
