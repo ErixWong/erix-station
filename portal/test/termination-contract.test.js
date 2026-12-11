@@ -132,7 +132,7 @@ test('文档写明 schema.sql 注释不作真值来源（baseline 冻结，方�
   const modelZh = fs.readFileSync(path.join(ROOT, 'docs/data/model.zh.md'), 'utf8');
   assert.match(modelZh, /schema\.sql[^\n]*注释[^\n]*不作为真值来源/,
     'docs/data/model.zh.md 必须保留该句');
-  assert.match(model, /schema\.sql[^\n]*comment[^\n]*not a source of truth/i,
+  assert.match(model, /The comments on this column inside `docs\/data\/schema\.sql` are not a truth source/,
     'docs/data/model.md（英文正文）必须有对应英文口径');
   assert.match(modelZh, /baseline 冻结/,
     'docs/data/model.zh.md 必须保留 baseline 冻结');
