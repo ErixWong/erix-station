@@ -822,3 +822,54 @@ describe('#1011 删号确认框：确认判据大小写无关（mount + DOM）',
     expect(btn().attributes('disabled'), '填错名字仍须禁用（放宽的只是大小写）').toBeDefined();
   });
 });
+
+describe('AdminUsersView 开户主模型接受 vision（mount + fetch 桩，fix-261211-05）', () => {
+  // 本文件已在 #800 那批里调过 enableAutoUnmount(afterEach)（一个文件只能调一次），这里直接复用。
+  beforeEach(() => { setActivePinia(createPinia()); });
+  afterEach(() => { vi.unstubAllGlobals(); });
+
+  const json = (status: number, body: unknown): Response =>
+    new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
+
+  async function mountViewWithProviders(items: unknown[]) {
+    setLocale('zh-CN');
+    const pinia = createPinia();
+    setActivePinia(pinia);
+    void useAdminStore();
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      if (url === '/api/admin/llm/providers') return json(200, { items });
+      return json(200, { items: [] });
+    }));
+    const w = mount(AdminUsersView, {
+      global: {
+        plugins: [pinia, i18n],
+        stubs: { RouterLink: { template: '<a><slot /></a>' }, 'router-link': { template: '<a><slot /></a>' } },
+      },
+    });
+    await flushPromises();
+    await w.find('[data-test="open-add-user"]').trigger('click');
+    await flushPromises();
+    return w;
+  }
+
+  const optTexts = (w: Awaited<ReturnType<typeof mountViewWithProviders>>, sel: string) =>
+    w.find(sel).findAll('option').map((o) => o.text().trim());
+
+  it('provider 只有 type=vision 且 tool_calling 的启用模型时，该 provider 仍进开户可选列表，且该模型进主模型下拉', async () => {
+    const w = await mountViewWithProviders([
+      {
+        id: 'pv', name: 'visiononly', base_url: 'https://vision.example.com/v1', enabled: true,
+        models: [
+          { id: 'mv', provider_id: 'pv', model_id: 'pk-mv', model_name: 'kimi-vision', name: 'Kimi Vision', type: 'vision', tool_calling: true, context_window: null, enabled: true },
+        ],
+      },
+    ]);
+    // 可用人选判定：只有 vision 模型的 provider 不能再被筛掉（旧判据 model.type === 'text' 会把它弄没）。
+    expect(optTexts(w, '[data-test="new-user-llm-provider"]')).toContain('visiononly');
+
+    await w.find('[data-test="new-user-llm-provider"]').setValue('pv');
+    await flushPromises();
+    expect(optTexts(w, '[data-test="new-user-main-model"]')).toContain('Kimi Vision (kimi-vision)');
+  });
+});

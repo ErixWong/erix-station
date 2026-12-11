@@ -1908,7 +1908,7 @@ export const zhCN = {
       providerLabel: '供应商',
       virtualKeyLabel: '当前虚拟 key：',
       mainModelLabel: '主模型',
-      mainModelCapabilities: 'text · tool_calling',
+      mainModelCapabilities: 'text / vision · tool_calling',
       embeddingLabel: 'Embedding（可空）',
       visionLabel: 'Vision（可空）',
       notConfigured: '（不配置）',

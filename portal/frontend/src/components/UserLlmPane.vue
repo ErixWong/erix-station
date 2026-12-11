@@ -1,7 +1,7 @@
 <script setup lang="ts">
 // per-user LLM 配置 pane（旧 admin.html loadUserLlmPane 的逐行平移）：
 //   GET /api/admin/fdes/<fde>/llm 取 config（api_key 仅掩码）+ active_run；
-//   有活跃 run → warnbox；供应商下拉联动过滤三个模型下拉（主模型=text 且 tool_calling，
+//   有活跃 run → warnbox；供应商下拉联动过滤三个模型下拉（主模型 ∈ text/vision 且 tool_calling，
 //   embedding/vision 各类型，均可空「（不配置）」，回填当前 config 对应 model_id）；
 //   PUT 保存；409 active_run_conflict → 展示服务端原因 + 「确认无影响，强制保存」显式确认
 //   （点击才带 force=true 重试，绝不静默 force）；provision 容器按钮。
@@ -63,13 +63,17 @@ const selectedGitHost = computed(() => props.gitHosts.find((host) => host.id ===
 const enabledGitHosts = computed(() => props.gitHosts.filter((host) => host.enabled));
 const actionButtonSizeClass = 'inline-flex min-h-8 items-center whitespace-nowrap rounded-md px-2.5 py-1.5 text-sm';
 
+// vision 是能看图的对话模型（后端 typeToMode('vision') 落 mode=chat），所以可当主模型；
+// 口径与后端 MAIN_SLOT_MODEL_TYPES 一致。
+const MAIN_MODEL_TYPES = ['text', 'vision'];
+
 // 当前供应商下启用中的模型（旧 ms = (p?.models ?? []).filter((m) => m.enabled)）。
 const enabledModels = computed<LlmModel[]>(() => {
   const p = props.providers.find((x) => x.id === providerId.value);
   return (p?.models ?? []).filter((m) => m.enabled);
 });
 
-const mainOptions = computed(() => enabledModels.value.filter((m) => m.type === 'text' && m.tool_calling === true));
+const mainOptions = computed(() => enabledModels.value.filter((m) => MAIN_MODEL_TYPES.includes(m.type) && m.tool_calling === true));
 const embeddingOptions = computed(() => enabledModels.value.filter((m) => m.type === 'embedding'));
 const visionOptions = computed(() => enabledModels.value.filter((m) => m.type === 'vision'));
 
@@ -108,7 +112,7 @@ function fillModelSelects() {
   embeddingModelId.value = '';
   visionModelId.value = '';
   if (cfg.value?.main?.model_id) {
-    const cur = ms.find((m) => m.model_id === cfg.value!.main!.model_id && m.tool_calling === true && m.type === 'text');
+    const cur = ms.find((m) => m.model_id === cfg.value!.main!.model_id && m.tool_calling === true && MAIN_MODEL_TYPES.includes(m.type));
     if (cur) mainModelId.value = cur.id;
   }
   for (const slot of ['embedding', 'vision'] as const) {

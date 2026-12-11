@@ -110,17 +110,20 @@ const deleteMatchesLogin = computed(() =>
 const onboardableGitHosts = computed(() =>
   admin.gitHosts.filter((host) => host.enabled && host.provider !== 'azure'),
 );
+// vision 是能看图的对话模型（后端 typeToMode('vision') 落 mode=chat），所以可当主模型；
+// 口径与后端 MAIN_SLOT_MODEL_TYPES 一致。
+const MAIN_MODEL_TYPES = ['text', 'vision'];
 const isEnabledModel = (model: LlmModel) => model.enabled;
 const onboardableLlmProviders = computed<LlmProvider[]>(() =>
   admin.providers.filter((provider) =>
-    provider.models.some((model) => isEnabledModel(model) && model.type === 'text' && model.tool_calling)),
+    provider.models.some((model) => isEnabledModel(model) && MAIN_MODEL_TYPES.includes(model.type) && model.tool_calling)),
 );
 const selectedNewLlmProvider = computed(() =>
   onboardableLlmProviders.value.find((provider) => provider.id === userForm.llm.provider_id) ?? null,
 );
 const newMainModelOptions = computed(() =>
   (selectedNewLlmProvider.value?.models ?? [])
-    .filter((model) => isEnabledModel(model) && model.type === 'text' && model.tool_calling),
+    .filter((model) => isEnabledModel(model) && MAIN_MODEL_TYPES.includes(model.type) && model.tool_calling),
 );
 const newEmbeddingModelOptions = computed(() =>
   (selectedNewLlmProvider.value?.models ?? []).filter((model) => isEnabledModel(model) && model.type === 'embedding'),

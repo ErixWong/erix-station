@@ -322,11 +322,14 @@ test('login/email case-insensitive live-stack acceptance (#1011)', { timeout: 30
 
     const providersResponse = await requestJson('/api/admin/llm/providers', { cookies: adminCookies });
     assert.equal(providersResponse.status, 200, `LiteLLM provider 目录不可用：${statusMessage(providersResponse)}`);
+    // 主模型候选的判据与产品侧同一条（`portal/src/llm.js` 的 `MAIN_SLOT_MODEL_TYPES`，fix-261211-05）：
+    // 对话类 = `text` 或 `vision`（后者是能看图的对话模型），再加 tool_calling。
+    const mainTypes = ['text', 'vision'];
     const provider = providersResponse.json?.items?.find((item) =>
-      item.models?.some((model) => model.enabled === true && model.type === 'text' && model.tool_calling === true));
+      item.models?.some((model) => model.enabled === true && mainTypes.includes(model.type) && model.tool_calling === true));
     const model = provider?.models?.find((item) =>
-      item.enabled === true && item.type === 'text' && item.tool_calling === true);
-    assert.ok(provider && model, '没有启用的 text/tool-calling 模型，无法构造合法的开户请求');
+      item.enabled === true && mainTypes.includes(item.type) && item.tool_calling === true);
+    assert.ok(provider && model, '没有启用的对话类（text/vision）tool-calling 模型，无法构造合法的开户请求');
 
     const suffix = crypto.randomBytes(6).toString('hex');
     login = `Case${suffix}`;

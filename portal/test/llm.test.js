@@ -35,6 +35,7 @@ import {
   LlmError,
   LLM_MODEL_TYPES,
   typeToMode,
+  validateFdeLlmSelection,
 } from '../src/llm.js';
 import { createServer } from '../src/http.js';
 import { fakeTranscriptRounds } from './fake-transcript-rounds.js';
@@ -1855,6 +1856,7 @@ function seedPool({ userStatus = 'active' } = {}) {
       { id: 'm-main-notool', provider_id: 'p1', model_id: 'deepseek-flash', name: 'DeepSeek Flash (no tools)', type: 'text', tool_calling: false, enabled: true },
       { id: 'm-emb', provider_id: 'p1', model_id: 'text-embedding-3', name: 'Emb3', type: 'embedding', tool_calling: false, enabled: true },
       { id: 'm-vis', provider_id: 'p1', model_id: 'deepseek-flash', name: 'DeepSeek Flash Vision', type: 'vision', tool_calling: false, enabled: true },
+      { id: 'm-vis-tc', provider_id: 'p1', model_id: 'deepseek-flash', name: 'DeepSeek Flash Vision TC', type: 'vision', tool_calling: true, enabled: true },
       { id: 'm-other-provider', provider_id: 'p2', model_id: 'deepseek-flash', name: 'DeepSeek Flash (other)', type: 'text', tool_calling: true, enabled: true },
       { id: 'm-disabled', provider_id: 'p1', model_id: 'deepseek-flash', name: 'DeepSeek Flash (blocked)', type: 'text', tool_calling: true, enabled: false },
     ],
@@ -1936,6 +1938,52 @@ test('setFdeLlmConfig：embedding 位选了 text 模型 → 400（type 不匹配
       main_model_id: 'm-main', embedding_model_id: 'm-main',
     }),
     (e) => e instanceof LlmError && e.httpStatus === 400 && e.code === 'validation_failed' && e.details.field === 'embedding',
+  );
+});
+
+// fix-261211-05：主模型槽接受 type=vision 且 tool_calling 的对话模型（LiteLLM 目录里 k3 类模型就属这类）。
+test('setFdeLlmConfig：main 位选了 type=vision 且 tool_calling 的模型 → 成功', async () => {
+  const pool = seedPool();
+  const echo = await saveFdeConfig(pool, { fdeName: 'alice', provider_id: 'p1', main_model_id: 'm-vis-tc' });
+  assert.equal(echo.main.model_id, 'm-vis-tc');
+});
+
+test('setFdeLlmConfig：main 位选了 embedding 模型 → 400（type 不匹配，期望 text/vision）', async () => {
+  const pool = seedPool();
+  await assert.rejects(
+    () => saveFdeConfig(pool, { fdeName: 'alice', provider_id: 'p1', main_model_id: 'm-emb' }),
+    (e) => e instanceof LlmError && e.httpStatus === 400 && e.code === 'validation_failed'
+      && e.details.field === 'main'
+      && e.message.includes('期望 text/vision') && e.message.includes('实际 embedding')
+      && /expected one of text\/vision, got embedding/.test(e.en ?? ''),
+  );
+});
+
+// fix-261211-05：开户路径的第一道闸就是 `validateFdeLlmSelection`（`http.js` 在 `createUser` 之前调它），
+// 上面那两条只覆盖 `setFdeLlmConfig`（管理台改配那条路），覆盖不到 `details.field='llm.main_model_id'`
+// 这层，所以判据在这里单独钉一次。
+const onboardingGateway = {
+  async listCredentials() {
+    return { credentials: [{ credential_name: 'p1', credential_info: { credential_name: 'p1' } }] };
+  },
+  async listModels() {
+    return {
+      data: [
+        { model_name: 'k3', litellm_params: { litellm_credential_name: 'p1' }, model_info: { id: 'vis-tc', mode: 'chat', type: 'vision', tool_calling: true } },
+        { model_name: 'emb3', litellm_params: { litellm_credential_name: 'p1' }, model_info: { id: 'emb-1', mode: 'embedding', type: 'embedding' } },
+      ],
+    };
+  },
+};
+
+test('validateFdeLlmSelection：main 选 type=vision 且 tool_calling → 通过；选 embedding → 拒（期望 text/vision）', async () => {
+  const selection = await validateFdeLlmSelection(onboardingGateway, { provider_id: 'p1', main_model_id: 'vis-tc' });
+  assert.equal(selection.main_model_id, 'vis-tc');
+  await assert.rejects(
+    () => validateFdeLlmSelection(onboardingGateway, { provider_id: 'p1', main_model_id: 'emb-1' }),
+    (e) => e instanceof LlmError && e.httpStatus === 400 && e.code === 'validation_failed'
+      && e.details.field === 'llm.main_model_id'
+      && e.message.includes('期望 text/vision') && e.message.includes('实际 embedding'),
   );
 });
 

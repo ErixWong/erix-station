@@ -9,6 +9,10 @@ export { LlmGatewayError };
 
 export const LLM_MODEL_TYPES = ['text', 'embedding', 'vision', 'rerank', 'audio-tts', 'audio-stt', 'image-gen'];
 
+// 主模型槽接受的类型：'vision' 是「能看图的对话模型」（typeToMode('vision') 落 mode=chat），
+// 所以它能当主模型；embedding/rerank/audio-*/image-gen 不是对话模型 ⇒ 仍拒。
+export const MAIN_SLOT_MODEL_TYPES = ['text', 'vision'];
+
 export function typeToMode(type) {
   switch (type) {
     case 'embedding':
@@ -386,7 +390,7 @@ export async function validateFdeLlmSelection(gateway, input = {}) {
       details: { field: 'llm.provider_id' },
     });
   }
-  const select = (slotName, id, expectedType, requireToolCalling = false) => {
+  const select = (slotName, id, allowedTypes, requireToolCalling = false) => {
     if (id == null || id === '') return null;
     const model = provider.models.find((item) => String(modelId(item)) === id);
     if (!model) {
@@ -399,13 +403,13 @@ export async function validateFdeLlmSelection(gateway, input = {}) {
       slotName: `llm.${slotName}`,
       modelId: id,
       providerId: provider_id,
-      expectedType,
+      allowedTypes,
       requireToolCalling,
     });
   };
-  select('main_model_id', main_model_id, 'text', true);
-  select('embedding_model_id', embedding_model_id, 'embedding');
-  select('vision_model_id', vision_model_id, 'vision');
+  select('main_model_id', main_model_id, MAIN_SLOT_MODEL_TYPES, true);
+  select('embedding_model_id', embedding_model_id, ['embedding']);
+  select('vision_model_id', vision_model_id, ['vision']);
   return {
     provider_id,
     main_model_id,
@@ -1748,7 +1752,7 @@ export async function listFdeKeyUsage(pool, { gateway } = {}) {
   };
 }
 
-function validateSlotModel(model, { slotName, modelId, providerId, expectedType, requireToolCalling }) {
+function validateSlotModel(model, { slotName, modelId, providerId, allowedTypes, requireToolCalling }) {
   const fail = (message, en) => {
     // issue #803 S2-D3：本处 fail 是局部闭包（仅一个形参 message），英文对加为第二个可选形参；省略时行为逐字不变。
     throw new LlmError('validation_failed', message, {
@@ -1760,7 +1764,7 @@ function validateSlotModel(model, { slotName, modelId, providerId, expectedType,
   const actualCredential = modelCredentialName(model);
   if (providerId && actualCredential !== providerId) fail(`${slotName} 模型与 credential 不匹配`, `the ${slotName} model does not match the credential`);
   const type = modelType(model);
-  if (type !== expectedType) fail(`${slotName} 模型类型不匹配（期望 ${expectedType}，实际 ${type}）`, `the ${slotName} model type does not match (expected ${expectedType}, got ${type})`);
+  if (!allowedTypes.includes(type)) fail(`${slotName} 模型类型不匹配（期望 ${allowedTypes.join('/')}，实际 ${type}）`, `the ${slotName} model type does not match (expected one of ${allowedTypes.join('/')}, got ${type})`);
   if (requireToolCalling && !modelToolCalling(model)) fail(`${slotName} 模型不支持 tool_calling`, `the ${slotName} model does not support tool_calling`);
   return model;
 }
@@ -1768,7 +1772,7 @@ function validateSlotModel(model, { slotName, modelId, providerId, expectedType,
 async function selectGatewayModels(gateway, { providerId, mainModelId, embeddingModelId, visionModelId }) {
   const client = getGatewayClient(gateway);
   const models = gatewayModels(await client.listModels());
-  const select = (slotName, id, expectedType, requireToolCalling = false) => {
+  const select = (slotName, id, allowedTypes, requireToolCalling = false) => {
     if (id == null) return null;
     const model = models.find((item) => String(modelId(item)) === String(id));
     if (!model) {
@@ -1778,14 +1782,14 @@ async function selectGatewayModels(gateway, { providerId, mainModelId, embedding
       });
     }
     return validateSlotModel(model, {
-      slotName, modelId: id, providerId, expectedType, requireToolCalling,
+      slotName, modelId: id, providerId, allowedTypes, requireToolCalling,
     });
   };
   return {
     client,
-    main: select('main', mainModelId, 'text', true),
-    embedding: select('embedding', embeddingModelId, 'embedding'),
-    vision: select('vision', visionModelId, 'vision'),
+    main: select('main', mainModelId, MAIN_SLOT_MODEL_TYPES, true),
+    embedding: select('embedding', embeddingModelId, ['embedding']),
+    vision: select('vision', visionModelId, ['vision']),
   };
 }
 

@@ -1922,7 +1922,7 @@ export const en = {
       providerLabel: 'Provider',
       virtualKeyLabel: 'Current virtual key:',
       mainModelLabel: 'Main model',
-      mainModelCapabilities: 'text · tool_calling',
+      mainModelCapabilities: 'text / vision · tool_calling',
       embeddingLabel: 'Embedding (optional)',
       visionLabel: 'Vision (optional)',
       notConfigured: '(not configured)',
