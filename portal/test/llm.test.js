@@ -35,6 +35,7 @@ import {
   LlmError,
   LLM_MODEL_TYPES,
   typeToMode,
+  validateFdeLlmSelection,
 } from '../src/llm.js';
 import { createServer } from '../src/http.js';
 import { fakeTranscriptRounds } from './fake-transcript-rounds.js';
@@ -1955,6 +1956,34 @@ test('setFdeLlmConfig：main 位选了 embedding 模型 → 400（type 不匹配
       && e.details.field === 'main'
       && e.message.includes('期望 text/vision') && e.message.includes('实际 embedding')
       && /expected one of text\/vision, got embedding/.test(e.en ?? ''),
+  );
+});
+
+// fix-261211-05：开户路径的第一道闸就是 `validateFdeLlmSelection`（`http.js` 在 `createUser` 之前调它），
+// 上面那两条只覆盖 `setFdeLlmConfig`（管理台改配那条路），覆盖不到 `details.field='llm.main_model_id'`
+// 这层，所以判据在这里单独钉一次。
+const onboardingGateway = {
+  async listCredentials() {
+    return { credentials: [{ credential_name: 'p1', credential_info: { credential_name: 'p1' } }] };
+  },
+  async listModels() {
+    return {
+      data: [
+        { model_name: 'k3', litellm_params: { litellm_credential_name: 'p1' }, model_info: { id: 'vis-tc', mode: 'chat', type: 'vision', tool_calling: true } },
+        { model_name: 'emb3', litellm_params: { litellm_credential_name: 'p1' }, model_info: { id: 'emb-1', mode: 'embedding', type: 'embedding' } },
+      ],
+    };
+  },
+};
+
+test('validateFdeLlmSelection：main 选 type=vision 且 tool_calling → 通过；选 embedding → 拒（期望 text/vision）', async () => {
+  const selection = await validateFdeLlmSelection(onboardingGateway, { provider_id: 'p1', main_model_id: 'vis-tc' });
+  assert.equal(selection.main_model_id, 'vis-tc');
+  await assert.rejects(
+    () => validateFdeLlmSelection(onboardingGateway, { provider_id: 'p1', main_model_id: 'emb-1' }),
+    (e) => e instanceof LlmError && e.httpStatus === 400 && e.code === 'validation_failed'
+      && e.details.field === 'llm.main_model_id'
+      && e.message.includes('期望 text/vision') && e.message.includes('实际 embedding'),
   );
 });
 
