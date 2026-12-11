@@ -146,9 +146,13 @@ export function resolveRequestLocale(req) {
  * 命令行、手机上登录都该收到同一种语言的信；而请求头只是「这一次的连接恰好说什么语言」，
  * 换台设备就变，拿它决定长期投递语言会造成同一人今天中文明天英文。因此：
  *   ① `userLocale` 是受支持的值（`normalizeLocale` 认得）⇒ 直接返回，**完全不看 req**；
- *   ② `userLocale` 为 `null`/脏值（从没设过）⇒ 退化成一次请求谈判（`Cookie: locale` →
- *     `Accept-Language` → `DEFAULT_LOCALE`），即 `resolveRequestLocale(req)`；
- *     `req` 缺省（后台任务/脚本触发）时该函数自己落回 `zh-CN`。
+ *   ② `userLocale` 是 `null`/`undefined`/空白串 = 「从没设过」⇒ 退化成一次请求谈判
+ *     （`Cookie: locale` → `Accept-Language` → `DEFAULT_LOCALE`），即 `resolveRequestLocale(req)`；
+ *     `req` 缺省（后台任务/脚本触发）时该函数自己落回 `zh-CN`；
+ *   ③ **非空但不支持的值**（`fr` 这类脏值）⇒ `DEFAULT_LOCALE`，**不**拿请求顶替。
+ *     迁楚 `0048` 刻意不给 DB CHECK（值域是写侧策略），所以手工 `UPDATE` 能把脏值写进库；
+ *     那种情况下跟着浏览器语言跑，等于把一条**数据损坏**静默包装成「用户偏好」——
+ *     而它本该是一个看得见的缺省。与用户拍板的「谁设错了谁倒霉」同口径。
  *
  * **永不抛**：两个被调函数各自都不抛（`normalizeLocale` 对脏值给 `null`，
  * `resolveRequestLocale` 内部 try/catch 兜底），所以这里没有可抛的路径。
@@ -159,5 +163,9 @@ export function resolveRequestLocale(req) {
 export function resolveMailLocale({ userLocale = null, req = null } = {}) {
   const explicit = normalizeLocale(userLocale);
   if (explicit !== null) return explicit;
-  return resolveRequestLocale(req);
+  // 评审返修：**只有「从没设过」才谈判请求**。非空但不支持的值（`fr` 这类脏值）是「设错了」
+  // 而不是「没设过」——拿请求头顶替等于把数据损坏包装成用户偏好（见上方 ③）。
+  const raw = typeof userLocale === 'string' ? userLocale.trim() : userLocale;
+  if (raw === null || raw === undefined || raw === '') return resolveRequestLocale(req);
+  return DEFAULT_LOCALE;
 }

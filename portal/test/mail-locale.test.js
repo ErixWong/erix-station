@@ -42,9 +42,19 @@ test('#1031① 账号 locale=zh-CN ⇒ 发中文，即使本次请求要英文',
 
 test('#1031① 账号 locale=null ⇒ 才轮到请求：Cookie: locale=en ⇒ en', () => {
   assert.equal(resolveMailLocale({ userLocale: null, req: reqWithCookie('en') }), 'en');
-  // 「从没设过」的另一种形状：这一列根本不在对象上 / 是脏值（`zh`、`fr` 不在白名单）⇒ 同样看请求。
+  // 「从没设过」的另一种形状：这一列根本不在对象上 / 空白串 ⇒ 同样看请求。
   assert.equal(resolveMailLocale({ req: reqWithCookie('en') }), 'en', '缺 userLocale 等同 null');
-  assert.equal(resolveMailLocale({ userLocale: 'fr', req: reqWithCookie('en') }), 'en', '脏 locale 不算设过');
+  assert.equal(resolveMailLocale({ userLocale: '', req: reqWithCookie('en') }), 'en', '空串等同没设过');
+  assert.equal(resolveMailLocale({ userLocale: '   ', req: reqWithCookie('en') }), 'en', '纯空白等同没设过');
+});
+
+test('#1031① 非空但不支持的值（脏 locale）⇒ 落 DEFAULT_LOCALE，**不**拿请求顶替', () => {
+  // 评审返修：迁楚 0048 刻意不给 DB CHECK，手工 UPDATE 能把 `fr` 写进库。
+  // 「设错了」不等于「没设过」——跟着浏览器语言跑等于把数据损坏包装成用户偏好。
+  assert.equal(resolveMailLocale({ userLocale: 'fr', req: reqWithCookie('en') }), DEFAULT_LOCALE);
+  assert.equal(resolveMailLocale({ userLocale: 'zh', req: reqWithCookie('en') }), DEFAULT_LOCALE,
+    '`zh` 不在白名单（写侧会归一成 zh-CN）⇒ 库里的 `zh` 是脏值，不是偏好');
+  assert.equal(resolveMailLocale({ userLocale: 42, req: reqWithCookie('en') }), DEFAULT_LOCALE);
 });
 
 test('#1031① 账号 locale=null 且无 req ⇒ 落回 DEFAULT_LOCALE（zh-CN）', () => {
