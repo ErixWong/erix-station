@@ -392,19 +392,19 @@ Dispatch = **pull**: agentd long-polls `POST /api/internal/claim` (hold ≤30s �
 
 **Claim eligibility (issue #8; tightened by A2)**: based on the **stable FDE identity** (`user_id`, derived through run → session → user), **not on the container instance id** — after a container rebuild the new container (same user) can naturally claim queue rows that were dispatched at enqueue time to the old container; `owner_container_id` records the current holder while `container_id` keeps the enqueue-time target as an audit snapshot. **Claiming also requires `runs.status IN ('queued','running')`** — `cancelling` (the user already stopped it) and terminal states (`finished`/`failed`) never enter the claim result (A2). `run_id UNIQUE` (a run is enqueued at most once); a CHECK forces `claimed` rows to carry `claimed_at / lease_until / owner_container_id / claim_token`, plus `CHECK (attempts <= max_attempts)`; state machines in §2.4/§2.8.
 
-### 1.17 `fde_networks` — FDE 网络注册表（IPAM 真相，H-B D-10）
+### 1.17 `fde_networks` — FDE network registry (the IPAM truth, H-B D-10)
 
-| 关键字段 | 语义 |
+| Key field | Semantics |
 |---|---|
-| `fde_id` | → `users.id`，主键：**每 FDE 一行**（一个 FDE 一张网络） |
-| `network_name` / `subnet` | 均唯一。`network_name = fde-<name>`（docker 网络名）；`subnet` 为 `10.200.<n>.0/29`（默认池）或 `10.201.<n>.0/28`（大 FDE 段） |
-| `prefix_len` | `29` 或 `28`（CHECK 限定）；`/29` 5 个容器位、`/28` 13 个容器位（`.0` 网络 / `.1` 网关 / 末位广播，topology.md §3） |
-| `gateway` | 该网络 `.1`（宿主 bridge 端点；Traefik 走 host 网络经此可达容器） |
-| `pool` | `default`（`10.200.0.0/16`）或 `large`（`10.201.0.0/16`）；两段**保留给 FDE 网络专用**（topology.md §2/§3）。**池范围 ≠ 放行范围**：放行/来源规则按 `subnet` 精确派生（topology.md §5.1） |
-| `state` | 状态机见 §2.6 |
-| `revision` | 预留的网络聚合版本号（暂无 network 聚合 outbox 行；若将来引入网络相关派生发布，按 `route_revisions` 的 head 模式成对使用）；**与 `route_revisions.revision` 不可混用** |
+| `fde_id` | → `users.id`, primary key: **one row per FDE** (one network per FDE) |
+| `network_name` / `subnet` | both unique. `network_name = fde-<name>` (the docker network name); `subnet` is `10.200.<n>.0/29` (default pool) or `10.201.<n>.0/28` (large-FDE segment) |
+| `prefix_len` | `29` or `28` (constrained by a CHECK); `/29` gives 5 container slots, `/28` gives 13 (`.0` network / `.1` gateway / last address broadcast, topology.md §3) |
+| `gateway` | the network's `.1` (the host-side bridge endpoint; Traefik runs on the host network and reaches containers through it) |
+| `pool` | `default` (`10.200.0.0/16`) or `large` (`10.201.0.0/16`); both segments are **reserved exclusively for FDE networks** (topology.md §2/§3). **Pool range ≠ allow-list range**: allow-list/source rules are derived precisely from each `subnet` (topology.md §5.1) |
+| `state` | state machine in §2.6 |
+| `revision` | a reserved network-aggregate version number (there are currently no network-aggregate outbox rows; if network-related derived publishing is introduced later, pair it using `route_revisions`' head pattern); **must not be conflated with `route_revisions.revision`** |
 
-**复用语义**：`subnet` 为**全局唯一**（非部分索引）——offboarding 后 `state → released`，块可复用，但复用前需由 portal 先**腾出该行**（`DELETE` 已释放记录，或将其 `subnet` 改指新块；历史归属由 `audit_log` 的 `network.allocate` / `network.release` 承载）再分配给新 `fde_id`。已建网络子网不可改 → 扩容 = 重建网络（数据在 bind mount，容器是牲口）。
+**Reuse semantics**: `subnet` is **globally unique** (not a partial index) — after offboarding `state → released` and the block becomes reusable, but before reuse portal must first **vacate that row** (`DELETE` the released record, or repoint its `subnet` to a new block; historical ownership is carried by `network.allocate` / `network.release` in `audit_log`) and only then assign it to a new `fde_id`. An existing network's subnet cannot be changed ⇒ scaling up = rebuild the network (data lives in the bind mount; containers are cattle).
 
 ### 1.18 `route_outbox` — 路由发布 outbox（issue #9）
 
