@@ -311,8 +311,7 @@ export async function completePasswordReset(pool, {
     //    的那枚 `login_pending` 在重设后不能再换出会话——否则旧口令留下的半程登录能绕过新口令。
     //    口径与 `consumePendingToken` 同（消费 = 置 `used_at`）；只按 user_id + `used_at IS NULL` 命中未消费的。
     await client.query(
-      `UPDATE login_pending
-           SET used_at = $2
+      `UPDATE login_pending SET used_at = $2
          WHERE user_id = $1 AND used_at IS NULL`,
       [userId, now],
     );

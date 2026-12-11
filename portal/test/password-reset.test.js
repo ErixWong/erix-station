@@ -123,7 +123,7 @@ async function closeServer(server) {
  *   `sendCooldownMaxFailures` 调大 = 「本用例要连打多次发码」（默认 1 = 60s 冷却就是它自己）。
  */
 async function startServer({
-  users = [], mailer, sendCooldownMaxFailures, log, passwordResetCode,
+  users = [], mailer, sendCooldownMaxFailures, sendDailyMaxFailures, verifyMaxFailures, log, passwordResetCode,
 } = {}) {
   const staticDir = trackTmp(fs.mkdtempSync(path.join(os.tmpdir(), 'station-static-pwreset-')));
   fs.writeFileSync(path.join(staticDir, 'index.html'), 'SECRET_INDEX');
@@ -148,9 +148,16 @@ async function startServer({
     previewSessionSigningKey: 'test-pepper',
     loginEmailCode: { ttlSeconds: 600, maxAttempts: 5, resendCooldownSeconds: 60, maxResends: 3 },
     ...(passwordResetCode ? { passwordResetCode } : {}),
-    ...(sendCooldownMaxFailures
-      ? { passwordResetSendRateLimit: { cooldownMaxFailures: sendCooldownMaxFailures } }
+    // #1034 限流旋钮：发码冷却 / 发码日上限 / 校验 IP 计数（默认都是「本用例不控」的宽值）。
+    ...((sendCooldownMaxFailures != null || sendDailyMaxFailures != null)
+      ? {
+        passwordResetSendRateLimit: {
+          ...(sendCooldownMaxFailures != null ? { cooldownMaxFailures: sendCooldownMaxFailures } : {}),
+          ...(sendDailyMaxFailures != null ? { dailyMaxFailures: sendDailyMaxFailures } : {}),
+        },
+      }
       : {}),
+    ...(verifyMaxFailures != null ? { passwordResetVerifyRateLimit: { maxFailures: verifyMaxFailures } } : {}),
   };
   const pool = new FakePool({ users });
   const server = createServer({
@@ -537,5 +544,119 @@ test('#1034⑯ 审计两条在册：details 只有 login/sent/reason，序列化
     const all = JSON.stringify(h.pool.audit);
     assert.ok(!all.includes(code), `审计里搜不到明文码 ${code}：${all}`);
     assert.ok(!all.includes(passwordReset.hashCode(code, { userId: 'u1', pepper: 'test-pepper' })), '连码哈希都不记（与登录码不同：这枚码能直接改口令）');
+  } finally { await h.close(); }
+});
+
+// ---------------------------------------------------------------- ⑰（#3）
+
+test('#1034⑰ 重设后待决登录（旧口令过了第一步的 pending）不能再换出会话', async () => {
+  const h = await harness();
+  try {
+    // 造一枚「用旧口令过了第一步、还没走完二因素」的未消费 pending。
+    const { token } = await auth.createPendingToken(h.pool, 'u1');
+    assert.equal(await auth.findPendingUser(h.pool, token), 'u1', '前置：pending 现在可用');
+
+    const code = await requestAndCode(h.base, h.mailState, 'alice', undefined, h);
+    assert.equal((await verifyReset(h.base, { code })).status, 200);
+
+    // 重设事务应已把该用户的未消费 pending 置 used_at ⇒ 第二步消费它必须失败。
+    assert.ok(h.pool.pending.every((p) => p.used_at !== null), '重设后该用户不该再有未消费 pending');
+    assert.equal(await auth.consumePendingToken(h.pool, token), null,
+      '用旧 pending token 走第二步必须换不出会话');
+  } finally { await h.close(); }
+});
+
+// ---------------------------------------------------------------- ⑱（#4）
+
+test('#1034⑱ 重发时发信失败 ⇒ 先前那枚仍有效的码仍可 verify 成功（不被锁在流程外）', async () => {
+  // 冷却放到 100，好让同一台 server 上连发两次（默认那把 1 次/60s 会先把第二次打成 429）。
+  const h = await harness({ serverOptions: { sendCooldownMaxFailures: 100 } });
+  try {
+    // 1) 首发成功：拿到 code1（库里第一行，未消费）。
+    const code1 = await requestAndCode(h.base, h.mailState, 'alice', undefined, h);
+    assert.equal(h.pool.passwordResetCodes.length, 1);
+    assert.equal(h.pool.passwordResetCodes[0].consumed_at, null);
+
+    // 2) 重发但发信失败：新码铸出→发信失败→discardCode 消费掉本次那枚，旧码应恢复为「最新未消费」。
+    h.mailState.fail = true;
+    assert.equal((await requestReset(h.base, 'alice')).status, 200);
+    await h.drain();
+    assert.equal(h.pool.passwordResetCodes.length, 2, '重发确实又插了一行');
+    assert.equal(h.pool.passwordResetCodes[1].consumed_at !== null, true, '没送达的新码必须被消费掉（不能遮蔽旧码）');
+    assert.equal(h.pool.passwordResetCodes[0].consumed_at, null, '旧码仍未消费');
+
+    // 3) 旧邮件里的 code1 仍能 verify 成功、真的改到口令。
+    const v = await verifyReset(h.base, { code: code1 });
+    assert.equal(v.status, 200, '发信失败不该把用户锁在流程外：旧码必须还能用');
+    assert.deepEqual(await v.json(), { status: 'ok' });
+  } finally { await h.close(); }
+});
+
+// ---------------------------------------------------------------- ⑲（#6 最重要一条）
+
+test('#1034⑲ 审计写失败 ⇒ 口令/码/会话/待决登录全部回滚（事务原子）', async () => {
+  const h = await harness();
+  try {
+    const code = await requestAndCode(h.base, h.mailState, 'alice', undefined, h);
+    await login(h.base); // 造一条既有会话，以便验证回滚
+    const { token } = await auth.createPendingToken(h.pool, 'u1');
+
+    const before = {
+      passwordHash: h.pool.users[0].password_hash,
+      must: h.pool.users[0].must_change_password,
+      consumed: h.pool.passwordResetCodes[0].consumed_at,
+      sessionRevoked: h.pool.sessions.map((s) => s.revoked_at),
+      pendingUsed: h.pool.pending.map((p) => p.used_at),
+    };
+
+    h.pool.failAudit = true; // 注入：事务里的审计 INSERT 抛错 ⇒ 触发 ROLLBACK。
+    await assert.rejects(() => passwordReset.completePasswordReset(h.pool, {
+      userId: 'u1',
+      codeHash: passwordReset.hashCode(code, { userId: 'u1', pepper: 'test-pepper' }),
+      passwordHash: 'new-hash-must-not-persist',
+      audit: { actorId: 'u1', action: 'auth.password_reset_completed', target: 'alice', details: {} },
+    }), '审计写失败必须让 completePasswordReset 抛出');
+
+    // 一格都没变。
+    assert.equal(h.pool.users[0].password_hash, before.passwordHash, '口令没改');
+    assert.notEqual(h.pool.users[0].password_hash, 'new-hash-must-not-persist');
+    assert.equal(h.pool.users[0].must_change_password, before.must, '旗标没动');
+    assert.equal(h.pool.passwordResetCodes[0].consumed_at, before.consumed, '码没被消费');
+    assert.deepEqual(h.pool.sessions.map((s) => s.revoked_at), before.sessionRevoked, '会话没被吊销');
+    assert.deepEqual(h.pool.pending.map((p) => p.used_at), before.pendingUsed, '待决登录没被作废');
+    // 事务里插的审计被回滚 ⇒ completed 零行。
+    assert.equal(h.pool.audit.filter((a) => a.action === 'auth.password_reset_completed').length, 0);
+    // 回滚后 pending 仍可消费。
+    assert.equal(await auth.consumePendingToken(h.pool, token), 'u1', '回滚后 pending 仍可用');
+  } finally { await h.close(); }
+});
+
+// ---------------------------------------------------------------- ⑳（#6 dailySends）
+
+test('#1034⑳ 每日发码上限触发 ⇒ 429 rate_limited（冷却故意放宽，只让日上限夹人）', async () => {
+  const h = await harness({ serverOptions: { sendCooldownMaxFailures: 50, sendDailyMaxFailures: 2 } });
+  try {
+    assert.equal((await requestReset(h.base, 'alice')).status, 200, '第 1 封');
+    assert.equal((await requestReset(h.base, 'alice')).status, 200, '第 2 封');
+    const third = await requestReset(h.base, 'alice');
+    assert.equal(third.status, 429, '日上限 2 ⇒ 第 3 封被夹');
+    assert.equal((await third.json()).error.code, 'rate_limited');
+    await h.drain();
+    assert.equal(h.mailState.sent.length, 2, '被日上限夹住时不多发');
+  } finally { await h.close(); }
+});
+
+// ---------------------------------------------------------------- ㉑（#6 verify IP）
+
+test('#1034㉑ verify 按 IP 限流触发 ⇒ 429 rate_limited（错码连打到上限）', async () => {
+  const h = await harness({ serverOptions: { verifyMaxFailures: 2 } });
+  try {
+    await requestAndCode(h.base, h.mailState, 'alice', undefined, h);
+    // 错码：前 2 次 401（并计数），第 3 次撞 IP 限流 ⇒ 429。
+    assert.equal((await verifyReset(h.base, { code: '000000' })).status, 401);
+    assert.equal((await verifyReset(h.base, { code: '000000' })).status, 401);
+    const third = await verifyReset(h.base, { code: '000000' });
+    assert.equal(third.status, 429, 'IP 上限 2 ⇒ 第 3 次撞限流');
+    assert.equal((await third.json()).error.code, 'rate_limited');
   } finally { await h.close(); }
 });
