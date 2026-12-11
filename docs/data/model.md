@@ -136,40 +136,40 @@ For non-browser clients (scripts / agent / long-lived runner; portal.md §2.13).
 
 **Degradation path (run-scoped notes, only when there is no `session_id` or the session directory pre-creation fails)**: at a normal terminal state, notes' `onRunComplete()` marks the active record as done; the actual files live at `<home>/runs-archive/<runId>/notes/run/<runId>/<key>.json`. Station does not separately call `store.purge()`, because the archive sweep deletes the entire run directory, including records, tombstones, and empty scope directories. Abnormal residue of runs not in a terminal state is coarsely deleted by the above TTL as a whole run-scope file tree, without running the upstream list/revoke orphan loop or retaining revoked tombstones; this is file-layer final reclamation, not equivalent to semantic revocation. A failed terminal-state archive also stays in `runs/`, and after a warn is recorded it falls back on the residue sweep. Currently, when `session_id` is available and pre-creation succeeds, agentd sends down `<home>/sessions/<sessionId>/notes` (**session scope**); otherwise it falls back to `<home>/runs/<runId>/notes` (run scope) and warns; when an old agentd lacks `notes_dir`, the worker compatibly falls back to `<cwd>/.notes`, and neither that path nor the historically left-over cwd-local `.notes` is managed by the run-directory sweep, nor are they auto-migrated. v0.1.x also wrote here "the worktree is reclaimed with the run as before (a D8 execution-isolation artifact, not the truth layer)" — after the D8 revision the run's working directory **is the project directory (a user asset, not reclaimed with the run)**, and there is no worktree left to reclaim (⇒ [`../design/fde-platform.md`](../design/fde-platform.md) appendix A.1); artifact capture happens before the run directory is archived, and archiving does not block artifact reclamation.
 
-### 1.8 `messages` — 第①层：人看的对话
+### 1.8 `messages` — layer ①: the conversation people read
 
-见 §3 边界说明。要点：`role` 仅 `user / assistant`；`synthetic` 默认 `false`，judge/wrapup 注入的合成消息置 `true`，**UI 必须显著标记**（规格 §9.2 红线）；`seq` 与 `run_events` 共用 `chat_sessions.last_seq` 分配器，`UNIQUE(session_id, seq)`；`run_id` 关联产生它的 run（用户消息 = 它触发的 run）。
+See the boundary notes in §3. Key points: `role` is only `user / assistant`; `synthetic` defaults to `false`, and a synthetic message injected by judge/wrapup sets it to `true`, **which the UI must mark prominently** (Spec §9.2 red line); `seq` shares the `chat_sessions.last_seq` allocator with `run_events`, plus `UNIQUE(session_id, seq)`; `run_id` links to the run that produced it (a user message = the run it triggered).
 
-> **`content` 列语义（P3 PR②b B2，conversation-state.md §6）**：本表已降级为**纯锚点行**——两个写入点（POST 用户行 / 终态 assistant 行）的 `content` 恒写空串（列仍是 `text NOT NULL`，baseline `schema.sql` 冻结不改），正文单一来源是 `transcript_rounds.record`（UI 文本由官方展示投影派生）。因此 `content` **只对两类行有意义**：`synthetic = true` 的宿主注入行（judge/wrapup，transcript 里无对应轮次，正文只能落在本列）与迁移 0015/B2 之前的 **legacy 老行**（仅供 `portal/src/session-text.js` 的 legacy 兜底读）。上表「内容」列描述的仍是**人读层的语义归属**（本行代表哪段对话），而非正文的物理存储位置。
+> **Semantics of the `content` column (P3 PR②b B2, conversation-state.md §6)**: this table has been downgraded to **pure anchor rows** — at both write points (the POST user row / the terminal assistant row) `content` is always written as the empty string (the column stays `text NOT NULL`, the baseline `schema.sql` is frozen and must not change), and the single source of the body text is `transcript_rounds.record` (UI text is derived by the official display projection). Therefore `content` **is meaningful only for two kinds of rows**: host-injected rows with `synthetic = true` (judge/wrapup, which have no matching round in the transcript, so their body text can only land in this column) and **legacy old rows** predating migration 0015/B2 (read only by the legacy fallback in `portal/src/session-text.js`). The "Content" column of the table above still describes the **semantic belonging in the human-readable layer** (which stretch of conversation this row stands for), not the physical storage location of the body text.
 
-> ⚠ **261113 现查补一条未证事实**：本库 `messages`
-> 391 行里 `content` 空串 **297 行**，且**非空的 94 行全部落在 2026-09-21…09-25**，
-> 10-08 之后写入的行**一律空串** —— 与本段口径一致（正文在 `transcript_rounds.record`）。
-> 但 **`synthetic = true` 的行在本 dev 库 0 行**，所以「宿主注入行正文只能落本列」这半条
-> **至今没有任何真机数据证明它成立**。改写入点或改 UI 前别把它当已验证前提：要么补一条
-> 覆盖注入行的用例，要么在真机跑出一条 judge/wrapup 注入行再下结论。
+> ⚠ **A fact added by the 261113 live check that is still unproven**: in this dev database's `messages`
+> table, `content` is the empty string in **297 of the 391 rows**, and **all 94 non-empty rows fall inside 2026-09-21…09-25**,
+> every row written after 10-08 is **the empty string without exception** — consistent with what this paragraph states (the body text lives in `transcript_rounds.record`).
+> But **rows with `synthetic = true` number 0 in this dev database**, so the half-claim that "the body text of a host-injected row can only land in this column"
+> **has not been proven to hold by any real-machine data to this day**. Before changing a write point or the UI, do not treat it as a verified premise: either add a test case
+> that covers an injected row, or produce one judge/wrapup injected row on a real machine and only then draw the conclusion.
 
-> **`cancelled_at` 列语义（迁移 `0050`，issue #346）——用户消息的「删除标记」**：`timestamptz` **可空**，
-> `NULL` = 正常消息；非空 = 这句输入所属的 run **在起跑前就被停止**（一个字都没执行），值为打标记的时刻。
+> **Semantics of the `cancelled_at` column (migration `0050`, issue #346) — the "delete marker" of a user message**: a `timestamptz` that is **nullable**,
+> `NULL` = a normal message; non-empty = the run this input belongs to **was stopped before it ever started** (not one character was executed), and the value is the moment the marker was stamped.
 >
-> * **为什么是标记而不是删行**：本表行是对话流 DTO 的 user 气泡锚点，而 #502 之后 `content` 恒空
->   （正文只在 `transcript_rounds` 账本里，见上一段）⇒ 删行 = UI 上那句话凭空消失 = 吃掉用户资产。
->   缺陷本身：那句输入在 POST 事务内就同时落了 `messages` 与账本（`sessions.js#appendUserInputTurn`，
->   dedupKey `<sessionId>:input:<messageId>`），run 虽从未开始，下一个 run 组装上文时它照样在场
->   ⇒ 模型把它当「还没做的待办」重做（真机标本：`sleep 240` 被重跑，白烧一次 run）。
-> * **写入点只有一处**：`sessions.js#stopSession` 第 1 步「`queued` 且租约未被领走 ⇒ 直接 `finished`
->   （`aborted` + `detail='cancelled_before_start'`）」那条 CAS 的**同一事务**，谓词
->   `run_id = <该 run> AND role = 'user' AND cancelled_at IS NULL`。`running → cancelling` 那条属 #278，
->   **不打**（已经执行到一半的输入不是「未执行」）。带 `cancelled_at IS NULL` ⇒ 幂等：重复点停止不会
->   把时间戳刷成新值。
-> * **两条读路，两种可见性**（本列存在的意义）：引擎侧 `transcript-store.js#readRoundRows` 把被标记的
->   `:input:` 轮**过滤掉** ⇒ 模型的上文里这次请求从未发生（`load()` 与 `loadRawRows()` 共用这一个入口；
->   `loadByDedupKey()` **不过滤**，否则重发同一 `messageId` 不再幂等）；界面侧（对话流 DTO）不过滤，
->   只在 user 消息上带 `cancelled: true` ⇒ 人仍然看得见自己说过什么（前端渲染成删除线 + 「已取消（未执行）」）。
-> * **不回填存量行**（存量一律 `NULL` ⇒ 历史行为逐字不变）、**不写 DB CHECK**（「什么算被取消」是策略，
->   归那条唯一写入路径；写了 CHECK 真机上就没法造「同一 run 重复停止」的幂等标本，与 0048/0049 同一分层）。
->   本列**不回写 baseline `schema.sql`**：`migrate.js` 对 baseline 记 sha256，改一个字节 = 现存库全部
->   `baseline checksum mismatch; refusing to start`。
+> * **Why a marker rather than deleting the row**: a row of this table is the user-bubble anchor of the conversation-stream DTO, and since #502 `content` is always the empty string
+>   (the body text lives only in the `transcript_rounds` ledger, see the paragraph above) ⇒ deleting the row = that sentence vanishes out of thin air in the UI = eating a user asset.
+>   The defect itself: that input had already been written to both `messages` and the ledger inside the POST transaction (`sessions.js#appendUserInputTurn`,
+>   dedupKey `<sessionId>:input:<messageId>`), so even though the run never started, it is still there when the next run assembles its context
+>   ⇒ the model redoes it as an "unfinished to-do" (real-machine specimen: `sleep 240` was re-run, burning one whole run for nothing).
+> * **There is exactly one write point**: step 1 of `sessions.js#stopSession`, "`queued` and the lease has not been claimed ⇒ go straight to `finished`
+>   (`aborted` + `detail='cancelled_before_start'")` — that CAS, in the **same transaction**, with the predicate
+>   `run_id = <that run> AND role = 'user' AND cancelled_at IS NULL`. The `running → cancelling` one belongs to #278,
+>   **does not stamp it** (an input already half executed is not "not executed"). Carrying `cancelled_at IS NULL` ⇒ idempotent: clicking stop repeatedly does not
+>   refresh the timestamp to a newer value.
+> * **Two read paths, two visibilities** (the whole reason this column exists): on the engine side, `transcript-store.js#readRoundRows` takes the marked
+>   `:input:` rounds and **filters them out** ⇒ in the model's context this request never happened (`load()` and `loadRawRows()` share this single entry point;
+>   `loadByDedupKey()` **does not filter**, otherwise resending the same `messageId` would stop being idempotent); the UI side (the conversation-stream DTO) does not filter either,
+>   it only carries `cancelled: true` on the user message ⇒ people can still see what they said (the front end renders it as strikethrough + "cancelled (not executed)").
+> * **No backfill of existing rows** (existing rows stay `NULL` ⇒ historical behaviour is unchanged to the letter) and **no DB CHECK** ("what counts as cancelled" is policy,
+>   it belongs to that one write path; with a CHECK you could not build the "stop the same run twice" idempotency specimen on a real machine — same layering as 0048/0049).
+>   This column is **not written back into the baseline `schema.sql`**: `migrate.js` records a sha256 of the baseline, and changing one byte = every existing database
+>   reports `baseline checksum mismatch; refusing to start`.
 
 ### 1.9 `port_allocations` — 端口分配（DB 是真相，规格 §8.1）
 
