@@ -639,58 +639,58 @@ Writer = the admin API (`PUT /api/admin/tls` → `kind='upload'`; `POST /api/adm
 
 ---
 
-### 1.33 `macro_templates` / `macro_assignments` / `macro_runs` — 事件平台的三张表（issue #524，migration 0035）
+### 1.33 `macro_templates` / `macro_assignments` / `macro_runs` — the event platform's three tables (issue #524, migration 0035)
 
-> 同上：来自增量迁移 `0035-macro-platform.sql`；baseline 冻结、不回写 `schema.sql`。
-> **数据层现状**：`portal/src/macros.js` 是宏三表的写入口；没有定时器、没有调度器（「到点主动执行」是 W2，仍未做）。⚠ 早期记「没有面板路由 / `notifications` 落地面是 W3」**已过时**：`notifications` 表由迁移 `0037` **已建**，`portal/src/http.js` 已提供通知读 API（`GET /api/notifications`、`/api/notifications/unread-count`、`/api/notifications/:id/read`，走 `macroRoutes.notifications*`）。⚠ 这只等于「通知表 + 读侧 API 已落地」，**不等于通知调度/派发全量实现**（主动生成与推送仍属未做部分）。
+> Same as above: comes from the incremental migration `0035-macro-platform.sql`; the baseline is frozen and is never written back to `schema.sql`.
+> **Data-layer status quo**: `portal/src/macros.js` is the write entry for the three macro tables; there is no timer and no scheduler ("proactive execution when the time comes" is W2, still not done). ⚠ The early note "no panel routes / the `notifications` landing surface is W3" **is stale**: the `notifications` table **has been created** by migration `0037`, and `portal/src/http.js` already serves the notification read API (`GET /api/notifications`, `/api/notifications/unread-count`, `/api/notifications/:id/read`, routed through `macroRoutes.notifications*`). ⚠ That only amounts to "the notifications table + the read-side API have landed"; it **does not mean notification scheduling/dispatch is fully implemented** (proactive generation and push are still among the undone parts).
 
-**为什么是三张而不是一张**：模板可被多人复用、订阅要能改人/改范围、执行记录要能永久审计——
-三者的生命周期与写入者完全不同（管理员改模板 / 用户改订阅 / 调度器只追加账）。
-落 DB 而不是进程内存的理由同不变式 3（DB 是状态真相）+ 不变式 4（容器是牲口）：
-调度器进程随时可死可换，只要这三张表在，重启后照样能接着认领、接着记账。
+**Why three tables instead of one**: templates are reusable by many people, subscriptions must be re-targetable (change the person / the scope), and execution records must be auditable forever —
+the three have entirely different lifecycles and writers (admins change templates / users change subscriptions / the scheduler only appends to the ledger).
+The reason it lands in the DB instead of process memory is the same as invariant 3 (the DB is the state truth) + invariant 4 (containers are cattle):
+the scheduler process can die or be replaced at any time; as long as these three tables exist, it can resume claiming and bookkeeping after a restart.
 
-| 表 | 语义 | 幂等键 / 关键约束 |
+| Table | Semantics | Idempotency key / key constraints |
 |---|---|---|
-| `macro_templates` | **做什么**：`kind`（四类：`run-notify` / `run-silence-alert` / `run-review` / `scheduled-task`）+ `name` + `params`（jsonb：四类参数集互不相交，散列成列会让每列只对一类有意义）+ `audience`（`all` / `admin`）+ `scope`（`session` / `user`）+ `enabled` + `created_by`（可空：内置模板没有创建人）+ `deleted_at`（软删） | `CHECK` 钉住 `kind` / `audience` / `scope`；`name` 不许空白 |
-| `macro_assignments` | **给谁做、在哪个范围、到什么时候**：`template_id` + `user_id` + `session_id`（`scope='session'` 才给）+ `cwd`（限定项目目录；v0.1.x 写的是「限定 worktree」，D8 修订后 cwd = `~/projects/<name>`。NULL = 不限）+ `until`（到期时刻）+ `enabled` + `last_evaluated_at`（W2 的「多久没被看过」判据） | `UNIQUE NULLS NOT DISTINCT (template_id, user_id, session_id, cwd)`（PG15+）。**这一条是「重复订阅」的唯一防线**：默认 UNIQUE 语义下 NULL 互不相等 ⇒ `scope='user'`（两列都是 NULL）能被同一人订无数次。`template_id` → `ON DELETE CASCADE` |
-| `macro_runs` | **做没做、结果如何**（执行账，只追加）：`anchor`（触发它的事件标识）+ `bucket`（去重桶）+ **`criterion`（哪条判据叫起来的：`terminal` / `silent` / `tick` / `mechanical` / `semantic`，写完不变）** + **`status`（生命周期：`pending` → `running` → `done`/`failed`，或 `skipped` / `superseded`，会推进）** + `verdict`/`verdict_raw`（归一化口径 vs 模型原话，分开存才能改了口径后重算）+ `reason` / `remediation_text` + `skipped_reason`（九种门禁穷举，含 `review_unavailable`，见 §2.4）+ `started_at`/`finished_at` + `child_session_id`/`child_run_id`（宏真跑起来时派生的会话与 run，`ON DELETE SET NULL`：会话被清理时账要留着）+ `depth`/`parent_macro_run_id`（挡无限自我派生）+ `snapshot_id`/`worktree_path`（现场引用，**故意不建 FK**：快照是可回收物，SET NULL 会把审计链切断。**#690 起两列不再写入**，只有历史数据，审查改读活目录 ⇒ [`../design/event-platform/08-watch-and-review.md`](../design/event-platform/08-watch-and-review.md) §5.1） | `UNIQUE (assignment_id, anchor, criterion, bucket)` = 幂等键，`macros.js#claimMacroRun` 的 `ON CONFLICT DO NOTHING` 直接依赖它。**四列全部写完不变，`status` 不在键里**（见下面的「两轴必须分两列」）。`assignment_id` → `REFERENCES macro_assignments(id)` **不带 ON DELETE**：取消订阅不许抹掉历史（有账的订阅只能停用） |
+| `macro_templates` | **what to do**: `kind` (four kinds: `run-notify` / `run-silence-alert` / `run-review` / `scheduled-task`) + `name` + `params` (jsonb: the four parameter sets are disjoint; scattering them into columns would make every column meaningful for only one kind) + `audience` (`all` / `admin`) + `scope` (`session` / `user`) + `enabled` + `created_by` (nullable: built-in templates have no creator) + `deleted_at` (soft delete) | `CHECK` pins `kind` / `audience` / `scope`; `name` must not be blank |
+| `macro_assignments` | **for whom, in which scope, until when**: `template_id` + `user_id` + `session_id` (only given when `scope='session'`) + `cwd` (restricts the project directory; v0.1.x wrote "restricts the worktree"; after the D8 revision cwd = `~/projects/<name>`. NULL = unrestricted) + `until` (expiry time) + `enabled` + `last_evaluated_at` (W2's "how long since it was last looked at" criterion) | `UNIQUE NULLS NOT DISTINCT (template_id, user_id, session_id, cwd)` (PG15+). **This one is the only defense against duplicate subscriptions**: under default UNIQUE semantics NULLs are never equal ⇒ `scope='user'` (both columns NULL) could be subscribed unlimited times by the same person. `template_id` → `ON DELETE CASCADE` |
+| `macro_runs` | **whether it ran, and how it turned out** (the execution ledger, append-only): `anchor` (the identifier of the event that triggered it) + `bucket` (dedup bucket) + **`criterion` (which criterion summoned it: `terminal` / `silent` / `tick` / `mechanical` / `semantic`; never rewritten once written)** + **`status` (lifecycle: `pending` → `running` → `done`/`failed`, or `skipped` / `superseded`; it advances)** + `verdict`/`verdict_raw` (normalized reading vs the model's raw words; stored separately so things can be recomputed after the normalization changes) + `reason` / `remediation_text` + `skipped_reason` (all nine gates enumerated, including `review_unavailable`, see §2.4) + `started_at`/`finished_at` + `child_session_id`/`child_run_id` (the session and run derived when a macro actually runs, `ON DELETE SET NULL`: when the session is reaped the ledger must stay) + `depth`/`parent_macro_run_id` (blocks infinite self-derivation) + `snapshot_id`/`worktree_path` (scene references, **deliberately no FK**: snapshots are reclaimable and SET NULL would sever the audit chain. **Since #690 neither column is written**, only historical data remains; review reads the live directory instead ⇒ [`../design/event-platform/08-watch-and-review.md`](../design/event-platform/08-watch-and-review.md) §5.1) | `UNIQUE (assignment_id, anchor, criterion, bucket)` = the idempotency key, which `macros.js#claimMacroRun`'s `ON CONFLICT DO NOTHING` depends on directly. **All four columns never change once written; `status` is not in the key** (see "the two axes must stay two columns" below). `assignment_id` → `REFERENCES macro_assignments(id)` **with no ON DELETE**: unsubscribing must not erase history (a subscription with a ledger can only be disabled) |
 
-**三条口径（`portal/src/macros.js` 的三条硬语义，改代码前先读）**：
+**Three conventions (the three hard semantics of `portal/src/macros.js`; read them before changing the code)**:
 
-**两轴必须分两列（issue #524 的设计变更，别合回去）**：`criterion` 回答「这次触发是谁叫起来的」，
-`status` 回答「这一次跑到哪了」。原先是一列 `state` 兼两义 ⇒ 幂等键里带着它，一条账
-`pending → running → done` 之后**键位就空出来**，同一个触发能被再次 claim ⇒ 幂等失效。
-现在：判据五值（`terminal` run 进终态 / `silent` 静默告警 / `tick` 定时轮询 /
-`mechanical` M9 机械可判 / `semantic` M9 需模型裁决）写完不变、进幂等键；
-生命周期六值会推进、不进键。迁移的守卫能抓三种回归：`criterion` 的 CHECK 少了 M9 的两路、
-库里还留着 `state` 列、幂等键里混进了 `status`——三者都在真库上验过「反例必炸」。
+**The two axes must stay two columns (a design change from issue #524; do not merge them back)**: `criterion` answers "who summoned this trigger",
+`status` answers "where this run got to". Originally one column `state` carried both meanings ⇒ the idempotency key carried it, so after one ledger row
+`pending → running → done` **the key slot freed up**, and the same trigger could be claimed again ⇒ idempotency breaks.
+Now: the five criterion values (`terminal` a run enters a terminal state / `silent` silent alert / `tick` scheduled polling /
+`mechanical` M9 mechanically decidable / `semantic` M9 needing a model verdict) never change once written and enter the idempotency key;
+the six lifecycle values advance and stay out of the key. The migration's guard catches three regressions: `criterion`'s CHECK missing M9's two routes,
+a `state` column still left in the DB, and `status` mixed into the idempotency key — all three have been verified against a real database to "always blow up on the counterexample".
 
-1. **认领是 `INSERT … ON CONFLICT DO NOTHING RETURNING id`**，没插到返回 `null`（幂等命中）。
-   写成「先 SELECT 再 INSERT」在并发下会让两个调度器各插一行、同一事件跑两遍——唯一索引就成了装饰。
-   「订阅不存在 / 已停用 / 已过期」同样返回 `null`（资格判定在同一条语句的 `WHERE EXISTS` 里），
-   别拿认领当存在性探针。
-2. **模板删除是三分支**（07 篇 §2.3，判定与删除**同事务** + 模板行 `FOR UPDATE`）：
-   零引用 ⇒ 物理删；只有订阅、无执行记录 ⇒ 物理删 + 级联删订阅；
-   有 `macro_runs` **或** `notifications` ⇒ 只能软删（写 `deleted_at`）。
-   「能不能物理删」由引用计数决定，不由请求方决定。`notifications` 表已由迁移 `0037` **建好**（早期「W3 才建」的口径作废）⇒
-   判定按引用计数正常检查该表即可；保留「表存在则检查、不存在则跳过」（探测 `information_schema`，列名不写死）作为对旧库 / 未跑 0037 的防御。
-3. **`until` 到期 ⇒ `enabled = false`**，一律按**瞬时**比（`timestamptz` × JS `Date`，
-   不许按本地日截断）。W1 **不做定时器**：到期在读写两侧顺手收敛（`applyExpiredAssignments`
-   被 `assignTemplate` / `listAssignments` / `claimMacroRun` 调用），所以「读出来的 `enabled`」
-   与「真的还能跑」不会出现两种说法。W2 的 tick 只是把它变成主动。
+1. **Claiming is `INSERT … ON CONFLICT DO NOTHING RETURNING id`**; nothing inserted returns `null` (an idempotent hit).
+   Written as "SELECT first, then INSERT", concurrency would have two schedulers each insert a row and the same event run twice — the unique index becomes decoration.
+   "subscription missing / disabled / expired" also returns `null` (eligibility is decided by the `WHERE EXISTS` in the very same statement),
+   do not use claiming as an existence probe.
+2. **Template deletion has three branches** (piece 07 §2.3; the decision and the deletion run **in the same transaction** + the template row locked `FOR UPDATE`):
+   zero references ⇒ physical delete; only subscriptions, no execution records ⇒ physical delete + subscriptions cascade-deleted;
+   there are `macro_runs` **or** `notifications` ⇒ soft delete only (write `deleted_at`).
+   "whether a physical delete is allowed" is decided by the reference count, not by the requester. The `notifications` table **has been created** by migration `0037` (the early "created only in W3" note is void) ⇒
+   the decision simply checks that table normally by reference count; keep "check the table if it exists, skip if it does not" (probe `information_schema`, column names not hard-coded) as defense against old databases / 0037 not yet applied.
+3. **`until` expiry ⇒ `enabled = false`**, always compared as an **instant** (`timestamptz` × JS `Date`,
+   truncating to the local day is not allowed). W1 **runs no timer**: expiry converges opportunistically on both the read and the write side (`applyExpiredAssignments`
+   is called by `assignTemplate` / `listAssignments` / `claimMacroRun`), so "the `enabled` you read"
+   and "can it really still run" can never give two different answers. W2's tick merely turns it into a proactive one.
 
-**索引选型（为什么账表上不存 `template_id`）**：按模板筛执行账走
-`macro_assignments(template_id)` + `macro_runs(assignment_id, started_at DESC)` 的 JOIN，
-**不**给 `macro_runs` 冗余一份 `template_id`。理由：执行账是只追加的审计表，把可变的派生值
-复制进不可变的历史行等于把同一事实存两处，换绑/重建模板时旧值成假账，还得再写守卫去追平。
-代价是每次多一次等值 JOIN（`assignment_id` 已是 FK 且有索引），W1 量级足够。
-另有 `macro_runs(started_at DESC)`（全局时间线）、`(criterion, started_at DESC)`（「这条判据
-跑过没有」——幂等键那条索引的前缀是 `assignment_id`，服务不了这种筛法）、部分索引
-`(started_at) WHERE status IN ('pending','running')`（调度器每 tick 扫未收口的账）、
-`(child_run_id) WHERE NOT NULL`（run 详情页反查「由哪次宏触发」）——筛选全落索引列（09 篇 §7）。
+**Index design (why the ledger table stores no `template_id`)**: filtering the execution ledger by template goes through
+a JOIN of `macro_assignments(template_id)` + `macro_runs(assignment_id, started_at DESC)`,
+**not** a redundant copy of `template_id` on `macro_runs`. Reason: the execution ledger is an append-only audit table; copying a mutable derived value
+into immutable history rows stores the same fact in two places; on rebinding/rebuilding a template the old values become false ledger entries, and you would need another guard to chase them down.
+The cost is one extra equality JOIN each time (`assignment_id` is already an FK with an index), which is plenty at W1 scale.
+There are also `macro_runs(started_at DESC)` (the global timeline) and `(criterion, started_at DESC)` ("has this criterion
+run at all" — the idempotency-key index is prefixed by `assignment_id` and cannot serve this filter), a partial index
+`(started_at) WHERE status IN ('pending','running')` (the scheduler scans the unclosed ledger rows every tick),
+`(child_run_id) WHERE NOT NULL` (the run detail page reverse-looks up "triggered by which macro run") — every filter lands on an indexed column (piece 09 §7).
 
-写入方 = 只有 `portal/src/macros.js`（W1）；读取方 = W2 调度器与 W3 面板（尚未接线）。
-用例：`portal/test/macros.test.js`（幂等键、软删三分支、`until` 到期、四条枚举 CHECK）。
+Writer = only `portal/src/macros.js` (W1); readers = the W2 scheduler and the W3 panel (not yet wired).
+Cases: `portal/test/macros.test.js` (the idempotency key, the three soft-delete branches, `until` expiry, the four enum CHECKs).
 
 
 ### 1.34 `system_metrics` — 宿主资源指标的时序主表（issue #650，migration 0044）
