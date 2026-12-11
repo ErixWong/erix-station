@@ -228,58 +228,59 @@ branch first and let CI go green once; **a red PR is not merged**.
 
 ---
 
-## 2. 发布 → 部署（digest pin）
+## 2. Release → deploy (digest pin)
 
-**流程一览**
+**Flow overview**
 
 ```
-① 对齐版本号（§7）→ ② git tag vX.Y.Z && git push --follow-tags（本沙箱里 = 主 agent cherry-pick 后推）
-→ ③ release.yml 推三镜像，job summary / artifact `images-digest` 给出 digest 清单
-→ ④ 部署机改 deploy/.env 三个 IMAGE 变量为不可变 pin → ⑤ docker compose up -d
-→ ⑥ 换了 FDE 镜像还要重建 FDE 容器（见下面第 5 条）
+① Align the version numbers (§7) → ② git tag vX.Y.Z && git push --follow-tags (in this sandbox = the main agent cherry-picks, then pushes)
+→ ③ release.yml pushes the three images; the job summary / artifact `images-digest` provides the digest list
+→ ④ On the deploy machine, change the three IMAGE variables in deploy/.env to immutable pins → ⑤ docker compose up -d
+→ ⑥ If the FDE image changed, the FDE container must also be rebuilt (see item 5 below)
 ```
 
-⚠️ **若本次发布包含 `deploy/litellm/config.yaml` 的改动**（`litellm_settings` 之类）：`up -d` **不会**重启
-`station-litellm`（它是 bind mount，文件内容变了容器不会自己重建/重启）⇒ 必须显式
-`docker compose --profile litellm restart station-litellm`，否则配置**不生效且没有任何报错**。
-2026-11-24 实测（#719 的 `timezone` + `budget_reset_time`）：重启前 `/key/info` 的 `budget_reset_at` 仍是 UTC 零点，
-重启后才是本地零点——只看「容器 Up」会以为已经生效。
+⚠️ **If this release includes changes to `deploy/litellm/config.yaml`** (e.g. `litellm_settings`): `up -d` does **not** restart
+`station-litellm` (it is a bind mount; when the file content changes the container does not rebuild or restart on its own) ⇒ you must
+explicitly run `docker compose --profile litellm restart station-litellm`, otherwise the configuration **takes no effect and raises no
+error at all**. Measured on 2026-11-24 (#719's `timezone` + `budget_reset_time`): before the restart, `budget_reset_at` returned by
+`/key/info` was still UTC midnight, and only after the restart did it become local midnight — looking only at "container Up" would make
+you believe it had taken effect.
 
-**前置（部署机）：GHCR 拉取现在可以不带凭据**
+**Prerequisite (deploy machine): GHCR pulls now work without credentials**
 
-仓库 `ErixWong/erix-station` **现为 public**（原为 private；可见性于 2026-10-19 实测确认，转公开的确切日期未考证），
-三个 GHCR 包（`erix-station-portal` / `erix-station-fde` / `erix-station-fde-proxy`）REST `visibility` 均为 `public`
-⇒ **部署机可匿名直接 `docker pull`，不必先 `docker login ghcr.io`**（实测：匿名 token 取 `latest` manifest `200`）。
+The repo `ErixWong/erix-station` **is now public** (originally private; visibility confirmed by measurement on 2026-10-19, the exact date it was turned public was not verified),
+and the three GHCR packages (`erix-station-portal` / `erix-station-fde` / `erix-station-fde-proxy`) all report REST `visibility` = `public`
+⇒ **the deploy machine can `docker pull` anonymously, without running `docker login ghcr.io` first** (measured: an anonymous token fetched the `latest` manifest with `200`).
 
 ```bash
-docker pull ghcr.io/erixwong/erix-station-fde-proxy:latest   # 无需凭据
+docker pull ghcr.io/erixwong/erix-station-fde-proxy:latest   # no credentials needed
 ```
 
-历史口径（包仍为私有的机器，或将来把包改回私有时才需要）：
+The historical procedure (only needed on machines whose packages are still private, or if the packages are made private again in the future):
 
 ```bash
-# 用户名 = GitHub 用户名；口令 = PAT（classic 勾 `read:packages`；
-# fine-grained 需给目标仓库 `Package: Read` + `Contents: Read`）
+# username = your GitHub username; password = a PAT (classic: tick `read:packages`;
+# fine-grained: grant `Package: Read` + `Contents: Read` on the target repository)
 printf '%s' "$GHCR_PAT" | docker login ghcr.io -u ErixWong --password-stdin
-docker pull ghcr.io/erixwong/erix-station-fde-proxy:latest   # 能拉过 = 登录到位
+docker pull ghcr.io/erixwong/erix-station-fde-proxy:latest   # if the pull goes through = the login is in place
 ```
 
-凭据落在 `~/.docker/config.json`；换 PAT 后需重登。CI **推**镜像仍走内置 `GITHUB_TOKEN`（`packages: write`），与本节无关。
+Credentials land in `~/.docker/config.json`; after rotating the PAT you must log in again. CI **pushing** images still uses the built-in `GITHUB_TOKEN` (`packages: write`), which is unrelated to this section.
 
-⚠️ **两类拉取失败别混淆**（都是一副「镜像没推上去」的样子）：
-- `denied: requested access to the resource is denied` = **权限**（包私有 / 未登录 / token 无 `read:packages`）——先看 Actions run 是否绿；
-- `MANIFEST_UNKNOWN … OCI manifest found, but Accept header does not support OCI manifests` = **不是权限**，是探测命令的
-  `Accept` 头少 `application/vnd.oci.image.manifest.v1+json`（用 `curl` 手搓 registry API 时最容易踩，补上即 200）。
-  ⇒ 拿 `curl` 探可见性时，**404 不等于私有**；权威判据是 REST `GET /users/<user>/packages/container/<pkg>` 的 `visibility`。
+⚠️ **Do not confuse the two kinds of pull failure** (both look like "the image was never pushed"):
+- `denied: requested access to the resource is denied` = **permissions** (package is private / not logged in / token lacks `read:packages`) — first check whether the Actions run is green;
+- `MANIFEST_UNKNOWN … OCI manifest found, but Accept header does not support OCI manifests` = **not permissions**: it is the probe command's
+  `Accept` header is missing `application/vnd.oci.image.manifest.v1+json` (easiest to trip on when hand-rolling the registry API with `curl`; add it and you get 200).
+  ⇒ when probing visibility with `curl`, **404 does not mean private**; the authoritative criterion is the `visibility` field of REST `GET /users/<user>/packages/container/<pkg>`.
 
-1. **发布**：`git tag v0.2.0 && git push --follow-tags`。`release.yml` 校验
-   `tag` 去掉 `v` 后必须等于 `package.json` 的 `version`，不等就**明确失败并打印两者当前值**。
-2. **拿 digest**：三个来源任选（内容一致）——
-   - `release.yml` 的 **job summary**（含可直接贴进 `deploy/.env` 的三行）；
-   - artifact **`images-digest`** 里的 `images-digest.json`；
-   - 若该 tag 已建 GitHub Release，同名文件会挂在 Release 附件上（tag push **不会**自动建 Release；
-     要挂就先 `gh release create vX.Y.Z --notes '...'`，再用 `workflow_dispatch` 重跑 `release.yml`）。
-3. **更新部署机 `deploy/.env`**（600 权限、不入库）：
+1. **Release**: `git tag v0.2.0 && git push --follow-tags`. `release.yml` verifies that the
+   `tag` with the leading `v` stripped must equal the `version` in `package.json`; if they differ it **fails explicitly and prints both current values**.
+2. **Get the digest**: pick any of the three sources (their content is identical) —
+   - the **job summary** of `release.yml` (contains the three lines you can paste straight into `deploy/.env`);
+   - `images-digest.json` inside the artifact **`images-digest`**;
+   - if a GitHub Release has been created for that tag, the same-named file is attached to the Release (a tag push does **not** create a Release automatically;
+     to attach it, run `gh release create vX.Y.Z --notes '...'` first, then re-run `release.yml` via `workflow_dispatch`).
+3. **Update `deploy/.env` on the deploy machine** (permission 600, never committed):
 
    ```bash
    STATION_PORTAL_IMAGE=ghcr.io/erixwong/erix-station-portal@sha256:<digest>
@@ -287,28 +288,28 @@ docker pull ghcr.io/erixwong/erix-station-fde-proxy:latest   # 能拉过 = 登�
    STATION_DOCKER_PROXY_IMAGE=ghcr.io/erixwong/erix-station-fde-proxy@sha256:<digest>
    ```
 
-   ⚠️ **prod 模式（`FDE_DEV_MODE=0`）只接受两种形态**，否则 portal 拒启（两形态门现 `portal/src/config.js:160-194`；
-   旧坐标 `:121-123` 已过期——2026-11-14 现查，`imageIdRef`/`repoDigestRef` 与那个 `throw` 现在都在这一段）：
-   - 形态① `image@sha256:<64hex>`（manifest digest，`images-digest.json` 的 `digest`）；
-   - 形态② `sha256:<imageId>`（config digest，= 部署机 `docker image inspect --format '{{.Id}}'`；清单里的 `imageId`）。
-   清单里两种都给了，任选；混用会核对不上（§3）。
-4. **起栈**：`docker compose -f deploy/docker-compose.yml up -d`（这三根镜像引用在 compose 里是
-   `${VAR:?}` **无缺省值**：没填（含空值）就**直接报错并点名变量**，不会静默回落成 `:local`
-   本地镜像（#643）——所以 digest pin 没写进 `deploy/.env` 就是起不来，而不是悄悄跑错对象；
-   CI/CD 不会自己改变部署形态；`FDE_IMAGE` 同时是 proxy 的 `IMAGE_ALLOWLIST`，
-   `deploy/docker-compose.yml:93`，改 FDE pin 时两处同源，不用单独改 proxy 白名单）。
-5. **换 FDE 镜像必须显式重建容器**：`ensureFdeContainer`（`portal/src/provisioner.js`，函数体现从 `:353`
-   起、到 `:413` 止；旧坐标 `:305-322` 已过期——2026-11-14 现查 `grep -n 'function ensureFdeContainer'`）
-   **只在容器不存在时创建**，不因镜像变化重建。
+    ⚠️ **prod mode (`FDE_DEV_MODE=0`) accepts only two shapes**, otherwise portal refuses to start (the two-shape gate now sits at `portal/src/config.js:160-194`;
+    the old coordinate `:121-123` is stale — checked on 2026-11-14, `imageIdRef`/`repoDigestRef` and that `throw` are both inside this range now):
+    - shape ① `image@sha256:<64hex>` (manifest digest, the `digest` field of `images-digest.json`);
+    - shape ② `sha256:<imageId>` (config digest, = `docker image inspect --format '{{.Id}}'` on the deploy machine; the `imageId` in the list).
+    The list provides both shapes; pick either one — mixing them will not match up (§3).
+4. **Start the stack**: `docker compose -f deploy/docker-compose.yml up -d` (these three image references are
+    `${VAR:?}` with **no default value**: if unset (an empty value counts as unset) it **errors out immediately and names the variable**, and never silently falls back to the
+    `:local` local image (#643) — so a digest pin that is not written into `deploy/.env` means the stack does not come up, rather than quietly running the wrong object;
+    CI/CD does not change the deployment shape on its own; `FDE_IMAGE` is also the proxy's `IMAGE_ALLOWLIST`,
+    `deploy/docker-compose.yml:93` — when you change the FDE pin the two places share one source, so you do not have to change the proxy allowlist separately).
+5. **Changing the FDE image requires rebuilding the container explicitly**: `ensureFdeContainer` (`portal/src/provisioner.js`; the function body now starts
+    at `:353` and ends at `:413`; the old coordinate `:305-322` is stale — checked on 2026-11-14 with `grep -n 'function ensureFdeContainer'`)
+    **creates the container only when it does not exist**; it does not rebuild because the image changed.
 
    ```bash
    docker rm -f fde-<name>
    docker compose -f deploy/docker-compose.yml exec -T station-portal \
      node portal/src/cli.js provision-fde --fde-name <name>
-   docker inspect -f '{{.Image}}' fde-<name>   # 应等于新 imageId（sha256:<...>）
+    docker inspect -f '{{.Image}}' fde-<name>   # must equal the new imageId (sha256:<...>)
    ```
-6. **核对**：`docker image inspect --format '{{.Id}}' <拉下来的镜像>` == 清单里的 `imageId`；
-   `docker inspect -f '{{index .RepoDigests 0}}' <镜像>` 可取形态①用的 repo digest。
+6. **Verify**: `docker image inspect --format '{{.Id}}' <the image that was pulled>` == the `imageId` in the list;
+    `docker inspect -f '{{index .RepoDigests 0}}' <image>` retrieves the repo digest used by shape ①.
 
 ---
 
