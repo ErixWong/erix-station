@@ -747,146 +747,146 @@ Writer = only `portal/src/system-metrics.js` (`writeSample`, writing both tables
 Cases: `portal/test/system-metrics.test.js`; "a fresh database runs through + replay is idempotent" lives in `portal/test/migrate-fresh-db.test.js`.
 
 
-### 1.35 `system_metrics_disks` — 同一拍里的逐盘行（issue #650，migration 0044）
+### 1.35 `system_metrics_disks` — per-disk rows within the same tick (issue #650, migration 0044)
 
-**表用途**：一行 = **一块物理盘（一个文件系统）在一拍里的读数**。`sampled_at` 是 FK →
-`system_metrics (sampled_at)` 且 **`ON DELETE CASCADE`**（保留期清理只删主表，磁盘行跟着走 ⇒
-只有一句 `DELETE`，不会出现「主表清了、磁盘表还在堆」的半于状态）。
+**Table purpose**: one row = **one physical disk (one filesystem) and its readings within one tick**. `sampled_at` is a FK →
+`system_metrics (sampled_at)` with **`ON DELETE CASCADE`** (retention cleanup deletes only the main table, disk rows follow along ⇒
+there is only one `DELETE` statement, so the half-done state of "main table purged, disk table still piling up" cannot occur).
 
-**主键是 `(sampled_at, device)`，不是 `(sampled_at, path)`**——这是本表存在的语义：
-同一个文件系统上 bind 了多个路径时，`statfs` 的结果**完全相同**（它们本来就是同一个盘），
-按 path 当键会让面板出现「三行一模一样的 937G」，还会让「已监控 N 个文件系统」的 N 变成谎。所以
-写侧按设备去重（`diskRows()`）：`/proc/mounts` → 只留**真块设备**（`REAL_BLOCK_DEVICE_PREFIXES`，
-并排除 `/dev/loop*`、`/dev/ram*`、`/dev/zram*` 这类伪设备）→ 同设备多路径取**最短 path**
-（最短 = 最接近挂载根，面板上给人看的那一行要的是挂载点而不是某个嵌套 bind）。
+**The primary key is `(sampled_at, device)`, not `(sampled_at, path)`** — this is the very semantics this table exists for:
+when several paths are bind-mounted onto the same filesystem, the `statfs` results are **identical** (they are the same disk to begin with),
+keying by path would put "three identical 937G rows" on the panel, and would turn the N in "N filesystems monitored" into a lie. So the
+write side deduplicates by device (`diskRows()`): `/proc/mounts` → keep only **real block devices** (`REAL_BLOCK_DEVICE_PREFIXES`,
+and exclude pseudo-devices such as `/dev/loop*`, `/dev/ram*`, `/dev/zram*`) → for several paths on one device, take the **shortest path**
+(shortest = closest to the mount root; the row a human reads on the panel should be the mount point, not some nested bind).
 
-| 列 | 语义 |
+| Column | Semantics |
 |---|---|
-| `device text` | `/proc/mounts` 的**来源设备**——bind mount 下报的是**宿主**设备（实测），所以它能当「同一块盘」的身份证。挂载表**先过 `isRealBlockDevice()`**：只留 `/dev/sd*`、`/dev/nvme*`、`/dev/vd*`、`/dev/mapper/*`、`/dev/md*` 五族，并再挡一遍 `/dev/loop*`/`ram*`/`zram*`。前缀匹配不到（典型：容器里的 `/` 是 overlay，source 不是 `/dev/`）⇒ `device='unknown'`、`fs='unknown'`，**这一行仍然出**（只是说不清它是谁） |
-| `path text` | 容器内**被 `statfs` 的那个路径**（来自 `SYSTEM_METRICS_DISK_PATHS`，同设备取最短，等长再按字典序⇒ 确定性）。它是展示用的引用，**不是键**——换一条 env 路径不会换一行历史 |
-| `fs text` | `ext4` / `overlay` / `xfs` …，直接透传 mounts 表的 fstype |
-| `total_bytes` / `used_bytes` / `avail_bytes bigint` | `statfs` 的 `df` 口径：`total = blocks*bsize`、`used = total - bfree*bsize`、`avail = bavail*bsize`（**拿 `bavail` 当 free 去算 used** 会把 root 预留那几十 G 算成「没人用」，与 `df -h` 差一截）；四个源字段任何一个缺失 ⇒ 整行不写（`NOT NULL` 三列不能写「不知道」），该路径落到 `diskUnreadable`；usedPct 在 API 层现算，表里不存百分比 |
+| `device text` | the **source device** from `/proc/mounts` — under a bind mount it reports the **host** device (measured in practice), so it can serve as the identity of "the same disk". The mount table **first goes through `isRealBlockDevice()`**: keep only the five families `/dev/sd*`, `/dev/nvme*`, `/dev/vd*`, `/dev/mapper/*`, `/dev/md*`, and block `/dev/loop*`/`ram*`/`zram*` once more. If no prefix matches (typical: `/` inside a container is overlay, whose source is not `/dev/`) ⇒ `device='unknown'`, `fs='unknown'`, **this row is still emitted** (it just cannot say who it is) |
+| `path text` | **the path that `statfs` is called on** inside the container (from `SYSTEM_METRICS_DISK_PATHS`; for one device the shortest is taken, ties broken lexicographically ⇒ deterministic). It is a display reference, **not a key** — changing an env path does not change a row of history |
+| `fs text` | `ext4` / `overlay` / `xfs` …, passed through verbatim from the fstype of the mounts table |
+| `total_bytes` / `used_bytes` / `avail_bytes bigint` | `statfs` in the `df` convention: `total = blocks*bsize`, `used = total - bfree*bsize`, `avail = bavail*bsize` (**using `bavail` as free to compute used** would count the tens of G reserved for root as "nobody is using them", landing a span away from `df -h`); if any of the four source fields is missing ⇒ the whole row is not written (the three `NOT NULL` columns cannot store "unknown"), and that path falls into `diskUnreadable`; usedPct is computed on the fly at the API layer, the table stores no percentage |
 
-**边界（写进数据层而不是只写进面板）**：未挂进 portal 容器的盘**不会自动出现在这里**——容器看不见
-宿主挂载表，能 `statfs` 的只有 `SYSTEM_METRICS_DISK_PATHS` 里写了、且容器内真实存在的路径。
-配了但读不到的路径不会静默消失：它进 `latest.diskUnreadable[]`（带 `reason`）露面，只是**不落库**
-（一行读不到字节数的磁盘行在历史图上只会变成贴底的假线）。
+**Boundary (written into the data layer, not only into the panel)**: a disk not mounted into the portal container **does not automatically show up here** — the container cannot see
+the host's mount table; the only paths it can `statfs` are those listed in `SYSTEM_METRICS_DISK_PATHS` that really exist inside the container.
+A configured path that cannot be read does not vanish silently: it surfaces in `latest.diskUnreadable[]` (with `reason`), it simply **is not persisted**
+(a disk row with no readable byte counts would only become a fake floor-hugging line on the history chart).
 
-写入方与 §1.34 同一处（`disksInsertSql()` 的多值 `INSERT … ON CONFLICT (sampled_at, device) DO NOTHING`，
-与主表那一行共用同一个写事务）。**读侧自 #814 起不再是空**：新增 `seriesDisksSql()`（`portal/src/system-metrics.js`）
-在本表上做「桶 × 设备」分桶查询（`GROUP BY 1, 2` + `min(path)`），经 `queryDiskSeries()` 按设备归组后由
-`docs/api/portal.md` §4.20 的 `series.disks[]` 下发 ⇒ 本表从「只写不读」变成**有历史读面**（窗口与桶宽与
-§1.34 的主序列查询完全同一对参数，两张图共用一条时间轴）。
+The writer is the same place as §1.34 (`disksInsertSql()`'s multi-row `INSERT … ON CONFLICT (sampled_at, device) DO NOTHING`,
+sharing the same write transaction as that main-table row). **The read side is no longer empty since #814**: `seriesDisksSql()` (`portal/src/system-metrics.js`)
+was added, doing a "bucket × device" bucketed query on this table (`GROUP BY 1, 2` + `min(path)`); after `queryDiskSeries()` groups it by device it is
+served as `series.disks[]` in `docs/api/portal.md` §4.20 ⇒ this table went from "written but never read" to **having a historical read surface** (the window and the bucket width are
+exactly the same pair of parameters as the main-series query of §1.34; the two charts share one time axis).
 
-### 1.36 `fde_onboarding` — FDE 开户编排状态（issue #111，migration 0012）
+### 1.36 `fde_onboarding` — FDE onboarding orchestration state (issue #111, migration 0012)
 
-**用途**：一次 FDE 开户的分步进度落库（每 FDE 一行，主键即 `fde_id`）。
-编排可中断可续，进程重启后照本表接着推。
+**Purpose**: the step-by-step progress of one FDE onboarding run persisted to the DB (one row per FDE, the primary key is `fde_id`).
+The orchestration is interruptible and resumable; after a process restart it keeps advancing according to this table.
 
-**列定义**：
+**Column definitions**:
 
-| 列 | 类型 | 约束 | 说明 |
+| Column | Type | Constraint | Notes |
 |---|---|---|---|
-| `fde_id` | `uuid` | `PRIMARY KEY`，`REFERENCES users(id) ON DELETE CASCADE` | 每 FDE 一行，与 `users` 同生共死 |
-| `state` | `text` | `NOT NULL DEFAULT 'pending'`，`CHECK (state IN ('pending','running','awaiting_credential','done','failed'))` | 编排状态机（见下） |
-| `steps` | `jsonb` | `NOT NULL DEFAULT '{}'` | 各步进度快照 |
-| `last_error` | `text` | 可空 | 最近一次失败原因 |
-| `attempt` | `int` | `NOT NULL DEFAULT 0` | 重试次数 |
-| `created_at` / `updated_at` | `timestamptz` | `NOT NULL DEFAULT now()` | 建 / 更时刻 |
+| `fde_id` | `uuid` | `PRIMARY KEY`, `REFERENCES users(id) ON DELETE CASCADE` | one row per FDE, living and dying with `users` |
+| `state` | `text` | `NOT NULL DEFAULT 'pending'`, `CHECK (state IN ('pending','running','awaiting_credential','done','failed'))` | the orchestration state machine (see below) |
+| `steps` | `jsonb` | `NOT NULL DEFAULT '{}'` | a snapshot of each step's progress |
+| `last_error` | `text` | nullable | the reason of the most recent failure |
+| `attempt` | `int` | `NOT NULL DEFAULT 0` | retry count |
+| `created_at` / `updated_at` | `timestamptz` | `NOT NULL DEFAULT now()` | creation / update time |
 
-**值域 / 状态机**：`state` 五值枚举由 `CHECK` 钉住（`pending` / `running` / `awaiting_credential` / `done` / `failed`）；典型推进 `pending → running → done`，失败 ⇒ `failed`，需人工写 PAT 时经 `awaiting_credential`——转换由应用层执行。
+**Value domain / state machine**: the five-value `state` enum is pinned by a `CHECK` (`pending` / `running` / `awaiting_credential` / `done` / `failed`); the typical progression is `pending → running → done`, failure ⇒ `failed`, and when a human has to write the PAT it goes through `awaiting_credential` — the transitions are enforced by the application layer.
 
-**谁写谁读**：写 = `portal/src/onboarding.js`（编排推进）；读 = `portal/src/admin.js`（管理台开户进度）。
+**Who writes, who reads**: write = `portal/src/onboarding.js` (orchestration advancement); read = `portal/src/admin.js` (admin-console onboarding progress).
 
-### 1.37 `port_observations` — 容器端口占用观测（issue #246，migration 0022）
+### 1.37 `port_observations` — container port occupancy observations (issue #246, migration 0022)
 
-**用途**：agentd 心跳上报「容器里哪个进程在听哪个端口」的观测行，供端口分配与路由漂移对账。
+**Purpose**: observation rows reported by the agentd heartbeat about "which process in the container is listening on which port", used to reconcile port allocation against route drift.
 
-**列定义**：
+**Column definitions**:
 
-| 列 | 类型 | 约束 | 说明 |
+| Column | Type | Constraint | Notes |
 |---|---|---|---|
-| `id` | `uuid` | `PRIMARY KEY DEFAULT gen_random_uuid()` | 观测行 id |
-| `fde_id` | `uuid` | `NOT NULL REFERENCES users(id)` | = `containers.user_id`，冗余一份供按 FDE 直查 |
-| `container_id` | `uuid` | `NOT NULL REFERENCES containers(id) ON DELETE CASCADE` | 观测来自哪台容器（重建后随旧心跳级联清除） |
-| `port` | `int` | `NOT NULL CHECK (port BETWEEN 1 AND 65535)` | 监听端口 |
-| `pid` | `int` | 可空 | 进程号 |
-| `cwd` | `text` | 可空 | 进程工作目录（`~/projects/<name>` 下相对形，容器外进程留绝对路径） |
-| `cmd` | `text` | 可空 | cmdline 摘要（截断），分辨「是哪个 dev server」 |
-| `branch` | `text` | 可空 | `cwd` 处 `.git/HEAD` 指向的分支（尽力而为，detached / 非仓库为 NULL） |
-| `proc_started_at` | `timestamptz` | 可空 | 进程启动时刻（`/proc/<pid>/stat` 换算） |
-| `observed_at` | `timestamptz` | `NOT NULL DEFAULT now()` | 最后一次采样到它的时刻（新鲜度窗口读侧判定） |
-| `created_at` | `timestamptz` | `NOT NULL DEFAULT now()` | 建行时刻 |
+| `id` | `uuid` | `PRIMARY KEY DEFAULT gen_random_uuid()` | observation row id |
+| `fde_id` | `uuid` | `NOT NULL REFERENCES users(id)` | = `containers.user_id`, kept redundantly so it can be queried directly by FDE |
+| `container_id` | `uuid` | `NOT NULL REFERENCES containers(id) ON DELETE CASCADE` | which container the observation came from (after a rebuild it is cascade-cleared together with the old heartbeats) |
+| `port` | `int` | `NOT NULL CHECK (port BETWEEN 1 AND 65535)` | the listening port |
+| `pid` | `int` | nullable | process id |
+| `cwd` | `text` | nullable | the process working directory (relative form under `~/projects/<name>`; processes outside the container keep the absolute path) |
+| `cmd` | `text` | nullable | cmdline digest (truncated), to tell "which dev server" it is |
+| `branch` | `text` | nullable | the branch pointed at by `.git/HEAD` at `cwd` (best effort; detached / non-repository is NULL) |
+| `proc_started_at` | `timestamptz` | nullable | when the process started (converted from `/proc/<pid>/stat`) |
+| `observed_at` | `timestamptz` | `NOT NULL DEFAULT now()` | the last moment it was sampled (the freshness window is decided on the read side) |
+| `created_at` | `timestamptz` | `NOT NULL DEFAULT now()` | row creation time |
 
-**值域 / 状态机**：`port ∈ [1, 65535]`；无状态机（观测流，新鲜度由读侧按 `observed_at` 判）。
+**Value domain / state machine**: `port ∈ [1, 65535]`; no state machine (an observation stream; freshness is judged by the read side from `observed_at`).
 
-**谁写谁读**：写 = `portal/src/portalloc.js` / `portal/src/materializer.js`（心跳落观测）；读 = `portal/src/routesdrift.js`（路由漂移对账）。
+**Who writes, who reads**: write = `portal/src/portalloc.js` / `portal/src/materializer.js` (the heartbeat lands observations); read = `portal/src/routesdrift.js` (route-drift reconciliation).
 
-### 1.38 `preview_miss_stats` — 预览未命中的按天计数（issue #366，migration 0023）
+### 1.38 `preview_miss_stats` — per-day counts of preview misses (issue #366, migration 0023)
 
-**用途**：记录预览里「点了但不该被预览」的文件类型，按 `(kind, ext, day)` 聚合，回答「哪类文件在被点」。
+**Purpose**: records the file types in the preview that were "clicked but should not have been previewed", aggregated by `(kind, ext, day)`, answering "which kinds of files are being clicked".
 
-**列定义**：
+**Column definitions**:
 
-| 列 | 类型 | 约束 | 说明 |
+| Column | Type | Constraint | Notes |
 |---|---|---|---|
-| `kind` | `text` | `NOT NULL CHECK (kind IN ('binary', 'too_large'))` | `binary` = 415 `unsupported_file_type`；`too_large` = 413 `file_too_large` |
-| `ext` | `text` | `NOT NULL` | 归一化小写扩展名（无点；无扩展名 / 不可识别为 `''`） |
-| `day` | `date` | `NOT NULL` | 按天聚合（写侧 `current_date` 归一） |
-| `hits` | `bigint` | `NOT NULL DEFAULT 0` | 当日命中数 |
-| `last_user_id` | `uuid` | `REFERENCES users(id) ON DELETE SET NULL` | 当日最后一次点击者（注销不挡计数） |
-| `created_at` / `last_seen_at` | `timestamptz` | `NOT NULL DEFAULT now()` | 建行 / 最近见到时刻 |
+| `kind` | `text` | `NOT NULL CHECK (kind IN ('binary', 'too_large'))` | `binary` = 415 `unsupported_file_type`; `too_large` = 413 `file_too_large` |
+| `ext` | `text` | `NOT NULL` | normalized lowercase extension (no dot; no extension / unrecognizable is `''`) |
+| `day` | `date` | `NOT NULL` | aggregated per day (normalized by `current_date` on the write side) |
+| `hits` | `bigint` | `NOT NULL DEFAULT 0` | hit count for that day |
+| `last_user_id` | `uuid` | `REFERENCES users(id) ON DELETE SET NULL` | who clicked last that day (account deletion does not block the counting) |
+| `created_at` / `last_seen_at` | `timestamptz` | `NOT NULL DEFAULT now()` | row creation / most recently seen time |
 
-主键：`PRIMARY KEY (kind, ext, day)`。
+Primary key: `PRIMARY KEY (kind, ext, day)`.
 
-**值域 / 状态机**：`kind` 二值 `binary` / `too_large`；`ext` 允许 `''`。无状态机。
+**Value domain / state machine**: `kind` is two-valued, `binary` / `too_large`; `ext` allows `''`. No state machine.
 
-**谁写谁读**：写 = `portal/src/previewmiss.js`（点中即按 `(kind, ext, day)` 累加 `hits`）；读 = 管理台按窗口求和。
+**Who writes, who reads**: write = `portal/src/previewmiss.js` (a click increments `hits` for its `(kind, ext, day)`); read = the admin console summing over a window.
 
-### 1.39 `upload_settings` — 文件上传大小上限（单行表）（issue #485，migration 0036）
+### 1.39 `upload_settings` — file upload size limit (single-row table) (issue #485, migration 0036)
 
-**用途**：全站「单文件上限（字节）」的 DB 真相；单行表（`id` 恒为 1）。
+**Purpose**: the DB source of truth for the site-wide "per-file limit (bytes)"; a single-row table (`id` is always 1).
 
-**列定义**：
+**Column definitions**:
 
-| 列 | 类型 | 约束 | 说明 |
+| Column | Type | Constraint | Notes |
 |---|---|---|---|
-| `id` | `int` | `PRIMARY KEY DEFAULT 1 CHECK (id = 1)` | 单行表哨兵 |
-| `max_file_bytes` | `bigint` | `NOT NULL CHECK (max_file_bytes > 0)` | 单文件上限（字节）；产品区间 1 MiB–1 GiB 由写侧校验 |
-| `updated_at` | `timestamptz` | `NOT NULL DEFAULT now()` | 改时刻 |
-| `updated_by` | `uuid` | 可空 | 改动人 |
+| `id` | `int` | `PRIMARY KEY DEFAULT 1 CHECK (id = 1)` | single-row-table sentinel |
+| `max_file_bytes` | `bigint` | `NOT NULL CHECK (max_file_bytes > 0)` | per-file limit (bytes); the product range 1 MiB–1 GiB is validated on the write side |
+| `updated_at` | `timestamptz` | `NOT NULL DEFAULT now()` | time of the change |
+| `updated_by` | `uuid` | nullable | who made the change |
 
-**值域 / 状态机**：`max_file_bytes > 0` 是 DB 事实；产品区间 `[1 MiB, 1 GiB]` 交写侧。无状态机。
+**Value domain / state machine**: `max_file_bytes > 0` is a DB fact; the product range `[1 MiB, 1 GiB]` is left to the write side. No state machine.
 
-**谁写谁读**：写 = `portal/src/upload-settings.js`（管理台改）；读 = `portal/src/http.js` / `portal/src/config.js`（上传校验取上限）。
+**Who writes, who reads**: write = `portal/src/upload-settings.js` (changed from the admin console); read = `portal/src/http.js` / `portal/src/config.js` (upload validation reads the limit).
 
-### 1.40 `notifications` — 宏事件通知（铃铛）（issue #526，migration 0037）
+### 1.40 `notifications` — macro-event notifications (bell) (issue #526, migration 0037)
 
-**用途**：宏事件「谁该被通知、读没读」的落库；面板铃铛与模板软删判定都读它。
+**Purpose**: the persisted record of macro events' "who should be notified, and whether they read it"; both the panel bell and the template soft-delete decision read it.
 
-**列定义**：
+**Column definitions**:
 
-| 列 | 类型 | 约束 | 说明 |
+| Column | Type | Constraint | Notes |
 |---|---|---|---|
-| `id` | `VARCHAR(32)` | `PRIMARY KEY` | 站内短 id，应用侧生成（见 `notifications.js`） |
-| `user_id` | `uuid` | `NOT NULL REFERENCES users(id)` | 收件人 |
-| `macro_run_id` | `uuid` | `REFERENCES macro_runs(id) ON DELETE SET NULL` | 关联的宏执行 |
-| `severity` | `text` | `NOT NULL DEFAULT 'info' CHECK (severity IN ('info', 'error'))` | 严重级 |
-| `title` | `text` | `NOT NULL CHECK (btrim(title) <> '')` | 标题（不许空白）。**入库的成品句子 = 回退面**：新行同时带下面两列，老行只有这一列 ⇒ 读侧照旧原样显示 |
-| `title_key` | `text` | 可空（迁移 `0049`，issue #850） | 标题的 **i18n 键**（例 `notifications.macroExpired`），不是成品句子——写侧常常是**调度器**（没有人、没有请求、没有语言）。`NULL` = 「这条没键，请照旧用 `title`」。值域（键必须在前端 locales 登记）是**策略**，由读侧 `te()` 兜底挡，不写 DB CHECK（同 `0048` 分层） |
-| `title_params` | `jsonb` | 可空（迁移 `0049`，issue #850） | 填 `title_key` 里占位符的参数（例 `{"name":"每日巡检"}`）。只在有键时有意义；无参数（如 `notifications.reviewUnavailable`）⇒ `NULL` |
-| `body` | `text` | `NOT NULL DEFAULT ''` | 正文 |
-| `read_at` | `timestamptz` | 可空 | `NULL` = 未读；已读时刻应用侧写 |
-| `created_at` | `timestamptz` | `NOT NULL` | 生成时刻（应用侧写，无默认） |
+| `id` | `VARCHAR(32)` | `PRIMARY KEY` | site-internal short id, generated on the application side (see `notifications.js`) |
+| `user_id` | `uuid` | `NOT NULL REFERENCES users(id)` | the recipient |
+| `macro_run_id` | `uuid` | `REFERENCES macro_runs(id) ON DELETE SET NULL` | the associated macro run |
+| `severity` | `text` | `NOT NULL DEFAULT 'info' CHECK (severity IN ('info', 'error'))` | severity level |
+| `title` | `text` | `NOT NULL CHECK (btrim(title) <> '')` | the title (whitespace-only is not allowed). **The finished sentence stored in the DB = the fallback surface**: a new row also carries the two columns below, an old row has only this one ⇒ the read side displays it verbatim as before |
+| `title_key` | `text` | nullable (migration `0049`, issue #850) | the title's **i18n key** (example: `notifications.macroExpired`), not a finished sentence — the writer is often **the scheduler** (no person, no request, no language). `NULL` = "this row has no key, please keep using `title`". The value domain (keys must be registered in the frontend locales) is **policy**, caught by the read side's `te()` fallback; no DB CHECK is written for it (same layering as `0048`) |
+| `title_params` | `jsonb` | nullable (migration `0049`, issue #850) | the parameters that fill the placeholders inside `title_key` (example: `{"name":"Daily inspection"}`). Only meaningful when a key exists; no parameters (e.g. `notifications.reviewUnavailable`) ⇒ `NULL` |
+| `body` | `text` | `NOT NULL DEFAULT ''` | the body text |
+| `read_at` | `timestamptz` | nullable | `NULL` = unread; the read time is written on the application side |
+| `created_at` | `timestamptz` | `NOT NULL` | generation time (written on the application side, no default) |
 
-索引：`(user_id, created_at DESC)`（翻页主路径）+ partial `(user_id) WHERE read_at IS NULL`（未读计数）。
+Indexes: `(user_id, created_at DESC)` (the main pagination path) + a partial `(user_id) WHERE read_at IS NULL` (the unread count).
 
-**值域 / 状态机**：`severity ∈ {info, error}`；`read_at` `NULL`=未读 / 非 `NULL`=已读（两态）。⚠ 表与读侧 API 已落地，**不等于通知调度 / 派发全量实现**。
+**Value domain / state machine**: `severity ∈ {info, error}`; `read_at` `NULL` = unread / non-`NULL` = read (two states). ⚠ The table and the read-side API have landed, which does **not** mean notification scheduling / dispatch is fully implemented.
 
-**谁写谁读**：写 = 宏事件生成侧（`notifications.js` / `macroRoutes`）；读 = `portal/src/http.js`（`GET /api/notifications`、`/api/notifications/unread-count`、`/api/notifications/:id/read`）。
+**Who writes, who reads**: write = the macro-event generating side (`notifications.js` / `macroRoutes`); read = `portal/src/http.js` (`GET /api/notifications`, `/api/notifications/unread-count`, `/api/notifications/:id/read`).
 
-**标题的语言（#850）**：`title_key`/`title_params` 由**读侧按读者当前语言渲染**（`portal/frontend/src/components/MacroBell.vue`，
-键未登记则退回 `title`）；两列在 API 响应里**可选出现**（缺席就不带该键，不给 `null` 壳）⇒ 存量行为逐字不变。契约补记 ⇒ `docs/api/portal.md` §4.23。
+**The language of the title (#850)**: `title_key`/`title_params` are **rendered on the read side in the reader's current language** (`portal/frontend/src/components/MacroBell.vue`,
+and if a key is not registered it falls back to `title`); the two columns **may appear optionally** in the API response (when absent the key is simply not carried, no `null` shell) ⇒ existing behavior stays verbatim unchanged. Contract addendum ⇒ `docs/api/portal.md` §4.23.
 
 ### 1.41 `capability_items` — 能力市场条目（skill / mcp）（issue #595，migration 0039）
 
