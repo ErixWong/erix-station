@@ -29,13 +29,18 @@ export const COMPACT_CONTEXT_KEYS = Object.freeze([
   'maxPriorSummaryBytes', 'maxSummaryTokens',
   // 引擎自己在 budget.js:81-91 读的宿主上下文键（漏一个就是把合法配置打成错）
   'toolContext', 'expert', 'user', 'session', 'requestId',
-  // 工单 261204-09（erix-agent 0.35/0.36 的 recall 能力）：引擎从 `config.folding.context` 读这六个键
-  //   （逐字核对 orchestrator.js:2068-2081 的 `context?.recallXxx === undefined ? {} : {…}`），
-  //   本站走**直连 runToolLoop**、不经装配口 ⇒ 不补进白名单就会被 `assertCompactContext` 当非法键拒掉。
+  // 工单 261204-09（erix-agent 0.35/0.36 的 recall 能力）：引擎从 `config.folding.context` 读的键
+  //   本站只白名单**五个**（逐字核对 orchestrator.js:2068-2081 的 `context?.recallXxx === undefined ? {} : {…}`），
+  //   本站走**直连 runToolLoop**、不经装配口 ⇒ 要传的键不补进白名单就会被 `assertCompactContext` 当非法键拒掉。
   //   拼写以 orchestrator.js 现读为准（非工单抄件）；`recallScanOnly` **不在列**（261202-13 的测量开关，
   //   引擎明确「不透传进宿主配置面」，接进来只会诱使误开一条已知更差的路）。
+  //   工单 261204-12：引擎还读第六个（回忆子代理「单次调用做几次工具检索」那一档），本站**不传**它
+  //   ⇒ 两个白名单都不留这个键名。理由浓缩（全文见 runner/worker.js `#392:context-strategy` 段）：
+  //   它是策略参数不是运维参数；portal 那边没有到 runner 的下发线（假旋钮比不露更糟）；不是好成本
+  //   杠杆（收 2 次只省 20% 请求）；旧默认无测量支撑。⇒ 走引擎缺省 6，缺省 ⇒ 一次 recall_ask
+  //   至多 10 次模型请求。本行是「本站会传的键」的契约集，留着一个永不传的键就是假账。
   'recallTimeoutMs', 'recallContextWindowTokens', 'recallProtocol',
-  'recallSubagentMaxToolCalls', 'recallSubagentBudgetTokens', 'recallSliceTokens',
+  'recallSubagentBudgetTokens', 'recallSliceTokens',
 ]);
 
 /** `recallProtocol` 的合法枚举（引擎 recall-ask.js:165：缺省=subagent；唯一显式值 `"pointers"`=旧一次性路）。 */
@@ -50,9 +55,10 @@ export const COMPACT_POSITIVE_INT_KEYS = Object.freeze([
   'summarizerTimeoutMs', 'summarizerBudgetMs', 'maxSummarizerInputBytes',
   'maxPriorSummaryBytes', 'maxSummaryTokens', 'budgetTokens', 'keepRounds',
   'maxFoldedPayloadBytes', 'maxFoldedFactsBytes',
-  // recall 的五个数值旋钮（同「安全正整数」口径；`recallProtocol` 是字符串枚举，**不在这里**，见上）
+  // recall 的四个数值旋钮（同「安全正整数」口径；`recallProtocol` 是字符串枚举，**不在这里**，见上；
+  //   子代理工具调用上限那一档本站不传 ⇒ 与上面同一个理由，两个白名单都不留它）
   'recallTimeoutMs', 'recallContextWindowTokens',
-  'recallSubagentMaxToolCalls', 'recallSubagentBudgetTokens', 'recallSliceTokens',
+  'recallSubagentBudgetTokens', 'recallSliceTokens',
 ]);
 
 const KEY_SET = new Set(COMPACT_CONTEXT_KEYS);

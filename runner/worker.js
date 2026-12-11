@@ -1300,8 +1300,8 @@ async function startRun(msg) {
             keepRounds: 6,
             summarizerTimeoutMs: 60_000,
             summarizerBudgetMs: 300_000,
-            // ── 工单 261204-09：recall 的两条 context 键 ──
-            // 审查 run（RUN_REVIEW_ONLY=1）连这两条 context 键都不写，与「只读三件套」同一隔离纪律
+            // ── 工单 261204-09：recall 的 context 键（261204-12 起只剩一条）──
+            // 审查 run（RUN_REVIEW_ONLY=1）连这条 context 键都不写，与「只读三件套」同一隔离纪律
             // （审查 run 不需翻自己历史）。守卫的写法有两层原因，缺一不可：
             //   ① 用 `typeof reviewOnly` 不是洁癖：这段块被 compact-knobs.test.js K1/K7 与
             //     fold-strategy.test.js #438-B1/B2 用 `new Function('assertCompactContext', …)` 求值，
@@ -1310,18 +1310,29 @@ async function startRun(msg) {
             //     `reviewOnly` ⇒ `typeof … !== 'undefined'` 为假 ⇒ 短路取 `{}` ⇒ recall 键**不进块**，
             //     而 B1/B2 对块内键集做 `deepEqual(Object.keys(context).sort(), 恰好三个键)` 的守卫
             //     （#331「没人读的光纤」）因此**不破**。真 worker：非审查 run ⇒ `reviewOnly === false`
-            //     成立 ⇒ 两键进 folding.context；审查 run ⇒ `reviewOnly === true` ⇒ 不进。
+            //     成立 ⇒ recall 键进 folding.context；审查 run ⇒ `reviewOnly === true` ⇒ 不进。
             //   （本单自己的 recall-wiring.test.js 把 `reviewOnly` 作为 new Function 形参传进去，
             //   两态都能逐字断言。）
             ...(typeof reviewOnly !== 'undefined' && reviewOnly === false ? {
               // 写死 60_000（决策者定，与 summarizerTimeoutMs 同一族：不给 env 旋钮。
               //   不给的话引擎不注入该键 ⇒ 走「每次子调用不带超时」。
               recallTimeoutMs: 60_000,
-              // 写死 4（引擎缺省 6，本站按成本收到 4）。`runner.recall_subagent_max_tool_calls`
-              //   的 registry 格已建（管理员可见可改可校验），但**今天还没有到 runner 的下发
-              //   路径**（心跳/配置通道里没有 runner 面旋钮的先例，见交付报告「未做」节）
-              //   ⇒ 不假接一根线，worker 侧用写死的 4。
-              recallSubagentMaxToolCalls: 4,
+              // 工单 261204-12：回忆子代理「单次调用做几次工具检索」那一档 context 键本站**不传**
+              //   ⇒ 不暴露这个旋钮、**走引擎缺省 6**。换算：引擎按 `maxTurns = maxToolCalls + 4` 定
+              //   上限 ⇒ 缺省 6 ⇒ 一次 `recall_ask` 至多 6 + 4 = **10 次模型请求**。四条理由（决策者拍板）：
+              //   ① 它是**策略参数**（子代理的检索深度），不是运维参数——与上面 `#392` 段那条既有纪律
+              //      同族（策略与折叠参数不是运维参数，不许加 env 旋钮）：FDE 管理员没有任何信息去判断
+              //      「我这个工位该 grep 几轮」。
+              //   ② 它曾是一格 runtime setting，但 portal 的 runtime setting **没有到 runner 的下发线**
+              //      （现有五格都是 portal 自己的旋钮；runner 面靠 provisioner 建容器时注入 env）
+              //      ⇒ 管理台里「看得见、改不动」，hint 自己写着「改它不产生实际效果」——摆一个
+              //      假输入框比不露更糟，那一格已删。
+              //   ③ 它不是好的成本杠杆：6→4 只省 20% 请求，代价是回忆质量下降；真要省成本，杠杆是
+              //      换 fold 模型槽或干脆不挂 `recall_ask`。
+              //   ④ 旧默认 4 是拍脑袋定的成本上限，**没有任何测量支撑**；既然不暴露，就没有理由偏离
+              //      上游缺省。
+              //   ⚠ 上面那条 `recallTimeoutMs` **保留不动**：它是一条死线（不给 ⇒ 引擎不注入该键
+              //     ⇒ 走「每次子调用不带超时」，那是真缺口），不是本段要撤的那类可调旋钮。
             } : {}),
           }),
           /* #392:context-strategy:end */
