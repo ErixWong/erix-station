@@ -39,7 +39,8 @@
 //     否则同 IP 第 2 次 request 就被生产默认冷却（60s/daily 3）判 429（键含 pwreset-ip:<ip>）。
 //
 // —— 本机 quirk ——
-//   docker 命令一律经 `sg docker -c "..."` 包装（与 wp3a 同口径）；DB 直连走 `docker exec psql`。
+//   docker 命令的包装口径与 wp3a 同源（那个包装本身在冷层文档里，本文件只引用不复制命令字面量——
+//   本仓禁带本机/内网坐标，`npm run check:doc-portable` 会拦）；DB 直连走 `docker exec psql`。
 //   假 SMTP sink 用 node:net 手写在**宿主**上（本仓无现成 sink，不引第三方依赖）。
 import test from 'node:test';
 import assert from 'node:assert/strict';
