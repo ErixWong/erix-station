@@ -419,17 +419,17 @@ The standing "**a skip does not count as green**" gate: `scripts/check-required-
 
 ---
 
-## 5. GHCR 为什么免费、以及退路
+## 5. Why GHCR is free, and the fallback path
 
-- 原文依据：GitHub Docs 对 **container packages** 的存储与带宽写的是 **"currently free of charge"**
-  （政策变化会提前 **≥1 个月**通知）；收费的是通用 Packages 配额（Actions cache/artifacts + 非容器包），
-  即 §4 里那个 500MB。我们推的三类都是 **container image** ⇒ 落在免费侧。
-- **退路**：一旦开始计费，改推本机自托管 **`registry:2`**（数据目录按全局约定放 `/docker/registry`），
-  compose 的 `FDE_IMAGE` / `STATION_PORTAL_IMAGE` / `STATION_DOCKER_PROXY_IMAGE` 换成
-  `127.0.0.1:<port>/...@sha256:<digest>`（或 `registry:5000/...`，`portal/src/config.js:176-191` 的
-  registry host 判定接受带端口的 host；旧坐标 `:104-114` 已过期——那段现在全是 cookie 属性）。
-  **代价**：GitHub Actions **推不进 NAT 后的本机**（没有到本机的入站通道）⇒ 届时**构建也回本机**，
-  CI 退回「只跑门禁」，镜像构建/推送改成本机脚本 + 同一个 digest 清单口径。
+- Basis in the source: what GitHub Docs write about storage and bandwidth for **container packages** is "currently free of charge"
+  (a policy change comes with **≥1 month** notice); what is billed is the general Packages quota (Actions cache/artifacts + non-container packages),
+  i.e. the 500MB from §4. All three kinds we push are **container images** ⇒ they land on the free side.
+- **Fallback**: once billing starts, push instead to a self-hosted **`registry:2`** on this machine (data directory placed at `/docker/registry` per the global convention),
+  and change compose's `FDE_IMAGE` / `STATION_PORTAL_IMAGE` / `STATION_DOCKER_PROXY_IMAGE` to
+  `127.0.0.1:<port>/...@sha256:<digest>` (or `registry:5000/...`; the registry host detection at `portal/src/config.js:176-191`
+  accepts a host that carries a port; the old coordinate `:104-114` is stale — that block is now entirely cookie attributes).
+  **The cost**: GitHub Actions **cannot push into a NAT-ed local machine** (there is no inbound channel to this machine) ⇒ at that point **the build moves back to this machine as well**,
+  CI falls back to "run only the gates", and image build/push becomes a local script + the very same digest-list format.
 
 ---
 
