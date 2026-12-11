@@ -3,7 +3,7 @@
 // GET /api/files/tree?cwd=&path= 懒加载单层列表——初始只有根一层，点某目录项展开下一层；
 // 不跨刷新记忆，reload()（↻ 按钮路径）后回到全折叠；切换 cwd 时树自动归位。
 // 根 = 选中目录（= 会话 cwd = jail root，三锚合一）；P6（issue #84）：文件节点点击 emit
-// file-click（相对路径），由 SidebarPanel 打开 FilePreviewModal；目录节点维持折叠语义不变。
+// file-click（相对路径），由 SidebarPanel 打开 FilePreviewPanel；目录节点维持折叠语义不变。
 import { computed, ref, shallowReactive, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { api, ApiError } from '../api';

@@ -1,5 +1,11 @@
 <script setup lang="ts">
-// 文件预览 modal（issue #84 P6 第一版；#366 P0/P1/P2 扩通道）：目录树文件节点点击 → 本 modal。
+// 文件预览面板（issue #84 P6 第一版；#366 P0/P1/P2 扩通道；#1041 由居中 modal 改成右侧面板）：
+// 目录树文件节点点击 → 本面板。**形态两档**：
+//   桌面 ≥768px —— <main> 内消息 <section> 的**兄弟**（inline 面板）：宽度 md:w-[42rem]（**可被压缩**，配合消息区的 md:min-w-[24rem] 保证消息流恒留 ≥24rem）、
+//                  满高、左边框；消息流被**压缩**而不是被遮住，**无遮罩**、**不锁背景滚动**；
+//   移动 <768px —— 全屏 sheet（max-md:fixed max-md:inset-0 max-md:z-50）+ 遮罩（点遮罩关闭）。
+// **已知妥协**：移动端虽全屏但**不是模态**（role=region、无 aria-modal），键盘 Tab / 读屏可游走到
+// 面板背后的内容。要修得按视口感知加 matchMedia 分支（jsdom 没有 matchMedia 实现，单测钉不住），本单不做。
 // 渲染通道（lib/previewRoute.ts 的纯函数按扩展名分流）：
 //   native-json —— 文本/Markdown/图片：/api/file JSON 契约，逐字节沿用 #84 行为
 //                  （Markdown 复用 lib/markdown.ts + mermaid；文本 <pre>；图片 base64 <img>）；
@@ -8,8 +14,8 @@
 //   native-zip —— zip：jszip 只列目录（不解压、不单项下载）；
 //   other —— 清单外：不发任何请求，直接给下载。
 // 失败态（413/415/502/网络）：错误 message 直显 + 「下载」按钮（P0：死路页的出口）。
-// 交互对齐 SessionPickerModal：dialog 语义（role/aria-modal）、Esc 关闭、打开焦点进 dialog、
-// 关闭归还触发按钮、锁背景滚动。
+// 交互：Esc 关闭、打开焦点移入面板容器、关闭归还触发按钮（对齐 SessionPickerModal 的**焦点**部分；
+// 它的居中 dialog 布局与背景滚动锁定都不是本面板的语义——inline 面板不锁整页滚动）。
 import { computed, defineAsyncComponent, defineComponent, h, nextTick, onMounted, onUnmounted, ref, useTemplateRef, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { api } from '../api';
@@ -21,7 +27,7 @@ import {
   streamPreviewUrl,
 } from '../lib/previewRoute';
 // #795：前端渲染通道（docx/xlsx/xls/pptx/zip）。四个组件各自经 useFileBytes 取字节，
-// 失败/超限只 emit failed，提示与下载出口统一在本模态框出（组件自己不做下载按钮）。
+// 失败/超限只 emit failed，提示与下载出口统一在本面板出（组件自己不做下载按钮）。
 import OfficeDocxPreview from './OfficeDocxPreview.vue';
 import OfficeSheetPreview from './OfficeSheetPreview.vue';
 import OfficePptxPreview from './OfficePptxPreview.vue';
@@ -99,12 +105,11 @@ async function loadJson(): Promise<void> {
 }
 
 onMounted(async () => {
-  // 焦点管理 + 背景滚动锁定：打开焦点进 dialog，关闭归还触发按钮（对齐 SessionPickerModal）。
+  // 焦点管理：打开焦点进面板，关闭归还触发按钮。**不动** document.body.style.overflow——
+  // 桌面是 inline 面板（页面本来就该能滚），移动端虽然全屏但非模态，同样不锁（#1041）。
   previousFocus = document.activeElement;
-  previousOverflow = document.body.style.overflow;
-  document.body.style.overflow = 'hidden';
   await nextTick();
-  dialogEl.value?.focus();
+  panelEl.value?.focus();
   if (channel.value === 'native-json') await loadJson();
   else if (channel.value === 'native-office' || channel.value === 'native-zip') {
     // #795：字节由子组件自己加载（含 20MB 上限判定），这里**不发任何请求**，只收掉加载态。
@@ -114,13 +119,11 @@ onMounted(async () => {
   loading.value = false;
 });
 onUnmounted(() => {
-  document.body.style.overflow = previousOverflow;
   (previousFocus as HTMLElement | null)?.focus?.();
 });
 
-const dialogEl = useTemplateRef<HTMLElement>('dialogEl');
+const panelEl = useTemplateRef<HTMLElement>('panelEl');
 let previousFocus: Element | null = null;
-let previousOverflow = '';
 
 function onKeydown(e: KeyboardEvent) {
   if (e.key === 'Escape') {
@@ -131,16 +134,21 @@ function onKeydown(e: KeyboardEvent) {
 </script>
 
 <template>
-  <!-- 遮罩 + dialog 同一固定容器：移动端全屏层、桌面居中 dialog（对齐 SessionPickerModal 布局） -->
-  <div class="fixed inset-0 z-50" @keydown="onKeydown">
-    <div class="absolute inset-0 bg-black/40" @click="emit('close')"></div>
+  <!-- 外层容器：桌面 = md:contents（**自己不生成盒子**，让面板直接成为 <main> 的 flex item ⇒
+       宽度类里的百分比对着 <main> 确实定宽度解析，不会对着内容宽度打自己）；移动 = 全屏固定层。
+       遮罩只在 max-md 下存在（桌面 md:hidden）。 -->
+  <!-- 宽度红线（两处配合，缺一不可）：面板 `md:shrink`（可被压缩）+ 消息 section `md:min-w-[24rem]`。
+       **不要**用 `max-w-[55%]` 或 `max-w-[calc(100%-24rem)]`：百分比对着的是整个 <main>（含可拖拽的侧栏），
+       实测真 Chromium 900px 视口下消息流分别只剩 161px / 140px，等于把对话压死，与「边看边聊」相反。
+       flex 语义下：消息区撞到 24rem 下限后，压缩全部由面板承担。 -->
+  <div class="max-md:fixed max-md:inset-0 max-md:z-50 md:contents" @keydown="onKeydown">
+    <div class="max-md:absolute max-md:inset-0 max-md:bg-black/40 md:hidden" @click="emit('close')"></div>
     <div
-      ref="dialogEl"
-      role="dialog"
-      aria-modal="true"
+      ref="panelEl"
+      role="region"
       :aria-label="t('preview.title', { path: props.path })"
       tabindex="-1"
-      class="absolute inset-x-0 top-10 bottom-0 flex flex-col bg-white shadow-xl outline-none max-md:rounded-t-lg md:inset-auto md:left-1/2 md:top-1/2 md:w-[52rem] md:max-w-[92vw] md:h-[80vh] md:-translate-x-1/2 md:-translate-y-1/2 md:rounded-lg"
+      class="flex flex-col bg-white shadow-xl outline-none max-md:absolute max-md:inset-x-0 max-md:top-10 max-md:bottom-0 max-md:rounded-t-lg md:shrink md:w-[42rem] md:h-full md:min-w-0 md:border-l md:border-black/10 md:shadow-none"
     >
       <!-- 头：文件名 + 相对路径 + 下载 + 关闭 -->
       <div class="flex items-center gap-2 border-b border-black/10 px-3 py-2">

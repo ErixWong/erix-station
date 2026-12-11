@@ -1,5 +1,5 @@
 // SourceCodeView 组件单测（issue #1030 A1）：钉渲染结构契约 + 高亮/纯文本两条正文路径 + 退化提示。
-// 渲染契约（与 FilePreviewModal.spec 文本分支同口径）：最外层 <pre>；每行一个
+// 渲染契约（与 FilePreviewPanel.spec 文本分支同口径）：最外层 <pre>；每行一个
 // span.file-source-line[data-line-number=<1-based>]；行号是独立 aria-hidden span；正文在 span.file-source-line-content。
 import { describe, expect, it } from 'vitest';
 import { mount } from '@vue/test-utils';

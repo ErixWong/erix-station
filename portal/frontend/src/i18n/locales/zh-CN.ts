@@ -713,7 +713,7 @@ export const zhCN = {
       staleParentEnded: '父 run 已结束，状态未知',
     },
   },
-  // 文件预览 modal（components/FilePreviewModal.vue）
+  // 文件预览 modal（components/FilePreviewPanel.vue）
   preview: {
     title: '预览 {path}',
     download: '下载',
