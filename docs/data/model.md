@@ -959,27 +959,27 @@ Primary key: `PRIMARY KEY (fde_id, item_id)` (one row per FDE per capability).
 
 **Who writes, who reads**: write = `portal/src/market.js`; read = `market.js` (listing what is installed / load-time injection).
 
-### 1.44 `capability_params` — 能力的参数槽声明（issue #608，migration 0040）
+### 1.44 `capability_params` — capability parameter-slot declarations (issue #608, migration 0040)
 
-**用途**：一个能力声明它需要哪些注入参数（配置 / 密钥）及注入位置。
+**Purpose**: a capability declares which injected parameters (config / secret) it needs, and where they are injected.
 
-**列定义**：
+**Column definitions**:
 
-| 列 | 类型 | 约束 | 说明 |
+| Column | Type | Constraint | Notes |
 |---|---|---|---|
-| `item_id` | `uuid` | `NOT NULL REFERENCES capability_items(id) ON DELETE CASCADE` | 所属能力 |
-| `name` | `text` | `NOT NULL` | 注入名，`^[A-Z][A-Z0-9_]{0,63}$` |
-| `kind` | `text` | `NOT NULL CHECK (kind IN ('config','secret'))` | 配置 / 密钥 |
-| `inject` | `text` | `NOT NULL CHECK (inject IN ('context','env','header'))` | 注入位置 |
-| `required` | `boolean` | `NOT NULL DEFAULT true` | 是否必填 |
-| `description` | `text` | `NOT NULL DEFAULT ''` | 说明 |
-| `created_at` / `updated_at` | `timestamptz` | `NOT NULL DEFAULT now()` | 建 / 更时刻 |
+| `item_id` | `uuid` | `NOT NULL REFERENCES capability_items(id) ON DELETE CASCADE` | the capability it belongs to |
+| `name` | `text` | `NOT NULL` | the injection name, `^[A-Z][A-Z0-9_]{0,63}$` |
+| `kind` | `text` | `NOT NULL CHECK (kind IN ('config','secret'))` | config / secret |
+| `inject` | `text` | `NOT NULL CHECK (inject IN ('context','env','header'))` | the injection target |
+| `required` | `boolean` | `NOT NULL DEFAULT true` | whether it is required |
+| `description` | `text` | `NOT NULL DEFAULT ''` | the description |
+| `created_at` / `updated_at` | `timestamptz` | `NOT NULL DEFAULT now()` | create / update time |
 
-主键：`PRIMARY KEY (item_id, name)`。额外 `CHECK (kind <> 'secret' OR inject IN ('env','header'))`：密钥只能注到 `env` / `header`。
+Primary key: `PRIMARY KEY (item_id, name)`. Additional `CHECK (kind <> 'secret' OR inject IN ('env','header'))`: a secret may only be injected into `env` / `header`.
 
-**值域 / 状态机**：`kind ∈ {config, secret}`；`inject ∈ {context, env, header}`；`secret` 被约束为只能 `env` / `header`。无状态机。
+**Value domain / state machine**: `kind ∈ {config, secret}`; `inject ∈ {context, env, header}`; `secret` is constrained to `env` / `header` only. No state machine.
 
-**谁写谁读**：写 = `portal/src/market.js`；读 = `portal/src/secrets.js`（注入装配）。
+**Who writes, who reads**: write = `portal/src/market.js`; read = `portal/src/secrets.js` (assembling the injection).
 
 ### 1.45 `capability_param_values` — 参数槽的实际取值（issue #608，migration 0040/0042）
 
