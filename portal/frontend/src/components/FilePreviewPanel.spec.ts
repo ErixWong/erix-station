@@ -73,6 +73,14 @@ async function waitFor(cond: () => boolean, timeout = 5000): Promise<void> {
   }
 }
 
+/** 面板正文（#1030 起文本走 SourceCodeView：<pre> 内每行一个正文 span + 一个行号 span，
+ *  所以不能拿 <pre>.text() 断言——那会把行号也读进来）。 */
+function bodyText(wrapper: ReturnType<typeof mountPanel>): string {
+  return wrapper.findAll('.file-source-line-content')
+    .map((el) => (el.element as HTMLElement).textContent ?? '')
+    .join('\n');
+}
+
 function mountPanel(handlers: { onClose?: () => void } = {}) {
   return mount(FilePreviewPanel, {
     props: { cwd: '~/projects/demo', path: 'sub/note.txt', ...handlers },
@@ -559,5 +567,123 @@ describe('FilePreviewPanel 右侧面板形态（#1041）', () => {
     expect(document.body.style.overflow).toBe('auto');
     wrapper.unmount();
     expect(document.body.style.overflow).toBe('auto');
+  });
+});
+
+// #1044 F2/F4：评审抓出的两条真缺陷。F2 = 换目标必须重载；F4 = 窄屏是模态、宽屏是并列。
+describe('FilePreviewPanel 换目标重载（#1044 F2）', () => {
+  it('面板不卸载时换文件 ⇒ 真的再发一次 /api/file，且内容换成新文件', async () => {
+    // 回归现场：旧实现只在 onMounted 拉一次；侧栏不再被面板盖住，用户能连着点两个文件，
+    // 结果标题变成 B 而正文还是 A。判据必须是「第二次请求 + 正文是 B」，只看标题会漏。
+    const fetchMock = vi.fn(async (url: string) =>
+      String(url).includes('b.txt') ? okFile('text', 'BBB', 'b.txt') : okFile('text', 'AAA', 'a.txt'));
+    vi.stubGlobal('fetch', fetchMock);
+    const wrapper = mount(FilePreviewPanel, {
+      props: { cwd: '~/projects/demo', path: 'a.txt' },
+      global: { plugins: [i18n] },
+      attachTo: document.body,
+    });
+    await tick();
+    expect(bodyText(wrapper)).toBe('AAA');
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    await wrapper.setProps({ path: 'b.txt' });
+    await tick();
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(String(fetchMock.mock.calls[1][0])).toContain('b.txt');
+    expect(bodyText(wrapper)).toBe('BBB');
+    wrapper.unmount();
+  });
+
+  it('换文件时清掉上一个文件的错误态（不许新文件一打开就顶着旧 413）', async () => {
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(jsonResponse(413, { error: { code: 'file_too_large', message: '超过上限' } }))
+      .mockResolvedValueOnce(okFile('text', 'ok', 'b.txt'));
+    vi.stubGlobal('fetch', fetchMock);
+    const wrapper = mount(FilePreviewPanel, {
+      props: { cwd: '~/projects/demo', path: 'a.txt' },
+      global: { plugins: [i18n] },
+      attachTo: document.body,
+    });
+    await tick();
+    expect(wrapper.find('[role="alert"]').exists()).toBe(true);
+
+    await wrapper.setProps({ path: 'b.txt' });
+    await tick();
+    expect(wrapper.find('[role="alert"]').exists()).toBe(false);
+    expect(bodyText(wrapper)).toBe('ok');
+    wrapper.unmount();
+  });
+});
+
+describe('FilePreviewPanel 视口语义（#1044 F4）', () => {
+  /** 桩 matchMedia：wide=true ⇒ 命中 (min-width: 1024px)。 */
+  function stubViewport(wide: boolean) {
+    vi.stubGlobal('matchMedia', (q: string) => ({
+      matches: wide,
+      media: q,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    }));
+  }
+
+  it('宽屏：role=region、无 aria-modal、不锁背景滚动（并列面板，锁了就没法边看边聊）', async () => {
+    stubViewport(true);
+    vi.stubGlobal('fetch', vi.fn(async () => okFile('text', 'hi')));
+    document.body.style.overflow = 'auto'; // 父级原本的值，必须原样保留
+    const wrapper = mountPanel();
+    await tick();
+    const el = wrapper.find('[role="region"]');
+    expect(el.exists()).toBe(true);
+    expect(el.attributes('aria-modal')).toBeUndefined();
+    expect(document.body.style.overflow).toBe('auto');
+    wrapper.unmount();
+    expect(document.body.style.overflow).toBe('auto');
+  });
+
+  it('窄屏：role=dialog + aria-modal=true，且真的锁背景滚动、关闭后还原', async () => {
+    stubViewport(false);
+    vi.stubGlobal('fetch', vi.fn(async () => okFile('text', 'hi')));
+    document.body.style.overflow = 'auto';
+    const wrapper = mountPanel();
+    await tick();
+    const el = wrapper.find('[role="dialog"]');
+    expect(el.exists()).toBe(true);
+    expect(el.attributes('aria-modal')).toBe('true');
+    expect(wrapper.find('[role="region"]').exists()).toBe(false);
+    expect(document.body.style.overflow).toBe('hidden');
+    wrapper.unmount();
+    expect(document.body.style.overflow).toBe('auto'); // 还原成父级原值，不是空串
+  });
+
+  it('窄屏：Tab 在面板内循环，不许游走到背景（焦点约束）', async () => {
+    stubViewport(false);
+    vi.stubGlobal('fetch', vi.fn(async () => okFile('text', 'hi')));
+    const wrapper = mountPanel();
+    await tick();
+    const root = wrapper.find('[role="dialog"]');
+    const buttons = root.findAll('button');
+    expect(buttons.length).toBeGreaterThan(0);
+    const last = buttons[buttons.length - 1].element as HTMLElement;
+    last.focus();
+    await root.trigger('keydown', { key: 'Tab' });
+    // 末位再 Tab ⇒ 回到首位（面板内第一个可聚焦元素），而不是跑到 body 之外
+    const first = root.findAll('a[href], button')[0].element as HTMLElement;
+    expect(document.activeElement).toBe(first);
+    wrapper.unmount();
+  });
+
+  it('宽屏：Tab 不受约束（并列面板，用户本来就该能 Tab 到旁边的对话）', async () => {
+    stubViewport(true);
+    vi.stubGlobal('fetch', vi.fn(async () => okFile('text', 'hi')));
+    const wrapper = mountPanel();
+    await tick();
+    const root = wrapper.find('[role="region"]');
+    const buttons = root.findAll('button');
+    const last = buttons[buttons.length - 1].element as HTMLElement;
+    last.focus();
+    await root.trigger('keydown', { key: 'Tab' });
+    expect(document.activeElement).toBe(last); // 未被拦截
+    wrapper.unmount();
   });
 });

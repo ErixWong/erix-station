@@ -26,6 +26,8 @@ import { api } from '../api';
 import { renderMarkdown } from '../lib/markdown';
 // 与 StreamPanel 同口径：.md 预览里的 ```mermaid 块也挂图（v-html 落定后 DOM 后处理）。
 import { vMermaid } from '../directives/mermaid';
+// #1044 F4：宽屏 = 并列 region（不锁滚动、无 aria-modal）；窄屏 = 模态 sheet（锁滚动 + 焦点约束）。
+import { useIsWide } from '../composables/useViewport';
 import {
   downloadUrl, extOf, isDelimitedName, isMarkdownName, jsonPreviewUrl, previewChannel, streamMediaKind,
   streamPreviewUrl,
@@ -89,8 +91,23 @@ const officeKind = computed(() => {
 });
 // #1030 A3：Markdown 预览/源码两态，默认 preview（零回归）；换文件时复位。
 const mdSourceMode = ref(false);
-// 换文件时清掉上一个文件的降级态与 Markdown 源码态（否则新文件一挂载就先显示旧状态）。
-watch(() => [props.cwd, props.path], () => { officeFail.value = ''; mdSourceMode.value = false; });
+// #1044 F2：换目标必须**完整重载**。面板不再随目标卸载（v-if 只看 previewTarget 是否为真），
+// 旧实现只在 onMounted 拉一次 ⇒ 点第二个文件会出现「标题变、内容还是上一个文件」。
+// 顺带清掉上一个文件的降级态与 Markdown 源码态（否则新文件一挂载就先显示旧状态）。
+watch(() => [props.cwd, props.path], () => {
+  officeFail.value = '';
+  mdSourceMode.value = false;
+  preview.value = null;
+  error.value = '';
+  loading.value = true;
+  if (channel.value === 'native-json') {
+    void loadJson().finally(() => { loading.value = false; });
+  } else {
+    // native-office / native-zip：字节由子组件自己取，靠模板上的 :key 重挂；
+    // native-stream / other：不发请求。
+    loading.value = false;
+  }
+});
 
 // Markdown 分支（.md/.markdown）复用既有渲染器；CSV/TSV 走表格；其余文本走源码视图。
 const isMarkdown = computed(() => isMarkdownName(preview.value?.name ?? ''));
@@ -108,9 +125,28 @@ async function loadJson(): Promise<void> {
   }
 }
 
+/** 宽屏（>=1024px）：与组件里 `lg:` 断点同源。jsdom 无 matchMedia 则恒 true（见 useViewport 头注）。 */
+const isWide = useIsWide();
+
+/**
+ * #1044 F4：窄屏是**模态** sheet —— 锁背景滚动；宽屏是并列 region —— 不锁。
+ * 只在「自己锁过」时还原，避免把父级原本的 overflow 覆盖成空串。
+ */
+let lockedOverflow: string | null = null;
+function syncScrollLock(lock: boolean) {
+  if (lock && lockedOverflow === null) {
+    lockedOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+  } else if (!lock && lockedOverflow !== null) {
+    document.body.style.overflow = lockedOverflow;
+    lockedOverflow = null;
+  }
+}
+watch(isWide, (wide) => syncScrollLock(!wide), { immediate: true });
+
 onMounted(async () => {
-  // 焦点管理：打开焦点进面板，关闭归还触发按钮。**不动** document.body.style.overflow——
-  // 桌面是 inline 面板（页面本来就该能滚），移动端虽然全屏但非模态，同样不锁（#1041）。
+  // 焦点管理：打开焦点进面板，关闭归还触发按钮。
+  // 滚动锁**只在窄屏**加（由 isWide 的 watch 统一管）：宽屏是并列面板，锁了就没法边看边聊。
   previousFocus = document.activeElement;
   await nextTick();
   panelEl.value?.focus();
@@ -123,7 +159,10 @@ onMounted(async () => {
   loading.value = false;
 });
 onUnmounted(() => {
-  (previousFocus as HTMLElement | null)?.focus?.();
+  // 还原滚动锁（只在锁过时），并把焦点归还触发按钮；元素已不可连接时跳过（切目录会卸载它）。
+  syncScrollLock(false);
+  const prev = previousFocus as HTMLElement | null;
+  if (prev && prev.isConnected) prev.focus?.();
 });
 
 const panelEl = useTemplateRef<HTMLElement>('panelEl');
@@ -133,7 +172,22 @@ function onKeydown(e: KeyboardEvent) {
   if (e.key === 'Escape') {
     e.preventDefault();
     emit('close');
+    return;
   }
+  // #1044 F4：窄屏是模态 sheet ⇒ Tab 必须在面板内循环，不许游走到被遮住的背景。
+  // 宽屏是并列面板 ⇒ 不做约束（用户本来就该能 Tab 到旁边的对话）。
+  if (isWide.value || e.key !== 'Tab') return;
+  const root = panelEl.value;
+  if (!root) return;
+  const focusables = [...root.querySelectorAll<HTMLElement>(
+    'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+  )];
+  if (focusables.length === 0) { e.preventDefault(); root.focus(); return; }
+  const first = focusables[0];
+  const last = focusables[focusables.length - 1];
+  const active = document.activeElement;
+  if (e.shiftKey && (active === first || active === root)) { e.preventDefault(); last.focus(); }
+  else if (!e.shiftKey && active === last) { e.preventDefault(); first.focus(); }
 }
 </script>
 
@@ -149,10 +203,11 @@ function onKeydown(e: KeyboardEvent) {
     <div class="max-lg:absolute max-lg:inset-0 max-lg:bg-black/40 lg:hidden" @click="emit('close')"></div>
     <div
       ref="panelEl"
-      role="region"
+      :role="isWide ? 'region' : 'dialog'"
+      :aria-modal="isWide ? undefined : 'true'"
       :aria-label="t('preview.title', { path: props.path })"
       tabindex="-1"
-      class="flex flex-col bg-white shadow-xl outline-none max-lg:absolute max-lg:inset-x-0 max-lg:top-10 max-lg:bottom-0 max-lg:rounded-t-lg lg:shrink lg:w-[42rem] lg:h-full lg:min-w-0 lg:border-l lg:border-black/10 lg:shadow-none"
+      class="flex flex-col bg-white shadow-xl outline-none max-lg:absolute max-lg:inset-x-0 max-lg:top-0 max-lg:bottom-0 max-lg:rounded-none lg:shrink lg:w-[42rem] lg:h-full lg:min-w-0 lg:border-l lg:border-black/10 lg:shadow-none"
     >
       <!-- 头：文件名 + 相对路径 + 下载 + 关闭 -->
       <div class="flex items-center gap-2 border-b border-black/10 px-3 py-2">
@@ -219,18 +274,22 @@ function onKeydown(e: KeyboardEvent) {
           >{{ t('preview.downloadInstead') }}</a>
         </p>
         <OfficeDocxPreview
+          :key="props.cwd + '\n' + props.path"
           v-else-if="channel === 'native-office' && officeKind === 'docx'"
           :cwd="props.cwd" :path="props.path" @failed="(r) => { officeFail = r; }"
         />
         <OfficeSheetPreview
+          :key="props.cwd + '\n' + props.path"
           v-else-if="channel === 'native-office' && (officeKind === 'xlsx' || officeKind === 'xls')"
           :cwd="props.cwd" :path="props.path" @failed="(r) => { officeFail = r; }"
         />
         <OfficePptxPreview
+          :key="props.cwd + '\n' + props.path"
           v-else-if="channel === 'native-office'"
           :cwd="props.cwd" :path="props.path" @failed="(r) => { officeFail = r; }"
         />
         <ZipListing
+          :key="props.cwd + '\n' + props.path"
           v-else-if="channel === 'native-zip'"
           :cwd="props.cwd" :path="props.path" @failed="(r) => { officeFail = r; }"
         />
