@@ -97,19 +97,19 @@ The corresponding Traefik-side configuration: `certificatesResolvers.le.acme.dns
 | P1 authentication scheme | portal local tables + `crypto.scrypt` password hashing (the P1 skeleton; argon2id migrates smoothly via a self-describing hash once the decision maker confirms, portal §2.9.4) + mandatory TOTP (the same mechanism as the local admin channel of specification §7.1); the first admin can only be created locally (bootstrap) | fixed by the platform specification (leaning, based on principles §4 Q3 leaning (a): local accounts for break-glass + bootstrap only) | start with local accounts: until IdP facts exist, P1 is not blocked on SSO |
 | OIDC integration | integrated once the issuer / client registration method is obtained (suggested P2): JIT provisioning (create the record by e-mail); **roles are assigned locally by the platform**, not synchronised from claims (ruling `2026-11-30`) | fixed by the platform specification (specification §7.1 / D2 have set the direction); the point of integration depends on the decision maker providing the facts | deferred to P2 |
 
-### 4.1 邮件通道（issue #449：登录第二因素「邮箱验证码」）
+### 4.1 E-mail channel (issue #449: the login second factor “e-mail verification code”)
 
-> **SMTP 参数不在这里**：主机 / 端口 / secure / 用户名 / 口令 / 发件人 / 三档超时都存在 DB 的
-> `mail_settings` 单行表（管理台维护，见 `docs/data/model.md` §1.31 与 `docs/api/portal.md` §2.3a）。
-> 本机/部署环境**只需要下面这一个开关**。
+> **The SMTP parameters are not here**: host / port / secure / username / password / sender / the three timeout tiers all live in the single-row `mail_settings` table in the DB
+> (maintained from the admin console, see `docs/data/model.md` §1.31 and `docs/api/portal.md` §2.3a).
+> This machine / the deployment environment **needs only this one switch below**.
 
-| 参数 | 语义 | 取值来源 | 示例值 |
+| Parameter | Semantics | Where the value comes from | Example value |
 |---|---|---|---|
-| `MAIL_TRANSPORT` | **急停开关**：`disabled` ⇒ 无论 `mail_settings` 怎么配都**不发信**（不读库、不看缓存），未注册 TOTP 的账号退回纯口令登录，portal 启动时打一条 `level:'warn'`（`[auth] email verification code disabled …`）；不设或其它值 ⇒ 由 DB 配置决定（无 `mail_settings` 行 = 未配置 = 同样不生效）。**管理台（§4.12）把 SMTP 配好之后，这个开关仍是唯一的急停手段**：管理台只能“配”与“关”（`transport='disabled'`），而“无论 DB 怎么配都不发信”只有它能做——改 DB 要连库、要等缓存、还会被下一个管理员改回来，急停不能依赖那些。 | 运维/决策者按需（急停用），默认不设 | `disabled`（只在要强制关掉发信时设） |
+| `MAIL_TRANSPORT` | **the emergency stop switch**: `disabled` ⇒ no matter how `mail_settings` is configured, **no mail is sent** (the DB is not read and the cache is not consulted), accounts with no registered TOTP fall back to password-only login, and portal logs one `level:'warn'` line at startup (`[auth] email verification code disabled …`); unset or any other value ⇒ the DB configuration decides (no `mail_settings` row = not configured = likewise not in effect). **Once the admin console (§4.12) has SMTP configured, this switch remains the only emergency-stop means**: the admin console can only “configure” and “turn off” (`transport='disabled'`), whereas “no mail is sent no matter how the DB is configured” is something only it can do — changing the DB means connecting to it and waiting for the cache, and the next administrator would change it back; the emergency stop must not depend on those. | ops / the decision maker as needed (for the emergency stop); unset by default | `disabled` (set only when sending must be forced off) |
 
-- **未配置（无 `mail_settings` 行或 `transport='disabled'`）时第二因素不生效**：未注册 TOTP 的账号走纯口令，审计 `method='password_direct_no_second_factor'`——「这一层没做第二因素」在日志与审计里都查得到。
-- **读取失败不锁站**：`mail_settings` 读不到（迁移没跑 / DB 抖动）⇒ 邮件通道按未启用处理 + 一条 warn，登录照常（fail-open，决策 D3b）。
-- SMTP 口令是**明文列**（内网 email relay，与 `git_hosts.admin_key` 同一口径）；API / 审计 / 日志**永不返回口令明文**。
+- **When nothing is configured (no `mail_settings` row, or `transport='disabled'`) the second factor is not in effect**: accounts with no registered TOTP use password only, with the audit record `method='password_direct_no_second_factor'` — “this layer applied no second factor” is findable in both the logs and the audit.
+- **A read failure does not lock the station**: when `mail_settings` cannot be read (the migration was not run / DB flakiness) ⇒ the e-mail channel is treated as not enabled + one warn line, and login proceeds as usual (fail-open, decision D3b).
+- The SMTP password is a **plaintext column** (an internal-network e-mail relay, the same stance as `git_hosts.admin_key`); the API / audit / logs **never return the password in plaintext**.
 
 ## 5. 端口参数与 ingress 入口
 
