@@ -523,7 +523,7 @@ test('issue #1034 自助重设口令全链路（隔离栈真 e2e）', { timeout:
         INSERT INTO users (login, display_name, role, fde_name, auth_source, status, email, password_hash, locale)
           VALUES ('${zhLogin}','E2E loc-zh','fde',NULL,'local','active','${zhEmail}','${S.hash.A}','zh-CN'),
                  ('${enLogin}','E2E loc-en','fde',NULL,'local','active','${enEmail}','${S.hash.A}','en')
-        ON CONFLICT (login) DO NOTHING;
+        ON CONFLICT DO NOTHING;
       `);
 
       // 1) zh 账号 + 相反线索 Accept-Language: en → 正文仍应中文、且必须是一封**新到**的信。
@@ -555,6 +555,38 @@ test('issue #1034 自助重设口令全链路（隔离栈真 e2e）', { timeout:
       const textB = mailText(sink.mailsTo(enEmail).at(-1));
       assert.ok(!/[\p{Script=Han}]/u.test(textB), `判据10 en 正文不应含汉字：\n${textB}`);
       assert.match(textB, /password reset verification code/i, '判据10 en 正文应是英文重设码信');
+
+      // —— #2 计时侧信道：诊断性实测（只打印不断言，避免拖/抖）——
+      //   用 3 个全新可发信账号 vs 3 个不存在登录各测 1 次（共 3+3 样本），量响应耗时；
+      //   并对每个可发信账号记「响应返回时邮件是否已到 sink」——应为否（发信已移出同步路径，#2）。
+      {
+        const sendMs = []; const ghostMs = []; const asyncProofs = [];
+        const rnd = () => Math.random().toString(36).slice(2, 8);
+        const now = () => Number(process.hrtime.bigint() / 1000n) / 1000; // ms
+        for (let i = 0; i < 3; i += 1) {
+          const lg = `pwreset-t${i}-${rnd()}`; const em = `${lg}@example.test`;
+          psqlStdin(`INSERT INTO users (login, display_name, role, fde_name, auth_source, status, email, password_hash, locale)
+            VALUES ('${lg}','E2E t${i}','fde',NULL,'local','active','${em}','${S.hash.A}','en') ON CONFLICT DO NOTHING;`);
+          const b = sink.mailsTo(em).length;
+          const r1 = now();
+          const rs = await postJson('/api/auth/password-reset/request', { login: lg }, { headers: { 'X-Forwarded-For': nextXff() } });
+          const r2 = now();
+          assertCodeSent(rs, `#2 计时 sendable ${i} 必须 200`);
+          sendMs.push(r2 - r1);
+          const arrivedBefore = sink.mailsTo(em).length > b; // 响应刚回来时邮件应尚未落 sink
+          await waitFor(() => (sink.mailsTo(em).length > b ? sink.mailsTo(em).at(-1) : null), { timeoutMs: 30000, label: `#2 sendable ${i} 新邮件到达` });
+          asyncProofs.push({ arrivedBefore, lagMs: Math.round(now() - r2) });
+          // 不存在账号（同新 XFF ⇒ 不撞限流）。
+          const gh = `pwreset-ghost-${i}-${rnd()}`;
+          const g1 = now();
+          await postJson('/api/auth/password-reset/request', { login: gh }, { headers: { 'X-Forwarded-For': nextXff() } });
+          ghostMs.push(now() - g1);
+        }
+        const avg = (a) => (a.reduce((x, y) => x + y, 0) / a.length).toFixed(1);
+        t.diagnostic(`#2 计时侧信道实测：存在可发信账号响应 ${sendMs.map((x) => x.toFixed(1)).join('/')} ms（均 ${avg(sendMs)}ms）；` +
+          `不存在账号 ${ghostMs.map((x) => x.toFixed(1)).join('/')} ms（均 ${avg(ghostMs)}ms）；` +
+          `发信异步证据（响应时邮件已达?=应全 false）：${JSON.stringify(asyncProofs)}`);
+      }
     });
 
     // ⑬ 判据 11 口令强度（失败路径不消费码）
