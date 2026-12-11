@@ -10,7 +10,7 @@
 // 失败态（413/415/502/网络）：错误 message 直显 + 「下载」按钮（P0：死路页的出口）。
 // 交互对齐 SessionPickerModal：dialog 语义（role/aria-modal）、Esc 关闭、打开焦点进 dialog、
 // 关闭归还触发按钮、锁背景滚动。
-import { computed, nextTick, onMounted, onUnmounted, ref, useTemplateRef, watch } from 'vue';
+import { computed, defineAsyncComponent, nextTick, onMounted, onUnmounted, ref, useTemplateRef, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { api } from '../api';
 import { renderMarkdown } from '../lib/markdown';
@@ -26,10 +26,15 @@ import OfficeDocxPreview from './OfficeDocxPreview.vue';
 import OfficeSheetPreview from './OfficeSheetPreview.vue';
 import OfficePptxPreview from './OfficePptxPreview.vue';
 import ZipListing from './ZipListing.vue';
-// #1030 A1：非 Markdown 文本源码视图（逐行 + 行号 + Prism 代码高亮）。
-import SourceCodeView from './SourceCodeView.vue';
-// #1030 A2：CSV/TSV 表格视图。
+// #1030 A2：CSV/TSV 表格视图（无重依赖，静态 import 即可）。
 import DelimitedTable from './DelimitedTable.vue';
+
+// #1030 A1：非 Markdown 文本源码视图（逐行 + 行号 + Prism 代码高亮）。
+// **必须异步挂载**：Prism 本体 + 40 个语言组件实测首次 import ≈520ms（vitest/jsdom 口径），
+// 静态 import 会把它们全并进 WorkbenchView 主 chunk（实测 1929kB → 2022kB，gzip +29kB），
+// 于是「从不预览文件」的用户也要在登录后付这笔钱。defineAsyncComponent 让它落到独立 chunk，
+// 只在真打开一个文本文件时才拉。
+const SourceCodeView = defineAsyncComponent(() => import('./SourceCodeView.vue'));
 
 // issue #101 P2：用户可见文案走 i18n（preview.* / common.*）；错误 message 来自后端（原样展示）。
 const { t } = useI18n();
@@ -127,24 +132,28 @@ function onKeydown(e: KeyboardEvent) {
       <div class="flex items-center gap-2 border-b border-black/10 px-3 py-2">
         <span class="shrink-0 text-sm">📄 {{ preview?.name ?? props.path.split('/').pop() }}</span>
         <span class="muted min-w-0 truncate text-xs" :title="props.path">{{ props.path }}</span>
-        <button
-          v-if="isMarkdown"
-          type="button"
-          :aria-pressed="mdSourceMode"
-          class="ml-auto shrink-0 rounded-md border border-black/15 px-2 py-1 text-sm hover:bg-black/5"
-          @click="mdSourceMode = !mdSourceMode"
-        >{{ mdSourceMode ? t('preview.modePreview') : t('preview.modeSource') }}</button>
-        <a
-          :href="dlUrl"
-          class="shrink-0 rounded-md px-2 py-1 text-sm hover:bg-black/5"
-          :download="props.path.split('/').pop()"
-        >{{ t('preview.download') }}</a>
-        <button
-          type="button"
-          :aria-label="t('common.close')"
-          class="shrink-0 rounded-md px-2 py-1 text-sm hover:bg-black/5"
-          @click="emit('close')"
-        >✕</button>
+        <!-- 右侧操作区整体靠右：`ml-auto` 必须挂在**容器**上。挂在切换按钮上会让非 Markdown
+             预览（图片/PDF/office/zip/纯文本）的下载与关闭失去靠右推力（#1030 评审自查发现）。 -->
+        <div class="ml-auto flex shrink-0 items-center gap-2">
+          <button
+            v-if="isMarkdown"
+            type="button"
+            :aria-pressed="mdSourceMode"
+            class="shrink-0 rounded-md border border-black/15 px-2 py-1 text-sm hover:bg-black/5"
+            @click="mdSourceMode = !mdSourceMode"
+          >{{ mdSourceMode ? t('preview.modePreview') : t('preview.modeSource') }}</button>
+          <a
+            :href="dlUrl"
+            class="shrink-0 rounded-md px-2 py-1 text-sm hover:bg-black/5"
+            :download="props.path.split('/').pop()"
+          >{{ t('preview.download') }}</a>
+          <button
+            type="button"
+            :aria-label="t('common.close')"
+            class="shrink-0 rounded-md px-2 py-1 text-sm hover:bg-black/5"
+            @click="emit('close')"
+          >✕</button>
+        </div>
       </div>
 
       <!-- 通道内容：加载中 / 失败（带下载）/ 四通道渲染 -->

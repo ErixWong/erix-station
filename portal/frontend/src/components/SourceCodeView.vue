@@ -8,7 +8,7 @@
 import { computed } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { extOf } from '../lib/previewRoute';
-import { PRISM_LANGS, highlightToLines, shouldUseLightweight } from '../lib/syntaxHighlight';
+import { PRISM_LANGS, hasGrammar, highlightToLines, shouldUseLightweight } from '../lib/syntaxHighlight';
 
 const props = defineProps<{ code: string; path: string }>();
 const { t } = useI18n();
@@ -44,8 +44,8 @@ const highlighted = computed<string[] | null>(() => {
   return highlightToLines(props.code, lang);
 });
 
-/** 「本可高亮却没高亮出来」（闸门或抛错）才提示；纯文本/Markdown 无语言不算退化，不提示。 */
-const degraded = computed(() => !!langId.value && highlighted.value === null);
+/** 「本可高亮却没高亮出来」（闸门或抛错）才提示；纯文本/Markdown 无语言、或该扩展名本就无语法（如 .lock）都不算退化，不提示。 */
+const degraded = computed(() => !!langId.value && hasGrammar(langId.value) && highlighted.value === null);
 
 type Row = { n: number; html?: string; text?: string };
 const rows = computed<Row[]>(() => {

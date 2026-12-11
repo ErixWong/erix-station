@@ -142,6 +142,11 @@ export function splitHighlightedToLines(html: string): string[] {
   return out;
 }
 
+/** 该语言 id 是否真有已注册的语法（`lock` 这类刻意无语法的映射不算）。 */
+export function hasGrammar(langId: string): boolean {
+  return !!(Prism.languages as Record<string, unknown>)[langId];
+}
+
 /**
  * 整段代码高亮 → 逐行 HTML 数组。语言未注册 / Prism 抛错 ⇒ 返回 `null`
  * （调用方据此退纯文本，但行号仍保留，见 SourceCodeView）。

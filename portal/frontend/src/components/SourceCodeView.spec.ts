@@ -62,4 +62,33 @@ describe('SourceCodeView（#1030 A1）', () => {
     expect(w.find('.token').exists()).toBe(false); // 退纯文本，未高亮
     expect(w.findAll('.file-source-line').length).toBe(LIGHTWEIGHT_MAX_LINES + 5); // 行号照常
   });
+
+  it('本就无语法的扩展名（.lock）：不算退化，不得误报「已关闭高亮」', () => {
+    // PRISM_LANGS.lock 刻意占位但未注册任何 grammar ⇒ 本来就不会高亮，
+    // 提示「文件较大，已关闭语法高亮」是误导（退化 = 本可高亮却因过大/抛错放弃）。
+    const w = mountView('lodash@4.17.21:\n  version "4.17.21"', 'yarn.lock');
+    expect(w.text()).not.toContain('保留行号');
+    expect(w.find('.token').exists()).toBe(false);
+    expect(w.findAll('.file-source-line').length).toBe(2); // 行号照常
+  });
+
+  it('缩进逐字保留：行首空格不得被裁（高亮路径与纯文本路径都要验）', () => {
+    // 既有用例的夹具刻意避开缩进（VTU `.text()` 会 trim），这里直接读原生 textContent。
+    // 两条正文路径必须都验：高亮走 v-html（Prism 输出）、纯文本走插值（rows.text）；
+    // 只验其中一条会让另一条被 trim 也能全绿（本用例的变异验证实测过这个盲区）。
+    const code = 'function f() {\n    return 1;\n}'; // 第二行 4 空格缩进
+    const rawOf = (w: ReturnType<typeof mountView>) =>
+      w.findAll('.file-source-line-content')
+        .map((s) => (s.element as HTMLElement).textContent ?? '')
+        .join('\n');
+    // ① 高亮路径（.ts 已注册语言 ⇒ Prism 输出）
+    const hi = mountView(code, 'x.ts');
+    expect(hi.find('.token').exists()).toBe(true);
+    expect(rawOf(hi)).toBe(code);
+    // ② 纯文本路径（.txt 无语言 ⇒ 走 rows.text 插值分支）
+    const plain = mountView(code, 'x.txt');
+    expect(plain.find('.token').exists()).toBe(false);
+    expect(rawOf(plain)).toBe(code);
+    expect((plain.findAll('.file-source-line-content')[1].element as HTMLElement).textContent).toBe('    return 1;');
+  });
 });
