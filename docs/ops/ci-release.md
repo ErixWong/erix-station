@@ -23,7 +23,11 @@
 ### 1.1 CI 不再自动触发（261125 用户裁定）
 
 **CI 只在手动 `workflow_dispatch` 跑**：① `node --check` + ② `npm ci` + `npm test`
-（根发现规则已含 `runner/test/*.test.js`），约 40–60 秒。**PR 与 push 都不再触发**——
+（根发现规则已含 `runner/test/*.test.js`），约 40–60 秒。**`npm test` 到底跑哪几条以 `package.json` 的
+`scripts.test` 为准**（本文不抄清单，抄了必漂）；#1025 起该链新加两条文档闸：`check:doc-map`
+（每份 tracked `*.md` 必须在 `docs/README.md` 登记，且仓库根 `README.md` 不得引用状态列标 📌 的快照）与
+`check:doc-lang-pairs`（白名单内的英文文档必须有同名 `.zh.md` 镜像，两份顶部语言切换行互相点名）。
+**PR 与 push 都不再触发**——
 单人仓库里同一套命令本地跑只要 20 秒，没必要每次 push 都占一轮 runner 分钟。
 门禁靠提交前本地 `npm test`；CI 是「你想要的时候才跑」的复核工具。
 
