@@ -560,7 +560,7 @@ function onFoldNodeClick(index: number): void {
         @keydown="sidebar.onHandleKeydown"
       ></div>
 
-      <section class="relative flex flex-1 flex-col min-w-0">
+      <section class="relative flex flex-1 flex-col min-w-0 md:min-w-[24rem]">
         <!-- issue #816 常驻条：在滚动容器**之外**（不随消息流滚走），无折叠（`sessionFolds === []`）时
              整条不渲染。它是「这个会话已经丢了多早期细节」的真信号（#197 同源口径），展开才看清单。 -->
         <button

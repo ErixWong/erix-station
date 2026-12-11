@@ -1,7 +1,7 @@
 <script setup lang="ts">
 // 文件预览面板（issue #84 P6 第一版；#366 P0/P1/P2 扩通道；#1041 由居中 modal 改成右侧面板）：
 // 目录树文件节点点击 → 本面板。**形态两档**：
-//   桌面 ≥768px —— <main> 内消息 <section> 的**兄弟**（inline 面板）：宽度 md:w-[42rem] md:max-w-[55%]、
+//   桌面 ≥768px —— <main> 内消息 <section> 的**兄弟**（inline 面板）：宽度 md:w-[42rem]（**可被压缩**，配合消息区的 md:min-w-[24rem] 保证消息流恒留 ≥24rem）、
 //                  满高、左边框；消息流被**压缩**而不是被遮住，**无遮罩**、**不锁背景滚动**；
 //   移动 <768px —— 全屏 sheet（max-md:fixed max-md:inset-0 max-md:z-50）+ 遮罩（点遮罩关闭）。
 // **已知妥协**：移动端虽全屏但**不是模态**（role=region、无 aria-modal），键盘 Tab / 读屏可游走到
@@ -137,6 +137,10 @@ function onKeydown(e: KeyboardEvent) {
   <!-- 外层容器：桌面 = md:contents（**自己不生成盒子**，让面板直接成为 <main> 的 flex item ⇒
        宽度类里的百分比对着 <main> 确实定宽度解析，不会对着内容宽度打自己）；移动 = 全屏固定层。
        遮罩只在 max-md 下存在（桌面 md:hidden）。 -->
+  <!-- 宽度红线（两处配合，缺一不可）：面板 `md:shrink`（可被压缩）+ 消息 section `md:min-w-[24rem]`。
+       **不要**用 `max-w-[55%]` 或 `max-w-[calc(100%-24rem)]`：百分比对着的是整个 <main>（含可拖拽的侧栏），
+       实测真 Chromium 900px 视口下消息流分别只剩 161px / 140px，等于把对话压死，与「边看边聊」相反。
+       flex 语义下：消息区撞到 24rem 下限后，压缩全部由面板承担。 -->
   <div class="max-md:fixed max-md:inset-0 max-md:z-50 md:contents" @keydown="onKeydown">
     <div class="max-md:absolute max-md:inset-0 max-md:bg-black/40 md:hidden" @click="emit('close')"></div>
     <div
@@ -144,7 +148,7 @@ function onKeydown(e: KeyboardEvent) {
       role="region"
       :aria-label="t('preview.title', { path: props.path })"
       tabindex="-1"
-      class="flex flex-col bg-white shadow-xl outline-none max-md:absolute max-md:inset-x-0 max-md:top-10 max-md:bottom-0 max-md:rounded-t-lg md:shrink-0 md:w-[42rem] md:max-w-[55%] md:h-full md:min-w-0 md:border-l md:border-black/10 md:shadow-none"
+      class="flex flex-col bg-white shadow-xl outline-none max-md:absolute max-md:inset-x-0 max-md:top-10 max-md:bottom-0 max-md:rounded-t-lg md:shrink md:w-[42rem] md:h-full md:min-w-0 md:border-l md:border-black/10 md:shadow-none"
     >
       <!-- 头：文件名 + 相对路径 + 下载 + 关闭 -->
       <div class="flex items-center gap-2 border-b border-black/10 px-3 py-2">

@@ -498,7 +498,7 @@ describe('FilePreviewPanel 右侧面板形态（#1041）', () => {
     wrapper.unmount();
   });
 
-  it('两档形态的类名都在：桌面 md:w-[42rem] md:max-w-[55%] 满高左边框；移动 max-md:fixed max-md:inset-0 max-md:z-50', async () => {
+  it('两档形态的类名都在：桌面 md:w-[42rem] 可被压缩 满高左边框；移动 max-md:fixed max-md:inset-0 max-md:z-50', async () => {
     vi.stubGlobal('fetch', vi.fn(async () => okFile('text', 'hi')));
     const wrapper = mountPanel();
     await tick();
@@ -510,7 +510,7 @@ describe('FilePreviewPanel 右侧面板形态（#1041）', () => {
       expect(shellCls).toContain(cls);
     }
     const panelCls = (wrapper.find('[role="region"]').element as HTMLElement).className;
-    for (const cls of ['md:shrink-0', 'md:w-[42rem]', 'md:max-w-[55%]', 'md:h-full', 'md:border-l', 'md:border-black/10']) {
+    for (const cls of ['md:shrink', 'md:w-[42rem]', 'md:h-full', 'md:border-l', 'md:border-black/10']) {
       expect(panelCls).toContain(cls);
     }
     for (const cls of ['max-md:absolute', 'max-md:inset-x-0', 'max-md:bottom-0', 'max-md:rounded-t-lg']) {
