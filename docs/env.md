@@ -610,30 +610,30 @@ Note for the ops session: if the ops/agent session on the target environment is 
 
 ## Appendix A: ⚠️ checklist awaiting the decision-maker’s confirmation (the design side)
 
-> 设计侧问题：与环境无关，需要决策者拍板；不定则对应 deploy 变量无法最终定值。
+> Design-side questions: unrelated to the environment, they need the decision-maker to rule on them; until they are ruled on, the corresponding deploy variables cannot get their final values.
 
-| # | 事项 | 当前倾向 | 阻塞 |
+| # | Item | Current inclination | Blocked on |
 |---|---|---|---|
-| 1 | base domain = `erix.vip` | 与内网 Gitea 主机名同域（主机名见冷层）| deploy 变量 |
-| 2 | 证书 = Let's Encrypt DNS-01（🕓 部署期事项，P1 开发不需要） | 需 erix.vip zone 可 API 操作；否则内部 CA | P1 TLS（部署期；开发期自签/http，见 §0） |
-| 3 | 平台 VPN-only（🕓 部署期事项，P1 开发不需要） | 是 | 安全模型（部署期） |
-| 4 | 出口无强制正向代理 | 按「无」设计；若有，影响安全团队 egress 策略的落地方式与 LLM 网关上游连通性（§3） | 部署前确认 |
-| 4a | （已移出本清单）出口管控不再是设计侧待确认项：已定外部依赖（安全团队），作为部署前置条件见 §9 第 14 项（issue #3） | — | — |
-| 5 | 端口冲突时的处理方案选择（若目标环境 443 被占用）（🕓 部署期事项，P1 开发不需要） | 方案 1（迁移占用者）；过渡期方案 2（8443），见 §5.1 | 部署前检查项，**非设计硬阻塞** |
-| 6 | SSO provider 事实（issuer/client；**role 不从 claim 同步**） | P1 先本地账号 + TOTP | P2 前必须确认 |
-| 7 | ACME_EMAIL / DNS provider token | 决策者提供 | deploy 变量 |
+| 1 | base domain = `erix.vip` | shares the domain with the intranet Gitea hostname (the hostname is in the cold layer)| deploy variables |
+| 2 | certificates = Let's Encrypt DNS-01 (🕓 a deployment-time item, not needed for P1 development) | needs the erix.vip zone to be operable through an API; otherwise an internal CA | P1 TLS (deployment time; during development self-signed/http, see §0) |
+| 3 | the platform is VPN-only (🕓 a deployment-time item, not needed for P1 development) | yes | the security model (deployment time) |
+| 4 | no mandatory forward proxy on the egress | designed as “none”; if there is one, it affects how the security team's egress policy is applied and the connectivity to the LLM gateway upstream (§3) | confirm before deployment |
+| 4a | (moved out of this list) egress control is no longer a design-side item awaiting confirmation: it has been decided as an external dependency (the security team), and as a deployment prerequisite it is item 14 of §9 (issue #3) | — | — |
+| 5 | which handling plan to choose when ports conflict (if 443 is already occupied in the target environment) (🕓 a deployment-time item, not needed for P1 development) | plan 1 (move the occupant); during the transition plan 2 (8443), see §5.1 | a pre-deployment check item, **not a hard design blocker** |
+| 6 | the SSO provider facts (issuer/client; **role is not synced from the claim**) | P1 starts with local accounts + TOTP | must be confirmed before P2 |
+| 7 | ACME_EMAIL / the DNS provider token | provided by the decision-maker | deploy variables |
 
-## 附录 B：⚠️ 目标环境待探测清单（环境侧）
+## Appendix B: ⚠️ checklist to probe in the target environment (the environment side)
 
-> 环境侧问题：答案因目标环境而异，必须在目标环境上实测（命令见 §9）；参考实例 A 的实测值（§8）只是示例。
+> Environment-side questions: the answers differ by target environment and must be measured on the target environment (the commands are in §9); the measured values of reference instance A (§8) are only an example.
 >
-> 🕓 第 1、4 项为**部署期事项（P1 开发不需要）**，开发期按 §0 执行即可（决策者 2026-09，issue #3 评论）。
+> 🕓 Items 1 and 4 are **deployment-time items (not needed for P1 development)**; during development follow §0 (decision-maker 2026-09, a comment on issue #3).
 
-| # | 事项 | 探测方式 | 对应参数 |
+| # | Item | How to probe | The corresponding parameter |
 |---|---|---|---|
-| 1 | ingress 端口（80/443）可用性（🕓 部署期事项） | §9 第 6 项 | `TRAEFIK_WEB_PORT` / `TRAEFIK_WEBSECURE_PORT` |
-| 2 | Docker / Portainer 版本与存在性 | §9 第 1、8 项 | §7 |
-| 3 | CPU / 内存 / 磁盘资源 | §9 第 3~5 项 | §7 容量评估 |
-| 4 | 内网 DNS 泛解析支持（🕓 部署期事项） | §9 第 10 项 | §1 DNS 泛解析 |
-| 5 | 出口是否存在强制正向代理 | §9 第 12 项 | §3 正向代理 |
-| 6 | `DATA_ROOT` / `USER_SPACE_ROOT` 路径可写 | §9 第 5、13 项 | §6 路径 |
+| 1 | availability of the ingress ports (80/443) (🕓 a deployment-time item) | §9 item 6 | `TRAEFIK_WEB_PORT` / `TRAEFIK_WEBSECURE_PORT` |
+| 2 | the presence and versions of Docker / Portainer | §9 items 1, 8 | §7 |
+| 3 | CPU / memory / disk resources | §9 items 3~5 | §7 capacity assessment |
+| 4 | wildcard DNS support on the intranet (🕓 a deployment-time item) | §9 item 10 | §1 wildcard DNS |
+| 5 | whether a mandatory forward proxy exists on the egress | §9 item 12 | §3 forward proxy |
+| 6 | the `DATA_ROOT` / `USER_SPACE_ROOT` paths are writable | §9 items 5, 13 | §6 paths |
