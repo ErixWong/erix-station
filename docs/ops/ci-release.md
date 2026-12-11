@@ -202,29 +202,29 @@ branch first and let CI go green once; **a red PR is not merged**.
    localeParity +1) + M3 +7 (`tool_replay_decision_required` neutral divider row, bilingual, dirty values, payload entirely missing; localeParity +1); mutations: `EVENT_TYPES` and `HISTORY_REPLAY_TYPES` **removed separately each go red** (the former = realtime receives not a single one, the latter = disappears after refresh, the two symptoms are distinguishable); `#283` frontend **+13**: M1 +8 (`useEventStream.spec` missing `duration_ms` → `card.dur` stays `undefined`, the wording shows no `0ms`/`undefined`/empty parentheses; `formatDuration` in `toolSummary.spec` has three tiers `Nms`/`X.Ys`/`Xm Ys`; the bilingual key `stream.event.toolResultNoDur` enters localeParity), M3 +5 (`useEventStream.spec` projection with/without a value → the presence of the `dur` key + **the realtime value is not overwritten by the projection**, the refresh path of `StreamPanel.spec` renders `✓ 4.3s` and old data shows no `0ms`)
    ; the main agent personally ran mutations: add `?? 0` back → 2 red; change it so the projection unconditionally overwrites realtime → exactly 1 red. #255 frontend ②③④ from 431→488: **added 3 spec files +57** — `lib/forcePasswordGuard.spec.ts` 15 (11 function-level unit tests for the restricted-state guard criteria + 3 circuit-breaker budget + 1 “after exceeding the budget `used` no longer grows”, the latter two are gaps exposed when the main agent personally ran the “increment before checking” mutation and it was all-green at the time), `lib/forcePasswordErrors.spec.ts` 16 (a table-level assertion of the error-code → key mapping table + fetching the real wording in both languages), `views/ForcePasswordErrors.spec.ts` 24 (the render side / five forms of `[object Object]` / the global 403 fallback); `router.spec.ts` 11→13 (circuit-breaker wiring: 16 consecutive real landing navigations do not consume the budget + `vi.mock` builds two-state criteria to reproduce the dead loop, proving the circuit breaker is not a decoration); `views/ForcePasswordChangeView.spec.ts` 21 cases unchanged to a character. The main agent independently re-ran mutations for evidence: `reset()` empty implementation / default budget 12→2 / increment before checking / comment out the `router.afterEach` zeroing ((a)(b)
    both red) all **go red in seconds on the named cases, zero hangs**. #255 frontend ① “force first-login change-password screen” from 410→431: new file `views/ForcePasswordChangeView.spec.ts` 21 cases — the gate renders, “cannot be closed” (no dialog/mask/close button and changing the URL still cannot get in), deep-link refresh rebuild, `/login` is not a bypass route, the success path must re-`GET /api/me` (forbidden to clear the flag locally), **with false everything is as before**, the bilingual key set is verbatim identical, the `[object Object]` counter-proof of `toDisplayText`; the old 29 files unchanged to a character and still all-green. #261B “retry the previous message” from 391→410 (`workbench.spec` +8 state machine/guards, `ComposerBar.spec` +7 three-state rendering and forwarding, `useEventStream.spec` +4 banner errorCode two states and i18n same shape); the backend and runner baseline unchanged (**1187 / 286**, reproduced on this machine 2026-10-15).
-   `NODE_ENV=development` 是**必需**的：devDependencies（vite/tailwind/vitest）在 `NODE_ENV=production` 下会被 `npm ci` 跳过。
-   基线拆解：**23 文件 / 329 通过**（#246 交付② 单 A 与 #252 时的基线）+ `#246 交付② 单 B`（工单 `feat-261011-B2`，纯前端）净增 **6 文件 / 62 项**：
-   预览端口面板的端点与票 URL 拼装 15（`src/lib/previewPorts.spec.ts`）、数据层（签票时机 / 新标签地址 / 改块 body）12
-   （`src/composables/usePreviewPorts.spec.ts`）、列表四态与 `state` 口径 13（`src/components/PreviewPortsPanel.spec.ts`）、
-   工作台区块（进视图拉列表 + **未点击不得签票**）6（`src/views/WorkbenchPreviewPorts.spec.ts`）、
-   管理台改块（**未确认不得发 POST** / 409 全文 / 400 指 `block_start`）10（`src/views/AdminPreviewPorts.spec.ts`）、
-   i18n 双语键集对齐 6（`src/i18n/localeParity.spec.ts`）。既有 329 项一条没改、一条没红。
+   `NODE_ENV=development` is **required**: devDependencies (vite/tailwind/vitest) are skipped by `npm ci` under `NODE_ENV=production`.
+   baseline breakdown: **23 files / 329 passing** (the baseline at #246 delivery② ticket A and #252) + `#246 delivery② ticket B` (ticket `feat-261011-B2`, pure frontend) net increase **6 files / 62 items**:
+   preview-port panel endpoint and ticket URL assembly 15 (`src/lib/previewPorts.spec.ts`), data layer (ticket-signing timing / new-tab address / edit-block body) 12
+   (`src/composables/usePreviewPorts.spec.ts`), list four states and the `state` criterion 13 (`src/components/PreviewPortsPanel.spec.ts`),
+   workbench section (fetch the list on entering the view + **must not sign a ticket unless clicked**) 6 (`src/views/WorkbenchPreviewPorts.spec.ts`),
+   admin-console edit block (**must not send POST unless confirmed** / 409 full text / 400 points at `block_start`) 10 (`src/views/AdminPreviewPorts.spec.ts`),
+   i18n bilingual key-set alignment 6 (`src/i18n/localeParity.spec.ts`). The existing 329 items: not one changed, not one red.
 
-**镜像构建校验（261125 起只在 `workflow_dispatch` + `build_images=all` 时跑，三镜像全建）**
+ **Image build validation (since 261125 it runs only on `workflow_dispatch` + `build_images=all`, all three images built)**
 
-| 镜像 | 构建上下文 / Dockerfile | 触发路径 |
+ | Image | Build context / Dockerfile | Trigger paths |
 |---|---|---|
-| portal | context `.`（仓库根）+ `portal/Dockerfile`（= `deploy/docker-compose.yml:111-113` service `station-portal`） | `portal/**`、`package.json`、`package-lock.json`、**`docs/data/**`、`deploy/migrations/**`、`.dockerignore`** |
-| FDE | context `runner/`（= `portal/integration/lib/fde-image.mjs:36` 的 `build -t <img> runner/`） | `runner/**` |
-| fde-proxy | context `deploy/fde-proxy`（= `deploy/docker-compose.yml:63-65` service `station-docker-proxy`） | `deploy/fde-proxy/**` |
+ | portal | context `.` (repo root) + `portal/Dockerfile` (= `deploy/docker-compose.yml:111-113` service `station-portal`) | `portal/**`, `package.json`, `package-lock.json`, **`docs/data/**`, `deploy/migrations/**`, `.dockerignore`** |
+ | FDE | context `runner/` (= the `build -t <img> runner/` at `portal/integration/lib/fde-image.mjs:36`) | `runner/**` |
+ | fde-proxy | context `deploy/fde-proxy` (= `deploy/docker-compose.yml:63-65` service `station-docker-proxy`) | `deploy/fde-proxy/**` |
 
-- 后三类是**按仓库实际补的**：`portal/Dockerfile:31` COPY 了 `docs/data/`、`:34` COPY 了 `deploy/migrations/`、
-  根 `.dockerignore` 参与 context `.` 的上下文计算 ⇒ 它们变了镜像内容就变，不构建校验就是假绿。
-  （工单原表只列了 `portal/**` + 根 `package*.json`。）
-- CI **不传** `HTTP_PROXY/HTTPS_PROXY/NO_PROXY` build args，也不加 `--network=host`：
-  `runner/Dockerfile:55-74` 那层从 github.com / dl.gitea.io / gitlab.com 直连下 gh/tea/glab，
-  本开发机在墙内必须走代理（`fde-image.mjs:26-40`），GitHub runner 直连可达；
-  而 **build args 参与 Docker 缓存键** ⇒ CI 恒不传，缓存键保持稳定。
+- the last three kinds were **added per the actual repo**: `portal/Dockerfile:31` COPYs `docs/data/`, `:34` COPYs `deploy/migrations/`,
+  the root `.dockerignore` participates in the context computation of context `.` ⇒ when they change the image content changes, and not building to validate is a false green.
+  (the ticket's original table only listed `portal/**` + the root `package*.json`.)
+- CI does **not pass** the `HTTP_PROXY/HTTPS_PROXY/NO_PROXY` build args, nor does it add `--network=host`:
+  the layer at `runner/Dockerfile:55-74` downloads gh/tea/glab directly from github.com / dl.gitea.io / gitlab.com,
+  this development machine sits behind the firewall and must go through a proxy (`fde-image.mjs:26-40`), whereas the GitHub runner reaches them directly;
+  whereas **build args participate in the Docker cache key** ⇒ CI always omits them, keeping the cache key stable.
 
 ---
 
