@@ -3,7 +3,7 @@ import { describe, expect, it } from 'vitest';
 import { mount } from '@vue/test-utils';
 import DelimitedTable from './DelimitedTable.vue';
 import { i18n, setLocale } from '../i18n';
-import { MAX_TABLE_ROWS } from '../lib/delimitedTable';
+import { MAX_TABLE_COLS, MAX_TABLE_ROWS } from '../lib/delimitedTable';
 
 function mountTable(text: string, path: string) {
   return mount(DelimitedTable, {
@@ -53,5 +53,21 @@ describe('DelimitedTable（#1030 A2）', () => {
     const w = mountTable('', 'e.csv');
     expect(w.find('table').exists()).toBe(false);
     expect(w.text()).toContain('空表格');
+  });
+});
+
+describe('DelimitedTable 超宽表（#1033 评审：只限行数挡不住一行两百万个逗号）', () => {
+  it('列数超上限：只渲染前 MAX_TABLE_COLS 个 <th>/<td>，并给列截断提示', async () => {
+    const wide = Array.from({ length: MAX_TABLE_COLS + 100 }, (_, i) => `c${i}`).join(',');
+    const w = mountTable(`${wide}\n${wide}`, 'w.csv');
+    expect(w.findAll('th').length).toBe(MAX_TABLE_COLS);
+    expect(w.findAll('td').length).toBe(MAX_TABLE_COLS);
+    expect(w.text()).toContain(`前 ${MAX_TABLE_COLS} 列`); // preview.tableColsTruncated
+  });
+
+  it('未超列上限：不出现列截断提示', async () => {
+    const w = mountTable('a,b\n1,2', 'w.csv');
+    expect(w.findAll('th').length).toBe(2);
+    expect(w.text()).not.toContain('列数超过上限');
   });
 });

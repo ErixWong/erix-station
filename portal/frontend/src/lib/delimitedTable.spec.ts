@@ -1,7 +1,7 @@
 // delimitedTable 纯函数单测（issue #1030 A2）：带引号字段、字段内换行、双引号转义、CRLF、
 // 尾部行结束不追加空行、空文本、TSV 制表符分隔、truncateRows、行数上限常量。
 import { describe, expect, it } from 'vitest';
-import { MAX_TABLE_ROWS, parseDelimited, truncateRows } from './delimitedTable';
+import { MAX_TABLE_COLS, MAX_TABLE_ROWS, parseDelimited, parseDelimitedTable, truncateRows } from './delimitedTable';
 
 describe('parseDelimited', () => {
   it('普通逗号/制表分隔 + 多行', () => {
@@ -49,5 +49,34 @@ describe('truncateRows / MAX_TABLE_ROWS', () => {
     expect(truncateRows(rows, 3)).toEqual([['0'], ['1'], ['2']]);
     expect(truncateRows(rows, 10)).toEqual(rows);
     expect(truncateRows(rows, 0)).toEqual([]);
+  });
+});
+
+describe('parseDelimitedTable（#1033 评审补的两条口径）', () => {
+  it('空引号字段 `""` 是一个字段，不是空文件（旧实现会退化成「空表格」）', () => {
+    expect(parseDelimited('""', ',')).toEqual([['']]);
+    expect(parseDelimited('a,""', ',')).toEqual([['a', '']]);
+    // 连续两行都是 `""`：第二行不许被收尾条件吞掉
+    expect(parseDelimited('""\n""', ',')).toEqual([[''], ['']]);
+  });
+
+  it('列数有上限：超宽行只存前 MAX_TABLE_COLS 列，并回报 colsTruncated', () => {
+    const wide = Array.from({ length: MAX_TABLE_COLS + 50 }, (_, i) => `c${i}`).join(',');
+    const parsed = parseDelimitedTable(wide, ',');
+    expect(parsed.rows[0].length).toBe(MAX_TABLE_COLS);
+    expect(parsed.rows[0][0]).toBe('c0');
+    expect(parsed.rows[0][MAX_TABLE_COLS - 1]).toBe(`c${MAX_TABLE_COLS - 1}`);
+    expect(parsed.colsTruncated).toBe(true);
+  });
+
+  it('未超列上限时 colsTruncated 为 false（不许常态误报）', () => {
+    const parsed = parseDelimitedTable('a,b,c\n1,2,3', ',');
+    expect(parsed.rows).toEqual([['a', 'b', 'c'], ['1', '2', '3']]);
+    expect(parsed.colsTruncated).toBe(false);
+  });
+
+  it('未闭合引号保持宽容：余下内容当该字段正文（不报错、不丢内容）', () => {
+    expect(parseDelimited('"abc', ',')).toEqual([['abc']]);
+    expect(parseDelimited('a,"b\nc', ',')).toEqual([['a', 'b\nc']]);
   });
 });

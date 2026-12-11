@@ -203,6 +203,9 @@ describe('FilePreviewModal（issue #84 P6 文件预览）', () => {
     const toggle = wrapper.find('[aria-pressed]');
     expect(toggle.exists()).toBe(true);
     expect(toggle.attributes('aria-pressed')).toBe('false');
+    // #1033 评审：切换按钮用**稳定名** + aria-pressed 表达状态。
+    // 动作式文案会让屏幕阅读器在源码态读出「预览，已按下」，与真实状态相反。
+    expect(toggle.text()).toBe('源码');
     // 切到源码：markdown 未注册 prism 语言⇒自然退纯文本，但仍是逐行 + 行号的 SourceCodeView
     await toggle.trigger('click');
     await settle();
@@ -212,6 +215,8 @@ describe('FilePreviewModal（issue #84 P6 文件预览）', () => {
     const numbered = wrapper.findAll('[data-line-number]');
     expect(numbered.length).toBe(mdSrc.split('\n').length);
     expect(wrapper.findAll('.file-source-line-content').map((w) => w.text()).join('\n')).toBe(mdSrc);
+    // 源码态下按钮名仍是「源码」，靠 aria-pressed 表达状态（不许换成「预览」）
+    expect(wrapper.find('[aria-pressed]').text()).toBe('源码');
     // 再点回 preview
     await wrapper.find('[aria-pressed]').trigger('click');
     await settle();

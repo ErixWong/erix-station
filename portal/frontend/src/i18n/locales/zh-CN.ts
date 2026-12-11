@@ -730,9 +730,11 @@ export const zhCN = {
     highlightDegraded: '文件过大或该语言暂不支持语法高亮，已以纯文本显示（保留行号）',
     // #1030 A2：CSV/TSV 表格预览的超行提示与空表文案。
     tableTruncated: '仅显示前 {shown} 行，共 {total} 行',
+    tableColsTruncated: '列数超过上限，仅显示前 {max} 列',
     tableEmpty: '空表格',
     // #1030 A3：Markdown 预览/源码两态切换按钮文案。
-    modePreview: '预览',
+    // 切换按钮用**稳定名** + aria-pressed 表达状态（#1033 评审：动作式文案会让
+    // 屏幕阅读器读出「预览，已按下」而实际处于源码态）。故只有 modeSource 一个键。
     modeSource: '源码',
   },
   // 预览端口面板（issue #246 交付② 单 B：工作台「预览端口」区块 + 管理台 FDE 详情面板）。

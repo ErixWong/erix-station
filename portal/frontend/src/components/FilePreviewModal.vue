@@ -10,7 +10,7 @@
 // 失败态（413/415/502/网络）：错误 message 直显 + 「下载」按钮（P0：死路页的出口）。
 // 交互对齐 SessionPickerModal：dialog 语义（role/aria-modal）、Esc 关闭、打开焦点进 dialog、
 // 关闭归还触发按钮、锁背景滚动。
-import { computed, defineAsyncComponent, nextTick, onMounted, onUnmounted, ref, useTemplateRef, watch } from 'vue';
+import { computed, defineAsyncComponent, defineComponent, h, nextTick, onMounted, onUnmounted, ref, useTemplateRef, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { api } from '../api';
 import { renderMarkdown } from '../lib/markdown';
@@ -34,7 +34,18 @@ import DelimitedTable from './DelimitedTable.vue';
 // 静态 import 会把它们全并进 WorkbenchView 主 chunk（实测 1929kB → 2022kB，gzip +29kB），
 // 于是「从不预览文件」的用户也要在登录后付这笔钱。defineAsyncComponent 让它落到独立 chunk，
 // 只在真打开一个文本文件时才拉。
-const SourceCodeView = defineAsyncComponent(() => import('./SourceCodeView.vue'));
+// 带 loadingComponent：chunk 未到时内容区不得留白（#1033 评审），否则用户看到一片空白。
+const AsyncLoading = defineComponent({
+  setup() {
+    const { t } = useI18n();
+    return () => h('p', { class: 'muted py-6 text-center text-sm' }, t('common.loading'));
+  },
+});
+const SourceCodeView = defineAsyncComponent({
+  loader: () => import('./SourceCodeView.vue'),
+  loadingComponent: AsyncLoading,
+  delay: 0,
+});
 
 // issue #101 P2：用户可见文案走 i18n（preview.* / common.*）；错误 message 来自后端（原样展示）。
 const { t } = useI18n();
@@ -139,9 +150,10 @@ function onKeydown(e: KeyboardEvent) {
             v-if="isMarkdown"
             type="button"
             :aria-pressed="mdSourceMode"
-            class="shrink-0 rounded-md border border-black/15 px-2 py-1 text-sm hover:bg-black/5"
+            :title="t('preview.modeSource')"
+            class="shrink-0 rounded-md border border-black/15 px-2 py-1 text-sm hover:bg-black/5 aria-pressed:bg-black/10 aria-pressed:font-semibold"
             @click="mdSourceMode = !mdSourceMode"
-          >{{ mdSourceMode ? t('preview.modePreview') : t('preview.modeSource') }}</button>
+          >{{ t('preview.modeSource') }}</button>
           <a
             :href="dlUrl"
             class="shrink-0 rounded-md px-2 py-1 text-sm hover:bg-black/5"
