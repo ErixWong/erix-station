@@ -1,7 +1,7 @@
 <script setup lang="ts">
 // docx 前端渲染（issue #795）：docx-preview 把 OOXML 直接画成 HTML（字节走 mode=stream）。
 // 字节由 useFileBytes 取（/api/file?mode=stream，>20MB 已在上游降级）。
-// 组件只负责渲染：失败/超限一律 emit('failed', …)，提示文案与下载出口统一由 FilePreviewModal
+// 组件只负责渲染：失败/超限一律 emit('failed', …)，提示文案与下载出口统一由 FilePreviewPanel
 // 出——组件自己不放下载按钮（否则同一屏会出现两个出口）。
 // styleEl 是组件内的独立 div：docx-preview 的产物样式随之进、随组件卸载一起没，不污染全局 head。
 import { onMounted, ref, useTemplateRef } from 'vue';

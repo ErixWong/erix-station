@@ -4,7 +4,7 @@
 // 红色集合的唯一来源是 `lib/terminationReasons.ts#RUN_TERMINATION_SYSERR_REASONS`，
 // 本文件**不另造**任何状态枚举。
 //
-// dialog 语义照抄 FilePreviewModal / SessionPickerModal：role+aria-modal、Esc 关闭、
+// dialog 语义照抄 FilePreviewPanel / SessionPickerModal：role+aria-modal、Esc 关闭、
 // 打开焦点进 dialog、关闭归还触发元素、锁背景滚动。
 //
 // 轮询四条纪律（缺一不可，逐条有 spec 钉住）：
@@ -231,7 +231,7 @@ watch(parentRunActive, (active) => {
   if (!active) clearTimer();
 });
 
-// ── dialog 语义（对齐 FilePreviewModal）─────────────────────────────────────────────
+// ── dialog 语义（对齐 FilePreviewPanel）─────────────────────────────────────────────
 const dialogEl = useTemplateRef<HTMLElement>('dialogEl');
 let previousFocus: Element | null = null;
 let previousOverflow = '';

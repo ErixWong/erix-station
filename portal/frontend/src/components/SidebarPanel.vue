@@ -25,7 +25,7 @@ import type { Session } from '../stores/workbench';
 import { SESSION_TITLE_MAX_LEN } from '../lib/constants';
 import DirSelect from './DirSelect.vue';
 import DirectoryTree from './DirectoryTree.vue';
-import FilePreviewModal from './FilePreviewModal.vue';
+import FilePreviewPanel from './FilePreviewPanel.vue';
 import NewDirectoryModal from './NewDirectoryModal.vue';
 import { listenerItemsForProject } from '../lib/previewPorts';
 import PreviewPortsPanel from './PreviewPortsPanel.vue';
@@ -586,7 +586,7 @@ function messageCountSuffix(s: Session): string {
     </div>
 
     <!-- issue #84 P6：文件预览 modal（v-if 挂载：打开才发 /api/file，关闭即卸载归还焦点） -->
-    <FilePreviewModal
+    <FilePreviewPanel
       v-if="previewTarget"
       :cwd="previewTarget.cwd"
       :path="previewTarget.path"

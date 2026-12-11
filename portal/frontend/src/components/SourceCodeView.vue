@@ -1,6 +1,6 @@
 <script setup lang="ts">
 // 文件预览 · 源码视图（issue #1030 A1）：逐行 + 行号 + Prism 高亮的文本渲染组件。
-// 渲染结构是被单测钉住的契约（FilePreviewModal.spec 的文本分支）：最外层 <pre>；每行一个
+// 渲染结构是被单测钉住的契约（FilePreviewPanel.spec 的文本分支）：最外层 <pre>；每行一个
 // span.file-source-line[data-line-number=<1-based>]；行号是独立 aria-hidden span；正文在
 // span.file-source-line-content。高亮不可用（语言未注册 / 命中退化闸）时正文退纯文本，行号照常。
 // 高亮 HTML 来自 Prism 自身转义输出，安全面与 markdown 渲染同口径；纯文本分支走插值（Vue 自动转义），
