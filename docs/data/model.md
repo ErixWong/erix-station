@@ -1234,17 +1234,17 @@ Primary key: `PRIMARY KEY (transcript_key, dedup_key)`.
 ### 2.7 `fde_llm_bindings.state`
 
 ```
- 建虚拟 key（portal 调网关 admin API → 写行 active）
+ Create virtual key (portal calls the gateway admin API → write row as active)
         │
-   ┌────▼────┐   offboarding / 轮换旧代次   ┌────────┐
+   ┌────▼────┐   offboarding / rotate the previous generation   ┌────────┐
    │ active  │ ───────────────────────────▶ │ revoked│
    └─────────┘                              └────────┘
 ```
 
-| 状态 | 产生方 | 消费方 |
+| State | Producer | Consumer |
 |---|---|---|
-| `active` | portal：onboarding 建虚拟 key（网关 admin API + 本表一行 + Traefik 注入路由 outbox） | Traefik：`Authorization` 注入；网关：额度/模型白名单/用量 |
-| `revoked`（终态） | portal：offboarding / 轮换（旧代次吊销，`revoked_at` 必填） | Traefik：删除对应 LLM 注入路由（outbox op=delete）；网关：吊销 key |
+| `active` | portal: create the virtual key at onboarding (gateway admin API + one row in this table + Traefik injection-route outbox) | Traefik: `Authorization` injection; gateway: quota / model allowlist / usage |
+| `revoked` (terminal state) | portal: offboarding / rotation (revoke the previous generation, `revoked_at` required) | Traefik: delete the corresponding LLM injection route (outbox op=delete); gateway: revoke the key |
 
 ### 2.8 崩溃恢复流程（run 级，方案 B：同 run_id re-claim）
 
