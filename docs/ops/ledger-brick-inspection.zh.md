@@ -24,7 +24,7 @@
 
 - **链式 `partOf`**：查 `record->>'partOf'` 存在、且它指向的那行也带 `record->>'partOf'` 的行；期望 **0 行**。计数非 0 只说明**形状**，不说明**健康度**：折叠一旦接进引擎面向的 `store.load()`，链式行在读侧就是被容忍的。
 - **被超车的 `:input:` 行**：原文 §5.1 那条谓词——同 `transcript_key` 且同 `round`、`record ? 'seq'` 成立且 `append_seq` 更大；期望 **0 行**。
-- **体积超标**：按会话列出 `folded` 行的 `round`、`octet_length(record::text)` 与折叠载荷字节数，按 `round` 排序（契约闸是 `1 MiB`）；再跑全库变体，按 `max(octet_length(record::text))` 给会话排序，看谁下一个撞闸——最大折叠记录已过 `800 KB` 的会话就是下一个候选。
+- **体积超标**：按会话列出 `folded` 行的 `round`、`octet_length(record::text)` 与折叠载荷字节数，按 `round` 排序（契约闸是 `1 MiB`，**量的是字节，不是字符**——所以用 `octet_length`）；再跑全库变体，按 `max(octet_length(record::text))` 给会话排序，看谁下一个撞闸——最大折叠记录已过 `800 KB` 的会话就是下一个候选。
 - **再定位**：是哪些会话、哪些轮（`round` + `append_seq`），并读那条单轮形状自检，看清「一条健康的聚合消息」长什么样——修完抽样复验比的就是它。
 - **绝不拿界面替这些查询**：站内自己投影账本、自己解链，所以「页面正常」正是一只砖账本从外面看到的样子。
 

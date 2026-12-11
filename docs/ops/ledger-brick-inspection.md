@@ -36,7 +36,7 @@ Details and the day's evidence: [`transcript-ledger-inspection.md`](transcript-l
 - **Overtaken `:input:` rows**: the predicate of §5.1 of the snapshot — same `transcript_key` and `round`, a row where
   `record ? 'seq'` holds at a higher `append_seq`; expect **0 rows**.
 - **Oversized records**: per session, list `round`, `octet_length(record::text)` and the folded-payload byte length for
-  the `folded` rows ordered by `round` (the contract cap is `1 MiB`), then run the fleet-wide variant ordering sessions
+  the `folded` rows ordered by `round` (the contract cap is `1 MiB`, **measured in bytes, not characters** — hence `octet_length`), then run the fleet-wide variant ordering sessions
   by `max(octet_length(record::text))` — who hits the cap next. A session whose biggest folded record is already past
   `800 KB` is the next candidate.
 - **Then locate**: which sessions and which rounds (`round` + `append_seq`), and read the per-round shape check to see
