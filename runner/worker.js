@@ -39,6 +39,7 @@ import { createShellTools } from './lib/shell-tools.js';
 // issue #537 / #662（审查 run 只读隔离）：审查 run 只读工具装配（纯函数、只 import node: 内建，
 // 故能被 portal 侧测试跨目录 import 同一份口径）。#690：只读面与快照是两件事，快照删了、这里留。
 import { isReviewOnly, filterReviewExecutors, filterReviewSchemas } from './lib/review-tools.js';
+import { replyLocaleSection } from './lib/reply-locale.js'; // issue #1031：账号语言偏好 ⇒ 强制回复语言（纯函数，见该文件）
 import { createNotesTools } from './lib/notes-tools.js';
 import { createFoldNoteSink } from './lib/fold-notes.js';
 import { engineDiagnosticNotice, summarizerFailureNotice } from './lib/engine-notices.js';
@@ -130,6 +131,13 @@ const SYSTEM_PROMPT = `你是运行在 FDE 工作台容器中的编码 agent，�
 3. 只在**真的需要他参与**时提问：需求有歧义、要他在几个方案里拍板、缺了他才有的信息（密码、外部地址、预期行为）。工具报错、目录不存在、依赖没装——这些是你自己的活，不要拿它们打断用户。
 4. 预计要跑比较久的命令（安装依赖、构建、跑测试、起 dev server）先把要做什么说出来，跑完再报结果；失败也要说清楚失败在哪一步、你接下来怎么绕过，不要把失败咽下去只给一个成功收尾。
 5. 播报是**进度**不是报告：一句话就够，不要为了播报而反复读同一个文件、也不要把它写成第二段交付摘要。`;
+
+// issue #1031：账号语言偏好（env RUN_LOCALE，由 agentd 从 ticket.run.locale 落下）。
+// 设过 ⇒ 追加一段**显式优先于「交付规则」第 6 条**的语言指令；没设/脏值 ⇒ 空串，
+// 于是 `system` 的拼接结果与本次改动前**逐字节相同**（既有 #451 断言不破）。
+// 生成逻辑抽在 lib/reply-locale.js（纯函数，可单测）；这里只把 env 喂进来。
+const RUN_LOCALE = process.env.RUN_LOCALE;
+const localeSection = replyLocaleSection(RUN_LOCALE);
 
 // issue #608 §6.1：等 agentd 代取配置的上限。为什么必需：`ipcRequest` 本身无超时，
 // agentd 一旦卡住，worker 就永远停在「还没开始跑」——而那比「本次 run 没 MCP」严重得多。
@@ -1226,7 +1234,7 @@ async function startRun(msg) {
           // issue #451：AGENTS.md 链已由宿主注入（`agentsMdSection` 为空时**逐字节等于**原 SYSTEM_PROMPT）。
           // issue #595：末尾再拼一段「平台技能」（`capabilitySection` 为空时同上，逐字节不变）。
           // 防漂移锁：runner/test/system-prompt.test.js 数本行的拼装形状（裸常量 = 注入整条死掉且不报错）。
-          system: SYSTEM_PROMPT + agentsMdSection + capabilitySection,
+          system: SYSTEM_PROMPT + agentsMdSection + capabilitySection + localeSection,
           wrapup: false,
           ...buildEngineSeedOptions({ resume: transcriptPlan.resume === true, task }),
         },

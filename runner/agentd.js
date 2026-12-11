@@ -1313,6 +1313,11 @@ function buildWorkerEnv(runStart, baseEnv = process.env) {
   if (runStart?.review_only === true) {
     childEnv.RUN_REVIEW_ONLY = '1';
   }
+  // issue #1031：账号语言偏好（portal 侧 ticket.run.locale）⇒ worker 强制回复语言。
+  // 白名单严格收（只认 zh-CN / en）：脏值/缺失一律不设 ⇒ worker 回落到「跟用户消息语言」。
+  if (runStart?.locale === 'zh-CN' || runStart?.locale === 'en') {
+    childEnv.RUN_LOCALE = runStart.locale;
+  }
   return childEnv;
 }
 

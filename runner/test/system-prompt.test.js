@@ -364,7 +364,8 @@ test('#451 接线锁①：collectAgentsMd( 恰好 1 次，且采集/渲染/拼�
 test('#451 接线锁②：config.input.system 是 SYSTEM_PROMPT + agentsMdSection（不是裸 SYSTEM_PROMPT）', () => {
   const src = fs.readFileSync(path.join(RUNNER_DIR, 'worker.js'), 'utf8');
   // #595：拼装形状从两段变三段（`capabilitySection` 为空时逐字节等于两段版 ⇒ 空容器零影响）。
-  assert.match(src, /system: SYSTEM_PROMPT \+ agentsMdSection \+ capabilitySection,/,
+  // #1031：再拼一段 localeSection（账号语言），必须是拼接式的末项；正则锁到 + localeSection, 结尾同时锁住内容与顺序。
+  assert.match(src, /system: SYSTEM_PROMPT \+ agentsMdSection \+ capabilitySection \+ localeSection,/,
     '注入点必须同时拼上约定文件段与平台技能段；漏掉任一段等于那条功能整条死掉，而且不会有任何报错');
   assert.equal((src.match(/system: SYSTEM_PROMPT(?! \+ agentsMdSection \+ capabilitySection)/g) ?? []).length, 0,
     '不得有任何「裸 SYSTEM_PROMPT」的 system 拼装点（设计稿 §6.2 W1）：第二处会让人以为注入生效了');
