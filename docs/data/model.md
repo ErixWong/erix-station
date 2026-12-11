@@ -1184,31 +1184,31 @@ Primary key: `PRIMARY KEY (transcript_key, dedup_key)`.
 ### 2.5 `route_outbox.state`
 
 ```
- portal 写 desired state + outbox 行 + 同事务递增 route_revisions（revision 递增）
+ portal writes desired state + the outbox row + increments route_revisions in the same transaction (revision increases)
         │
-   ┌────▼─────┐   reconciler 领取（FOR UPDATE SKIP LOCKED，写 claimed_at/lease_until/worker_id）   ┌────────────┐
+   ┌────▼─────┐   reconciler claim (FOR UPDATE SKIP LOCKED, writes claimed_at/lease_until/worker_id)   ┌────────────┐
    │ pending  │ ────────────────────────────────────────────────────────────────────────────────▶ │ processing │
    └──────────┘                                                                                    └─────┬──────┘
-                         租约到期未完成 → reaper 回收 pending（attempts+1）│
-                                              发布失败且 attempts < max → 退回 pending（退避重试，attempts+1）
-                                                         发布成功│  发布失败且 attempts 耗尽
+                         lease expired without completion → the reaper reclaims it to pending (attempts+1) │
+                                              publish failed and attempts < max → back to pending (backoff retry, attempts+1)
+                                                         publish succeeded│  publish failed and attempts exhausted
                                                         ┌───────▼──┐   ┌───────┐
-                                                        │ published│   │ failed │（终态：人工介入）
+                                                        │ published│   │ failed │ (terminal state: manual intervention)
                                                         └──────────┘   └───────┘
 ```
 
-| 状态 | 产生方 | 消费方 |
+| State | Producer | Consumer |
 |---|---|---|
-| `pending` | portal：任何写 desired state 的事务同时写一行 outbox（revision 递增，见 `route_revisions`）；reaper 把过期 `processing` 回收；reconciler 发布失败且 `attempts < max` 时退回 | reconciler：领取并处理 |
-| `processing` | reconciler：领取（原子，`FOR UPDATE SKIP LOCKED` + 写 `claimed_at`/`lease_until`/`worker_id`，避免重复消费） | reconciler 自身：发布成功后置 `published` |
-| `published` | reconciler：Traefik 动态配置生成 + 校验 + 原子替换 + reload 成功后 | 对账任务：与 file provider 比对（四向对账，topology.md §8） |
-| `failed` | reconciler：发布失败且 `attempts` 耗尽（≥5 ⚠️）或不可重试 | **终态**：告警 + 人工介入；**不自动回 `pending`** |
+| `pending` | portal: any transaction that writes desired state also writes one outbox row at the same time (revision increasing, see `route_revisions`); the reaper reclaims expired `processing`; the reconciler returns it when publishing fails and `attempts < max` | reconciler: claim and process |
+| `processing` | reconciler: claiming (atomic, `FOR UPDATE SKIP LOCKED` + writing `claimed_at`/`lease_until`/`worker_id`, to avoid double consumption) | the reconciler itself: sets `published` after a successful publish |
+| `published` | reconciler: after Traefik dynamic-config generation + validation + atomic replacement + a successful reload | the reconciliation job: compared against the file provider (four-way reconciliation, topology.md §8) |
+| `failed` | reconciler: publishing failed and `attempts` exhausted (≥5 ⚠️) or not retryable | **terminal state**: alert + manual intervention; **does not automatically go back to `pending`** |
 
-> **完整状态机（与 schema.sql 注释一致）**：`pending → processing → published`；`processing` 发布失败且 `attempts < max` → 退回 `pending` 退避重试（1s→2s→5s→10s→30s 封顶，attempts+1）；`attempts` 耗尽 → `failed`（人工介入**终态**，不自动重试）。租约到期未完成的 `processing` 由 reaper 回收为 `pending`（attempts+1）。
-> **版本单调 + latest-wins**：reconciler 消费前先查 `route_revisions`（`FOR UPDATE`）取当前 head，**只接受 `revision = head.revision` 的行**；`revision < head` 的晚到旧事件（含小 revision 后到达的 delete tombstone）**一律丢弃、不发布**。`published` 行是追加历史（保留审计/对账）；desired state 再次变更时 portal 再写一行更高 revision 的 outbox，reconciler 只发布新 head。
-> **latest-wins 丢弃不写 `audit_log`**：`revision < head` 的晚到旧事件被丢弃属 reconciler 幂等收敛的**内部行为**（非对外状态变更），故不逐行写审计；漂移/异常由四向对账（topology.md §8）告警覆盖。⚠️ 待决策者确认（如需完整丢弃轨迹可另加审计）。
-> **崩溃恢复**：reconciler 启动时 + 定时任务把 `state='processing' AND lease_until < now()` 回收为 `pending`（attempts+1），防 worker 崩溃后孤儿锁死。
-> 幂等保证：`UNIQUE(aggregate, aggregate_id, revision)` + 生成文件为**纯函数**（同 revision 同输出）→ 重复消费/重试安全。失败保留上一版本文件（原子替换只在新文件校验通过后发生，topology.md §8）。
+> **Complete state machine (matching the schema.sql comments)**: `pending → processing → published`; from `processing`, a publish failure with `attempts < max` → back to `pending` for a backoff retry (1s→2s→5s→10s→30s capped, attempts+1); `attempts` exhausted → `failed` (the **terminal state** for manual intervention, no automatic retry). A `processing` row whose lease expired without completion is reclaimed by the reaper to `pending` (attempts+1).
+> **Monotonic version + latest-wins**: before consuming, the reconciler first queries `route_revisions` (`FOR UPDATE`) for the current head and **accepts only rows with `revision = head.revision`**; late old events with `revision < head` (including a delete tombstone arriving later with a smaller revision) are **discarded across the board and never published**. `published` rows are append-only history (kept for audit/reconciliation); when desired state changes again, portal writes another outbox row with a higher revision, and the reconciler publishes only the new head.
+> **latest-wins discards do not write `audit_log`**: discarding a late old event with `revision < head` is **internal behaviour** of the reconciler's idempotent convergence (not an outward state change), so no per-row audit is written; drift/anomalies are covered by the four-way reconciliation alerts (topology.md §8). ⚠️ pending the decision-maker's confirmation (if a full discard trail is wanted, separate auditing can be added).
+> **Crash recovery**: at reconciler startup plus a scheduled job reclaim `state='processing' AND lease_until < now()` back to `pending` (attempts+1), preventing orphaned locks after a worker crash.
+> Idempotency guarantee: `UNIQUE(aggregate, aggregate_id, revision)` + the generated file is a **pure function** (same revision, same output) → repeated consumption/retries are safe. A failure keeps the previous version of the file (the atomic replacement only happens after the new file passes validation, topology.md §8).
 
 ### 2.6 `fde_networks.state`
 
