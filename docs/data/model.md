@@ -1246,33 +1246,33 @@ Primary key: `PRIMARY KEY (transcript_key, dedup_key)`.
 | `active` | portal: create the virtual key at onboarding (gateway admin API + one row in this table + Traefik injection-route outbox) | Traefik: `Authorization` injection; gateway: quota / model allowlist / usage |
 | `revoked` (terminal state) | portal: offboarding / rotation (revoke the previous generation, `revoked_at` required) | Traefik: delete the corresponding LLM injection route (outbox op=delete); gateway: revoke the key |
 
-### 2.8 崩溃恢复流程（run 级，方案 B：同 run_id re-claim）
+### 2.8 Crash recovery flow (run level, Plan B: re-claim under the same run_id)
 
-> ⚠️ 待决策者确认：本文按 principles §3（容器是牲口、状态在中心）倾向 **方案 B**；方案 A（不自动 resume，新 run + `resume_from_run_id`）为备选，取舍见 runner-integration §6.5。
+> ⚠️ Pending confirmation from the decision maker: this document follows principles §3 (containers are cattle, state lives in the centre) and leans toward **Plan B**; Plan A (no automatic resume, a new run + `resume_from_run_id`) is the fallback alternative, see runner-integration §6.5 for the trade-off.
 
-一个 `run`（`runs.id`）= 一次逻辑任务，可跨多次容器生命周期/worker 进程；每次（re-）start 是一个 **attempt**（`run_queue.attempts`），上限 `max_attempts`。
+One `run` (`runs.id`) = one logical task, which can span multiple container lifecycles / worker processes; each (re-)start is one **attempt** (`run_queue.attempts`), capped at `max_attempts`.
 
 ```
- 入队(pending) → claim(attempts=1, 发 claim_token/lease) → running ──┐
-      ▲                                                              │ worker 崩 / agentd 崩 / 容器重建 / 网络分区
-      │  attempts < max_attempts（claim 时已 +1，回 pending 不递增）   ▼
-      │◀──────────────────────── re-claim（resume:true，claim 时 attempts++）──┘
+ enqueue(pending) → claim(attempts=1, issue claim_token/lease) → running ──┐
+      ▲                                                              │ worker crash / agentd crash / container rebuilt / network partition
+      │  attempts < max_attempts(already +1 at claim time, going back to pending does not increment)   ▼
+      │◀──────────────────────── re-claim(resume:true, attempts++ at claim time)──┘
       │ attempts >= max_attempts
-      └────────────────────────→ run failed(max_attempts_exceeded)（终态）
-   （A2 例外：runs.status='cancelling' 时不论 attempts，直接收敛 finished/aborted，不 re-claim）
+      └────────────────────────→ run failed(max_attempts_exceeded) (terminal state)
+   (A2 exception: when runs.status='cancelling', regardless of attempts, converge directly to finished/aborted, no re-claim)
 ```
 
-| 步骤 | 负责方 | 动作 |
+| Step | Owner | Action |
 |---|---|---|
-| 崩溃检测 | agentd（worker 非预期 exit）/ portal（心跳 3 次丢失 ≈45s 判容器死） | worker 崩：agentd 走 U12 release + 重新 claim；agentd/容器崩：portal reaper 待 `lease_until` 过期回收 |
-| 回收 | portal（reaper） | **A2 分支**：`runs.status='cancelling'` → queue `cancelled` + runs `finished`（`termination.reason='aborted'`），不回 pending；**A1 分支**：`attempts < max_attempts` → 回 `pending`（清 claim_token/owner_container_id/lease/claimed_at，**attempts 不变**）；`attempts >= max_attempts` → `done` + runs `failed(max_attempts_exceeded)` |
-| 重新认领 | 新 agentd（重建后）或原 agentd（分区恢复后） | 按 **user_id 路由**领取且 `runs.status IN ('queued','running')`（非 container_id，§1.16）；新 claim_token 使旧 token 失效 |
-| 双写防护 | portal | 旧 worker 任何写（事件/checkpoint/终态）→ `lease_lost` → 旧 agentd 本地 abort、丢缓冲（§4.5） |
-| resume | 新 worker | `resume = attempt > 1`；~~引擎从快照表（本 run_id 单行）+ `transcript_rounds`（本 run_id）恢复，checkpoint revision 从 U9 读回继续 +1~~ ⇒ **自 erix-agent 0.33.0 / 本站 #640：只从 `transcript_rounds`（+ `transcript_recovery_rows`）恢复**，没有快照可读 |
-| 副作用隔离 | 平台 | **DB 状态写被 fencing 拒绝**；外部副作用（shell/网络/LLM）平台无法物理终止（原理四），由 attempt 边界 + 审计标记隔离（runner-integration §6.5） |
-| 终态 barrier | agentd | 全部事件批（U3）200 确认 + 全部 store 调用完成后，才提交 U2 终态；portal 合成 `run_end` 事件（runner-integration §7.6） |
+| Crash detection | agentd (unexpected worker exit) / portal (3 consecutive heartbeats lost ≈45s ⇒ container judged dead) | worker crash: agentd does U12 release + re-claim; agentd/container crash: portal reaper waits for `lease_until` to expire, then reclaims |
+| Reclaim | portal (reaper) | **A2 branch**: `runs.status='cancelling'` → queue `cancelled` + runs `finished` (`termination.reason='aborted'`), does not go back to pending; **A1 branch**: `attempts < max_attempts` → back to `pending` (clear claim_token/owner_container_id/lease/claimed_at, **attempts unchanged**); `attempts >= max_attempts` → `done` + runs `failed(max_attempts_exceeded)` |
+| Re-claim | a new agentd (after rebuild) or the original agentd (after partition recovery) | claims via **user_id routing** and only when `runs.status IN ('queued','running')` (not container_id, §1.16); the new claim_token invalidates the old token |
+| Double-write protection | portal | any write by the old worker (events / checkpoint / terminal state) → `lease_lost` → the old agentd aborts locally and drops its buffer (§4.5) |
+| resume | the new worker | `resume = attempt > 1`; ~~the engine restores from the snapshot table (single row for this run_id) + `transcript_rounds` (this run_id), and the checkpoint revision is read back from U9 and continues at +1~~ ⇒ **since erix-agent 0.33.0 / this site's #640: restore only from `transcript_rounds` (+ `transcript_recovery_rows`)**, there is no snapshot to read |
+| Side-effect isolation | platform | **DB state writes are rejected by fencing**; external side effects (shell / network / LLM) cannot be physically terminated by the platform (principle four), they are isolated by the attempt boundary + audit markers (runner-integration §6.5) |
+| Terminal-state barrier | agentd | only after all event batches (U3) are confirmed 200 + all store calls complete, commit the U2 terminal state; portal synthesizes the `run_end` event (runner-integration §7.6) |
 
-**方案 B 的代价与 A5 口径（定稿）**：`runs.status` **不**在终态前多次 `running ↔ failed`——attempt 级失败（崩溃/re-claim）**不写 `runs.status`**，只记入 `run_queue.attempts`（claim 时递增）与 `audit_log`（`run.claim` / `run.lease_superseded` / `run.released` / `run.attempt_exhausted`）；`runs.status` 在崩溃恢复期间保持 `queued`/`running`，**只有**耗尽（`max_attempts_exceeded`）或非重试性错误（`checkpoint_failed` 重试耗尽 / `rate_limited`，§2.9）才置终态 `failed`。终态 `failed` 后无自动 resume（如需跨 run 续跑，那是方案 A 的 `resume_from_run_id`，本期不做）。UI 的「第 N 次尝试」由 `run_end.payload.attempt` 与 `audit_log` 展示，而非 `runs.status` 回跳。
+**The cost of Plan B and the A5 reading (finalized)**: `runs.status` does **not** go `running ↔ failed` repeatedly before the terminal state — attempt-level failures (crash / re-claim) **do not write `runs.status`**, they are recorded only in `run_queue.attempts` (incremented at claim time) and in `audit_log` (`run.claim` / `run.lease_superseded` / `run.released` / `run.attempt_exhausted`); `runs.status` stays `queued`/`running` throughout crash recovery, and **only** exhaustion (`max_attempts_exceeded`) or a non-retryable error (`checkpoint_failed` retries exhausted / `rate_limited`, §2.9) sets the terminal `failed`. After the terminal `failed` there is no automatic resume (if cross-run continuation is needed, that is Plan A's `resume_from_run_id`, not done this iteration). The UI's "Nth attempt" is shown from `run_end.payload.attempt` and `audit_log`, not from `runs.status` jumping back.
 
 ### 2.9 `checkpoint_failed` 恢复口径（A3 定稿）**【历史口径：0.33.0 起不再产出该错误码】**
 
