@@ -843,22 +843,22 @@ Primary key: `PRIMARY KEY (kind, ext, day)`.
 
 **Who writes, who reads**: write = `portal/src/previewmiss.js` (a click increments `hits` for its `(kind, ext, day)`); read = the admin console summing over a window.
 
-### 1.39 `upload_settings` — 文件上传大小上限（单行表）（issue #485，migration 0036）
+### 1.39 `upload_settings` — file upload size limit (single-row table) (issue #485, migration 0036)
 
-**用途**：全站「单文件上限（字节）」的 DB 真相；单行表（`id` 恒为 1）。
+**Purpose**: the DB source of truth for the site-wide "per-file limit (bytes)"; a single-row table (`id` is always 1).
 
-**列定义**：
+**Column definitions**:
 
-| 列 | 类型 | 约束 | 说明 |
+| Column | Type | Constraint | Notes |
 |---|---|---|---|
-| `id` | `int` | `PRIMARY KEY DEFAULT 1 CHECK (id = 1)` | 单行表哨兵 |
-| `max_file_bytes` | `bigint` | `NOT NULL CHECK (max_file_bytes > 0)` | 单文件上限（字节）；产品区间 1 MiB–1 GiB 由写侧校验 |
-| `updated_at` | `timestamptz` | `NOT NULL DEFAULT now()` | 改时刻 |
-| `updated_by` | `uuid` | 可空 | 改动人 |
+| `id` | `int` | `PRIMARY KEY DEFAULT 1 CHECK (id = 1)` | single-row-table sentinel |
+| `max_file_bytes` | `bigint` | `NOT NULL CHECK (max_file_bytes > 0)` | per-file limit (bytes); the product range 1 MiB–1 GiB is validated on the write side |
+| `updated_at` | `timestamptz` | `NOT NULL DEFAULT now()` | time of the change |
+| `updated_by` | `uuid` | nullable | who made the change |
 
-**值域 / 状态机**：`max_file_bytes > 0` 是 DB 事实；产品区间 `[1 MiB, 1 GiB]` 交写侧。无状态机。
+**Value domain / state machine**: `max_file_bytes > 0` is a DB fact; the product range `[1 MiB, 1 GiB]` is left to the write side. No state machine.
 
-**谁写谁读**：写 = `portal/src/upload-settings.js`（管理台改）；读 = `portal/src/http.js` / `portal/src/config.js`（上传校验取上限）。
+**Who writes, who reads**: write = `portal/src/upload-settings.js` (changed from the admin console); read = `portal/src/http.js` / `portal/src/config.js` (upload validation reads the limit).
 
 ### 1.40 `notifications` — 宏事件通知（铃铛）（issue #526，migration 0037）
 
