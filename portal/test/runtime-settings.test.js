@@ -2420,7 +2420,8 @@ test('RS-29 第二格的 hint：registry 登记了才进 DTO，没登记的那�
 test('RS-30 文档契约在场：§4.21 那一小节 + env 那一行 + 它点名的三条判据真的存在', () => {
   const apiDoc = fs.readFileSync(new URL('../../docs/api/portal.md', import.meta.url), 'utf8');
   const envDoc = fs.readFileSync(new URL('../../docs/env.md', import.meta.url), 'utf8');
-  // #1027：docs/env.md 已转英文，中文关键词锁改钉 ZH 镜像（两份的对齐由 check:doc-lang-pairs 守）。
+  // #1027：docs/env.md 已转英文 ⇒ 中文关键词钉在 ZH 镜像、英文关键词钉在英文正文（两条都是字面锁）。
+  // ⚠ check:doc-lang-pairs 只证「两份成对且顶部互指」，不证正文对齐；正文对齐靠下面这两条字面锁 + 人读。
   const envZhDoc = fs.readFileSync(new URL('../../docs/env.zh.md', import.meta.url), 'utf8');
   const offFile = fs.readFileSync(new URL('./offboarding.test.js', import.meta.url), 'utf8');
 
