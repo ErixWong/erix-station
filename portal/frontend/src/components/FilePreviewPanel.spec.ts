@@ -687,3 +687,57 @@ describe('FilePreviewPanel 视口语义（#1044 F4）', () => {
     wrapper.unmount();
   });
 });
+
+// #1044 复审抓的两条：过期响应覆盖、原生媒体控件不在焦点循环里。
+describe('FilePreviewPanel 复审补丁（#1044 二轮）', () => {
+  it('过期响应不许覆盖：A 慢、B 快 ⇒ 先回 B 再回 A，正文必须停在 B', async () => {
+    // 反例：没有请求序号时，A 的后到响应会把 preview 覆盖成 A（标题是 B、正文是 A）。
+    let resolveA: ((r: Response) => void) | undefined;
+    const fetchMock = vi.fn((url: string) => {
+      if (String(url).includes('a.txt')) return new Promise<Response>((res) => { resolveA = res; });
+      return Promise.resolve(okFile('text', 'BBB', 'b.txt'));
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    const wrapper = mount(FilePreviewPanel, {
+      props: { cwd: '~/projects/demo', path: 'a.txt' },
+      global: { plugins: [i18n] },
+      attachTo: document.body,
+    });
+    await flushPromises();
+    await wrapper.setProps({ path: 'b.txt' }); // A 还悬着就切到 B
+    await tick();
+    expect(bodyText(wrapper)).toBe('BBB');
+
+    resolveA!(okFile('text', 'AAA', 'a.txt')); // A 迟到的响应
+    await tick();
+    expect(bodyText(wrapper)).toBe('BBB'); // 不许被 A 覆盖
+    expect(wrapper.find('[role="region"], [role="dialog"]').exists()).toBe(true);
+    wrapper.unmount();
+  });
+
+  it('窄屏焦点循环包含原生媒体控件：视频是末位可聚焦元素，从它 Tab 要回绕到首位', async () => {
+    // 反例：选择器漏掉 video[controls] ⇒ 关闭按钮被当成末位 ⇒ 媒体控件永远 Tab 不到。
+    vi.stubGlobal('matchMedia', (q: string) => ({
+      matches: false, media: q, addEventListener: () => {}, removeEventListener: () => {},
+    }));
+    vi.stubGlobal('fetch', vi.fn(async () => new Response('x', { status: 200 })));
+    const wrapper = mount(FilePreviewPanel, {
+      props: { cwd: '~/projects/demo', path: 'clip.mp4' },
+      global: { plugins: [i18n] },
+      attachTo: document.body,
+    });
+    await tick();
+    const root = wrapper.find('[role="dialog"]');
+    expect(root.find('video').exists()).toBe(true);
+    // jsdom 不能把 <video> 变成 activeElement，所以换个可判别的角度：
+    // DOM 顺序是「头部按钮 → 正文视频」。**视频被算进可聚焦集合时**，关闭按钮就不是末位 ⇒
+    // 从它按 Tab 不该回绕；**漏掉视频时**关闭按钮成了末位 ⇒ 会回绕到首个链接（下载）。
+    // 于是「焦点是否仍停在关闭按钮上」就是这条修复的判据。
+    const closeBtn = root.findAll('button').at(-1)!.element as HTMLElement;
+    closeBtn.focus();
+    expect(document.activeElement).toBe(closeBtn);
+    await root.trigger('keydown', { key: 'Tab' });
+    expect(document.activeElement).toBe(closeBtn); // 未回绕 ⇒ 视频确实被算作末位
+    wrapper.unmount();
+  });
+});

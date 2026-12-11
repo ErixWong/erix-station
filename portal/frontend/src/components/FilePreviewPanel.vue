@@ -28,6 +28,7 @@ import { renderMarkdown } from '../lib/markdown';
 import { vMermaid } from '../directives/mermaid';
 // #1044 F4：宽屏 = 并列 region（不锁滚动、无 aria-modal）；窄屏 = 模态 sheet（锁滚动 + 焦点约束）。
 import { useIsWide } from '../composables/useViewport';
+import { acquireBodyScrollLock } from '../composables/useBodyScrollLock';
 import {
   downloadUrl, extOf, isDelimitedName, isMarkdownName, jsonPreviewUrl, previewChannel, streamMediaKind,
   streamPreviewUrl,
@@ -101,7 +102,8 @@ watch(() => [props.cwd, props.path], () => {
   error.value = '';
   loading.value = true;
   if (channel.value === 'native-json') {
-    void loadJson().finally(() => { loading.value = false; });
+    const seq = loadSeq + 1; // loadJson 内部会再 ++，这里预判本次序号
+    void loadJson().finally(() => { if (seq === loadSeq) loading.value = false; });
   } else {
     // native-office / native-zip：字节由子组件自己取，靠模板上的 :key 重挂；
     // native-stream / other：不发请求。
@@ -116,11 +118,18 @@ const html = computed(() =>
   preview.value && isMarkdown.value ? renderMarkdown(preview.value.data) : '',
 );
 
+/** 请求序号：#1044 复审反例——A 未返回时切到 B，B 先回、A 后回会把内容覆盖回 A。 */
+let loadSeq = 0;
+
 /** native-json 通道：#84 的原逻辑（成功进 preview，失败进 error + 下载出口）。 */
 async function loadJson(): Promise<void> {
+  const seq = ++loadSeq;
   try {
-    preview.value = await api<FilePreview>(jsonPreviewUrl(props.cwd, props.path));
+    const data = await api<FilePreview>(jsonPreviewUrl(props.cwd, props.path));
+    if (seq !== loadSeq) return; // 过期响应：丢弃，不许覆盖当前文件
+    preview.value = data;
   } catch (e) {
+    if (seq !== loadSeq) return;
     error.value = e instanceof Error ? e.message : String(e);
   }
 }
@@ -130,17 +139,14 @@ const isWide = useIsWide();
 
 /**
  * #1044 F4：窄屏是**模态** sheet —— 锁背景滚动；宽屏是并列 region —— 不锁。
- * 只在「自己锁过」时还原，避免把父级原本的 overflow 覆盖成空串。
+ * 锁必须走**引用计数**的共享锁（composables/useBodyScrollLock）：会话选择器会同时开，
+ * 各自 save/restore 会在「面板先锁 → 视口变宽解锁 → Picker 关闭」这条路径上把 body 永久锁死
+ * （复审反例）。计数锁只在**最后一个持有者**释放时还原最初的值。
  */
-let lockedOverflow: string | null = null;
+let releaseLock: (() => void) | null = null;
 function syncScrollLock(lock: boolean) {
-  if (lock && lockedOverflow === null) {
-    lockedOverflow = document.body.style.overflow;
-    document.body.style.overflow = 'hidden';
-  } else if (!lock && lockedOverflow !== null) {
-    document.body.style.overflow = lockedOverflow;
-    lockedOverflow = null;
-  }
+  if (lock && releaseLock === null) releaseLock = acquireBodyScrollLock();
+  else if (!lock && releaseLock !== null) { releaseLock(); releaseLock = null; }
 }
 watch(isWide, (wide) => syncScrollLock(!wide), { immediate: true });
 
@@ -180,7 +186,9 @@ function onKeydown(e: KeyboardEvent) {
   const root = panelEl.value;
   if (!root) return;
   const focusables = [...root.querySelectorAll<HTMLElement>(
-    'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+    // 必须带原生媒体控件：窄屏预览视频/音频时 `video[controls]` / `audio[controls]` 也是可聚焦元素，
+    // 漏了它们会把关闭按钮当成末位 ⇒ Tab 直接回绕，媒体控件永远 Tab 不到（复审反例）。
+    'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), video[controls], audio[controls], [tabindex]:not([tabindex="-1"])',
   )];
   if (focusables.length === 0) { e.preventDefault(); root.focus(); return; }
   const first = focusables[0];

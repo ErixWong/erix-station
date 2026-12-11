@@ -9,6 +9,7 @@
 import { computed, nextTick, onMounted, onUnmounted, ref, useTemplateRef, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { useSessionBrowser, type PickerSession } from '../composables/useSessionBrowser';
+import { useBodyScrollLock } from '../composables/useBodyScrollLock';
 
 // issue #101 P2：用户可见文案走 i18n（picker.* / common.*）；issue #105 ③：时间戳亦随 locale。
 const { t, locale } = useI18n();
@@ -57,17 +58,16 @@ function onKeydown(e: KeyboardEvent) {
 // ---- 焦点管理 + 背景滚动锁定：打开焦点进 dialog，关闭归还触发按钮 ----
 const dialogEl = useTemplateRef<HTMLElement>('dialogEl');
 let previousFocus: Element | null = null;
-let previousOverflow = '';
+// #1044 F4 复审：与预览面板共用**引用计数**的滚动锁（各自 save/restore 会互相踩，见 useBodyScrollLock 头注）。
+const releaseScrollLock = useBodyScrollLock();
 
 onMounted(async () => {
   previousFocus = document.activeElement;
-  previousOverflow = document.body.style.overflow;
-  document.body.style.overflow = 'hidden'; // 锁背景滚动（移动端全屏层）
   await nextTick();
   dialogEl.value?.focus();
 });
 onUnmounted(() => {
-  document.body.style.overflow = previousOverflow;
+  releaseScrollLock();
   (previousFocus as HTMLElement | null)?.focus?.();
 });
 
