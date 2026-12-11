@@ -693,58 +693,58 @@ Writer = only `portal/src/macros.js` (W1); readers = the W2 scheduler and the W3
 Cases: `portal/test/macros.test.js` (the idempotency key, the three soft-delete branches, `until` expiry, the four enum CHECKs).
 
 
-### 1.34 `system_metrics` — 宿主资源指标的时序主表（issue #650，migration 0044）
+### 1.34 `system_metrics` — time-series main table for host resource metrics (issue #650, migration 0044)
 
-> 同上：来自增量迁移 `0044-system-metrics.sql`；baseline `docs/data/schema.sql` 冻结、零字节不动。
-> 要治的是「管理台没有任何宿主资源读面」：CPU / 内存 / 磁盘 / 容器数只能靠人 SSH 上机 `htop` + `docker ps`，
-> 症状是「FDE 变慢」而**平台自己不知道宿主是不是快满了**。API 形状见 `docs/api/portal.md` §4.20，
-> 运维动作（怎么关、怎么加盘）见 `docs/ops/system-metrics.md`。
+> Same as above: comes from the incremental migration `0044-system-metrics.sql`; the baseline `docs/data/schema.sql` is frozen, zero bytes touched.
+> What it cures is "the admin console has no host-resource read surface at all": CPU / memory / disk / container counts could only be seen by a person SSHing onto the box with `htop` + `docker ps`,
+> the symptom was "the FDE got slow" while **the platform itself did not know whether the host was nearly full**. For the API shape see `docs/api/portal.md` §4.20,
+> for the ops actions (how to dial it down, how to add disk) see `docs/ops/system-metrics.md`.
 
-**表用途**：每 `SYSTEM_METRICS_INTERVAL_SECONDS`（默认 30）秒一行，是宿主指标的**历史真相**。
-设计决定里最要紧的一条是「只存原始点，查询时分桶」——不做「原始 + 小时汇总」双层表（那要两套写路径
-加一个降采样 job）；30d × 30s = 86,400 行的主键范围扫是毫秒级，而分桶在服务端做，浏览器永远拿不到原始点。
+**Table purpose**: one row every `SYSTEM_METRICS_INTERVAL_SECONDS` seconds (default 30), the **historical truth** of host metrics.
+The most important of the design decisions is "store raw points only, bucket at query time" — no two-tier "raw + hourly rollup" table (that would need two write paths
+plus a downsampling job); a primary-key range scan over 30d × 30s = 86,400 rows is millisecond-scale, and bucketing happens server-side, so the browser never gets the raw points.
 
-| 列组 | 语义 |
+| Column group | Semantics |
 |---|---|
-| `sampled_at` `timestamptz` **PRIMARY KEY** | **自然键**：这一拍的采样时刻（应用侧的 `Date`，与 `written_at` 同拍）。写侧 `ON CONFLICT (sampled_at) DO NOTHING` ⇒ 重放是空操作。**这是对全局规范的显式偏离，见下一段** |
-| `cpu_usage_pct numeric(5,2)` / `cpu_cores smallint` / `load1`/`load5`/`load15 numeric(8,3)` | CPU 占用是**两次 `/proc/stat` 的差**算出的（不是累计值）；`numeric(5,2)` 装得下 0.00–999.99，多核半开以上不会溢出。`load*` 直接透传 `/proc/loadavg`（单位是「 runnable 平均个数」，与核数相关 ⇒ 不除核数，口径在 `parseLoadavg`） |
-| `mem_*_bytes bigint` / `swap_used_bytes` | `MemTotal` / `MemTotal-MemAvailable` / `MemAvailable` / `Cached`（+ SwapUsed）。`mem_used_bytes` 与 API 里的 `mem.usedPct` 同源；`MemAvailable` 缺失时**不拿 `MemFree` 顶替**（`numOrNull` ⇒ `null`，不把「不知道」当 0） |
-| `uptime_seconds bigint` | `/proc/uptime` 第一字段——页面上「宿主已运行 N 天」的唯一来源（也是「DB 里的行是不是陈旧」的交叉校验） |
-| `containers_total` / `_running` / `_station`、`fde_total` / `fde_running` | 容器计数口径写死在 `countContainers()`：总数 = 宿主全部；`station` = `Labels['station.managed']='true'`；`fde` = **只认** `Labels['station.managed']='true'`（名字前缀不算数——261118 真机验收修的误报：宿主别的项目容器名形如 `*-db` 曾被前缀规则算成 FDE ⇒ 面板虚报台数。一台丢了标签的 FDE 会以 `onlyDb` 形态出现在对账里，那是要看见的信号）。只读已在 Docker 白名单里的 `/containers/json`——**`stats`（1.02s/个）与 `/system/df`（15s）本单不碰** |
-| `drift_count integer` | 「DB 说 N 台 ↔ Docker 实际 M 台」的对称差个数（`containerDrift()`）。只存**个数**：是谁（`onlyDb`/`onlyDocker`）只在 `latest` 里给，历史曲线不需要点名 |
-| `written_at timestamptz NOT NULL` | 应用侧写（AGENTS §3.4：DDL 不写 `DEFAULT now()`），与 `sampled_at` 同拍；两者差得远就是写慢了的证据 |
+| `sampled_at` `timestamptz` **PRIMARY KEY** | **the natural key**: the sampling instant of this tick (the application-side `Date`, same tick as `written_at`). Write side `ON CONFLICT (sampled_at) DO NOTHING` ⇒ replay is a no-op. **This is an explicit deviation from the global convention, see the next section** |
+| `cpu_usage_pct numeric(5,2)` / `cpu_cores smallint` / `load1`/`load5`/`load15 numeric(8,3)` | CPU usage is computed as **the delta of two `/proc/stat` reads** (not a cumulative value); `numeric(5,2)` holds 0.00–999.99, so multi-core load beyond half-open will not overflow. `load*` passes `/proc/loadavg` straight through (the unit is "average number of runnable tasks", which relates to core count ⇒ do not divide by cores; the convention lives in `parseLoadavg`) |
+| `mem_*_bytes bigint` / `swap_used_bytes` | `MemTotal` / `MemTotal-MemAvailable` / `MemAvailable` / `Cached` (+ SwapUsed). `mem_used_bytes` is the same source as `mem.usedPct` in the API; when `MemAvailable` is missing, **`MemFree` is never used as a stand-in** (`numOrNull` ⇒ `null`; "don't know" is not treated as 0) |
+| `uptime_seconds bigint` | the first field of `/proc/uptime` — the sole source of "the host has been up for N days" on the page (also a cross-check on "are the rows in the DB stale") |
+| `containers_total` / `_running` / `_station`, `fde_total` / `fde_running` | the container-counting convention is hard-coded in `countContainers()`: total = everything on the host; `station` = `Labels['station.managed']='true'`; `fde` = **only** `Labels['station.managed']='true'` counts (name prefixes do not count — a false positive fixed in the 261118 real-machine acceptance: another project's containers on the host named like `*-db` were once counted as FDE by the prefix rule ⇒ the panel over-reported the count. An FDE that lost its label shows up in the reconciliation as `onlyDb`, and that is the signal to see). Only `/containers/json`, already on the Docker allowlist, is read — **`stats` (1.02s each) and `/system/df` (15s) are not touched by this ticket** |
+| `drift_count integer` | the size of the symmetric difference between "the DB says N containers ↔ Docker actually has M" (`containerDrift()`). Only the **count** is stored: who exactly (`onlyDb`/`onlyDocker`) is given only in `latest`; the history curves do not need names |
+| `written_at timestamptz NOT NULL` | written application-side (AGENTS §3.4: the DDL writes no `DEFAULT now()`), same tick as `sampled_at`; the two drifting far apart is evidence the write was slow |
 
-**`sampled_at` 当主键 = 对 AGENTS §3.4「主键一律 `VARCHAR(32)` 单层字符串」的显式偏离（⚠️ 待决策者确认，issue #650 已标注）**
+**`sampled_at` as primary key = an explicit deviation from AGENTS §3.4's "primary keys are always single-layer `VARCHAR(32)` strings" (⚠️ awaiting the decision-maker's confirmation, flagged in issue #650)**
 
-本站全局规范是「主键一律 `VARCHAR(32)` 单层字符串（`newId()`）」。这两张表**故意不遵守**，理由：
+The site-wide convention is "primary keys are always single-layer `VARCHAR(32)` strings (`newId()`)". These two tables **deliberately do not obey it**, because:
 
-1. **时间序列表的自然键就是采样时刻**——它天然唯一（一拍一个时刻）、天然有序（范围扫即主键扫）、
-   天然幂等（`ON CONFLICT (sampled_at) DO NOTHING` 直接可用，不需要先查一次「这一拍写过没有」）。
-   再加一个代理键不会多换来任何一个好处，只会让幂等键退化成「`id` 唯一 + 采样时刻靠约定」。
-2. **`newId()` 在这里只是每行 32 字节的死重量**：30 天基线 86,400 行 ⇒ 约 2.7 MB 纯索引死重（再加
-   一个 `sampled_at` 二级索引才能真正等价）。而这张表的全部读法都是「按时间范围取」，
-   `VARCHAR(32)` 主键在那个读法上一个字都服务不到。
-3. **代价是可控且可逆的**：这两张表零外键指向它们（只有 disks → 主表的 `ON DELETE CASCADE`），
-   没有跨表 JOIN 依赖主键形状；将来真要换 `VARCHAR(32)`，是一次 additive 迁移（加列 + 回填 + 换键），
-   不需要改任何读面语义。
+1. **A time-series table's natural key is the sampling instant** — it is naturally unique (one tick, one instant), naturally ordered (a range scan is a primary-key scan),
+   and naturally idempotent (`ON CONFLICT (sampled_at) DO NOTHING` works directly, with no prior check of "did this tick already get written").
+   Adding a surrogate key buys not a single extra benefit; it only degrades the idempotency key into "`id` unique + the sampling instant by convention".
+2. **`newId()` here is just 32 bytes of dead weight per row**: a 30-day baseline of 86,400 rows ⇒ about 2.7 MB of pure index dead weight (plus
+   a secondary `sampled_at` index to be truly equivalent). And every read of this table is "fetch by time range";
+   a `VARCHAR(32)` primary key serves not a single character of that read pattern.
+3. **The cost is bounded and reversible**: no foreign key points at these two tables (only disks → the main table's `ON DELETE CASCADE`),
+   no cross-table JOIN depends on the primary-key shape; if it ever really switches to `VARCHAR(32)`, that is one additive migration (add column + backfill + swap key),
+   requiring no change to any read-surface semantics.
 
-> 同意的偏离必须先写进本文再写迁移（不是反过来）。⚠ 本条待决策者确认；若要回到规范，
-> 开口在 issue #650，不在本文自改。
+> An agreed deviation must be written into this document before the migration (not the other way around). ⚠ This entry awaits the decision-maker's confirmation; to return to the convention,
+> the opening is issue #650, not a self-edit in this document.
 
-**保留期与膨胀口径**：默认留 `SYSTEM_METRICS_RETENTION_DAYS = 30` 天（合法区间 1–365，越界回落默认 + warn）。
-清理**不单开循环**，挂在 reaper 已有的**小时级**清理槽上（`internal.js`，一小时一个事务）；
-`purgeSystemMetrics()` 那句 `DELETE` 额外带一个 `AND sampled_at < (SELECT MAX(sampled_at) ...)`
-——**保住最新一拍**（采样器停了很久再启动时，「now() - 30d」可能已晚于库里唯一那批旧行，全删会让
-历史图彻底空白），代价是主键上一次 index scan，毫秒级。磁盘行不单独清，靠 `ON DELETE CASCADE` 跟着走。
+**Retention and bloat convention**: retained for `SYSTEM_METRICS_RETENTION_DAYS = 30` days by default (legal range 1–365; out-of-range falls back to the default + warn).
+Purging **does not open its own loop**; it hangs on the reaper's existing **hourly** cleanup slot (`internal.js`, one transaction per hour);
+the `DELETE` in `purgeSystemMetrics()` additionally carries `AND sampled_at < (SELECT MAX(sampled_at) ...)`
+— **keeping the newest tick** (when the sampler has been stopped for a long time before restarting, "now() - 30d" may already be later than the only batch of old rows in the DB, and deleting all of it would leave
+the history chart completely blank); the cost is one index scan on the primary key, millisecond-scale. Disk rows are not purged separately — they follow via `ON DELETE CASCADE`.
 
-膨胀量级（写死在这里，便于下次算）：每拍 = 1 行主表 + N 行磁盘表（默认 N=1）。30s 拍频下
-一天 = 2,880 行主表行，30 天 = 86,400 行；每行 18 个窄列，量级上「一张表几十 MB」而不是 GB——
-这就是它不需要分区、不需要汇总层的原因。**拍频是写入成本的唯一旋钮**（`5s` 是最小可用粒度，
-低于它写放大开始咬人；`300s` 以上曲线已经不够看）。
+Bloat scale (written down here to make the next calculation easy): each tick = 1 main-table row + N disk-table rows (default N=1). At the 30s tick
+a day = 2,880 main-table rows, 30 days = 86,400 rows; each row has 18 narrow columns, so the scale is "tens of MB for one table", not GB —
+which is why it needs neither partitioning nor a rollup tier. **The tick interval is the only knob for write cost** (`5s` is the smallest usable granularity,
+below it write amplification starts to bite; above `300s` the curves are already too coarse to read).
 
-写入方 = 只有 `portal/src/system-metrics.js`（`writeSample`，一个事务里写两张表）；读取方 =
-同文件的 `querySeries()`（服务端分桶 + 5s 进程内缓存）与 `toApiLatest()`（内存那一拍）。
-用例：`portal/test/system-metrics.test.js`；「全新库跑通 + 重放幂等」在 `portal/test/migrate-fresh-db.test.js`。
+Writer = only `portal/src/system-metrics.js` (`writeSample`, writing both tables in one transaction); readers =
+`querySeries()` in the same file (server-side bucketing + a 5s in-process cache) and `toApiLatest()` (the in-memory tick).
+Cases: `portal/test/system-metrics.test.js`; "a fresh database runs through + replay is idempotent" lives in `portal/test/migrate-fresh-db.test.js`.
 
 
 ### 1.35 `system_metrics_disks` — 同一拍里的逐盘行（issue #650，migration 0044）
