@@ -313,23 +313,23 @@ Credentials land in `~/.docker/config.json`; after rotating the PAT you must log
 
 ---
 
-## 3. digest 语义：为什么必须 `--provenance=false --sbom=false`
+## 3. digest semantics: why `--provenance=false --sbom=false` is mandatory
 
-- 开启 attestations（`docker/build-push-action@v6` 的 **provenance 默认是开的**）时，推上去的 digest 指向
-  **attestation index**（子清单里除镜像外还有 provenance/sbom），它**不等于**部署机
-  `docker image inspect --format '{{.Id}}'`（那是 **config blob 的 digest**）⇒ 我们拿 `.Id` / `@sha256:` 当部署 pin
-  （`portal/src/config.js:160-194` 两形态门；旧坐标 `:119-123` 已过期），人肉核对会永远对不上。
-- 关掉后推的是**单张 image manifest**，其 `config.digest` 就是部署机看到的 `.Id`。本机实测等价性：
-  `docker save` 出来的 `blobs/sha256/<Id>.json` **文件名就是 `.Id`**，且该文件内容的 sha256 又等于该文件名
-  （内容寻址）⇒ `manifest.config.digest == docker image inspect .Id`。
-- `release.yml` 步骤 ⑦ 因此记两样：`digest`（manifest，形态①）+ `imageId`（config，形态②），
-  并用 `docker buildx imagetools inspect --raw` 现场读 registry manifest；若发现 manifest 里还挂着
-  attestation 子清单，会在日志里显式警告（provenance/sbom 没关掉）。
-- 步骤 ③ 用 `docker/setup-buildx-action`（docker-container 驱动）的原因：**默认 `docker` 驱动直接拒绝 attestation**
-  （本机实测 `--provenance=true` → `Attestation is not supported for the docker driver`），
-  在那个驱动下 `provenance/sbom` 开关形同虚设，也就无法保证「关掉」。
-- `ci.yml` 的构建校验用 `docker buildx build --load`（默认 docker 驱动），产物只在本地、不推送，不存在 digest 问题。
-- 单架构 `linux/amd64`，标签 `<version>` + `latest`；**不推 `:local`**、不改 compose 默认 tag。
+- When attestations are enabled (`docker/build-push-action@v6` has **provenance on by default**), the digest that gets pushed points at
+  the **attestation index** (besides the image, its child manifests also carry provenance/sbom), and it is **not equal** to what the deploy machine's
+  `docker image inspect --format '{{.Id}}'` reports (that one is the **digest of the config blob**) ⇒ since we use `.Id` / `@sha256:` as the deploy pin
+  (the two-shape gate at `portal/src/config.js:160-194`; the old coordinate `:119-123` is stale), a manual comparison never lines up.
+- Once they are off, what gets pushed is a **single image manifest**, whose `config.digest` is exactly the `.Id` the deploy machine sees. Equivalence measured on this machine:
+  in the `blobs/sha256/<Id>.json` produced by `docker save`, **the file name is the `.Id` itself**, and the sha256 of that file's content again equals that file name
+  (content addressing) ⇒ `manifest.config.digest == docker image inspect .Id`.
+- Step ⑦ of `release.yml` therefore records two things: `digest` (manifest, shape ①) + `imageId` (config, shape ②),
+  and it reads the registry manifest on the spot with `docker buildx imagetools inspect --raw`; if an attestation child manifest is still hanging off the
+  manifest, it warns explicitly in the log (provenance/sbom were not turned off).
+- The reason step ③ uses `docker/setup-buildx-action` (docker-container driver): the **default `docker` driver rejects attestation outright**
+  (measured on this machine: `--provenance=true` → `Attestation is not supported for the docker driver`),
+   under that driver the `provenance/sbom` switches are moot, so "they are off" cannot be guaranteed.
+- The build check in `ci.yml` uses `docker buildx build --load` (the default docker driver); the artifact exists only locally and is never pushed, so no digest problem arises.
+- Single architecture `linux/amd64`, tags `<version>` + `latest`; **does not push `:local`**, and does not change the compose default tag.
 
 ---
 
