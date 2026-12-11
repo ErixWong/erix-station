@@ -458,49 +458,49 @@ Note for the ops session: if the ops/agent session on the target environment is 
 > nor are they in the fde-proxy `ENV_KEY_ALLOW` / the provisioner Env downstream set — they act only on the **portal process itself**, so they do not need to be delivered to the FDE.
 > To change a value: add the env (or `.env`) for `station-portal` in compose and rebuild the portal container; when unset, everything uses the defaults in the table above.
 
-### 10.6 补登：`deploy/docker-compose.yml` 在插值、本文此前未登记的 14 个键（#777 批 D1，261128 现验）
+### 10.6 Backfill: the 14 keys `deploy/docker-compose.yml` interpolates that this document had not registered (#777 batch D1, verified 261128)
 
-> **现验判据**（词边界，不是子串——`grep -c PORTAL_IMAGE` 会把 `STATION_PORTAL_IMAGE` 一起算）：
+> **The criterion, verified now** (word boundaries, not substrings — `grep -c PORTAL_IMAGE` counts `STATION_PORTAL_IMAGE` along with it):
 > ```sh
-> grep -ohE '\$\{[A-Z0-9_]+' deploy/docker-compose.yml | sed 's/\${//' | sort -u   # ⇒ 89 个（含一个 `VAR`，那是注释里 `${VAR:?}` 的叙述噪声，不是真旋钮）
-> while read -r k; do grep -qoE "(^|[^A-Z0-9_])${k}([^A-Z0-9_]|$)" docs/env.md || echo "$k"; done < 上面那份清单   # ⇒ 14 个
+> grep -ohE '\$\{[A-Z0-9_]+' deploy/docker-compose.yml | sed 's/\${//' | sort -u   # ⇒ 89 keys (one of them `VAR`, which is narrative noise from `${VAR:?}` inside a comment, not a real knob)
+> while read -r k; do grep -qoE "(^|[^A-Z0-9_])${k}([^A-Z0-9_]|$)" docs/env.md || echo "$k"; done < the list above   # ⇒ 14 of them
 > ```
-> **不是一律补成「宿主旋钮」**：类 A/C/D 是宿主该管的（A 只在并行隔离栈才需要动），**类 B 根本不是部署旋钮**
-> ——它是镜像构建期入参。每类都写「谁读它 / 改了会怎样 / 是不是宿主该管」。
+> **They are not all backfilled as “host knobs”**: classes A/C/D are the host's business (A only needs touching for parallel isolation stacks), **class B is not a deployment knob at all**
+> — it is an input parameter of the image build. Every class states “who reads it / what changes if you change it / whether the host is the one who should manage it”.
 
-**类 A：容器名（5 个，宿主该管，但**只在并行隔离栈**才需要动）**
+**Class A: container names (5 of them, the host's business, but they only need touching **in parallel isolation stacks**)**
 
-`STATION_DB_NAME` / `STATION_PORTAL_NAME` / `STATION_EDGE_NAME` / `STATION_LITELLM_NAME` / `STATION_DOCKER_PROXY_NAME`：compose 各服务的 `container_name:` 插值位（判据：compose `:17` `:62` `:116` `:342` `:388`），**缺省值就是 §本文其它处写的实名**（`station-db` 等）。
+`STATION_DB_NAME` / `STATION_PORTAL_NAME` / `STATION_EDGE_NAME` / `STATION_LITELLM_NAME` / `STATION_DOCKER_PROXY_NAME`: the `container_name:` interpolation slots of the compose services (criteria: compose `:17` `:62` `:116` `:342` `:388`), **the default values are exactly the real names written elsewhere in this document** (`station-db` etc.).
 
-- **谁读它**：只有 Docker（命名）与「按容器名找人」的运维/e2e 命令。portal **不读**——它找 FDE 容器只从 DB（`containers.container_name`，AGENTS §5）。
-- **改了会怎样**：服务间 DNS **不受影响**（`backend` 网络里解析的是 compose **服务名**，如 portal 的 `DATABASE_URL` 指 `station-db:5432`），但按容器名找人的脚本会失配——`portal/integration/lib/isolated-env.mjs:33-35`（`:33` 是 portal 容器名、`:35` 是 edge 容器名，别只引 `:33`） 就把 `station-portal` / `station-edge` 当**硬编码缺省**。
-- **为什么欠着**：隔离栈并行跑时要换名（同名 `container_name` 冲突），这层需求只出现在 e2e，所以从未进本表。
+- **Who reads it**: only Docker (naming) and the ops/e2e commands that look things up by container name. portal does **not** read it — it finds FDE containers only through the DB (`containers.container_name`, AGENTS §5).
+- **What changes if you change it**: inter-service DNS is **unaffected** (what resolves on the `backend` network is the compose **service name**, e.g. portal's `DATABASE_URL` points at `station-db:5432`), but scripts that look things up by container name will mismatch — `portal/integration/lib/isolated-env.mjs:33-35` (`:33` is the portal container name, `:35` is the edge container name, do not cite only `:33`)  treats `station-portal` / `station-edge` as **hard-coded defaults**.
+- **Why it stayed unregistered**: isolation stacks need different names when they run in parallel (the same `container_name` collides), and that need only shows up in e2e, so it never entered this table.
 
-**类 B：镜像构建期入参（3 个，**不是部署旋钮**，是构建/发布流水线该管）**
+**Class B: image-build-time inputs (3 of them, **not deployment knobs**, they are the build/release pipeline's business)**
 
-`STATION_VERSION` / `STATION_REVISION` / `STATION_BUILD_DATE`：只出现在 compose 的 `station-portal.build.args`（compose `:128-130`，FDE 镜像同名 ARG 在 `runner/Dockerfile`），写进镜像内 `build-info.json` 的 `revision` / `built_at` 与 OCI label。
+`STATION_VERSION` / `STATION_REVISION` / `STATION_BUILD_DATE`: they appear only in `station-portal.build.args` of compose (compose `:128-130`, the FDE image's same-named ARG is in `runner/Dockerfile`), written into `revision` / `built_at` of `build-info.json` inside the image and into the OCI labels.
 
-- **谁读它**：镜像构建（`portal/Dockerfile` / `runner/Dockerfile` 末尾那一层）；运行时读的是**镜像内那个文件**（`portal/src/version-info.js` → `readBuildInfo()`），不是这三个 env。
-- **不改会怎样**：`revision`/`built_at` 就是 `unknown`——**不是烘进假版本**，CI 的 portal/FDE tripwire 会当场红（`ci.yml` 的 build-info 步骤、`scripts/check-build-info.mjs`）。
-- **口径**：本表不写死取值（版本真相在 `package.json` 与 git 修订）；**部署期不该动它们**，动它们的是构建命令（`ci-release.md` §3/§7）。
+- **Who reads it**: the image build (the last layer of `portal/Dockerfile` / `runner/Dockerfile`); what the runtime reads is **that file inside the image** (`portal/src/version-info.js` → `readBuildInfo()`), not these three env variables.
+- **What happens if you leave them unset**: `revision`/`built_at` are `unknown` — **no fake version is baked in**, and CI's portal/FDE tripwire turns red on the spot (the build-info step in `ci.yml`, `scripts/check-build-info.mjs`).
+- **Stance**: this table does not hard-code the values (the version truth lives in `package.json` and the git revision); **they must not be touched at deployment time**, the ones that touch them are the build commands (`ci-release.md` §3/§7).
 
-`STATION_SKILLS_DIR`（#946 阶段②语义变更，**不是** deploy 旋钮）：FDE 镜像内的 **runner worker** 读它（`runner/worker.js`），portal 从不读 ⇒ env-legs 口径下登记为例外（`deploy/env-legs-exceptions.json`）、不在 deploy 声明面。**旧语义**是「镜像内置的 bundled 技能目录」（`/opt/erix/skills`，镜像 `COPY skills` 烘进去）；**#946 起镜像不再 `COPY skills`，它改成「平台技能只读快照的挂载根」**，默认 `/run/erix/skills`（`platform/skills` ro bind 的容器固定目标）。worker 从 `<STATION_SKILLS_DIR>/active.json` 解析当前快照，把 `skillsDir` 指到 `<root>/snapshots/<active>`——一旦传 `skillsDir`，loader 就**只认那一个目录**（`~/.erix/skills` 与 `<cwd>/.erix/skills` 两条用户通道随之关闭）。机制/回滚见 `design/skill-snapshot-2026-11-29.md`。
+`STATION_SKILLS_DIR` (the semantic change of #946 stage ②, **not** a deploy knob): the **runner worker** inside the FDE image reads it (`runner/worker.js`), portal never reads it ⇒ under the env-legs stance it is registered as an exception (`deploy/env-legs-exceptions.json`) and is not on the deploy declaration face. Its **old semantics** were “the bundled skills directory built into the image” (`/opt/erix/skills`, baked in by the image's `COPY skills`); **since #946 the image no longer `COPY skills`, and it has become “the mount root of the read-only snapshot of platform skills”**, default `/run/erix/skills` (the fixed container target of the `platform/skills` ro bind). The worker resolves the current snapshot from `<STATION_SKILLS_DIR>/active.json` and points `skillsDir` at `<root>/snapshots/<active>` — once `skillsDir` is passed, the loader **accepts only that one directory** (the two user channels `~/.erix/skills` and `<cwd>/.erix/skills` close with it). For the mechanism and the rollback see `design/skill-snapshot-2026-11-29.md`.
 
-**类 C：portal / FDE 实例的运行时属性（3 个，宿主该管）**
+**Class C: runtime attributes of the portal / FDE instances (3 of them, the host's business)**
 
-| 变量 | 语义 | 谁读它（现读判据） | 不改 / 改错的代价 |
+| Variable | Semantics | Who reads it (the read-fresh criterion) | The cost of not changing it / of changing it wrongly |
 |---|---|---|---|
-| `STATION_STACK_ID` | **栈所有权标签**：portal 给自建的 FDE 容器/网络打 `station.stack=<id>`，孤儿清扫只清本栈（compose `:179-180`，缺省 `default`） | `portal/src/config.js:383`（`env.STATION_STACK_ID \|\| 'default'`） | 并行隔离栈不设 ⇒ 两套栈互删对方的 FDE 容器/网络（注释里点名的 `station-e2e-*` 就是这族事故） |
-| `ERIX_MCP_CONFIG_TIMEOUT_MS` | FDE 容器内 **MCP 配置读取超时**（毫秒）；portal 在 provisioner 里把它拼进下行的容器 env，worker 侧读取 | 下发：`portal/src/provisioner.js:291`；消费：`runner/worker.js:134`（`?? 10_000`） | 设太小 ⇒ MCP 配置读不到就回落；本变量只影响容器内 agent 启动，不影响 portal 本体。自 **#677 P3 第八批** 起降为**兜底位**：真值在 `runtime_settings.mcp.config_timeout_ms`（管理台可改，`applyMode=restart`，**DB 优先 env 兜底**，契约 §4.21）——建容器时现读注入容器 env ⇒ 改 DB 后须**重启/重建 FDE 容器**才生效 |
-| `TRAEFIK_SECURE_ENTRYPOINT` | 用户面（工作台 + 预览 host）是否**同时挂 `websecure` + tls**；缺省空 = 不挂（compose `:199`） | `portal/src/config.js:359` → `portal/src/routes.js` 的路由生成 | 留空 ⇒ 用户面只挂 `web`（老部署 `routes.yml` 字节不变）；设成 `websecure` 才出 https 路由——**填了但 traefik.yml 里没那个 entryPoint 会生成挂不上路由的路由**，改之前先核 `deploy/traefik/traefik.yml` |
+| `STATION_STACK_ID` | **Stack ownership label**: portal tags the FDE containers/networks it creates with `station.stack=<id>`, and the orphan sweep cleans only its own stack (compose `:179-180`, default `default`) | `portal/src/config.js:383` (`env.STATION_STACK_ID || 'default'`) | Parallel isolation stacks that do not set it ⇒ the two stacks delete each other's FDE containers/networks (the `station-e2e-*` named in the comment is exactly this family of incidents) |
+| `ERIX_MCP_CONFIG_TIMEOUT_MS` | The **MCP configuration read timeout** inside the FDE container (milliseconds); portal assembles it into the downstream container env in the provisioner, and the worker side reads it | Delivery: `portal/src/provisioner.js:291`; consumption: `runner/worker.js:134` (`?? 10_000`) | Set too small ⇒ the MCP configuration cannot be read and falls back; this variable only affects the agent startup inside the container, not portal itself. Since **#677 P3 eighth batch** it has been downgraded to a **fallback slot**: the real value lives in `runtime_settings.mcp.config_timeout_ms` (changeable in the admin console, `applyMode=restart`, **DB takes priority, env is the fallback**, contract §4.21) — read fresh at container-creation time and injected into the container env ⇒ after a DB change you must **restart/recreate the FDE container** for it to take effect |
+| `TRAEFIK_SECURE_ENTRYPOINT` | Whether the user-facing side (the workbench + the preview host) **also hangs `websecure` + tls**; the default empty = it is not hung (compose `:199`) | `portal/src/config.js:359` → route generation in `portal/src/routes.js` | Left empty ⇒ the user-facing side hangs only `web` (an old deployment's `routes.yml` stays byte-for-byte unchanged); only setting it to `websecure` produces https routes — **fill it in but have no such entryPoint in traefik.yml and you generate routes that can never attach**, so check `deploy/traefik/traefik.yml` before changing it |
 
-**类 D：宿主路径（3 个，宿主该管）**
+**Class D: host paths (3 of them, the host's business)**
 
-| 变量 | 语义 | 现读判据 | 代价 / 口径 |
+| Variable | Semantics | The read-fresh criterion | Cost / stance |
 |---|---|---|---|
-| `STATION_DB_DIR` | `station-db` 数据目录的**宿主 bind source**（缺省 `/docker/station-db`） | compose `:35`；隔离 e2e 硬要求：`portal/integration/lib/isolated-env.mjs:205-211`（**缺省即抛**，不再回退共享目录） | ⚠ 沿用缺省去跑并行隔离栈 ⇒ 两个 `station-db` 抢同一份宿主数据目录（#226 取证）；`ci-release.md` §6 已把「`STATION_DB_DIR` 必须在临时目录」列进 e2e 前置。本文此前只在 §10 写过台账名 `DB_DATA_DIR`（⇒ §10.7） |
-| `TRAEFIK_STATIC_HOST` | 整体**替换** Traefik 静态配置文件（缺省 `./traefik/traefik.yml`） | compose `:410`（注释 `:400` 记了为什么不能走 CLI 覆盖：v3 带 `--configFile` 时文件里的 entryPoints 压过 CLI） | 并行隔离栈靠它换一份只改入口端口的静态文件；填错 ⇒ 边缘直接起不来 |
-| `ERIX_ARTIFACTS_ROOT_HOST` | run 终态产物卷的**宿主侧**路径（容器内路径是 `ERIX_ARTIFACTS_ROOT`，赋值在 compose `:194`——`:193` 只是它上面的注释行；宿主挂载源在 `:165`） | compose `:165`；契约 [`design/deploy-contract.md`](design/deploy-contract.md) §2.2 已登（本表此前漏了宿主侧这一半） | 与 `ERIX_USERSPACE_ROOT_HOST` 同族：改宿主路径不动容器内路径；产物丢失面 = 该目录被清 |
+| `STATION_DB_DIR` | The **host bind source** of the `station-db` data directory (default `/docker/station-db`) | compose `:35`; the hard requirement of isolated e2e: `portal/integration/lib/isolated-env.mjs:205-211` (**it throws as soon as it is missing**, no more falling back to a shared directory) | ⚠ Running parallel isolation stacks on the default ⇒ two `station-db` fight over one and the same host data directory (evidence in #226); `ci-release.md` §6 already lists “`STATION_DB_DIR` must be in a temporary directory” among the e2e prerequisites. This document previously wrote only the ledger name `DB_DATA_DIR` in §10 (⇒ §10.7) |
+| `TRAEFIK_STATIC_HOST` | **Replaces wholesale** the Traefik static configuration file (default `./traefik/traefik.yml`) | compose `:410` (the comment at `:400` records why it cannot go through a CLI override: in v3, with `--configFile`, the entryPoints inside the file override the CLI) | Parallel isolation stacks rely on it to swap in a static file that only changes the entry ports; fill it in wrong and the edge simply does not come up |
+| `ERIX_ARTIFACTS_ROOT_HOST` | The **host-side** path of the run terminal-state artifact volume (the in-container path is `ERIX_ARTIFACTS_ROOT`, assigned at compose `:194` — `:193` is only the comment line above it; the host mount source is at `:165`) | compose `:165`; already registered in the contract [`design/deploy-contract.md`](design/deploy-contract.md) §2.2 (this table had previously missed the host-side half) | Same family as `ERIX_USERSPACE_ROOT_HOST`: changing the host path leaves the in-container path alone; the artifact-loss surface = that directory getting cleared |
 
 ### 10.7 台账名 vs 实现名：两类必须分开讲（#777 批 D2，261128 现验）
 
