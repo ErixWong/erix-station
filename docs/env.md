@@ -134,17 +134,17 @@ The corresponding Traefik-side configuration: `certificatesResolvers.le.acme.dns
 >
 > The actual port occupancy on reference instance A and the concrete handling options are in the cold layer `~/projects/docs/station-dev-machine.md` (not in this repository) — that is the state of the reference instance, not a constraint on the deployment target.
 
-### 5.2 H-B 部署前置：地址池与拓扑加固（决策者 2026-09 定稿，issue #5）
+### 5.2 H-B deployment preconditions: address pools and topology hardening (decision maker finalised 2026-09, issue #5)
 
-> 依据 [`design/topology.md`](design/topology.md)（H-B 网络与访问拓扑的单一事实来源）§3/§6。🕓 其中容器→宿主分层收紧（INPUT + DOCKER-USER）与独占 80/443 为**部署期事项**；P1 本地开发期按 §0 执行即可（127.0.0.1 + 任意端口、单 FDE 也能跑），但 `default-address-pools` 建议开发机同步配置（避免默认池耗尽影响 FDE 网络创建）。
+> Based on [`design/topology.md`](design/topology.md) (the single source of truth for the H-B network and access topology) §3/§6. 🕓 Within it, the container → host layered tightening (INPUT + DOCKER-USER) and the exclusive use of 80/443 are **deployment-time matters**; during P1 local development it is enough to follow §0 (127.0.0.1 + any port, a single FDE also runs), but `default-address-pools` is recommended to be configured on the dev machine too (so that a depleted default pool does not affect FDE network creation).
 
-| 参数 | 语义 | 取值来源 | 示例值 |
+| Parameter | Semantics | Where the value comes from | Example value |
 |---|---|---|---|
-| Docker `default-address-pools` | docker daemon 默认地址池：每 FDE 一条 `/29` 从这里切（`10.200.0.0/16` size 29 → 8192 条 FDE 网络）。**为什么需要**：docker 默认池每建一条 bridge 就吃掉一段，FDE 规模稍大即耗尽（参考实例 A 上默认池已被既有容器用掉大半） | 平台规范固定（topology.md §3） | daemon.json：`"default-address-pools": [{"base": "10.200.0.0/16", "size": 29}]` |
-| 大 FDE 保留段 | 需要多个自有服务的 FDE 用 `/28`（13 个容器位），从独立段分配，不与默认池混；portal IPAM 显式 `--subnet` 创建 | 平台规范固定（topology.md §3） | `10.201.0.0/16` |
-| `backend` 子网 | portal + station-db + LLM 网关的**显式独立子网**（compose 声明 `subnet`，不再 docker 自动分配），与 FDE 池彻底隔离 | 平台规范固定（topology.md §2/§3） | `172.30.0.0/24`（已避开本机既有 `172.19/20/23/26/27/29/31`；目标环境按 §9 第 16 项探测后定） |
-| 容器 → 宿主收紧（分层防火墙） | 分 **INPUT**（宿主本地服务）与 **DOCKER-USER**（转发/publish）两层收紧；规则由 `fde_networks` 的**精确 CIDR** 生成（每 `subnet` 一条 `/29` 或 `/28`，见 topology.md §5.1）；`10.200.0.0/16` 与 `10.201.0.0/16` 仅为取值池（**池范围 ≠ 放行范围**），详见 §5.3 与 topology.md §6 第 7 条 | 平台规范固定（加固清单，issue #5） | 见 §5.3 |
-| Traefik `--api=false` | 关闭 dashboard/API 管理面：FDE 能访问 Traefik，开着就是跳板（topology.md §6 第 1 条） | 平台规范固定 | 静态配置 `api: false` |
+| Docker `default-address-pools` | the docker daemon’s default address pool: one `/29` per FDE is carved from here (`10.200.0.0/16` size 29 → 8192 FDE networks). **Why it is needed**: the docker default pool gives away a segment for every bridge it creates, and at even a modest FDE scale it is exhausted (on reference instance A most of the default pool had already been consumed by pre-existing containers) | fixed by the platform specification (topology.md §3) | daemon.json: `"default-address-pools": [{"base": "10.200.0.0/16", "size": 29}]` |
+| Large-FDE reserved segment | FDEs that need several of their own services use a `/28` (13 container slots), allocated from a separate segment and never mixed with the default pool; portal’s IPAM creates them with an explicit `--subnet` | fixed by the platform specification (topology.md §3) | `10.201.0.0/16` |
+| `backend` subnet | the **explicit standalone subnet** for portal + station-db + the LLM gateway (compose declares `subnet`, no longer left to docker auto-allocation), fully isolated from the FDE pool | fixed by the platform specification (topology.md §2/§3) | `172.30.0.0/24` (already avoids the machine’s existing `172.19/20/23/26/27/29/31`; for the target environment, decide it after probing per item 16 of §9) |
+| Container → host tightening (layered firewall) | tightening split into two layers: **INPUT** (host-local services) and **DOCKER-USER** (forwarded / published traffic); the rules are generated from the **exact CIDRs** of `fde_networks` (one `/29` or `/28` per `subnet`, see topology.md §5.1); `10.200.0.0/16` and `10.201.0.0/16` are only value pools (**pool range ≠ allow range**); for details see §5.3 and topology.md §6 item 7 | fixed by the platform specification (the hardening checklist, issue #5) | see §5.3 |
+| Traefik `--api=false` | turns off the dashboard / API management plane: an FDE can reach Traefik, so leaving it on makes it a springboard (topology.md §6 item 1) | fixed by the platform specification | static configuration `api: false` |
 
 ### 5.3 分层防火墙模型（容器 → 宿主收紧：INPUT + DOCKER-USER）
 
