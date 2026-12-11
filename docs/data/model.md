@@ -440,7 +440,7 @@ cookie 令牌的**哈希**存储（`token_hash` 唯一），可单条吊销（`r
 | `revoked_at` / `rotated_at` | 吊销/轮换时刻 |
 | `provider_id` | LiteLLM credential 名称（兼容旧列名；无本地表外键） |
 | `api_key` | LiteLLM per-FDE 虚拟 key 明文，供 portal 注入 Traefik；上游凭据仅存在 LiteLLM credential。`NULL` = 未配置 |
-| `main_model_id` / `embedding_model_id` / `vision_model_id` | LiteLLM `model_info.id` 字符串（`text`，无外键）；`main` 必须是未 block、支持 `tool_calling` 的文本模型，由应用层校验 |
+| `main_model_id` / `embedding_model_id` / `vision_model_id` | LiteLLM `model_info.id` 字符串（`text`，无外键）；`main` 必须是未 block、支持 `tool_calling` 的**对话类**模型（`type` 为 `text` 或 `vision`——后者是能看图的对话模型，fix-261211-05），由应用层校验 |
 | `main_model_name` / `embedding_model_name` / `vision_model_name` | 对应 LiteLLM `model_name`（数据面请求体使用的别名）；与 `model_info.id` 分开保存，因为二者不是同一标识 |
 | `budget_usd` / `budget_period` | 每个 FDE 的「周期 LLM 额度（USD / 周期）」（迁移 `0047`，issue #719；由旧 `daily_budget_usd` 改造成金额+周期两列）。`budget_usd` = `numeric(12,6)` **可空、无默认**：`NULL` = 该 FDE 不限额（≠ 0，0 会被 LiteLLM 当「一分钱都不能花」全拒）；下发到 key 的 `max_budget`，key 重铸时从此列恢复（不变式 3，DB 是真相 / key 是牲口）。`budget_period` = `text` 枚举 `CHECK (budget_period IN ('1d','1mo'))`（`1d` 每天本地零点重置、`1mo` 每月 1 日重置；只原样透传 LiteLLM `budget_duration`，portal 绝不自算周期）。**成对 NULL CHECK**（约束名 `fde_llm_bindings_budget_pair_null_check`）：`CHECK ((budget_usd IS NULL) = (budget_period IS NULL))`，金额与周期同生同灭，杜绝「有金额没周期」的半吊子 |
 
