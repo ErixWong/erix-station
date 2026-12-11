@@ -1,257 +1,333 @@
-# 文档地图与待补齐清单
+# Document Map and Outstanding Gaps
 
 > **Language:** English · [简体中文](README.zh.md)
 
-> 本文件是**给实现者（人或 agent）的入口**：现有文档在哪、还缺什么、每份缺的文档必须包含什么。
+> This file is **the entry point for implementers (people or agents)**: what documentation exists and
+> where it lives, what is still missing, and what each missing document must contain.
 >
-> 补齐原则：**规格与原理已定，补齐的是「契约细节」和「环境事实」，不是重新设计。**
-> 推导未覆盖场景时读 [`design/principles.md`](design/principles.md)；与其冲突时以规格为准并提 issue。
+> Filling-in principle: **the specification and the rationale are settled; what gets filled in is
+> "contract detail" and "environment facts" — not a redesign.**
+> For scenarios the spec does not cover, read [`design/principles.md`](design/principles.md); when it
+> conflicts with the spec, the spec wins and you open an issue.
 
 ---
 
-## 一、现有文档
+## 1. Existing documents
 
-| 文档 | 内容 | 状态 |
+| Document | Contents | Status |
 |---|---|---|
-| [`../README.md`](../README.md) | 项目定位、三条不变式 | ✅ |
-| [`../AGENTS.md`](../AGENTS.md) | 项目特有规则（边界/结构/端口/流程/已定决策） | ✅ |
-| [`design/fde-platform.md`](design/fde-platform.md) | **主规格**：拓扑、网络与隔离、访问控制、账号生命周期、端口分配、数据模型、事件流、LLM 接入、容器模板、部署、分期、决策 D1~D10 | ✅ |
-| [`design/topology.md`](design/topology.md) | **H-B 网络与访问拓扑定稿（单一事实来源）**：拓扑、IPAM、链路 L1–L10、路由模型、加固清单、连通矩阵、reconciler 职责、实测证据（决策者 2026-09，issue #5） | ✅ |
-| [`design/principles.md`](design/principles.md) | **设计原理**：五条核心原理、规则对照、被否决方案、未决问题决策框架、实现者硬约束 | ✅ |
-| [`design/runner-integration.md`](design/runner-integration.md) | **runner 集成契约（WP3b）**：agentd/worker 职责、IPC 信封、租约/心跳/事件批、终态收敛、erix-agent `runToolLoop`/`TranscriptStore` 锚点（锚点版本 **v0.9.0 是历史锚点**，不是现价；**当前 pin 现查 `package.json` 与 `runner/package.json` 的 `erix-agent` 字段**，261128 现查 = 0.34.0（#895；261115 那次 = 0.33.0），§9.1 八方法） | ✅ |
-| [`design/conversation-state.md`](design/conversation-state.md) | **会话状态模型（issue #77）**：三层生命周期（执行/会话/工作区）、session-scoped transcript 目标态、引擎现状源码核对、pi 参照系、P0–P3 分阶段实施、红线与验收口径 | ✅（**已落地**：store key 切 session = `deploy/migrations/0006-session-transcript.sql`（#81 P2）；用户输入预写 = `portal/src/transcript-store.js:425`（真调用行 `return appendUserTurn(…)`）；终态清场改归档而非物理删 = `runner/lib/run-data.js:246`（`archiveRunData`）/`:294`（`sweepRunDataDir`，带归档 TTL 入参），归档用例在 `runner/test/run-data.test.js`）。**逐阶段状态只看本文 §5 那张表**——那里是唯一真相（现查：P3 的 **②c 残留数据收敛** 仍标「待做」；P1 那格原写「待派工」与上述已落地代码矛盾，已随 #777 批 C 改标已落地并给落点） |
-| [`design/coach.md`](design/coach.md) | **进度教练（会话空闲督促）**：为什么是**内置功能**而不是宏/扩展（四问判据 + 三种被否决形态）、与 pi `coach` 扩展的五件套对应（timer/闸/督促/判官/状态各落在哪）、`session_coach` 状态表与八条闸门、portal 侧一次判定的证据包与末行协议（`COACH_VERDICT: DONE\|CONTINUE\|BLOCKED`）、三处读侧副作用修正（`last_activity_at` / 标题素材 / 合成锚点呈现）、单飞租约（自动与手动共用一把锁）、失败退避与「连续 2 次失败即关」、三端点 API 与 DTO、会话头 chip + 面板四格、六道成本刹车、已知缺口（判定 token 不进 `usage_ledger`；引擎缺「模型想停时问宿主」的钩子） | 设计稿 v2（已过一轮独立评审，10 处必修已改）；**实现已落地**：`portal/src/coach.js` / `coach-routes.js` / `coach-loop.js` / `coach-judge.js` + 迁移 `0051-session-coach.sql`（#974，含 `session_coach` 表），用例见 `portal/test/coach-side-effects.test.js`；判据见该文 §13 |
-| [`design/directory-as-project.md`](design/directory-as-project.md) | **去项目化：目录即项目（P5）+ 文件面板（P6）**：sessions.cwd 化、端口去项目化（`<fde>-p-<port>`）、同项目并行放行（pi 对齐不锁）、UI 定稿布局、**项目级物化退役**（仅指 `.gitignore`/`.erix/ports.json`/`.erix/AGENTS.md` 这一层；`materializer` 本身仍是**活组件**——`portal/src/cli.js` 起它的对账循环、`onboarding.js`/`platform-prompts.js` 依赖它）、迁移与部署序 | ✅（**已落地**：会话绑 cwd `deploy/migrations/0008-deprojectize.sql:15`；端口去项目化 `:37`（删 `port_allocations.project_id`）；预览域名新语法 `portal/src/projects.js:96`（`buildHostname` = `<fde>-p-<portLabel>.<伞域>`）；同项目并行放行 `runner/agentd.js:60`（capacity 默认 2，`deploy/docker-compose.yml:217` 同值）；目录=推导视图 `/api/dirs` `portal/src/http.js:1501`；worktree 拆除即 D8 修订后的现状 ⇒ [`design/fde-platform.md`](design/fde-platform.md) 附录 A.1） |
-| [`design/security-posture-2026-11-05.md`](design/security-posture-2026-11-05.md) | **只剩指针，正文已整篇搬冷层**（本页现仅 5 行）——别指望在这里读结论：机器事实（宿主暴露面实测快照）在冷层 `~/projects/docs/station-dev-machine.md`，本页只留「当时存在 OPEN 项：#233 宿主防火墙未落地、`DOCKER-USER` 27 条 publish / `INPUT` 11 条」一句摘要与归档说明 | ✅ 已归档，不再更新；规格与判据仍看 [`design/topology.md`](design/topology.md) / [`design/deploy-contract.md`](design/deploy-contract.md) |
-| [`design/audit-2026-09-16.md`](design/audit-2026-09-16.md) | **设计文档集一致性审计（2026-09-16）**：58 条发现 + 修复处置记录（issue #21） | 📌 某日快照（2026-09-16）；正文已加横幅标「不反映现状」。现状看 [`design/fde-platform.md`](design/fde-platform.md) / [`design/topology.md`](design/topology.md) |
-| [`design/analysis-2026-10-20-judge-and-trial-issues.md`](design/analysis-2026-10-20-judge-and-trial-issues.md) | **试用问题与 judge 行为分析定稿（2026-10-20）**：原仓库根试用反馈第 4 条（judge 报「目标已达成」却继续跑；文件已删）的机制真相与上游改法定稿（中途审计 `done=true` 为何对模型不可见、`judge_done` 三重门、为何不能拿弱证据拦写）、#282/#284/#286 的本版范围与**已砍清单**（含三类砍因）、两次取证事故（锚点被并行 session 的未提交 WIP 污染 / 审计报告从未落盘）、待决策者拍的 5 条；⚠ 只读分析，**未做运行验证**，行号已按 erix-agent `9440b1c`/0.21.0 重验；**§11 已收尾：三张单（agent #322/#323、station #321）全部 closed，§3/§5/§9 待办作废，读本文只取 §2/§10/§11** | ✅（**已闭环**，2026-11-10） |
-| [`design/agents-md-layering-2026-11-05.md`](design/agents-md-layering-2026-11-05.md) | **AGENTS.md 层级注入评估（issue #451）**：宿主侧「读 AGENTS.md 及其上级目录」的采集口径、去重键、渲染确定性（禁时间戳/run id）与切片表 | ✅ 已落地（采集/渲染 `runner/lib/agents-md.js`；接线在 `runner/worker.js:487-488` 的 `startRun` 体内；判据 `runner/test/agents-md.test.js`） |
-| [`design/capability-market.md`](design/capability-market.md) | **能力市场（技能市场）P0 契约**：L1 落盘面 / L2 工具面 / L3 上下文面三层分开、包规范与校验、安装/启停账、验收判据与不做清单 | ✅ 已落地（数据层 `deploy/migrations/0039-capability-market.sql`；宿主 `portal/src/market.js` + `market-write.js`；物化 `capabilities.json` 见 `portal/src/materializer.js:585`；runner 读侧 `runner/lib/capability-index.js`） |
-| [`design/mcp-integration.md`](design/mcp-integration.md) | **MCP 通道 P1 契约（issue #608，v2 2026-11-17）**：只做形态①（run 内 stdio / 远端 HTTP）、配置槽声明与「只写不读」的密文值、注入面与提示词预算 | ✅ 形态①已落地（`deploy/migrations/0040-mcp-channel.sql` + `0042-mcp-plaintext-values.sql`；runner `runner/lib/mcp-client.js`/`mcp-servers.js`/`mcp-tool.js`，接线 `runner/worker.js:59-63`）；**形态②③未做**，判据 = `runner/worker.js` 里无常驻容器/平台侧 hub 的装配点 |
-| [`design/skill-authoring.md`](design/skill-authoring.md) | **技能包编写指南**（给发布者与写包的人）：先判 skill 还是 MCP、包结构、`tools[]` 声明、被市场拒收的原因 | ✅ 活文档（收下/校验的写侧 `portal/src/market-write.js`；契约来源 `capability-market.md` §3 + `mcp-integration.md` §4） |
-| [`design/delegation-2026-11-08.md`](design/delegation-2026-11-08.md) | **delegation（子 run）接入设计**：同进程内嵌套第二个 `runToolLoop`、名册 + 账本落本地 JSONL、门户只读投影成与主对话同形的 DTO | ✅ 已落地并真机验收（开关 `runner/worker.js:921` 的 `ERIX_DELEGATE_ENABLED`，未设即开；投影 `portal/src/delegation.js`；判据 `runner/test/delegation.test.js`） |
-| [`design/delegation-activity-2026-11-16.md`](design/delegation-activity-2026-11-16.md) | **子 run 活动可视化**：三条并列通路（读名册 / 读账本 / 新通道）+ 推荐方案 + 分期表 | 🚧 阶段 0/1 已落地（阶段 0 徽标 `portal/frontend/src/components/DelegateActivityBar.vue`，挂在 `RunStatusBar.vue:216` 尾部；阶段 1 `activity=1` 摘要与缓存 `portal/src/delegation.js`；PR #597/#598/#599）；**阶段 2 未做**（槽位 `N/M`、名册 TTL 归档、真·实时通道 ⇒ 判据：`DelegateActivityBar.vue` 无 capacity 字段、`delegation.js` 无名册清理） |
-| [`design/toolcall-args-truncation-2026-10-24.md`](design/toolcall-args-truncation-2026-10-24.md) | **网关侧观察件（2026-10-24）**：`qwen3.8-flash-next` 在 `args > ~4KB` 时 tool_calls 参数流被提前截断的取证与复现脚本 | 📌 挂账观察（追踪单 erix-station #426，上游网关侧，本站改不了）；复现命令：`python3 docs/design/toolcall-args-truncation-2026-10-24-repro.py --shape nested --bytes 6000 --reps 3` |
-| [`design/analysis-2026-10-20-judge-independent-review.md`](design/analysis-2026-10-20-judge-independent-review.md) | **上一条定稿件的独立复审件**（执行体 Copilot，`work` 档 + 一次性沙箱）：源码复证 + fake-provider 离线探针，对归因与拆法给出独立结论 | ✅ 历史取证（只读分析，**没有真机 run**，行为收益未测）；上游三单已 closed 的现查见 [`design/analysis-2026-10-20-judge-and-trial-issues.md`](design/analysis-2026-10-20-judge-and-trial-issues.md) `:183-191`（§10.1/§11） |
-| [`design/event-platform/`](design/event-platform/README.md) | **事件驱动平台（代号「锯脂鲤」）**：**份数不写死**——子文档清单以它 [§3 的文件地图](design/event-platform/README.md) 那张表为准（本目录 `.md` 数 = 该表行数 + 本 README；写死「9 份 + README」的旧口径已随 #777 拆掉，**具体份数不写进地图**（写了下次加文档就失真））。入口有**决策卡（6 行）**：做什么、不做什么、关键取舍、是什么、与 n8n/Dify 差别、怎么验证有用。**第一版已批准开发（2026-11-15）**：M1/M8/M9/M7 + 可观测性；其余仍在可研不排期。结论分【实测】/【推断】/【未验】三档 | 🚧 第一版四条已落地（kind 枚举单一真源 `portal/shared/macro-kinds.js:17`；执行与审查 `portal/src/macro-eval.js`/`macro-review.js`；面板 `MacroBell.vue` + `AdminMacroRunsView.vue`）；其余可研 |
-| [`design/event-platform/01-decision-and-feasibility.md`](design/event-platform/01-decision-and-feasibility.md) | 定位（vs n8n/Dify、与 station 的 L0/L1/P1/P2 分层）+ 简化版/加强版 scope + **五条可证伪命题与三档结论标准** | 可研（2026-11-07）；不排期项的清单以 README 决策卡「不做什么」行为准 |
-| [`design/event-platform/02-event-model-and-verdict.md`](design/event-platform/02-event-model-and-verdict.md) | 事件建模（六字段、封闭 `state`、影子表、边沿 vs 状态、幂等）+ 判决模型（四档、证据、判据独立性） | 形状已进实现：执行账枚举单一真源 `portal/shared/macro-kinds.js:90`（`STATUS`）/`:112`（`VERDICT`） |
-| [`design/event-platform/03-macro-model-and-catalog.md`](design/event-platform/03-macro-model-and-catalog.md) | 宏五格、三面分离、代码 vs DB、**能力清单**（5 事件 × 12 动作 × 6 参数类型） | 形状已进实现：`KINDS`/`KIND_SCHEMA`/`KIND_SCOPE` 在 `portal/shared/macro-kinds.js:17`/`:28`/`:54`；防漂测试 `portal/test/macro-kinds-single-source.test.js` |
-| [`design/event-platform/04-scenarios.md`](design/event-platform/04-scenarios.md) | 六个典型场景逐个搭宏 + **一个反例**（会话砖化不是宏）+ §8 汇总的六处设计缺口 | 可研（2026-11-07）；**不是待办清单**——场景≠承诺，分期只看 `05` 与 README 决策卡 |
-| [`design/event-platform/05-first-macros.md`](design/event-platform/05-first-macros.md) | 第一版配哪几条宏、每条填什么（M1/M8/M9/M7），E2/E3/E4 为何挂账 | 已进实现：四条 kind 逐一对应 `portal/shared/macro-kinds.js:17`；参数默认值口径见 `:54` 的 `KIND_SCHEMA`（issue #625 补返） |
-| [`design/event-platform/06-execution-and-recovery.md`](design/event-platform/06-execution-and-recovery.md) | 打卡型宏为何不需 subagent、自动开会话的三件事、**完成→审查→回灌**、**失败→分诊→恢复** | 回灌半边已落地：`portal/src/macro-review.js:29`（`REMEDIATION_PREFIX`）+ `:46`（`MAX_REMEDIATION_DEPTH = 1`）；**失败恢复（`run-recover`）未做**，判据 = `KINDS`（`portal/shared/macro-kinds.js:17`）里没有 `run-recover` |
-| [`design/event-platform/07-surfaces-and-panel.md`](design/event-platform/07-surfaces-and-panel.md) | 管理台模板定义 / 用户会话下拉 / 后台执行三面 + 用户端 trigger→action→result 面板 | 三面已落地：管理台 `AdminMacrosView.vue`、用户下拉/面板 `MacroMenu.vue`/`MacroDrawer.vue`/`MacroBell.vue`（均在 `portal/frontend/src/`）；API 面 `portal/src/macro-routes.js` |
-| [`design/event-platform/08-watch-and-review.md`](design/event-platform/08-watch-and-review.md) | 值守与审查的收口：**一条链、一个判决者**（为何撤掉机械判据层）+ 读活目录（#690）+ 判决第一行固定格式 | 已进实现：判决行正则 `portal/src/macro-review.js:32`（`VERDICT_LINE_RE`）、映射 `:35`；派发与审查 run `:24` 引入的 `runMacroReview`（`portal/src/macro-dispatcher.js`） |
-| [`design/event-platform/09-observability.md`](design/event-platform/09-observability.md) | 可观测性三层问题（看过吗 / 命中吗 / 做成了吗）+ 四态判定表 + 用户值守面板 + 管理台 List & Filter | 已落地：执行账表 `deploy/migrations/0035-macro-platform.sql:87`（`macro_runs`）、跳过原因八档 `portal/shared/macro-kinds.js:104`（后续补档 `0045-macro-skipped-reason-review-unavailable.sql`）；管理台列表 `AdminMacroRunsView.vue` |
-| [`design/event-platform/10-implementation-contract.md`](design/event-platform/10-implementation-contract.md) | **实现契约**：枚举单一真源 / W2→W3 意图对象 / 五组 HTTP API / 归属补丁 / 判据命令 / M7 执行器 | 活契约（实现引用它，不回流）：单一真源 `portal/shared/macro-kinds.js`（头注已标「issue #528 / 契约 `10` §1」）、参数默认值返修记录见该文件 `:39-47`（#625） |
-| [`design/user-space.md`](design/user-space.md) | **用户空间物化契约（阻塞 P1 开工，issue #7）**：宿主↔portal↔FDE 容器路径映射、文件清单与 JSON schema、原子写 + manifest 多文件一致性、UID/权限、失败重试状态机、变更感知、重建幂等、项目目录归属 | ✅ |
-| [`design/deploy-contract.md`](design/deploy-contract.md) | **P1 部署契约**：服务清单与镜像 pin、compose 字段（网络/publish/volume/healthcheck/env_file）、DB 迁移机制、Traefik 静态/动态配置、防火墙应用方式（iptables-nft 幂等 + fail-closed）、socket-proxy 白名单策略、FDE 容器创建参数、P1 范围声明、readiness 语义 | ✅ |
-| [`design/llm-gateway/llm-gateway-selection.md`](design/llm-gateway/llm-gateway-selection.md) | **LLM 网关选型支撑（Q1/Q7 决策材料）**：本场景硬需求准绳、候选活跃度核查（one-api / one-hub 因停更淘汰）、LiteLLM vs new-api 源码级对比；**结论：LiteLLM 默认且唯一推荐（new-api 源码级验证出局），Q1（公司是否已有网关）待定**，剩 P3 实测项 | ✅（选型材料定稿；Q1 待公司确认） |
-| [`design/llm-gateway/new-api-api-analysis.md`](design/llm-gateway/new-api-api-analysis.md) | **new-api 源码分析（选型证据）**：new-api 的路由/凭据/转发实现与 LiteLLM 对比要点（出局原因佐证） | ✅ |
-| [`design/admin-audit.md`](design/admin-audit.md) | **管理台审计：覆盖、可查性、原子性**：现网 55 个动作的实测分布与**覆盖矩阵**（哪 6 类写侧漏写、`admin.user_updated` 的新旧值口径（`details.changes{from,to}`，#986 片 A3 已落地））、什么该审计/什么明确不审计的三类判据、动作名单一真源 `portal/shared/audit-actions.js`、读面增量（`target` 筛 / `actions` 端点 / CSV 导出 / 前端改服务端筛）、三类写的原子性口径（本地配置同事务 / 本地写改同事务 / 远端网关 best-effort + error 日志）、覆盖闸 `scripts/check-audit-coverage.mjs`、保留与索引、四片分期与不做清单 | 设计稿 v1（2026-12-01）；**实现已全部落地**（§9 分期逐片收敲）：A（#989）+ A2（llm 类 3 best-effort，`audit-llm-writes.test.js`）+ A3（`updateUser` 同事务、`changes{from,to}`）+ A4（本 PR #995：`updateUser`/`deleteUser` 共用末位 admin 的 `pg_advisory_xact_lock` + `last_admin` 护栏）+ B（读面 `target` 筛 / `actions` 端点 / CSV / 前端服务端筛，feat-261201-06）+ C（覆盖闸 `scripts/check-audit-coverage.mjs` + 迁移 `0052-audit-indexes.sql` 的 `audit_log_target_ts_idx`）+ D（登录失败审计，#992）——判据见该文 §9 |
-| [`design/admin-prompts-panel-2026-11-16.md`](design/admin-prompts-panel-2026-11-16.md) | **管理台「提示词」面板（issue #596）**：平台喂给模型的 8 处文本各住在哪个包 / 改它付什么代价；第一期可编辑的 3 条（平台补充约定、平台约定整段覆写、会话标题提示词）的 `platform_prompts` 单行表、读侧回落口径、写侧一条语句 + 渲染后 ≤ 16 KiB 硬闸、`renderHomeAgentsMd()` 的追加段与标识行渲染规则、`/api/admin/prompts*` 契约、必测格子 `P1`–`P15`（含变体）与 `T1`/`T1b`/`D1`（旧稿的 `M1` 已勘误到 `P1`，理由见契约 §8 末），以及真机 e2e 步骤 | ✅ |
-| [`data/bootstrap.sql`](data/bootstrap.sql) | **生产附加初始化**：角色幂等声明 + 库/schema 级授权 + ownership 归正（schema.sql **之后**执行，可重复；自包含不建业务表，不含 admin/LLM 种子） | ✅ |
-| [`charts.zh.md`](charts.zh.md) / [`charts.en.md`](charts.en.md) | **架构总览图表（中/英，可直接外发评审）**：拓扑图、请求链路、信任边界与凭据红线一页图；另附**宿主收紧原理**（容器为何摸不到宿主服务：INPUT + DOCKER-USER 两层、fail-closed、不锁管理通道）与**网络与安全评审说明**（常见追问逐条作答；含两条提请评审拍板的开放项）。两份均为自包含文件，不含任何内部引用 | ✅ |
-| [`env.md`](env.md) | **部署参数清单**：参数定义 + 参考实例 A + 目标环境探测 checklist（非单机环境事实） | ✅ |
-| [`api/portal.md`](api/portal.md) | **portal API 契约**：认证、端点请求/响应 schema、SSE 事件信封类型清单、错误语义 | ✅ |
-| [`data/schema.sql`](data/schema.sql) | **可执行建表 DDL**：约束/索引/外键齐全，postgres:16 空库实测 `psql -f` 可执行 | ✅ |
-| [`data/model.md`](data/model.md) | **数据模型说明**：表用途、字段语义、状态机、三份数据边界、归档与记账口径 | ✅ |
-| [`testing.md`](testing.md) | **测试与验收契约（D5）**：测试分层与命令表、隔离约定（路径注入/临时栈/伪造 FDE 容器）、必测清单（网络隔离/认证/文件物化/崩溃恢复/路由发布/API 契约/浏览器验证）、验收判定与门禁、已知不可测项 | ✅ |
-| [`ops/deployment-2026-10-10.md`](ops/deployment-2026-10-10.md) | **实际部署成了什么样**（与 `design/deploy-contract.md` 的「应该是什么样」对照）：服务/镜像/端口/凭据与已接受偏差 | 📌 某日快照（2026-10-10 首部署，v0.1.0/v0.1.1）：镜像/端口/凭据那些值已过期。发布与 digest 口径看 [`ops/ci-release.md`](ops/ci-release.md) |
-| [`deploy/edge-routing.md`](deploy/edge-routing.md) | **边缘入口与路由（#450）**：两个 host（用户面 `station.<伞域>` / 管理台 `admin.<伞域>`）× 两个入口（`web` / `adminsecure:9443`）的能力矩阵、双向 deny 的语义与实现（`ipAllowList` 恒拒 + 404 + `noop@internal`）、`ADMIN_IP_ALLOWLIST` 的来源收紧、`dynamic/tls.yml` 证书装载面（两文件齐才生成、fingerprint 注释当 reload 把手）与「首次证书人工落盘」的鸡生蛋、`${VAR}` 在静态配置里不插值的实测 | ✅ |
-| [`ops/ci-release.md`](ops/ci-release.md) | **CI 与 GHCR 发布 runbook（#235）**：质量门禁口径、分钟预算语义、发布→部署的 digest pin、测试基线数字的同步义务 | ✅ |
-| [`ops/db-idle-load.md`](ops/db-idle-load.md) | **空闲 DB 负载：测量方法与现测基线（#506 / #520）**：取 `pg_stat_database.xact_commit` 差值的窗口/字段/前置条件与「为什么只能进容器只读 psql」；两种 `pg_stat_activity` 采样**都不可用**的实测（亚毫秒语句抓不到）⇒ 归因只能用「每拍语句数（假 pool 数出来）× 拍频」再拿每表扇描增量交叉验证；现测基线（300s 窗口 **11.34 事务/秒** 等四个窗口）与逐表归属；`chat_sessions` 0.86/秒 的**逐条 SQL 排除**（结论：不是那 7 个循环）；以及「判据 1 的 <3/秒 本单达不到」的地板算式（#506 的 2s 上限 = 4 语句/秒） | ✅ |
-| [`ops/system-metrics.md`](ops/system-metrics.md) | **宿主资源监控的运维页（#650）**：保留期与清理节拍（默认 30 天、挂 reaper 小时槽、`ENABLED=0` 也照清）；怎么关（`SYSTEM_METRICS_ENABLED=0` + 重建 portal 容器，只认严格 0/1）；读数口径（`latest` 内存那一拍 vs `series` DB 分桶、为什么卡片是 N 秒前的数）；加盘流程（compose 一行 ro bind mount + `SYSTEM_METRICS_DISK_PATHS` 一条，同一次改动）与两种漏步症状；边界（未挂进容器的盘不会自动出现，面板只声明「已监控 N 个文件系统」）；为什么不用 Prometheus/Grafana 与三条复评判据 | ✅ |
-| [`ops/transcript-ledger-inspection.md`](ops/transcript-ledger-inspection.md) | **会话账本巡检与修数据口径（#341 / 上游 #415）**：链式 `partOf` 的只读巡检 SQL（期望 0）+ 会话/轮定位、递归解链到链头的可重放幂等 UPDATE、备份/演练/回滚与复验口径；同时标注「站内投影已解链、引擎 resume 仍需修数据」 | 📌 方法与 SQL 仍可用；但适用版本锚在 erix-agent 0.23.x（**不是现价**，现 pin 现查 `package.json`），「已解链」那句是当时结论 ⇒ 会话/transcript 现状看 [`design/conversation-state.md`](design/conversation-state.md) |
-| [`ops/drill-2026-10-12.md`](ops/drill-2026-10-12.md) | **平台演练记录 ②（2026-10-12 夜班）**：v0.1.3 发布与按 digest 部署（imageId/repoDigest 双校）、新工位 `todo` 开户全链、平台 agent 交付前后端分离 to-do 的浏览器真机结论，**预览域名下跑通一个普通前后端分离应用的 6 条要求链（3 条未告知 → #257/#258）**，单 B 预览端口 UI 真机验收，新一批操作坑 （含 **§八 复测 R-1 通过**：一条消息 0 返修） | ✅ |
-| [`ops/handoff-2026-11-30.md`](ops/handoff-2026-11-30.md) | **交接单（最新）**：未决清单按「卡在谁」分组、活栈镜像可能落后于 main 的现验与重建要点、两条流程教训（共享树被切分支 / PR 提前合并）、冷层指针。接班先读这份 |
-| [`ops/handoff-2026-10-15.md`](ops/handoff-2026-10-15.md) | **交接单（v0.1.13 已上线，接班入口）**：状态一页表（三镜像 digest / 7 台 FDE 已重建 / 基线 1177·286·546）、待办顺序（#301 需拍板 `partialPersistence`、#300 停止后半截正文、#303 定时闹钟、#296 改名误导面）、本班三条纪律、现场留痕 | 📌 某日快照（2026-10-15 那一班，v0.1.13–v0.1.15）；**接班入口已不是它**（现入口 = 本文 + 仓库根 [`../AGENTS.md`](../AGENTS.md)） |
-| [`ops/handoff-2026-10-14.md`](ops/handoff-2026-10-14.md) | **交接单（上一班，v0.1.7→v0.1.12）**：当前 HEAD/tag/digest/基线一页表、新建 #282–#286 的对账、等用户决策项、未闭合验收、测试与真机探路坑（新 session 从这里开始） | 📌 某日快照（2026-10-14 那一班，v0.1.7→v0.1.12）；正文自称「接班 session 从这里开始」**已作废**，版本/digest/基线都是当时值 |
-| [`ops/drill-2026-10-11.md`](ops/drill-2026-10-11.md) | **平台演练记录（#235/#240/#241/#242/#246/#249/#250/#252 的汇流）**：开户→登录→平台自己的 agent 写前后端分离应用→预览域名跑通的全链路与断点定性；CORS 预检误诊链、号池与改块口径的三次认知纠正、可复制操作手册、踩坑清单、issue 台账 | ✅ |
-| [`design/skill-snapshot-2026-11-29.md`](design/skill-snapshot-2026-11-29.md) | **平台技能快照与回滚**（#946 阶段 1–3）：技能从「镜像里 bundled + 用户空间可写」改为**平台持有的只读快照挂载**（宿主 `platform/skills` → 容器 `/run/erix/skills`，ro）+ 内容哈希指针，只允许平台审核发布的技能；本文讲落点与版本，市场契约看 [`capability-market.md`](capability-market.md) | ✅ |
-| [`../deploy/litellm/README.md`](../deploy/litellm/README.md) | LiteLLM 网关部署说明（#117）：模型目录与上游凭据的唯一事实源（`store_model_in_db: true`）、`--profile litellm` 才起、portal 的 LLM 腿经它路由、admin API 薄代理、镜像 pin（上游 release + digest）、建库与初始化步骤 | ✅ |
-| [`../portal/README.md`](../portal/README.md) | portal 服务自述：零框架 `node:http` 的目录结构（`src/config.js` / `db.js` / `migrate.js` / `auth.js` / `http.js` / `cli.js`）、Vue SPA 产物注入 `static/app/` 的静态映射、前端构建与 `typecheck` / 单测命令 | ✅ |
-| [`../runner/README.md`](../runner/README.md) | runner 自述：容器内 `station-agentd` 与 `station-runner` worker 的职责切分（token 只在 agentd、全出站、事件批量上报）、进程模型与 UID 降权链（1000/1001/1002）、镜像构建命令、容器内环境变量 | ✅ |
-| [`assets/admin-console/README.md`](assets/admin-console/README.md) | 管理台证据截图的资产规矩：只放打码图、命名 `<issue 号>-<讲什么>.png`、引用一律用 `main` 上的地址、e2e 截图不入仓，附现存清单表 | ✅ |
-| [`../deploy/station-login-note.md`](../deploy/station-login-note.md) | 2026-10-13 登录冒烟现场备忘：宿主机透明代理劫持宿主发起的 station 端口请求（按 Host 路由到陈旧实例 → 新口令 401），规避 = 验收一律容器内发起 | 📌 某日快照（2026-10-13，v0.1.5 当时现象）——非 current truth |
-| [`README.zh.md`](README.zh.md) | 本文档地图的**中文镜像**：与英文版逐行同改（新增条目两边都要有），顶部是语言切换行 | ✅ 镜像（跟英文版走） |
-| [`../README.zh.md`](../README.zh.md) | 仓库门面 [`../README.md`](../README.md) 的**中文镜像**：顶部是语言切换行，正文措辞以英文权威版为准 | ✅ 镜像（跟英文版走） |
+| [`../README.md`](../README.md) | Project positioning, the three invariants | ✅ |
+| [`../AGENTS.md`](../AGENTS.md) | Project-specific rules (boundaries / structure / ports / process / settled decisions) | ✅ |
+| [`design/fde-platform.md`](design/fde-platform.md) | **The main specification**: topology, networking and isolation, access control, account lifecycle, port allocation, data model, event stream, LLM access, container template, deployment, phasing, decisions D1~D10 | ✅ |
+| [`design/topology.md`](design/topology.md) | **The H-B network and access topology, final (single source of truth)**: topology, IPAM, links L1–L10, routing model, hardening checklist, connectivity matrix, reconciler duties, measured evidence (decision-maker 2026-09, issue #5) | ✅ |
+| [`design/principles.md`](design/principles.md) | **Design rationale**: five core principles, rule comparison, rejected options, the decision framework for open questions, hard constraints for implementers | ✅ |
+| [`design/runner-integration.md`](design/runner-integration.md) | **The runner integration contract (WP3b)**: agentd/worker duties, the IPC envelope, lease / heartbeat / event batches, terminal-state convergence, anchors into erix-agent's `runToolLoop` / `TranscriptStore` (the anchor version **v0.9.0 is a historical anchor**, not today's version; **read the current pin live** from the `erix-agent` field of `package.json` and `runner/package.json`; read on 261128 = 0.34.0 (#895; the 261115 read = 0.33.0), §9.1's eight methods) | ✅ |
+| [`design/conversation-state.md`](design/conversation-state.md) | **Session state model (issue #77)**: the three-layer lifecycle (execution / session / workspace), the target-state session-scoped transcript, a source-level check of the engine's current behaviour, the pi reference, phased delivery P0–P3, red lines and acceptance wording | ✅ (**landed**: the store key switched to session = `deploy/migrations/0006-session-transcript.sql` (#81 P2); pre-writing user input = `portal/src/transcript-store.js:425` (the real call line is `return appendUserTurn(…)`); terminal cleanup archives instead of physically deleting = `runner/lib/run-data.js:246` (`archiveRunData`) / `:294` (`sweepRunDataDir`, with an archive-TTL argument), archive cases in `runner/test/run-data.test.js`). **Per-phase status lives only in that document's §5 table** — that table is the single source of truth (live check: P3's **②c residual-data convergence** is still marked "to do"; the P1 cell used to read "to be scheduled", which contradicted the landed code above, so it was re-marked as landed with its landing point in the #777 batch C) |
+| [`design/coach.md`](design/coach.md) | **Progress coach (urging an idle session)**: why this is a **built-in feature** rather than a macro or an extension (the four-question test + three rejected shapes), the five-part mapping onto pi's `coach` extension (where timer / gate / nudge / judge / state each land), the `session_coach` state table and its eight gates, the one-shot evidence bundle and terminal-line protocol on the portal side (`COACH_VERDICT: DONE\|CONTINUE\|BLOCKED`), the three read-side side-effect fixes (`last_activity_at` / title material / synthetic anchor presentation), the single-flight lease (one lock shared by the automatic and the manual run), failure backoff and "switch off after 2 consecutive failures", the three endpoints and their DTOs, the session-header chip plus the four-cell panel, the six cost brakes, known gaps (verdict tokens do not enter `usage_ledger`; the engine lacks a "ask the host when the model wants to stop" hook) | design draft v2 (went through one independent review, 10 required fixes applied); **implementation landed**: `portal/src/coach.js` / `coach-routes.js` / `coach-loop.js` / `coach-judge.js` plus the migration `0051-session-coach.sql` (#974, including the `session_coach` table), cases in `portal/test/coach-side-effects.test.js`; the acceptance criteria are that document's §13 |
+| [`design/directory-as-project.md`](design/directory-as-project.md) | **De-projectization: the directory is the project (P5) + the file panel (P6)**: sessions bound to cwd, de-projectized ports (`<fde>-p-<port>`), parallel runs in the same project allowed (pi alignment, no lock), the final UI layout, **retirement of project-level materialization** (only that layer: `.gitignore` / `.erix/ports.json` / `.erix/AGENTS.md`; `materializer` itself remains **a live component** — `portal/src/cli.js` starts its reconciliation loop and `onboarding.js` / `platform-prompts.js` depend on it), migrations and deployment order | ✅ (**landed**: sessions bound to cwd `deploy/migrations/0008-deprojectize.sql:15`; de-projectized ports `:37` (drops `port_allocations.project_id`); the new preview-hostname syntax `portal/src/projects.js:96` (`buildHostname` = `<fde>-p-<portLabel>.<umbrella domain>`); parallel runs in the same project allowed `runner/agentd.js:60` (capacity defaults to 2, `deploy/docker-compose.yml:217` agrees); directory = derived view `/api/dirs` `portal/src/http.js:1501`; the worktree removal is simply the state of affairs after the D8 revision ⇒ see [`design/fde-platform.md`](design/fde-platform.md) appendix A.1) |
+| [`design/security-posture-2026-11-05.md`](design/security-posture-2026-11-05.md) | **Only pointers left; the body was moved wholesale to the cold layer** (this page is now 5 lines) — do not expect to read conclusions here: the machine facts (a measured snapshot of the host's exposure) live in the cold layer `~/projects/docs/station-dev-machine.md`, and this page keeps one summary line ("an OPEN item existed at the time: #233 the host firewall was not applied, `DOCKER-USER` 27 publish rules / `INPUT` 11 rules") plus the archive note | ✅ archived, no longer updated; for the specification and the criteria still read [`design/topology.md`](design/topology.md) / [`design/deploy-contract.md`](design/deploy-contract.md) |
+| [`design/audit-2026-09-16.md`](design/audit-2026-09-16.md) | **Consistency audit of the design document set (2026-09-16)**: 58 findings plus the remediation record (issue #21) | 📌 dated snapshot (2026-09-16); the body carries a banner saying it does not reflect the current state. For the current state read [`design/fde-platform.md`](design/fde-platform.md) / [`design/topology.md`](design/topology.md) |
+| [`design/analysis-2026-10-20-judge-and-trial-issues.md`](design/analysis-2026-10-20-judge-and-trial-issues.md) | **Trial feedback and judge-behaviour analysis, final (2026-10-20)**: the mechanical truth behind item 4 of the trial feedback once kept at the repo root (the judge reported "goal achieved" yet kept running; the file was deleted) and the agreed upstream fix (why a mid-run audit `done=true` stays invisible to the model, the three gates of `judge_done`, why weak evidence must not block a write), the scope of this version for #282 / #284 / #286 plus the **cut list** (with the three reasons for cutting), the two evidence-collection incidents (an anchor polluted by a parallel session's uncommitted WIP / an audit report that never landed), and the 5 items left to the decision-maker; ⚠ read-only analysis, **no runtime verification performed**, line numbers re-verified against erix-agent `9440b1c` / 0.21.0; **§11 is closed out: all three tickets (agent #322 / #323, station #321) are closed, the to-dos in §3 / §5 / §9 are void, read only §2 / §10 / §11 of this document** | ✅ (**closed**, 2026-11-10) |
+| [`design/agents-md-layering-2026-11-05.md`](design/agents-md-layering-2026-11-05.md) | **AGENTS.md hierarchical injection assessment (issue #451)**: the host-side collection rule for "read AGENTS.md and its parent directories", the deduplication key, rendering determinism (no timestamps, no run ids) and the slicing table | ✅ landed (collection/rendering in `runner/lib/agents-md.js`; wired in at `runner/worker.js:487-488` inside `startRun`; criteria in `runner/test/agents-md.test.js`) |
+| [`design/capability-market.md`](design/capability-market.md) | **Capability market (skill market) P0 contract**: the three layers kept apart — L1 landing plane / L2 tool plane / L3 context plane; package specification and validation; the install / enable-disable ledger; acceptance criteria and the not-doing list | ✅ landed (data layer `deploy/migrations/0039-capability-market.sql`; host side `portal/src/market.js` + `market-write.js`; materializing `capabilities.json` see `portal/src/materializer.js:585`; runner read side `runner/lib/capability-index.js`) |
+| [`design/mcp-integration.md`](design/mcp-integration.md) | **MCP channel P1 contract (issue #608, v2 2026-11-17)**: only shape ① (stdio inside a run / remote HTTP), configuration-slot declarations with write-only secret values, the injection surface and the prompt budget | ✅ shape ① landed (`deploy/migrations/0040-mcp-channel.sql` + `0042-mcp-plaintext-values.sql`; runner `runner/lib/mcp-client.js` / `mcp-servers.js` / `mcp-tool.js`, wired at `runner/worker.js:59-63`); **shapes ② and ③ not done**; the criterion = `runner/worker.js` contains no assembly point for a resident container or a platform-side hub |
+| [`design/skill-authoring.md`](design/skill-authoring.md) | **Skill-package authoring guide** (for publishers and whoever writes packages): first decide skill vs MCP, package layout, `tools[]` declarations, the reasons a package gets rejected by the market | ✅ living document (the write side that accepts/validates is `portal/src/market-write.js`; the contract comes from `capability-market.md` §3 + `mcp-integration.md` §4) |
+| [`design/delegation-2026-11-08.md`](design/delegation-2026-11-08.md) | **delegation (sub-run) integration design**: a second nested `runToolLoop` inside the same process, roster + ledger landed in local JSONL, the portal projects them read-only into a DTO shaped like the main conversation | ✅ landed and verified on a real machine (the switch is `ERIX_DELEGATE_ENABLED` at `runner/worker.js:921`, on when unset; the projection is `portal/src/delegation.js`; criteria in `runner/test/delegation.test.js`) |
+| [`design/delegation-activity-2026-11-16.md`](design/delegation-activity-2026-11-16.md) | **Sub-run activity visualization**: three parallel routes (read the roster / read the ledger / a new channel) + the recommended option + the phasing table | 🚧 phase 0/1 landed (phase 0 badge `portal/frontend/src/components/DelegateActivityBar.vue`, mounted at the tail of `RunStatusBar.vue:216`; phase 1 `activity=1` summaries and caching in `portal/src/delegation.js`; PR #597 / #598 / #599); **phase 2 not done** (slot `N/M`, roster TTL archiving, a genuinely real-time channel ⇒ criteria: `DelegateActivityBar.vue` has no capacity field, `delegation.js` has no roster cleanup) |
+| [`design/toolcall-args-truncation-2026-10-24.md`](design/toolcall-args-truncation-2026-10-24.md) | **Gateway-side observation item (2026-10-24)**: evidence and reproduction script for `qwen3.8-flash-next` truncating the streamed tool_calls arguments when `args > ~4KB` | 📌 open observation item (tracking ticket erix-station #426, upstream gateway side, not changeable from this site); reproduction command: `python3 docs/design/toolcall-args-truncation-2026-10-24-repro.py --shape nested --bytes 6000 --reps 3` |
+| [`design/analysis-2026-10-20-judge-independent-review.md`](design/analysis-2026-10-20-judge-independent-review.md) | **The independent review of the finalized document above** (executed by Copilot, `work` tier plus a throwaway sandbox): source re-verification + an offline fake-provider probe, reaching independent conclusions about the attribution and the decomposition | ✅ historical evidence (read-only analysis, **no real-machine run**, behavioural benefit unmeasured); for the live check that the three upstream tickets are closed see [`design/analysis-2026-10-20-judge-and-trial-issues.md`](design/analysis-2026-10-20-judge-and-trial-issues.md) `:183-191` (§10.1 / §11) |
+| [`design/event-platform/`](design/event-platform/README.md) | **Event-driven platform (code name "pirarucu")**: **the number of documents is not hard-coded** — the child-document list is owned by that file's §3 file map (`.md` files in this directory = rows of that table + this README; the old wording "9 documents + README" was removed with #777, and **the actual count is deliberately not written into the map**, because it goes stale the moment a document is added). The entry point carries a **decision card (6 lines)**: what it does, what it does not, the key trade-offs, what it is, how it differs from n8n/Dify, how to verify it is useful. **The first version is approved for development (2026-11-15)**: M1 / M8 / M9 / M7 + observability; everything else stays at feasibility stage and is not scheduled. Conclusions are graded 【measured】/【inferred】/【unverified】 | 🚧 the four first-version items landed (the kind enumeration's single source `portal/shared/macro-kinds.js:17`; execution and review `portal/src/macro-eval.js` / `macro-review.js`; the panel `MacroBell.vue` + `AdminMacroRunsView.vue`); the rest is feasibility work |
+| [`design/event-platform/01-decision-and-feasibility.md`](design/event-platform/01-decision-and-feasibility.md) | Positioning (vs n8n/Dify, the L0/L1/P1/P2 layering with station) + the simplified and the enhanced scope + **five falsifiable propositions and the three-tier standard for conclusions** | feasibility (2026-11-07); the list of unscheduled items is owned by the decision card's "what it does not do" line in the README |
+| [`design/event-platform/02-event-model-and-verdict.md`](design/event-platform/02-event-model-and-verdict.md) | Event modelling (six fields, the closed `state`, shadow tables, edge vs state, idempotence) + the verdict model (four tiers, evidence, independence of the criteria) | the shape is in the implementation: the single source for the execution-ledger enumerations is `portal/shared/macro-kinds.js:90` (`STATUS`) / `:112` (`VERDICT`) |
+| [`design/event-platform/03-macro-model-and-catalog.md`](design/event-platform/03-macro-model-and-catalog.md) | The macro's five cells, the three-plane separation, code vs DB, the **capability inventory** (5 events × 12 actions × 6 parameter types) | the shape is in the implementation: `KINDS` / `KIND_SCHEMA` / `KIND_SCOPE` at `portal/shared/macro-kinds.js:17` / `:28` / `:54`; the drift test is `portal/test/macro-kinds-single-source.test.js` |
+| [`design/event-platform/04-scenarios.md`](design/event-platform/04-scenarios.md) | Six typical scenarios, each built as macros + **one counter-example** (a bricked session is not a macro) + the six design gaps summarised in §8 | feasibility (2026-11-07); **this is not a to-do list** — a scenario is not a commitment, phasing is owned by `05` and the README decision card |
+| [`design/event-platform/05-first-macros.md`](design/event-platform/05-first-macros.md) | Which macros the first version ships, and what goes into each one (M1 / M8 / M9 / M7), and why E2 / E3 / E4 are parked | in the implementation: the four kinds each map one-to-one onto `portal/shared/macro-kinds.js:17`; parameter default rules see `KIND_SCHEMA` at `:54` (returned per issue #625) |
+| [`design/event-platform/06-execution-and-recovery.md`](design/event-platform/06-execution-and-recovery.md) | Why check-in style macros need no subagent, the three things needed to auto-start a session, **complete → review → feed back**, **fail → triage → recover** | the feed-back half landed: `portal/src/macro-review.js:29` (`REMEDIATION_PREFIX`) + `:46` (`MAX_REMEDIATION_DEPTH = 1`); **failure recovery (`run-recover`) not done**, criterion = `KINDS` (`portal/shared/macro-kinds.js:17`) has no `run-recover` |
+| [`design/event-platform/07-surfaces-and-panel.md`](design/event-platform/07-surfaces-and-panel.md) | Template definition in the admin console / the dropdown in the user's session / background execution — three planes + the user-facing trigger→action→result panel | all three planes landed: the admin console `AdminMacrosView.vue`, the user dropdown and panels `MacroMenu.vue` / `MacroDrawer.vue` / `MacroBell.vue` (all under `portal/frontend/src/`); the API plane `portal/src/macro-routes.js` |
+| [`design/event-platform/08-watch-and-review.md`](design/event-platform/08-watch-and-review.md) | Closing out watch and review: **one chain, one verdict-maker** (why the mechanical-criteria layer was dropped) + reading the live directory (#690) + the fixed format of the verdict's first line | in the implementation: the verdict-line regex `portal/src/macro-review.js:32` (`VERDICT_LINE_RE`), the mapping at `:35`; dispatch and the review run via `runMacroReview` imported at `:24` (`portal/src/macro-dispatcher.js`) |
+| [`design/event-platform/09-observability.md`](design/event-platform/09-observability.md) | The three observability questions (was it seen / did it match / did it succeed) + the four-state decision table + the user's watch panel + the admin console list and filters | landed: the execution-ledger table `deploy/migrations/0035-macro-platform.sql:87` (`macro_runs`), the eight skip reasons `portal/shared/macro-kinds.js:104` (a later addition: `0045-macro-skipped-reason-review-unavailable.sql`); the admin console list `AdminMacroRunsView.vue` |
+| [`design/event-platform/10-implementation-contract.md`](design/event-platform/10-implementation-contract.md) | **Implementation contract**: the single source of the enumerations / the W2→W3 intent object / five HTTP API groups / the ownership patch / the criterion commands / the M7 executor | living contract (the implementation references it, it does not absorb the implementation back): single source `portal/shared/macro-kinds.js` (its header says "issue #528 / contract `10` §1"), the parameter-default rework record is that file's `:39-47` (#625) |
+| [`design/user-space.md`](design/user-space.md) | **User-space materialization contract (blocked the start of P1, issue #7)**: the host↔portal↔FDE-container path mapping, the file inventory and JSON schema, atomic writes plus manifest consistency across files, UIDs and permissions, the failure-retry state machine, change detection, idempotence on rebuild, project-directory ownership | ✅ |
+| [`design/deploy-contract.md`](design/deploy-contract.md) | **P1 deployment contract**: the service inventory and image pins, compose fields (network / publish / volume / healthcheck / env_file), the DB migration mechanism, Traefik static/dynamic configuration, how the firewall is applied (iptables-nft, idempotent + fail-closed), the socket-proxy allowlist policy, FDE container creation parameters, the P1 scope statement, readiness semantics | ✅ |
+| [`design/llm-gateway/llm-gateway-selection.md`](design/llm-gateway/llm-gateway-selection.md) | **LLM gateway selection support (material for Q1 / Q7)**: the hard requirements for this scenario as the yardstick, an activity check of the candidates (one-api / one-hub eliminated because they are unmaintained), a source-level LiteLLM vs new-api comparison; **conclusion: LiteLLM is the default and the only recommendation (new-api eliminated at source level), Q1 (whether the company already has a gateway) is open**, only the P3 measurement items remain | ✅ (selection material final; Q1 awaits company confirmation) |
+| [`design/llm-gateway/new-api-api-analysis.md`](design/llm-gateway/new-api-api-analysis.md) | **new-api source analysis (selection evidence)**: new-api's routing / credentials / forwarding implementation and the comparison points against LiteLLM (evidence for why it was eliminated) | ✅ |
+| [`design/admin-audit.md`](design/admin-audit.md) | **Admin-console audit: coverage, queryability, atomicity**: the measured distribution of the 55 live actions and the **coverage matrix** (which 6 write-side families were missing, the before/after convention of `admin.user_updated` (`details.changes{from,to}`, landed in slice A3 of #986)), the three-part criterion for what should be audited and what deliberately is not, the single source of the action list `portal/shared/audit-actions.js`, the read-side additions (`target` filter / the `actions` endpoint / CSV export / the frontend switching to server-side filtering), the atomicity rules for three kinds of writes (local configuration in one transaction / local write plus change in one transaction / remote gateway best-effort plus an error log), the coverage gate `scripts/check-audit-coverage.mjs`, retention and indexes, the four slices and the not-doing list | design draft v1 (2026-12-01); **the implementation is fully landed** (the phasing in §9 is ticked off slice by slice): A (#989) + A2 (3 best-effort llm writes, `audit-llm-writes.test.js`) + A3 (`updateUser` in one transaction, `changes{from,to}`) + A4 (this PR #995: `updateUser` / `deleteUser` share the trailing-admin `pg_advisory_xact_lock` + the `last_admin` guard) + B (read side: `target` filter / the `actions` endpoint / CSV / server-side filtering in the frontend, feat-261201-06) + C (the coverage gate `scripts/check-audit-coverage.mjs` + `audit_log_target_ts_idx` in the migration `0052-audit-indexes.sql`) + D (login-failure audit, #992) — criteria in that document's §9 |
+| [`design/admin-prompts-panel-2026-11-16.md`](design/admin-prompts-panel-2026-11-16.md) | **The admin console's "prompts" panel (issue #596)**: which package each of the 8 texts the platform feeds to the model lives in, and what it costs to change one; the single-row `platform_prompts` table for the three editable texts of the first slice (platform supplementary conventions, whole-section override of the platform conventions, the session-title prompt), the read-side fallback rules, the write side as one statement plus a hard ≤ 16 KiB gate after rendering, the appended section of `renderHomeAgentsMd()` and the rendering rules for the identity line, the `/api/admin/prompts*` contract, the mandatory test cells `P1`–`P15` (including variants) plus `T1` / `T1b` / `D1` (the old draft's `M1` was corrected to `P1`, reason at the end of contract §8), and the real-machine e2e steps | ✅ |
+| [`data/bootstrap.sql`](data/bootstrap.sql) | **Extra production initialization**: idempotent role declarations + database/schema-level grants + ownership correction (runs **after** schema.sql, repeatable; self-contained, creates no business tables, contains no admin/LLM seeds) | ✅ |
+| [`charts.zh.md`](charts.zh.md) / [`charts.en.md`](charts.en.md) | **Architecture overview charts (Chinese / English, sendable to reviewers as-is)**: the topology diagram, the request chain, trust boundaries and credential red lines on one page; plus **host hardening rationale** (why a container cannot reach host services: two layers, INPUT + DOCKER-USER, fail-closed, the management channel stays unlocked) and **network and security review notes** (each likely question answered; including two open items submitted for a reviewer's decision). Both files are self-contained and contain no internal references | ✅ |
+| [`env.md`](env.md) | **Deployment parameter inventory**: parameter definitions + reference instance A + a checklist for probing the target environment (not one machine's environment facts) | ✅ |
+| [`api/portal.md`](api/portal.md) | **portal API contract**: authentication, request/response schemas per endpoint, the SSE event-envelope type list, error semantics | ✅ |
+| [`data/schema.sql`](data/schema.sql) | **Executable DDL**: constraints / indexes / foreign keys complete, measured executable with `psql -f` against an empty postgres:16 database | ✅ |
+| [`data/model.md`](data/model.md) | **Data model notes**: what each table is for, field semantics, state machines, the boundaries between the three data stores, archiving and bookkeeping rules | ✅ |
+| [`testing.md`](testing.md) | **Testing and acceptance contract (D5)**: the test layering and command table, isolation rules (path injection / throwaway stacks / a faked FDE container), the mandatory test list (network isolation / authentication / file materialization / crash recovery / route publication / API contract / browser verification), acceptance verdicts and gates, known untestable items | ✅ |
+| [`ops/deployment-2026-10-10.md`](ops/deployment-2026-10-10.md) | **What the deployment actually became** (against `design/deploy-contract.md`'s "what it should be"): services / images / ports / credentials and the deviations that were accepted | 📌 dated snapshot (2026-10-10 first deployment, v0.1.0/v0.1.1): those image / port / credential values are stale. For release and digest rules read [`ops/ci-release.md`](ops/ci-release.md) |
+| [`deploy/edge-routing.md`](deploy/edge-routing.md) | **Edge entry and routing (#450)**: the capability matrix of two hosts (the user surface `station.<umbrella domain>` / the admin console `admin.<umbrella domain>`) × two entry points (`web` / `adminsecure:9443`), the semantics and implementation of the bidirectional deny (`ipAllowList` always-reject + 404 + `noop@internal`), the source narrowing via `ADMIN_IP_ALLOWLIST`, the certificate loading surface of `dynamic/tls.yml` (generated only when both files exist, a fingerprint comment used as a reload handle) and the chicken-and-egg of "the first certificate lands by hand", and the measured fact that `${VAR}` is not interpolated inside the static configuration | ✅ |
+| [`ops/ci-release.md`](ops/ci-release.md) | **CI and GHCR release runbook (#235)**: the quality-gate rules, the semantics of the per-minute budget, the digest pin from release to deployment, the obligation to keep the test-baseline numbers in sync | ✅ |
+| [`ops/db-idle-load.md`](ops/db-idle-load.md) | **Idle DB load: how it is measured and the current measured baseline (#506 / #520)**: the window / fields / preconditions for taking a difference of `pg_stat_database.xact_commit` and "why only the read-only psql inside the container works"; the measurement that **both** `pg_stat_activity` sampling approaches are **useless** (sub-millisecond statements are never caught) ⇒ attribution can only use "statements per tick (how many fake pools there are) × tick frequency", cross-validated by the per-table scan deltas; the current baseline (11.34 transactions/second over a 300s window, four windows in total) and the per-table attribution; the **statement-by-statement elimination** for `chat_sessions` at 0.86/s (conclusion: it is not those 7 loops); and the floor arithmetic for "criterion 1's <3/s is unreachable in this ticket" (#506's 2s ceiling = 4 statements/second) | ✅ |
+| [`ops/system-metrics.md`](ops/system-metrics.md) | **The ops page for host resource monitoring (#650)**: retention and the cleanup cadence (30 days by default, hung on the reaper's hourly slot, cleanup runs even with `ENABLED=0`); how to turn it off (`SYSTEM_METRICS_ENABLED=0` plus rebuilding the portal container, only a strict 0/1 counts); how to read the numbers (that one `latest` memory tick vs the `series` DB buckets, why a card shows a value from N seconds ago); adding a disk (one ro bind-mount line in compose + one `SYSTEM_METRICS_DISK_PATHS` entry in the same change) and the two symptoms of missing a step; boundaries (a disk not mounted into the container never shows up by itself, the panel only declares "N file systems monitored"); why not Prometheus/Grafana and the three counter-review criteria | ✅ |
+| [`ops/transcript-ledger-inspection.md`](ops/transcript-ledger-inspection.md) | **Session-ledger inspection and the data-repair rules (#341 / upstream #415)**: read-only inspection SQL for the chained `partOf` (expected 0) + locating sessions and turns, a recursive replayable idempotent UPDATE that unwinds a chain to its head, backup / drill / rollback and re-verification rules; it also notes "the in-site projection has been un-chained, the engine's resume still needs the data repair" | 📌 the method and the SQL still work, but the version it was anchored to is erix-agent 0.23.x (**not today's version**, read the current pin from `package.json`), and the "already un-chained" sentence was the conclusion at the time ⇒ for the current session/transcript state read [`design/conversation-state.md`](design/conversation-state.md) |
+| [`ops/drill-2026-10-12.md`](ops/drill-2026-10-12.md) | **Platform drill ② (night shift 2026-10-12)**: the v0.1.3 release and the deploy by digest (double check of imageId/repoDigest), the whole chain for opening a new seat named `todo`, the browser-level conclusion of the platform's own agent delivering a front/back-end separated to-do app, **the 6-requirement chain that makes an ordinary front/back-end separated app work under a preview hostname (3 of them were never told to the agent → #257 / #258)**, the real-machine acceptance of the single-B preview-port UI, and a new batch of operational traps (**including §8 re-test R-1 passing**: one message, zero rework) | ✅ |
+| [`ops/handoff-2026-11-30.md`](ops/handoff-2026-11-30.md) | **Handoff note (most recent)**: the open list grouped by "who is it waiting on", the live check that the running stack's images may lag `main` plus the rebuild essentials, two process lessons (a shared tree got switched to another branch / a PR merged early), cold-layer pointers. Whoever takes over reads this first |
+| [`ops/handoff-2026-10-15.md`](ops/handoff-2026-10-15.md) | **Handoff note (v0.1.13 shipped, the takeover entry point at the time)**: a one-page status table (three image digests / 7 FDE containers rebuilt / baselines 1177·286·546), the order of the to-dos (#301 needs a decision on `partialPersistence`, #300's second half after stop, #303 timed alarms, #296 the misleading surface created by a rename), that shift's three rules, on-site traces | 📌 dated snapshot (that shift of 2026-10-15, v0.1.13–v0.1.15); **it is no longer the takeover entry point** (the entry today = this document + the repo root [`../AGENTS.md`](../AGENTS.md)) |
+| [`ops/handoff-2026-10-14.md`](ops/handoff-2026-10-14.md) | **Handoff note (the previous shift, v0.1.7→v0.1.12)**: the one-page table of HEAD/tag/digest/baseline, the reconciliation of the newly filed #282–#286, items waiting on the user, unclosed acceptance, testing and real-machine exploration traps (a new session starts here) | 📌 dated snapshot (that shift of 2026-10-14, v0.1.7→v0.1.12); its body claims "the takeover session starts here" — **that is void**, and the versions/digests/baselines are all values of the moment |
+| [`ops/drill-2026-10-11.md`](ops/drill-2026-10-11.md) | **Platform drill record (the confluence of #235 / #240 / #241 / #242 / #246 / #249 / #250 / #252)**: the full chain open-a-seat → log in → the platform's own agent writes a front/back-end separated app → it runs under a preview hostname, with the break points characterised; the CORS pre-flight misdiagnosis chain, three corrections of understanding about the port pool and the block-change rules, a copy-pasteable procedure list, a trap list, the issue ledger | ✅ |
+| [`design/skill-snapshot-2026-11-29.md`](design/skill-snapshot-2026-11-29.md) | **Platform skill snapshots and rollback** (#946 phases 1–3): skills move from "bundled inside the image + writable in user space" to **a read-only snapshot mount held by the platform** (host `platform/skills` → container `/run/erix/skills`, ro) plus a content-hash pointer, and only platform-reviewed published skills are allowed; this document covers the landing point and the versioning, the market contract lives in [`design/capability-market.md`](design/capability-market.md) | ✅ |
+| [`../deploy/litellm/README.md`](../deploy/litellm/README.md) | LiteLLM gateway deployment notes (#117): the single source of truth for the model catalogue and the upstream credentials (`store_model_in_db: true`), it only starts with `--profile litellm`, portal's LLM leg routes through it, the thin proxy over the admin API, the image pin (upstream release + digest), the database creation and initialization steps | ✅ |
+| [`../portal/README.md`](../portal/README.md) | portal's own notes: the directory layout of the framework-less `node:http` service (`src/config.js` / `db.js` / `migrate.js` / `auth.js` / `http.js` / `cli.js`), the static mapping that serves the Vue SPA build from `static/app/`, the frontend build plus `typecheck` / unit-test commands | ✅ |
+| [`../runner/README.md`](../runner/README.md) | runner's own notes: how `station-agentd` and the `station-runner` worker split duties inside the container (only agentd holds the token, everything outbound, batched event reporting), the process model and the UID drop chain (1000/1001/1002), the image build command, the in-container environment variables | ✅ |
+| [`assets/admin-console/README.md`](assets/admin-console/README.md) | The asset rules for admin-console evidence screenshots: redacted images only, naming `<issue number>-<what it shows>.png`, references always use the address on `main`, e2e screenshots never enter the repo; includes the inventory table | ✅ |
+| [`../deploy/station-login-note.md`](../deploy/station-login-note.md) | On-site note from a 2026-10-13 login smoke test: a transparent proxy on the host hijacked station port requests initiated from the host (routed by Host header to a stale instance → 401 with the new password); the workaround = always initiate acceptance checks from inside a container | 📌 dated snapshot (2026-10-13, the phenomenon as observed on v0.1.5) — not current truth |
+| [`README.zh.md`](README.zh.md) | **The Chinese mirror of this document map**: changed line-for-line together with the English version (any new entry must appear on both sides); the language switch line sits at the top | ✅ mirror (follows the English version) |
+| [`../README.zh.md`](../README.zh.md) | **The Chinese mirror** of the repo front page [`../README.md`](../README.md): the language switch line sits at the top, the English version owns the wording | ✅ mirror (follows the English version) |
 
 ---
 
-## 二、待补齐文档
+## 2. Documents still outstanding
 
-> 每项给出「必须包含」与「验收标准」。**未决问题未定时，先按 `principles.md §4` 的当前倾向写，并显式标注 `⚠️ 待决策者确认`**——不要留空，也不要自行改变设计。
+> Each item states "what it must contain" and its acceptance criteria. **While an open question is
+> unsettled, write it up following the current leaning in `principles.md §4` and label it explicitly
+> `⚠️ awaiting the decision-maker`** — do not leave holes, and do not change the design on your own.
 >
-> **本节是台账，不是待办清单**（#777 现验：D1/D2/D3/D5 早已交付，D4 已被现有事实源取代）。
-> 每条下面的「**现状**」行是唯一可下判的地方：已交付的给交付物路径，被取代/否决的写明**为什么**
-> （引 `fde-platform.md` 附录 A 或 `principles.md`），仍欠的保留为欠并给判据。
-> **不要**把整节当 TODO 背，也不要照「必须包含」去补已经退役的东西。
+> **This section is a ledger, not a to-do list** (live check under #777: D1 / D2 / D3 / D5 were
+> delivered long ago, and D4 has been superseded by an existing source of truth).
+> The "**Current state**" line under each entry is the only place a judgement can be made: delivered
+> items name their deliverable, superseded or rejected items state **why** (citing
+> `fde-platform.md` appendix A or `principles.md`), and genuinely outstanding items stay marked
+> outstanding with their criterion.
+> Do **not** memorise this whole section as a TODO, and do not chase the "must contain" lists into
+> things that have since been retired.
 
-### D1. `docs/env.md` —— 部署参数清单（原「环境事实清单」）✅ 已完成
+### D1. `docs/env.md` — the deployment parameter inventory (originally "environment fact sheet") ✅ done
 
-> **状态**：✅ 已完成，交付于 [`env.md`](env.md)。实际定位为「参数清单 + 参考实例 A + 目标环境探测 checklist」，**不是单机环境事实**。以下「必须包含 / 验收 / 依赖」保留作验收依据。
+> **Status**: ✅ done, delivered as [`env.md`](env.md). Its actual role is "parameter inventory +
+> reference instance A + a probing checklist for the target environment" — **not one machine's
+> environment facts**. The "must contain / acceptance / dependency" text below is kept as acceptance evidence.
 >
-> **现状**：✅ 活文档，仍是域名/证书的取值口径来源（`api/portal.md:14` 明写「文中一切域名/URL 以 `env.md` §10 的部署变量为准」）。「必须包含」里那条「宿主机 CPU/内存/磁盘/端口占用」是**机器事实**，已按坐标纪律搬冷层（不在仓库里，见冷层 `~/projects/docs/station-dev-machine.md`）⇒ **别把它当成欠项补回仓库**。
+> **Current state**: ✅ a living document, still the authority for how domains and certificates are
+> valued (`api/portal.md:14` states explicitly that "every domain/URL here follows the deployment
+> variables in `env.md` §10"). The one item of "must contain" that asked for the host's
+> CPU/memory/disk/port usage is a **machine fact** and was moved to the cold layer under the
+> coordinate rule (it is deliberately not in the repo; see the cold layer
+> `~/projects/docs/station-dev-machine.md`) ⇒ **do not treat it as a gap to fill back into the repo**.
 
-**为什么**：规格全文用 `<base>` 等占位符；没有环境事实就写不出能跑的 Traefik / compose 配置。
+**Why**: the specification uses placeholders such as `<base>` throughout; without environment facts
+you cannot write a Traefik / compose configuration that actually runs.
 
-**必须包含**：
-- base domain；portal 域名（`station.<base>`）与预览域名（`*.fde.<base>`）
-- DNS 泛解析能力；证书方式（Let's Encrypt DNS-01 / 内部 CA / 自签）
-- 网络可达性：是否 VPN-only；公司出口是否有正向代理（会影响安全团队出口策略的落地方式，issue #3）
-- 宿主机：CPU / 内存 / 磁盘；Docker 版本；是否已有 Portainer（是）
-- SSO：OIDC provider 的 issuer / client 注册方式；或「先用本地账号」
-  （**group claim 不需要**：`role` 由平台本地指派，不从 claim 同步 —— 裁决 `2026-11-30`）
-- 端口占用现状（80/443/8080/5432 是否可用）
-- 已有的命名约定（容器前缀、卷目录）
+**Must contain**:
+- the base domain; the portal domain (`station.<base>`) and the preview domain (`*.fde.<base>`)
+- wildcard DNS capability; the certificate approach (Let's Encrypt DNS-01 / internal CA / self-signed)
+- network reachability: VPN-only? a corporate forward proxy on the egress (it changes how the security
+  team's egress policy gets applied, issue #3)
+- host: CPU / memory / disk; Docker version; whether Portainer already exists (it does)
+- SSO: the OIDC provider's issuer and how clients get registered; or "local accounts first"
+  (**no group claim needed**: `role` is assigned locally by the platform and is not synced from a
+  claim — decision dated `2026-11-30`)
+- current port occupancy (are 80/443/8080/5432 free)
+- existing naming conventions (container prefixes, volume directories)
 
-**验收**：`deploy/` 下的配置只需替换少量变量即可 `up -d`；文中不含任何形如 `<待定>` 的占位。
+**Acceptance**: the configuration under `deploy/` needs only a handful of substitutions before
+`up -d`; no `<TBD>`-style placeholder remains in the text.
 
-**依赖**：无（但需要用户/运维提供事实）
+**Depends on**: nothing (but users/ops must supply the facts)
 
 ---
 
-### D2. `docs/api/portal.md` —— portal API 契约 ✅ 已完成
+### D2. `docs/api/portal.md` — the portal API contract ✅ done
 
-> **状态**：✅ 已完成，交付于 [`api/portal.md`](api/portal.md)。以下「必须包含 / 验收 / 依赖」保留作验收依据。
+> **Status**: ✅ done, delivered as [`api/portal.md`](api/portal.md). The text below is kept as
+> acceptance evidence.
 >
-> **现状**：✅ 活契约。「必须包含」里点名要覆盖的**项目 CRUD 已退役**（P5 目录即项目）⇒ 这一项**划掉**，别再照它补实现：写端点 `POST/PATCH/DELETE /api/projects*` 现在返回 `410 project_api_retired`（`portal/src/http.js:1521-1534`），`port_allocations.project_id` 已删列（`deploy/migrations/0008-deprojectize.sql:37`）。现口径看 `api/portal.md` 与目录面端点（`/api/dirs`、`/api/files/tree`，`portal/src/http.js:1501-1504`）。
+> **Current state**: ✅ a live contract. The item the "must contain" list named — **project CRUD —
+> has been retired** (P5: the directory is the project) ⇒ that item is **struck**, do not implement
+> to it: the write endpoints `POST/PATCH/DELETE /api/projects*` now return `410 project_api_retired`
+> (`portal/src/http.js:1521-1534`), and `port_allocations.project_id` has been dropped
+> (`deploy/migrations/0008-deprojectize.sql:37`). Today's shape: `api/portal.md` plus the directory
+> surface endpoints (`/api/dirs`, `/api/files/tree`, `portal/src/http.js:1501-1504`).
 
-**为什么**：没有契约，前端与后端并行必然打架。
+**Why**: without a contract, frontend and backend working in parallel will fight.
 
-**必须包含**：
-- 认证方式（登录、session cookie 属性、forwardAuth 端点）
-- 每个端点：方法、路径、请求体 schema、响应 schema、错误码
-- 至少覆盖：`/api/forward-auth`、登录/登出、用户信息、项目 CRUD、会话 CRUD、`POST /api/sessions/:id/messages`、`GET /api/sessions/:id/events`（SSE，含 `Last-Event-ID` 语义）、`POST /api/sessions/:id/stop`、端口列表、工具审批
-- **事件信封的完整类型清单**（对应规格 §10.1），含每种类型的字段
-- 错误语义：LLM 配额耗尽（429 → `rate_limited`）、`checkpoint_failed`、容器不可达
+**Must contain**:
+- authentication (login, session cookie attributes, the forwardAuth endpoint)
+- per endpoint: method, path, request schema, response schema, error codes
+- at minimum: `/api/forward-auth`, login/logout, user info, project CRUD, session CRUD,
+  `POST /api/sessions/:id/messages`, `GET /api/sessions/:id/events` (SSE, including `Last-Event-ID`
+  semantics), `POST /api/sessions/:id/stop`, the port list, tool approval
+- **the complete list of event envelope types** (spec §10.1), with the fields of every type
+- error semantics: LLM quota exhausted (429 → `rate_limited`), `checkpoint_failed`, container unreachable
 
-**验收**：前端可只依据本文 + mock 数据开发；SSE 的类型清单与 spec 一致，无缺漏。
+**Acceptance**: the frontend can be built from this document plus mock data alone; the SSE type list
+matches the spec with nothing missing.
 
-**依赖**：Q7（技术栈，影响实现但不影响契约形状）
+**Depends on**: Q7 (the stack — it affects implementation, not the shape of the contract)
 
 ---
 
-### D3. `docs/data/schema.sql` + `docs/data/model.md` —— 数据模型 ✅ 已完成
+### D3. `docs/data/schema.sql` + `docs/data/model.md` — the data model ✅ done
 
-> **状态**：✅ 已完成，交付于 [`data/schema.sql`](data/schema.sql) + [`data/model.md`](data/model.md)；`psql -f` 已在 postgres:16 空库实测可执行。以下「必须包含 / 验收 / 依赖」保留作验收依据。
+> **Status**: ✅ done, delivered as [`data/schema.sql`](data/schema.sql) plus
+> [`data/model.md`](data/model.md); `psql -f` was measured executable against an empty postgres:16
+> database. The text below is kept as acceptance evidence.
 >
-> **现状**：✅ 交付物有效，但**角色变了**：`schema.sql` 是**已冻结的 baseline**（`version='0000_baseline'`，改它会让迁移 runner 记录的 `sha256` 失配并拒绝启动 ⇒ `deploy/migrations/README.md`）。schema 的演进一律走增量迁移目录 `deploy/migrations/`（现查最新一条是 `0049-notifications-title-key.sql`）⇒ 「验收：`psql -f schema.sql` 在空库可执行」只对 baseline 成立，**不等于现库形状**。
+> **Current state**: ✅ the deliverables are valid, but **their role changed**: `schema.sql` is a
+> **frozen baseline** (`version='0000_baseline'`; editing it makes the recorded `sha256` mismatch and
+> the migration runner refuses to start ⇒ `deploy/migrations/README.md`). Schema evolution always
+> goes through the incremental migration directory `deploy/migrations/` (the newest entry at the time
+> of checking is `0049-notifications-title-key.sql`) ⇒ "acceptance: `psql -f schema.sql` runs against
+> an empty database" only holds for the baseline and **does not describe the live schema**.
 
-**为什么**：规格 §9.1 是表名 + 字段草图，不是可执行 DDL。
+**Why**: spec §9.1 is a table-name and field sketch, not executable DDL.
 
-**必须包含**：
-- `schema.sql`：可执行建表语句，含主键、唯一约束（尤其 `port_allocations` 的端口唯一性）、索引、外键
-- `model.md`：每张表的用途、关键字段语义、状态机（`runs.status` / `port_allocations.state` / `approvals.status`）
-- **三份数据的边界说明**（messages / transcript_rounds / run_events）与「不混」的落地方式
-- 归档与膨胀策略（transcript payload 很大）
-- `usage_ledger` 的记账口径
+**Must contain**:
+- `schema.sql`: executable DDL including primary keys, unique constraints (especially port uniqueness
+  on `port_allocations`), indexes and foreign keys
+- `model.md`: the purpose of each table, the semantics of key fields, the state machines
+  (`runs.status` / `port_allocations.state` / `approvals.status`)
+- **the boundary between the three data stores** (messages / transcript_rounds / run_events) and how
+  "never mix them" is enforced
+- archiving and bloat strategy (transcript payloads are large)
+- the bookkeeping rules of `usage_ledger`
 
-**验收**：`psql -f schema.sql` 在空库可执行；状态机的每个状态都有产生与消费方。
+**Acceptance**: `psql -f schema.sql` runs against an empty database; every state of every state
+machine has both a producer and a consumer.
 
-**依赖**：Q1/Q4（影响 `usage_ledger` 粒度）
-
----
-
-### D4. `docs/decisions/00N-*.md` —— ADR 拆分 ❌ 已被现有事实源取代（不再单独做）
-
-> **状态**：❌ **不做**——不是还没做，而是照做会**新增一个事实源**。
-> **现状**：D1~D10 的权威记录已在 [`design/fde-platform.md`](design/fde-platform.md) **附录 A**
-> （标题「附录 A：决策记录」，现查该文件 `:882`），决策被修订时改在 **A.1 修订记录**（现查 `:897`，
-> D8 由 worktree 改项目目录就记在那）。`docs/decisions/` 至今**不存在**（现查目录不存在）。
-> 拆成十份 ADR 的结果是「同一决策两处写」，而本仓的既有红线是一份事实一个源
-> （`principles.md` 的实现者硬约束）⇒ 判据：**真要拆，先回答「谁是真相源、另一份怎么保证不漂」**；
-> 答不出就不拆。下面的「为什么 / 必须包含 / 验收」保留作历史台账。
-
-**为什么**：`principles.md §3` 已有「被否决方案」，但决策本身缺正式记录；erix 仓库有 `docs/decisions/` 惯例。
-
-**必须包含**：把规格附录 A 的 **D1~D10** 拆成独立 ADR，每条含四段：**背景 / 决策 / 被否决的方案 / 后果**。
-
-**验收**：D1~D10 一一对应；「被否决的方案」与 `principles.md §3` 一致。
-
-**依赖**：无
+**Depends on**: Q1 / Q4 (they affect `usage_ledger` granularity)
 
 ---
 
-### D5. `docs/testing.md` —— 测试与验收 ✅ 已完成
+### D4. `docs/decisions/00N-*.md` — the ADR split ❌ superseded by an existing source of truth (not doing it separately)
 
-> **状态**：✅ 已完成，交付于 [`testing.md`](testing.md)。以下「必须包含 / 验收 / 依赖」保留作验收依据。
+> **Status**: ❌ **not doing it** — not "not yet", but because doing it would **add a second source
+> of truth**.
+> **Current state**: the authoritative record of D1~D10 already lives in
+> [`design/fde-platform.md`](design/fde-platform.md) **appendix A** (titled "附录 A：决策记录", at
+> `:882` as of checking), and revisions go into **A.1** (`:897` as of checking; D8's change from
+> worktree to project directory is recorded there). `docs/decisions/` still **does not exist**
+> (checked: the directory is absent). Splitting into ten ADRs means "one decision written in two
+> places", while this repo's standing red line is one fact, one source (the implementer constraints
+> in `principles.md`) ⇒ the criterion: **if you really want the split, first answer "which one is the
+> truth, and how does the other one stay from drifting"**; if you cannot answer, don't split. The
+> "why / must contain / acceptance" text below stays as a historical ledger.
+
+**Why**: `principles.md §3` already lists rejected options, but the decisions themselves lacked a
+formal record; the erix repositories have a `docs/decisions/` convention.
+
+**Must contain**: split appendix A's **D1~D10** into standalone ADRs, each with four sections:
+**context / decision / rejected options / consequences**.
+
+**Acceptance**: D1~D10 map one-to-one; the "rejected options" agree with `principles.md §3`.
+
+**Depends on**: nothing
+
+---
+
+### D5. `docs/testing.md` — testing and acceptance ✅ done
+
+> **Status**: ✅ done, delivered as [`testing.md`](testing.md). The text below is kept as acceptance evidence.
 >
-> **现状**：✅ 活文档。命令面**以 `package.json` 的 `scripts` 为准**（本文自己写了「以仓库现状为准」，`testing.md:37`）；新增的门禁类脚本（`check:doc-portable` / `check:doc-impl` / `check:ci-legs` / `check:agents-hotlayer`）住在 `package.json` 与 CI 里，比对逻辑见 `scripts/*.mjs`，腿名漂移由 `check:doc-impl` 当场抓（`docs/ops/ci-release.md:266` 记过一次）。⇒ 「每条安全回归用例都有对应命令」这句仍然成立，但**要现查脚本名**，别照本文的命令表当最新清单。
+> **Current state**: ✅ a living document. **The command surface follows `package.json`'s
+> `scripts`** (that document itself says "follow the repository as it is", `testing.md:37`); the
+> gate-type scripts added later (`check:doc-portable` / `check:doc-impl` / `check:ci-legs` /
+> `check:agents-hotlayer`) live in `package.json` and in CI, their comparison logic lives in
+> `scripts/*.mjs`, and leg-name drift gets caught on the spot by `check:doc-impl` (once recorded at
+> `docs/ops/ci-release.md:266`). ⇒ "every security regression case has a corresponding command" still
+> holds, but **look the script names up live**; do not treat the command table in this document as the
+> latest inventory.
 
-**为什么**：全局约定要求「语法保底 → 单测全绿 → 浏览器验证」；规格只有一行验收。
+**Why**: the global conventions require "syntax floor → all unit tests green → browser verification",
+while the spec had a single acceptance line.
 
-**必须包含**：
-- 每个阶段的**可执行验收命令**（P1 / P2 / P3）
-- 单测范围与隔离约定（涉及用户配置、容器网络的测试必须注入路径参数，不碰真实环境）
-- 集成测试：如何在本地起栈、如何伪造 FDE 容器
-- 浏览器验证流程（playwright 截图 → vision 读图确认），按全局 §3.2
-- **安全回归用例**（必须真机验证，不能只写单测）：
-  - FDE A 无法访问 FDE B 的任何端口（容器内 `curl`）
-  - 未认证访问任意 `*.fde.<base>` → 403
-  - 端口未分配 → 不可达
-  - FDE 容器无法访问宿主机 docker（无 socket）
-- `erix-agent/contract-tests` 接入方式
+**Must contain**:
+- an **executable acceptance command** for each phase (P1 / P2 / P3)
+- unit-test scope and isolation conventions (anything touching user configuration or container
+  networking must take injected path parameters and never touch the real environment)
+- integration testing: how to bring up a stack locally, how to fake an FDE container
+- the browser verification flow (playwright screenshot → vision reads the image), per global §3.2
+- **security regression cases** (must be verified on a real machine, not only as unit tests):
+  - FDE A cannot reach any port of FDE B (`curl` from inside the container)
+  - an unauthenticated request to any `*.fde.<base>` → 403
+  - an unallocated port → unreachable
+  - an FDE container cannot reach the host's docker (no socket)
+- how `erix-agent/contract-tests` gets wired in
 
-**验收**：每条安全回归用例都有对应命令与期望输出。
+**Acceptance**: every security regression case has a command and an expected output.
 
-**依赖**：D1（环境事实）
-
----
-
-### D6. `docs/ops/runbook.md` —— 运维手册 ⏳ 仍欠（部分职责已被别的活文档承担）
-
-> **现状**：⏳ **仍欠**——现查 `docs/ops/runbook.md` **不存在**。已被承担的部分（**不要重复建**）：
-> 发布→按 digest 部署的 pin 与回滚口径在 [`ops/ci-release.md`](ops/ci-release.md)；
-> 监控开关/保留期/加盘流程在 [`ops/system-metrics.md`](ops/system-metrics.md)；
-> 空闲 DB 负载的读数口径在 [`ops/db-idle-load.md`](ops/db-idle-load.md)。
-> **仍未被承担、所以本条不注销的那半截**：启停顺序 + 常见故障排查（502 / 401 / 容器起不来 / 任务卡住）
-> + 孤儿容器与端口回收 + 日志位置。判据仍是下面那条「新人可照着完成一次升级 erix-agent 并回滚」。
-
-**必须包含**：启停顺序、健康检查、DB 备份与恢复（**引用系统级备份方案，不在本项目范围**——runbook 只记录平台数据卷位置与对接点，不自行交付备份机制；决策者 2026-09，issue #3 评论）、容器升级流程（含 erix-agent 版本 pin 与 canary）、孤儿容器/端口回收、日志位置、常见故障排查（502 / 401 / 容器起不来 / 任务卡住）
-
-**验收**：新人可照着手册完成一次「升级 erix-agent 版本并回滚」。
-
-**依赖**：D1
+**Depends on**: D1 (environment facts)
 
 ---
 
-### D7. `docs/design/discussion-archive.md` —— 讨论过程归档 ⏳ 仍欠（低优先，可选；不要抄成结论）
+### D6. `docs/ops/runbook.md` — operations handbook ⏳ still outstanding (part of its duties were taken over by other living documents)
 
-> **现状**：⏳ **仍欠**——现查 `docs/design/discussion-archive.md` 不存在。低优先是**有理由的**：
-> 结论与取舍已在 [`design/principles.md`](design/principles.md)（被否决方案、未决问题决策框架），
-> 决策记录已在 [`design/fde-platform.md`](design/fde-platform.md) 附录 A/A.1 ⇒ 本条**只补过程**；
-> 判据 = 交付物里**不许重复**已有结论（重复就是新增事实源，同 D4 的病）。载体（内网 Gitea issue #24）
-> 是过程材料，不是可引用的现状。
+> **Current state**: ⏳ **still outstanding** — checked live, `docs/ops/runbook.md` **does not
+> exist**. Parts already taken over (**do not duplicate them**): the release→digest-pin deployment and
+> rollback rules live in [`ops/ci-release.md`](ops/ci-release.md); monitoring switches, retention and
+> the add-a-disk procedure live in [`ops/system-metrics.md`](ops/system-metrics.md); the reading rules
+> for idle database load live in [`ops/db-idle-load.md`](ops/db-idle-load.md).
+> **The remaining half that nothing took over, which is why this entry is not retired**: start/stop
+> order plus common troubleshooting (502 / 401 / container won't start / task stuck) + orphan
+> containers and port reclamation + where the logs live. The criterion stays the one below: "a newcomer
+> can follow the handbook through one erix-agent upgrade and rollback".
 
-**为什么**：六轮讨论的完整过程目前只在 内网 Gitea issue #24（主机名见冷层 `~/projects/docs/station-dev-machine.md`）。`principles.md` 已覆盖其中的**结论与取舍**，本文只补**过程**。
+**Must contain**: start/stop order, health checks, DB backup and restore (**references the
+system-level backup solution, out of this project's scope** — the runbook only records where the
+platform's data volumes live and where it connects, it does not deliver a backup mechanism itself;
+decision-maker 2026-09, issue #3 comment), the container upgrade flow (including the erix-agent
+version pin and canary), orphan container and port reclamation, log locations, common troubleshooting
+(502 / 401 / container won't start / task stuck)
 
-**必须包含**：讨论的演进路径（每个问题是怎么被提出和收敛的）、各轮中被放弃的中间方案。
+**Acceptance**: a newcomer can follow the handbook through one "upgrade the erix-agent version and roll back".
 
-**验收**：核心结论与取舍**不重复**（已在 `principles.md`）；仅补充过程。
+**Depends on**: D1
 
 ---
 
-## 三、建议补齐顺序
+### D7. `docs/design/discussion-archive.md` — the discussion-process archive ⏳ still outstanding (low priority, optional; do not copy conclusions into it)
+
+> **Current state**: ⏳ **still outstanding** — checked live, `docs/design/discussion-archive.md` does
+> not exist. The low priority is **justified**: the conclusions and trade-offs are already in
+> [`design/principles.md`](design/principles.md) (rejected options, the decision framework for open
+> questions) and the decision records are in [`design/fde-platform.md`](design/fde-platform.md)
+> appendix A/A.1 ⇒ this entry **only adds the process**; the criterion is that the deliverable **must
+> not repeat** conclusions that already exist (repeating them creates a new source of truth, the same
+> disease as D4). Its carrier (the internal Gitea issue #24) is process material, not citable current state.
+
+**Why**: the full process of the six discussion rounds currently exists only in the internal Gitea
+issue #24 (the hostname lives in the cold layer `~/projects/docs/station-dev-machine.md`).
+`principles.md` already covers its **conclusions and trade-offs**; this document would only add the
+**process**.
+
+**Must contain**: how the discussion evolved (how each question was raised and converged) and the
+intermediate options abandoned along the way.
+
+**Acceptance**: the core conclusions and trade-offs are **not repeated** (they are in `principles.md`);
+only the process is added.
+
+---
+
+## 3. Suggested order of completion
 
 ```
 ✅ D1 (env) ─┬─ ✅ D5 (testing)
-             └─ ⏳ D6 (runbook)：仍欠，只剩半截（见 D6 现状）
-✅ D2 (API 契约)      项目 CRUD 那项已退役 ⇒ 划掉
-✅ D3 (schema)        schema.sql 已冻结为 baseline；演进看 deploy/migrations/
-❌ D4 (ADR)           已被 fde-platform.md 附录 A/A.1 取代 ⇒ 不做（做它会多一个事实源）
-⏳ D7 (讨论归档)      仍欠，低优先；只补过程
+             └─ ⏳ D6 (runbook): still outstanding, only half of it left (see D6's current state)
+✅ D2 (API contract)   the project-CRUD item is retired ⇒ struck
+✅ D3 (schema)         schema.sql is frozen as the baseline; evolution goes through deploy/migrations/
+❌ D4 (ADR)            superseded by fde-platform.md appendix A/A.1 ⇒ not doing it (it would add a source of truth)
+⏳ D7 (discussion archive) still outstanding, low priority; process only
 ```
 
-**最小可开工集** = **D1 + D2 + D3 + D5** —— 已就绪 ✅（P1 可开工，测试与验收契约已补齐）。
-**本节不是待办清单**：现在唯一还欠的是 **D6 的那半截**与 **D7**（低优先）；D4 已判**不做**。
-各条的「现状」行才是可下判的地方（含落点），标题上的 ✅/⏳/❌ 只是索引。
+**The minimum set needed to start** = **D1 + D2 + D3 + D5** — ready ✅ (P1 can start; the testing and
+acceptance contracts are complete).
+**This section is not a to-do list**: the only things still outstanding are **half of D6** and **D7**
+(low priority); D4 was judged **not to be done**.
+Each entry's "Current state" line is where a judgement can be made (including the landing point); the
+✅/⏳/❌ in the headings are only an index.
 
 ---
 
-## 四、写作纪律（给 agent 的三条）
+## 4. Writing discipline (three rules for agents)
 
-1. **不要重新设计**：规格与原理已定；未覆盖的场景按 `principles.md` 推导，推导结果与规格冲突时提 issue。
-2. **不要留空**：未决问题按 `principles.md §4` 的当前倾向写，标注 `⚠️ 待决策者确认`。
-3. **不要引入隐性假设**：任何环境相关的事实（域名、路径、版本、端口）必须来自 `docs/env.md`；`env.md` 没有的，先补 `env.md`。
+1. **Do not redesign**: the specification and the rationale are settled; derive uncovered scenarios
+   from `principles.md`, and open an issue when the derivation conflicts with the specification.
+2. **Do not leave holes**: for open questions, write the current leaning from `principles.md §4` and
+   label it `⚠️ awaiting the decision-maker`.
+3. **Do not smuggle in assumptions**: any environment-dependent fact (domains, paths, versions, ports)
+   must come from `docs/env.md`; if `env.md` does not have it, extend `env.md` first.
