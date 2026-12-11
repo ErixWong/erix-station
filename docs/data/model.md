@@ -289,45 +289,45 @@ See §3. Append-only; `seq` is assigned by the portal at write time from `chat_s
 
 ### 1.13 `tool_calls` / `judge_decisions` / `approvals` / `artifacts`
 
-- `tool_calls`：`call_id` 对应事件流的 `tool_call_id`（portal.md §5.3），`UNIQUE(run_id, call_id)`；**`call_id` 是外部 ID（canonical，见 §1.19），`tool_calls.id` 仅内部主键（uuid）、不外露**；`result_digest` 只存摘要（完整结果可能很大）；`approved` 三态（`NULL` = 未涉及审批）。**行由 portal 在 U3 事件上报时幂等 upsert**（`type='tool_use'` 事件 `INSERT ... ON CONFLICT (run_id, call_id) DO NOTHING`，后续 `tool_result`/`tool_call_delta` 更新派生字段，portal.md §9.10）——U10 建审批单时行必已存在。
-  - **`duration_ms` 列（#303 后）**：该列仍由 U3 的 `tool_result` UPDATE 回填（写侧未变），但**自 #303（erix-agent 0.34.0 后旧键 `duration` 退役）起不再被读进对话流 DTO 的 `toolCalls[].durationMs`**——后者现在只来自引擎投影的 `erix.durationMs`（旧「投影缺省 ⇒ 回落宿主 `tool_calls.duration_ms`」支路已删，见 portal.md §5.3）。此列的旧回落曾是它在视图层的**唯一**读点；#303 删后，产品代码里已无消费此列做展示的路径（写侧仍保留：U3 照旧回填，与 `run_events` 的 `tool_result` 事件一起作为历史/审计的时长存档）。
-  - **跨实例风险（#303）**：删的是「读旧数据」的兼容——**存量比本次发布老的实例升级后**，那些老对话（引擎当年没写 `erix.*`、只有顶层 `duration` 或宿主 `tool_calls.duration_ms`）的工具耗时会渲染为「未知」（前端现有 `dur` 为空时不显示，**不是报错**）。⚠ 这只说 **DTO 面**：**事件回放是另一条来路**——`run_events` 里 `tool_result` 的 payload 存着当年的 `duration_ms`，历史接口按白名单（`portal/src/http.js` 含 `tool_result`）取出 payload、经 `truncateHistoryPayload` 后返回（数值字段不受字符串截断影响），前端把历史页喂进同一个 dispatch、**只在找到对应卡片时**回填 ⇒ 别说成「老对话一律显示未知」。准确说法：**当前已加载且能关联到卡片**的历史 `tool_result` 与 DTO 投影**都没有有限时长**时，那张卡片就**不显示时长**（前端不渲染「未知」字样，是没渲染这一格，见 `StreamPanel.vue`；历史分页默认 500／上限 2000，没加载到的页自然给不出）。
-  - **存量核对（一条可复跑语句，勿把某机实测数字当结论）**：工具结果块**不在 `record` 顶层**，而在
-    `record -> 'messages'[*] -> 'content'[*]` 里 `type = 'tool_result'` 的块上；耗时键是块内的
-    `erix.durationMs`，旧键是同一块的顶层 `duration`。按路径直查顶层键会得到恒 0 的**假阴性**（实测踩过）。
-    五个计数各自回答一个问题（`tool_results` 是分母，为 0 就说明路径问错了，其余四个数全部别信）：
-    - `tool_results` —— 分母。
-    - `legacy_duration_key` —— 仍带顶层旧键 `duration` 的块数（冗余残留，不等于会改变行为）。
-    - `legacy_only_no_engine` —— **只有**旧键、没有 `erix.durationMs` 的块数：这才是删 runner 那条
-      回退后**唯一可能改变行为**的集合。
-    - `no_engine_duration` —— **投影拿不到时长**的块数（没有 `erix` 对象，或 `erix.durationMs` 不是**能变成有限 JS 数**的数）
-      ⇒ 这些格在 DTO 面上本来就显示「未知」，删回退不改它们的显示。
-    - `no_erix_object` —— 连 `erix` **对象**都没有的块数。⚠ 别只读成「引擎 0.20.0 之前的老形状」：
-      `erix` 是数组、JSON `null` 或标量的块同样落在这里，**形态与年代不是一一对应**。
-      ⚠ 这条 CTE **不按 type 过滤**，所以每一条 `FILTER` 都得自带 `b->>'type' = 'tool_result'`；
-      漏掉就会数到 `text` / `tool_use` 块，得到**比分母还大**的数而**不报错**。
-    - 大小关系是**按构造保证**的：`erix_is_obj` 为假 ⇒ `has_engine_dur` 必为假 ⇒ `no_erix_object ⊆ no_engine_duration`。
-      别把判定改回「直接对 `b->'erix'` 用 `?`」——`?` 对**数组**是「成员存在」，`erix: ["durationMs"]`
-      这种形状会被误判成「有时长」，关系就不成立了。
-      它总是 `≤ no_engine_duration`，两者接近就说明存量里老记录占多数。
+- `tool_calls`: `call_id` maps to the event stream's `tool_call_id` (portal.md §5.3), `UNIQUE(run_id, call_id)`; **`call_id` is the external ID (canonical, see §1.19), `tool_calls.id` is an internal-only primary key (uuid), never exposed**; `result_digest` stores only a digest (the full result can be large); `approved` is tri-state (`NULL` = approval not involved). **Rows are upserted idempotently by portal at U3 event reporting** (`type='tool_use'` events `INSERT ... ON CONFLICT (run_id, call_id) DO NOTHING`, later `tool_result`/`tool_call_delta` events update derived fields, portal.md §9.10) — so the row necessarily exists by the time U10 creates an approval ticket.
+  - **The `duration_ms` column (after #303)**: the column is still backfilled by U3's `tool_result` UPDATE (the write side is unchanged), but **since #303 (the old key `duration` retired after erix-agent 0.34.0) it is no longer read into the chat-stream DTO's `toolCalls[].durationMs`** — the latter now comes solely from the engine projection's `erix.durationMs` (the old "projection missing ⇒ fall back to the host `tool_calls.duration_ms`" branch was deleted, see portal.md §5.3). That fallback had been this column's **only** read point in the view layer; after #303 removed it, no product-code path consumes this column for display (the write side remains: U3 still backfills, together with the `tool_result` events in `run_events`, as a duration archive for history/audit).
+  - **Cross-instance risk (#303)**: what was removed is compatibility for **reading old data** — **after instances holding data older than this release upgrade**, those old conversations (where the engine back then wrote no `erix.*`, only the top-level `duration` or the host `tool_calls.duration_ms`) will render tool durations as "unknown" (the frontend today simply shows nothing when `dur` is empty — **not an error**). ⚠ This covers only the **DTO face**: **event replay is a separate path** — the `tool_result` payload in `run_events` still carries the `duration_ms` of the time; the history API extracts payloads per a whitelist (`portal/src/http.js` includes `tool_result`) and returns them through `truncateHistoryPayload` (numeric fields are unaffected by string truncation), the frontend feeds history pages into the same dispatch and backfills **only when it finds the matching card** ⇒ do not state it as "old conversations always show unknown". The precise statement: when **both** the history `tool_result`s **currently loaded and linkable to a card** **and** the DTO projection **lack a finite duration**, that card **shows no duration** (the frontend does not render the word "unknown" — the cell is simply not rendered, see `StreamPanel.vue`; history paging defaults to 500 / caps at 2000, pages not loaded naturally supply nothing).
+  - **Verifying the existing data (one re-runnable statement; do not treat numbers measured on one machine as conclusions)**: tool result blocks are **not at the top level of `record`**, they live on
+    the blocks with `type = 'tool_result'` inside `record -> 'messages'[*] -> 'content'[*]`; the duration key is the
+    `erix.durationMs` inside the block, and the old key is the top-level `duration` of the same block. Querying the top-level key by that path yields an always-0 **false negative** (hit this in practice).
+    The five counts each answer one question (`tool_results` is the denominator; if it is 0 the question itself is mis-pathed and none of the other four numbers can be trusted):
+    - `tool_results` —— the denominator.
+    - `legacy_duration_key` —— number of blocks still carrying the legacy top-level key `duration` (redundant residue; does not imply changed behavior).
+    - `legacy_only_no_engine` —— number of blocks with **only** the old key and no `erix.durationMs`: this is the one
+      set that could change behavior once the runner's fallback is removed.
+    - `no_engine_duration` —— number of blocks where **the projection cannot get a duration** (no `erix` object, or `erix.durationMs` is not a number that **can become a finite JS number**)
+      ⇒ these cells already show "unknown" on the DTO face anyway; removing the fallback does not change their display.
+    - `no_erix_object` —— number of blocks that lack even an `erix` **object**. ⚠ Do not read this merely as "old shapes from before engine 0.20.0":
+      blocks where `erix` is an array, JSON `null`, or a scalar land here too — **shape and vintage do not map one-to-one**.
+      ⚠ this CTE **does not filter by type**, so every `FILTER` must carry its own `b->>'type' = 'tool_result'`;
+      omit it and you count `text` / `tool_use` blocks, getting a number **larger than the denominator** **with no error**.
+    - The size relationships are **guaranteed by construction**: `erix_is_obj` false ⇒ `has_engine_dur` necessarily false ⇒ `no_erix_object ⊆ no_engine_duration`.
+      Do not change the predicate back to "apply `?` directly to `b->'erix'`" — on an **array**, `?` means "member present", so a shape like `erix: ["durationMs"]`
+      would be misjudged as "has a duration", and the relationship no longer holds.
+      It is always `≤ no_engine_duration`; if the two are close, the existing data is dominated by old records.
     ```sql
     WITH blocks AS (
       SELECT t.run_id, b,
-             -- 把「有没有引擎时长」先算成布尔，且**只在 erix 真是对象时**才认它的键：
-             -- `?` 对数组是「成员存在」，`erix: ["durationMs"]` 这种形状会被当成有时长。
-             -- 两个布尔都必须 COALESCE：`jsonb_typeof(NULL) = 'object'` 结果是 NULL 不是 false，
-             -- 而 `NOT NULL` 仍是 NULL ⇒ FILTER 会不计数（同一个三值坑的第二层）。
+             -- Compute "does it have an engine duration" as a boolean first, and only honor erix's keys **when erix really is an object**:
+             -- On an array, `?` means "member present", so a shape like `erix: ["durationMs"]` would count as having a duration.
+             -- Both booleans must be COALESCEd: `jsonb_typeof(NULL) = 'object'` yields NULL, not false,
+             -- and `NOT NULL` is still NULL ⇒ FILTER simply does not count it (the second layer of the same three-valued-logic trap).
              COALESCE(jsonb_typeof(b->'erix') = 'object', false)  AS erix_is_obj,
-             -- 「有引擎时长」按**投影能显示的东西**算，不按键存在算：`display-projection.js` 只收 只收
-             -- 有限数（`typeof === 'number' && Number.isFinite`）。键存在但值是字符串或 null 的块，
-             -- DTO 面上本来就是「未知」⇒ 按键存在数会**低估**真正缺时长的块数。
+             -- "Has an engine duration" is computed by **what the projection can display**, not by key presence: `display-projection.js` only accepts
+             -- finite numbers (`typeof === 'number' && Number.isFinite`). Blocks where the key exists but the value is a string or null
+             -- already show "unknown" on the DTO face ⇒ counting by key presence would **underestimate** the blocks truly lacking a duration.
              (COALESCE(jsonb_typeof(b->'erix') = 'object', false)
-               -- 「投影能不能显示」比「JSON 类型是 number」还严：jsonb 能把 1e999 存成 numeric（类型仍是
-               -- number），解到 JS 却是 Infinity，被 display-projection 的 Number.isFinite 拒掉 ⇒ 再比一道量级。
-               -- 用 CASE 而不是 `A AND B`：AND 不保证短路，求值顺序一变，`'true'::numeric` 这类值就当场报错，
-               -- 阈值取 1e308 这个**远大于任何真实时长**的量级：引擎写的是墙钟差并被 `Math.max(0, …)` 夹过，
-               -- 一百年也才 3e12 ms ⇒ 这道闸只在病态大数上收紧，**不是**要逐位复刻 Number.isFinite 的末位边界
-               -- （1.7976931348623157e308 附近那几个可舍入值不会出现在真实数据里）。
+               -- "Can the projection display it" is stricter still than "JSON type is number": jsonb can store 1e999 as numeric (the type still reads
+               -- number), yet decoded to JS it is Infinity, rejected by display-projection's Number.isFinite ⇒ so compare one more order of magnitude.
+               -- Use CASE rather than `A AND B`: AND does not guarantee short-circuiting; if the evaluation order changes, values like `'true'::numeric` error on the spot.
+               -- The threshold takes the order 1e308, **far above any real duration**: the engine writes a wall-clock delta clamped by `Math.max(0, …)`,
+               -- even a hundred years is only 3e12 ms ⇒ this gate only tightens on pathologically large numbers; it is **not** meant to replicate the last-bit boundary of Number.isFinite
+               -- (the few roundable values near 1.7976931348623157e308 never occur in real data).
                AND COALESCE(CASE WHEN jsonb_typeof(b->'erix' -> 'durationMs') = 'number'
                                   THEN ABS((b->'erix' ->> 'durationMs')::numeric) < '1e308'::numeric
                                   ELSE false END, false))          AS has_engine_dur
@@ -349,87 +349,87 @@ See §3. Append-only; `seq` is assigned by the portal at write time from `chat_s
                                   AND NOT erix_is_obj)                         AS no_erix_object
     FROM blocks;
     ```
-    ⚠ **三值逻辑是这条语句最大的坑**：`b->'erix'` 在块里没有 `erix` 键时结果是 SQL `NULL`，
-    `NOT (NULL ? 'durationMs')` 仍是 `NULL`，`FILTER` 直接不计数 ⇒ **恰好漏掉最老的形态**
-    （连 `erix` 都没有的老块）。判定要写成 `NOT COALESCE(..., false)`，且只在 `erix` 是对象时取键；
-    漏掉时计数会**小一个量级而不报错**——所以先看分母，再看两个计数是否满足上面那条包含关系。
-    ⚠ 别把 `run_id` 当 DTO 的准入闸：`getSession` 是**按 `transcript_key` 取 transcript 行**的（
-    `portal/src/sessions.js` 里那条 `WHERE transcript_key = $1`）；视图层把**符合归属条件**的轮次——
-    该会话只有一个 run 且这一轮还没归属——认给那个 run（`portal/src/session-view.js` 的 `soleRunId`
-    一支）⇒ **`run_id IS NULL` 的块也可能进 DTO**。所以「块数很多」不等于「用户会看到变化」，但按
-    `run_id` 关联 `runs` 筛出来的也**不是全部影响面**。
-    要判**本次删掉的宿主回落**的影响：它的键是「宿主 `tool_calls` 行的 `run_id` ＋ NUL ＋ `call_id`」，
-    而查表用的是 **DTO 上的 runId**（即上面归属之后的那个 run）⇒「这格原来显示过数字」= 「块的
-    `tool_call_id` 能在**那个 run** 的 `tool_calls` 里找到同名行，且该行 `duration_ms` 非空」。
-    ⚠ 别写成「`run_id IS NULL` 的块本来供不到」：归属之后它照样能被命中，界线是 **call_id 能否匹配**，
-    不是 transcript 行自己那个 `run_id`。
-    - `tool_calls.duration_ms IS NULL` 的行数只是**观察值**：自 #303 起该列不再被 DTO 读，
-      「本该为 NULL」的结论要靠上面的 `(run_id, call_id)` 关联得出，不能只靠这条全表计数。
-- `judge_decisions`：judge 事件（`kind / action / decision`）的持久化，与 `run_events` 中 `judge` 类型事件同源。
-- `approvals`：**一个工具调用至多一条审批单**（`UNIQUE(run_id, tool_call_id)`，`tool_call_id` 为外部 `call_id`）；`CHECK` 保证 `pending/expired` 与 `decided_at IS NULL` 一致；决定后 runner 轮询继续/终止（portal.md §4.8）。状态机见 §2.3。⚠️ 超时语义已定稿（#10：`pending → expired`，由 portal 打标，topology.md §4-L6）；`tool_call_id` 是否改判 UUID 待 #10 确认。
-- `artifacts`：run 产出的文件登记（issue #64 R1 起为**终态产物 bundle 登记**：`kind='worktree_bundle'`（**历史遗留名**：D8 修订后 bundle 的内容来自**项目目录（worker cwd）**而非 run worktree，值本身是契约不因此改名 ⇒ `portal/src/artifacts.js` 的 `ARTIFACT_KIND`），一 run 一行，`UNIQUE(run_id, kind)`（迁移 0005），重复上传 409 不覆盖）。`path` = portal 持久卷路径（`ERIX_ARTIFACTS_ROOT/<runId>.tar.gz`；原「容器内路径」登记设想由 v1 bundle 语义替代），`size`/`sha`（sha256）描述 bundle 本体，`manifest`（jsonb，迁移 0005）= agentd 生成的包内清单（文件路径/大小/sha256/`truncated` 截断标记），portal 从 tar 内 `manifest.json` 抽出落库。bundle 内容：`diff.patch`（git diff HEAD）+ 新文件快照 + `manifest.json`，上限 20MB（`ERIX_ARTIFACT_MAX_BYTES`）。
+    ⚠ **Three-valued logic is this statement's biggest trap**: `b->'erix'` is SQL `NULL` when the block has no `erix` key,
+    so `NOT (NULL ? 'durationMs')` is still `NULL` and `FILTER` simply does not count it ⇒ **it misses exactly the oldest shape**
+    (old blocks that lack `erix` entirely). Write the predicate as `NOT COALESCE(..., false)`, and only read keys when `erix` is an object;
+    when you miss it the count is **off by an order of magnitude with no error** — so check the denominator first, then whether the two counts satisfy the containment relation above.
+    ⚠ Do not treat `run_id` as the DTO's admission gate: `getSession` **fetches transcript rows by `transcript_key`** (
+    the `WHERE transcript_key = $1` statement in `portal/src/sessions.js`); the view layer attributes rounds **that meet the attribution conditions** —
+    the session has only one run and the round is not yet attributed — to that run (the `soleRunId` branch in `portal/src/session-view.js`)
+    ⇒ **blocks with `run_id IS NULL` can also enter the DTO**. So "many blocks" does not mean "users will see a change", but
+    what the `run_id`-joined filter over `runs` returns is **not the full blast radius** either.
+    To judge the impact of **the host fallback removed this time**: its key is "the host `tool_calls` row's `run_id` + NUL + `call_id`",
+    while the lookup uses **the runId on the DTO** (the run after the attribution above) ⇒ "this cell once showed a number" = "the block's
+    `tool_call_id` finds a row of the same name in **that run**'s `tool_calls`, and that row's `duration_ms` is non-null".
+    ⚠ Do not write "blocks with `run_id IS NULL` were never servable": after attribution they can still be hit; the boundary is **whether the call_id matches**,
+    not the transcript row's own `run_id`.
+    - The row count of `tool_calls.duration_ms IS NULL` is only **an observation**: since #303 the DTO no longer reads this column,
+      the conclusion "it should be NULL" must be drawn via the `(run_id, call_id)` join above, not from this whole-table count alone.
+- `judge_decisions`: persistence of judge events (`kind / action / decision`), same source as the `judge`-type events in `run_events`.
+- `approvals`: **at most one approval ticket per tool call** (`UNIQUE(run_id, tool_call_id)`, where `tool_call_id` is the external `call_id`); a `CHECK` keeps `pending/expired` consistent with `decided_at IS NULL`; after a decision the runner's polling continues/terminates (portal.md §4.8). State machine in §2.3. ⚠️ The timeout semantics are settled (#10: `pending → expired`, tagged by portal, topology.md §4-L6); whether `tool_call_id` will be re-judged as a UUID awaits confirmation in #10.
+- `artifacts`: registry of files produced by a run (since issue #64 R1, a **terminal artifact bundle registry**: `kind='worktree_bundle'` (**a legacy name**: after the D8 revision the bundle's content comes from the **project directory (worker cwd)** rather than the run worktree, but the value itself is a contract and is not renamed for that ⇒ see `ARTIFACT_KIND` in `portal/src/artifacts.js`), one row per run, `UNIQUE(run_id, kind)` (migration 0005), duplicate uploads get 409 without overwriting). `path` = a path on the portal's persistent volume (`ERIX_ARTIFACTS_ROOT/<runId>.tar.gz`; the original "path inside the container" registration idea was superseded by v1 bundle semantics), `size`/`sha` (sha256) describe the bundle itself, and `manifest` (jsonb, migration 0005) = the in-package manifest generated by agentd (file paths/sizes/sha256/`truncated` truncation markers), which portal extracts from `manifest.json` inside the tar and stores. Bundle contents: `diff.patch` (git diff HEAD) + snapshots of new files + `manifest.json`, capped at 20MB (`ERIX_ARTIFACT_MAX_BYTES`).
 
-### 1.14 `usage_ledger` — 用量台账
+### 1.14 `usage_ledger` — usage ledger
 
-记账口径见 §5（⚠️ Q1/Q4）。结构上：`source` 区分 `erix`（引擎 `onUsage`，一 run 一条，`UNIQUE(run_id, source)`）与 `gateway`（网关虚拟 key 拉取，按 `key_alias + day` 聚合，`run_id` 为 NULL 因为 key 粒度到不了 run）——规格 §11.4「两套数都要记」。
+Accounting rules are in §5 (⚠️ Q1/Q4). Structurally: `source` distinguishes `erix` (the engine's `onUsage`, one row per run, `UNIQUE(run_id, source)`) from `gateway` (pulled via gateway virtual keys, aggregated by `key_alias + day`, with `run_id` NULL because key granularity cannot reach a run) — spec §11.4 "both sets of numbers must be recorded".
 
-### 1.15 `audit_log` — 审计（只追加）
+### 1.15 `audit_log` — audit (append-only)
 
-`actor_id` 可空（系统动作 / 未认证的 forward-auth 判定）；forward-auth **每次判定无论通过与否都写**（portal.md §2.7）——「谁在什么时候看了哪个端口」（原理二）。本地 admin 的每次登录/操作强制审计 + 告警（规格 §7.1）。
+`actor_id` is nullable (system actions / unauthenticated forward-auth decisions); forward-auth **writes on every decision, pass or fail** (portal.md §2.7) — "who looked at which port, when" (principle two). Every local-admin login/operation forces audit + alert (spec §7.1).
 
-### 1.16 `run_queue` — 任务队列（含租约）
+### 1.16 `run_queue` — task queue (with leases)
 
-派单 = **拉取**：agentd `POST /api/internal/claim` 长轮询（hold ≤30s ⚠️）+ portal 侧 NOTIFY/事件唤醒；push 优化 P2 后置（推荐倾向，⚠️ 待决策者确认，runner-integration §15-3）。claim / 续租 / 回收全由 portal 经 internal API 执行（D1'：容器不直连 DB）。
+Dispatch = **pull**: agentd long-polls `POST /api/internal/claim` (hold ≤30s ⚠️) plus portal-side NOTIFY/event wakeups; the push optimization is deferred to P2 (recommended inclination, ⚠️ awaits the decision-maker's confirmation, runner-integration §15-3). Claim / lease renewal / reclamation are all executed by portal through the internal API (D1': containers do not connect to the DB directly).
 
-| 关键字段 | 语义 |
+| Key field | Semantics |
 |---|---|
-| `container_id` | **入队时的派单目标容器实例**（历史路由快照，审计/对账用）。**领取资格不再按它过滤**（重建后容器实例 id 会变） |
-| `owner_container_id` | **当前租约持有者**容器实例（claim 时写，release / reaper 回收时清）。fencing 用 `owner_container_id` + `claim_token` |
-| `claim_token` | 本次认领凭证；run 级写请求带 `X-Claim-Token`、心跳 U4 逐 run 携带，re-claim 后旧 token 失效（`lease_lost`）——**双写防护**（runner-integration §4.2/§6.4） |
-| `lease_until` | 租约到期时刻（lease 90s ⚠️，随心跳续期）；过期允许 re-claim（认领 SQL 见 schema.sql §8 注释） |
-| `attempts` | 已发起的（re-）start 次数（**只在 claim 成功时 +1**；reaper 回 pending / U12 release 回 pending 均**不**递增，A1 定稿）；崩溃循环上限见 `max_attempts` |
-| `max_attempts` | 崩溃循环上限（默认 3，`CHECK max_attempts >= 1`）；`attempts >= max_attempts` 且再崩溃 → runs `failed`（`max_attempts_exceeded`） |
+| `container_id` | **the target container instance for dispatch at enqueue time** (a historical routing snapshot, for audit/reconciliation). **Claim eligibility no longer filters on it** (the container instance id changes after a rebuild) |
+| `owner_container_id` | the container instance **currently holding the lease** (written at claim, cleared on release / reaper reclamation). Fencing uses `owner_container_id` + `claim_token` |
+| `claim_token` | credential for this claim; run-level write requests carry `X-Claim-Token` and heartbeat U4 carries it per run; after a re-claim the old token is invalid (`lease_lost`) — **double-write protection** (runner-integration §4.2/§6.4) |
+| `lease_until` | when the lease expires (lease 90s ⚠️, renewed with heartbeats); expiry allows re-claim (the claim SQL is in the schema.sql §8 comments) |
+| `attempts` | number of (re-)starts already initiated (**+1 only when the claim succeeds**; returning to pending via the reaper or via U12 release does **not** increment, A1 settled); the crash-loop cap is `max_attempts` |
+| `max_attempts` | crash-loop cap (default 3, `CHECK max_attempts >= 1`); `attempts >= max_attempts` and another crash → the run goes `failed` (`max_attempts_exceeded`) |
 
-**领取资格（issue #8；A2 收紧）**：以**稳定 FDE 身份**（`user_id`，经 run → session → user 推导）为准，**不以容器实例 id** 为准——容器重建后新容器（同 user）天然可领取入队时派给旧容器的队列行；`owner_container_id` 记录当前持有者、`container_id` 保留入队时目标作审计快照。**认领同时要求 `runs.status IN ('queued','running')`**——`cancelling`（用户已 stop）与终态（`finished`/`failed`）绝不进入认领结果（A2）。`run_id UNIQUE`（一个 run 至多入队一次）；CHECK 强制 `claimed` 行必带 `claimed_at / lease_until / owner_container_id / claim_token`，另有 `CHECK (attempts <= max_attempts)`；状态机见 §2.4/§2.8。
+**Claim eligibility (issue #8; tightened by A2)**: based on the **stable FDE identity** (`user_id`, derived through run → session → user), **not on the container instance id** — after a container rebuild the new container (same user) can naturally claim queue rows that were dispatched at enqueue time to the old container; `owner_container_id` records the current holder while `container_id` keeps the enqueue-time target as an audit snapshot. **Claiming also requires `runs.status IN ('queued','running')`** — `cancelling` (the user already stopped it) and terminal states (`finished`/`failed`) never enter the claim result (A2). `run_id UNIQUE` (a run is enqueued at most once); a CHECK forces `claimed` rows to carry `claimed_at / lease_until / owner_container_id / claim_token`, plus `CHECK (attempts <= max_attempts)`; state machines in §2.4/§2.8.
 
-### 1.17 `fde_networks` — FDE 网络注册表（IPAM 真相，H-B D-10）
+### 1.17 `fde_networks` — FDE network registry (the IPAM truth, H-B D-10)
 
-| 关键字段 | 语义 |
+| Key field | Semantics |
 |---|---|
-| `fde_id` | → `users.id`，主键：**每 FDE 一行**（一个 FDE 一张网络） |
-| `network_name` / `subnet` | 均唯一。`network_name = fde-<name>`（docker 网络名）；`subnet` 为 `10.200.<n>.0/29`（默认池）或 `10.201.<n>.0/28`（大 FDE 段） |
-| `prefix_len` | `29` 或 `28`（CHECK 限定）；`/29` 5 个容器位、`/28` 13 个容器位（`.0` 网络 / `.1` 网关 / 末位广播，topology.md §3） |
-| `gateway` | 该网络 `.1`（宿主 bridge 端点；Traefik 走 host 网络经此可达容器） |
-| `pool` | `default`（`10.200.0.0/16`）或 `large`（`10.201.0.0/16`）；两段**保留给 FDE 网络专用**（topology.md §2/§3）。**池范围 ≠ 放行范围**：放行/来源规则按 `subnet` 精确派生（topology.md §5.1） |
-| `state` | 状态机见 §2.6 |
-| `revision` | 预留的网络聚合版本号（暂无 network 聚合 outbox 行；若将来引入网络相关派生发布，按 `route_revisions` 的 head 模式成对使用）；**与 `route_revisions.revision` 不可混用** |
+| `fde_id` | → `users.id`, primary key: **one row per FDE** (one network per FDE) |
+| `network_name` / `subnet` | both unique. `network_name = fde-<name>` (the docker network name); `subnet` is `10.200.<n>.0/29` (default pool) or `10.201.<n>.0/28` (large-FDE segment) |
+| `prefix_len` | `29` or `28` (constrained by a CHECK); `/29` gives 5 container slots, `/28` gives 13 (`.0` network / `.1` gateway / last address broadcast, topology.md §3) |
+| `gateway` | the network's `.1` (the host-side bridge endpoint; Traefik runs on the host network and reaches containers through it) |
+| `pool` | `default` (`10.200.0.0/16`) or `large` (`10.201.0.0/16`); both segments are **reserved exclusively for FDE networks** (topology.md §2/§3). **Pool range ≠ allow-list range**: allow-list/source rules are derived precisely from each `subnet` (topology.md §5.1) |
+| `state` | state machine in §2.6 |
+| `revision` | a reserved network-aggregate version number (there are currently no network-aggregate outbox rows; if network-related derived publishing is introduced later, pair it using `route_revisions`' head pattern); **must not be conflated with `route_revisions.revision`** |
 
-**复用语义**：`subnet` 为**全局唯一**（非部分索引）——offboarding 后 `state → released`，块可复用，但复用前需由 portal 先**腾出该行**（`DELETE` 已释放记录，或将其 `subnet` 改指新块；历史归属由 `audit_log` 的 `network.allocate` / `network.release` 承载）再分配给新 `fde_id`。已建网络子网不可改 → 扩容 = 重建网络（数据在 bind mount，容器是牲口）。
+**Reuse semantics**: `subnet` is **globally unique** (not a partial index) — after offboarding `state → released` and the block becomes reusable, but before reuse portal must first **vacate that row** (`DELETE` the released record, or repoint its `subnet` to a new block; historical ownership is carried by `network.allocate` / `network.release` in `audit_log`) and only then assign it to a new `fde_id`. An existing network's subnet cannot be changed ⇒ scaling up = rebuild the network (data lives in the bind mount; containers are cattle).
 
-### 1.18 `route_outbox` — 路由发布 outbox（issue #9）
+### 1.18 `route_outbox` — route publishing outbox (issue #9)
 
-| 关键字段 | 语义 |
+| Key field | Semantics |
 |---|---|
-| `aggregate` / `aggregate_id` | 聚合类型与实例 id（如 `port_allocation` / `port_allocations.id`、`llm_binding` / `fde_llm_bindings.fde_id`） |
-| `op` | `upsert` / `delete`；`delete` 用 **tombstone**（revision 递增 + op=delete，不物理删行） |
-| `revision` | 聚合内单调递增版本；`UNIQUE(aggregate, aggregate_id, revision)` 保证同一聚合同一版本至多一条（重试/重复投递安全）；**单调性由 `route_revisions`（每聚合版本 head）保证**，reconciler 只发布 revision = 当前 head 的行 |
-| `payload` | 生成该路由所需的全部事实快照（hostname/url/backend IP 等），随 revision 固化 |
-| `state` | 状态机见 §2.5 |
-| `attempts` / `last_error` | 发布重试计数与最近失败原因 |
-| `claimed_at` / `lease_until` / `worker_id` | `processing` 租约字段：领取时刻 / 到期时刻（lease 60s ⚠️）/ worker 标识；到期未完成由 reaper 回收为 `pending`（attempts+1，§2.5） |
+| `aggregate` / `aggregate_id` | aggregate type and instance id (e.g. `port_allocation` / `port_allocations.id`, `llm_binding` / `fde_llm_bindings.fde_id`) |
+| `op` | `upsert` / `delete`; `delete` uses a **tombstone** (revision incremented + op=delete, the row is not physically deleted) |
+| `revision` | monotonically increasing version within the aggregate; `UNIQUE(aggregate, aggregate_id, revision)` guarantees at most one row per aggregate per version (retries/duplicate deliveries are safe); **monotonicity is guaranteed by `route_revisions` (the per-aggregate version head)**, and the reconciler only publishes rows whose revision = the current head |
+| `payload` | a snapshot of all facts needed to generate this route (hostname/url/backend IP etc.), frozen alongside the revision |
+| `state` | state machine in §2.5 |
+| `attempts` / `last_error` | publish-retry counter and the most recent failure reason |
+| `claimed_at` / `lease_until` / `worker_id` | the `processing` lease fields: claim time / expiry time (lease 60s ⚠️) / worker identity; if not finished by expiry the reaper reclaims the row as `pending` (attempts+1, §2.5) |
 
-**语义**：portal 在 DB 事务里写 desired state（`port_allocations` / `fde_llm_bindings`）+ 本表一行，并在**同一事务**内 `SELECT ... FOR UPDATE` 递增 `route_revisions.revision`；**Traefik file provider 是异步幂等派生状态**（PG 事务无法含文件写入）。`delete` 用 tombstone；启动时从 DB 全量重建路由（幂等）；reconciler 消费 outbox 并做 debounce/批量合并、临时文件校验后原子替换（topology.md §8）。`route_revisions` 是「每聚合版本 head」（`PRIMARY KEY(aggregate, aggregate_id)`）；`route_outbox.(aggregate, aggregate_id, revision)` 与其同键空间关联（非外键：outbox 是追加历史，head 只存当前最大版本）。
+**Semantics**: within a DB transaction portal writes the desired state (`port_allocations` / `fde_llm_bindings`) plus one row in this table, and **in the same transaction** increments `route_revisions.revision` via `SELECT ... FOR UPDATE`; **the Traefik file provider is asynchronous, idempotently derived state** (a PG transaction cannot encompass a file write). `delete` uses a tombstone; at startup routes are fully rebuilt from the DB (idempotent); the reconciler consumes the outbox with debounce/batch merging and atomically replaces the file after validating a temp file (topology.md §8). `route_revisions` is the "per-aggregate version head" (`PRIMARY KEY(aggregate, aggregate_id)`); `route_outbox.(aggregate, aggregate_id, revision)` relates to it in the same key space (not a foreign key: the outbox is append-only history, the head stores only the current maximum version).
 
-### 1.19 `tool_outputs` — 工具结果全文另存（topology.md §9）
+### 1.19 `tool_outputs` — separate storage of full tool results (topology.md §9)
 
-| 关键字段 | 语义 |
+| Key field | Semantics |
 |---|---|
-| `run_id` / `tool_call_id` | 归属 run 与工具调用；`tool_call_id` 为**外部 `call_id`**（对齐 `tool_calls.call_id`），复合外键 `(run_id, tool_call_id) REFERENCES tool_calls (run_id, call_id)`；`UNIQUE(run_id, tool_call_id)` |
-| `bytes` / `sha256` | 字节数与 sha256（阈值判定、配额、digest 校验/去重） |
-| `body` | 工具结果全文；**超过阈值才另存**——事件里只放 `result_digest` + 引用（`tool_outputs.id`），避免打爆 `run_events` |
+| `run_id` / `tool_call_id` | the owning run and tool call; `tool_call_id` is the **external `call_id`** (aligned with `tool_calls.call_id`), with the composite foreign key `(run_id, tool_call_id) REFERENCES tool_calls (run_id, call_id)`; `UNIQUE(run_id, tool_call_id)` |
+| `bytes` / `sha256` | byte count and sha256 (threshold decisions, quota, digest verification/deduplication) |
+| `body` | the full tool result; **stored separately only past the threshold** — the event carries only `result_digest` + a reference (`tool_outputs.id`), so as not to blow up `run_events` |
 
-> **`tool_call_id` canonical 规则（`tool_outputs` / `approvals` 一致）**：外部 ID = `tool_calls.call_id`（事件流 `tool_use`/`tool_result`/`tool_call_delta` 的 `tool_call_id`，字符串如 `tc_301`）；`tool_calls.id` 是**内部主键（uuid），不外露、不进 API 载荷**。两表都以复合外键 `(run_id, tool_call_id) REFERENCES tool_calls (run_id, call_id)` 关联（`tool_calls` 有 `UNIQUE(run_id, call_id)`）。
-> ⚠️ **审批契约（issue #10）**：超时语义已定稿（`pending → expired`，由 portal 打标，topology.md §4-L6）；`tool_call_id` 是否改判为 UUID 仍待 #10 确认——若改判则同步 `approvals` / `tool_outputs` 两表。
+> **The `tool_call_id` canonical rule (consistent across `tool_outputs` / `approvals`)**: external ID = `tool_calls.call_id` (the `tool_call_id` of the event stream's `tool_use`/`tool_result`/`tool_call_delta`, a string such as `tc_301`); `tool_calls.id` is the **internal primary key (uuid), never exposed and never entering API payloads**. Both tables relate through the composite foreign key `(run_id, tool_call_id) REFERENCES tool_calls (run_id, call_id)` (`tool_calls` has `UNIQUE(run_id, call_id)`).
+> ⚠️ **The approval contract (issue #10)**: the timeout semantics are settled (`pending → expired`, tagged by portal, topology.md §4-L6); whether `tool_call_id` will be re-judged as a UUID still awaits confirmation in #10 — if it is, both `approvals` and `tool_outputs` are updated in step.
 
 ### 1.20 `fde_llm_bindings` — FDE ↔ LiteLLM 虚拟 key 绑定（规格 §11.3，migration 0010）
 
