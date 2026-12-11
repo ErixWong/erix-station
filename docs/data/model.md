@@ -1004,24 +1004,24 @@ Other constraints: `FOREIGN KEY (item_id, name) REFERENCES capability_params(ite
 
 **Who writes, who reads**: write = `portal/src/secrets.js` / `market.js`; read = the value is fetched by `(item_id, name, scope)` while injections are assembled.
 
-### 1.46 `platform_prompts` — 平台文案 / 提示词覆写（单行表）（issue #596，migration 0043）
+### 1.46 `platform_prompts` — platform copy / prompt overrides (single-row table) (issue #596, migration 0043)
 
-**用途**：管理员覆写三处平台文本（AGENTS.md 补充节、AGENTS.md 覆写主体、标题生成提示词）。
+**Purpose**: an administrator overrides three pieces of platform text (the AGENTS.md addendum, the AGENTS.md overriding body, the title-generation prompt).
 
-**列定义**：
+**Column definitions**:
 
-| 列 | 类型 | 约束 | 说明 |
+| Column | Type | Constraint | Notes |
 |---|---|---|---|
-| `id` | `int` | `PRIMARY KEY DEFAULT 1 CHECK (id = 1)` | 单行表哨兵 |
-| `agents_md_addendum` | `text` | `NOT NULL DEFAULT ''` | 追加到 `~/AGENTS.md` 末尾的正文；`''` = 不加该节 |
-| `agents_md_override` | `text` | `NOT NULL DEFAULT ''` | 整段替换内置模板正文主体；`''` = 用内置 |
-| `title_prompt` | `text` | `NOT NULL DEFAULT ''` | 会话标题生成的 system 提示词；`''` = 用内置默认 |
-| `updated_at` | `timestamptz` | `NOT NULL DEFAULT now()` | 改时刻 |
-| `updated_by` | `uuid` | 可空 | 改动人 |
+| `id` | `int` | `PRIMARY KEY DEFAULT 1 CHECK (id = 1)` | the single-row table sentinel |
+| `agents_md_addendum` | `text` | `NOT NULL DEFAULT ''` | the body appended to the end of `~/AGENTS.md`; `''` = do not add that section |
+| `agents_md_override` | `text` | `NOT NULL DEFAULT ''` | replaces the built-in template's body wholesale; `''` = use the built-in |
+| `title_prompt` | `text` | `NOT NULL DEFAULT ''` | the system prompt for session title generation; `''` = use the built-in default |
+| `updated_at` | `timestamptz` | `NOT NULL DEFAULT now()` | when it was updated |
+| `updated_by` | `uuid` | nullable | who changed it |
 
-**值域 / 状态机**：三个文本列空串 = 回落到内置；无状态机。
+**Value domain / state machine**: an empty string in the three text columns = fall back to the built-in; no state machine.
 
-**谁写谁读**：写 = `portal/src/http.js`（管理台改）；读 = `portal/src/session-title.js`（标题）+ `portal/src/materializer.js`（生成 `AGENTS.md`）。
+**Who writes, who reads**: write = `portal/src/http.js` (changed from the admin console); read = `portal/src/session-title.js` (the title) + `portal/src/materializer.js` (generating `AGENTS.md`).
 
 ### 1.47 `runtime_settings` — 运行时旋钮的 DB 真相（issue #677，migration 0046）
 
