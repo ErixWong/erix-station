@@ -1368,21 +1368,21 @@ This table originally read "`transcript_rounds.messages` (a single run can reach
 
 ---
 
-## 5. `usage_ledger` 记账口径 ⚠️ 待决策者确认（Q1/Q4）
+## 5. `usage_ledger` accounting rules ⚠️ pending decision-maker confirmation (Q1/Q4)
 
-**背景**：Q1（公司是否已有统一 LLM 网关）与 Q4（虚拟 key 粒度）未定（规格 §0）。按 principles §4 当前倾向：Q1 → (b) 没有则起一个 LiteLLM，portal 只做租户绑定，**不自写代理**；Q4 → (a) **每 FDE 一把虚拟 key + 请求打客户项目标签**，不每项目一把（key 数量膨胀）。
+**Background**: Q1 (whether the company already has a unified LLM gateway) and Q4 (virtual-key granularity) are undecided (spec §0). The current lean per principles §4: Q1 → (b) if there is none, stand up a LiteLLM, portal only does the tenant binding, **does not write its own proxy**; Q4 → (a) **one virtual key per FDE + requests tagged with the customer project**, not one key per project (key-count bloat).
 
-**记账口径（当前倾向下的落地）**：
+**Accounting rules (how they land under the current lean)**:
 
-| 项 | 口径 |
+| Item | Rule |
 |---|---|
-| 最小粒度 | **一 run 一条**（`source='erix'`）：worker 在 run 结束时以引擎返回值汇总，随终态载荷经 internal API 上报（portal.md §9.6 U2 / §9.9），**portal 落** `input_tokens / output_tokens`；`user_id / project_id` 由 `run → session → project` 推导后**冗余落列**（聚合免 join） |
-| `day` | UTC 日历日，写入时计算，聚合冗余维度（按日看板/限额） |
-| 双源对账 | 规格 §11.4「网关 usage 与 erix onUsage 两套数都要记」：网关侧按 `key_alias + day` 聚合周期拉取落 `source='gateway'` 行（`run_id` 为 NULL——每 FDE 一把 key 时网关只知道 key 不知道 run）；**差异 = judge/fold 的额外调用 + 丢失事件**，供对账看板 |
-| 成本归属 | 按 `project_id`（≈ 客户项目，规格 §11.3「业务口径：网关不知道 FDE→客户项目这层映射，portal 补」） |
-| `cost` | P1 网关/价格表未定 → **可空**（portal.md §4.1 `run.cost` 同口径）；P3 接网关价格后由 portal 计算回填 |
+| minimum granularity | **one row per run** (`source='erix'`): the worker aggregates the engine's return values when the run ends and reports them with the terminal-state payload over the internal API (portal.md §9.6 U2 / §9.9), **portal writes** `input_tokens / output_tokens`; `user_id / project_id` are derived via `run → session → project` and then **written as redundant columns** (so aggregation needs no join) |
+| `day` | UTC calendar day, computed at write time, a redundant aggregation dimension (per-day dashboards / limits) |
+| dual-source reconciliation | spec §11.4 "both the gateway's usage and erix's onUsage numbers must be recorded": the gateway side is pulled periodically, aggregated by `key_alias + day`, and written as `source='gateway'` rows (`run_id` is NULL — with one key per FDE the gateway only knows the key, not the run); **the difference = judge/fold extra calls + lost events**, feeding the reconciliation dashboard |
+| cost attribution | by `project_id` (≈ the customer project, spec §11.3 "business accounting basis: the gateway does not know the FDE→customer-project mapping, portal fills it in") |
+| `cost` | the P1 gateway / price table is undecided → **nullable** (same rule as portal.md §4.1 `run.cost`); in P3, once gateway pricing is wired up, portal computes and backfills it |
 
-⚠️ 待决策者确认：若 Q4 最终选 (b)（每客户项目一把 key），`gateway` 行的归属精度升到项目级（`project_id` 可直接从 key_alias 映射），表结构**无需变更**（`key_alias / project_id` 列已就位），仅聚合唯一索引的使用方式变化。
+⚠️ pending decision-maker confirmation: if Q4 finally picks (b) (one key per customer project), the attribution precision of `gateway` rows rises to project level (`project_id` can be mapped directly from key_alias), the table structure **needs no change** (the `key_alias / project_id` columns are already in place), only how the aggregate unique index is used changes.
 
 ---
 
