@@ -939,25 +939,25 @@ Primary key: `PRIMARY KEY (item_id, version, path)`.
 
 **Who writes, who reads**: write = `portal/src/market.js`; read = when a capability is loaded, `market.js` fetches the files by `(item_id, version)`.
 
-### 1.43 `fde_capability_installs` — FDE ↔ 能力安装关系（issue #595，migration 0039）
+### 1.43 `fde_capability_installs` — the FDE ↔ capability install relation (issue #595, migration 0039)
 
-**用途**：哪个 FDE 装了哪个能力哪个版本，带启停开关。
+**Purpose**: which FDE installed which version of which capability, with an enable / disable switch.
 
-**列定义**：
+**Column definitions**:
 
-| 列 | 类型 | 约束 | 说明 |
+| Column | Type | Constraint | Notes |
 |---|---|---|---|
-| `fde_id` | `uuid` | `NOT NULL REFERENCES users(id) ON DELETE CASCADE` | 装到哪个 FDE |
-| `item_id` | `uuid` | `NOT NULL REFERENCES capability_items(id) ON DELETE CASCADE` | 装哪个能力 |
-| `version` | `text` | `NOT NULL` | 装的版本 |
-| `enabled` | `boolean` | `NOT NULL DEFAULT true` | 启 / 停开关 |
-| `installed_at` / `updated_at` | `timestamptz` | `NOT NULL DEFAULT now()` | 装 / 更时刻 |
+| `fde_id` | `uuid` | `NOT NULL REFERENCES users(id) ON DELETE CASCADE` | which FDE it is installed on |
+| `item_id` | `uuid` | `NOT NULL REFERENCES capability_items(id) ON DELETE CASCADE` | which capability is installed |
+| `version` | `text` | `NOT NULL` | the installed version |
+| `enabled` | `boolean` | `NOT NULL DEFAULT true` | the enable / disable switch |
+| `installed_at` / `updated_at` | `timestamptz` | `NOT NULL DEFAULT now()` | install / update time |
 
-主键：`PRIMARY KEY (fde_id, item_id)`（每 FDE 对每能力一行）。
+Primary key: `PRIMARY KEY (fde_id, item_id)` (one row per FDE per capability).
 
-**值域 / 状态机**：`enabled` 二值，是「启 / 停」而非「装 / 卸」（卸载 = 删行，不是置 `false`）。
+**Value domain / state machine**: `enabled` is two-valued; it means "enabled / disabled", not "installed / uninstalled" (uninstall = delete the row, not set `false`).
 
-**谁写谁读**：写 = `portal/src/market.js`；读 = `market.js`（列已装 / 装填注入）。
+**Who writes, who reads**: write = `portal/src/market.js`; read = `market.js` (listing what is installed / load-time injection).
 
 ### 1.44 `capability_params` — 能力的参数槽声明（issue #608，migration 0040）
 
