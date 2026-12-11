@@ -718,6 +718,9 @@ export const en = {
     // #1030 A2: over-row hint and empty-table copy for the CSV/TSV table preview.
     tableTruncated: 'Showing the first {shown} of {total} rows',
     tableEmpty: 'Empty table',
+    // #1030 A3: Markdown preview/source two-state toggle labels.
+    modePreview: 'Preview',
+    modeSource: 'Source',
   },
   // Preview port panels (issue #246 delivery ②, ticket B: workbench section + admin FDE pane).
   // Contract red line (portal.md §4.7a): `active` only means “the first credential was admitted” ⇒

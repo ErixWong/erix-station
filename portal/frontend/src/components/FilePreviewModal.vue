@@ -58,8 +58,10 @@ const officeKind = computed(() => {
   const ext = extOf(props.path);
   return ext === 'docx' || ext === 'xlsx' || ext === 'xls' || ext === 'pptx' ? ext : '';
 });
-// 换文件时清掉上一个文件的降级态（否则新文件一挂载就先显示旧错误）。
-watch(() => [props.cwd, props.path], () => { officeFail.value = ''; });
+// #1030 A3：Markdown 预览/源码两态，默认 preview（零回归）；换文件时复位。
+const mdSourceMode = ref(false);
+// 换文件时清掉上一个文件的降级态与 Markdown 源码态（否则新文件一挂载就先显示旧状态）。
+watch(() => [props.cwd, props.path], () => { officeFail.value = ''; mdSourceMode.value = false; });
 
 // Markdown 分支（.md/.markdown）复用既有渲染器；CSV/TSV 走表格；其余文本走源码视图。
 const isMarkdown = computed(() => isMarkdownName(preview.value?.name ?? ''));
@@ -125,9 +127,16 @@ function onKeydown(e: KeyboardEvent) {
       <div class="flex items-center gap-2 border-b border-black/10 px-3 py-2">
         <span class="shrink-0 text-sm">📄 {{ preview?.name ?? props.path.split('/').pop() }}</span>
         <span class="muted min-w-0 truncate text-xs" :title="props.path">{{ props.path }}</span>
+        <button
+          v-if="isMarkdown"
+          type="button"
+          :aria-pressed="mdSourceMode"
+          class="ml-auto shrink-0 rounded-md border border-black/15 px-2 py-1 text-sm hover:bg-black/5"
+          @click="mdSourceMode = !mdSourceMode"
+        >{{ mdSourceMode ? t('preview.modePreview') : t('preview.modeSource') }}</button>
         <a
           :href="dlUrl"
-          class="ml-auto shrink-0 rounded-md px-2 py-1 text-sm hover:bg-black/5"
+          class="shrink-0 rounded-md px-2 py-1 text-sm hover:bg-black/5"
           :download="props.path.split('/').pop()"
         >{{ t('preview.download') }}</a>
         <button
@@ -150,7 +159,8 @@ function onKeydown(e: KeyboardEvent) {
         <template v-else-if="channel === 'native-json' && preview">
           <img v-if="preview.kind === 'image'" :src="preview.data" :alt="preview.name" class="mx-auto max-h-full max-w-full">
           <!-- Markdown：渲染器输出走 v-html（先转义后格式化，无注入面），.md 类复用全局样式 -->
-          <div v-else-if="isMarkdown" v-mermaid class="md text-sm" v-html="html"></div>
+          <!-- #1030 A3：Markdown 默认 preview；切到源码态（mdSourceMode）则不走渲染器，落到下面 v-else 的 SourceCodeView -->
+          <div v-else-if="isMarkdown && !mdSourceMode" v-mermaid class="md text-sm" v-html="html"></div>
           <!-- #1030 A2：CSV/TSV → 表格渲染（首行表头、超行 truncation、空表提示） -->
           <DelimitedTable v-else-if="isDelimited" :text="preview.data" :path="props.path" />
           <!-- #1030 A1：其余文本 → 逐行 + 行号 + 代码高亮 -->

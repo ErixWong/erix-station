@@ -163,6 +163,62 @@ describe('FilePreviewModal（issue #84 P6 文件预览）', () => {
     wrapper.unmount();
   });
 
+  it('Markdown 源码切换：默认 preview 渲染；点切换→源码视图（逐行+行号、无 .md）；再点回 preview（#1030 A3）', async () => {
+    const mdSrc = '# 标题\n\n正文 **粗体**';
+    vi.stubGlobal('fetch', vi.fn(async () => okFile('text', mdSrc, 'README.md')));
+    const wrapper = mount(FilePreviewModal, {
+      props: { cwd: '~/projects/demo', path: 'README.md', onClose: () => {} },
+      global: { plugins: [i18n] },
+      attachTo: document.body,
+    });
+    await tick();
+    // 默认 preview：有 .md 渲染、无 <pre>
+    expect(wrapper.find('.md').exists()).toBe(true);
+    expect(wrapper.find('pre').exists()).toBe(false);
+    const toggle = wrapper.find('[aria-pressed]');
+    expect(toggle.exists()).toBe(true);
+    expect(toggle.attributes('aria-pressed')).toBe('false');
+    // 切到源码：markdown 未注册 prism 语言⇒自然退纯文本，但仍是逐行 + 行号的 SourceCodeView
+    await toggle.trigger('click');
+    expect(wrapper.find('.md').exists()).toBe(false);
+    expect(wrapper.find('pre').exists()).toBe(true);
+    const numbered = wrapper.findAll('[data-line-number]');
+    expect(numbered.length).toBe(mdSrc.split('\n').length);
+    expect(wrapper.findAll('.file-source-line-content').map((w) => w.text()).join('\n')).toBe(mdSrc);
+    // 再点回 preview
+    await wrapper.find('[aria-pressed]').trigger('click');
+    expect(wrapper.find('pre').exists()).toBe(false);
+    expect(wrapper.find('.md').exists()).toBe(true);
+    wrapper.unmount();
+  });
+
+  it('Markdown 源码态：换文件（props.path 变）复位回 preview（#1030 A3）', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => okFile('text', '# 标题\n\n正文', 'README.md')));
+    const wrapper = mount(FilePreviewModal, {
+      props: { cwd: '~/projects/demo', path: 'README.md', onClose: () => {} },
+      global: { plugins: [i18n] },
+      attachTo: document.body,
+    });
+    await tick();
+    await wrapper.find('[aria-pressed]').trigger('click'); // 进源码态
+    expect(wrapper.find('pre').exists()).toBe(true);
+    // 换到另一个 .md：模式复位到 preview（preview.data 不重新拉取，不影响复位断言）
+    await wrapper.setProps({ path: 'docs/OTHER.md' });
+    await flushPromises();
+    expect(wrapper.find('pre').exists()).toBe(false);
+    expect(wrapper.find('.md').exists()).toBe(true);
+    expect(wrapper.find('[aria-pressed]').attributes('aria-pressed')).toBe('false');
+    wrapper.unmount();
+  });
+
+  it('切换按钮只对 .md 出现：.txt 无源码切换按钮（#1030 A3）', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => okFile('text', 'hello', 'note.txt')));
+    const wrapper = mountModal();
+    await tick();
+    expect(wrapper.find('[aria-pressed]').exists()).toBe(false);
+    wrapper.unmount();
+  });
+
   it('图片分支：kind=image → <img> 直出 data URL', async () => {
     const dataUrl = 'data:image/png;base64,QUJD';
     vi.stubGlobal('fetch', vi.fn(async () => okFile('image', dataUrl, 'logo.png')));
