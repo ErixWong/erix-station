@@ -888,36 +888,36 @@ Indexes: `(user_id, created_at DESC)` (the main pagination path) + a partial `(u
 **The language of the title (#850)**: `title_key`/`title_params` are **rendered on the read side in the reader's current language** (`portal/frontend/src/components/MacroBell.vue`,
 and if a key is not registered it falls back to `title`); the two columns **may appear optionally** in the API response (when absent the key is simply not carried, no `null` shell) ⇒ existing behavior stays verbatim unchanged. Contract addendum ⇒ `docs/api/portal.md` §4.23.
 
-### 1.41 `capability_items` — 能力市场条目（skill / mcp）（issue #595，migration 0039）
+### 1.41 `capability_items` — capability marketplace entries (skill / mcp) (issue #595, migration 0039)
 
-**用途**：能力市场目录主表，一条 = 一个 skill / mcp 能力。
+**Purpose**: the capability marketplace catalog's main table, one row = one skill / mcp capability.
 
-**列定义**：
+**Column definitions**:
 
-| 列 | 类型 | 约束 | 说明 |
+| Column | Type | Constraint | Notes |
 |---|---|---|---|
-| `id` | `uuid` | `PRIMARY KEY DEFAULT gen_random_uuid()` | 条目 id |
-| `kind` | `text` | `NOT NULL DEFAULT 'skill' CHECK (kind IN ('skill','mcp'))` | 能力类别 |
-| `slug` | `text` | `NOT NULL UNIQUE` | 目录名，`^[a-z0-9][a-z0-9-]{0,63}$`（校验在 `market.js`） |
-| `name` | `text` | `NOT NULL` | 展示名 |
-| `summary` | `text` | `NOT NULL` | 一句话（列表卡片） |
-| `when_to_use` | `text` | `NOT NULL` | 「何时用」，L3 路由信号 |
-| `description_md` | `text` | `NOT NULL DEFAULT ''` | 详情页正文 |
-| `version` | `text` | `NOT NULL` | 版本 |
-| `author` | `text` | 可空 | 作者 |
-| `tags` | `text[]` | `NOT NULL DEFAULT '{}'` | 标签 |
-| `license` | `text` | 可空 | 许可 |
-| `state` | `text` | `NOT NULL DEFAULT 'draft' CHECK (state IN ('draft','published','retired'))` | 生命周期 |
-| `manifest` | `jsonb` | `NOT NULL` | 清单 `{skill_id, entrypoint, tools:[…], files:[…]}` |
-| `security_score` | `int` | `NOT NULL DEFAULT 100` | 安全分 |
+| `id` | `uuid` | `PRIMARY KEY DEFAULT gen_random_uuid()` | the entry id |
+| `kind` | `text` | `NOT NULL DEFAULT 'skill' CHECK (kind IN ('skill','mcp'))` | the capability category |
+| `slug` | `text` | `NOT NULL UNIQUE` | the catalog name, `^[a-z0-9][a-z0-9-]{0,63}$` (validation lives in `market.js`) |
+| `name` | `text` | `NOT NULL` | the display name |
+| `summary` | `text` | `NOT NULL` | one sentence (the list card) |
+| `when_to_use` | `text` | `NOT NULL` | "when to use", the L3 routing signal |
+| `description_md` | `text` | `NOT NULL DEFAULT ''` | the detail-page body |
+| `version` | `text` | `NOT NULL` | the version |
+| `author` | `text` | nullable | the author |
+| `tags` | `text[]` | `NOT NULL DEFAULT '{}'` | tags |
+| `license` | `text` | nullable | the license |
+| `state` | `text` | `NOT NULL DEFAULT 'draft' CHECK (state IN ('draft','published','retired'))` | the lifecycle |
+| `manifest` | `jsonb` | `NOT NULL` | the manifest `{skill_id, entrypoint, tools:[…], files:[…]}` |
+| `security_score` | `int` | `NOT NULL DEFAULT 100` | the security score |
 | `security_warnings` | `jsonb` | `NOT NULL DEFAULT '[]'` | `[{code, path, line, note}]` |
-| `created_by` | `uuid` | `REFERENCES users(id)` | 创建人 |
-| `published_at` / `retired_at` | `timestamptz` | 可空 | 上架 / 退役时刻 |
-| `created_at` / `updated_at` | `timestamptz` | `NOT NULL DEFAULT now()` | 建 / 更时刻 |
+| `created_by` | `uuid` | `REFERENCES users(id)` | the creator |
+| `published_at` / `retired_at` | `timestamptz` | nullable | the publish / retire time |
+| `created_at` / `updated_at` | `timestamptz` | `NOT NULL DEFAULT now()` | create / update time |
 
-**值域 / 状态机**：`kind ∈ {skill, mcp}`；`state` 三值 `draft → published → retired`（转换由应用层执行）。
+**Value domain / state machine**: `kind ∈ {skill, mcp}`; `state` has three values `draft → published → retired` (the transitions are enforced by the application layer).
 
-**谁写谁读**：写 = `portal/src/market.js`；读 = `portal/src/http.js`（市场列表 / 详情路由）。
+**Who writes, who reads**: write = `portal/src/market.js`; read = `portal/src/http.js` (the marketplace list / detail routes).
 
 ### 1.42 `capability_files` — 能力条目的文件原文（issue #595，migration 0039）
 
