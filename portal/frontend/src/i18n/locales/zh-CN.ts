@@ -152,8 +152,6 @@ export const zhCN = {
     whoNoFde: '{login}（{role}）',
     cwdCopyTitle: '{cwd}（点击复制）',
     toLatest: '↓ 最新',
-    // issue #595：顶栏进能力市场的入口（views/MarketView.vue，路由 #/market）。
-    marketEntry: '市场',
     resizeSidebar: '调整侧栏宽度',
     // issue #816 第③⑥步：折叠常驻条 / 展开面板 / 右侧竖串。**外壳文案在这里**，
     // 而「第 7–12 轮」与标题那半句是**数据派生串**（lib/foldIndex：常驻条/面板/竖串卡三处共用同一个写法）。

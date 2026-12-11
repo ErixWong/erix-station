@@ -447,13 +447,8 @@ function onFoldNodeClick(index: number): void {
         :coach="store.sessionCoach"
         @update="store.setSessionCoach($event)"
       />
-      <!-- issue #595 M1：能力市场入口（`#/market`）。用 `<a>` 而不是 `<button>`：既有顶栏单测拿的是
-           `header > button` 序列（登出必须是最后一颗），多一颗 button 会把那些用例假红。 -->
-      <router-link
-        data-test="market-entry-link"
-        :to="{ name: 'market' }"
-        class="text-sm underline"
-      >{{ t('workbench.marketEntry') }}</router-link>
+      <!-- issue #1051：能力市场入口（`#/market`）已从顶栏撤下——用户面不再有入口，
+           但路由 / MarketView / 管理台发布台全部保留（同 automation 撤法：撤入口、留能力）。 -->
       <LocaleSwitch />
       <button
         class="rounded-md border border-black/20 text-sm px-2.5 py-1 hover:bg-black/5"

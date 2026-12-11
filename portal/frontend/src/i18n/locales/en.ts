@@ -145,8 +145,6 @@ export const en = {
     whoNoFde: '{login} ({role})',
     cwdCopyTitle: '{cwd} (click to copy)',
     toLatest: '↓ Latest',
-    // issue #595: header entry to the capability market (views/MarketView.vue, route #/market).
-    marketEntry: 'Market',
     resizeSidebar: 'Resize sidebar',
     // issue #816 step 3+6: fold bar / expand panel / right rail. Chrome text lives here; the range
     // (「第 7–12 轮」) and the headline half are **data-derived** strings in lib/foldIndex — one spelling
