@@ -778,25 +778,25 @@ was added, doing a "bucket × device" bucketed query on this table (`GROUP BY 1,
 served as `series.disks[]` in `docs/api/portal.md` §4.20 ⇒ this table went from "written but never read" to **having a historical read surface** (the window and the bucket width are
 exactly the same pair of parameters as the main-series query of §1.34; the two charts share one time axis).
 
-### 1.36 `fde_onboarding` — FDE 开户编排状态（issue #111，migration 0012）
+### 1.36 `fde_onboarding` — FDE onboarding orchestration state (issue #111, migration 0012)
 
-**用途**：一次 FDE 开户的分步进度落库（每 FDE 一行，主键即 `fde_id`）。
-编排可中断可续，进程重启后照本表接着推。
+**Purpose**: the step-by-step progress of one FDE onboarding run persisted to the DB (one row per FDE, the primary key is `fde_id`).
+The orchestration is interruptible and resumable; after a process restart it keeps advancing according to this table.
 
-**列定义**：
+**Column definitions**:
 
-| 列 | 类型 | 约束 | 说明 |
+| Column | Type | Constraint | Notes |
 |---|---|---|---|
-| `fde_id` | `uuid` | `PRIMARY KEY`，`REFERENCES users(id) ON DELETE CASCADE` | 每 FDE 一行，与 `users` 同生共死 |
-| `state` | `text` | `NOT NULL DEFAULT 'pending'`，`CHECK (state IN ('pending','running','awaiting_credential','done','failed'))` | 编排状态机（见下） |
-| `steps` | `jsonb` | `NOT NULL DEFAULT '{}'` | 各步进度快照 |
-| `last_error` | `text` | 可空 | 最近一次失败原因 |
-| `attempt` | `int` | `NOT NULL DEFAULT 0` | 重试次数 |
-| `created_at` / `updated_at` | `timestamptz` | `NOT NULL DEFAULT now()` | 建 / 更时刻 |
+| `fde_id` | `uuid` | `PRIMARY KEY`, `REFERENCES users(id) ON DELETE CASCADE` | one row per FDE, living and dying with `users` |
+| `state` | `text` | `NOT NULL DEFAULT 'pending'`, `CHECK (state IN ('pending','running','awaiting_credential','done','failed'))` | the orchestration state machine (see below) |
+| `steps` | `jsonb` | `NOT NULL DEFAULT '{}'` | a snapshot of each step's progress |
+| `last_error` | `text` | nullable | the reason of the most recent failure |
+| `attempt` | `int` | `NOT NULL DEFAULT 0` | retry count |
+| `created_at` / `updated_at` | `timestamptz` | `NOT NULL DEFAULT now()` | creation / update time |
 
-**值域 / 状态机**：`state` 五值枚举由 `CHECK` 钉住（`pending` / `running` / `awaiting_credential` / `done` / `failed`）；典型推进 `pending → running → done`，失败 ⇒ `failed`，需人工写 PAT 时经 `awaiting_credential`——转换由应用层执行。
+**Value domain / state machine**: the five-value `state` enum is pinned by a `CHECK` (`pending` / `running` / `awaiting_credential` / `done` / `failed`); the typical progression is `pending → running → done`, failure ⇒ `failed`, and when a human has to write the PAT it goes through `awaiting_credential` — the transitions are enforced by the application layer.
 
-**谁写谁读**：写 = `portal/src/onboarding.js`（编排推进）；读 = `portal/src/admin.js`（管理台开户进度）。
+**Who writes, who reads**: write = `portal/src/onboarding.js` (orchestration advancement); read = `portal/src/admin.js` (admin-console onboarding progress).
 
 ### 1.37 `port_observations` — 容器端口占用观测（issue #246，migration 0022）
 
