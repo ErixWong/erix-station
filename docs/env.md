@@ -502,30 +502,30 @@ Note for the ops session: if the ops/agent session on the target environment is 
 | `TRAEFIK_STATIC_HOST` | **Replaces wholesale** the Traefik static configuration file (default `./traefik/traefik.yml`) | compose `:410` (the comment at `:400` records why it cannot go through a CLI override: in v3, with `--configFile`, the entryPoints inside the file override the CLI) | Parallel isolation stacks rely on it to swap in a static file that only changes the entry ports; fill it in wrong and the edge simply does not come up |
 | `ERIX_ARTIFACTS_ROOT_HOST` | The **host-side** path of the run terminal-state artifact volume (the in-container path is `ERIX_ARTIFACTS_ROOT`, assigned at compose `:194` — `:193` is only the comment line above it; the host mount source is at `:165`) | compose `:165`; already registered in the contract [`design/deploy-contract.md`](design/deploy-contract.md) §2.2 (this table had previously missed the host-side half) | Same family as `ERIX_USERSPACE_ROOT_HOST`: changing the host path leaves the in-container path alone; the artifact-loss surface = that directory getting cleared |
 
-### 10.7 台账名 vs 实现名：两类必须分开讲（#777 批 D2，261128 现验）
+### 10.7 Ledger names vs implementation names: the two kinds must be told apart (#777 batch D2, verified 261128)
 
-> 本表自称「deploy 变量一览（验收锚点）」，但里面**混着两类从来不是环境变量的台账名**：一类是文档自己起的名字（实现里没人读），一类是设计写了、实现没落地的旋钮。
-> 两类都**不删条目**（它们是台账），但必须标清「谁读它」，否则运维照本表填 `deploy/.env` 会填出一行空气。
-> 下面的计数全部用词边界（`grep -rw`），判定口径同 §10.6 判据。
+> This table calls itself “the deploy variable inventory (the acceptance anchor)”, but **two kinds of ledger names that were never environment variables are mixed into it**: one kind is names the documents invented themselves (nobody reads them in the implementation), the other is knobs the design specified but the implementation never landed.
+> For neither kind do we **delete the entry** (they are ledger records), but “who reads it” must be spelled out, otherwise an operator filling `deploy/.env` from this table fills in a row of air.
+> All counts below use word boundaries (`grep -rw`); the judging stance is the same as the criterion in §10.6.
 
-**类 I：文档台账名——实现里没有同名变量（不是「改过名」，是从来没这个 env）**
+**Class I: document ledger names — there is no variable of that name in the implementation (it is not “it was renamed”, this env never existed)**
 
-| 本文用的名字 | 词边界实测：compose / 代码命中 | 实现真正用的名字 |
+| The name this document uses | Word-boundary measurement: compose / code hits | The name the implementation really uses |
 |---|---|---|
-| `USER_SPACE_ROOT`（本文 §6 / §9 / §10 多处；条数别抄本行，`grep -cw USER_SPACE_ROOT docs/env.md` 现读） | compose **0** / 代码 **0** | 容器内路径：`ERIX_USERSPACE_ROOT`（`portal/src/config.js:331` 读，compose 以固定值写死）；宿主侧路径：`ERIX_USERSPACE_ROOT_HOST`（compose 插值 4 处）。⇒ 三个名字是**三层**（文档台账 / 容器内 / 宿主侧），不是新旧名 |
-| `DATA_ROOT`（本文 §6 / §9 / §10 多处；同上，现读） | compose **0** / 代码 **0** | 没有同名 env：各条 bind source 各自一根（pg = `STATION_DB_DIR`，边缘 = `TRAEFIK_STATIC_HOST` / `TRAEFIK_DYNAMIC_DIR_HOST`）。`DATA_ROOT` 只是**布局约定**（`<DATA_ROOT>/<名称>/`） |
-| `DB_DATA_DIR`（本文 §10 + 本小节多处） | compose **0** / 代码 **0** | `STATION_DB_DIR`（⇒ §10.6 类 D）——这一格此前是「文档起了个名，实现用了另一个名字」，不是「已改名」 |
-| `TRAEFIK_CONFIG_DIR`（§10 一行） | compose **0** / traefik.yml **0** / 代码 **0** | 无同名 env ⇒ **分类归类 II**（静态配置实挂 `${TRAEFIK_STATIC_HOST}`，见下表）；本行只登记「文档里出现过这个名字」 |
+| `USER_SPACE_ROOT` (many places in §6 / §9 / §10 of this document; do not copy the count from this row, read `grep -cw USER_SPACE_ROOT docs/env.md` now) | compose **0** / code **0** | The in-container path: `ERIX_USERSPACE_ROOT` (read at `portal/src/config.js:331`, compose hard-codes a fixed value); the host-side path: `ERIX_USERSPACE_ROOT_HOST` (4 compose interpolation sites). ⇒ The three names are **three layers** (document ledger / inside the container / host side), not an old name and a new name |
+| `DATA_ROOT` (many places in §6 / §9 / §10 of this document; same as above, read it now) | compose **0** / code **0** | There is no env of that name: each bind source has its own one (pg = `STATION_DB_DIR`, the edge = `TRAEFIK_STATIC_HOST` / `TRAEFIK_DYNAMIC_DIR_HOST`). `DATA_ROOT` is only a **layout convention** (`<DATA_ROOT>/<name>/`) |
+| `DB_DATA_DIR` (many places in §10 of this document and in this subsection) | compose **0** / code **0** | `STATION_DB_DIR` (⇒ §10.6 class D) — this cell used to read as “the document invented a name and the implementation used another one”, not as “it has been renamed” |
+| `TRAEFIK_CONFIG_DIR` (one line in §10) | compose **0** / traefik.yml **0** / code **0** | No env of that name ⇒ **classified as class II** (the static config is actually mounted as `${TRAEFIK_STATIC_HOST}`, see the table below); this row only registers “this name occurs in the documents” |
 
-**类 II：设计已写、实现未落地（部署面台账，不许当成现状）**
+**Class II: written in the design, not landed in the implementation (a deployment-side ledger entry, must not be taken as the current state)**
 
-| 项 | 本文位置 | 现验判据（命令） | 现状 |
+| Item | Where in this document | The criterion, verified now (command) | Current state |
 |---|---|---|---|
-| ACME / DNS-01 自动签发（`ACME_EMAIL`、`DNS_PROVIDER` + API token） | §2、§10、附录 A | `grep -n "certificatesResolvers\|acme" deploy/traefik/traefik.yml deploy/docker-compose.yml` ⇒ 只有 compose `:413` 那句「开发期无 acme.json」的注释 | ❌ **未落地**：本仓没有 `certificatesResolvers` 段，已落地的只有「证书由运维手放 + portal `tlsassets` 物化 `dynamic/tls.yml`」（§2 的 2026-11-05 修订已记，本行只补判据） |
-| 分层防火墙（`FIREWALL_ENABLED`、`FIREWALL_RULES_PATH`/`rules.v4`） | §5.3、§10 | `grep -rn "firewall\|rules\.v4\|nft" deploy/docker-compose.yml deploy/traefik/traefik.yml portal/src runner` ⇒ **0 命中** | ❌ **未落地**：§5.3 是**模型**（规则怎么生成），仓库里既没有写 `rules.v4` 的代码，compose 也没挂 `firewall/` 目录；deploy-contract §2.2 的 portal 卷 ③ 也标着「接入防火墙时启用」⇒ 部署时要按 §5.3 手工落规则，平台不会替你落 |
+| ACME / DNS-01 automatic issuance (`ACME_EMAIL`, `DNS_PROVIDER` + API token) | §2, §10, Appendix A | `grep -n "certificatesResolvers\|acme" deploy/traefik/traefik.yml deploy/docker-compose.yml` ⇒ only that comment at compose `:413` saying “no acme.json during development” | ❌ **Not landed**: this repository has no `certificatesResolvers` section, and what has actually landed is only “certificates are placed by hand by the operator + portal `tlsassets` materialises `dynamic/tls.yml`” (already recorded in the 2026-11-05 revision of §2; this row only adds the criterion) |
+| Layered firewall (`FIREWALL_ENABLED`, `FIREWALL_RULES_PATH`/`rules.v4`) | §5.3, §10 | `grep -rn "firewall\|rules\.v4\|nft" deploy/docker-compose.yml deploy/traefik/traefik.yml portal/src runner` ⇒ **0 hits** | ❌ **Not landed**: §5.3 is a **model** (how the rules get generated); the repository has neither code that writes `rules.v4`, nor does compose mount a `firewall/` directory; portal volume ③ in deploy-contract §2.2 is also marked “enables when the firewall is wired in” ⇒ at deployment time the rules have to be applied by hand per §5.3, the platform will not do it for you |
 
-| Traefik 静态配置目录可换（`TRAEFIK_CONFIG_DIR`） | §10 | `grep -rn "TRAEFIK_CONFIG_DIR" deploy portal runner` ⇒ **0** | **未落地**：静态配置是**单文件** bind（`${TRAEFIK_STATIC_HOST:-./traefik/traefik.yml}` → `/etc/traefik/traefik.yml`），不是「目录可换」 |
-> 两类的共同纪律：**条目留着**（它们是「欠的账」，删了就等于账没了），但**取值列不许写成已落地的事实**；要推进就另单做，不许拿「本表已有这一行」当现状。
+| The Traefik static configuration directory is switchable (`TRAEFIK_CONFIG_DIR`) | §10 | `grep -rn "TRAEFIK_CONFIG_DIR" deploy portal runner` ⇒ **0** | **Not landed**: the static config is a **single-file** bind (`${TRAEFIK_STATIC_HOST:-./traefik/traefik.yml}` → `/etc/traefik/traefik.yml`), not “a switchable directory” |
+> The discipline shared by both kinds: **the entries stay** (they are outstanding accounts; deleting them means the account is gone), but **the value column must not state them as facts that have landed**; to push one forward, open a separate ticket, and “this row already exists in the table” is not allowed as the current state.
 
 ---
 
