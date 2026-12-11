@@ -156,13 +156,17 @@ onMounted(async () => {
   previousFocus = document.activeElement;
   await nextTick();
   panelEl.value?.focus();
-  if (channel.value === 'native-json') await loadJson();
-  else if (channel.value === 'native-office' || channel.value === 'native-zip') {
-    // #795：字节由子组件自己加载（含 20MB 上限判定），这里**不发任何请求**，只收掉加载态。
+  if (channel.value === 'native-json') {
+    // #1044 三轮复审反例：这里的 loading 收尾也必须按序号判——A 还悬着时用户切到 B，
+    // A 的迟到响应会被丢弃，但若末尾无条件 `loading = false`，B 还在加载时转圈就消失了。
+    const mountSeq = loadSeq + 1; // loadJson 内部会再 ++，这里预判本次序号
+    await loadJson();
+    if (mountSeq === loadSeq) loading.value = false;
+  } else {
+    // native-office / native-zip：字节由子组件自己加载（含 20MB 上限判定），这里不发请求；
+    // native-stream / other：媒体元素自加载 / 只给下载。这些通道不涉及请求序号，直接收掉加载态。
     loading.value = false;
   }
-  // native-stream / other 不发请求：媒体元素自加载；other 只给下载。
-  loading.value = false;
 });
 onUnmounted(() => {
   // 还原滚动锁（只在锁过时），并把焦点归还触发按钮；元素已不可连接时跳过（切目录会卸载它）。

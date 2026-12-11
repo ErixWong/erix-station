@@ -741,3 +741,35 @@ describe('FilePreviewPanel 复审补丁（#1044 二轮）', () => {
     wrapper.unmount();
   });
 });
+
+describe('FilePreviewPanel 三轮复审：挂载请求的 loading 收尾（#1044）', () => {
+  it('首次请求迟到返回时，不许把「后一次请求仍在加载」的转圈清掉', async () => {
+    // 反例：onMounted 末尾无条件 loading=false。A 悬着 → 切到 B（B 也在飞）→ A 迟到返回
+    // 被序号丢弃，但末尾那句仍执行 ⇒ 转圈消失、正文空白，看着像「空文件」。
+    let resolveA: ((r: Response) => void) | undefined;
+    let resolveB: ((r: Response) => void) | undefined;
+    vi.stubGlobal('fetch', vi.fn((url: string) => new Promise<Response>((res) => {
+      if (String(url).includes('a.txt')) resolveA = res; else resolveB = res;
+    })));
+    const wrapper = mount(FilePreviewPanel, {
+      props: { cwd: '~/projects/demo', path: 'a.txt' },
+      global: { plugins: [i18n] },
+      attachTo: document.body,
+    });
+    await flushPromises();
+    await wrapper.setProps({ path: 'b.txt' }); // B 也开始请求，仍在加载
+    await flushPromises();
+
+    resolveA!(okFile('text', 'AAA', 'a.txt')); // A 迟到
+    await tick();
+    // B 还没回 ⇒ 必须仍显示加载态，且不许出现 A 的内容
+    expect(wrapper.text()).toContain('加载中');
+    expect(wrapper.text()).not.toContain('AAA');
+
+    resolveB!(okFile('text', 'BBB', 'b.txt'));
+    await tick();
+    expect(bodyText(wrapper)).toBe('BBB');
+    expect(wrapper.text()).not.toContain('加载中');
+    wrapper.unmount();
+  });
+});
