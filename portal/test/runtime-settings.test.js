@@ -2420,6 +2420,9 @@ test('RS-29 第二格的 hint：registry 登记了才进 DTO，没登记的那�
 test('RS-30 文档契约在场：§4.21 那一小节 + env 那一行 + 它点名的三条判据真的存在', () => {
   const apiDoc = fs.readFileSync(new URL('../../docs/api/portal.md', import.meta.url), 'utf8');
   const envDoc = fs.readFileSync(new URL('../../docs/env.md', import.meta.url), 'utf8');
+  // #1027：docs/env.md 已转英文 ⇒ 中文关键词钉在 ZH 镜像、英文关键词钉在英文正文（两条都是字面锁）。
+  // ⚠ check:doc-lang-pairs 只证「两份成对且顶部互指」，不证正文对齐；正文对齐靠下面这两条字面锁 + 人读。
+  const envZhDoc = fs.readFileSync(new URL('../../docs/env.zh.md', import.meta.url), 'utf8');
   const offFile = fs.readFileSync(new URL('./offboarding.test.js', import.meta.url), 'utf8');
 
   // ① §4.21 里那一小节在，且两个方向都写到了（只写一个方向 = 契约还是半个）。
@@ -2441,13 +2444,15 @@ test('RS-30 文档契约在场：§4.21 那一小节 + env 那一行 + 它点名
 
   // ③ env 那一行同步（运维只看 env 口径表也必须看到「停清理 ≠ 撤销已排期限」），
   //    且它与 registry 的 hint 用的是同一个关键词 ⇒ 两处文案不许各说一套。
-  assert.match(envDoc, /关掉清理 ≠ 取消已排定的删除/,
-    'docs/env.md 的 ERIX_WORKSPACE_RETENTION_DAYS 行必须同步这一句');
+  assert.match(envZhDoc, /关掉清理 ≠ 取消已排定的删除/,
+    'docs/env.zh.md 的 ERIX_WORKSPACE_RETENTION_DAYS 行必须同步这一句');
+  assert.match(envDoc, /Turning the cleanup off ≠ cancelling an already scheduled deletion/,
+    'docs/env.md（英文正文）那一行必须同步同一件事的英文口径');
   assert.match(envDoc, /§4\.21/, 'env 那一行要给出契约的落点（否则它只是第二份没有出处的口径）');
   assert.ok(
     WORKSPACE_RETENTION_HINT.includes('不会取消已排定的删除')
-      && envDoc.includes('取消已排定的删除') && section.includes('取消已排定的删除'),
-    'hint / env 行 / §4.21 三处必须说同一件事（关键词漂开 = 有人在偷偷改其中一处的口径）',
+      && envZhDoc.includes('取消已排定的删除') && section.includes('取消已排定的删除'),
+    'hint / env 镜像行 / §4.21 三处必须说同一件事（关键词漂开 = 有人在偷偷改其中一处的口径）',
   );
 });
 
