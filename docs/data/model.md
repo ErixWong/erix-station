@@ -1213,23 +1213,23 @@ Primary key: `PRIMARY KEY (transcript_key, dedup_key)`.
 ### 2.6 `fde_networks.state`
 
 ```
- onboarding 分配子网（写 fde_networks + docker network create）
+ onboarding allocates the subnet (writes fde_networks + docker network create)
         │
-   ┌────▼─────┐  容器起好/首次可达（reconciler 观测）   ┌────────┐
+   ┌────▼─────┐  container up / first reachable (observed by the reconciler)   ┌────────┐
    │ allocated│ ─────────────────────────────────────▶ │ active │
    └────┬─────┘                                       └───┬────┘
-        │        offboarding 回收子网（state→released + released_at） │
+        │        offboarding reclaims the subnet (state→released + released_at) │
         └───────────────────────────────────────────────┘
                                         ┌──▼──────┐
-                                        │ released│（released_at 必填；块可复用）
+                                        │ released│ (released_at required; the block is reusable)
                                         └─────────┘
 ```
 
-| 状态 | 产生方 | 消费方 |
+| State | Producer | Consumer |
 |---|---|---|
-| `allocated` | portal/reconciler：onboarding 分配子网（DB 写行 + `docker network create --subnet`） | reconciler：建网 + 起容器；IPAM：该 subnet 被占用（`UNIQUE(subnet)` 挡并发） |
-| `active` | reconciler：容器已起、网络可达（观测到容器接入） | 连通矩阵/对账：视为在役网络 |
-| `released`（终态） | portal/reconciler：offboarding **先吊销 token + 释放网段（同事务，审计 #34 F-B）** → 停容器 → 删网络 | IPAM：块可复用（复用前先腾出该行，见 §1.17）；对账：不再有对应 docker 网络 |
+| `allocated` | portal/reconciler: onboarding allocates the subnet (DB row write + `docker network create --subnet`) | reconciler: builds the network + starts the container; IPAM: this subnet is taken (`UNIQUE(subnet)` blocks concurrency) |
+| `active` | reconciler: the container is up and the network reachable (the container attaching is observed) | the connectivity matrix / reconciliation: treated as an in-service network |
+| `released` (terminal state) | portal/reconciler: offboarding **first revokes the token + releases the network block (same transaction, audit #34 F-B)** → stops the container → deletes the network | IPAM: the block is reusable (free this row up before reuse, see §1.17); reconciliation: there is no longer a corresponding docker network |
 
 ### 2.7 `fde_llm_bindings.state`
 
