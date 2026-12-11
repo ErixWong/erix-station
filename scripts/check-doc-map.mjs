@@ -3,14 +3,15 @@
 // 文档地图登记闸（工单 261211-03 / issue #1025，父单 #1024）。
 // 为什么存在：仓库里长出一份没进 `docs/README.md` 的 md = 少一个入口，读者只能靠 grep 找它。
 // ⚠ 上一轮审计的坑：把「basename 出现在地图文本里」当登记口径——地图里有 `../README.md` 这种链接，
-//   于是所有 `*/README.md` 全被放过。本闸因此只认**窄口径**（见下三条登记形态），basename 只在
-//   「全仓唯一」时才当兜底。
+//   于是所有 `*/README.md` 全被放过。本闸因此只认**窄口径**（见下三条登记形态），**没有 basename 兜底**
+//   （#1032 评审收紧：「正文里顺带提一句文件名」不是登记，那种口径会把「没登记的文档」报成绿；
+//    收紧时现验过真仓库有 **0 份**依赖兜底 ⇒ 收紧不产生新红）。
 // 口径（只查形状，不审语义——内容对不对是人的事）：
 //   1) tracked `*.md`（豁免 `docs/README.md` 自身）必须被地图登记，登记形态：
 //      (a) markdown 链接目标（相对 `docs/` 解析，忽略协议与 `#锚点`）；
 //      (b) 反引号内的 `*.md` 字面（同时按仓库根与按 `docs/` 两种基准解析）；
 //      (c) 反引号内的 `某目录/` 字面 ⇒ 展开成 `<目录>/README.md`（同上两种基准）。
-//   2) 兜底：仅当 basename 在全仓 tracked `*.md` 中**唯一**时，才允许「地图正文出现该 basename」。
+//   2) 登记**只有上面三种形态**；「正文里出现了文件名」不算登记（那种提法可能是在说另一件事）。
 //   3) 附加：仓库根 `README.md` 不许引用「地图表格里状态列含 📌 的行」指向的 md——
 //      把某日快照当门面依据就是漂移（快照的值是当时的值）。
 // 输出：逐条点名（`RED <label>: …`）+ 最后一行 verdict（含计数），风格照 scripts/check-doc-portable.mjs。
@@ -133,7 +134,7 @@ function main() {
   const mapText = readFileSync(mapPath, 'utf8');
   const registered = registeredSet(mapText);
 
-  // 兜底用的 basename 唯一性（全仓 tracked *.md）
+  // 报错信息要给出「全仓同名的 md 有几份」：同名多份通常意味着链接写错了目标
   /** @type {Map<string, number>} */
   const baseCount = new Map();
   for (const rel of tracked) {
@@ -146,8 +147,7 @@ function main() {
     if (rel === MAP_REL) continue; // 地图自己不登记自己
     if (registered.has(rel)) { hits++; continue; }
     const base = path.posix.basename(rel);
-    if ((baseCount.get(base) ?? 0) === 1 && mapText.includes(base)) { hits++; continue; }
-    reds.push(`RED not-registered: ${rel} —— 未被 ${MAP_REL} 登记（链接 / 反引号 md 字面 / \`目录/\` 展开 都没命中；basename 兜底也不成立：全仓同名的 md 有 ${baseCount.get(base) ?? 0} 份）`);
+    reds.push(`RED not-registered: ${rel} —— 未被 ${MAP_REL} 登记（链接 / 反引号 md 字面 / \`目录/\` 展开 三种形态都没命中；正文里提到不算登记；全仓同名的 md 有 ${baseCount.get(base) ?? 0} 份）`);
   }
 
   // 附加检查：门面的 README.md 不许引用快照行指向的文档

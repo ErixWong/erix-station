@@ -6,10 +6,11 @@
 // 口径：
 //   1) 白名单在下面写死；每条 `X.md` 必须存在同目录的 `<base>.zh.md`。
 //   2) 英文文件本身不存在也判红（改名绕过的症状就是「白名单里的名字没了」）。
-//   3) 切换行的机器验证：英文文件正文必须出现其镜像的 basename 字面（`README.zh.md`），
-//      中文文件正文必须出现英文文件的 basename 字面（`README.md`）。
-//      ⚠ 这个判断是安全的：`README.md` **不是** `README.zh.md` 的子串，所以「中文文件含 README.md
-//      字面」不会被它自己的文件名蒙过去。
+//   3) 切换行的机器验证：对方文件的 basename 字面必须出现在**顶部区**（第一个二级标题之前）。
+//      ⚠ 不收紧到顶部区就丠乎实：门面 README 的目录表里本来就写着 `README.zh.md`，中文侧正文也会
+//      自然地提到 `README.md` ⇒ 全文 `includes` 会把「顶部切换行被删了」报成绿（#1032 评审指出）。
+//      ⚠ 这个判断仍是安全的：`README.md` **不是** `README.zh.md` 的子串，所以中文侧不会被它自己的
+//      文件名蒙过去。
 // 输出：逐条 `RED <label>: …` + 最后一行 verdict（含计数），风格照 scripts/check-doc-portable.mjs。
 import { readFileSync, existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
@@ -37,6 +38,16 @@ function read(rel) {
   return existsSync(p) ? readFileSync(p, 'utf8') : null;
 }
 
+/** 顶部区 = 第一个二级标题之前的正文。语言切换行必须在这里，正文里顺带提到对方不算。 */
+function headRegion(text) {
+  const head = [];
+  for (const line of text.split('\n')) {
+    if (/^##\s/.test(line)) break;
+    head.push(line);
+  }
+  return head.join('\n');
+}
+
 function main() {
   /** @type {string[]} */
   const reds = [];
@@ -55,16 +66,18 @@ function main() {
     if (zhText === null) {
       reds.push(`RED missing-zh: ${zhRel} 不存在（${enRel} 的中文镜像，同目录同名 + .zh.md）`);
     }
-    // 3) 语言切换行：两边都要点名对方（按 basename 字面查，切换行里必然出现）
+    // 3) 语言切换行：两边都要在**顶部区**点名对方（#1032 评审：全文 includes 不承重）
     const zhBase = path.posix.basename(zhRel);
     const enBase = path.posix.basename(enRel);
-    if (enText !== null && !enText.includes(zhBase)) {
-      reds.push(`RED switch-en: ${enRel} 正文没有「${zhBase}」字面——顶部语言切换行缺失或写法不对`);
+    const enHead = enText === null ? '' : headRegion(enText);
+    const zhHead = zhText === null ? '' : headRegion(zhText);
+    if (enText !== null && !enHead.includes(zhBase)) {
+      reds.push(`RED switch-en: ${enRel} 顶部区（第一个 ## 之前）没有「${zhBase}」字面——顶部语言切换行缺失或位置不对`);
     }
-    if (zhText !== null && !zhText.includes(enBase)) {
-      reds.push(`RED switch-zh: ${zhRel} 正文没有「${enBase}」字面——顶部语言切换行缺失或写法不对`);
+    if (zhText !== null && !zhHead.includes(enBase)) {
+      reds.push(`RED switch-zh: ${zhRel} 顶部区（第一个 ## 之前）没有「${enBase}」字面——顶部语言切换行缺失或位置不对`);
     }
-    if (enText !== null && zhText !== null && enText.includes(zhBase) && zhText.includes(enBase)) pairs++;
+    if (enText !== null && zhText !== null && enHead.includes(zhBase) && zhHead.includes(enBase)) pairs++;
   }
 
   const summary = `白名单 ${PAIR_WHITELIST.length} 对 / 成对且互相点名 ${pairs} 对`;

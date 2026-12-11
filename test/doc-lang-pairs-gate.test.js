@@ -98,7 +98,7 @@ test('红例 3：英文文件缺语言切换行（正文没有镜像 basename �
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const r = runCapture(dir);
   assert.equal(r.rc, 1, `切换行缺失却 exit 0：\n${r.out}`);
-  assert.match(r.out, /^RED switch-en: README\.md 正文没有「README\.zh\.md」字面/m);
+  assert.match(r.out, /^RED switch-en: README\.md 顶部区（第一个 ## 之前）没有「README\.zh\.md」字面/m);
 });
 
 test('红例 4：中文镜像缺语言切换行（正文没有英文文件名）', (t) => {
@@ -108,5 +108,32 @@ test('红例 4：中文镜像缺语言切换行（正文没有英文文件名）
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const r = runCapture(dir);
   assert.equal(r.rc, 1, `中文侧切换行缺失却 exit 0：\n${r.out}`);
-  assert.match(r.out, /^RED switch-zh: docs\/README\.zh\.md 正文没有「README\.md」字面/m);
+  assert.match(r.out, /^RED switch-zh: docs\/README\.zh\.md 顶部区（第一个 ## 之前）没有「README\.md」字面/m);
+});
+
+test('红例 5：删掉顶部切换行、但正文仍然提到对方文件名 ⇒ 必须红（#1032 评审：全文 includes 不承重）', (t) => {
+  const dir = makeFixture({
+    files: {
+      ...GREEN_FILES,
+      // 顶部区（第一个 ## 之前）已经没有 README.zh.md，但目录表那一行仍然列它。
+      'README.md': '# English\n\n> 顶部没有切换行了。\n\n## Layout\n\n| `README.zh.md` | the Chinese mirror |\n',
+    },
+  });
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const r = runCapture(dir);
+  assert.equal(r.rc, 1, `顶部切换行被删却仍 exit 0：\n${r.out}`);
+  assert.match(r.out, /^RED switch-en: README\.md 顶部区（第一个 ## 之前）没有「README\.zh\.md」字面/m);
+});
+
+test('红例 6：切换行存在但被挤到正文（第一个 ## 之后）⇒ 同样红', (t) => {
+  const dir = makeFixture({
+    files: {
+      ...GREEN_FILES,
+      'docs/README.zh.md': '# 文档地图（中文）\n\n## 一、现有文档\n\n> **语言：** [English](README.md) · 简体中文\n',
+    },
+  });
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const r = runCapture(dir);
+  assert.equal(r.rc, 1, `切换行不在顶部区却仍算通过：\n${r.out}`);
+  assert.match(r.out, /^RED switch-zh: docs\/README\.zh\.md 顶部区/m);
 });

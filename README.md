@@ -27,7 +27,8 @@ in [`docs/charts.en.md`](docs/charts.en.md) and reused everywhere else.
 ## Repository layout
 
 The top level is exactly `.github/ deploy/ docs/ portal/ runner/ scripts/ test/` plus the root
-files (`README.md`, `README.zh.md`, `AGENTS.md`, `package.json`, `package-lock.json`).
+files (`README.md`, `README.zh.md`, `AGENTS.md`, `package.json`, `package-lock.json`, `.dockerignore`,
+`.gitignore`, `.mcp.json`).
 
 | Path | Contents |
 |---|---|

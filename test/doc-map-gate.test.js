@@ -71,7 +71,9 @@ function makeFixture(spec = {}) {
   }
   const git = (/** @type {string[]} */ args) => execFileSync('git', args, { cwd: dir, encoding: 'utf8' });
   git(['init', '-q']);
-  git(['add', '-A']);
+  // `-f`：夹具里的 md 必须真的进跟踪清单，否则机器上若有全局忽略规则（core.excludesFile）
+  // 命中 `*.md` 就会「文件不存在」⇒ 闸假红（#1032 评审指出的环境依赖）。
+  git(['add', '-A', '-f']);
   return dir;
 }
 
@@ -118,17 +120,18 @@ test('红例 2：basename 兜底只在唯一时成立——两份 */README.md �
   assert.match(r.out, /全仓同名的 md 有 4 份/);
 });
 
-test('绿例 2：basename 唯一时「正文出现该 basename」的兜底要成立', (t) => {
+test('红例 2：basename 唯一也不能靠「正文提一句」过关——那不算登记', (t) => {
   const files = {
     ...GREEN_FILES,
-    'docs/solo.md': '# Solo\n\n只靠正文点名登记。\n',
-    'docs/README.md': `${GREEN_MAP}\n另见 solo.md（唯一 basename，走兜底）。\n`,
+    'docs/solo.md': '# Solo\n\n只在正文被提过，没建链接。\n',
+    'docs/README.md': `${GREEN_MAP}\n另见 solo.md（唯一 basename，但正文提到不是登记）。\n`,
   };
   const dir = makeFixture({ files });
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const r = runCapture(dir);
-  assert.equal(r.rc, 0, `唯一 basename 兜底没生效：\n${r.out}`);
-  assert.match(r.out, /VERDICT ok/);
+  assert.equal(r.rc, 1, `正文提到就算登记了（闸不承重）：\n${r.out}`);
+  assert.match(r.out, /^RED not-registered: docs\/solo\.md/m);
+  assert.match(r.out, /正文里提到不算登记/m);
 });
 
 test('红例 3：根 README.md 引用状态列含 📌 的快照文档必须被抓', (t) => {
