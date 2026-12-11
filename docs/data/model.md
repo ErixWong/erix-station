@@ -860,33 +860,33 @@ Primary key: `PRIMARY KEY (kind, ext, day)`.
 
 **Who writes, who reads**: write = `portal/src/upload-settings.js` (changed from the admin console); read = `portal/src/http.js` / `portal/src/config.js` (upload validation reads the limit).
 
-### 1.40 `notifications` — 宏事件通知（铃铛）（issue #526，migration 0037）
+### 1.40 `notifications` — macro-event notifications (bell) (issue #526, migration 0037)
 
-**用途**：宏事件「谁该被通知、读没读」的落库；面板铃铛与模板软删判定都读它。
+**Purpose**: the persisted record of macro events' "who should be notified, and whether they read it"; both the panel bell and the template soft-delete decision read it.
 
-**列定义**：
+**Column definitions**:
 
-| 列 | 类型 | 约束 | 说明 |
+| Column | Type | Constraint | Notes |
 |---|---|---|---|
-| `id` | `VARCHAR(32)` | `PRIMARY KEY` | 站内短 id，应用侧生成（见 `notifications.js`） |
-| `user_id` | `uuid` | `NOT NULL REFERENCES users(id)` | 收件人 |
-| `macro_run_id` | `uuid` | `REFERENCES macro_runs(id) ON DELETE SET NULL` | 关联的宏执行 |
-| `severity` | `text` | `NOT NULL DEFAULT 'info' CHECK (severity IN ('info', 'error'))` | 严重级 |
-| `title` | `text` | `NOT NULL CHECK (btrim(title) <> '')` | 标题（不许空白）。**入库的成品句子 = 回退面**：新行同时带下面两列，老行只有这一列 ⇒ 读侧照旧原样显示 |
-| `title_key` | `text` | 可空（迁移 `0049`，issue #850） | 标题的 **i18n 键**（例 `notifications.macroExpired`），不是成品句子——写侧常常是**调度器**（没有人、没有请求、没有语言）。`NULL` = 「这条没键，请照旧用 `title`」。值域（键必须在前端 locales 登记）是**策略**，由读侧 `te()` 兜底挡，不写 DB CHECK（同 `0048` 分层） |
-| `title_params` | `jsonb` | 可空（迁移 `0049`，issue #850） | 填 `title_key` 里占位符的参数（例 `{"name":"每日巡检"}`）。只在有键时有意义；无参数（如 `notifications.reviewUnavailable`）⇒ `NULL` |
-| `body` | `text` | `NOT NULL DEFAULT ''` | 正文 |
-| `read_at` | `timestamptz` | 可空 | `NULL` = 未读；已读时刻应用侧写 |
-| `created_at` | `timestamptz` | `NOT NULL` | 生成时刻（应用侧写，无默认） |
+| `id` | `VARCHAR(32)` | `PRIMARY KEY` | site-internal short id, generated on the application side (see `notifications.js`) |
+| `user_id` | `uuid` | `NOT NULL REFERENCES users(id)` | the recipient |
+| `macro_run_id` | `uuid` | `REFERENCES macro_runs(id) ON DELETE SET NULL` | the associated macro run |
+| `severity` | `text` | `NOT NULL DEFAULT 'info' CHECK (severity IN ('info', 'error'))` | severity level |
+| `title` | `text` | `NOT NULL CHECK (btrim(title) <> '')` | the title (whitespace-only is not allowed). **The finished sentence stored in the DB = the fallback surface**: a new row also carries the two columns below, an old row has only this one ⇒ the read side displays it verbatim as before |
+| `title_key` | `text` | nullable (migration `0049`, issue #850) | the title's **i18n key** (example: `notifications.macroExpired`), not a finished sentence — the writer is often **the scheduler** (no person, no request, no language). `NULL` = "this row has no key, please keep using `title`". The value domain (keys must be registered in the frontend locales) is **policy**, caught by the read side's `te()` fallback; no DB CHECK is written for it (same layering as `0048`) |
+| `title_params` | `jsonb` | nullable (migration `0049`, issue #850) | the parameters that fill the placeholders inside `title_key` (example: `{"name":"Daily inspection"}`). Only meaningful when a key exists; no parameters (e.g. `notifications.reviewUnavailable`) ⇒ `NULL` |
+| `body` | `text` | `NOT NULL DEFAULT ''` | the body text |
+| `read_at` | `timestamptz` | nullable | `NULL` = unread; the read time is written on the application side |
+| `created_at` | `timestamptz` | `NOT NULL` | generation time (written on the application side, no default) |
 
-索引：`(user_id, created_at DESC)`（翻页主路径）+ partial `(user_id) WHERE read_at IS NULL`（未读计数）。
+Indexes: `(user_id, created_at DESC)` (the main pagination path) + a partial `(user_id) WHERE read_at IS NULL` (the unread count).
 
-**值域 / 状态机**：`severity ∈ {info, error}`；`read_at` `NULL`=未读 / 非 `NULL`=已读（两态）。⚠ 表与读侧 API 已落地，**不等于通知调度 / 派发全量实现**。
+**Value domain / state machine**: `severity ∈ {info, error}`; `read_at` `NULL` = unread / non-`NULL` = read (two states). ⚠ The table and the read-side API have landed, which does **not** mean notification scheduling / dispatch is fully implemented.
 
-**谁写谁读**：写 = 宏事件生成侧（`notifications.js` / `macroRoutes`）；读 = `portal/src/http.js`（`GET /api/notifications`、`/api/notifications/unread-count`、`/api/notifications/:id/read`）。
+**Who writes, who reads**: write = the macro-event generating side (`notifications.js` / `macroRoutes`); read = `portal/src/http.js` (`GET /api/notifications`, `/api/notifications/unread-count`, `/api/notifications/:id/read`).
 
-**标题的语言（#850）**：`title_key`/`title_params` 由**读侧按读者当前语言渲染**（`portal/frontend/src/components/MacroBell.vue`，
-键未登记则退回 `title`）；两列在 API 响应里**可选出现**（缺席就不带该键，不给 `null` 壳）⇒ 存量行为逐字不变。契约补记 ⇒ `docs/api/portal.md` §4.23。
+**The language of the title (#850)**: `title_key`/`title_params` are **rendered on the read side in the reader's current language** (`portal/frontend/src/components/MacroBell.vue`,
+and if a key is not registered it falls back to `title`); the two columns **may appear optionally** in the API response (when absent the key is simply not carried, no `null` shell) ⇒ existing behavior stays verbatim unchanged. Contract addendum ⇒ `docs/api/portal.md` §4.23.
 
 ### 1.41 `capability_items` — 能力市场条目（skill / mcp）（issue #595，migration 0039）
 
