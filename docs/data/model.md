@@ -377,20 +377,20 @@ Accounting rules are in §5 (⚠️ Q1/Q4). Structurally: `source` distinguishes
 
 `actor_id` is nullable (system actions / unauthenticated forward-auth decisions); forward-auth **writes on every decision, pass or fail** (portal.md §2.7) — "who looked at which port, when" (principle two). Every local-admin login/operation forces audit + alert (spec §7.1).
 
-### 1.16 `run_queue` — 任务队列（含租约）
+### 1.16 `run_queue` — task queue (with leases)
 
-派单 = **拉取**：agentd `POST /api/internal/claim` 长轮询（hold ≤30s ⚠️）+ portal 侧 NOTIFY/事件唤醒；push 优化 P2 后置（推荐倾向，⚠️ 待决策者确认，runner-integration §15-3）。claim / 续租 / 回收全由 portal 经 internal API 执行（D1'：容器不直连 DB）。
+Dispatch = **pull**: agentd long-polls `POST /api/internal/claim` (hold ≤30s ⚠️) plus portal-side NOTIFY/event wakeups; the push optimization is deferred to P2 (recommended inclination, ⚠️ awaits the decision-maker's confirmation, runner-integration §15-3). Claim / lease renewal / reclamation are all executed by portal through the internal API (D1': containers do not connect to the DB directly).
 
-| 关键字段 | 语义 |
+| Key field | Semantics |
 |---|---|
-| `container_id` | **入队时的派单目标容器实例**（历史路由快照，审计/对账用）。**领取资格不再按它过滤**（重建后容器实例 id 会变） |
-| `owner_container_id` | **当前租约持有者**容器实例（claim 时写，release / reaper 回收时清）。fencing 用 `owner_container_id` + `claim_token` |
-| `claim_token` | 本次认领凭证；run 级写请求带 `X-Claim-Token`、心跳 U4 逐 run 携带，re-claim 后旧 token 失效（`lease_lost`）——**双写防护**（runner-integration §4.2/§6.4） |
-| `lease_until` | 租约到期时刻（lease 90s ⚠️，随心跳续期）；过期允许 re-claim（认领 SQL 见 schema.sql §8 注释） |
-| `attempts` | 已发起的（re-）start 次数（**只在 claim 成功时 +1**；reaper 回 pending / U12 release 回 pending 均**不**递增，A1 定稿）；崩溃循环上限见 `max_attempts` |
-| `max_attempts` | 崩溃循环上限（默认 3，`CHECK max_attempts >= 1`）；`attempts >= max_attempts` 且再崩溃 → runs `failed`（`max_attempts_exceeded`） |
+| `container_id` | **the target container instance for dispatch at enqueue time** (a historical routing snapshot, for audit/reconciliation). **Claim eligibility no longer filters on it** (the container instance id changes after a rebuild) |
+| `owner_container_id` | the container instance **currently holding the lease** (written at claim, cleared on release / reaper reclamation). Fencing uses `owner_container_id` + `claim_token` |
+| `claim_token` | credential for this claim; run-level write requests carry `X-Claim-Token` and heartbeat U4 carries it per run; after a re-claim the old token is invalid (`lease_lost`) — **double-write protection** (runner-integration §4.2/§6.4) |
+| `lease_until` | when the lease expires (lease 90s ⚠️, renewed with heartbeats); expiry allows re-claim (the claim SQL is in the schema.sql §8 comments) |
+| `attempts` | number of (re-)starts already initiated (**+1 only when the claim succeeds**; returning to pending via the reaper or via U12 release does **not** increment, A1 settled); the crash-loop cap is `max_attempts` |
+| `max_attempts` | crash-loop cap (default 3, `CHECK max_attempts >= 1`); `attempts >= max_attempts` and another crash → the run goes `failed` (`max_attempts_exceeded`) |
 
-**领取资格（issue #8；A2 收紧）**：以**稳定 FDE 身份**（`user_id`，经 run → session → user 推导）为准，**不以容器实例 id** 为准——容器重建后新容器（同 user）天然可领取入队时派给旧容器的队列行；`owner_container_id` 记录当前持有者、`container_id` 保留入队时目标作审计快照。**认领同时要求 `runs.status IN ('queued','running')`**——`cancelling`（用户已 stop）与终态（`finished`/`failed`）绝不进入认领结果（A2）。`run_id UNIQUE`（一个 run 至多入队一次）；CHECK 强制 `claimed` 行必带 `claimed_at / lease_until / owner_container_id / claim_token`，另有 `CHECK (attempts <= max_attempts)`；状态机见 §2.4/§2.8。
+**Claim eligibility (issue #8; tightened by A2)**: based on the **stable FDE identity** (`user_id`, derived through run → session → user), **not on the container instance id** — after a container rebuild the new container (same user) can naturally claim queue rows that were dispatched at enqueue time to the old container; `owner_container_id` records the current holder while `container_id` keeps the enqueue-time target as an audit snapshot. **Claiming also requires `runs.status IN ('queued','running')`** — `cancelling` (the user already stopped it) and terminal states (`finished`/`failed`) never enter the claim result (A2). `run_id UNIQUE` (a run is enqueued at most once); a CHECK forces `claimed` rows to carry `claimed_at / lease_until / owner_container_id / claim_token`, plus `CHECK (attempts <= max_attempts)`; state machines in §2.4/§2.8.
 
 ### 1.17 `fde_networks` — FDE 网络注册表（IPAM 真相，H-B D-10）
 
