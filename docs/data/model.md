@@ -618,24 +618,24 @@ Writer = portal (issues the code at the first login step, resends per §2.3b); r
 
 Writer = the admin API (`GET/PUT /api/admin/mail/settings` + `POST /api/admin/mail/test`, delivered: `portal/src/mail-settings.js`, contract `docs/api/portal.md` §4.12; after landing in the DB it calls `mailerProvider.invalidate()` so the 60s cache drops immediately); reader = the portal login mail-send path (`mail-provider.js`, 60s TTL). Ops kill switch: `MAIL_TRANSPORT=disabled` (env) — when true, **this table is not read at all** and nothing is ever sent.
 
-### 1.32 `tls_certificates` — 管理台证书的审计/历史（issue #456，migration 0027）
+### 1.32 `tls_certificates` — admin-console certificate audit/history (issue #456, migration 0027)
 
-> 同上：来自增量迁移 `0027-tls-certificates.sql`；baseline 冻结、不回写 `schema.sql`。
+> Same as above: comes from the incremental migration `0027-tls-certificates.sql`; the baseline is frozen and is never written back to `schema.sql`.
 
-⚠ **本表不是真相源**：当前生效的证书是**盘上的文件**（`<TRAEFIK_DYNAMIC_DIR_HOST>/certs/tls.{crt,key}`），Traefik 只认文件。本表只回答「谁在什么时候装了什么」，用于历史与排查；与盘不一致时**以盘为准**（`GET /api/admin/tls` 就是读盘拼的 DTO）。
+⚠ **This table is not the source of truth**: the currently effective certificate is **the file on disk** (`<TRAEFIK_DYNAMIC_DIR_HOST>/certs/tls.{crt,key}`); Traefik only recognizes the file. This table only answers "who installed what, when", for history and troubleshooting; when it disagrees with disk, **disk wins** (`GET /api/admin/tls` is a DTO assembled by reading disk).
 
-**为什么私钥不在这里**：私钥只落盘（mode 600、属主 = Traefik 进程 uid），不进 DB / 日志 / 审计 / 响应（#456 红线）。所以本表**没有任何 PEM 列**（单测 `portal/test/migrations.test.js` 的 0027 用例逐列钉住）。
+**Why the private key is not here**: the private key lands only on disk (mode 600, owner = the Traefik process uid); it never enters the DB / logs / audit / responses (#456 red line). Therefore this table has **no PEM column at all** (the 0027 case in the unit test `portal/test/migrations.test.js` pins it column by column).
 
-| 关键字段 | 语义 |
+| Key field | Semantics |
 |---|---|
-| `subject_cn` / `sans` / `issuer_cn` | 叶子证书的主体 CN、SAN 里的 DNS 名（`text[]`）、签发者 CN。CN 可空（现代证书允许只有 SAN） |
-| `not_before` / `not_after` | 有效期（从证书里读，不是上传时刻） |
-| `fingerprint_sha256` | **冒号分隔大写**，与 Node `X509Certificate.fingerprint256` / `getPeerCertificate().fingerprint256` 同形 ⇒ 「盘上证书 == 真机握手 == 台账」三者可直接逐字符比对 |
-| `kind` | `'upload'`（上传/更新）\| `'rollback'`（回滚到 `certs/prev/`）。CHECK 钉住两态，别让第三种来源悄悄进来 |
-| `uploaded_by` | 操作的管理员（`ON DELETE SET NULL`：删用户要留历史行，也不能撞 FK） |
-| `uploaded_at` | 落台账时刻；索引 `tls_certificates_uploaded_at_idx (uploaded_at DESC)` 对「最近装了什么」 |
+| `subject_cn` / `sans` / `issuer_cn` | the leaf certificate's subject CN, the DNS names in the SAN (`text[]`), and the issuer CN. The CN is nullable (modern certificates may have only SANs) |
+| `not_before` / `not_after` | validity window (read from the certificate, not the upload time) |
+| `fingerprint_sha256` | **uppercase, colon-separated**, same shape as Node's `X509Certificate.fingerprint256` / `getPeerCertificate().fingerprint256` ⇒ "certificate on disk == real handshake == ledger" can be compared character by character |
+| `kind` | `'upload'` (upload/update) \| `'rollback'` (roll back to `certs/prev/`). A CHECK pins the two states; a third source must not sneak in |
+| `uploaded_by` | the admin who acted (`ON DELETE SET NULL`: deleting a user must keep the history rows, and must not trip the FK) |
+| `uploaded_at` | time recorded into the ledger; the index `tls_certificates_uploaded_at_idx (uploaded_at DESC)` serves "what was installed most recently" |
 
-写入方 = 管理台 API（`PUT /api/admin/tls` → `kind='upload'`；`POST /api/admin/tls/rollback` → `kind='rollback'`，`portal/src/tls-cert.js#recordCertificateRow`）；读取方 = 目前**只有运维/历史查询**（产品侧 GET 读盘，不读本表）。
+Writer = the admin API (`PUT /api/admin/tls` → `kind='upload'`; `POST /api/admin/tls/rollback` → `kind='rollback'`, `portal/src/tls-cert.js#recordCertificateRow`); readers = currently **ops/history queries only** (the product-side GET reads disk, not this table).
 
 ---
 
