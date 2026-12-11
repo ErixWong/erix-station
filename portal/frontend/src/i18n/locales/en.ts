@@ -2318,33 +2318,8 @@ export const en = {
   // ⚠ Raw enum values (`quiet_hours`, …) never reach the UI: the human mapping lives in
   // `lib/macroView.ts` (`skipMessageKey` / `verdictMessageKey`).
   macro: {
-    title: 'Watch log',
     loading: 'Loading…',
     loadFailed: 'Failed to load',
-    retry: 'Retry',
-    chip: {
-      enabled: 'Automation · {count} on',
-      none: 'Automation · none on',
-    },
-    config: {
-      title: 'Configure ▾',
-      intro: 'Checking a box applies immediately — no save button; runs already triggered are not rolled back.',
-      userScopeHint: 'Set up by an admin (user level, not subscribed per session)',
-      userScopeEnable: 'Enable',
-      userScopeEnabled: 'Enabled',
-      userScopeCancel: 'Unsubscribe',
-      userScopeChooseDir: 'Choose a directory to run in',
-    },
-    card: {
-      enabledCount: '{count} enabled',
-      lastEvaluated: 'last evaluated {at}',
-      notEvaluated: 'not evaluated yet',
-    },
-    health: {
-      stale: '⚠ last evaluation was {minutes} min ago, expected every {everySeconds}s (stale after {staleAfterSeconds}s) · macros may not be firing',
-      neverEvaluated: '⚠ these templates have never been evaluated · macros may not be firing',
-      nextStep: 'If it keeps not refreshing, ask an admin to check the executor.',
-    },
     filter: {
       template: 'Template',
       verdict: 'Verdict',
@@ -2418,28 +2393,6 @@ export const en = {
       at: 'Time',
       cwd: 'Directory',
       task: 'Task description',
-    },
-    action: {
-      regenerate: 'Regenerate',
-      stopRun: 'Stop run',
-      openSettings: 'Open settings',
-      refresh: 'Refresh',
-      close: 'Close',
-      back: 'Back',
-    },
-    detail: {
-      depth: 'depth {depth}',
-      noAction: 'Executed',
-    },
-    // `07` §15: per-run numbers are measured, the summary is marked as an estimate and collapsed by
-    // default; with no confirmed unit price we show tokens only and never a currency amount.
-    cost: {
-      tokens: 'tokens',
-      monthly: 'This month',
-      triggers: '{count} triggers in this session',
-      unknown: 'usage unknown',
-      estimateToggle: 'Estimate details',
-      estimateHint: 'estimate (unit price comes from the pricing config and may be off)',
     },
     // Business empty states per `07` §17.2 (technical states use `loading` / `loadFailed`).
     empty: {
@@ -2549,10 +2502,5 @@ export const en = {
     coachBlocked: 'Progress coach: stuck',
     coachEscalated: 'Progress coach: nudges hit the limit',
     coachDegraded: 'Progress coach: judging unavailable',
-  },
-  // `07` §21.4: a separate collapsed "Automation" group in the sidebar; sessions inside are read-only.
-  macroSidebar: {
-    group: 'Automation',
-    readOnlyHint: 'Macro sessions are read-only — you cannot send messages here',
   },
 } as const satisfies MessageSchema;

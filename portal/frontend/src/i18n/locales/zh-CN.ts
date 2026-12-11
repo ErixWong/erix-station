@@ -2305,34 +2305,8 @@ export const zhCN = {
   // 改名 = 双语同时改，容易漏一边）。⚠ 原文枚举（`quiet_hours` 等）**不进 UI**：
   // 人话对照在 `lib/macroView.ts` 的 `skipMessageKey` / `verdictMessageKey` 里映射。
   macro: {
-    title: '值守流水',
     loading: '加载中…',
     loadFailed: '加载失败',
-    retry: '重试',
-    chip: {
-      enabled: '自动化 · {count} 启用',
-      none: '自动化 · 未启用',
-    },
-    config: {
-      title: '配置 ▾',
-      intro: '勾选即生效，没有保存按钮；已触发的历史不回滚。',
-      userScopeHint: '由管理员代配（用户级，不在会话里订阅）',
-      // issue #623：`scope='user'` 模板（如定时任务）在顶栏可自己订阅——选一个 `~/projects/<name>` 目录即可。
-      userScopeEnable: '启用',
-      userScopeEnabled: '已启用',
-      userScopeCancel: '取消订阅',
-      userScopeChooseDir: '选择运行目录',
-    },
-    card: {
-      enabledCount: '{count} 个启用',
-      lastEvaluated: '上次评估 {at}',
-      notEvaluated: '尚未评估',
-    },
-    health: {
-      stale: '⚠ 上次评估在 {minutes} 分钟前，预期每 {everySeconds} 秒一次（超过 {staleAfterSeconds} 秒算陈旧）· 宏可能不生效',
-      neverEvaluated: '⚠ 这些模板还没被评估过 · 宏可能不生效',
-      nextStep: '持续不刷新请让管理员看执行器状态。',
-    },
     filter: {
       template: '模板',
       verdict: '判决',
@@ -2406,27 +2380,6 @@ export const zhCN = {
       at: '时刻',
       cwd: '目录',
       task: '任务描述',
-    },
-    action: {
-      regenerate: '重新生成',
-      stopRun: '停止 run',
-      openSettings: '打开设置',
-      refresh: '刷新',
-      close: '关闭',
-      back: '返回',
-    },
-    detail: {
-      depth: '深度 {depth}',
-      noAction: '已执行',
-    },
-    // `07` §15：逐条实测、汇总标「估算」且默认折叠；单价未定 ⇒ 只给 token 不给钱。
-    cost: {
-      tokens: 'token',
-      monthly: '本月',
-      triggers: '本会话 {count} 次触发',
-      unknown: '用量未知',
-      estimateToggle: '估算详情',
-      estimateHint: '估算（单价来自定价配置，可能不准）',
     },
     // `07` §17.2 的业务空态（技术态另走 `loading` / `loadFailed`）。
     empty: {
@@ -2530,11 +2483,6 @@ export const zhCN = {
     coachBlocked: '进度教练：卡住了',
     coachEscalated: '进度教练：督促到上限了',
     coachDegraded: '进度教练：判定不可用',
-  },
-  // `07` §21.4：侧栏单独分组「自动化」，默认折叠，组内会话**不允许发消息**。
-  macroSidebar: {
-    group: '自动化',
-    readOnlyHint: '宏会话只读，不能在这里发消息',
   },
 } as const;
 

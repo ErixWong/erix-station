@@ -175,6 +175,20 @@ describe('SidebarPanel · 三段布局（issue #92）', () => {
     expect(paneEls(w3).list.textContent).toContain('暂无会话');
   });
 
+  it('只有宏会话时：空态「暂无会话」仍出现且会话行为 0（issue #1043）', async () => {
+    // 回归：宏会话已从用户面撤下，但 store.sessions 仍含它们。
+    // 空态判定与列表必须共用同一份过滤后的集合，否则「全是宏会话」时空态与行会双双缺席。
+    const wrapper = await mountPanel({
+      dirs: [{ name: 'a', cwd: '~/projects/a', running_count: 0, queued_count: 0 }],
+      sessions: [
+        { id: 'm1', title: '宏会话1', origin: 'macro:t1' },
+        { id: 'm2', title: '宏会话2', origin: 'macro:t2' },
+      ],
+    });
+    expect(paneEls(wrapper).list.textContent).toContain('暂无会话');
+    expect(paneEls(wrapper).list.querySelectorAll('[data-session-row]').length).toBe(0);
+  });
+
   it('目录树面板在底部栈末位：末子元素 + shrink-0（透传合并到 DirectoryTree 根元素）', async () => {
     const wrapper = await mountPanel({
       dirs: [{ name: 'a', cwd: '~/projects/a', running_count: 0, queued_count: 0 }],

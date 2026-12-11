@@ -12,6 +12,7 @@ export interface PickerSession {
   cwd?: string | null;
   updated_at?: string;
   active_run_id?: string | null;
+  origin?: string | null;
 }
 
 /** 单次全量拉取的条数（后端 listSessions 上限 100）。 */
@@ -41,7 +42,9 @@ export function useSessionBrowser(opts: UseSessionBrowserOptions) {
       const data = await api<{ items: PickerSession[] }>(`/api/sessions?${p.toString()}`);
       if (mySeq !== reqSeq) return; // 旧请求：丢弃（竞态防护）
       error.value = null;
-      items.value = data.items;
+      // issue #1043：用户面不再展示宏会话（侧栏「自动化」分组已撤），但后端 `/api/sessions`
+      // 仍会返回它们；过滤放在数据层 ⇒ SessionPickerModal 的两个入口（侧栏 🔍、Ctrl/⌘+K）一次覆盖。
+      items.value = data.items.filter((x) => !String(x.origin ?? '').startsWith('macro:'));
     } catch (e) {
       if (mySeq !== reqSeq) return;
       error.value = e instanceof ApiError ? e.message : e instanceof Error ? e.message : String(e);
