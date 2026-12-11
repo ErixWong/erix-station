@@ -108,7 +108,7 @@ function main() {
     console.log(`${ok ? 'ok  ' : 'RED '} ${name}: ${detail}${ok || !hint ? '' : `\n      ↳ ${hint}`}`);
   };
 
-  // ① 手抄的当下断言（扫描面 = AGENTS.md + README.md；字节预算只管 AGENTS.md，反手抄正则两个都扫）
+  // ① 手抄的当下断言（扫描面 = AGENTS.md + README.md；字节预算只管 AGENTS.md，反手抄正则两个都扫）（#1026 英文形态）
   const scanFiles = [['AGENTS.md', agents], ['README.md', read(README)]];
   for (const b of BANNED) {
     const hits = [];

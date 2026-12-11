@@ -1,6 +1,6 @@
 > **语言：** [English](AGENTS.md) · 简体中文
 
-# erix-station — 项目 AGENTS.md
+# erix-station — 项目 AGENTS.md（中文镜像）
 
 > 项目特有规则；共享约定见 `~/projects/AGENTS.md`（全局）。本文件随仓库走。
 > 远程 `https://github.com/ErixWong/erix-station.git`（public）；**issue / PR 在 GitHub**，不在 Gitea。

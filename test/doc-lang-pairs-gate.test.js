@@ -12,7 +12,7 @@ import path from 'node:path';
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const CLI = path.join(ROOT, 'scripts', 'check-doc-lang-pairs.mjs');
 
-/** 白名单（真仓库）：与脚本里的常量保持一致——改名绕过会同时被 missing-* 抓到。 */
+/** 白名单（真仓库）：与脚本里的常量保持一致（#1026 起含 AGENTS.md）——改名绕过会同时被 missing-* 抓到。 */
 const WHITELIST = ['README.md', 'docs/README.md', 'AGENTS.md'];
 
 function runRepo() {

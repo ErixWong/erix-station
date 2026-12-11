@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 
 // 热层预算闸的落地覆盖（与 scripts/agents-hotlayer-budget.mjs 同源，这里只保证它在 npm test /
-// CI 里真的被跑到，并且反向自证成立）。规矩本身见 AGENTS.md §6。
+// CI 里真的被跑到，并且反向自证成立）。规矩本身见 AGENTS.md §6（本页已转英文权威版，节号不变）。
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const CLI = path.join(ROOT, 'scripts', 'agents-hotlayer-budget.mjs');
 

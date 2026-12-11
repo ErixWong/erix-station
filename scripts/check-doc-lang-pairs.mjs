@@ -19,7 +19,7 @@ import path from 'node:path';
 // ROOT 从脚本自身位置推（同 scripts/agents-hotlayer-budget.mjs：单测跑的是夹具里那份副本）。
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
-// 白名单：英文权威版的路径（仓库根相对）。后续层 #1027 / #1028 交付时逐份加入。
+// 白名单：英文权威版的路径（仓库根相对）。后续层 #1027 / #1028 交付时逐份加入（#1026 已加入 AGENTS.md）。
 const PAIR_WHITELIST = [
   'README.md',
   'docs/README.md',

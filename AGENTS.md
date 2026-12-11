@@ -147,4 +147,4 @@ model and permission-tier usage per global §2. **Doc / config PRs may skip it.*
 - **runner and portal (root package.json, runtime dependencies) keep two pins in sync**: since the P3 prerequisite, portal also pins (the write side's pre-write now goes through the engine's `appendUserTurn`). Upgrades still go through branch + PR + §6.1 review.
 
 > **The current contract is not on this page**: it follows `erix-llm-kit`'s `docs/host-consumer-contract.md` and the matching version's
-> `host-upgrade-guide-*.md` (the second item of this section's preamble already gives the path).
+> `host-upgrade-guide-*.md` (the second item of this section's preamble already gives the path above).
