@@ -1312,59 +1312,59 @@ The three-layer split in spec §9.2 (**①≠②≠③; for the consequences of 
 
 ---
 
-## 4. 归档与膨胀策略
+## 4. Archival and bloat strategy
 
-**膨胀来源排序（dev 真库 `station` 现查，2026-11-13，issue #502 修正；⚠ 那一列是 **`0033` 迁移前**的历史读数）**：
-`run_events` **472 MB** ≫ `transcript_rounds` **12 MB** > 快照表 4.6 MB > 其余表。
-（⚠ 这条排序里「快照表」那一档是**历史项**：它已由迁移 `0041` 撤掉，issue #640；原名见冻结 baseline。）
-（⚠ 行尾那一档 4.6 MB 是 **`0034` 迁移前**的读数；`0034` + `VACUUM FULL` 后它是
-17 行 / 565,248 B，见下面「迁移后的当前量级」那条与。）
-本表原先写的是「`transcript_rounds.messages`（单 run 可达 MB 级）> `run_events.payload`」——**排序反了**：
-`transcript_rounds` 实测 12 MB / 2,231 行（单 run MB 级那一档远没出现），而 `run_events` 靠 stream 档碎片的
-**行数**堆到 472 MB / 884,163 行。膨胀机制不是「行大」而是「行多且每行都要走一次事务 + 索引」，这是当初写下
-「单 run 可达 MB 级」时没料到的方向。修法见 §1.12 的 stream 档那条（碎片不落库）。
+**Bloat source ranking (live query on the dev real DB `station`, 2026-11-13, corrected by issue #502; the ⚠ column is a historical reading from **before migration `0033`)**:
+`run_events` **472 MB** ≫ `transcript_rounds` **12 MB** > the snapshot table 4.6 MB > all remaining tables.
+(⚠ In that ranking the "snapshot table" tier is a **historical item**: it was dropped by migration `0041`, issue #640; see the frozen baseline for its original name.)
+(⚠ The 4.6 MB figure at the tail of that line is a reading from **before migration `0034`**; after `0034` + `VACUUM FULL` it is
+17 rows / 565,248 B; see the "current scale after the migrations" entry below and .)
+This table originally read "`transcript_rounds.messages` (a single run can reach MB scale) > `run_events.payload`" — **the ranking was reversed**:
+`transcript_rounds` measures 12 MB / 2,231 rows in reality (the "single run at MB scale" tier never came close), while `run_events` piles up through the stream tier's
+**row count** to 472 MB / 884,163 rows. The bloat mechanism is not "rows are large" but "rows are many and every one of them has to go through a transaction + index update" — a direction that writing
+"a single run can reach MB scale" never anticipated. The fix is the stream-tier entry in §1.12 (fragments are not persisted to the DB).
 
-> **迁移后的当前量级（2026-11-14 实测：`0033` + `VACUUM (FULL, ANALYZE)` 之后）**：`run_events` **7,008 行 / 5,578,752 B（5.3 MB）/
-> 每行 802 B**，全库 **48,389,143 B（46.1 MB）** ⇒ 上面那条排序里 `run_events` 已从「472 MB」降到全库零头，
-> 现下的榜首是 `transcript_rounds`（那个排序只在迁移前成立）。
-> ⚠ 另一处没动的膨胀源：快照表（85 行 / 4.6 MB）本单未动——**但自迁移 `0034`（PR #509）起它也不成立了**，
-> 时间边界（真库 `station` 实测）：
-> **`0034` 之前 87 行 / 4,644,864 B**（台账记的拆分：heap 81,920 / 索引 32,768 / TOAST 4,227,072，
-> 那一组不逐字相加——它没含 TOAST 自己的索引与 FSM/VM 那几块），
-> **`0034` + `VACUUM (FULL, ANALYZE)` 后 17 行 / 565,248 B**（heap 8,192 + 索引 32,768 + TOAST 本体 507,904；
-> `pg_total_relation_size` 里的 TOAST 那一块算上 TOAST 自己的索引是 524,288 B，三者相加才等于 565,248）
-> ——回收 4,079,616 B = −87.8%，全库 −3.88 MB（−8.4%）。
-> 上面那句 85 行 / 4.6 MB 与本节那个排序同属**旧时点读数**（那是 `0033` 前甚至 `0034` 前的一次现查），
-> 留着是取证当时的排序，不是现价；现价的量法（行数 / `pg_total_relation_size` / heap·idx·TOAST 拆开）。
-> 另：`0034` 只清行，**磁盘要部署侧手工 `VACUUM (FULL, ANALYZE) <快照表>` 才回收**（表已由 `0041` 撤，这条运维动作自此是历史）（同下面 `0033` 那条运维注记的理由）。
+> **Current scale after the migrations (measured 2026-11-14: after `0033` + `VACUUM (FULL, ANALYZE)`)**: `run_events` **7,008 rows / 5,578,752 B (5.3 MB) /
+> 802 B per row**, the whole DB **48,389,143 B (46.1 MB)** ⇒ in the ranking above, `run_events` has fallen from "472 MB" to a remainder of the whole DB,
+> and the current leader is `transcript_rounds` (that ranking only held before the migrations).
+> ⚠ Another bloat source left untouched: the snapshot table (85 rows / 4.6 MB) was not touched by this ticket — **but it stopped holding as of migration `0034` (PR #509)**;
+> the time boundary (measured on the real DB `station`):
+> **before `0034`: 87 rows / 4,644,864 B** (the split recorded in the ledger: heap 81,920 / index 32,768 / TOAST 4,227,072,
+> that set does not add up verbatim — it leaves out TOAST's own indexes and the FSM/VM blocks),
+> **after `0034` + `VACUUM (FULL, ANALYZE)`: 17 rows / 565,248 B** (heap 8,192 + index 32,768 + the TOAST body itself 507,904;
+> the TOAST block inside `pg_total_relation_size` comes to 524,288 B once TOAST's own indexes are counted, and only the sum of the three equals 565,248)
+> — reclaiming 4,079,616 B = −87.8%, −3.88 MB (−8.4%) for the whole DB.
+> The "85 rows / 4.6 MB" line above and that ranking in this section are both **readings from an older point in time** (one live query taken before `0033`, or even before `0034`),
+> kept so the ranking at the time the evidence was taken survives; it is not the current price. For how the current price is measured (row count / `pg_total_relation_size` / heap·idx·TOAST split apart).
+> Also: `0034` only clears rows; **the disk space is only reclaimed by a manual `VACUUM (FULL, ANALYZE) <snapshot table>` on the deployment side** (the table has since been dropped by `0041`, so this ops action is history from here on) (for the same reason as the `0033` ops note below).
 
-| 表 | 策略 | 理由 / 依据 |
+| Table | Policy | Reason / basis |
 |---|---|---|
-| `run_events` | **热保留，当前不删除**（针对**已落库的 durable 档**）。~~到期导出 JSONL 冷存后 DELETE~~ → **暂不考虑（P1/P2 不实施**，决策者 2026-09，issue #3 评论**）**：事件无限期热保留；将来可选项（保留 N 天后导出 JSONL 冷存、再 `DELETE`）留作分析，见下方运维注记。**#502 的两条例外**：① stream 档碎片自迁移 `0033` 起**不再产生**（旧存量由同一支迁移分批清掉）；② 每个 run 的未完稿正文只占**既有 `run_end` 载荷里的三个键**（`partial_text` / `partial_round`，以及 #513 加的截断位 `partial_truncated`，
->    形态 M ⇒ 不新增行、不新增索引）。 事件的唯一消费是实时推送与断线补发。补发窗口有限的契约语义（过期后 SSE 返回 `410 replay_unavailable`，前端回退全量拉取，portal.md §5.2-4）**保留定义但因当前不删事件而不会触发**——两处口径已对齐（portal.md §5.2 注） |
-| `transcript_rounds` | **不删**（resume 源 + 审计），膨胀靠 jsonb 自动 TOAST 压缩吸收。~~session 归档后可整体导出冷存~~ → **暂不考虑（P1/P2 不实施**，决策者 2026-09，issue #3 评论**）**；活跃 session 永不归档 | 规格 §9.2「fold 只影响视图，档案完整」；resume 只可能发生在活跃 session 上 |
-| ~~快照表~~ | **表已撤**（迁移 `0041`，issue #640）——不再是归档对象 | 曾经：每 transcript key 单行覆盖写，无积累；0.33.0 起引擎不再读写，恢复改由 `transcript_rounds` + `transcript_recovery_rows` 承担 |
-| `messages` | 永久保留 | 人读层，行小（content + 摘要），是 FDE「关掉明天再打开会话还在」期待的承载（原理三） |
-| `usage_ledger` / `audit_log` | 永久保留，只追加 | 记账与审计语义（规格 §14 看板/对账）；量小（每 run 数行 / 每请求一行） |
-| `port_allocations`（released） | reaper 定期硬删 `released_at` 过期的记录（规格 §8.2） | 历史归属信息已由 `audit_log`（`port.allocate` / `port.release` 动作）承载 |
-| `tool_outputs` | 随 run 生命周期保留（`run_id` 归属）；`body` 靠 TOAST 压缩吸收 | 阈值另存本就是为把大 payload 移出 `run_events`；行数 = 超阈值的工具调用数（topology.md §9） |
+| `run_events` | **kept hot, currently never deleted** (for the **durable tier already persisted to the DB**). ~~export to JSONL cold storage on expiry, then DELETE~~ → **off the table for now (P1/P2 not implemented**, decision-maker 2026-09, issue #3 comment**)**: events are kept hot indefinitely; the future option (keep N days, export to JSONL cold storage, then `DELETE`) is left for analysis, see the ops notes below. **The two exceptions from #502**: ① stream-tier fragments **are no longer produced** as of migration `0033` (the pre-existing backlog was cleared in batches by that same migration); ② each run's unfinished draft text occupies only **three keys already inside the `run_end` payload** (`partial_text` / `partial_round`, plus the truncation flag `partial_truncated` added by #513,
+>    form M ⇒ no new rows, no new indexes). The only consumption of events is real-time push and reconnect replay. The contract semantics of a bounded replay window (after expiry SSE returns `410 replay_unavailable` and the front end falls back to a full fetch, portal.md §5.2-4) **stay defined but cannot trigger, because events are not deleted right now** — the two accounts are aligned (note in portal.md §5.2) |
+| `transcript_rounds` | **never deleted** (resume source + audit); bloat is absorbed by jsonb's automatic TOAST compression. ~~once a session is archived it can be exported wholesale to cold storage~~ → **off the table for now (P1/P2 not implemented**, decision-maker 2026-09, issue #3 comment**)**; active sessions are never archived | spec §9.2 "fold only affects the view, the archive stays complete"; resume can only happen on an active session |
+| ~~snapshot table~~ | **table dropped** (migration `0041`, issue #640) — no longer an archival target | formerly: a single overwrite-written row per transcript key, no accumulation; since 0.33.0 the engine no longer reads or writes it, recovery is carried by `transcript_rounds` + `transcript_recovery_rows` |
+| `messages` | retained permanently | the human-readable layer, small rows (content + digest), it carries the FDE expectation "close it today, open it tomorrow and the session is still there" (principle three) |
+| `usage_ledger` / `audit_log` | retained permanently, append-only | bookkeeping and audit semantics (spec §14 dashboards / reconciliation); small volume (a few rows per run / one row per request) |
+| `port_allocations` (released) | the reaper periodically hard-deletes records whose `released_at` has expired (spec §8.2) | historical ownership information is already carried by `audit_log` (`port.allocate` / `port.release` actions) |
+| `tool_outputs` | retained with the run's lifetime (owned via `run_id`); `body` bloat is absorbed by TOAST compression | storing over-threshold payloads separately exists precisely to move big payloads out of `run_events`; row count = the number of tool calls past the threshold (topology.md §9) |
 
-**运维注记**：
+**Ops notes**:
 
-- 冷存导出 = 「可恢复但不在线」，属**将来可选项（当前不实施**，决策者 2026-09，issue #3 评论**）**：若启用，导出目标可用 `/docker/station-db/archive/`（env §6 目录约定）。需要在线可查的长期归档（P3 之后）再评估分区表（按 `day`/`created_at` RANGE 分区）或独立归档库，**v1 DDL 不上分区**（过早复杂化）。
-- 若将来启用 `run_events` 冷存删除，则 `DELETE` 密集，需关注 autovacuum；膨胀监控直接查 DB（原理三：状态在中心）。
-- `0033` 清完存量后**空间不会自己还给磁盘**（普通 `VACUUM` 只回收页、不缩文件）：需要在低峰期手工
-  `VACUUM (FULL, ANALYZE) run_events;`（`FULL` 持 `ACCESS EXCLUSIVE`，本站规模下秒级到十秒级）。
-  这一步**没有**放进迁移文件——迁移 runner 每个文件跑在单事务里，`VACUUM` 不能在事务块中执行
-  （`portal/test/delta-not-persisted-db.test.js` 里有用例钉着这条事实）。
-- 每行字节上界（清理后）：`run_events` 每行 < 4 KB（含 5 个索引的摊销）；~~快照表每行 < 512 KB~~（**该表已随 #640 撤**，体积闸现在只断 `run_events`，并新增了「样本必须恰好是种下去的行数」+ **总字节下界**两道，防退化成空样本）
-  （**时间边界**：`0034` 前 dev 实测 85 行 / 4,644,864 B ≈ 53 KB/行；`0034` + `VACUUM (FULL, ANALYZE)` 后
-  **17 行 / 565,248 B ≈ 33 KB/行**；2026-11-14 真库现查）。
-  两条上界都在真库用例里断言（`portal/test/delta-not-persisted-db.test.js` 的「体积闸」那条），不是文档口头承诺；
-  ⚠ 它断的是 `pg_total_relation_size / count(*)` 的**均值**，不是单行最大值——现查单行最大
-  `length(snapshot::text)` = **429,617 B**（一行的正文就吃掉那个 512 KB 上界的 **82 %**）⇒ 均值口径下很宽，
-  单行口径下余量只剩 ~18 %，快照再大一档要先把这条判据改成按单行量。
-- 量级粗估：单 FDE 日 20 runs × 100 事件/run × 2 KB ≈ 4 MB/日/FDE → 个位数 FDE 规模下即使**不删除**、长期热保留，增长亦平缓（年量级 GB），对 275 G 可用磁盘（env §8.1）无压力；transcript 的在线积累是主要增长项，需纳入看板。
+- Cold-storage export = "recoverable but not online"; it belongs to **the future option (not implemented now**, decision-maker 2026-09, issue #3 comment**)**: if enabled, the export target can be `/docker/station-db/archive/` (the env §6 directory convention). Only if an online-queryable long-term archive is needed (after P3) should partitioned tables (RANGE partitioning by `day`/`created_at`) or a separate archive DB be assessed; **v1 DDL does not go for partitioning** (premature complexity).
+- If `run_events` cold-storage deletion is ever enabled, `DELETE` becomes dense and autovacuum needs attention; bloat monitoring queries the DB directly (principle three: state lives in the centre).
+- After `0033` has cleared the pre-existing backlog, **the space does not return to the disk by itself** (a plain `VACUUM` only reclaims pages, it does not shrink the file): off-peak, a manual run of
+  `VACUUM (FULL, ANALYZE) run_events;` is required (`FULL` holds `ACCESS EXCLUSIVE`, seconds to tens of seconds at this site's scale).
+  This step was deliberately **not** put into a migration file — the migration runner executes each file inside a single transaction, and `VACUUM` cannot be executed inside a transaction block
+  (a test case in `portal/test/delta-not-persisted-db.test.js` pins this fact).
+- Per-row byte ceiling (after cleanup): `run_events` < 4 KB per row (including the amortisation of 5 indexes); ~~snapshot table < 512 KB per row~~ (**that table was dropped along with #640**; the size gate now asserts only `run_events`, and two more checks were added — "the sample must be exactly the number of rows seeded" plus a **total-byte lower bound** — so it cannot degrade into an empty sample)
+  (**time boundary**: before `0034`, dev measured 85 rows / 4,644,864 B ≈ 53 KB/row; after `0034` + `VACUUM (FULL, ANALYZE)`
+  **17 rows / 565,248 B ≈ 33 KB/row**; live query on the real DB, 2026-11-14).
+  Both ceilings are asserted by real-DB test cases (the "size gate" case in `portal/test/delta-not-persisted-db.test.js`), not a verbal promise in the docs;
+  ⚠ what it asserts is the **average** of `pg_total_relation_size / count(*)`, not the largest single row — a live query shows the largest single row's
+  `length(snapshot::text)` = **429,617 B** (one row's body alone eats **82 %** of that 512 KB ceiling) ⇒ under the average-based account there is plenty of room,
+  under the per-row account only ~18 % of headroom is left; if snapshots grow another notch, this criterion must first be changed to measure per row.
+- Rough scale estimate: 20 runs/day per FDE × 100 events/run × 2 KB ≈ 4 MB/day/FDE → at single-digit-FDE scale, even with **no deletion** and long-term hot retention the growth stays flat (GB on a yearly scale), no pressure on the 275 G of available disk (env §8.1); the online accumulation of transcripts is the main growth item and must be brought onto the dashboard.
 
 ---
 
