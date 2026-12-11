@@ -5366,7 +5366,7 @@ const EMAIL_CODE_TEMPLATES = {
  * @param {unknown} [locale] 已谈出的语言，缺省 `DEFAULT_LOCALE`
  * @returns {{subject: string, text: string}}
  */
-function emailCodeMessage(code, ttlSeconds, locale = DEFAULT_LOCALE) {
+export function emailCodeMessage(code, ttlSeconds, locale = DEFAULT_LOCALE) {
   const template = EMAIL_CODE_TEMPLATES[locale] ?? EMAIL_CODE_TEMPLATES[DEFAULT_LOCALE];
   const minutes = Math.max(1, Math.round(ttlSeconds / 60));
   return {

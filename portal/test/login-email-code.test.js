@@ -81,7 +81,7 @@ function fakeProvider(mailer) {
 
 async function makeUser({
   id = 'u1', login = 'alice', email = 'alice@example.com', totpSecret = null,
-  mailOtpEnabled = true, totpLoginEnabled = true,
+  mailOtpEnabled = true, totpLoginEnabled = true, locale = null,
 } = {}) {
   return {
     id,
@@ -101,6 +101,9 @@ async function makeUser({
     // feat-261110-02（迁移 0030）：「允许用 TOTP 登录」。默认 **true** = 该列的 DEFAULT，
     // 于是这个文件里所有既有用例（都没声明这一位）跑的就是升级后的存量形态：绑了就能用。
     totp_login_enabled: totpLoginEnabled,
+    // #1031 第 1 片：验证码邮件的语言权威。默认 `null` = 从没设过 ⇒ 落回请求谈判（⇒ zh-CN），
+    // 于是所有既有用例跑的还是「没设过语言」的存量形态。
+    locale,
   };
 }
 
@@ -1152,13 +1155,14 @@ test('#449⑯ 审计 method：有 TOTP 走邮件码 = email_code_alt；无 TOTP 
 });
 
 // ---------------------------------------------------------------------------
-// ⑰⑱ 2026-11-10 用户要求：「验证码邮件请使用双语」+「10 分钟有效这个写到 web 页面上」。
-// 两条都是**显示面**的判据，但落点不同：⑰ 在邮件正文（服务端拼串），⑱ 在登录页（前端渲染，
-// 数字来自服务端的 `email_code_ttl_seconds`——前端写死 10 分钟会在 `EMAIL_CODE_TTL_SECONDS` 一改时变成谎话）。
+// ⑰⑱ issue #1031 第 1 片**推翻**了 2026-11-10 的「验证码邮件请使用双语」：邮件只发单语。
+// ⑰ 钉正文是单语的（中文版不残留英文行）；⑱ 钉分钟数仍从 `email_code_ttl_seconds` 现算（不写死 10），
+//   那个字段给 web 页面渲染「N 分钟内有效」的口径不变。
 // ---------------------------------------------------------------------------
 
-test('#449⑰ 验证码邮件双语：中英各写一次同一个码与同一个有效期', async () => {
+test('#449⑰ 验证码邮件单语：zh-CN 收件人不该看到任何英文句子', async () => {
   const { mailer, state } = fakeMailer();
+  // 账号 `locale: null`（从没设过）+ 请求没带任何语言头 ⇒ 谈判落回 zh-CN。
   const s = await startServer({ users: [await makeUser()], mailer });
   try {
     const res = await login(s.base);
@@ -1168,18 +1172,14 @@ test('#449⑰ 验证码邮件双语：中英各写一次同一个码与同一个
     const mail = state.sent[0];
     const code = lastCode(state);
 
-    assert.match(String(mail.subject), /登录验证码/, '主题里要有中文');
-    assert.match(String(mail.subject), /Sign-in verification code/, '主题里要有英文（收件人未必读中文）');
+    assert.match(String(mail.subject), /登录验证码/, '主题：中文');
+    assert.ok(!/Sign-in verification code/i.test(String(mail.subject)), `主题不再双语拼接：${mail.subject}`);
 
     const text = String(mail.text);
     assert.ok(text.includes(`你的登录验证码是 ${code}，10 分钟内有效。`), `中文行缺码或有效期：${text}`);
-    assert.ok(
-      text.includes(`Your sign-in verification code is ${code}. It is valid for 10 minutes.`),
-      `英文行缺码或有效期：${text}`,
-    );
-    // 两段安全提示也要双语：只有中文的「如非本人操作」对英文收件人是零信息。
-    assert.ok(text.includes('如非本人操作'), '中文提示在');
-    assert.ok(text.includes("If you didn't try to sign in"), '英文提示在');
+    assert.ok(!text.includes('Your sign-in verification code'), `英文正文行残留：${text}`);
+    assert.ok(!text.includes("If you didn't try to sign in"), `英文提示行残留：${text}`);
+    assert.ok(!/如非本人操作/.test(text.replace(/如非本人操作，请忽略本邮件并考虑联系管理员。/, '')), '中文提示只写一次');
   } finally {
     await s.close();
   }
@@ -1211,7 +1211,8 @@ test('#449⑱ email_code_ttl_seconds 随第一步下发，分钟数跟着 EMAIL_
       const body = await (await login(s.base)).json();
       assert.equal(body.email_code_ttl_seconds, 120);
       assert.match(String(state.sent[0].text), /2 分钟内有效/, '邮件正文跟着配置走');
-      assert.match(String(state.sent[0].text), /valid for 2 minutes/, '英文行同样跟着配置走');
+      // #1031 第 1 片：这封是中文版 ⇒ 不再生出英文行（写死分钟数的实现上面已经会红）。
+      assert.ok(!/valid for 2 minutes/.test(String(state.sent[0].text)), '中文版不含英文行');
     } finally {
       await s.close();
     }
@@ -1408,6 +1409,62 @@ test('#740 A5 发信限流按客户端 IP 分桶：不同 IP 各自有额度，�
       s.pool.emailCodes.some((c) => c.created_ip === XFF_B),
       `B 的发信码行 created_ip 应是 ${XFF_B}`,
     );
+  } finally {
+    await s.close();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// ⑲ issue #1031 第 1 片：验证码邮件按**账号** locale 发单语。
+// 两条都是「账号与请求故意相反」：账号说中文、浏览器要英文⇒ 仍发中文（反之亦均）。
+// 同向的夹具打不红「谁优先」，所以这里用 `Accept-Language` 当干扰项，而不是干脆不发语言头。
+// ---------------------------------------------------------------------------
+
+test('#449⑲-1 账号 locale=zh-CN ⇒ 验证码邮件正文不含英文行（即使请求要英文）', async () => {
+  const { mailer, state } = fakeMailer();
+  const s = await startServer({ users: [await makeUser({ locale: 'zh-CN' })], mailer });
+  try {
+    const res = await postJson(
+      s.base,
+      '/api/auth/login',
+      { login: 'alice', password: PASSWORD },
+      { 'Accept-Language': 'en-US,en;q=0.9', cookie: 'locale=en' },
+    );
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.status, 'email_code_required');
+    assert.equal(state.sent.length, 1);
+    const mail = state.sent[0];
+    const text = String(mail.text);
+    assert.ok(!text.includes('Your sign-in verification code'), `中文版残留英文行：${text}`);
+    assert.ok(!text.includes("If you didn't try to sign in"), `中文版残留英文提示：${text}`);
+    assert.ok(text.includes(`你的登录验证码是 ${lastCode(state)}`), `中文行缺码：${text}`);
+  } finally {
+    await s.close();
+  }
+});
+
+test('#449⑲-2 账号 locale=en ⇒ 验证码邮件正文不含汉字（即使请求要中文）', async () => {
+  const { mailer, state } = fakeMailer();
+  const s = await startServer({ users: [await makeUser({ locale: 'en' })], mailer });
+  try {
+    const res = await postJson(
+      s.base,
+      '/api/auth/login',
+      { login: 'alice', password: PASSWORD },
+      { 'Accept-Language': 'zh-CN,zh;q=0.9', cookie: 'locale=zh-CN' },
+    );
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.status, 'email_code_required');
+    assert.equal(state.sent.length, 1);
+    const mail = state.sent[0];
+    const text = String(mail.text);
+    assert.ok(!text.includes('你的登录验证码'), `英文版残留中文行：${text}`);
+    assert.ok(!text.includes('如非本人操作'), `英文版残留中文提示：${text}`);
+    assert.ok(!/[\p{Script=Han}]/u.test(text), `英文版残留汉字：${text}`);
+    assert.ok(/[\p{Script=Han}]/u.test(String(mail.subject)) === false, `英文版主题残留汉字：${mail.subject}`);
+    assert.ok(text.includes(`Your sign-in verification code is ${lastCode(state)}.`), `英文行缺码：${text}`);
   } finally {
     await s.close();
   }
