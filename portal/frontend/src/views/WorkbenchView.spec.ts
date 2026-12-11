@@ -1060,3 +1060,19 @@ describe('WorkbenchView · 折叠常驻条 / 展开面板 / 右侧竖串（issue
       .toEqual(['第 22 轮', '到第 12 轮', '更早的轮次']);
   });
 });
+
+// ---------------------------------------------------------------------------
+// issue #1043：automation（宏）用户面入口已整体撤下——既不能渲染任何入口 DOM，
+// 也不能在挂载时发出宏相关请求（入口的数据拉取也应随之消失）。
+// ---------------------------------------------------------------------------
+describe('WorkbenchView · automation 用户面入口已撤（issue #1043）', () => {
+  it('挂载后无任何 macro 入口 DOM，且 fetch 里无 /api/macro-templates / /api/macro-runs 请求', async () => {
+    const wrapper = await mountWorkbench();
+    for (const sel of ['[data-test="macro-menu"]', '[data-test="macro-chip"]', '[data-test="macro-bell"]', '[data-test="macro-drawer"]']) {
+      expect(wrapper.find(sel).exists()).toBe(false);
+    }
+    const urls = vi.mocked(fetch).mock.calls.map((c) => String(c[0]));
+    expect(urls.some((u) => u.includes('/api/macro-templates'))).toBe(false);
+    expect(urls.some((u) => u.includes('/api/macro-runs'))).toBe(false);
+  });
+});
