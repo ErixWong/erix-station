@@ -23,6 +23,7 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const PAIR_WHITELIST = [
   'README.md',
   'docs/README.md',
+  'AGENTS.md',
 ];
 
 /** `X.md` → 同目录的 `X.zh.md` */
