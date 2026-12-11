@@ -169,10 +169,18 @@ onMounted(async () => {
   }
 });
 onUnmounted(() => {
-  // 还原滚动锁（只在锁过时），并把焦点归还触发按钮；元素已不可连接时跳过（切目录会卸载它）。
+  // 还原滚动锁（只在锁过时），并把焦点归还触发按钮。
   syncScrollLock(false);
   const prev = previousFocus as HTMLElement | null;
-  if (prev && prev.isConnected) prev.focus?.();
+  if (!prev || !prev.isConnected) return;
+  prev.focus?.();
+  // #1044 四轮复审反例：窄屏切会话时侧栏被隐藏（`max-md:hidden`），触发按钮仍 isConnected
+  // 但**浏览器会静默忽略**对 `display:none` 元素的 focus ⇒ 焦点掉到 <body>，键盘/读屏用户失去位置。
+  // 判据用「focus 有没有真的落地」而不是算样式可见性（jsdom 没有布局，任何可见性判断都测不出来）。
+  if (document.activeElement !== prev) {
+    // 交给一个稳定可见的锚点：窄屏下顶栏第一颗按钮就是抽屉开关。
+    document.querySelector<HTMLElement>('header button')?.focus?.();
+  }
 });
 
 const panelEl = useTemplateRef<HTMLElement>('panelEl');

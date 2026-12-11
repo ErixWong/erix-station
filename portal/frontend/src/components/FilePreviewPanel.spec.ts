@@ -773,3 +773,32 @@ describe('FilePreviewPanel 三轮复审：挂载请求的 loading 收尾（#1044
     wrapper.unmount();
   });
 });
+
+describe('FilePreviewPanel 四轮复审：焦点归还落空（#1044）', () => {
+  it('触发元素不可聚焦（等价于窄屏隐藏侧栏里的按钮）⇒ 焦点交给顶栏锚点，不掉到 body', async () => {
+    // 反例：窄屏切会话时侧栏被 max-md:hidden，按钮仍 isConnected 但 focus() 被浏览器静默忽略，
+    // 焦点落到 <body>。判据必须是「focus 真落地了吗」，不是算样式可见性（jsdom 无布局）。
+    vi.stubGlobal('fetch', vi.fn(async () => okFile('text', 'hi')));
+    const header = document.createElement('header');
+    const headerBtn = document.createElement('button');
+    header.appendChild(headerBtn);
+    document.body.appendChild(header);
+    // 打开前焦点在触发按钮上（可聚焦，正常路径）⇒ 面板把它记成 previousFocus
+    const trigger = document.createElement('button');
+    document.body.appendChild(trigger);
+    trigger.focus();
+    expect(document.activeElement).toBe(trigger);
+
+    const wrapper = mount(FilePreviewPanel, {
+      props: { cwd: '~/projects/demo', path: 'a.txt' },
+      global: { plugins: [i18n] },
+      attachTo: document.body,
+    });
+    await tick();
+    // 模拟「浏览器静默忽略对隐藏元素的 focus」：调用不生效
+    trigger.focus = () => {};
+    wrapper.unmount();
+    expect(document.activeElement).toBe(headerBtn);
+  });
+
+});
