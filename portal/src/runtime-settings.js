@@ -887,46 +887,6 @@ export function validateDelegateChildTimeoutMs(value) {
 }
 
 // ---------------------------------------------------------------------------
-// 工单 261204-09（S6）：recall 子代理工具调用上限——**一格 registry，但今天没有到 runner 的下发线**。
-//   与上面 delegate.* / FDE env 旋钮同族（runner 数值旋钮），但**不同批**：那些每建一个容器
-//   都会由 provisioner 的 `resolveFdeEnv` 现读一次并写进容器 env；本格的 provisioner 注入行（以及
-//   worker 侧读 `process.env`）**尚未接**（provisioner.js / deploy 不在本单可改面）⇒ 今天 worker 侧
-//   用写死的 4。本格先做到「管理员看得见、改得动、有校验」，为将来的下发线预留（不假接一根线）。
-//   因此本格**不进 FDE_ENV_SETTING_KEYS**（那个白名单是「provisioner 真的会注入 env」的契约集，
-//   进去就是谎称已注入）。详见交付报告「未做」节。
-// ---------------------------------------------------------------------------
-
-/** 键名即管理台契约行（与 recall context 旋钮 `recallSubagentMaxToolCalls` 对名）。 */
-export const RECALL_SUBAGENT_MAX_TOOL_CALLS_KEY = 'runner.recall_subagent_max_tool_calls';
-/** 下界 1：0 次工具调用 = 只给 slice（顺序读整行），本站至少留一次 grep 能力。 */
-export const RECALL_SUBAGENT_MAX_TOOL_CALLS_MIN = 1;
-/** 上界 32：回忆子代理一次至多 `maxToolCalls + 4` 次模型请求（工单表格），上界防成本失控。 */
-export const RECALL_SUBAGENT_MAX_TOOL_CALLS_MAX = 32;
-/** 默认 4：引擎缺省是 6，本站按成本收到 4（与 worker 写死的那个 4 同源）。 */
-export const RECALL_SUBAGENT_MAX_TOOL_CALLS_DEFAULT = 4;
-
-/** `runner.recall_subagent_max_tool_calls` 的形状闸（reason 点名本格）。 */
-export function parseRecallSubagentMaxToolCalls(raw) {
-  return parsePositiveInt(raw, {
-    min: RECALL_SUBAGENT_MAX_TOOL_CALLS_MIN,
-    max: RECALL_SUBAGENT_MAX_TOOL_CALLS_MAX,
-    notReason: 'not_a_recall_subagent_max_tool_calls',
-    rangeReason: 'recall_subagent_max_tool_calls_out_of_range',
-  });
-}
-
-/** `runner.recall_subagent_max_tool_calls` 的取值闸。 */
-export function validateRecallSubagentMaxToolCalls(value) {
-  return validatePositiveInt(value, {
-    min: RECALL_SUBAGENT_MAX_TOOL_CALLS_MIN,
-    max: RECALL_SUBAGENT_MAX_TOOL_CALLS_MAX,
-    unit: '次',
-    minWhy: '至少 1 次；0 次 = 只给 slice，本站至少留一次 grep',
-    maxWhy: '一次调用至多 maxToolCalls+4 次模型请求，上界 32 防子代理成本失控',
-  });
-}
-
-// ---------------------------------------------------------------------------
 // #677 P3 第八批：FDE 容器 env 旋钮 7 根进管理台（issue #677 第二步）。
 //   与第七批 delegate.* 同族同口径：值最终交给 FDE 容器 env，provisioner **每建一个容器现读一次**
 //   （`resolveFdeEnv`）把生效值写进容器 env ⇒ `applyMode: 'restart'`（只影响之后新建的容器，
@@ -1404,30 +1364,6 @@ export const RUNTIME_SETTING_REGISTRY = Object.freeze({
     validate: validateFdeAgentdCapacity,
     hint: '单个 agentd 同时执行的 run 上限（并行度）；1..64（默认 2）' + RESTART_TAIL,
     hintEn: 'Number of runs a single agentd executes concurrently (parallelism); 1..64 (default 2)' + RESTART_TAIL_EN,
-  }),
-  // 工单 261204-09：recall 子代理工具调用上限。**管理员可见/可改/有校验，但今天没有到 runner
-  // 的下发线**（与 delegate.* / FDE env 旋钮不同：那些由 provisioner 的 `resolveFdeEnv` 建容器时
-  // 现读注入 env；本格的 provisioner 注入行与 worker 侧 env 读尚未接，本格也不进 FDE_ENV_SETTING_KEYS）
-  // ⇒ 今天 worker 侧用写死的 4（见 runner/worker.js 的 folding.context）。本格先立好，为将来的下发线预留。
-  [RECALL_SUBAGENT_MAX_TOOL_CALLS_KEY]: Object.freeze({
-    key: RECALL_SUBAGENT_MAX_TOOL_CALLS_KEY,
-    label: 'recall 子代理单轮工具调用上限（次）',
-    labelEn: 'Recall subagent max tool calls per invocation',
-    // config 里没有这一档（loadConfig 不产这字段）⇒ config 那档永远「没给」，来源只会报 db/env/default
-    //（口径同上 loop.* 退避旋钮）。
-    configPath: 'recallSubagentMaxToolCalls',
-    envVar: 'ERIX_RECALL_SUBAGENT_MAX_TOOL_CALLS',
-    defaultValue: RECALL_SUBAGENT_MAX_TOOL_CALLS_DEFAULT,
-    applyMode: 'restart',
-    parse: parseRecallSubagentMaxToolCalls,
-    validate: validateRecallSubagentMaxToolCalls,
-    hint: '回忆子代理一次调用最多做几次工具检索（引擎据此限制至多 maxToolCalls+4 次模型请求）；'
-      + '1..32（默认 4）；⚠ 今天这一格还没有到 runner 的下发路径（provisioner 注入行未接），'
-      + 'worker 侧用写死的 4；接上下发线之前改它不产生实际效果',
-    hintEn: 'Tool-call cap for one recall-subagent invocation (the engine bounds it to at most '
-      + 'maxToolCalls+4 model requests); 1..32 (default 4); note: this cell has no downlink path to '
-      + 'the runner yet (the provisioner injection line is not wired), the worker uses a hardcoded 4; '
-      + 'changing it has no real effect until that line is added',
   }),
 });
 
