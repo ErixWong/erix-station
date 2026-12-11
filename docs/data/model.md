@@ -1,75 +1,77 @@
-# 数据模型说明（model.md）
+# Data model specification (model.md)
 
-> 状态：**契约基线（阻塞 P1）**
-> 依据：[`../design/fde-platform.md`](../design/fde-platform.md) §8/§9/§10（规格，下称「规格 §x」）、[`../design/principles.md`](../design/principles.md)（原理）、[`../design/runner-integration.md`](../design/runner-integration.md)（runner 集成设计：internal 端点 / 租约 / 幂等键，下称「runner-integration §x」）、[`../env.md`](../env.md)（环境事实，下称「env §x」）。
+> **Language:** English · [简体中文](model.zh.md)
+
+> Status: **contract baseline (blocks P1)**
+> Basis: [`../design/fde-platform.md`](../design/fde-platform.md) §8/§9/§10 (the spec, referred to below as "Spec §x"), [`../design/principles.md`](../design/principles.md) (principles), [`../design/runner-integration.md`](../design/runner-integration.md) (runner integration design: internal endpoints / leases / idempotency keys, referred to below as "runner-integration §x"), [`../env.md`](../env.md) (environment facts, referred to below as "env §x").
 >
-> **写入方总原则（决策者 2026-09，issue #3 评论，D1'/D2'）**：**Postgres 的业务写方只有 portal**；容器（agentd/worker）不持有 DB 凭据、不直连 DB，一切 run 侧写入经 portal internal API（portal.md §9）落库。下文各表「谁写」均按此口径。
-> 配套：可执行 DDL 在 [`schema.sql`](schema.sql)（`psql -f` 空库可执行，已实测）；API 层字段口径与 [`../api/portal.md`](../api/portal.md) 对齐（下称「portal.md §x」）。
+> **Write-side general principle (decision-maker 2026-09, issue #3 comment, D1'/D2')**: **only portal writes Postgres business data**; containers (agentd/worker) hold no DB credentials and do not connect to the DB directly; all run-side writes are persisted through portal's internal API (portal.md §9). Every table's "who writes" below follows this rule.
+> Companion: the executable DDL lives in [`schema.sql`](schema.sql) (`psql -f` runs against an empty database, verified in practice); the API-layer field conventions align with [`../api/portal.md`](../api/portal.md) (referred to below as "portal.md §x").
 >
-> **本文只补契约细节，不重新设计**：规格 §9.1 是表名 + 字段草图，本文与 schema.sql 把它落成可执行模型。与规格冲突时以规格为准并提 issue。
+> **This document only fills in contract details, it does not redesign**: Spec §9.1 gives table names + a field sketch, and this document together with schema.sql turns it into an executable model. When it conflicts with the spec, the spec prevails and an issue is filed.
 
 ---
 
-## 0. 总览
+## 0. Overview
 
-环境事实（env.md）：DB 为独立 `station-db` 容器，**postgres:16**（env §10），仅 `backend` 网络内可达（H-B：`control` 已取消）、不 publish 宿主机（env §5），数据目录 `/docker/station-db/`（env §6）。
+Environment facts (env.md): the DB is a standalone `station-db` container, **postgres:16** (env §10), reachable only within the `backend` network (H-B: `control` has been removed), not published to the host (env §5), with data directory `/docker/station-db/` (env §6).
 
-DDL 全局约定（schema.sql 头部亦有注）：
+DDL global conventions (also noted in the schema.sql header):
 
-| 约定 | 取值 | 理由 |
+| Convention | Value | Rationale |
 |---|---|---|
-| 枚举 | `text` + `CHECK`（不用 ENUM 类型） | additive 演进不需 `ALTER TYPE`；规格 §13.2-3 的上游 additive 原则同构 |
-| 时间 | 一律 `timestamptz` | 多端/跨时区；规格 §14 看板聚合依赖 |
-| 主键 | `uuid` + `gen_random_uuid()`（PG13+ 内建） | 多节点/离线生成无协调；**例外：`runs.id` 无默认值，必须由 portal 显式生成 UUID 并下发容器**（规格 §9.3-3：runId 用 UUID，禁止 cwd 派生） |
-| 可回收唯一性 | 部分唯一索引（`WHERE state <> 'released'` 等） | 历史记录不挡复用，活跃记录保持唯一（端口复用、项目重建） |
+| Enum | `text` + `CHECK` (no ENUM type) | additive evolution needs no `ALTER TYPE`; isomorphic to the upstream additive principle in Spec §13.2-3 |
+| Time | always `timestamptz` | multi-client / cross-timezone; dashboard aggregation in Spec §14 depends on it |
+| Primary key | `uuid` + `gen_random_uuid()` (built into PG13+) | no coordination needed for multi-node / offline generation; **exception: `runs.id` has no default value, portal must explicitly generate the UUID and push it to the container** (Spec §9.3-3: runId uses a UUID, deriving it from cwd is forbidden) |
+| Recyclable uniqueness | partial unique index (`WHERE state <> 'released'` etc.) | historical rows do not block reuse, active rows stay unique (port reuse, project rebuild) |
 
-表分组一览（写入方 / 读取方见各表条目；「不混」边界见 §3）：
+Table group overview (writer / reader see each table's entry; the "no mixing" boundary see §3):
 
-| 组 | 表 | 来源 |
+| Group | Tables | Source |
 |---|---|---|
-| 账号与认证 | `users` / `login_sessions` / `login_pending` / `login_email_codes`（migration 0026，邮箱验证码）/ `api_tokens` / `preview_grants`（预览凭证） | 规格 §7 / portal.md §2.2/§2.3a/§2.7 / issue #449 |
-| 邮件通道配置 | `mail_settings`（migration 0026，单行） | issue #449（SMTP 参数存 DB，管理台维护） |
-| 容器与项目 | `containers` / `projects` | 规格 §4 / §7.2 |
-| 会话与对话 | `chat_sessions` / `runs` / `messages` / `queued_inputs`（migration 0024） / `session_coach`（migration 0051） | 规格 §9.1 / issue #370 / issue #974（教练状态独立可选表） |
-| 写操作幂等 | `idempotency_keys` | portal.md §1.4（本轮实现；**仅**由增量迁移 0001 提供，baseline 不含本表） |
-| 端口分配与路由 | `port_allocations` / `route_outbox` / `route_revisions` | 规格 §8 / topology.md §5/§8 |
-| 引擎持久化 | `transcript_rounds` / `transcript_recovery_rows` / `run_events`（~~快照表~~ 已随 #640 由迁移 `0041` 撤） | 规格 §9.2/§9.3 |
-| 工具与审批 | `tool_calls` / `tool_outputs` / `judge_decisions` / `approvals` / `artifacts` | 规格 §9.1 / topology.md §9 |
-| 用量与审计 | `usage_ledger` / `audit_log` | 规格 §11.4 / §14 |
-| 任务队列 | `run_queue`（含租约字段） | runner-integration §4.2/§6（拉模型，claim 长轮询） |
-| 网络与 IPAM | `fde_networks` | topology.md §3（H-B D-10） |
-| LLM 配置 | `fde_llm_bindings`（模型目录与上游凭据归 LiteLLM；旧 `llm_providers` / `llm_models` 于 migration 0010 改名为 `_retired`，**已由 migration 0032 撤除**——库里不再有这两张表，旧目录只能从 dump 恢复） | issue #117 phase 2 / #503 |
-| Git host 配置 | `git_hosts` / `fde_git_accounts`（migration 0011） | issue #118（多 Git host、按 host 能力选择代铸或逐 FDE 凭据） |
-| 用户下线 | `fde_offboarding`（migration 0013） | 规格 §7.3 / issue #110 |
-| 用户空间物化 | `materialize_outbox` / `materialize_revisions` | user-space.md §7.1（A7 定稿） |
-| 事件平台（宏） | `macro_templates` / `macro_assignments` / `macro_runs`（migration 0035） | issue #524（W1 数据层）/ 09-observability.md §7 / 07-surfaces-and-panel.md §2.3 |
-| 迁移台账 | `schema_migrations` | deploy-contract.md §3（A6 定稿） |
+| Accounts and auth | `users` / `login_sessions` / `login_pending` / `login_email_codes` (migration 0026, email verification codes) / `api_tokens` / `preview_grants` (preview credentials) | Spec §7 / portal.md §2.2/§2.3a/§2.7 / issue #449 |
+| Mail channel config | `mail_settings` (migration 0026, single row) | issue #449 (SMTP parameters stored in the DB, maintained via the admin console) |
+| Containers and projects | `containers` / `projects` | Spec §4 / §7.2 |
+| Sessions and conversations | `chat_sessions` / `runs` / `messages` / `queued_inputs` (migration 0024) / `session_coach` (migration 0051) | Spec §9.1 / issue #370 / issue #974 (coach state in a separate optional table) |
+| Write idempotency | `idempotency_keys` | portal.md §1.4 (implemented this round; provided **only** by incremental migration 0001, the baseline does not include this table) |
+| Port allocation and routing | `port_allocations` / `route_outbox` / `route_revisions` | Spec §8 / topology.md §5/§8 |
+| Engine persistence | `transcript_rounds` / `transcript_recovery_rows` / `run_events` (~~snapshot table~~ retired via #640 by migration `0041`) | Spec §9.2/§9.3 |
+| Tools and approvals | `tool_calls` / `tool_outputs` / `judge_decisions` / `approvals` / `artifacts` | Spec §9.1 / topology.md §9 |
+| Usage and audit | `usage_ledger` / `audit_log` | Spec §11.4 / §14 |
+| Task queue | `run_queue` (includes lease fields) | runner-integration §4.2/§6 (pull model, claim long-polling) |
+| Network and IPAM | `fde_networks` | topology.md §3 (H-B D-10) |
+| LLM config | `fde_llm_bindings` (the model catalog and upstream credentials belong to LiteLLM; the old `llm_providers` / `llm_models` were renamed to `_retired` in migration 0010, **and dropped by migration 0032** — these two tables no longer exist in the database, and the old catalog can only be recovered from a dump) | issue #117 phase 2 / #503 |
+| Git host config | `git_hosts` / `fde_git_accounts` (migration 0011) | issue #118 (multiple Git hosts, choosing mint-on-behalf or per-FDE credentials based on host capability) |
+| User offboarding | `fde_offboarding` (migration 0013) | Spec §7.3 / issue #110 |
+| User-space materialization | `materialize_outbox` / `materialize_revisions` | user-space.md §7.1 (A7 finalized) |
+| Event platform (macros) | `macro_templates` / `macro_assignments` / `macro_runs` (migration 0035) | issue #524 (W1 data layer) / 09-observability.md §7 / 07-surfaces-and-panel.md §2.3 |
+| Migration ledger | `schema_migrations` | deploy-contract.md §3 (A6 finalized) |
 
 ---
 
-## 1. 表说明
+## 1. Table reference
 
-### 1.1 `users` — 用户（规格 §7.1 双通道的落点）
+### 1.1 `users` — users (the landing point of the dual-channel scheme in Spec §7.1)
 
-| 关键字段 | 语义 |
+| Key field | Semantics |
 |---|---|
-| `login` | 登录名。**库里保留输入的原始大小写**（显示保真），唯一性**大小写无关**（#1011）：载体是表达式唯一索引 `users_login_lower_ux`（建在 `lower(login)` 上，增量迁移 `0053`）；baseline `docs/data/schema.sql` 里的 `users_login_key`（原样列唯一约束）是**冻结件**，被 0053 `DROP CONSTRAINT` 后**不回写** baseline。所有按名查找走 SQL 侧 `lower(login) = lower($1)`（归一化只有 PG 一份实现） |
-| `email` | 邮箱。同样**原样存**、唯一性**大小写无关**：载体是表达式唯一索引 `users_email_lower_ux`（建在 `lower(email)` 上，迁移 `0053`），baseline 的 `users_email_key` 冻结不回写。「不同人共用同一 email」仍**不允许**（唯一性保留，只是变成大小写无关）；`email` 为 `NULL` **可多行**（Postgres 唯一约束/唯一索引都不管 `NULL`，现状即如此，0053 不改） |
-| `role` | `fde` / `admin`。**平台本地指派**（管理台 / `bootstrap-admin`），OIDC 只做认证、不从 claim 同步（裁决 2026-11-30，规格 §7.1）；P1 本地账号在本地表维护（env §4 ⚠️） |
-| `fde_name` | FDE 标识 = 容器名 `fde-<name>` 的 `<name>`、预览域名首段；未建容器时 `NULL`。全表唯一 |
-| `auth_source` / `oidc_sub` | `local` / `oidc`；OIDC JIT 建档按 `email` + `oidc_sub`（规格 §7.1）。P1 恒为 `local`（portal.md §2.1） |
-| `password_hash` / `totp_secret` | 本地账号：argon2id 哈希 + **强制 TOTP**（规格 §7.1）；TOTP 种子只经 bootstrap 下发，不走公开 API（portal.md §2.1） |
-| `last_totp_step` | TOTP 单码防重放（portal.md §2.9.4）：最近成功校验的时间步长（`bigint`，`floor(unix_seconds/30)`）；同时间窗内同码（步长 ≤ 已记录值）拒绝，成功校验原子推进 |
-| `status` / `disabled_at` | `active` / `disabled` / `awaiting_credential`。per-FDE PAT host 开户后暂为 `awaiting_credential`；对应 Git 凭据成功写入后恢复 `active`；offboarding 停用（规格 §7.3） |
-| `mail_otp_enabled` | per-user「邮箱验证码」开关（迁移 `0028`，`NOT NULL DEFAULT false`）。**默认 false**：全局邮件通道开启不再自动要求所有人走邮箱码，需管理员逐个打开（portal.md §2.2）。只有 `PATCH /api/admin/users/:id` 能改（§12） |
-| `file_upload_enabled` | per-user「文件上传」开关（迁移 `0029`，`NOT NULL DEFAULT false`，issue #472）。**默认 false** 且**零回填**：上传是写用户磁盘的能力，与 TOTP / 邮件验证码同一口径，由管理员在管理台 Edit → Security 显式打开。谁能改：只有 `PATCH /api/admin/users/:id`（`createUser` 不接受该入参，开户一律 false）；**重新开户（同名 disabled 行再激活）会显式清零** ⇒ 不继承上一个任期的权限。消费方：上传端点的 403 闸（片 B）与 user DTO 下发（portal.md §2.6）；界面隐藏不是闸，服务端才是 |
-| `last_activity_at` | 该用户**最近一次亲口说话**的时刻 = 按下发送那一刻（迁移 `0031`，`timestamptz`，issue #497 方案 A3）。**可空且无默认值**：新开户与从未说过话的账号就是 `NULL`（不能拿 `now()` 充当活动）。**写入点只有两处**（不新增第三处）：`sessions.js#postMessage`（本站唯一发送路，直发与队列投递都走它）与 `queued-inputs.js#enqueueQueuedInput`（运行中按回车那一刻就是活动）。**不算**活动：agent 跑动（run 生命周期与终态）、页面刷新/重开、会话改名与归档、预览访问、程序化 token（`api_tokens`）、以及**登录本身** ⇒ 它**允许比 `last_login_at` 旧**（登录了但一句话没说）：两条独立时间线，**不得**在登录路径顺手补写。一次性回填只动 `last_activity_at IS NULL` 的行（取 `messages` 里 `role='user' AND synthetic=false` 的 `MAX(created_at)`，join `chat_sessions` 拿 `user_id`）；回填后仍无用户消息的账号保持 `NULL`，不拿 `last_login_at`/`created_at` 冒充。**不建索引**（只作返回列，不参与过滤/排序，口径同 `last_login_at`）。**重新开户（同名 `disabled` 行再激活）不清本列**——与上一行 `file_upload_enabled` 的显式清零**相反**：权限清零是因为权限不继承任期，而这一列是**事实**，事实不需要被抹掉（那段历史真的发生过）。消费方：管理台 user DTO（`admin.js#safeUser` / `listUsers`，portal.md §12；`GET /api/me` 与两个登录端点的 §2.6 DTO **不带**本列）与管理台用户列表第 8 格（主行=最后活动、副行小字=`登录于 …`，空值渲染成「从未活动」而不是「今天」） |
-| `must_change_password` | boolean `NOT NULL DEFAULT false`（迁移 `0021`，issue #614）：true ⇒ 受限会话（`RESTRICTED_SESSION_ALLOWLIST`），只允许改密码等极少数路由；`POST /api/me/password` 改密成功后清回 false。**新建用户与管理员重置密码会置 true**，强制本人首次登录改密；`bootstrap-admin` 不置（吃默认 false） |
-| `totp_login_enabled` | boolean `NOT NULL DEFAULT true`（迁移 `0030`，issue #500）：per-user 登录是否启用 TOTP 第二步。与 `totp_enabled`（=已绑密钥）**分开**——「已绑定」≠「登录要用」，关掉登录**不清 `totp_secret`**（重新开启即恢复） |
-| `locale` | per-user 账号级语言偏好（迁移 `0048`，`VARCHAR(8)`，**可空**，issue #828 P1）。`NULL` = 「没设过」= **跟随浏览器**（不是第三个哨兵值；「显式选了中文」与「没设过」由此区分）；非空只收 `zh-CN` / `en` 两档。**值域不写 DB CHECK**（同 `0036`/`0046` 分层：写进 CHECK，「DB 值非法 ⇒ 回落浏览器」那条判据在真机上就进不去），归一化交写侧白名单 `db.js#normalizeUserLocale`（`en-US`/`en-GB`→`en`、`zh`/`zh-Hans`/`zh_CN`→`zh-CN`、空串/`null`→`null`）。优先级（前后端同序）：账号值 > cookie > localStorage > 浏览器语言 > `zh-CN`。谁能改：本人 `PATCH /api/me/locale` 或管理员 `PATCH /api/admin/users/:id`（`createUser` 不接受该入参，开户一律 `NULL`）。**服务端不查库定语言**（库是跨设备真相、cookie 是每请求载体，登录后由前端把前者灌进后者）。消费方：登录响应与 `GET /api/me` 的 user DTO 带 `locale`（可能 `null`，P2 前端据此落 cookie；portal.md §2.6） |
+| `login` | Login name. **The database keeps the original case as typed** (display fidelity); uniqueness is **case-insensitive** (#1011): the carrier is the expression unique index `users_login_lower_ux` (built on `lower(login)`, incremental migration `0053`); `users_login_key` in the baseline `docs/data/schema.sql` (the verbatim-column unique constraint) is a **frozen artifact**, after being `DROP CONSTRAINT`d by 0053 it is **not written back** to the baseline. All lookups by name go through the SQL side `lower(login) = lower($1)` (normalization has only one implementation in PG) |
+| `email` | Email. Also **stored verbatim**, uniqueness **case-insensitive**: the carrier is the expression unique index `users_email_lower_ux` (built on `lower(email)`, migration `0053`); the baseline's `users_email_key` is frozen and not written back. "Different people sharing the same email" is still **not allowed** (uniqueness is kept, it just becomes case-insensitive); a `NULL` `email` **may have many rows** (Postgres unique constraints / unique indexes ignore `NULL`, this is already the case, 0053 does not change it) |
+| `role` | `fde` / `admin`. **Assigned locally by the platform** (admin console / `bootstrap-admin`); OIDC only authenticates and does not sync from the claim (ruling 2026-11-30, Spec §7.1); P1 local accounts are maintained in the local table (env §4 ⚠️) |
+| `fde_name` | FDE identifier = the `<name>` of the container name `fde-<name>`, and the first segment of the preview domain; `NULL` when no container exists. Unique across the whole table |
+| `auth_source` / `oidc_sub` | `local` / `oidc`; OIDC JIT provisioning keys off `email` + `oidc_sub` (Spec §7.1). P1 is always `local` (portal.md §2.1) |
+| `password_hash` / `totp_secret` | Local accounts: argon2id hash + **mandatory TOTP** (Spec §7.1); the TOTP seed is delivered only via bootstrap, not through the public API (portal.md §2.1) |
+| `last_totp_step` | TOTP single-code replay prevention (portal.md §2.9.4): the time step of the most recent successful verification (`bigint`, `floor(unix_seconds/30)`); the same code within the same time window (step ≤ the recorded value) is rejected, and a successful verification advances it atomically |
+| `status` / `disabled_at` | `active` / `disabled` / `awaiting_credential`. A per-FDE PAT host is temporarily `awaiting_credential` after onboarding; it returns to `active` once the corresponding Git credential is written successfully; offboarding disables it (Spec §7.3) |
+| `mail_otp_enabled` | per-user "email verification code" toggle (migration `0028`, `NOT NULL DEFAULT false`). **Defaults to false**: turning on the global mail channel no longer automatically requires everyone to use email codes; an admin must turn it on user by user (portal.md §2.2). Only `PATCH /api/admin/users/:id` can change it (§12) |
+| `file_upload_enabled` | per-user "file upload" toggle (migration `0029`, `NOT NULL DEFAULT false`, issue #472). **Defaults to false** with **zero backfill**: uploading is a capability that writes to the user's disk, under the same rule as TOTP / email verification codes, turned on explicitly by an admin in the admin console Edit → Security. Who can change it: only `PATCH /api/admin/users/:id` (`createUser` does not accept this input, onboarding is always false); **re-onboarding (reactivating a same-named disabled row) explicitly zeroes it** ⇒ it does not inherit the permissions of the previous term. Consumers: the 403 gate on the upload endpoint (slice B) and the user DTO delivery (portal.md §2.6); hiding in the UI is not the gate, the server is |
+| `last_activity_at` | The time this user last **spoke in person** = the instant they hit send (migration `0031`, `timestamptz`, issue #497 plan A3). **Nullable with no default**: a freshly onboarded account and one that has never spoken are simply `NULL` (you cannot use `now()` as activity). **There are only two write points** (do not add a third): `sessions.js#postMessage` (the site's only send path; both direct sends and queued delivery go through it) and `queued-inputs.js#enqueueQueuedInput` (the instant one presses enter during a run is activity). What does **not** count as activity: the agent running (the run lifecycle and its terminal states), page reload / reopen, session rename and archiving, preview access, programmatic tokens (`api_tokens`), and **login itself** ⇒ it **is allowed to be older than `last_login_at`** (logged in but never said a word): two independent timelines, and you **must not** opportunistically write it on the login path. The one-time backfill only touches rows where `last_activity_at IS NULL` (take the `MAX(created_at)` of `role='user' AND synthetic=false` rows in `messages`, join `chat_sessions` to get `user_id`); after backfill, accounts with no user message stay `NULL`, not faked with `last_login_at`/`created_at`. **No index** (it is only a return column, not used for filtering/sorting, same convention as `last_login_at`). **Re-onboarding (reactivating a same-named `disabled` row) does not clear this column** — the **opposite** of the explicit zeroing of `file_upload_enabled` in the row above: permissions are zeroed because permissions do not inherit across terms, whereas this column is a **fact**, and a fact does not need to be erased (that history really happened). Consumers: the admin-console user DTO (`admin.js#safeUser` / `listUsers`, portal.md §12; the §2.6 DTO of `GET /api/me` and the two login endpoints **do not carry** this column) and the admin-console user list, column 8 (main row = last activity, sub-line small text = `Logged in …`, empty rendered as "never active" rather than "today") |
+| `must_change_password` | boolean `NOT NULL DEFAULT false` (migration `0021`, issue #614): true ⇒ a restricted session (`RESTRICTED_SESSION_ALLOWLIST`) allows only a very few routes such as changing the password; after `POST /api/me/password` succeeds it is cleared back to false. **Creating a new user and an admin resetting a password set it to true**, forcing the person to change the password on first login; `bootstrap-admin` does not set it (takes the default false) |
+| `totp_login_enabled` | boolean `NOT NULL DEFAULT true` (migration `0030`, issue #500): whether per-user login enables the TOTP second step. Kept **separate** from `totp_enabled` (= a secret is bound) — "bound" ≠ "used at login", turning off login **does not clear `totp_secret`** (re-enabling restores it) |
+| `locale` | per-user account-level language preference (migration `0048`, `VARCHAR(8)`, **nullable**, issue #828 P1). `NULL` = "not set" = **follow the browser** (it is not a third sentinel value; this is how "explicitly chose Chinese" differs from "not set"); when non-empty only two values are accepted: `zh-CN` / `en`. **The value domain writes no DB CHECK** (layering same as `0036`/`0046`: were it written into a CHECK, the criterion "an illegal DB value ⇒ fall back to the browser" would never be reachable on a real machine); normalization is delegated to the write-side allowlist `db.js#normalizeUserLocale` (`en-US`/`en-GB`→`en`, `zh`/`zh-Hans`/`zh_CN`→`zh-CN`, empty string/`null`→`null`). Priority (frontend and backend in the same order): account value > cookie > localStorage > browser language > `zh-CN`. Who can change it: the person via `PATCH /api/me/locale`, or an admin via `PATCH /api/admin/users/:id` (`createUser` does not accept this input, onboarding is always `NULL`). **The server does not query the DB to decide the language** (the DB is the cross-device truth, the cookie is a per-request carrier; after login the frontend feeds the former into the latter). Consumers: the login response and the user DTO of `GET /api/me` carry `locale` (it may be `null`, in P2 the frontend drops it into a cookie accordingly; portal.md §2.6) |
 
-**状态机**：常规账号 `active → disabled`；Git 开户 `active → awaiting_credential → active`（必须写入指定 host 的 PAT）；offboarding 可从任一态转为 `disabled`。
-产生方：onboarding workflow / Git credential 管理 / 对账任务；消费方：登录、forward-auth、容器调度（仅 `active` 可运行）。
+**State machine**: a normal account `active → disabled`; Git onboarding `active → awaiting_credential → active` (the PAT for the specified host must be written); offboarding can move from any state to `disabled`.
+Producers: onboarding workflow / Git credential management / reconciliation tasks; consumers: login, forward-auth, container scheduling (only `active` may run).
 
 ### 1.2 `login_sessions` — 登录会话
 
