@@ -137,6 +137,9 @@ function createSmtpSink(port) {
     sock.setEncoding('utf8');
     const send = (line) => sock.write(`${line}\r\n`);
     sock.on('error', () => safe(() => sock.destroy()));
+    // 标准 SMTP 服会在连接建立时主动发一行 `220 <domain> Service ready` 横幅；nodemailer 连上后先等这行，
+    // 收不到就报 "Greeting never received" 超时。必须在收到任何命令之前先吐这行。
+    send('220 pwreset-e2e sink ESMTP ready');
     sock.on('data', (chunk) => {
       buf += chunk;
       let idx;
@@ -244,6 +247,31 @@ function extractCode(data) {
   assert.ok(m, `未从邮件正文里抠出 6 位码：\n${data}`);
   return m[1];
 }
+// 邮件正文可能被 nodemailer 编成 base64 / quoted-printable（中文正文会走 base64）。
+// 把 DATA 拆成头/体并按 CTE 字节级解码回 UTF-8 文本（语言判定与抠码都要作用在解码后的正文上）。
+function decodeMailBody(data) {
+  const raw = String(data).replace(/\r\n/g, '\n');
+  const sep = raw.indexOf('\n\n');
+  const head = sep >= 0 ? raw.slice(0, sep) : '';
+  const body = sep >= 0 ? raw.slice(sep + 2) : raw;
+  const cte = (head.match(/content-transfer-encoding:\s*([^\s;]+)/i) || [])[1];
+  if (cte && cte.toLowerCase() === 'base64') {
+    return Buffer.from(body.replace(/\s+/g, ''), 'base64').toString('utf8');
+  }
+  if (cte && cte.toLowerCase() === 'quoted-printable') {
+    const bytes = [];
+    const soft = body.replace(/=\n/g, '');
+    for (let i = 0; i < soft.length; i += 1) {
+      if (soft[i] === '=' && /[0-9A-Fa-f]{2}/.test(soft.slice(i + 1, i + 3))) {
+        bytes.push(parseInt(soft.slice(i + 1, i + 3), 16)); i += 2;
+      } else bytes.push(soft.charCodeAt(i));
+    }
+    return Buffer.from(bytes).toString('utf8');
+  }
+  return body;
+}
+// 取一封已落 sink 的信的「可读正文」（解码 base64/QP）。
+function mailText(mail) { return decodeMailBody(mail ? mail.data : ''); }
 
 test('issue #1034 自助重设口令全链路（隔离栈真 e2e）', { timeout: 18 * 60 * 1000 }, async (t) => {
   // ---- 隔离护栏 + 端口可用性 ----
@@ -330,6 +358,15 @@ test('issue #1034 自助重设口令全链路（隔离栈真 e2e）', { timeout:
         INSERT INTO login_sessions (user_id, token_hash, expires_at)
           SELECT id, '${tokenB}', now() + interval '1 day' FROM users WHERE login='${USERS.B.login}';
       `);
+      // ⚠ mailer provider 有 60s 进程内缓存：portal 启动期会先读到迁移默认（transport=disabled）的 mail_settings
+      //   行并把「disabled」缓存住；我在同一条 60s 窗口里 upsert smtp 配置也不会被读到（⇒ email_channel_disabled）。
+      //   唯一不碰生产代码的失效手段 = 重启 portal 容器（清空进程内缓存；数据在命名卷里，restart 不丢），
+      //   于是第一次 get() 重读到我的 smtp 配置。restart 会重跑入口（迁移幂等），再等就绪。
+      docker(`restart ${STATION_PORTAL_NAME}`);
+      await waitFor(async () => {
+        const r = await fetch(`${PORTAL}/healthz`).catch(() => null);
+        return r && r.status === 200 ? true : null;
+      }, { label: `portal healthz after restart (${PORTAL})`, timeoutMs: 120000 });
       // 取 cookie 名：登录 B（口令直通），从 Set-Cookie 里 parse。
       const loginB = await postJson('/api/auth/login', { login: USERS.B.login, password: USERS.B.oldPw });
       assert.equal(loginB.status, 200, `pre-login B 期望 200（口令直通），实得 ${loginB.status} body=${loginB.text}`);
@@ -342,13 +379,19 @@ test('issue #1034 自助重设口令全链路（隔离栈真 e2e）', { timeout:
 
     // ③ 判据 1 主链路
     await t.test('判据1 主链路 request→收信→读码→verify 全 200', async () => {
+      // 诊断：从 portal 容器探测到宿主 sink 的连通性（排除「容器连不上宿主」这一类原因）。
+      t.diagnostic('容器→sink 连通性：' + String(safe(() => docker(
+        `exec ${STATION_PORTAL_NAME} node -e 'require("net").connect(${sink.port},"${S.gatewayIp}").on("connect",()=>{console.log("CONNECT_OK");process.exit(0)}).on("error",(e)=>{console.log("CONNECT_ERR",e.code);process.exit(0)})'`,
+      ))).trim());
       const reqRes = await postJson('/api/auth/password-reset/request', { login: USERS.A.login }, { headers: { 'X-Forwarded-For': nextXff() } });
       assertCodeSent(reqRes, '判据1 request');
       S.referenceBody = reqRes.text;
+      // 诊断：审计里的发信分叉（account_not_found / email_channel_disabled / send_failed / sent=true…）。
+      t.diagnostic('审计 reason：' + psql(`SELECT details FROM audit_log WHERE action='auth.password_reset_requested' AND target='${USERS.A.login}' ORDER BY id DESC LIMIT 1`));
       await sink.waitForMail({ timeoutMs: 30000 });
       const mail = sink.mailsTo(USERS.A.email).at(-1);
       assert.ok(mail, 'A 的重设信未落到 sink');
-      S.mainCode = extractCode(mail.data);
+      S.mainCode = extractCode(mailText(mail));
       const verifyRes = await postJson('/api/auth/password-reset/verify',
         { login: USERS.A.login, code: S.mainCode, new_password: USERS.A.newPw },
         { headers: { 'X-Forwarded-For': nextXff() } });
@@ -418,7 +461,7 @@ test('issue #1034 自助重设口令全链路（隔离栈真 e2e）', { timeout:
         await sleep(500);
         const mail = sink.mailsTo(USERS[key].email).at(-1);
         assert.ok(mail, `判据8 ${key} 未收到信`);
-        return extractCode(mail.data);
+        return extractCode(mailText(mail));
       };
       const fails = [];
       // 码错：G 有活码，提交另一个错码 ⇒ mismatch。
@@ -455,7 +498,7 @@ test('issue #1034 自助重设口令全链路（隔离栈真 e2e）', { timeout:
       assertCodeSent(r, '判据9 request');
       await sleep(500);
       const mail = sink.mailsTo(USERS.H.email).at(-1);
-      const code = extractCode(mail.data);
+      const code = extractCode(mailText(mail));
       const first = await postJson('/api/auth/password-reset/verify',
         { login: USERS.H.login, code, new_password: 'first-new-pass-1' }, { headers: { 'X-Forwarded-For': nextXff() } });
       assert.equal(first.status, 200, `判据9 首次 verify 期望 200，实得 ${first.status} body=${first.text}`);
@@ -471,18 +514,20 @@ test('issue #1034 自助重设口令全链路（隔离栈真 e2e）', { timeout:
       await sleep(500);
       const mailA = sink.mailsTo(USERS.A.email).at(-1);
       assert.ok(mailA, '判据10 A 未收到信');
+      const textA = mailText(mailA);
       // 中文正文不得含英文重设码句子。
       for (const eng of ['Your password reset verification code', 'verification code is', 'Enter it on the password reset page', 'this is not the sign-in code']) {
-        assert.ok(!mailA.data.includes(eng), `判据10 A(zh) 正文不应含英文句子「${eng}」：\n${mailA.data}`);
+        assert.ok(!textA.includes(eng), `判据10 A(zh) 正文不应含英文句子「${eng}」：\n${textA}`);
       }
-      assert.match(mailA.data, /[\p{Script=Han}]/u, '判据10 A(zh) 正文应含汉字');
+      assert.match(textA, /[\p{Script=Han}]/u, '判据10 A(zh) 正文应含汉字');
       // B(en) 用 Accept-Language: zh-CN（请求线索=中文）→ 仍应英文。
       await postJson('/api/auth/password-reset/request', { login: USERS.B.login }, { headers: { 'X-Forwarded-For': nextXff(), 'Accept-Language': 'zh-CN' } });
       await sleep(500);
       const mailB = sink.mailsTo(USERS.B.email).at(-1);
       assert.ok(mailB, '判据10 B 未收到信');
-      assert.ok(!/[\p{Script=Han}]/u.test(mailB.data), `判据10 B(en) 正文不应含汉字：\n${mailB.data}`);
-      assert.match(mailB.data, /password reset verification code/i, '判据10 B(en) 正文应是英文重设码信');
+      const textB = mailText(mailB);
+      assert.ok(!/[\p{Script=Han}]/u.test(textB), `判据10 B(en) 正文不应含汉字：\n${textB}`);
+      assert.match(textB, /password reset verification code/i, '判据10 B(en) 正文应是英文重设码信');
     });
 
     // ⑬ 判据 11 口令强度（失败路径不消费码）
@@ -490,7 +535,7 @@ test('issue #1034 自助重设口令全链路（隔离栈真 e2e）', { timeout:
       const r = await postJson('/api/auth/password-reset/request', { login: USERS.I.login }, { headers: { 'X-Forwarded-For': nextXff() } });
       assertCodeSent(r, '判据11 request');
       await sleep(500);
-      const code = extractCode(sink.mailsTo(USERS.I.email).at(-1).data);
+      const code = extractCode(mailText(sink.mailsTo(USERS.I.email).at(-1)));
       const oversized = 'x'.repeat(300);
       for (const bad of ['', oversized]) {
         const res = await postJson('/api/auth/password-reset/verify',
