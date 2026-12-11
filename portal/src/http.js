@@ -63,7 +63,9 @@ import * as mcpCreds from './mcp-credentials.js'; // #946 阶段 3a：平台常�
 import { metricsApiPayload } from './system-metrics.js'; // #650：管理台系统监控（响应本体在那个模块，本文件只做匹配+递旋钮）
 // #946 3c：能力调用的进程内计数器（只计数，不往本文件加形状；读数经 `system-metrics.js` 的 `capabilities` 字段下发）
 import { incCapabilityCall, incPolicyDenied } from './capability-metrics.js';
-import { resolveRequestLocale } from './locale.js'; // #803 S1：请求语言谈判（错误文案 + 运行时设置 label/hint 共用，纯函数零依赖）
+// #803 S1：请求语言谈判（错误文案 + 运行时设置 label/hint 共用，纯函数零依赖）。
+// #1031 第 1 片：`resolveMailLocale`（发信只发单语：账号 locale 优先，NULL 才谈判请求）+ `DEFAULT_LOCALE`（模板表落回键）。
+import { DEFAULT_LOCALE, resolveMailLocale, resolveRequestLocale } from './locale.js';
 import { normalizeUserLocale, setUserLocale } from './db.js'; // #828 P1：账号级语言偏好的写侧归一化 + 写库
 import { enqueueMaterializeChange } from './outbox.js'; // #1008：语言变了要按新语言重物化该工位的 `~/AGENTS.md`
 
@@ -3620,7 +3622,12 @@ async function handleAdminMailTest(req, res, ctx, session) {
   ctx.mailTestLimiter.recordFailure(limiterKey);
 
   const at = new Date().toISOString();
-  const sent = await mailer.send(mailSettings.buildTestMessage({ to, at }));
+  // #1031 第 1 片：测试信也单语，语言取点测试信那位管理员的账号 locale（NULL 才谈判本次请求）。
+  const sent = await mailer.send(mailSettings.buildTestMessage({
+    to,
+    at,
+    locale: resolveMailLocale({ userLocale: session.user.locale, req }),
+  }));
   if (!sent.ok) {
     const reason = typeof sent.reason === 'string' && sent.reason !== '' ? sent.reason : 'send_failed';
     await auth.audit(ctx.pool, {
@@ -5324,23 +5331,53 @@ function emailCodePolicy(config) {
 }
 
 /**
- * 邮箱码的邮件正文（**只在这里**拼入明文码；审计/日志绝不取这个字符串）。
- *
- * 双语（2026-11-10 用户要求「验证码邮件请使用双语」）：中文在前、英文紧随其后，两种语言各写一次
- * 有效期——收件人未必读得懂中文，而验证码邮件是登录的**唯一**凭据来源，看不懂就等于收不到。
- * 有效期分钟数从 `ttlSeconds` 现算（`EMAIL_CODE_TTL_SECONDS` 可覆盖），**不写死 10**。
+ * 邮箱码的**单语**模板表（issue #1031 第 1 片）：一个 locale 一套完整正文，不中英混排。
+ * 硬口径：`zh-CN` 里一个英文句子都没有，`en` 里一个汉字都没有（含「如非本人操作…」那两句提示）。
  */
-function emailCodeMessage(code, ttlSeconds) {
-  const minutes = Math.max(1, Math.round(ttlSeconds / 60));
-  return {
-    subject: 'FDE Station 登录验证码 / Sign-in verification code',
-    text: [
+const EMAIL_CODE_TEMPLATES = {
+  'zh-CN': {
+    subject: 'FDE Station 登录验证码',
+    text: (code, minutes) => [
       `你的登录验证码是 ${code}，${minutes} 分钟内有效。`,
-      `Your sign-in verification code is ${code}. It is valid for ${minutes} minutes.`,
       '',
       '如非本人操作，请忽略本邮件并考虑联系管理员。',
+    ],
+  },
+  en: {
+    subject: 'FDE Station sign-in verification code',
+    text: (code, minutes) => [
+      `Your sign-in verification code is ${code}. It is valid for ${minutes} minutes.`,
+      '',
       "If you didn't try to sign in, you can ignore this email — consider telling your administrator.",
-    ].join('\n'),
+    ],
+  },
+};
+
+/**
+ * 邮箱码的邮件正文（**只在这里**拼入明文码；审计/日志绝不取这个字符串）。
+ *
+ * 单语（issue #1031 第 1 片**推翻** 2026-11-10 的「验证码邮件请使用双语」）：一封只写一种语言。
+ * 取哪一种由调用方用 `resolveMailLocale({ userLocale: 账号.locale, req })` 决定——账号设过就以账号为准
+ * （跨设备一致），没设过才谈判 `Accept-Language` / `locale` cookie，最终落回 `DEFAULT_LOCALE`。
+ * 表里没有的 locale 一律落回 `DEFAULT_LOCALE`（不抛、不发双语）。
+ * 有效期分钟数从 `ttlSeconds` 现算（`EMAIL_CODE_TTL_SECONDS` 可覆盖），**不写死 10**。
+ * @param {string} code 明文验证码（只出现在返回的字符串里）
+ * @param {number} ttlSeconds 有效期秒数
+ * @param {unknown} [locale] 已谈出的语言，缺省 `DEFAULT_LOCALE`
+ * @returns {{subject: string, text: string}}
+ */
+export function emailCodeMessage(code, ttlSeconds, locale = DEFAULT_LOCALE) {
+  // `Object.hasOwn` 而不是 `EMAIL_CODE_TEMPLATES[locale] ?? …`：`{}` 字面量带着 `Object.prototype`，
+  // 传 `'constructor'` / `'toString'` / `'__proto__'` 会命中继承来的函数（真值）⇒ `template.text`
+  // 不是函数、直接 TypeError，而不是落回缺省。本函数已 export，口径与 `locale.js#normalizeLocale`
+  // 同一纪律（那边 :53 有同一条账）。
+  const template = Object.hasOwn(EMAIL_CODE_TEMPLATES, locale)
+    ? EMAIL_CODE_TEMPLATES[locale]
+    : EMAIL_CODE_TEMPLATES[DEFAULT_LOCALE];
+  const minutes = Math.max(1, Math.round(ttlSeconds / 60));
+  return {
+    subject: template.subject,
+    text: template.text(code, minutes).join('\n'),
   };
 }
 
@@ -5436,7 +5473,11 @@ async function handleEmailCodeRequired(req, res, ctx, { user, email, ip }) {
 
   const code = loginEmailCode.generateEmailCode();
 
-  const sent = await mailer.send({ to: email, ...emailCodeMessage(code, policy.ttlSeconds) });
+  // #1031 第 1 片：单语发信，语言以该账号的 `users.locale` 为权威，NULL 才谈判本次请求。
+  const sent = await mailer.send({
+    to: email,
+    ...emailCodeMessage(code, policy.ttlSeconds, resolveMailLocale({ userLocale: user.locale, req })),
+  });
   if (!sent.ok) {
     await auth.audit(pool, {
       actorId: user.id,
@@ -5747,7 +5788,11 @@ async function handleLoginEmailCodeResend(req, res, ctx) {
   // ⇒ 用户手上的旧码仍然有效，且「立刻重试」不会被自己没收到的那封信的 created_at 卡 60s。
   // （代价：若发信成功而 INSERT 失败——纯 DB 故障——用户拿到的码不在库里。那是 500 级故障，
   //   与「发信失败被冷却卡 60s」这条**必然发生**的日常路径相比，取舍明确。）
-  const sent = await mailer.send({ to: loaded.email, ...emailCodeMessage(code, policy.ttlSeconds) });
+  const sent = await mailer.send({
+    to: loaded.email,
+    // #1031 第 1 片：重发与首次发信同语言（都以账号 locale 为权威）。
+    ...emailCodeMessage(code, policy.ttlSeconds, resolveMailLocale({ userLocale: loaded.user.locale, req })),
+  });
   if (!sent.ok) {
     await auth.audit(pool, {
       actorId: loaded.user.id,

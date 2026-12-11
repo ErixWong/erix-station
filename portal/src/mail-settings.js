@@ -268,24 +268,55 @@ export async function updateMailSettings({ pool, actorId = null, fields } = {}) 
 }
 
 /**
- * 测试发信的正文（**不含验证码**：这是运维手点的一封探活信，正文只有「这是测试信 + 时间戳」）。
- * 收件人/时间戳由调用方给，本函数保持纯函数（单测好钉）。
- * feat-261111-01：改成中英双语（同一件事两种语言各写一次，不是只翻译标题）——收件人可能是
- * 非中文运维，而探活信也是「通道可用」的证据，得让两边的人都看得懂它不是验证码。
+ * 测试信的**单语**模板表（issue #1031 第 1 片）：一个 locale 一套正文，连时间戳那一行也各自写。
+ * 硬口径：`zh-CN` 里一个英文句子都没有（只留产品名 `FDE Station` 与协议名 `SMTP` 这类固有名词），
+ * `en` 里一个汉字都没有。
  */
-export function buildTestMessage({ to, at }) {
-  const stamp = at instanceof Date ? at.toISOString() : String(at ?? new Date().toISOString());
-  return {
-    to,
-    subject: 'FDE Station 邮件通道测试 / Mail channel test',
-    text: [
+const TEST_MAIL_TEMPLATES = {
+  'zh-CN': {
+    subject: 'FDE Station 邮件通道测试',
+    text: (to, stamp) => [
       '这是一封来自 FDE Station 管理台的测试邮件，用于确认邮件通道（SMTP）配置可用。',
-      'This is a test email from the FDE Station admin console, used to check that the mail channel (SMTP) is configured correctly.',
+      `收件人：${to}`,
       '',
-      `发送时间 / Sent at: ${stamp}`,
+      `发送时间：${stamp}`,
       '',
       '这不是登录验证码，无需任何操作。',
+    ],
+  },
+  en: {
+    subject: 'FDE Station mail channel test',
+    text: (to, stamp) => [
+      'This is a test email from the FDE Station admin console, used to check that the mail channel (SMTP) is configured correctly.',
+      `To: ${to}`,
+      '',
+      `Sent at: ${stamp}`,
+      '',
       'This is not a sign-in verification code — no action is needed.',
-    ].join('\n'),
+    ],
+  },
+};
+
+/**
+ * 测试发信的正文（**不含验证码**：这是运维手点的一封探活信，正文只有「这是测试信 + 时间戳」）。
+ * 收件人/时间戳由调用方给，本函数保持纯函数（单测好钉）。
+ * issue #1031 第 1 片：推翻 feat-261111-01 的中英双语——一封探活信只写一种语言，取哪一种由调用方
+ * （`http.js` 里 `resolveMailLocale({ userLocale: session.user.locale, req })`）决定：点测试信那位管理员
+ * 的账号 locale 是权威，没设过才谈判请求。表里没有的 locale 落回 `zh-CN`。
+ * @param {{to: string, at?: Date|string, locale?: unknown}} opts
+ * @returns {{to: string, subject: string, text: string}}
+ */
+export function buildTestMessage({ to, at, locale = 'zh-CN' }) {
+  const stamp = at instanceof Date ? at.toISOString() : String(at ?? new Date().toISOString());
+  // `Object.hasOwn` 而不是 `TEST_MAIL_TEMPLATES[locale] ?? …`：`{}` 字面量带着 `Object.prototype`，
+  // 传 `'constructor'` / `'__proto__'` 这类名会命中继承来的函数 ⇒ `template.text` 不是函数、直接
+  // TypeError，而不是落回缺省。本函数已 export，口径同 `locale.js#normalizeLocale`（那边 :53 同一条账）。
+  const template = Object.hasOwn(TEST_MAIL_TEMPLATES, locale)
+    ? TEST_MAIL_TEMPLATES[locale]
+    : TEST_MAIL_TEMPLATES['zh-CN'];
+  return {
+    to,
+    subject: template.subject,
+    text: template.text(to, stamp).join('\n'),
   };
 }
