@@ -1,49 +1,49 @@
-# 部署参数清单（env.md）
+# Deployment parameter inventory (env.md)
 
 > **Language:** English · [简体中文](env.zh.md)
 
-> 本文是 **FDE Station 的部署参数清单（Deployment Parameter Spec）**，不是「某台机器的环境事实清单」。
+> This document is the **deployment parameter inventory for FDE Station (Deployment Parameter Spec)**, not "an environment fact sheet for one machine".
 >
-> **定位**：我们不一定要在任何已实测过的环境里部署——目标环境可能完全不同。因此本文的每个参数给出四要素：**参数名 / 语义 / 取值来源 / 示例值**。部署时由运维/决策者在**目标环境**上按 §9 跑探测命令、按附录填 ⚠️ 项，即可得到 §10 的全部 deploy 变量。
+> **Positioning**: we are not necessarily deploying into any environment we have already measured — the target environment may be entirely different. Therefore every parameter in this document states four elements: **parameter name / semantics / where the value comes from / example value**. At deployment time, ops / the decision maker runs the probing commands of §9 on the **target environment** and fills in the ⚠️ items according to the appendix; that yields all the deploy variables of §10.
 >
-> 规格 [`design/fde-platform.md`](design/fde-platform.md) 中一切环境相关取值（域名、路径、端口、版本），部署时以本文的参数定义为准；本文没有的参数，先补本文再引用（见 [`README.md`](README.md) §四 写作纪律 3）。
+> For every environment-dependent value in the specification [`design/fde-platform.md`](design/fde-platform.md) (domains, paths, ports, versions), the parameter definitions in this document are authoritative at deployment time; for a parameter this document does not have, extend this document first and only then reference it (see [`README.md`](README.md) §4 writing discipline 3).
 >
-> 取值来源分三类：
-> - **决策者提供**：组织/业务事实（base domain、证书方式、ACME email、SSO）。出口策略（egress）**不是平台参数**，而是**外部依赖（安全团队）+ 部署前置条件**（决策者 2026-09，issue #3），见 §3。
-> - **目标环境探测**：机器事实（Docker 版本、端口可用性、资源、路径），必须在目标环境上实测，§9 给出探测命令。
-> - **平台规范固定**：规格已定，不随环境变化（域名规则、网络划分、「ingress 是唯一入口」、不 publish 的端口等）。
+> There are three kinds of value sources:
+> - **Provided by the decision maker**: organisation / business facts (base domain, certificate method, ACME email, SSO). The egress policy is **not a platform parameter**, it is **an external dependency (the security team) + a deployment precondition** (decision maker 2026-09, issue #3), see §3.
+> - **Probed on the target environment**: machine facts (Docker version, port availability, resources, paths), which must be measured on the target environment; §9 gives the probing commands.
+> - **Fixed by the platform specification**: already decided by the spec and does not vary with the environment (domain rules, network partitioning, "ingress is the only entrypoint", ports that are not published, and so on).
 >
-> **本机/参考实例的实测数值不在本仓库**（见 `~/projects/docs/station-dev-machine.md`，冷层，不在公网）；凡涉及具体机器数值处仅作示例。**参考实例仅用于验证配置可跑通，不是设计约束、不是部署目标**；目标环境的对应取值必须重新探测或向决策者确认（§9）。
+> **Measured values of this machine / the reference instance are not in this repository** (see `~/projects/docs/station-dev-machine.md`, cold layer, not on the public internet); wherever a concrete machine value appears it is only an example. **The reference instance exists only to verify that a configuration runs through; it is not a design constraint and not a deployment target**; the corresponding values for the target environment must be re-probed or confirmed with the decision maker (§9).
 
 ---
 
-## 0. P1 本地开发环境最小集（先把开发跑起来，最优先看本节）
+## 0. Minimal set for the P1 local development environment (get development running first; read this section before any other)
 
-> **优先级声明（决策者 2026-09，issue #3 评论）**：「公网443和本项目啥关系？我们是写代码啊，你随便搞个端口先把开发环境搞起来不行吗？」——**开发期不需要 443 / 公网可达 / DNS 泛解析 / 真实证书 / VPN**。本文 §1（DNS 泛解析行）、§2（整节）、§3（平台可达性行）、§5.1、§8（值见冷层）、§9 第 6/10/11 项、附录 A 第 2/3/5 项均为**部署期事项（P1 开发不需要）**，已逐处标注；开发期只看本节即可开工。
+> **Priority statement (decision maker 2026-09, comment on issue #3)**: "What does public 443 have to do with this project? We are writing code — can't you just pick some port and get the development environment up first?" — **during development you do not need 443 / public reachability / DNS wildcard resolution / a real certificate / VPN**. In this document, §1 (the DNS wildcard resolution row), §2 (the whole section), §3 (the platform reachability row), §5.1, §8 (values live in the cold layer), items 6/10/11 of §9 and items 2/3/5 of appendix A are all **deployment-time matters (not needed for P1 development)** and have been marked at each of those places; during development, reading only this section is enough to start work.
 
-P1 本地开发（写代码、起栈联调）只需：
+P1 local development (writing code, bringing the stack up for joint debugging) only needs:
 
-| 项 | 开发期做法 |
+| Item | What to do during development |
 |---|---|
-| 入口端口 | **127.0.0.1 + 任意高端口**。默认建议：Traefik `websecure` → **`8443`**，`web` → **`8090`**（参考实例 A 上已用 `ss -tlnp` 确认两者空闲，2026-09）。**注意避开本机已占用端口**（本机端口占用实况见冷层 `~/projects/docs/station-dev-machine.md`）；换机器或换端口前一律先 `ss -tlnp` 自查 |
-| portal 发布端口 | **`127.0.0.1:18080:8080`**（本机宿主 8080 已被占用（占用者见冷层） → 开发期 portal 宿主端口改用 `18080`，`PORTAL_HOST_PORT=18080`；容器内仍听 8080） |
-| 用户空间根 / 动态配置目录 | 开发期**可注入临时目录隔离**：`ERIX_USERSPACE_ROOT_HOST`（宿主用户空间根，默认 `/srv/erix/users`）与 `TRAEFIK_DYNAMIC_DIR_HOST`（Traefik 动态配置宿主目录，默认 `./traefik/dynamic`）——两者都**建议 0755**（portal 虽回加了 `CHOWN/DAC_OVERRIDE/FOWNER/SETGID/SETUID`（deploy-contract §1），开发期临时目录仍避免依赖特权位；station-docker-proxy 以 gid 1000 穿越目录（deploy-contract §5.1）；`mktemp -d` 默认 0700 需先 chmod） |
-| backend 子网 | **`172.32.0.0/24`**（本机该网段已被其他容器占用，取值见冷层 `~/projects/docs/station-dev-machine.md`）→ 开发期 `backend` 用 `172.32.0.0/24`，`BACKEND_SUBNET=172.32.0.0/24`；部署期规范值仍为 §5.2 的 `172.30.0.0/24`，由 `BACKEND_SUBNET` 覆盖） |
-| socket-proxy | 开发期**同样启用**：`station-docker-proxy` 单独挂 `/var/run/docker.sock`（RO），portal 经 `DOCKER_HOST=tcp://station-docker-proxy:2375` 访问 Docker API（不直挂 socket）；白名单见 deploy-contract §5.1（自研 admission proxy：方法+路径白名单 12 条 + create 参数级校验；**不再用** tecnativa 类别级 env 门） |
-| DB 首次初始化 | 由 `deploy/db-init/00-init.sh` 在 `station-db` **首次启动（空数据目录）**时以超级用户完成一次：`schema.sql`（baseline）→ 设两角色口令 → 回填 baseline checksum → `bootstrap.sql`（授权 + ownership 归正）→ 收紧跨库 CONNECT；**开发期同样**。增量迁移（`deploy/migrations/*.sql`）**由 portal 自己跑**：`MIGRATE_ON_START=1`（compose 显式值），portal 在监听端口前应用（§10） |
-| 域名 | **开发期已使用真实泛解析域名（2026-10-08 定稿，issue #57）**：`*.fde.erix.vip` 泛解析 → 宿主机 Tailscale IP（宿主 tailnet IP（取值见冷层））（比 DHCP LAN IP 稳定），浏览器/playwright/FDE 均可达；入口带端口 `:8090`（dev Traefik 不在 80/443）。`/etc/hosts` 逐条与 `*.localhost` 变通**降级为历史兜底**（仅本机无 DNS 可用时），不再是主路径。⚠️ 容器内解析与宿主无关：`station.<伞域>` / `llm.<伞域>` 恒走创建容器时注入的 hosts 映射（`--add-host` → 该 FDE 的 bridge 网关 IP，见本节末注与 §1），不依赖外部 DNS |
-| TLS | 自签证书，或直接 http 联调（当前 dev 采用 **http**：cookie 无 `Secure`，预览 URL 按 http 生成；升 https 时同步 `PORTAL_PUBLIC_BASE_URL`，见 §2 与验收清单） |
-| 证书方式 / DNS-01 / VPN-only / 公网可达性 / 443 冲突处理 | **一律部署期再管**（见 §2/§3/§5.1/§8.3 的「部署期事项」标注） |
+| Entry port | **127.0.0.1 + any high port**. Default suggestion: Traefik `websecure` → **`8443`**, `web` → **`8090`** (on reference instance A both were confirmed free with `ss -tlnp`, 2026-09). **Careful: avoid ports already occupied on this machine** (the actual port occupancy of this machine is in the cold layer `~/projects/docs/station-dev-machine.md`); before switching machine or port, always check with `ss -tlnp` first |
+| portal published port | **`127.0.0.1:18080:8080`** (host port 8080 on this machine is already occupied (the occupant is in the cold layer) → during development the portal host port uses `18080`, `PORTAL_HOST_PORT=18080`; inside the container it still listens on 8080) |
+| user-space root / dynamic configuration directory | during development **a temporary directory can be injected for isolation**: `ERIX_USERSPACE_ROOT_HOST` (host user-space root, default `/srv/erix/users`) and `TRAEFIK_DYNAMIC_DIR_HOST` (Traefik dynamic configuration host directory, default `./traefik/dynamic`) — for both, **0755 is recommended** (portal does add back `CHOWN/DAC_OVERRIDE/FOWNER/SETGID/SETUID` (deploy-contract §1), but during development a temporary directory must still avoid depending on privileged bits; station-docker-proxy traverses directories as gid 1000 (deploy-contract §5.1); `mktemp -d` defaults to 0700 and must be chmod'ed first) |
+| backend subnet | **`172.32.0.0/24`** (that segment is already occupied by other containers on this machine, the value is in the cold layer `~/projects/docs/station-dev-machine.md`) → during development `backend` uses `172.32.0.0/24`, `BACKEND_SUBNET=172.32.0.0/24`; the specification value for deployment remains `172.30.0.0/24` from §5.2, overridden by `BACKEND_SUBNET`) |
+| socket-proxy | **enabled during development as well**: `station-docker-proxy` mounts `/var/run/docker.sock` (RO) on its own, and portal reaches the Docker API through `DOCKER_HOST=tcp://station-docker-proxy:2375` (the socket is not mounted directly); the allowlist is in deploy-contract §5.1 (a self-written admission proxy: a 12-entry method+path allowlist + parameter-level validation for create; the tecnativa category-level env gate is **no longer used**) |
+| First DB initialisation | done once by `deploy/db-init/00-init.sh` as the superuser on the **first start of `station-db` (empty data directory)**: `schema.sql` (baseline) → set the passwords of the two roles → backfill the baseline checksum → `bootstrap.sql` (grants + ownership correction) → tighten cross-database CONNECT; **the same during development**. Incremental migrations (`deploy/migrations/*.sql`) are **run by portal itself**: `MIGRATE_ON_START=1` (an explicit value in compose), applied by portal before it listens on its port (§10) |
+| Domain | **development already uses a real wildcard-resolved domain (finalised 2026-10-08, issue #57)**: `*.fde.erix.vip` wildcard resolution → the host's Tailscale IP (the host's tailnet IP (value in the cold layer)) (more stable than a DHCP LAN IP), reachable from the browser / playwright / FDE; the entry carries the port `:8090` (dev Traefik is not on 80/443). Per-entry `/etc/hosts` and the `*.localhost` workaround are **demoted to a historical fallback** (only when this machine has no usable DNS), no longer the main path. ⚠️ In-container resolution is independent of the host: `station.<umbrella domain>` / `llm.<umbrella domain>` always go through the hosts mapping injected when the container is created (`--add-host` → that FDE's bridge gateway IP, see the note at the end of this section and §1), and do not depend on external DNS |
+| TLS | a self-signed certificate, or joint debugging over plain http (dev runs on **http**: the cookie has no `Secure`, preview URLs are generated as http; when upgrading to https, update `PORTAL_PUBLIC_BASE_URL` in step, see §2 and the acceptance checklist) |
+| Certificate method / DNS-01 / VPN-only / public reachability / 443 conflict handling | **always left to deployment time** (see the "deployment-time matters" markings in §2/§3/§5.1/§8.3) |
 
-> **容器内域名解析（开发期同样适用）**：FDE 容器内 `station-agentd` 访问 `station.<伞域>`、worker 访问 `llm.<伞域>` 都走 HTTPS 到 Traefik（伞域命名与平台规范同构，与 dev/prod 无关；端口按 §0 表，生产 443）。容器内解析**与宿主 DNS/`/etc/hosts` 无关**：创建 FDE 容器时注入 `--add-host station.<伞域>:<该 FDE 网关 IP>` + `--add-host llm.<伞域>:<该 FDE 网关 IP>`（默认池 `10.200.<n>.1`；大 FDE `10.201.<n>.1`；H-B，topology.md §4-L3/L7）。**ExtraHosts 在容器创建时定死**：切换 `BASE_DOMAIN` 后必须重建既有 FDE 容器才改到新域名。开发期自签/缺证书下 agentd 走 `rejectUnauthorized:false`（生产换系统信任，见 topology.md §4）。
+> **In-container domain name resolution (this also applies during development)**: inside an FDE container, `station-agentd` reaching `station.<umbrella domain>` and the worker reaching `llm.<umbrella domain>` both go over HTTPS to Traefik (the umbrella-domain naming is isomorphic to the platform specification, independent of dev/prod; the port follows the table in §0, production is 443). In-container resolution is **independent of the host's DNS / `/etc/hosts`**: when an FDE container is created, `--add-host station.<umbrella domain>:<that FDE's gateway IP>` + `--add-host llm.<umbrella domain>:<that FDE's gateway IP>` are injected (default pool `10.200.<n>.1`; large FDE `10.201.<n>.1`; H-B, topology.md §4-L3/L7). **ExtraHosts are fixed at container creation**: after switching `BASE_DOMAIN`, existing FDE containers must be recreated to move to the new domain. During development, with a self-signed / missing certificate, agentd uses `rejectUnauthorized:false` (in production switch to system trust, see topology.md §4).
 
-**上线验收清单（切伞域上线前按序过一遍，每项都要真跑；#57 阶段2 实测记录见 issue #57）**
+**Go-live acceptance checklist (go through it in order before switching the umbrella domain and going live; every item must actually be run; the phase-2 measurement record of #57 is in issue #57)**
 
-- [ ] 前置：`*.fde.erix.vip` 泛解析已配（§0 DNS 行 ✅）；`deploy/.env` 三项改齐（BASE_DOMAIN / PORTAL_HOST / PORTAL_PUBLIC_BASE_URL）；重建 portal + force-create edge + **重建 FDE 容器**（ExtraHosts 创建时定，见上注）；清 dev 旧 `*.fde.localhost` 分配记录
-- [ ] 浏览器（无 hosts 条目）`http://station.fde.erix.vip:8090` 登录成功；工作台正常
-- [ ] 签发预览票据 → URL = `http://<fde>-p-<port>.fde.erix.vip:8090?preview_ticket=…`（scheme/端口随公开入口）；兑换 302 的 Location 保留端口；Set-Cookie 为 host-only（无 Domain 属性）
-- [ ] 预览页渲染容器 dev server 内容；cookie 复访免票；无凭证直访 → 403 `preview_ticket_required`（fail-closed）
-- [ ] https 变体：☑ dev 实测 8443 可达但路由暂只挂 `web` 入口（P4 现状，伞域 8443 暂 404，非回归）——生产接 ACME 时同批挂 websecure，本项随生产验证
+- [ ] Preconditions: `*.fde.erix.vip` wildcard resolution configured (the DNS row of §0 ✅); the three entries of `deploy/.env` set consistently (BASE_DOMAIN / PORTAL_HOST / PORTAL_PUBLIC_BASE_URL); rebuild portal + force-create edge + **rebuild the FDE containers** (ExtraHosts are fixed at creation, see the note above); clear dev's old `*.fde.localhost` allocation records
+- [ ] Browser (with no hosts entry) logs in successfully at `http://station.fde.erix.vip:8090`; the workbench behaves normally
+- [ ] Issue a preview ticket → URL = `http://<fde>-p-<port>.fde.erix.vip:8090?preview_ticket=…` (scheme / port follow the public entry); the Location of the exchange 302 keeps the port; Set-Cookie is host-only (no Domain attribute)
+- [ ] The preview page renders the container's dev server content; revisiting with the cookie needs no ticket; direct access without credentials → 403 `preview_ticket_required` (fail-closed)
+- [ ] https variant: ☑ measured on dev that 8443 is reachable, but the routes are for now attached only to the `web` entry (the state of P4; the umbrella domain on 8443 is 404 for now, not a regression) — when production gets ACME, attach websecure in the same batch; this item is verified together with production
 
 ---
 
