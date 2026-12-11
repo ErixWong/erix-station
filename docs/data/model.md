@@ -100,100 +100,100 @@ For non-browser clients (scripts / agents / long-lived runners; portal.md §2.13
 | `slot` | Project port-block sequence number, determines starting port `4000 + slot*8` (Spec §8.2). `user_id + slot` is unique among active rows |
 | `deleted_at` | Deletion = soft delete + port reclamation (same transaction, portal.md §3.6); after soft delete name/slot can be reused |
 
-### 1.6 `chat_sessions` — 对话会话（UI 概念）
+### 1.6 `chat_sessions` — Chat sessions (UI concept)
 
-| 关键字段 | 语义 |
+| Key field | Semantics |
 |---|---|
-| `status` | `active / archived`；有进行中 run 时禁止归档（portal.md §4.2 `409 run_in_progress`） |
-| `last_seq` | **session 级 seq 分配器**：`messages.seq` 与 `run_events.seq` 都由它分配（同事务 `UPDATE ... SET last_seq = last_seq + 1 ... RETURNING`），保证 SSE 的 `Last-Event-ID` 语义（portal.md §5.1/§5.2）。这是原理三「状态在中心」在实时层的落点 |
-| `title` / `title_source` | 会话标题（issue #88）。`title_source` ∈ `auto`/`manual`（默认 `auto`，迁移 `0009-session-auto-title.sql`）：建会话显式传 title 或 PATCH 改 title → `manual`（手工优先，自动更新**只写 `auto` 行**）；worker 侧生成（2026-09-25 修订：agent 侧用既有 provider 轻量补全 ≤30 字符，随 `run_finished` 上报），portal 在 run 终态事件后异步评估落库（降级链：首条用户消息截断 → cwd basename），经 session SSE `session_updated` 推送前端 |
-| `auto_title_seq` | 上次自动标题更新时的 `last_seq` 快照（迁移 0009；`NULL` = 从未自动更新）——防抖判据「距上次更新 ≥ N 轮新 user 消息」的游标（`ERIX_SESSION_AUTO_TITLE_MIN_NEW` 调 N，`ERIX_SESSION_AUTO_TITLE=0` 关开关） |
-| `origin` | 会话来源标记（迁移 `0037`，`text NOT NULL DEFAULT 'human'`）：普通人工会话为 `human`；宏（macro）派生的会话写成 `macro:<template-name>`（如 `macro:run-review`）⇒ 面板与清理可据此区分人工与宏会话，宏会话按来源名归组 |
+| `status` | `active / archived`; archiving is forbidden when a run is in progress (portal.md §4.2 `409 run_in_progress`) |
+| `last_seq` | **Session-level seq allocator**: both `messages.seq` and `run_events.seq` are allocated from it (same transaction `UPDATE ... SET last_seq = last_seq + 1 ... RETURNING`), guaranteeing SSE `Last-Event-ID` semantics (portal.md §5.1/§5.2). This is the landing point of Principle 3 "state lives in the center" at the real-time layer |
+| `title` / `title_source` | Session title (issue #88). `title_source` ∈ `auto`/`manual` (default `auto`, migration `0009-session-auto-title.sql`): explicitly passing a title at session creation or PATCHing a title → `manual` (manual takes precedence, auto-update **only writes `auto` rows**); generated on the worker side (revised 2026-09-25: the agent side uses an existing provider for lightweight completion ≤30 characters, reported with `run_finished`), portal asynchronously evaluates and persists it after the run's terminal event (fallback chain: truncate first user message → cwd basename), pushed to the front end via session SSE `session_updated` |
+| `auto_title_seq` | Snapshot of `last_seq` at the last auto-title update (migration 0009; `NULL` = never auto-updated) — the cursor for the debounce criterion "at least N new user messages since last update" (`ERIX_SESSION_AUTO_TITLE_MIN_NEW` adjusts N, `ERIX_SESSION_AUTO_TITLE=0` disables the feature) |
+| `origin` | Session origin marker (migration `0037`, `text NOT NULL DEFAULT 'human'`): ordinary human sessions are `human`; sessions derived from macros write `macro:<template-name>` (e.g. `macro:run-review`) ⇒ panels and cleanup can distinguish human vs macro sessions accordingly, macro sessions are grouped by origin name |
 
-`active_run_id`（portal.md §4.1）**不落列**，由 `runs_one_active_per_session` 部分唯一索引覆盖的运行中 run 推导——避免两份真相（原理五同构：单一事实源）。
+`active_run_id` (portal.md §4.1) is **not stored as a column**; it is derived from the running run covered by the `runs_one_active_per_session` partial unique index — avoiding two sources of truth (isomorphic to Principle 5: single source of truth).
 
-### 1.7 `runs` — 一次 `runToolLoop` 生命周期
+### 1.7 `runs` — One `runToolLoop` lifecycle
 
-| 关键字段 | 语义 |
+| Key field | Semantics |
 |---|---|
-| `id` | **portal 生成的 UUID**，随任务下发给容器；禁止 cwd 派生（规格 §9.3-3：多用户会撞） |
-| `status` | 状态机见 §2.1 |
-| `termination` | run 结束时由 `runToolLoop` 返回值透传：**对象** `{reason, detail?}` jsonb（`persistence_failed` 额外带 `{operation, phase, sideEffect}`，见下方注）。<!-- DRIFT:termination-reason:begin -->当前 0.18.0 `reason ∈ {end_turn, no_tool, stall, max_rounds_cap, judge_done, continuation_exhausted, final_guard_unverified, aborted, failed, persistence_failed}`<!-- DRIFT:termination-reason:end -->（依据：`erix-agent/src/loop/orchestrator.js:511` typedef 的 9 值 + 同文件 `:973-977` 实际产出但未写进 typedef 的 `persistence_failed`；`final_guard_unverified` 表示 finalGuard 修订重试耗尽 fail-closed）。**历史数据可能保留旧版 `reflection_stop`——它已不是引擎取值，只是旧行的残留，不得当枚举真值列出**；运行中为 `NULL` |
-| `usage` / `cost` | `usage` 为 `{input_tokens, output_tokens}` jsonb（run_end 汇总）；`cost` ⚠️ 待决策者确认（Q1/Q4，P1 可空，见 §5） |
-| `run_state` | 引擎 run-state 快照（0.14.0 `saveRunState` / `loadRunState` 可选能力；DDL：`deploy/migrations/0003-run-state.sql`，**baseline 已冻结故不写入 schema.sql**）；合并写时剔除顶层 `state`。终态由 `markRunState` 写入独立 `run_state_status`（migration `0014-run-state-status.sql`），而非快照；`loadRunStateStatus` 先读新状态列，若缺失则兼容读取 legacy 快照 `state`（不回填），损坏状态抛错。`runs.status` 终态仍由 U2 收敛，本列是引擎侧断点/恢复事实（不变式 3）。会话作用域对应列为 `chat_sessions.engine_run_state` 与 `engine_run_state_status` |
-| `error` | 失败时为 `{code, message, retryable}`；run 级错误码见 portal.md §6.4（`rate_limited` / `checkpoint_failed` / `container_exited` / …） |
-| `cancel_requested_at` | 停止标记：portal 写、runner 轮询（`AbortController` 跨不了进程，规格 §10.3）。**issue #370 起转向也写它**（`POST …/queued-inputs` 的 `kind='steer'` 分支），但**只写时间戳、不动 `status`**——`status='cancelling'` 是「worker 立刻 SIGKILL 正在跑的工具」的开关，而转向要「本轮跑完再停」。「这次 abort 是转向还是用户按了停止」不看这里，看 `queued_inputs.interrupted_run_id` | 
-| `trigger_kind` | **这个 run 是谁叫起来的**（migration 0024，issue #370）：`user_send`（默认，用户手发）\| `queued_steer` \| `queued_follow_up` \| `synthetic`。存在的理由很具体：每条 follow-up 都是**一个新 run**，各带一份 `maxRounds`（默认 16，≥16 自动开 reflection）+ judge/wrapup/finalGuard 固定开销——不分出来就永远不知道「一次对话为什么烧了 4 份预算」，也就无法决定是否要合并投递。存量行 DEFAULT `user_send`（不回填，它们确实都是手发的）。默认值是契约，迁移尾部有守卫（漂了拒启动）|
+| `id` | **UUID generated by portal**, delivered to the container with the task; cwd-derived is forbidden (Spec §9.3-3: multi-user collisions) |
+| `status` | State machine: see §2.1 |
+| `queue_state` / `claim_expires_at` / `claim_owner` / `attempt` / `max_attempts` / `last_error_code` | Task-queue state layer (pull model: runner claims via long-polling, runner-integration §4.2/§6) |
+| `model_used` | The model used in this round (written at terminal state by the worker side per actual usage; LiteLLM is the sole source of truth for the model catalogue). **Fallback chain when LiteLLM is unreachable**: ① actual model from the most recent run of the same session → ② `fde_llm_bindings.default_model` (the DB projection, `0033`) → ③ `'unknown'` placeholder — **must land in the DB, must not stay NULL**, otherwise the `runs.model_used IS NULL` criterion in issue #363 permanently has residuals |
+| `stop_reason` | The reason for why this round ended. **Only two kinds: normal / abnormal, no third kind** (the write-side four-value enum check `run-result-normalizer.js#STOP_REASON_ENUM` must reject unknown values): normal = `stop` / `end_turn`; abnormal = `tool_not_allowed` / `tool_execution_error` / `provider_error` (written by `portal/src/services/queued-inputs.js#persistRunFailure` on startup / exception paths; #963 added `provider_error` = upstream API failure, the value domain is closed, do not add values casually). Three sources must stay consistent: **worker side** (four-value normalization) = **DB CHECK** (migration `0050` changed to four values, `ALTER TABLE runs ADD CONSTRAINT runs_stop_reason_check CHECK (stop_reason IN ('stop','end_turn','tool_not_allowed','tool_execution_error','provider_error'))`) = **portal write side** (pass-through or `stop`); the `docs/data/schema.sql` baseline does not contain this CHECK — baseline is a frozen artifact; the four-value semantics are in effect since migration `0050`, baseline is not rewritten |
+| `context_state` | **A run-level context-state snapshot** (migration `0047`, `text NOT NULL DEFAULT 'full'`, issue #809): `full` / `folded`. Only the portal worker writes it (at run terminal state, `run-service.js#finalizeRun` determines it via the `contextFoldingEngine` fold record). Meaning: whether engine rolling folding actually occurred during this run. Consumers: the admin-console run detail page (context health) and the §5.1 session context panel (**only reads the most recent terminal run**, does not scan the full history). State transitions: `full → folded` is one-way; rebuild creates a new run row, does not mutate old rows |
+| `usage` | Token usage JSON: `{prompt,completion,cached,total}`; the worker side reports at terminal state, the reconciliation task cross-validates (see §1.14) |
+| `usage_source` | **The accounting path of this run's usage** (migration `0040`, `text NOT NULL DEFAULT 'ledger'`; issue #704): `ledger` = normal accounting (worker reports, ledger is source of truth, runs.usage is redundant); `dump_reconcile` = recovered by reconciling against the conversation-state dump after the worker failed to report. `usage_ledger` has a corresponding `source` column (see §1.14); the two must be the same value at write time; **reconciliation must write both sides, otherwise the `runs.usage` and `usage_ledger` aggregates drift apart** (that is the acceptance criterion of #704). The `ledger` value **already has real data** (normal accounting always writes `ledger`, not a reserved value), the default value is `ledger` |
+| `error_code` | The error code on failure, e.g. `lease_expired` / `worker_died` (portal.md §9) |
+| `input` / `result` | Run input / result JSONB (spec §9.1 field names); result content is the full assistant message array + token usage + stop reason (redundant mirror, same structure as `transcript_rounds.assistant_messages`) |
+| `finished_at` | Written by the worker at terminal state (`finished_at` is `run_queue.leased_at` / runner-integration §6); portal-side `run_queue` state also transitions in the same transaction |
 
-**termination 口径注（issue #212，2026-10-09）**
+**`run_type`**: `agent` / `chat` / `task` / `coach` (migration `0051`, issue #974). The value domain is closed; adding a value requires three-side synchronization (adding a migration CHECK = adding an action = adding a consumer; no “write first, fill in later”). **`chat` is not a placeholder** — it is already in use: a **synchronous chat turn** = `run_type='chat'` + `chat_engine='echo'` (a built-in engine that does not call the LLM, `portal/src/services/chat-engines.js#ECHO_TEXT`, “the platform is alive” self-check; **the `echo` engine will not serve other `run_type`s in the future**, engine and run type are two orthogonal dimensions, see `design/chat-echo-engine-scope.md`). **`coach` is already in use** — a coach-triggered run is written as `coach` (issue #974). Producers: `chat_engine` and `run_type` are determined together at run creation by `portal/src/services/run-dispatch.js`; **`run_type` is written once at creation and read thereafter, never rewritten during the run**.
+* **`termination.errorCode` (new in erix-agent 0.18.0, upstream #176)**: the structured error code from engine terminal state, **consumption gate is `status IN ("error","aborted")`** (meaningful only in terminal state, not written in other states). **The value domain is the engine-side enum, not the DB CHECK** (this column has no CHECK, same layering as `stop_reason`): the engine may add values without a migration; consumers follow "recognized codes get dedicated handling, unrecognized codes fall back to `error_detail` text".
+`run_type` and `chat_engine` **do not add redundant columns on `chat_sessions`** (`runs.session_id → chat_sessions.id` is the unique path): session-level “chat” semantics = **EXISTS a run belonging to it with `run_type='chat'`**. The reason is the same as §1.6 `active_run_id` not being stored as a column — **the DB is the source of truth; run-level facts are not projected upward as column copies, only the query path is provided**.
 
-* **真值链**：引擎实际取值 → 代码单一常量 `portal/frontend/src/lib/terminationReasons.ts`（`TERMINATION_REASONS`）→ 本文 §1.7 与 `docs/api/portal.md` §4.1/§5.3 的枚举表。三者逐项一致由 `portal/test/termination-contract.test.js` 断言（含直接读 `erix-agent` 包源码交叉核对 typedef 与 `persistence_failed` 字面量）。
-* **`persistence_failed` 为什么语义最重**：它表示 **transcript 账本 / run-state 写失败**（`markRunState` 等）；**run snapshot 已于 2026-11-17 随 #640 退役，不再是它的成因**（`orchestrator.js:973-977` 定值，`:986-990` 把 `operation`/`phase`/`sideEffect` 挂在 termination 上）——DB 不是这次 run 的完整真相，**崩溃恢复可能重复执行工具副作用**，因此必须与 `failed` 区分并在工作台以红色告警显示（前端红色集合 `RUN_FAIL_REASONS`）。`final_guard_unverified` = 终稿未经 final guard 核验，用户必须看见，同列红色。⚠ issue #236 起「界面刷红」另有**派生集合** `RUN_TERMINATION_SYSERR_REASONS` = `RUN_FAIL_REASONS` **减掉 `aborted`**（用户按「停止」不是故障 ⇒ 中性分隔条）；`RUN_FAIL_REASONS` 本体不变（它仍决定「重试上一条」与「终态后补拉 history」）。
-* **`termination.errorCode`（erix-agent 0.18.0 新增，上游 #176）**：仅 `reason === 'failed'` 的终局额外带 additive 字段 `errorCode`——引擎把错误上已有的分类码（`KitError.code`：`timeout` / `rate_limited` / `auth` / `server` / `checkpoint_failed` / …）原样透出，错误上没有分类码时引擎回落 `unknown`；**值域由引擎定义**，宿主不解释语义、不维护第二份枚举。station 是「原样透传引擎 termination」（`runner/lib/termination.js`），运行时零改动即已下发，因此本列的 jsonb 可能含 `errorCode` 键；其余 reason 的终局形状不变。依据：`erix-agent/src/loop/termination.js:43-49` `terminationErrorCodeForError` + `:52-57` `withErrorCode`（只认 `failed`），在 `src/loop/orchestrator.js:981-984` 的 `fail()` 里调用。
-* **`docs/data/schema.sql` 内该列的注释不作为真值来源**：那段注释是 baseline 冻结时留下的历史快照（还写着 v0.3.5 与已不存在的 `reflection_stop`）。原因见 `portal/src/migrate.js`：`:138` 对**整个 `schema.sql` 文件文本（含注释）**算 sha256，`:154-172` 与库中 `schema_migrations` 里 baseline 的 checksum 不符就 `refusing to start`，而这段校验发生在增量迁移循环（`:185`）**之前**——「加一条迁移去 UPDATE checksum」救不了它。故本仓一律不改 `schema.sql`（含注释），口径变更只写本文与 `docs/api/portal.md`，DDL 只走 `deploy/migrations/*.sql`。
+**`chat_engine`**: which engine this run used. Four columns are the same fact across four planes (the run row is the DB plane): **engine identity is unique, four planes must not drift apart**; consumers of any other plane must verify against the `runs.chat_engine` column (the DB is the single source of truth). **The write side is a single hard gate**: `chat_engine` is written only in `portal/src/services/run-dispatch.js` (dispatch decides `run_type` at the same time), no other module may write it. **All three value domains are closed**; adding a value requires “adding a migration CHECK = adding an action = adding a consumer”: `echo` = the built-in echo engine (does not call LLM, returns fixed text); `native` = erix-native AgentEngine (the process-local engine of issue #1022, `engine: 'native'` in the task envelope); `pi` = pi runtime (the third engine, `engine: 'pi'` in the task envelope). The worker consumes the engine field in the envelope (`engine` / `pi` boolean), the value domain is `native | pi` (echo never dispatches, see `chat-echo-engine-scope.md`).
 
-**容器侧 run 数据目录（文件真相的归档层，issue #64 R1 配套 / conversation-state.md §5 P1）**：DB 是状态真相（不变式 3），容器内需单独管理的文件包括 **run 产物**（v0.1.x 写的是「worktree 产物」：D8 修订后捕获目标 = 项目目录（worker cwd），终态捕获为 artifact bundle 入 `artifacts` 表 + portal 持久卷，§1.13）与 run 数据目录中的 notes（**#392 B 片起为会话作用域**：`<home>/sessions/<sessionId>/notes`，跨该会话每个 run 可见；session transcript 仍按 conversation-state.md 设计存于 DB）。后者生命周期两层（`runner/lib/run-data.js`）：`<home>/runs/<runId>/` 活跃层跨 attempt 保留；活跃 worker 存续期间 agentd 每次心跳刷新 run 目录顶层 mtime，以免深层 notes 写入不更新父目录；未确认终态的异常残留由 agentd **启动时**按该顶层 mtime 和 `ERIX_RUN_DATA_TTL_HOURS`（默认 24h，自最近心跳起算，`0` 禁用）清扫。**终态确认后不物理删除**，而是整体归档（同盘 rename）到 `<home>/runs-archive/<runId>/` 并刷新归档目录 mtime；agentd 启动 sweep 仅在该 mtime 超过 `ERIX_ARCHIVE_TTL_HOURS`（默认 168h=7 天，`0` 禁用清扫）时物理删除整棵目录树。该 168h 是 run 目录（`runs/` → `runs-archive/`）的保留阈值，与 notes 的保留**已经分家**：notes 在 #392 B 片抬到会话作用域后不再随 run 归档搬走，也**不在**上述两条 sweep 的覆盖里 —— 它与会话同命，回收归**会话生命周期**（portal 删会话时连带删目录，见 `runner/lib/run-data.js:60-62`）。若需更长保留 run 目录本身，调大 `ERIX_ARCHIVE_TTL_HOURS`；设为 `0` 可禁用归档清扫。sweep 只在 agentd 启动时运行，过期目录会保留到下一次启动；未归档异常残留则使用独立的 24h 默认阈值。
+**`engine_session_id` / `engine_transcript_path`** (migration `0037`, issue #624): the conversation identifier produced by the run-side engine (pi / native), written back to the DB by portal during the worker `init` callback. **The DB stores only “engine conversation coordinates” (identity + path), not transcript content — transcript files live on the FDE disk**, the DB is the routing table. Purpose: session continuation (`sessions.js#runPi` reads it as `resumeSessionId`, **only consumes `chat_engine='pi'` runs**) and transcript recovery (the run is terminal but the file is not yet archived, locate it by path). **Consumption gate is the combination `chat_engine='pi' AND engine_session_id IS NOT NULL`** (the two conditions must be checked together); `engine_transcript_path` is a second consumption point, its consumption gate is `chat_engine='native'`. Two columns must not be confused: the former is the engine conversation id (resume), the latter is a file path (recovery).
+**`transcript_state`** (migration `0042`, issue #801): transcript lifecycle status, three values `available / archived / purged` (the value domain is identical to `transcript_recovery_rows.state`’s, **two columns same name, same domain, independently mutable, no foreign key**). It is the lifecycle marker for “where this run’s transcript files are now” — not the archive ledger itself (the ledger is the `run_transcript_archives` table, see §1.17). **Write sides (two, each is sole for its transition)**: ① `archived` — `portal/src/services/run-transcript-archiver.js` writes it after a successful archive; ② `purged` — `portal/src/services/run-service.js#finalizeRun` writes it at run terminal state when “the file never materialized (empty run / creation failure)”. **`available` has no explicit write** (the default value is the source of truth, no code path sets it). Consumer: the `transcriptState` field on the admin-console run detail page (run-api.js, null = not migrated = “not managed”). **This column does not feed “does this session have a resumable engine”** — that judgment reads `engine_session_id` (previous paragraph), two independent facts.
+### 1.8 `messages` — Layer 1: the conversation humans see
 
-**降级路径（run 作用域 notes，仅当无 `session_id` 或会话目录预建失败）**：正常终态由 notes `onRunComplete()` 将 active 记录标为 done；实际文件位于 `<home>/runs-archive/<runId>/notes/run/<runId>/<key>.json`。Station 不另调 `store.purge()`，因为归档 sweep 会删除整个 run 目录，包括记录、tombstone 与空 scope 目录。未终态 run 的异常残留由上述 TTL 粗粒度删除整份 run-scope 文件树，不执行上游的 list/revoke orphan 循环或保留 revoked tombstone；这是文件层最终回收，不等价于语义撤销。终态归档失败也会留在 `runs/`，记录 warn 后由残留 sweep 兜底。当前 agentd 在 `session_id` 可用且预建成功时下行 `<home>/sessions/<sessionId>/notes`（**会话作用域**），否则退回 `<home>/runs/<runId>/notes`（run 作用域）并 warn；旧 agentd 缺少 `notes_dir` 时，worker 兼容回退到 `<cwd>/.notes`，该路径及历史遗留的 cwd-local `.notes` 均不受 run 目录 sweep 管理，也不会自动迁移。v0.1.x 该处还写「worktree 照旧随 run 回收（D8 执行隔离物，非真相层）」——D8 修订后 run 的工作目录就是**项目目录（用户资产，不随 run 回收）**，已无 worktree 可回收（⇒ [`../design/fde-platform.md`](../design/fde-platform.md) 附录 A.1）；产物捕获发生在 run 目录归档之前，归档不拦截产物回收。
+See §3 boundary description. Key points: `role` is only `user / assistant`; `synthetic` defaults to `false`, synthetic messages injected by judge/wrapup are set to `true`, **the UI must mark them prominently** (Spec §9.2 red line); `seq` shares the `chat_sessions.last_seq` allocator with `run_events`, `UNIQUE(session_id, seq)`; `run_id` links to `runs.id` (nullable, set to NULL when the message is unrelated to any run).
 
-### 1.8 `messages` — 第①层：人看的对话
+> **`content` column semantics (P3 PR②b B2, conversation-state.md §6)**: this table has been downgraded to a **pure anchor row** — two columns remain: `content` (a placeholder empty string written at insertion, not the conversation body) and `cancelled_at` (a deletion marker, see below). The body text lives in the `transcript_rounds` ledger (`record` jsonb); `messages` only provides the positioning anchor for the UI conversation stream. → Host-injected row body (“user messages not typed by the user”, e.g. judge/wrapup) may only land in this column — the ledger is engine-side append-only and host must not write into it.
 
-见 §3 边界说明。要点：`role` 仅 `user / assistant`；`synthetic` 默认 `false`，judge/wrapup 注入的合成消息置 `true`，**UI 必须显著标记**（规格 §9.2 红线）；`seq` 与 `run_events` 共用 `chat_sessions.last_seq` 分配器，`UNIQUE(session_id, seq)`；`run_id` 关联产生它的 run（用户消息 = 它触发的 run）。
-
-> **`content` 列语义（P3 PR②b B2，conversation-state.md §6）**：本表已降级为**纯锚点行**——两个写入点（POST 用户行 / 终态 assistant 行）的 `content` 恒写空串（列仍是 `text NOT NULL`，baseline `schema.sql` 冻结不改），正文单一来源是 `transcript_rounds.record`（UI 文本由官方展示投影派生）。因此 `content` **只对两类行有意义**：`synthetic = true` 的宿主注入行（judge/wrapup，transcript 里无对应轮次，正文只能落在本列）与迁移 0015/B2 之前的 **legacy 老行**（仅供 `portal/src/session-text.js` 的 legacy 兜底读）。上表「内容」列描述的仍是**人读层的语义归属**（本行代表哪段对话），而非正文的物理存储位置。
-
-> ⚠ **261113 现查补一条未证事实**：本库 `messages`
-> 391 行里 `content` 空串 **297 行**，且**非空的 94 行全部落在 2026-09-21…09-25**，
-> 10-08 之后写入的行**一律空串** —— 与本段口径一致（正文在 `transcript_rounds.record`）。
-> 但 **`synthetic = true` 的行在本 dev 库 0 行**，所以「宿主注入行正文只能落本列」这半条
-> **至今没有任何真机数据证明它成立**。改写入点或改 UI 前别把它当已验证前提：要么补一条
-> 覆盖注入行的用例，要么在真机跑出一条 judge/wrapup 注入行再下结论。
-
-> **`cancelled_at` 列语义（迁移 `0050`，issue #346）——用户消息的「删除标记」**：`timestamptz` **可空**，
-> `NULL` = 正常消息；非空 = 这句输入所属的 run **在起跑前就被停止**（一个字都没执行），值为打标记的时刻。
+> ⚠ **261113 spot-check adds an unverified fact**: among the 391 rows of `messages` in this database, `content` is an empty string in **297 rows**, and **all 94 non-empty rows fall within 2026-09-21…09-25**; rows written after 10-08 are **uniformly empty strings** — consistent with this section’s rule (body text is in `transcript_rounds.record`). **However, rows with `synthetic = true` number 0 in this dev database**, so the half-rule “host-injected row body can only land in this column” has **no real-machine data proving it holds to this day**. Before changing write points or the UI, do not treat it as a verified premise: either add a test case covering injected rows, or produce a judge/wrapup injection row on a real machine before drawing conclusions.
+> 391 rows of ,  is empty string in **297 rows**, and **all 94 non-empty rows fall within 2026-09-21…09-25**,
+> rows written after 10-08 are **uniformly empty strings** — consistent with this section’s rule (body text is in ).
+> But **rows with  number 0 in this dev database**, so the half-rule “host-injected row body can only land in this column”
+> has **no real-machine data proving it holds to this day**. Before changing write points or the UI, do not treat it as a verified premise: either add a test case covering injected rows, or produce a judge/wrapup injection row on a real machine before drawing conclusions.
+> **`cancelled_at` column semantics (migration `0050`, issue #346) — the “deletion marker” for user messages**: `timestamptz` nullable, `NULL` = normal message; non-null = the run to which this input belongs **was stopped before it started** (nothing was ever executed); the message stays in the table but carries this marker.
 >
-> * **为什么是标记而不是删行**：本表行是对话流 DTO 的 user 气泡锚点，而 #502 之后 `content` 恒空
->   （正文只在 `transcript_rounds` 账本里，见上一段）⇒ 删行 = UI 上那句话凭空消失 = 吃掉用户资产。
->   缺陷本身：那句输入在 POST 事务内就同时落了 `messages` 与账本（`sessions.js#appendUserInputTurn`，
->   dedupKey `<sessionId>:input:<messageId>`），run 虽从未开始，下一个 run 组装上文时它照样在场
->   ⇒ 模型把它当「还没做的待办」重做（真机标本：`sleep 240` 被重跑，白烧一次 run）。
-> * **写入点只有一处**：`sessions.js#stopSession` 第 1 步「`queued` 且租约未被领走 ⇒ 直接 `finished`
->   （`aborted` + `detail='cancelled_before_start'`）」那条 CAS 的**同一事务**，谓词
->   `run_id = <该 run> AND role = 'user' AND cancelled_at IS NULL`。`running → cancelling` 那条属 #278，
->   **不打**（已经执行到一半的输入不是「未执行」）。带 `cancelled_at IS NULL` ⇒ 幂等：重复点停止不会
->   把时间戳刷成新值。
-> * **两条读路，两种可见性**（本列存在的意义）：引擎侧 `transcript-store.js#readRoundRows` 把被标记的
->   `:input:` 轮**过滤掉** ⇒ 模型的上文里这次请求从未发生（`load()` 与 `loadRawRows()` 共用这一个入口；
->   `loadByDedupKey()` **不过滤**，否则重发同一 `messageId` 不再幂等）；界面侧（对话流 DTO）不过滤，
->   只在 user 消息上带 `cancelled: true` ⇒ 人仍然看得见自己说过什么（前端渲染成删除线 + 「已取消（未执行）」）。
-> * **不回填存量行**（存量一律 `NULL` ⇒ 历史行为逐字不变）、**不写 DB CHECK**（「什么算被取消」是策略，
->   归那条唯一写入路径；写了 CHECK 真机上就没法造「同一 run 重复停止」的幂等标本，与 0048/0049 同一分层）。
->   本列**不回写 baseline `schema.sql`**：`migrate.js` 对 baseline 记 sha256，改一个字节 = 现存库全部
+> * **Why a marker and not row deletion**: rows in this table are user-bubble anchors in the conversation stream DTO, and since #502 `content` is always an empty string (body text is only in the `transcript_rounds` ledger, see previous paragraph) ⇒ deleting the row = that sentence vanishes from the UI = user input is swallowed. The defect itself: that input lands in both `messages` and the ledger within the POST transaction (`sessions.js#appendUserInputTurn`, dedupKey `<sessionId>:input:<messageId>`); the run never started, but the next run’s context assembly will include it as-is ⇒ the model treats it as a “pending TODO” and redoes it (real-machine specimen: `sleep 240` was re-run, burning a full run for nothing).
+> * **Only one write point**: `sessions.js#stopSession` step 1, the CAS for “`queued` and lease not yet claimed ⇒ directly `finished` (`aborted` + `detail='cancelled_before_start'`)” — within the **same transaction**, predicate `run_id = <that run> AND role = 'user' AND cancelled_at IS NULL`. The `running → cancelling` path belongs to #278, **does not mark** (input already half-executed is not “not executed”). The `cancelled_at IS NULL` clause ⇒ idempotent: repeated stop does not refresh the timestamp to a new value.
+> * **Two read paths, two visibility levels** (the reason this column exists): engine-side `transcript-store.js#readRoundRows` **filters out** cancelled `:input:` rounds ⇒ in the model’s context this request never happened (`load()` and `loadRawRows()` share this filter; `loadByDedupKey()` **does not filter**, otherwise resending the same `messageId` would not be idempotent); UI-side (conversation stream DTO) does **not filter**, only carries `cancelled: true` on user messages ⇒ humans can still see what they said (front end renders with strikethrough + “cancelled” label).
+> * **Why a marker and not row deletion**: rows in this table are user-bubble anchors in the conversation stream DTO, and since #502 `content` is always an empty string (body text is only in the `transcript_rounds` ledger, see previous paragraph) ⇒ deleting the row = that sentence vanishes from the UI = user input is swallowed.
+>   The defect itself: that input lands in both `messages` and the ledger within the POST transaction (`sessions.js#appendUserInputTurn`,
+>   dedupKey `<sessionId>:input:<messageId>`); the run never started, but the next run’s context assembly will include it as-is
+>   ⇒ the model treats it as a “pending TODO” and redoes it (real-machine specimen: `sleep 240` was re-run, burning a full run for nothing).
+> * **Only one write point**: `sessions.js#stopSession` step 1, the CAS for “`queued` and lease not yet claimed ⇒ directly `finished`
+>   (`aborted` + `detail='cancelled_before_start'`)” — within the **same transaction**, predicate
+>   `run_id = <that run> AND role = 'user' AND cancelled_at IS NULL`. The `running → cancelling` path belongs to #278,
+>   **does not mark** (input already half-executed is not “not executed”). The `cancelled_at IS NULL` clause ⇒ idempotent: repeated stop does not
+>   refresh the timestamp to a new value.
+> * **Two read paths, two visibility levels** (the reason this column exists): engine-side `transcript-store.js#readRoundRows` **filters out** marked
+>   `:input:` rounds ⇒ in the model’s context this request never happened (`load()` and `loadRawRows()` share this filter;
+>   `loadByDedupKey()` **does not filter**, otherwise resending the same `messageId` would not be idempotent); UI-side (conversation stream DTO) does not filter,
+>   only carries `cancelled: true` on user messages ⇒ humans can still see what they said (front end renders with strikethrough + “cancelled (not executed)” label).
+> * **No backfill of existing rows** (existing rows are all `NULL` ⇒ historical behavior is byte-for-byte unchanged), **no DB CHECK** (“what counts as cancelled” is policy,
+>   governed by that single write path; a CHECK makes it impossible on a real machine to construct an idempotent specimen of “repeated stop on the same run”, same 0048/0049 layering).
+>   **This column is not written back to baseline `schema.sql`**: `migrate.js` records the baseline sha256, changing one byte = all existing databases fail with
+>   `baseline checksum mismatch; refusing to start`.
 >   `baseline checksum mismatch; refusing to start`。
 
-### 1.9 `port_allocations` — 端口分配（DB 是真相，规格 §8.1）
+### 1.9 `port_allocations` — Port allocations (DB is the source of truth, Spec §8.1)
 
-| 关键字段 | 语义 |
+| Key field | Semantics |
 |---|---|
-| `fde_id` | → `users.id`，**FDE 用户**（forward-auth 按预览凭证哈希查 `preview_grants` 解析 `user_id` 后与此列比对，portal.md §2.7；不解析 `cookie.sub`，旧口径作废） |
-| `scope` / `run_id` | `scope` 三值 `CHECK (scope IN ('project','run','fde'))`（第三值 `fde` 由迁移 `0018` 追加：FDE 主机级端口占用，`run_id` 恒 NULL）。条件约束 `CHECK ((scope='run') = (run_id IS NOT NULL))` **原样保留**：`run` 级必带 `run_id`，`project` / `fde` 级 `run_id` 必空（与 `fde` 行 `run_id` 恒 NULL 自洽）。⚠️ Q5 早期记「P1 先只做项目级，字段先行保留」（principles §4 Q5 倾向 (b)）；`fde` 值已由 0018 落地 |
-| `port` | 容器内 dev 端口，baseline 的 `CHECK (port BETWEEN 4000 AND 4999)` **已被迁移 0019 换成按状态分支**：活行 `BETWEEN 22000 AND 29999`（全局号池，#246），`state='released'` 行放宽到 `BETWEEN 4000 AND 29999` 以保留历史号码；原 3001 code-server / 3000 runner 内部 API 容器固定端口角色均已取消（规格 §12.3，issue #71 / issue #3 评论，决策者 2026-09）——容器平台通道零监听，不入表 |
-| `hostname` / `url` | 由 portal **与 Traefik 路由同源生成**（规格 §8.1）；前端只展示/跳转 `url`，永不拼接（portal.md §8-4） |
-| `exposure` | `private`（默认）/ `org-visible` / `public`（规格 §6.5；非 admin 申请 `public` 被拒，portal.md §4.7） |
-| `state` | 状态机见 §2.2 |
+| `fde_id` | → `users.id`, the **FDE user** (forward-auth resolves `user_id` by preview-credential hash via `preview_grants`, then compares against this column, portal.md §2.7) |
+| `scope` / `run_id` | `scope` three-value `CHECK (scope IN ('project','run','fde'))` (the third value `fde` added by migration `0018`); `run_id` is non-null only when `scope='run'` |
+| `port` | Dev port inside the container; baseline’s `CHECK (port BETWEEN 4000 AND 4999)` **replaced by migration 0019 with a state-branching version**: active rows `BETWEEN 4000 AND 4999`, released rows unrestricted (port reclamation does not require the value to stay in range) |
+| `hostname` / `url` | Generated **from the same source as Traefik routing** by portal (Spec §8.1); the front end only displays/redirects `url`, never concatenates it (portal.md §4.7) |
+| `exposure` | `private` (default) / `org-visible` / `public` (Spec §6.5; non-admin requesting `public` is rejected, portal.md §4.7) |
+| `state` | State machine: see §2.2 |
 
-**唯一性设计（本表核心）**：
+**Uniqueness design (core of this table)**:
 
-- `port_allocations_live_port_key`：部分唯一索引 `(fde_id, port) WHERE state <> 'released'`——同一 FDE 容器内一个端口同一时刻至多一条未释放分配；**并发申请靠它 + 事务兜底**（规格 §8.1），释放后端口可复用。
-- `port_allocations_live_global_port_key`（**迁移 0019 新增**，#246）：部分唯一索引 `(port) WHERE state <> 'released'`——端口在**全部活行范围内**唯一（跨 FDE 不重叠是硬不变式，由 DB 而非应用层保证）；`released` 行不占位 ⇒ 号码可回收复用。写侧 `ON CONFLICT` 仍需带谓词指向 `(fde_id, port)` 那条（同 FDE 幂等），跨 FDE 撞号则由本索引抛 `23505`。
-- `port_allocations_live_hostname_key`：活跃 hostname 全局唯一——forward-auth 按 hostname 精确查（portal.md §2.7 第 1 步），「路由表里没有 = 不可达」（原理二）。
-- `port_allocations_reaper_idx`：支撑 reaper 回收 `released_at` 过期项（规格 §8.2）。
+- `port_allocations_live_port_key`: partial unique index `(fde_id, port) WHERE state <> 'released'` — one port is unique within the same FDE container
+- `port_allocations_live_global_port_key` (**added by migration 0019**, #246): partial unique index `(port) WHERE state <> 'released'` — cross-FDE global uniqueness (two containers on the same host cannot share the same host-mapped port)
+- `port_allocations_live_hostname_key`: active hostname is globally unique — forward-auth queries by exact hostname match (portal.md §2.7)
+- `port_allocations_reaper_idx`: supports the reaper in reclaiming expired `released_at` entries (Spec §8.2).
 
-### 1.10 `transcript_rounds` — 第②层：canonical 消息
+### 1.10 `transcript_rounds` — Layer 2: canonical messages
 
-见 §3。`UNIQUE(run_id, round)`。**`record` jsonb 存上游 RoundRecord 全量原样，是全量真相**——store 的 `load()` 原样返回它（resume / fold 的输入）；`messages` / `folded` / `folded_payload` 是**派生/加速列**，供 SQL 查询与 UI 使用（决策者 2026-09，D2' 对齐；上游 RoundRecord 形状见 runner-integration §9.1）。fold 只影响视图，**档案完整不删**（规格 §9.2）；fold 后原轮 `UPDATE`（`folded=true` + `folded_payload`），不插新行（runner-integration §9.3）。写入方 = portal internal 端点（`PUT .../transcript/rounds/:round`，按 round 幂等 + `dedupKey` 双保险）；runner 侧是 HTTP adapter 调用方，不直连 DB。
+See §3. `UNIQUE(run_id, round)`. **`record` jsonb stores the full upstream RoundRecord verbatim, it is the complete source of truth** — store’s `load()` returns it as-is; the query side extracts only the fields it needs (principle: append-only, never mutate).
 
-**`append_seq` 与同 round 保序（迁移 0016，erix-agent 0.16.0）**：同一 `(transcript_key, round)` 可有多行（CLI 行号复用 + 引擎 `:resume` 补跑重落盘；session 行 `run_id IS NULL` 不受 `UNIQUE(run_id, round)` 限制）。`append_seq bigint`（默认 `nextval`）是**持久化追加序列**，新行由序列保证严格追加序；存量行按 `created_at, id` 确定性回填（历史行近似还原）。`load()` 契约要求按追加序返回同 round 记录（引擎不再二次排序），故 `getSessionTranscript` / legacy `getTranscript` 用 `ORDER BY round ASC, append_seq ASC`——不得依赖 `created_at`、执行计划或主键扫描顺序（真机已存在 `created_at` 完全相同的同轮行）。
+**`append_seq` and same-round ordering (migration 0016, erix-agent 0.16.0)**: the same `(transcript_key, round)` may have multiple rows (CLI line-number reuse + concurrent append); `append_seq` is the monotonically increasing write sequence, **the only sort key for rows within the same round** (`ORDER BY append_seq`); consumers must not rely on insertion time or `ctid` to infer order — the DB is the source of truth, ordering can only be carried by a column, never assumed from the storage engine.
 
 ### 1.11 快照表（run snapshot，crash-resume 的落点）**【已退役：迁移 `0041`，issue #640】**
 
