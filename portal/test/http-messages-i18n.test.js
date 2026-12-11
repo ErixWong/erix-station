@@ -346,7 +346,12 @@ test('#1031 预览 deny 双语：无票访问 ⇒ 中文腿（默认）与英文
 
     // 第二根腿：`Accept-Language`（没设过 locale cookie 的用户走这条；它靠 routes.js 的
     // `authRequestHeaders` 白名单被转发进来——白名单缺它这条就会恒落回中文）。
+    // ⚠ 本腿证明的**只有**「portal 收到 Accept-Language 时会选英文」这一层。真机上它成不成立还取决于
+    //   运行中的 Traefik 是否加载了含该头的配置（`routes.test.js` 只证明生成器会写出它）——
+    //   那一段需要真机 e2e，不在本单覆盖内。别把这条绿当成「真机通了」。
     const byHeader = await hitForwardAuth(s.base, { 'accept-language': 'en-US,en;q=0.9' });
+    assert.equal(byHeader.status, 403, '状态码不变（只是文案换语言）');
+    assert.equal(byHeader.error.code, 'preview_ticket_required', '错误码不变');
     assert.equal(byHeader.error.message, 'preview ticket required', 'Accept-Language 腿');
   } finally {
     await s.close();

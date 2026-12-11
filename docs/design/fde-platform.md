@@ -243,7 +243,7 @@ http:
     fde-auth:
       forwardAuth:
         address: "http://127.0.0.1:8080/api/forward-auth"   # Traefik 在 host、portal 发布在回环，不再走容器网络寻址
-        authRequestHeaders: [X-Forwarded-Host, X-Forwarded-Uri, X-Forwarded-Method, X-Forwarded-Proto, Cookie, Origin, Access-Control-Request-Method]   # #241：Origin/ACRM 必须进白名单，否则 portal 无法识别预检、也无法回显 ACAO（白名单外的头一律丢弃）
+        authRequestHeaders: [X-Forwarded-Host, X-Forwarded-Uri, X-Forwarded-Method, X-Forwarded-Proto, Cookie, Origin, Access-Control-Request-Method, Accept-Language]   # #241：Origin/ACRM 必须进白名单，否则 portal 无法识别预检、也无法回显 ACAO（白名单外的头一律丢弃）；#1031：Accept-Language 进白名单，否则预览 host 的 deny 文案（未分配域名/票无效/已释放…）无法按读者语言出——没设过 locale cookie 的用户会恒落回中文
         authResponseHeaders: [X-Auth-User]
     strip-cookie:
       headers:
