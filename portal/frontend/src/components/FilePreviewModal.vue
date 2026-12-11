@@ -17,7 +17,7 @@ import { renderMarkdown } from '../lib/markdown';
 // 与 StreamPanel 同口径：.md 预览里的 ```mermaid 块也挂图（v-html 落定后 DOM 后处理）。
 import { vMermaid } from '../directives/mermaid';
 import {
-  downloadUrl, extOf, isMarkdownName, jsonPreviewUrl, previewChannel, streamMediaKind,
+  downloadUrl, extOf, isDelimitedName, isMarkdownName, jsonPreviewUrl, previewChannel, streamMediaKind,
   streamPreviewUrl,
 } from '../lib/previewRoute';
 // #795：前端渲染通道（docx/xlsx/xls/pptx/zip）。四个组件各自经 useFileBytes 取字节，
@@ -28,6 +28,8 @@ import OfficePptxPreview from './OfficePptxPreview.vue';
 import ZipListing from './ZipListing.vue';
 // #1030 A1：非 Markdown 文本源码视图（逐行 + 行号 + Prism 代码高亮）。
 import SourceCodeView from './SourceCodeView.vue';
+// #1030 A2：CSV/TSV 表格视图。
+import DelimitedTable from './DelimitedTable.vue';
 
 // issue #101 P2：用户可见文案走 i18n（preview.* / common.*）；错误 message 来自后端（原样展示）。
 const { t } = useI18n();
@@ -59,8 +61,9 @@ const officeKind = computed(() => {
 // 换文件时清掉上一个文件的降级态（否则新文件一挂载就先显示旧错误）。
 watch(() => [props.cwd, props.path], () => { officeFail.value = ''; });
 
-// Markdown 分支（.md/.markdown）复用既有渲染器；其余文本原样 <pre>。
+// Markdown 分支（.md/.markdown）复用既有渲染器；CSV/TSV 走表格；其余文本走源码视图。
 const isMarkdown = computed(() => isMarkdownName(preview.value?.name ?? ''));
+const isDelimited = computed(() => isDelimitedName(preview.value?.name ?? ''));
 const html = computed(() =>
   preview.value && isMarkdown.value ? renderMarkdown(preview.value.data) : '',
 );
@@ -148,6 +151,9 @@ function onKeydown(e: KeyboardEvent) {
           <img v-if="preview.kind === 'image'" :src="preview.data" :alt="preview.name" class="mx-auto max-h-full max-w-full">
           <!-- Markdown：渲染器输出走 v-html（先转义后格式化，无注入面），.md 类复用全局样式 -->
           <div v-else-if="isMarkdown" v-mermaid class="md text-sm" v-html="html"></div>
+          <!-- #1030 A2：CSV/TSV → 表格渲染（首行表头、超行 truncation、空表提示） -->
+          <DelimitedTable v-else-if="isDelimited" :text="preview.data" :path="props.path" />
+          <!-- #1030 A1：其余文本 → 逐行 + 行号 + 代码高亮 -->
           <SourceCodeView v-else :code="preview.data" :path="props.path" />
         </template>
         <!-- native-stream：浏览器原生渲染；src 后端 MIME 白名单兜底（html 一律 attachment，不在此渲染） -->

@@ -728,6 +728,9 @@ export const zhCN = {
     zipDate: '时间',
     // #1030 A1：源码视图退化提示（文件过大或该语言无语法时退纯文本，仍保留行号）。
     highlightDegraded: '文件过大或该语言暂不支持语法高亮，已以纯文本显示（保留行号）',
+    // #1030 A2：CSV/TSV 表格预览的超行提示与空表文案。
+    tableTruncated: '仅显示前 {shown} 行，共 {total} 行',
+    tableEmpty: '空表格',
   },
   // 预览端口面板（issue #246 交付② 单 B：工作台「预览端口」区块 + 管理台 FDE 详情面板）。
   // 口径红线（portal.md §4.7a）：`active` 只代表「首次凭证放行过」⇒ 状态文案一律不写「健康 / 运行中」；

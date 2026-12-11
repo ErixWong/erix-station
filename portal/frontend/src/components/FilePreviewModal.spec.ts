@@ -132,6 +132,21 @@ describe('FilePreviewModal（issue #84 P6 文件预览）', () => {
     wrapper.unmount();
   });
 
+  it('CSV/TSV 分支：kind=text 且 .csv → 走 DelimitedTable 表格（非 <pre>、非 .md）（#1030 A2）', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => okFile('text', 'name,qty\napple,3', 'sales.csv')));
+    const wrapper = mount(FilePreviewModal, {
+      props: { cwd: '~/projects/demo', path: 'data/sales.csv', onClose: () => {} },
+      global: { plugins: [i18n] },
+      attachTo: document.body,
+    });
+    await tick();
+    expect(wrapper.find('table').exists()).toBe(true);
+    expect(wrapper.findAll('th').map((t) => t.text())).toEqual(['name', 'qty']);
+    expect(wrapper.find('pre').exists()).toBe(false); // 表格分支不走源码视图
+    expect(wrapper.find('.md').exists()).toBe(false);
+    wrapper.unmount();
+  });
+
   it('Markdown 分支：.md/.markdown → 复用 lib/markdown.ts 渲染（v-html 出标题标签）', async () => {
     vi.stubGlobal('fetch', vi.fn(async () => okFile('text', '# 标题\n\n正文 **粗体**', 'README.md')));
     const wrapper = mount(FilePreviewModal, {
