@@ -1,5 +1,7 @@
 # 文档地图与待补齐清单
 
+> **Language:** English · [简体中文](README.zh.md)
+
 > 本文件是**给实现者（人或 agent）的入口**：现有文档在哪、还缺什么、每份缺的文档必须包含什么。
 >
 > 补齐原则：**规格与原理已定，补齐的是「契约细节」和「环境事实」，不是重新设计。**
@@ -66,6 +68,14 @@
 | [`ops/handoff-2026-10-15.md`](ops/handoff-2026-10-15.md) | **交接单（v0.1.13 已上线，接班入口）**：状态一页表（三镜像 digest / 7 台 FDE 已重建 / 基线 1177·286·546）、待办顺序（#301 需拍板 `partialPersistence`、#300 停止后半截正文、#303 定时闹钟、#296 改名误导面）、本班三条纪律、现场留痕 | 📌 某日快照（2026-10-15 那一班，v0.1.13–v0.1.15）；**接班入口已不是它**（现入口 = 本文 + 仓库根 [`../AGENTS.md`](../AGENTS.md)） |
 | [`ops/handoff-2026-10-14.md`](ops/handoff-2026-10-14.md) | **交接单（上一班，v0.1.7→v0.1.12）**：当前 HEAD/tag/digest/基线一页表、新建 #282–#286 的对账、等用户决策项、未闭合验收、测试与真机探路坑（新 session 从这里开始） | 📌 某日快照（2026-10-14 那一班，v0.1.7→v0.1.12）；正文自称「接班 session 从这里开始」**已作废**，版本/digest/基线都是当时值 |
 | [`ops/drill-2026-10-11.md`](ops/drill-2026-10-11.md) | **平台演练记录（#235/#240/#241/#242/#246/#249/#250/#252 的汇流）**：开户→登录→平台自己的 agent 写前后端分离应用→预览域名跑通的全链路与断点定性；CORS 预检误诊链、号池与改块口径的三次认知纠正、可复制操作手册、踩坑清单、issue 台账 | ✅ |
+| [`design/skill-snapshot-2026-11-29.md`](design/skill-snapshot-2026-11-29.md) | **平台技能快照与回滚**（#946 阶段 1–3）：技能从「镜像里 bundled + 用户空间可写」改为**平台持有的只读快照挂载**（宿主 `platform/skills` → 容器 `/run/erix/skills`，ro）+ 内容哈希指针，只允许平台审核发布的技能；本文讲落点与版本，市场契约看 [`capability-market.md`](capability-market.md) | ✅ |
+| [`../deploy/litellm/README.md`](../deploy/litellm/README.md) | LiteLLM 网关部署说明（#117）：模型目录与上游凭据的唯一事实源（`store_model_in_db: true`）、`--profile litellm` 才起、portal 的 LLM 腿经它路由、admin API 薄代理、镜像 pin（上游 release + digest）、建库与初始化步骤 | ✅ |
+| [`../portal/README.md`](../portal/README.md) | portal 服务自述：零框架 `node:http` 的目录结构（`src/config.js` / `db.js` / `migrate.js` / `auth.js` / `http.js` / `cli.js`）、Vue SPA 产物注入 `static/app/` 的静态映射、前端构建与 `typecheck` / 单测命令 | ✅ |
+| [`../runner/README.md`](../runner/README.md) | runner 自述：容器内 `station-agentd` 与 `station-runner` worker 的职责切分（token 只在 agentd、全出站、事件批量上报）、进程模型与 UID 降权链（1000/1001/1002）、镜像构建命令、容器内环境变量 | ✅ |
+| [`assets/admin-console/README.md`](assets/admin-console/README.md) | 管理台证据截图的资产规矩：只放打码图、命名 `<issue 号>-<讲什么>.png`、引用一律用 `main` 上的地址、e2e 截图不入仓，附现存清单表 | ✅ |
+| [`../deploy/station-login-note.md`](../deploy/station-login-note.md) | 2026-10-13 登录冒烟现场备忘：宿主机透明代理劫持宿主发起的 station 端口请求（按 Host 路由到陈旧实例 → 新口令 401），规避 = 验收一律容器内发起 | 📌 某日快照（2026-10-13，v0.1.5 当时现象）——非 current truth |
+| [`README.zh.md`](README.zh.md) | 本文档地图的**中文镜像**：与英文版逐行同改（新增条目两边都要有），顶部是语言切换行 | ✅ 镜像（跟英文版走） |
+| [`../README.zh.md`](../README.zh.md) | 仓库门面 [`../README.md`](../README.md) 的**中文镜像**：顶部是语言切换行，正文措辞以英文权威版为准 | ✅ 镜像（跟英文版走） |
 
 ---
 

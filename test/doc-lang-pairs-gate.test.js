@@ -1,0 +1,112 @@
+// @ts-check
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+
+// 语言配对闸的落地覆盖（工单 261211-03 / issue #1025）：白名单里每份英文权威版必须有同目录中文镜像，
+// 且两边的语言切换行互相点名。口径见 scripts/check-doc-lang-pairs.mjs 的文件头注释。
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const CLI = path.join(ROOT, 'scripts', 'check-doc-lang-pairs.mjs');
+
+/** 白名单（真仓库）：与脚本里的常量保持一致——改名绕过会同时被 missing-* 抓到。 */
+const WHITELIST = ['README.md', 'docs/README.md'];
+
+function runRepo() {
+  return execFileSync(process.execPath, [CLI], { cwd: ROOT, encoding: 'utf8' });
+}
+
+/**
+ * 在**夹具**里跑一次并留住退出码与输出。
+ * ⚠ 必须跑夹具里那份副本：脚本的 ROOT 从它自己的文件位置推，跑仓库那份再改 cwd 也没用。
+ */
+function runCapture(dir) {
+  const cli = path.join(dir, 'scripts', 'check-doc-lang-pairs.mjs');
+  try {
+    return { rc: 0, out: execFileSync(process.execPath, [cli], { cwd: dir, encoding: 'utf8' }) };
+  } catch (/** @type {any} */ e) {
+    return { rc: e.status ?? 1, out: `${e.stdout || ''}${e.stderr || ''}` };
+  }
+}
+
+/** 完整绿的一套：两份英文 + 两份中文镜像，顶部都有切换行。 */
+const GREEN_FILES = {
+  'README.md': '# English\n\n> **Language:** English · [简体中文](README.zh.md)\n\nBody.\n',
+  'README.zh.md': '# 中文\n\n> **语言：** [English](README.md) · 简体中文\n\n正文。\n',
+  'docs/README.md': '# Map (English)\n\n> **Language:** English · [简体中文](README.zh.md)\n\nBody.\n',
+  'docs/README.zh.md': '# 文档地图（中文）\n\n> **语言：** [English](README.md) · 简体中文\n\n正文。\n',
+};
+
+/** @param {{ files?: Record<string, string> }} [spec] */
+function makeFixture(spec = {}) {
+  const dir = mkdtempSync(path.join(tmpdir(), 'langpairs-gate-'));
+  mkdirSync(path.join(dir, 'scripts'), { recursive: true });
+  copyFileSync(CLI, path.join(dir, 'scripts', 'check-doc-lang-pairs.mjs'));
+  for (const [rel, body] of Object.entries(spec.files ?? GREEN_FILES)) {
+    const abs = path.join(dir, rel);
+    mkdirSync(path.dirname(abs), { recursive: true });
+    writeFileSync(abs, body);
+  }
+  return dir;
+}
+
+test('语言配对闸：真仓库最终树必须全绿（白名单两份都在、镜像都在）', () => {
+  let out = '';
+  try {
+    out = runRepo();
+  } catch (/** @type {any} */ e) {
+    assert.fail(`闸门红：\n${e.stdout || ''}${e.stderr || ''}`);
+  }
+  assert.match(out, /VERDICT ok/);
+  assert.match(out, new RegExp(`白名单 ${WHITELIST.length} 对`));
+});
+
+test('夹具绿例：两份都成对且互相点名', (t) => {
+  const dir = makeFixture();
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const r = runCapture(dir);
+  assert.equal(r.rc, 0, `该绿却红：\n${r.out}`);
+  assert.match(r.out, new RegExp('VERDICT ok（白名单 2 对 / 成对且互相点名 2 对）'));
+});
+
+test('红例 1：中文镜像缺失必须点名 missing-zh', (t) => {
+  const { 'README.zh.md': _drop, ...rest } = GREEN_FILES;
+  const dir = makeFixture({ files: rest });
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const r = runCapture(dir);
+  assert.equal(r.rc, 1, `缺镜像却 exit 0：\n${r.out}`);
+  assert.match(r.out, /^RED missing-zh: README\.zh\.md 不存在/m);
+  assert.match(r.out, /VERDICT red（1 条）/);
+});
+
+test('红例 2：英文文件被改名（白名单里的名字没了）也判红——改名绕过不算', (t) => {
+  const { 'docs/README.md': _drop, ...rest } = GREEN_FILES;
+  const dir = makeFixture({ files: rest });
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const r = runCapture(dir);
+  assert.equal(r.rc, 1, `白名单里的英文文件没了却 exit 0：\n${r.out}`);
+  assert.match(r.out, /^RED missing-en: docs\/README\.md 不存在/m);
+});
+
+test('红例 3：英文文件缺语言切换行（正文没有镜像 basename 字面）', (t) => {
+  const dir = makeFixture({
+    files: { ...GREEN_FILES, 'README.md': '# English\n\n> 顶部没有切换行。\n\nBody.\n' },
+  });
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const r = runCapture(dir);
+  assert.equal(r.rc, 1, `切换行缺失却 exit 0：\n${r.out}`);
+  assert.match(r.out, /^RED switch-en: README\.md 正文没有「README\.zh\.md」字面/m);
+});
+
+test('红例 4：中文镜像缺语言切换行（正文没有英文文件名）', (t) => {
+  const dir = makeFixture({
+    files: { ...GREEN_FILES, 'docs/README.zh.md': '# 文档地图（中文）\n\n> 顶部没有切换行。\n\n正文。\n' },
+  });
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const r = runCapture(dir);
+  assert.equal(r.rc, 1, `中文侧切换行缺失却 exit 0：\n${r.out}`);
+  assert.match(r.out, /^RED switch-zh: docs\/README\.zh\.md 正文没有「README\.md」字面/m);
+});

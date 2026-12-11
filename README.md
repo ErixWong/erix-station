@@ -1,5 +1,7 @@
 # FDE Station（`erix-station`）
 
+> **Language:** English · [简体中文](README.zh.md)
+
 FDE Station 是面向 FDE（Forward Deployed Engineer）的开发工位平台（host platform）。
 平台为每名 FDE 提供一台隔离容器作为独立工作环境，容器内运行 erix-agent；
 会话界面、端口预览与管理入口统一经平台边缘（Traefik）对外提供。
