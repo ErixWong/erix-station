@@ -26,6 +26,8 @@ import OfficeDocxPreview from './OfficeDocxPreview.vue';
 import OfficeSheetPreview from './OfficeSheetPreview.vue';
 import OfficePptxPreview from './OfficePptxPreview.vue';
 import ZipListing from './ZipListing.vue';
+// #1030 A1：非 Markdown 文本源码视图（逐行 + 行号 + Prism 代码高亮）。
+import SourceCodeView from './SourceCodeView.vue';
 
 // issue #101 P2：用户可见文案走 i18n（preview.* / common.*）；错误 message 来自后端（原样展示）。
 const { t } = useI18n();
@@ -146,7 +148,7 @@ function onKeydown(e: KeyboardEvent) {
           <img v-if="preview.kind === 'image'" :src="preview.data" :alt="preview.name" class="mx-auto max-h-full max-w-full">
           <!-- Markdown：渲染器输出走 v-html（先转义后格式化，无注入面），.md 类复用全局样式 -->
           <div v-else-if="isMarkdown" v-mermaid class="md text-sm" v-html="html"></div>
-          <pre v-else class="overflow-auto whitespace-pre-wrap break-words font-mono text-xs">{{ preview.data }}</pre>
+          <SourceCodeView v-else :code="preview.data" :path="props.path" />
         </template>
         <!-- native-stream：浏览器原生渲染；src 后端 MIME 白名单兜底（html 一律 attachment，不在此渲染） -->
         <object v-else-if="channel === 'native-stream' && mediaKind === 'pdf'" type="application/pdf" :data="streamPreviewUrl(props.cwd, props.path)" class="h-full w-full">

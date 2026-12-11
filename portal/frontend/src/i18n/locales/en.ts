@@ -712,6 +712,9 @@ export const en = {
     zipEmpty: 'Empty archive',
     zipSize: 'Size',
     zipDate: 'Date',
+    // #1030 A1: source-view degrade hint (file too large, or no grammar for the language ⇒
+    // fall back to plain text, line numbers still kept).
+    highlightDegraded: 'Too large, or no syntax highlighting for this language; shown as plain text (line numbers kept).',
   },
   // Preview port panels (issue #246 delivery ②, ticket B: workbench section + admin FDE pane).
   // Contract red line (portal.md §4.7a): `active` only means “the first credential was admitted” ⇒

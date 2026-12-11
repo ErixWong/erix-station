@@ -105,8 +105,12 @@ describe('FilePreviewModal（issue #84 P6 文件预览）', () => {
     wrapper.unmount();
   });
 
-  it('文本分支：kind=text 且非 .md → <pre> 原样展示，无 markdown 渲染', async () => {
-    const src = 'const a = 1;\nconsole.log(a);';
+  it('文本分支：非 .md → 逐行渲染，行号 + 代码正文逐字不变（#1030 A1）', async () => {
+    // 新契约：非 Markdown 文本走 SourceCodeView——最外层仍是 <pre>，但逐行拆分：
+    //   每行一个 span.file-source-line[data-line-number=<1-based>]，行号是独立 aria-hidden span，
+    //   正文在 span.file-source-line-content（.ts 会经 Prism 高亮，但 textContent 逐字 == 原行）。
+    // src 刻意取缩进无、单空格、无尾空的行，令 text() 去首尾空白对其为恒等，join 后逐字还原。
+    const src = 'const a = 1;\nconst b = 2;\nconsole.log(a + b);';
     vi.stubGlobal('fetch', vi.fn(async () => okFile('text', src, 'index.ts')));
     const wrapper = mount(FilePreviewModal, {
       props: { cwd: '~/projects/demo', path: 'src/index.ts', onClose: () => {} },
@@ -114,9 +118,15 @@ describe('FilePreviewModal（issue #84 P6 文件预览）', () => {
       attachTo: document.body,
     });
     await tick();
-    const pre = wrapper.find('pre');
-    expect(pre.exists()).toBe(true);
-    expect(pre.text()).toBe(src);
+    // 最外层仍是 <pre>
+    expect(wrapper.find('pre').exists()).toBe(true);
+    // 代码正文逐字不变：所有正文 span 的 text 用 \n 连起来 === 原 src
+    const contents = wrapper.findAll('.file-source-line-content');
+    expect(contents.map((w) => w.text()).join('\n')).toBe(src);
+    // 行号存在且正确：数量 === 行数，第一个 data-line-number === '1'
+    const numbered = wrapper.findAll('[data-line-number]');
+    expect(numbered.length).toBe(src.split('\n').length);
+    expect(numbered[0].attributes('data-line-number')).toBe('1');
     expect(wrapper.find('img').exists()).toBe(false);
     expect(wrapper.find('.md').exists()).toBe(false); // 非 Markdown 不走渲染器
     wrapper.unmount();
