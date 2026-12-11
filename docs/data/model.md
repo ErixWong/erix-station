@@ -1092,34 +1092,34 @@ Primary key: `PRIMARY KEY (transcript_key, dedup_key)`.
 ### 2.1 `runs.status`
 
 ```
-                 ┌──────────┐  停止：未开始 ⇒ portal 直接终态  ┌──────────┐
-                 │  queued  │ ───────────────────────────▶ │ finished │（termination.reason='aborted'，
-                 └────┬─────┘   （#277：同时 run_queue → cancelled）│ detail='cancelled_before_start'）
-        runner 领取/开始│                                        └──────────┘
-                 ┌────▼─────┐   POST /stop（cancel_requested）
+                 ┌──────────┐  stop: never started ⇒ portal writes the terminal state directly  ┌──────────┐
+                 │  queued  │ ───────────────────────────▶ │ finished │ (termination.reason='aborted',
+                 └────┬─────┘   (#277: run_queue → cancelled at the same time) │ detail='cancelled_before_start')
+        runner claims/starts │                                        └──────────┘
+                 ┌────▼─────┐   POST /stop (cancel_requested)
                  │ running  │ ─────────────────────────────▶ cancelling  ──┐
-                 └────┬─────┘   （已执行过，等 worker 报终态；A2：不回 running）│
-        run_end 正常  │  异常（persistence_failed 重试耗尽 / rate_limited / max_attempts_exceeded；`checkpoint_failed` 已于 #640 退役）
-                 ┌────▼────┐   ┌────────┐                        worker abort 后 U2 收敛 ─┤
+                 └────┬─────┘   (already executed, waiting for the worker to report its terminal state; A2: never back to running) │
+        run_end normal  │  abnormal (persistence_failed retries exhausted / rate_limited / max_attempts_exceeded; `checkpoint_failed` retired since #640)
+                 ┌────▼────┐   ┌────────┐                        U2 convergence after worker abort ─┤
                  │ finished│   │ failed │                             → finished / failed
                  └─────────┘   └────────┘
-   cancelling 口径（#277 收紧）：**已执行过（被 worker 领起过）、正在等 worker 报终态**；从未执行的 run 被停止不进本态（见 §2.1 表 `queued` 行）
-   cancelling 收敛：runner 终止后 → finished（termination.reason='aborted'）或 failed
-   （崩溃 ≠ 直接终态：worker/agentd 崩 → §2.8 崩溃恢复，attempts 内 re-claim 续跑）
-   （例外 A2：容器已死 + cancelling → portal（reaper）收敛 finished/aborted，绝不回 pending 续跑）
+   cancelling semantics (#277 tightened): **already executed (once claimed by a worker), now waiting for the worker to report its terminal state**; a run that was never executed does not enter this state when stopped (see the `queued` row of the §2.1 table)
+   cancelling convergence: after the runner terminates → finished (termination.reason='aborted') or failed
+   (a crash ≠ an immediate terminal state: worker/agentd crash → §2.8 crash recovery, re-claim and continue within attempts)
+   (exception A2: container already dead + cancelling → portal (reaper) converges to finished/aborted, never back to pending to continue)
 ```
 
-> UI 上「已取消」是**宿主展示态**：由 `cancel_requested_at` + `termination.reason='aborted'` 推导，不是独立的引擎 termination 值（当前引擎 reason 集合见 §1.7）。
+> In the UI, "cancelled" is a **host-side display state**: derived from `cancel_requested_at` + `termination.reason='aborted'`, not an independent engine termination value (for the engine's current reason set see §1.7).
 
-| 状态 | 产生方 | 消费方 |
+| State | Producer | Consumer |
 |---|---|---|
-| `queued` | portal：`POST /api/sessions/:id/messages` 创建 run（portal.md §4.3） | agentd：claim 领取并开始（→ `running`，经 internal API，portal.md §9）；portal：stop 端点（**#277：未开始就被停止 → 直接 `finished`（`aborted` + `detail='cancelled_before_start'`）+ 同事务 `run_queue` 出队，不再进 `cancelling`，**且同事务给该 run 的 `role='user'` 消息打「删除标记」`messages.cancelled_at`（#346：引擎侧不再把它当待办重做，UI 仍看得见）****，portal.md §4.5）、`runs_one_active_per_session` 约束 |
-| `running` | agentd 上报 `markRunState`（规格 §9.3），**portal 落库**（D1'） | portal：SSE 状态展示、`GET /api/runs/:id`；FDE：stop / 审批操作的前置状态 |
-| `cancelling` | portal：`POST /api/sessions/:id/stop` 写 `cancel_requested_at` + 状态（portal.md §4.5）——**仅从 `running` 进入**（#277 收紧：本态含义是「已执行过、正在等 worker 报终态」，未开始的 run 不走本态） | agentd：SSE `stop_request`（主）/ 心跳 `stop_run_ids`（兜底）收到后 abort worker（runner-integration §4.3/§10）；portal：SSE 展示「停止中」 |
-| `finished`（终态） | worker 跑完上报 → agentd 经 internal API 提交终态载荷（含 `termination` / `usage` 汇总，portal.md §5.3-13 / §9），**portal 收敛落库** | portal：消息落 `messages`、用量记 `usage_ledger`、run 级端口释放（→ `released`）；UI：展示 |
-| `failed`（终态） | **仅终态、不可回退（A5 定稿）**：attempt 级失败**绝不**写 `runs.status='failed'`（记入 `run_queue.attempts` + `audit_log`，`runs.status` 保持 `queued/running`）；`failed` 只由**非重试性错误**（`checkpoint_failed` 重试耗尽 / `rate_limited`）或崩溃循环耗尽（`max_attempts_exceeded`）产生（§2.8/§2.9） | portal：错误展示与通知（规格 §14 长任务通知）、用量/端口收尾；FDE：可手动重新提交（新 run，非自动 resume） |
+| `queued` | portal: `POST /api/sessions/:id/messages` creates the run (portal.md §4.3) | agentd: claim picks it up and starts it (→ `running`, via the internal API, portal.md §9); portal: the stop endpoint (**#277: stopped before it ever started → straight to `finished` (`aborted` + `detail='cancelled_before_start'`) + `run_queue` dequeue in the same transaction, no longer entering `cancelling`, **and in that same transaction the `role='user'` messages of this run get the deletion marker `messages.cancelled_at` (#346: the engine side no longer redoes them as pending work, the UI still shows them)****, portal.md §4.5), the `runs_one_active_per_session` constraint |
+| `running` | agentd reports `markRunState` (spec §9.3), **portal persists it** (D1') | portal: SSE status display, `GET /api/runs/:id`; FDE: the pre-state for stop / approval operations |
+| `cancelling` | portal: `POST /api/sessions/:id/stop` writes `cancel_requested_at` + the state (portal.md §4.5) — **entered only from `running`** (#277 tightened: this state means "already executed, waiting for the worker to report its terminal state"; a run that never started does not go through it) | agentd: on receiving SSE `stop_request` (primary) / the heartbeat's `stop_run_ids` (fallback) it aborts the worker (runner-integration §4.3/§10); portal: SSE shows "stopping" |
+| `finished` (terminal state) | the worker finishes and reports → agentd submits the terminal payload via the internal API (carrying the `termination` / `usage` summaries, portal.md §5.3-13 / §9), **portal converges and persists it** | portal: messages land in `messages`, usage is recorded in `usage_ledger`, run-scoped ports are released (→ `released`); UI: display |
+| `failed` (terminal state) | **terminal only, no rollback (A5 final)**: attempt-level failures **never** write `runs.status='failed'` (they are recorded in `run_queue.attempts` + `audit_log`, and `runs.status` stays `queued/running`); `failed` is produced only by **non-retryable errors** (`checkpoint_failed` retries exhausted / `rate_limited`) or an exhausted crash loop (`max_attempts_exceeded`) (§2.8/§2.9) | portal: error display and notification (spec §14 long-task notifications), usage/port wrap-up; FDE: may resubmit manually (a new run, not an automatic resume) |
 
-> 终态不可再变（无产生新状态的出边）；`cancelling` 的收敛者**恒为 runner**，**唯一例外**是「容器已死（心跳 3 次丢失）且租约过期」——此时 runner 已不存在，由 portal（reaper）收敛 `finished`（`termination.reason='aborted'`，A2），不留悬挂 `cancelling`。
+> A terminal state can never change again (no outgoing edges that produce a new state); the converger of `cancelling` is **always the runner**, the **sole exception** being "container already dead (3 heartbeat losses) and the lease expired" — at that point the runner no longer exists, so portal (reaper) converges it to `finished` (`termination.reason='aborted'`, A2), leaving no dangling `cancelling`.
 
 ### 2.2 `port_allocations.state`
 
