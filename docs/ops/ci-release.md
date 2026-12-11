@@ -1,26 +1,26 @@
-# CI 与 GHCR 发布 runbook（issue #235）
+# CI and GHCR Release Runbook (issue #235)
 
 > **Language:** English · [简体中文](ci-release.zh.md)
 
-> 面向：主 agent / 运维。覆盖 `.github/workflows/ci.yml`（质量门禁 + 镜像构建校验）与
-> `.github/workflows/release.yml`（tag → GHCR 三镜像 + digest 清单）。
-> 不替代：`docs/design/deploy-contract.md`（应该是什么样）、`docs/env.md`（参数口径）、
-> `docs/ops/deployment-2026-10-10.md`（实际部署成了什么样）。
+> Audience: main agent / ops. Covers `.github/workflows/ci.yml` (quality gates + image build verification) and
+> `.github/workflows/release.yml` (tag → three GHCR images + digest manifest).
+> Does not replace: `docs/design/deploy-contract.md` (what it should be), `docs/env.md` (parameter semantics),
+> `docs/ops/deployment-2026-10-10.md` (what the actual deployment became).
 >
-> 三条硬口径：**① 只用 `ubuntu-latest` 单一运行器（禁止 matrix）；② 镜像名全小写；
-> ③ 推送关 provenance/sbom，digest 要能和部署机 `docker image inspect .Id` 对上。**
+> Three hard rules: **① use only the single `ubuntu-latest` runner (matrix is forbidden); ② image names are all lowercase;
+> ③ disable provenance/sbom when pushing, so the digest can be matched against the deploy host's `docker image inspect .Id`.**
 
 ---
 
-## 1. 触发口径表
+## 1. Trigger Scope Table
 
-| 触发 | 跑什么 | 预计分钟量级（Linux `$0.006/min`） |
+| Trigger | What it runs | Expected minutes order of magnitude (Linux `$0.006/min`) |
 |---|---|---|
-| ~~`pull_request`~~ | **已删（261125）**：PR 不再触发任何 CI（§1.1）；门禁靠本地 `npm test` | 0 |
-| ~~`push`（main）~~ | **已删（#783）**：同一棵内容的树 PR 上已验过（PR 检查跑在合并 ref 上），合进 main 再跑是纯重复 | 门禁 3–5 min 白跑一遍 / 镜像 3–15 min（这列是删除前的口径） |
-| `push`（tag `v*`） | `release.yml`：版本校验 + 三镜像构建并推 GHCR + digest 清单 | 15–25 min（FDE 镜像体积大，推送占大头；GHCR 带宽目前免费） |
-| `workflow_dispatch`（ci.yml） | 门禁；`build_images=all` 时追加三镜像构建校验 | 同上 |
-| `workflow_dispatch`（release.yml） | 手填 `tag`，跑与 tag push 完全相同的发布流程 | 同上 |
+| ~~`pull_request`~~ | **Removed (261125)**: a PR no longer triggers any CI (§1.1); the gates rely on local `npm test` | 0 |
+| ~~`push` (main)~~ | **Removed (#783)**: the same content tree was already verified on the PR (PR checks run on the merge ref), so running again after merging into main is pure duplication | gates burned 3–5 min for nothing / images 3–15 min (this column is the pre-removal scope) |
+| `push` (tag `v*`) | `release.yml`: version check + build the three images and push to GHCR + digest manifest | 15–25 min (the FDE image is large and the push dominates; GHCR bandwidth is currently free) |
+| `workflow_dispatch` (ci.yml) | the gates; when `build_images=all`, the three-image build verification is added | same as above |
+| `workflow_dispatch` (release.yml) | `tag` is filled in by hand, running exactly the same release flow as a tag push | same as above |
 
 ### 1.1 CI 不再自动触发（261125 用户裁定）
 
