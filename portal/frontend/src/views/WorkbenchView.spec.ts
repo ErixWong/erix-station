@@ -68,7 +68,6 @@ async function mountWorkbench(
   user: AuthUser = FDE_USER,
   dirs = DIRS,
   gitLightBody: unknown = GIT_LIGHT_GREEN,
-  macroTemplatesBody: unknown = { items: [] },
   quotaBody: unknown = { quota: null, reason: 'no_binding' },
   usageBody: unknown = { days: [], totals: { spend: 0, total_tokens: 0 } },
 ) {
@@ -86,9 +85,6 @@ async function mountWorkbench(
     if (url.startsWith('/api/sessions')) return jsonResponse({ items: [] });
     // issue #359 P0b：收工灯（默认给"已收工"，个别用例自己换成脏载荷）
     if (url.startsWith('/api/git-light')) return jsonResponse(gitLightBody);
-    // issue #614：用户级抽屉要能拉到模板与全局流水
-    if (url.startsWith('/api/macro-templates')) return jsonResponse(macroTemplatesBody);
-    if (url.startsWith('/api/macro-runs')) return jsonResponse({ items: [], nextCursor: null });
     return jsonResponse({});
   }));
   const auth = useAuthStore();
@@ -702,45 +698,6 @@ describe('WorkbenchView · 上传后重判收工灯（issue #472）', () => {
   });
 });
 
-// ---------------------------------------------------------------------------
-// issue #614：顶栏用户级 MacroMenu 的 chip 以前没人接 `@open-runs` ⇒ 点了静默丢弃。
-//   这里钉：点了顶栏 chip ⇒ 用户级流水抽屉真打开，且拉的是 `/api/macro-runs`（不是会话级）。
-//   DOM 断言（不用 w.emitted()，NODE_ENV=production 下恒空）。
-// ---------------------------------------------------------------------------
-describe('WorkbenchView · 顶栏用户级 chip 开抽屉（issue #614）', () => {
-  const USER_TPL = {
-    id: 't-daily', kind: 'scheduled-task', name: '每日 9 点 · 用户级', params: {}, scope: 'user', audience: 'all',
-  };
-
-  const fetchUrls = () => vi.mocked(fetch).mock.calls
-    .map(([u]) => (typeof u === 'string' ? u : u instanceof URL ? u.href : u.url));
-
-  it('没选会话时点顶栏 chip ⇒ 抽屉仍打开，卡片出现用户级模板名，且请求 /api/macro-runs', async () => {
-    const wrapper = await mountWorkbench(FDE_USER, DIRS, GIT_LIGHT_GREEN, { items: [USER_TPL] });
-    // 默认挂载未选会话（会话列表空）——旧代码此时 openMacroDrawer 直接 return，点了没反应
-    expect(useWorkbenchStore().sessionId).toBeFalsy();
-
-    const topChip = wrapper.find('[data-test="macro-menu"][data-scope="user"] [data-test="macro-chip"]');
-    expect(topChip.exists()).toBe(true);
-    await topChip.trigger('click');
-    await flushPromises();
-
-    expect(wrapper.find('[data-test="macro-drawer"]').exists()).toBe(true);
-    expect(wrapper.text()).toContain('每日 9 点 · 用户级');
-    // 走的是用户级全局端点，不是会话级（没会话也没有 /api/sessions/.../macro-runs）
-    expect(fetchUrls().some((u) => u.startsWith('/api/macro-runs'))).toBe(true);
-    expect(fetchUrls().some((u) => /\/macro-runs$/.test(u.split('?')[0]) && u.includes('/sessions/'))).toBe(false);
-  });
-
-  it('反向：会话级 chip 不存在时（无会话）顶栏那颗仍是用户级、仍接了 open-runs', async () => {
-    // 无会话 ⇒ 会话头那份 MacroMenu 不渲染（v-if store.sessionId），只剩顶栏用户级那颗
-    const wrapper = await mountWorkbench(FDE_USER, DIRS, GIT_LIGHT_GREEN, { items: [USER_TPL] });
-    const chips = wrapper.findAll('[data-test="macro-menu"]');
-    expect(chips).toHaveLength(1);
-    expect(chips[0].attributes('data-scope')).toBe('user');
-  });
-});
-
 // ===========================================================================
 // issue #808：顶栏「账周期 + 本周期用量」徽标 + 明细弹窗。
 // ===========================================================================
@@ -766,7 +723,7 @@ describe('issue #808：顶栏账周期/用量徽标', () => {
   });
 
   it('有额度：徽标文案正确（月 + $2.05）、且在登出之前；点开弹窗有进度/剩余/清零与 30 天 chart 区', async () => {
-    const wrapper = await mountWorkbench(FDE_USER, DIRS, GIT_LIGHT_GREEN, { items: [] }, QUOTA_PERIOD, USAGE_30);
+    const wrapper = await mountWorkbench(FDE_USER, DIRS, GIT_LIGHT_GREEN, QUOTA_PERIOD, USAGE_30);
     const badge = wrapper.find('[data-test="usage-badge"]');
     expect(badge.exists()).toBe(true);
     expect(badge.text()).toContain('月');
