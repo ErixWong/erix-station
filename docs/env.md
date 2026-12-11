@@ -439,24 +439,24 @@ Note for the ops session: if the ops/agent session on the target environment is 
 > and they have not entered the Env downstream set of `portal/src/provisioner.js` either, so today they only take effect through **direct injection at container creation** (or by editing env inside the container and rebuilding);
 > to run them on the fibre “portal env → provisioner → container env” the way `ERIX_MAX_ROUNDS` does, a later ticket has to register them at the two sites (changing the value itself needs no image rebuild).
 
-### 10.5 补登：portal 侧环境变量（宿主资源监控，issue #650，2026-11-17 登记）
+### 10.5 Backfill: portal-side environment variables (host resource monitoring, issue #650, registered 2026-11-17)
 
-> 以下四个旋钮全部由 portal 进程读取（`portal/src/config.js` 的 `systemMetricsSettings()`，汇成 `config.systemMetrics`），
-> **不上 DB 单行表**。为何不走 `upload_settings` 那种「DB 优先 env」：这四项都是「装好就不动」的运维参数，
-> 而 e2e 栈必须能在**初始化前**用 env 关掉（DB 层做不到：栈起来时 DB 里还没有配置行）。
-> 三个解析器各自的口径（全部有单测）：`strictBoolEnv` **只认 `0`/`1`**、`clampedIntEnv` **区间内才采纳否则回落默认**、
-> `csvListEnv` trim→去空→**去重**。改值都只需**重建/重启 portal 容器 env，无需重建镜像**；操作口径见 `docs/ops/system-metrics.md`。
+> All four knobs below are read by the portal process (`systemMetricsSettings()` in `portal/src/config.js`, assembled into `config.systemMetrics`),
+> and they **do not go into a DB single-row table**. Why not the “DB first, env fallback” of `upload_settings`: all four are operational parameters that “never move once installed”,
+> and the e2e stack must be able to switch them off with env **before initialisation** (the DB layer cannot do that: when the stack comes up there are no configuration rows in the DB yet).
+> The stance of each of the three parsers (all of them have unit tests): `strictBoolEnv` **accepts only `0`/`1`**, `clampedIntEnv` **adopts only inside the range, otherwise falls back to the default**,
+> `csvListEnv` trim → drop empties → **de-duplicate**. Changing the values only needs **rebuilding/restarting the portal container env, no image rebuild**; for the operational stance see `docs/ops/system-metrics.md`.
 
-| 变量 | 用途 | 默认 / 示例 |
+| Variable | Purpose | Default / example |
 |---|---|---|
-| `SYSTEM_METRICS_ENABLED` | 采样器总开关，兼**应急刹车**（issue #650）：`1` 开（默认）、`0` 关——关掉后 `startMetricsSampler` **不建定时器**（既不读 `/proc` 也不写库），而 `GET /api/admin/system/metrics` 仍返 `200` 且 `latest: null`（不是 500），管理台「系统」页据此显示「采样已关闭」。**只认严格 `0`/`1`**：`false`/`no`/带空格这类拼写错误会 `console.warn` 后**按默认（开）**处理——为什么不像 `MIGRATE_ON_START !== '0'` 那样「除 0 外都算开」：那种写法把拼错当成「开」，而应急刹车最坑的失败就是「运维以为关了、实际没关」 | `1` |
-| `SYSTEM_METRICS_INTERVAL_SECONDS` | 采样拍频（秒），**写入成本与曲线粒度的唯一旋钮**：5s 是最小可用粒度（低于它写放大开始咬人），300s 以上曲线已经不够看。**合法区间 5–300**；越界/非整数 ⇒ `console.warn` + **回落默认 30**（而不是夹到边界：`3` 想写 `30` 时默默夹成 5 会让写入频率与运维意图差 6 倍而没人知道） | `30` |
-| `SYSTEM_METRICS_RETENTION_DAYS` | 历史保留天数：清理挂在 reaper 的**小时级**清理槽上（`internal.js`，一小时一个事务，不单开循环），且 `ENABLED=0` 时**照清**（采样停了旧行还得缩）。**合法区间 1–365**，越界同样回落默认 + warn。生效口径同时决两个读数：API 响应的 `retentionDays` 字段与 `series` 的 `30d` 档能拉到多远 | `30` |
-| `SYSTEM_METRICS_DISK_PATHS` | 要监控的**容器内**路径，逗号分隔（如 `/,/srv/erix`）。解析：trim → 去空 → **去重**（同一路径写两遍会在配置面就重掉，否则面板「已监控 N 个文件系统」的 N 与 env 写的条数对不上）；全空 ⇒ 回落 `[/]`。⚠ 容器看不见宿主挂载表：这里写的必须是 **portal 容器内真实存在**的路径——**加盘 = `deploy/docker-compose.yml` 加一行 ro bind mount + 本变量加一条，同一次改动** | `/` |
+| `SYSTEM_METRICS_ENABLED` | The sampler's master switch, doubling as the **emergency brake** (issue #650): `1` on (default), `0` off — once switched off, `startMetricsSampler` **creates no timer** (it neither reads `/proc` nor writes to the DB), while `GET /api/admin/system/metrics` still returns `200` with `latest: null` (not 500), and the admin console's “System” page shows “sampling is off” accordingly. **Only strict `0`/`1` are accepted**: misspellings such as `false`/`no`/with spaces are `console.warn`ed and then **treated as the default (on)** — why we do not write it the way `MIGRATE_ON_START !== '0'` does, where anything but 0 counts as on: that spelling treats a typo as “on”, and the nastiest failure of an emergency brake is “the operator believes it is off while it actually is not” | `1` |
+| `SYSTEM_METRICS_INTERVAL_SECONDS` | The sampling cadence (seconds), **the one knob that trades write cost against curve granularity**: 5s is the smallest usable granularity (below it write amplification starts to bite), and past 300s the curve is no longer worth reading. **Legal range 5–300**; out of range / non-integer ⇒ `console.warn` + **fall back to the default 30** (instead of clamping to the bound: when someone writes `3` meaning `30`, silently clamping it to 5 leaves the write frequency 6 times away from what the operator intended and nobody knows) | `30` |
+| `SYSTEM_METRICS_RETENTION_DAYS` | History retention in days: the cleanup hangs on the reaper's **hourly** cleanup slot (`internal.js`, one transaction per hour, no loop of its own), and it **still cleans** when `ENABLED=0` (even with sampling stopped the old rows must shrink). **Legal range 1–365**; out of range likewise falls back to the default + warn. The effective value decides two readings at once: the `retentionDays` field of the API response and how far back the `30d` bucket of `series` can reach | `30` |
+| `SYSTEM_METRICS_DISK_PATHS` | The **in-container** paths to monitor, comma-separated (e.g. `/,/srv/erix`). Parsing: trim → drop empties → **de-duplicate** (writing the same path twice would otherwise duplicate on the configuration side, and then the panel's “monitoring N file systems” N would not match the number of entries written in env); all empty ⇒ fall back to `[/]`. ⚠ The container cannot see the host's mount table: what you write here must be a path that **really exists inside the portal container** — **adding a disk = one more ro bind-mount line in `deploy/docker-compose.yml` + one more entry in this variable, in the same change** | `/` |
 
-> **下发链路现状**（本单未动 `deploy/`）：这四个名字目前**不在** `deploy/docker-compose.yml` 的 `station-portal` env 里，
-> 也不在 fde-proxy `ENV_KEY_ALLOW` / provisioner 的 Env 下行集里——它们只作用于 **portal 进程自身**，不需要下发 FDE。
-> 要改值：在 compose 里给 `station-portal` 加 env（或 `.env`）后重建 portal 容器；未设置时全部走上表的默认值。
+> **Current state of the delivery chain** (this ticket did not touch `deploy/`): these four names are currently **not** in the `station-portal` env of `deploy/docker-compose.yml`,
+> nor are they in the fde-proxy `ENV_KEY_ALLOW` / the provisioner Env downstream set — they act only on the **portal process itself**, so they do not need to be delivered to the FDE.
+> To change a value: add the env (or `.env`) for `station-portal` in compose and rebuild the portal container; when unset, everything uses the defaults in the table above.
 
 ### 10.6 补登：`deploy/docker-compose.yml` 在插值、本文此前未登记的 14 个键（#777 批 D1，261128 现验）
 
