@@ -798,29 +798,29 @@ The orchestration is interruptible and resumable; after a process restart it kee
 
 **Who writes, who reads**: write = `portal/src/onboarding.js` (orchestration advancement); read = `portal/src/admin.js` (admin-console onboarding progress).
 
-### 1.37 `port_observations` — 容器端口占用观测（issue #246，migration 0022）
+### 1.37 `port_observations` — container port occupancy observations (issue #246, migration 0022)
 
-**用途**：agentd 心跳上报「容器里哪个进程在听哪个端口」的观测行，供端口分配与路由漂移对账。
+**Purpose**: observation rows reported by the agentd heartbeat about "which process in the container is listening on which port", used to reconcile port allocation against route drift.
 
-**列定义**：
+**Column definitions**:
 
-| 列 | 类型 | 约束 | 说明 |
+| Column | Type | Constraint | Notes |
 |---|---|---|---|
-| `id` | `uuid` | `PRIMARY KEY DEFAULT gen_random_uuid()` | 观测行 id |
-| `fde_id` | `uuid` | `NOT NULL REFERENCES users(id)` | = `containers.user_id`，冗余一份供按 FDE 直查 |
-| `container_id` | `uuid` | `NOT NULL REFERENCES containers(id) ON DELETE CASCADE` | 观测来自哪台容器（重建后随旧心跳级联清除） |
-| `port` | `int` | `NOT NULL CHECK (port BETWEEN 1 AND 65535)` | 监听端口 |
-| `pid` | `int` | 可空 | 进程号 |
-| `cwd` | `text` | 可空 | 进程工作目录（`~/projects/<name>` 下相对形，容器外进程留绝对路径） |
-| `cmd` | `text` | 可空 | cmdline 摘要（截断），分辨「是哪个 dev server」 |
-| `branch` | `text` | 可空 | `cwd` 处 `.git/HEAD` 指向的分支（尽力而为，detached / 非仓库为 NULL） |
-| `proc_started_at` | `timestamptz` | 可空 | 进程启动时刻（`/proc/<pid>/stat` 换算） |
-| `observed_at` | `timestamptz` | `NOT NULL DEFAULT now()` | 最后一次采样到它的时刻（新鲜度窗口读侧判定） |
-| `created_at` | `timestamptz` | `NOT NULL DEFAULT now()` | 建行时刻 |
+| `id` | `uuid` | `PRIMARY KEY DEFAULT gen_random_uuid()` | observation row id |
+| `fde_id` | `uuid` | `NOT NULL REFERENCES users(id)` | = `containers.user_id`, kept redundantly so it can be queried directly by FDE |
+| `container_id` | `uuid` | `NOT NULL REFERENCES containers(id) ON DELETE CASCADE` | which container the observation came from (after a rebuild it is cascade-cleared together with the old heartbeats) |
+| `port` | `int` | `NOT NULL CHECK (port BETWEEN 1 AND 65535)` | the listening port |
+| `pid` | `int` | nullable | process id |
+| `cwd` | `text` | nullable | the process working directory (relative form under `~/projects/<name>`; processes outside the container keep the absolute path) |
+| `cmd` | `text` | nullable | cmdline digest (truncated), to tell "which dev server" it is |
+| `branch` | `text` | nullable | the branch pointed at by `.git/HEAD` at `cwd` (best effort; detached / non-repository is NULL) |
+| `proc_started_at` | `timestamptz` | nullable | when the process started (converted from `/proc/<pid>/stat`) |
+| `observed_at` | `timestamptz` | `NOT NULL DEFAULT now()` | the last moment it was sampled (the freshness window is decided on the read side) |
+| `created_at` | `timestamptz` | `NOT NULL DEFAULT now()` | row creation time |
 
-**值域 / 状态机**：`port ∈ [1, 65535]`；无状态机（观测流，新鲜度由读侧按 `observed_at` 判）。
+**Value domain / state machine**: `port ∈ [1, 65535]`; no state machine (an observation stream; freshness is judged by the read side from `observed_at`).
 
-**谁写谁读**：写 = `portal/src/portalloc.js` / `portal/src/materializer.js`（心跳落观测）；读 = `portal/src/routesdrift.js`（路由漂移对账）。
+**Who writes, who reads**: write = `portal/src/portalloc.js` / `portal/src/materializer.js` (the heartbeat lands observations); read = `portal/src/routesdrift.js` (route-drift reconciliation).
 
 ### 1.38 `preview_miss_stats` — 预览未命中的按天计数（issue #366，migration 0023）
 
