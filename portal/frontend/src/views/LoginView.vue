@@ -222,17 +222,28 @@ function openResetPanel() {
   reset.startReset();
   // 登录名带上已经输入的那一个：多数人是输错口令才发现要重设，登录名那一项本来就是对的。
   resetLogin.value = login.value;
+  clearResetInputs();
+  resetDoneNotice.value = '';
+  resetPanelOpen.value = true;
+}
+
+/**
+ * 清空重设面板上的四项输入与不一致旗标（评审返修 ②）。
+ *
+ * 为什么必须清：面板只是被 `v-if` 藏起来，组件还挂载着 —— 验证码与新口令会**留在内存里**。
+ * 「关掉面板 → 别人过来用这台机器」这种场景下，那是最不该留的东西。打开与关闭两条路径都调它。
+ */
+function clearResetInputs() {
   resetCode.value = '';
   resetNew.value = '';
   resetConfirm.value = '';
   mismatchShown.value = false;
-  resetDoneNotice.value = '';
-  resetPanelOpen.value = true;
 }
 
 function closeResetPanel() {
   resetPanelOpen.value = false;
   reset.closeReset();
+  clearResetInputs();
   stopResetCooldownTicker();
 }
 
@@ -261,6 +272,7 @@ async function onResetVerify() {
   resetDoneNotice.value = t('passwordReset.done');
   resetPanelOpen.value = false;
   reset.closeReset();
+  clearResetInputs();
   stopResetCooldownTicker();
   // 登录表单里的旧口令已经没有意义（旧会话全被吊销），留着只会让人拿它再撞一次登录。
   password.value = '';
@@ -335,8 +347,8 @@ onUnmounted(stopResetCooldownTicker);
               class="w-full rounded-md bg-brand hover:bg-brand-hover active:bg-brand-active text-white py-1.5 disabled:opacity-75"
             >{{ reset.resetting ? t('passwordReset.submitting') : t('passwordReset.submit') }}</button>
             <button
-              type="button" data-test="forgot-password-back"
-              class="w-full rounded-md border border-black/20 text-black/80 py-1.5 mt-2 hover:bg-black/5"
+              type="button" data-test="forgot-password-back" :disabled="reset.resetting"
+              class="w-full rounded-md border border-black/20 text-black/80 py-1.5 mt-2 hover:bg-black/5 disabled:opacity-60"
               @click="closeResetPanel()"
             >{{ t('passwordReset.back') }}</button>
           </form>
@@ -373,8 +385,8 @@ onUnmounted(stopResetCooldownTicker);
               class="w-full rounded-md bg-brand hover:bg-brand-hover active:bg-brand-active text-white py-1.5 disabled:opacity-75"
             >{{ reset.resetting ? t('passwordReset.submitting') : t('passwordReset.verifySubmit') }}</button>
             <button
-              type="button" data-test="forgot-password-back"
-              class="w-full rounded-md border border-black/20 text-black/80 py-1.5 mt-2 hover:bg-black/5"
+              type="button" data-test="forgot-password-back" :disabled="reset.resetting"
+              class="w-full rounded-md border border-black/20 text-black/80 py-1.5 mt-2 hover:bg-black/5 disabled:opacity-60"
               @click="closeResetPanel()"
             >{{ t('passwordReset.back') }}</button>
           </form>

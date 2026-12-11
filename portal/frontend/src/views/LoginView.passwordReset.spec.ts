@@ -12,7 +12,7 @@ import { useAuthStore } from '../stores/auth';
 import { i18n, setLocale } from '../i18n';
 import { zhCN } from '../i18n/locales/zh-CN';
 import { en } from '../i18n/locales/en';
-import { PASSWORD_RESET_REQUEST_PATH, PASSWORD_RESET_VERIFY_PATH } from '../stores/passwordReset';
+import { PASSWORD_RESET_REQUEST_PATH, PASSWORD_RESET_VERIFY_PATH, usePasswordResetStore } from '../stores/passwordReset';
 
 enableAutoUnmount(afterEach);
 
@@ -38,10 +38,10 @@ function loggedOut(): Response {
 }
 
 interface ResetHandlers {
-  /** `POST /api/auth/password-reset/request` 的应答（缺省 200 `{status:'code_sent'}`）。 */
-  request?: () => Response;
+  /** `POST /api/auth/password-reset/request` 的应答（缺省 200 `{status:'code_sent'}`）。允许返回 Promise（延迟应答，竞态用例要用）。 */
+  request?: () => Response | Promise<Response>;
   /** `POST /api/auth/password-reset/verify` 的应答（缺省 200 `{status:'ok'}`）。 */
-  verify?: () => Response;
+  verify?: () => Response | Promise<Response>;
   /** 其余端点（`/api/me`、`/api/site`、`/api/auth/login`…）的应答，缺省按未登录处理。 */
   other?: (url: string) => Response;
 }
@@ -272,5 +272,63 @@ describe('LoginView 忘记口令（issue #1034 两步重设）', () => {
     await fillVerifyForm(wrapper, { code: '111111', fresh: 'newPass123', confirm: 'newPass123' });
     expect(wrapper.find('[data-test="forgot-password-error"]').text()).toBe(en.errors.passwordResetCodeInvalid);
     expect(wrapper.find('[data-test="forgot-password-panel"]').text()).not.toMatch(CJK);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 评审返修（PR #1049）：竞态与残留
+// ---------------------------------------------------------------------------
+
+describe('#1034 评审返修：竞态与残留', () => {
+  it('① 请求在途时「返回」被禁用，且旧请求回来不许推进新面板', async () => {
+    // 用对象 holder 而不是裸 let：TS 会把闭包里赋值的裸 let 收窄成初值 null，
+    // 后面 `resolveRequest?.(…)` 会被判成不可调用（实测 TS2349）。
+    const pending: { resolve?: (r: Response) => void } = {};
+    const fetchMock = stubResetFetch({
+      request: () => new Promise<Response>((res) => { pending.resolve = res; }),
+      verify: () => jsonResponse(200, { status: 'ok' }),
+    });
+    const { wrapper } = await mountLogin();
+    await openPanelAndRequest(wrapper);
+
+    // 第一道闸：在途时「返回」必须禁用
+    const back = wrapper.find('[data-test="forgot-password-back"]');
+    expect(back.attributes('disabled')).toBeDefined();
+
+    // 第二道闸（绕过 UI 直接关面板）：旧请求回来时**不许**把新面板推进第二步
+    const store = usePasswordResetStore();
+    store.closeReset();
+    await flushPromises();
+    expect(store.resetStep).toBe('request');
+
+    pending.resolve?.(jsonResponse(200, { status: 'code_sent' }));
+    await flushPromises();
+    expect(store.resetStep).toBe('request');
+    expect(store.resetting).toBe(false);
+    expect(callsTo(fetchMock, PASSWORD_RESET_REQUEST_PATH).length).toBe(1);
+  });
+
+  // ⚠ 判据边界（实测过变异，别把它读成更强的结论）：本用例证明的是
+  //   「**跨面板会话不留残值**」——关闭再重开时三个输入框是空的。
+  //   它**不能**归因到「close 路径清了」：`openResetPanel` 也会清，删掉 close 那次清理本用例仍绿
+  //   （实测：只删 close ⇒ 14/14 绿；两条都删 ⇒ 本用例红）。要钉 close 路径本身，得把敏感输入
+  //   搬进 store 再对 store 断言——那是设计改动，不在本单。所以这里如实只钉不变量。
+  it('② 跨面板会话不留残值：关闭再重开，验证码与新口令都是空的', async () => {
+    stubResetFetch({ request: () => jsonResponse(200, { status: 'code_sent' }) });
+    const { wrapper } = await mountLogin();
+    await openPanelAndRequest(wrapper);
+
+    await wrapper.find('[data-test="forgot-password-code"]').setValue('123456');
+    await wrapper.find('[data-test="forgot-password-new"]').setValue('brand-new-password');
+    await wrapper.find('[data-test="forgot-password-confirm"]').setValue('brand-new-password');
+
+    await wrapper.find('[data-test="forgot-password-back"]').trigger('click');
+    await flushPromises();
+
+    // 重开：三项必须是空的（不是「隐藏着但还留着」）
+    await openPanelAndRequest(wrapper);
+    expect((wrapper.find('[data-test="forgot-password-code"]').element as HTMLInputElement).value).toBe('');
+    expect((wrapper.find('[data-test="forgot-password-new"]').element as HTMLInputElement).value).toBe('');
+    expect((wrapper.find('[data-test="forgot-password-confirm"]').element as HTMLInputElement).value).toBe('');
   });
 });

@@ -76,7 +76,7 @@ export const en = {
   passwordReset: {
     link: 'Forgot your password?',
     requestTitle: 'Reset your password',
-    requestHint: 'Enter your login name and a verification code goes to the email address on that account.',
+    requestHint: 'Enter your login name; if that account exists and has an email address bound, a code goes to it.',
     loginLabel: 'Login name',
     loginPlaceholder: 'Your login name',
     submit: 'Send code',

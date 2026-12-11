@@ -72,10 +72,22 @@ export const usePasswordResetStore = defineStore('passwordReset', {
     resetError: '',
     /** 限流冷却剩余秒数（来自 `Retry-After`）；视图每秒滴答，到 0 自己停。 */
     resetCooldownSeconds: 0,
+    /**
+     * 流程代际（评审返修）。每次开面板/关面板 +1；异步动作在**发起时**记下当时的值，回来时
+     * 只有代际没变才允许改状态。
+     *
+     * 为什么必须有它：`resetting` 只是个展示旗标，**拦不住已经在飞的请求**。没有代际时，
+     * 「提交后立刻点返回 → 换登录名重开」会让旧请求的 resolve 落到**新面板**上——
+     * 旧的 request 成功会把新面板直接推进第二步（码属于上一个登录名），
+     * 旧的 verify 成功会关掉新面板并显示「口令已重设」。这类错乱在慢网/重试下是可达的。
+     */
+    resetEpoch: 0,
   }),
   actions: {
     /** 打开面板 / 重开一轮：两步的本地态整组归零（不许留着上一个人的验证码与新口令）。 */
     startReset() {
+      this.resetEpoch += 1; // 作废任何在飞请求的结果（见 `resetEpoch` 注释）
+      this.resetting = false;
       this.resetStep = 'request';
       this.resetError = '';
       this.resetCooldownSeconds = 0;
@@ -83,6 +95,8 @@ export const usePasswordResetStore = defineStore('passwordReset', {
 
     /** 关闭面板（返回登录、重设成功）：同样整组归零，下次进来是干净的第一步。 */
     closeReset() {
+      this.resetEpoch += 1; // 同上：关面板 = 这一轮作废
+      this.resetting = false;
       this.resetStep = 'request';
       this.resetError = '';
       this.resetCooldownSeconds = 0;
@@ -97,17 +111,20 @@ export const usePasswordResetStore = defineStore('passwordReset', {
      */
     async requestReset(login: string): Promise<boolean> {
       if (this.resetting) return false;
+      const epoch = this.resetEpoch;
       this.resetting = true;
       this.resetError = '';
       try {
         await api(PASSWORD_RESET_REQUEST_PATH, { method: 'POST', body: JSON.stringify({ login }) });
+        if (this.resetEpoch !== epoch) return false; // 面板已被关/重开：这个结果不属于现在这一轮
         this.resetStep = 'verify';
         return true;
       } catch (err) {
-        this.absorbFailure(err);
+        // request 步：不原样广播服务端 message（见 absorbFailure 的 allowServerMessage 注释）
+        if (this.resetEpoch === epoch) this.absorbFailure(err, { allowServerMessage: false });
         return false;
       } finally {
-        this.resetting = false;
+        if (this.resetEpoch === epoch) this.resetting = false;
       }
     },
 
@@ -118,6 +135,7 @@ export const usePasswordResetStore = defineStore('passwordReset', {
      */
     async verifyReset(input: { login: string; code: string; newPassword: string }): Promise<boolean> {
       if (this.resetting) return false;
+      const epoch = this.resetEpoch;
       this.resetting = true;
       this.resetError = '';
       try {
@@ -125,14 +143,17 @@ export const usePasswordResetStore = defineStore('passwordReset', {
           method: 'POST',
           body: JSON.stringify({ login: input.login, code: input.code, new_password: input.newPassword }),
         });
+        // 代际变了 ⇒ 用户已经放弃这一轮（关面板/重开）。**绝不能**在这里落 `'done'`：
+        // 调用方看到 true 会关掉当前面板并显示「口令已重设」，而那说的是上一轮的事。
+        if (this.resetEpoch !== epoch) return false;
         this.resetStep = 'done';
         this.resetCooldownSeconds = 0;
         return true;
       } catch (err) {
-        this.absorbFailure(err);
+        if (this.resetEpoch === epoch) this.absorbFailure(err);
         return false;
       } finally {
-        this.resetting = false;
+        if (this.resetEpoch === epoch) this.resetting = false;
       }
     },
 
@@ -141,7 +162,14 @@ export const usePasswordResetStore = defineStore('passwordReset', {
      * 不是服务端那句英文）；否则清掉可能还在滴答的旧冷却并显示错误文案——**不能**让上一轮的冷却行
      * 把这一轮真正的失败（例如 401 验证码不对）盖住。
      */
-    absorbFailure(err: unknown) {
+    /**
+     * @param {{allowServerMessage?: boolean}} [opts]
+     *   `allowServerMessage` 缺省 true（verify 步：服务端说的是「码错/口令不合规」，与账号状态无关）。
+     *   request 步传 false —— 那个端点的契约是「恒 200 同形」，**任何**错误分支都不该被前端原样广播；
+     *   除 429（已单独落成冷却秒数）与 400（形状错，服务端消息说的是字段不是账号）外一律用通用文案。
+     *   这是对「契约将来被违反」的防御，不是当前已确认的泄漏（现行契约没有这类分支）。
+     */
+    absorbFailure(err: unknown, { allowServerMessage = true } = {}) {
       const seconds = retryAfterSeconds(err);
       if (seconds !== null) {
         this.resetCooldownSeconds = seconds;
@@ -149,7 +177,10 @@ export const usePasswordResetStore = defineStore('passwordReset', {
         return;
       }
       this.resetCooldownSeconds = 0;
-      this.resetError = passwordResetErrorText(err);
+      const isShapeError = err instanceof ApiError && err.status === 400;
+      this.resetError = allowServerMessage || isShapeError
+        ? passwordResetErrorText(err)
+        : i18n.global.t('passwordReset.genericFailure');
     },
 
     /** 冷却倒计时的一秒（由视图的定时器驱动，与 `auth.tickCooldown` 同口径）。 */

@@ -87,7 +87,7 @@ export const zhCN = {
   passwordReset: {
     link: '忘记口令？',
     requestTitle: '重设口令',
-    requestHint: '输入登录名，验证码会发到该账号绑定的邮箱。',
+    requestHint: '输入登录名；如果该账号存在并绑定了邮箱，验证码会发到那个邮箱。',
     loginLabel: '登录名',
     loginPlaceholder: '你的登录名',
     submit: '发送验证码',
