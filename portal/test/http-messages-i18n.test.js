@@ -90,8 +90,11 @@ async function hit(base, { method, p, cookie, ct = 'application/json', body }) {
 }
 
 /**
- * 8 类最常撞的 http.js 抛错。每类给出一个「造请求」的工厂（接 base/cookie，locale 腿由外部拼），
+ * 12 类最常撞的 http.js 抛错。每类给出一个「造请求」的工厂（接 base/cookie，locale 腿由外部拼），
  * 以及期望的 zh / en 文案（逐字，抄自抛出点）。`withCookie` 标记该路由需带管理员会话 cookie。
+ *
+ * #1031 第3片新增后 4 类：那批「原本纯英文、没 `en` 对」的抛点收进双语机制后的英文腿钉子
+ * （405 单一出口 `methodNotAllowed()` / 401 / 413 / 404 会话不存在）——只改中文侧不算接上双语。
  */
 const CASES = [
   {
@@ -150,9 +153,38 @@ const CASES = [
     zh: 'to 必须是有效邮箱地址',
     en: 'to must be a valid email address',
   },
+  // ---- 以下为 #1031 第3片（用户面文案双语）新增：每类的 en 腿就是「`en` 对真接上了」的判据 ----
+  {
+    name: '405 单一出口 methodNotAllowed()（原 63 处手抄样板收在一处）',
+    withCookie: true,
+    req: (base, cookie) => ({ method: 'GET', p: '/api/me/password', cookie }),
+    zh: '请求方法不被允许',
+    en: 'method not allowed',
+  },
+  {
+    name: '401 未认证：登出没带会话 cookie',
+    withCookie: false,
+    req: () => ({ method: 'POST', p: '/api/auth/logout', body: {} }),
+    zh: '未认证',
+    en: 'unauthorized',
+  },
+  {
+    name: '413 请求体过大（默认 JSON body 上限 64 KiB）',
+    withCookie: false,
+    req: () => ({ method: 'POST', p: '/api/auth/login', body: JSON.stringify({ login: 'x', password: 'y'.repeat(70 * 1024) }) }),
+    zh: '请求体过大',
+    en: 'request body too large',
+  },
+  {
+    name: '404 会话不存在：GET /api/sessions/<uuid>（fake pool 无此行）',
+    withCookie: true,
+    req: (base, cookie) => ({ method: 'GET', p: '/api/sessions/9b2f8f6e-0000-4000-8000-000000000009', cookie }),
+    zh: '会话不存在',
+    en: 'session not found',
+  },
 ];
 
-test('http.js 报错文案：locale=en 出英文逐字、缺省出中文逐字（8 类各两腿）', async () => {
+test('http.js 报错文案：locale=en 出英文逐字、缺省出中文逐字（12 类各两腿）', async () => {
   const { base, cookie, close } = await startServer();
   try {
     for (const c of CASES) {
