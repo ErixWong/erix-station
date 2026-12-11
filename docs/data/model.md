@@ -579,26 +579,26 @@ While a task is running the user keeps talking as usual; what they say goes in h
 
 **Delivery decision** (`drainQueuedInputs`, driven by the **five** production points of a run's terminal state; missing one jams the queue): the queue head is `steer` ⇒ deliver unconditionally; the queue head is `follow_up` and the terminal state is normal (`end_turn` / `no_tool` / `judge_done`) ⇒ deliver; `follow_up` + `aborted` and **there exists `kind='steer' AND interrupted_run_id = this run`** ⇒ deliver (the user's intent is exactly to keep talking); everything else (the user pressed stop / `failed` / `persistence_failed` / `max_rounds_cap`…) ⇒ **do not deliver, leave it in the queue** — do not burn a queued utterance on a broken run. A container-liveness gate is added on top: the container is not running ⇒ do not deliver and **do not drop**, the snapshot carries `blocked='container_not_running'` so the UI can state clearly "why it has not been sent yet".
 
-### 1.30 `login_email_codes` — 登录第二因素「邮箱验证码」（issue #449，migration 0026）
+### 1.30 `login_email_codes` — second login factor "email verification code" (issue #449, migration 0026)
 
-> **来源：增量迁移 [`deploy/migrations/0026-login-email-codes.sql`](../../deploy/migrations/0026-login-email-codes.sql)（唯一来源）**。
-> baseline `docs/data/schema.sql` 冻结、**不含本表**（改 baseline 会破坏 `0000_baseline` 的 checksum，见 deploy-contract §3.3）。
+> **Source: the incremental migration [`deploy/migrations/0026-login-email-codes.sql`](../../deploy/migrations/0026-login-email-codes.sql) (the single source)**.
+> The baseline `docs/data/schema.sql` is frozen and **does not contain this table** (changing the baseline breaks the `0000_baseline` checksum, see deploy-contract §3.3).
 
-TOTP 是 opt-in（`users.totp_secret` 为空即跳过第二因素），而现网账号都没注册 TOTP ⇒ 登录实际只有口令一层。本表给「未注册 TOTP」的账号补第二层：口令通过后发一枚 6 位邮箱验证码（portal.md §2.3a），校验通过才建 `login_sessions`。**一行一枚码**；同一 `pending_token` 下「最新一条未消费」才是当前有效码。**一枚码在同一时刻只服务一个 pending**：窗口内重复口令步（#737）不铸新码、不再发信，而是把旧码的 `code_hash` 逐字复制挂到新建的 pending 上（= 插新行 + 立即 `consumed_at` 废旧行）；`expires_at` 与 `attempts` **随码走、不随 pending 续命/刷新**（反复登录不许把码的寿命无限延长，尝试预算也不因复用而翻倍）。
+TOTP is opt-in (an empty `users.totp_secret` skips the second factor), and no account on the live fleet has enrolled TOTP ⇒ login effectively has only the password layer. This table adds the second layer for accounts with "TOTP not enrolled": once the password passes, issue one 6-digit email verification code (portal.md §2.3a), and only create `login_sessions` after it verifies. **One row per code**; under the same `pending_token`, the "latest unconsumed row" is the currently valid code. **One code serves exactly one pending at any moment**: repeated password steps within the window (#737) mint no new code and send no new mail — instead the old code's `code_hash` is copied verbatim onto the newly created pending (= insert a new row + immediately `consumed_at` the old row to void it); `expires_at` and `attempts` **travel with the code, never refreshed or extended by the pending** (repeated logins must not extend the code's life indefinitely, and the attempt budget must not double because of reuse).
 
-| 关键字段 | 语义 |
+| Key field | Semantics |
 |---|---|
-| `pending_token_hash` | `sha256(pending_token)`，与 `login_pending.token_hash` 同值（**不建 FK**：`login_pending` 行会随会话建立被消费/过期，验证码行要留作审计证据） |
-| `code_hash` | `sha256(6 位数字码)` hex——**只存哈希，绝不存明文**；审计只记前 12 位（`code_hash_prefix`） |
-| `created_at` / `expires_at` | 发码时刻与 TTL（默认 600s，`EMAIL_CODE_TTL_SECONDS`）。校验与成功消费都带 `expires_at > now` 谓词。**行只在「发信成功之后」才插入**（发信失败 ⇒ 零行，失败重试不受重发冷却约束） |
-| `attempts` / `max_attempts` | 单码校验失败计数与上限（默认 5，`EMAIL_CODE_MAX_ATTEMPTS`）。**码错只累加 attempts、不烧 `pending_token`**；`attempts + 1 >= max_attempts` 时同一条语句写 `consumed_at` 作废 |
-| `resend_count` | 同一 `pending_token` 的累计重发次数（上限默认 3，`EMAIL_CODE_MAX_RESENDS`）；冷却默认 60s（`EMAIL_CODE_RESEND_COOLDOWN_SECONDS`）按「最近一条的 `created_at`」算 |
-| `consumed_at` | 单次消费标记：**成功校验**（原子 `UPDATE … RETURNING id`）、**重发时作废旧码**、**尝试次数用尽**三处写它。`NULL` = 仍可能有效 |
-| `created_ip` / `created_ua` | 签发来源（审计/排障），与 `login_pending` 同口径 |
+| `pending_token_hash` | `sha256(pending_token)`, the same value as `login_pending.token_hash` (**no FK**: `login_pending` rows get consumed/expired as the session is established, while the code rows must stay as audit evidence) |
+| `code_hash` | hex of `sha256(6-digit numeric code)` — **only the hash is stored, never the plaintext**; audit records only the first 12 digits (`code_hash_prefix`) |
+| `created_at` / `expires_at` | the issue time and the TTL (default 600s, `EMAIL_CODE_TTL_SECONDS`). Both verification and successful consumption carry the `expires_at > now` predicate. **A row is inserted only "after the mail was sent successfully"** (send failure ⇒ zero rows, and failed retries are not bound by the resend cooldown) |
+| `attempts` / `max_attempts` | per-code verification-failure count and cap (default 5, `EMAIL_CODE_MAX_ATTEMPTS`). **A wrong code only increments attempts; it never burns the `pending_token`**; when `attempts + 1 >= max_attempts`, the very same statement writes `consumed_at` to void the code |
+| `resend_count` | cumulative resend count for the same `pending_token` (cap defaults to 3, `EMAIL_CODE_MAX_RESENDS`); the cooldown defaults to 60s (`EMAIL_CODE_RESEND_COOLDOWN_SECONDS`) and is computed from the "most recent row's `created_at`" |
+| `consumed_at` | single-use consumption marker: written in three places — **successful verification** (atomic `UPDATE … RETURNING id`), **voiding the old code on resend**, and **attempts exhausted**. `NULL` = may still be valid |
+| `created_ip` / `created_ua` | issuing origin (audit/troubleshooting), same convention as `login_pending` |
 
-索引：`login_email_codes_pending_idx (pending_token_hash, created_at DESC)` —— 读路径只有两条（取最新未消费 / 取最新一条算冷却），都按 pending 定位。
+Index: `login_email_codes_pending_idx (pending_token_hash, created_at DESC)` — there are only two read paths (fetch the latest unconsumed row / fetch the latest row to compute the cooldown), both located by pending.
 
-写入方 = portal（登录第一步发码、§2.3b 重发）；读取/消费方 = portal（登录第二步）。**没有第二个消费者**（不参与 SSE、不影响任何状态机）。
+Writer = portal (issues the code at the first login step, resends per §2.3b); reader/consumer = portal (the second login step). **There is no second consumer** (it takes no part in SSE and affects no state machine).
 
 ### 1.31 `mail_settings` — 邮件通道配置（issue #449，migration 0026，单行表）
 
