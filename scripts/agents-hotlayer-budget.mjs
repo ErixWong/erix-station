@@ -15,18 +15,21 @@ import path from 'node:path';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const AGENTS = path.join(ROOT, 'AGENTS.md');
+const README = path.join(ROOT, 'README.md');
 const REG = path.join(ROOT, 'scripts/agents-hotlayer-budget.json');
 const args = new Set(process.argv.slice(2));
 
 const BANNED = [
   {
     name: 'hand-copied-pin',
-    re: /(当前|现状|最新)[^\n]{0,24}(pin|版本|version|tag)[^\n]{0,24}\d+\.\d+\.\d+/i,
+    // 中英双形态：中文（当前/现状/最新）+ 英文（current/latest/as of/now）后跟 pin/version/tag/release + 版本三元组
+    re: /((当前|现状|最新)|(current|latest|as of|now))[^\n]{0,24}(pin|版本|version|tag|release)[^\n]{0,24}\d+\.\d+\.\d+/i,
     hint: '别在 AGENTS.md 里写死版本号；写现读命令（`node -p "require(\'./package.json\').version"`）',
   },
   {
     name: 'hand-copied-suite-count',
-    re: /(2\d{3}\s*\/\s*2\d{3}|项数\s*[:=]\s*\d{3,}|测试\s*\d{3,}\s*(项|条|个))/,
+    // 中文分支保留；英文分支：a/b 计数、suite|test|case|spec 邻近大数、大数+tests/cases/specs
+    re: /(2\d{3}\s*\/\s*2\d{3}|\d{3,}\s*\/\s*\d{3,}|项数\s*[:=]\s*\d{3,}|测试\s*\d{3,}\s*(项|条|个)|(suite|test|case|spec)s?[^\n]{0,16}\d{3,}|\d{3,}\s+(tests?|cases?|specs?))/i,
     hint: '门禁现价由 docs/ops/ci-release.md §1 单独持有，热层只放指针',
   },
   {
@@ -63,9 +66,23 @@ function selfTest() {
     ['现状：tag `v0.1.1` vs `package.json` 0.1.0', 'hand-copied-pin'],
     ['门禁现价 2136 / 2132 / 0 / 4', 'hand-copied-suite-count'],
     ['本仓 mysql 28 tools', 'hand-copied-tool-count'],
+    // 英文正向（本单新增）
+    ['current pin: 0.36.0', 'hand-copied-pin'],
+    ['as of now the version is 1.2.3', 'hand-copied-pin'],
+    ['suite counts 2136 / 2132', 'hand-copied-suite-count'],
+    ['1200 tests in the suite', 'hand-copied-suite-count'],
+    ['the test suite has 2132 cases', 'hand-copied-suite-count'],
+    ['the gateway exposes 28 tools', 'hand-copied-tool-count'],
     // 反向：这些必须**不**被抓
     ['- pin 以 `package.json` 的 `erix-agent` 字段现读为准，本页不写死版本号', null],
     ['门禁现价由 `docs/ops/ci-release.md` §1 单独持有', null],
+    // 英文反向（合法数字/坐标，本单新增）
+    ['>= 22 of them are required', null],
+    ['postgres:16 is the default image', null],
+    ['see §6.1 for the details', null],
+    ['listen on 9443 and 9444', null],
+    ['use chmod 0700 for keys', null],
+    ['released 2026-11-25, no version pinned here', null],
   ];
   let red = 0;
   for (const [line, want] of cases) {
@@ -91,11 +108,13 @@ function main() {
     console.log(`${ok ? 'ok  ' : 'RED '} ${name}: ${detail}${ok || !hint ? '' : `\n      ↳ ${hint}`}`);
   };
 
-  // ① 手抄的当下断言
+  // ① 手抄的当下断言（扫描面 = AGENTS.md + README.md；字节预算只管 AGENTS.md，反手抄正则两个都扫）
+  const scanFiles = [['AGENTS.md', agents], ['README.md', read(README)]];
   for (const b of BANNED) {
-    const lines = agents.split('\n');
     const hits = [];
-    lines.forEach((l, i) => { if (b.re.test(l)) hits.push(`${i + 1}: ${l.trim().slice(0, 88)}`); });
+    for (const [fname, ftext] of scanFiles) {
+      ftext.split('\n').forEach((l, i) => { if (b.re.test(l)) hits.push(`${fname} ${i + 1}: ${l.trim().slice(0, 88)}`); });
+    }
     say(hits.length === 0, b.name, hits.length ? hits.join('\n      ') : '无手抄的当下断言', b.hint);
   }
 
