@@ -8,7 +8,7 @@
 import { computed } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { extOf } from '../lib/previewRoute';
-import { PRISM_LANGS, hasGrammar, highlightToLines, shouldUseLightweight } from '../lib/syntaxHighlight';
+import { PRISM_LANGS, hasGrammar, highlightToLines, shouldUseLightweight, MAX_RENDER_LINES } from '../lib/syntaxHighlight';
 
 const props = defineProps<{ code: string; path: string }>();
 const { t } = useI18n();
@@ -37,6 +37,9 @@ const langId = computed(() => PRISM_LANGS[extOf(props.path)]);
 /** 命中退化闸（太大不划算同步高亮）。 */
 const tooBig = computed(() => shouldUseLightweight(lines.value.length, maxLineBytes.value));
 
+/** 行数超过逐行渲染上限 ⇒ 不逐行建 DOM（否则大日志文件会把主线程卡住几秒）。 */
+const tooManyLines = computed(() => lines.value.length > MAX_RENDER_LINES);
+
 /** 逐行高亮 HTML；语言缺失 / 闸门 / Prism 抛错 ⇒ null（退纯文本）。 */
 const highlighted = computed<string[] | null>(() => {
   const lang = langId.value;
@@ -53,12 +56,24 @@ const rows = computed<Row[]>(() => {
   if (h) return h.map((html, i) => ({ n: i + 1, html }));
   return lines.value.map((text, i) => ({ n: i + 1, text }));
 });
+/** 顶部提示：行数过多（最强）优先，其次才是「本可高亮却关了」。 */
+const notice = computed(() => {
+  if (tooManyLines.value) return t('preview.tooManyLines');
+  if (degraded.value) return t('preview.highlightDegraded');
+  return '';
+});
 </script>
 
 <template>
   <div class="file-source">
-    <p v-if="degraded" class="muted file-source-degraded">{{ t('preview.highlightDegraded') }}</p>
-    <pre class="file-source-pre overflow-auto whitespace-pre font-mono text-xs"><span
+    <p v-if="notice" class="muted file-source-degraded">{{ notice }}</p>
+    <!-- 行数超上限：整块退回单个文本节点（等价于 #1030 之前的行为）。
+         不要在这里逐行建 span：实测 10 万行逐行渲染要 7.7s / 30 万节点，而单个 <pre> 只要 1.8s / 4 节点。 -->
+    <pre
+      v-if="tooManyLines"
+      class="file-source-pre overflow-auto whitespace-pre font-mono text-xs"
+    >{{ props.code }}</pre>
+    <pre v-else class="file-source-pre overflow-auto whitespace-pre font-mono text-xs"><span
       v-for="r in rows"
       :key="r.n"
       class="file-source-line"

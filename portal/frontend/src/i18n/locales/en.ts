@@ -714,6 +714,7 @@ export const en = {
     zipDate: 'Date',
     // #1030 A1: source-view degrade hint (file too large, or no grammar for the language ⇒
     // fall back to plain text, line numbers still kept).
+    tooManyLines: 'Too many lines: line numbers and highlighting are off (plain text only)',
     highlightDegraded: 'Too large, or no syntax highlighting for this language; shown as plain text (line numbers kept).',
     // #1030 A2: over-row hint and empty-table copy for the CSV/TSV table preview.
     tableTruncated: 'Showing the first {shown} of {total} rows',

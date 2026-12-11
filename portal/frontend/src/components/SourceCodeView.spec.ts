@@ -5,7 +5,7 @@ import { describe, expect, it } from 'vitest';
 import { mount } from '@vue/test-utils';
 import SourceCodeView from './SourceCodeView.vue';
 import { i18n, setLocale } from '../i18n';
-import { LIGHTWEIGHT_MAX_LINES } from '../lib/syntaxHighlight';
+import { LIGHTWEIGHT_MAX_LINES, MAX_RENDER_LINES } from '../lib/syntaxHighlight';
 
 function mountView(code: string, path: string) {
   setLocale('zh-CN');
@@ -90,5 +90,28 @@ describe('SourceCodeView（#1030 A1）', () => {
     expect(plain.find('.token').exists()).toBe(false);
     expect(rawOf(plain)).toBe(code);
     expect((plain.findAll('.file-source-line-content')[1].element as HTMLElement).textContent).toBe('    return 1;');
+  });
+});
+
+describe('SourceCodeView 行数渲染上限（#1030 自查：退化闸只停高亮、停不了渲染）', () => {
+  it('超过 MAX_RENDER_LINES ⇒ 退回单个文本节点：无行号、无 token、正文逐字完整', () => {
+    // 实测依据：10 万行逐行渲染 7.7s / 30 万 DOM 节点，单文本节点 1.8s / 4 节点。
+    // 2MB 后端上限内最多约 6 万行 ⇒ 不设这道闸，打开一个大日志会卡 4~5 秒。
+    const code = Array.from({ length: MAX_RENDER_LINES + 1 }, (_, i) => `line ${i}`).join('\n');
+    const w = mountView(code, 'big.txt');
+    expect(w.findAll('[data-line-number]').length).toBe(0); // 不再逐行建 DOM
+    expect(w.find('.token').exists()).toBe(false);
+    // 正文一字不少（用原生 textContent，别被 VTU 的 trim 骗）
+    const pre = w.find('pre');
+    expect(pre.exists()).toBe(true);
+    expect((pre.element as HTMLElement).textContent).toBe(code);
+    expect(w.text()).toContain('行数过多'); // preview.tooManyLines
+  });
+
+  it('正好等于上限时仍逐行渲染（边界不提前退化）', () => {
+    const code = Array.from({ length: MAX_RENDER_LINES }, (_, i) => `line ${i}`).join('\n');
+    const w = mountView(code, 'big.txt');
+    expect(w.findAll('[data-line-number]').length).toBe(MAX_RENDER_LINES);
+    expect(w.text()).not.toContain('行数过多');
   });
 });

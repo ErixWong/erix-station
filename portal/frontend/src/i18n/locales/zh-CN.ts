@@ -727,6 +727,7 @@ export const zhCN = {
     zipSize: '大小',
     zipDate: '时间',
     // #1030 A1：源码视图退化提示（文件过大或该语言无语法时退纯文本，仍保留行号）。
+    tooManyLines: '文件行数过多，已关闭行号与语法高亮（仅纯文本展示）',
     highlightDegraded: '文件过大或该语言暂不支持语法高亮，已以纯文本显示（保留行号）',
     // #1030 A2：CSV/TSV 表格预览的超行提示与空表文案。
     tableTruncated: '仅显示前 {shown} 行，共 {total} 行',

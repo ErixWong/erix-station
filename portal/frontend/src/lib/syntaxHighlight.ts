@@ -169,6 +169,14 @@ export const LIGHTWEIGHT_MAX_LINES = 2000;
  *  单行 38KB 已 ~38ms、压缩过的整行 bundle（数百 KB 挤成一行）会到数百 ms。>8192B 即判退化。 */
 export const LIGHTWEIGHT_MAX_LINE_BYTES = 8192;
 
+/** 逐行建 DOM 的上限（超过就退回单文本节点，见 SourceCodeView）。
+ *  实测（playwright / 真 Chromium，jsdom 无参考价值）：2000 行 394ms、5000 行 694ms、
+ *  10000 行 983ms、100000 行 7659ms（DOM 节点 30 万）；而**单个 <pre> 文本节点**跑 10 万行
+ *  只要 1763ms / 4 个节点。⇒ 行数多时「逐行 + 行号」本身就把浏览器卡死，
+ *  **退化闸只停高亮、停不了渲染**。故超这个数整块退回单文本节点（= 改动前的行为，不引入回归）。
+ *  2MB 后端上限内最多约 6 万行 ⇒ 没有这道闸，打开一个大日志要卡 4~5 秒。 */
+export const MAX_RENDER_LINES = 5000;
+
 /**
  * 双判据退化闸：行数 或 单行字节 任一越界 ⇒ 走高亮退化路径（纯文本 + 行号）。
  * 两个维度各自会打爆主线程：行数多 → 反复调 Prism；单行长 → 单 token 回溯重。缺一会漏掉另一种大文件。
