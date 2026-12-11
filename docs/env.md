@@ -224,10 +224,10 @@ The relationship between Portainer and this platform (fixed by the platform spec
 
 Note for the ops session: if the ops/agent session on the target environment is not in the `docker` group, docker commands run in bash need a session-group-switch workaround (e.g. log in again / newgrp; the concrete workaround command on this machine is in the cold layer `~/projects/docs/station-dev-machine.md`, and it was observed in practice on reference instance A; when writing the runbook / ops scripts, refer to it according to the actual situation of the target environment, the D6 task should reference it).
 
-## 8. 参考实例 A（开发机）
+## 8. Reference instance A (development machine)
 
-> 本机/参考实例的实测数值不在本仓库 ⇒ 见 `~/projects/docs/station-dev-machine.md`（源 pi-tools，自托管，不在公网）。
-> 目标环境取值一律按 §9 现验。
+> Measured values for this machine / the reference instance are not in this repository ⇒ see `~/projects/docs/station-dev-machine.md` (source pi-tools, self-hosted, not on the public internet).
+> Values for the target environment must always be verified on the spot according to §9.
 
 ## 9. 目标环境核实项 checklist（部署前必做）
 
