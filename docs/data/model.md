@@ -600,23 +600,23 @@ Index: `login_email_codes_pending_idx (pending_token_hash, created_at DESC)` —
 
 Writer = portal (issues the code at the first login step, resends per §2.3b); reader/consumer = portal (the second login step). **There is no second consumer** (it takes no part in SSE and affects no state machine).
 
-### 1.31 `mail_settings` — 邮件通道配置（issue #449，migration 0026，单行表）
+### 1.31 `mail_settings` — mail channel configuration (issue #449, migration 0026, single-row table)
 
-> 同上：来自增量迁移 `0026-login-email-codes.sql`；baseline 冻结、不回写 `schema.sql`。
+> Same as above: comes from the incremental migration `0026-login-email-codes.sql`; the baseline is frozen and is never written back to `schema.sql`.
 
-**为什么落 DB 而不是 env**：SMTP 主机/凭据/发件人是运维日常要改的东西（改 env 要重建容器），且口令进 env 会跟着 compose 文件与进程环境扩散。读取侧 `portal/src/mail-provider.js`：读一行 + 60s 缓存；**读取失败降级为「未启用」+ warn**（登录 fail-open 到纯口令，绝不把整站锁死）。
+**Why it lands in the DB instead of env**: the SMTP host/credentials/sender are things ops changes routinely (changing env means rebuilding the container), and a password in env spreads through compose files and the process environment. Read side `portal/src/mail-provider.js`: read one row + a 60s cache; **a read failure degrades to "not enabled" + warn** (login fail-opens to password-only; the whole site must never be locked out).
 
-| 关键字段 | 语义 |
+| Key field | Semantics |
 |---|---|
-| `id` | 恒 `1`（`CHECK (id = 1)`）：用约束把「只能有一行」写成 DB 事实，不靠应用自觉 |
-| `transport` | `'disabled'`（默认）\| `'smtp'`；非 `smtp` 一律不发信 |
-| `smtp_host` / `smtp_port` / `smtp_secure` | relay 地址与端口；`secure=true` = implicit TLS（465 形态），否则 STARTTLS |
-| `smtp_user` / `smtp_password` | **都可空**（内网 relay 常按来源 IP 放行、不需要认证）。口令是**明文列**：目标是内网 email relay，口令非高价值，与 `git_hosts.admin_key`（migration 0011）同一口径；**API / 审计 / 日志永不返回口令明文**。将来换成公网 SMTP 再上加密列（另开迁移） |
-| `smtp_from` | 发件人。`transport='smtp'` 时与 `smtp_host` 一起被 CHECK 强制非空（半套配置不许落库） |
-| `connection_timeout_ms` / `greeting_timeout_ms` / `socket_timeout_ms` | 三档超时（默认 10000 / 10000 / 20000），直接映射到 nodemailer 同名选项 |
-| `updated_at` / `updated_by` | 最后修改时刻与管理员 id（**不建 FK**：删用户不该被配置行拦住；审计靠 `updated_at` + 日志） |
+| `id` | always `1` (`CHECK (id = 1)`): a constraint turns "only one row may exist" into a DB fact, not application self-discipline |
+| `transport` | `'disabled'` (default) \| `'smtp'`; anything other than `smtp` never sends mail |
+| `smtp_host` / `smtp_port` / `smtp_secure` | relay address and port; `secure=true` = implicit TLS (the 465 shape), otherwise STARTTLS |
+| `smtp_user` / `smtp_password` | **both nullable** (an internal relay often allows by source IP and needs no authentication). The password is a **plaintext column**: the target is an internal email relay and the password is not high-value, the same convention as `git_hosts.admin_key` (migration 0011); **the API / audit / logs never return the plaintext password**. If it ever moves to public SMTP, add an encrypted column (a separate migration) |
+| `smtp_from` | sender. When `transport='smtp'`, a CHECK forces it non-empty together with `smtp_host` (a half-config must not land in the DB) |
+| `connection_timeout_ms` / `greeting_timeout_ms` / `socket_timeout_ms` | three timeouts (defaults 10000 / 10000 / 20000), mapped directly to nodemailer's options of the same names |
+| `updated_at` / `updated_by` | last-modified time and admin id (**no FK**: deleting a user must not be blocked by the settings row; audit relies on `updated_at` + logs) |
 
-写入方 = 管理台 API（`GET/PUT /api/admin/mail/settings` + `POST /api/admin/mail/test`，已交付：`portal/src/mail-settings.js`，契约 `docs/api/portal.md` §4.12；落库后调 `mailerProvider.invalidate()` 让 60s 缓存立刻失效）；读取方 = portal 登录发信路径（`mail-provider.js`，60s TTL）。运维急停：`MAIL_TRANSPORT=disabled`（env），为真时**不读本表**、一律不发信。
+Writer = the admin API (`GET/PUT /api/admin/mail/settings` + `POST /api/admin/mail/test`, delivered: `portal/src/mail-settings.js`, contract `docs/api/portal.md` §4.12; after landing in the DB it calls `mailerProvider.invalidate()` so the 60s cache drops immediately); reader = the portal login mail-send path (`mail-provider.js`, 60s TTL). Ops kill switch: `MAIL_TRANSPORT=disabled` (env) — when true, **this table is not read at all** and nothing is ever sent.
 
 ### 1.32 `tls_certificates` — 管理台证书的审计/历史（issue #456，migration 0027）
 
