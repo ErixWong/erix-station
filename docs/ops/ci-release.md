@@ -210,13 +210,13 @@ branch first and let CI go green once; **a red PR is not merged**.
    admin-console edit block (**must not send POST unless confirmed** / 409 full text / 400 points at `block_start`) 10 (`src/views/AdminPreviewPorts.spec.ts`),
    i18n bilingual key-set alignment 6 (`src/i18n/localeParity.spec.ts`). The existing 329 items: not one changed, not one red.
 
- **Image build validation (since 261125 it runs only on `workflow_dispatch` + `build_images=all`, all three images built)**
+**Image build validation (since 261125 it runs only on `workflow_dispatch` + `build_images=all`, all three images built)**
 
- | Image | Build context / Dockerfile | Trigger paths |
+| Image | Build context / Dockerfile | Trigger paths |
 |---|---|---|
- | portal | context `.` (repo root) + `portal/Dockerfile` (= `deploy/docker-compose.yml:111-113` service `station-portal`) | `portal/**`, `package.json`, `package-lock.json`, **`docs/data/**`, `deploy/migrations/**`, `.dockerignore`** |
- | FDE | context `runner/` (= the `build -t <img> runner/` at `portal/integration/lib/fde-image.mjs:36`) | `runner/**` |
- | fde-proxy | context `deploy/fde-proxy` (= `deploy/docker-compose.yml:63-65` service `station-docker-proxy`) | `deploy/fde-proxy/**` |
+| portal | context `.` (repo root) + `portal/Dockerfile` (= `deploy/docker-compose.yml:111-113` service `station-portal`) | `portal/**`, `package.json`, `package-lock.json`, **`docs/data/**`, `deploy/migrations/**`, `.dockerignore`** |
+| FDE | context `runner/` (= the `build -t <img> runner/` at `portal/integration/lib/fde-image.mjs:36`) | `runner/**` |
+| fde-proxy | context `deploy/fde-proxy` (= `deploy/docker-compose.yml:63-65` service `station-docker-proxy`) | `deploy/fde-proxy/**` |
 
 - the last three kinds were **added per the actual repo**: `portal/Dockerfile:31` COPYs `docs/data/`, `:34` COPYs `deploy/migrations/`,
   the root `.dockerignore` participates in the context computation of context `.` ⇒ when they change the image content changes, and not building to validate is a false green.
