@@ -1147,26 +1147,26 @@ Primary key: `PRIMARY KEY (transcript_key, dedup_key)`.
 ### 2.3 `approvals.status`
 
 ```
- runner 工具拦截 / judge 要求审批
+ runner tool interception / the judge requires approval
         │
-   ┌────▼────┐   FDE 决定（POST /api/approvals/:id）
+   ┌────▼────┐   the FDE decides (POST /api/approvals/:id)
    │ pending │ ─────────────┬──────────────┐
    └────┬─────┘        ┌────▼────┐   ┌────▼───┐
-        │ 10min 无决定    │ approved│   │ denied │
-        │（portal 打标）  └────┘   └────────┘
+        │ no decision in 10min    │ approved│   │ denied │
+        │ (portal stamps it)  └────┘   └────────┘
    ┌────▼────┐
-   │ expired │（终态，修 #10 审计失真；迟到决定被拒）
+   │ expired │ (terminal state, fixes the #10 audit distortion; late decisions are rejected)
    └─────────┘
 ```
 
-| 状态 | 产生方 | 消费方 |
+| State | Producer | Consumer |
 |---|---|---|
-| `pending` | worker 侧 judge/工具拦截产生，经 agentd 中转、portal 建单（规格 §9.1；portal.md §4.8/§9） | FDE：`GET /api/approvals?status=pending` 列表与决定；通知（规格 §14「需审批时通知」）；审批 reaper：10min 超时 → `expired` |
-| `approved`（终态） | FDE：`POST /api/approvals/:id`（`decision=approve`） | worker：经 agentd 中转（SSE 快通道 + 轮询兜底，runner-integration §10）收到决定后继续执行该工具调用；审计 |
-| `denied`（终态） | 同上（`decision=deny`） | worker：不抛错，把「被拒绝」作为 tool_result 反馈引擎（runner-integration §10.1）；审计 |
-| `expired`（终态） | portal 审批 reaper：`pending` 挂起 **10 分钟** ⚠️ 无决定 → 置 `expired`（写 `expired_at`，#10 / topology.md §4-L6） | worker：agentd 本地 10min 超时按 denied 收敛（不等 portal 打标）；FDE：迟到决定被拒（`409 approval_expired`，portal.md §9.10）；审计 |
+| `pending` | produced by the worker-side judge / tool interception, relayed via agentd, ticket created by portal (spec §9.1; portal.md §4.8/§9) | FDE: the `GET /api/approvals?status=pending` list and decision; notification (spec §14 "notify when approval is needed"); the approval reaper: 10min timeout → `expired` |
+| `approved` (terminal state) | FDE: `POST /api/approvals/:id` (`decision=approve`) | worker: after receiving the decision via the agentd relay (SSE fast lane + polling fallback, runner-integration §10) it continues executing that tool call; audit |
+| `denied` (terminal state) | same as above (`decision=deny`) | worker: does not throw, feeds "denied" back to the engine as the tool_result (runner-integration §10.1); audit |
+| `expired` (terminal state) | portal approval reaper: `pending` hanging for **10 minutes** ⚠️ with no decision → set to `expired` (writes `expired_at`, #10 / topology.md §4-L6) | worker: agentd's local 10min timeout converges as denied (does not wait for portal to stamp it); FDE: late decisions are rejected (`409 approval_expired`, portal.md §9.10); audit |
 
-> `409 already_decided` / `409 approval_expired`（portal.md §4.8/§9.10）由条件更新（`UPDATE ... WHERE status='pending'`）兜底；终态无出边。
+> `409 already_decided` / `409 approval_expired` (portal.md §4.8/§9.10) are backstopped by the conditional update (`UPDATE ... WHERE status='pending'`); terminal states have no outgoing edges.
 
 ### 2.4 次要状态机（一览）
 
