@@ -468,29 +468,29 @@ userspace/port issuance reconciliation → preview ticket-signing chain → de-p
 
 ---
 
-## 7. 发布前置：版本对齐（**每次发布现验，别抄本文写过的数**）
+## 7. Release prerequisite: version alignment (**verify afresh on every release, do not copy numbers written down in this document**)
 
-- **先现验再下结论**（261110 实测：`package.json` 与最新 tag 都是 **0.1.66**，本节曾写的「`0.1.0` vs
-  `v0.1.1`」已不成立）：`git tag --sort=-creatordate | head -1` 与
-  `node -p "require('./package.json').version"`。两者不等 ⇒ 拿该 tag 跑 `release.yml` 会在步骤 ①
-  **失败**（同时打印两者当前值）。
-- 发布前动作（一次改齐，别只改一个）：
-  1. `package.json` 的 `version` = 目标版本（**这是硬门**）；
-  2. `runner/package.json`（FDE 镜像与宿主引擎同源，`release.yml` 只警告不阻断）；
-  3. `portal/frontend/package.json`（纯展示，建议一并对齐）。
-  然后 `git commit` → `git tag vX.Y.Z` → 推 tag。
-- **打 tag 前必须现查这个 tag 是否已经存在**：`git ls-remote --tags origin | grep "vX.Y.Z"`。
-  261117 实测的现场：并行 session 在我执行 `git tag` 之前 8 分钟就打了 `v0.1.70` 并跑完 release
-  （`43910657016` success），我的 `git tag -a` 直接 `fatal: tag already exists`——**这是运气好**；
-  若对方打的号与我打算的号不同（例如他打 0.1.70、我打 0.1.71），我会在**别人的发布之上**再叠一版，
-  两边的 tag 指向两棵不同的树，谁都不知道 0.1.70 里到底有什么。
-  现查两件：① 目标 tag 是否已存在；② 它指向的 commit 是不是我准备打的那个（`git rev-parse --short vX.Y.Z^{commit}`）。
-- **tag 必须指向「我们验过的那份树」**：261117 实测的第二个坑——`v0.1.70` 指向 `a5deeb7`（版本号那单的合并），
-  而该单的**交付物（e2e 脚本）合并在它之后** ⇒ tag 的树 ≠ main，差的正是交付物本身。处置口径：
-  **不动已发布的 tag**（镜像不可变，移动 tag = 造假），从 main 重切下一版（0.1.70 → 0.1.71）并记账。
-  ⇒ 顺序永远是「**要交付的东西全部合进 main** → 版本号 PR 合并 → 打 tag」，别在还有 PR 在飞时打 tag。
-- 依赖 `erix-agent` 是公开包（三份 lockfile 的 `resolved` 全指 `registry.npmjs.org`）⇒ **CI 不需要 NPM_TOKEN**，
-  也不需要任何新 secret（GHCR 登录用内置 `GITHUB_TOKEN`）。
+- **Verify afresh before drawing any conclusion** (measured on 261110: `package.json` and the newest tag were both **0.1.66**; what this section once wrote, "`0.1.0` vs
+  `v0.1.1`", no longer holds): `git tag --sort=-creatordate | head -1` and
+  `node -p "require('./package.json').version"`. If the two are unequal ⇒ running `release.yml` with that tag **fails** at step ①
+  (while printing both current values).
+- Actions before a release (align them all at once, do not change only one):
+  1. `version` in `package.json` = the target version (**this is the hard gate**);
+  2. `runner/package.json` (the FDE image and the host engine share one source; `release.yml` only warns, it does not block);
+  3. `portal/frontend/package.json` (purely cosmetic, aligning it along with the others is recommended).
+  Then `git commit` → `git tag vX.Y.Z` → push the tag.
+- **Before tagging you must check on the spot whether this tag already exists**: `git ls-remote --tags origin | grep "vX.Y.Z"`.
+  The scene measured on 261117: a parallel session had tagged `v0.1.70` and finished running release 8 minutes before I ran `git tag`
+  (`43910657016` success), and my `git tag -a` hit `fatal: tag already exists` outright — **that was luck**;
+  had their number differed from the one I planned (e.g. they tag 0.1.70 and I tag 0.1.71), I would have stacked one more release **on top of someone else's release**,
+  with the two tags pointing at two different trees and nobody knowing what is actually inside 0.1.70.
+  Check two things on the spot: ① whether the target tag already exists; ② whether the commit it points to is the one I am about to tag (`git rev-parse --short vX.Y.Z^{commit}`).
+- **The tag must point at "the tree we actually verified"**: the second trap measured on 261117 — `v0.1.70` pointed at `a5deeb7` (the merge of the version-number ticket),
+  while that ticket's **deliverable (the e2e script) was merged after it** ⇒ the tag's tree ≠ main, and what differed was exactly the deliverable itself. Handling rule:
+  **do not move an already published tag** (images are immutable; moving the tag = faking it), cut the next version from main (0.1.70 → 0.1.71) and log it.
+  ⇒ the order is always "**everything to be delivered merged into main** → version-number PR merged → tag"; do not tag while a PR is still in flight.
+- The dependency `erix-agent` is a public package (the `resolved` fields of all three lockfiles point at `registry.npmjs.org`) ⇒ **CI needs no NPM_TOKEN**,
+  and needs no new secret either (GHCR login uses the built-in `GITHUB_TOKEN`).
 
 ---
 
