@@ -279,31 +279,34 @@ test('issue #1034 自助重设口令全链路（隔离栈真 e2e）', { timeout:
   assertIsolatedEnvironment({ env: process.env, litellm: true, fdeNames: [] });
   await assertHostPortsAvailable([PORTAL_HOST_PORT, TRAEFIK_WEB_PORT, TRAEFIK_WEBSECURE_PORT, LITELLM_HOST_PORT, SMTP_SINK_PORT]);
 
-  // ---- 临时目录 + Traefik 静态/动态桩 ----
-  S.userspaceRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'erix-users-pwreset-'));
-  S.dynamicRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'erix-dynamic-pwreset-'));
-  S.staticRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'erix-static-pwreset-'));
-  S.staticFile = writeTraefikStatic(S.staticRoot, {
-    repoRoot: REPO_ROOT, webPort: TRAEFIK_WEB_PORT, websecurePort: TRAEFIK_WEBSECURE_PORT,
-    adminPort: process.env.TRAEFIK_ADMIN_PORT || '19443',
-  });
-  for (const d of [S.userspaceRoot, S.dynamicRoot, S.staticRoot]) fs.chmodSync(d, 0o755);
-  writeDynamicStub(S.dynamicRoot);
-
-  const sink = createSmtpSink(SMTP_SINK_PORT);
+  // ---- 资源生命周期：cleanup 提到「第一个资源创建」之前，并用 try/finally 覆盖整段 setup（#7）----
+  //   旧写法只在 t.after 里清理；mkdtemp / writeTraefikStatic / createSmtpSink 一旦在 t.after 注册之前抛错，
+  //   临时目录 / sink 监听 / 容器就漏（t.after 根本没挂上）。现在从建目录那刻起就落在 try 内，finally 必清。
   let stackUp = false;
+  let sink = null;
   const cleanup = () => {
-    safe(() => sink.close());
+    safe(() => sink?.close());
     if (stackUp) safe(() => compose('down -v'));
-    safe(() => fs.rmSync(S.userspaceRoot, { recursive: true, force: true }));
-    safe(() => fs.rmSync(S.dynamicRoot, { recursive: true, force: true }));
-    safe(() => fs.rmSync(S.staticRoot, { recursive: true, force: true }));
+    for (const k of ['userspaceRoot', 'dynamicRoot', 'staticRoot']) {
+      if (S[k]) safe(() => fs.rmSync(S[k], { recursive: true, force: true }));
+    }
     safe(() => removeDbDir());
   };
-  t.after(async () => { cleanup(); await sleep(1000); });
 
   const t0 = Date.now();
   try {
+    // ---- 临时目录 + Traefik 静态/动态桩（已在 try/finally 覆盖之下）----
+    S.userspaceRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'erix-users-pwreset-'));
+    S.dynamicRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'erix-dynamic-pwreset-'));
+    S.staticRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'erix-static-pwreset-'));
+    S.staticFile = writeTraefikStatic(S.staticRoot, {
+      repoRoot: REPO_ROOT, webPort: TRAEFIK_WEB_PORT, websecurePort: TRAEFIK_WEBSECURE_PORT,
+      adminPort: process.env.TRAEFIK_ADMIN_PORT || '19443',
+    });
+    for (const d of [S.userspaceRoot, S.dynamicRoot, S.staticRoot]) fs.chmodSync(d, 0o755);
+    writeDynamicStub(S.dynamicRoot);
+
+    sink = createSmtpSink(SMTP_SINK_PORT);
     // ① 预清理 + 起假 SMTP sink + 起栈
     await t.test('phase: ① 预清理 + 起 SMTP sink + 起栈 + 等就绪', async () => {
       safe(() => compose('down -v'));
@@ -508,27 +511,50 @@ test('issue #1034 自助重设口令全链路（隔离栈真 e2e）', { timeout:
       assert.equal(second.status, 401, `判据9 第二次（码已消费）期望 401，实得 ${second.status} body=${second.text}`);
     });
 
-    // ⑫ 判据 10 邮件语言以账号 locale 为权威（故意带相反语言线索）
+    // ⑬ 判据 10 邮件语言以账号 locale 为权威（故意带相反语言线索）
     await t.test('判据10 邮件语言=账号语言赢（zh 账号收中文、en 账号收英文，请求线索相反）', async () => {
-      // A(zh-CN) 用 Accept-Language: en（请求线索=英文）→ 仍应中文。
-      await postJson('/api/auth/password-reset/request', { login: USERS.A.login }, { headers: { 'X-Forwarded-For': nextXff(), 'Accept-Language': 'en' } });
-      await sleep(500);
-      const mailA = sink.mailsTo(USERS.A.email).at(-1);
-      assert.ok(mailA, '判据10 A 未收到信');
-      const textA = mailText(mailA);
+      // 假绿的根因（#5）：旧判据在 60s 冷却内对同一账号再发请求；若被 429，旧写法忽略状态码、
+      //   读到的是收件箱里的旧邮件 ⇒ 假绿。对策：用两个**全新账号**（首次请求必 200、不受冷却），
+      //   并 ① 断言请求 200 ② 断言该地址邮件数**增加** ③ 只用新到的那封判语言。
+      const zhLogin = 'pwreset-loc-zh'; const zhEmail = `${zhLogin}@example.test`;
+      const enLogin = 'pwreset-loc-en'; const enEmail = `${enLogin}@example.test`;
+      // 口令哈希只是 users.password_hash 非空约束需要的合法值；本判据不发 verify、不靠它登录（复用 A 的哈希）。
+      psqlStdin(`
+        INSERT INTO users (login, display_name, role, fde_name, auth_source, status, email, password_hash, locale)
+          VALUES ('${zhLogin}','E2E loc-zh','fde',NULL,'local','active','${zhEmail}','${S.hash.A}','zh-CN'),
+                 ('${enLogin}','E2E loc-en','fde',NULL,'local','active','${enEmail}','${S.hash.A}','en')
+        ON CONFLICT (login) DO NOTHING;
+      `);
+
+      // 1) zh 账号 + 相反线索 Accept-Language: en → 正文仍应中文、且必须是一封**新到**的信。
+      const beforeZh = sink.mailsTo(zhEmail).length;
+      assertCodeSent(
+        await postJson('/api/auth/password-reset/request', { login: zhLogin }, { headers: { 'X-Forwarded-For': nextXff(), 'Accept-Language': 'en' } }),
+        '判据10 zh request 必须 200（不能是被冷却夹的 429）',
+      );
+      // 异步发信：响应先走、SMTP 后到 ⇒ 等这封新邮件落 sink（用邮件数增加作为到达判据，不靠 sleep）。
+      await waitFor(() => (sink.mailsTo(zhEmail).length > beforeZh ? sink.mailsTo(zhEmail).at(-1) : null),
+        { timeoutMs: 30000, label: '判据10 zh 新邮件到达' });
+      assert.ok(sink.mailsTo(zhEmail).length > beforeZh, '判据10 zh：该地址必须新增一封（否则读到的是旧邮件）');
+      const textA = mailText(sink.mailsTo(zhEmail).at(-1));
       // 中文正文不得含英文重设码句子。
       for (const eng of ['Your password reset verification code', 'verification code is', 'Enter it on the password reset page', 'this is not the sign-in code']) {
-        assert.ok(!textA.includes(eng), `判据10 A(zh) 正文不应含英文句子「${eng}」：\n${textA}`);
+        assert.ok(!textA.includes(eng), `判据10 zh 正文不应含英文句子「${eng}」：\n${textA}`);
       }
-      assert.match(textA, /[\p{Script=Han}]/u, '判据10 A(zh) 正文应含汉字');
-      // B(en) 用 Accept-Language: zh-CN（请求线索=中文）→ 仍应英文。
-      await postJson('/api/auth/password-reset/request', { login: USERS.B.login }, { headers: { 'X-Forwarded-For': nextXff(), 'Accept-Language': 'zh-CN' } });
-      await sleep(500);
-      const mailB = sink.mailsTo(USERS.B.email).at(-1);
-      assert.ok(mailB, '判据10 B 未收到信');
-      const textB = mailText(mailB);
-      assert.ok(!/[\p{Script=Han}]/u.test(textB), `判据10 B(en) 正文不应含汉字：\n${textB}`);
-      assert.match(textB, /password reset verification code/i, '判据10 B(en) 正文应是英文重设码信');
+      assert.match(textA, /[\p{Script=Han}]/u, '判据10 zh 正文应含汉字');
+
+      // 2) en 账号 + 相反线索 Accept-Language: zh-CN → 正文仍应英文、且必须是一封**新到**的信。
+      const beforeEn = sink.mailsTo(enEmail).length;
+      assertCodeSent(
+        await postJson('/api/auth/password-reset/request', { login: enLogin }, { headers: { 'X-Forwarded-For': nextXff(), 'Accept-Language': 'zh-CN' } }),
+        '判据10 en request 必须 200（不能是被冷却夹的 429）',
+      );
+      await waitFor(() => (sink.mailsTo(enEmail).length > beforeEn ? sink.mailsTo(enEmail).at(-1) : null),
+        { timeoutMs: 30000, label: '判据10 en 新邮件到达' });
+      assert.ok(sink.mailsTo(enEmail).length > beforeEn, '判据10 en：该地址必须新增一封（否则读到的是旧邮件）');
+      const textB = mailText(sink.mailsTo(enEmail).at(-1));
+      assert.ok(!/[\p{Script=Han}]/u.test(textB), `判据10 en 正文不应含汉字：\n${textB}`);
+      assert.match(textB, /password reset verification code/i, '判据10 en 正文应是英文重设码信');
     });
 
     // ⑬ 判据 11 口令强度（失败路径不消费码）
@@ -553,10 +579,13 @@ test('issue #1034 自助重设口令全链路（隔离栈真 e2e）', { timeout:
   } catch (err) {
     // 失败时 dump 关键日志，便于定位（不改生产码，只观察）。
     t.diagnostic('—— portal 日志尾部 ——\n' + safe(() => docker(`logs --tail 120 ${STATION_PORTAL_NAME}`)) );
-    t.diagnostic('—— sink 收到信数 ——\n' + String(sink.count));
+    t.diagnostic('—— sink 收到信数 ——\n' + String(sink?.count ?? 0));
     throw err;
+  } finally {
+    // #7：cleanup 从 t.after 挪进 finally ⇒ 覆盖 setup 全程（中途失败也不漏容器/目录/sink）。
+    cleanup();
+    await sleep(1000);
   }
 
   t.diagnostic(`总耗时：${((Date.now() - t0) / 1000).toFixed(1)}s；SMTP sink 共收到 ${sink.count} 封信`);
-  await sink.close();
 });
