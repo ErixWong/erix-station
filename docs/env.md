@@ -411,33 +411,33 @@ Note for the ops session: if the ops/agent session on the target environment is 
 | `ERIX_SESSION_AUTO_TITLE` | The master switch for generating and automatically updating session titles (opened by issue #88; **since #322 the producer is back in portal**, the old sentence “generated on the worker side after `runToolLoop` returns and reported with `run_finished`” is void): after `finishRun` converges the terminal state, portal evaluates asynchronously via `scheduleAutoTitle()` (fire-and-forget, does not block the terminal-state response) → the debounce criterion `shouldRefreshTitle()` (the threshold N is the knob in the next row, stance in contract §4.21) → `title-llm.js` issues one lightweight non-streaming completion (input = the **last stretch of assistant text** of the session, truncated to 500 characters; for the ceiling and the timeout see `title-llm.js`) → stored behind the `title_source='auto'` guard → SSE `session_updated`; the failure/empty degradation chain: truncate the first user message → the cwd basename. A manually changed title (`title_source='manual'`) is not overwritten. **The “downstream fibre” no longer decides who generates** (this key is still in `ENV_KEY_ALLOW` and carried to the worker under the same name, but that worker-side copy has been dismantled) | `0` (unset or anything but `1` means off; `config.js:326` and the compose `${ERIX_SESSION_AUTO_TITLE:-0}` share one source), `1` = on |
 | `ERIX_SESSION_AUTO_TITLE_MIN_NEW` | The debounce threshold N (rounds) for automatic title refresh: refresh only when ≥ N new user-message rounds have passed since the last automatic title update (or the topic-drift heuristic hits: ≥1 new round and zero overlap with the current title's keywords). ⚠ **That bypass is not constrained by N** (#710 LOW①): the upper bound `100` only means “the threshold can be set very high”, it is **not a hard disable** — `N=100` + only 1 new round + zero overlap ⇒ it still refreshes; to really switch it off set `ERIX_SESSION_AUTO_TITLE=0`. Used by the portal-side stored evaluation, not delivered to the worker. Since **#677 P3 third batch** it is only a **fallback slot**: the real value lives in `runtime_settings.session.auto_title_min_new` (changeable in the admin console, `applyMode=hot`, contract `docs/api/portal.md` §4.21) — `evaluateAutoTitle()` **reads it fresh on every evaluation**, so after saving in the admin console **the next evaluation uses the new value**, without rebuilding the container (with a 5s cache + invalidation after write). ⚠ **The env value must also pass the registry gates** (`parse`/`validate`: an integer within `1..100`; the default 3 shares one source across `config.js` / `session-title.js` and here) — values such as `1e2` / `2.5` / `0` / `101` that fail the gates are **treated as not given** ⇒ fall back to the default `3` plus a warn naming the key and this variable name, and the admin console reports `source` as `default` (criteria `runtime-settings.test.js` RS-41 / RS-46). The generic `intEnv` `Number()` semantics **no longer count** in this row. ⚠ **The two-sided nature of `1e2`**: everything above is the env-side stance; the write side (the JSON of the PUT body) accepts any legal JSON number, and `1e2` is accepted and regularised to `100` (the same stance as §4.21 and the write-side comment in `runtime-settings.js`). ⚠ **Not in compose**: the P5 anti-regression gate freezes `station-portal.environment` as “only allowed to shrink” ⇒ new knobs cannot enter compose (on a standard compose deployment editing this row has no effect; only the process env of a non-compose deployment path takes effect). Criteria `runtime-settings.test.js` RS-40~RS-48 (RS-48 = the §4.21 table and the registry agree cell by cell) | `3` |
 
-### 10.4 补登：worker 侧 LLM provider 超时相（runner `lib/llm-timeouts.js`，issue #261，2026-10-12 登记）
+### 10.4 Backfill: worker-side LLM provider timeout phases (runner `lib/llm-timeouts.js`, issue #261, registered 2026-10-12)
 
-> 以下四个变量由 FDE 容器内 **worker** 进程读取（`runner/lib/llm-timeouts.js`，`createOpenAIProvider({ timeouts })`），
-> 不经 compose 插值。**立案依据**（issue #261 + R-2 演练实测）：worker 此前不传任何超时 ⇒ 引擎 erix-agent 0.18.0
-> 走 legacy 模式，`legacyDeadline = startedAt + 120000` 是一条**从请求发起就定死的绝对线**（流式有 chunk 回流也不重置），
-> 重型轮子（8-10K 输出 ≈ 100-130s）必撞 ⇒ run 整条 `failed`、`termination.detail="request timed out"`。
-> **真正的修法不是把 120000 换大**：只要传了**任一**显式相超时，引擎就置 `hasExplicitPhase=true` ⇒
-> `legacyTimeoutMs=undefined` ⇒ 那条绝对死线整体消失，改由下面三相分别计时。
+> The four variables below are read by the **worker** process inside the FDE container (`runner/lib/llm-timeouts.js`, `createOpenAIProvider({ timeouts })`),
+> and they do not go through compose interpolation. **The basis for opening the ticket** (issue #261 + the R-2 drill measurement): the worker previously passed no timeout at all ⇒ the engine erix-agent 0.18.0
+> ran in legacy mode, and `legacyDeadline = startedAt + 120000` is an **absolute line fixed from the moment the request is issued** (not reset even when streaming chunks flow back),
+> so heavy rounds (8-10K output ≈ 100-130s) are certain to hit it ⇒ the whole run `failed`, `termination.detail="request timed out"`.
+> **The real fix is not to replace 120000 with a larger number**: passing **any** explicit phase timeout makes the engine set `hasExplicitPhase=true` ⇒
+> `legacyTimeoutMs=undefined` ⇒ that absolute deadline disappears as a whole, and the three phases below do the timing instead.
 
-| 变量 | 用途 | 默认 / 示例 |
+| Variable | Purpose | Default / example |
 |---|---|---|
-| `ERIX_LLM_TIMEOUT_FIRST_BYTE_MS` | **首字节前**的静默上限（用户语义：超过 N 秒没返回才算超时）。发请求后迟迟拿不到第一个字节即 `firstByte timed out` | `240000`（240s，真超时） |
-| `ERIX_LLM_TIMEOUT_STREAM_IDLE_MS` | 见到首字节后**相邻两个 chunk 之间**的静默上限——**每来一个 chunk 重新计时**（有返回就不算超时），所以长推理 / 慢生成不会被误杀 | `180000`（180s，真超时） |
-| `ERIX_LLM_TIMEOUT_STREAM_TOTAL_MS` | 一条流的**总时长**上限。默认值是 `2147483647`（=2^31-1 ms ≈24.85 天），语义是**「事实关闭总闸 + 溢出安全」，不是一个超时值**（陷阱说明见下方注） | `2147483647` |
-| `ERIX_LLM_TIMEOUT_REQUEST_MS` | 只兜**非流式**路径（会话标题生成等）的整请求上限，防悬挂；流式路径不受它约束（三相各管各的） | `300000`（300s） |
+| `ERIX_LLM_TIMEOUT_FIRST_BYTE_MS` | The silence ceiling **before the first byte** (user semantics: only count it as a timeout once nothing has come back for N seconds). If the first byte is long in coming after the request is issued ⇒ `firstByte timed out` | `240000` (240s, a real timeout) |
+| `ERIX_LLM_TIMEOUT_STREAM_IDLE_MS` | The silence ceiling **between two consecutive chunks** once the first byte has been seen — **the timer restarts for every chunk** (as long as something returns it is not a timeout), so long reasoning / slow generation is not killed by mistake | `180000` (180s, a real timeout) |
+| `ERIX_LLM_TIMEOUT_STREAM_TOTAL_MS` | The **total duration** ceiling of one stream. The default value is `2147483647` (= 2^31-1 ms ≈ 24.85 days), and its semantics are **“the total switch is de facto closed + overflow-safe”, not a timeout value** (the trap explanation is in the note below) | `2147483647` |
+| `ERIX_LLM_TIMEOUT_REQUEST_MS` | Covers only the **non-streaming** path (session-title generation etc.) with a whole-request ceiling, to guard against hanging; the streaming path is not constrained by it (each of the three phases governs itself) | `300000` (300s) |
 
-> **解析口径**（`runner/lib/llm-timeouts.js`）：未设置 / 空串 → 静默取默认；合法 = 有限且 ≥1 的毫秒数；
-> 超上限钳到 `2147483647`；其余非法值（`0` / 负数 / `NaN` / 垃圾串 / **`Infinity`**）**回落默认 + `console.warn` 一次**，
-> 绝不抛错炸 run。**为什么 `streamTotalTimeoutMs` 只能写 `2147483647`**（引擎 0.18.0 源码 + 实测取证，钉在 `runner/test/llm-timeouts.test.js` ③）：
-> 引擎对这一相**没有「显式关闭」的值**——`undefined`/`null` 回落引擎默认 `300000`（重型轮子照样被杀）；
-> `0`/`false` 原样透传后经 `Math.max(0, …)` 变成 `setTimeout(fn, 0)` ⇒ **流一开跑就被杀**（实测 3ms）；
-> `Infinity` 也原样透传，而非流式路径把它直接交给 Node `setTimeout` ⇒ 溢出 `TimeoutOverflowWarning` 钳成 **1ms** ⇒ **立刻 `request timed out`**（实测 7ms，与本单要修的症状同形）。
-> `2147483647` 是 `setTimeout` 不溢出的最大 delay，因此是唯一两条路都安全的「不设总闸」写法——**别改成 `Infinity`**。
+> **The parsing stance** (`runner/lib/llm-timeouts.js`): unset / empty string → silently take the default; legal = a finite millisecond count that is ≥1;
+> above the ceiling it is clamped to `2147483647`; every other illegal value (`0` / negative / `NaN` / a garbage string / **`Infinity`**) **falls back to the default plus one `console.warn`,
+> and it never throws to blow up the run. **Why `streamTotalTimeoutMs` can only ever be written as `2147483647`** (evidence taken from the engine 0.18.0 source + measurement, pinned in `runner/test/llm-timeouts.test.js` ③):
+> for this phase the engine has **no value meaning “explicitly closed”** — `undefined`/`null` fall back to the engine default `300000` (heavy rounds are still killed);
+> `0`/`false` are passed through as-is and become `setTimeout(fn, 0)` via `Math.max(0, …)` ⇒ **the stream is killed the moment it starts running** (measured 3ms);
+> `Infinity` is likewise passed through as-is, and the non-streaming path hands it straight to Node's `setTimeout` ⇒ the overflow `TimeoutOverflowWarning` clamps it to **1ms** ⇒ **`request timed out` immediately** (measured 7ms, the same shape as the symptom this ticket was meant to fix).
+> `2147483647` is the largest delay `setTimeout` takes without overflowing, so it is the only “no total switch” spelling that is safe on both roads — **do not change it to `Infinity`**.
 >
-> **下发链路现状**（本单未动 `deploy/`）：这四个名字目前**不在** `deploy/fde-proxy/server.js` 的 `ENV_KEY_ALLOW` 白名单里，
-> 也未进 `portal/src/provisioner.js` 的 Env 下行集，所以现在只能靠**容器创建时直接注入**（或进容器改 env 后重建）生效；
-> 要像 `ERIX_MAX_ROUNDS` 那样走「portal env → provisioner → 容器 env」的光纤，需后续单登记两处（改值本身无需重建镜像）。
+> **Current state of the delivery chain** (this ticket did not touch `deploy/`): these four names are currently **not** in the `ENV_KEY_ALLOW` allow list of `deploy/fde-proxy/server.js`,
+> and they have not entered the Env downstream set of `portal/src/provisioner.js` either, so today they only take effect through **direct injection at container creation** (or by editing env inside the container and rebuilding);
+> to run them on the fibre “portal env → provisioner → container env” the way `ERIX_MAX_ROUNDS` does, a later ticket has to register them at the two sites (changing the value itself needs no image rebuild).
 
 ### 10.5 补登：portal 侧环境变量（宿主资源监控，issue #650，2026-11-17 登记）
 
