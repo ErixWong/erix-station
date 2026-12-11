@@ -433,38 +433,38 @@ The standing "**a skip does not count as green**" gate: `scripts/check-required-
 
 ---
 
-## 6. e2e 为什么不进 CI
+## 6. Why e2e is not in CI
 
-`portal/integration/wp*-e2e.mjs` 不进 CI，理由都是硬依赖：
+`portal/integration/wp*-e2e.mjs` is not in CI; every reason below is a hard dependency:
 
-❗ **例外（#665）**：本节排除的是需要 docker daemon/IPAM/Tailscale 的 **e2e 栈**。只依赖裸
-`postgres` service（无 docker daemon / 无 IPAM / 无 Tailscale）的真库腿（`migrate-fresh-db` 与
-`test:integration:prompts`）**不属本节排除面**，已于 #665 接进质量门禁（见 §4.1）。
+❗ **Exception (#665)**: what this section excludes is the **e2e stack**, which needs a docker daemon / IPAM / Tailscale. Real-database legs that depend only on a plain
+`postgres` service (no docker daemon / no IPAM / no Tailscale) (`migrate-fresh-db` and
+`test:integration:prompts`) **are not within this section's exclusion scope**, and were wired into the quality gate by #665 (see §4.1).
 
-1. 需要 **docker daemon + 起整栈**（postgres / traefik / litellm / portal / proxy / 真 FDE 容器）。
-2. **按栈派生的 IPAM 池（两腿同源）**（#227.3 立题，#270 才真的能分开）：
-   `assertIsolatedEnvironment()`（`lib/isolated-env.mjs`）硬断言两腿——
-   · 放行面 `FDE_IPAM_POOLS`（= proxy `IPAM_POOLS`）：每段必须在隔离族 `10.201.0.0/16–10.299.0.0/16`
-     内，共享段 `10.200.0.0/16` 一律拒；
-   · 分配段 `FDE_IPAM_POOL_LARGE`（→ portal `IPAM_POOL_LARGE`，#270 的旋钮）：必须被 portal 自己的
-     `resolveIpamPools()` 接受（= 落在 DDL 保留段 `10.201.0.0/16` 内）、必须是保留段的**真子段**
-     （整段 = 并行必撞的旧口径）、且必须被放行面覆盖（不覆盖 ⇒ provision 建 `fde-*` 网络被 proxy 拒）。
-   两腿的正规值由 `deriveStackIpamPoolEnv(STATION_STACK_ID)`（= `deriveFdeIpamPools`）**一次派生**：
-   栈 id 数字 mod 99 ⇒ `10.201.(1 + n%99).0/24`。⚠️ 旧口径「新的 /16 族 + 缺省再兜一段 `10.201.0.0/16`」
-   已废：baseline 的 `fde_networks` CHECK 把 `pool='large'` 钉在 `10.201.0.0/16` 里，新 /16 分出来
-   就是 INSERT 23514，那支派生段从来没能真的被分配（#270 正文）。护栏还断言一堆隔离栈专属 env
-   （容器名、端口、`FDE_DEV_MODE=1`（tag 形态 FDE 镜像必需，#227.1）、`STATION_DB_DIR` 必须在临时目录且
-   **不存在**）；GitHub runner 上没有这套网络前提。
-3. 需要**泛域名解析 + Tailscale**（`*.fde.erix.vip` → 宿主 tailnet IP，取值见冷层 `~/projects/docs/station-dev-machine.md`）与宿主 Traefik host 网络。
-4. 分钟成本：一条 e2e 链路跑下来在 CI 里要占十几分钟，Free 额度撑不住（§4）。
+1. Needs a **docker daemon and the whole stack brought up** (postgres / traefik / litellm / portal / proxy / a real FDE container).
+2. **The IPAM pool derived from the stack (both legs share one source)** (raised as #227.3, only genuinely separable at #270):
+   `assertIsolatedEnvironment()` (`lib/isolated-env.mjs`) hard-asserts both legs —
+   · the allow surface `FDE_IPAM_POOLS` (= the proxy's `IPAM_POOLS`): every segment must lie inside the isolated family `10.201.0.0/16–10.299.0.0/16`
+     and the shared segment `10.200.0.0/16` is always rejected;
+   · the allocation segment `FDE_IPAM_POOL_LARGE` (→ portal's `IPAM_POOL_LARGE`, the #270 knob): it must be accepted by portal's own
+     `resolveIpamPools()` (= it falls inside the DDL reserved segment `10.201.0.0/16`), it must be a **proper sub-segment** of the reserved segment
+     (the whole segment = the old rule that necessarily collides under parallel runs), and it must be covered by the allow surface (not covered ⇒ provision creates the `fde-*` network and the proxy rejects it).
+   The canonical values of the two legs are **derived in one shot** by `deriveStackIpamPoolEnv(STATION_STACK_ID)` (= `deriveFdeIpamPools`):
+   the stack id number mod 99 ⇒ `10.201.(1 + n%99).0/24`. ⚠️ The old rule "a new /16 family plus a default fallback segment `10.201.0.0/16`"
+   has been retired: the `fde_networks` CHECK in the baseline pins `pool='large'` inside `10.201.0.0/16`, so a newly handed-out /16
+   is simply INSERT 23514, and that derived segment was never actually allocated (body of #270). The guardrail also asserts a batch of isolated-stack-only env
+   (container names, ports, `FDE_DEV_MODE=1` (required for a tag-shaped FDE image, #227.1), `STATION_DB_DIR` must sit inside a temp directory and must
+   **not exist**); on a GitHub runner this whole set of network prerequisites is absent.
+3. Needs **wildcard DNS resolution + Tailscale** (`*.fde.erix.vip` → the host's tailnet IP; the value lives in the cold layer `~/projects/docs/station-dev-machine.md`) and the host Traefik host network.
+4. Minute cost: one e2e chain takes a dozen-plus minutes when run in CI, and the Free quota cannot carry that (§4).
 
-**口径**：e2e 由**主 agent 在部署机上、本机隔离栈**跑（`wp2a` / `wp3a` / `wp3b` / `wp5` / `wp6`），**部署前**执行；
-CI 只保证「语法 + 单测 + 类型 + 镜像能构建出来」。其中 `wp2a` 已按 #268 决策第 2 条重建为「FDE 开户 →
-userspace/端口下发对账 → 预览签票链路 → 去置备 + offboarding 收敛」的小包（工单 F，旧形态里「POST
-/api/projects → 项目级 ports.json → 删项目回收端口」的断言对象已从产品里消失），与其余几支共用
-`lib/isolated-env.mjs` 的隔离护栏 / Traefik 静态配置 / edge watch 桩，另加 `lib/ports-reconcile.mjs`
-（`~/.erix/ports.json` ↔ `port_allocations` 逐条对账件）；静态口径由 `portal/integration/isolation-negative.mjs`
-钉住（它不在 `node --test` 发现面里，缺省 rc=1 是负例证据本体，进 CI 用 `--strict`）。
+**Rule**: e2e is run by **the main agent on the deploy machine, in a local isolated stack** (`wp2a` / `wp3a` / `wp3b` / `wp5` / `wp6`), **before deploying**;
+CI only guarantees "syntax + unit tests + types + the images can be built". Of these, `wp2a` has been rebuilt per item 2 of the #268 decision into a small package ("FDE onboarding →
+userspace/port issuance reconciliation → preview ticket-signing chain → de-provisioning + offboarding convergence") (ticket F; in the old shape the assertion objects "POST
+/api/projects → project-level ports.json → deleting the project reclaims the ports") have disappeared from the product, and it shares with the remaining legs the
+`lib/isolated-env.mjs` isolation guardrail / the Traefik static configuration / the edge watch stub, plus `lib/ports-reconcile.mjs`
+(the line-by-line reconciliation piece between `~/.erix/ports.json` ↔ `port_allocations`); the static rule is pinned by `portal/integration/isolation-negative.mjs`
+(it is not inside the `node --test` discovery surface; its default rc=1 is the negative evidence itself; to run it in CI use `--strict`).
 
 ---
 
