@@ -529,24 +529,24 @@ Note for the ops session: if the ops/agent session on the target environment is 
 
 ---
 
-### 10.2.1 地基常量：这些**不是**旋钮
+### 10.2.1 Foundation constants: these are **not** knobs
 
-`deploy/env-legs-exceptions.json` 里有 11 条看起来「宿主设了投不进」的 env。它们**不是待修的缺口**，而是实现时定下的**地基**：名字一旦与镜像里的用户、卷的属主、bind 的目标、容器名/网络名咬合上，改动就不是「投一个 env」，而是**手工同步一整套相互咬合的东西**——漏一处就变成静默错配。
+`deploy/env-legs-exceptions.json` holds 11 env entries that look like “the host sets them but they cannot get in”. They are **not gaps waiting to be fixed**, they are the **foundation** laid down at implementation time: once a name interlocks with the users inside the image, the ownership of the volumes, the bind targets and the container/network names, a change is no longer “pass one env in” but **manually synchronising a whole set of things that interlock** — miss one and it turns into a silent mismatch.
 
-| 族 | 条目 | 为什么不可投 |
+| Family | Entries | Why it cannot be passed in |
 |---|---|---|
-| **B（7 条）** | `FDE_CONTAINER_USER` / `FDE_HOME` / `FDE_WORKER_UID` / `FDE_WORKER_GID` / `ERIX_WORKER_UID` / `ERIX_WORKER_GID` / `STATION_SKILLS_DIR` | 决定容器内**用户身份、HOME、UID/GID、平台技能挂载根**。这些常量烘在镜像里（`/etc/passwd`、`entrypoint.sh` 的 `setpriv` 字面量），并与 portal 侧的 bind 目标、卷属主、jail 白名单**交叉钉死**。 |
-| **C（4 条）** | `ERIX_STATION_TOKEN` / `ERIX_FDE_NAME` / `ERIX_STATION_BASE_URL` / `ERIX_AGENT_VERSION` | **实例属性**：每个 FDE 一份，由 provisioner 在建容器时注入。compose 是部署级常量表，写进去等于「所有 FDE 共用一份」，与语义相反。 |
+| **B (7 entries)** | `FDE_CONTAINER_USER` / `FDE_HOME` / `FDE_WORKER_UID` / `FDE_WORKER_GID` / `ERIX_WORKER_UID` / `ERIX_WORKER_GID` / `STATION_SKILLS_DIR` | They decide the **user identity, HOME, UID/GID and the platform-skills mount root** inside the container. These constants are baked into the image (`/etc/passwd`, the `setpriv` literals in `entrypoint.sh`), and are **cross-pinned** with the bind targets on the portal side, the volume ownership and the jail allow list. |
+| **C (4 entries)** | `ERIX_STATION_TOKEN` / `ERIX_FDE_NAME` / `ERIX_STATION_BASE_URL` / `ERIX_AGENT_VERSION` | **Instance attributes**: one per FDE, injected by the provisioner at container-creation time. compose is a deployment-level constant table; writing them in amounts to “all FDEs share one copy”, which is the opposite of their semantics. |
 
-**真要改一条 B 族常量，必须同批改完这五处（并重建全部 FDE 容器）**：
+**To really change one B-family constant you must finish all five of these sites in the same batch (and rebuild every FDE container)**:
 
-1. `runner/Dockerfile` 的 `/etc/passwd` 三用户（erix 1000 / erix-agentd 1001 / erix-worker 1002，同 GID 1000）；
-2. `runner/entrypoint.sh` 的 `setpriv --reuid/--regid` **字面量**与 bounding set（drop 之后**没有 CAP_CHOWN**）；
-3. `portal/shared/jail-mounts.js` 的 bind 目标（`/home/<homeUser>`、`platform/skills` → `/run/erix/skills`）；
-4. `portal/src/provisioner.js` 的 `homeUser`、卷 chown（`fdeUid/fdeGid`）与 Env 注入；
-5. 把形状写死的测试（`portal/test/fde-proxy.test.js` 的 bind 形状、`portal/test/provisioner.test.js`、`portal/test/deploy-env-delegate.test.js`）。
+1. the three users of `/etc/passwd` in `runner/Dockerfile` (erix 1000 / erix-agentd 1001 / erix-worker 1002, the same GID 1000);
+2. the `setpriv --reuid/--regid` **literals** and the bounding set in `runner/entrypoint.sh` (after the drop there is **no CAP_CHOWN**);
+3. the bind targets in `portal/shared/jail-mounts.js` (`/home/<homeUser>`, `platform/skills` → `/run/erix/skills`);
+4. `homeUser`, the volume chown (`fdeUid/fdeGid`) and the Env injection in `portal/src/provisioner.js`;
+5. the tests that hard-code the shape (the bind shape in `portal/test/fde-proxy.test.js`, `portal/test/provisioner.test.js`, `portal/test/deploy-env-delegate.test.js`).
 
-**漏一处的典型症状**：worker 写 `~/projects` **EPERM**（卷属主与新 UID 不一致，且 agentd 已 drop 掉 CAP_CHOWN）；或 agent 的 `~` 指向没有 bind 的镜像层目录 ⇒ **数据随容器销毁而丢**。
+**The typical symptom of missing one site**: the worker hits **EPERM** writing `~/projects` (the volume ownership no longer matches the new UID, and agentd has already dropped CAP_CHOWN); or the agent's `~` points at an image-layer directory with no bind ⇒ **the data is lost when the container is destroyed**.
 
 
 ## 11. P1 运行时参数表（超时 / 背压 / 时间权威 / 日志）
