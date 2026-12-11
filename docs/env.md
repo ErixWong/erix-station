@@ -122,17 +122,17 @@ The corresponding Traefik-side configuration: `certificatesResolvers.le.acme.dns
 | LiteLLM data plane / admin plane | `station-litellm` starts only under the `litellm` profile; the host publishes only to `127.0.0.1`, and the default port is controlled by `LITELLM_HOST_PORT`. Traefik reaches it through `LLM_GATEWAY_HOST`; inside the portal container the AI-title feature uses `LLM_GATEWAY_ADMIN_URL` (the backend address) | fixed by the platform specification + probed on the target environment | `127.0.0.1:4100` (default) |
 | station-db 5432 | the database port, **only inside the `backend` network** (H-B: `control` was dropped), not published to the host; station-db is a standalone postgres container, mutually invisible with any pre-existing instance on the host | fixed by the platform specification | — (same as above) |
 
-### 5.1 通用部署前检查：ingress 端口可用性
+### 5.1 General pre-deployment check: availability of the ingress ports
 
-> 🕓 **部署期事项（P1 开发不需要）**：开发期不要求独占 80/443，Traefik 直接 publish 到 §0 的高端口（`websecure`→8443、`web`→8090）即可联调；本节是部署到目标环境前的检查项（决策者 2026-09，issue #3 评论）。
+> 🕓 **a deployment-time matter (not needed for P1 development)**: development does not require exclusive use of 80/443; Traefik simply publishes to the high ports of §0 (`websecure`→8443, `web`→8090) and joint debugging works; this section is a check item before deploying to the target environment (decision maker 2026-09, comment on issue #3).
 >
-> **ingress 需要独占的端口（默认 80/443）在部署前必须在目标环境上核实可用**（探测命令见 §9）。若被占用，按优先级处理：
+> **The ports ingress needs exclusively (by default 80/443) must be verified as available on the target environment before deployment** (probing commands in §9). If one is occupied, handle it in this order of priority:
 >
-> 1. **迁移占用者**（推荐）：把占用者的路由迁到 Traefik（Traefik 作唯一 ingress，原服务退为后端），或让占用者改听其他端口，Traefik 按规格独占 443。**这保持「唯一入口」不变式不被破坏。**
-> 2. **临时备用端口**：`websecure` 暂用 8443，URL 带端口号（`https://station.<base>:8443`），仅作联调过渡；正式使用前必须回到方案 1——泛域名预览 URL 带端口会污染书签/iframe/cookie 域模型。
-> 3. **只在不得以时代理链**：复用现有 443 反代、把 station/fde 域名转发给 Traefik——违反「ingress 是唯一入口」（原理四），多一层不受 portal 控制的代理，**不推荐**。
+> 1. **Migrate the occupant** (recommended): move the occupant’s routing onto Traefik (Traefik is the only ingress, the original service retreats to being a backend), or have the occupant listen on another port, with Traefik holding 443 exclusively per the specification. **This keeps the “ingress is the only entrypoint” invariant intact.**
+> 2. **A temporary fallback port**: `websecure` uses 8443 for now, URLs carry the port number (`https://station.<base>:8443`), as a joint-debugging stopgap only; before it is put into formal use it must return to option 1 — a wildcard-domain preview URL that carries a port pollutes the bookmark / iframe / cookie domain model.
+> 3. **A proxy chain only when nothing else will do**: reuse an existing 443 reverse proxy and forward the station/fde domains to Traefik — it violates “ingress is the only entrypoint” (principle four), adds a layer of proxy not controlled by portal, and is **not recommended**.
 >
-> 参考实例 A 上的端口占用实况与具体处理选项见冷层 `~/projects/docs/station-dev-machine.md`（不在本仓库）——那是参考实例的现状，不是部署目标的约束。
+> The actual port occupancy on reference instance A and the concrete handling options are in the cold layer `~/projects/docs/station-dev-machine.md` (not in this repository) — that is the state of the reference instance, not a constraint on the deployment target.
 
 ### 5.2 H-B 部署前置：地址池与拓扑加固（决策者 2026-09 定稿，issue #5）
 
