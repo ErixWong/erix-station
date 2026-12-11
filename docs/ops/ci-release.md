@@ -1,5 +1,7 @@
 # CI 与 GHCR 发布 runbook（issue #235）
 
+> **Language:** English · [简体中文](ci-release.zh.md)
+
 > 面向：主 agent / 运维。覆盖 `.github/workflows/ci.yml`（质量门禁 + 镜像构建校验）与
 > `.github/workflows/release.yml`（tag → GHCR 三镜像 + digest 清单）。
 > 不替代：`docs/design/deploy-contract.md`（应该是什么样）、`docs/env.md`（参数口径）、

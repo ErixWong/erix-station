@@ -24,6 +24,9 @@ const PAIR_WHITELIST = [
   'README.md',
   'docs/README.md',
   'AGENTS.md',
+  'docs/deploy/edge-routing.md',
+  'docs/design/principles.md',
+  'docs/ops/ci-release.md',
 ];
 
 /** `X.md` → 同目录的 `X.zh.md` */

@@ -1,5 +1,7 @@
 # 边缘路由：用户入口 / 管理台入口（issue #450，feat-261105-01）
 
+> **Language:** English · [简体中文](edge-routing.zh.md)
+
 > 本文是「两个入口 + 两个 host」的单一事实来源：哪个入口能打到哪些 API、deny 在哪里生效、
 > 证书怎么装载、改端口要动哪几处。配置生成侧在 `portal/src/routes.js`（`routes.yml`）与
 > `portal/src/tlsassets.js`（`tls.yml`），静态侧在 `deploy/traefik/traefik.yml`。

@@ -1,5 +1,7 @@
 # 设计原理与取舍
 
+> **Language:** English · [简体中文](principles.zh.md)
+
 > 本文回答 **「为什么这样设计」**，是 [`fde-platform.md`](fde-platform.md) 的推导基础。
 >
 > 分工：
