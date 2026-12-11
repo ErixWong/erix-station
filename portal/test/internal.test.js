@@ -127,6 +127,30 @@ test('assembleTicket：git identity 优先用户邮箱、缺失时回退，身�
   assert.equal(Object.hasOwn(noIdentity.run, 'git_identity'), false);
 });
 
+test('assembleTicket：#1031 账号语言设定下行——locale 命在白名单才写进 run，没设过 ⇒ 整个键不出现', () => {
+  const base = {
+    queueId: 'q1', claimToken: 'ct1', leaseUntil: new Date(),
+    run: { id: 'run1', session_id: 's1', model: 'm' },
+    project: { name: 'p', root_path: '~/p' }, message: null, attempts: 1,
+    baseDomain: 'station.example',
+  };
+  // 设过且合法 ⇒ run.locale 原样下行（'en' 走严格白名单）。
+  const en = assembleTicket({ ...base, gitIdentity: { login: 'bob', display_name: null, email: null, locale: 'en' } });
+  assert.equal(en.run.locale, 'en');
+  // 'zh-CN' 也认。
+  const zh = assembleTicket({ ...base, gitIdentity: { login: 'bob', locale: 'zh-CN' } });
+  assert.equal(zh.run.locale, 'zh-CN');
+  // 没设过（locale = null，用户从没设过）⇒ **整个键不出现**（既有 ticket 形状逐字节不变）。
+  const none = assembleTicket({ ...base, gitIdentity: { login: 'bob', locale: null } });
+  assert.equal(Object.hasOwn(none.run, 'locale'), false);
+  // 脏值（normalizeLocale 收成 null）⇒ 同样不出现。
+  const dirty = assembleTicket({ ...base, gitIdentity: { login: 'bob', locale: 'fr' } });
+  assert.equal(Object.hasOwn(dirty.run, 'locale'), false);
+  // gitIdentity 整个缺失 ⇒ 不出现，且不抛。
+  const noGit = assembleTicket({ ...base, gitIdentity: null });
+  assert.equal(Object.hasOwn(noGit.run, 'locale'), false);
+});
+
 test('P3 PR③：assembleTicket 不再携带 history（文本注入链路已退役），task/cwd/project 下行不变', () => {
   const t = assembleTicket({
     queueId: 'q1', claimToken: 'ct1', leaseUntil: new Date('2026-09-12T00:01:30Z'),
