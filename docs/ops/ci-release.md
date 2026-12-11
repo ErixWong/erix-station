@@ -494,40 +494,40 @@ userspace/port issuance reconciliation → preview ticket-signing chain → de-p
 
 ---
 
-## 8. 已知坑（本工单验证时实测）
+## 8. Known traps (measured while verifying this ticket)
 
-- **runner 的 uid/gid 与开发机不同 ⇒ 属主类断言直接 EPERM**（工单 C2，Actions 首跑
-  run 38041183692 / 38041175079：`npm test` 16 项红，错误全部是 `EPERM: operation not permitted, fchown`）。
-  - 根因：非特权进程只能把属主改成**自己的 euid**、把属组改成**自己所属的组**（`chown(2)`/`fchown(2)` 硬约束）。
-    开发机恰好是 `1000:1000`，与产品默认 `FDE_USER_UID/GID=1000`（`portal/src/config.js:211-212`）撞车 ⇒ 问题被掩盖；
-    GitHub runner 的用户不是 `1000:1000` ⇒ `fchown(fd, 1000, 1000)` 当场 EPERM。
-    本机实测复现：`docker run --rm -u 1001:1001 … node --test portal/test/git-credential.test.js portal/test/git-cli-config.test.js`
-    在 `main` 代码上恰好复现出 CI 里那 16 条（名字逐一对得上）。
-  - **口径：测试不得硬编码 uid/gid。**「宿主侧属主」一律取进程自身
-    （`const SELF_UID = process.getuid?.() ?? 1000; const SELF_GID = process.getgid?.() ?? 1000;`，
-    同时注入 `config.fdeUid/fdeGid` 并用作断言期望值）；只取自身并不是放水——断言仍然是
-    「落盘属主 == 配置里给的 fde 属主」，只是那个属主在非特权环境**只能**是自身。
-    确实需要「能 chown 到任意属主」才有意义的断言走 `process.getuid() === 0` 的 **root-only 分支**，
-    跳过时显式打印原因，**不许用 try/catch 把 EPERM 静默吞掉**。
-    语义钉桩见 `portal/test/fsutil-chown.test.js`（自身属主必成功 / 外部 uid 非 root 必 EPERM 且 fail-closed /
-    组侧同受限 / root 分支断言真能 chown 到任意外部属主）。
-  - **这不是产品缺陷**：生产 portal 以 root 运行（`portal/Dockerfile:37` ⇒ 持 `CAP_CHOWN`），
-    `setGitCredential` / `git-cli-config` 里的 `uid: config.fdeUid ?? 1000` 在生产下成立；本轮产品代码零改动。
-    （若将来 portal 改成非 root 跑，`setGitCredential` 会真的 EPERM——那是产品口径变更，需单开工单。）
-  - **可移植性复跑口径**（不需要真 runner）：
-    `docker run --rm -u 1001:1001 -v "$PWD":/work -w /work <node 镜像> npm test`（非 root 分支）
-    与 `-u 0:0`（root 分支）各跑一遍，两次都必须 0 失败。
-    本开发机上 `unshare -r` / `setpriv --reuid` 都不可用（`kernel.apparmor_restrict_unprivileged_userns=1`
-    且没装 `newuidmap`/`newgidmap`）⇒ 用 docker 的 `-u` 代替。
-  - ⚠️ 以 root 跑全量单测另有 4 条**既有**用例会红（`offboarding.test.js` 的 F3/D3、`routes.test.js` 的 F3-5/N5）：
-    它们靠权限位模拟 EACCES，而 root 无视 0000 权限——与本轮属主口径无关（`main` 基线同样红），
-    CI 跑在 uid 1001 上不受影响。
-- **同机并发跑测试会假失败**：`runner/test/shell-tools.test.js` 的两条 abort 用例扫 `/proc` 找残留
-  `sleep 30.211 / 30.212`（`runner/test/shell-tools.test.js:145-207`）。若同时有另一份测试在跑
-  （例：根 `npm test` 与 `cd runner && node --test` 并行），会看到对方的进程 ⇒ 报「abort 后仍有残留命令」。
-  CI 里各步是**顺序**执行的，不受影响；本机手工复跑时**别并行**。
-- `docs/data/schema.sql` 是**冻结 baseline**：`portal/src/migrate.js:137-138` 对整个文件文本（含注释）算
-  sha256 做启动校验 ⇒ 一个字节都别改（改了会让已应用 baseline 的库拒绝启动）。
-- `portal/Dockerfile:2` 与本仓 §1 的前端那一步（步骤 ④）同理：镜像构建阶段也**不能**在 builder 里设 `NODE_ENV=production`。
-- workflow 里嵌 JS 时**不要**用单引号包裹的多行 `node -e '...'`：JS 里的 `''` 会关掉 shell 引号
-  （actionlint/shellcheck SC1078 抓到过），一律走 `cat > "$RUNNER_TEMP/x.mjs" <<'MJS'` 再 `node` 执行。
+- **The runner's uid/gid differ from the development machine ⇒ ownership-type assertions hit EPERM outright** (ticket C2, first Actions
+  run 38041183692 / 38041175079: `npm test` showed 16 red items, and every error was `EPERM: operation not permitted, fchown`).
+  - Root cause: an unprivileged process may only change the owner to **its own euid** and the group to **a group it belongs to** (a hard constraint of `chown(2)`/`fchown(2)`).
+    The development machine happened to be `1000:1000`, which collides with the product default `FDE_USER_UID/GID=1000` (`portal/src/config.js:211-212`) ⇒ the problem was masked;
+    a GitHub runner's user is not `1000:1000` ⇒ `fchown(fd, 1000, 1000)` hits EPERM on the spot.
+    Reproduced by measurement on this machine: `docker run --rm -u 1001:1001 … node --test portal/test/git-credential.test.js portal/test/git-cli-config.test.js`
+    on `main` code reproduced exactly those 16 items seen in CI (the names match one to one).
+  - **Rule: tests must not hard-code uid/gid.** The "host-side owner" is always taken from the process itself
+    (`const SELF_UID = process.getuid?.() ?? 1000; const SELF_GID = process.getgid?.() ?? 1000;`,
+    injected into `config.fdeUid/fdeGid` at the same time and used as the expected value of the assertions); taking only the self is not a softening — the assertion still is
+    "on-disk owner == the fde owner given in the config"; it is only that in an unprivileged environment that owner **can only** be the self.
+    Assertions that genuinely require "the ability to chown to an arbitrary owner" go into a **root-only branch** guarded by `process.getuid() === 0`,
+    and when skipped the reason is printed explicitly; **you must not swallow EPERM silently with try/catch**.
+    The semantic pinning stubs are in `portal/test/fsutil-chown.test.js` (own owner must succeed / an external uid as non-root must EPERM and be fail-closed /
+    the group side is constrained the same way / the root branch asserts that it really can chown to an arbitrary external owner).
+  - **This is not a product defect**: the production portal runs as root (`portal/Dockerfile:37` ⇒ it holds `CAP_CHOWN`),
+    so `uid: config.fdeUid ?? 1000` inside `setGitCredential` / `git-cli-config` holds in production; this round changed zero lines of product code.
+    (If portal is ever switched to run as non-root, `setGitCredential` will really hit EPERM — that is a product-rule change and needs its own ticket.)
+  - **Portability re-run recipe** (does not need a real runner):
+    `docker run --rm -u 1001:1001 -v "$PWD":/work -w /work <node image> npm test` (the non-root branch)
+    and `-u 0:0` (the root branch), one run each; both runs must end with 0 failures.
+    On this development machine `unshare -r` / `setpriv --reuid` are both unavailable (`kernel.apparmor_restrict_unprivileged_userns=1`
+    and `newuidmap`/`newgidmap` are not installed) ⇒ use docker's `-u` instead.
+  - ⚠️ Running the full unit suite as root additionally turns 4 **pre-existing** cases red (`offboarding.test.js`'s F3/D3, `routes.test.js`'s F3-5/N5):
+    they simulate EACCES through permission bits, and root ignores 0000 permissions — unrelated to this round's ownership rule (red on the `main` baseline as well),
+    and CI, which runs as uid 1001, is unaffected.
+- **Running tests concurrently on the same machine produces false failures**: the two abort cases in `runner/test/shell-tools.test.js` scan `/proc` for leftover
+  `sleep 30.211 / 30.212` (`runner/test/shell-tools.test.js:145-207`). If another test run is going on at the same time
+  (e.g. the root `npm test` and `cd runner && node --test` in parallel), you see the other party's processes ⇒ it reports "commands still left after abort".
+  Inside CI the steps run **sequentially**, so they are unaffected; when re-running by hand on this machine **do not parallelise**.
+- `docs/data/schema.sql` is a **frozen baseline**: `portal/src/migrate.js:137-138` computes a sha256 over the whole file text (comments included) as a startup check
+  ⇒ do not change a single byte (changing it makes databases that have applied the baseline refuse to start).
+- `portal/Dockerfile:2` and this repo's §1 frontend step (step ④) follow the same rule: in the image build phase you **must not** set `NODE_ENV=production` inside the builder either.
+- When embedding JS in a workflow, **do not** wrap a multi-line `node -e '...'` in single quotes: a `''` inside the JS closes the shell quote
+  (actionlint/shellcheck SC1078 caught this before); always do `cat > "$RUNNER_TEMP/x.mjs" <<'MJS'` and then execute it with `node`.
