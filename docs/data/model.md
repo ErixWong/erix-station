@@ -1,51 +1,51 @@
-# 数据模型说明（model.md）
+# Data model specification (model.md)
 
 > **Language:** English · [简体中文](model.zh.md)
 
-> 状态：**契约基线（阻塞 P1）**
-> 依据：[`../design/fde-platform.md`](../design/fde-platform.md) §8/§9/§10（规格，下称「规格 §x」）、[`../design/principles.md`](../design/principles.md)（原理）、[`../design/runner-integration.md`](../design/runner-integration.md)（runner 集成设计：internal 端点 / 租约 / 幂等键，下称「runner-integration §x」）、[`../env.md`](../env.md)（环境事实，下称「env §x」）。
+> Status: **contract baseline (blocks P1)**
+> Basis: [`../design/fde-platform.md`](../design/fde-platform.md) §8/§9/§10 (the spec, referred to below as “Spec §x”), [`../design/principles.md`](../design/principles.md) (principles), [`../design/runner-integration.md`](../design/runner-integration.md) (runner integration design: internal endpoints / leases / idempotency keys, referred to below as “runner-integration §x”), [`../env.md`](../env.md) (environment facts, referred to below as “env §x”).
 >
-> **写入方总原则（决策者 2026-09，issue #3 评论，D1'/D2'）**：**Postgres 的业务写方只有 portal**；容器（agentd/worker）不持有 DB 凭据、不直连 DB，一切 run 侧写入经 portal internal API（portal.md §9）落库。下文各表「谁写」均按此口径。
-> 配套：可执行 DDL 在 [`schema.sql`](schema.sql)（`psql -f` 空库可执行，已实测）；API 层字段口径与 [`../api/portal.md`](../api/portal.md) 对齐（下称「portal.md §x」）。
+> **Write-authority principle (decision-maker 2026-09, issue #3 comment, D1'/D2')**: **The only business write-authority to Postgres is portal**; containers (agentd/worker) do not hold DB credentials and do not connect directly to DB; all run-side writes go through the portal internal API (portal.md §9) to land in the database. Every table’s “who writes” below follows this rule.
+> Companion: executable DDL lives in [`schema.sql`](schema.sql) (`psql -f` against an empty database, verified); field-level contracts align with [`../api/portal.md`](../api/portal.md) (referred to below as “portal.md §x”).
 >
-> **本文只补契约细节，不重新设计**：规格 §9.1 是表名 + 字段草图，本文与 schema.sql 把它落成可执行模型。与规格冲突时以规格为准并提 issue。
+> **This document only supplements contract details; it does not redesign**: Spec §9.1 provides table names + field sketches; this document together with schema.sql turns them into an executable model. In case of conflict with the spec, the spec takes precedence and an issue is filed.
 
 ---
 
-## 0. 总览
+## 0. Overview
 
-环境事实（env.md）：DB 为独立 `station-db` 容器，**postgres:16**（env §10），仅 `backend` 网络内可达（H-B：`control` 已取消）、不 publish 宿主机（env §5），数据目录 `/docker/station-db/`（env §6）。
+Environment facts (env.md): DB is an independent `station-db` container, **postgres:16** (env §10), reachable only within the `backend` network (H-B: `control` has been cancelled), not published to the host (env §5), data directory `/docker/station-db/` (env §6).
 
-DDL 全局约定（schema.sql 头部亦有注）：
+DDL global conventions (also noted in the schema.sql header):
 
-| 约定 | 取值 | 理由 |
+| Convention | Value | Rationale |
 |---|---|---|
-| 枚举 | `text` + `CHECK`（不用 ENUM 类型） | additive 演进不需 `ALTER TYPE`；规格 §13.2-3 的上游 additive 原则同构 |
-| 时间 | 一律 `timestamptz` | 多端/跨时区；规格 §14 看板聚合依赖 |
-| 主键 | `uuid` + `gen_random_uuid()`（PG13+ 内建） | 多节点/离线生成无协调；**例外：`runs.id` 无默认值，必须由 portal 显式生成 UUID 并下发容器**（规格 §9.3-3：runId 用 UUID，禁止 cwd 派生） |
-| 可回收唯一性 | 部分唯一索引（`WHERE state <> 'released'` 等） | 历史记录不挡复用，活跃记录保持唯一（端口复用、项目重建） |
+| Enum | `text` + `CHECK` (no ENUM type) | additive evolution does not require `ALTER TYPE`; same upstream additive principle as Spec §13.2-3 |
+| Time | always `timestamptz` | multi-client / cross-timezone; Spec §14 dashboard aggregation depends on it |
+| Primary key | `uuid` + `gen_random_uuid()` (PG13+ built-in) | multi-node / offline generation without coordination; **exception: `runs.id` has no default value, portal must explicitly generate the UUID and deliver it to the container** (Spec §9.3-3: runId uses UUID, cwd-derived is forbidden) |
+| Recyclable uniqueness | partial unique index (`WHERE state <> 'released'` etc.) | historical records do not block reuse, active records remain unique (port reuse, project rebuild) |
 
-表分组一览（写入方 / 读取方见各表条目；「不混」边界见 §3）：
+Table groups overview (write authority / read authority: see each table entry; “do-not-mix” boundaries: see §3):
 
-| 组 | 表 | 来源 |
+| Group | Tables | Source |
 |---|---|---|
-| 账号与认证 | `users` / `login_sessions` / `login_pending` / `login_email_codes`（migration 0026，邮箱验证码）/ `api_tokens` / `preview_grants`（预览凭证） | 规格 §7 / portal.md §2.2/§2.3a/§2.7 / issue #449 |
-| 邮件通道配置 | `mail_settings`（migration 0026，单行） | issue #449（SMTP 参数存 DB，管理台维护） |
-| 容器与项目 | `containers` / `projects` | 规格 §4 / §7.2 |
-| 会话与对话 | `chat_sessions` / `runs` / `messages` / `queued_inputs`（migration 0024） / `session_coach`（migration 0051） | 规格 §9.1 / issue #370 / issue #974（教练状态独立可选表） |
-| 写操作幂等 | `idempotency_keys` | portal.md §1.4（本轮实现；**仅**由增量迁移 0001 提供，baseline 不含本表） |
-| 端口分配与路由 | `port_allocations` / `route_outbox` / `route_revisions` | 规格 §8 / topology.md §5/§8 |
-| 引擎持久化 | `transcript_rounds` / `transcript_recovery_rows` / `run_events`（~~快照表~~ 已随 #640 由迁移 `0041` 撤） | 规格 §9.2/§9.3 |
-| 工具与审批 | `tool_calls` / `tool_outputs` / `judge_decisions` / `approvals` / `artifacts` | 规格 §9.1 / topology.md §9 |
-| 用量与审计 | `usage_ledger` / `audit_log` | 规格 §11.4 / §14 |
-| 任务队列 | `run_queue`（含租约字段） | runner-integration §4.2/§6（拉模型，claim 长轮询） |
-| 网络与 IPAM | `fde_networks` | topology.md §3（H-B D-10） |
-| LLM 配置 | `fde_llm_bindings`（模型目录与上游凭据归 LiteLLM；旧 `llm_providers` / `llm_models` 于 migration 0010 改名为 `_retired`，**已由 migration 0032 撤除**——库里不再有这两张表，旧目录只能从 dump 恢复） | issue #117 phase 2 / #503 |
-| Git host 配置 | `git_hosts` / `fde_git_accounts`（migration 0011） | issue #118（多 Git host、按 host 能力选择代铸或逐 FDE 凭据） |
-| 用户下线 | `fde_offboarding`（migration 0013） | 规格 §7.3 / issue #110 |
-| 用户空间物化 | `materialize_outbox` / `materialize_revisions` | user-space.md §7.1（A7 定稿） |
-| 事件平台（宏） | `macro_templates` / `macro_assignments` / `macro_runs`（migration 0035） | issue #524（W1 数据层）/ 09-observability.md §7 / 07-surfaces-and-panel.md §2.3 |
-| 迁移台账 | `schema_migrations` | deploy-contract.md §3（A6 定稿） |
+| Accounts and authentication | `users` / `login_sessions` / `login_pending` / `login_email_codes` (migration 0026, email verification codes) / `api_tokens` / `preview_grants` (preview credentials) | Spec §7 / portal.md §2.2/§2.3a/§2.7 / issue #449 |
+| Mail channel configuration | `mail_settings` (migration 0026, single row) | issue #449 (SMTP parameters stored in DB, maintained via admin console) |
+| Containers and projects | `containers` / `projects` | Spec §4 / §7.2 |
+| Sessions and conversations | `chat_sessions` / `runs` / `messages` / `queued_inputs` (migration 0024) / `session_coach` (migration 0051) | Spec §9.1 / issue #370 / issue #974 (coach state in a separate optional table) |
+| Write-operation idempotency | `idempotency_keys` | portal.md §1.4 (implemented this round; **only** provided by incremental migration 0001, not included in baseline) |
+| Port allocation and routing | `port_allocations` / `route_outbox` / `route_revisions` | Spec §8 / topology.md §5/§8 |
+| Engine persistence | `transcript_rounds` / `transcript_recovery_rows` / `run_events` (~~snapshot table~~ removed by migration `0041` per #640) | Spec §9.2/§9.3 |
+| Tools and approvals | `tool_calls` / `tool_outputs` / `judge_decisions` / `approvals` / `artifacts` | Spec §9.1 / topology.md §9 |
+| Usage and audit | `usage_ledger` / `audit_log` | Spec §11.4 / §14 |
+| Task queue | `run_queue` (includes lease fields) | runner-integration §4.2/§6 (pull model, claim long-polling) |
+| Networking and IPAM | `fde_networks` | topology.md §3 (H-B D-10) |
+| LLM configuration | `fde_llm_bindings` (model catalogue and upstream credentials belong to LiteLLM; legacy `llm_providers` / `llm_models` renamed to `_retired` in migration 0010, **removed by migration 0032** — the database no longer has these two tables, the old catalogue can only be recovered from a dump) | issue #117 phase 2 / #503 |
+| Git host configuration | `git_hosts` / `fde_git_accounts` (migration 0011) | issue #118 (multi Git host, per-host capability selects mint-on-behalf or per-FDE credentials) |
+| User offboarding | `fde_offboarding` (migration 0013) | Spec §7.3 / issue #110 |
+| User-space materialization | `materialize_outbox` / `materialize_revisions` | user-space.md §7.1 (A7 finalized) |
+| Event platform (macros) | `macro_templates` / `macro_assignments` / `macro_runs` (migration 0035) | issue #524 (W1 data layer) / 09-observability.md §7 / 07-surfaces-and-panel.md §2.3 |
+| Migration ledger | `schema_migrations` | deploy-contract.md §3 (A6 finalized) |
 
 ---
 
