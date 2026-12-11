@@ -1415,7 +1415,7 @@ export async function stopSession(pool, { userId, sessionId, notify }) {
         [s.id],
       );
       if (replay.rows.length === 0) {
-        throw new SessionError('no_active_run', '会话没有正在运行的运行', { httpStatus: 409, en: 'no active run on session' });
+        throw new SessionError('no_active_run', '会话没有正在运行的 run', { httpStatus: 409, en: 'no active run on session' });
       }
       res = replay.rows;
     }

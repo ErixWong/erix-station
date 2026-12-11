@@ -36,7 +36,12 @@ const NOT_FOUND_HINT_ZH = { path: '路径', directory: '目录', file: '文件' 
 
 /** 目录面 404 的单一出口（#1031：文案双语；两处 `${notFoundHint} not found` 收在一处）。 */
 function notFoundDirError(notFoundHint, options = {}) {
-  const zh = NOT_FOUND_HINT_ZH[notFoundHint] ?? notFoundHint;
+  // `Object.hasOwn` 而不是 `NOT_FOUND_HINT_ZH[notFoundHint] ?? notFoundHint`：对象字面量带着
+  // `Object.prototype`，`'constructor'` / `'toString'` 这类名会命中继承来的函数（真值）⇒ 中文文案
+  // 变成一坨函数源码。本仓同一条纪律见 `locale.js#normalizeLocale:53`。
+  const zh = Object.hasOwn(NOT_FOUND_HINT_ZH, notFoundHint)
+    ? NOT_FOUND_HINT_ZH[notFoundHint]
+    : notFoundHint;
   return new DirError('not_found', `${zh}不存在`, { ...options, en: `${notFoundHint} not found` });
 }
 

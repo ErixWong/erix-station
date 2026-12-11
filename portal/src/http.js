@@ -5729,7 +5729,11 @@ async function handleLoginEmailCode(req, res, ctx) {
     const message = result.reason === 'too_many_attempts'
       ? '验证码尝试次数已用尽，请重新登录获取新验证码'
       : '验证码错误或已失效';
-    throw new HttpError(401, 'email_code_invalid', message);
+    // #1031：这两句也是用户面文案，en 腿不能缺（此前只有中文 ⇒ locale=en 直出中文）。
+    const en = result.reason === 'too_many_attempts'
+      ? 'The verification code has been attempted too many times; log in again to get a new code'
+      : 'The verification code is incorrect or has expired';
+    throw new HttpError(401, 'email_code_invalid', message, { en });
   }
 
   const consumedUserId = await auth.consumePendingToken(pool, pendingToken);
@@ -6600,19 +6604,19 @@ async function handleBatchPreviewTickets(req, res, ctx) {
 
   // ① 形状校验（零 SQL）：可选字段；给了就必须是非空、无重复、合法的 UUID 字符串数组，且不超过上限。
   //    `details.field` 恒为 `allocation_ids`（前端按 field 定位输入，不解析文案）。
-  const invalid = (message) => new HttpError(400, 'validation_failed', message, { details: { field: 'allocation_ids' } });
+  const invalid = (message, en) => new HttpError(400, 'validation_failed', message, { details: { field: 'allocation_ids' }, en });
   let requestedIds = null;
   if (rawIds !== undefined && rawIds !== null) {
-    if (!Array.isArray(rawIds)) throw invalid('allocation_ids 必须是字符串数组');
-    if (rawIds.length === 0) throw invalid('allocation_ids 不能为空数组（不传该字段表示「本 FDE 全部活行」）');
+    if (!Array.isArray(rawIds)) throw invalid('allocation_ids 必须是字符串数组', 'allocation_ids must be an array of strings');
+    if (rawIds.length === 0) throw invalid('allocation_ids 不能为空数组（不传该字段表示「本 FDE 全部活行」）', 'allocation_ids must not be an empty array (omit the field to mean every live row of this FDE)');
     if (rawIds.length > PREVIEW_PORT_COUNT) {
-      throw invalid(`一次最多签发 ${PREVIEW_PORT_COUNT} 张预览票（收到 ${rawIds.length} 个 allocation_ids）`);
+      throw invalid(`一次最多签发 ${PREVIEW_PORT_COUNT} 张预览票（收到 ${rawIds.length} 个 allocation_ids）`, `at most ${PREVIEW_PORT_COUNT} preview tickets per request (received ${rawIds.length} allocation_ids)`);
     }
     requestedIds = rawIds.map((raw) => {
-      if (typeof raw !== 'string' || !UUID_RE.test(raw.toLowerCase())) throw invalid('allocation_ids 的每一项都必须是 allocation UUID');
+      if (typeof raw !== 'string' || !UUID_RE.test(raw.toLowerCase())) throw invalid('allocation_ids 的每一项都必须是 allocation UUID', 'every item of allocation_ids must be an allocation UUID');
       return raw.toLowerCase();
     });
-    if (new Set(requestedIds).size !== requestedIds.length) throw invalid('allocation_ids 不允许重复（同一行签两张票只会浪费一张）');
+    if (new Set(requestedIds).size !== requestedIds.length) throw invalid('allocation_ids 不允许重复（同一行签两张票只会浪费一张）', 'allocation_ids must not contain duplicates (two tickets for the same row just waste one)');
   }
 
   // ② 解析目标行（一次 SELECT，**零签发**）：显式 id 走归属校验；不给则取本 FDE 全部活行（port ASC）。
@@ -6637,7 +6641,7 @@ async function handleBatchPreviewTickets(req, res, ctx) {
     targets = await portalloc.listFdePreviewPorts(ctx.pool, { fdeId: session.user.id });
     if (targets.length > PREVIEW_PORT_COUNT) {
       // 平台不变式是一块 = `PREVIEW_PORT_COUNT` 行；活行超上限（历史遗留）只能显式分批签。
-      throw invalid(`本 FDE 的活行有 ${targets.length} 条，超过一次上限 ${PREVIEW_PORT_COUNT}：请显式传 allocation_ids 分批签`);
+      throw invalid(`本 FDE 的活行有 ${targets.length} 条，超过一次上限 ${PREVIEW_PORT_COUNT}：请显式传 allocation_ids 分批签`, `this FDE has ${targets.length} live rows, above the per-request limit of ${PREVIEW_PORT_COUNT}: pass allocation_ids explicitly to issue them in batches`);
     }
   }
   // 没有可签的行（admin 无 FDE / 尚未分段）：201 + 空列表（与 GET /api/me/ports 的「空列表不是 404」同口径），
