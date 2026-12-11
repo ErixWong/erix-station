@@ -333,89 +333,89 @@ Credentials land in `~/.docker/config.json`; after rotating the PAT you must log
 
 ---
 
-## 4. 账号预算语义（超额是**停跑**，不是扣费）
+## 4. Account budget semantics (going over means **usage stops**, not billing)
 
-- GitHub Free；Linux `$0.006/min`、Windows `$0.01/min`、**macOS 3-core `$0.062/min`（≈10 倍）**
-  ⇒ 所以 workflow 里**没有 matrix、没有 macos/windows runner**，这是红线。
-- **Actions 与 Packages 预算都是 `$0` 且 `Stop usage = Yes`** ⇒ 超额**不扣费而是停跑**。
-  后果：**CI 可能月中被静默停掉，界面上没有红灯**（不会失败，只是不跑）。
-  排查习惯：main 上提交后**确认 CI run 真的存在**；没有 run 就按下面的兜底人工复跑。
-- Actions 存储（artifacts + cache）与 Packages 通用配额**共享 500MB** ⇒
-  `release.yml` 的 artifact 只放一个 `images-digest.json`（<2KB，保留 14 天）；
-  `ci.yml` 不放 artifact、不开 `setup-node` 的 npm 缓存、不开 buildx `type=gha` 缓存
-  （三次 `npm ci` 热缓存共 ~3s，省这点秒数不值配额风险；真要加缓存先确认它不会把 500MB 吃穿）。
-- **兜底 = 人工在本地复跑同一套门禁**（与 `ci.yml` 步骤 ①–④ 一一对应，仓库根执行）：
+- GitHub Free; Linux `$0.006/min`, Windows `$0.01/min`, **macOS 3-core `$0.062/min` (≈10×)**
+  ⇒ that is why the workflows contain **no matrix and no macos/windows runner**; this is a red line.
+- **Both the Actions and the Packages budget are `$0` with `Stop usage = Yes`** ⇒ going over **stops usage instead of charging**.
+  Consequence: **CI can be stopped silently mid-month, with no red light in the UI** (it does not fail, it simply does not run).
+   Investigation habit: after committing to main, **confirm that a CI run really exists**; if there is no run, use the fallback manual re-run below.
+- Actions storage (artifacts + cache) and the Packages general quota **share 500MB** ⇒
+   the `release.yml` artifact carries only a single `images-digest.json` (<2KB, retained 14 days);
+   `ci.yml` uploads no artifact, does not enable `setup-node`'s npm cache, and does not enable buildx `type=gha` caching
+   (the three `npm ci` runs on a warm cache cost ~3s in total; those seconds are not worth the quota risk; if you really add caching, first confirm it will not eat through the 500MB).
+- **Fallback = rerun the same set of gates locally by hand** (maps one-to-one to steps ①–④ of `ci.yml`, run from the repository root):
 
   ```bash
-  # ① 语法保底
+  # ① syntax floor
   git ls-files -z -- '*.js' '*.mjs' | xargs -0 -n1 node --check
-  # ①′ 运行身份诊断（属主类失败先报这个）
+  # ①′ runtime identity diagnostics (report this first for ownership-type failures)
   id -u; id -g; id; uname -a
-  # ② 根单测
+  # ② root unit tests
   npm ci && npm test
-  # ③ runner 单测（别用 `node --test runner/test/`）
+  # ③ runner unit tests (do not use `node --test runner/test/`)
   ( cd runner && npm ci && node --test )
-  # ④ 前端（NODE_ENV 必须非 production）
+  # ④ frontend (NODE_ENV must not be production)
   ( cd portal/frontend && NODE_ENV=development npm ci && npm run typecheck && npm test )
   ```
 
-  镜像构建校验的本地兜底：`docker buildx build --load -t x .`（portal，`-f portal/Dockerfile`）、
-  `docker buildx build --load runner/`（FDE，本机需先按 `fde-image.mjs` 的口径传代理 + `--network=host`）、
-  `docker buildx build --load deploy/fde-proxy`。
+   Local fallback for the image build checks: `docker buildx build --load -t x .` (portal, `-f portal/Dockerfile`),
+   `docker buildx build --load runner/` (FDE; on this machine you must first pass the proxy and `--network=host` following the recipe in `fde-image.mjs`),
+   `docker buildx build --load deploy/fde-proxy`.
 
-### 4.1 真数据库测试：本地/发版前手动跑（#665 起不再静默 skip，261125 起不进 CI）
+### 4.1 Real-database tests: run by hand locally / before a release (since #665 no longer silently skipped, since 261125 not in CI)
 
-根门禁只看 `# fail`，一个静默 skip 的真库腿与一个通过的 job 同色——这条口径不变，
-但**执行位置改了**：261125 起不再在 CI 起 `postgres` service、不再跑步骤 ②′，
-改为本地或发版前手动 `npm run check:ci-legs`（需 `TEST_DATABASE_URL`）。
-它仍然对「必须真跑清单」逐条真跑并断言 `# skipped == 0` 且 `pass` 达到期望；
-没有 `TEST_DATABASE_URL` 时明确点名「这几条腿这次没跑」并 rc=1（不静默）。
+The root gate only looks at `# fail`; a real-database leg that is silently skipped is the same colour as a passing job — that rule is unchanged,
+but **where it runs changed**: since 261125 CI no longer starts a `postgres` service and no longer runs step ②′,
+instead run `npm run check:ci-legs` by hand locally or before a release (requires `TEST_DATABASE_URL`).
+It still really runs every entry of the "must really run" list and asserts `# skipped == 0` and that `pass` reaches the expected count;
+when `TEST_DATABASE_URL` is absent it names explicitly "these legs did not run this time" and exits rc=1 (never silently).
 
-当前接进来的**三条**（只加 service，不新开 job、不用 matrix、不加 Playwright）：
+The **three** currently wired in (only add a service; no new job, no matrix, no Playwright):
 
-- `portal/test/migrate-fresh-db.test.js`——空库 → baseline → bootstrap → 全部增量迁移，5 条；
-  bootstrap 会 `CREATE ROLE`、pg-fixture 会 `CREATE DATABASE` ⇒ service 账号必须超级用户。
-- `npm run test:integration:prompts`（`portal/integration/platform-prompts-db.mjs`）——写侧真
-  SQL 执行 + 种行（`FOR UPDATE` 只能锁已存在的行），7 条；在注入库里 `CREATE SCHEMA`。
-- `portal/test/api-tokens-db.test.js`——#736 的 API 令牌真库腿（`revoked` 谓词、`last_used_at` 窗、
-  `ON CONFLICT`）。本文此前只列两条 ⇒ 是 `check:doc-impl` 的腿名比对抓出来的（豁免账随之注销）。
+- `portal/test/migrate-fresh-db.test.js` — empty database → baseline → bootstrap → all incremental migrations, 5 cases;
+  bootstrap performs a `CREATE ROLE` and pg-fixture performs a `CREATE DATABASE` ⇒ the service account must be a superuser.
+- `npm run test:integration:prompts` (`portal/integration/platform-prompts-db.mjs`) — the write side really executes
+  the SQL and seeds rows (`FOR UPDATE` can only lock rows that already exist), 7 cases; runs `CREATE SCHEMA` inside the injected database.
+- `portal/test/api-tokens-db.test.js` — #736's real-database leg for API tokens (the `revoked` predicate, the `last_used_at` window,
+  `ON CONFLICT`). This document previously listed only two legs ⇒ the third was caught by `check:doc-impl`'s leg-name comparison (the exemption ledger entry was cancelled accordingly).
 
-**曾经在这里、现在不在的第四条（#777 A6 注销退役标注）**：`prune-checkpoints-db` —— `0034-prune-stale-run-checkpoints.sql`
-当初配的真库腿。它的**判据对象已经整体没了**：`run_checkpoints` 表由迁移 `0041-retire-run-checkpoints.sql:49` 一句
-`DROP TABLE IF EXISTS public.run_checkpoints` 撤掉（run snapshot 竖切随 erix-agent 0.33.0 退役，issue #640），
-配套的那个测试文件也随 #640 的 M4 清理整文件删除。现查判据：`ls portal/test | grep -c prune` ⇒ **`0`**
-（本文不拼全路径：上面的腿名比对把「文中出现的 `portal/test/*.test.js`」当作「该文件必须存在」来校，
-把已删的文件名写回去只会当场制造一条红）。⚠ **别照抄回来**：`0034` 那条迁移文件仍在链路里且**不许改一字节**
-（已应用迁移改一字节 = 现存库全部拒绝启动，见 `0041` 头注释），但它剪的那张表已经不在了 ⇒ 那条腿无物可剪。
+**The fourth one that used to be here and is not anymore (#777 A6 deregistration / retirement note)**: `prune-checkpoints-db` — the real-database leg
+ originally configured for `0034-prune-stale-run-checkpoints.sql`. Its **judgement target is gone as a whole**: the `run_checkpoints` table was dropped by migration
+ `0041-retire-run-checkpoints.sql:49` with a single `DROP TABLE IF EXISTS public.run_checkpoints` (the run snapshot vertical slice retired along with erix-agent 0.33.0, issue #640),
+ and the matching test file was deleted in full during #640's M4 cleanup. Criterion checked now: `ls portal/test | grep -c prune` ⇒ **`0`**
+ (this document deliberately does not spell out the full path: the leg-name comparison above treats every `portal/test/*.test.js` appearing in the text as "that file must exist",
+ so writing a deleted file name back in would create one red on the spot). ⚠ **Do not copy it back**: the `0034` migration file is still in the chain and **must not be changed by a single byte**
+ (changing one byte of an already-applied migration = every existing database refuses to start, see the header comment of `0041`), but the table it pruned is gone ⇒ that leg has nothing left to prune.
 
-常驻「**skip 不算绿**」闸：`scripts/check-required-legs.mjs`（根脚本 `npm run check:ci-legs`，
-本地也能跑）。它对「必须真跑清单」：有 `TEST_DATABASE_URL` 时逐条真跑并断言 `# skipped
-== 0` 且真跑出 pass（skip>0 或 pass 低于期望 ⇒ 红）；没有 `TEST_DATABASE_URL` 时明确点名
-「这几条腿这次没跑」并 rc=1（不静默）。后续把其余 `test:integration:*` 接进来，只需往
-脚本的 `REQUIRED_LEGS` 加一条。
+The standing "**a skip does not count as green**" gate: `scripts/check-required-legs.mjs` (root script `npm run check:ci-legs`,
+ runnable locally too). For its "must really run" list: with `TEST_DATABASE_URL` it really runs each entry and asserts `# skipped
+ == 0` and that it really produces passes (skip>0, or pass below the expected count ⇒ red); without `TEST_DATABASE_URL` it names explicitly
+ "these legs did not run this time" and exits rc=1 (never silently). To wire in the remaining `test:integration:*` legs later, you only
+ add one entry to the script's `REQUIRED_LEGS`.
 
-**带判据的欠账：`REQUIRED_LEGS` 是手抄数组，不解析 `.github/workflows/ci.yml`**（#777 批 D4；工具未做，**不是**「已完成」）
+**Debt with a criterion: `REQUIRED_LEGS` is a hand-copied array and does not parse `.github/workflows/ci.yml`** (#777 batch D4; the tool is not built, this is **not** "already done")
 
-- **风险是什么**：闸只对自己那份清单负责。清单里写了几条、写的是哪几条，与 `ci.yml` 里**真的有没有那些步骤**，
-  现在是两个互不相干的真相源：往 `REQUIRED_LEGS` 加一条而忘在 workflow 里接上（或反向：workflow 里删了步骤而清单没动），
-  两边都不会红——本文 §4.1 上面那句「此前只列两条」就是靠 `check:doc-impl` 的**文档↔清单**比对才暴露的，
-  而「清单↔workflow」那一腿至今没有机器比对。
-- **判据（要做就按这个做；**本节写的是工具提案，今天还不能当闸开**）**：从 `.github/workflows/ci.yml` 解析出全部 `run:` 步骤里出现的**直接命令**集合（至少认三种形态：`npm run test:integration:*`、`node --test <路径>`、`npm run check:ci-legs`），与 `REQUIRED_LEGS` 的 `id`/`argv` 归一后比对；**目标腿的「直接命令」缺任意一条即 rc=1** 并点名缺哪条、在哪一边。
-  - **口径必须先定死两件事，否则一上就满屏假红**：① **算不算间接执行**——`npm test` 会间接跑到许多测试，但**不算**目标腿的直接命令；② **「合法缺席清单」放在哪**——必须是**同一个文件里带理由的具名清单**（例如 `REQUIRED_LEGS` 上加 `absentInCi: <一句话理由>`），不许用「文档里某处说过它不在 CI」这种要人肉对齐的说法。
-- **今天跑这条判据会得什么**（别把「红」误读成回归）：`REQUIRED_LEGS` 3 条，`ci.yml` 的 `run:` 步骤里**一条都没有**
-  （现验两路：`grep -n 'npm run\|node --test' .github/workflows/ci.yml` ⇒ 只有注释行与 `npm test`；**另一路独立 YAML 解析** ⇒ workflow 里 **7 条 `run:` 步骤**、`REQUIRED_LEGS` **3 条**、三条目标腿的**直接命令命中 0 条**（缺的正是 `migrate-fresh-db`、`test:integration:prompts`、`api-tokens-db`）；闸本体 261125 起就不进 CI）
-  ⇒ **差集非空是预期**，所以解析器要带「合法缺席清单」（本文 §4.1 已声明「本腿不在 CI」的那些腿必须写进那份清单），
-  否则一上就满屏假红。这也是为什么它是**工具**而不是今天能直接开的闸。
-- **本单刻意没动它**：那是个解析器（要读 YAML、要定归一口径），不是闸本体；混进本单会让「文档纠偏」的 diff 里跳出一段工具代码。
-  另单做（入口就在本节：`scripts/check-required-legs.mjs` + `.github/workflows/ci.yml`）。
+- **What is the risk**: the gate is accountable only for its own list. How many entries the list holds and which ones they are,
+  versus whether those steps **really exist** in `ci.yml`, are currently two unrelated sources of truth: adding an entry to `REQUIRED_LEGS` while forgetting to wire it up in the workflow (or the reverse: deleting a step in the workflow while the list stays put),
+  turns nothing red — the sentence above in §4.1, "this document previously listed only two legs", surfaced only thanks to `check:doc-impl`'s **document ↔ list** comparison,
+  while the "list ↔ workflow" leg has no machine comparison to this day.
+- **The criterion (if you build it, build it this way; **what this section writes is a tool proposal — today it must not be switched on as a gate**)**: parse from `.github/workflows/ci.yml` the set of **direct commands** appearing in all `run:` steps (recognise at least three shapes: `npm run test:integration:*`, `node --test <path>`, `npm run check:ci-legs`), normalise them against the `id`/`argv` of `REQUIRED_LEGS`, then compare; **if any single "direct command" of a target leg is missing, rc=1**, naming which entry is missing and on which side.
+  - **Two things must be nailed down first, otherwise it is all false red the moment it ships**: ① **does indirect execution count** — `npm test` transitively runs many tests, but those do **not** count as a target leg's direct command; ② **where the "legitimately absent list" lives** — it must be a **named list carrying reasons, inside the same file** (for example add `absentInCi: <one-sentence reason>` on `REQUIRED_LEGS`); wording like "somewhere the document says it is not in CI", which needs human alignment, is not allowed.
+- **What running this criterion today would give** (do not misread a red as a regression): `REQUIRED_LEGS` has 3 entries, and the `run:` steps of `ci.yml` contain **none of them**
+  (verified right now via two routes: `grep -n 'npm run\|node --test' .github/workflows/ci.yml` ⇒ only comment lines and `npm test`; **an independent YAML parse as the second route** ⇒ the workflow has **7 `run:` steps**, `REQUIRED_LEGS` has **3 entries**, and the three target legs' **direct commands hit 0** (the missing ones are exactly `migrate-fresh-db`, `test:integration:prompts`, `api-tokens-db`); the gate itself has been out of CI since 261125)
+  ⇒ **a non-empty difference is expected**, which is why the parser must ship with a "legitimately absent list" (every leg that §4.1 of this document already declares as "not in CI" must be written into that list),
+  otherwise it is all false red the moment it ships. This is also why it is a **tool** rather than a gate that can simply be switched on today.
+- **This ticket deliberately left it alone**: that thing is a parser (it must read YAML and settle the normalisation rules), not the gate itself; mixing it into this ticket would make a chunk of tool code jump out of a diff whose job is document correction.
+  Do it in a separate ticket (the entry point is in this very section: `scripts/check-required-legs.mjs` + `.github/workflows/ci.yml`).
 
-**新增分钟（本地实测，非估算）**：**前两条**腿墙钟 `migrate-fresh-db` **17.8s** +
-`test:integration:prompts` **1.6s** ≈ **19s**（**前两条**的合计；第三条 `api-tokens-db` 的墙钟本文没实测，
-别把这句当三条合计；含 node/npm 启动；`pg-fixture` 建库 5 次都算在
-migrate 那 17.8s 内，prompts 腿 0 次建库只建 schema）。再加 `postgres:16` service 容器拉起
-+ `pg_isready` 健康等待（Actions runner 上该镜像很小，量级几秒到十几秒）。合计**新增约
-0.5～1 分钟**，叠在现量 2m6s～2m34s（见 §1 现价块）之上约 3 分钟，仍在 `timeout-minutes:
-20` 与 3-5 分钟口径内。若 service 拉起变慢或腿变多逼近上限，按 §4「停跑没有红灯」习惯处理。
+**Newly added minutes (measured locally, not estimated)**: the wall clock of the **first two** legs is `migrate-fresh-db` **17.8s** +
+`test:integration:prompts` **1.6s** ≈ **19s** (the sum of the **first two**; the wall clock of the third leg, `api-tokens-db`, was not measured by this document,
+ so do not read this sentence as the sum of all three; it includes node/npm startup; the 5 `pg-fixture` database creations are all counted inside
+ those 17.8s of the migrate leg; the prompts leg creates 0 databases and only creates a schema). On top of that comes starting the `postgres:16` service container
+ + the `pg_isready` health wait (that image is small on an Actions runner, on the order of a few seconds to a dozen seconds). In total **about 0.5–1 minute added**,
+ stacked on top of the current volume of 2m6s–2m34s (see the current-price block in §1) that is about 3 minutes, still inside `timeout-minutes:
+ 20` and the 3–5 minute rule. If the service starts more slowly or the legs multiply and approach the ceiling, handle it with the §4 habit "stopping has no red light".
 
 ---
 
