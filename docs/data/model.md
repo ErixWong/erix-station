@@ -1061,33 +1061,33 @@ Primary key: `PRIMARY KEY (transcript_key, dedup_key)`.
 **Who writes, who reads**: write = `portal/src/transcript-store.js` (persisting engine recovery rows); read = during recovery replay, the same module reads them in `append_seq` order.
 
 
-### 1.49 `session_coach` — 会话级教练状态（issue #974，migration 0051）
+### 1.49 `session_coach` — session-level coach state (issue #974, migration 0051)
 
-**用途**：进度教练（会话空闲时让独立判官看一眼「还差什么」，还差就把下一步投回会话）的会话级状态。**一行一会话，且只在用户第一次打开开关时创建**——**没有行 ⇒ 所有读侧按「关」处理**。形状照 `queued_inputs`。与 `chat_sessions` 分表：baseline 冻结，且教练是**可选状态**而非会话固有属性。设计见 `docs/design/coach.md` §3。
+**Purpose**: session-level state for the progress coach (when a session is idle, an independent judge takes one look at "what is still missing", and if something is, the next step is posted back into the session). **One row per session, created only when the user turns the switch on for the first time** — **no row ⇒ every read side treats it as "off"**. The shape follows `queued_inputs`. It is a separate table from `chat_sessions`: the baseline is frozen, and the coach is **optional state rather than an inherent session attribute**. Design: `docs/design/coach.md` §3.
 
-**关键字段语义**：
+**Key field semantics**:
 
-- `enabled` / `disabled_reason`：`CHECK ((enabled) = (disabled_reason IS NULL))`——开 ⇒ 必无原因、关 ⇒ 必有原因；「既没开又没原因」的初始态不可表示。
-- `interval_ms`：基础间隔（毫秒），`CHECK` 限 5 分钟 … 4 小时；生效间隔由纯逻辑层 `effectiveIntervalMs` 按退避翻倍，封顶 4×。
-- `nudge_count`：连续 `CONTINUE` 计数（退避与「连续 6 次升级」都用它）；`fail_count`：连续「判定/投递失败」计数（任一成功判定归零）。
-- **四个时间戳是四件事，不可混用**：`ticked_at`=调度水位线（循环最近一次**评估**，每拍都写，健康判定看它）；`checked_at`=判定水位线（最近一次**成功判出结果**，别拿它判健康）；`nudged_at`=最后一次真的投了督促；`judging_at`=单飞租约（判定在飞，TTL 5 分钟）。
-- `nudged_day` / `nudged_day_count`：会话当日**实际投递**计数（UTC+8 的桶）；日上限会话 20 / 用户 60，超了停到明天、**不关**。
-- `last_verdict` / `last_advice` / `last_error`：最近一次判定结果、那一句建议（≤500 字）、失败的一句话（面板可见，不许静默）。
+- `enabled` / `disabled_reason`: `CHECK ((enabled) = (disabled_reason IS NULL))` — on ⇒ there must be no reason, off ⇒ there must be one; the initial state "neither on nor with a reason" is unrepresentable.
+- `interval_ms`: the base interval in milliseconds, `CHECK`-bounded to 5 minutes … 4 hours; the effective interval is doubled per backoff by the pure-logic layer `effectiveIntervalMs`, capped at 4×.
+- `nudge_count`: the consecutive-`CONTINUE` counter (used by both the backoff and the "6 in a row ⇒ escalate" rule); `fail_count`: the consecutive "judgment/delivery failure" counter (any successful judgment resets it to zero).
+- **the four timestamps are four different things and must not be conflated**: `ticked_at` = the scheduling watermark (the loop's latest **evaluation**, written on every tick; health is judged by it); `checked_at` = the judgment watermark (the last time a judgment **succeeded with a verdict**; never judge health by it); `nudged_at` = the last time a nudge was actually delivered; `judging_at` = the single-flight lease (a judgment in flight, TTL 5 minutes).
+- `nudged_day` / `nudged_day_count`: the session's **actually delivered** nudge count for the day (a UTC+8 bucket); the daily caps are 20 per session / 60 per user — over the cap it pauses until tomorrow and **does not turn off**.
+- `last_verdict` / `last_advice` / `last_error`: the latest judgment verdict, that one advice sentence (≤500 characters), and a one-line failure message (visible in the panel; silence is not allowed).
 
-**值域 / 状态机**：
+**Value domain / state machine**:
 
-- `last_verdict` ∈ (`done` / `continue` / `blocked` / `unclassified`)；`unclassified` = 判官输出无法机械解析（协议行缺失）。
-- `disabled_reason` ∈ (`user_off` / `done` / `blocked` / `escalated` / `user_stop` / `degraded` / `archived`)：分别为「用户手动关 / 判 DONE 自动关 / 判 BLOCKED 自动关 / 连续 6 次升级自动关 / 用户按停止 / 判定不可用自动关 / 会话归档顺手关」。开关态转换由应用层执行，DB 层用上述两个 CHECK + `enabled⟺disabled_reason IS NULL` 限定合法组合。
-- 派生的对外 `state`（`off` / `done` / `blocked` / `escalated` / `user_stop` / `archived` / `degraded` / `checking` / `waiting` / `due`）不落库，由 `portal/src/coach.js#deriveCoachState` 按设计稿 §11 优先级派生（面板与 API 都读它）。
+- `last_verdict` ∈ (`done` / `continue` / `blocked` / `unclassified`); `unclassified` = the judge's output could not be parsed mechanically (the protocol line is missing).
+- `disabled_reason` ∈ (`user_off` / `done` / `blocked` / `escalated` / `user_stop` / `degraded` / `archived`): respectively "user turned it off manually / auto-off after a DONE verdict / auto-off after a BLOCKED verdict / auto-off after escalating 6 in a row / the user pressed stop / auto-off because judging is unavailable / turned off in passing when the session was archived". On/off transitions are executed by the application layer; the DB layer confines the combinations to legal ones with the two CHECKs above plus `enabled⟺disabled_reason IS NULL`.
+- the derived outward-facing `state` (`off` / `done` / `blocked` / `escalated` / `user_stop` / `archived` / `degraded` / `checking` / `waiting` / `due`) is not persisted; it is derived by `portal/src/coach.js#deriveCoachState` per the priority order of design doc §11 (both the panel and the API read it).
 
-**谁写谁读**：写 = `portal/src/coach.js` 的循环与 `PUT`/`check` 路由（S2/S3 接线；本表首次武装由用户开开关时 INSERT）；读 = 教练循环候选查询（`enabled` 部分索引 `session_coach_enabled_idx`）、面板状态派生、以及 §11 的唯一派生函数。
+**Who writes, who reads**: write = the loop in `portal/src/coach.js` plus the `PUT`/`check` routes (S2/S3 wiring; this table's first arming is an INSERT when the user turns the switch on); read = the coach loop's candidate query (the `enabled` partial index `session_coach_enabled_idx`), panel state derivation, and §11's single derivation function.
 
 
 ---
 
-## 2. 状态机
+## 2. State machines
 
-> 验收锚点：**每个状态都列出产生方与消费方**。转换由应用层执行，DB 层用 CHECK 限定取值集合；「非法转换」的强制在应用层（portal / runner 各自只写自己负责的转换，见各表「写入方」）。
+> Acceptance anchor: **every state lists its producer and its consumer**. Transitions are executed by the application layer, and the DB layer confines the value set with CHECKs; "illegal transition" enforcement lives in the application layer (portal / runner each write only the transitions they own, see each table's "who writes").
 
 ### 2.1 `runs.status`
 
