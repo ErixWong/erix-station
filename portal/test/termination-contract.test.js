@@ -136,7 +136,8 @@ test('文档写明 schema.sql 注释不作真值来源（baseline 冻结，方�
     'docs/data/model.md（英文正文）必须有对应英文口径');
   assert.match(modelZh, /baseline 冻结/,
     'docs/data/model.zh.md 必须保留 baseline 冻结');
-  assert.match(model, /baseline 冻结/);
+  // #1027：正文已转英文，中文口径由同文件对镜像的断言守
+  assert.match(model, /the baseline is frozen/);
   assert.match(model, /refusing to start/);
   // 红线本身：schema.sql 里那段历史注释（v0.3.5 + reflection_stop）必须还在，说明它没被改过
   const schema = fs.readFileSync(path.join(ROOT, 'docs/data/schema.sql'), 'utf8');
