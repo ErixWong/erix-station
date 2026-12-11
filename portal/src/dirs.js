@@ -27,6 +27,20 @@ export class DirError extends Error {
 }
 
 /**
+ * #1031：`notFoundHint` 的中文侧映射。既有调用点传的仍是英文词（'path' / 'directory' / 'file'，
+ * 默认值见 `resolveJailedRoot` / `resolveJailedFile` / `resolveJailedDir`），中文 message 需要同口径的
+ * 中文词 + '不存在'；英文腿仍用原串 `${notFoundHint} not found`（与既有英文文案逐字一致）。
+ * 未知 hint 回落原词（不静默丢文案）。
+ */
+const NOT_FOUND_HINT_ZH = { path: '路径', directory: '目录', file: '文件' };
+
+/** 目录面 404 的单一出口（#1031：文案双语；两处 `${notFoundHint} not found` 收在一处）。 */
+function notFoundDirError(notFoundHint, options = {}) {
+  const zh = NOT_FOUND_HINT_ZH[notFoundHint] ?? notFoundHint;
+  return new DirError('not_found', `${zh}不存在`, { ...options, en: `${notFoundHint} not found` });
+}
+
+/**
  * 目录名自身防护：readdir 不可能产出 /，但仍防御性拒绝 . / ..（路径穿越红线）。
  */
 function isSafeDirName(name) {
@@ -130,6 +144,7 @@ function resolveJailedRoot({
     throw new DirError(err.code ?? 'validation_failed', err.message, {
       httpStatus: err.httpStatus ?? 400,
       details: err.details,
+      en: err.en,
     });
   }
   const name = CWD_RE.exec(safeCwd)[1];
@@ -141,12 +156,12 @@ function resolveJailedRoot({
     rootSt = fs.lstatSync(root);
   } catch (err) {
     if (err?.code === 'ENOENT') {
-      throw new DirError('not_found', 'directory not found', { httpStatus: 404 });
+      throw new DirError('not_found', '目录不存在', { httpStatus: 404, en: 'directory not found' });
     }
     throw err;
   }
   if (rootSt.isSymbolicLink() || !rootSt.isDirectory()) {
-    throw new DirError('not_found', 'directory not found', { httpStatus: 404 });
+    throw new DirError('not_found', '目录不存在', { httpStatus: 404, en: 'directory not found' });
   }
 
   // `resolveJailedFile` 的特判（必须指向具体文件，不接受 '.' / 空）：位置与原实现逐字对齐（根校验之后）。
@@ -172,7 +187,7 @@ function resolveJailedRoot({
         st = fs.lstatSync(cur);
       } catch (err) {
         if (err?.code === 'ENOENT') {
-          throw new DirError('not_found', `${notFoundHint} not found`, { httpStatus: 404 });
+          throw notFoundDirError(notFoundHint, { httpStatus: 404 });
         }
         throw err;
       }
@@ -272,12 +287,12 @@ export function resolveJailedUnderProjects({ userSpaceRoot, fdeName, relPath = '
     rootSt = fs.lstatSync(root);
   } catch (err) {
     if (err?.code === 'ENOENT') {
-      throw new DirError('not_found', 'directory not found', { httpStatus: 404 });
+      throw new DirError('not_found', '目录不存在', { httpStatus: 404, en: 'directory not found' });
     }
     throw err;
   }
   if (rootSt.isSymbolicLink() || !rootSt.isDirectory()) {
-    throw new DirError('not_found', 'directory not found', { httpStatus: 404 });
+    throw new DirError('not_found', '目录不存在', { httpStatus: 404, en: 'directory not found' });
   }
 
   // `..` 会被 `path.resolve` **词法消除**（`a/../b` → `b`），下面那次 containment
@@ -315,8 +330,8 @@ export function resolveJailedUnderProjects({ userSpaceRoot, fdeName, relPath = '
       } catch (err) {
         if (err?.code === 'ENOENT') {
           // 与下面两条同形带 `details.field`：这是「路径」这一格的错，不是整页的错。
-          throw new DirError('not_found', 'path not found', {
-            httpStatus: 404, details: { field: 'path' },
+          throw new DirError('not_found', '路径不存在', {
+            httpStatus: 404, details: { field: 'path' }, en: 'path not found',
           });
         }
         throw err;
@@ -450,7 +465,7 @@ export function resolveJailedDir({ userSpaceRoot, fdeName, cwd, relPath = '.', n
     st = fs.lstatSync(target);
   } catch (err) {
     if (err?.code === 'ENOENT') {
-      throw new DirError('not_found', `${notFoundHint} not found`, { httpStatus: 404 });
+      throw notFoundDirError(notFoundHint, { httpStatus: 404 });
     }
     throw err;
   }
@@ -690,8 +705,8 @@ async function openVerifiedFd({ target, root } = {}) {
     fh = await fsp.open(target, 'r');
   } catch (err) {
     if (err?.code === 'ENOENT') {
-      throw new DirError('not_found', 'path not found', {
-        httpStatus: 404, details: { field: 'path' },
+      throw new DirError('not_found', '路径不存在', {
+        httpStatus: 404, details: { field: 'path' }, en: 'path not found',
       });
     }
     throw err;
@@ -703,8 +718,8 @@ async function openVerifiedFd({ target, root } = {}) {
   } catch (err) {
     await fh.close();
     if (err?.code === 'ENOENT') {
-      throw new DirError('not_found', 'path not found', {
-        httpStatus: 404, details: { field: 'path' },
+      throw new DirError('not_found', '路径不存在', {
+        httpStatus: 404, details: { field: 'path' }, en: 'path not found',
       });
     }
     throw err;
