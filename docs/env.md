@@ -79,23 +79,23 @@ The corresponding Traefik-side configuration: `certificatesResolvers.le.acme.dns
 > `tlsassets` materialises them into `dynamic/tls.yml` (generated only when both files are present; if
 > either is missing the file is deleted). `adminsecure`, the admin console entry, uses it; upload / validation / rollback are in the scope of #456. For details see [`deploy/edge-routing.md`](deploy/edge-routing.md) §5. The three rows above are kept as **an established direction that is not implemented**, not the present state.
 
-## 3. 网络可达性与出口参数
+## 3. Network reachability and egress parameters
 
-> 🕓 「平台可达性」（VPN-only / 公网可达性）为**部署期事项（P1 开发不需要）**，开发期 127.0.0.1 即可，见 §0（决策者 2026-09，issue #3 评论）。出口管控行仍为部署前置条件，与本节标注互不冲突。
+> 🕓 “Platform reachability” (VPN-only / publicly reachable) is a **deployment-time matter (not needed for P1 development)**; during development 127.0.0.1 is enough, see §0 (decision maker 2026-09, comment on issue #3). The egress control row stays a deployment precondition, which does not conflict with this section’s marking.
 
-| 参数 | 语义 | 取值来源 | 示例值 |
+| Parameter | Semantics | Where the value comes from | Example value |
 |---|---|---|---|
-| 平台可达性 | 平台是否 VPN-only / 仅内网可达：宿主机不暴露公网入口，portal 与预览域名只在内网 DNS 解析 | 决策者提供 ⚠️ | 倾向：**VPN-only**。依据：principles §3「IP 白名单作主机制」被否决项明确——「平台整体 VPN-only 时，IP 限制是网络层措施而非按人白名单」，这是正确用法 |
-| 公司出口正向代理 | 目标环境出口是否存在强制正向代理 | 目标环境探测 ⚠️（探测命令见 §9） | 未知；按「无透明代理、宿主机可直连外网」设计。若实际存在强制正向代理，会影响：① 安全团队容器出口策略的落地方式（issue #3）；② LLM 网关上游连通性。部署前必须实测确认 |
-| 出口管控（egress 策略） | **部署前置条件：安全团队须已实施容器出口策略**（决策者 2026-09，issue #3：出口管控归安全团队网络层，平台不负实施责任） | 外部依赖（安全团队）⚠️ | 需向安全团队索要/确认的事实：① 容器使用哪个网段；② 策略如何标识容器（IP / 网络名 / label）；③ 白名单内容与维护流程（npm registry / pypi / GitHub / 内网 Gitea / 镜像仓库；**LLM 域名不在白名单**——这是规格 §11 模式 C「唯一出口」的实现方式）；④ LLM 域名是否不解析；⑤ 变更/开通 SLA。平台侧提供的接口：容器网络名/命名规范（`fde-<name>`）+ 子网段 `10.200.0.0/16` 与 `10.201.0.0/16`（均保留给 FDE 网络专用；`control` 已取消，H-B 定稿 issue #5）+ 审计事件 + 「上游 LLM 只经网关」的架构事实 |
+| Platform reachability | whether the platform is VPN-only / reachable only from the internal network: the host exposes no public entry, and the portal and preview domains resolve only in internal DNS | provided by the decision maker ⚠️ | leaning: **VPN-only**. Basis: principles §3 lists among the reasons the “IP allowlist as the main mechanism” option was rejected — “when the platform as a whole is VPN-only, IP restriction is a network-layer measure rather than a per-person allowlist”; that is the correct usage |
+| Corporate egress forward proxy | whether the target environment’s egress has a mandatory forward proxy | probed on the target environment ⚠️ (probing commands in §9) | unknown; the design assumes “no transparent proxy, the host can reach the public internet directly”. If a mandatory forward proxy does exist, it affects: ① how the security team’s container egress policy is implemented (issue #3); ② connectivity of the LLM gateway upstream. It must be measured and confirmed before deployment |
+| Egress control (egress policy) | **deployment precondition: the security team must already have implemented the container egress policy** (decision maker 2026-09, issue #3: egress control belongs to the security team’s network layer; the platform bears no implementation responsibility) | external dependency (the security team) ⚠️ | the facts to request from / confirm with the security team: ① which segment the containers use; ② how the policy identifies a container (IP / network name / label); ③ the allowlist contents and the maintenance process (npm registry / pypi / GitHub / internal Gitea / image registry; **LLM domains are not on the allowlist** — that is how specification §11 mode C “the only egress” is implemented); ④ whether LLM domains are left unresolved; ⑤ the SLA for changes / enablement. What the platform side provides: container network names / the naming convention (`fde-<name>`) + the subnet ranges `10.200.0.0/16` and `10.201.0.0/16` (both reserved for FDE networks only; `control` was dropped, H-B finalised in issue #5) + audit events + the architectural fact that “the upstream LLM is reached only through the gateway” |
 
-## 4. 认证 / SSO 参数
+## 4. Authentication / SSO parameters
 
-| 参数 | 语义 | 取值来源 | 示例值 |
+| Parameter | Semantics | Where the value comes from | Example value |
 |---|---|---|---|
-| OIDC provider 事实 | issuer / client 注册方式（**不需要 group claim**：`role` 本地指派） | 决策者提供 ⚠️ | 未发现可用的公司 SSO 事实（均未实测） |
-| P1 认证方案 | portal 本地表 + `crypto.scrypt` 口令哈希（P1 骨架；argon2id 待决策者确认后按自描述哈希平滑迁移，portal §2.9.4）+ 强制 TOTP（规格 §7.1 本地 admin 通道的同一套机制）；第一个 admin 只能本地建（bootstrap） | 平台规范固定（倾向，依据 principles §4 Q3 倾向 (a)：本地账号仅破窗 + bootstrap） | 先用本地账号：在没有 IdP 事实前，P1 不阻塞于 SSO |
-| OIDC 接入 | 拿到 issuer / client 注册方式后接入（建议 P2）：JIT provisioning（按 email 建档）；**角色由平台本地指派**，不从 claim 同步（裁决 `2026-11-30`） | 平台规范固定（规格 §7.1 / D2 已定方向），接入时点取决于决策者提供事实 | 延后到 P2 |
+| OIDC provider facts | issuer / how the client is registered (**no group claim needed**: `role` is assigned locally) | provided by the decision maker ⚠️ | no usable company SSO facts found (none measured) |
+| P1 authentication scheme | portal local tables + `crypto.scrypt` password hashing (the P1 skeleton; argon2id migrates smoothly via a self-describing hash once the decision maker confirms, portal §2.9.4) + mandatory TOTP (the same mechanism as the local admin channel of specification §7.1); the first admin can only be created locally (bootstrap) | fixed by the platform specification (leaning, based on principles §4 Q3 leaning (a): local accounts for break-glass + bootstrap only) | start with local accounts: until IdP facts exist, P1 is not blocked on SSO |
+| OIDC integration | integrated once the issuer / client registration method is obtained (suggested P2): JIT provisioning (create the record by e-mail); **roles are assigned locally by the platform**, not synchronised from claims (ruling `2026-11-30`) | fixed by the platform specification (specification §7.1 / D2 have set the direction); the point of integration depends on the decision maker providing the facts | deferred to P2 |
 
 ### 4.1 邮件通道（issue #449：登录第二因素「邮箱验证码」）
 
