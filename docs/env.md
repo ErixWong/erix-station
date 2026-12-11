@@ -146,46 +146,46 @@ The corresponding Traefik-side configuration: `certificatesResolvers.le.acme.dns
 | Container → host tightening (layered firewall) | tightening split into two layers: **INPUT** (host-local services) and **DOCKER-USER** (forwarded / published traffic); the rules are generated from the **exact CIDRs** of `fde_networks` (one `/29` or `/28` per `subnet`, see topology.md §5.1); `10.200.0.0/16` and `10.201.0.0/16` are only value pools (**pool range ≠ allow range**); for details see §5.3 and topology.md §6 item 7 | fixed by the platform specification (the hardening checklist, issue #5) | see §5.3 |
 | Traefik `--api=false` | turns off the dashboard / API management plane: an FDE can reach Traefik, so leaving it on makes it a springboard (topology.md §6 item 1) | fixed by the platform specification | static configuration `api: false` |
 
-### 5.3 分层防火墙模型（容器 → 宿主收紧：INPUT + DOCKER-USER）
+### 5.3 The layered firewall model (container → host tightening: INPUT + DOCKER-USER)
 
-> 依据 topology.md §6（单一事实来源）。**评审修正**：原「只写 `DOCKER-USER` 一条链」不成立——`DOCKER-USER` 在 FORWARD 链，而**容器访问宿主本地服务走 INPUT**；publish 端口在 PREROUTING 已 DNAT（到 FORWARD 时目的地址已被改写，`-d <宿主IP>` 匹配不到）。故改为两层，规则由 `fde_networks` 的**精确 CIDR** 生成（每 `subnet` 一条，含 `/28`，见 topology.md §5.1），**不硬编码单一池**；`10.200.0.0/16` 与 `10.201.0.0/16` 仅为取值池（**池范围 ≠ 放行范围**）。
+> Based on topology.md §6 (the single source of truth). **Review correction**: the original “write only the single `DOCKER-USER` chain” does not hold — `DOCKER-USER` sits in the FORWARD chain, whereas **a container reaching a host-local service goes through INPUT**; published ports are already DNATed at PREROUTING (by the time the traffic reaches FORWARD the destination address has been rewritten, so `-d <host IP>` matches nothing). It is therefore changed to two layers, with the rules generated from the **exact CIDRs** of `fde_networks` (one per `subnet`, `/28` included, see topology.md §5.1), **with no single pool hardcoded**; `10.200.0.0/16` and `10.201.0.0/16` are only value pools (**pool range ≠ allow range**).
 
-**① INPUT 链（宿主本地服务）**：
+**① The INPUT chain (host-local services)**:
 
 ```
-# 先放行已建立连接（宿主主动发起/长连接的回包）
+# first allow already-established connections (replies to connections the host initiated itself / long-lived connections)
 -A INPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
-# 允许 FDE 子网 → 宿主 :443（Traefik，host 网络）；按 fde_networks 每块精确 CIDR 生成
+# allow FDE subnet → host :443 (Traefik, host network); generated per exact CIDR of every fde_networks block
 -A INPUT -s <FDE CIDR> -p tcp --dport 443 -j ACCEPT
-# 拒绝 FDE 子网 → 宿主其它本地端口
+# reject FDE subnet → every other host-local port
 -A INPUT -s <FDE CIDR> -j DROP
 ```
 
-（等价地可用 `-i br-fde-*` 接口匹配；用 `-s <CIDR>` 更精确、天然覆盖 `/28` 与两池。）
+(Equivalently, `-i br-fde-*` interface matching may be used; `-s <CIDR>` is more precise and covers `/28` and both pools by its nature.)
 
-**② DOCKER-USER 链（转发与 publish）**：
+**② The DOCKER-USER chain (forwarded and published traffic)**:
 
 ```
-# 先放行已建立连接（容器出网 NAT 的回包等）
+# first allow already-established connections (replies to containers’ outbound NAT traffic, etc.)
 -A DOCKER-USER -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
-# 拒绝 FDE 子网 → 其它 bridge / 宿主 publish 端口（publish 流量在 PREROUTING 已 DNAT，
-# 到 FORWARD 时目的地址已被改写，故用 conntrack DNAT 匹配，而非 -d <宿主IP>）
+# reject FDE subnet → other bridges / host published ports (published traffic is already DNATed at PREROUTING,
+# so by the time it reaches FORWARD the destination address has been rewritten; hence match with conntrack DNAT, not -d <host IP>)
 -A DOCKER-USER -s <FDE CIDR> -m conntrack --ctstate DNAT -j DROP
 ```
 
-- **不得阻断容器出网 NAT 与 DNS**：容器默认出网（MASQUERADE）与跨 bridge 直接转发已由 Docker 自身规则 / DOCKER-ISOLATION 处理；上面的规则只**额外收紧** FDE 子网的 publish/DNAT 路径，默认策略保持 RETURN（落回 Docker 规则）。容器 DNS 是 netns 内 `127.0.0.11`（Docker 内嵌 DNS），**不经宿主 INPUT**，天然不受影响；若某容器显式改用外部 resolver（如网关 `.1` 或公网 DNS），需在 INPUT 放行对应 UDP/TCP 53（否则保持 `127.0.0.11` 默认）。
-- **规则持久化**：INPUT 链**不被 Docker 管理**（Docker 只管 FORWARD/DOCKER-USER 与 NAT 链）；DOCKER-USER 链在 Docker daemon 重启时会**重建并清空自定义规则**。两者都需在 **host 重启 / docker daemon reload 后重新应用**——用 systemd unit（`After=docker.service`）或 portal reconciler 启动钩子，从 `fde_networks` 全量生成并 `iptables-restore`/逐条下发。
+- **Must not block container outbound NAT and DNS**: the containers’ default outbound path (MASQUERADE) and direct cross-bridge forwarding are already handled by Docker’s own rules / DOCKER-ISOLATION; the rules above only **additionally tighten** the publish/DNAT path of FDE subnets, and the default policy stays RETURN (falling back to Docker’s rules). Container DNS is `127.0.0.11` inside the netns (Docker’s embedded DNS) and **does not pass through the host INPUT**, so it is unaffected by nature; if a container explicitly switches to an external resolver (e.g. the gateway `.1` or public DNS), the corresponding UDP/TCP 53 must be allowed in INPUT (otherwise keep the `127.0.0.11` default).
+- **Rule persistence**: the INPUT chain is **not managed by Docker** (Docker manages only FORWARD/DOCKER-USER and the NAT chains); the DOCKER-USER chain is **rebuilt and its custom rules cleared** whenever the Docker daemon restarts. Both must be **re-applied after a host reboot / docker daemon reload** — with a systemd unit (`After=docker.service`) or a portal reconciler startup hook, generating the full rule set from `fde_networks` and applying it via `iptables-restore` / rule by rule.
 
-**验收矩阵（目标环境实测，逐项打勾）**：
+**Acceptance matrix (measured on the target environment, tick item by item)**:
 
-| 用例 | 期望 |
+| Case | Expected |
 |---|---|
-| FDE → 宿主 `:443`（Traefik） | ✅ 通 |
-| FDE → 宿主 portal / LLM 网关回环发布端口 | ❌ 拒 |
-| FDE → 宿主 publish `gitea:3000` / `mssql:1433` / `portainer:9000` | ❌ 拒 |
-| FDE → 互联网 HTTPS | 按安全团队出口策略（issue #3） |
-| FDE → DNS | ✅（netns `127.0.0.11`；外部 resolver 按上文放行 53） |
-| FDE A → FDE B | ❌（Docker 不转发跨 bridge，DOCKER-ISOLATION） |
+| FDE → host `:443` (Traefik) | ✅ passes |
+| FDE → the host’s portal / LLM gateway loopback published ports | ❌ rejected |
+| FDE → host published `gitea:3000` / `mssql:1433` / `portainer:9000` | ❌ rejected |
+| FDE → Internet HTTPS | per the security team’s egress policy (issue #3) |
+| FDE → DNS | ✅ (netns `127.0.0.11`; an external resolver needs 53 allowed per the text above) |
+| FDE A → FDE B | ❌ (Docker does not forward across bridges, DOCKER-ISOLATION) |
 
 ## 6. 路径、命名与凭据注入参数
 
