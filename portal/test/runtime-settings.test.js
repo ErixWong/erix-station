@@ -656,7 +656,8 @@ test('RS-7 P3 边界：registry 有 session.ttl_seconds + workspace.retention_da
   // P1 时这一格钉的是「registry 是空对象」；P2a 迁了第一格 ⇒ 判据改成「只迁了这一格」；
   // P3 各批逐格迁到八格；#677 Tier 2A 一次迁四个「无状态、每请求读」的认证旋钮；
   // P3 第七批迁 delegate 三格（**第一批不是热改的**，见下面钉 applyMode）
-  // ⇒ 判据改成「就这十五格，不多不少」。
+  // #677 P3 第八批迁 FDE env 七格；工单 261204-09 曾加 recall 一格、261204-12 又撤掉（策略参数不暴露）
+  // ⇒ 判据改成「就这**二十二格**，不多不少」（数字按现树实测：格数 22 / labelEn 22 / hintEn 21）。
   // 它红了的读法不变：有人顺手多迁了一格（或把热读口径弄丢了）。
   assert.deepEqual(Object.keys(RUNTIME_SETTING_REGISTRY),
     ['session.ttl_seconds', 'workspace.retention_days', 'preview.ticket_ttl_seconds',
@@ -668,9 +669,9 @@ test('RS-7 P3 边界：registry 有 session.ttl_seconds + workspace.retention_da
       'delegate.max', 'delegate.child_rounds', 'delegate.child_timeout_ms',
       'run.max_rounds', 'shell.timeout_ms', 'shell.max_timeout_ms',
       'shell.output_max_bytes', 'artifact.capture_budget_ms',
-      'mcp.config_timeout_ms', 'agentd.capacity',
-       'runner.recall_subagent_max_tool_calls'],
-    '只许迁这二十三格（#795 删了 preview.kk_base_url；#677 第八批 +7：FDE env 旋钮）');
+      'mcp.config_timeout_ms', 'agentd.capacity'],
+    '只许迁这二十二格（#795 删了 preview.kk_base_url；#677 第八批 +7：FDE env 旋钮；' +
+       '#261204-12 −1：撤掉 recall 子代理工具调用上限那格——它是策略参数，且没有到 runner 的下发线）');
   assert.ok(Object.isFrozen(RUNTIME_SETTING_REGISTRY), 'registry 必须冻结（运行期没人能塞旋钮进来）');
   const entry = RUNTIME_SETTING_REGISTRY['session.ttl_seconds'];
   assert.ok(Object.isFrozen(entry), '条目也必须冻结');
@@ -1306,7 +1307,7 @@ test('RS-16 管理台读侧 listRuntimeSettingsAdmin：source 三档如实 + 读
   const fromDb = await listRuntimeSettingsAdmin({
     pool: dbPool, config: CONFIG_ENV, env: {}, log: silentLog,
   });
-  assert.equal(fromDb.items.length, 23);
+  assert.equal(fromDb.items.length, 22);
   assert.deepEqual(Object.keys(fromDb.items[0]).sort(),
     ['applyMode', 'key', 'label', 'reason', 'source', 'updatedAt', 'updatedBy', 'value'].sort());
   assert.deepEqual(fromDb.items[0], {
@@ -1366,7 +1367,7 @@ test('RS-16 管理台读侧 listRuntimeSettingsAdmin：source 三档如实 + 读
     pool: ttlPool({ throwOnSelect: Object.assign(new Error('relation "runtime_settings" does not exist'), { code: '42P01' }) }),
     config: CONFIG_ENV, log: deadLog,
   });
-  assert.equal(dead.items.length, 23, '读失败时二十三格都要给得出来（不是只给前几格）');
+  assert.equal(dead.items.length, 22, '读失败时二十二格都要给得出来（不是只给前几格）');
   assert.equal(dead.items[0].source, 'env');
   assert.equal(dead.items[0].reason, 'read_failed');
   assert.equal(deadLog.seen.warn.length, 1, '有人在屏幕前等答案 ⇒ 读失败要 warn（不像启动路径只能 debug）');
@@ -2367,7 +2368,7 @@ test('RS-29 第二格的 hint：registry 登记了才进 DTO，没登记的那�
   // GET 两格：登记了的那格原样带出，没登记的那格**不许**出现这个键（缺席 ≠ null ≠ 空串）。
   const cfg = { workspaceRetentionDays: 30, workspaceRetentionDaysSource: 'env' };
   const list = await listRuntimeSettingsAdmin({ pool: ttlPool(), config: cfg, env: {}, log: silentLog });
-  assert.equal(list.items.length, 23);
+  assert.equal(list.items.length, 22);
   const retItem = list.items.find((i) => i.key === WORKSPACE_RETENTION_KEY);
   assert.equal(retItem.hint, WORKSPACE_RETENTION_HINT,
     'DTO 必须逐字透出 registry 那句话（前端自己另写一份 = 第二份真相）');
@@ -4194,7 +4195,7 @@ test('RS-63 Tier 2A 真库腿：保存⇒热读立即新值、删行⇒回落 en
 // 三条各钉一件事，红法都是「双语机制被改坏」：
 //   RS-64 parity：registry 里 `label` 有 ⇒ `labelEn` 必有、`hint` 有 ⇒ `hintEn` 必有；
 //                 原本没 `hint` 的那格不许凭空造 `hintEn`。
-//   RS-65 locale=en：23 条 label、22 条 hint 全出英文且**不含 CJK**。
+//   RS-65 locale=en：22 条 label、21 条 hint 全出英文且**不含 CJK**。
 //   RS-66 缺省（不传 locale）：输出与「显式 `zh-CN`」以及「当前 registry 的中文」逐字相同
 //                 （三者都出自当前实现 ⇒ 它钉的是「缺省语言不许漂成 en / 不许丢 hint 键」）。
 //   RS-67 中文原文硬编码钉子：三格 label + 一句 hint 的**中文字面量**逐字写死在本文件里，
@@ -4219,15 +4220,15 @@ test('RS-64 注册表 label/hint ⇒ labelEn/hintEn parity（有中文必有英�
       assert.ok(entry.hintEn === undefined, `${key}: 没 hint 就不该有 hintEn（否则界面凭空多一行提示）`);
     }
   }
-  assert.equal(labels, 23, '产品 registry 有 23 条 label（#677 P3 第七批 +3：delegate 三格；#677 第八批 +7：FDE env 旋钮）');
-  assert.equal(hints, 22, '产品 registry 有 22 条 hint（第一格 session.ttl_seconds 无 hint；#677 P3 第七批 +3；#677 第八批 +7）');
+  assert.equal(labels, 22, '产品 registry 有 22 条 label（#677 P3 第七批 +3：delegate 三格；#677 第八批 +7：FDE env 旋钮；#261204-12 −1：撤掉 recall 子代理工具调用上限那格）');
+  assert.equal(hints, 21, '产品 registry 有 21 条 hint（第一格 session.ttl_seconds 无 hint；#677 P3 第七批 +3；#677 第八批 +7；#261204-12 −1）');
 });
 
-test('RS-65 管理台 locale=en：15 条 label、14 条 hint 全英文且不含 CJK', async () => {
+test('RS-65 管理台 locale=en：22 条 label、21 条 hint 全英文且不含 CJK', async () => {
   const { items } = await listRuntimeSettingsAdmin({
     pool: ttlPool(), config: {}, log: silentLog, locale: 'en',
   });
-  assert.equal(items.length, 23);
+  assert.equal(items.length, 22);
   const byKey = Object.fromEntries(items.map((i) => [i.key, i]));
   for (const [key, entry] of Object.entries(RUNTIME_SETTING_REGISTRY)) {
     const item = byKey[key];

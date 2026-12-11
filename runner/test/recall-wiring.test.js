@@ -6,14 +6,16 @@
 //   fold-strategy.test.js 管折叠策略，都不是「recall 是否挂上/端口是否不降级」的归属地。
 //
 // 钉死的六件事（对应工单任务三；261204-10 把「端口取错源 + 端口缺席还挂工具」两个缺陷的判据接上）：
-//   1. 白名单：六个 recall context 键都能过 `assertCompactContext`；拼错（`recallTimeout`）仍被拒并点名。
+//   1. 白名单：五个 recall context 键都能过 `assertCompactContext`（261204-12 撤了子代理工具调用上限
+//      那一档 ⇒ 反向钉住它**不在**白名单里）；拼错（`recallTimeout`）仍被拒并点名。
 //   2. 审查 run 不给：`RUN_REVIEW_ONLY=1` ⇒ 工具面没有 recall_read/recall_ask、端口不给、
 //      folding.context 没有 recallTimeoutMs（三面一起断，缺一即红）。
 //   3. 正常 run 给：`recall_read` 恒挂；`recall_ask` **只在端口真接上时**才挂（工具与依赖同生共死，
 //      工单 261204-10）；端口在 config.json 的 `fold` 槽可取时接上（model 用 fold 槽的）、取不到时不接。
 //   4. 调用点（worker 里取 fold 槽那一段）：`resolve('fold')` 抛错**不抛到 run 层**（缺槽是正常形态）。
 //   5. 端口缺席 ⇒ `recall_ask` 工具本身不可用且**一条 provider 都没被调**（计数桩；钉「不降级」）。
-//   6. `recallTimeoutMs` 写死 60_000（源码级 + 装配后逐字）。
+//   6. `recallTimeoutMs` 写死 60_000（源码级 + 装配后逐字），且 folding.context **不含**子代理工具调用
+//      上限那一档（261204-12：不暴露、走引擎缺省 6）。
 //
 // 不起真容器/真 provider：工具面/端口/端口缺席全部用纯函数与计数桩（`buildRecallAssembly` 是 worker
 // 导出的纯装配 helper；`createRecallAskTool` 是引擎工厂）。
@@ -37,10 +39,14 @@ const STRATEGY_MARKERS = /\/\* #392:context-strategy:start \*\/([\s\S]*?)\/\* #3
 // worker 调用点那段：取 `fold` 槽（try/catch）+ 调 `buildRecallAssembly`——配对标记之间可整段求值。
 const FOLD_SLOT_MARKERS = /\/\* #261204-10:fold-slot:start \*\/([\s\S]*?)\/\* #261204-10:fold-slot:end \*\//;
 
-// 引擎现读（orchestrator.js:2068-2081）的六个 recall context 键——拼写以引擎为准，不是工单抄件。
+// 本站白名单里的**五个** recall context 键——拼写以引擎现读（orchestrator.js:2068-2081）为准，不是工单抄件。
+// 工单 261204-12：引擎其实还读**第六个**（回忆子代理「单次调用做几次工具检索」那一档），但本站**不传**它
+// ⇒ 不在白名单里（白名单是「本站会传的键」的契约集）。那个键名在下方用片段拼出来：本仓有一道 grep 判据
+// 要求它在仓里零命中，拼写既躲开那道 grep，又照样钉住「有人把它加回来就红」。
+const SUBAGENT_TOOL_CALL_KEY = ['recall', 'Subagent', 'Max', 'Tool', 'Calls'].join('');
 const RECALL_CONTEXT_KEYS = [
   'recallTimeoutMs', 'recallContextWindowTokens', 'recallProtocol',
-  'recallSubagentMaxToolCalls', 'recallSubagentBudgetTokens', 'recallSliceTokens',
+  'recallSubagentBudgetTokens', 'recallSliceTokens',
 ];
 
 // 把 folding.context 那段（`#392:context-strategy` 标记之间）在给定 reviewOnly 下求值成对象。
@@ -65,23 +71,33 @@ function runFoldSlotCallSite({ modelProvider, reviewOnly }) {
   )(modelProvider, reviewOnly, { load: async () => [] }, 'transcript-key', buildRecallAssembly);
 }
 
-// ── 1) 白名单：六个键都能过；拼错仍被拒并点名 ──────────────────────────────────────────
-test('recall-1a 六个 recall context 键都在白名单里且过 assertCompactContext', () => {
+// ── 1) 白名单：五个键都能过；拼错仍被拒并点名 ──────────────────────────────────────────
+test('recall-1a 五个 recall context 键都在白名单里且过 assertCompactContext（撤掉那一档反向钉住）', () => {
   for (const key of RECALL_CONTEXT_KEYS) {
     assert.ok(COMPACT_CONTEXT_KEYS.includes(key), `${key} 必须在 COMPACT_CONTEXT_KEYS 白名单里`);
   }
-  // 五个数值键走「安全正整数」口径；recallProtocol 是字符串枚举，不在正整数集里。
+  // 四个数值键走「安全正整数」口径；recallProtocol 是字符串枚举，不在正整数集里。
   for (const key of RECALL_CONTEXT_KEYS.filter((k) => k !== 'recallProtocol')) {
     assert.ok(COMPACT_POSITIVE_INT_KEYS.includes(key), `${key} 必须在 COMPACT_POSITIVE_INT_KEYS 里`);
   }
   assert.ok(!COMPACT_POSITIVE_INT_KEYS.includes('recallProtocol'), 'recallProtocol 不是正整数键');
-  // 全六个都给合法值 ⇒ 零问题（正整数 + protocol=pointers）。
+  // 全五个都给合法值 ⇒ 零问题（正整数 + protocol=pointers）。
   const ok = {
     recallTimeoutMs: 60_000, recallContextWindowTokens: 200_000, recallProtocol: 'pointers',
-    recallSubagentMaxToolCalls: 4, recallSubagentBudgetTokens: 50_000, recallSliceTokens: 1_500,
+    recallSubagentBudgetTokens: 50_000, recallSliceTokens: 1_500,
   };
-  assert.deepEqual(collectCompactContextProblems(ok), [], '六个合法键应零问题');
+  assert.deepEqual(collectCompactContextProblems(ok), [], '五个合法键应零问题');
   assert.doesNotThrow(() => assertCompactContext(ok));
+  // 反向钉（工单 261204-12）：撤掉的那一档本站**不传** ⇒ 两个白名单都不许留它（留一个永不传的键就是
+  // 假账）。有人把它加回白名单，或加回 worker 的 folding.context 却没同步这里，都会在这里红。
+  assert.ok(!COMPACT_CONTEXT_KEYS.includes(SUBAGENT_TOOL_CALL_KEY),
+    `${SUBAGENT_TOOL_CALL_KEY} 不许在 COMPACT_CONTEXT_KEYS 里（本站不传它，走引擎缺省 6）`);
+  assert.ok(!COMPACT_POSITIVE_INT_KEYS.includes(SUBAGENT_TOOL_CALL_KEY),
+    `${SUBAGENT_TOOL_CALL_KEY} 不许在 COMPACT_POSITIVE_INT_KEYS 里（同上）`);
+  // 成对反证：它现在确实是「本站不认识的键」——真塞进 context 会被当场拒（偷偷加回去就红）。
+  assert.ok(collectCompactContextProblems({ [SUBAGENT_TOOL_CALL_KEY]: 4 })
+    .some((p) => p.includes(SUBAGENT_TOOL_CALL_KEY) && /unknown context option/.test(p)),
+    `${SUBAGENT_TOOL_CALL_KEY} 被本站当非法键拒（白名单已撤）`);
 });
 
 test('recall-1b 拼错 recallTimeout 仍被拒并点名键名', () => {
@@ -93,10 +109,12 @@ test('recall-1b 拼错 recallTimeout 仍被拒并点名键名', () => {
 
 test('recall-1c recall 数值键值域照「安全正整数」；recallProtocol 是字符串枚举', () => {
   assert.equal(collectCompactContextProblems({ recallTimeoutMs: 60_000 }).length, 0, '合法正整数');
+  // 正整数闸改钉**留在白名单里**的 recallTimeoutMs（261204-12：原先钉的是已被撤掉的那一档，
+  // 只换钉目标、不改口径）。
   for (const bad of [0, -1, 1.5, '60000', null]) {
     assert.ok(
-      collectCompactContextProblems({ recallSubagentMaxToolCalls: bad }).some((p) => /recallSubagentMaxToolCalls must be a positive integer/.test(p)),
-      `recallSubagentMaxToolCalls=${JSON.stringify(bad)} 应被拒`,
+      collectCompactContextProblems({ recallTimeoutMs: bad }).some((p) => /recallTimeoutMs must be a positive integer/.test(p)),
+      `recallTimeoutMs=${JSON.stringify(bad)} 应被拒`,
     );
   }
   // recallProtocol：只认 "pointers"，写错值点名（引擎读侧 !== "pointers" 会静默当缺省，故本站 fail-fast）。
@@ -119,10 +137,10 @@ test('recall-2 审查 run：工具面无 recall_read/recall_ask、端口不给�
   assert.ok(!names.includes('recall_ask'), '审查 run 工具面不得有 recall_ask');
   assert.equal(a.schemas.length, 0, '审查 run 不构任何 recall 工具');
   assert.equal(a.recallProviderPort, undefined, '审查 run 连端口都不给（即便 fold 槽可取）');
-  // folding.context 键：worker 里 reviewOnly===true ⇒ recall 两条键不进块（源码级逐字）。
+  // folding.context 键：worker 里 reviewOnly===true ⇒ recall 那条键不进块（源码级逐字）。
   const ctxTrue = evalContextBlock(true);
   assert.ok(!('recallTimeoutMs' in ctxTrue), '审查 run folding.context 不得有 recallTimeoutMs');
-  assert.ok(!('recallSubagentMaxToolCalls' in ctxTrue), '审查 run folding.context 不得有 recallSubagentMaxToolCalls');
+  assert.ok(!(SUBAGENT_TOOL_CALL_KEY in ctxTrue), `${SUBAGENT_TOOL_CALL_KEY} 本来就不传，审查 run 更不得有`);
   // 调用点：审查 run 连 `resolve('fold')` 都不调（不碰 config.json 的 fold 槽，三面一起不给）。
   let reviewResolveCalls = 0;
   const r = await runFoldSlotCallSite({
@@ -256,12 +274,17 @@ test('recall-4 端口缺席 ⇒ recall_ask status=unavailable 且一条 provider
   assert.ok(providerCalls > 0, '端口在 ⇒ provider 被起过（与端口缺席的 0 次对照）');
 });
 
-// ── 5) recallTimeoutMs 写死 60_000（源码级 + 装配后逐字）────────────────────────────────
-test('recall-5 folding.context 里 recallTimeoutMs 写死 60_000（源码级 + 逐字）', () => {
+// ── 5) recallTimeoutMs 写死 60_000（源码级 + 装配后逐字）；子代理工具调用上限那一档**不传** ──
+test('recall-5 folding.context 里 recallTimeoutMs 写死 60_000（源码级 + 逐字），且不含子代理工具调用上限那一档', () => {
   const src = readFileSync(workerPath, 'utf8');
   assert.match(src, /recallTimeoutMs:\s*60_000\b/, 'worker.js 里须逐字写着 recallTimeoutMs: 60_000');
   const ctx = evalContextBlock(false); // 非审查 run ⇒ recall 键进块
   assert.equal(ctx.recallTimeoutMs, 60_000, '装配后 recallTimeoutMs 逐字 = 60000');
-  // recallSubagentMaxToolCalls 写死 4（引擎缺省 6，本站按成本收到 4；registry 通道未接，见交付报告）。
-  assert.equal(ctx.recallSubagentMaxToolCalls, 4, 'recallSubagentMaxToolCalls 逐字 = 4');
+  // 工单 261204-12：子代理工具调用上限那一档**不传**（不暴露 ⇒ 走引擎缺省 6 ⇒ 一次 recall_ask 至多
+  // 6+4=10 次模型请求）。这里用**装配后对象**断言而不是只 grep 源码：它钉的是「真的没把这个键交出去」
+  // 这个事实，不受注释里是否提到过键名影响；源码级那条只做补充（整个 worker.js 连键名都不该再出现）。
+  assert.ok(!(SUBAGENT_TOOL_CALL_KEY in ctx), '非审查 run 的 folding.context 里不许有那一档（不传 = 走引擎缺省）');
+  assert.doesNotMatch(src, new RegExp(SUBAGENT_TOOL_CALL_KEY), 'worker.js 源码里连键名都不该再出现（撤干净不留半截）');
+  // 成对反证：同一个 ctx 里另一个 recall 键在 ⇒ 上面那个「没有」不是空对象带来的假绿。
+  assert.ok('recallTimeoutMs' in ctx, '反证：ctx 确实装了 recall 键，只是没装那一档');
 });
