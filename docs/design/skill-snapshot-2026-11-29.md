@@ -1,5 +1,7 @@
 # 平台技能快照与回滚（issue #946 阶段1–3）
 
+> **Living reference, written 2026-11-29 · Chinese only.** The model, the user ruling and the migration rules on this page are current — this is the owning page for platform skill snapshots and rollback (#946). What is dated: versions, image digests, container/counts and the "what was verified that day" statements, which are values of 2026-11-29. The packaging surface is described in [`capability-market.md`](capability-market.md).
+
 > 定位：把「技能」从**镜像里的一份 + 用户空间可写**改成**平台持有、按 FDE 授权物化的只读快照**。
 > 用户裁决：**只允许平台审核发布的技能**——关掉 `~/.erix/skills` 与项目 `<cwd>/.erix/skills` 两条
 > 用户可写通道。本文是该模型的单一说明；`capability-market.md` 讲市场契约，本文讲**落点与版本**。

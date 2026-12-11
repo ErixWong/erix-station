@@ -12,7 +12,8 @@ import path from 'node:path';
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const CLI = path.join(ROOT, 'scripts', 'check-doc-lang-pairs.mjs');
 
-/** 白名单（真仓库）：与脚本里的常量保持一致（#1026 起含 AGENTS.md；#1027 第一批加进三份活文档）——改名绕过会同时被 missing-* 抓到。 */
+/** 白名单（真仓库）：与脚本里的常量保持一致（#1026 起含 AGENTS.md；#1027 加三份活文档；#1029 加运维方法页）——
+ *  白名单加一条这里必须同步一条，否则夹具绿例与真仓库会分叉。 */
 const WHITELIST = [
   'README.md',
   'docs/README.md',
@@ -20,6 +21,7 @@ const WHITELIST = [
   'docs/deploy/edge-routing.md',
   'docs/design/principles.md',
   'docs/ops/ci-release.md',
+  'docs/ops/ledger-brick-inspection.md',
 ];
 
 function runRepo() {
@@ -53,6 +55,11 @@ const GREEN_FILES = {
   'docs/design/principles.zh.md': '# 设计原理（中文）\n\n> **语言：** [English](principles.md) · 简体中文\n\n正文。\n',
   'docs/ops/ci-release.md': '# CI and GHCR release (English)\n\n> **Language:** English · [简体中文](ci-release.zh.md)\n\nBody.\n',
   'docs/ops/ci-release.zh.md': '# CI 与 GHCR 发布（中文）\n\n> **语言：** [English](ci-release.md) · 简体中文\n\n正文。\n',
+  // #1029：子目录里的语言对——夹具必须跟着白名单走，否则白名单加一条就把绿例拉成 missing-*。
+  'docs/ops/ledger-brick-inspection.md':
+    '# English\n\n> **Language:** English · [简体中文](ledger-brick-inspection.zh.md)\n\nBody.\n',
+  'docs/ops/ledger-brick-inspection.zh.md':
+    '# 中文\n\n> **语言：** [English](ledger-brick-inspection.md) · 简体中文\n\n正文。\n',
 };
 
 /** @param {{ files?: Record<string, string> }} [spec] */

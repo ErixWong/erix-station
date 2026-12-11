@@ -54,6 +54,14 @@ export function isMarkdownName(name: string): boolean {
   return /\.(md|markdown)$/i.test(String(name ?? ''));
 }
 
+/**
+ * 文件名是否分隔符表格（.csv / .tsv）——modal 把它从纯文本分支分流到表格渲染（#1030 A2）。
+ * 只影响 modal 的渲染选择，不改 previewChannel（csv/tsv 仍走 native-json，不新增通道）。
+ */
+export function isDelimitedName(name: string): boolean {
+  return /\.(csv|tsv)$/i.test(String(name ?? ''));
+}
+
 /** 扩展名 → 预览通道。清单外一律 other（不猜）。 */
 export function previewChannel(path: string): PreviewChannel {
   const ext = extOf(path);

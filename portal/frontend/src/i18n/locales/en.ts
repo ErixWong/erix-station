@@ -145,8 +145,6 @@ export const en = {
     whoNoFde: '{login} ({role})',
     cwdCopyTitle: '{cwd} (click to copy)',
     toLatest: '↓ Latest',
-    // issue #595: header entry to the capability market (views/MarketView.vue, route #/market).
-    marketEntry: 'Market',
     resizeSidebar: 'Resize sidebar',
     // issue #816 step 3+6: fold bar / expand panel / right rail. Chrome text lives here; the range
     // (「第 7–12 轮」) and the headline half are **data-derived** strings in lib/foldIndex — one spelling
@@ -712,6 +710,17 @@ export const en = {
     zipEmpty: 'Empty archive',
     zipSize: 'Size',
     zipDate: 'Date',
+    // #1030 A1: source-view degrade hint (file too large, or no grammar for the language ⇒
+    // fall back to plain text, line numbers still kept).
+    tooManyLines: 'Too many lines: line numbers and highlighting are off (plain text only)',
+    highlightDegraded: 'Too large, or no syntax highlighting for this language; shown as plain text (line numbers kept).',
+    // #1030 A2: over-row hint and empty-table copy for the CSV/TSV table preview.
+    tableTruncated: 'Showing the first {shown} of {total} rows',
+    tableColsTruncated: 'Too many columns; showing the first {max} only',
+    tableEmpty: 'Empty table',
+    // #1030 A3: Markdown preview/source two-state toggle labels.
+    // Stable toggle name + aria-pressed for state (#1033 review).
+    modeSource: 'Source',
   },
   // Preview port panels (issue #246 delivery ②, ticket B: workbench section + admin FDE pane).
   // Contract red line (portal.md §4.7a): `active` only means “the first credential was admitted” ⇒
@@ -1911,7 +1920,7 @@ export const en = {
       providerLabel: 'Provider',
       virtualKeyLabel: 'Current virtual key:',
       mainModelLabel: 'Main model',
-      mainModelCapabilities: 'text · tool_calling',
+      mainModelCapabilities: 'text / vision · tool_calling',
       embeddingLabel: 'Embedding (optional)',
       visionLabel: 'Vision (optional)',
       notConfigured: '(not configured)',
@@ -2307,33 +2316,8 @@ export const en = {
   // ⚠ Raw enum values (`quiet_hours`, …) never reach the UI: the human mapping lives in
   // `lib/macroView.ts` (`skipMessageKey` / `verdictMessageKey`).
   macro: {
-    title: 'Watch log',
     loading: 'Loading…',
     loadFailed: 'Failed to load',
-    retry: 'Retry',
-    chip: {
-      enabled: 'Automation · {count} on',
-      none: 'Automation · none on',
-    },
-    config: {
-      title: 'Configure ▾',
-      intro: 'Checking a box applies immediately — no save button; runs already triggered are not rolled back.',
-      userScopeHint: 'Set up by an admin (user level, not subscribed per session)',
-      userScopeEnable: 'Enable',
-      userScopeEnabled: 'Enabled',
-      userScopeCancel: 'Unsubscribe',
-      userScopeChooseDir: 'Choose a directory to run in',
-    },
-    card: {
-      enabledCount: '{count} enabled',
-      lastEvaluated: 'last evaluated {at}',
-      notEvaluated: 'not evaluated yet',
-    },
-    health: {
-      stale: '⚠ last evaluation was {minutes} min ago, expected every {everySeconds}s (stale after {staleAfterSeconds}s) · macros may not be firing',
-      neverEvaluated: '⚠ these templates have never been evaluated · macros may not be firing',
-      nextStep: 'If it keeps not refreshing, ask an admin to check the executor.',
-    },
     filter: {
       template: 'Template',
       verdict: 'Verdict',
@@ -2407,28 +2391,6 @@ export const en = {
       at: 'Time',
       cwd: 'Directory',
       task: 'Task description',
-    },
-    action: {
-      regenerate: 'Regenerate',
-      stopRun: 'Stop run',
-      openSettings: 'Open settings',
-      refresh: 'Refresh',
-      close: 'Close',
-      back: 'Back',
-    },
-    detail: {
-      depth: 'depth {depth}',
-      noAction: 'Executed',
-    },
-    // `07` §15: per-run numbers are measured, the summary is marked as an estimate and collapsed by
-    // default; with no confirmed unit price we show tokens only and never a currency amount.
-    cost: {
-      tokens: 'tokens',
-      monthly: 'This month',
-      triggers: '{count} triggers in this session',
-      unknown: 'usage unknown',
-      estimateToggle: 'Estimate details',
-      estimateHint: 'estimate (unit price comes from the pricing config and may be off)',
     },
     // Business empty states per `07` §17.2 (technical states use `loading` / `loadFailed`).
     empty: {
@@ -2538,10 +2500,5 @@ export const en = {
     coachBlocked: 'Progress coach: stuck',
     coachEscalated: 'Progress coach: nudges hit the limit',
     coachDegraded: 'Progress coach: judging unavailable',
-  },
-  // `07` §21.4: a separate collapsed "Automation" group in the sidebar; sessions inside are read-only.
-  macroSidebar: {
-    group: 'Automation',
-    readOnlyHint: 'Macro sessions are read-only — you cannot send messages here',
   },
 } as const satisfies MessageSchema;

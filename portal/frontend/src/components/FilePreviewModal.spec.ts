@@ -7,7 +7,7 @@
 //   jsdom 没有 canvas/layout，真库渲染不在单测里跑）。
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { flushPromises, mount } from '@vue/test-utils';
-import { h } from 'vue';
+import { h, nextTick } from 'vue';
 import FilePreviewModal from './FilePreviewModal.vue';
 import { i18n, setLocale } from '../i18n';
 
@@ -44,11 +44,34 @@ function okFile(kind: 'text' | 'image', data: string, name = 'note.txt') {
   return jsonResponse(200, { name, path: `sub/${name}`, kind, data });
 }
 
-/** 真实推进 macrotask（jsdom Response.json）后再冲刷微任务。 */
+/** 真实推进 macrotask（jsdom Response.json）后再冲刷微任务，并再等一轮渲染——
+ *  #1030 A1 起 SourceCodeView 是 defineAsyncComponent（Prism 独立 chunk），
+ *  文本分支要等这轮异步组件落定才会出现 <pre>。 */
 const tick = async (ms = 30) => {
   await new Promise((r) => setTimeout(r, ms));
   await flushPromises();
+  await nextTick();
+  await flushPromises();
 };
+
+/** 只等渲染（不推进时钟）：点击切换态、换 props 之后用。 */
+const settle = async () => {
+  await nextTick();
+  await flushPromises();
+  await nextTick();
+};
+
+/** 轮询等到条件成立（异步组件 chunk 解析要真实时钟，微任务冲刷不够）。 */
+async function waitFor(cond: () => boolean, timeout = 5000): Promise<void> {
+  const start = Date.now();
+  for (;;) {
+    await nextTick();
+    await flushPromises();
+    if (cond()) return;
+    if (Date.now() - start > timeout) throw new Error('waitFor 超时：异步组件未落定');
+    await new Promise((r) => setTimeout(r, 20));
+  }
+}
 
 function mountModal(handlers: { onClose?: () => void } = {}) {
   return mount(FilePreviewModal, {
@@ -105,8 +128,12 @@ describe('FilePreviewModal（issue #84 P6 文件预览）', () => {
     wrapper.unmount();
   });
 
-  it('文本分支：kind=text 且非 .md → <pre> 原样展示，无 markdown 渲染', async () => {
-    const src = 'const a = 1;\nconsole.log(a);';
+  it('文本分支：非 .md → 逐行渲染，行号 + 代码正文逐字不变（#1030 A1）', async () => {
+    // 新契约：非 Markdown 文本走 SourceCodeView——最外层仍是 <pre>，但逐行拆分：
+    //   每行一个 span.file-source-line[data-line-number=<1-based>]，行号是独立 aria-hidden span，
+    //   正文在 span.file-source-line-content（.ts 会经 Prism 高亮，但 textContent 逐字 == 原行）。
+    // src 刻意取缩进无、单空格、无尾空的行，令 text() 去首尾空白对其为恒等，join 后逐字还原。
+    const src = 'const a = 1;\nconst b = 2;\nconsole.log(a + b);';
     vi.stubGlobal('fetch', vi.fn(async () => okFile('text', src, 'index.ts')));
     const wrapper = mount(FilePreviewModal, {
       props: { cwd: '~/projects/demo', path: 'src/index.ts', onClose: () => {} },
@@ -114,11 +141,34 @@ describe('FilePreviewModal（issue #84 P6 文件预览）', () => {
       attachTo: document.body,
     });
     await tick();
-    const pre = wrapper.find('pre');
-    expect(pre.exists()).toBe(true);
-    expect(pre.text()).toBe(src);
+    // SourceCodeView 是异步组件（Prism 独立 chunk）⇒ 等它落定
+    await waitFor(() => wrapper.find('pre').exists());
+    // 最外层仍是 <pre>
+    expect(wrapper.find('pre').exists()).toBe(true);
+    // 代码正文逐字不变：所有正文 span 的 text 用 \n 连起来 === 原 src
+    const contents = wrapper.findAll('.file-source-line-content');
+    expect(contents.map((w) => w.text()).join('\n')).toBe(src);
+    // 行号存在且正确：数量 === 行数，第一个 data-line-number === '1'
+    const numbered = wrapper.findAll('[data-line-number]');
+    expect(numbered.length).toBe(src.split('\n').length);
+    expect(numbered[0].attributes('data-line-number')).toBe('1');
     expect(wrapper.find('img').exists()).toBe(false);
     expect(wrapper.find('.md').exists()).toBe(false); // 非 Markdown 不走渲染器
+    wrapper.unmount();
+  });
+
+  it('CSV/TSV 分支：kind=text 且 .csv → 走 DelimitedTable 表格（非 <pre>、非 .md）（#1030 A2）', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => okFile('text', 'name,qty\napple,3', 'sales.csv')));
+    const wrapper = mount(FilePreviewModal, {
+      props: { cwd: '~/projects/demo', path: 'data/sales.csv', onClose: () => {} },
+      global: { plugins: [i18n] },
+      attachTo: document.body,
+    });
+    await tick();
+    expect(wrapper.find('table').exists()).toBe(true);
+    expect(wrapper.findAll('th').map((t) => t.text())).toEqual(['name', 'qty']);
+    expect(wrapper.find('pre').exists()).toBe(false); // 表格分支不走源码视图
+    expect(wrapper.find('.md').exists()).toBe(false);
     wrapper.unmount();
   });
 
@@ -135,6 +185,91 @@ describe('FilePreviewModal（issue #84 P6 文件预览）', () => {
     expect(md.exists()).toBe(true);
     expect(md.html()).toContain('<h1>标题</h1>');
     expect(md.html()).toContain('<strong>粗体</strong>');
+    wrapper.unmount();
+  });
+
+  it('Markdown 源码切换：默认 preview 渲染；点切换→源码视图（逐行+行号、无 .md）；再点回 preview（#1030 A3）', async () => {
+    const mdSrc = '# 标题\n\n正文 **粗体**';
+    vi.stubGlobal('fetch', vi.fn(async () => okFile('text', mdSrc, 'README.md')));
+    const wrapper = mount(FilePreviewModal, {
+      props: { cwd: '~/projects/demo', path: 'README.md', onClose: () => {} },
+      global: { plugins: [i18n] },
+      attachTo: document.body,
+    });
+    await tick();
+    // 默认 preview：有 .md 渲染、无 <pre>
+    expect(wrapper.find('.md').exists()).toBe(true);
+    expect(wrapper.find('pre').exists()).toBe(false);
+    const toggle = wrapper.find('[aria-pressed]');
+    expect(toggle.exists()).toBe(true);
+    expect(toggle.attributes('aria-pressed')).toBe('false');
+    // #1033 评审：切换按钮用**稳定名** + aria-pressed 表达状态。
+    // 动作式文案会让屏幕阅读器在源码态读出「预览，已按下」，与真实状态相反。
+    expect(toggle.text()).toBe('源码');
+    // 切到源码：markdown 未注册 prism 语言⇒自然退纯文本，但仍是逐行 + 行号的 SourceCodeView
+    await toggle.trigger('click');
+    await settle();
+    await waitFor(() => wrapper.find('pre').exists());
+    expect(wrapper.find('.md').exists()).toBe(false);
+    expect(wrapper.find('pre').exists()).toBe(true);
+    const numbered = wrapper.findAll('[data-line-number]');
+    expect(numbered.length).toBe(mdSrc.split('\n').length);
+    expect(wrapper.findAll('.file-source-line-content').map((w) => w.text()).join('\n')).toBe(mdSrc);
+    // 源码态下按钮名仍是「源码」，靠 aria-pressed 表达状态（不许换成「预览」）
+    expect(wrapper.find('[aria-pressed]').text()).toBe('源码');
+    expect(wrapper.find('[aria-pressed]').attributes('aria-pressed')).toBe('true');
+    // 再点回 preview
+    await wrapper.find('[aria-pressed]').trigger('click');
+    await settle();
+    expect(wrapper.find('pre').exists()).toBe(false);
+    expect(wrapper.find('.md').exists()).toBe(true);
+    wrapper.unmount();
+  });
+
+  it('Markdown 源码态：换文件（props.path 变）复位回 preview（#1030 A3）', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => okFile('text', '# 标题\n\n正文', 'README.md')));
+    const wrapper = mount(FilePreviewModal, {
+      props: { cwd: '~/projects/demo', path: 'README.md', onClose: () => {} },
+      global: { plugins: [i18n] },
+      attachTo: document.body,
+    });
+    await tick();
+    await wrapper.find('[aria-pressed]').trigger('click'); // 进源码态
+    await settle();
+    await waitFor(() => wrapper.find('pre').exists());
+    expect(wrapper.find('pre').exists()).toBe(true);
+    // 换到另一个 .md：模式复位到 preview（preview.data 不重新拉取，不影响复位断言）
+    await wrapper.setProps({ path: 'docs/OTHER.md' });
+    await settle();
+    expect(wrapper.find('pre').exists()).toBe(false);
+    expect(wrapper.find('.md').exists()).toBe(true);
+    expect(wrapper.find('[aria-pressed]').attributes('aria-pressed')).toBe('false');
+    wrapper.unmount();
+  });
+
+  it('切换按钮只对 .md 出现：.txt 无源码切换按钮（#1030 A3）', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => okFile('text', 'hello', 'note.txt')));
+    const wrapper = mountModal();
+    await tick();
+    expect(wrapper.find('[aria-pressed]').exists()).toBe(false);
+    wrapper.unmount();
+  });
+
+  it('头区右侧操作区靠右：非 Markdown 预览的下载/关闭也在 ml-auto 容器里（#1030 回归护栏）', async () => {
+    // 回归现场：把 ml-auto 从下载链接移到「源码/预览」切换按钮上之后，非 md 预览（图片/PDF/
+    // office/zip/纯文本）里没有任何元素有 ml-auto ⇒ 下载与关闭全挤在左边。jsdom 不算布局，
+    // 只能钉「下载链接的父容器带 ml-auto」这个机械事实；真机视觉另由截图验。
+    vi.stubGlobal('fetch', vi.fn(async () => okFile('image', 'data:image/png;base64,QUJD', 'logo.png')));
+    const wrapper = mount(FilePreviewModal, {
+      props: { cwd: '~/projects/demo', path: 'img/logo.png', onClose: () => {} },
+      global: { plugins: [i18n] },
+      attachTo: document.body,
+    });
+    await tick();
+    const dl = wrapper.findAll('a').find((a) => a.attributes('download'));
+    expect(dl).toBeTruthy();
+    expect(dl!.element.parentElement?.className ?? '').toContain('ml-auto');
+    expect(wrapper.find('[aria-pressed]').exists()).toBe(false); // 非 md 无源码切换按钮
     wrapper.unmount();
   });
 

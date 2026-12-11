@@ -1,5 +1,9 @@
 # judge 行为与试用问题：独立复验、归因与实施方案（2026-10-20）
 
+> **Dated snapshot · Chinese only.** This page records what was observed on 2026-10-20
+> (versions, image digests and test counts are values of that day). It is not current truth —
+> start at [`docs/README.md`](../README.md) (English) instead.
+
 > **本文是被审文档的独立复审件**：被审对象 `analysis-2026-10-20-judge-and-trial-issues.md`（同目录，其勘误见该文 §10）。
 > **执行体**：GitHub Copilot CLI，模型 `gpt-6.1-sol`，reasoning effort `xhigh`，context `default`（用户当次点名模型；`readonly` 档写不出文件，故走 `work` + 一次性沙箱 `~/judge-analysis-sandbox`，两个业务仓库以 `addDir` 挂为只读素材）。
 > **基点**：erix-station `9567b05` / erix-agent（`erix-llm-kit`）`9440b1c`（0.21.0）。两仓在本轮全程未被写入（收尾 `git status` 干净、SHA 未移动，由主 agent 复验）。

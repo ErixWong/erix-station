@@ -21,6 +21,8 @@ const PROVIDERS = [
       { id: 'm1', provider_id: 'p1', model_id: 'pk-m1', model_name: 'gpt-4o', name: 'GPT-4o', type: 'text', tool_calling: true, context_window: 128000, enabled: true },
       { id: 'm2', provider_id: 'p1', model_id: 'pk-m2', model_name: 'text-embedding-3', name: 'Embedding 3', type: 'embedding', tool_calling: false, context_window: null, enabled: true },
       { id: 'm3', provider_id: 'p1', model_id: 'pk-m3', model_name: 'claude-x', name: 'Claude X', type: 'text', tool_calling: false, context_window: null, enabled: true },
+      // fix-261211-05：type=vision 且 tool_calling 的启用模型（能看图的对话模型）——主模型与 vision 两个下拉都该有它。
+      { id: 'm5', provider_id: 'p1', model_id: 'pk-m5', model_name: 'kimi-vision', name: 'Kimi Vision', type: 'vision', tool_calling: true, context_window: null, enabled: true },
     ],
   },
   {
@@ -113,9 +115,9 @@ describe('UserLlmPane · LLM 配置表单', () => {
     expect(wrapper.find('[data-test="virtual-key"] span[title]').classes()).toContain('truncate');
     expect(wrapper.find('input[type="password"]').exists()).toBe(false);
 
-    // 主模型下拉：仅 text 且 tool_calling 的启用模型（m1 gpt-4o；m3 无 tool_calling 被过滤）
+    // 主模型下拉：text/vision 且 tool_calling 的启用模型（m1 gpt-4o、m5 kimi-vision；m3 无 tool_calling 被过滤）
     const mainOpts = wrapper.find('[data-test="main-model"]').findAll('option');
-    expect(mainOpts.map((o) => o.text())).toEqual(['（不配置）', 'GPT-4o (gpt-4o)']);
+    expect(mainOpts.map((o) => o.text())).toEqual(['（不配置）', 'GPT-4o (gpt-4o)', 'Kimi Vision (kimi-vision)']);
     expect((wrapper.find('[data-test="main-model"]').element as HTMLSelectElement).value).toBe('m1');
     expect(wrapper.find('[data-test="main-model"]').attributes('title')).toBe('GPT-4o (gpt-4o)');
     // 回归：主键（model_id = LiteLLM model_info.id，真实环境是 UUID）不得出现在下拉文本/标题里。
@@ -123,9 +125,12 @@ describe('UserLlmPane · LLM 配置表单', () => {
     expect(wrapper.find('[data-test="embedding-model"]').text()).not.toContain('pk-m2');
     expect(wrapper.find('[data-test="main-model"]').classes()).toContain('truncate');
 
-    // embedding 下拉回填 m2；vision 无可选项 → 不配置
+    // embedding 下拉回填 m2；vision 唯一候选是 m5 但未配置 → 回填仍为「不配置」
     expect((wrapper.find('[data-test="embedding-model"]').element as HTMLSelectElement).value).toBe('m2');
     expect((wrapper.find('[data-test="vision-model"]').element as HTMLSelectElement).value).toBe('');
+    // fix-261211-05：m5 同时出现在主模型下拉（上面已钉）与 vision 下拉里。
+    expect(wrapper.find('[data-test="vision-model"]').findAll('option').map((o) => o.text()))
+      .toEqual(['（不配置）', 'Kimi Vision (kimi-vision)']);
     const actionButtons = wrapper.find('form').findAll('button');
     for (const button of actionButtons) {
       expect(button.classes()).toEqual(expect.arrayContaining(['min-h-8', 'px-2.5', 'py-1.5', 'text-sm']));
@@ -272,7 +277,7 @@ describe('UserLlmPane · 语言切换（issue #101 P3）', () => {
     const form = wrapper.find('form').text();
     expect(form).toContain('Provider');
     expect(form).toContain('Main model');
-    expect(form).toContain('text · tool_calling');
+    expect(form).toContain('text / vision · tool_calling');
     expect(form).toContain('Embedding (optional)');
     expect(form).toContain('Vision (optional)');
     expect(form).toContain('Save LLM config');
@@ -283,7 +288,7 @@ describe('UserLlmPane · 语言切换（issue #101 P3）', () => {
       expect(wrapper.find(`[data-test="${sel}"]`).findAll('option')[0].text()).toBe('(not configured)');
     }
     expect(wrapper.find('[data-test="main-model"]').findAll('option').map((o) => o.text()))
-      .toEqual(['(not configured)', 'GPT-4o (gpt-4o)']);
+      .toEqual(['(not configured)', 'GPT-4o (gpt-4o)', 'Kimi Vision (kimi-vision)']);
   });
 
   it('切 English：保存成功 / 409 拒绝 / provision 完成 / 错误前缀文案英文', async () => {

@@ -152,8 +152,6 @@ export const zhCN = {
     whoNoFde: '{login}（{role}）',
     cwdCopyTitle: '{cwd}（点击复制）',
     toLatest: '↓ 最新',
-    // issue #595：顶栏进能力市场的入口（views/MarketView.vue，路由 #/market）。
-    marketEntry: '市场',
     resizeSidebar: '调整侧栏宽度',
     // issue #816 第③⑥步：折叠常驻条 / 展开面板 / 右侧竖串。**外壳文案在这里**，
     // 而「第 7–12 轮」与标题那半句是**数据派生串**（lib/foldIndex：常驻条/面板/竖串卡三处共用同一个写法）。
@@ -726,6 +724,17 @@ export const zhCN = {
     zipEmpty: '空压缩包',
     zipSize: '大小',
     zipDate: '时间',
+    // #1030 A1：源码视图退化提示（文件过大或该语言无语法时退纯文本，仍保留行号）。
+    tooManyLines: '文件行数过多，已关闭行号与语法高亮（仅纯文本展示）',
+    highlightDegraded: '文件过大或该语言暂不支持语法高亮，已以纯文本显示（保留行号）',
+    // #1030 A2：CSV/TSV 表格预览的超行提示与空表文案。
+    tableTruncated: '仅显示前 {shown} 行，共 {total} 行',
+    tableColsTruncated: '列数超过上限，仅显示前 {max} 列',
+    tableEmpty: '空表格',
+    // #1030 A3：Markdown 预览/源码两态切换按钮文案。
+    // 切换按钮用**稳定名** + aria-pressed 表达状态（#1033 评审：动作式文案会让
+    // 屏幕阅读器读出「预览，已按下」而实际处于源码态）。故只有 modeSource 一个键。
+    modeSource: '源码',
   },
   // 预览端口面板（issue #246 交付② 单 B：工作台「预览端口」区块 + 管理台 FDE 详情面板）。
   // 口径红线（portal.md §4.7a）：`active` 只代表「首次凭证放行过」⇒ 状态文案一律不写「健康 / 运行中」；
@@ -1897,7 +1906,7 @@ export const zhCN = {
       providerLabel: '供应商',
       virtualKeyLabel: '当前虚拟 key：',
       mainModelLabel: '主模型',
-      mainModelCapabilities: 'text · tool_calling',
+      mainModelCapabilities: 'text / vision · tool_calling',
       embeddingLabel: 'Embedding（可空）',
       visionLabel: 'Vision（可空）',
       notConfigured: '（不配置）',
@@ -2294,34 +2303,8 @@ export const zhCN = {
   // 改名 = 双语同时改，容易漏一边）。⚠ 原文枚举（`quiet_hours` 等）**不进 UI**：
   // 人话对照在 `lib/macroView.ts` 的 `skipMessageKey` / `verdictMessageKey` 里映射。
   macro: {
-    title: '值守流水',
     loading: '加载中…',
     loadFailed: '加载失败',
-    retry: '重试',
-    chip: {
-      enabled: '自动化 · {count} 启用',
-      none: '自动化 · 未启用',
-    },
-    config: {
-      title: '配置 ▾',
-      intro: '勾选即生效，没有保存按钮；已触发的历史不回滚。',
-      userScopeHint: '由管理员代配（用户级，不在会话里订阅）',
-      // issue #623：`scope='user'` 模板（如定时任务）在顶栏可自己订阅——选一个 `~/projects/<name>` 目录即可。
-      userScopeEnable: '启用',
-      userScopeEnabled: '已启用',
-      userScopeCancel: '取消订阅',
-      userScopeChooseDir: '选择运行目录',
-    },
-    card: {
-      enabledCount: '{count} 个启用',
-      lastEvaluated: '上次评估 {at}',
-      notEvaluated: '尚未评估',
-    },
-    health: {
-      stale: '⚠ 上次评估在 {minutes} 分钟前，预期每 {everySeconds} 秒一次（超过 {staleAfterSeconds} 秒算陈旧）· 宏可能不生效',
-      neverEvaluated: '⚠ 这些模板还没被评估过 · 宏可能不生效',
-      nextStep: '持续不刷新请让管理员看执行器状态。',
-    },
     filter: {
       template: '模板',
       verdict: '判决',
@@ -2395,27 +2378,6 @@ export const zhCN = {
       at: '时刻',
       cwd: '目录',
       task: '任务描述',
-    },
-    action: {
-      regenerate: '重新生成',
-      stopRun: '停止 run',
-      openSettings: '打开设置',
-      refresh: '刷新',
-      close: '关闭',
-      back: '返回',
-    },
-    detail: {
-      depth: '深度 {depth}',
-      noAction: '已执行',
-    },
-    // `07` §15：逐条实测、汇总标「估算」且默认折叠；单价未定 ⇒ 只给 token 不给钱。
-    cost: {
-      tokens: 'token',
-      monthly: '本月',
-      triggers: '本会话 {count} 次触发',
-      unknown: '用量未知',
-      estimateToggle: '估算详情',
-      estimateHint: '估算（单价来自定价配置，可能不准）',
     },
     // `07` §17.2 的业务空态（技术态另走 `loading` / `loadFailed`）。
     empty: {
@@ -2519,11 +2481,6 @@ export const zhCN = {
     coachBlocked: '进度教练：卡住了',
     coachEscalated: '进度教练：督促到上限了',
     coachDegraded: '进度教练：判定不可用',
-  },
-  // `07` §21.4：侧栏单独分组「自动化」，默认折叠，组内会话**不允许发消息**。
-  macroSidebar: {
-    group: '自动化',
-    readOnlyHint: '宏会话只读，不能在这里发消息',
   },
 } as const;
 

@@ -10,14 +10,14 @@
 // 失败态（413/415/502/网络）：错误 message 直显 + 「下载」按钮（P0：死路页的出口）。
 // 交互对齐 SessionPickerModal：dialog 语义（role/aria-modal）、Esc 关闭、打开焦点进 dialog、
 // 关闭归还触发按钮、锁背景滚动。
-import { computed, nextTick, onMounted, onUnmounted, ref, useTemplateRef, watch } from 'vue';
+import { computed, defineAsyncComponent, defineComponent, h, nextTick, onMounted, onUnmounted, ref, useTemplateRef, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { api } from '../api';
 import { renderMarkdown } from '../lib/markdown';
 // 与 StreamPanel 同口径：.md 预览里的 ```mermaid 块也挂图（v-html 落定后 DOM 后处理）。
 import { vMermaid } from '../directives/mermaid';
 import {
-  downloadUrl, extOf, isMarkdownName, jsonPreviewUrl, previewChannel, streamMediaKind,
+  downloadUrl, extOf, isDelimitedName, isMarkdownName, jsonPreviewUrl, previewChannel, streamMediaKind,
   streamPreviewUrl,
 } from '../lib/previewRoute';
 // #795：前端渲染通道（docx/xlsx/xls/pptx/zip）。四个组件各自经 useFileBytes 取字节，
@@ -26,6 +26,29 @@ import OfficeDocxPreview from './OfficeDocxPreview.vue';
 import OfficeSheetPreview from './OfficeSheetPreview.vue';
 import OfficePptxPreview from './OfficePptxPreview.vue';
 import ZipListing from './ZipListing.vue';
+// #1030 A2：CSV/TSV 表格视图（无重依赖，静态 import 即可）。
+import DelimitedTable from './DelimitedTable.vue';
+
+// #1030 A1：非 Markdown 文本源码视图（逐行 + 行号 + Prism 代码高亮）。
+// **必须异步挂载**：Prism 本体 + 40 个语言组件实测首次 import ≈520ms（vitest/jsdom 口径），
+// 静态 import 会把它们全并进 WorkbenchView 主 chunk（实测 1929kB → 2022kB，gzip +29kB），
+// 于是「从不预览文件」的用户也要在登录后付这笔钱。defineAsyncComponent 让它落到独立 chunk，
+// 只在真打开一个文本文件时才拉。
+// 带 loadingComponent：chunk 未到时内容区不得留白（#1033 评审），否则用户看到一片空白。
+const AsyncLoading = defineComponent({
+  setup() {
+    const { t } = useI18n();
+    return () => h('p', { class: 'muted py-6 text-center text-sm' }, t('common.loading'));
+  },
+});
+const SourceCodeView = defineAsyncComponent({
+  loader: () => import('./SourceCodeView.vue'),
+  loadingComponent: AsyncLoading,
+  // delay **必须为 0**：Vue 的 delay 是「延迟多久才显示占位」，不是「最快显示多久」。
+  // 设 200 会让 chunk 未到的前 200ms 内容区**一片空白**（三处评审 #1033 二轮的反例），
+  // 与「不得留白」直接矛盾；0 = chunk 没到就立刻显示「加载中」，宁可短暂占位也不给空白。
+  delay: 0,
+});
 
 // issue #101 P2：用户可见文案走 i18n（preview.* / common.*）；错误 message 来自后端（原样展示）。
 const { t } = useI18n();
@@ -54,11 +77,14 @@ const officeKind = computed(() => {
   const ext = extOf(props.path);
   return ext === 'docx' || ext === 'xlsx' || ext === 'xls' || ext === 'pptx' ? ext : '';
 });
-// 换文件时清掉上一个文件的降级态（否则新文件一挂载就先显示旧错误）。
-watch(() => [props.cwd, props.path], () => { officeFail.value = ''; });
+// #1030 A3：Markdown 预览/源码两态，默认 preview（零回归）；换文件时复位。
+const mdSourceMode = ref(false);
+// 换文件时清掉上一个文件的降级态与 Markdown 源码态（否则新文件一挂载就先显示旧状态）。
+watch(() => [props.cwd, props.path], () => { officeFail.value = ''; mdSourceMode.value = false; });
 
-// Markdown 分支（.md/.markdown）复用既有渲染器；其余文本原样 <pre>。
+// Markdown 分支（.md/.markdown）复用既有渲染器；CSV/TSV 走表格；其余文本走源码视图。
 const isMarkdown = computed(() => isMarkdownName(preview.value?.name ?? ''));
+const isDelimited = computed(() => isDelimitedName(preview.value?.name ?? ''));
 const html = computed(() =>
   preview.value && isMarkdown.value ? renderMarkdown(preview.value.data) : '',
 );
@@ -120,17 +146,29 @@ function onKeydown(e: KeyboardEvent) {
       <div class="flex items-center gap-2 border-b border-black/10 px-3 py-2">
         <span class="shrink-0 text-sm">📄 {{ preview?.name ?? props.path.split('/').pop() }}</span>
         <span class="muted min-w-0 truncate text-xs" :title="props.path">{{ props.path }}</span>
-        <a
-          :href="dlUrl"
-          class="ml-auto shrink-0 rounded-md px-2 py-1 text-sm hover:bg-black/5"
-          :download="props.path.split('/').pop()"
-        >{{ t('preview.download') }}</a>
-        <button
-          type="button"
-          :aria-label="t('common.close')"
-          class="shrink-0 rounded-md px-2 py-1 text-sm hover:bg-black/5"
-          @click="emit('close')"
-        >✕</button>
+        <!-- 右侧操作区整体靠右：`ml-auto` 必须挂在**容器**上。挂在切换按钮上会让非 Markdown
+             预览（图片/PDF/office/zip/纯文本）的下载与关闭失去靠右推力（#1030 评审自查发现）。 -->
+        <div class="ml-auto flex shrink-0 items-center gap-2">
+          <button
+            v-if="isMarkdown"
+            type="button"
+            :aria-pressed="mdSourceMode"
+            :title="t('preview.modeSource')"
+            class="shrink-0 rounded-md border border-black/15 px-2 py-1 text-sm hover:bg-black/5 aria-pressed:bg-black/10 aria-pressed:font-semibold"
+            @click="mdSourceMode = !mdSourceMode"
+          >{{ t('preview.modeSource') }}</button>
+          <a
+            :href="dlUrl"
+            class="shrink-0 rounded-md px-2 py-1 text-sm hover:bg-black/5"
+            :download="props.path.split('/').pop()"
+          >{{ t('preview.download') }}</a>
+          <button
+            type="button"
+            :aria-label="t('common.close')"
+            class="shrink-0 rounded-md px-2 py-1 text-sm hover:bg-black/5"
+            @click="emit('close')"
+          >✕</button>
+        </div>
       </div>
 
       <!-- 通道内容：加载中 / 失败（带下载）/ 四通道渲染 -->
@@ -145,8 +183,12 @@ function onKeydown(e: KeyboardEvent) {
         <template v-else-if="channel === 'native-json' && preview">
           <img v-if="preview.kind === 'image'" :src="preview.data" :alt="preview.name" class="mx-auto max-h-full max-w-full">
           <!-- Markdown：渲染器输出走 v-html（先转义后格式化，无注入面），.md 类复用全局样式 -->
-          <div v-else-if="isMarkdown" v-mermaid class="md text-sm" v-html="html"></div>
-          <pre v-else class="overflow-auto whitespace-pre-wrap break-words font-mono text-xs">{{ preview.data }}</pre>
+          <!-- #1030 A3：Markdown 默认 preview；切到源码态（mdSourceMode）则不走渲染器，落到下面 v-else 的 SourceCodeView -->
+          <div v-else-if="isMarkdown && !mdSourceMode" v-mermaid class="md text-sm" v-html="html"></div>
+          <!-- #1030 A2：CSV/TSV → 表格渲染（首行表头、超行 truncation、空表提示） -->
+          <DelimitedTable v-else-if="isDelimited" :text="preview.data" :path="props.path" />
+          <!-- #1030 A1：其余文本 → 逐行 + 行号 + 代码高亮 -->
+          <SourceCodeView v-else :code="preview.data" :path="props.path" />
         </template>
         <!-- native-stream：浏览器原生渲染；src 后端 MIME 白名单兜底（html 一律 attachment，不在此渲染） -->
         <object v-else-if="channel === 'native-stream' && mediaKind === 'pdf'" type="application/pdf" :data="streamPreviewUrl(props.cwd, props.path)" class="h-full w-full">

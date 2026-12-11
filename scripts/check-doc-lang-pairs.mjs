@@ -27,6 +27,7 @@ const PAIR_WHITELIST = [
   'docs/deploy/edge-routing.md',
   'docs/design/principles.md',
   'docs/ops/ci-release.md',
+  'docs/ops/ledger-brick-inspection.md',
 ];
 
 /** `X.md` → 同目录的 `X.zh.md` */
