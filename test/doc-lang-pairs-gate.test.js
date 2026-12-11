@@ -12,8 +12,17 @@ import path from 'node:path';
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const CLI = path.join(ROOT, 'scripts', 'check-doc-lang-pairs.mjs');
 
-/** 白名单（真仓库）：与脚本里的常量保持一致（#1026 起含 AGENTS.md，#1029 起含运维方法页）——改名绕过会同时被 missing-* 抓到。 */
-const WHITELIST = ['README.md', 'docs/README.md', 'AGENTS.md', 'docs/ops/ledger-brick-inspection.md'];
+/** 白名单（真仓库）：与脚本里的常量保持一致（#1026 起含 AGENTS.md；#1027 加三份活文档；#1029 加运维方法页）——
+ *  白名单加一条这里必须同步一条，否则夹具绿例与真仓库会分叉。 */
+const WHITELIST = [
+  'README.md',
+  'docs/README.md',
+  'AGENTS.md',
+  'docs/deploy/edge-routing.md',
+  'docs/design/principles.md',
+  'docs/ops/ci-release.md',
+  'docs/ops/ledger-brick-inspection.md',
+];
 
 function runRepo() {
   return execFileSync(process.execPath, [CLI], { cwd: ROOT, encoding: 'utf8' });
@@ -32,7 +41,7 @@ function runCapture(dir) {
   }
 }
 
-/** 完整绿的一套：两份英文 + 两份中文镜像，顶部都有切换行。 */
+/** 完整绿的一套：白名单里每一份英文权威版 + 同目录中文镜像，顶部都有切换行。 */
 const GREEN_FILES = {
   'README.md': '# English\n\n> **Language:** English · [简体中文](README.zh.md)\n\nBody.\n',
   'README.zh.md': '# 中文\n\n> **语言：** [English](README.md) · 简体中文\n\n正文。\n',
@@ -40,6 +49,12 @@ const GREEN_FILES = {
   'docs/README.zh.md': '# 文档地图（中文）\n\n> **语言：** [English](README.md) · 简体中文\n\n正文。\n',
   'AGENTS.md': '# English\n\n> **Language:** English · [简体中文](AGENTS.zh.md)\n\nBody.\n',
   'AGENTS.zh.md': '# 中文\n\n> **语言：** [English](AGENTS.md) · 简体中文\n\n正文。\n',
+  'docs/deploy/edge-routing.md': '# Edge routing (English)\n\n> **Language:** English · [简体中文](edge-routing.zh.md)\n\nBody.\n',
+  'docs/deploy/edge-routing.zh.md': '# 边缘路由（中文）\n\n> **语言：** [English](edge-routing.md) · 简体中文\n\n正文。\n',
+  'docs/design/principles.md': '# Design principles (English)\n\n> **Language:** English · [简体中文](principles.zh.md)\n\nBody.\n',
+  'docs/design/principles.zh.md': '# 设计原理（中文）\n\n> **语言：** [English](principles.md) · 简体中文\n\n正文。\n',
+  'docs/ops/ci-release.md': '# CI and GHCR release (English)\n\n> **Language:** English · [简体中文](ci-release.zh.md)\n\nBody.\n',
+  'docs/ops/ci-release.zh.md': '# CI 与 GHCR 发布（中文）\n\n> **语言：** [English](ci-release.md) · 简体中文\n\n正文。\n',
   // #1029：子目录里的语言对——夹具必须跟着白名单走，否则白名单加一条就把绿例拉成 missing-*。
   'docs/ops/ledger-brick-inspection.md':
     '# English\n\n> **Language:** English · [简体中文](ledger-brick-inspection.zh.md)\n\nBody.\n',
