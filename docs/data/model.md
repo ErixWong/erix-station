@@ -73,32 +73,32 @@ Table group overview (writer / reader see each table's entry; the "no mixing" bo
 **State machine**: a normal account `active → disabled`; Git onboarding `active → awaiting_credential → active` (the PAT for the specified host must be written); offboarding can move from any state to `disabled`.
 Producers: onboarding workflow / Git credential management / reconciliation tasks; consumers: login, forward-auth, container scheduling (only `active` may run).
 
-### 1.2 `login_sessions` — 登录会话
+### 1.2 `login_sessions` — login sessions
 
-cookie 令牌的**哈希**存储（`token_hash` 唯一），可单条吊销（`revoked_at`）——offboarding「失效登录会话」依赖此性质（规格 §7.3；portal.md §2.5）。7 天滚动续期：`expires_at` 每次活跃请求刷新。
+Cookie tokens are stored as a **hash** (`token_hash` is unique) and can be revoked individually (`revoked_at`) — offboarding's "invalidate login sessions" depends on this property (Spec §7.3; portal.md §2.5). 7-day rolling renewal: `expires_at` is refreshed on every active request.
 
-### 1.3 `api_tokens` — 程序化访问令牌
+### 1.3 `api_tokens` — programmatic access tokens
 
-非浏览器客户端用（脚本 / agent / 长期 runner；portal.md §2.13）。**现状（#736 落地后）**：库里只存 `sha256(明文)` 的 hex（与会话 `token_hash` 同口径，`portal/src/auth.js`），明文 = `st_` + base64url(32 字节随机)，**只在签发响应里出现一次**。认证缝是 `Authorization: Bearer <明文>`。`scopes` 是 `text[]` 但**本期恒为空**（签发只支持空数组，给了非空 ⇒ `400 scopes_unsupported`）；数组列是为将来预留，不是已实现的能力。**不设过期**：表里没有 `expires_at`（本期不加列），**靠吊销**（`revoked_at`）。**无 `created_by` 列**：「谁签的」只记在审计（`auth.token_created`）里。`UNIQUE(user_id, name)` 便于按名管理；**吊销不删行**，所以同名也不释放（再签同名 ⇒ `409 token_name_taken`）。`last_used_at` 只在「从未用过或距上次超 5 分钟」时用一条条件 UPDATE 节流写。⚠️ **`id` 是 `uuid`（默认 `gen_random_uuid()`）**，偏离全局 §3.4「主键一律字符串前缀」的口径——原因是 `api_tokens` 建表早于该约定（baseline `docs/data/schema.sql:128`），本单不动 PK。
+For non-browser clients (scripts / agent / long-lived runner; portal.md §2.13). **Current state (after #736 landed)**: the database stores only the hex of `sha256(plaintext)` (same convention as the session's `token_hash`, `portal/src/auth.js`); the plaintext = `st_` + base64url(32 random bytes), and **appears only once, in the issuance response**. The authentication seam is `Authorization: Bearer <plaintext>`. `scopes` is `text[]` but **is always empty this iteration** (issuance supports only an empty array; giving a non-empty value ⇒ `400 scopes_unsupported`); the array column is reserved for the future, not a capability that has been implemented. **No expiration is set**: the table has no `expires_at` (no column is added this iteration), **relying on revocation** (`revoked_at`). **No `created_by` column**: "who issued it" is recorded only in the audit log (`auth.token_created`). `UNIQUE(user_id, name)` eases management by name; **revocation does not delete the row**, so the name is not released either (re-issuing the same name ⇒ `409 token_name_taken`). `last_used_at` is written with a throttled conditional UPDATE only when "never used, or more than 5 minutes since the last use". ⚠️ **`id` is a `uuid` (default `gen_random_uuid()`)**, deviating from the global §3.4 convention "primary keys are uniformly string-prefixed" — the reason is that `api_tokens` was created before that convention (baseline `docs/data/schema.sql:128`); this ticket does not touch the PK.
 
-### 1.4 `containers` — FDE 容器（每 FDE 一行）
+### 1.4 `containers` — FDE containers (one row per FDE)
 
-| 关键字段 | 语义 |
+| Key field | Semantics |
 |---|---|
-| `fde_name` / `container_name` | 均唯一；`container_name = fde-<name>`（docker 容器名）。该容器名只在其自己的 `/29` 网络内按 docker DNS 解析（供其自有服务）；portal **不**按容器名/容器 IP 访问它——平台通道全出站经 Traefik（H-B，topology.md §2/§4；`control` 已取消） |
-| `runner_token_hash` / `token_generation` / `revoked_at` / `rotated_at` | per-container token（规格 §10.3 / issue #12）：**仅存哈希**。建容器时生成原文、注入容器 env `ERIX_STATION_TOKEN`；**容器 → portal 单向出示原文**（internal API Bearer），portal 只校验哈希、不再向容器出示。`token_generation` 是代次（轮换/重建 +1），`revoked_at` / `rotated_at` 记录吊销/轮换时刻——旧代次哈希失配 → `401 token_revoked`（原子吊销，topology.md §6 第 9 条）。Offboarding 吊销时将 `runner_token_hash` 置 `NULL` 并增加代次（nullable 由 migration 0013 提供）。严禁明文入 DB/日志/镜像/仓库（原理 §5 清单）。**容器除此之外无任何平台凭据，尤其没有 DB 凭据**（D1'） |
-| `status` | `creating / running / stopped / exited / removed`（状态机见 §2.4） |
-| `agent_version` | **实际在跑的 erix-agent 版本**（构建产物，随心跳落账，issue #404 结案）。旧语义是「版本 pin / canary 记录点」，实测那样只会存着一个没人再动的 `.env` 静态值、且**重建也不修正**，已弃用；canary 若真要做，需另开「期望版本」列，与「实际」并排才看得出漂移 |
-| `git_provider` | onboarding 选定的 Git host provider（`gitea` / `github` / `gitlab`）；host 详细绑定见 `fde_git_accounts` |
-| `last_heartbeat` | agentd 心跳（15s ⚠️，经 internal API 上报、portal 落库，runner-integration §4.2 U4）；3 次丢失（45s ⚠️）判容器死（视 `exited`），run 级处置走租约到期 re-claim（runner-integration §6.4） |
+| `fde_name` / `container_name` | Both unique; `container_name = fde-<name>` (the docker container name). That container name resolves via docker DNS only within its own `/29` network (for its own services); portal does **not** access it by container name / container IP — the platform channel is entirely outbound through Traefik (H-B, topology.md §2/§4; `control` has been removed) |
+| `runner_token_hash` / `token_generation` / `revoked_at` / `rotated_at` | per-container token (Spec §10.3 / issue #12): **only the hash is stored**. The plaintext is generated when the container is created and injected into the container env `ERIX_STATION_TOKEN`; **the container presents the plaintext one-way to portal** (internal API Bearer), portal only verifies the hash and no longer presents anything to the container. `token_generation` is the generation (bumped +1 on rotation/rebuild), and `revoked_at` / `rotated_at` record the revocation/rotation moment — a mismatched old-generation hash → `401 token_revoked` (atomic revocation, topology.md §6 item 9). On offboarding revocation, `runner_token_hash` is set to `NULL` and the generation is incremented (nullable provided by migration 0013). Putting plaintext into the DB / logs / image / repository is strictly forbidden (the principles §5 checklist). **The container holds no other platform credential, and in particular no DB credential** (D1') |
+| `status` | `creating / running / stopped / exited / removed` (state machine see §2.4) |
+| `agent_version` | **the erix-agent version actually running** (a build artifact, recorded with each heartbeat, issue #404 closed). The old semantics were "version pin / canary record point"; in practice that only ever stores a static `.env` value that no one touches anymore, and **rebuilding does not correct it**, so it is deprecated; if canary is ever really wanted, a separate "desired version" column is needed, shown side by side with "actual" to reveal drift |
+| `git_provider` | the Git host provider chosen at onboarding (`gitea` / `github` / `gitlab`); detailed host bindings see `fde_git_accounts` |
+| `last_heartbeat` | agentd heartbeat (15s ⚠️, reported via the internal API and persisted by portal, runner-integration §4.2 U4); 3 consecutive misses (45s ⚠️) deem the container dead (treated as `exited`), and run-level handling goes through lease-expiry re-claim (runner-integration §6.4) |
 
-### 1.5 `projects` — 项目（容器内仓库目录）
+### 1.5 `projects` — projects (repository directories inside a container)
 
-| 关键字段 | 语义 |
+| Key field | Semantics |
 |---|---|
-| `name` | 该 `CHECK` 限定 `[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?`（不允许尾随 `-`）**只服务这张已退役、只读的表**：P5 起 hostname 不含项目名（迁移 `0008`），目录名不再由它约束——目录名的服务端硬边界只有「`~/projects/` 一级目录 + 无路径穿越」（`chat_sessions.cwd` 无 CHECK；portal.md §4.2） |
-| `slot` | 项目端口块序号，决定起始端口 `4000 + slot*8`（规格 §8.2）。`user_id + slot` 活跃唯一 |
-| `deleted_at` | 删除 = 软删除 + 回收端口（同一事务，portal.md §3.6）；软删后 name/slot 可复用 |
+| `name` | that `CHECK` restricting `[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?` (no trailing `-`) **serves only this retired, read-only table**: since P5 the hostname does not include the project name (migration `0008`), and the directory name is no longer constrained by it — the only server-side hard boundary on the directory name is "`~/projects/` top-level directory + no path traversal" (`chat_sessions.cwd` has no CHECK; portal.md §4.2) |
+| `slot` | the project port-block index, which sets the starting port `4000 + slot*8` (Spec §8.2). `user_id + slot` is unique among active rows |
+| `deleted_at` | delete = soft delete + reclaim ports (same transaction, portal.md §3.6); after a soft delete, name/slot can be reused |
 
 ### 1.6 `chat_sessions` — 对话会话（UI 概念）
 
