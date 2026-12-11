@@ -100,17 +100,17 @@ For non-browser clients (scripts / agent / long-lived runner; portal.md §2.13).
 | `slot` | the project port-block index, which sets the starting port `4000 + slot*8` (Spec §8.2). `user_id + slot` is unique among active rows |
 | `deleted_at` | delete = soft delete + reclaim ports (same transaction, portal.md §3.6); after a soft delete, name/slot can be reused |
 
-### 1.6 `chat_sessions` — 对话会话（UI 概念）
+### 1.6 `chat_sessions` — chat sessions (a UI concept)
 
-| 关键字段 | 语义 |
+| Key field | Semantics |
 |---|---|
-| `status` | `active / archived`；有进行中 run 时禁止归档（portal.md §4.2 `409 run_in_progress`） |
-| `last_seq` | **session 级 seq 分配器**：`messages.seq` 与 `run_events.seq` 都由它分配（同事务 `UPDATE ... SET last_seq = last_seq + 1 ... RETURNING`），保证 SSE 的 `Last-Event-ID` 语义（portal.md §5.1/§5.2）。这是原理三「状态在中心」在实时层的落点 |
-| `title` / `title_source` | 会话标题（issue #88）。`title_source` ∈ `auto`/`manual`（默认 `auto`，迁移 `0009-session-auto-title.sql`）：建会话显式传 title 或 PATCH 改 title → `manual`（手工优先，自动更新**只写 `auto` 行**）；worker 侧生成（2026-09-25 修订：agent 侧用既有 provider 轻量补全 ≤30 字符，随 `run_finished` 上报），portal 在 run 终态事件后异步评估落库（降级链：首条用户消息截断 → cwd basename），经 session SSE `session_updated` 推送前端 |
-| `auto_title_seq` | 上次自动标题更新时的 `last_seq` 快照（迁移 0009；`NULL` = 从未自动更新）——防抖判据「距上次更新 ≥ N 轮新 user 消息」的游标（`ERIX_SESSION_AUTO_TITLE_MIN_NEW` 调 N，`ERIX_SESSION_AUTO_TITLE=0` 关开关） |
-| `origin` | 会话来源标记（迁移 `0037`，`text NOT NULL DEFAULT 'human'`）：普通人工会话为 `human`；宏（macro）派生的会话写成 `macro:<template-name>`（如 `macro:run-review`）⇒ 面板与清理可据此区分人工与宏会话，宏会话按来源名归组 |
+| `status` | `active / archived`; archiving is forbidden while a run is in progress (portal.md §4.2 `409 run_in_progress`) |
+| `last_seq` | **the session-level seq allocator**: both `messages.seq` and `run_events.seq` are allocated by it (in the same transaction, `UPDATE ... SET last_seq = last_seq + 1 ... RETURNING`), guaranteeing SSE's `Last-Event-ID` semantics (portal.md §5.1/§5.2). This is principle three "state lives at the center" landing in the realtime layer |
+| `title` / `title_source` | conversation title (issue #88). `title_source` ∈ `auto`/`manual` (default `auto`, migration `0009-session-auto-title.sql`): passing title explicitly when creating a session or changing title via PATCH → `manual` (manual takes priority, automatic updates **only write `auto` rows**); generated on the worker side (2026-09-25 revision: on the agent side use the existing provider for a lightweight completion of ≤30 characters, reported with `run_finished`), and portal asynchronously evaluates and persists it after the run's terminal event (fallback chain: truncate the first user message → cwd basename), pushed to the frontend via the session SSE `session_updated` |
+| `auto_title_seq` | a snapshot of `last_seq` at the last automatic title update (migration 0009; `NULL` = never auto-updated) — the cursor for the debounce criterion "at least N new user messages since the last update" (`ERIX_SESSION_AUTO_TITLE_MIN_NEW` tunes N, `ERIX_SESSION_AUTO_TITLE=0` turns the switch off) |
+| `origin` | session origin marker (migration `0037`, `text NOT NULL DEFAULT 'human'`): an ordinary human session is `human`; a macro-derived session is written as `macro:<template-name>` (e.g. `macro:run-review`) ⇒ the panel and cleanup can distinguish human vs macro sessions accordingly, and macro sessions are grouped by their origin name |
 
-`active_run_id`（portal.md §4.1）**不落列**，由 `runs_one_active_per_session` 部分唯一索引覆盖的运行中 run 推导——避免两份真相（原理五同构：单一事实源）。
+`active_run_id` (portal.md §4.1) is **not stored as a column**, derived from the in-progress run covered by the `runs_one_active_per_session` partial unique index — to avoid two sources of truth (isomorphic to principle five: a single source of truth).
 
 ### 1.7 `runs` — 一次 `runToolLoop` 生命周期
 
