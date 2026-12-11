@@ -1469,3 +1469,44 @@ test('#449⑲-2 账号 locale=en ⇒ 验证码邮件正文不含汉字（即使�
     await s.close();
   }
 });
+
+// ⑲-3 重发路径（`handleLoginEmailCodeResend`）同样以**账号** locale 为准，不是只看请求。
+// 这条专钉 `loaded.user.locale` 那一行：`loadActiveUser` 的列投影漏掉 `locale` 时，
+// `resolveMailLocale` 会退化成请求谈判（本例请求要中文）⇒ 第二封变中文 ⇒ 本用例红。
+test('#449⑲-3 重发路径：账号 locale=en ⇒ 第二封仍是英文（即使请求要中文）', async () => {
+  const { mailer, state } = fakeMailer();
+  const s = await startServer({
+    users: [await makeUser({ locale: 'en' })],
+    mailer,
+    loginEmailCodeOverrides: { resendCooldownSeconds: 0 },
+  });
+  try {
+    const res = await postJson(
+      s.base,
+      '/api/auth/login',
+      { login: 'alice', password: PASSWORD },
+      { 'Accept-Language': 'zh-CN,zh;q=0.9', cookie: 'locale=zh-CN' },
+    );
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.status, 'email_code_required');
+    assert.equal(state.sent.length, 1);
+
+    const resent = await postJson(
+      s.base,
+      '/api/auth/login/email-code/resend',
+      { pending_token: body.pending_token },
+      { 'Accept-Language': 'zh-CN,zh;q=0.9', cookie: 'locale=zh-CN' },
+    );
+    assert.equal(resent.status, 200);
+    assert.equal(state.sent.length, 2, '重发要真的再发一封');
+    const text = String(state.sent[1].text);
+    assert.ok(
+      !/[\p{Script=Han}]/u.test(text),
+      `重发邮件残留汉字（说明取的是请求语言而不是账号语言）：${text}`,
+    );
+    assert.ok(text.includes('Your sign-in verification code'), `重发邮件不是英文版：${text}`);
+  } finally {
+    await s.close();
+  }
+});

@@ -5367,7 +5367,13 @@ const EMAIL_CODE_TEMPLATES = {
  * @returns {{subject: string, text: string}}
  */
 export function emailCodeMessage(code, ttlSeconds, locale = DEFAULT_LOCALE) {
-  const template = EMAIL_CODE_TEMPLATES[locale] ?? EMAIL_CODE_TEMPLATES[DEFAULT_LOCALE];
+  // `Object.hasOwn` 而不是 `EMAIL_CODE_TEMPLATES[locale] ?? …`：`{}` 字面量带着 `Object.prototype`，
+  // 传 `'constructor'` / `'toString'` / `'__proto__'` 会命中继承来的函数（真值）⇒ `template.text`
+  // 不是函数、直接 TypeError，而不是落回缺省。本函数已 export，口径与 `locale.js#normalizeLocale`
+  // 同一纪律（那边 :53 有同一条账）。
+  const template = Object.hasOwn(EMAIL_CODE_TEMPLATES, locale)
+    ? EMAIL_CODE_TEMPLATES[locale]
+    : EMAIL_CODE_TEMPLATES[DEFAULT_LOCALE];
   const minutes = Math.max(1, Math.round(ttlSeconds / 60));
   return {
     subject: template.subject,

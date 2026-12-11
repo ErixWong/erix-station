@@ -308,7 +308,12 @@ const TEST_MAIL_TEMPLATES = {
  */
 export function buildTestMessage({ to, at, locale = 'zh-CN' }) {
   const stamp = at instanceof Date ? at.toISOString() : String(at ?? new Date().toISOString());
-  const template = TEST_MAIL_TEMPLATES[locale] ?? TEST_MAIL_TEMPLATES['zh-CN'];
+  // `Object.hasOwn` 而不是 `TEST_MAIL_TEMPLATES[locale] ?? …`：`{}` 字面量带着 `Object.prototype`，
+  // 传 `'constructor'` / `'__proto__'` 这类名会命中继承来的函数 ⇒ `template.text` 不是函数、直接
+  // TypeError，而不是落回缺省。本函数已 export，口径同 `locale.js#normalizeLocale`（那边 :53 同一条账）。
+  const template = Object.hasOwn(TEST_MAIL_TEMPLATES, locale)
+    ? TEST_MAIL_TEMPLATES[locale]
+    : TEST_MAIL_TEMPLATES['zh-CN'];
   return {
     to,
     subject: template.subject,

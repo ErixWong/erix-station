@@ -142,6 +142,9 @@ export class FakePool {
           auth_source: u.auth_source,
           email: u.email ?? null,
           must_change_password: u.must_change_password === true,
+          // #1031 第 1 片：`loadActiveUser` 的 SELECT 里带 `locale`（生产 `auth.js:317`），重发路径靠它
+          // 定发信语言。漏投影这一列 ⇒ `loaded.user.locale` 恒 undefined ⇒ 账号语言整条失效而用例看不见。
+          locale: u.locale ?? null,
           // #472：同上（`loadActiveUser` 的 SELECT）。
           ...this.projectFileUpload(sql, u),
           // feat-261110-02：同理（第二步与审计要读这一位）。
