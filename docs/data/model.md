@@ -473,60 +473,60 @@ forwardAuth looks up this table by "the hash of the preview token", resolves `us
 | `parent_ticket_id` | ticket→session link (`→ preview_grants.id` self-reference, **nullable**): the session row points at the ticket it was derived from; ticket rows are `NULL`. The safe-replay branch queries the derived session by `parent_ticket_id=$ticket_id` (portal.md §2.7 step 6) |
 | `kind` | `ticket` (one-time) / `session` (host-only preview cookie, rolling renewal) |
 | `state` | `active / used / revoked / expired` (state machine: see §2.4); `used` exists only for tickets (`CHECK (kind='session') = (used_at IS NULL)`) |
-| `expires_at` | TTL 截止时刻：ticket **60s** ⚠️、session **15min** ⚠️ 滚动（portal.md §2.8） |
-| `used_at` | ticket 首次校验同事务原子置位（单次有效，重放 → `403 preview_ticket_used`） |
-| `revoked_at` | 显式吊销 / allocation `released` / 用户 `disabled`（portal.md §2.8/§2.9.3）/ **签发会话登出（#429，按 `login_session_id` 血缘回收，§2.4）** |
-| `last_seen_at` | session 最近一次校验通过（滚动续期刷新） |
-| `login_session_id` | **凭证血缘（#429，migration 0025）**：签发该凭证的登录会话（`→ login_sessions.id`，`ON DELETE SET NULL`，可空不回填）；ticket 行签发时写入，session 行兑换时继承 ticket 的值。登出撤销沿此列命中（portal.md §2.4）；列缺失（存量行）= 登出救不了，靠 TTL 自然到期 |
+| `expires_at` | TTL deadline: ticket **60s** ⚠️, session **15min** ⚠️ rolling (portal.md §2.8) |
+| `used_at` | Set atomically in the same transaction as the ticket's first successful check (single use, replay → `403 preview_ticket_used`) |
+| `revoked_at` | Explicit revocation / allocation `released` / user `disabled` (portal.md §2.8/§2.9.3) / **logout of the issuing session (#429, reclaimed along the `login_session_id` lineage, §2.4)** |
+| `last_seen_at` | The session's most recent successful check (refreshed by rolling renewal) |
+| `login_session_id` | **Credential lineage (#429, migration 0025)**: the login session that issued the credential (`→ login_sessions.id`, `ON DELETE SET NULL`, nullable and not backfilled); written when a ticket row is issued, and inherited from the ticket's value when a session row is exchanged. Logout revocation hits along this column (portal.md §2.4); the column is missing a value (pre-existing rows) = logout cannot save it, it relies on the TTL expiring naturally |
 
-**与 allocation 释放的联动**：allocation 为软删除（`state → released`），释放事务由 portal 应用层**同事务**把该 allocation 的 `active` 凭证置 `revoked`；forwardAuth 每请求重查 allocation `state` 双保险（portal.md §2.8）。外键为普通引用（无级联）：物理删除 allocation（reaper 硬删 released 过期行，§4）前须先清空引用它的本表行（grant reaper 先删过期/已吊销/已消耗行，或显式按 `allocation_id` 删）。`expired` 由 reaper 周期性懒打标；forwardAuth 有效性判定同时查 `state` 与 `expires_at > now()`（打标前窗口仍拒绝，双保险）。
+**Coupling with allocation release**: an allocation is soft-deleted (`state → released`); in the release transaction the portal application layer sets that allocation's `active` credentials to `revoked` **in the same transaction**; as a double safeguard forwardAuth re-queries the allocation `state` on every request (portal.md §2.8). The foreign key is a plain reference (no cascade): before an allocation is physically deleted (the reaper hard-deletes expired `released` rows, §4), the rows of this table referencing it must be cleared first (the grant reaper deletes expired/revoked/consumed rows first, or deletes explicitly by `allocation_id`). `expired` is lazily tagged by the reaper on a schedule; the forwardAuth validity check queries both `state` and `expires_at > now()` (the window before tagging is still rejected, double safeguard).
 
-### 1.22 `materialize_revisions` / `materialize_outbox` — 用户空间物化 outbox（A7 定稿）
+### 1.22 `materialize_revisions` / `materialize_outbox` — User-space materialization outbox (A7 finalized)
 
-与 `route_outbox`/`route_revisions` 同构但**独立成表**（不复用 `route_outbox`，避免与路由 reconciler 争抢同一行/同一租约/同一键空间）。聚合键 = **FDE**（`fde_id` = `users.id`），详见 user-space.md §7.1 与 schema.sql §9。
+Isomorphic to `route_outbox`/`route_revisions` but **a separate table** (`route_outbox` is not reused, to avoid contending with the routing reconciler over the same row/same lease/same key space). The aggregation key = **FDE** (`fde_id` = `users.id`), see user-space.md §7.1 and schema.sql §9 for details.
 
-| 关键字段 | 语义 |
+| Key fields | Semantics |
 |---|---|
-| `materialize_revisions.fde_id` | 主键：每 FDE 一个版本 head |
-| `materialize_revisions.revision` | 该 FDE 物化版本 head，单调递增 |
-| `materialize_outbox.fde_id` / `revision` | 聚合键与版本；`UNIQUE(fde_id, revision)`（同 FDE 同版本至多一条） |
-| `materialize_outbox.op` | `upsert` / `delete`；`delete` 用 tombstone（revision 递增 + op=delete，不物理删行） |
-| `materialize_outbox.state` | `pending / processing / published / failed`（状态机同 `route_outbox`，§2.5 语义同构） |
-| `materialize_outbox.attempts` / `lease_until` / `worker_id` | 物化租约与重试：领取 `pending→processing` 写 `claimed_at/lease_until/worker_id`；成功 `published`；失败 `attempts+1` 退回 `pending` 退避重试；耗尽 `failed`+告警；崩溃恢复由 reaper 回收过期 `processing` |
+| `materialize_revisions.fde_id` | Primary key: one version head per FDE |
+| `materialize_revisions.revision` | The materialization version head of that FDE, monotonically increasing |
+| `materialize_outbox.fde_id` / `revision` | The aggregation key and version; `UNIQUE(fde_id, revision)` (at most one row per FDE per version) |
+| `materialize_outbox.op` | `upsert` / `delete`; `delete` uses a tombstone (revision incremented + op=delete, the row is not physically deleted) |
+| `materialize_outbox.state` | `pending / processing / published / failed` (state machine same as `route_outbox`, §2.5 isomorphic semantics) |
+| `materialize_outbox.attempts` / `lease_until` / `worker_id` | Materialization lease and retry: claiming `pending→processing` writes `claimed_at/lease_until/worker_id`; on success `published`; on failure `attempts+1` returns the row to `pending` for backoff retry; when exhausted `failed` + alert; crash recovery is handled by the reaper reclaiming expired `processing` rows |
 
-**消费语义（快照隔离 + 同 FDE 串行 + latest-wins）**：materializer 只领取 `revision = materialize_revisions.revision`（head）的行（`FOR UPDATE SKIP LOCKED`）；渲染以**当前 DB desired state 重读**为唯一输入（纯函数，不依赖 payload 增量），因此每个 FDE 同时只有一个 head 被领取 → 同 FDE 并发物化天然串行；`revision < head` 的晚到旧事件/旧 tombstone 一律丢弃（latest-wins）。已删除文件（项目删除 → 该项目 `ports.json`/`.erix/AGENTS.md`/`.gitignore` 等）由 materializer 在消费时落盘清理（user-space.md §7.1）。
+**Consumption semantics (snapshot isolation + serialized per FDE + latest-wins)**: the materializer claims only rows with `revision = materialize_revisions.revision` (the head) (`FOR UPDATE SKIP LOCKED`); rendering takes **the current DB desired state re-read** as its sole input (a pure function, it does not depend on payload deltas), so per FDE only one head is claimed at a time → concurrent materialization for the same FDE is naturally serialized; late-arriving old events / old tombstones with `revision < head` are dropped outright (latest-wins). Deleted files (project deleted → that project's `ports.json`/`.erix/AGENTS.md`/`.gitignore` etc.) are cleaned up on disk by the materializer at consumption time (user-space.md §7.1).
 
-### 1.23 `schema_migrations` — 迁移台账（A6 定稿）
+### 1.23 `schema_migrations` — Migration ledger (A6 finalized)
 
-`version text PK` / `checksum text NOT NULL` / `applied_at timestamptz NOT NULL DEFAULT now()`（deploy-contract.md §3）。本文件（schema.sql）即 baseline，记录 `version='0000_baseline'`；baseline 的 checksum 由迁移 runner 在应用后写入真实 sha256（文件无法包含自身哈希，哨兵值见 schema.sql §10）。写入方 = 迁移 runner（`station_platform`）；读取方 = portal readiness（`station_portal` 只读本表，判「迁移到 head」——对比实际 migration head：baseline + `deploy/migrations/*.sql` 全部版本）。
+`version text PK` / `checksum text NOT NULL` / `applied_at timestamptz NOT NULL DEFAULT now()` (deploy-contract.md §3). This file (schema.sql) is the baseline, recorded as `version='0000_baseline'`; the baseline's checksum is written by the migration runner with the real sha256 after it applies the baseline (a file cannot contain its own hash, see schema.sql §10 for the sentinel value). Writer = the migration runner (`station_platform`); reader = portal readiness (`station_portal` reads only this table, deciding "migrated to head" — compared against the actual migration head: the baseline + all versions in `deploy/migrations/*.sql`).
 
-### 1.24 `login_pending` — 两步登录第一步的待决令牌（portal.md §2.2）
+### 1.24 `login_pending` — Pending token of the first step of two-step login (portal.md §2.2)
 
-口令校验成功后**仅**发短期 `pending_token`（默认 120s、单次消费），**不发 cookie**；`/api/auth/login/totp` 校验 TOTP 成功后才建立 `login_sessions` 并下发 session cookie。
+After the password check succeeds it issues **only** a short-lived `pending_token` (120s by default, consumed once) and **issues no cookie**; only after `/api/auth/login/totp` verifies the TOTP successfully does it create `login_sessions` and deliver the session cookie.
 
-| 关键字段 | 语义 |
+| Key fields | Semantics |
 |---|---|
-| `token_hash` | `sha256(pending_token)`，唯一；**只存哈希不存原文**（与 `login_sessions.token_hash` 同口径） |
-| `user_id` | 绑定用户（`→ users.id`）；令牌不能跨用户使用 |
-| `expires_at` | 短期 TTL（默认 120s）；过期后消费失败 → `401 pending_expired` |
-| `used_at` | 单次消费标记：原子 `UPDATE ... SET used_at=now() WHERE token_hash=$1 AND used_at IS NULL AND expires_at > now()`，影响 0 行 = 过期/已用/不存在 |
-| `created_ip` / `created_ua` | 签发来源（审计/排障） |
+| `token_hash` | `sha256(pending_token)`, unique; **only the hash is stored, not the raw token** (same ruling as `login_sessions.token_hash`) |
+| `user_id` | Bound to the user (`→ users.id`); the token cannot be used across users |
+| `expires_at` | Short-lived TTL (120s by default); consuming after expiry fails → `401 pending_expired` |
+| `used_at` | Single-consumption marker: atomic `UPDATE ... SET used_at=now() WHERE token_hash=$1 AND used_at IS NULL AND expires_at > now()`, 0 rows affected = expired / already used / does not exist |
+| `created_ip` / `created_ua` | Origin of issuance (audit/troubleshooting) |
 
-写入方 = portal（登录第一步）；消费方 = portal（登录第二步，单次原子消费）。
+Writer = portal (login step one); consumer = portal (login step two, single atomic consumption).
 
-### 1.25 `idempotency_keys` — 写操作幂等键台账（portal.md §1.4）
+### 1.25 `idempotency_keys` — Idempotency-key ledger for write operations (portal.md §1.4)
 
-> **来源：增量迁移 [`deploy/migrations/0001-idempotency-keys.sql`](../../deploy/migrations/0001-idempotency-keys.sql)（唯一来源）**。
-> baseline `docs/data/schema.sql` 自 P1 冻结、**不包含本表**（改 baseline 会破坏 `0000_baseline` 的 checksum，见 deploy-contract §3.3）。
-> 即：新库不会从 baseline 得到本表，必须应用迁移（`cli.js migrate` / `MIGRATE_ON_START=1`）。
+> **Source: the incremental migration [`deploy/migrations/0001-idempotency-keys.sql`](../../deploy/migrations/0001-idempotency-keys.sql) (the only source)**.
+> The baseline `docs/data/schema.sql` has been frozen since P1 and **does not contain this table** (changing the baseline would break the checksum of `0000_baseline`, see deploy-contract §3.3).
+> That is: a new database does not get this table from the baseline, it must apply the migration (`cli.js migrate` / `MIGRATE_ON_START=1`).
 
-POST 写端点的可选 `Idempotency-Key` 去重：同 `(user_id, endpoint, key)` 重复提交返回**首次结果**，不产生重复副作用（当前唯一使用者 `POST /api/sessions/:id/messages`，防断网重发产生两条 user 消息）。
+Optional `Idempotency-Key` deduplication for POST write endpoints: a repeated submission with the same `(user_id, endpoint, key)` returns **the first result** and produces no duplicate side effect (the only current user is `POST /api/sessions/:id/messages`, preventing a network resend from creating two user messages).
 
-| 关键字段 | 语义 |
+| Key fields | Semantics |
 |---|---|
-| `PRIMARY KEY (user_id, endpoint, key)` | 幂等键空间：按用户 + **具体端点（含路径参数）** + 客户端 key 隔离（同 key 跨 session 不串号） |
-| `request_hash` | 规范化请求体（`content` + `attachments[{kind,path,name}]`）的 `sha256`；命中且不一致 → `409 idempotency_key_reuse`（不重复执行副作用） |
-| `state` | `'in_progress'` 占位行 → 完成行 `'done'`（默认）。**先占位后执行**：并发同 key 只有一个请求能占到占位；`in_progress` 超过 5 分钟（`IDEMPOTENCY_IN_PROGRESS_STALE_MINUTES`）视为持有者崩溃残留，可被后续请求 UPDATE 抢回（否则该 key 被一次崩溃永久钉死） |
+| `PRIMARY KEY (user_id, endpoint, key)` | Idempotency key space: isolated by user + **the concrete endpoint (including path parameters)** + the client key (the same key does not cross sessions) |
+| `request_hash` | `sha256` of the canonicalized request body (`content` + `attachments[{kind,path,name}]`); hit but mismatched → `409 idempotency_key_reuse` (side effects are not executed twice) |
+| `state` | `'in_progress'` placeholder row → completion row `'done'` (default). **Placeholder first, then execute**: among concurrent requests with the same key only one can take the placeholder; an `in_progress` older than 5 minutes (`IDEMPOTENCY_IN_PROGRESS_STALE_MINUTES`) is treated as residue from a crashed holder and can be UPDATE-d back by a later request (otherwise that key is pinned forever by one crash) |
 | `claim_token` | **owner fencing** 标识：占位/抢回时写入 `crypto.randomUUID()`（抢占回会改写它）。台账转 `done`、补记与释放一律带 `AND claim_token = $` 条件，故被抢回的旧持有者的迟到写入一律 0 行（旧持有者 `record` 命中 0 行 → `409 idempotency_conflict`，其业务事务回滚）。`done` 行保留最后一次占位的值 |
 | `status_code` / `response` | 首次响应的状态码与响应体，回放时原样返回（`POST .../messages` = `202`）；**占位行为 NULL**（结果尚未产生，回放只读 `done` 行，故不会回放出占位态）。写入时机：与业务写入**同事务**（fn 在自身事务内调 `record(client, …)`，portal.md §1.4），故没有「有台账无业务写入」的窗口 |
 | `created_at` | 双用途：① TTL 基准——命中判定带 `created_at > now() - interval '24 hours'`；② `in_progress` 陈旧判定基准。过期行由 portal reaper 低频（≈1h）物理 `DELETE`（`idempotency.js` `purgeExpired`）；`idempotency_keys_created_idx` 供该扫描 |
