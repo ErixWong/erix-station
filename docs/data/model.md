@@ -195,46 +195,46 @@ See §3. `UNIQUE(run_id, round)`. **The `record` jsonb stores the upstream Round
 
 **`append_seq` and ordering within the same round (migration 0016, erix-agent 0.16.0)**: one `(transcript_key, round)` can have multiple rows (CLI line-number reuse + the engine's `:resume` catch-up run persisting again; session rows have `run_id IS NULL` and are therefore not bound by `UNIQUE(run_id, round)`). `append_seq bigint` (default `nextval`) is the **persistent append sequence**: for new rows the sequence guarantees a strictly append-ordered sequence. Existing rows were backfilled deterministically by `created_at, id` (an approximate restoration of historical rows). The `load()` contract requires returning same-round records in append order (the engine does not sort a second time), so `getSessionTranscript` / legacy `getTranscript` use `ORDER BY round ASC, append_seq ASC` — one must not depend on `created_at`, on the execution plan, or on primary-key scan order (a real machine already has same-round rows whose `created_at` is exactly identical).
 
-### 1.11 快照表（run snapshot，crash-resume 的落点）**【已退役：迁移 `0041`，issue #640】**
+### 1.11 Snapshot table (run snapshot, the landing point of crash-resume) **[retired: migration `0041`, issue #640]**
 
-> 表原名在下面这几段历史文字里**不再重复写出**（判据：活文档里不留这个名字）——建表 DDL 见
-> `deploy/migrations/0006-session-transcript.sql`，清存量见 `0034-prune-stale-run-checkpoints.sql`，
-> 撤表见 `0041-retire-run-checkpoints.sql`；它从 0001 baseline 就在，所以冻结件里那句建表语句照旧。
+> The table's original name is **not written out again** in the historical passages below (rule: a live document does not keep this name) — the CREATE TABLE DDL is in
+> `deploy/migrations/0006-session-transcript.sql`, the pruning of existing rows in `0034-prune-stale-run-checkpoints.sql`,
+> and the drop in `0041-retire-run-checkpoints.sql`; it has been present since the 0001 baseline, so that CREATE TABLE statement in the frozen artifact stays as is.
 
-> ⚠ **这张表已经不存在了**（2026-11-17，issue #640）。erix-agent 0.33.0（上游 #838 S2，本站 #530）
-> 把 run snapshot 整个退役 ⇒ 引擎不再调 `saveRunSnapshot` / `loadLatestRunSnapshot`，恢复只靠账本
-> （`transcript_rounds` 的轮记录 + `transcript_recovery_rows` 的 `tool-executed` 证据）。本站随之删掉
-> store 方法、agentd 转发、四个 internal 端点，并用 `0041-retire-run-checkpoints.sql` 撤表
-> （撤前真库 17 行 / 565,248 B、`max(updated_at)` = 2026-11-11，零写入；FK 是 child 端、零视图/触发器依赖）。
-> **下面整节留着是历史读法**：旧 ledger、旧事件载荷、旧 runner 日志里的 revision CAS / `checkpoint_stale`
-> / `checkpoint_failed` 都要能对上号。**新代码不要照本节写**（照 §1.9/§1.10 的账本写）。
+> ⚠ **This table no longer exists** (2026-11-17, issue #640). erix-agent 0.33.0 (upstream #838 S2, this site #530)
+> retired run snapshot entirely ⇒ the engine no longer calls `saveRunSnapshot` / `loadLatestRunSnapshot`, and recovery relies only on the ledger
+> (the round records of `transcript_rounds` + the `tool-executed` evidence in `transcript_recovery_rows`). This site accordingly deleted the
+> store methods, the agentd forwarding, and the four internal endpoints, and dropped the table with `0041-retire-run-checkpoints.sql`
+> (before the drop the real DB held 17 rows / 565,248 B, `max(updated_at)` = 2026-11-11, zero writes; the FK was on the child side, with zero view/trigger dependencies).
+> **The whole section below is kept as a historical reading**: revision CAS / `checkpoint_stale` in old ledgers, old event payloads, and old runner logs
+> / `checkpoint_failed` must all stay identifiable. **New code must not be written against this section** (write it against the ledger of §1.9/§1.10).
 
-**每 transcript key 一行**（run 模式以 run 为 key，session 模式以 session 为 key）：erix-agent 0.14.0 的 `saveRunSnapshot` / `loadLatestRunSnapshot` 是**latest-only 覆盖读写**。写入语义 = `INSERT ... ON CONFLICT ... WHERE <表>.revision < EXCLUDED.revision`（单行覆盖 + **revision CAS**，重试同一 revision 安全；portal.md §9.8 已标退役）。这组 optional snapshot 能力成对实现时提供 crash-resume；写失败经 HTTP adapter retry 后仍抛 `checkpoint_failed`（runner-integration §9.2）。原「本地 file 优先 + DB 异步复制」装饰器建议已按决策者裁定**不采纳**（D2' 纯 DB；代价见 runner-integration §9.4）。
+**One row per transcript key** (run mode keys by run, session mode keys by session): `saveRunSnapshot` / `loadLatestRunSnapshot` in erix-agent 0.14.0 were **latest-only overwrite read/write**. Write semantics = `INSERT ... ON CONFLICT ... WHERE <table>.revision < EXCLUDED.revision` (single-row overwrite + **revision CAS**; retrying the same revision is safe; portal.md §9.8 already marks it retired). This optional snapshot capability provides crash-resume when the pair is implemented; a write failure still throws `checkpoint_failed` after the HTTP adapter retry (runner-integration §9.2). The original "local file first + asynchronous DB replication" decorator proposal was **not adopted** per the decision-maker's ruling (D2' pure DB; the cost is in runner-integration §9.4).
 
-**单调性（revision CAS，issue #8）**：`revision bigint NOT NULL DEFAULT 0` 是每 transcript key 的**单调版本号**。worker 每实例从 0 起递增；portal 端 `DO UPDATE ... WHERE <表>.revision < EXCLUDED.revision`——**旧 revision 的覆盖写被拒（0 行更新 → `409 checkpoint_stale`）**，解决「延迟到达的旧快照覆盖新快照」。resume 时 worker 经 U9 读回当前 `revision`，继续从 `revision+1` 起计，避免新 worker从 0 起计被 CAS 误拒。`seq` 仍是**调用方本地元数据、不落库**（其值在数值上可等于 revision，但不具权威性；runner-integration §9.5）。
+**Monotonicity (revision CAS, issue #8)**: `revision bigint NOT NULL DEFAULT 0` is the **monotonic version number** per transcript key. Each worker instance increments from 0; on the portal side `DO UPDATE ... WHERE <table>.revision < EXCLUDED.revision` — **an overwrite carrying an older revision is rejected (0 rows updated → `409 checkpoint_stale`)**, which solves 'a late-arriving old snapshot overwriting the newer one'. On resume the worker reads the current `revision` back via U9 and continues counting from `revision+1`, so a new worker starting from 0 is not wrongly rejected by the CAS. `seq` remains **caller-local metadata, never stored in the DB** (its value may numerically equal the revision but carries no authority; runner-integration §9.5).
 
-> **⚠ 整段已于 2026-11-17 作废（#640 / 迁移 `0041`）**：`run_checkpoints` 表**已删**、U8/U9 端点**已删**，
-> 所以下面关于「终态 run 读不到 / 只能给未完成 run 用」的口径只对**历史库**有意义，现役代码里没有这条读面。
-> 恢复只靠账本。保留原文是为了解释 `0034` 当年的取舍。
+> **⚠ The whole passage was voided on 2026-11-17 (#640 / migration `0041`)**: the `run_checkpoints` table **has been dropped**, the U8/U9 endpoints **have been dropped**,
+> so the wording below about 'unreadable for terminal runs / usable only for unfinished runs' only makes sense for **historical databases**; current code has no such read surface.
+> Recovery relies on the ledger only. The original text is kept to explain the trade-off `0034` made back then.
 
-**时间边界（自迁移 `0034`，PR #509）：终态 run 的 run-keyed 快照读不到了 ⇒ 它只能给「未完成的 run」用**。
-`getLatestCheckpoint`（`portal/src/internal.js`，端点 U9 `GET .../runs/:id/checkpoint/latest`）对**已终态的 run**
-会**返回空**（内部 `null` ⇒ HTTP `204`）——**它是返回空，不是报错**：鉴权层仍然允许终态 run 读（只有非终态 run 才校
-`X-Claim-Token`），只是**那一行已经不在表里了**——`0034` 的谓词 (a)（`transcript_key IS NULL` 且那个 run
-`status IN ('finished','failed')`）专清这一类（dev 实测命中 14 行 / 304,496 B）。**时间精度**：迁移只处理它执行
-那一刻的存量，而现网没有会自动重跑 `0034` 的 reaper ⇒ **那之后才终态**的 run，它的 run-keyed 行只是「下一支清理迁移
-来之前还躺着」——所以不能拿「这条今天还读得到」当契约：**终态 run 的 run-keyed 快照从此不是 durable 读面**，
-调用方必须只对**未完成 run**（`queued` / `running` / `cancelling`）读它。为什么可以这样：快照的唯一用途是
-**接力一个没跑完的 run**（上游契约把它钉成 latest-only autosave + optional 能力，缺席的语义就是「没得到崩溃接力」，
-下一次 run 照常从 `transcript_rounds` 账本重建上下文 ⇒ 不丢正文），run 已终态 ⇒ 不会再有 attempt 去读它 ⇒
-那一行是纯死重（取证在 `deploy/migrations/0034-prune-stale-run-checkpoints.sql` 头注释）。
+**Time boundary (since migration `0034`, PR #509): the run-keyed snapshot of a terminal run can no longer be read ⇒ it is usable only for 'unfinished runs'**.
+`getLatestCheckpoint` (`portal/src/internal.js`, endpoint U9 `GET .../runs/:id/checkpoint/latest`) **for a run that is already terminal**
+**returns empty** (internally `null` ⇒ HTTP `204`) — **it returns empty, it does not error**: the auth layer still allows terminal runs to read (only non-terminal runs are checked for
+`X-Claim-Token`); it is just that **that row is no longer in the table** — predicate (a) of `0034` (`transcript_key IS NULL` and that run's
+`status IN ('finished','failed')`) clears exactly this class (dev measurement hit 14 rows / 304,496 B). **Time precision**: the migration only handles the existing rows at the moment it
+runs, and nothing in production automatically re-runs `0034` ⇒ for a run that turns terminal **after that moment**, its run-keyed row is merely 'still lying there until the next pruning migration
+migration arrives' — so 'this row is still readable today' cannot be treated as a contract: **a terminal run's run-keyed snapshot is no longer a durable read surface**, and
+callers must read it only for **unfinished runs** (`queued` / `running` / `cancelling`). Why this is acceptable: the snapshot's sole purpose is
+**relaying a run that did not finish** (the upstream contract pins it as latest-only autosave + optional capability; the meaning of its absence is 'no crash relay obtained',
+the next run rebuilds its context from the `transcript_rounds` ledger as usual ⇒ no body text is lost), and a run that is already terminal ⇒ no attempt will ever read it ⇒
+that row is pure dead weight (the evidence is in the header comment of `deploy/migrations/0034-prune-stale-run-checkpoints.sql`).
 
-> **⚠ 这一整条已于 2026-11-17 作废（issue #640，迁移 `0041`）**：erix-agent **0.33.0** 让 run snapshot
-> 彻底退役（引擎零调用 `saveRunSnapshot` / `loadLatestRunSnapshot` / `loadLatestCheckpoint`），所以
-> **`run_checkpoints` 整张表已撤** —— 上面关于「run-keyed 行 / session 作用域那一路」的区分、
-> 以及「现役 runner 走 session 端点」这些口径**都不再成立**：两条作用域一起没了。
-> 现在的唯一 durable 读面是**账本**（`transcript_rounds` / `run_events` / `transcript_recovery_rows`），
-> 快照不再参与持久化与恢复。上游口径见 `erix-agent` 的 `docs/host-upgrade-guide-0.33.0.md` §2。
+> **⚠ This entire entry was voided on 2026-11-17 (issue #640, migration `0041`)**: erix-agent **0.33.0** retired run snapshot
+> completely (the engine makes zero calls to `saveRunSnapshot` / `loadLatestRunSnapshot` / `loadLatestCheckpoint`), so
+> **the entire `run_checkpoints` table was dropped** — the distinction above between 'run-keyed rows / the session-scoped path'
+> and the claims that 'the current runner goes through the session endpoint' **no longer hold**: both scoping paths are gone together.
+> the only durable read surface now is the **ledger** (`transcript_rounds` / `run_events` / `transcript_recovery_rows`);
+> snapshots no longer take part in persistence or recovery. For the upstream wording see §2 of `docs/host-upgrade-guide-0.33.0.md` in `erix-agent`.
 
 ### 1.12 `run_events` — 第③层：流式事件日志
 
