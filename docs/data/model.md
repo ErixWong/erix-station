@@ -420,16 +420,16 @@ Dispatch = **pull**: agentd long-polls `POST /api/internal/claim` (hold ≤30s �
 
 **Semantics**: within a DB transaction portal writes the desired state (`port_allocations` / `fde_llm_bindings`) plus one row in this table, and **in the same transaction** increments `route_revisions.revision` via `SELECT ... FOR UPDATE`; **the Traefik file provider is asynchronous, idempotently derived state** (a PG transaction cannot encompass a file write). `delete` uses a tombstone; at startup routes are fully rebuilt from the DB (idempotent); the reconciler consumes the outbox with debounce/batch merging and atomically replaces the file after validating a temp file (topology.md §8). `route_revisions` is the "per-aggregate version head" (`PRIMARY KEY(aggregate, aggregate_id)`); `route_outbox.(aggregate, aggregate_id, revision)` relates to it in the same key space (not a foreign key: the outbox is append-only history, the head stores only the current maximum version).
 
-### 1.19 `tool_outputs` — 工具结果全文另存（topology.md §9）
+### 1.19 `tool_outputs` — separate storage of full tool results (topology.md §9)
 
-| 关键字段 | 语义 |
+| Key field | Semantics |
 |---|---|
-| `run_id` / `tool_call_id` | 归属 run 与工具调用；`tool_call_id` 为**外部 `call_id`**（对齐 `tool_calls.call_id`），复合外键 `(run_id, tool_call_id) REFERENCES tool_calls (run_id, call_id)`；`UNIQUE(run_id, tool_call_id)` |
-| `bytes` / `sha256` | 字节数与 sha256（阈值判定、配额、digest 校验/去重） |
-| `body` | 工具结果全文；**超过阈值才另存**——事件里只放 `result_digest` + 引用（`tool_outputs.id`），避免打爆 `run_events` |
+| `run_id` / `tool_call_id` | the owning run and tool call; `tool_call_id` is the **external `call_id`** (aligned with `tool_calls.call_id`), with the composite foreign key `(run_id, tool_call_id) REFERENCES tool_calls (run_id, call_id)`; `UNIQUE(run_id, tool_call_id)` |
+| `bytes` / `sha256` | byte count and sha256 (threshold decisions, quota, digest verification/deduplication) |
+| `body` | the full tool result; **stored separately only past the threshold** — the event carries only `result_digest` + a reference (`tool_outputs.id`), so as not to blow up `run_events` |
 
-> **`tool_call_id` canonical 规则（`tool_outputs` / `approvals` 一致）**：外部 ID = `tool_calls.call_id`（事件流 `tool_use`/`tool_result`/`tool_call_delta` 的 `tool_call_id`，字符串如 `tc_301`）；`tool_calls.id` 是**内部主键（uuid），不外露、不进 API 载荷**。两表都以复合外键 `(run_id, tool_call_id) REFERENCES tool_calls (run_id, call_id)` 关联（`tool_calls` 有 `UNIQUE(run_id, call_id)`）。
-> ⚠️ **审批契约（issue #10）**：超时语义已定稿（`pending → expired`，由 portal 打标，topology.md §4-L6）；`tool_call_id` 是否改判为 UUID 仍待 #10 确认——若改判则同步 `approvals` / `tool_outputs` 两表。
+> **The `tool_call_id` canonical rule (consistent across `tool_outputs` / `approvals`)**: external ID = `tool_calls.call_id` (the `tool_call_id` of the event stream's `tool_use`/`tool_result`/`tool_call_delta`, a string such as `tc_301`); `tool_calls.id` is the **internal primary key (uuid), never exposed and never entering API payloads**. Both tables relate through the composite foreign key `(run_id, tool_call_id) REFERENCES tool_calls (run_id, call_id)` (`tool_calls` has `UNIQUE(run_id, call_id)`).
+> ⚠️ **The approval contract (issue #10)**: the timeout semantics are settled (`pending → expired`, tagged by portal, topology.md §4-L6); whether `tool_call_id` will be re-judged as a UUID still awaits confirmation in #10 — if it is, both `approvals` and `tool_outputs` are updated in step.
 
 ### 1.20 `fde_llm_bindings` — FDE ↔ LiteLLM 虚拟 key 绑定（规格 §11.3，migration 0010）
 
