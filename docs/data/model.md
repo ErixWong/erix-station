@@ -1023,22 +1023,22 @@ Other constraints: `FOREIGN KEY (item_id, name) REFERENCES capability_params(ite
 
 **Who writes, who reads**: write = `portal/src/http.js` (changed from the admin console); read = `portal/src/session-title.js` (the title) + `portal/src/materializer.js` (generating `AGENTS.md`).
 
-### 1.47 `runtime_settings` — 运行时旋钮的 DB 真相（issue #677，migration 0046）
+### 1.47 `runtime_settings` — the DB source of truth for runtime knobs (issue #677, migration 0046)
 
-**用途**：把 registry 旋钮的稳定值落库；读侧要的是「它是个 JSON 标量」这个类型事实。
+**Purpose**: persist the stable values of registry knobs to the DB; what the read side needs is the type fact "it is a JSON scalar".
 
-**列定义**：
+**Column definitions**:
 
-| 列 | 类型 | 约束 | 说明 |
+| Column | Type | Constraint | Notes |
 |---|---|---|---|
-| `key` | `text` | `PRIMARY KEY` | 旋钮稳定标识 = registry key（例 `demo.limit`） |
-| `value` | `jsonb` | `NOT NULL` | 值；写侧只收 number / boolean / string；对象 / 数组读侧判非法并回落 |
-| `updated_at` | `timestamptz` | `NOT NULL DEFAULT now()` | 改时刻 |
-| `updated_by` | `uuid` | 可空 | 改动人 |
+| `key` | `text` | `PRIMARY KEY` | the knob's stable identity = the registry key (example `demo.limit`) |
+| `value` | `jsonb` | `NOT NULL` | the value; the write side only accepts number / boolean / string; objects / arrays are judged invalid by the read side and fall back |
+| `updated_at` | `timestamptz` | `NOT NULL DEFAULT now()` | when it was updated |
+| `updated_by` | `uuid` | nullable | who changed it |
 
-**值域 / 状态机**：`value` 必须是 JSON 标量（number / boolean / string）；无状态机。
+**Value domain / state machine**: `value` must be a JSON scalar (number / boolean / string); no state machine.
 
-**谁写谁读**：写 = `portal/src/cli.js` / `portal/src/http.js`；读 = `portal/src/preview.js` 等各消费方。
+**Who writes, who reads**: write = `portal/src/cli.js` / `portal/src/http.js`; read = `portal/src/preview.js` and the other consumers.
 
 ### 1.48 `transcript_recovery_rows` — transcript 恢复行的落库（issue #500，migration 0038）
 
