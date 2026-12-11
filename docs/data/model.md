@@ -1124,25 +1124,25 @@ Primary key: `PRIMARY KEY (transcript_key, dedup_key)`.
 ### 2.2 `port_allocations.state`
 
 ```
- 创建（项目/run 端口分配：同一 DB 事务写 port_allocations + route outbox）
+ created (project/run port allocation: one DB transaction writes port_allocations + the route outbox)
         │
-   ┌────▼─────┐  首次 forward-auth 放行（幂等升级）   ┌────────┐
+   ┌────▼─────┐  first forward-auth pass-through (idempotent upgrade)   ┌────────┐
    │ allocated│ ──────────────────────────────────────▶ │ active │
    └────┬─────┘                                         └───┬────┘
-        │        项目删除 / run 结束 / 配额回收（同一 DB 事务写 outbox tombstone）      │
+        │        project deleted / run ended / quota reclaimed (one DB transaction writes an outbox tombstone)      │
         └──────────────────────┬────────────────────────────┘
                             ┌──▼──────┐
-                            │ released│（released_at 必填，reaper 定期清理）
+                            │ released│ (released_at required, the reaper cleans up periodically)
                             └─────────┘
 ```
 
-| 状态 | 产生方 | 消费方 |
+| State | Producer | Consumer |
 |---|---|---|
-| `allocated` | portal：项目创建 / run 启动时的分配事务（规格 §7.2 第 3 步 / §8.2） | forward-auth：放行（portal.md §2.7 第 2 步）；portal：同一 DB 事务写 `port_allocations`（desired state）+ route outbox；`ports.json` 由 portal 在事务提交后原子写 bind mount；reconciler 异步幂等发布 Traefik 路由（同源，规格 §8.1） |
-| `active` | portal：首次 forward-auth 放行（`200 + X-Auth-User`）后幂等升级（`UPDATE ... WHERE state='allocated'`，规格 §8.6） | forward-auth：放行；UI：预览卡片「在线」展示；报表 |
-| `released`（终态） | portal：项目删除 / run 结束 / reaper 回收（规格 §8.2） | forward-auth：**403**（portal.md §2.7）；分配器：端口与 hostname 可复用（部分唯一索引不再覆盖）；reaper：过期清理 |
+| `allocated` | portal: the allocation transaction at project creation / run start (spec §7.2 step 3 / §8.2) | forward-auth: pass-through (portal.md §2.7 step 2); portal: one DB transaction writes `port_allocations` (desired state) + the route outbox; `ports.json` is written atomically by portal to the bind mount after the transaction commits; the reconciler publishes Traefik routes asynchronously and idempotently (same source, spec §8.1) |
+| `active` | portal: the idempotent upgrade after the first forward-auth pass-through (`200 + X-Auth-User`) (`UPDATE ... WHERE state='allocated'`, spec §8.6) | forward-auth: pass-through; UI: the "online" display on the preview card; reports |
+| `released` (terminal state) | portal: project deletion / run end / reaper reclamation (spec §8.2) | forward-auth: **403** (portal.md §2.7); the allocator: the port and hostname become reusable (the partial unique index no longer covers them); reaper: expiry cleanup |
 
-> 已定稿（规格 §8.6）：`allocated → active` 由**首次 forward-auth 放行**触发（`200 + X-Auth-User`）。portal 在放行判定通过后的同次处理内幂等升级（`UPDATE ... SET state='active' WHERE id=$1 AND state='allocated'`）：首次放行才升级、后续放行影响 0 行、已 `released` 不会误升级；升级**不写 route outbox、不重发路由**（`allocated` / `active` 转发语义一致，规格 §8.6）。`active` 状态在 DB（原理三），FDE 容器 / Traefik 路由 / `ports.json` 重建后**不回落**，唯一回退路径是 `released`（无 `active → allocated` 逆转换）。P1 无预览路由，故 P1 期间 allocation 恒为 `allocated`，`active` 只在 P2 预览启用后出现。
+> Finalized (spec §8.6): `allocated → active` is triggered by the **first forward-auth pass-through** (`200 + X-Auth-User`). In the same request handling after the pass-through decision passes, portal upgrades idempotently (`UPDATE ... SET state='active' WHERE id=$1 AND state='allocated'`): only the first pass-through upgrades, later ones affect 0 rows, and an already `released` row is never upgraded by mistake; the upgrade **does not write the route outbox and does not re-publish routes** (the forwarding semantics of `allocated` / `active` are identical, spec §8.6). The `active` state lives in the DB (principle three) and does **not fall back** after the FDE container / Traefik route / `ports.json` is rebuilt; the only rollback path is `released` (there is no reverse `active → allocated` transition). P1 has no preview routes, so during P1 an allocation is always `allocated`, and `active` only appears once P2 preview is enabled.
 
 ### 2.3 `approvals.status`
 
