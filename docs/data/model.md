@@ -1234,81 +1234,81 @@ Primary key: `PRIMARY KEY (transcript_key, dedup_key)`.
 ### 2.7 `fde_llm_bindings.state`
 
 ```
- 建虚拟 key（portal 调网关 admin API → 写行 active）
+ Create virtual key (portal calls the gateway admin API → write row as active)
         │
-   ┌────▼────┐   offboarding / 轮换旧代次   ┌────────┐
+   ┌────▼────┐   offboarding / rotate the previous generation   ┌────────┐
    │ active  │ ───────────────────────────▶ │ revoked│
    └─────────┘                              └────────┘
 ```
 
-| 状态 | 产生方 | 消费方 |
+| State | Producer | Consumer |
 |---|---|---|
-| `active` | portal：onboarding 建虚拟 key（网关 admin API + 本表一行 + Traefik 注入路由 outbox） | Traefik：`Authorization` 注入；网关：额度/模型白名单/用量 |
-| `revoked`（终态） | portal：offboarding / 轮换（旧代次吊销，`revoked_at` 必填） | Traefik：删除对应 LLM 注入路由（outbox op=delete）；网关：吊销 key |
+| `active` | portal: create the virtual key at onboarding (gateway admin API + one row in this table + Traefik injection-route outbox) | Traefik: `Authorization` injection; gateway: quota / model allowlist / usage |
+| `revoked` (terminal state) | portal: offboarding / rotation (revoke the previous generation, `revoked_at` required) | Traefik: delete the corresponding LLM injection route (outbox op=delete); gateway: revoke the key |
 
-### 2.8 崩溃恢复流程（run 级，方案 B：同 run_id re-claim）
+### 2.8 Crash recovery flow (run level, Plan B: re-claim under the same run_id)
 
-> ⚠️ 待决策者确认：本文按 principles §3（容器是牲口、状态在中心）倾向 **方案 B**；方案 A（不自动 resume，新 run + `resume_from_run_id`）为备选，取舍见 runner-integration §6.5。
+> ⚠️ Pending confirmation from the decision maker: this document follows principles §3 (containers are cattle, state lives in the centre) and leans toward **Plan B**; Plan A (no automatic resume, a new run + `resume_from_run_id`) is the fallback alternative, see runner-integration §6.5 for the trade-off.
 
-一个 `run`（`runs.id`）= 一次逻辑任务，可跨多次容器生命周期/worker 进程；每次（re-）start 是一个 **attempt**（`run_queue.attempts`），上限 `max_attempts`。
+One `run` (`runs.id`) = one logical task, which can span multiple container lifecycles / worker processes; each (re-)start is one **attempt** (`run_queue.attempts`), capped at `max_attempts`.
 
 ```
- 入队(pending) → claim(attempts=1, 发 claim_token/lease) → running ──┐
-      ▲                                                              │ worker 崩 / agentd 崩 / 容器重建 / 网络分区
-      │  attempts < max_attempts（claim 时已 +1，回 pending 不递增）   ▼
-      │◀──────────────────────── re-claim（resume:true，claim 时 attempts++）──┘
+ enqueue(pending) → claim(attempts=1, issue claim_token/lease) → running ──┐
+      ▲                                                              │ worker crash / agentd crash / container rebuilt / network partition
+      │  attempts < max_attempts(already +1 at claim time, going back to pending does not increment)   ▼
+      │◀──────────────────────── re-claim(resume:true, attempts++ at claim time)──┘
       │ attempts >= max_attempts
-      └────────────────────────→ run failed(max_attempts_exceeded)（终态）
-   （A2 例外：runs.status='cancelling' 时不论 attempts，直接收敛 finished/aborted，不 re-claim）
+      └────────────────────────→ run failed(max_attempts_exceeded) (terminal state)
+   (A2 exception: when runs.status='cancelling', regardless of attempts, converge directly to finished/aborted, no re-claim)
 ```
 
-| 步骤 | 负责方 | 动作 |
+| Step | Owner | Action |
 |---|---|---|
-| 崩溃检测 | agentd（worker 非预期 exit）/ portal（心跳 3 次丢失 ≈45s 判容器死） | worker 崩：agentd 走 U12 release + 重新 claim；agentd/容器崩：portal reaper 待 `lease_until` 过期回收 |
-| 回收 | portal（reaper） | **A2 分支**：`runs.status='cancelling'` → queue `cancelled` + runs `finished`（`termination.reason='aborted'`），不回 pending；**A1 分支**：`attempts < max_attempts` → 回 `pending`（清 claim_token/owner_container_id/lease/claimed_at，**attempts 不变**）；`attempts >= max_attempts` → `done` + runs `failed(max_attempts_exceeded)` |
-| 重新认领 | 新 agentd（重建后）或原 agentd（分区恢复后） | 按 **user_id 路由**领取且 `runs.status IN ('queued','running')`（非 container_id，§1.16）；新 claim_token 使旧 token 失效 |
-| 双写防护 | portal | 旧 worker 任何写（事件/checkpoint/终态）→ `lease_lost` → 旧 agentd 本地 abort、丢缓冲（§4.5） |
-| resume | 新 worker | `resume = attempt > 1`；~~引擎从快照表（本 run_id 单行）+ `transcript_rounds`（本 run_id）恢复，checkpoint revision 从 U9 读回继续 +1~~ ⇒ **自 erix-agent 0.33.0 / 本站 #640：只从 `transcript_rounds`（+ `transcript_recovery_rows`）恢复**，没有快照可读 |
-| 副作用隔离 | 平台 | **DB 状态写被 fencing 拒绝**；外部副作用（shell/网络/LLM）平台无法物理终止（原理四），由 attempt 边界 + 审计标记隔离（runner-integration §6.5） |
-| 终态 barrier | agentd | 全部事件批（U3）200 确认 + 全部 store 调用完成后，才提交 U2 终态；portal 合成 `run_end` 事件（runner-integration §7.6） |
+| Crash detection | agentd (unexpected worker exit) / portal (3 consecutive heartbeats lost ≈45s ⇒ container judged dead) | worker crash: agentd does U12 release + re-claim; agentd/container crash: portal reaper waits for `lease_until` to expire, then reclaims |
+| Reclaim | portal (reaper) | **A2 branch**: `runs.status='cancelling'` → queue `cancelled` + runs `finished` (`termination.reason='aborted'`), does not go back to pending; **A1 branch**: `attempts < max_attempts` → back to `pending` (clear claim_token/owner_container_id/lease/claimed_at, **attempts unchanged**); `attempts >= max_attempts` → `done` + runs `failed(max_attempts_exceeded)` |
+| Re-claim | a new agentd (after rebuild) or the original agentd (after partition recovery) | claims via **user_id routing** and only when `runs.status IN ('queued','running')` (not container_id, §1.16); the new claim_token invalidates the old token |
+| Double-write protection | portal | any write by the old worker (events / checkpoint / terminal state) → `lease_lost` → the old agentd aborts locally and drops its buffer (§4.5) |
+| resume | the new worker | `resume = attempt > 1`; ~~the engine restores from the snapshot table (single row for this run_id) + `transcript_rounds` (this run_id), and the checkpoint revision is read back from U9 and continues at +1~~ ⇒ **since erix-agent 0.33.0 / this site's #640: restore only from `transcript_rounds` (+ `transcript_recovery_rows`)**, there is no snapshot to read |
+| Side-effect isolation | platform | **DB state writes are rejected by fencing**; external side effects (shell / network / LLM) cannot be physically terminated by the platform (principle four), they are isolated by the attempt boundary + audit markers (runner-integration §6.5) |
+| Terminal-state barrier | agentd | only after all event batches (U3) are confirmed 200 + all store calls complete, commit the U2 terminal state; portal synthesizes the `run_end` event (runner-integration §7.6) |
 
-**方案 B 的代价与 A5 口径（定稿）**：`runs.status` **不**在终态前多次 `running ↔ failed`——attempt 级失败（崩溃/re-claim）**不写 `runs.status`**，只记入 `run_queue.attempts`（claim 时递增）与 `audit_log`（`run.claim` / `run.lease_superseded` / `run.released` / `run.attempt_exhausted`）；`runs.status` 在崩溃恢复期间保持 `queued`/`running`，**只有**耗尽（`max_attempts_exceeded`）或非重试性错误（`checkpoint_failed` 重试耗尽 / `rate_limited`，§2.9）才置终态 `failed`。终态 `failed` 后无自动 resume（如需跨 run 续跑，那是方案 A 的 `resume_from_run_id`，本期不做）。UI 的「第 N 次尝试」由 `run_end.payload.attempt` 与 `audit_log` 展示，而非 `runs.status` 回跳。
+**The cost of Plan B and the A5 reading (finalized)**: `runs.status` does **not** go `running ↔ failed` repeatedly before the terminal state — attempt-level failures (crash / re-claim) **do not write `runs.status`**, they are recorded only in `run_queue.attempts` (incremented at claim time) and in `audit_log` (`run.claim` / `run.lease_superseded` / `run.released` / `run.attempt_exhausted`); `runs.status` stays `queued`/`running` throughout crash recovery, and **only** exhaustion (`max_attempts_exceeded`) or a non-retryable error (`checkpoint_failed` retries exhausted / `rate_limited`, §2.9) sets the terminal `failed`. After the terminal `failed` there is no automatic resume (if cross-run continuation is needed, that is Plan A's `resume_from_run_id`, not done this iteration). The UI's "Nth attempt" is shown from `run_end.payload.attempt` and `audit_log`, not from `runs.status` jumping back.
 
-### 2.9 `checkpoint_failed` 恢复口径（A3 定稿）**【历史口径：0.33.0 起不再产出该错误码】**
+### 2.9 `checkpoint_failed` recovery reading (A3 finalized) **[retired reading: since 0.33.0 this error code is no longer produced]**
 
-> ⚠ 本节整条是**旧档案读法**（表已由 `0041` 撤，见 §1.11）。留着的原因：`checkpoint_failed` 仍在
-> 可重试码值域里（旧 run 的 `runs.error_code` / `termination.errorCode` 写着它，重试判定读旧账时要用，
-> 理由见 `runner/lib/termination.js`）。**新 run 的同类失败叫 `persistence_failed`**（落的是账本写失败，
-> phase 可能是 `transcript` / `run_state`，也可能是旧档案里的 `checkpoint_before_tool` / `checkpoint_after_tool`）。
+> ⚠ This entire section is the **legacy-archive reading** (the table was already dropped by `0041`, see §1.11). The reason it is kept: `checkpoint_failed` is still
+> in the retryable code domain (old runs carry it in their `runs.error_code` / `termination.errorCode`, and retry decisions need it when reading the old ledger,
+> see `runner/lib/termination.js` for the reason). **For a new run the same class of failure is called `persistence_failed`** (what fails is a ledger write,
+> the phase may be `transcript` / `run_state`, or, in a legacy archive, `checkpoint_before_tool` / `checkpoint_after_tool`).
 
-| 项 | 结论 |
+| Item | Conclusion |
 |---|---|
-| 谁置 `checkpoint_failed` | **worker**：`runToolLoop` 在工具执行前/后 checkpoint 写失败时 fail-closed 抛错（adapter 已按 runner-integration §9.2 做 3 次重试，耗尽后透传）→ agentd 经 U2 终态上报 `failed`，`error={code:'checkpoint_failed', retryable:true}`；portal 落库 |
-| 是否可重试 | **adapter 层可重试**（3 次，1s/2s/5s）；**run 层不自动 re-claim**——它是引擎 fail-closed 判定而非进程崩溃，存储故障持续时 re-claim 只会原地重演；因此直接终态 `failed`（与 A1 的崩溃耗尽、A2 的 cancelling 并列的终态来源，不冲突） |
-| 恢复时 checkpoint 取哪一份 | **最新已持久化那一份**：快照表单行，U9 返回的 `snapshot + revision`。失败的那次 save 没有落库（revision CAS 拒旧/失败不写），不存在「半份 checkpoint」；`runs.status='failed'` 终态后不可 resume（终态 barrier） |
-| 与 revision CAS 的关系 | 失败写不改变快照表的 `revision`（要么 0 行更新被拒、要么网络失败未达库）；U9 读回的是上一个成功 revision；若将来启用同 run resume，从 `revision+1` 续计，不冲突 |
-| 是否需人工介入 | **是**：存储恢复 + 用户重发（`POST /messages` 产生新 run）。本期无跨 run resume（方案 A 不做），「进度未丢失」仅指 checkpoint/transcript 数据仍完整保留在 DB、可供未来 resume 或人工检查，**不**自动续跑 |
+| Who sets `checkpoint_failed` | **worker**: `runToolLoop` throws fail-closed when the checkpoint write before/after tool execution fails (the adapter has already done 3 retries per runner-integration §9.2, passing the error through once they are exhausted) → agentd reports `failed` as the U2 terminal state with `error={code:'checkpoint_failed', retryable:true}`; portal persists it |
+| Retryable? | **retryable at the adapter layer** (3 times, 1s/2s/5s); **no automatic re-claim at the run layer** — it is an engine fail-closed verdict, not a process crash; while the storage failure persists, a re-claim would only replay the same spot in place; therefore it goes straight to the terminal `failed` (a terminal-state source alongside A1's crash exhaustion and A2's cancelling, no conflict) |
+| Which checkpoint does recovery take | **the latest persisted one**: the single row of the snapshot table, the `snapshot + revision` returned by U9. The failed save never reached the DB (revision CAS rejects stale writes / a failed write writes nothing), there is no "half a checkpoint"; after the `runs.status='failed'` terminal state, resume is not possible (terminal-state barrier) |
+| Relation to revision CAS | a failed write does not change the snapshot table's `revision` (either the update touches 0 rows and is rejected, or the network fails and the write never reaches the DB); U9 reads back the last successful revision; if same-run resume is ever enabled, counting continues from `revision+1`, no conflict |
+| Does it need manual intervention | **Yes**: storage recovery + the user resends (`POST /messages` produces a new run). There is no cross-run resume this iteration (Plan A is not implemented); "progress not lost" only means the checkpoint/transcript data is still fully retained in the DB, available for a future resume or manual inspection — it does **not** continue running automatically |
 
 ---
 
-## 3. 三份数据的边界与「不混」的落地方式
+## 3. The boundaries of the three data sets and how "never mixing them" is implemented
 
-规格 §9.2 的三层划分（**①≠②≠③，直接混用的后果见规格原文**）：
+The three-layer split in spec §9.2 (**①≠②≠③; for the consequences of mixing them directly, see the spec original text**):
 
-| 层 | 表 | 内容 | 谁写 | 谁读 | 可折叠 |
+| Layer | Table | Content | Who writes | Who reads | Collapsible |
 |---|---|---|---|---|---|
-| ① 人看的对话 | `messages` | 用户输入 + assistant 最终回复（含 `synthetic` 标记的合成消息） | **portal**：用户消息（POST 时）；assistant 回复 = worker 终态上报、portal 落库（D1'） | **UI 唯一对话来源** | 否 |
-| ② canonical 消息 | `transcript_rounds` | 模型上下文 + resume 源（含 judge 注入、wrapup、nudge）；`record` = RoundRecord 全量真相，其余列派生 | **仅 portal internal 端点**（`appendRound` 映射，runner-integration §9.1）；runner 是 HTTP adapter 调用方，不直连 DB | **仅 `runToolLoop`**（resume / fold，经 `GET .../transcript`） | 是（fold 只影响视图） |
-| ③ 流式事件日志 | `run_events` | 带 seq 的事件信封（portal.md §5.3 全类型） | **仅 portal**（agentd 批量上报事件，portal 分配 seq 落库，runner-integration §7） | 前端 SSE / 断线重放 | 否 |
+| ① human-facing conversation | `messages` | user input + the assistant's final reply (including synthetic messages marked with `synthetic`) | **portal**: user messages (at POST time); the assistant reply = reported by the worker at its terminal state and persisted by portal (D1') | **the UI's only conversation source** | no |
+| ② canonical messages | `transcript_rounds` | model context + the resume source (including judge injections, wrapup, nudge); `record` = the full truth of the RoundRecord, the other columns are derived | **only portal's internal endpoint** (the `appendRound` mapping, runner-integration §9.1); the runner is an HTTP adapter caller and does not connect to the DB directly | **only `runToolLoop`** (resume / fold, via `GET .../transcript`) | yes (fold only affects the view) |
+| ③ streaming event log | `run_events` | event envelopes carrying seq (all types in portal.md §5.3) | **only portal** (agentd reports events in batches, portal assigns seq and persists, runner-integration §7) | front-end SSE / disconnect replay | no |
 
-「不混」不是纪律口号，落地方式有四层：
+"Never mixing them" is not a disciplinary slogan; it is implemented in four layers:
 
-1. **物理分表**：三层各自一张表，schema 上没有共用列可互相污染；唯一桥接是 `run_id` / `session_id` 外键（关联 ≠ 混合）。
-2. **写入路径单一**：每张表只有一个代码写入方（见上表「谁写」）。UI 渲染**只读 `messages`**；引擎 resume **只读 `transcript_rounds`**；SSE **只读 `run_events`**。代码评审时任何跨层读写（如 UI 直接渲染 transcript）即为 bug。
-3. **合成消息的显式标记**：judge 在 transcript 里注入的是 user role 合成消息（规格 §9.2）；凡需进入人读层的合成内容，落 `messages` 时必须 `synthetic = true`（DB 层 `NOT NULL DEFAULT false` + 应用层显式置位），UI 显著标记——不借道、不隐式。
-4. **DB 角色（A6 已落地）**：**portal 是 Postgres 唯一业务写方**。两个角色已落地：`station_platform`（DDL/迁移专用，schema.sql 表 owner）+ `station_portal`（运行时 DML 专用，最小 GRANT：只授业务表 `SELECT/INSERT/UPDATE/DELETE` 与序列 `USAGE/SELECT`，不授 DDL；对 `schema_migrations` 只读）。角色由 `docs/data/schema.sql` 开头**幂等创建**（自包含，空库可单独执行）；`docs/data/bootstrap.sql` 是生产环境的附加初始化（schema 级授权 + 口令/ownership 等环境特有设置，可重复执行）；对象级 DML GRANT 在 schema.sql §10（`station_platform` 授出）。**runner 不连 DB，因此不需要 `station_runner` 角色**（容器侧根本没有 DB 凭据可发）。「不混」在 DB 层由「internal 端点写入路径唯一（第 2 层）+ 运行时角色只 DML」双重保证。
+1. **Physically separate tables**: each of the three layers has its own table, and at the schema level there are no shared columns that could pollute one another; the only bridge is the `run_id` / `session_id` foreign keys (association ≠ mixing).
+2. **Single write path**: each table has exactly one code-side writer (see the "Who writes" column above). UI rendering reads **only `messages`**; engine resume reads **only `transcript_rounds`**; SSE reads **only `run_events`**. In code review, any cross-layer read or write (e.g. the UI rendering transcript directly) is a bug.
+3. **Explicit marking of synthetic messages**: what judge injects into the transcript are user-role synthetic messages (spec §9.2); any synthetic content that must enter the human-readable layer must carry `synthetic = true` when written into `messages` (DB-level `NOT NULL DEFAULT false` + an explicit set at the application layer), and the UI marks it prominently — no borrowing the channel, nothing implicit.
+4. **DB roles (A6 already landed)**: **portal is Postgres's only business writer**. Two roles have landed: `station_platform` (DDL/migration only, table owner in schema.sql) + `station_portal` (runtime DML only, minimal GRANT: only `SELECT/INSERT/UPDATE/DELETE` on business tables and `USAGE/SELECT` on sequences, no DDL granted; read-only on `schema_migrations`). The roles are **created idempotently** at the top of `docs/data/schema.sql` (self-contained, runnable standalone against an empty database); `docs/data/bootstrap.sql` is additional production initialization (schema-level grants + environment-specific settings such as passwords/ownership, repeatable); object-level DML GRANTs live in schema.sql §10 (granted by `station_platform`). **The runner does not connect to the DB, so no `station_runner` role is needed** (the container side simply has no DB credentials to hand out). At the DB layer, "never mixing them" is guaranteed twice over: "the internal endpoint's write path is unique (layer 2) + runtime roles are DML only".
 
-> seq 统一：`messages.seq` 与 `run_events.seq` 共用 `chat_sessions.last_seq` 分配器（同事务递增），三层各自的序互不依赖、但对 UI 呈现（消息与事件交错的时间线）有一致的单调序。
+> seq unification: `messages.seq` and `run_events.seq` share the `chat_sessions.last_seq` allocator (incremented in the same transaction); the three layers' own orderings are mutually independent, yet they provide a consistent monotonic order for the UI presentation (the interleaved timeline of messages and events).
 
 ---
 
