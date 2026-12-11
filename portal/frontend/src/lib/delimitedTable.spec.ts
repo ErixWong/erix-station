@@ -80,3 +80,24 @@ describe('parseDelimitedTable（#1033 评审补的两条口径）', () => {
     expect(parseDelimited('a,"b\nc', ',')).toEqual([['a', 'b\nc']]);
   });
 });
+
+describe('列截断的边界（#1033 二轮评审反例）', () => {
+  it('被丢弃的是**空尾字段**也要报：`a,b,` 在 maxCols=2 下第三列是空串', () => {
+    // 旧实现用 touched 判「丢过没有」，而空尾字段 touched=false ⇒ 静默丢列且不提示。
+    const parsed = parseDelimitedTable('a,b,', ',', 2);
+    expect(parsed.rows).toEqual([['a', 'b']]);
+    expect(parsed.colsTruncated).toBe(true);
+  });
+
+  it('列数正好等于上限时不得误报', () => {
+    const parsed = parseDelimitedTable('a,b', ',', 2);
+    expect(parsed.rows).toEqual([['a', 'b']]);
+    expect(parsed.colsTruncated).toBe(false);
+  });
+
+  it('默认上限边界：正好 200 列不报，201 列（含空尾列）要报', () => {
+    const exact = Array.from({ length: MAX_TABLE_COLS }, (_, i) => `c${i}`).join(',');
+    expect(parseDelimitedTable(exact, ',').colsTruncated).toBe(false);
+    expect(parseDelimitedTable(`${exact},`, ',').colsTruncated).toBe(true);
+  });
+});

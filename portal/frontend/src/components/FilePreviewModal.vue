@@ -44,7 +44,8 @@ const AsyncLoading = defineComponent({
 const SourceCodeView = defineAsyncComponent({
   loader: () => import('./SourceCodeView.vue'),
   loadingComponent: AsyncLoading,
-  delay: 0,
+  // delay 200ms：chunk 已在缓存里的快速路径不闪占位（#1033 二轮评审：delay:0 会立刻具备渲染资格）。
+  delay: 200,
 });
 
 // issue #101 P2：用户可见文案走 i18n（preview.* / common.*）；错误 message 来自后端（原样展示）。

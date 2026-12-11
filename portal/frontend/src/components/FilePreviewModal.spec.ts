@@ -217,6 +217,7 @@ describe('FilePreviewModal（issue #84 P6 文件预览）', () => {
     expect(wrapper.findAll('.file-source-line-content').map((w) => w.text()).join('\n')).toBe(mdSrc);
     // 源码态下按钮名仍是「源码」，靠 aria-pressed 表达状态（不许换成「预览」）
     expect(wrapper.find('[aria-pressed]').text()).toBe('源码');
+    expect(wrapper.find('[aria-pressed]').attributes('aria-pressed')).toBe('true');
     // 再点回 preview
     await wrapper.find('[aria-pressed]').trigger('click');
     await settle();

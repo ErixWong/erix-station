@@ -46,8 +46,12 @@ export function parseDelimitedTable(
   let colsTruncated = false;
 
   const flushField = () => {
+    // 能走到 flushField 就说明**确实存在一个字段**（分隔符或行尾即字段边界），
+    // 所以超上限时无条件记「丢过」——不能再用 touched 当判据：
+    // `a,b,` 在 maxCols=2 时第三个字段是空串（touched 为 false），
+    // 拿 touched 判会漏报，用户看到两列而以为文件只有两列（#1033 二轮评审反例）。
     if (row.length < maxCols) row.push(field);
-    else if (touched) droppedInRow = true;
+    else droppedInRow = true;
     field = '';
     touched = false;
   };
