@@ -36,6 +36,9 @@ import { attachLoopWatch, sleepCancellable } from './loop-timing.js'; // issue #
 //   （消费端在 cli.js 组装、经 `config.onMacroIntents` 注入回来），否则 internal 侧会绕过 cli 接线、
 //   还可能重复起 sweep loop。
 import { claimMacroRun } from './macros.js';
+// issue #1031：账号语言设定（`users.locale`）⇒ 下行到 ticket 供 worker 强制回复语言。
+// `locale.js` 零依赖（不 import 任何 portal/src 模块），不成环。
+import { normalizeLocale } from './locale.js';
 
 const LEASE_SECONDS = 90; // ⚠️ runner §4.2（待决策者确认）
 const REAPER_INTERVAL_MS = 15000; // run 租约 reaper 扫描间隔（lease 90s 的 1/6，schema.sql §8 注释）
@@ -164,6 +167,8 @@ export function assembleTicket({
         typeof baseDomain === 'string' && baseDomain.length > 0
       ? `${gitIdentity.login}@${baseDomain}`
       : undefined;
+  // issue #1031：账号语言设定。`normalizeLocale` 对非字符串/脏值返回 `null`，正是我们要的「没设过」。
+  const locale = normalizeLocale(gitIdentity?.locale);
   return {
     queue_id: queueId,
     claim_token: claimToken,
@@ -184,6 +189,9 @@ export function assembleTicket({
       // issue #662：本次 run 是否为只读审查 run（宿主写在 `runs.run_state.host_review_only`）。
       // 严格布尔：`true` ⇒ agentd 置 `RUN_REVIEW_ONLY='1'`；`false`/null（没声明）⇒ 不设（回落容器默认）。
       review_only: run.review_only === true ? true : null,
+      // issue #1031：账号语言设定（`users.locale` 经 `normalizeLocale` 收成 'zh-CN'/'en'/null）。
+      // 与 `git_identity` 同一手法：`null`（没设过）⇒ **整个键不出现**，既有 ticket 形状逐字节不变。
+      ...(locale ? { locale } : {}),
       resume: attempts > 1,
       attachments: Array.isArray(message?.attachments) ? message.attachments : [],
       ...(gitName || gitEmail ? { git_identity: { name: gitName, email: gitEmail } } : {}),

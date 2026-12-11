@@ -71,3 +71,35 @@ test('#693-5 组装点守卫：runStart 字面量里必须展开 perRunKnobs(run
   assert.equal(/max_rounds:/.test(literal), false, '不许在字面量里手抄 max_rounds（唯一来源是 perRunKnobs）');
   assert.equal(/review_only:/.test(literal), false, '不许在字面量里手抄 review_only');
 });
+
+// —— issue #1031：账号语言（ticket.run.locale → runStart → childEnv.RUN_LOCALE）——
+//
+// 这一组补的正是评审阻断项：`perRunKnobs` 当初只带 max_rounds/review_only，
+// 于是 `runStart.locale` 恒 undefined、`buildWorkerEnv` 收不到、`RUN_LOCALE` 永不设置
+// ⇒ 整条「按账号语言强制回复语言」对所有账号都不生效，且没有任何报错。
+// 既有 #693-5 只断言「字面量里展开了 perRunKnobs(run)」——那行还在也照样漏字段，
+// 所以必须有一条**端到端**用例（ticket → perRunKnobs → buildWorkerEnv）。
+test('#1031-1 ticket 带 locale ⇒ 一路到 childEnv.RUN_LOCALE（en 与 zh-CN 两档）', () => {
+  for (const locale of ['en', 'zh-CN']) {
+    const runStart = { run_id: 'r1', cwd: '/tmp/x', ...perRunKnobs({ id: 'r1', locale }) };
+    assert.equal(runStart.locale, locale, 'perRunKnobs 必须把它带进 runStart（漏了就是整条链路静默断开）');
+    const env = buildWorkerEnv(runStart, {});
+    assert.equal(env.RUN_LOCALE, locale, 'ticket → runStart → childEnv 必须一路到位');
+  }
+});
+
+test('#1031-2 locale 缺失/脏值 ⇒ 不设，且**不继承** baseEnv 里的同名变量', () => {
+  for (const v of [undefined, null, '', 'fr', 'ZH-cn', 42, {}]) {
+    const runStart = { run_id: 'r1', cwd: '/tmp/x', ...perRunKnobs({ id: 'r1', locale: v }) };
+    assert.equal('locale' in runStart, false, `locale=${JSON.stringify(v)} 不该进 runStart（白名单严格收）`);
+    const env = buildWorkerEnv(runStart, { RUN_LOCALE: 'en' });
+    assert.equal('RUN_LOCALE' in env, false,
+      `locale=${JSON.stringify(v)}：baseEnv 里有 RUN_LOCALE 也必须先剔掉，否则「没设过」会被上一层强制`);
+  }
+});
+
+test('#1031-3 空串 locale（0048 的「清除」写法）同样不许继承 baseEnv', () => {
+  const runStart = { run_id: 'r1', cwd: '/tmp/x', ...perRunKnobs({ id: 'r1', locale: '' }) };
+  const env = buildWorkerEnv(runStart, { RUN_LOCALE: 'zh-CN' });
+  assert.equal('RUN_LOCALE' in env, false);
+});
