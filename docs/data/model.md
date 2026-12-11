@@ -406,19 +406,19 @@ Dispatch = **pull**: agentd long-polls `POST /api/internal/claim` (hold ≤30s �
 
 **Reuse semantics**: `subnet` is **globally unique** (not a partial index) — after offboarding `state → released` and the block becomes reusable, but before reuse portal must first **vacate that row** (`DELETE` the released record, or repoint its `subnet` to a new block; historical ownership is carried by `network.allocate` / `network.release` in `audit_log`) and only then assign it to a new `fde_id`. An existing network's subnet cannot be changed ⇒ scaling up = rebuild the network (data lives in the bind mount; containers are cattle).
 
-### 1.18 `route_outbox` — 路由发布 outbox（issue #9）
+### 1.18 `route_outbox` — route publishing outbox (issue #9)
 
-| 关键字段 | 语义 |
+| Key field | Semantics |
 |---|---|
-| `aggregate` / `aggregate_id` | 聚合类型与实例 id（如 `port_allocation` / `port_allocations.id`、`llm_binding` / `fde_llm_bindings.fde_id`） |
-| `op` | `upsert` / `delete`；`delete` 用 **tombstone**（revision 递增 + op=delete，不物理删行） |
-| `revision` | 聚合内单调递增版本；`UNIQUE(aggregate, aggregate_id, revision)` 保证同一聚合同一版本至多一条（重试/重复投递安全）；**单调性由 `route_revisions`（每聚合版本 head）保证**，reconciler 只发布 revision = 当前 head 的行 |
-| `payload` | 生成该路由所需的全部事实快照（hostname/url/backend IP 等），随 revision 固化 |
-| `state` | 状态机见 §2.5 |
-| `attempts` / `last_error` | 发布重试计数与最近失败原因 |
-| `claimed_at` / `lease_until` / `worker_id` | `processing` 租约字段：领取时刻 / 到期时刻（lease 60s ⚠️）/ worker 标识；到期未完成由 reaper 回收为 `pending`（attempts+1，§2.5） |
+| `aggregate` / `aggregate_id` | aggregate type and instance id (e.g. `port_allocation` / `port_allocations.id`, `llm_binding` / `fde_llm_bindings.fde_id`) |
+| `op` | `upsert` / `delete`; `delete` uses a **tombstone** (revision incremented + op=delete, the row is not physically deleted) |
+| `revision` | monotonically increasing version within the aggregate; `UNIQUE(aggregate, aggregate_id, revision)` guarantees at most one row per aggregate per version (retries/duplicate deliveries are safe); **monotonicity is guaranteed by `route_revisions` (the per-aggregate version head)**, and the reconciler only publishes rows whose revision = the current head |
+| `payload` | a snapshot of all facts needed to generate this route (hostname/url/backend IP etc.), frozen alongside the revision |
+| `state` | state machine in §2.5 |
+| `attempts` / `last_error` | publish-retry counter and the most recent failure reason |
+| `claimed_at` / `lease_until` / `worker_id` | the `processing` lease fields: claim time / expiry time (lease 60s ⚠️) / worker identity; if not finished by expiry the reaper reclaims the row as `pending` (attempts+1, §2.5) |
 
-**语义**：portal 在 DB 事务里写 desired state（`port_allocations` / `fde_llm_bindings`）+ 本表一行，并在**同一事务**内 `SELECT ... FOR UPDATE` 递增 `route_revisions.revision`；**Traefik file provider 是异步幂等派生状态**（PG 事务无法含文件写入）。`delete` 用 tombstone；启动时从 DB 全量重建路由（幂等）；reconciler 消费 outbox 并做 debounce/批量合并、临时文件校验后原子替换（topology.md §8）。`route_revisions` 是「每聚合版本 head」（`PRIMARY KEY(aggregate, aggregate_id)`）；`route_outbox.(aggregate, aggregate_id, revision)` 与其同键空间关联（非外键：outbox 是追加历史，head 只存当前最大版本）。
+**Semantics**: within a DB transaction portal writes the desired state (`port_allocations` / `fde_llm_bindings`) plus one row in this table, and **in the same transaction** increments `route_revisions.revision` via `SELECT ... FOR UPDATE`; **the Traefik file provider is asynchronous, idempotently derived state** (a PG transaction cannot encompass a file write). `delete` uses a tombstone; at startup routes are fully rebuilt from the DB (idempotent); the reconciler consumes the outbox with debounce/batch merging and atomically replaces the file after validating a temp file (topology.md §8). `route_revisions` is the "per-aggregate version head" (`PRIMARY KEY(aggregate, aggregate_id)`); `route_outbox.(aggregate, aggregate_id, revision)` relates to it in the same key space (not a foreign key: the outbox is append-only history, the head stores only the current maximum version).
 
 ### 1.19 `tool_outputs` — 工具结果全文另存（topology.md §9）
 
