@@ -1,5 +1,7 @@
 # MCP 通道 P1 —— 设计契约（issue #608）
 
+> **Language:** English · [简体中文](mcp-integration.zh.md)
+
 > 定位：**MCP 是「有状态能力」的载体，skill 是「一次函数调用」的载体**。本文只写 MCP 通道本身；
 > 市场通用契约在 [`capability-market.md`](capability-market.md)，技能包规范在
 > [`skill-authoring.md`](skill-authoring.md)。
