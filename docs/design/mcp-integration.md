@@ -509,19 +509,19 @@ idle ──list/call needs metadata or a call──▶ starting ──handshake 
 
 ---
 
-## 7. portal 侧实现
+## 7. the portal-side implementation
 
-### 7.1 模块
+### 7.1 modules
 
-- `portal/src/secrets.js`（新）：`encryptValue({itemId,name,scope,fdeId,plaintext,key})` /
-  `decryptValue(...)` / `resolveSlots({pool, config, item, fdeId})`。
-- `portal/src/market.js`（扩展）：
-  - `validateMcpFields(fields)`（§4.1/§4.2/§4.4）
-  - `validateBundle` 增加 §4.5 红色形状扫描
-  - `installCapability`：`kind='mcp'` ⇒ **不落盘**，只写 installs + 排队物化
-  - `setCapabilityEnabled`：`kind='mcp'` 且 `enabled=true` ⇒ 先 `resolveSlots`，缺必填 ⇒ 409
-  - `resolveMcpServersForFde({pool, config, fde})`：只取 `published && enabled`，`hidden` 跳过
-- `portal/src/materializer.js`：`renderMcpJson(servers)`（§5.1）+ `renderCapabilitiesJson` 增 `mcp` 段（§5.2）。
+- `portal/src/secrets.js` (new): `encryptValue({itemId,name,scope,fdeId,plaintext,key})` /
+  `decryptValue(...)` / `resolveSlots({pool, config, item, fdeId})`.
+- `portal/src/market.js` (extended):
+  - `validateMcpFields(fields)` (§4.1/§4.2/§4.4)
+  - `validateBundle` adds the §4.5 red-shape scan
+  - `installCapability`: `kind='mcp'` ⇒ **not written to disk**, it only writes installs + queues materialization
+  - `setCapabilityEnabled`: `kind='mcp'` and `enabled=true` ⇒ first `resolveSlots`, a missing required slot ⇒ 409
+  - `resolveMcpServersForFde({pool, config, fde})`: only takes `published && enabled`, skips `hidden`
+- `portal/src/materializer.js`: `renderMcpJson(servers)` (§5.1) + `renderCapabilitiesJson` adds the `mcp` section (§5.2).
 
 ### 7.2 API（`docs/api/portal.md` 新增 §4.18；错误信封沿用 `{error:{code,message,retryable,details}}`）
 
