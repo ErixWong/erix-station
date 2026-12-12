@@ -466,31 +466,31 @@ idle ──list/call needs metadata or a call──▶ starting ──handshake 
   the platform hub reaps the whole group of resident processes for that slug **immediately**, and the next call starts a new process with the new credentials/new spec; the run already in flight fails with `mcp_unreachable`.
   not taking the mutex is deliberate: revocation cannot wait for an in-flight call that may be hung to finish (single-request cap 300 s).
 
-### 6.9.4 明确**不做**（写在这里防止后人加）
+### 6.9.4 Explicitly **not done** (written down here so that nobody adds it back later)
 
-| 不做 | 为什么 |
+| Not done | Why |
 |---|---|
-| lease / 引用计数 | 单人单栈没有多持有者；引入即多一套状态 |
-| 空闲 TTL / **实例寿命**硬上限的具体数值 | 这里的「硬上限」指**一个常驻进程能活多久**，**不是**单次调用的超时（后者见本节第 3 条）。数值只能靠真实负载定，先不做 |
-| 每会话/每请求一实例 | 隔离由「起几个进程」决定（§6.9.3），不需要运行时调度 |
-| 配额、限流、多租户公平性 | 属平台策略层，不是 MCP 运行时 |
-| server 内部语义（浏览器开几个 context 之类） | 属该 server 自己的实现 |
+| lease / reference counting | one person on one stack has no multiple holders; introducing it adds one more set of state |
+| the concrete value of the idle TTL / **instance lifetime** hard cap | the "hard cap" here means **how long one resident process may live**, **not** the timeout of a single call (the latter is item 3 of this section). The value can only be set by real load; not done for now |
+| one instance per session / per request | isolation is decided by "how many processes to start" (§6.9.3); no runtime scheduling is needed |
+| quotas, rate limiting, multi-tenant fairness | belongs to the platform policy layer, not to the MCP runtime |
+| a server's internal semantics (how many browser contexts it opens, and the like) | belongs to that server's own implementation |
 
-**但"不做"不许砍掉正确性**，以下三条属于正确性、必须在运行时内保证：
+**But "not done" must not cut away correctness**, the following three items belong to correctness and must be guaranteed inside the runtime:
 
-1. **排队时间计入同一调用期限**（已落地，issue #981 ③）：hub 的 `withLock` 按 key 串行排队，
-   `callTool` / `listTools` **在取锁之前**算 deadline；取到锁时已过期 ⇒ 直接 `mcp_call_timeout`，**一帧都不发**。
-   锁内的**冷启动**（spawn + initialize）同样占掉调用方的时间：启动完再算一次，已过期也**不发帧**
-   （进程留着给下次调用用，不因为一次过期就回收）。
-   判据：`portal/test/mcp-hub.test.js` 的两格排队过期用例（`callTool` / `listTools` 各一），
-   假 server 只收到 1 个 `tools/call`。
-2. **取消语义 = 本地停止等待**：worker 的 abort 只停止本地等待，**不撤销已提交的 hub 副作用**，也**不会**把已排队的调用从队列里摘掉 —— 这一点要在 UI/文档里说清，别让人以为"点了停止就什么都没发生"。
-3. **超时的有效上限**（已落地，issue #981 ④）：生效值 = `clampTimeout(timeout_ms ?? callTimeoutMs)`——
-   `timeout_ms` **配了**就按它（夹到 300 s，`MAX_CALL_TIMEOUT_MS`）；**没配**才用构造参数 `callTimeoutMs`
-   （缺省 60 s）。`loadServerSpec` 因此**不得**把「没配」预先烘成 60 s（那样 `?? callTimeoutMs` 就是死代码，
-   自定义缺省不生效，`portal/test/mcp-hub.test.js` 的 HA-7 会退化成真等 60 s）。旧写法
-   `min(spec.timeoutMs, callTimeoutMs)` 则把 manifest 里 60–300 s 的 `timeout_ms` 一律截回 60 s。
-4. **协议级取消与本地停止不是一回事**：§1 的 `notifications/cancelled` 是**发给上游 server** 的取消请求（它可能照做、也可能已经执行完）；worker abort / hub 排队过期只是**本地停止等待**。两者都**不保证**撤销上游副作用 —— 别把它们写成「取消 = 回滚」。
+1. **queueing time counts against the same call deadline** (landed, issue #981 ③): the hub's `withLock` queues serially per key,
+   `callTool` / `listTools` compute the deadline **before taking the lock**; if it has already expired when the lock is taken ⇒ straight `mcp_call_timeout`, **not a single frame is sent**.
+   the **cold start** inside the lock (spawn + initialize) likewise eats into the caller's time: it is recomputed once startup finishes, and if it has expired **no frame is sent either**
+   (the process is kept for the next call, and is not reaped just because one deadline expired).
+   The criteria: the two queue-expiry cases in `portal/test/mcp-hub.test.js` (one each for `callTool` / `listTools`),
+   the fake server receives only 1 `tools/call`.
+2. **cancellation semantics = stop waiting locally**: the worker's abort only stops waiting locally, it **does not undo hub side effects that were already committed**, and it **does not** pull already-queued calls out of the queue —— this must be spelled out in the UI/docs, so that nobody assumes "I pressed stop, so nothing happened".
+3. **the effective cap on timeouts** (landed, issue #981 ④): the effective value = `clampTimeout(timeout_ms ?? callTimeoutMs)`——
+   if `timeout_ms` **is configured** it wins (clamped to 300 s, `MAX_CALL_TIMEOUT_MS`); only when it is **not configured** is the constructor argument `callTimeoutMs`
+   used (the default 60 s). `loadServerSpec` therefore **must not** pre-bake "not configured" into 60 s (otherwise `?? callTimeoutMs` would be dead code,
+   the custom default would not take effect, and HA-7 in `portal/test/mcp-hub.test.js` would degrade into really waiting 60 s). The old form
+   `min(spec.timeoutMs, callTimeoutMs)` truncated every manifest `timeout_ms` in the 60–300 s range straight back to 60 s.
+4. **protocol-level cancellation and a local stop are not the same thing**: `notifications/cancelled` in §1 is a cancellation request **sent to the upstream server** (it may comply, or it may already have finished executing); worker abort / hub queue expiry is only **stopping to wait locally**. Neither **guarantees** undoing upstream side effects —— do not write them as "cancel = rollback".
 
 ### 6.9.5 已知缺口（登记，不在本契约内修）
 
