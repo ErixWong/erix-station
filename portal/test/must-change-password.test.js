@@ -1060,7 +1060,7 @@ test('#255⑤ portal.md：新端点、新错误码、登录新字段、§2.11a �
   assert.match(login, /`password_change_required` \(#255, ticket `feat-261013-03`, purely additive\)/, '§2.2 要有这一位的字段说明行（英文原语）');
   assert.match(login, /the `totp_required` intermediate response and all failure responses \(401\) \*\*do not carry it at all\*\*/, '§2.2 的字段表必须明写英文的「都不带」（M-7：防 §2.3 译完后这条否定整段消失）');
   assert.match(login, /is a \*\*restricted session\*\*/, '§2.2 的字段表要留下「受限会话」的英文原语（M-7）');
-  assert.match(login, /totp_required.*不带|本响应\*\*不带\*\* `password_change_required`/s, '要写明中间响应不带这一位');
+  assert.match(login, /a person who has no session yet cannot be called restricted/, '要写明中间响应不带这一位的理由（英文原语，M-10：§2.3c 英文化后不再蹭旧 §2.3c 的中文「不带」）');
 
   // M-6c：§2.2 的示例区已英文化，钉英文原语，防有人把「中间响应不带这一位」的否定断言整段删掉（只增不删）。
   assert.match(login, /does \*\*not carry\*\* `password_change_required`/, '§2.2 的 totp_required 中间响应必须明写英文的「不带」');
@@ -1105,6 +1105,32 @@ test('#255⑤ portal.md：新端点、新错误码、登录新字段、§2.11a �
     assert.ok(zhDoc.includes('绝不 fail-closed 到「所有人登不进」'), 'portal.zh.md 的 fail-open 块原语必须仍是中文（M-9）');
     assert.ok(zhDoc.includes('#1082 → #1087 返修'), 'portal.zh.md 的认证版本号块 issue 链与「返修」必须仍是中文（M-9）');
     assert.ok(zhDoc.includes('不套 60s 冷却'), 'portal.zh.md 的 §2.3b「不套 60s 冷却」原语必须仍是中文（M-9）');
+  }
+
+  // M-10：§2.3c 自助重设口令已英文化 ⇒ 锚点换英文字面（两条否定 / 日期化用户决策 / 三条合取 / 三道闸 / 程序真发消息），中文原语挪进下面的镜像钉（条数只增不减）。
+  assert.ok(login.includes('needs neither the old passphrase nor a session'), '§2.3c 开头两条否定（不需要旧口令、也不需要会话）必须都在英文原语里（M-10 #1）');
+  assert.ok(login.includes('user decision 2026-12-12, accepted'), '§2.3c「没有邮箱的账号怎么办」的日期与「用户决策 / 接受」性质必须是英文且仍是该性质（M-10 #2）');
+  assert.ok(login.includes('cannot self-reset'), '§2.3c 无邮箱账号「无法自助重设」的后果必须留在英文原语里（M-10 #2）');
+  assert.ok(login.includes('all three must hold at the same time'), '§2.3c 防枚举「三条必须同时成立」的合取必须是英文原语（M-10 #3）');
+  assert.ok(login.includes('missing any one still leaves it probeable'), '§2.3c「缺一件就仍可探测」必须留在英文原语里，不许弱化成「通常能防住」（M-10 #3）');
+  assert.ok(login.includes('all of them are new gates'), '§2.3c 限流「全部是新闸」必须是英文原语（M-10 #4）');
+  assert.ok(login.includes('it does not reuse the login\'s `emailSendLimiter`'), '§2.3c「不复用登录的 emailSendLimiter」必须是英文原语（M-10 #4）');
+  assert.ok(login.includes('weld the quotas of two features together'), '§2.3c「复用等于把两个功能的配额焊在一起」的理由必须留在英文原语里（M-10 #4）');
+  assert.ok(login.includes('this is the password-reset code, not the login code'), '§2.3c 邮件正文「这是重设口令的验证码，不是登录验证码」的英文注解必须留在跨度外（M-10 #5）');
+  assert.ok(login.includes('portal/src/http.js:6003'), '§2.3c 401 程序真发中文消息必须带 file:line 锚 portal/src/http.js:6003（M-10 #5）');
+  assert.ok(login.includes('portal/src/mail-templates.js:28'), '§2.3c 邮件正文「不是登录验证码」程序真发必须带 file:line 锚 portal/src/mail-templates.js:28（M-10 #5）');
+  assert.match(login, /`401 password_reset_code_invalid`/, '§2.3c verify 错误表的 401 code 必须逐字在（M-10 #6）');
+  {
+    const zhDoc = fs.readFileSync(path.join(HERE, '../../docs/api/portal.zh.md'), 'utf8');
+    assert.ok(zhDoc.includes('不需要旧口令、也不需要会话'), 'portal.zh.md 的 §2.3c 两条否定原语必须仍是中文（M-10）');
+    assert.ok(zhDoc.includes('用户决策 2026-12-12，接受'), 'portal.zh.md 的 §2.3c 日期化用户决策原语必须仍是中文（M-10）');
+    assert.ok(zhDoc.includes('无法自助重设'), 'portal.zh.md 的 §2.3c「无法自助重设」原语必须仍是中文（M-10）');
+    assert.ok(zhDoc.includes('三条必须同时成立'), 'portal.zh.md 的 §2.3c 防枚举三条合取原语必须仍是中文（M-10）');
+    assert.ok(zhDoc.includes('缺一件就仍可探测'), 'portal.zh.md 的 §2.3c「缺一件就仍可探测」原语必须仍是中文（M-10）');
+    assert.ok(zhDoc.includes('三道闸，全部是新闸'), 'portal.zh.md 的 §2.3c「三道闸，全部是新闸」原语必须仍是中文（M-10）');
+    assert.ok(zhDoc.includes('焊在一起'), 'portal.zh.md 的 §2.3c「焊在一起」理由原语必须仍是中文（M-10）');
+    assert.ok(zhDoc.includes('不是登录验证码'), 'portal.zh.md 的 §2.3c 邮件「不是登录验证码」原语必须仍是中文（M-10）');
+    assert.ok(zhDoc.includes('验证码无效或已过期'), 'portal.zh.md 的 §2.3c 401 程序真发中文原语必须仍是中文（M-10）');
   }
 
   // §2.6 /api/me 增列
