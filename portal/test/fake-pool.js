@@ -147,6 +147,14 @@ export class FakePool {
       return { rows: u ? [{ '?column?': 1 }] : [] };
     }
 
+    // #1082 `readAuthEpoch`：登录路径在建会话前读认证版本号。**刻意用「只读一列」的窄形状**
+    //   （含 SELECT auth_epoch）——它含 `FROM users WHERE id` 但不含 must_change_password / totp_secret，
+    //   本不会被下面 loadActiveUser / verifyTotp 两条分支接走；显式前置只为免日后加列时误撞。
+    if (sql.includes('SELECT auth_epoch FROM users WHERE id')) {
+      const u = this.users.find((x) => x.id === params[0]);
+      return { rows: u ? [{ auth_epoch: Number(u.auth_epoch ?? 0) }] : [] };
+    }
+
     // loadActiveUser（#449 邮箱码第二步发会话）：按 id 查活跃用户，按 SQL 的列清单回列。
     if (sql.includes('FROM users WHERE id') && sql.includes('must_change_password') && !sql.includes('totp_secret')) {
       const userId = params[0];
@@ -236,6 +244,29 @@ export class FakePool {
         return { rows: [{ id: userId }] };
       }
       return { rows: [] };
+    }
+
+    // #1082 `createSession` 的**条件插入**（带 expectedAuthEpoch）：一条 INSERT…SELECT，谓词命中才插。
+    //   「按 SQL 说的做」：只有当 SQL 真的写了 `u.auth_epoch = $7` 才据此判命中；产品若把这半句删了
+    //   （变异验证），这里就无条件插 ⇒ rowCount:1 ⇒ createSession 返回会话而非 null ⇒ 竞态用例转红。
+    if (sql.includes('INSERT INTO login_sessions') && sql.includes('FROM users u')) {
+      const [userId, tokenHash, createdAt, expiresAt, , , authEpoch] = params;
+      const u = this.users.find((x) => x.id === userId);
+      const gatesOnEpoch = /u\.auth_epoch\s*=\s*\$7/.test(sql);
+      if (u && (!gatesOnEpoch || Number(u.auth_epoch ?? 0) === Number(authEpoch))) {
+        const s = {
+          id: 's' + (this.sessions.length + 1),
+          user_id: userId,
+          token_hash: tokenHash,
+          created_at: createdAt,
+          expires_at: expiresAt,
+          last_seen_at: createdAt,
+          revoked_at: null,
+        };
+        this.sessions.push(s);
+        return { rows: [{ id: s.id }], rowCount: 1 };
+      }
+      return { rows: [], rowCount: 0 };
     }
 
     // createSession
@@ -413,10 +444,14 @@ export class FakePool {
       const requireActive = /status\s*=\s*'active'/.test(sql);
       const u = this.users.find((x) => x.id === userId && (!requireActive || x.status === 'active'));
       if (!u) return { rows: [], rowCount: 0 };
-      const before = { password_hash: u.password_hash, must_change_password: u.must_change_password };
+      // #1082：口令重设那条 UPDATE 若带了 `auth_epoch = auth_epoch + 1`，就据此 bump（「按 SQL 说的做」）；
+      //   管理员重置那条 SQL 不带这半句 ⇒ auth_epoch 不动，形状与既有用例逐字不变。回滚一并撤销。
+      const bumpEpoch = /auth_epoch\s*=\s*auth_epoch\s*\+\s*1/.test(sql);
+      const before = { password_hash: u.password_hash, must_change_password: u.must_change_password, auth_epoch: u.auth_epoch };
       u.password_hash = passwordHash;
       u.must_change_password = false;
-      if (this._txUndo) this._txUndo.push(() => { u.password_hash = before.password_hash; u.must_change_password = before.must_change_password; });
+      if (bumpEpoch) u.auth_epoch = Number(u.auth_epoch ?? 0) + 1;
+      if (this._txUndo) this._txUndo.push(() => { u.password_hash = before.password_hash; u.must_change_password = before.must_change_password; u.auth_epoch = before.auth_epoch; });
       return { rows: [{ id: u.id, login: u.login }], rowCount: 1 };
     }
 

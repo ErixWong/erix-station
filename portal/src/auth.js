@@ -334,17 +334,48 @@ export async function loadActiveUser(pool, userId) {
 export async function createSession(
   pool,
   userId,
-  { ip = null, userAgent = null, ttlSeconds = DEFAULT_SESSION_TTL_SECONDS, now = new Date() } = {},
+  { ip = null, userAgent = null, ttlSeconds = DEFAULT_SESSION_TTL_SECONDS, now = new Date(), expectedAuthEpoch } = {},
 ) {
   const token = await generateSessionToken();
   const tokenHash = hashToken(token);
   const expiresAt = new Date(now.getTime() + ttlSeconds * 1000);
+  // #1082：给了 expectedAuthEpoch ⇒ 用**一条**条件 INSERT 把「凭据是否已被撤销」并进插入本身：
+  //   只有当 users.auth_epoch 仍等于登录路径读到的那一版时才插得进去。口令重设在「读到版本号」与
+  //   「插入」之间又 bump 了 auth_epoch ⇒ SELECT 分支命中 0 行 ⇒ 不插入 ⇒ 返回 null（**不抛**）：
+  //   「这次会话不能签发」的裁决交回调用方（登录路径据此 401、不写 cookie）。
+  //   ⚠ 必须是单条 INSERT…SELECT，不能拆成「先读 epoch 再插」——那两步之间还能被重设插队。
+  if (expectedAuthEpoch !== undefined) {
+    const res = await pool.query(
+      `INSERT INTO login_sessions (user_id, token_hash, created_at, expires_at, last_seen_at, ip, user_agent)
+       SELECT u.id, $2, $3, $4, $3, $5, $6 FROM users u WHERE u.id = $1 AND u.auth_epoch = $7
+       RETURNING id`,
+      [userId, tokenHash, now, expiresAt, ip, userAgent, expectedAuthEpoch],
+    );
+    if ((res.rowCount ?? res.rows?.length ?? 0) === 0) return null;
+    return { token, tokenHash, expiresAt };
+  }
+  // 不带 expectedAuthEpoch：行为逐字不变（既有内部用途的调用点不受影响）。
   await pool.query(
     `INSERT INTO login_sessions (user_id, token_hash, created_at, expires_at, last_seen_at, ip, user_agent)
      VALUES ($1, $2, $3, $4, $3, $5, $6)`,
     [userId, tokenHash, now, expiresAt, ip, userAgent],
   );
   return { token, tokenHash, expiresAt };
+}
+
+/**
+ * 读账号当前的认证版本号（#1082）。登录路径在**校验凭据之后、消费 pending 之前**读一次，
+ * 作为 `createSession` 的 `expectedAuthEpoch` 带下去——这样若口令重设在此之后 bump 了 auth_epoch，
+ * 那条条件 INSERT 就会命中 0 行、会话不签发。
+ * ⚠ 必须早于 consumePendingToken 读：否则重设在 consume 之后、建会话之前落库，会先把 auth_epoch 抬到
+ * 新版，我们再读到的是新版 ⇒ 条件 INSERT 仍插得进去 ⇒ 坏会话（正是本单要修的窗口）。
+ * 查不到账号返回 null（调用方据此按认证失败处理）。
+ */
+export async function readAuthEpoch(pool, userId) {
+  const res = await pool.query(`SELECT auth_epoch FROM users WHERE id = $1`, [userId]);
+  const row = res.rows?.[0];
+  if (!row || row.auth_epoch === null || row.auth_epoch === undefined) return null;
+  return Number(row.auth_epoch);
 }
 
 /** 按 token 哈希查活跃会话，返回 { user, session } 或 null（过期/吊销均拒绝）。 */

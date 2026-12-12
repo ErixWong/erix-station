@@ -295,9 +295,13 @@ export async function completePasswordReset(pool, {
     }
     // ② 换口令。带上 `status = 'active'`：发码与用码之间账号可能被人停用，
     //    给停用账号换成能登录的口令是一个绕过管理动作的后门。
+    //    #1082：同一条 UPDATE 里 `auth_epoch = auth_epoch + 1`——把「这次重设」变成一个版本号 bump，
+    //    使同一事务里下面 ③b 那条 `UPDATE login_pending WHERE used_at IS NULL` 命中不到、但此刻正卡在
+    //    「pending 已消费、会话未建」窗口里的那次登录，随后那条条件 INSERT 会因 auth_epoch 已变而插不进去
+    //    （见 auth.js#createSession）。与 password_hash / must_change_password 同一条语句、同一个事务，不新开一条。
     const updated = await client.query(
       `UPDATE users
-           SET password_hash = $2, must_change_password = false
+           SET password_hash = $2, must_change_password = false, auth_epoch = auth_epoch + 1
          WHERE id = $1 AND status = 'active'
          RETURNING id, login`,
       [userId, passwordHash],
