@@ -85,22 +85,22 @@ The FDE-side files that the platform materializes (templates, `AGENTS.md`, `port
 └── cache/                      # dependency cache (pnpm store / npm / pip; FDE self-managed)
 ```
 
-### 2.4 FDE 容器挂载表（bind mount 源 → 目标）
+### 2.4 FDE container mount table (bind mount source → target)
 
-| 宿主源 | FDE 容器目标 | 用途 | 属主（§6） |
+| Host source | FDE container target | Purpose | Owner (§6) |
 |---|---|---|---|
 | `/srv/erix/users/<fde>/home` | `/home/<user>` | HOME | `erix`(1000) |
-| `/srv/erix/users/<fde>/projects` | `/home/<user>/projects` | 项目目录 | `erix`(1000) |
-| `/srv/erix/users/<fde>/worktrees` | `/home/<user>/worktrees` | **已拆除**（D8 修订 + #81 P2.5：cwd 直达项目目录，agentd 不再建 worktree；实现 = `provisioner.js#JAIL_RUN_CWD_HOST_SUFFIXES` = home/projects/cache）。老用户空间里可能仍有残留目录，但已不是挂载项也不是 run 工作区 | — |
-| `/srv/erix/users/<fde>/cache` | `/home/<user>/cache` | 依赖缓存 | `erix`(1000) |
-| `/srv/erix/users/<fde>/platform/git`（**ro**） | `/run/erix/git` | 平台托管 Git 凭据（#399）：portal 独占写，容器内连 root 都写不动；镜像 `/etc/gitconfig` 的 fill-only helper 读 `/run/erix/git/credentials`（排在 `store` 前，先答先赢） | portal(root)，`0755`/文件 `0644`（ro bind 不改权限、只拦写；容器内按 UID 可读） |
+| `/srv/erix/users/<fde>/projects` | `/home/<user>/projects` | Project directory | `erix`(1000) |
+| `/srv/erix/users/<fde>/worktrees` | `/home/<user>/worktrees` | **Dismantled** (D8 revision + #81 P2.5: cwd goes directly to the project directory, agentd no longer creates worktrees; implementation = `provisioner.js#JAIL_RUN_CWD_HOST_SUFFIXES` = home/projects/cache). Old user spaces may still have leftover directories, but they are no longer a mount item nor a run workspace | — |
+| `/srv/erix/users/<fde>/cache` | `/home/<user>/cache` | Dependency cache | `erix`(1000) |
+| `/srv/erix/users/<fde>/platform/git`(**ro**) | `/run/erix/git` | platform-managed Git credentials (#399): portal has exclusive write, even root cannot write inside the container; the fill-only helper mirroring `/etc/gitconfig` reads `/run/erix/git/credentials` (ranked before `store`, first to answer wins) | portal(root), `0755`/file `0644` (ro bind does not change permissions, it only blocks writes; readable by UID inside the container) |
 
-> **为什么容器内路径是 `/home/<user>` 而不是「宿主路径与容器内一致」**：原规格 §12.1 写「bind mount 到容器内同路径（路径一致性约定）」，那是**未定稿的临时表述**（issue #7 指出的缺口之一）。把容器内 HOME 定为 `/home/<user>`（标准 Linux 家目录）有三个好处：
-> 1. **避免把宿主路径泄漏进容器**：容器内进程、`$HOME`、shell 提示符、`~` 展开、各类工具写 `~/.config` / `~/.cache` 都落到 `/home/<user>`，而不是 `/srv/erix/...`——镜像与工具对「家目录」的假设全部成立。
-> 2. **模板镜像可复用**：所有 FDE 用同一个 `erix` 用户、同一个 `/home/<user>` 布局，无需按 FDE 名现造用户（见 §6 UID）。
-> 3. **子目录按用途拆分挂载**：`home` / `projects` / `cache` 分开挂（v0.1.x 还含 `worktrees`，已随 D8 修订 + #81 P2.5 拆除），属主/容量/备份语义各自清晰；`home` 里的 `.cache/station/spool` 与顶层 `cache/`（依赖缓存）互不干扰。
+> **Why the in-container path is `/home/<user>` rather than "the host path equals the in-container one"**: the original spec §12.1 wrote "bind mount to the same in-container path (a path-consistency convention)", which was **an unfinalized temporary wording** (one of the gaps issue #7 pointed out). Defining the in-container HOME as `/home/<user>` (the standard Linux home directory) has three benefits:
+> 1. **Avoid leaking the host path into the container**: in-container processes, `$HOME`, the shell prompt, `~` expansion, and various tools writing `~/.config` / `~/.cache` all land in `/home/<user>`, not `/srv/erix/...`——the assumptions images and tools make about the "home directory" all hold.
+> 2. **Template images are reusable**: all FDEs use the same `erix` user and the same `/home/<user>` layout, with no need to create users on the fly per FDE name (see §6 UID).
+> 3. **Subdirectories are mounted split by purpose**: `home` / `projects` / `cache` are mounted separately (v0.1.x also included `worktrees`, already dismantled along with the D8 revision + #81 P2.5), so the ownership/capacity/backup semantics are each clear; the `.cache/station/spool` inside `home` and the top-level `cache/` (dependency cache) do not interfere with each other.
 >
-> ⚠️ 待决策者确认：容器内用户名用**固定 `erix`**（倾向）还是按 FDE 名 `alice`（`/home/alice`）。当前倾向**固定 `erix`**——单模板镜像、无需每 FDE 建用户、UID/GID 全局稳定；FDE 身份由 DB `fde_name` 承载，与 OS 用户名无关。若决策者要求「容器内提示符显示 FDE 名」，改为 entrypoint 里 `useradd -u 1000 <fde>` 即可，路径映射不变。
+> ⚠️ Awaiting the decision-maker to confirm: use a **fixed `erix`** (preferred) as the in-container username, or one based on the FDE name `alice` (`/home/alice`). The current preference is a **fixed `erix`**——a single template image, no need to create a user per FDE, UID/GID globally stable; FDE identity is carried by the DB `fde_name`, independent of the OS username. If the decision-maker requires "the in-container prompt to display the FDE name", just change it to `useradd -u 1000 <fde>` in the entrypoint; the path mapping is unchanged.
 
 ---
 
