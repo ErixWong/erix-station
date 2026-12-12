@@ -51,6 +51,8 @@ import * as uploadSettings from './upload-settings.js'; // #485 片 A：单文�
 import * as runtimeSettings from './runtime-settings.js'; // #677 P2a：会话 TTL 进管理台（DB > env > 默认，热读）
 import * as secrets from './secrets.js';   // #608：配置槽值的形态校验（只写不读）
 import * as loginEmailCode from './login-email-code.js'; // #449：登录第二因素「邮箱验证码」
+import * as passwordReset from './password-reset.js'; // #1034：自助重设口令（忘记口令）的码与事务（本文件只管 HTTP 与发信）
+import { passwordResetCodeMessage } from './mail-templates.js'; // #1034：重设口令验证码邮件（第三套单语模板，与登录码/测试信同口径）
 import * as apiTokens from './api-tokens.js'; // #736：API 令牌（Bearer 认证缝 + 管理台签发/吊销）
 import * as tlsCert from './tls-cert.js'; // #456：管理台证书生命周期（上传/校验/回滚）
 import * as delegation from './delegation.js'; // 子 run（delegation）读侧：名册 + 账本两个只读端点
@@ -944,6 +946,36 @@ export function createServer({
     blockMs: config.emailSendRateLimit?.blockMs ?? 15 * 60 * 1000,
     maxEntries: config.emailSendRateLimit?.maxEntries ?? config.loginRateLimit?.maxEntries ?? 10000,
   });
+  // #1034：自助重设口令的三道闸。**必须是新闸，绝不复用上面那把 `emailSendLimiter`**：
+  //   复用等于把两个功能的配额焊在一起——有人刷重设页就把同一 IP 的**登录**发信额度吃光，
+  //   正常用户连登录验证码都收不到（症状出现在另一个功能上，最难查的那种）。
+  //   冷却 60s：`maxFailures: 1` + `blockMs: 冷却` ⇒ 「这一分钟内已经发过」（限流器只有 `recordFailure`
+  //   一个计数入口，所以「1 次就封」就是「冷却期内不再发」）；
+  //   每日上限：`maxFailures: 上限` + `blockMs: 窗口` ⇒ 用完就封到窗口结束（= 名副其实的一日上限）。
+  //   两个数**照 `emailCodePolicy` 的口径取**（`passwordResetPolicy` 的缺省值直接读 `config.loginEmailCode`，
+  //   两把闸同源，不会一边收紧另一边忘了）。
+  const passwordResetPolicy = passwordReset.passwordResetPolicy(config);
+  const passwordResetSendCooldownLimiter = createRateLimiter({
+    maxFailures: config.passwordResetSendRateLimit?.cooldownMaxFailures ?? 1,
+    windowMs: passwordResetPolicy.cooldownSeconds * 1000,
+    blockMs: passwordResetPolicy.cooldownSeconds * 1000,
+    maxEntries: config.passwordResetSendRateLimit?.maxEntries ?? config.loginRateLimit?.maxEntries ?? 10000,
+  });
+  const passwordResetSendDailyLimiter = createRateLimiter({
+    maxFailures: config.passwordResetSendRateLimit?.dailyMaxFailures ?? passwordResetPolicy.dailySends,
+    windowMs: passwordResetPolicy.windowSeconds * 1000,
+    blockMs: passwordResetPolicy.windowSeconds * 1000,
+    maxEntries: config.passwordResetSendRateLimit?.maxEntries ?? config.loginRateLimit?.maxEntries ?? 10000,
+  });
+  // 校验侧按 **IP** 计数（防爆破 6 位码）。码自身另有 `attempts/max_attempts`（照 `login_email_codes` 的 5 次）
+  // —— 两道闸各管一头：IP 闸拦「一个来源狂试」，`attempts` 拦「换 IP 轮流试同一枚码」。
+  // 阈值照 `emailCodeRateLimit`（10 次/15 分钟）同量级：一次人手指打错三五次够用，脚本连打才被夹。
+  const passwordResetVerifyLimiter = createRateLimiter({
+    maxFailures: config.passwordResetVerifyRateLimit?.maxFailures ?? 10,
+    windowMs: config.passwordResetVerifyRateLimit?.windowMs ?? 15 * 60 * 1000,
+    blockMs: config.passwordResetVerifyRateLimit?.blockMs ?? 15 * 60 * 1000,
+    maxEntries: config.passwordResetVerifyRateLimit?.maxEntries ?? config.loginRateLimit?.maxEntries ?? 10000,
+  });
   // #449 管理台：**测试发信**按管理员限流（5 次/小时，key `mailtest:<adminId>`）。
   // 语义与 emailSendLimiter 同族（限流器只有 recordFailure 一个计数入口 ⇒ 每次尝试记一次），
   // 但**只在通道确实启用时**才记（未启用的 409 不烧配额，否则「还没配好就先把额度用光」）。
@@ -1033,6 +1065,11 @@ export function createServer({
     mailerProvider: mailProvider, emailCodeLimiter, emailSendLimiter, mailTestLimiter, docker,
     tlsUploadLimiter, tlsVerifyLimiter, tlsInspectLimiter, platformPromptsLimiter,
     authTokenMintLimiter,
+    // #1034：自助重设口令的三道闸（发码冷却 / 发码日上限 / 校验 IP 计数）。
+    passwordResetSendCooldownLimiter, passwordResetSendDailyLimiter, passwordResetVerifyLimiter,
+    // #1034 #2：「响应先走、发信后走」后，在飞的发信任务挂这里；测试用
+    //   `await Promise.all([...server.ctx.passwordResetSends])` 等它落定（不用 sleep 轮询）。
+    passwordResetSends: new Set(),
     // #456：真机校验的注入点（生产 = `tls.connect` + `/proc/net/route`；单测换成假 socket / 假路由表）。
     tlsConnect, tlsRoutePath,
     // #456：最近一次**真机校验**结果（内存态，单实例）。GET 只回缓存，绝不主动连（那是 verify 端点的事）。
@@ -1060,7 +1097,7 @@ export function createServer({
     return lazyDocker;
   };
 
-  return http.createServer(async (req, res) => {
+  const server = http.createServer(async (req, res) => {
     try {
       await route(req, res, ctx);
     } catch (err) {
@@ -1199,6 +1236,10 @@ export function createServer({
       else res.destroy();
     }
   });
+  // 把 ctx 挂到返回的 server 上：供测试拿 `server.ctx.passwordResetSends` 等在飞发信任务（#1034 #2）。
+  //   生产不读这个属性（行为不变）；挂它比改返回值形状（`{server, ctx}`）代价小。
+  server.ctx = ctx;
+  return server;
 }
 
 /**
@@ -1382,6 +1423,23 @@ async function routeApi(req, res, ctx, url) {
       userBaseUrl: entryBaseFromRequest(req, { expectHost: baseUrlHostname(config.portalPublicBaseUrl) })
         ?? config.portalPublicBaseUrl,
     });
+  }
+
+  // ---- #1034 自助重设口令（忘记口令）：两条公开端点（portal.md §2.3c）----
+  // 与登录族同层（`csrfGateFor` 之后、`logout` 之前），**不需要会话**——调用方正是被锁在门外的人。
+  // 两条都必须防账号枚举：形状/状态码与登录的 `invalid_credentials` 同一条纪律（见各自 handler 头注释）。
+  if (pathname === '/api/auth/password-reset/request') {
+    if (req.method !== 'POST') {
+      throw new HttpError(405, 'method_not_allowed', '请求方法不被允许', { en: 'method not allowed' });
+    }
+    return handlePasswordResetRequest(req, res, ctx);
+  }
+
+  if (pathname === '/api/auth/password-reset/verify') {
+    if (req.method !== 'POST') {
+      throw new HttpError(405, 'method_not_allowed', '请求方法不被允许', { en: 'method not allowed' });
+    }
+    return handlePasswordResetVerify(req, res, ctx);
   }
 
   if (req.method === 'POST' && pathname === '/api/auth/logout') {
@@ -5846,6 +5904,239 @@ async function handleLoginEmailCodeResend(req, res, ctx) {
     // 与第一步两个分支同名的字段：登录页的「N 分钟内有效」只有一个来源。
     email_code_ttl_seconds: policy.ttlSeconds,
   });
+}
+
+/**
+ * #1034：发码限流的键（**IP 与 login 各一把**）。
+ * `login` 只做**近似**小写归一（限流键必须是确定性的，而真判据在 SQL 侧 `lower()`，
+ * 见迁移 0053 头注释里的 `İ`：两边各归一一次会得到不同的串，这里只求「同一人同一键」）。
+ */
+function passwordResetSendKeys(login, ip) {
+  const loginKey = String(login ?? '').trim().toLowerCase();
+  const keys = [`pwreset-ip:${ip}`];
+  if (loginKey !== '') keys.push(`pwreset-login:${loginKey}`);
+  return keys;
+}
+
+/**
+ * #1034：`401 password_reset_code_invalid` 的**唯一**出口。
+ * 「码错 / 过期 / 尝试用尽 / 账号不存在 / 账号已停用」全部逐字共用这一份（同状态码、同 `code`、
+ * 同 `message`、同 `details`）——否则这条端点就是一台账号存在性探针（防枚举的另一半边；
+ * request 那半边是「恒 200 + 恒 `{status:'code_sent'}`」）。
+ */
+function passwordResetCodeInvalidError() {
+  return new HttpError(401, 'password_reset_code_invalid', '验证码无效或已过期', {
+    en: 'The verification code is invalid or has expired',
+  });
+}
+
+/** 429 统一下手（带 `Retry-After`），三把闸共用一个形状。 */
+function passwordResetRateLimitedError(check) {
+  return new HttpError(429, 'rate_limited', '尝试过于频繁，请稍后再试', {
+    en: 'Too many attempts, please try again later',
+    retryable: true,
+    headers: { 'Retry-After': String(check.retryAfterSeconds) },
+  });
+}
+
+/**
+ * `POST /api/auth/password-reset/request`（portal.md §2.3c）：要一枚重设口令的验证码。
+ *
+ * **防枚举是本端点的全部难点**，而它靠的是三件同时成立（缺一件就仍然可探测）：
+ *   ① 状态码恒 200；② 响应体恒 `{ status: 'code_sent' }`（**不**带 `email_hint`、不带「已发送」之类
+ *      会因账号而异的字段，也不带 `sent`——它只进审计）；③ **限流计数也无条件记**：
+ *      假 login 照样烧配额。否则「响应一样但只有真账号会被限流」本身就是一条新信号。
+ * 四种不发信的分叉（账号不存在 / 已停用 / 没绑邮箱 / 发信失败）只往**审计**里区分（`reason`），
+ * 响应里一律看不出。发信失败也不报错给调用方（仍 200），但记 `log.warn` + 审计。
+ *
+ * 落库先于发信（契约写定的顺序）：发信失败时库里会留一枚未消费的码，下一次请求会插新行并
+ * 作废旧行（`invalidateOtherCodes`），所以不会累积；反过来若先插后废，用户上一封邮件里的码
+ * 在「本次发信失败」后会被无辜作废，而他根本不知道新码长什么样。
+ */
+async function handlePasswordResetRequest(req, res, ctx) {
+  const { pool, config } = ctx;
+  requireJson(req);
+  const body = await readJsonBody(req);
+  const login = typeof body.login === 'string' ? body.login.trim() : '';
+  if (!login) {
+    throw new HttpError(400, 'validation_failed', 'login 为必填字段', { en: 'login is required' });
+  }
+
+  const ip = clientIp(req);
+  const policy = passwordReset.passwordResetPolicy(config);
+
+  // 闸在动作之前（与 `handleEmailCodeRequired` 同一顺序契约：被限流时连码行都不该留下）。
+  const keys = passwordResetSendKeys(login, ip);
+  for (const key of keys) {
+    const cooldown = ctx.passwordResetSendCooldownLimiter.check(key);
+    if (!cooldown.allowed) throw passwordResetRateLimitedError(cooldown);
+    const daily = ctx.passwordResetSendDailyLimiter.check(key);
+    if (!daily.allowed) throw passwordResetRateLimitedError(daily);
+  }
+  // 计数**无条件**（不看账号存不存在、也不看信发没发得出去），理由见函数头的防枚举三件③。
+  for (const key of keys) {
+    ctx.passwordResetSendCooldownLimiter.recordFailure(key);
+    ctx.passwordResetSendDailyLimiter.recordFailure(key);
+  }
+
+  const account = await passwordReset.findAccountForReset(pool, login);
+  const pepper = config.previewSessionSigningKey;
+  // 能进入「铸码 + 发信」的判据：账号活跃 + 有邮箱 + 邮件通道可用。判定与响应形状对
+  //   「不存在 / 停用 / 无邮箱 / 通道关」一律同一个 200（防枚举）；发不发信的区分只落进审计。
+  let startedSend = false;
+  if (account && account.status === 'active'
+      && typeof account.email === 'string' && account.email.trim() !== '') {
+    const mailer = await ctx.mailerProvider.get();
+    if (mailer?.enabled === true) {
+      const code = passwordReset.generateCode();
+      const now = new Date();
+      const created = await passwordReset.createCode(pool, {
+        userId: account.id,
+        code,
+        ttlSeconds: policy.ttlSeconds,
+        maxAttempts: policy.maxAttempts,
+        ip,
+        userAgent: req.headers['user-agent'] ?? null,
+        pepper,
+        now,
+      });
+      // #1031 第 1 片同口径的单语发信：语言以该账号的 `users.locale` 为权威，NULL 才谈判本次请求。
+      const locale = resolveMailLocale({ userLocale: account.locale, req });
+      const message = {
+        to: account.email,
+        ...passwordResetCodeMessage(code, policy.ttlSeconds, locale),
+      };
+      // 响应先走、发信后走（#1034 #2）：`mailer.send` 的 SMTP 往返（实测百毫秒级）不能出现在响应之前，
+      //   否则「存在且可发信」这一支会比其余四支慢出一个把恒 200 防枚举整个旁路的计时侧信道（10–40× 延迟差）。
+      //   发信、重发作废旧码、以及发信结果审计（含 `sent/reason`）都搬进下面这个**脱离**的异步任务；
+      //   同步路径到此就 `sendJson(200)`。审计留在同步路径上会变成同样的计时信号，故一并搬走。
+      const task = (async () => {
+        const sentAt = new Date();
+        let sent = false;
+        let reason = null;
+        const mail = await mailer.send(message);
+        if (mail?.ok) {
+          sent = true;
+          // 重发语义：新码确实发出去了，旧码才当场作废（同一账号同时只有一枚可用码，校验侧无二义）。
+          await passwordReset.invalidateOtherCodes(pool, {
+            userId: account.id, keepCodeHash: created.codeHash, now: sentAt,
+          });
+        } else {
+          reason = mail?.reason ?? 'send_failed';
+          // #1034 #4：这枚没送到的新码若不撤掉，会遮蔽用户手上仍有效的旧码 ⇒ 把他锁在流程外。
+          //   按 id 精确消费掉本次这枚 ⇒ 先前仍有效的旧码重新成为「最新未消费」而恢复可用。
+          await passwordReset.discardCode(pool, { id: created.id, now: sentAt });
+          ctx.log?.warn?.(`[auth] password reset code send failed login=${JSON.stringify(login)} reason=${reason}`);
+        }
+        await auth.audit(pool, {
+          actorId: account.id,
+          action: 'auth.password_reset_requested',
+          target: login,
+          details: { login, sent, reason },
+        }).catch(() => {});
+      })();
+      // 在飞任务收进 `ctx.passwordResetSends`：测试用 `await Promise.all([...ctx.passwordResetSends])`
+      //   等它落定（不要用 sleep 轮询）。任何异常都在此收口 ⇒ 绝不冒泡成未捕获拒绝拖垮进程。
+      ctx.passwordResetSends?.add(task);
+      Promise.resolve(task)
+        .catch((err) => {
+          ctx.log?.warn?.(`[auth] password reset send task failed login=${JSON.stringify(login)} err=${err?.message ?? err}`);
+        })
+        .finally(() => ctx.passwordResetSends?.delete(task));
+      startedSend = true;
+    }
+  }
+
+  // 「不发信」的四条分叉（不存在 / 停用 / 无邮箱 / 通道关）：同步落一条审计。这几支本来就没有 SMTP 往返，
+  //   计时上彼此对称；只有「可发信」那一支被异步化拉平（与它们同为立即返回）。
+  //   「可发信」那支的审计已搬进异步任务（见上），故此处 `if (!startedSend)` 才补，避免双写。
+  if (!startedSend) {
+    const reason = !account ? 'account_not_found'
+      : account.status !== 'active' ? 'account_disabled'
+        : (typeof account.email !== 'string' || account.email.trim() === '') ? 'email_not_registered'
+          : 'email_channel_disabled';
+    // 审计只记 `{ login, sent, reason }`——**绝不记码**（连哈希前缀都不记：这枚码能直接改口令）。
+    //   `actorId` 取查到的账号（查不到就是 `null`：未认证面，不能编一个不存在的操作者）。
+    await auth.audit(pool, {
+      actorId: account?.id ?? null,
+      action: 'auth.password_reset_requested',
+      target: login,
+      details: { login, sent: false, reason },
+    }).catch(() => {});
+  }
+
+  return sendJson(res, 200, { status: 'code_sent' });
+}
+
+/**
+ * `POST /api/auth/password-reset/verify`（portal.md §2.3c）：凭码直接设新口令。
+ *
+ * 失败一律 `401 password_reset_code_invalid`（同形同码），新口令不合规是 `400 validation_failed`
+ * + `details.field='new_password'`（与 §2.6a 同一把尺：`admin.validatePassword` + 热读上限）。
+ * 成功侧的四件事（换口令 / 清 `must_change_password` / 全量吊销会话 / 消费码 + 审计）在
+ * `passwordReset.completePasswordReset` 的**一个事务**里办完，为何必须同事务见那边的注释。
+ *
+ * ⚠ 不在这里跑 `kdfSemaphore`：`auth.hashPassword` 是 scrypt（本来该护），但本端点跑到那一步
+ *   必须已经验过一枚**正确且未消费**的码 ⇒ 没有码的人根本触发不了 scrypt（与登录不同：那边
+ *   口令步本身就是免费入口）。真正的 brute-force 钳在两道闸上（IP 计数 + 码的 `attempts`）。
+ */
+async function handlePasswordResetVerify(req, res, ctx) {
+  const { pool, config } = ctx;
+  requireJson(req);
+  const body = await readJsonBody(req);
+  const login = typeof body.login === 'string' ? body.login.trim() : '';
+  const code = typeof body.code === 'string' ? body.code.trim() : '';
+  if (!login || !code) {
+    throw new HttpError(400, 'validation_failed', 'login 与 code 均为必填', { en: 'Both login and code are required' });
+  }
+  // 新口令形状先校（与 §2.6a 同口径：非空 + ≤上限；#677 Tier 2A：上限是热读旋钮 ⇒ 本请求现读一次）。
+  // 畸形容求不该消耗 scrypt 配额，也不该先撞限流计数。
+  const maxPasswordLength = await runtimeSettings.readMaxPasswordLength({ pool, config, log: ctx.log });
+  admin.validatePassword(body.new_password, { maxPasswordLength }, { field: 'new_password' });
+
+  const ip = clientIp(req);
+  const limiterKey = `pwreset-verify:${ip}`;
+  const check = ctx.passwordResetVerifyLimiter.check(limiterKey);
+  if (!check.allowed) throw passwordResetRateLimitedError(check);
+
+  const account = await passwordReset.findAccountForReset(pool, login);
+  if (!account || account.status !== 'active') {
+    // 「账号不存在」与「码错」必须同形同码（见 `passwordResetCodeInvalidError`）。
+    ctx.passwordResetVerifyLimiter.recordFailure(limiterKey);
+    ctx.log?.warn?.(`[auth] password reset verify rejected reason=${account ? 'account_disabled' : 'account_not_found'} login=${JSON.stringify(login)}`);
+    throw passwordResetCodeInvalidError();
+  }
+
+  const checked = await passwordReset.verifyCode(pool, { userId: account.id, code, pepper: config.previewSessionSigningKey, now: new Date() });
+  if (!checked.ok) {
+    ctx.passwordResetVerifyLimiter.recordFailure(limiterKey);
+    // `reason` 只进日志（不拼进响应）：响应必须同形。
+    ctx.log?.warn?.(`[auth] password reset verify rejected reason=${checked.reason} login=${JSON.stringify(login)}`);
+    throw passwordResetCodeInvalidError();
+  }
+
+  const passwordHash = await auth.hashPassword(body.new_password);
+  const done = await passwordReset.completePasswordReset(pool, {
+    userId: account.id,
+    codeHash: checked.codeHash,
+    passwordHash,
+    now: new Date(),
+    // 审计与写同事务（严格写）：写不进去 ⇒ 口令也没改。`details` 不含口令、不含码。
+    audit: {
+      actorId: account.id,
+      action: 'auth.password_reset_completed',
+      target: account.login,
+      details: { login: account.login },
+    },
+  });
+  if (!done.ok) {
+    // 走到这里 = 码在「读判」与「原子消费」之间被别人用掉了（重放/并发）或账号刚被停用。
+    ctx.passwordResetVerifyLimiter.recordFailure(limiterKey);
+    ctx.log?.warn?.(`[auth] password reset verify rejected reason=${done.reason} login=${JSON.stringify(login)}`);
+    throw passwordResetCodeInvalidError();
+  }
+  ctx.passwordResetVerifyLimiter.reset(limiterKey);
+  return sendJson(res, 200, { status: 'ok' });
 }
 
 async function handleLoginTotp(req, res, ctx) {

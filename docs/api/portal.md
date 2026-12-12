@@ -32,6 +32,8 @@
 | 认证 | `POST /api/auth/login/totp` | 第二步：TOTP 校验，发 cookie |
 | 认证 | `POST /api/auth/login/email-code` | 第二步：**邮箱验证码**校验，发 cookie（#449，§2.3a）|
 | 认证 | `POST /api/auth/login/email-code/resend` | 重发邮箱验证码（#449，§2.3b）|
+| 认证 | `POST /api/auth/password-reset/request` | **忘记口令**：要一枚重设验证码（#1034，§2.3c）|
+| 认证 | `POST /api/auth/password-reset/verify` | 验证码 + 新口令 ⇒ 直接改口令并吊销全部会话（#1034，§2.3c）|
 | 认证 | `POST /api/auth/logout` | 登出 |
 | 认证 | `GET /api/me` | 当前用户信息（含 `must_change_password` 与 `file_upload_enabled`，§2.6）|
 | 认证 | `POST /api/me/password` | **本人自助改密**（#255 首登强制改密的唯一出口，§2.6a）|
@@ -302,7 +304,7 @@
 **P1 用本地账号**：口令哈希 + TOTP 第二因素（规格 §7.1 本地通道的同一套机制；P1 骨架暂用 Node 内置 `crypto.scrypt`，目标 argon2id 按 §2.9.4 平滑迁移；env §4 ⚠️ 待决策者确认：OIDC provider 事实缺失，OIDC 接入延后到 P2，届时按规格 §7.1 走 JIT provisioning；**角色仍由平台本地指派**，不从 claim 同步（裁决 `2026-11-30`））。
 
 - **两步登录的适用范围（现状）**：**已注册 TOTP**（`users.totp_secret` 非 NULL/空串）的本地账号走两步（§2.2 → §2.3）；**未注册 TOTP**（`totp_secret` 为 NULL 或空串）的本地账号——**邮件通道启用时走邮箱验证码**（§2.2 → §2.3a/§2.3b，issue #449），**邮件通道未启用时口令直通建会话**（§2.2 直接返回 `authenticated`，没有第二步）——用户决策 2026-09-22，实现 d605015。**TOTP 是 opt-in**：现网账号都没注册 TOTP，所以第二因素实际由邮箱码这一层承担（前提是管理台把 `mail_settings` 配成 `transport='smtp'`，§2.3a）。规格 §7.1「强制 TOTP」是**设计目标**，此处为已落地的偏离：CLI 建号（§2.9.1/§2.9.2）与 `reset-totp` 一律下发种子，故经 CLI 创建的账号仍是强制两步；偏离只对「种子为空」的账号生效（原语义下第二步必然失败 = 账号永久锁死）。
-- 第一个 admin 由部署 bootstrap 在本地建（规格 §7.1）；**TOTP 种子由 bootstrap 流程生成下发，不走公开 API**（P1 契约不含注册/自助找回端点）。
+- 第一个 admin 由部署 bootstrap 在本地建（规格 §7.1）；**TOTP 种子由 bootstrap 流程生成下发，不走公开 API**（P1 契约不含注册端点；忘记口令的自助重设自 #1034 起有 §2.3c，但**注册仍不开放**）。
 - OIDC 接入后登录入口变化（跳转 SSO），但 **cookie、session 语义、本文其余端点全部不变**——前端无需感知。
 
 ### 2.2 `POST /api/auth/login`
@@ -598,6 +600,59 @@
 > §2.2 的 `503 email_send_failed` 是**第一次发信**就失败（此时客户端还没拿到过 `pending_token`），所以它的
 > `error.details` 里带上 `{pending_token, expires_in, email_hint, email_code_ttl_seconds}`——否则「pending 不作废、
 > 点重试即可」在协议上不成立（用户只能回去重输口令）。§2.3b 的 503 不带（客户端本来就有 token）。
+
+### 2.3c 自助重设口令（忘记口令）— `POST /api/auth/password-reset/{request,verify}`
+
+**issue #1034**。形态照 §2.3a 的 6 位邮箱验证码，但两点不同：它**不需要旧口令、也不需要会话**
+（调用方正是被锁在门外的人），且码落在**另一张表** `password_reset_codes`（migration 0054）。
+为什么不复用 `login_email_codes`：同一账号可以**同时**持有一枚登录码与一枚重设码，挤一张表就要加一列
+「这是哪一种」，于是每一条既有 SQL 都得补谓词——漏一处就是「用登录码把口令改了」。分表 ⇒ 两条链路互不改一行。
+
+#### `POST /api/auth/password-reset/request` · body `{login}`
+
+| 情形 | 响应 |
+|---|---|
+| **一切情形**（账号不存在 / 已停用 / 没绑邮箱 / 发信失败）| `200 {"status": "code_sent"}` —— **恒此形状、恒此状态码** |
+| 非 `POST` | `405 method_not_allowed` |
+| `login` 缺失 / 全空白 | `400 validation_failed` |
+
+内部动作：账号 `status='active'` **且** `email` 非空 ⇒ 生成 6 位码 → 落 `password_reset_codes`
+（**只存 `sha256(code)`**）→ 发**单语**邮件（语言以该账号 `users.locale` 为权威，`NULL` 才谈判本次请求，同 §2.3a）。
+发信失败**不报错给调用方**（仍 `200`），但记 `log.warn` + 审计。
+审计 `auth.password_reset_requested` 的 `details` **只有** `{login, sent, reason}`（**绝不记码**，连哈希前缀都不记：
+与登录码不同，这枚码能直接改口令）。`reason` 取值：`account_not_found` / `account_disabled` /
+`email_not_registered` / `email_channel_disabled` / SMTP 侧 reason（如 `smtp_unreachable`）——**只在审计里可区分**。
+
+**防账号枚举靠什么**（三条必须同时成立，缺一件就仍可探测）：
+① 状态码恒 `200`；② 响应体恒 `{"status": "code_sent"}`（**不**带 `sent`、不带 `email_hint`，也不带「已发送」之类会因账号而异的字段）；
+③ **限流计数也无条件记**（假 login 照样烧配额）——否则「响应一样、但只有真账号会被限流」本身就是一条新信号。
+
+#### `POST /api/auth/password-reset/verify` · body `{login, code, new_password}`
+
+| 情形 | 响应 |
+|---|---|
+| 成功 | `200 {"status": "ok"}`；**同一事务**内：① `UPDATE users SET password_hash=…, must_change_password=false`（**本人设的口令，不再强制改密**，与 §8.14 管理员重置相反）② **全量吊销**该用户会话（旧口令的副本必须当场失效，与 §8.14 同口径）③ 消费该码（`consumed_at`）④ 审计 `auth.password_reset_completed`（不记口令）|
+| 码错 / 已过期 / 尝试用尽 / login 不存在 | `401 password_reset_code_invalid`「验证码无效或已过期」（`en: "The verification code is invalid or has expired"`）——**四种同形同码**，否则本端点就是一台账号存在性探针 |
+| 新口令不合规（空 / 超 `MAX_PASSWORD_LENGTH`）| `400 validation_failed` + `details.field="new_password"`（与 §2.6a 同一把尺：`validatePassword` + 热读上限）|
+| `login` 或 `code` 缺失 | `400 validation_failed` |
+
+新口令形状不合规矩时**不动码**（既不消费也不加 `attempts`）：一个手滑不该把码打废。
+重放（同一个码用两次）⇒ 第二次就是上面那个 `401`，与「码错」同形（单次消费）。
+
+**限流（三道闸，全部是新闸）**——不复用登录的 `emailSendLimiter`：复用等于把两个功能的配额焊在一起，
+刷重设页会把同一 IP 的**登录**发信额度吃光（症状出现在另一个功能上）。缺省值与 `emailCodePolicy` 同源：
+
+| 闸 | 范围 | 缺省阈值 |
+|---|---|---|
+| 发码冷却 | 按 IP、按 login（各计一份）| 60s（= `EMAIL_CODE_RESEND_COOLDOWN_SECONDS` 口径）|
+| 发码每日上限 | 按 IP、按 login | 3 次/日（= `EMAIL_CODE_MAX_RESENDS` 口径）|
+| 校验 | 按 IP | 10 次/15 分钟（与 `emailCodeRateLimit` 同量级）|
+| 码自身 | 单码 | `attempts` / `max_attempts` = 5（照 `login_email_codes`）|
+
+超限 ⇒ `429 rate_limited` + `Retry-After`。两道校验闸各管一头：IP 闸拦「一个来源狂试」，`attempts` 拦「换 IP 轮流试同一枚码」。
+
+**邮件文案**（`portal/src/mail-templates.js`，第三套单语模板）：正文必须点明「这是重设口令的验证码，
+**不是登录验证码**」——两种码会同时存在，不点破用户就会把登录码抄进重设框，然后拿到一个他解释不了的 401。
 
 ### 2.4 `POST /api/auth/logout`
 
@@ -958,7 +1013,7 @@ station-portal user enable  --login <login>
 | 口令哈希 | **argon2id**；参数（⚠️ 待决策者确认，倾向 OWASP 2026）：`m=19 MiB, t=2, p=1`；本地账号与 OIDC 账号分离（OIDC 无 `password_hash`） |
 | 口令强度 | 长度下限 **12**（⚠️ 待决策者确认；**现状未实现**，`validatePassword` 只校验「非空 + ≤上限」，本单不引入最小长度——见 §2.6a）；不做复杂组合规则；自助改密要求**新口令不得与当前相同**（§2.6a）|
 | 首登强制改密（#255，工单 `feat-261013-03`）| **已实现**：`users.must_change_password`（迁移 `0021`，`NOT NULL DEFAULT false`）+ 受限会话门（§2.11a）+ 出口 `POST /api/me/password`（§2.6a）。置 `true` 的只有两条**代设**路径：`admin.createUser`（新建与同名 disabled 行重新激活**两条分支都置**）与 `admin.resetUserPassword`；**`cli.js bootstrap-admin` 故意不置**（它打印的那枚口令就是本人第一次看到的那一枚，再要求改密是空转，且会把 dev/CI 的 bootstrap 账号锁进改密屏——不对称的理由写在代码注释里，由测试钉住）。存量行不回填（吃 `DEFAULT false`）⇒ 升级不会把已部署环境全员锁死 |
-| 口令重置 | 管理员面 `POST /api/admin/users/:id/reset-password`（§12）：置 `must_change_password=true` 并**吊销该用户全部会话**（防旧会话续用）；CLI `station-portal user set-password --login <login>`（admin 本地执行）同口径。**自助**改密走 §2.6a（保留当前会话、只吊销其它会话），不通过公开 API 暴露「忘记密码找回」 |
+| 口令重置 | 管理员面 `POST /api/admin/users/:id/reset-password`（§12）：置 `must_change_password=true` 并**吊销该用户全部会话**（防旧会话续用）；CLI `station-portal user set-password --login <login>`（admin 本地执行）同口径。**自助**改密走 §2.6a（保留当前会话、只吊销其它会话）。**忘记口令**自 issue #1034 起**也走公开 API 自助**（§2.3c 邮箱验证码，零会话可调用）：与 §12 的差别在旗标与调用者——**管理员代设 ⇒ `must_change_password=true`**（逼用户再改一次），**本人凭码自设 ⇒ `false`**（刚重设完又逼他改一次是折腾）；会话两边都是**全量吊销**。`actor_id` 天然不同（管理员 vs 本人），审计里两条路径可区分 |
 | TOTP | **强制**（规格 §7.1；现状对未注册账号不成立，见下注）：RFC 6238 `SHA-1 / 6 位 / 30s`，校验窗口 ±1 步 + 单码防重放（同 30s 窗口内同码只接受一次）；种子 base32，仅 bootstrap/`user create` 时下发 |
 | TOTP 重置 | `station-portal user reset-totp --login <login>`：重生成种子并输出 otpauth URI/二维码；**强制该用户重新走两步登录** |
 | 限流 | 登录爆破与 TOTP 连续失败走 §2.2/§2.3 的 `429 rate_limited`（`Retry-After`） |

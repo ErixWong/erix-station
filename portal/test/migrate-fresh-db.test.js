@@ -391,8 +391,8 @@ test('0041 撤 run_checkpoints：全新库跑到 head、表确实不在、DROP �
       // includes('0041') 断「0041 确在链上」，head 断「链末」——两件事。
       assert.ok(versions.includes('0041-retire-run-checkpoints'),
         '台账必须有 0041（迁移 runner 真的应用了它，而不是只躺在目录里）');
-      assert.equal(versions[versions.length - 1], '0049-notifications-title-key',
-        'head 就是 0049-notifications-title-key（#850 的 notifications.title_key/title_params 可空列；#828 的 0048 之后；只在有 PG 时跑）');
+      assert.equal(versions[versions.length - 1], '0054-password-reset-codes',
+        'head 就是 0054-password-reset-codes（#1034 的重设码表；#850 的 0049 之后一路追加至 54；只在有 PG 时跑）');
       assert.equal(versions.length, computeExpectedVersions().length, '台账 = baseline + 全部增量');
 
       // ② 表真的不在了（`to_regclass` 不存在给 NULL，不因缺表报错）。
@@ -444,6 +444,58 @@ test('0041 撤 run_checkpoints：全新库跑到 head、表确实不在、DROP �
       await migrate(pool, { env: { DATABASE_URL: dbUrl(database) }, log: { log: () => {} } });
       const again = await pool.query(`SELECT count(*)::int AS n FROM schema_migrations`);
       assert.equal(again.rows[0].n, versions.length, '重放整条迁移链：台账行数不变');
+    } finally {
+      await pool.end();
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// #1034 #6：0054 幂等重放的**专属**断言。上面那些逐迁移重放测试（0029/0032/0041）都验的是
+//   「IF EXISTS/IF NOT EXISTS 不报错」；这里进一步钉「重放两次零**变化**」：把 0054 整文件再跑
+//   一遍，列与索引逐字不变（`CREATE ... IF NOT EXISTS` 的第二遍是零 DDL 空操作）。只在有 PG 时跑。
+test('0054-password-reset-codes：全新库建表成功、整文件重放两次零变化（幂等）', { skip: SKIP }, async () => {
+  const MIG0054 = fs.readFileSync(
+    path.join(HERE, '../../deploy/migrations/0054-password-reset-codes.sql'), 'utf8');
+  await withFreshDatabase(async (database) => {
+    const pool = mkPool(dbUrl(database), { max: 1 });
+    try {
+      await migrate(pool, { env: { DATABASE_URL: dbUrl(database) }, log: { log: () => {} } });
+      const ledger = await pool.query('SELECT version FROM schema_migrations ORDER BY version');
+      const versions = ledger.rows.map((r) => r.version);
+      assert.ok(versions.includes('0054-password-reset-codes'), '台账必须有 0054（runner 真应用了它）');
+      assert.equal(versions[versions.length - 1], '0054-password-reset-codes', '0054 是 head');
+
+      // 建表确实到位（to_regclass 不存在给 NULL）。
+      assert.notEqual(
+        (await pool.query(`SELECT to_regclass('public.password_reset_codes') AS reg`)).rows[0].reg, null,
+        'password_reset_codes 必须已建');
+
+      // 抓 schema 指纹（列 + 索引），重放整文件后逐字对比。
+      const snap = async () => {
+        const cols = (await pool.query(
+          `SELECT column_name, data_type, is_nullable FROM information_schema.columns
+            WHERE table_schema = 'public' AND table_name = 'password_reset_codes'
+            ORDER BY ordinal_position`)).rows;
+        const idx = (await pool.query(
+          `SELECT indexname, indexdef FROM pg_indexes
+            WHERE schemaname = 'public' AND tablename = 'password_reset_codes'
+            ORDER BY indexname`)).rows;
+        return { cols, idx };
+      };
+      const first = await snap();
+      // 指纹不许是空的（否则「重放后仍相等」是恒真的）：至少钉住 code_hash 列与两条索引（主键 + user_idx）。
+      assert.ok(first.cols.some((c) => c.column_name === 'code_hash'), '指纹里必须有 code_hash（否则重放断言恒真）');
+      assert.ok(first.idx.length >= 2, `至少主键 + password_reset_codes_user_idx 两条索引在指纹里（实得 ${first.idx.length}）`);
+      assert.ok(first.idx.some((i) => i.indexname === 'password_reset_codes_user_idx'), 'user_idx 必须在');
+
+      await pool.query(MIG0054); // 重放整文件（IF NOT EXISTS ⇒ 零 DDL）
+      const second = await snap();
+      assert.deepEqual(second.cols, first.cols, '重放 0054 不得改变任何列');
+      assert.deepEqual(second.idx, first.idx, '重放 0054 不得改变索引（不得凭空多/少一条）');
+
+      const again = (await pool.query('SELECT count(*)::int AS n FROM schema_migrations')).rows[0].n;
+      assert.equal(again, versions.length, '重放整条链：台账行数不变');
     } finally {
       await pool.end();
     }

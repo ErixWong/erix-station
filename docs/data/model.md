@@ -1085,6 +1085,35 @@ Primary key: `PRIMARY KEY (transcript_key, dedup_key)`.
 **Who writes, who reads**: write = the loop in `portal/src/coach.js` plus the `PUT`/`check` routes (S2/S3 wiring; this table's first arming is an INSERT when the user turns the switch on); read = the coach loop's candidate query (the `enabled` partial index `session_coach_enabled_idx`), panel state derivation, and §11's single derivation function.
 
 
+### 1.50 `password_reset_codes` — 自助重设口令（忘记口令）的邮箱验证码（issue #1034，migration 0054）
+
+> **来源：增量迁移 [`deploy/migrations/0054-password-reset-codes.sql`](../../deploy/migrations/0054-password-reset-codes.sql)（唯一来源）**。
+> baseline `docs/data/schema.sql` 冻结、**不含本表**（同 §1.30）。
+
+口令忘了只能找管理员重置，而管理面本身也要口令 ⇒ 被锁在门外的人没有自助出路。本表给「本人持邮箱」
+这条路提供载体：`POST /api/auth/password-reset/request`（portal.md §2.3c）铸一枚 6 位码发到该账号邮箱，
+`.../verify` 凭码直接设新口令（**不需旧口令、不需会话**）。**一行一枚码**；同一账号「最新一条未消费」才是当前有效码
+（重发 = 插新行 + 作废旧行）。为什么不复用 §1.30：那张表的主键语义是「一枚码挂在一个 pending 上」（
+`pending_token_hash` NOT NULL），而重设发生在**还没有任何 pending** 的时候；且两种码会**同时存在**，
+挤一张表就要加一列「这是哪一种」，每条既有 SQL 都得补谓词——漏一处就是「用登录码把口令改了」。
+
+| 关键字段 | 语义 |
+|---|---|
+| `user_id` | 目标账号（重设是**账号维度**的动作，没有 pending 可挂）。**不建 FK**：账号被删后这些行还是「谁在什么时候动过什么」的证据，建 FK 会让删人被历史行拦住（与 §1.30 的 `pending_token_hash` 同理由）|
+| `code_hash` | `sha256(6 位数字码)` hex——**只存哈希，绝不存明文**。与 §1.30 不同：审计**连前缀也不记**（这枚码能直接改口令，外泄面要更小）|
+| `created_at` / `expires_at` | 发码时刻与 TTL（缺省 600s，取 `loginEmailCode.ttlSeconds` 同口径）。读路径与成功消费都带 `expires_at > now` 谓词 |
+| `attempts` / `max_attempts` | 单码校验失败计数与上限（缺省 5，照 `login_email_codes`）。**码错只累加 attempts**；`attempts + 1 >= max_attempts` 时同一条语句写 `consumed_at` 作废。两道闸各管一头：IP 限流拦「一个来源狂试」，`attempts` 拦「换 IP 轮流试同一枚码」|
+| `resend_count` | 同一账号的累计重发次数（「今天发了几封」的**事后取证**；真正的上限在应用侧限流器，缺省 3 次/日，取 `EMAIL_CODE_MAX_RESENDS` 口径）|
+| `consumed_at` | 单次消费：**成功校验**（事务里那条原子 `UPDATE … RETURNING id`，`rowCount=0` 即重放）、**重发时作废旧码**、**尝试次数用尽** 三处写它。`NULL` = 仍可能有效 |
+| `created_ip` / `created_ua` | 签发来源（审计/排障），与 `login_pending` 同口径 |
+
+索引：`password_reset_codes_user_idx (user_id, created_at DESC)` —— 读路径只有一条（按账号取最新未消费），`DESC` 让「最新」落在索引上不必排序。
+
+**谁写谁读**：写 = `portal/src/password-reset.js`（`createCode` / `invalidateOtherCodes` / `completePasswordReset` 事务）；
+读 = 同一模块的 `verifyCode`。**没有第二个消费者**（不参与 SSE、不影响任何状态机）。
+换口令与全量吊销会话在 `completePasswordReset` 的**一个事务**里与消费码同批完成（`users.password_hash` /
+`must_change_password=false` + `login_sessions.revoked_at=now()` + 审计）——否则存在「口令已换、会话未刷」的中间态。
+
 ---
 
 ## 2. State machines

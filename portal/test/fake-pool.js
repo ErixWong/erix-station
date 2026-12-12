@@ -11,6 +11,9 @@ export class FakePool {
     // #449：登录邮箱验证码（`login_email_codes`）。按 SQL 文本真模拟：取「最新未消费」、attempts 累加、
     // 成功消费、重发作废旧码——不把新 SQL 当未知放行（否则「码错也放行」这类变异在单测里是绿的）。
     this.emailCodes = [];
+    // #1034：自助重设口令的码（`password_reset_codes`，迁移 0054）。与 `emailCodes` 同口径真模拟：
+    // 「按名取账号不过滤状态」/「最新未消费」/ attempts 累加 / 事务里原子消费（带撤销账）。
+    this.passwordResetCodes = [];
     // #449：邮件通道配置（单行表 `mail_settings`）。默认无行 = 未配置 = 第二因素不生效。
     this.mailSettings = null;
     // #485 片 A：单文件上传上限（单行表 `upload_settings`）。默认无行 = 未配置 = 回落 env/默认。
@@ -91,6 +94,23 @@ export class FakePool {
           ? typeof u.login === 'string' && u.login.toLowerCase() === needle
           : typeof u.email === 'string' && u.email.toLowerCase() === needle));
       return { rows: hit ? [{ '?column?': 1 }] : [] };
+    }
+
+    // #1034 `findAccountForReset`：重设口令按名取账号。**排在下面 authenticate 那条之前**，
+    // 因为那条无条件只回 `status='active'`（既有简化，`api-tokens` 等调用方依赖它），而本条 SQL
+    // **没写**状态谓词 ⇒ 停用账号也要回行：HTTP 层要靠「有行但 status≠active」在审计里区分 reason，
+    // 对外仍给同一个 200（防枚举）。在假库里被提前分流 = `account_disabled` 这条分支永不可达。
+    if (sql.includes('SELECT id, login, email, status, locale')
+        && sql.includes('FROM users WHERE lower(login) = lower($1)')) {
+      const login = String(params[0] ?? '').toLowerCase();
+      const u = this.users.find((x) => typeof x.login === 'string' && x.login.toLowerCase() === login);
+      if (!u) return { rows: [], rowCount: 0 };
+      // 按 SQL 的列清单投影（同族红线：产品侧漏选一列就必须看得见）。
+      const m = /SELECT ([\s\S]*?) FROM users WHERE lower\(login\)/.exec(sql);
+      const cols = (m?.[1] ?? 'id, login, email, status, locale').split(',').map((c) => c.trim());
+      const projected = {};
+      for (const c of cols) if (Object.hasOwn(u, c)) projected[c] = u[c];
+      return { rows: [projected], rowCount: 1 };
     }
 
     // authenticate：按 login 查活跃用户（#1011 后 SQL 走 `lower(login) = lower($1)` ⇒ fake 同步按小写比）。
@@ -175,6 +195,23 @@ export class FakePool {
         (x) => x.token_hash === tokenHash && x.used_at === null && new Date(x.expires_at) > new Date(now),
       );
       return { rows: p ? [{ user_id: p.user_id }] : [] };
+    }
+
+    // #1034 #3：重设口令事务里作废该用户全部**未消费**的待决登录（按 `user_id` 命中，非 token_hash）。
+    //   必须排在下面 consumePendingToken 那条**之前**：那条把 `params[0]` 当 token_hash 解读，会把这条误接走。
+    //   事务内的写要登记 `_txUndo`（fix#6「审计写失败⇒全回滚」要求回滚后 pending 仍未消费）。
+    if (sql.includes('UPDATE login_pending SET used_at') && sql.includes('user_id = $1')) {
+      const [userId, now] = params;
+      let n = 0;
+      for (const p of this.pending) {
+        if (p.user_id === userId && p.used_at === null) {
+          const before = p.used_at;
+          p.used_at = now;
+          n += 1;
+          if (this._txUndo) this._txUndo.push(() => { p.used_at = before; });
+        }
+      }
+      return { rows: [], rowCount: n };
     }
 
     // consumePendingToken：单次消费 + 过期校验
@@ -263,6 +300,137 @@ export class FakePool {
       s.expires_at = expiresAt;
       s.last_seen_at = lastSeenAt;
       return { rows: [{ expires_at: expiresAt }] };
+    }
+
+    // ---- #1034：自助重设口令（password_reset_codes + 重设事务的三条写） ----
+    // 整个块必须排在下面 `revokeSession` 那条**之前**：事务里「全量吊销」的 SQL 也含
+    // `UPDATE login_sessions SET revoked_at`，被那条按 `token_hash` 解读的分支接走就会静默不做。
+    // 同样严格：没认出来的 `password_reset_codes` SQL 直接炸，不静默空集。
+
+    // 事务①：原子消费（谓词按 SQL 文本真解析——少一条谓词就要有用例变红，同 0026 那条纪律）。
+    if (sql.includes('UPDATE password_reset_codes') && sql.includes('code_hash = $3')) {
+      const [userId, now, codeHash] = params;
+      const requireUnconsumed = sql.includes('consumed_at IS NULL');
+      const requireUnexpired = /expires_at\s*>\s*\$2/.test(sql);
+      const requireAttemptsLeft = /attempts\s*<\s*max_attempts/.test(sql);
+      const row = this.passwordResetCodes.find((x) => x.user_id === userId
+        && x.code_hash === codeHash
+        && (!requireUnconsumed || x.consumed_at === null)
+        && (!requireUnexpired || new Date(x.expires_at) > new Date(now))
+        && (!requireAttemptsLeft || x.attempts < x.max_attempts));
+      if (!row) return { rows: [], rowCount: 0 };
+      const before = row.consumed_at;
+      row.consumed_at = now;
+      if (this._txUndo) this._txUndo.push(() => { row.consumed_at = before; });
+      return { rows: [{ id: row.id }], rowCount: 1 };
+    }
+
+    // 码错：attempts + 1；达到上限同时作废（与产品 SQL 的 CASE 同语义）。
+    if (sql.includes('UPDATE password_reset_codes') && sql.includes('attempts = attempts + 1')) {
+      const [id, now] = params;
+      const row = this.passwordResetCodes.find((x) => x.id === id && x.consumed_at === null);
+      if (!row) return { rows: [], rowCount: 0 };
+      row.attempts += 1;
+      if (row.attempts >= row.max_attempts) row.consumed_at = now;
+      return { rows: [], rowCount: 1 };
+    }
+
+    // 按 id 作废（尝试次数用尽时的幂等标记）。
+    if (sql.includes('UPDATE password_reset_codes') && sql.includes('WHERE id = $1 AND consumed_at IS NULL')) {
+      const [id, now] = params;
+      const row = this.passwordResetCodes.find((x) => x.id === id && x.consumed_at === null);
+      if (!row) return { rows: [], rowCount: 0 };
+      row.consumed_at = now;
+      return { rows: [], rowCount: 1 };
+    }
+
+    // 重发：作废旧码、保留新码。
+    if (sql.includes('UPDATE password_reset_codes') && sql.includes('code_hash <> $3')) {
+      const [userId, now, keepCodeHash] = params;
+      let n = 0;
+      for (const row of this.passwordResetCodes) {
+        if (row.user_id === userId && row.consumed_at === null && row.code_hash !== keepCodeHash) {
+          row.consumed_at = now;
+          n += 1;
+        }
+      }
+      return { rows: [], rowCount: n };
+    }
+
+    // 写侧：只接受 sha256 hex（契约是「绝不存明文码」，假库按契约拒明文）。
+    if (sql.includes('INSERT INTO password_reset_codes')) {
+      const [userId, codeHash, createdAt, expiresAt, maxAttempts, resendCount, ip, ua] = params;
+      if (userId == null || userId === '') throw new Error('fake: password_reset_codes.user_id NOT NULL');
+      if (!/^[0-9a-f]{64}$/.test(String(codeHash))) throw new Error('fake: code_hash 必须是 sha256 hex（绝不存明文码）');
+      if (!Number.isInteger(Number(maxAttempts))) throw new Error('fake: max_attempts NOT NULL');
+      const row = {
+        id: `prc${this.passwordResetCodes.length + 1}`,
+        user_id: userId,
+        code_hash: codeHash,
+        created_at: createdAt,
+        expires_at: expiresAt,
+        attempts: 0,
+        max_attempts: Number(maxAttempts),
+        resend_count: Number(resendCount ?? 0),
+        consumed_at: null,
+        created_ip: ip ?? null,
+        created_ua: ua ?? null,
+      };
+      this.passwordResetCodes.push(row);
+      return { rows: [{ id: row.id }], rowCount: 1 };
+    }
+
+    // 校验读：该账号下「最新一条未消费」。
+    if (sql.includes('FROM password_reset_codes') && sql.includes('user_id = $1 AND consumed_at IS NULL')) {
+      const [userId] = params;
+      const rows = this.passwordResetCodes
+        .filter((x) => x.user_id === userId && x.consumed_at === null)
+        .sort((a, b) => new Date(b.created_at) - new Date(a.created_at) || String(b.id).localeCompare(String(a.id)));
+      const row = rows[0];
+      return {
+        rows: row
+          ? [{
+            id: row.id, code_hash: row.code_hash, expires_at: row.expires_at,
+            attempts: row.attempts, max_attempts: row.max_attempts,
+          }]
+          : [],
+        rowCount: row ? 1 : 0,
+      };
+    }
+
+    if (sql.includes('password_reset_codes')) {
+      throw new Error(`fake: 未识别的 password_reset_codes SQL：${sql.replace(/\s+/g, ' ').slice(0, 160)}`);
+    }
+
+    // 事务②：本人重设口令。**只认「整条语句就是一条 UPDATE users」**：管理面的改密/重置是
+    // `WITH target AS (UPDATE users …), revoked AS (UPDATE login_sessions …) SELECT …` 单语句 CTE，
+    // 文本里同样含 `SET password_hash = $2` 与 `must_change_password = false` —— 不锁死开头就会把
+    // 那条 CTE 抢走（既有假库对它是「不识别 ⇒ 空行」，管理面据此报 401；改了就是改既有行为）。
+    // 也不认 `must_change_password = true`（管理员重置），两边形状不同 ⇒ 既有管理台用例一字不变。
+    if (sql.trimStart().startsWith('UPDATE users')
+        && sql.includes('SET password_hash = $2') && /must_change_password\s*=\s*false/.test(sql)) {
+      const [userId, passwordHash] = params;
+      const requireActive = /status\s*=\s*'active'/.test(sql);
+      const u = this.users.find((x) => x.id === userId && (!requireActive || x.status === 'active'));
+      if (!u) return { rows: [], rowCount: 0 };
+      const before = { password_hash: u.password_hash, must_change_password: u.must_change_password };
+      u.password_hash = passwordHash;
+      u.must_change_password = false;
+      if (this._txUndo) this._txUndo.push(() => { u.password_hash = before.password_hash; u.must_change_password = before.must_change_password; });
+      return { rows: [{ id: u.id, login: u.login }], rowCount: 1 };
+    }
+
+    // 事务③：全量吊销该用户的会话（与管理员重置同口径：旧口令的副本必须当场失效）。
+    // 同样锁死开头：admin 的 CTE 里那句 `UPDATE login_sessions` 缩在 WITH 子句里，不该被这里接走。
+    if (sql.trimStart().startsWith('UPDATE login_sessions')
+        && sql.includes('SET revoked_at = now()') && sql.includes('user_id = $1')) {
+      const [userId] = params;
+      const hit = this.sessions.filter((x) => x.user_id === userId && x.revoked_at === null);
+      for (const s of hit) s.revoked_at = new Date();
+      if (this._txUndo && hit.length > 0) {
+        this._txUndo.push(() => { for (const s of hit) s.revoked_at = null; });
+      }
+      return { rows: [], rowCount: hit.length };
     }
 
     // revokeSession（#429 后是实现里的同语句 CTE：吊销会话 + 按 login_session_id 血缘撤 active 预览 grant）。
