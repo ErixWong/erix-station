@@ -338,30 +338,30 @@ Transport: the IPC channel built into Node `child_process.fork` (JSON serializat
 
 ---
 
-## 6. run 生命周期状态机
+## 6. run lifecycle state machine
 
-### 6.1 组合状态（runs.status × run_queue.status × 容器侧进程态）
+### 6.1 Combined state (runs.status × run_queue.status × container-side process state)
 
 ```
  portal: POST /messages
-   │  同事务：runs(queued) + run_queue(pending) + messages(user 行)   [portal 负责]
+   │  same transaction: runs(queued) + run_queue(pending) + messages(user row)   [portal responsible]
    ▼
- ┌─────────────┐ run_queue: pending ──(NOTIFY / 事件唤醒)──┐
+ ┌─────────────┐ run_queue: pending ──(NOTIFY / event wake-up)──┐
  │ runs: queued│                                            ▼
- └─────────────┘                              agentd: POST /claim（hold ≤30s）
-        │                                      │ 200 ticket：run_queue → claimed
+ └─────────────┘                              agentd: POST /claim (hold ≤30s)
+        │                                      │ 200 ticket: run_queue → claimed
         │                                      │   lease_until = now+90s
-        │                                      │   attempts++，发 claim_token     [portal 负责]
+        │                                      │   attempts++, send claim_token     [portal responsible]
         │                                      ▼
-        │                            【claimed（租约态）】runs 仍 queued
-        │                                      │ agentd 准备工作：
-        │                                      │   确保项目目录 ~/projects/<project> 存在（mkdir -p）
-        │                                      │   （D8 修订 2026-09-24 起，不再 git worktree add）
-        │                                      │   fork worker → run_start        [agentd 负责]
-        │                            准备失败 → POST /release → queue 回 pending / cancelled
+        │                            [claimed (lease state)] runs still queued
+        │                                      │ agentd preparation:
+        │                                      │   ensure the project dir ~/projects/<project> exists (mkdir -p)
+        │                                      │   (since the D8 revision 2026-09-24, no more git worktree add)
+        │                                      │   fork worker → run_start        [agentd responsible]
+        │                            prep failed → POST /release → queue back to pending / cancelled
         │                                      ▼
         │                            PUT state running ──▶ ┌──────────────┐
-        │                                                  │ runs: running│  [agentd 上报，portal 落库]
+        │                                                  │ runs: running│  [agentd reports, portal persists to DB]
         │                                                  └──────┬───────┘
         │            心跳 15s 续租（lease 回到 now+90s）            │  runToolLoop 执行
         │            事件批量上报（seq 分配/落库/SSE）               │
