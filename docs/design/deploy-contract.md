@@ -258,19 +258,19 @@ Own chain `STATION-DOCKER-USER` (tightening forwarding/publish, pulled into DOCK
 
 ---
 
-## 5. Docker socket 策略（直挂 vs socket-proxy）
+## 5. Docker socket policy (mount the socket directly vs socket-proxy)
 
-**选定：proxy**（不直挂 `docker.sock`）。**现行实现为 §5.1 的自研 admission proxy（`station-docker-proxy`）**；本节 tecnativa 方案表仅作历史记录（已被 §5.1 替换）。
+**Selected: proxy** (do not mount the socket `docker.sock` directly). **The current implementation is the in-house admission proxy of §5.1 (`station-docker-proxy`)**; the tecnativa solution table in this section is historical record only (replaced by §5.1).
 
-| 项 | 取值 |
+| Item | Value |
 |---|---|
-| 镜像 | 历史记录：`SOCKET_PROXY_IMAGE` = `tecnativa/docker-socket-proxy`（**已废弃**，见 §5.1） |
-| 挂载 | `/var/run/docker.sock` → `/var/run/docker.sock`（**RO**） |
-| API 白名单 | `CONTAINERS=1`、`NETWORKS=1`、`POST=1`，**其余全 0**（`IMAGES/EXEC/SYSTEM/AUTH/SECRETS/BUILD/COMMIT/PLUGINS/SWARM/INFO/VOLUMES/…`）；`POST=1` → **放行 containers/networks 生命周期所需的非 GET 方法**（WP2b 起，portal 经此创建/启动/停止/删除 FDE 容器） |
-| 加固 | `--security-opt no-new-privileges` + `cap_drop: [ALL]` + `read_only`（`/tmp`、`/run`、`/var/lib/haproxy` 走 tmpfs）；不 publish、仅 `backend` 网络 |
-| portal 连接 | `DOCKER_HOST=tcp://station-docker-proxy:2375` |
+| Image | Historical record: `SOCKET_PROXY_IMAGE` = `tecnativa/docker-socket-proxy` (**deprecated**, see §5.1) |
+| Mount | `/var/run/docker.sock` → `/var/run/docker.sock` (**RO**) |
+| API allowlist | `CONTAINERS=1`, `NETWORKS=1`, `POST=1`, **everything else 0** (`IMAGES/EXEC/SYSTEM/AUTH/SECRETS/BUILD/COMMIT/PLUGINS/SWARM/INFO/VOLUMES/…`); `POST=1` → **allows the non-GET methods needed by the containers/networks lifecycle** (since WP2b, portal creates/starts/stops/deletes FDE containers through it) |
+| Hardening | `--security-opt no-new-privileges` + `cap_drop: [ALL]` + `read_only` (`/tmp`, `/run`, `/var/lib/haproxy` go through tmpfs); no publish, only the `backend` network |
+| portal connection | `DOCKER_HOST=tcp://station-docker-proxy:2375` |
 
-> **WP2b 已放开（portal 经 socket-proxy 实际可用的 Docker API）**：`POST=1` 下放行 `CONTAINERS=1`/`NETWORKS=1` 两个类别内的全部方法——`/_ping`、`/version`、`/containers/json`、`/containers/create`、`/containers/{id}/json`、`/containers/{id}/start|stop`、`DELETE /containers/{id}`、`/networks`、`/networks/create`、`/networks/{id}`、`DELETE /networks/{id}`。**真正的路径级最小面由 portal 侧代码层白名单兑底**（见下「实现偏差」）。
+> **Relaxed in WP2b (the Docker APIs portal can actually use through socket-proxy)**: under `POST=1` all methods inside the two categories `CONTAINERS=1`/`NETWORKS=1` are allowed——`/_ping`, `/version`, `/containers/json`, `/containers/create`, `/containers/{id}/json`, `/containers/{id}/start|stop`, `DELETE /containers/{id}`, `/networks`, `/networks/create`, `/networks/{id}`, `DELETE /networks/{id}`. **The real path-level minimum surface falls back on the portal-side code-layer allowlist** (see "implementation deviation" below).
 
 ### 5.1 ✅ 自研 admission proxy 实现了契约的路径级+参数级白名单
 
