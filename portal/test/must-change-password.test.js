@@ -1286,10 +1286,32 @@ test('#255⑤ portal.md：新端点、新错误码、登录新字段、§2.11a �
     assert.ok(zhDoc.includes('scrypt 并发闸满'), 'portal.zh.md 的 503 原语必须仍是中文（M-12c）');
   }
 
-  // §2.7 forward-auth 不受门管辖的理由必须留在它自己那一节
+  // §2.7 forward-auth 不受门管辖的理由必须留在它自己那一节（M-13 起本节已英文化：改钉英文原语，中文镜像另钉）
   const fa = section('### 2.7 `GET /api/forward-auth`', '### 2.8 ');
-  assert.match(fa, /不受 #255 受限会话门管辖/);
-  assert.match(fa, /整片预览挂/);
+  assert.match(fa, /not a browser API/); // 抬头性质句：Traefik 回调，非浏览器 API
+  assert.match(fa, /Not governed by the #255 restricted-session gate/);
+  assert.match(fa, /the whole preview area goes down/);
+  assert.match(fa, /does not query `login_sessions`/);
+  // 信任边界：客户端自报头必须被 Traefik 覆盖、不得信任；X-Forwarded-Host 以真实 Host 覆盖
+  assert.match(fa, /client self-reported values must not be trusted/);
+  assert.match(fa, /Traefik overrides it with the real `Host`/);
+  // 放行/拒绝：放行带 X-Auth-User，拒绝状态码 401/403 不互换；fail-closed 具体表现 = Traefik 侧 deny-all
+  assert.match(fa, /`X-Auth-User: <fde_name>`/);
+  assert.match(fa, /`401` \| ticket invalid/);
+  assert.match(fa, /`403` \| no credential \(`preview_ticket_required`\)/);
+  assert.match(fa, /deny-all on the Traefik side/);
+  assert.match(fa, /reject by default, never allow through/);
+  // 中文镜像（portal.zh.md §2.7 原语仍在，承接被换下的旧中文钉 不受 #255…/整片预览挂 → 现由 zhFa 覆盖）
+  {
+    const zhDoc = fs.readFileSync(path.join(HERE, '../../docs/api/portal.zh.md'), 'utf8');
+    const zhFaStart = zhDoc.indexOf('### 2.7 `GET /api/forward-auth`');
+    const zhFa = zhDoc.slice(zhFaStart, zhDoc.indexOf('### 2.8 ', zhFaStart));
+    assert.match(zhFa, /不受 #255 受限会话门管辖/);
+    assert.match(zhFa, /整片预览挂/);
+    assert.match(zhFa, /不查 `login_sessions`/);
+    assert.match(zhFa, /不得信任客户端自报/);
+    assert.match(zhFa, /默认拒绝，绝不放行/);
+  }
 
   // §2.11a：门本体 + 放行清单**逐条**对齐代码常量（少写一条就是文档漂移）
   const gate = section('### 2.11a 受限会话门', '## 3. 项目（Projects）');
