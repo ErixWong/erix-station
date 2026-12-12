@@ -25,6 +25,7 @@ const PAIR_WHITELIST = [
   'docs/README.md',
   'AGENTS.md',
   'docs/deploy/edge-routing.md',
+  'docs/deploy/new-site-bringup.md',
   'docs/design/principles.md',
   'docs/ops/ci-release.md',
   'docs/ops/ledger-brick-inspection.md',
