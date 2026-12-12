@@ -1,5 +1,7 @@
 # portal/ — 管理平台服务（零框架 node:http）
 
+> **Language:** English · [简体中文](README.zh.md)
+
 P1 walking skeleton：认证骨架 + 迁移 runner + 极简原生页面。运行时依赖仅 `pg`。
 
 **用户面前端（issue #61）**：`portal/frontend/` 是 Vue 3 SPA（Vite 8 + TS + vue-router 4 hash 模式 +
