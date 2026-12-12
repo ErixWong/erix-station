@@ -118,40 +118,40 @@
 | LLM admin | `POST /api/admin/llm/providers` | **create a credential** (one provider = one LiteLLM credential): `{(credential_name\|name), base_url?, api_key?, description?, credential_info?, credential_values?}` ⇒ **`201`** `{provider}`, `models` in the response is **always `[]`** (§4.9-1) |
 | LLM admin | `PATCH /api/admin/llm/providers/:id` | **change a credential**: `{base_url?, credential_info?, credential_values?}`; ⚠ **any `enabled` yields `400`**——credentials have **no enable/disable** semantics (§4.9-1) |
 | LLM admin | `DELETE /api/admin/llm/providers/:id` | delete a credential ⇒ **`204` with no body**; the models under it disappear with it (§4.9-1) |
-| LLM 管理 | `GET /api/admin/llm/models` | **模型目录全量**（唯一真相源 = LiteLLM 的 DB，本站只转发 + 投影）⇒ `{items:[…]}`，**无分页、无筛选参数**（§4.9-1）|
-| LLM 管理 | `POST /api/admin/llm/models/:id/block` | **停用模型**（本站唯一的启停入口）：无 body ⇒ `{model_id, enabled:false}`，转发上游 `POST /model/block`（§4.9-1）|
-| LLM 管理 | `POST /api/admin/llm/models/:id/unblock` | **启用模型**：无 body ⇒ `{model_id, enabled:true}`，转发上游 `POST /model/unblock`（§4.9-1）|
-| LLM 管理 | `POST /api/admin/llm/providers/:id/models` | 新增模型 |
-| LLM 管理 | `PATCH /api/admin/llm/models/:id` | **改模型：调用名 `call_name`（数据面）与显示名 `name` 是两个字段**（#296，§4.9） |
-| LLM 管理 | `GET /api/admin/llm/models/:id/delete-impact` | 删除前算「会被打断的 run」——**当前无实现 ⇒ 404**（#777 A1）|
-| LLM 管理 | `DELETE /api/admin/llm/models/:id` | 删模型（附虚拟 key 清理） |
-| LLM 管理 | `GET/PUT /api/admin/fdes/:fde/llm/budget` | 读/设 **FDE 周期额度（USD / 周期，`budget_period` ∈ {`1d`,`1mo`}）**（#719，§4.10） |
-| LLM 管理 | `GET /api/admin/fdes/:fde/llm` | **读 FDE 的 LLM 绑定** ⇒ `{config, active_run}`；无绑定也 `200` 且 `config:null`；`api_key` 只掩码（§4.10-1）|
-| LLM 管理 | `PUT /api/admin/fdes/:fde/llm` | **写绑定** ⇒ `{config}`；⚠ `api_key` **不得按 FDE 提交**（给了就 `400`）；有活跃 run 需 `force=true`（§4.10-1）|
-| LLM 管理 | `GET /api/admin/fdes/:fde/llm/usage?days=30` | 近 N 天用量（直读 LiteLLM 聚合端点，#719，§4.10） |
-| LLM 用户面 | `GET /api/me/llm-quota` | **普通 FDE 读自己的周期额度**（人取 `session.user.fde_name`，无参数面；与 §4.10 同源投影；30s 缓存，#808，§2.14）|
-| LLM 用户面 | `GET /api/me/llm-usage?days=30` | **普通 FDE 读自己的近 N 天用量**（人同上；`days` 缺省 30、需 1–90 整数；#808，§2.15）|
-| 宏（用户面） | `GET /api/macro-templates` | 可订阅的宏模板：只 `audience='all'` 且 `enabled` 的，**无分页**（§4.24.1，#526）|
-| 宏（用户面） | `GET /api/macro-assignments` | 我的**用户级**订阅（只 `scope='user'` 的那些；§4.24.2，#623）|
-| 宏（用户面） | `PUT /api/macro-assignments` | 订阅 / 改期：`{templateId, cwd, until?}` ⇒ 幂等 upsert，`cwd` 必填（§4.24.3，#623）|
-| 宏（用户面） | `DELETE /api/macro-assignments/:id` | 取消订阅：有执行账 ⇒ 只停用，无执行账 ⇒ 物理删（§4.24.4，#623）|
-| 通知（用户面） | `GET /api/notifications` | 通知列表：`?unreadOnly=&limit=&cursor=` ⇒ `{items, nextCursor}`（§4.24.5，#526）|
-| 通知（用户面） | `GET /api/notifications/unread-count` | 顶栏铃铛的未读数：`{count}`，谓词 `read_at IS NULL`（§4.24.6，#526）|
-| 通知（用户面） | `POST /api/notifications/:id/read` | 标记已读：**天然幂等**（不读 body、无幂等台账；§4.24.7，#526）|
-| 宏（会话面） | `GET /api/sessions/:id/macro-assignments` | **会话级**订阅列表（属主 = 会话属主，非属主与不存在同为 `404`；§4.24.9，#526）|
-| 宏（会话面） | `PUT /api/sessions/:id/macro-assignments` | 会话内订阅 / 改期：`{templateId, until?}` ⇒ 幂等 upsert，`cwd` **恒 `null`**（§4.24.9，#526）|
-| 宏（会话面） | `DELETE /api/sessions/:id/macro-assignments/:assignmentId` | 取消会话订阅：有执行账 ⇒ 只停用，无账 ⇒ 物理删（§4.24.9，#526）|
-| 宏（执行账） | `GET /api/sessions/:id/macro-runs` | 会话视角的宏执行账：`?criterion=&verdict=&limit=&cursor=` ⇒ `{items, nextCursor}`（§4.24.10，#526）|
-| 宏（执行账） | `GET /api/macro-runs` | **用户级跨会话**执行账（顶栏 chip，#614）：同形同参数，但出口再剥 `snapshot_id`/`worktree_path`/`verdict_raw`（§4.24.10）|
-| 宏（管理台） | `GET /api/admin/macro-templates` | 模板全量（含 `audience='admin'`、含 `enabled`）+ 每条 `subscriberCount`（只数**启用**订阅）；`?includeDeleted=true` 才带软删行（§4.24.11，#613）|
-| 宏（管理台） | `POST /api/admin/macro-templates` | 建模板：`{kind, name≤40, params, audience?, scope, enabled?}`；`kind`↔`scope` 必须配对，否则 `400`（§4.24.11）|
-| 宏（管理台） | `PATCH /api/admin/macro-templates/:id` | 改模板：白名单 `{name,params,audience,enabled}`；body 里出现 `kind`/`scope` **当场 `400`**（不静默丢弃，§4.24.11）|
-| 宏（管理台） | `DELETE /api/admin/macro-templates/:id` | 删模板**三分支**：零引用物理删 / 只有订阅连删订阅 / 有执行账或通知 ⇒ 只能软删（§4.24.11）|
-| 宏（管理台） | `GET /api/admin/macro-runs` | 全局执行账（keyset 倒序）：`?templateId=&status=&verdict=&userId=&from=&to=&limit=&cursor=`；行内**不含** `sessionId`/`childSessionId`（§4.24.12）|
-| 宏（管理台） | `GET /api/admin/macro-runs/:id` | 单条执行账详情（与列表行同形，同一个白名单；查无 ⇒ `404`，§4.24.12）|
-| 宏（管理台） | `GET /api/admin/macro-runs/summary` | 判决汇总（**跟着同一组筛选变**）：`{triggered, done, skipped, failed, byVerdict, usage}`；`byVerdict` 的分母是 `done`，不是 `triggered`（§4.24.12）|
-| 审计 | `GET /api/admin/audit` | **审计日志只读分页**（#964 + #986 片 B，§4.25/§4.25a：keyset `?before=&action=&actor=&target=&from=&to=&limit=&format=csv`；`action`/`target` 前缀匹配、`limit` 缺省 50 上限 200、非法回落默认；`format=csv` 导出当前筛选（上限 10000、超限带 `X-Audit-Truncated: 1`、防公式注入、导出记 `admin.audit_exported`）；管理员） |
-| 审计 | `GET /api/admin/audit/actions` | **审计动作 registry 只读投影**（#986 片 B，§4.25a：返回 `AUDIT_ACTIONS` 全量 `[{action,labelKey,severity,fields}]`；只读、**零审计**；管理员） |
+| LLM admin | `GET /api/admin/llm/models` | **the full model catalogue** (the single source of truth = LiteLLM's DB, this site only forwards + projects) ⇒ `{items:[…]}`, **no pagination, no filter parameters** (§4.9-1) |
+| LLM admin | `POST /api/admin/llm/models/:id/block` | **disable a model** (this site's only enable/disable entry point): no body ⇒ `{model_id, enabled:false}`, forwards to the upstream `POST /model/block` (§4.9-1) |
+| LLM admin | `POST /api/admin/llm/models/:id/unblock` | **enable a model**: no body ⇒ `{model_id, enabled:true}`, forwards to the upstream `POST /model/unblock` (§4.9-1) |
+| LLM admin | `POST /api/admin/llm/providers/:id/models` | add a model |
+| LLM admin | `PATCH /api/admin/llm/models/:id` | **change a model: the call name `call_name` (the data plane) and the display name `name` are two fields** (#296, §4.9) |
+| LLM admin | `GET /api/admin/llm/models/:id/delete-impact` | computes "the runs that would be interrupted" before deleting——**currently no implementation ⇒ 404** (#777 A1) |
+| LLM admin | `DELETE /api/admin/llm/models/:id` | delete a model (with virtual-key cleanup) |
+| LLM admin | `GET/PUT /api/admin/fdes/:fde/llm/budget` | read/set the **FDE periodic quota (USD / period, `budget_period` ∈ {`1d`,`1mo`})** (#719, §4.10) |
+| LLM admin | `GET /api/admin/fdes/:fde/llm` | **read an FDE's LLM binding** ⇒ `{config, active_run}`; no binding still gives `200` with `config:null`; `api_key` is masked only (§4.10-1) |
+| LLM admin | `PUT /api/admin/fdes/:fde/llm` | **write the binding** ⇒ `{config}`; ⚠ `api_key` **must not be submitted per FDE** (giving it yields `400`); with an active run `force=true` is required (§4.10-1) |
+| LLM admin | `GET /api/admin/fdes/:fde/llm/usage?days=30` | usage over the last N days (reads the LiteLLM aggregation endpoint directly, #719, §4.10) |
+| LLM user-facing | `GET /api/me/llm-quota` | **an ordinary FDE reads its own periodic quota** (the user is taken from `session.user.fde_name`, no parameter surface; a projection from the same source as §4.10; 30s cache, #808, §2.14) |
+| LLM user-facing | `GET /api/me/llm-usage?days=30` | **an ordinary FDE reads its own usage over the last N days** (the user is as above; `days` defaults to 30 and must be an integer in 1–90; #808, §2.15) |
+| Macro (user-facing) | `GET /api/macro-templates` | subscribable macro templates: only those with `audience='all'` and `enabled`, **no pagination** (§4.24.1, #526) |
+| Macro (user-facing) | `GET /api/macro-assignments` | my **user-level** subscriptions (only those with `scope='user'`; §4.24.2, #623) |
+| Macro (user-facing) | `PUT /api/macro-assignments` | subscribe / change the expiry: `{templateId, cwd, until?}` ⇒ an idempotent upsert, `cwd` is required (§4.24.3, #623) |
+| Macro (user-facing) | `DELETE /api/macro-assignments/:id` | unsubscribe: with an execution ledger ⇒ only disabled, with no execution ledger ⇒ physically deleted (§4.24.4, #623) |
+| Notification (user-facing) | `GET /api/notifications` | the notification list: `?unreadOnly=&limit=&cursor=` ⇒ `{items, nextCursor}` (§4.24.5, #526) |
+| Notification (user-facing) | `GET /api/notifications/unread-count` | the unread count for the top-bar bell: `{count}`, the predicate is `read_at IS NULL` (§4.24.6, #526) |
+| Notification (user-facing) | `POST /api/notifications/:id/read` | mark as read: **inherently idempotent** (the body is not read, no idempotency ledger; §4.24.7, #526) |
+| Macro (session-scoped) | `GET /api/sessions/:id/macro-assignments` | the **session-level** subscription list (the owner = the session's owner, a non-owner and a missing session are both `404`; §4.24.9, #526) |
+| Macro (session-scoped) | `PUT /api/sessions/:id/macro-assignments` | subscribe / change the expiry within a session: `{templateId, until?}` ⇒ an idempotent upsert, `cwd` is **always `null`** (§4.24.9, #526) |
+| Macro (session-scoped) | `DELETE /api/sessions/:id/macro-assignments/:assignmentId` | unsubscribe the session: with an execution ledger ⇒ only disabled, with no ledger ⇒ physically deleted (§4.24.9, #526) |
+| Macro (execution ledger) | `GET /api/sessions/:id/macro-runs` | the macro execution ledger from the session's perspective: `?criterion=&verdict=&limit=&cursor=` ⇒ `{items, nextCursor}` (§4.24.10, #526) |
+| Macro (execution ledger) | `GET /api/macro-runs` | the **user-level cross-session** execution ledger (the top-bar chip, #614): the same shape and the same parameters, but the egress additionally strips `snapshot_id`/`worktree_path`/`verdict_raw` (§4.24.10) |
+| Macro (admin console) | `GET /api/admin/macro-templates` | the full template list (including `audience='admin'`, including `enabled`) + a per-row `subscriberCount` (counts only **enabled** subscriptions); soft-deleted rows come only with `?includeDeleted=true` (§4.24.11, #613) |
+| Macro (admin console) | `POST /api/admin/macro-templates` | create a template: `{kind, name≤40, params, audience?, scope, enabled?}`; `kind`↔`scope` must be paired, otherwise `400` (§4.24.11) |
+| Macro (admin console) | `PATCH /api/admin/macro-templates/:id` | change a template: the whitelist is `{name,params,audience,enabled}`; `kind`/`scope` appearing in the body yields **`400` on the spot** (not silently dropped, §4.24.11) |
+| Macro (admin console) | `DELETE /api/admin/macro-templates/:id` | deleting a template has **three branches**: zero references physically deleted / only subscriptions, so the subscriptions are deleted along with it / an execution ledger or a notification ⇒ soft delete only (§4.24.11) |
+| Macro (admin console) | `GET /api/admin/macro-runs` | the global execution ledger (keyset, descending): `?templateId=&status=&verdict=&userId=&from=&to=&limit=&cursor=`; rows **do not contain** `sessionId`/`childSessionId` (§4.24.12) |
+| Macro (admin console) | `GET /api/admin/macro-runs/:id` | a single execution ledger's detail (the same shape as the list rows, the same whitelist; not found ⇒ `404`, §4.24.12) |
+| Macro (admin console) | `GET /api/admin/macro-runs/summary` | the verdict summary (**moves with the same set of filters**): `{triggered, done, skipped, failed, byVerdict, usage}`; `byVerdict`'s denominator is `done`, not `triggered` (§4.24.12) |
+| Audit | `GET /api/admin/audit` | **read-only pagination of the audit log** (#964 + #986 slice B, §4.25/§4.25a: keyset `?before=&action=&actor=&target=&from=&to=&limit=&format=csv`; `action`/`target` are prefix matches, `limit` defaults to 50 with a cap of 200, invalid values fall back to the default; `format=csv` exports the current filter (cap 10000, over the cap carries `X-Audit-Truncated: 1`, formula injection guarded, the export records `admin.audit_exported`); admin) |
+| Audit | `GET /api/admin/audit/actions` | **read-only projection of the audit-action registry** (#986 slice B, §4.25a: returns the full `AUDIT_ACTIONS` as `[{action,labelKey,severity,fields}]`; read-only, **zero audit**; admin) |
 
 > LLM 管理这条线**其余**端点（`GET/PUT /api/admin/fdes/:name/llm`、
 > `POST /api/admin/fdes/:name/llm/heartbeat`、`GET /api/admin/llm/model-catalog`、
