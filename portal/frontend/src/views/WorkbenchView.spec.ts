@@ -1078,3 +1078,50 @@ describe('WorkbenchView · automation 用户面入口已撤（issue #1043）', (
     expect(urls.some((u) => u.includes('/api/macro-runs'))).toBe(false);
   });
 });
+
+// ---------------------------------------------------------------------------
+// issue #1081：顶栏「当前模型」徽标。值 = 会话属主 active FDE 绑定的 main_model_name（后端读时派生，
+// 不是 chat_sessions.model 列）；语义是「**下一个 run 会用哪个模型**」，不是「当前 run 正在用哪个」。
+// 判据钉到格子：有值 ⇒ 渲染该名字 + `title === aria-label` 且为完整句子；无值 ⇒ 该徽标 DOM **整个不存在**
+//（不画 `-` / `null` / `undefined`）。⚠ 必须是 `<span>`：`header > button` 的直接子元素序列（登出
+// 最后一颗）是既有契约，写成裸 button 会让那批用例假红。
+// ---------------------------------------------------------------------------
+describe('WorkbenchView · 顶栏模型徽标（issue #1081）', () => {
+  it('有 model：渲染绑定名，title 与 aria-label 同值且是完整句子；不是 button（登出仍是最后一颗）', async () => {
+    const wrapper = await mountWorkbench();
+    const store = useWorkbenchStore();
+    store.sessionModel = 'deepseek-flash';
+    await flushPromises();
+
+    const badge = wrapper.find('[data-test="model-badge"]');
+    expect(badge.exists()).toBe(true);
+    expect(badge.element.tagName).toBe('SPAN');
+    expect(badge.text()).toBe('模型：deepseek-flash');
+    expect(badge.attributes('title')).toBe('当前配置的主模型：deepseek-flash · 下一次运行使用');
+    expect(badge.attributes('aria-label')).toBe('当前配置的主模型：deepseek-flash · 下一次运行使用');
+    expect(badge.attributes('aria-label')).toBe(badge.attributes('title'));
+    // 顶栏既有契约：`header > button` 的最后一颗仍是登出（徽标不得插进那颗 button 序列）
+    expect(wrapper.findAll('header > button').at(-1)!.text()).toBe('登出');
+
+    // en 侧成对加键（同一语义的完整句子）
+    await switchToEnglish(wrapper);
+    expect(badge.text()).toBe('Model: deepseek-flash');
+    expect(badge.attributes('title')).toBe('Configured main model: deepseek-flash · used by the next run');
+    expect(badge.attributes('aria-label')).toBe(badge.attributes('title'));
+  });
+
+  it('无 model（无会话 / 无 active 绑定 / 后端给 null）：徽标 DOM 整个不存在', async () => {
+    const wrapper = await mountWorkbench();
+    expect(wrapper.find('[data-test="model-badge"]').exists()).toBe(false);
+
+    // 先证明这条判据真的随值变（不是一直不存在），再换回后端的「无绑定」形状 null
+    const store = useWorkbenchStore();
+    store.sessionModel = 'deepseek-flash';
+    await flushPromises();
+    expect(wrapper.find('[data-test="model-badge"]').exists()).toBe(true);
+
+    store.sessionModel = null;
+    await flushPromises();
+    expect(wrapper.find('[data-test="model-badge"]').exists()).toBe(false);
+  });
+});

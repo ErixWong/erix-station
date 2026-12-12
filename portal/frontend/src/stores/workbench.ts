@@ -87,6 +87,16 @@ export interface Session {
    * 旧后端缺键 ⇒ `undefined`，按普通会话处理（宁可归错到人这一边，也不把用户会话吞进折叠分组）。
    */
   origin?: string | null;
+  /**
+   * issue #1081：**派生值**——来自会话属主的 active FDE LLM 绑定（`fde_llm_bindings.main_model_name`，
+   * 后端读时子查询，谓词与心跳同源），**不是** `chat_sessions.model` 列（那列已 legacy、不读不写）。
+   * 语义口径：它回答「**下一个 run 会用哪个模型**」，**不是**「当前这个 run 正在用哪个」——后者
+   * 前端拿不到（`runs` 表没有 model 列，`run_start` 不在 SSE 白名单，运行态语义事件一律不下发）。
+   * 时间线：run 内部锁在 RUN_START 快照（`runner/worker.js` 的 `resolveRunModel` 只算一次）；
+   * 改绑定后最多一个心跳（默认 15s）对**下一个** run 生效；界面只在 openSession / refreshSession
+   * （run 终态补拉）时重取 ⇒ 长 run 进行中本值不自己变。无 active 绑定 ⇒ `null`；旧后端缺键 ⇒ `undefined`。
+   */
+  model?: string | null;
   /** issue #197：会话消息数（后端 listSessions COUNT 全量 messages 行、含 synthetic，
    * 与头部状态行 sessionStats 同源口径）；旧后端/其列表外来源（createSession 响应）可能缺失 → 不显示。 */
   message_count?: number;
@@ -376,6 +386,11 @@ export const useWorkbenchStore = defineStore('workbench', () => {
   // issue #197：当前会话的消息总数（getSession DTO 的 session.message_count，后端全量口径）。
   // null=旧后端/非详情入口无此字段 → sessionStats 回退已加载条数（messages 是分页窗口，长会话会少报）。
   const sessionMessageCount = ref<number | null>(null);
+  // issue #1081：当前会话的模型名（= 属主 active FDE 绑定的 main_model_name，**后端派生**，
+  // 不是 chat_sessions.model 列）。语义是「下一个 run 会用哪个模型」（见 `Session.model` 的口径）。
+  // 只有**会话详情**带 ⇒ 只在 openSession / refreshSession 两处写；切会话/换账号先清，不得串会话残留。
+  // null ⇒ 顶标整段不渲染（不画 `-` / `null` / `undefined`）。
+  const sessionModel = ref<string | null>(null);
   // #451：本会话的压缩累计（`GET /api/sessions/:id` 的 `session.compaction`，后端读侧聚合）。
   // null = 一条 compactionStats 都没有（**键缺席**，不是 0 次）⇒ 头部那一行一个字节都不渲染。
   const sessionCompaction = ref<SessionCompaction | null>(null);
@@ -1287,6 +1302,7 @@ export const useWorkbenchStore = defineStore('workbench', () => {
     lastRefreshedIds = null; // R3：旧会话的权威快照 id 集不得泄漏到新会话（口径同 olderMessagesCursor）
     entries.value = [];
     sessionMessageCount.value = null; // #197：先清旧会话的计数，加载失败/竞态丢弃时不得串会话残留
+    sessionModel.value = null; // #1081：模型名同属会话级状态（不得把上一个会话的绑定名留给下一个）
     sessionCompaction.value = null; // #451：压缩累计同属会话级状态，不得串会话残留
     sessionFolds.value = []; // #816：折叠索引同属会话级状态——复位位置与 sessionCompaction 逐处对齐（不得串会话/串账号残留）
     sessionCoach.value = null; // coach：教练态同属会话级状态——复位位置与 sessionCompaction 逐处对齐（不得串会话/串账号残留）
@@ -1320,6 +1336,10 @@ export const useWorkbenchStore = defineStore('workbench', () => {
     sessionMessageCount.value = typeof data.session?.message_count === 'number'
       && Number.isFinite(data.session.message_count)
       ? data.session.message_count
+      : null;
+    // #1081：顶标模型号——只信字符串（无绑定后端给 null，旧后端缺键 ⇒ undefined ⇒ 同样不渲染）。
+    sessionModel.value = typeof data.session?.model === 'string' && data.session.model !== ''
+      ? data.session.model
       : null;
     // R3（评审第 3 条）：首屏同源——记下首屏权威快照的消息 id 集（与 refreshSession 同口径）。
     lastRefreshedIds = new Set((data.messages ?? []).map((m) => String(m.id)));
@@ -2030,6 +2050,11 @@ export const useWorkbenchStore = defineStore('workbench', () => {
         && Number.isFinite(data.session.message_count)
         ? data.session.message_count
         : null;
+      // #1081：run 终态补拉顺带重取模型名——这也是界面刷新本值的唯一时机（改绑定后最多
+      // 一个心跳（默认 15s）+ 下一次详情拉取才会变，长 run 进行中不会自己变）。
+      sessionModel.value = typeof data.session?.model === 'string' && data.session.model !== ''
+        ? data.session.model
+        : null;
       // R3（评审第 3 条）：记下这次权威快照含哪些消息 id，供 adoptDeliveredMessage 判断那条是否已被算过。
       lastRefreshedIds = new Set((data.messages ?? []).map((m) => String(m.id)));
       // #451：run 终态后重取详情——压缩累计同样刷新（本 run 新折的轮数要立刻可见）。
@@ -2111,6 +2136,8 @@ export const useWorkbenchStore = defineStore('workbench', () => {
     foldedOriginals, getFoldedOriginal, loadFoldedOriginal, sessionStats,
     // #451：压缩累计（sessionStats.compaction 是渲染入口；这个 ref 导出只为给换会话/换账号复位钉用例）
     sessionCompaction,
+    // #1081：会话模型名（顶标唯一读口；派生自 FDE 绑定，语义 = 下一个 run 用的模型）
+    sessionModel,
     // #816：折叠索引（常驻条 / 展开面板 / 竖串三件都读这一份）+ 两个派生量（WorkbenchView 不自己 .at(-1)）
     sessionFolds, latestFold, foldedThroughRound,
     // coach（feat-261130-17）：本会话的教练态（pill / 面板的唯一读口）+ 面板写回入口。
