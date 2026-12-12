@@ -30,6 +30,12 @@ const WHITELIST = [
   'docs/design/deploy-contract.md',
   'docs/design/topology.md',
   'docs/design/user-space.md',
+  'deploy/README.md',
+  'runner/README.md',
+  'portal/README.md',
+  'docs/assets/admin-console/README.md',
+  'docs/design/event-platform/README.md',
+  'deploy/migrations/README.md',
 ];
 
 function runRepo() {
@@ -108,6 +114,36 @@ const GREEN_FILES = {
     '# English\n\n> **Language:** English · [简体中文](user-space.zh.md)\n\nBody.\n',
   'docs/design/user-space.zh.md':
     '# 中文\n\n> **语言：** [English](user-space.md) · 简体中文\n\n正文。\n',
+  // docs(261212-10 L-1)：deploy/README.md 语言对——夹具跟着白名单走。
+  'deploy/README.md':
+    '# English\n\n> **Language:** English · [简体中文](README.zh.md)\n\nBody.\n',
+  'deploy/README.zh.md':
+    '# 中文\n\n> **语言：** [English](README.md) · 简体中文\n\n正文。\n',
+  // docs(261212-10 L-1)：runner/README.md 语言对——夹具跟着白名单走。
+  'runner/README.md':
+    '# English\n\n> **Language:** English · [简体中文](README.zh.md)\n\nBody.\n',
+  'runner/README.zh.md':
+    '# 中文\n\n> **语言：** [English](README.md) · 简体中文\n\n正文。\n',
+  // docs(261212-10 L-2)：portal/README.md 语言对——夹具跟着白名单走。
+  'portal/README.md':
+    '# English\n\n> **Language:** English · [简体中文](README.zh.md)\n\nBody.\n',
+  'portal/README.zh.md':
+    '# 中文\n\n> **语言：** [English](README.md) · 简体中文\n\n正文。\n',
+  // docs(261212-10 L-2)：docs/assets/admin-console/README.md 语言对——夹具跟着白名单走。
+  'docs/assets/admin-console/README.md':
+    '# English\n\n> **Language:** English · [简体中文](README.zh.md)\n\nBody.\n',
+  'docs/assets/admin-console/README.zh.md':
+    '# 中文\n\n> **语言：** [English](README.md) · 简体中文\n\n正文。\n',
+  // docs(261212-10 L-3a)：docs/design/event-platform/README.md 语言对——夹具跟着白名单走。
+  'docs/design/event-platform/README.md':
+    '# English\n\n> **Language:** English · [简体中文](README.zh.md)\n\nBody.\n',
+  'docs/design/event-platform/README.zh.md':
+    '# 中文\n\n> **语言：** [English](README.md) · 简体中文\n\n正文。\n',
+  // docs(261212-10 L-4a)：deploy/migrations/README.md 语言对——夹具跟着白名单走。
+  'deploy/migrations/README.md':
+    '# English\n\n> **Language:** English · [简体中文](README.zh.md)\n\nBody.\n',
+  'deploy/migrations/README.zh.md':
+    '# 中文\n\n> **语言：** [English](README.md) · 简体中文\n\n正文。\n',
 };
 
 /** @param {{ files?: Record<string, string> }} [spec] */

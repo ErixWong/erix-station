@@ -1,36 +1,38 @@
-# deploy/migrations/ — 增量 DB 迁移目录
+# deploy/migrations/ — incremental DB migration directory
 
-> 依据：`docs/design/deploy-contract.md` §3。本目录自 **0001** 起已有实际增量迁移
-> （`0001-idempotency-keys.sql`，portal.md §1.4 幂等台账）；命名/顺序/幂等规则供迁移 runner
-> （`portal/src/migrate.js` 读取）与后续轮次使用。
+> **Language:** English · [简体中文](README.zh.md)
+
+> Basis: `docs/design/deploy-contract.md` §3. This directory has had real incremental migrations since **0001**
+> (`0001-idempotency-keys.sql`, portal.md §1.4 idempotency ledger); the naming/ordering/idempotency rules are for the migration runner
+> (`portal/src/migrate.js` reads it) and for later rounds to use.
 >
-> **baseline 已冻结**：`docs/data/schema.sql`（`version='0000_baseline'`）自 P1 起不可再改——
-> 改它会让 `00-init.sh`/runner 记录的真实 `sha256` 失配，runner 直接拒绝启动（§3.2 防改历史）。
-> **连注释都不能改**（2026-11-30 实测：纯注释改动 `41dff016` 就让所有既有库对新构建拒绝启动，issue #977）；
-> 闸 = `portal/test/migrations.test.js` 里钉住 sha256 的那条用例。
-> 新增 DDL 一律写成新编号迁移文件（本目录），**不**回写 baseline；失配的恢复路径见下。
+> **baseline is frozen**: `docs/data/schema.sql` (`version='0000_baseline'`) must not be changed again since P1 — 
+> changing it makes the real `sha256` recorded by `00-init.sh`/runner mismatch, and the runner refuses to start outright (§3.2 guards against rewriting history).
+> **not even comments may be changed** (2026-11-30 measured: a comment-only change `41dff016` made all existing databases refuse to start against a new build, issue #977);
+> the gate = the test case in `portal/test/migrations.test.js` that pins the sha256.
+> new DDL is always written as a new-numbered migration file (this directory), and is **not** written back to the baseline; see the recovery path for a mismatch below.
 >
-> **已应用的迁移文件同样不可再改（2026-10-08 实测确认）**：runner 对**每个**已应用迁移记录 `sha256`
-> （`schema_migrations.checksum`），失配即拒绝启动——**连注释都不能改**。因此「补一句说明/修一个 typo」
-> 的正确做法是写进本文档或新迁移，**绝不回改历史迁移文件**；排查线索也写在这里（见文末「排障」）。
+> **applied migration files are likewise immutable (2026-10-08 measured and confirmed)**: the runner records a `sha256` for **every** applied migration
+> (`schema_migrations.checksum`); a mismatch means refusing to start — **not even comments may be changed**. So the correct way to do "add a sentence / fix a typo" is
+> to write it into this document or a new migration, and **never edit historical migration files retroactively**; troubleshooting clues are written here too (see "troubleshooting" at the end).
 
-### baseline 校验和失配了怎么办（恢复路径，issue #977）
+### What to do when the baseline checksum mismatches (the recovery path, issue #977)
 
-症状（`docker logs` / 启动即退出）：
+Symptoms (`docker logs` / exits immediately on startup):
 
 ```
 [migrate] failed: baseline checksum mismatch (stored=sha256:…, expected=sha256:…); refusing to start
 ```
 
-含义：**镜像里的 `schema.sql` 与库里记的那份不是同一份字节**。要么冻结件被人改了（绝大多数），
-要么镜像版本比库新/旧。两种情况的处置不同：
+Meaning: **the `schema.sql` in the image is not the same bytes as the one recorded in the database**. Either the frozen artifact was changed by someone (the vast majority),
+or the image version is newer/older than the database. The two cases are handled differently:
 
-1. **先判断是谁变了**：拿报错里两个哈希去比
-   `git log --oneline -- docs/data/schema.sql`（库里那份对应哪个提交）与镜像的构建提交。
-2. **冻结件被改了 ⇒ 还原那个提交**（首选）。冻结件是对既有库的历史记录，改它等于给所有部署制造停机。
-   `portal/test/migrations.test.js` 里有一条钉住它 sha256 的闸，改动的当场就会红。
-3. **确实需要重定基线**（例如冻结件在引入 checksum 之前就被改过、库里记的是旧值）⇒ 让 runner
-   **自己重算**，不要手抄哈希：把该行改成哨兵值，下次启动时 runner 会写入当前镜像的真实哈希
+1. **First determine which side changed**: take the two hashes in the error and compare
+   `git log --oneline -- docs/data/schema.sql` (which commit the one in the database corresponds to) with the image's build commit.
+2. **If the frozen artifact was changed ⇒ restore that commit** (preferred). The frozen artifact is the historical record for existing databases; changing it is equivalent to causing downtime for all deployments.
+   There is a gate in `portal/test/migrations.test.js` that pins its sha256; a change turns red on the spot.
+3. **You really do need to re-baseline** (e.g. the frozen artifact was changed before checksums were introduced, and what the database records is the old value) ⇒ let the runner
+   **recompute it yourself**, do not hand-copy the hash: change that row to the sentinel value, and next time it starts the runner writes the current image's real hash
 
    ```sql
    UPDATE schema_migrations
@@ -38,205 +40,205 @@
     WHERE version = '0000_baseline';
    ```
 
-   哨兵常量在 `portal/src/migrate.js:22`（`BASELINE_SENTINEL`），回填逻辑在 `migrate.js:302-317`。
-   **前提**：跑这条 SQL 的人必须和随后启动的镜像用**同一份** `schema.sql`，否则回填的还是错的。
-4. 回填成功后启动会打印 `[migrate] baseline checksum recorded (sha256:…)`，把这行哈希与
-   `npm test` 里那道闸的常量对一次，两边必须一致。
+   The sentinel constant is at `portal/src/migrate.js:22` (`BASELINE_SENTINEL`), and the backfill logic is at `migrate.js:302-317`.
+   **Precondition**: the person who runs this SQL must use the **same** `schema.sql` as the image that starts afterward, otherwise the backfill is still wrong.
+4. After a successful backfill, startup prints `[migrate] baseline checksum recorded (sha256:…)`; compare this hash line with
+   the constant in that gate in `npm test` once; the two sides must match.
 
-> 为什么不能「让 runner 在失配时自动重写」：那样就没人能发现冻结件被改过了——
-> 校验和的意义就是**停下来**。哨兵路径是有意留的人工口子，不是自动愈合。
+> Why can't we "let the runner rewrite automatically on a mismatch": that way no one could discover that the frozen artifact had been changed — 
+> The whole point of the checksum is to **stop**. The sentinel path is a deliberately left-in manual opening, not automatic healing.
 
-## 目录职责
+## Directory responsibilities
 
-- 本目录存放**增量 DDL 迁移**（`baseline = docs/data/schema.sql` 之后的 schema 演进）。
-- baseline（`schema.sql`）与 `bootstrap.sql` **不放在这里**：前者是自包含 baseline，后者是
-  超级用户附加初始化（角色属性/授权/ownership 归正），均由部署侧 superuser bootstrap 处理。
-- 迁移 runner 按文件名升序应用本目录下所有 `*.sql`，并以 `version = 文件名去 .sql` 落
-  `schema_migrations` 台账。
+- This directory stores **incremental DDL migrations** (schema evolution after `baseline = docs/data/schema.sql`).
+- The baseline (`schema.sql`) and `bootstrap.sql` are **not stored here**: the former is a self-contained baseline, the latter is
+  superuser additional initialization (role attributes / grants / ownership correction), both handled by the deployment-side superuser bootstrap.
+- The migration runner applies all `*.sql` files in this directory in ascending filename order, and with `version = the filename minus .sql` records into the
+  `schema_migrations` ledger.
 
-## 命名与顺序
+## Naming and ordering
 
-- 文件名：`NNNN-<slug>.sql`，`NNNN` 为四位递增序号（`0001`、`0002`、…），`<slug>` 为
-  小写 kebab-case 简短描述。
-- 顺序 = 文件名升序（`sort`）。**已应用的迁移文件不得再修改**（见下「单文件约定」）。
+- Filename: `NNNN-<slug>.sql`, `NNNN` is a four-digit incrementing sequence number (`0001`, `0002`, …), `<slug>` is
+  a short lowercase kebab-case description.
+- Order = ascending filename order (`sort`). **applied migration files must not be modified again** (see "per-file conventions" below).
 
-## 单文件约定
+## Per-file conventions
 
-- 每个迁移文件在 **Postgres 单事务内**执行（runner 会 `BEGIN` → 执行 → `INSERT INTO
-  schema_migrations` → `COMMIT`），失败整体回滚、不写台账行。
-- 数据迁移（有损 / 大表 rewrite）必须显式 `SET lock_timeout` / `SET statement_timeout`
-  并保持幂等（`IF NOT EXISTS` / `ADD COLUMN IF NOT EXISTS` 等），见 deploy-contract §3.2。
-- **已应用的迁移不得再修改**：runner 记录每个迁移文件的 `sha256`，改动即失配、拒绝启动。
-  未发布（未进入任何已部署库）的迁移可以在同一个 PR 内迭代，但发布后只能追加新编号。
-- 迁移内新建的表/序列自动获得 `station_portal` 的最小 DML 授权——baseline 已设
-  `ALTER DEFAULT PRIVILEGES FOR ROLE station_platform`（schema.sql §10），无需在迁移里重复 `GRANT`。
+- Each migration file runs **inside a single Postgres transaction** (the runner does `BEGIN` → execute → `INSERT INTO
+  schema_migrations` → `COMMIT`); on failure it rolls back as a whole and writes no ledger row.
+- Data migrations (lossy / large-table rewrite) must explicitly `SET lock_timeout` / `SET statement_timeout`
+  and stay idempotent (`IF NOT EXISTS` / `ADD COLUMN IF NOT EXISTS`, etc.), see deploy-contract §3.2.
+- **applied migrations must not be modified again**: the runner records each migration file's `sha256`; a change means a mismatch and refusal to start.
+  Migrations not yet released (not yet in any deployed database) may be iterated on within the same PR, but after release only new numbers may be appended.
+- Tables/sequences newly created inside a migration automatically get `station_portal`'s minimal DML grants — the baseline already sets
+  `ALTER DEFAULT PRIVILEGES FOR ROLE station_platform` (schema.sql §10), so there is no need to repeat `GRANT` in migrations.
 
-## 镜像与执行
+## The image and execution
 
-- portal 镜像（`portal/Dockerfile`）`COPY deploy/migrations/`，容器内路径 `/app/deploy/migrations`
-  （= `migrate.js` 的 `defaultMigrationsDir()`）。
-- 执行方：`node portal/src/cli.js migrate`（或 `MIGRATE_ON_START=1`，portal 在**监听端口前**应用），
-  身份 `station_platform`（`MIGRATE_DATABASE_URL`，DDL），见 deploy-contract §3.1。
-- 现状（**下面这段只写到 0026，是 2026-11-06 的读数**；0027–0034 见下面「增量迁移清单」一节）：增量迁移已包含
-  `0001-idempotency-keys.sql`（写操作幂等台账）至
-  `0026-login-email-codes.sql`（**#449 登录第二因素「邮箱验证码」**：`login_email_codes` 一行一枚码 +
-  `mail_settings` 单行邮件通道配置——SMTP 参数存 DB、口令明文，与 `git_hosts.admin_key` 同口径；
-  `docs/data/schema.sql` 冻结 baseline 一个字节未改，静态断言见 `portal/test/migrations.test.js`）至
-  `0021-user-must-change-password.sql`（**#255 首登强制改密**：`users` 加
-  **`must_change_password boolean NOT NULL DEFAULT false`** ——单条 `ADD COLUMN IF NOT EXISTS`（可整体重放，
-  第二遍是零 DDL 空操作；PG 11+ 对常量 DEFAULT 不重写表），后置两个**纯读** DO 块：一个在「列缺失 / 不是
-  NOT NULL / 默认值不是 false」时当场 `RAISE`（默认值是契约：`cli.js bootstrap-admin` 与存量行都靠它保持
-  `false`，漂了就把 dev/CI 的 bootstrap 账号锁进改密屏），一个打印「共 N 行 / 其中 true M 行」作重放证据。
-  **存量行不回填**（`DEFAULT false`）：本单只治「从现在起被代设口令的人」，一次性置 true 会让每个已部署环境
-  一升级就全员被锁（前端界面不在本单，锁了没出口）。静态断言见 `portal/test/migrations.test.js`。
-  前一道 `0020-preview-grant-revoke-repair.sql`（**#252：清「已释放 allocation 上仍 `active`」的预览凭证残渣**——
-  纯数据修复、**零 DDL**（baseline 冻结件一字节不动）；谓词与代码同源，**只撤 `state='active'`**，
-  `used` 行按 #252 口径**保留原状**（把 used 塞进 `revoked` 会撞双向 CHECK `(state='used') = (used_at IS NOT NULL)`
-  即真机的 `preview_grants_check3`；顺手清 `used_at` 则篡改历史）；可整体重放（前置 NOTICE 打印待修条数，
-  第二遍必为 0，后置 DO 守卫兜住「谓词被改窄」），真库重放证据见 `DELIVERY.md`）。
-  前一道 `0019-preview-port-pool.sql`（**#246 交付①：预览端口全局号池 `22000–29999` 与块分配**——四条语句的
-  **顺序不可换**：⓪ 按名 `DROP CONSTRAINT IF EXISTS port_allocations_port_check` → ① 重排存量**活行**
-  进号池（按 `fde_name` 定序，一人一个 10 个的对齐块；`hostname`/`url` 的端口段**同事务**重写，base 域从旧
-  hostname 反推、**不硬编码伞域**；装不下的溢出活行置 `released`；`released` 行一律不动⇒ 历史号码保留）
-  → ①′ 守卫 DO 块（池外活行 / hostname 与端口不同步 ⇒ 带表名与例外的 RAISE，换掉裸 23514）
-  → ② `port` CHECK 换为**按状态分支**（活行 `BETWEEN 22000 AND 29999`；`released` 行 `BETWEEN 4000 AND 29999`
-  保留历史号码），建成 **VALID**（正解就是「活行全在池内」，要真校存量）→ ③ 新建全局部分唯一索引
-  **`port_allocations_live_global_port_key UNIQUE (port) WHERE state <> 'released'`**（跨 FDE 不重叠由 DB
-  保证；`released` 不占位 ⇒ 号码可复用；普通 `CREATE UNIQUE INDEX`，**`CONCURRENTLY` 在显式事务里不可用**）。
-  旧 CHECK 的 4000–4999 与新池**不相交** ⇒ 不先摘它，① 自己的 UPDATE 就当场 23514（这就是必须多一步 ⓪ 的原因）。
-  ⚠ PG 的 `lpad(text,n)` 会**截断**超过 n 的串（实测 `lpad('22010',4,'0')='2201'`）⇒ 重写端口段不得用 lpad。
-  `docs/data/schema.sql` 冻结 baseline **一个字节未改**（§8.7/§8.8）；静态断言见 `portal/test/migrations.test.js`。
-  前一道 `0018-port-allocations-scope-fde.sql`（#240 开户预分配 10 条 FDE 级预览域名：`port_allocations.scope`
-  的 CHECK 由 `('project','run')` 放开为 `('project','run','fde')`，按名 DROP→ADD 可重放；**只改这一条
-  CHECK**——`CHECK ((scope='run') = (run_id IS NOT NULL))` 原样保留（`scope='fde'` 的行 `run_id` 恒 NULL），
-  且**不新建索引**（幂等靠 baseline 既有的部分唯一索引 `port_allocations_live_port_key (fde_id, port)
-  WHERE state <> 'released'`，写侧 `ON CONFLICT` 必须带上该谓词才能推断冲突目标；#246 后它与新的全局索引**并存**）；前一道
-  `0017-port-allocations-hostname-check.sql` 为 #202 预览域名 hostname 的 DB 兜底 CHECK（整域名正则
-  逐标签 ≤63 + 总长 ≤253，NOT VALID，存量收敛动作见迁移头注释）；再前一道 `0016-transcript-append-seq.sql`
-  为 transcript 同 round 保序：新增 `append_seq` + 存量按 `created_at, id` 确定性回填 + 部分索引）。
-  **P1 compose 显式设
-  `MIGRATE_ON_START: "1"`**——单实例平台起栈即自动补增量，不再需要人工补跑（deploy-contract §3.1）；
-  多实例部署必须置 `0` 并外部跑迁移。
+- The portal image (`portal/Dockerfile`) does `COPY deploy/migrations/`; the path inside the container is `/app/deploy/migrations`
+  (= `migrate.js`'s `defaultMigrationsDir()`).
+- The executing side: `node portal/src/cli.js migrate` (or `MIGRATE_ON_START=1`, where portal applies them **before listening on the port**),
+  identity `station_platform` (`MIGRATE_DATABASE_URL`, DDL), see deploy-contract §3.1.
+- Current state (**the paragraph below only goes up to 0026, it is a reading from 2026-11-06**; for 0027–0034 see the "incremental migration inventory" section below): the incremental migrations already include
+  `0001-idempotency-keys.sql` (the idempotency ledger for write operations) through
+  `0026-login-email-codes.sql` (**#449 the second login factor "email verification code"**: `login_email_codes` one row per code +
+  `mail_settings` the single-row email-channel configuration — SMTP parameters are stored in the DB and the passphrase is plaintext, in the same terms as `git_hosts.admin_key`;
+  the `docs/data/schema.sql` frozen baseline is unchanged by a single byte, static assertions see `portal/test/migrations.test.js`) through
+  `0021-user-must-change-password.sql` (**#255 force a password change on first login**: adds to `users`
+  **`must_change_password boolean NOT NULL DEFAULT false`**  — a single `ADD COLUMN IF NOT EXISTS` (replayable as a whole,
+  the second pass is a zero-DDL no-op; PG 11+ does not rewrite the table for a constant DEFAULT), followed by two **read-only** DO blocks: one that, when the column is missing / not
+  NOT NULL / the default is not false, `RAISE`s on the spot (the default is a contract: `cli.js bootstrap-admin` and existing rows both rely on it staying
+  `false`; if it drifts, the dev/CI bootstrap account is locked into the change-password screen), the other prints "total N rows / of which true M rows" as replay evidence.
+  **existing rows are not backfilled** (`DEFAULT false`): this ticket only treats "people whose password gets set on their behalf from now on"; setting true once would have every deployed environment
+  lock everyone the moment it upgrades (the front-end UI is not in this ticket, and once locked there is no way out). Static assertions see `portal/test/migrations.test.js`.
+  The one before it, `0020-preview-grant-revoke-repair.sql` (**#252: clear the preview-credential residue still `active` on released allocations** — 
+  a pure data repair, **zero DDL** (the baseline's frozen artifact is untouched by a single byte); the predicate is same-source as the code, **revokes only `state='active'`**,
+  `used` rows are **kept as-is** in #252's terms (stuffing used into `revoked` would hit the two-way CHECK `(state='used') = (used_at IS NOT NULL)`
+  i.e. the `preview_grants_check3` on the real machine; clearing `used_at` in passing would tamper with history); replayable as a whole (a leading NOTICE prints the number of rows to fix,
+  the second pass must be 0, and a trailing DO guard catches "the predicate was narrowed"); for real-database replay evidence see `DELIVERY.md`).
+  The one before it, `0019-preview-port-pool.sql` (**#246 delivery ①: the global preview-port number pool `22000–29999` with block allocation** — the four statements'
+  **order must not be swapped**: ⓪ by name `DROP CONSTRAINT IF EXISTS port_allocations_port_check` → ① reorder the existing **live rows**
+  into the number pool (ordered by `fde_name`, one aligned block of 10 per person; the port segment of `hostname`/`url` is rewritten in the **same transaction**, the base domain is derived from the old
+  hostname, **no hardcoded umbrella domain**; live rows that overflow and do not fit are set to `released`; `released` rows are never touched⇒ historical numbers are kept)
+  → ①′ a guard DO block (live rows outside the pool / hostname out of sync with the port ⇒ a RAISE carrying the table name and the exception, replacing the bare 23514)
+  → ② the `port` CHECK is replaced by one that **branches on state** (live rows `BETWEEN 22000 AND 29999`; `released` rows `BETWEEN 4000 AND 29999`
+  keeping historical numbers), created as **VALID** (the correct premise is exactly that all live rows are inside the pool, so it really validates the existing rows) → ③ create a new global partial unique index
+  **`port_allocations_live_global_port_key UNIQUE (port) WHERE state <> 'released'`** (non-overlap across FDEs is guaranteed by the DB
+  guarantee; `released` does not occupy a slot ⇒ numbers can be reused; a plain `CREATE UNIQUE INDEX`, **`CONCURRENTLY` is not available inside an explicit transaction**).
+  the old CHECK's 4000–4999 and the new pool are **disjoint** ⇒ unless it is dropped first, ①'s own UPDATE hits 23514 on the spot (this is why an extra step ⓪ must come first).
+  ⚠ PG's `lpad(text,n)` **truncates** strings longer than n (measured: `lpad('22010',4,'0')='2201'`) ⇒ the port segment must not be rewritten with lpad.
+  the `docs/data/schema.sql` frozen baseline is **unchanged by a single byte** (§8.7/§8.8); static assertions see `portal/test/migrations.test.js`.
+  The one before it, `0018-port-allocations-scope-fde.sql` (#240 account-opening pre-allocation of 10 FDE-level preview domains: for `port_allocations.scope`
+  the CHECK is loosened from `('project','run')` to `('project','run','fde')`, replayable by DROP→ADD by name; **only this one
+  CHECK is changed** — `CHECK ((scope='run') = (run_id IS NOT NULL))` is kept as-is (rows with `scope='fde'` always have `run_id` NULL),
+  and **no new index is created** (idempotency relies on the partial unique index the baseline already has, `port_allocations_live_port_key (fde_id, port)
+  WHERE state <> 'released'`, and the write side's `ON CONFLICT` must carry that predicate in order to infer the conflict target; after #246 it **coexists** with the new global index); the one before that,
+  `0017-port-allocations-hostname-check.sql` is the DB backstop CHECK for #202 preview-domain hostnames (a whole-domain regex
+  with each label ≤63 plus a total length ≤253, NOT VALID; the convergence action for existing rows is in the migration's header comment); the one before that, `0016-transcript-append-seq.sql`
+  is for keeping order within the same transcript round: adds `append_seq` + a deterministic backfill of existing rows ordered by `created_at, id` + a partial index).
+  **P1 compose sets
+  `MIGRATE_ON_START: "1"` explicitly** — on the single-instance platform, bringing the stack up backfills the increments automatically, so there is no need for a manual re-run (deploy-contract §3.1);
+  a multi-instance deployment must set it to `0` and run the migrations externally.
 
-> 迁移身份 = `station_platform`（DDL，表 owner）；运行时身份 = `station_portal`（最小 DML）。
-> 见 `docs/design/deploy-contract.md` §2.4/§3 与 `docs/env.md` §10。**为什么这是硬约束而不是建议，见下节。**
+> Migration identity = `station_platform` (DDL, the table owner); runtime identity = `station_portal` (minimal DML).
+> See `docs/design/deploy-contract.md` §2.4/§3 and `docs/env.md` §10. **Why this is a hard constraint rather than a suggestion: see the next section.**
 
-## 增量迁移清单（0027–0035）
+## Incremental migration inventory (0027–0035)
 
-> 上面「现状」段那句「已包含 `0001` 至 `0026`」停在 2026-11-06，**清单以本节为准**（`ls deploy/migrations/*.sql` 现查可复核）。
-> 一句话用途 + 关联 issue；细节在各自文件头注释里（那里才是取证的地方），旧条目（0001–0026）的来历见「镜像与执行」段。
+> The sentence "already includes `0001` through `0026`" in the "current state" paragraph above stops at 2026-11-06; **this section is what the inventory follows** (re-checkable live with `ls deploy/migrations/*.sql`).
+> One-sentence purpose + linked issue; the details are in each file's header comment (that is where the evidence lives); the origin of the older entries (0001–0026) is in the "the image and execution" section.
 
-| 文件 | 一句话用途 | 关联 issue |
+| File | One-sentence purpose | Linked issue |
 |---|---|---|
-| `0027-tls-certificates.sql` | 管理台证书生命周期的**审计/历史**表 `tls_certificates`（一行一次装证/回滚；**盘上文件才是真相源**，本表只答「谁在什么时候装了什么」） | #456 |
-| `0028-user-mail-otp.sql` | `users.mail_otp_enabled`：per-user「邮件验证码」开关（默认 `false` ⇒ 开了全局邮件通道不再自动要求所有人） | #449 |
-| `0029-user-file-upload.sql` | `users.file_upload_enabled`：per-user「文件上传」开关（默认 `false`，管理员显式打开） | #472 |
-| `0030-user-totp-login-enabled.sql` | `users.totp_login_enabled`：把「绑过 TOTP」与「登录允许用 TOTP」拆成两位（默认 `true` ⇒ 存量行为零变化） | 工单 feat-261110-02 |
-| `0031-user-last-activity-at.sql` | `users.last_activity_at`：该用户最近一次**亲口说话**（按下发送）的时刻，可空、无默认、不建索引 | #497 |
-| `0032-drop-retired-tables.sql` | 撤三张退役/备份表（`llm_models_retired`、`llm_providers_retired`、`transcript_rounds_shape4_bak_20261027`）；**撤前每个部署自己跑一遍访问账判据** | #503 |
-| `0033-delta-events-not-persisted.sql` | 清 `assistant_delta` / `reasoning_delta` / `tool_call_delta` 的历史存量（**形态 M：纯清理、零 DDL**，分批 `FOR UPDATE SKIP LOCKED`） | #502 |
-| `0034-prune-stale-run-checkpoints.sql` | 清快照表（整表已由 `0041` 撤）里**永不再被读**的两类快照（(a) run 作用域且那个 run 已终态、(b) session 作用域且会话已归档或 14 天没动；**纯清理、零 DDL**，分批 `ctid` + `FOR UPDATE SKIP LOCKED`，只留活跃会话每 key 一行） | #502 的遗留账（工单 261114-03，PR #509） |
-| `0041-retire-run-checkpoints.sql` | **撤表**：`SET LOCAL lock_timeout = '5s';` + 一条 `DROP TABLE IF EXISTS <快照表>;`（逐字形状见文件与 `portal/test/migrations.test.js`）（erix-agent 0.33.0 让整条 run snapshot 竖切变成死代码；撤前真查 17 行 / 565,248 B、`max(updated_at)` = 2026-11-11，FK 是 child 端、零视图/触发器依赖）。**无 `CASCADE`、无 `VACUUM`、无手写 `BEGIN/COMMIT`**（形状由 `portal/test/migrations.test.js` 钉着，真撤由 `portal/test/migrate-fresh-db.test.js` 在全新库上验） | #640 |
-| `0036-upload-settings.sql` | 新建 `upload_settings` 单行表（`max_file_bytes bigint`）——把单文件上传上限从「启动期 env + 重建容器」搬进管理台，**每次上传现读**⇒ 改完立即生效。`FILE_UPLOAD_MAX_BYTES` 降级为兜底值。**产品区间 1 MiB–1 GiB 故意没写进 DB CHECK**（理由在文件头注释：写了 CHECK，“DB 值非法 ⇒ 回落 env”这条判据在真机上就进不去了）| #485 片 A（工单 fix-261116-04） |
-| `0046-runtime-settings.sql` | 新建 `runtime_settings` key-value 表（`key text PK` + `value jsonb` + `updated_at` + `updated_by`）——**#677 P1 的底座**：把「配置只有 env 一份真相」搬成「DB > env > 默认」，P1 **一格真实旋钮都不迁**（`RUNTIME_SETTING_REGISTRY` 是空对象，逐批迁是 P3）。为什么是 key-value 而不是 0026/0036 那种单行多列表：P3 每加一格只要一次 `INSERT` 而不是一次 DDL。key 形状写成 DB CHECK、值域**故意不写**（同 0036 的分层：写了 CHECK，「DB 值非法 ⇒ 读侧回落 env」那条判据在真机上就进不去了）。读写侧 `portal/src/runtime-settings.js`（六条硬口径照 `upload-settings.js`），接线在 `cli.js` 的 `serve()`（`migrate()` 之后、`createServer` 之前，且所有 `start*Loop` 同一份 config）；判据 `portal/test/runtime-settings.test.js` RS-1..RS-11 | #677 P1（工单 feat-261119-01） |
-| `0048-users-locale.sql` | `users.locale VARCHAR(8)`（**可空**）：账号级语言偏好——偏好原本只存浏览器（#804），换设备/清站点数据要重选，这一列是**跨设备的真相**（下次登录由登录响应带回，前端再灌进 cookie）。`NULL` = 「没设过」= **跟随浏览器**（不引入 `'auto'` 哨兵，否则「显式选中文」与「没设过」分不清）；只收 `zh-CN`/`en`。**值域故意不写 DB CHECK**（同 0036/0046 分层：写进 CHECK，「DB 值非法 ⇒ 回落浏览器」这条判据在真机上就进不去），归一化交写侧白名单（`db.js#normalizeUserLocale`：`en-US`/`en-GB`→`en`、`zh`/`zh-Hans`/`zh_CN`→`zh-CN`、空串→`null`）。读写侧 `PATCH /api/me/locale` + 管理台 `PATCH /api/admin/users/:id`；服务端**不查库定语言**（cookie 已带账号值，查库只在登录前多一往返而那时用不上）；判据 `portal/test/user-locale.test.js` | #828 P1（工单 feat-261126-09） |
+| `0027-tls-certificates.sql` | the **audit/history** table `tls_certificates` for the admin console's certificate lifecycle (one row per install/roll-back; **the files on disk are the source of truth**, this table only answers "who installed what when") | #456 |
+| `0028-user-mail-otp.sql` | `users.mail_otp_enabled`: a per-user "email verification code" switch (default `false` ⇒ turning on the global email channel no longer automatically requires it of everyone) | #449 |
+| `0029-user-file-upload.sql` | `users.file_upload_enabled`: a per-user "file upload" switch (default `false`, opened explicitly by an administrator) | #472 |
+| `0030-user-totp-login-enabled.sql` | `users.totp_login_enabled`: splits "has bound TOTP" and "login may use TOTP" into two bits (default `true` ⇒ zero change in existing behaviour) | ticket feat-261110-02 |
+| `0031-user-last-activity-at.sql` | `users.last_activity_at`: the moment this user last **spoke in person** (pressed send); nullable, no default, no index | #497 |
+| `0032-drop-retired-tables.sql` | drops three retired/backup tables (`llm_models_retired`, `llm_providers_retired`, `transcript_rounds_shape4_bak_20261027`); **before dropping, each deployment runs the access-ledger criterion itself once** | #503 |
+| `0033-delta-events-not-persisted.sql` | clears the historical rows of `assistant_delta` / `reasoning_delta` / `tool_call_delta` (**shape M: pure cleanup, zero DDL**, batched with `FOR UPDATE SKIP LOCKED`) | #502 |
+| `0034-prune-stale-run-checkpoints.sql` | clears the two kinds of snapshots in the snapshot table (the whole table has since been dropped by `0041`) that are **never read again**: (a) run-scoped ones whose run is already terminal, (b) session-scoped ones whose session is archived or has seen no activity for 14 days; **pure cleanup, zero DDL**, batched by `ctid` + `FOR UPDATE SKIP LOCKED`, keeping only one row per key for active sessions | the leftover ledger of #502 (ticket 261114-03, PR #509) |
+| `0041-retire-run-checkpoints.sql` | **drops the table**: `SET LOCAL lock_timeout = '5s';` + one `DROP TABLE IF EXISTS <snapshot table>;` (the verbatim shape is in the file and in `portal/test/migrations.test.js`) (erix-agent 0.33.0 turned the whole run snapshot vertical slice into dead code; before dropping, the real check found 17 rows / 565,248 B, `max(updated_at)` = 2026-11-11, the FK is on the child side, zero view/trigger dependencies). **No `CASCADE`, no `VACUUM`, no hand-written `BEGIN/COMMIT`** (the shape is pinned by `portal/test/migrations.test.js`, and the real drop is verified on a fresh database by `portal/test/migrate-fresh-db.test.js`) | #640 |
+| `0036-upload-settings.sql` | creates the `upload_settings` single-row table (`max_file_bytes bigint`) — moves the single-file upload limit from "startup env + rebuild the container" into the admin console, **read fresh on each upload** ⇒ a change takes effect immediately. `FILE_UPLOAD_MAX_BYTES` is downgraded to a fallback value. **The product range 1 MiB–1 GiB is deliberately not written into a DB CHECK** (the reason is in the file's header comment: with a CHECK written, the criterion "invalid DB value ⇒ fall back to env" can no longer be reached on a real machine)| #485 slice A (ticket fix-261116-04) |
+| `0046-runtime-settings.sql` | creates the `runtime_settings` key-value table (`key text PK` + `value jsonb` + `updated_at` + `updated_by`) — **the base of #677 P1**: moves "configuration has only one source of truth, env" to "DB > env > default"; P1 **does not migrate a single real knob** (`RUNTIME_SETTING_REGISTRY` is an empty object; migrating them batch by batch is P3). Why key-value rather than a single-row multi-column table like 0026/0036: in P3 each added knob takes only one `INSERT` instead of one DDL. The key shape is written as a DB CHECK, the value range is **deliberately not written** (same layering as 0036: once a CHECK is written, the criterion "invalid DB value ⇒ the read side falls back to env" can no longer be reached on a real machine). Read/write side `portal/src/runtime-settings.js` (six hard criteria follow `upload-settings.js`), wiring in `serve()` of `cli.js` (after `migrate()`, before `createServer`, and all `start*Loop` share one config); criteria `portal/test/runtime-settings.test.js` RS-1..RS-11 | #677 P1 (ticket feat-261119-01) |
+| `0048-users-locale.sql` | `users.locale VARCHAR(8)` (**nullable**): an account-level language preference — the preference used to live only in the browser (#804), switching devices or clearing site data forced re-choosing it, and this column is **the cross-device source of truth** (on next login the login response carries it back and the front-end feeds it into the cookie). `NULL` = "not set" = **follow the browser** (no `'auto'` sentinel is introduced, otherwise "explicitly chose Chinese" and "not set" could not be told apart); only `zh-CN`/`en` are accepted. **The value range is deliberately not written as a DB CHECK** (same layering as 0036/0046: once written into a CHECK, the criterion "invalid DB value ⇒ fall back to the browser" can no longer be reached on a real machine), normalization is left to the write-side whitelist (`db.js#normalizeUserLocale`: `en-US`/`en-GB`→`en`, `zh`/`zh-Hans`/`zh_CN`→`zh-CN`, empty string→`null`). Read/write side `PATCH /api/me/locale` + admin console `PATCH /api/admin/users/:id`; the server **does not query the database to decide the language** (the cookie already carries the account's value; querying the database would only add one round trip before login, when it is of no use); criteria `portal/test/user-locale.test.js` | #828 P1 (ticket feat-261126-09) |
 
-⚠ `0033` 有**部署顺序**要求，见下一节——它不是「又是一条 DELETE」那么轻。
-⚠ `0034` 同病：**迁移清完磁盘也不会自己缩**——它只清行（dev 实测清掉 70/87 行后
-`pg_total_relation_size` 从 4,644,864 B 只动到 4,628,480 B，−0.35%），要回收磁盘必须在部署后手工跑
-**`VACUUM (FULL, ANALYZE) <快照表>;`**（不能写进迁移文件：`VACUUM` 不在事务块里跑，同下面 `0033` 那条；
-⚠ 那张表已被 `0041` 撤掉 ⇒ 这条运维动作自此是**历史**，现在只需 `VACUUM (FULL, ANALYZE) run_events;`，
-实测 **4.64 MB → 565 KB**（565,248 B，−87.8%，`VACUUM FULL` 耗时 0.179 s）。
+⚠ `0033` has a **deployment order** requirement, see the next section — it is not as light as "just another DELETE".
+⚠ `0034` has the same ailment: **even once the migration has finished clearing, the disk does not shrink on its own** — it only clears rows (measured on dev, after clearing 70/87 rows
+`pg_total_relation_size` moved only from 4,644,864 B to 4,628,480 B, −0.35%); to reclaim the disk one must run manually after the deployment
+**`VACUUM (FULL, ANALYZE) <snapshot table>;`** (it cannot be written into a migration file: `VACUUM` does not run inside a transaction block, same as the `0033` entry below;
+⚠ that table has since been dropped by `0041` ⇒ this operational action is **history** from then on; now only `VACUUM (FULL, ANALYZE) run_events;` is needed,
+measured **4.64 MB → 565 KB** (565,248 B, −87.8%, `VACUUM FULL` took 0.179 s).
 
-## 部署顺序：`0033` 必须**先部署新代码、再跑迁移**（issue #502）
+## Deployment order: `0033` **must deploy the new code first, then run the migration** (issue #502)
 
-- **`0033` 是纯清理迁移**（语句区只有 `DELETE` 与观测，零 `CREATE/DROP/ALTER`），但它清完之后会**量一遍残留**：
-  仍有 stream 档碎片 ⇒ **`RAISE EXCEPTION`**（不是 `WARNING`）。带残留记成功 = `schema_migrations` 落下
-  「已清完」这一行、表里却还躺着几十万行碎片，而迁移的可观测面只有 rc 与 NOTICE，`WARNING` 挡不住 COMMIT。
-- **量到残留的真实原因只有一个：部署顺序倒了。**拦住碎片写入的代码（`portal/src/internal.js` 的 U3 写循环问
-  引擎 `eventTierOf`）与这支迁移在**同一个 commit**里 ⇒ 旧版 portal 还在上报碎片时跑迁移，必然一边清一边写。
-  所以：**先把新 portal 镜像部署起来，再让迁移跑**（compose 路径 `MIGRATE_ON_START: "1"` 下，起新镜像本身就是
-  在跑新迁移，顺序天然成立；手工/救灾路径分开跑这两步时才需要记住它）。
-- **失败可重放，不是死局**：新代码上线后重跑 `0033` 即可（第二遍清 0 行、rc=0）。
-- **磁盘回收不在迁移里，要手工跑**：`VACUUM` 不能跑在事务块里（25001），而迁移 runner 是单事务 ⇒ 写进迁移文件
-  就是整个迁移失败、portal 拒启。`DELETE` 跑完体积**一个字节都不动**（实测：877,155 行删完仍是
-  494,960,640 B），只有 `VACUUM (FULL, ANALYZE) run_events` 才回收（实测降到 5,578,752 B）。它拿
-  `ACCESS EXCLUSIVE` ⇒ **在迁移事务之外、低峰期手工跑**。
+- **`0033` is a pure cleanup migration** (its statement region has only `DELETE` and observation, zero `CREATE/DROP/ALTER`), but once it finishes cleaning it **measures the residue once**:
+  if stream-tier fragments still remain ⇒ **`RAISE EXCEPTION`** (not `WARNING`). Recording success while residue remains = `schema_migrations` records
+  the "already cleaned up" row, yet hundreds of thousands of fragment rows still lie in the table, and the migration's observable surface is only rc and NOTICE, `WARNING` cannot block COMMIT.
+- **there is only one real reason the residue measures nonzero: an inverted deployment order.** The code that blocks fragment writes (the U3 write loop in `portal/src/internal.js` asks the
+  engine `eventTierOf`) is in the **same commit** as this migration ⇒ running the migration while the old portal is still reporting fragments necessarily writes while cleaning.
+  so: **bring up the new portal image first, then let the migration run** (under the compose path `MIGRATE_ON_START: "1"`, bringing the new image up is itself
+  running the new migration, so the order holds by itself; it only needs remembering when the manual/disaster-recovery path runs these two steps separately).
+- **a failure is replayable, not a dead end**: once the new code is live, just rerun `0033` (the second pass cleans 0 rows, rc=0).
+- **disk reclaim is not in the migration, it must be run by hand**: `VACUUM` cannot run inside a transaction block (25001), and the migration runner is a single transaction ⇒ writing it into the migration file
+  means the whole migration fails and portal refuses to start. After `DELETE` finishes the size **does not move by a single byte** (measured: after deleting 877,155 rows it is still
+  494,960,640 B), only `VACUUM (FULL, ANALYZE) run_events` reclaims it (measured down to 5,578,752 B). It takes
+  `ACCESS EXCLUSIVE` ⇒ **run it by hand, outside the migration transaction, during low-traffic hours**.
 
-## 迁移身份：增量迁移**必须**由平台库角色执行（issue #280）
+## The migration identity: incremental migrations **must** be executed by the platform database role (issue #280)
 
-**口径**：跑 `deploy/migrations/*` 的连接必须是**平台库角色**（`deploy/.env` 的 `PLATFORM_DB_USER`，
-缺省 `station_platform`）——即 `MIGRATE_DATABASE_URL` 的用户。只设 `DATABASE_URL` 的走法见下文。
+**Terms**: the connection that runs `deploy/migrations/*` must be **the platform database role** (`PLATFORM_DB_USER` in `deploy/.env`,
+defaulting to `station_platform`) — that is, the user of `MIGRATE_DATABASE_URL`. The path that only sets `DATABASE_URL` is covered below.
 
-**为什么**（不是洁癖，是 PG 的硬约束）：
-- `docs/data/bootstrap.sql:50-62` 那个 DO 块把 `public` 下表与序列的属主**归正给平台库角色**
-  （`ALTER TABLE … OWNER TO station_platform` 在 `:57`、`ALTER SEQUENCE … OWNER TO` 在 `:60`），并在 `:51`
-  声明前提「后续 `deploy/migrations/*` 由其执行」。
-- PG 的 `ALTER SEQUENCE … OWNED BY <table>.<col>` 要求**序列与表同属主**（`routine=process_owned_by`，
-  SQLSTATE 55000）；`CREATE SEQUENCE` 把新序列给**当前连接角色**。两者一撞：迁移角色 ≠ 表属主 ⇒
-  **整个迁移在 `0016-transcript-append-seq.sql` 失败**（报 `sequence must have same owner as table it is linked to`）。
-  同理适用于任何 `… OWNED BY` / 依赖属主的 DDL，不是 0016 独有。
+**Why** (not fastidiousness, a hard PG constraint):
+- the DO block at `docs/data/bootstrap.sql:50-62` **normalizes the owner of the tables and sequences under `public` to the platform database role**
+  (`ALTER TABLE … OWNER TO station_platform` at `:57`, `ALTER SEQUENCE … OWNER TO` at `:60`), and at `:51` it declares the premise
+  that "later `deploy/migrations/*` are executed by it".
+- PG's `ALTER SEQUENCE … OWNED BY <table>.<col>` requires **the sequence and the table to have the same owner** (`routine=process_owned_by`,
+  SQLSTATE 55000); `CREATE SEQUENCE` gives the new sequence to **the current connection role**. When the two collide: migration role ≠ table owner ⇒
+  **the whole migration fails at `0016-transcript-append-seq.sql`** (reporting `sequence must have same owner as table it is linked to`).
+  the same applies to any `… OWNED BY` / owner-dependent DDL, it is not unique to 0016.
 
-**只设 `DATABASE_URL` 会怎样**：`portal/src/config.js` 的 `migrateDatabaseUrl` **缺省回退 `DATABASE_URL`**
-（通常是 bootstrap 超级用户），于是迁移以超级用户新建序列、表却归平台角色 ⇒ 手工/救灾路径**必炸**；
-compose 路径显式设 `MIGRATE_DATABASE_URL=station_platform`（`deploy/docker-compose.yml:149`）所以不触发。
+**What happens when only `DATABASE_URL` is set**: `migrateDatabaseUrl` in `portal/src/config.js` **falls back to `DATABASE_URL` by default**
+(usually the bootstrap superuser), so the migration creates sequences as the superuser while the tables belong to the platform role ⇒ the manual/disaster-recovery path **will definitely blow up**;
+the compose path explicitly sets `MIGRATE_DATABASE_URL=station_platform` (`deploy/docker-compose.yml:149`), so it is not triggered.
 
-**runner 的处置（issue #280 起，`portal/src/migrate.js`）**：
-- 落点：`applyBootstrap` **之后**、增量迁移循环**之前**发 `SET ROLE`。必须在 bootstrap 之后——
-  `bootstrap.sql` 要 `CREATE ROLE`/`ALTER ROLE`/`GRANT`（非超级用户跑不动，实测 42501），且「谁是属主」本身是它决定的。
-- 目标角色**不写死**，解析顺序：显式 `opts.platformRole` / `PLATFORM_DB_USER`（配置点名）
-  > `MIGRATE_DATABASE_URL`（回退 `DATABASE_URL`）的用户 > **库内实测表属主**（`schema_migrations` 的
-  `tableowner`，量不到则取 `public` 下最多的那个）。第三档是救灾路径的关键：只设 `DATABASE_URL` 时
-  连接串用户就是超级用户（= 当前角色，等于没点名），而 PG 的约束字面上就是「与表同属主」。
-- **当前角色已是目标角色 ⇒ 无副作用 no-op**（一条 `SET ROLE` 都不发）——compose 路径就长这样，不回退它。
-- **`SET ROLE` 被拒 ⇒ fail fast**，报可操作错误（点名 `MIGRATE_DATABASE_URL` 与两个角色），
-  **不静默跳过**（静默 = 陷阱还在），也不让人到 0016 里去读 PG 内部报错。
-- 循环**结束与异常两条路径**都 `RESET ROLE`：pg 会复用连接，残留的 `SET ROLE` 会把后续同一条连接上
-  查询的属主语义一起改掉（钉桩见 `portal/test/migrate-role.test.js`、`portal/test/migrate-fresh-db.test.js`）。
-- 切角色之后，循环里的 DDL **与 `schema_migrations` 的写入**都以平台角色执行 ⇒ 它必须对该表有
-  INSERT/UPDATE（bootstrap 归正属主后即成立；真库断言见 `migrate-fresh-db.test.js`）。
+**The runner's handling (since issue #280, `portal/src/migrate.js`)**:
+- Landing point: `SET ROLE` is issued **after** `applyBootstrap` and **before** the incremental migration loop. It must come after bootstrap — 
+  `bootstrap.sql` needs `CREATE ROLE`/`ALTER ROLE`/`GRANT` (a non-superuser cannot run it, measured 42501), and "who is the owner" is itself decided by it.
+- the target role is **not hardcoded**, resolution order: explicit `opts.platformRole` / `PLATFORM_DB_USER` (named by configuration)
+  > the user of `MIGRATE_DATABASE_URL` (falling back to `DATABASE_URL`) > **the table owner measured in the database** (the
+  `tableowner` of `schema_migrations`, or the most frequent one under `public` when it cannot be measured). The third tier is the key for the disaster-recovery path: when only `DATABASE_URL` is set,
+  the connection-string user is the superuser (= the current role, which is the same as naming no one), and PG's constraint literally reads "same owner as the table".
+- **the current role already being the target role ⇒ a no-op with no side effects** (not a single `SET ROLE` is issued) — that is what the compose path looks like, it does not fall back.
+- **`SET ROLE` refused ⇒ fail fast**, reporting an actionable error (naming `MIGRATE_DATABASE_URL` and the two roles),
+  **not silently skipped** (silence = the trap is still there), and it does not leave people to read PG's internal error inside 0016.
+- both the **loop end and exception paths** issue `RESET ROLE`: pg reuses connections, and a leftover `SET ROLE` would also change the owner semantics of
+  later queries on that same connection (pins: `portal/test/migrate-role.test.js`, `portal/test/migrate-fresh-db.test.js`).
+- after the role switch, both the DDL in the loop **and the writes to `schema_migrations`** are executed as the platform role ⇒ it must have
+  INSERT/UPDATE on that table (which holds once bootstrap normalizes the owner; for the real-database assertions see `migrate-fresh-db.test.js`).
 
-**为什么没有更早就修好**：把属主同步挪到迁移**前**或迁移**后**都救不了（0016 在循环内部就炸，同步跑不到，
-已实测否决）。也**不能改 `0016-*.sql` 的文件内容**——runner 按 sha256 比对 checksum，改字节 = 现存库全部拒启。
-需要补授权就**新增**编号迁移（并同步 `portal/test/migrations.test.js` 的编号断言），baseline `schema.sql` 不动。
+**Why it was not fixed earlier**: moving the owner sync **before** or **after** the migration saves nothing either (0016 blows up inside the loop, the sync cannot run,
+measured and rejected). Also **the file content of `0016-*.sql` cannot be changed** — the runner compares the checksum by sha256, changing bytes = every existing database refuses to start.
+if more grants are needed, **add** a numbered migration (and sync the numbering assertions in `portal/test/migrations.test.js`); the baseline `schema.sql` is not touched.
 
-**测试口径**：这条真实顺序（空库 → baseline → bootstrap → 全部增量，且故意以非属主角色跑）的唯一
-真库覆盖是 `portal/test/migrate-fresh-db.test.js`；`TEST_DATABASE_URL` 未设置时整体 skip（无 PG 不假通过）。
+**Testing terms**: for this real order (empty database → baseline → bootstrap → all incrementals, and deliberately run as a non-owner role) the only
+real-database coverage is `portal/test/migrate-fresh-db.test.js`; when `TEST_DATABASE_URL` is not set everything skips (no false pass without PG).
 
-## 已应用的迁移**文件内容不可改**（`0033` / `0034` 的两条口径补充）
+## Applied migrations **file contents are immutable** (two supplements in the terms of `0033` / `0034`)
 
-`schema_migrations.checksum` 存的是**每个已应用迁移文件的 sha256**（`portal/src/migrate.js` 逐文件比对），
-失配就是 `checksum mismatch` ⇒ **现存库全部拒绝启动**（见下面「排障」那条）。所以下面两条**只能写在本文里**，
-**不能回改到迁移文件的头注释里**——改一个字就等于改了 checksum：
+`schema_migrations.checksum` stores **the sha256 of each applied migration file** (`portal/src/migrate.js` compares file by file),
+a mismatch is `checksum mismatch` ⇒ **every existing database refuses to start** (see that entry under "troubleshooting" below). So the two items below **can only be written in this document**,
+**cannot be edited retroactively into the header comments of the migration files**  —  changing one character equals changing the checksum:
 
-- **`0033` 头注释那句「让并发写侧最多等一批的时间」是错的**（原文第 43-45 行，字节已冻结）。事实是：
-  迁移由 runner 在**单事务**里执行（约定「本文件自己不写 BEGIN/COMMIT，runner 负责」，见上「单文件约定」），
-  而 `FOR UPDATE` 拿到的**行锁持有到 COMMIT**，不是语句结束 ⇒ 被这些行挡住的写侧要等的是
-  **整支事务**，不是「一批」。分批真正的收益只有：单条语句的时长与 `lock_timeout` 等待窗口被切小
-  （同一节自己写的「分批**不**缩短事务，也不减少累计持有的行锁」才是准的）。
-  ⇒ **要在维护窗外跑，就别指望这个文件自动温和**：照文件里的谓词**手工分批 + 每批单独 COMMIT**
-  ，本文件只保证「第二遍 0 行」这条可重放性。
-- **`0034` 的 14 天谓词没有排除「名下仍有活 run 的会话」**。分支 (b) 的谓词是
+- **The sentence "lets the concurrent write side wait at most the time of one batch" in the header comment of `0033` is wrong** (lines 43-45 of the original, the bytes are frozen). The fact is:
+  the runner executes the migration inside a **single transaction** (the convention "this file does not write BEGIN/COMMIT itself, the runner is responsible", see "Per-file conventions" above),
+  and the **row locks taken by `FOR UPDATE` are held until COMMIT**, not until the statement ends ⇒ what the write side blocked by these rows has to wait for is
+  **the whole transaction**, not "one batch". The only real gain of batching is: the duration of a single statement and the `lock_timeout` waiting window get cut smaller
+  (only what the same section itself wrote, "batching does **not** shorten the transaction, nor does it reduce the row locks held cumulatively", is the accurate one).
+  ⇒ **if you run it outside the maintenance window, do not expect this file to be gentle on its own**: do **manual batching + a separate COMMIT per batch** following the predicate in the file
+  , this file only guarantees the replayability of "second pass 0 rows".
+- **The 14-day predicate of `0034` does not exclude "sessions that still have live runs under them"**. The predicate of branch (b) is
   `rc.updated_at < v_cutoff AND transcript_key::uuid IN (SELECT id FROM chat_sessions WHERE status <> 'active' OR updated_at < now() - interval '14 days')`
-  —— 判据全在**会话**的时间戳上，`runs.status` 一个都没看。dev 真库现查**受影响 0 行**，所以今天不是缺陷；
-  但若将来出现「会话 14 天没动、名下却还挂着 `queued`/`running` 的 run」，那支会把它连同那份快照一起清掉。
-  **最坏影响有上界**：那个 run 失去 snapshot 兜底 = 崩溃接力这一项 optional 能力（会话正文仍在
-  `transcript_rounds`，刷新看得见，不丢正文）。⇒ **未来的清理迁移应补上这条排除条件**（新增编号，别改 `0034`）。
+   —  the criteria are all on the timestamps of the **sessions**, `runs.status` is not looked at even once. A live check on the dev real database measured **0 rows affected**, so today it is not a defect;
+  but if in the future a "session untouched for 14 days that still has `queued`/`running` runs hanging under it" appears, that branch will clear it away together with that snapshot.
+  **the worst-case impact has an upper bound**: that run loses the snapshot fallback = the optional capability of crash relay (the session body is still
+  `transcript_rounds`, visible after a refresh, the body is not lost). ⇒ **a future cleanup migration should add this exclusion** (new number, do not change `0034`).
 
-**同一句红线在别处也有**（不是本节新增）：「不能改 `0016-*.sql` 的内容——runner 按 sha256 比对 checksum，
-改字节 = 现存库全部拒启」写在下面「迁移身份」一节末尾。本节只是把同一把尺**显式推广到 `0033`/`0034`**，
-因为这两支是最新写的、最容易被人当成「注释而已，顺手改改」。
+**The same red line also exists elsewhere** (not new in this section): "the file content of `0016-*.sql` cannot be changed  —  the runner compares the checksum by sha256,
+changing bytes = every existing database refuses to start" is written at the end of the "migration identity" section below. This section only **explicitly extends the same yardstick to `0033`/`0034`**,
+because these two files are the most recently written ones and are the easiest for someone to treat as "just comments, tweak them in passing".
 
-## 排障
+## Troubleshooting
 
-- **`sequence must have same owner as table it is linked to`（`routine=process_owned_by`，典型在 0016）**：
-  迁移身份不对——连接角色不是表属主（见上节「迁移身份」）。先看日志有没有
-  `[migrate] SET ROLE <平台角色>`：没有 ⇒ 目标角色解析成了当前角色（库里量到的属主就是它）；
-  有 `[migrate] 迁移身份切换失败` ⇒ 按该消息把 `MIGRATE_DATABASE_URL` 指向平台库角色。
-  **不要**去改 `0016-*.sql` 的内容（checksum 冻结，现存库会全部拒启）。
-- **`[migrate] 迁移身份切换失败：当前连接角色 X 无法 SET ROLE 到平台库角色 Y`**：把 `MIGRATE_DATABASE_URL`
-  改成指向 Y（`deploy/.env` 的 `PLATFORM_DB_USER`），或让 X 成为 Y 的成员。**不要**把它解读成数据问题。
-- **`column "claim_token" does not exist`（或其他基线列缺失）**：说明目标库**不是由 0001 建的表**
-  （典型：手工建库 / 导入了不匹配的 dump）。runner 不会自愈——请**重建库**后重跑迁移，不要靠改迁移文件绕过。
-- **`checksum mismatch` / runner 拒启**：有人改过已应用迁移或 baseline。从 `git log` 取回原文件内容即可，
-  **不要**删 `schema_migrations` 行去「重放」（那会跳过 DDL，留下半成品 schema）。
+- **`sequence must have same owner as table it is linked to` (`routine=process_owned_by`, typically in 0016)**:
+  the migration identity is wrong  —  the connection role is not the table owner (see the "migration identity" section above). First look in the logs for whether there is
+  `[migrate] SET ROLE <platform role>`: absent ⇒ the target role resolved to the current role (the owner measured in the database is that very role);
+  present `[migrate] 迁移身份切换失败`, meaning the migration identity switch failed, ⇒ point `MIGRATE_DATABASE_URL` at the platform database role as that message tells you to.
+  do **not** go and change the contents of `0016-*.sql` (checksum frozen, every existing database would refuse to start).
+- **`[migrate] 迁移身份切换失败：当前连接角色 X 无法 SET ROLE 到平台库角色 Y`**, that is, the current connection role X cannot SET ROLE to the platform database role Y: change `MIGRATE_DATABASE_URL`
+  to point at Y (`PLATFORM_DB_USER` in `deploy/.env`), or make X a member of Y. Do **not** read it as a data problem.
+- **`column "claim_token" does not exist` (or other baseline columns missing)**: this means the target database's **tables were not created by 0001**
+  (typically: a hand-built database / a mismatched dump was imported). The runner does not self-heal  —  please **rebuild the database** and re-run the migrations, do not work around it by changing migration files.
+- **`checksum mismatch` / the runner refuses to start**: someone has changed an applied migration or the baseline. Restoring the original file contents from `git log` is enough,
+  do **not** delete `schema_migrations` rows to "replay" (that would skip DDL, leaving a half-finished schema).
