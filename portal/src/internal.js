@@ -328,8 +328,10 @@ async function tryClaim(pool, { container, user, capacity, now = new Date(), bas
   //   **一条** `UPDATE runs … FROM chat_sessions … RETURNING`（原子：写快照 + 取 ticket 字段同一语句、同一行锁）。
   //   写入值与 ticket 的派生列都取自 #1081 那份同源片段（`fdeActiveBindingModelNameSql`，谓词逐字同
   //   `getFdeLlmHeartbeatModels`）⇒ 存进 runs.model 的 = ticket 回报给 runner 的 bound_model_name，二者不会漂。
-  //   诚实度：这是 **claim 时刻的绑定名**，不是 runner 回报的真值（runner 不回报，见 llm.js 注释/迁移 0055 头），
-  //   与真值最多差 ≤15s（心跳窗口）。无绑定/脏绑定（副槽不成对）⇒ 派生落空写 NULL（不是空串）。
+  //   诚实度：这是 **claim 时刻的绑定名**，不是 runner 回报的真值（runner 不回报，见 llm.js 注释/迁移 0057 头），
+  //   与真值的差异**不是硬上限**：连续成功心跳时约一个心跳周期（默认 15s），但心跳失败时 agentd 不会刷新
+  //   `state.llmModels`（只记日志），差异会更久；启动阶段心跳超时还会 fail-open 用占位 config 的模型名。
+  //   所以本列是「claim 时刻 portal 侧能拿到的绑定名」，不是「runner 那一刻确实用了什么」的保证。无绑定/脏绑定（副槽不成对）⇒ 派生落空写 NULL（不是空串）。
   //   attempt > 1 重新 claim ⇒ 覆盖为**最近一次执行**时的绑定名（本列语义 = 这次 run 最近一次 claim 用的模型）。
   //   只写 `model` 一列：runs 无 `updated_at` 列，本 UPDATE 不触碰 status/started_at/其他任何列。
   const run = await pool.query(

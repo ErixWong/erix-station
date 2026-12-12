@@ -1508,7 +1508,7 @@ curl -sk --resolve admin.fde.erix.vip:9443:127.0.0.1 -H 'Authorization: Bearer s
 | `termination` | run 结束时由 `runToolLoop` 返回值透传（见 §5.3 `run_end`），运行中为 `null`。类型为**对象** `{ "reason": string, "detail"?: string }`，`persistence_failed` 另带 `{ "operation": string, "phase": string, "sideEffect": string }`（erix-agent `src/loop/orchestrator.js:973-990`）；**0.18.0 起** `reason === "failed"` 的终局还可带 `{ "errorCode": string }`（引擎 additive 字段，上游 #176：值为错误上已有的分类码，无分类码时引擎给 `unknown`；值域由引擎定义，宿主原样透传、不解释语义）。<!-- DRIFT:termination-reason:begin -->`reason` 取值集合（erix-agent 0.18.0）：`reason ∈ {end_turn, no_tool, stall, max_rounds_cap, judge_done, continuation_exhausted, final_guard_unverified, aborted, failed, persistence_failed}`<!-- DRIFT:termination-reason:end -->（依据：`src/loop/orchestrator.js:511` typedef 的 9 值 + `:973-977` 的 `persistence_failed`；单一真相常量 `portal/frontend/src/lib/terminationReasons.ts`，与 §5.3 及 `docs/data/model.md` §1.7 由 `portal/test/termination-contract.test.js` 逐项对齐。旧文档里的 `reflection_stop` 已不是引擎取值，只可能出现在历史行。） |
 | `error` | 失败时为 `{ "code": "rate_limited", "message": "...", "retryable": true }`，结构同 §1.1 错误信封内层；成功为 `null`。run 级错误码见 §6（⚠ 本例从 `checkpoint_failed` 换成 `rate_limited`：前者自 erix-agent 0.33.0（#838 run snapshot 退役）已**不再产出**，见 §6.2；它仍是**旧档案**里的合法码，故可重试码集里那一项保留）|
 | `cost` | 记账口径依赖 Q1/Q4 ⚠️ 待决策者确认；P1 可为 `null` |
-| `model` | **issue #1088**：`runs.model` = **claim 时刻**属主 active FDE 绑定的主模型名快照（写入见 `model.md` §1.7）——答「**这次** run 用了哪个（claim 时刻）」，**不是** runner 回报的真值（runner 不回报，二者最多差 ≤15s 心跳窗口）。无绑定 / 脏绑定 / 迁移 0057 之前的历史行 ⇒ `null`（不是空串）。⚠ 与**会话** DTO 的 `model` 区分：会话那个是 **#1081 的读时派生值**（答「下一个 run 会用哪个」），**不随 `chat_sessions.model` 列被 0057 删除而消失**——列删了不等于 DTO 的 model 没了 |
+| `model` | **issue #1088**：`runs.model` = **claim 时刻**属主 active FDE 绑定的主模型名快照（写入见 `model.md` §1.7）——答「**这次** run 用了哪个（claim 时刻）」，**不是** runner 回报的真值（runner 不回报；差异**不是硬上限**——连续成功心跳时约一个心跳周期，心跳失败时 agentd 不刷新缓存 ⇒ 更久，启动超时还会 fail-open 用占位模型名）。无绑定 / 脏绑定 / 迁移 0057 之前的历史行 ⇒ `null`（不是空串）。⚠ 与**会话** DTO 的 `model` 区分：会话那个是 **#1081 的读时派生值**（答「下一个 run 会用哪个」），**不随 `chat_sessions.model` 列被 0057 删除而消失**——列删了不等于 DTO 的 model 没了 |
 
 ### 4.2 会话 CRUD
 
@@ -2336,7 +2336,7 @@ GET /api/sessions/:id/delegates/:childRunId?runId=<parentRunId>&tail=100
 
 ### 4.6 `GET /api/runs/:id`
 
-run 详情（Run 对象，§4.1）。用于查看已结束 run 的 `termination` / `usage` / `error`（如 `rate_limited`），以及审批卡片跳转。`model` 是 **claim 时刻的绑定名快照**（#1088，非 runner 回报真值，最多差 ≤15s；见 §4.1 Run 表与 `model.md` §1.7）。（例子自 erix-agent 0.33.0 起从 `checkpoint_failed` 换过来——那个码已不再产出，旧档案里仍有；见 §6.2。）
+run 详情（Run 对象，§4.1）。用于查看已结束 run 的 `termination` / `usage` / `error`（如 `rate_limited`），以及审批卡片跳转。`model` 是 **claim 时刻的绑定名快照**（#1088，非 runner 回报真值；差异不是硬上限，见 §4.1 Run 表与 `model.md` §1.7）。（例子自 erix-agent 0.33.0 起从 `checkpoint_failed` 换过来——那个码已不再产出，旧档案里仍有；见 §6.2。）
 
 ### 4.6a `GET /api/runs/:id/artifact`（issue #64 R1）
 

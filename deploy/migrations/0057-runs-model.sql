@@ -37,8 +37,10 @@
 --
 -- ⚠ 诚实度（必须在 model.md/portal.md 同步）：本列是「**claim 时刻的绑定名**」，**不是 runner 回报的真值**。
 --   runner（`worker.js`）算出的 modelName 只塞进引擎 config、不回报 portal ⇒ 真值在 portal 侧拿不到（那是 B 方案，
---   另议）。二者最多差 **≤15s**（心跳窗口 `ERIX_HEARTBEAT_MS = 15000`）：claim 与 runner 真正 RUN_START 之间若恰好
---   改了绑定，本列会落后一次心跳。选 claim 快照是在「runner 不回报」约束下、portal 侧唯一可得且与 runner 谓词同源的近似真值。
+--   另议）。二者的差异**不是硬上限**：连续成功心跳时约一个心跳周期（默认 `ERIX_HEARTBEAT_MS = 15000`），
+--   但**心跳失败时 agentd 不刷新缓存**（`state.llmModels` 只在心跳成功后更新，失败只记日志）⇒ 差异会更久；
+--   启动阶段心跳超时还会 fail-open 用占位 config 的模型名。所以本列是「claim 时刻 portal 侧能拿到的绑定名」，
+--   不是「runner 那一刻确实用了什么」的保证。选 claim 快照是在「runner 不回报」约束下、portal 侧唯一可得且与 runner 谓词同源的近似真值。
 --   与 #1081 派生值的分工：派生答「**下一个** run 会用哪个」，本列答「**这次** run 用了哪个（claim 时刻）」。
 --
 -- attempt > 1 重新 claim（租约过期重领）⇒ 覆盖为**最近一次执行**时的绑定名：语义是「这一列 = 这次 run 最近一次
