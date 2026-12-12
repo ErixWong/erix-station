@@ -397,23 +397,23 @@ Three endpoints, with the same auth as `GET /api/sessions/:id` (non-owner / none
 | `PUT` | `/api/sessions/:id/coach` | `{ enabled?: boolean, interval_ms?: number }` (either one alone is fine) | Same as `GET` |
 | `POST` | `/api/sessions/:id/coach/check` | `{}` | Same as `GET` (the verdict is written into the DTO; executed synchronously, server-side cap 30s, the internal verdict call times out at 20s) |
 
-- 没有 coach 行的会话：`GET` 返回 `{ enabled:false, state:'off', interval_ms:默认值, … }`（不建行）。
-- `PUT enabled:true`（首次）⇒ `INSERT` 行；`PUT enabled:true`（曾关过）⇒ 清 `disabled_reason`、`nudge_count` 归零、
-  **`nudged_day_count` 不清**（否则"关一下再开"就能绕过日上限）；`PUT enabled:false` ⇒ `disabled_reason='user_off'`、`nudge_count` 归零。
-- `state` 是**派生值**（§11），不是列。`next_check_at` = `最后 run 的 ended_at + 生效间隔`（无 run ⇒ `null`）。
-- **`POST .../check` 的闸门**：忽略**时间闸与退避**，但**必须过** §4.2 的 ①②③④⑤⑥⑧（用户/会话/容器/无活跃 run/无排队/有终态 run）
-  **与 ⑦ 单飞租约**，**并且过日上限**（⑩）——人手点的那次也计入 `nudge_count` 与 `nudged_day_count`：
-  否则"多点几次"就绕过退避与两道日上限，刹车全失效。
-- 错误码：复用 `validation_failed`（`interval_ms` 越界）、`run_in_progress`、`not_found`、`llm_not_configured`（409）；
-  **新增三个**：`coach_disabled`（409：未武装）、`coach_no_evidence`（409：还没有任何终态 run）、`coach_busy`（409：单飞租约被占）。
-- **`GET /api/sessions/:id` 的 DTO 加一个 `coach` 键**（与 `PUT` 响应同形）：`run_end` 之后前端本来就会
-  `refreshSession`（`portal/frontend/src/stores/workbench.ts:504`），**因此不需要新增 SSE 事件类型**——
-  SSE 白名单有对账测（`portal/test/event-surface-contract.test.js`），能不加就不加。
-  ⚠ 但 DONE/BLOCKED/escalated/user_stop/degraded 这些**自动关不产生新 run**，所以它们不会触发 `refreshSession`。
-  ⇒ 两档轮询，缺一 chip 就会说谎：
-  - **pill 处于 armed 态时每 60s 拉一次** `GET /api/sessions/:id/coach`（与倒计时的本地时钟同一个 tick；
-    关掉会话即停）。没有这一档，"12m 后"会在自动关之后一直挂在那里。
-  - **面板打开期间每 15s 拉一次**（面板是短命浮层，成本可忽略）；关掉面板即停。
+- For a session with no coach row, `GET` returns `{ enabled:false, state:'off', interval_ms:<default>, … }` (no row is created).
+- `PUT enabled:true` (the first time) ⇒ `INSERT` a row; `PUT enabled:true` (it was turned off before) ⇒ clear `disabled_reason`, reset `nudge_count` to zero,
+  **`nudged_day_count` is not cleared** (otherwise "turn it off and back on" would bypass the daily cap); `PUT enabled:false` ⇒ `disabled_reason='user_off'`, `nudge_count` reset to zero.
+- `state` is a **derived value** (§11), not a column. `next_check_at` = `ended_at of the last run + the effective interval` (no run ⇒ `null`).
+- **The gate on `POST .../check`**: it ignores **the time gate and the backoff**, but **must still pass** ①②③④⑤⑥⑧ of §4.2 (user / session / container / no active run / nothing queued / a terminal run exists)
+  **and ⑦ the single-flight lease**, **and it must pass the daily cap** (⑩) —— the check you click by hand also counts toward `nudge_count` and `nudged_day_count`:
+  otherwise "clicking it a few more times" would bypass the backoff and both daily caps, and every brake would fail.
+- Error codes: reuses `validation_failed` (`interval_ms` out of range), `run_in_progress`, `not_found`, `llm_not_configured` (409);
+  **three new ones**: `coach_disabled` (409: not armed), `coach_no_evidence` (409: there is no terminal run yet), `coach_busy` (409: the single-flight lease is taken).
+- **The DTO of `GET /api/sessions/:id` gains a `coach` key** (same shape as the `PUT` response): after `run_end` the frontend already
+  calls `refreshSession` (`portal/frontend/src/stores/workbench.ts:504`), **so no new SSE event type is needed** ——
+  The SSE allowlist has a reconciliation test (`portal/test/event-surface-contract.test.js`); what need not be added is not added.
+  ⚠ But DONE/BLOCKED/escalated/user_stop/degraded **close automatically without producing a new run**, so they never trigger `refreshSession`.
+  ⇒ two polling tiers; if either one is missing, the chip lies:
+  - **poll every 60s while the pill is in the armed state** `GET /api/sessions/:id/coach` (the same tick as the countdown's local clock;
+    it stops once the session is closed). Without this tier, "in 12m" would keep hanging there after the auto-close.
+  - **poll every 15s while the panel is open** (the panel is a short-lived overlay, its cost is negligible); it stops once the panel closes.
 
 ---
 
