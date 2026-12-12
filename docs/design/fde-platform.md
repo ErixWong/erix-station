@@ -187,19 +187,19 @@ The dev server inside the container **still listens** on ports (4000+), it is ju
 ### 6.4 Traefik 骨架（H-B，决策者 2026-09 定稿，issue #5）
 
 ```yaml
-# ===== 静态配置（traefik.yml / CLI args）=====
-# Traefik 跑 host 网络，独占 80/443，管理面全关
-api: false   # --api=false：FDE 能访问 Traefik，开着 dashboard/API 就是跳板（topology.md §6 第 1 条）
+# ===== static configuration (traefik.yml / CLI args) =====
+# Traefik runs on the host network, exclusively owns 80/443, admin fully off
+api: false   # --api=false: FDE can reach Traefik, so leaving dashboard/API on makes it a jump host (topology.md §6 item 1)
 entryPoints:
   websecure:
     address: ":443"
     http:
-      # 实测结论：aliasHeadersStrategy 必须挂在 entryPoints.websecure.http 下——
-      # 写成 entryPoints.websecure.aliasHeadersStrategy 会让 Traefik 直接启动失败（schema 校验报错）。
-      aliasHeadersStrategy: delete   # 防头别名伪造：X_FDE_Identity 之类别名头可绕过注入，
-                                     # Traefik 自身启动即告警（实测，topology.md §10 证据 9）
-      # public entryPoint 不信任 forwarded headers：不配 forwardedHeaders.insecure，
-      # 来源判定一律用 request remote address（见动态配置与下方「安全前提」注）。
+      # Measured conclusion: aliasHeadersStrategy must be placed under entryPoints.websecure.http --
+      # Writing it as entryPoints.websecure.aliasHeadersStrategy makes Traefik fail to start outright (schema validation error).
+      aliasHeadersStrategy: delete   # Prevent header-alias spoofing: alias headers such as X_FDE_Identity can bypass injection,
+                                     # Traefik itself warns at startup (measured, topology.md §10 evidence 9)
+      # the public entryPoint does not trust forwarded headers: do not configure forwardedHeaders.insecure,
+      # source determination always uses the request remote address (see the dynamic config and the "security premise" note below).
 ```
 
 ```yaml
