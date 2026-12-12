@@ -149,40 +149,40 @@ Architecture decisions already made (spec appendix A D1~D10 + topology D-1~D-10)
 
 ---
 
-## 3. DB 初始化与 migration 机制
+## 3. DB initialization and migration mechanism
 
-### 3.1 谁执行、怎么幂等
+### 3.1 who executes, and how it is idempotent
 
-> **P1 实际执行方（与 `deploy/db-init/00-init.sh` 对齐）**：P1 walking skeleton 下 baseline（`schema.sql`）与 `bootstrap.sql` 由 `station-db` **首次初始化**（空数据目录时，超级用户）完成一次。`00-init.sh` 顺序：① 应用 `schema.sql`（baseline）→ ② `ALTER ROLE ... PASSWORD` 设 `station_platform`/`station_portal` 口令（来自 600 权限 `deploy/.env`）→ ③ 回填 baseline 哨兵 checksum 为真实 `sha256(schema.sql)` → ④ 应用 `bootstrap.sql`（schema 授权 + 表/序列 ownership 归正到 `station_platform`）→ ⑤ 收紧跨库 CONNECT。**增量迁移由 portal 自己跑**：compose 显式置 `MIGRATE_ON_START: "1"`，portal 在监听端口前应用 `deploy/migrations/*.sql`（`station_platform`），故「部署了新版本但忘跑迁移 → 表缺失」不再可能（§3.1/§3.3）。
+> **the actual executor under P1 (aligned with `deploy/db-init/00-init.sh`)**: under the P1 walking skeleton, the baseline (`schema.sql`) and `bootstrap.sql` are completed once by `station-db` during **first initialization** (when the data directory is empty, as superuser). `00-init.sh` order: ① apply `schema.sql` (baseline) → ② `ALTER ROLE ... PASSWORD` to set the `station_platform`/`station_portal` passwords (from the 600-permission `deploy/.env`) → ③ backfill the baseline sentinel checksum to the real `sha256(schema.sql)` → ④ apply `bootstrap.sql` (schema grants + table/sequence ownership corrected to `station_platform`) → ⑤ tighten cross-database CONNECT. **Incremental migrations are run by portal itself**: compose explicitly sets `MIGRATE_ON_START: "1"`, portal applies `deploy/migrations/*.sql` (`station_platform`) before listening on the port, so "a new version was deployed but the migration was forgotten → missing tables" is no longer possible (§3.1/§3.3).
 >
-> **多实例部署（同一库多个 portal 副本）**：启动迁移是**单实例**约定——必须改为**外部一次性迁移 + 禁用启动迁移**：先在发布窗口跑一次 `node portal/src/cli.js migrate`（`MIGRATE_ON_START=0`，`station_platform` 身份），再以 `MIGRATE_ON_START=0`（compose override 覆盖本行，如 `docker-compose.multi.yml`）起全部实例。理由：迁移是发布动作，不是每实例启动动作——并发 DDL 无收益（哪怕 advisory lock 能串行化），且失败会拒启对应实例（§3.2），把发布风险放到启动路径上。
+> **multi-instance deployment (multiple portal replicas on the same database)**: startup migration is a **single-instance** convention — it must be changed to **a one-time external migration + disabling startup migration**: first run `node portal/src/cli.js migrate` once in the release window (`MIGRATE_ON_START=0`, as the `station_platform` identity), then start all instances with `MIGRATE_ON_START=0` (a compose override overriding this line, e.g. `docker-compose.multi.yml`). Reason: migration is a release action, not a per-instance startup action — concurrent DDL brings no benefit (even though an advisory lock can serialize it), and a failure will refuse to start the corresponding instance (§3.2), putting release risk on the startup path.
 >
-> **`MIGRATE_ON_START=1` 下每次启动都会重跑一次 `bootstrap.sql`**（`migrate()` 在增量之前以 `BOOTSTRAP_DATABASE_URL` 超级用户执行，自幂等）：即 portal 容器持有超级用户凭据并在每次启动兑底授权/ownership。这是启动迁移开启后的既有行为（db-init 首次初始化 + portal 启动兑底），也是多实例下更应关掉启动迁移的另一个理由（发布窗口一次性执行 vs N 个实例各跑一遍超级用户 DDL）。
+> **under `MIGRATE_ON_START=1`, every startup re-runs `bootstrap.sql` once** (`migrate()` runs it before the incrementals as the `BOOTSTRAP_DATABASE_URL` superuser, self-idempotent): namely the portal container holds the superuser credential and falls back on grants/ownership at every startup. This is the existing behavior once startup migration is enabled (db-init first initialization + portal startup fallback), and it is another reason why startup migration should even more be turned off under multi-instance (one-time execution in the release window vs N instances each running superuser DDL once).
 
-- **baseline = [`../data/schema.sql`](../data/schema.sql)**（可执行建表 DDL，单事务 `BEGIN;…COMMIT;`，**自包含**：开头幂等创建 `station_platform` / `station_portal` 两个角色，空库 `psql -f` 可单独执行，不依赖 bootstrap）。**baseline 自 P1 起冻结**：新增 schema 一律走 `deploy/migrations/` 增量（§3.3），不修改本文件（改则 checksum 失配）。
-- **migration runner**：`portal/src/migrate.js` 以 advisory lock 串行化，按序应用 baseline → bootstrap → `deploy/migrations/*.sql`（文件名升序），幂等、失败可恢复。**P1 compose 显式 `MIGRATE_ON_START: "1"`**（单实例：起栈即自动补迁移，避免「部署后忘跑迁移」）；当 `MIGRATE_ON_START=1` 时 portal 在**监听端口之前**跑迁移，迁移角色 `station_platform`（DDL），运行时角色 `station_portal`（DML 最小 GRANT）。**多实例部署须置 0 并外部跑迁移**（见本节首段注）。
-- **幂等**：新增 `schema_migrations` 表（`version text PK, checksum text, applied_at timestamptz DEFAULT now()`）。每个迁移文件在**单事务**内执行，成功后插入 `schema_migrations` 行；已存在的 `version` 跳过。`schema.sql` 作为 `version='0000_baseline'` 只在空库首次应用（已有 `schema_migrations` 则不再重放 baseline）。
-- **顺序**：baseline → `deploy/migrations/0001-*.sql` → `0002-*.sql` …（文件名编号升序）。每次新增 DDL 都写成新编号迁移文件，**不修改已应用的迁移**（改历史迁移会破坏 checksum 一致性）。
+- **baseline = [`../data/schema.sql`](../data/schema.sql)** (executable table-creation DDL, single transaction `BEGIN;…COMMIT;`, **self-contained**: at the top it idempotently creates the two roles `station_platform` / `station_portal`, on an empty database `psql -f` can run it standalone, does not depend on bootstrap). **the baseline is frozen since P1**: new schema always goes through `deploy/migrations/` increments (§3.3), do not modify this file (modifying it causes a checksum mismatch).
+- **migration runner**: `portal/src/migrate.js` serializes with an advisory lock, applies in order baseline → bootstrap → `deploy/migrations/*.sql` (ascending file-name order), idempotent, recoverable on failure. **P1 compose explicitly `MIGRATE_ON_START: "1"`** (single instance: bringing up the stack auto-completes migrations, avoiding "forgot to run migrations after deploying"); when `MIGRATE_ON_START=1` portal runs migrations **before listening on the port**, migration role `station_platform` (DDL), runtime role `station_portal` (DML minimal GRANT). **multi-instance deployment must set it to 0 and run migrations externally** (see the note at the head of this section).
+- **idempotence**: adds a new `schema_migrations` table (`version text PK, checksum text, applied_at timestamptz DEFAULT now()`). Each migration file runs in a **single transaction**, and inserts a `schema_migrations` row on success; an existing `version` is skipped. `schema.sql` runs as `version='0000_baseline'` only on the first application to an empty database (if `schema_migrations` already exists, the baseline is not replayed).
+- **order**: baseline → `deploy/migrations/0001-*.sql` → `0002-*.sql` … (ascending file-name number). Each new DDL is written as a new-numbered migration file, **do not modify already-applied migrations** (changing a historical migration breaks checksum consistency).
 
-### 3.2 失败与回滚
+### 3.2 failure and roll back
 
-- 每个迁移在 Postgres **单事务**内执行（DDL 在 PG 中事务性）→ 失败整体回滚该迁移，`schema_migrations` 不写该行，**不产生半套 schema**。
-- 迁移失败 → portal **拒绝启动**（不进入 unhealthy 的假就绪），`/api/health` 返回 503 + 明确错误码 `migration_failed`（§8 readiness）。
-- 迁移文件带 `checksum`：已应用迁移的文件内容被改动 → checksum 失配 → 拒绝启动 + 告警（防「改历史」）。
-- **反向对账（台账 → 本地文件）只 warn、不拒启**：`schema_migrations` 里有而 `deploy/migrations/`
-  没有的 version（典型成因：迁移**换号**，如 `0039-platform-prompts` → `0040-platform-prompts`）
-  ⇒ 启动时**点名那些 version**。已部署库不能回改（迁移历史是事实），所以这是运维线索而不是
-  正确性闸；代价是那条孤儿的 checksum 从此不再被校验。判据：`portal/test/migrate.test.js`（R10，
-  无 PG 也能跑）；台账与本地一致时**不许发 warn**（否则报警会被默成噪声）。
-- **数据迁移**（有损/大表 rewrite）必须显式 `SET lock_timeout` + 幂等（`IF NOT EXISTS` 等），遵循 env §11.2 的 `statement_timeout`/`lock_timeout` 基线；超时则回滚重试，不硬等锁。
+- Each migration runs inside a Postgres **single transaction** (DDL is transactional in PG) → on failure the entire migration is rolled back, `schema_migrations` does not write that row, **no half-applied schema is produced**.
+- migration failure → portal **refuses to start** (it does not enter an unhealthy false readiness), `/api/health` returns 503 + an explicit error code `migration_failed` (§8 readiness).
+- Migration files carry a `checksum`: if an applied migration's file content is changed → checksum mismatch → refuse to start + alert (guards against "editing history").
+- **reverse reconciliation (ledger → local files) only warns, does not refuse to start**: a `version` that is in
+  `schema_migrations` but not in `deploy/migrations/` (typical cause: a migration **renumbered**, e.g. `0039-platform-prompts` → `0040-platform-prompts`)
+  ⇒ **name those versions at startup**. An already-deployed database cannot be rewound (the migration history is a
+  fact), so this is an ops clue rather than a correctness gate; the cost is that the orphan's checksum is no longer validated thereafter. Criterion: `portal/test/migrate.test.js` (R10,
+  runs without PG); when the ledger and local files agree **no warn may be emitted** (otherwise the alert gets silenced into noise).
+- **data migrations** (lossy / large-table rewrite) must explicitly `SET lock_timeout` + be idempotent (`IF NOT EXISTS`, etc.), following the `statement_timeout`/`lock_timeout` baseline of env §11.2; on timeout roll back and retry, do not hard-wait on locks.
 
-### 3.3 `docs/data/schema.sql` 的应用方式
+### 3.3 how `docs/data/schema.sql` is applied
 
-- **baseline 自 P1 冻结**：`schema.sql` 只包含 P1 已定稿的表。自 `0001` 起的所有 schema 演进**只**写入 `deploy/migrations/`（增量生效，见 §3.1）；不得回写 baseline（会改变 `0000_baseline` 的 checksum → runner 拒绝启动，§3.2）。即：新表/新列出现在 baseline 里就是 bug。
-- **空库**：P1 由 `deploy/db-init/00-init.sh`（超级用户）执行，顺序见 §3.1；也可手动以超级用户 `psql -f docs/data/schema.sql`（自包含：开头幂等创建角色 → 建表 → 落 `0000_baseline` → 授最小 DML GRANT），记录 `0000_baseline`。
-- **生产/P1**：baseline 由 db-init 超级用户完成；随后 `bootstrap.sql` 做 schema 级授权 + 表/序列 ownership 归正到 `station_platform` + 角色属性兑底（超级用户，可重复执行）；增量迁移以 `station_platform`（`MIGRATE_DATABASE_URL`）跑——目前已有 `0001-idempotency-keys.sql`（写操作幂等台账 `idempotency_keys`，portal.md §1.4），**由 portal 启动时自动应用**（compose `MIGRATE_ON_START: "1"`，监听端口前；多实例部署改外部跑，见 §3.1）。迁移文件由 portal 镜像 `COPY deploy/migrations/` 带进容器（`/app/deploy/migrations`）。
-- **已有库**：不重放 baseline；只按 `deploy/migrations/` 顺序补增量。
-- schema.sql 由文档→`deploy/` 的**生成/拷贝步骤**保持同步（schema.sql 是真相，`deploy/` 的 baseline 副本是部署产物；若将来拆分，以 `docs/data/schema.sql` 为准）。
+- **baseline frozen since P1**: `schema.sql` contains only the tables that are final under P1. All schema evolution since `0001` is written **only** into `deploy/migrations/` (takes effect incrementally, see §3.1); do not write back into the baseline (it would change the checksum of `0000_baseline` → the runner refuses to start, §3.2). That is: a new table/new column appearing in the baseline is a bug.
+- **empty database**: under P1 executed by `deploy/db-init/00-init.sh` (superuser), order see §3.1; you can also manually run as superuser `psql -f docs/data/schema.sql` (self-contained: at the top idempotently create roles → create tables → land `0000_baseline` → grant the minimal DML GRANT), recording `0000_baseline`.
+- **production/P1**: the baseline is completed by the db-init superuser; then `bootstrap.sql` does schema-level grants + table/sequence ownership corrected to `station_platform` + role-attribute fallback (superuser, repeatable); incremental migrations run as `station_platform` (`MIGRATE_DATABASE_URL`) — currently there is already `0001-idempotency-keys.sql` (the write-operation idempotency ledger `idempotency_keys`, portal.md §1.4), **applied automatically when portal starts** (compose `MIGRATE_ON_START: "1"`, before listening on the port; multi-instance deployment switches to running externally, see §3.1). Migration files are carried into the container by the portal image's `COPY deploy/migrations/` (`/app/deploy/migrations`).
+- **existing database**: do not replay the baseline; only apply increments in `deploy/migrations/` order.
+- schema.sql is kept in sync by the doc→`deploy/` **generation/copy step** (schema.sql is the source of truth, the baseline copy in `deploy/` is a deployment artifact; if it is split in the future, `docs/data/schema.sql` is authoritative).
 
 ---
 
