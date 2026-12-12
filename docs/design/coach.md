@@ -95,40 +95,40 @@ CREATE TABLE session_coach (
   session_id       uuid PRIMARY KEY REFERENCES chat_sessions (id) ON DELETE CASCADE,
   enabled          boolean NOT NULL,
   interval_ms      integer NOT NULL DEFAULT 1200000
-                   CHECK (interval_ms BETWEEN 300000 AND 14400000),   -- 5 分钟 … 4 小时
-  nudge_count      integer NOT NULL DEFAULT 0,                      -- 连续 CONTINUE 计数（退避与升级都用它）
-  fail_count       integer NOT NULL DEFAULT 0,                      -- 连续"判定/投递失败"计数（§5.5）
-  ticked_at        timestamptz,                                     -- 调度水位线：循环最后一次**评估**这个会话（无论结果）
-  checked_at       timestamptz,                                     -- 判定水位线：最后一次**成功判定**
-  nudged_at        timestamptz,                                     -- 最后一次真的投了督促
-  judging_at       timestamptz,                                     -- 单飞租约：正在判定（TTL 5 分钟，§4.4）
-  nudged_day       date,                                            -- 日上限的桶：`(now() AT TIME ZONE 'Asia/Shanghai')::date`
-  nudged_day_count integer NOT NULL DEFAULT 0,                      -- 该会话当日**已投递**次数
+                   CHECK (interval_ms BETWEEN 300000 AND 14400000),   -- 5 minutes … 4 hours
+  nudge_count      integer NOT NULL DEFAULT 0,                      -- consecutive CONTINUE count (both backoff and escalation use it)
+  fail_count       integer NOT NULL DEFAULT 0,                      -- consecutive "verdict/delivery failure" count (§5.5)
+  ticked_at        timestamptz,                                     -- the scheduling watermark: the last time the loop **evaluated** this session (regardless of the outcome)
+  checked_at       timestamptz,                                     -- the verdict watermark: the last **successful verdict**
+  nudged_at        timestamptz,                                     -- the last time a nudge was actually posted
+  judging_at       timestamptz,                                     -- single-flight lease: currently judging (TTL 5 minutes, §4.4)
+  nudged_day       date,                                            -- the daily-cap bucket: `(now() AT TIME ZONE 'Asia/Shanghai')::date`
+  nudged_day_count integer NOT NULL DEFAULT 0,                      -- the number of nudges **already posted** for this session that day
   last_verdict     text CHECK (last_verdict IN ('done','continue','blocked','unclassified')),
-  last_advice      text,                                            -- 判定给的那一句（≤500 字）
-  last_error       text,                                            -- 失败的一句话（面板可见，不许静默）
+  last_advice      text,                                            -- the one sentence the verdict gives (≤500 chars)
+  last_error       text,                                            -- the one sentence about the failure (visible on the panel, no silencing allowed)
   disabled_reason  text CHECK (disabled_reason IN
                      ('user_off','done','blocked','escalated','user_stop','degraded','archived')),
   created_at       timestamptz NOT NULL DEFAULT now(),
   updated_at       timestamptz NOT NULL DEFAULT now(),
-  -- 行只在"开过"之后存在 ⇒ 关着必有原因；开着必无原因。两个方向都能表达，且初始态不可表示。
+  -- rows exist only after "having been opened" ⇒ if off there must be a reason; if on there must be none. Both directions are expressible, and the initial state is inexpressible.
   CHECK ((enabled) = (disabled_reason IS NULL))
 );
 CREATE INDEX session_coach_enabled_idx ON session_coach (enabled) WHERE enabled;
 ```
 
-字段纪律：
+Field discipline:
 
-- **`ticked_at` 与 `checked_at` 是两件事**：前者是"循环最近一次看过它"（**每拍都写**，含被闸门挡下的拍），
-  后者是"最近一次真的判出结果"（只在判定成功后写，`09` §1.1 的顺序红线：先求值成功、再推进水位线）。
-  **健康判定看 `ticked_at`**（`now - ticked_at > 3 × 60s` ⇒ 循环没在跑），**不看 `checked_at`**——
-  否则一个正常等 20 分钟的会话会被误报成"判定挂了"。
-- **间隔闸用的是 `runs.ended_at`，不是任何一个 coach 时间戳**："距上次真的停下多久"是会话的事实。
-- **日上限靠 `nudged_day` / `nudged_day_count` 自己记**：不去数 `runs`——`trigger_kind='synthetic'` 的 run 里
-  既有宏任务、审查 run，也有教练督促，数不出归属；`macro_runs` 那本账只记宏。
-  跨日归零与自增**在一条 UPDATE 里**：`nudged_day_count = CASE WHEN nudged_day = $today THEN nudged_day_count + 1 ELSE 1 END, nudged_day = $today`。
-- **`fail_count` 是"连续失败"**：任何一次成功判定（含 DONE/BLOCKED）归零。
-- 不进 `chat_sessions`：baseline 冻结（`deploy/migrations/README.md:7-9`），且这一行是**可选状态**，不是会话的固有属性。
+- **`ticked_at` and `checked_at` are two different things**: the former is "the last time the loop looked at it" (**written every tick**, including ticks blocked by the gate),
+  the latter is "the last time it really produced a verdict" (written only after a verdict succeeds, `09` §1.1's ordering red line: evaluate successfully first, then advance the watermark).
+  **health is judged by `ticked_at`** (`now - ticked_at > 3 × 60s` ⇒ the loop is not running), **not by `checked_at`** ——
+  otherwise a session normally waiting 20 minutes would be falsely reported as "the verdict is broken".
+- **the interval gate uses `runs.ended_at`, not any coach timestamp**: "how long since it last really stopped" is a fact about the session.
+- **the daily cap is recorded by `nudged_day` / `nudged_day_count` themselves**: rather than counting `runs` —— among the runs with `trigger_kind='synthetic'`
+  there are macro tasks, review runs, and coach nudges alike, so the ownership cannot be counted; the `macro_runs` ledger only records macros.
+  the cross-day reset-to-zero and the increment happen **in a single UPDATE**: `nudged_day_count = CASE WHEN nudged_day = $today THEN nudged_day_count + 1 ELSE 1 END, nudged_day = $today`.
+- **`fail_count` is "consecutive failures"**: any successful verdict (including DONE/BLOCKED) resets it to zero.
+- it does not go into `chat_sessions`: the baseline is frozen (`deploy/migrations/README.md:7-9`), and this row is **optional state**, not an inherent property of the session.
 
 ---
 
