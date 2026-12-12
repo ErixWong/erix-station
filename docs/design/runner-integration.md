@@ -273,7 +273,7 @@ agentd                          portal
 
 ### 4.3 Downstream channel: `GET /api/internal/stream` (SSE)
 
-Kept open continuously (initiated and held by the container, outbound); on disconnect, reconnect with exponential backoff (1s→2s→5s→10s→30s capped). Event type table:
+Kept open continuously; on disconnect, reconnect with exponential backoff (1s→2s→5s→10s→30s capped). Event type table:
 
 | `event:` | Fields | Semantics | agentd action |
 |---|---|---|---|
