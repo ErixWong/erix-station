@@ -748,27 +748,27 @@ Response `200`:
 
 **The four user DTO paths have identical key sets (#472 slice A, not a coincidence but a convention)**: `POST /api/auth/login` (passphrase pass-through), `POST /api/auth/login/totp`, the second step of the email code, and this endpoint; the `user` objects handed out by the four places are produced by **one and the same constructor** (`toSessionUser` in `portal/src/auth.js`). Reason: the SPA's `login()` / `submitEmailCode()` store **the `user` from the login response** straight into the store and **do not re-fetch `/api/me`** ⇒ adding fields only to this endpoint would leave the new key absent during "that whole just-logged-in session" (the button does not appear until a full page reload). The only extra key that is allowed is this endpoint's `must_change_password` (**session state**, not user state), consumed by §2.11a's restricted-session gate.
 
-### 2.6b `PATCH /api/me/locale`（#828 P1：本人改账号级语言偏好）
+### 2.6b `PATCH /api/me/locale` (#828 P1: the user changes their own account-level language preference)
 
-会话认证。写 `users.locale`（迁移 `0048`，`VARCHAR(8)`，可空）；**服务端不查库定语言**，这里只是把跨设备真相落库，前端拿到响应后**同时**写 cookie + `localStorage`（调用失败**不打断**界面切换）。
+Session authentication. Writes `users.locale` (migration `0048`, `VARCHAR(8)`, nullable); **the server side does not query the database to decide the language**, this only lands the cross-device truth in the database, and after the frontend gets the response it writes cookie + `localStorage` **at the same time** (a failed call **does not interrupt** the UI switch).
 
-请求：
+Request:
 
 ```json
 { "locale": "zh-CN" }
 ```
 
-| 请求字段 | 必填 | 说明 |
+| Request field | Required | Description |
 |---|---|---|
-| `locale` | 是（值可为 `null`）| `'zh-CN'` \| `'en'` \| `null`（`null` = 清掉账号级记忆 = 跟随浏览器）。**写侧白名单归一**（`db.js#normalizeUserLocale`）：`en-US`/`en-GB`→`en`、`zh`/`zh-Hans`/`zh_CN`→`zh-CN`、空串→`null`；其余（`fr`、数字、对象）⇒ `400 validation_failed` + `details.field='locale'`。**不引入第三个「自动」哨兵**：跟随浏览器就是 `null`。缺 `locale` 键 ⇒ 同样 `400`（`details.field='locale'`）。错误文案走 #803 双语（cookie / `Accept-Language` 判为 `en` 时出英文）|
+| `locale` | yes (the value may be `null`)| `'zh-CN'` \| `'en'` \| `null` (`null` = clear the account-level memory = follow the browser). **Write-side allowlist normalization** (`db.js#normalizeUserLocale`): `en-US`/`en-GB`→`en`, `zh`/`zh-Hans`/`zh_CN`→`zh-CN`, empty string→`null`; anything else (`fr`, a number, an object) ⇒ `400 validation_failed` + `details.field='locale'`. **No third "auto" sentinel is introduced**: following the browser is exactly `null`. A missing `locale` key ⇒ the same `400` (`details.field='locale'`). The error text follows the #803 bilingual rule (English is emitted when cookie / `Accept-Language` judge it as `en`) |
 
-响应 `200`（回**归一化后**的落库值；写 `null` 时回 `{"locale": null}`）：
+Response `200` (returns the **normalized** value that was persisted; writing `null` returns `{"locale": null}`):
 
 ```json
 { "locale": "zh-CN" }
 ```
 
-> **为什么不查库定语言**：库是「跨设备的真相」、cookie 是「每次请求的载体」。登录后由前端把库里那个值灌进 cookie，此后**浏览器**每个请求服务端仍按 cookie → `Accept-Language` → `zh-CN` 谈判（§0.1 读侧不变），不必每请求查 `users`。**这一约定只管浏览器路径**：内部通道（`/api/internal/*`，#853）是例外——它没有 cookie、runner 也不发 `Accept-Language`，语言取自容器属主的 `users.locale`。本端点**不在** §2.11a 受限会话放行清单内（欠改密的会话先不改语言）。
+> **Why the language is not decided by querying the database**: the database is "the cross-device truth" and the cookie is "the carrier of each request". After login the frontend pours the value stored in the database into the cookie, and from then on the server side still negotiates **every browser** request by cookie → `Accept-Language` → `zh-CN` (§0.1, the read side is unchanged), with no need to query `users` on every request. **This convention governs only the browser path**: the internal channel (`/api/internal/*`, #853) is the exception —— there is no cookie there and the runner sends no `Accept-Language` either, so the language is taken from the container owner's `users.locale`. This endpoint is **not** in §2.11a's restricted-session allowlist (a session that still owes a passphrase change does not change the language for now).
 
 ### 2.6a `POST /api/me/password`（#255：本人自助改密，受限会话的出口）
 
