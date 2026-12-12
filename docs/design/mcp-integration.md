@@ -404,38 +404,38 @@ idle ──list/call needs metadata or a call──▶ starting ──handshake 
   `/tmp/erix-mcp/<runId>-<rand>.txt` (inside the container, not into the user project), the path is given in the result.
 - `tool_result` additionally carries `server` / `tool` fields (so the UI can show the source).
 
-### 6.8 收尾与进程组（审计必修 7）
+### 6.8 Teardown and the process group (audit must-fix 7)
 
-> ⚠ **本节只适用于形态①（run 内）**：进程组由 worker spawn、agentd 回收。形态③ 的 hub 进程由 **portal 自己所有并负责回收**（`mcp-hub.js` 的 `killChild`/`process.on('exit')`），**不要**把 `reap(key)` 读成两者共享的所有权机制。
+> ⚠ **this section applies only to form ① (within a run)**: the process group is spawned by the worker and reaped by agentd. Form ③'s hub process is **owned by portal itself, which is responsible for reaping it** (`killChild`/`process.on('exit')` in `mcp-hub.js`); do **not** read `reap(key)` as a shared ownership mechanism between the two.
 
-- worker 收尾 `finally`：`pool.closeAll()` —— `stdin.end()` → `SIGTERM`（组）→ 200 ms → `SIGKILL`（组）。
-- **但 `finally` 覆盖不到 watchdog 的 SIGKILL**（`agentd.js:1027-1030` 已有同款教训）⇒ 必须复用
-  #288 的机制：worker 在 spawn 时发 `MSG.MCP_PROCESS {phase:'spawn', pgid, name}`、退出时发
-  `{phase:'exit', pgid}`；agentd 维护 `ctx.childPgids`（与 shell 的 `shellPgids` 并列，或合并为
-  `childPgids`），在**每一条** worker 终止路径（正常退出 / abort / watchdog / lease_lost）上补杀。
-- 判据（真机）：`pgrep -f <mock-mcp>` = 0（正常收尾 + 被 watchdog 杀两种路径都要验）。
+- worker teardown `finally`: `pool.closeAll()` —— `stdin.end()` → `SIGTERM` (group) → 200 ms → `SIGKILL` (group).
+- **but `finally` cannot cover the watchdog's SIGKILL** (`agentd.js:1027-1030` already holds the same lesson) ⇒ must reuse
+  the #288 mechanism: the worker sends `MSG.MCP_PROCESS {phase:'spawn', pgid, name}` at spawn and sends
+  `{phase:'exit', pgid}`; agentd maintains `ctx.childPgids` (alongside the shell's `shellPgids`, or merged into
+  `childPgids`), and kill on **every** worker termination path (normal exit / abort / watchdog / lease_lost).
+- the criterion (on real hardware): `pgrep -f <mock-mcp>` = 0 (both paths, normal teardown and killed by the watchdog, must be verified).
 
 ---
 
-## 6.9 运行时契约（MCP runtime，薄）
+## 6.9 The runtime contract (MCP runtime, thin)
 
-> 这一节是**裁决**，不是建议：运行时的职责边界就到这里，**不做**调度/配额/多租户策略。
-> 用户口径：「MCP 运行时其实不用管那么多，**能注入的注入就好**」+「MCP 进程应该独立运行，应该有个 MCP 模块」。
-> 现实现：`portal/src/mcp-hub.js`（形态③）、`runner/lib/mcp-client.js`（形态①②）。
+> this section is a **ruling**, not a suggestion: the runtime's responsibility boundary ends here, it **does not do** scheduling/quota/multi-tenancy policy.
+> the user's stance: "the MCP runtime doesn't actually need to manage that much, **just inject what can be injected**" + "the MCP process should run independently, there should be an MCP module".
+> current implementation: `portal/src/mcp-hub.js` (form ③), `runner/lib/mcp-client.js` (forms ①②).
 
-### 6.9.1 五个动词（对外只有这五个）
+### 6.9.1 The five verbs (these five are the only ones exposed)
 
-| 动词 | 语义 | 输入 | 输出 |
+| verb | semantics | input | output |
 |---|---|---|---|
-| `ensure(key, spec)` | 懒启动；已 `ready` 直接复用（**握手 `initialize` 在它内部完成**） | `key` + `spec`（§6.9.2） | `ready` 或抛结构化错误 |
-| `callTool(key, tool, args)` | 转发 `tools/call`，**永不重试**（可能已执行） | key + 工具名 + 参数 | 上游 `result` 原样 |
-| `listTools(key)` | 转发 `tools/list` | key | `[{name, description, inputSchema?}]` |
-| `reap(key)` | 整组回收（`detached:true` ⇒ 杀**进程组**，不是杀 pid） | key | — |
-| `status()` | 状态与最近错误码，**读不触发启动** | — | `{key, state, lastErrorCode, lastSeenAt}` |
+| `ensure(key, spec)` | lazy start; if already `ready`, reuse directly (**the `initialize` handshake completes inside it**) | `key` + `spec` (§6.9.2) | `ready` or throws a structured error |
+| `callTool(key, tool, args)` | forward `tools/call`, **never retries** (may have already executed) | key + tool name + args | upstream `result` verbatim |
+| `listTools(key)` | forward `tools/list` | key | `[{name, description, inputSchema?}]` |
+| `reap(key)` | reap the whole group (`detached:true` ⇒ kills **the process group**, not the pid) | key | — |
+| `status()` | the state and the most recent error code, **a read does not trigger startup** | — | `{key, state, lastErrorCode, lastSeenAt}` |
 
-- **重试口径（现状，别写成承诺）**：`tools/call` 一律不重试；`initialize`/`tools/list` **当前实现也不重试**（`mcp-hub.js`）。契约允许有限重试，但**改不改是另一件事**，别在文档里假设它已经有。
-- **状态词（与 §6.4 的映射）**：hub 用 `idle | starting | ready | failed | closed`；§6.4 的 `error` / 熔断（`fused`）是**形态① run 内**的词。两者不是同一套：形态① 熔断到 run 结束，形态③ 失败即整组回收、下次调用再起。文档不要混用。
-- 五个动词是**运行时内部语义边界，不是新增的 HTTP/IPC 端点**。
+- **the retry rule (as-is, don't write it as a promise)**: `tools/call` never retries; `initialize`/`tools/list` **the current implementation does not retry them either** (`mcp-hub.js`). The contract permits limited retries, but **whether to change that is another matter**, don't assume in the doc that it already does.
+- **state words (mapping to §6.4)**: hub uses `idle | starting | ready | failed | closed`; §6.4's `error` / fuse (`fused`) are **form ① within a run** words. They are not the same set: form ① fuses until the run ends, form ③ reaps the whole group on failure and restarts on the next call. Don't mix them in the doc.
+- the five verbs are **the runtime's internal semantic boundary, not newly added HTTP/IPC endpoints**.
 
 ### 6.9.2 spec：按形态分开，别混成一张表
 
