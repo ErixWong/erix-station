@@ -336,25 +336,25 @@ In the criteria, "whether TOTP is workable" = **a key has been bound** (`users.t
 - The passphrase pass-through when not enabled **is not silent**: the startup log prints one `level:'warn'` line (`[auth] email verification code disabled (mail settings unavailable or MAIL_TRANSPORT=disabled); accounts without TOTP log in with password only`), and the `method` of the successful-login audit is written as `password_direct_no_second_factor` (not the blanket `password_direct`)——"this layer did no second factor" can be found in both the log and the audit.
 - `details.method` of `auth.login_success` is a **four-value enum** (ops uses it to tell "which second factor was taken"): `password_direct_no_second_factor` (passphrase pass-through) / `totp` (TOTP passed) / `email_code` (email code passed and **the account has no** TOTP) / **`email_code_alt`** (new in #449: email code passed, but **the account also has TOTP** ⇒ the user deliberately took the weaker of the two). The OR semantics make "the second-factor strength = the weaker of the two", which is not a bug (it is the decision-maker's choice), but it **must be auditable**.
 
-请求：
+Request:
 
 ```json
 { "login": "alice", "password": "••••••••" }
 ```
 
-响应 `200`（口令正确**且已注册 TOTP**，进入第二步；**此时尚未登录**）：
+Response `200` (the passphrase is correct **and TOTP is enrolled**, proceed to step two; **not logged in yet at this point**):
 
 ```json
 { "status": "totp_required", "pending_token": "pt_9f2c...", "expires_in": 120 }
 ```
 
-| 字段 | 说明 |
+| Field | Description |
 |---|---|
-| `pending_token` | 一次性、短期（默认 120s，`PENDING_TOKEN_TTL_SECONDS` 可配）有效的待决令牌，仅可用于 `/api/auth/login/totp`；服务端只存其 `sha256` |
+| `pending_token` | a one-time, short-lived (default 120s, configurable via `PENDING_TOKEN_TTL_SECONDS`) pending token, usable only for `/api/auth/login/totp`; the server stores only its `sha256` |
 
-> 本响应**不带** `password_change_required`（#255）：`totp_required` 时尚未登录、不发 cookie，谈不上「受限会话」；这一位在第二步的成功响应里给（§2.3）。
+> This response does **not carry** `password_change_required` (#255): at `totp_required` the user is not logged in yet and no cookie is issued, so there is no such thing as "the restricted session"; this bit is given in the success response of step two (§2.3).
 
-响应 `200`（**未注册 TOTP 的账号**：口令直通，**此时已登录**）：
+Response `200` (**an account with TOTP not enrolled**: passphrase pass-through, **logged in at this point**):
 
 ```json
 {
@@ -364,30 +364,30 @@ In the criteria, "whether TOTP is workable" = **a key has been bound** (`users.t
 }
 ```
 
-同时下发 session cookie（属性见 §2.5）；**无 `pending_token`**，无需（也无法）再调 `/api/auth/login/totp`。
+It also issues the session cookie (attributes in §2.5); **no `pending_token`**, there is no need (nor a way) to call `/api/auth/login/totp` again.
 
-响应 `200`（**口令正确、未注册 TOTP、邮件通道已启用、账号有邮箱**：进入邮箱验证码第二步；**此时尚未登录**）：
+Response `200` (**the passphrase is correct, TOTP not enrolled, the email channel is enabled, and the account has an email**: proceed to the email-code step two; **not logged in yet at this point**):
 
 ```json
 { "status": "email_code_required", "pending_token": "pt_9f2c...", "expires_in": 600, "email_hint": "a***@e***.com", "email_code_ttl_seconds": 600 }
 ```
 
-同一账号**窗口内重复口令步**（≤ `EMAIL_CODE_RESEND_COOLDOWN_SECONDS`，默认 60s）的形状（#737）：**不铸新码、不发信**，把用户手里那一封的码挂到本次新建的 `pending_token` 上（复制 `code_hash`；`expires_at` 与 `attempts` 随码走，**不随新 pending 续命/刷新**）：
+The shape of **a repeated passphrase step within the window** for the same account (≤ `EMAIL_CODE_RESEND_COOLDOWN_SECONDS`, default 60s) (#737): **no new code is minted and no mail is sent**; the code of the one mail the user already has is attached to the `pending_token` newly created this time (copies `code_hash`; `expires_at` and `attempts` travel with the code, **they are not extended or refreshed by the new pending**):
 
 ```json
 { "status": "email_code_required", "pending_token": "pt_7ab4...", "expires_in": 600, "email_hint": "a***@e***.com", "email_code_ttl_seconds": 600, "email_reused": true, "resend_after": 60 }
 ```
 
-| 字段 | 说明 |
+| Field | Description |
 |---|---|
-| `pending_token` | 一次性待决令牌，仅可用于 §2.3a/§2.3b；服务端只存其 `sha256`（`login_pending.token_hash`） |
-| `expires_in` | 该令牌的实际有效期（秒）= `max(PENDING_TOKEN_TTL_SECONDS, EMAIL_CODE_TTL_SECONDS)`，默认 `600`。**为什么不直接用 120**：码的有效期是 600s，令牌 120s 就会让「码还没过期、令牌先死」成为常态，这个字段也就成了谎 |
-| `email_hint` | 脱敏收件人：本地部分保留首字符 + `***`；域名首段保留首字符 + `***`，TLD 及后续标签原样 ⇒ `alice@example.com` → `a***@e***.com`。**只用于「发到哪个邮箱了」的确认**，不含完整地址 |
-| `email_code_ttl_seconds` | **码**的有效期（秒）= `EMAIL_CODE_TTL_SECONDS`（默认 `600`）。登录页据此渲染「验证码 N 分钟内有效」——**客户端不得写死 10 分钟**，配置一改就是一句谎；与 `expires_in`（**令牌**有效期）不是同一个数，不要互相顶替 |
-| `email_reused` | **可选**，仅 `true` 时出现（#737）：窗口内重复口令步 ⇒ **复用已发的码、本次不发新信**（旧邮件里的明文码在新 `pending_token` 上仍能过 §2.3a）。**缺席 = 本次真发了一封**（用缺席表达，与 `email_sent`/`email_deferred` 同族口径）；复用不占 `email:<ip>` 发信限流配额 |
-| `resend_after` | 仅随 `email_reused: true` 出现：下一次允许**真正重发**（§2.3b）的秒数 = `EMAIL_CODE_RESEND_COOLDOWN_SECONDS`（默认 `60`）；与 §2.3b 响应里的 `resend_after` **同名同义** |
+| `pending_token` | a one-time pending token, usable only for §2.3a/§2.3b; the server stores only its `sha256` (`login_pending.token_hash`) |
+| `expires_in` | the actual validity of the token (seconds) = `max(PENDING_TOKEN_TTL_SECONDS, EMAIL_CODE_TTL_SECONDS)`, default `600`. **Why not just use 120**: the code is valid for 600s, a 120s token would make "the code has not expired yet but the token dies first" the norm, and this field would become a lie |
+| `email_hint` | the masked recipient: the local part keeps its first character + `***`; the first domain label keeps its first character + `***`, the TLD and later labels stay as-is ⇒ `alice@example.com` → `a***@e***.com`. **Used only to confirm "which mailbox it was sent to"**, does not contain the full address |
+| `email_code_ttl_seconds` | the validity of **the code** (seconds) = `EMAIL_CODE_TTL_SECONDS` (default `600`). The login page renders "the verification code is valid for N minutes" from it——**the client must not hardcode 10 minutes**; once the config changes that becomes a lie; it is not the same number as `expires_in` (the validity of **the token**), do not substitute one for the other |
+| `email_reused` | **optional**, appears only when `true` (#737): a repeated passphrase step within the window ⇒ **reuses the code already sent, sends no new mail this time** (the plaintext code in the old email still passes §2.3a on the new `pending_token`). **Absence = this time a mail really went out** (expressed by absence, in the same family of terms as `email_sent`/`email_deferred`); reuse does not consume the `email:<ip>` send-rate-limit quota |
+| `resend_after` | appears only alongside `email_reused: true`: the seconds until the next **true resend** (§2.3b) is allowed = `EMAIL_CODE_RESEND_COOLDOWN_SECONDS` (default `60`); **same name, same meaning** as the `resend_after` in the §2.3b response |
 
-> 本响应同样**不带** `password_change_required`（#255）：还没发 cookie，谈不上受限会话；这一位在 §2.3a 的成功响应里给。
+> This response likewise does **not carry** `password_change_required` (#255): no cookie has been issued yet, so there is no such thing as the restricted session; this bit is given in the success response of §2.3a.
 
 响应 `200`（**#449 二选一：已注册 TOTP + 开关开 + 有邮箱**，进入可选的第二步；**此时尚未登录**）：
 
