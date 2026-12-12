@@ -372,43 +372,43 @@ Three users pre-created in the image: `erix`(1000) / `erix-agentd`(1001) / `erix
 
 ---
 
-## 7. P1 范围声明（包含 / 不包含 + 未包含项部署方式）
+## 7. P1 scope declaration (included / not included + how not-included items are deployed)
 
-> 与规格 §15 分期计划一致；此处把「部署方式」落到 compose/创建契约层面。
+> Consistent with the phasing plan in spec §15; here the "how it is deployed" is brought down to the compose/creation contract level.
 
-### 7.1 P1 包含
+### 7.1 P1 included
 
-- **平台 compose 服务**：`station-edge`（Traefik，host 网络）+ `station-portal` + `station-db` + `station-docker-proxy`；`station-litellm` 是显式 opt-in 的 `litellm` profile（§2）。
-- **单 FDE 容器**（含 `station-agentd`/`station-runner`/erix-agent）✅ **WP2b 已交付**：FDE 容器的动态创建（portal 经 Docker API + socket-proxy，§6）由 `portal/src/provisioner.js` 实现（开发期默认 `traefik/whoami` 站台，生产切 runner 镜像）。
-- **登录**（本地账号 + `crypto.scrypt` 口令哈希（P1 骨架，argon2id 待决策者确认后按自描述哈希平滑迁移，portal §2.9.4）+ 强制 TOTP，bootstrap CLI，portal §2.9）、**项目列表/创建**（含项目级**单端口**分配 + `ports.json` 物化，规格 §8.2/§8.5）、**对话（SSE）**、**停止**。
-- **internal API**（agentd ↔ portal 全出站通道）+ **防火墙应用**（§4.4）+ **DB 迁移**（§3）。
-- P1 验收 = 规格 §15 P1 行「登录→建项目→对话→工具卡片→停止」。
+- **Platform compose services**: `station-edge` (Traefik, host network) + `station-portal` + `station-db` + `station-docker-proxy`; `station-litellm` is an explicit opt-in `litellm` profile (§2).
+- **Single FDE container** (including `station-agentd`/`station-runner`/erix-agent) ✅ **delivered by WP2b**: the dynamic creation of FDE containers (portal via Docker API + socket-proxy, §6) is implemented by `portal/src/provisioner.js` (default `traefik/whoami` stand-in during development, switching to the runner image in production).
+- **Login** (local accounts + `crypto.scrypt` password hashing (P1 skeleton; after the decision-maker confirms, argon2id will be smoothly migrated to via self-describing hashes, portal §2.9.4) + mandatory TOTP, bootstrap CLI, portal §2.9), **project list/creation** (including project-level **single-port** allocation + `ports.json` materialization, spec §8.2/§8.5), **chat (SSE)**, and **stop**.
+- **internal API** (the full outbound channel agentd ↔ portal) + **firewall enforcement** (§4.4) + **DB migrations** (§3).
+- P1 acceptance = the P1 row of spec §15 "login→create project→chat→tool card→stop".
 
-### 7.2 P1 不包含 + 部署方式
+### 7.2 P1 not included + how it is deployed
 
-| 项 | 归期 | P1 部署方式 |
+| Item | Phase | How it is deployed in P1 |
 |---|---|---|
-| **预览 iframe**（`*.fde.<base>` 浏览器访问 + forwardAuth 预览凭证 ticket/cookie） | P2 | **不部署预览路由**：不发布 `*.fde.<base>` 预览路由。预览凭证代码已就绪（WP2b 已实现签发/校验/`allocated→active`，portal.md §2.8），P1 仅不启用（fail-closed：路由表无预览路由 = 不可达）；端口分配照常落 DB |
-| **多 FDE** | P2 | 只部署单 FDE（`fde-<name>` 仅一个） |
-| **run 级端口块 + 事件重放 UI** | P2 | 只做项目级单端口（规格 §8.2）；run 级端口分配/URL 带 runId 不启用 |
-| **工具审批** | P2 | **完全不部署**审批单/审批 UI/审批中转（tools 直接执行；judge 拦截链 P2 再接，runner §10 端点 P2 才启用） |
-| **SSO / OIDC** | P2 | **不部署** OIDC（P1 恒 `auth_source=local`，env §4/portal §2.1） |
-| **LLM 网关（issue #117）** | P1（phase 2 已接入） | 可选 `station-litellm` profile；LiteLLM 是模型目录和上游 credential 的唯一真相源，默认 loopback `127.0.0.1:4100`；portal admin API 为其薄代理，Traefik 的 per-FDE routers 共用 `llm-gateway` service。旧 `station-mock-llm` 已删除；集成测试使用 LiteLLM 原生 `mock_response`。 |
-| **通知通道**（邮件/IM webhook） | P2+ | 不部署；告警**状态**（`failed`+code）P1 落库可查（规格 §14 / user-space §7.3） |
-| **备份/高可用** | 系统级方案（issue #3） | 不部署；平台只保证数据落卷、DB 处于可被系统级备份的形态（规格 §14） |
+| **Preview iframe** (`*.fde.<base>` browser access + forwardAuth preview-credential ticket/cookie) | P2 | **The preview route is not deployed**: the `*.fde.<base>` preview route is not published. The preview-credential code is ready (WP2b has implemented issuance/validation/`allocated→active`, portal.md §2.8); P1 simply does not enable it (fail-closed: no preview route in the route table = unreachable); port allocation still lands in the DB as usual |
+| **Multiple FDEs** | P2 | Only a single FDE is deployed (exactly one `fde-<name>`) |
+| **Run-level port block + event replay UI** | P2 | Only project-level single port (spec §8.2); run-level port allocation / URLs carrying a runId are not enabled |
+| **Tool approval** | P2 | **Not deployed at all**: approval tickets / approval UI / approval relay (tools execute directly; the judge intercept chain is wired in in P2, the runner §10 endpoints are enabled only in P2) |
+| **SSO / OIDC** | P2 | **Not deployed** for OIDC (P1 is always `auth_source=local`, env §4/portal §2.1) |
+| **LLM gateway (issue #117)** | P1 (phase 2 already wired in) | Optional `station-litellm` profile; LiteLLM is the single source of truth for the model catalog and upstream credentials, default loopback `127.0.0.1:4100`; the portal admin API is a thin proxy for it, and Traefik's per-FDE routers share the `llm-gateway` service. The old `station-mock-llm` has been deleted; integration tests use LiteLLM's native `mock_response`. |
+| **Notification channels** (email/IM webhook) | P2+ | Not deployed; the alert **state** (`failed`+code) is queryable from the DB in P1 (spec §14 / user-space §7.3) |
+| **Backup / high availability** | System-level plan (issue #3) | Not deployed; the platform only guarantees that data lands on the volume and that the DB is in a form that a system-level backup can back up (spec §14) |
 
-### 7.3 LLM 集成测试模型
+### 7.3 LLM integration-test model
 
-> **状态：下方历史方案已废止。** 当前集成 e2e 经管理台 API 创建 LiteLLM credential 和原生 mock model（`litellm_params.mock_response` / `mock_delay`），再通过正常 binding API 铸造 per-FDE virtual key。测试验证模型白名单、经 Traefik 的 key 注入和 run 终态；不部署独立 mock gateway，也不引入产品测试后门。
+> **Status: the historical plan below is deprecated.** The current integration e2e creates a LiteLLM credential and a native mock model (with `litellm_params.mock_response` / `mock_delay`) via the admin-console API, then mints a per-FDE virtual key through the normal binding API. The tests validate the model allowlist, key injection via Traefik, and the run's final state; no standalone mock gateway is deployed, and no product test backdoor is introduced.
 
-> 红线（topology D-4 / 规格 §11.4）：容器内**零真实 LLM 凭据**——P1 **也不例外**。已删除「`LLM_DEV_BASE_URL` + `LLM_DEV_API_KEY` 注入容器」的临时豁免路径：**任何真实 LLM key 都不经 portal env 注入、不进 `config.json`、不进容器 env/镜像**。
+> Red line (topology D-4 / spec §11.4): **zero real LLM credentials** inside the container — P1 **is no exception**. The temporary-exemption path of "injecting `LLM_DEV_BASE_URL` + `LLM_DEV_API_KEY` into the container" has been deleted: **no real LLM key is ever injected via portal env, never enters `config.json`, and never enters the container env/image**.
 
-- **mock 网关是什么**：本地运行的 **OpenAI-compatible `/v1/chat/completions` mock**（返回 canned/流式 SSE 响应，✅ WP3a 已实现虚拟 key 形态校验 `erix-*` 与流式/非流式；可注入 `429 rate_limited` 或错误码以测错误映射，testing.md §3.9），**不含任何真实 LLM key、不访问任何上游 LLM**。
-- **部署位置（dev-only helper）**：✅ **WP3a 已落地为独立 compose 服务 `station-mock-llm`**（`portal/mock-gateway/`，零依赖 Node，数据面 publish 仅宿主回环 `127.0.0.1:${LLM_GATEWAY_PORT:-4000}`，read_only + cap_drop:ALL 加固）；issue #117 phase 1 仍保留该服务并由它占用 4000，LiteLLM 单独以 `litellm` profile 在 4100 验证；portal-side 切换后再调整端口分配。
-- **如何满足「经 Traefik 注入」链路（二选一）**：
-  1. **完整演练注入链（推荐）**：P1 开发期**可选启用** `llm.<base>` 路由（与 P3 同形态：`Host(llm.<base>) && ClientIP(<该 FDE 精确 subnet>)` → headers middleware 覆盖 `Authorization` → service 回环 `127.0.0.1:4000`），但注入的是 **mock 哨兵值**（如 `Authorization: Bearer erix-mock`，非真实 key，mock 只校验/忽略该值）；容器 `--add-host llm.<base>:<本 FDE 网关 IP>`、`config.json` 占位 key + `endpoint=https://llm.<base>/v1` 与 P3 **完全一致**。这样 P1 即演练「ClientIP 判身份 → 覆盖伪造 Authorization → 回环到网关」的完整链路，**全程零真实凭据**。
-  2. **mock 模式简化（⚠️ 待决策者确认）**：P1 不启用 `llm.<base>` 注入路由，`config.json` 的 `endpoint` 直接指向 mock 回环（容器经 `--add-host` 映射宿主 mock 地址）+ 占位 key。此简化不演练注入链，但**仍满足零真实凭据红线**（占位 key + mock，无真实 key）。生产/P3 一律回到选项 1 的完整链。
-- **红线不变**：无论哪个选项，容器 env/文件/镜像里**绝不出现**任何真实 LLM key（`LLM_DEV_API_KEY` 一类变量**删除**）；mock 网关自身也不持有真实 LLM key。凡「P1 开发期临时豁免」的表述一律作废。
+- **What the mock gateway is**: a locally running **OpenAI-compatible `/v1/chat/completions` mock** (returns canned/streaming SSE responses; ✅ WP3a has implemented virtual-key shape validation of `erix-*` and streaming/non-streaming; you can inject `429 rate_limited` or error codes to test error mapping, testing.md §3.9), **containing no real LLM key and accessing no upstream LLM**.
+- **Deployment location (dev-only helper)**: ✅ **WP3a has landed it as a standalone compose service `station-mock-llm`** (`portal/mock-gateway/`, zero-dependency Node, data-plane publish only on the host loopback `127.0.0.1:${LLM_GATEWAY_PORT:-4000}`, hardened with read_only + cap_drop:ALL); issue #117 phase 1 still keeps this service and it occupies 4000, while LiteLLM is validated separately on 4100 via the `litellm` profile; port allocation will be adjusted after the portal-side switch.
+- **How to satisfy the "injection via Traefik" chain (choose one of two)**:
+  1. **Full rehearsal of the injection chain (recommended)**: during P1 development you **may optionally enable** the `llm.<base>` route (same form as P3: `Host(llm.<base>) && ClientIP(<this FDE's exact subnet>)` → headers middleware overrides `Authorization` → service loopback `127.0.0.1:4000`), but what is injected is a **mock sentinel value** (e.g. `Authorization: Bearer erix-mock`, not a real key; the mock only validates/ignores this value); the container `--add-host llm.<base>:<this FDE's gateway IP>`, `config.json` placeholder key + `endpoint=https://llm.<base>/v1` are **exactly the same** as P3. This way P1 rehearses the full chain of "ClientIP identifies the caller → override the spoofed Authorization → loop back to the gateway", with **zero real credentials throughout**.
+  2. **Mock-mode simplification (⚠️ awaiting the decision-maker)**: P1 does not enable the `llm.<base>` injection route; `config.json`'s `endpoint` points directly at the mock loopback (the container maps the host mock address via `--add-host`) + a placeholder key. This simplification does not rehearse the injection chain, but it **still meets the zero-real-credentials red line** (placeholder key + mock, no real key). Production/P3 always return to the full chain of option 1.
+- **The red line is unchanged**: no matter which option, **never** does any real LLM key appear in the container env/files/image (variables of the `LLM_DEV_API_KEY` kind are **deleted**); the mock gateway itself also holds no real LLM key. Any statement of a "temporary P1-development exemption" is void.
 
 ---
 
