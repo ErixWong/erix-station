@@ -768,26 +768,26 @@ we can only deny, `container_identity_missing`).
 - this slice does **not read** the values of `capability_param_values` (see §14.3); nor does it do the approval channel of §9 (approval of `hidden` tools
   in the hub is still P2).
 
-### 14.3 凭据载体：平台凭据文件（**不进库、不进镜像、不下发 FDE**）
+### 14.3 the credential carrier: platform credential files (**never enters the database, never enters the image, never shipped down to the FDE**)
 
-| 维度 | 口径 |
+| dimension | the terms |
 | --- | --- |
-| 位置 | `<credsDir>/<slug>.<slot>`，一槽一文件 |
-| 目录来源 | env `MCP_CREDS_DIR`，缺省 `<用户主目录>/.config/mcp/creds`（测试注入临时目录） |
-| 权限 | `600`；由运维/发布侧放置，**平台不写它** |
-| 读法 | 只读 manifest **声明过**的槽位（读 `capability_params` 的「声明」，不读值） |
-| 去处 | 只进**子进程 env**（白名单 + 槽位值，§10.9 同口径） |
-| 不许去 | 日志、审计、任何 HTTP 响应、`health()` 出参 |
-| 缺失 | 必填槽缺 ⇒ `mcp_credential_missing` 且**不 spawn**（零上游请求）；错误里只出现**槽位名** |
+| location | `<credsDir>/<slug>.<slot>`, one file per slot |
+| directory source | env `MCP_CREDS_DIR`, default `<user home>/.config/mcp/creds` (tests inject a temporary directory) |
+| permissions | `600`; placed by the ops/release side, **the platform does not write it** |
+| read approach | reads only the slots the manifest **declared** (reads the "declaration" of `capability_params`, not the values) |
+| where it goes | only into the **child-process env** (whitelist + slot values, same terms as §10.9) |
+| where it must not go | logs, auditing, any HTTP response, `health()` output params |
+| missing | a required slot missing ⇒ `mcp_credential_missing` and **does not spawn** (zero upstream requests); only the **slot name** appears in the error |
 
-与 §3.1 / §7.2 的关系（为什么同一件事有两种载体，不是重复实现）：
+Relation to §3.1 / §7.2 (why one thing has two carriers, not a duplicated implementation):
 
-- §3.1 的 `capability_param_values` 是**管理面填的库内明文**，服务形态①/② —— 那两种形态
-  的口径就是「值要下发到容器」，所以 `GET /api/internal/mcp/servers` 必须把明值交出去。
-- 形态③的口径正好相反：**值不许出平台**。所以它的载体是**平台盘上的文件**，
-  而不是库里那一列。本片只读「槽位声明」（要知道去读哪几个文件），**不读**库里的值。
-- 脱敏兜底照 §10.3：值进过 stderr 尾巴就换成 `***<槽位名>`（判据 HA-4/EP-5 用哨兵值断言
-  「响应体 / 错误体 / 审计」三处都不含它）。
+- §3.1's `capability_param_values` is **in-database plaintext filled by the admin plane**, serving form ①/② —— those two forms
+  are in the terms of "the value must be shipped down to the container", so `GET /api/internal/mcp/servers` must hand out the plaintext value.
+- form ③'s terms are exactly the opposite: **the value must not leave the platform**. So its carrier is **a file on the platform disk**,
+  not that column in the database. This slice reads only the "slot declarations" (to know which files to read), and does **not read** the values in the database.
+- the masking fallback follows §10.3: if the value has passed through the stderr tail it is replaced with `***<slot-name>` (criteria HA-4/EP-5 use a sentinel value to assert
+  "response body / error body / auditing", all three places exclude it).
 
 ### 14.4 审计事件（两条，都不带 args）
 
