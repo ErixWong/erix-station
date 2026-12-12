@@ -29,7 +29,7 @@ a passing answer.
 | Docker Engine + Compose v2 | the whole stack runs on Compose | `docker version` and `docker compose version` → both print a version, no error |
 | The entry ports you decided on, free on the host | the shipped edge static file binds `8090` (`web`), `8443` (`websecure`) and `9443` (`adminsecure`) (`deploy/traefik/traefik.yml:12`, `:16`, `:29`); a site that wants `80`/`443` supplies its own static file (§2.1) | `ss -tlnp` shows nothing bound to the ports you chose (the shape of the check is the one in `deploy/README.md` §"端口与本机避让") |
 | A wildcard DNS zone `*.<base>` → this host | previews and the admin host resolve under it; the preview host grammar is `<fde>-p-<portLabel>.<base>` (`docs/env.md` §1) | resolve any throwaway name `probe.<base>` and it answers with the host's public address |
-| A certificate that covers `*.<base>` | the admin host `admin.<base>` and the user surface `station.<base>` both need TLS (`docs/deploy/edge-routing.md` §5) | you can place a `tls.crt`/`tls.key` pair (placement and the reload handle are owned by `docs/deploy/edge-routing.md` §5, not re-taught here) |
+| A certificate that covers `*.<base>` | the admin host `admin.<base>` **always** needs TLS; the user surface `station.<base>` needs it once you enable the HTTPS entry (§2.1) (`docs/deploy/edge-routing.md` §5) | you can place a `tls.crt`/`tls.key` pair (placement and the reload handle are owned by `docs/deploy/edge-routing.md` §5, not re-taught here) |
 | A public entry port in front of the host | users reach the site from outside | from a machine off the host, `openssl s_client -connect <host>:<secure-port> -servername station.<base>` completes a handshake once the edge is up **and** the TLS entry is enabled (§2.1) (proven form: `docs/deploy/edge-routing.md` §5 end) |
 | Host data directories under `/docker/<name>/` | the database's data lives at `STATION_DB_DIR`, whose default is `/docker/station-db` (`deploy/docker-compose.yml` the `station-db` service) | `ls -d /docker` exists and is writable by the account that runs `docker`; the user-space root (`ERIX_USERSPACE_ROOT_HOST`, default `/srv/erix/users`, `docs/env.md` §6) likewise |
 | Outbound internet to the model upstream | model calls leave the host | from the host, an HTTPS request to your upstream provider's host returns a TLS handshake; the per-container egress policy is `docs/env.md` §6 |
@@ -269,11 +269,12 @@ Re-running the command stops with `已有 active admin` unless you add `--allow-
 today is TOTP, with email codes for login (the current authentication surface is `docs/env.md` §4.1).
 
 The admin console is a separate host and port: `admin.<base>` on the edge's `adminsecure` entrypoint at
-port `9443` (`docs/deploy/edge-routing.md` §1). Verify it answers through the edge, not by hitting the IP
-directly:
+port `9443` — the shipped default, hard-coded in the edge static file (`docs/deploy/edge-routing.md` §1);
+§2.1 is what to change if the site must run the admin entry somewhere else, and every `9443` below then
+becomes your own port. Verify it answers through the edge, not by hitting the IP directly:
 
 ```
-curl -s -o /dev/null -w '%{http_code}\n' -k --resolve admin.<base>:9443:127.0.0.1 https://admin.<base>:9443/
+curl -s -o /dev/null -w '%{http_code}\n' -k --resolve admin.<base>:<admin-port>:127.0.0.1 https://admin.<base>:<admin-port>/
 ```
 
 (the `--resolve` form and why a bare IP fails the certificate check are both `docs/deploy/edge-routing.md`
@@ -286,10 +287,13 @@ status at all. Once your `*.<base>` certificate is placed, drop `-k` and expect 
 the human's interactive login and not the bootstrap admin. Write the form, not a specific username.
 **Today that account authenticates the way a browser does**: `POST /api/auth/login`, then the session
 cookie. The token mint / list / revoke endpoints are switched off in the service
-(`portal/src/http.js:102`, `TOKEN_ROUTES_ENABLED`), so there is no route that hands out an API token — the
-bearer-authentication seam is kept for the day they are re-enabled, and `Authorization: Bearer` will not
-get you in before that. Keep whatever credential the automation holds out of the repository, at mode
-`600`.
+(`portal/src/http.js:102`, `TOKEN_ROUTES_ENABLED`), so there is no route that hands out an API token, and
+no CLI subcommand mints one either — that is why the session login above is the documented shape.
+**The bearer seam itself still works:** a request carrying a valid, non-revoked token in
+`Authorization: Bearer` authenticates and gets `X-Auth-Method: api_token`
+(`portal/src/http.js:6008-6019`, pinned by `portal/test/api-tokens.test.js:284`), so an existing token is
+not a dead credential — it just cannot be created through the API today. Keep whatever credential the
+automation holds out of the repository, at mode `600`.
 
 ## 7. Create the first user work container
 
@@ -316,7 +320,7 @@ Run these from the host unless stated otherwise; the expected output is the pass
 | 1 | The edge listens where you decided | `ss -tln` | the ports of your edge static file are bound — shipped defaults `:8090` (`web`), `:8443` (`websecure`), `:9443` (`adminsecure`); see §2.1 if you replaced the file |
 | 2 | Portal is ready | `docker compose --env-file deploy/.env -f deploy/docker-compose.yml exec station-portal node portal/src/cli.js healthcheck` | exits `0` (means DB reachable + migrations at head, §5) |
 | 3 | User surface serves | `curl -s -o /dev/null -w '%{http_code}\n' -k --resolve station.<base>:<secure-port>:127.0.0.1 https://station.<base>:<secure-port>/` | `200` (the SPA). Requires `TRAEFIK_SECURE_ENTRYPOINT=websecure` (§2.1); without it probe the `web` port over `http://` instead |
-| 4 | Login works | from the admin host `https://admin.<base>:9443/`, sign in as the bootstrap admin | the console loads and shows the signed-in user |
+| 4 | Login works | from the admin host `https://admin.<base>:<admin-port>/` (shipped default `9443`; §2.1 if you moved it), sign in as the bootstrap admin | the console loads and shows the signed-in user |
 | 5 | A session runs a run | in the UI, open a session and send a message | a run appears and streams; the container exists (`docker ps` shows `fde-<fde>`) |
 | 6 | The event stream is reachable | open the session's events (the SSE surface the portal serves) | events arrive; reconnecting with a cursor does not replay from zero |
 | 7 | Invariant: no published port | `docker inspect -f '{{json .NetworkSettings.Ports}}' fde-<fde>` | `{}` / null — nothing published to the host |

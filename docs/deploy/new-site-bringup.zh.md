@@ -24,7 +24,7 @@
 | Docker Engine + Compose v2 | 整栈跑在 Compose 上 | `docker version` 与 `docker compose version` → 都打出版本、无报错 |
 | 你定了哪几个入口端口，就要在宿主上空闲 | 自带的边缘静态文件绑 `8090`（`web`）、`8443`（`websecure`）与 `9443`（`adminsecure`）（`deploy/traefik/traefik.yml:12`、`:16`、`:29`）；要用 `80`/`443` 的站点得自带一份静态文件（§2.1） | `ss -tlnp` 显示你选的那几个端口上没东西绑（检查形状即 `deploy/README.md` 里那条端口避让自查） |
 | 一个泛域名 zone `*.<base>` → 这台主机 | preview 与管理台 host 都在它下解析；preview host 语法是 `<fde>-p-<portLabel>.<base>`（`docs/env.md` §1） | 解析任意一次性名 `probe.<base>`，它答以主机的公网地址 |
-| 一张覆盖 `*.<base>` 的证书 | 管理台 host `admin.<base>` 与用户面 `station.<base>` 都要 TLS（`docs/deploy/edge-routing.md` §5） | 你能落一对 `tls.crt`/`tls.key`（落盘与 reload 把手归 `docs/deploy/edge-routing.md` §5 管，此处不重教） |
+| 一张覆盖 `*.<base>` 的证书 | 管理台 host `admin.<base>` **总是**需要 TLS；用户面 `station.<base>` 在你启用 HTTPS 入口之后才需要（§2.1）（`docs/deploy/edge-routing.md` §5） | 你能落一对 `tls.crt`/`tls.key`（落盘与 reload 把手归 `docs/deploy/edge-routing.md` §5 管，此处不重教） |
 | 主机前面一个公网入口端口 | 用户从外面访问站点 | 从主机外的机器，`openssl s_client -connect <host>:<secure-port> -servername station.<base>` 在边缘起来**且**TLS 入口已启用后完成握手（§2.1）（已证形状：`docs/deploy/edge-routing.md` §5 末） |
 | 宿主数据目录在 `/docker/<name>/` 下 | 数据库数据在 `STATION_DB_DIR`，其默认是 `/docker/station-db`（`deploy/docker-compose.yml` 的 `station-db` 服务） | `ls -d /docker` 存在且对跑 `docker` 的账号可写；用户空间根（`ERIX_USERSPACE_ROOT_HOST`，默认 `/srv/erix/users`，`docs/env.md` §6）同理 |
 | 出网到模型上游 | 模型调用离开主机 | 从主机，一个到你上游 provider host 的 HTTPS 请求返回一次 TLS 握手；每容器出网策略见 `docs/env.md` §6 |
@@ -239,11 +239,12 @@ provisioning URI（`portal/src/cli.js:295`）。重跑这条命令会停在 `已
 `--allow-extra`（`portal/src/cli.js:260-262`）。后续的人从管理台添加；今天的第二因素是 TOTP，
 登录配邮件码（当前认证面见 `docs/env.md` §4.1）。
 
-管理台是一个独立的 host 与端口：`admin.<base>`，在边缘的 `adminsecure` 入口、端口 `9443`
-（`docs/deploy/edge-routing.md` §1）。验它经由边缘应答，而不是直连 IP：
+管理台是一个独立的 host 与端口：`admin.<base>`，在边缘的 `adminsecure` 入口、端口 `9443`——这是自带默认
+值，写死在边缘静态文件里（`docs/deploy/edge-routing.md` §1）；站点非要把管理台入口换地方就按 §2.1 改，
+下面每一个 `9443` 届时都换成你自己的端口。验它经由边缘应答，而不是直连 IP：
 
 ```
-curl -s -o /dev/null -w '%{http_code}\n' -k --resolve admin.<base>:9443:127.0.0.1 https://admin.<base>:9443/
+curl -s -o /dev/null -w '%{http_code}\n' -k --resolve admin.<base>:<admin-port>:127.0.0.1 https://admin.<base>:<admin-port>/
 ```
 
 （`--resolve` 的形状、以及为什么裸 IP 过不了证书检查，都在 `docs/deploy/edge-routing.md` §5。）这条探测故意
@@ -254,9 +255,11 @@ curl -s -o /dev/null -w '%{http_code}\n' -k --resolve admin.<base>:9443:127.0.0.
 **脚本与自动化用的是与人不同的账号形态：** 一个专用的自动化账号，不是人的交互登录，也不是
 bootstrap admin。写形态，不写具体用户名。**今天这个账号像浏览器那样认证**：`POST /api/auth/login`，
 然后吃会话 cookie。签发 / 列表 / 吊销 token 那几个端点在服务里是**关着的**
-（`portal/src/http.js:102`，`TOKEN_ROUTES_ENABLED`），所以没有任何路由能发给你一枚 API token——
-Bearer 认证那道缝为“它们重新启用那天”保留，在那之前 `Authorization: Bearer` 进不来。自动化持有
-的那份凭据不进仓库，权限 `600`。
+（`portal/src/http.js:102`，`TOKEN_ROUTES_ENABLED`），所以没有任何路由能发给你一枚 API token，也没有任何
+CLI 子命令能签一枚——所以上面那个会话登录才是已文档化的形状。**Bearer 那道缝本身仍然有效：**一个带
+有效且未吊销 token 的 `Authorization: Bearer` 请求能认证通过，并拿到 `X-Auth-Method: api_token`
+（`portal/src/http.js:6008-6019`，由 `portal/test/api-tokens.test.js:284` 钉住），所以存量 token 不是死凭据
+——只是今天没法经 API 新建它。自动化持有的那份凭据不进仓库，权限 `600`。
 
 ## 7. 建第一个用户工作容器
 
@@ -280,7 +283,7 @@ Bearer 认证那道缝为“它们重新启用那天”保留，在那之前 `Au
 | 1 | 边缘在你定的端口上监听 | `ss -tln` | 你的边缘静态文件里那几个端口被绑了——自带默认 `:8090`（`web`）、`:8443`（`websecure`）、`:9443`（`adminsecure`）；换过文件见 §2.1 |
 | 2 | Portal 就绪 | `docker compose --env-file deploy/.env -f deploy/docker-compose.yml exec station-portal node portal/src/cli.js healthcheck` | 退 `0`（意味着 DB 可达 + 迁移到 head，§5） |
 | 3 | 用户面应答 | `curl -s -o /dev/null -w '%{http_code}\n' -k --resolve station.<base>:<secure-port>:127.0.0.1 https://station.<base>:<secure-port>/` | `200`（那个 SPA）。需 `TRAEFIK_SECURE_ENTRYPOINT=websecure`（§2.1）；没设就改用 `http://` 探 `web` 端口 |
-| 4 | 登录通 | 从管理台 host `https://admin.<base>:9443/`，以 bootstrap admin 登录 | 控制台加载并显示已登录用户 |
+| 4 | 登录通 | 从管理台 host `https://admin.<base>:<admin-port>/`（自带默认 `9443`；换过端口见 §2.1），以 bootstrap admin 登录 | 控制台加载并显示已登录用户 |
 | 5 | 一个会话跑出一个 run | 在 UI 里开一个会话发一条消息 | 出现一个 run 并流式；容器存在（`docker ps` 显示 `fde-<fde>`） |
 | 6 | 事件流收得到 | 打开该会话的 events（portal 提供的那个 SSE 面） | events 到达；带一个游标重连不会从头重放 |
 | 7 | 不变式：没有 publish 端口 | `docker inspect -f '{{json .NetworkSettings.Ports}}' fde-<fde>` | `{}` / null——没有东西 publish 到宿主 |
