@@ -62,44 +62,44 @@ The worker side's **entire** dependency surface on upstream (D4', nothing else):
 > 2. **0.14.0 requires only two store methods**: `appendRound` + `load`. Station **once** exposed the pair `saveRunSnapshot` + `loadLatestRunSnapshot` (**deleted 2026-11-17, #640**) to enable the crash-resume snapshot; a write failure is retried by the adapter, and once the retries are exhausted it throws `checkpoint_failed`. `saveRunState` is kept separate from the state channel: the snapshot does not include the top-level `state`, `markRunState` writes status.
 > 3. **judge default behavior**: when `maxRounds >= 16` and `reflection` is not explicitly passed, the judge turns on automatically (`src/loop.js:562` comment). The worker must **explicitly pass** the `reflection` config (on/off/params) and not rely on the default (host-upgrade-guide §0-1) —— the concrete strategy ⚠️ see §15.
 
-### 1.4 文件工具收编（vendored `erix-agent` **v0.34.0**，工单 261204-02 / S2）
+### 1.4 Vendoring the file tools (vendored `erix-agent` **v0.34.0**, ticket 261204-02 / S2)
 
-**事实（现在是什么）：两个 vendored 文件**
+**Fact (what it is now): two vendored files**
 
-| 件 | 来源 | 适配 |
+| File | Source | Adaptation |
 |---|---|---|
-| `runner/lib/vendor/erix-file-tools-0.34.0.js` | `erix-agent` **v0.34.0** 的 `src/tools/file-tools.js`（2524 行逐字复制 + 顶部 provenance 头） | **只有 2 行 import**：`../loop/abort.js` → `../abort.js`（本站 `runner/lib/abort.js` 同名导出 `throwIfAborted`）、`../tokens.js` → `./erix-tokens-0.34.0.js`。其余逐字未改 |
-| `runner/lib/vendor/erix-tokens-0.34.0.js` | 同版 `src/tokens.js`（243 行） | 零（它本身零 import） |
+| `runner/lib/vendor/erix-file-tools-0.34.0.js` | `src/tools/file-tools.js` of `erix-agent` **v0.34.0** (2524 lines copied verbatim + a provenance header on top) | **only 2 lines of import**: `../loop/abort.js` → `../abort.js` (this station's `runner/lib/abort.js` exports `throwIfAborted` under the same name), `../tokens.js` → `./erix-tokens-0.34.0.js`. Everything else verbatim unchanged |
+| `runner/lib/vendor/erix-tokens-0.34.0.js` | `src/tokens.js` of the same version (243 lines) | zero (it itself has zero imports) |
 
-**为什么收编 0.34 而不是跟到 0.35**：erix-agent 0.35.0（上游 **#1051**）删了 `createFileTools` 的
-`allowRead`/`allowWrite`（**传了就抛 `TypeError`**）并退役了 `searchText`。而本站的四道边界全部寄生在
-这两个谓词上：jail 读边界、**只读例外**（#259 `readExceptions`）、**`maskedPaths` 遮蔽**（#231）、
-**写边界 + 写拒因分诊**（`runner/lib/file-tools.js` 的 `canRead`/`canWrite`）。ADR-009 定的是
-「库不提供沙箱，**牢笼由宿主提供**」——谓词是宿主喂边界的唯一入口，入口被删只剩两条路：要么把边界
-从库里拿掉（对模型语义大改，且 `searchText` 从注册面消失），要么把实现搬进来继续喂谓词。裁决是后者
-= **行为零变化**；先例：显示投影收编（#812）。
+**Why vendor 0.34 rather than follow to 0.35**: erix-agent 0.35.0 (upstream **#1051**) removed `createFileTools`'s
+`allowRead`/`allowWrite` (**passing them throws `TypeError`**) and retired `searchText`. Yet this station's four boundaries all parasitize
+on these two predicates: the jail read boundary, the **read-only exceptions** (#259 `readExceptions`), the **`maskedPaths` masking** (#231),
+the **write boundary + write-refusal-cause triage** (`canRead`/`canWrite` in `runner/lib/file-tools.js`). What ADR-009 settled is
+"the library provides no sandbox, **the cage is provided by the host**" —— the predicate is the host's sole entry point to feed the boundary, and with the entry point deleted only two paths remain: either remove the boundary
+from the library (a major change to the model's semantics, and `searchText` vanishing from the registration surface), or bring the implementation in and keep feeding the predicates. The ruling is the latter
+= **zero behavior change**; precedent: vendoring the display projection (#812).
 
-**锁（`runner/test/vendor-provenance.test.js`，四条均为写死的字面量）**：① sha256 常量；② 头部含
-`v0.34.0` 与 `src/tools/file-tools.js`；③ **行为锁**：`createFileTools({ cwd, allowRead: () => false })`
-**不抛**且 `readFile` 回「被宿主边界拒绝」（`allowRead: () => true` 读到内容）；④ `definitions` 里**有**
-`searchText`（收编的第二个理由，0.35 那份没有）。
+**Locks (`runner/test/vendor-provenance.test.js`, all four are hard-coded literals)**: ① the sha256 constant; ② the header contains
+`v0.34.0` and `src/tools/file-tools.js`; ③ the **behavior lock**: `createFileTools({ cwd, allowRead: () => false })`
+does **not throw** and `readFile` returns "rejected by the host boundary" (`allowRead: () => true` reads content); ④ `definitions` **has**
+`searchText` (the second reason for vendoring; the 0.35 one does not have it).
 
-**纪律**：改这个 vendored 文件必须**同批**改 `vendor-provenance.test.js` 的 sha256 常量并在 commit 写
-理由；**不要**拿 0.35 的同名文件盖上去（那份无谓词，盖上去 = `TypeError` + jail 全线失效）。
+**Discipline**: changing this vendored file must, in the **same batch**, also change the sha256 constant in `vendor-provenance.test.js` and, in the commit, write the
+reason; **do not** overwrite it with the 0.35 file of the same name (that one has no predicates; overwriting = `TypeError` + the jail fails across the board).
 
-**代价（主动接受，不是暂过）**
-1. 上游 `fileToolsContract` 不再对本站工厂跑（它 0.35 版钉「传 `allowRead` 要抛」且核心集含 `glob`）；
-   契约面由本站自有的格承担：`file-tools.test.js` / `file-tools-contract.test.js` / `masked-paths.test.js`
-   / `vendor-provenance.test.js`（+ `system-prompt.test.js` 的工具面描述）。**上游升版不再自动验收本站的
-   文件工具面**，升引擎时要手动跑这五个格。
-2. `runner/test/abort-signal.test.js`（#211 那格）原先钉的是工厂 import 的**字面来源**
-   `'erix-agent/tools'`，来源换成收编件后该格必须同批翻成「来源 = `./vendor/erix-file-tools-0.34.0.js`」
-   （并单钉 `classifyFileToolResult` 仍取上游）。**不许**把旧字面留在装配层注释里糊过正则——那是「注释绿」，
-   已在本单复核时改掉并写进该格注记。
-3. 两处随包面随收编同批翻（复核时落地，不是遗留）：`portal/test/engine-upgrade-299.test.js` 判据③的
-   套件登记册移除 `fileToolsContract`（有意替换，契约面转由本站自有格承担）；
-   `deploy/env-legs-exceptions.json` 登记 vendored 件自带的 `ERIX_FILE_READ_MAX_BYTES`（本站**从不注入**，
-   §5 口径不变 ⇒ 三腿一条不补），并同步 `#579` 全量闸的例外表清单（16→17）。
+**Cost (actively accepted, not a temporary pass)**
+1. The upstream `fileToolsContract` no longer runs against this station's factory (its 0.35 version pins "passing `allowRead` must throw" and its core set includes `glob`);
+   the contract surface is borne by the station's own grid: `file-tools.test.js` / `file-tools-contract.test.js` / `masked-paths.test.js`
+   / `vendor-provenance.test.js` (+ the tool-surface description in `system-prompt.test.js`). **Upstream upgrades no longer automatically accept this station's
+   file-tools surface**; when upgrading the engine, run these five grids manually.
+2. `runner/test/abort-signal.test.js` (the #211 grid) originally pinned the **literal source** of the factory import,
+   `'erix-agent/tools'`; after the source was switched to the vendored copy, that grid must, in the same batch, flip to "source = `./vendor/erix-file-tools-0.34.0.js`"
+   (and separately pin that `classifyFileToolResult` is still taken from upstream). You **must not** leave the old literal in an assembly-layer comment to fool the regex —— that is "comment-green",
+   already fixed during this ticket's review and written into that grid's note.
+3. Two bundled-surface spots flip in the same batch as the vendoring (landed during review, not leftovers): the registry of criterion ③ in `portal/test/engine-upgrade-299.test.js`
+   removes `fileToolsContract` (a deliberate replacement, the contract surface handed over to the station's own grids);
+   `deploy/env-legs-exceptions.json` registers the `ERIX_FILE_READ_MAX_BYTES` that the vendored file carries (this station **never injects it,
+   the §5 policy is unchanged ⇒ none of the three legs is supplemented), and syncs the exception-table list of the `#579` full gate (16→17).
 
 ---
 
