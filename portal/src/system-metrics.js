@@ -456,7 +456,10 @@ export async function querySeries(pool, { range = DEFAULT_METRIC_RANGE, now = ()
   // `Object.prototype` 上继承来的函数（真值）⇒ 绕过「非法范围回落」这道判定，函数被当秒数用，
   // 响应还会把那个名字原样回给前端。⚠ 这里要的是**成员判定**（合法就返回 `range` 本身），
   // 不是取值——用 `ownValue` 会把表里的秒数当 key 返回（见 `dict.js#hasOwnKey`）。
-  const key = hasOwnKey(METRIC_RANGES, range) ? range : DEFAULT_METRIC_RANGE;
+  // `typeof` 守卫：`Object.hasOwn` 会把键参数转成属性键，直接调用时传 Symbol.toPrimitive 对象会
+  // 「命中」但 `key` 仍不是字符串，传 `Object.create(null)` 甚至会在转键时抛。HTTP 路径恒为字符串，
+  // 这条只保护**直接调用方**（测试 / 将来的内部调用）。
+  const key = typeof range === 'string' && hasOwnKey(METRIC_RANGES, range) ? range : DEFAULT_METRIC_RANGE;
   const spanSeconds = METRIC_RANGES[key];
   const at = Number(now());
   const hit = seriesCache.get(key);
@@ -502,7 +505,10 @@ export async function queryDiskSeries(pool, { range = DEFAULT_METRIC_RANGE, now 
   // `Object.prototype` 上继承来的函数（真值）⇒ 绕过「非法范围回落」这道判定，函数被当秒数用，
   // 响应还会把那个名字原样回给前端。⚠ 这里要的是**成员判定**（合法就返回 `range` 本身），
   // 不是取值——用 `ownValue` 会把表里的秒数当 key 返回（见 `dict.js#hasOwnKey`）。
-  const key = hasOwnKey(METRIC_RANGES, range) ? range : DEFAULT_METRIC_RANGE;
+  // `typeof` 守卫：`Object.hasOwn` 会把键参数转成属性键，直接调用时传 Symbol.toPrimitive 对象会
+  // 「命中」但 `key` 仍不是字符串，传 `Object.create(null)` 甚至会在转键时抛。HTTP 路径恒为字符串，
+  // 这条只保护**直接调用方**（测试 / 将来的内部调用）。
+  const key = typeof range === 'string' && hasOwnKey(METRIC_RANGES, range) ? range : DEFAULT_METRIC_RANGE;
   const cacheKey = `${key}#disks`;
   const spanSeconds = METRIC_RANGES[key];
   const at = Number(now());
@@ -615,7 +621,10 @@ export async function metricsApiPayload({
   // `Object.prototype` 上继承来的函数（真值）⇒ 绕过「非法范围回落」这道判定，函数被当秒数用，
   // 响应还会把那个名字原样回给前端。⚠ 这里要的是**成员判定**（合法就返回 `range` 本身），
   // 不是取值——用 `ownValue` 会把表里的秒数当 key 返回（见 `dict.js#hasOwnKey`）。
-  const key = hasOwnKey(METRIC_RANGES, range) ? range : DEFAULT_METRIC_RANGE;
+  // `typeof` 守卫：`Object.hasOwn` 会把键参数转成属性键，直接调用时传 Symbol.toPrimitive 对象会
+  // 「命中」但 `key` 仍不是字符串，传 `Object.create(null)` 甚至会在转键时抛。HTTP 路径恒为字符串，
+  // 这条只保护**直接调用方**（测试 / 将来的内部调用）。
+  const key = typeof range === 'string' && hasOwnKey(METRIC_RANGES, range) ? range : DEFAULT_METRIC_RANGE;
   const latest = toApiLatest(typeof sampler?.latest === 'function' ? sampler.latest() : null);
   // `disks` 在两个分支里都必须是**数组**（降级时 `[]`，不是 undefined）：前端只判长度，不判形状。
   // `disksDropped` 同理永远是**整数**：它是「丢了几行脏数据」，不是「查询有没有挂」（后者是 `disksError`）。

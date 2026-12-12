@@ -32,6 +32,7 @@
 // **re-export**：导出名一个不改（W2 调度器 / W3 面板 / W4b / W7 都在 import 它们）。
 // ⚠ 本文件里**不许再出现枚举字面量数组**——防漂移测试
 // `portal/test/macro-kinds-single-source.test.js` 会红。
+import { ownValue } from './dict.js';
 import {
   KINDS, AUDIENCES, SCOPES, KIND_SCOPE, KIND_SCHEMA,
   STATUS, TERMINAL_STATUSES, CRITERION, SKIPPED_REASON, VERDICT,
@@ -61,13 +62,18 @@ export { KIND_SCOPE, KIND_SCHEMA };
  * @returns {Record<string, unknown>} 原字段 + 补齐的默认值（不原地改传入对象）
  */
 export function validateKindParams(kind, params) {
-  const schema = KIND_SCHEMA[kind];
+  // 只认自有属性：`kind` 来自请求体，`'constructor'` / `'toString'` 会命中 `Object.prototype` 上
+  // 继承来的函数（真值）⇒ 绕过「未知 kind」判定，随后 `Object.entries(函数)` 是空表 ⇒ 必填校验
+  // 也一并失效。见 `dict.js#ownValue`。
+  const schema = ownValue(KIND_SCHEMA, kind, null);
   if (!schema) throw new MacroError('validation_failed', `未知 kind: ${kind}`, { details: { field: 'kind' }, en: `unknown kind: ${kind}` });
   if (params === null || typeof params !== 'object' || Array.isArray(params)) {
     throw new MacroError('validation_failed', 'params 必须是对象', { details: { field: 'params' }, en: 'params must be an object' });
   }
   for (const key of Object.keys(params)) {
-    if (!(key in schema)) {
+    // ⚠ 这里原来写 `!(key in schema)`：`in` **会走原型链**，`'constructor' in schema` 为真 ⇒
+    //   未知参数校验被绕过，脏参数随 `filled` 一起写库。必须用自有属性判定。
+    if (!Object.hasOwn(schema, key)) {
       throw new MacroError('validation_failed', `${kind} 不认识参数 ${key}`, { details: { field: `params.${key}` }, en: `${kind} does not recognize the parameter ${key}` });
     }
   }

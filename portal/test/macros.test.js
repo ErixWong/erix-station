@@ -679,3 +679,18 @@ test('#625 updateTemplate 也补默认值，且缺必填的 patch 一样 400', {
       '失败的 patch 不许动库里的 params');
   });
 });
+
+// #1097 复审应修：`validateKindParams` 原来两处都走原型链——
+//   ① `KIND_SCHEMA[kind]`：`kind='constructor'` 命中继承函数（真值）⇒ 绕过「未知 kind」；
+//   ② `!(key in schema)`：`in` **会走原型链**，`'constructor' in schema` 为真 ⇒ 未知参数校验被绕过。
+test('#1097 kind/参数名撞上继承名必须被拒（`in` 走原型链的漏洞）', () => {
+  for (const dirtyKind of ['constructor', 'toString', '__proto__', 'hasOwnProperty']) {
+    assert.throws(() => validateKindParams(dirtyKind, {}), /未知 kind/,
+      `脏 kind=${dirtyKind} 必须报「未知 kind」`);
+  }
+  const kind = Object.keys(KIND_SCHEMA)[0];
+  for (const dirtyKey of ['constructor', 'toString', '__proto__', 'hasOwnProperty', 'valueOf']) {
+    assert.throws(() => validateKindParams(kind, { [dirtyKey]: 'x' }), /不认识参数/,
+      `脏参数名 ${dirtyKey} 必须报「不认识参数」`);
+  }
+});

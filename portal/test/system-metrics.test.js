@@ -560,6 +560,22 @@ test('#1097 脏 range（`constructor` / `toString` / `__proto__`）必须落回�
       `脏 range=${dirty} 的分桶必须按缺省档算（不是把函数当秒数）`);
     assert.equal(typeof r.bucketSeconds, 'number', '分桶秒数必须是数字');
   }
+  // 另两个入口同口径（评审 nit：只测 querySeries 的话，另两处单独退回旧写法不会被发现）。
+  for (const dirty of ['constructor', '__proto__']) {
+    clearSeriesCache();
+    const d = await queryDiskSeries(pool, { range: dirty, now: clock.now });
+    assert.equal(d.range, '1h', `queryDiskSeries 脏 range=${dirty} 必须落回缺省`);
+    assert.equal(typeof d.bucketSeconds, 'number');
+  }
+  const payload = await metricsApiPayload(pool, null, null, 'constructor');
+  assert.equal(payload.range, '1h', 'metricsApiPayload 脏 range 必须落回缺省 1h');
+  assert.equal(typeof payload.series.bucketSeconds, 'number', 'payload 的 bucketSeconds 在 series 里');
+  // 非字符串直接调用也不许抛、不许把非字符串当合法档位（`Object.hasOwn` 会转键）。
+  for (const weird of [undefined, null, 42, {}, Object.create(null), Symbol('6h')]) {
+    clearSeriesCache();
+    const w = await querySeries(pool, { range: weird, now: clock.now });
+    assert.equal(w.range, '1h', `非字符串 range=${String(typeof weird)} 必须落回缺省`);
+  }
 });
 
 test('#650 querySeries：服务端分桶 + 按 range 缓存 5s + 脏值不当 0', async () => {

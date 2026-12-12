@@ -108,6 +108,9 @@ export function incCapabilityCall({ surface, outcome, errorClass } = {}) {
       ? UNKNOWN_ERROR_CLASS
       : closedLabelOf(errorClass, ERROR_CLASS_SET);
     // 这里是**计数器**不是文案：`'constructor'` 被读成函数时 `函数 + 1` 会退化成字符串拼接，指标当场烂掉。
+    // ⚠ 覆盖缺口（#1097 复审 nit，已核）：`key` 在上面被 `closedLabelOf(errorClass, ERROR_CLASS_SET)`
+    //   折成闭集标签，所以**任何用例都打不红这一行**——把 `ownValue` 退回 `map[key] ?? 0` 不会有用例红。
+    //   这里的 `ownValue` 是**纵深防御**（防将来有人绕过白名单直接调本函数），不是当前可达路径的修复。
     // 主护是桶的 `Object.create(null)`（见上面 `state` 的注）：写侧只能靠无原型——普通对象上
     // `map['__proto__'] = n` 根本不建自有属性，`ownValue` 只救得了读侧。读侧也走 `ownValue`
     // （见 `dict.js#ownValue`），这样将来谁把桶换回 `{}` 也不会把继承来的函数当计数。
