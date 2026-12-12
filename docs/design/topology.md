@@ -1,5 +1,7 @@
 # H-B 网络与访问拓扑（topology.md）
 
+> **Language:** English · [简体中文](topology.zh.md)
+
 > 状态：**定稿（决策者 2026-09 确认 H-B 方案）**
 > 依据：GitHub issue #5 的两条定稿评论——[评论 1「H-B 定稿」](https://github.com/ErixWong/erix-station/issues/5)（拓扑、网络/IP 分配、全链路、存储策略、决策记录）与[评论 2「实测证据 · 加固清单 · reconciler 职责 · 影响面」](https://github.com/ErixWong/erix-station/issues/5)（9 项实测证据、10 条加固清单、reconciler 职责、影响面与落地顺序）。两条评论均为决策者确认过的定稿，本文**只承载、不改变**其决策。
 >
