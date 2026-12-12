@@ -1245,8 +1245,46 @@ test('#255⑤ portal.md：新端点、新错误码、登录新字段、§2.11a �
   assert.match(ep, /confirm_password/, '§2.6a 要把可选的 confirm_password 写清（服务端已校，契约不能接着漏）');
   assert.match(ep, /sessions_revoked/);
   assert.match(ep, /invalid_credentials/);
-  assert.match(ep, /保留当前会话/);
-  assert.match(ep, /全量吊销/);
+  // M-12c：§2.6a 的会话与副作用侧已英文化 ⇒ 两条旧中文钉（保留当前会话 / 全量吊销）改钉英文原语，
+  // 它们的中文原语现在由下面镜像块的同名钉覆盖（只增不删）。
+  assert.match(ep, /hard-coded `false`: finishing the change clears `users\.must_change_password` ⇒ the restricted gate is \*\*lifted on the spot\*\*/, '清 must_change_password 的时机与后果：改完即清、门当场解除（英文原语，M-12c）');
+  assert.match(ep, /\(no re-login needed\)/, '无需重新登录（英文原语，M-12c）');
+  assert.match(ep, /\*\*keeps the current session\*\* \(`id <> the current session` is hard-coded in the SQL\)/, '本人改密保留当前会话 + SQL 写死 id <> 当前会话（覆盖旧中文钉「保留当前会话」，M-12c）');
+  assert.match(ep, /revokes only the user's \*\*other\*\* active sessions/, '只吊销其它活跃会话（英文原语，M-12c）');
+  assert.match(ep, /\(admin, §12\)\| → `true` \| \*\*revokes everything\*\*/, '管理员重置置 true 且全量吊销（覆盖旧中文钉「全量吊销」，M-12c）');
+  assert.match(ep, /bump `auth_epoch` \(which also invalidates the unconsumed `login_pending`\)/, '必须 bump auth_epoch 并连带作废未消费的 login_pending（英文原语，M-12c）');
+  assert.match(ep, /refresh the current session row's `auth_epoch` to the new value/, '当前会话行跟着刷到新 epoch（英文原语，M-12c）');
+  assert.match(ep, /completes atomically \*\*in one transaction\*\* \(since #1087/, '五件事同事务原子完成，#1087 的来历要留着（英文原语，M-12c）');
+  assert.match(ep, /\*\*the current session is re-signed under the new epoch\*\*" \(the token does not change/, '当前会话随新 epoch 重签、token 不变（英文原语，M-12c）');
+  assert.match(ep, /the second gate, "the authentication version number" at the end of §2\.3a/, '互指 §2.3a「认证版本号」第二道闸的 § 号不许改（M-12c）');
+  assert.match(ep, /\| 401 \| `unauthorized` \| not logged in \/ the session is invalid \|/, '错误表 401 unauthorized 行逐字（M-12c）');
+  assert.match(ep, /\| 401 \| `invalid_credentials` \| `current_password` is wrong \(the same code as a login failure/, '错误表 401 invalid_credentials 行与同一个码的理由逐字（M-12c）');
+  assert.match(ep, /\| 400 \| `validation_failed` \| the new passphrase is missing \/ empty \/ over the upper limit, or \*\*identical to the current passphrase\*\*/, '错误表 400 行：上限、与旧相同两类场景逐字（M-12c）');
+  assert.match(ep, /when the old-passphrase check \*\*fails it is always `401`\*\*/, '顺序：旧口令校验失败一律 401（英文原语，M-12c）');
+  assert.match(ep, /the consistency check is reported only \*\*after\*\* the old-passphrase check has passed/, '一致性校验只在旧口令校验之后（方向不许反，M-12c）');
+  assert.match(ep, /\| 405 \| `method_not_allowed` \| not `POST`\. This endpoint is in §2\.11a's allowlist \*\*without a method restriction\*\*/, '405 行与「不限方法以免被门改写成 403」的理由（M-12c）');
+  assert.match(ep, /\| 429 \| `rate_limited` \| the current passphrase is guessed wrong repeatedly \(reuses the login rate limiter, key prefix `password:`, the `login:` namespace stays unpolluted/, '429 行、限流器复用与 key 前缀命名空间逐字（M-12c）');
+  assert.match(ep, /\| 503 \| `kdf_busy` \| the scrypt concurrency gate is full \(one request runs scrypt twice/, '503 行与「一次请求跑两次 scrypt」逐字（M-12c）');
+  assert.match(ep, /carries `Retry-After`/, '429/503 带 Retry-After（字段名不动，M-12c）');
+  assert.match(ep, /shape validation runs \*\*before\*\* the rate limiter and scrypt/, '形状校验在限流与 scrypt 之前（顺序不许反，M-12c）');
+  assert.match(ep, /\*\*no minimum length\*\*, this ticket does not introduce one/, '沿用 §2.9.4：无最小长度，本单不引入（M-12c）');
+  assert.match(ep, /audit_log\.action='user\.password_changed'/, '审计动作名逐字（M-12c）');
+  assert.match(ep, /`details` = `\{login, self_service: true, sessions_revoked\}`/, '审计 details 三个键逐字（M-12c）');
+  assert.match(ep, /\*\*the plaintext passphrase and the hash never enter the database\*\*/, '口令明文与哈希绝不入库（英文原语，M-12c）');
+  assert.match(ep, /the failure path does not write this row/, '失败路径不写审计（英文原语，M-12c）');
+  {
+    const zhDoc = fs.readFileSync(path.join(HERE, '../../docs/api/portal.zh.md'), 'utf8');
+    assert.ok(zhDoc.includes('受限门**当场解除**（无需重新登录）'), 'portal.zh.md 的「当场解除」必须仍是中文（M-12c）');
+    assert.ok(zhDoc.includes('**保留当前会话**（SQL 里写死 `id <> 当前会话`）'), 'portal.zh.md 的旧中文钉原语「保留当前会话」现在由这条镜像钉覆盖（M-12c）');
+    assert.ok(zhDoc.includes('**全量吊销**——管理员知道旧口令'), 'portal.zh.md 的旧中文钉原语「全量吊销」现在由这条镜像钉覆盖（M-12c）');
+    assert.ok(zhDoc.includes('连带作废未消费的 `login_pending`'), 'portal.zh.md 的「连带作废未消费」必须仍是中文（M-12c）');
+    assert.ok(zhDoc.includes('在**一个事务**里原子完成'), 'portal.zh.md 的「一个事务里原子完成」必须仍是中文（M-12c）');
+    assert.ok(zhDoc.includes('上表「保留当前会话、只吊销其它会话」'), 'portal.zh.md 的上表回指原语必须仍是中文（M-12c）');
+    assert.ok(zhDoc.includes('旧口令校验**失败时一律 `401`**'), 'portal.zh.md 的顺序原语必须仍是中文（M-12c）');
+    assert.ok(zhDoc.includes('**口令明文与哈希绝不入库**'), 'portal.zh.md 的「绝不入库」必须仍是中文（M-12c）');
+    assert.ok(zhDoc.includes('审计恰一条'), 'portal.zh.md 的「审计恰一条」必须仍是中文（M-12c）');
+    assert.ok(zhDoc.includes('scrypt 并发闸满'), 'portal.zh.md 的 503 原语必须仍是中文（M-12c）');
+  }
 
   // §2.7 forward-auth 不受门管辖的理由必须留在它自己那一节
   const fa = section('### 2.7 `GET /api/forward-auth`', '### 2.8 ');

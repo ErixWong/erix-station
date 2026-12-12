@@ -787,42 +787,42 @@ Request:
 | `confirm_password` (#255 wrap-up, purely additive) | **no** | **Client-side consistency check**: the server side does not let it take part in the credential judgment and does exactly one thing —— **if it is sent it must equal `new_password`**, otherwise `400 validation_failed` + `details.field='confirm_password'`. **Why it is kept**: having one extra "confirm new passphrase" box in the change-passphrase form is the usual experience that keeps a spelling mistake from locking a person out (they finish setting it and cannot log in themselves); the server side has to be able to receive it instead of going on ignoring it as an unknown key —— the consequence of ignoring it is that "whether the two match" is judged only in the frontend, and a caller that bypasses the frontend can send two different new passphrases and still succeed. **Why it is not made required**: this section previously defined only two fields, and callers that bypass the frontend (scripts / integration tests) are already sending two keys, so turning it into a required one would break them on the spot; ⇒ **not sent ⇒ the behavior is identical to before, word for word** (nor is a default value demanded once it becomes required) |
 > **The coordination with frontend ①/② in the terms of that form**: the frontend form blocks "the two boxes disagree" locally before submitting (`onSubmit()` sends no request), so **the normal path never sees this 400**; when it really is received, the frontend follows `details.field='confirm_password'` and drops the red marker on the "confirm new passphrase" box (mapping table `portal/frontend/src/lib/forcePasswordErrors.ts`, cases `forcePasswordErrors.spec.ts`).
 
-响应 `200`：
+Response `200`:
 
 ```json
 { "ok": true, "password_change_required": false, "sessions_revoked": 1 }
 ```
 
-| 字段 | 说明 |
+| Field | Description |
 |---|---|
-| `password_change_required` | 固定 `false`：改完即清 `users.must_change_password` ⇒ 受限门**当场解除**（无需重新登录）|
-| `sessions_revoked` | 本次被吊销的**其它**会话条数（口径见下「会话语义」）|
+| `password_change_required` | hard-coded `false`: finishing the change clears `users.must_change_password` ⇒ the restricted gate is **lifted on the spot** (no re-login needed) |
+| `sessions_revoked` | how many **other** sessions were revoked by this call (in the terms of "Session semantics" below)|
 
-**会话语义（与管理员重置的关键差别，本单最容易写错的一处）**：
+**Session semantics (the key difference from an admin reset, and the easiest thing to get wrong in this ticket)**:
 
-| 动作 | `users.must_change_password` | `login_sessions` |
+| Action | `users.must_change_password` | `login_sessions` |
 |---|---|---|
-| `POST /api/me/password`（本人，本节）| → `false` | **保留当前会话**（SQL 里写死 `id <> 当前会话`），只吊销该用户**其它**活跃会话 |
-| `POST /api/admin/users/:id/reset-password`（管理员，§12）| → `true` | **全量吊销**——管理员知道旧口令 ⇒ 不留任何旧会话 |
+| `POST /api/me/password` (the user themself, this section)| → `false` | **keeps the current session** (`id <> the current session` is hard-coded in the SQL), and revokes only the user's **other** active sessions |
+| `POST /api/admin/users/:id/reset-password` (admin, §12)| → `true` | **revokes everything** —— the admin knows the old passphrase ⇒ no old session is left behind |
 
-照抄管理员那条的全量吊销会把人当场踢下线：旗标刚清却要重新登录，而门此时已经放行 ⇒ 用户只看到「登录又过期了」，体感是「改密失败」。反向照抄（管理员重置也保留当前会话）会把管理员自己那个「拿着旧口令的会话」留在场上，是更糟的方向。
+Copying the admin row's revoke-everything would kick the person offline on the spot: the flag has just been cleared yet they have to log in again, and at that point the gate already allows ⇒ all the user sees is "the login expired again", and the experience reads as "the passphrase change failed". Copying in the reverse direction (an admin reset also keeping the current session) would leave the admin's own "session holding the old passphrase" in play, which is the worse direction.
 
-**实现口径**：验当前口令复用 `auth.verifyPassword`（校验 scrypt 自描述哈希的那把尺子，不再写第二套判据）；「换哈希 + 清旗标 + **bump `auth_epoch`（连带作废未消费的 `login_pending`）** + 吊销其它会话 + **把当前会话行的 `auth_epoch` 刷到新值**」在**一个事务**里原子完成（#1087 起 bump 需要自己一条语句，原先的单条 CTE 装不下，改由事务保证原子），不存在「哈希已换但会话没吊销」的中间态。
+**In the terms of the implementation**: verifying the current passphrase reuses `auth.verifyPassword` (the yardstick that checks the self-describing scrypt hash, no second criterion is written); "swap the hash + clear the flag + **bump `auth_epoch` (which also invalidates the unconsumed `login_pending`)** + revoke the other sessions + **refresh the current session row's `auth_epoch` to the new value**" completes atomically **in one transaction** (since #1087 the bump needs a statement of its own, the previous single CTE could not hold it, so the transaction is what guarantees atomicity); there is no intermediate state of "the hash has been swapped but the sessions have not been revoked".
 
-> **实现上靠 `auth_epoch` 版本号（#1087）**：自助改密与管理员重置同口径 bump，而 bump 会把该用户**全部**旧会话（含当前这枚）判为失效；因此同一事务里把**当前会话行**的 `auth_epoch` 一起更新到新值——即「**当前会话随新 epoch 重签**」（token 不变，版本号跟上），上表「保留当前会话、只吊销其它会话」才在读取侧的版本校验（§2.3a 末「认证版本号」第二道闸）下仍然成立。少了这一笔，用户改完密自己当场 401（`sessions_revoked` 仍是 1，但人会看到「登录又过期了」）。
+> **Implementation-wise it relies on the `auth_epoch` version number (#1087)**: the self-service change and the admin reset bump in the same terms, and a bump judges **all** of that user's old sessions (this one included) as invalid; therefore in the same transaction the **current session row's** `auth_epoch` is updated to the new value as well —— i.e. "**the current session is re-signed under the new epoch**" (the token does not change, the version number catches up), and only then does the table above's "keep the current session, revoke only the others" still hold under the read-side version check (the second gate, "the authentication version number" at the end of §2.3a). Without this single write, the user gets a 401 on the spot right after changing their own passphrase (`sessions_revoked` is still 1, but the person sees "the login expired again").
 
-错误（**不新造码**）：
+Errors (**no new code is invented**):
 
-| HTTP | code | 场景 |
+| HTTP | code | Scenario |
 |---|---|---|
-| 401 | `unauthorized` | 未登录 / 会话失效 |
-| 401 | `invalid_credentials` | `current_password` 不对（与登录失败同一个码：同一主体、同一凭据、同一失败原因；新造一个码只会多一条前端分支，并额外泄露「会话有效但口令错」这个此前不存在的事实）|
-| 400 | `validation_failed` | 新口令缺失 / 空 / 超上限，或**与当前口令相同**；或**带了 `confirm_password` 且它不等于 `new_password`**（没带就不参与这一条）；一律带 `details.field`（`new_password`、`current_password` 或 `confirm_password`）。**顺序**：旧口令校验**失败时一律 `401`**，不因带不带 / 对不对 `confirm_password` 而改变（否则一个还没通过旧口令校验的人就能拿这条新规则探出口令信息），一致性校验只在过了旧口令校验**之后**才报 |
-| 405 | `method_not_allowed` | 非 `POST`。本端点在 §2.11a 清单里**不限方法**，正是为了让这个 405 不被门改写成 403 |
-| 429 | `rate_limited` | 当前口令被连续猜错（复用登录限流器，key 前缀 `password:`，与 `login:` 命名空间互不污染；防「会话 cookie 被偷后爆破当前口令」），带 `Retry-After` |
-| 503 | `kdf_busy` | scrypt 并发闸满（一次请求跑两次 scrypt：验旧 + 铸新），带 `Retry-After` |
+| 401 | `unauthorized` | not logged in / the session is invalid |
+| 401 | `invalid_credentials` | `current_password` is wrong (the same code as a login failure: same subject, same credential, same reason for failing; inventing a new code would only add one more frontend branch and additionally leak the previously non-existent fact that "the session is valid but the passphrase is wrong")|
+| 400 | `validation_failed` | the new passphrase is missing / empty / over the upper limit, or **identical to the current passphrase**; or **`confirm_password` was sent and it does not equal `new_password`** (if it was not sent it does not take part in this row); always carries `details.field` (`new_password`, `current_password` or `confirm_password`). **Order**: when the old-passphrase check **fails it is always `401`**, unchanged by whether `confirm_password` is sent or whether it is right (otherwise a person who has not even passed the old-passphrase check could use this new rule to probe out passphrase information), and the consistency check is reported only **after** the old-passphrase check has passed |
+| 405 | `method_not_allowed` | not `POST`. This endpoint is in §2.11a's allowlist **without a method restriction**, precisely so that this 405 is not rewritten into a 403 by the gate |
+| 429 | `rate_limited` | the current passphrase is guessed wrong repeatedly (reuses the login rate limiter, key prefix `password:`, the `login:` namespace stays unpolluted by it; defends against "brute-forcing the current passphrase after the session cookie is stolen"), carries `Retry-After` |
+| 503 | `kdf_busy` | the scrypt concurrency gate is full (one request runs scrypt twice: verify the old one + mint the new one), carries `Retry-After` |
 
-其它口径：`Content-Type` 必须 `application/json`（否则 `400 validation_failed`）；形状校验在限流与 scrypt **之前**（畸形请求不消耗 KDF 配额）；口令策略沿用 §2.9.4 现状（**无最小长度**，本单不引入）。`confirm_password` 是例外：它比的是两个自报值，**不单独跑形状校验**（等于 `new_password` 就必然合法），且落在旧口令校验之后。审计恰一条 `audit_log.action='user.password_changed'`（`actor_id` = 本人、`target` = login、`details` = `{login, self_service: true, sessions_revoked}`）：**口令明文与哈希绝不入库**（`confirm_password` 也不入库，details 不因此新增字段）；失败路径不写这条（否则爆破会把审计刷成噪声）。
+In other terms: `Content-Type` must be `application/json` (otherwise `400 validation_failed`); shape validation runs **before** the rate limiter and scrypt (a malformed request does not consume KDF quota); the passphrase policy follows §2.9.4 as it stands (**no minimum length**, this ticket does not introduce one). `confirm_password` is the exception: what it compares are two self-reported values, so **it does not run shape validation on its own** (if it equals `new_password` it is necessarily valid), and it lands after the old-passphrase check. Exactly one audit row, `audit_log.action='user.password_changed'` (`actor_id` = the user themself, `target` = login, `details` = `{login, self_service: true, sessions_revoked}`): **the plaintext passphrase and the hash never enter the database** (`confirm_password` does not enter it either, and `details` gains no field because of it); the failure path does not write this row (otherwise brute-forcing would turn the audit log into noise).
 
 ### 2.7 `GET /api/forward-auth`（Traefik 回调，非浏览器 API）
 
