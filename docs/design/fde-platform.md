@@ -781,33 +781,33 @@ Zero migration for existing data: the windows of the 6 live deployments on dev a
 
 ---
 
-## 12. 容器模板与工作区约定
+## 12. Container template and workspace conventions
 
-### 12.1 目录布局与路径映射
+### 12.1 Directory layout and path mapping
 
-宿主 `/srv/erix/users/<fde>/`，FDE 容器内映射为 `/home/<user>/`（HOME）。**路径映射表、文件清单、原子写、UID/权限、失败重试、重建幂等、项目目录归属的完整契约见 [`user-space.md`](user-space.md)**——本节只保留规格层面的骨架，细节以该契约为准（原「bind mount 到容器内同路径（路径一致性约定）」的临时表述已按 issue #7 修正为「宿主路径 ↔ `/home/<user>` 显式映射」）。
+The host `/srv/erix/users/<fde>/` maps to `/home/<user>/` (HOME) inside the FDE container. **The full contract for the path mapping table, the file inventory, atomic writes, UID/permissions, failure retry, rebuild idempotence and project-directory ownership is in [`user-space.md`](user-space.md)** —— this section keeps only the spec-level skeleton, and the details defer to that contract (the provisional wording "bind mount to the same path inside the container (a path-consistency convention)" has been corrected per issue #7 to "host path ↔ `/home/<user>` explicit mapping").
 
 ```
-/srv/erix/users/<fde>/            # 宿主机（user-space.md §2）
-├── home/                          # 挂到容器 /home/<user>（HOME：.git-credentials[FDE 自配] + .erix/{config.json,mcp.json,skills,todos} + .cache/station/spool）
-├── platform/git/                  # 平台托管 Git 凭据（#399：portal 独占写，ro bind → 容器 /run/erix/git）
-├── projects/<project>/            # 仓库；含 .erix/{ports.json,AGENTS.md} + .gitignore
-├── worktrees/<project>-<runId>/   # 历史遗留目录：D8 修订后 agentd 不再创建（老用户空间里可能仍存在，平台不回收）
-└── cache/                         # 依赖缓存（npm/pnpm/pip）
+/srv/erix/users/<fde>/            # the host machine (user-space.md §2)
+├── home/                          # mounted into the container as /home/<user> (HOME: .git-credentials [configured by the FDE itself] + .erix/{config.json,mcp.json,skills,todos} + .cache/station/spool)
+├── platform/git/                  # platform-managed Git credentials (#399: portal writes exclusively, ro bind → container /run/erix/git)
+├── projects/<project>/            # repositories; contains .erix/{ports.json,AGENTS.md} + .gitignore
+├── worktrees/<project>-<runId>/   # legacy directory: no longer created by agentd after the D8 revision (may still exist in older user spaces, the platform does not reclaim it)
+└── cache/                         # dependency caches (npm/pnpm/pip)
 ```
 
-> **容器网络（H-B 定稿，issue #5）**：FDE 容器**只接自己的 `/29`**（不接 `backend`、无 `control`）；Traefik 不在容器内（host 网络）；容器内**零 LLM 凭据**（§11）。文件投递（模板/AGENTS.md/ports.json）由 portal 直写上述宿主 bind mount（D-6），不需任何入站网络；属主/权限/原子写见 [`user-space.md`](user-space.md) §5/§6。
+> **Container networking (H-B final, issue #5)**: the FDE container **joins only its own `/29`** (no `backend`, no `control`); Traefik is not inside the container (host network); **zero LLM credentials** inside the container (§11). File delivery (templates/AGENTS.md/ports.json) is written straight to the host bind mounts above by portal (D-6) and needs no inbound network at all; ownership/permissions/atomic writes are in [`user-space.md`](user-space.md) §5/§6.
 
-### 12.2 容器内约定（写进 FDE 容器的 AGENTS.md）
+### 12.2 Conventions inside the container (written into the FDE container's AGENTS.md)
 
-- 一个项目 = `~/projects/<project>`；**一个 run 的 cwd 就是 `~/projects/<project>`**（D8 修订）。v0.1.x 的口径「一个 run = `~/worktrees/<project>-<runId>` + 分支 `agent/<runId>`」已随之作废（⇒ A.1）
-- 端口从 `~/projects/<project>/.erix/ports.json` 取，不自己挑；dev server 绑 `0.0.0.0`
-- 回流走 fork/PR，不直接在主干改
-- **git 一切归 agent（FDE）在容器内自理**：改代码、commit、分支、以及 `git worktree` 的创建与清理——平台不代管内容，也**不再**创建/清理 worktree（v0.1.x 曾把「创建与清理归 agentd」写进这里，随 D8 修订一并作废 ⇒ A.1；同期「`.git` 是共享的，清理时别误删其他 run 的 worktree」那条约束也不再适用）
-- `node_modules` 每个项目目录一份（v0.1.x 是「每 worktree 一份」）→ 用 pnpm store / npm cache 共享
-- agent 代劳执行 clone；Git 凭据由 FDE 经 portal 投放到 `~/.git-credentials`（#110，`0640`、FDE 属主、不进 DB/环境变量；见 [`user-space.md`](user-space.md) §4.1.1）。平台不下发 SSH key（SSH 强制私钥 `0600` 与组可读 `0640` 冲突）。
+- One project = `~/projects/<project>`; **the cwd of a run is `~/projects/<project>` itself** (the D8 revision). The v0.1.x wording "one run = `~/worktrees/<project>-<runId>` + branch `agent/<runId>`" was retired along with it (⇒ A.1)
+- Ports are taken from `~/projects/<project>/.erix/ports.json`, not picked by yourself; the dev server binds `0.0.0.0`
+- Changes flow back through fork/PR, not edited directly on the trunk
+- **Everything git belongs to the agent (the FDE) to handle itself inside the container**: editing code, commits, branches, and the creation and cleanup of `git worktree` —— the platform does not manage content on its behalf and **no longer** creates or cleans up worktrees (v0.1.x once wrote "creation and cleanup belong to agentd" here, retired along with the D8 revision ⇒ A.1; the constraint from the same period "`.git` is shared, so when cleaning up do not accidentally delete other runs' worktrees" no longer applies either)
+- one `node_modules` per project directory (v0.1.x had one per worktree) → share it via a pnpm store / npm cache
+- the agent performs the clone on the FDE's behalf; Git credentials are placed at `~/.git-credentials` by the FDE through portal (#110, `0640`, owned by the FDE, never in the DB or environment variables; see [`user-space.md`](user-space.md) §4.1.1). The platform does not distribute SSH keys (SSH enforces private key `0600`, which conflicts with group-readable `0640`).
 
-> **平台文件读取纪律**：`ports.json` / `config.json` 一律经 `manifest.json` 校验后再读（防跨文件混合版本），见 [`user-space.md`](user-space.md) §3/§5.4。
+> **The platform's file-reading discipline**: `ports.json` / `config.json` are always read only after being validated by `manifest.json` (to prevent mixed versions across files), see [`user-space.md`](user-space.md) §3/§5.4.
 
 ### 12.3 端口模板（FDE 容器内）
 
