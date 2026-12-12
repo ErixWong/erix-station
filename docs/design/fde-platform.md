@@ -675,31 +675,31 @@ Four cautions:
 
 > Mode C's "only reachable" is **a precondition that depends on an external network policy being implemented** (the security team's responsibility, issue #3), not a deliverable of the platform itself; when that precondition does not hold, Mode C degrades to "Mode A + audit alerts" (see the §11.4 degradation path).
 
-### 11.4 配套细节
+### 11.4 Supporting details
 
-- **容器内零 LLM 凭据**（H-B 定稿 D-4，issue #5）：容器 config 里只有占位 key + `endpoint=https://llm.<base>/v1`（`llm.<base>` 经 §5.3 hosts 注入解析到本 FDE 网关 IP）；Station DB 只存 LiteLLM virtual key（`fde_llm_bindings.api_key`），不存上游 `api_key`；virtual key 由 portal 注入宿主 Traefik 动态配置 `llm-routes.yml`（**600**，portal 可写、Traefik 只读；存储纪律见 [`../data/model.md`](../data/model.md) §1.20）。
-- **judge / fold 用便宜模型**：`ModelConfigProvider.resolve(slot)` 支持 `default` / `audit` / `fold`；长任务 judge 会 +10~30% 调用量
-- **额度用尽**：网关 429 → erix 分类 `KitError(rate_limited, retryable)` → 宿主需友好提示，且避免重试继续烧配额
-- **对账**：网关 usage 与 erix `onUsage` 两套数都要记（差异来自 judge/fold 的额外调用）
-- **出口 allowlist 移交给安全团队的网络层策略**（白名单内容由安全团队维护）：npm registry、pypi、GitHub/内部 git、镜像仓库；**LLM 域名不在白名单**——这是「唯一出口」的实现方式（决策者 2026-09，issue #3）。平台对安全团队的接口：容器网络名/命名规范（`fde-<name>`）+ 子网段 `10.200.0.0/16` 与 `10.201.0.0/16`（默认池 `/29` 与大 FDE `/28` 池；均保留给 FDE 网络专用，`control` 已取消，H-B 定稿 issue #5）、审计事件、以及「上游 LLM 只经网关」的架构事实
-- 若安全团队的出口策略未实施 → 「防用外部 key」降级为**审计 + 告警**，须管理层**书面知情**（性质不同）
+- **Zero LLM credentials in the container** (H-B final D-4, issue #5): the container config holds only a placeholder key + `endpoint=https://llm.<base>/v1` (`llm.<base>` resolves via the §5.3 hosts injection to this FDE's gateway IP); the Station DB stores only the LiteLLM virtual key (`fde_llm_bindings.api_key`), not the upstream `api_key`; the virtual key is injected by the portal into the host Traefik dynamic config `llm-routes.yml` (**600**, the portal can write, Traefik read-only; for storage discipline see [`../data/model.md`](../data/model.md) §1.20).
+- **Use cheaper models for judge / fold**: `ModelConfigProvider.resolve(slot)` supports `default` / `audit` / `fold`; a long-running judge adds +10~30% to the call volume
+- **Quota exhausted**: the gateway 429 → erix classifies it as `KitError(rate_limited, retryable)` → the host must show a friendly prompt, and avoid letting retries keep burning quota
+- **Reconciliation**: both the gateway's usage and erix's `onUsage` numbers must be recorded (the difference comes from judge/fold's extra calls)
+- **The egress allowlist is handed over to the security team's network-layer policy** (the allowlist contents are maintained by the security team): npm registry, pypi, GitHub/internal git, image registries; **LLM domains are not on the allowlist** — this is how "the only egress" is implemented (the decision-maker 2026-09, issue #3). The platform's interface to the security team: the container network name/naming convention (`fde-<name>`) + the subnet segments `10.200.0.0/16` and `10.201.0.0/16` (the default pool `/29` and the large-FDE `/28` pool; both are reserved exclusively for FDE networks, `control` has been removed, H-B final issue #5), audit events, and the architectural fact that "upstream LLMs go only through the gateway"
+- If the security team's egress policy is not implemented → "preventing the use of external keys" degrades to **audit + alerts**, and management must give **written acknowledgement** (a different nature)
 
-**LiteLLM 接入侧的事实面**（261124 自 `AGENTS.md` 热层搬入；热层只留判据）
+**The factual surface of the LiteLLM integration side** (moved in from the `AGENTS.md` hot layer on 261124; the hot layer keeps only the criteria)
 
-- **起栈形态**：`station-litellm` 是**可选 `litellm` profile**，需显式 `docker compose --profile litellm up -d`；
-  数据面与管理面**同端口**（端口与变量见 `docs/env.md` §8.2 / deploy-contract §2）。
-- **虚拟 key 明文为什么入库**：Traefik headers middleware 注入需要明文 ⇒ 明文只存
-  `fde_llm_bindings.api_key`（存储纪律见 `docs/data/model.md`）；**同 alias 铸新 key 会撞 LiteLLM
-  的唯一约束**，所以改配置只能走 `/key/update` 原地更新白名单。
-- **旧 `api_key`（上游真 key）已在迁移 `0010` 被清除并置 `revoked`** ⇒ 上游真 key 现在只存在于
-  LiteLLM credential（加密存 LiteLLM DB）。
-- **credential 没有启停语义**：模型的启停只能映射到 `/model/block|unblock`。
-- **`litellm_params.model`（管理台「Upstream model id」）不自动加前缀**：要写成
-  `<provider 前缀>/<上游模型>`（如 `openai/deepseek-flash`）——显式优于隐式。
-- **不对外暴露 LiteLLM 自带 UI**（不在验收面上，其前端有已知缺陷）。
-- **端到端 mock 响应由 LiteLLM 原生 `mock_response` 提供**；`station-mock-llm` 与
-  `portal/mock-gateway/` 已删除。LLM 集成 e2e（`wp3a`/`wp3b`/`wp4`/`wp5`/`wp6`）通过管理台 API
-  建 credential / mock model 与 FDE binding，覆盖虚拟 key 白名单与注入链，已不依赖旧架构。
+- **Stack bring-up shape**: `station-litellm` is an **optional `litellm` profile**, requiring an explicit `docker compose --profile litellm up -d`;
+  the data plane and the management plane share the **same port** (for the port and variables see `docs/env.md` §8.2 / deploy-contract §2).
+- **Why the virtual key's plaintext is stored in the DB**: the Traefik headers middleware injection needs plaintext ⇒ the plaintext is stored only in
+  `fde_llm_bindings.api_key` (for storage discipline see `docs/data/model.md`); **minting a new key with the same alias collides with LiteLLM
+  's unique constraint**, so config changes can only go through `/key/update` to update the allowlist in place.
+- **The old `api_key` (the real upstream key) was cleared in migration `0010` and set to `revoked`** ⇒ the real upstream key now exists only in
+  the LiteLLM credential (encrypted at rest in the LiteLLM DB).
+- **A credential has no enable/disable semantics**: a model's enable/disable can only be mapped to `/model/block|unblock`.
+- **`litellm_params.model` (the admin console's "Upstream model id") is not auto-prefixed**: write it as
+  `<provider prefix>/<upstream model>` (e.g. `openai/deepseek-flash`) — explicit beats implicit.
+- **Do not expose LiteLLM's built-in UI externally** (it is not on the acceptance surface, and its front end has known defects).
+- **End-to-end mock responses are provided by LiteLLM's native `mock_response`**; `station-mock-llm` and
+  `portal/mock-gateway/` have been deleted. The LLM integration e2e (`wp3a`/`wp3b`/`wp4`/`wp5`/`wp6`) goes through the admin console API
+  to create the credential / mock model and FDE binding, covering the virtual key allowlist and the injection chain; it no longer depends on the old architecture.
 
 ### 11.5 用量与计费（定价、未知定价、spend 与 429）（issue #164）
 
