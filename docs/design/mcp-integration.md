@@ -107,28 +107,28 @@ The **current** accepted values of `resident` (one line, do not go back to the o
 
 ---
 
-## 3. 数据模型（`deploy/migrations/0040-mcp-channel.sql`）
+## 3. The data model (`deploy/migrations/0040-mcp-channel.sql`)
 
-复用 `capability_items`（`kind='mcp'`）+ `fde_capability_installs`。新增两张表。
+Reuses `capability_items` (`kind='mcp'`) + `fde_capability_installs`. Adds two new tables.
 
 ```sql
--- MCP 条目的 manifest 形状（jsonb，不新增列）：
+-- manifest shape of an MCP entry (jsonb, no new columns):
 -- {
 --   "transport": "stdio" | "http",
---   "command": "npx", "args": ["-y", "@modelcontextprotocol/server-github"],   // stdio 必填
---   "url": "https://srch.erix.vip/mcp",                                        // http 必填
+--   "command": "npx", "args": ["-y", "@modelcontextprotocol/server-github"],   // required for stdio
+--   "url": "https://srch.erix.vip/mcp",                                        // required for http
 --   "exposure": "direct" | "deferred" | "hidden",
 --   "lifecycle": "run" | "run-keep-alive",
 --   "resident": false,
 --   "reason": "tool_surface_gt_12",
 --   "timeout_ms": 60000,
---   "tools_cache": [{"name":"…","description":"…","inputSchema":{…}?}],   -- runner 回填（§6.6）
+--   "tools_cache": [{"name":"…","description":"…","inputSchema":{…}?}],   -- backfilled by the runner (§6.6)
 --   "tools_cache_at": "2026-11-17T00:00:00Z"
 -- }
 
 CREATE TABLE IF NOT EXISTS capability_params (
   item_id     uuid NOT NULL REFERENCES capability_items (id) ON DELETE CASCADE,
-  name        text NOT NULL,                    -- 注入名：^[A-Z][A-Z0-9_]{0,63}$
+  name        text NOT NULL,                    -- injection name: ^[A-Z][A-Z0-9_]{0,63}$
   kind        text NOT NULL CHECK (kind IN ('config','secret')),
   inject      text NOT NULL CHECK (inject IN ('context','env','header')),
   required    boolean NOT NULL DEFAULT true,
@@ -136,7 +136,7 @@ CREATE TABLE IF NOT EXISTS capability_params (
   created_at  timestamptz NOT NULL DEFAULT now(),
   updated_at  timestamptz NOT NULL DEFAULT now(),
   PRIMARY KEY (item_id, name),
-  -- secret 不许进 context（那是技能进程内面，等于把密钥交给技能代码）
+  -- a secret must not enter context (that is the skill's in-process surface, which is tantamount to handing the key to the skill's code)
   CHECK (kind <> 'secret' OR inject IN ('env','header'))
 );
 
@@ -146,7 +146,7 @@ CREATE TABLE IF NOT EXISTS capability_param_values (
   name            text NOT NULL,
   scope           text NOT NULL CHECK (scope IN ('global','fde')),
   fde_id          uuid REFERENCES users (id) ON DELETE CASCADE,
-  value_plain     text NOT NULL,                -- 明文（0042：加密方案已撤销，理由见 §3.1）
+  value_plain     text NOT NULL,                -- plaintext (0042: the encryption scheme is withdrawn, the reason is in §3.1)
   updated_by      uuid REFERENCES users (id) ON DELETE SET NULL,
   updated_at      timestamptz NOT NULL DEFAULT now(),
   FOREIGN KEY (item_id, name) REFERENCES capability_params (item_id, name) ON DELETE CASCADE,
@@ -158,8 +158,8 @@ CREATE UNIQUE INDEX IF NOT EXISTS capability_param_values_fde_uq
   ON capability_param_values (item_id, name, fde_id) WHERE scope = 'fde';
 ```
 
-**没有 `default_value` 列**（v1 的设计漏洞：声明了却无处落地）。`config` 槽的值同样由管理员填，
-「本地兜底」写在技能/客户端代码里（`context?.secrets?.X ?? 'http://localhost:8080'`）。
+**There is no `default_value` column** (a v1 design flaw: declared but with nowhere to land). The values of `config` slots are likewise filled in by the administrator,
+the "local fallback" is written in the skill/client code (`context?.secrets?.X ?? 'http://localhost:8080'`).
 
 ### 3.1 存储口径：**明文**（`portal/src/secrets.js`）
 
