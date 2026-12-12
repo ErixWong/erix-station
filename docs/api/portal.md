@@ -456,17 +456,17 @@ Errors:
 
 ### 2.3 `POST /api/auth/login/totp`
 
-第二步：校验 TOTP，成功后建立会话。
+Step two: verify the TOTP; once it passes, issue the session.
 
-> **#449 二选一**：本端点同样接受 §2.2 ① `second_factor_choice` 签发的 `pending_token`（与 §2.3a/§2.3b 共用同一枚，单次消费）。走本端点成功一律记 `method='totp'`（现状值不改，不论令牌出自 ② 还是 ①）。
+> **#449 pick one of two**: this endpoint also accepts the `pending_token` issued by §2.2 ① `second_factor_choice` (the very same token shared with §2.3a/§2.3b, consumed once). A success through this endpoint is always recorded as `method='totp'` (the current value is not changed, whether the token came from ② or from ①).
 
-请求：
+Request:
 
 ```json
 { "pending_token": "pt_9f2c...", "code": "123456" }
 ```
 
-响应 `200`：
+Response `200`:
 
 ```json
 {
@@ -481,15 +481,15 @@ Errors:
 }
 ```
 
-同时下发 session cookie（属性见 §2.5）。`password_change_required`（#255）与 §2.2 直通分支同一口径——**第二步才是本分支真正发会话的地方**，所以受限旗标必须在这里带出去（否则注册了 TOTP 的受限账号只能靠「第一个请求返 403」发现自己要改密）；`user` 的键集与 §2.2 逐字相同，**不因这次增字段而变**。
+At the same time the session cookie is issued (attributes in §2.5). `password_change_required` (#255) is in the terms of the §2.2 pass-through branch——**step two is where this branch really issues the session**, so the restricted flag must be carried out here (otherwise a restricted account that has enrolled TOTP could only find out that it owes a password change by "the first request returning 403"); the key set of `user` is word-for-word the same as in §2.2, and **does not change because this field was added**.
 
-错误：
+Errors:
 
-| HTTP | code | 场景 |
+| HTTP | code | Scenario |
 |---|---|---|
-| 401 | `totp_invalid` | TOTP 码错误 |
-| 401 | `pending_expired` | `pending_token` 过期/不存在/已使用 → 重新走第一步 |
-| 429 | `rate_limited` | TOTP 连续失败限流（带 `Retry-After`） |
+| 401 | `totp_invalid` | the TOTP code is wrong |
+| 401 | `pending_expired` | `pending_token` expired / does not exist / already used → go through step one again |
+| 429 | `rate_limited` | the rate limit for consecutive TOTP failures (carries `Retry-After`) |
 
 ### 2.3a `POST /api/auth/login/email-code`（issue #449：邮箱验证码第二步）
 
