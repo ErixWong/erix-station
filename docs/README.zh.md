@@ -64,6 +64,7 @@
 | [`env.zh.md`](env.zh.md) | **[`env.md`](env.md) 的中文镜像** —— 同一文档的语言切换对（英文文件是权威版，本文为逐字中文镜像） | ✅ |
 | [`env.md`](env.md) | **部署参数清单**：参数定义 + 参考实例 A + 目标环境探测 checklist（非单机环境事实） | ✅ |
 | [`api/portal.md`](api/portal.md) | **portal API 契约**：认证、端点请求/响应 schema、SSE 事件信封类型清单、错误语义 | ✅ |
+| [`api/portal.zh.md`](api/portal.zh.md) | **[`api/portal.md`](api/portal.md) 的中文镜像** —— 同一文档的语言切换对（英文文件是权威版，本文为逐字中文镜像；英文侧按小节推进翻译，当前已覆盖到 §0 总览（§0.1 之前）） | ✅ |
 | [`data/schema.sql`](data/schema.sql) | **可执行建表 DDL**：约束/索引/外键齐全，postgres:16 空库实测 `psql -f` 可执行 | ✅ |
 | [`data/model.md`](data/model.md) | **数据模型说明**：表用途、字段语义、状态机、三份数据边界、归档与记账口径 | ✅ |
 | [`data/model.zh.md`](data/model.zh.md) | **[`data/model.md`](data/model.md) 的中文镜像** —— 同一文档的语言切换对（英文文件是权威版，本文为逐字中文镜像） | ✅ |

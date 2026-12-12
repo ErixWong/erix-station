@@ -67,6 +67,7 @@
 | [`env.zh.md`](env.zh.md) | **Chinese mirror of [`env.md`](env.md)** — the language-switch pair of the same document (the English file is the authoritative version, this one is the verbatim Chinese mirror) | ✅ |
 | [`env.md`](env.md) | **Deployment parameter inventory**: parameter definitions + reference instance A + a checklist for probing the target environment (not one machine's environment facts) | ✅ |
 | [`api/portal.md`](api/portal.md) | **portal API contract**: authentication, request/response schemas per endpoint, the SSE event-envelope type list, error semantics | ✅ |
+| [`api/portal.zh.md`](api/portal.zh.md) | **Chinese mirror of [`api/portal.md`](api/portal.md)** — the language-switch pair of the same document (the English file is the authoritative version, this one is the verbatim Chinese mirror; the English side is translated section by section, currently complete through the §0 overview before §0.1) | ✅ |
 | [`data/schema.sql`](data/schema.sql) | **Executable DDL**: constraints / indexes / foreign keys complete, measured executable with `psql -f` against an empty postgres:16 database | ✅ |
 | [`data/model.md`](data/model.md) | **Data model notes**: what each table is for, field semantics, state machines, the boundaries between the three data stores, archiving and bookkeeping rules | ✅ |
 | [`data/model.zh.md`](data/model.zh.md) | **Chinese mirror of [`data/model.md`](data/model.md)** — the language-switch pair of the same document (the English file is the authoritative version, this one is the verbatim Chinese mirror) | ✅ |
