@@ -905,38 +905,38 @@ The complete process model, outbound protocol, store adapter and run lifecycle d
 |---|---|---|---|
 | D8 | the isolation unit changes from **worktree** (the `agent/<runId>` branch) to **the project directory (cwd)**, implemented in #81 P2.5 | 2026-09-24 | the FDE is the developer's own desk container (not a server-side cattle farm), and deliverables should naturally persist in `~/projects/<project>`; the temporariness of the worktree (burned as soon as the run reaches a terminal state) and the mysterious container path kept leaking complexity to users and models alike (repeatedly demonstrated on real hardware: the Tetris project rescued by hand, `hello.sh` reporting a worktree path). The isolation benefit was never actually obtained: `agentd` `capacity=1` executes serially + one active run per session, so parallel collisions do not exist in the current shape. What landed: `prepareWorktree` / `cleanupWorktree` removed, artifact capture (`f402a11`) retargeted to the project directory, `run` data-directory archiving (P1) unchanged, and non-git projects no longer need an mkdir fallback; the reference point is pi (the agent works directly in the project directory). Cost and boundary: an agent dirtying the project is governed by the user's own git discipline (that is what a desk means); if running the same project in parallel ever really becomes needed, add an execution lock per project then — **do not prepay** the worktree complexity |
 
-### A.2 补充决策：#359「收工灯」（`AGENTS.md` 里被叫作 `D9`）
+### A.2 Supplementary decision: #359 "wrap-up light" (called `D9` in `AGENTS.md`)
 
-- **理由**：界面只承载「这个目录的工作有没有被 git 兜住」这一件事——git 细节对专业人士是噪音
-  （他自己会问 AI），对非专业人士是噪音加噪音。**未跟踪与未提交同罪**（都是零兜底），故同归于红；
-  红是**进度不是警报**（agent 一改就红，直到收工），所以措辞用状态词、不给 `⚠` 与告警底色。
-- **告知面先行**：产品闭环要求容器里的 agent 真会「收工即提交」，而它看不见灯 ⇒ 要求必须先写进它读的
-  `~/AGENTS.md`，灯（P0a/P0b）后上。顺序反了就是「灯长期红/黄、
-  而没人负责让它变绿」。
-- **实现坐标**（261110 现验，`git ls-files`）：判定与聚合 `portal/src/gitlight.js`（判据测试
-  `portal/test/gitlight.test.js`）；前端 `portal/frontend/src/lib/gitLight.ts`、
-  `composables/useGitLight.ts`、`components/GitLightBadge.vue`（各带同名 `.spec.ts`）；
-  API `GET /api/git-light?cwd=`（`docs/api/portal.md`）。
-- **不做什么**（防范围蔓延）：分支列表/分支数、detached、worktree/子模块结构、最后提交时刻、↑N/↓N、
-  diff 内容、inotify 事件源——全不做（实测记录在 issue #359 正文与附录）。
+- **Rationale**: the UI carries exactly one thing, "whether the work in this directory is covered by git" — git details are noise to a professional
+  (he would just ask the AI himself), and noise piled on noise to a non-professional. **Untracked and uncommitted are equally red** (both mean zero coverage), so both land in red;
+  red is **progress, not an alarm** (the agent goes red the moment it edits anything, until it wraps up), so the wording uses state words and gives no `⚠` and no alarm background color.
+- **The notification side comes first**: closing the product loop requires that the agent inside the container really does "commit as soon as it wraps up", and it cannot see the light ⇒ the requirement must first be written into the
+  `~/AGENTS.md` that it reads, and the light (P0a/P0b) comes after. Get the order backwards and you get "the light sitting red/yellow for a long time,
+  with nobody responsible for turning it green".
+- **Implementation coordinates** (verified live on 261110, `git ls-files`): the verdict and its aggregation live in `portal/src/gitlight.js` (its criterion tests
+  `portal/test/gitlight.test.js`); the frontend in `portal/frontend/src/lib/gitLight.ts`,
+  `composables/useGitLight.ts`, `components/GitLightBadge.vue` (each with a `.spec.ts` of the same name);
+  and the API is `GET /api/git-light?cwd=` (`docs/api/portal.md`).
+- **What is not done** (guarding against scope creep): the branch list / branch count, detached, worktree/submodule structure, the time of the last commit, ↑N/↓N,
+  diff content, the inotify event source — none of it is done (measured records are in the body and the appendix of issue #359).
 
-**状态面与实现边界**（261124 自 `AGENTS.md` 热层搬入）
+**The status surface and the implementation boundary** (moved in from the `AGENTS.md` hot layer on 261124)
 
-- **四态语义**：🔴 未落地（未提交 / 未跟踪 / 0 提交但有内容）→ 🟡 未推送（有提交未推 / 无远端 /
-  从未 fetch）→ 🟢 已收工；⚪ 读不到或未查完 ⇒ **⚪ 不得渲染成绿**（绿是承诺，没扫完就没资格承诺）。
-  一句话给用户的判据：「每天忙完之后要保证它是绿的」。
-- **portal 零 git 写**：不 init / 不 commit / 不 push / 不 checkout / 不代 clone（与「平台不 clone」
-  同口径）。写一律走 run = 界面上的「让 AI 收尾」，而且**只预填输入框不自动发**（发 run 占 capacity
-  且花 token）。搞不清就「问 AI」——**每个态都留这条兜底**。唯一保留的 git 细节是**仓库名**，
-  因为预填给 AI 的话必须指名目标仓库（一个目录多个仓库是真实现状）。
-- **数据源与成本上界**：宿主 portal 直读 `<userSpaceRoot>/<fde>/projects/<dir>/.git`（与 `/api/dirs`、
-  `/api/files/tree` 同一条 bind mount 通道）；一个仓库 = 一条 `git status --porcelain -uall` +
-  三次纯文本读 sha。**不得用 `-uno`**（实测它让 0 提交的根仓库对三个脏子仓库报空输出且 rc=0，
-  自认干净 ⇒ 直接撒谎）。上界靠 `.gitignore` 剪枝 + stdout 流式数到 50 即 kill + 2s 超时（超时落 ⚪）。
+- **Four-state semantics**: 🔴 not landed (uncommitted / untracked / 0 commits but has content) → 🟡 not pushed (commits not pushed / no remote /
+  never fetched) → 🟢 wrapped up; ⚪ unreadable or not fully scanned ⇒ **⚪ must never be rendered as green** (green is a promise; without a finished scan you have no standing to make one).
+  the one-line criterion given to the user: "each day after being busy you must keep it green".
+- **portal performs zero git writes**: no init / no commit / no push / no checkout / no cloning on someone's behalf (same footing as "the
+  platform does not clone"). Writes always go through a run = the "let the AI wrap it up" in the UI, and it is **prefilled only, never auto-sent** (firing a run occupies capacity
+  and spends tokens). When in doubt, "ask the AI" — **this fallback is kept in every state**. The only git detail kept is **the repository name**,
+  because the text prefilled for the AI must name the target repository (several repositories in one directory is the actual state of things).
+- **Data source and cost upper bound**: the host portal reads `<userSpaceRoot>/<fde>/projects/<dir>/.git` directly (the same bind-mount channel as `/api/dirs`,
+  `/api/files/tree`); one repository = one `git status --porcelain -uall` +
+  three plain-text sha reads. **`-uno` must not be used** (measured: it makes a root repository with 0 commits report empty output and rc=0 for three dirty sub-repositories,
+  taking itself to be clean ⇒ it simply lies). The upper bound comes from `.gitignore` pruning + counting stdout as a stream and killing at 50 + a 2s timeout (a timeout falls to ⚪).
 
-### A.3 编号说明：本表的 `D9` 与 `AGENTS.md` 的 `D9` 不是同一件事
+### A.3 Numbering note: the `D9` in this table and the `D9` in `AGENTS.md` are not the same thing
 
-本表 `D8` = worktree（修订见 A.1）、`D9` = **认证放边缘**；而 `AGENTS.md` §7 与 portal 代码里的 `D9`
-是 A.2 那条（2026-10-24 拍板，issue #359）。两边编号各自已被引用（261110 实测：全仓 `*.md` 里 `D8`
-30 处、`D9` 24 处，含 `docs/api/portal.md` 与在飞的 `docs/design/event-platform/*.md`），
-**没有做重排**。引用 `D9` 时必须同时给出 issue 号（#359）或本表决策名，否则坐标不唯一。
+In this table `D8` = worktree (revision: see A.1) and `D9` = **authentication sits at the edge**, whereas the `D9` in `AGENTS.md` §7 and in the portal code
+is the one in A.2 (ruled on 2026-10-24, issue #359). Both sides' numbering has already been cited on its own (measured on 261110: across all `*.md` in the repo, `D8`
+appears 30 times and `D9` 24 times, including `docs/api/portal.md` and the in-flight `docs/design/event-platform/*.md`),
+**no renumbering was done**. Any reference to `D9` must carry the issue number (#359) or the decision name in this table, otherwise the coordinate is not unique.
