@@ -600,21 +600,21 @@ idle ──list/call needs metadata or a call──▶ starting ──handshake 
 
 ---
 
-## 10. 安全红线（实现逐条自检）
+## 10. the security red-lines (the implementation checks item by item)
 
-1. **portal 绝不执行/连接第三方代码**：不 `import()` 技能包、不 spawn MCP server、不「测试连接」。
-2. **平台管理文件不持久化值**：`mcp.json` / `capabilities.json` / `manifest` / 日志里只有槽位声明。
-   （诚实表述：stdio server 与 HTTP 请求**必须**拿到明文才能工作 ⇒ 它是凭据的受信接收方；
-   「FDE 磁盘上不出现值」指平台管理的文件，不含 server 自己的行为。）
-3. **不记录值**：日志/事件/审计/错误详情不得含值；`redact()` 在写日志前按槽位名替换为 `***`；
-   **canary 测试**：设置 `CANARY_<rand>` 值，跑一次 list/call 后 grep 全部日志与 run_events，命中即失败。
-4. **`tool call` 永不重试**；只有 `initialize` / `tools/list` 允许一次。
-5. **进程组回收**：`detached:true` + `MSG.MCP_PROCESS` 登记，agentd 在全部终止路径补杀。
-6. **保留名两侧都判**（portal 校验 + runner 注入前）。
-7. **`hidden` 三处都挡**：物化不出现、`search` 不返回、`call` 直接 `mcp_tool_hidden`。
-8. **超时上限**：`timeout_ms` ≤ 300 s；stdio 首帧超时同值。
-9. **stdio 子进程环境收窄**：不继承 worker 全量 env，只给白名单
-   （`PATH` `HOME` `LANG` `TZ` `TMPDIR`）+ 槽位值；`ERIX_*`/`STATION_*` 一律不传。
+1. **portal never executes/connects third-party code**: does not `import()` a skill package, does not spawn an MCP server, does not "test the connection".
+2. **platform-managed files do not persist values**: `mcp.json` / `capabilities.json` / `manifest` / logs contain only slot declarations.
+   (honest wording: a stdio server and HTTP requests **must** get the plaintext in order to work ⇒ it is a trusted recipient of the credential;
+   "no values appear on the FDE disk" refers to the platform-managed files, it does not cover the server's own behavior.)
+3. **do not log values**: logs / events / audit / error details must not contain values; `redact()` substitutes `***` per slot name before the log is written;
+   **canary test**: set a `CANARY_<rand>` value, run one list/call, then grep all logs and run_events; a hit means failure.
+4. **`tool call` is never retried**; only `initialize` / `tools/list` are allowed once.
+5. **process-group reaping**: `detached:true` + `MSG.MCP_PROCESS` registration; agentd kills the pgid again on every termination path.
+6. **reserved names are checked on both sides** (portal validation + before runner injection).
+7. **`hidden` is blocked in all three places**: it does not appear in materialization, `search` does not return it, `call` returns `mcp_tool_hidden` directly.
+8. **timeout ceiling**: `timeout_ms` ≤ 300 s; the stdio first-frame timeout uses the same value.
+9. **the stdio child environment is narrowed**: it does not inherit the worker's full env, it only gets a whitelist
+   (`PATH` `HOME` `LANG` `TZ` `TMPDIR`) + slot values; `ERIX_*`/`STATION_*` are never passed.
 
 ---
 
