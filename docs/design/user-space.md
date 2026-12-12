@@ -104,22 +104,22 @@ The FDE-side files that the platform materializes (templates, `AGENTS.md`, `port
 
 ---
 
-## 3. 变更感知（FDE 侧怎么知道文件变了）
+## 3. Change detection (how the FDE side knows a file changed)
 
-**选定：启动读 + 每次 run 前读（worker 组装前）+ 按需快照；不做轮询、不用 inotify。**
+**Chosen: read at startup + read before every run (before worker assembly) + on-demand snapshot; no polling, no inotify.**
 
-| 候选 | 结论 | 理由 |
+| Candidate | Verdict | Rationale |
 |---|---|---|
-| 仅启动读 | ✗ 不足 | run 级端口（P2）与项目新建/端口变更发生在容器存活期间，仅启动读拿不到最新 `ports.json` |
-| **启动读 + 每次 run 前读** | ✅ **选定** | 文件只在「平台状态变更」时变（项目创建/删除、端口分配/释放），频率低；run 是唯一消费点，run 前读一次即拿到最新快照，零常驻开销 |
-| 轮询（如 5s 扫 `mtime`） | ✗ 否决 | 对低频事件做高频 IO，纯浪费；bind mount 上跨容器 `mtime` 语义也无增益 |
-| inotify 监听 | ✗ 否决 | bind mount 上的跨容器 FS 事件可靠性与顺序难保证；低频事件不值得引入 watch 生命周期与复杂度 |
+| Read only at startup | ✗ Insufficient | Run-level ports (P2) and project creation / port changes happen while the container is alive; reading only at startup cannot get the latest `ports.json` |
+| **Read at startup + read before every run** | ✅ **Chosen** | Files only change on "platform state changes" (project create/delete, port allocate/release), at low frequency; run is the only consumer, reading once before the run gets the latest snapshot, with zero resident overhead |
+| Polling (e.g. scan `mtime` every 5s) | ✗ Rejected | High-frequency IO for low-frequency events, pure waste; no gain from cross-container `mtime` semantics on a bind mount either |
+| inotify watching | ✗ Rejected | Cross-container FS event reliability and ordering on a bind mount are hard to guarantee; low-frequency events are not worth introducing watch lifecycle and complexity |
 
-**落地**：
-1. `station-agentd` 在**容器启动时**读一次 `~/.erix/manifest.json` + `~/.erix/config.json`，校验完整性（§5.4）。
-2. 每次 claim 到 run、fork worker **之前**，agentd 重读 `~/projects/<project>/.erix/ports.json`（经 manifest 校验，§5.4），把**本次 run 的快照**通过 `run_start` 传给 worker（runner §5）。
-3. worker 组装 `runToolLoop` 时读 `~/.erix/config.json`（provider 源）——这是**每次 run 前读**的另一半。
-4. run 进行中端口变更**不回刷**正在跑的 run：该 run 继续用自己启动时的快照，新 run 才会看到新值。这是可接受的短暂偏斜（§10）。
+**Implementation**:
+1. `station-agentd` reads `~/.erix/manifest.json` + `~/.erix/config.json` once **at container startup**, validating integrity (§5.4).
+2. Every time it claims a run, **before** forking the worker, agentd re-reads `~/projects/<project>/.erix/ports.json` (validated via manifest, §5.4) and passes **this run's snapshot** to the worker via `run_start` (runner §5).
+3. When the worker assembles `runToolLoop`, it reads `~/.erix/config.json` (the provider source)——this is the other half of **read before every run**.
+4. Port changes during a run are **not flushed back** to the running run: that run keeps using its startup snapshot, and only a new run sees the new value. This is acceptable brief skew (§10).
 
 ---
 
