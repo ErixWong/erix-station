@@ -229,16 +229,16 @@ a mismatch is `checksum mismatch` ⇒ **every existing database refuses to start
 changing bytes = every existing database refuses to start" is written at the end of the "migration identity" section below. This section only **explicitly extends the same yardstick to `0033`/`0034`**,
 because these two files are the most recently written ones and are the easiest for someone to treat as "just comments, tweak them in passing".
 
-## 排障
+## Troubleshooting
 
-- **`sequence must have same owner as table it is linked to`（`routine=process_owned_by`，典型在 0016）**：
-  迁移身份不对——连接角色不是表属主（见上节「迁移身份」）。先看日志有没有
-  `[migrate] SET ROLE <平台角色>`：没有 ⇒ 目标角色解析成了当前角色（库里量到的属主就是它）；
-  有 `[migrate] 迁移身份切换失败` ⇒ 按该消息把 `MIGRATE_DATABASE_URL` 指向平台库角色。
-  **不要**去改 `0016-*.sql` 的内容（checksum 冻结，现存库会全部拒启）。
-- **`[migrate] 迁移身份切换失败：当前连接角色 X 无法 SET ROLE 到平台库角色 Y`**：把 `MIGRATE_DATABASE_URL`
-  改成指向 Y（`deploy/.env` 的 `PLATFORM_DB_USER`），或让 X 成为 Y 的成员。**不要**把它解读成数据问题。
-- **`column "claim_token" does not exist`（或其他基线列缺失）**：说明目标库**不是由 0001 建的表**
-  （典型：手工建库 / 导入了不匹配的 dump）。runner 不会自愈——请**重建库**后重跑迁移，不要靠改迁移文件绕过。
-- **`checksum mismatch` / runner 拒启**：有人改过已应用迁移或 baseline。从 `git log` 取回原文件内容即可，
-  **不要**删 `schema_migrations` 行去「重放」（那会跳过 DDL，留下半成品 schema）。
+- **`sequence must have same owner as table it is linked to` (`routine=process_owned_by`, typically in 0016)**:
+  the migration identity is wrong —— the connection role is not the table owner (see the "migration identity" section above). First look in the logs for whether there is
+  `[migrate] SET ROLE <platform role>`: absent ⇒ the target role resolved to the current role (the owner measured in the database is that very role);
+  present `[migrate] migration identity switch failed` ⇒ point `MIGRATE_DATABASE_URL` at the platform database role as that message tells you to.
+  do **not** go and change the contents of `0016-*.sql` (checksum frozen, every existing database would refuse to start).
+- **`[migrate] migration identity switch failed, current connection role X cannot SET ROLE to platform database role Y`**: change `MIGRATE_DATABASE_URL`
+  to point at Y (`PLATFORM_DB_USER` in `deploy/.env`), or make X a member of Y. Do **not** read it as a data problem.
+- **`column "claim_token" does not exist` (or other baseline columns missing)**: this means the target database's **tables were not created by 0001**
+  (typically: a hand-built database / a mismatched dump was imported). The runner does not self-heal —— please **rebuild the database** and re-run the migrations, do not work around it by changing migration files.
+- **`checksum mismatch` / the runner refuses to start**: someone has changed an applied migration or the baseline. Restoring the original file contents from `git log` is enough,
+  do **not** delete `schema_migrations` rows to "replay" (that would skip DDL, leaving a half-finished schema).
