@@ -22,10 +22,10 @@
 | 资源 | 为什么 | 现在就验（命令 → 期望） |
 |---|---|---|
 | Docker Engine + Compose v2 | 整栈跑在 Compose 上 | `docker version` 与 `docker compose version` → 都打出版本、无报错 |
-| 宿主 80 与 443 空闲 | 边缘在生产监听它们（`TRAEFIK_WEB_PORT=80`，`docs/env.md` §5） | `ss -tlnp` 显示没有东西绑在 `:80`/`:443`（检查形状即 `deploy/README.md` 里那条端口避让自查） |
+| 你定了哪几个入口端口，就要在宿主上空闲 | 自带的边缘静态文件绑 `8090`（`web`）、`8443`（`websecure`）与 `9443`（`adminsecure`）（`deploy/traefik/traefik.yml:12`、`:16`、`:29`）；要用 `80`/`443` 的站点得自带一份静态文件（§2.1） | `ss -tlnp` 显示你选的那几个端口上没东西绑（检查形状即 `deploy/README.md` 里那条端口避让自查） |
 | 一个泛域名 zone `*.<base>` → 这台主机 | preview 与管理台 host 都在它下解析；preview host 语法是 `<fde>-p-<portLabel>.<base>`（`docs/env.md` §1） | 解析任意一次性名 `probe.<base>`，它答以主机的公网地址 |
 | 一张覆盖 `*.<base>` 的证书 | 管理台 host `admin.<base>` 与用户面 `station.<base>` 都要 TLS（`docs/deploy/edge-routing.md` §5） | 你能落一对 `tls.crt`/`tls.key`（落盘与 reload 把手归 `docs/deploy/edge-routing.md` §5 管，此处不重教） |
-| 主机前面一个公网 443 | 用户从外面访问站点 | 从主机外的机器，`openssl s_client -connect <host>:443 -servername station.<base>` 在边缘起来后完成握手（已证形状：`docs/deploy/edge-routing.md` §5 末） |
+| 主机前面一个公网入口端口 | 用户从外面访问站点 | 从主机外的机器，`openssl s_client -connect <host>:<secure-port> -servername station.<base>` 在边缘起来**且**TLS 入口已启用后完成握手（§2.1）（已证形状：`docs/deploy/edge-routing.md` §5 末） |
 | 宿主数据目录在 `/docker/<name>/` 下 | 数据库数据在 `STATION_DB_DIR`，其默认是 `/docker/station-db`（`deploy/docker-compose.yml` 的 `station-db` 服务） | `ls -d /docker` 存在且对跑 `docker` 的账号可写；用户空间根（`ERIX_USERSPACE_ROOT_HOST`，默认 `/srv/erix/users`，`docs/env.md` §6）同理 |
 | 出网到模型上游 | 模型调用离开主机 | 从主机，一个到你上游 provider host 的 HTTPS 请求返回一次 TLS 握手；每容器出网策略见 `docs/env.md` §6 |
 
@@ -78,6 +78,28 @@ chmod 600 deploy/.env
 `__Host-` 变体（模板的 `dev-http` 只用于本机 HTTP）。**一旦模型或凭据存在，`LITELLM_SALT_KEY` 就不能
 再改**（它加密存下来的凭据值——`deploy/litellm/README.md` 末）。
 
+### 2.1 边缘入口端口，以及把用户面改成 HTTPS
+
+Traefik 跑在 **host 网络**上，只读一份静态文件。它的监听地址在 `deploy/traefik/traefik.yml` 里是字面量
+（`:8090`、`:8443`、`:9443`），而**该文件里的 `${VAR}` 不会被插值**。这是实测结论，理由写了两处：
+`deploy/traefik/traefik.yml:19-25` 与 `deploy/docker-compose.yml:425-429`——带 `--configFile` 时，命令行覆盖
+与 Traefik 自家的 `TRAEFIK_ENTRYPOINTS_*_ADDRESS` 环境变量都跑不赢那个文件。
+
+因此一个要用非自带端口的站点必须**同时改两耦合处**（即“改端口要动哪两处”那条规矩，
+`docs/deploy/edge-routing.md` §4）：
+
+1. 自带一份带目标 `address:` 值的静态文件，并把 `TRAEFIK_STATIC_HOST` 指向它
+   （`deploy/docker-compose.yml` 的 `station-edge` volume）；
+2. 在 `deploy/.env` 里设上对应的 `TRAEFIK_WEB_PORT` / `TRAEFIK_WEBSECURE_PORT` / `TRAEFIK_ADMIN_PORT`——
+   portal 是用它们推导公开 URL 的（`docs/env.md` §5 与 §10）。
+
+只设端口变量，动的是 **URL**，不动 **监听**；这个错配就是“看起来对但连不上”的根源。
+
+**用户面的 HTTPS 是 opt-in。** `TRAEFIK_SECURE_ENTRYPOINT` 默认为空，`websecure` 上没挂任何 router
+（`deploy/docker-compose.yml:199`、`docs/deploy/edge-routing.md` §1，变量自身条目在 `docs/env.md` §10）。
+探 `https://` 用户面之前，先把它设成 `websecure` 并落下一张 `*.<base>` 证书
+（`docs/deploy/edge-routing.md` §5）。
+
 ## 3. 起核心栈（顺序，以及每步"起来了"的判据）
 
 `station-litellm` 是一个 **opt-in profile**——`docker compose up` 不会起它（`profiles: [litellm]`，
@@ -111,8 +133,9 @@ docker compose --env-file deploy/.env -f deploy/docker-compose.yml ps
   发布到 `127.0.0.1:<PORTAL_HOST_PORT>`）：
   `curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:<PORTAL_HOST_PORT>/healthz` → `200`
   （命令形状出自 `deploy/README.md`；`200` 的含义见 §5）。
-- **边缘**——host 网络，所以查宿主的监听 socket：`ss -tln` 显示 `:80` 与 `:443` 被绑（边缘没有可查的端口
-  映射，因为在 `network_mode: host` 下 Docker 丢弃已发布端口——`docs/deploy/edge-routing.md` §4）。
+- **边缘**——host 网络，所以查宿主的监听 socket：`ss -tln` 显示边缘静态文件里写了哪几个端口就被绑了
+  哪几个（自带默认 `:8090`、`:8443`、`:9443`；换过文件见 §2.1）。没有可查的端口映射，因为在
+  `network_mode: host` 下 Docker 丢弃已发布端口——`docs/deploy/edge-routing.md` §4。
 
 只有当你想要模型路由时才起网关；它默认关：
 
@@ -130,10 +153,18 @@ portal 在启动时应用迁移（`MIGRATE_ON_START=1`，`deploy/docker-compose.
 你也可以自己驱动它们，而一个新站点应当亲手验一次：
 
 ```
-npm run db:migrate
+docker compose --env-file deploy/.env -f deploy/docker-compose.yml exec station-portal \
+  node portal/src/cli.js migrate
 ```
 
-那就是 `node portal/src/cli.js migrate`（`package.json` 的 scripts）。**角色前提：** 迁移连接必须是平台
+**在能连到数据库的地方跑。** `station-db` 不对宿主发布端口，而 CLI 的 `DATABASE_URL` 缺省是
+`postgres://station:station@127.0.0.1:5432/station`（`deploy/docker-compose.yml` 的 `station-db` 没有
+`ports:` 段；`portal/src/config.js:236`），所以在宿主上直接跑 `npm run db:migrate` 是去敲一个不在那里的
+socket。portal 容器里的连接设置——以及下一段要说的那个角色——已经是部署好的那份。如果你真的从能
+触及数据库的宿主上跑，先 export `MIGRATE_DATABASE_URL` 与 `PLATFORM_DB_USER`。
+
+那就是 `migrate` 子命令——与 `npm run db:migrate` 跑的是同一块代码，只是换了个能连到库的位置。
+**角色前提：** 迁移连接必须是平台
 数据库角色，不是超级用户。portal 容器已经把 `MIGRATE_DATABASE_URL` 指向那个角色
 （`deploy/docker-compose.yml:171`），而 `00-init.sh` / `bootstrap.sql` 把每张业务表与序列都重新指派给它。你手工拿一条**超级用户**连接去跑时，结果并不是一句
 "失败"——自 issue #280 起，runner 会按固定优先级解析迁移身份，并在碰任何 DDL 之前把身份修回来：
@@ -177,11 +208,18 @@ docker compose --env-file deploy/.env -f deploy/docker-compose.yml exec station-
 ## 5. 健康检查
 
 ```
-npm run healthcheck
+docker compose --env-file deploy/.env -f deploy/docker-compose.yml exec station-portal \
+  node portal/src/cli.js healthcheck
 ```
 
-那就是 `node portal/src/cli.js healthcheck`（`package.json` 的 scripts）。它实际做的事：该命令取
-`http://127.0.0.1:<port>/healthz`，只在 HTTP `200` 时退 `0`（`portal/src/cli.js` 的 `healthcheck`）。
+**在 portal 容器里跑它**（或在你就的地方 export `PORT=<PORTAL_HOST_PORT>`）：该命令探
+`127.0.0.1:${PORT}`，而 `PORT` 缺省是 `8080`（`portal/src/cli.js:410`、`portal/src/config.js:234`），那是
+容器自己的地址；而宿主看到的是 `127.0.0.1:<PORTAL_HOST_PORT>`（默认 `18080`，
+`deploy/docker-compose.yml:158`）。在宿主上裸跑，它敲的是 `8080`，什么也找不到，于是退非零——
+而此时部署好的服务完全健康。
+
+那就是 `healthcheck` 子命令（`npm run healthcheck` 跑的也是它，前提是 `PORT` 对得上）。它实际做的事：
+该命令取 `http://127.0.0.1:<port>/healthz`，只在 HTTP `200` 时退 `0`（`portal/src/cli.js` 的 `healthcheck`）。
 `/healthz` 的 `200` 意味着数据库可达**且**迁移到了 head——那个就绪在服务端判定，所以一个还没迁移完的站点
 答 `503`，不是 `200`（`docs/design/deploy-contract.md` §2.3 / §8）。这也是 Compose 文件接上的容器
 healthcheck（`deploy/docker-compose.yml` 的 `station-portal` healthcheck）。
@@ -205,15 +243,20 @@ provisioning URI（`portal/src/cli.js:295`）。重跑这条命令会停在 `已
 （`docs/deploy/edge-routing.md` §1）。验它经由边缘应答，而不是直连 IP：
 
 ```
-curl -s -o /dev/null -w '%{http_code}\n' --resolve admin.<base>:9443:127.0.0.1 https://admin.<base>:9443/
+curl -s -o /dev/null -w '%{http_code}\n' -k --resolve admin.<base>:9443:127.0.0.1 https://admin.<base>:9443/
 ```
 
-（`--resolve` 的形状、以及为什么裸 IP 过不了证书检查，都在 `docs/deploy/edge-routing.md` §5。）在一个还没
-落证书的初次部署上，它经 Traefik 内置的自签证书应答；落下你的 `*.<base>` 证书后它就被信任（落盘：
+（`--resolve` 的形状、以及为什么裸 IP 过不了证书检查，都在 `docs/deploy/edge-routing.md` §5。）这条探测故意
+带 `-k`：在你落证书之前，应答来自 Traefik 内置的**自签**证书，不加 `-k` 时 curl 会卡在 TLS 验证上并且
+根本不给 HTTP 状态码。落下你的 `*.<base>` 证书后就去掉 `-k`，并期待一次被验证的握手（落盘：
 `docs/deploy/edge-routing.md` §5）。
 
-**脚本与自动化用的是与人不同的账号形态：** 一个持有 API token 的专用自动化账号，不是人的交互登录，也不是
-bootstrap admin。写形态，不写具体用户名或 token 路径——token 在管理面创建，由自动化以 `600` 保存。
+**脚本与自动化用的是与人不同的账号形态：** 一个专用的自动化账号，不是人的交互登录，也不是
+bootstrap admin。写形态，不写具体用户名。**今天这个账号像浏览器那样认证**：`POST /api/auth/login`，
+然后吃会话 cookie。签发 / 列表 / 吊销 token 那几个端点在服务里是**关着的**
+（`portal/src/http.js:102`，`TOKEN_ROUTES_ENABLED`），所以没有任何路由能发给你一枚 API token——
+Bearer 认证那道缝为“它们重新启用那天”保留，在那之前 `Authorization: Bearer` 进不来。自动化持有
+的那份凭据不进仓库，权限 `600`。
 
 ## 7. 建第一个用户工作容器
 
@@ -234,9 +277,9 @@ bootstrap admin。写形态，不写具体用户名或 token 路径——token �
 
 | # | 检查 | 命令 | 期望形状 |
 |---|---|---|---|
-| 1 | HTTPS 入口通 | `ss -tln` | `:80` 与 `:443` 被边缘绑 |
-| 2 | Portal 就绪 | `npm run healthcheck` | 退 `0`（意味着 DB 可达 + 迁移到 head，§5） |
-| 3 | 用户面应答 | `curl -s -o /dev/null -w '%{http_code}\n' --resolve station.<base>:443:127.0.0.1 https://station.<base>/` | `200`（那个 SPA） |
+| 1 | 边缘在你定的端口上监听 | `ss -tln` | 你的边缘静态文件里那几个端口被绑了——自带默认 `:8090`（`web`）、`:8443`（`websecure`）、`:9443`（`adminsecure`）；换过文件见 §2.1 |
+| 2 | Portal 就绪 | `docker compose --env-file deploy/.env -f deploy/docker-compose.yml exec station-portal node portal/src/cli.js healthcheck` | 退 `0`（意味着 DB 可达 + 迁移到 head，§5） |
+| 3 | 用户面应答 | `curl -s -o /dev/null -w '%{http_code}\n' -k --resolve station.<base>:<secure-port>:127.0.0.1 https://station.<base>:<secure-port>/` | `200`（那个 SPA）。需 `TRAEFIK_SECURE_ENTRYPOINT=websecure`（§2.1）；没设就改用 `http://` 探 `web` 端口 |
 | 4 | 登录通 | 从管理台 host `https://admin.<base>:9443/`，以 bootstrap admin 登录 | 控制台加载并显示已登录用户 |
 | 5 | 一个会话跑出一个 run | 在 UI 里开一个会话发一条消息 | 出现一个 run 并流式；容器存在（`docker ps` 显示 `fde-<fde>`） |
 | 6 | 事件流收得到 | 打开该会话的 events（portal 提供的那个 SSE 面） | events 到达；带一个游标重连不会从头重放 |

@@ -27,10 +27,10 @@ a passing answer.
 | Resource | Why | Verify it now (command → expected) |
 |---|---|---|
 | Docker Engine + Compose v2 | the whole stack runs on Compose | `docker version` and `docker compose version` → both print a version, no error |
-| Ports 80 and 443 free on the host | the edge listens on them in production (`TRAEFIK_WEB_PORT=80`, `docs/env.md` §5) | `ss -tlnp` shows nothing bound to `:80`/`:443` (the shape of the check is the one in `deploy/README.md` §"端口与本机避让") |
+| The entry ports you decided on, free on the host | the shipped edge static file binds `8090` (`web`), `8443` (`websecure`) and `9443` (`adminsecure`) (`deploy/traefik/traefik.yml:12`, `:16`, `:29`); a site that wants `80`/`443` supplies its own static file (§2.1) | `ss -tlnp` shows nothing bound to the ports you chose (the shape of the check is the one in `deploy/README.md` §"端口与本机避让") |
 | A wildcard DNS zone `*.<base>` → this host | previews and the admin host resolve under it; the preview host grammar is `<fde>-p-<portLabel>.<base>` (`docs/env.md` §1) | resolve any throwaway name `probe.<base>` and it answers with the host's public address |
 | A certificate that covers `*.<base>` | the admin host `admin.<base>` and the user surface `station.<base>` both need TLS (`docs/deploy/edge-routing.md` §5) | you can place a `tls.crt`/`tls.key` pair (placement and the reload handle are owned by `docs/deploy/edge-routing.md` §5, not re-taught here) |
-| A public 443 in front of the host | users reach the site from outside | from a machine off the host, `openssl s_client -connect <host>:443 -servername station.<base>` completes a handshake once the edge is up (proven form: `docs/deploy/edge-routing.md` §5 end) |
+| A public entry port in front of the host | users reach the site from outside | from a machine off the host, `openssl s_client -connect <host>:<secure-port> -servername station.<base>` completes a handshake once the edge is up **and** the TLS entry is enabled (§2.1) (proven form: `docs/deploy/edge-routing.md` §5 end) |
 | Host data directories under `/docker/<name>/` | the database's data lives at `STATION_DB_DIR`, whose default is `/docker/station-db` (`deploy/docker-compose.yml` the `station-db` service) | `ls -d /docker` exists and is writable by the account that runs `docker`; the user-space root (`ERIX_USERSPACE_ROOT_HOST`, default `/srv/erix/users`, `docs/env.md` §6) likewise |
 | Outbound internet to the model upstream | model calls leave the host | from the host, an HTTPS request to your upstream provider's host returns a TLS handshake; the per-container egress policy is `docs/env.md` §6 |
 
@@ -88,6 +88,30 @@ Where the values come from: you generate them (any strong random per secret). Se
 `dev-http` is for local HTTP only). **Once models or credentials exist, `LITELLM_SALT_KEY` cannot
 change again** (it encrypts stored credential values — `deploy/litellm/README.md` end).
 
+### 2.1 The edge entry ports, and switching the user surface to HTTPS
+
+Traefik runs on the **host network** and reads one static file. Its listener addresses are literals in
+`deploy/traefik/traefik.yml` (`:8090`, `:8443`, `:9443`), and **`${VAR}` inside that file is not
+interpolated**. This is measured, and the reason is written down twice: `deploy/traefik/traefik.yml:19-25`
+and `deploy/docker-compose.yml:425-429` — with `--configFile`, both a command-line override and Traefik's
+own `TRAEFIK_ENTRYPOINTS_*_ADDRESS` variables lose to the file.
+
+A site that wants ports other than the shipped ones therefore changes **two coupled places** (the
+"which two places a port change has to touch" rule, `docs/deploy/edge-routing.md` §4):
+
+1. it supplies its own static file carrying the wanted `address:` values, and points
+   `TRAEFIK_STATIC_HOST` at it (`deploy/docker-compose.yml`, the `station-edge` volume);
+2. it sets the matching `TRAEFIK_WEB_PORT` / `TRAEFIK_WEBSECURE_PORT` / `TRAEFIK_ADMIN_PORT` in
+   `deploy/.env` — those are what the portal reads to derive public URLs (`docs/env.md` §5 and §10).
+
+Setting a port variable alone moves the **URLs**, not the **listener**; that mismatch is what makes a
+correct-looking deployment unreachable.
+
+**HTTPS on the user surface is opt-in.** `TRAEFIK_SECURE_ENTRYPOINT` is empty by default and no router is
+attached to `websecure` (`deploy/docker-compose.yml:199`, `docs/deploy/edge-routing.md` §1, the variable's
+own entry in `docs/env.md` §10). Set it to `websecure` and place a certificate for `*.<base>`
+(`docs/deploy/edge-routing.md` §5) before probing `https://` on the user surface.
+
 ## 3. Bring up the core stack (order and "it is up" for each step)
 
 `station-litellm` is an **opt-in profile** — `docker compose up` does not start it
@@ -124,9 +148,10 @@ The `ps` output is the first "is it up" signal: `station-db` and `station-portal
   `ports`, published to `127.0.0.1:<PORTAL_HOST_PORT>`):
   `curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:<PORTAL_HOST_PORT>/healthz` → `200`
   (command form from `deploy/README.md`; what `200` means is §5).
-- **Edge** — host-network, so check the host's listen sockets: `ss -tln` shows `:80` and `:443` bound
-  (edge has no port mapping to inspect, because under `network_mode: host` Docker discards published
-  ports — `docs/deploy/edge-routing.md` §4).
+- **Edge** — host-network, so check the host's listen sockets: `ss -tln` shows the ports named in the
+  edge static file (shipped defaults `:8090`, `:8443`, `:9443`; use §2.1 if you replaced that file).
+  There is no port mapping to inspect, because under `network_mode: host` Docker discards published
+  ports — `docs/deploy/edge-routing.md` §4.
 
 Start the gateway only when you want model routing; it is off by default:
 
@@ -145,10 +170,20 @@ The portal applies migrations on start (`MIGRATE_ON_START=1`, `deploy/docker-com
 by hand:
 
 ```
-npm run db:migrate
+docker compose --env-file deploy/.env -f deploy/docker-compose.yml exec station-portal \
+  node portal/src/cli.js migrate
 ```
 
-That is `node portal/src/cli.js migrate` (`package.json` scripts). **The role prerequisite:** the
+Run it **where the database is reachable**. `station-db` publishes no port to the host, and the CLI's
+fallback `DATABASE_URL` is `postgres://station:station@127.0.0.1:5432/station`
+(`deploy/docker-compose.yml` the `station-db` service has no `ports:`; `portal/src/config.js:236`), so a
+bare `npm run db:migrate` executed on the host aims at a socket that is not there. Inside the portal
+container the connection settings — and the role, see the next paragraph — are already the deployed ones.
+If you do run it from a host that can reach the database, export `MIGRATE_DATABASE_URL` and
+`PLATFORM_DB_USER` first.
+
+That is the `migrate` subcommand — the same code `npm run db:migrate` runs, only from a place that can
+reach the database. **The role prerequisite:** the
 migration connection must be the platform database role, not a superuser. The portal container already
 points `MIGRATE_DATABASE_URL` at that role (`deploy/docker-compose.yml:171`), and `00-init.sh` /
 `bootstrap.sql` reassign every business table and sequence to it. What the runner does when you run
@@ -199,11 +234,18 @@ breaks every existing database on its next start (a comment-only edit did exactl
 ## 5. Health check
 
 ```
-npm run healthcheck
+docker compose --env-file deploy/.env -f deploy/docker-compose.yml exec station-portal \
+  node portal/src/cli.js healthcheck
 ```
 
-That is `node portal/src/cli.js healthcheck` (`package.json` scripts). What it actually does: the
-command fetches `http://127.0.0.1:<port>/healthz` and exits `0` only on HTTP `200`
+Run it **inside the portal container** (or export `PORT=<PORTAL_HOST_PORT>` where you run it): the command
+probes `127.0.0.1:${PORT}` with `PORT` defaulting to `8080` (`portal/src/cli.js:410`,
+`portal/src/config.js:234`), which is the container's own address, while the host sees the service on
+`127.0.0.1:<PORTAL_HOST_PORT>` (default `18080`, `deploy/docker-compose.yml:158`). Run bare on the host it
+knocks on `8080`, finds nothing, and exits non-zero while the deployed service is perfectly healthy.
+
+That is the `healthcheck` subcommand (what `npm run healthcheck` runs, given a matching `PORT`). What it
+actually does: the command fetches `http://127.0.0.1:<port>/healthz` and exits `0` only on HTTP `200`
 (`portal/src/cli.js` `healthcheck`). A `200` from `/healthz` means the database is reachable **and** the
 migrations are at head — that readiness is decided server-side, so a site that has not finished migrating
 answers `503`, not `200` (`docs/design/deploy-contract.md` §2.3 / §8). This is also the container
@@ -231,18 +273,23 @@ port `9443` (`docs/deploy/edge-routing.md` §1). Verify it answers through the e
 directly:
 
 ```
-curl -s -o /dev/null -w '%{http_code}\n' --resolve admin.<base>:9443:127.0.0.1 https://admin.<base>:9443/
+curl -s -o /dev/null -w '%{http_code}\n' -k --resolve admin.<base>:9443:127.0.0.1 https://admin.<base>:9443/
 ```
 
 (the `--resolve` form and why a bare IP fails the certificate check are both `docs/deploy/edge-routing.md`
-§5). On a first deployment with no certificate placed yet this returns over Traefik's built-in
-self-signed certificate; place your `*.<base>` certificate and it is trusted (placement:
-`docs/deploy/edge-routing.md` §5).
+§5). The probe carries `-k` on purpose: until you place a certificate the answer comes from Traefik's
+built-in **self-signed** certificate, and without `-k` curl fails the TLS verification and prints no HTTP
+status at all. Once your `*.<base>` certificate is placed, drop `-k` and expect a verified handshake
+(placement: `docs/deploy/edge-routing.md` §5).
 
-**Scripts and automation use a different account shape than humans:** a dedicated automation account
-holding an API token, not the human's interactive login and not the bootstrap admin. Write the form, not
-a specific username or token path — the token is created in the admin surface and kept by the automation
-at mode `600`.
+**Scripts and automation use a different account shape than humans:** a dedicated automation account, not
+the human's interactive login and not the bootstrap admin. Write the form, not a specific username.
+**Today that account authenticates the way a browser does**: `POST /api/auth/login`, then the session
+cookie. The token mint / list / revoke endpoints are switched off in the service
+(`portal/src/http.js:102`, `TOKEN_ROUTES_ENABLED`), so there is no route that hands out an API token — the
+bearer-authentication seam is kept for the day they are re-enabled, and `Authorization: Bearer` will not
+get you in before that. Keep whatever credential the automation holds out of the repository, at mode
+`600`.
 
 ## 7. Create the first user work container
 
@@ -266,9 +313,9 @@ Run these from the host unless stated otherwise; the expected output is the pass
 
 | # | Check | Command | Expected shape |
 |---|---|---|---|
-| 1 | HTTPS entry is up | `ss -tln` | `:80` and `:443` are bound by the edge |
-| 2 | Portal is ready | `npm run healthcheck` | exits `0` (means DB reachable + migrations at head, §5) |
-| 3 | User surface serves | `curl -s -o /dev/null -w '%{http_code}\n' --resolve station.<base>:443:127.0.0.1 https://station.<base>/` | `200` (the SPA) |
+| 1 | The edge listens where you decided | `ss -tln` | the ports of your edge static file are bound — shipped defaults `:8090` (`web`), `:8443` (`websecure`), `:9443` (`adminsecure`); see §2.1 if you replaced the file |
+| 2 | Portal is ready | `docker compose --env-file deploy/.env -f deploy/docker-compose.yml exec station-portal node portal/src/cli.js healthcheck` | exits `0` (means DB reachable + migrations at head, §5) |
+| 3 | User surface serves | `curl -s -o /dev/null -w '%{http_code}\n' -k --resolve station.<base>:<secure-port>:127.0.0.1 https://station.<base>:<secure-port>/` | `200` (the SPA). Requires `TRAEFIK_SECURE_ENTRYPOINT=websecure` (§2.1); without it probe the `web` port over `http://` instead |
 | 4 | Login works | from the admin host `https://admin.<base>:9443/`, sign in as the bootstrap admin | the console loads and shows the signed-in user |
 | 5 | A session runs a run | in the UI, open a session and send a message | a run appears and streams; the container exists (`docker ps` shows `fde-<fde>`) |
 | 6 | The event stream is reachable | open the session's events (the SSE surface the portal serves) | events arrive; reconnecting with a cursor does not replay from zero |
