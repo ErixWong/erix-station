@@ -788,17 +788,17 @@ FDE browser        portal                agentd               worker (inside exe
 
 ## 11. Credentials and security model
 
-### 11.1 容器内凭据清单（全部）
+### 11.1 Credential inventory inside the container (the complete list)
 
-| 凭据 | 位置 | 持有进程 | 说明 |
+| Credential | Location | Holding process | Notes |
 |---|---|---|---|
-| **per-container token** | env `ERIX_STATION_TOKEN`（建容器时 portal 注入） | **仅 agentd**；fork worker 时从 env 剔除（FDE 有 shell，同 UID 可读 agentd 的 `/proc/<pid>/environ` 属「FDE 自损」残余风险，见 §11.2） | 容器唯一平台凭据（D1'）；吊销即 `401 token_revoked` + SSE `revoke` |
-| LLM 网关虚拟 key | **容器内不存在**（H-B D-4）；真实虚拟 key 只存在于宿主 Traefik 动态配置（600，portal 可写、Traefik 只读） | **无进程可读**；Traefik 按来源子网注入 `Authorization` | 带额度/模型白名单/可吊销（规格 §11.3 模式 C 的凭据红线）；**不是平台凭据** |
-| git 凭据（token） | 平台托管：admin write-through 至**平台独占** `platform/git/credentials`（ro bind → `/run/erix/git/credentials`，#399，user-space §4.1.1）；FDE 自配：容器内自写 `~/.git-credentials` | Git 消费进程（镜像 `/etc/gitconfig`：fill-only helper 读平台那份且排前，`store` 读 FDE 那份兼答） | 不进 DB、平台日志或 audit payload；不通过环境变量投放；平台那份容器内**挂载级只读**，git 的 401-erase 写不到它 |
-| DB 凭据 | **无** | — | D1'：Postgres 业务写方只有 portal |
-| docker.sock | **不挂载** | — | 不变式一 |
+| **per-container token** | env `ERIX_STATION_TOKEN` (injected by portal when the container is created) | **agentd only**; stripped from the env when the worker is forked (the FDE has a shell, and under the same UID it can read agentd's `/proc/<pid>/environ` -- an "FDE self-harm" residual risk, see §11.2) | the container's one and only platform credential (D1'); revoking it yields `401 token_revoked` + SSE `revoke` |
+| LLM gateway virtual key | **does not exist inside the container** (H-B D-4); the real virtual key exists only in the host Traefik dynamic configuration (600, writable by portal, read-only for Traefik) | **no process can read it**; Traefik injects `Authorization` based on the source subnet | carries quota / model allowlist / revocability (the credential red line of spec §11.3 mode C); **it is not a platform credential** |
+| git credentials (token) | platform-managed: admin write-through to the **platform-exclusive** `platform/git/credentials` (ro bind → `/run/erix/git/credentials`, #399, user-space §4.1.1); FDE-configured: the container writes its own `~/.git-credentials` | the Git-consuming process (image's `/etc/gitconfig`: the fill-only helper reads the platform copy and is ordered first, `store` reads the FDE copy and answers as fallback) | never enters the DB, platform logs, or audit payloads; never delivered via environment variables; inside the container the platform copy is **read-only at mount level**, so git's 401-erase cannot write to it |
+| DB credentials | **none** | — | D1': portal is the only business writer into Postgres |
+| docker.sock | **not mounted** | — | invariant 1 |
 
-> **容器内零真实 LLM 凭据（H-B D-4 红线，issue #8 清理过时描述）**：容器 config（`~/.erix/config.json`）里只有**占位 key** + `endpoint=https://llm.<base>/v1`；**不存在任何真实 LLM key、没有 `ERIX_API_KEY_FILE`、没有独立 key 文件**——`erix-agent` 的 `apiKeyFile` / `resolveApiKey` / `createEnvModelConfigProvider` / `createStaticModelConfigProvider` 等真实凭据路径在 H-B 下**一律不使用**（§1.3/§6.3）。真实虚拟 key 只存在于宿主 Traefik 动态配置（600），由 Traefik 按来源子网注入 `Authorization`。凡出现「key 文件注入容器 / `ERIX_API_KEY_FILE`」的描述均视为过时。
+> **Zero real LLM credentials inside the container (H-B D-4 red line; issue #8 cleaned up the outdated descriptions)**: the container config (`~/.erix/config.json`) holds only a **placeholder key** + `endpoint=https://llm.<base>/v1`; **no real LLM key exists, there is no `ERIX_API_KEY_FILE`, and there is no separate key file** -- the real-credential code paths of `erix-agent` such as `apiKeyFile` / `resolveApiKey` / `createEnvModelConfigProvider` / `createStaticModelConfigProvider` are **never used** under H-B (§1.3/§6.3). The real virtual key exists only in the host Traefik dynamic configuration (600), and Traefik injects `Authorization` based on the source subnet. Any description of the form "the key file is injected into the container / `ERIX_API_KEY_FILE`" counts as outdated.
 
 ### 11.2 「容器不监听端口」对比原 push 方案
 
