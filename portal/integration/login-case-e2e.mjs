@@ -13,7 +13,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { credsFileCandidates } from './lib/dev-creds.mjs';
 import { hostResolverRules, shouldSoftSkip, uiSoft } from './lib/e2e-ui-soft.mjs';
-import { SLOT_MODEL_TYPES } from '../shared/llm-slots.js';
+import { slotAcceptsType } from '../shared/llm-slots.js';
 
 process.env.NODE_TLS_REJECT_UNAUTHORIZED = '0';
 
@@ -323,12 +323,12 @@ test('login/email case-insensitive live-stack acceptance (#1011)', { timeout: 30
 
     const providersResponse = await requestJson('/api/admin/llm/providers', { cookies: adminCookies });
     assert.equal(providersResponse.status, 200, `LiteLLM provider 目录不可用：${statusMessage(providersResponse)}`);
-    // 主模型候选的判据与产品侧同一条，且**取自同一个单源**（`portal/shared/llm-slots.js`，#1091；
+    // 主模型候选的判据与产品侧同一条，且**调用的是同一个单源的谓词**（`portal/shared/llm-slots.js`，#1091；
     // 口径来自 #1048/PR #1040）：对话类 = text 或 vision（后者是能看图的对话模型），再加 tool_calling。
     const provider = providersResponse.json?.items?.find((item) =>
-      item.models?.some((model) => model.enabled === true && SLOT_MODEL_TYPES.main.includes(model.type) && model.tool_calling === true));
+      item.models?.some((model) => model.enabled === true && slotAcceptsType('main', model.type) && model.tool_calling === true));
     const model = provider?.models?.find((item) =>
-      item.enabled === true && SLOT_MODEL_TYPES.main.includes(item.type) && item.tool_calling === true);
+      item.enabled === true && slotAcceptsType('main', item.type) && item.tool_calling === true);
     assert.ok(provider && model, '没有启用的对话类（text/vision）tool-calling 模型，无法构造合法的开户请求');
 
     const suffix = crypto.randomBytes(6).toString('hex');

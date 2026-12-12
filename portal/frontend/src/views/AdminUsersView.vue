@@ -10,7 +10,7 @@ import { modelOptionLabel } from '../lib/modelLabel';
 import { fmtUsdCompact } from '../lib/money';
 import { usageCadenceOf, usageKindOf } from '../lib/usageLabel';
 import { useAuthStore } from '../stores/auth';
-import { SLOT_MODEL_TYPES } from '@shared/llm-slots';
+import { slotAcceptsType } from '@shared/llm-slots';
 
 const { t, locale } = useI18n();
 const admin = useAdminStore();
@@ -116,20 +116,20 @@ const onboardableGitHosts = computed(() =>
 const isEnabledModel = (model: LlmModel) => model.enabled;
 const onboardableLlmProviders = computed<LlmProvider[]>(() =>
   admin.providers.filter((provider) =>
-    provider.models.some((model) => isEnabledModel(model) && SLOT_MODEL_TYPES.main.includes(model.type) && model.tool_calling)),
+    provider.models.some((model) => isEnabledModel(model) && slotAcceptsType('main', model.type) && model.tool_calling)),
 );
 const selectedNewLlmProvider = computed(() =>
   onboardableLlmProviders.value.find((provider) => provider.id === userForm.llm.provider_id) ?? null,
 );
 const newMainModelOptions = computed(() =>
   (selectedNewLlmProvider.value?.models ?? [])
-    .filter((model) => isEnabledModel(model) && SLOT_MODEL_TYPES.main.includes(model.type) && model.tool_calling),
+    .filter((model) => isEnabledModel(model) && slotAcceptsType('main', model.type) && model.tool_calling),
 );
 const newEmbeddingModelOptions = computed(() =>
-  (selectedNewLlmProvider.value?.models ?? []).filter((model) => isEnabledModel(model) && model.type === 'embedding'),
+  (selectedNewLlmProvider.value?.models ?? []).filter((model) => isEnabledModel(model) && slotAcceptsType('embedding', model.type)),
 );
 const newVisionModelOptions = computed(() =>
-  (selectedNewLlmProvider.value?.models ?? []).filter((model) => isEnabledModel(model) && model.type === 'vision'),
+  (selectedNewLlmProvider.value?.models ?? []).filter((model) => isEnabledModel(model) && slotAcceptsType('vision', model.type)),
 );
 const addUserLlmValid = computed(() =>
   admin.providersLoaded

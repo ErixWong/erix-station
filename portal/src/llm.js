@@ -10,11 +10,6 @@ export { LlmGatewayError };
 
 export const LLM_MODEL_TYPES = ['text', 'embedding', 'vision', 'rerank', 'audio-tts', 'audio-stt', 'image-gen'];
 
-// 主模型槽接受的类型：判据住在单源 `portal/shared/llm-slots.js`（#1091；口径来自 #1048/PR #1040），
-// 本处只保留**导出名**给既有调用方用。'vision' 是「能看图的对话模型」（typeToMode('vision') 落
-// mode=chat），所以它能当主模型；embedding/rerank/audio-*/image-gen 不是对话模型 ⇒ 仍拒。
-export const MAIN_SLOT_MODEL_TYPES = SLOT_MODEL_TYPES.main;
-
 export function typeToMode(type) {
   switch (type) {
     case 'embedding':

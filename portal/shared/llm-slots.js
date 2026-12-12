@@ -13,7 +13,12 @@
  *
  * 契约红线：**只有一个真源，不许各处各维护一份**——防漂移测试见
  * `portal/test/llm-slots-single-source.test.js`（钉字面取值、钉 `text` + `vision` 那个数组字面量
- * 全仓只出现在本文件一次、钉四个消费点文件各自 import 了本文件）。
+ * 全仓只出现在本文件一次、钉四个消费点文件各自 import 并且**把谓词用在判据里**、钉
+ * `DEDICATED_SLOT_KEYS` 是从本表派生的、钉未知槽位名一律显式抛错）。
+ *
+ * 派生纪律：连「哪些是专用槽」这种看起来不像判据的东西也不另写一份字面量（见
+ * `DEDICATED_SLOT_KEYS`）——前端下拉过去写着 `['embedding', 'vision']`，本质是「槽名 == 类型名」
+ * 的隐含假设，而主模型槽就不成立，同一份知识因此在仓库里有第三种写法。
  *
  * 纪律：纯 ESM、零依赖、`Object.freeze`；**不许 import 任何 Node 内置模块或 npm 包**
  * （前端 vite 会原样打进浏览器包）。
@@ -32,8 +37,36 @@ export const SLOT_MODEL_TYPES = Object.freeze({
   vision: Object.freeze(['vision']),
 });
 
+/**
+ * 取该槽位的允许类型；**未知或漏传槽位一律显式抛错**。
+ *
+ * 为什么不是 `SLOT_MODEL_TYPES[slot].includes(...)` 让它自己炸：槽位名是各处手打的字符串，
+ * 打错会得到裸的 `TypeError: Cannot read properties of undefined (reading 'includes')`——
+ * 在 HTTP 路径上会冒成 500，且完全看不出是哪个槽位写错了。这里换成点名槽位的显式报错，
+ * 让「新增一个槽位却忘了在某处登记」这类漂移在第一次调用时就暴露。
+ * （`TypeError` 是全局构造器，不是依赖，不违反本文件零 import 的纪律。）
+ */
+const requireSlot = (slot) => {
+  const types = SLOT_MODEL_TYPES[slot];
+  if (!types) {
+    throw new TypeError(`unknown llm slot: ${String(slot)}（只能是 ${Object.keys(SLOT_MODEL_TYPES).join('/')}）`);
+  }
+  return types;
+};
+
+/**
+ * 专用槽（非主模型槽）的槽位键：由本表自身派生（不是再抄一份 `embedding`/`vision` 字面量），
+ * 所以将来加第三个专用槽时，遍历专用槽的消费点会自动跟上，不必再改一遍。
+ */
+export const DEDICATED_SLOT_KEYS = Object.freeze(
+  Object.keys(SLOT_MODEL_TYPES).filter((slot) => slot !== 'main'),
+);
+
 /** 某槽位是否接受该模型类型（调用方需先自行把类型归一化成上表的取值域）。 */
-export const slotAcceptsType = (slot, type) => SLOT_MODEL_TYPES[slot].includes(type);
+export const slotAcceptsType = (slot, type) => requireSlot(slot).includes(type);
 
 /** 该槽位是否要求模型支持 tool_calling（只有主模型槽要——它要驱动工具调用循环）。 */
-export const slotRequiresToolCalling = (slot) => slot === 'main';
+export const slotRequiresToolCalling = (slot) => {
+  requireSlot(slot); // 先校验槽位名：未知槽位不许静默当成「不需要 tool_calling」
+  return slot === 'main';
+};

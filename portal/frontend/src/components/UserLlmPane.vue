@@ -8,7 +8,7 @@
 import { computed, onMounted, ref, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { api, ApiError } from '../api';
-import { SLOT_MODEL_TYPES } from '@shared/llm-slots';
+import { DEDICATED_SLOT_KEYS, slotAcceptsType } from '@shared/llm-slots';
 import { modelOptionLabel } from '../lib/modelLabel';
 import { useAdminStore, type AdminUser, type GitHost, type LlmModel, type LlmProvider } from '../stores/admin';
 
@@ -73,9 +73,9 @@ const enabledModels = computed<LlmModel[]>(() => {
   return (p?.models ?? []).filter((m) => m.enabled);
 });
 
-const mainOptions = computed(() => enabledModels.value.filter((m) => SLOT_MODEL_TYPES.main.includes(m.type) && m.tool_calling === true));
-const embeddingOptions = computed(() => enabledModels.value.filter((m) => m.type === 'embedding'));
-const visionOptions = computed(() => enabledModels.value.filter((m) => m.type === 'vision'));
+const mainOptions = computed(() => enabledModels.value.filter((m) => slotAcceptsType('main', m.type) && m.tool_calling === true));
+const embeddingOptions = computed(() => enabledModels.value.filter((m) => slotAcceptsType('embedding', m.type)));
+const visionOptions = computed(() => enabledModels.value.filter((m) => slotAcceptsType('vision', m.type)));
 
 // 下拉标签一律走 modelOptionLabel（展示名 [+ 调用名]）：**不要**再拼 model_id——那是 LiteLLM
 // 主键 UUID，摊到界面上就是「920aa0c6-f336-… — deepseek-flash」这种读不得的东西。只管显示，
@@ -112,13 +112,16 @@ function fillModelSelects() {
   embeddingModelId.value = '';
   visionModelId.value = '';
   if (cfg.value?.main?.model_id) {
-    const cur = ms.find((m) => m.model_id === cfg.value!.main!.model_id && m.tool_calling === true && SLOT_MODEL_TYPES.main.includes(m.type));
+    const cur = ms.find((m) => m.model_id === cfg.value!.main!.model_id && m.tool_calling === true && slotAcceptsType('main', m.type));
     if (cur) mainModelId.value = cur.id;
   }
-  for (const slot of ['embedding', 'vision'] as const) {
+  // 专用槽槽位键也来自单源派生（#1091）：这里原来写着 `['embedding', 'vision'] as const`，
+  // 隐含「槽名 == 类型名」的假设（主模型槽就不成立）。断言只为把类型收窄到本 pane 的三个
+  // 下拉分支上，取值仍由表决定。
+  for (const slot of DEDICATED_SLOT_KEYS as readonly ('embedding' | 'vision')[]) {
     const mid = cfg.value?.[slot]?.model_id;
     if (mid) {
-      const cur = ms.find((m) => m.model_id === mid && m.type === slot);
+      const cur = ms.find((m) => m.model_id === mid && slotAcceptsType(slot, m.type));
       if (cur) {
         if (slot === 'embedding') embeddingModelId.value = cur.id;
         else visionModelId.value = cur.id;
