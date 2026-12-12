@@ -3,7 +3,7 @@
 > **Language:** English · [简体中文](README.zh.md)
 
 This directory holds **evidence screenshots**: whenever an issue / PR references them it must use **the address on `main`**, never reference them from a feature branch or a temporary branch
-(branches get deleted, branches get force pushed, and the image breaks——measured once on 2026-11-28: the images were parked on an `assets-*` branch,
+(branches get deleted, branches get force pushed, and the image breaks — measured once on 2026-11-28: the images were parked on an `assets-*` branch,
 and later we ourselves saw that it was not dependable).
 
 ## Rules

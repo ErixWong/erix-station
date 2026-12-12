@@ -1,4 +1,4 @@
-# Event-driven platform —— codename "锯脂鲤"
+# Event-driven platform  —  codename "锯脂鲤"
 
 > **Language:** English · [简体中文](README.zh.md)
 
@@ -38,7 +38,7 @@ Three reasons, none of them "too many files":
 
 1. **It is not the station spec.** The station spec answers "how one run happens safely"; this directory answers
    "whether this run should happen, and whether it counts once it happens". Mixing it into `fde-platform.md` would let the two documents pollute each other
-   —— and station is about to get a major upgrade, so the cost of pollution would double.
+    —  and station is about to get a major upgrade, so the cost of pollution would double.
 2. **It spans products.** The same model must serve both station (the development workstation) and a standalone product (the digital employee).
    Writing it into the station spec amounts to hard-coding the product boundary onto the first customer.
 3. **It is research, not a finalized spec.** The directory boundary makes "what is decided and what is still to be proven" distinguishable at a glance.
@@ -59,7 +59,7 @@ Three reasons, none of them "too many files":
 | [06-execution-and-recovery](06-execution-and-recovery.md) | why clock-in macros need no subagent, the three things about auto-opening a session, **completion → review → feedback**, **failure → triage → recovery** | "is running it automatically every day fine", "how the review result flows back" |
 | [07-surfaces-and-panel](07-surfaces-and-panel.md) | admin-console template definition / user session dropdown / background execution, three surfaces + **the user-side trigger→action→result panel** | "how to present the interface", "did it run" |
 | [08-watch-and-review](08-watch-and-review.md) | **the convergence of watch and review**: one chain, **one adjudicator** (the platform only collects facts and does not render verdicts, why the mechanical criteria layer was removed) + a concept diagram (M1/M8/M9/M7 ↔ watch) + a fact-collection checklist + **reading the live directory** (#690 removed the original "worktree frozen copy" plan) + read-only (no shell given) + **a fixed format for the verdict's first line** + feedback | "what this framework actually looks like", "why not build a mechanical layer" |
-| [09-observability](09-observability.md) | **observability**: how to answer "did it run, and with what result"——**three-tier questions** (seen? / hit? / done?) + the four-state verdict table + the user watch panel + admin-console List & Filter + the aggregation terms | "did it actually run", "why it did not run" |
+| [09-observability](09-observability.md) | **observability**: how to answer "did it run, and with what result" — **three-tier questions** (seen? / hit? / done?) + the four-state verdict table + the user watch panel + admin-console List & Filter + the aggregation terms | "did it actually run", "why it did not run" |
 | [10-implementation-contract](10-implementation-contract.md) | **the implementation contract**: the single source of truth for enums / the W2→W3 intent object / request-response for the five HTTP API groups / the ownership patch / the criteria command / the W4 split / the M7 executor | "how implementers interface with each other", "don't each improvise" |
 
 ⚠ **04 and 05 are deliberately kept apart**: a scenario stress test ≠ the first-version commitment. Merging them into one would let "scenarios we discussed" be read as "things to build".
@@ -85,7 +85,7 @@ Three reasons, none of them "too many files":
    **[measured] observation**: within `portal/src`'s 25,048 lines, the part classifiable as the execution substrate already exists (code weighing + `internal.js`
    classifying its 52 exports); **[inference] the layering conclusion**: "therefore it should be the decision plane" is inferred from that observation, not measured.
 4. **Do not extract the substrate now.** The license to extract is not "the products have split" but **the first non-agent workload**
-   —— most likely the probe container of an external source. **[inference]**
+    —  most likely the probe container of an external source. **[inference]**
 5. **The split axis between the two versions is "the boundary between the event source and the object acted upon"** (inside the system / outside the system), not "how many features".
    The simplified version = internal events drive internal resources, **zero credentials, zero egress, zero new sources of truth**. **[inference]**
 6. **What the simplified version cuts is the external trouble, not the system's trouble.** a feedback loop, silent non-triggering, choosing the wrong observability surface, runaway cost,
@@ -93,7 +93,7 @@ Three reasons, none of them "too many files":
 7. **The macro model is the shape of the simplified version, not an add-on feature.** Replacing "user-writable rules" with "admin-defined macros + user subscriptions"
    ⇒ the rules language, the rules permission model, unpredictable cost — **all three vanish together**. **[inference]**
 8. **When the number of customers = 1, its value is not reckoned by the market, but by "how many hours it redeems you out of eight thousand lines of ceremony".**
-   this criterion is falsifiable and can be verified in the first week. **[unverified]** —— this is exactly what Proposition 5 is meant to measure.
+   this criterion is falsifiable and can be verified in the first week. **[unverified]**  —  this is exactly what Proposition 5 is meant to measure.
 
 ## 6. Relationship with the existing documents
 
@@ -111,7 +111,7 @@ Three reasons, none of them "too many files":
 **锯脂鲤** (Serrasalmidae, piranha). Take three properties: **pack predation** (small run + many rules, not one big agent),
 **bites only what is there** (criterion-driven, does not plan), **dies out of water** (out of the cage / container it is nothing).
 
-Extra reason: the piranha's most famous negative association is "**the pack out of control**" —— that is precisely the failure mode this platform fears most
+Extra reason: the piranha's most famous negative association is "**the pack out of control**"  —  that is precisely the failure mode this platform fears most
 (a feedback loop, runaway cost, combinations no one anticipated emerging). **A codename that writes its own failure mode into its name is an honest codename.**
 
 ⚠ **Internal codename only.** The external product name needs a fresh one: `Piranha` is already fully taken in the English world (Piranha CMS / AWS Piranha /
