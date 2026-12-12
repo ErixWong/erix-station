@@ -1,39 +1,39 @@
 > **Language:** English · [简体中文](runner-integration.zh.md)
 
-# FDE 容器内 runner 集成设计
+# FDE in-container runner integration design
 
-> 状态：**设计基线；runner 已实现**（部署/实现边界见 `runner/README.md`）。
-> 依据：[`fde-platform.md`](fde-platform.md)（主规格，下称「规格 §x」）、[`principles.md`](principles.md)（原理与硬约束）、[`../api/portal.md`](../api/portal.md)（API 契约，下称「portal.md §x」）、[`../data/model.md`](../data/model.md) + [`../data/schema.sql`](../data/schema.sql)（数据模型，下称「model.md §x」）、上游引擎源码 [erix-agent](https://github.com/ErixWong/erix-agent)（runner 的 pin **以 `runner/package.json` 的 `erix-agent` 字段现读为准**，261204 现查 = **0.36.0**（工单 261204-01 升 pin，工单 261204-07 追号；与根 `package.json` 同源；0.36.0 为**纯加法版**（给终局 `summarizer_failed` 的 `error.details` 加预算事实），未动默认值与事件面）；⚠ **0.35.0 删了 `createFileTools` 的 `allowRead`/`allowWrite`（上游 #1051）并退役 `searchText`** ⇒ 本站的文件工具自 0.35 起**不再直接装上游件**，而是收编 v0.34.0 的实现（**§1.4**）；本文保留的 v0.3.5 / v0.9.0 / v0.14.0 行号与设计决策均为**历史锚点**，store 现状以 §9 与 `runner/lib/store.js` 为准）。
+> Status: **design baseline; runner implemented** (for the deployment / implementation boundary see `runner/README.md`).
+> Basis: [`fde-platform.md`](fde-platform.md) (the main spec, referred to below as "Spec §x"), [`principles.md`](principles.md) (principles and hard constraints), [`../api/portal.md`](../api/portal.md) (API contract, referred to below as "portal.md §x"), [`../data/model.md`](../data/model.md) + [`../data/schema.sql`](../data/schema.sql) (data model, referred to below as "model.md §x"), and the upstream engine source [erix-agent](https://github.com/ErixWong/erix-agent) (runner's pin is **read live from the `erix-agent` field of `runner/package.json`**, read on 261204 = **0.36.0** (ticket 261204-01 raised the pin, ticket 261204-07 assigned the number; same source as the root `package.json`; 0.36.0 is a **purely additive release** (it adds the budget facts to the terminal `summarizer_failed`'s `error.details`), leaving the defaults and the event surface untouched); ⚠ **0.35.0 removed `createFileTools`'s `allowRead`/`allowWrite` (upstream #1051) and retired `searchText`** ⇒ this site's file tools from 0.35 onward **no longer install the upstream package directly**, but vendored the v0.34.0 implementation (**§1.4**); the v0.3.5 / v0.9.0 / v0.14.0 line numbers and design decisions retained in this document are all **historical anchors**, and store's current state is governed by §9 and `runner/lib/store.js`.
 >
-> **本文是平台最核心的实现层设计**：FDE 容器内 `station-agentd` / `station-runner` 两个可执行的进程模型、与 portal 的出站协议、IPC、run 生命周期、事件路径、store adapter、审批中转、失败恢复。目标是「实现者可直接照做」。
+> **This document is the platform's most core implementation-layer design**: the process model of the two executables `station-agentd` / `station-runner` inside the FDE container, the outbound protocol with portal, IPC, the run lifecycle, the event path, the store adapter, approval relaying, failure recovery. The goal is that "an implementer can follow it directly".
 >
-> **已定决策（不可改）**：
-> - **D1' 容器不持有 DB 凭据**：所有 DB 写入经 portal 的 internal HTTP API；容器唯一的平台凭据是 **per-container token**（建容器时生成、存 DB、注入容器）。Postgres 的业务写方只有 portal。（决策者裁定 B 方案；覆盖规格 §10.3「容器 → portal 写 DB」的旧描述）
-> - **D2' 存储纯 DB（Postgres），不做 file 副本**：runner 的 TranscriptStore 实现 = 调 portal internal 端点的 HTTP adapter，不是直连 PG，也不落本地 JSONL 副本。（决策者裁定；**明确不采纳**规格 §9.3「本地 file 优先 + DB 异步复制」的强烈建议，其 DB 抖动风险改由 §9.2 的重试包装补偿，代价见 §9.4）
-> - **D3' 会话层（createSession/submit/stop/history）由本平台实现**：上游 erix-agent 把「会话管理 / skills / MCP」列为**永久非目标**（erix-agent `docs/requirements.md` §2「非目标（永远不做）」），因此规格 §13.1「等上游抽 `src/session` 发 0.4.0」的 P0 **作废**。
-> - **D4' 引擎接口面**：只用上游 run 级能力——`runToolLoop` + `TranscriptStore` 接口 + `erix-agent/tools`（jail / file-tools / registry / recall）+ `erix-agent/contract-tests` + `config/*`。
+> **Settled decisions (not changeable)**:
+> - **D1' the container holds no DB credentials**: all DB writes go through portal's internal HTTP API; the container's only platform credential is a **per-container token** (generated when the container is created, stored in DB, injected into the container). The only business writer to Postgres is portal. (the decision-maker ruled for plan B; overrides the old description in Spec §10.3 "container → portal writes DB")
+> - **D2' storage is pure DB (Postgres), no file replica**: runner's TranscriptStore implementation = an HTTP adapter calling portal's internal endpoints, not a direct connection to PG, and it does not drop a local JSONL replica. (the decision-maker ruled; **explicitly does not adopt** the strong recommendation in Spec §9.3 "local file first + async DB replication", whose DB-flakiness risk is instead compensated by the retry wrapper in §9.2, cost see §9.4)
+> - **D3' the session layer (createSession/submit/stop/history) is implemented by this platform**: upstream erix-agent lists "session management / skills / MCP" as a **permanent non-goal** (erix-agent `docs/requirements.md` §2 "non-goals (never done)"), so the P0 in Spec §13.1 "wait for upstream to extract `src/session` and release 0.4.0" is **voided**.
+> - **D4' the engine interface surface**: only use upstream's run-level capabilities —— `runToolLoop` + the `TranscriptStore` interface + `erix-agent/tools` (jail / file-tools / registry / recall) + `erix-agent/contract-tests` + `config/*`.
 
 ---
 
-## 1. 目标、非目标与上游边界
+## 1. Goals, non-goals and the upstream boundary
 
-### 1.1 目标
+### 1.1 Goals
 
-1. 在 FDE 容器内提供**常驻桥接进程（station-agentd）**与**每 run 一个的执行进程（station-runner worker）**，把 portal 的会话/任务模型对接到 erix-agent 的 `runToolLoop`。
-2. 全部平台通讯**出站**（容器不监听任何对外端口），满足三条不变式（仓库 README）与原理一/三/四。
-3. run 的事件、transcript、checkpoint、用量、审批全部经 portal internal API 落中心 DB（D1'/D2'），容器可随时重建（原理三）。
-4. 支撑规格 §10 的事件流与 portal.md §5 的 SSE 语义（断线重放、seq 单调）。
+1. Provide a **resident bridge process (station-agentd)** and a **per-run execution process (station-runner worker)** inside the FDE container, hooking portal's session/task model into erix-agent's `runToolLoop`.
+2. All platform communication is **outbound** (the container listens on no outward port), satisfying the three invariants (repo README) and principles one / three / four.
+3. A run's events, transcript, checkpoint, usage, and approvals all land in the central DB via the portal internal API (D1'/D2'), so the container can be rebuilt at any time (principle three).
+4. Support the event stream of Spec §10 and the SSE semantics of portal.md §5 (disconnect replay, monotonic seq).
 
-### 1.2 非目标
+### 1.2 Non-goals
 
-| 非目标 | 归属 |
+| Non-goal | Owner |
 |---|---|
-| agent 逻辑（工具循环、压缩、judge、checkpoint 恢复语义） | erix-agent（原理五） |
-| 会话管理 / skills / MCP | 上游**永久非目标**（`docs/requirements.md` §2）；本平台**自己实现会话层**（D3'），skills/MCP 本期不做 |
-| 容器创建/销毁/镜像/资源限额 | portal（Docker API，规格 §4/§14） |
-| 端口分配与路由 | portal（规格 §8） |
-| git clone / git 凭据 / 项目目录 **内容** | FDE 在容器内自理（规格 §7.2/§12.2，决策者裁定）；项目目录的**准备（确保存在）归 agentd**（§6.2；D8 修订 2026-09-24 起不再使用 worktree） |
-| LLM 出口管控 | 安全团队网络层（规格 §11.2，issue #3） |
+| agent logic (the tool loop, compaction, judge, checkpoint-recovery semantics) | erix-agent (principle five) |
+| session management / skills / MCP | upstream **permanent non-goal** (`docs/requirements.md` §2); this platform **implements the session layer itself** (D3'), skills/MCP not done this iteration |
+| container create/destroy/image/resource limits | portal (Docker API, Spec §4/§14) |
+| port allocation and routing | portal (Spec §8) |
+| git clone / git credentials / the project directory **content** | the FDE handles it itself inside the container (Spec §7.2/§12.2, decision-maker ruled); **preparing (ensuring existence of) the project directory belongs to agentd** (§6.2; since the D8 revision on 2026-09-24 worktree is no longer used) |
+| LLM egress control | the security team's network layer (Spec §11.2, issue #3) |
 
 ### 1.3 为什么会话层由我们实现（D3'/D4'）
 
