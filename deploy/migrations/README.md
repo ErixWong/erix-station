@@ -150,20 +150,20 @@ or the image version is newer/older than the database. The two cases are handled
 ⚠ that table has since been dropped by `0041` ⇒ this operational action is **history** from then on; now only `VACUUM (FULL, ANALYZE) run_events;` is needed,
 measured **4.64 MB → 565 KB** (565,248 B, −87.8%, `VACUUM FULL` took 0.179 s).
 
-## 部署顺序：`0033` 必须**先部署新代码、再跑迁移**（issue #502）
+## Deployment order: `0033` **must deploy the new code first, then run the migration** (issue #502)
 
-- **`0033` 是纯清理迁移**（语句区只有 `DELETE` 与观测，零 `CREATE/DROP/ALTER`），但它清完之后会**量一遍残留**：
-  仍有 stream 档碎片 ⇒ **`RAISE EXCEPTION`**（不是 `WARNING`）。带残留记成功 = `schema_migrations` 落下
-  「已清完」这一行、表里却还躺着几十万行碎片，而迁移的可观测面只有 rc 与 NOTICE，`WARNING` 挡不住 COMMIT。
-- **量到残留的真实原因只有一个：部署顺序倒了。**拦住碎片写入的代码（`portal/src/internal.js` 的 U3 写循环问
-  引擎 `eventTierOf`）与这支迁移在**同一个 commit**里 ⇒ 旧版 portal 还在上报碎片时跑迁移，必然一边清一边写。
-  所以：**先把新 portal 镜像部署起来，再让迁移跑**（compose 路径 `MIGRATE_ON_START: "1"` 下，起新镜像本身就是
-  在跑新迁移，顺序天然成立；手工/救灾路径分开跑这两步时才需要记住它）。
-- **失败可重放，不是死局**：新代码上线后重跑 `0033` 即可（第二遍清 0 行、rc=0）。
-- **磁盘回收不在迁移里，要手工跑**：`VACUUM` 不能跑在事务块里（25001），而迁移 runner 是单事务 ⇒ 写进迁移文件
-  就是整个迁移失败、portal 拒启。`DELETE` 跑完体积**一个字节都不动**（实测：877,155 行删完仍是
-  494,960,640 B），只有 `VACUUM (FULL, ANALYZE) run_events` 才回收（实测降到 5,578,752 B）。它拿
-  `ACCESS EXCLUSIVE` ⇒ **在迁移事务之外、低峰期手工跑**。
+- **`0033` is a pure cleanup migration** (its statement region has only `DELETE` and observation, zero `CREATE/DROP/ALTER`), but once it finishes cleaning it **measures the residue once**:
+  if stream-tier fragments still remain ⇒ **`RAISE EXCEPTION`** (not `WARNING`). Recording success while residue remains = `schema_migrations` records
+  the "already cleaned up" row, yet hundreds of thousands of fragment rows still lie in the table, and the migration's observable surface is only rc and NOTICE, `WARNING` cannot block COMMIT.
+- **there is only one real reason the residue measures nonzero: an inverted deployment order.** The code that blocks fragment writes (the U3 write loop in `portal/src/internal.js` asks the
+  engine `eventTierOf`) is in the **same commit** as this migration ⇒ running the migration while the old portal is still reporting fragments necessarily writes while cleaning.
+  so: **bring up the new portal image first, then let the migration run** (under the compose path `MIGRATE_ON_START: "1"`, bringing the new image up is itself
+  running the new migration, so the order holds by itself; it only needs remembering when the manual/disaster-recovery path runs these two steps separately).
+- **a failure is replayable, not a dead end**: once the new code is live, just rerun `0033` (the second pass cleans 0 rows, rc=0).
+- **disk reclaim is not in the migration, it must be run by hand**: `VACUUM` cannot run inside a transaction block (25001), and the migration runner is a single transaction ⇒ writing it into the migration file
+  means the whole migration fails and portal refuses to start. After `DELETE` finishes the size **does not move by a single byte** (measured: after deleting 877,155 rows it is still
+  494,960,640 B), only `VACUUM (FULL, ANALYZE) run_events` reclaims it (measured down to 5,578,752 B). It takes
+  `ACCESS EXCLUSIVE` ⇒ **run it by hand, outside the migration transaction, during low-traffic hours**.
 
 ## 迁移身份：增量迁移**必须**由平台库角色执行（issue #280）
 
