@@ -283,27 +283,27 @@ Path: `/home/<user>/.erix/manifest.json`. For the structure see §5.3.
 
 ---
 
-## 5. 原子写与多文件一致性
+## 5. Atomic write and multi-file consistency
 
-### 5.1 单文件原子写（每个平台文件都走这套）
+### 5.1 Single-file atomic write (every platform file goes through this)
 
-1. **temp 命名**：与目标文件**同目录**、`<目标名>.<随机 8 hex>.tmp`（例 `ports.json.9f2c1a4b.tmp`）。同目录保证 `rename` 是**同文件系统内**的原子替换（跨目录/跨挂载点 rename 可能退化为 copy，失去原子性）。
-2. **写 + fsync 文件**：以 `O_WRONLY|O_CREAT|O_EXCL` 打开 temp（防覆盖既有 temp、防预置符号链接）→ 写入完整内容 → `fdatasync`（内容持久化）→ `close`。
-3. **rename 原子替换**：`rename(tmp, target)`——读者要么看到旧文件、要么看到新文件，**绝不会看到半截文件**。
-4. **fsync 目录**：`open(目标目录, O_DIRECTORY)` → `fsync`，把「目录项指向新 inode」这一变更持久化（否则 crash 后 rename 可能丢失、回退到旧文件——这本身安全，但会与 DB 已提交状态偏斜更久）。
-5. **失败处理**：任一步失败 → `unlink(tmp)`（不留垃圾）→ 该物化批次进入失败重试（§7）。
+1. **temp naming**: **the same directory** as the target file, `<target name>.<random 8 hex>.tmp` (example `ports.json.9f2c1a4b.tmp`). The same directory guarantees that `rename` is an atomic replacement **within the same filesystem** (a rename across directories/mount points may degrade into a copy, losing atomicity).
+2. **Write + fsync the file**: open the temp with `O_WRONLY|O_CREAT|O_EXCL` (prevents overwriting an existing temp, prevents a pre-set symlink) → write the complete content → `fdatasync` (persists the content) → `close`.
+3. **rename atomic replacement**: `rename(tmp, target)`——a reader sees either the old file or the new file, **never a partially written file**.
+4. **fsync the directory**: `open(target directory, O_DIRECTORY)` → `fsync`, persisting the change "the directory entry points to the new inode" (otherwise, after a crash the rename may be lost and fall back to the old file——this is itself safe, but it stays skewed from the DB's already committed state for longer).
+5. **Failure handling**: if any step fails → `unlink(tmp)` (leaves no garbage) → this materialization batch enters failure retry (§7).
 
-### 5.2 平台文件权限落盘顺序
+### 5.2 Flush-to-disk order of platform file permissions
 
-文件先以 `0600` 写入 temp（内容不提前泄漏），rename 前用 `fchmod` 设为最终模式（`0644` / `0444`），再 rename。避免「rename 后、chmod 前」出现一个短暂可写的最终文件。
+The file is first written to the temp with `0600` (the content does not leak prematurely), then `fchmod` sets the final mode (`0644` / `0444`) before the rename, and only then is the rename performed. This avoids a briefly writable final file appearing "after rename, before chmod".
 
-### 5.3 多文件一致性：generation + manifest
+### 5.3 Multi-file consistency: generation + manifest
 
-单文件原子替换只保证**每个文件**完整，不保证**多个文件之间**是同一代。例：一次端口分配同时重写 `ports.json`（项目 A）与 `manifest.json`，worker 若在两次 rename 之间读，可能读到「新 ports.json + 旧 manifest」。用 manifest 作为**提交点**解决：
+Single-file atomic replacement only guarantees that **each file** is complete; it does not guarantee that **across multiple files** the content belongs to the same generation. Example: one port allocation rewrites `ports.json` (project A) and `manifest.json` at the same time; if a worker reads between the two renames, it may read "new ports.json + old manifest". This is solved by using the manifest as the **commit point**:
 
-**manifest 文件名**：`/home/<user>/.erix/manifest.json`。
+**manifest file name**: `/home/<user>/.erix/manifest.json`.
 
-**结构**：
+**Structure**:
 
 ```json
 {
@@ -321,23 +321,23 @@ Path: `/home/<user>/.erix/manifest.json`. For the structure see §5.3.
 }
 ```
 
-| 字段 | 语义 |
+| Field | Semantics |
 |---|---|
-| `generation` | 该 FDE 用户空间的物化批次号，**单调递增**。任一批次有任一文件内容变化时 +1；内容无变化的重物化**不**递增（幂等，§9）。 |
-| `files` | 当前 generation 下**全部**平台文件的**内容哈希**（`sha256`）与 per-file `revision`（该文件内容变化次数，诊断用）。**keys 用容器内绝对路径**（读者是容器进程）。 |
-| `materialized_at` | 本 generation 的物化时刻（UTC ISO 8601） |
+| `generation` | the materialization batch number of this FDE user space, **monotonically increasing**. +1 whenever any file's content changes in a batch; a re-materialization with no content change does **not** increment (idempotent, §9). |
+| `files` | the **content hashes** (`sha256`) of **all** platform files under the current generation, together with the per-file `revision` (how many times this file's content has changed, for diagnosis). **keys use in-container absolute paths** (the reader is a container process). |
+| `materialized_at` | the materialization moment of this generation (UTC ISO 8601) |
 
-**写序（提交点）**：
-1. 重写本次要变更的每个平台文件（各自 tmp + fsync + rename，§5.1）。
-2. **最后**重写 `manifest.json`（tmp + fsync + rename + fsync 目录）——manifest 是「这批文件已全部就位」的提交标记。
+**Write order (commit point)**:
+1. Rewrite every platform file that this batch is going to change (each with its own tmp + fsync + rename, §5.1).
+2. **Last**, rewrite `manifest.json` (tmp + fsync + rename + fsync the directory)——the manifest is the commit marker that says "this batch of files is all in place".
 
-**读序（校验）**：
-1. 读 `manifest.json`（其自身是原子替换，读不到半截）→ 得 generation G 与各文件 `sha256`。
-2. 逐文件读取并计算 `sha256`，与 manifest 记录比对。
-3. **全部匹配** → 使用这批文件；**任一不匹配** → 判定为「读到跨代混合版本」，**放弃本次结果**，退避后重读（建议 20ms → 50ms → 100ms，封顶 3 次）。
-4. 3 次仍不一致 → 视为平台侧物化异常，agentd **告警**（记日志 + 下次心跳上报 `materialize_mismatch`），并**暂停领取新 run**（A8 定稿：不降级到「最后一份一致快照」——单文件原子替换只保证单文件一致，读方没有版本化快照/双目录提交可可靠取回旧一致状态，降级承诺不可实现）。
+**Read order (verification)**:
+1. Read `manifest.json` (it is itself an atomic replacement, so it cannot be read in a partially written state) → get generation G and each file's `sha256`.
+2. Read each file and compute its `sha256`, comparing it against the record in the manifest.
+3. **All match** → use this batch of files; **any mismatch** → judged as "having read a version mixed across generations", **discard this attempt's result**, and re-read after backoff (suggested 20ms → 50ms → 100ms, capped at 3 attempts).
+4. Still inconsistent after 3 attempts → treated as a platform-side materialization anomaly; agentd **raises an alert** (logs it + reports `materialize_mismatch` on the next heartbeat), and **pauses claiming new runs** (A8 final: no downgrade to "the last consistent snapshot"——single-file atomic replacement only guarantees single-file consistency, and the reader has no versioned snapshot / dual-directory commit from which to reliably retrieve the previous consistent state, so a downgrade promise is not implementable).
 
-> 为什么「读 manifest → 读文件 → 比哈希」能保证不读到混合版本：文件被 rename 到新代（G+1）时，其哈希不再等于 manifest 里 G 代记录的值，读方必能检测到，从而重试收敛到某一完整代。物化频率低（端口变更才发生），重试窗口可忽略。
+> Why "read the manifest → read the files → compare hashes" can guarantee not reading a mixed version: when a file is renamed to a newer generation (G+1), its hash no longer equals the value recorded for generation G in the manifest, so the reader must be able to detect it, and retrying converges onto some complete generation. Materialization happens infrequently (only when ports change), so the retry window is negligible.
 
 ### 5.4 FDE 侧读文件必须走 manifest（硬规则）
 
