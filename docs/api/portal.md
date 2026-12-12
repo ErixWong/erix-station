@@ -1061,13 +1061,13 @@ Four kinds of subjects: `admin` (the local break-glass admin), `ordinary FDE` (t
 >
 > **The ticket's `issuer_id` and the subject `user_id` (B4, consistent across the three places)**: issuance (§2.8) records both — `issuer_id` = who signed it (the logged-in user), `user_id` = the subject (the identity granted access); forwardAuth's `private` check (§2.7 step 5) uses **the subject** + **the admin exception**; the audit (§2.7) records `subject_id`/`issuer_id` together. An ordinary FDE self-signing = issuer = subject = owner; an admin signing someone else's private on their behalf = issuer = subject = admin.
 
-### 2.11 跨站请求防护（#234，工单 `feat-261013-01`）
+### 2.11 Cross-site request protection (#234, ticket `feat-261013-01`)
 
-**威胁模型**：session cookie 是 host-only 会话 cookie + `SameSite=Lax`（§2.5）。Lax 只挡「跨站子资源/XHR 携带 cookie」这一半；登录端点在拿到 cookie 前根本不需要 cookie，一发给 `POST /api/auth/login` 就能把用户种成攻击者的会话（登录 CSRF）。本部署又在 Traefik 后面、入口多个（伞域名入口与宿主 tailnet IP 入口，取值见冷层），cookie 自身不区分发起方。故补一道**不读 cookie、不靠配置项**的服务端防线，并把拒绝写审计（可观测）。
+**Threat model**: the session cookie is a host-only session cookie + `SameSite=Lax` (§2.5). Lax only blocks the half about "cross-site subresources/XHR carrying the cookie"; the login endpoint needs no cookie at all before it hands one out, so a single `POST /api/auth/login` can seed the user into the attacker's session (login CSRF). This deployment also sits behind Traefik with several entries (the umbrella-domain entry and the host tailnet IP entry, values in the cold layer), and the cookie itself does not distinguish the initiator. Hence one further server-side defense line that **does not read the cookie and does not rely on any configuration item**, and every rejection is written to the audit log (observability).
 
-**落点**：`portal/src/http.js` 的纯函数 `checkSameOrigin({method, originHeader, secFetchSiteHeader, hostHeader, forwardedHostHeader})` + 豁免包装 `csrfGateFor(req, pathname)`，在 `routeApi` 里、**分派到任何 handler 之前**统一执行（故拒绝一定发生在副作用之前；`POST /api/login` 的 307 兼容跳转也在这道防线之后）。测试：`portal/test/csrf-origin.test.js`。
+**Where it lands**: `portal/src/http.js` has the pure function `checkSameOrigin({method, originHeader, secFetchSiteHeader, hostHeader, forwardedHostHeader})` + the exemption wrapper `csrfGateFor(req, pathname)`, executed inside `routeApi` in one place, **before dispatching to any handler** (so a rejection always happens before any side effect; the 307 compatibility redirect of `POST /api/login` also sits after this defense line). Test: `portal/test/csrf-origin.test.js`.
 
-**作范围**：只有写方法 `POST / PUT / PATCH / DELETE` 参与校验（方法名大小写不敏感）；`GET / HEAD / OPTIONS` 一律放行——SSE `GET /api/sessions/:id/events`（§5）与预览 ticket 的 302 兑换（§2.7/§2.8）都是 GET，不得被打断。
+**Scope of action**: only the write methods `POST / PUT / PATCH / DELETE` take part in the check (the method name is case-insensitive); `GET / HEAD / OPTIONS` are always let through —— the SSE `GET /api/sessions/:id/events` (§5) and the 302 exchange of a preview ticket (§2.7/§2.8) are both GET and must not be interrupted.
 
 **豁免端点**（无 CSRF 语义，不进防线）：
 
@@ -1076,14 +1076,14 @@ Four kinds of subjects: `admin` (the local break-glass admin), `ordinary FDE` (t
 | `/api/internal/*` | 容器 → portal（§9），per-container token 鉴权、**不带 cookie**，攻击者的页面伪造不了 Bearer token |
 | `/api/forward-auth` | Traefik 回调（§2.7），它的 `Origin` 是**被代理预览页面**的 origin，天然不等于 portal host；不豁免则每个带凭据的预览请求都会被误杀 |
 
-**判据**（按顺序，任一命中即定论）：
+**The criteria** (in order, whichever hits first settles it):
 
-| # | 条件 | 结果 |
+| # | Condition | Result |
 |---|---|---|
-| a | `Sec-Fetch-Site` 为 `cross-site` 或 `cross-origin` | **拒**（fail-closed 优先：即使 `Origin` 缺失、即使用户看着同源）。先看 SFS 再看 Origin：它是浏览器给的、页面不可伪造，而 Origin 可被中间代理改写。`cross-origin` **不是 SFS 的规范取值**（合法只有 `same-origin` / `same-site` / `cross-site` / `none` 四个），这里是**防御性多接**：多接一个不存在的值不会漏、方向仍 fail-closed |
-| b | `Sec-Fetch-Site` 为 `same-origin` | **放行**（真同源，即使 Origin 缺失或畸形——部分浏览器/隐私模式同源的 XHR 不带 Origin）。**`same-site` 不在本判据**（返修，理由见下方） |
-| c | 否则若有 `Origin` | 解析出 **authority（`host[:port]`）**与「请求自身的 authority」比：**优先 `X-Forwarded-Host`**（本部署 Traefik `trustForwardHeader: false`，会按真实连接覆写），无则 `Host`。相等 ⇒ 放行，不等 ⇒ 拒。**`same-site` 就落在本判据** |
-| d | 两者都没有 | **放行**（curl / CLI / 容器内脚本；否则现有 e2e 与运维脚本全挂）。`Sec-Fetch-Site` 的未知值（如 `none`）不算结论，继续走 c/d；`same-site` 且 `Origin` 缺失也走到这里 ⇒ 放行 |
+| a | `Sec-Fetch-Site` is `cross-site` or `cross-origin` | **reject** (fail-closed takes priority: even if `Origin` is missing, even if the user looks same-origin). Look at SFS first, then at Origin: it comes from the browser and the page cannot forge it, while Origin can be rewritten by an intervening proxy. `cross-origin` **is not a normative value of SFS** (the only legal ones are the four: `same-origin` / `same-site` / `cross-site` / `none`), so here we **defensively accept one more**: accepting one value that does not exist leaks nothing, the direction stays fail-closed |
+| b | `Sec-Fetch-Site` is `same-origin` | **let through** (truly same-origin, even if Origin is missing or malformed —— some browsers / privacy modes do not send Origin on same-origin XHR). **`same-site` is not in this criterion** (review rework, the reason is below) |
+| c | otherwise, if there is an `Origin` | parse out the **authority (`host[:port]`)** and compare it with "the authority of the request itself": **`X-Forwarded-Host` takes priority** (this deployment runs Traefik with `trustForwardHeader: false`, which overwrites it with the real connection), and `Host` if there is none. equal ⇒ let through, not equal ⇒ reject. **`same-site` lands exactly in this criterion** |
+| d | neither is present | **let through** (curl / CLI / scripts inside containers; otherwise every existing e2e run and ops script would break). An unknown value of `Sec-Fetch-Site` (such as `none`) is not a conclusion and processing continues into c/d; `same-site` with `Origin` missing also gets here ⇒ let through |
 
 **为何 `same-site` 不能直接放行（返修，2026-10-13）**：`same-site` 的规范语义是「**同注册域、不同 origin**」，而本站**整站坐在同一个注册域 `erix.vip` 下**：portal 在 `station.fde.erix.vip`、FDE 预览在 `alice-p-22000.fde.erix.vip`。于是从预览 host 发的 XHR，浏览器给的 `Sec-Fetch-Site` 正是 `same-site`；而 session cookie 是 **host-only + `SameSite=Lax`**（§2.5），`SameSite` 判的也是注册域 ⇒ **cookie 照样被带上**（Lax 不挡同站），CORS 只让它读不到响应、**写副作用已经发生** = 教科书意义上的 CSRF。拿旧判据（`same-site` 直接放行）这道防线会在**本站最现实的场景**（任意 FDE 预览 host 上跑的、agent 写的应用去 POST portal API）直接失效，根本走不到 Origin 比对。现口径：`same-site` 一律落到判据 c（同注册域但不同 origin ⇒ 不等 ⇒ 拒 `origin_mismatch`）；`same-site` 且 Origin 缺失 ⇒ 落 d 放行（与旧口径一致，**不新造严格性**）。回归门：`portal/test/csrf-origin.test.js`。
 
