@@ -1158,6 +1158,44 @@ function attachHeartbeatModelMetadata(target, model) {
   if (maxOutputTokens !== null) target.max_output_tokens = maxOutputTokens;
 }
 
+/**
+ * issue #1081：会话 `model` 的**派生** SQL 片段——唯一真相源 `fde_llm_bindings.main_model_name`。
+ *
+ * 谓词与下面 `getFdeLlmHeartbeatModels` 的 WHERE **逐字同源**（active + litellm + 非空虚拟 key），
+ * 只多一条 `main_model_id IS NOT NULL`：那边是 JS 侧 `if (!row?.main_model_id) return null`，
+ * SQL 侧没有 JS，必须把同一条判据写进 WHERE，否则「有 id 缺失、名字乱填」的脏行会被这里认成有效。
+ * 两处任一侧改动都必须同步另一侧（心跳 ⇒ runner 真正用的模型；本片段 ⇒ 门户展示 + claim ticket 下发）。
+ *
+ * ⚠ 这是**标量子查询**而非 JOIN：`RETURNING` 不能 JOIN，而会话读侧五处（fetchSession /
+ * listSessions / 三处 RETURNING）必须口径一致，故统一用子查询 + 同一份片段常量，避免五份手写漂移。
+ * `fde_llm_bindings.fde_id` 是 PRIMARY KEY ⇒ 等值命中主键，每行一次索引查找，无行数放大。
+ *
+ * @param {string} userIdExpr 关联到会话属主（= fde_id）的 SQL 表达式：读侧 SELECT 传 `'s.user_id'`，
+ *        `INSERT/UPDATE … RETURNING` 里传 `'chat_sessions.user_id'`（RETURNING 的相关子查询按目标行解析）。
+ *
+ * ⚠ 语义口径（与前端顶标同源，别当 run 级真值）：这一列回答的是「**下一个 run 会用哪个模型**」，
+ * **不是**「当前这个 run 正在用哪个」——后者前端拿不到（`runs` 表没有 model 列，`run_start` 也不在
+ * SSE 白名单，运行态语义事件一律不下发）。三条时间线：
+ *   * **run 内部永不变**：`runner/worker.js:650` 的 `resolveRunModel` 在 run 开始处算一次、只塞进
+ *     引擎 config（`:718`），引擎每轮 LLM 调用复用它 ⇒ 长 run 全程锁在 RUN_START 那一刻的快照上；
+ *   * **下一个 run 生效**：心跳默认 15000ms（`runner/agentd.js:62` 的 `ERIX_HEARTBEAT_MS`）
+ *     ⇒ 改绑定后最多 15s，下一个 RUN_START 带新名；
+ *   * **护栏**：run 进行中改绑定后端直接拒（本文件 `409 active_run_conflict`，需 `force=true`）。
+ */
+export function fdeActiveBindingModelNameSql(userIdExpr) {
+  return `(SELECT b.main_model_name FROM fde_llm_bindings b
+             WHERE b.fde_id = ${userIdExpr} AND b.state = 'active' AND b.gateway = 'litellm'
+               AND b.api_key IS NOT NULL AND b.api_key <> '' AND b.main_model_id IS NOT NULL)`;
+}
+
+/** issue #1081：会话 DTO 的派生模型列名（**五处读侧 + rowToSession 必须同这一份**）。 */
+export const SESSION_BOUND_MODEL_COLUMN = 'bound_model_name';
+
+/** issue #1081：把派生子查询装成 SELECT/RETURNING 里的一列（列名见 `SESSION_BOUND_MODEL_COLUMN`）。 */
+export function sessionBoundModelSelectSql(userIdExpr) {
+  return `${fdeActiveBindingModelNameSql(userIdExpr)} AS ${SESSION_BOUND_MODEL_COLUMN}`;
+}
+
 /** Model ids are LiteLLM model_info.id strings and need no join to a Station-owned catalog. */
 export async function getFdeLlmHeartbeatModels(pool, userId, opts = {}) {
   const r = await pool.query(

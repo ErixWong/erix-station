@@ -3,6 +3,8 @@
 // 并发语义：claim 的 UPDATE 在 JS 单线程内同步完成（无内部 await），故并发 claim 只有一个成功（SKIP LOCKED 等价）。
 
 import { hashToken } from '../src/auth.js';
+import { deriveSessionBoundModelColumn } from './fake-session-model-derive.js'; // #1081
+
 import { createSessionTextHandler } from './fake-session-text.js';
 
 export class FakeInternalPool {
@@ -178,8 +180,10 @@ export class FakeInternalPool {
             termination: r.termination ?? null,
             user_id: s?.user_id ?? null,
             project_id: s?.project_id ?? null,
-            model: s?.model ?? null,
+            // #1081：`run.model` 不再是 `chat_sessions.model` 列 ⇒ 派生列只在 SQL 点了名时才给
+            //（按 SQL 说的做）：产品漏了那段片段 ⇒ 这一格 undefined ⇒ ticket 里是 null，用例会红。
             cwd: s?.cwd ?? null,
+            ...deriveSessionBoundModelColumn(sql, { ownerUserId: s?.user_id ?? null, bindings: this.llm.bindings }),
           },
         ],
       };
@@ -735,15 +739,17 @@ export class FakeInternalPool {
 }
 
 /** 便捷构造：一套最小可认领的 run 现场。 */
-export function seedClaimable({ userId = 'u1', containerId = 'c1', runId = 'run1', sessionId = 's1', projectId = 'p1', token = 'tok_plain' } = {}) {
+export function seedClaimable({ userId = 'u1', containerId = 'c1', runId = 'run1', sessionId = 's1', projectId = 'p1', token = 'tok_plain', bindings = [] } = {}) {
   const pool = new FakeInternalPool({
     users: [{ id: userId, login: 'alice', display_name: 'Alice', email: 'alice@example.test', status: 'active' }],
     containers: [{ id: containerId, user_id: userId, runner_token_hash: hashToken(token), status: 'running', fde_name: 'alice', container_name: 'fde-alice', token_generation: 1 }],
     projects: [{ id: projectId, name: 'proj1', root_path: '~/projects/proj1' }],
-    sessions: [{ id: sessionId, user_id: userId, project_id: projectId, cwd: '~/projects/proj1', model: 'mock-model', last_seq: 0 }],
+    // #1081：会话不再带 `model` 列（派生自下面的绑定行）⇒ 种子行不再放 `model`，免人误读。
+    sessions: [{ id: sessionId, user_id: userId, project_id: projectId, cwd: '~/projects/proj1', last_seq: 0 }],
     runs: [{ id: runId, session_id: sessionId, status: 'queued' }],
     queue: [{ id: 'q1', run_id: runId, container_id: containerId, status: 'pending', attempts: 0, max_attempts: 3, created_at: 1 }],
     messages: [{ id: 'm1', run_id: runId, session_id: sessionId, role: 'user', content: 'hello', seq: 1, attachments: [] }],
+    llm: { bindings },
   });
   return { pool, userId, containerId, runId, sessionId, projectId, token };
 }
