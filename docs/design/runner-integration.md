@@ -371,13 +371,13 @@ Transport: the IPC channel built into Node `child_process.fork` (JSON serializat
         │                                                          ▼
         │                            worker run_finished ──▶ PUT state (terminal payload)
         │                                                          ▼
-        │                    ┌─────────────────────────────────────────────┐
+        │                    ┌──────────────────────────────────────────────────────────┐
         └───────────────────▶│ runs: finished / failed (terminal, cannot change again)  │  [portal converges, same transaction]
-                             │  + run_queue → done/cancelled               │
-                             │  + messages: write back the assistant row (final_text)  │
-                             │  + usage_ledger (source='erix')             │
-                             │  + run-level port release (P2, model.md §2.2)        │
-                             └─────────────────────────────────────────────┘
+                             │  + run_queue → done/cancelled                            │
+                             │  + messages: write back the assistant row (final_text)   │
+                             │  + usage_ledger (source='erix')                          │
+                             │  + run-level port release (P2, model.md §2.2)            │
+                             └──────────────────────────────────────────────────────────┘
 ```
 
 > Relationship to model.md §2.1: this document adds the **lease state (claimed)**, a queue-layer sub-state (`runs.status` unchanged, still `queued`); "the converger of cancelling is always the runner" (model.md §2.1) stays unchanged — when the container dies, portal's death-judgement path sets `failed` directly (`container_exited`).
