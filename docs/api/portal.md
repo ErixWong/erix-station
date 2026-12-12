@@ -1370,7 +1370,7 @@ curl -sk --resolve admin.fde.erix.vip:9443:127.0.0.1 -H 'Authorization: Bearer s
   "id": "s_3kd9",
   "project_id": "p_8h2k",
   "title": "修登录页样式",
-  "model": "claude-sonnet",
+  "model": "deepseek-flash",
   "status": "active",
   "last_seq": 128,
   "active_run_id": "9d3b2f1e-....",
@@ -1384,6 +1384,7 @@ curl -sk --resolve admin.fde.erix.vip:9443:127.0.0.1 -H 'Authorization: Bearer s
 | `status` | `active` \| `archived` |
 | `last_seq` | 该 session 已分配的最大 `seq`（messages 与 run_events **共用同一分配器**，schema.sql §3；SSE 断线补发的基准，规格 §10.2） |
 | `active_run_id` | 进行中 run 的 id，无则 `null` |
+| `model` | **只读、读时派生**（issue #1081）：会话属主 active FDE LLM 绑定的 `main_model_name`（`fde_llm_bindings`，谓词与心跳同源）；无 active 绑定 ⇒ `null`。它回答的是「**下一个 run 会用哪个模型**」，不是「当前 run 正在用哪个」（`runs` 无 `model` 列、`run_start` 不在 SSE 白名单）。`chat_sessions.model` 列已 **legacy**（不读不写，见 model.md §1.6） |
 
 ```json
 // Message（§9.2 第①层：人看的对话）
@@ -1438,7 +1439,7 @@ curl -sk --resolve admin.fde.erix.vip:9443:127.0.0.1 -H 'Authorization: Bearer s
 | 端点 | 请求 | 响应 |
 |---|---|---|
 | `GET /api/sessions?project_id=<id>` | 可选按项目过滤，分页 | `200 {items, next_cursor}` |
-| `POST /api/sessions` | `{ "cwd": "~/projects/<目录名>", "title": "可选", "model": "可选" }`（`project_id` 为 P5 过渡别名，语义就是 cwd） | `201 { "session": ChatSession }` |
+| `POST /api/sessions` | `{ "cwd": "~/projects/<目录名>", "title": "可选" }`（`project_id` 为 P5 过渡别名，语义就是 cwd；**`model` 入参已删**（issue #1081）——会话模型改为读时派生自 FDE 绑定，写了也没人读） | `201 { "session": ChatSession }` |
 | `GET /api/sessions/:id` | — | `200 { "session": ChatSession, "messages": [Message...]（按 seq 升序、分页参数同 §1.3）, "last_seq": 128 }` |
 | `PATCH /api/sessions/:id` | `{ "title": "新标题" }` | `200 ChatSession` |
 | `DELETE /api/sessions/:id` | — | `204`（归档，`status → archived`；有进行中 run 时 `409 run_in_progress`） |
@@ -5578,6 +5579,7 @@ portal 自身限流（登录爆破等，§2）也用 `429 rate_limited`，统一
 | `lease_expires_at` | 租约到期时刻（lease 90s ⚠️）；对应 `run_queue.lease_until` 列（schema.sql） |
 | `run.attempt` | **本次 claim 后的 `run_queue.attempts`**（1-based）。worker 用它生成 `client_event_id` 的 attempt 前缀（§9.4）与审计；`resume = attempt > 1`（runner §4.2/§16.2-R16） |
 | `run.task` | 本轮用户输入，worker 必须显式传给引擎（runner §6.3） |
+| `run.model` | 本次 run 的数据面模型名 = 认领 user 的 active FDE 绑定 `main_model_name`（issue #1081：与会话 DTO `model` **同一份读时派生**，不再读 `chat_sessions.model`）；无 active 绑定 ⇒ `null` |
 | `run.resume` | `true` = re-claim 场景（`attempt > 1`），引擎从 checkpoint 恢复（runner §6.3-5） |
 | `run.history` | **已删除（P3 PR③，issue #69 下行退役）**：claim ticket 不再下发历史文本，worker 也永不传引擎 `initialMessages`——会话上下文唯一来源 = transcript（§9.8）；`run.task` 保留（空本子由引擎 round 0 种子入档，亦是 notes/标题的输入） |
 
