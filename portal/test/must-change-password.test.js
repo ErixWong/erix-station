@@ -1038,7 +1038,7 @@ test('#255⑤ portal.md：新端点、新错误码、登录新字段、§2.11a �
   };
 
   // §0.1 端点清单
-  const toc = section('### 0.1 端点清单', '## 1. 通用约定');
+  const toc = section('### 0.1 The endpoint inventory', '## 1. 通用约定');
   assert.match(toc, /POST \/api\/me\/password/, '新端点必须进端点表');
 
   // §1.2 错误码表
