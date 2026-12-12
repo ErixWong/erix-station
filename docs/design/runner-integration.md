@@ -448,36 +448,36 @@ After a `run_start` arrives:
 | Old worker's side effects after losing the lease | — (see §6.5 "side-effect policy") | DB state writes are rejected by fencing; external side effects (shell/network/LLM) cannot be physically terminated by the platform (principle four), and are isolated by attempt boundaries + audit markers | portal marks + agentd best-effort abort |
 | stop arrives before claim | portal | **one step to the end state (#277)**: within the same transaction `runs → finished` (`termination.reason="aborted"` + `detail="cancelled_before_start"`) and the queue row → `cancelled` (lease fields cleared); **it does not pass through `cancelling`** — the semantics of `cancelling` are "already executed, waiting for the worker to report a terminal state", and an unclaimed run has no worker that will report (the claim SQL excludes `cancelling`, terminal states can only be written via U2, and the reaper candidate set does not include it either; writing it in means a permanent wedge). The old stance "runs → `cancelling`, then portal converges it directly" is retired (its real-machine consequence: still `cancelling` after 20 minutes, session locked), model.md §2.1 | portal |
 
-### 6.5 崩溃恢复方案选择（issue #8）⚠️ 待决策者确认
+### 6.5 Choosing the crash-recovery approach (issue #8) ⚠️ pending decision-maker confirmation
 
-> **必须先做一个明确选择**：租约过期后旧 run 怎么办。本文按 principles §3（容器是牲口、状态在中心）与既有 claim/lease/resume 机制倾向 **方案 B（同 run_id re-claim）**；方案 A 记录在案作为备选。
+> **A deliberate choice must be made first**: what happens to the old run after its lease expires. Following principles §3 (containers are cattle, state lives in the centre) and the existing claim/lease/resume mechanism, this document leans **Option B (re-claim the same run_id)**; Option A is recorded on file as the fallback.
 
-| | 方案 A：不自动 resume（新 run + `resume_from_run_id`） | 方案 B：同 run_id re-claim（**倾向**） |
+| | Option A: no automatic resume (new run + `resume_from_run_id`) | Option B: re-claim the same run_id (**leaning**) |
 |---|---|---|
-| 崩溃后 | 旧 run 直接 `failed/container_exited`；用户新建 run 并显式带 `resume_from_run_id` | 新 agentd（或本地 agentd）re-claim **同一 run**，`resume:true` 续跑 |
-| checkpoint 查询 | 需跨 run 读源 run 的 checkpoint（`WHERE run_id = resume_from_run_id`） | `WHERE run_id = $1`（同一 run），无跨 run 语义 |
-| transcript resume 源 | 新 run 需把源 run 的 `transcript_rounds` 当自己 load 的输入 → adapter 跨 run 重映射 | `load(run_id)` = 同一 run 的 round，无重映射 |
-| 事件/attempt 边界 | 新 run 新事件空间，attempt 语义弱化 | 事件、attempt、副作用全绑原 run |
-| 审计 | 一次崩溃 = 两个 run（失败 + 新），需显式关联 | 一次崩溃 = 一个 run 多 attempt，按 attempt 记录 |
-| UI | 会话里出现「失败 run + 新 run」两条 | 会话里一个 run，attempt 计数展示（「第 N 次尝试」） |
-| 用户动作 | 需手动重发（多一步，易错） | 消息已入队，恢复自动、用户无感 |
+| After a crash | the old run goes straight to `failed/container_exited`; the user creates a new run and explicitly passes `resume_from_run_id` | a new agentd (or the local agentd) re-claims **the same run** and continues running with `resume:true` |
+| checkpoint query | must read the source run's checkpoint across runs (`WHERE run_id = resume_from_run_id`) | `WHERE run_id = $1` (the same run), no cross-run semantics |
+| transcript resume source | the new run must load the source run's `transcript_rounds` as its own input → the adapter remaps across runs | `load(run_id)` = rounds of the same run, no remapping |
+| event/attempt boundaries | a new run means a new event space, attempt semantics weaken | events, attempts and side effects all stay bound to the original run |
+| Audit | one crash = two runs (failed + new), needing explicit linking | one crash = one run with multiple attempts, recorded per attempt |
+| UI | the session shows two entries, "failed run + new run" | the session shows one run with an attempt counter ("attempt N") |
+| User action | must resend manually (one extra step, error-prone) | the message is already queued, recovery is automatic and unnoticed by the user |
 
-**选择方案 B 的理由**：
+**Reasons for choosing Option B**:
 
-1. **principles §3**：run 是「用户一次提交」的逻辑单元，容器是牲口；崩溃不应改变 run_id，只改变「谁在跑」。
-2. **机制复用**：现有 claim/lease/`claim_token`/`resume` 本就为 re-claim 设计（§4.2 ticket 已有 `resume`）；checkpoint 单行-per-run、`transcript_rounds` `UNIQUE(run_id, round)` 都以 run_id 为键，方案 B 无需跨 run 重映射。
-3. **容器崩溃场景天然是 B**：容器死时用户消息已在队列、无「用户新建 run」的机会窗口——必然仍要 re-claim 同一 run。方案 A 只在 worker 崩溃（agentd 存活）场景成立，两套恢复路径会分裂。
+1. **principles §3**: a run is the logical unit of "one user submission"; containers are cattle. A crash must not change the run_id, only "who is running it".
+2. **Mechanism reuse**: the existing claim/lease/`claim_token`/`resume` were designed for re-claim in the first place (§4.2 ticket already carries `resume`); the checkpoint is one-row-per-run and `transcript_rounds` has `UNIQUE(run_id, round)`, both keyed by run_id, so Option B needs no cross-run remapping.
+3. **The container-crash scenario is naturally B**: when the container dies the user message is already queued and there is no window of opportunity for "the user creates a new run" — re-claiming the same run is inevitable. Option A only holds in the worker-crash scenario (agentd alive); having both would split recovery into two paths.
 
-**对 run snapshot 查询契约的影响（方案 B）**：~~`loadLatestRunSnapshot(run_id)` 恒按本 run_id 单行读~~ ——
-**该方法与 U9 已于 2026-11-17 随 #640 退役**，此段仅存档方案 B 当年的推理；U9 返回 `revision`，resume 时 worker 续用 `revision+1` 起计（§9.5）。若决策者改选 A，需引入 `runs.resume_from_run_id`（源 run），U8/U9 按源 run 读写 snapshot、`load/recall` 按源 run 读 transcript——为 A 预留的列**本期不落 DDL**，仅记录改选 A 时的迁移路径。
+**Impact on the run snapshot query contract (Option B)**: ~~`loadLatestRunSnapshot(run_id)` always reads a single row by this run_id~~ ——
+**That method and U9 were retired on 2026-11-17 along with #640**; this paragraph only archives the reasoning behind Option B at the time; U9 returns `revision`, and on resume the worker continues counting from `revision+1` (§9.5). If the decision-maker switches to A, `runs.resume_from_run_id` (the source run) must be introduced, U8/U9 read and write the snapshot by the source run, and `load/recall` read the transcript by the source run — the column reserved for A **gets no DDL this iteration**; only the migration path for switching to A is recorded.
 
-**对审计与 UI 的影响（方案 B）**：`run_queue.attempts` 每次 claim 递增；`audit_log` 记录 `run.claim` / `run.lease_superseded` / `run.attempt_exhausted`；UI 的 run 详情显示「第 N 次尝试」；`run_end` 事件 payload 带 `attempt`。**方案 B 的代价（A5 定稿）**：`runs.status` 在崩溃恢复期间**保持 `queued`/`running`**，**不**出现 `running ↔ failed(attempt)`——attempt 级失败只记 `run_queue.attempts` + `audit_log`，**不写 `runs.status='failed'`**；真正的 run 级终态 `failed` 仅由 `max_attempts` 耗尽（`max_attempts_exceeded`）或非重试性错误（`checkpoint_failed` 重试耗尽 / `rate_limited`，§9.2 / model.md §2.9）触发。
+**Impact on audit and UI (Option B)**: `run_queue.attempts` increments on every claim; `audit_log` records `run.claim` / `run.lease_superseded` / `run.attempt_exhausted`; the run detail view in the UI shows "attempt N"; the `run_end` event payload carries `attempt`. **The price of Option B (A5 final)**: during crash recovery `runs.status` **stays `queued`/`running`**, and `running ↔ failed(attempt)` **never** appears — attempt-level failures are recorded only in `run_queue.attempts` + `audit_log` and **do not write `runs.status='failed'`**; a real run-level terminal `failed` is triggered only by exhausting `max_attempts` (`max_attempts_exceeded`) or by a non-retryable error (`checkpoint_failed` retries exhausted / `rate_limited`, §9.2 / model.md §2.9).
 
-**租约丢失后的副作用策略（gap #8）**：
+**Side-effect policy after losing the lease (gap #8)**:
 
-- **平台 fencing 只能挡「状态写」，不能挡「外部副作用」**——这是原理四的直接推论：shell/网络/LLM 调用发生在容器内、平台无网络/进程级强制手段，旧 worker 在分区期间可能继续产生外部副作用。
-- 隔离手段（尽力而为，非物理保证）：① 双写防护（`lease_lost`）保证旧 worker 的事件/checkpoint/终态全部被拒，**不污染真相**（transcript/事件流只反映当前租约持有者的 attempt）；② 事件 `client_event_id` 带 attempt 前缀，新 attempt 的事件与旧 attempt 严格分界；③ portal 在 re-claim 时写 `audit_log`（`run.lease_superseded`），UI 标注「该 run 曾发生租约易主」；④ agentd 收到 `lease_lost` 后尽力 `SIGTERM/SIGKILL` 本地 worker。
-- **不承诺物理终止旧 worker**（容器分区时做不到）；若容器本身已死（重建场景），副作用自然停止。方案 A 下「禁止自动 resume」的含义对照：旧 run 直接终态，不存在「同 run 旧 worker 与 fencing」问题，但代价是每次崩溃都要用户手动介入 + 跨 run checkpoint 重映射。
+- **Platform fencing can only block "state writes", not "external side effects"** — this is a direct corollary of principle four: shell/network/LLM calls happen inside the container, the platform has no network- or process-level means of enforcement, and an old worker may keep producing external side effects while partitioned.
+- Isolation measures (best effort, not a physical guarantee): ① double-write protection (`lease_lost`) ensures every event/checkpoint/terminal-state write from the old worker is rejected, **so the truth is never polluted** (the transcript/event stream reflects only the attempt of the current lease holder); ② event `client_event_id` carries an attempt prefix, strictly dividing the new attempt's events from the old attempt's; ③ the portal writes `audit_log` (`run.lease_superseded`) on re-claim and the UI annotates "this run has had its lease change hands"; ④ after receiving `lease_lost`, agentd best-effort `SIGTERM/SIGKILL`s the local worker.
+- **No promise to physically terminate the old worker** (impossible while the container is partitioned); if the container itself is already dead (rebuild scenario), side effects stop naturally. For contrast, what "no automatic resume" means under Option A: the old run goes straight to a terminal state, so there is no "old worker of the same run vs. fencing" problem, but the price is manual user intervention on every crash + cross-run checkpoint remapping.
 
 ### 6.6 run 终态产物回收（issue #64 R1，v1）
 
