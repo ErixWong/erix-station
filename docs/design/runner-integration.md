@@ -909,19 +909,19 @@ FDE browser        portal                agentd               worker (inside exe
 
 ---
 
-## 16. 交叉引用与后续任务修订清单
+## 16. Cross-references and follow-up revision list
 
-### 16.1 本文引用的既有契约
+### 16.1 Existing contracts referenced by this document
 
-| 主题 | 位置 |
+| Topic | Location |
 |---|---|
-| 组件职责 / 网络 / 容器模板 | [规格](fde-platform.md) §4 / §5 / §12 |
-| 事件流与 SSE 语义（事件信封 13 类、Last-Event-ID） | [portal.md](../api/portal.md) §5；规格 §10 |
-| 数据表（runs / run_queue / run_events / transcript_rounds / transcript_recovery_rows / approvals / containers；~~快照表~~ 已由 `0041` 撤） | [model.md](../data/model.md) §1；[schema.sql](../data/schema.sql) |
-| 状态机基线（runs / queue / approvals） | [model.md](../data/model.md) §2 |
-| 三份数据边界（messages / transcript / events 不混） | 规格 §9.2；[model.md](../data/model.md) §3 |
-| 错误语义（`checkpoint_failed` / `rate_limited` / `container_exited`） | [portal.md](../api/portal.md) §6 |
-| runbook 引用点 | docs/README.md 待补齐清单 D6（本文 §14） |
+| Component responsibilities / network / container template | [Spec](fde-platform.md) §4 / §5 / §12 |
+| Event stream and SSE semantics (13 event-envelope types, Last-Event-ID) | [portal.md](../api/portal.md) §5; Spec §10 |
+| Data tables (runs / run_queue / run_events / transcript_rounds / transcript_recovery_rows / approvals / containers; ~~snapshot table~~ already removed by `0041`) | [model.md](../data/model.md) §1; [schema.sql](../data/schema.sql) |
+| State-machine baselines (runs / queue / approvals) | [model.md](../data/model.md) §2 |
+| The three data boundaries (messages / transcript / events are not mixed) | Spec §9.2; [model.md](../data/model.md) §3 |
+| Error semantics (`checkpoint_failed` / `rate_limited` / `container_exited`) | [portal.md](../api/portal.md) §6 |
+| runbook reference points | docs/README.md pending list D6 (this document §14) |
 
 ### 16.2 本文引入、需后续任务对齐的既有文档/schema 修订（本文不负责改动）
 
