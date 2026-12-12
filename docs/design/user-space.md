@@ -1,60 +1,60 @@
-# 用户空间物化契约（user-space.md）
+# User-Space Materialization Contract (user-space.md)
 
 > **Language:** English · [简体中文](user-space.zh.md)
 
-> 状态：**契约基线（阻塞 P1 开工，issue #7）**
-> 依据：[`fde-platform.md`](fde-platform.md)（主规格，下称「规格 §x」）、[`topology.md`](topology.md)（H-B 网络与访问拓扑，下称「topology §x」）、[`principles.md`](principles.md)（原理，下称「principles §x」）、[`runner-integration.md`](runner-integration.md)（容器内进程模型，下称「runner §x」）、[`../env.md`](../env.md)（部署参数，下称「env §x」）、[`../data/model.md`](../data/model.md)（数据模型，下称「model §x」）。
+> Status: **contract baseline (blocks the start of P1, issue #7)**
+> Basis: [`fde-platform.md`](fde-platform.md) (the main specification, referred to below as "spec §x"), [`topology.md`](topology.md) (the H-B network and access topology, referred to below as "topology §x"), [`principles.md`](principles.md) (principles, referred to below as "principles §x"), [`runner-integration.md`](runner-integration.md) (the in-container process model, referred to below as "runner §x"), [`../env.md`](../env.md) (deployment parameters, referred to below as "env §x"), [`../data/model.md`](../data/model.md) (the data model, referred to below as "model §x").
 >
-> **本文只定义「平台 ↔ FDE 用户空间」的物化契约**：路径映射、文件清单、原子写、属主/权限、失败重试、变更感知、重建幂等、与路由的一致性、项目目录归属。**不定义实现**（materializer 代码、Docker 模板、compose 字段），实现者可按本文照做。
+> **This document defines only the materialization contract for "the platform ↔ the FDE user space"**: path mapping, the file inventory, atomic writes, owner/permissions, failure retries, change detection, idempotence on rebuild, consistency with routing, project-directory ownership. **It does not define the implementation** (materializer code, Docker templates, compose fields); implementers may follow this document as written.
 >
-> **已定决策（不可改）**：
-> - **D-6 文件投递走 portal 直写宿主 bind mount**（`/srv/erix/users/<fde>/`），无需任何入站网络（topology §1 D-6，issue #7）。
-> - **容器内零 LLM 凭据**：仅占位 key + `endpoint=https://llm.<base>/v1`；真实虚拟 key 由 Traefik 按来源子网注入，永不下发容器（topology §1 D-4 / 规格 §11.4）。
-> - **DB 是状态真相**：用户空间文件是 DB 的**派生视图**，不是真相（principles §1 原理三；规格 §8.1）。`ports.json` 是 `port_allocations` 的派生视图。
-> - **每 FDE 一条独立 `/29`**、**Traefik 走 host 网络**、**portal 不主动访问容器**——文件投递只走「portal 直写宿主 bind mount」，无网络路径（topology §1 D-1/D-2/D-6）。
+> **Settled decisions (not changeable)**:
+> - **D-6 file delivery goes through portal writing the host bind mount directly** (`/srv/erix/users/<fde>/`); no inbound network of any kind is needed (topology §1 D-6, issue #7).
+> - **Zero LLM credentials inside the container**: only a placeholder key + `endpoint=https://llm.<base>/v1`; the real virtual key is injected by Traefik from the source subnet and is never delivered into the container (topology §1 D-4 / spec §11.4).
+> - **The DB is the source of truth for state**: user-space files are a **derived view** of the DB, not the truth (principles §1 principle three; spec §8.1). `ports.json` is a derived view of `port_allocations`.
+> - **One dedicated `/29` per FDE**, **Traefik uses host networking**, **portal never initiates access to the containers**——file delivery goes only through "portal writes the host bind mount directly", there is no network path (topology §1 D-1/D-2/D-6).
 
 ---
 
-## 0. 总览（一句话）
+## 0. Overview (in one sentence)
 
-平台物化的 FDE 侧文件（模板、`AGENTS.md`、`ports.json`、`config.json`、`manifest.json`）由 **portal（materializer）** 在 **DB 事务提交之后**、以**同目录 tmp + `fsync` + `rename` 原子替换**的方式直写宿主 `/srv/erix/users/<fde>/`；FDE 容器通过 bind mount 只读到**完整、自洽**的文件（靠单文件原子替换 + `manifest.json` 的 generation/sha256 保证多文件一致）。凭据类文件不属于物化/对账覆盖集，见 §4.1.1。
+The FDE-side files that the platform materializes (templates, `AGENTS.md`, `ports.json`, `config.json`, `manifest.json`) are written straight onto the host `/srv/erix/users/<fde>/` by **portal (the materializer)**, **after the DB transaction commits**, via **same-directory tmp + `fsync` + `rename` atomic replacement**; the FDE container, through its bind mount, only ever reads **complete, self-consistent** files (single-file atomic replacement + the `manifest.json` generation/sha256 are what guarantee consistency across files). Credential-class files are not part of the materialize/reconcile coverage set; see §4.1.1.
 
 ---
 
-## 1. 术语
+## 1. Terminology
 
-| 术语 | 含义 |
+| Term | Meaning |
 |---|---|
-| **materializer** | portal 内的一个组件（reconciler 的一部分，见 §7），负责把 DB 的 desired state 物化为用户空间文件 |
-| **物化（materialize）** | 把 DB 快照派生为文件并原子落盘的过程 |
-| **平台文件** | 由 portal/materializer 生成、写入用户空间的文件（`config.json` / `ports.json` / `AGENTS.md` / `.gitignore` / `manifest.json` / 模板）。见 §4 |
-| **generation** | 每个 FDE 用户空间的物化批次号，单调递增；是多文件一致性的提交点（见 §5.3） |
-| **宿主路径** | `/srv/erix/users/<fde>/...`，materializer 写盘的真实路径 |
-| **容器路径** | `/home/<user>/...`，FDE 容器内进程（agentd/worker）看到的路径 |
+| **materializer** | A component inside portal (part of the reconciler, see §7) that materializes the DB's desired state into user-space files |
+| **materialize** | The process of deriving files from a DB snapshot and writing them to disk atomically |
+| **platform files** | Files generated by portal/materializer and written into the user space (`config.json` / `ports.json` / `AGENTS.md` / `.gitignore` / `manifest.json` / templates). See §4 |
+| **generation** | The materialization batch number of each FDE user space, monotonically increasing; it is the commit point of multi-file consistency (see §5.3) |
+| **host path** | `/srv/erix/users/<fde>/...`, the real path materializer writes to on disk |
+| **container path** | `/home/<user>/...`, the path seen by the processes inside the FDE container (agentd/worker) |
 
 ---
 
-## 2. 路径映射表（宿主 ↔ portal 容器 ↔ FDE 容器）
+## 2. Path Mapping Table (host ↔ portal container ↔ FDE container)
 
-### 2.1 为什么宿主路径放在 `/srv/erix/users/<fde>/`（而不是 `/docker/`）
+### 2.1 Why the host path sits at `/srv/erix/users/<fde>/` (and not `/docker/`)
 
-- `/docker/<名称>/`（`DATA_ROOT`）是**平台服务自身的持久数据**（`station-db` 的 pg data、`station-edge` 的 acme.json / 动态配置）。它的生命周期、备份口径、属主都跟平台服务绑定（env §6）。
-- `/srv/erix/users/<fde>/` 是**FDE 的私人工作区**，属「用户数据」，与平台服务数据分属两类：
-  1. **生命周期不同**：offboarding 只停用账号；平台 `users` 行永久保留，workspace 默认不自动清理。只有显式设置 `ERIX_WORKSPACE_RETENTION_DAYS > 0` 才会到期删除 workspace 目录，且不会删除用户或关联 DB 行。
-  2. **访问主体不同**：用户空间要被 FDE 容器 bind mount（读/写）；平台服务数据**绝不**挂进 FDE 容器（否则 FDE 可读 pg data / traefik 配置）。
-  3. **属主/容量隔离不同**：用户空间按 FDE 分目录、按 FDE 计容量；平台服务数据按服务分目录。
-- 选 `/srv`（FHS：本机提供的服务的数据目录）+ `/erix/users/` 命名空间，语义为「erix 平台服务的用户数据」，与 `/docker/` 平台数据在**顶层就分开**，避免备份脚本/运维误把两者混为一谈。
-- **结论**：`USER_SPACE_ROOT = /srv/erix/users`（env §6），每 FDE 一层 `<fde>` 子目录。此取值与 H-B 定稿 D-6 完全一致（topology §1），不引入新路径。
+- `/docker/<name>/` (`DATA_ROOT`) holds **the platform services' own persistent data** (the pg data of `station-db`, the acme.json / dynamic configuration of `station-edge`). Its lifecycle, backup policy and ownership are all bound to the platform services (env §6).
+- `/srv/erix/users/<fde>/` is **the FDE's private workspace**; it belongs to "user data" and is a separate category from platform service data:
+  1. **Different lifecycles**: offboarding only deactivates the account; the platform `users` row is kept permanently, and the workspace is not cleaned up automatically by default. Only when `ERIX_WORKSPACE_RETENTION_DAYS > 0` is set explicitly does an expired workspace directory get deleted, and it never deletes the user or the associated DB rows.
+  2. **Different accessing subjects**: the user space is bind mounted into the FDE container (read/write); platform service data is **never** mounted into the FDE container (otherwise the FDE could read pg data / traefik configuration).
+  3. **Different owner / capacity isolation**: the user space is split into directories per FDE and its capacity is metered per FDE; platform service data is split into directories per service.
+- `/srv` was chosen (FHS: the data directory for services this machine provides) together with the `/erix/users/` namespace, whose meaning is "user data of the erix platform services"; it is kept **separate already at the top level** from the `/docker/` platform data, so backup scripts / operations do not mistakenly conflate the two.
+- **Conclusion**: `USER_SPACE_ROOT = /srv/erix/users` (env §6), with one `<fde>` subdirectory layer per FDE. This value is fully consistent with H-B final D-6 (topology §1) and introduces no new path.
 
-### 2.2 三层路径映射
+### 2.2 Three-Layer Path Mapping
 
-| 层 | 路径 | 说明 |
+| Layer | Path | Notes |
 |---|---|---|
-| **宿主** | `/srv/erix/users/<fde>/` | materializer 写盘的真实根；子目录见 §2.3 |
-| **portal 容器** | `/srv/erix/users/`（**同路径**，RW bind mount） | portal 需要创建/删除 `<fde>` 目录、直写任意 FDE 的文件，故挂**整根**，且容器内路径与宿主一致，materializer 无需做路径翻译 |
-| **FDE 容器** | `/home/<user>/`（HOME）+ 三条子挂载，另有一条**只读**凭据挂载 `/run/erix/git`（#399，不在 HOME 下；见 §2.4） | 容器内进程看到的路径；**与宿主路径不一致**（见 §2.4 理由） |
+| **host** | `/srv/erix/users/<fde>/` | the real root materializer writes to on disk; subdirectories: see §2.3 |
+| **portal container** | `/srv/erix/users/` (**the same path**, RW bind mount) | portal needs to create/delete `<fde>` directories and write any FDE's files directly, so it mounts **the whole root**, and the in-container path matches the host, so materializer needs no path translation |
+| **FDE container** | `/home/<user>/` (HOME) + three sub-mounts, plus one **read-only** credential mount `/run/erix/git` (#399, not under HOME; see §2.4) | the path seen by in-container processes; **does not match the host path** (see §2.4 for the reason) |
 
-> **是否挂到 portal 容器：是**。portal 是唯一需要写用户空间的服务（D-6），故只有 portal 挂 `/srv/erix/users`（RW）。`station-edge`（Traefik）与 `station-db` **不挂**用户空间——Traefik 只读自己 `/docker/station-edge/` 的动态配置（600），station-db 只挂自己的 pg data。这条「只有 portal 能写用户空间」的单一写方性质与「Postgres 业务写方只有 portal」同构（D1'）。
+> **Mounted into the portal container: yes**. portal is the only service that needs to write the user space (D-6), so only portal mounts `/srv/erix/users` (RW). `station-edge` (Traefik) and `station-db` do **not** mount the user space——Traefik only reads the dynamic configuration under its own `/docker/station-edge/` (600), and station-db only mounts its own pg data. This single-writer property, "only portal may write the user space", is isomorphic to "the only business writer into Postgres is portal" (D1').
 
 ### 2.3 宿主目录布局（`/srv/erix/users/<fde>/`）
 
