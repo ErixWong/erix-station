@@ -1238,3 +1238,26 @@ describe('WorkbenchView · 顶栏模型徽标的无会话回落（issue #1092）
     expect(wrapper2.find('[data-test="model-badge"]').exists()).toBe(true);
   });
 });
+
+// ---------------------------------------------------------------------------
+// issue #1045：顶栏在窄视口（<768px）必须能换行——否则 9 项固定宽度内容顶出视口
+// （真机实测溢出：480px 142px 真实数据 / 178px 长名字压测、600px 58px 长名字压测；768px 已因 #1043 不再溢出）。
+// jsdom 不算布局，所以这里钉**类名契约**，几何由真机四档实测验收（480/600/768/1024 全部
+// scrollWidth === clientWidth）。
+// 为什么不用 `overflow-hidden`：那只是把内容裁掉，用户看不到目录名 / git 灯 / 模型名；
+// 换行是唯一「不丢信息 + 不动 DOM 顺序」的解法（`header > button` 序列被多处断言，登出必须最后一颗）。
+// ---------------------------------------------------------------------------
+describe('WorkbenchView · 顶栏窄视口换行（issue #1045）', () => {
+  it('header 带 max-md:flex-wrap + gap-y（桌面不无条件换行），且登出仍是最后一颗直接子按钮', async () => {
+    const wrapper = await mountWorkbench();
+    const header = wrapper.get('header').element as HTMLElement;
+    expect(header.className).toContain('max-md:flex-wrap');
+    expect(header.className).toContain('max-md:gap-y-1');
+    // 只允许 max-md 变体：裸 flex-wrap 会让桌面也换行
+    expect(header.className).not.toMatch(/(^|\s)flex-wrap(\s|$)/);
+    // 不许用裁剪冒充修复（裁掉的信息用户看不到）
+    expect(header.className).not.toContain('overflow-hidden');
+    const directButtons = Array.from(header.children).filter((c) => c.tagName === 'BUTTON');
+    expect(directButtons.at(-1)?.textContent?.trim()).toMatch(/登出|Sign out/);
+  });
+});
