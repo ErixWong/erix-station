@@ -935,6 +935,8 @@ TOTP 是 opt-in（`users.totp_secret` 为空即跳过第二因素），而现网
 
 主键：`PRIMARY KEY (item_id, version, path)`。
 
+**不可变性**：包内容**按 `(item_id, version)` 不可变**——改版是新增行 + `capability_items.version` 前移，已有的 `(item_id, version, path)` 行不原地更新。理由记在迁移 `0039-capability-market.sql` 的头注释里：版本回滚在 P0 不开 UI，但 DB 必须留得下历史版本。迁移测试钉住这个形状（零 `UPDATE` 回填）。
+
 **值域 / 状态机**：`path` 必须是相对路径；无状态机。
 
 **谁写谁读**：写 = `portal/src/market.js`；读 = 装填能力时由 `market.js` 按 `(item_id, version)` 取文件。

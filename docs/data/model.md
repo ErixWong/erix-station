@@ -935,6 +935,8 @@ and if a key is not registered it falls back to `title`); the two columns **may 
 
 Primary key: `PRIMARY KEY (item_id, version, path)`.
 
+**Immutability**: package content is stored **immutable per `(item_id, version)`** — publishing a new revision inserts new rows and advances `capability_items.version`; an existing `(item_id, version, path)` row is never updated in place. The reason is recorded in the header of migration `0039-capability-market.sql`: version rollback has no UI in P0, but the database must still be able to hold historical versions. The migration test pins this shape (zero `UPDATE` backfill).
+
 **Value domain / state machine**: `path` must be a relative path; no state machine.
 
 **Who writes, who reads**: write = `portal/src/market.js`; read = when a capability is loaded, `market.js` fetches the files by `(item_id, version)`.
