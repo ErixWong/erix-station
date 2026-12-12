@@ -634,16 +634,16 @@ The audit `auth.password_reset_requested` `details` has **only** `{login, sent, 
 unlike the login code, this code can change the passphrase directly). `reason` takes values: `account_not_found` / `account_disabled` /
 `email_not_registered` / `email_channel_disabled` / the SMTP-side reason (e.g. `smtp_unreachable`) —— **distinguishable only within the audit**.
 
-**没有邮箱的账号怎么办（用户决策 2026-12-12，接受）**：`users.email` 为空的账号**无法自助重设**，
-只能走管理员面 `POST /api/admin/users/:id/reset-password`（§12）。这是**有意接受**的现状，不是缺口——
-替代方案（让无邮箱账号走别的找回通道）会把「重设口令」变成第二条认证路径，收益抵不过面。
-它对调用方**不可见**：`request` 对这类账号照旧恒 `200 code_sent`（否则响应本身就是「这台账号有没有绑邮箱」
-的探针，见下条防枚举），区别只在审计的 `reason = email_not_registered` 与「用户永远等不到那封信」。
-⚠ 因此**登录页的「忘记口令」不该承诺「一定会收到信」**，只承诺「若该账号可重设，会收到一封邮件」。
+**What about accounts with no email (user decision 2026-12-12, accepted)**: accounts whose `users.email` is empty **cannot self-reset**,
+they can only go through the admin surface `POST /api/admin/users/:id/reset-password` (§12). This is an **intentionally accepted** status quo, not a gap ——
+The alternative (letting no-email accounts use some other recovery channel) would turn "password reset" into a second authentication path, and the benefit does not outweigh the surface.
+It is **invisible to the caller**: for such accounts `request` still always returns `200 code_sent` (otherwise the response itself would be a probe of
+whether this account has an email bound, see the anti-enumeration entry below), the only difference being the audit's `reason = email_not_registered` and "the user never receives that letter".
+⚠ Therefore the login page's "forgot passphrase" must not promise "you will definitely receive an email", only "if this account can be reset, you will receive an email".
 
-**防账号枚举靠什么**（三条必须同时成立，缺一件就仍可探测）：
-① 状态码恒 `200`；② 响应体恒 `{"status": "code_sent"}`（**不**带 `sent`、不带 `email_hint`，也不带「已发送」之类会因账号而异的字段）；
-③ **限流计数也无条件记**（假 login 照样烧配额）——否则「响应一样、但只有真账号会被限流」本身就是一条新信号。
+**What makes it against account enumeration** (all three must hold at the same time, missing any one still leaves it probeable):
+① the status code is always `200`; ② the response body is always `{"status": "code_sent"}` (**no** `sent`, no `email_hint`, and no field like "sent" that varies by account);
+③ **rate-limit counting is recorded unconditionally as well** (a fake login still burns quota) —— otherwise "same response, but only real accounts get rate-limited" is itself a new signal.
 
 #### `POST /api/auth/password-reset/verify` · body `{login, code, new_password}`
 
