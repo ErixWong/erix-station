@@ -834,78 +834,78 @@ FDE browser        portal                agentd               worker (inside exe
 
 ---
 
-## 12. 失败与恢复矩阵
+## 12. Failure and recovery matrix
 
-| 故障 | 检测 | 恢复路径 | 负责方 | 幂等/重试依据 |
+| Failure | Detection | Recovery path | Owner | Idempotency / retry basis |
 |---|---|---|---|---|
-| **agentd 崩** | portal 心跳 3 次丢失（45s ⚠️） | Docker `unless-stopped` 重启容器 → 新 agentd 上线 → 租约 90s 到期 → re-claim（`resume:true`、`attempts++` 从 checkpoint 续跑） | portal（判死/reaper）+ Docker + agentd | lease + `claim_token`（旧写 `409 lease_lost` / 心跳 `lease_lost`）；引擎 resume 跳过已执行工具（`src/loop.js:1179-1180`），副作用工具按 tool id 幂等（host-upgrade-guide §0-4） |
-| **worker 崩** | agentd `exit` 非预期 | agentd `release` + 立即 re-claim 同一 run（`attempts++`、`resume:true`，§6.4）；`attempts >= max_attempts` → runs `failed(max_attempts_exceeded)` | agentd（release + re-claim） | checkpoint 成对 + revision CAS（§9.5）；transcript round 幂等（§9.3）；`client_event_id` 带 attempt 前缀不碰撞 |
-| **portal 崩** | agentd POST/SSE 失败 | agentd 无限退避重试 + 事件缓冲/spool；portal 无状态（状态在 DB），重启即恢复 | agentd（重试） | at-least-once + `client_event_id` 去重（§7.3）；spool ack 游标（§7.5） |
-| **DB 抖动** | portal 5xx → agentd 重试；引擎路径 store 调用失败 | 事件通道：重试缓冲，不丢；引擎关键路径：adapter 3 次重试（§9.2），耗尽 → `checkpoint_failed` run 失败（D2' 已接受的代价，§9.4） | agentd + portal | checkpoint UPSERT + revision CAS 幂等；`UNIQUE(run_id, round)` |
-| **容器重建** | portal 生命周期操作 | 新 token 注入新容器；在跑 run 走租约到期 re-claim（**按 user_id 路由领取**，§4.2）；workspace 卷保留（bind mount，规格 §12.1/§14），spool 持久卷保留（§7.5） | portal | 同上；token 吊销防旧容器复活；新容器同 user 可领旧队列行 |
-| **网络分区（容器↔portal）** | SSE 断开 + POST 超时 | agentd 本地缓冲 + spool；分区愈合后批量补传（seq 由 portal 按到达分配、游标严格递增；run 内逻辑顺序由 `client_event_id` 的 attempt 分界，§7.3）；超 lease 期间 portal 可能 re-claim → 分区侧 agentd 写请求 `409 lease_lost` / 心跳 `lease_lost` → abort 本地 worker、丢缓冲与 spool | agentd（缓冲/补传）+ portal（租约） | `claim_token` 双写防护（§6.4）；事件幂等键（attempt 前缀）；旧 worker 外部副作用由 attempt 边界 + 审计隔离（§6.5） |
+| **agentd crash** | portal heartbeat lost 3 times (45s ⚠️) | Docker `unless-stopped` restarts the container → new agentd comes online → lease expires at 90s → re-claim (`resume:true`, `attempts++`, continues from checkpoint) | portal (death verdict/reaper) + Docker + agentd | lease + `claim_token` (stale write `409 lease_lost` / heartbeat `lease_lost`); engine resume skips already-executed tools (`src/loop.js:1179-1180`), side-effect tools are idempotent by tool id (host-upgrade-guide §0-4) |
+| **worker crash** | agentd `exit` unexpected | agentd `release` + immediately re-claim the same run (`attempts++`, `resume:true`, §6.4); `attempts >= max_attempts` → runs `failed(max_attempts_exceeded)` | agentd (release + re-claim) | checkpoint in pairs + revision CAS (§9.5); transcript round idempotent (§9.3); `client_event_id` carries an attempt prefix so there is no collision |
+| **portal crash** | agentd POST/SSE failure | agentd retries with unbounded backoff + event buffering/spool; portal is stateless (state lives in the DB), a restart restores it | agentd (retry) | at-least-once + `client_event_id` dedup (§7.3); spool ack cursor (§7.5) |
+| **DB flakiness** | portal 5xx → agentd retries; store calls on the engine path fail | event channel: retry buffering, nothing dropped; engine critical path: adapter 3 retries (§9.2), exhausted → `checkpoint_failed` run failure, a cost accepted by D2' (§9.4) | agentd + portal | checkpoint UPSERT + revision CAS idempotent; `UNIQUE(run_id, round)` |
+| **container rebuilt** | portal lifecycle operations | new token injected into the new container; a run still running goes through lease expiry → re-claim (**claim routed by user_id**, §4.2); workspace volume retained (bind mount, spec §12.1/§14), spool persistent volume retained (§7.5) | portal | same as above; token revocation keeps an old container from coming back to life; a new container of the same user can claim the old queue rows |
+| **network partition (container↔portal)** | SSE disconnect + POST timeout | agentd local buffering + spool; after the partition heals, batch backfill (seq assigned by portal by arrival, cursor strictly increasing; logical order within a run delimited by the attempt boundary of `client_event_id`, §7.3); while the lease is exceeded portal may re-claim → the partitioned side's agentd write requests get `409 lease_lost` / heartbeat `lease_lost` → abort the local worker, drop the buffer and the spool | agentd (buffer/backfill) + portal (lease) | `claim_token` dual-write guard (§6.4); event idempotency key (attempt prefix); an old worker's external side effects are isolated by attempt boundary + audit (§6.5) |
 
 ---
 
-## 13. 并发模型（一容器多 project 多 run）
+## 13. Concurrency model (one container, many projects, many runs)
 
-| 资源 | 隔离点（每 run 独立） | 共享点（容器级） |
+| Resource | Isolation point (per-run, independent) | Shared point (container level) |
 |---|---|---|
-| 执行 | **worker 进程**（每 run 一个 fork，崩溃不传染） | CPU / 内存（容器限额，portal 创建参数，规格 §14） |
-| 工作目录 | 项目目录 `~/projects/<project>`（jail 根；D8 修订 2026-09-24 起不再用 worktree，agent 直接在项目目录工作） | 同左（无每 run 独立工作区） |
-| 分支 | 无平台分支（D8 修订后不再建 `agent/<runId>`，分支由 FDE 自治） | git 对象库 |
-| 端口 | run 级端口块（`4000+slot*8` 起，P2，规格 §8.2） | 项目级固定端口 |
-| store 键 | `runId`（UUID，portal 生成下发） | 中心 DB |
-| 审批上下文 | 每 `tool_call_id` 一单、每 run 独立挂起点 | 审批 UI 列表（按用户聚合） |
-| 事件序 | `client_event_id` 每 run 单调 | `chat_sessions.last_seq`（session 级分配器） |
-| HTTP 连接 | — | agentd 的 portal 连接池（SSE×1 + 短请求复用 keep-alive） |
-| LLM 凭据 | — | **无**（容器内零 LLM 凭据：占位 key + `endpoint=https://llm.<base>/v1`，真实 key 由 Traefik 按来源子网注入，H-B D-4） |
-| MCP | — | 本期不做（上游永久非目标，§1.2）；将来若做，连接池为容器级共享 ⚠️ |
+| Execution | **worker process** (one fork per run, a crash does not contaminate the others) | CPU / memory (container limits, portal creation parameters, spec §14) |
+| Working directory | project directory `~/projects/<project>` (jail root; since the D8 revision of 2026-09-24 no worktree is used, the agent works directly in the project directory) | same as left (no per-run independent workspace) |
+| Branch | no platform branch (after the D8 revision `agent/<runId>` is no longer created, branching is up to the FDE) | git object store |
+| Ports | run-level port block (starting at `4000+slot*8`, P2, spec §8.2) | project-level fixed ports |
+| store key | `runId` (UUID, generated and issued by portal) | central DB |
+| Approval context | one ticket per `tool_call_id`, an independent suspension point per run | approval UI list (aggregated by user) |
+| Event order | `client_event_id` monotonic per run | `chat_sessions.last_seq` (session-level allocator) |
+| HTTP connections | — | agentd's portal connection pool (SSE×1 + short requests reusing keep-alive) |
+| LLM credentials | — | **none** (zero LLM credentials inside the container: placeholder key + `endpoint=https://llm.<base>/v1`, the real key injected by Traefik based on the source subnet, H-B D-4) |
+| MCP | — | not in this iteration (a permanent non-goal upstream, §1.2); if it is ever done, the connection pool would be shared at container level ⚠️ |
 
-**并发上限**：agentd `capacity` = 最大并发 run 数，默认 **4**（⚠️ 待决策者确认）；claim 时如实申报，portal 不超发。worker_threads 评估（替代 fork 降内存）列为 **P2** 后置项 ⚠️。
+**Concurrency ceiling**: agentd `capacity` = maximum number of concurrent runs, default **4** (⚠️ pending the decision-maker's confirmation); declared truthfully at claim time, portal does not over-issue. The worker_threads evaluation (replacing fork to cut memory) is listed as a **P2** deferred item ⚠️.
 
 ---
 
-## 14. 可观测与日志
+## 14. Observability and logging
 
-| 项 | 位置 / 形式 |
+| Item | Location / form |
 |---|---|
-| agentd 日志 | stdout → `docker logs fde-<name>`（json-file driver）；关键生命周期单行 JSON（`{ts, level, msg, run_id?}`） |
-| worker 日志 | stdout/stderr 经 IPC `log` 消息 → agentd 加 `run_id` 前缀统一输出（避免多 run 交错不可读） |
-| 关键事件（必打） | 容器启动/token 校验通过、SSE 连接建立/断开/重连、claim 成功/超时、项目目录准备、worker fork/exit（码）、事件批发送（条数/重试次数）、spool 启用/清排、审批发起/决定/超时、abort 收发、run 收敛上报 |
-| 平台侧真相 | 事件/工具调用/judge/审批/用量/审计全在 DB（原理三），看板直接查库（规格 §14） |
-| 排障入口 | ① `docker logs fde-<name>` 看 agentd；② `runs.error` + `run_events` 尾段看 run 死因；③ `containers.last_heartbeat` 看活性；④ `run_queue` 看租约/attempts |
+| agentd logs | stdout → `docker logs fde-<name>` (json-file driver); key lifecycle events as single-line JSON (`{ts, level, msg, run_id?}`) |
+| worker logs | stdout/stderr passed through IPC `log` messages → agentd prepends a `run_id` prefix and emits them uniformly (avoiding multi-run interleaving that is unreadable) |
+| Key events (must log) | container start / token check passed, SSE connect / disconnect / reconnect, claim success / timeout, project directory prepared, worker fork/exit (code), event batch sent (count / retry count), spool enabled / drained, approval issued / decided / timeout, abort send / receive, run convergence reported |
+| Platform-side source of truth | events / tool calls / judge / approvals / usage / audit all live in the DB (principle three), the dashboard queries the DB directly (spec §14) |
+| Troubleshooting entry points | ① `docker logs fde-<name>` for agentd; ② `runs.error` + the tail of `run_events` for the run's cause of death; ③ `containers.last_heartbeat` for liveness; ④ `run_queue` for lease/attempts |
 
-> 与 D6（`docs/ops/runbook.md`，docs/README.md 待补齐清单）的引用点：runbook 的「任务卡住」排查 = 本文 §12 矩阵逐行对照；「容器起不来」= §2 进程模型；日志位置以本节为准。
+> Cross-reference points with D6 (`docs/ops/runbook.md`, the to-be-filled list in docs/README.md): the runbook's "task stuck" troubleshooting = line-by-line against the matrix in §12 of this document; "container will not start" = §2 process model; log locations are governed by this section.
 
 ---
 
-## 15. ⚠️ 待决策者确认清单（本文全部标注）
+## 15. ⚠️ Checklist pending the decision-maker's confirmation (all annotations in this document)
 
-| # | 事项 | 当前倾向 |
+| # | Item | Current inclination |
 |---|---|---|
-| 1 | 命名 `station-agentd` / `station-runner` | 采用（可改） |
-| 2 | 通讯形态：agentd → portal **SSE 下行 + POST 上行**，容器零监听（取代 portal → 容器 :3000 push） | 采用（§4/§11.2） |
-| 3 | 派单：**拉取**（claim 长轮询 hold ≤30s + portal 侧 NOTIFY/事件唤醒）；push 优化 P2 后置 | 采用（§4.2 U1） |
-| 4 | 租约/心跳参数：lease 90s、心跳 15s、3 次丢失（45s）判容器死 | 采用（§4.2/§6） |
-| 5 | 事件批量：250ms 或 2KB 先到者；打字机 20–30ms/字前端动画 | 采用（§7.2/§8） |
-| 6 | worker 隔离：每 run 一个 fork；P2 评估 worker_threads | 采用（§13） |
-| 7 | 审批：超时 10min → 按 denied 继续；超时后补决定的处置（§10.1 末） | 采用 |
-| 8 | ~~worktree~~ **D8 修订（2026-09-24，AGENTS.md §7）**：cwd 直达项目目录——agentd 只确保 `~/projects/<name>` 存在，不再创建/清理 worktree；目录内容归 FDE（原定，规格 §12.2） | 修订（§6.2） |
-| 9 | PID 1：tini（`docker --init`）+ agentd 主进程；agentd 崩 → 容器整体重启 | 倾向 (a)（§2.3） |
-| 10 | 单容器最大并发 run 数（capacity）= 4 | 待定（§13） |
-| 11 | internal 端点前缀 `/api/internal`、claim 载荷形状、`X-Claim-Token` 头 | 采用（§4） |
-| 12 | 背压上限（worker 10000 条/4MB；agentd 20000 条/8MB；spool 机制） | 采用（§7.4） |
-| 13 | store adapter 重试参数（3 次，1s/2s/5s） | 采用（§9.2） |
-| 14 | `reflection` / `wrapup` 的显式配置值（对话型宿主参照 host-upgrade-guide §1 评估 `wrapup:false`） | **已拍板 2026-09-22（issue #43）**：`reflection: { enabled: true, roundJudge: true }`（judge 扩轮开）、`wrapup: false` |
-| 15 | 审批轮询兜底间隔 5s | 采用（§10.1） |
-| 16 | 崩溃恢复方案：方案 A（新 run + `resume_from_run_id`，不自动 resume）vs 方案 B（同 run_id re-claim） | 已定 B（§6.5；A5 口径：attempt 失败不写 `runs.status='failed'`） |
-| 17 | `client_event_id` 含 attempt 前缀（`run_id:attempt:计数`） | 采用（§7.3） |
-| 18 | `run_end` 事件唯一产生方：portal 由 U2 合成（worker 不发） | 已定 (b)（§7.6；`client_event_id='run_id:final:run_end'` + 部分唯一索引） |
-| 19 | checkpoint 单调性：revision CAS（旧快照 → `409 checkpoint_stale`） | 采用（§9.5；已落 DDL） |
-| 20 | 心跳 U4 逐 run 携带 `claim_token` + 部分失败响应（run 级 `lease_lost`） | 采用（§4.2） |
-| 21 | 领取资格按 user_id 路由（非 container_id）；`max_attempts` 默认 3、耗尽 → `failed(max_attempts_exceeded)` | 采用（§4.2/§6.4；已落 DDL） |
-| 22 | spool 配额/写满/删除参数（每 run 256MB、每容器 1GB） | 待定（§7.5） |
+| 1 | Naming `station-agentd` / `station-runner` | Adopt (changeable) |
+| 2 | Communication shape: agentd → portal **SSE downstream + POST upstream**, the container listens on zero ports (replaces portal → container :3000 push) | Adopt (§4/§11.2) |
+| 3 | Dispatch: **pull** (claim long-poll hold ≤30s + portal-side NOTIFY/event wake-up); the push optimization is deferred to P2 | Adopt (§4.2 U1) |
+| 4 | Lease/heartbeat parameters: lease 90s, heartbeat 15s, 3 losses (45s) declares the container dead | Adopt (§4.2/§6) |
+| 5 | Event batching: whichever comes first, 250ms or 2KB; typewriter 20–30ms/character front-end animation | Adopt (§7.2/§8) |
+| 6 | worker isolation: one fork per run; evaluate worker_threads at P2 | Adopt (§13) |
+| 7 | Approval: timeout 10min → continue as denied; how to handle a decision supplied after the timeout (end of §10.1) | Adopt |
+| 8 | ~~worktree~~ **D8 revision (2026-09-24, AGENTS.md §7)**: cwd goes straight to the project directory — agentd only ensures `~/projects/<name>` exists, and no longer creates or cleans up worktrees; directory contents belong to the FDE (original plan, spec §12.2) | Revised (§6.2) |
+| 9 | PID 1: tini (`docker --init`) + the agentd main process; agentd crash → the whole container restarts | Inclination (a) (§2.3) |
+| 10 | Maximum concurrent runs per single container (capacity) = 4 | Pending (§13) |
+| 11 | internal endpoint prefix `/api/internal`, claim payload shape, `X-Claim-Token` header | Adopt (§4) |
+| 12 | Backpressure ceilings (worker 10000 items/4MB; agentd 20000 items/8MB; spool mechanism) | Adopt (§7.4) |
+| 13 | store adapter retry parameters (3 times, 1s/2s/5s) | Adopt (§9.2) |
+| 14 | explicit configuration values for `reflection` / `wrapup` (conversational hosts evaluate `wrapup:false` against host-upgrade-guide §1) | **Decided 2026-09-22 (issue #43)**: `reflection: { enabled: true, roundJudge: true }` (judge round expansion on), `wrapup: false` |
+| 15 | approval polling fallback interval 5s | Adopt (§10.1) |
+| 16 | Crash recovery scheme: scheme A (new run + `resume_from_run_id`, no automatic resume) vs scheme B (re-claim with the same run_id) | Decided B (§6.5; A5 rule: an attempt failure does not write `runs.status='failed'`) |
+| 17 | `client_event_id` includes an attempt prefix (`run_id:attempt:counter`) | Adopt (§7.3) |
+| 18 | The only producer of the `run_end` event: portal synthesizes it from U2 (the worker does not send it) | Decided (b) (§7.6; `client_event_id='run_id:final:run_end'` + partial unique index) |
+| 19 | checkpoint monotonicity: revision CAS (a stale snapshot → `409 checkpoint_stale`) | Adopt (§9.5; DDL already landed) |
+| 20 | heartbeat U4 carries `claim_token` per run + partial-failure response (run-level `lease_lost`) | Adopt (§4.2) |
+| 21 | claim eligibility routed by user_id (not container_id); `max_attempts` default 3, exhausted → `failed(max_attempts_exceeded)` | Adopt (§4.2/§6.4; DDL already landed) |
+| 22 | spool quota / fill-up / deletion parameters (256MB per run, 1GB per container) | Pending (§7.5) |
 
 ---
 
