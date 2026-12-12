@@ -437,34 +437,34 @@ idle ──list/call needs metadata or a call──▶ starting ──handshake 
 - **state words (mapping to §6.4)**: hub uses `idle | starting | ready | failed | closed`; §6.4's `error` / fuse (`fused`) are **form ① within a run** words. They are not the same set: form ① fuses until the run ends, form ③ reaps the whole group on failure and restarts on the next call. Don't mix them in the doc.
 - the five verbs are **the runtime's internal semantic boundary, not newly added HTTP/IPC endpoints**.
 
-### 6.9.2 spec：按形态分开，别混成一张表
+### 6.9.2 spec: split by form factor, do not mix them into one table
 
-| 形态 | spec 字段 | 谁拼 |
+| Form factor | spec fields | Who assembles them |
 |---|---|---|
-| ① runner stdio | `command / args / cwd / env / timeoutMs` | agentd（凭据由 agentd 代取后注入 env） |
-| ① runner HTTP | `url / headers / timeoutMs` | agentd（**凭据走 header，不是 env**） |
-| ③ platform hub | `slug / timeoutMs`（平台侧再从 manifest 读 `command/args/env`） | portal |
-| ② FDE 常驻（未交付） | 同 ① 的 stdio 形状，进程由 agentd 持有 | agentd |
+| ① runner stdio | `command / args / cwd / env / timeoutMs` | agentd (credentials are fetched on its behalf by agentd and then injected into env) |
+| ① runner HTTP | `url / headers / timeoutMs` | agentd (**credentials go through the header, not env**) |
+| ③ platform hub | `slug / timeoutMs` (the platform side then reads `command/args/env` from the manifest) | portal |
+| ② FDE resident (not yet delivered) | the same stdio shape as ①, the process is held by agentd | agentd |
 
-- **`transport:'hub'` 是 runner 侧的调用路由，不是平台子进程的协议**：物化器不向 FDE 带 `command/args/url`，FDE 只发 `tools/call`；
-- **`cwd` 当前是继承值**：`mcp-hub.js` 的 `spawn` 没显式传 `cwd`（继承 portal 进程的 cwd）。要在 spec 里写 `cwd`，得先让 portal 显式传；
-- **形态③ 当前只支持 stdio**：hub 只认 stdio，`resident='platform'` + `transport='http'` 已由**校验层当场拒**（`409 capability_kind_unsupported`，
-  部分更新按合并后的 manifest 判；issue #981 ① / §6.9.5 第 4 条）；这是设计意图，不是缺口；
-- 凭据只以**对应注入面**进入（stdio ⇒ env；HTTP ⇒ header），**不落盘、不进日志、不回显**。
+- **`transport:'hub'` is runner-side call routing, not the protocol of the platform subprocess**: the materializer does not carry `command/args/url` to the FDE, the FDE only sends `tools/call`;
+- **`cwd` is currently an inherited value**: the `spawn` in `mcp-hub.js` does not pass `cwd` explicitly (it inherits the cwd of the portal process). To write `cwd` in the spec, portal must first be made to pass it explicitly;
+- **form ③ currently supports stdio only**: the hub recognises stdio only, and `resident='platform'` + `transport='http'` is already **rejected on the spot by the validation layer** (`409 capability_kind_unsupported`,
+  partial updates are judged against the merged manifest; issue #981 ① / §6.9.5 gap 4); this is design intent, not a gap;
+- credentials enter only through **the matching injection surface** (stdio ⇒ env; HTTP ⇒ header), and are **never persisted, never logged, never echoed back**.
 
-### 6.9.3 key 规则（这是**注入正确性**，不是策略）
+### 6.9.3 key rules (this is **injection correctness**, not policy)
 
-**现状（形态③）**：`mcp-hub.js` 的进程池以 **`slug`** 为键，单一平台凭据下等价于"一个 server 一个进程"。
+**Current state (form ③)**: the process pool of `mcp-hub.js` is keyed by **`slug`**, which under a single platform credential is equivalent to "one server, one process".
 
-**为什么现在不引入泛化 hash**：泛化 `hash(slug, cwd, env 指纹, 凭据指纹)` 有两个坑——① 把 `PATH`/`HOME` 这类环境值逐次纳入指纹会**每次调用都新起进程**（永不命中）；② 凭据轮换会让键变，但**旧进程还在跑**（见下条），键变了也没用。
+**Why no generalised hash for now**: the generalised `hash(slug, cwd, env fingerprint, credential fingerprint)` has two traps —— ① folding environment values such as `PATH`/`HOME` into the fingerprint on every call means **a new process is started on every call** (it never hits); ② credential rotation changes the key, but **the old process is still running** (see the next item), so a changed key does not help.
 
-**承诺与边界**：
+**Commitments and boundaries**:
 
-- 同一个池要承载**多个执行身份**（按 FDE 注入自有凭据）之前，**不引入** session/request 级 key、lease 或引用计数；
-- 那时才做指纹，且**只对显式注入的值与影响启动的配置**（`command/args/cwd/transport`）取稳定指纹，**不哈希整个 ambient env**；
-- **凭据轮换/撤销的生效时机必须明说**：**已落地为「更新即失效」**（issue #981 ②⑦）——轮换/撤销凭据、更新条目 manifest 后，
-  平台 hub **立即**整组回收该 slug 的常驻进程，下一次调用用新凭据/新 spec 起新进程；正在跑的那一次以 `mcp_unreachable` 失败。
-  不取互斥锁是刻意的：撤销不能等一个可能挂住的在飞调用跑完（单请求上限 300 s）。
+- before the same pool has to carry **multiple execution identities** (each FDE injecting its own credentials), session/request-level keys, leases and reference counting are **not introduced**;
+- only then is a fingerprint taken, and a stable fingerprint is taken **only of the explicitly injected values and the configuration that affects startup** (`command/args/cwd/transport`); the **whole ambient env is not hashed**;
+- **the moment at which credential rotation/revocation takes effect must be stated plainly**: **it has landed as "update invalidates"** (issue #981 ②⑦) —— after a credential is rotated/revoked or an entry's manifest is updated,
+  the platform hub reaps the whole group of resident processes for that slug **immediately**, and the next call starts a new process with the new credentials/new spec; the run already in flight fails with `mcp_unreachable`.
+  not taking the mutex is deliberate: revocation cannot wait for an in-flight call that may be hung to finish (single-request cap 300 s).
 
 ### 6.9.4 明确**不做**（写在这里防止后人加）
 
