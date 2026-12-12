@@ -492,20 +492,20 @@ idle ──list/call needs metadata or a call──▶ starting ──handshake 
    `min(spec.timeoutMs, callTimeoutMs)` truncated every manifest `timeout_ms` in the 60–300 s range straight back to 60 s.
 4. **protocol-level cancellation and a local stop are not the same thing**: `notifications/cancelled` in §1 is a cancellation request **sent to the upstream server** (it may comply, or it may already have finished executing); worker abort / hub queue expiry is only **stopping to wait locally**. Neither **guarantees** undoing upstream side effects —— do not write them as "cancel = rollback".
 
-### 6.9.5 已知缺口（登记，不在本契约内修）
+### 6.9.5 Known gaps (registered, not fixed in this contract)
 
-| # | 缺口 | 现实现 | 修法方向 |
+| # | Gap | Current implementation | Fix direction |
 |---|---|---|---|
-| 1 | ~~`tools/list` 回填可能被旧结果覆盖~~ **已落地（issue #981 ⑤，DB 级 CAS）** | manifest 里 `tools_cache_gen` 单调计数器；回填方在 `listTools` **之前**读代号，写时 `WHERE COALESCE(manifest->>'tools_cache_gen','0') = $expected` 且 SET 里 +1；落空 ⇒ 放弃写（先提交的赢）。runner 主动上报（`POST /api/internal/mcp/tools-cache`）无代号 ⇒ 无条件写但仍 +1 | 判据：`market-mcp.test.js` 的 CAS 四格（命中/落空/无代号/乱序） |
-| 2 | ~~stdio / SSE 无**单帧字节上限**~~ **已落地（issue #981 ⑥）** | 两侧同名常量 `MCP_MAX_FRAME_BYTES = 32 MiB`（`portal/src/mcp-hub.js` / `runner/lib/mcp-client.js`；不是 8 MiB，因为 runner 的 `clipLargeResult` 从 20 KiB 起就落盘 ⇒ 大工具结果合法，**代价**：>32 MiB 的单帧合法结果被拒，那种规模该走 artifact / 分片）；拼帧缓冲超限 ⇒ `mcp_frame_too_large` + **整组回收**，不从半帧恢复；回收**同步挡复用**（hub 走 `invalidate()` 同一套闸：代际 +1 + `invalidating`；runner 同步 `onExited` 把状态从 `ready` 拉到 `error`），否则宽限窗口里下一次调用会复用正在被杀的进程；判据：两侧 `#981⑥` 用例（注入超限无换行字节 ⇒ 该错误码 + 进程被回收 + 下一次调用能重起） |
-| 3 | ~~凭据/配置更新不使旧进程失效~~ **已落地（issue #981 ②⑦，PR 见该 issue）** | 轮换/撤销凭据、更新条目 manifest 后**立即**整组回收该 slug 的常驻进程（`mcp-hub.js` 的 `invalidate(slug)`，不取互斥锁：撤销不能等挂住的在飞调用）；在飞那一次以 `mcp_unreachable` 失败，下一次调用用新凭据/新 spec 起新进程 | 判据：`mcp-hub.test.js` 的 `#981②` 三格 + `mcp-hub-endpoint.test.js` 的 PUT 凭据换进程格（假 server 的 `--outbox` 从旧值变新值） |
-| 4 | ~~`resident='platform'` + `transport='http'` 通过校验但 hub 只支持 stdio~~ **已落地（issue #981 ①，校验层拒）** | `validateMcpFields` 当场 `409 capability_kind_unsupported`（`details.field='transport'`）；**部分更新**由 `updateItem` 对**合并后** manifest 再判一次（只改 transport 或只改 resident 都逃不掉） | 判据：`market-mcp.test.js` 的 `#981①` 三格 + 发布面零物化行格 |
+| 1 | ~~backfill of `tools/list` could be overwritten by a stale result~~ **landed (issue #981 ⑤, DB-level CAS)** | a monotonic `tools_cache_gen` counter in the manifest; the backfiller reads the generation **before** `listTools`, and on write uses `WHERE COALESCE(manifest->>'tools_cache_gen','0') = $expected` with +1 in the SET; no row hit ⇒ the write is dropped (whoever commits first wins). The runner's own report (`POST /api/internal/mcp/tools-cache`) carries no generation ⇒ unconditional write but still +1 | The criteria: the four CAS cases in `market-mcp.test.js` (hit / miss / no generation / out of order) |
+| 2 | ~~stdio / SSE had no **per-frame byte cap**~~ **landed (issue #981 ⑥)** | the same-named constant `MCP_MAX_FRAME_BYTES = 32 MiB` on both sides (`portal/src/mcp-hub.js` / `runner/lib/mcp-client.js`; not 8 MiB, because the runner's `clipLargeResult` spills to disk from 20 KiB on ⇒ large tool results are legitimate, **the cost**: a legitimate single-frame result >32 MiB is rejected, and at that scale it should go through artifacts / chunking); an over-limit frame-assembly buffer ⇒ `mcp_frame_too_large` + **whole-group reap**, and no recovery from a partial frame; reaping **blocks reuse synchronously** (the hub goes through the same gate as `invalidate()`: generation +1 plus `invalidating`; the runner synchronously runs `onExited`, pulling the state from `ready` to `error`), otherwise the next call inside the grace window would reuse the process being killed; the criteria: the `#981⑥` cases on both sides (inject an over-limit byte with no newline ⇒ that error code + the process is reaped + the next call can start again) |
+| 3 | ~~credential/config updates did not invalidate the old processes~~ **landed (issue #981 ②⑦, PR: see that issue)** | after a credential is rotated/revoked or an entry's manifest is updated, the whole group of resident processes for that slug is reaped **immediately** (`invalidate(slug)` in `mcp-hub.js`, no mutex taken: revocation cannot wait for a hung in-flight call); the in-flight one fails with `mcp_unreachable`, and the next call starts a new process with the new credentials/new spec | The criteria: the three `#981②` cases in `mcp-hub.test.js` + the PUT-credential-swaps-process case in `mcp-hub-endpoint.test.js` (the fake server's `--outbox` changes from the old value to the new one) |
+| 4 | ~~`resident='platform'` + `transport='http'` passed validation but the hub only supports stdio~~ **landed (issue #981 ①, rejected by the validation layer)** | `validateMcpFields` rejects on the spot with `409 capability_kind_unsupported` (`details.field='transport'`); a **partial update** is judged once more by `updateItem` against the **merged** manifest (changing only transport or only resident does not escape it) | The criteria: the three `#981①` cases in `market-mcp.test.js` + the publish-side case with zero materialized rows |
 
-### 6.9.6 三句"防扩写"
+### 6.9.6 Three sentences of "anti-scope-creep"
 
-1. **五个动词是运行时内部语义边界，不是新增的 HTTP/IPC 端点**；握手仍由 `ensure` 内部完成。
-2. **当前形态③ 按 `slug` 复用**；没有真实的多身份共享池需求前，**不引入** session/request 级 key、lease 或引用计数。
-3. **取消与回收遵循进程所有权**：worker abort 不等于撤销已提交的 hub 副作用；不要据此扩写成通用调度、健康探测或闲置回收框架。
+1. **the five verbs are the runtime's internal semantic boundary, not newly added HTTP/IPC endpoints**; the handshake is still completed inside `ensure`.
+2. **form ③ currently reuses processes by `slug`**; until there is a real need for a shared pool with multiple identities, session/request-level keys, leases and reference counting are **not introduced**.
+3. **cancellation and reaping follow process ownership**: a worker abort is not the same as undoing an already-committed hub side effect; do not expand from this into a general scheduling, health-probing or idle-reaping framework.
 
 ---
 
