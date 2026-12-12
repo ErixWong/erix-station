@@ -1,5 +1,7 @@
 # deploy/ — 本地开发栈
 
+> **Language:** English · [简体中文](README.zh.md)
+
 P1 walking skeleton 的本地开发栈：`station-db`（Postgres）+ `station-portal`（自构建 Node 服务）+ `station-edge`（Traefik，host 网络）。
 
 > 依据：[`docs/design/deploy-contract.md`](../docs/design/deploy-contract.md) §2、[`docs/env.md`](../docs/env.md) §0（开发期参数）。

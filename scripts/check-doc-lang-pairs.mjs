@@ -36,6 +36,7 @@ const PAIR_WHITELIST = [
   'docs/design/deploy-contract.md',
   'docs/design/topology.md',
   'docs/design/user-space.md',
+  'deploy/README.md',
 ];
 
 /** `X.md` → 同目录的 `X.zh.md` */

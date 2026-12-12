@@ -30,6 +30,7 @@ const WHITELIST = [
   'docs/design/deploy-contract.md',
   'docs/design/topology.md',
   'docs/design/user-space.md',
+  'deploy/README.md',
 ];
 
 function runRepo() {
@@ -108,6 +109,11 @@ const GREEN_FILES = {
     '# English\n\n> **Language:** English · [简体中文](user-space.zh.md)\n\nBody.\n',
   'docs/design/user-space.zh.md':
     '# 中文\n\n> **语言：** [English](user-space.md) · 简体中文\n\n正文。\n',
+  // docs(261212-10 L-1)：deploy/README.md 语言对——夹具跟着白名单走。
+  'deploy/README.md':
+    '# English\n\n> **Language:** English · [简体中文](README.zh.md)\n\nBody.\n',
+  'deploy/README.zh.md':
+    '# 中文\n\n> **语言：** [English](README.md) · 简体中文\n\n正文。\n',
 };
 
 /** @param {{ files?: Record<string, string> }} [spec] */
