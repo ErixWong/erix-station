@@ -1,85 +1,85 @@
-# MCP 通道 P1 —— 设计契约（issue #608）
+# MCP channel P1 —— the design contract (issue #608)
 
 > **Language:** English · [简体中文](mcp-integration.zh.md)
 
-> 定位：**MCP 是「有状态能力」的载体，skill 是「一次函数调用」的载体**。本文只写 MCP 通道本身；
-> 市场通用契约在 [`capability-market.md`](capability-market.md)，技能包规范在
-> [`skill-authoring.md`](skill-authoring.md)。
+> Positioning: **MCP is the carrier of "stateful capabilities", a skill is the carrier of "a one-shot function call"**. This document covers only the MCP channel itself;
+> The general market contract is in [`capability-market.md`](capability-market.md), the skill-package spec is in
+> [`skill-authoring.md`](skill-authoring.md).
 >
-> 范围：**P1 只做形态①（run 内 stdio / 远端 HTTP）**。形态②（FDE 容器内常驻）与形态③（平台侧共享 hub）
-> 在 §12 明确不做，只留字段与触发条件。
+> Scope: **P1 implements only form factor ① (stdio inside a run / remote HTTP)**. Form factor ② (resident inside an FDE container) and form factor ③ (a platform-side shared hub)
+> are explicitly not done in §12, which keeps only the fields and the trigger conditions.
 >
-> ⚠ **形态③（平台侧共享 hub）已经落地**（#946 阶段 2a–3d，`2026-11-30`）。下面 §2 的「P1 只接受
-> `resident=false`」与 §12 的「不做」是**当时的范围声明**，现状以本节为准：
-> - `resident='platform'` ⇒ 清单里 `transport:'hub'`、`command/args/url` 全 null、**`values` 恒 `{}`**
->   （平台凭据不下发 FDE）；工具清单来自平台侧真 `tools/list` + 后台回填（不在调用路径上等）；
-> - 平台凭据只存**平台侧凭据文件**（600，不在 DB、不在镜像、不进 FDE 容器 env），写入/轮换/撤销走
->   `GET/PUT/DELETE /api/admin/mcp/credentials[/:slug/:slot]`（审计只记 `{slot,set}`，从不回读值）；
-> - 平台常驻条目**可以声明槽位、但不得有值**（`capability_param_values` 里出现值 ⇒ 409）；
-> - 调用走 `POST /api/internal/mcp/hub/call`（三条授权判据：安装行 enabled + 条目 published +
->   `kind='mcp'`；拒 ⇒ 403 `capability_policy_denied` + 审计 + **零上游**）；
-> - 计数在 `GET /api/admin/system/metrics` 的 `capabilities` 段（**进程内**：多副本不聚合、重启归零），
->   管理台「系统指标」页有只读卡片。
+> ⚠ **Form factor ③ (the platform-side shared hub) has already landed** (#946 stages 2a–3d, `2026-11-30`). The "P1 accepts only
+> `resident=false`" in §2 below and the "not done" in §12 are **scope declarations as of that time**; the current state is governed by this section:
+> - with `resident='platform'` ⇒ in the manifest `transport:'hub'`, `command/args/url` are all null, and **`values` is always `{}`**
+>   (platform credentials are not delivered to the FDE); the tool list comes from a real platform-side `tools/list` plus background backfill (never waited on in the call path);
+> - platform credentials are stored **only in the platform-side credentials file** (600, not in the DB, not in the image, not in the FDE container env); writes / rotation / revocation go through
+>   `GET/PUT/DELETE /api/admin/mcp/credentials[/:slug/:slot]` (the audit records only `{slot,set}`, never reads a value back);
+> - a platform-resident entry **may declare slots, but must have no value** (a value appearing in `capability_param_values` ⇒ 409);
+> - the call goes through `POST /api/internal/mcp/hub/call` (three authorization criteria: the install row enabled + the entry published +
+>   `kind='mcp'`; denied ⇒ 403 `capability_policy_denied` + audit + **zero upstream**);
+> - the counts are in the `capabilities` section of `GET /api/admin/system/metrics` (**in-process**: no aggregation across replicas, resets to zero on restart),
+>   the admin console's "System Metrics" page has a read-only card.
 
-**版本**：v2（2026-11-17）。v1 经 copilot 只读审计给出 10 条必修，全部已吸收；
-审计结论与逐条处置见 issue #608 的评论（v2 变更表）。
+**Version**: v2 (2026-11-17). v1 went through a copilot read-only audit that produced 10 must-fix items, all absorbed;
+The audit conclusions and the per-item disposition are in the comments of issue #608 (the v2 change table).
 
 ---
 
-## 0. 结论先行（8 条）
+## 0. Conclusions first (8 items)
 
-1. **上游零改动**。MCP 走 notes / shell / skills 已用的同一条宿主缝：
-   `createXxxTools()` → `{schemas, executeTool}` → `worker.js` 的 `baseToolSchemas` + 一条执行路由。
-   `erix-llm-kit/docs/requirements.md:45` 把 MCP 列为永久非目标 ⇒ 客户端由宿主自写。
-2. **凭据一律平台注入**（用户决策）：**平台管理的文件里不出现值**，run 内只在 worker 内存里活一次。
-   存储形态分两种，别混说：形态①/② 的槽位值在 DB（`capability_param_values.value_plain`，**明文**，
-   加密方案已于 v2 撤销，理由见 §3.1）；**形态③ 平台常驻条目的值只在平台侧凭据文件里**，DB 里连行都
-   不该有（有 ⇒ 409）。
-   （worker 不持 per-container token，见 §6.1），只在 worker 内存里活一次 run。
-3. **工具面默认只加一个 `mcp` 工具**（list/search/call/status）；`exposure='direct'` 的工具**额外展开成独立工具**
-   （§4.3 给出两个取值的**可观察差异**，否则这个旋钮就是死配置）。
-4. **`exposure='hidden'` 在 P1 = 装了但不生效**（不物化、不进缓存、不进索引段、不可调）。
-   原因是**审批通道尚未交付**（`agentd.js:1157-1160` 现在对 `APPROVAL_REQUEST` 一律回 denied；
-   审批 API/UI 明确未交付）⇒ P1 采取 **fail-closed**：危险工具只能标 hidden，不做「弹窗批准」。
-5. **进程组必须由 agentd 回收**：MCP 子进程 `detached:true` 自成进程组，**不随 worker 组退出**；
-   复用 #288 已建的「子进程组登记 + 所有终止路径补杀」机制（`runner/agentd.js:931-938,1027-1030`）。
-6. **`tool call` 永不重试**（可能已执行）；只有 `initialize` / `tools/list` 允许一次重试。
-7. **元数据缓存随 `mcp.json` 物化**（direct 带 `inputSchema`，deferred 只带 name/description），
-   所以冷启动即可 `search`；首次发现由 `list` 对空缓存 server 触发一次 `tools/list` 并回填 DB。
-8. **迁移是新文件 `0040-mcp-channel.sql`**，不改 `0039`、不改 `docs/data/schema.sql` 的 baseline。
+1. **Zero upstream changes**. MCP goes through the very same host seam already used by notes / shell / skills:
+   `createXxxTools()` → `{schemas, executeTool}` → `worker.js`'s `baseToolSchemas` + one execution route.
+   `erix-llm-kit/docs/requirements.md:45` lists MCP as a permanent non-goal ⇒ the client is written by the host itself.
+2. **Credentials are injected by the platform, always** (a user decision): **no value ever appears in the platform-managed file**, and inside a run it lives once only in worker memory.
+   Two storage forms, do not conflate them: the slot values of form factor ①/② live in the DB (`capability_param_values.value_plain`, **plaintext**,
+   the encryption scheme was revoked in v2, the reason is in §3.1); **the value of a form factor ③ platform-resident entry lives only in the platform-side credentials file**; the DB should not even have a
+   row at all (a value there ⇒ 409).
+   (the worker holds no per-container token, see §6.1), and lives once only in worker memory per run.
+3. **By default the tool surface adds a single `mcp` tool** (list/search/call/status); tools with `exposure='direct'` are **additionally expanded into standalone tools**
+   (§4.3 gives the **observable difference** between the two values, otherwise this knob is dead configuration).
+4. **`exposure='hidden'` in P1 = installed but inert** (not materialized, not cached, not in the index section, not callable).
+   the reason is **the approval channel has not been delivered yet** (`agentd.js:1157-1160` now returns denied for every `APPROVAL_REQUEST`;
+   the approval API/UI is explicitly not delivered) ⇒ P1 takes a **fail-closed** stance: a dangerous tool may only be marked hidden, there is no "popup approval".
+5. **The process group must be reclaimed by agentd**: the MCP child process runs with `detached:true` and forms its own process group, **it does not exit with the worker's group**;
+   reuse the "child-process-group registration + kill on every termination path" mechanism already built in #288 (`runner/agentd.js:931-938,1027-1030`).
+6. **`tool call` is never retried** (it may already have executed); only `initialize` / `tools/list` allow a single retry.
+7. **The metadata cache is materialized with `mcp.json`** (direct carries `inputSchema`, deferred carries only name/description),
+   so `search` works right at cold start; the first discovery is triggered by `list` firing one `tools/list` for an empty-cache server and backfilling the DB.
+8. **The migration is a new file `0040-mcp-channel.sql`**; `0039` is unchanged and the baseline of `docs/data/schema.sql` is unchanged.
 
 ---
 
-## 1. 协议事实（客户端最小集 + 传输细节）
+## 1. Protocol facts (the client minimum set + transport details)
 
-| 传输 | 帧 | 生命周期 |
+| Transport | Frame | Lifecycle |
 |---|---|---|
-| **stdio** | 换行分隔 JSON-RPC 2.0；stderr 单独收（保留末 4 KiB 供报错） | 子进程，`detached:true`（自成进程组） |
-| **streamable HTTP** | `POST`，请求头 `content-type: application/json`、`accept: application/json, text/event-stream`；响应可能是 JSON 或 SSE | 远端服务 |
+| **stdio** | newline-delimited JSON-RPC 2.0; stderr is collected separately (the last 4 KiB is kept for error reporting) | child process, `detached:true` (forms its own process group) |
+| **streamable HTTP** | `POST`, request headers `content-type: application/json`, `accept: application/json, text/event-stream`; the response may be JSON or SSE | remote service |
 
-握手与调用（**只实现这些**）：
+Handshake and calls (**implement only these**):
 
 ```
 initialize                {protocolVersion:"2025-06-18", capabilities:{}, clientInfo:{name:"station-runner",version}}
 notifications/initialized
 tools/list                → {tools:[{name, description, inputSchema}]}
 tools/call                {name, arguments} → {content:[{type:"text",text}...], isError?}
-notifications/cancelled   {requestId, reason}     ← 用户点停止时发
+notifications/cancelled   {requestId, reason}     ← sent when the user hits stop
 ```
 
-**HTTP 细节（必须实现，别留给实现者猜）**
+**HTTP details (must be implemented, do not leave it to the implementer to guess)**
 
-- 协议版本协商：客户端发 `2025-06-18`；服务端回不同版本时**接受服务端的**（记日志），不重试。
-- 响应 `Mcp-Session-Id` ⇒ 缓存并在后续请求带 `mcp-session-id` 头；`404/410` ⇒ 清缓存**重握手一次**
-  （仅此一处重试）。
-- SSE 解析：逐帧读 `data:` 行，遇到与请求 `id` 匹配的 JSON-RPC 响应即结束；`event:` 行忽略（我们不用 stream 事件）。
-- 超时：单请求 `timeout_ms`（默认 60 s，1..300000）；**超时后 abort 连接，不重试**。
-- 重定向：`fetch` 默认跟随（≤3 跳），跨 origin 时**丢弃 `Authorization` 等注入头**（防凭据被重定向带走）。
-- **URL 策略**：只允许 `http` / `https`（`file:`/`gopher:`/`data:` 一律 400）。私网/回环地址**允许**
-  （内部 hub 就是私网），但管理台保存时给一行提示「容器内 `127.0.0.1` 指容器自己」。
-  URL 只能由管理员配置，用户面不可传。
+- Protocol version negotiation: the client sends `2025-06-18`; when the server replies with a different version, **accept the server's** (log it), no retry.
+- Response `Mcp-Session-Id` ⇒ cache it and send the `mcp-session-id` header on subsequent requests; `404/410` ⇒ clear the cache and **re-handshake once**
+  (this is the only retry anywhere).
+- SSE parsing: read the `data:` lines frame by frame, and stop as soon as a JSON-RPC response matching the request `id` arrives; ignore `event:` lines (we do not use stream events).
+- Timeout: per-request `timeout_ms` (default 60 s, 1..300000); **after a timeout, abort the connection, no retry**.
+- Redirects: `fetch` follows by default (≤3 hops); across origins, **discard the injected headers such as `Authorization`** (so credentials are not carried off by a redirect).
+- **URL policy**: only `http` / `https` are allowed (`file:`/`gopher:`/`data:` are all 400). Private / loopback addresses are **allowed**
+  (the internal hub is on a private network), but the admin console shows one hint line on save "inside a container `127.0.0.1` means the container itself".
+  The URL can only be configured by an administrator, and cannot be passed from the user side.
 
-**不实现**：resources / prompts / sampling / elicitation / tasks / MCP Apps / OAuth（§12）。
+**Not implementing**: resources / prompts / sampling / elicitation / tasks / MCP Apps / OAuth (§12).
 
 ---
 
