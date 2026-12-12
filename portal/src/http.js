@@ -7296,7 +7296,9 @@ async function handleInternal(req, res, ctx, url) {
       return sendJson(res, 200, { ok: true, result });
     } catch (err) {
       const code = String(err?.code ?? mcpHubLib.HUB_ERRORS.UNREACHABLE);
-      const status = mcpHubLib.HTTP_STATUS_FOR_HUB_ERROR[code] ?? 502;
+      // `code` 来自 MCP hub 响应、可以是任意串：只认自有属性，不能让 `'constructor'` 这类名把
+      // HTTP 状态变成一个函数（见 `dict.js#ownValue`）；表外的错误码照旧落回 502。
+      const status = ownValue(mcpHubLib.HTTP_STATUS_FOR_HUB_ERROR, code, 502);
       // （错误计数已在内层 `callTool` 的 try/catch 里记过 ⇒ 这里不再记，避免双计）
       await auth.audit(ctx.pool, {
         actorId: null,

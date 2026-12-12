@@ -19,6 +19,8 @@
 // 管理台前端和未来的对账脚本，两者都写 `snapshot.hub.calls.ok` 这种直取路径；
 // 少一个键就是一条 TypeError，而「0」和「没这一项」在观测面上必须是同一件事。
 
+import { ownValue } from './dict.js'; // 查表只认自有属性（见 `dict.js#ownValue`）
+
 /** 有计数能力的面。目前只有 hub（形态③代打）；新增面要同时改快照形状与测试的期望字面量。 */
 export const CAPABILITY_SURFACES = Object.freeze({ HUB: 'hub' });
 
@@ -105,7 +107,11 @@ export function incCapabilityCall({ surface, outcome, errorClass } = {}) {
     const key = errorClass === undefined || errorClass === null || String(errorClass).trim() === ''
       ? UNKNOWN_ERROR_CLASS
       : closedLabelOf(errorClass, ERROR_CLASS_SET);
-    state.hub.byErrorClass[key] = (state.hub.byErrorClass[key] ?? 0) + 1;
+    // 这里是**计数器**不是文案：`'constructor'` 被读成函数时 `函数 + 1` 会退化成字符串拼接，指标当场烂掉。
+    // 主护是桶的 `Object.create(null)`（见上面 `state` 的注）：写侧只能靠无原型——普通对象上
+    // `map['__proto__'] = n` 根本不建自有属性，`ownValue` 只救得了读侧。读侧也走 `ownValue`
+    // （见 `dict.js#ownValue`），这样将来谁把桶换回 `{}` 也不会把继承来的函数当计数。
+    state.hub.byErrorClass[key] = ownValue(state.hub.byErrorClass, key, 0) + 1;
     return;
   }
   // 其余 outcome（拼错的、`undefined`）：丢弃。调用方是本仓自己（http.js 的两个分支），
@@ -119,7 +125,8 @@ export function incCapabilityCall({ surface, outcome, errorClass } = {}) {
 export function incPolicyDenied({ surface, reason } = {}) {
   if (surface !== CAPABILITY_SURFACES.HUB) return;
   const key = closedLabelOf(reason, DENY_REASON_SET);
-  state.hub.denied[key] = (state.hub.denied[key] ?? 0) + 1;
+  // 同上：无原型的桶保写侧（`__proto__` 这类键根本不会写进桶），`ownValue` 保读侧（见 `dict.js#ownValue`）。
+  state.hub.denied[key] = ownValue(state.hub.denied, key, 0) + 1;
 }
 
 /** 键按字典序复制一份：快照的 JSON 文本因此**逐字节稳定**（否则键序取决于谁先到，刷新一次图就"跳"一次）。 */

@@ -10,6 +10,7 @@ import crypto from 'node:crypto';
 import { EVENT_TIER_STREAM, eventTierOf } from 'erix-agent'; // issue #502：碎片档的**唯一**判据来自引擎分级表
 import { hashToken, audit } from './auth.js';
 import { purgeExpired } from './idempotency.js';
+import { ownValue } from './dict.js'; // 查表只认自有属性（见 `dict.js#ownValue`）
 // issue #650：宿主指标保留期清理挂**本文件已有的小时级清理槽**（与幂等键 TTL 同一槽）。
 // ⚠ 这行 import 新开了一条循环引用：`internal → system-metrics → provisioner → internal`。它是安全的：
 //   两侧用到的都是**函数声明**（提升）且都只在运行期调用，模块初始化期不读对方导出的 `const`；
@@ -929,7 +930,9 @@ export const TERMINATION_REASON_TO_MACRO_STATE = Object.freeze({
 
 /** 把一个引擎 `termination.reason` 归到宏的封闭终态枚举之一（未列出的 ⇒ `completed`）。 */
 export function macroStateOfTermination(reason) {
-  return TERMINATION_REASON_TO_MACRO_STATE[reason] ?? 'completed';
+  // `reason` 来自引擎、可以是任意串：只认自有属性，不能让 `'constructor'` / `'toString'` 这类名
+  // 把终态变成一个函数（见 `dict.js#ownValue`）；未列出的 reason 照旧 ⇒ `completed`。
+  return ownValue(TERMINATION_REASON_TO_MACRO_STATE, reason, 'completed');
 }
 
 /**

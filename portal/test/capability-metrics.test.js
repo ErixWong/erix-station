@@ -168,3 +168,34 @@ test('#946 3c 白名单与上游枚举**逐字一致**（上游加值而这里�
     assert.ok(upstreamReasons.has(reason), `DENY_REASON_LABELS 里的 ${reason} 不在 DENY_REASONS 里（拼错了？）`);
   }
 });
+
+// ---------------------------------------------------------------------------
+// #1031 收尾卫生：`byErrorClass` / `denied` 是**计数器**不是文案表。普通对象上 `'constructor'`
+// 会读成函数，而 `函数 + 1` 是**字符串拼接** ⇒ 指标当场烂掉。防线是两层：闭集白名单把脏标签
+// 折进 `other`（脏键根本进不来）+ 桶本身是 `Object.create(null)`（`__proto__` 那个面不存在，
+// 而写侧只能靠无原型：普通对象上 `map['__proto__'] = n` 不建自有属性）；读侧走 `ownValue`
+// （见 `dict.js#ownValue`）。
+// ---------------------------------------------------------------------------
+test('格E 脏标签（`constructor` / `__proto__`）打计数：计数仍是数字，不是字符串拼接', () => {
+  incCapabilityCall({ surface: 'hub', outcome: 'error', errorClass: 'constructor' });
+  incCapabilityCall({ surface: 'hub', outcome: 'error', errorClass: 'constructor' });
+  incCapabilityCall({ surface: 'hub', outcome: 'error', errorClass: '__proto__' });
+  const snap = capabilityMetricsSnapshot();
+  assert.equal(snap.hub.calls.error, 3, '总数照常累加');
+  // 三个脏标签全被闭集白名单折进兜底桶，且必须是**数字** 3
+  assert.equal(typeof snap.hub.byErrorClass[OTHER_LABEL], 'number', '计数必须是数字，不能是字符串拼接');
+  assert.equal(snap.hub.byErrorClass[OTHER_LABEL], 3);
+  // 桶里不许多出以继承名命名的键（写必须落在自有属性上）
+  for (const k of ['constructor', '__proto__', 'toString']) {
+    assert.equal(Object.hasOwn(snap.hub.byErrorClass, k), false, `桶里不该有键 ${k}`);
+  }
+  // 拒绝面同理
+  incPolicyDenied({ surface: 'hub', reason: 'constructor' });
+  const snap2 = capabilityMetricsSnapshot();
+  assert.equal(snap2.hub.denied[OTHER_LABEL], 1);
+  assert.equal(typeof snap2.hub.denied[OTHER_LABEL], 'number');
+  assert.equal(Object.hasOwn(snap2.hub.denied, 'constructor'), false);
+  // 反证（钉住这个坑真实存在）：普通对象上旧写法 `(map[key] ?? 0) + 1` 拿到的不是数字
+  const naiveSum = (({})['constructor'] ?? 0) + 1;
+  assert.equal(typeof naiveSum, 'string', '普通对象上 `函数 + 1` 会退化成字符串拼接');
+});
