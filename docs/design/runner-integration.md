@@ -1,3 +1,5 @@
+> **Language:** English · [简体中文](runner-integration.zh.md)
+
 # FDE 容器内 runner 集成设计
 
 > 状态：**设计基线；runner 已实现**（部署/实现边界见 `runner/README.md`）。
