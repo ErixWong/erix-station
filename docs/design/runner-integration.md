@@ -691,23 +691,23 @@ The worker-side `TranscriptStore` implementation = **IPC client** (`store_reques
 
 > `saveCheckpoint` / `loadLatestCheckpoint` are the pre-0.13.0 names; the Station adapter exposes only `saveRunSnapshot` / `loadLatestRunSnapshot` to the 0.14.0 engine, while the internal `/checkpoint` HTTP path stays in use as a protocol detail.
 
-### 9.2 checkpoint 重试包装（fail-closed 语义下的补偿）
+### 9.2 checkpoint retry wrapper: compensation under fail-closed semantics
 
-D2' 纯 DB 意味着 portal/DB 抖动会直接传导到引擎的 fail-closed（工具执行前后写失败 → 抛 `checkpoint_failed`，任务直接失败：`src/loop.js:1249-1255`、`:1317-1322`）。按规格 §9.3-2 与 host-upgrade-guide §1-4，**adapter 必须包 retry**：
+D2' pure DB means portal/DB instability propagates straight into the engine's fail-closed (a failed write before/after tool execution → throws `checkpoint_failed` and the task fails outright: `src/loop.js:1249-1255`, `:1317-1322`). Per spec §9.3-2 and host-upgrade-guide §1-4, **the adapter must wrap retry**:
 
-| 项 | 策略（⚠️ 参数待确认） |
+| Item | Strategy (⚠️ parameters to be confirmed) |
 |---|---|
-| 重试次数 | 3 次（不含首次） |
-| 退避 | 1s → 2s → 5s（指数，±20% 抖动） |
-| 可重试错误 | 网络错误、5xx、429；`checkpoint_failed` 语义上可重试（规格 §9.3-2） |
-| 不可重试 | 4xx（`validation_failed` / `lease_lost` / `run_terminal` 之外的）→ 直接抛 |
-| 耗尽 | 错误透传引擎 → ~~`checkpoint_failed`~~ → run 失败，用户口径见 portal.md §6.2（「进度未丢失，可重新发送继续」）。⚠ **时间边界（erix-agent 0.33.0 + 本站 #640）**：这套重试现在服务的是**账本写**（`appendRound` / `saveRunState` / 恢复行），`checkpoint_failed` 只作为**旧档案的错误码**留在可重试值域里（`runner/lib/termination.js` 写明理由），新 run 不再产出它 |
+| retry count | 3 times (not counting the first attempt) |
+| backoff | 1s → 2s → 5s (exponential, ±20% jitter) |
+| retryable errors | network errors, 5xx, 429; `checkpoint_failed` is semantically retryable (spec §9.3-2) |
+| non-retryable | 4xx (other than `validation_failed` / `lease_lost` / `run_terminal`) → throw straight through |
+| exhausted | the error passes through to the engine → ~~`checkpoint_failed`~~ → run fails; for the user-facing wording see portal.md §6.2 ("progress was not lost, you can resend to continue"). ⚠ **Time boundary (erix-agent 0.33.0 + this site's #640)**: what this retry now serves is **ledger writes** (`appendRound` / `saveRunState` / recovery rows); `checkpoint_failed` remains in the retryable value domain only as **an error code of legacy records** (`runner/lib/termination.js` states the reason), and new runs no longer produce it |
 
-> ⚠ **下面这段 A3 是历史口径**（erix-agent 0.33.0 起 run snapshot 退役、本站 #640 撤表）：
-> 句子本身留着，因为**旧档案的 `runs.error_code` / `termination.errorCode` 里写着它**，重试判定要按它读；
-> 但新 run 的同类失败现在叫 `persistence_failed`（落的是账本写失败）。
+> ⚠ **The A3 passage below is the historical wording** (run snapshot retired since erix-agent 0.33.0, table dropped by this site's #640):
+> The sentence itself stays, because **legacy records carry it in their `runs.error_code` / `termination.errorCode`**, and retry decisions must be read against it;
+> but the same class of failure in a new run is now called `persistence_failed` (it records a failed ledger write).
 >
-> **A3 定稿：`checkpoint_failed` 是终态、不自动 re-claim**。它产生于 worker（`runToolLoop` fail-closed 抛错，adapter 3 次重试耗尽后透传），经 agentd U2 终态上报 `failed`（`error.code='checkpoint_failed', retryable=true`）；**不是**进程崩溃，因此不走 §6.4 的 release/re-claim——存储故障持续时 re-claim 只会原地重演。恢复时 checkpoint 取**最新已持久化那一份**（U9 返回的 `snapshot+revision`），失败的那次 save 未落库、不改变快照表的 `revision`；需「存储恢复 + 用户重发」（本期无跨 run resume，方案 A 不做）。完整口径见 model.md §2.9。
+> **A3 final: `checkpoint_failed` is a terminal state and does not auto re-claim**. It originates in the worker (`runToolLoop` throws fail-closed, passed through after the adapter's 3 retries are exhausted), and is reported through agentd U2 as terminal `failed` (`error.code='checkpoint_failed', retryable=true`); it is **not** a process crash, so it does not go through the release/re-claim of §6.4 — while the storage outage persists, re-claim only replays the same spot. On recovery the checkpoint taken is **the latest persisted one** (`snapshot+revision` returned by U9); the failed save never landed in the DB and does not change the snapshot table's `revision`; it requires "storage recovered + user resends" (no cross-run resume this period, Plan A not done). For the complete wording see model.md §2.9.
 
 ### 9.3 transcript round 幂等
 
