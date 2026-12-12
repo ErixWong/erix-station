@@ -258,7 +258,7 @@ All non-2xx responses use a single shared envelope:
 List endpoints use uniform cursor pagination:
 
 - Request: `?cursor=<opaque>&limit=<1..100, default 20>`
-- 响应：`{ "items": [...], "next_cursor": "<opaque|null>" }`（`next_cursor` 为 `null` 表示到底）
+- Response: `{ "items": [...], "next_cursor": "<opaque|null>" }` (`next_cursor` being `null` means there is nothing further)
 
 ### 1.4 Idempotency of write operations
 
