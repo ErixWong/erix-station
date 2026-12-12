@@ -116,45 +116,45 @@ docker network: fde-bob    ← ... (10.200.2.0/29)
 
 ---
 
-## 5. 网络与隔离模型（H-B，决策者 2026-09 定稿，issue #5）
+## 5. Networking and isolation model (H-B final, decision-maker 2026-09, issue #5)
 
-> 本节已按 H-B 定稿重写（issue #5 两条定稿评论）。**单一事实来源是 [`topology.md`](topology.md)**（全链路 L1–L10、连通矩阵、10 条加固清单、9 项实测证据、reconciler 职责），本节只保留规格层面的模型与不变式。
+> This section has been rewritten for the H-B final (the two final ruling comments in issue #5). **The single source of truth is [`topology.md`](topology.md)** (the full L1–L10 link chain, the connectivity matrix, the 10-item hardening checklist, the 9 measured pieces of evidence, the reconciler's responsibilities); this section keeps only the spec-level model and its invariants.
 
-### 5.1 拓扑（决定一切）
+### 5.1 Topology (this decides everything)
 
-**网络清单**：
+**Network inventory**:
 
-| 网络 | 成员 | 子网 |
+| Network | Members | Subnet |
 |---|---|---|
-| **host** | Traefik（host 网络模式，零 docker 网络接入，独占 80/443） | —（不占 docker 网络） |
-| **`backend`** | portal（publish 仅 `127.0.0.1:8080` 回环）+ station-db + station-docker-proxy + LLM 网关（issue #117 phase 1 以 opt-in profile 加入） | **显式 `172.30.0.0/24`**（与 FDE 池 `10.200.0.0/16` / `10.201.0.0/16` 隔离，topology.md §2/§3；成员表以 deploy-contract §2.1 为准） |
-| **`fde-<name>`** | 该 FDE 的主容器 + 其自有服务（db/redis/sidecar） | **每 FDE 一条独立 `/29`**（默认池 `10.200.0.0/16`；大 FDE 预留 `10.201.0.0/16` `/28`），portal 管 IPAM（topology.md §3） |
+| **host** | Traefik (host network mode, no docker network attached at all, exclusively owns 80/443) | — (occupies no docker network) |
+| **`backend`** | portal (publish only on the `127.0.0.1:8080` loopback) + station-db + station-docker-proxy + the LLM gateway (joins via an opt-in profile in issue #117 phase 1) | **explicit `172.30.0.0/24`** (isolated from the FDE pools `10.200.0.0/16` / `10.201.0.0/16`, topology.md §2/§3; the member table follows deploy-contract §2.1) |
+| **`fde-<name>`** | that FDE's main container + its own services (db/redis/sidecar) | **one dedicated `/29` per FDE** (default pool `10.200.0.0/16`; large FDEs reserve `10.201.0.0/16` `/28`), the portal manages IPAM (topology.md §3) |
 
-**取消 `control`（本次修正点）**：原「portal + db + 所有 FDE 容器共享 `control`」意味着任何 FDE 容器都能直连 portal 与其它 FDE 容器——**共享网络是横向越权的隔离漏洞根源**（issue #5 正文证据）。H-B 下 portal 不再与任何 FDE 容器同网，容器 → portal 的 internal 通道改经 Traefik（§5.3）。
+**Dropping `control` (the correction in this revision)**: the old "portal + db + all FDE containers sharing `control`" meant that any FDE container could connect directly to the portal and to other FDE containers — **the shared network is the root of the isolation hole behind lateral privilege escalation** (evidence in the body of issue #5). Under H-B the portal no longer shares a network with any FDE container; the container → portal internal channel now goes through Traefik (§5.3).
 
-**隔离机制：发起（originate）vs 转发（forward）**：
+**Isolation mechanism: originate vs forward**:
 
-- 宿主是每座 bridge 的 `.1` 端点，所以从宿主**发起**到任何 `/29` 容器的连接天然可行——Traefik 在 host 网络即继承此能力（实测：host 网络服务 → 自定义 bridge 容器 ✅，topology.md §10 证据 1）
-- 容器之间跨 bridge 的**转发**被 `DOCKER-ISOLATION` 链丢弃：FDE A → FDE B 任意端口被拦，连「多归属容器做 L3 转发 + 双向静态路由」也不通（实测，topology.md §10 证据 3/5）
-- → **FDE 间隔离由拓扑保证、零配置**：没有共享网络，就没有第二条路
+- The host is the `.1` endpoint of every bridge, so a connection **originated** from the host to any container in a `/29` works by nature — Traefik on the host network inherits exactly this capability (measured: host-network service → custom bridge container ✅, topology.md §10 evidence 1)
+- **Forwarding** between containers across bridges is dropped by the `DOCKER-ISOLATION` chains: FDE A → FDE B is blocked on every port, and even "a multi-homed container doing L3 forwarding + two-way static routes" does not get through (measured, topology.md §10 evidence 3/5)
+- → **isolation between FDEs is guaranteed by the topology, with zero configuration**: with no shared network, there is no second path
 
-### 5.2 必须同时堵的洞（H-B 更新版）
+### 5.2 Holes that must be plugged at the same time (H-B updated version)
 
-| 洞 | 后果 | 堵法 |
+| Hole | Consequence | The fix |
 |---|---|---|
-| `-p 4000:4000` publish 到宿主机 | 绕过 ingress，直接访问 | FDE 容器一律不 publish；只有 Traefik（host 网络）占 80/443 |
-| 共享 docker 网络 | alice 的容器 `curl bob:4000` 直达 | **每 FDE 独立 `/29`**，无任何共享网络（`control` 已取消，§5.1） |
-| **容器 → 宿主服务**（新增洞） | **实测**：FDE 容器经网关 IP 可达宿主 `gitea:3000` / `mssql:1433` / `portainer:9000`（所有方案共同缺口，topology.md §6 第 7 条） | **分层防火墙**：INPUT（宿主本地服务）+ DOCKER-USER（转发/publish）两层收紧，规则由 `fde_networks` 精确 CIDR 生成（覆盖两池，含 `/28`）——详见 topology.md §6.1 |
-| 容器内自建隧道（cloudflared/ngrok） | 绕过平台直接对外 | 安全团队网络层策略（§11.4，issue #3）+ 平台审计 |
+| `-p 4000:4000` published on the host | bypasses ingress, direct access | FDE containers are never published; only Traefik (host network) holds 80/443 |
+| shared docker network | alice's container reaches bob directly with `curl bob:4000` | **a dedicated `/29` per FDE**, no shared network at all (`control` is dropped, §5.1) |
+| **container → host service** (a newly added hole) | **measured**: from an FDE container the host's `gitea:3000` / `mssql:1433` / `portainer:9000` are reachable via the gateway IP (a gap shared by all options, topology.md §6 item 7) | **layered firewall**: tighten two layers, INPUT (host-local services) + DOCKER-USER (forwarded/published traffic), with rules generated from the exact CIDRs of `fde_networks` (covers both pools, including `/28`) — see topology.md §6.1 |
+| a tunnel built inside the container (cloudflared/ngrok) | bypasses the platform and goes straight to the outside | the security team's network-layer policy (§11.4, issue #3) + platform auditing |
 
-### 5.3 「不 publish」不等于「不监听」；H-B 下的实际路径
+### 5.3 "not published" does not mean "listens on no port"; the actual paths under H-B
 
-容器内 dev server **仍然监听**端口（4000+），只是仅在容器自己的 `/29` 内可达：
+The dev server inside the container **still listens** on ports (4000+), it is just reachable only inside the container's own `/29`:
 
-- **预览**：Traefik（host）→ forwardAuth（`http://127.0.0.1:8080/api/forward-auth`）→ 直连容器 IP `http://10.200.<n>.2:<port>`（每 allocation 一条 router+service，§6.4；topology.md §4-L2）
-- **平台通道全出站经 Traefik**（方向反转为决策者 2026-09 裁定，issue #3 评论；经 Traefik 为 H-B 定稿 D-5，issue #5）：容器内不再有 runner 监听端口（3000 角色取消，§12.3），portal **不主动访问容器**；`station-agentd` 全出站——`https://station.<base>/api/internal/*`（容器侧 `--add-host station.<base>:<网关IP>`），Traefik 上以 `ipAllowList`（由 `fde_networks` 精确派生，每 `subnet` 一条 `/29` 或 `/28`，topology.md §5.1）限源后回环到 portal `127.0.0.1:8080`（SSE 下行 + POST 上行，§10.3；取舍对比见 [runner-integration.md](runner-integration.md) §11.2；topology.md §4-L3）
-- **LLM 调用**：worker → `https://llm.<base>` → Traefik 按来源子网注入 per-FDE LiteLLM virtual key → 单一 `llm-gateway` service → LiteLLM（默认宿主回环 `127.0.0.1:4100`；topology.md §4-L7）
-- **hosts 注入（创建 FDE 容器时，docker `--add-host` 或等价受控方式）**：容器内解析 `station.<base>` 与 `llm.<base>` 都**不走内网/公网 DNS**，映射到该 FDE 的 bridge 网关 IP（默认池 `10.200.<n>.1`；大 FDE `10.201.<n>.1`）。开发期 `*.localhost` 变通对容器无效，必须同样注入（env.md §0/§1；topology.md §4-L3）
+- **Preview**: Traefik (host) → forwardAuth (`http://127.0.0.1:8080/api/forward-auth`) → straight to the container IP `http://10.200.<n>.2:<port>` (one router+service per allocation, §6.4; topology.md §4-L2)
+- **All platform channels are outbound, through Traefik** (the direction reversal is the decision-maker's 2026-09 ruling, comment on issue #3; going through Traefik is H-B final D-5, issue #5): no runner listens on a port inside the container any more (the 3000 role is dropped, §12.3), and the portal **never accesses the container on its own**; `station-agentd` is entirely outbound — `https://station.<base>/api/internal/*` (container side: `--add-host station.<base>:<网关IP>`), and on Traefik an `ipAllowList` (derived exactly from `fde_networks`, one `/29` or `/28` per `subnet`, topology.md §5.1) restricts the source before looping back to the portal at `127.0.0.1:8080` (SSE downlink + POST uplink, §10.3; for the trade-off comparison see [runner-integration.md](runner-integration.md) §11.2; topology.md §4-L3)
+- **LLM calls**: worker → `https://llm.<base>` → Traefik injects the per-FDE LiteLLM virtual key by source subnet → a single `llm-gateway` service → LiteLLM (default host loopback `127.0.0.1:4100`; topology.md §4-L7)
+- **hosts injection (when the FDE container is created, via docker `--add-host` or an equivalent controlled way)**: inside the container, resolving `station.<base>` and `llm.<base>` **goes through neither internal nor public DNS**, and both map to that FDE's bridge gateway IP (default pool `10.200.<n>.1`; large FDEs `10.201.<n>.1`). The development-time `*.localhost` workaround is invalid inside containers and must be injected the same way (env.md §0/§1; topology.md §4-L3)
 
 ---
 
