@@ -571,46 +571,46 @@ Audit (`audit_log`):
 | read the session (**the second gate**) | the session row records the version it was signed out at (`login_sessions.auth_epoch`, migration `0056`), and `findSessionUser` on each request compares `s.auth_epoch = u.auth_epoch`. What it blocks is **write skew**: when the insert statement's snapshot is older than the reset commit it sees the old version ⇒ the insert goes through, while the reset's `UPDATE login_sessions … WHERE revoked_at IS NULL` cannot see this uncommitted inserted row. ⚠ It **does not replace** the first gate (an ordinary race hits without any skew; the two gates each block half) |
 | who bumps | **every** password-change path bumps **and invalidates the unconsumed pending at the same time** (migration 0056 adds this column to `login_pending`, precisely so that "invalidation" has a landing point in the same transaction as the bump): self-service reset (§2.3c), admin reset (§12), the user's own self-service password change (§2.6a). Before this only the first path bumped ⇒ after an admin resets a stolen account, the unfinished pending in the attacker's hand can still exchange for a session (#1087 blocker #2) |
 
-### 2.3b `POST /api/auth/login/email-code/resend`（issue #449：重发验证码）
+### 2.3b `POST /api/auth/login/email-code/resend` (issue #449: resend the verification code)
 
-**本端点同样接受 ① `second_factor_choice` 签发的 `pending_token`**（#449 二选一），并且从工单 feat-261110-01 起**兼任首次发信**：二选一分支第一步不发信，客户端在用户**切到邮箱验证码那一档**时调本端点发出第一封 —— 库里零码行 ⇒ `recordResend` 的「零行 = 首次发信」语义，**不套 60s 冷却**（懒发信不需要新端点，也不改 `login-email-code.js`）。已经发过就不因为反复切档而反复发信（客户端拿 `emailSent` 防重复）；用户主动点「重发」同样走本端点，那时才是语义上的重发（作废旧码 + 换新码 + 起 60s 冷却）。
+**This endpoint also accepts the `pending_token` issued by the ① `second_factor_choice`** (#449 pick one of two), and from ticket feat-261110-01 onward **it also serves as the first send**: the pick-one-of-two branch sends no mail at step one, and the client calls this endpoint to send the first mail when the user **switches to the email-code tier** —— zero code rows in the DB ⇒ the `recordResend` "zero rows = first send" semantics, **the 60s cooldown does not apply** (lazy sending needs no new endpoint, and `login-email-code.js` is not changed either). Once a mail has been sent, repeatedly switching tiers does not repeatedly send mail (the client uses `emailSent` to prevent duplicates); the user actively clicking "resend" also goes through this endpoint, and only then is it a resend in the semantic sense (retire the old code + issue a new code + start the 60s cooldown).
 
-请求：
+Request:
 
 ```json
 { "pending_token": "pt_9f2c..." }
 ```
 
-响应 `200`：
+Response `200`:
 
 ```json
 { "expires_in": 600, "resend_after": 60, "email_code_ttl_seconds": 600 }
 ```
 
-| 字段 | 说明 |
+| field | description |
 |---|---|
-| `expires_in` | 新码的有效期（秒，`EMAIL_CODE_TTL_SECONDS`） |
-| `resend_after` | 下一次允许重发的冷却秒数（`EMAIL_CODE_RESEND_COOLDOWN_SECONDS`） |
-| `email_code_ttl_seconds` | 与 `expires_in` **同值**，只是名字与 §2.2 两个登录响应统一：登录页的「验证码 N 分钟内有效」只认这一个字段名，不必按端点分两套读法 |
+| `expires_in` | the validity period of the new code (seconds, `EMAIL_CODE_TTL_SECONDS`) |
+| `resend_after` | the cooldown seconds until the next resend is allowed (`EMAIL_CODE_RESEND_COOLDOWN_SECONDS`) |
+| `email_code_ttl_seconds` | **the same value** as `expires_in`, only its name is unified with the two §2.2 login responses: the sign-in page's "verification code valid for N minutes" recognizes only this one field name, so there is no need to read two different names per endpoint |
 
-- **重发必须换新码并作废旧码**：先发信、成功后才插新行（`resend_count = 上一条 + 1`），再把同一 `pending_token` 下其余未消费行 `consumed_at = now`。校验只认「最新一条未消费」，所以旧码从这一刻起必然被拒。**发信失败时既不插新码、也不作废旧码**（用户手上的旧码仍然有效，且可立刻再试）。
-- **按 IP 计发信频率**（`email:<ip>`，默认 20 次 / 15 分钟窗口，与 §2.3a 的初次发信**共用同一把闸**）：被当成邮件放大器时最先撞这条。
-- **该 `pending_token` 下一条码行都没有 ⇒ 当「首次发信的重试」处理**：不查冷却、`resend_count` 从 0 起算，直接发新码（这是 §2.2 的 `503 email_send_failed` 之后「点重试」能立刻成功的机制）。`pending_token` 的有效性仍由 `findPendingUser` 判（无效 ⇒ `401 pending_expired`）。
-- 发信失败与 §2.3a 同口径：`503 email_send_failed`（`retryable: true`），`pending_token` 不作废。
+- **a resend must issue a new code and retire the old one**: send the mail first, and only after it succeeds insert a new row (`resend_count = previous + 1`), then set `consumed_at = now` for the other unconsumed rows under the same `pending_token`. Verification only accepts "the latest unconsumed one", so the old code is necessarily rejected from this moment on. **When the send fails, neither a new code is inserted nor the old code retired** (the old code in the user's hand is still valid and can be retried immediately).
+- **the sending rate is counted per IP** (`email:<ip>`, default a 20-times / 15-minutes window, **sharing the same gate** as the first send of §2.3a): when it is treated as a mail amplifier, this is the first thing it hits.
+- **if there is not a single code row under this `pending_token` ⇒ treat it as "a retry of the first send"**: the cooldown is not checked, `resend_count` starts from 0, and a new code is sent directly (this is the mechanism by which "click retry" can succeed immediately after the `503 email_send_failed` of §2.2). The validity of `pending_token` is still judged by `findPendingUser` (invalid ⇒ `401 pending_expired`).
+- a failed send is in the same terms as §2.3a: `503 email_send_failed` (`retryable: true`), and `pending_token` is not invalidated.
 
-错误：
+Errors:
 
-| HTTP | code | 场景 |
+| HTTP | code | scenario |
 |---|---|---|
-| 400 | `validation_failed` | `pending_token` 缺失 |
-| 401 | `pending_expired` | `pending_token` 过期/不存在/已消费 |
-| 409 | `email_not_registered` | 该账号没有邮箱（第二因素做不成，找管理员补录） |
-| 429 | `rate_limited` | ① 冷却中（`Retry-After` = 剩余冷却秒数）；② 重发次数用尽（`Retry-After` 仍给出，但解法是重走第一步）；③ 按 IP 的发信频率超限（20 次 / 15 分钟，与初次发信共用） |
-| 503 | `email_send_failed` | SMTP 发不出去（`retryable: true`，可原样再试） |
+| 400 | `validation_failed` | `pending_token` missing |
+| 401 | `pending_expired` | `pending_token` expired / does not exist / already consumed |
+| 409 | `email_not_registered` | the account has no email (the second factor cannot be done, ask an admin to add one) |
+| 429 | `rate_limited` | ① in the cooldown (`Retry-After` = the remaining cooldown seconds); ② the resend count is used up (`Retry-After` is still given, but the fix is to go through step one again); ③ the per-IP send-rate limit exceeded (20 times / 15 minutes, shared with the first send) |
+| 503 | `email_send_failed` | SMTP cannot send it out (`retryable: true`, can be retried as-is) |
 
-> §2.2 的 `503 email_send_failed` 是**第一次发信**就失败（此时客户端还没拿到过 `pending_token`），所以它的
-> `error.details` 里带上 `{pending_token, expires_in, email_hint, email_code_ttl_seconds}`——否则「pending 不作废、
-> 点重试即可」在协议上不成立（用户只能回去重输口令）。§2.3b 的 503 不带（客户端本来就有 token）。
+> The `503 email_send_failed` of §2.2 fails at the **very first send** (at that point the client has never been given a `pending_token`), so its
+> `error.details` carries `{pending_token, expires_in, email_hint, email_code_ttl_seconds}`——otherwise "the pending is not invalidated,
+> just click retry" does not hold at the protocol level (the user could only go back and re-enter the passphrase). The 503 of §2.3b does not carry it (the client already has the token).
 
 ### 2.3c 自助重设口令（忘记口令）— `POST /api/auth/password-reset/{request,verify}`
 
