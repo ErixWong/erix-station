@@ -207,9 +207,9 @@ The **empirical source** of the content of this section is the drill record [`..
 
 ### 4.3 JSON schema
 
-#### 4.3.1 `ports.json`（FDE 级分配告知 + in_use 咨询位，schema 2）
+#### 4.3.1 `ports.json` (FDE-level allocation notice + in_use advisory bit, schema 2)
 
-路径：`/home/<user>/.erix/ports.json`（P5 去项目化后为 FDE 级单一文件）。schema 2（issue #361）只载**分配事实**：
+Path: `/home/<user>/.erix/ports.json` (a single FDE-level file after P5 de-projectization). schema 2 (issue #361) carries only **allocation facts**:
 
 ```json
 {
@@ -224,26 +224,26 @@ The **empirical source** of the content of this section is the drill record [`..
 }
 ```
 
-| 字段 | 类型 | 说明 |
+| Field | Type | Description |
 |---|---|---|
-| `schema` | int | 固定 `2`（读方据此做向后兼容分支） |
-| `fde` | string | FDE 名（与 `port_allocations` 同源） |
-| `generation` | int | = 物化时 `manifest.json` 的 generation（跨文件一致性锚点，§5.3） |
-| `block` | obj \| null | 分配段范围（活跃分配的最小/最大端口；无分配 ⇒ null） |
-| `allocations[]` | array | 该 FDE 当前所有未释放分配（`state ∈ {allocated, active}`）的投影，按端口升序 |
-| `allocations[].port` | int | 与 `port_allocations.port` 同源 |
-| `allocations[].url` | string | 现成预览地址（**agent 报地址时取此原值**，永不自行拼接；#240 口径） |
-| `allocations[].in_use` | bool \| null | **咨询位**：新鲜观测（`port_observations`，≤45s，与门户读端点同口径）镜像「此刻有进程在听」；`null` = 无观测数据（**≠空闲**）。仲裁仍是内核 `bind()`（`EADDRINUSE` 即拒绝换口），平台不据观测做任何管控（#246 不变式） |
+| `schema` | int | fixed `2` (readers branch on it for backward compatibility) |
+| `fde` | string | FDE name (same source as `port_allocations`) |
+| `generation` | int | = the generation of `manifest.json` when materialized (cross-file consistency anchor, §5.3) |
+| `block` | obj \| null | allocated block range (smallest/largest port among active allocations; no allocations ⇒ null) |
+| `allocations[]` | array | projection of all allocations of this FDE that have not been released yet (`state ∈ {allocated, active}`), sorted by port ascending |
+| `allocations[].port` | int | same source as `port_allocations.port` |
+| `allocations[].url` | string | ready-made preview URL (**the agent takes this original value when reporting an address**, never concatenates it itself; in the terms of #240) |
+| `allocations[].in_use` | bool \| null | **advisory bit**: fresh observations (`port_observations`, ≤45s, in the same terms as the portal read endpoint) mirror "a process is listening right now"; `null` = no observation data (**≠ idle**). Arbitration is still the kernel `bind()` (`EADDRINUSE` means refusal to switch ports); the platform does no control based on observations (#246 invariant) |
 
-**使用面事实永不进文件**（#361 决策）：「谁在占哪个口、干啥用」是心跳黑板（`port_observations`，允许丢失自动重建）；文件只回答「哪些号归我」。旧 schema 1 的 `scope/role/run_id/exposure/state` 已剃除（P5 后恒值/无消费者）。
+**Usage-side facts never enter the file** (#361 decision): "who occupies which port, for what" is the heartbeat blackboard (`port_observations`, loss is allowed and it rebuilds automatically); the file only answers "which numbers are mine". The old schema 1 `scope/role/run_id/exposure/state` have been shaved off (constant values / no consumers after P5).
 
-**刷新纪律**：`in_use` 翻转（观测端口集合变化）时由心跳写侧入队 materialize 重刷；不跟 15s 心跳节拍做全量物化。
+**Refresh discipline**: when `in_use` flips (the observed port set changes), the heartbeat writer side enqueues a materialize re-refresh; it does not follow the 15s heartbeat cadence with a full materialization.
 
-**序列化规则（幂等前提）**：对象键序固定（按渲染模板插入序，非字典序）、2 空格缩进、末尾换行。同一 DB 快照 → 字节级相同的文件（§5.5）。
+**Serialization rules (the precondition of idempotence)**: object key order is fixed (the insertion order of the rendering template, not lexicographic), 2-space indentation, trailing newline. The same DB snapshot → a byte-identical file (§5.5).
 
-#### 4.3.2 `config.json`（LLM 配置，占位 key + endpoint）
+#### 4.3.2 `config.json` (LLM configuration, placeholder key + endpoint)
 
-路径：`/home/<user>/.erix/config.json`。
+Path: `/home/<user>/.erix/config.json`.
 
 ```json
 {
@@ -267,19 +267,19 @@ The **empirical source** of the content of this section is the drill record [`..
 }
 ```
 
-| 项 | 取值 | 说明 |
+| Item | Value | Description |
 |---|---|---|
-| `slots.*.apiKey` | `"erix-placeholder"`（占位哨兵值） | **非真实凭据（2026-09-20 确认，issue #38：容器内占位 key 语义不变）**。worker 依此发送 `Authorization: Bearer erix-placeholder`，Traefik 在 `llm.<base>` 路由用 `customRequestHeaders` **覆盖**为该 FDE `fde_llm_bindings` 的**真实上游 api_key**（per-FDE，topology §10 证据 8；修订前为「覆盖为平台虚拟 key 再经 llm-hub 网关」）。**真实 key 永不物化进容器**（D-4）。**fail-closed：无 binding（含未配 api_key）→ 该 FDE 无 LLM 路由，出口 404**（2026-09-20 修订，issue #38）。 |
-| `slots.*.endpoint` | `https://llm.<base>/v1`（`llm.<base>` = `llm.erix.vip`，env §10 `LLM_HOST`） | 容器内经 `--add-host llm.<base>:<本 FDE 网关 IP>` 解析到 Traefik host:443（env §0/§1）；**不写 A 记录、不进 DNS**。 |
-| `slots.*.model` | `default`/`audit`/`fold` 三个 slot 的模型名 | 平台默认值；`audit`/`fold` 用便宜模型（规格 §11.4）。 |
+| `slots.*.apiKey` | `"erix-placeholder"` (placeholder sentinel value) | **not a real credential (confirmed 2026-09-20, issue #38: the placeholder key keeps its semantics inside the container)**. The worker sends `Authorization: Bearer erix-placeholder` accordingly, and Traefik uses `customRequestHeaders` on the `llm.<base>` route to **override** it with this FDE's **real upstream api_key** in `fde_llm_bindings` (per-FDE, topology §10 evidence 8; before the revision it was "override with a platform virtual key, then pass through the llm-hub gateway"). **The real key is never materialized into the container** (D-4). **fail-closed: no binding (including an unconfigured api_key) → this FDE has no LLM route, the exit is 404** (revised 2026-09-20, issue #38). |
+| `slots.*.endpoint` | `https://llm.<base>/v1` (`llm.<base>` = `llm.erix.vip`, env §10 `LLM_HOST`) | inside the container it resolves via `--add-host llm.<base>:<this FDE gateway IP>` to Traefik host:443 (env §0/§1); **no A record is written, it does not enter DNS**. |
+| `slots.*.model` | the model names of the three slots `default`/`audit`/`fold` | platform defaults; `audit`/`fold` use a cheaper model (spec §11.4). |
 
-> **issue #117 phase 2 当前凭据口径**：上表 2026-09-20 的「真实上游 api_key」说明为历史方案；当前 Traefik 注入 `fde_llm_bindings.api_key` 中的 LiteLLM per-FDE virtual key，上游凭据只保存在 LiteLLM credential。Station 槽位以 `model_info.id` 识别模型，并将对应 `model_name` 用作请求体值。
+> **issue #117 phase 2, the current terms for credentials**: the 2026-09-20 "real upstream api_key" description in the table above is a historical scheme; Traefik currently injects the LiteLLM per-FDE virtual key held in `fde_llm_bindings.api_key`, and the upstream credential is stored only in the LiteLLM credential. Station slots identify models by `model_info.id` and use the corresponding `model_name` as the value in the request body.
 
-> **已对齐上游（v0.3.5 `src/config/json-file.js` 实测）**：`config.json` 顶层键为 **`slots`**，即 `{"slots": {"default": {apiKey, endpoint, model}, "audit": …, "fold": …}}`；`createJsonFileModelConfigProvider` 只认 `parsed.slots`（缺 `slots` → 配置解析失败）。字段名 `apiKey`/`endpoint`/`model` 与实现（materializer）一致；平台承诺语义 =「占位 key + `endpoint=https://llm.<base>/v1` + `default/audit/fold` 三 slot」。
+> **Aligned with upstream (v0.3.5 `src/config/json-file.js`, measured)**: the top-level key of `config.json` is **`slots`**, i.e. `{"slots": {"default": {apiKey, endpoint, model}, "audit": …, "fold": …}}`; `createJsonFileModelConfigProvider` only accepts `parsed.slots` (missing `slots` → configuration parsing fails). The field names `apiKey`/`endpoint`/`model` match the implementation (materializer); the platform's committed semantics = "placeholder key + `endpoint=https://llm.<base>/v1` + the three slots `default/audit/fold`".
 
-#### 4.3.3 `manifest.json`（多文件一致性提交点）
+#### 4.3.3 `manifest.json` (the commit point for multi-file consistency)
 
-路径：`/home/<user>/.erix/manifest.json`。结构见 §5.3。
+Path: `/home/<user>/.erix/manifest.json`. For the structure see §5.3.
 
 ---
 
