@@ -410,36 +410,36 @@ Traefik evaluation order: **router rules (including `ClientIP`, `PathPrefix`) �
 
 ---
 
-## 11. 为什么不引入「路由器容器」、不给 Traefik 接 30 条网络
+## 11. Why we did not introduce a "router container", nor connect Traefik to 30 networks
 
-- **路由器容器（L3 转发）**：多归属容器虽能同时访问两侧网络（证据 4），但**跨 bridge 转发被 Docker 主动丢弃**（实测双向静态路由也不通，证据 5）；绕开要 SNAT（**丢源 IP**）+ `NET_ADMIN` + **全局单点** → **收益 0、成本为正**。我们要的「统一跨子网入口」应由 **L7 组件**承担（Traefik 做的是「发起新连接」，天然可行）。
-- **Traefik 接入每条 `/29`**：N=30 实测（证据 7）→ 该容器 **31 张网卡/31 个 IP**、接入耗时 2.5s、宿主多 30 座 bridge；能跑，但随规模**线性膨胀**，且每次 FDE 变更都要动 ingress。→ 改 H-B（Traefik 在 host，零接入，D-2）。
-- **隔离不受影响**：隔离来自「每 FDE 独占 bridge + Docker 不转发」（证据 3），与平台服务放哪无关。
+- **Router container (L3 forwarding)**: a multi-homed container can indeed reach both sides' networks at once (evidence 4), but **cross-bridge forwarding is actively dropped by Docker** (measured: even bidirectional static routes do not work, evidence 5); to work around it you need SNAT (**loses the source IP**) + `NET_ADMIN` + **a global single point** → **benefit 0, positive cost**. The "unified cross-subnet entry" we want should be borne by an **L7 component** (what Traefik does is "initiate a new connection", which is naturally feasible).
+- **Traefik joining every `/29`**: N=30 measured (evidence 7) → that container gets **31 NICs / 31 IPs**, attachment takes 2.5s, and the host gains 30 more bridges; it can run, but it **expands linearly** with scale, and every FDE change must touch ingress. → switch to H-B (Traefik on the host, zero attachment, D-2).
+- **Isolation is unaffected**: isolation comes from "each FDE owning a dedicated bridge + Docker not forwarding" (evidence 3); it is unrelated to where the platform services are placed.
 
 ---
 
-## 12. ⚠️ 待决策者确认的遗留项
+## 12. ⚠️ Open items awaiting the decision-maker
 
-| # | 事项 | 当前建议 |
+| # | Item | Current recommendation |
 |---|---|---|
-| 1 | **LLM 网关 admin 面的端口与鉴权细节** | 只在 `backend` 网络，不发布（§6 第 6 条已定隔离原则；具体端口与鉴权方式待定） |
-| 2 | **大 FDE 的 `/28` 分配策略**（管理员显式指定 vs 系统阈值自动） | 系统给默认 `/29`，管理员可显式提为 `/28`（§3） |
+| 1 | **The LLM gateway admin plane's port and authentication details** | Only on the `backend` network, not published (§6 item 6 has fixed the isolation principle; the specific port and authentication method are TBD) |
+| 2 | **The `/28` allocation policy for large FDEs** (the admin explicitly specifies vs. the system decides automatically by threshold) | The system gives a default `/29`, and the admin may explicitly raise it to `/28` (§3) |
 
-> 注：issue #5 评论 1 §7 的遗留项「是否新增 `docs/design/topology.md` 承载本定稿」已由本文的创建**落地**（建议为：新增本文，规格 §5 后续精简为引用——属 issue #5 §11 影响面的后续任务）。
+> Note: the open item in issue #5 comment 1 §7, "whether to add a `docs/design/topology.md` to carry this final version", has been **landed** by the creation of this document (the suggestion was: add this document, and slim the specification §5 down to a reference later —— it belongs to the follow-up task within issue #5 §11's blast radius).
 
 ---
 
-## 13. 交叉引用
+## 13. Cross-references
 
-| 主题 | 位置 |
+| Topic | Location |
 |---|---|
-| 主规格（网络与隔离模型、Traefik 骨架、LLM 接入——**已按本文对齐**，残留冲突以本文为准） | [`fde-platform.md`](fde-platform.md) §5 / §6.4 / §11 |
-| 容器内进程模型、出站协议端点、事件批量参数、幂等与租约 | [`runner-integration.md`](runner-integration.md) §2 / §4 / §7 |
-| 部署参数（`default-address-pools`、端口清单、路径与凭据注入约定） | [`../env.md`](../env.md) |
-| internal 端点契约、SSE 语义 | [`../api/portal.md`](../api/portal.md) §9 / §5 |
-| 三条不变式（容器是信任边界 / ingress 唯一入口 / DB 是状态真相） | [`../../README.md`](../../README.md) |
-| 五条核心原理（本拓扑是原理一/二/四的落地） | [`principles.md`](principles.md) §1 |
-| 定稿原始依据（决策、证据、加固清单、影响面与落地顺序） | [issue #5](https://github.com/ErixWong/erix-station/issues/5) 两条定稿评论 |
-| 相关 issue | #6（L2 预览 cookie）、#7（D-6 文件投递）、#8（幂等/租约/barrier）、#9（per-allocation 路由 + outbox）、#10（L6 审批超时 `expired`）、#11、#12（token 哈希/轮换/吊销） |
+| The main specification (the network and isolation model, the Traefik skeleton, LLM access —— **already aligned to this document**; leftover conflicts defer to this document) | [`fde-platform.md`](fde-platform.md) §5 / §6.4 / §11 |
+| The in-container process model, the outbound protocol endpoints, the event batching parameters, idempotency and leases | [`runner-integration.md`](runner-integration.md) §2 / §4 / §7 |
+| Deployment parameters (`default-address-pools`, the port list, the path and credential-injection conventions) | [`../env.md`](../env.md) |
+| The internal endpoint contract, SSE semantics | [`../api/portal.md`](../api/portal.md) §9 / §5 |
+| The three invariants (the container is the trust boundary / ingress is the sole entry / the DB is the source of truth for state) | [`../../README.md`](../../README.md) |
+| The five core principles (this topology is the landing of principles one/two/four) | [`principles.md`](principles.md) §1 |
+| The original basis of the final version (decisions, evidence, the hardening checklist, blast radius and landing order) | [issue #5](https://github.com/ErixWong/erix-station/issues/5) its two final comments |
+| Related issues | #6 (the L2 preview cookie), #7 (D-6 file delivery), #8 (idempotency/lease/barrier), #9 (per-allocation routes + outbox), #10 (the L6 approval timeout `expired`), #11, #12 (token hashing/rotation/revocation) |
 
-> **安全现状与风险清单（2026-11-05 真机实测）**：本文的加固清单里「`iptables-nft` 幂等 + fail-closed」那条（issue #233）**至今未落地**，其后果已实测成表——宿主 41 个 `0.0.0.0` 端口对全部 FDE 容器可达（含 sshd/Portainer/MSSQL/PostgreSQL/可用代理），而容器之间与「容器 → portal/DB/socket-proxy」跨 bridge 直连是被挡住的。完整矩阵、风险分级与建议方案见 [`security-posture-2026-11-05.md`](security-posture-2026-11-05.md)。
+> **Security posture and risk list (2026-11-05 measured on a real host)**: the "`iptables-nft` idempotent + fail-closed" item in this document's hardening checklist (issue #233) **still has not landed**, and its consequences have now been measured into a table —— 41 `0.0.0.0` ports on the host are reachable by all FDE containers (including sshd/Portainer/MSSQL/PostgreSQL/an available proxy), while direct cross-bridge connections between containers, and "container → portal/DB/socket-proxy", are blocked. For the full matrix, the risk grading and the suggested remedies, see [`security-posture-2026-11-05.md`](security-posture-2026-11-05.md).
