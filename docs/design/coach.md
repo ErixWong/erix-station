@@ -524,12 +524,12 @@ only the watermark has been swapped for the one that is **written on every tick*
 1. **Off by default**: a new session is not armed (a station session is pushed along by a person one message at a time; on by default = nagged every day).
 2. **Interval floor 5 minutes**, default 20 minutes.
 3. **Backoff**: consecutive CONTINUE doubles the interval (20→40→80, capped at 4×); **consecutive failures back off too** (§5.5).
-4. **会话日上限 20 次** + **用户日上限 60 次**（都按**实际投递**计数，UTC+8），超了停到明天、**不关**。
-5. **DONE / BLOCKED / 连续 6 次 / 用户停止 / 归档 / 连续 2 次失败 ⇒ 自动关**。
-6. **判定失败不投**，且失败有界重试（2 次即关）。
+4. **Per-session daily cap 20 times** + **per-user daily cap 60 times** (both counted by **actual delivery**, UTC+8); past the cap it stops until tomorrow and **does not switch off**.
+5. **DONE / BLOCKED / 6 times in a row / user stop / archived / 2 failures in a row ⇒ switch off automatically**.
+6. **A failed verdict is not delivered**, and failures retry within a bound (2 times and it switches off).
 
-另：判定调用**不进 `usage_ledger`**（与 AI 改名同一条口子，`title-llm.js` 也不记）——这是**已知缺口**（§15.1）；
-要记账得单独开一格，别在教练里顺手改记账口径。
+Also: the verdict call **does not enter `usage_ledger`** (the same opening as the AI rename, `title-llm.js` is not booked either) —— this is a **known gap** (§15.1);
+to book it you have to open a separate slot; do not change the accounting terms in passing inside the coach.
 
 ---
 
