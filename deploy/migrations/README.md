@@ -1,5 +1,7 @@
 # deploy/migrations/ — 增量 DB 迁移目录
 
+> **Language:** English · [简体中文](README.zh.md)
+
 > 依据：`docs/design/deploy-contract.md` §3。本目录自 **0001** 起已有实际增量迁移
 > （`0001-idempotency-keys.sql`，portal.md §1.4 幂等台账）；命名/顺序/幂等规则供迁移 runner
 > （`portal/src/migrate.js` 读取）与后续轮次使用。
