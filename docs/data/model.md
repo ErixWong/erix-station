@@ -935,6 +935,8 @@ and if a key is not registered it falls back to `title`); the two columns **may 
 
 Primary key: `PRIMARY KEY (item_id, version, path)`.
 
+**Immutability — a convention, not a database constraint**: package content is kept **immutable per `(item_id, version)`** by convention — publishing a new revision inserts new rows and advances `capability_items.version`, and an existing `(item_id, version, path)` row is not updated in place. The reason is recorded in the header of migration `0039-capability-market.sql`: version rollback has no UI in P0, but the database must still be able to hold historical versions. **Nothing in the schema enforces it**: the only constraint on this table is `PRIMARY KEY (item_id, version, path)` (plus the foreign key), and there is no CHECK or trigger anywhere in the migrations, so a later `UPDATE` would be accepted. What the migration test pins is the key shape and the fact that **this migration itself contains no `UPDATE` backfill** — not a runtime guarantee.
+
 **Value domain / state machine**: `path` must be a relative path; no state machine.
 
 **Who writes, who reads**: write = `portal/src/market.js`; read = when a capability is loaded, `market.js` fetches the files by `(item_id, version)`.
