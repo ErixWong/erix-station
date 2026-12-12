@@ -108,8 +108,8 @@ or the image version is newer/older than the database. The two cases are handled
   the old CHECK's 4000–4999 and the new pool are **disjoint** ⇒ unless it is dropped first, ①'s own UPDATE hits 23514 on the spot (this is why an extra step ⓪ must come first).
   ⚠ PG's `lpad(text,n)` **truncates** strings longer than n (measured: `lpad('22010',4,'0')='2201'`) ⇒ the port segment must not be rewritten with lpad.
   the `docs/data/schema.sql` frozen baseline is **unchanged by a single byte** (§8.7/§8.8); static assertions see `portal/test/migrations.test.js`.
-  The one before it, `0018-port-allocations-scope-fde.sql` (#240 account-opening pre-allocation of 10 FDE-level preview domains: the CHECK on `port_allocations.scope`
-  is loosened from `('project','run')` to `('project','run','fde')`, replayable by DROP→ADD by name; **only this one
+  The one before it, `0018-port-allocations-scope-fde.sql` (#240 account-opening pre-allocation of 10 FDE-level preview domains: for `port_allocations.scope`
+  the CHECK is loosened from `('project','run')` to `('project','run','fde')`, replayable by DROP→ADD by name; **only this one
   CHECK is changed**——`CHECK ((scope='run') = (run_id IS NOT NULL))` is kept as-is (rows with `scope='fde'` always have `run_id` NULL),
   and **no new index is created** (idempotency relies on the partial unique index the baseline already has, `port_allocations_live_port_key (fde_id, port)
   WHERE state <> 'released'`, and the write side's `ON CONFLICT` must carry that predicate in order to infer the conflict target; after #246 it **coexists** with the new global index); the one before that,
