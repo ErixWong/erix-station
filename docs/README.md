@@ -96,6 +96,8 @@
 | [`../deploy/station-login-note.md`](../deploy/station-login-note.md) | On-site note from a 2026-10-13 login smoke test: a transparent proxy on the host hijacked station port requests initiated from the host (routed by Host header to a stale instance → 401 with the new password); the workaround = always initiate acceptance checks from inside a container | 📌 dated snapshot (2026-10-13, the phenomenon as observed on v0.1.5) — not current truth |
 | [`README.zh.md`](README.zh.md) | **The Chinese mirror of this document map**: changed line-for-line together with the English version (any new entry must appear on both sides); the language switch line sits at the top | ✅ mirror (follows the English version) |
 | [`../README.zh.md`](../README.zh.md) | **The Chinese mirror** of the repo front page [`../README.md`](../README.md): the language switch line sits at the top, the English version owns the wording | ✅ mirror (follows the English version) |
+| [`../deploy/README.zh.md`](../deploy/README.zh.md) | **The Chinese mirror** of the deployment notes [`../deploy/README.md`](../deploy/README.md): the language switch line sits at the top, the English version owns the wording | ✅ mirror (follows the English version) |
+| [`../runner/README.zh.md`](../runner/README.zh.md) | **The Chinese mirror** of the runner notes [`../runner/README.md`](../runner/README.md): the language switch line sits at the top, the English version owns the wording | ✅ mirror (follows the English version) |
 
 ---
 

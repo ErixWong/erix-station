@@ -93,6 +93,8 @@
 | [`../deploy/station-login-note.md`](../deploy/station-login-note.md) | 2026-10-13 登录冒烟现场备忘：宿主机透明代理劫持宿主发起的 station 端口请求（按 Host 路由到陈旧实例 → 新口令 401），规避 = 验收一律容器内发起 | 📌 某日快照（2026-10-13，v0.1.5 当时现象）——非 current truth |
 | [`README.zh.md`](README.zh.md) | 本文档地图的**中文镜像**：与英文版逐行同改（新增条目两边都要有），顶部是语言切换行 | ✅ 镜像（跟英文版走） |
 | [`../README.zh.md`](../README.zh.md) | 仓库门面 [`../README.md`](../README.md) 的**中文镜像**：顶部是语言切换行，正文措辞以英文权威版为准 | ✅ 镜像（跟英文版走） |
+| [`../deploy/README.zh.md`](../deploy/README.zh.md) | 部署说明 [`../deploy/README.md`](../deploy/README.md) 的**中文镜像**：顶部是语言切换行，正文措辞以英文权威版为准 | ✅ 镜像（跟英文版走） |
+| [`../runner/README.zh.md`](../runner/README.zh.md) | runner 自述 [`../runner/README.md`](../runner/README.md) 的**中文镜像**：顶部是语言切换行，正文措辞以英文权威版为准 | ✅ 镜像（跟英文版走） |
 
 ---
 
