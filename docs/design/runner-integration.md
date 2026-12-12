@@ -503,7 +503,7 @@ After a `run_start` arrives:
 
 ---
 
-## 7. 事件路径与 seq
+## 7. Event paths and seq
 
 ### 7.1 端到端路径
 
