@@ -1312,100 +1312,100 @@ The three-layer split in spec §9.2 (**①≠②≠③; for the consequences of 
 
 ---
 
-## 4. 归档与膨胀策略
+## 4. Archival and bloat strategy
 
-**膨胀来源排序（dev 真库 `station` 现查，2026-11-13，issue #502 修正；⚠ 那一列是 **`0033` 迁移前**的历史读数）**：
-`run_events` **472 MB** ≫ `transcript_rounds` **12 MB** > 快照表 4.6 MB > 其余表。
-（⚠ 这条排序里「快照表」那一档是**历史项**：它已由迁移 `0041` 撤掉，issue #640；原名见冻结 baseline。）
-（⚠ 行尾那一档 4.6 MB 是 **`0034` 迁移前**的读数；`0034` + `VACUUM FULL` 后它是
-17 行 / 565,248 B，见下面「迁移后的当前量级」那条与。）
-本表原先写的是「`transcript_rounds.messages`（单 run 可达 MB 级）> `run_events.payload`」——**排序反了**：
-`transcript_rounds` 实测 12 MB / 2,231 行（单 run MB 级那一档远没出现），而 `run_events` 靠 stream 档碎片的
-**行数**堆到 472 MB / 884,163 行。膨胀机制不是「行大」而是「行多且每行都要走一次事务 + 索引」，这是当初写下
-「单 run 可达 MB 级」时没料到的方向。修法见 §1.12 的 stream 档那条（碎片不落库）。
+**Bloat source ranking (live query on the dev real DB `station`, 2026-11-13, corrected by issue #502; the ⚠ column is a historical reading from **before migration `0033`)**:
+`run_events` **472 MB** ≫ `transcript_rounds` **12 MB** > the snapshot table 4.6 MB > all remaining tables.
+(⚠ In that ranking the "snapshot table" tier is a **historical item**: it was dropped by migration `0041`, issue #640; see the frozen baseline for its original name.)
+(⚠ The 4.6 MB figure at the tail of that line is a reading from **before migration `0034`**; after `0034` + `VACUUM FULL` it is
+17 rows / 565,248 B; see the "current scale after the migrations" entry below and .)
+This table originally read "`transcript_rounds.messages` (a single run can reach MB scale) > `run_events.payload`" — **the ranking was reversed**:
+`transcript_rounds` measures 12 MB / 2,231 rows in reality (the "single run at MB scale" tier never came close), while `run_events` piles up through the stream tier's
+**row count** to 472 MB / 884,163 rows. The bloat mechanism is not "rows are large" but "rows are many and every one of them has to go through a transaction + index update" — a direction that writing
+"a single run can reach MB scale" never anticipated. The fix is the stream-tier entry in §1.12 (fragments are not persisted to the DB).
 
-> **迁移后的当前量级（2026-11-14 实测：`0033` + `VACUUM (FULL, ANALYZE)` 之后）**：`run_events` **7,008 行 / 5,578,752 B（5.3 MB）/
-> 每行 802 B**，全库 **48,389,143 B（46.1 MB）** ⇒ 上面那条排序里 `run_events` 已从「472 MB」降到全库零头，
-> 现下的榜首是 `transcript_rounds`（那个排序只在迁移前成立）。
-> ⚠ 另一处没动的膨胀源：快照表（85 行 / 4.6 MB）本单未动——**但自迁移 `0034`（PR #509）起它也不成立了**，
-> 时间边界（真库 `station` 实测）：
-> **`0034` 之前 87 行 / 4,644,864 B**（台账记的拆分：heap 81,920 / 索引 32,768 / TOAST 4,227,072，
-> 那一组不逐字相加——它没含 TOAST 自己的索引与 FSM/VM 那几块），
-> **`0034` + `VACUUM (FULL, ANALYZE)` 后 17 行 / 565,248 B**（heap 8,192 + 索引 32,768 + TOAST 本体 507,904；
-> `pg_total_relation_size` 里的 TOAST 那一块算上 TOAST 自己的索引是 524,288 B，三者相加才等于 565,248）
-> ——回收 4,079,616 B = −87.8%，全库 −3.88 MB（−8.4%）。
-> 上面那句 85 行 / 4.6 MB 与本节那个排序同属**旧时点读数**（那是 `0033` 前甚至 `0034` 前的一次现查），
-> 留着是取证当时的排序，不是现价；现价的量法（行数 / `pg_total_relation_size` / heap·idx·TOAST 拆开）。
-> 另：`0034` 只清行，**磁盘要部署侧手工 `VACUUM (FULL, ANALYZE) <快照表>` 才回收**（表已由 `0041` 撤，这条运维动作自此是历史）（同下面 `0033` 那条运维注记的理由）。
+> **Current scale after the migrations (measured 2026-11-14: after `0033` + `VACUUM (FULL, ANALYZE)`)**: `run_events` **7,008 rows / 5,578,752 B (5.3 MB) /
+> 802 B per row**, the whole DB **48,389,143 B (46.1 MB)** ⇒ in the ranking above, `run_events` has fallen from "472 MB" to a remainder of the whole DB,
+> and the current leader is `transcript_rounds` (that ranking only held before the migrations).
+> ⚠ Another bloat source left untouched: the snapshot table (85 rows / 4.6 MB) was not touched by this ticket — **but it stopped holding as of migration `0034` (PR #509)**;
+> the time boundary (measured on the real DB `station`):
+> **before `0034`: 87 rows / 4,644,864 B** (the split recorded in the ledger: heap 81,920 / index 32,768 / TOAST 4,227,072,
+> that set does not add up verbatim — it leaves out TOAST's own indexes and the FSM/VM blocks),
+> **after `0034` + `VACUUM (FULL, ANALYZE)`: 17 rows / 565,248 B** (heap 8,192 + index 32,768 + the TOAST body itself 507,904;
+> the TOAST block inside `pg_total_relation_size` comes to 524,288 B once TOAST's own indexes are counted, and only the sum of the three equals 565,248)
+> — reclaiming 4,079,616 B = −87.8%, −3.88 MB (−8.4%) for the whole DB.
+> The "85 rows / 4.6 MB" line above and that ranking in this section are both **readings from an older point in time** (one live query taken before `0033`, or even before `0034`),
+> kept so the ranking at the time the evidence was taken survives; it is not the current price. For how the current price is measured (row count / `pg_total_relation_size` / heap·idx·TOAST split apart).
+> Also: `0034` only clears rows; **the disk space is only reclaimed by a manual `VACUUM (FULL, ANALYZE) <snapshot table>` on the deployment side** (the table has since been dropped by `0041`, so this ops action is history from here on) (for the same reason as the `0033` ops note below).
 
-| 表 | 策略 | 理由 / 依据 |
+| Table | Policy | Reason / basis |
 |---|---|---|
-| `run_events` | **热保留，当前不删除**（针对**已落库的 durable 档**）。~~到期导出 JSONL 冷存后 DELETE~~ → **暂不考虑（P1/P2 不实施**，决策者 2026-09，issue #3 评论**）**：事件无限期热保留；将来可选项（保留 N 天后导出 JSONL 冷存、再 `DELETE`）留作分析，见下方运维注记。**#502 的两条例外**：① stream 档碎片自迁移 `0033` 起**不再产生**（旧存量由同一支迁移分批清掉）；② 每个 run 的未完稿正文只占**既有 `run_end` 载荷里的三个键**（`partial_text` / `partial_round`，以及 #513 加的截断位 `partial_truncated`，
->    形态 M ⇒ 不新增行、不新增索引）。 事件的唯一消费是实时推送与断线补发。补发窗口有限的契约语义（过期后 SSE 返回 `410 replay_unavailable`，前端回退全量拉取，portal.md §5.2-4）**保留定义但因当前不删事件而不会触发**——两处口径已对齐（portal.md §5.2 注） |
-| `transcript_rounds` | **不删**（resume 源 + 审计），膨胀靠 jsonb 自动 TOAST 压缩吸收。~~session 归档后可整体导出冷存~~ → **暂不考虑（P1/P2 不实施**，决策者 2026-09，issue #3 评论**）**；活跃 session 永不归档 | 规格 §9.2「fold 只影响视图，档案完整」；resume 只可能发生在活跃 session 上 |
-| ~~快照表~~ | **表已撤**（迁移 `0041`，issue #640）——不再是归档对象 | 曾经：每 transcript key 单行覆盖写，无积累；0.33.0 起引擎不再读写，恢复改由 `transcript_rounds` + `transcript_recovery_rows` 承担 |
-| `messages` | 永久保留 | 人读层，行小（content + 摘要），是 FDE「关掉明天再打开会话还在」期待的承载（原理三） |
-| `usage_ledger` / `audit_log` | 永久保留，只追加 | 记账与审计语义（规格 §14 看板/对账）；量小（每 run 数行 / 每请求一行） |
-| `port_allocations`（released） | reaper 定期硬删 `released_at` 过期的记录（规格 §8.2） | 历史归属信息已由 `audit_log`（`port.allocate` / `port.release` 动作）承载 |
-| `tool_outputs` | 随 run 生命周期保留（`run_id` 归属）；`body` 靠 TOAST 压缩吸收 | 阈值另存本就是为把大 payload 移出 `run_events`；行数 = 超阈值的工具调用数（topology.md §9） |
+| `run_events` | **kept hot, currently never deleted** (for the **durable tier already persisted to the DB**). ~~export to JSONL cold storage on expiry, then DELETE~~ → **off the table for now (P1/P2 not implemented**, decision-maker 2026-09, issue #3 comment**)**: events are kept hot indefinitely; the future option (keep N days, export to JSONL cold storage, then `DELETE`) is left for analysis, see the ops notes below. **The two exceptions from #502**: ① stream-tier fragments **are no longer produced** as of migration `0033` (the pre-existing backlog was cleared in batches by that same migration); ② each run's unfinished draft text occupies only **three keys already inside the `run_end` payload** (`partial_text` / `partial_round`, plus the truncation flag `partial_truncated` added by #513,
+>    form M ⇒ no new rows, no new indexes). The only consumption of events is real-time push and reconnect replay. The contract semantics of a bounded replay window (after expiry SSE returns `410 replay_unavailable` and the front end falls back to a full fetch, portal.md §5.2-4) **stay defined but cannot trigger, because events are not deleted right now** — the two accounts are aligned (note in portal.md §5.2) |
+| `transcript_rounds` | **never deleted** (resume source + audit); bloat is absorbed by jsonb's automatic TOAST compression. ~~once a session is archived it can be exported wholesale to cold storage~~ → **off the table for now (P1/P2 not implemented**, decision-maker 2026-09, issue #3 comment**)**; active sessions are never archived | spec §9.2 "fold only affects the view, the archive stays complete"; resume can only happen on an active session |
+| ~~snapshot table~~ | **table dropped** (migration `0041`, issue #640) — no longer an archival target | formerly: a single overwrite-written row per transcript key, no accumulation; since 0.33.0 the engine no longer reads or writes it, recovery is carried by `transcript_rounds` + `transcript_recovery_rows` |
+| `messages` | retained permanently | the human-readable layer, small rows (content + digest), it carries the FDE expectation "close it today, open it tomorrow and the session is still there" (principle three) |
+| `usage_ledger` / `audit_log` | retained permanently, append-only | bookkeeping and audit semantics (spec §14 dashboards / reconciliation); small volume (a few rows per run / one row per request) |
+| `port_allocations` (released) | the reaper periodically hard-deletes records whose `released_at` has expired (spec §8.2) | historical ownership information is already carried by `audit_log` (`port.allocate` / `port.release` actions) |
+| `tool_outputs` | retained with the run's lifetime (owned via `run_id`); `body` bloat is absorbed by TOAST compression | storing over-threshold payloads separately exists precisely to move big payloads out of `run_events`; row count = the number of tool calls past the threshold (topology.md §9) |
 
-**运维注记**：
+**Ops notes**:
 
-- 冷存导出 = 「可恢复但不在线」，属**将来可选项（当前不实施**，决策者 2026-09，issue #3 评论**）**：若启用，导出目标可用 `/docker/station-db/archive/`（env §6 目录约定）。需要在线可查的长期归档（P3 之后）再评估分区表（按 `day`/`created_at` RANGE 分区）或独立归档库，**v1 DDL 不上分区**（过早复杂化）。
-- 若将来启用 `run_events` 冷存删除，则 `DELETE` 密集，需关注 autovacuum；膨胀监控直接查 DB（原理三：状态在中心）。
-- `0033` 清完存量后**空间不会自己还给磁盘**（普通 `VACUUM` 只回收页、不缩文件）：需要在低峰期手工
-  `VACUUM (FULL, ANALYZE) run_events;`（`FULL` 持 `ACCESS EXCLUSIVE`，本站规模下秒级到十秒级）。
-  这一步**没有**放进迁移文件——迁移 runner 每个文件跑在单事务里，`VACUUM` 不能在事务块中执行
-  （`portal/test/delta-not-persisted-db.test.js` 里有用例钉着这条事实）。
-- 每行字节上界（清理后）：`run_events` 每行 < 4 KB（含 5 个索引的摊销）；~~快照表每行 < 512 KB~~（**该表已随 #640 撤**，体积闸现在只断 `run_events`，并新增了「样本必须恰好是种下去的行数」+ **总字节下界**两道，防退化成空样本）
-  （**时间边界**：`0034` 前 dev 实测 85 行 / 4,644,864 B ≈ 53 KB/行；`0034` + `VACUUM (FULL, ANALYZE)` 后
-  **17 行 / 565,248 B ≈ 33 KB/行**；2026-11-14 真库现查）。
-  两条上界都在真库用例里断言（`portal/test/delta-not-persisted-db.test.js` 的「体积闸」那条），不是文档口头承诺；
-  ⚠ 它断的是 `pg_total_relation_size / count(*)` 的**均值**，不是单行最大值——现查单行最大
-  `length(snapshot::text)` = **429,617 B**（一行的正文就吃掉那个 512 KB 上界的 **82 %**）⇒ 均值口径下很宽，
-  单行口径下余量只剩 ~18 %，快照再大一档要先把这条判据改成按单行量。
-- 量级粗估：单 FDE 日 20 runs × 100 事件/run × 2 KB ≈ 4 MB/日/FDE → 个位数 FDE 规模下即使**不删除**、长期热保留，增长亦平缓（年量级 GB），对 275 G 可用磁盘（env §8.1）无压力；transcript 的在线积累是主要增长项，需纳入看板。
+- Cold-storage export = "recoverable but not online"; it belongs to **the future option (not implemented now**, decision-maker 2026-09, issue #3 comment**)**: if enabled, the export target can be `/docker/station-db/archive/` (the env §6 directory convention). Only if an online-queryable long-term archive is needed (after P3) should partitioned tables (RANGE partitioning by `day`/`created_at`) or a separate archive DB be assessed; **v1 DDL does not go for partitioning** (premature complexity).
+- If `run_events` cold-storage deletion is ever enabled, `DELETE` becomes dense and autovacuum needs attention; bloat monitoring queries the DB directly (principle three: state lives in the centre).
+- After `0033` has cleared the pre-existing backlog, **the space does not return to the disk by itself** (a plain `VACUUM` only reclaims pages, it does not shrink the file): off-peak, a manual run of
+  `VACUUM (FULL, ANALYZE) run_events;` is required (`FULL` holds `ACCESS EXCLUSIVE`, seconds to tens of seconds at this site's scale).
+  This step was deliberately **not** put into a migration file — the migration runner executes each file inside a single transaction, and `VACUUM` cannot be executed inside a transaction block
+  (a test case in `portal/test/delta-not-persisted-db.test.js` pins this fact).
+- Per-row byte ceiling (after cleanup): `run_events` < 4 KB per row (including the amortisation of 5 indexes); ~~snapshot table < 512 KB per row~~ (**that table was dropped along with #640**; the size gate now asserts only `run_events`, and two more checks were added — "the sample must be exactly the number of rows seeded" plus a **total-byte lower bound** — so it cannot degrade into an empty sample)
+  (**time boundary**: before `0034`, dev measured 85 rows / 4,644,864 B ≈ 53 KB/row; after `0034` + `VACUUM (FULL, ANALYZE)`
+  **17 rows / 565,248 B ≈ 33 KB/row**; live query on the real DB, 2026-11-14).
+  Both ceilings are asserted by real-DB test cases (the "size gate" case in `portal/test/delta-not-persisted-db.test.js`), not a verbal promise in the docs;
+  ⚠ what it asserts is the **average** of `pg_total_relation_size / count(*)`, not the largest single row — a live query shows the largest single row's
+  `length(snapshot::text)` = **429,617 B** (one row's body alone eats **82 %** of that 512 KB ceiling) ⇒ under the average-based account there is plenty of room,
+  under the per-row account only ~18 % of headroom is left; if snapshots grow another notch, this criterion must first be changed to measure per row.
+- Rough scale estimate: 20 runs/day per FDE × 100 events/run × 2 KB ≈ 4 MB/day/FDE → at single-digit-FDE scale, even with **no deletion** and long-term hot retention the growth stays flat (GB on a yearly scale), no pressure on the 275 G of available disk (env §8.1); the online accumulation of transcripts is the main growth item and must be brought onto the dashboard.
 
 ---
 
-## 5. `usage_ledger` 记账口径 ⚠️ 待决策者确认（Q1/Q4）
+## 5. `usage_ledger` accounting rules ⚠️ pending decision-maker confirmation (Q1/Q4)
 
-**背景**：Q1（公司是否已有统一 LLM 网关）与 Q4（虚拟 key 粒度）未定（规格 §0）。按 principles §4 当前倾向：Q1 → (b) 没有则起一个 LiteLLM，portal 只做租户绑定，**不自写代理**；Q4 → (a) **每 FDE 一把虚拟 key + 请求打客户项目标签**，不每项目一把（key 数量膨胀）。
+**Background**: Q1 (whether the company already has a unified LLM gateway) and Q4 (virtual-key granularity) are undecided (spec §0). The current lean per principles §4: Q1 → (b) if there is none, stand up a LiteLLM, portal only does the tenant binding, **does not write its own proxy**; Q4 → (a) **one virtual key per FDE + requests tagged with the customer project**, not one key per project (key-count bloat).
 
-**记账口径（当前倾向下的落地）**：
+**Accounting rules (how they land under the current lean)**:
 
-| 项 | 口径 |
+| Item | Rule |
 |---|---|
-| 最小粒度 | **一 run 一条**（`source='erix'`）：worker 在 run 结束时以引擎返回值汇总，随终态载荷经 internal API 上报（portal.md §9.6 U2 / §9.9），**portal 落** `input_tokens / output_tokens`；`user_id / project_id` 由 `run → session → project` 推导后**冗余落列**（聚合免 join） |
-| `day` | UTC 日历日，写入时计算，聚合冗余维度（按日看板/限额） |
-| 双源对账 | 规格 §11.4「网关 usage 与 erix onUsage 两套数都要记」：网关侧按 `key_alias + day` 聚合周期拉取落 `source='gateway'` 行（`run_id` 为 NULL——每 FDE 一把 key 时网关只知道 key 不知道 run）；**差异 = judge/fold 的额外调用 + 丢失事件**，供对账看板 |
-| 成本归属 | 按 `project_id`（≈ 客户项目，规格 §11.3「业务口径：网关不知道 FDE→客户项目这层映射，portal 补」） |
-| `cost` | P1 网关/价格表未定 → **可空**（portal.md §4.1 `run.cost` 同口径）；P3 接网关价格后由 portal 计算回填 |
+| minimum granularity | **one row per run** (`source='erix'`): the worker aggregates the engine's return values when the run ends and reports them with the terminal-state payload over the internal API (portal.md §9.6 U2 / §9.9), **portal writes** `input_tokens / output_tokens`; `user_id / project_id` are derived via `run → session → project` and then **written as redundant columns** (so aggregation needs no join) |
+| `day` | UTC calendar day, computed at write time, a redundant aggregation dimension (per-day dashboards / limits) |
+| dual-source reconciliation | spec §11.4 "both the gateway's usage and erix's onUsage numbers must be recorded": the gateway side is pulled periodically, aggregated by `key_alias + day`, and written as `source='gateway'` rows (`run_id` is NULL — with one key per FDE the gateway only knows the key, not the run); **the difference = judge/fold extra calls + lost events**, feeding the reconciliation dashboard |
+| cost attribution | by `project_id` (≈ the customer project, spec §11.3 "business accounting basis: the gateway does not know the FDE→customer-project mapping, portal fills it in") |
+| `cost` | the P1 gateway / price table is undecided → **nullable** (same rule as portal.md §4.1 `run.cost`); in P3, once gateway pricing is wired up, portal computes and backfills it |
 
-⚠️ 待决策者确认：若 Q4 最终选 (b)（每客户项目一把 key），`gateway` 行的归属精度升到项目级（`project_id` 可直接从 key_alias 映射），表结构**无需变更**（`key_alias / project_id` 列已就位），仅聚合唯一索引的使用方式变化。
+⚠️ pending decision-maker confirmation: if Q4 finally picks (b) (one key per customer project), the attribution precision of `gateway` rows rises to project level (`project_id` can be mapped directly from key_alias), the table structure **needs no change** (the `key_alias / project_id` columns are already in place), only how the aggregate unique index is used changes.
 
 ---
 
-## 6. ⚠️ 待决策者确认汇总（本文与 schema.sql 出现的全部标注）
+## 6. ⚠️ Summary of items pending decision-maker confirmation (every such marker appearing in this document and in schema.sql)
 
-| # | 事项 | 当前倾向（principles §4） | 影响 |
+| # | Item | Current lean (principles §4) | Impact |
 |---|---|---|---|
-| 1 | Q1/Q4：`usage_ledger` 粒度与 `cost` 口径 | Q1→(b) 自建 LiteLLM 不写代理；Q4→(a) 每 FDE 一把 key + 项目标签 | §5；`runs.cost` / `usage_ledger.cost` P1 可空 |
-| 2 | Q5 端口分级：先只做项目级 | 倾向 (b) 起步 | `port_allocations.scope/run_id` 字段先行保留（§1.9） |
-| 3 | `run_queue` 表：pull 模型为终态，push 仅作 P2 优化后置（⚠️ 待决策者确认，不作默认契约） | 规格 §10.3 旧描述「单机可先 push」已不再作为默认 | §1.16（表先行落地，push 模式不启用） |
-| 4 | `port_allocations` `allocated → active` 触发条件 | ✅ 已定稿：首次 forward-auth 放行（幂等升级，重建不回落，规格 §8.6） | §2.2 |
-| 5 | 三表「不混」的 DB 角色分离（GRANT 强制） | ✅ 已落地：`station_platform`（DDL）/`station_portal`（DML）已入 schema.sql §0（幂等创建）+ schema.sql §10（最小 DML GRANT）；`bootstrap.sql` 作附加初始化（A6） | §3-4 |
-| ~~6~~ ✅ 已定稿（D2'）：纯 DB 无 file 副本，该建议作废（规格 §9.3 已改写） | 规格已改写 | §1.11（代价说明） |
-| 7 | `tool_outputs` 阈值（bytes） | 未定（建议如 4KB/8KB） | §1.19；决定「事件里放 digest、全文落表」的边界 |
-| 8 | `route_outbox` 聚合类型枚举（`port_allocation`/`llm_binding`/…） | 实现时定全量清单 | §1.18；reconciler debounce/SLO 已定（topology.md §8），枚举待补 |
-| 9 | `fde_networks` 复用前「腾行」的精确做法 | `DELETE` 已释放行 vs 保留并改 `subnet`；历史由 `audit_log` 承载 | §1.17（`UNIQUE(subnet)` 全局唯一所致） |
-| 10 | 崩溃恢复方案：**方案 A（新 run + `resume_from_run_id`，不自动 resume）** vs **方案 B（同 run_id re-claim，倾向）** | 倾向 B（principles §3 + 现有 claim/lease/resume 机制；checkpoint/transcript 单行-per-run 天然同 run_id） | §2.8；影响 checkpoint 查询契约、审计/UI（runner-integration §6.5） |
-| 11 | `client_event_id` 是否含 attempt 前缀（`run_id:attempt:计数`） | 含（re-claim 后计数归零不碰撞） | §1.12；portal.md §9.4 已同步 |
-| 12 | `run_end` 事件唯一产生方：worker 经 U3 vs portal 由 U2 合成 | portal 由 U2 合成（单事务，无事件/终态排序间隙） | §1.12/§2.1；portal.md §5.3 已同步 |
-| 13 | checkpoint 单调性：`revision` CAS（旧快照拒绝） | ~~采用（快照表 `revision` 已落 DDL）~~ ⇒ **已撤销**：表随 #640 由 `0041` DROP，单调性改由 `transcript_rounds.append_seq`（0016）承担 | §1.11（历史）；portal.md §9.8（已标退役） |
-| 14 | 心跳 U4 逐 run 携带 `claim_token` + 部分失败响应 | 采用 | §1.16；portal.md §9.5 已同步 |
-| 15 | spool 契约（路径/配额/写满/删除） | 见 runner-integration §7.5（参数 ⚠️） | 不入库（非真相）；§1.12 |
-| 16 | `max_attempts` 默认值与耗尽终态 | 默认 3；耗尽 → `failed(max_attempts_exceeded)` | §1.16/§2.8（已落 DDL） |
-| 17 | materializer outbox 复用 `route_outbox` vs 新增表 | ✅ 新增 `materialize_outbox` + `materialize_revisions`（A7，避免与路由 reconciler 争抢） | §1.22；user-space.md §7.1 |
-| 18 | `checkpoint_failed` 是否自动 re-claim | 不自动 re-claim（终态，人工重发；A3 定稿） | §2.9；portal.md §6.2 需同步提示口径 |
-| 19 | ⚠️ `system_metrics` / `system_metrics_disks` 用 `sampled_at`（`timestamptz`）当主键，**偏离 §3.4「主键一律 `VARCHAR(32)`」**（issue #650，migration 0044） | 保留偏离（自然键 = 采样时刻，天然幂等；`newId()` 只是每行 32 字节死重；理由全文见 §1.34）；若要回到规范是一次 additive 迁移 | §1.34–§1.35；`deploy/migrations/0044-system-metrics.sql` 头注同步标注 |
+| 1 | Q1/Q4: `usage_ledger` granularity and the `cost` rule | Q1→(b) self-host LiteLLM, do not write a proxy; Q4→(a) one key per FDE + project tag | §5; `runs.cost` / `usage_ledger.cost` nullable in P1 |
+| 2 | Q5 port tiering: project level only to start | lean to start with (b) | the `port_allocations.scope/run_id` fields are kept up front (§1.9) |
+| 3 | `run_queue` table: the pull model is the end state, push is only a deferred P2 optimisation (⚠️ pending decision-maker confirmation, not the default contract) | the old spec §10.3 wording "a single machine may push first" is no longer the default | §1.16 (the table lands first, push mode not enabled) |
+| 4 | `port_allocations` `allocated → active` trigger condition | ✅ decided: the first forward-auth pass-through (idempotent upgrade, a rebuild does not fall back, spec §8.6) | §2.2 |
+| 5 | DB role separation keeping the three tables "unmixed" (enforced via GRANT) | ✅ landed: `station_platform` (DDL) / `station_portal` (DML) are in schema.sql §0 (idempotent creation) + schema.sql §10 (minimal DML GRANT); `bootstrap.sql` serves as additional initialisation (A6) | §3-4 |
+| ~~6~~ ✅ decided (D2'): pure DB with no file copy, that proposal is void (spec §9.3 has been rewritten) | the spec has been rewritten | §1.11 (cost explanation) |
+| 7 | the `tool_outputs` threshold (bytes) | undecided (suggest e.g. 4KB/8KB) | §1.19; it decides the boundary of "put a digest in the event, keep the full text in the table" |
+| 8 | the `route_outbox` aggregate-type enum (`port_allocation`/`llm_binding`/…) | the full list is fixed at implementation time | §1.18; the reconciler debounce/SLO is settled (topology.md §8), the enum still needs filling in |
+| 9 | the exact way to "free the row" before reusing `fde_networks` | `DELETE` the released rows vs keep them and change `subnet`; history is carried by `audit_log` | §1.17 (because `UNIQUE(subnet)` is globally unique) |
+| 10 | crash-recovery plan: **plan A (new run + `resume_from_run_id`, no automatic resume)** vs **plan B (re-claim under the same run_id, the lean)** | lean B (principles §3 + the existing claim/lease/resume mechanism; checkpoint/transcript being one row per run is naturally the same run_id) | §2.8; affects the checkpoint query contract, audit/UI (runner-integration §6.5) |
+| 11 | whether `client_event_id` includes an attempt prefix (`run_id:attempt:count`) | it does (after a re-claim the counter resets to zero, so no collision) | §1.12; portal.md §9.4 kept in sync |
+| 12 | the sole producer of the `run_end` event: worker via U3 vs portal synthesising it from U2 | portal synthesises it from U2 (single transaction, no event/terminal-state ordering gap) | §1.12/§2.1; portal.md §5.3 kept in sync |
+| 13 | checkpoint monotonicity: `revision` CAS (stale snapshots rejected) | ~~adopted (the snapshot table's `revision` had landed in the DDL)~~ ⇒ **withdrawn**: the table was DROPped by `0041` along with #640, monotonicity is now carried by `transcript_rounds.append_seq` (0016) | §1.11 (history); portal.md §9.8 (marked retired) |
+| 14 | heartbeat U4 carries `claim_token` per run + a partial-failure response | adopted | §1.16; portal.md §9.5 kept in sync |
+| 15 | the spool contract (path / quota / full / deletion) | see runner-integration §7.5 (parameters ⚠️) | not persisted to the DB (not truth); §1.12 |
+| 16 | the `max_attempts` default and the terminal state when exhausted | default 3; exhausted → `failed(max_attempts_exceeded)` | §1.16/§2.8 (already in the DDL) |
+| 17 | materializer outbox: reuse `route_outbox` vs a new table | ✅ new `materialize_outbox` + `materialize_revisions` (A7, to avoid contending with the routing reconciler) | §1.22; user-space.md §7.1 |
+| 18 | whether `checkpoint_failed` triggers an automatic re-claim | no automatic re-claim (terminal state, manual re-dispatch; A3 decided) | §2.9; portal.md §6.2 needs a matching wording |
+| 19 | ⚠️ `system_metrics` / `system_metrics_disks` use `sampled_at` (`timestamptz`) as the primary key, **deviating from §3.4 "primary keys are uniformly `VARCHAR(32)`"** (issue #650, migration 0044) | the deviation is kept (the natural key = the sampling instant, idempotent by nature; `newId()` would just be 32 bytes of dead weight per row; full reasoning in §1.34); going back to the convention would be one additive migration | §1.34–§1.35; the header comment of `deploy/migrations/0044-system-metrics.sql` is annotated in sync |
