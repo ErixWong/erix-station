@@ -644,14 +644,14 @@ Four cautions:
 | ii | Can an FDE change endpoint/model/key | **Enforced on the control plane; in essence it is a network egress problem** |
 | iii | Can data be sent out to an external LLM | **A network egress problem** |
 
-### 11.2 核心洞察（决定方案）
+### 11.2 The core insight (what drives the approach)
 
-> **FDE 在自己容器里有 shell，不可能靠文件权限阻止他改配置。**
-> 只读挂载、非 root、平台注入——**只能防「误改」**。他能 kill 掉 runner 自己起一个进程，或直接 `curl` 外部 API。
+> **The FDE has a shell inside their own container; you cannot stop them from editing the config with file permissions.**
+> Read-only mounts, non-root, platform injection — **can only prevent "accidental edits"**. They can kill the runner and start their own process, or `curl` an external API directly.
 
-**唯一有效的保证是：网络到不了。** 把 LLM 网关做成唯一可达的 LLM 出口，其他 LLM 域名 DNS 不解析 / IP 不可达 → 改 endpoint、换 key 均无效。
+**The only effective guarantee is: the network cannot reach it.** Make the LLM gateway the only reachable LLM egress; other LLM domains get no DNS resolution / the IP is unreachable → changing the endpoint or swapping the key is equally ineffective.
 
-> **职责边界（决策者 2026-09，issue #3）**：「网络到不了」由**网络层出口策略**实现，属**安全团队职责**，平台不负实施责任。技术事实：Docker 容器默认经宿主机 NAT 出网且无任何限制；出口策略只能在网络层实施（宿主机 iptables/nftables 按 docker 网络/容器 IP/veth 接口、或强制 egress 代理按域名白名单、或网络设备对容器所在网段做策略），平台业务代码实现不了。平台侧不可推卸的部分是**凭据红线**：容器内**零 LLM 凭据**（H-B 后连虚拟 key 也不放——仅占位 key + endpoint，真实虚拟 key 由 Traefik 按来源子网注入，§11.3），永不下放下游真实 key。
+> **Responsibility boundary (the decision-maker 2026-09, issue #3)**: "the network cannot reach it" is implemented by the **network-layer egress policy** and is the **security team's responsibility**; the platform bears no implementation responsibility. The technical fact: Docker containers egress through the host NAT by default with no restrictions; the egress policy can only be enforced at the network layer (host iptables/nftables keyed on the docker network / container IP / veth interface, or a forced egress proxy with a domain allowlist, or network-device policy on the segment the containers sit on), and the platform's business code cannot implement it. The non-transferable part on the platform side is the **credential red line**: **zero LLM credentials** in the container (after H-B even the virtual key is not placed there — only a placeholder key + endpoint; the real virtual key is injected by Traefik per source subnet, §11.3), and the downstream real key is never delivered down.
 
 ### 11.3 模式对比
 
