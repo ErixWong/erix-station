@@ -271,20 +271,20 @@ agentd                          portal
 
 **usage reporting**: no dedicated endpoint — run usage is reported with the U2 terminal payload (`usage`), and portal writes `runs.usage` + `usage_ledger` in the same transaction (`source='erix'`, one row per run, `UNIQUE(run_id, source)`, model.md §1.14).
 
-### 4.3 下行通道：`GET /api/internal/stream`（SSE）
+### 4.3 Downstream channel: `GET /api/internal/stream` (SSE)
 
-常连；断线指数退避重连（1s→2s→5s→10s→30s 封顶）。事件类型表：
+Kept open continuously (initiated and held by the container, outbound); on disconnect, reconnect with exponential backoff (1s→2s→5s→10s→30s capped). Event type table:
 
-| `event:` | 字段 | 语义 | agentd 动作 |
+| `event:` | Fields | Semantics | agentd action |
 |---|---|---|---|
-| `run_assigned` | `{run_id, queue_id}` | **唤醒 hint**：有新任务可领。**不携带权威载荷**（载荷以 claim 响应为准）——hint 到达时任务可能已被其他 capacity 领走，agentd 必须容忍 | 若当前 claim 处于 hold 间隙则立即发起 claim |
-| `approval_decision` | `{approval_id, run_id, decision, note, decided_at}` | 审批结果**快通道** | resolve 对应 worker 的 await（§10） |
-| `stop_request` | `{run_id, reason}` | portal 已写 `cancel_requested_at`（portal.md §4.5），要求终止 | IPC `abort` → worker；若无此 run（已结束）忽略 |
-| `steer_request` | `{run_id}` | **转向请求**（issue #370，portal.md §4.3a）：那句话已进 `queued_inputs`，portal 已给该 run 打 `cancel_requested_at` 但 **`runs.status` 仍是 `running`** | IPC `steer_arm` → worker **装标记**（**不发 `abort`、不起 SIGKILL 宽限**，见 §5 与 §6.3-9）；无此 run 或 worker 已退 ⇒ 忽略（队列仍在 DB，终态出队会把它投成新 run） |
-| `revoke` | `{reason}` | token 吊销 / 容器停用 | 停领新任务；**abort 全部在跑 run**（worker 收敛）后退出——三个信号源（SSE revoke / claim 401 / heartbeat 401 token_revoked）同径（issue #22 beginRevoke） |
-| `ping` | `{ts}` | 15s 保活（也可作 SSE 注释行） | 更新「下行健康」标记；连续丢失触发重连 |
+| `run_assigned` | `{run_id, queue_id}` | **wake-up hint**: a new task can be claimed. **Carries no authoritative payload** (the claim response is authoritative) — by the time the hint arrives the task may already have been taken by other capacity, and agentd must tolerate that | if the current claim is inside a hold gap, issue a claim immediately |
+| `approval_decision` | `{approval_id, run_id, decision, note, decided_at}` | **fast channel** for approval results | resolve the await of the corresponding worker (§10) |
+| `stop_request` | `{run_id, reason}` | portal has already written `cancel_requested_at` (portal.md §4.5) and demands termination | IPC `abort` → worker; if there is no such run (already finished), ignore it |
+| `steer_request` | `{run_id}` | **steer request** (issue #370, portal.md §4.3a): that sentence is already in `queued_inputs`, and portal has stamped `cancel_requested_at` on the run but **`runs.status` is still `running`** | IPC `steer_arm` → the worker **arms the flag** (**no `abort` is sent and no SIGKILL grace period starts**; see §5 and §6.3-9); if there is no such run or the worker already exited ⇒ ignore (the queue row stays in the DB; dequeue at the terminal state will project it as a new run) |
+| `revoke` | `{reason}` | token revocation / container decommission | stop claiming new tasks; **abort every running run** (workers converge) and then exit — the three signal sources (SSE revoke / claim 401 / heartbeat 401 token_revoked) take one path (issue #22 beginRevoke) |
+| `ping` | `{ts}` | 15s keep-alive (may also be sent as an SSE comment line) | update the "downstream health" flag; consecutive losses trigger a reconnect |
 
-> **为什么 SSE 下行而非 portal push 容器 :3000**：原方案（规格 §10.3「portal → 容器 HTTP」）要求容器监听端口 + portal 持 token 主动向容器出示。出站模型下容器**零监听、零入站**，安全收益见 §11.2。下行实时性需求只有三类（派单唤醒 / 审批决定 / 停止），SSE 全部覆盖；其中派单本就是拉取语义（claim），`run_assigned` 只是降低空转延迟的 hint。
+> **Why SSE downstream instead of the portal pushing to the container's :3000**: the original design (spec §10.3 "portal → container HTTP") required the container to listen on a port and the portal to hold a token and present it to the container on its own initiative. Under the outbound model the container has **zero listeners and zero inbound connections**; see §11.2 for the security gains. Downstream real-time needs are of only three kinds (dispatch wake-up / approval decision / stop), and SSE covers all of them; dispatch itself is already pull semantics (claim), so `run_assigned` is merely a hint that reduces idle latency.
 
 ### 4.4 认证、授权与审计
 
