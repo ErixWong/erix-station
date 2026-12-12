@@ -308,42 +308,42 @@ The procedure for adding an icon and the trigger condition for "when it's worth 
 
 > **Security premise (ipAllowList / ClientIP both judge by request remote address, does not read `X-Forwarded-For`)**: containers go **directly to the host Traefik (host:443), with no proxy in between**, which is the premise for "source subnet = identity" to hold. Written as a config constraint: the public entryPoint does not configure `forwardedHeaders.insecure`; `ipAllowList` / `ClientIP` do not configure an XFF-based `ipStrategy` (`depth` / `excludedIPs`). **Acceptance item**: forged/duplicated `X-Forwarded-For` headers must not affect source determination (the reverse assertion of topology.md §10 evidence 8).
 
-### 6.5 访问分级（沿用 Codespaces 词汇）
+### 6.5 Access tiers (reusing the Codespaces vocabulary)
 
-| 级别 | 含义 |
+| Tier | Meaning |
 |---|---|
-| `private`（默认） | 仅 owner 可访问（owner 预览凭证，或显式 admin 例外——判定主体为预览凭证非 session，见 portal.md §2.7 第 5 步） |
-| `org-visible` | 认证同事可见（需要时再开）——**未启用**：写侧无入口（见下方口径注） |
-| `public` | token 链接 / 真公开（**默认不给**）——**未启用**：同上 |
+| `private` (default) | Only the owner can access (the owner's preview grant credential, or an explicit admin exception — the deciding subject is the preview grant credential, not the session; see portal.md §2.7 step 5) |
+| `org-visible` | Visible to authenticated colleagues (opened only when needed) — **not enabled**: the write side has no entry (see the stance note below) |
+| `public` | token link / truly public (**not granted by default**) — **not enabled**: same as above |
 
-> ⚠ **交付口径（#250 裁决，2026-10-11）**：本表的三档是**词汇表的完整集**，被交付的只有 `private`。
-> 全仓唯一写点 = 开户时写死 `private`（`portal/src/portalloc.js:101`），**无 UPDATE**（真机 20 条活 allocation 全 `private`）。
-> 理由（决策者）：**预览不对外分享**——测试环境一旦被长期开放，就会被当成生产环境；人对人临时分享走 §2.8 一次性 ticket。
-> 另：访问控制挡得住「访问」，**挡不住「误认」**——外来者唯一看得见的标记是域名（现 `*.fde.erix.vip:8090` 看起来像真站）；
-> 若要对外标示测试性质（候选：`*.lab.erix.vip` 一类伞域），那是**对外品牌决策**，需同时改 Traefik host 与 cookie domain，**未决**。
+> ⚠ **Delivery stance (#250 ruling, 2026-10-11)**: the three tiers in this table are **the complete set of the vocabulary**; what is actually delivered is only `private`.
+> The only write point in the whole repo = `private` hardcoded at account creation (`portal/src/portalloc.js:101`), **no UPDATE** (on a real host all 20 live allocations are `private`).
+> Rationale (the decision-maker): **previews are not shared externally** — once a test environment is left open long-term, it comes to be treated as production; ad-hoc person-to-person sharing goes through the §2.8 one-time ticket.
+> Also: access control blocks "access" but **cannot block "misidentification"** — the only marker an outsider can see is the domain (the current `*.fde.erix.vip:8090` looks like the real site);
+> If we want to signal the test nature externally (candidates: an umbrella domain such as `*.lab.erix.vip`), that is **an external branding decision**, requiring changes to both the Traefik host and the cookie domain; **unresolved**.
 
 ---
 
-## 7. 账号生命周期
+## 7. Account lifecycle
 
-### 7.1 双通道认证
+### 7.1 Dual-channel authentication
 
-| | FDE 日常 | 本地 admin |
+| | FDE day-to-day | Local admin |
 |---|---|---|
-| 来源 | OIDC（JIT provisioning：首次登录按 email 建档；**role 不由 claim 决定**） | portal 本地表 |
-| 凭据 | 公司 SSO | 口令哈希 + **强制 TOTP**（目标 argon2id；P1 骨架暂用 `crypto.scrypt`，迁移项见 portal.md §2.9.4） |
-| 数量 | N | 1~2 个（写进值班文档） |
-| 用途 | 日常 | break-glass、初始 bootstrap（第一个 admin 只能本地建） |
-| 审计 | 常规 | **每次登录/操作强制审计 + 告警**（本地账号登录本身即异常信号） |
+| Source | OIDC (JIT provisioning: on first login the record is provisioned by email; **role is not decided by claims**) | portal local tables |
+| Credential | Company SSO | Password hash + **mandatory TOTP** (target argon2id; the P1 skeleton temporarily uses `crypto.scrypt`, migration item in portal.md §2.9.4) |
+| Count | N | 1~2 (written into the on-call document) |
+| Purpose | Day-to-day | break-glass, initial bootstrap (the first admin can only be created locally) |
+| Audit | Routine | **mandatory audit + alert on every login/operation** (a local-account login is itself an anomaly signal) |
 
-**`role` 由平台本地指派**（管理台 / `bootstrap-admin`），IdP 的 group claim **不参与授权**（裁决 `2026-11-30`）：
-SSO 只回答「你是谁」（按 email JIT 建档），「你能做什么」只在 portal 本地表里决定。
-⇒ OIDC 接入**不依赖** group claim 名称，只需要 issuer + client 注册；管理台的角色下拉是本项目的授权入口，不是待删除的临时件。
+**`role` is assigned locally by the platform** (admin console / `bootstrap-admin`); the IdP's group claims **do not participate in authorization** (ruling `2026-11-30`):
+SSO only answers "who you are" (record provisioned via JIT by email); "what you may do" is decided only in the portal's local tables.
+⇒ OIDC onboarding does **not depend** on group claim names, it only needs issuer + client registration; the admin console's role dropdown is this project's authorization entry, not a temporary piece waiting to be deleted.
 
-两条**身份护栏**（issue #648）：
-- **最后一名 active admin 不会死于一次 PATCH**：把某账号的 `role` 改成非 `admin` 或把 `status` 改成 `disabled`，只要改完之后库里不再存在 active admin ⇒ `409 last_admin`。判据按**目标账号**判、与 actor 是不是 admin 无关；**但 `actor` 就是目标本身（自降级/自停用）时不可用确认位豁免**——降完再没人能把自己升回管理台，所以 `confirm_last_admin: true` 也照样拦（`details.field` 指真正在改的那一格）。只有**另一名** admin 处置最后一名 active admin 时，才靠 `confirm_last_admin: true` 放行并另落一行审计。契约见 portal.md §`PATCH /api/admin/users/:id`。表格里的「数量 1~2 个」靠它兜住：break-glass 账号不致于在误点后彻底没人能进管理台。
-  - **同一不变量也覆盖三条自动写路径（issue #1001）**：`git-credential.js`（`updateAssignedAccount` 撤销凭据 active→awaiting_credential）、`provisioner.js`（`onboardFde` 对齐 git 状态 active→awaiting_credential）、`offboarding.js`（§7.3 的 `disable-user` 步置 `disabled`）同样会把人移出 active admin 集合；三条已接入与管理台 PATCH/DELETE **同一把** advisory 锁 + 同一条 `UPDATE ... WHERE` 护栏（绝不另起新锁键），**取锁次序也与管理台同序**（先取目标行 `... FOR UPDATE`、再取 `pg_advisory_xact_lock`，否则两边方向相反会互等成环），命中时以 `last_admin` 抛出 ⇒ **`409`**（`git-credential` 那条经 `DELETE /api/admin/fdes/:name/git-credential?host=…` 直接回 409；`provision` 那条由 `http.js` 的 catch 专支映射成 409，不会被扫成 `500 provision_failed`；`disable-user` 那条是后台步机，只把该步置 `failed`）。**被拒后的状态**：`users.status` 一定不变（护栏 UPDATE 同事务回滚）；凭据删除已把预判提到文件/审计之前 ⇒ 被拒时两者都不动；但 `onboardFde` 更早的步骤（网络分配、`containers` 行）**可能已提交**——那是任何 onboardFde 失败都有的既有形状，重试由对账循环收敛，不是「什么都没变」。详见 portal.md §`PATCH /api/admin/users/:id`。
-- **没工位的人不停在工作台**：工作台准入闸只看「有没有工位」（`!fde_name`，与 `role` 无关）——`role='fde'` 但 `fde_name` 为空的人（#648 的第 ④ 类）在工作台上每趟 API 都是服务端报错（`/api/dirs` 的 500 `internal` 与 `/api/sessions` 的 `validation_failed`），所以他像无工位管理员一样被改写去管理台；而「既有工位又是管理员」的人照旧进得了工作台。
+Two **identity guardrails** (issue #648):
+- **The last active admin cannot be killed by a single PATCH**: changing some account's `role` to a non-`admin` value, or its `status` to `disabled`, whenever the result leaves no active admin in the database ⇒ `409 last_admin`. The test is judged on the **target account**, regardless of whether the actor is an admin; **but when `actor` is the target itself (self-demotion / self-disable) the confirmation flag cannot exempt it** — once demoted, nobody could promote that person back into the admin console, so `confirm_last_admin: true` is blocked all the same (`details.field` points at the cell actually being changed). Only when **another** admin handles the last active admin does `confirm_last_admin: true` let it through, and an extra audit line is recorded. The contract is in portal.md §`PATCH /api/admin/users/:id`. The "count 1~2" row of the table above is held up by this: break-glass accounts are not left with nobody able to enter the admin console at all after a misclick.
+  - **The same invariant also covers the three automatic write paths (issue #1001)**: `git-credential.js` (`updateAssignedAccount` revoking a credential, active→awaiting_credential), `provisioner.js` (`onboardFde` aligning with git state, active→awaiting_credential) and `offboarding.js` (the `disable-user` step of §7.3 setting `disabled`) can equally move a person out of the active-admin set; all three have been wired to the **same** advisory lock as the admin console's PATCH/DELETE + the same `UPDATE ... WHERE` guardrail (never introducing a separate new lock key), **and they take locks in the same order as the admin console** (first take the target row with `... FOR UPDATE`, then `pg_advisory_xact_lock`, otherwise the two opposite directions would wait on each other into a cycle), and on a hit they throw `last_admin` ⇒ **`409`** (the `git-credential` one answers 409 directly via `DELETE /api/admin/fdes/:name/git-credential?host=…`; the `provision` one is mapped to 409 by a dedicated catch branch in `http.js`, so it is not swept into `500 provision_failed`; the `disable-user` one is a background step machine that only marks that step `failed`). **State after rejection**: `users.status` definitely does not change (the guardrail UPDATE rolls back in the same transaction); credential deletion has already hoisted the pre-check ahead of the file/audit writes ⇒ so on rejection neither is touched; but `onboardFde`'s earlier steps (network allocation, the `containers` row) **may already be committed** — that is the pre-existing shape shared by any onboardFde failure, retried to convergence by the reconciliation loop, it is not "nothing changed". Details in portal.md §`PATCH /api/admin/users/:id`.
+- **Someone without a workspace is not left parked in the workbench**: the workbench admission gate only looks at "is there a workspace" (`!fde_name`, independent of `role`) — a person with `role='fde'` but an empty `fde_name` (the ④ class of #648) gets a server-side error on every API call in the workbench (the `500 internal` from `/api/dirs` and the `validation_failed` from `/api/sessions`), so they are rewritten to the admin console just like an admin without a workspace; whereas someone who has both a workspace and admin rights still gets into the workbench as before.
 
 ### 7.2 onboarding = 一个 workflow（5 步）
 
