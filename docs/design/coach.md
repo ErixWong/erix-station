@@ -78,17 +78,17 @@ because a blind nudge is pure cost, and pi has to degrade only because it has no
 
 ---
 
-## 3. 状态模型
+## 3. The state model
 
-新表 `session_coach`（迁移 `0051-session-coach.sql`）。**一行一会话，且只在用户第一次打开开关时创建**
-（没有行 ⇒ 所有读侧按"关"处理）。形状照 `queued_inputs`（`deploy/migrations/0024-queued-inputs.sql:22`）。
+The new table `session_coach` (migration `0051-session-coach.sql`). **One row per session, and it is created only when the user turns the switch on for the first time**
+(no row ⇒ every read side treats it as "off"). The shape follows `queued_inputs` (`deploy/migrations/0024-queued-inputs.sql:22`).
 
-> **为什么"没有行"就是关**：行的存在性只是**存储细节**，真正的状态在 `enabled` / `disabled_reason` / `judging_at` 上。
-> 反过来（每个会话都建一行）要付三笔账：① 存量会话要回填、新会话要建行（多一条写路径）；
-> ② 从没开过的行必须有个 `disabled_reason`，只能新造一个"从没开过"的值，或者写 `user_off`（那是撒谎）；
-> ③ 候选查询要扫全部会话再过滤。**"定时器开着但没动作"和行存在性无关**——
-> 那是 `enabled=true` 且闸门挡下（`waiting` / `due`，§11），是一等状态。
-> 若将来要"默认开"（本单明确不做），才轮到"每会话一行"这套账。
+> **Why "no row" means off**: the existence of a row is only a **storage detail**, the real state is on `enabled` / `disabled_reason` / `judging_at`.
+> The opposite (create a row for every session) would incur three costs: ① existing sessions need backfilling and new sessions need a row created (one more write path);
+> ② a row that was never opened must have a `disabled_reason`, and you can only invent a new value "never opened", or write `user_off` (which would be a lie);
+> ③ the candidate query would scan all sessions and then filter. **"The timer is on but there is no action" has nothing to do with row existence** ——
+> that is `enabled=true` and blocked by the gate (`waiting` / `due`, §11), which is a first-class state.
+> only if we later want "on by default" (this ticket explicitly does not do it) would the "one row per session" costs come into play.
 
 ```sql
 CREATE TABLE session_coach (
