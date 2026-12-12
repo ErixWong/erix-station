@@ -18,6 +18,8 @@ import { createServer } from '../src/http.js';
 import { cookieSettings } from '../src/config.js';
 import * as auth from '../src/auth.js';
 import * as passwordReset from '../src/password-reset.js';
+// #1087 返修：三条口令变更路径要一把尺子量 ⇒ 直接驱动 `admin.js` 那两个改密入口。
+import * as admin from '../src/admin.js';
 import { FakePool } from './fake-pool.js';
 
 const PASSWORD = 'correct horse battery staple';
@@ -235,4 +237,218 @@ test('#1082 HTTP 对照（回归：正常邮箱码登录全绿）：无重设时
   } finally {
     await s.close();
   }
+});
+
+// ===========================================================================
+// issue #1087 评审返修：三条阻断/应修项各自钉死一条（三条根因不同，不许互相顶替）
+//   #1 根因：epoch 是**建会话前现读**的，不是**凭据验证那一刻**取得的 ⇒ 重设落在「口令验证之后、
+//      读 epoch 之前」（口令直通）或「首次验证后、pending 创建前」（两步验证）时读到新版 ⇒ 条件插入照过。
+//      钉法：把重设**注入到那两个更早的位置**，看该次登录还签不签得出会话。
+//   #2 根因：只有 password-reset.js 会 bump ⇒ 管理员重设 / 自助改密既不 bump 也不作废 pending，
+//      被盗账号被管理员重设后，攻击者手上未完成的 pending 仍能换出会话。
+//      钉法：三条口令变更路径用同一条尺子量（epoch +1 且未消费 pending 全部作废）+ 一条 HTTP 对照。
+//   #3 根因：条件插入在 READ COMMITTED 下仍有**写偏斜**（插入的快照比重设提交更早 ⇒ 看到旧 epoch
+//      插得进去；重设那条 UPDATE 又看不见未提交的插入行）⇒ 会话行必须自带签出时的版本号，
+//      读取时与当前 epoch 比对。钉法：会话行 epoch 落后 ⇒ findSessionUser 必须 null（独立用例）。
+// ===========================================================================
+
+/** 让一次重设恰好落在「登录读到凭据那一行（authenticate 的 SELECT）」**之后**。 */
+function raceResetAfterCredentialRead(pool, onFire) {
+  const orig = pool.query.bind(pool);
+  let fired = false;
+  pool.query = async (sql, params) => {
+    const r = await orig(sql, params);
+    if (!fired && /FROM users WHERE lower\(login\) = lower\(\$1\)/.test(sql)) {
+      fired = true;
+      await onFire();
+    }
+    return r;
+  };
+}
+
+/** 让一次重设恰好落在「二因素第一步已通过、pending 行**尚未**插入」之间。 */
+function raceResetBeforePendingInsert(pool, onFire) {
+  const orig = pool.query.bind(pool);
+  let fired = false;
+  pool.query = async (sql, params) => {
+    if (!fired && /INSERT INTO login_pending/.test(sql)) {
+      fired = true;
+      await onFire();
+    }
+    return orig(sql, params);
+  };
+}
+
+test('#1087#1（单元）口令直通：口令验证之后才落库的重设 ⇒ 该次登录不得签出会话（epoch 取自口令那一行）', async () => {
+  const pool = new FakePool({ users: [await unitUser()] });
+  // ① 凭据验证现场：authenticate 顺带带回**那一刻**的版本号（存量账号 = 0）。
+  const result = await auth.authenticate(pool, 'alice', PASSWORD);
+  assert.equal(result.ok, true, '口令应通过');
+  assert.equal(result.authEpoch, 0, '带回的是口令验证那一刻的版本号');
+
+  // ② 口令验证之后、建会话之前，一次真实重设落库（走完整重设链：bump + 作废 pending + 吊销会话）。
+  const codeHash = seedResetCode(pool);
+  const done = await passwordReset.completePasswordReset(pool, {
+    userId: 'u1', codeHash, passwordHash: 'a-brand-new-hash', now: new Date(),
+  });
+  assert.equal(done.ok, true);
+  assert.equal(pool.users[0].auth_epoch, 1, '重设把版本号抬到 1');
+
+  // ③ 拿①带回来的那一版建会话 ⇒ 条件插入命中 0 行 ⇒ null ⇒ 会话一行都没多出来。
+  assert.equal(await auth.createSession(pool, 'u1', { expectedAuthEpoch: result.authEpoch }), null,
+    '基于旧口令证明的这次登录必须签不出会话');
+  assert.equal(pool.sessions.length, 0, '不许留下任何会话行');
+
+  // ④ 反面对照（钉住「不许改回现读」）：#1082 那版是在建会话前 readAuthEpoch 现读的 —— 现读拿到的是
+  //    重设后的新版，条件插入照过 ⇒ 坏会话照样签出。这一行就是本单阻断项 #1 的根因证据。
+  const nowRead = await auth.readAuthEpoch(pool, 'u1');
+  assert.equal(nowRead, 1, '现读 = 新版（正是问题所在）');
+  const bad = await auth.createSession(pool, 'u1', { expectedAuthEpoch: nowRead });
+  assert.ok(bad, '现读那一版会插得进去 ⇒ 证明现读必须换成携带');
+});
+
+test('#1087#1（HTTP）口令直通：重设落在「口令验证之后、建会话之前」⇒ 401 unauthorized、不写 cookie', async () => {
+  const s = await startServer({ users: [await unitUser()] });   // 无 TOTP、邮件通道未开 ⇒ 口令直通
+  try {
+    raceResetAfterCredentialRead(s.pool, () => passwordReset.completePasswordReset(s.pool, {
+      userId: 'u1', codeHash: seedResetCode(s.pool), passwordHash: 'a-brand-new-hash', now: new Date(),
+    }));
+    const res = await postJson(s.base, '/api/auth/login', { login: 'alice', password: PASSWORD });
+    const body = await res.json();
+    assert.equal(s.pool.users[0].auth_epoch, 1, '注入的重设确实落库了（否则这条用例是空转）');
+    assert.equal(res.status, 401, `重设落在窗口内 ⇒ 必须 401（实际 ${res.status}：${JSON.stringify(body)}）`);
+    assert.equal(body.error.code, 'unauthorized', '复用本路径既有码，不新增错误码');
+    assert.ok(!/fde_session/.test(res.headers.get('set-cookie') || ''), '会话 cookie 绝不能发出去');
+    assert.equal(s.pool.sessions.length, 0, '库里不该留下这枚会话');
+  } finally { await s.close(); }
+});
+
+test('#1087#1（HTTP）两步验证：重设落在「首次验证后、pending 创建前」⇒ 第二步 401，且新 pending 照样被消费', async () => {
+  const { mailer, state } = fakeMailer();
+  const s = await startServer({ users: [await makeEmailUser()], mailer });
+  try {
+    // 重设发生在口令已过、pending 未建之间：这次重设**清不掉**尚未存在的 pending（#1082 那版正是死在这里），
+    // 但它 bump 了版本号 ⇒ 新建的 pending 携带的是**旧版** ⇒ 第二步建会话时条件插入命中 0 行。
+    raceResetBeforePendingInsert(s.pool, () => passwordReset.completePasswordReset(s.pool, {
+      userId: 'u1', codeHash: seedResetCode(s.pool), passwordHash: 'a-brand-new-hash', now: new Date(),
+    }));
+    const step1 = await (await postJson(s.base, '/api/auth/login', { login: 'alice', password: PASSWORD })).json();
+    assert.equal(step1.status, 'email_code_required', '第一步仍应正常进入二因素');
+    assert.equal(s.pool.users[0].auth_epoch, 1, '重设已落库');
+    assert.equal(s.pool.pending[0].auth_epoch, 0, 'pending 携带的是口令那一刻的旧版本号（不是重设后的新版）');
+
+    const res = await postJson(s.base, '/api/auth/login/email-code', { pending_token: step1.pending_token, code: lastCode(state) });
+    assert.equal(res.status, 401, '第二步必须 401（不得签出基于旧口令证明的会话）');
+    assert.equal((await res.json()).error.code, 'pending_expired', '复用本步既有等价码');
+    assert.ok(!/fde_session/.test(res.headers.get('set-cookie') || ''));
+    // 关键区分：这枚 pending **被消费掉了**（used_at 非 NULL）⇒ 401 来自版本号闸，而不是「pending 被重设清掉」。
+    assert.ok(s.pool.pending.every((p) => p.used_at !== null), 'pending 应已被消费（证明 401 出自 epoch 闸）');
+    assert.equal(s.pool.sessions.length, 0, '不该留下任何会话');
+  } finally { await s.close(); }
+});
+
+test('#1087#2 三条口令变更路径一把尺子：都 bump auth_epoch 且都作废全部未消费 pending', async () => {
+  const newPasswordHash = await auth.hashPassword('a-brand-new-hash');
+  const cases = [
+    {
+      name: 'password-reset.completePasswordReset（自助重设：忘记口令）',
+      run: async ({ pool, user }) => {
+        const codeHash = seedResetCode(pool, { userId: user.id });
+        const r = await passwordReset.completePasswordReset(pool, {
+          userId: user.id, codeHash, passwordHash: newPasswordHash, now: new Date(),
+        });
+        assert.equal(r.ok, true, '重设应成功（否则这条用例是空转）');
+      },
+    },
+    {
+      name: 'admin.resetUserPassword（管理员重设：账号被盗的典型处置）',
+      run: async ({ pool, user }) => {
+        const r = await admin.resetUserPassword(pool, user.id, 'admin-chosen-pw', { actorId: 'u9' });
+        assert.equal(r.ok, true, '管理员重设应成功');
+      },
+    },
+    {
+      name: 'admin.changeOwnPassword（自助改密：POST /api/me/password）',
+      run: async ({ pool, user }) => {
+        const cur = await auth.createSession(pool, user.id, { expectedAuthEpoch: user.auth_epoch });
+        const r = await admin.changeOwnPassword(pool, user.id, PASSWORD, 'self-chosen-pw', {
+          currentSessionId: pool.sessions.find((x) => x.token_hash === cur.tokenHash).id,
+        });
+        assert.equal(r.ok, true, '自助改密应成功');
+      },
+    },
+  ];
+
+  for (const c of cases) {
+    // 起手 auth_epoch=3（**不是 0**）：只认「+1」这个真实增量，写死成 1/0 的假实现也过不去。
+    const pool = new FakePool({ users: [{ ...(await unitUser()), auth_epoch: 3 }] });
+    const user = pool.users[0];
+    // 攻击者手上那枚「已过第一步、还没走完二因素」的 pending：它**还没被消费**，所以 bump 之外必须
+    // 有一笔作废（#2 的事故现场）。
+    const attacker = await auth.createPendingToken(pool, user.id, { authEpoch: 3, ttlSeconds: 120, now: new Date() });
+    assert.equal(pool.pending[0].used_at, null, '起手：pending 未消费');
+
+    await c.run({ pool, user });
+
+    assert.equal(user.auth_epoch, 4, `${c.name} ⇒ 必须 bump auth_epoch（3 → 4）`);
+    assert.ok(pool.pending.every((p) => p.used_at !== null), `${c.name} ⇒ 必须作废未消费的 pending`);
+    assert.equal(await auth.consumePendingToken(pool, attacker.token), null,
+      `${c.name} ⇒ 口令变更后那枚旧 pending 不能再换出会话`);
+  }
+});
+
+test('#1087#2（HTTP）管理员重设后，攻击者手上未完成的 pending 走第二步必须失败', async () => {
+  const { mailer, state } = fakeMailer();
+  const s = await startServer({ users: [await makeEmailUser()], mailer });
+  try {
+    // 攻击者拿盗来的口令过第一步（这枚 pending 之后不会被他自己消费）。
+    const step1 = await (await postJson(s.base, '/api/auth/login', { login: 'alice', password: PASSWORD })).json();
+    assert.equal(step1.status, 'email_code_required');
+    const code = lastCode(state);
+    assert.equal(s.pool.users[0].auth_epoch ?? 0, 0, '起手：从未重设');
+
+    // 管理员随后重设口令（典型处置：账号被盗）。
+    await admin.resetUserPassword(s.pool, 'u1', 'admin-chosen-pw', { actorId: 'u9' });
+    assert.equal(s.pool.users[0].auth_epoch, 1, '管理员重设必须 bump（此前它连 bump 都没有 = 阻断项 #2）');
+    assert.ok(s.pool.pending.every((p) => p.used_at !== null), '管理员重设必须作废未消费 pending');
+
+    const res = await postJson(s.base, '/api/auth/login/email-code', { pending_token: step1.pending_token, code });
+    assert.equal(res.status, 401, '旧 pending 走第二步必须失败');
+    assert.equal((await res.json()).error.code, 'pending_expired');
+    assert.equal(s.pool.sessions.length, 0, '不该签出会话');
+  } finally { await s.close(); }
+});
+
+test('#1087#3（独立用例）会话行 auth_epoch 落后于账号 ⇒ findSessionUser 一律 null（写偏斜的正面防线）', async () => {
+  const pool = new FakePool({ users: [{ ...(await unitUser()), auth_epoch: 0 }] });
+  const session = await auth.createSession(pool, 'u1', { expectedAuthEpoch: 0 });
+  assert.ok(session, '正常签发');
+  const row = pool.sessions.find((x) => x.token_hash === session.tokenHash);
+  assert.equal(row.auth_epoch, 0, '会话行记下自己签出时的版本号（#3 的前提）');
+
+  // 模拟写偏斜的最终形态：重设已提交（epoch=1），但那笔插入的快照更早 ⇒ 重设的 `UPDATE login_sessions`
+  // 没看见它 ⇒ 这行**未被吊销**、也没过期，纯粹只剩版本号对不上。
+  pool.users[0].auth_epoch = 1;
+  assert.equal(row.revoked_at, null, '前提：这枚会话没被吊销（偏斜的要点就是它躲过了吊销）');
+  assert.equal(await auth.findSessionUser(pool, session.token), null,
+    '读取时版本号必须与当前 epoch 对得上，否则这枚基于旧凭据的会话会一直活着');
+
+  // 对照 ①：把会话行刷到新 epoch（自助改密那条「随新 epoch 重签」就是这一笔）⇒ 又可读，
+  //   证明上面的 null 是**版本号**造成的，不是过期/吊销/停用。
+  row.auth_epoch = 1;
+  assert.ok(await auth.findSessionUser(pool, session.token), '版本号对上就应正常读出');
+  // 对照 ②：新签的会话（epoch=1）不受影响 ⇒ 这道闸不误伤正常登录。
+  assert.ok(await auth.createSession(pool, 'u1', { expectedAuthEpoch: 1 }), '新会话照旧能签');
+});
+
+test('#1087 两道闸都在（源码钉）：插入时的条件不许被读取时校验顶替', async () => {
+  // 读取时校验（第二道）与插入时条件（第一道）各挡一半：前者挡写偏斜，后者挡正常竞态（无需偏斜就能中）。
+  // 这一条不替代上面的行为用例，只防「有人删掉第一道闸后，行为用例碰巧还是绿的」。
+  const src = fs.readFileSync(new URL('../src/auth.js', import.meta.url), 'utf8');
+  assert.match(src, /SELECT u\.id, \$2, \$3, \$4, \$3, \$5, \$6, \$7 FROM users u WHERE u\.id = \$1 AND u\.auth_epoch = \$7/,
+    'createSession 的条件插入必须仍在，且把 $7 同时写进会话列');
+  assert.match(src, /AND s\.auth_epoch = u\.auth_epoch/,
+    'findSessionUser 的读取时版本校验必须仍在');
+  assert.match(src, /const currentAuthEpoch = await readAuthEpoch\(pool, userId\);/,
+    '不带 expectedAuthEpoch 的旧分支必须取用户当前值（写 0 会把老路径的会话自己踢下线）');
 });

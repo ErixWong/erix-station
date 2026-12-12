@@ -138,6 +138,25 @@ export class FakePool {
       return { rows: [projected] };
     }
 
+    // #1087：管理员 `resetUserPassword` 的前置查行（存在性 + 回 id/login 供审计）。此前只有
+    //   admin.test.js / must-change-password.test.js 自己那份 subclass fake 认它，公共 fake 不认
+    //   ⇒ 默认回空行 ⇒ 「管理员重设」在只用 FakePool 的用例里恒为 404，#2 的判据无法表达。
+    //   锁死整句开头（按 SQL 说的做），免得日后加列时静默失配又退回“永远不存在”。
+    if (/^SELECT id, login FROM users WHERE id = \$1\b/.test(sql.trimStart())) {
+      const u = this.users.find((x) => x.id === params[0]);
+      return { rows: u ? [{ id: u.id, login: u.login }] : [], rowCount: u ? 1 : 0 };
+    }
+    // #1087：自助改密 `changeOwnPassword` 验旧口令的那一条（要 `password_hash`）。
+    //   同理锁开头；带 `status = 'active'` 就按真表那样只认 active 行。
+    if (/^SELECT id, login, password_hash, auth_source FROM users WHERE id/.test(sql.trimStart())) {
+      const u = this.users.find((x) => x.id === params[0]
+        && (!/status\s*=\s*'active'/.test(sql) || x.status === 'active'));
+      return {
+        rows: u ? [{ id: u.id, login: u.login, password_hash: u.password_hash, auth_source: u.auth_source }] : [],
+        rowCount: u ? 1 : 0,
+      };
+    }
+
     // hasTotpEnrollment：NULL 与空字符串均表示未注册。
     if (sql.includes("SELECT 1 FROM users WHERE id") && sql.includes("NULLIF(totp_secret, '') IS NOT NULL")) {
       const userId = params[0];
