@@ -129,6 +129,11 @@ class HttpError extends Error {
   }
 }
 
+/** 405 的单一出口（#1031：文案双语；约 60 处调用点手抄同一个串，收在一处）。 */
+function methodNotAllowed() {
+  return new HttpError(405, 'method_not_allowed', '请求方法不被允许', { en: 'method not allowed' });
+}
+
 function sendJson(res, status, body, extraHeaders = {}) {
   const payload = JSON.stringify(body);
   res.writeHead(status, {
@@ -155,6 +160,21 @@ function errorBody(code, message, retryable = false, details) {
 function pickMessage(err, locale) {
   if (locale === 'en' && typeof err?.en === 'string' && err.en !== '') return err.en;
   return err.message;
+}
+
+/**
+ * 预览 host 的 deny 文案（#1031）：`preview.js#deny()` 返回的是**普通对象**（不是 Error），
+ * 而它的结果由 `handleForwardAuth` 用 `errorBody(code, message)` **直写**进响应——那条路不经
+ * `pickMessage`，所以语言选择必须在这里显式做一次。形状与 `pickMessage` 同口径：
+ * `locale === 'en'` 且有 `en` 对就出英文，否则出中文 `message`。
+ *
+ * ⚠ 依赖 `routes.js` 的 `authRequestHeaders` 白名单：auth 子请求只拿得到白名单里的头。
+ *   `Cookie`（带 `locale`）与 `Accept-Language` 都在列，否则本函数会恒落回中文。
+ */
+function denyMessage(result, req) {
+  const locale = resolveRequestLocale(req);
+  if (locale === 'en' && typeof result?.en === 'string' && result.en !== '') return result.en;
+  return result?.message;
 }
 
 function getCookie(req, name) {
@@ -780,7 +800,7 @@ function readJsonBody(req, limit = DEFAULT_JSON_BODY_LIMIT) {
     if (contentLength) {
       const n = Number(contentLength);
       if (Number.isFinite(n) && n > limit) {
-        reject(new HttpError(413, 'payload_too_large', 'request body too large', { details: { max_bytes: limit } }));
+        reject(new HttpError(413, 'payload_too_large', '请求体过大', { details: { max_bytes: limit }, en: 'request body too large' }));
         req.resume(); // 排空，配合响应 Connection: close
         return;
       }
@@ -790,7 +810,7 @@ function readJsonBody(req, limit = DEFAULT_JSON_BODY_LIMIT) {
     req.on('data', (c) => {
       size += c.length;
       if (size > limit) {
-        reject(new HttpError(413, 'payload_too_large', 'request body too large', { details: { max_bytes: limit } }));
+        reject(new HttpError(413, 'payload_too_large', '请求体过大', { details: { max_bytes: limit }, en: 'request body too large' }));
         req.removeAllListeners('data');
         req.resume();
         return;
@@ -803,7 +823,7 @@ function readJsonBody(req, limit = DEFAULT_JSON_BODY_LIMIT) {
       try {
         resolve(JSON.parse(raw));
       } catch {
-        reject(new HttpError(400, 'validation_failed', 'invalid JSON body'));
+        reject(new HttpError(400, 'validation_failed', '请求体不是合法 JSON', { en: 'invalid JSON body' }));
       }
     });
     req.on('error', (e) => reject(e));
@@ -817,7 +837,7 @@ function readRawBody(req, limit) {
     if (contentLength) {
       const n = Number(contentLength);
       if (Number.isFinite(n) && n > limit) {
-        reject(new HttpError(413, 'payload_too_large', 'request body too large', { details: { max_bytes: limit } }));
+        reject(new HttpError(413, 'payload_too_large', '请求体过大', { details: { max_bytes: limit }, en: 'request body too large' }));
         req.resume(); // 排空，配合响应 Connection: close
         return;
       }
@@ -827,7 +847,7 @@ function readRawBody(req, limit) {
     req.on('data', (c) => {
       size += c.length;
       if (size > limit) {
-        reject(new HttpError(413, 'payload_too_large', 'request body too large', { details: { max_bytes: limit } }));
+        reject(new HttpError(413, 'payload_too_large', '请求体过大', { details: { max_bytes: limit }, en: 'request body too large' }));
         req.removeAllListeners('data');
         req.resume();
         return;
@@ -1284,7 +1304,7 @@ async function route(req, res, ctx) {
   // POST 等非幂等方法：SPA 页面路由下无意义，按惯例 405（不 302：避免改写非幂等请求的语义）。
   if (pathname === '/admin') {
     if (req.method !== 'GET' && req.method !== 'HEAD') {
-      throw new HttpError(405, 'method_not_allowed', 'method not allowed');
+      throw methodNotAllowed();
     }
     res.writeHead(302, { Location: '/#/admin' });
     res.end();
@@ -1293,7 +1313,7 @@ async function route(req, res, ctx) {
 
   if (pathname === '/healthz' || pathname === '/api/health') {
     if (req.method !== 'GET') {
-      throw new HttpError(405, 'method_not_allowed', 'method not allowed');
+      throw methodNotAllowed();
     }
     const ok = await checkReady(ctx.pool);
     // #515：就绪响应多带一块 `partialBuffer` 观测数字（**additive**，`status` 语义不变、503 形状不变、
@@ -1409,7 +1429,7 @@ async function routeApi(req, res, ctx, url) {
   //（两份列表严格互补，`portal/test/routes.test.js` 用规则求值器钉住「/api/site 命中 admin-auth 而非 deny」）。
   if (pathname === '/api/site') {
     if (req.method !== 'GET') {
-      throw new HttpError(405, 'method_not_allowed', 'method not allowed');
+      throw methodNotAllowed();
     }
     const adminHostname = baseUrlHostname(config.adminPublicBaseUrl);
     if (adminHostname && requestHostname(req) === adminHostname) {
@@ -1451,7 +1471,7 @@ async function routeApi(req, res, ctx, url) {
       );
     }
     const token = getCookie(req, config.cookie.name);
-    if (!token) throw new HttpError(401, 'unauthorized', 'unauthorized');
+    if (!token) throw new HttpError(401, 'unauthorized', '未认证', { en: 'unauthorized' });
     await auth.revokeSession(pool, token);
     res.writeHead(204, { 'Set-Cookie': clearCookieHeader(config.cookie) });
     res.end();
@@ -1489,14 +1509,14 @@ async function routeApi(req, res, ctx, url) {
   // ---- #255 自助改密（首登强制改密的唯一出口，portal.md §2.6a）----
   if (pathname === '/api/me/password') {
     if (req.method === 'POST') return handleChangeMyPassword(req, res, ctx);
-    throw new HttpError(405, 'method_not_allowed', 'method not allowed');
+    throw methodNotAllowed();
   }
   // ---- #828 P1：本人改账号级语言偏好（会话认证，portal.md §2.6a）----
   // body `{ locale: 'zh-CN'|'en'|null }`；非法 ⇒ 400 `validation_failed` + `details.field='locale'`
   // （文案走 #803 双语机制：`HttpError` 带 `en`，`locale=en` 时出英文）；成功回 `{ locale: <归一化值> }`。
   // 服务端**不查库定语言**：这里只是写库，前端拿到响应后同时写 cookie + localStorage。
   if (pathname === '/api/me/locale') {
-    if (req.method !== 'PATCH') throw new HttpError(405, 'method_not_allowed', 'method not allowed');
+    if (req.method !== 'PATCH') throw methodNotAllowed();
     const session = await requireSession(req, ctx);
     requireJson(req);
     const body = await readJsonBody(req);
@@ -1558,14 +1578,14 @@ async function routeApi(req, res, ctx, url) {
       });
       return sendJson(res, 200, result);
     }
-    throw new HttpError(405, 'method_not_allowed', 'method not allowed');
+    throw methodNotAllowed();
   }
 
   // ---- #808 用户面额度 / 用量（portal.md §2.14 / §2.15）----
   // 与 git-credential 同一取法：人**一律**取 session.user.fde_name，**不接受**任何 fde_name 查询/路径参
   // 数（结构上看不了别人的账）。网关错误不吞（getSelfQuota 只把 not_found 收成 no_binding）。
   if (pathname === '/api/me/llm-quota') {
-    if (req.method !== 'GET') throw new HttpError(405, 'method_not_allowed', 'method not allowed');
+    if (req.method !== 'GET') throw methodNotAllowed();
     const session = await requireSession(req, ctx);
     const fdeName = session.user.fde_name;
     if (!fdeName) {
@@ -1581,7 +1601,7 @@ async function routeApi(req, res, ctx, url) {
     return sendJson(res, 200, result);
   }
   if (pathname === '/api/me/llm-usage') {
-    if (req.method !== 'GET') throw new HttpError(405, 'method_not_allowed', 'method not allowed');
+    if (req.method !== 'GET') throw methodNotAllowed();
     const session = await requireSession(req, ctx);
     const fdeName = session.user.fde_name;
     if (!fdeName) {
@@ -1827,7 +1847,7 @@ async function routeApi(req, res, ctx, url) {
   // FDE、写操作一律审计。`fde_id` 与 `fde_name` 都取自 session，**不接受请求体里的 fde**
   // （收了就等于任何人都能往别人的家目录写文件）。 ----
   if (pathname === '/api/market/items') {
-    if (req.method !== 'GET') throw new HttpError(405, 'method_not_allowed', 'method not allowed');
+    if (req.method !== 'GET') throw methodNotAllowed();
     const s = await requireSession(req, ctx);
     const fde = marketFdeOf(s);
     return sendJson(res, 200, await market.listUserItems({ pool: ctx.pool, fdeId: fde.id }));
@@ -1837,7 +1857,7 @@ async function routeApi(req, res, ctx, url) {
     const s = await requireSession(req, ctx);
     const fde = marketFdeOf(s);
     const slug = decodeURIComponent(marketItemMatch[1]);
-    if (req.method !== 'GET') throw new HttpError(405, 'method_not_allowed', 'method not allowed');
+    if (req.method !== 'GET') throw methodNotAllowed();
     // slug 在**路径层**就卡形状：不合法根本不可能存条目，让它进库查一轮只会把 400 拖成 404。
     if (!market.SKILL_SLUG_RE.test(slug)) {
       throw new HttpError(400, 'validation_failed', 'slug 不合法', { en: 'invalid slug', details: { field: 'slug', slug } });
@@ -1846,7 +1866,7 @@ async function routeApi(req, res, ctx, url) {
   }
   const marketActionMatch = pathname.match(/^\/api\/market\/items\/([^/]+)\/(install|uninstall|enabled)$/);
   if (marketActionMatch) {
-    if (req.method !== 'POST') throw new HttpError(405, 'method_not_allowed', 'method not allowed');
+    if (req.method !== 'POST') throw methodNotAllowed();
     const s = await requireSession(req, ctx);
     const fde = marketFdeOf(s);
     const slug = decodeURIComponent(marketActionMatch[1]);
@@ -1930,7 +1950,7 @@ function marketFdeOf(session) {
 
 async function requireAdmin(req, ctx) {
   const session = await requireSession(req, ctx);
-  if (session.user.role !== 'admin') throw new HttpError(403, 'forbidden', 'forbidden');
+  if (session.user.role !== 'admin') throw new HttpError(403, 'forbidden', '无权访问', { en: 'forbidden' });
   return session;
 }
 
@@ -2062,7 +2082,7 @@ async function handleUserApiTokens(req, res, ctx, match) {
     return sendJson(res, 200, { status: 'revoked', already_revoked: result.outcome === 'already' });
   }
 
-  throw new HttpError(405, 'method_not_allowed', 'method not allowed');
+  throw methodNotAllowed();
 }
 
 async function handleAdminApi(req, res, ctx, url) {
@@ -2202,7 +2222,7 @@ async function handleAdminApi(req, res, ctx, url) {
       });
       return sendJson(res, 200, result);
     }
-    throw new HttpError(405, 'method_not_allowed', 'method not allowed');
+    throw methodNotAllowed();
   }
 
   // LiteLLM credential proxy (a supplier maps 1:1 to a credential).
@@ -2584,7 +2604,7 @@ async function handleAdminApi(req, res, ctx, url) {
       res.end();
       return;
     }
-    throw new HttpError(405, 'method_not_allowed', 'method not allowed');
+    throw methodNotAllowed();
   }
 
   // Git host 注册表（issue #118）。
@@ -2600,7 +2620,7 @@ async function handleAdminApi(req, res, ctx, url) {
       const host = await gitHosts.createGitHost(ctx.pool, body, { actorId: session.user.id });
       return sendJson(res, 201, { host });
     }
-    throw new HttpError(405, 'method_not_allowed', 'method not allowed');
+    throw methodNotAllowed();
   }
   const adminGitHostMatch = pathname.match(/^\/api\/admin\/git-hosts\/([^/]+)$/);
   if (adminGitHostMatch) {
@@ -2620,7 +2640,7 @@ async function handleAdminApi(req, res, ctx, url) {
       res.end();
       return;
     }
-    throw new HttpError(405, 'method_not_allowed', 'method not allowed');
+    throw methodNotAllowed();
   }
 
   // ---- 管理台证书生命周期（issue #456 M1，契约 portal.md §4.13） ----
@@ -2630,23 +2650,23 @@ async function handleAdminApi(req, res, ctx, url) {
     // audit: 委托 — handleAdminTlsPut（同文件下方）记 admin.tls_updated。
     if (req.method === 'GET') return handleAdminTlsGet(req, res, ctx);
     if (req.method === 'PUT') return handleAdminTlsPut(req, res, ctx, session); // audit: delegated — handleAdminTlsPut（同文件下方，体内 auth.audit 记 admin.tls_updated）
-    throw new HttpError(405, 'method_not_allowed', 'method not allowed');
+    throw methodNotAllowed();
   }
   if (pathname === '/api/admin/tls/verify') {
     // 只读校验当前证书有效性、不改任何状态（无状态变更 ⇒ 不记）；正确性由下行 inline read-only 标记的零写信号判据保证。
     if (req.method === 'POST') return handleAdminTlsVerify(req, res, ctx, session); // audit: read-only — 不落库、不改持久状态；只更新内存缓存 ctx.tlsLive 与限流计数（探针不是变更，handleAdminTlsVerify 不写库）
-    throw new HttpError(405, 'method_not_allowed', 'method not allowed');
+    throw methodNotAllowed();
   }
   // #456 M2：**解析但不落盘**（唯一允许的后端追加）。给「粘贴 → 抽出域名 → 确认后才装」的两步交互用。
   if (pathname === '/api/admin/tls/inspect') {
     // 只解析粘贴的证书文本、不落盘不改状态（#456 M2 唯一允许的只解析端点）；正确性由下行 inline read-only 标记的零写信号判据保证。
     if (req.method === 'POST') return handleAdminTlsInspect(req, res, ctx, session); // audit: read-only — 不落库、不改持久状态；只解析粘贴的证书文本，仅碰限流计数（handleAdminTlsInspect 不写库）
-    throw new HttpError(405, 'method_not_allowed', 'method not allowed');
+    throw methodNotAllowed();
   }
   if (pathname === '/api/admin/tls/rollback') {
     // audit: 委托 — handleAdminTlsRollback（同文件下方）记 admin.tls_rolled_back。
     if (req.method === 'POST') return handleAdminTlsRollback(req, res, ctx, session); // audit: delegated — handleAdminTlsRollback（同文件下方，体内 auth.audit 记 admin.tls_rolled_back）
-    throw new HttpError(405, 'method_not_allowed', 'method not allowed');
+    throw methodNotAllowed();
   }
 
   // 管理台「邮件通道」配置（issue #449 写侧切片，契约 portal.md §4.12）：GET 读 / PUT 写 / POST 测试发信。
@@ -2679,12 +2699,12 @@ async function handleAdminApi(req, res, ctx, url) {
       });
       return sendJson(res, 200, result.settings);
     }
-    throw new HttpError(405, 'method_not_allowed', 'method not allowed');
+    throw methodNotAllowed();
   }
   if (pathname === '/api/admin/mail/test') {
     // audit: 委托 — handleAdminMailTest（同文件下方）记 admin.mail_test_sent/failed。
     if (req.method === 'POST') return handleAdminMailTest(req, res, ctx, session); // audit: delegated — handleAdminMailTest（同文件下方，体内 auth.audit 记 admin.mail_test_sent/failed）
-    throw new HttpError(405, 'method_not_allowed', 'method not allowed');
+    throw methodNotAllowed();
   }
 
   // 管理台「上传上限」（issue #485 片 A，契约 portal.md §4.15）：GET 读生效值 + 来源 / PUT 写。
@@ -2714,7 +2734,7 @@ async function handleAdminApi(req, res, ctx, url) {
       // 并且多写一条审计行（`upload-settings.test.js` US-18 钉这一点）。
       return sendJson(res, 200, result.settings);
     }
-    throw new HttpError(405, 'method_not_allowed', 'method not allowed');
+    throw methodNotAllowed();
   }
 
   // 管理台「提示词」面板（issue #596 片 A，契约 portal.md §4.19）：`GET` 读三块当前值 + 生效全文，
@@ -2727,13 +2747,13 @@ async function handleAdminApi(req, res, ctx, url) {
         pool: ctx.pool, log: ctx.log, locale: resolveRequestLocale(req),
       }));
     }
-    throw new HttpError(405, 'method_not_allowed', 'method not allowed');
+    throw methodNotAllowed();
   }
   // 管理台提示词页的**生效面**（issue #801，契约 portal.md §4.19-5）：按工位给「盘上那份」+
   // 「按 DB 该有那份」两份账，让页面能回答「模型现在被说了什么」而不是「库里存着什么」。
   // **只读：零写、零审计**（页每次挂载都发；`GET /api/admin/prompts` 本来也不审计）。
   if (pathname === '/api/admin/prompts/effective-agents-md') {
-    if (req.method !== 'GET') throw new HttpError(405, 'method_not_allowed', 'method not allowed');
+    if (req.method !== 'GET') throw methodNotAllowed();
     return sendJson(res, 200, await platformPrompts.getEffectiveAgentsMd({
       pool: ctx.pool,
       userSpaceRoot: ctx.config.userSpaceRoot,
@@ -2743,7 +2763,7 @@ async function handleAdminApi(req, res, ctx, url) {
   }
   const adminPromptMatch = pathname.match(/^\/api\/admin\/prompts\/(addendum|agents-md|title-prompt)$/);
   if (adminPromptMatch) {
-    if (req.method !== 'PUT') throw new HttpError(405, 'method_not_allowed', 'method not allowed');
+    if (req.method !== 'PUT') throw methodNotAllowed();
     // #664：保存一次会给**全部启用中的 FDE** 各扇出一条物化（见 `platformPromptsLimiter` 上方注释），
     // 所以按「操作者 + 端点」限流。闸在**读体之前**（超限连体都不必解析），且**只在真保存后**记一次
     // （`createRateLimiter` 只有 recordFailure 一个计数入口）——400 校验失败没有扇出，不烧配额。
@@ -2797,13 +2817,13 @@ async function handleAdminApi(req, res, ctx, url) {
         pool: ctx.pool, config: ctx.config, log: ctx.log, locale: resolveRequestLocale(req),
       }));
     }
-    throw new HttpError(405, 'method_not_allowed', 'method not allowed');
+    throw methodNotAllowed();
   }
   // key 的形状与 0046 的 CHECK（`^[a-z][a-z0-9_.]{2,63}$`）同形：不匹配的路径段（`../`、中文、
   // 超长）在这里就是「没有这个路由」⇒ 404，而不是拿去库里绕一圈再报 400。
   const adminRuntimeSettingMatch = pathname.match(/^\/api\/admin\/runtime-settings\/([a-z][a-z0-9_.]{2,63})$/);
   if (adminRuntimeSettingMatch) {
-    if (req.method !== 'PUT') throw new HttpError(405, 'method_not_allowed', 'method not allowed');
+    if (req.method !== 'PUT') throw methodNotAllowed();
     // 未知的 key 在**发 SQL 之前**拒（400 + `details.field='key'` + `details.known`）：未登记的 key
     // 写进去就是一行永不生效的孤儿配置。`updateRuntimeSettingAdmin` 里还有一道同样的闸（给
     // CLI/脚本用），两处同源（`isKnownSetting`），不是第二份真相。
@@ -2857,12 +2877,12 @@ async function handleAdminApi(req, res, ctx, url) {
       const allow = new Set(runtimeSettings.FDE_ENV_SETTING_KEYS);
       return sendJson(res, 200, { ...all, items: all.items.filter((i) => allow.has(i.key)) });
     }
-    throw new HttpError(405, 'method_not_allowed', 'method not allowed');
+    throw methodNotAllowed();
   }
   // key 形状与通用端点同形（^[a-z][a-z0-9_.]{2,63}$，不匹配⇒404）。
   const fdeEnvSettingMatch = pathname.match(/^\/api\/admin\/fde-env-settings\/([a-z][a-z0-9_.]{2,63})$/);
   if (fdeEnvSettingMatch) {
-    if (req.method !== 'PUT') throw new HttpError(405, 'method_not_allowed', 'method not allowed');
+    if (req.method !== 'PUT') throw methodNotAllowed();
     const key = decodeURIComponent(fdeEnvSettingMatch[1]);
     // 白名单闸（比通用端点多的一层）：不在 10 根名单里 ⇒ 400，field='key'，与通用端点的「未知 key」同形。
     if (!runtimeSettings.FDE_ENV_SETTING_KEYS.includes(key)) {
@@ -2919,7 +2939,7 @@ async function handleAdminApi(req, res, ctx, url) {
       });
       return sendJson(res, 201, { item });
     }
-    throw new HttpError(405, 'method_not_allowed', 'method not allowed');
+    throw methodNotAllowed();
   }
   const adminMarketStateMatch = pathname.match(/^\/api\/admin\/market\/items\/([^/]+)\/(publish|retire)$/);
   if (adminMarketStateMatch && req.method === 'POST') {
@@ -2976,7 +2996,7 @@ async function handleAdminApi(req, res, ctx, url) {
       });
       return sendJson(res, 200, { item: { id: itemId, slots: await market.listSlots({ pool: ctx.pool, itemId }) } });
     }
-    throw new HttpError(405, 'method_not_allowed', 'method not allowed');
+    throw methodNotAllowed();
   }
   const adminMarketItemMatch = pathname.match(/^\/api\/admin\/market\/items\/([^/]+)$/);
   if (adminMarketItemMatch) {
@@ -3003,7 +3023,7 @@ async function handleAdminApi(req, res, ctx, url) {
       });
       return sendJson(res, 200, { item });
     }
-    throw new HttpError(405, 'method_not_allowed', 'method not allowed');
+    throw methodNotAllowed();
   }
 
   // ---- #946 阶段 3a：平台常驻 MCP 条目的凭据管理面（**只回是否已配、永不回读值**）。
@@ -3041,7 +3061,7 @@ async function handleAdminApi(req, res, ctx, url) {
       await invalidateMcpSlug(slug, '凭据已撤销');   // issue #981 ②：撤销立即失效旧进程
       return sendJson(res, 200, out);   // {ok:true,set:false}
     }
-    throw new HttpError(405, 'method_not_allowed', 'method not allowed');
+    throw methodNotAllowed();
   }
 
   // FDE 容器 provision（调查结论：portal serve 进程有 config.dockerHost，client 懒建，端点可实现）
@@ -3189,7 +3209,7 @@ async function handleAdminApi(req, res, ctx, url) {
       });
       return sendJson(res, 200, { quota });
     }
-    throw new HttpError(405, 'method_not_allowed', 'method not allowed');
+    throw methodNotAllowed();
   }
 
   const adminFdeUsageMatch = pathname.match(/^\/api\/admin\/fdes\/([^/]+)\/llm\/usage$/);
@@ -3208,7 +3228,7 @@ async function handleAdminApi(req, res, ctx, url) {
       const usage = await llm.getFdeBudgetUsage(ctx.pool, { fdeName, gateway: ctx.llmGateway, days });
       return sendJson(res, 200, usage);
     }
-    throw new HttpError(405, 'method_not_allowed', 'method not allowed');
+    throw methodNotAllowed();
   }
 
   // 预览端口号池**占用总览**（issue #256 交付①，portal.md §4.7a）：只读。
@@ -3223,7 +3243,7 @@ async function handleAdminApi(req, res, ctx, url) {
 
   if (pathname === '/api/admin/preview-ports/usage') {
     if (req.method === 'GET') return handleAdminPreviewPortsUsage(req, res, ctx, session, url);
-    throw new HttpError(405, 'method_not_allowed', 'method not allowed');
+    throw methodNotAllowed();
   }
 
   // 预览端口（issue #246 交付②，portal.md §4.7a）：列他人端口 + **改块 = 搬迁**。
@@ -3231,14 +3251,14 @@ async function handleAdminApi(req, res, ctx, url) {
   if (adminFdePortsMatch) {
     const fdeName = decodeAdminFdeName(adminFdePortsMatch[1]);
     if (req.method === 'GET') return handleAdminListFdePorts(req, res, ctx, session, fdeName);
-    throw new HttpError(405, 'method_not_allowed', 'method not allowed');
+    throw methodNotAllowed();
   }
   const adminFdePortsBlockMatch = pathname.match(/^\/api\/admin\/fdes\/([^/]+)\/ports\/block$/);
   if (adminFdePortsBlockMatch) {
     // audit: 委托 — handleAdminMoveFdePortsBlock（同文件下方）记 admin.fde_ports_block_moved。
     const fdeName = decodeAdminFdeName(adminFdePortsBlockMatch[1]);
     if (req.method === 'POST') return handleAdminMoveFdePortsBlock(req, res, ctx, session, fdeName); // audit: delegated — handleAdminMoveFdePortsBlock（同文件下方，体内 auth.audit 记 admin.fde_ports_block_moved）
-    throw new HttpError(405, 'method_not_allowed', 'method not allowed');
+    throw methodNotAllowed();
   }
 
   // issue #727（契约 portal.md §4.22）：管理台按 FDE 只读浏览会话记录与项目文件。
@@ -3337,7 +3357,7 @@ function decodeAdminFdeName(raw) {
  */
 function requireAdminReadMethod(req) {
   if (req.method !== 'GET') {
-    throw new HttpError(405, 'method_not_allowed', 'method not allowed');
+    throw methodNotAllowed();
   }
 }
 
@@ -4397,7 +4417,7 @@ async function handleSessionStream(req, res, ctx, sessionId) {
       throw new HttpError(400, 'validation_failed', 'Last-Event-ID 必须为非负整数', { en: 'Last-Event-ID must be a non-negative integer' });
     }
     if (lastEventId > s.last_seq) {
-      throw new HttpError(404, 'not_found', 'last_event_id beyond session');
+      throw new HttpError(404, 'not_found', 'last_event_id 超出该会话范围', { en: 'last_event_id beyond session' });
     }
   }
 
@@ -4916,7 +4936,7 @@ async function handleSessionEventsHistory(req, res, ctx, sessionId) {
     `SELECT id FROM chat_sessions WHERE id = $1 AND user_id = $2 AND status = 'active'`,
     [sessionId, session.user.id],
   );
-  if (!own.rows?.length) throw new HttpError(404, 'not_found', 'session not found');
+  if (!own.rows?.length) throw new HttpError(404, 'not_found', '会话不存在', { en: 'session not found' });
   const url = new URL(req.url, 'http://x');
   let limit = Number(url.searchParams.get('limit') ?? HISTORY_EVENT_DEFAULT_LIMIT);
   if (!Number.isInteger(limit) || limit < 1) {
@@ -5163,7 +5183,7 @@ function buildRunTerminationItems(runRows) {
 async function handleGetRun(req, res, ctx, runId) {
   const session = await requireSession(req, ctx);
   if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(runId ?? '')) {
-    throw new HttpError(404, 'not_found', 'run not found');
+    throw new HttpError(404, 'not_found', '运行不存在', { en: 'run not found' });
   }
   const r = await ctx.pool.query(
     `SELECT r.id, r.session_id, r.status, r.termination, r.usage, r.error, r.cancel_requested_at,
@@ -5173,7 +5193,7 @@ async function handleGetRun(req, res, ctx, runId) {
     [runId, session.user.id],
   );
   const row = r.rows?.[0];
-  if (!row) throw new HttpError(404, 'not_found', 'run not found');
+  if (!row) throw new HttpError(404, 'not_found', '运行不存在', { en: 'run not found' });
   return sendJson(res, 200, {
     run: {
       id: row.id, session_id: row.session_id, status: row.status,
@@ -5724,7 +5744,11 @@ async function handleLoginEmailCode(req, res, ctx) {
     const message = result.reason === 'too_many_attempts'
       ? '验证码尝试次数已用尽，请重新登录获取新验证码'
       : '验证码错误或已失效';
-    throw new HttpError(401, 'email_code_invalid', message);
+    // #1031：这两句也是用户面文案，en 腿不能缺（此前只有中文 ⇒ locale=en 直出中文）。
+    const en = result.reason === 'too_many_attempts'
+      ? 'The verification code has been attempted too many times; log in again to get a new code'
+      : 'The verification code is incorrect or has expired';
+    throw new HttpError(401, 'email_code_invalid', message, { en });
   }
 
   const consumedUserId = await auth.consumePendingToken(pool, pendingToken);
@@ -6323,10 +6347,10 @@ async function requireSession(req, ctx) {
   const cookieToken = getCookie(req, ctx.config.cookie.name);
   const bearer = getBearerToken(req);
   if (!cookieToken && !bearer.present) {
-    throw new HttpError(401, 'unauthorized', 'unauthorized');
+    throw new HttpError(401, 'unauthorized', '未认证', { en: 'unauthorized' });
   }
   const session = await resolveSession(req, ctx);
-  if (!session) throw new HttpError(401, 'unauthorized', 'unauthorized');
+  if (!session) throw new HttpError(401, 'unauthorized', '未认证', { en: 'unauthorized' });
   return session;
 }
 
@@ -6401,7 +6425,7 @@ async function handleForwardAuth(req, res, ctx) {
     // #241：deny 也带 CORS 头（状态码与错误信封不变）。落点在 portal：实测 Traefik v3.7.13
     // 会把 auth 子响应的头透给客户端，所以无需在边缘再加 cors 中间件（避免与上游应用自带的
     // ACAO 重复，那会让浏览器报「multiple values」而打断本已正常的带凭据请求）。
-    return sendJson(res, result.status, errorBody(result.code, result.message), corsDenyHeaders(origin));
+    return sendJson(res, result.status, errorBody(result.code, denyMessage(result, req)), corsDenyHeaders(origin));
   }
 
   // 放行 → allocated→active 幂等升级（fde-platform §8.6）；不写 route outbox、不重发路由。
@@ -6550,7 +6574,7 @@ async function handlePreviewTicket(req, res, ctx, portId) {
   });
   if (result.error) {
     const { status, code } = result.error;
-    throw new HttpError(status, code, code === 'not_found' ? 'not found' : code);
+    throw new HttpError(status, code, code === 'not_found' ? '不存在' : code, { en: code === 'not_found' ? 'not found' : code });
   }
 
   // 记录本次成功签发（作为限流计数），防单用户短时刷 ticket。
@@ -6595,19 +6619,19 @@ async function handleBatchPreviewTickets(req, res, ctx) {
 
   // ① 形状校验（零 SQL）：可选字段；给了就必须是非空、无重复、合法的 UUID 字符串数组，且不超过上限。
   //    `details.field` 恒为 `allocation_ids`（前端按 field 定位输入，不解析文案）。
-  const invalid = (message) => new HttpError(400, 'validation_failed', message, { details: { field: 'allocation_ids' } });
+  const invalid = (message, en) => new HttpError(400, 'validation_failed', message, { details: { field: 'allocation_ids' }, en });
   let requestedIds = null;
   if (rawIds !== undefined && rawIds !== null) {
-    if (!Array.isArray(rawIds)) throw invalid('allocation_ids 必须是字符串数组');
-    if (rawIds.length === 0) throw invalid('allocation_ids 不能为空数组（不传该字段表示「本 FDE 全部活行」）');
+    if (!Array.isArray(rawIds)) throw invalid('allocation_ids 必须是字符串数组', 'allocation_ids must be an array of strings');
+    if (rawIds.length === 0) throw invalid('allocation_ids 不能为空数组（不传该字段表示「本 FDE 全部活行」）', 'allocation_ids must not be an empty array (omit the field to mean every live row of this FDE)');
     if (rawIds.length > PREVIEW_PORT_COUNT) {
-      throw invalid(`一次最多签发 ${PREVIEW_PORT_COUNT} 张预览票（收到 ${rawIds.length} 个 allocation_ids）`);
+      throw invalid(`一次最多签发 ${PREVIEW_PORT_COUNT} 张预览票（收到 ${rawIds.length} 个 allocation_ids）`, `at most ${PREVIEW_PORT_COUNT} preview tickets per request (received ${rawIds.length} allocation_ids)`);
     }
     requestedIds = rawIds.map((raw) => {
-      if (typeof raw !== 'string' || !UUID_RE.test(raw.toLowerCase())) throw invalid('allocation_ids 的每一项都必须是 allocation UUID');
+      if (typeof raw !== 'string' || !UUID_RE.test(raw.toLowerCase())) throw invalid('allocation_ids 的每一项都必须是 allocation UUID', 'every item of allocation_ids must be an allocation UUID');
       return raw.toLowerCase();
     });
-    if (new Set(requestedIds).size !== requestedIds.length) throw invalid('allocation_ids 不允许重复（同一行签两张票只会浪费一张）');
+    if (new Set(requestedIds).size !== requestedIds.length) throw invalid('allocation_ids 不允许重复（同一行签两张票只会浪费一张）', 'allocation_ids must not contain duplicates (two tickets for the same row just waste one)');
   }
 
   // ② 解析目标行（一次 SELECT，**零签发**）：显式 id 走归属校验；不给则取本 FDE 全部活行（port ASC）。
@@ -6625,14 +6649,14 @@ async function handleBatchPreviewTickets(req, res, ctx) {
     });
     if (rejected) {
       // 不区分「不存在 / 已释放 / 别人的」：三种都回同一句（否则就成了存在性探针）。
-      throw new HttpError(404, 'not_found', 'not found');
+      throw new HttpError(404, 'not_found', '不存在', { en: 'not found' });
     }
     targets = requestedIds.map((id) => byId.get(id));
   } else {
     targets = await portalloc.listFdePreviewPorts(ctx.pool, { fdeId: session.user.id });
     if (targets.length > PREVIEW_PORT_COUNT) {
       // 平台不变式是一块 = `PREVIEW_PORT_COUNT` 行；活行超上限（历史遗留）只能显式分批签。
-      throw invalid(`本 FDE 的活行有 ${targets.length} 条，超过一次上限 ${PREVIEW_PORT_COUNT}：请显式传 allocation_ids 分批签`);
+      throw invalid(`本 FDE 的活行有 ${targets.length} 条，超过一次上限 ${PREVIEW_PORT_COUNT}：请显式传 allocation_ids 分批签`, `this FDE has ${targets.length} live rows, above the per-request limit of ${PREVIEW_PORT_COUNT}: pass allocation_ids explicitly to issue them in batches`);
     }
   }
   // 没有可签的行（admin 无 FDE / 尚未分段）：201 + 空列表（与 GET /api/me/ports 的「空列表不是 404」同口径），
@@ -6675,7 +6699,7 @@ async function handleBatchPreviewTickets(req, res, ctx) {
       });
       if (result.error) {
         const { status, code } = result.error;
-        throw new HttpError(status, code, code === 'not_found' ? 'not found' : code);
+        throw new HttpError(status, code, code === 'not_found' ? '不存在' : code, { en: code === 'not_found' ? 'not found' : code });
       }
       ctx.previewTicketLimiter.recordFailure(rlKey);
       issued.push({ target, result });
@@ -7058,13 +7082,13 @@ async function handleInternal(req, res, ctx, url) {
 
   // SSE 下行通道（§9.12）
   if (pathname === '/api/internal/stream') {
-    if (req.method !== 'GET') throw new HttpError(405, 'method_not_allowed', 'method not allowed');
+    if (req.method !== 'GET') throw methodNotAllowed();
     return handleInternalStream(req, res, ctx, identity);
   }
 
   // U1 claim（长轮询，§9.3）
   if (pathname === '/api/internal/claim') {
-    if (req.method !== 'POST') throw new HttpError(405, 'method_not_allowed', 'method not allowed');
+    if (req.method !== 'POST') throw methodNotAllowed();
     requireJson(req);
     const body = await readJsonBody(req);
     const capacity = body.capacity ?? 1;
@@ -7110,7 +7134,7 @@ async function handleInternal(req, res, ctx, url) {
   //   ② 审计只记 server / 槽位名，绝不记值；
   //   ③ 响应不缓存（no-store），避免中间层留存。
   if (pathname === '/api/internal/mcp/servers') {
-    if (req.method !== 'GET') throw new HttpError(405, 'method_not_allowed', 'method not allowed');
+    if (req.method !== 'GET') throw methodNotAllowed();
     // ⚠ `fde_name` 在 `identity.container` 上，**不在** `identity.user` 上（真机 e2e 抓到的）：
     // 写成 `user.fde_name` ⇒ 恒 undefined ⇒ 早退空清单 ⇒ 症状是「装了 MCP 但 run 里 declared=1
     // registered=0 missing=1」，而 portal 侧一切正常（没有任何报错）。
@@ -7145,7 +7169,7 @@ async function handleInternal(req, res, ctx, url) {
   // 而拿到凭据就等于拿到“能直连那堆内网”的能力——而“不直连私网”正是要保的边界。
   // 所以这里只给三样：入口（本端点）、卡尺（下面三条授权判据）、账（两条审计）。
   if (pathname === '/api/internal/mcp/hub/call') {
-    if (req.method !== 'POST') throw new HttpError(405, 'method_not_allowed', 'method not allowed');
+    if (req.method !== 'POST') throw methodNotAllowed();
     requireJson(req);
     const body = await readJsonBody(req);
     const slug = typeof body?.slug === 'string' ? body.slug : '';
@@ -7223,7 +7247,7 @@ async function handleInternal(req, res, ctx, url) {
     }
   }
   if (pathname === '/api/internal/mcp/tools-cache') {
-    if (req.method !== 'POST') throw new HttpError(405, 'method_not_allowed', 'method not allowed');
+    if (req.method !== 'POST') throw methodNotAllowed();
     requireJson(req);
     const body = await readJsonBody(req);
     const slug = typeof body?.slug === 'string' ? body.slug : '';
@@ -7234,7 +7258,7 @@ async function handleInternal(req, res, ctx, url) {
     return sendJson(res, 200, out);
   }
   if (pathname === '/api/internal/heartbeat') {
-    if (req.method !== 'POST') throw new HttpError(405, 'method_not_allowed', 'method not allowed');
+    if (req.method !== 'POST') throw methodNotAllowed();
     requireJson(req);
     const body = await readJsonBody(req);
     // issue #289：把 serve 进程的 llmGateway 单例透传给心跳对账；必须传 ctx.llmGateway 本身，
@@ -7246,7 +7270,7 @@ async function handleInternal(req, res, ctx, url) {
   // U11 approval 结果轮询兜底（§9.10）
   const approvalMatch = pathname.match(/^\/api\/internal\/approvals\/([^/]+)$/);
   if (approvalMatch) {
-    if (req.method !== 'GET') throw new HttpError(405, 'method_not_allowed', 'method not allowed');
+    if (req.method !== 'GET') throw methodNotAllowed();
     const approvalId = decodeURIComponent(approvalMatch[1]);
     const result = await internal.getApproval(ctx.pool, { container, user, approvalId, claimToken: claimTokenHeader(req) });
     return sendJson(res, 200, result);
@@ -7267,7 +7291,7 @@ async function handleInternal(req, res, ctx, url) {
     const base = { container, user, key, claimToken, writerRunId };
 
     if (sub === '') {
-      if (req.method !== 'GET') throw new HttpError(405, 'method_not_allowed', 'method not allowed');
+      if (req.method !== 'GET') throw methodNotAllowed();
       const limit = Number(url.searchParams.get('limit') || 10000);
       // issue #338：游标是**不透明串** `<round>:<append_seq>`（真 keyset 断点），必须**原样透传**——
       // 旧代码 `Number(...)` 会把 `"1:1070"` 变成 `NaN` ⇒ 第二页从「从头」重读 ⇒ agentd 的分页循环
@@ -7282,7 +7306,7 @@ async function handleInternal(req, res, ctx, url) {
     }
     const sessionRoundMatch = sub.match(/^\/rounds\/(\d+)$/);
     if (sessionRoundMatch) {
-      if (req.method !== 'PUT') throw new HttpError(405, 'method_not_allowed', 'method not allowed');
+      if (req.method !== 'PUT') throw methodNotAllowed();
       requireJson(req);
       const body = await readJsonBody(req, INTERNAL_ROUND_LIMIT);
       const result = await internal.putSessionRound(ctx.pool, { ...base, round: Number(sessionRoundMatch[1]), body });
@@ -7292,7 +7316,7 @@ async function handleInternal(req, res, ctx, url) {
     //   issue #640 删除：erix-agent 0.33.0 不再读写 run snapshot ⇒ 落到本分支末尾的 **404 `not_found`**
     //   （不是 405：路径本身已不存在，旧 agentd 打过来要当「端点没了」而非「方法不对」）。
     if (sub === '/runstate/status') {
-      if (req.method !== 'GET') throw new HttpError(405, 'method_not_allowed', 'method not allowed');
+      if (req.method !== 'GET') throw methodNotAllowed();
       const result = await internal.loadSessionRunStateStatus(ctx.pool, base);
       if (result === null) {
         res.writeHead(204);
@@ -7323,7 +7347,7 @@ async function handleInternal(req, res, ctx, url) {
         const result = await internal.clearSessionRecoveryRows(ctx.pool, base);
         return sendJson(res, 200, result); // {cleared:true|false}
       }
-      throw new HttpError(405, 'method_not_allowed', 'method not allowed');
+      throw methodNotAllowed();
     }
     if (sub === '/runstate') {
       if (req.method === 'PUT') {
@@ -7341,7 +7365,7 @@ async function handleInternal(req, res, ctx, url) {
         }
         return sendJson(res, 200, result);
       }
-      throw new HttpError(405, 'method_not_allowed', 'method not allowed');
+      throw methodNotAllowed();
     }
     return sendJson(res, 404, errorBody('not_found', 'not found'));
   }
@@ -7354,7 +7378,7 @@ async function handleInternal(req, res, ctx, url) {
     const claimToken = claimTokenHeader(req);
 
     if (sub === '/state') {
-      if (req.method !== 'PUT') throw new HttpError(405, 'method_not_allowed', 'method not allowed');
+      if (req.method !== 'PUT') throw methodNotAllowed();
       requireJson(req);
       const body = await readJsonBody(req);
       // #322 真机取证：`config` 必须下传 —— 自动改名要在 portal 侧调网关，网关地址只有 ctx.config 里那份
@@ -7363,14 +7387,14 @@ async function handleInternal(req, res, ctx, url) {
       return sendJson(res, 200, result);
     }
     if (sub === '/events') {
-      if (req.method !== 'POST') throw new HttpError(405, 'method_not_allowed', 'method not allowed');
+      if (req.method !== 'POST') throw methodNotAllowed();
       requireJson(req);
       const body = await readJsonBody(req, INTERNAL_EVENTS_LIMIT);
       const result = await internal.postEvents(ctx.pool, { container, user, runId, claimToken, body });
       return sendJson(res, 200, result);
     }
     if (sub === '/release') {
-      if (req.method !== 'POST') throw new HttpError(405, 'method_not_allowed', 'method not allowed');
+      if (req.method !== 'POST') throw methodNotAllowed();
       requireJson(req);
       const body = await readJsonBody(req);
       const result = await internal.releaseRun(ctx.pool, { container, user, runId, claimToken, body });
@@ -7379,7 +7403,7 @@ async function handleInternal(req, res, ctx, url) {
     // ⚠ 旧 U8/U9（`PUT /runs/:id/checkpoint` 与 `GET /runs/:id/checkpoint/latest`）已随 issue #640 删除
     //   （run snapshot 整条竖切退役）⇒ 两个路径现在落到本函数末尾的 **404 `not_found`**，不是 405/500。
     if (sub === '/runstate/status') {
-      if (req.method !== 'GET') throw new HttpError(405, 'method_not_allowed', 'method not allowed');
+      if (req.method !== 'GET') throw methodNotAllowed();
       const result = await internal.loadRunStateStatus(ctx.pool, { container, user, runId, claimToken });
       if (result === null) {
         res.writeHead(204);
@@ -7404,17 +7428,17 @@ async function handleInternal(req, res, ctx, url) {
         }
         return sendJson(res, 200, result);
       }
-      throw new HttpError(405, 'method_not_allowed', 'method not allowed');
+      throw methodNotAllowed();
     }
     if (sub === '/transcript') {
-      if (req.method !== 'GET') throw new HttpError(405, 'method_not_allowed', 'method not allowed');
+      if (req.method !== 'GET') throw methodNotAllowed();
       const limit = Number(url.searchParams.get('limit') || 10000);
       const cursor = url.searchParams.get('cursor') ? Number(url.searchParams.get('cursor')) : null;
       const result = await internal.getTranscript(ctx.pool, { container, user, runId, claimToken, limit, cursor });
       return sendJson(res, 200, result);
     }
     if (sub === '/transcript/recall') {
-      if (req.method !== 'GET') throw new HttpError(405, 'method_not_allowed', 'method not allowed');
+      if (req.method !== 'GET') throw methodNotAllowed();
       const fromRound = Number(url.searchParams.get('from_round') ?? 0);
       const toRoundRaw = url.searchParams.get('to_round');
       const toRound = toRoundRaw === null ? null : Number(toRoundRaw);
@@ -7424,7 +7448,7 @@ async function handleInternal(req, res, ctx, url) {
     }
     if (sub === '/artifact') {
       // U13（issue #64 R1）：run 终态产物 bundle 上传。终态后租约已释放 → 仅容器 token + 属主校验。
-      if (req.method !== 'PUT') throw new HttpError(405, 'method_not_allowed', 'method not allowed');
+      if (req.method !== 'PUT') throw methodNotAllowed();
       const maxBytes = ctx.config.artifactMaxBytes ?? 20 * 1024 * 1024;
       // +1 余量：恰好超限的请求也能给出 413 而非连接截断。
       const data = await readRawBody(req, maxBytes + 1);
@@ -7442,7 +7466,7 @@ async function handleInternal(req, res, ctx, url) {
       return sendJson(res, 200, result);
     }
     if (sub === '/approvals') {
-      if (req.method !== 'POST') throw new HttpError(405, 'method_not_allowed', 'method not allowed');
+      if (req.method !== 'POST') throw methodNotAllowed();
       requireJson(req);
       const body = await readJsonBody(req);
       const result = await internal.createApproval(ctx.pool, { container, user, runId, claimToken, body });
@@ -7451,7 +7475,7 @@ async function handleInternal(req, res, ctx, url) {
 
     const roundMatch = sub.match(/^\/transcript\/rounds\/(\d+)$/);
     if (roundMatch) {
-      if (req.method !== 'PUT') throw new HttpError(405, 'method_not_allowed', 'method not allowed');
+      if (req.method !== 'PUT') throw methodNotAllowed();
       requireJson(req);
       const body = await readJsonBody(req, INTERNAL_ROUND_LIMIT);
       const round = Number(roundMatch[1]);
@@ -7485,14 +7509,14 @@ function handleInternalStream(req, res, ctx, identity) {
 
 async function serveStatic(req, res, ctx, url) {
   if (req.method !== 'GET' && req.method !== 'HEAD') {
-    throw new HttpError(405, 'method_not_allowed', 'method not allowed');
+    throw methodNotAllowed();
   }
   const staticRoot = path.resolve(ctx.config.staticDir);
   let rel;
   try {
     rel = decodeURIComponent(url.pathname);
   } catch {
-    throw new HttpError(400, 'validation_failed', 'invalid path');
+    throw new HttpError(400, 'validation_failed', '路径不合法', { en: 'invalid path' });
   }
   // issue #61 P2 翻转：/ 服务 Vue SPA——dist 由 Docker 多阶段构建注入 staticDir/app/
   //（vite base '/'，产物引用 /assets/*，故 /assets/ 前缀映射到注入目录；hash 路由承担子路径，

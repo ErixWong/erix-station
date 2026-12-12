@@ -1092,8 +1092,10 @@ test('forward-auth fail-closed：无预览凭证 403 / 未知 host 404（可操�
     // #57：404 文案换成可操作提示（错误码不变）。
     const unknownBody = await unknown.json();
     assert.equal(unknownBody.error.code, 'not_found');
-    assert.match(unknownBody.error.message, /preview host not found/);
-    assert.match(unknownBody.error.message, /unassigned preview domain or stale bookmark/);
+    // #1031：`message` 现在是中文原文，英文可操作提示改由 `en` 对承载；两条腿都钉
+    // （只钉一条的话，删掉另一条也照样绿）。本请求不带任何语言线索 ⇒ 默认 zh-CN。
+    assert.match(unknownBody.error.message, /预览地址不存在/);
+    assert.match(unknownBody.error.message, /未分配的预览域名/);
 
     const nocred = await fetch(`${s.base}/api/forward-auth`, { headers: { 'x-forwarded-host': 'alice-p-4016.fde.erix.vip' } });
     assert.equal(nocred.status, 403);

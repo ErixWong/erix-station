@@ -421,7 +421,11 @@ export function generateTraefikConfig({
   // #241：authRequestHeaders 是**白名单**——列出的头原样转发进 auth 子请求，其余全丢。
   // Origin / Access-Control-Request-Method 必须在列：前者是 portal 在 deny 响应里回显 ACAO 的
   // 唯一来源，后者是它识别 CORS 预检（免凭证）的唯一依据（缺一个则 #241 对应一半默默失效）。
-  lines.push('        authRequestHeaders: [X-Forwarded-Host, X-Forwarded-Uri, X-Forwarded-Method, X-Forwarded-Proto, Cookie, Origin, Access-Control-Request-Method]');
+  // #1031：`Accept-Language` 也在列。理由：预览 host 的 deny 响应（未分配域名 / 票无效 / 已释放…）
+  // 是**用户在浏览器里直接看到的**，文案要按读者语言出；而 auth 子请求只拿得到白名单里的头
+  // ⇒ 不列它，`resolveRequestLocale` 就只剩 `Cookie: locale` 一条腿（没设过语言的用户恒落回中文）。
+  // 它不带任何凭据，加进白名单不扩大信任面。
+  lines.push('        authRequestHeaders: [X-Forwarded-Host, X-Forwarded-Uri, X-Forwarded-Method, X-Forwarded-Proto, Cookie, Origin, Access-Control-Request-Method, Accept-Language]');
   lines.push('        authResponseHeaders: [X-Auth-User]');
   lines.push('    strip-cookie:');
   lines.push('      headers:');

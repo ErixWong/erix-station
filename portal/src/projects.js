@@ -62,11 +62,14 @@ function deriveFdeNameMaxLen(re, { probeChar = 'a', hardCap = 512 } = {}) {
 }
 
 export class ProjectError extends Error {
-  constructor(code, message, { httpStatus = 400, details } = {}) {
+  constructor(code, message, { httpStatus = 400, details, en } = {}) {
     super(message);
     this.code = code;
     this.httpStatus = httpStatus;
     this.details = details;
+    // issue #1031：可选英文对（同 SessionError/DirError/HttpError 口径）。`super(message)` 仍传中文原文，
+    // http.js 的 pickMessage 按 locale 读 `err.en`，缺省照旧出中文——错误体形状与 message 一字不动。
+    this.en = en;
   }
 }
 
@@ -278,7 +281,7 @@ export async function getProject(pool, { userId, projectId }) {
        FROM projects WHERE id = $1 AND user_id = $2 AND deleted_at IS NULL`,
     [projectId, userId],
   );
-  if (r.rows.length === 0) throw new ProjectError('not_found', 'not found', { httpStatus: 404 });
+  if (r.rows.length === 0) throw new ProjectError('not_found', '不存在', { httpStatus: 404, en: 'not found' });
   // P5：port_allocations.project_id 已随注册制退役（迁移 0008 DROP）——项目维度端口视图不再可推导，
   // 只读留档端点仅回项目本体；FDE 级实时分配见物化产物 ~/.erix/ports.json。
   return { project: toProject(r.rows[0]), ports: [] };

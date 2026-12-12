@@ -90,8 +90,11 @@ async function hit(base, { method, p, cookie, ct = 'application/json', body }) {
 }
 
 /**
- * 8 类最常撞的 http.js 抛错。每类给出一个「造请求」的工厂（接 base/cookie，locale 腿由外部拼），
+ * 12 类最常撞的 http.js 抛错。每类给出一个「造请求」的工厂（接 base/cookie，locale 腿由外部拼），
  * 以及期望的 zh / en 文案（逐字，抄自抛出点）。`withCookie` 标记该路由需带管理员会话 cookie。
+ *
+ * #1031 第3片新增后 4 类：那批「原本纯英文、没 `en` 对」的抛点收进双语机制后的英文腿钉子
+ * （405 单一出口 `methodNotAllowed()` / 401 / 413 / 404 会话不存在）——只改中文侧不算接上双语。
  */
 const CASES = [
   {
@@ -150,9 +153,38 @@ const CASES = [
     zh: 'to 必须是有效邮箱地址',
     en: 'to must be a valid email address',
   },
+  // ---- 以下为 #1031 第3片（用户面文案双语）新增：每类的 en 腿就是「`en` 对真接上了」的判据 ----
+  {
+    name: '405 单一出口 methodNotAllowed()（原 63 处手抄样板收在一处）',
+    withCookie: true,
+    req: (base, cookie) => ({ method: 'GET', p: '/api/me/password', cookie }),
+    zh: '请求方法不被允许',
+    en: 'method not allowed',
+  },
+  {
+    name: '401 未认证：登出没带会话 cookie',
+    withCookie: false,
+    req: () => ({ method: 'POST', p: '/api/auth/logout', body: {} }),
+    zh: '未认证',
+    en: 'unauthorized',
+  },
+  {
+    name: '413 请求体过大（默认 JSON body 上限 64 KiB）',
+    withCookie: false,
+    req: () => ({ method: 'POST', p: '/api/auth/login', body: JSON.stringify({ login: 'x', password: 'y'.repeat(70 * 1024) }) }),
+    zh: '请求体过大',
+    en: 'request body too large',
+  },
+  {
+    name: '404 会话不存在：GET /api/sessions/<uuid>（fake pool 无此行）',
+    withCookie: true,
+    req: (base, cookie) => ({ method: 'GET', p: '/api/sessions/9b2f8f6e-0000-4000-8000-000000000009', cookie }),
+    zh: '会话不存在',
+    en: 'session not found',
+  },
 ];
 
-test('http.js 报错文案：locale=en 出英文逐字、缺省出中文逐字（8 类各两腿）', async () => {
+test('http.js 报错文案：locale=en 出英文逐字、缺省出中文逐字（12 类各两腿）', async () => {
   const { base, cookie, close } = await startServer();
   try {
     for (const c of CASES) {
@@ -230,4 +262,98 @@ test('login-email-code 与 idempotency 的内部断言（RangeError/Error/TypeEr
 
   // 结论：http.js catch 中这三类都落最后兜底，兜底现按语言挑 sendJson(res, 500, errorBody('internal', locale === 'en' ? 'internal error' : '服务器内部错误'))，
   // 中文断言文案永远不会出现在客户端响应体里，无需补 en。
+});
+
+// ---------------------------------------------------------------------------
+// #1031 返修：预览 host 的 deny 文案（`preview.js#deny` → `http.js#denyMessage`）
+//
+// 为什么单独一条：deny 的结果**不经** `pickMessage`（那是 Error 的口），走的是
+// `errorBody(result.code, result.message)` 直写。所以它的语言选择是另一条代码路径，
+// 上面 CASES 那套（都经 pickMessage）覆盖不到它。
+// 预览 host 的 deny 是**用户面**：用户在浏览器里直接打开 `<fde>-p-<port>.<域名>` 看到的就是它。
+// ---------------------------------------------------------------------------
+
+/** 只有 forward-auth 需要的最小池：一条 allocated 的 port_allocation + 审计槽。 */
+class ForwardAuthPool extends FakePool {
+  constructor() {
+    super({ users: [] });
+  }
+
+  async query(sql, params = []) {
+    if (sql.includes('INSERT INTO audit_log')) return { rows: [] };
+    if (sql.includes('FROM port_allocations a')) {
+      return {
+        rows: [{
+          id: 'pa1', fde_id: 'u1', state: 'allocated', exposure: 'private',
+          hostname: 'alice-p-4100.fde.erix.vip', fde_name: 'alice', user_status: 'active',
+        }],
+      };
+    }
+    return super.query(sql, params);
+  }
+}
+
+async function startForwardAuthServer() {
+  const staticDir = trackTmp(fs.mkdtempSync(path.join(os.tmpdir(), 'station-http-msg-static-')));
+  const config = {
+    cookie: cookieSettings('dev-msg-fa', 604800),
+    sessionTtlSeconds: 604800, sessionRenewIntervalSeconds: 3600,
+    loginRateLimit: { maxFailures: 100, windowMs: 60_000, blockMs: 60_000, maxEntries: 10000 },
+    totpRateLimit: { maxFailures: 100, windowMs: 60_000, blockMs: 60_000, perTokenMaxFailures: 100, maxEntries: 10000 },
+    kdfConcurrency: 2, kdfQueueLimit: 100, kdfQueueTimeoutMs: 30000,
+    maxLoginLength: 128, maxPasswordLength: 256,
+    totp: { issuer: 'erix-station-test', digits: 6, period: 30, window: 1 },
+    dockerHost: 'tcp://127.0.0.1:1', staticDir,
+  };
+  const server = createServer({
+    pool: new ForwardAuthPool(), config, docker: null,
+    llmGateway: { async listCredentials() { return { credentials: [] }; }, async listModels() { return { data: [] }; } },
+    log: { error: () => {}, warn: () => {}, log: () => {} },
+  });
+  await new Promise((res) => server.listen(0, '127.0.0.1', res));
+  return { base: `http://127.0.0.1:${server.address().port}`, close: () => new Promise((res) => server.close(res)) };
+}
+
+async function hitForwardAuth(base, headers) {
+  const res = await fetch(`${base}/api/forward-auth`, {
+    method: 'POST',
+    headers: {
+      'x-forwarded-host': 'alice-p-4100.fde.erix.vip',
+      'x-forwarded-uri': '/',
+      'x-forwarded-method': 'GET',
+      'x-forwarded-proto': 'https',
+      ...headers,
+    },
+  });
+  return { status: res.status, error: (await res.json())?.error };
+}
+
+test('#1031 预览 deny 双语：无票访问 ⇒ 中文腿（默认）与英文腿（Cookie: locale=en）逐字各自成立', async () => {
+  const s = await startForwardAuthServer();
+  try {
+    // 中文腿：不带任何语言线索 ⇒ DEFAULT_LOCALE(zh-CN)，中文原文。
+    const zh = await hitForwardAuth(s.base, {});
+    assert.equal(zh.status, 403);
+    assert.equal(zh.error.code, 'preview_ticket_required', '错误码不变（形状不动）');
+    assert.equal(zh.error.message, '需要预览票才能访问', '中文腿逐字');
+    assert.equal('en' in zh.error, false, '`en` 不许外泄到错误体');
+
+    // 英文腿：`Cookie: locale=en`。
+    const en = await hitForwardAuth(s.base, { cookie: 'locale=en' });
+    assert.equal(en.status, 403);
+    assert.equal(en.error.code, 'preview_ticket_required');
+    assert.equal(en.error.message, 'preview ticket required', '英文腿逐字');
+
+    // 第二根腿：`Accept-Language`（没设过 locale cookie 的用户走这条；它靠 routes.js 的
+    // `authRequestHeaders` 白名单被转发进来——白名单缺它这条就会恒落回中文）。
+    // ⚠ 本腿证明的**只有**「portal 收到 Accept-Language 时会选英文」这一层。真机上它成不成立还取决于
+    //   运行中的 Traefik 是否加载了含该头的配置（`routes.test.js` 只证明生成器会写出它）——
+    //   那一段需要真机 e2e，不在本单覆盖内。别把这条绿当成「真机通了」。
+    const byHeader = await hitForwardAuth(s.base, { 'accept-language': 'en-US,en;q=0.9' });
+    assert.equal(byHeader.status, 403, '状态码不变（只是文案换语言）');
+    assert.equal(byHeader.error.code, 'preview_ticket_required', '错误码不变');
+    assert.equal(byHeader.error.message, 'preview ticket required', 'Accept-Language 腿');
+  } finally {
+    await s.close();
+  }
 });

@@ -112,9 +112,12 @@ async function hit(base, { method, p, cookie, ct = 'application/json', body }) {
 }
 
 /**
- * 8 类真能到达的抛出点（会话 4 + 目录 4）。`cookieOf(s)` 给出该用例要带的**基线会话 cookie**
+ * 12 类真能到达的抛出点（会话 5 + 目录 7）。`cookieOf(s)` 给出该用例要带的**基线会话 cookie**
  * （会话面走 alice、`userSpaceRoot/fde_name 缺失` 走 root）；locale 腿由测试外层拼。
  * zh/en 逐字抄自抛出点。`withDetails` 标记该用例错误体是否本就带 `details`（供键集合钉子复用）。
+ *
+ * #1031 第3片新增后 4 类：会话不存在、`directory not found`、`path not found`、`file not found`——
+ * 后三条验的是 `notFoundDirError` 的 hint→中文词映射（path/directory/file 每一个都要腿）。
  */
 const CASES = [
   {
@@ -173,9 +176,38 @@ const CASES = [
     zh: '目标文件已存在',
     en: 'the target file already exists',
   },
+  // ---- 以下为 #1031 第3片（用户面文案双语）新增：en 腿就是「`en` 对真接上了」的判据 ----
+  {
+    name: '会话·发消息：会话不存在（sessions.js 五处同文案已全部双语）',
+    cookieOf: (s) => s.fdeCookie,
+    req: (cookie) => ({ method: 'POST', p: `/api/sessions/${SOME_UUID}/messages`, cookie, body: { content: 'x' } }),
+    zh: '会话不存在',
+    en: 'session not found',
+  },
+  {
+    name: '目录·文件树：cwd 目录不存在（hint=directory → 目录）',
+    cookieOf: (s) => s.fdeCookie,
+    req: (cookie) => ({ method: 'GET', p: '/api/files/tree?cwd=~/projects/nosuchdir&path=.', cookie, ct: null }),
+    zh: '目录不存在',
+    en: 'directory not found',
+  },
+  {
+    name: '目录·文件树：path 段不存在（hint=path → 路径，模板串已收进 notFoundDirError）',
+    cookieOf: (s) => s.fdeCookie,
+    req: (cookie) => ({ method: 'GET', p: '/api/files/tree?cwd=~/projects/demo&path=nope', cookie, ct: null }),
+    zh: '路径不存在',
+    en: 'path not found',
+  },
+  {
+    name: '文件预览：目标文件不存在（hint=file → 文件，映射表的第三个词）',
+    cookieOf: (s) => s.fdeCookie,
+    req: (cookie) => ({ method: 'GET', p: '/api/file?cwd=~/projects/demo&path=nofile.txt', cookie, ct: null }),
+    zh: '文件不存在',
+    en: 'file not found',
+  },
 ];
 
-test('会话/目录报错文案：locale=en 出英文逐字、缺省出中文逐字（8 类各两腿）', async () => {
+test('会话/目录报错文案：locale=en 出英文逐字、缺省出中文逐字（12 类各两腿）', async () => {
   const s = await startServer();
   try {
     for (const c of CASES) {

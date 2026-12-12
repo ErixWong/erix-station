@@ -47,8 +47,19 @@ export function stripPreviewTicket(uri) {
   return `${pathPart}?${kept.join('&')}`;
 }
 
+/**
+ * deny 信封。`message` 是**中文原文**，`en` 是可选的英文对（#1031：与 `HttpError`/`SessionError`/
+ * `DirError` 同一口径）。为什么要有它：deny 的结果由 `http.js#handleForwardAuth` 用
+ * `errorBody(result.code, result.message)` 直写进响应——那条路**不经** `pickMessage`，
+ * 所以只在这里给中文、不给英文对的话，`locale=en` 的用户会收到中文；反过来（此前）只给英文，
+ * 中文用户就收到英文。两种都是漏。
+ * 预览 host 的 deny 是**用户面**：用户在浏览器里直接打开 `<fde>-p-<port>.<域名>` 看到的就是它。
+ */
 function deny(status, code, message, extra = {}) {
-  return { outcome: 'deny', status, code, message, ...extra };
+  const { en, ...rest } = extra;
+  const out = { outcome: 'deny', status, code, message, ...rest };
+  if (typeof en === 'string' && en !== '') out.en = en;
+  return out;
 }
 
 function allow(allocation, extra = {}) {
@@ -75,10 +86,10 @@ function redirect(allocation, extra = {}) {
 async function checkExposure(pool, allocation, subjectId) {
   const r = await pool.query(`SELECT id, role, status FROM users WHERE id = $1`, [subjectId]);
   const u = r.rows?.[0];
-  if (!u || u.status !== 'active') return deny(403, 'forbidden', 'forbidden');
+  if (!u || u.status !== 'active') return deny(403, 'forbidden', '无权访问', { en: 'forbidden' });
   if (allocation.exposure === 'private') {
     if (u.role === 'admin' || u.id === allocation.fde_id) return null;
-    return deny(403, 'forbidden', 'forbidden');
+    return deny(403, 'forbidden', '无权访问', { en: 'forbidden' });
   }
   // org-visible（public 已在入口短路）：任意 active 用户。
   return null;
@@ -137,12 +148,12 @@ async function handleTicket(pool, config, {
   const g = r.rows?.[0];
   const audit = { allocation, subjectId: g?.user_id ?? null, issuerId: g?.issuer_id ?? null, grantId: g?.id ?? null, grantKind: 'ticket' };
 
-  if (!g) return deny(401, 'preview_ticket_invalid', 'preview ticket invalid', audit);
+  if (!g) return deny(401, 'preview_ticket_invalid', '预览票无效', { ...audit, en: 'preview ticket invalid' });
   // F13：跨 hostname 重放必须 403 preview_ticket_mismatch——先于安全重放分支（防已消费 ticket 用派生 session 打到别的 allocation）。
   if (g.allocation_id !== allocation.id) {
-    return deny(403, 'preview_ticket_mismatch', 'preview ticket does not match allocation', audit);
+    return deny(403, 'preview_ticket_mismatch', '预览票与目标端口不匹配', { ...audit, en: 'preview ticket does not match allocation' });
   }
-  if (g.state === 'revoked') return deny(403, 'preview_ticket_revoked', 'preview ticket revoked', audit);
+  if (g.state === 'revoked') return deny(403, 'preview_ticket_revoked', '预览票已撤销', { ...audit, en: 'preview ticket revoked' });
   if (g.state === 'used') {
     // 响应丢失后的安全重放：有活跃派生 session 则返回同一 bootstrap 结果，否则真·重放 403。
     const sess = await findActiveSessionByParent(pool, g.id, now);
@@ -154,10 +165,10 @@ async function handleTicket(pool, config, {
         location: buildLocation(scheme, allocation.hostname, stripPreviewTicket(uri), hostHeader),
       });
     }
-    return deny(403, 'preview_ticket_used', 'preview ticket already used', audit);
+    return deny(403, 'preview_ticket_used', '预览票已被使用', { ...audit, en: 'preview ticket already used' });
   }
   if (g.state === 'expired' || new Date(g.expires_at) <= now) {
-    return deny(401, 'preview_ticket_expired', 'preview ticket expired', audit);
+    return deny(401, 'preview_ticket_expired', '预览票已过期', { ...audit, en: 'preview ticket expired' });
   }
 
   const exposureDeny = await checkExposure(pool, allocation, g.user_id);
@@ -188,7 +199,7 @@ async function handleTicket(pool, config, {
           location: buildLocation(scheme, allocation.hostname, stripPreviewTicket(uri), hostHeader),
         });
       }
-      return deny(403, 'preview_ticket_used', 'preview ticket already used', audit);
+      return deny(403, 'preview_ticket_used', '预览票已被使用', { ...audit, en: 'preview ticket already used' });
     }
     await client.query(
       `INSERT INTO preview_grants
@@ -228,13 +239,13 @@ async function handleSessionCookie(pool, config, {
   const audit = { allocation, subjectId: g?.user_id ?? null, issuerId: null, grantId: g?.id ?? null, grantKind: 'session' };
 
   if (!g || g.state === 'revoked') {
-    return deny(401, 'preview_session_invalid', 'preview session invalid', audit);
+    return deny(401, 'preview_session_invalid', '预览会话无效', { ...audit, en: 'preview session invalid' });
   }
   if (g.state === 'expired' || new Date(g.expires_at) <= now) {
-    return deny(401, 'preview_session_expired', 'preview session expired', audit);
+    return deny(401, 'preview_session_expired', '预览会话已过期', { ...audit, en: 'preview session expired' });
   }
   if (g.allocation_id !== allocation.id) {
-    return deny(403, 'forbidden', 'forbidden', audit);
+    return deny(403, 'forbidden', '无权访问', { ...audit, en: 'forbidden' });
   }
   const exposureDeny = await checkExposure(pool, allocation, g.user_id);
   if (exposureDeny) return { ...exposureDeny, ...audit };
@@ -298,9 +309,9 @@ export async function authorizeForwardAuth(pool, config, {
   );
   const allocation = r.rows?.[0];
   // #57：给可操作提示，替代 bare not found（书签失效/未分配预览域时用户看不出发生了什么）。
-  if (!allocation) return deny(404, 'not_found', 'preview host not found (unassigned preview domain or stale bookmark)');
+  if (!allocation) return deny(404, 'not_found', '预览地址不存在（未分配的预览域名，或已失效的收藏）', { en: 'preview host not found (unassigned preview domain or stale bookmark)' });
   if (allocation.state === 'released') {
-    return deny(403, 'allocation_released', 'allocation released', { allocation });
+    return deny(403, 'allocation_released', '该端口已释放', { allocation, en: 'allocation released' });
   }
 
   // #241：CORS 预检免凭证放行（预检按规范不带凭据，见 isCorsPreflight）。位置**在 hostname/state
@@ -344,12 +355,13 @@ export async function authorizeForwardAuth(pool, config, {
     });
     return { ...res, fdeName: allocation.fde_name };
   }
-  return deny(403, 'preview_ticket_required', 'preview ticket required', {
+  return deny(403, 'preview_ticket_required', '需要预览票才能访问', {
     allocation,
     subjectId: null,
     issuerId: null,
     grantId: null,
     grantKind: null,
+    en: 'preview ticket required',
   });
 }
 

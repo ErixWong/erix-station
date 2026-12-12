@@ -92,7 +92,7 @@ test('internal router：priority > portal（200 > 100）+ PathPrefix + ipAllowLi
     '      forwardAuth:',
     '        address: "http://127.0.0.1:18080/api/forward-auth"',
     '        trustForwardHeader: false',
-    '        authRequestHeaders: [X-Forwarded-Host, X-Forwarded-Uri, X-Forwarded-Method, X-Forwarded-Proto, Cookie, Origin, Access-Control-Request-Method]',
+    '        authRequestHeaders: [X-Forwarded-Host, X-Forwarded-Uri, X-Forwarded-Method, X-Forwarded-Proto, Cookie, Origin, Access-Control-Request-Method, Accept-Language]',
     '        authResponseHeaders: [X-Auth-User]',
     '    strip-cookie:',
     '      headers:',
@@ -139,6 +139,9 @@ test('#241 forwardAuth.authRequestHeaders 白名单含 Origin 与 Access-Control
   for (const h of [
     'X-Forwarded-Host', 'X-Forwarded-Uri', 'X-Forwarded-Method', 'X-Forwarded-Proto', 'Cookie',
     'Origin', 'Access-Control-Request-Method',
+    // #1031：预览 host 的 deny 文案要按读者语言出，而 auth 子请求只拿得到白名单里的头
+    // ⇒ 不列 `Accept-Language`，没设过 locale cookie 的用户就恒落回中文。
+    'Accept-Language',
   ]) {
     assert.ok(list.includes(h), `auth 子请求头白名单缺 ${h}`);
   }
