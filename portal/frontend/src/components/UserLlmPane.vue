@@ -234,6 +234,8 @@ interface Quota {
   spend: number | null;
   remaining: number | null;
   spend_scope: 'period' | 'lifetime' | null;
+  // #1092：GET/PUT budget 均带 model（主模型名）；本管理台组件只补类型与后端同形，不渲染（本单不做管理台展示）。
+  model?: string | null;
 }
 interface UsageDay {
   date: string;

@@ -453,7 +453,7 @@ export async function updateProvider(gateway, name, { base_url, enabled, credent
   if (base_url !== undefined && !values) {
     const payload = await client.listCredentials();
     const current = rowsFrom(payload, ['credentials', 'data']).find((item) => credentialName(item) === name);
-    if (!current) throw new LlmError('not_found', 'credential not found', { httpStatus: 404 });
+    if (!current) throw new LlmError('not_found', '凭据不存在', { httpStatus: 404, en: 'credential not found' });
     values = { api_base: base_url };
   }
   const body = {
@@ -767,7 +767,7 @@ export async function createModel(gateway, input = {}) {
 async function findGatewayModel(client, id) {
   const models = gatewayModels(await client.listModels());
   const found = models.find((model) => String(modelId(model)) === String(id));
-  if (!found) throw new LlmError('not_found', 'model not found', { httpStatus: 404 });
+  if (!found) throw new LlmError('not_found', '模型不存在', { httpStatus: 404, en: 'model not found' });
   return found;
 }
 
@@ -924,7 +924,7 @@ export async function deleteModel(gateway, id) {
 function slot(model_id, name, type) {
   if (model_id == null) return null;
   if (typeof name !== 'string' || name.length === 0) {
-    throw new LlmGatewayError(502, 'Active LiteLLM binding is missing the data-plane model name');
+    throw new LlmGatewayError(502, '当前生效的 LiteLLM 绑定缺少数据面模型名', { en: 'Active LiteLLM binding is missing the data-plane model name' });
   }
   return { model_id, name, type };
 }
@@ -1227,10 +1227,10 @@ export async function getFdeLlmHeartbeatModels(pool, userId, opts = {}) {
   const row = r.rows[0];
   if (!row?.main_model_id) return null;
   if (!row.main_model_name) {
-    throw new LlmGatewayError(502, 'Active LiteLLM binding is missing the data-plane model name');
+    throw new LlmGatewayError(502, '当前生效的 LiteLLM 绑定缺少数据面模型名', { en: 'Active LiteLLM binding is missing the data-plane model name' });
   }
   if ((row.embedding_model_id && !row.embedding_model_name) || (row.vision_model_id && !row.vision_model_name)) {
-    throw new LlmGatewayError(502, 'Active LiteLLM binding is missing a data-plane model name');
+    throw new LlmGatewayError(502, '当前生效的 LiteLLM 绑定缺少数据面模型名', { en: 'Active LiteLLM binding is missing a data-plane model name' });
   }
   // Backward compatibility: without an injected gateway client nothing is reconciled, so the
   // heartbeat keeps returning exactly the stored snapshot (internal.js behaviour is unchanged).
@@ -1459,7 +1459,7 @@ export async function assertFdeLlmReady(pool, userId, { gateway = null, listMode
 
 export async function getFdeLlmEcho(pool, fdeName) {
   const u = await pool.query(`SELECT id FROM users WHERE fde_name = $1 AND status = 'active'`, [fdeName]);
-  if (u.rows.length === 0) throw new LlmError('not_found', 'not found', { httpStatus: 404 });
+  if (u.rows.length === 0) throw new LlmError('not_found', '不存在', { httpStatus: 404, en: 'not found' });
   const config = await getFdeLlmConfig(pool, u.rows[0].id);
   if (!config) return null;
   return { ...config, api_key: config.api_key == null ? null : maskKey(config.api_key) };
@@ -1489,7 +1489,14 @@ function intOr0(value) {
 // 时才按周期归零（⇒ 'period'，本周期已用）；无 budget_duration（无额度）时是终身累计（⇒ 'lifetime'）。
 // 实测 dev <fde_name> 的 key spend=0.084178176，而近 14 天日聚合合计只有 0.038631168 ⇒ 无额度时把
 // spend 当「今日已用」是错的，必须按 spend_scope 区分；前端不要自己重新推导。
-function projectQuota(dbBudgetUsd, dbBudgetPeriod, infoPayload) {
+//
+// 第 4 个参数 `model`（#1092）：**会话详情 DTO 的 `model` 的同一份真相源** ——
+// `fde_llm_bindings.main_model_name`（`getFdeLlmConfig` 的 `config.main.name`，见 slot()），只是**搭 quota 的便车**
+// 顺带带出来，好让「当前主模型」这个纯 FDE 级信息在**无会话**时也能渲染（顶栏徽标是全局位置，数据本就不该绑会话）。
+// 传 `config.main?.name ?? null`（getFdeBudget）⇒ 有 active 绑定即为主模型名；
+// 无 active 绑定时 getFdeBudget 在打网关 keyInfo 之前就抛 `not_found`（压根走不到这里）⇒ 端点响应是
+// `{ quota: null, reason: 'no_binding' }`，本就没有 quota、自然无 model，语义正确。
+function projectQuota(dbBudgetUsd, dbBudgetPeriod, infoPayload, model) {
   const info = (infoPayload && typeof infoPayload === 'object' && infoPayload.info
     && typeof infoPayload.info === 'object') ? infoPayload.info : (infoPayload ?? {});
   const maxBudget = numOrNull(info.max_budget);
@@ -1505,6 +1512,8 @@ function projectQuota(dbBudgetUsd, dbBudgetPeriod, infoPayload) {
     spend,
     remaining,
     spend_scope: budgetDuration ? 'period' : 'lifetime',
+    // #1092：与会话 DTO `model` 同源（main_model_name）；未显式传（如管理侧 key-usage 复用本投影）⇒ null。
+    model: model ?? null,
   };
 }
 
@@ -1531,7 +1540,7 @@ export async function setFdeBudget(pool, { fdeName, budgetUsd, budgetPeriod = DE
   // 建议 4：事务**不跨网关调用**（updateKey 有 10s 超时，不该在持 advisory lock 时网络 I/O）。
   // ① 先读 binding（不持锁）拿 api_key + generation；网关失败 ⇒ 什么都没写（事务尚未开）。
   const u = await pool.query(`SELECT id FROM users WHERE fde_name = $1 AND status = 'active'`, [fdeName]);
-  if (u.rows.length === 0) throw new LlmError('not_found', 'not found', { httpStatus: 404 });
+  if (u.rows.length === 0) throw new LlmError('not_found', '不存在', { httpStatus: 404, en: 'not found' });
   const userId = u.rows[0].id;
   const before = await pool.query(
     `SELECT api_key, generation FROM fde_llm_bindings WHERE fde_id = $1 AND state = 'active' AND gateway = 'litellm'`,
@@ -1539,7 +1548,7 @@ export async function setFdeBudget(pool, { fdeName, budgetUsd, budgetPeriod = DE
   );
   const beforeRow = before.rows[0];
   if (!beforeRow || !beforeRow.api_key) {
-    throw new LlmError('not_found', 'no active litellm binding', { httpStatus: 404 });
+    throw new LlmError('not_found', '没有生效的 LiteLLM 绑定', { httpStatus: 404, en: 'no active litellm binding' });
   }
   const apiKeyBefore = beforeRow.api_key;
   const generationBefore = beforeRow.generation;
@@ -1586,6 +1595,18 @@ export async function setFdeBudget(pool, { fdeName, budgetUsd, budgetPeriod = DE
     return await getFdeBudget(pool, { fdeName, gateway });
   } catch (readbackErr) {
     console.warn('setFdeBudget: commit 后回读网关额度失败，返回 DB 口径（spend/remaining 置 null）:', readbackErr?.message ?? readbackErr);
+    // #1092 评审修 1：回读失败只是**网关不可达**，DB 仍在 ⇒ model 仍要带（与成功路径 getFdeBudget→projectQuota
+    // 同形，否则同一 PUT 端点两种形状，违背「形状同 GET」的文档承诺）。**不碰网关**，只再查一次 DB，且复用
+    // #1081 的同源片段 fdeActiveBindingModelNameSql（谓词与心跳/会话派生同源，不手抄第二份）：有 active 绑定即真值，否则 null。
+    // ⚠ 这次 DB 查询**自身也要兜住**（#1092 评审修 1）：本分支的全部意义是「写入已生效，别让回读失败把 PUT 变成错误」。
+    //   若再取 model 也抛（DB 抖动），绝不能让它把 PUT 拖成 500 ⇒ 降级 model=null 并留 warn（不静默吞）。
+    let model = null;
+    try {
+      const modelRow = await pool.query(`SELECT ${fdeActiveBindingModelNameSql('$1')} AS model`, [userId]);
+      model = modelRow.rows?.[0]?.model ?? null;
+    } catch (modelErr) {
+      console.warn('setFdeBudget: 回读失败后再取 model 也失败，model 降级为 null（不影响已生效的写入）:', modelErr?.message ?? modelErr);
+    }
     return {
       budget_usd: hasBudget ? budgetUsd : null,
       budget_period: period,
@@ -1595,6 +1616,7 @@ export async function setFdeBudget(pool, { fdeName, budgetUsd, budgetPeriod = DE
       spend: null,
       remaining: null,
       spend_scope: hasBudget ? 'period' : 'lifetime',
+      model,
     };
   }
 }
@@ -1602,13 +1624,14 @@ export async function setFdeBudget(pool, { fdeName, budgetUsd, budgetPeriod = DE
 /** 读一个 FDE 的周期额度 + 额度态（binding 取 DB 真相，额度明细取网关 keyInfo）。绝不外汋完整 api_key。 */
 export async function getFdeBudget(pool, { fdeName, gateway } = {}) {
   const u = await pool.query(`SELECT id FROM users WHERE fde_name = $1 AND status = 'active'`, [fdeName]);
-  if (u.rows.length === 0) throw new LlmError('not_found', 'not found', { httpStatus: 404 });
+  if (u.rows.length === 0) throw new LlmError('not_found', '不存在', { httpStatus: 404, en: 'not found' });
   const config = await getFdeLlmConfig(pool, u.rows[0].id);
   if (!config || !config.api_key) {
-    throw new LlmError('not_found', 'no active litellm binding', { httpStatus: 404 });
+    throw new LlmError('not_found', '没有生效的 LiteLLM 绑定', { httpStatus: 404, en: 'no active litellm binding' });
   }
   const info = await getGatewayClient(gateway).keyInfo(config.api_key);
-  return projectQuota(config.budget_usd ?? null, config.budget_period ?? null, info);
+  // #1092：顺手把「当前主模型」搭在 quota 上带出（与会话 DTO model 同源 = main_model_name），供无会话时的顶栏徽标。
+  return projectQuota(config.budget_usd ?? null, config.budget_period ?? null, info, config.main?.name ?? null);
 }
 
 /**
@@ -1645,10 +1668,10 @@ export async function getFdeBudgetFromDb(pool, { fdeName } = {}) {
 export async function getFdeBudgetUsage(pool, { fdeName, gateway, days = 30 } = {}) {
   const d = Number.isFinite(days) && days >= 1 ? Math.min(Math.floor(days), 90) : 30;
   const u = await pool.query(`SELECT id FROM users WHERE fde_name = $1 AND status = 'active'`, [fdeName]);
-  if (u.rows.length === 0) throw new LlmError('not_found', 'not found', { httpStatus: 404 });
+  if (u.rows.length === 0) throw new LlmError('not_found', '不存在', { httpStatus: 404, en: 'not found' });
   const config = await getFdeLlmConfig(pool, u.rows[0].id);
   if (!config || !config.gateway_user_id) {
-    throw new LlmError('not_found', 'no active litellm binding', { httpStatus: 404 });
+    throw new LlmError('not_found', '没有生效的 LiteLLM 绑定', { httpStatus: 404, en: 'no active litellm binding' });
   }
   // 本地 UTC+8：把 UTC 时刻平移 480 分钟后取 ISO 日期前缀，得到的就是北京时间那一天。
   const nowMs = Date.now();
@@ -1799,6 +1822,7 @@ export async function listFdeKeyUsage(pool, { gateway } = {}) {
           spend: null,
           remaining: null,
           spend_scope: null,
+          model: null, // #1092：与下方 projectQuota 分支同形（管理侧不显式传 model ⇒ null）。
         };
       }
       return { fde_name: row.fde_name, ...projectQuota(dbBudgetUsd, dbPeriod, key) };
@@ -1851,7 +1875,7 @@ async function ensureGatewayUser(client, { fdeName, userId }) {
   const result = await client.createUser({ user_email: `fde-${fdeName}@station.invalid` });
   const gatewayUserId = result?.user_id ?? result?.id;
   if (typeof gatewayUserId !== 'string' || !gatewayUserId) {
-    throw new LlmGatewayError(502, 'LiteLLM did not return a user_id');
+    throw new LlmGatewayError(502, 'LiteLLM 未返回 user_id', { en: 'LiteLLM did not return a user_id' });
   }
   return gatewayUserId;
 }
@@ -1884,7 +1908,7 @@ async function generateFdeKey(client, { fdeId, fdeName, gatewayUserId, selectedM
       : {}),
   });
   if (typeof result?.key !== 'string' || !result.key) {
-    throw new LlmGatewayError(502, 'LiteLLM did not return a virtual key');
+    throw new LlmGatewayError(502, 'LiteLLM 未返回虚拟密钥', { en: 'LiteLLM did not return a virtual key' });
   }
   return {
     gatewayUserId: userId,
@@ -1935,7 +1959,7 @@ export async function setFdeLlmConfig(pool, {
       ? `status IN ('active', 'awaiting_credential')`
       : `status = 'active'`;
     const u = await client.query(`SELECT id, fde_name FROM users WHERE fde_name = $1 AND ${statusFilter}`, [fdeName]);
-    if (u.rows.length === 0) throw new LlmError('not_found', 'not found', { httpStatus: 404 });
+    if (u.rows.length === 0) throw new LlmError('not_found', '不存在', { httpStatus: 404, en: 'not found' });
     const userId = u.rows[0].id;
     const existing = await client.query(
       `SELECT provider_id, api_key, gateway, gateway_user_id, key_id, key_alias, state,
@@ -2095,7 +2119,7 @@ export async function setFdeLlmConfig(pool, {
       try {
         await gatewayClient.deleteKey({ keys: [generated.apiKey] });
       } catch {
-        throw new LlmGatewayError(502, 'Binding save failed and the newly generated LiteLLM key could not be cleaned up');
+        throw new LlmGatewayError(502, '绑定保存失败，且新生成的 LiteLLM 密钥未能清理', { en: 'Binding save failed and the newly generated LiteLLM key could not be cleaned up' });
       }
     }
     throw err;
@@ -2242,7 +2266,7 @@ export async function syncFdeLlmBindingOnOnboard(pool, { fdeId, fdeName, restore
       try {
         await gatewayClient.deleteKey({ keys: [generated.apiKey] });
       } catch {
-        throw new LlmGatewayError(502, 'Onboard failed and the newly generated LiteLLM key could not be cleaned up');
+        throw new LlmGatewayError(502, '开户失败，且新生成的 LiteLLM 密钥未能清理', { en: 'Onboard failed and the newly generated LiteLLM key could not be cleaned up' });
       }
     }
     throw err;
@@ -2261,7 +2285,7 @@ export async function deleteFdeLlmConfig(pool, { actorId = null, fdeName, gatewa
     await client.query('BEGIN');
     await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`llm-binding:${fdeName}`]);
     const u = await client.query(`SELECT id FROM users WHERE fde_name = $1 AND status = 'active'`, [fdeName]);
-    if (!u.rows.length) throw new LlmError('not_found', 'not found', { httpStatus: 404 });
+    if (!u.rows.length) throw new LlmError('not_found', '不存在', { httpStatus: 404, en: 'not found' });
     const binding = await client.query(
       `SELECT api_key, key_alias, gateway FROM fde_llm_bindings WHERE fde_id = $1 FOR UPDATE`,
       [u.rows[0].id],

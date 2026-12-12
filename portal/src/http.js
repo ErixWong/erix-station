@@ -1176,7 +1176,9 @@ export function createServer({
         return;
       }
       if (err instanceof LlmGatewayError) {
-        sendJson(res, err.status, errorBody('llm_gateway_error', pickMessage(err, locale)));
+        // issue #1086 必修③：`err.details`（只可能来自上游失败，内容已经过 safeMessage 脱敏）透到
+        // 错误体；`details` 为 undefined 时 `errorBody` 不写这个键 ⇒ 其余抛点的错误体键集合一字不变。
+        sendJson(res, err.status, errorBody('llm_gateway_error', pickMessage(err, locale), false, err.details));
         return;
       }
       if (err instanceof gitCredential.GitCredentialError) {
@@ -1329,6 +1331,11 @@ async function route(req, res, ctx) {
         ? { status: 'ok', version: healthVersionBlock(), partialBuffer: pb }
         : { status: 'ok', version: healthVersionBlock() });
     }
+    // #1031 第5片：**有意不本地化**——这是机器端点（容器 healthcheck / 编排探针）的例外，
+    //   不是「用户看不到」（评审已核：任何人直接 GET `/api/health`、`/healthz` 都能读到这行英文）。
+    //   判据：`cli.js` 的 healthcheck 只看 HTTP 状态决定退出码，不解析 message；仓库里也没有前端或
+    //   管理台消费并展示它。要让机器探针的输出跟着请求头变语言，只会给「服务到底就绪没」这件事
+    //   加一层无关变量。若哪天有页面展示它，这里就该一并本地化（那时这条豁免作废）。
     return sendJson(res, 503, errorBody('migration_failed', 'not ready'));
   }
 
@@ -1359,7 +1366,15 @@ async function routeApi(req, res, ctx, url) {
     return sendJson(
       res,
       403,
-      errorBody('cross_origin_forbidden', 'cross-origin write request rejected', false, csrf.details),
+      // #1031 第5片：这条是「不经 throw 直写 errorBody」的文案，没有 `err.en` 可挑 ⇒ 就地按请求语言选
+      // （样式照本文件 :1255 / :1375 的既有写法）。`code`、状态码 403、`csrf.details` 与 #241 的 CORS
+      // deny 头全部照旧，只换 message 的语言腿。
+      errorBody(
+        'cross_origin_forbidden',
+        resolveRequestLocale(req) === 'en' ? 'cross-origin write request rejected' : '跨站写请求被拒绝',
+        false,
+        csrf.details,
+      ),
       corsDenyHeaders(req.headers.origin),
     );
   }
@@ -1926,7 +1941,8 @@ async function routeApi(req, res, ctx, url) {
     return handleAdminApi(req, res, ctx, url);
   }
 
-  return sendJson(res, 404, errorBody('not_found', 'not found'));
+  // #1031 第5片：未知 API 路由的兜底 404——旧书签 / 前端写错路径都会撞上来，是**用户看得见**的文案。
+  return sendJson(res, 404, errorBody('not_found', resolveRequestLocale(req) === 'en' ? 'not found' : '不存在'));
 }
 
 // ---------------------------------------------------------------------------
@@ -3089,10 +3105,15 @@ async function handleAdminApi(req, res, ctx, url) {
       // `INSERT INTO containers`）在判定之前就已提交 ⇒ 它们可能已落库。那是任何 onboardFde 失败
       // 都有的既有形状（不是 last_admin 特有），残留由对账循环收敛。错误码与 `updateUser`/`deleteUser` 同码。
       if (err?.code === 'last_admin') {
-        throw new HttpError(err.httpStatus ?? 409, 'last_admin', String(err.message ?? err), { details: err.details });
+        // issue #1031 第 4 片：`admin.js` 抛的 `last_admin` 自带英文对，这里重新包成 `HttpError` 时
+        // 必须把 `err.en` 透传下去，否则 `locale=en` 的管理员会拿到中文（message / code / details 一字不动）。
+        throw new HttpError(err.httpStatus ?? 409, 'last_admin', String(err.message ?? err), { details: err.details, en: err.en });
       }
       // 对账循环仍在后台跑，失败不致命——把原因回给 admin（无敏感信息）。
-      throw new HttpError(500, 'provision_failed', String(err?.message ?? err));
+      // issue #1086 评审阻断项：这条兜底以前把 `err.en` 丢掉 ⇒ `onboardFde` 里那些**已带英文对**的
+      // 错误（`GitMintError` / provisioner / ipam / portalloc）在 `locale=en` 下只会出中文。
+      // message / code / status 一字不动，只按上面 `last_admin` 分支同样式补 `en` 透传。
+      throw new HttpError(500, 'provision_failed', String(err?.message ?? err), { en: err?.en });
     }
     // 成功侧审计：管理员建了一张 FDE 网络 + 一台容器（§2 必须审计的变更）。
     //   只在 onboardFde 成功返回后记——失败已在上面 catch 里 throw 出去（失败侧由 provisioner 记 fde.network_create_failed）。
@@ -3334,7 +3355,8 @@ async function handleAdminApi(req, res, ctx, url) {
     return handleAdminFdeFile(req, res, ctx, session, fdeName, url);
   }
 
-  return sendJson(res, 404, errorBody('not_found', 'not found'));
+  // #1031 第5片：admin 面未匹配路由的兜底 404（管理台点错菜单时看得见的文案）。译名复用 :6653 的既有对。
+  return sendJson(res, 404, errorBody('not_found', resolveRequestLocale(req) === 'en' ? 'not found' : '不存在'));
 }
 
 /** 路径参数 :fdeName 的解码 + 语法校验（口径照 admin 面既有端点：非法语法 400 validation_failed）。 */
@@ -5328,6 +5350,8 @@ async function handleLoginStep1(req, res, ctx) {
       email: result.email,
       ip,
       mailer,
+      // #1087 阻断项 #1：凭据验证那一刻的版本号随 pending 携带下去（下游不现读）。
+      authEpoch: result.authEpoch,
     });
   }
   // 开关开着但 SMTP 没配 / 不可用 ⇒ **明确报错，绝不静默降级到口令**（静默降级是安全洞：
@@ -5348,7 +5372,7 @@ async function handleLoginStep1(req, res, ctx) {
   }
 
   if (secondFactor === 'email_code_required') {
-    return handleEmailCodeRequired(req, res, ctx, { user: result.user, email: result.email, ip });
+    return handleEmailCodeRequired(req, res, ctx, { user: result.user, email: result.email, ip, authEpoch: result.authEpoch });
   }
   // 未注册 TOTP（totp_secret 为空）且邮件通道未启用 → 跳过第二因素，口令直通建会话。
   // （偏离规格 §7.1「强制 TOTP」：NULL secret 原语义 = 第二步永远失败 = 永久锁死；
@@ -5356,11 +5380,21 @@ async function handleLoginStep1(req, res, ctx) {
   if (secondFactor === 'password_direct_no_second_factor') {
     // #677 P2a：会话 TTL 热读（口径与 `/api/me` 那一处逐字相同：DB > env > 默认，5s 缓存）。
     const ttlSeconds = await runtimeSettings.readSessionTtlSeconds({ pool, config, log: ctx.log });
+    // #1087 阻断项 #1：期望版本号取**口令验证那一刻**从同一行读到的 `result.authEpoch`，**不再**在建会话前
+    // 现读一次（`readAuthEpoch`）：现读会把落在「口令验过 → 读 epoch」之间的重设当成新版 ⇒ 条件插入照过
+    // ⇒ 签出基于旧口令证明的会话。本路径无 pending，口令步那一行就是凭据验证现场。
+    const expectedAuthEpoch = result.authEpoch;
     const session = await auth.createSession(pool, result.user.id, {
       ip,
       userAgent: req.headers['user-agent'] ?? null,
       ttlSeconds,
+      expectedAuthEpoch,
     });
+    // #1082：createSession 返回 null ⇒ 认证状态在校验之后、签发之前被改过（口令被重设 bump 了 auth_epoch）
+    //   ⇒ 按认证失败处理（既有码 unauthorized，不新增错误码），不写会话 cookie。
+    if (!session) {
+      throw new HttpError(401, 'unauthorized', '未认证', { en: 'unauthorized' });
+    }
     // #449：method 明确写出「这一层没做第二因素」（邮件通道未配置）——审计能区分「有两层」与「只有一层」。
     await auditLoginSuccess(pool, result.user, 'password_direct_no_second_factor');
     // 片 D：登录成功 ⇒ 清掉该 login+IP 的去重键（否则这人下一次失败会被上一轮计数吃掉）。
@@ -5385,6 +5419,8 @@ async function handleLoginStep1(req, res, ctx) {
     ip,
     userAgent: req.headers['user-agent'] ?? null,
     ttlSeconds: pendingTtlSeconds,
+    // #1087 阻断项 #1：把口令那一刻的版本号随 pending 行携带到第二步（第二步不现读）。
+    authEpoch: result.authEpoch,
   });
   return sendJson(res, 200, {
     status: 'totp_required',
@@ -5480,7 +5516,7 @@ export function emailCodeMessage(code, ttlSeconds, locale = DEFAULT_LOCALE) {
  * 复用**不续命**（`expires_at` 用旧码字面值）：反复登录不许把码的寿命无限延长；旧行同时作废，
  * 一枚码同一时刻只服务一个 pending。复用没发信 ⇒ 不占发信限流配额、审计记 `auth.email_code_reused`。
  */
-async function handleEmailCodeRequired(req, res, ctx, { user, email, ip }) {
+async function handleEmailCodeRequired(req, res, ctx, { user, email, ip, authEpoch }) {
   const { pool, config } = ctx;
   // 这里再取一次（拿到的还是同一份 60s 缓存对象）；不用登录选择时那份是为了让本函数的依赖自己写清楚。
   const mailer = await ctx.mailerProvider.get();
@@ -5507,6 +5543,8 @@ async function handleEmailCodeRequired(req, res, ctx, { user, email, ip }) {
     ip,
     userAgent: req.headers['user-agent'] ?? null,
     ttlSeconds: pendingTtlSeconds,
+    // #1087 阻断项 #1：携带第一步（口令验证）那刻的版本号；本函数自己**不**读 auth_epoch。
+    authEpoch,
   });
 
   // #737：窗口内同账号已有未消费未过期的码 ⇒ 复用，不铸新码、不发信（`now` 现取一次，两处共用同值）。
@@ -5643,7 +5681,7 @@ async function handleEmailCodeRequired(req, res, ctx, { user, email, ip }) {
  * `expires_in` 与邮件码路径同口径 `max(PENDING_TOKEN_TTL_SECONDS, EMAIL_CODE_TTL_SECONDS)`：两路共用一枚
  * pending，取短的那个会让先到的邮件码比 TOTP 窗口还短，没有理由这么于。
  */
-async function handleSecondFactorChoice(req, res, ctx, { user, email, ip, mailer }) {
+async function handleSecondFactorChoice(req, res, ctx, { user, email, ip, mailer, authEpoch }) {
   const { pool, config } = ctx;
   const policy = emailCodePolicy(config);
   // #677 Tier 2A：口令步 TTL 现读一次（默认 120）再与码 TTL 取 max；与另两条发码路径同一旋钮。
@@ -5656,6 +5694,8 @@ async function handleSecondFactorChoice(req, res, ctx, { user, email, ip, mailer
     ip,
     userAgent: req.headers['user-agent'] ?? null,
     ttlSeconds: pendingTtlSeconds,
+    // #1087 阻断项 #1：携带第一步（口令验证）那刻的版本号；本函数自己**不**读 auth_epoch。
+    authEpoch,
   });
 
   // 非消费型预检（见函数头）：不占配额、不计数，只回答「现在切过去发得出信吗」。
@@ -5754,10 +5794,15 @@ async function handleLoginEmailCode(req, res, ctx) {
     throw new HttpError(401, 'email_code_invalid', message, { en });
   }
 
-  const consumedUserId = await auth.consumePendingToken(pool, pendingToken);
-  if (!consumedUserId) {
+  // #1087 阻断项 #1：版本号不在此处现读，而是由 `consumePendingToken` 从 pending 行**带回**——
+  //   那是第一步口令验证那一刻写进去的那一版。#1082 那版靠「读得比消费早」抢时序，只能缩小窗口而不能消除：
+  //   重设只要落在「口令验证之后、读 epoch 之前」，读到的就是新版 ⇒ 条件 INSERT 照插 ⇒ 坏会话。
+  //   现在重设落在两步之间任何一点，带回的都是旧版 ⇒ 条件 INSERT 命中 0 行。
+  const consumed = await auth.consumePendingToken(pool, pendingToken);
+  if (!consumed) {
     throw new HttpError(401, 'pending_expired', 'pending_token 过期或已使用，请重新登录', { en: 'pending_token expired or already used, please log in again' });
   }
+  const { userId: consumedUserId, authEpoch: expectedAuthEpoch } = consumed;
   ctx.emailCodeLimiter.reset(limiterKey);
 
   const loaded = await auth.loadActiveUser(pool, consumedUserId);
@@ -5771,7 +5816,13 @@ async function handleLoginEmailCode(req, res, ctx) {
     ip,
     userAgent: req.headers['user-agent'] ?? null,
     ttlSeconds,
+    expectedAuthEpoch,
   });
+  // #1082：null ⇒ 认证状态已变（口令在二因素期间被重设）⇒ 按认证失败处理（本步既有等价码 pending_expired，
+  //   不新增错误码），不写会话 cookie。
+  if (!session) {
+    throw new HttpError(401, 'pending_expired', 'pending_token 过期或已使用，请重新登录', { en: 'pending_token expired or already used, please log in again' });
+  }
   // 审计要能区分「走的是哪条」：同一枚 pending 可以是 `second_factor_choice` 签发的（该账号有 TOTP），
   // 用户选了邮件码 = 主动走了较弱的那一条 ⇒ 记 `email_code_alt`（#449 OR 语义的可审计口径）。
   // 无 TOTP 的账号（`email_code_required`）仍是 `email_code`（现状值不改）。
@@ -6223,10 +6274,13 @@ async function handleLoginTotp(req, res, ctx) {
     throw new HttpError(401, 'totp_invalid', 'TOTP 校验失败', { en: 'TOTP verification failed' });
   }
 
-  const consumedUserId = await auth.consumePendingToken(pool, pendingToken);
-  if (!consumedUserId) {
+  // #1087 阻断项 #1：版本号由 `consumePendingToken` 从 pending 行带回（第一步口令那刻写进去的），
+  //   本处不再现读 `users.auth_epoch`（理由同邮箱码路径：现读会把「口令验过之后才落库的重设」当成新版）。
+  const consumed = await auth.consumePendingToken(pool, pendingToken);
+  if (!consumed) {
     throw new HttpError(401, 'pending_expired', 'pending_token 过期或已使用，请重新登录', { en: 'pending_token expired or already used, please log in again' });
   }
+  const { userId: consumedUserId, authEpoch: expectedAuthEpoch } = consumed;
 
   ctx.totpLimiter.reset(accountKey);
   ctx.totpTokenLimiter.reset(tokenKey);
@@ -6237,7 +6291,13 @@ async function handleLoginTotp(req, res, ctx) {
     ip,
     userAgent: req.headers['user-agent'] ?? null,
     ttlSeconds,
+    expectedAuthEpoch,
   });
+  // #1082：null ⇒ 认证状态已变（口令在 TOTP 二因素期间被重设，正是 issue 里的那个窗口）⇒ 按认证失败
+  //   处理（本步既有等价码 pending_expired，不新增错误码），不写会话 cookie。
+  if (!session) {
+    throw new HttpError(401, 'pending_expired', 'pending_token 过期或已使用，请重新登录', { en: 'pending_token expired or already used, please log in again' });
+  }
   await auditLoginSuccess(pool, result.user, 'totp');
   // 片 D：TOTP 第二因素成功 ⇒ 清去重键（用 result.user.login，与该步失败时解析的 login 同形）。
   loginAudit.resetLoginFailure(result.user.login, ip);
@@ -7082,6 +7142,11 @@ async function handleInternal(req, res, ctx, url) {
   // #845：内部通道没有浏览器、没有 cookie 罐子 ⇒ 语言只能从「这条请求属于谁」取。
   // 只在内部面设置（浏览器路径不设 ⇒ 那边继续只按请求自带的 `Cookie: locale=` / `Accept-Language` 谈判，账号值不插队）。
   req.localeHint = user.locale ?? null;
+  // #1031 第5片：本函数内两处兜底 404（`sessions/*` 与 `runs/*` 末尾）是**直写** errorBody、不经
+  // `pickMessage`。语言口径与请求 catch 逐字一致（#845：内部面按属主 profile，先归一再回退请求头），
+  // 不是新机制——是把 :1133 那两行搬到唯一需要它的地方。
+  const _localeHint = normalizeUserLocale(req.localeHint);
+  const locale = (_localeHint.ok ? _localeHint.value : null) ?? resolveRequestLocale(req);
 
   // SSE 下行通道（§9.12）
   if (pathname === '/api/internal/stream') {
@@ -7370,7 +7435,8 @@ async function handleInternal(req, res, ctx, url) {
       }
       throw methodNotAllowed();
     }
-    return sendJson(res, 404, errorBody('not_found', 'not found'));
+    // #1031 第5片：`/api/internal/sessions/*` 未匹配子路径的兜底 404。
+    return sendJson(res, 404, errorBody('not_found', locale === 'en' ? 'not found' : '不存在'));
   }
 
   // runs/:id/*
@@ -7487,7 +7553,8 @@ async function handleInternal(req, res, ctx, url) {
     }
   }
 
-  return sendJson(res, 404, errorBody('not_found', 'not found'));
+  // #1031 第5片：`/api/internal/*` 未匹配子路径的兜底 404（runner 侧只读 code/status，改文案不碰契约）。
+  return sendJson(res, 404, errorBody('not_found', locale === 'en' ? 'not found' : '不存在'));
 }
 
 /** SSE 下行：注册到 hub，15s 保活，断开时注销（§9.12）。 */
@@ -7514,6 +7581,9 @@ async function serveStatic(req, res, ctx, url) {
   if (req.method !== 'GET' && req.method !== 'HEAD') {
     throw methodNotAllowed();
   }
+  // #1031 第5片：静态面的 403/404 是**直写** errorBody（没有 Error 对象、不经 `pickMessage`）
+  // ⇒ 照 :1255 的既有样式就地按 locale 二选一；本层算一次供下面几处与 `sendStaticFile` 共用。
+  const locale = resolveRequestLocale(req);
   const staticRoot = path.resolve(ctx.config.staticDir);
   let rel;
   try {
@@ -7530,26 +7600,28 @@ async function serveStatic(req, res, ctx, url) {
   const filePath = path.resolve(staticRoot, `.${rel}`);
   const relPath = path.relative(staticRoot, filePath);
   if (relPath.startsWith('..') || path.isAbsolute(relPath)) {
-    return sendJson(res, 403, errorBody('forbidden', 'forbidden'));
+    // #1031 第5片：路径穿越越界的 403；译名复用 :1953 `HttpError(403,'forbidden',…)` 的同词对。
+    return sendJson(res, 403, errorBody('forbidden', locale === 'en' ? 'forbidden' : '无权访问'));
   }
   try {
     const stat = fs.statSync(filePath);
-    if (!stat.isFile()) return sendJson(res, 404, errorBody('not_found', 'not found'));
-    return sendStaticFile(res, filePath);
+    if (!stat.isFile()) return sendJson(res, 404, errorBody('not_found', locale === 'en' ? 'not found' : '不存在'));
+    return sendStaticFile(res, filePath, locale);
   } catch {
-    return sendJson(res, 404, errorBody('not_found', 'not found'));
+    return sendJson(res, 404, errorBody('not_found', locale === 'en' ? 'not found' : '不存在'));
   }
 }
 
-/** 发送单个静态文件（serveStatic 专用；不存在走 404）。 */
-function sendStaticFile(res, filePath) {
+/** 发送单个静态文件（serveStatic 专用；不存在走 404）。`locale` 由 serveStatic 传入：本函数拿不到 `req`，
+ *  语言只能在有 `req` 的那层算（#1031 第5片）。 */
+function sendStaticFile(res, filePath, locale) {
   try {
     const stat = fs.statSync(filePath);
-    if (!stat.isFile()) return sendJson(res, 404, errorBody('not_found', 'not found'));
+    if (!stat.isFile()) return sendJson(res, 404, errorBody('not_found', locale === 'en' ? 'not found' : '不存在'));
     const contentType = MIME[path.extname(filePath).toLowerCase()] || 'application/octet-stream';
     res.writeHead(200, { 'Content-Type': contentType });
     fs.createReadStream(filePath).pipe(res);
   } catch {
-    return sendJson(res, 404, errorBody('not_found', 'not found'));
+    return sendJson(res, 404, errorBody('not_found', locale === 'en' ? 'not found' : '不存在'));
   }
 }

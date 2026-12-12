@@ -1088,3 +1088,51 @@ test('#255⑤ portal.md：新端点、新错误码、登录新字段、§2.11a �
   assert.match(policy, /0021/);
   assert.match(policy, /bootstrap-admin` 故意不置/);
 });
+
+// ---------------------------------------------------------------------------
+// #1087 返修：自助改密在新加的 auth_epoch 读取闸下必须仍然守住 §2.6a
+// ---------------------------------------------------------------------------
+
+/**
+ * #1087 阻断项 #2 把「自助改密」也纳入 bump `auth_epoch` 的口令变更路径，而 #3 又给 `findSessionUser`
+ * 加了读取时的版本校验（`s.auth_epoch = u.auth_epoch`）。两者叠加的后果是：**光 bump 不重签当前会话，
+ * 用户改完密自己就被踢下线**，§2.6a「保留当前会话、只吊销其它会话」当场失效。
+ * 这条用例钉住实现口径：改密事务里把当前会话行的 `auth_epoch` 一起刷到新值（= 同一枚 token 随新 epoch
+ * 重签），于是「当前会话仍可用」与「其它会话 401」在新机制下同时成立。
+ * 变异验证：删掉 `admin.changeOwnPassword` 里那条 `UPDATE login_sessions SET auth_epoch = $2` ⇒ 下面
+ * 三条判据（会话行 epoch、GET /api/me 200）同时转红。
+ */
+test('#1087 自助改密：bump auth_epoch 之后当前会话随新 epoch 重签（§2.6a「保留当前会话」仍成立）', async () => {
+  const t = await setupSelfService({ mustChange: false });
+  try {
+    const epochBefore = Number(t.user.auth_epoch ?? 0);
+    const curRow = t.pool.sessions.find((s) => s.token_hash === auth.hashToken(t.currentToken));
+    const otherRow = t.pool.sessions.find((s) => s.token_hash === auth.hashToken(t.otherToken));
+    assert.ok(curRow && otherRow, '前置：当前会话与另一枚会话都在库里');
+    assert.equal(Number(curRow.auth_epoch ?? 0), epochBefore, '起手：会话行与账号版本号同源');
+
+    const res = await postPassword({ base: t.base, cookie: t.cookie, body: { current_password: OLD_PW, new_password: NEW_PW } });
+    assert.equal(res.status, 200, `应 200（实际 ${res.status}：${await res.clone().text()}）`);
+    assert.deepEqual(await res.json(), { ok: true, password_change_required: false, sessions_revoked: 1 });
+
+    // ① #2：自助改密是一次口令变更 ⇒ 必须 bump（起手 0 ⇒ 1；这一位不是「顺手写的 0」）。
+    assert.equal(Number(t.user.auth_epoch), epochBefore + 1, '自助改密必须 bump auth_epoch');
+    // ② §2.6a 的实现口径：当前会话**跟着新 epoch 重签**（同一枚 token，版本号跟上），且没被吊销。
+    assert.equal(Number(curRow.auth_epoch), epochBefore + 1, '当前会话行的 auth_epoch 必须刷到新值（否则下面 GET /api/me 会 401）');
+    assert.equal(curRow.revoked_at, null, '当前会话不得被吊销');
+    // ③ 其它会话既被吊销、版本号也对不上（双保险）。
+    assert.notEqual(otherRow.revoked_at, null, '其它会话必须吊销');
+    assert.equal(await auth.findSessionUser(t.pool, t.otherToken), null, '另一枚会话读取侧必须拒');
+
+    // ④ 端点面（用户可见的结果）：当前 cookie 改完仍然可用。
+    const me = await fetch(`${t.base}/api/me`, { headers: { cookie: t.cookie } });
+    assert.equal(me.status, 200, '当前会话改完仍可用（§2.6a；不重签就会在这里变成 401）');
+    assert.equal((await me.json()).user.login, 'erin');
+    // 旧口令随即失效（对照：新口令能登进来）。
+    const relogin = await fetch(`${t.base}/api/auth/login`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ login: 'erin', password: OLD_PW }),
+    });
+    assert.equal(relogin.status, 401, '旧口令不能再登录');
+  } finally { await t.close(); }
+});

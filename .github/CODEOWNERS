@@ -1,0 +1,13 @@
+# Code owners
+#
+# The handle is the GitHub login; the person behind it is Eric Wang.
+# Ownership here means "reviews and merges", not "sole author" — see CONTRIBUTING.md.
+
+*                       @ErixWong
+.github/**              @ErixWong
+deploy/**               @ErixWong
+docs/**                 @ErixWong
+portal/**               @ErixWong
+runner/**               @ErixWong
+scripts/**              @ErixWong
+test/**                 @ErixWong

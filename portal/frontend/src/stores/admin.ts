@@ -209,15 +209,20 @@ export interface AdminUser {
     state: 'pending' | 'running' | 'awaiting_credential' | 'done' | 'failed';
     step?: string | null;
     error?: string | null;
+    /** issue #1086 必修②：后端**新增可选**的英文腿（`error` 仍是中文原文，含义未动）。 */
+    errorEn?: string | null;
     llm_binding?: {
       state: 'pending' | 'running' | 'done' | 'failed';
       error?: string | null;
+      errorEn?: string | null;
     };
   } | null;
   offboarding?: {
     state: 'pending' | 'running' | 'done' | 'failed';
     step?: string | null;
     error?: string | null;
+    /** issue #1086 必修②：同上，可选英文腿。 */
+    errorEn?: string | null;
     workspace_purge_after: string | null;
   } | null;
 }
@@ -234,6 +239,8 @@ export interface KeyUsageRow {
   spend: number | null;
   remaining: number | null;
   spend_scope: 'period' | 'lifetime' | null;
+  // #1092：key-usage 不显式取主模型名 ⇒ 恒 null；仅补类型与后端同形，本单不在管理台展示。
+  model?: string | null;
 }
 
 export interface GitHost {
