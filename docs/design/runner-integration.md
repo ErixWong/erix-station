@@ -581,35 +581,35 @@ Browser EventSource (after a disconnect, replays using Last-Event-ID, portal.md 
 
 > The boundary with §7.4: spool buffers only the **event batches** not yet acknowledged with 200 by the portal (tier ③); the transcript (tier ②) and the checkpoint have no local copy (D2'). spool is not persisted to the DB (schema.sql §5 already notes "spool is not a DB table").
 
-### 7.6 `run_end` 唯一产生方、事件 batch ack 与 U2 终态 barrier（issue #8）
+### 7.6 Sole producer of `run_end`, event batch ack, and the U2 terminal-state barrier (issue #8)
 
-**`run_end` 唯一产生方（已定，A4）：portal 由 U2 终态合成。**
+**Sole producer of `run_end` (decided, A4): portal synthesizes it from the U2 terminal state.**
 
-| 方案 | 说明 | 取舍 |
+| Option | Description | Trade-off |
 |---|---|---|
-| (a) worker 经 U3 发 `run_end` 事件 | worker 把 `runToolLoop` 返回值作为 `type:"run_end"` 事件走事件批量上报 | 存在「`run_end` 事件先到、后续事件后到」的排序间隙；worker 在「发 run_end 后、U2 前」崩溃会留下无终态的事件 |
-| (b) portal 由 U2 合成（**已定**） | worker 不发 `run_end` 事件；portal 在 U2 终态事务里**合成**一条 `run_end` 事件（新 seq，payload 取 U2 的 termination/usage/rounds/final_text） | 终态状态 + `run_end` 事件**同事务原子提交**，无排序间隙；`run_end` 恒为 run 内最后一条事件 |
+| (a) worker emits the `run_end` event via U3 | worker reports the `runToolLoop` return value as a `type:"run_end"` event through the batched event upload | there is an ordering gap where "the `run_end` event arrives first, later events arrive after"; a worker crash "after sending run_end, before U2" leaves events without a terminal state |
+| (b) portal synthesizes it from U2 (**decided**) | worker does not emit `run_end` events; portal **synthesizes** one `run_end` event inside the U2 terminal-state transaction (new seq, payload taken from U2's termination/usage/rounds/final_text) | terminal state + the `run_end` event **commit atomically in the same transaction**, no ordering gap; `run_end` is always the last event within a run |
 
-选 (b) 的理由：U2 终态载荷本就携带 `termination/usage/rounds/final_text`（§4.2 U2），portal 合成只是把它写成一条带 seq 的事件；单写方、单事务，消除「事件在终态之后到达」整类 bug。worker 侧不再产生 `run_end` 事件（引擎返回值只喂 U2）。
+Reason for choosing (b): the U2 terminal-state payload already carries `termination/usage/rounds/final_text` (§4.2 U2), so portal synthesizing it only means writing it as one seq-bearing event; a single writer and a single transaction eliminate the entire class of "events arrive after the terminal state" bugs. The worker side no longer produces `run_end` events (the engine's return value only feeds U2).
 
-**确定性 `client_event_id` 与 DB 唯一性（A4）**：合成事件的 `client_event_id` 固定为 `run_id:final:run_end`（与 worker 事件的 `run_id:attempt:计数` 命名空间不碰撞）。schema.sql 已有两条兑底：① `UNIQUE(run_id, client_event_id)`（同 id 重放用 `ON CONFLICT DO NOTHING` 去重）；② 部分唯一索引 `UNIQUE(run_id) WHERE type='run_end'`（`run_events_run_end_key`）——**即使 client_event_id 不同，每个 run 也至多一条 `run_end`**。
+**Deterministic `client_event_id` and DB uniqueness (A4)**: the synthesized event's `client_event_id` is pinned to `run_id:final:run_end` (a namespace that does not collide with worker events' `run_id:attempt:counter`). schema.sql already has two backstops: ① `UNIQUE(run_id, client_event_id)` (replays with the same id are deduplicated with `ON CONFLICT DO NOTHING`); ② a partial unique index `UNIQUE(run_id) WHERE type='run_end'` (`run_events_run_end_key`) — **even if the client_event_id differs, each run has at most one `run_end`**.
 
-**U2 终态加锁顺序（A4）**：portal 在 U2 终态事务内按序执行——① `SELECT ... FROM runs WHERE id=$1 FOR UPDATE`（锁 run 行，串行化并发 U2 / reaper / release）；② 校验 `X-Claim-Token` 与当前 `run_queue.claim_token` 一致（或走 reaper 的 portal 收敛路径，见 §6.4 cancelling 例外）；③ 写 `runs` 终态（status/termination/usage/error/ended_at）；④ `run_queue → done`（或 `cancelled`）；⑤ 回写 `messages` + `usage_ledger`；⑥ 从 `chat_sessions.last_seq` 分配 seq 并 `INSERT run_events`（`type='run_end'`，`client_event_id='run_id:final:run_end'`，`ON CONFLICT (run_id, client_event_id) DO NOTHING`）。第 ⑥ 步的 seq 最大，使 `run_end` 恒为 run 内最后一条事件。
+**U2 terminal-state lock ordering (A4)**: portal executes the following in order inside the U2 terminal-state transaction — ① `SELECT ... FROM runs WHERE id=$1 FOR UPDATE` (locks the run row, serializing concurrent U2 / reaper / release); ② verify `X-Claim-Token` matches the current `run_queue.claim_token` (or take the reaper's portal convergence path, see the §6.4 cancelling exception); ③ write the `runs` terminal state (status/termination/usage/error/ended_at); ④ `run_queue → done` (or `cancelled`); ⑤ write back `messages` + `usage_ledger`; ⑥ allocate seq from `chat_sessions.last_seq` and `INSERT run_events` (`type='run_end'`, `client_event_id='run_id:final:run_end'`, `ON CONFLICT (run_id, client_event_id) DO NOTHING`). Step ⑥ has the largest seq, which makes `run_end` always the last event within a run.
 
-**事件 batch ack（U3）**：U3 响应 `200 {stored, seq_first, seq_last, stream_forwarded}`（最后一个键是 **#502 起 additive** 的计数）即「batch ack」= 该批事件已被 portal 受理。**#502 起「受理」不再等于「逐行落库」**：durable 档 = 已 INSERT 并分配 seq；stream 档 = 已转发给浏览器并进进程内累加器（不落库、不占 seq，因此不在此处获得持久性保证——它的持久性由**终态 `run_end` 载荷里的 `partial_text`**（形态 M：并进既有那一行，不新增事件行）或 `messages` 锚点兑现）。ack 语义（收到 `200` 才推进 spool 游标）不变。agentd 收到 `200` 才推进 spool ack 游标、从缓冲删除。
+**Event batch ack (U3)**: the U3 response `200 {stored, seq_first, seq_last, stream_forwarded}` is the "batch ack" = the batch of events has been accepted by portal (the last key is a count that is **additive since #502**). **Since #502 "accepted" no longer means "persisted row by row"**: the durable tier = already INSERTed and assigned a seq; the stream tier = already forwarded to the browser and put into the in-process accumulator (not persisted, consumes no seq, so it gains no durability guarantee here — its durability is cashed out by **`partial_text` in the terminal `run_end` payload** (shape M: merged into that existing row, no new event row) or by a `messages` anchor). The ack semantics (advance the spool cursor only on `200`) are unchanged. agentd advances the spool ack cursor and deletes from the buffer only after receiving `200`.
 
-> **`stored < 请求条数` 有两种原因，别只解释成幂等命中（#502）**：
-> ① **幂等命中**（传统含义）：批次里部分 `client_event_id` 已存在，`ON CONFLICT DO NOTHING` 跳过 ⇒ 仍 `200`、非错误；
-> ② **stream 档成功转发也不计入 `stored`**：`stored` 的语义是**真落库行数**，而碎片根本不 INSERT ⇒
->   一个全是碎片的批可以 `stored: 0` 且完全正常。看它单独「比请求条数小」得不出任何结论，
->   **要区分两种原因就读 additive 的 `stream_forwarded`**（只数**真的被转发**的碎片；重复投递那批碎片会被
->   累加器的首次观测去重挡掉 ⇒ 它是 0，这是 #502 之后**唯一**剩下的碎片级去重信号，portal.md §9.4a）。
->   **runner 今天不读它**（`runner/agentd.js:725` 那条 debug 日志只报 `stored` 与 `count`），旧 agentd 不读它
->   也照旧工作 ⇒ **协议形状零改动**；写它只为把「为什么 `stored` 比条数小」在排障时能直接看出来。
+> **There are two causes for `stored` being smaller than the requested count; do not explain it only as an idempotent hit (#502)**:
+> ① **Idempotent hit** (the traditional meaning): some `client_event_id` values in the batch already exist, `ON CONFLICT DO NOTHING` skips them ⇒ still `200`, not an error;
+> ② **the stream tier is not counted into `stored` even when forwarding succeeds**: `stored` means **rows actually persisted**, and fragments are never INSERTed at all ⇒
+>   a batch made up entirely of fragments can report `stored: 0` and be perfectly normal. Seeing it "smaller than the requested count" on its own supports no conclusion,
+>   **to tell the two causes apart, read the additive `stream_forwarded`** (it counts only fragments that were **actually forwarded**; the fragments of a duplicate delivery are
+>   blocked by the accumulator's first-observation deduplication ⇒ it is 0, and this is the **only** fragment-level dedup signal left after #502, portal.md §9.4a).
+>   **the runner does not read it today** (the debug log line at `runner/agentd.js:725` reports only `stored` and `count`), and old agentd does not read it either
+>   it keeps working as before ⇒ **zero change to the protocol shape**; it is written only so that "why is `stored` smaller than the count" is directly visible when troubleshooting.
 >
-> batch ack 是「已受理」确认（对 durable 档 = 已落库），**不是「已推送到浏览器」确认**——SSE 推送是 portal 落库后的派生动作（portal.md §5）。
+> batch ack is an "accepted" confirmation (for the durable tier = already persisted), **not a "pushed to the browser" confirmation** — the SSE push is a derived action portal takes after persisting (portal.md §5).
 
-**U2 终态提交 barrier**：agentd 在发送 U2 终态前必须满足：① 该 run 全部事件批已收到 `200`（batch ack 完成，含 spool 重传）；② 全部 store 调用（U5–U7 + run-state；**U8/U9 已退役，#640**）已完成。portal 端在 U2 终态事务内：置 runs 终态 + `run_queue → done` + 合成 `run_end` 事件（seq 最大）+ messages 回写 + usage_ledger。终态不可变；此后任何 U3/U5/U10/state 写 → `409 run_terminal`（§4.5；U8 已退役，#640）——即终态是「不再接受事件/checkpoint」的硬屏障。`run_end` 事件 payload 带 `attempt`（供 UI 标注第几次尝试）。
+**U2 terminal-state commit barrier**: before sending the U2 terminal state, agentd must satisfy: ① every event batch of that run has received `200` (batch ack complete, including spool retransmission); ② all store calls (U5–U7 + run-state; **U8/U9 are retired, #640**) have completed. On the portal side, inside the U2 terminal-state transaction: set the runs terminal state + `run_queue → done` + synthesize the `run_end` event (largest seq) + write back messages + usage_ledger. The terminal state is immutable; any later U3/U5/U10/state write → `409 run_terminal` (§4.5; U8 is retired, #640) — that is, the terminal state is the hard barrier past which events/checkpoints are no longer accepted. The `run_end` event payload carries `attempt` (so the UI can label which attempt it was).
 
 ---
 
