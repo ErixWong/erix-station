@@ -597,38 +597,38 @@ Four cautions:
 
 ---
 
-## 10. 事件流与实时层
+## 10. The event stream and the realtime layer
 
-### 10.1 事件信封
+### 10.1 The event envelope
 
-| erix 回调 | 信封 |
+| erix callback | Envelope |
 |---|---|
-| `onEvent`（`round_start`/`attempt`/`tool_use`/`tool_result`/`usage`/`round_end`/…） | `{seq, ts, session_id, run_id, type: 同 LoopEvent}`（其中 `usage` 类事件**仅实时展示**，不参与记账，见下） |
+| `onEvent` (`round_start`/`attempt`/`tool_use`/`tool_result`/`usage`/`round_end`/…) | `{seq, ts, session_id, run_id, type: same as LoopEvent}` (among these the `usage`-type events are **for realtime display only** and do not take part in bookkeeping, see below) |
 | `onDelta` / `onReasoningDelta` | `{type:"assistant_delta"｜"reasoning_delta", text}` |
-| `onToolCall`（参数增量） | `{type:"tool_call_delta", ...}` |
+| `onToolCall` (argument deltas) | `{type:"tool_call_delta", ...}` |
 | `onJudge` | `{type:"judge", kind, action, decision}` |
-| `runToolLoop` 返回值 | 喂 U2 终态载荷（`termination`/`usage`/`rounds`/`final_text`），**不直接产事件**——`run_end` 事件由 portal 在 U2 终态事务合成（runner §7.6） |
+| The `runToolLoop` return value | Feeds the U2 terminal payload (`termination`/`usage`/`rounds`/`final_text`), and **does not produce events directly** — the `run_end` event is synthesized by portal inside the U2 terminal transaction (runner §7.6) |
 
-`seq`（erix 不提供）由宿主在落库时分配。
+`seq` (erix does not provide it) is assigned by the host when the rows are persisted.
 
-> **usage 唯一权威来源**：记账以 `onUsage`（随 U2 终态载荷 `usage` 上报 → `runs.usage` + `usage_ledger`，`source='erix'`，一 run 一条）为准；`onEvent` 中出现的 `usage` 类事件**只作实时展示、不产生第二条记账**（runner-integration §4.2/§6.3）。
-> **`run_end` 唯一产生方**：portal 由 U2 终态合成（worker 不再经 U3 发 `run_end`，runner §7.6）——上表「runToolLoop 返回值」一行只说明数据来源，不表示 worker 直接发事件。
+> **The single authoritative source of usage**: bookkeeping defers to `onUsage` (reported along with the U2 terminal payload `usage` → `runs.usage` + `usage_ledger`, `source='erix'`, one row per run); the `usage`-type events that appear in `onEvent` are **only for realtime display and produce no second bookkeeping row** (runner-integration §4.2/§6.3).
+> **The single producer of `run_end`**: portal synthesizes it from the U2 terminal state (the worker no longer sends `run_end` through U3, runner §7.6) — the "runToolLoop return value" row in the table above only states where the data comes from, it does not mean the worker emits events directly.
 
-### 10.2 传输
+### 10.2 Transport
 
-- **SSE 而非 WebSocket**：事件单向（输入走 POST），SSE 自带断线重连 + `Last-Event-ID`
-- **事件先落 DB，portal 从 DB 读并推流**——不直接透传容器的流。好处：**portal 重启不杀正在跑的任务**（run loop 在容器、状态在 DB）；多端同步；断线按 seq 补发
-- 单节点用进程内 EventEmitter 即可；多节点再上 DB LISTEN/NOTIFY 或 pub/sub
+- **SSE rather than WebSocket**: events are one-way (input goes over POST), and SSE brings its own disconnect-reconnect plus `Last-Event-ID`
+- **Events are persisted to the DB first, then portal reads from the DB and pushes the stream** — it does not pass the container's stream straight through. The benefits: **a portal restart does not kill the tasks that are running** (the run loop is in the container, the state is in the DB); synchronization across several clients; after a disconnect, missed events are replayed by seq
+- A single node only needs an in-process EventEmitter; with several nodes, add DB LISTEN/NOTIFY or pub/sub
 
-### 10.3 portal ↔ 容器（全出站，B 方案；决策者 2026-09，issue #3 评论）
+### 10.3 portal ↔ container (entirely outbound, option B; the decision-maker 2026-09, issue #3 comment)
 
-> 本节按决策者裁定重写（D1'/D2'，覆盖原「portal → 容器 push + 容器写 DB」描述）。完整协议（端点、租约、事件批量、审批中转）见 [runner-integration.md](runner-integration.md) §4；internal 端点契约见 [../api/portal.md](../api/portal.md) §9。
+> This section was rewritten according to the decision-maker's ruling (D1'/D2', superseding the original description "portal → container push + the container writes the DB"). For the complete protocol (endpoints, leases, event batching, approval relay) see [runner-integration.md](runner-integration.md) §4; for the internal endpoint contract see [../api/portal.md](../api/portal.md) §9.
 
-- **容器 → portal**：唯一通道 = portal 的 **internal HTTP API**（`/api/internal/*`，H-B 定稿 D-5（issue #5）：**经 Traefik**——`Host(station.<base>) && PathPrefix(/api/internal)` + `ipAllowList`（由 `fde_networks` 精确派生，每 `subnet` 一条，topology.md §5.1）限源后回环到 portal `127.0.0.1:8080`；容器侧经 `--add-host station.<base>:<网关IP>` 访问，见 topology.md §4-L3。原「仅 `control` 网络可达、不经 Traefik」随 `control` 取消一并作废）。所有平台状态写入（事件 / transcript / checkpoint / 用量 / 审批 / 状态收敛）都经该 API 由 **portal 落库**——**容器不直连 DB，Postgres 的业务写方只有 portal**。容器唯一的平台凭据是 **per-container token**（建容器时生成、存 DB、注入容器 env），每个请求以 `Authorization: Bearer` 出示，且只能操作本 FDE 的资源。
-- **portal → 容器**：**不主动推、不要求容器监听端口**。改为 agentd 出站维持 **SSE 长连接（下行）**：派单唤醒 hint / 审批决定 / 停止指令 / 吊销；派单本身为**拉取**（claim 长轮询 hold + portal 侧 NOTIFY/事件唤醒；push 作为 P2 优化后置 ⚠️ 待决策者确认）。
-- **租约与心跳**（参数 ⚠️ 待决策者确认）：claim 发租约（lease 90s），心跳 15s 续期并兼作停止指令的兜底轮询；连续 3 次心跳丢失（45s）判容器死，租约到期允许 re-claim。
-- **取消**：`AbortController` 跨不了进程 → portal 写 DB `cancel_requested_at` 标记，经 SSE `stop_request` 下发 + 心跳响应兜底，agentd abort 对应 worker；终态收敛仍由 runner 侧上报、portal 落库。
-- **为什么这样做**：容器是信任边界（原理一）——DB 凭据不进容器（泄漏面最小化，offboarding 吊销 token 即断）；容器零监听零入站（攻击面最小化，容器侧无需鉴权实现）；portal 无需感知容器在线（心跳即在线证明）。
+- **container → portal**: the only channel = portal's **internal HTTP API** (`/api/internal/*`, H-B final D-5, issue #5: **through Traefik** — `Host(station.<base>) && PathPrefix(/api/internal)` + `ipAllowList` (derived exactly from `fde_networks`, one entry per `subnet`, topology.md §5.1) restricting the source, then looping back to portal's `127.0.0.1:8080`; the container side reaches it through `--add-host station.<base>:<gateway IP>`, see topology.md §4-L3. The original "reachable only from the `control` network, not through Traefik" was obsoleted together with the cancellation of `control`). All platform state writes (events / transcript / checkpoint / usage / approvals / state convergence) go through that API and are **persisted by portal to the DB** — **the container does not connect to the DB directly, and portal is the only business writer in Postgres**. The container's only platform credential is the **per-container token** (generated when the container is created, stored in the DB, injected into the container env), presented on every request with `Authorization: Bearer`, and it may only operate on this FDE's resources.
+- **portal → container**: **no active push, and the container listens on no port**. Instead agentd keeps an outbound **long-lived SSE connection (downstream)**: dispatch wake hints / approval decisions / stop commands / revocation; dispatching itself is **pull** (claim long-poll hold + NOTIFY/event wake on the portal side; push is deferred as a P2 optimization ⚠️ pending the decision-maker's confirmation).
+- **Lease and heartbeat** (parameters ⚠️ pending the decision-maker's confirmation): claim issues a lease (lease 90s), the heartbeat renews every 15s and doubles as the fallback poll for stop commands; 3 consecutive lost heartbeats (45s) declare the container dead, and lease expiry allows re-claim.
+- **Cancellation**: `AbortController` cannot cross processes → portal writes a `cancel_requested_at` marker in the DB, delivers it over the SSE `stop_request` with the heartbeat response as fallback, and agentd aborts the matching worker; terminal-state convergence is still reported by the runner side and persisted by portal.
+- **Why do it this way**: the container is the trust boundary (principle one) — DB credentials never enter the container (the leak surface is minimized, and revoking the token at offboarding cuts it off); the container has zero listening and zero inbound (the attack surface is minimized, and no authorization implementation is needed on the container side); portal does not need to know whether a container is online (the heartbeat is the proof of being online).
 
 ---
 
