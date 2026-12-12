@@ -847,22 +847,22 @@ The complete process model, outbound protocol, store adapter and run lifecycle d
 
 ---
 
-## 14. 部署与运维（裸 Linux host + Docker）
+## 14. Deployment and operations (bare Linux host + Docker)
 
-> **部署契约（compose 字段、镜像 pin、healthcheck、DB 迁移、Traefik 静态/动态配置、防火墙应用方式、socket-proxy、FDE 容器创建参数、readiness 语义、P1 范围）已独立成文：[`deploy-contract.md`](deploy-contract.md)**（P1 部署契约）。本节只保留规格层面的不变式与决策，字段级细节以该契约为准。
+> **The deployment contract (compose fields, image pins, healthcheck, DB migrations, Traefik static/dynamic configuration, how the firewall is applied, socket-proxy, FDE container creation parameters, readiness semantics, P1 scope) has been split out into its own document: [`deploy-contract.md`](deploy-contract.md)** (the P1 deployment contract). This section keeps only the spec-level invariants and decisions; field-level details defer to that contract.
 >
-> （注：任务原文写「§12 部署段」，但本文 §12 是「容器模板与工作区约定」，部署段实为 §14——按实际位置引用，本节即原「部署与运维」段。）
+> (Note: the task brief said "the deployment section of §12", but §12 of this document is "container templates and workspace conventions", and the deployment section is actually §14 — cite it by its actual location; this section is the original "deployment and operations" section.)
 
-- 平台栈用 `deploy/docker-compose.yml`：`station-edge`（Traefik，**host 网络**，独占 80/443，`--api=false`）+ `station-portal`（`backend` 网络，publish 仅 `127.0.0.1:8080` 回环）+ `station-db`（`backend` 网络，不 publish）+ `station-docker-proxy`（`backend` 网络，仅 portal 可达）；`station-litellm` 为显式 opt-in 的 `litellm` profile（H-B 定稿，issue #5；**compose 字段/healthcheck/volume/镜像 pin 见 deploy-contract.md §2/§3**）
-- FDE 容器由 portal 通过 Docker API 动态创建（模板化，非 compose）；**创建契约（网络 `--subnet`/`--add-host`/UID-GID/capability/agentd 命令）见 deploy-contract.md §5**
-- **数据持久化**：bind mount 一律 `/docker/<名称>/`（平台统一约定）；用户空间 `/srv/erix/users/<fde>/`（宿主路径，FDE 容器内映射 `/home/<user>`，见 [`user-space.md`](user-space.md) §2）；**宿主源↔容器目标↔权限见 deploy-contract.md §2**
-- `restart: unless-stopped`；DB 与 portal 配 healthcheck（**阈值与 readiness 语义见 deploy-contract.md §2/§8**）
-- **容器资源限额**：FDE 容器的创建参数（如 `--memory` 限额）只能由 portal 经 Docker API 设置（容器创建参数为平台侧独有）；`node_modules` 每项目目录一份（v0.1.x 写的是「每 worktree 一份」）的磁盘/内存压力在容器内由 FDE 用 pnpm store / npm cache 自行缓解（§12.2）
-- **可靠性**：中心 DB 是全平台单点；portal 无状态（状态在 DB），可重启。**DB 备份/高可用不在本项目范围**（系统级方案负责，决策者 2026-09，issue #3 评论）——平台侧只保证数据落卷（bind mount，见上）、DB 处于可被系统级备份方案备份的形态
-- **可观测**：run 事件、judge 决策、工具调用、访问审计、用量都在 DB，直接做看板
-- **长任务无人看** → 完成/失败/需审批时通知（邮件或 IM webhook）——**延后（P2+），P1 不做**（决策者 2026-09，issue #3 评论）。§7.1 本地 admin 登录告警、§11.4 出口策略未实施时的管理层书面知情，语义保留（它们是设计结论），但**通知通道实现同属延后事项**，不阻塞 P1
-- **运行时超时/租约/心跳/背压/时间权威/日志轮转**：见 [`env.md`](../env.md) §11「P1 运行时参数表」
-- **防火墙应用方式**（iptables-nft、幂等、fail-closed、docker/宿主重启恢复）：见 deploy-contract.md §4
+- The platform stack uses `deploy/docker-compose.yml`: `station-edge` (Traefik, **host networking**, exclusively on 80/443, `--api=false`) + `station-portal` (`backend` network, publish only the `127.0.0.1:8080` loopback) + `station-db` (`backend` network, not published) + `station-docker-proxy` (`backend` network, reachable only by the portal); `station-litellm` is an explicit opt-in `litellm` profile (H-B final, issue #5; **compose fields/healthcheck/volume/image pins: see deploy-contract.md §2/§3**)
+- FDE containers are created dynamically by the portal through the Docker API (templated, not compose); **the creation contract (network `--subnet`/`--add-host`/UID-GID/capability/agentd commands): see deploy-contract.md §5**
+- **Data persistence**: bind mounts always live under `/docker/<name>/` (a uniform platform convention); user space `/srv/erix/users/<fde>/` (a host path, mapped to `/home/<user>` inside the FDE container, see [`user-space.md`](user-space.md) §2); **host source ↔ container target ↔ permissions: see deploy-contract.md §2**
+- `restart: unless-stopped`; the DB and the portal are configured with a healthcheck (**thresholds and readiness semantics: see deploy-contract.md §2/§8**)
+- **Container resource limits**: the creation parameters of an FDE container (e.g. a `--memory` limit) can only be set by the portal via the Docker API (container creation parameters are exclusive to the platform side); the disk/memory pressure of one `node_modules` per project directory (v0.1.x wrote "one per worktree") is mitigated inside the container by the FDE itself using a pnpm store / npm cache (§12.2)
+- **Reliability**: the central DB is a single point for the whole platform; the portal is stateless (state lives in the DB) and can be restarted. **DB backup / high availability are out of scope for this project** (owned by the system-level solution, the decision-maker 2026-09, comment on issue #3) — the platform side only guarantees that data lands on volume (bind mount, see above) and that the DB is in a form a system-level backup solution can back up
+- **Observability**: run events, judge decisions, tool calls, access auditing, and usage all live in the DB, so dashboards can be built directly on them
+- **Long tasks go unwatched** → notify on completion / failure / when approval is needed (email or IM webhook) — **deferred (P2+), not done in P1** (the decision-maker 2026-09, comment on issue #3). The §7.1 local admin-login alert and the §11.4 management written acknowledgement for when the egress policy is not implemented keep their semantics (they are design conclusions), but **implementing the notification channel is itself a deferred item**; it does not block P1
+- **Runtime timeouts / leases / heartbeats / backpressure / time authority / log rotation**: see [`env.md`](../env.md) §11 "P1 runtime parameter table"
+- **How the firewall is applied** (iptables-nft, idempotent, fail-closed, recovery after docker/host restarts): see deploy-contract.md §4
 
 ---
 
