@@ -257,3 +257,26 @@ test('#1031·管理面·自助改密缺会话 id ⇒ 401 未认证（admin.js:11
   assert.equal(err.message, '未认证');
   assert.equal(err.en, 'unauthorized');
 });
+
+// ---------------------------------------------------------------------------
+// #1031 第 4 片·补漏：手搓错误对象（`new Error` + `err.code`/`err.httpStatus`）不走 AdminError 类，
+// `en` 必须自己挂。这两条 `last_admin` 是 provisioner / offboarding 抛的，由 `http.js` 的
+// `err.code === 'last_admin'` 分支重包成 HttpError（透传 `err.en`）。
+// 少了 `err.en` 时：中文管理员看到英文原文（就是修之前的状态）。
+// ---------------------------------------------------------------------------
+
+test('#1031 手搓 last_admin（provisioner / offboarding）自带中文 + en 对', () => {
+  for (const [file, zhFragment, enFragment] of [
+    ['provisioner.js', '没有 active 管理员', 'this is the last active administrator'],
+    ['offboarding.js', '没有 active 管理员', 'this is the last active administrator'],
+  ]) {
+    const src = fs.readFileSync(path.join('portal/src', file), 'utf8');
+    const at = src.indexOf("err.code = 'last_admin'");
+    assert.ok(at > 0, `${file} 应有 last_admin 手搓错误`);
+    // 往前 6 行内必须同时出现中文 message 与 err.en
+    const window = src.slice(Math.max(0, at - 700), at);
+    assert.match(window, new RegExp(zhFragment), `${file} 的 last_admin 中文腿`);
+    assert.match(window, /err\.en = /, `${file} 的 last_admin 必须挂 err.en（否则中文管理员看英文）`);
+    assert.match(window, new RegExp(enFragment), `${file} 的 last_admin 英文腿`);
+  }
+});

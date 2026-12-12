@@ -202,7 +202,9 @@ async function disableUser(pool, fdeId) {
     if (r.rows.length === 0) {
       const still = await client.query(`SELECT role, status FROM users WHERE id = $1`, [fdeId]);
       if (still.rows[0]?.role === 'admin' && still.rows[0]?.status === 'active') {
-        const err = new Error('this is the last active administrator, so offboarding (disabling) this account would leave no one in the admin console');
+        // #1031 第 4 片：手搓错误对象，`en` 自己挂（理由同 provisioner.js 同族那条）。
+        const err = new Error('这会让系统里没有 active 管理员，因此不能停用该账号（销号）');
+        err.en = 'this is the last active administrator, so offboarding (disabling) this account would leave no one in the admin console';
         err.code = 'last_admin';
         err.httpStatus = 409;
         err.details = { userId: fdeId };
