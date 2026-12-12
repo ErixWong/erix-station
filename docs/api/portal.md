@@ -986,21 +986,21 @@ UPDATE preview_grants SET state = 'revoked', revoked_at = COALESCE(revoked_at, n
 
 ### 2.9 P1 本地账号生命周期（bootstrap / 建第二个 FDE / 禁用恢复 / 密码与 TOTP）
 
-> 原则对齐（principles §4 Q3 倾向 (a)）：P1 本地账号**仅作 break-glass + bootstrap**，数量极少（admin 1~2、FDE 视 onboarding 需要），因此**不开放用户管理公开 API**，改走 **portal 侧 CLI**（跑在 portal 容器内，经 portal 唯一 DB 写方 + 审计），避免 P1 把账号管理面暴露给浏览器攻击面。OIDC 接入（P2）后日常账号走 JIT provisioning，本节 CLI 仍保留作破窗通道。
+> Principle alignment (principles §4 Q3 leans (a)): P1 local accounts are **only break-glass + bootstrap**, and few in number (1~2 admins, FDEs as onboarding requires), so **no public user-management API is opened**; it goes through a **portal-side CLI** instead (running inside the portal container, going through portal as the sole DB writer + audit), so that P1 does not expose the account-management surface to the browser attack surface. After OIDC is integrated (P2), day-to-day accounts use JIT provisioning; the CLI in this section is still kept as the break-glass channel.
 
-#### 2.9.1 第一个 admin（bootstrap）
+#### 2.9.1 The first admin (bootstrap)
 
 ```
 docker compose exec portal station-portal bootstrap-admin \
   --login <login> --display-name <name> [--email <email>] [--fde-name <name>]
 ```
 
-- 先迁移 DB 再执行；命令幂等：`users` 已有 active admin 时默认拒绝并提示，`--allow-extra` 才可加第 2 个（规格 §7.1：本地 admin 1~2 个）。
-- 建 `users`（`role='admin'`、`auth_source='local'`、`status='active'`、`fde_name` 缺省为 NULL）、生成随机初始口令 → argon2id 哈希入 `password_hash`、生成 TOTP 种子 → 入 `totp_secret`。
-- **输出**：一次性 `otpauth://totp/…` URI + 二维码（终端）+ 初始口令；**强制**首次登录后立即改口令（portal 对 `password_hash` 标记 `must_change` 或等价，见 §2.9.4）。TOTP 种子只在此处下发一次，之后不显示。
-- 每步写 `audit_log`（`auth.bootstrap_admin`）。
+- Migrates the DB first, then runs; the command is idempotent: when `users` already has an active admin it refuses by default and says so, and only `--allow-extra` may add a 2nd one (spec §7.1: 1~2 local admins).
+- Creates the `users` row (`role='admin'`, `auth_source='local'`, `status='active'`, `fde_name` defaults to NULL), generates a random initial passphrase → hashed with argon2id into `password_hash`, generates a TOTP seed → into `totp_secret`.
+- **Output**: a one-time `otpauth://totp/…` URI + a QR code (terminal) + the initial passphrase; changing the passphrase immediately after the first login is **mandatory** (portal marks `password_hash` with `must_change` or the equivalent, see §2.9.4). The TOTP seed is handed out only once, here, and is never shown again.
+- Writes `audit_log` at every step (`auth.bootstrap_admin`).
 
-**SQL 兜底**（仅 portal 无法启动时的恢复路径，⚠️ 危险）：直接 `INSERT` `users` 行——必须用与 portal 相同的 argon2id 参数生成 `password_hash`、以 base32 正确编码 `totp_secret`；此路径绕过审计与哈希一致性检查，**用完即弃、事后必须补齐审计**。
+**SQL fallback** (a recovery path only when portal cannot start, ⚠️ dangerous): `INSERT` a `users` row directly — you must generate `password_hash` with the same argon2id parameters as portal and encode `totp_secret` correctly in base32; this path bypasses audit and the hash-consistency check, **so it is discard-after-use and the audit must be filled in afterwards**.
 
 #### 2.9.2 第二个及后续 FDE 用户（P1 用 CLI）
 
