@@ -311,30 +311,30 @@ All write-method endpoints that **read a JSON body** (`POST` / `PUT` / `DELETE`,
 
 ### 2.2 `POST /api/auth/login`
 
-第一步：校验口令。响应按「第二因素选择规则」（下表）分五种：`totp_required`（进入 §2.3）、`email_code_required`（进入 §2.3a）、**`second_factor_choice`（#449 二选一：§2.3 与 §2.3a 两条任选其一都能过）**、`authenticated`（口令直通，直接建会话发 cookie）、或直接 `409 email_not_registered`。
+Step one: verify the passphrase. The response branches into five kinds according to "the selection rule for the second factor" (table below): `totp_required` (proceed to §2.3), `email_code_required` (proceed to §2.3a), **`second_factor_choice` (#449 pick-one-of-two: either §2.3 or §2.3a passes)**, `authenticated` (passphrase pass-through, creates a session and issues a cookie directly), or straight to `409 email_not_registered`.
 
-#### 第二因素选择规则（issue #449，实现为纯函数 `login-email-code.js#chooseSecondFactor`）
+#### The selection rule for the second factor (issue #449, implemented as a pure function `login-email-code.js#chooseSecondFactor`)
 
-按顺序取第一条命中的分支（**顺序本身就是契约**，别调换）。共**五分支**。
+Take the first branch that matches, in order (**the order itself is the contract**, do not swap it). There are **five branches** in total.
 
-判据里的「TOTP 走不走得通」= **绑过密钥**（`users.totp_secret IS NOT NULL`，DTO 里的 `totp_enabled`）**且**
-**管理员没关掉「允许用 TOTP 登录」**（`users.totp_login_enabled`，迁移 `0030`，默认 `true`）。
-⚠ 这两件事在 2026-11-10 之前是**同一位**，于是「密钥留着、但登录只走邮箱验证码」在界面上根本表达不出来
-（要嘛重绑、要嘛删密钥）。现在拆开：**关掉 `totp_login_enabled` 不清密钥**，随时可以再打开。
+In the criteria, "whether TOTP is workable" = **a key has been bound** (`users.totp_secret IS NOT NULL`, the `totp_enabled` in the DTO) **and**
+**the administrator has not turned off "allow logging in with TOTP"** (`users.totp_login_enabled`, migration `0030`, default `true`).
+⚠ Before 2026-11-10 these two things were **the same bit**, so "keep the key but let login go only through the email code" simply could not be expressed in the UI
+(either rebind, or delete the key). Now they are split: **turning off `totp_login_enabled` does not clear the key**, it can be reopened at any time.
 
-| # | TOTP 走不走得通（绑过 **且** 允许） | `users.mail_otp_enabled`（per-user 开关，迁移 0028）| `users.email` 非空 | 结果 | 说明 |
+| # | whether TOTP is workable (bound **and** allowed) | `users.mail_otp_enabled` (per-user switch, migration 0028) | `users.email` non-empty | result | description |
 |---|---|---|---|---|---|
-| ① | 是 | 是 | 是 | `200 status='second_factor_choice'` | **#449 新增**：TOTP **或** 邮箱验证码任一通过。**第一步不发信**（懒发信，feat-261110-01）：码的第一封由客户端切到邮箱档时调 §2.3b 发出。响应见下 |
-| ② | 是 | — | — | `200 status='totp_required'` | 进入 §2.3。**含「开关开但没邮箱」**——绝不因为缺邮箱把已绑 TOTP 的人挡在门外 |
-| ③ | 否 | 非 `true` | — | `200 status='authenticated'` | 口令直通（审计 `method='password_direct_no_second_factor'`，§2.2 末）。**含「绑过 TOTP 但管理员把两条都关了」**——管理台会红字警告，见 §2.2 末 |
-| ④ | 否 | 是 | 是 | `200 status='email_code_required'` | 发一枚邮箱验证码（§2.3a），**此时尚未登录**。**含「绑过 TOTP 但只允许邮件码」**（密钥原样保留，登录不碰它）。**窗口内（默认 60s）重复口令步 ⇒ 不铸新码、不再发信，复用已发的码**（#737：防脚本「拿不到会话就重试」刷屏；响应带 `email_reused:true` 与 `resend_after`，见下方字段表）|
-| ⑤ | 否 | 是 | 否 | `409 email_not_registered` | **绝不静默退回纯口令**；`message` 给出路「请联系管理员补录邮箱」 |
+| ① | yes | yes | yes | `200 status='second_factor_choice'` | **new in #449**: either the TOTP **or** the email verification code passes. **Step one sends no mail** (lazy send, feat-261110-01): the first code is sent by calling §2.3b when the client switches to the email-code tab. Response shown below |
+| ② | yes | — | — | `200 status='totp_required'` | proceed to §2.3. **Includes "switch on but no email"**——never keep a person who has bound TOTP out the door just because the email is missing |
+| ③ | no | not `true` | — | `200 status='authenticated'` | passphrase pass-through (audit `method='password_direct_no_second_factor'`, end of §2.2). **Includes "bound TOTP but the administrator turned off both"**——the admin console shows a red-text warning, see end of §2.2 |
+| ④ | no | yes | yes | `200 status='email_code_required'` | issue an email verification code (§2.3a), **not logged in yet at this point**. **Includes "bound TOTP but only the email code is allowed"** (the key is kept as-is, login does not touch it). **A repeated passphrase step within the window (default 60s) ⇒ does not mint a new code and sends no mail again, reuses the code already sent** (#737: to keep a script that "retries when it can't get a session" from flooding; the response carries `email_reused:true` and `resend_after`, see the field table below)|
+| ⑤ | no | yes | no | `409 email_not_registered` | **never silently fall back to passphrase only**; `message` gives a way out, "please contact the administrator to add an email" |
 
-- ⚠ **① 必须排在 ② 之前**（写反就是本单要修的死开关）：已绑 TOTP 的账号打开 `mail_otp_enabled` 后，界面显示「已启用」而实际一封码都不发、也没有任何提示。
+- ⚠ **① must be ordered before ②** (writing it backwards is exactly the dead switch this ticket fixes): after an account that has bound TOTP turns on `mail_otp_enabled`, the UI shows "enabled" yet not a single code is actually sent, and there is no hint either.
 
-- 两个「允许」都是**按用户**的：`users.mail_otp_enabled`（迁移 0028，默认 `false`）与 `users.totp_login_enabled`（迁移 `0030`，默认 `true`）。管理员在用户编辑 → **二次验证** tab 里是两个**独立勾选框**（可同时勾、也可都不勾；都不勾 = 只剩口令，界面上有红字警告）。全局 `mail_settings.transport` 只是 SMTP 连接配置，**不再是功能闸**（2026-11-06 口径：否则「管理员开了开关、界面显示已启用、实际永远走口令」是必然的死光纤）。它只决定**信发不发得出去**：④ 发不出去 ⇒ `503 email_channel_unavailable`（唯一第二因素发不出去就不能进）；① 在**未启用 / 发信限流**这两种可预判的情况下降级成仅 TOTP（**不报错**，见下方响应与 §1.2），而「配了但当下发不出去」在第一步看不出来（懒发信不试发），推迟到 §2.3b 发第一封时才暴成 `503`。「读取失败 / 急停」的 fail-open 口径见 §2.3a 末尾。
-- 未启用时的口令直通**不是无声的**：启动日志会打一条 `level:'warn'`（`[auth] email verification code disabled (mail settings unavailable or MAIL_TRANSPORT=disabled); accounts without TOTP log in with password only`），且成功登录审计的 `method` 写的是 `password_direct_no_second_factor`（不是笼统的 `password_direct`）——「这一层没做第二因素」在日志与审计里都能被查到。
-- `auth.login_success` 的 `details.method` 是个**四值枚举**（运维拿它区分「走的哪条第二因素」）：`password_direct_no_second_factor`（口令直通）/ `totp`（TOTP 通过）/ `email_code`（邮箱码通过且**该账号没有** TOTP）/ **`email_code_alt`**（#449 新增：邮箱码通过、但**该账号同时有 TOTP** ⇒ 用户主动走了两条里较弱的那一条）。OR 语义让「第二因素强度 = 两者中较弱的」，这不是 bug（是决策者的选择），但**必须可审计**。
+- Both "allowed" flags are **per-user**: `users.mail_otp_enabled` (migration 0028, default `false`) and `users.totp_login_enabled` (migration `0030`, default `true`). In the admin's user-edit → **two-factor** tab they are two **independent checkboxes** (both can be ticked, or neither; neither = only the passphrase remains, with a red-text warning in the UI). The global `mail_settings.transport` is only the SMTP connection configuration, **no longer a feature gate** (in the 2026-11-06 terms: otherwise "the administrator turned the switch on, the UI shows enabled, but in practice it always goes through the passphrase" would be an inevitable dead fiber). It only decides **whether the mail can go out at all**: ④ cannot go out ⇒ `503 email_channel_unavailable` (if the only second factor cannot go out, no one can proceed); ① under the two predictable conditions of **not enabled / send-rate-limited** degrades to TOTP only (**no error**, see the response below and §1.2), while "configured but cannot go out right now" cannot be seen at step one (lazy send does not try sending), deferred to when §2.3b sends the first mail and it surfaces as `503`. The fail-open in the terms of "read failure / kill switch" is at the end of §2.3a.
+- The passphrase pass-through when not enabled **is not silent**: the startup log prints one `level:'warn'` line (`[auth] email verification code disabled (mail settings unavailable or MAIL_TRANSPORT=disabled); accounts without TOTP log in with password only`), and the `method` of the successful-login audit is written as `password_direct_no_second_factor` (not the blanket `password_direct`)——"this layer did no second factor" can be found in both the log and the audit.
+- `details.method` of `auth.login_success` is a **four-value enum** (ops uses it to tell "which second factor was taken"): `password_direct_no_second_factor` (passphrase pass-through) / `totp` (TOTP passed) / `email_code` (email code passed and **the account has no** TOTP) / **`email_code_alt`** (new in #449: email code passed, but **the account also has TOTP** ⇒ the user deliberately took the weaker of the two). The OR semantics make "the second-factor strength = the weaker of the two", which is not a bug (it is the decision-maker's choice), but it **must be auditable**.
 
 请求：
 
