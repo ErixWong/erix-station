@@ -721,4 +721,30 @@ describe('UserLlmPane · 三个槽位的回填按单源谓词解析（#1091 二�
     // 那种等价写法的回归由闸的第 4 条（禁消费点出现任何 `.type` 比较）负责。
     expect(valueOf('[data-test="vision-model"]')).toBe('at-vis');
   });
+
+  it('配进专用槽的类型不在那一行里时不回填（钉住循环用的是**该槽**那一行，不是主槽那一行）', async () => {
+    // 上一那条分不出「循环里把槽位写成 'main'」：主槽那一行也含 vision，所以 at-vis 照样能回填。
+    // 本例把「主槽行里有、专用槽行里没有」的类型配进专用槽：误用主槽判据就会错填，这里当场红。
+    // （它仍然分不出 `m.type === slot`——两个专用槽上与谓词今天等价，那类回归由闸的第 4 条负责。）
+    const cfgMismatch = {
+      config: {
+        ...GET_CONFIG.config,
+        main: { model_id: 'pk-at-text', name: 'N Text', type: 'text' },
+        embedding: { model_id: 'pk-at-vis', name: 'N Vis', type: 'vision' },
+        vision: { model_id: 'pk-at-text', name: 'N Text', type: 'text' },
+      },
+      active_run: false,
+    };
+    const { wrapper } = await mountPane(
+      (url, init) => (url === '/api/admin/fdes/alice/llm' && !init?.method ? jsonResponse(200, cfgMismatch) : undefined),
+      FDE_USER,
+      [],
+      ALL_TYPE_PROVIDERS,
+    );
+    const valueOf = (selector: string) => (wrapper.find(selector).element as HTMLSelectElement).value;
+
+    expect(valueOf('[data-test="main-model"]')).toBe('at-text');
+    expect(valueOf('[data-test="embedding-model"]')).toBe('');
+    expect(valueOf('[data-test="vision-model"]')).toBe('');
+  });
 });

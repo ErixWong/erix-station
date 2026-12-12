@@ -15,9 +15,9 @@
  *      （把顺序打平也是一种副本）；
  *   3. 四个消费点文件各自 import 了单源（写法放宽：`@shared/llm-slots`、`@shared/llm-slots.js`、
  *      `../shared/llm-slots.js` 都算，花括号可跨行，也支持 `import * as ns` 命名空间写法）；
- *   4. 判据里**真的调用了**单源谓词：消费点不得再自己比 `model.type`（**比字面量、比变量都算**，
- *      只有 `=== undefined` 那种判存在的写法放行），且每个该处理的槽位都找得到一次
- *      `slotAcceptsType(`、总调用次数不低于该文件的下限；
+ *   4. 判据里**真的调用了**单源谓词：消费点不得再自己比模型类型（**点属性 `.type` 与方括号 `['type']`
+ *      都算，比字面量与比变量都算**，只有 `=== undefined` 那种判存在的写法放行），且每个该处理的
+ *      槽位都找得到一次 `slotAcceptsType(`、总调用次数不低于该文件的下限；
  *   5. `DEDICATED_SLOT_KEYS` 是从表本身派生的（不是又抄一份专用槽名单），且未知槽位名一律
  *      显式抛错（不许退化成静默 false 或裸的 `Cannot read properties`）；
  *   6. `llm.js` 的死导出 `MAIN_SLOT_MODEL_TYPES` 已从导出面消失，且全仓没有任何旧本地声明；
@@ -50,8 +50,7 @@ const SLOT_EMBEDDING = TYPE_EMBEDDING;
 const SLOT_VISION = TYPE_VISION;
 const MAIN_SLOTS = Object.freeze([SLOT_MAIN, SLOT_EMBEDDING, SLOT_VISION]);
 
-/** 网关目录里出现过的全部模型类型（第 4 条禁「字面量比类型」时要用它拼候选清单）。 */
-/** 网关目录里出现过的全部模型类型（第 4 条的形状禁比较之外，第 1 条还用它们钉「表不许溢出目录类型」）。 */
+/** 网关目录里出现过的全部模型类型（第 1 条用它钉「表不许溢出目录里的类型」）。 */
 const ALL_GATEWAY_TYPES = [TYPE_TEXT, TYPE_EMBEDDING, TYPE_VISION, 'rerank', 'audio-tts', 'audio-stt', 'image-gen'];
 
 const esc = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -111,14 +110,14 @@ const PARAM_CALL_RE = /slotAcceptsType\(\s*slot\b/;
  * 而它正是「槽名 == 类型名」那个假设的载体——在两个专用槽上它与谓词**今天等价**，
  * 所以行为测也照不出它，只有这条形状规则能挡住它回来（#1091 二轮评审的 blocking 项）。
  * 例外：`=== undefined` 这类判存在（`llm.js` 拼 provider 载荷在用），不是槽位判据。
- * 已知边界（宁可少咬也不误红）：`switch (model.type)`、`model['type'] === …`、以及拆成两行的比较，
- * 都在本正则之外；扫不到 `.jsx`/`.svelte` 以外的新文件类型时也得同步 `SOURCE_EXT`。
+ * 已知边界（宁可少咬也不误红）：`switch (model.type)` 与拆成两行的比较在本正则之外；
+ * 新增文件类型时要同步 `SOURCE_EXT`（已含 `.jsx`/`.vue`）。
  *
  * ⚠ 不要改回 lookahead 写法：`[!=]==?` 会回溯——`===` 可以只吃掉 `==`，剩下的 `=`
  * 让 `(?!undefined)` 直接成立，于是 `=== undefined` 那个例外会被静默失效（实测过）。
  * 所以这里拓出右值再判。
  */
-const TYPE_COMPARE_RE = /\.type\s*[!=]==?\s*([^\s)&|,;]+)/g;
+const TYPE_COMPARE_RE = /(?:\.type|\[\s*['"]type['"]\s*\])\s*[!=]==?\s*([^\s)&|,;]+)/g;
 /** 豁免的右值：判存在（`llm.js` 拼 provider 载荷在用），不是槽位判据。 */
 const isExemptCompareRhs = (rhs) => rhs === 'undefined' || rhs === 'void';
 
@@ -145,7 +144,8 @@ function collectSourceFiles(dir, acc = []) {
 const countNeedle = (text, needle) => text.split(needle).length - 1;
 const relToRepo = (file) => file.slice(REPO.length + 1);
 /**
- * 按行抓消费点的 `.type` 比较，报错要点名 `文件:行号 (那一段写法)`，而不是只说「这个文件有副本」。
+ * 按行抓消费点的模型类型比较（点属性 `.type` 与方括号 `['type']` 两种写法都拓），
+ * 报错要点名 `文件:行号 (那一段写法)`，而不是只说「这个文件有副本」。
  * 右值拓出来交给 isExemptCompareRhs 判豁免（见 TYPE_COMPARE_RE 上方的回溯陷阱说明）。
  */
 function typeCompareHits(file, source = readFileSync(file, 'utf8')) {
@@ -225,7 +225,7 @@ test('数组字面量全仓只在 portal/shared/llm-slots.js 出现一次，两�
   assert.deepEqual(offenders, [], '这些地方又抄了一份判据字面量（顺序打平也算），应当 import 单源并调谓词');
 });
 
-test('消费点不得再自己比 model.type（比字面量、比变量都算；`=== undefined` 除外）', () => {
+test('消费点不得再自己比模型类型（点属性与方括号都算；`=== undefined` 除外）', () => {
   const offenders = [];
   for (const { rel } of CONSUMERS) {
     const file = resolve(PORTAL, rel);
