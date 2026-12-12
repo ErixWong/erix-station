@@ -547,13 +547,13 @@ Browser EventSource (after a disconnect, replays using Last-Event-ID, portal.md 
   There are only two real loss signals: ① a `event: resync` control frame that the portal sends on its own initiative (the pre-replay buffer overflowed, portal.md §5.1);
   ② the browser's own `EventSource` disconnecting and reconnecting (which naturally carries `Last-Event-ID`, replaying all events with `seq > lastEventId`).
   The reconnect cursor uses **the largest `seq` already received locally** (portal.md §5.1/#25 ruling). The portal's broadcast layer still pushes in seq order (when transactions commit out of order, events are reordered by seq before sending).
-- **断线重放**：portal 端语义已在 portal.md §5.2 定义（补发大于 `Last-Event-ID` 的全部事件）；容器侧 portal↔agentd 通道**无重放概念**——agentd 未确认的事件本地持有，重连后续传。
-- **排序语义澄清（issue #8，解决「乱序不影响正确性」vs「严格递增」的矛盾）**：二者指不同的东西——
-  - `seq` 是 **session 全局回放游标**：按**到达顺序**分配、**单调递增**（SSE `Last-Event-ID` 依据）、
-    **自 #502 起允许跳号**（stream 档不分配 + 重投烧号，§7.3）——**「无空洞」已不是验收判据**；
-    它不是 run 内逻辑顺序。
-  - run 内**逻辑顺序**由 `client_event_id` 的 `(attempt, 计数)` 编码。
-  - 「乱序不影响正确性」成立，因为：① 逐事件 `client_event_id` 幂等去重，重复/乱序到达不产生副作用；② 事件自包含（无位置依赖）；③ 投递纪律保证 attempt N 的事件在 attempt N+1 之前全部 200 确认或丢弃（§7.5/§7.6），DB 内不存在跨 attempt 乱序混合。「严格递增」只对 `seq` 游标成立，二者不冲突。
+- **Reconnect replay**: the portal-side semantics are already defined in portal.md §5.2 (replay all events greater than `Last-Event-ID`); the container-side portal↔agentd channel has **no concept of replay** — events not yet acknowledged by agentd are held locally and continue being sent after reconnection.
+- **Ordering semantics clarified (issue #8, resolving the contradiction between "out-of-order does not affect correctness" and "strictly increasing")**: the two refer to different things —
+  - `seq` is the **session-global replay cursor**: allocated in **arrival order**, **monotonically increasing** (the basis for SSE `Last-Event-ID`),
+    **skipping numbers is allowed since #502** (the stream tier gets no allocation + redelivery burns numbers, §7.3) — **"no holes" is no longer an acceptance criterion**;
+    it is not the logical order within a run.
+  - The **logical order** within a run is encoded by `client_event_id`'s `(attempt, counter)`.
+  - "Out-of-order does not affect correctness" holds because: ① per-event `client_event_id` idempotent deduplication means duplicate or out-of-order arrivals produce no side effects; ② events are self-contained (no positional dependencies); ③ delivery discipline guarantees that all of attempt N's events are either acknowledged with 200 or discarded before attempt N+1 (§7.5/§7.6), so no cross-attempt out-of-order mixing exists in the DB. "Strictly increasing" holds only for the `seq` cursor; the two do not conflict.
 
 ### 7.4 背压上限与应急持久化
 
