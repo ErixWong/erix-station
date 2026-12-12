@@ -1314,15 +1314,45 @@ test('#255⑤ portal.md：新端点、新错误码、登录新字段、§2.11a �
   }
 
   // §2.11a：门本体 + 放行清单**逐条**对齐代码常量（少写一条就是文档漂移）
-  const gate = section('### 2.11a 受限会话门', '## 3. 项目（Projects）');
+  // （M-16c/d/e 起本节已英文化 ⇒ 锚点换成英文抬头，被换下的中文原语全部挪进下面的镜像块，断言条数只增不减）
+  const gate = section('### 2.11a The restricted-session gate', '## 3. 项目（Projects）');
   assert.match(gate, /403/);
   assert.match(gate, /RESTRICTED_SESSION_ALLOWLIST/);
   for (const entry of RESTRICTED_SESSION_ALLOWLIST) {
     const shown = entry.prefix ? `${entry.path}*` : entry.path;
     assert.ok(gate.includes(shown), `§2.11a 的清单表少了 ${entry.method} ${shown}`);
   }
-  assert.match(gate, /新旧两条都覆盖/, '新旧登录路径的 307 顺序契约要写进文档');
-  assert.match(gate, /不写审计/, '「门不写审计」是刻意决定，理由要在文档里');
+  // M-16f：原中文钉「新旧两条都覆盖」「不写审计」改钉英文里真正写的原语（镜像侧另钉中文，见下方 zhGate 块）。
+  assert.match(gate, /both the old entry and the new one are covered/, '新旧登录路径的 307 顺序契约要写进英文文档（M-16f 改钉英文原语）');
+  assert.match(gate, /No audit row is written/, '「门不写审计」是刻意决定，理由要在英文文档里（M-16f 改钉英文原语）');
+  // M-16f 新增：本节的安全面原语一条都不许在翻译中消失（只增不减）。
+  assert.match(gate, /`users\.must_change_password = true` ⇒ that session is \*\*restricted\*\*/, '进受限态的条件要留在英文文档里（M-16f）');
+  assert.match(gate, /it does not change the identity, does not revoke the session and does not affect the preview/, '受限只改可达面、不吊销会话、不影响预览要留在英文文档里（M-16f）');
+  assert.match(gate, /right after the #234 CSRF gate and before dispatching to any handler/, '本门挂在 #234 之后、handler 之前要留在英文文档里（M-16f）');
+  assert.match(gate, /\*\*The two gates do not share an exemption table\*\*/, '两道门不共用豁免表要留在英文文档里（M-16f）');
+  assert.match(gate, /the \*\*only way out\*\* of the restricted state \(§2\.6a\)/, '出口只有 §2.6a 一条要留在英文文档里（M-16f）');
+  assert.match(gate, /`details = \{action:"change_password", endpoint:"POST \/api\/me\/password"\}`/, '清单之外的 403 的 details 字面量要逐字留在英文文档里（M-16f）');
+  assert.match(gate, /so it \*\*does not\*\* turn any existing 401 into a 403/, '本门不把既有 401 改成 403 这条否定要留在英文文档里（M-16f）');
+  assert.match(gate, /is an \*\*exact match\*\* rather than a prefix/, '`/api/me` 精确匹配而非前缀要留在英文文档里（M-16f）');
+  assert.match(gate, /\*\*`admin` is blocked too\*\*/, 'admin 也被挡这条边界要留在英文文档里（M-16f）');
+  assert.match(gate, /the whole chain still does \*\*one\*\* `login_sessions` lookup per request, not two/, '每请求只查一次 login_sessions 的成本口径要留在英文文档里（M-16f）');
+  assert.match(gate, /`每请求恰查一次 login_sessions`/, '程序真发的用例名原语必须逐字留在英文文档里（M-16f）');
+  assert.match(gate, /Traefik treats it only as an authentication failure/, 'forward-auth 被挡会让整片预览平面一起挂的雷要留在英文文档里（M-16f）');
+  assert.match(gate, /the only way out inside this ticket is a `curl`\/API call\*\*/, '本单不含前端时唯一出口是 curl/API 要留在英文文档里（M-16f）');
+  {
+    // 中文镜像（portal.zh.md §2.11a 的中文原语仍在：被换下的中文钉只能落在镜像侧）。
+    const zhDoc = fs.readFileSync(path.join(HERE, '../../docs/api/portal.zh.md'), 'utf8');
+    const zhGateStart = zhDoc.indexOf('### 2.11a 受限会话门');
+    assert.notEqual(zhGateStart, -1, 'portal.zh.md 的 §2.11a 中文抬头必须还在（被换下的中文原语只能落在镜像侧）');
+    const zhGate = zhDoc.slice(zhGateStart, zhDoc.indexOf('### 2.12 ', zhGateStart));
+    assert.match(zhGate, /新旧两条都覆盖/, 'portal.zh.md 的「新旧两条都覆盖」必须仍是中文（M-16f）');
+    assert.match(zhGate, /不写审计/, 'portal.zh.md 的「不写审计」必须仍是中文（M-16f）');
+    assert.match(zhGate, /唯一出口/, 'portal.zh.md 的「唯一出口」必须仍是中文（M-16f）');
+    assert.match(zhGate, /精确匹配/, 'portal.zh.md 的「精确匹配」必须仍是中文（M-16f）');
+    assert.match(zhGate, /本单最大的雷/, 'portal.zh.md 的「本单最大的雷」必须仍是中文（M-16f）');
+    assert.match(zhGate, /\*\*不会\*\*把任何既有 401 变成 403/, 'portal.zh.md 的「不把既有 401 变成 403」必须仍是中文（M-16f）');
+    assert.match(zhGate, /每请求恰查一次 login_sessions/, 'portal.zh.md 的用例名原语必须仍是中文（M-16f）');
+  }
 
   // §2.9.4 策略表：从「规格愿望」改成「已实现口径」，并保住 bootstrap 不对称这条决策
   // （M-15c 起本节已英文化：改钉英文原语，中文镜像另钉）
