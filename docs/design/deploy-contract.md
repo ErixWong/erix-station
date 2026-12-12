@@ -73,19 +73,19 @@ Architecture decisions already made (spec appendix A D1~D10 + topology D-1~D-10)
 > **One account that does not reproduce, recorded separately (verified in place during #777 batch D)**: some document says compose contains a `kkfileview` service that the documents never mention.
 > Verified in place: `grep -rn kkfileview docs deploy` ⇒ **zero hits** (compose has no such service and the documents do not have it either) ⇒ not registered and not deleted, recorded here only.
 
-## 2. compose 契约（network / publish / volume / depends_on / healthcheck / env_file）
+## 2. compose contract (network / publish / volume / depends_on / healthcheck / env_file)
 
-> 本节给出 P1 核心 compose 服务与开发期 helper 的字段级契约，并补充 issue #117 的可选 `station-litellm` profile；`deploy/docker-compose.yml` 按此生成。FDE 容器**不在 compose 内**（由 portal 经 Docker API 动态创建，§6）。
+> This section gives the field-level contract for the P1 core compose services and the development-phase helper, and adds the optional `station-litellm` profile of issue #117; `deploy/docker-compose.yml` is generated from it. FDE containers are **not in compose** (created dynamically by portal via the Docker API, §6).
 
-### 2.1 网络
+### 2.1 Networks
 
-| 网络 | 声明方式 | 成员 |
+| Network | How declared | Members |
 |---|---|---|
-| `backend` | compose 顶层 `networks.backend`，`ipam.config[].subnet = 172.30.0.0/24`（**显式**，不与 FDE 池 `10.200.0.0/16`/`10.201.0.0/16` 及既有 bridge 重叠，env §5.2）；**生产取值可由 `BACKEND_SUBNET` 覆盖，须避开宿主既有网段（开发期见 env.md §0）** | `station-portal` + `station-db` + `station-docker-proxy` + `station-litellm`（issue #117 phase 1，profile opt-in） |
-| `host` | Traefik `network_mode: host`（**零 docker 网络接入**，topology §2.2 D-2） | `station-edge` |
+| `backend` | top-level compose `networks.backend`, `ipam.config[].subnet = 172.30.0.0/24` (**explicit**, does not overlap the FDE pools `10.200.0.0/16`/`10.201.0.0/16` or existing bridges, env §5.2); **the production value can be overridden by `BACKEND_SUBNET` and must avoid the host's existing subnets (for the development phase see env.md §0)** | `station-portal` + `station-db` + `station-docker-proxy` + `station-litellm` (issue #117 phase 1, profile opt-in) |
+| `host` | Traefik `network_mode: host` (**zero docker network attachment**, topology §2.2 D-2) | `station-edge` |
 
-- FDE 网络 `fde-<name>` **不在 compose 内**，由 portal 经 Docker API 显式 `--subnet` 创建（§6）。
-- 仅 `backend` 与 `host`；`control`/`edge` 已取消（topology §2.3）。
+- The FDE network `fde-<name>` is **not in compose**, created explicitly by portal via the Docker API with `--subnet` (§6).
+- Only `backend` and `host`; `control`/`edge` have been removed (topology §2.3).
 
 ### 2.2 每服务字段
 
