@@ -15,6 +15,8 @@ import { AUTO_FOLLOW_GAP } from '../lib/constants';
 import { foldFootprint, foldHeadline, foldRange, foldRailNodes, type FoldEntry } from '../lib/foldIndex';
 import { useSidebarWidth, SIDEBAR_MAX, SIDEBAR_MIN } from '../composables/useSidebarWidth';
 import SidebarPanel from '../components/SidebarPanel.vue';
+// issue #1041：文件预览从侧栏内部的居中 modal 改成挂在 <main> 里的右侧面板（消息流的兄弟）。
+import FilePreviewPanel from '../components/FilePreviewPanel.vue';
 import StreamPanel from '../components/StreamPanel.vue';
 // issue #816 第④步a：面板行「查看原文」的渲染本体（与 StreamPanel 旧横幅共用同一份实现）。
 import FoldOriginalTurns from '../components/FoldOriginalTurns.vue';
@@ -177,7 +179,16 @@ onMounted(async () => {
 // ---- issue #55 B4：移动端抽屉（≤768px，Tailwind max-md: 变体替代旧 offcanvas 桥接）----
 const drawerOpen = ref(false);
 // 切目录/切会话（离开会话）时收起抽屉——旧 switchProject/openSession 的 classList.remove('drawer-open')。
-watch([() => store.dirCwd, () => store.sessionId], () => { drawerOpen.value = false; });
+// #1044 F3：同时清预览目标——否则面板继续显示旧目录的文件（v-if 仍真、cwd 已陈旧）。
+watch([() => store.dirCwd, () => store.sessionId], () => { drawerOpen.value = false; previewTarget.value = null; });
+
+// ---- issue #1041：文件预览面板的目标（由 SidebarPanel emit preview-file 递上来）----
+// 状态为何在视图：面板要是 <main> 内消息 <section> 的**兄弟**（>=1024px inline、更窄走全屏 sheet），
+// 而目录树在 <aside> 里——状态留在侧栏就只能挂回遮罩层。null = 面板未挂载（v-if）。
+const previewTarget = ref<{ cwd: string; path: string } | null>(null);
+function onPreviewFile(payload: { cwd: string; path: string }) {
+  previewTarget.value = payload;
+}
 
 // ---- issue #84 P5.4：顶栏 cwd 徽标（📁 短名；hover 全路径；点击复制）----
 const dirShortName = computed(() => store.currentDir?.name ?? store.dirCwd?.split('/').pop() ?? '');
@@ -503,7 +514,7 @@ function onFoldNodeClick(index: number): void {
       >
         <!-- issue #472：上传成功 ⇒ 重判收工灯（新文件未跟踪 ⇒ 灯该变红；D9「红是进度不是警报」）。
              不重判就是骗人：磁盘上多了没跟踪的文件，灯还说「已收工」。 -->
-        <SidebarPanel @select-session="onSelectSession" @new-session="onNewSession" @files-changed="gitLight.load()" />
+        <SidebarPanel @select-session="onSelectSession" @new-session="onNewSession" @files-changed="gitLight.load()" @preview-file="onPreviewFile" />
       </aside>
       <!-- issue #90：拖拽把手 = aside 右缘兄弟元素（aside 内 overflow-y-auto，不放内部避免与滚动条打架） -->
       <div
@@ -521,7 +532,7 @@ function onFoldNodeClick(index: number): void {
         @keydown="sidebar.onHandleKeydown"
       ></div>
 
-      <section class="relative flex flex-1 flex-col min-w-0">
+      <section class="relative flex flex-1 flex-col min-w-0" :class="previewTarget ? 'lg:min-w-[24rem]' : ''">
         <!-- issue #816 常驻条：在滚动容器**之外**（不随消息流滚走），无折叠（`sessionFolds === []`）时
              整条不渲染。它是「这个会话已经丢了多早期细节」的真信号（#197 同源口径），展开才看清单。 -->
         <button
@@ -670,6 +681,15 @@ function onFoldNodeClick(index: number): void {
           @click="jumpToLatest"
         >{{ t('workbench.toLatest') }}</button>
       </section>
+      <!-- issue #1041：文件预览面板（v-if 挂载：打开才发 /api/file，关闭即卸载归还焦点）。
+           它是消息 section 的**兄弟**而不是其子元素：桌面把消息流**压缩**（不遮住），
+           组件自己按视口分两档（桌面 inline / <768px 全屏 sheet）。 -->
+      <FilePreviewPanel
+        v-if="previewTarget"
+        :cwd="previewTarget.cwd"
+        :path="previewTarget.path"
+        @close="previewTarget = null"
+      />
     </main>
   </div>
 </template>

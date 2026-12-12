@@ -1,5 +1,18 @@
 <script setup lang="ts">
-// 文件预览 modal（issue #84 P6 第一版；#366 P0/P1/P2 扩通道）：目录树文件节点点击 → 本 modal。
+// 文件预览面板（issue #84 P6 第一版；#366 P0/P1/P2 扩通道；#1041 由居中 modal 改成右侧面板）：
+// 目录树文件节点点击 → 本面板。**形态两档**（断点取 lg=1024px，不是 md=768px）：
+//   桌面 ≥1024px —— <main> 内消息 <section> 的**兄弟**（inline 面板）：宽度 lg:w-[42rem]（**可被压缩**，
+//                  配合消息区的 lg:min-w-[24rem] 保证消息流恒留 ≥24rem）、满高、左边框；消息流被
+//                  **压缩**而不是被遮住，**无遮罩**、**不锁背景滚动**；
+//   移动 <1024px —— 全屏 sheet（max-lg:fixed max-lg:inset-0 max-lg:z-50）+ 遮罩（点遮罩关闭）。
+// **为什么用 lg 不用 md**（#1044 F1）：侧栏可拖到 480px（useSidebarWidth 的 SIDEBAR_MAX），
+//   768–1023px 视口放不下「侧栏 480 + 消息 24rem + inline 面板」，硬开面板会横向溢出；
+//   故 inline 面板从 ≥1024px 才开始，窄于此一律走全屏 sheet。
+// **视口分档的语义**：宽屏（>=1024px）是**并列 region**——无 aria-modal、不锁背景滚动、Tab 不受约束
+// （要能 Tab 到旁边的对话）；窄屏（<1024px）有全屏遮罩，语义就是**真模态**：role=dialog +
+// aria-modal=true + 锁背景滚动（引用计数共享锁，见 useBodyScrollLock）+ Tab 在面板内循环。
+// 档位由 useIsWide（matchMedia）告知；jsdom 无 matchMedia 实现 ⇒ 降级为宽屏（不做额外约束）。
+// 断点与 useViewport 的 WIDE_QUERY（1024px）必须一致，改一处要改两处。
 // 渲染通道（lib/previewRoute.ts 的纯函数按扩展名分流）：
 //   native-json —— 文本/Markdown/图片：/api/file JSON 契约，逐字节沿用 #84 行为
 //                  （Markdown 复用 lib/markdown.ts + mermaid；文本 <pre>；图片 base64 <img>）；
@@ -8,20 +21,23 @@
 //   native-zip —— zip：jszip 只列目录（不解压、不单项下载）；
 //   other —— 清单外：不发任何请求，直接给下载。
 // 失败态（413/415/502/网络）：错误 message 直显 + 「下载」按钮（P0：死路页的出口）。
-// 交互对齐 SessionPickerModal：dialog 语义（role/aria-modal）、Esc 关闭、打开焦点进 dialog、
-// 关闭归还触发按钮、锁背景滚动。
+// 交互：Esc 关闭、打开焦点移入面板容器、关闭归还触发按钮（对齐 SessionPickerModal 的**焦点**部分；
+// 它的居中 dialog 布局与背景滚动锁定都不是本面板的语义——inline 面板不锁整页滚动）。
 import { computed, defineAsyncComponent, defineComponent, h, nextTick, onMounted, onUnmounted, ref, useTemplateRef, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { api } from '../api';
 import { renderMarkdown } from '../lib/markdown';
 // 与 StreamPanel 同口径：.md 预览里的 ```mermaid 块也挂图（v-html 落定后 DOM 后处理）。
 import { vMermaid } from '../directives/mermaid';
+// #1044 F4：宽屏 = 并列 region（不锁滚动、无 aria-modal）；窄屏 = 模态 sheet（锁滚动 + 焦点约束）。
+import { useIsWide } from '../composables/useViewport';
+import { acquireBodyScrollLock } from '../composables/useBodyScrollLock';
 import {
   downloadUrl, extOf, isDelimitedName, isMarkdownName, jsonPreviewUrl, previewChannel, streamMediaKind,
   streamPreviewUrl,
 } from '../lib/previewRoute';
 // #795：前端渲染通道（docx/xlsx/xls/pptx/zip）。四个组件各自经 useFileBytes 取字节，
-// 失败/超限只 emit failed，提示与下载出口统一在本模态框出（组件自己不做下载按钮）。
+// 失败/超限只 emit failed，提示与下载出口统一在本面板出（组件自己不做下载按钮）。
 import OfficeDocxPreview from './OfficeDocxPreview.vue';
 import OfficeSheetPreview from './OfficeSheetPreview.vue';
 import OfficePptxPreview from './OfficePptxPreview.vue';
@@ -79,8 +95,29 @@ const officeKind = computed(() => {
 });
 // #1030 A3：Markdown 预览/源码两态，默认 preview（零回归）；换文件时复位。
 const mdSourceMode = ref(false);
-// 换文件时清掉上一个文件的降级态与 Markdown 源码态（否则新文件一挂载就先显示旧状态）。
-watch(() => [props.cwd, props.path], () => { officeFail.value = ''; mdSourceMode.value = false; });
+// #1044 F2：换目标必须**完整重载**。面板不再随目标卸载（v-if 只看 previewTarget 是否为真），
+// 旧实现只在 onMounted 拉一次 ⇒ 点第二个文件会出现「标题变、内容还是上一个文件」。
+// 顺带清掉上一个文件的降级态与 Markdown 源码态（否则新文件一挂载就先显示旧状态）。
+watch(() => [props.cwd, props.path], () => {
+  // #1044 终评 F1：换目标时**无条件**让在飞请求失效。
+  // 只在 native-json 分支里 ++ 是不够的：JSON 预览切到非 JSON（PDF/音视频/office）时
+  // 不会再调 loadJson，序号不变 ⇒ 旧响应回来仍被判「当前」，把标题写成上一个文件
+  // （实测：切到 b.pdf 后头部仍显示 📄 a.txt）。
+  loadSeq += 1;
+  officeFail.value = '';
+  mdSourceMode.value = false;
+  preview.value = null;
+  error.value = '';
+  loading.value = true;
+  if (channel.value === 'native-json') {
+    const seq = loadSeq + 1; // loadJson 内部会再 ++，这里预判本次序号
+    void loadJson().finally(() => { if (seq === loadSeq) loading.value = false; });
+  } else {
+    // native-office / native-zip：字节由子组件自己取，靠模板上的 :key 重挂；
+    // native-stream / other：不发请求。
+    loading.value = false;
+  }
+});
 
 // Markdown 分支（.md/.markdown）复用既有渲染器；CSV/TSV 走表格；其余文本走源码视图。
 const isMarkdown = computed(() => isMarkdownName(preview.value?.name ?? ''));
@@ -89,58 +126,116 @@ const html = computed(() =>
   preview.value && isMarkdown.value ? renderMarkdown(preview.value.data) : '',
 );
 
+/** 请求序号：#1044 复审反例——A 未返回时切到 B，B 先回、A 后回会把内容覆盖回 A。 */
+let loadSeq = 0;
+
 /** native-json 通道：#84 的原逻辑（成功进 preview，失败进 error + 下载出口）。 */
 async function loadJson(): Promise<void> {
+  const seq = ++loadSeq;
   try {
-    preview.value = await api<FilePreview>(jsonPreviewUrl(props.cwd, props.path));
+    const data = await api<FilePreview>(jsonPreviewUrl(props.cwd, props.path));
+    if (seq !== loadSeq) return; // 过期响应：丢弃，不许覆盖当前文件
+    preview.value = data;
   } catch (e) {
+    if (seq !== loadSeq) return;
     error.value = e instanceof Error ? e.message : String(e);
   }
 }
 
+/** 宽屏（>=1024px）：与组件里 `lg:` 断点同源。jsdom 无 matchMedia 则恒 true（见 useViewport 头注）。 */
+const isWide = useIsWide();
+
+/**
+ * #1044 F4：窄屏是**模态** sheet —— 锁背景滚动；宽屏是并列 region —— 不锁。
+ * 锁必须走**引用计数**的共享锁（composables/useBodyScrollLock）：会话选择器会同时开，
+ * 各自 save/restore 会在「面板先锁 → 视口变宽解锁 → Picker 关闭」这条路径上把 body 永久锁死
+ * （复审反例）。计数锁只在**最后一个持有者**释放时还原最初的值。
+ */
+let releaseLock: (() => void) | null = null;
+function syncScrollLock(lock: boolean) {
+  if (lock && releaseLock === null) releaseLock = acquireBodyScrollLock();
+  else if (!lock && releaseLock !== null) { releaseLock(); releaseLock = null; }
+}
+watch(isWide, (wide) => syncScrollLock(!wide), { immediate: true });
+
 onMounted(async () => {
-  // 焦点管理 + 背景滚动锁定：打开焦点进 dialog，关闭归还触发按钮（对齐 SessionPickerModal）。
+  // 焦点管理：打开焦点进面板，关闭归还触发按钮。
+  // 滚动锁**只在窄屏**加（由 isWide 的 watch 统一管）：宽屏是并列面板，锁了就没法边看边聊。
   previousFocus = document.activeElement;
-  previousOverflow = document.body.style.overflow;
-  document.body.style.overflow = 'hidden';
   await nextTick();
-  dialogEl.value?.focus();
-  if (channel.value === 'native-json') await loadJson();
-  else if (channel.value === 'native-office' || channel.value === 'native-zip') {
-    // #795：字节由子组件自己加载（含 20MB 上限判定），这里**不发任何请求**，只收掉加载态。
+  panelEl.value?.focus();
+  if (channel.value === 'native-json') {
+    // #1044 三轮复审反例：这里的 loading 收尾也必须按序号判——A 还悬着时用户切到 B，
+    // A 的迟到响应会被丢弃，但若末尾无条件 `loading = false`，B 还在加载时转圈就消失了。
+    const mountSeq = loadSeq + 1; // loadJson 内部会再 ++，这里预判本次序号
+    await loadJson();
+    if (mountSeq === loadSeq) loading.value = false;
+  } else {
+    // native-office / native-zip：字节由子组件自己加载（含 20MB 上限判定），这里不发请求；
+    // native-stream / other：媒体元素自加载 / 只给下载。这些通道不涉及请求序号，直接收掉加载态。
     loading.value = false;
   }
-  // native-stream / other 不发请求：媒体元素自加载；other 只给下载。
-  loading.value = false;
 });
 onUnmounted(() => {
-  document.body.style.overflow = previousOverflow;
-  (previousFocus as HTMLElement | null)?.focus?.();
+  // 还原滚动锁（只在锁过时），并把焦点归还触发按钮。
+  syncScrollLock(false);
+  const prev = previousFocus as HTMLElement | null;
+  if (!prev || !prev.isConnected) return;
+  prev.focus?.();
+  // #1044 四轮复审反例：窄屏切会话时侧栏被隐藏（`max-md:hidden`），触发按钮仍 isConnected
+  // 但**浏览器会静默忽略**对 `display:none` 元素的 focus ⇒ 焦点掉到 <body>，键盘/读屏用户失去位置。
+  // 判据用「focus 有没有真的落地」而不是算样式可见性（jsdom 没有布局，任何可见性判断都测不出来）。
+  if (document.activeElement !== prev) {
+    // 交给一个稳定可见的锚点：窄屏下顶栏第一颗按钮就是抽屉开关。
+    document.querySelector<HTMLElement>('header button')?.focus?.();
+  }
 });
 
-const dialogEl = useTemplateRef<HTMLElement>('dialogEl');
+const panelEl = useTemplateRef<HTMLElement>('panelEl');
 let previousFocus: Element | null = null;
-let previousOverflow = '';
 
 function onKeydown(e: KeyboardEvent) {
   if (e.key === 'Escape') {
     e.preventDefault();
     emit('close');
+    return;
   }
+  // #1044 F4：窄屏是模态 sheet ⇒ Tab 必须在面板内循环，不许游走到被遮住的背景。
+  // 宽屏是并列面板 ⇒ 不做约束（用户本来就该能 Tab 到旁边的对话）。
+  if (isWide.value || e.key !== 'Tab') return;
+  const root = panelEl.value;
+  if (!root) return;
+  const focusables = [...root.querySelectorAll<HTMLElement>(
+    // 必须带原生媒体控件：窄屏预览视频/音频时 `video[controls]` / `audio[controls]` 也是可聚焦元素，
+    // 漏了它们会把关闭按钮当成末位 ⇒ Tab 直接回绕，媒体控件永远 Tab 不到（复审反例）。
+    'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), video[controls], audio[controls], [tabindex]:not([tabindex="-1"])',
+  )];
+  if (focusables.length === 0) { e.preventDefault(); root.focus(); return; }
+  const first = focusables[0];
+  const last = focusables[focusables.length - 1];
+  const active = document.activeElement;
+  if (e.shiftKey && (active === first || active === root)) { e.preventDefault(); last.focus(); }
+  else if (!e.shiftKey && active === last) { e.preventDefault(); first.focus(); }
 }
 </script>
 
 <template>
-  <!-- 遮罩 + dialog 同一固定容器：移动端全屏层、桌面居中 dialog（对齐 SessionPickerModal 布局） -->
-  <div class="fixed inset-0 z-50" @keydown="onKeydown">
-    <div class="absolute inset-0 bg-black/40" @click="emit('close')"></div>
+  <!-- 外层容器：桌面 = lg:contents（**自己不生成盒子**，让面板直接成为 <main> 的 flex item ⇒
+       宽度类里的百分比对着 <main> 确实定宽度解析，不会对着内容宽度打自己）；移动 = 全屏固定层。
+       遮罩只在 max-lg 下存在（桌面 lg:hidden）。 -->
+  <!-- 宽度红线（两处配合，缺一不可）：面板 `lg:shrink`（可被压缩）+ 消息 section `lg:min-w-[24rem]`。
+       **不要**用 `max-w-[55%]` 或 `max-w-[calc(100%-24rem)]`：百分比对着的是整个 <main>（含可拖拽的侧栏），
+       实测真 Chromium 900px 视口下消息流分别只剩 161px / 140px，等于把对话压死，与「边看边聊」相反。
+       flex 语义下：消息区撞到 24rem 下限后，压缩全部由面板承担。 -->
+  <div class="max-lg:fixed max-lg:inset-0 max-lg:z-50 lg:contents" @keydown="onKeydown">
+    <div class="max-lg:absolute max-lg:inset-0 max-lg:bg-black/40 lg:hidden" @click="emit('close')"></div>
     <div
-      ref="dialogEl"
-      role="dialog"
-      aria-modal="true"
+      ref="panelEl"
+      :role="isWide ? 'region' : 'dialog'"
+      :aria-modal="isWide ? undefined : 'true'"
       :aria-label="t('preview.title', { path: props.path })"
       tabindex="-1"
-      class="absolute inset-x-0 top-10 bottom-0 flex flex-col bg-white shadow-xl outline-none max-md:rounded-t-lg md:inset-auto md:left-1/2 md:top-1/2 md:w-[52rem] md:max-w-[92vw] md:h-[80vh] md:-translate-x-1/2 md:-translate-y-1/2 md:rounded-lg"
+      class="flex flex-col bg-white shadow-xl outline-none max-lg:absolute max-lg:inset-x-0 max-lg:top-0 max-lg:bottom-0 max-lg:rounded-none lg:shrink lg:w-[42rem] lg:h-full lg:min-w-0 lg:border-l lg:border-black/10 lg:shadow-none"
     >
       <!-- 头：文件名 + 相对路径 + 下载 + 关闭 -->
       <div class="flex items-center gap-2 border-b border-black/10 px-3 py-2">
@@ -207,18 +302,22 @@ function onKeydown(e: KeyboardEvent) {
           >{{ t('preview.downloadInstead') }}</a>
         </p>
         <OfficeDocxPreview
+          :key="props.cwd + '\n' + props.path"
           v-else-if="channel === 'native-office' && officeKind === 'docx'"
           :cwd="props.cwd" :path="props.path" @failed="(r) => { officeFail = r; }"
         />
         <OfficeSheetPreview
+          :key="props.cwd + '\n' + props.path"
           v-else-if="channel === 'native-office' && (officeKind === 'xlsx' || officeKind === 'xls')"
           :cwd="props.cwd" :path="props.path" @failed="(r) => { officeFail = r; }"
         />
         <OfficePptxPreview
+          :key="props.cwd + '\n' + props.path"
           v-else-if="channel === 'native-office'"
           :cwd="props.cwd" :path="props.path" @failed="(r) => { officeFail = r; }"
         />
         <ZipListing
+          :key="props.cwd + '\n' + props.path"
           v-else-if="channel === 'native-zip'"
           :cwd="props.cwd" :path="props.path" @failed="(r) => { officeFail = r; }"
         />

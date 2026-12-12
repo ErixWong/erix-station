@@ -1062,6 +1062,67 @@ describe('WorkbenchView · 折叠常驻条 / 展开面板 / 右侧竖串（issue
 });
 
 // ---------------------------------------------------------------------------
+// issue #1041：预览状态从侧栏上提到本视图——面板必须是 <main> 内消息 section 的**兄弟**，
+// 这样桌面才谈得上「压缩消息流」而不是「浮在上面遮住」。jsdom 没有 matchMedia/布局，所以这里
+// 钉的是**树形与副作用**（挂载位置 + 兄弟顺序 + 不锁背景滚动），几何由真机截图验收。
+// ---------------------------------------------------------------------------
+describe('WorkbenchView · 文件预览面板挂载位（#1041）', () => {
+  it('侧栏 emit preview-file ⇒ 面板挂进 <main> 且紧跟消息 section；关闭后消失且不锁滚动', async () => {
+    const wrapper = await mountWorkbench();
+    // 基线快照而不是字面 ''：同一文件里其它用例会开 SessionPicker/ModalShell 这类**真锁滚动**的弹窗，
+    // jsdom 的 body 在同一文件内是共享的。本面板的契约是「一个字都不动」，所以比基线而非比空串。
+    const overflowBefore = document.body.style.overflow;
+    expect(wrapper.find('[role="region"]').exists()).toBe(false); // 未打开 ⇒ v-if 不挂载
+
+    wrapper.findComponent(SidebarPanel).vm.$emit('preview-file', { cwd: '~/projects/demo', path: 'sub/note.txt' });
+    await tick();
+
+    const panel = wrapper.find('[role="region"]');
+    expect(panel.exists()).toBe(true);
+    const main = wrapper.get('main').element as HTMLElement;
+    // 面板根是「外层容器 div + region」两层（组件根前有注释节点⇒fragment），
+    // 要挂进 <main> 的是那层容器，所以从 region 往上走一层再比父级。
+    const panelRoot = (panel.element as HTMLElement).parentElement as HTMLElement;
+    expect(panelRoot.parentElement).toBe(main);
+    const messageSection = main.querySelector(':scope > section') as HTMLElement;
+    expect(messageSection).toBeTruthy();
+    expect(Array.from(main.children).indexOf(messageSection))
+      .toBeLessThan(Array.from(main.children).indexOf(panelRoot)); // 面板在消息流**之后**（右侧）
+    expect(document.body.style.overflow, 'inline 面板不锁背景滚动').toBe(overflowBefore);
+
+    panel.trigger('keydown', { key: 'Escape' });
+    await flushPromises();
+    expect(wrapper.find('[role="region"]').exists()).toBe(false);
+    expect(document.body.style.overflow).toBe(overflowBefore);
+  });
+
+  it('#1044 F1：消息 section 的 lg:min-w-[24rem] 只在面板打开时绑——无面板不带、有面板才带', async () => {
+    const wrapper = await mountWorkbench();
+    const main = wrapper.get('main').element as HTMLElement;
+    const msgSection = () => main.querySelector(':scope > section') as HTMLElement;
+    // 未打开：消息区可自由收缩，不能带 min-w-[24rem]（否则窄视口无面板也会横向溢出）
+    expect(msgSection().className).not.toContain('lg:min-w-[24rem]');
+    expect(msgSection().className).not.toContain('md:min-w-[24rem]');
+    wrapper.findComponent(SidebarPanel).vm.$emit('preview-file', { cwd: '~/projects/demo', path: 'sub/note.txt' });
+    await tick();
+    // 打开：消息区下限抬到 24rem，与面板的 lg:shrink 配合
+    expect(msgSection().className).toContain('lg:min-w-[24rem]');
+  });
+
+  it('#1044 F3：面板开着时改 dirCwd ⇒ previewTarget 清空、面板卸载（不留旧目录文件）', async () => {
+    const wrapper = await mountWorkbench();
+    wrapper.findComponent(SidebarPanel).vm.$emit('preview-file', { cwd: '~/projects/demo', path: 'sub/note.txt' });
+    await tick();
+    expect(wrapper.find('[role="region"]').exists()).toBe(true);
+    const store = useWorkbenchStore();
+    store.dirCwd = '~/projects/other';
+    await tick();
+    // 切目录 ⇒ 面板整个卸载（region / dialog 都不在），不继续显示旧 cwd 的文件
+    expect(wrapper.find('[role="region"]').exists()).toBe(false);
+    expect(wrapper.find('[role="dialog"]').exists()).toBe(false);
+  });
+});
+
 // issue #1043：automation（宏）用户面入口已整体撤下——既不能渲染任何入口 DOM，
 // 也不能在挂载时发出宏相关请求（入口的数据拉取也应随之消失）。
 // ---------------------------------------------------------------------------

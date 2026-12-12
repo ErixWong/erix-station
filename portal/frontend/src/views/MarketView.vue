@@ -61,7 +61,7 @@ const detail = ref<MarketDetail | null>(null);
 const detailLoading = ref(false);
 const detailError = ref<string | null>(null);
 
-/** SKILL.md 正文走站内同一套 markdown 渲染（与 FilePreviewModal 同源，不另起炉灶）。 */
+/** SKILL.md 正文走站内同一套 markdown 渲染（与 FilePreviewPanel 同源，不另起炉灶）。 */
 const readmeHtml = computed(() => (detail.value?.readme ? renderMarkdown(detail.value.readme) : ''));
 
 async function openDetail(item: MarketListItem): Promise<void> {
