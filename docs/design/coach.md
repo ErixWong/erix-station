@@ -377,7 +377,7 @@ The anchor is `synthetic=true` ⇒ its body is taken from the anchor itself (`se
 (`portal/frontend/src/stores/workbench.ts:915-921`, i18n `workbench.systemInjection`).
 ⇒ what the user sees is "the platform posted a line for me", not "I said this".
 
-> **Why not a text prefix (macro feedback's actual emitted prefix `[系统] `, portal/src/macro-review.js:29)**: the prefix is for humans to read, the read side will still treat it as user text; `synthetic` is a structural marker,
+> **Why not a text prefix (macro feedback's actual emitted prefix `[系统] `, `portal/src/macro-review.js:29`)**: the prefix is for humans to read, the read side will still treat it as user text; `synthetic` is a structural marker,
 > the read side can judge it mechanically. Using a prefix and a structural marker at once would become two sets of criteria.
 
 ### 7.4 The session's "message count"
