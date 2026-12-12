@@ -534,22 +534,22 @@ hostname := <fde> "-p-" <portLabel> "." <BASE_DOMAIN>   -- #57: <BASE_DOMAIN> is
 - **Collision handling**: `fde_name` is globally unique + **the port is globally unique among live rows** (since #246 this is no longer merely "unique within the same FDE") ⇒ hostnames have no collision by construction; the backstop is two unique indexes: `port_allocations_live_hostname_key` (already present in schema.sql) + **`port_allocations_live_global_port_key` (migration 0019)**.
 - **Combined segment lengths are not handled at the schema layer**: the `users.fde_name` CHECK in schema.sql only governs the character set / a single label ≤63, not combination budgets like "63 − 7" — the combined rule is enforced by the application/DB enforcement points above (#202).
 
-### 8.6 `allocated → active` 的触发条件与幂等更新（写死）
+### 8.6 Trigger conditions for `allocated → active` and the idempotent update (hard-coded)
 
-> **裁决**：`allocated → active` 由 **首次 forward-auth 放行** 触发（预览链路首次成功授权）。选它而非「runner 上报监听」的理由：forward-auth 放行是「端口已经过边缘授权并实际被访问过」的确定信号，且**不需要新增任何 internal 端点**；「runner 上报监听」要求 agentd 可靠探测 detached dev server 的监听状态（额外探测机制 + 新端点）。model.md §2.2 已同步定稿。
+> **Ruling**: `allocated → active` is triggered by **the first forward-auth pass** (the first successful authorization on the preview path). Why this instead of "the runner reports a listener": a forward-auth pass is a definite signal that "the port has been authorized at the edge and was actually accessed", and it **adds no new internal endpoint at all**; "the runner reports a listener" would require agentd to reliably probe the listening state of a detached dev server (an extra probing mechanism + a new endpoint). model.md §2.2 has been synced to the same final wording.
 
-- **判定**：Traefik 回调 `/api/forward-auth`（portal.md §2.7）返回 `200 + X-Auth-User`（放行）即触发。
-- **写库时机**：portal 在**同一次 forward-auth 处理内**，放行判定通过后执行幂等升级：
+- **The test**: the Traefik callback to `/api/forward-auth` (portal.md §2.7) returns `200 + X-Auth-User` (a pass) — that triggers it.
+- **When the DB is written**: portal performs the idempotent upgrade **inside that same forward-auth handling**, after the pass test succeeds:
   ```sql
   UPDATE port_allocations
   SET state = 'active'
   WHERE id = $1 AND state = 'allocated';
   ```
-  `WHERE state='allocated'` 保证**幂等**：首次放行才升级，后续放行影响 0 行、不重复写；已 `released` 不会误升级。
-- **不触发路由重发布**：`allocated` 与 `active` 的转发语义一致（forward-auth 第 2 步两者都放行，portal.md §2.7），故升级**不写 route outbox、不重发 Traefik 路由**——`active` 只是 UI「在线」展示态 + 报表口径。
-- **重建恢复**：`active` 状态在 DB（原理三），FDE 容器 / Traefik 路由 / `ports.json` 重建后 **DB 里的 `state='active'` 不回落**（DB 是真相，重建只是重新物化派生视图）；reconciler 凭 DB 全量重建路由时按当前 `state` 生成，不依赖「是否曾放行」的历史事件。唯一回退路径是 `released`（项目删除 / run 结束 / reaper），无 `active → allocated` 逆转换。
-- **语义边界（尽力而为，不是强在线探针）**：forward-auth 放行只证明「授权通过且请求到达边缘」，**不**证明上游 dev server 返回 200（授权与上游健康是两件事）。因此 `active` 的语义 =「已获准访问过」，UI「在线」应按此口径；dev server 强在线探针（reconciler 定期对上游 200 探测）留作 P2 预览卡片可选增强，P1 不做。
-- **P1 影响**：P1 无预览路由（deploy-contract.md §7 P1 范围），故 P1 期间 allocation 恒为 `allocated`，`active` 只在 P2 预览启用后出现；不影响 P1 端口分配/物化/回收。
+  `WHERE state='allocated'` guarantees **idempotence**: only the first pass upgrades, later passes affect 0 rows and never write again; an already `released` row is never upgraded by mistake.
+- **No route re-publish**: `allocated` and `active` have identical forwarding semantics (forward-auth step 2 passes both, portal.md §2.7), so the upgrade **writes nothing to the route outbox and re-sends no Traefik route** — `active` is only a UI "online" display state plus a reporting measure.
+- **Recovery after a rebuild**: the `active` state lives in the DB (principle three); after the FDE container / Traefik routes / `ports.json` are rebuilt, **`state='active'` in the DB does not fall back** (the DB is the source of truth, a rebuild merely re-materializes the derived view). When the reconciler rebuilds all routes from the DB it generates them from the current `state` and does not depend on historical "was it ever passed" events. The only path backwards is `released` (project deletion / run end / reaper); there is no `active → allocated` reverse transition.
+- **Semantic boundary (best effort, not a hard online probe)**: a forward-auth pass only proves "authorization passed and the request reached the edge"; it does **not** prove that the upstream dev server returned 200 (authorization and upstream health are two different things). Therefore the meaning of `active` = "has been authorized and accessed", and the UI "online" indicator should follow that measure; a hard online probe of the dev server (the reconciler periodically probing the upstream for a 200) is left as an optional P2 preview-card enhancement, not done in P1.
+- **P1 impact**: P1 has no preview routes (deploy-contract.md §7 P1 scope), so during P1 an allocation stays `allocated` and `active` only appears once P2 previews are enabled; this does not affect P1 port allocation / materialization / reclamation.
 
 ---
 
