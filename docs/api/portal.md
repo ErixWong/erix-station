@@ -632,6 +632,13 @@
 与登录码不同，这枚码能直接改口令）。`reason` 取值：`account_not_found` / `account_disabled` /
 `email_not_registered` / `email_channel_disabled` / SMTP 侧 reason（如 `smtp_unreachable`）——**只在审计里可区分**。
 
+**没有邮箱的账号怎么办（用户决策 2026-12-12，接受）**：`users.email` 为空的账号**无法自助重设**，
+只能走管理员面 `POST /api/admin/users/:id/reset-password`（§12）。这是**有意接受**的现状，不是缺口——
+替代方案（让无邮箱账号走别的找回通道）会把「重设口令」变成第二条认证路径，收益抵不过面。
+它对调用方**不可见**：`request` 对这类账号照旧恒 `200 code_sent`（否则响应本身就是「这台账号有没有绑邮箱」
+的探针，见下条防枚举），区别只在审计的 `reason = email_not_registered` 与「用户永远等不到那封信」。
+⚠ 因此**登录页的「忘记口令」不该承诺「一定会收到信」**，只承诺「若该账号可重设，会收到一封邮件」。
+
 **防账号枚举靠什么**（三条必须同时成立，缺一件就仍可探测）：
 ① 状态码恒 `200`；② 响应体恒 `{"status": "code_sent"}`（**不**带 `sent`、不带 `email_hint`，也不带「已发送」之类会因账号而异的字段）；
 ③ **限流计数也无条件记**（假 login 照样烧配额）——否则「响应一样、但只有真账号会被限流」本身就是一条新信号。
@@ -6477,7 +6484,13 @@ Returns `{ "items": [...] }`. Each item contains `id`, `login`, `display_name`, 
 
 ⚠ **#255（工单 `feat-261013-03`）**：建用户（以及「同名 `disabled` 行重新激活」）**两条分支都置** `users.must_change_password = true`——两条都是往 `password_hash` 里塞一个**别人知道**的口令。`cli.js bootstrap-admin` **故意不置**（它打印的那枚口令就是本人第一次看到的那一枚），口径与理由见 §2.9.4。
 
-Creates a local FDE user. Request fields: `login`, `password`, `email`, `fde_name`, and `git_host_id` are required; `display_name` is optional. `llm` is required and has the same model-slot shape as the per-FDE LLM endpoint:
+Creates a local FDE user. Request fields: `login`, `password`, `email`, `fde_name`, and `git_host_id` are required; `display_name` is optional.
+
+**`email` 必填只对新增生效，存量不追（用户决策 2026-12-12）**：建号（含同名 `disabled` 行重新激活）**必须**带一个格式合法的 `email`
+（`admin.createUser` 拒空串 / 拒格式错，`400 validation_failed` + `details.field = "email"`，§`POST /api/admin/users` 的必填清单同口径）。
+**存量 `email IS NULL` 的账号不回填、不强制**——回填需要一个管理员手上未必有的值，强制则会把「升级后还能不能登录」绑到一次数据清洗上。
+代价是这类账号用不了自助重设（§2.3c 已接受）。⚠ 反过来：`PATCH /api/admin/users/:id` **允许把 `email` 清空**
+（既有语义，`null` / 空串 ⇒ 清空），清空后该账号即失去自助重设能力——这是管理员的显式操作，不是本决策要堵的口子。 `llm` is required and has the same model-slot shape as the per-FDE LLM endpoint:
 
 ```json
 {
