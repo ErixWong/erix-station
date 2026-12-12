@@ -42,6 +42,7 @@ const PAIR_WHITELIST = [
   'docs/assets/admin-console/README.md',
   'docs/design/event-platform/README.md',
   'deploy/migrations/README.md',
+  'docs/design/mcp-integration.md',
 ];
 
 /** `X.md` → 同目录的 `X.zh.md` */
