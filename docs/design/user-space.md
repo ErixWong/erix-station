@@ -1,213 +1,215 @@
-# 用户空间物化契约（user-space.md）
+# User-Space Materialization Contract (user-space.md)
 
-> 状态：**契约基线（阻塞 P1 开工，issue #7）**
-> 依据：[`fde-platform.md`](fde-platform.md)（主规格，下称「规格 §x」）、[`topology.md`](topology.md)（H-B 网络与访问拓扑，下称「topology §x」）、[`principles.md`](principles.md)（原理，下称「principles §x」）、[`runner-integration.md`](runner-integration.md)（容器内进程模型，下称「runner §x」）、[`../env.md`](../env.md)（部署参数，下称「env §x」）、[`../data/model.md`](../data/model.md)（数据模型，下称「model §x」）。
+> **Language:** English · [简体中文](user-space.zh.md)
+
+> Status: **contract baseline (blocks the start of P1, issue #7)**
+> Basis: [`fde-platform.md`](fde-platform.md) (the main specification, referred to below as "spec §x"), [`topology.md`](topology.md) (the H-B network and access topology, referred to below as "topology §x"), [`principles.md`](principles.md) (principles, referred to below as "principles §x"), [`runner-integration.md`](runner-integration.md) (the in-container process model, referred to below as "runner §x"), [`../env.md`](../env.md) (deployment parameters, referred to below as "env §x"), [`../data/model.md`](../data/model.md) (the data model, referred to below as "model §x").
 >
-> **本文只定义「平台 ↔ FDE 用户空间」的物化契约**：路径映射、文件清单、原子写、属主/权限、失败重试、变更感知、重建幂等、与路由的一致性、项目目录归属。**不定义实现**（materializer 代码、Docker 模板、compose 字段），实现者可按本文照做。
+> **This document defines only the materialization contract for "the platform ↔ the FDE user space"**: path mapping, the file inventory, atomic writes, owner/permissions, failure retries, change detection, idempotence on rebuild, consistency with routing, project-directory ownership. **It does not define the implementation** (materializer code, Docker templates, compose fields); implementers may follow this document as written.
 >
-> **已定决策（不可改）**：
-> - **D-6 文件投递走 portal 直写宿主 bind mount**（`/srv/erix/users/<fde>/`），无需任何入站网络（topology §1 D-6，issue #7）。
-> - **容器内零 LLM 凭据**：仅占位 key + `endpoint=https://llm.<base>/v1`；真实虚拟 key 由 Traefik 按来源子网注入，永不下发容器（topology §1 D-4 / 规格 §11.4）。
-> - **DB 是状态真相**：用户空间文件是 DB 的**派生视图**，不是真相（principles §1 原理三；规格 §8.1）。`ports.json` 是 `port_allocations` 的派生视图。
-> - **每 FDE 一条独立 `/29`**、**Traefik 走 host 网络**、**portal 不主动访问容器**——文件投递只走「portal 直写宿主 bind mount」，无网络路径（topology §1 D-1/D-2/D-6）。
+> **Settled decisions (not changeable)**:
+> - **D-6 file delivery goes through portal writing the host bind mount directly** (`/srv/erix/users/<fde>/`); no inbound network of any kind is needed (topology §1 D-6, issue #7).
+> - **Zero LLM credentials inside the container**: only a placeholder key + `endpoint=https://llm.<base>/v1`; the real virtual key is injected by Traefik from the source subnet and is never delivered into the container (topology §1 D-4 / spec §11.4).
+> - **The DB is the source of truth for state**: user-space files are a **derived view** of the DB, not the truth (principles §1 principle three; spec §8.1). `ports.json` is a derived view of `port_allocations`.
+> - **One dedicated `/29` per FDE**, **Traefik uses host networking**, **portal never initiates access to the containers** — file delivery goes only through "portal writes the host bind mount directly", there is no network path (topology §1 D-1/D-2/D-6).
 
 ---
 
-## 0. 总览（一句话）
+## 0. Overview (in one sentence)
 
-平台物化的 FDE 侧文件（模板、`AGENTS.md`、`ports.json`、`config.json`、`manifest.json`）由 **portal（materializer）** 在 **DB 事务提交之后**、以**同目录 tmp + `fsync` + `rename` 原子替换**的方式直写宿主 `/srv/erix/users/<fde>/`；FDE 容器通过 bind mount 只读到**完整、自洽**的文件（靠单文件原子替换 + `manifest.json` 的 generation/sha256 保证多文件一致）。凭据类文件不属于物化/对账覆盖集，见 §4.1.1。
+The FDE-side files that the platform materializes (templates, `AGENTS.md`, `ports.json`, `config.json`, `manifest.json`) are written straight onto the host `/srv/erix/users/<fde>/` by **portal (the materializer)**, **after the DB transaction commits**, via **same-directory tmp + `fsync` + `rename` atomic replacement**; the FDE container, through its bind mount, only ever reads **complete, self-consistent** files (single-file atomic replacement + the `manifest.json` generation/sha256 are what guarantee consistency across files). Credential-class files are not part of the materialize/reconcile coverage set; see §4.1.1.
 
 ---
 
-## 1. 术语
+## 1. Terminology
 
-| 术语 | 含义 |
+| Term | Meaning |
 |---|---|
-| **materializer** | portal 内的一个组件（reconciler 的一部分，见 §7），负责把 DB 的 desired state 物化为用户空间文件 |
-| **物化（materialize）** | 把 DB 快照派生为文件并原子落盘的过程 |
-| **平台文件** | 由 portal/materializer 生成、写入用户空间的文件（`config.json` / `ports.json` / `AGENTS.md` / `.gitignore` / `manifest.json` / 模板）。见 §4 |
-| **generation** | 每个 FDE 用户空间的物化批次号，单调递增；是多文件一致性的提交点（见 §5.3） |
-| **宿主路径** | `/srv/erix/users/<fde>/...`，materializer 写盘的真实路径 |
-| **容器路径** | `/home/<user>/...`，FDE 容器内进程（agentd/worker）看到的路径 |
+| **materializer** | A component inside portal (part of the reconciler, see §7) that materializes the DB's desired state into user-space files |
+| **materialize** | The process of deriving files from a DB snapshot and writing them to disk atomically |
+| **platform files** | Files generated by portal/materializer and written into the user space (`config.json` / `ports.json` / `AGENTS.md` / `.gitignore` / `manifest.json` / templates). See §4 |
+| **generation** | The materialization batch number of each FDE user space, monotonically increasing; it is the commit point of multi-file consistency (see §5.3) |
+| **host path** | `/srv/erix/users/<fde>/...`, the real path materializer writes to on disk |
+| **container path** | `/home/<user>/...`, the path seen by the processes inside the FDE container (agentd/worker) |
 
 ---
 
-## 2. 路径映射表（宿主 ↔ portal 容器 ↔ FDE 容器）
+## 2. Path Mapping Table (host ↔ portal container ↔ FDE container)
 
-### 2.1 为什么宿主路径放在 `/srv/erix/users/<fde>/`（而不是 `/docker/`）
+### 2.1 Why the host path sits at `/srv/erix/users/<fde>/` (and not `/docker/`)
 
-- `/docker/<名称>/`（`DATA_ROOT`）是**平台服务自身的持久数据**（`station-db` 的 pg data、`station-edge` 的 acme.json / 动态配置）。它的生命周期、备份口径、属主都跟平台服务绑定（env §6）。
-- `/srv/erix/users/<fde>/` 是**FDE 的私人工作区**，属「用户数据」，与平台服务数据分属两类：
-  1. **生命周期不同**：offboarding 只停用账号；平台 `users` 行永久保留，workspace 默认不自动清理。只有显式设置 `ERIX_WORKSPACE_RETENTION_DAYS > 0` 才会到期删除 workspace 目录，且不会删除用户或关联 DB 行。
-  2. **访问主体不同**：用户空间要被 FDE 容器 bind mount（读/写）；平台服务数据**绝不**挂进 FDE 容器（否则 FDE 可读 pg data / traefik 配置）。
-  3. **属主/容量隔离不同**：用户空间按 FDE 分目录、按 FDE 计容量；平台服务数据按服务分目录。
-- 选 `/srv`（FHS：本机提供的服务的数据目录）+ `/erix/users/` 命名空间，语义为「erix 平台服务的用户数据」，与 `/docker/` 平台数据在**顶层就分开**，避免备份脚本/运维误把两者混为一谈。
-- **结论**：`USER_SPACE_ROOT = /srv/erix/users`（env §6），每 FDE 一层 `<fde>` 子目录。此取值与 H-B 定稿 D-6 完全一致（topology §1），不引入新路径。
+- `/docker/<name>/` (`DATA_ROOT`) holds **the platform services' own persistent data** (the pg data of `station-db`, the acme.json / dynamic configuration of `station-edge`). Its lifecycle, backup policy and ownership are all bound to the platform services (env §6).
+- `/srv/erix/users/<fde>/` is **the FDE's private workspace**; it belongs to "user data" and is a separate category from platform service data:
+  1. **Different lifecycles**: offboarding only deactivates the account; the platform `users` row is kept permanently, and the workspace is not cleaned up automatically by default. Only when `ERIX_WORKSPACE_RETENTION_DAYS > 0` is set explicitly does an expired workspace directory get deleted, and it never deletes the user or the associated DB rows.
+  2. **Different accessing subjects**: the user space is bind mounted into the FDE container (read/write); platform service data is **never** mounted into the FDE container (otherwise the FDE could read pg data / traefik configuration).
+  3. **Different owner / capacity isolation**: the user space is split into directories per FDE and its capacity is metered per FDE; platform service data is split into directories per service.
+- `/srv` was chosen (FHS: the data directory for services this machine provides) together with the `/erix/users/` namespace, whose meaning is "user data of the erix platform services"; it is kept **separate already at the top level** from the `/docker/` platform data, so backup scripts / operations do not mistakenly conflate the two.
+- **Conclusion**: `USER_SPACE_ROOT = /srv/erix/users` (env §6), with one `<fde>` subdirectory layer per FDE. This value is fully consistent with H-B final D-6 (topology §1) and introduces no new path.
 
-### 2.2 三层路径映射
+### 2.2 Three-Layer Path Mapping
 
-| 层 | 路径 | 说明 |
+| Layer | Path | Notes |
 |---|---|---|
-| **宿主** | `/srv/erix/users/<fde>/` | materializer 写盘的真实根；子目录见 §2.3 |
-| **portal 容器** | `/srv/erix/users/`（**同路径**，RW bind mount） | portal 需要创建/删除 `<fde>` 目录、直写任意 FDE 的文件，故挂**整根**，且容器内路径与宿主一致，materializer 无需做路径翻译 |
-| **FDE 容器** | `/home/<user>/`（HOME）+ 三条子挂载，另有一条**只读**凭据挂载 `/run/erix/git`（#399，不在 HOME 下；见 §2.4） | 容器内进程看到的路径；**与宿主路径不一致**（见 §2.4 理由） |
+| **host** | `/srv/erix/users/<fde>/` | the real root materializer writes to on disk; subdirectories: see §2.3 |
+| **portal container** | `/srv/erix/users/` (**the same path**, RW bind mount) | portal needs to create/delete `<fde>` directories and write any FDE's files directly, so it mounts **the whole root**, and the in-container path matches the host, so materializer needs no path translation |
+| **FDE container** | `/home/<user>/` (HOME) + three sub-mounts, plus one **read-only** credential mount `/run/erix/git` (#399, not under HOME; see §2.4) | the path seen by in-container processes; **does not match the host path** (see §2.4 for the reason) |
 
-> **是否挂到 portal 容器：是**。portal 是唯一需要写用户空间的服务（D-6），故只有 portal 挂 `/srv/erix/users`（RW）。`station-edge`（Traefik）与 `station-db` **不挂**用户空间——Traefik 只读自己 `/docker/station-edge/` 的动态配置（600），station-db 只挂自己的 pg data。这条「只有 portal 能写用户空间」的单一写方性质与「Postgres 业务写方只有 portal」同构（D1'）。
+> **Mounted into the portal container: yes**. portal is the only service that needs to write the user space (D-6), so only portal mounts `/srv/erix/users` (RW). `station-edge` (Traefik) and `station-db` do **not** mount the user space — Traefik only reads the dynamic configuration under its own `/docker/station-edge/` (600), and station-db only mounts its own pg data. This single-writer property, "only portal may write the user space", is isomorphic to "the only business writer into Postgres is portal" (D1').
 
-### 2.3 宿主目录布局（`/srv/erix/users/<fde>/`）
+### 2.3 Host directory layout (`/srv/erix/users/<fde>/`)
 
 ```
 /srv/erix/users/<fde>/
-├── home/                       # 容器 HOME 的内容（挂到 /home/<user>）
-│   ├── AGENTS.md               # 平台文件（**工位约定 + 平台约束的单一真相**：含预览访问要求链，§4.1.2）
-│   ├── .git-credentials        # 遗留/FDE 自配凭据（github 等自配 host 归它；平台托管行已迁 platform/，§4.1.1）
+├── home/                       # container HOME content (mounted to /home/<user>)
+│   ├── AGENTS.md               # platform file (**the single source of truth for workstation conventions + platform constraints**: includes the preview access requirement chain, §4.1.2)
+│   ├── .git-credentials        # legacy/FDE self-configured credentials (self-configured hosts such as github belong to it; the platform-managed line has been migrated to platform/, §4.1.1)
 │   ├── .config/
-│   │   ├── tea/config.yml      # Gitea CLI 凭据（按 git_hosts provider 投放，§4.1.1）
-│   │   ├── gh/hosts.yml        # GitHub CLI 凭据（同上）
-│   │   └── glab-cli/config.yml # GitLab CLI 凭据（同上）
+│   │   ├── tea/config.yml      # Gitea CLI credentials (provisioned by the git_hosts provider, §4.1.1)
+│   │   ├── gh/hosts.yml        # GitHub CLI credentials (same as above)
+│   │   └── glab-cli/config.yml # GitLab CLI credentials (same as above)
 │   ├── .erix/
-│   │   ├── config.json         # 平台文件（LLM 占位 key + endpoint + model slots）
-│   │   ├── mcp.json            # 平台文件（本期空骨架；MCP 本期不做）
-│   │   ├── manifest.json       # 平台文件（多文件一致性提交点，§5.3）
-│   │   ├── skills/             # FDE/agent 自管（平台不物化内容）
-│   │   └── todos/              # FDE/agent 自管（平台不物化内容）
-│   └── .cache/station/spool/   # 事件 spool（agentd/worker 写，平台不碰）
-├── platform/git/               # 平台托管 Git 凭据（#399；portal 独占写，ro bind 进容器 /run/erix/git）
-│   └── credentials             # credential-store 行格式；镜像 /etc/gitconfig 的 fill-only helper 读它
-├── projects/<project>/         # 仓库目录（agent clone 目标）
-│   ├── .gitignore              # 平台文件（忽略 .erix/ 等，§11）
+│   │   ├── config.json         # platform file (LLM placeholder key + endpoint + model slots)
+│   │   ├── mcp.json            # platform file (empty skeleton this iteration; MCP is not done this iteration)
+│   │   ├── manifest.json       # platform file (multi-file consistency commit point, §5.3)
+│   │   ├── skills/             # FDE/agent self-managed (the platform does not materialize its content)
+│   │   └── todos/              # FDE/agent self-managed (the platform does not materialize its content)
+│   └── .cache/station/spool/   # event spool (written by agentd/worker, the platform does not touch it)
+├── platform/git/               # platform-managed Git credentials (#399; portal has exclusive write, ro bind into the container /run/erix/git)
+│   └── credentials             # credential-store line format; the fill-only helper mirroring /etc/gitconfig reads it
+├── projects/<project>/         # repository directory (agent clone target)
+│   ├── .gitignore              # platform file (ignore .erix/ etc., §11)
 │   └── .erix/
-│       ├── ports.json          # 平台文件（该项目的端口派生视图）
-│       └── AGENTS.md           # 平台文件（该项目级约定，含 clone 指引，§11）
-├── worktrees/<project>-<runId>/# 历史遗留：D8 修订后 agentd 不再建 worktree（老用户空间里可能仍存在；平台不创建也不回收）
-└── cache/                      # 依赖缓存（pnpm store / npm / pip；FDE 自管）
+│       ├── ports.json          # platform file (the port-derived view for this project)
+│       └── AGENTS.md           # platform file (project-level conventions for this project, includes clone guidance, §11)
+├── worktrees/<project>-<runId>/# legacy: after the D8 revision agentd no longer creates worktrees (may still exist in old user spaces; the platform does not create or reclaim them)
+└── cache/                      # dependency cache (pnpm store / npm / pip; FDE self-managed)
 ```
 
-### 2.4 FDE 容器挂载表（bind mount 源 → 目标）
+### 2.4 FDE container mount table (bind mount source → target)
 
-| 宿主源 | FDE 容器目标 | 用途 | 属主（§6） |
+| Host source | FDE container target | Purpose | Owner (§6) |
 |---|---|---|---|
 | `/srv/erix/users/<fde>/home` | `/home/<user>` | HOME | `erix`(1000) |
-| `/srv/erix/users/<fde>/projects` | `/home/<user>/projects` | 项目目录 | `erix`(1000) |
-| `/srv/erix/users/<fde>/worktrees` | `/home/<user>/worktrees` | **已拆除**（D8 修订 + #81 P2.5：cwd 直达项目目录，agentd 不再建 worktree；实现 = `provisioner.js#JAIL_RUN_CWD_HOST_SUFFIXES` = home/projects/cache）。老用户空间里可能仍有残留目录，但已不是挂载项也不是 run 工作区 | — |
-| `/srv/erix/users/<fde>/cache` | `/home/<user>/cache` | 依赖缓存 | `erix`(1000) |
-| `/srv/erix/users/<fde>/platform/git`（**ro**） | `/run/erix/git` | 平台托管 Git 凭据（#399）：portal 独占写，容器内连 root 都写不动；镜像 `/etc/gitconfig` 的 fill-only helper 读 `/run/erix/git/credentials`（排在 `store` 前，先答先赢） | portal(root)，`0755`/文件 `0644`（ro bind 不改权限、只拦写；容器内按 UID 可读） |
+| `/srv/erix/users/<fde>/projects` | `/home/<user>/projects` | Project directory | `erix`(1000) |
+| `/srv/erix/users/<fde>/worktrees` | `/home/<user>/worktrees` | **Dismantled** (D8 revision + #81 P2.5: cwd goes directly to the project directory, agentd no longer creates worktrees; implementation = `provisioner.js#JAIL_RUN_CWD_HOST_SUFFIXES` = home/projects/cache). Old user spaces may still have leftover directories, but they are no longer a mount item nor a run workspace | — |
+| `/srv/erix/users/<fde>/cache` | `/home/<user>/cache` | Dependency cache | `erix`(1000) |
+| `/srv/erix/users/<fde>/platform/git`(**ro**) | `/run/erix/git` | platform-managed Git credentials (#399): portal has exclusive write, even root cannot write inside the container; the fill-only helper mirroring `/etc/gitconfig` reads `/run/erix/git/credentials` (ranked before `store`, first to answer wins) | portal(root), `0755`/file `0644` (ro bind does not change permissions, it only blocks writes; readable by UID inside the container) |
 
-> **为什么容器内路径是 `/home/<user>` 而不是「宿主路径与容器内一致」**：原规格 §12.1 写「bind mount 到容器内同路径（路径一致性约定）」，那是**未定稿的临时表述**（issue #7 指出的缺口之一）。把容器内 HOME 定为 `/home/<user>`（标准 Linux 家目录）有三个好处：
-> 1. **避免把宿主路径泄漏进容器**：容器内进程、`$HOME`、shell 提示符、`~` 展开、各类工具写 `~/.config` / `~/.cache` 都落到 `/home/<user>`，而不是 `/srv/erix/...`——镜像与工具对「家目录」的假设全部成立。
-> 2. **模板镜像可复用**：所有 FDE 用同一个 `erix` 用户、同一个 `/home/<user>` 布局，无需按 FDE 名现造用户（见 §6 UID）。
-> 3. **子目录按用途拆分挂载**：`home` / `projects` / `cache` 分开挂（v0.1.x 还含 `worktrees`，已随 D8 修订 + #81 P2.5 拆除），属主/容量/备份语义各自清晰；`home` 里的 `.cache/station/spool` 与顶层 `cache/`（依赖缓存）互不干扰。
+> **Why the in-container path is `/home/<user>` rather than "the host path equals the in-container one"**: the original spec §12.1 wrote "bind mount to the same in-container path (a path-consistency convention)", which was **an unfinalized temporary wording** (one of the gaps issue #7 pointed out). Defining the in-container HOME as `/home/<user>` (the standard Linux home directory) has three benefits:
+> 1. **Avoid leaking the host path into the container**: in-container processes, `$HOME`, the shell prompt, `~` expansion, and various tools writing `~/.config` / `~/.cache` all land in `/home/<user>`, not `/srv/erix/...` — the assumptions images and tools make about the "home directory" all hold.
+> 2. **Template images are reusable**: all FDEs use the same `erix` user and the same `/home/<user>` layout, with no need to create users on the fly per FDE name (see §6 UID).
+> 3. **Subdirectories are mounted split by purpose**: `home` / `projects` / `cache` are mounted separately (v0.1.x also included `worktrees`, already dismantled along with the D8 revision + #81 P2.5), so the ownership/capacity/backup semantics are each clear; the `.cache/station/spool` inside `home` and the top-level `cache/` (dependency cache) do not interfere with each other.
 >
-> ⚠️ 待决策者确认：容器内用户名用**固定 `erix`**（倾向）还是按 FDE 名 `alice`（`/home/alice`）。当前倾向**固定 `erix`**——单模板镜像、无需每 FDE 建用户、UID/GID 全局稳定；FDE 身份由 DB `fde_name` 承载，与 OS 用户名无关。若决策者要求「容器内提示符显示 FDE 名」，改为 entrypoint 里 `useradd -u 1000 <fde>` 即可，路径映射不变。
+> ⚠️ Awaiting the decision-maker to confirm: use a **fixed `erix`** (preferred) as the in-container username, or one based on the FDE name `alice` (`/home/alice`). The current preference is a **fixed `erix`** — a single template image, no need to create a user per FDE, UID/GID globally stable; FDE identity is carried by the DB `fde_name`, independent of the OS username. If the decision-maker requires "the in-container prompt to display the FDE name", just change it to `useradd -u 1000 <fde>` in the entrypoint; the path mapping is unchanged.
 
 ---
 
-## 3. 变更感知（FDE 侧怎么知道文件变了）
+## 3. Change detection (how the FDE side knows a file changed)
 
-**选定：启动读 + 每次 run 前读（worker 组装前）+ 按需快照；不做轮询、不用 inotify。**
+**Chosen: read at startup + read before every run (before worker assembly) + on-demand snapshot; no polling, no inotify.**
 
-| 候选 | 结论 | 理由 |
+| Candidate | Verdict | Rationale |
 |---|---|---|
-| 仅启动读 | ✗ 不足 | run 级端口（P2）与项目新建/端口变更发生在容器存活期间，仅启动读拿不到最新 `ports.json` |
-| **启动读 + 每次 run 前读** | ✅ **选定** | 文件只在「平台状态变更」时变（项目创建/删除、端口分配/释放），频率低；run 是唯一消费点，run 前读一次即拿到最新快照，零常驻开销 |
-| 轮询（如 5s 扫 `mtime`） | ✗ 否决 | 对低频事件做高频 IO，纯浪费；bind mount 上跨容器 `mtime` 语义也无增益 |
-| inotify 监听 | ✗ 否决 | bind mount 上的跨容器 FS 事件可靠性与顺序难保证；低频事件不值得引入 watch 生命周期与复杂度 |
+| Read only at startup | ✗ Insufficient | Run-level ports (P2) and project creation / port changes happen while the container is alive; reading only at startup cannot get the latest `ports.json` |
+| **Read at startup + read before every run** | ✅ **Chosen** | Files only change on "platform state changes" (project create/delete, port allocate/release), at low frequency; run is the only consumer, reading once before the run gets the latest snapshot, with zero resident overhead |
+| Polling (e.g. scan `mtime` every 5s) | ✗ Rejected | High-frequency IO for low-frequency events, pure waste; no gain from cross-container `mtime` semantics on a bind mount either |
+| inotify watching | ✗ Rejected | Cross-container FS event reliability and ordering on a bind mount are hard to guarantee; low-frequency events are not worth introducing watch lifecycle and complexity |
 
-**落地**：
-1. `station-agentd` 在**容器启动时**读一次 `~/.erix/manifest.json` + `~/.erix/config.json`，校验完整性（§5.4）。
-2. 每次 claim 到 run、fork worker **之前**，agentd 重读 `~/projects/<project>/.erix/ports.json`（经 manifest 校验，§5.4），把**本次 run 的快照**通过 `run_start` 传给 worker（runner §5）。
-3. worker 组装 `runToolLoop` 时读 `~/.erix/config.json`（provider 源）——这是**每次 run 前读**的另一半。
-4. run 进行中端口变更**不回刷**正在跑的 run：该 run 继续用自己启动时的快照，新 run 才会看到新值。这是可接受的短暂偏斜（§10）。
+**Implementation**:
+1. `station-agentd` reads `~/.erix/manifest.json` + `~/.erix/config.json` once **at container startup**, validating integrity (§5.4).
+2. Every time it claims a run, **before** forking the worker, agentd re-reads `~/projects/<project>/.erix/ports.json` (validated via manifest, §5.4) and passes **this run's snapshot** to the worker via `run_start` (runner §5).
+3. When the worker assembles `runToolLoop`, it reads `~/.erix/config.json` (the provider source) — this is the other half of **read before every run**.
+4. Port changes during a run are **not flushed back** to the running run: that run keeps using its startup snapshot, and only a new run sees the new value. This is acceptable brief skew (§10).
 
 ---
 
-## 4. 文件清单表（每个生成文件的契约）
+## 4. File inventory table (the contract for each generated file)
 
-> 路径一律用**容器内绝对路径**（读者视角）；宿主路径 = 把 `/home/<user>` 换成 `/srv/erix/users/<fde>/home`、`/home/<user>/projects` 换成 `/srv/erix/users/<fde>/projects`（§2.4）。
+> Paths always use **absolute in-container paths** (the reader's perspective); the host path = replace `/home/<user>` with `/srv/erix/users/<fde>/home`, and `/home/<user>/projects` with `/srv/erix/users/<fde>/projects` (§2.4).
 >
-> 「是否随 allocation 变化」指：`port_allocations`（端口分配）发生变化时，该文件内容是否必须重写。
+> "Whether it changes with allocation" means: when `port_allocations` (port allocation) changes, whether the file's content must be rewritten.
 
-### 4.1 平台所有、FDE 只读（platform-owned, read-only）
+### 4.1 Platform-owned, FDE read-only (platform-owned, read-only)
 
-| 文件（容器路径） | 格式 / schema | 写方 | 读方 | 权限 | 随 allocation 变化 |
+| File (container path) | Format / schema | Writer | Reader | Permissions | Changes with allocation |
 |---|---|---|---|---|---|
-| `/home/<user>/.erix/config.json` | JSON（§4.3.2） | materializer | worker（`createJsonFileModelConfigProvider`）；agentd 启动校验 | `0644`（root:root） | 否（仅 endpoint/占位 key/model slots；与端口无关） |
-| `/home/<user>/.erix/mcp.json` | JSON（`{"mcpServers":{}}` 空骨架） | materializer | 本期无（MCP 本期不做） | `0644` | 否 |
-| `/home/<user>/.erix/manifest.json` | JSON（§4.3.3） | materializer | agentd / worker（多文件一致性校验） | `0444` | 是（generation 随任一批次递增） |
-| `/home/<user>/AGENTS.md` | Markdown（**工位约定 + 平台约束的单一真相**：目录/环境事实/clone 约定 + 预览访问要求链，§4.1.2） | materializer | FDE / agent（人读 + pi 逐级加载）；runner 在 run 启动时把本文件（及其上级/项目 `AGENTS.md`）**注入 system prompt**（#451，§4.1.2），`SYSTEM_PROMPT` 只放「已注入」的告知指针 | `0644` | 否 |
-| `/home/<user>/projects/<project>/.erix/ports.json` | JSON（§4.3.1） | materializer | agentd / worker（取端口，永不写，规格 §8.4） | `0644` | **是**（本文件就是 allocation 的派生视图） |
-| `/home/<user>/projects/<project>/.erix/AGENTS.md` | Markdown（项目级约定 + clone 指引） | materializer | FDE / agent | `0644` | 否 |
-| `/home/<user>/projects/<project>/.gitignore` | 纯文本（含 `.erix/`） | materializer | git（clone/checkout 时忽略平台文件） | `0644` | 否 |
+| `/home/<user>/.erix/config.json` | JSON (§4.3.2) | materializer | worker (`createJsonFileModelConfigProvider`); agentd startup validation | `0644` (root:root) | No (only endpoint/placeholder key/model slots; unrelated to ports) |
+| `/home/<user>/.erix/mcp.json` | JSON (`{"mcpServers":{}}` empty skeleton) | materializer | None this iteration (MCP not done this iteration) | `0644` | No |
+| `/home/<user>/.erix/manifest.json` | JSON (§4.3.3) | materializer | agentd / worker (multi-file consistency validation) | `0444` | Yes (generation increments with any batch) |
+| `/home/<user>/AGENTS.md` | Markdown (**workstation conventions + the source of truth for platform constraints**: directory/environment facts/clone conventions + preview access requirements chain, §4.1.2) | materializer | FDE / agent (human reading + pi hierarchical loading); runner **injects this file (and its parent/project `AGENTS.md`) into the system prompt** at run startup (#451, §4.1.2), `SYSTEM_PROMPT` only holds an "injected" notice pointer | `0644` | No |
+| `/home/<user>/projects/<project>/.erix/ports.json` | JSON (§4.3.1) | materializer | agentd / worker (read ports, never write, spec §8.4) | `0644` | **Yes** (this file is itself the derived view of allocation) |
+| `/home/<user>/projects/<project>/.erix/AGENTS.md` | Markdown (project-level conventions + clone guidance) | materializer | FDE / agent | `0644` | No |
+| `/home/<user>/projects/<project>/.gitignore` | Plain text (contains `.erix/`) | materializer | git (ignores platform files during clone/checkout) | `0644` | No |
 
-> **「平台所有、FDE 只读」是 best-effort**：由「文件属主 = root、模式 `0644`/`0444`」实现——容器内非 root 进程（1000/1001/1002）只有读权限、无写权限。但 FDE 拥有自己容器的 root/等价权限（runner §11.3），可 `chmod`/`chown`/删除重建绕过。这与 principles §1 原理四一致：**文件权限只能防误改，不能作为安全边界**（真正的边界是网络）。因此这些文件**不承载任何安全敏感内容**——`config.json` 里只有占位 key（§4.3.2），真实 LLM key 永远不进容器。
+> **"Platform-owned, FDE read-only" is best-effort**: realized by "file owner = root, mode `0644`/`0444`" — non-root processes inside the container (1000/1001/1002) have read permission only, no write permission. But the FDE has root/equivalent permission in its own container (runner §11.3), and can `chmod`/`chown`/delete and recreate to bypass. This is consistent with principles §1 Principle Four: **file permissions can only prevent accidental edits, not serve as a security boundary** (the real boundary is the network). Therefore these files **carry no security-sensitive content** — `config.json` holds only placeholder keys (§4.3.2), and real LLM keys never enter the container.
 
-### 4.1.1 凭据类文件（不纳入物化覆盖集）
+### 4.1.1 Credential files (not in the materialization overwrite set)
 
-| 文件（容器路径） | 写方 / 读方 | 属主与权限 | 物化 / 生命周期 |
+| File (container path) | Writer / reader | Owner and permissions | Materialization / lifecycle |
 |---|---|---|---|
-| `/run/erix/git/credentials`（宿主 `<userSpaceRoot>/<fde>/platform/git/credentials`，**ro bind**） | **平台托管凭据唯一落点（issue #399）**：portal（凭据端点 / provision 重铸）独占写；镜像 `/etc/gitconfig` 的 fill-only helper（`/usr/local/libexec/erix-gitcred`）代答 `get`，`store`/`erase` 对它是 no-op ⇒ git 的「认证被拒 ⇒ erase」与 agent 的整文件重写都删不动它 | portal 进程（生产 root），目录 `0755`、文件 `0644`（容器内 agentd/worker 按 UID 可读；ro 挂载拦写，权限不承担防写职责） | **不写入 manifest，不进对账覆盖集**（根本不在 home 树里）。存量（#399 前投进 `.git-credentials` 的行）由 `migrateLegacyCredential`/`cli.js migrate-git-credentials` 整行原样搬入（token 不变）。offboarding 删除。 |
-| `/home/<user>/.git-credentials` | **遗留位，降级为 FDE 自配凭据文件（#399）**：FDE 在容器内自配的非托管 host（如 `github.com`）照旧由 FDE 读写；portal 新写不再落这里，只在 offboarding 时删除。镜像 `/etc/gitconfig` 第二条 `helper = store` 读它（平台 helper 未命中才兼答） | FDE UID:GID（默认 `1000:1000`），`0640`（owner 与同组 worker 可读） | **不写入 manifest，不进入 materializer 对账覆盖集**；stale 清理不得删除。offboarding 删除该文件。 |
-| `/home/<user>/.config/tea/config.yml` | portal 在 Git 凭据写入时按 `git_hosts.provider=gitea` upsert；tea CLI 读取 | FDE UID:GID（默认 `1000:1000`），`0640`；父目录 `0750` | **不写入 manifest，不进入 materializer 对账覆盖集**；凭据删除移除 host 条目；offboarding 无条件删除该文件。 |
-| `/home/<user>/.config/gh/hosts.yml` | portal 在 Git 凭据写入时按 `git_hosts.provider=github` upsert；gh CLI 读取 | FDE UID:GID（默认 `1000:1000`），`0640`；父目录 `0750` | **不写入 manifest，不进入 materializer 对账覆盖集**；凭据删除移除 host 条目；offboarding 无条件删除该文件。 |
-| `/home/<user>/.config/glab-cli/config.yml` | portal 在 Git 凭据写入时按 `git_hosts.provider=gitlab` upsert；glab CLI 读取 | worker UID（默认 `1002`），`0600`；父目录保持 FDE UID:GID（默认 `1000:1000`）、`0750` | **不写入 manifest，不进入 materializer 对账覆盖集**；凭据删除移除 host 条目；offboarding 无条件删除该文件。 |
+| `/run/erix/git/credentials` (host `<userSpaceRoot>/<fde>/platform/git/credentials`, **ro bind**) | **the sole landing point for platform-managed credentials (issue #399)**: portal (credential endpoint / provision recasting) has exclusive write; the fill-only helper mirroring `/etc/gitconfig` (`/usr/local/libexec/erix-gitcred`) answers `get` on its behalf, `store`/`erase` are no-ops for it ⇒ neither git's "auth rejected ⇒ erase" nor the agent's whole-file rewrite can delete it | portal process (root in production), directory `0755`, file `0644` (readable by agentd/worker via UID inside the container; the ro bind blocks writes, permissions do not carry the write-protection duty) | **not written into manifest, not in the reconciliation overwrite set** (it is not in the home tree at all). Legacy rows (those placed into `.git-credentials` before #399) are moved in verbatim, whole-line, by `migrateLegacyCredential`/`cli.js migrate-git-credentials` (token unchanged). Deleted at offboarding. |
+| `/home/<user>/.git-credentials` | **legacy location, downgraded to the FDE's self-configured credential file (#399)**: non-managed hosts the FDE self-configures inside the container (e.g. `github.com`) are still read/written by the FDE; new portal writes no longer land here, only deleted at offboarding. The second `helper = store` in `/etc/gitconfig` reads it (only answers as a fallback when the platform helper misses) | FDE UID:GID (default `1000:1000`), `0640` (readable by owner and same-group worker) | **not written into manifest, not in the materializer reconciliation overwrite set**; stale cleanup must not delete it. offboarding deletes the file. |
+| `/home/<user>/.config/tea/config.yml` | portal upserts by `git_hosts.provider=gitea` when writing Git credentials; tea CLI reads it | FDE UID:GID (default `1000:1000`), `0640`; parent directory `0750` | **not written into manifest, not in the materializer reconciliation overwrite set**; credential deletion removes the host entry; offboarding deletes the file unconditionally. |
+| `/home/<user>/.config/gh/hosts.yml` | portal upserts by `git_hosts.provider=github` when writing Git credentials; gh CLI reads it | FDE UID:GID (default `1000:1000`), `0640`; parent directory `0750` | **not written into manifest, not in the materializer reconciliation overwrite set**; credential deletion removes the host entry; offboarding deletes the file unconditionally. |
+| `/home/<user>/.config/glab-cli/config.yml` | portal upserts by `git_hosts.provider=gitlab` when writing Git credentials; glab CLI reads it | worker UID (default `1002`), `0600`; parent directory stays FDE UID:GID (default `1000:1000`), `0750` | **not written into manifest, not in the materializer reconciliation overwrite set**; credential deletion removes the host entry; offboarding deletes the file unconditionally. |
 
-> **glab 特例（issue #148；2026-10-06 实测并裁决）**：glab 1.121.0 硬性要求配置文件恰为 `0600`。agent shell 以 worker UID（默认 `1002`）运行且 `HOME=/home/erix`（`runner/agentd.js` 的 `childEnv`），因此配置文件属主必须是 worker；FDE 的 `erix` 用户（UID `1000`）不能读取该配置，此代价已接受。父目录仍为 `erix:erix`、`0750`，其余 CLI 凭据配置仍为 FDE 所有、`0640`。
+> **glab special case (issue #148; 2026-10-06 measured and adjudicated)**: glab 1.121.0 hard-requires the config file to be exactly `0600`. The agent shell runs with the worker UID (default `1002`) and `HOME=/home/erix` (`childEnv` of `runner/agentd.js`), so the config file's owner must be worker; the FDE's `erix` user (UID `1000`) cannot read that config, and this cost is accepted. The parent directory stays `erix:erix`, `0750`, and the other CLI credential configs stay FDE-owned, `0640`.
 
-**Gitea token scope（issue #148 真机验收）**：代铸 token 使用 `write:user`（在 FDE 本人账号下建仓）、`write:repository`（仓库访问与 push）和 `read:issue`（PR/issue 读取与提 PR）。真实 Gitea 1.27.2、worker UID 1002、使用交付的 tea 配置验收时，`tea pulls create` 报 `token does not have at least one of required scope(s), required=[read:issue], token scope=write:repository,write:user`；在同一实例验证 `read:issue` 与 `write:issue` 两种 scope 组合均成功创建 PR，因此采用最小权限 `read:issue`。**不授予 `write:issue`**：创建 issue、评论等写操作不在当前范围，未来需要时再单独决策。指定 `--owner <组织>` 还需 `write:organization`，当前不授予，未来需要时另行决策。GitLab 当前代铸的 `write_repository` 支持 Git-over-HTTP push，但**不支持 API 认证**；官方 [`glab repo create`](https://docs.gitlab.com/cli/repo/create/) 文档说明该命令创建项目，官方 [token scope 文档](https://docs.gitlab.com/security/tokens/access_token_scopes/)说明 `api` 授予 API 读写、`read_api` 仅读，`write_repository` 不支持 API 认证。官方文档未明确列出该命令的最小 scope；因此现有 impersonation token 的 `write_repository` 足以支持 push、但不足以支持基于 API 的 `glab repo create`，`api` 是文档列出的 API 写 scope。本次不扩大其权限。
+**Gitea token scope (issue #148 real-machine acceptance)**: the minted token uses `write:user` (creates the repo under the FDE's own account), `write:repository` (repository access and push), and `read:issue` (PR/issue reading and creating PRs). During acceptance against a real Gitea 1.27.2, worker UID 1002, using the delivered tea config, `tea pulls create` reported `token does not have at least one of required scope(s), required=[read:issue], token scope=write:repository,write:user`; validating both the `read:issue` and `write:issue` scope combinations on the same instance both successfully created a PR, so the least privilege `read:issue` is adopted. **`write:issue` is not granted**: write operations such as creating issues and commenting are not in the current scope; a separate decision will be made when needed in the future. Specifying `--owner <organization>` additionally requires `write:organization`, not granted currently, decided separately when needed in the future. GitLab's currently minted `write_repository` supports Git-over-HTTP push, but **does not support API authentication**; the official [`glab repo create`](https://docs.gitlab.com/cli/repo/create/) doc states that the command creates a project, and the official [token scope doc](https://docs.gitlab.com/security/tokens/access_token_scopes/) states that `api` grants API read/write, `read_api` is read-only, and `write_repository` does not support API authentication. The official docs do not explicitly list the minimum scope for the command; therefore the existing impersonation token's `write_repository` suffices for push, but is insufficient for the API-based `glab repo create`, and `api` is the API write scope listed by the docs. Its permissions are not expanded this time.
 
-**Gitea 已存在账号（issue #148）**：代铸遇到同名账号时复用该账号并重置为新随机口令，再以该口令铸上述 scope 的 token；Gitea 没有管理员代铸 token 的 API，且 token 换 token 返回 401。PATCH 必须带 GET 返回的 `login_name` 与 `source_id`，否则 Gitea 返回 422。#148 真机复验发现，平台通过 `POST /admin/users` 创建且未指定 `login_name` 的账号，GET 会返回 `login_name: ""`，但 PATCH 要求非空 `LoginName`（422 `[LoginName]: Required`），因此 `login_name` 为空或纯空白时改用用户名；`source_id` 仍沿用 GET 值。此分支失败不得删除复用账号。minted 模式下平台持有 Gitea admin key，因而能重置平台代管账号口令；这是该模式的固有能力与预期行为。**offboarding 不删除上游 Gitea 账号**，因此同名 FDE 重建与 token 轮换依赖此复用分支；复用被停用的账号时必须将 `prohibit_login` 设回 `false`，否则 Gitea 1.27.2 的 Basic auth 会返回 401。实测解禁会使旧 token 重新有效，因此改密并解禁后，Station 以新口令 Basic auth 列出 token，先删 `id` 等于本地 `fde_git_accounts.token_ref` 的那一条，再扫删其余 `name` 以 `erix-station-` 开头的 token，然后铸新 token；Gitea 删除 token 的 API 按 token **name** 寻址（故先从列表把 id 解析成 name）。**前缀扫必须在归属闸通过之后才做**（顺序是关键，不是取消它）：#996 曾一度把清理收窄成「只删 token_ref」，但那会让历史上铸过却未登记的 `erix-station-*` token 在解禁后复活（#148）；只有当下文归属闸证明该账号确为平台所铸时，其名下 `erix-station-*` token 才必然都归平台，扫删才安全；非 `erix-station-` 前缀的真人 token 一律保留。**复用前必须先判归属（#996）**：撞名只证明登录名被占，不证明该账号归平台；只有「本地归属证据」+「远端 `email` 是平台铸账号模式 `station-<hex>@users.invalid`」+「`is_admin` 不为真」三条同时成立，才允许对该账号改密与删 token。本地归属证据指：`fde_git_accounts.remote_login` 有登记，**或** 本次 provisioning 拿着平台账上的旧 token 引用（重聘会清空 `remote_login`/`token_ref` 但把旧值作为 `previousTokenRef` 传回、凭据行丢失重铸带 `lostTokenRef`——否则重聘会被这道闸误杀，provisioner 以 `ledgerOwned` 一并计入）；`email`/`is_admin` 是存量污染兜底。三条任一不满足则 fail `git_login_not_platform_owned`（**零写请求**，提示改用 `per_fde_pat` 提供自有 PAT）；此错误不是同步 HTTP 状态码：开户创建面早已返回 201 + onboarding 状态，失败以 onboarding 步骤失败形式暴露，经 `POST /api/admin/fdes/:name/provision` 同步驱动时被 `http.js` 映射为 `500 provision_failed`。offboarding 的 `disableGiteaAccount` 同样先判归属：GET 后若 `is_admin` 为真或 `email` 非平台模式则**不发 PATCH**（返回 `not_platform_owned`，offboarding 仅记一条 Skipped note、不整体失败）。站点管理员账号永不代管。
+**Gitea already-existing account (issue #148)**: when minting encounters an account with the same name, reuse that account and reset it to a new random password, then mint a token with the above scopes using that password; Gitea has no admin token-minting API, and token-for-token returns 401. PATCH must carry the `login_name` and `source_id` returned by GET, otherwise Gitea returns 422. #148 real-machine re-verification found that for an account the platform created via `POST /admin/users` without specifying `login_name`, GET returns `login_name: ""`, but PATCH requires a non-empty `LoginName` (422 `[LoginName]: Required`), so when `login_name` is empty or pure whitespace, use the username instead; `source_id` still follows the GET value. A failure on this branch must not delete the reused account. In minted mode the platform holds the Gitea admin key, and can therefore reset the password of platform-managed accounts; this is an inherent capability and expected behavior of that mode. **offboarding does not delete the upstream Gitea account**, so same-name FDE recreation and token rotation depend on this reuse branch; when reusing a disabled account, `prohibit_login` must be set back to `false`, otherwise Gitea 1.27.2's Basic auth returns 401. Measured that lifting the ban makes old tokens valid again, so after changing the password and lifting the ban, Station lists tokens via Basic auth with the new password, first deleting the one whose `id` equals the local `fde_git_accounts.token_ref`, then scan-deleting the remaining tokens whose `name` starts with `erix-station-`, then mints a new token; Gitea's token-deletion API addresses by token **name** (so resolve id to name from the list first). **The prefix scan must be done only after the ownership gate passes** (the order is the key, not removing it): #996 once narrowed the cleanup to "only delete token_ref", but that would let `erix-station-*` tokens minted historically but unregistered come back to life after the ban is lifted (#148); only when the ownership gate below proves the account was indeed minted by the platform are all its `erix-station-*` tokens necessarily owned by the platform, and only then is scan-deletion safe; real-person tokens without the `erix-station-` prefix are always kept. **Before reuse, ownership must first be judged (#996)**: a name collision only proves the login name is taken, not that the account belongs to the platform; only when all three of "local ownership evidence" + "remote `email` is the platform-minted account pattern `station-<hex>@users.invalid`" + "`is_admin` is not true" hold at once may you change that account's password and delete its token. Local ownership evidence means: `fde_git_accounts.remote_login` has a registration, **or** this provisioning holds the old token reference on the platform's books (re-hiring clears `remote_login`/`token_ref` but passes the old value back as `previousTokenRef`; a lost credential row recast carries `lostTokenRef` — otherwise re-hiring would be wrongly killed by this gate, and the provisioner counts it via `ledgerOwned`); `email`/`is_admin` is the fallback for legacy contamination. If any of the three is not satisfied, fail `git_login_not_platform_owned` (**zero write requests**, prompting to switch to `per_fde_pat` to supply one's own PAT); this error is not a synchronous HTTP status code: the account-creation surface already returns 201 + onboarding status, and failure is exposed as an onboarding-step failure, which when driven synchronously via `POST /api/admin/fdes/:name/provision` is mapped by `http.js` to `500 provision_failed`. offboarding's `disableGiteaAccount` likewise judges ownership first: after GET, if `is_admin` is true or `email` is not the platform pattern, **do not send PATCH** (return `not_platform_owned`, offboarding only records one Skipped note and does not fail wholesale). Site admin accounts are never managed on their behalf.
 
-**Offboarding 与保留策略（决策者政策）**：用户下线是永久保留 `users` 行并设为 `disabled`，不删除账号。Gitea `minted` 账号通过管理员 API 设置 `prohibit_login=true` 吊销访问，不删上游用户或 token；员工自行提供的凭据（数据库 `git_hosts.mode='per_fde_pat'`，即用户管理的账号）不触碰，GitLab 上游吊销暂缓。workspace 自动清理默认关闭（`ERIX_WORKSPACE_RETENTION_DAYS=0`）；只有显式正数才启用 sweep，且 sweep 仅删除 workspace 目录，所有用户、Git 绑定、offboarding 与其他 DB 记录继续保留。
+**Offboarding and retention policy (the decision-maker's policy)**: user offboarding permanently keeps the `users` row and sets it to `disabled`, without deleting the account. Gitea `minted` accounts have access revoked via the admin API by setting `prohibit_login=true`, without deleting the upstream user or token; credentials the employee supplies themselves (database `git_hosts.mode='per_fde_pat'`, i.e. user-managed accounts) are untouched, and GitLab upstream revocation is deferred. Automatic workspace cleanup is off by default (`ERIX_WORKSPACE_RETENTION_DAYS=0`); only an explicit positive number enables sweep, and sweep only deletes the workspace directory, while all users, Git bindings, offboarding, and other DB records are kept.
 
-**重新激活（issue #161）**：再次雇用同一 `fde_name` 时，管理台复用原 disabled `users` 行（不新建第二行），更新登录名、邮箱、显示名、口令与 TOTP 后设回 active；因此两次雇佣沿用同一用户 ID 与审计/历史记录。若新登录名被别的用户占用则返回 `409 login_conflict`。事务清空旧 `login_sessions`、`login_pending` 与 `api_tokens`，并将 `fde_git_accounts.remote_login` / `token_ref` 清空；历史 `fde_offboarding` 行保留。已有 onboarding 行按原队列契约重置为 pending，重新执行 provision、materialize、LLM binding；provision 重建容器、恢复/重铸 LLM key，并重新投放 Git 凭据。若旧 offboarding 仍处于 pending/running，则拒绝重激活以免与清理任务竞态。Gitea 复用分支在 mint 前吊销 Station 旧 token，避免 `prohibit_login=false` 后旧 token 复活：实际删的是本地 `token_ref` 指向的那一条，以及归属闸判定账号确为平台所铸之后扫删的其余 `erix-station-*` token（重聘虽已清空 `remote_login`/`token_ref`，但旧 `token_ref` 作为 `previousTokenRef` 传回、计入 `ledgerOwned` 作为归属证据，使重聘既能复用旧 token 又不被归属闸误杀）。
+**Re-activation (issue #161)**: when re-hiring the same `fde_name`, the admin console reuses the original disabled `users` row (does not create a second row), updates the login name, email, display name, password, and TOTP, then sets it back to active; so both hirings use the same user ID and audit/history records. If the new login name is taken by another user, `409 login_conflict` is returned. The transaction clears old `login_sessions`, `login_pending`, and `api_tokens`, and clears `fde_git_accounts.remote_login` / `token_ref`; historical `fde_offboarding` rows are kept. An existing onboarding row is reset to pending per the original queue contract, re-running provision, materialize, and LLM binding; provision rebuilds the container, restores/recasts the LLM key, and re-places the Git credential. If the old offboarding is still pending/running, re-activation is refused to avoid racing with the cleanup task. The Gitea reuse branch revokes Station's old token before mint, to avoid the old token reviving after `prohibit_login=false`: what is actually deleted is the one the local `token_ref` points to, plus the remaining `erix-station-*` tokens scan-deleted after the ownership gate determines the account was indeed minted by the platform (re-hiring has cleared `remote_login`/`token_ref`, but the old `token_ref` is passed back as `previousTokenRef` and counted into `ledgerOwned` as ownership evidence, so re-hiring can both reuse the old token and not be wrongly killed by the ownership gate).
 
-Git 凭据按 Git credential-store URL 行格式保存（`https://<username>:<URL-encoded-token>@<host>`）；对应 CLI 配置也含该 host 的明文 token，二者只落在 FDE 用户空间，不进 DB、日志或 `audit_log.details`，也不经环境变量传入容器。portal 以同目录临时文件 + `fsync` + `rename` 原子替换，写前复用 `assertSafePath` 并校验 `realpath` 位于用户空间根内；禁止非法 FDE 名、路径穿越与 symlink 路径。配置按 provider 选择，未注册 host 或不支持的 provider 不写 CLI 配置；轮换原位 upsert。API 只回显 host、username 与 token 掩码。
+Git credentials are saved in the Git credential-store URL line format (`https://<username>:<URL-encoded-token>@<host>`); the corresponding CLI config also contains the host's plaintext token, and both only land in the FDE user space, not in the DB, logs, or `audit_log.details`, nor passed into the container via environment variables. portal replaces atomically with a same-directory temp file + `fsync` + `rename`, reusing `assertSafePath` before writing and validating that `realpath` lies within the user-space root; illegal FDE names, path traversal, and symlink paths are forbidden. Config is selected by provider; unregistered hosts or unsupported providers do not write CLI config; rotation upserts in place. The API only echoes back the host, username, and token mask.
 
-> **#399（2026-10-26）：为什么平台托管凭据必须离开 `.git-credentials`。**该文件同时有三个写者（portal、FDE/agent、**git 自己**），而 git 的语义是「认证被拒 ⇒ `erase` 掉那枚凭据」——一次 401 就静默删行、rc=0、不留痕迹（现网 <fde_name> 两天内被删两次，现场复现实验：可写文件 1 行→401→0 行；ro 文件同一动作凭据存活）。`chmod` 挡不住：store helper 是「同目录建锁文件→写→rename 覆盖」，rename 只看目录可写不看目标 mode。所以平台那份搬进 portal 独占的 `platform/git/credentials` 并 **ro bind** 进容器（挂载级只读才是只读）；存在性判据同步从「DB 里 `token_ref` 非空」换成「平台文件里这一行在不在」，缺了走既有重铸路。`~/.git-credentials` 保留给 FDE 自配凭据，两边不再互侵犯。
+> **#399 (2026-10-26): why platform-managed credentials must leave `.git-credentials`.** That file simultaneously has three writers (portal, FDE/agent, **git itself**), and git's semantics are "auth rejected ⇒ `erase` that credential" — a single 401 silently deletes the line, rc=0, leaving no trace (in production <fde_name> was deleted twice within two days, an on-site reproduction experiment: a writable file goes 1 line→401→0 lines; the ro file's credential survives the same action). `chmod` cannot block it: the store helper is "create a lock file in the same directory→write→rename to overwrite", and rename only checks whether the directory is writable, not the target's mode. So the platform's copy moves into portal's exclusive `platform/git/credentials` and is **ro bind** mounted into the container (only mount-level read-only is read-only); the existence criterion changes in sync from "`token_ref` is non-empty in the DB" to "whether this line is present in the platform file", and when missing it takes the existing recast path. `~/.git-credentials` is kept for the FDE's self-configured credentials, and the two sides no longer infringe on each other.
 
-该文件是 FDE 经 portal 显式授权投放的 Git 凭据，不是平台控制面密钥；FDE 容器仍不持有 DB、runner 或 LLM 平台凭据。它独立于 manifest 的纯 DB 派生平台文件，凭据更新不触发 generation，也不参与旧 manifest stale 清理。用户下线时 portal 尝试删除此文件；失败只告警，不回滚停用。
+This file is a Git credential the FDE places via explicit portal authorization, not a platform control-plane secret; the FDE container still holds no DB, runner, or LLM platform credential. It is a platform file independent of manifest and purely DB-derived; credential updates do not trigger generation and do not participate in old-manifest stale cleanup. When the user goes offline, portal attempts to delete this file; failure only warns and does not roll back the deactivation.
 
-平台不下发 SSH 私钥：OpenSSH 要求私钥仅属主可读（通常 `0600`），与 worker 通过组权限读取凭据的 `0640` 契约冲突；本契约仅支持 Git HTTPS credential-store 凭据。宿主侧有权访问用户空间的进程仍可读取该明文文件，这是宿主侧残余风险，文件权限不是安全边界。
+The platform does not deliver SSH private keys: OpenSSH requires the private key to be readable only by the owner (usually `0600`), which conflicts with the `0640` contract where worker reads credentials via group permissions; this contract only supports Git HTTPS credential-store credentials. A host-side process with access to the user space can still read this plaintext file; this is a host-side residual risk, and file permissions are not a security boundary.
 
-### 4.1.2 `~/AGENTS.md` 的职责边界：平台约束的**单一真相**（issue #257 + #258，2026-10-12）
+### 4.1.2 `~/AGENTS.md` responsibility boundary: the **single source of truth** for platform constraints (issue #257 + #258, 2026-10-12)
 
-`~/AGENTS.md` 不只是「容器级约定」：自 #257/#258 起它同时是**应用侧要求链的唯一可读面**——
-外部浏览器要用一个跑在预览域名上的应用必须满足哪几条、每种失败形态是谁给的，全部写在这一份文件里
-（当前内容：目录约定 / **预览访问 8 条 + 错误形态对照**（#262 起 7 条、#285 起 8 条：第 8 条是**告知义务**——报「服务已起」就必须给出清单里那条完整预览 `url` 并提醒逐 host 放行，不是一种错误形态，故**对照表不加行**）/ clone 方式 / 环境事实 / git）。
+`~/AGENTS.md` is not merely "container-level conventions": since #257/#258 it is at the same time **the only readable surface of the application-side requirement chain**  — 
+which conditions an app running on a preview domain must satisfy for an external browser to use it, and who supplies each failure shape, are all written down in this one file
+(Current content: directory conventions / **preview access, 8 rules + failure-shape mapping** (7 rules since #262, 8 rules since #285: rule 8 is a **duty to inform**  —  reporting "the service is up" obliges you to give that complete preview `url` from the manifest and to remind about allowing each host individually; it is not a failure shape, so **the mapping table gains no row**) / clone method / environment facts / git).
 
-| 项 | 口径 | 依据 |
+| Item | Stated rule | Basis |
 |---|---|---|
-| 为什么落在 `~/AGENTS.md` 而不是 runner 的 `SYSTEM_PROMPT` | 提示词与 portal 文案是**两个包里的两份文案**；规则抄进提示词就是埋下第二个会过期的真相源（同 「工具名从注册面取、不手抄清单」） | 决策者定稿（#258 `#issuecomment-6117800165`） |
-| `SYSTEM_PROMPT` 的角色 | 只留一句**强制指针**（#451 起措辞改为「平台约定**已随本次 run 注入**到本提示词末尾」，不再是「开工先读」），**不复述规则**；防漂移：`runner/test/system-prompt.test.js`（该测试**双向**禁/钉 `allowedHosts` / `credentials` / `CORS` / `Set-Cookie` / `localStorage` / `Bearer` / `打开预览` / `markdown 链接` 这八个具体规则词：提示词里不得出现、`renderHomeAgentsMd()` 输出里必须存在；后三个随 #262 第 7 条加入，最后两个随 #285 第 8 条加入） | 同上 |
-| 内容红线 | 本节**不得出现端口数字 / 端口区间 / 伞域字面量**（号段与域名都是生成值，#246 / #57）；host 一律以「取清单里那一条的 `url`」的口径表达 | `portal/test/materializer.test.js` |
-| 「下发了 ≠ 读了」 | 物化落盘不等于 agent 真读了它。R-1 P0 时代的答案是「提示词加强制指针」，真机 14 天复测显示这条**不够**（35 个 run 只 5 个读过，4/5 还自带 `head -N` 截断）⇒ #451 起改成**宿主在 run 启动时注入**（见下一行）；P0 判据同步从「transcript 里出现读调用」反转为「规则被遵守」 | 复测协议 R-1 P0 → #451（`docs/design/agents-md-layering-2026-11-05.md` §1.2 / §6.2） |
-| **注入 = 主路径（#451）** | run 启动时由**宿主**读 AGENTS.md 链（`$HOME` → `$HOME/projects` → 项目根，+ `cwd` 下一层子目录**索引**）拼进 `config.input.system`（`runner/lib/agents-md.js` + `runner/worker.js` 的 `startRun`）。顺序由外到内；**平台节优先、不可被下层覆盖**（冲突时按平台执行并在回复里告知用户）；只注入文件原文（不解析/不改写），单文件 16 KiB / 全链 48 KiB 上限，全链超限**从内层开始截**（平台节必须完整）；任何读取失败降级为跳过 + note，**绝不让 run 失败**。渲染**禁时间戳 / run id / generation**（system 是 prompt 缓存的稳定前缀，文件不变则逐字节不变）；无约定文件时注入段为空串（`system` 逐字节等于原值）；**子目录索引只在至少注入了一份文件时才渲染**（`blocks` 为空 ⇒ 整段为空串，索引不单独出现：口径 7「子目录索引」与口径 8「无 blocks ⇒ 空串」的取舍，实现按 8 裁；补偿是 `worker.js` 的 info 记账里带**前 2 条 note 摘要**，仍是 `MSG.LOG`、不新增事件类型） | `runner/test/agents-md.test.js`（28 格）、`runner/test/system-prompt.test.js` 的两条接线锁 |
-| 读取边界（**#259 已落地**，261116） | 读边界 = 项目根 ∪ **平台侧只读例外** `[$HOME/AGENTS.md, $HOME/.erix]`（`createJail({ root: cwd, writable: [cwd], readExceptions: platformReadExceptions() })`）⇒ `readFile ~/AGENTS.md` 与 `readFile ~/.erix/ports.json` **直接读得到**（不再需要 `cat` 绕路，也不白烧一轮）。**写边界一字未动**：仍只认项目根，例外路径写被拒且**不落盘**（否则 agent 改平台文件 → 下一轮对账覆盖 → 用户以为改掉了）。#451 的**注入仍是主路径**（宿主直读，不经文件工具），文件工具是**复核手段**；`~/.erix/ports.json` 仍是动态清单、仍不注入，只是现在用 `readFile` 读。遮蔽（`maskedPaths`）在例外之内**继续生效**；`..` / symlink 不得借例外走出清单（realpath 后再判前缀）；**例外根自己也不得借 symlink 搬走**（261116 返工，审计 LOW-1）：条目 realpath 后必须仍在**声明它的那个目录**之内（对这两项就是 `$HOME`），否则该条**丢弃形同不存在 + warn 点名两个路径**，但不因此让 jail 构造失败（agent 用 shell 换掉 `~/.erix` 是可达的，那种时候该退化成「这条例外没生效」，不是「工位起不来」）——合法的重排（链接到家目录内另一处）**仍然读得到**。**⚠ 这条归属检查的定位是「防例外静默扩张」，不是安全边界**：shell 工具不受 file jail 约束（§17 同一张风险表的 `shell` 行），文件工具层的任何检查都挡不住 `cat`。**⚠ 新增物化文件的解禁条件**：读例外今天没有通用秘密扫描闸（现物化的四样里没有真 token：`config.json` 是 `erix-placeholder` 占位、`mcp.json` 为空、`ports.json`/`manifest.json` 是本 FDE 自己的分配与元数据），所以**往 `~/.erix` 新增任何物化文件之前，必须先把它的形状钉进秘密扫描用例**（`portal/test/materializer.test.js`），否则读例外会静默把它变成可读面 | `runner/lib/file-tools.js`（`createJail` / `platformReadExceptions` / `resolveReadExceptionRoots`）、`runner/worker.js` 的 jail 装配、`runner/test/file-tools.test.js` 的 #259 一节（工单 fix-261116-05，issue #259） |
+| Why it lands in `~/AGENTS.md` rather than in the runner's `SYSTEM_PROMPT` | The prompt and the portal copy are **two copies of the text living in two packages**; copying the rules into the prompt buries a second truth source that will go stale (same as "take tool names from the registry surface, do not hand-copy the list") | The decision-maker's final ruling (#258 `#issuecomment-6117800165`) |
+| The role of `SYSTEM_PROMPT` | Keeps only one **mandatory pointer** (since #451 the wording changed to "the platform conventions **have been injected into the end of this prompt along with this run**", no longer "read it before starting work"), and **does not restate the rules**; anti-drift: `runner/test/system-prompt.test.js` (that test **bidirectionally** bans / pins the eight concrete rule words `allowedHosts` / `credentials` / `CORS` / `Set-Cookie` / `localStorage` / `Bearer` / `打开预览` / `markdown 链接`: they must not appear in the prompt, and must exist in the output of `renderHomeAgentsMd()`; the last three were added along with rule 7 of #262, and the last two along with rule 8 of #285) | Same as above |
+| Content red line | This section **must not contain port numbers / port ranges / umbrella-domain literals** (the number band and the domain are both generated values, #246 / #57); a host is always expressed in the terms of "take the `url` of that entry in the manifest" | `portal/test/materializer.test.js` |
+| "delivered ≠ read" | Materializing to disk is not the same as the agent actually having read it. The R-1 P0-era answer was "add a mandatory pointer to the prompt"; a 14-day real-machine re-test showed that this **is not enough** (of 35 runs only 5 had read it, and 4/5 of those even truncated it with `head -N`) ⇒ since #451 this became **the host injects it at run start** (see the next row); the P0 criterion flipped in step, from "a read call appears in the transcript" to "the rules are followed" | Re-test protocol R-1 P0 → #451 (`docs/design/agents-md-layering-2026-11-05.md` §1.2 / §6.2) |
+| **Injection = the main path (#451)** | At run start the **host** reads the AGENTS.md chain (`$HOME` → `$HOME/projects` → project root, plus an **index** of the subdirectories one level below `cwd`) and concatenates it into `config.input.system` (`runner/lib/agents-md.js` + `startRun` in `runner/worker.js`). The order goes from outer to inner; **the platform section takes precedence and cannot be overridden by lower layers** (on conflict, execute per the platform and tell the user in the reply); only the file's original text is injected (no parsing / no rewriting), with a 16 KiB per-file / 48 KiB whole-chain cap, and when the whole chain exceeds the cap **truncation starts from the inner layer** (the platform section must stay complete); any read failure degrades into skip + note and **never lets the run fail**. Rendering **forbids timestamps / run id / generation** (system is a stable prefix of the prompt cache: if the file does not change, it stays byte-for-byte identical); when there is no conventions file the injected section is an empty string (`system` stays byte-for-byte equal to its original value); **the subdirectory index is rendered only when at least one file was injected** (empty `blocks` ⇒ the whole section is an empty string, the index never appears on its own: the trade-off between stated rule 7 "subdirectory index" and stated rule 8 "no blocks ⇒ empty string"; the implementation rules by 8; the compensation is that the info accounting in `worker.js` carries **a summary of the first 2 notes**, still `MSG.LOG`, no new event type) | `runner/test/agents-md.test.js` (28 cells), the two wiring locks in `runner/test/system-prompt.test.js` |
+| Read boundary (**#259 landed**, 261116) | read boundary = project root ∪ **platform-side read-only exceptions** `[$HOME/AGENTS.md, $HOME/.erix]` (`createJail({ root: cwd, writable: [cwd], readExceptions: platformReadExceptions() })`) ⇒ `readFile ~/AGENTS.md` and `readFile ~/.erix/ports.json` **can be read directly** (no more `cat` detour, and no round burned for nothing). **The write boundary is untouched to the letter**: it still recognizes only the project root, and writes to exception paths are rejected and **never land on disk** (otherwise the agent edits a platform file → the next reconciliation overwrites it → the user thinks the change stuck). The **injection of #451 is still the main path** (the host reads directly, not through the file tools), and the file tools are **a means of re-checking**; `~/.erix/ports.json` is still a dynamic manifest and is still not injected, it is simply read with `readFile` now. Masking (`maskedPaths`) **continues to apply** inside the exceptions; `..` / symlinks must not use an exception to walk outside the manifest (the prefix is judged after realpath); **the exception root itself must not relocate by symlink either** (261116 rework, audit LOW-1): after realpath an entry must still lie inside **the directory that declared it** (for these two entries that is `$HOME`), otherwise that entry is **dropped as if it did not exist + a warn names both paths**, yet the jail construction does not fail because of it (the agent swapping out `~/.erix` with the shell is reachable, and in that case it should degrade to "this exception did not take effect", not "the workstation cannot come up")  —  a legitimate rearrangement (a link to another place inside the home directory) **is still readable**. **⚠ The positioning of this ownership check is "preventing silent exception growth", not a security boundary**: the shell tool is not constrained by the file jail (the `shell` row of the same risk table in §17), and no check at the file-tool layer can stop `cat`. **⚠ The unblocking condition for newly materialized files**: today the read exceptions have no general secret-scanning gate (none of the four currently materialized items holds a real token: `config.json` is an `erix-placeholder` placeholder, `mcp.json` is empty, `ports.json`/`manifest.json` are this FDE's own allocations and metadata), so **before adding any new materialized file under `~/.erix`, you must first pin its shape into a secret-scanning case** (`portal/test/materializer.test.js`), otherwise the read exceptions will silently turn it into a readable surface | `runner/lib/file-tools.js` (`createJail` / `platformReadExceptions` / `resolveReadExceptionRoots`), the jail assembly in `runner/worker.js`, and the #259 section of `runner/test/file-tools.test.js` (ticket fix-261116-05, issue #259) |
 
-本节内容的**实证来源**是演练记录 [`../ops/drill-2026-10-12.md`](../ops/drill-2026-10-12.md) §三：一个最普通的前后端分离应用要满足 6 条，其中 3 条当时根本没告知，靠人发第 3、4 条消息才修通——缺口在告知面，不在 agent 能力。
+The **empirical source** of the content of this section is the drill record [`../ops/drill-2026-10-12.md`](../ops/drill-2026-10-12.md) §三: an utterly ordinary front-end/back-end separated application has to satisfy 6 conditions, 3 of which were not communicated at all at the time, and it only got fixed after a human sent the 3rd and 4th messages  —  the gap was on the communication surface, not in the agent's capability.
 
-### 4.2 FDE / agent 所有（平台不物化内容，只保证目录存在与属主正确）
+### 4.2 Owned by the FDE / agent (the platform does not materialize its content, it only guarantees that the directory exists and the owner is correct)
 
-| 路径（容器路径） | 写方 | 说明 |
+| Path (container path) | Writer | Description |
 |---|---|---|
-| `/home/<user>/projects/<project>/`（仓库内容） | agent 代劳 clone + FDE/agent 编辑 | 平台只创建空目录与平台文件；Git 凭据由 FDE 经 portal 投放（#110，§4.1.1） |
-| `/home/<user>/worktrees/<project>-<runId>/` | **已作废**：v0.1.x 写的是「**agentd**（`git worktree add`，runner §6.2）」，D8 修订后 agentd 不再创建 worktree（⇒ [`fde-platform.md`](fde-platform.md) 附录 A.1） | **worktree 元数据无文件**（原口径，现随之作废）：run↔工作目录的绑定在 DB（`runs.id` + `run.cwd`），不在用户空间物化任何元数据文件。当前 run 的 cwd = `/home/<user>/projects/<project>/` |
-| `/home/<user>/.cache/station/spool/<runId>.jsonl` | agentd / worker（事件缓冲，runner §7.5） | **JSONL**（append-only，每行一个事件信封）；run 结束后清排；平台不读不写 |
-| `/home/<user>/cache/` | FDE / agent（pnpm store / npm / pip） | 依赖缓存，内容平台不代管；**位置由 FDE 镜像预配**（`/usr/local/etc/npmrc` 的 globalconfig + `COREPACK_HOME`/`PIP_CACHE_DIR` ENV，见 runner/Dockerfile） |
-| `/home/<user>/.erix/skills/`、`.erix/todos/` | FDE / agent 自管 | 平台只建目录（若模板需要），内容不物化 |
+| `/home/<user>/projects/<project>/` (repository content) | the agent does the clone on the FDE's behalf + FDE/agent edits | the platform only creates the empty directory and the platform files; Git credentials are placed by the FDE via the portal (#110, §4.1.1) |
+| `/home/<user>/worktrees/<project>-<runId>/` | **deprecated**: what v0.1.x wrote was "**agentd** (`git worktree add`, runner §6.2)", and after the D8 revision agentd no longer creates worktrees (⇒ [`fde-platform.md`](fde-platform.md) appendix A.1) | **No files for worktree metadata** (the original stated rule, now deprecated along with it): the run↔working-directory binding lives in the DB (`runs.id` + `run.cwd`), and no metadata file is materialized in the user space. The cwd of the current run = `/home/<user>/projects/<project>/` |
+| `/home/<user>/.cache/station/spool/<runId>.jsonl` | agentd / worker (event buffer, runner §7.5) | **JSONL** (append-only, one event envelope per line); drained after the run ends; the platform neither reads nor writes it |
+| `/home/<user>/cache/` | FDE / agent (pnpm store / npm / pip) | dependency cache, the platform does not manage its content on anyone's behalf; **the location is pre-provisioned by the FDE image** (the globalconfig of `/usr/local/etc/npmrc` + the `COREPACK_HOME`/`PIP_CACHE_DIR` ENV, see runner/Dockerfile) |
+| `/home/<user>/.erix/skills/`, `.erix/todos/` | FDE / agent self-managed | the platform only creates the directories (if the template needs them), the content is not materialized |
 
-> **为何预配缓存位置**（<fde_name> 空间实测 2026-10-24）：不指默认时 pnpm 会自己在「项目所在卷」上找地方建
-> `.pnpm-store`，而 `~/projects` 正是 projects bind mount 的根 → 实测长出 388 MB 的 `~/projects/.pnpm-store`，
-> 污染目录列表（`dirs.js` 现已过滤 `.` 开头目录作展示层兼容）。globalconfig 是 npmrc 链最低一层，
-> 只供默认值：`~/.npmrc` 与项目 `.npmrc` 仍可覆盖（已实测），所以这不与「内容 FDE 自管」冲突。
+> **Why the cache location is pre-provisioned** (measured in the <fde_name> space on 2026-10-24): when no default location is pointed at, pnpm finds a place of its own on "the volume the project lives on" and builds a
+> `.pnpm-store`, and `~/projects` is exactly the root of the projects bind mount → measured: a 388 MB `~/projects/.pnpm-store` grew there,
+> polluting the directory listing (`dirs.js` now filters out directories starting with `.` as a display-layer compatibility measure). globalconfig is the lowest layer of the npmrc chain,
+> supplying defaults only: `~/.npmrc` and the project's `.npmrc` can still override it (measured), so this does not conflict with "content is self-managed by the FDE".
 
-> **spool 路径澄清**：事件 spool 在 `~/.cache/station/spool/`（runner §7.5 原文），依赖缓存在 `~/cache/`（规格 §12.1）——两者**不同目录**，不是同一路径的两处写法。本表按此区分，不改 runner-integration.md。
+> **spool path clarification**: the event spool lives in `~/.cache/station/spool/` (the original wording of runner §7.5), the dependency cache lives in `~/cache/` (spec §12.1)  —  the two are **different directories**, not two spellings of the same path. This table distinguishes them accordingly and does not change runner-integration.md.
 
 ### 4.3 JSON schema
 
-#### 4.3.1 `ports.json`（FDE 级分配告知 + in_use 咨询位，schema 2）
+#### 4.3.1 `ports.json` (FDE-level allocation notice + in_use advisory bit, schema 2)
 
-路径：`/home/<user>/.erix/ports.json`（P5 去项目化后为 FDE 级单一文件）。schema 2（issue #361）只载**分配事实**：
+Path: `/home/<user>/.erix/ports.json` (a single FDE-level file after P5 de-projectization). schema 2 (issue #361) carries only **allocation facts**:
 
 ```json
 {
@@ -222,26 +224,26 @@ Git 凭据按 Git credential-store URL 行格式保存（`https://<username>:<UR
 }
 ```
 
-| 字段 | 类型 | 说明 |
+| Field | Type | Description |
 |---|---|---|
-| `schema` | int | 固定 `2`（读方据此做向后兼容分支） |
-| `fde` | string | FDE 名（与 `port_allocations` 同源） |
-| `generation` | int | = 物化时 `manifest.json` 的 generation（跨文件一致性锚点，§5.3） |
-| `block` | obj \| null | 分配段范围（活跃分配的最小/最大端口；无分配 ⇒ null） |
-| `allocations[]` | array | 该 FDE 当前所有未释放分配（`state ∈ {allocated, active}`）的投影，按端口升序 |
-| `allocations[].port` | int | 与 `port_allocations.port` 同源 |
-| `allocations[].url` | string | 现成预览地址（**agent 报地址时取此原值**，永不自行拼接；#240 口径） |
-| `allocations[].in_use` | bool \| null | **咨询位**：新鲜观测（`port_observations`，≤45s，与门户读端点同口径）镜像「此刻有进程在听」；`null` = 无观测数据（**≠空闲**）。仲裁仍是内核 `bind()`（`EADDRINUSE` 即拒绝换口），平台不据观测做任何管控（#246 不变式） |
+| `schema` | int | fixed `2` (readers branch on it for backward compatibility) |
+| `fde` | string | FDE name (same source as `port_allocations`) |
+| `generation` | int | = the generation of `manifest.json` when materialized (cross-file consistency anchor, §5.3) |
+| `block` | obj \| null | allocated block range (smallest/largest port among active allocations; no allocations ⇒ null) |
+| `allocations[]` | array | projection of all allocations of this FDE that have not been released yet (`state ∈ {allocated, active}`), sorted by port ascending |
+| `allocations[].port` | int | same source as `port_allocations.port` |
+| `allocations[].url` | string | ready-made preview URL (**the agent takes this original value when reporting an address**, never concatenates it itself; in the terms of #240) |
+| `allocations[].in_use` | bool \| null | **advisory bit**: fresh observations (`port_observations`, ≤45s, in the same terms as the portal read endpoint) mirror "a process is listening right now"; `null` = no observation data (**≠ idle**). Arbitration is still the kernel `bind()` (`EADDRINUSE` means refusal to switch ports); the platform does no control based on observations (#246 invariant) |
 
-**使用面事实永不进文件**（#361 决策）：「谁在占哪个口、干啥用」是心跳黑板（`port_observations`，允许丢失自动重建）；文件只回答「哪些号归我」。旧 schema 1 的 `scope/role/run_id/exposure/state` 已剃除（P5 后恒值/无消费者）。
+**Usage-side facts never enter the file** (#361 decision): "who occupies which port, for what" is the heartbeat blackboard (`port_observations`, loss is allowed and it rebuilds automatically); the file only answers "which numbers are mine". The old schema 1 `scope/role/run_id/exposure/state` have been shaved off (constant values / no consumers after P5).
 
-**刷新纪律**：`in_use` 翻转（观测端口集合变化）时由心跳写侧入队 materialize 重刷；不跟 15s 心跳节拍做全量物化。
+**Refresh discipline**: when `in_use` flips (the observed port set changes), the heartbeat writer side enqueues a materialize re-refresh; it does not follow the 15s heartbeat cadence with a full materialization.
 
-**序列化规则（幂等前提）**：对象键序固定（按渲染模板插入序，非字典序）、2 空格缩进、末尾换行。同一 DB 快照 → 字节级相同的文件（§5.5）。
+**Serialization rules (the precondition of idempotence)**: object key order is fixed (the insertion order of the rendering template, not lexicographic), 2-space indentation, trailing newline. The same DB snapshot → a byte-identical file (§5.5).
 
-#### 4.3.2 `config.json`（LLM 配置，占位 key + endpoint）
+#### 4.3.2 `config.json` (LLM configuration, placeholder key + endpoint)
 
-路径：`/home/<user>/.erix/config.json`。
+Path: `/home/<user>/.erix/config.json`.
 
 ```json
 {
@@ -265,43 +267,43 @@ Git 凭据按 Git credential-store URL 行格式保存（`https://<username>:<UR
 }
 ```
 
-| 项 | 取值 | 说明 |
+| Item | Value | Description |
 |---|---|---|
-| `slots.*.apiKey` | `"erix-placeholder"`（占位哨兵值） | **非真实凭据（2026-09-20 确认，issue #38：容器内占位 key 语义不变）**。worker 依此发送 `Authorization: Bearer erix-placeholder`，Traefik 在 `llm.<base>` 路由用 `customRequestHeaders` **覆盖**为该 FDE `fde_llm_bindings` 的**真实上游 api_key**（per-FDE，topology §10 证据 8；修订前为「覆盖为平台虚拟 key 再经 llm-hub 网关」）。**真实 key 永不物化进容器**（D-4）。**fail-closed：无 binding（含未配 api_key）→ 该 FDE 无 LLM 路由，出口 404**（2026-09-20 修订，issue #38）。 |
-| `slots.*.endpoint` | `https://llm.<base>/v1`（`llm.<base>` = `llm.erix.vip`，env §10 `LLM_HOST`） | 容器内经 `--add-host llm.<base>:<本 FDE 网关 IP>` 解析到 Traefik host:443（env §0/§1）；**不写 A 记录、不进 DNS**。 |
-| `slots.*.model` | `default`/`audit`/`fold` 三个 slot 的模型名 | 平台默认值；`audit`/`fold` 用便宜模型（规格 §11.4）。 |
+| `slots.*.apiKey` | `"erix-placeholder"` (placeholder sentinel value) | **not a real credential (confirmed 2026-09-20, issue #38: the placeholder key keeps its semantics inside the container)**. The worker sends `Authorization: Bearer erix-placeholder` accordingly, and Traefik uses `customRequestHeaders` on the `llm.<base>` route to **override** it with this FDE's **real upstream api_key** in `fde_llm_bindings` (per-FDE, topology §10 evidence 8; before the revision it was "override with a platform virtual key, then pass through the llm-hub gateway"). **The real key is never materialized into the container** (D-4). **fail-closed: no binding (including an unconfigured api_key) → this FDE has no LLM route, the exit is 404** (revised 2026-09-20, issue #38). |
+| `slots.*.endpoint` | `https://llm.<base>/v1` (`llm.<base>` = `llm.erix.vip`, env §10 `LLM_HOST`) | inside the container it resolves via `--add-host llm.<base>:<this FDE gateway IP>` to Traefik host:443 (env §0/§1); **no A record is written, it does not enter DNS**. |
+| `slots.*.model` | the model names of the three slots `default`/`audit`/`fold` | platform defaults; `audit`/`fold` use a cheaper model (spec §11.4). |
 
-> **issue #117 phase 2 当前凭据口径**：上表 2026-09-20 的「真实上游 api_key」说明为历史方案；当前 Traefik 注入 `fde_llm_bindings.api_key` 中的 LiteLLM per-FDE virtual key，上游凭据只保存在 LiteLLM credential。Station 槽位以 `model_info.id` 识别模型，并将对应 `model_name` 用作请求体值。
+> **issue #117 phase 2, the current terms for credentials**: the 2026-09-20 "real upstream api_key" description in the table above is a historical scheme; Traefik currently injects the LiteLLM per-FDE virtual key held in `fde_llm_bindings.api_key`, and the upstream credential is stored only in the LiteLLM credential. Station slots identify models by `model_info.id` and use the corresponding `model_name` as the value in the request body.
 
-> **已对齐上游（v0.3.5 `src/config/json-file.js` 实测）**：`config.json` 顶层键为 **`slots`**，即 `{"slots": {"default": {apiKey, endpoint, model}, "audit": …, "fold": …}}`；`createJsonFileModelConfigProvider` 只认 `parsed.slots`（缺 `slots` → 配置解析失败）。字段名 `apiKey`/`endpoint`/`model` 与实现（materializer）一致；平台承诺语义 =「占位 key + `endpoint=https://llm.<base>/v1` + `default/audit/fold` 三 slot」。
+> **Aligned with upstream (v0.3.5 `src/config/json-file.js`, measured)**: the top-level key of `config.json` is **`slots`**, i.e. `{"slots": {"default": {apiKey, endpoint, model}, "audit": …, "fold": …}}`; `createJsonFileModelConfigProvider` only accepts `parsed.slots` (missing `slots` → configuration parsing fails). The field names `apiKey`/`endpoint`/`model` match the implementation (materializer); the platform's committed semantics = "placeholder key + `endpoint=https://llm.<base>/v1` + the three slots `default/audit/fold`".
 
-#### 4.3.3 `manifest.json`（多文件一致性提交点）
+#### 4.3.3 `manifest.json` (the commit point for multi-file consistency)
 
-路径：`/home/<user>/.erix/manifest.json`。结构见 §5.3。
+Path: `/home/<user>/.erix/manifest.json`. For the structure see §5.3.
 
 ---
 
-## 5. 原子写与多文件一致性
+## 5. Atomic write and multi-file consistency
 
-### 5.1 单文件原子写（每个平台文件都走这套）
+### 5.1 Single-file atomic write (every platform file goes through this)
 
-1. **temp 命名**：与目标文件**同目录**、`<目标名>.<随机 8 hex>.tmp`（例 `ports.json.9f2c1a4b.tmp`）。同目录保证 `rename` 是**同文件系统内**的原子替换（跨目录/跨挂载点 rename 可能退化为 copy，失去原子性）。
-2. **写 + fsync 文件**：以 `O_WRONLY|O_CREAT|O_EXCL` 打开 temp（防覆盖既有 temp、防预置符号链接）→ 写入完整内容 → `fdatasync`（内容持久化）→ `close`。
-3. **rename 原子替换**：`rename(tmp, target)`——读者要么看到旧文件、要么看到新文件，**绝不会看到半截文件**。
-4. **fsync 目录**：`open(目标目录, O_DIRECTORY)` → `fsync`，把「目录项指向新 inode」这一变更持久化（否则 crash 后 rename 可能丢失、回退到旧文件——这本身安全，但会与 DB 已提交状态偏斜更久）。
-5. **失败处理**：任一步失败 → `unlink(tmp)`（不留垃圾）→ 该物化批次进入失败重试（§7）。
+1. **temp naming**: **the same directory** as the target file, `<target name>.<random 8 hex>.tmp` (example `ports.json.9f2c1a4b.tmp`). The same directory guarantees that `rename` is an atomic replacement **within the same filesystem** (a rename across directories/mount points may degrade into a copy, losing atomicity).
+2. **Write + fsync the file**: open the temp with `O_WRONLY|O_CREAT|O_EXCL` (prevents overwriting an existing temp, prevents a pre-set symlink) → write the complete content → `fdatasync` (persists the content) → `close`.
+3. **rename atomic replacement**: `rename(tmp, target)` — a reader sees either the old file or the new file, **never a partially written file**.
+4. **fsync the directory**: `open(target directory, O_DIRECTORY)` → `fsync`, persisting the change "the directory entry points to the new inode" (otherwise, after a crash the rename may be lost and fall back to the old file — this is itself safe, but it stays skewed from the DB's already committed state for longer).
+5. **Failure handling**: if any step fails → `unlink(tmp)` (leaves no garbage) → this materialization batch enters failure retry (§7).
 
-### 5.2 平台文件权限落盘顺序
+### 5.2 Flush-to-disk order of platform file permissions
 
-文件先以 `0600` 写入 temp（内容不提前泄漏），rename 前用 `fchmod` 设为最终模式（`0644` / `0444`），再 rename。避免「rename 后、chmod 前」出现一个短暂可写的最终文件。
+The file is first written to the temp with `0600` (the content does not leak prematurely), then `fchmod` sets the final mode (`0644` / `0444`) before the rename, and only then is the rename performed. This avoids a briefly writable final file appearing "after rename, before chmod".
 
-### 5.3 多文件一致性：generation + manifest
+### 5.3 Multi-file consistency: generation + manifest
 
-单文件原子替换只保证**每个文件**完整，不保证**多个文件之间**是同一代。例：一次端口分配同时重写 `ports.json`（项目 A）与 `manifest.json`，worker 若在两次 rename 之间读，可能读到「新 ports.json + 旧 manifest」。用 manifest 作为**提交点**解决：
+Single-file atomic replacement only guarantees that **each file** is complete; it does not guarantee that **across multiple files** the content belongs to the same generation. Example: one port allocation rewrites `ports.json` (project A) and `manifest.json` at the same time; if a worker reads between the two renames, it may read "new ports.json + old manifest". This is solved by using the manifest as the **commit point**:
 
-**manifest 文件名**：`/home/<user>/.erix/manifest.json`。
+**manifest file name**: `/home/<user>/.erix/manifest.json`.
 
-**结构**：
+**Structure**:
 
 ```json
 {
@@ -319,317 +321,317 @@ Git 凭据按 Git credential-store URL 行格式保存（`https://<username>:<UR
 }
 ```
 
-| 字段 | 语义 |
+| Field | Semantics |
 |---|---|
-| `generation` | 该 FDE 用户空间的物化批次号，**单调递增**。任一批次有任一文件内容变化时 +1；内容无变化的重物化**不**递增（幂等，§9）。 |
-| `files` | 当前 generation 下**全部**平台文件的**内容哈希**（`sha256`）与 per-file `revision`（该文件内容变化次数，诊断用）。**keys 用容器内绝对路径**（读者是容器进程）。 |
-| `materialized_at` | 本 generation 的物化时刻（UTC ISO 8601） |
+| `generation` | the materialization batch number of this FDE user space, **monotonically increasing**. +1 whenever any file's content changes in a batch; a re-materialization with no content change does **not** increment (idempotent, §9). |
+| `files` | the **content hashes** (`sha256`) of **all** platform files under the current generation, together with the per-file `revision` (how many times this file's content has changed, for diagnosis). **keys use in-container absolute paths** (the reader is a container process). |
+| `materialized_at` | the materialization moment of this generation (UTC ISO 8601) |
 
-**写序（提交点）**：
-1. 重写本次要变更的每个平台文件（各自 tmp + fsync + rename，§5.1）。
-2. **最后**重写 `manifest.json`（tmp + fsync + rename + fsync 目录）——manifest 是「这批文件已全部就位」的提交标记。
+**Write order (commit point)**:
+1. Rewrite every platform file that this batch is going to change (each with its own tmp + fsync + rename, §5.1).
+2. **Last**, rewrite `manifest.json` (tmp + fsync + rename + fsync the directory) — the manifest is the commit marker that says "this batch of files is all in place".
 
-**读序（校验）**：
-1. 读 `manifest.json`（其自身是原子替换，读不到半截）→ 得 generation G 与各文件 `sha256`。
-2. 逐文件读取并计算 `sha256`，与 manifest 记录比对。
-3. **全部匹配** → 使用这批文件；**任一不匹配** → 判定为「读到跨代混合版本」，**放弃本次结果**，退避后重读（建议 20ms → 50ms → 100ms，封顶 3 次）。
-4. 3 次仍不一致 → 视为平台侧物化异常，agentd **告警**（记日志 + 下次心跳上报 `materialize_mismatch`），并**暂停领取新 run**（A8 定稿：不降级到「最后一份一致快照」——单文件原子替换只保证单文件一致，读方没有版本化快照/双目录提交可可靠取回旧一致状态，降级承诺不可实现）。
+**Read order (verification)**:
+1. Read `manifest.json` (it is itself an atomic replacement, so it cannot be read in a partially written state) → get generation G and each file's `sha256`.
+2. Read each file and compute its `sha256`, comparing it against the record in the manifest.
+3. **All match** → use this batch of files; **any mismatch** → judged as "having read a version mixed across generations", **discard this attempt's result**, and re-read after backoff (suggested 20ms → 50ms → 100ms, capped at 3 attempts).
+4. Still inconsistent after 3 attempts → treated as a platform-side materialization anomaly; agentd **raises an alert** (logs it + reports `materialize_mismatch` on the next heartbeat), and **pauses claiming new runs** (A8 final: no downgrade to "the last consistent snapshot" — single-file atomic replacement only guarantees single-file consistency, and the reader has no versioned snapshot / dual-directory commit from which to reliably retrieve the previous consistent state, so a downgrade promise is not implementable).
 
-> 为什么「读 manifest → 读文件 → 比哈希」能保证不读到混合版本：文件被 rename 到新代（G+1）时，其哈希不再等于 manifest 里 G 代记录的值，读方必能检测到，从而重试收敛到某一完整代。物化频率低（端口变更才发生），重试窗口可忽略。
+> Why "read the manifest → read the files → compare hashes" can guarantee not reading a mixed version: when a file is renamed to a newer generation (G+1), its hash no longer equals the value recorded for generation G in the manifest, so the reader must be able to detect it, and retrying converges onto some complete generation. Materialization happens infrequently (only when ports change), so the retry window is negligible.
 
-### 5.4 FDE 侧读文件必须走 manifest（硬规则）
+### 5.4 FDE-side file reads must go through the manifest (hard rule)
 
-agentd / worker **不直接裸读** `ports.json` / `config.json`：一律「先读 `manifest.json` → 校验目标文件 `sha256` → 再用」。这是「不会读到跨文件混合版本」的唯一保证点（§3 已把它并入「启动读 / 每次 run 前读」）。
+agentd / worker **do not read raw** `ports.json` / `config.json`: always "read `manifest.json` first → verify the target file's `sha256` → then use it". This is the only guarantee point for "not reading a version mixed across files" (§3 has already merged it into "read at startup / read before every run").
 
-### 5.5 幂等序列化
+### 5.5 Idempotent serialization
 
-materializer 对所有 JSON 统一「**固定键序**（按渲染模板插入序）+ 2 空格缩进 + 末尾换行」；Markdown/纯文本用固定模板渲染。保证：**同一 DB 快照 → 字节级相同输出**。这使「重复物化」「全量重物化」都幂等（§9），且 `sha256` 稳定、可比对。
+The materializer applies a uniform scheme to all JSON: "**fixed key order** (in the template's render-insertion order) + 2-space indentation + trailing newline"; Markdown/plain text are rendered with fixed templates. Guarantees: **the same DB snapshot → byte-identical output**. This makes both "repeated materialization" and "full re-materialization" idempotent (§9), and keeps `sha256` stable and comparable.
 
 ---
 
-## 6. 属主与权限（UID/GID、目录权限、umask、写入身份、路径安全）
+## 6. Owner and permissions (UID/GID, directory permissions, umask, the writing identity, path safety)
 
-### 6.1 UID/GID 取值（平台规范固定）
+### 6.1 UID/GID values (fixed by the platform spec)
 
-| 角色 | UID | GID | 运行位置 | 说明 |
+| Role | UID | GID | Run location | Description |
 |---|---|---|---|---|
-| FDE 用户 `erix` | **1000** | **1000** | FDE 容器 | 工作区属主；FDE 交互通道为对话界面，dev servers 以它运行 |
-| `erix-agentd` | **1001** | 1000 | FDE 容器 | 唯一持 per-container token 的进程；fork worker 时切 UID（runner §11.3） |
-| `erix-worker` | **1002** | 1000 | FDE 容器 | 每 run 一个；跑 `runToolLoop`/工具；无平台控制面凭据，可经 HOME 文件读取显式投放的 Git 凭据（§4.1.1） |
-| portal（materializer 写入身份） | **0（root）** | 0 | portal 容器 | 控制面：需 `chown`（把工作区目录属主设成 1000）、写 Docker API、写 Traefik 动态配置（600）与 LLM key 文件 |
+| FDE user `erix` | **1000** | **1000** | FDE container | Workspace owner; the FDE interactive channel is the chat interface, dev servers run as it |
+| `erix-agentd` | **1001** | 1000 | FDE container | The only process holding the per-container token; switches UID when forking worker (runner §11.3) |
+| `erix-worker` | **1002** | 1000 | FDE container | One per run; runs `runToolLoop`/tools; has no platform control-plane credentials, can read explicitly provisioned Git credentials via HOME files (§4.1.1) |
+| portal (the materializer's writing identity) | **0 (root)** | 0 | portal container | Control plane: needs `chown` (set the workspace directory owner to 1000), write the Docker API, write the Traefik dynamic config (600) and the LLM key file |
 
-> **这三个 UID 由镜像固定，不是 env 旋钮**：`runner/Dockerfile` 用 `useradd -u 1000/1001/1002` 建号、
-> 启动时 `setpriv` drop 到 1001 —— 改 UID 要改 Dockerfile 并重建镜像。**唯一的 env 例外是 `FDE_WORKER_UID`**
-> （agentd fork worker 时切 UID 用；portal 侧也读它写 git `safe.directory`）。曾有的 `FDE_AGENTD_UID` 是死键
-> （读进 config 无人消费，UID 早已焊在镜像里），已于 #677 env 清理删除。
+> **These three UIDs are fixed by the image, not an env knob**: `runner/Dockerfile` creates the accounts with `useradd -u 1000/1001/1002`,
+> and at startup `setpriv` drops to 1001  —  changing a UID means editing the Dockerfile and rebuilding the image. **The only env exception is `FDE_WORKER_UID`**
+> (used to switch UID when agentd forks a worker; the portal side also reads it to write git `safe.directory`). The former `FDE_AGENTD_UID` was a dead key
+> (read into config with no consumer, the UID had long been welded into the image); it was removed in the #677 env cleanup.
 
-> 三 UID（1000/1001/1002）共享 GID 1000，是为了让 agentd（1001）与 worker（1002）能读写同一棵工作区（v0.1.x 的理由里还包括「agentd 能建 worktree」，D8 修订后 agentd 已不建 worktree ⇒ [`fde-platform.md`](fde-platform.md) 附录 A.1），见 §6.2 组权限，同时保持三者 UID 不同——worker（1002）读不到 agentd（1001）的 `/proc/<pid>/environ`，token 不泄漏（runner §11.3 的「不同 UID 优先」落地）。
+> The three UIDs (1000/1001/1002) share GID 1000 so that agentd (1001) and worker (1002) can read and write the same workspace tree (the v0.1.x rationale also included "agentd can create worktrees"; after the D8 revision agentd no longer creates worktrees ⇒ [`fde-platform.md`](fde-platform.md) Appendix A.1), see §6.2 group permissions, while keeping the three UIDs distinct  —  worker (1002) cannot read agentd's (1001) `/proc/<pid>/environ`, so the token does not leak (the "different UID preferred" of runner §11.3 has landed).
 
-### 6.2 目录/文件权限与 umask
+### 6.2 Directory/file permissions and umask
 
-| 对象 | 属主 | 模式 | 说明 |
+| Object | Owner | Mode | Description |
 |---|---|---|---|
-| `/srv/erix/users/`（宿主根） | root:root | `0755` | 仅 portal（root）可写；Traefik/db 不挂、无权限 |
-| `/srv/erix/users/<fde>/` 及其下**每轮 reconcile 的**工作区目录（`home`、`projects`、`cache`） | `erix`(1000):`erix`(1000) | **`0770`**（组 rwx，**无 setgid**） | 组 rwx 使 agentd(1001)/worker(1002) 可读写（三者主组恒为 1000）；**不需要 setgid**——新建子项的 GID 由写入进程的**主组**决定（恒 1000），不由目录的 setgid 位决定。口径与成因见本节末「为什么不需要 setgid」 |
-| `projects/<p>/`（**只创建一次**的那类，由 `sessions.js` `createSession` 建） | `erix`(1000):`erix`(1000) | **实测 `2770`**（首轮 `chmod` 时属组仍 == 进程 egid 0 ⇒ setgid 落得下，见成因 (a) 第 2 步） | ⚠ **同一棵树里 setgid 位是混的，别当一致状态**（真机实测 `<fde>/projects/probe-343`、`blind/projects/r1-app` = `2770`，同树 `<fde>/projects/probe-261014` = `770`）：同一项目再建第二个 session 会被下一轮 `chmod` 清成 `0770`。遗留的 `home/worktrees` 还见过 `2755`（在 `2770` 父目录里新建会**继承** setgid + umask `0022`）⇒ 结论同上：setgid 在这里不承载访问权 |
-| `.erix/`（HOME 级与项目级） | `erix`(1000):`erix`(1000) | `0750` | FDE 可管理 `skills/todos`；平台文件在其中为 root 属只读（下一行）；agentd/worker 只读 |
-| `.cache/station/spool/`（事件 spool，**尚未实现**） | `erix`(1000):`erix`(1000) | 口径随创建者，**先不给数字** | spool 目前不落盘（runner README §7.5 待定项），全仓无创建该目录的代码 ⇒ 无法指到实测。将来落盘时按成因 (a) 判：**portal 建 ⇒ `0770`**（属组交出后被清）；**agentd/worker 建 ⇒ `2770` 会真落下**（其主组 1000 == egid，`chmod` 清不掉）。需要组写的结论不变（agentd 与 worker 都写） |
-| **平台文件**（`config.json`/`mcp.json`/`ports.json`/`AGENTS.md`/`.gitignore`） | root:root | `0644` | 容器内 1000/1001/1002 可读、不可写（防误改；FDE 有 root 可绕过，§4.1 已声明） |
-| `manifest.json` | root:root | `0444` | 更强只读（内容无敏感，但改它即破坏一致性校验，故只读） |
-| `~/.git-credentials`（遗留/FDE 自配） | FDE UID:GID（默认 `1000:1000`） | `0640` | Git credential-store；owner 1000 与同组 agentd/worker（1001/1002）可读，其他用户不可读；不由 materializer 管理；#399 后 portal 不再往这里写平台托管行 |
-| `platform/git/credentials`（宿主侧，ro bind 到容器 `/run/erix/git/`，#399） | portal 进程（生产 root:root） | 目录 `0755`、文件 `0644` | 只读靠**挂载级 ro**，不靠 mode；容器内全员可读（helper 代答需要）、连 root 不可写；portal 独占写（tmp+rename 在宿主目录里完成，不受 ro 影响——ro 只存在于 FDE 容器的挂载视图） |
-| 容器内进程 `umask` | — | **`0002`** | 新建文件 664、新建目录 775（`runner/entrypoint.sh` 设一次，`agentd.js`/`worker.js` 各自防御性重设）。组写位**确实生效**——靠的是三者主组同为 1000 + 目录属组 1000，**与 setgid 无关**。注：`docker exec` 起的临时 shell 不在该进程树下，仍是镜像默认 `0022`（实测），别拿它当容器 umask 的证据 |
+| `/srv/erix/users/` (host root) | root:root | `0755` | Only portal (root) can write; Traefik/db not mounted, no permission |
+| `/srv/erix/users/<fde>/` and the **per-reconcile** workspace directories beneath it (`home`, `projects`, `cache`) | `erix`(1000):`erix`(1000) | **`0770`** (group rwx, **no setgid**) | group rwx lets agentd(1001)/worker(1002) read and write (all three have primary group always 1000); **setgid is not needed**  —  the GID of newly created children is determined by the writing process's **primary group** (always 1000), not by the directory's setgid bit. For the framing and cause, see "why setgid is not needed" at the end of this section |
+| `projects/<p>/` (the **created-only-once** kind, built by `sessions.js` `createSession`) | `erix`(1000):`erix`(1000) | **measured `2770`** (on the first `chmod` the group is still == the process egid 0 ⇒ the setgid bit lands; see cause (a) step 2) | ⚠ **within the same tree the setgid bits are mixed, do not treat it as a consistent state** (real-machine measured `<fde>/projects/probe-343`, `blind/projects/r1-app` = `2770`, same-tree `<fde>/projects/probe-261014` = `770`): creating a second session for the same project gets cleared to `0770` by the next `chmod`. The leftover `home/worktrees` has also been seen at `2755` (creating new entries inside a `2770` parent **inherits** setgid + umask `0022`) ⇒ conclusion as above: setgid carries no access right here |
+| `.erix/` (HOME-level and project-level) | `erix`(1000):`erix`(1000) | `0750` | FDE can manage `skills/todos`; the platform files inside it are root-owned read-only (next line); agentd/worker read-only |
+| `.cache/station/spool/` (event spool, **not yet implemented**) | `erix`(1000):`erix`(1000) | the mode follows the creator, **no number given yet** | the spool currently does not persist to disk (runner README §7.5 pending item), no code in the whole repo creates this directory ⇒ cannot point to a measurement. When it persists in the future, judge by cause (a): **built by portal ⇒ `0770`** (cleared after the group is handed over); **built by agentd/worker ⇒ `2770` will really land** (its primary group 1000 == egid, `chmod` cannot clear it). The conclusion that group-write is needed is unchanged (both agentd and worker write) |
+| **platform files** (`config.json`/`mcp.json`/`ports.json`/`AGENTS.md`/`.gitignore`) | root:root | `0644` | readable but not writable by 1000/1001/1002 inside the container (guard against accidental edits; FDE has root and can bypass, declared in §4.1) |
+| `manifest.json` | root:root | `0444` | stronger read-only (the content is not sensitive, but changing it breaks the consistency check, hence read-only) |
+| `~/.git-credentials` (legacy/FDE self-configured) | FDE UID:GID (default `1000:1000`) | `0640` | Git credential-store; readable by owner 1000 and the same-group agentd/worker (1001/1002), not readable by other users; not managed by the materializer; since #399 portal no longer writes platform-managed lines here |
+| `platform/git/credentials` (host side, ro-bound into the container `/run/erix/git/`, #399) | the portal process (production root:root) | directory `0755`, file `0644` | read-only relies on the **mount-level ro**, not on the mode; readable by everyone inside the container (needed for the helper's proxy answering), not writable even by root; portal has exclusive write (tmp+rename is done in the host directory, unaffected by ro  —  ro exists only in the FDE container's mount view) |
+| the container process `umask` | — | **`0002`** | new files 664, new directories 775 (`runner/entrypoint.sh` sets it once, `agentd.js`/`worker.js` each defensively reset it). The group-write bit **really takes effect**  —  relying on all three having the same primary group 1000 + directory group 1000, **unrelated to setgid**. Note: a temporary shell started by `docker exec` is not under that process tree, and is still the image's default `0022` (measured), do not take it as evidence of the container umask |
 
-**portal 写入身份**：portal 容器以 root 运行，materializer 以 root 写平台文件（root:root），并在创建/重建工作区目录时 `chown 1000:1000` + `chmod 2770`（代码意图；**落盘是 `0770`**，成因见下）。这是「portal 直写」能同时满足「工作区属主=FDE」「平台文件=root 只读」的机制。
+**portal's writing identity**: the portal container runs as root, the materializer writes the platform files as root (root:root), and when creating/rebuilding the workspace directories does `chown 1000:1000` + `chmod 2770` (code intent; **what lands on disk is `0770`**, see the cause below). This is the mechanism by which "portal direct-write" can simultaneously satisfy "workspace owner=FDE" and "platform files=root read-only".
 
-#### 为什么是 `0770` 而不是 `2770`（issue #273，2026-10-24 定稿）
+#### Why `0770` rather than `2770` (issue #273, finalized 2026-10-24)
 
-**现状（实测，不是推测）**：portal 每轮 reconcile 的工作区目录落盘 `0770`，属主 `erix`(1000):`erix`(1000)；**只创建一次的目录（`projects/<p>/`）实测停在 `2770`**（首轮遗留）。`portal/src/{fsutil,provisioner,materializer,sessions}.js` 传的一直是 `0o2770`，但 setgid 位在 reconcile 循环里**将来也不会**留下来（成因见 (a)）——注意这句只描述 **portal 侧反复 chmod 的目录**，不等于全树一致，见上表的「混的」那行。
+**Current state (measured, not speculation)**: the workspace directories portal reconciles each round land at `0770`, owner `erix`(1000):`erix`(1000); **the created-only-once directories (`projects/<p>/`) stay measured at `2770`** (left over from the first round). `portal/src/{fsutil,provisioner,materializer,sessions}.js` has always passed `0o2770`, but the setgid bit **will not persist in the future either** in the reconcile loop (see cause (a))  —  note that this sentence only describes **the directories repeatedly chmod'd on the portal side**, not equal to whole-tree consistency; see the "mixed" row in the table above.
 
-**(a) 根因：不是 `chown` 清掉的，是 `chmod` 在缺 `CAP_FSETID` 时被内核静默清掉的**
+**(a) Root cause: not cleared by `chown`, but silently cleared by the kernel when `chmod` lacks `CAP_FSETID`**
 
-`ensureDirSafe` 是三步 `mkdir(recursive, 0o2770)` → `chmod(0o2770)` → `chown(1000,1000)`，逐轮实测（portal 镜像 + compose 里那套 cap）：
+`ensureDirSafe` is three steps `mkdir(recursive, 0o2770)` → `chmod(0o2770)` → `chown(1000,1000)`, measured round by round (the portal image + that set of caps in compose):
 
-1. **`mkdir` 这一步永远交不出 setgid**：`mkdir(2)` 传 `0o2770`，umask 022 → `0750`、umask 0002 → `0770`，setgid 位两次都没落下。
-2. **`chmod` 只在「目录属组 = 进程 egid」时落得下 setgid**：portal 以 `uid=0 gid=0` 运行，刚 `mkdir` 出来的目录属组还是 0 ⇒ 首轮 `chmod` 得 `2770`（真机 `/srv/erix/users/portsprobe` = `2770` 正是这一轮的遗留）。
-3. **从第 2 轮起必然被按回 `0770`**：第 1 轮的 `chown(1000,1000)` 把属组交出去后，下一次 reconcile 的 `chmod(0o2770)` 面对的是「属组 1000 ≠ 进程 egid 0」，而 portal 的 `cap_drop: [ALL]` + `cap_add: CHOWN/DAC_OVERRIDE/FOWNER/SETGID/SETUID` **不含 `CAP_FSETID`**（容器内实测 `CapEff=00000000000000cb`，`0xcb & 0x10 == 0`）⇒ 内核**静默清掉 setgid**、permission 位 770 原样保留、`chmod` 不抛错（所以 `fsutil` 的 `catch` 连告警都不会有）。探针逐轮：`2770 → 0770 → 0770` 稳态。
+1. **the `mkdir` step can never deliver setgid**: `mkdir(2)` is passed `0o2770`, umask 022 → `0750`, umask 0002 → `0770`, the setgid bit did not land either time.
+2. **`chmod` only lands setgid when "directory group = process egid"**: portal runs as `uid=0 gid=0`, the group of a just-`mkdir`'d directory is still 0 ⇒ the first `chmod` yields `2770` (on the real machine `/srv/erix/users/portsprobe` = `2770` is exactly the leftover from that round).
+3. **from the 2nd round on it is necessarily pushed back to `0770`**: after the 1st round's `chown(1000,1000)` hands over the group, the next reconcile's `chmod(0o2770)` faces "group 1000 ≠ process egid 0", and portal's `cap_drop: [ALL]` + `cap_add: CHOWN/DAC_OVERRIDE/FOWNER/SETGID/SETUID` **do not include `CAP_FSETID`** (measured inside the container `CapEff=00000000000000cb`, `0xcb & 0x10 == 0`) ⇒ the kernel **silently clears setgid**, the permission bits 770 stay as-is, `chmod` throws no error (so `fsutil`'s `catch` does not even warn). The probe round by round: `2770 → 0770 → 0770` steady state.
 
-对照组（同一操作换身份）：以 `gid=1000` 的身份 `chmod 2770` ⇒ 稳得 `2770`；`chown` 目录本身**不清** setgid（内核 `chown(2)` 只对非目录清 suid/sgid）——所以「补 `CAP_FSETID` 就能拿到 2770」成立，但见 (b)。
+Control group (same operation, different identity): `chmod 2770` as `gid=1000` ⇒ reliably gets `2770`; `chown` on the directory itself **does not clear** setgid (the kernel's `chown(2)` clears suid/sgid only for non-directories)  —  so "adding `CAP_FSETID` gets you 2770" holds, but see (b).
 
-**(b) 这不是缺陷：setgid 在本设计里不承载任何行为**
+**(b) This is not a defect: setgid carries no behavior in this design**
 
-1. **GID 继承已由「主组」达成**：FDE 容器内三个 UID（`erix` 1000 / `erix-agentd` 1001 / `erix-worker` 1002）**主组都是 1000**（实测 `id`：`uid=1000(erix) gid=1000(erix)`；以 1001/1002 身份建文件实测 gid 恒 1000）。新建子项继承 GID 1000 靠的是 `fsgid`，与目录的 setgid 位无关 ⇒ setgid 想给的那件事**已经在发生**，它不是任何行为的因。
-2. **组写位对 agentd/worker 生效，靠的也不是 setgid**：`umask 0002` 下以 1001/1002 身份实测得 `f=664`、`d=775`、gid 1000；能写进 `0770` 目录靠的是「目录属组 1000 + 组写位」，而属组是 portal 显式 `chown` 出来的、子项属组是主组继承来的。**全程没有 setgid 参与。**
-3. **portal 侧不靠组**：portal 是 root + `CAP_DAC_OVERRIDE`（`CapEff=0xcb` 含 bit1/bit3），FDE 进程是**属主**身份读写自己的目录。组既不是 portal 的通道，也不是 FDE 的通道。
-4. **补 `CAP_FSETID` 只改一个看不见的数字**：多一项 capability（违背最小权限），换来界面上、`stat` 的 group 归属上、任何访问判定上都**完全一样**的结果；还会造出「有没有那个 cap 部署行为不同」的隐性差异。
-5. ⚠ **以上四条成立有一个前提，它是会被人不小心破坏的**：**所有 FDE 属主写点都必须同时传 `uid` 与 `gid`（=1000）**。`fsutil.ensureDirSafe` 的 `gid` 默认是 `null`、`chownSync(dir, uid ?? -1, gid ?? -1)` 会把它当「不改」，所以任何**只传 uid** 的新调用点都会在目录里留下 `gid=0`（root 组）的文件——那时 setgid 就**真的开始承重**，本节「别补 `CAP_FSETID`」的结论随之失效。逐调用点核对结果（2026-10-24）：`materializer.js:234`、`provisioner.js:236`、`sessions.js:232`、`git-credential.js:324/358`、`git-cli-config.js:75-78` 全部同时传 uid+gid；只有**平台文件**（`materializer.js:272/293`）不 chown，落 `root:root 0644/0444`（全员可读，无访问依赖）。
+1. **GID inheritance is already achieved by the "primary group"**: the three UIDs inside the FDE container (`erix` 1000 / `erix-agentd` 1001 / `erix-worker` 1002) **all have primary group 1000** (measured `id`: `uid=1000(erix) gid=1000(erix)`; creating files as 1001/1002 measured gid always 1000). New children inheriting GID 1000 relies on `fsgid`, unrelated to the directory's setgid bit ⇒ that one thing setgid would give **is already happening**, it is not the cause of any behavior.
+2. **the group-write bit works for agentd/worker, and it too relies not on setgid**: under `umask 0002`, as 1001/1002, measured `f=664`, `d=775`, gid 1000; being able to write into a `0770` directory relies on "directory group 1000 + group-write bit", and the group is explicitly `chown`'d by portal while the children's group is inherited from the primary group. **Setgid participates nowhere throughout.**
+3. **the portal side does not rely on the group**: portal is root + `CAP_DAC_OVERRIDE` (`CapEff=0xcb` contains bit1/bit3), and FDE processes read/write their own directories in the **owner** identity. The group is neither portal's channel nor FDE's channel.
+4. **adding `CAP_FSETID` changes only one invisible number**: one more capability (violating least privilege), in exchange for a result that is **exactly the same** in the interface, in `stat`'s group ownership, and in any access decision; it also creates a hidden difference of "whether the deployment behaves differently with or without that cap".
+5. ⚠ **the four points above hold on one precondition, and it can be broken by someone carelessly**: **every FDE owner write point must pass both `uid` and `gid` (=1000)**. `fsutil.ensureDirSafe`'s `gid` defaults to `null`, and `chownSync(dir, uid ?? -1, gid ?? -1)` treats it as "do not change", so any new call site that **passes only uid** will leave files with `gid=0` (the root group) in the directory  —  then setgid **really starts to bear weight**, and this section's conclusion "do not add `CAP_FSETID`" lapses along with it. Per-call-site audit result (2026-10-24): `materializer.js:234`, `provisioner.js:236`, `sessions.js:232`, `git-credential.js:324/358`, `git-cli-config.js:75-78` all pass uid+gid together; only the **platform files** (`materializer.js:272/293`) do not chown, landing at `root:root 0644/0444` (readable by everyone, no access dependency).
 
-> 部署面同源代码：`deploy/docker-compose.yml` 里 proxy 的 `DAC_OVERRIDE` 注释仍写「穿越 **2770** 用户空间目录」，是同一处历史口径（本单红线不动 compose），随下次 compose 变更一起同步成 `0770`。
+> Deployment-side same-source code: in `deploy/docker-compose.yml` the proxy's `DAC_OVERRIDE` comment still says "traverse **2770** user-space directories", the same historical framing (this issue's red line does not touch compose), to be synced to `0770` along with the next compose change.
 
-**(c) 将来真要「组协作」要动的是 umask / 组成员，不是 setgid**
+**(c) If group collaboration is really wanted in the future, what to change is umask / group membership, not setgid**
 
-setgid 只影响**新建子项的属组**，一个 mode 位都不改；「组能不能写」由 **umask（决定 mode 位）** 与 **组成员关系（决定谁是组）** 决定。真要让某个新进程（主组不是 1000）也能协作用户空间，正确动作是把它加进 GID 1000 / 设 `fsgid=1000`，或调整 `umask`；**给它所在的目录补 setgid 位解决不了这个问题**。⚠ 别为了「把文档兑现成 2770」去动 `cap_add`——那是本末倒置（issue #273 明确选 C：改口径，不加 cap）。
+setgid affects only **the group of newly created children**, it changes not a single mode bit; "whether the group can write" is decided by **umask (which decides the mode bits)** and **group membership (which decides who is in the group)**. To really let some new process (whose primary group is not 1000) also collaborate on the user space, the correct action is to add it into GID 1000 / set `fsgid=1000`, or adjust `umask`; **adding a setgid bit to its directory does not solve this problem**. ⚠ Do not touch `cap_add` merely to "make the document come true as 2770"  —  that puts the cart before the horse (issue #273 explicitly chooses C: change the framing, do not add the cap).
 
-### 6.3 禁止 symlink / path traversal（写侧硬规则）
+### 6.3 symlink / path traversal forbidden (hard rule on the write side)
 
-materializer 所有写入路径**只能由 DB 白名单值派生**，并做符号链接防御：
+All of the materializer's write paths **can only be derived from DB allowlist values**, and it applies symlink defense:
 
-1. **名字白名单**：`<fde>` 与 `<project>` 只取 DB 值，`<project>` 受 `CHECK (name ~ '^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$')` 约束（schema.sql），`<fde>` 同受用户名校验——**不可能**出现 `..`、`/`、绝对路径、空段。任何拼出的路径先 `realpath`/规范校验，越出 `/srv/erix/users/<fde>/` 即拒。
-2. **`O_NOFOLLOW` + `O_EXCL`**：写 temp 用 `O_CREAT|O_EXCL|O_NOFOLLOW`；rename 前对**目标路径的每一段目录**做 `lstat` 校验：是符号链接 → **拒绝 + 告警**（视为 FDE 篡改，`materialize_path_tampered`）。`rename()` 本身**不跟随目标文件的符号链接**（替换的是链接本身），所以最终文件不能被预置 symlink 劫持；真正要防的是**目录段**被换成 symlink（如把 `projects/proj1/.erix` 换成指向他 FDE 目录的链接）。
-3. **先建目录、后写文件**：materializer 先 `mkdir -p` 并校验目录属主（不满足则 `chown`/重建），再写文件；目录缺失时创建，目录为 symlink 时拒写。
-4. **从不读回用户空间内容做决策**：materializer 的输入**只来自 DB**，不把用户空间文件当输入——避免「FDE 篡改文件 → 平台行为被污染」。
+1. **Name allowlist**: `<fde>` and `<project>` only take DB values, `<project>` is constrained by `CHECK (name ~ '^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$')` (schema.sql), `<fde>` is likewise subject to the username validation  —  it is **impossible** for `..`, `/`, an absolute path, or an empty segment to appear. Any assembled path first goes through `realpath`/canonicalization validation; anything escaping `/srv/erix/users/<fde>/` is rejected.
+2. **`O_NOFOLLOW` + `O_EXCL`**: the temp is written with `O_CREAT|O_EXCL|O_NOFOLLOW`; before rename, every directory segment of **the target path** is validated with `lstat`: if it is a symlink → **reject + alert** (treated as FDE tampering, `materialize_path_tampered`). `rename()` itself **does not follow the target file's symlink** (what it replaces is the link itself), so the final file cannot be hijacked by a pre-planted symlink; what really has to be defended against is a **directory segment** being swapped for a symlink (e.g. `projects/proj1/.erix` swapped for a link pointing into another FDE's directory).
+3. **Create the directory first, then write the file**: the materializer first `mkdir -p` and validates the directory's owner (if it does not satisfy, `chown`/recreate), then writes the file; a missing directory is created, a directory that is a symlink is refused for writing.
+4. **Never read user-space content back to make decisions**: the materializer's input **comes only from the DB**, and it does not treat user-space files as input  —  to avoid "FDE tampers with a file → platform behavior gets polluted".
 
 ---
 
-### 6.4 入向通道：portal 代替用户往牢笼里写文件（issue #472 片 B）
+### 6.4 The inbound channel: portal writes files into the cage on behalf of the user (issue #472 slice B)
 
-§5~§6 通篇是**出向**：materializer 从 DB 派生内容、往用户空间发布平台文件，「从不读回用户空间内容做决策」（§6.3 第 4 条）。
-`POST /api/files/upload` 是第一个**入向**通道：内容是用户递进来的字节，portal 以 **root** 落盘。
-它不复用 outbox/revision（那是「平台拥有的文件」的机制，上传的文件平台不拥有、也不重物化），但**权限与路径纪律完全继承本节**：
+§5~§6 are throughout about the **outbound** direction: the materializer derives content from the DB and publishes platform files into the user space, "Never read user-space content back to make decisions" (§6.3 item 4).
+`POST /api/files/upload` is the first **inbound** channel: the content is bytes handed in by the user, and portal writes it to disk as **root**.
+It does not reuse outbox/revision (that is the mechanism for "platform-owned files"; uploaded files are not owned by the platform and are not re-materialized either), but **the permission and path discipline carries over from this section in full**:
 
-| 规则 | 上传通道的落地 |
+| Rule | How the upload channel lands it |
 |---|---|
-| §6.1 portal 写入身份是 root | **必须 `chown` 到 `fdeUid`/`fdeGid`（1000/1000）**。⚠ uid 和 gid **两个都要传**：`fchown(fd, uid, -1)` 会留下 `gid=0`（root 组），于是文件在用户自己的工位里、却属于 root 组，容器内的 agent（1000/1000）**改不动自己刚收到的东西** —— 这是「上传成功但后续写不进去」的成因，比直接报错难查 |
-| §6.2 组写位由属组 + umask 达成，不靠 setgid | 落盘模式固定 **`0660`**（`dirs.UPLOAD_FILE_MODE`）：属主可写 + 同组可写。`0600` 会把 worker（1002，同组 1000）挡在外面 |
-| §6.3 禁 symlink / traversal | 目录段复用 `resolveJailedRoot`（逐段 `lstat` 拒 symlink、越界 400）；**最终目标是 symlink 一律 400，与是否覆盖无关**（`rename` 替换的是链接本身 ⇒ 覆盖语义保不住 jail）。`name` 是单段名 + 255 **字节**上限（ext4 `NAME_MAX`）|
-| §5.1 原子写 | 逐 chunk 写同目录 temp → `fchmod`/`fchown` → `fsync` → 提交 temp 改名进位；**任何失败路径都不留 `.tmp`**（超限/断流/提交失败先 unlink）|
-| §6.3「不读回用户空间做决策」 | 仍然成立：上传只**写**，写之前只看目标的 `lstat` 形态（symlink/目录/存在性），从不把用户空间的内容当平台决策的输入 |
+| §6.1 portal's write identity is root | **must `chown` to `fdeUid`/`fdeGid` (1000/1000)**. ⚠ uid and gid **both must be passed**: `fchown(fd, uid, -1)` leaves `gid=0` (the root group), so the file sits in the user's own workstation yet belongs to the root group, and the agent inside the container (1000/1000) **cannot modify the thing it just received**  —  this is the cause of "the upload succeeded but the later write cannot get in", harder to investigate than a straight error |
+| §6.2 the group-write bit is achieved by group ownership + umask, not by setgid | the on-disk mode is fixed at **`0660`** (`dirs.UPLOAD_FILE_MODE`): owner-writable + group-writable. `0600` would shut worker (1002, same group 1000) out |
+| §6.3 symlink / traversal forbidden | the directory segments reuse `resolveJailedRoot` (per-segment `lstat` rejects symlinks, an escape gives 400); **if the final target is a symlink it is 400 without exception, regardless of whether it is an overwrite** (`rename` replaces the link itself ⇒ overwrite semantics cannot preserve the jail). `name` is a single-segment name + a 255 **byte** ceiling (ext4 `NAME_MAX`) |
+| §5.1 atomic write | write a temp in the same directory chunk by chunk → `fchmod`/`fchown` → `fsync` → commit by renaming the temp into place; **no failure path leaves a `.tmp` behind** (over-limit / broken stream / failed commit unlink first) |
+| §6.3 "do not read user space back to make decisions" | still holds: the upload only **writes**, and before writing it only looks at the target's `lstat` shape (symlink/directory/existence), it never treats user-space content as input for a platform decision |
 
-**no-clobber 是这条通道独有的一条**：出向通道的文件由平台拥有，重物化时**理应**替换；入向的文件是用户的，
-静默覆盖 = 丢掉用户的东西。所以提交点用 `link()`（`EEXIST` ⇒ `409 file_exists`）而不是 `rename()`
-——`rename` **总是**替换目标，「先 `lstat` 再 rename」两步之间目标可被容器内的 agent 创建，
-那半截用户数据就在一次看起来成功的上传里没了。`overwrite=1` 是用户明确表过态以后的事。
+**no-clobber is the one rule unique to this channel**: files on the outbound channel are owned by the platform and **ought to** be replaced when re-materialized; the inbound files belong to the user,
+silently overwriting = throwing away the user's stuff. So the commit point uses `link()` (`EEXIST` ⇒ `409 file_exists`) instead of `rename()`
+ —  `rename` **always** replaces the target, and between the two steps of "first `lstat`, then rename" the target can be created by the agent inside the container,
+that partial user data would be gone inside an upload that looks successful. `overwrite=1` is something that happens only after the user has explicitly said so.
 
-契约与错误码：`docs/api/portal.md` §4.14；上限旋钮：`docs/env.md` §10.1 的 `FILE_UPLOAD_MAX_BYTES`。
+Contract and error codes: `docs/api/portal.md` §4.14; the ceiling knob: `FILE_UPLOAD_MAX_BYTES` in `docs/env.md` §10.1.
 
 
 ---
 
-## 7. 失败与重试状态机（DB commit → materializer → file revision → retry/backoff → alert）
+## 7. Failure and retry state machine (DB commit → materializer → file revision → retry/backoff → alert)
 
-### 7.1 物化链路（与 route outbox 同构，独立 outbox 表）
+### 7.1 The materialization chain (isomorphic to the route outbox, a separate outbox table)
 
 ```
-① DB 事务提交 desired state
-   （例：建项目 = projects + port_allocations + route_outbox(port_allocation) + materialize_outbox 行）
+① DB transaction commits desired state
+   (e.g. creating a project = projects + port_allocations + route_outbox(port_allocation) + materialize_outbox rows)
         │
-② materializer 消费（claim，FOR UPDATE SKIP LOCKED，租约 60s）
-   · 只领取 revision = materialize_revisions.revision（head）的 pending 行
-   · 以 DB desired state 重读为纯函数输入，渲染目标文件内容（§5.5）
-   · 逐文件 tmp → fsync → rename → fsync 目录（§5.1）
-   · 最后写 manifest.json（generation+1，§5.3）
+② materializer consumes (claim, FOR UPDATE SKIP LOCKED, lease 60s)
+   · claims only the pending rows whose revision = materialize_revisions.revision (head)
+   · re-reads the DB desired state as pure-function input and renders the target files' content (§5.5)
+   · per file: tmp → fsync → rename → fsync the directory (§5.1)
+   · finally writes manifest.json (generation+1, §5.3)
         │
-③ 成功 → 标记 published + 递增 materialize_revisions.revision head + 记录 generation
-   失败 → attempts+1，退避重试（1s→2s→5s→10s→30s 封顶，±20% 抖动）
-        │ attempts 耗尽（≥5 ⚠️）→ failed + 告警；保留上一版文件（不回滚、不写半截）
+③ success → mark published + increment materialize_revisions.revision head + record generation
+   failure → attempts+1, retry with backoff (1s→2s→5s→10s→30s capped, ±20% jitter)
+        │ attempts exhausted (≥5 ⚠️) → failed + alert; keep the previous version of the file (no rollback, no half-written file)
 ```
 
-> **A7 定稿：materializer outbox 使用独立表 `materialize_outbox` + `materialize_revisions`**（已落 schema.sql §9 / model.md §1.22，不复用 `route_outbox`）。理由：避免与路由 reconciler 争抢同一行/同一租约/同一键空间，且聚合键（per-FDE）、租约、attempts、失败语义各自独立清晰。
+> **A7 finalized: the materializer outbox uses the separate tables `materialize_outbox` + `materialize_revisions`** (already landed in schema.sql §9 / model.md §1.22, `route_outbox` is not reused). Reason: avoid contending with the route reconciler over the same row / the same lease / the same key space, and the aggregation key (per-FDE), the lease, attempts, and failure semantics are each independently clear.
 >
-> **写入路径（portal，同一 DB 事务）**：写 desired state（`projects` / `port_allocations` 等）+ `INSERT materialize_outbox(op, revision, payload)` + 同事务递增 `materialize_revisions.revision`（`INSERT ... ON CONFLICT (fde_id) DO UPDATE SET revision = materialize_revisions.revision + 1`）。
+> **Write path (portal, in the same DB transaction)**: write desired state (`projects` / `port_allocations` etc.) + `INSERT materialize_outbox(op, revision, payload)` + increment `materialize_revisions.revision` in the same transaction (`INSERT ... ON CONFLICT (fde_id) DO UPDATE SET revision = materialize_revisions.revision + 1`).
 >
-> **消费路径（materializer）**：`FOR UPDATE SKIP LOCKED` 领取 `revision = materialize_revisions.revision`（head）的 `pending` 行 → `processing`（写 `claimed_at/lease_until/worker_id`）→ 以 **DB desired state 重读**为纯函数输入渲染该 FDE 全部平台文件（§5.5，不依赖 payload 增量）→ 逐文件 tmp+fsync+rename（§5.1）→ 最后 manifest.json（generation+1，§5.3）→ `published`。失败 → `attempts+1` 退回 `pending` 退避重试；耗尽 → `failed` + 告警（保留上一版文件）。崩溃恢复：materializer 启动时+定时任务把 `state='processing' AND lease_until<now()` 回收为 `pending`（`attempts+1`）。
+> **Consume path (materializer)**: `FOR UPDATE SKIP LOCKED` claims the `pending` rows with `revision = materialize_revisions.revision` (head) → `processing` (writes `claimed_at/lease_until/worker_id`) → re-reads **the DB desired state** as pure-function input and renders all platform files of that FDE (§5.5, does not depend on payload deltas) → per file tmp+fsync+rename (§5.1) → finally manifest.json (generation+1, §5.3) → `published`. On failure → `attempts+1` back to `pending` and retry with backoff; exhausted → `failed` + alert (the previous version of the file is kept). Crash recovery: at materializer startup + a scheduled task reap `state='processing' AND lease_until<now()` back to `pending` (`attempts+1`).
 >
-> **快照隔离 + 同 FDE 串行 + latest-wins**：materializer 重读 DB desired state 为唯一输入（纯函数）→ 渲染结果只依赖「领取时刻已提交」的快照，天然快照隔离；每个 FDE 同时只有一个 `revision = head` 被领取 → 同 FDE 并发物化天然串行；`revision < head` 的晚到旧事件/旧 tombstone **一律丢弃**（latest-wins）。
+> **Snapshot isolation + per-FDE serialization + latest-wins**: the materializer re-reads the DB desired state as the only input (a pure function) → the rendered result depends only on the snapshot "committed at claim time", which is snapshot isolation by nature; at any moment each FDE has only one `revision = head` claimed → concurrent materializations of the same FDE are serialized by nature; late-arriving old events / old tombstones with `revision < head` are **discarded without exception** (latest-wins).
 >
-> **已删除文件清理**：materializer 每次消费对该 FDE 做声明式全量收敛——磁盘上存在但 DB desired state 已无的文件（如项目删除后的 `projects/<p>/.erix/*`）**落盘删除**，并在 manifest.json 中移除对应项（`op='delete'` 是触发信号，权威内容以 DB 为准）。
+> **Cleanup of deleted files**: every time it consumes, the materializer does a declarative full convergence for that FDE  —  files present on disk but no longer in the DB desired state (e.g. `projects/<p>/.erix/*` after a project deletion) are **deleted on disk**, and the corresponding entry is removed from manifest.json (`op='delete'` is the trigger signal, the authoritative content is what the DB says).
 
-### 7.2 「DB 已提交但文件未发布」的语义与读取方行为
+### 7.2 The semantics of "DB committed but the file is not yet published" and the reader's behavior
 
-这是**派生视图必然存在的持久化缺口**（DB 真相已变、文件还没跟上）。语义与处置：
+This is **a persistence gap that necessarily exists in a derived view** (the DB truth has changed, the files have not caught up). Semantics and handling:
 
-| 读取方 | 看到什么 | 后果与兜底 |
+| The reader | What it sees | Consequence and fallback |
 |---|---|---|
-| **agentd / worker（读 `ports.json`）** | 旧的、**完整且自洽**的快照（单文件原子替换 + manifest 保证不会读到半截/混合） | 可能暂不知道新端口。但端口申请是**发 API、DB 分配**（规格 §8.1），agent 绝不会「因文件没更新而自己去挑端口」→ 无错误分配风险。 |
-| **forward-auth / 预览路由** | 不受文件影响——读 **DB**（`port_allocations.hostname` 精确查，portal.md §2.7） | 路由可用性由 route outbox/reconciler 决定，与用户空间文件无关 |
-| **materializer** | 该缺口由**重试 + 定时对账**收敛 | 缺口有界：退避重试耗尽前必收敛；耗尽则 `failed` + 告警，对账任务继续重试 |
+| **agentd / worker (reads `ports.json`)** | an old snapshot that is **complete and self-consistent** (single-file atomic replacement + the manifest guarantees you never read a half-written/mixed view) | it may momentarily not know the new port. But a port request is **an API call, allocated in the DB** (spec §8.1), the agent will never "pick a port itself because the file has not updated" → no wrong-allocation risk. |
+| **forward-auth / preview routing** | unaffected by the files  —  it reads the **DB** (exact lookup on `port_allocations.hostname`, portal.md §2.7) | route availability is decided by the route outbox/reconciler, unrelated to user-space files |
+| **materializer** | this gap is converged by **retry + periodic reconciliation** | the gap is bounded: it must converge before the backoff retries are exhausted; if exhausted, `failed` + alert, and the reconciliation task keeps retrying |
 
-**核心不变式**：**文件是 DB 的派生视图，DB 是真相**。文件落后只会造成「新端口暂时不可见」，**不会造成错误分配、不会造成越权**（分配唯一性在 DB 唯一约束 + 事务，路由可达性在 DB hostname 精确查）。因此该缺口是「可用性偏斜」，不是「正确性缺口」。
+**Core invariant**: **the files are a derived view of the DB, the DB is the truth**. Files lagging behind only cause "the new port is temporarily invisible"; they **do not cause a wrong allocation and do not cause out-of-authority access** (allocation uniqueness lives in the DB unique constraint + transaction, route reachability lives in the exact DB hostname lookup). So this gap is an "availability skew", not a "correctness gap".
 
-### 7.3 磁盘满 / 权限错误的处置
+### 7.3 Handling disk full / permission errors
 
-| 故障 | 表现 | 处置 |
+| Failure | Symptom | Handling |
 |---|---|---|
-| **磁盘满（ENOSPC）** | temp 写失败 / fsync 失败 | 与工作区同盘 → 同时影响 FDE 工作，属**宿主级事故**。materializer 退避重试（§7.1），连续失败标记 `failed` + **立即告警**（code `disk_full`）。不清空任何既有文件（保留上一版）。 |
-| **权限错误（EACCES / EPERM）** | 目录属主被改 / mount 只读 / UID 映射错 | **配置错误，非瞬时**：立即告警（code `permission_denied`），**不**做高频盲重试（降为低频对账重试），提示运维核对 §6 的 UID/GID/mount。 |
-| **路径被篡改（symlink）** | `lstat` 校验失败 | **立即告警**（code `materialize_path_tampered`），标记 `failed`；不写、不 follow（§6.3）。 |
-| **rename 跨设备（EXDEV）** | 同目录写 temp 但目录被换成跨设备链接 | 视为路径篡改/配置错误，同上告警（正常设计下不会发生：temp 与目标恒同目录，§5.1）。 |
+| **Disk full (ENOSPC)** | temp write fails / fsync fails | Same disk as the workspace → also affects FDE work, a **host-level incident**. The materializer retries with backoff (§7.1), repeated failures mark `failed` + **immediate alert** (code `disk_full`). No existing file is emptied (the previous version is kept). |
+| **Permission error (EACCES / EPERM)** | directory owner changed / mount read-only / UID mapping wrong | **A configuration error, not transient**: alert immediately (code `permission_denied`), do **not** do high-frequency blind retries (reduced to low-frequency reconciliation retries), prompt ops to check the UID/GID/mount of §6. |
+| **Path tampered (symlink)** | `lstat` validation fails | **Immediate alert** (code `materialize_path_tampered`), mark `failed`; do not write, do not follow (§6.3). |
+| **rename across devices (EXDEV)** | temp is written in the same directory but the directory was replaced by a cross-device link | Treated as path tampering / a configuration error, alert the same way as above (will not happen under the normal design: temp and the target are always in the same directory, §5.1). |
 
-> 告警通道本身（邮件/IM webhook）为**延后事项（P2+）**（规格 §14），但**告警状态**（`failed` + code）是 materializer 的落库事实，P1 即可实现、可查询，不阻塞。
+> The alert channel itself (email/IM webhook) is a **deferred item (P2+)** (spec §14), but the **alert state** (`failed` + code) is a fact the materializer persists in the DB, implementable and queryable already in P1, and it does not block.
 
 ---
 
-## 8. 重建与幂等
+## 8. Rebuild and idempotency
 
-### 8.1 谁触发全量重物化
+### 8.1 Who triggers a full rematerialization
 
-| 触发 | 触发方 | 范围 |
+| Trigger | Triggered by | Scope |
 |---|---|---|
-| onboarding（建 FDE） | materializer（portal） | 该 FDE 全量：`home/` 骨架 + `~/.erix/*` + `~/AGENTS.md` + 空 `projects/ cache/`（v0.1.x 还含空 `worktrees/`，已随 D8 修订 + #81 P2.5 拆除） |
-| 建项目 / 删项目 | materializer | 该项目目录 + 该 FDE `manifest.json` |
-| 端口分配 / 释放 | materializer | 该项目 `ports.json` + `manifest.json` |
-| **portal / 容器重建后** | materializer 的**启动对账**（topology §8「portal/Traefik 启动时从 DB 全量重建缺失状态」） | 全 FDE 全量：逐 FDE 比对 manifest `sha256`，缺失/不一致即重物化 |
-| **FDE 容器重建** | reconciler 检测容器 recreate → materializer 重物化该 FDE | 该 FDE 全量（保证新容器拿到完整、自洽文件；bind mount 数据本就在，重物化是幂等确认） |
-| 定时对账 | materializer（周期，如每 5min ⚠️） | 漂移检测：manifest 记录 vs DB 派生 vs 磁盘实际，三向比对，漂移即修 + 告警 |
+| onboarding (creating an FDE) | materializer (portal) | That FDE in full: the `home/` skeleton + `~/.erix/*` + `~/AGENTS.md` + empty `projects/ cache/` (v0.1.x also included an empty `worktrees/`, removed with the D8 revision + #81 P2.5) |
+| Creating a project / deleting a project | materializer | That project directory + that FDE's `manifest.json` |
+| Port allocation / release | materializer | That project's `ports.json` + `manifest.json` |
+| **After the portal / container is rebuilt** | the materializer's **startup reconciliation** (topology §8 "on portal/Traefik startup, rebuild the missing state in full from the DB") | All FDEs in full: compare each FDE's manifest `sha256`, rematerialize when missing / inconsistent |
+| **FDE container rebuilt** | the reconciler detects a container recreate → the materializer rematerializes that FDE | That FDE in full (guarantees the new container gets complete, self-consistent files; the bind mount data is already there, rematerialization is an idempotent confirmation) |
+| Periodic reconciliation | materializer (periodic, e.g. every 5min ⚠️) | Drift detection: manifest records vs DB-derived vs actual on-disk state, three-way comparison, drift is repaired on the spot + alert |
 
-> **物化状态范围（issue #183）**：materializer 对 `users.status ∈ {active, awaiting_credential}` 的 FDE 都物化——`awaiting_credential`（容器/工作区已在、Git 凭据待补）也是「活」状态，凭据待补**不**阻塞平台文件（否则 agent run 会因缺 `~/.erix/config.json` 而 ENOENT 崩溃）；**`disabled`（offboarding 后）不物化**。凭据到达把状态翻回 `active` 时，portal 会在**同一事务**内补入队一次物化 revision（幂等，head/latest-wins）。
+> **Materialization state scope (issue #183)**: the materializer materializes every FDE whose `users.status ∈ {active, awaiting_credential}`  —  `awaiting_credential` (the container/workspace is already there, the Git credential is still pending) is also an "alive" state, a pending credential does **not** block the platform files (otherwise an agent run would crash with ENOENT from a missing `~/.erix/config.json`); **`disabled` (after offboarding) is not materialized**. When a credential arrives and flips the state back to `active`, the portal enqueues one extra materialization revision within the **same transaction** (idempotent, head/latest-wins).
 
-### 8.2 幂等规则
+### 8.2 Idempotency rules
 
-1. **纯函数**：文件内容 = `f(DB 快照)`，DB 快照相同 → 字节级相同（§5.5）。
-2. **内容不变不重写**：materializer 先比对「目标文件当前 sha256 vs 待写内容 sha256」，相同则**跳过写**（不 rename、不 bump 文件 revision）。
-3. **generation 只在内容实际变化时递增**：全量重物化若所有文件内容都没变 → `manifest.json` 也不重写、generation 不变 → FDE 侧无谓的「变化」信号为零。
-4. **原子替换天然幂等**：即使重复 rename 同一内容，结果也是同一字节流，无累积副作用。
-5. **失败保留上一版**：任何失败都不删既有文件（§7.1），重试从头执行同一纯函数，最终收敛到同一结果。
+1. **Pure function**: file content = `f(DB snapshot)`, the same DB snapshot → byte-level identical (§5.5).
+2. **No rewrite when the content is unchanged**: the materializer first compares "the target file's current sha256 vs the sha256 of the content to be written", and when they are the same it **skips the write** (no rename, no bump of the file revision).
+3. **generation only increments when the content actually changes**: if a full rematerialization finds that no file content changed → `manifest.json` is not rewritten either and generation stays unchanged → the pointless "change" signals on the FDE side are zero.
+4. **Atomic replacement is naturally idempotent**: even renaming the same content repeatedly, the result is the same byte stream, with no accumulated side effects.
+5. **Failures keep the previous version**: no failure deletes existing files (§7.1), the retry runs the same pure function from the start and eventually converges to the same result.
 
 ---
 
-## 9. 项目目录归属
+## 9. Project directory ownership
 
-### 9.1 项目目录不存在时谁创建
+### 9.1 Who creates the project directory when it does not exist
 
-- **portal（materializer）创建空目录 + 平台文件**，**agent 代劳 clone 仓库内容**；FDE 先经 portal 投放 Git HTTPS 凭据（#110，§4.1.1），两者分工不重叠。
-- 时序（建项目，`POST /api/projects`）：
-  1. DB 事务写 `projects` + `port_allocations` + route outbox（portal.md §3.3）。
-  2. `sessions.js` `createSession` 在宿主创建 `projects/<project>/`（`chown 1000:1000`、`chmod 0o2770`；**单次调用 ⇒ 实测落 `2770`**，同项目再建一个 session 才会被清成 `0770`，见 §6.2 表「混的」那行）。⚠ 早先这里写的是「materializer 创建并写 `.gitignore` / `.erix/ports.json` / `.erix/AGENTS.md`」——**P5 已整体退役**（`materializer.js` `buildFilePlan` 注释明写），materializer 只产 `home/AGENTS.md` 与 `home/.erix/{config,mcp,ports}.json`，不建项目目录。
-  3. FDE 经 portal 投放 Git HTTPS 凭据（#110；#399 后写入平台独占的 `platform/git/credentials`，ro bind 进容器 `/run/erix/git`；FDE 自配凭据仍写 `home/.git-credentials`），由 agent 在项目目录代劳 clone。平台不下发 SSH key（SSH 私钥强制 `0600` 与组可读 `0640` 冲突）。
+- **the portal (materializer) creates the empty directory + the platform files**, **the agent does the clone of the repository content on its behalf**; the FDE first delivers its Git HTTPS credentials through the portal (#110, §4.1.1), and the two divisions of work do not overlap.
+- Sequence (creating a project, `POST /api/projects`):
+  1. The DB transaction writes `projects` + `port_allocations` + route outbox (portal.md §3.3).
+  2. `sessions.js` `createSession` creates `projects/<project>/` on the host (`chown 1000:1000`, `chmod 0o2770`; **a single call ⇒ measured to land as `2770`**, and only when a second session is created for the same project does it get cleared to `0770`, see the "mixed" row of the §6.2 table). ⚠ What was written here earlier was "the materializer creates it and writes `.gitignore` / `.erix/ports.json` / `.erix/AGENTS.md`"  —  **P5 has been retired as a whole** (the comment on `buildFilePlan` in `materializer.js` states it plainly), the materializer only produces `home/AGENTS.md` and `home/.erix/{config,mcp,ports}.json`, and does not create the project directory.
+  3. The FDE delivers its Git HTTPS credentials through the portal (#110; since #399 they are written into the platform-exclusive `platform/git/credentials`, bound ro into the container at `/run/erix/git`; credentials the FDE configures itself still go to `home/.git-credentials`), and the agent does the clone in the project directory on its behalf. The platform does not hand out SSH keys (an SSH private key is forced to `0600`, which conflicts with group-readable `0640`).
 
-### 9.2 用户 clone 覆盖平台文件怎么办
+### 9.2 What to do when a user clone overwrites platform files
 
-平台把**会与 clone 冲突的文件全部收进 `.erix/`（gitignored）**，使 clone/checkout 天然不碰它们：
+The platform **gathers all files that would conflict with a clone into `.erix/` (gitignored)**, so that clone/checkout naturally do not touch them:
 
-| 平台文件 | 是否会与 clone 冲突 | 处置 |
+| Platform file | Can it conflict with a clone | Handling |
 |---|---|---|
-| `.erix/ports.json`、`.erix/AGENTS.md` | **否**——在 `.gitignore` 里，git 永不 track/checkout 它们 | 无需处置 |
-| `.gitignore`（项目根） | 会：仓库自带 `.gitignore` 时冲突 | 见下 |
-| 项目根 `AGENTS.md` | **会**：仓库通常自带 `AGENTS.md` | **平台不写项目根 `AGENTS.md`**——项目级约定放 `.erix/AGENTS.md`（§2.3） |
+| `.erix/ports.json`, `.erix/AGENTS.md` | **No**  —  they are inside `.gitignore`, git never tracks/checks them out | No handling needed |
+| `.gitignore` (project root) | Yes: it conflicts when the repository ships its own `.gitignore` | See below |
+| The project root `AGENTS.md` | **Yes**: a repository usually ships its own `AGENTS.md` | **The platform does not write the project root `AGENTS.md`**  —  project-level conventions go in `.erix/AGENTS.md` (§2.3) |
 
-- **`.gitignore` 冲突策略**：平台写的是**最小** `.gitignore`（只含 `.erix/`）。若仓库自带 `.gitignore` 在 clone/checkout 时覆盖平台版 → 平台在**下次对账**检测到 `.erix/` 未 ignore，则**把 `.erix/` 行追加/合并**回去（读仓库 `.gitignore` 现有行 + 确保 `.erix/` 在其中，原子重写）。这是唯一一处「平台会合并回写仓库文件」的例外，因为它直接关系到平台文件不被 git 干扰。
-- **clone 方式指引**（写进 `.erix/AGENTS.md` 与 `~/AGENTS.md`）：因目录非空（含 `.erix/`、`.gitignore`），FDE 用 `git init + remote add + fetch + checkout` 或 `clone 到临时目录再搬移`；两种方式都不会触碰 `.erix/`。
+- **`.gitignore` conflict strategy**: what the platform writes is a **minimal** `.gitignore` (containing only `.erix/`). If the repository's own `.gitignore` overwrites the platform version during clone/checkout → the platform detects at the **next reconciliation** that `.erix/` is not ignored, and then **appends/merges the `.erix/` line** back (reads the repository `.gitignore`'s existing lines + makes sure `.erix/` is among them, atomic rewrite). This is the one and only place where "the platform merges its way back into a repository file", because it directly determines whether the platform files are disturbed by git.
+- **Clone-method guidance** (written into `.erix/AGENTS.md` and `~/AGENTS.md`): because the directory is not empty (it contains `.erix/` and `.gitignore`), the FDE uses `git init + remote add + fetch + checkout` or `clone into a temporary directory and then move it`; neither method touches `.erix/`.
 
-### 9.3 用户手改平台文件会怎样
+### 9.3 What happens if the user hand-edits a platform file
 
-| 文件 | 手改后果 | 平台行为 |
+| File | Consequence of a hand-edit | Platform behavior |
 |---|---|---|
-| `ports.json` | agent 读到被改的端口视图 | **对账重物化覆盖**（DB 是真相）；同时写 `audit_log`（`materialize.drift`）+ 告警（P2 通知通道，状态 P1 可查） |
-| `config.json` | 手改 endpoint/model/key | **对账重物化覆盖**为平台值；但真正防「改 endpoint」靠网络（`llm.<base>` 唯一可达，Traefik 注入真 key），文件被改**无害**（占位 key 无价值） |
-| `manifest.json`（0444） | 改哈希/删文件可破坏一致性校验 | 读方校验失败 → 重读 → 仍失败则告警 + 暂停领新 run（§5.4）；对账重物化恢复 |
-| `.erix/AGENTS.md`、`~/AGENTS.md`、`.gitignore` | 改约定（`~/AGENTS.md` 还携带平台约束的单一真相，§4.1.2） | 对账重物化覆盖为平台模板值 |
-| `skills/`、`todos/`、`cache/`、`projects/<p>` 仓库内容、`worktrees/`（**遗留目录**：D8 修订后平台不再创建，老工位里可能还在） | **FDE 合法自管内容，平台不碰** | 永不覆盖、永不告警 |
+| `ports.json` | the agent reads the modified port view | **reconciliation rematerialization overwrites it** (the DB is the truth); it also writes `audit_log` (`materialize.drift`) + an alert (P2 notification channel, the state is queryable in P1) |
+| `config.json` | hand-editing endpoint/model/key | **reconciliation rematerialization overwrites it** with the platform value; but what actually prevents "changing the endpoint" is the network (`llm.<base>` is the only reachable target, Traefik injects the real key), so the file being modified is **harmless** (the placeholder key has no value) |
+| `manifest.json` (0444) | changing the hash / deleting the file can break the consistency check | the reader's check fails → re-read → if it still fails, alert + pause taking new runs (§5.4); reconciliation rematerialization restores it |
+| `.erix/AGENTS.md`, `~/AGENTS.md`, `.gitignore` | changing conventions (`~/AGENTS.md` also carries the single source of truth of platform constraints, §4.1.2) | reconciliation rematerialization overwrites it with the platform template value |
+| `skills/`, `todos/`, `cache/`, `projects/<p>` repository content, `worktrees/` (**legacy directory**: after the D8 revision the platform no longer creates it, it may still exist in old workstations) | **legitimately FDE self-managed content, the platform does not touch it** | never overwritten, never alerted |
 
-> 统一口径：**平台文件（§4.1 表）一旦漂移，一律「DB 派生值覆盖 + 审计 + 告警」，绝不向 FDE 的改动妥协**；FDE 自管内容（§4.2 表）平台永不干预。这正是「DB 是真相、文件是派生视图」在写边界上的体现（principles §1 原理三）。
+> Unified rule: **once a platform file (the §4.1 table) drifts, the handling is uniformly "overwrite with the DB-derived value + audit + alert", never compromising to the FDE's change**; for FDE self-managed content (the §4.2 table) the platform never intervenes. This is exactly "the DB is the truth, the files are a derived view" as expressed on the write boundary (principles §1 principle three).
 
 ---
 
-## 10. 与 `port_allocations` / `route_outbox` 的一致性
+## 10. Consistency with `port_allocations` / `route_outbox`
 
-**结论：文件 revision 与路由 revision 不需要同一 generation，但必须同源、同轮收敛、都可幂等重建。**
+**Conclusion: the file revision and the route revision do not need the same generation, but they must come from the same source, converge in the same round, and both be rebuildable idempotently.**
 
-| 维度 | 路由（Traefik file provider） | 用户空间文件（`ports.json` 等） |
+| Dimension | Routing (the Traefik file provider) | User-space files (`ports.json` etc.) |
 |---|---|---|
-| 真相源 | `port_allocations`（DB） | 同左 |
-| 发布机制 | `route_outbox` + `route_revisions` + reconciler → Traefik 动态配置 | `materialize_outbox` + `materialize_revisions` + materializer（§7.1）→ bind mount |
-| 消费者 | Traefik（host 网络） | FDE 容器内 agentd/worker |
-| 原子性域 | 单份 Traefik 动态配置（tmp + 校验 + `mv`，topology §8） | 单 FDE 的 `manifest.json`（generation） |
-| revision | `route_revisions.(aggregate,aggregate_id).revision` | `materialize_revisions.fde_id.revision`（outbox 版本 head）；文件侧另记 `generation` / per-file `revision`（§5.3） |
+| Source of truth | `port_allocations` (DB) | same as the left |
+| Publication mechanism | `route_outbox` + `route_revisions` + reconciler → Traefik dynamic config | `materialize_outbox` + `materialize_revisions` + materializer (§7.1) → bind mount |
+| Consumer | Traefik (host network) | agentd/worker inside the FDE container |
+| Atomicity domain | a single Traefik dynamic config file (tmp + validation + `mv`, topology §8) | one FDE's `manifest.json` (generation) |
+| revision | `route_revisions.(aggregate,aggregate_id).revision` | `materialize_revisions.fde_id.revision` (the outbox version head); the file side separately records `generation` / per-file `revision` (§5.3) |
 
-**为什么不共享一个 generation**：
-1. 两者**消费者不同、可达性判定不同**：路由可用性由 forward-auth 查 DB hostname（portal.md §2.7），文件视图由 agent 查 `ports.json`——互相独立，没有「必须同刻生效」的正确性要求。
-2. 两者的**原子性域不同**：Traefik 配置是「全平台一份文件」，用户空间是「每 FDE 一份 manifest」——把两者硬塞进同一代只会让一次端口变更牵动全平台 manifest，放大失败面。
-3. **正确性由「同源 + 最终一致 + 定时对账」保证**：两者都从同一 DB 快照派生，都在同一轮 reconciler 收敛里发布；短暂偏斜（路由先于/后于文件生效）只造成「预览 URL 暂不可达」或「端口暂不可见」，不造成错误分配/越权（§7.2），对账兜底收敛。
+**Why they do not share one generation**:
+1. The two have **different consumers and different reachability checks**: route availability is checked by forward-auth querying the DB hostname (portal.md §2.7), the file view is checked by the agent querying `ports.json` —  they are mutually independent, with no correctness requirement that they "must take effect at the same instant".
+2. The two have **different atomicity domains**: the Traefik config is "one file for the whole platform", user space is "one manifest per FDE" —  forcing both into the same generation would only let one port change ripple through every manifest on the platform, amplifying the failure surface.
+3. **Correctness is guaranteed by "same source + eventual consistency + periodic reconciliation"**: both derive from the same DB snapshot and both publish within the same reconciler convergence round; a brief skew (the route taking effect before/after the file) only causes "the preview URL is temporarily unreachable" or "the port is temporarily invisible", it does not cause a wrong allocation and does not cause out-of-authority access (§7.2), and periodic reconciliation converges as the fallback.
 
-**落地要求**：
-- 一次 DB 事务（如建项目）同时写 `port_allocations` + `route_outbox` + `materialize_outbox` 行 + 递增 `materialize_revisions.revision`（§7.1），**保证同源、同起点**。
-- materializer 与 route reconciler 在**同一对账轮**内消费各自的 outbox，先后顺序不强制（各自幂等）。
-- 定时对账做「DB ↔ 路由文件 ↔ 用户空间文件」三向比对（topology §8 四向对账的子集），漂移即修。
+**Implementation requirements**:
+- one DB transaction (e.g. creating a project) writes the `port_allocations` + `route_outbox` + `materialize_outbox` rows and increments `materialize_revisions.revision` (§7.1) at the same time, **guaranteeing the same source and the same starting point**.
+- the materializer and the route reconciler consume their own outboxes within the **same reconciliation round**; the ordering between them is not forced (each is idempotent).
+- periodic reconciliation performs a three-way comparison of "DB ↔ route file ↔ user-space file" (a subset of the four-way reconciliation in topology §8); drift is fixed on the spot.
 
 ---
 
-## 11. 安全边界与残余风险
+## 11. Security boundary and residual risks
 
-| 项 | 结论 |
+| Item | Conclusion |
 |---|---|
-| 文件权限是安全边界吗 | **不是**（principles §1 原理四）。只防误改；真正边界是网络（每 FDE 独立 `/29`、不 publish、ingress 唯一、LLM 唯一出口）。 |
-| 平台文件泄漏什么 | 物化平台文件无真实密钥：占位 key 无价值、endpoint 是内网 `llm.<base>`、`ports.json` 是 FDE 自己的端口。`.git-credentials` 是 FDE 单独授权的 Git 主机凭据文件；**真实 LLM key / DB 凭据 / runner token 永不进入用户空间文件**。宿主侧有权访问该用户空间的进程可读取 Git token 明文，这是接受的残余风险。 |
-| FDE 能否破坏自己 | 能（有 root）——**接受**（runner §11.3 同口径）；只保证「他人/平台状态不被单个 FDE 破坏」。 |
-| 跨 FDE 隔离 | bind mount 每 FDE 只挂自己的 `/srv/erix/users/<fde>/`；materializer 只按 DB `fde_id` 写对应目录；名字白名单 + 无 `..`（§6.3）防越目录。 |
-| 单 FDE 写入路径 | materializer 不读回用户空间内容做决策（§6.3-4），杜绝「FDE 篡改文件反灌平台」。 |
+| Are file permissions the security boundary | **No** (principles §1 principle four). They only guard against accidental edits; the real boundary is the network (a separate `/29` per FDE, no publish, a single ingress, a single LLM egress). |
+| What do platform files leak | The materialized platform files hold no real secret: the placeholder key has no value, the endpoint is the internal-network `llm.<base>`, and `ports.json` is the FDE's own ports. `.git-credentials` is a Git-host credential file the FDE authorized separately; **the real LLM key / DB credential / runner token never enter user-space files**. On the host, a process with access to that user space can read the Git token in plaintext, and this is an accepted residual risk. |
+| Can an FDE break itself | Yes (it has root) — **accepted** (in the same terms as runner §11.3); the only guarantee is "other people's / the platform's state is not broken by a single FDE". |
+| Cross-FDE isolation | the bind mount mounts only its own `/srv/erix/users/<fde>/` per FDE; the materializer writes the corresponding directory only by the DB `fde_id`; a name whitelist + no `..` (§6.3) prevents escaping the directory. |
+| The single-FDE write path | the materializer does not read user-space content back to make decisions (§6.3-4), which rules out "an FDE tampering with a file and pushing it back into the platform". |
 
 ---
 
-## 12. ⚠️ 待决策者确认清单（本文全部标注）
+## 12. ⚠️ Checklist awaiting the decision-maker (all annotations in this document)
 
-| # | 事项 | 当前倾向 | 影响 |
+| # | Item | Current leaning | Impact |
 |---|---|---|---|
-| 1 | 容器内用户名固定 `erix` 还是按 FDE 名 | 固定 `erix`（§2.4） | 镜像模板 / HOME 路径 |
-| 2 | materializer outbox 复用 `route_outbox` 还是新增表 | ✅ 已定：新增 `materialize_outbox` + `materialize_revisions`（A7，已落 schema.sql §9 / model.md §1.22） | schema.sql / model.md（已落地，§13 S1） |
-| 3 | `config.json` 字段名与 erix-agent `config/*` 对齐 | 以 erix-agent 为准，平台只保证「占位 key + endpoint + 三 slot」语义 | 上游契约对齐（§13） |
-| 4 | 定时对账周期 | 5min | 漂移收敛时延 |
+| 1 | Is the in-container username fixed as `erix` or named after the FDE | fixed `erix` (§2.4) | image template / HOME path |
+| 2 | Does the materializer outbox reuse `route_outbox` or add a new table | ✅ decided: add `materialize_outbox` + `materialize_revisions` (A7, already landed in schema.sql §9 / model.md §1.22) | schema.sql / model.md (already landed, §13 S1) |
+| 3 | `config.json` field-name alignment with erix-agent `config/*` | erix-agent is the reference, the platform only guarantees the "placeholder key + endpoint + three slots" semantics | upstream contract alignment (§13) |
+| 4 | The periodic reconciliation interval | 5min | drift convergence latency |
 
 ---
 
-## 13. 跨文件同步点（本轮不改，转派）
+## 13. Cross-file synchronization points (not changed in this round, handed off)
 
-> 注：S1（materialize outbox/revision 表）已在后续轮次落地到 schema.sql / model.md（A7）。其余同步点仍待转派到对应文档。
+> Note: S1 (the materialize outbox/revision tables) already landed in schema.sql / model.md in later rounds (A7). The remaining synchronization points are still awaiting handoff to their target documents.
 
-| # | 目标文档 | 需同步点 | 本文对应 |
+| # | Target document | Point to synchronize | Corresponding place in this document |
 |---|---|---|---|
-| S1 | `data/schema.sql` + `data/model.md` | ✅ 已落地：新增 `materialize_outbox` + `materialize_revisions`（A7，见 schema.sql §9 / model.md §1.22） | §7.1 / §10 / §12-2 |
-| S2 | `data/model.md` §1.9 / §2.2 | ✅ 已同步（`allocated→active` 定稿 + `generation` 字段已落 model.md） | §4.3.1 |
-| S3 | `design/runner-integration.md` §7.5 | spool 路径 `~/.cache/station/spool/` 与本文 §4.2 已对齐（无冲突，确认即可）；§5 `run_start` 载荷若需携带「本 run 端口快照」则补字段（P2 run 级端口） | §3 / §4.3.1 |
-| S4 | `design/runner-integration.md` §6.3 | worker 读 `config.json` 前先经 manifest 校验（本文 §5.4 硬规则） | ✅ 已同步（runner §6.3-1 已补 manifest 校验步骤） |
-| S5 | `api/portal.md` §3.3 | `POST /api/projects` 响应/语义补「项目目录与平台文件由 materializer 物化」的说明 | ⚠️ 未落地（portal.md §3.3 尚无此说明，待补） |
-| S6 | `docs/README.md` 待补齐清单 | 新增 D 项或记录本文为「用户空间物化契约」已交付 | 本文件 |
+| S1 | `data/schema.sql` + `data/model.md` | ✅ landed: added `materialize_outbox` + `materialize_revisions` (A7, see schema.sql §9 / model.md §1.22) | §7.1 / §10 / §12-2 |
+| S2 | `data/model.md` §1.9 / §2.2 | ✅ synchronized (`allocated→active` finalized + the `generation` field has landed in model.md) | §4.3.1 |
+| S3 | `design/runner-integration.md` §7.5 | the spool path `~/.cache/station/spool/` is already aligned with §4.2 of this document (no conflict, confirmation is enough); if the §5 `run_start` payload needs to carry "this run's port snapshot", then add the field (P2 run-level ports) | §3 / §4.3.1 |
+| S4 | `design/runner-integration.md` §6.3 | before the worker reads `config.json` it first goes through manifest validation (a hard rule of §5.4 in this document) | ✅ synchronized (runner §6.3-1 has added the manifest validation step) |
+| S5 | `api/portal.md` §3.3 | supplement the `POST /api/projects` response/semantics with the note that "the project directory and the platform files are materialized by the materializer" | ⚠️ not landed (portal.md §3.3 has no such note yet, to be added) |
+| S6 | the to-be-completed list of `docs/README.md` | add a D item, or record this document as "user-space materialization contract" delivered | this file |
 
 ---
 
-## 14. 与既有文档的关系
+## 14. Relationship with existing documents
 
-| 主题 | 位置 |
+| Topic | Location |
 |---|---|
-| 主规格（端口分配、onboarding、容器模板） | [`fde-platform.md`](fde-platform.md) §7.2 / §8 / §12 |
-| 网络与文件投递 D-6 | [`topology.md`](topology.md) §1 / §6.2 |
-| 原理（DB 是真相、文件权限非边界） | [`principles.md`](principles.md) §1 原理三/四 |
-| 容器内进程/UID/凭据 | [`runner-integration.md`](runner-integration.md) §2/§3/§11 |
-| 部署参数（路径/UID） | [`../env.md`](../env.md) §6 |
-| 数据模型（`port_allocations` / `route_outbox` / `materialize_outbox`） | [`../data/model.md`](../data/model.md) §1.9/§1.18/§1.22 |
+| The main spec (port allocation, onboarding, container template) | [`fde-platform.md`](fde-platform.md) §7.2 / §8 / §12 |
+| Networking and file delivery D-6 | [`topology.md`](topology.md) §1 / §6.2 |
+| Principles (the DB is the truth, file permissions are not a boundary) | [`principles.md`](principles.md) §1 principles three/four |
+| In-container processes/UID/credentials | [`runner-integration.md`](runner-integration.md) §2/§3/§11 |
+| Deployment parameters (paths/UID) | [`../env.md`](../env.md) §6 |
+| Data model (`port_allocations` / `route_outbox` / `materialize_outbox`) | [`../data/model.md`](../data/model.md) §1.9/§1.18/§1.22 |

@@ -48,8 +48,8 @@ test('#273 文档口径：§6.2 同段给出「setgid 不承载行为」的理�
   const sec = section62(fs.readFileSync(USER_SPACE, 'utf8'));
   assert.match(sec, /CAP_FSETID/,
     '§6.2 必须写明根因里的 CAP_FSETID（缺它 ⇒ chmod 被内核静默清 setgid），否则下一个人只会看到「0770」这个数字');
-  assert.match(sec, /setgid[^。\n]*不承载/,
-    '§6.2 必须写明「setgid 不承载任何行为」——这是「不是缺陷」的结论句，防止下一个人顺手补 CAP_FSETID 去兑现 2770');
+  assert.match(sec, /setgid[^。\n]*不承载|setgid[^.\n]*carries no (behavior|access)/i,
+    '§6.2 必须写明「setgid 不承载任何行为」——这是「不是缺陷」的结论句，防止下一个人顺手补 CAP_FSETID 去兑现 2770（EN 权威版：setgid carries no behavior）');
   assert.match(sec, /umask/,
     '§6.2 必须点明将来真要组协作要动的是 umask / 组成员关系（而不是 setgid），防止下一个人修错地方');
 });
@@ -67,7 +67,7 @@ test('#273 文档口径：全仓 docs 里残留的 2770 必须处在「说真话
           if (!line.includes('2770')) return;
           if (line.includes('0o2770')) return; // 代码字面量（本单明确不改）
           // 允许的上下文：同一行必须限定它（现状 0770 / 历史遗留 / 静默清位 / 对照组 / 「别兑现成 2770」）
-          if (/0770|遗留|静默|对照组|兑现成/.test(line)) return;
+          if (/0770|遗留|静默|对照组|兑现成|leftover|silently|Control group|come true|historical framing|real-machine/.test(line)) return;
           offenders.push(`${path.relative(REPO, p)}:${i + 1}: ${line.trim()}`);
         });
       }
@@ -96,8 +96,8 @@ test('#273 文档口径：§6.2 必须承认 setgid 状态在同一棵树里是�
     `projects/<p> 那行的**模式列**必须写实测值 2770，不许并入 0770 那行（review273 finding 1）：${modeCell}`);
   assert.doesNotMatch(modeCell, /^\*\*?`?0770`?/,
     `projects/<p> 的模式列不许写成 0770（那是反复 reconcile 的目录，不是一次性创建的）：${modeCell}`);
-  assert.match(mixed[0], /混的|混着/,
+  assert.match(mixed[0], /混的|混着|mixed/,
     `projects/<p> 那行必须明说同一棵树里 setgid 位是混的，防止下一个人拿它当一致状态：${mixed[0]}`);
-  assert.match(sec, /继承[^\n]*setgid|setgid[^\n]*继承/,
+  assert.match(sec, /继承[^\n]*setgid|setgid[^\n]*继承|inherit[^\n]*setgid|setgid[^\n]*inherit/i,
     '§6.2 必须解释 2755/2775 这类形态的来源（在 2770 父目录里新建会继承 setgid），否则运维看到 2755 会再开一张单');
 });
