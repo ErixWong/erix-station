@@ -1091,6 +1091,22 @@ test('#255⑤ portal.md：新端点、新错误码、登录新字段、§2.11a �
     assert.ok(zhDoc.includes('### 2.3a `POST /api/auth/login/email-code`（issue #449：邮箱验证码第二步）'), 'portal.zh.md 的 §2.3a 标题必须仍是中文原语（M-8）');
   }
 
+  // M-9：§2.3a 末尾的 SMTP 来源 / fail-open / 认证版本号 / §2.3b resend 已英文化 ⇒ 锚点换英文字面，中文原语挪进下面的镜像钉（条数只增不减）。
+  assert.ok(login.includes('an internal email relay and the passphrase is not high-value'), '§2.3a 的 SMTP 块必须留下「目标是内网 email relay、口令非高价值」的英文因果（M-9）');
+  assert.ok(login.includes('if it is later switched to a public SMTP, an encrypted column is added then'), '§2.3a 的 SMTP 块「若将来换成公网 SMTP 再上加密」条件句必须是英文且仍是条件句（M-9）');
+  assert.ok(login.includes('Never fail-closed to "nobody can log in"'), '§2.3a 的 fail-open 块必须留下「绝不 fail-closed 到所有人登不进」的英文原语（M-9：防 fail-open 被误写成 fail-closed）');
+  assert.ok(login.includes('#1082 → #1087 review rework'), '认证版本号块的 issue 链 #1082 → #1087 与 review rework 性质必须留在英文文档（M-9）');
+  assert.ok(login.includes('the 60s cooldown does not apply'), '§2.3b 必须留下「零码行 = 首次发信、不套 60s 冷却」的英文原语（M-9）');
+  assert.ok(login.includes('### 2.3b `POST /api/auth/login/email-code/resend` (issue #449'), '§2.3b 标题的英文括号与端点路径必须仍在（M-9 标题已英文化）');
+  {
+    const zhDoc = fs.readFileSync(path.join(HERE, '../../docs/api/portal.zh.md'), 'utf8');
+    assert.ok(zhDoc.includes('目标是内网 email relay'), 'portal.zh.md 的 SMTP 块「内网 email relay」原语必须仍是中文（M-9）');
+    assert.ok(zhDoc.includes('若将来换成公网 SMTP 再上加密列'), 'portal.zh.md 的 SMTP 块条件句必须仍是中文（M-9）');
+    assert.ok(zhDoc.includes('绝不 fail-closed 到「所有人登不进」'), 'portal.zh.md 的 fail-open 块原语必须仍是中文（M-9）');
+    assert.ok(zhDoc.includes('#1082 → #1087 返修'), 'portal.zh.md 的认证版本号块 issue 链与「返修」必须仍是中文（M-9）');
+    assert.ok(zhDoc.includes('不套 60s 冷却'), 'portal.zh.md 的 §2.3b「不套 60s 冷却」原语必须仍是中文（M-9）');
+  }
+
   // §2.6 /api/me 增列
   const me = section('### 2.6 `GET /api/me`', '### 2.6a ');
   assert.match(me, /"must_change_password"/);
