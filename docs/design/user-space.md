@@ -587,26 +587,26 @@ The platform **gathers all files that would conflict with a clone into `.erix/` 
 
 ---
 
-## 11. 安全边界与残余风险
+## 11. Security boundary and residual risks
 
-| 项 | 结论 |
+| Item | Conclusion |
 |---|---|
-| 文件权限是安全边界吗 | **不是**（principles §1 原理四）。只防误改；真正边界是网络（每 FDE 独立 `/29`、不 publish、ingress 唯一、LLM 唯一出口）。 |
-| 平台文件泄漏什么 | 物化平台文件无真实密钥：占位 key 无价值、endpoint 是内网 `llm.<base>`、`ports.json` 是 FDE 自己的端口。`.git-credentials` 是 FDE 单独授权的 Git 主机凭据文件；**真实 LLM key / DB 凭据 / runner token 永不进入用户空间文件**。宿主侧有权访问该用户空间的进程可读取 Git token 明文，这是接受的残余风险。 |
-| FDE 能否破坏自己 | 能（有 root）——**接受**（runner §11.3 同口径）；只保证「他人/平台状态不被单个 FDE 破坏」。 |
-| 跨 FDE 隔离 | bind mount 每 FDE 只挂自己的 `/srv/erix/users/<fde>/`；materializer 只按 DB `fde_id` 写对应目录；名字白名单 + 无 `..`（§6.3）防越目录。 |
-| 单 FDE 写入路径 | materializer 不读回用户空间内容做决策（§6.3-4），杜绝「FDE 篡改文件反灌平台」。 |
+| Are file permissions the security boundary | **No** (principles §1 principle four). They only guard against accidental edits; the real boundary is the network (a separate `/29` per FDE, no publish, a single ingress, a single LLM egress). |
+| What do platform files leak | The materialized platform files hold no real secret: the placeholder key has no value, the endpoint is the internal-network `llm.<base>`, and `ports.json` is the FDE's own ports. `.git-credentials` is a Git-host credential file the FDE authorized separately; **the real LLM key / DB credential / runner token never enter user-space files**. On the host, a process with access to that user space can read the Git token in plaintext, and this is an accepted residual risk. |
+| Can an FDE break itself | Yes (it has root)——**accepted** (in the same terms as runner §11.3); the only guarantee is "other people's / the platform's state is not broken by a single FDE". |
+| Cross-FDE isolation | the bind mount mounts only its own `/srv/erix/users/<fde>/` per FDE; the materializer writes the corresponding directory only by the DB `fde_id`; a name whitelist + no `..` (§6.3) prevents escaping the directory. |
+| The single-FDE write path | the materializer does not read user-space content back to make decisions (§6.3-4), which rules out "an FDE tampering with a file and pushing it back into the platform". |
 
 ---
 
-## 12. ⚠️ 待决策者确认清单（本文全部标注）
+## 12. ⚠️ Checklist awaiting the decision-maker (all annotations in this document)
 
-| # | 事项 | 当前倾向 | 影响 |
+| # | Item | Current leaning | Impact |
 |---|---|---|---|
-| 1 | 容器内用户名固定 `erix` 还是按 FDE 名 | 固定 `erix`（§2.4） | 镜像模板 / HOME 路径 |
-| 2 | materializer outbox 复用 `route_outbox` 还是新增表 | ✅ 已定：新增 `materialize_outbox` + `materialize_revisions`（A7，已落 schema.sql §9 / model.md §1.22） | schema.sql / model.md（已落地，§13 S1） |
-| 3 | `config.json` 字段名与 erix-agent `config/*` 对齐 | 以 erix-agent 为准，平台只保证「占位 key + endpoint + 三 slot」语义 | 上游契约对齐（§13） |
-| 4 | 定时对账周期 | 5min | 漂移收敛时延 |
+| 1 | Is the in-container username fixed as `erix` or named after the FDE | fixed `erix` (§2.4) | image template / HOME path |
+| 2 | Does the materializer outbox reuse `route_outbox` or add a new table | ✅ decided: add `materialize_outbox` + `materialize_revisions` (A7, already landed in schema.sql §9 / model.md §1.22) | schema.sql / model.md (already landed, §13 S1) |
+| 3 | `config.json` field-name alignment with erix-agent `config/*` | erix-agent is the reference, the platform only guarantees the "placeholder key + endpoint + three slots" semantics | upstream contract alignment (§13) |
+| 4 | The periodic reconciliation interval | 5min | drift convergence latency |
 
 ---
 
