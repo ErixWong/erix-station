@@ -567,14 +567,28 @@ test('#1097 脏 range（`constructor` / `toString` / `__proto__`）必须落回�
     assert.equal(d.range, '1h', `queryDiskSeries 脏 range=${dirty} 必须落回缺省`);
     assert.equal(typeof d.bucketSeconds, 'number');
   }
-  const payload = await metricsApiPayload(pool, null, null, 'constructor');
-  assert.equal(payload.range, '1h', 'metricsApiPayload 脏 range 必须落回缺省 1h');
-  assert.equal(typeof payload.series.bucketSeconds, 'number', 'payload 的 bucketSeconds 在 series 里');
-  // 非字符串直接调用也不许抛、不许把非字符串当合法档位（`Object.hasOwn` 会转键）。
+  // ⚠ `metricsApiPayload` 收的是**一个对象**（`{pool, sampler, retentionDays, range, now}`），
+  //   不是位置参数。原来这里写成 `metricsApiPayload(pool, null, null, 'constructor')` ⇒ 第一个实参
+  //   被当成那个对象、`range` 走缺省 ⇒ 断言靠默认值通过，**什么也没验证**（#1097 第三轮复审 nit，
+  //   10/10 置信度，我认）。这里改成对象形参，并断言**不是**靠默认值。
+  for (const dirty of ['constructor', '__proto__']) {
+    clearSeriesCache();
+    const payload = await metricsApiPayload({ pool, range: dirty, now: clock.now });
+    assert.equal(payload.range, '1h', `metricsApiPayload 脏 range=${dirty} 必须落回缺省 1h`);
+    assert.equal(typeof payload.series.bucketSeconds, 'number', 'payload 的 bucketSeconds 在 series 里');
+  }
+  // 非字符串：三个入口都要覆盖（原来只测了 querySeries）。
   for (const weird of [undefined, null, 42, {}, Object.create(null), Symbol('6h')]) {
+    const label = typeof weird === 'object' && weird !== null ? Object.prototype.toString.call(weird) : String(weird);
     clearSeriesCache();
     const w = await querySeries(pool, { range: weird, now: clock.now });
-    assert.equal(w.range, '1h', `非字符串 range=${String(typeof weird)} 必须落回缺省`);
+    assert.equal(w.range, '1h', `querySeries 非字符串 range=${label} 必须落回缺省`);
+    clearSeriesCache();
+    const wd = await queryDiskSeries(pool, { range: weird, now: clock.now });
+    assert.equal(wd.range, '1h', `queryDiskSeries 非字符串 range=${label} 必须落回缺省`);
+    clearSeriesCache();
+    const wp = await metricsApiPayload({ pool, range: weird, now: clock.now });
+    assert.equal(wp.range, '1h', `metricsApiPayload 非字符串 range=${label} 必须落回缺省`);
   }
 });
 
