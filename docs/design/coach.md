@@ -300,31 +300,31 @@ time is up → the judge reads the evidence (one small LLM call, posts no messag
 
 ---
 
-## 6. 动作
+## 6. The actions
 
-| 判定 / 事件 | 动作 | 账 |
+| verdict / event | the action | the ledger |
 |---|---|---|
-| `CONTINUE` | `postMessage({ content: 督促文案, triggerKind:'synthetic', synthetic:true })` + 给该 run 的 `run_state` 打 `host_coach: true`（照 `host_max_rounds` / `host_review_only` 的 `\|\|` 合并写法，`portal/src/sessions.js:1073-1087`） | `nudge_count++`、`nudged_at=now`、`nudged_day_count++`（跨日先归零）、`last_advice`、`fail_count=0` |
-| `DONE` | 自动关，`disabled_reason='done'` | 站内通知（`createNotification`，`portal/src/notifications.js:90`） |
-| `BLOCKED` | 自动关，`disabled_reason='blocked'` | 通知 + `last_advice` 里带卡点 |
-| 连续 **6 次** `CONTINUE` | 自动关，`disabled_reason='escalated'` | 通知（"连续 6 次判定都还有活，已停止自动督促"） |
-| **用户按「停止」** | 自动关，`disabled_reason='user_stop'` —— **由 `stopSession` 写**（§6.1） | 通知 |
-| 会话归档 | 自动关，`disabled_reason='archived'` —— 由归档路径写 | 无通知 |
-| 连续 2 次失败 | 自动关，`disabled_reason='degraded'` | 通知（带 `last_error`） |
-| 用户自己关 | `disabled_reason='user_off'` | 无通知 |
+| `CONTINUE` | `postMessage({ content: <the nudge copy>, triggerKind:'synthetic', synthetic:true })` + stamp `host_coach: true` on that run's `run_state` (following the `\|\|` merge style of `host_max_rounds` / `host_review_only`, `portal/src/sessions.js:1073-1087`) | `nudge_count++`, `nudged_at=now`, `nudged_day_count++` (zeroed first when the day rolls over), `last_advice`, `fail_count=0` |
+| `DONE` | auto-close, `disabled_reason='done'` | in-station notification (`createNotification`, `portal/src/notifications.js:90`) |
+| `BLOCKED` | auto-close, `disabled_reason='blocked'` | notification + `last_advice` carries where it is stuck |
+| **6 in a row** `CONTINUE` | auto-close, `disabled_reason='escalated'` | notification ("6 verdicts in a row all still found work, auto-nudging has stopped") |
+| **the user pressed "stop"** | auto-close, `disabled_reason='user_stop'` —— **written by `stopSession`** (§6.1) | notification |
+| the session is archived | auto-close, `disabled_reason='archived'` —— written by the archive path | no notification |
+| 2 failures in a row | auto-close, `disabled_reason='degraded'` | notification (carrying `last_error`) |
+| the user turns it off themselves | `disabled_reason='user_off'` | no notification |
 
-**为什么 DONE / BLOCKED 要"自动关"而不是"继续武装但不投"**：开关是用户能看见的状态，它必须与行为一致。
-自动关 + 通知 + 面板写明原因 = 用户随时知道"它为什么不说话了"。
+**Why DONE / BLOCKED must "auto-close" rather than "stay armed but post nothing"**: the switch is a state the user can see, and it must agree with the behavior.
+Auto-close + notification + the panel spells out the reason = the user always knows "why it stopped talking".
 
-### 6.1 "用户按了停止"必须由动作本身记录，不许从 run 终态反推
+### 6.1 "the user pressed stop" must be recorded by the action itself, and must not be inferred backwards from the run's terminal state
 
-`termination.reason='aborted'` **不足以**判定用户意图：offboarding（`portal/src/offboarding.js:177-185` 把 run 置 `cancelling`
-并写 `cancel_requested_at`）、provisioner 的 `terminateActiveRuns`、lease 丢失，都会让 run 以 `aborted` 收场，
-而 `interrupted_run_id`（`0024-queued-inputs.sql:45`）只能区分"转向"与"非转向"，区分不了"谁按的停止"。
+`termination.reason='aborted'` is **not enough** to decide the user's intent: offboarding (`portal/src/offboarding.js:177-185` sets the run to `cancelling`
+and writes `cancel_requested_at`), the provisioner's `terminateActiveRuns`, and a lost lease all let the run end as `aborted`,
+while `interrupted_run_id` (`0024-queued-inputs.sql:45`) can only tell a "retarget" from a "non-retarget", it cannot tell "who pressed stop".
 
-⇒ **判据改成动作**：`stopSession`（`portal/src/sessions.js:1179`，只由用户面 `POST /api/sessions/:id/stop` 调用）
-在收口事务里顺手把该会话的 coach 关掉（`enabled=false, disabled_reason='user_stop'`，无 coach 行则什么都不做）。
-平台侧的中断（offboarding / 重建 / lease 丢失）**不关教练**——那些情况里"还有活"恰恰是真的，交给判官判。
+⇒ **the criterion becomes the action**: `stopSession` (`portal/src/sessions.js:1179`, called only by the user-facing `POST /api/sessions/:id/stop`)
+switches that session's coach off on the side, inside the closing transaction (`enabled=false, disabled_reason='user_stop'`, and nothing happens if there is no coach row).
+Platform-side interruptions (offboarding / rebuild / lost lease) **do not close the coach** —— in those cases "there is still work" is precisely true, so hand it to the judge to judge.
 
 ### 6.2 督促文案（固定，逐字，单测钉整段）
 
