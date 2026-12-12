@@ -632,17 +632,17 @@ Four cautions:
 
 ---
 
-## 11. LLM 接入与出口管控
+## 11. LLM access and egress control
 
-> **方向与实施更新（issue #117，2026-10-03）**：已恢复 LiteLLM per-FDE virtual key 方案并完成 phase 2：LiteLLM 是 credential 与模型目录真相源；portal admin API 代理 credentials/models，Station binding 存 LiteLLM `model_info.id`、数据面 `model_name` 与 virtual key；Traefik 每 FDE 按来源子网注入 key，所有 router 共用 `llm-gateway` data-plane service。`model_info.id` 与请求体中的 `model_name` 是不同值，不能互换。实现细节见 [`../data/model.md`](../data/model.md) §1.20；本节中注明 2026-09-20 的直连上游描述均为历史方案。
+> **Direction and implementation update (issue #117, 2026-10-03)**: the LiteLLM per-FDE virtual key scheme has been restored and phase 2 is complete: LiteLLM is the source of truth for credentials and for the model catalogue; the portal admin API proxies credentials/models, and the Station binding stores the LiteLLM `model_info.id`, the data-plane `model_name` and the virtual key; Traefik injects the key per FDE according to the source subnet, and all routers share the `llm-gateway` data-plane service. `model_info.id` and the `model_name` in the request body are different values and must not be swapped. For implementation details see [`../data/model.md`](../data/model.md) §1.20; the direct-to-upstream descriptions marked 2026-09-20 in this section are all the historical scheme.
 
-### 11.1 先拆问题
+### 11.1 First, break the problem down
 
-| # | 问题 | 本质 |
+| # | Question | Essence |
 |---|---|---|
-| i | 上游凭据归谁持有 | 公司统一 token hub vs portal 自持 |
-| ii | FDE 能不能改 endpoint/model/key | **控制面强制，本质是网络出口问题** |
-| iii | 数据能不能发到外部 LLM | **网络出口问题** |
+| i | Who holds the upstream credentials | A company-wide token hub vs portal holding them itself |
+| ii | Can an FDE change endpoint/model/key | **Enforced on the control plane; in essence it is a network egress problem** |
+| iii | Can data be sent out to an external LLM | **A network egress problem** |
 
 ### 11.2 核心洞察（决定方案）
 
