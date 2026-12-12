@@ -371,41 +371,41 @@ Traefik evaluation order: **router rules (including `ClientIP`, `PathPrefix`) �
 
 ---
 
-## 10. 实测证据（9 项，本机真跑：`traefik:v3` + 真实 docker 网络/容器）
+## 10. Measured evidence (9 items, really executed on this host: `traefik:v3` + real docker networks/containers)
 
-> LLM 证据 8 与下方旧配置示例记录的是 issue #117 phase 2 之前的历史实现；当前由 per-FDE LiteLLM virtual key 和共享 `llm-gateway` service 实现，见本节 L7 当前口径。
+> LLM evidence 8 and the old configuration example below record the historical implementation before issue #117 phase 2; currently it is implemented by per-FDE LiteLLM virtual keys and a shared `llm-gateway` service, see the current reading of L7 in this section.
 
-| # | 测试 | 结果 | 支撑的决策 |
+| # | test | result | decision it supports |
 |---|---|---|---|
-| 1 | host 网络服务 → 自定义 bridge 容器 | ✅ 通 | H-B：Traefik 零接入可达 FDE 容器 |
-| 2 | 容器 → 宿主（经网关 IP）端口 | ✅ 通（`127.0.0.1` 不可用，符合预期） | L3/L7：FDE → Traefik:443 |
-| 3 | **FDE A → FDE B（跨 bridge 直连）** | ❌ **被拦** | 隔离不变式成立（零配置） |
-| 4 | 多归属容器同时访问两侧网络 | ✅ 通 | 「多宿端点 = 发起连接」可行 |
-| 5 | **多归属容器做 L3 转发**（含双向静态路由） | ❌ **不通** | 否决「路由器容器」方案（§11） |
-| 6 | 对运行中容器 `network connect/disconnect` | ✅ **零重启**（`StartedAt` 未变）、立即可达、**按容器名寻址可用** | 若走容器模式，接入是低成本在线操作 |
-| 7 | 同一容器接入 30 条 `/29` | ⚠️ 可用但 **31 张网卡/31 个 IP**，建网 2.3s + 接入 2.5s，宿主多 30 座 bridge | 否决「Traefik 接 N 条网络」，定 H-B（§11） |
-| 8 | **Traefik v3 按 `ClientIP` 注入 LLM 凭据** | ✅ A 子网 → alice binding 的真实上游 key；B 子网 → bob binding 的真实上游 key（**2026-09-20 修订，issue #38**：由「虚拟 key + llm-hub」改为 per-FDE 真实上游 key 直发）；**两者自带的 `Bearer STOLEN-KEY` 被覆盖**；无匹配来源 **404**；无 binding 不生成路由（fail-closed） | D-4/L7：FDE 容器零 LLM 凭据且无法冒用 |
-| 9 | Traefik 启动警告（头别名） | ⚠️ `aliasHeadersStrategy is not configured … allows a client to spoof the headers Traefik manages` | D-8：**必须**设 `aliasHeadersStrategy: delete`（§6 第 2 条） |
+| 1 | host-network service → custom bridge container | ✅ works | H-B: Traefik reaches the FDE container with zero attach |
+| 2 | container → host port (via the gateway IP) | ✅ works (`127.0.0.1` not usable, as expected) | L3/L7: FDE → Traefik:443 |
+| 3 | **FDE A → FDE B (direct connection across bridges)** | ❌ **blocked** | the isolation invariant holds (zero configuration) |
+| 4 | a multi-homed container reaching both networks at the same time | ✅ works | "multi-homed endpoint = the one that initiates the connection" is viable |
+| 5 | **a multi-homed container doing L3 forwarding** (incl. static routes in both directions) | ❌ **does not work** | rejects the "router container" option (§11) |
+| 6 | `network connect/disconnect` on a running container | ✅ **zero restart** (`StartedAt` unchanged), immediately reachable, **addressing by container name works** | if the container mode were used, attaching is a low-cost online operation |
+| 7 | one container attached to 30 `/29` networks | ⚠️ usable but **31 NICs/31 IPs**, creating the networks 2.3s + attaching 2.5s, 30 extra bridges on the host | rejects "Traefik attached to N networks", settles on H-B (§11) |
+| 8 | **Traefik v3 injects LLM credentials by `ClientIP`** | ✅ A subnet → the real upstream key of the alice binding; B subnet → the real upstream key of the bob binding (**2026-09-20 revision, issue #38**: changed from "virtual key + llm-hub" to sending the per-FDE real upstream key directly); **the `Bearer STOLEN-KEY` they both carry is overwritten**; an unmatched source gets **404**; with no binding no route is generated (fail-closed) | D-4/L7: the FDE container holds zero LLM credentials and cannot impersonate |
+| 9 | Traefik startup warning (header aliases) | ⚠️ `aliasHeadersStrategy is not configured … allows a client to spoof the headers Traefik manages` | D-8: setting `aliasHeadersStrategy: delete` is **mandatory** (§6 item 2) |
 
-> 证据 8 的配置形态（供实现参考；**2026-09-20 修订，issue #38**：按 `fde_llm_bindings` 逐 binding 生成，
-> 注入真实上游 key，per-provider service 上游直发；本段独立文件 `llm-routes.yml` mode 0600）：
+> The configuration shape of evidence 8 (for implementation reference; **2026-09-20 revision, issue #38**: generated binding by binding from `fde_llm_bindings`,
+> injecting the real upstream key, sent directly to the per-provider service upstream; this snippet is a standalone file `llm-routes.yml` mode 0600):
 > ```yaml
 > routers:
 >   llm-alice:
 >     rule: "Host(`llm.<base>`) && ClientIP(`10.200.1.0/29`)"
 >     middlewares: [llm-key-alice]
->     service: llm-provider-<provider id 前 8 位>
+>     service: llm-provider-<first 8 chars of the provider id>
 > middlewares:
 >   llm-key-alice:
 >     headers:
 >       customRequestHeaders:
->         Authorization: "Bearer <alice binding 的真实上游 api_key>"
+>         Authorization: "Bearer <the real upstream api_key of the alice binding>"
 > services:
->   llm-provider-<id 前 8 位>:
+>   llm-provider-<first 8 chars of the id>:
 >     loadBalancer:
->       servers: [{ url: "<llm_providers.base_url，如 http://127.0.0.1:4000>" }]
+>       servers: [{ url: "<llm_providers.base_url, e.g. http://127.0.0.1:4000>" }]
 >       responseForwarding:
->         flushInterval: 100ms   # 必须调小（流式必需）
+>         flushInterval: 100ms   # must be set small (required for streaming)
 > ```
 
 ---
