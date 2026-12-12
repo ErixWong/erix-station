@@ -698,22 +698,22 @@ hidden asymmetry would appear; changing this is a security-policy change, it sho
 **the real upper bound of the risk**: a server that would leave descendants behind after the group leader exits is itself "a resident process with no lifecycle management",
 by the admission rationale of §4 it should go through form factor ②/③ (P2/P3), rather than the stdio subprocess of form factor ①.
 
-## 13. 设计依据：pi 两套实现的对照
+## 13. the design basis: the comparison of pi's two implementations
 
-| 决策点 | pi 内置 MCP | pi-mcp-adapter v7 | 我们的选择 |
+| decision point | pi built-in MCP | pi-mcp-adapter v7 | our choice |
 |---|---|---|---|
-| 工具面 | `exposure ∈ {codemode(默认), deferred, direct, hidden}` + `toolExposure` 通配 | 一个 `mcp` 代理工具 + `scriptTools` | **一个 `mcp` 网关** + `direct` 展开独立工具（`mcp__s__t`）+ `hidden` 不物化 |
-| 进程 | session 启动拉起全部 enabled | 首次调用才启，闲置 10 min 停 | 形态①：run 内懒启、run 收尾全停；`lifecycle` 为 P2 预留（P1 两者行为相同） |
-| 上下文告知 | `mcp_servers` 段（每 server 一行） | 同 | `capabilities.json` 的 `mcp` 段（name/desc/exposure/tool_count） |
-| 元数据 | 连接后 `tools/list` | metadata cache（停掉也能 search） | 缓存物化进 `mcp.json`（direct 带 schema），runner 回填 DB |
-| 凭据 | `mcp.json` env / `!command`；OAuth 落文件 | OAuth 进 keychain | **平台注入**：加密入库，agentd 代取经 IPC 给 worker，平台文件不出现值 |
-| 重试 | resources 重试一次；**tool call 不重试** | 同 + backoff | 同（连续失败 3 次熔断） |
-| 长结果 | >20 KB 掐中间 + 全文落临时文件 | 同 | 同（`/tmp/erix-mcp/`） |
-| 危险工具 | 权限扩展 | 内置 `approveTools` | P1：`hidden` fail-closed；审批通道 P2 |
-| 装 server | `pi mcp add` + `/reload` | 对话里 install by URL | 只给管理员（发布流程），用户只能装已发布条目 |
+| tool surface | `exposure ∈ {codemode, deferred, direct, hidden}` (codemode is the default) + `toolExposure` wildcard | a single `mcp` proxy tool + `scriptTools` | **a single `mcp` gateway** + `direct` expands into standalone tools (`mcp__s__t`) + `hidden` not materialized |
+| process | on session start, launch all enabled | starts only on the first call, stops after 10 min idle | form factor ①: lazily started within a run, all stopped at run end; `lifecycle` is reserved for P2 (in P1 the two behave the same) |
+| context notification | the `mcp_servers` section (one line per server) | same | the `mcp` section of `capabilities.json` (name/desc/exposure/tool_count) |
+| metadata | `tools/list` after connecting | metadata cache (search still works when stopped) | cache materialized into `mcp.json` (direct carries the schema), runner backfills the DB |
+| credential | `mcp.json` env / `!command`; OAuth lands in a file | OAuth goes into the keychain | **platform injection**: encrypted into the DB, agentd fetches on behalf and hands it to the worker via IPC, values never appear in platform files |
+| retry | resources retried once; **tool call is not retried** | same + backoff | same (circuit-breaks after 3 consecutive failures) |
+| long results | >20 KB cuts out the middle + the full text lands in a temp file | same | same (`/tmp/erix-mcp/`) |
+| dangerous tools | permission extension | built-in `approveTools` | P1: `hidden` fail-closed; the approval channel is P2 |
+| installing servers | `pi mcp add` + `/reload` | install by URL in conversation | only for admins (the release process); users can only install already-published entries |
 
-**不照搬**：install by URL（= 给用户任意代码执行 + 任意出网）、OAuth/keychain（容器里没有，且与「凭据只在平台」冲突）、
-session 启动全拉起（per-run worker + pi 实测 100 server = 7 GB）。
+**not copied over**: install by URL (= gives the user arbitrary code execution + arbitrary egress), OAuth/keychain (there is none in the container, and it conflicts with "credentials only on the platform"),
+launching all of them at session start (a per-run worker + pi measured 100 servers = 7 GB in practice).
 
 ## 14. 形态③ hub：调用面 / 授权判据 / 凭据载体 / 审计事件（issue #946 阶段 2a，portal 侧）
 
