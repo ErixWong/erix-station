@@ -1,6 +1,6 @@
-> **Language:** English · [简体中文](runner-integration.zh.md)
-
 # FDE in-container runner integration design
+
+> **Language:** English · [简体中文](runner-integration.zh.md)
 
 > Status: **design baseline; runner implemented** (for the deployment / implementation boundary see `runner/README.md`).
 > Basis: [`fde-platform.md`](fde-platform.md) (the main spec, referred to below as "Spec §x"), [`principles.md`](principles.md) (principles and hard constraints), [`../api/portal.md`](../api/portal.md) (API contract, referred to below as "portal.md §x"), [`../data/model.md`](../data/model.md) + [`../data/schema.sql`](../data/schema.sql) (data model, referred to below as "model.md §x"), and the upstream engine source [erix-agent](https://github.com/ErixWong/erix-agent) (runner's pin is **read live from the `erix-agent` field of `runner/package.json`**, read on 261204 = **0.36.0** (ticket 261204-01 raised the pin, ticket 261204-07 assigned the number; same source as the root `package.json`; 0.36.0 is a **purely additive release** (it adds the budget facts to the terminal `summarizer_failed`'s `error.details`), leaving the defaults and the event surface untouched); ⚠ **0.35.0 removed `createFileTools`'s `allowRead`/`allowWrite` (upstream #1051) and retired `searchText`** ⇒ this site's file tools from 0.35 onward **no longer install the upstream package directly**, but vendored the v0.34.0 implementation (**§1.4**); the v0.3.5 / v0.9.0 / v0.14.0 line numbers and design decisions retained in this document are all **historical anchors**, and store's current state is governed by §9 and `runner/lib/store.js`.
