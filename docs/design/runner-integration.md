@@ -293,23 +293,23 @@ Kept open continuously (initiated and held by the container, outbound); on disco
 - every internal request: portal validates the token → resolves the container → validates that the `:id` (run/approval) belongs to that container's user → the action is written to `audit_log` (`actor_id` is the container's owner; the key actions are approval creation / state convergence / heartbeat revocation responses and the like).
 - token leak handling: offboarding/revocation invalidates it at once (`401 token_revoked`); a rebuilt container gets a new token (§12).
 
-### 4.5 错误码与重试策略
+### 4.5 Error codes and retry policy
 
-internal 端点错误信封沿用 portal.md §1.1；下表为本通道特有 code：
+The internal endpoints reuse the error envelope of portal.md §1.1; the table below lists the codes specific to this channel:
 
-| HTTP | code | 含义 | agentd 处理 |
+| HTTP | code | Meaning | agentd handling |
 |---|---|---|---|
-| 401 | `token_invalid` / `token_revoked` | token 错/吊销 | 停领新任务；`token_revoked` 时按 `revoke` 流程退出 |
-| 403 | `run_ownership_mismatch` | run 不属本容器 | 记日志告警（视为 bug/攻击），不重试 |
-| 404 | `run_not_found` | run 不存在（已清理） | 停止相关上报，收敛本地状态 |
-| 409 | `run_terminal` | 向终态 run 写事件/state（checkpoint 已退役 #640） | 幂等命中：视为成功（`stored` 语义），不再重试 |
-| 409 | `lease_lost` | `X-Claim-Token` 失效（run 已被 re-claim）；心跳 U4 则以 run 级 `lease: lease_lost` 表达（非 HTTP 错误，§4.2） | 本地 abort 该 run 的 worker（若还在跑），丢弃缓冲与 spool |
-| ~~409~~ | ~~`checkpoint_stale`~~ | **已退役（#640）**：run snapshot 删除后不再产生 | 视为「本快照已过期」，**不重试**（以最新为准，§9.5） |
-| 400 | `validation_failed` | 载荷不合法（与公开端点统一 400，portal.md §9.13） | 不重试，记错误日志（视为 bug） |
-| 429 | `rate_limited` | portal 自我保护 | 遵循 `Retry-After` 退避 |
-| 5xx / 网络错误 | — | portal/DB 抖动 | **无限指数退避重试**（1s→2s→5s→10s→30s 封顶，抖动 ±20%）；事件缓冲走 §7.4 背压与 spool |
+| 401 | `token_invalid` / `token_revoked` | wrong token / revoked | stop claiming new tasks; on `token_revoked` exit via the `revoke` flow |
+| 403 | `run_ownership_mismatch` | the run does not belong to this container | log an alert (treated as a bug/attack); do not retry |
+| 404 | `run_not_found` | the run does not exist (already cleaned up) | stop the related reporting and converge the local state |
+| 409 | `run_terminal` | writing events/state to a terminal run (checkpoint retired, #640) | idempotent hit: treated as success (`stored` semantics); no further retry |
+| 409 | `lease_lost` | `X-Claim-Token` invalid (the run has been re-claimed); heartbeat U4 instead expresses it at run level as `lease: lease_lost` (not an HTTP error, §4.2) | abort that run's worker locally (if it is still running) and discard its buffer and spool |
+| ~~409~~ | ~~`checkpoint_stale`~~ | **retired (#640)**: no longer produced after run snapshots were deleted | treat it as "this snapshot is stale"; **do not retry** (the newest version wins, §9.5) |
+| 400 | `validation_failed` | payload invalid (unified with the public endpoints' 400, portal.md §9.13) | do not retry; log the error (treated as a bug) |
+| 429 | `rate_limited` | portal self-protection | honour the `Retry-After` backoff |
+| 5xx / network error | — | portal/DB jitter | **unbounded exponential-backoff retries** (1s→2s→5s→10s→30s capped, jitter ±20%); event buffering follows the backpressure and spool rules of §7.4 |
 
-> 补充 run 级错误码（`runs.error.code` 取值，经 U2 终态载荷上报、**非 HTTP code**）：`max_attempts_exceeded`（attempts 耗尽，portal 置终态，§6.4/§6.5）、`spool_full`（spool 写满且内存队列也满，worker 主动失败，§7.5）、`container_exited`（容器死亡且 attempts 耗尽后的终态标注）。这些码的展示口径见 portal.md §6.4。
+> Additional run-level error codes (values of `runs.error.code`, reported via the U2 terminal payload, **not HTTP codes**): `max_attempts_exceeded` (attempts exhausted, portal sets the terminal state, §6.4/§6.5), `spool_full` (the spool is full and the in-memory queue is full too, so the worker fails itself, §7.5), `container_exited` (the terminal annotation applied after the container died with attempts exhausted). The display rules for these codes are in portal.md §6.4.
 
 ---
 
