@@ -58,32 +58,32 @@
 | Admin | `DELETE /api/admin/fdes/:fdeName/git-credential?host=<host>` | Deletes a Git host credential |
 | Admin | `GET /api/admin/users` | User list (excludes password hash/TOTP seed) |
 | Admin | `POST /api/admin/users` | Creates a local FDE user |
-| 管理 | `PATCH /api/admin/users/:id` | 更新用户资料、角色、FDE 名称或状态 |
-| 管理 | `DELETE /api/admin/users/:id` | 停用用户；有 FDE 资源时异步下线（用户行永久保留） |
-| 管理 | `POST /api/admin/users/:id/offboarding/retry` | 重试失败的 FDE 下线任务 |
-| 管理 | `POST /api/admin/users/:id/onboard/retry` | 重试失败的 FDE **开户**任务：`{onboarding:{state,step,error,errorEn?,llm_binding?}}`。**只有「既不失败、也没有可重排的失败步骤」才是 `200` 原样回**：`state=running` ⇒ **`409 onboarding_running`**（`http.js:2195-2197`）；`state ∈ {done, awaiting_credential}` 但 `llm-binding` 步骤 `failed` ⇒ **照样重新排队**（`onboarding.js:317-320` 的 `hasFailedLlmBinding` 分支）。判定原文：`if (row.state !== 'failed' && !(hasFailedLlmBinding && ['done', 'awaiting_credential'].includes(row.state))) return onboardingStatus(row);` |
-| 管理 | `POST /api/admin/users/:id/reset-password` | 重置口令并强制重新登录 |
-| 管理 | `POST /api/admin/users/:id/totp-reset` | 清除 TOTP 绑定并强制重新登录 |
-| 管理 | `POST /api/admin/users/:id/totp-enroll` | 补绑/重绑 TOTP；新种子只在本次响应下发并强制重新登录 |
-| 管理 | `POST /api/admin/users/:login/tokens` | **签发 API 令牌**（#736，§2.13）：代 FDE 签，`{name, scopes?}`⇒`201`，明文**仅此一次**；非 admin⇒`403 insufficient_role`，重名⇒`409 token_name_taken`，非空 scopes⇒`400 scopes_unsupported`；**当前停用（`TOKEN_ROUTES_ENABLED=false`）⇒ 404**；§2.13 是启用后的条件契约 |
-| 管理 | `GET /api/admin/users/:login/tokens` | **列出令牌**（#736，§2.13）：`{tokens:[{id,name,scopes,created_at,last_used_at,revoked_at}]}`，**不返 hash**，含已吊销，按创建时间升序；**当前停用（`TOKEN_ROUTES_ENABLED=false`）⇒ 404**；§2.13 是启用后的条件契约 |
-| 管理 | `DELETE /api/admin/users/:login/tokens/:id` | **吊销令牌**（#736，§2.13）：幂等 `{status:"revoked", already_revoked}`；跨账号/查无⇒`404`；**当前停用（`TOKEN_ROUTES_ENABLED=false`）⇒ 404**；§2.13 是启用后的条件契约 |
-| 管理 | `GET /api/admin/mail/settings` | **邮件通道配置：读**（#449，§4.12）。**永不返回口令**：只给 `hasPassword` 布尔；无行（未配置）也回 `200` + 默认 DTO |
-| 管理 | `PUT /api/admin/mail/settings` | **邮件通道配置：写**（#449，§4.12）。口令**只写**：键缺席 = 不修改、`null`/`""` = 清除；落库后缓存**立刻**失效（不等 60s TTL） |
-| 管理 | `POST /api/admin/mail/test` | **用已保存的配置发一封测试信**（#449，§4.12）。未启用 ⇒ `409 mail_not_configured`；每管理员 5 次/小时 |
-| 管理 | `GET /api/admin/upload/settings` | **单文件上传上限：读**（#485 片 A，§4.15）。回的是**当前生效值** + **来源**（`db`/`env`/`default`）+ 允许区间；表不存在/读失败也回 `200`（不是 500）|
-| 管理 | `GET /api/admin/version` | **版本三格（「关于」面板）**（#586，§4.16）。只读：服务端 / 平台侧引擎 / 每台 FDE，三段各自标来源；不新增错误码 |
-| 管理 | `PUT /api/admin/upload/settings` | **单文件上传上限：写**（#485 片 A，§4.15）。`{maxFileBytes}` 必须是 `1 MiB`–`1 GiB` 的 JSON 整数，否则 `400 validation_failed` 且**不落库**；**下一次上传就生效**（无缓存 ⇒ 不需重启，也不需失效任何东西）|
-| 管理 | `GET /api/admin/prompts` | **平台提示词：读**（#596 片 A，§4.19）。三块（`~/AGENTS.md` 追加段 / 整段覆写 / 会话标题 system）的当前值 + 生效全文 + 字节预算 + 只读清单；**表不存在 / 读失败也回 `200`**（回落内置提示词，不是 500）|
-| 管理 | `PUT /api/admin/prompts/addendum` | **平台补充约定：写**（#596 片 A，§4.19）。`{text}`（`""` = 清空那一节）≤ 8192 字节，且**渲染后的整份 `~/AGENTS.md`** 必须 ≤ 16384 字节，否则 `400 validation_failed` 且**一条写语句都不发**；成功回完整 GET DTO + `materializeEnqueued` ⇒ **该工位下一次 run 生效** |
-| 管理 | `PUT /api/admin/prompts/agents-md` | **平台约定整段覆写：写**（#596 片 A，§4.19）。`{text}`（`""` = 恢复内置模板）≤ 16384 字节 + 同一条渲染闸；生效时机同上 |
-| 管理 | `PUT /api/admin/prompts/title-prompt` | **会话标题提示词：写**（#596 片 A，§4.19）。`{text}`（`""` = 用内置默认）≤ 2000 字节；**不涉物化**（`materializeEnqueued` 恒 `0`）⇒ **下一次改名就生效** |
-| 管理 | `GET /api/admin/prompts/effective-agents-md` | **按工位取「实际生效的那一份」：读**（#801，§4.19-5）。`?fde=<工位名>` ⇒ 同时给「盘上那份」与「按 DB 该有那份」两份账 + `matches` 三态；**零写零审计**，工位不存在 `404`、参数非法 `400` |
-| 管理 | `GET /api/admin/tls` | **证书现状：读**（#456，§4.13）。盘上证书元数据 + 覆盖判定 + 最近一次真机校验结果（**只读缓存，不主动连接**）+ 有无可回滚备份。无证书 ⇒ `200` + `configured:false` |
-| 管理 | `PUT /api/admin/tls` | **证书上传/更新**（#456，§4.13）。校验（PEM/配对/未过期/覆盖 adminHost/confirmDomains）→ 备份上一代 → 写盘（key 0600）→ 重写 `tls.yml`（触发 reload）→ 台账 → 审计。每管理员 10 次/小时 |
-| 管理 | `POST /api/admin/tls/inspect` | **解析但不落盘**（#456 M2，§4.13-3a）：`{certPem,keyPem?}` → 证书元数据 + `keyMatches` 三态 + 覆盖判定 + `warnings`。**零副作用**（不写盘/DB/审计、不动 `tlsLive`、不烧上传配额）；每管理员 120 次/小时 |
-| 管理 | `POST /api/admin/tls/verify` | **真机校验**（#456，§4.13）：连默认网关的 `TRAEFIK_ADMIN_PORT` + `servername=adminHost`，比 `fingerprint256` ⇒ `live`/`mismatch`/`unreachable`。每管理员 30 次/小时 |
-| 管理 | `POST /api/admin/tls/rollback` | **回滚到上一代**（#456，§4.13）。从 `certs/prev/` 还原 + 重写 `tls.yml` + 台账（`kind='rollback'`）+ 审计；无 prev ⇒ `404 tls_no_previous` |
+| Admin | `PATCH /api/admin/users/:id` | Updates a user's profile, role, FDE name, or status |
+| Admin | `DELETE /api/admin/users/:id` | Deactivates a user; when it has FDE resources, offboards asynchronously (the user row is kept permanently) |
+| Admin | `POST /api/admin/users/:id/offboarding/retry` | Retries a failed FDE offboarding task |
+| Admin | `POST /api/admin/users/:id/onboard/retry` | Retries a failed FDE **onboarding** task: `{onboarding:{state,step,error,errorEn?,llm_binding?}}`. **only when it "neither failed, nor has any rerunnable failed step" is `200` returned as-is**: `state=running` ⇒ **`409 onboarding_running`** (`http.js:2195-2197`); `state ∈ {done, awaiting_credential}` but the `llm-binding` step `failed` ⇒ **it is still re-queued** (the `hasFailedLlmBinding` branch of `onboarding.js:317-320`). The decision source: `if (row.state !== 'failed' && !(hasFailedLlmBinding && ['done', 'awaiting_credential'].includes(row.state))) return onboardingStatus(row);` |
+| Admin | `POST /api/admin/users/:id/reset-password` | Resets the password and forces re-login |
+| Admin | `POST /api/admin/users/:id/totp-reset` | Clears the TOTP binding and forces re-login |
+| Admin | `POST /api/admin/users/:id/totp-enroll` | Binds/re-binds TOTP; the new seed is delivered only in this response and forces re-login |
+| Admin | `POST /api/admin/users/:login/tokens` | **Issue an API token** (#736, §2.13): signs on behalf of an FDE, `{name, scopes?}`⇒`201`, the plaintext is shown **only this once**; non-admin⇒`403 insufficient_role`, duplicate name⇒`409 token_name_taken`, non-empty scopes⇒`400 scopes_unsupported`; **currently disabled (`TOKEN_ROUTES_ENABLED=false`) ⇒ 404**; §2.13 is the conditional contract once enabled |
+| Admin | `GET /api/admin/users/:login/tokens` | **List tokens** (#736, §2.13): `{tokens:[{id,name,scopes,created_at,last_used_at,revoked_at}]}`, **does not return the hash**, includes revoked ones, sorted by creation time ascending; **currently disabled (`TOKEN_ROUTES_ENABLED=false`) ⇒ 404**; §2.13 is the conditional contract once enabled |
+| Admin | `DELETE /api/admin/users/:login/tokens/:id` | **Revoke a token** (#736, §2.13): idempotent `{status:"revoked", already_revoked}`; cross-account/not found⇒`404`; **currently disabled (`TOKEN_ROUTES_ENABLED=false`) ⇒ 404**; §2.13 is the conditional contract once enabled |
+| Admin | `GET /api/admin/mail/settings` | **Mail channel configuration: read** (#449, §4.12). **never returns the password**: only gives a `hasPassword` boolean; with no row (not configured) it still returns `200` + the default DTO |
+| Admin | `PUT /api/admin/mail/settings` | **Mail channel configuration: write** (#449, §4.12). The password is **write-only**: a missing key = no change, `null`/`""` = clear; after persisting, the cache is invalidated **immediately** (does not wait for the 60s TTL) |
+| Admin | `POST /api/admin/mail/test` | **Sends one test email using the saved configuration** (#449, §4.12). When not enabled ⇒ `409 mail_not_configured`; 5 times per hour per admin |
+| Admin | `GET /api/admin/upload/settings` | **Single-file upload limit: read** (#485 slice A, §4.15). It returns the **currently effective value** + the **source** (`db`/`env`/`default`) + the allowed range; when the table does not exist / the read fails it still returns `200` (not 500)|
+| Admin | `GET /api/admin/version` | **the three version fields (the "About" panel)** (#586, §4.16). read-only: server side / platform-side engine / each FDE, the three sections each mark their source; no new error codes |
+| Admin | `PUT /api/admin/upload/settings` | **Single-file upload limit: write** (#485 slice A, §4.15). `{maxFileBytes}` must be a JSON integer between `1 MiB` and `1 GiB`, otherwise `400 validation_failed` and **nothing is persisted**; **the next upload takes effect** (no cache ⇒ no restart needed, and nothing needs to be invalidated)|
+| Admin | `GET /api/admin/prompts` | **Platform prompts: read** (#596 slice A, §4.19). The current value of the three blocks (the `~/AGENTS.md` addendum / full-section override / conversation-title system) + the effective full text + the byte budget + the read-only manifest; **when the table does not exist / the read fails it still returns `200`** (falls back to the built-in prompt, not 500)|
+| Admin | `PUT /api/admin/prompts/addendum` | **Platform addendum convention: write** (#596 slice A, §4.19). `{text}` (`""` = clear that section) ≤ 8192 bytes, and **the entire rendered `~/AGENTS.md`** must be ≤ 16384 bytes, otherwise `400 validation_failed` and **not a single write statement is issued**; on success returns the full GET DTO + `materializeEnqueued` ⇒ **takes effect on that workstation's next run** |
+| Admin | `PUT /api/admin/prompts/agents-md` | **Platform convention full-section override: write** (#596 slice A, §4.19). `{text}` (`""` = restore the built-in template) ≤ 16384 bytes + the same rendering gate; effective timing same as above |
+| Admin | `PUT /api/admin/prompts/title-prompt` | **Conversation title prompt: write** (#596 slice A, §4.19). `{text}` (`""` = use the built-in default) ≤ 2000 bytes; **no materialization involved** (`materializeEnqueued` is always `0`) ⇒ **takes effect on the next rename** |
+| Admin | `GET /api/admin/prompts/effective-agents-md` | **Fetch "the actually effective one" per workstation: read** (#801, §4.19-5). `?fde=<workstation name>` ⇒ gives both "the one on disk" and "the one the DB says should be there", two ledgers + a `matches` tri-state; **zero writes, zero audit**, workstation not found `404`, invalid parameter `400` |
+| Admin | `GET /api/admin/tls` | **Certificate current state: read** (#456, §4.13). The on-disk certificate metadata + the coverage determination + the most recent verified-against-a-real-deployment result (**read-only cache, does not connect actively**) + whether a rollback backup exists. No certificate ⇒ `200` + `configured:false` |
+| Admin | `PUT /api/admin/tls` | **Certificate upload/update** (#456, §4.13). Validation (PEM/key-pairing/not-expired/covers adminHost/confirmDomains) → back up the previous generation → write to disk (key 0600) → rewrite `tls.yml` (triggers reload) → the ledger → the audit log. 10 times per hour per admin |
+| Admin | `POST /api/admin/tls/inspect` | **Parse but do not persist** (#456 M2, §4.13-3a): `{certPem,keyPem?}` → certificate metadata + a `keyMatches` tri-state + the coverage determination + `warnings`. **zero side effects** (no disk/DB/audit writes, does not touch `tlsLive`, does not burn the upload quota); 120 times per hour per admin |
+| Admin | `POST /api/admin/tls/verify` | **verified against a real deployment** (#456, §4.13): connects to the default gateway's `TRAEFIK_ADMIN_PORT` + `servername=adminHost`, compares `fingerprint256` ⇒ `live`/`mismatch`/`unreachable`. 30 times per hour per admin |
+| Admin | `POST /api/admin/tls/rollback` | **roll back to the previous generation** (#456, §4.13). Restore from `certs/prev/` + rewrite `tls.yml` + the ledger (`kind='rollback'`) + the audit log; no prev ⇒ `404 tls_no_previous` |
 | 会话 | `GET /api/sessions` | 会话列表 |
 | 会话 | `POST /api/sessions` | 创建会话 |
 | 会话 | `GET /api/sessions/:id` | 会话详情（含消息历史 + `last_seq`） |
