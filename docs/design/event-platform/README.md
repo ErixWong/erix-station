@@ -95,24 +95,24 @@ Three reasons, none of them "too many files":
 8. **When the number of customers = 1, its value is not reckoned by the market, but by "how many hours it redeems you out of eight thousand lines of ceremony".**
    this criterion is falsifiable and can be verified in the first week. **[unverified]** —— this is exactly what Proposition 5 is meant to measure.
 
-## 6. 与既有文档的关系
+## 6. Relationship with the existing documents
 
-| 既有文档 | 与本目录的关系 |
+| Existing document | Relationship with this directory |
 |---|---|
-| [`../fde-platform.md`](../fde-platform.md) | **station 的主规格**。本目录不修改它，只引用它的事实（容器/网络/边缘/身份/钱） |
-| [`../principles.md`](../principles.md) | 推导未覆盖场景时仍以它为准；本目录若与它冲突，以它为准并提 issue |
-| [`../conversation-state.md`](../conversation-state.md) | 会话/run/账本三层的现状。本平台的「工作项」**不是**会话 |
-| [`../security-posture-2026-11-05.md`](../security-posture-2026-11-05.md) | 风险清单 R1–R9 / 方案 S1–S6。本平台**不得引入新的凭据暴露面** |
-| [`../../ops/transcript-ledger-inspection.md`](../../ops/transcript-ledger-inspection.md) | 账本形状巡检手册，是本平台「机械源」的第一批真实用例 |
-| [`../../../AGENTS.md`](../../../AGENTS.md) | 最有价值的需求文档：每一节人工仪式都是本平台的候选用例 |
+| [`../fde-platform.md`](../fde-platform.md) | **station's main specification**. This directory does not modify it; it only references its facts (container / network / edge / identity / money) |
+| [`../principles.md`](../principles.md) | when a scenario the derivation does not cover arises, it still takes precedence; if this directory conflicts with it, it takes precedence and you file an issue |
+| [`../conversation-state.md`](../conversation-state.md) | the current state of the three layers: session / run / ledger. This platform's "work item" is **not** a session |
+| [`../security-posture-2026-11-05.md`](../security-posture-2026-11-05.md) | the risk list R1–R9 / the plans S1–S6. This platform **must not introduce a new credential-exposure surface** |
+| [`../../ops/transcript-ledger-inspection.md`](../../ops/transcript-ledger-inspection.md) | the ledger-shape inspection handbook; the first batch of real use cases of this platform's "mechanical source" |
+| [`../../../AGENTS.md`](../../../AGENTS.md) | the most valuable requirements document: every section of manual ritual is a candidate use case for this platform |
 
-## 7. 代号
+## 7. Codename
 
-**锯脂鲤**（Serrasalmidae，食人鱼）。取三条性质：**群体捕食**（小 run + 多条规则，不是一个大 agent）、
-**只咬有的东西**（判据驱动，不做规划）、**离开水就死**（离开牢笼/容器它什么都不是）。
+**锯脂鲤** (Serrasalmidae, piranha). Take three properties: **pack predation** (small run + many rules, not one big agent),
+**bites only what is there** (criterion-driven, does not plan), **dies out of water** (out of the cage / container it is nothing).
 
-额外理由：食人鱼最著名的负面联想是「**失控的群体**」—— 那正好是本平台最怕的失败模式
-（回环、成本失控、涌现出没人预料的组合）。**一个把自家失败模式写进名字的代号是诚实的代号。**
+Extra reason: the piranha's most famous negative association is "**the pack out of control**" —— that is precisely the failure mode this platform fears most
+(a feedback loop, runaway cost, combinations no one anticipated emerging). **A codename that writes its own failure mode into its name is an honest codename.**
 
-⚠ **只作内部代号。** 对外产品名需另起：`Piranha` 在英文世界已被占满（Piranha CMS / AWS Piranha /
-Piranha Games），且对企业客户有「一群失控的东西在咬我的系统」的联想。
+⚠ **Internal codename only.** The external product name needs a fresh one: `Piranha` is already fully taken in the English world (Piranha CMS / AWS Piranha /
+Piranha Games), and for enterprise customers it carries the association of "a pack of out-of-control things biting my system".
