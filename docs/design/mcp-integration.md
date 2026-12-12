@@ -207,7 +207,7 @@ the "local fallback" is written in the skill/client code (`context?.secrets?.X ?
 | mcp | `http` | `header` (**only**) |
 
 `secret` extra rule: must not be `context`. Any combination not in the table ⇒ `400 capability_slot_invalid` (`details` carries
-`{transport, inject}). This way a configuration like "stdio yet header" is rejected at publish time, not dragged to runtime to be discovered.
+``{transport, inject}`). This way a configuration like "stdio yet header" is rejected at publish time, not dragged to runtime to be discovered.
 
 ### 4.3 The observable difference of the two knobs (v1's dead configuration problem)
 
@@ -266,12 +266,12 @@ writing to a persistent directory outside the package (`~/.erix/`, `/var/`, `/sr
 }
 ```
 
-- **只取 `state='published'` 且该 FDE `install.enabled=true` 的条目**（三处都判：物化、内部通道、执行入口）。
-- `exposure='hidden'` **整条不出现**。
-- 按 `name` 升序，逐字节确定；无安装 ⇒ `{"version":1,"servers":[]}`；root:root 0644。
-- **秘密扫描用例**（`user-space.md` §4.1.2）：`materializer.test.js` 断言文件里不出现值形状。
+- **take only the entries with `state='published'` and this FDE's `install.enabled=true`** (checked in three places: materialization, internal channel, execution entry).
+- `exposure='hidden'` **the whole entry does not appear**.
+- ascending by `name`, byte-deterministic; no install ⇒ `{"version":1,"servers":[]}`; root:root 0644.
+- **secret-scan use case** (`user-space.md` §4.1.2): `materializer.test.js` asserts that no value shape appears in the file.
 
-### 5.2 `~/.erix/capabilities.json` 增加 `mcp` 段
+### 5.2 `~/.erix/capabilities.json` add an `mcp` section
 
 ```json
 { "version": 1,
@@ -279,16 +279,16 @@ writing to a persistent directory outside the package (`~/.erix/`, `/var/`, `/sr
   "mcp": [ { "name": "github", "description": "GitHub 仓库与 PR 操作", "exposure": "deferred", "tool_count": 2 } ] }
 ```
 
-- **只放 name / description / exposure / tool_count**，**不放工具名**（工具名进上下文就是几百 token；
-  工具清单在 `mcp.json` 里，runner 读得到）。
-- 与 skills 段**共享 4 KiB 上限**：先渲染 skills（原行为不变），剩余预算给 mcp 段；mcp 段超预算则按 name
-  截尾并写「（还有 N 个 server 未列出）」。**skills 段永不被 mcp 挤掉**（P0 行为不回退）。
+- **only put name / description / exposure / tool_count**, **do not put tool names** (tool names in the context would be hundreds of tokens;
+  the tool list is in `mcp.json`, which the runner can read).
+- shares the **4 KiB cap** with the skills section: render skills first (original behavior unchanged), give the remaining budget to the mcp section; if the mcp section exceeds the budget, by name
+  truncate the tail and write "(N more servers not listed)". **the skills section is never squeezed out by mcp** (P0 behavior does not regress).
 
 ---
 
-## 6. runner 侧实现
+## 6. runner-side implementation
 
-### 6.1 取值通道：**worker 不持 token，由 agentd 代取**
+### 6.1 The value-fetch channel: **the worker holds no token; agentd fetches on its behalf**
 
 事实（审计核实）：`runner/agentd.js:1089-1102` 的 `buildWorkerEnv` **删除** `ERIX_STATION_TOKEN`；
 per-container token 只属于 agentd。⇒ v1 的「worker 直调 `/api/internal/*`」**做不出来**。
