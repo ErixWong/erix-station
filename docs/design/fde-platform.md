@@ -553,24 +553,24 @@ hostname := <fde> "-p-" <portLabel> "." <BASE_DOMAIN>   -- #57: <BASE_DOMAIN> is
 
 ---
 
-## 9. 数据模型
+## 9. Data model
 
-### 9.1 表清单（草案）
+### 9.1 Table list (draft)
 
-> **表结构以 [`schema.sql`](../data/schema.sql) + [`model.md`](../data/model.md) 为唯一事实来源**（可执行 DDL，`psql -f` 空库可实测）。本节不再维护内联草图表清单——历史草案遗漏了新表与 `client_event_id`、且 checkpoint 的 `seq` 口径过时，直接引用以消歧。
+> **The table structures take [`schema.sql`](../data/schema.sql) + [`model.md`](../data/model.md) as the single source of truth** (executable DDL, measured to run against an empty database with `psql -f`). This section no longer maintains an inline draft table list — the historical drafts left out new tables and `client_event_id`, and the checkpoint `seq` rule was outdated, so we reference them directly to remove the ambiguity.
 >
-> 表分组一览（写入方 / 状态机 / 三份数据边界见 model.md §0/§2/§3）：
-> - 账号与认证：`users` / `login_sessions` / `api_tokens`
-> - 容器与项目：`containers` / `projects`
-> - 会话与对话：`chat_sessions` / `runs` / `messages`
-> - 端口分配与路由：`port_allocations` / `route_outbox` / `route_revisions`
-> - 引擎持久化：`transcript_rounds` / `transcript_recovery_rows` / `run_events`（含 `client_event_id`）
->   （~~每 run 单行那张快照表~~ 已随 issue #640 由迁移 `0041` 撤：erix-agent 0.33.0 起没有 run snapshot）
-> - 工具与审批：`tool_calls` / `tool_outputs` / `judge_decisions` / `approvals` / `artifacts`
-> - 用量与审计：`usage_ledger` / `audit_log`
-> - 任务队列：`run_queue`（含租约字段）
-> - 网络与 IPAM：`fde_networks`
-> - LLM 网关绑定：`fde_llm_bindings`
+> Tables grouped at a glance (for the writers / state machines / the boundaries between the three kinds of data see model.md §0/§2/§3):
+> - Accounts and authentication: `users` / `login_sessions` / `api_tokens`
+> - Containers and projects: `containers` / `projects`
+> - Sessions and conversations: `chat_sessions` / `runs` / `messages`
+> - Port allocation and routing: `port_allocations` / `route_outbox` / `route_revisions`
+> - Engine persistence: `transcript_rounds` / `transcript_recovery_rows` / `run_events` (includes `client_event_id`)
+>   (~~that single-row-per-run snapshot table~~ was removed by migration `0041` along with issue #640: since erix-agent 0.33.0 there is no run snapshot)
+> - Tools and approvals: `tool_calls` / `tool_outputs` / `judge_decisions` / `approvals` / `artifacts`
+> - Usage and audit: `usage_ledger` / `audit_log`
+> - Task queue: `run_queue` (includes the lease fields)
+> - Networking and IPAM: `fde_networks`
+> - LLM gateway bindings: `fde_llm_bindings`
 
 ### 9.2 三份数据不可混（重要）
 
