@@ -257,30 +257,30 @@ Following pi's `parseJudgeVerdict` (`coach-core.js:132`): scan from the back for
 ⚠ Do not reuse the macro review's "first-line verdict" (`VERDICT_LINE_RE` at `macro-review.js:32`): that is **first line**, a Chinese word list, four-tier semantics;
 what the coach wants is **last line + three tiers**. The two shapes differ; merging them would create "one regex, two semantics".
 
-### 5.4 为什么判官在 portal 侧，而不是容器内只读 run
+### 5.4 Why the judge is on the portal side, not a read-only run inside the container
 
-| | portal 侧一次 chat 调用 | 容器内只读审查 run（照 `macro-dispatcher.js:269`） |
+| | one chat call on the portal side | a read-only review run inside the container (following `macro-dispatcher.js:269`) |
 |---|---|---|
-| 成本 | 一次小调用（~2k in / 200 out） | 一个完整 run：容器往返 + 上下文装配 + 最多 N 轮 |
-| 延迟 | 秒级 | 十几秒起，且占容器 capacity 的一个槽（默认 2） |
-| 证据 | 平台自己采集（§5.1）—— 判官只看事实，不自己跑工具 | 判官能自己跑 git / 读文件，证据更全 |
-| 可控性 | 证据包可枚举、可单测（注入假 provider） | 判官行为不可枚举，只能真机验 |
+| cost | one small call (~2k in / 200 out) | a full run: container round-trip + context assembly + up to N rounds |
+| latency | seconds | starts at ten-plus seconds, and takes one slot of the container's capacity (default 2) |
+| evidence | the platform collects it itself (§5.1) —— the judge only sees facts, does not run tools itself | the judge can run git / read files itself, evidence is fuller |
+| controllability | the evidence bundle is enumerable, unit-testable (inject a fake provider) | the judge's behavior is not enumerable, only verifiable on a real machine |
 
-**选 portal 侧**：coach 每 20 分钟一拍，用完整 run 判一次是本末倒置；而"判官能自己跑工具"这条收益在
-`macro-review`（那里判的是"改动是否属实"）才是必要的，教练判的是"还有没有活"。**留一个可注入的 `judge()` 缝**：
-以后要换成审查 run，只换实现，不动循环与状态机。
+**Choose the portal side**: the coach ticks every 20 minutes; using a full run to make one verdict puts the cart before the horse; and the benefit "the judge can run tools itself" is only necessary in
+`macro-review` (there it judges "whether the change is factual"); what the coach judges is "is there still work". **Keep an injectable `judge()` seam**:
+To switch to a review run later, change only the implementation, not the loop or the state machine.
 
-### 5.5 失败处理（不降级、不静默、有界重试）
+### 5.5 Failure handling (no downgrade, no silencing, a bounded retry)
 
-| 失败 | 处置 |
+| failure | disposition |
 |---|---|
-| 无 LLM 绑定（`resolveTitleLlmProvider` 返回 `null`） | `last_error='no_llm_binding'`、`fail_count++`，不投；**连续 2 次 ⇒ 自动关**（`disabled_reason='degraded'`）+ 通知 |
-| 网关不可达 / 超时 / 非 2xx | 同上（`last_error` 记**错误码**，不记上游原文：可能含密钥回显） |
-| 判官输出不合协议（`verdict=null`） | `last_verdict='unclassified'`、`fail_count++`，**不投**（不猜 CONTINUE 去盲催）；连续 2 次 ⇒ 关 + 通知 |
-| 投递时 409 `run_in_progress` | 正常竞态（用户刚发了一条）⇒ 本拍静默跳过，**不计失败**、不投 |
-| 投递时 409 `no_active_container` / 其它投递错误 | `fail_count++` + `last_error`；连续 2 次 ⇒ 关 + 通知（§4.2 ④ 已在候选层挡掉大部分） |
+| no LLM binding (`resolveTitleLlmProvider` returns `null`) | `last_error='no_llm_binding'`, `fail_count++`, do not post; **2 in a row ⇒ auto-off** (`disabled_reason='degraded'`) + notify |
+| gateway unreachable / timeout / non-2xx | same as above (`last_error` records the **error code**, not the upstream raw text: it may contain a key echo) |
+| the judge's output does not fit the protocol (`verdict=null`) | `last_verdict='unclassified'`, `fail_count++`, **do not post** (do not guess CONTINUE and nag blindly); 2 in a row ⇒ off + notify |
+| 409 `run_in_progress` on delivery | a normal race (the user just sent one) ⇒ this tick skips silently, **not counted as a failure**, do not post |
+| 409 `no_active_container` on delivery / other delivery errors | `fail_count++` + `last_error`; 2 in a row ⇒ off + notify (§4.2 ④ already blocks most of it at the candidate layer) |
 
-**失败也要退避**（§4.2）：`fail_count` 让下一次尝试的间隔翻倍（封顶 4×），所以"绑定坏了"不会变成每 60 秒烧一次判定。
+**Failure must also back off** (§4.2): `fail_count` doubles the next attempt's interval (capped at 4×), so "a broken binding" does not turn into burning a verdict every 60 seconds.
 
 ---
 
