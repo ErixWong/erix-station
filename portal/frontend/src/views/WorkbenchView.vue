@@ -414,7 +414,11 @@ function onFoldNodeClick(index: number): void {
 <template>
   <!-- 拖拽期间 select-none 防选中文本 -->
   <div class="h-screen flex flex-col bg-white" :class="sidebar.dragging.value && 'select-none'">
-    <header class="flex items-center gap-3 border-b border-black/10 px-3 py-2">
+    <!-- #1045：窄视口允许换行。顶栏有 9 项固定宽度内容（导航/标题/目录徽标/git 灯/账号/额度/教练/语言/登出），`flex` 不换行时真机实测 600px 溢出 58px、480px 溢出 178px。
+         换行是唯一「不丢信息 + 不动 DOM 顺序」的解法（`header > button` 序列被多处断言，登出必须最后一颗）：
+         实测 480/600 两档溢出归零，9 项全部仍可见。
+         ⚠ 不要用 `overflow-hidden` 裁：那只是把内容切掉，用户看不到目录名/git 灯/模型名。 -->
+    <header class="flex items-center gap-3 border-b border-black/10 px-3 py-2 max-md:flex-wrap max-md:gap-y-1">
       <button
         class="rounded-md border border-black/20 text-sm px-2.5 py-1 hover:bg-black/5 md:hidden"
         :aria-label="t('workbench.openNavigation')"
