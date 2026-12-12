@@ -3103,7 +3103,9 @@ async function handleAdminApi(req, res, ctx, url) {
       // `INSERT INTO containers`）在判定之前就已提交 ⇒ 它们可能已落库。那是任何 onboardFde 失败
       // 都有的既有形状（不是 last_admin 特有），残留由对账循环收敛。错误码与 `updateUser`/`deleteUser` 同码。
       if (err?.code === 'last_admin') {
-        throw new HttpError(err.httpStatus ?? 409, 'last_admin', String(err.message ?? err), { details: err.details });
+        // issue #1031 第 4 片：`admin.js` 抛的 `last_admin` 自带英文对，这里重新包成 `HttpError` 时
+        // 必须把 `err.en` 透传下去，否则 `locale=en` 的管理员会拿到中文（message / code / details 一字不动）。
+        throw new HttpError(err.httpStatus ?? 409, 'last_admin', String(err.message ?? err), { details: err.details, en: err.en });
       }
       // 对账循环仍在后台跑，失败不致命——把原因回给 admin（无敏感信息）。
       throw new HttpError(500, 'provision_failed', String(err?.message ?? err));

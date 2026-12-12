@@ -97,8 +97,8 @@ export function validateKindParams(kind, params) {
       if (rule.values && !rule.values.includes(value)) {
         throw new MacroError('validation_failed', `${key} 只能是 ${rule.values.join('/')}`, { details: where, en: `${key} can only be one of ${rule.values.join('/')}` });
       }
-      if (rule.min !== undefined && value < rule.min) throw new MacroError('validation_failed', `${key} < ${rule.min}`, { details: where });
-      if (rule.max !== undefined && value > rule.max) throw new MacroError('validation_failed', `${key} > ${rule.max}`, { details: where });
+      if (rule.min !== undefined && value < rule.min) throw new MacroError('validation_failed', `${key} 不能小于 ${rule.min}`, { details: where, en: `${key} < ${rule.min}` });
+      if (rule.max !== undefined && value > rule.max) throw new MacroError('validation_failed', `${key} 不能大于 ${rule.max}`, { details: where, en: `${key} > ${rule.max}` });
     } else if (rule.type === 'duration') {
       if (typeof value !== 'string' || !DURATION_RE.test(value)) {
         throw new MacroError('validation_failed', `${key} 必须是 Ns/Nm/Nh 形态`, { details: where, en: `${key} must be in the form Ns/Nm/Nh` });

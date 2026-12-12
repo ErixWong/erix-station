@@ -1,0 +1,259 @@
+// 单测：issue #1031 第 4 片——**管理面**错误文案的「中文原文 + 英文对」从 **HTTP 面** 钉住。
+// 仿 `market-delegation-messages-i18n.test.js`（S2-G）的起服务与两腿写法：
+//   · `Cookie: <session>; locale=en` ⇒ `error.message` **逐字**等于抛点新增 `en` 透出的英文；
+//   · 不带 locale cookie ⇒ **逐字**等于中文原文（`Error.message` 是日志与既有断言的依赖，不许动）。
+// 两腿另钉：`code` / HTTP 状态码 / 错误体键集合逐字相同，`en` 不许外泄进响应。
+//
+// 覆盖的抛点（本片改的管理面文案里能从 HTTP 命中的全部）：
+//   `llm.js`：`:1462` GET /api/admin/fdes/:fde/llm、`:1605` 与 `:1648` budget/usage 的 FDE 不存在、
+//     `:1608` budget 的「没有生效的 LiteLLM 绑定」。
+//   `delegation.js`：`:401` 会话形状非法、`:414` 父 run 不属该会话、`:602` 名册缺件、`:617` 账本缺件。
+// 命不中 HTTP 的两处（`admin.js` 自助改密的 `unauthorized` 两条）在文件末尾以直调钉 `en` 与 `httpStatus`。
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { createServer } from '../src/http.js';
+import { cookieSettings } from '../src/config.js';
+import * as auth from '../src/auth.js';
+import * as delegation from '../src/delegation.js';
+import * as admin from '../src/admin.js';
+import { FakePool } from './fake-pool.js';
+
+const SELF_UID = process.getuid?.() ?? 1000;
+const SELF_GID = process.getgid?.() ?? 1000;
+
+const ADMIN = {
+  id: 'a0000000-0000-4000-8000-00000000000a', login: 'root', display_name: 'Root',
+  role: 'admin', fde_name: 'alice', auth_source: 'local', status: 'active',
+};
+const ADMIN_TOKEN = 'tok-1031d-admin';
+
+const SESSION_A = '10000000-0000-4000-8000-00000000000a';
+const SESSION_GONE = '10000000-0000-4000-8000-00000000000z';
+const PARENT_RUN = '20000000-0000-4000-8000-00000000000a';
+const RUN_NOT_IN_SESSION = '20000000-0000-4000-8000-00000000000b';
+const CHILD = 'sub-30000000-0000-4000-8000-00000000000c';
+/** `FdePool` 的父 run 行：`runId` 归属会话 `SESSION_A`。 */
+const PARENT_RUN_ROW = { id: PARENT_RUN, session_id: SESSION_A, status: 'running' };
+
+async function hit(base, { method = 'GET', p, cookie, ct = 'application/json', body }) {
+  const headers = {};
+  if (ct) headers['content-type'] = ct;
+  if (cookie) headers['cookie'] = cookie;
+  const payload = body === undefined ? undefined : (typeof body === 'string' ? body : JSON.stringify(body));
+  const res = await fetch(base + p, { method, headers, body: payload });
+  const text = await res.text();
+  let json = null;
+  try { json = JSON.parse(text); } catch { /* 非 JSON：留 null */ }
+  return { status: res.status, error: json?.error };
+}
+
+/** 两腿：`locale=en` 出英文、缺省出中文；其余（码、状态、错误体键集合）逐字相同。 */
+async function twoLeg(s, req, { code, enMsg, zhMsg, http }) {
+  const en = await hit(s.base, { ...req, cookie: `${req.cookie}; locale=en` });
+  assert.ok(en.error, `en 腿应返回错误信封：${req.method} ${req.p}`);
+  assert.equal(en.status, http, `en 腿 httpStatus 语义变了：${req.p}`);
+  assert.equal(en.error.code, code, `en 腿 code 不符：${req.p}`);
+  assert.equal(en.error.message, enMsg, `en 腿文案不符：${req.p}`);
+  assert.ok(!('en' in en.error), `en 不得出现在错误体（en 腿）：${req.p}`);
+
+  const zh = await hit(s.base, { ...req });
+  assert.ok(zh.error, `缺省腿应返回错误信封：${req.method} ${req.p}`);
+  assert.equal(zh.status, http, `缺省腿 httpStatus 语义变了：${req.p}`);
+  assert.equal(zh.error.code, code, `缺省腿 code 不符：${req.p}`);
+  assert.equal(zh.error.message, zhMsg, `缺省腿文案不符：${req.p}`);
+  assert.ok(!('en' in zh.error), `en 不得出现在错误体（缺省腿）：${req.p}`);
+
+  assert.deepEqual(Object.keys(en.error).sort(), Object.keys(zh.error).sort(),
+    `两腿错误体键集合不同：${req.p}`);
+  return { en, zh };
+}
+
+function baseConfig(userspace) {
+  return {
+    cookie: cookieSettings('dev-1031d', 604800),
+    sessionTtlSeconds: 604800,
+    sessionRenewIntervalSeconds: 3600,
+    loginRateLimit: { maxFailures: 100, windowMs: 60_000, blockMs: 60_000, maxEntries: 10000 },
+    totpRateLimit: { maxFailures: 100, windowMs: 60_000, blockMs: 60_000, perTokenMaxFailures: 100, maxEntries: 10000 },
+    kdfConcurrency: 2, kdfQueueLimit: 100, kdfQueueTimeoutMs: 30000,
+    maxLoginLength: 128, maxPasswordLength: 256,
+    totp: { issuer: 'erix-station-test', digits: 6, period: 30, window: 1 },
+    dockerHost: 'tcp://127.0.0.1:1',
+    staticDir: fs.mkdtempSync(path.join(os.tmpdir(), 'station-1031d-static-')),
+    userSpaceRoot: userspace, fdeUid: SELF_UID, fdeGid: SELF_GID, fileUploadMaxBytes: 32 * 1024 * 1024,
+    traefikDynamicDir: fs.mkdtempSync(path.join(os.tmpdir(), 'station-1031d-tls-')),
+  };
+}
+
+/**
+ * `FdePool`：认两条本单要用的查询——
+ *   · `SELECT id FROM users WHERE fde_name = $1 …`（`llm.js` 的 FDE 查找）：`alice` 给一行、别的给空；
+ *   · 委派那三条（属主会话 / 会话×users×runs join / `fde_name` 回查）——拄自
+ *     `market-delegation-messages-i18n.test.js` 的 `DelegationPool`，否则会被 `fetchSession` 的 404 先接住。
+ * 其余回落 `FakePool`（未识别 SELECT ⇒ 空行 ⇒ 「配置不存在」等分支）。
+ */
+class FdePool extends FakePool {
+  constructor({ runs = [] } = {}) {
+    super({ users: [ADMIN] });
+    this.chatSessions = [{ id: SESSION_A, user_id: ADMIN.id, status: 'active' }];
+    this.runs = runs; // [{ id, session_id, status }]
+    this.sessions.push({
+      id: 'ls-admin', user_id: ADMIN.id, token_hash: auth.hashToken(ADMIN_TOKEN),
+      created_at: new Date(), expires_at: new Date(Date.now() + 86_400_000), last_seen_at: new Date(), revoked_at: null,
+    });
+  }
+
+  async query(sql, params = []) {
+    const s = sql.replace(/\s+/g, ' ').trim();
+    if (s.startsWith('SELECT id FROM users WHERE fde_name = $1')) {
+      return { rows: params[0] === ADMIN.fde_name ? [{ id: ADMIN.id }] : [] };
+    }
+    // 委派：会话×users×runs 的 join（`delegation.js#resolveScopeWithRunStatus`）。
+    if (s.includes('AS run_status')) {
+      const sess = this.chatSessions.find((x) => x.id === params[0]);
+      if (!sess) return { rows: [] };
+      const run = params[1] == null ? null : this.runs.find((r) => r.id === params[1] && r.session_id === sess.id);
+      return {
+        rows: [{
+          id: sess.id, user_id: sess.user_id, status: sess.status, fde_name: ADMIN.fde_name,
+          run_id: run ? run.id : null, run_status: run ? run.status : null,
+        }],
+      };
+    }
+    // 委派：属主校验（`delegation.js` 直接复用 `sessions.js#fetchSession`）。
+    if (s.includes('FROM chat_sessions s')) {
+      const row = this.chatSessions.find((x) => x.id === params[0]);
+      return { rows: row ? [{ ...row, project_id: null, cwd: '~/projects/p', title: '', title_source: 'auto', model: null, last_seq: 0 }] : [] };
+    }
+    if (s.includes('fde_name FROM users')) {
+      return { rows: [{ fde_name: ADMIN.fde_name }] };
+    }
+    // 委派：父 run 归属（`delegation.js#resolveScope`）——不补这条会被它的 404（无 details）先接住。
+    if (s.includes('FROM runs WHERE id = $1 AND session_id = $2')) {
+      return { rows: this.runs.some((r) => r.id === params[0] && r.session_id === params[1]) ? [{ '?column?': 1 }] : [] };
+    }
+    return super.query(sql, params);
+  }
+}
+
+async function startServer({ runs } = {}) {
+  const userspace = fs.mkdtempSync(path.join(os.tmpdir(), 'station-1031d-space-'));
+  const config = baseConfig(userspace);
+  const server = createServer({
+    pool: new FdePool({ runs }), config, docker: null, llmGateway: null,
+    log: { error: () => {}, warn: () => {}, log: () => {}, debug: () => {} },
+  });
+  await new Promise((res) => server.listen(0, '127.0.0.1', res));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  return {
+    base,
+    adminCookie: `${config.cookie.name}=${ADMIN_TOKEN}`,
+    userspace,
+    close: () => new Promise((res) => server.close(res))
+      .finally(() => fs.rmSync(userspace, { recursive: true, force: true })),
+  };
+}
+
+// ── `llm.js`（管理面 LLM 端点）─────────────────────────────────────────────────
+
+test('#1031·LLM·FDE 不存在（GET /api/admin/fdes/:fde/llm → 404，llm.js:1462）', async () => {
+  const s = await startServer();
+  try {
+    await twoLeg(s, { p: '/api/admin/fdes/ghost/llm', cookie: s.adminCookie, ct: null }, {
+      code: 'not_found', http: 404, enMsg: 'not found', zhMsg: '不存在',
+    });
+  } finally { await s.close(); }
+});
+
+test('#1031·LLM·FDE 不存在（GET …/llm/budget 与 …/llm/usage → 404，llm.js:1605/1648）', async () => {
+  const s = await startServer();
+  try {
+    await twoLeg(s, { p: '/api/admin/fdes/ghost/llm/budget', cookie: s.adminCookie, ct: null }, {
+      code: 'not_found', http: 404, enMsg: 'not found', zhMsg: '不存在',
+    });
+    await twoLeg(s, { p: '/api/admin/fdes/ghost/llm/usage?days=30', cookie: s.adminCookie, ct: null }, {
+      code: 'not_found', http: 404, enMsg: 'not found', zhMsg: '不存在',
+    });
+  } finally { await s.close(); }
+});
+
+test('#1031·LLM·无生效绑定（GET /api/admin/fdes/alice/llm/budget → 404，llm.js:1608）', async () => {
+  const s = await startServer();
+  try {
+    await twoLeg(s, { p: '/api/admin/fdes/alice/llm/budget', cookie: s.adminCookie, ct: null }, {
+      code: 'not_found', http: 404, enMsg: 'no active litellm binding', zhMsg: '没有生效的 LiteLLM 绑定',
+    });
+  } finally { await s.close(); }
+});
+
+// ── `delegation.js`（子 run 名册与账本）───────────────────────────────────────
+
+test('#1031·委派·会话不存在（形状非法 / 会话查不到 → 404，delegation.js:401 与 http.js#decodeUuid、sessions.js#fetchSession 同口径）', async () => {
+  const s = await startServer();
+  try {
+    await twoLeg(s, {
+      p: `/api/sessions/not-a-uuid/delegates?runId=${PARENT_RUN}`, cookie: s.adminCookie, ct: null,
+    }, { code: 'not_found', http: 404, enMsg: 'session not found', zhMsg: '会话不存在' });
+    await twoLeg(s, {
+      p: `/api/sessions/${SESSION_GONE}/delegates?runId=${PARENT_RUN}`, cookie: s.adminCookie, ct: null,
+    }, { code: 'not_found', http: 404, enMsg: 'session not found', zhMsg: '会话不存在' });
+  } finally { await s.close(); }
+});
+
+test('#1031·委派·父 run 不属该会话（runId 合法但归属查不到 → 404，delegation.js:381 与 activity=1 的 :414）', async () => {
+  const s = await startServer();
+  try {
+    await twoLeg(s, {
+      p: `/api/sessions/${SESSION_A}/delegates?runId=${RUN_NOT_IN_SESSION}`, cookie: s.adminCookie, ct: null,
+    }, { code: 'not_found', http: 404, enMsg: 'delegate not found', zhMsg: '子 run 不存在' });
+    // `activity=1` 走另一条前置（`resolveScopeWithRunStatus`）⇒ 同一个文案的另一抛点 :414。
+    await twoLeg(s, {
+      p: `/api/sessions/${SESSION_A}/delegates?runId=${RUN_NOT_IN_SESSION}&activity=1`, cookie: s.adminCookie, ct: null,
+    }, { code: 'not_found', http: 404, enMsg: 'delegate not found', zhMsg: '子 run 不存在' });
+  } finally { await s.close(); }
+});
+
+test('#1031·委派·名册缺件（父 run 在、名册文件没有这个子 run → 404 + details.reason，delegation.js:602）', async () => {
+  const s = await startServer({ runs: [PARENT_RUN_ROW] });
+  try {
+    const req = {
+      p: `/api/sessions/${SESSION_A}/delegates/${CHILD}?runId=${PARENT_RUN}`, cookie: s.adminCookie, ct: null,
+    };
+    const { en } = await twoLeg(s, req, {
+      code: 'not_found', http: 404, enMsg: 'delegate not found', zhMsg: '子 run 不存在',
+    });
+    assert.equal(en.error.details.reason, 'not_in_roster', 'details.reason 不随 locale 变');
+  } finally { await s.close(); }
+});
+
+test('#1031·委派·账本缺件（名册有件、账本文件不在 → 404，delegation.js:617）', async () => {
+  const s = await startServer({ runs: [PARENT_RUN_ROW] });
+  try {
+    const roster = path.join(s.userspace, ADMIN.fde_name, 'home', 'delegation', 'roster', PARENT_RUN);
+    fs.mkdirSync(roster, { recursive: true });
+    fs.writeFileSync(path.join(roster, `${CHILD}.json`), JSON.stringify({ state: 'done' }));
+    const req = {
+      p: `/api/sessions/${SESSION_A}/delegates/${CHILD}?runId=${PARENT_RUN}`, cookie: s.adminCookie, ct: null,
+    };
+    const { en } = await twoLeg(s, req, {
+      code: 'not_found', http: 404, enMsg: 'delegate transcript not found', zhMsg: '子 run 账本不存在',
+    });
+    assert.equal(en.error.details.reason, 'no_transcript', 'details.reason 不随 locale 变');
+    assert.ok(delegation.DELEGATE_TRANSCRIPT_MAX_BYTES > 0);
+  } finally { await s.close(); }
+});
+
+// ── 直调：`admin.js` 自助改密的两条 `unauthorized` 从 HTTP 命不中（`currentSessionId` 恒有值、
+//    以及 UPDATE ... RETURNING 要走到才有空行），故直调钉「中文 + `en` 对 + 401」形状不变。
+test('#1031·管理面·自助改密缺会话 id ⇒ 401 未认证（admin.js:1141/1190 的 en 对）', async () => {
+  const err = await admin.changeOwnPassword(new FakePool({ users: [ADMIN] }), ADMIN.id, 'old-pw', 'new-pw-9', {})
+    .then(() => null, (e) => e);
+  assert.ok(err instanceof admin.AdminError, '缺 currentSessionId 应抛 AdminError');
+  assert.equal(err.code, 'unauthorized');
+  assert.equal(err.httpStatus, 401, 'httpStatus 一字不动');
+  assert.equal(err.message, '未认证');
+  assert.equal(err.en, 'unauthorized');
+});

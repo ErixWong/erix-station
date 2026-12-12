@@ -223,7 +223,9 @@ test('LiteLLM requests abort at timeout without exposing credentials', async () 
       () => client.createUser({ user_email: 'timeout@station.invalid' }),
       (err) => err instanceof LlmGatewayError
         && err.status === 504
-        && /timed out/.test(err.message)
+        && /请求超时/.test(err.message)
+        // #1031 第 4 片：中文腿之外钉英文腿（`err.en` 逐字保留原英文，`locale=en` 时由 pickMessage 透出）。
+        && err.en === 'LiteLLM request timed out after 25ms'
         && !err.message.includes('master-secret-timeout'),
     );
     assert.equal(signalAborted, true);
@@ -243,7 +245,8 @@ test('LiteLLM requests abort at timeout without exposing credentials', async () 
   try {
     await assert.rejects(
       () => bodyClient.listModels(),
-      (err) => err instanceof LlmGatewayError && err.status === 504 && /timed out/.test(err.message),
+      (err) => err instanceof LlmGatewayError && err.status === 504 && /请求超时/.test(err.message)
+        && err.en === 'LiteLLM request timed out after 25ms',
     );
   } finally {
     await bodyStub.close();

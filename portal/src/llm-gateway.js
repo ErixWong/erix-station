@@ -11,11 +11,15 @@ export function hashKeyForInfo(key) {
 }
 
 export class LlmGatewayError extends Error {
-  constructor(status, message) {
+  // issue #1031 第 4 片（管理面双语）：英文对加为第三个可选形参（同 LlmError/AdminError 口径）。
+  // `super(message)` 仍传中文原文，http.js 的 LlmGatewayError 分支经 pickMessage 按 locale 读 `err.en`；
+  // `upstreamMessage` 保持与 `message` 同值（脱敏断言与 llm.js#composeUpstreamFailure 的读法一字不动）。
+  constructor(status, message, { en } = {}) {
     super(message);
     this.name = 'LlmGatewayError';
     this.status = status;
     this.upstreamMessage = message;
+    this.en = en;
   }
 }
 
@@ -80,7 +84,7 @@ export function createLlmGatewayClient({
 
   async function request(method, pathname, { body, query } = {}) {
     if (typeof masterKey !== 'string' || masterKey.length === 0) {
-      throw new LlmGatewayError(503, 'LiteLLM master key is not configured');
+      throw new LlmGatewayError(503, 'LiteLLM 主密钥尚未配置', { en: 'LiteLLM master key is not configured' });
     }
     const url = new URL(`${baseUrl}${pathname}`);
     if (query) {
@@ -106,7 +110,7 @@ export function createLlmGatewayClient({
         });
       } catch (err) {
         if (controller.signal.aborted) {
-          throw new LlmGatewayError(504, `LiteLLM request timed out after ${timeoutMs}ms`);
+          throw new LlmGatewayError(504, `LiteLLM 请求超时（${timeoutMs}ms）`, { en: `LiteLLM request timed out after ${timeoutMs}ms` });
         }
         throw new LlmGatewayError(502, safeMessage(err?.message || 'LiteLLM request failed', secrets));
       }
@@ -115,7 +119,7 @@ export function createLlmGatewayClient({
         text = await response.text();
       } catch (err) {
         if (controller.signal.aborted) {
-          throw new LlmGatewayError(504, `LiteLLM request timed out after ${timeoutMs}ms`);
+          throw new LlmGatewayError(504, `LiteLLM 请求超时（${timeoutMs}ms）`, { en: `LiteLLM request timed out after ${timeoutMs}ms` });
         }
         throw new LlmGatewayError(502, safeMessage(err?.message || 'LiteLLM request failed', secrets));
       }

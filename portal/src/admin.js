@@ -1221,7 +1221,7 @@ export async function changeOwnPassword(pool, userId, currentPassword, newPasswo
     );
     if (!updated.rows[0]) {
       await client.query('ROLLBACK');
-      throw new AdminError('unauthorized', 'unauthorized', { httpStatus: 401 });
+      throw new AdminError('unauthorized', '未认证', { httpStatus: 401, en: 'unauthorized' });
     }
     const newAuthEpoch = await auth.bumpAuthEpoch(client, userId, { now });
     const revoked = await client.query(

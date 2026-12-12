@@ -378,7 +378,7 @@ async function resolveScope({ pool, sessionId, userId, parentRunId, userSpaceRoo
     [parentRunId, sessionId],
   );
   if (!owned.rows?.length) {
-    throw new DelegationError('not_found', 'delegate not found', { httpStatus: 404 });
+    throw new DelegationError('not_found', '子 run 不存在', { httpStatus: 404, en: 'delegate not found' });
   }
   return { fdeName, parentRunId, userSpaceRoot };
 }
@@ -398,7 +398,7 @@ async function resolveScope({ pool, sessionId, userId, parentRunId, userSpaceRoo
 async function resolveScopeWithRunStatus({ pool, sessionId, userId, parentRunId, userSpaceRoot }) {
   // sessionId 的形状只能 404（与 `fetchSession` 逐字同口径）：形状不对也**不能**泄存在性。
   if (typeof sessionId !== 'string' || !SESSION_ID_RE.test(sessionId)) {
-    throw new DelegationError('not_found', 'session not found', { httpStatus: 404 });
+    throw new DelegationError('not_found', '会话不存在', { httpStatus: 404, en: 'session not found' });
   }
   const shapeOk = typeof parentRunId === 'string' && PARENT_RUN_ID_RE.test(parentRunId);
   const res = await pool.query(
@@ -411,14 +411,14 @@ async function resolveScopeWithRunStatus({ pool, sessionId, userId, parentRunId,
   );
   const row = res.rows?.[0];
   if (!row || row.user_id !== userId || row.status !== 'active') {
-    throw new DelegationError('not_found', 'session not found', { httpStatus: 404 });
+    throw new DelegationError('not_found', '会话不存在', { httpStatus: 404, en: 'session not found' });
   }
   assertShape(parentRunId, PARENT_RUN_ID_RE, 'runId', 'runId');
   const fdeName = row.fde_name;
   const scope = { fdeName, parentRunId, userSpaceRoot };
   delegationRoot(scope); // 同上：fde_name 非法 ⇒ 与 sessions.js 同一句 400（在会话 404 之后）
   if (row.run_id == null) {
-    throw new DelegationError('not_found', 'delegate not found', { httpStatus: 404 });
+    throw new DelegationError('not_found', '子 run 不存在', { httpStatus: 404, en: 'delegate not found' });
   }
   return { ...scope, parentRunStatus: typeof row.run_status === 'string' ? row.run_status : null };
 }
@@ -599,7 +599,7 @@ export async function getDelegateTranscript({
     state = typeof record?.state === 'string' ? record.state : null;
   } catch (err) {
     if (err?.code === 'ENOENT') {
-      throw new DelegationError('not_found', 'delegate not found', {
+      throw new DelegationError('not_found', '子 run 不存在', { en: 'delegate not found',
         httpStatus: 404, details: { reason: 'not_in_roster' },
       });
     }
@@ -614,7 +614,7 @@ export async function getDelegateTranscript({
     if (err?.code === 'ENOENT') {
       // 账本还没落盘（子 run 刚起、或 TTL 清理过）。与「没有这个子 run」区分开，
       // 前端的空态文案要靠它（设计 §6.2：`starting` / `no_transcript` / 错误三态）。
-      throw new DelegationError('not_found', 'delegate transcript not found', {
+      throw new DelegationError('not_found', '子 run 账本不存在', { en: 'delegate transcript not found',
         httpStatus: 404, details: { reason: 'no_transcript' },
       });
     }
