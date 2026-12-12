@@ -16,6 +16,8 @@
 | [`../README.md`](../README.md) | 项目定位、三条不变式 | ✅ |
 | [`../AGENTS.md`](../AGENTS.md) | 项目特有规则（边界/结构/端口/流程/已定决策） | ✅ |
 | [`../AGENTS.zh.md`](../AGENTS.zh.md) | 项目规则页的**中文镜像**：跟英文版一起改；两个文件顶部都有语言切换行 | ✅ 镜像（跟英文版走） |
+| [`../CONTRIBUTING.md`](../CONTRIBUTING.md) | **从这台机器之外怎么贡献**：每个工作树的安装口径、哪条闸证明什么、分支/PR 流程、文档规矩（英文为权威 + `X.zh.md` 镜像、必须登记进地图、不写本机坐标）、迁移只追加、发布与许可条款 | ✅ |
+| [`../SECURITY.md`](../SECURITY.md) | **给运维与报告者的安全策略**：判定一份报告所依据的四条前提、支持哪些版本线、私下报告渠道、什么算范围内（边界逃逸、绕过边缘、绕过网关、密钥泄密）与明确不算什么 | ✅ |
 | [`design/fde-platform.md`](design/fde-platform.md) | **主规格**：拓扑、网络与隔离、访问控制、账号生命周期、端口分配、数据模型、事件流、LLM 接入、容器模板、部署、分期、决策 D1~D10 | ✅ |
 | [`design/topology.md`](design/topology.md) | **H-B 网络与访问拓扑定稿（单一事实来源）**：拓扑、IPAM、链路 L1–L10、路由模型、加固清单、连通矩阵、reconciler 职责、实测证据（决策者 2026-09，issue #5） | ✅ |
 | [`design/principles.zh.md`](design/principles.zh.md) | **[`design/principles.md`](design/principles.md) 的中文镜像** —— 同一文档的语言切换对（英文文件是权威版，本文为逐字中文镜像） | ✅ |

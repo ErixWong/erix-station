@@ -139,4 +139,14 @@ The full variable inventory: [`docs/env.md`](docs/env.md).
 - Deployment contract: [`docs/design/deploy-contract.md`](docs/design/deploy-contract.md)
 - Deployment parameter inventory: [`docs/env.md`](docs/env.md)
 - Project development rules: [`AGENTS.md`](AGENTS.md)
+- How to contribute (setup, gates, the branch/PR loop): [`CONTRIBUTING.md`](CONTRIBUTING.md)
+- Security policy and how to report privately: [`SECURITY.md`](SECURITY.md)
 - Upstream engine: [erix-agent](https://github.com/ErixWong/erix-agent)
+
+## License
+
+Released under the **Apache License 2.0**; the full text is in [`LICENSE`](LICENSE) and the
+`license` field of `package.json` says the same. Copyright 2026 Eric Wang.
+
+Found something that crosses a trust boundary? Report it privately — the channel and the scope
+rules are in [`SECURITY.md`](SECURITY.md).

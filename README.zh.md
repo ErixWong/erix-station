@@ -126,4 +126,13 @@ node portal/integration/isolation-negative.mjs --strict
 - 部署契约：[`docs/design/deploy-contract.md`](docs/design/deploy-contract.md)
 - 部署参数清单：[`docs/env.md`](docs/env.md)
 - 项目开发规则：[`AGENTS.md`](AGENTS.md)
+- 怎么贡献（装依赖、哪条闸证明什么、分支/PR 流程）：[`CONTRIBUTING.md`](CONTRIBUTING.md)
+- 安全策略与私下报告渠道：[`SECURITY.md`](SECURITY.md)
 - 上游引擎：[erix-agent](https://github.com/ErixWong/erix-agent)
+
+## 许可
+
+以 **Apache License 2.0** 发布；全文见 [`LICENSE`](LICENSE)，`package.json` 的 `license` 字段与之一致。
+Copyright 2026 Eric Wang。
+
+发现越过了信任边界的问题？请私下报告——渠道与范围口径见 [`SECURITY.md`](SECURITY.md)。
