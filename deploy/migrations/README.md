@@ -165,45 +165,45 @@ measured **4.64 MB → 565 KB** (565,248 B, −87.8%, `VACUUM FULL` took 0.179 s
   494,960,640 B), only `VACUUM (FULL, ANALYZE) run_events` reclaims it (measured down to 5,578,752 B). It takes
   `ACCESS EXCLUSIVE` ⇒ **run it by hand, outside the migration transaction, during low-traffic hours**.
 
-## 迁移身份：增量迁移**必须**由平台库角色执行（issue #280）
+## The migration identity: incremental migrations **must** be executed by the platform database role (issue #280)
 
-**口径**：跑 `deploy/migrations/*` 的连接必须是**平台库角色**（`deploy/.env` 的 `PLATFORM_DB_USER`，
-缺省 `station_platform`）——即 `MIGRATE_DATABASE_URL` 的用户。只设 `DATABASE_URL` 的走法见下文。
+**Terms**: the connection that runs `deploy/migrations/*` must be **the platform database role** (`PLATFORM_DB_USER` in `deploy/.env`,
+defaulting to `station_platform`)——that is, the user of `MIGRATE_DATABASE_URL`. The path that only sets `DATABASE_URL` is covered below.
 
-**为什么**（不是洁癖，是 PG 的硬约束）：
-- `docs/data/bootstrap.sql:50-62` 那个 DO 块把 `public` 下表与序列的属主**归正给平台库角色**
-  （`ALTER TABLE … OWNER TO station_platform` 在 `:57`、`ALTER SEQUENCE … OWNER TO` 在 `:60`），并在 `:51`
-  声明前提「后续 `deploy/migrations/*` 由其执行」。
-- PG 的 `ALTER SEQUENCE … OWNED BY <table>.<col>` 要求**序列与表同属主**（`routine=process_owned_by`，
-  SQLSTATE 55000）；`CREATE SEQUENCE` 把新序列给**当前连接角色**。两者一撞：迁移角色 ≠ 表属主 ⇒
-  **整个迁移在 `0016-transcript-append-seq.sql` 失败**（报 `sequence must have same owner as table it is linked to`）。
-  同理适用于任何 `… OWNED BY` / 依赖属主的 DDL，不是 0016 独有。
+**Why** (not fastidiousness, a hard PG constraint):
+- the DO block at `docs/data/bootstrap.sql:50-62` **normalizes the owner of the tables and sequences under `public` to the platform database role**
+  (`ALTER TABLE … OWNER TO station_platform` at `:57`, `ALTER SEQUENCE … OWNER TO` at `:60`), and at `:51` it declares the premise
+  that "later `deploy/migrations/*` are executed by it".
+- PG's `ALTER SEQUENCE … OWNED BY <table>.<col>` requires **the sequence and the table to have the same owner** (`routine=process_owned_by`,
+  SQLSTATE 55000); `CREATE SEQUENCE` gives the new sequence to **the current connection role**. When the two collide: migration role ≠ table owner ⇒
+  **the whole migration fails at `0016-transcript-append-seq.sql`** (reporting `sequence must have same owner as table it is linked to`).
+  the same applies to any `… OWNED BY` / owner-dependent DDL, it is not unique to 0016.
 
-**只设 `DATABASE_URL` 会怎样**：`portal/src/config.js` 的 `migrateDatabaseUrl` **缺省回退 `DATABASE_URL`**
-（通常是 bootstrap 超级用户），于是迁移以超级用户新建序列、表却归平台角色 ⇒ 手工/救灾路径**必炸**；
-compose 路径显式设 `MIGRATE_DATABASE_URL=station_platform`（`deploy/docker-compose.yml:149`）所以不触发。
+**What happens when only `DATABASE_URL` is set**: `migrateDatabaseUrl` in `portal/src/config.js` **falls back to `DATABASE_URL` by default**
+(usually the bootstrap superuser), so the migration creates sequences as the superuser while the tables belong to the platform role ⇒ the manual/disaster-recovery path **will definitely blow up**;
+the compose path explicitly sets `MIGRATE_DATABASE_URL=station_platform` (`deploy/docker-compose.yml:149`), so it is not triggered.
 
-**runner 的处置（issue #280 起，`portal/src/migrate.js`）**：
-- 落点：`applyBootstrap` **之后**、增量迁移循环**之前**发 `SET ROLE`。必须在 bootstrap 之后——
-  `bootstrap.sql` 要 `CREATE ROLE`/`ALTER ROLE`/`GRANT`（非超级用户跑不动，实测 42501），且「谁是属主」本身是它决定的。
-- 目标角色**不写死**，解析顺序：显式 `opts.platformRole` / `PLATFORM_DB_USER`（配置点名）
-  > `MIGRATE_DATABASE_URL`（回退 `DATABASE_URL`）的用户 > **库内实测表属主**（`schema_migrations` 的
-  `tableowner`，量不到则取 `public` 下最多的那个）。第三档是救灾路径的关键：只设 `DATABASE_URL` 时
-  连接串用户就是超级用户（= 当前角色，等于没点名），而 PG 的约束字面上就是「与表同属主」。
-- **当前角色已是目标角色 ⇒ 无副作用 no-op**（一条 `SET ROLE` 都不发）——compose 路径就长这样，不回退它。
-- **`SET ROLE` 被拒 ⇒ fail fast**，报可操作错误（点名 `MIGRATE_DATABASE_URL` 与两个角色），
-  **不静默跳过**（静默 = 陷阱还在），也不让人到 0016 里去读 PG 内部报错。
-- 循环**结束与异常两条路径**都 `RESET ROLE`：pg 会复用连接，残留的 `SET ROLE` 会把后续同一条连接上
-  查询的属主语义一起改掉（钉桩见 `portal/test/migrate-role.test.js`、`portal/test/migrate-fresh-db.test.js`）。
-- 切角色之后，循环里的 DDL **与 `schema_migrations` 的写入**都以平台角色执行 ⇒ 它必须对该表有
-  INSERT/UPDATE（bootstrap 归正属主后即成立；真库断言见 `migrate-fresh-db.test.js`）。
+**The runner's handling (since issue #280, `portal/src/migrate.js`)**:
+- Landing point: `SET ROLE` is issued **after** `applyBootstrap` and **before** the incremental migration loop. It must come after bootstrap——
+  `bootstrap.sql` needs `CREATE ROLE`/`ALTER ROLE`/`GRANT` (a non-superuser cannot run it, measured 42501), and "who is the owner" is itself decided by it.
+- the target role is **not hardcoded**, resolution order: explicit `opts.platformRole` / `PLATFORM_DB_USER` (named by configuration)
+  > the user of `MIGRATE_DATABASE_URL` (falling back to `DATABASE_URL`) > **the table owner measured in the database** (the
+  `tableowner` of `schema_migrations`, or the most frequent one under `public` when it cannot be measured). The third tier is the key for the disaster-recovery path: when only `DATABASE_URL` is set,
+  the connection-string user is the superuser (= the current role, which is the same as naming no one), and PG's constraint literally reads "same owner as the table".
+- **the current role already being the target role ⇒ a no-op with no side effects** (not a single `SET ROLE` is issued)——that is what the compose path looks like, it does not fall back.
+- **`SET ROLE` refused ⇒ fail fast**, reporting an actionable error (naming `MIGRATE_DATABASE_URL` and the two roles),
+  **not silently skipped** (silence = the trap is still there), and it does not leave people to read PG's internal error inside 0016.
+- both the **loop end and exception paths** issue `RESET ROLE`: pg reuses connections, and a leftover `SET ROLE` would also change the owner semantics of
+  later queries on that same connection (pins: `portal/test/migrate-role.test.js`, `portal/test/migrate-fresh-db.test.js`).
+- after the role switch, both the DDL in the loop **and the writes to `schema_migrations`** are executed as the platform role ⇒ it must have
+  INSERT/UPDATE on that table (which holds once bootstrap normalizes the owner; for the real-database assertions see `migrate-fresh-db.test.js`).
 
-**为什么没有更早就修好**：把属主同步挪到迁移**前**或迁移**后**都救不了（0016 在循环内部就炸，同步跑不到，
-已实测否决）。也**不能改 `0016-*.sql` 的文件内容**——runner 按 sha256 比对 checksum，改字节 = 现存库全部拒启。
-需要补授权就**新增**编号迁移（并同步 `portal/test/migrations.test.js` 的编号断言），baseline `schema.sql` 不动。
+**Why it was not fixed earlier**: moving the owner sync **before** or **after** the migration saves nothing either (0016 blows up inside the loop, the sync cannot run,
+measured and rejected). Also **the file content of `0016-*.sql` cannot be changed**——the runner compares the checksum by sha256, changing bytes = every existing database refuses to start.
+if more grants are needed, **add** a numbered migration (and sync the numbering assertions in `portal/test/migrations.test.js`); the baseline `schema.sql` is not touched.
 
-**测试口径**：这条真实顺序（空库 → baseline → bootstrap → 全部增量，且故意以非属主角色跑）的唯一
-真库覆盖是 `portal/test/migrate-fresh-db.test.js`；`TEST_DATABASE_URL` 未设置时整体 skip（无 PG 不假通过）。
+**Testing terms**: for this real order (empty database → baseline → bootstrap → all incrementals, and deliberately run as a non-owner role) the only
+real-database coverage is `portal/test/migrate-fresh-db.test.js`; when `TEST_DATABASE_URL` is not set everything skips (no false pass without PG).
 
 ## 已应用的迁移**文件内容不可改**（`0033` / `0034` 的两条口径补充）
 
