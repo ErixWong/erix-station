@@ -1325,10 +1325,23 @@ test('#255⑤ portal.md：新端点、新错误码、登录新字段、§2.11a �
   assert.match(gate, /不写审计/, '「门不写审计」是刻意决定，理由要在文档里');
 
   // §2.9.4 策略表：从「规格愿望」改成「已实现口径」，并保住 bootstrap 不对称这条决策
-  const policy = section('#### 2.9.4 密码 / TOTP 策略', '### 2.10 授权矩阵（P1）');
-  assert.match(policy, /首登强制改密（#255/);
+  // （M-15c 起本节已英文化：改钉英文原语，中文镜像另钉）
+  const policy = section('#### 2.9.4 Password / TOTP policy', '### 2.10 The authorization matrix (P1)');
+  assert.match(policy, /Forced password change on first login \(#255/);
   assert.match(policy, /0021/);
-  assert.match(policy, /bootstrap-admin` 故意不置/);
+  assert.match(policy, /bootstrap-admin` deliberately does not set it/);
+  // 只有两条代设路径会置 true（新建 + 同名 disabled 重新激活两条分支都置），存量行吃 DEFAULT false ⇒ 升级不锁死
+  assert.match(policy, /\*\*both branches set it\*\*: creating new and reactivating a disabled row of the same login/);
+  assert.match(policy, /Existing rows are not backfilled \(they take `DEFAULT false`\)/);
+  {
+    const zhDoc = fs.readFileSync(path.join(HERE, '../../docs/api/portal.zh.md'), 'utf8');
+    const zhPolicyStart = zhDoc.indexOf('#### 2.9.4 密码 / TOTP 策略');
+    assert.notEqual(zhPolicyStart, -1, 'portal.zh.md 的 §2.9.4 中文抬头必须还在（被换下的中文原语只能落在镜像侧）');
+    const zhPolicy = zhDoc.slice(zhPolicyStart, zhDoc.indexOf('### 2.10 授权矩阵（P1）', zhPolicyStart));
+    assert.match(zhPolicy, /首登强制改密（#255/);
+    assert.match(zhPolicy, /0021/);
+    assert.match(zhPolicy, /bootstrap-admin` 故意不置/);
+  }
 });
 
 // ---------------------------------------------------------------------------
