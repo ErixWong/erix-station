@@ -1123,24 +1123,24 @@ Four kinds of subjects: `admin` (the local break-glass admin), `ordinary FDE` (t
 | `* /api/forward-auth` | ⚠ **the biggest landmine of this ticket**: the Traefik forwardAuth callback (§2.7). The `authRequestHeaders` allowlist in `routes.js` carries `Cookie` ⇒ the browser cookie goes into this callback verbatim; yet its meaning is "should this preview be let through", and when the gate blocks it into 403 `password_change_required`, **Traefik treats it only as an authentication failure** ⇒ **every** preview port under that user's `*.fde.<base>` goes down together, when all they owe is a passphrase change |
 | `* /api/internal/*` (prefix)| container → portal (§9): authenticated by a per-container Bearer token, **carries no login cookie**, and the password-change state has nothing to do with it (the same batch of reasons as the exemptions of #234)|
 
-清单之外 ⇒ `403` + §1.2 的 `password_change_required`（`details = {action:"change_password", endpoint:"POST /api/me/password"}`）。
+Anything outside the list ⇒ `403` + `password_change_required` of §1.2 (`details = {action:"change_password", endpoint:"POST /api/me/password"}`).
 
-**四条边界（写死在实现与测试里）**：
+**The four boundaries (hard-coded into the implementation and the tests)**:
 
-1. **只管 `/api/*`**：静态资源与 SPA 外壳不在本门之下（`serveStatic` 在 `route()` 里另有一条路），`/api/health` 与 `/healthz` 在 `routeApi` **之前**就被 `route()` 接走。改密屏本身就是 SPA 页面，挡掉 JS/CSS 或挡掉探针会让人连「去改密」的界面都打不开 / 把「全员欠改密」误判成站点故障——那是自我锁死，不是防线。
-2. **无会话 / 会话无效 ⇒ 不挡**：401 的语义完全归各 handler（§1.2 `unauthorized`）。本门只处理「已认证但欠一次改密」，所以它**不会**把任何既有 401 变成 403。
-3. **`HEAD` 按 `GET` 判**（HEAD 是 GET 的子集，同一份放行理由同样成立）；清单里 `/api/me` 是**精确匹配**而非前缀，否则 `/api/me/ports` 会被误放。
-4. **`admin` 也被挡**：判据只看那一列，与 `role` 无关——代设口令这个场景对 admin 同样成立。
+1. **It only covers `/api/*`**: static assets and the SPA shell are not under this gate (`serveStatic` has another path inside `route()`), and `/api/health` and `/healthz` are picked up by `route()` **before** `routeApi`. The change-password screen is itself an SPA page, so blocking JS/CSS or blocking the probes would leave a person unable to even open the "go change the password" screen / would misread "everyone owes a password change" as a site outage —— that is locking oneself in, not a defense line.
+2. **No session / an invalid session ⇒ not blocked**: the meaning of 401 belongs entirely to the handlers (§1.2 `unauthorized`). This gate only handles "already authenticated but owing one password change", so it **does not** turn any existing 401 into a 403.
+3. **`HEAD` is judged as `GET`** (HEAD is a subset of GET, and the same reason for letting it through holds just as well); in the list `/api/me` is an **exact match** rather than a prefix, otherwise `/api/me/ports` would be let through by mistake.
+4. **`admin` is blocked too**: the criterion looks only at that one column and has nothing to do with `role` —— the set-on-behalf passphrase scenario holds for an admin just the same.
 
-**成本**：门只在**清单之外**才解析会话，并与 `requireSession` 共用**请求内缓存**（`resolveSession`，`Symbol` 键挂在 `req` 上）⇒ 全链路仍是**每请求一次** `login_sessions` 查表，不是两次（用例 `每请求恰查一次 login_sessions` 钉住放行与拦截两种形状）。`GET /api/me` 原本手写的查表也已收编进同一条路（两条 401 与旧写法逐字同义，响应体不变）。
+**The cost**: the gate resolves the session only **outside the list** and shares the **in-request cache** with `requireSession` (`resolveSession`, a `Symbol` key hung on `req`) ⇒ the whole chain still does **one** `login_sessions` lookup per request, not two (the test case `每请求恰查一次 login_sessions`, in English "exactly one login_sessions lookup per request", written at portal/test/must-change-password.test.js:894, nails both shapes, letting through and blocking). The hand-written lookup that `GET /api/me` used to do has also been folded into that same path (the two 401s are word-for-word synonymous with the old writing and the response body is unchanged).
 
-**不写审计**（与 #234 的 `auth.csrf_denied` 刻意不同）：受限会话下 SPA 的每个轮询都会撞门，审计会被客户端重试刷成噪声；而「欠改密」这个状态本身已经由 `user.password_changed`（§2.6a）与管理员代设/重置那两条审计钉住，可观测性不缺。
+**No audit row is written** (deliberately different from `auth.csrf_denied` of #234): under a restricted session every poll of the SPA hits the gate, and the audit would be washed into noise by client retries; and the state of "owing a password change" is itself already pinned by `user.password_changed` (§2.6a) together with the two audit rows for an administrator setting or resetting a passphrase on someone's behalf, so observability does not lose anything.
 
-**前端怎么知道（两个入口，同一份事实）**：登录响应顶层的 `password_change_required`（§2.2/§2.3，拿到 cookie 的那一刻就知道）与 `GET /api/me` 的 `user.must_change_password`（§2.6，刷新后还能拿到）。二者与门的判定同源（同一个 `users.must_change_password`），不允许各自维护一份。改完密（§2.6a）**当场解锁**：当前会话保留、旗标清零，同一 cookie 的下一个请求就恢复 2xx。
+**How the front end finds out (two entries, one and the same fact)**: the top-level `password_change_required` of the login response (§2.2/§2.3, known the moment the cookie is obtained) and `user.must_change_password` from `GET /api/me` (§2.6, still obtainable after a refresh). Both share one source with the gate's decision (the same `users.must_change_password`), and neither side is allowed to maintain its own copy. After the password is changed (§2.6a) it **unlocks on the spot**: the current session is kept, the flag is cleared to false, and the next request carrying the same cookie is back to 2xx.
 
-**⚠ 本单不含前端**：迁移默认值不回填 + `bootstrap-admin` 不置旗标 + `createUser`/`resetUserPassword` 才置 `true`，三件事合起来保证「已部署环境升级后不会有人被锁住」；但**被代设过口令的人一旦被门挡住，本单里唯一的出口是 `curl`/API 调用**（改密屏是后续前端工单）。残余风险见本条。
+**⚠ The front end is not part of this ticket**: the migration default is not backfilled + `bootstrap-admin` does not set the flag + only `createUser`/`resetUserPassword` set it to `true`, and the three together guarantee that "after an upgrade nobody in a deployed environment gets locked out"; but **once someone whose passphrase was set on their behalf is blocked by the gate, the only way out inside this ticket is a `curl`/API call** (the change-password screen is a later front-end ticket). For residual risks, see this entry.
 
-**残余风险**：① 前端未交付 ⇒ 被代设口令的用户目前只能靠 API 自己改密（§2.6a），若忘了这一步会以为自己被锁死；② 门只覆盖 `/api/*`，**不覆盖**已经签出去的预览 ticket / 预览 cookie（§2.8）——受限用户手上已有的预览 cookie 在 TTL 内照样能用，这与「预览归预览、门户归门户」的既有口径一致，本单不收紧。
+**Residual risks**: ① the front end has not been delivered ⇒ a user whose passphrase was set on their behalf can currently only change it themselves through the API (§2.6a), and if they forget this step they will think they are locked out; ② the gate covers only `/api/*` and **does not cover** the preview tickets / preview cookies that have already been issued (§2.8) —— a preview cookie that a restricted user already holds keeps working within its TTL, which is consistent with the existing terms "preview is preview, portal is portal", and this ticket does not tighten it.
 
 ### 2.12 `GET /api/site`（#450 A2 / feat-261202-01：**按面下发**的对外 URL，**公开、零秘密、两面互不暴露**）
 
