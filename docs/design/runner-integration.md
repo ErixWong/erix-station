@@ -146,11 +146,11 @@ FDE container (publishes no port at all; attaches only to its own `fde-<name>` `
 
 > **Decision point**: the real difference between (a) and (b) is only "whether the container restarts as a whole when agentd crashes". Under principle three (containers are cattle, state lives in the center), **restarting as a whole is cleaner**: agentd crashes → the container exits → Docker brings it up → the new agentd redoes SSE + claim, and the run is re-claimed through portal's lease mechanism (§6.4).
 
-### 2.4 孤儿清理策略
+### 2.4 Orphan cleanup strategy
 
-- worker 以**独立进程组** fork（`setsid`）；run 收敛后 agentd 对 worker 进程组 `SIGTERM`（5s 宽限）→ `SIGKILL`。
-- bash 工具内以 `setsid` / `nohup ... &` 启动的 dev server **已脱离 worker 进程组**，不受上条影响（这是 dev server 跨 run 存活的机制，不是漏洞）。
-- 脱离进程的退出由 tini reap；agentd 定期（60s）扫描自身子进程表，回收已退出未 wait 的 worker 句柄并核对 run 状态（防 IPC 消息丢失导致的悬挂）。
+- the worker is forked with its **own process group** (`setsid`); after the run converges, agentd sends `SIGTERM` to the worker's process group (5s grace) → `SIGKILL`.
+- a dev server started inside the bash tool with `setsid` / `nohup ... &` **has left the worker's process group** and is not covered by the rule above (this is the mechanism by which dev servers survive across runs, not a leak).
+- exits of detached processes are reaped by tini; agentd periodically (60s) scans its own child table, reclaiming handles of workers that have exited but were never waited on, and cross-checks run state (guarding against hangs caused by lost IPC messages).
 
 ---
 
