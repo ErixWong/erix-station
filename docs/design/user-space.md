@@ -339,33 +339,33 @@ Single-file atomic replacement only guarantees that **each file** is complete; i
 
 > Why "read the manifest → read the files → compare hashes" can guarantee not reading a mixed version: when a file is renamed to a newer generation (G+1), its hash no longer equals the value recorded for generation G in the manifest, so the reader must be able to detect it, and retrying converges onto some complete generation. Materialization happens infrequently (only when ports change), so the retry window is negligible.
 
-### 5.4 FDE 侧读文件必须走 manifest（硬规则）
+### 5.4 FDE-side file reads must go through the manifest (hard rule)
 
-agentd / worker **不直接裸读** `ports.json` / `config.json`：一律「先读 `manifest.json` → 校验目标文件 `sha256` → 再用」。这是「不会读到跨文件混合版本」的唯一保证点（§3 已把它并入「启动读 / 每次 run 前读」）。
+agentd / worker **do not read raw** `ports.json` / `config.json`: always "read `manifest.json` first → verify the target file's `sha256` → then use it". This is the only guarantee point for "not reading a version mixed across files" (§3 has already merged it into "read at startup / read before every run").
 
-### 5.5 幂等序列化
+### 5.5 Idempotent serialization
 
-materializer 对所有 JSON 统一「**固定键序**（按渲染模板插入序）+ 2 空格缩进 + 末尾换行」；Markdown/纯文本用固定模板渲染。保证：**同一 DB 快照 → 字节级相同输出**。这使「重复物化」「全量重物化」都幂等（§9），且 `sha256` 稳定、可比对。
+The materializer applies a uniform scheme to all JSON: "**fixed key order** (in the template's render-insertion order) + 2-space indentation + trailing newline"; Markdown/plain text are rendered with fixed templates. Guarantees: **the same DB snapshot → byte-identical output**. This makes both "repeated materialization" and "full re-materialization" idempotent (§9), and keeps `sha256` stable and comparable.
 
 ---
 
-## 6. 属主与权限（UID/GID、目录权限、umask、写入身份、路径安全）
+## 6. Owner and permissions (UID/GID, directory permissions, umask, the writing identity, path safety)
 
-### 6.1 UID/GID 取值（平台规范固定）
+### 6.1 UID/GID values (fixed by the platform spec)
 
-| 角色 | UID | GID | 运行位置 | 说明 |
+| Role | UID | GID | Run location | Description |
 |---|---|---|---|---|
-| FDE 用户 `erix` | **1000** | **1000** | FDE 容器 | 工作区属主；FDE 交互通道为对话界面，dev servers 以它运行 |
-| `erix-agentd` | **1001** | 1000 | FDE 容器 | 唯一持 per-container token 的进程；fork worker 时切 UID（runner §11.3） |
-| `erix-worker` | **1002** | 1000 | FDE 容器 | 每 run 一个；跑 `runToolLoop`/工具；无平台控制面凭据，可经 HOME 文件读取显式投放的 Git 凭据（§4.1.1） |
-| portal（materializer 写入身份） | **0（root）** | 0 | portal 容器 | 控制面：需 `chown`（把工作区目录属主设成 1000）、写 Docker API、写 Traefik 动态配置（600）与 LLM key 文件 |
+| FDE user `erix` | **1000** | **1000** | FDE container | Workspace owner; the FDE interactive channel is the chat interface, dev servers run as it |
+| `erix-agentd` | **1001** | 1000 | FDE container | The only process holding the per-container token; switches UID when forking worker (runner §11.3) |
+| `erix-worker` | **1002** | 1000 | FDE container | One per run; runs `runToolLoop`/tools; has no platform control-plane credentials, can read explicitly provisioned Git credentials via HOME files (§4.1.1) |
+| portal (the materializer's writing identity) | **0 (root)** | 0 | portal container | Control plane: needs `chown` (set the workspace directory owner to 1000), write the Docker API, write the Traefik dynamic config (600) and the LLM key file |
 
-> **这三个 UID 由镜像固定，不是 env 旋钮**：`runner/Dockerfile` 用 `useradd -u 1000/1001/1002` 建号、
-> 启动时 `setpriv` drop 到 1001 —— 改 UID 要改 Dockerfile 并重建镜像。**唯一的 env 例外是 `FDE_WORKER_UID`**
-> （agentd fork worker 时切 UID 用；portal 侧也读它写 git `safe.directory`）。曾有的 `FDE_AGENTD_UID` 是死键
-> （读进 config 无人消费，UID 早已焊在镜像里），已于 #677 env 清理删除。
+> **These three UIDs are fixed by the image, not an env knob**: `runner/Dockerfile` creates the accounts with `useradd -u 1000/1001/1002`,
+> and at startup `setpriv` drops to 1001 —— changing a UID means editing the Dockerfile and rebuilding the image. **The only env exception is `FDE_WORKER_UID`**
+> (used to switch UID when agentd forks a worker; the portal side also reads it to write git `safe.directory`). The former `FDE_AGENTD_UID` was a dead key
+> (read into config with no consumer, the UID had long been welded into the image); it was removed in the #677 env cleanup.
 
-> 三 UID（1000/1001/1002）共享 GID 1000，是为了让 agentd（1001）与 worker（1002）能读写同一棵工作区（v0.1.x 的理由里还包括「agentd 能建 worktree」，D8 修订后 agentd 已不建 worktree ⇒ [`fde-platform.md`](fde-platform.md) 附录 A.1），见 §6.2 组权限，同时保持三者 UID 不同——worker（1002）读不到 agentd（1001）的 `/proc/<pid>/environ`，token 不泄漏（runner §11.3 的「不同 UID 优先」落地）。
+> The three UIDs (1000/1001/1002) share GID 1000 so that agentd (1001) and worker (1002) can read and write the same workspace tree (the v0.1.x rationale also included "agentd can create worktrees"; after the D8 revision agentd no longer creates worktrees ⇒ [`fde-platform.md`](fde-platform.md) Appendix A.1), see §6.2 group permissions, while keeping the three UIDs distinct —— worker (1002) cannot read agentd's (1001) `/proc/<pid>/environ`, so the token does not leak (the "different UID preferred" of runner §11.3 has landed).
 
 ### 6.2 目录/文件权限与 umask
 
