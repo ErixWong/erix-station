@@ -1,5 +1,7 @@
 # 用户空间物化契约（user-space.md）
 
+> **Language:** English · [简体中文](user-space.zh.md)
+
 > 状态：**契约基线（阻塞 P1 开工，issue #7）**
 > 依据：[`fde-platform.md`](fde-platform.md)（主规格，下称「规格 §x」）、[`topology.md`](topology.md)（H-B 网络与访问拓扑，下称「topology §x」）、[`principles.md`](principles.md)（原理，下称「principles §x」）、[`runner-integration.md`](runner-integration.md)（容器内进程模型，下称「runner §x」）、[`../env.md`](../env.md)（部署参数，下称「env §x」）、[`../data/model.md`](../data/model.md)（数据模型，下称「model §x」）。
 >
