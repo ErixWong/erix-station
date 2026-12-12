@@ -691,61 +691,61 @@ The worker-side `TranscriptStore` implementation = **IPC client** (`store_reques
 
 > `saveCheckpoint` / `loadLatestCheckpoint` are the pre-0.13.0 names; the Station adapter exposes only `saveRunSnapshot` / `loadLatestRunSnapshot` to the 0.14.0 engine, while the internal `/checkpoint` HTTP path stays in use as a protocol detail.
 
-### 9.2 checkpoint 重试包装（fail-closed 语义下的补偿）
+### 9.2 checkpoint retry wrapper: compensation under fail-closed semantics
 
-D2' 纯 DB 意味着 portal/DB 抖动会直接传导到引擎的 fail-closed（工具执行前后写失败 → 抛 `checkpoint_failed`，任务直接失败：`src/loop.js:1249-1255`、`:1317-1322`）。按规格 §9.3-2 与 host-upgrade-guide §1-4，**adapter 必须包 retry**：
+D2' pure DB means portal/DB instability propagates straight into the engine's fail-closed (a failed write before/after tool execution → throws `checkpoint_failed` and the task fails outright: `src/loop.js:1249-1255`, `:1317-1322`). Per spec §9.3-2 and host-upgrade-guide §1-4, **the adapter must wrap retry**:
 
-| 项 | 策略（⚠️ 参数待确认） |
+| Item | Strategy (⚠️ parameters to be confirmed) |
 |---|---|
-| 重试次数 | 3 次（不含首次） |
-| 退避 | 1s → 2s → 5s（指数，±20% 抖动） |
-| 可重试错误 | 网络错误、5xx、429；`checkpoint_failed` 语义上可重试（规格 §9.3-2） |
-| 不可重试 | 4xx（`validation_failed` / `lease_lost` / `run_terminal` 之外的）→ 直接抛 |
-| 耗尽 | 错误透传引擎 → ~~`checkpoint_failed`~~ → run 失败，用户口径见 portal.md §6.2（「进度未丢失，可重新发送继续」）。⚠ **时间边界（erix-agent 0.33.0 + 本站 #640）**：这套重试现在服务的是**账本写**（`appendRound` / `saveRunState` / 恢复行），`checkpoint_failed` 只作为**旧档案的错误码**留在可重试值域里（`runner/lib/termination.js` 写明理由），新 run 不再产出它 |
+| retry count | 3 times (not counting the first attempt) |
+| backoff | 1s → 2s → 5s (exponential, ±20% jitter) |
+| retryable errors | network errors, 5xx, 429; `checkpoint_failed` is semantically retryable (spec §9.3-2) |
+| non-retryable | 4xx (other than `validation_failed` / `lease_lost` / `run_terminal`) → throw straight through |
+| exhausted | the error passes through to the engine → ~~`checkpoint_failed`~~ → run fails; for the user-facing wording see portal.md §6.2 ("progress was not lost, you can resend to continue"). ⚠ **Time boundary (erix-agent 0.33.0 + this site's #640)**: what this retry now serves is **ledger writes** (`appendRound` / `saveRunState` / recovery rows); `checkpoint_failed` remains in the retryable value domain only as **an error code of legacy records** (`runner/lib/termination.js` states the reason), and new runs no longer produce it |
 
-> ⚠ **下面这段 A3 是历史口径**（erix-agent 0.33.0 起 run snapshot 退役、本站 #640 撤表）：
-> 句子本身留着，因为**旧档案的 `runs.error_code` / `termination.errorCode` 里写着它**，重试判定要按它读；
-> 但新 run 的同类失败现在叫 `persistence_failed`（落的是账本写失败）。
+> ⚠ **The A3 passage below is the historical wording** (run snapshot retired since erix-agent 0.33.0, table dropped by this site's #640):
+> The sentence itself stays, because **legacy records carry it in their `runs.error_code` / `termination.errorCode`**, and retry decisions must be read against it;
+> but the same class of failure in a new run is now called `persistence_failed` (it records a failed ledger write).
 >
-> **A3 定稿：`checkpoint_failed` 是终态、不自动 re-claim**。它产生于 worker（`runToolLoop` fail-closed 抛错，adapter 3 次重试耗尽后透传），经 agentd U2 终态上报 `failed`（`error.code='checkpoint_failed', retryable=true`）；**不是**进程崩溃，因此不走 §6.4 的 release/re-claim——存储故障持续时 re-claim 只会原地重演。恢复时 checkpoint 取**最新已持久化那一份**（U9 返回的 `snapshot+revision`），失败的那次 save 未落库、不改变快照表的 `revision`；需「存储恢复 + 用户重发」（本期无跨 run resume，方案 A 不做）。完整口径见 model.md §2.9。
+> **A3 final: `checkpoint_failed` is a terminal state and does not auto re-claim**. It originates in the worker (`runToolLoop` throws fail-closed, passed through after the adapter's 3 retries are exhausted), and is reported through agentd U2 as terminal `failed` (`error.code='checkpoint_failed', retryable=true`); it is **not** a process crash, so it does not go through the release/re-claim of §6.4 — while the storage outage persists, re-claim only replays the same spot. On recovery the checkpoint taken is **the latest persisted one** (`snapshot+revision` returned by U9); the failed save never landed in the DB and does not change the snapshot table's `revision`; it requires "storage recovered + user resends" (no cross-run resume this period, Plan A not done). For the complete wording see model.md §2.9.
 
-### 9.3 transcript round 幂等
+### 9.3 transcript round idempotency
 
-- worker 每轮只 append 一次；重试经 IPC 同参数重发，portal 端 `UNIQUE(run_id, round)` + `dedupKey` 双保险。
-- `folded` 行与原始行共享 `(run_id, round)` 键空间：fold 后原轮更新 `folded=true` + `folded_payload`（`UPDATE` 而非新行），档案完整不删（规格 §9.2，model.md §1.10）。
+- the worker appends exactly once per round; retries resend over IPC with the same parameters, and the portal side keeps the double safeguard of `UNIQUE(run_id, round)` + `dedupKey`.
+- `folded` rows and original rows share the `(run_id, round)` key space: after fold the original round is updated in place with `folded=true` + `folded_payload` (an `UPDATE`, not a new row), and the archive stays complete and is not deleted (spec §9.2, model.md §1.10).
 
-### 9.4 D2' 的代价与边界（记录在案）
+### 9.4 the cost and the boundary of D2' (on record)
 
-规格 §9.3 曾「强烈建议本地 file 优先 + DB 异步复制」以吸收中心 DB 抖动；D2' 裁定**纯 DB 无 file 副本**后：
+Spec §9.3 once strongly recommended local file first + async DB replication to absorb central DB jitter; after D2' ruled **pure DB with no file replica**:
 
-- 中心 DB 抖动超过 ~8s（重试窗口）将**杀掉正在跑的任务**（`checkpoint_failed`）。接受该代价的理由：DB 与 portal 同宿主机（规格 §14），抖动窗口小；**失败后为终态，需存储恢复 + 用户重发（新 run）——不自动 re-claim**（A3 定稿，§9.5/§15-16；抖动持续时 re-claim 只会原地重演）。
-- **spool 文件（§7.5）不是 transcript 副本**：它只缓冲 SSE 事件流（第③层），第②层 transcript 无本地副本，D2' 语义完整。
-- resume 的全部前提（**账本**可读；~~checkpoint 成对~~ 已于 #640 退役）都在 DB，容器重建后由新 worker 经 portal 读回——原理三成立。
+- central DB jitter lasting longer than ~8s, the retry window, **kills the task in flight** (`checkpoint_failed`). Why the cost is accepted: the DB and the portal share the same host machine (spec §14), so the jitter window is small; **after failure it is a terminal state, requiring storage recovery + user resend, a new run — no auto re-claim** (A3 final, §9.5/§15-16; while the jitter persists re-claim only replays the same spot).
+- the spool file of §7.5 **is not a transcript replica**: it only buffers the SSE event stream, layer ③; layer ② transcript has no local copy, and D2' semantics stay intact.
+- all prerequisites of resume — the **ledger** readable; ~~checkpoint pairing~~ retired by #640 — live in the DB; after the container is rebuilt a new worker reads them back through the portal, so principle three holds.
 
-### 9.5 checkpoint 单调性（revision CAS，issue #8）
+### 9.5 checkpoint monotonicity (revision CAS, issue #8)
 
-**问题**：U8 曾接收 `seq` 但不落库，单行覆盖写无版本约束 → **延迟到达的旧快照会覆盖新快照**（分区/重试乱序时）。
+**The problem**: U8 once accepted `seq` but never persisted it, and the single-row overwrite write carried no version constraint → **a late-arriving stale snapshot overwrites the newer snapshot** (when partitions/retries deliver out of order).
 
-> ⚠ **本节整条随 issue #640 退役**（快照表已由迁移 `0041` DROP，U8/U9 端点已删）。留着是因为
-> 「revision CAS」这套说法还在旧 ledger、旧事件载荷与旧 runner 日志里被引用 —— **历史读法**，不是现状。
-> 现在的单调性真相在账本侧：`transcript_rounds.append_seq`（迁移 0016）与 `run_events.seq`。
+> ⚠ **This whole subsection is retired by issue #640** (the snapshot table was already DROPped by migration `0041`, the U8/U9 endpoints were deleted). It is kept because
+> the phrasing "revision CAS" is still referenced in the old ledger, old event payloads and old runner logs — it is a **historical reading**, not the current state.
+> The truth about monotonicity now lives on the ledger side: `transcript_rounds.append_seq`, migration 0016, and `run_events.seq`.
 
-**规则（历史）**：快照表当年加 `revision bigint NOT NULL DEFAULT 0`（单调 CAS 版本）；U8 请求带 `revision`（worker 每 run 从 0 递增），portal 落库用的形状：
+**The rule (historical)**: back then the snapshot table added `revision bigint NOT NULL DEFAULT 0` (a monotonic CAS version); a U8 request carried `revision` (the worker increments it per run starting from 0), and the shape the portal persisted was:
 
 ```sql
--- 历史形状；表已由 0041 撤，DDL 原文见 deploy/migrations/0006-session-transcript.sql
-INSERT INTO <快照表> (run_id, snapshot, revision, updated_at)
+-- historical shape; the table was dropped by 0041, and the original DDL text is in deploy/migrations/0006-session-transcript.sql
+INSERT INTO <snapshot table> (run_id, snapshot, revision, updated_at)
 VALUES ($1, $2, $3, now())
 ON CONFLICT (run_id) DO UPDATE
   SET snapshot = EXCLUDED.snapshot, revision = EXCLUDED.revision, updated_at = now()
-  WHERE <快照表>.revision < EXCLUDED.revision;  -- 旧 revision 0 行更新 → 409 checkpoint_stale
+  WHERE <snapshot table>.revision < EXCLUDED.revision;  -- a stale revision updates 0 rows → 409 checkpoint_stale
 ```
 
-- **旧快照被拒**：`revision <= 当前值` 时 `DO UPDATE ... WHERE` 不命中（0 行更新）→ portal 返回 `409 checkpoint_stale`；worker 侧视为「本快照已过期」，**不重试**（继续以最新为准）。
-- **重试安全**：同一 revision 重试同样被拒（`<` 不成立），但语义等价——portal 对 `checkpoint_stale` 返回 `200`（幂等命中）或 `409` 均可，agentd 不重试（对齐 §4.5）。
-- **与 `seq` 的关系**：`seq` 仍为**调用方本地元数据、不落库**；其数值在实现上可等于 revision（worker 用一个本地计数同时服务两者），但**权威单调性由 DB 的 `revision` 列保证**，`seq` 无任何约束力。
-- **resume 续计**：re-claim 后新 worker 先经 U9 读回当前 `revision`，本地计数从 `revision+1` 续起（§6.3-5），避免从 0 起计被 CAS 误拒；无 checkpoint（U9 `204`）→ 从 0 起计。
-- **与 attempt 的关系**：`revision` 是 checkpoint 快照的**跨 attempt 连续单调版本**（同一 run 内），`attempt` 是 start 次数；二者独立（checkpoint 不因 attempt 重置而回落，故 re-claim 后必须续计而非清零）。
+- **a stale snapshot is rejected**: when `revision <= current value` the `DO UPDATE ... WHERE` does not match — 0 rows updated → portal returns `409 checkpoint_stale`; on the worker side this counts as "this snapshot is already stale", **no retry**, keep going with the latest as the truth.
+- **retry safety**: a retry with the same revision is also rejected, `<` does not hold, but the semantics are equivalent — for `checkpoint_stale` the portal may return either `200` (an idempotent hit) or `409`, and agentd does not retry (aligned with §4.5).
+- **the relation to `seq`**: `seq` remains **caller-local metadata, not persisted**; in implementation its value may equal the revision — the worker uses one local counter to serve both — but **authoritative monotonicity is guaranteed by the DB's `revision` column**, and `seq` carries no binding force at all.
+- **resume keeps counting**: after a re-claim the new worker first reads the current `revision` back through U9, and its local counter continues from `revision+1` (§6.3-5), avoiding the count from 0, which the CAS would wrongly reject; if there is no checkpoint, i.e. U9 returns `204`, then the count starts from 0 instead.
+- **the relation to attempt**: `revision` is the checkpoint snapshot's **continuous monotonic version across attempts**, within one run, while `attempt` is the number of starts; the two are independent — a checkpoint never falls back because attempt resets, so after a re-claim one must keep counting rather than clear to zero.
 
 ---
 
