@@ -1,4 +1,4 @@
-# MCP channel P1 —— the design contract (issue #608)
+# MCP channel P1 — the design contract (issue #608)
 
 > **Language:** English · [简体中文](mcp-integration.zh.md)
 
@@ -92,7 +92,7 @@ notifications/cancelled   {requestId, reason}     ← sent when the user hits st
 | **③ platform-side shared hub** | the platform (across FDEs) | platform operations | cross-run + cross-FDE, credentials and audit centralized (**no quota commitment**) | ✅ delivered (see the "current state" note at the top of this doc; form factor ② is still not delivered) |
 
 **A counter-example is on file**: `touwaka/data/skills/erix-ssh` (frozen draft, `is_resident: 1`) self-describes four things
-(the resident-process contract / permission boundary / credential handling / user-visible audit) —— **no single one of them belongs to the "package"**.
+(the resident-process contract / permission boundary / credential handling / user-visible audit) — **no single one of them belongs to the "package"**.
 ⇒ skill packages forbid the resident/session/persistence shape (`skill-authoring.md` §5, hard-rejected by publish validation).
 
 The **current** accepted values of `resident` (one line, do not go back to the old "P1 only accepts `false`"):
@@ -371,7 +371,7 @@ idle ──list/call needs metadata or a call──▶ starting ──handshake 
 ```
 
 - `lifecycle='run'` and `'run-keep-alive'` behave the **same** in P1 (both stay alive within the run, both close when the run ends);
-  the field exists so P2 form ② needs no rework ——**the comment must state this explicitly**, don't let the next person think it's dead config
+  the field exists so P2 form ② needs no rework — **the comment must state this explicitly**, don't let the next person think it's dead config
   (unlike `exposure`: `exposure` has a real difference in P1, see §4.3).
 - `error`: the next time it is needed, **retry the connection once**; ≥3 consecutive failures within the same run ⇒ fuse to the end of the run
   (subsequent calls return `mcp_unreachable` directly, no more burning 30 s timeouts).
@@ -408,7 +408,7 @@ idle ──list/call needs metadata or a call──▶ starting ──handshake 
 
 > ⚠ **this section applies only to form ① (within a run)**: the process group is spawned by the worker and reaped by agentd. Form ③'s hub process is **owned by portal itself, which is responsible for reaping it** (`killChild`/`process.on('exit')` in `mcp-hub.js`); do **not** read `reap(key)` as a shared ownership mechanism between the two.
 
-- worker teardown `finally`: `pool.closeAll()` —— `stdin.end()` → `SIGTERM` (group) → 200 ms → `SIGKILL` (group).
+- worker teardown `finally`: `pool.closeAll()` — `stdin.end()` → `SIGTERM` (group) → 200 ms → `SIGKILL` (group).
 - **but `finally` cannot cover the watchdog's SIGKILL** (`agentd.js:1027-1030` already holds the same lesson) ⇒ must reuse
   the #288 mechanism: the worker sends `MSG.MCP_PROCESS {phase:'spawn', pgid, name}` at spawn and sends
   `{phase:'exit', pgid}`; agentd maintains `ctx.childPgids` (alongside the shell's `shellPgids`, or merged into
@@ -456,13 +456,13 @@ idle ──list/call needs metadata or a call──▶ starting ──handshake 
 
 **Current state (form ③)**: the process pool of `mcp-hub.js` is keyed by **`slug`**, which under a single platform credential is equivalent to "one server, one process".
 
-**Why no generalised hash for now**: the generalised `hash(slug, cwd, env fingerprint, credential fingerprint)` has two traps —— ① folding environment values such as `PATH`/`HOME` into the fingerprint on every call means **a new process is started on every call** (it never hits); ② credential rotation changes the key, but **the old process is still running** (see the next item), so a changed key does not help.
+**Why no generalised hash for now**: the generalised `hash(slug, cwd, env fingerprint, credential fingerprint)` has two traps — ① folding environment values such as `PATH`/`HOME` into the fingerprint on every call means **a new process is started on every call** (it never hits); ② credential rotation changes the key, but **the old process is still running** (see the next item), so a changed key does not help.
 
 **Commitments and boundaries**:
 
 - before the same pool has to carry **multiple execution identities** (each FDE injecting its own credentials), session/request-level keys, leases and reference counting are **not introduced**;
 - only then is a fingerprint taken, and a stable fingerprint is taken **only of the explicitly injected values and the configuration that affects startup** (`command/args/cwd/transport`); the **whole ambient env is not hashed**;
-- **the moment at which credential rotation/revocation takes effect must be stated plainly**: **it has landed as "update invalidates"** (issue #981 ②⑦) —— after a credential is rotated/revoked or an entry's manifest is updated,
+- **the moment at which credential rotation/revocation takes effect must be stated plainly**: **it has landed as "update invalidates"** (issue #981 ②⑦) — after a credential is rotated/revoked or an entry's manifest is updated,
   the platform hub reaps the whole group of resident processes for that slug **immediately**, and the next call starts a new process with the new credentials/new spec; the run already in flight fails with `mcp_unreachable`.
   not taking the mutex is deliberate: revocation cannot wait for an in-flight call that may be hung to finish (single-request cap 300 s).
 
@@ -484,13 +484,13 @@ idle ──list/call needs metadata or a call──▶ starting ──handshake 
    (the process is kept for the next call, and is not reaped just because one deadline expired).
    The criteria: the two queue-expiry cases in `portal/test/mcp-hub.test.js` (one each for `callTool` / `listTools`),
    the fake server receives only 1 `tools/call`.
-2. **cancellation semantics = stop waiting locally**: the worker's abort only stops waiting locally, it **does not undo hub side effects that were already committed**, and it **does not** pull already-queued calls out of the queue —— this must be spelled out in the UI/docs, so that nobody assumes "I pressed stop, so nothing happened".
-3. **the effective cap on timeouts** (landed, issue #981 ④): the effective value = `clampTimeout(timeout_ms ?? callTimeoutMs)`——
+2. **cancellation semantics = stop waiting locally**: the worker's abort only stops waiting locally, it **does not undo hub side effects that were already committed**, and it **does not** pull already-queued calls out of the queue — this must be spelled out in the UI/docs, so that nobody assumes "I pressed stop, so nothing happened".
+3. **the effective cap on timeouts** (landed, issue #981 ④): the effective value = `clampTimeout(timeout_ms ?? callTimeoutMs)` — 
    if `timeout_ms` **is configured** it wins (clamped to 300 s, `MAX_CALL_TIMEOUT_MS`); only when it is **not configured** is the constructor argument `callTimeoutMs`
    used (the default 60 s). `loadServerSpec` therefore **must not** pre-bake "not configured" into 60 s (otherwise `?? callTimeoutMs` would be dead code,
    the custom default would not take effect, and HA-7 in `portal/test/mcp-hub.test.js` would degrade into really waiting 60 s). The old form
    `min(spec.timeoutMs, callTimeoutMs)` truncated every manifest `timeout_ms` in the 60–300 s range straight back to 60 s.
-4. **protocol-level cancellation and a local stop are not the same thing**: `notifications/cancelled` in §1 is a cancellation request **sent to the upstream server** (it may comply, or it may already have finished executing); worker abort / hub queue expiry is only **stopping to wait locally**. Neither **guarantees** undoing upstream side effects —— do not write them as "cancel = rollback".
+4. **protocol-level cancellation and a local stop are not the same thing**: `notifications/cancelled` in §1 is a cancellation request **sent to the upstream server** (it may comply, or it may already have finished executing); worker abort / hub queue expiry is only **stopping to wait locally**. Neither **guarantees** undoing upstream side effects — do not write them as "cancel = rollback".
 
 ### 6.9.5 Known gaps (registered, not fixed in this contract)
 
@@ -596,7 +596,7 @@ idle ──list/call needs metadata or a call──▶ starting ──handshake 
   the `approvals` table requires `tool_call_id` to reference an **already existing** `tool_calls` row.
 - ⇒ **P1 does not implement runtime approval**. A dangerous tool may only be marked `exposure='hidden'` (not materialized, unreachable).
 - explicitly written down: **the approval channel (API + UI + IPC order of landing in the DB) is a prerequisite of P2**, and it is listed among the start prerequisites of `#609`.
-- it is never allowed to "execute automatically first because approval is not wired up" —— this is fail-open, a red-line.
+- it is never allowed to "execute automatically first because approval is not wired up" — this is fail-open, a red-line.
 
 ---
 
@@ -687,12 +687,12 @@ idle ──list/call needs metadata or a call──▶ starting ──handshake 
 ⇒ the descendants survive until the end of the container lifecycle.
 
 **the adjudication: do not fix, register it as a boundary.** the reason: after the group leader exits, finishing off by pgid carries a **PID reuse** risk (it may kill an unrelated process group),
-and the repository has long been in these very terms for shell child process groups (the `agentd.js` `shellPgids`) —— "natural exit, no finish-off,
+and the repository has long been in these very terms for shell child process groups (the `agentd.js` `shellPgids`) — "natural exit, no finish-off,
 the whole group is finished off only on the worker's termination path". the two channels must use consistent terms, otherwise a "shell groups conservative, MCP groups aggressive"
 hidden asymmetry would appear; changing this is a security-policy change, it should go through a design review rather than changing code along with one audit.
 
 **a runnable criterion (when changing it, make it red first)**: MC-6 in `runner/test/mcp-client.test.js`, "when the child process has already exited naturally
-`close()` no longer does a finish-off" —— to really make the MCP side more aggressive than the shell side, this test goes red, and whoever changes it must explain in the PR
+`close()` no longer does a finish-off" — to really make the MCP side more aggressive than the shell side, this test goes red, and whoever changes it must explain in the PR
 "why the MCP PID reuse risk is acceptable".
 
 **the real upper bound of the risk**: a server that would leave descendants behind after the group leader exits is itself "a resident process with no lifecycle management",
@@ -721,7 +721,7 @@ launching all of them at session start (a per-run worker + pi measured 100 serve
 it can only hand "which tool of which server to call, and what the arguments are" to the platform, and the platform makes the call once on its behalf and returns the result.
 
 why not let the container connect itself: **getting the credential equals getting the ability to "connect directly to that whole intranet"**. form factor ② (injecting values into the container env)
-gives both of these to the FDE together —— what runs inside the container is user-controllable code, so the boundary "the private network is reachable only by the platform" is in fact
+gives both of these to the FDE together — what runs inside the container is user-controllable code, so the boundary "the private network is reachable only by the platform" is in fact
 distributed together with the credential. form factor ③ cuts the two apart: **capability is distributed (which tool can be called), the credential is not distributed (cannot reach anything else)**.
 the cost is one extra hop (container → platform → private network), and what is gained is: changing the credential does not touch the FDE, private-network addresses do not leave the platform,
 a single call has a platform-side record.
@@ -732,13 +732,13 @@ a single call has a platform-side record.
   **per-container Bearer token**, no second scheme is built; the contract is in `docs/api/portal.md` §4.18-3).
 - the input has only three fields: `{ slug, tool, args }`; the output is `{ ok: true, result }` (`result` is the verbatim return of MCP
   `tools/call`) or `{ ok: false, error: { code } }`.
-- **the FDE identity is derived only from the container token** (`fde_name` is on `identity.container`, not on `user` ——
+- **the FDE identity is derived only from the container token** (`fde_name` is on `identity.container`, not on `user` — 
   this is the same pitfall and the same handling as `/api/internal/mcp/servers`), and the body/query may not specify the FDE.
 - the process pool (`portal/src/mcp-hub.js`): by `slug` **lazy start + resident reuse**; a process dying or timing out ⇒
   **this call is not retried** (`tools/call` may already have run its side effects, in the same terms as conclusion 6 of §0), and it is launched again on the next call.
 - restart uses **exponential backoff with a ceiling**: only "start / handshake failure" counts as a failure (dying after it is up is not counted, otherwise one crash
   would hold back the next call), the backoff starts at `250 ms`, `×2`, capped at `30 s`; a new call within the window gets `429 mcp_backoff` straight away
-  ——**the gate blocks before spawn**, so "do not hammer the private network with infinite retries" is delivered by not spawning, not by sleeping.
+ — **the gate blocks before spawn**, so "do not hammer the private network with infinite retries" is delivered by not spawning, not by sleeping.
 - process discipline **copies §6.8 / §12.1 verbatim** (`detached:true` forms its own process group ⇒ kill hits `-pgid`;
   `stdin.end()` → `SIGTERM` → grace → `SIGKILL`; the group leader exiting naturally **no finish-off**; env **whitelist** + slot values).
   **does not import `runner/lib/mcp-client.js`**: the build context of the portal image is isolated from `runner/`
@@ -763,7 +763,7 @@ we can only deny, `container_identity_missing`).
 - **deny ⇒ zero upstream requests** (not "denied but first ask upstream"): if a criterion fails we return, neither spawning nor sending a frame.
   This is pinned by two lines of evidence: the fake server's own call-count file reads 0, and the hub's `callTool` spy count reads 0.
 - relation to §5.1: §5.1's materialized read face (`listMcpServersForFde`) additionally filters `exposure === 'hidden'`,
-  that is the terms of the **shipped list**; the criteria in this section do **not include** exposure——whether a call is allowed looks only at the three criteria above,
+  that is the terms of the **shipped list**; the criteria in this section do **not include** exposure — whether a call is allowed looks only at the three criteria above,
   do not tie the two together (tying them would produce "visible in the admin console but the call does not go through" or the reverse).
 - this slice does **not read** the values of `capability_param_values` (see §14.3); nor does it do the approval channel of §9 (approval of `hidden` tools
   in the hub is still P2).
@@ -782,7 +782,7 @@ we can only deny, `container_identity_missing`).
 
 Relation to §3.1 / §7.2 (why one thing has two carriers, not a duplicated implementation):
 
-- §3.1's `capability_param_values` is **in-database plaintext filled by the admin plane**, serving form ①/② —— those two forms
+- §3.1's `capability_param_values` is **in-database plaintext filled by the admin plane**, serving form ①/② — those two forms
   are in the terms of "the value must be shipped down to the container", so `GET /api/internal/mcp/servers` must hand out the plaintext value.
 - form ③'s terms are exactly the opposite: **the value must not leave the platform**. So its carrier is **a file on the platform disk**,
   not that column in the database. This slice reads only the "slot declarations" (to know which files to read), and does **not read** the values in the database.

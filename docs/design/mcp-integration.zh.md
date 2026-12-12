@@ -572,14 +572,14 @@ idle ──list/call 需要元数据或调用──▶ starting ──握手成�
   `transport` · `command`+`args`（stdio）/ `url`（http）· `exposure`（三档，带一行解释）·
   `lifecycle` · `timeout_ms` · **`reason`（必选下拉）** · `slots` 可增删行（name/kind/inject/required/description，
   `inject` 由 `transport` 自动锁定并显示只读说明）。
-- 详情新增「凭据」区：每槽 `name / kind / has_value / updated_at` + 「设置」modal（写入后只显示「已设置」）；
+- 详情新增「凭据」区：每槽 `name / kind / has_value / updated_at` + 「设置」modal（写入后只显示「已设置」；锚点 key `admin.market.secrets.title`，`portal/frontend/src/i18n/locales/zh-CN.ts:1174` / `en.ts:1176`，「设置」`zh-CN.ts:1178` / `en.ts:1180`，「已设置」`zh-CN.ts:1188` / `en.ts:1190`）；
   **没有任何读取入口**（源码级断言：不存在 `GET` 值字段的消费）。
-- 工具清单区：`manifest.tools_cache` + `tools_cache_at`；为空时写「还没有 FDE 连过这个 server」。
+- 工具清单区：`manifest.tools_cache` + `tools_cache_at`；为空时写「还没有 FDE 连过这个 server」（i18n key `market.mcp.toolsUnknown`，`zh-CN.ts:913` / `en.ts:910`，英文读作 "tool count unknown, no FDE has reached this server yet"）。
 
 ### 8.2 用户面（`MarketView.vue` 扩展）
 
 - 卡片加 `kind` 徽标 + `reason` 的 i18n 文案（不显示英文枚举）。
-- MCP 卡片：`exposure` + 工具数；`secrets_ready=false` ⇒ 启用按钮 disabled + 「等待管理员配置凭据」。
+- MCP 卡片：`exposure` + 工具数；`secrets_ready=false` ⇒ 启用按钮 disabled + 「等待管理员配置凭据」（i18n key `market.mcp.secretsPending`，`portal/frontend/src/i18n/locales/zh-CN.ts:905`，英文 `en.ts:902`）。
 - **没有填值输入框**。
 
 ### 8.3 i18n
