@@ -171,6 +171,10 @@ export class FakeInternalPool {
       const r = this._run(runId);
       if (!r) return { rows: [] };
       const s = this._session(r.session_id);
+      // 真实 SQL 是 `FROM chat_sessions s … WHERE r.id = $1 AND s.id = r.session_id` 的**内连接**：会话行没了
+      //   ⇒ 0 行，而不是「返回 run 行、cwd/model 为 NULL」——后者会把「session 已被删」这个真问题
+      //   掩盖成一次成功的 claim（#1088 评审第 2 轮：桩与真库语义对齐）。
+      if (!s) return { rows: [] };
       const derived = deriveSessionBoundModelColumn(sql, { ownerUserId: s?.user_id ?? null, bindings: this.llm.bindings });
       r.model = derived[SESSION_BOUND_MODEL_COLUMN] ?? null; // 真写进内存行，供用例断言 runs.model
       return {

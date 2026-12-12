@@ -10,8 +10,24 @@
 --      `fdeActiveBindingModelNameSql`（`llm.js`，谓词与心跳等价：state='active'、gateway='litellm'、
 --      密钥非空、主模型 id+name 齐备、embedding/vision 副槽成对——脏绑定落空即 NULL，不写空串）。
 --   ② `chat_sessions.model`：#1081 起会话 model 已是**读时派生**（sessions.js 五处读侧 + DTO 都不再读该列，
---      createSession 也不再写），全仓无代码读它；dev 库实测 `count(*), count(model)` = 205 行 / 0 个非 null
---      ⇒ 删它零数据损失。它是「会话级」这个错误粒度的历史遗留（模型是 run 属性，不是会话属性）。
+--      createSession 也不再写），全仓无代码读它。它是「会话级」这个错误粒度的历史遗留（模型是 run 属性，
+--      不是会话属性）。dev 库实测 `count(*), count(model)` = 205 行 / 0 个非 null，但那**只证明这一个库**
+--      ⇒ 删它是否零数据损失不能靠这一条实测背书，改由下面的「删列前非 NULL 预检」逐库现查。
+--
+-- ⚠ 数据安全护栏（issue #1088 评审第 2 轮必改）：**宁可让部署卡住，也不静默丢数据。**
+--   旧版本实例、其它部署里 `chat_sessions.model` 完全可能真有历史值；`DROP COLUMN` 是**不可回滚找回**的
+--   （删了就得靠备份/归档才能恢复），而无条件删掉的失败模式是「悄悄少了一列」——没有报错、没有台账异常，
+--   只有某天有人发现历史值没了。所以这里的选择是 **fail closed**：只要该列还剩一个非 NULL 值就
+--   `RAISE EXCEPTION`（`ERRCODE = 'data_exception'` = 22000）中止 ⇒ `portal/src/migrate.js` 不写
+--   `schema_migrations`、容器停在原地、错误摆在部署日志里，比带着少了一列的数据继续跑诚实得多。
+--   处置方式（人工三步，之后重跑同一条迁移即可，无需改代码）：
+--     ① 导出确认：`SELECT id, model FROM chat_sessions WHERE model IS NOT NULL;`
+--     ② 确认这些值无用（或已另存）后清空：`UPDATE chat_sessions SET model = NULL WHERE model IS NOT NULL;`
+--     ③ 重跑迁移（本文件可重放，见下）。
+--   位置：预检在**任何 DDL 之前**（连 `runs ADD COLUMN` 都还没跑），所以「中止」=「什么都没改」——
+--   migrate.js 的每迁移单事务会回滚，即便有人**裸**跑整文件，简单查询的隐式事务同样把前面的语句一起回滚。
+--   幂等：第二遍重放时该列已被本迁移删掉，`SELECT … WHERE model IS NOT NULL` 会因「列不存在」直接报错，
+--   所以预检先查 `information_schema.columns`，列不存在 ⇒ 跳过预检（零 DDL、不报错）。
 --
 -- ⚠ 诚实度（必须在 model.md/portal.md 同步）：本列是「**claim 时刻的绑定名**」，**不是 runner 回报的真值**。
 --   runner（`worker.js`）算出的 modelName 只塞进引擎 config、不回报 portal ⇒ 真值在 portal 侧拿不到（那是 B 方案，
@@ -31,18 +47,41 @@
 --   `model text,` 且**没有** runs.model，这不是漂移，是冻结基线的既定形状（model.md 有对应说明）。
 --
 -- 幂等可重放（deploy/migrations/README.md 单文件约定）：`ADD COLUMN IF NOT EXISTS` / `DROP COLUMN IF EXISTS`
---   第二遍是零 DDL 空操作；事务边界归 `portal/src/migrate.js`，故本文件**不写** BEGIN/COMMIT；
+--   第二遍是零 DDL 空操作；**两处 DO 块都以 `information_schema.columns` 现查列存在性**（预检：列已删 ⇒ 跳过；
+--   证据：列在不在只报 true/false），所以第二遍不会因为「列不存在」而炸；
+--   事务边界归 `portal/src/migrate.js`，故本文件**不写** BEGIN/COMMIT；
 --   `SET lock_timeout` 让「被长事务挡住」变成可重试错误；末尾 DO 块只读，打印重放证据。
 
 SET lock_timeout = '5s';
 
+-- ⓪ 删列前的数据安全预检（fail closed）：`chat_sessions.model` 还有非 NULL 值 ⇒ 中止，什么都不改。
+--   语义与处置见头注「⚠ 数据安全护栏」：**宁可让部署卡住、也不静默丢数据**（人工导出确认 → 清空该列 → 重跑）。
+--   列已不存在（本迁移已应用过的库重放第二遍）⇒ 跳过，幂等安全。
+DO $$
+DECLARE n bigint;
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM information_schema.columns
+     WHERE table_schema = 'public' AND table_name = 'chat_sessions' AND column_name = 'model'
+  ) THEN
+    RAISE NOTICE '0055: chat_sessions.model 已不存在 ⇒ 跳过非 NULL 预检（幂等重放，零 DDL）';
+    RETURN;
+  END IF;
+  SELECT COUNT(*) INTO n FROM chat_sessions WHERE model IS NOT NULL;
+  IF n > 0 THEN
+    RAISE EXCEPTION '0055: chat_sessions.model 有 % 行非 NULL —— 删列会丢数据。请先人工确认这些值（导出/清空）后重跑迁移；迁移已中止，未做任何 DDL。', n
+      USING ERRCODE = 'data_exception';
+  END IF;
+END $$;
+
 -- ① run 级模型快照：可空、无默认（历史行保持 NULL，不回填）。
 ALTER TABLE runs ADD COLUMN IF NOT EXISTS model text;
 
--- ② 删除会话级死列：#1081 起 model 已是读时派生，无代码读写，实测恒空 ⇒ 零数据损失。
+-- ② 删除会话级死列：#1081 起 model 已是读时派生，无代码读写；是否真有数据由上面的预检逐库现查（预检不过 ⇒ 到不了这里）。
 ALTER TABLE chat_sessions DROP COLUMN IF EXISTS model;
 
 -- 重放证据（纯读）：runs.model 非空行数 + chat_sessions.model 是否已不存在（应为 false）。
+--   本块同样只查 information_schema、不碰 `chat_sessions.model` 这个列名 ⇒ 列被删后重放也不报错。
 DO $$
 DECLARE n bigint; still_has boolean;
 BEGIN

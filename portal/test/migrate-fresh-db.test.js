@@ -505,7 +505,8 @@ test('0054-password-reset-codes：全新库建表成功、整文件重放两次�
 // ---------------------------------------------------------------------------
 // #1088：0055 的全新库效果 + 幂等重放。断两件事：
 //   ① 迁移跑完 → runs 有 model 列（可空）、chat_sessions 无 model 列（死列已删）；
-//   ② 再跑一遍 0055（IF [NOT] EXISTS）⇒ 列形状零变化（幂等）。只在有 PG 时跑。
+//   ② 再跑一遍 0055（IF [NOT] EXISTS）⇒ 列形状零变化（幂等）；同时证明**删列前的非 NULL 预检在列
+//     已不存在时跳过**（不炸在「列不存在」上）。只在有 PG 时跑。
 // ---------------------------------------------------------------------------
 test('0055-runs-model：全新库 runs 有 model 列 / chat_sessions 无 model 列 + 重放幂等', { skip: SKIP }, async () => {
   const MIG0055 = fs.readFileSync(
@@ -524,9 +525,79 @@ test('0055-runs-model：全新库 runs 有 model 列 / chat_sessions 无 model �
         `SELECT is_nullable FROM information_schema.columns
           WHERE table_schema = 'public' AND table_name = 'runs' AND column_name = 'model'`);
       assert.equal(nullable.rows[0].is_nullable, 'YES', 'runs.model 必须可空（历史行保持 NULL，不回填）');
-      await pool.query(MIG0055); // 幂等重放（IF [NOT] EXISTS ⇒ 零 DDL）
+      await pool.query(MIG0055); // 幂等重放（IF [NOT] EXISTS ⇒ 零 DDL；且此刻列已不存在 ⇒ 预检必须跳过而不是报错）
       assert.equal(await hasModel('runs'), 1, '重放 0055 后 runs.model 仍在');
       assert.equal(await hasModel('chat_sessions'), 0, '重放 0055 后 chat_sessions 仍无 model 列');
+    } finally {
+      await pool.end();
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// #1088 评审第 2 轮（必改 1）：0055 的**删列前非 NULL 预检**（数据安全护栏）。
+//   上一条用例给不了这个信号：全新库里 chat_sessions 一行都没有，「恒 NULL」是平凡的。
+//   这里把「旧版本实例 / 其它部署真带着历史值」这个形状造出来：迁移跑完后把列补回来并插一行非 NULL，
+//   再重跑 0055 ⇒ 必须**中止**（data_exception）且**列还在**（DDL 未执行、数据未丢）。
+//   口径：**宁可让部署卡住、也不静默丢数据**（人工导出确认 → 清空 → 重跑）。只在有 PG 时跑。
+// ---------------------------------------------------------------------------
+test('0055-runs-model：chat_sessions.model 有非 NULL 值 ⇒ 迁移中止且列还在（删列护栏）', { skip: SKIP }, async () => {
+  const MIG0055 = fs.readFileSync(
+    path.join(HERE, '../../deploy/migrations/0055-runs-model.sql'), 'utf8');
+  await withFreshDatabase(async (database) => {
+    const pool = mkPool(dbUrl(database), { max: 1 });
+    try {
+      await migrate(pool, { env: { DATABASE_URL: dbUrl(database) }, log: { log: () => {} } });
+      const hasModel = async (table) => (await pool.query(
+        `SELECT 1 FROM information_schema.columns
+          WHERE table_schema = 'public' AND table_name = $1 AND column_name = 'model'`,
+        [table])).rows.length;
+
+      // ① 干净库（model 全 NULL）：迁移成功、列被删。
+      assert.equal(await hasModel('runs'), 1, '① runs.model 必须已加上');
+      assert.equal(await hasModel('chat_sessions'), 0, '① 干净库（无非 NULL）迁移后 chat_sessions.model 必须已被删');
+
+      // 还原成「旧实例带着历史值」的形状：列还在 + 1 行非 NULL（全新库表是空的，必须自己造）。
+      await pool.query(`ALTER TABLE chat_sessions ADD COLUMN model text`);
+      await pool.query(`
+        WITH u AS (
+          INSERT INTO users (login, email) VALUES ('guardrail-user', 'guardrail@e.io') RETURNING id
+        ), p AS (
+          INSERT INTO projects (user_id, name, repo_url, root_path, slot)
+               SELECT id, 'guardrailproj', 'file:///srv/guardrailproj.git', '~/projects/guardrailproj', 0
+                 FROM u RETURNING id, user_id
+        )
+        INSERT INTO chat_sessions (user_id, project_id, model)
+             SELECT user_id, id, 'deepseek-v3 (legacy)' FROM p`);
+      const nonNull = async () => (await pool.query(
+        `SELECT count(*)::int AS n FROM chat_sessions WHERE model IS NOT NULL`)).rows[0].n;
+      assert.equal(await nonNull(), 1, '前置条件：此刻确实有 1 行非 NULL');
+
+      // ② 有非 NULL 值 ⇒ 重跑 0055 必须**报错中止**（而不是静默删列），且 DDL 一点没执行。
+      const err = await pool.query(MIG0055).then(() => null, (e) => e);
+      assert.ok(err, '② 有非 NULL 历史值时重跑 0055 必须报错（静默成功 = 静默丢数据）');
+      assert.equal(err.code, '22000', `② 必须是 data_exception(22000)，实得 ${err.code} / ${err.message}`);
+      assert.match(String(err.message), /chat_sessions\.model/, '② 错误要点名是哪一列');
+      assert.match(String(err.message), /重跑/, '② 错误要告诉运维处置方式（人工确认后重跑）');
+      assert.equal(await hasModel('chat_sessions'), 1, '② 中止后列必须还在（DDL 未执行 = 什么都没改）');
+      assert.equal(await nonNull(), 1, '② 中止后那行历史值必须还在（没被删列带走）');
+
+      // 处置走通（头注写的三步）：人工清空 ⇒ 重跑 ⇒ 列被删（护栏不是一堵死墙）。
+      await pool.query(`UPDATE chat_sessions SET model = NULL WHERE model IS NOT NULL`);
+      await pool.query(MIG0055);
+      assert.equal(await hasModel('chat_sessions'), 0, '清空后重跑必须把列删掉');
+
+      // ③ 重放：迁移已应用后再次执行同一文件 ⇒ 不报错（预检跳过）。
+      const replay = await pool.query(MIG0055).then(() => null, (e) => e);
+      assert.equal(replay, null, `③ 已应用后重放必须不报错（预检须容忍列已不存在），实得 ${replay?.message}`);
+      assert.equal(await hasModel('runs'), 1, '③ 重放后 runs.model 仍在');
+
+      // 反向自证：护栏不是恒真——此刻该列真的已不在，裸查它必须报「列不存在」（42703）；
+      //   这同时说明上面③的通过靠的是预检先判存在性，而不是 PG 对缺列宽松。
+      const bare = await pool.query(`SELECT count(*) FROM chat_sessions WHERE model IS NOT NULL`)
+        .then(() => null, (e) => e);
+      assert.ok(bare, '裸查已删的列必须报错（否则「预检先判存在性」那条断言是恒真的）');
+      assert.equal(bare.code, '42703', `裸查缺列应是 42703，实得 ${bare.code}`);
     } finally {
       await pool.end();
     }

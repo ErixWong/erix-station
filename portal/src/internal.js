@@ -343,7 +343,14 @@ async function tryClaim(pool, { container, user, capacity, now = new Date(), bas
     [row.run_id],
   );
   const runRow = run.rows?.[0];
-  if (!runRow) return null;
+  if (!runRow) {
+    // issue #1088 评审第 2 轮：只补可观测性，**不改控制流**（仍 return null）。上面那条 UPDATE 已经把
+    //   queue 行 claim 了（attempts+1、租约已置），而 run 行取不到 ⇒ 本次 claim 白耗：ticket 没发出去、
+    //   attempts 却涨了。最常见成因是本语句 `FROM chat_sessions s … WHERE s.id = r.session_id` 是内连接，
+    //   而**会话已被删**（run 行成了孤儿）；不留痕就只能从「reaper 看到租约到期」反推。
+    log?.warn?.(`[internal] claimed queue row but run row not found (session likely deleted, claim wasted): run_id=${row.run_id} queue_id=${row.queue_id} attempts=${row.attempts}`);
+    return null;
+  }
 
   // P5：cwd 为权威绑定；run.project 快照（目录名/根路径）供旧 agentd 过渡兼容。
   const projectName = typeof runRow.cwd === 'string'

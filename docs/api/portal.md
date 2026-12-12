@@ -1439,7 +1439,7 @@ curl -sk --resolve admin.fde.erix.vip:9443:127.0.0.1 -H 'Authorization: Bearer s
 | `status` | `active` \| `archived` |
 | `last_seq` | 该 session 已分配的最大 `seq`（messages 与 run_events **共用同一分配器**，schema.sql §3；SSE 断线补发的基准，规格 §10.2） |
 | `active_run_id` | 进行中 run 的 id，无则 `null` |
-| `model` | **只读、读时派生**（issue #1081）：会话属主 active FDE LLM 绑定的 `main_model_name`（`fde_llm_bindings`，谓词与心跳同源）；无 active 绑定 ⇒ `null`。它回答的是「**下一个 run 会用哪个模型**」，不是「当前 run 正在用哪个」（`runs` 无 `model` 列、`run_start` 不在 SSE 白名单）。`chat_sessions.model` 列已由增量迁移 `0055-runs-model.sql` **删除**（#1088；删前列已是 legacy、不读不写，dev 库实测恒 NULL ⇒ 零数据损失；冻结基线 `schema.sql` 里仍列着它，**以迁移为准**，见 model.md §1.6） |
+| `model` | **只读、读时派生**（issue #1081）：会话属主 active FDE LLM 绑定的 `main_model_name`（`fde_llm_bindings`，谓词与心跳同源）；无 active 绑定 ⇒ `null`。它回答的是「**下一个 run 会用哪个模型**」，不是「当前 run 正在用哪个」（`runs.model` 是 **claim 时刻的快照**、不是 runner 回报的实时真值；`run_start` 也不在 SSE 白名单 ⇒ 运行中的模型从不以实时事件形式到达前端）。`chat_sessions.model` 列已由增量迁移 `0055-runs-model.sql` **删除**（#1088；删前列已是 legacy、不读不写；**删列前带非 NULL 预检护栏**：旧实例/其它部署里该列若还有历史值 ⇒ 迁移直接中止而不是静默删列，人工导出确认→清空→重跑，见该迁移头注；冻结基线 `schema.sql` 里仍列着它，**以迁移为准**，见 model.md §1.6） |
 
 ```json
 // Message（§9.2 第①层：人看的对话）

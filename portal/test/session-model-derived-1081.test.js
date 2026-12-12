@@ -7,7 +7,8 @@
 //   * 下一个 run 生效 —— 心跳默认 15000ms（`runner/agentd.js:62` 的 `ERIX_HEARTBEAT_MS`）⇒
 //     改绑定后最多 15s，下一个 RUN_START 带新名；
 //   * run 进行中改绑定后端直接拒（`portal/src/llm.js` 的 `409 active_run_conflict`，需 `force=true`）。
-// 「当前 run 正在用哪个」前端拿不到：`runs` 表没有 model 列，`run_start` 也不在 SSE 白名单。
+// 「当前 run 正在用哪个」前端拿不到实时真值：`runs.model`（#1088，迁移 0055）是 **claim 时刻的快照**、
+// 不是 runner 回报的真值，而 `run_start` 也不在 SSE 白名单 ⇒ 运行中的模型从不以实时事件到达前端。
 //
 // 隔离约定（docs/testing.md §2.1）：内存桩池，不碰真实 DB。派生列的模拟集中在
 // `./fake-session-model-derive.js`（按 SQL 说的做：漏片段/漏谓词都会当场红或抛）。

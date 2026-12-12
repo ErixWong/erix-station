@@ -1950,8 +1950,8 @@ test('迁移 0048-users-locale：users.locale 可空 + 值域不写 DB CHECK + �
   const file = '0048-users-locale.sql';
   assert.ok(files.includes(file), '0048-users-locale 存在');
   // #850 追加 0049、…、#1011 追加 0053 后，0048 不再是末位；这里的语义是「0048 号位没被人插走」。
-  assert.ok(files.indexOf(file) === files.length - 8, '0048 号位没被插走（0049 / 0050 / 0051 / 0052 / 0053 / 0054 在它之后）');
-  assert.equal(Number(files[files.length - 1].slice(0, 4)), MIGRATION_HEAD, 'head=0049（连续无空洞）');
+  assert.ok(files.indexOf(file) === files.length - 8, '0048 号位没被插走（0049 / 0050 / 0051 / 0052 / 0053 / 0054 / 0055 在它之后）');
+  assert.equal(Number(files[files.length - 1].slice(0, 4)), MIGRATION_HEAD, '末位号 = MIGRATION_HEAD（现势 55，连续无空洞）');
 
   const sql = fs.readFileSync(path.join(dir, file), 'utf8');
   // 列定义：可空（无 NOT NULL）、宽 8、幂等
@@ -1987,9 +1987,9 @@ test('迁移 0049-notifications-title-key：两列可空 + title NOT NULL 不动
   const file = '0049-notifications-title-key.sql';
   assert.ok(files.includes(file), '0049-notifications-title-key 存在');
   // #346 追加 0050、…、#1011 追加 0053 后，0049 不再是末位；这里的语义是「0049 号位没被人插走，且紧接 0048」。
-  assert.ok(files.indexOf(file) === files.length - 7, '0049 号位没被插走（0050 / 0051 / 0052 / 0053 / 0054 在它之后）');
+  assert.ok(files.indexOf(file) === files.length - 7, '0049 号位没被插走（0050 / 0051 / 0052 / 0053 / 0054 / 0055 在它之后）');
   assert.equal(files[files.indexOf(file) - 1], '0048-users-locale.sql', '0049 紧接在 0048 之后（连续无空洞）');
-  assert.equal(Number(files[files.length - 1].slice(0, 4)), MIGRATION_HEAD, 'head=0049');
+  assert.equal(Number(files[files.length - 1].slice(0, 4)), MIGRATION_HEAD, '末位号 = MIGRATION_HEAD（现势 55）');
 
   const sql = fs.readFileSync(path.join(dir, file), 'utf8');
   assert.match(sql, /ALTER TABLE notifications/i);
@@ -2029,12 +2029,12 @@ test('迁移 0050-messages-cancelled-at：messages.cancelled_at 可空 + 不写 
   const files = fs.readdirSync(dir).filter((f) => /^\d{4}-.*\.sql$/.test(f)).sort();
   const file = '0050-messages-cancelled-at.sql';
   assert.ok(files.includes(file), '0050-messages-cancelled-at 存在');
-  assert.equal(files[files.length - 6], file, '0050 号位没被插走（0051 / 0052 / 0053 在它之后，连续无空洞）');
-  assert.equal(Number(files[files.length - 1].slice(0, 4)), MIGRATION_HEAD, 'head=0050');
+  assert.equal(files[files.length - 6], file, '0050 号位没被插走（0051 / 0052 / 0053 / 0054 / 0055 在它之后，连续无空洞）');
+  assert.equal(Number(files[files.length - 1].slice(0, 4)), MIGRATION_HEAD, '末位号 = MIGRATION_HEAD（现势 55）');
   assert.deepEqual(
     files.map((f) => Number(f.slice(0, 4))),
     MIGRATION_NUMS,
-    '迁移编号 = 1..50 连续（0050 已由本单填上 ⇒ 严格连续）',
+    '迁移编号 = 1..head 连续（head 现势 55；0050 已由本单填上 ⇒ 严格连续）',
   );
 
   const sql = fs.readFileSync(path.join(dir, file), 'utf8');
@@ -2070,8 +2070,8 @@ test('迁移 0052-audit-indexes：action/target 两条前缀索引 + text_patter
   const files = fs.readdirSync(dir).filter((f) => /^\d{4}-.*\.sql$/.test(f)).sort();
   const file = '0052-audit-indexes.sql';
   assert.ok(files.includes(file), '0052-audit-indexes 存在');
-  assert.equal(files[files.length - 4], file, '0052 不是末位（0053-users-login-email-lower-ux 追加在其后，绝对位置钉住）');
-  assert.equal(Number(files[files.length - 1].slice(0, 4)), MIGRATION_HEAD, '末位是 0053，其号 = MIGRATION_HEAD（现势 53，连续无空洞）');
+  assert.equal(files[files.length - 4], file, '0052 不是末位（0053-users-login-email-lower-ux / 0054-password-reset-codes / 0055-runs-model 追加在其后，绝对位置钉住）');
+  assert.equal(Number(files[files.length - 1].slice(0, 4)), MIGRATION_HEAD, '末位是 0055，其号 = MIGRATION_HEAD（现势 55，连续无空洞）');
 
   const sql = fs.readFileSync(path.join(dir, file), 'utf8');
   // 两条索引都在，且都走 text_pattern_ops（前缀 LIKE）+ IF NOT EXISTS（幂等）
@@ -2114,8 +2114,8 @@ test('迁移 0053-users-login-email-lower-ux：DO 预检 + 换约束为两条表
   const file = '0053-users-login-email-lower-ux.sql';
   assert.ok(files.includes(file), '0053-users-login-email-lower-ux 存在');
   // #1034 追加 0054 后 0053 不再是末位；语义不变：**0053 号位没被插走**，它后面只许追加。
-  assert.equal(files[files.length - 3], file, '0053 号位没被插走（0054 追加在它后面）');
-  assert.equal(Number(files[files.length - 1].slice(0, 4)), MIGRATION_HEAD, '末位号 = MIGRATION_HEAD（现势 54，连续无空洞）');
+  assert.equal(files[files.length - 3], file, '0053 号位没被插走（0054 / 0055 追加在它后面）');
+  assert.equal(Number(files[files.length - 1].slice(0, 4)), MIGRATION_HEAD, '末位号 = MIGRATION_HEAD（现势 55，连续无空洞）');
 
   const sql = fs.readFileSync(path.join(dir, file), 'utf8');
   // ① DO 预检块（fail closed：大小写变体重复 → RAISE EXCEPTION 中止，绝不静默改数据）
@@ -2153,12 +2153,14 @@ test('迁移 0053-users-login-email-lower-ux：DO 预检 + 换约束为两条表
 // ---------------------------------------------------------------------------
 // 迁移 0055-runs-model（issue #1088）：runs.model（claim 时刻绑定名快照）+ 删死列 chat_sessions.model。
 // 口径：两条 DDL 一体——加 run 级真记录 + 删会话级恒空死列（模型是 run 属性，不是会话属性）。
-// 断言：① 文件存在且是末位（head=55）；② 含两条 ALTER（ADD runs.model IF NOT EXISTS / DROP chat_sessions.model IF EXISTS）；
+// 断言：⓪ **删列前的数据安全护栏**（评审第 2 轮必改）：预检 DO 块在 DROP 之前，非 NULL ⇒ RAISE EXCEPTION
+//     （ERRCODE data_exception）中止；且两处 DO 块都先查 information_schema ⇒ 重放第二遍（列已不存在）不炸；
+//   ① 文件存在且是末位（head=55）；② 含两条 ALTER（ADD runs.model IF NOT EXISTS / DROP chat_sessions.model IF EXISTS）；
 //   ③ 剔 DO 块后语句头只允许 SET lock_timeout / ALTER TABLE；不写顶层 BEGIN/COMMIT；
 //   ④ 头注引用 #1088 与诚实度关键词；⑤ baseline 冻结反向校验：baseline 仍列 chat_sessions.model 且不含 runs.model
 //     （证明只走增量、未回写；实际库以迁移为准）。
 // ---------------------------------------------------------------------------
-test('迁移 0055-runs-model：ADD runs.model + DROP chat_sessions.model + 零 baseline 回写', () => {
+test('迁移 0055-runs-model：ADD runs.model + 删列前非 NULL 预检 + DROP chat_sessions.model + 零 baseline 回写', () => {
   const dir = path.join(HERE, '../../deploy/migrations');
   const files = fs.readdirSync(dir).filter((f) => /^\d{4}-.*\.sql$/.test(f)).sort();
   const file = '0055-runs-model.sql';
@@ -2167,12 +2169,31 @@ test('迁移 0055-runs-model：ADD runs.model + DROP chat_sessions.model + 零 b
   assert.equal(Number(files[files.length - 1].slice(0, 4)), MIGRATION_HEAD, '末位号 = MIGRATION_HEAD（现势 55）');
 
   const sql = fs.readFileSync(path.join(dir, file), 'utf8');
-  // ② 两条 DDL 逐字钉：加列（可空无默认）+ 删列（死列，用户已确认）
+  // ⓪ 删列前的数据安全预检（issue #1088 评审第 2 轮）：**宁可让部署卡住，也不静默丢数据**。
+  //    静态只能钉形状（真库上「非 NULL ⇒ 中止」在 migrate-fresh-db.test.js 里跑）。
+  assert.match(sql, /DO\s+\$\$/i, '必须有一个 DO 预检块');
+  assert.match(sql, /RAISE EXCEPTION/, '预检块必须 RAISE EXCEPTION 中止（不是 RAISE NOTICE 呷过去）');
+  assert.match(sql, /USING\s+ERRCODE\s*=\s*'data_exception'/i, "中止必须带 USING ERRCODE = 'data_exception'（22000）");
+  assert.match(sql, /SELECT COUNT\(\*\) INTO n FROM chat_sessions WHERE model IS NOT NULL/i,
+    '预检必须现查非 NULL 行数（不是只靠头注里那条 dev 库实测）');
+  //    幂等：重放第二遍时列已被本迁移删掉 ⇒ `WHERE model IS NOT NULL` 会因「列不存在」直接报错，
+  //    所以预检与末尾证据块**两处都必须先查 information_schema.columns**。
+  const noComment = sql.replace(/^\s*--.*$/gm, '');
+  assert.equal((noComment.match(/information_schema/gi) || []).length, 2,
+    '预检块与重放证据块各查一次 information_schema（两处都得容忍「列已不存在」）');
+  assert.match(sql, /IF NOT EXISTS \(\s*SELECT 1 FROM information_schema\.columns[\s\S]{0,240}?chat_sessions[\s\S]{0,120}?model/i,
+    '预检块必须先判列存在性，不存在 ⇒ 跳过（重放安全）');
+  const dropIdx = sql.search(/ALTER TABLE chat_sessions DROP COLUMN IF EXISTS model;/i);
+  assert.ok(sql.search(/DO\s+\$\$/i) < dropIdx, '预检 DO 块必须在 DROP COLUMN 之前（中止时未做任何 DDL）');
+  assert.ok(sql.search(/RAISE EXCEPTION/i) < dropIdx, 'RAISE EXCEPTION 必须在 DROP COLUMN 之前');
+  // ② 两条 DDL 逐字钉：加列（可空无默认）+ 删列（死列，预检过了才轮得到它）
   assert.match(sql, /ALTER TABLE runs ADD COLUMN IF NOT EXISTS model text;/i, '必须 ADD runs.model text（可空无默认）');
   assert.match(sql, /ALTER TABLE chat_sessions DROP COLUMN IF EXISTS model;/i, '必须 DROP chat_sessions.model（死列）');
-  // 剔 DO 块后校语句头：只允许 SET lock_timeout / ALTER TABLE（DO 块内部有分号，先整块剔）
-  const withoutDo = sql.replace(/^\s*DO\s+\$\$[\s\S]*?END\s+\$\$\s*;/im, '');
-  assert.ok(withoutDo.length < sql.length, 'DO 重放证据块必须存在且能被整块剔除');
+  // 剔 DO 块后校语句头：只允许 SET lock_timeout / ALTER TABLE（DO 块内部有分号，先整块剔；
+  //   **必须带 g**：本文件现在有两个 DO 块（预检 + 重放证据），只剔第一个会把残留的第二个当成语句头误判）
+  const withoutDo = sql.replace(/^\s*DO\s+\$\$[\s\S]*?END\s+\$\$\s*;/gim, '');
+  assert.ok(withoutDo.length < sql.length, 'DO 块必须存在且能被整块剔除');
+  assert.ok(!/DO\s+\$\$/i.test(withoutDo), '两个 DO 块（预检 + 重放证据）都被剔干净（剔除正则得带 g）');
   const stmts = withoutDo.replace(/^\s*--.*$/gm, '').split(';').map((s) => s.trim()).filter((s) => s.length > 0);
   assert.ok(stmts.length >= 3, '剔 DO 后至少剩 SET + 2 ALTER');
   for (const stmt of stmts) {
