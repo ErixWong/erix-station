@@ -412,17 +412,17 @@ Three users pre-created in the image: `erix`(1000) / `erix-agentd`(1001) / `erix
 
 ---
 
-## 8. readiness 语义（就绪判据）
+## 8. readiness semantics (readiness criteria)
 
-| 组件 | 「就绪」判据 | 消费方 |
+| Component | "readiness" criteria | Consumer |
 |---|---|---|
-| **station-db** | compose healthcheck 只判 **`pg_isready` 接受连接**（现读 compose `:51-56`，**不含**「迁移到 head」）；「迁移已到 head」是 **portal 自己**的 `/healthz` 判的（下一行），不是 DB 容器的健康口径 | portal `depends_on: service_healthy` → portal 才启动监听 |
-| **portal** | `/healthz`（= `/api/health`）返回 200 = DB 可达 + 迁移到 head + 无致命初始化错误（`migration_failed` 时返回 503） | compose healthcheck；Traefik 路由自然可服务（portal 未就绪时 502） |
-| **station-docker-proxy** | compose healthcheck `GET tcp://…:2375/_ping` 返 ok（§2.3）——但 portal 对它的 `depends_on` 只写 `service_started`，**健康状态不在启动链上**（现状，不是建议） | portal 首次调 Docker API 失败即报错（不依赖 compose 依赖位） |
-| **Traefik** | 进程 up + 监听 `TRAEFIK_WEB_PORT`/`TRAEFIK_WEBSECURE_PORT`（宿主 `ss -tln`）+ 静态/动态配置加载无错。`--api=false` 无 in-band ping → 无 healthcheck，靠 restart policy + reconciler 对账检测 | 无 compose 依赖；对账任务判「路由是否生效」 |
-| **agentd（FDE 容器）** | ① SSE 下行 `GET /api/internal/stream` 已建立；② 完成启动读（`manifest.json` 校验，user-space §3/§5.4）；③ 首次心跳上报成功（portal `containers.last_heartbeat` 在 45s 内刷新） | portal：`containers.status` 从 `creating` → `running`（心跳为在线证明，runner §4.2） |
+| **station-db** | the compose healthcheck only checks that **`pg_isready` accepts connections** (currently reads compose `:51-56`, **not** "migrations at head"); "migrations have reached head" is judged by **portal itself** via its `/healthz` (next row), not by the DB container's health criterion | portal `depends_on: service_healthy` → portal then starts listening |
+| **portal** | `/healthz` (= `/api/health`) returns 200 = DB reachable + migrations at head + no fatal init errors (returns 503 when `migration_failed`) | compose healthcheck; the Traefik route becomes naturally serviceable (502 when portal is not ready) |
+| **station-docker-proxy** | the compose healthcheck `GET tcp://…:2375/_ping` returns ok (§2.3) —— but portal's `depends_on` for it writes only `service_started`, and **health status is not on the startup chain** (the current state, not a recommendation) | portal reports an error immediately when its first Docker API call fails (it does not rely on the compose dependency position) |
+| **Traefik** | process up + listening on `TRAEFIK_WEB_PORT`/`TRAEFIK_WEBSECURE_PORT` (host `ss -tln`) + static/dynamic config loaded without error. `--api=false` has no in-band ping → no healthcheck; detection relies on the restart policy + reconciler reconciliation | no compose dependency; the reconciliation job decides whether the routes are in effect |
+| **agentd (FDE container)** | ① the SSE downlink `GET /api/internal/stream` is established; ② startup-read completion (validation of `manifest.json`, user-space §3/§5.4); ③ the first heartbeat report succeeds (portal `containers.last_heartbeat` refreshes within 45s) | portal: `containers.status` goes from `creating` → `running` (heartbeat is the proof of being online, runner §4.2) |
 
-> 全链路 readiness 顺序：`station-db` 健康 → `station-portal` 迁移+健康 → portal 注册 healthy → reconciler 写 Traefik 动态配置 → Traefik reload → agentd 连接 SSE + 心跳 → 容器 `running`。
+> Full-chain readiness order: `station-db` healthy → `station-portal` migrated + healthy → portal registers healthy → the reconciler writes the Traefik dynamic config → Traefik reload → agentd connects the SSE + heartbeat → the container is `running`.
 
 ---
 
