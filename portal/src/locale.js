@@ -1,8 +1,8 @@
 // issue #803 S1：服务端下发文案的请求语言谈判（**零依赖、纯函数、可单测**）。
 //
 // 为什么单独成文件：谈判逻辑要在 `http.js`（错误响应出口）与 `runtime-settings.js`（管理台
-// label/hint）两侧共用，而这两者都不能反过来依赖对方；放这里既不成环（本文件不 import 任何
-// `portal/src` 模块）又可独立单测。
+// label/hint）两侧共用，而这两者都不能反过来依赖对方；放这里既不成环（本文件只 import 零依赖的
+// `./dict.js`，别的一概不碰）又可独立单测。
 //
 // ⚠ **别 import `./http.js`**：`http.js` 是错误出口、会 import 本文件，反向 import 直接成环。
 //   cookie 解析在本文件里自持一份（`http.js` 的 `getCookie` 是同形态参照，**不去改它**）。
@@ -13,6 +13,8 @@
 //     `q <= 0` 的项按 RFC 算「不要」⇒ 不参与匹配，详见 `parseAcceptLanguage` 的头注）
 //   ③ 缺省 `zh-CN`。
 //   任何脏输入都不许抛，逐级落回；无 req / 无 headers 也要能调用。
+
+import { ownValue } from './dict.js'; // 查表只认自有属性（`dict.js` 自身零依赖，见 `dict.js#ownValue`）
 
 /** 支持的语言白名单（顺序即展示口径，`zh-CN` 在前）。 */
 export const SUPPORTED_LOCALES = Object.freeze(['zh-CN', 'en']);
@@ -34,9 +36,9 @@ const EXACT_LOCALES = Object.freeze({ 'zh-cn': 'zh-CN', 'en': 'en' });
 export function normalizeLocale(value) {
   if (typeof value !== 'string') return null;
   const key = value.trim().toLowerCase();
-  // `Object.hasOwn` 而不是 `EXACT_LOCALES[key]`：`{}` 字面量带着 `Object.prototype`，
-  // `'constructor'` / `'toString'` 这类名会命中继承来的值（一个函数）而漏过白名单。
-  return Object.hasOwn(EXACT_LOCALES, key) ? EXACT_LOCALES[key] : null;
+  // 只认自有属性：`'constructor'` / `'toString'` 这类名会命中继承来的值（一个函数）而漏过白名单
+  // （同一条纪律只解释一次，见 `dict.js#ownValue`）。
+  return ownValue(EXACT_LOCALES, key, null);
 }
 
 /**

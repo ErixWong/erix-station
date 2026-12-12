@@ -9,6 +9,7 @@ import net from 'node:net';
 import fs from 'node:fs';
 import path from 'node:path';
 import { URL } from 'node:url';
+import { ownValue } from './dict.js'; // 查表只认自有属性（见 `dict.js#ownValue`）
 import * as auth from './auth.js';
 import * as migrate from './migrate.js';
 import * as projects from './projects.js';
@@ -5482,13 +5483,9 @@ const EMAIL_CODE_TEMPLATES = {
  * @returns {{subject: string, text: string}}
  */
 export function emailCodeMessage(code, ttlSeconds, locale = DEFAULT_LOCALE) {
-  // `Object.hasOwn` 而不是 `EMAIL_CODE_TEMPLATES[locale] ?? …`：`{}` 字面量带着 `Object.prototype`，
-  // 传 `'constructor'` / `'toString'` / `'__proto__'` 会命中继承来的函数（真值）⇒ `template.text`
-  // 不是函数、直接 TypeError，而不是落回缺省。本函数已 export，口径与 `locale.js#normalizeLocale`
-  // 同一纪律（那边 :53 有同一条账）。
-  const template = Object.hasOwn(EMAIL_CODE_TEMPLATES, locale)
-    ? EMAIL_CODE_TEMPLATES[locale]
-    : EMAIL_CODE_TEMPLATES[DEFAULT_LOCALE];
+  // 表里没有的 locale 一律落回缺省；只认自有属性——传 `'constructor'` / `'toString'` / `'__proto__'`
+  // 时 `template.text` 不能是个继承来的函数（同一条纪律只解释一次，见 `dict.js#ownValue`）。
+  const template = ownValue(EMAIL_CODE_TEMPLATES, locale, EMAIL_CODE_TEMPLATES[DEFAULT_LOCALE]);
   const minutes = Math.max(1, Math.round(ttlSeconds / 60));
   return {
     subject: template.subject,

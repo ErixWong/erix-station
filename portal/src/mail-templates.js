@@ -7,8 +7,8 @@
 // 单独成文件（而不是塞进 7000 行的 `http.js`）只为可读性；**口径一条没变**：
 //   * **单语**：取哪一种由调用方 `resolveMailLocale({ userLocale: 账号.locale, req })` 决定
 //     （账号设过就以账号为准，NULL 才谈判本次请求）；模板自己不做任何谈判、不做双语拼接；
-//   * `Object.hasOwn` 查表，**不用** `T[locale] ?? T[default]`：`{}` 字面量带着 `Object.prototype`，
-//     `locale = 'constructor'` 会命中继承来的函数、`?? ` 判它「有值」，下一行取 `.subject` 直接 TypeError；
+//   * 查表走 `dict.js#ownValue`（只认自有属性，**不用** `T[locale] ?? T[default]`）：为什么 `??` 在这里
+//     会漏（`locale = 'constructor'` 命中继承来的函数、下一行取 `.subject` 直接 TypeError）只在那一处解释；
 //   * 中文版零英文句子、英文版零汉字（判据同 `portal/test/mail-locale.test.js`）；
 //   * 有效期从 `ttlSeconds` **现算**（不写死「10 分钟」：TTL 是可改的旋钮，写死就是说谎）；
 //   * **明文码只出现在返回的串里**——审计与日志绝不取这个返回值（重设码的审计连哈希前缀都不记）。
@@ -18,6 +18,7 @@
 //   然后拿到一个他解释不了的 401。
 
 import { DEFAULT_LOCALE } from './locale.js'; // 缺省语言的唯一权威（`zh-CN`，既有契约，不许在这里另写一份）
+import { ownValue } from './dict.js'; // 查表只认自有属性（见 `dict.js#ownValue`）
 
 export const PASSWORD_RESET_TEMPLATES = {
   'zh-CN': {
@@ -42,10 +43,8 @@ export const PASSWORD_RESET_TEMPLATES = {
  * `locale` 缺省 = `DEFAULT_LOCALE`；表外的语言（脏值）落回缺省，与另两套模板同一兜底。
  */
 export function passwordResetCodeMessage(code, ttlSeconds = 600, locale = DEFAULT_LOCALE) {
-  // `Object.hasOwn` 而不是 `PASSWORD_RESET_TEMPLATES[locale] ?? …`：见文件头的 `constructor` 那条。
-  const template = Object.hasOwn(PASSWORD_RESET_TEMPLATES, locale)
-    ? PASSWORD_RESET_TEMPLATES[locale]
-    : PASSWORD_RESET_TEMPLATES[DEFAULT_LOCALE];
+  // 只认自有属性，表外的语言（脏值）落回缺省（见 `dict.js#ownValue`）。
+  const template = ownValue(PASSWORD_RESET_TEMPLATES, locale, PASSWORD_RESET_TEMPLATES[DEFAULT_LOCALE]);
   const minutes = Math.max(1, Math.round(Number(ttlSeconds) / 60 || 0));
   return {
     subject: template.subject,
