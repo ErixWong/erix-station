@@ -2,55 +2,55 @@
 
 > **Language:** English · [简体中文](coach.zh.md)
 
-> **状态**：设计稿 v2（已过一轮独立评审，10 处必修已改）。实现未开工。判据见 §13，落地切片见 §14。
-> **定位**：**内置功能**。不是宏（`macro-kinds` 的第 5 个 kind），也不是"扩展/脚本"（本仓库没有、也不引入第三类机制）。
-> 为什么是内置 ⇒ §1；它与 pi 的 `coach` 扩展的对应关系 ⇒ §2。
+> **Status**: design draft v2 (went through one independent review, the 10 required fixes applied). Implementation not started yet. The acceptance criteria are in §13, the delivery slices in §14.
+> **Positioning**: **a built-in feature**. Not a macro (the 5th kind of `macro-kinds`), and not an "extension / script" either (this repo has none and will not introduce a third kind of mechanism).
+> Why it is built-in ⇒ §1; its mapping onto pi's `coach` extension ⇒ §2.
 
 ---
 
-## 0. 一句话
+## 0. In one sentence
 
-会话停下来了（没有活跃 run、没有排队消息），且超过设定时长还没人动它 —— 平台请**一个独立的判定**看一眼"还差什么"，
-判定还有具体未完成项就直接把下一句具体动作投回会话让它接着做；判定已完成 / 卡住 / 连续 6 次仍在催 ⇒ **自动关掉自己**并在面板上说明原因。
+The session has come to a halt (no active run, no queued message), and nobody has touched it for longer than the configured duration —— the platform asks **an independent verdict** to take a look at "what is still missing",
+If the verdict still finds concrete unfinished items, it posts the next concrete action straight back into the session so it keeps working; if the verdict is done / stuck / still nagging 6 times in a row ⇒ **it switches itself off** and states the reason on the panel.
 
-**它不是"定时催一下"**：催不催由独立判定决定，不由主 agent 自报（自证那一套在 pi 那边已经付过账，见 §2 末）。
+**It is not "a periodic nag"**: whether to nag is decided by the independent verdict, not by the main agent's self-report (that whole self-attestation scheme has already been paid for over on the pi side, see the end of §2).
 
 ---
 
-## 1. 为什么是内置功能（而不是宏 / 扩展）
+## 1. Why it is a built-in feature (and not a macro / an extension)
 
-宏目录是**配置型**的：触发条件取自事件表（`03` §14）的**枚举 `state`**、动作取自 12 个动作（`03` §15）、
-参数只能是数据（§15.2）、**零分支**（§4.1）。coach 三条都不满足：
+The macro catalog is **configuration-shaped**: the trigger condition comes from an **enumerated `state`** of the event table (`03` §14), the actions come from the 12 actions (`03` §15),
+parameters can only be data (§15.2), and there are **zero branches** (§4.1). coach satisfies none of the three:
 
-| 判据（§1.1 四问） | coach |
+| The criterion (the four questions of §1.1) | coach |
 |---|---|
-| 触发条件是事件表里能枚举的 `state` 吗 | **不是**：它是"距上次停下 ≥ 生效间隔"这类**连续量 + 退避状态机**，事件表里没有也不该有 |
-| 动作是 12 个动作的组合，且**零分支**吗 | 部分是（投话 / 通知），但"先请判定、再按判定决定投什么"是**分支** |
-| 参数只能是数据、**不含行为**吗 | **不能**：退避倍数、判定提示词、判定用的模型 —— 都不是数据 |
-| 不需要专属状态与专属控件吗 | **需要**：下次检查倒计时、上次判定 + 一句建议、自动关的原因、间隔下拉、"现在检查一次" |
+| Is the trigger condition an enumerable `state` in the event table | **No**: it is of the kind "time since the last halt ≥ the effective interval" —— a **continuous quantity + a backoff state machine**, which the event table neither has nor should have |
+| Are the actions a combination of the 12 actions, with **zero branches** | Partly (posting a message / notifying), but "first ask the verdict, then decide what to post according to the verdict" is **a branch** |
+| Can the parameters only be data, **containing no behavior** | **No**: the backoff multiplier, the verdict prompt, the model the verdict runs on —— none of them are data |
+| Are dedicated state and dedicated controls unneeded | **Needed**: the countdown to the next check, the last verdict + one line of advice, the reason for the auto-shutoff, the interval dropdown, `现在检查一次` — "Check now", the i18n key coach.panel.checkNow at portal/frontend/src/i18n/locales/zh-CN.ts:2484 / en.ts:2506 |
 
-后两问为否、第一问为否 ⇒ **内置**。
+The last two questions answer no and the first question answers no too ⇒ **built-in**.
 
-**被否决的三种形态**（都试过，逐条给理由，避免以后重开）：
+**The three rejected shapes** (all of them were tried, with a reason per item, so this is not reopened later):
 
-| 形态 | 否决理由 |
+| Shape | Reason for rejection |
 |---|---|
-| 第 5 个宏 kind | 要动 `portal/shared/macro-kinds.js` 三处（`KINDS:17` / `KIND_SCOPE:28` / `KIND_SCHEMA:54`）+ 评估分支 + 分派分支 + 防漂测试 + 管理台展示；而模板只能管理员建（路由注册在 `portal/src/http.js:1970-1983`，业务在 `portal/src/macro-routes.js:277` 的 `adminCreateTemplate`），用户开关得靠"自动建模板 + 建订阅"绕过去 —— 把**代码**伪装成**配置** |
-| 通用扩展面（事件总线 + manifest + 注册表） | **为一个负载造通用层**。站内已记过账：`event-platform/01-decision-and-feasibility.md` §6.6 第 1 条「一个负载 = 没有『通用』的证据」，同型错是 D8（预支 worktree 复杂度后整块拆掉）。真出现第二个同形需求时**抄骨架，不抽骨架** |
-| 斜杠命令（pi 的形状） | 本站没有命令面；而且"要靠命令才看得见状态"正是要修的病（§10） |
+| A 5th macro kind | Would have to touch three places in `portal/shared/macro-kinds.js` (`KINDS:17` / `KIND_SCOPE:28` / `KIND_SCHEMA:54`) + an evaluation branch + a dispatch branch + an anti-drift test + the admin-console display; and templates can only be created by admins (the route is registered at `portal/src/http.js:1970-1983`, the business logic is `adminCreateTemplate` at `portal/src/macro-routes.js:277`), so the user-side switch would have to be worked around via "auto-create a template + create a subscription" —— dressing **code** up as **configuration** |
+| A general extension surface (an event bus + a manifest + a registry) | **Building a general layer for one payload.** The bill is already recorded in-repo: `event-platform/01-decision-and-feasibility.md` §6.6 item 1 "one payload = no evidence of 'general'", and the same-shaped mistake is D8 (pre-paying worktree complexity, then tearing the whole block down). When a second same-shaped need really shows up, **copy the skeleton, do not extract the skeleton** |
+| A slash command (pi's shape) | This site has no command surface; and "having to use a command just to see the state" is exactly the disease being fixed (§10) |
 
-> **"灵活"的出口不在平台层**：要自定义逻辑就走宏 A3（起一个 run 跑任意任务），逻辑写在任务文本 / 仓库 skill / 提示词里；
-> 再往里就是 `03` §1 被否掉的"用户可写规则语言"（连带权限模型、成本不可预估三件一起回来）。
+> **The exit for "flexibility" is not at the platform layer**: to customise the logic, take macro A3 (start a run to execute an arbitrary task) and write the logic in the task text / a repo skill / the prompt;
+> any deeper than that is the "user-writable rule language" rejected in `03` §1 (bringing the permission model and unpredictable costs back along with it —— all three at once).
 
-### 1.1 判据（已补进 `03-macro-model-and-catalog.md` §1.1）
+### 1.1 The criterion (already added into `03-macro-model-and-catalog.md` §1.1)
 
-一条新需求该做成**宏**还是**内置功能**，四问全过 ⇒ 宏；任一项不过 ⇒ 内置：
+Whether a new requirement should become a **macro** or **a built-in feature**: pass all four questions ⇒ macro; fail any one ⇒ built-in:
 
-1. 触发条件是事件表里**已枚举**的 `state` 吗？（注意：`silent` 这类 `state` 背后可以是连续量算出来的——
-   连续阈值本身不违规；**违规的是让宏自己去算"现在算不算进入该 state"**）
-2. 动作是 12 个动作的组合，且**零分支**吗？
-3. 参数只能是数据（枚举 / 整数 / 时长 / 路径 / 文本），且**不含行为**（提示词 / 模型 / 策略）吗？
-4. 不需要专属状态与专属控件吗？
+1. Is the trigger condition a `state` that is **already enumerated** in the event table? (Note: behind a `state` like `silent` there can be something computed out of a continuous quantity ——
+   a continuous threshold itself is not a violation; **the violation is letting the macro itself compute "whether we count as having entered this state now"**)
+2. Are the actions a combination of the 12 actions, with **zero branches**?
+3. Can the parameters only be data (enumerations / integers / durations / paths / texts), and **contain no behavior** (prompts / models / policies)?
+4. Are dedicated state and dedicated controls unneeded?
 
 ---
 
