@@ -103,86 +103,86 @@ reason; **do not** overwrite it with the 0.35 file of the same name (that one ha
 
 ---
 
-## 2. 进程模型
+## 2. Process Model
 
-### 2.1 容器内进程树
+### 2.1 The Process Tree Inside the Container
 
 ```
-FDE 容器（不 publish 任何端口；仅接自己的 `fde-<name>` `/29` 网络，H-B D-1）
+FDE container (publishes no port at all; attaches only to its own `fde-<name>` `/29` network, H-B D-1)
 │
-├─ PID 1: tini（docker run --init）            ← 只负责 reap 孤儿 + 信号转发
+├─ PID 1: tini (docker run --init)            ← solely responsible for reaping orphans + forwarding signals
 │   │
-│   └─ station-agentd（主进程，常驻守护/桥接）     ← 唯一持 per-container token
-│       │     唯一出站：SSE 下行 + POST 上行 → portal（经 Traefik，https://station.<base>/api/internal/*）
-│       │     职责：心跳/领任务/事件批量上报/审批中转/stop 中转/worker 池/孤儿清理
+│   └─ station-agentd (main process, resident daemon/bridge)     ← sole holder of the per-container token
+│       │     sole outbound: SSE downstream + POST upstream → portal (via Traefik, https://station.<base>/api/internal/*)
+│       │     duties: heartbeat / task pickup / batched event reporting / approval relay / stop relay / worker pool / orphan cleanup
 │       │
-│       ├─ station-runner（worker，run A）       ← fork 子进程，每 run 一个
-│       │     cwd = ~/projects/<project>（D8 修订 2026-09-24 起，不再用 worktree）
-│       │     跑 runToolLoop；无凭据；事件经 IPC 交 agentd
-│       │     └─ （工具副作用：bash 起的 dev server 等，detached 后由 PID 1 收养）
+│       ├─ station-runner (worker, run A)       ← forked child process, one per run
+│       │     cwd = ~/projects/<project> (D8 revision, since 2026-09-24; no longer uses worktree)
+│       │     runs runToolLoop; holds no credentials; hands events to agentd via IPC
+│       │     └─ (tool side effects: dev servers started by bash etc., adopted by PID 1 once detached)
 │       │
-│       └─ station-runner（worker，run B）       ← 并发 run 各一个（上限见 §13）
+│       └─ station-runner (worker, run B)       ← one per concurrent run (see §13 for the cap)
 │
-└─ dev servers（:4000+，FDE /agent 经 bash 工具以 setsid/detached 方式拉起）
-    父进程退出后被 PID 1（tini）收养，**刻意存活**（预览语义，规格 §8/§12.3）
+└─ dev servers (:4000+, brought up by FDE /agent via the bash tool using setsid/detached)
+    adopted by PID 1 (tini) after its parent exits, **deliberately kept alive** (preview semantics, spec §8/§12.3)
 ```
 
-### 2.2 谁是谁的父进程
+### 2.2 Who Is Whose Parent Process
 
-| 进程 | 父进程 | 拉起时机 | 退出语义 |
+| Process | Parent process | Started when | Exit semantics |
 |---|---|---|---|
-| tini（PID 1） | docker（`--init`） | 容器启动 | 容器生命周期 |
-| `station-agentd` | tini | 容器 entrypoint | agentd 退出 = 容器主进程退出 = 容器退出（`restart: unless-stopped` 由 Docker 拉起，规格 §14） |
-| `station-runner`（worker） | agentd（`child_process.fork`，独立进程组） | claim 到 run 且项目目录就绪后 | run 终态即退出；崩溃由 agentd 捕获（§6.4/§12） |
-| dev servers | 起初是 worker 的 bash 工具子进程；`setsid`/nohup 后脱离进程组 | run 进行中（agent 行为） | **run 结束不杀**；真正退出时被 tini reap |
+| tini (PID 1) | docker (`--init`) | container startup | container lifecycle |
+| `station-agentd` | tini | container entrypoint | agentd exiting = the container's main process exiting = the container exits (`restart: unless-stopped` has Docker bring it up, spec §14) |
+| `station-runner` (worker) | agentd (`child_process.fork`, separate process group) | after a run is claimed and the project directory is ready | exits as soon as the run reaches a terminal state; a crash is caught by agentd (§6.4/§12) |
+| dev servers | at first child processes of the worker's bash tool; after `setsid`/nohup they leave the process group | while a run is in progress (agent behavior) | **not killed when the run ends**; reaped by tini once they actually exit |
 
-### 2.3 PID 1 与进程编排：方案与取舍 ⚠️
+### 2.3 PID 1 and process orchestration: options and trade-offs ⚠️
 
-| 方案 | 形态 | 优点 | 缺点 | 结论 |
+| Option | Shape | Pros | Cons | Verdict |
 |---|---|---|---|---|
-| **(a) tini + agentd（倾向）** | `docker run --init`，entrypoint 直接 exec agentd | 零额外组件；reap/信号转发由 tini 兜底；agentd 自己管 worker 池（它需要 fork 语义与 IPC 通道，supervisord 给不了） | agentd 崩 → 容器重启（Docker `unless-stopped` 兜底，符合「容器是牲口」） | **倾向采用** ⚠️ 待决策者确认 |
-| (b) supervisord 为 PID 1 | supervisord 管 agentd | 成熟守护；agentd 崩溃重拉免费 | 多一层配置与进程；agentd 崩溃时容器不退出（worker 可能已全部脱离控制，状态要靠 portal 租约收敛——反而不如直接重启容器干净） | 备选 |
-| (c) agentd 直接做 PID 1 | entrypoint = agentd | 最简 | Node 默认不 reap 无主子进程 → dev server 退出留 zombie；信号语义要自己写对 | 否决（zombie 是长期运行容器的慢性病） |
+| **(a) tini + agentd (leaning)** | `docker run --init`, entrypoint directly execs agentd | zero extra components; reap and signal forwarding are backstopped by tini; agentd manages the worker pool itself (it needs fork semantics and an IPC channel, which supervisord cannot give) | agentd crashes → container restarts (Docker `unless-stopped` backstops it, consistent with "containers are cattle") | **leaning toward adopting** ⚠️ awaiting the decision-maker's confirmation |
+| (b) supervisord as PID 1 | supervisord supervises agentd | mature daemon; relaunching agentd after a crash comes for free | one extra layer of configuration and processes; the container does not exit when agentd crashes (workers may all have slipped out of control, and state has to converge via portal leases -- which is in fact less clean than simply restarting the container) | alternative |
+| (c) agentd itself as PID 1 | entrypoint = agentd | simplest | by default Node does not reap orphaned processes → a dev server exit leaves a zombie; you have to get the signal semantics right yourself | rejected (zombies are a chronic ailment of long-running containers) |
 
-> **决策点**：(a) 与 (b) 的真实差异只在「agentd 崩溃时容器是否整体重启」。按原理三（容器是牲口、状态在中心），**整体重启更干净**：agentd 崩 → 容器退出 → Docker 拉起 → 新 agentd 重新 SSE + claim，run 由 portal 租约机制 re-claim（§6.4）。
+> **Decision point**: the real difference between (a) and (b) is only "whether the container restarts as a whole when agentd crashes". Under principle three (containers are cattle, state lives in the center), **restarting as a whole is cleaner**: agentd crashes → the container exits → Docker brings it up → the new agentd redoes SSE + claim, and the run is re-claimed through portal's lease mechanism (§6.4).
 
-### 2.4 孤儿清理策略
+### 2.4 Orphan cleanup strategy
 
-- worker 以**独立进程组** fork（`setsid`）；run 收敛后 agentd 对 worker 进程组 `SIGTERM`（5s 宽限）→ `SIGKILL`。
-- bash 工具内以 `setsid` / `nohup ... &` 启动的 dev server **已脱离 worker 进程组**，不受上条影响（这是 dev server 跨 run 存活的机制，不是漏洞）。
-- 脱离进程的退出由 tini reap；agentd 定期（60s）扫描自身子进程表，回收已退出未 wait 的 worker 句柄并核对 run 状态（防 IPC 消息丢失导致的悬挂）。
+- the worker is forked with its **own process group** (`setsid`); after the run converges, agentd sends `SIGTERM` to the worker's process group (5s grace) → `SIGKILL`.
+- a dev server started inside the bash tool with `setsid` / `nohup ... &` **has left the worker's process group** and is not covered by the rule above (this is the mechanism by which dev servers survive across runs, not a leak).
+- exits of detached processes are reaped by tini; agentd periodically (60s) scans its own child table, reclaiming handles of workers that have exited but were never waited on, and cross-checks run state (guarding against hangs caused by lost IPC messages).
 
 ---
 
-## 3. 职责表：agentd vs worker vs portal
+## 3. Responsibility table: agentd vs worker vs portal
 
-| 维度 | station-agentd | station-runner（worker） | station-portal |
+| Dimension | station-agentd | station-runner (worker) | station-portal |
 |---|---|---|---|
-| **凭据** | 唯一持 per-container token（env `ERIX_STATION_TOKEN`） | **无任何平台凭据**（fork 时 env 剔除 token） | 持 DB 凭据；校验 token |
-| **UID / 权限** | 独立 UID（唯一持 token 的进程）；最小 capability，不授 `CAP_SYS_PTRACE` | **不同 UID**（fork 时切 UID + 剔除 token）；无特权能力 | 宿主侧进程，不进入容器（无容器 UID 语义） |
-| **网络** | 唯一出站：→ portal（SSE + POST，经 Traefik host:443）；不监听任何对外端口 | **无任何平台网络 IO**；只经 IPC 与 agentd 通讯；LLM 请求经 worker 内 provider 发 `llm.<base>`（占位 key，真 key 由 Traefik 注入，规格 §11） | 监听 `:8080`（仅宿主回环 `127.0.0.1:8080`）；internal 端点经 Traefik 回环到 portal |
-| **DB** | 不直连（无凭据） | 不直连 | **唯一业务写方**（D1'） |
-| **任务** | claim 长轮询领任务；lease 续期（随心跳）；准备工作（项目目录）；认领失败 release；**run 终态产物捕获上传（U13，issue #64，§6.6）** | 跑 `runToolLoop`；组装引擎参数（provider/tools/store/task） | 入队（`run_queue`）；租约判定与 re-claim；状态收敛 |
-| **事件** | 批量（250ms/2KB）、重试、顺序保证、spool 兜底 | 引擎回调 → IPC 即发（不批量） | 分配 seq、写 `run_events`、SSE 广播 |
-| **transcript**（~~/checkpoint~~ 已退役，#640） | store_request 的无状态转发（加 Authorization） | `TranscriptStore` HTTP adapter（IPC 版）的调用方 | 端点落 `transcript_rounds`（快照表随 #640 撤，见 §9.1 注与 §9.2） |
-| **审批** | 中转：worker await ↔ portal 审批单；SSE 快通道 + 轮询兜底；10min 超时拒绝 | 在 `executeTool` 包装层发起并 await；收到拒绝则返回 tool_result「被拒绝」 | 审批单 CRUD、决定写库、SSE 下发 |
-| **停止** | SSE `stop_request` / 心跳兜底 → IPC `abort` | `AbortController.abort()` → 引擎收敛 `aborted`（`src/loop.js:712-717`） | 写 `cancel_requested_at`；发 SSE；心跳响应兜底 |
-| **进程** | fork/kill worker；孤儿清理 | 单 run 生命周期 | Docker API 管容器 |
-| **明确不做** | 不执行工具、不碰 LLM、不解析 transcript 内容 | 不持凭据、不直连 portal/DB、不管理端口 | 不跑 agent、不执行工具、不自写 LLM 代理（规格 §4） |
+| **Credentials** | sole holder of the per-container token (env `ERIX_STATION_TOKEN`) | **no platform credentials at all** (the token is stripped from env at fork time) | holds DB credentials; validates the token |
+| **UID / privileges** | its own UID (the only process that holds the token); least capability, `CAP_SYS_PTRACE` is not granted | **a different UID** (UID switch at fork time + token stripped); no privileged capabilities | a host-side process that never enters the container (no container UID semantics) |
+| **Network** | sole outbound: → portal (SSE + POST, via Traefik host:443); does not listen on any outward-facing port | **no platform network IO whatsoever**; communicates with agentd only over IPC; LLM requests are sent by the provider inside the worker to `llm.<base>` (placeholder key, the real key is injected by Traefik, spec §11) | listens on `:8080` (host loopback only, `127.0.0.1:8080`); internal endpoints loop back to portal via Traefik |
+| **DB** | no direct connection (no credentials) | no direct connection | **the only business writer** (D1') |
+| **Tasks** | long-poll claim to pick up tasks; lease renewal (rides the heartbeat); preparation work (project directory); release on claim failure; **captures and uploads artifacts at run terminal state (U13, issue #64, §6.6)** | runs `runToolLoop`; assembles engine parameters (provider/tools/store/task) | enqueues (`run_queue`); lease adjudication and re-claim; state convergence |
+| **Events** | batching (250ms/2KB), retries, ordering guarantees, spool backstop | engine callback → sent immediately over IPC (no batching) | assigns seq, writes `run_events`, broadcasts over SSE |
+| **transcript** (~~/checkpoint~~ retired, #640) | stateless forwarding of store_request (adds Authorization) | the caller of the `TranscriptStore` HTTP adapter (the IPC variant) | the endpoint persists into `transcript_rounds` (the snapshot table was withdrawn along with #640, see the note in §9.1 and §9.2) |
+| **Approvals** | relay: worker await ↔ portal approval ticket; SSE fast lane + polling backstop; rejected after a 10min timeout | initiates and awaits inside the `executeTool` wrapper; on a rejection it returns a tool_result saying "rejected" | approval-ticket CRUD, writes the decision to the DB, delivers over SSE |
+| **Stop** | SSE `stop_request` / heartbeat backstop → IPC `abort` | `AbortController.abort()` → the engine converges to `aborted` (`src/loop.js:712-717`) | writes `cancel_requested_at`; emits SSE; the heartbeat response is the backstop |
+| **Processes** | forks/kills workers; orphan cleanup | a single run's lifecycle | manages containers via the Docker API |
+| **Explicitly does not** | does not execute tools, does not touch the LLM, does not parse transcript content | holds no credentials, no direct connection to portal/DB, does not manage ports | does not run agents, does not execute tools, does not write its own LLM proxy (spec §4) |
 
 ---
 
-## 4. portal ↔ agentd 协议（全出站）
+## 4. portal ↔ agentd protocol (all-outbound)
 
-### 4.1 总览
+### 4.1 Overview
 
-| 项 | 取值 |
+| Item | Value |
 |---|---|
-| Base URL | `https://station.<base>/api/internal`（容器内 `--add-host station.<base>:<本 FDE 网关 IP>`，H-B D-5；`station.<base>` 由 env §10 部署变量 `PORTAL_HOST` 决定） |
-| 网络路径 | **经 Traefik**：`Host(station.<base>) && PathPrefix(/api/internal)` + `ipAllowList`（由 `fde_networks` 精确派生，每 `subnet` 一条，topology.md §5.1）限源后回环到 portal `127.0.0.1:8080`；portal 对 internal 前缀不做 forwardAuth（鉴权靠 per-container token，审计由端点自身写 `audit_log` 关键动作） |
-| 认证 | 每个请求 `Authorization: Bearer <per-container token>`；portal 由 token 解出 `container_id` / `user_id`，后续所有 `:run_id` 资源校验归属该容器（防跨容器伪造 run_id） |
-| 连接 | 两条长驻出站连接：`GET .../stream`（SSE 下行）+ 循环 `POST .../claim`（长轮询）；其余为短请求 |
-| 语义基调 | **at-least-once + 幂等**：所有写端点携带客户端幂等键，portal 端 DB 唯一约束兜底；agentd 对所有 5xx/网络错误无限指数退避重试（见 §4.5） |
+| Base URL | `https://station.<base>/api/internal` (inside the container: `--add-host station.<base>:<this FDE's gateway IP>`, H-B D-5; `station.<base>` is determined by the env §10 deployment variable `PORTAL_HOST`) |
+| Network path | **via Traefik**: `Host(station.<base>) && PathPrefix(/api/internal)` + `ipAllowList` (derived exactly from `fde_networks`, one entry per `subnet`, topology.md §5.1); after source restriction it loops back to portal `127.0.0.1:8080`; portal does not run forwardAuth on the internal prefix (authentication relies on the per-container token, and auditing is done by the endpoint itself writing key actions to `audit_log`) |
+| Authentication | every request carries `Authorization: Bearer <per-container token>`; portal derives `container_id` / `user_id` from the token, and every later `:run_id` resource is verified as belonging to that container (guards against forged run_ids across containers) |
+| Connections | two long-lived outbound connections: `GET .../stream` (SSE downstream) + a looping `POST .../claim` (long poll); everything else is short requests |
+| Semantic baseline | **at-least-once + idempotent**: every write endpoint carries a client-side idempotency key, backstopped by a DB unique constraint on the portal side; agentd retries every 5xx/network error with unbounded exponential backoff (see §4.5) |
 
 ### 4.2 上行端点（POST/PUT/GET，Bearer）
 
