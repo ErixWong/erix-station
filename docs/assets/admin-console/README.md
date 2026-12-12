@@ -1,26 +1,26 @@
-# 管理台截图资产（`docs/assets/admin-console/`）
+# Admin console screenshot assets (`docs/assets/admin-console/`)
 
 > **Language:** English · [简体中文](README.zh.md)
 
-这里放**证据截图**：issue / PR 里引用它们时必须用 **`main` 上的地址**，不要从功能分支或临时分支引用
-（分支会被删、会被 force push，图就裂了——2026-11-28 实测踩过一次：把图寄存在 `assets-*` 分支上，
-后来自己都意识到不可靠）。
+This directory holds **evidence screenshots**: whenever an issue / PR references them it must use **the address on `main`**, never reference them from a feature branch or a temporary branch
+(branches get deleted, branches get force pushed, and the image breaks——measured once on 2026-11-28: the images were parked on an `assets-*` branch,
+and later we ourselves saw that it was not dependable).
 
-## 规矩
+## Rules
 
-- **只放打码图**：登录名、显示名、FDE、金额、最后活动时间一律模糊处理。
-  仓库规矩是「证据只写形态不写值」，截图里的 dev 账号名与金额同属坐标，不进公开仓库。
-- **命名**：`<issue 号>-<讲什么>.png`（例：`817-actions-icon-wide.png`）。
-- **一张图一件事**：它是给某个判据做证据的，不是产品宣传图；别拿它当 UI 参考基线（UI 会变，图不会）。
-- **别放截图做测试夹具**：e2e 截图仍落临时目录、不提交（口径见 `docs/testing.md` §1.2）。
+- **Redacted images only**: login names, display names, FDE, amounts and last-active times are all blurred out.
+  The repository rule is "evidence states the shape, never the value": the dev account name and the amounts inside the screenshots are coordinates too, so they do not go into the public repository.
+- **Naming**: `<issue number>-<what it shows>.png` (example: `817-actions-icon-wide.png`).
+- **One image, one thing**: it is evidence for some criterion, not a product promo shot; do not use it as a UI reference baseline (the UI changes, the image does not).
+- **Do not put screenshots in as test fixtures**: e2e screenshots still land in a temporary directory and are not committed (in the terms of `docs/testing.md` §1.2).
 
-## 现存清单
+## The current inventory
 
-| 文件 | 出处 | 讲什么 |
+| File | Source | What it shows |
 |---|---|---|
-| `817-818-wide-left.png` | #817 / #818 | 宽视口 1600：左侧 6 组侧栏（只展开当前组）+ 表格左端（工位列四态一行、状态形状） |
-| `817-818-wide-actions.png` | #817 | 表格滚到最右：动作列（当时的「图标 + 文字」形态） |
-| `817-818-narrow-rail.png` | #818 | 窄视口 820：侧栏收成 44px 图标轨、表格容器自横滚 |
-| `817-actions-icon-wide.png` | #817（#928） | 操作列改**纯图标**后：📁 / ⏸（红色，停用）/ ✎ |
-| `817-actions-icon-narrow.png` | #817（#928） | 窄屏下操作列不再堆成 2–3 行文字按钮 |
-| `818-rail-vertical-text.png` | #929 | 窄屏图标轨的标签**逐字竖排**（既有缺陷证据） |
+| `817-818-wide-left.png` | #817 / #818 | wide viewport 1600: 6 sidebar groups on the left (only the current group expanded) + the left end of the table (the work-item column's four states in one row, the status shapes) |
+| `817-818-wide-actions.png` | #817 | table scrolled to the far right: the actions column (the "icon + text" shape at the time) |
+| `817-818-narrow-rail.png` | #818 | narrow viewport 820: the sidebar collapses into a 44px icon rail, the table container scrolls horizontally on its own |
+| `817-actions-icon-wide.png` | #817 (#928) | after the actions column became **pure icons**: 📁 / ⏸ (red, disabled) / ✎ |
+| `817-actions-icon-narrow.png` | #817 (#928) | on a narrow screen the actions column no longer stacks into 2–3 rows of text buttons |
+| `818-rail-vertical-text.png` | #929 | the labels of the narrow-screen icon rail render **one character per line vertically** (evidence of an existing defect) |
