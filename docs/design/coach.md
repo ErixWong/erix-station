@@ -236,18 +236,18 @@ all write "no git evidence" into the evidence bundle, and pass `gitlight`'s `no_
 
 The model the judge uses = that FDE's **live binding** (`resolveTitleLlmProvider`, `portal/src/title-llm.js:89`; returns `null` when there is no binding); no separate model is configured.
 
-### 5.2 提示词契约（判官提示词是本模块的一部分，不许外置成可配文本）
+### 5.2 The prompt contract (the judge prompt is part of this module; do not externalize it into configurable text)
 
-要点：你是判定器、不干活；**默认判 DONE**（"可以更好 / 建议补测试 / 还能优化"不算活）；判 CONTINUE 必须能说出证据
-（哪个文件 / 哪条命令 / 哪一项）；用户明确要求停或等确认 ⇒ BLOCKED（交给人，不许自己催）；输出格式硬契约：
+Key points: you are a verdict machine, you do not do the work; **default to DONE** ("could be better / suggest adding tests / could still be optimized" are not work); a CONTINUE verdict must be able to name the evidence
+(which file / which command / which item); the user explicitly asks to stop or to wait for confirmation ⇒ BLOCKED (hand it to a human, do not nag on your own); the output format is a hard contract:
 
 ```
-<建议正文，可空，≤120 字>
-<一个空行>
+<advice body, may be empty, ≤120 chars>
+<one blank line>
 COACH_VERDICT: DONE|CONTINUE|BLOCKED
 ```
 
-（最后一行之后不许再写东西。）
+(write nothing after the last line.)
 
 ### 5.3 解析（机械，零语义猜测）
 
