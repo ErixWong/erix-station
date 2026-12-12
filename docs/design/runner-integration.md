@@ -136,15 +136,15 @@ FDE container (publishes no port at all; attaches only to its own `fde-<name>` `
 | `station-runner` (worker) | agentd (`child_process.fork`, separate process group) | after a run is claimed and the project directory is ready | exits as soon as the run reaches a terminal state; a crash is caught by agentd (§6.4/§12) |
 | dev servers | at first child processes of the worker's bash tool; after `setsid`/nohup they leave the process group | while a run is in progress (agent behavior) | **not killed when the run ends**; reaped by tini once they actually exit |
 
-### 2.3 PID 1 与进程编排：方案与取舍 ⚠️
+### 2.3 PID 1 and process orchestration: options and trade-offs ⚠️
 
-| 方案 | 形态 | 优点 | 缺点 | 结论 |
+| Option | Shape | Pros | Cons | Verdict |
 |---|---|---|---|---|
-| **(a) tini + agentd（倾向）** | `docker run --init`，entrypoint 直接 exec agentd | 零额外组件；reap/信号转发由 tini 兜底；agentd 自己管 worker 池（它需要 fork 语义与 IPC 通道，supervisord 给不了） | agentd 崩 → 容器重启（Docker `unless-stopped` 兜底，符合「容器是牲口」） | **倾向采用** ⚠️ 待决策者确认 |
-| (b) supervisord 为 PID 1 | supervisord 管 agentd | 成熟守护；agentd 崩溃重拉免费 | 多一层配置与进程；agentd 崩溃时容器不退出（worker 可能已全部脱离控制，状态要靠 portal 租约收敛——反而不如直接重启容器干净） | 备选 |
-| (c) agentd 直接做 PID 1 | entrypoint = agentd | 最简 | Node 默认不 reap 无主子进程 → dev server 退出留 zombie；信号语义要自己写对 | 否决（zombie 是长期运行容器的慢性病） |
+| **(a) tini + agentd (leaning)** | `docker run --init`, entrypoint directly execs agentd | zero extra components; reap and signal forwarding are backstopped by tini; agentd manages the worker pool itself (it needs fork semantics and an IPC channel, which supervisord cannot give) | agentd crashes → container restarts (Docker `unless-stopped` backstops it, consistent with "containers are cattle") | **leaning toward adopting** ⚠️ awaiting the decision-maker's confirmation |
+| (b) supervisord as PID 1 | supervisord supervises agentd | mature daemon; relaunching agentd after a crash comes for free | one extra layer of configuration and processes; the container does not exit when agentd crashes (workers may all have slipped out of control, and state has to converge via portal leases -- which is in fact less clean than simply restarting the container) | alternative |
+| (c) agentd itself as PID 1 | entrypoint = agentd | simplest | by default Node does not reap orphaned processes → a dev server exit leaves a zombie; you have to get the signal semantics right yourself | rejected (zombies are a chronic ailment of long-running containers) |
 
-> **决策点**：(a) 与 (b) 的真实差异只在「agentd 崩溃时容器是否整体重启」。按原理三（容器是牲口、状态在中心），**整体重启更干净**：agentd 崩 → 容器退出 → Docker 拉起 → 新 agentd 重新 SSE + claim，run 由 portal 租约机制 re-claim（§6.4）。
+> **Decision point**: the real difference between (a) and (b) is only "whether the container restarts as a whole when agentd crashes". Under principle three (containers are cattle, state lives in the center), **restarting as a whole is cleaner**: agentd crashes → the container exits → Docker brings it up → the new agentd redoes SSE + claim, and the run is re-claimed through portal's lease mechanism (§6.4).
 
 ### 2.4 孤儿清理策略
 
