@@ -389,7 +389,7 @@ The shape of **a repeated passphrase step within the window** for the same accou
 
 > This response likewise does **not carry** `password_change_required` (#255): no cookie has been issued yet, so there is no such thing as the restricted session; this bit is given in the success response of §2.3a.
 
-响应 `200`（**#449 二选一：已注册 TOTP + 开关开 + 有邮箱**，进入可选的第二步；**此时尚未登录**）：
+Response `200` (**#449 pick one of two: TOTP is enrolled + the switch is on + there is an email on record**, proceed to the optional step two; **not logged in yet at this point**):
 
 ```json
 {
@@ -403,12 +403,12 @@ The shape of **a repeated passphrase step within the window** for the same accou
 }
 ```
 
-> **懒发信（工单 feat-261110-01，2026-11-10）**：本分支**第一步一封邮件都不发**。
-> 旧行为是「口令一通过就发信」，于是每次登录都寄一封没人要的验证码（用户两天收 7 封）。
-> 现在码子的**第一封**由客户端**切到邮箱验证码那一档**时调 §2.3b 的 `resend` 端点发出 ——
-> 该端点本来就支持「该 pending 下零码行 ⇒ 当首次发信、不套 60s 冷却」（§2.3b），
-> 所以懒发信**没有新端点**，也不改 `login-email-code.js` 一个函数。
-> 走 TOTP 的人（默认档）从此**一封也不收**。
+> **Lazy send (ticket feat-261110-01, 2026-11-10)**: on this branch **step one sends not a single mail**.
+> The old behaviour was "send the moment the passphrase passes", so every login mailed a verification code nobody wanted (a user received 7 in two days).
+> Now the **first mail** of the code is sent out when the client **switches to the email-code tab** and calls the `resend` endpoint of §2.3b ——
+> That endpoint already supports "zero code rows under that pending ⇒ treat it as the first send, no 60s cooldown" (§2.3b),
+> so lazy send **adds no new endpoint**, and does not touch a single function of `login-email-code.js`.
+> People who take TOTP (the default tab) henceforth **receive not a single mail**.
 
 | 字段 | 说明 |
 |---|---|
