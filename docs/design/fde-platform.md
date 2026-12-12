@@ -479,9 +479,9 @@ reconciler publishes idempotently → Traefik file provider (one router+service 
   so "the index + recompute in a new transaction" is the right answer (do not count on locking); recomputation is capped at 3 attempts, and once they are used up the fallback action is pointed at the admin change-block endpoint.
 - A periodic reaper reclaims entries whose `released_at` has expired; the Traefik configuration is published idempotently by the reconciler from the route outbox (§8.1, H-B)
 
-### 8.3 `ports.json` 结构
+### 8.3 `ports.json` structure
 
-> **canonical schema 以 [`user-space.md`](user-space.md) §4.3.1 为准**（含 `schema`/`generation` 包裹与 `state` 字段）；下方仅为字段语义示意。字段名用 snake_case，`run_id` 恒为 run UUID（P5 后 hostname/url 不再含项目名段/run-tok，统一 `<fde>-p-<portLabel>`，§8.5）。
+> **The canonical schema is governed by [`user-space.md`](user-space.md) §4.3.1 (it includes the `schema`/`generation` wrapper and the `state` field); what follows is only an illustration of the field semantics. Field names use snake_case, and `run_id` is always a run UUID (after P5, hostname/url no longer contain a project-name segment/run-tok, uniformly `<fde>-p-<portLabel>`, §8.5).
 
 ```json
 {
@@ -498,10 +498,10 @@ reconciler publishes idempotently → Traefik file provider (one router+service 
 }
 ```
 
-### 8.4 容器内两条硬约定
+### 8.4 Two hard conventions inside the container
 
-1. 端口一律从 `~/.erix/ports.json` 取，**不要自己挑**（#240 预建、#246 改为号池块：平台从全局号池 22000–29999 里发**属于本工位的一整段**（默认 10 个），且**没有**「申请新端口」这条路，§8.2。端口的**唯一真相就是这份清单**——不要凭记忆假定是某几个固定号）
-2. dev server 必须绑 **`0.0.0.0`**（容器内）——与常规安全建议相反，因为容器网络私有且只有 ingress 能进；绑 `127.0.0.1` 会导致 ingress 够不着
+1. Ports always come from `~/.erix/ports.json`; **do not pick your own** (#240 pre-created them, #246 changed this into a port-pool block: the platform hands out **a whole segment belonging to this station** from the global port pool 22000–29999 (10 by default), and there is **no** "apply for a new port" path, §8.2. The **single source of truth for ports is this very manifest** — do not assume from memory that it is some few fixed numbers)
+2. The dev server must bind **`0.0.0.0`** (inside the container) — contrary to the usual security advice, because the container network is private and only ingress can get in; binding `127.0.0.1` leaves ingress unable to reach it
 
 ### 8.5 hostname grammar（写死；P5 去项目化后无项目名段；#57 阶段2 伞域修订）
 
