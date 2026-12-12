@@ -410,33 +410,33 @@ Response `200` (**#449 pick one of two: TOTP is enrolled + the switch is on + th
 > so lazy send **adds no new endpoint**, and does not touch a single function of `login-email-code.js`.
 > People who take TOTP (the default tab) henceforth **receive not a single mail**.
 
-| 字段 | 说明 |
+| Field | Description |
 |---|---|
-| `methods` | 本次**真的能走**的通道。两条都可用 ⇒ `["totp", "email_code"]`；邮件不可用 ⇒ `["totp"]`。**客户端一律以本字段为准**，不要自己补邮箱入口 |
-| `email_deferred` | `true` = 邮箱这条**可用，但码还没发**（懒发信的明示）。此时响应里**没有** `email_sent` 键：「还没发」用**缺席**表达，不许写成 `email_sent: false`——后者的含义是「**不可用**」（下一行），两者混成一个客户端就会把邮箱档在第一步剥掉（正是本单修的「二选一在界面上不存在」）。用户切到邮箱档时客户端调 §2.3b 发第一封 |
-| `email_sent` | **仅在邮件通道不可用时出现**（`false`）：库里**没有**码行且当下也发不出去，本次只能走 TOTP。可用（懒发信）那条**不带**这个键 |
-| `email_unavailable` | 仅在邮件通道不可用时出现（`true`），与 `email_sent:false` / `methods:["totp"]` 同时出现；可附 `notice`（人可读的一句说明）|
-| `pending_token` / `expires_in` / `email_hint` / `email_code_ttl_seconds` | 与 §2.2 `email_code_required` 逐字同口径：`expires_in = max(PENDING_TOKEN_TTL_SECONDS, EMAIL_CODE_TTL_SECONDS)`（默认 600），`email_code_ttl_seconds` 是**码**的 TTL；两路共用这一枚令牌，取短的那头会让邮件码比 TOTP 窗口还短。降级响应（`methods:["totp"]`）也带 `email_code_ttl_seconds`（字段恒在，省得客户端两套形状） |
+| `methods` | the channels that **really work** this time. Both available ⇒ `["totp", "email_code"]`; the email unavailable ⇒ `["totp"]`. **The client must always take this field as the authority**; do not add an email entry of your own |
+| `email_deferred` | `true` = the email path is **available, but the code has not been sent yet** (the explicit signal of lazy send). At this point the response **does not carry** the `email_sent` key: "not sent yet" is expressed by **absence**; do not write it as `email_sent: false` —— the latter means **"unavailable"** (the next row); if the two are conflated into one, the client will strip the email tab at step one (exactly the "pick one of two does not exist on the UI" this ticket fixes). When the user switches to the email tab, the client calls §2.3b to send the first mail |
+| `email_sent` | **appears only when the email channel is unavailable** (`false`): the database has **no** code row and nothing can be sent right now either, so this time only TOTP can be taken. The available branch (lazy send) **does not carry** this key |
+| `email_unavailable` | appears only when the email channel is unavailable (`true`), appearing together with `email_sent:false` / `methods:["totp"]`; may carry `notice` (a human-readable one-line explanation) |
+| `pending_token` / `expires_in` / `email_hint` / `email_code_ttl_seconds` | word-for-word in the terms of §2.2 `email_code_required`: `expires_in = max(PENDING_TOKEN_TTL_SECONDS, EMAIL_CODE_TTL_SECONDS)` (default 600); `email_code_ttl_seconds` is the TTL of **the code**; the two paths share this one token, and taking the shorter side would make the email code shorter than the TOTP window. The degraded response (`methods:["totp"]`) also carries `email_code_ttl_seconds` (the field is always there, so the client needs no second shape) |
 
-三条硬口径：
+Three hard criteria:
 
-1. **邮件绝不能挡住 TOTP**。第一步不试发，只做两件**非消费型**预检：`mailer.enabled !== true`（SMTP 未配置 /
-   急停 / 读配置失败）与 `email:<ip>` 的发信限流不允许（`check()` 不计数，真正计数仍在 §2.3b 的
-   `recordFailure`）。两者任一命中 ⇒ 不是 `503`、不是 `500`，而是 `200` + `methods: ["totp"]` +
-   `email_sent: false` + `email_unavailable: true`（+ `notice`）。TOTP 是离线可用的强因素，让它输于
-   SMTP 抖动比本单之前更糟。
+1. **The email must never block TOTP**. Step one does not try to send; it runs only two **non-consuming** pre-checks: `mailer.enabled !== true` (SMTP not configured /
+   the kill switch / reading the config failed) or the send rate limit of `email:<ip>` does not allow (`check()` does not count; the real counting still lives in §2.3b's
+   `recordFailure`). If either one hits ⇒ it is not `503`, not `500`, but `200` + `methods: ["totp"]` +
+   `email_sent: false` + `email_unavailable: true` (+ `notice`). TOTP is a strong factor that works offline; letting it lose to
+   SMTP jitter would be worse than it was before this ticket.
    ```json
    { "status": "second_factor_choice", "pending_token": "pt_9f2c...", "expires_in": 600,
      "methods": ["totp"], "email_hint": "a***@e***.com", "email_sent": false, "email_unavailable": true,
-     "notice": "邮件通道当前不可用，本次仅可用验证器应用（TOTP）" }
+     "notice": "the email channel is unavailable right now, this time only the authenticator app (TOTP) is available" }
    ```
-   ⚠ **懒发信的已知代价**：「SMTP 配了但当下发不出去」（上游抖动、凭据失效）**在第一步看不出来**
-   ——不试发就无从知道，所以那条照旧给两条通道 + `email_deferred`，失败推迟到用户切到邮箱档
-   发第一封时，以 §2.3b 的 `503 email_send_failed` 暴露（`pending_token` 不作废，客户端切回
-   「重新发送」路径即可，TOTP 全程不受影响）。这是把「每次登录都寄一封」换成「切过去才知道发不出去」
-   的自觉取舍，不是回归。
-2. **不造新的令牌类型**：这枚 `pending_token` 能被 §2.3（`/login/totp`）与 §2.3a（`/login/email-code`）**两边消费**。谁先成功谁建会话；`login_pending` 是单次消费，所以成功后另一条路自然失效（再调 ⇒ `401 pending_expired`）。
-3. 审计能区分走了哪条：TOTP 成功 ⇒ `method='totp'`；邮箱码成功且**该账号有 TOTP** ⇒ `method='email_code_alt'`；邮箱码成功且无 TOTP（④ 分支）⇒ `method='email_code'`（§2.2 末的枚举）。**懒发信不新增任何审计动作**：第一步什么都没尝试过就**不写**发信审计（写失败审计是假账）；`auth.email_code_sent` / `auth.email_code_failed` 改由 §2.3a 与 §2.3b 产生（§2.3a 末尾的审计表）。
+   ⚠ **The known cost of lazy send**: "SMTP is configured but cannot send right now" (upstream jitter, dead credentials) **cannot be seen at step one**
+   —— without trying to send there is no way to know, so that branch still offers both channels + `email_deferred`, and the failure is deferred until the user switches to the email tab
+   and calls for the first mail, where it surfaces as §2.3b's `503 email_send_failed` (`pending_token` is not invalidated; the client just switches back to
+   the "resend" path, and TOTP is unaffected throughout). This swaps "every login mails one" for "only after switching over do you learn it cannot send",
+   a conscious trade-off, not a regression.
+2. **No new token type is invented**: this `pending_token` can be consumed by **both** §2.3 (`/login/totp`) and §2.3a (`/login/email-code`). Whichever succeeds first establishes the session; `login_pending` is single-use, so after success the other path expires naturally (calling it again ⇒ `401 pending_expired`).
+3. The audit can tell which path was taken: TOTP succeeds ⇒ `method='totp'`; the email code succeeds and **the account has TOTP** ⇒ `method='email_code_alt'`; the email code succeeds with no TOTP (the ④ branch) ⇒ `method='email_code'` (the enum at the end of §2.2). **Lazy send adds no audit action at all**: step one has tried nothing, so it **writes no** send audit (writing a failure audit is a false entry); `auth.email_code_sent` / `auth.email_code_failed` are now produced by §2.3a and §2.3b (the audit table at the end of §2.3a).
 
 | 字段 | 说明 |
 |---|---|
