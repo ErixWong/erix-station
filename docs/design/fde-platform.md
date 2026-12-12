@@ -826,24 +826,24 @@ Installed into the FDE container (chromium ≈1GB), **no separate sidecar** —�
 
 ---
 
-## 13. 与 erix-agent 的依赖
+## 13. Dependencies on erix-agent
 
-### 13.1 会话层与宿主组装：本平台实现（原「等上游抽 src/session」P0 已作废）
+### 13.1 The session layer and host assembly: implemented by this platform (the former P0 "wait for upstream to extract src/session" is retired)
 
-宿主组装逻辑（config → provider → store → session → 组装 `runToolLoop` 参数）平台需要自己的一份。原设想「在 erix-agent 抽 `src/session/`（`createSession` / `submit` / `stop` / `history`）发 0.4.0」**不会发生**：上游把会话管理明确列为**永久非目标**——erix-agent `docs/requirements.md` §2「非目标（永远不做）」原文：「❌ agent 人格/skills/会话管理/TUI/MCP」。因此该 P0 **作废删除**（决策者 2026-09，issue #3 评论）。
+The host assembly logic (config → provider → store → session → assembling the `runToolLoop` arguments) is something the platform needs its own copy of. The original plan "extract `src/session/` (`createSession` / `submit` / `stop` / `history`) in erix-agent and ship 0.4.0" **will not happen**: upstream explicitly lists session management as a **permanent non-goal** —— the verbatim wording of erix-agent `docs/requirements.md` §2 "Non-goals (never done)": "❌ agent personas/skills/session management/TUI/MCP". Hence that P0 is **retired and deleted** (the decision-maker 2026-09, issue #3 comment).
 
-→ **会话层与宿主组装由本平台实现**：portal（会话 CRUD / 入队 / 状态收敛）+ FDE 容器内 `station-agentd` / `station-runner`（claim / 执行 / 上报）+ DB。对上游的依赖**只剩 run 级接口面**：`runToolLoop` + `TranscriptStore` 接口（`appendRound` / `load` 必需，分层能力可选）+ `erix-agent/tools`（tool registry / providers；jail、file 与 notes 由宿主或 notes 工厂装配）+ `erix-agent/contract-tests` + `config/*`。
+→ **The session layer and host assembly are implemented by this platform**: portal (session CRUD / enqueueing / status convergence) + `station-agentd` / `station-runner` inside the FDE container (claim / execute / report) + the DB. What is left of the dependency on upstream is **only the run-level interface surface**: `runToolLoop` + the `TranscriptStore` interface (`appendRound` / `load` required, tiering capabilities optional) + `erix-agent/tools` (tool registry / providers; jail, file and notes are assembled by the host or by the notes factory) + `erix-agent/contract-tests` + `config/*`.
 
-完整进程模型、出站协议、store adapter 与 run 生命周期设计见 [`runner-integration.md`](runner-integration.md)。
+The complete process model, outbound protocol, store adapter and run lifecycle design are in [`runner-integration.md`](runner-integration.md).
 
-### 13.2 erix 侧缺口（均可在宿主侧包掉，不改库）
+### 13.2 Gaps on the erix side (all can be wrapped on the host side, without changing the library)
 
-1. `TranscriptStore` 无 list/search → 宿主 SQL 天然解决
-2. `LoopEvent` 无 seq/ts/持久化 → 宿主 store decorator 补
-3. `onEvent` 是同步 void，事件分散在 6 个回调 → 建议 additive 增补 `assistant_delta` / `reasoning_delta` / `tool_call_delta` / `judge` 类型（可选增强）
-4. **多轮必须显式传 `task`**（host-upgrade-guide §2），否则 judge 拿旧种子当基准
-5. ~~`checkpoint_failed` fail-closed 语义~~ → 见 §9.3（**历史**：0.33.0 起同类失败是 `persistence_failed`，`checkpoint_failed` 只作旧档案读法）
-6. `erix-agent/contract-tests` 应接入 CI（长期运行的宿主必需）
+1. `TranscriptStore` has no list/search → the host's SQL solves it naturally
+2. `LoopEvent` has no seq/ts/persistence → patched by a host store decorator
+3. `onEvent` is a synchronous void and events are spread across 6 callbacks → an additive addition is suggested: the `assistant_delta` / `reasoning_delta` / `tool_call_delta` / `judge` types (an optional enhancement)
+4. **Multi-turn must pass `task` explicitly** (host-upgrade-guide §2), otherwise the judge takes the old seed as the baseline
+5. ~~`checkpoint_failed` fail-closed semantics~~ → see §9.3 (**history**: since 0.33.0 the same class of failure is `persistence_failed`, and `checkpoint_failed` is kept only as a legacy archive reading)
+6. `erix-agent/contract-tests` should be wired into CI (a must for a long-running host)
 
 ---
 
