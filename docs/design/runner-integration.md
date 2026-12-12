@@ -749,88 +749,88 @@ ON CONFLICT (run_id) DO UPDATE
 
 ---
 
-## 10. 审批中转时序
+## 10. Approval relay sequence
 
-### 10.1 正常时序
+### 10.1 Happy-path sequence
 
 ```
-FDE 浏览器        portal                agentd               worker（executeTool 内）
+FDE browser        portal                agentd               worker (inside executeTool)
      │              │                     │                     │
-     │              │                     │◀── approval_request │  工具命中审批策略（judged/高危）
-     │              │◀── U10 POST ────────│                     │  worker await 挂起
+     │              │                     │◀── approval_request │  tool call hits the approval policy (judged / high-risk)
+     │              │◀── U10 POST ────────│                     │  the worker's await suspends
      │              │    /approvals       │                     │
-     │              │ 建 approvals(pending)│                     │
-     │◀─SSE judge───│  （judge 事件已流经事件通道，portal.md §5.3-12）
-     │  审批卡片出现  │                     │                     │
+     │              │ creates an approvals row (pending)│         │
+     │◀─SSE judge───│  (the judge event has already flowed through the event channel, portal.md §5.3-12)
+     │  approval card appears│              │                     │
      │──POST /api/approvals/:id {decision}│                     │
-     │              │ 写 decided_at ──────┤                     │
-     │              │──SSE approval_decision────────────────────▶│（快通道）
+     │              │ writes decided_at ──┤                     │
+     │              │──SSE approval_decision────────────────────▶│ (fast channel)
      │              │                     │── approval_decision ▶│  resolve await
-     │              │                     │                     │  approved → 执行工具
-     │              │                     │                     │  denied   → 返回 tool_result「已被拒绝」
-     │              │◀── 事件流继续 ──────│◀──── event ─────────│
+     │              │                     │                     │  approved → execute the tool
+     │              │                     │                     │  denied   → return a tool_result "it has been denied"
+     │              │◀── event stream continues│◀──── event ─────────│
 ```
 
-- **denied 的表现**：worker 不抛错，而是把「该工具调用被 FDE 拒绝」作为 tool_result 文本返回引擎，由模型决定改道或收尾——避免一次拒绝炸掉整个 run。
-- **双通道取决定**：SSE `approval_decision` 为主（实时）；worker 挂起期间 agentd 每 **5s**（⚠️）轮询 U11 兜底（SSE 断线时审批不卡死）。先到者生效。
-- **超时**：挂起 **10 分钟**（⚠️）无决定 → worker 侧**本地按 denied** 处理（agentd 判定，无需 portal 配合）；portal 侧审批 reaper **同步把审批单 `pending → expired`**（写 `expired_at`，权威审计态「超时未决」，portal.md §9.10 / topology.md §4-L6，issue #10）。迟到决定：`expired` 后再点决定 → `409 approval_expired`（不被接受、不改状态、写审计 `approval.decision_late`）；U11 轮询到 `expired` 时 agentd 按 denied 收敛（run 早已继续）。
+- **How `denied` surfaces**: the worker does not throw; instead it returns "this tool call was denied by the FDE" to the engine as tool_result text, and the model decides whether to take another route or wrap up -- so a single denial does not blow up the whole run.
+- **Decision via two channels**: SSE `approval_decision` is the primary one (real-time); while the worker is suspended, agentd polls U11 every **5s** (⚠️) as a fallback (so an approval does not deadlock when SSE drops). Whichever arrives first takes effect.
+- **Timeout**: suspended for **10 minutes** (⚠️) with no decision → the worker side **treats it locally as denied** (decided by agentd, no portal cooperation needed); the portal-side approval reaper **synchronously moves the approval `pending → expired`** (writes `expired_at`; the authoritative audit state "timed out, undecided", portal.md §9.10 / topology.md §4-L6, issue #10). Late decision: clicking decide after `expired` → `409 approval_expired` (not accepted, state unchanged, writes audit `approval.decision_late`); when U11 polling sees `expired`, agentd converges as denied (the run has long since continued).
 
-### 10.2 边界情形
+### 10.2 Edge cases
 
-| 情形 | 行为 |
+| Case | Behavior |
 |---|---|
-| **用户离线** | 审批单停 `pending`；worker 挂起等待但 **worker/agentd 均活着** → 心跳照常续租，run 不会被 re-claim；10min 超时 → denied → run 继续（模型收到拒绝反馈） |
-| 审批中途用户 stop | SSE `stop_request` → agentd 同时发 `abort` + 以 `denied` resolve 挂起的审批 → 引擎 abort 收敛（`aborted`） |
-| run 已终态后 FDE 才点审批 | portal 接受决定、写审计；agentd 侧无等待者，忽略 `approval_decision`（幂等） |
-| agentd 重启时存在挂起审批 | run 本身已被 re-claim + resume；审批单仍 `pending`，resume 后的 run 若再次执行到同一工具会**新建审批单**（`UNIQUE(run_id, tool_call_id)` 冲突 → portal 返回原单 `200 {approval_id}`，继续等原单决定） |
+| **User offline** | the approval stays `pending`; the worker is suspended waiting but **both worker/agentd are alive** → heartbeats keep renewing the lease as usual, the run is not re-claimed; the 10min timeout → denied → the run continues (the model receives the denial feedback) |
+| user stops mid-approval | SSE `stop_request` → agentd sends `abort` and at the same time resolves the suspended approval as `denied` → the engine converges via abort (`aborted`) |
+| the FDE clicks the approval only after the run is already terminal | portal accepts the decision and writes the audit entry; on the agentd side there is no waiter, so it ignores `approval_decision` (idempotent) |
+| a suspended approval exists when agentd restarts | the run itself has already been re-claimed + resumed; the approval is still `pending`, and if the resumed run executes the same tool again it **creates a new approval row** (`UNIQUE(run_id, tool_call_id)` conflict → portal returns the original row as `200 {approval_id}`, and the original row's decision keeps being awaited) |
 
 ---
 
-## 11. 凭据与安全模型
+## 11. Credentials and security model
 
-### 11.1 容器内凭据清单（全部）
+### 11.1 Credential inventory inside the container (the complete list)
 
-| 凭据 | 位置 | 持有进程 | 说明 |
+| Credential | Location | Holding process | Notes |
 |---|---|---|---|
-| **per-container token** | env `ERIX_STATION_TOKEN`（建容器时 portal 注入） | **仅 agentd**；fork worker 时从 env 剔除（FDE 有 shell，同 UID 可读 agentd 的 `/proc/<pid>/environ` 属「FDE 自损」残余风险，见 §11.2） | 容器唯一平台凭据（D1'）；吊销即 `401 token_revoked` + SSE `revoke` |
-| LLM 网关虚拟 key | **容器内不存在**（H-B D-4）；真实虚拟 key 只存在于宿主 Traefik 动态配置（600，portal 可写、Traefik 只读） | **无进程可读**；Traefik 按来源子网注入 `Authorization` | 带额度/模型白名单/可吊销（规格 §11.3 模式 C 的凭据红线）；**不是平台凭据** |
-| git 凭据（token） | 平台托管：admin write-through 至**平台独占** `platform/git/credentials`（ro bind → `/run/erix/git/credentials`，#399，user-space §4.1.1）；FDE 自配：容器内自写 `~/.git-credentials` | Git 消费进程（镜像 `/etc/gitconfig`：fill-only helper 读平台那份且排前，`store` 读 FDE 那份兼答） | 不进 DB、平台日志或 audit payload；不通过环境变量投放；平台那份容器内**挂载级只读**，git 的 401-erase 写不到它 |
-| DB 凭据 | **无** | — | D1'：Postgres 业务写方只有 portal |
-| docker.sock | **不挂载** | — | 不变式一 |
+| **per-container token** | env `ERIX_STATION_TOKEN` (injected by portal when the container is created) | **agentd only**; stripped from the env when the worker is forked (the FDE has a shell, and under the same UID it can read agentd's `/proc/<pid>/environ` -- an "FDE self-harm" residual risk, see §11.2) | the container's one and only platform credential (D1'); revoking it yields `401 token_revoked` + SSE `revoke` |
+| LLM gateway virtual key | **does not exist inside the container** (H-B D-4); the real virtual key exists only in the host Traefik dynamic configuration (600, writable by portal, read-only for Traefik) | **no process can read it**; Traefik injects `Authorization` based on the source subnet | carries quota / model allowlist / revocability (the credential red line of spec §11.3 mode C); **it is not a platform credential** |
+| git credentials (token) | platform-managed: admin write-through to the **platform-exclusive** `platform/git/credentials` (ro bind → `/run/erix/git/credentials`, #399, user-space §4.1.1); FDE-configured: the container writes its own `~/.git-credentials` | the Git-consuming process (image's `/etc/gitconfig`: the fill-only helper reads the platform copy and is ordered first, `store` reads the FDE copy and answers as fallback) | never enters the DB, platform logs, or audit payloads; never delivered via environment variables; inside the container the platform copy is **read-only at mount level**, so git's 401-erase cannot write to it |
+| DB credentials | **none** | — | D1': portal is the only business writer into Postgres |
+| docker.sock | **not mounted** | — | invariant 1 |
 
-> **容器内零真实 LLM 凭据（H-B D-4 红线，issue #8 清理过时描述）**：容器 config（`~/.erix/config.json`）里只有**占位 key** + `endpoint=https://llm.<base>/v1`；**不存在任何真实 LLM key、没有 `ERIX_API_KEY_FILE`、没有独立 key 文件**——`erix-agent` 的 `apiKeyFile` / `resolveApiKey` / `createEnvModelConfigProvider` / `createStaticModelConfigProvider` 等真实凭据路径在 H-B 下**一律不使用**（§1.3/§6.3）。真实虚拟 key 只存在于宿主 Traefik 动态配置（600），由 Traefik 按来源子网注入 `Authorization`。凡出现「key 文件注入容器 / `ERIX_API_KEY_FILE`」的描述均视为过时。
+> **Zero real LLM credentials inside the container (H-B D-4 red line; issue #8 cleaned up the outdated descriptions)**: the container config (`~/.erix/config.json`) holds only a **placeholder key** + `endpoint=https://llm.<base>/v1`; **no real LLM key exists, there is no `ERIX_API_KEY_FILE`, and there is no separate key file** -- the real-credential code paths of `erix-agent` such as `apiKeyFile` / `resolveApiKey` / `createEnvModelConfigProvider` / `createStaticModelConfigProvider` are **never used** under H-B (§1.3/§6.3). The real virtual key exists only in the host Traefik dynamic configuration (600), and Traefik injects `Authorization` based on the source subnet. Any description of the form "the key file is injected into the container / `ERIX_API_KEY_FILE`" counts as outdated.
 
-### 11.2 「容器不监听端口」对比原 push 方案
+### 11.2 "The container listens on no port" vs. the original push design
 
-| 维度 | 原方案：portal → 容器 `:3000` push（规格 §10.3 旧描述） | 本文：全出站（SSE 下行 + POST 上行） |
+| Dimension | Original design: portal → container `:3000` push (the old description in spec §10.3) | This document: all-outbound (SSE downstream + POST upstream) |
 |---|---|---|
-| 容器攻击面 | 监听 3000，共享网络内任何容器可触达（凭 token 校验兜底） | **零监听**（平台通道）；3000 端口角色取消 |
-| token 流向 | portal 向容器**出示** token → token 在每个入站请求中传输，容器侧需校验实现 | token 只由容器向 portal 出示（单向）；portal 侧校验 |
-| 伪造面 | 误配置/未鉴权端点 = 任务执行入口暴露 | 无入站即无伪造入口；agentd 只信自己发起的 SSE 流 |
-| 网络依赖 | portal 需能解析/可达容器（容器名 DNS） | 只需容器 → portal 单向可达 |
-| 断连语义 | portal 需感知容器在线（健康检查轮询） | 心跳即在线证明；SSE 断开由 agentd 自重连 |
+| Container attack surface | listens on 3000, any container in the shared network can reach it (backstopped by token validation) | **zero listeners** (platform channel); the 3000 port role is cancelled |
+| token flow direction | portal **presents** the token to the container → the token travels in every inbound request, so the container side must implement validation | the token is presented only by the container to portal (one-way); validated on the portal side |
+| spoofing surface | a misconfigured / unauthenticated endpoint = the task-execution entry point is exposed | no inbound means no spoofing entry point; agentd trusts only the SSE stream that it initiated itself |
+| network dependency | portal must be able to resolve / reach the container (container-name DNS) | only one-way reachability container → portal is needed |
+| disconnection semantics | portal must sense whether the container is online (health-check polling) | the heartbeat is itself the proof of being online; an SSE drop is reconnected by agentd itself |
 
-> 不变式对应：不变式一（容器不持平台密钥——最小化为单 token 且不出 agentd）、不变式二（唯一入口——容器侧无入口）、不变式三（DB 是真相——容器零 DB 凭据、零本地真相）。原理四「先问有没有第二条路」：本设计在容器侧**没有第二条入站路**。
+> Invariant mapping: invariant 1 (the container holds no platform key -- minimized to a single token that never leaves agentd), invariant 2 (single entry point -- there is no entry point on the container side), invariant 3 (the DB is the truth -- zero DB credentials and zero local truth in the container). Principle four "first ask whether there is a second path": in this design there is **no second inbound path** on the container side.
 
-### 11.3 进程边界与残余风险（token 之外的加固）
+### 11.3 Process boundaries and residual risks (hardening beyond the token)
 
-**UID / 权限策略**：
+**UID / privilege policy**:
 
-- **不同 UID 优先**：agentd 与 worker 用**不同 UID**（agentd 是唯一持 token 的进程；worker 以更低权限 UID 运行）。`child_process.fork` 支持 `uid/gid` 参数，在 fork 时切到 worker UID；worker env 里**剔除 `ERIX_STATION_TOKEN`**。
-- **同 UID 时的取舍**：若镜像只有单用户（无法建第二个 UID），边界退化为「仅进程约定」——同 UID 下任何进程可读同 UID 进程的 `/proc/<pid>/environ`（含注入 token 的 env）。取舍：要么接受「worker 能读到 token」的残余风险（见下），要么给 agentd/worker 建两个 UID（推荐，模板默认做）。
+- **Different UIDs take priority**: agentd and the worker use **different UIDs** (agentd is the only process holding the token; the worker runs under a lower-privilege UID). `child_process.fork` supports `uid/gid` options, switching to the worker UID at fork time; `ERIX_STATION_TOKEN` is **stripped** from the worker env.
+- **The trade-off under the same UID**: if the image has only one user (no second UID can be created), the boundary degrades to "a process-level convention only" -- under the same UID any process can read the `/proc/<pid>/environ` of a same-UID process (including the env carrying the injected token). The trade-off: either accept the residual risk that "the worker can read the token" (see below), or create two UIDs for agentd/worker (recommended; the template does this by default).
 
-**`/proc/<pid>/environ` 可读性**：token 经 env 注入 → 出现在 agentd 的 `/proc/<pid>/environ`。同 UID 进程可读；不同 UID 下 Linux 默认权限阻断跨 UID 读取。这是「同 UID = 进程约定不可靠」的根因。
+**Readability of `/proc/<pid>/environ`**: the token is injected via env → it appears in agentd's `/proc/<pid>/environ`. Same-UID processes can read it; under different UIDs, Linux's default permissions block cross-UID reads. This is the root cause of "same UID = the process convention is unreliable".
 
-**禁止 ptrace + 最小 capability**：容器不授 `CAP_SYS_PTRACE`（禁 ptrace 读他进程内存/env）；capability 只授运行所需最小集（不授 `NET_ADMIN` / `SYS_ADMIN`）；seccomp/AppArmor 默认 profile 保持。worker 不授任何特权能力。
+**ptrace forbidden + minimal capabilities**: the container is not granted `CAP_SYS_PTRACE` (no ptrace reads of another process's memory/env); capabilities are granted only as the minimal set required to run (`NET_ADMIN` / `SYS_ADMIN` are not granted); the default seccomp/AppArmor profile is kept. The worker is granted no privileged capability at all.
 
-**残余风险声明（接受）**：FDE 拥有自己容器的 root（或等价权限）→ **接受「FDE 可破坏自己的平台状态」**——可伪造自己的事件 / usage / 终态（例如绕过 agentd 直连 portal 出示自己 token 编数据）。**跨 FDE 由归属校验挡住**：portal 用 token 解出 `container_id` / `user_id`，所有 `:run_id` / 审批资源校验归属该容器（§4.4）→ FDE 不能影响他人、不能读 DB / LLM 凭据。**平台只承诺「他人/平台状态不被单个 FDE 破坏」，不承诺「单个 FDE 自己的数据不被自己伪造」。**
+**Residual-risk statement (accepted)**: the FDE owns root of its own container (or equivalent privilege) → **it is accepted that "an FDE can corrupt its own platform state"** -- it can forge its own events / usage / terminal state (for example, bypass agentd, connect directly to portal, present its own token and invent data). **Across FDEs, ownership checks block it**: portal resolves `container_id` / `user_id` from the token, and every `:run_id` / approval resource is checked for belonging to that container (§4.4) → an FDE cannot affect others and cannot read DB / LLM credentials. **The platform only promises that "others'/the platform's state is not corrupted by a single FDE"; it does not promise that "a single FDE's own data is not forged by itself."**
 
-**bind mount 写边界**（`/srv/erix/users/<fde>/`）：
+**bind mount write boundary** (`/srv/erix/users/<fde>/`):
 
-| 文件/目录 | 写方 | 说明 |
+| File/directory | Writer | Notes |
 |---|---|---|
-| 模板 / `AGENTS.md` / `.erix/ports.json` | **portal 原子写**（tmp+rename） | 平台生成；容器只读到完整文件 |
-| `~/projects` / `~/cache`（v0.1.x 还含 `~/worktrees`，D8 修订后不再创建 ⇒ 规格 §12.2 / [`fde-platform.md`](fde-platform.md) 附录 A.1） | **FDE 可修改** | 工作区，平台不代管内容 |
+| templates / `AGENTS.md` / `.erix/ports.json` | **atomic write by portal** (tmp+rename) | generated by the platform; the container only ever reads complete files |
+| `~/projects` / `~/cache` (in v0.1.x also `~/worktrees`, no longer created after the D8 revision ⇒ spec §12.2 / [`fde-platform.md`](fde-platform.md) appendix A.1) | **modifiable by the FDE** | the workspace; the platform does not manage its contents |
 
 ---
 
