@@ -909,63 +909,63 @@ FDE browser        portal                agentd               worker (inside exe
 
 ---
 
-## 16. 交叉引用与后续任务修订清单
+## 16. Cross-references and follow-up revision list
 
-### 16.1 本文引用的既有契约
+### 16.1 Existing contracts referenced by this document
 
-| 主题 | 位置 |
+| Topic | Location |
 |---|---|
-| 组件职责 / 网络 / 容器模板 | [规格](fde-platform.md) §4 / §5 / §12 |
-| 事件流与 SSE 语义（事件信封 13 类、Last-Event-ID） | [portal.md](../api/portal.md) §5；规格 §10 |
-| 数据表（runs / run_queue / run_events / transcript_rounds / transcript_recovery_rows / approvals / containers；~~快照表~~ 已由 `0041` 撤） | [model.md](../data/model.md) §1；[schema.sql](../data/schema.sql) |
-| 状态机基线（runs / queue / approvals） | [model.md](../data/model.md) §2 |
-| 三份数据边界（messages / transcript / events 不混） | 规格 §9.2；[model.md](../data/model.md) §3 |
-| 错误语义（`checkpoint_failed` / `rate_limited` / `container_exited`） | [portal.md](../api/portal.md) §6 |
-| runbook 引用点 | docs/README.md 待补齐清单 D6（本文 §14） |
+| Component responsibilities / network / container template | [Spec](fde-platform.md) §4 / §5 / §12 |
+| Event stream and SSE semantics (13 event-envelope types, Last-Event-ID) | [portal.md](../api/portal.md) §5; Spec §10 |
+| Data tables (runs / run_queue / run_events / transcript_rounds / transcript_recovery_rows / approvals / containers; ~~snapshot table~~ already removed by `0041`) | [model.md](../data/model.md) §1; [schema.sql](../data/schema.sql) |
+| State-machine baselines (runs / queue / approvals) | [model.md](../data/model.md) §2 |
+| The three data boundaries (messages / transcript / events are not mixed) | Spec §9.2; [model.md](../data/model.md) §3 |
+| Error semantics (`checkpoint_failed` / `rate_limited` / `container_exited`) | [portal.md](../api/portal.md) §6 |
+| runbook reference points | docs/README.md pending list D6 (this document §14) |
 
-### 16.2 本文引入、需后续任务对齐的既有文档/schema 修订（本文不负责改动）
+### 16.2 Revisions to existing docs/schema introduced by this document, to be aligned by follow-up tasks (this document is not responsible for making the changes)
 
-| # | 位置 | 冲突/缺口 | 建议修订 |
+| # | Location | Conflict / gap | Suggested revision |
 |---|---|---|---|
-| R1 | 规格 §10.3 | 「portal → 容器 HTTP push」「容器 → portal 写 DB + 心跳」与 D1'/D2' 及本文出站模型相反 | 改为：容器全出站（SSE + POST 上行 internal API）；删除容器 :3000 入站角色（§12.3 端口表同步去 3000 runner 行或改为「无」） |
-| R2 | 规格 §13.1 / §15 P0 | 「等上游抽 `src/session` 发 0.4.0」P0 已被 D3' 作废（上游永久非目标） | 删除 P0，P1 内容补上「会话层由 portal + agentd/worker 实现（见本文 §1.3）」 |
-| R3 | 规格 §9.3 末尾「强烈建议」 | 「本地 file 优先 + DB 异步复制」被 D2' 明确不采纳 | 改写为本文 §9.2/§9.4 的重试包装与代价说明 |
-| R4 | portal.md §6.3 | 「portal → FDE 容器 `http://fde-<name>:3000`」不复存在；`container_unreachable` 出现条件变化（pull 下拉取语义：消息落库即 202，容器恢复后自行领取） | ✅ 已改：portal.md §6.3 已按本文 §4 重写（拉模型落库即 202；`container_unreachable` 仅 push 下发模式保留，⚠️ 待决策者确认） |
-| R5 | schema.sql §8 `run_queue` | 缺租约字段 | ✅ 已落地：`lease_until timestamptz` + `claim_token text` + `attempts int NOT NULL DEFAULT 0` + `max_attempts int NOT NULL DEFAULT 3`（本文 §4.2/§6）；领取资格改按 user_id 路由（不再 `container_id=$1`，§4.2）；API 载荷名 `lease_expires_at` 保留并与 `lease_until` 对应（portal.md §9.3 已同步 `attempt`/release 语义） |
-| R6 | schema.sql `run_events`（§5 引擎持久化） | 缺事件幂等键 | ✅ 已落地：`client_event_id text` + `UNIQUE(run_id, client_event_id)`；格式升级为 `run_id:attempt:计数`（§7.3） |
-| R7 | schema.sql `containers`（§2） | 「portal 需持原文调用，故存原文」在出站模型下过时 | ✅ 已改：`containers.runner_token_hash` + `token_generation`/`revoked_at`/`rotated_at`（schema.sql / model.md §1.4） |
-| R8 | model.md §3「谁写」表 | 「runner 回写 assistant 回复」在 D1' 下实为 runner 上报、**portal 落库** | 措辞对齐 |
-| R9 | 上游行号引用 | 各文档原混用 v0.3.4 / v0.3.5 行号 | ✅ 已统一：全部按 v0.3.5（本地 HEAD 1a511eb）实测标注 |
-| R10 | 本文 §1.3/§5/§6.3/§11/§13 及 fde-platform.md §11 / env.md §6 | 「LLM 虚拟 key 文件注入容器（`apiKeyFile`）」已按 H-B D-4 作废：容器内零 LLM 凭据（占位 key + `endpoint=https://llm.<base>/v1`），真实虚拟 key 只存在于宿主 Traefik 动态配置（600） | 已对齐（本文 + fde-platform.md + env.md 均已注明作废；schema.sql 无 LLM 凭据列，无需改动） |
-| R11 | schema.sql 快照表（每 run 单行，无 `seq` 列；原名见冻结 baseline） | 本文 §4.2 U8/§9.1 曾写 `UPSERT (run_id, seq)` / `ORDER BY seq`，与 schema 单行覆盖写矛盾 | ✅ 已改：统一为 `ON CONFLICT (run_id) DO UPDATE`；并新增 `revision` 列 + CAS（`WHERE revision < EXCLUDED.revision`，§9.5）；`seq` 仅调用方本地元数据、不落库（portal.md §9.8 已同步 revision） |
-| R12 | portal.md §9.5（U4 heartbeat） | 请求 `runs[]` 缺 `claim_token`；响应无 run 级部分失败 | 本文 §4.2 已写清应改成什么样：请求 `runs[].claim_token`；响应加 `runs[]`（`lease: renewed / lease_lost`）+ `revoked` 字段保留（恒 false）。**修订（审计 #34 F-C）**：`lease_lost` 为 run 级、仍在 `200` 内表达（非 HTTP 错误）；`revoked`（容器级吊销）**不在 `200` 内表达**——由鉴权阶段 `401 token_revoked` 给出（SSE/claim/heartbeat 三径同源）。✅ 已转派：portal.md §9.5 已同步 |
-| R13 | portal.md §9.8（U8/U9 checkpoint） | 请求/响应无 `revision`；`seq` 口径过时 | U8 请求 `{revision, snapshot}`、响应 `200`/`409 checkpoint_stale`；U9 响应 `{checkpoint: {snapshot, revision, updated_at}}`；`seq` 仅本地元数据。✅ 已转派：portal.md §9.8 已同步 |
-| R14 | portal.md §9.4（U3 事件） | `client_event_id` 格式 `run_id:计数` 无 attempt 前缀 | 改为 `run_id:attempt:计数`（attempt 从 claim ticket `run.attempt` 下发）；事件排序/attempt 语义见本文 §7.3。✅ 已转派：portal.md §9.4 已同步 |
-| R15 | portal.md §5.3 / §9.6（run_end / U2） | `run_end` 来源未明确；「最后一批事件 200 后才能提交终态」缺 batch ack / 状态机 | `run_end` 事件由 portal 在 U2 终态事务合成（worker 不再经 U3 发 run_end）；payload 带 `attempt`；终态 barrier 见本文 §7.6。✅ 已转派：portal.md §5.3/§9.6 已同步 |
-| R16 | portal.md §9.3（U1 claim） | ticket 无 `attempt` 字段 | ticket `run` 加 `attempt`（= claim 后 `run_queue.attempts`）；`resume = attempt > 1`。✅ 已转派：portal.md §9.3 已同步 |
-| R17 | portal.md §6.4 / §9.11（release） | `attempts` 耗尽语义与终态码未定 | 新增 run 级错误码 `max_attempts_exceeded` / `spool_full`；`container_exited` 改为「容器死且 attempts 耗尽才终态」；release 语义 `attempts < max → pending` / `attempts >= max → done + failed`。✅ 已转派：portal.md §6.4/§9.11 已同步 |
-| R18 | portal.md §9.3（U1 claim） | claim 未过滤 `cancelling`/终态 | A2 定稿：认领资格新增 `runs.status IN ('queued','running')`——`cancelling`（用户已 stop）/终态绝不进入认领结果 |
-| R19 | portal.md §9.11（release）/ §6.4 | release/reaper 未分 `cancelling` 分支 | A1/A2 定稿：`cancelling` → queue `cancelled` + runs `finished`（aborted）；否则 `attempts < max` 回 pending（**attempts 不变**）、`attempts >= max` → done + `failed(max_attempts_exceeded)` |
-| R20 | portal.md §6.2（checkpoint_failed） | 「进度未丢失，可重新发送继续」暗示跨 run 续跑 | A3 定稿：`checkpoint_failed` 是终态、不自动 re-claim；checkpoint/transcript 数据仍保留（未损坏），但本期无跨 run resume，重发产生新 run |
-| R21 | portal.md §5.3 / §9.6（run_end / U2） | 缺确定性 `client_event_id` 与加锁顺序 | A4 定稿：`client_event_id='run_id:final:run_end'`；部分唯一索引 `UNIQUE(run_id) WHERE type='run_end'`；U2 加锁顺序见 §7.6 |
-| R22 | deploy-contract.md §3 | `schema_migrations`/baseline 未落地、缺 bootstrap 执行顺序 | A6 已落地：schema.sql §0 幂等创建角色（自包含，空库可单独执行）+ schema.sql §10（`schema_migrations` + 对象级 GRANT）；`docs/data/bootstrap.sql`（超级用户，附加 schema 级授权/环境特有设置，可重复执行）；baseline checksum 由迁移 runner 写入真实 sha256 |
+| R1 | Spec §10.3 | "portal → container HTTP push" and "container → portal writes the DB + heartbeat" are the opposite of D1'/D2' and this document's outbound model | Change to: the container is entirely outbound (SSE + POST upstream to the internal API); delete the container's :3000 inbound role (sync the §12.3 port table: drop the 3000 runner row or change it to "none") |
+| R2 | Spec §13.1 / §15 P0 | The P0 "wait for upstream to extract `src/session` and ship 0.4.0" has been voided by D3' (upstream is a permanent non-goal) | Delete P0; add to the P1 content "the session layer is implemented by portal + agentd/worker (see this document §1.3)" |
+| R3 | Spec §9.3 closing "strongly recommended" | "local file first + async DB replication" is explicitly not adopted by D2' | Rewrite as the retry wrapping and cost explanation of this document §9.2/§9.4 |
+| R4 | portal.md §6.3 | "portal → FDE container `http://fde-<name>:3000`" no longer exists; the conditions under which `container_unreachable` appears have changed (pull-model fetch semantics: the message is persisted and returns 202 immediately, and the container claims it by itself once it recovers) | ✅ Done: portal.md §6.3 has been rewritten per this document §4 (pull model: persisting returns 202; `container_unreachable` is kept only for the push dispatch mode, ⚠️ pending confirmation by the decision-maker) |
+| R5 | schema.sql §8 `run_queue` | Missing lease fields | ✅ Landed: `lease_until timestamptz` + `claim_token text` + `attempts int NOT NULL DEFAULT 0` + `max_attempts int NOT NULL DEFAULT 3` (this document §4.2/§6); claim eligibility now routes by user_id (no longer `container_id=$1`, §4.2); the API payload name `lease_expires_at` is kept and corresponds to `lease_until` (portal.md §9.3 has synced the `attempt`/release semantics) |
+| R6 | schema.sql `run_events` (§5 engine persistence) | Missing event idempotency key | ✅ Landed: `client_event_id text` + `UNIQUE(run_id, client_event_id)`; the format is upgraded to `run_id:attempt:counter` (§7.3) |
+| R7 | schema.sql `containers` (§2) | "portal must hold the plaintext in order to call it, so the plaintext is stored" is obsolete under the outbound model | ✅ Done: `containers.runner_token_hash` + `token_generation`/`revoked_at`/`rotated_at` (schema.sql / model.md §1.4) |
+| R8 | model.md §3 "who writes" table | "runner writes back the assistant reply" is, under D1', actually runner reporting upstream with **portal persisting it** | Align the wording |
+| R9 | Upstream line-number references | The docs originally mixed v0.3.4 / v0.3.5 line numbers | ✅ Unified: everything is annotated as measured against v0.3.5 (local HEAD 1a511eb) |
+| R10 | This document §1.3/§5/§6.3/§11/§13 and fde-platform.md §11 / env.md §6 | "inject the LLM virtual key into the container via a file (`apiKeyFile`)" has been voided by H-B D-4: zero LLM credentials inside the container (placeholder key + `endpoint=https://llm.<base>/v1`), the real virtual key exists only in the host's Traefik dynamic configuration (600) | Aligned (this document + fde-platform.md + env.md all state the voiding; schema.sql has no LLM credential column, so no change is needed) |
+| R11 | schema.sql snapshot table (one row per run, no `seq` column; original name see the frozen baseline) | This document §4.2 U8/§9.1 once wrote `UPSERT (run_id, seq)` / `ORDER BY seq`, contradicting the schema's single-row overwrite | ✅ Done: unified to `ON CONFLICT (run_id) DO UPDATE`; plus a new `revision` column + CAS (`WHERE revision < EXCLUDED.revision`, §9.5); `seq` is caller-local metadata only and is not persisted (portal.md §9.8 has synced revision) |
+| R12 | portal.md §9.5 (U4 heartbeat) | The request `runs[]` lacks `claim_token`; the response has no run-level partial failure | This document §4.2 has already spelled out what it should become: request `runs[].claim_token`; the response adds `runs[]` (`lease: renewed / lease_lost`) + the `revoked` field is kept (always false). **Revision (audit #34 F-C)**: `lease_lost` is run-level and is still expressed inside `200` (not an HTTP error); `revoked` (container-level revocation) is **not expressed inside `200`** — it is given by the authentication stage as `401 token_revoked` (the SSE/claim/heartbeat three paths share the same source). ✅ Reassigned: portal.md §9.5 has been synced |
+| R13 | portal.md §9.8 (U8/U9 checkpoint) | Request/response have no `revision`; the `seq` convention is obsolete | U8 request `{revision, snapshot}`, response `200`/`409 checkpoint_stale`; U9 response `{checkpoint: {snapshot, revision, updated_at}}`; `seq` is local metadata only. ✅ Reassigned: portal.md §9.8 has been synced |
+| R14 | portal.md §9.4 (U3 events) | The `client_event_id` format `run_id:counter` has no attempt prefix | Change to `run_id:attempt:counter` (attempt is delivered down from the claim ticket `run.attempt`); event ordering / attempt semantics are in this document §7.3. ✅ Reassigned: portal.md §9.4 has been synced |
+| R15 | portal.md §5.3 / §9.6 (run_end / U2) | The source of `run_end` was unspecified; "commit the terminal state only after the last batch of events returns 200" lacked batch ack / a state machine | The `run_end` event is synthesized by portal inside the U2 terminal-state transaction (the worker no longer sends run_end through U3); the payload carries `attempt`; the terminal-state barrier is in this document §7.6. ✅ Reassigned: portal.md §5.3/§9.6 have been synced |
+| R16 | portal.md §9.3 (U1 claim) | The ticket has no `attempt` field | Add `attempt` to the ticket `run` (= `run_queue.attempts` after the claim); `resume = attempt > 1`. ✅ Reassigned: portal.md §9.3 has been synced |
+| R17 | portal.md §6.4 / §9.11 (release) | The semantics of `attempts` exhaustion and the terminal-state codes were undecided | Add run-level error codes `max_attempts_exceeded` / `spool_full`; change `container_exited` to "terminal only when the container is dead and attempts are exhausted"; release semantics `attempts < max → pending` / `attempts >= max → done + failed`. ✅ Reassigned: portal.md §6.4/§9.11 have been synced |
+| R18 | portal.md §9.3 (U1 claim) | claim did not filter `cancelling` / terminal states | A2 final: claim eligibility adds `runs.status IN ('queued','running')` — `cancelling` (the user has already stopped it) / terminal states never enter the claim results |
+| R19 | portal.md §9.11 (release) / §6.4 | release/reaper had no `cancelling` branch | A1/A2 final: `cancelling` → queue `cancelled` + runs `finished` (aborted); otherwise `attempts < max` goes back to pending (**attempts unchanged**), `attempts >= max` → done + `failed(max_attempts_exceeded)` |
+| R20 | portal.md §6.2 (checkpoint_failed) | "progress is not lost, you can resend to continue" implied cross-run continuation | A3 final: `checkpoint_failed` is a terminal state with no automatic re-claim; the checkpoint/transcript data is still retained (not corrupted), but this iteration has no cross-run resume, and resending produces a new run |
+| R21 | portal.md §5.3 / §9.6 (run_end / U2) | Missing a deterministic `client_event_id` and lock ordering | A4 final: `client_event_id='run_id:final:run_end'`; partial unique index `UNIQUE(run_id) WHERE type='run_end'`; the U2 lock ordering is in §7.6 |
+| R22 | deploy-contract.md §3 | `schema_migrations`/baseline not landed, missing the bootstrap execution order | A6 landed: schema.sql §0 creates the roles idempotently (self-contained, can be run alone against an empty database) + schema.sql §10 (`schema_migrations` + object-level GRANT); `docs/data/bootstrap.sql` (superuser, adds schema-level grants / environment-specific settings, re-runnable); the baseline checksum is written with the real sha256 by the migration runner |
 
 ---
 
-## 17. 工具风险面（哪个工具能砸什么、靠什么兜着）
+## 17. Tool risk surface (which tool can smash what, and what catches it)
 
-> 来源：#249 裁决「不做工具审批」附带的缺口——文档里从来只写「有哪些工具」，没写「哪个能砸东西」。
-> 工具名以**注册面为准**（`createStationFileTools(...).exposedToolNames` + `shell` + 条件装配的 `note_*`），不手抄清单。
+> Source: the gap that came attached with the #249 ruling "no tool approval" — the docs only ever wrote down "which tools exist", never "which one can smash things".
+> Tool names follow **the registration surface** (`createStationFileTools(...).exposedToolNames` + `shell` + the conditionally assembled `note_*`); the list is not hand-copied.
 
-| 工具 | 能砸什么 | 靠什么兜着 | 审计落点 |
+| Tool | What it can smash | What catches it | Audit trail |
 |---|---|---|---|
-| `readFile` / `searchText` / `tree` | 读到不该看的字节（密钥、`.env`） | jail `assertReadable` + `maskedPaths`（内容一字节不回传，只进排除账）；单次 ≤ 262144 字节。⚠ 这道遮蔽**只在这一行**，`shell` 一行没有 ⇒ 见 §17.1 | `tool_calls` / `tool_outputs` |
-| `readFile` / `searchText` / `tree` | 读到不该看的字节（密钥、`.env`） | jail `assertReadable` + `maskedPaths`（内容一字节不回传，只进排除账）；单次 ≤ 262144 字节。⚠ **家目录里有一张显式白名单**（#259：`$HOME/AGENTS.md` 与 `$HOME/.erix`）——它是平台侧常量而非模型传参，家目录的其他位置依旧挡；**例外根被 symlink 搬走会被丢弃 + warn**（261116 返工），但这层检查的定位是**防例外静默扩张**而不是安全边界——同一张表里 `shell` 那行写明它根本不走 file jail | `tool_calls` / `tool_outputs` |
-| `writeFile` / `edit` | 覆盖项目内文件、批量改动 | jail **可写边界**＝项目目录；越界**直接失败且不落盘**；`edit` 只吃逐字节精确匹配，0 命中/多处命中整次不落盘 | 同上（成功回显短 diff） |
-| **`shell`** | **最大爆破半径**：`rm -rf`、`git push --force`、`curl \| sh`、往 `$HOME` 别处写、外呼网络 | **只有**：容器隔离（不 publish 端口、单 FDE 网络、LLM 唯一出口）+ 超时（默认 60s／上限 600s）+ 输出 32KB 上限 + cwd 词法 `..` 拒绝（**注释明写不做 symlink/realpath 防御**，`runner/lib/shell-tools.js:7`）+ env 无平台凭据（agentd 剔除 `ERIX_STATION_TOKEN`） | `tool_calls.command` + 退出码；网络侧靠 Traefik/防火墙（**#233 未实现＝已知缺口**） |
-| `note_write` / `note_complete` / `note_revoke` | 污染档案 | 落 run 数据目录（宿主自管，终态清理 + 启动 sweep TTL） | 同上 + run 数据目录 |
+| `readFile` / `searchText` / `tree` | Reads bytes it should not see (secrets, `.env`) | jail `assertReadable` + `maskedPaths` (not one byte of content is returned; it only enters the exclusion ledger); ≤ 262144 bytes per call. ⚠ This masking exists **on this row only**, `shell` has not a line of it ⇒ see §17.1 | `tool_calls` / `tool_outputs` |
+| `readFile` / `searchText` / `tree` | Reads bytes it should not see (secrets, `.env`) | jail `assertReadable` + `maskedPaths` (not one byte of content is returned; it only enters the exclusion ledger); ≤ 262144 bytes per call. ⚠ **there is an explicit allowlist inside the home directory** (#259: `$HOME/AGENTS.md` and `$HOME/.erix`) — it is a platform-side constant rather than a model-supplied argument, and the other places of the home directory are still blocked; **an exception root carried away by a symlink is dropped + warned** (261116 rework), but this layer of checking is positioned as **preventing silent expansion of the exceptions**, not as a security boundary — the `shell` row in this same table states plainly that it does not go through the file jail at all | `tool_calls` / `tool_outputs` |
+| `writeFile` / `edit` | Overwrites files inside the project, bulk changes | jail **writable boundary** = the project directory; going past it **fails outright and is not written to disk**; `edit` only accepts byte-exact matching, and 0 matches / multiple matches leave the whole call unwritten | Same as above (a successful call echoes a short diff) |
+| **`shell`** | **Largest blast radius**: `rm -rf`, `git push --force`, `curl \| sh`, writing elsewhere under `$HOME`, outbound network calls | **Only**: container isolation (no published ports, a single FDE network, the LLM's sole egress) + timeout (default 60s / cap 600s) + a 32KB output cap + lexical `..` rejection for cwd (**the comment states plainly that no symlink/realpath defense is done**, `runner/lib/shell-tools.js:7`) + no platform credentials in env (agentd strips `ERIX_STATION_TOKEN`) | `tool_calls.command` + the exit code; on the network side it relies on Traefik/the firewall (**#233 not implemented = a known gap**) |
+| `note_write` / `note_complete` / `note_revoke` | Pollutes the archive | Lands in the run data directory (managed by the host itself, cleaned up at terminal state + a startup sweep with TTL) | Same as above + the run data directory |
 
-**为什么这张表比一个「批准」按钮有用**：出事时的排查路径是「先看 `tool_calls` 里那条记录 → 再看它归哪一列『靠什么兜着』」——若归 `shell`，就去查容器网络与磁盘，而不是去找一个并不存在的审批入口。
+**Why this table is more useful than an "approve" button**: when something goes wrong, the investigation path is "first look at that record in `tool_calls` → then see which "What catches it" column it belongs to" — if it belongs to `shell`, you go check the container network and the disk, instead of going looking for an approval entry point that does not exist.
 
 ### 17.1 `maskedPaths` 只挡文件工具，挡不住 `shell`（不对称是设计，不是漏洞）
 
