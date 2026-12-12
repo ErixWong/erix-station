@@ -1,5 +1,7 @@
 # P1 部署契约（deploy-contract.md）
 
+> **Language:** English · [简体中文](deploy-contract.zh.md)
+
 > 状态：**契约基线（补齐「没有足够信息生成可运行的 P1 compose」的阻断缺口）**
 > 依据：[`fde-platform.md`](fde-platform.md)（主规格，下称「规格 §x」）、[`topology.md`](topology.md)（H-B 网络与访问拓扑单一事实来源，下称「topology §x」）、[`principles.md`](principles.md)（原理）、[`user-space.md`](user-space.md)（用户空间物化契约）、[`runner-integration.md`](runner-integration.md)（容器内进程模型）、[`../env.md`](../env.md)（部署参数，下称「env §x」）、[`../data/model.md`](../data/model.md)（数据模型，下称「model §x」）。
 >
