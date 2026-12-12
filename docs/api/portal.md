@@ -24,40 +24,40 @@
 | ID conventions | `run_id` uses **UUID** (spec §9.3: not derived from cwd); the remaining IDs are opaque strings and the frontend must not parse their structure | spec §9.3 |
 | Authentication | session cookie (see §2); `/api/forward-auth` is called internally by Traefik and exposes no semantics to the browser | spec §6 |
 
-### 0.1 端点清单
+### 0.1 The endpoint inventory
 
-| 分类 | 方法 + 路径 | 说明 |
+| Category | Method + path | Description |
 |---|---|---|
-| 站点 | `GET /api/site` | **公开、零秘密**：两个入口的对外 URL（`userBaseUrl` / `adminBaseUrl`，§2.12；#450 A2）。无会话也 `200` |
-| 站点 | `GET /api/health` | **就绪探针**（与 `/healthz` 同一个 handler，`http.js:1218-1237`）：就绪 `200 {status:"ok", version:{station,revision,builtAt}}`（有缓冲实例时才多 `partialBuffer`）；未就绪 `503 migration_failed`；**无需鉴权**，非 `GET` ⇒ `405` |
-| 认证 | `POST /api/auth/login` | 第一步：口令校验 |
-| 认证 | `POST /api/auth/login/totp` | 第二步：TOTP 校验，发 cookie |
-| 认证 | `POST /api/auth/login/email-code` | 第二步：**邮箱验证码**校验，发 cookie（#449，§2.3a）|
-| 认证 | `POST /api/auth/login/email-code/resend` | 重发邮箱验证码（#449，§2.3b）|
-| 认证 | `POST /api/auth/password-reset/request` | **忘记口令**：要一枚重设验证码（#1034，§2.3c）|
-| 认证 | `POST /api/auth/password-reset/verify` | 验证码 + 新口令 ⇒ 直接改口令并吊销全部会话（#1034，§2.3c）|
-| 认证 | `POST /api/auth/logout` | 登出 |
-| 认证 | `GET /api/me` | 当前用户信息（含 `must_change_password` 与 `file_upload_enabled`，§2.6）|
-| 认证 | `POST /api/me/password` | **本人自助改密**（#255 首登强制改密的唯一出口，§2.6a）|
-| 认证 | `PATCH /api/me/locale` | **本人改账号级语言偏好**（#828 P1，写 `users.locale`，§2.6b）|
-| Git 凭据（本人） | `GET /api/me/git-credential` | **自服务面**：列本人 `fde_name` 的凭据 ⇒ `{items:[{host,protocol,username,token}]}`，`token` **是掩码**（§2.16）|
-| Git 凭据（本人） | `PUT /api/me/git-credential` | 配一个 host ⇒ `{host,username,configured:true}`（**不回显 token**，§2.16）|
-| Git 凭据（本人） | `DELETE /api/me/git-credential` | 删一个 host ⇒ `{host,deleted}`；⚠ `host` 走 **JSON body**，不是 `?host=`（§2.16）|
-| 边缘授权 | `GET /api/forward-auth` | Traefik forwardAuth 回调（非浏览器 API） |
-| 项目 | `GET /api/projects` | 项目列表（**留档只读**，P5 后表内无新行 ⇒ 正常返回空 `items`，§3.2/§3.3） |
-| 项目 | `POST /api/projects` | **已退役 `410 project_api_retired`**（目录即项目，§3.3） |
-| 项目 | `GET /api/projects/:id` | 项目详情（留档只读；`ports` 恒空，§3.4） |
-| 项目 | `PATCH /api/projects/:id` | **已退役 `410 project_api_retired`**（§3.5） |
-| 项目 | `DELETE /api/projects/:id` | **已退役 `410 project_api_retired`**（§3.6） |
-| 目录 | `GET /api/dirs` | 目录下拉：`~/projects/` 一级目录 + 非终态 run 徽标（P5「目录即项目」；**本表此前漏记，现补**） |
-| 目录 | `GET /api/files/tree?cwd=&path=` | 目录树单层懒展开（只读、逐段拒 symlink；此前漏记，现补） |
-| 目录 | `GET /api/file?cwd=&path=` | 单文件只读预览（≤ 2MB，超限报错不截断；此前漏记，现补） |
-| 目录 | `GET /api/git-light?cwd=` | **收工灯**（issue #359，决策 D9）：`{light: red\|yellow\|green\|grey, reason, repos[], partial, …}`；只读零写，宿主直读 `.git`。**发现范围限项目目录 2 级以内**（root=深度 0，`root/x`=1，`root/x/y`=2；深度 3 及以下的仓库不参与，且不记 `partial`，#494）。**没扫完（预算/目录数耗尽或仓库数封顶）只作废绿/黄承诺，不作废已见红**（`partial:true` 但 `light:red` 保留，#494）。**运行前提：镜像内需 `git`**（`portal/Dockerfile` apt 层），缺它时全报 `grey / git_unavailable` |
-| 管理 | `GET /api/admin/fdes/:fdeName/git-credential` | 查询 Git 凭据主机、用户名与掩码 |
-| 管理 | `PUT /api/admin/fdes/:fdeName/git-credential` | 配置一个 Git 主机凭据 |
-| 管理 | `DELETE /api/admin/fdes/:fdeName/git-credential?host=<host>` | 删除一个 Git 主机凭据 |
-| 管理 | `GET /api/admin/users` | 用户列表（不含密码哈希/TOTP 种子） |
-| 管理 | `POST /api/admin/users` | 创建本地 FDE 用户 |
+| Site | `GET /api/site` | **Public, zero secrets**: the outward-facing URL of the two entrypoints (`userBaseUrl` / `adminBaseUrl`, §2.12; #450 A2). `200` even with no session |
+| Site | `GET /api/health` | **Readiness probe** (the same handler as `/healthz`, `http.js:1218-1237`): ready `200 {status:"ok", version:{station,revision,builtAt}}` (`partialBuffer` only when buffered instances exist); not ready `503 migration_failed`; **no authentication required**, non-`GET` ⇒ `405` |
+| Authentication | `POST /api/auth/login` | Step one: password check |
+| Authentication | `POST /api/auth/login/totp` | Step two: TOTP check, issues a cookie |
+| Authentication | `POST /api/auth/login/email-code` | Step two: **email verification code** check, issues a cookie (#449, §2.3a)|
+| Authentication | `POST /api/auth/login/email-code/resend` | Resends the email verification code (#449, §2.3b)|
+| Authentication | `POST /api/auth/password-reset/request` | **Forgot password**: requests a reset code (#1034, §2.3c)|
+| Authentication | `POST /api/auth/password-reset/verify` | Verification code + new password ⇒ changes the password directly and revokes all sessions (#1034, §2.3c)|
+| Authentication | `POST /api/auth/logout` | Log out |
+| Authentication | `GET /api/me` | Current user info (includes `must_change_password` and `file_upload_enabled`, §2.6)|
+| Authentication | `POST /api/me/password` | **Self-service password change** (the only exit for the forced first-login password change in #255, §2.6a)|
+| Authentication | `PATCH /api/me/locale` | **The user changes their account-level language preference** (#828 P1, writes `users.locale`, §2.6b)|
+| Git credentials (own) | `GET /api/me/git-credential` | **Self-service surface**: lists the credentials of the user's own `fde_name` ⇒ `{items:[{host,protocol,username,token}]}`, `token` **is masked** (§2.16)|
+| Git credentials (own) | `PUT /api/me/git-credential` | Configure one host ⇒ `{host,username,configured:true}` (**does not echo the token**, §2.16)|
+| Git credentials (own) | `DELETE /api/me/git-credential` | Delete one host ⇒ `{host,deleted}`; ⚠ `host` goes through the **JSON body**, not `?host=` (§2.16)|
+| Edge authorization | `GET /api/forward-auth` | Traefik forwardAuth callback (not a browser API) |
+| Project | `GET /api/projects` | Project list (**archive read-only**, after P5 no new rows enter the table ⇒ normally returns empty `items`, §3.2/§3.3) |
+| Project | `POST /api/projects` | **retired `410 project_api_retired`** (directories are projects, §3.3) |
+| Project | `GET /api/projects/:id` | Project details (archive read-only; `ports` is always empty, §3.4) |
+| Project | `PATCH /api/projects/:id` | **retired `410 project_api_retired`** (§3.5) |
+| Project | `DELETE /api/projects/:id` | **retired `410 project_api_retired`** (§3.6) |
+| Directory | `GET /api/dirs` | Directory dropdown: the first-level directories of `~/projects/` + a badge for non-terminal runs (P5 "directories are projects"; **this table had missed it before, now added**) |
+| Directory | `GET /api/files/tree?cwd=&path=` | One-level lazy expansion of the directory tree (read-only, rejects symlinks segment by segment; missed before, now added) |
+| Directory | `GET /api/file?cwd=&path=` | Read-only preview of a single file (≤ 2MB, over the limit errors out rather than truncating; missed before, now added) |
+| Directory | `GET /api/git-light?cwd=` | **the wrap-up light** (issue #359, decision D9): `{light: red\|yellow\|green\|grey, reason, repos[], partial, …}`; read-only, zero writes, the host reads `.git` directly. **discovery is limited to within 2 levels of the project directory** (root = depth 0, `root/x` = 1, `root/x/y` = 2; repos at depth 3 and below do not participate, and `partial` is not recorded, #494). **if the scan did not finish (budget exhausted by directory count or repo count capped), only the green/yellow promise is voided, not the red already seen** (`partial:true` but `light:red` is kept, #494). **runtime prerequisite: the image needs `git`** (the `portal/Dockerfile` apt layer), and when it is missing everything reports `grey / git_unavailable` |
+| Admin | `GET /api/admin/fdes/:fdeName/git-credential` | Queries a Git credential's host, username and mask |
+| Admin | `PUT /api/admin/fdes/:fdeName/git-credential` | Configures a Git host credential |
+| Admin | `DELETE /api/admin/fdes/:fdeName/git-credential?host=<host>` | Deletes a Git host credential |
+| Admin | `GET /api/admin/users` | User list (excludes password hash/TOTP seed) |
+| Admin | `POST /api/admin/users` | Creates a local FDE user |
 | 管理 | `PATCH /api/admin/users/:id` | 更新用户资料、角色、FDE 名称或状态 |
 | 管理 | `DELETE /api/admin/users/:id` | 停用用户；有 FDE 资源时异步下线（用户行永久保留） |
 | 管理 | `POST /api/admin/users/:id/offboarding/retry` | 重试失败的 FDE 下线任务 |
