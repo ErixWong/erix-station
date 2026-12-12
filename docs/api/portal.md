@@ -1458,7 +1458,7 @@ curl -sk --resolve admin.fde.erix.vip:9443:127.0.0.1 -H 'Authorization: Bearer s
 | `status` | `active` \| `archived` |
 | `last_seq` | 该 session 已分配的最大 `seq`（messages 与 run_events **共用同一分配器**，schema.sql §3；SSE 断线补发的基准，规格 §10.2） |
 | `active_run_id` | 进行中 run 的 id，无则 `null` |
-| `model` | **只读、读时派生**（issue #1081）：会话属主 active FDE LLM 绑定的 `main_model_name`（`fde_llm_bindings`，谓词与心跳同源）；无 active 绑定 ⇒ `null`。它回答的是「**下一个 run 会用哪个模型**」，不是「当前 run 正在用哪个」（`runs.model` 是 **claim 时刻的快照**、不是 runner 回报的实时真值；`run_start` 也不在 SSE 白名单 ⇒ 运行中的模型从不以实时事件形式到达前端）。`chat_sessions.model` 列已由增量迁移 `0055-runs-model.sql` **删除**（#1088；删前列已是 legacy、不读不写；**删列前带非 NULL 预检护栏**：旧实例/其它部署里该列若还有历史值 ⇒ 迁移直接中止而不是静默删列，人工导出确认→清空→重跑，见该迁移头注；冻结基线 `schema.sql` 里仍列着它，**以迁移为准**，见 model.md §1.6） |
+| `model` | **只读、读时派生**（issue #1081）：会话属主 active FDE LLM 绑定的 `main_model_name`（`fde_llm_bindings`，谓词与心跳同源）；无 active 绑定 ⇒ `null`。它回答的是「**下一个 run 会用哪个模型**」，不是「当前 run 正在用哪个」（`runs.model` 是 **claim 时刻的快照**、不是 runner 回报的实时真值；`run_start` 也不在 SSE 白名单 ⇒ 运行中的模型从不以实时事件形式到达前端）。`chat_sessions.model` 列已由增量迁移 `0057-runs-model.sql` **删除**（#1088；删前列已是 legacy、不读不写；**删列前带非 NULL 预检护栏**：旧实例/其它部署里该列若还有历史值 ⇒ 迁移直接中止而不是静默删列，人工导出确认→清空→重跑，见该迁移头注；冻结基线 `schema.sql` 里仍列着它，**以迁移为准**，见 model.md §1.6） |
 
 ```json
 // Message（§9.2 第①层：人看的对话）
@@ -1508,7 +1508,7 @@ curl -sk --resolve admin.fde.erix.vip:9443:127.0.0.1 -H 'Authorization: Bearer s
 | `termination` | run 结束时由 `runToolLoop` 返回值透传（见 §5.3 `run_end`），运行中为 `null`。类型为**对象** `{ "reason": string, "detail"?: string }`，`persistence_failed` 另带 `{ "operation": string, "phase": string, "sideEffect": string }`（erix-agent `src/loop/orchestrator.js:973-990`）；**0.18.0 起** `reason === "failed"` 的终局还可带 `{ "errorCode": string }`（引擎 additive 字段，上游 #176：值为错误上已有的分类码，无分类码时引擎给 `unknown`；值域由引擎定义，宿主原样透传、不解释语义）。<!-- DRIFT:termination-reason:begin -->`reason` 取值集合（erix-agent 0.18.0）：`reason ∈ {end_turn, no_tool, stall, max_rounds_cap, judge_done, continuation_exhausted, final_guard_unverified, aborted, failed, persistence_failed}`<!-- DRIFT:termination-reason:end -->（依据：`src/loop/orchestrator.js:511` typedef 的 9 值 + `:973-977` 的 `persistence_failed`；单一真相常量 `portal/frontend/src/lib/terminationReasons.ts`，与 §5.3 及 `docs/data/model.md` §1.7 由 `portal/test/termination-contract.test.js` 逐项对齐。旧文档里的 `reflection_stop` 已不是引擎取值，只可能出现在历史行。） |
 | `error` | 失败时为 `{ "code": "rate_limited", "message": "...", "retryable": true }`，结构同 §1.1 错误信封内层；成功为 `null`。run 级错误码见 §6（⚠ 本例从 `checkpoint_failed` 换成 `rate_limited`：前者自 erix-agent 0.33.0（#838 run snapshot 退役）已**不再产出**，见 §6.2；它仍是**旧档案**里的合法码，故可重试码集里那一项保留）|
 | `cost` | 记账口径依赖 Q1/Q4 ⚠️ 待决策者确认；P1 可为 `null` |
-| `model` | **issue #1088**：`runs.model` = **claim 时刻**属主 active FDE 绑定的主模型名快照（写入见 `model.md` §1.7）——答「**这次** run 用了哪个（claim 时刻）」，**不是** runner 回报的真值（runner 不回报，二者最多差 ≤15s 心跳窗口）。无绑定 / 脏绑定 / 迁移 0055 之前的历史行 ⇒ `null`（不是空串）。⚠ 与**会话** DTO 的 `model` 区分：会话那个是 **#1081 的读时派生值**（答「下一个 run 会用哪个」），**不随 `chat_sessions.model` 列被 0055 删除而消失**——列删了不等于 DTO 的 model 没了 |
+| `model` | **issue #1088**：`runs.model` = **claim 时刻**属主 active FDE 绑定的主模型名快照（写入见 `model.md` §1.7）——答「**这次** run 用了哪个（claim 时刻）」，**不是** runner 回报的真值（runner 不回报，二者最多差 ≤15s 心跳窗口）。无绑定 / 脏绑定 / 迁移 0057 之前的历史行 ⇒ `null`（不是空串）。⚠ 与**会话** DTO 的 `model` 区分：会话那个是 **#1081 的读时派生值**（答「下一个 run 会用哪个」），**不随 `chat_sessions.model` 列被 0057 删除而消失**——列删了不等于 DTO 的 model 没了 |
 
 ### 4.2 会话 CRUD
 

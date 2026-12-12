@@ -1,4 +1,4 @@
--- 0055-runs-model.sql —— runs.model（run 级模型快照，claim 时刻）+ 删除 chat_sessions.model（死列）（issue #1088）
+-- 0057-runs-model.sql —— runs.model（run 级模型快照，claim 时刻）+ 删除 chat_sessions.model（死列）（issue #1088）
 --
 -- 本迁移把「一次 run 用了哪个模型」这件事记到**正确的粒度**上：加 `runs.model` + 删 `chat_sessions.model`。
 --   这两件 DDL 是**一体的一件事**——模型记录从「会话级、没人写、没人读、恒空的死列」
@@ -26,12 +26,12 @@
 --     ③ 重跑迁移（本文件可重放，见下）。
 --   位置与安全边界：预检与两条 DDL 都在**同一个 DO 块**里（块内任一 RAISE ⇒ 整块回滚 ⇒ 中止 = 什么都没改）。
 --   生产路径 `portal/src/migrate.js` 每迁移单事务，本就安全；**本块把 DDL 并入预检，是为了让裸跑也安全**。
---   实测结论（issue #1088 第 3 轮，别再论证）：`psql -f 0055.sql`（无 `-1`、无 `ON_ERROR_STOP`）**不把整文件
+--   实测结论（issue #1088 第 3 轮，别再论证）：`psql -f 0057.sql`（无 `-1`、无 `ON_ERROR_STOP`）**不把整文件
 --   包成一个事务**——每条顶层语句各是独立隐式事务。旧版把预检与 DDL 分成两条顶层语句时，裸跑实测：
 --   预检打印 ERROR，但后面的 `ADD`/`DROP` 照常执行 ⇒ `chat_sessions.model` 被删、`runs.model` 被加、历史值随列消失。
 --   （旧版本此处那句「即便有人裸跑整文件，简单查询的隐式事务同样把前面的语句一起回滚」是错的，实测后果相反，已删。）
 --   现在 DDL 已在预检同一个 DO 块内 ⇒ 单语句原子，裸跑也安全；不依赖任何客户端把多语句包成事务的行为。
---   若要手工跑，仍推荐 `psql -1 -v ON_ERROR_STOP=1 -f 0055.sql`（整文件包一个事务 + 出错即停）。
+--   若要手工跑，仍推荐 `psql -1 -v ON_ERROR_STOP=1 -f 0057.sql`（整文件包一个事务 + 出错即停）。
 --   幂等：第二遍重放时该列已被本迁移删掉 ⇒ `SELECT … WHERE model IS NOT NULL` 会因「列不存在」直接报错，
 --   所以预检先查 `information_schema.columns`（`has_col`）：列不存在 ⇒ 跳过预检、只跑 `ADD COLUMN IF NOT EXISTS`（重放安全，不报错）。
 --
@@ -88,11 +88,11 @@ BEGIN
     LOCK TABLE chat_sessions IN SHARE ROW EXCLUSIVE MODE;
     SELECT COUNT(*) INTO n FROM chat_sessions WHERE model IS NOT NULL;
     IF n > 0 THEN
-      RAISE EXCEPTION '0055: chat_sessions.model 有 % 行非 NULL —— 删列会丢数据。请先人工确认这些值（导出/清空）后重跑迁移；迁移已中止，未做任何 DDL。', n
+      RAISE EXCEPTION '0057: chat_sessions.model 有 % 行非 NULL —— 删列会丢数据。请先人工确认这些值（导出/清空）后重跑迁移；迁移已中止，未做任何 DDL。', n
         USING ERRCODE = 'data_exception';
     END IF;
   ELSE
-    RAISE NOTICE '0055: chat_sessions.model 已不存在 ⇒ 跳过非 NULL 预检（幂等重放）';
+    RAISE NOTICE '0057: chat_sessions.model 已不存在 ⇒ 跳过非 NULL 预检（幂等重放）';
   END IF;
 
   -- 预检通过才走到这里；两条 DDL 与预检同块 ⇒ 裸跑 psql -f 也原子（块内任一 RAISE ⇒ 整块回滚）。
@@ -117,7 +117,7 @@ BEGIN
      WHERE table_schema = 'public' AND table_name = 'runs' AND column_name = 'model'
   ) INTO has_run_model;
   IF NOT has_run_model THEN
-    RAISE NOTICE '0055: runs.model 不存在（预检中止或尚未创建）⇒ 跳过证据统计';
+    RAISE NOTICE '0057: runs.model 不存在（预检中止或尚未创建）⇒ 跳过证据统计';
     RETURN;
   END IF;
   SELECT COUNT(*) INTO n FROM runs WHERE model IS NOT NULL;
@@ -125,5 +125,5 @@ BEGIN
     SELECT 1 FROM information_schema.columns
      WHERE table_schema = 'public' AND table_name = 'chat_sessions' AND column_name = 'model'
   ) INTO still_has;
-  RAISE NOTICE '0055: runs.model 非空 % 行 / chat_sessions.model 仍存在 = %（应为 false）', n, still_has;
+  RAISE NOTICE '0057: runs.model 非空 % 行 / chat_sessions.model 仍存在 = %（应为 false）', n, still_has;
 END $$;
