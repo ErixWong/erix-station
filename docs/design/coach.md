@@ -132,12 +132,12 @@ Field discipline:
 
 ---
 
-## 4. 循环：一拍做什么
+## 4. The loop: what one tick does
 
-`portal/src/coach.js`，接线在 `portal/src/cli.js`（与 `macro-eval` 同一处），周期 **60s**（复用 `EVAL_INTERVAL_MS`，`portal/shared/macro-kinds.js:129`）。
-启动即跑一拍（进程重启后最该立刻对账），`unref` 定时器，shutdown 里 `stop()`。
+In `portal/src/coach.js`, wired up in `portal/src/cli.js` (the same place as `macro-eval`), period **60s** (reuses `EVAL_INTERVAL_MS`, `portal/shared/macro-kinds.js:129`).
+On startup it runs one tick right away (right after a process restart is exactly when reconciliation matters most), with an `unref` timer, and `stop()` in shutdown.
 
-### 4.1 候选查询（一拍一条 SQL）
+### 4.1 The candidate query (one SQL per tick)
 
 ```sql
 SELECT c.session_id, c.interval_ms, c.nudge_count, c.fail_count, c.nudged_day, c.nudged_day_count,
@@ -165,7 +165,7 @@ SELECT c.session_id, c.interval_ms, c.nudge_count, c.fail_count, c.nudged_day, c
    AND r.ended_at IS NOT NULL                                       -- ⑧
 ```
 
-时间闸（`now - r.ended_at >= effectiveIntervalMs(c)`）在 JS 里算，因为退避依赖 `nudge_count` 与 `fail_count`。
+The time gate (`now - r.ended_at >= effectiveIntervalMs(c)`) is computed in JS, because the backoff depends on `nudge_count` and `fail_count`.
 
 ### 4.2 闸门（任一命中 ⇒ 本会话本拍什么都不做，但仍写 `ticked_at`）
 
