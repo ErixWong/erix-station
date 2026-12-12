@@ -172,17 +172,17 @@ FDE container (publishes no port at all; attaches only to its own `fde-<name>` `
 
 ---
 
-## 4. portal ↔ agentd 协议（全出站）
+## 4. portal ↔ agentd protocol (all-outbound)
 
-### 4.1 总览
+### 4.1 Overview
 
-| 项 | 取值 |
+| Item | Value |
 |---|---|
-| Base URL | `https://station.<base>/api/internal`（容器内 `--add-host station.<base>:<本 FDE 网关 IP>`，H-B D-5；`station.<base>` 由 env §10 部署变量 `PORTAL_HOST` 决定） |
-| 网络路径 | **经 Traefik**：`Host(station.<base>) && PathPrefix(/api/internal)` + `ipAllowList`（由 `fde_networks` 精确派生，每 `subnet` 一条，topology.md §5.1）限源后回环到 portal `127.0.0.1:8080`；portal 对 internal 前缀不做 forwardAuth（鉴权靠 per-container token，审计由端点自身写 `audit_log` 关键动作） |
-| 认证 | 每个请求 `Authorization: Bearer <per-container token>`；portal 由 token 解出 `container_id` / `user_id`，后续所有 `:run_id` 资源校验归属该容器（防跨容器伪造 run_id） |
-| 连接 | 两条长驻出站连接：`GET .../stream`（SSE 下行）+ 循环 `POST .../claim`（长轮询）；其余为短请求 |
-| 语义基调 | **at-least-once + 幂等**：所有写端点携带客户端幂等键，portal 端 DB 唯一约束兜底；agentd 对所有 5xx/网络错误无限指数退避重试（见 §4.5） |
+| Base URL | `https://station.<base>/api/internal` (inside the container: `--add-host station.<base>:<this FDE's gateway IP>`, H-B D-5; `station.<base>` is determined by the env §10 deployment variable `PORTAL_HOST`) |
+| Network path | **via Traefik**: `Host(station.<base>) && PathPrefix(/api/internal)` + `ipAllowList` (derived exactly from `fde_networks`, one entry per `subnet`, topology.md §5.1); after source restriction it loops back to portal `127.0.0.1:8080`; portal does not run forwardAuth on the internal prefix (authentication relies on the per-container token, and auditing is done by the endpoint itself writing key actions to `audit_log`) |
+| Authentication | every request carries `Authorization: Bearer <per-container token>`; portal derives `container_id` / `user_id` from the token, and every later `:run_id` resource is verified as belonging to that container (guards against forged run_ids across containers) |
+| Connections | two long-lived outbound connections: `GET .../stream` (SSE downstream) + a looping `POST .../claim` (long poll); everything else is short requests |
+| Semantic baseline | **at-least-once + idempotent**: every write endpoint carries a client-side idempotency key, backstopped by a DB unique constraint on the portal side; agentd retries every 5xx/network error with unbounded exponential backoff (see §4.5) |
 
 ### 4.2 上行端点（POST/PUT/GET，Bearer）
 
