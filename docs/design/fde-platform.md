@@ -809,20 +809,20 @@ The host `/srv/erix/users/<fde>/` maps to `/home/<user>/` (HOME) inside the FDE 
 
 > **The platform's file-reading discipline**: `ports.json` / `config.json` are always read only after being validated by `manifest.json` (to prevent mixed versions across files), see [`user-space.md`](user-space.md) §3/§5.4.
 
-### 12.3 端口模板（FDE 容器内）
+### 12.3 Port template (inside the FDE container)
 
-| 端口 | 用途 | 暴露 |
+| Port | Purpose | Exposure |
 |---|---|---|
-| ~~3000~~ | ~~`station-runner` 内部 API~~ **已取消**：容器平台通道零监听、全出站（§10.3，决策者 2026-09，issue #3 评论） | — |
-| ~~3001~~ | ~~code-server~~ **已取消**：容器唯一交互入口为 FDE 对话界面（issue #71，决策者 2026-09-24；对齐 3000 取消先例） | — |
-| 号池段（默认 `22000–22009`） | **平台开户即预建的一整段预览域名**（`scope='fde'`、`role='spare'`）：dev servers / 浏览器调试（#240 预建、#246 改为从全局号池 `22000–29999` 发对齐块，§8.2）。具体号段看容器内 `~/.erix/ports.json` | FDE 私，可分享 |
-| 其它端口 | 未预分配（run 级端口块仍是 P2；平台不做容器侧端口管控，容器爱监听什么监听什么，但没有 allocation 就没有路由） | — |
+| ~~3000~~ | ~~`station-runner` internal API~~ **cancelled**: the container's platform channel has zero listeners and is entirely outbound (§10.3, the decision-maker 2026-09, issue #3 comment) | — |
+| ~~3001~~ | ~~code-server~~ **cancelled**: the container's only interactive entry point is the FDE chat UI (issue #71, the decision-maker 2026-09-24; aligned with the precedent of cancelling 3000) | — |
+| Port-pool range (default `22000–22009`) | **a whole block of preview domains pre-created by the platform at onboarding** (`scope='fde'`, `role='spare'`): dev servers / browser debugging (#240 pre-created, #246 changed to issuing an aligned block from the global port pool `22000–29999`, §8.2). The concrete range is in `~/.erix/ports.json` inside the container | Private to the FDE, shareable |
+| Other ports | Not pre-allocated (run-level port blocks are still P2; the platform does no container-side port governance, the container may listen to whatever it likes, but without an allocation there is no routing) | — |
 
-> H-B 对齐确认（issue #5）：容器内**无 runner 监听端口**（3000 已取消，平台通道全出站经 Traefik，§5.3/§10.3）；Traefik 不在容器内（host 网络）；以上端口均不 publish，仅经 Traefik 每 allocation 一条路由可达（§6.4）。
+> H-B alignment confirmation (issue #5): **no runner listening port** inside the container (3000 is cancelled, the platform channel is entirely outbound through Traefik, §5.3/§10.3); Traefik is not inside the container (host network); none of the ports above is published, each is reachable only through one route per allocation via Traefik (§6.4).
 
 ### 12.4 Playwright
 
-装进 FDE 容器（chromium ≈1GB），**不做独立 sidecar**——避免跨容器 `localhost` 的持续坑（sidecar 里的 `localhost` 不是 FDE 的 localhost）。成本不是约束时这是正确取舍。
+Installed into the FDE container (chromium ≈1GB), **no separate sidecar** —— to avoid the recurring pitfall of cross-container `localhost` (the `localhost` inside a sidecar is not the FDE's localhost). When cost is not a constraint this is the right trade-off.
 
 ---
 
