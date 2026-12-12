@@ -701,47 +701,47 @@ Four cautions:
   `portal/mock-gateway/` have been deleted. The LLM integration e2e (`wp3a`/`wp3b`/`wp4`/`wp5`/`wp6`) goes through the admin console API
   to create the credential / mock model and FDE binding, covering the virtual key allowlist and the injection chain; it no longer depends on the old architecture.
 
-### 11.5 用量与计费（定价、未知定价、spend 与 429）（issue #164）
+### 11.5 Usage and billing (pricing, unknown pricing, spend and 429) (issue #164)
 
-> 背景：管理台铸出的 per-FDE 虚拟 key `spend` 曾恒为 `0.0`——LiteLLM 成本表**按模型名匹配**，而我们的模型目录是自定义名（`deepseek-v4-pro`、`glm-5.3-flash-awq` 等），内置价目表里没有这些名字 → 金额算不出来。
+> Background: the per-FDE virtual key minted by the admin console used to have `spend` permanently at `0.0`——LiteLLM's cost table **matches by model name**, and our model catalog uses custom names (`deepseek-v4-pro`, `glm-5.3-flash-awq`, etc.), which the built-in price table does not contain → the amount cannot be computed.
 
-**定价从哪来（LiteLLM v1.103.2 口径，已实测）**
+**Where pricing comes from (LiteLLM v1.103.2 behavior, measured)**
 
-- 单价单位是 **USD / token**（不是每 1M）。管理台 UI 以「USD / 1M tokens」呈现，提交前换算为每 token（÷1e6）。
-- 自定义模型必须**显式**声明单价，写在 **`litellm_params.input_cost_per_token` / `litellm_params.output_cost_per_token`**。
-- ⚠️ **不要写在 `model_info`**：v1.103.2 在 `/model/new` 与 `/model/{id}/update` 上用 `without_server_derived_pricing()` 剥离 `model_info` 里的定价字段（`model_info` 是服务端派生/展示数据）；真正生效的是 `litellm_params`，`Deployment.__init__` 再把它镜像进 `model_info`。`GET /model/info` 的 `model_info.pricing_overrides` 列出该 deployment 显式覆盖的定价字段，可用来区分「显式定价」与「价目表自动命中」。
-- 清空定价：`PATCH /model/{id}/update` 的 `litellm_params` 带显式 `null`（`NULL_CLEARABLE_LITELLM_PARAMS` 会把该字段从 `litellm_params` 与 `model_info` 两处移除）；字段缺省则保持原值。
-- **`max_output_tokens` 与 `litellm_params.max_tokens` 绑死同值（#309 切片 1）**：门户把「单次响应输出预算上限」写在 `model_info.max_output_tokens`（`model_info` 自带的真字段），并同值写 `litellm_params.max_tokens`（真正生效的那一侧）；清空走同一对（`model_info` 显式 `null` + `litellm_params` 不带键）。写之前必过 **`≤ floor(context_window / 4)`** 硬上限（**产品约束**，决策者 #309 定稿：管理员能心算 + 给输入留窗口空间）。⚠ 不要把它写成「引擎安全必需」：引擎只在**预算非正**时抛 `invalid_budget`（`ctx=262144` 填 `200000` 预算仍为正、能跑），而带外配置根本不经过这道写侧校验 ⇒ 致命面由 runner 侧那道上游闸兜（切片 2b）。契约与理由见 [`../api/portal.md`](../api/portal.md) §4.9）。
-  - **读侧是生效值的四级回退（#309 切片 1.5；形态口径 #316 收紧）**：`model_info.max_output_tokens ?? litellm_params.max_tokens ?? floor(正整数 context_window / 4) ?? null` —— 都没配就按窗口的 1/4 假定（窗口不可得才算不出；**数字串/整值浮点先归一成正整数，真小数算不可得**，与 runner 同一条 `positiveIntOrNull()`），于是**缺元数据不再等于关压缩**：门户总会算出一个生效值并随心跳下行，引擎的压缩开关默认是开的。而这个回退值**恰好等于手填上限**（同为 `floor(ctx/4)`）⇒ 平台自己造不出被自己校验拒的值。不区分「配置值 vs 假定值」（决策者定稿），门户 DTO / 表单 / 心跳下行就一列 `max_output_tokens`；各层名字对照见 portal.md §4.9。（本切片只改门户写/读/心跳下行；runner 接线是切片 2，入口归一是 #316。）
+- The unit price is in **USD / token** (not per 1M). The admin console UI presents it as "USD / 1M tokens" and converts it to per token before submitting (÷1e6).
+- Custom models must declare unit prices **explicitly**, written in **`litellm_params.input_cost_per_token` / `litellm_params.output_cost_per_token`**.
+- ⚠️ **Do not write it in `model_info`**: v1.103.2 strips the pricing fields from `model_info` via `without_server_derived_pricing()` on `/model/new` and `/model/{id}/update` (`model_info` is server-derived/display data); what actually takes effect is `litellm_params`, and `Deployment.__init__` then mirrors it into `model_info`. `model_info.pricing_overrides` in `GET /model/info` lists the pricing fields this deployment explicitly overrides, which can be used to tell "explicit pricing" apart from "automatic price-table hits".
+- Clearing pricing: pass an explicit `null` in the `litellm_params` of `PATCH /model/{id}/update` (`NULL_CLEARABLE_LITELLM_PARAMS` removes that field from both `litellm_params` and `model_info`); an omitted field keeps its original value.
+- **`max_output_tokens` and `litellm_params.max_tokens` are bound to the same value (#309 slice 1)**: the portal writes the "per-response output budget ceiling" into `model_info.max_output_tokens` (a real field that `model_info` ships with) and writes the same value into `litellm_params.max_tokens` (the side that actually takes effect); clearing goes through the same pair (`model_info` explicit `null` + no key in `litellm_params`). Before writing, it must pass the hard ceiling **`≤ floor(context_window / 4)`** (**product constraint**, decision-maker final on #309: admins can compute it mentally + leave window room for input). ⚠ Do not phrase it as "engine-safety necessity": the engine throws `invalid_budget` only when **the budget is non-positive** (`ctx=262144` filled with `200000` still yields a positive budget and can run), and out-of-band configuration never goes through this write-side validation at all ⇒ the fatal surface is caught by runner's upstream gate (slice 2b). For the contract and the rationale see [`../api/portal.md`](../api/portal.md) §4.9).
+  - **The read side is a four-level fallback for the effective value (#309 slice 1.5; shape tightened by #316)**: `model_info.max_output_tokens ?? litellm_params.max_tokens ?? floor(positive integer context_window / 4) ?? null` —— when nothing is configured it assumes 1/4 of the window (it can only fail to compute when the window is unavailable; **digit strings / integral floats are normalized to positive integers first, true decimals count as unavailable**, using the very same `positiveIntOrNull()` as the runner), so **missing metadata no longer means compression is off**: the portal always computes an effective value and ships it downstream with the heartbeat, and the engine's compression switch defaults to on. And this fallback value **exactly equals the hand-filled ceiling** (also `floor(ctx/4)`) ⇒ the platform cannot by itself produce a value its own validation would reject. No distinction between "configured value vs assumed value" (decision-maker final), so the portal DTO / form / heartbeat downstream carry a single `max_output_tokens` column; for the name mapping across layers see portal.md §4.9. (This slice only changes the portal's write/read/heartbeat downstream; wiring the runner is slice 2, and entry normalization is #316.)
 
-**写侧的上下文窗口硬下限：`CONTEXT_WINDOW_MIN = 65_536`（issue #318，2026-10-20）**
+**The write-side hard floor for the context window: `CONTEXT_WINDOW_MIN = 65_536` (issue #318, 2026-10-20)**
 
-管理员把窗口配得很小（手滑把 262144 打成 2048，或真加了个小窗口模型）而输出上限留空时，门户**保存成功、零提示**，
-而引擎预算 `窗口 − 输出上限 − max(2000, 10%×窗口)` 算出来非正 ⇒ runner 那道上游闸把整对元数据不发给引擎
-⇒ **压缩静默关闭**（界面上看不见，只有 runner 一条 warn）。加了硬下限后 `ctx ≤ 2666` 那个死区在门户里根本进不来，
-不需要额外的提示逻辑。写侧口径（两行校验、次序、两种 `reason`、落盘形态）见 portal.md §4.9；这里只留**为什么是 64k**。
+When an admin configures a very small window (slipping and typing 262144 as 2048, or genuinely adding a small-window model) and leaves the output ceiling empty, the portal **saves successfully with zero warnings**,
+while the engine budget `window − output ceiling − max(2000, 10%×window)` comes out non-positive ⇒ runner's upstream gate does not send the whole metadata pair to the engine
+⇒ **compression silently turns off** (invisible in the UI, only one runner warn). With the hard floor added, the dead zone of `ctx ≤ 2666` simply cannot be entered through the portal,
+so no extra warning logic is needed. The write-side contract (two-line validation, ordering, the two `reason` values, on-disk shape) is in portal.md §4.9; only **why 64k** stays here.
 
-实测依据（2026-10-20，dev 栈现查，不是估的）：
+Measured basis (2026-10-20, queried live on the dev stack, not estimated):
 
-| 量 | 值 |
+| Quantity | Value |
 |---|---|
-| 固定前缀（系统提示词 + 工具定义，实测 `usage.cacheRead`） | **≈ 3,328 tokens** |
-| 一个「只回两个字」的单轮回回来回 | **3,829–4,404 tokens** |
-| 单 run 输入 tokens（近 7 天 35 条终态 run） | **平均 27,641 / 最小 3,555 / 最大 257,207** |
-| 引擎「预算非正」临界 | **ctx ≤ 2666** |
+| Fixed prefix (system prompt + tool definitions, measured `usage.cacheRead`) | **≈ 3,328 tokens** |
+| A single "reply with only two words" turn round trip | **3,829–4,404 tokens** |
+| Input tokens of a single run (35 terminal runs over the last 7 days) | **average 27,641 / min 3,555 / max 257,207** |
+| Engine "non-positive budget" threshold | **ctx ≤ 2666** |
 
-⇒ **为什么是 64k 而不是 32k**：65,536 ≈ 16 个「最省的单轮回回」，也≈ 平均单 run 输入量的 **2.3 倍**；
-而 32 KiB 只有平均量的 **1.2 倍**（约第 8 个最省的回回就开始反复压缩，等于把压缩从「偶发」变成「常态」）。
-低于 32k 的模型在本平台跑不了真实任务。这三个数也写在 `portal/src/llm.js` 的 `CONTEXT_WINDOW_MIN` 注释里
-——**改这个数之前请先看它们**，否则下一个人只会看到一个来历不明的 64k。
+⇒ **Why 64k and not 32k**: 65,536 ≈ 16 of the "cheapest single-turn round trips", and also ≈ **2.3 times** the average per-run input amount;
+while 32 KiB is only **1.2 times** the average amount (from roughly the 8th cheapest round trip on it starts compressing repeatedly, which turns compression from "occasional" into "the norm").
+Models below 32k cannot run real tasks on this platform. These three numbers are also written in the `CONTEXT_WINDOW_MIN` comment in `portal/src/llm.js`
+——**please look at them before changing this number**, otherwise the next person will only see an unexplained 64k.
 
-⚠ **定性：这是产品约束，不是引擎安全必需**（与 1/4 上限同一条定性）：引擎唯一的致命判据是「预算非正」，
-`ctx=32768 / maxOut=8192` 的预算约 21,507（引擎**跑得动**），我们拒它是产品决定。真正兜住致命面的仍是
-runner 那道上游闸（#309 切片 2b）——**带外配置根本不经过门户写侧**，所以这道闸与门户下限是两层、谁都不许拆；
-口径不变：**配错元数据最多让压缩关掉，绝不能把 run 弄死**。
-存量零迁移：dev 现网 6 条 deployment 的窗口是 `262144` / `512000`，全部通过（不盘点也不回填）。
+⚠ **Characterization: this is a product constraint, not an engine-safety necessity** (the same characterization as the 1/4 ceiling): the engine's only fatal criterion is "budget non-positive",
+the budget of `ctx=32768 / maxOut=8192` is about 21,507 (the engine **can run it**), and refusing it is a product decision. What truly catches the fatal surface is still
+runner's upstream gate (#309 slice 2b)——**out-of-band configuration never goes through the portal write side at all**, so that gate and the portal floor are two layers and neither may be removed;
+The contract stays unchanged: **misconfigured metadata may at most turn compression off, and must never kill a run**.
+Zero migration for existing data: the windows of the 6 live deployments on dev are `262144` / `512000`, all pass (no inventory and no backfill).
 
-**未知定价必须显式（不静默为 0）**
+**Unknown pricing must be explicit (never silently 0)**
 
 - 管理台 `GET /api/admin/llm/models`（及 providers 内嵌的 models）为每个模型带：
   - `pricing_configured: boolean` —— **input/output 两项都有**才为 `true`（LiteLLM 需要两项才能完整计价；只填一半仍视为未配置）。
