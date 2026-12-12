@@ -326,14 +326,14 @@ while `interrupted_run_id` (`0024-queued-inputs.sql:45`) can only tell a "retarg
 switches that session's coach off on the side, inside the closing transaction (`enabled=false, disabled_reason='user_stop'`, and nothing happens if there is no coach row).
 Platform-side interruptions (offboarding / rebuild / lost lease) **do not close the coach** —— in those cases "there is still work" is precisely true, so hand it to the judge to judge.
 
-### 6.2 督促文案（固定，逐字，单测钉整段）
+### 6.2 The nudge copy (fixed, verbatim, pinned as a whole paragraph by a unit test)
 
 ```
 【教练·自动】本会话已空闲 {minutes} 分钟。判定：还有未完成项——{advice}
 请直接推进这一项（改文件 / 跑命令），不要只复述计划。若这一步需要人定，说明卡点并停下。
 ```
 
-`{advice}` 为空时整行退化为 `判定：还有未完成项。`（不留一个空的破折号）。
+When `{advice}` is empty the whole line degrades to `判定：还有未完成项。` —— no empty dash is left behind. The block above is the copy the program actually sends: portal/src/coach.js:89-93 interpolates ${minutes} / ${advice}, and it is pinned as a whole paragraph by a unit test in portal/test/coach-logic.test.js:103 and portal/test/coach-logic.test.js:110.
 
 ---
 
