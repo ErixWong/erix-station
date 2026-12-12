@@ -680,23 +680,23 @@ idle ──list/call needs metadata or a call──▶ starting ──handshake 
 
 ---
 
-## 12.1 已知边界：组长退出后的孤儿后代（2026-11-17 审计裁决）
+## 12.1 known boundary: the orphaned descendants after the group leader exits (2026-11-17 the audit adjudication)
 
-**现象**：stdio MCP server 自己 fork 出后代后组长退出、组内后代还在；此时 worker 侧
-`notifyProcess('exit')` 已把 pgid 从宿主账本摘掉，收尾时 `killChildGroups` 没有这条账
-⇒ 后代存活到容器生命周期结束。
+**phenomenon**: the stdio MCP server forks out descendants and then the group leader exits, while the descendants inside the group are still there; now the worker-side
+`notifyProcess('exit')` has already removed the pgid from the host ledger, and at cleanup `killChildGroups` has no entry for it
+⇒ the descendants survive until the end of the container lifecycle.
 
-**裁决：不修，登记为边界。** 理由：组长退出后按 pgid 补刀有 **PID 复用**风险（可能杀掉无关进程组），
-而仓库对 shell 子进程组（`agentd.js` 的 `shellPgids`）早就是这个口径——「自然退出不补刀，
-只在 worker 的终止路径上整组补杀」。两个通道口径必须一致，否则会出现「shell 组保守、MCP 组激进」
-的隐性不对称；要改属于安全策略变更，该走设计评审而不是跟着一次审计改代码。
+**the adjudication: do not fix, register it as a boundary.** the reason: after the group leader exits, finishing off by pgid carries a **PID reuse** risk (it may kill an unrelated process group),
+and the repository has long been in these very terms for shell child process groups (the `agentd.js` `shellPgids`) —— "natural exit, no finish-off,
+the whole group is finished off only on the worker's termination path". the two channels must use consistent terms, otherwise a "shell groups conservative, MCP groups aggressive"
+hidden asymmetry would appear; changing this is a security-policy change, it should go through a design review rather than changing code along with one audit.
 
-**可跑的判据（要改时先让它红）**：`runner/test/mcp-client.test.js` 的 MC-6「子进程已自然退出时
-`close()` 不再补刀」——真要让 MCP 侧比 shell 侧更激进，这条会红，改它的人必须在 PR 里说明
-「为什么 MCP 的 PID 复用风险可以接受」。
+**a runnable criterion (when changing it, make it red first)**: MC-6 in `runner/test/mcp-client.test.js`, "when the child process has already exited naturally
+`close()` no longer does a finish-off" —— to really make the MCP side more aggressive than the shell side, this test goes red, and whoever changes it must explain in the PR
+"why the MCP PID reuse risk is acceptable".
 
-**真实风险上界**：一个会在组长退出后留下后代的 server，本身就是「没有生命周期管理的常驻进程」，
-按 §4 的准入理由它应该走形态②/③（P2/P3），而不是形态①的 stdio 子进程。
+**the real upper bound of the risk**: a server that would leave descendants behind after the group leader exits is itself "a resident process with no lifecycle management",
+by the admission rationale of §4 it should go through form factor ②/③ (P2/P3), rather than the stdio subprocess of form factor ①.
 
 ## 13. 设计依据：pi 两套实现的对照
 
