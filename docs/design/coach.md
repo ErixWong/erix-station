@@ -519,11 +519,11 @@ only the watermark has been swapped for the one that is **written on every tick*
 
 ---
 
-## 12. 成本刹车（六道，缺一不许上线）
+## 12. The cost brakes (six; missing any one of them means it does not ship)
 
-1. **默认关**：新建会话不武装（station 会话是人一句句推的，默认开 = 天天被催）。
-2. **间隔下限 5 分钟**，默认 20 分钟。
-3. **退避**：连续 CONTINUE 间隔翻倍（20→40→80，封顶 4×）；**连续失败也退避**（§5.5）。
+1. **Off by default**: a new session is not armed (a station session is pushed along by a person one message at a time; on by default = nagged every day).
+2. **Interval floor 5 minutes**, default 20 minutes.
+3. **Backoff**: consecutive CONTINUE doubles the interval (20→40→80, capped at 4×); **consecutive failures back off too** (§5.5).
 4. **会话日上限 20 次** + **用户日上限 60 次**（都按**实际投递**计数，UTC+8），超了停到明天、**不关**。
 5. **DONE / BLOCKED / 连续 6 次 / 用户停止 / 归档 / 连续 2 次失败 ⇒ 自动关**。
 6. **判定失败不投**，且失败有界重试（2 次即关）。
