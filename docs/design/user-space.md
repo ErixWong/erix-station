@@ -526,28 +526,28 @@ This is **a persistence gap that necessarily exists in a derived view** (the DB 
 
 ---
 
-## 9. 项目目录归属
+## 9. Project directory ownership
 
-### 9.1 项目目录不存在时谁创建
+### 9.1 Who creates the project directory when it does not exist
 
-- **portal（materializer）创建空目录 + 平台文件**，**agent 代劳 clone 仓库内容**；FDE 先经 portal 投放 Git HTTPS 凭据（#110，§4.1.1），两者分工不重叠。
-- 时序（建项目，`POST /api/projects`）：
-  1. DB 事务写 `projects` + `port_allocations` + route outbox（portal.md §3.3）。
-  2. `sessions.js` `createSession` 在宿主创建 `projects/<project>/`（`chown 1000:1000`、`chmod 0o2770`；**单次调用 ⇒ 实测落 `2770`**，同项目再建一个 session 才会被清成 `0770`，见 §6.2 表「混的」那行）。⚠ 早先这里写的是「materializer 创建并写 `.gitignore` / `.erix/ports.json` / `.erix/AGENTS.md`」——**P5 已整体退役**（`materializer.js` `buildFilePlan` 注释明写），materializer 只产 `home/AGENTS.md` 与 `home/.erix/{config,mcp,ports}.json`，不建项目目录。
-  3. FDE 经 portal 投放 Git HTTPS 凭据（#110；#399 后写入平台独占的 `platform/git/credentials`，ro bind 进容器 `/run/erix/git`；FDE 自配凭据仍写 `home/.git-credentials`），由 agent 在项目目录代劳 clone。平台不下发 SSH key（SSH 私钥强制 `0600` 与组可读 `0640` 冲突）。
+- **the portal (materializer) creates the empty directory + the platform files**, **the agent does the clone of the repository content on its behalf**; the FDE first delivers its Git HTTPS credentials through the portal (#110, §4.1.1), and the two divisions of work do not overlap.
+- Sequence (creating a project, `POST /api/projects`):
+  1. The DB transaction writes `projects` + `port_allocations` + route outbox (portal.md §3.3).
+  2. `sessions.js` `createSession` creates `projects/<project>/` on the host (`chown 1000:1000`, `chmod 0o2770`; **a single call ⇒ measured to land as `2770`**, and only when a second session is created for the same project does it get cleared to `0770`, see the "mixed" row of the §6.2 table). ⚠ What was written here earlier was "the materializer creates it and writes `.gitignore` / `.erix/ports.json` / `.erix/AGENTS.md`" —— **P5 has been retired as a whole** (the comment on `buildFilePlan` in `materializer.js` states it plainly), the materializer only produces `home/AGENTS.md` and `home/.erix/{config,mcp,ports}.json`, and does not create the project directory.
+  3. The FDE delivers its Git HTTPS credentials through the portal (#110; since #399 they are written into the platform-exclusive `platform/git/credentials`, bound ro into the container at `/run/erix/git`; credentials the FDE configures itself still go to `home/.git-credentials`), and the agent does the clone in the project directory on its behalf. The platform does not hand out SSH keys (an SSH private key is forced to `0600`, which conflicts with group-readable `0640`).
 
-### 9.2 用户 clone 覆盖平台文件怎么办
+### 9.2 What to do when a user clone overwrites platform files
 
-平台把**会与 clone 冲突的文件全部收进 `.erix/`（gitignored）**，使 clone/checkout 天然不碰它们：
+The platform **gathers all files that would conflict with a clone into `.erix/` (gitignored)**, so that clone/checkout naturally do not touch them:
 
-| 平台文件 | 是否会与 clone 冲突 | 处置 |
+| Platform file | Can it conflict with a clone | Handling |
 |---|---|---|
-| `.erix/ports.json`、`.erix/AGENTS.md` | **否**——在 `.gitignore` 里，git 永不 track/checkout 它们 | 无需处置 |
-| `.gitignore`（项目根） | 会：仓库自带 `.gitignore` 时冲突 | 见下 |
-| 项目根 `AGENTS.md` | **会**：仓库通常自带 `AGENTS.md` | **平台不写项目根 `AGENTS.md`**——项目级约定放 `.erix/AGENTS.md`（§2.3） |
+| `.erix/ports.json`, `.erix/AGENTS.md` | **No** —— they are inside `.gitignore`, git never tracks/checks them out | No handling needed |
+| `.gitignore` (project root) | Yes: it conflicts when the repository ships its own `.gitignore` | See below |
+| The project root `AGENTS.md` | **Yes**: a repository usually ships its own `AGENTS.md` | **The platform does not write the project root `AGENTS.md`** —— project-level conventions go in `.erix/AGENTS.md` (§2.3) |
 
-- **`.gitignore` 冲突策略**：平台写的是**最小** `.gitignore`（只含 `.erix/`）。若仓库自带 `.gitignore` 在 clone/checkout 时覆盖平台版 → 平台在**下次对账**检测到 `.erix/` 未 ignore，则**把 `.erix/` 行追加/合并**回去（读仓库 `.gitignore` 现有行 + 确保 `.erix/` 在其中，原子重写）。这是唯一一处「平台会合并回写仓库文件」的例外，因为它直接关系到平台文件不被 git 干扰。
-- **clone 方式指引**（写进 `.erix/AGENTS.md` 与 `~/AGENTS.md`）：因目录非空（含 `.erix/`、`.gitignore`），FDE 用 `git init + remote add + fetch + checkout` 或 `clone 到临时目录再搬移`；两种方式都不会触碰 `.erix/`。
+- **`.gitignore` conflict strategy**: what the platform writes is a **minimal** `.gitignore` (containing only `.erix/`). If the repository's own `.gitignore` overwrites the platform version during clone/checkout → the platform detects at the **next reconciliation** that `.erix/` is not ignored, and then **appends/merges the `.erix/` line** back (reads the repository `.gitignore`'s existing lines + makes sure `.erix/` is among them, atomic rewrite). This is the one and only place where "the platform merges its way back into a repository file", because it directly determines whether the platform files are disturbed by git.
+- **Clone-method guidance** (written into `.erix/AGENTS.md` and `~/AGENTS.md`): because the directory is not empty (it contains `.erix/` and `.gitignore`), the FDE uses `git init + remote add + fetch + checkout` or `clone into a temporary directory and then move it`; neither method touches `.erix/`.
 
 ### 9.3 用户手改平台文件会怎样
 
