@@ -1,77 +1,77 @@
-# P1 部署契约（deploy-contract.md）
+# P1 deployment contract (deploy-contract.md)
 
 > **Language:** English · [简体中文](deploy-contract.zh.md)
 
-> 状态：**契约基线（补齐「没有足够信息生成可运行的 P1 compose」的阻断缺口）**
-> 依据：[`fde-platform.md`](fde-platform.md)（主规格，下称「规格 §x」）、[`topology.md`](topology.md)（H-B 网络与访问拓扑单一事实来源，下称「topology §x」）、[`principles.md`](principles.md)（原理）、[`user-space.md`](user-space.md)（用户空间物化契约）、[`runner-integration.md`](runner-integration.md)（容器内进程模型）、[`../env.md`](../env.md)（部署参数，下称「env §x」）、[`../data/model.md`](../data/model.md)（数据模型，下称「model §x」）。
+> Status: **contract baseline (it closes the blocking gap "there was not enough information to generate a runnable P1 compose")**
+> Basis: [`fde-platform.md`](fde-platform.md) (the main specification, referred to below as "spec §x"), [`topology.md`](topology.md) (the single source of truth for the H-B network and access topology, referred to below as "topology §x"), [`principles.md`](principles.md) (principles), [`user-space.md`](user-space.md) (the user-space materialization contract), [`runner-integration.md`](runner-integration.md) (the in-container process model), [`../env.md`](../env.md) (deployment parameters, referred to below as "env §x"), [`../data/model.md`](../data/model.md) (the data model, referred to below as "model §x").
 >
-> **本文只定义「部署契约」**：服务清单、compose 字段、DB 迁移、Traefik 配置、防火墙应用方式、socket 策略、FDE 容器创建参数、P1 范围、readiness 语义。**不写实现代码**——字段级契约为实现者提供「可直接照做、无需再拍板」的部署事实；`deploy/` 下的 compose/traefik 模板/迁移文件按本文生成。
+> **This document defines only "the deployment contract"**: the service inventory, compose fields, DB migrations, Traefik configuration, how the firewall is applied, the socket policy, FDE container creation parameters, the P1 scope, readiness semantics. **It contains no implementation code** — the field-level contract gives the implementer deployment facts that are "actionable exactly as written, with no further decision needed"; the compose / traefik templates / migration files under `deploy/` are generated from this document.
 >
-> **环境取值纪律**：本文所有域名/路径/版本/端口一律引用 [`../env.md`](../env.md) 的变量（`BASE_DOMAIN` / `PORTAL_HOST` / `DATA_ROOT` / `USER_SPACE_ROOT` / 镜像 pin 等）；env.md 没有的先补 env.md 再引用（[`../README.md`](../README.md) §四 写作纪律 3）。未决项按 `principles.md §4` 倾向写 + 标注 `⚠️ 待决策者确认`。
+> **Environment value discipline**: every domain / path / version / port in this document references a variable from [`../env.md`](../env.md) (`BASE_DOMAIN` / `PORTAL_HOST` / `DATA_ROOT` / `USER_SPACE_ROOT` / image pins and the like); if env.md does not have one, add it to env.md first and only then reference it ([`../README.md`](../README.md) §4 writing discipline 3). Open items are written per the leaning in `principles.md §4` and marked `⚠️ awaiting the decision-maker's confirmation`.
 
 ---
 
-## 0. 阅读前提与不变式
+## 0. Reading prerequisites and invariants
 
-三条不变式（[`../../README.md`](../../README.md)）贯穿本文：
+Three invariants ([`../../README.md`](../../README.md)) run through this document:
 
-1. **容器是信任边界**：FDE 容器不 publish 端口、不挂 `docker.sock`、不持有平台密钥。
-2. **ingress 是唯一的路**：一切对外访问经 Traefik，认证在边缘。
-3. **DB 是状态的真相**：容器是牲口，重建后从 DB + 卷恢复。
+1. **The container is the trust boundary**: an FDE container publishes no port, does not mount `docker.sock` and holds no platform key.
+2. **ingress is the only way out**: every outward access goes through Traefik, and authentication happens at the edge.
+3. **The DB is the source of truth for state**: containers are cattle; after a rebuild they recover from the DB plus the volumes.
 
-已定架构决策（规格附录 A D1~D10 + topology D-1~D-10）**本文不重定、只落地**：Traefik host 网络独占 80/443（`--api=false`）、portal `backend` 网络 publish 仅回环、station-db 仅 `backend`、每 FDE 独立 `/29`、FDE 容器零 LLM 凭据、internal API 经 Traefik、文件投递走 portal 直写 bind mount、reconciler 声明式收敛。
+Architecture decisions already made (spec appendix A D1~D10 + topology D-1~D-10) are **not re-decided here, only landed**: Traefik's host network holds 80/443 exclusively (`--api=false`), portal's `backend` network publishes on loopback only, station-db is on `backend` only, every FDE gets its own `/29`, FDE containers hold zero LLM credentials, the internal API goes through Traefik, file delivery is a direct portal write to a bind mount, the reconciler converges declaratively.
 
 ---
 
-## 1. 服务清单（镜像 pin / command / 运行用户 / restart）
+## 1. Service inventory (image pin / command / run user / restart)
 
-> 镜像取值见 env §10；**生产部署对每个镜像最终以不可变引用锁定（issue #27 双轨两形态：① repo digest `image@sha256:…`；② image ID `sha256:<imageId>`，目标机本地 build 时 RepoDigests 为空），禁止浮动 tag**（`latest` / 裸 `:16` / 裸 `:v3`）。P1 开发期可暂用 `<major>.<minor>` 类 tag 并记录 resolved digest。
+> For image values see env §10; **a production deployment pins every image to an immutable reference in the end (issue #27, two tracks and two shapes: ① repo digest `image@sha256:…`; ② image ID `sha256:<imageId>`, used when the target machine builds locally and RepoDigests is empty), floating tags are forbidden** (`latest` / bare `:16` / bare `:v3`). During P1 development a `<major>.<minor>`-style tag may be used temporarily, provided the resolved digest is recorded.
 >
-> **运行时强制范围（审计 #34 F-E）**：portal 启动时 fail-closed 校验的**只有 `FDE_IMAGE`**（`portal/src/config.js` F12，双轨两形态）。`PORTAL_IMAGE` / `POSTGRES_IMAGE` / `TRAEFIK_IMAGE` / `STATION_DOCKER_PROXY_IMAGE` 经 compose 变量注入，portal 进程内看不到其实际引用 → **不属运行时校验范围，由部署流程保证**；F12 本身是**形态门**（三类前缀 + 严格 `@sha256:<64hex>` 后缀），不做 docker reference 语法完备校验——引用合法性最终由 Docker 裁决（审计 #34 F-D）（部署记录留存 `docker inspect` 解析出的 digest，见 env 附录 B / runbook）。
+> **The runtime's enforcement scope (audit #34 F-E)**: at startup portal validates fail-closed **only `FDE_IMAGE`** (`portal/src/config.js` F12, two tracks and two shapes). `PORTAL_IMAGE` / `POSTGRES_IMAGE` / `TRAEFIK_IMAGE` / `STATION_DOCKER_PROXY_IMAGE` are injected through compose variables, so the portal process cannot see their actual references → **they are not in the runtime validation scope and are guaranteed by the deployment process**; F12 itself is a **shape gate** (three allowed prefixes + a strict `@sha256:<64hex>` suffix) and does not perform a complete docker reference syntax check — the legality of a reference is ultimately subject to Docker's ruling (audit #34 F-D) (deployment records keep the digest resolved by `docker inspect`, see env appendix B / runbook).
 >
-> **compose 层的缺值闸门（#643）**：`STATION_PORTAL_IMAGE` / `STATION_DOCKER_PROXY_IMAGE` / `FDE_IMAGE`（后者同时填 proxy 的 `IMAGE_ALLOWLIST`）在 compose 里写 `${VAR:?}`，
-> **无缺省值**：没给值或给空值 ⇒ `up -d` 直接非零退出并点名变量。分层不重叠：compose 拦「没给」（因为 `deploy/.env` 不入库，带缺省值会静默换掉共享 dev 栈），
-> F12 拦「给的形态不对」（浮 tag / 伪 sha256 尾）。钉它们的判据：`portal/test/deploy-env-defaults.test.js`（文本形态）与
-> `test/deploy-compose-failclosed.test.js`（真 compose 行为）。
+> **The missing-value gate at the compose layer (#643)**: `STATION_PORTAL_IMAGE` / `STATION_DOCKER_PROXY_IMAGE` / `FDE_IMAGE` (the last one also fills the proxy's `IMAGE_ALLOWLIST`) are written as `${VAR:?}` in compose,
+> **with no default value**: giving no value or an empty one ⇒ `up -d` exits non-zero straight away and names the variable. The layers do not overlap: compose blocks "not given" (because `deploy/.env` is not committed, and a default value would silently swap out the shared dev stack),
+> F12 blocks "the shape given is wrong" (floating tag / fake sha256 tail). The criteria that pin them: `portal/test/deploy-env-defaults.test.js` (text shape) and
+> `test/deploy-compose-failclosed.test.js` (real compose behavior).
 
-| 服务 | 镜像 | tag pin 要求 | command（ENTRYPOINT/CMD） | 运行用户 | restart | 部署期 |
+| service | image | tag pin requirement | command (ENTRYPOINT/CMD) | run user | restart | deployment phase |
 |---|---|---|---|---|---|---|
-| `station-edge`（Traefik） | `TRAEFIK_IMAGE`（官方 `traefik:v3`） | 生产 `traefik:v3.<minor>.<patch>` **再 pin digest**（env §10 ⚠️） | `traefik --configFile=/etc/traefik/traefik.yml`（静态配置见 §4） | **root**（官方镜像默认；需绑 80/443 与写 `acme.json`） | `unless-stopped` | P1 ✅ |
-| `station-portal` | `PORTAL_IMAGE`（自构建，build context `portal/`） | `erix-station/portal:<git-sha>` 不可变 tag，部署时 pin digest | `node portal/src/cli.js serve`（原生 Node，无 Web 框架；运行时依赖见 principles.md Q7） | **WP2a 起 `root`（`PORTAL_RUNTIME_UID=0`）**：materializer 需 chown 工作区（1000:1000）、写 Traefik 动态配置（600）、经 socket-proxy 调 Docker API（user-space §6.1）；compose 加固 `no-new-privileges` + `cap_drop: [ALL]`，并回加 `cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, SETGID, SETUID]`（WP1 skeleton 原为 `node` 非 root，已切回） | `unless-stopped` | P1 ✅ |
-| `station-db` | `POSTGRES_IMAGE`（官方 `postgres:16.15`） | 生产 `postgres:16.<patch>` **再 pin digest**（env §10 ⚠️） | 官方默认（`postgres`，容器内以 `postgres` 用户跑） | `postgres`（镜像内置） | `unless-stopped` | P1 ✅ |
-| `station-docker-proxy`（自研 admission proxy） | 自构建（build context `deploy/fde-proxy/`，零依赖 Node） | `erix-station/fde-proxy:<git-sha>` 不可变 tag | `node deploy/fde-proxy/server.js` | `user: "0:1000"`（root 读 sock + gid 1000 穿越用户空间；`no-new-privileges` + `cap_drop: [ALL]` + `read_only`；**方法+路径白名单 12 条 + create 参数级校验**，见 §5.1） | `unless-stopped` | P1 ✅ |
-| `station-litellm`（issue #117） | `ghcr.io/berriai/litellm:v1.103.2@sha256:f63fb81b831b170ec16851e23c36ac5bf52ef106b271406429524a2ed730bbfd` | 官方 release tag + resolved manifest digest pin | `litellm --config /app/config.yaml --port 4000` | 镜像 `nonroot` UID 65532；`LITELLM_NON_ROOT=true`、`no-new-privileges` + `cap_drop: [ALL]` | `unless-stopped` | **P1 phase 1，`litellm` profile opt-in** |
-| `fde-<name>`（FDE 容器，模板化） | `FDE_IMAGE`（自构建，build context `runner/`） | `erix-station/fde:<erix-agent 版本>-<git-sha>` 不可变 tag；版本记录点 `containers.agent_version`；**B 档语言矩阵（issue #27）：Node 22 + Python3/venv/pip + gcc/g++/make + .NET SDK 8 + 10（叠加 COPY 自官方 sdk 镜像，side-by-side；默认选最高版，钉 8 用 global.json）+ Playwright/chromium（§12.4 装容器内不做 sidecar）+ gh 2.102.0 / tea 0.16.0 / glab 1.121.0；code-server 已清退（issue #71，容器唯一交互入口为 FDE 对话界面）；实测 ≈3.08GB（加 SDK 10 后，`docker image inspect .Size` = 3082044237 字节；此前 2.29GB 为 SDK 8 单版且不含 CLI 增量重测）** | `station-agentd`（`docker run --init`：docker 内置 tini 作 PID 1，entrypoint **直接** exec agentd，**不重复 `tini --`**，runner §2.3 方案 (a)） | root 启动 → **drop 到 `erix-agentd`(1001)**，fork worker 切 `erix-worker`(1002)（user-space §6.1） | `unless-stopped` | P1 ✅（单实例；多 FDE = P2） |
+| `station-edge` (Traefik) | `TRAEFIK_IMAGE` (official `traefik:v3`) | production `traefik:v3.<minor>.<patch>`, **then pin the digest** (env §10 ⚠️) | `traefik --configFile=/etc/traefik/traefik.yml` (for the static configuration see §4) | **root** (the official image default; needed to bind 80/443 and to write `acme.json`) | `unless-stopped` | P1 ✅ |
+| `station-portal` | `PORTAL_IMAGE` (self-built, build context `portal/`) | `erix-station/portal:<git-sha>` immutable tag, digest pinned at deployment | `node portal/src/cli.js serve` (native Node, no web framework; for runtime dependencies see principles.md Q7) | **`root` from WP2a on (`PORTAL_RUNTIME_UID=0`)**: the materializer needs to chown workspaces (1000:1000), write Traefik dynamic configuration (600) and call the Docker API through socket-proxy (user-space §6.1); compose hardening keeps `no-new-privileges` + `cap_drop: [ALL]` and re-adds `cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, SETGID, SETUID]` (the WP1 skeleton was `node`, non-root, and has been switched back) | `unless-stopped` | P1 ✅ |
+| `station-db` | `POSTGRES_IMAGE` (official `postgres:16.15`) | production `postgres:16.<patch>`, **then pin the digest** (env §10 ⚠️) | official default (`postgres`, running as the `postgres` user inside the container) | `postgres` (built into the image) | `unless-stopped` | P1 ✅ |
+| `station-docker-proxy` (in-house admission proxy) | self-built (build context `deploy/fde-proxy/`, zero-dependency Node) | `erix-station/fde-proxy:<git-sha>` immutable tag | `node deploy/fde-proxy/server.js` | `user: "0:1000"` (root reads the sock + gid 1000 traverses the user space; `no-new-privileges` + `cap_drop: [ALL]` + `read_only`; **method+path allowlist of 12 entries + parameter-level validation of create**, see §5.1) | `unless-stopped` | P1 ✅ |
+| `station-litellm` (issue #117) | `ghcr.io/berriai/litellm:v1.103.2@sha256:f63fb81b831b170ec16851e23c36ac5bf52ef106b271406429524a2ed730bbfd` | official release tag + resolved manifest digest pin | `litellm --config /app/config.yaml --port 4000` | image `nonroot` UID 65532; `LITELLM_NON_ROOT=true`, `no-new-privileges` + `cap_drop: [ALL]` | `unless-stopped` | **P1 phase 1, `litellm` profile opt-in** |
+| `fde-<name>` (FDE container, templated) | `FDE_IMAGE` (self-built, build context `runner/`) | `erix-station/fde:<erix-agent version>-<git-sha>` immutable tag; version record point `containers.agent_version`; **tier-B language matrix (issue #27): Node 22 + Python3/venv/pip + gcc/g++/make + .NET SDK 8 + 10 (stacked COPY from the official sdk images, side-by-side; the highest version is chosen by default, pinning 8 uses global.json) + Playwright/chromium (§12.4 installs it inside the container, no sidecar) + gh 2.102.0 / tea 0.16.0 / glab 1.121.0; code-server has been retired (issue #71, the container's only interactive entry point is the FDE conversation UI); measured ≈3.08GB (after adding SDK 10, `docker image inspect .Size` = 3082044237 bytes; the earlier 2.29GB was SDK 8 as the only version and did not re-measure the CLI increment)** | `station-agentd` (`docker run --init`: docker's built-in tini as PID 1, the entrypoint execs agentd **directly**, **without repeating `tini --`**, runner §2.3 option (a)) | starts as root → **drops to `erix-agentd`(1001)**, forked workers switch to `erix-worker`(1002) per user-space §6.1 | `unless-stopped` | P1 ✅ — single instance; multiple FDEs = P2 |
 
-> **P1 `MIGRATE_ON_START=1`（compose 显式启用启动迁移）**：baseline（`schema.sql`）与 `bootstrap.sql` 由 `station-db` **首次初始化**（`deploy/db-init/00-init.sh`，超级用户，空数据目录时）完成一次；portal 在**监听端口前**以 `station_platform`（`MIGRATE_DATABASE_URL`）应用 `deploy/migrations/*.sql` 增量（现有 `0001-idempotency-keys.sql`），运行时再以 `station_portal` 提供 DML。**单实例平台（P1）下启动迁移是安全的**——advisory lock 串行化 + 每迁移单事务 + checksum 防改历史；**多实例部署必须改为外部执行迁移并禁用启动迁移**（§3.1）。
+> **P1 `MIGRATE_ON_START=1` (compose explicitly enables start-up migration)**: the baseline (`schema.sql`) and `bootstrap.sql` are applied once by `station-db`'s **first initialization** (`deploy/db-init/00-init.sh`, superuser, when the data directory is empty); portal applies the `deploy/migrations/*.sql` increments (currently `0001-idempotency-keys.sql`) as `station_platform` (`MIGRATE_DATABASE_URL`) **before it listens on its port**, and at runtime serves DML as `station_portal`. **On a single-instance platform (P1) start-up migration is safe** — an advisory lock serializes it + one transaction per migration + a checksum guards the history against edits; **a multi-instance deployment must switch to running migrations externally and disable start-up migration** (§3.1).
 >
-> **镜像预拉取**：portal **不授 IMAGES**（station-docker-proxy 路径白名单仅 containers/networks，§5.1）。FDE 镜像由**宿主在部署时预拉取**——有 registry 时 `docker pull`（pin 形态 ① `image@sha256:…`，RepoDigests 取自 push/pull 后 inspect）；**P1 目标机本地 build 时 `docker build` 后取 image ID**（`docker inspect --format '{{.Id}}'`，pin 形态 ② `sha256:<imageId>`——本地 build 无 RepoDigests，issue #27）；版本 pin 走 `containers.agent_version` + canary，规格 §14。镜像升级 = 宿主预拉/重建新不可变引用 + 重建容器，不经过 portal 的 Docker API。
+> **Image pre-pull**: portal **is not granted IMAGES** (the station-docker-proxy path allowlist covers only containers/networks, §5.1). The FDE image is **pre-pulled by the host at deployment time** — with a registry available, `docker pull` (pin shape ① `image@sha256:…`, RepoDigests taken from the inspect after push/pull); **when the P1 target machine builds locally, take the image ID after `docker build`** (`docker inspect --format '{{.Id}}'`, pin shape ② `sha256:<imageId>` — a local build has no RepoDigests, issue #27); the version pin goes through `containers.agent_version` + canary, spec §14. An image upgrade = the host pre-pulls / builds a new immutable reference + the container is rebuilt, and it does not go through portal's Docker API.
 >
-> **LLM 网关（issue #117 phase 2）字段契约**：`station-litellm` 只接 `backend`，以官方固定版本 `v1.103.2` 运行；Compose `litellm` profile 默认关闭。LiteLLM 默认发布 `127.0.0.1:4100`（`LITELLM_HOST_PORT` 可覆盖），作为 Traefik 数据面唯一上游；管理 API 与数据面共用容器 listener，portal 仅经 `backend` 网络访问管理 API。LiteLLM 使用独立 `litellm` 数据库，模型只存 DB（无 `model_list`）；新建 station DB 数据目录时 `01-litellm.sh` 创建角色和数据库。per-FDE virtual key 的白名单由 portal 管理绑定更新，Traefik 所有 FDE 路由共用单一 `llm-gateway` service。详细配置见 [`../../deploy/litellm/README.md`](../../deploy/litellm/README.md)。
+> **LLM gateway (issue #117 phase 2) field contract**: `station-litellm` connects only to `backend` and runs the official fixed version `v1.103.2`; the Compose `litellm` profile is off by default. LiteLLM publishes `127.0.0.1:4100` by default (overridable via `LITELLM_HOST_PORT`) and is the sole upstream of the Traefik data plane; the management API and the data plane share the container listener, and portal reaches the management API only over the `backend` network. LiteLLM uses a separate `litellm` database and models are stored only in the DB (there is no `model_list`); when a station DB data directory is created anew, `01-litellm.sh` creates the role and the database. The per-FDE virtual key allowlist is updated by portal's management binding, and all Traefik FDE routes share one single `llm-gateway` service. For the detailed configuration see [`../../deploy/litellm/README.md`](../../deploy/litellm/README.md).
 
 ---
 
-### 1.1 本文短名 ↔ compose 实名（一次性登记，#777 D3）
+### 1.1 Short names in this document ↔ compose real names (registered once, #777 D3)
 
-> 本文通篇用**短名**讲服务（`portal` / `traefik` / `db` / `litellm` / `agentd` / `docker-proxy`），而
-> `deploy/docker-compose.yml` 里的**服务名与容器名是 `station-*` 实名**。全文改名会把 prose 搅烂且 diff 读不出改了什么
-> ⇒ 只在这里登记一次。**改名对不是等价互换**：服务间 DNS 解析只认 compose 服务名（下表右列）。
+> Throughout this document services are discussed by **short name** (`portal` / `traefik` / `db` / `litellm` / `agentd` / `docker-proxy`), while
+> **the service names and container names in `deploy/docker-compose.yml` are `station-*` real names**. Renaming them throughout would churn the prose and the diff would not show what was renamed
+> ⇒ so they are registered here just once. **Renaming is not an equivalent swap**: inter-service DNS resolution recognizes only the compose service name (the right column of the table below).
 >
-> 现验判据（261128）：`node -e "const Y=require('yaml'),f=require('fs');console.log(Object.keys(Y.parse(f.readFileSync('deploy/docker-compose.yml','utf8')).services))"`
-> ⇒ `station-db` / `station-docker-proxy` / `station-portal` / `station-litellm` / `station-edge`（**五个服务**，`backend` 是网络不是服务；
-> `station-litellm` 在 `litellm` profile 后面，默认不起）。FDE 容器不在 compose 里（§6）。
+> The verified-in-place criterion (261128): `node -e "const Y=require('yaml'),f=require('fs');console.log(Object.keys(Y.parse(f.readFileSync('deploy/docker-compose.yml','utf8')).services))"`
+> ⇒ `station-db` / `station-docker-proxy` / `station-portal` / `station-litellm` / `station-edge` (**five services**, `backend` is a network, not a service;
+> `station-litellm` sits behind the `litellm` profile and does not start by default). FDE containers are not in compose (§6).
 
-| 本文短名 | compose 服务名 / 容器名 | compose 里的位置 | 备注 |
+| short name in this document | compose service name / container name | location in compose | notes |
 |---|---|---|---|
-| `portal` | `station-portal` | `deploy/docker-compose.yml:115` | 容器名由 `STATION_PORTAL_NAME` 插值（缺省即实名，⇒ env.md §10.6 类 A） |
-| `db` / `station-db` | `station-db` | `:16` | 服务间解析靠服务名（portal 的 `DATABASE_URL` 指 `station-db:5432`） |
-| `traefik` / `edge` | `station-edge` | `:387` | `network_mode: host`，不接任何 docker 网络 |
-| `docker-proxy` | `station-docker-proxy` | `:61` | portal 经 `tcp://station-docker-proxy:2375` 访问 |
-| `litellm` | `station-litellm` | `:341` | `profiles: [litellm]`，`up -d` 不带 profile 时不存在 |
-| `agentd` | **不在 compose** | —（FDE 容器主进程） | 由 portal 经 Docker API 创建（§6），容器名 `fde-<name>` |
+| `portal` | `station-portal` | `deploy/docker-compose.yml:115` | the container name is interpolated from `STATION_PORTAL_NAME` (the default is the real name, ⇒ env.md §10.6 class A) |
+| `db` / `station-db` | `station-db` | `:16` | inter-service resolution relies on the service name (portal's `DATABASE_URL` points at `station-db:5432`) |
+| `traefik` / `edge` | `station-edge` | `:387` | `network_mode: host`, attached to no docker network |
+| `docker-proxy` | `station-docker-proxy` | `:61` | portal reaches it through `tcp://station-docker-proxy:2375` |
+| `litellm` | `station-litellm` | `:341` | `profiles: [litellm]`, with `up -d` and no profile it does not exist |
+| `agentd` | **not in compose** | — (the FDE container's main process) | created by portal through the Docker API (§6), container name `fde-<name>` |
 
-> **另记一条不复现的账（#777 批 D 现验）**：有文档说 compose 里有个 `kkfileview` 服务而文档未提。
-> 现验：`grep -rn kkfileview docs deploy` ⇒ **零命中**（compose 没有该服务，文档也没有它）⇒ 不登记不删除，只在此记账。
+> **One account that does not reproduce, recorded separately (verified in place during #777 batch D)**: some document says compose contains a `kkfileview` service that the documents never mention.
+> Verified in place: `grep -rn kkfileview docs deploy` ⇒ **zero hits** (compose has no such service and the documents do not have it either) ⇒ not registered and not deleted, recorded here only.
 
 ## 2. compose 契约（network / publish / volume / depends_on / healthcheck / env_file）
 
