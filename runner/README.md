@@ -1,45 +1,45 @@
-# runner/ — 容器内 agent worker（WP3b 已实现）
+# runner/ — in-container agent worker (WP3b implemented)
 
 > **Language:** English · [简体中文](README.zh.md)
 
-FDE 容器内两个进程（依据 `docs/design/runner-integration.md`）：
+Two processes inside the FDE container (per `docs/design/runner-integration.md`):
 
-- **`station-agentd`**（`agentd.js`）：常驻守护/桥接。唯一持 per-container token（env `ERIX_STATION_TOKEN`，仅本进程内存）；全出站（SSE 下行 + POST 上行 → portal internal API）；心跳续租、claim 长轮询领任务、准备工作目录、fork worker 子进程、事件批量上报、store_request 转发、终态 barrier。
-- **`station-runner` worker**（`worker.js`）：每 run 一个子进程（UID 1002）。接 erix-agent `runToolLoop`；store adapter 走 HTTP 版（经 IPC → agentd → internal 端点）；事件经 IPC 回 agentd 批量上报；无任何平台凭据。
+- **`station-agentd`** (`agentd.js`): resident daemon / bridge. Sole holder of the per-container token (env `ERIX_STATION_TOKEN`, only in this process's memory); fully outbound (SSE downstream + POST upstream → portal internal API); heartbeat lease renewal, claim via long-polling to pick up tasks, prepare the working directory, fork the worker subprocess, batch event reporting, store_request forwarding, terminal-state barrier.
+- **`station-runner` worker** (`worker.js`): one subprocess per run (UID 1002). Drives erix-agent's `runToolLoop`; the store adapter uses the HTTP variant (via IPC → agentd → the internal endpoint); events return to agentd over IPC for batch reporting; no platform credentials of any kind.
 
-进程模型：`docker run --init`（tini 作 PID 1）→ entrypoint（root）`setpriv` drop 到 `erix-agentd`(1001) 并保留 SETUID/SETGID/KILL → exec `agentd.js`（PID 2）→ fork worker 切 UID 1002（`erix-worker`）。
+Process model: `docker run --init` (tini as PID 1) → entrypoint (root) `setpriv` drops to `erix-agentd`(1001) while retaining SETUID/SETGID/KILL → exec `agentd.js` (PID 2) → fork worker switches to UID 1002 (`erix-worker`).
 
-## 构建
+## Build
 
 ```bash
 docker build -t erix-station/fde:local runner/
 ```
 
-镜像契约见 [`docs/design/deploy-contract.md`](../docs/design/deploy-contract.md) §1/§6：三用户 1000/1001/1002 同 GID 1000、`node:22-slim`、非 root 运行路径、root→drop 1001、erix-agent v0.14.0（npm）。
+The image contract is described in [`docs/design/deploy-contract.md`](../docs/design/deploy-contract.md) §1/§6: three users 1000/1001/1002 all sharing GID 1000, `node:22-slim`, non-root run path, root→drop 1001, erix-agent v0.14.0 (npm).
 
-## 环境变量（容器内，deploy-contract §6.2）
+## Environment variables (inside the container, deploy-contract §6.2)
 
-| 变量 | 说明 |
+| Variable | Description |
 |---|---|
-| `ERIX_STATION_TOKEN` | per-container token（**仅 agentd 持有**，worker fork 时从 env 剔除） |
-| `ERIX_STATION_BASE_URL` | internal API base URL（如 `https://station.<base>/api/internal`） |
-| `ERIX_FDE_NAME` | FDE 标识（审计/日志） |
-| `FDE_CONTAINER_USER` / `FDE_HOME` | 容器用户 `erix` / `/home/erix` |
-| `FDE_WORKER_UID` / `FDE_WORKER_GID` | worker UID/GID（1002/1000） |
-| `ERIX_RUN_DATA_TTL_HOURS` | 未归档的异常残留清扫阈值（小时），默认 `24`；`0` 禁用 |
-| `ERIX_ARCHIVE_TTL_HOURS` | 终态 run 归档保留阈值（小时），默认 `168`（7 天）；`0` 禁用 |
+| `ERIX_STATION_TOKEN` | per-container token (**held only by agentd**, removed from the env when the worker is forked) |
+| `ERIX_STATION_BASE_URL` | internal API base URL (e.g. `https://station.<base>/api/internal`) |
+| `ERIX_FDE_NAME` | FDE identifier (audit/logging) |
+| `FDE_CONTAINER_USER` / `FDE_HOME` | container user `erix` / `/home/erix` |
+| `FDE_WORKER_UID` / `FDE_WORKER_GID` | worker UID/GID (1002/1000) |
+| `ERIX_RUN_DATA_TTL_HOURS` | sweep threshold for un-archived abnormal residue (hours), default `24`; `0` disables |
+| `ERIX_ARCHIVE_TTL_HOURS` | archive-retention threshold for terminal runs (hours), default `168` (7 days); `0` disables |
 
-## 范围与偏差
+## Scope and deviations
 
-- **erix-agent 0.14.0 store 契约**：`appendRound` / `load` 是仅有的必需方法；`saveRunState` / `loadRunState`、`markRunState` 是可选能力。Station 通过 `transcriptStoreContract` 验证 adapter；`loadRunStateStatus` 是宿主扩展，不是引擎必需方法。
-  ⚠ **`saveRunSnapshot` / `loadLatestRunSnapshot` 已于 2026-11-17 删除（issue #640）**：erix-agent **0.33.0** 起引擎不再调用它们（上游 `docs/host-upgrade-guide-0.33.0.md` §2.2），本仓也不再提供 —— 恢复只靠账本。
-- **run state 分路**：`saveRunState` 写快照但剔除顶层 `state`；`markRunState` 写独立状态列。新状态字段由迁移 `0014-run-state-status.sql` 提供，legacy 快照中的 `state` 仍可读。
-- **notes 生命周期与保留**：0.14.0 notes 仅有 `run` scope，`scopeRef` 是逻辑 `runId`；agentd 下发的 `notesDir` 固定为 `<FDE_HOME>/runs/<runId>/notes`，所以跨 attempt/resume 保留，终态确认后随整个 run 目录移入 `runs-archive/<runId>/`。可验证的文件路径为 `<FDE_HOME>/runs-archive/<runId>/notes/run/<runId>/<key>.json`。`onRunComplete()` 只将 active notes 标为 done；没有 `onRunStart`，Station 不调用 `store.purge()`。归档 sweep 删除整个目录树（含 notes、tombstone 和空 scope 目录），因此单独 purge 不会增加清理覆盖面。
-- **保留策略与 ADR-018 D7 的差异**：终态 run 的 notes 保留阈值采用 `ERIX_ARCHIVE_TTL_HOURS`（默认 168h）；归档时刷新目录 mtime，agentd 启动时若归档目录 mtime 超阈值才物理清理，因此实际删除发生在阈值之后的下一次启动，并非定时器准点删除。上游 D7 的 session clock 以 transcript mtime/调度器状态判断 session 是否仍活跃；Station 没有 session-scope notes，run 是 notes 的唯一 scope，故不以 session transcript mtime 延长或缩短单个 run 的寿命。要延长保留，增大 `ERIX_ARCHIVE_TTL_HOURS`；设为 `0` 可禁用归档清扫、无限期保留。
-- **异常退出与 active orphan**：未确认终态的 `runs/<runId>/` 不归档，resume 会复用其 notes；活跃 worker 存续期间 agentd 每次心跳刷新 run 目录顶层 mtime，避免深层 notes 写入不更新父目录导致旧目录被误清。agentd 启动 sweep 按该 mtime 与 `ERIX_RUN_DATA_TTL_HOURS`（默认 24h，自最近心跳起算）清理残留，`0` 禁用。这覆盖 Station 文件层的最终孤儿回收，但只是整个 run-scope 文件树的粗粒度物理清理，不是上游 list/revoke 三行循环，也不写 revoked tombstone；清扫仅在启动时运行，过期残留会保留到下一次启动。终态归档为 best-effort；归档失败会留在 `runs/` 并记录 warn，后续由该残留 sweep 兜底。正常完成仍由 `onRunComplete()` 收敛 active notes。
-- **兼容路径例外**：当前 agentd 总会下发上述 `notesDir`；但 worker 收不到 `notes_dir` 时仍兼容回退到 `<cwd>/.notes`（旧 agentd 路径）。该目录不在 `runs/` 或 `runs-archive/` 下，不受这两种 sweep 管理；历史遗留的 cwd-local `.notes` 也不会自动迁移或清理，不能视为符合当前保留策略。
-- **P1 单实例**：`capacity=1`（单容器串行，runner §13）；多 run 并发 P2。
-- **approvals 不实现**（路径留空，P2 接入，runner §10）。
-- **spool 不落盘**（runner §7.5 待定项）；事件投递为内存缓冲 + 无限退避重试（§7.2/§4.5）。
-- **历史兼容记录（v0.3.5）**：`createJsonFileModelConfigProvider` 读取 `slots.{default,audit,fold}` 嵌套结构且字段为 `endpoint`（非 `baseURL`）——materializer 已按当时实测修正 config.json（见 WP3b 报告偏差记录）。
-- **项目目录（D8 修订 2026-09-24，AGENTS.md §7）**：worker cwd 直达 `~/projects/<project>`，agentd 只确保目录存在（mkdir -p），不再 `git worktree add`；项目目录是用户资产，清场绝不删除。
+- **erix-agent 0.14.0 store contract**: `appendRound` / `load` are the only required methods; `saveRunState` / `loadRunState` and `markRunState` are optional capabilities. Station validates the adapter via `transcriptStoreContract`; `loadRunStateStatus` is a host extension, not a method required by the engine.
+  ⚠ **`saveRunSnapshot` / `loadLatestRunSnapshot` were deleted on 2026-11-17 (issue #640)**: since erix-agent **0.33.0** the engine no longer calls them (upstream `docs/host-upgrade-guide-0.33.0.md` §2.2), and this repo no longer provides them either —— recovery relies on the ledger only.
+- **run state routing split**: `saveRunState` writes a snapshot but strips the top-level `state`; `markRunState` writes a separate state column. The new state field is provided by migration `0014-run-state-status.sql`; the `state` in legacy snapshots is still readable.
+- **notes lifecycle and retention**: in 0.14.0 notes have only the `run` scope, and `scopeRef` is the logical `runId`; the `notesDir` that agentd sends down is fixed to `<FDE_HOME>/runs/<runId>/notes`, so it is retained across attempt/resume, and after the terminal state is confirmed it moves with the whole run directory into `runs-archive/<runId>/`. The verifiable file path is `<FDE_HOME>/runs-archive/<runId>/notes/run/<runId>/<key>.json`. `onRunComplete()` only marks active notes as done; there is no `onRunStart`, and Station does not call `store.purge()`. The archive sweep deletes the whole directory tree (including notes, tombstone, and empty scope directories), so a standalone purge adds no cleanup coverage.
+- **Retention policy's difference from ADR-018 D7**: the notes-retention threshold for terminal runs uses `ERIX_ARCHIVE_TTL_HOURS` (default 168h); archiving refreshes the directory mtime, and agentd physically cleans up at startup only if the archive directory's mtime exceeds the threshold, so the actual deletion happens on the next startup after the threshold, not on a timer at the exact moment. Upstream D7's session clock judges whether a session is still active by transcript mtime / scheduler state; Station has no session-scope notes, and run is the only scope for notes, so a single run's lifetime is neither extended nor shortened by the session transcript mtime. To extend retention, raise `ERIX_ARCHIVE_TTL_HOURS`; set it to `0` to disable archive sweeping and retain indefinitely.
+- **Abnormal exit and active orphan**: `runs/<runId>/` whose terminal state is not confirmed is not archived, and resume reuses its notes; while an active worker exists, agentd refreshes the run directory's top-level mtime on every heartbeat, to avoid deep notes writes failing to update the parent directory and causing old directories to be wrongly swept. agentd's startup sweep clears residue based on that mtime and `ERIX_RUN_DATA_TTL_HOURS` (default 24h, counted from the most recent heartbeat); `0` disables it. This covers Station's file-layer last-resort orphan reclamation, but it is only coarse-grained physical cleanup of the whole run-scope file tree, not the upstream list/revoke three-line loop, and it does not write a revoked tombstone; the sweep runs only at startup, so expired residue is retained until the next startup. Terminal archiving is best-effort; if archiving fails it stays in `runs/` with a warning logged, and the residue sweep backstops it afterward. Normal completion is still reconciled to active notes by `onRunComplete()`.
+- **Compatibility-path exception**: the current agentd always sends down the `notesDir` above; but when the worker does not receive `notes_dir`, it still falls back compatibly to `<cwd>/.notes` (the old agentd path). That directory is not under `runs/` or `runs-archive/` and is not managed by either sweep; historically left-behind cwd-local `.notes` are also not migrated or cleaned automatically, and cannot be considered compliant with the current retention policy.
+- **P1 single instance**: `capacity=1` (single container, serial, runner §13); concurrent multi-run is P2.
+- **approvals not implemented** (path left empty, integrated in P2, runner §10).
+- **spool is not persisted to disk** (runner §7.5, an open item); event delivery is an in-memory buffer + unbounded backoff retry (§7.2/§4.5).
+- **Historical compatibility record (v0.3.5)**: `createJsonFileModelConfigProvider` reads the nested structure `slots.{default,audit,fold}` and the field is `endpoint` (not `baseURL`)——the materializer has already corrected config.json per what was measured at the time (see the deviation record in the WP3b report).
+- **Project directory (D8 revision 2026-09-24, AGENTS.md §7)**: the worker's cwd goes straight to `~/projects/<project>`, and agentd only ensures the directory exists (mkdir -p), no longer running `git worktree add`; the project directory is a user asset, and cleanup never deletes it.
