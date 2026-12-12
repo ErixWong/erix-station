@@ -2900,9 +2900,9 @@ test('setFdeBudget 网关 updateKey 失败⇒不写 DB（两列都不许分叉�
 test('getFdeBudget：额度两列取 DB、明细取网关、绝不外汋明文 api_key、keyInfo 出网传 sha256（必修 1）、有 budget_duration⇒spend_scope=period', async () => {
   const pool = budgetPool({ budgetUsd: 8, budgetPeriod: '1mo', keyInfoExtra: { max_budget: 8, budget_duration: '1mo', budget_reset_at: '2026-12-01T00:00:00Z', spend: 2.5 } });
   const quota = await getFdeBudget(pool, { fdeName: 'alice', gateway: pool });
-  // quota 形状固定 8 键（前端标签唯一依赖 spend_scope）。
+  // quota 形状固定 9 键（前端标签唯一依赖 spend_scope；#1092 新增 model = main_model_name 同源）。
   assert.deepEqual(Object.keys(quota).sort(), [
-    'budget_duration', 'budget_period', 'budget_reset_at', 'budget_usd', 'max_budget', 'remaining', 'spend', 'spend_scope',
+    'budget_duration', 'budget_period', 'budget_reset_at', 'budget_usd', 'max_budget', 'model', 'remaining', 'spend', 'spend_scope',
   ]);
   assert.equal(quota.budget_usd, 8);
   assert.equal(quota.budget_period, '1mo');
@@ -3081,8 +3081,9 @@ test('PUT /llm/budget ⇒ 200 {quota}，updateKey 带额度+周期；GET 回显 
     assert.equal(get.status, 200);
     const gj = await get.json();
     assert.deepEqual(Object.keys(gj.quota).sort(), [
-      'budget_duration', 'budget_period', 'budget_reset_at', 'budget_usd', 'max_budget', 'remaining', 'spend', 'spend_scope',
-    ]);
+      'budget_duration', 'budget_period', 'budget_reset_at', 'budget_usd', 'max_budget', 'model', 'remaining', 'spend', 'spend_scope',
+    ], 'GET 回显 quota 全 9 键（#1092：含 model）');
+    assert.equal(gj.quota.model, 'gpt-4o-mini', '#1092：admin GET budget 的 quota.model == main_model_name（同源）');
     const clr = await fetch(`${base}/api/admin/fdes/alice/llm/budget`, { method: 'PUT', headers: H, body: JSON.stringify({ budget_usd: null }) });
     assert.equal(clr.status, 200);
     assert.equal(pool.llm.bindings[0].budget_usd, null);

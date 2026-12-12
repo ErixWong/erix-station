@@ -1271,12 +1271,13 @@ curl -sk --resolve admin.fde.erix.vip:9443:127.0.0.1 -H 'Authorization: Bearer s
 |---|---|
 | 方法 + 路径 | `GET /api/me/llm-quota`（无参数；非 GET ⇒ `405 method_not_allowed`）|
 | 鉴权 | `requireSession`（未认证 ⇒ `401`）；普通 FDE 与 admin 都只能读**自己**（无参数面）|
-| 成功 `200` | `{ quota, reason }`：有 active litellm 绑定 ⇒ `{ quota: { budget_usd, budget_period, max_budget, budget_duration, budget_reset_at, spend, remaining, spend_scope }, reason: null }`（字段逐字同 §4.10 GET budget）；无 active 绑定 ⇒ `{ quota: null, reason: "no_binding" }` |
+| 成功 `200` | `{ quota, reason }`：有 active litellm 绑定 ⇒ `{ quota: { budget_usd, budget_period, max_budget, budget_duration, budget_reset_at, spend, remaining, spend_scope, model }, reason: null }`（除 `model` 外字段逐字同 §4.10 GET budget）；无 active 绑定 ⇒ `{ quota: null, reason: "no_binding" }` |
 | 错误 | `401`（未认证）；`400 fde_name_required`（无 `fde_name`）；`405 method_not_allowed`；`5xx` `LlmGatewayError`（网关挂了**原样抛出**，**绝不**吞成 `no_binding` 空态——吞了会把「网关不可达」显示成「你还没绑定」）|
 | 缓存 | 进程内 30s（按 `fde_name` 分桶）。为什么 30s：网关把 key 花费写回聚合态默认 60s 一拍，比这更快的缓存/轮询只会**放大网关压力而不增加信息**。**只缓存成功值**，抛错不写缓存（否则一次网关抖动会被粘成 30s 空态）|
 
 > **为什么不自己算 token / 周期**：同 §4.10——`spend` 是运行计数器，只有 `budget_duration` 非空才按周期归零（⇒ `spend_scope='period'`），无额度时是终身累计（⇒ `'lifetime'`）；`spend_scope` 是前端已用标签的**唯一依据**。
 > **为什么网关错不吞**：`getSelfQuota` 只把底层 `getFdeBudget` 抛的 `LlmError(code='not_found')` 收成 `no_binding`；`LlmGatewayError` / 其他异常**原样向上抛**。实现见 `portal/src/llm.js` 的 `getSelfQuota` / `createQuotaCache`；行为以 `portal/test/llm-quota-self.test.js` 为准。
+> **`model` 字段（#1092：无会话时也显示当前主模型）**：`quota.model` = 当前配置的主模型名，与会话详情 DTO 的 `model` **同一份真相源** —— `fde_llm_bindings.main_model_name`（`getFdeLlmConfig` 的 `config.main.name`），只是**搭 quota 的便车**带出（零新增请求），好让顶栏「当前模型」徽标在**完全没有会话**时也能渲染（顶栏是全局位置，「当前模型」是 FDE 级信息，与会话无关）。**但刷新时机与会话 DTO 不同**：本字段走 `ctx.selfQuotaCache` 的 **30s 进程内缓存**（上表「缓存」行），而会话 DTO 随 `openSession` / `refreshSession`（run 终态）即时刷新——所以前端徽标取数**会话值优先**（`store.sessionModel || quota.model`），无会话时才落到本字段。`reason: "no_binding"`（无 active 绑定）时 `quota` 整体为 `null`，**自然没有 `model`**（`getFdeBudget` 在打网关 keyInfo 前就抛 `not_found`，压根取不到）；旧后端不带该键时前端按 `undefined` 处理 ⇒ **不显示、不拿空串/占位值补**。
 
 ### 2.15 `GET /api/me/llm-usage?days=30`（#808：普通 FDE 读自己的近 N 天用量）
 

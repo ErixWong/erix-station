@@ -1489,7 +1489,14 @@ function intOr0(value) {
 // 时才按周期归零（⇒ 'period'，本周期已用）；无 budget_duration（无额度）时是终身累计（⇒ 'lifetime'）。
 // 实测 dev <fde_name> 的 key spend=0.084178176，而近 14 天日聚合合计只有 0.038631168 ⇒ 无额度时把
 // spend 当「今日已用」是错的，必须按 spend_scope 区分；前端不要自己重新推导。
-function projectQuota(dbBudgetUsd, dbBudgetPeriod, infoPayload) {
+//
+// 第 4 个参数 `model`（#1092）：**会话详情 DTO 的 `model` 的同一份真相源** ——
+// `fde_llm_bindings.main_model_name`（`getFdeLlmConfig` 的 `config.main.name`，见 slot()），只是**搭 quota 的便车**
+// 顺带带出来，好让「当前主模型」这个纯 FDE 级信息在**无会话**时也能渲染（顶栏徽标是全局位置，数据本就不该绑会话）。
+// 传 `config.main?.name ?? null`（getFdeBudget）⇒ 有 active 绑定即为主模型名；
+// 无 active 绑定时 getFdeBudget 在打网关 keyInfo 之前就抛 `not_found`（压根走不到这里）⇒ 端点响应是
+// `{ quota: null, reason: 'no_binding' }`，本就没有 quota、自然无 model，语义正确。
+function projectQuota(dbBudgetUsd, dbBudgetPeriod, infoPayload, model) {
   const info = (infoPayload && typeof infoPayload === 'object' && infoPayload.info
     && typeof infoPayload.info === 'object') ? infoPayload.info : (infoPayload ?? {});
   const maxBudget = numOrNull(info.max_budget);
@@ -1505,6 +1512,8 @@ function projectQuota(dbBudgetUsd, dbBudgetPeriod, infoPayload) {
     spend,
     remaining,
     spend_scope: budgetDuration ? 'period' : 'lifetime',
+    // #1092：与会话 DTO `model` 同源（main_model_name）；未显式传（如管理侧 key-usage 复用本投影）⇒ null。
+    model: model ?? null,
   };
 }
 
@@ -1608,7 +1617,8 @@ export async function getFdeBudget(pool, { fdeName, gateway } = {}) {
     throw new LlmError('not_found', 'no active litellm binding', { httpStatus: 404 });
   }
   const info = await getGatewayClient(gateway).keyInfo(config.api_key);
-  return projectQuota(config.budget_usd ?? null, config.budget_period ?? null, info);
+  // #1092：顺手把「当前主模型」搭在 quota 上带出（与会话 DTO model 同源 = main_model_name），供无会话时的顶栏徽标。
+  return projectQuota(config.budget_usd ?? null, config.budget_period ?? null, info, config.main?.name ?? null);
 }
 
 /**
@@ -1799,6 +1809,7 @@ export async function listFdeKeyUsage(pool, { gateway } = {}) {
           spend: null,
           remaining: null,
           spend_scope: null,
+          model: null, // #1092：与下方 projectQuota 分支同形（管理侧不显式传 model ⇒ null）。
         };
       }
       return { fde_name: row.fde_name, ...projectQuota(dbBudgetUsd, dbPeriod, key) };

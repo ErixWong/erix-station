@@ -222,6 +222,12 @@ watch(
 // ---- issue #808：顶栏「账周期/用量」徽标（数据层 useMyUsage，判断 lib/usageLabel）----
 // 额度是**人**的维度（不随目录变）⇒ dirCwd 变化不重拉；登录后拉一次 + 60s 轮询（composable 自带）。
 const myUsage = useMyUsage();
+// #1092：顶栏「当前模型」徽标的数据源。**两个来源，会话值优先**：
+//   ① `store.sessionModel`——会话详情 DTO 的 model（随 openSession / refreshSession(run 终态) 刷新，更即时）；
+//   ② `myUsage.quota.value?.model`——quota 便车带出的 main_model_name（与会话 DTO 同源，走后端 30s 缓存，独立于会话）
+//      ⇒ **无会话时**也能渲染（本单核心：顶栏是全局位置，「当前模型」是 FDE 级信息，本就不该绑会话）。
+// 两者都无（无会话 + 无 active 绑定 / 旧后端缺键）⇒ `null` ⇒ 徽标整段不渲染（不画 `-`/`null`/`undefined`）。
+const displayModel = computed<string | null>(() => store.sessionModel || myUsage.quota.value?.model || null);
 onMounted(() => {
   if (auth.user) void myUsage.load();
 });
@@ -445,14 +451,14 @@ function onFoldNodeClick(index: number): void {
            （409 active_run_conflict，需 force=true）。
            ⚠ 必须用 `<span>`：下面那批 `header > button` 断言拿的是**直接子元素**序列
            （登出必须最后一颗，与 CoachSwitch 同一个坑），写成裸 button 会让它们假红。
-           无值（无会话 / 无 active 绑定 / 旧后端缺键）整段不渲染，不画 `-` / `null` / `undefined`。 -->
+           两者都无（无会话 + 无 active 绑定 / 旧后端缺键）才整段不渲染，不画 `-` / `null` / `undefined`。 -->
       <span
-        v-if="store.sessionModel"
+        v-if="displayModel"
         data-test="model-badge"
         class="rounded-md border border-black/10 px-2 py-0.5 text-sm text-black/60"
-        :title="t('workbench.modelBadgeTitle', { name: store.sessionModel })"
-        :aria-label="t('workbench.modelBadgeTitle', { name: store.sessionModel })"
-      >{{ t('workbench.modelBadge', { name: store.sessionModel }) }}</span>
+        :title="t('workbench.modelBadgeTitle', { name: displayModel })"
+        :aria-label="t('workbench.modelBadgeTitle', { name: displayModel })"
+      >{{ t('workbench.modelBadge', { name: displayModel }) }}</span>
       <span class="flex-1"></span>
       <!-- coach（feat-261130-17，设计稿 §10.1）：右簇第一项，与「宏 / 铃铛」读作一组。
            ⚠ 它的根节点是 `<div>`（里面两颗 button）——下面那批 `header > button` 断言拿的是
