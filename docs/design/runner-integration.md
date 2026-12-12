@@ -685,7 +685,7 @@ The worker-side `TranscriptStore` implementation = **IPC client** (`store_reques
 > a 755 directory created by 1001 is not writable by the worker), and it is passed downstream through `notes_dir`; **it is not cleaned up at the terminal state** (cleaning it up would kill the cross-run semantics),
 > it is also **not covered** by either of the two sweeps, `runs/` 24h and `runs-archive/` 168h — reclamation belongs to the **session lifecycle**
 > (portal deletes the directory along with the session); do not hook it onto the run sweep.
-> `sessionId` passes a whitelist before being persisted (`[A-Za-z0-9._-]{1,128}` and no `..`), otherwise it degrades to `sess-h-<sha256 first-24-hex>` (the mirror spells the leading count of the digest in Chinese inside this placeholder; the value actually emitted is the sess-h- prefix plus the digest's leading hex chars — see `runner/lib/run-data.js`).
+> `sessionId` passes a whitelist before being persisted (`[A-Za-z0-9._-]{1,128}` and no `..`), otherwise it degrades to `sess-h-<sha256 first-24-hex>`.
 > Degradation: no `session_id`, or pre-creation fails ⇒ fall back to `<home>/runs/<runId>/notes` (run scope, the old semantics) + warn.
 > See the 0.10.0 migration and #392 part B for details.
 
