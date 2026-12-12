@@ -96,10 +96,24 @@ the portal declares a hard dependency on the database becoming healthy
 (`depends_on … service_healthy`, `deploy/docker-compose.yml` the `station-portal` service), so Compose
 sequences them for you.
 
+**Two bring-up shapes — pick one, the flag differs.** A new site normally consumes published images,
+and a digest is **not** a tag; building onto one fails with
+`refusing to create a tag with a digest reference`. So:
+
 ```
+# shape A — pinned digests in deploy/.env (what a deployed site runs): pull, then up WITHOUT --build
+docker pull ghcr.io/<org>/erix-station-portal@sha256:<digest>
+docker compose --env-file deploy/.env -f deploy/docker-compose.yml up -d
+
+# shape B — local build tags (`:local` refs): build, then up
 docker compose --env-file deploy/.env -f deploy/docker-compose.yml up -d --build
+
 docker compose --env-file deploy/.env -f deploy/docker-compose.yml ps
 ```
+
+Shape A is the documented release→deploy sequence (`docs/ops/ci-release.md` §2 step 4, which runs
+`up -d` with no `--build`); where the digests come from and the two accepted reference shapes are that
+document's business, not this handbook's (§10).
 
 The `ps` output is the first "is it up" signal: `station-db` and `station-portal` report `healthy`,
 `station-edge` reports `running`. Then confirm each surface:
@@ -137,20 +151,35 @@ npm run db:migrate
 That is `node portal/src/cli.js migrate` (`package.json` scripts). **The role prerequisite:** the
 migration connection must be the platform database role, not a superuser. The portal container already
 points `MIGRATE_DATABASE_URL` at that role (`deploy/docker-compose.yml:171`), and `00-init.sh` /
-`bootstrap.sql` reassign every business table and sequence to it. If you run migrations by hand against
-a connection that is a superuser instead, the run **fails** — this is measured behaviour, not a
-hypothetical:
+`bootstrap.sql` reassign every business table and sequence to it. What the runner does when you run
+it by hand on a **superuser** connection is not a plain failure — since issue #280 it resolves the
+migration role by a fixed priority and repairs the identity before touching any DDL:
 
-- What you see: the runner switches its identity to the platform role before applying the incremental
-  migrations and fails fast if it cannot (`portal/src/migrate.js` `enterMigrationRole`, and the error
-  text at `portal/src/migrate.js:102-109`). The underlying database error is `ALTER SEQUENCE … OWNED BY`
-  rejected because the sequence and its table have different owners, hit at migration
-  `0016-transcript-append-seq.sql` (`deploy/migrations/README.md` "迁移身份").
-- Why a superuser triggers it: with only `DATABASE_URL` set (no `MIGRATE_DATABASE_URL`), the runner falls
-  back to `DATABASE_URL`, which is the bootstrap superuser, so the manual path always mismatches the
-  owner that `bootstrap.sql` just set (`deploy/migrations/README.md` "迁移身份").
-- The fix: point `MIGRATE_DATABASE_URL` (or the `PLATFORM_DB_USER` the runner reads) at the platform role
-  before you run again.
+- **Priority** (`portal/src/migrate.js:64-71`): an explicitly named role (the injected `platformRole`,
+  or `PLATFORM_DB_USER`) > the migration connection's own user > the owner measured from the
+  database. A candidate **equal to the current role counts as "not named"** and is skipped, so a
+  bootstrap-superuser connection falls through to the measured owner
+  (`portal/src/migrate.js:74-79`) and issues `SET ROLE` before the incremental loop.
+- **compose path**: the connection already is the platform role ⇒ a no-op, not even one `SET ROLE`
+  is sent (`portal/src/migrate.js:96`).
+- **manual path on a superuser connection**: rescued by the measured-owner tier, and the run
+  proceeds as the platform role. Do not read that as "superusers are fine": it works only because
+  `bootstrap.sql` had already made the platform role the owner of every business object, which is
+  what the paragraph above is about.
+- **the named role cannot be assumed** (for example `PLATFORM_DB_USER` points at a role this
+  connection is not a member of): the run fails fast with an error that names
+  `MIGRATE_DATABASE_URL` and both roles (`portal/src/migrate.js:103`), instead of grinding on.
+
+Why the runner refuses to keep going as whoever connected is a PostgreSQL constraint, not house
+style: `ALTER SEQUENCE … OWNED BY` requires the sequence and its table to share an owner, while
+`CREATE SEQUENCE` hands the new sequence to the connecting role. Collide the two and the run dies at
+`0016-transcript-append-seq.sql` with `sequence must have same owner as table it is linked to`
+(`deploy/migrations/README.md:177`). Any `… OWNED BY`-flavoured DDL behaves the same way — 0016 is
+only where it first bites — and the fail-fast exists precisely so that nobody has to read that
+PG-internal error (`portal/src/migrate.js:83`).
+
+- The fix, whichever branch you are in: point `MIGRATE_DATABASE_URL` (or the `PLATFORM_DB_USER` the
+  runner reads) at the platform role before you run again.
 
 **The migration ledger** is the table `schema_migrations` (columns `version` and `checksum`). To read it:
 
@@ -189,10 +218,13 @@ admin — `docs/env.md` §4.1):
 docker exec -i station-portal node portal/src/cli.js bootstrap-admin --login <login> --password <temp>
 ```
 
-(form from `deploy/README.md`). It runs as the bootstrap superuser, creates the first active admin, and
-prints a generated password and a TOTP provisioning line — capture them at once, they are shown only
-then. Subsequent people are added from the admin console; the second factor today is TOTP, with email
-codes for login (the current authentication surface is `docs/env.md` §4.1).
+(form from `deploy/README.md`). It creates the first active admin, then prints two things you must
+capture on the spot because they are shown only this once: the password line — `generated password:` if
+you left `--password` out (the CLI mints a one-time value, `portal/src/cli.js:266-271`) or `password:`
+if you supplied it (`portal/src/cli.js:289`) — and a TOTP provisioning URI (`portal/src/cli.js:295`).
+Re-running the command stops with `已有 active admin` unless you add `--allow-extra`
+(`portal/src/cli.js:260-262`). Subsequent people are added from the admin console; the second factor
+today is TOTP, with email codes for login (the current authentication surface is `docs/env.md` §4.1).
 
 The admin console is a separate host and port: `admin.<base>` on the edge's `adminsecure` entrypoint at
 port `9443` (`docs/deploy/edge-routing.md` §1). Verify it answers through the edge, not by hitting the IP
@@ -273,7 +305,8 @@ Pointers — each owner document states its own job:
 - Idle database load reading rules: `docs/ops/db-idle-load.md`.
 - How to read a repaired ledger / brick inspection: `docs/ops/ledger-brick-inspection.md`.
 - The full deployment parameter inventory: `docs/env.md` §11.
-- Start/stop order and common troubleshooting (the still-owed runbook, issue §D6): see `docs/README.md`.
+- Start/stop order and common troubleshooting: catalogued as the still-owed runbook entry **§D6** in
+  `docs/README.md` (that entry also lists which of its duties other living documents already took).
 
 **What this handbook deliberately does not copy** (so the truth stays in one place):
 

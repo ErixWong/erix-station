@@ -85,10 +85,22 @@ chmod 600 deploy/.env
 （`depends_on … service_healthy`，`deploy/docker-compose.yml` 的 `station-portal` 服务），所以 Compose 替你
 排好序。
 
+**两种起法——选一种，旗标不一样。** 一个新站点通常吃已发布的镜像，而 digest **不是**一个 tag：
+Docker 不允许往它上面构建（`refusing to create a tag with a digest reference`）。所以：
+
 ```
+# 形状 A —— deploy/.env 里钉了 digest（已部署站点跑的就是这个）：先 pull，再 up 且**不带** --build
+docker pull ghcr.io/<org>/erix-station-portal@sha256:<digest>
+docker compose --env-file deploy/.env -f deploy/docker-compose.yml up -d
+
+# 形状 B —— 本地构建 tag（`:local` 引用）：构建后再起
 docker compose --env-file deploy/.env -f deploy/docker-compose.yml up -d --build
+
 docker compose --env-file deploy/.env -f deploy/docker-compose.yml ps
 ```
+
+形状 A 就是已文档化的发布→部署顺序（`docs/ops/ci-release.md` §2 第 4 步，它跑的是不带 `--build` 的
+`up -d`）；digest 从哪来、两种可接受的引用形状是什么，是那份文档的事，不是本手册的（见 §10）。
 
 `ps` 的输出是第一个"起来了没"的信号：`station-db` 与 `station-portal` 报 `healthy`，`station-edge` 报
 `running`。然后逐个面确认：
@@ -123,17 +135,30 @@ npm run db:migrate
 
 那就是 `node portal/src/cli.js migrate`（`package.json` 的 scripts）。**角色前提：** 迁移连接必须是平台
 数据库角色，不是超级用户。portal 容器已经把 `MIGRATE_DATABASE_URL` 指向那个角色
-（`deploy/docker-compose.yml:171`），而 `00-init.sh` / `bootstrap.sql` 把每张业务表与序列都重新指派给它。
-若你手工跑的是一条超级用户连接而非平台角色，这次运行会**失败**——这是实测行为，不是假设：
+（`deploy/docker-compose.yml:171`），而 `00-init.sh` / `bootstrap.sql` 把每张业务表与序列都重新指派给它。你手工拿一条**超级用户**连接去跑时，结果并不是一句
+"失败"——自 issue #280 起，runner 会按固定优先级解析迁移身份，并在碰任何 DDL 之前把身份修回来：
 
-- 你会看到什么：runner 在应用增量迁移前切换它的身份到平台角色，若切不过去就快速失败
-  （`portal/src/migrate.js` 的 `enterMigrationRole`，以及错误文本 `portal/src/migrate.js:102-109`）。底层的
-  数据库报错是 `ALTER SEQUENCE … OWNED BY` 被拒，因为序列与它的表属主不同，撞在迁移
-  `0016-transcript-append-seq.sql`（`deploy/migrations/README.md` 的"迁移身份"）。
-- 为什么超级用户会触发它：只设了 `DATABASE_URL`（没有 `MIGRATE_DATABASE_URL`）时，runner 回退到
-  `DATABASE_URL`，那是 bootstrap 超级用户，所以这条手工路径总是对不上 `bootstrap.sql` 刚设好的属主
-  （`deploy/migrations/README.md` 的"迁移身份"）。
-- 怎么改对：再跑之前，把 `MIGRATE_DATABASE_URL`（或 runner 读的 `PLATFORM_DB_USER`）指向平台角色。
+- **优先级**（`portal/src/migrate.js:64-71`）：显式点名的角色（注入的 `platformRole`，或
+  `PLATFORM_DB_USER`）> 迁移连接自己的用户 > 从库里量出的属主。与当前角色同名的候选项**按"没点名"
+  处理**并跳过，于是一条 bootstrap 超级用户连接会落到"量出的属主"那一档
+  （`portal/src/migrate.js:74-79`），在增量迁移循环之前发 `SET ROLE`。
+- **compose 路径**：连接本身就是平台角色 ⇒ 无副作用，连一条 `SET ROLE` 都不发
+  （`portal/src/migrate.js:96`）。
+- **手工拿超级用户连接跑**：被"量出的属主"那一档接住，本次运行仍以平台角色进行。别把这读成
+  "超级用户也没关系"：它能跑通，只因为 `bootstrap.sql` 已经把每个业务对象的属主改给了平台角色
+  ——那正是上一段在讲的事。
+- **点名的角色担不了**（比如 `PLATFORM_DB_USER` 指向一个本连接不属于它的角色）：快速失败，报错会点名
+  `MIGRATE_DATABASE_URL` 与两个角色（`portal/src/migrate.js:103`），不会硬着头继续磨。
+
+runner 为什么不肯"以连接者的身份继续跑"：这是 PostgreSQL 的硬约束，不是本项目的洁癖。
+`ALTER SEQUENCE … OWNED BY` 要求序列与表同属主，而 `CREATE SEQUENCE` 把新序列给当前连接角色；两者一撞，
+整个迁移死在 `0016-transcript-append-seq.sql`，
+报 `sequence must have same owner as table it is linked to`（`deploy/migrations/README.md:177`）。
+任何 `… OWNED BY` 形状的 DDL 都是同一回事——0016 只是它第一个咬人的地方——而快速失败的存在，
+正是为了不让运维去读那条 PG 内部报错（`portal/src/migrate.js:83`）。
+
+- 不管你在哪个分支上，改法都是一个：再跑之前，把 `MIGRATE_DATABASE_URL`（或 runner 读的
+  `PLATFORM_DB_USER`）指向平台角色。
 
 **迁移账本**是表 `schema_migrations`（列 `version` 与 `checksum`）。怎么看它：
 
@@ -169,8 +194,11 @@ healthcheck（`deploy/docker-compose.yml` 的 `station-portal` healthcheck）。
 docker exec -i station-portal node portal/src/cli.js bootstrap-admin --login <login> --password <temp>
 ```
 
-（形状出自 `deploy/README.md`。）它以 bootstrap 超级用户跑，创建第一个 active admin，并打印一个生成口令
-与一行 TOTP provisioning——当场抓住它们，只在那一刻显示。后续的人从管理台添加；今天的第二因素是 TOTP，
+（形状出自 `deploy/README.md`。）它创建第一个 active admin，然后打印两样必须当场抓住的东西——因为它们
+只在那一次显示：口令行——你没给 `--password` 时是 `generated password:`（CLI 现造一个一次性值，
+`portal/src/cli.js:266-271`），你给了则是 `password:`（`portal/src/cli.js:289`）——以及一行 TOTP
+provisioning URI（`portal/src/cli.js:295`）。重跑这条命令会停在 `已有 active admin`，除非你加
+`--allow-extra`（`portal/src/cli.js:260-262`）。后续的人从管理台添加；今天的第二因素是 TOTP，
 登录配邮件码（当前认证面见 `docs/env.md` §4.1）。
 
 管理台是一个独立的 host 与端口：`admin.<base>`，在边缘的 `adminsecure` 入口、端口 `9443`
@@ -240,7 +268,8 @@ bootstrap admin。写形态，不写具体用户名或 token 路径——token �
 - 空闲数据库负载的读法：`docs/ops/db-idle-load.md`。
 - 怎么看一张被修复的账本 / brick inspection：`docs/ops/ledger-brick-inspection.md`。
 - 全量的部署参数清单：`docs/env.md` §11。
-- 起停顺序与常见排障（那份仍欠的 runbook，issue §D6）：见 `docs/README.md`。
+- 起停顺序与常见排障：登在 `docs/README.md` 里那份仍欠的 runbook 条目 **§D6**（那条也列了它的职责
+  已被哪些活文档接管）。
 
 **这份手册有意不复制的东西**（好让真相留在一处）：
 
