@@ -31,7 +31,10 @@ const ADMIN = {
 const ADMIN_TOKEN = 'tok-1031d-admin';
 
 const SESSION_A = '10000000-0000-4000-8000-00000000000a';
-const SESSION_GONE = '10000000-0000-4000-8000-00000000000z';
+// issue #1086 评审必修⑤（nit1）：这里原先写的是 `…000z`（**不是合法 UUID**）⇒ 第二个请求实际被
+// `delegation.js:401` 的**形状非法**分支接住，名字里的「会话查不到」根本没覆盖到。
+// 换成一个形状合法、但**不在夹具 `chatSessions` 里**的 id ⇒ 真走到「查无会话」那条 404。
+const SESSION_GONE = '90000000-0000-4000-8000-0000000000ff';
 const PARENT_RUN = '20000000-0000-4000-8000-00000000000a';
 const RUN_NOT_IN_SESSION = '20000000-0000-4000-8000-00000000000b';
 const CHILD = 'sub-30000000-0000-4000-8000-00000000000c';
@@ -139,11 +142,11 @@ class FdePool extends FakePool {
   }
 }
 
-async function startServer({ runs } = {}) {
+async function startServer({ runs, pool } = {}) {
   const userspace = fs.mkdtempSync(path.join(os.tmpdir(), 'station-1031d-space-'));
   const config = baseConfig(userspace);
   const server = createServer({
-    pool: new FdePool({ runs }), config, docker: null, llmGateway: null,
+    pool: pool ?? new FdePool({ runs }), config, docker: null, llmGateway: null,
     log: { error: () => {}, warn: () => {}, log: () => {}, debug: () => {} },
   });
   await new Promise((res) => server.listen(0, '127.0.0.1', res));
@@ -199,6 +202,10 @@ test('#1031·委派·会话不存在（形状非法 / 会话查不到 → 404，
     }, { code: 'not_found', http: 404, enMsg: 'session not found', zhMsg: '会话不存在' });
     await twoLeg(s, {
       p: `/api/sessions/${SESSION_GONE}/delegates?runId=${PARENT_RUN}`, cookie: s.adminCookie, ct: null,
+    }, { code: 'not_found', http: 404, enMsg: 'session not found', zhMsg: '会话不存在' });
+    // 形状非法那条（nit1 补的回归锚）：与上面同文案，但走的是 `SESSION_ID_RE` 分支、不进 SQL。
+    await twoLeg(s, {
+      p: `/api/sessions/not-a-uuid-either/delegates?runId=${PARENT_RUN}`, cookie: s.adminCookie, ct: null,
     }, { code: 'not_found', http: 404, enMsg: 'session not found', zhMsg: '会话不存在' });
   } finally { await s.close(); }
 });
@@ -260,8 +267,12 @@ test('#1031·管理面·自助改密缺会话 id ⇒ 401 未认证（admin.js:11
 
 // ---------------------------------------------------------------------------
 // #1031 第 4 片·补漏：手搓错误对象（`new Error` + `err.code`/`err.httpStatus`）不走 AdminError 类，
-// `en` 必须自己挂。这两条 `last_admin` 是 provisioner / offboarding 抛的，由 `http.js` 的
-// `err.code === 'last_admin'` 分支重包成 HttpError（透传 `err.en`）。
+// `en` 必须自己挂。这两条 `last_admin` 是 provisioner / offboarding 抛的。
+// ⚠ 口径更正（#1086 必修⑤ nit2）：**只有 `provisioner.js` 那条走 `http.js` 的 `err.code === 'last_admin'`
+//   分支**（provision 是同步 HTTP 端点）；`offboarding.js` 那条是**异步下线队列**里抛的，
+//   它经 `saveFailure` 落 `fde_offboarding.last_error`，再由 `offboardingStatus` 的 DTO 原样返回，
+//   **不经过那个 HTTP 分支**（它的英文腿见必修②的 `errorEn`）。本用例只扫源码，不验透传；
+//   透传的真请求见文件末尾那条 provision 端点用例。
 // 少了 `err.en` 时：中文管理员看到英文原文（就是修之前的状态）。
 // ---------------------------------------------------------------------------
 
@@ -279,4 +290,138 @@ test('#1031 手搓 last_admin（provisioner / offboarding）自带中文 + en �
     assert.match(window, /err\.en = /, `${file} 的 last_admin 必须挂 err.en（否则中文管理员看英文）`);
     assert.match(window, new RegExp(enFragment), `${file} 的 last_admin 英文腿`);
   }
+});
+
+// ---------------------------------------------------------------------------
+// #1086 评审必修⑤（nit2）：上面那条只**扫源码文本**，扫不出「`http.js:3094` 有没有真把 `err.en`
+// 透下去」。这里打一条**真请求**：
+//   `POST /api/admin/fdes/alice/provision` 走 `onboardFde` 的**只读预判**
+//   （`provisioner.js:1133` → `git-credential.js#assertNotLastActiveAdminOnDeactivate`，抛带 `en` 的
+//   `GitCredentialError('last_admin')`）⇒ `http.js` 的 `err.code === 'last_admin'` 分支重包成
+//   `HttpError` 时必须把 `en` 带上。该预判在任何副作用（IPAM 分配、容器 INSERT）之前 ⇒ 不需要 docker。
+// 少了那行 `en: err.en` 时：`locale=en` 的管理员拿到中文（就是修之前的状态）。
+// ---------------------------------------------------------------------------
+
+/** provision 端点专用的最小夹具（只认 `onboardFde` 到预判之前那四条 SELECT）。 */
+const GIT_HOST_ID = 'b0000000-0000-4000-8000-00000000000b';
+const LAST_ADMIN_ZH = '这是最后一名 active 管理员，撤销/未配置凭据会把他移出 active admin 集合（管理台将无人可进）';
+const LAST_ADMIN_EN = 'this is the last active administrator, so removing its credential (which deactivates the account) would leave no one in the admin console';
+
+class ProvisionPool extends FakePool {
+  constructor() {
+    super({ users: [ADMIN] });
+    this.sessions.push({
+      id: 'ls-admin-provision', user_id: ADMIN.id, token_hash: auth.hashToken(ADMIN_TOKEN),
+      created_at: new Date(), expires_at: new Date(Date.now() + 86_400_000), last_seen_at: new Date(), revoked_at: null,
+    });
+  }
+
+  async query(sql, params = []) {
+    const s = sql.replace(/\s+/g, ' ').trim();
+    // `provisioner.js#onboardFde` 的用户查找。
+    if (s.startsWith('SELECT id, fde_name, login, status FROM users WHERE fde_name = $1')) {
+      return { rows: params[0] === ADMIN.fde_name
+        ? [{ id: ADMIN.id, fde_name: ADMIN.fde_name, login: ADMIN.login, status: 'active' }] : [] };
+    }
+    // git 主机：`per_fde_pat` 且已启用 ⇒ 下面要对齐凭据。
+    if (s.startsWith('SELECT id, provider, base_url, admin_key, mode, enabled FROM git_hosts WHERE id = $1')) {
+      return { rows: [{ id: params[0], provider: 'gitea', base_url: 'http://git.example.test/', admin_key: 'k', mode: 'per_fde_pat', enabled: true }] };
+    }
+    // 没有任何 git 账户（无 remote_login / token_ref）⇒ 会把 active admin 翻成 awaiting_credential。
+    if (s.startsWith('SELECT git_host_id, remote_login, token_ref FROM fde_git_accounts WHERE fde_id = $1')) {
+      return { rows: [] };
+    }
+    // `assertNotLastActiveAdminOnDeactivate` 的只读计数：唯一 active admin（others=0）⇒ 报 last_admin。
+    if (s.includes('::int AS others')) {
+      return { rows: [{ role: 'admin', status: 'active', others: 0 }] };
+    }
+    return super.query(sql, params);
+  }
+}
+
+test('#1086 真请求·provision 的 last_admin：http.js 重包时必须透传 err.en（:3094）', async () => {
+  const s = await startServer({ pool: new ProvisionPool() });
+  try {
+    await twoLeg(s, {
+      method: 'POST',
+      p: `/api/admin/fdes/${ADMIN.fde_name}/provision`,
+      cookie: s.adminCookie,
+      body: { git_host_id: GIT_HOST_ID },
+    }, {
+      code: 'last_admin', http: 409, enMsg: LAST_ADMIN_EN, zhMsg: LAST_ADMIN_ZH,
+    });
+    // details 不随 locale 变（透传口径与上片一致）。
+    const en = await hit(s.base, {
+      method: 'POST', p: `/api/admin/fdes/${ADMIN.fde_name}/provision`,
+      cookie: `${s.adminCookie}; locale=en`, body: { git_host_id: GIT_HOST_ID },
+    });
+    assert.equal(en.error.details.userId, ADMIN.id, 'details.userId 必须透传');
+    assert.equal(en.error.details.host, 'git.example.test', 'details.host 必须透传');
+  } finally { await s.close(); }
+});
+
+// ---------------------------------------------------------------------------
+// #1086 评审阻断项：`http.js` 的 provision 兜底以前把 `err.en` 丢掉 ⇒ `onboardFde` 里那些**已带
+// 英文对**的错误（`GitMintError` 等）在 `locale=en` 下只会出中文（英文管理员看中文 = 回归）。
+// 现在按 `last_admin` 分支同样式透传：码 / 状态 / message 一字不动，只多一条英文腿。
+// ---------------------------------------------------------------------------
+
+class MintFailurePool extends ProvisionPool {
+  async query(sql, params = []) {
+    const s = sql.replace(/\s+/g, ' ').trim();
+    // 让上面那四条 SELECT 落到「不需要 git 主机」的路径：用户查到，但 git 主机行缺失
+    // ⇒ `onboardFde` 抛 `git host does not exist`（不带 en，验缺 en 时行为不变）。
+    if (s.startsWith('SELECT id, provider, base_url, admin_key, mode, enabled FROM git_hosts WHERE id = $1')) {
+      return { rows: [] };
+    }
+    return super.query(sql, params);
+  }
+}
+
+test('#1086 真请求·provision 兜底（provision_failed）：有 en 就透传，没 en 照旧出中文', async () => {
+  const s = await startServer({ pool: new MintFailurePool() });
+  try {
+    // 没带 en 的普通失败：两腿同文案（行为与改前逐字相同）。
+    await twoLeg(s, {
+      method: 'POST',
+      p: `/api/admin/fdes/${ADMIN.fde_name}/provision`,
+      cookie: s.adminCookie,
+      body: { git_host_id: GIT_HOST_ID },
+    }, {
+      code: 'provision_failed', http: 500,
+      enMsg: 'git host does not exist', zhMsg: 'git host does not exist',
+    });
+  } finally { await s.close(); }
+});
+
+// 带 en 的抛点（本单的核心判据：Git 代铸失败）——`GitMintError` 在 `http.js` 没有专支，
+// 以前被包成 500 后 `en` 丢失。这里用真请求钉：`locale=en` ⇒ 英文，缺省 ⇒ 中文。
+class GitMintFailurePool extends ProvisionPool {
+  async query(sql, params = []) {
+    const s = sql.replace(/\s+/g, ' ').trim();
+    if (s.includes('::int AS others')) {
+      // 把「唯一 active admin」的预判改成抛一个**带 en 的** GitMintError（代铸失败的形状）。
+      const { GitMintError } = await import('../src/git-mint.js');
+      throw new GitMintError('git_host_request_failed', 'gitea API 请求失败（HTTP 502）', {
+        en: 'gitea API request failed (HTTP 502)',
+      });
+    }
+    return super.query(sql, params);
+  }
+}
+
+test('#1086 真请求·Git 代铸失败：英文管理员看到英文（不再是中文）', async () => {
+  const s = await startServer({ pool: new GitMintFailurePool() });
+  try {
+    await twoLeg(s, {
+      method: 'POST',
+      p: `/api/admin/fdes/${ADMIN.fde_name}/provision`,
+      cookie: s.adminCookie,
+      body: { git_host_id: GIT_HOST_ID },
+    }, {
+      code: 'provision_failed', http: 500,
+      enMsg: 'gitea API request failed (HTTP 502)',
+      zhMsg: 'gitea API 请求失败（HTTP 502）',
+    });
+  } finally { await s.close(); }
 });
