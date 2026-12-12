@@ -28,6 +28,7 @@ const WHITELIST = [
   'docs/design/runner-integration.md',
   'docs/design/fde-platform.md',
   'docs/design/deploy-contract.md',
+  'docs/design/topology.md',
 ];
 
 function runRepo() {
@@ -96,6 +97,11 @@ const GREEN_FILES = {
     '# English\n\n> **Language:** English · [简体中文](deploy-contract.zh.md)\n\nBody.\n',
   'docs/design/deploy-contract.zh.md':
     '# 中文\n\n> **语言：** [English](deploy-contract.md) · 简体中文\n\n正文。\n',
+  // docs(261212-08)：docs/design/topology.md 语言对——夹具跟着白名单走。
+  'docs/design/topology.md':
+    '# English\n\n> **Language:** English · [简体中文](topology.zh.md)\n\nBody.\n',
+  'docs/design/topology.zh.md':
+    '# 中文\n\n> **语言：** [English](topology.md) · 简体中文\n\n正文。\n',
 };
 
 /** @param {{ files?: Record<string, string> }} [spec] */

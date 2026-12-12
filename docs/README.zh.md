@@ -21,6 +21,7 @@
 | [`design/fde-platform.zh.md`](design/fde-platform.zh.md) | **[`design/fde-platform.md`](design/fde-platform.md) 的中文镜像** —— 同一文档的语言切换对（英文文件是权威版，本文为逐字中文镜像；英文侧按小节推进翻译，当前已覆盖到 §4） | ✅ |
 | [`design/fde-platform.md`](design/fde-platform.md) | **主规格**：拓扑、网络与隔离、访问控制、账号生命周期、端口分配、数据模型、事件流、LLM 接入、容器模板、部署、分期、决策 D1~D10 | ✅ |
 | [`design/topology.md`](design/topology.md) | **H-B 网络与访问拓扑定稿（单一事实来源）**：拓扑、IPAM、链路 L1–L10、路由模型、加固清单、连通矩阵、reconciler 职责、实测证据（决策者 2026-09，issue #5） | ✅ |
+| [`design/topology.zh.md`](design/topology.zh.md) | **[`design/topology.md`](design/topology.md) 的中文镜像** —— 同一文档的语言切换对（英文文件是权威版，本文为逐字中文镜像；英文侧按小节推进翻译，当前已覆盖到 §2.2） | ✅ |
 | [`design/principles.zh.md`](design/principles.zh.md) | **[`design/principles.md`](design/principles.md) 的中文镜像** —— 同一文档的语言切换对（英文文件是权威版，本文为逐字中文镜像） | ✅ |
 | [`design/principles.md`](design/principles.md) | **设计原理**：五条核心原理、规则对照、被否决方案、未决问题决策框架、实现者硬约束 | ✅ |
 | [`design/runner-integration.zh.md`](design/runner-integration.zh.md) | **[`design/runner-integration.md`](design/runner-integration.md) 的中文镜像** —— 同一文档的语言切换对（英文文件是权威版，本文为逐字中文镜像） | ✅ |

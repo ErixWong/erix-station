@@ -1,209 +1,211 @@
-# H-B 网络与访问拓扑（topology.md）
+# H-B Network & Access Topology (topology.md)
 
-> 状态：**定稿（决策者 2026-09 确认 H-B 方案）**
-> 依据：GitHub issue #5 的两条定稿评论——[评论 1「H-B 定稿」](https://github.com/ErixWong/erix-station/issues/5)（拓扑、网络/IP 分配、全链路、存储策略、决策记录）与[评论 2「实测证据 · 加固清单 · reconciler 职责 · 影响面」](https://github.com/ErixWong/erix-station/issues/5)（9 项实测证据、10 条加固清单、reconciler 职责、影响面与落地顺序）。两条评论均为决策者确认过的定稿，本文**只承载、不改变**其决策。
+> **Language:** English · [简体中文](topology.zh.md)
+
+> Status: **final (the decision-maker confirmed the H-B plan in 2026-09)**
+> Basis: the two final comments on GitHub issue #5 —— [comment 1 "H-B final"](https://github.com/ErixWong/erix-station/issues/5) (topology, networking/IP allocation, the full request chain, the storage strategy, the decision record) and [comment 2 "measured evidence · hardening checklist · reconciler duties · blast radius"](https://github.com/ErixWong/erix-station/issues/5) (9 items of measured evidence, 10 hardening items, reconciler duties, blast radius and landing order). Both comments are finals confirmed by the decision-maker; this document **only carries them and does not change** their decisions.
 >
-> **本文是 H-B 网络与访问拓扑的单一事实来源（single source of truth）**：拓扑结构、网络/IP 分配、全链路 L1–L10、路由模型、加固清单、连通矩阵、reconciler 职责、流式与存储策略、实测证据，一律以本文为准。
+> **This document is the single source of truth for the H-B network and access topology**: the topology structure, network/IP allocation, the full chains L1–L10, the routing model, the hardening checklist, the connectivity matrix, reconciler duties, the streaming and storage strategy, the measured evidence, all of it defers to this document.
 >
-> **与既有文档的关系（已对齐，2026-09-16 审计复核）**：规格 [`fde-platform.md`](fde-platform.md) §3/§5/§6.4/§10.3/§11/§12.3/§14、[`runner-integration.md`](runner-integration.md) §4/§10/§11、[`../env.md`](../env.md) §5/§6 均已按本文修订（旧 `edge`/`control` 拓扑、internal API 不经 Traefik、portal 不 publish、容器内放 LLM key 文件等旧描述已清）；如有残留冲突**以本文为准**。
+> **Relationship to the existing documents (aligned, re-checked by the 2026-09-16 audit)**: the specifications [`fde-platform.md`](fde-platform.md) §3/§5/§6.4/§10.3/§11/§12.3/§14, [`runner-integration.md`](runner-integration.md) §4/§10/§11 and [`../env.md`](../env.md) §5/§6 have all been revised to follow this document (the old descriptions are gone: the `edge`/`control` topology, the internal API bypassing Traefik, portal not published, an LLM key file placed inside the container); any leftover conflict **defers to this document**.
 >
-> **issue #117 phase 2 更新**：不改变 H-B 的网络信任边界；替换 2026-09 LLM 段「注入真实上游 key、per-provider 直发」为「注入 LiteLLM per-FDE virtual key、所有 FDE 共用 `llm-gateway` service」。本节仍留有实施前的流量实测记录，当前字段语义以 [`../data/model.md`](../data/model.md) §1.20 为准。
+> **issue #117 phase 2 update**: the H-B network trust boundaries are unchanged; it replaces the 2026-09 LLM section's "inject the real upstream key, per-provider direct dispatch" with "inject a LiteLLM per-FDE virtual key, all FDEs share the `llm-gateway` service". This section still keeps the pre-implementation traffic measurement records; the current field semantics follow [`../data/model.md`](../data/model.md) §1.20.
 
 ---
 
-## 1. 定稿决策 D-1 ~ D-10
+## 1. Final decisions D-1 ~ D-10
 
-| # | 决策 | 说明 |
+| # | Decision | Explanation |
 |---|---|---|
-| D-1 | **每 FDE 一条独立 `/29` 网络**，取消原 `control` 共享网络 | 隔离靠拓扑（无共享网络 + Docker 不转发跨 bridge 流量），不靠规则 |
-| D-2 | **Traefik 走 host 网络（零 docker 网络接入）** | 宿主天然是每座 bridge 的 `.1` 端点 → 可达所有 `/29`；避免 N 次接入（30 FDE = 31 张网卡，实测见 §10 证据 7） |
-| D-3 | **portal 走容器网络**（`backend`，与 station-db 同网）+ `publish 127.0.0.1:8080` | 仅宿主回环可达 → 不暴露给 LAN（保住不变式 2） |
-| D-4 | **FDE 容器零 LLM 凭据**：Traefik 按来源子网注入 `Authorization` | 见 §4-L7；比「虚拟 key 放容器」更强（实测可覆盖伪造头，§10 证据 8） |
-| D-5 | **internal API 经 Traefik**（`/api/internal/*` + 来源白名单 + per-container token） | 避免 portal 接入每条 FDE 网络 |
-| D-6 | **文件投递走 portal 直写宿主 bind mount**（`/srv/erix/users/<fde>/`） | 无需任何入站网络（详见 issue #7） |
-| D-7 | **流式**：单一合并点（agentd，250ms/2KB）+ 边界 flush；reasoning 粗粒度落库；工具结果阈值另存 | 见 §9 |
-| D-8 | **加固三件套**：`INPUT` + `DOCKER-USER` 两层防火墙规则 + `ipAllowList` + `aliasHeadersStrategy: delete`（原「仅 DOCKER-USER」经 §6.1 评审修正为两层） | 见 §6.1 |
-| D-9 | **reconciler 声明式收敛**（网络、路由、IP 漂移） | 见 §8 |
-| D-10 | **子网由 portal 管 IPAM**（DB 注册表，系统推荐、管理员可改） | 见 §3 |
+| D-1 | **one dedicated `/29` network per FDE**, the old shared `control` network is dropped | isolation comes from topology (no shared network + Docker does not forward traffic across bridges), not from rules |
+| D-2 | **Traefik runs on the host network (zero docker network attachments)** | the host is naturally the `.1` endpoint of every bridge → it can reach every `/29`; avoids N attachments (30 FDEs = 31 NICs, measured: see §10 evidence 7) |
+| D-3 | **portal runs on a container network** (`backend`, the same network as station-db) + `publish 127.0.0.1:8080` | reachable only from the host loopback → not exposed to the LAN (preserves invariant 2) |
+| D-4 | **FDE containers hold zero LLM credentials**: Traefik injects `Authorization` by source subnet | see §4-L7; stronger than "putting a virtual key in the container" (measured: it can override a forged header, §10 evidence 8) |
+| D-5 | **the internal API goes through Traefik** (`/api/internal/*` + a source allowlist + per-container tokens) | avoids attaching portal to every FDE network |
+| D-6 | **file delivery is portal writing straight into a host bind mount** (`/srv/erix/users/<fde>/`) | no inbound network needed at all (details in issue #7) |
+| D-7 | **streaming**: a single merge point (agentd, 250ms/2KB) + a flush at boundaries; reasoning is persisted at coarse granularity; tool results above the threshold are stored separately | see §9 |
+| D-8 | **the hardening trio**: the two-layer firewall rules `INPUT` + `DOCKER-USER`, plus `ipAllowList` + `aliasHeadersStrategy: delete` (the original "DOCKER-USER only" was corrected to two layers by the §6.1 review) | see §6.1 |
+| D-9 | **declarative convergence by the reconciler** (networks, routes, IP drift) | see §8 |
+| D-10 | **subnets are managed by portal's IPAM** (a DB registry, system-recommended, an administrator may change it) | see §3 |
 
 ---
 
-## 2. 网络清单与成员表
+## 2. Network inventory and member tables
 
-### 2.1 终态拓扑
+### 2.1 End state topology
 
 ```
 ┌──────────────────────────────────────────────────────────────────────┐
-│ 宿主：既是所有 bridge 的路由器（.1 端点），也是 ingress 的宿主栈         │
+│ Host: all-bridge router (.1-endpoint) + ingress-stack                │
 │                                                                      │
-│  Traefik（host 网络，独占 80/443，--api=false）                        │
-│    ├─ station.<base>        → http://127.0.0.1:8080 （portal，回环）   │
-│    ├─ *.fde.<base>          → http://10.200.<n>.2:<port>（预览）      │
-│    ├─ llm.<base>            → http://127.0.0.1:4100 （LiteLLM 数据面） │
-│    └─ /api/internal/*       → http://127.0.0.1:8080 （ipAllowList）    │
+│  Traefik(host-network, 80/443-only, --api=false)                     │
+│    ├─ station.<base>        → http://127.0.0.1:8080 (portal-loopback) │
+│    ├─ *.fde.<base>          → http://10.200.<n>.2:<port>(preview)    │
+│    ├─ llm.<base>            → http://127.0.0.1:4100 (LiteLLM data-plane) │
+│    └─ /api/internal/*       → http://127.0.0.1:8080 (ipAllowList)    │
 │                                                                      │
-│  backend 网络（172.30.0.0/24）：portal（publish 127.0.0.1:8080）+ station-db + station-docker-proxy + station-litellm（litellm profile）│
+│  backend network(172.30.0.0/24):portal(publish 127.0.0.1:8080)+ station-db + station-docker-proxy + station-litellm(litellm profile)│
 │                                                                      │
-│  fde-alice 10.200.1.0/29：alice 主容器(.2) + 她的自有服务(.3)…          │
-│  fde-bob   10.200.2.0/29：bob 主容器(.2) + …                          │
+│  fde-alice 10.200.1.0/29:alice main-container(.2) + her-own-services(.3)… │
+│  fde-bob   10.200.2.0/29:bob main-container(.2) + …                  │
 └──────────────────────────────────────────────────────────────────────┘
 ```
 
-### 2.2 组件 × 网络 × 地址表
+### 2.2 Component × network × address table
 
-| 组件 | 网络归属 | 对外暴露 |
+| Component | Network membership | External exposure |
 |---|---|---|
-| Traefik | **host** | 宿主 80/443（唯一 ingress） |
-| portal | `backend` | 仅 `127.0.0.1:8080`（回环） |
-| station-db | `backend` | 无（仅 portal 可达） |
-| `station-docker-proxy` | `backend` | 无（仅 portal 经 `tcp://station-docker-proxy:2375` 可达；`docker.sock` 唯一挂载点，自研 admission proxy，deploy-contract §5.1） |
-| `station-litellm` | `backend` | 数据面/管理面共用 `127.0.0.1:4100`（回环）；portal 通过 backend 网络访问管理 API |
-| FDE 容器 | **仅自己的 `/29`** | 无 publish（预览经 Traefik） |
-| ~~`edge` 网络~~ | **取消** | Traefik 在 host，不需要 |
-| ~~`control` 网络~~ | **取消** | 共享网络是横向越权的根因（issue #5 正文的证据），D-1 取消 |
+| Traefik | **host** | host 80/443 (the only ingress) |
+| portal | `backend` | only `127.0.0.1:8080` (loopback) |
+| station-db | `backend` | none (reachable only by portal) |
+| `station-docker-proxy` | `backend` | none (reachable only by portal via `tcp://station-docker-proxy:2375`; the single mount point of `docker.sock`, a self-built admission proxy, deploy-contract §5.1) |
+| `station-litellm` | `backend` | the data plane and the admin plane share `127.0.0.1:4100` (loopback); portal reaches the admin API over the backend network |
+| FDE containers | **only their own `/29`** | no publish (preview goes through Traefik) |
+| ~~`edge` network~~ | **dropped** | Traefik is on the host, so it is not needed |
+| ~~`control` network~~ | **dropped** | a shared network is the root cause of lateral privilege escalation (evidence in the body of issue #5), dropped by D-1 |
 
-### 2.3 三条网络一览
+### 2.3 The three networks at a glance
 
-| 网络 | 类型 | 成员 | 子网 |
+| Network | Type | Members | Subnet |
 |---|---|---|---|
-| host | 宿主网络栈 | Traefik（host 网络模式） | —（不占 docker 网络） |
-| `backend` | docker bridge（compose 管理，`subnet` 显式声明） | portal + station-db + station-docker-proxy + station-litellm（`litellm` profile opt-in） | **显式 `172.30.0.0/24`**（与 FDE 池 `10.200.0.0/16` / `10.201.0.0/16` 彻底隔离） |
-| `fde-<name>` | docker bridge（portal 经 Docker API 按 `--subnet` 显式创建） | 该 FDE 的主容器 + 其自有服务（db/redis/sidecar） | `10.200.<n>.0/29`（大 FDE 为 `10.201.<n>.0/28`，见 §3） |
+| host | host network stack | Traefik (host network mode) | — (occupies no docker network) |
+| `backend` | docker bridge (managed by compose, `subnet` explicitly declared) | portal + station-db + station-docker-proxy + station-litellm (`litellm` profile opt-in) | **explicit `172.30.0.0/24`** (fully isolated from the FDE pools `10.200.0.0/16` / `10.201.0.0/16`) |
+| `fde-<name>` | docker bridge (portal creates it explicitly via the Docker API with `--subnet`) | that FDE's main container + its own services (db/redis/sidecar) | `10.200.<n>.0/29` (a large FDE uses `10.201.<n>.0/28`, see §3) |
 
 ---
 
-## 3. 地址规划与 IPAM
+## 3. Address planning and IPAM
 
-| 项 | 取值 |
+| Item | Value |
 |---|---|
-| 默认池 | `default-address-pools: [{ base: "10.200.0.0/16", size: 29 }]` → **8192** 条 FDE 网络 |
-| 大 FDE 段 | 预留 `10.201.0.0/16`（`/28`，13 个容器位）给需要多个自有服务的 FDE |
-| `/28` 内分配 | `.1` 宿主网关 / `.2` FDE 主容器 / `.3–.14` FDE 自有服务与备用（12 位；可分配 `.2–.14` 共 13 位） |
-| `/29` 内分配 | `.1` 宿主网关 / `.2` FDE 主容器 / `.3` FDE 自有服务（db/redis/sidecar）/ `.4–.6` 备用（5 位） |
-| IPAM 归属 | **portal 管**：DB 表 `fde_networks`（见 [schema.sql](../data/schema.sql) / [model.md](../data/model.md) §1.17；`fde_id` 主键、`subnet`/`network_name` 唯一、`prefix_len ∈ {29,28}`、`pool ∈ {default,large}`、`state` allocated→active→released）；系统推荐下一块空闲，管理员可改；docker 用 `--subnet` 显式创建 |
-| 扩展 | Docker 不能改已有网络子网 → 扩容 = 重建网络（数据在 bind mount，容器是牲口） |
+| default pool | `default-address-pools: [{ base: "10.200.0.0/16", size: 29 }]` → **8192** FDE networks |
+| large FDE range | `10.201.0.0/16` is reserved (`/28`, 13 container slots) for FDEs that need several of their own services |
+| allocation within `/28` | `.1` host gateway / `.2` FDE main container / `.3–.14` FDE own services and spare (12 slots; assignable `.2–.14`, 13 in total) |
+| allocation within `/29` | `.1` host gateway / `.2` FDE main container / `.3` FDE own services (db/redis/sidecar) / `.4–.6` spare (5 slots) |
+| IPAM ownership | **portal manages it**: DB table `fde_networks` (see [schema.sql](../data/schema.sql) / [model.md](../data/model.md) §1.17; `fde_id` primary key, `subnet`/`network_name` unique, `prefix_len ∈ {29,28}`, `pool ∈ {default,large}`, `state` allocated→active→released); the system recommends the next free block and the administrator may change it; docker creates the network explicitly with `--subnet` |
+| extension | Docker cannot change the subnet of an existing network → scaling out = recreating the network (the data lives in the bind mount, containers are cattle) |
 
-> **保留地址与可分配范围**：`/29` = 8 位（`.0` 网络、`.1` 网关、`.7` 广播 → 可分配 `.2–.6` 共 **5** 位）；`/28` = 16 位（`.0` 网络、`.1` 网关、`.15` 广播 → 可分配 `.2–.14` 共 **13** 位）。**`10.200.0.0/16` 与 `10.201.0.0/16` 保留给 FDE 网络专用**；`backend`（`172.30.0.0/24`）与其它 compose/自动网络不得使用这两段。
+> **Reserved addresses and the assignable range**: `/29` = 8 addresses (`.0` network, `.1` gateway, `.7` broadcast → assignable `.2–.6`, **5** in total); `/28` = 16 addresses (`.0` network, `.1` gateway, `.15` broadcast → assignable `.2–.14`, **13** in total). **`10.200.0.0/16` and `10.201.0.0/16` are reserved for FDE networks only**; `backend` (`172.30.0.0/24`) and the other compose/automatic networks must not use these two ranges.
 
-> 注：H-B 下平台服务**不占用** FDE 子网地址，所以 `/29` 的 5 个容器位**全部留给 FDE 侧**（这正是选 `/29` 而非 `/30` 的理由：有些 FDE 要跑自己的 db/多服务）。
+> Note: under H-B the platform services **do not occupy** any FDE subnet address, so all 5 container slots of the `/29` are **left entirely to the FDE side** (this is exactly the reason for choosing `/29` rather than `/30`: some FDEs have to run their own db/multiple services).
 
-**portal 分配器语义**：
+**portal allocator semantics**:
 
-1. onboarding 时查 `fde_networks`，推荐下一块空闲子网（默认池 `/29`；管理员显式指定时从大 FDE 段取 `/28`）；
-2. 管理员可在推荐值基础上改（同池内换块、或显式提为 `/28`，见 §12 遗留项 2）；
-3. 写 `fde_networks` 与 `docker network create --subnet` 同属 reconciler 的 onboarding 编排（§8），DB 是注册表真相；
-4. offboarding 回收子网（`fde_networks.state` 流转），块可复用；
-5. 已建网络的子网不可改 → 「扩容 = 重建网络」：重建由 reconciler 执行，容器数据在 bind mount 不受影响（原理三）。
+1. at onboarding, query `fde_networks` and recommend the next free subnet (default pool `/29`; when the administrator explicitly asks for one, take a `/28` from the large FDE range);
+2. the administrator may change the recommended value (switch to another block within the same pool, or explicitly raise it to `/28`, see §12 leftover item 2);
+3. writing `fde_networks` and `docker network create --subnet` both belong to the reconciler's onboarding orchestration (§8), DB is the registry's source of truth;
+4. offboarding reclaims the subnet (`fde_networks.state` transitions), the block can be reused;
+5. the subnet of an already created network cannot be changed → "scaling out = recreating the network": the rebuild is executed by the reconciler, and the container data in the bind mount is unaffected (principle three).
 
 ---
 
-## 4. 全链路（L1–L10）
+## 4. End-to-end paths (L1–L10)
 
-### L1 用户 → portal
+### L1 user → portal
 
-`浏览器 https://station.<base>` → Traefik(host:443) → `127.0.0.1:8080` → portal。
-认证 = portal 自己的 **host-only session cookie `__Host-fde_session`**（`Secure`/`HttpOnly`/`SameSite=Lax`/`Path=/`、**无 `Domain`**；issue #6 后，取值细节以 [`../api/portal.md`](../api/portal.md) §2.5 为准）。SSE 回传需 `flushInterval`（§6 第 5/10 条）。
+`browser https://station.<base>` → Traefik(host:443) → `127.0.0.1:8080` → portal.
+Authentication = portal's own **host-only session cookie `__Host-fde_session`** (`Secure`/`HttpOnly`/`SameSite=Lax`/`Path=/`, **no `Domain`**; after issue #6, the value details defer to [`../api/portal.md`](../api/portal.md) §2.5). Sending SSE back requires `flushInterval` (§6 items 5/10).
 
-### L2 用户 → 预览
+### L2 user → preview
 
-`浏览器 https://<fde>-<tok>-<port>.fde.<base>` → Traefik → **forwardAuth**（`127.0.0.1:8080/api/forward-auth`，查 `port_allocations.hostname` + 按 token 哈希查 `preview_grants`，**不解析 cookie `sub`**；portal 自身会话校验才查 `login_sessions`）→ 200 后代理到 `http://10.200.<n>.2:<port>`。
-预览凭证 = **一次性 ticket（`?preview_ticket=`）换取的 host-only 预览 cookie `__Host-fde_preview`**，**绝不用 portal session cookie**（portal cookie 为 host-only、不会发到预览域，issue #6）。**这是唯一「用户直连容器」的链路**（iframe 内嵌 portal 页面）。执行顺序 / 失败语义 / 信任边界见 §5.2。
+`browser https://<fde>-<tok>-<port>.fde.<base>` → Traefik → **forwardAuth** (`127.0.0.1:8080/api/forward-auth`, look up `port_allocations.hostname` + look up `preview_grants` by the token's hash, **does not parse the cookie `sub`**; only portal's own session validation queries `login_sessions`) → after 200, proxy to `http://10.200.<n>.2:<port>`.
+Preview credential = **a host-only preview cookie `__Host-fde_preview` exchanged for a one-time ticket (`?preview_ticket=`)**, **never the portal session cookie** (the portal cookie is host-only and is not sent to the preview domain, issue #6). **This is the only "user direct connection to a container" path** (a portal page embedded in an iframe). Execution order / failure semantics / trust boundary: see §5.2.
 
-### L3 agentd → portal（internal API）
+### L3 agentd → portal (internal API)
 
 ```
-N 个 worker ──IPC──▶ agentd（唯一 HTTP 客户端、唯一持 token）
-                        │ https://station.<base>/api/internal/*（--add-host station.<base>:<网关IP>）
+All N workers ──IPC──▶ agentd (sole-HTTP-client, sole token-holder)
+                        │ https://station.<base>/api/internal/*(--add-host station.<base>:<gateway-IP>)
                         ▼
-                  Traefik:443 → ipAllowList(精确 CIDR，由 fde_networks 派生，§5.1) → 127.0.0.1:8080 → portal（Bearer 校验）
+                  Traefik:443 → ipAllowList(exact CIDR, derived from fde_networks, §5.1) → 127.0.0.1:8080 → portal (Bearer validation)
 ```
 
-- **物理通道只有一条**（agentd 聚合），worker 零凭据、零网络 IO
-- 逻辑上按 `run_id` 隔离：claim（长轮询）/ heartbeat（含租约续期）/ events（批量）/ rounds / usage / approvals（`checkpoint` 已随 #640 退役） / finish（端点契约见 [runner-integration.md](runner-integration.md) §4.2）
-- 断线：agentd 重连 + 未确认事件重传（at-least-once + `client_event_id` 幂等，见 issue #8）
-- **hosts 注入（创建 FDE 容器时，docker `--add-host` 或等价受控方式）**：`station.<base>` 与 `llm.<base>` 都映射到**该 FDE 的 bridge 网关 IP**（默认池 `10.200.<n>.1`；大 FDE `10.201.<n>.1`），**不走内网/公网 DNS**。开发期 `*.localhost` 变通对容器无效，必须同样注入（env.md §0/§1）
+- **there is only one physical channel** (aggregated by agentd), workers have zero credentials and zero network IO
+- logically isolated by `run_id`: claim (long polling) / heartbeat (incl. lease renewal) / events (batch) / rounds / usage / approvals (`checkpoint` retired along with #640) / finish (endpoint contract: see [runner-integration.md](runner-integration.md) §4.2)
+- disconnection: agentd reconnects + unacknowledged events are resent (at-least-once + `client_event_id` idempotency, see issue #8)
+- **hosts injection (when the FDE container is created, docker `--add-host` or an equivalent controlled way)**: `station.<base>` and `llm.<base>` both map to **that FDE's bridge gateway IP** (default pool `10.200.<n>.1`; large FDE `10.201.<n>.1`), **not via internal/public DNS**. The development-time `*.localhost` workaround does not work for containers and must be injected the same way (env.md §0/§1)
 
-### L4 用户 →「自己容器里的 agent」（对话）—— **不存在直连链路**
-
-```
-① 浏览器 POST /api/sessions/:id/messages → Traefik → portal
-② portal 同事务：messages(user) + runs(queued) + run_queue(pending) → 202
-③ agentd 经 L3 claim（原子认领 + 租约）→ fork worker
-④ worker 跑 runToolLoop
-⑤ 引擎回调 → IPC → agentd → L3 批量 events → portal 分配 seq 落库 → SSE → 浏览器
-```
-
-> 用户与 agent 之间**没有直连通道**，portal(+DB) 是汇合点。用户感知的「每个 agent」= 每个 session/run 的逻辑通道。
-
-### L5 停止
-
-`portal 写 cancel_requested_at` → agentd（下行 SSE / 心跳响应）→ IPC abort → worker `AbortController.abort()` → `termination.reason=aborted` → 事件回传。
-
-### L6 审批
-
-`worker 在 executeTool await` → IPC → agentd → L3 → portal 建审批单 → 用户浏览器（L1）决定 → portal 写库 → agentd（下行）→ worker 继续/拒绝；**超时 10min 由 portal 打 `expired`**（修 issue #10 的审计失真）。
-
-### L7 LLM 调用（**Traefik 注入 per-FDE virtual key**）
-
-> **当前实现（issue #117 phase 2）**：本节早期流量记录仅作历史背景；目前 Traefik 覆盖 `Authorization` 为该 FDE 的 LiteLLM virtual key，所有 FDE router 共用 `llm-gateway` service，LiteLLM 对 virtual key 强制模型白名单。上游 credential 由 LiteLLM 管理。详见 [`../data/model.md`](../data/model.md) §1.20。
+### L4 user → "the agent in their own container" (conversation) —— **no direct connection link exists**
 
 ```
-worker（零凭据，占位 key + endpoint=https://llm.<base>/v1；`llm.<base>` 经 L3 的 hosts 注入解析到本 FDE 网关 IP）
-  │ POST https://llm.<base>/v1/chat/completions（可带任意 Authorization）
+① browser POST /api/sessions/:id/messages → Traefik → portal
+② portal, same transaction: messages(user) + runs(queued) + run_queue(pending) → 202
+③ agentd claims via L3 (atomic claim + lease) → fork worker
+④ worker runs runToolLoop
+⑤ engine callback → IPC → agentd → L3 batch events → portal assigns seq and persists → SSE → browser
+```
+
+> There is **no direct connection channel** between the user and the agent; portal(+DB) is the rendezvous point. What the user perceives as "each agent" = a logical channel per session/run.
+
+### L5 stop
+
+`portal writes cancel_requested_at` → agentd (downstream SSE / heartbeat response) → IPC abort → worker `AbortController.abort()` → `termination.reason=aborted` → event sent back.
+
+### L6 approval
+
+`worker in executeTool await` → IPC → agentd → L3 → portal creates the approval ticket → user browser (L1) decides → portal writes to the DB → agentd (downstream) → worker continues/rejects; **the 10min timeout is marked `expired` by portal** (fixes the audit distortion of issue #10).
+
+### L7 LLM call (**Traefik injects a per-FDE virtual key**)
+
+> **Current implementation (issue #117 phase 2)**: the early traffic records in this section are historical background only; today Traefik overwrites `Authorization` with that FDE's LiteLLM virtual key, all FDE routers share the `llm-gateway` service, and LiteLLM enforces a model allowlist on the virtual key. The upstream credential is managed by LiteLLM. See [`../data/model.md`](../data/model.md) §1.20.
+
+```
+worker (zero credentials, placeholder key + endpoint=https://llm.<base>/v1; `llm.<base>` resolves via L3's hosts injection to this FDE's gateway IP)
+  │ POST https://llm.<base>/v1/chat/completions (may carry any Authorization)
   ▼
 Traefik(host:443)
-  ① router：Host(`llm.<base>`) && ClientIP(`<该 FDE 精确 subnet>`)   ← 身份来自网络来源，非自报；subnet 由 fde_networks 精确派生：默认池 `10.200.<n>.0/29`、大 FDE `10.201.<n>.0/28`（§5.1）
-  ② middleware：customRequestHeaders 覆盖 Authorization 为该 FDE 的 LiteLLM virtual key；LiteLLM 执行模型白名单
-  ③ service → 单一 `llm-gateway` service → LiteLLM（默认宿主回环 `http://127.0.0.1:4100`）；上游 credential 由 LiteLLM 管理
+  ① router: Host(`llm.<base>`) && ClientIP(`<this FDE's exact subnet>`)   ← identity comes from the network source, not self-reported; subnet is derived exactly from fde_networks: default pool `10.200.<n>.0/29`, large FDE `10.201.<n>.0/28` (§5.1)
+  ② middleware: customRequestHeaders overwrites Authorization with that FDE's LiteLLM virtual key; LiteLLM enforces the model allowlist
+  ③ service → single `llm-gateway` service → LiteLLM (default host loopback `http://127.0.0.1:4100`); upstream credential managed by LiteLLM
   ▼
-上游 provider（额度/模型白名单/用量由上游 key 自身承担）
+upstream provider (quota/model allowlist/usage borne by the upstream key itself)
 ```
 
-**实测**：A 子网拿到 alice 的 key、B 子网拿到 bob 的 key；两者主动带的 `Authorization: Bearer STOLEN-KEY` **被覆盖**；无匹配来源 **404**（§10 证据 8）。
-**配套**：`aliasHeadersStrategy: delete`（防头别名伪造，Traefik 自行警告过，§10 证据 9）、无兜底路由、流式 `flushInterval`（**2026-09-20 修订，issue #38**：LLM 段独立 `llm-routes.yml` mode 600；不再建 LiteLLM hub，admin 面约束随之移除）。
-**边界**：「不能直连外部 LLM」仍靠**安全团队网络层出口策略**（issue #3），Traefik 只负责平台允许的那条路。
+**Measured**: subnet A gets alice's key and subnet B gets bob's key; the `Authorization: Bearer STOLEN-KEY` both deliberately carried **is overwritten**; an unmatched source gets **404** (§10 evidence 8).
+**Supporting measures**: `aliasHeadersStrategy: delete` (prevents header-alias spoofing, Traefik itself warned about it, §10 evidence 9), no fallback route, streaming `flushInterval` (**2026-09-20 revision, issue #38**: the LLM part gets its own `llm-routes.yml` at mode 600; the LiteLLM hub is no longer built, and the admin-side constraint is removed along with it).
+**Boundary**: "no direct connection to an external LLM" still relies on **the security team's network-layer egress policy** (issue #3); Traefik is only responsible for the one path the platform allows.
 
-### L8 端口/路由发布与 IP 漂移
+### L8 port/route publication and IP drift
 
-建项目 → portal 同事务写 `port_allocations` + **route outbox** → reconciler 生成 Traefik 动态配置（**每 allocation 一条 router+service**，修 issue #9 的「单通配 service」缺陷，见 §5）→ file provider reload。
-容器重建（IP 变）→ reconciler 检测 → 重写后端 IP → reload。**这是 H-B 的唯一技术债**（后端用 IP 而非容器名），由 reconciler 兜住（§8）。
+Creating a project → portal writes `port_allocations` in the same transaction + **route outbox** → reconciler generates the Traefik dynamic config (**one router+service per allocation**, fixing the "single wildcard service" defect of issue #9, see §5) → file provider reload.
+Container rebuilt (IP changes) → reconciler detects it → rewrites the backend IP → reload. **This is H-B's only technical debt** (the backend uses an IP rather than the container name), held in place by reconciler (§8).
 
-### L9 数据库
+### L9 database
 
-`portal(backend) → station-db:5432`。其它组件**既无凭据也无网络路径**。
+`portal(backend) → station-db:5432`. Other components have **neither credentials nor a network path**.
 
-### L10 收紧（详见 §6 第 7 条）
+### L10 tightening (see §6 item 7 for details)
 
-允许：FDE 子网 → 宿主 :443；拒绝：FDE 子网 → 宿主其它端口（实测可达 gitea/mssql/portainer，必须拦，§10 证据 2 的反面与 §6 第 7 条）。
+Allow: FDE subnet → host :443; deny: FDE subnet → any other host port (measured reachable: gitea/mssql/portainer, must be blocked, the converse of §10 evidence 2 and §6 item 7).
 
 ---
 
-## 5. 路由模型
+## 5. Routing model
 
-> **issue #117 phase 2 实施口径**：LLM router 仍按 FDE 来源子网隔离并注入每 FDE 的 LiteLLM virtual key；所有 router 共用 `llm-gateway` data-plane service。2026-09-20 的「真实上游 key / per-provider service」描述为历史方案，当前 binding 字段见 [`../data/model.md`](../data/model.md) §1.20。
+> **issue #117 phase 2 implementation stance**: LLM routers are still isolated by FDE source subnet and inject each FDE's LiteLLM virtual key; all routers share the `llm-gateway` data-plane service. The 2026-09-20 description of "real upstream key / per-provider service" is a historical design; the current binding fields are in [`../data/model.md`](../data/model.md) §1.20.
 
-| 路由 | 规则 | middleware | service | 说明 |
+| route | rule | middleware | service | notes |
 |---|---|---|---|---|
 | portal | `Host(`station.<base>`)` | — | `http://127.0.0.1:8080` | L1 |
-| 预览（**每 allocation 一条 router + 一条 service**） | `Host(`<fde>-<tok>-<port>.fde.<base>`)` | `fde-auth`（forwardAuth）→ `strip-cookie`（放行后删 Cookie，预览凭证不透传上游，B2 实测） | `http://10.200.<n>.2:<port>` | **否决「单通配 service」**（issue #9）：单 service 无法表达 per-allocation 的后端地址与生命周期；每条 allocation 独立 router+service，由 route outbox + reconciler 生成（L8） |
-| LLM（**每 FDE 一条 router + 一条 headers middleware**；issue #117） | `Host(`llm.<base>`) && ClientIP(`<该 FDE 精确 subnet>`)` | `llm-key-<fde>`（注入该 FDE 的 LiteLLM virtual key） | `llm-gateway` → LiteLLM data plane | L7；路由按 active `fde_llm_bindings` 生成，发布到独立文件 `llm-routes.yml`（mode 0600，与 `routes.yml` 0644 拆分）；无 binding → 无路由（fail-closed）；身份来自网络来源，注入凭据并覆盖伪造头；subnet 由 `fde_networks` 精确派生（默认 `10.200.<n>.0/29`、大 FDE `10.201.<n>.0/28`，§5.1）；禁止无 ClientIP 条件的兜底路由（§6 第 3 条） |
-| internal | `PathPrefix(`/api/internal`)`（挂在 `station.<base>` 路由链上） | `internal-allow`（`ipAllowList`，从 `fde_networks` 精确派生，每 `subnet` 一条，§5.1） | `http://127.0.0.1:8080` | L3/L5；容器侧经 hosts 注入（`--add-host station.<base>:<网关IP>`；`llm.<base>` 同法，见 L3）访问 |
+| preview (**one router + one service per allocation**) | `Host(`<fde>-<tok>-<port>.fde.<base>`)` | `fde-auth` (forwardAuth) → `strip-cookie` (deletes the Cookie after the pass; preview credentials are not passed through to the upstream, measured in B2) | `http://10.200.<n>.2:<port>` | **rejects the "single wildcard service"** (issue #9): a single service cannot express the per-allocation backend address and lifecycle; each allocation gets its own router+service, generated by route outbox + reconciler (L8) |
+| LLM (**one router + one headers middleware per FDE**; issue #117) | `Host(`llm.<base>`) && ClientIP(`<this FDE's exact subnet>`)` | `llm-key-<fde>` (injects that FDE's LiteLLM virtual key) | `llm-gateway` → LiteLLM data plane | L7; routes are generated from the active `fde_llm_bindings` and published to a separate file `llm-routes.yml` (mode 0600, split from `routes.yml` 0644); no binding → no route (fail-closed); identity comes from the network source, the credential is injected and forged headers are overwritten; subnet is derived exactly from `fde_networks` (default `10.200.<n>.0/29`, large FDE `10.201.<n>.0/28`, §5.1); a fallback route without a ClientIP condition is forbidden (§6 item 3) |
+| internal | `PathPrefix(`/api/internal`)` (mounted on the `station.<base>` route chain) | `internal-allow` (`ipAllowList`, derived exactly from `fde_networks`, one entry per `subnet`, §5.1) | `http://127.0.0.1:8080` | L3/L5; accessed from the container side via hosts injection (`--add-host station.<base>:<gateway IP>`; `llm.<base>` the same way, see L3) |
 
-**公共约定**：
+**Shared conventions**:
 
-- **forwardAuth 指向 `127.0.0.1:8080`**（`http://127.0.0.1:8080/api/forward-auth`）——Traefik 在 host 网络，portal 发布在回环，forwardAuth 不再走容器网络寻址。
-- **Traefik 动态配置由 portal 写 file provider**：portal（经 reconciler，§8）生成全部动态路由文件，与 DB（`port_allocations` / route outbox / `fde_networks`）同源；「路由表里没有 = 不可达」这条性质必须成立。文件权限与职责分工见 §6 第 8 条。
-- **路由发布预算**：outbox reconciler 的 debounce/批量合并、临时文件校验后原子替换、失败保留上一版本、reload SLO（P95 < 2s）、最大路由数（30 FDE × N 端口）与批量 offboarding 见 §8。
-- LLM shared service（`llm-gateway`）的 `responseForwarding.flushInterval` 必须调小（≤100ms），否则 token 流被缓冲成整段（§6 第 5 条）。
-- **来源判定一律用 request remote address（不读 `X-Forwarded-For`）**：`ipAllowList`（internal 路由）与 `ClientIP`（LLM 路由）默认匹配 remote address；public entryPoint 不配 `forwardedHeaders.insecure`、中间件不配基于 XFF 的 `ipStrategy`。「容器直达 host Traefik、无中间代理」是「来源子网 = 身份」成立的安全前提，作为配置约束写死；**验收**：伪造/重复 `X-Forwarded-For` 不得影响来源判定（§10 证据 8 反向断言）。
+- **forwardAuth points at `127.0.0.1:8080`** (`http://127.0.0.1:8080/api/forward-auth`) —— Traefik is on the host network and portal is published on the loopback, so forwardAuth no longer resolves through the container network.
+- **Traefik's dynamic config is written by portal through the file provider**: portal (via reconciler, §8) generates all dynamic route files, sharing the same source as the DB (`port_allocations` / route outbox / `fde_networks`); the property "absent from the route table = unreachable" must hold. File permissions and the division of responsibilities: see §6 item 8.
+- **Route publication budget**: the outbox reconciler's debounce/batch merging, atomic replacement of temp files after validation, keeping the previous version on failure, the reload SLO (P95 < 2s), the maximum route count (30 FDE × N ports) and batch offboarding: see §8.
+- The LLM shared service (`llm-gateway`)'s `responseForwarding.flushInterval` must be set small (≤100ms), otherwise the token stream gets buffered into whole blocks (§6 item 5).
+- **Source determination always uses the request remote address (it does not read `X-Forwarded-For`)**: `ipAllowList` (the internal route) and `ClientIP` (the LLM route) match the remote address by default; the public entryPoint does not configure `forwardedHeaders.insecure`, and middleware does not configure an XFF-based `ipStrategy`. "container straight to the host Traefik, no intermediate proxy" is the security precondition for "source subnet = identity" to hold, and is hard-coded as a configuration constraint; **acceptance**: forged/duplicated `X-Forwarded-For` must not affect source determination (§10 evidence 8, reverse assertion).
 
-### 5.1 来源规则派生（唯一口径）
+### 5.1 Origin rules derived (the single source of truth)
 
-> **所有「按来源子网放行/判定」的规则共用同一条派生结果**：internal 路由 `ipAllowList`、LLM 路由 `ClientIP`、宿主 INPUT、DOCKER-USER——**禁止在任何文档/配置里把 `/16` 聚合池直接写进放行范围**。
+> **Every rule that "allows/decides by source subnet" shares one and the same derived result**: the internal route `ipAllowList`, the LLM route `ClientIP`, the host INPUT, DOCKER-USER——**no document or configuration may write the `/16` aggregate pool directly into the allow range**.
 
-派生规则：对 `fde_networks` 中 `state ∈ {allocated, active}` 的每一行，取其 `subnet`（精确 `/29` 或 `/28`）生成一条来源规则；上述四处**全部复用这一派生结果**。
+Derivation rule: for every row in `fde_networks` whose `state ∈ {allocated, active}`, take its `subnet` (an exact `/29` or `/28`) and generate one origin rule; all four places above **reuse this one derived result**.
 
-派生 SQL（portal/reconciler 每次全量生成时执行）：
+Derived SQL (executed by portal/reconciler on every full generation):
 
 ```sql
 SELECT subnet
@@ -212,232 +214,232 @@ WHERE state IN ('allocated', 'active')
 ORDER BY subnet;
 ```
 
-两个具体示例（假设 `fde_networks` 现有两行）：
+Two concrete examples (assuming `fde_networks` currently holds two rows):
 
-| `fde_id` | `subnet` | `pool` | 派生的来源规则 |
+| `fde_id` | `subnet` | `pool` | The derived origin rule |
 |---|---|---|---|
-| alice | `10.200.1.0/29` | `default` | `ipAllowList` 一条 `10.200.1.0/29`；LLM `ClientIP(`10.200.1.0/29`)`；INPUT/DOCKER-USER `-s 10.200.1.0/29` |
-| bob（大 FDE） | `10.201.7.0/28` | `large` | `ipAllowList` 一条 `10.201.7.0/28`；LLM `ClientIP(`10.201.7.0/28`)`；INPUT/DOCKER-USER `-s 10.201.7.0/28` |
+| alice | `10.200.1.0/29` | `default` | one `ipAllowList` entry `10.200.1.0/29`; LLM `ClientIP(`10.200.1.0/29`)`; INPUT/DOCKER-USER `-s 10.200.1.0/29` |
+| bob (a large FDE) | `10.201.7.0/28` | `large` | one `ipAllowList` entry `10.201.7.0/28`; LLM `ClientIP(`10.201.7.0/28`)`; INPUT/DOCKER-USER `-s 10.201.7.0/28` |
 
-> **池范围 ≠ 放行范围**：`10.200.0.0/16` 与 `10.201.0.0/16` 只是 `fde_networks.subnet` 的**取值池**（子网从这两段中切出），**不是**放行范围；放行范围恒为 `fde_networks` 中实际存在的精确 `subnet`。任何把 `/16` 直接写进 `sourceRange` / `ClientIP` / iptables 的配置都是 bug。
+> **Pool range ≠ allow range**: `10.200.0.0/16` and `10.201.0.0/16` are only the **value pool** of `fde_networks.subnet` (subnets are carved out of these two blocks); they are **not** the allow range, and the allow range is always the exact `subnet` that actually exists in `fde_networks`. Any configuration that writes `/16` directly into `sourceRange` / `ClientIP` / iptables is a bug.
 
-### 5.2 认证与授权链路执行顺序总表（四条链）
+### 5.2 Master table of the authentication/authorization chain execution order (four chains)
 
-> 本文与 [`../api/portal.md`](../api/portal.md) §2.5/§2.7/§2.8 的 cookie/ticket 口径**一致**：portal session cookie 与预览 cookie 均为 **host-only（`__Host-` 前缀、不设 `Domain`、`Secure`/`HttpOnly`/`SameSite=Lax`）**；预览访问走**一次性 ticket + host-only 预览 cookie**，**绝不使用 portal session cookie**（issue #6）。本表是执行顺序与失败语义的唯一落点，cookie/ticket 取值细节以 portal.md 为准。
+> This document is **consistent** with the cookie/ticket wording of [`../api/portal.md`](../api/portal.md) §2.5/§2.7/§2.8: the portal session cookie and the preview cookie are both **host-only (the `__Host-` prefix, no `Domain`, `Secure`/`HttpOnly`/`SameSite=Lax`)**; preview access goes through **a one-time ticket + a host-only preview cookie**, and **never uses the portal session cookie** (issue #6). This table is the single place of record for the execution order and the failure semantics; the cookie/ticket value details defer to portal.md.
 
-#### Traefik 中间件执行顺序（通用）
+#### Traefik middleware execution order (general)
 
-Traefik 求值顺序：**router 规则（含 `ClientIP`、`PathPrefix`）→ 中间件（按 `middlewares:` 声明顺序）→ service**。平台用到的中间件及**必须的先后**：
+Traefik evaluation order: **router rules (including `ClientIP`, `PathPrefix`) → middleware (in the `middlewares:` declaration order) → service**. The middleware the platform uses and **the mandatory ordering**:
 
-1. `redirect`（scheme http→https）——挂在 entryPoint 层，先于一切
-2. `ipAllowList`（来源白名单，internal 路由）——**必须在任何业务中间件之前**，先挡非白名单来源
-3. `forwardAuth`（身份 + 授权，预览路由 `fde-auth`）——在代理到上游**之前**执行
-4. `headers`（LLM 凭据注入，`llm-key-<fde>`）：在代理前覆盖为该 FDE 的 LiteLLM virtual key，由 LiteLLM 执行模型白名单
+1. `redirect` (scheme http→https)——mounted at the entryPoint layer, before everything
+2. `ipAllowList` (source allowlist, internal route)——**must come before any business middleware**, blocking non-allowlisted sources first
+3. `forwardAuth` (identity + authorization, preview route `fde-auth`)——executed **before** proxying to the upstream
+4. `headers` (LLM credential injection, `llm-key-<fde>`): before proxying, overwrite with this FDE's LiteLLM virtual key; LiteLLM enforces the model allowlist
 
-> `redirect`（scheme http→https）只挂在 **entryPoint 层**，不参与 router 中间件链，因此恒先于一切业务中间件。router 中间件链按需叠加：internal=`ipAllowList`；预览=`forwardAuth` → `strip-cookie`；LLM=`headers`。若将来同路由叠加多类，顺序恒为 `ipAllowList` → `forwardAuth` → `headers`。
+> `redirect` (scheme http→https) is mounted only at the **entryPoint layer**, does not join the router middleware chain, and is therefore always before every business middleware. The router middleware chain stacks as needed: internal=`ipAllowList`; preview=`forwardAuth` → `strip-cookie`; LLM=`headers`. If several kinds are ever stacked on the same route, the order is always `ipAllowList` → `forwardAuth` → `headers`.
 
-#### 四条链路总表
+#### Master table of the four chains
 
-| 链路 | 中间件/检查（按顺序） | 每层失败 → HTTP code | redirect? | 写审计? |
+| Chain | Middleware/checks (in order) | Failure at each layer → HTTP code | redirect? | Audit written? |
 |---|---|---|---|---|
-| **① 浏览器 → portal**（`station.<base>`） | TLS 终结 → Host 匹配 → portal 自身 session cookie 校验（按 `login_sessions.token_hash` 查库）→ 路由 handler | TLS/主机不匹配 → 连接失败 / `404`；session 无效 → `401 unauthorized`（JSON） | `401` 前端跳登录页 | portal 写登录/登出/关键动作 `audit_log`；Traefik access log 仅原始 |
-| **② 浏览器 → 预览**（`*.fde.<base>`） | TLS → Host 精确匹配（per-allocation router）→ `forwardAuth`（`fde-auth`，回调 `127.0.0.1:8080/api/forward-auth`）：①hostname 查 `port_allocations` ②state ③凭证（ticket 优先 / 预览 cookie）④exposure 判定 → service（容器 IP:port） | hostname 无 → `404`；state released → `403`；无凭证 → `403 forbidden（preview_ticket_required）`（**`public` exposure 例外：跳过凭证校验，仍须过 hostname/state**）；ticket 过期/无效 → `401`；ticket 已用/撤销/不匹配 → `403`；exposure 越权/用户禁用 → `403`；forwardAuth 自身 5xx/超时 → **deny-all** | `403`/`401`（凭证类）→ Traefik **原样透传** portal 的 JSON（`preview_ticket_required` / `preview_session_invalid` / `preview_session_expired`）；**portal 前端不拦这三个码**——预览只有「新标签页」一种形态（前端无 iframe 承载），重新签票的入口本来就在工作台面板的端口/进程面板上 ⇒ 用户回面板再点一次「打开」。**#997 裁决：不做弹出页引导页**（`Max-Age` 去掉后这条只在**真闲置满 TTL / 登出 / 端口释放**时发生，为一句指路话付 HTML + CORS 分流的代价不值） | forwardAuth **每次判定**（pass/fail）写 `audit_log` |
-| **③ 容器 → internal API**（`/api/internal/*`） | TLS（容器→Traefik）→ `Host(station) && PathPrefix(/api/internal)` + **`ipAllowList`（remote address，每 FDE 精确 subnet）** → service portal → portal Bearer 校验（`containers.runner_token_hash` 按代次比对）→ 归属校验（`run → session → user_id`）→ handler | 来源不在白名单 → `403`（Traefik）；Bearer 缺失/错 → `401 token_invalid`；吊销 → `401 token_revoked`；归属不符 → `403 run_ownership_mismatch`（或 `404`） | 否（容器不是浏览器，不 302） | portal 对关键动作（claim/心跳/吊销/越权）写 `audit_log` |
-| **④ LLM 数据面**（`llm.<base>`） | TLS（容器→Traefik）→ `Host(llm) && ClientIP(精确 subnet)`（身份=网络来源，无匹配来源 404）→ `headers`（`llm-key-<fde>` 注入并覆盖 `Authorization` 为该 FDE 的 LiteLLM virtual key）→ 共享 service `llm-gateway` → LiteLLM（上游 credential 与模型目录由 LiteLLM 管理） | 无匹配 ClientIP → `404`（无兜底路由）；无 active binding → 不生成路由（fail-closed）；TLS → 连接失败 | 否 | 不逐请求写 portal `audit_log`（量太大）；用量/成本走 `usage_ledger`，Traefik access log 原始 |
+| **① browser → portal** (`station.<base>`) | TLS termination → Host match → portal's own session cookie check (looked up in the DB by `login_sessions.token_hash`) → route handler | TLS/host mismatch → connection failure / `404`; invalid session → `401 unauthorized` (JSON) | on `401` the front-end jumps to the login page | portal writes `audit_log` for login/logout/key actions; the Traefik access log is raw only |
+| **② browser → preview** (`*.fde.<base>`) | TLS → exact Host match (per-allocation router) → `forwardAuth` (`fde-auth`, calling back `127.0.0.1:8080/api/forward-auth`): ①look up the hostname in `port_allocations` ②state ③credentials (ticket first / preview cookie) ④exposure decision → service (container IP:port) | no such hostname → `404`; state released → `403`; no credentials → `403 forbidden (preview_ticket_required)` (**`public` exposure exception: credential checks are skipped, but hostname/state must still pass**); ticket expired/invalid → `401`; ticket already used/revoked/mismatched → `403`; exposure over-privilege/user disabled → `403`; forwardAuth itself 5xx/timeout → **deny-all** | `403`/`401` (credential-class) → Traefik **passes portal's JSON through verbatim** (`preview_ticket_required` / `preview_session_invalid` / `preview_session_expired`); **the portal front-end does not intercept these three codes**——the preview has only one form, "a new tab" (the front-end has no iframe to host it), and the entry point for re-signing a ticket already sits on the workspace panel's port/process panel ⇒ the user goes back to the panel and clicks "open" once more. **#997 ruling: no popup guide page** (after `Max-Age` was removed this only happens on **genuine idle reaching the TTL / logout / port release**; paying HTML + CORS split for one sentence of directions is not worth it) | forwardAuth writes `audit_log` **on every decision** (pass/fail) |
+| **③ container → internal API** (`/api/internal/*`) | TLS (container→Traefik) → `Host(station) && PathPrefix(/api/internal)` + **`ipAllowList` (remote address, the exact subnet of each FDE)** → service portal → portal Bearer check (`containers.runner_token_hash` compared by generation) → ownership check (`run → session → user_id`) → handler | source not in the allowlist → `403` (Traefik); Bearer missing/wrong → `401 token_invalid`; revoked → `401 token_revoked`; ownership mismatch → `403 run_ownership_mismatch` (or `404`) | No (a container is not a browser, no 302) | portal writes `audit_log` for key actions (claim/heartbeat/revocation/over-privilege) |
+| **④ LLM data plane** (`llm.<base>`) | TLS (container→Traefik) → `Host(llm) && ClientIP(exact subnet)` (identity = network source, no matching source 404) → `headers` (`llm-key-<fde>` injected, overwriting `Authorization` with this FDE's LiteLLM virtual key) → shared service `llm-gateway` → LiteLLM (the upstream credential and model catalog are managed by LiteLLM) | no matching ClientIP → `404` (no fallback route); no active binding → no route generated (fail-closed); TLS → connection failure | No | does not write portal `audit_log` per request (volume too large); usage/cost goes through `usage_ledger`, the Traefik access log is raw |
 
-#### 失败语义与信任边界（写死）
+#### Failure semantics and trust boundary (hard-coded)
 
-- **forwardAuth 故障 → deny-all**：portal 5xx / 连接失败 / 超时时，Traefik `forwardAuth` 默认拒绝（请求**不到达**预览上游），**禁止任何 fail-open 配置**；可叠加 basic-auth 兜底（规格 §6.2，仅作 forwardAuth 挂掉时的降级，不是主机制）。
-- **`X-Forwarded-*` 信任边界**：
-  - public entryPoint **不配** `forwardedHeaders.insecure`（不信任客户端 `X-Forwarded-*`）。
-  - forwardAuth 中间件 **不配** `trustForwardHeader: true`（默认 false）→ Traefik 用真实 `Host`/`URI`/`Method` **覆盖** `X-Forwarded-Host`/`X-Forwarded-Uri`/`X-Forwarded-Method` 后再回调 portal——portal 只信 Traefik 覆盖后的值，客户端自报无法伪造。
-  - `ipAllowList` / `ClientIP` **不配**基于 XFF 的 `ipStrategy`（`depth`/`excludedIPs`）——来源判定只用 request remote address（§5）。
-  - `aliasHeadersStrategy: delete`（§6 第 2 条）——防 `X_FDE_Identity` 之类别名头绕过注入。
-  - **推论**：直接以浏览器访问 `https://station.<base>/api/forward-auth`（`Host=station.<base>`）会被 forwardAuth 以「hostname 无对应 allocation」拒为 `404`，无法冒用预览授权（§5 公共约定「forwardAuth 只被 Traefik 回调」由此成立）。
-- **审计归属**：portal `audit_log` 是审计真相；Traefik access log 是原始日志，不作审计依据（规格 §4 组件职责）。
+- **forwardAuth failure → deny-all**: when portal returns 5xx / connection failure / timeout, Traefik `forwardAuth` refuses by default (the request **does not reach** the preview upstream), **any fail-open configuration is forbidden**; basic-auth may be layered as a fallback (spec §6.2, only a degradation while forwardAuth is down, not the primary mechanism).
+- **`X-Forwarded-*` trust boundary**:
+  - the public entryPoint **does not configure** `forwardedHeaders.insecure` (client-supplied `X-Forwarded-*` is not trusted).
+  - the forwardAuth middleware **does not configure** `trustForwardHeader: true` (default false) → Traefik **overwrites** `X-Forwarded-Host`/`X-Forwarded-Uri`/`X-Forwarded-Method` with the real `Host`/`URI`/`Method` before calling portal back——portal only trusts the values Traefik overwrote, so a client's self-reported ones cannot be forged.
+  - `ipAllowList` / `ClientIP` **do not configure** an XFF-based `ipStrategy` (`depth`/`excludedIPs`)——source determination only uses the request remote address (§5).
+  - `aliasHeadersStrategy: delete` (§6 item 2)——keeps alias headers such as `X_FDE_Identity` from bypassing the injection.
+  - **Corollary**: visiting `https://station.<base>/api/forward-auth` directly with a browser (`Host=station.<base>`) is refused by forwardAuth as `404` because "no allocation matches this hostname", so preview authorization cannot be impersonated (this is what makes §5's shared convention "forwardAuth is only called back by Traefik" hold).
+- **Audit ownership**: portal `audit_log` is the source of truth for auditing; the Traefik access log is raw logging and is not an audit basis (spec §4 component responsibilities).
 
 ---
 
-## 6. 加固清单（10 条，必须全部配置）
+## 6. Hardening checklist (10 items, all 10 must be configured)
 
-| # | 项 | 配置 | 为什么 |
+| # | Item | Configuration | Why |
 |---|---|---|---|
-| 1 | Traefik 关闭管理面 | `--api=false`（dashboard/API 全关） | FDE 能访问 Traefik，开着就是跳板 |
-| 2 | **头别名防伪造** | `entryPoints.<name>.http.aliasHeadersStrategy: delete`（或 `reject`） | 实测警告：`X_FDE_Identity` 之类别名头可绕过注入（§10 证据 9）。**必须挂在 `http` 层级下**——写成 `entryPoints.<name>.aliasHeadersStrategy` 会错层 → Traefik 启动失败（fde-platform.md §6.4 注释） |
-| 3 | **禁止兜底路由** | 不写 `Host(llm.<base>)` 的通配路由（无 ClientIP 条件） | 实测：无匹配来源 404 = 默认拒绝，兜底等于开门 |
-| 4 | internal 路由来源白名单 | `/api/internal/*` 加 `ipAllowList`（从 `fde_networks` 精确派生，每 `subnet` 一条 `/29` 或 `/28`，§5.1） | internal API 走 ingress，必须限制来源（含大 FDE `/28` 段） |
-| 5 | 流式 | 共享 LiteLLM service（`llm-gateway`）`responseForwarding.flushInterval` 调小（≤100ms） | 否则 token 流被缓冲成整段 |
-| 6 | LiteLLM admin API 隔离 | 管理 API 与数据面共用 listener；宿主仅 loopback publish，portal 通过 backend 网络访问；master key 只由 portal 配置 | FDE 只能经 Traefik 的受限数据面访问，不可直达管理 API |
-| 7 | **容器 → 宿主服务收紧（分层）** | INPUT（宿主本地服务）+ DOCKER-USER（转发/publish）两层，见 §6.1 | **实测**：FDE 容器可达宿主 `gitea:3000`/`mssql:1433`/`portainer:9000`（所有方案共同缺口）；原「只写 DOCKER-USER」不成立（§6.1） |
-| 8 | Traefik 动态配置含 per-FDE LiteLLM virtual key（`llm-routes.yml`，独立文件 mode 600） | 宿主文件权限 **600**，仅 portal 可写、Traefik 只读 | 凭据集中点，必须锁死 |
-| 9 | per-container token | 仅存哈希 + `generation/revoked_at`；原文只注入容器 env、portal 不存明文；容器重建/离职原子吊销 | 见 issue #12；边界与残余风险见 §6.2 |
-| 10 | SSE 与长轮询超时 | 路由 read/write timeout ≥ 5min；SSE 禁缓冲 | claim 长轮询与 SSE 都用长连接 |
+| 1 | Traefik management plane off | `--api=false` (dashboard/API all off) | FDE can reach Traefik; leaving it open makes it a pivot |
+| 2 | **Header alias anti-spoofing** | `entryPoints.<name>.http.aliasHeadersStrategy: delete` (or `reject`) | Measured warning: alias headers such as `X_FDE_Identity` can bypass injection (§10 evidence 9). **Must be attached under the `http` level** — writing `entryPoints.<name>.aliasHeadersStrategy` mislevels it → Traefik fails to start (fde-platform.md §6.4 comment) |
+| 3 | **No fallback route** | Do not write a wildcard route for `Host(llm.<base>)` (no ClientIP condition) | Measured: unmatched source 404 = default-deny; a fallback equals leaving the door open |
+| 4 | internal route source allowlist | `/api/internal/*` adds an `ipAllowList` (derived exactly from `fde_networks`, one `/29` or `/28` per `subnet`, §5.1) | internal API goes through ingress, sources must be restricted (includes large-FDE `/28` ranges) |
+| 5 | Streaming | Shared LiteLLM service (`llm-gateway`) `responseForwarding.flushInterval` reduced (≤100ms) | Otherwise the token stream is buffered into one block |
+| 6 | LiteLLM admin API isolation | The admin API and the data plane share a listener; the host publishes on loopback only, portal accesses it via the backend network; the master key is configured only by portal | FDE can only access via Traefik's restricted data plane, not the admin API directly |
+| 7 | **Container → host-service tightening (layered)** | INPUT (host-local services) + DOCKER-USER (forward/publish), two layers, see §6.1 | **Measured**: FDE containers can reach host `gitea:3000`/`mssql:1433`/`portainer:9000` (a gap common to all proposals); the original "write only DOCKER-USER" does not hold (§6.1) |
+| 8 | Traefik dynamic config includes per-FDE LiteLLM virtual key (`llm-routes.yml`, standalone file mode 600) | Host file permission **600**, writable only by portal, read-only for Traefik | Central point of credentials, must be locked down |
+| 9 | per-container token | Store only the hash + `generation/revoked_at`; the plaintext is injected only into the container env, portal stores no plaintext; atomic revocation on container rebuild/departure | See issue #12; boundary and residual risks see §6.2 |
+| 10 | SSE and long-polling timeout | Route read/write timeout ≥ 5min; SSE disables buffering | claim long-polling and SSE both use long connections |
 
-### 6.1 分层防火墙模型（容器 → 宿主收紧：INPUT + DOCKER-USER）
+### 6.1 Layered firewall model (container → host tightening: INPUT + DOCKER-USER)
 
-> **评审修正**：原第 7 条「只写 `DOCKER-USER`」不成立——`DOCKER-USER` 在 FORWARD 链，而**容器访问宿主本地服务走 INPUT**；publish 端口在 PREROUTING 已 DNAT（到 FORWARD 时目的地址已被改写，`-d <宿主IP>` 匹配不到）。故改为两层，规则由 `fde_networks` 的**精确 CIDR** 生成（每 `subnet` 一条，含 `/28`，§5.1），**不硬编码单一池**；`10.200.0.0/16` 与 `10.201.0.0/16` 仅为取值池（**池范围 ≠ 放行范围**）。
+> **Review correction**: the original item 7 "write only `DOCKER-USER`" does not hold — `DOCKER-USER` is in the FORWARD chain, whereas **container access to host-local services goes through INPUT**; publish ports are already DNAT-ed at PREROUTING (by the time at FORWARD the destination address has been rewritten, `-d <the host IP address>` won't match). Hence changed to two layers, rules generated from the **exact CIDR** of `fde_networks` (one per `subnet`, including `/28`, §5.1), **no hard-coded single pool**; `10.200.0.0/16` and `10.201.0.0/16` are merely allocation pools (**pool range ≠ allowed range**).
 
-**① INPUT 链（宿主本地服务）**：
+**① INPUT chain (host-local services)**:
 
 ```
 -A INPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
--A INPUT -s <FDE CIDR> -p tcp --dport 443 -j ACCEPT   # Traefik（host 网络）
--A INPUT -s <FDE CIDR> -j DROP                         # 其它宿主本地端口
+-A INPUT -s <FDE CIDR> -p tcp --dport 443 -j ACCEPT   # Traefik (host network)
+-A INPUT -s <FDE CIDR> -j DROP                         # other host-local ports
 ```
 
-（等价可用 `-i br-fde-*` 接口匹配；`-s <CIDR>` 更精确、天然覆盖 `/28` 与两池。）
+(Equivalently, match by interface `-i br-fde-*`; `-s <CIDR>` is more precise and naturally covers `/28` and both pools.)
 
-**② DOCKER-USER 链（转发与 publish）**：
+**② DOCKER-USER chain (forward and publish)**:
 
 ```
 -A DOCKER-USER -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
 -A DOCKER-USER -s <FDE CIDR> -m conntrack --ctstate DNAT -j DROP
 ```
 
-- **不得阻断容器出网 NAT 与 DNS**：容器出网（MASQUERADE）与跨 bridge 转发由 Docker 自身规则 / DOCKER-ISOLATION 处理；上面的规则只额外收紧 FDE 子网的 publish/DNAT 路径，默认策略保持 RETURN（落回 Docker 规则）。容器 DNS 是 netns 内 `127.0.0.11`（Docker 内嵌 DNS），**不经宿主 INPUT**；若容器显式改用外部 resolver（如网关 `.1` 或公网 DNS），需在 INPUT 放行对应 UDP/TCP 53（否则保持 `127.0.0.11` 默认）。
-- **规则持久化**：INPUT 不被 Docker 管理；DOCKER-USER 在 docker daemon 重启时重建并清空自定义规则。两者都需在 host 重启 / daemon reload 后重新应用（systemd unit `After=docker.service` 或 portal reconciler 启动钩子，从 `fde_networks` 全量生成）。
+- **Do not block container egress NAT and DNS**: container egress (MASQUERADE) and cross-bridge forwarding are handled by Docker's own rules / DOCKER-ISOLATION; the rules above only additionally tighten the FDE subnet's publish/DNAT path, and the default policy stays RETURN (falling back to Docker's rules). Container DNS is `127.0.0.11` inside the netns (Docker embedded DNS), and **does not go through host INPUT**; if a container explicitly switches to an external resolver (e.g. the gateway `.1` or public DNS), the corresponding UDP/TCP 53 must be allowed in INPUT (otherwise keep the `127.0.0.11` default).
+- **Rule persistence**: INPUT is not managed by Docker; DOCKER-USER is rebuilt and its custom rules cleared when the docker daemon restarts. Both must be re-applied after host reboot / daemon reload (a systemd unit with `After=docker.service`, or a portal reconciler startup hook, generating the full set from `fde_networks`).
 
-**验收矩阵（目标环境实测，逐项打勾）**：
+**Acceptance matrix (measured in the target environment, checked off item by item)**:
 
-| 用例 | 期望 |
+| Case | Expectation |
 |---|---|
-| FDE → 宿主 `:443`（Traefik） | ✅ 通 |
-| FDE → 宿主 `:8080` / `:4000`（portal / LLM 网关数据面回环） | ❌ 拒 |
-| FDE → 宿主 publish `gitea:3000` / `mssql:1433` / `portainer:9000` | ❌ 拒 |
-| FDE → 互联网 HTTPS | 按安全团队出口策略（issue #3） |
-| FDE → DNS | ✅（netns `127.0.0.11`） |
-| FDE A → FDE B | ❌（DOCKER-ISOLATION） |
+| FDE → host `:443` (Traefik) | ✅ allowed |
+| FDE → host `:8080` / `:4000` (portal / LLM gateway data-plane loopback) | ❌ denied |
+| FDE → host publish `gitea:3000` / `mssql:1433` / `portainer:9000` | ❌ denied |
+| FDE → internet HTTPS | per the security team's egress policy (issue #3) |
+| FDE → DNS | ✅ (netns `127.0.0.11`) |
+| FDE A → FDE B | ❌ (DOCKER-ISOLATION) |
 
-### 6.2 容器内 token 边界与残余风险
+### 6.2 In-container token boundary and residual risks
 
-- **UID 策略**：agentd 与 worker 用**不同 UID**（优先）；agentd 是唯一持 token 的进程，worker 以低权限 UID 运行、`fork` 时从 env 剔除 token。同 UID 时（如镜像只有单用户），边界退化为「仅进程约定」——残余风险靠最小 capability + 禁 ptrace 缓解（详见 [runner-integration.md](runner-integration.md) §3/§11）。
-- **`/proc/<pid>/environ` 可读性**：同 UID 下任何进程可读同 UID 进程的 `/proc/<pid>/environ`（含注入 token 的 env）——这是「同 UID 时进程约定不可靠」的根因；不同 UID 下 Linux 默认权限阻断跨 UID 读取。
-- **禁止 ptrace、最小 capability**：容器模板不授 `CAP_SYS_PTRACE`（禁 ptrace 读他进程内存/env），capability 只授运行所需最小集（不授 `NET_ADMIN`/`SYS_ADMIN`）；seccomp/AppArmor 默认 profile 保持。
-- **残余风险声明（接受）**：FDE 拥有自己容器的 root（或等价权限）→ **接受「FDE 可破坏自己的平台状态」**——可伪造自己的事件/usage/终态（例如绕过 agentd 直连 portal 出示自己 token 编数据）。**跨 FDE 由归属校验挡住**（portal 用 token 解出 `container_id`/`user_id`，所有 `:run_id` 资源校验归属，防跨容器伪造 run_id）；FDE 不能影响他人，也不能越权读 DB / LLM 凭据。
-- **bind mount 写边界**：portal 原子写 `/srv/erix/users/<fde>/` 下**平台生成的文件**（模板 / AGENTS.md / `.erix/ports.json`——tmp+rename 原子写，容器只读到完整文件）；`~/projects`、`~/cache` 等**允许 FDE 修改**（那是他的工作区，平台不代管内容；v0.1.x 此处还列 `~/worktrees`，D8 修订后 agentd 不再创建 ⇒ [`fde-platform.md`](fde-platform.md) 附录 A.1）。
+- **UID policy**: agentd and worker use **different UIDs** (preferred); agentd is the only process holding the token, worker runs with a low-privilege UID and strips the token from env on `fork`. When they share a UID (e.g. the image has only a single user), the boundary degrades to "process convention only" — the residual risk is mitigated by minimal capability + no ptrace (see [runner-integration.md](runner-integration.md) §3/§11).
+- **`/proc/<pid>/environ` readability**: under the same UID, any process can read another same-UID process's `/proc/<pid>/environ` (including the env with the injected token) — this is the root cause of "process convention is unreliable under the same UID"; under different UIDs, Linux default permissions block cross-UID reads.
+- **No ptrace, minimal capability**: the container template does not grant `CAP_SYS_PTRACE` (no ptrace reading other processes' memory/env), capability grants only the minimal set needed to run (no `NET_ADMIN`/`SYS_ADMIN`); seccomp/AppArmor default profiles kept.
+- **Residual risk statement (accepted)**: the FDE owns root of its own container (or equivalent privilege) → **accept that "the FDE can corrupt its own platform state"** — it can forge its own events/usage/end state (e.g. bypass agentd, connect to portal directly, present its own token and fabricate data). **Cross-FDE is blocked by ownership checks** (portal resolves `container_id`/`user_id` from the token, all `:run_id` resources check ownership, preventing cross-container run_id forgery); an FDE cannot affect others, nor read DB / LLM credentials out of privilege.
+- **bind mount write boundary**: portal atomically writes the **platform-generated files** under `/srv/erix/users/<fde>/` (templates / AGENTS.md / `.erix/ports.json` — atomic write via tmp+rename, the container only ever reads complete files); `~/projects`, `~/cache` and the like **are allowed to be modified by the FDE** (that is his workspace, the platform does not manage its contents; v0.1.x also listed `~/worktrees` here, after the D8 revision agentd no longer creates it ⇒ [`fde-platform.md`](fde-platform.md) Appendix A.1).
 
 ---
 
-## 7. 连通矩阵（终态）
+## 7. Connectivity matrix (end state)
 
-| 源 → 目标 | 结果 | 保证 |
+| Source → target | Result | Guarantee |
 |---|---|---|
-| FDE A → FDE B（任意端口） | 禁止 | 无共享网络 + 宿主不转发 |
-| FDE → station-db | 禁止 | 无网络路径 + 无凭据 |
-| FDE → 宿主 :443（Traefik） | 允许 | INPUT（443 放行）+ DOCKER-USER（其它宿主端口拒绝，§6.1）——`ipAllowList` 仅用于 ③ internal API 行，不参与本行 |
-| FDE → 宿主其它端口 | 禁止 | INPUT + DOCKER-USER（分层，§6.1） |
-| 浏览器 → `station.<base>` / `*.fde.<base>` | 允许 | Traefik 路由 + forwardAuth |
-| portal → station-db | 允许 | `backend` 网络 |
-| 用户 → agent（直连） | **不存在** | 经 portal 汇合 |
+| FDE A → FDE B (any port) | denied | no shared network + host does not forward |
+| FDE → station-db | denied | no network path + no credentials |
+| FDE → host :443 (Traefik) | allowed | INPUT (443 allowed) + DOCKER-USER (other host ports denied, §6.1) — `ipAllowList` is used only in the ③ internal API row, not in this row |
+| FDE → host other ports | denied | INPUT + DOCKER-USER (layered, §6.1) |
+| browser → `station.<base>` / `*.fde.<base>` | allowed | Traefik routing + forwardAuth |
+| portal → station-db | allowed | `backend` network |
+| user → agent (direct) | **does not exist** | converged through portal |
 
 ---
 
-## 8. reconciler 职责（声明式收敛）
+## 8. reconciler responsibilities (declarative convergence)
 
-> 接入/网络/路由都是「编排状态」，不进 compose 声明；容器 restart 保留、**recreate 会丢** → 必须有 reconciler。
+> attach/networking/routing are all "orchestration state" and do not enter the compose declaration; they survive container restart but **are lost on recreate** → a reconciler is mandatory.
 
-| 时机 | 动作 |
+| when | action |
 |---|---|
-| **onboarding** | 分配子网（DB）→ **建网络前经 Docker API 校验子网与既有网络 / `fde_networks` 无重叠** → 建 `fde-<name>` 网络（`--subnet`）→ 起容器 → 写 ports 路由 + LLM 路由（**2026-09-20 修订，issue #38**：仅当已配 `fde_llm_bindings`（含 api_key），否则无 LLM 路由、fail-closed）→ 写模板/AGENTS.md（bind mount）；LLM binding 由 admin API 维护，**不在 onboarding 建** |
-| **offboarding** | **吊销 token + 吊销 LLM binding（`revokeFdeLlmConfigTx`，同事务；2026-09-20 修订，issue #38）→ 释放子网（同事务）** → 停容器 → 删路由（含 LLM 段收敛）→ 删网络（审计 #34 F-B：token 必须先于资源删除失效，且与「离开 desired」同事务——否则 DB 写失败窗口内旧 token 仍有效，或被 reconcile 复活） |
-| **portal/Traefik 启动** | 从 DB 全量重建缺失状态（幂等）：路由文件、内部端点、网络记录对账 |
-| **定时对账** | DB ↔ docker（容器/网络/IP）↔ Traefik 路由 ↔ `fde_networks` 四向一致；漂移即修 + 告警 |
-| **容器重建后** | 检测 IP 变化 → 重写该 FDE 的预览路由与 LLM 路由（LLM 段在 `llm-routes.yml`，**2026-09-20 修订，issue #38**：按 binding 生成、含上游 key 明文 0600；H-B 的唯一技术债 L8，由本行兜住） |
+| **onboarding** | allocate the subnet (DB) → **before creating the network, verify via the Docker API that the subnet does not overlap existing networks / `fde_networks`** → create the `fde-<name>` network (`--subnet`) → start the container → write ports routes + LLM routes (**2026-09-20 revision, issue #38**: only when `fde_llm_bindings` is configured (incl. api_key), otherwise there is no LLM route, fail-closed) → write templates/AGENTS.md (bind mount); the LLM binding is maintained by the admin API, **not created in onboarding** |
+| **offboarding** | **revoke the token + revoke the LLM binding (`revokeFdeLlmConfigTx`, same transaction; 2026-09-20 revision, issue #38) → release the subnet (same transaction)** → stop the container → delete routes (incl. convergence of the LLM segment) → delete the network (audit #34 F-B: the token must stop being valid before resources are deleted, and that must happen in the same transaction as "leaving desired" — otherwise, inside the window of a failed DB write the old token is still valid, or gets revived by reconcile) |
+| **portal/Traefik startup** | rebuild the missing state in full from the DB (idempotent): reconcile route files, internal endpoints, network records |
+| **periodic reconciliation** | DB ↔ docker (containers/networks/IP) ↔ Traefik routes ↔ `fde_networks` four-way consistency; drift is repaired immediately + alert |
+| **after container recreation** | detect the IP change → rewrite this FDE's preview routes and LLM routes (the LLM segment lives in `llm-routes.yml`, **2026-09-20 revision, issue #38**: generated per binding, holds the upstream key in cleartext with mode 0600; L8, the one piece of technical debt of H-B, is covered by this row) |
 
-**路由发布预算与收敛机制**（outbox reconciler，配合 §5）：
+**Route publish budget and convergence mechanism** (outbox reconciler, together with §5):
 
-- **debounce/批量合并**：outbox 到达后按短窗口（如 200ms）聚合同批 revision，一次生成整份 Traefik 动态配置（而非逐 allocation 写文件/reload）。
-- **临时文件校验后原子替换**：生成到临时文件 → Traefik 配置 schema 校验（或 dry-check）→ `mv` 原子替换 → reload。**失败保留上一版本文件**（不回滚到空/半截）；`attempts < max` 时退回 `pending` 退避重试，`attempts` 耗尽（≥5 ⚠️）才置 `failed`（人工介入终态）+ 告警（状态机与 schema.sql / model.md §2.5 一致）。
-- **reload SLO**：P95 < 2s（从 outbox 落库到 Traefik 生效；目标环境实测）。批量合并不逐条 reload 是达标前提。
-- **预期最大路由数**：30 FDE × 每 FDE 端口数（每项目 1 个项目级端口 + 块内 7 个 run 级，§8.2）→ 数百条 router+service；file provider 单文件承载无压力，reload 频率受 debounce 控制。
-- **批量 offboarding**：N 个 FDE 同时 offboard 时，reconciler 合并为一次生成 + 一次 reload（tombstone 批量处理），不逐 FDE reload。
-
----
-
-## 9. 流式与存储策略
-
-**合并（避免打爆 DB）**：worker 只做累积与**边界 flush**（`tool_use`/`tool_result`/`round_end`/`judge`/`run_end` 前必须 flush，否则 UI 顺序错乱）；agentd 是**唯一时间窗口**（250ms 或 2KB，单批 ≤200 条/256KB）。
-→ 80 chunk/s 合并后 ≈ **4–8 行/秒/run**。
-
-**事件 → UI**：`assistant_delta` 逐字动画（前端 20–30ms/字）｜`reasoning_delta` **折叠面板**｜`tool_call_delta`→`tool_use`→`tool_result` 工具卡片状态机｜`judge` 轻提示｜`usage` 头部计数｜`attempt/recovering/recovered` 重试指示｜`run_end` 收尾。
-
-**存储（已确认）**：
-
-- **reasoning：粗粒度合并落 `run_events`**（如每 2KB 一条），UI 默认折叠
-- **工具结果全文：阈值另存 `tool_outputs` 表**（事件里只放 `result_digest` + 引用）
-- `run_end` 必须等所有事件批 200 确认后才发（barrier，见 issue #8）
+- **debounce/batch coalescing**: after the outbox arrives, aggregate the revisions of the same batch over a short window (e.g. 200ms) and generate the whole Traefik dynamic config in one go (instead of writing files/reloading per allocation).
+- **atomic replacement after validating the temp file**: generate into a temp file → Traefik config schema validation (or dry-check) → `mv` atomic replacement → reload. **on failure the previous version of the file is kept** (no rollback to empty/half-written); while `attempts < max` it goes back to `pending` and retries with backoff, and only when `attempts` is exhausted (≥5 ⚠️) is it set to `failed` (a terminal state needing manual intervention) + alert (the state machine matches schema.sql / model.md §2.5).
+- **reload SLO**: P95 < 2s (from the outbox row landing in the DB to Traefik taking effect; measured in the target environment). Batch coalescing rather than reloading one item at a time is the precondition for meeting it.
+- **expected maximum route count**: 30 FDE × ports per FDE (1 project-level port per project + 7 run-level ports inside the block, §8.2) → several hundred router+service entries; a single file of the file provider handles that with no pressure, and the reload rate is kept in check by debounce.
+- **batch offboarding**: when N FDEs offboard at the same time, the reconciler coalesces them into one generation + one reload (tombstones handled in batch), not a reload per FDE.
 
 ---
 
-## 10. 实测证据（9 项，本机真跑：`traefik:v3` + 真实 docker 网络/容器）
+## 9. streaming and storage policy
 
-> LLM 证据 8 与下方旧配置示例记录的是 issue #117 phase 2 之前的历史实现；当前由 per-FDE LiteLLM virtual key 和共享 `llm-gateway` service 实现，见本节 L7 当前口径。
+**Coalescing (to avoid blowing up the DB)**: the worker only does accumulation and the **boundary flush** (a flush is mandatory before `tool_use`/`tool_result`/`round_end`/`judge`/`run_end`, otherwise the UI order is scrambled); agentd holds the **only time window** (250ms or 2KB, a single batch ≤200 entries/256KB).
+→ 80 chunk/s become ≈ **4–8 rows/second/run** after coalescing.
 
-| # | 测试 | 结果 | 支撑的决策 |
+**events → UI**: `assistant_delta` per-character animation (front end 20–30ms/char) | `reasoning_delta` **collapsible panel** | `tool_call_delta`→`tool_use`→`tool_result` tool-card state machine | `judge` light hint | `usage` header counters | `attempt/recovering/recovered` retry indicator | `run_end` wrap-up.
+
+**Storage (confirmed)**:
+
+- **reasoning: coarsely coalesced into `run_events`** (e.g. one row per 2KB), collapsed by default in the UI
+- **full tool-result text: stored separately in the `tool_outputs` table past a threshold** (the event carries only `result_digest` + a reference)
+- `run_end` may only be sent once every event batch has been acknowledged with 200 (barrier, see issue #8)
+
+---
+
+## 10. Measured evidence (9 items, really executed on this host: `traefik:v3` + real docker networks/containers)
+
+> LLM evidence 8 and the old configuration example below record the historical implementation before issue #117 phase 2; currently it is implemented by per-FDE LiteLLM virtual keys and a shared `llm-gateway` service, see the current reading of L7 in this section.
+
+| # | test | result | decision it supports |
 |---|---|---|---|
-| 1 | host 网络服务 → 自定义 bridge 容器 | ✅ 通 | H-B：Traefik 零接入可达 FDE 容器 |
-| 2 | 容器 → 宿主（经网关 IP）端口 | ✅ 通（`127.0.0.1` 不可用，符合预期） | L3/L7：FDE → Traefik:443 |
-| 3 | **FDE A → FDE B（跨 bridge 直连）** | ❌ **被拦** | 隔离不变式成立（零配置） |
-| 4 | 多归属容器同时访问两侧网络 | ✅ 通 | 「多宿端点 = 发起连接」可行 |
-| 5 | **多归属容器做 L3 转发**（含双向静态路由） | ❌ **不通** | 否决「路由器容器」方案（§11） |
-| 6 | 对运行中容器 `network connect/disconnect` | ✅ **零重启**（`StartedAt` 未变）、立即可达、**按容器名寻址可用** | 若走容器模式，接入是低成本在线操作 |
-| 7 | 同一容器接入 30 条 `/29` | ⚠️ 可用但 **31 张网卡/31 个 IP**，建网 2.3s + 接入 2.5s，宿主多 30 座 bridge | 否决「Traefik 接 N 条网络」，定 H-B（§11） |
-| 8 | **Traefik v3 按 `ClientIP` 注入 LLM 凭据** | ✅ A 子网 → alice binding 的真实上游 key；B 子网 → bob binding 的真实上游 key（**2026-09-20 修订，issue #38**：由「虚拟 key + llm-hub」改为 per-FDE 真实上游 key 直发）；**两者自带的 `Bearer STOLEN-KEY` 被覆盖**；无匹配来源 **404**；无 binding 不生成路由（fail-closed） | D-4/L7：FDE 容器零 LLM 凭据且无法冒用 |
-| 9 | Traefik 启动警告（头别名） | ⚠️ `aliasHeadersStrategy is not configured … allows a client to spoof the headers Traefik manages` | D-8：**必须**设 `aliasHeadersStrategy: delete`（§6 第 2 条） |
+| 1 | host-network service → custom bridge container | ✅ works | H-B: Traefik reaches the FDE container with zero attach |
+| 2 | container → host port (via the gateway IP) | ✅ works (`127.0.0.1` not usable, as expected) | L3/L7: FDE → Traefik:443 |
+| 3 | **FDE A → FDE B (direct connection across bridges)** | ❌ **blocked** | the isolation invariant holds (zero configuration) |
+| 4 | a multi-homed container reaching both networks at the same time | ✅ works | "multi-homed endpoint = the one that initiates the connection" is viable |
+| 5 | **a multi-homed container doing L3 forwarding** (incl. static routes in both directions) | ❌ **does not work** | rejects the "router container" option (§11) |
+| 6 | `network connect/disconnect` on a running container | ✅ **zero restart** (`StartedAt` unchanged), immediately reachable, **addressing by container name works** | if the container mode were used, attaching is a low-cost online operation |
+| 7 | one container attached to 30 `/29` networks | ⚠️ usable but **31 NICs/31 IPs**, creating the networks 2.3s + attaching 2.5s, 30 extra bridges on the host | rejects "Traefik attached to N networks", settles on H-B (§11) |
+| 8 | **Traefik v3 injects LLM credentials by `ClientIP`** | ✅ A subnet → the real upstream key of the alice binding; B subnet → the real upstream key of the bob binding (**2026-09-20 revision, issue #38**: changed from "virtual key + llm-hub" to sending the per-FDE real upstream key directly); **the `Bearer STOLEN-KEY` they both carry is overwritten**; an unmatched source gets **404**; with no binding no route is generated (fail-closed) | D-4/L7: the FDE container holds zero LLM credentials and cannot impersonate |
+| 9 | Traefik startup warning (header aliases) | ⚠️ `aliasHeadersStrategy is not configured … allows a client to spoof the headers Traefik manages` | D-8: setting `aliasHeadersStrategy: delete` is **mandatory** (§6 item 2) |
 
-> 证据 8 的配置形态（供实现参考；**2026-09-20 修订，issue #38**：按 `fde_llm_bindings` 逐 binding 生成，
-> 注入真实上游 key，per-provider service 上游直发；本段独立文件 `llm-routes.yml` mode 0600）：
+> The configuration shape of evidence 8 (for implementation reference; **2026-09-20 revision, issue #38**: generated binding by binding from `fde_llm_bindings`,
+> injecting the real upstream key, sent directly to the per-provider service upstream; this snippet is a standalone file `llm-routes.yml` mode 0600):
 > ```yaml
 > routers:
 >   llm-alice:
 >     rule: "Host(`llm.<base>`) && ClientIP(`10.200.1.0/29`)"
 >     middlewares: [llm-key-alice]
->     service: llm-provider-<provider id 前 8 位>
+>     service: llm-provider-<first 8 chars of the provider id>
 > middlewares:
 >   llm-key-alice:
 >     headers:
 >       customRequestHeaders:
->         Authorization: "Bearer <alice binding 的真实上游 api_key>"
+>         Authorization: "Bearer <the real upstream api_key of the alice binding>"
 > services:
->   llm-provider-<id 前 8 位>:
+>   llm-provider-<first 8 chars of the id>:
 >     loadBalancer:
->       servers: [{ url: "<llm_providers.base_url，如 http://127.0.0.1:4000>" }]
+>       servers: [{ url: "<llm_providers.base_url, e.g. http://127.0.0.1:4000>" }]
 >       responseForwarding:
->         flushInterval: 100ms   # 必须调小（流式必需）
+>         flushInterval: 100ms   # must be set small (required for streaming)
 > ```
 
 ---
 
-## 11. 为什么不引入「路由器容器」、不给 Traefik 接 30 条网络
+## 11. Why we did not introduce a "router container", nor connect Traefik to 30 networks
 
-- **路由器容器（L3 转发）**：多归属容器虽能同时访问两侧网络（证据 4），但**跨 bridge 转发被 Docker 主动丢弃**（实测双向静态路由也不通，证据 5）；绕开要 SNAT（**丢源 IP**）+ `NET_ADMIN` + **全局单点** → **收益 0、成本为正**。我们要的「统一跨子网入口」应由 **L7 组件**承担（Traefik 做的是「发起新连接」，天然可行）。
-- **Traefik 接入每条 `/29`**：N=30 实测（证据 7）→ 该容器 **31 张网卡/31 个 IP**、接入耗时 2.5s、宿主多 30 座 bridge；能跑，但随规模**线性膨胀**，且每次 FDE 变更都要动 ingress。→ 改 H-B（Traefik 在 host，零接入，D-2）。
-- **隔离不受影响**：隔离来自「每 FDE 独占 bridge + Docker 不转发」（证据 3），与平台服务放哪无关。
+- **Router container (L3 forwarding)**: a multi-homed container can indeed reach both sides' networks at once (evidence 4), but **cross-bridge forwarding is actively dropped by Docker** (measured: even bidirectional static routes do not work, evidence 5); to work around it you need SNAT (**loses the source IP**) + `NET_ADMIN` + **a global single point** → **benefit 0, positive cost**. The "unified cross-subnet entry" we want should be borne by an **L7 component** (what Traefik does is "initiate a new connection", which is naturally feasible).
+- **Traefik joining every `/29`**: N=30 measured (evidence 7) → that container gets **31 NICs / 31 IPs**, attachment takes 2.5s, and the host gains 30 more bridges; it can run, but it **expands linearly** with scale, and every FDE change must touch ingress. → switch to H-B (Traefik on the host, zero attachment, D-2).
+- **Isolation is unaffected**: isolation comes from "each FDE owning a dedicated bridge + Docker not forwarding" (evidence 3); it is unrelated to where the platform services are placed.
 
 ---
 
-## 12. ⚠️ 待决策者确认的遗留项
+## 12. ⚠️ Open items awaiting the decision-maker
 
-| # | 事项 | 当前建议 |
+| # | Item | Current recommendation |
 |---|---|---|
-| 1 | **LLM 网关 admin 面的端口与鉴权细节** | 只在 `backend` 网络，不发布（§6 第 6 条已定隔离原则；具体端口与鉴权方式待定） |
-| 2 | **大 FDE 的 `/28` 分配策略**（管理员显式指定 vs 系统阈值自动） | 系统给默认 `/29`，管理员可显式提为 `/28`（§3） |
+| 1 | **The LLM gateway admin plane's port and authentication details** | Only on the `backend` network, not published (§6 item 6 has fixed the isolation principle; the specific port and authentication method are TBD) |
+| 2 | **The `/28` allocation policy for large FDEs** (the admin explicitly specifies vs. the system decides automatically by threshold) | The system gives a default `/29`, and the admin may explicitly raise it to `/28` (§3) |
 
-> 注：issue #5 评论 1 §7 的遗留项「是否新增 `docs/design/topology.md` 承载本定稿」已由本文的创建**落地**（建议为：新增本文，规格 §5 后续精简为引用——属 issue #5 §11 影响面的后续任务）。
+> Note: the open item in issue #5 comment 1 §7, "whether to add a `docs/design/topology.md` to carry this final version", has been **landed** by the creation of this document (the suggestion was: add this document, and slim the specification §5 down to a reference later —— it belongs to the follow-up task within issue #5 §11's blast radius).
 
 ---
 
-## 13. 交叉引用
+## 13. Cross-references
 
-| 主题 | 位置 |
+| Topic | Location |
 |---|---|
-| 主规格（网络与隔离模型、Traefik 骨架、LLM 接入——**已按本文对齐**，残留冲突以本文为准） | [`fde-platform.md`](fde-platform.md) §5 / §6.4 / §11 |
-| 容器内进程模型、出站协议端点、事件批量参数、幂等与租约 | [`runner-integration.md`](runner-integration.md) §2 / §4 / §7 |
-| 部署参数（`default-address-pools`、端口清单、路径与凭据注入约定） | [`../env.md`](../env.md) |
-| internal 端点契约、SSE 语义 | [`../api/portal.md`](../api/portal.md) §9 / §5 |
-| 三条不变式（容器是信任边界 / ingress 唯一入口 / DB 是状态真相） | [`../../README.md`](../../README.md) |
-| 五条核心原理（本拓扑是原理一/二/四的落地） | [`principles.md`](principles.md) §1 |
-| 定稿原始依据（决策、证据、加固清单、影响面与落地顺序） | [issue #5](https://github.com/ErixWong/erix-station/issues/5) 两条定稿评论 |
-| 相关 issue | #6（L2 预览 cookie）、#7（D-6 文件投递）、#8（幂等/租约/barrier）、#9（per-allocation 路由 + outbox）、#10（L6 审批超时 `expired`）、#11、#12（token 哈希/轮换/吊销） |
+| The main specification (the network and isolation model, the Traefik skeleton, LLM access —— **already aligned to this document**; leftover conflicts defer to this document) | [`fde-platform.md`](fde-platform.md) §5 / §6.4 / §11 |
+| The in-container process model, the outbound protocol endpoints, the event batching parameters, idempotency and leases | [`runner-integration.md`](runner-integration.md) §2 / §4 / §7 |
+| Deployment parameters (`default-address-pools`, the port list, the path and credential-injection conventions) | [`../env.md`](../env.md) |
+| The internal endpoint contract, SSE semantics | [`../api/portal.md`](../api/portal.md) §9 / §5 |
+| The three invariants (the container is the trust boundary / ingress is the sole entry / the DB is the source of truth for state) | [`../../README.md`](../../README.md) |
+| The five core principles (this topology is the landing of principles one/two/four) | [`principles.md`](principles.md) §1 |
+| The original basis of the final version (decisions, evidence, the hardening checklist, blast radius and landing order) | [issue #5](https://github.com/ErixWong/erix-station/issues/5) its two final comments |
+| Related issues | #6 (the L2 preview cookie), #7 (D-6 file delivery), #8 (idempotency/lease/barrier), #9 (per-allocation routes + outbox), #10 (the L6 approval timeout `expired`), #11, #12 (token hashing/rotation/revocation) |
 
-> **安全现状与风险清单（2026-11-05 真机实测）**：本文的加固清单里「`iptables-nft` 幂等 + fail-closed」那条（issue #233）**至今未落地**，其后果已实测成表——宿主 41 个 `0.0.0.0` 端口对全部 FDE 容器可达（含 sshd/Portainer/MSSQL/PostgreSQL/可用代理），而容器之间与「容器 → portal/DB/socket-proxy」跨 bridge 直连是被挡住的。完整矩阵、风险分级与建议方案见 [`security-posture-2026-11-05.md`](security-posture-2026-11-05.md)。
+> **Security posture and risk list (2026-11-05 measured on a real host)**: the "`iptables-nft` idempotent + fail-closed" item in this document's hardening checklist (issue #233) **still has not landed**, and its consequences have now been measured into a table —— 41 `0.0.0.0` ports on the host are reachable by all FDE containers (including sshd/Portainer/MSSQL/PostgreSQL/an available proxy), while direct cross-bridge connections between containers, and "container → portal/DB/socket-proxy", are blocked. For the full matrix, the risk grading and the suggested remedies, see [`security-posture-2026-11-05.md`](security-posture-2026-11-05.md).
