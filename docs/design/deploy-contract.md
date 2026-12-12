@@ -321,32 +321,32 @@ Own chain `STATION-DOCKER-USER` (tightening forwarding/publish, pulled into DOCK
 >
 > The **complete contract** for paths/UID/permissions takes [`user-space.md`](user-space.md) as the source of truth (this document §6 references it, does not rewrite it). The field-level contract below is what portal's container-creation implementation follows as written.
 
-### 6.1 网络创建（显式 subnet）
+### 6.1 Network creation (explicit subnet)
 
-1. 从 `fde_networks` 取该 FDE 的 `subnet`（`10.200.<n>.0/29` 或大 FDE `10.201.<n>.0/28`）。
-2. **建网络前经 Docker API 校验**该 subnet 与既有网络/`fde_networks` 无重叠（topology §8）。
-3. `docker network create --subnet <subnet> --gateway <gateway> fde-<name>`（gateway = 该网络 `.1`，= `host(subnet)+1`，schema.sql `fde_networks.gateway`）。
+1. Get the FDE's `subnet` from `fde_networks` (`10.200.<n>.0/29` or, for large FDEs, `10.201.<n>.0/28`).
+2. **Validate via Docker API before creating the network** that the subnet does not overlap with existing networks / `fde_networks` (topology §8).
+3. `docker network create --subnet <subnet> --gateway <gateway> fde-<name>` (gateway = the network's `.1`, = `host(subnet)+1`, schema.sql `fde_networks.gateway`).
 
-### 6.2 容器创建参数
+### 6.2 Container creation parameters
 
-| 参数 | 取值 | 依据 |
+| Parameter | Value | Basis |
 |---|---|---|
-| `--name` | `fde-<name>`（docker 容器名 = `fde_networks.network_name`） | env §6 |
-| `--network` | `fde-<name>`（**只接自己的 `/29`**，不接 backend/control） | topology §2.2 D-1 |
-| `--ip` | `<gateway> + 1`（= `.2`，FDE 主容器固定位；Traefik 预览/LLM 后端用 `10.200.<n>.2:<port>`） | topology §3 / §4-L2 |
-| `--add-host` | `station.<base>:<gateway>` + `llm.<base>:<gateway>`（**两条**，映射到本 FDE bridge 网关 `.1`；容器内解析不走 DNS） | env §0/§1，topology §4-L3 |
-| `--init` | `true`（docker 内置 tini 作 PID 1，reap + 信号转发；**entrypoint 不再重复 `tini --`**，避免双重 init） | runner §2.3 方案 (a) |
-| `--restart` | `unless-stopped` | 规格 §14 |
-| entrypoint/command | `station-agentd`（**直接** exec；`--init` 的 tini 已是 PID 1，agentd 为 PID 2） | runner §2.3 |
-| env | `ERIX_STATION_TOKEN`（per-container token，建容器时生成、**仅存哈希入 DB**、原文注入容器 env，runner §4.4）；`ERIX_STATION_BASE_URL=https://station.<base>/api/internal`；`ERIX_FDE_NAME=<name>` | runner §4.1 |
+| `--name` | `fde-<name>` (docker container name = `fde_networks.network_name`) | env §6 |
+| `--network` | `fde-<name>` (**attach only its own `/29`**, not backend/control) | topology §2.2 D-1 |
+| `--ip` | `<gateway> + 1` (= `.2`, fixed address for the FDE main container; Traefik preview / LLM backend uses `10.200.<n>.2:<port>`) | topology §3 / §4-L2 |
+| `--add-host` | `station.<base>:<gateway>` + `llm.<base>:<gateway>` (**two entries**, mapping to this FDE's bridge gateway `.1`; in-container resolution does not go through DNS) | env §0/§1, topology §4-L3 |
+| `--init` | `true` (docker's built-in tini as PID 1, reap + signal forwarding; **entrypoint must not repeat `tini --`**, avoiding double init) | runner §2.3 option (a) |
+| `--restart` | `unless-stopped` | spec §14 |
+| entrypoint/command | `station-agentd` (**direct** exec; `--init`'s tini is already PID 1, agentd is PID 2) | runner §2.3 |
+| env | `ERIX_STATION_TOKEN` (per-container token, generated at container creation, **only the hash is stored in the DB**, the raw value is injected into container env, runner §4.4); `ERIX_STATION_BASE_URL=https://station.<base>/api/internal`; `ERIX_FDE_NAME=<name>` | runner §4.1 |
 | `--security-opt` | `no-new-privileges` | topology §6.2 |
-| `--cap-drop` / `--cap-add` | `--cap-drop ALL`，回加运行必需最小集（`SETUID`/`SETGID`/`CHOWN`/`DAC_OVERRIDE`/`FOWNER`/`CAP_KILL`）：前五项供 root 启动后 drop 到 1001、fork worker 切 1002、chown 工作区；**`CAP_KILL` 供 agentd（UID 1001）在 lease lost / stop 时对 worker（UID 1002，不同 UID）发 `SIGTERM`/`SIGKILL`**（跨 UID `kill(2)` 需 `CAP_KILL`，runner §2.4/§6.4/§6.5）。**不授 `NET_ADMIN`/`SYS_ADMIN`/`SYS_PTRACE`** | topology §6.2 / runner §11.3 |
-| seccomp/AppArmor | 保持默认 profile | topology §6.2 |
-| 资源限额 | `--memory` 默认 `4g`（issue #27 已决 2026-09-18，B 档镜像下 dotnet build/chromium 峰值需要；env `FDE_MEMORY_LIMIT` 可调，`0` 不限）；`--pids` 等由 portal 经 Docker API 设置 | 规格 §14 / issue #27 |
+| `--cap-drop` / `--cap-add` | `--cap-drop ALL`, re-add the minimum set required at runtime (`SETUID`/`SETGID`/`CHOWN`/`DAC_OVERRIDE`/`FOWNER`/`CAP_KILL`): the first five are for root startup then drop to 1001, fork worker switching to 1002, chown workspace; **`CAP_KILL` lets agentd (UID 1001) send `SIGTERM`/`SIGKILL` to the worker (UID 1002, different UID) on lease lost / stop** (cross-UID `kill(2)` requires `CAP_KILL`, runner §2.4/§6.4/§6.5). **Do not grant `NET_ADMIN`/`SYS_ADMIN`/`SYS_PTRACE`** | topology §6.2 / runner §11.3 |
+| seccomp/AppArmor | Keep the default profile | topology §6.2 |
+| Resource limits | `--memory` default `4g` (issue #27 decided 2026-09-18, peak needed by dotnet build/chromium under B-tier image; env `FDE_MEMORY_LIMIT` adjustable, `0` = unlimited); `--pids` etc. set by portal via Docker API | spec §14 / issue #27 |
 
-> **PID 1 / 信号 / 僵尸回收（B12 定案：单一 init，不双重 init）**：`--init=true` 由 docker 注入 tini 作 PID 1，entrypoint/command 直接 `station-agentd`（PID 2）。stop/restart 行为：`docker stop` 对 tini 发 `SIGTERM` → tini 转发给 agentd → agentd 对在跑 worker `SIGTERM`（5s 宽限）→ `SIGKILL`（runner §2.4）；`unless-stopped` 下 agentd 崩 → 容器退出 → docker 拉起。**僵尸回收验证（smoke test，testing.md §3.8）**：`docker exec fde-<name> ps -ef` 断言无 `<defunct>`（dev server 退出由 tini reap，不留 zombie）。
+> **PID 1 / signals / zombie reaping (B12 final: single init, no double init)**: `--init=true` causes docker to inject tini as PID 1; entrypoint/command is directly `station-agentd` (PID 2). stop/restart behavior: `docker stop` sends `SIGTERM` to tini → tini forwards to agentd → agentd sends `SIGTERM` to running workers (5s grace) → `SIGKILL` (runner §2.4); under `unless-stopped` if agentd crashes → container exits → docker restarts it. **Zombie reaping verification (smoke test, testing.md §3.8)**: `docker exec fde-<name> ps -ef` asserts no `<defunct>` (dev server exits are reaped by tini, no zombie left behind).
 >
-> **`CAP_KILL` 与 `no-new-privileges`（B7）**：容器以 root 启动、随后 drop 到 UID 1001；`setuid(1001)` 默认会清空 effective/permitted capability，故 agentd 在 drop 前须 `prctl(PR_SET_KEEPCAPS, 1)`，drop 后再 `capset()` 把 effective 集收敛为仅 `CAP_KILL`（如还需）——否则跨 UID kill worker 会 `EPERM`。`no-new-privileges` **不禁止**该机制（`PR_SET_KEEPCAPS` 只保留 bounding set 内已授能力、非提权）；若实现不保留 `CAP_KILL`，则须改同 UID / supervisor 模型（runner §11.3 备选）。跨 UID signal 的 smoke test 见 testing.md §3.8。
+> **`CAP_KILL` and `no-new-privileges` (B7)**: The container starts as root, then drops to UID 1001; `setuid(1001)` clears effective/permitted capabilities by default, so agentd must call `prctl(PR_SET_KEEPCAPS, 1)` before the drop, then call `capset()` after the drop to narrow the effective set to only `CAP_KILL` (if still needed) — otherwise cross-UID kill of the worker will get `EPERM`. `no-new-privileges` does **not** prohibit this mechanism (`PR_SET_KEEPCAPS` only retains capabilities already granted within the bounding set, not privilege escalation); if the implementation does not retain `CAP_KILL`, it must switch to same-UID / supervisor model (runner §11.3 alternative). Cross-UID signal smoke test see testing.md §3.8.
 
 ### 6.3 UID/GID（引用 user-space §6.1）
 
