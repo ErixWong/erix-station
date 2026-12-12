@@ -5369,11 +5369,19 @@ async function handleLoginStep1(req, res, ctx) {
   if (secondFactor === 'password_direct_no_second_factor') {
     // #677 P2a：会话 TTL 热读（口径与 `/api/me` 那一处逐字相同：DB > env > 默认，5s 缓存）。
     const ttlSeconds = await runtimeSettings.readSessionTtlSeconds({ pool, config, log: ctx.log });
+    // #1082：建会话前读一次 auth_epoch 作为条件插入的期望值（本路径无 pending，读在建会话前即可）。
+    const expectedAuthEpoch = await auth.readAuthEpoch(pool, result.user.id);
     const session = await auth.createSession(pool, result.user.id, {
       ip,
       userAgent: req.headers['user-agent'] ?? null,
       ttlSeconds,
+      expectedAuthEpoch,
     });
+    // #1082：createSession 返回 null ⇒ 认证状态在校验之后、签发之前被改过（口令被重设 bump 了 auth_epoch）
+    //   ⇒ 按认证失败处理（既有码 unauthorized，不新增错误码），不写会话 cookie。
+    if (!session) {
+      throw new HttpError(401, 'unauthorized', '未认证', { en: 'unauthorized' });
+    }
     // #449：method 明确写出「这一层没做第二因素」（邮件通道未配置）——审计能区分「有两层」与「只有一层」。
     await auditLoginSuccess(pool, result.user, 'password_direct_no_second_factor');
     // 片 D：登录成功 ⇒ 清掉该 login+IP 的去重键（否则这人下一次失败会被上一轮计数吃掉）。
@@ -5767,6 +5775,9 @@ async function handleLoginEmailCode(req, res, ctx) {
     throw new HttpError(401, 'email_code_invalid', message, { en });
   }
 
+  // #1082：读 auth_epoch 必须早于消费 pending——否则重设落在「消费之后、建会话之前」的窗口里会先把
+  //   auth_epoch 抬到新版，我们读到的就是新版 ⇒ 条件 INSERT 仍插得进去 ⇒ 坏会话（正是本单要修的窗口）。
+  const expectedAuthEpoch = await auth.readAuthEpoch(pool, userId);
   const consumedUserId = await auth.consumePendingToken(pool, pendingToken);
   if (!consumedUserId) {
     throw new HttpError(401, 'pending_expired', 'pending_token 过期或已使用，请重新登录', { en: 'pending_token expired or already used, please log in again' });
@@ -5784,7 +5795,13 @@ async function handleLoginEmailCode(req, res, ctx) {
     ip,
     userAgent: req.headers['user-agent'] ?? null,
     ttlSeconds,
+    expectedAuthEpoch,
   });
+  // #1082：null ⇒ 认证状态已变（口令在二因素期间被重设）⇒ 按认证失败处理（本步既有等价码 pending_expired，
+  //   不新增错误码），不写会话 cookie。
+  if (!session) {
+    throw new HttpError(401, 'pending_expired', 'pending_token 过期或已使用，请重新登录', { en: 'pending_token expired or already used, please log in again' });
+  }
   // 审计要能区分「走的是哪条」：同一枚 pending 可以是 `second_factor_choice` 签发的（该账号有 TOTP），
   // 用户选了邮件码 = 主动走了较弱的那一条 ⇒ 记 `email_code_alt`（#449 OR 语义的可审计口径）。
   // 无 TOTP 的账号（`email_code_required`）仍是 `email_code`（现状值不改）。
@@ -6236,6 +6253,9 @@ async function handleLoginTotp(req, res, ctx) {
     throw new HttpError(401, 'totp_invalid', 'TOTP 校验失败', { en: 'TOTP verification failed' });
   }
 
+  // #1082：读 auth_epoch 必须早于消费 pending（理由同邮箱码路径：重设落在「消费之后、建会话之前」的
+  //   窗口会先抬新版 auth_epoch，读到新版 ⇒ 条件 INSERT 仍插得进去 ⇒ 坏会话）。
+  const expectedAuthEpoch = await auth.readAuthEpoch(pool, userId);
   const consumedUserId = await auth.consumePendingToken(pool, pendingToken);
   if (!consumedUserId) {
     throw new HttpError(401, 'pending_expired', 'pending_token 过期或已使用，请重新登录', { en: 'pending_token expired or already used, please log in again' });
@@ -6250,7 +6270,13 @@ async function handleLoginTotp(req, res, ctx) {
     ip,
     userAgent: req.headers['user-agent'] ?? null,
     ttlSeconds,
+    expectedAuthEpoch,
   });
+  // #1082：null ⇒ 认证状态已变（口令在 TOTP 二因素期间被重设，正是 issue 里的那个窗口）⇒ 按认证失败
+  //   处理（本步既有等价码 pending_expired，不新增错误码），不写会话 cookie。
+  if (!session) {
+    throw new HttpError(401, 'pending_expired', 'pending_token 过期或已使用，请重新登录', { en: 'pending_token expired or already used, please log in again' });
+  }
   await auditLoginSuccess(pool, result.user, 'totp');
   // 片 D：TOTP 第二因素成功 ⇒ 清去重键（用 result.user.login，与该步失败时解析的 login 同形）。
   loginAudit.resetLoginFailure(result.user.login, ip);
