@@ -1059,6 +1059,18 @@ test('#255⑤ portal.md：新端点、新错误码、登录新字段、§2.11a �
   assert.match(login, /`password_change_required`（#255/, '§2.2 要有这一位的字段说明行');
   assert.match(login, /totp_required.*不带|本响应\*\*不带\*\* `password_change_required`/s, '要写明中间响应不带这一位');
 
+  // M-6c：§2.2 的示例区已英文化，钉英文原语，防有人把「中间响应不带这一位」的否定断言整段删掉（只增不删）。
+  assert.match(login, /does \*\*not carry\*\* `password_change_required`/, '§2.2 的 totp_required 中间响应必须明写英文的「不带」');
+  assert.match(login, /likewise does \*\*not carry\*\* `password_change_required`/, '§2.2 的 email_code_required 响应也要明写「不带」');
+  assert.match(login, /at `totp_required` the user is not logged in yet/, '中间响应不带的理由（尚未登录）要留在英文文档里');
+
+  // 中文钉（只增不删）：镜像 portal.zh.md 仍保留中文原语，防有人误把中文文档一起改掉。
+  {
+    const zhDoc = fs.readFileSync(path.join(HERE, '../../docs/api/portal.zh.md'), 'utf8');
+    assert.ok(zhDoc.includes('### 2.2 `POST /api/auth/login`'), 'portal.zh.md 的 §2.2 标题必须仍是原样');
+    assert.match(zhDoc, /本响应\*\*不带\*\* `password_change_required`/, 'portal.zh.md 的中间响应「不带」原语必须仍是中文');
+  }
+
   // §2.6 /api/me 增列
   const me = section('### 2.6 `GET /api/me`', '### 2.6a ');
   assert.match(me, /"must_change_password"/);
