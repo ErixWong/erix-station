@@ -101,6 +101,7 @@
 | [`../portal/README.zh.md`](../portal/README.zh.md) | **The Chinese mirror** of the portal notes [`../portal/README.md`](../portal/README.md): the language switch line sits at the top, the English version owns the wording | ✅ mirror (follows the English version) |
 | [`assets/admin-console/README.zh.md`](assets/admin-console/README.zh.md) | **The Chinese mirror** of the admin-console screenshot asset rules [`assets/admin-console/README.md`](assets/admin-console/README.md): the language switch line sits at the top, the English version owns the wording | ✅ mirror (follows the English version) |
 | [`design/event-platform/README.zh.md`](design/event-platform/README.zh.md) | **The Chinese mirror** of the event-driven platform notes [`design/event-platform/README.md`](design/event-platform/README.md): the language switch line sits at the top, the English version owns the wording | ✅ mirror (follows the English version) |
+| [`../deploy/migrations/README.zh.md`](../deploy/migrations/README.zh.md) | **The Chinese mirror** of the incremental DB migration notes [`../deploy/migrations/README.md`](../deploy/migrations/README.md): the language switch line sits at the top, the English version owns the wording | ✅ mirror (follows the English version) |
 
 ---
 
