@@ -880,21 +880,21 @@ FDE browser        portal                agentd               worker (inside exe
 
 ---
 
-## 15. ⚠️ 待决策者确认清单（本文全部标注）
+## 15. ⚠️ Checklist pending the decision-maker's confirmation (all annotations in this document)
 
-| # | 事项 | 当前倾向 |
+| # | Item | Current inclination |
 |---|---|---|
-| 1 | 命名 `station-agentd` / `station-runner` | 采用（可改） |
-| 2 | 通讯形态：agentd → portal **SSE 下行 + POST 上行**，容器零监听（取代 portal → 容器 :3000 push） | 采用（§4/§11.2） |
-| 3 | 派单：**拉取**（claim 长轮询 hold ≤30s + portal 侧 NOTIFY/事件唤醒）；push 优化 P2 后置 | 采用（§4.2 U1） |
-| 4 | 租约/心跳参数：lease 90s、心跳 15s、3 次丢失（45s）判容器死 | 采用（§4.2/§6） |
-| 5 | 事件批量：250ms 或 2KB 先到者；打字机 20–30ms/字前端动画 | 采用（§7.2/§8） |
-| 6 | worker 隔离：每 run 一个 fork；P2 评估 worker_threads | 采用（§13） |
-| 7 | 审批：超时 10min → 按 denied 继续；超时后补决定的处置（§10.1 末） | 采用 |
-| 8 | ~~worktree~~ **D8 修订（2026-09-24，AGENTS.md §7）**：cwd 直达项目目录——agentd 只确保 `~/projects/<name>` 存在，不再创建/清理 worktree；目录内容归 FDE（原定，规格 §12.2） | 修订（§6.2） |
-| 9 | PID 1：tini（`docker --init`）+ agentd 主进程；agentd 崩 → 容器整体重启 | 倾向 (a)（§2.3） |
-| 10 | 单容器最大并发 run 数（capacity）= 4 | 待定（§13） |
-| 11 | internal 端点前缀 `/api/internal`、claim 载荷形状、`X-Claim-Token` 头 | 采用（§4） |
+| 1 | Naming `station-agentd` / `station-runner` | Adopt (changeable) |
+| 2 | Communication shape: agentd → portal **SSE downstream + POST upstream**, the container listens on zero ports (replaces portal → container :3000 push) | Adopt (§4/§11.2) |
+| 3 | Dispatch: **pull** (claim long-poll hold ≤30s + portal-side NOTIFY/event wake-up); the push optimization is deferred to P2 | Adopt (§4.2 U1) |
+| 4 | Lease/heartbeat parameters: lease 90s, heartbeat 15s, 3 losses (45s) declares the container dead | Adopt (§4.2/§6) |
+| 5 | Event batching: whichever comes first, 250ms or 2KB; typewriter 20–30ms/character front-end animation | Adopt (§7.2/§8) |
+| 6 | worker isolation: one fork per run; evaluate worker_threads at P2 | Adopt (§13) |
+| 7 | Approval: timeout 10min → continue as denied; how to handle a decision supplied after the timeout (end of §10.1) | Adopt |
+| 8 | ~~worktree~~ **D8 revision (2026-09-24, AGENTS.md §7)**: cwd goes straight to the project directory — agentd only ensures `~/projects/<name>` exists, and no longer creates or cleans up worktrees; directory contents belong to the FDE (original plan, spec §12.2) | Revised (§6.2) |
+| 9 | PID 1: tini (`docker --init`) + the agentd main process; agentd crash → the whole container restarts | Inclination (a) (§2.3) |
+| 10 | Maximum concurrent runs per single container (capacity) = 4 | Pending (§13) |
+| 11 | internal endpoint prefix `/api/internal`, claim payload shape, `X-Claim-Token` header | Adopt (§4) |
 | 12 | 背压上限（worker 10000 条/4MB；agentd 20000 条/8MB；spool 机制） | 采用（§7.4） |
 | 13 | store adapter 重试参数（3 次，1s/2s/5s） | 采用（§9.2） |
 | 14 | `reflection` / `wrapup` 的显式配置值（对话型宿主参照 host-upgrade-guide §1 评估 `wrapup:false`） | **已拍板 2026-09-22（issue #43）**：`reflection: { enabled: true, roundJudge: true }`（judge 扩轮开）、`wrapup: false` |
