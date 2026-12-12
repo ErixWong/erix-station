@@ -73,31 +73,31 @@ or the image version is newer/older than the database. The two cases are handled
 - Tables/sequences newly created inside a migration automatically get `station_portal`'s minimal DML grants——the baseline already sets
   `ALTER DEFAULT PRIVILEGES FOR ROLE station_platform` (schema.sql §10), so there is no need to repeat `GRANT` in migrations.
 
-## 镜像与执行
+## The image and execution
 
-- portal 镜像（`portal/Dockerfile`）`COPY deploy/migrations/`，容器内路径 `/app/deploy/migrations`
-  （= `migrate.js` 的 `defaultMigrationsDir()`）。
-- 执行方：`node portal/src/cli.js migrate`（或 `MIGRATE_ON_START=1`，portal 在**监听端口前**应用），
-  身份 `station_platform`（`MIGRATE_DATABASE_URL`，DDL），见 deploy-contract §3.1。
-- 现状（**下面这段只写到 0026，是 2026-11-06 的读数**；0027–0034 见下面「增量迁移清单」一节）：增量迁移已包含
-  `0001-idempotency-keys.sql`（写操作幂等台账）至
-  `0026-login-email-codes.sql`（**#449 登录第二因素「邮箱验证码」**：`login_email_codes` 一行一枚码 +
-  `mail_settings` 单行邮件通道配置——SMTP 参数存 DB、口令明文，与 `git_hosts.admin_key` 同口径；
-  `docs/data/schema.sql` 冻结 baseline 一个字节未改，静态断言见 `portal/test/migrations.test.js`）至
-  `0021-user-must-change-password.sql`（**#255 首登强制改密**：`users` 加
-  **`must_change_password boolean NOT NULL DEFAULT false`** ——单条 `ADD COLUMN IF NOT EXISTS`（可整体重放，
-  第二遍是零 DDL 空操作；PG 11+ 对常量 DEFAULT 不重写表），后置两个**纯读** DO 块：一个在「列缺失 / 不是
-  NOT NULL / 默认值不是 false」时当场 `RAISE`（默认值是契约：`cli.js bootstrap-admin` 与存量行都靠它保持
-  `false`，漂了就把 dev/CI 的 bootstrap 账号锁进改密屏），一个打印「共 N 行 / 其中 true M 行」作重放证据。
-  **存量行不回填**（`DEFAULT false`）：本单只治「从现在起被代设口令的人」，一次性置 true 会让每个已部署环境
-  一升级就全员被锁（前端界面不在本单，锁了没出口）。静态断言见 `portal/test/migrations.test.js`。
-  前一道 `0020-preview-grant-revoke-repair.sql`（**#252：清「已释放 allocation 上仍 `active`」的预览凭证残渣**——
-  纯数据修复、**零 DDL**（baseline 冻结件一字节不动）；谓词与代码同源，**只撤 `state='active'`**，
-  `used` 行按 #252 口径**保留原状**（把 used 塞进 `revoked` 会撞双向 CHECK `(state='used') = (used_at IS NOT NULL)`
-  即真机的 `preview_grants_check3`；顺手清 `used_at` 则篡改历史）；可整体重放（前置 NOTICE 打印待修条数，
-  第二遍必为 0，后置 DO 守卫兜住「谓词被改窄」），真库重放证据见 `DELIVERY.md`）。
-  前一道 `0019-preview-port-pool.sql`（**#246 交付①：预览端口全局号池 `22000–29999` 与块分配**——四条语句的
-  **顺序不可换**：⓪ 按名 `DROP CONSTRAINT IF EXISTS port_allocations_port_check` → ① 重排存量**活行**
+- The portal image (`portal/Dockerfile`) does `COPY deploy/migrations/`; the path inside the container is `/app/deploy/migrations`
+  (= `migrate.js`'s `defaultMigrationsDir()`).
+- The executing side: `node portal/src/cli.js migrate` (or `MIGRATE_ON_START=1`, where portal applies them **before listening on the port**),
+  identity `station_platform` (`MIGRATE_DATABASE_URL`, DDL), see deploy-contract §3.1.
+- Current state (**the paragraph below only goes up to 0026, it is a reading from 2026-11-06**; for 0027–0034 see the "incremental migration inventory" section below): the incremental migrations already include
+  `0001-idempotency-keys.sql` (the idempotency ledger for write operations) through
+  `0026-login-email-codes.sql` (**#449 the second login factor "email verification code"**: `login_email_codes` one row per code +
+  `mail_settings` the single-row email-channel configuration——SMTP parameters are stored in the DB and the passphrase is plaintext, in the same terms as `git_hosts.admin_key`;
+  the `docs/data/schema.sql` frozen baseline is unchanged by a single byte, static assertions see `portal/test/migrations.test.js`) through
+  `0021-user-must-change-password.sql` (**#255 force a password change on first login**: adds to `users`
+  **`must_change_password boolean NOT NULL DEFAULT false`** ——a single `ADD COLUMN IF NOT EXISTS` (replayable as a whole,
+  the second pass is a zero-DDL no-op; PG 11+ does not rewrite the table for a constant DEFAULT), followed by two **read-only** DO blocks: one that, when the column is missing / not
+  NOT NULL / the default is not false, `RAISE`s on the spot (the default is a contract: `cli.js bootstrap-admin` and existing rows both rely on it staying
+  `false`; if it drifts, the dev/CI bootstrap account is locked into the change-password screen), the other prints "total N rows / of which true M rows" as replay evidence.
+  **existing rows are not backfilled** (`DEFAULT false`): this ticket only treats "people whose password gets set on their behalf from now on"; setting true once would have every deployed environment
+  lock everyone the moment it upgrades (the front-end UI is not in this ticket, and once locked there is no way out). Static assertions see `portal/test/migrations.test.js`.
+  The one before it, `0020-preview-grant-revoke-repair.sql` (**#252: clear the preview-credential residue still `active` on released allocations**——
+  a pure data repair, **zero DDL** (the baseline's frozen artifact is untouched by a single byte); the predicate is same-source as the code, **revokes only `state='active'`**,
+  `used` rows are **kept as-is** in #252's terms (stuffing used into `revoked` would hit the two-way CHECK `(state='used') = (used_at IS NOT NULL)`
+  i.e. the `preview_grants_check3` on the real machine; clearing `used_at` in passing would tamper with history); replayable as a whole (a leading NOTICE prints the number of rows to fix,
+  the second pass must be 0, and a trailing DO guard catches "the predicate was narrowed"); for real-database replay evidence see `DELIVERY.md`).
+  The one before it, `0019-preview-port-pool.sql` (**#246 delivery ①: the global preview-port number pool `22000–29999` with block allocation**——the four statements'
+  **order must not be swapped**: ⓪ by name `DROP CONSTRAINT IF EXISTS port_allocations_port_check` → ① reorder the existing **live rows**
   进号池（按 `fde_name` 定序，一人一个 10 个的对齐块；`hostname`/`url` 的端口段**同事务**重写，base 域从旧
   hostname 反推、**不硬编码伞域**；装不下的溢出活行置 `released`；`released` 行一律不动⇒ 历史号码保留）
   → ①′ 守卫 DO 块（池外活行 / hostname 与端口不同步 ⇒ 带表名与例外的 RAISE，换掉裸 23514）
