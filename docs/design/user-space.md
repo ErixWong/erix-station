@@ -610,28 +610,28 @@ The platform **gathers all files that would conflict with a clone into `.erix/` 
 
 ---
 
-## 13. 跨文件同步点（本轮不改，转派）
+## 13. Cross-file synchronization points (not changed in this round, handed off)
 
-> 注：S1（materialize outbox/revision 表）已在后续轮次落地到 schema.sql / model.md（A7）。其余同步点仍待转派到对应文档。
+> Note: S1 (the materialize outbox/revision tables) already landed in schema.sql / model.md in later rounds (A7). The remaining synchronization points are still awaiting handoff to their target documents.
 
-| # | 目标文档 | 需同步点 | 本文对应 |
+| # | Target document | Point to synchronize | Corresponding place in this document |
 |---|---|---|---|
-| S1 | `data/schema.sql` + `data/model.md` | ✅ 已落地：新增 `materialize_outbox` + `materialize_revisions`（A7，见 schema.sql §9 / model.md §1.22） | §7.1 / §10 / §12-2 |
-| S2 | `data/model.md` §1.9 / §2.2 | ✅ 已同步（`allocated→active` 定稿 + `generation` 字段已落 model.md） | §4.3.1 |
-| S3 | `design/runner-integration.md` §7.5 | spool 路径 `~/.cache/station/spool/` 与本文 §4.2 已对齐（无冲突，确认即可）；§5 `run_start` 载荷若需携带「本 run 端口快照」则补字段（P2 run 级端口） | §3 / §4.3.1 |
-| S4 | `design/runner-integration.md` §6.3 | worker 读 `config.json` 前先经 manifest 校验（本文 §5.4 硬规则） | ✅ 已同步（runner §6.3-1 已补 manifest 校验步骤） |
-| S5 | `api/portal.md` §3.3 | `POST /api/projects` 响应/语义补「项目目录与平台文件由 materializer 物化」的说明 | ⚠️ 未落地（portal.md §3.3 尚无此说明，待补） |
-| S6 | `docs/README.md` 待补齐清单 | 新增 D 项或记录本文为「用户空间物化契约」已交付 | 本文件 |
+| S1 | `data/schema.sql` + `data/model.md` | ✅ landed: added `materialize_outbox` + `materialize_revisions` (A7, see schema.sql §9 / model.md §1.22) | §7.1 / §10 / §12-2 |
+| S2 | `data/model.md` §1.9 / §2.2 | ✅ synchronized (`allocated→active` finalized + the `generation` field has landed in model.md) | §4.3.1 |
+| S3 | `design/runner-integration.md` §7.5 | the spool path `~/.cache/station/spool/` is already aligned with §4.2 of this document (no conflict, confirmation is enough); if the §5 `run_start` payload needs to carry "this run's port snapshot", then add the field (P2 run-level ports) | §3 / §4.3.1 |
+| S4 | `design/runner-integration.md` §6.3 | before the worker reads `config.json` it first goes through manifest validation (a hard rule of §5.4 in this document) | ✅ synchronized (runner §6.3-1 has added the manifest validation step) |
+| S5 | `api/portal.md` §3.3 | supplement the `POST /api/projects` response/semantics with the note that "the project directory and the platform files are materialized by the materializer" | ⚠️ not landed (portal.md §3.3 has no such note yet, to be added) |
+| S6 | the to-be-completed list of `docs/README.md` | add a D item, or record this document as "user-space materialization contract" delivered | this file |
 
 ---
 
-## 14. 与既有文档的关系
+## 14. Relationship with existing documents
 
-| 主题 | 位置 |
+| Topic | Location |
 |---|---|
-| 主规格（端口分配、onboarding、容器模板） | [`fde-platform.md`](fde-platform.md) §7.2 / §8 / §12 |
-| 网络与文件投递 D-6 | [`topology.md`](topology.md) §1 / §6.2 |
-| 原理（DB 是真相、文件权限非边界） | [`principles.md`](principles.md) §1 原理三/四 |
-| 容器内进程/UID/凭据 | [`runner-integration.md`](runner-integration.md) §2/§3/§11 |
-| 部署参数（路径/UID） | [`../env.md`](../env.md) §6 |
-| 数据模型（`port_allocations` / `route_outbox` / `materialize_outbox`） | [`../data/model.md`](../data/model.md) §1.9/§1.18/§1.22 |
+| The main spec (port allocation, onboarding, container template) | [`fde-platform.md`](fde-platform.md) §7.2 / §8 / §12 |
+| Networking and file delivery D-6 | [`topology.md`](topology.md) §1 / §6.2 |
+| Principles (the DB is the truth, file permissions are not a boundary) | [`principles.md`](principles.md) §1 principles three/four |
+| In-container processes/UID/credentials | [`runner-integration.md`](runner-integration.md) §2/§3/§11 |
+| Deployment parameters (paths/UID) | [`../env.md`](../env.md) §6 |
+| Data model (`port_allocations` / `route_outbox` / `materialize_outbox`) | [`../data/model.md`](../data/model.md) §1.9/§1.18/§1.22 |
