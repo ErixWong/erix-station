@@ -1,38 +1,38 @@
-# deploy/migrations/ — 增量 DB 迁移目录
+# deploy/migrations/ — incremental DB migration directory
 
 > **Language:** English · [简体中文](README.zh.md)
 
-> 依据：`docs/design/deploy-contract.md` §3。本目录自 **0001** 起已有实际增量迁移
-> （`0001-idempotency-keys.sql`，portal.md §1.4 幂等台账）；命名/顺序/幂等规则供迁移 runner
-> （`portal/src/migrate.js` 读取）与后续轮次使用。
+> Basis: `docs/design/deploy-contract.md` §3. This directory has had real incremental migrations since **0001**
+> (`0001-idempotency-keys.sql`, portal.md §1.4 idempotency ledger); the naming/ordering/idempotency rules are for the migration runner
+> (`portal/src/migrate.js` reads it) and for later rounds to use.
 >
-> **baseline 已冻结**：`docs/data/schema.sql`（`version='0000_baseline'`）自 P1 起不可再改——
-> 改它会让 `00-init.sh`/runner 记录的真实 `sha256` 失配，runner 直接拒绝启动（§3.2 防改历史）。
-> **连注释都不能改**（2026-11-30 实测：纯注释改动 `41dff016` 就让所有既有库对新构建拒绝启动，issue #977）；
-> 闸 = `portal/test/migrations.test.js` 里钉住 sha256 的那条用例。
-> 新增 DDL 一律写成新编号迁移文件（本目录），**不**回写 baseline；失配的恢复路径见下。
+> **baseline is frozen**: `docs/data/schema.sql` (`version='0000_baseline'`) must not be changed again since P1——
+> changing it makes the real `sha256` recorded by `00-init.sh`/runner mismatch, and the runner refuses to start outright (§3.2 guards against rewriting history).
+> **not even comments may be changed** (2026-11-30 measured: a comment-only change `41dff016` made all existing databases refuse to start against a new build, issue #977);
+> the gate = the test case in `portal/test/migrations.test.js` that pins the sha256.
+> new DDL is always written as a new-numbered migration file (this directory), and is **not** written back to the baseline; see the recovery path for a mismatch below.
 >
-> **已应用的迁移文件同样不可再改（2026-10-08 实测确认）**：runner 对**每个**已应用迁移记录 `sha256`
-> （`schema_migrations.checksum`），失配即拒绝启动——**连注释都不能改**。因此「补一句说明/修一个 typo」
-> 的正确做法是写进本文档或新迁移，**绝不回改历史迁移文件**；排查线索也写在这里（见文末「排障」）。
+> **applied migration files are likewise immutable (2026-10-08 measured and confirmed)**: the runner records a `sha256` for **every** applied migration
+> (`schema_migrations.checksum`); a mismatch means refusing to start——**not even comments may be changed**. So the correct way to do "add a sentence / fix a typo" is
+> to write it into this document or a new migration, and **never edit historical migration files retroactively**; troubleshooting clues are written here too (see "troubleshooting" at the end).
 
-### baseline 校验和失配了怎么办（恢复路径，issue #977）
+### What to do when the baseline checksum mismatches (the recovery path, issue #977)
 
-症状（`docker logs` / 启动即退出）：
+Symptoms (`docker logs` / exits immediately on startup):
 
 ```
 [migrate] failed: baseline checksum mismatch (stored=sha256:…, expected=sha256:…); refusing to start
 ```
 
-含义：**镜像里的 `schema.sql` 与库里记的那份不是同一份字节**。要么冻结件被人改了（绝大多数），
-要么镜像版本比库新/旧。两种情况的处置不同：
+Meaning: **the `schema.sql` in the image is not the same bytes as the one recorded in the database**. Either the frozen artifact was changed by someone (the vast majority),
+or the image version is newer/older than the database. The two cases are handled differently:
 
-1. **先判断是谁变了**：拿报错里两个哈希去比
-   `git log --oneline -- docs/data/schema.sql`（库里那份对应哪个提交）与镜像的构建提交。
-2. **冻结件被改了 ⇒ 还原那个提交**（首选）。冻结件是对既有库的历史记录，改它等于给所有部署制造停机。
-   `portal/test/migrations.test.js` 里有一条钉住它 sha256 的闸，改动的当场就会红。
-3. **确实需要重定基线**（例如冻结件在引入 checksum 之前就被改过、库里记的是旧值）⇒ 让 runner
-   **自己重算**，不要手抄哈希：把该行改成哨兵值，下次启动时 runner 会写入当前镜像的真实哈希
+1. **First determine which side changed**: take the two hashes in the error and compare
+   `git log --oneline -- docs/data/schema.sql` (which commit the one in the database corresponds to) with the image's build commit.
+2. **If the frozen artifact was changed ⇒ restore that commit** (preferred). The frozen artifact is the historical record for existing databases; changing it is equivalent to causing downtime for all deployments.
+   There is a gate in `portal/test/migrations.test.js` that pins its sha256; a change turns red on the spot.
+3. **You really do need to re-baseline** (e.g. the frozen artifact was changed before checksums were introduced, and what the database records is the old value) ⇒ let the runner
+   **recompute it yourself**, do not hand-copy the hash: change that row to the sentinel value, and next time it starts the runner writes the current image's real hash
 
    ```sql
    UPDATE schema_migrations
@@ -40,38 +40,38 @@
     WHERE version = '0000_baseline';
    ```
 
-   哨兵常量在 `portal/src/migrate.js:22`（`BASELINE_SENTINEL`），回填逻辑在 `migrate.js:302-317`。
-   **前提**：跑这条 SQL 的人必须和随后启动的镜像用**同一份** `schema.sql`，否则回填的还是错的。
-4. 回填成功后启动会打印 `[migrate] baseline checksum recorded (sha256:…)`，把这行哈希与
-   `npm test` 里那道闸的常量对一次，两边必须一致。
+   The sentinel constant is at `portal/src/migrate.js:22` (`BASELINE_SENTINEL`), and the backfill logic is at `migrate.js:302-317`.
+   **Precondition**: the person who runs this SQL must use the **same** `schema.sql` as the image that starts afterward, otherwise the backfill is still wrong.
+4. After a successful backfill, startup prints `[migrate] baseline checksum recorded (sha256:…)`; compare this hash line with
+   the constant in that gate in `npm test` once; the two sides must match.
 
-> 为什么不能「让 runner 在失配时自动重写」：那样就没人能发现冻结件被改过了——
-> 校验和的意义就是**停下来**。哨兵路径是有意留的人工口子，不是自动愈合。
+> Why can't we "let the runner rewrite automatically on a mismatch": that way no one could discover that the frozen artifact had been changed——
+> The whole point of the checksum is to **stop**. The sentinel path is a deliberately left-in manual opening, not automatic healing.
 
-## 目录职责
+## Directory responsibilities
 
-- 本目录存放**增量 DDL 迁移**（`baseline = docs/data/schema.sql` 之后的 schema 演进）。
-- baseline（`schema.sql`）与 `bootstrap.sql` **不放在这里**：前者是自包含 baseline，后者是
-  超级用户附加初始化（角色属性/授权/ownership 归正），均由部署侧 superuser bootstrap 处理。
-- 迁移 runner 按文件名升序应用本目录下所有 `*.sql`，并以 `version = 文件名去 .sql` 落
-  `schema_migrations` 台账。
+- This directory stores **incremental DDL migrations** (schema evolution after `baseline = docs/data/schema.sql`).
+- The baseline (`schema.sql`) and `bootstrap.sql` are **not stored here**: the former is a self-contained baseline, the latter is
+  superuser additional initialization (role attributes / grants / ownership correction), both handled by the deployment-side superuser bootstrap.
+- The migration runner applies all `*.sql` files in this directory in ascending filename order, and with `version = the filename minus .sql` records into the
+  `schema_migrations` ledger.
 
-## 命名与顺序
+## Naming and ordering
 
-- 文件名：`NNNN-<slug>.sql`，`NNNN` 为四位递增序号（`0001`、`0002`、…），`<slug>` 为
-  小写 kebab-case 简短描述。
-- 顺序 = 文件名升序（`sort`）。**已应用的迁移文件不得再修改**（见下「单文件约定」）。
+- Filename: `NNNN-<slug>.sql`, `NNNN` is a four-digit incrementing sequence number (`0001`, `0002`, …), `<slug>` is
+  a short lowercase kebab-case description.
+- Order = ascending filename order (`sort`). **applied migration files must not be modified again** (see "per-file conventions" below).
 
-## 单文件约定
+## Per-file conventions
 
-- 每个迁移文件在 **Postgres 单事务内**执行（runner 会 `BEGIN` → 执行 → `INSERT INTO
-  schema_migrations` → `COMMIT`），失败整体回滚、不写台账行。
-- 数据迁移（有损 / 大表 rewrite）必须显式 `SET lock_timeout` / `SET statement_timeout`
-  并保持幂等（`IF NOT EXISTS` / `ADD COLUMN IF NOT EXISTS` 等），见 deploy-contract §3.2。
-- **已应用的迁移不得再修改**：runner 记录每个迁移文件的 `sha256`，改动即失配、拒绝启动。
-  未发布（未进入任何已部署库）的迁移可以在同一个 PR 内迭代，但发布后只能追加新编号。
-- 迁移内新建的表/序列自动获得 `station_portal` 的最小 DML 授权——baseline 已设
-  `ALTER DEFAULT PRIVILEGES FOR ROLE station_platform`（schema.sql §10），无需在迁移里重复 `GRANT`。
+- Each migration file runs **inside a single Postgres transaction** (the runner does `BEGIN` → execute → `INSERT INTO
+  schema_migrations` → `COMMIT`); on failure it rolls back as a whole and writes no ledger row.
+- Data migrations (lossy / large-table rewrite) must explicitly `SET lock_timeout` / `SET statement_timeout`
+  and stay idempotent (`IF NOT EXISTS` / `ADD COLUMN IF NOT EXISTS`, etc.), see deploy-contract §3.2.
+- **applied migrations must not be modified again**: the runner records each migration file's `sha256`; a change means a mismatch and refusal to start.
+  Migrations not yet released (not yet in any deployed database) may be iterated on within the same PR, but after release only new numbers may be appended.
+- Tables/sequences newly created inside a migration automatically get `station_portal`'s minimal DML grants——the baseline already sets
+  `ALTER DEFAULT PRIVILEGES FOR ROLE station_platform` (schema.sql §10), so there is no need to repeat `GRANT` in migrations.
 
 ## 镜像与执行
 
