@@ -1,118 +1,118 @@
-# FDE Station 设计文档
+# FDE Station Design Specification
 
 > **Language:** English · [简体中文](fde-platform.zh.md)
 
-> 状态：**规格 + 平台已上线**（v0.1.62，5 台 FDE 容器在跑，2026-11-10 复核；各节里仍标「未实现 / 待决策 / 待公司确认」的项以该处标注为准，不在本行统包）
-> 来源：2026-09-12 六轮设计讨论，归档于内网 Gitea issue #24（主机名见冷层 `~/projects/docs/station-dev-machine.md`）
-> 上游：erix-agent（引擎）；本文只描述**宿主平台**。
+> Status: **specification + platform already live** (v0.1.62, 5 FDE containers running, re-checked 2026-11-10; items still marked "not implemented / pending decision / pending company confirmation" inside a section are governed by that section's own marker — this line does not blanket them)
+> Origin: six rounds of design discussion on 2026-09-12, archived in an internal-network Gitea issue #24 (its hostname lives in the cold layer: `~/projects/docs/station-dev-machine.md`)
+> Upstream: erix-agent (the engine); this document describes **the host platform** only.
 >
-> **本文只写「是什么」**。要理解「为什么」、查看**被否决的方案**、以及未覆盖场景如何推导，读 [`principles.md`](principles.md)。
-> 待补齐的文档清单见 [`../README.md`](../README.md)。
+> **This document states only "what it is".** To understand "why", to see **the rejected options**, and how to derive scenarios it does not cover, read [`principles.md`](principles.md).
+> The list of documents still to be written is in [`../README.md`](../README.md).
 
 ---
 
-## 0. 待决问题（阻塞后续，先看这里）
+## 0. Open questions (blocking downstream work, look here first)
 
-| # | 问题 | 影响 | 状态 |
+| # | Question | Impact | Status |
 |---|---|---|---|
-| Q1 | 公司是否已有统一 LLM 网关（候选分析与活跃度筛查见 [`llm-gateway/llm-gateway-selection.md`](llm-gateway/llm-gateway-selection.md)；one-api / one-hub 已因停更淘汰） | 决定 portal 是「租户绑定」还是「兼做网关」（§11） | ⚠️ 待定 |
-| Q2 | 出口管控（egress）职责归属 | 平台侧保证凭据层（虚拟 key）+ 审计；网络层阻断（容器能否出网、可访问哪些域名）由安全团队负责（§11） | ✅ 已定：外部依赖（安全团队），决策者 2026-09（issue #3） |
-| Q3 | 本地 admin 的定位：仅破窗，还是 FDE 也可用？ | 认证设计（§6） | ⚠️ 待定 |
-| Q4 | LLM 虚拟 key 粒度：每 FDE 一把，还是每客户项目一把？ | 成本归属精度 vs key 数量（§11） | ⚠️ 待定 |
-| Q5 | 端口分级：项目级 + run 级都做，还是先只做项目级？ | 端口模型复杂度（§8） | ⚠️ 待定 |
-| Q6 | 部署形态：同一台宿主机裸 docker，还是将来上 K8s？ | 编排实现（§14）。当前按**裸 Linux host + Docker** 设计 | 暂按裸机 |
-| Q7 | portal 技术栈与依赖政策：零依赖 Node，还是允许框架依赖？ | 实现选型 | ✅ 已定稿（原生 `node:http` + 原生前端、零 Web 框架；运行时依赖 `pg` 与 YAML 配置解析器，principles.md；WP1 落地） |
+| Q1 | Does the company already have a unified LLM gateway (candidate analysis and activity screening: see [`llm-gateway/llm-gateway-selection.md`](llm-gateway/llm-gateway-selection.md); one-api / one-hub were dropped because they stopped being updated) | Decides whether the portal does "tenant binding" or "also acts as the gateway" (§11) | ⚠️ undecided |
+| Q2 | Ownership of egress control | The platform side guarantees the credential layer (virtual key) plus auditing; network-layer blocking (whether a container may reach the network, which domains it may visit) is the security team's job (§11) | ✅ decided: external dependency (security team), decision-maker 2026-09 (issue #3) |
+| Q3 | What local admin is for: break-glass only, or also available to FDEs? | Authentication design (§6) | ⚠️ undecided |
+| Q4 | LLM virtual key granularity: one key per FDE, or one per customer project? | Cost attribution precision vs the number of keys (§11) | ⚠️ undecided |
+| Q5 | Port tiers: build both the project level and the run level, or start with the project level only? | Port-model complexity (§8) | ⚠️ undecided |
+| Q6 | Deployment shape: bare docker on the same host machine, or K8s later? | Orchestration implementation (§14). Currently designed for **a bare Linux host + Docker** | Provisionally bare metal |
+| Q7 | The portal's tech stack and dependency policy: zero-dependency Node, or are framework dependencies allowed? | Implementation choice | ✅ decided (native `node:http` + native frontend, zero web frameworks; runtime dependencies are `pg` and a YAML config parser, principles.md; landed in WP1) |
 
 ---
 
-## 1. 定位
+## 1. Positioning
 
-**给 FDE 的开发工位平台。**
+**The development workstation platform for FDEs.**
 
 | | |
 |---|---|
-| **是什么** | 管理「每个 FDE 一台容器小电脑」的生命周期、身份、访问路径、成本；提供统一的 Web 对话界面驱动容器里的 erix agent；让 FDE 能访问自己项目起的 dev server 页面 |
-| **不是什么** | 不是 agent 实现（那是 erix-agent）；不是多角色编排器（erix 的边界止于单任务）；不是代码托管 |
-| **为什么自研** | FDE 的工作形态（多客户项目并行、需要真机跑 dev server + 浏览器验证、需要人接管）与通用 CI/沙箱平台不匹配；且 erix-agent 的宿主契约（`runToolLoop` 注入式）天然适合做这件事 |
+| **What it is** | Manages the lifecycle, identity, access paths and cost of "one container mini computer per FDE"; provides one shared Web chat interface that drives the erix agent inside the containers; lets an FDE reach the dev server pages started by their own projects |
+| **What it is not** | Not the agent implementation (that is erix-agent); not a multi-role orchestrator (erix's boundary stops at a single task); not code hosting |
+| **Why build it in-house** | The shape of FDE work (several customer projects in parallel, needing a real machine to run dev servers plus browser verification, needing a human to take over) does not match general-purpose CI / sandbox platforms; and erix-agent's host contract (the injectable `runToolLoop`) is naturally suited to doing this |
 
-### 关键前提（讨论已确认）
+### Key premises (confirmed in the discussion)
 
-- 宿主是**一台裸 Linux host**，Docker 自管容器（无 K8s）
-- 容器成本**不是约束**
-- **隔离单元是项目目录（cwd），不是容器**——容器只是「一台小电脑」（v0.1.x 原案写的是「repository / worktree」，**D8 已修订** ⇒ 附录 A.1）
-- 同一项目可以并行多个 run（`ERIX_AGENTD_CAPACITY` 默认 2，run 的数据/notes/transcript/产物各自 per-run 隔离）；**工作文件碰撞由用户自担（git 兜底）**，真出现踩踏再按项目粒度加执行锁——**没有 worktree**（见 [`directory-as-project.md`](directory-as-project.md)「同项目并行放行」）；回流仍走 fork/PR
-- 结对开发**不需要**：fork + PR 即可
+- The host is **one bare Linux host**; containers are managed by Docker itself (no K8s)
+- Container cost **is not a constraint**
+- **The isolation unit is the project directory (cwd), not the container** — the container is just "a mini computer" (the v0.1.x original wrote "repository / worktree"; **D8 has revised it** ⇒ appendix A.1)
+- Several runs may run in parallel in the same project (`ERIX_AGENTD_CAPACITY` defaults to 2; a run's data/notes/transcript/artifacts are isolated per run); **clashes on working files are borne by the user (git is the backstop)**, and only if trampling actually shows up do we add an execution lock at project granularity — **there are no worktrees** (see [`directory-as-project.md`](directory-as-project.md) "parallel runs in the same project allowed"); back-flow still goes through fork/PR
+- Pair programming is **not needed**: fork + PR is enough
 
 ---
 
-## 2. 术语（避免和已有概念混淆）
+## 2. Terminology (to avoid confusion with existing concepts)
 
-| 术语 | 含义 |
+| Term | Meaning |
 |---|---|
-| **FDE 容器** | 一个 FDE 的「小电脑」，长期存在的开发环境 |
-| **project** | 容器内的一个仓库目录 `~/projects/<project>` |
-| **run** | 一次 `runToolLoop` 生命周期（一个 agent 任务） |
-| **worktree** | git 自身的 linked worktree。**当前不是 run 的隔离单元**：run 直接在 `~/projects/<project>`（cwd）里工作（D8 修订 ⇒ 附录 A.1）。v0.1.x 时代的定义是「一个 run 独占的 git worktree `~/worktrees/<project>-<runId>`，分支 `agent/<runId>`」，`prepareWorktree`/`cleanupWorktree` 已整体拆除 |
-| **slot** | 分配给一个 run 的端口块 |
-| **session** | 对话会话（UI 概念），一个 session 串起多次 run |
-| **ingress** | 唯一入口网关（Traefik），所有外部访问必经之路 |
+| **FDE container** | One FDE's "mini computer": a long-lived development environment |
+| **project** | A repository directory inside the container: `~/projects/<project>` |
+| **run** | One `runToolLoop` lifecycle (one agent task) |
+| **worktree** | git's own linked worktree. **It is currently not the isolation unit of a run**: a run works directly inside `~/projects/<project>` (cwd) (the D8 revision ⇒ appendix A.1). The v0.1.x-era definition was "a git worktree exclusively owned by one run, `~/worktrees/<project>-<runId>`, branch `agent/<runId>`", and `prepareWorktree`/`cleanupWorktree` have since been removed wholesale |
+| **slot** | A block of ports assigned to one run |
+| **session** | A chat session (a UI concept); one session strings several runs together |
+| **ingress** | The single entry gateway (Traefik), the mandatory path of every external request |
 
-> ⚠️ 注意 `projects` 一词的双重含义：**开发机**上的 `~/projects/` 是工作区根（pi 逐级加载 AGENTS.md 的地方）；**FDE 容器**里的 `~/projects/<project>` 是用户项目目录。写文档/代码时务必显式区分。
+> ⚠️ Beware the double meaning of the word `projects`: on the **dev machine**, `~/projects/` is the workspace root (where pi loads AGENTS.md level by level); inside an **FDE container**, `~/projects/<project>` is a user project directory. When writing documents or code, always distinguish them explicitly.
 
 ---
 
-## 3. 总体架构
+## 3. Overall architecture
 
-> **issue #117 phase 2 当前口径**：本文件后续保留的旧 LLM 网关细节若提及真实上游 key、per-provider 直发或 station-mock-llm，均属历史方案；当前由 LiteLLM 持有模型目录和上游 credential，Traefik 注入 per-FDE virtual key 并将所有 FDE 路由送往单一 `llm-gateway` service。运行契约见 [`../data/model.md`](../data/model.md) §1.20 与 [`../../deploy/litellm/README.md`](../../deploy/litellm/README.md)。
+> **Current stance for issue #117 phase 2**: where the old LLM-gateway details kept further down in this file mention a real upstream key, per-provider direct sending, or station-mock-llm, all of that is a historical design; today LiteLLM holds the model catalog and the upstream credential, and Traefik injects the per-FDE virtual key and sends every FDE route to the single `llm-gateway` service. The runtime contract is in [`../data/model.md`](../data/model.md) §1.20 and [`../../deploy/litellm/README.md`](../../deploy/litellm/README.md).
 
 ```
                           ┌──────────────────────────────────────────────┐
-   FDE 浏览器 ───────────▶│  ingress: Traefik（host 网络，独占 80/443，   │
-                          │  --api=false，唯一 ingress；不接任何 docker 网络）│
+  FDE browser ───────────▶│  ingress: Traefik (host net; owns 80/443,     │
+                          │ --api=false; sole ingress; joins no docker net)   │
                           └───┬───────────────┬──────────────┬───────────┘
       station.<domain>        │               │ *.fde.<domain>│  llm.<domain>
-      （portal：登录/项目/对话） │               │ （项目预览）   │（LLM 调用：Traefik
-                              ▼               ▼              │  按来源子网注入凭据）
+    (portal: login/projects/chat)│               │ (proj preview) │(LLM calls: Traefik
+                              ▼               ▼              │  injects credentials by source subnet)
                     ┌──────────────────┐  ┌──────────────────────────────┐ ▼
-                    │  station-portal  │  │ FDE 容器 "alice"（仅自己的   │ ┌───────────────┐
-                    │  用户/项目/端口   │  │  /29，如 10.200.1.0/29）    │ │ LLM 网关      │
-                    │  容器生命周期     │  │  station-agentd（守护/桥接）   │ │（backend 网络；│
-                    │  事件/SSE        │  │  station-runner（每 run 子进程）│ │ 数据面 publish │
+                    │  station-portal  │  │ FDE container "alice" (own   │ ┌───────────────┐
+                    │  users/proj/ports │  │ own /29, e.g. 10.200.1.0/29 │ │ LLM gateway   │
+                    │  lifecycle        │  │  station-agentd (daemon/bridge)│ │(backend net;   │
+                    │  events/SSE      │  │  station-runner (child proc/run)│ │ data-plane pub;│
                     └────────┬─────────┘  │  :4000+ dev servers          │ │ 127.0.0.1:4100 │
-                    backend 网络           │  workspace volume            │ │ admin 不发布） │
-                    publish 仅            └──────────────┬───────────────┘ └───────────────┘
-                    127.0.0.1:8080       唯一业务写方      │ 全出站（零监听）：
-                    ┌────────▼─────────┐                │ 经 Traefik /api/internal
-                    │  station-db      │◀───────────────┘（SSE 下行 + POST 上行）
-                    │  postgres        │  （internal API 经 Traefik 回环到 portal；容器不直连 DB）
+                    backend network        │  workspace volume            │ │ admin unpub)   │
+                    publish only          └──────────────┬───────────────┘ └───────────────┘
+                    127.0.0.1:8080       sole DB writer    │ all outbound (zero listening):
+                    ┌────────▼─────────┐                │ via Traefik /api/internal
+                    │  station-db      │◀───────────────┘(SSE downlink + POST uplink)
+                    │  postgres        │  (the internal API loops back to the portal via Traefik; the container never connects to the DB directly)
                     └──────────────────┘
 ```
 
-> 容器内进程命名（station-agentd / station-runner）⚠️ 待决策者确认；容器 ↔ portal 全出站模型为决策者裁定（2026-09，issue #3 评论，D1'/D2'），详见 §10.3 与 [runner-integration.md](runner-integration.md)；H-B 下全出站**经 Traefik**（internal API + LLM 注入，决策者 2026-09，issue #5 定稿）。
+> Process names inside the container (station-agentd / station-runner) ⚠️ pending the decision-maker's confirmation; the fully-outbound container ↔ portal model is the decision-maker's ruling (2026-09, issue #3 comment, D1'/D2'), see §10.3 and [runner-integration.md](runner-integration.md); under H-B everything outbound goes **through Traefik** (internal API + LLM injection, decision-maker 2026-09, issue #5 final).
 
-**网络**（H-B 定稿，决策者 2026-09，issue #5）：
+**Networking** (H-B final, decision-maker 2026-09, issue #5):
 ```
-Traefik：host 网络（零 docker 网络接入；宿主天然是每座 bridge 的 .1 端点，可达所有 /29）
+Traefik: host network (no docker network attached at all; the host is naturally the .1 endpoint of every bridge, so it can reach every /29)
 docker network: backend    ← portal + station-db + station-litellm（litellm profile）
-docker network: fde-alice  ← 只给 alice 的容器（10.200.1.0/29，portal 管 IPAM）
+docker network: fde-alice  ← only alice's containers (10.200.1.0/29, the portal manages IPAM)
 docker network: fde-bob    ← ...（10.200.2.0/29）
-~~edge / control~~ 已取消：Traefik 在 host 不需要 edge；control 共享网络是横向越权根源（§5）
+~~edge / control~~ dropped: Traefik on the host needs no edge; the shared control network was the root of lateral privilege escalation (§5)
 ```
 
-> **网络与访问拓扑的单一事实来源见 [`topology.md`](topology.md)**（拓扑、IPAM、链路 L1–L10、路由模型、加固清单、连通矩阵、reconciler、实测证据）；本文 §5/§6.4/§10.3/§11 已按 H-B 对齐，细节以 topology.md 为准。
+> **The single source of truth for the network and access topology is [`topology.md`](topology.md)** (topology, IPAM, links L1–L10, routing model, hardening checklist, connectivity matrix, reconciler, measured evidence); §5/§6.4/§10.3/§11 of this document are already aligned to H-B, and the details are governed by topology.md.
 
 ---
 
-## 4. 组件职责
+## 4. Component responsibilities
 
-| 组件 | 职责 | 明确不做 |
+| Component | Responsibilities | Explicitly not done |
 |---|---|---|
-| `station-edge`（Traefik，**host 网络**，独占 80/443，`--api=false`） | TLS、按 host 路由、forwardAuth、**LLM 凭据按来源子网注入**（H-B，§11）、访问日志（原始，非审计真相）、唯一对外入口 | 不碰业务逻辑 |
-| `station-portal` | 用户系统、项目/端口分配、容器生命周期、事件与消息、SSE、LLM 网关**租户绑定**（虚拟 key 的开通/吊销/额度，见 §11；网关本身是独立组件，不是 portal 内部模块）、用量记账 | 不跑 agent、不做工具执行、不自写 LLM 流式代理 |
-| `station-db`（Postgres） | 用户/会话/消息/transcript/events/端口表/用量/审计 | 不存代码 |
-| `fde-<name>`（FDE 容器） | `station-agentd`（常驻守护/桥接，唯一出站连 portal）+ `station-runner`（每 run 一个子进程，跑 erix agent）+ dev servers（进程模型见 [runner-integration.md](runner-integration.md) §2，命名 ⚠️ 待决策者确认）；平台状态一律经 portal internal API 落 DB——**容器不直连 DB**（决策者 2026-09，issue #3 评论） | 不 publish 端口、**不监听任何对外端口**、不挂 `docker.sock`、**不持有平台密钥（含 DB 凭据）**——唯一平台凭据为 per-container token，仅 agentd 持有 |
+| `station-edge` (Traefik, **host networking**, exclusively owns 80/443, `--api=false`) | TLS, routing by host, forwardAuth, **LLM credential injection by source subnet** (H-B, §11), access logs (raw, not the audit truth), the single outward-facing entry point | Does not touch business logic |
+| `station-portal` | The user system, project/port allocation, container lifecycle, events and messages, SSE, LLM-gateway **tenant binding** (opening / revoking / quota of virtual keys, see §11; the gateway itself is a separate component, not a module inside the portal), usage accounting | Does not run agents, does not execute tools, does not hand-roll an LLM streaming proxy |
+| `station-db` (Postgres) | Users/sessions/messages/transcript/events/port tables/usage/audit | Does not store code |
+| `fde-<name>` (an FDE container) | `station-agentd` (the resident daemon/bridge, the only thing making outbound connections to the portal) + `station-runner` (one child process per run, running the erix agent) + dev servers (process model: see [runner-integration.md](runner-integration.md) §2, naming ⚠️ pending the decision-maker's confirmation); platform state always lands in the DB through the portal's internal API — **the container never connects to the DB directly** (decision-maker 2026-09, issue #3 comment) | Does not publish ports, **listens on no outward-facing port**, does not mount `docker.sock`, **holds no platform secret (DB credentials included)** — the only platform credential is the per-container token, held by agentd alone |
 
-**只有 `station-docker-proxy` 挂 `/var/run/docker.sock`（只读）**；portal **不直挂**，经 `DOCKER_HOST=tcp://station-docker-proxy:2375` 访问 Docker API——proxy 为（自研零依赖 Node admission proxy，方法+路径白名单 12 条 + `POST /containers/create` 参数级 allowlist；完整契约见 deploy-contract §5.1。原「tecnativa/docker-socket-proxy + 类别级 env 白名单」方案已被替换）。FDE 容器永不挂。
+**Only `station-docker-proxy` mounts `/var/run/docker.sock` (read-only)**; the portal **does not mount it directly**, it reaches the Docker API through `DOCKER_HOST=tcp://station-docker-proxy:2375` — the proxy is an in-house zero-dependency Node admission proxy (a 12-entry method+path allowlist plus a parameter-level allowlist for `POST /containers/create`; the full contract is in deploy-contract §5.1. The earlier "tecnativa/docker-socket-proxy + category-level env allowlist" design has been replaced). FDE containers never mount it.
 
 ---
 
