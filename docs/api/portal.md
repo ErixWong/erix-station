@@ -957,32 +957,32 @@ Issuance rules:
 | Revocation | `revoked_at` set / TTL expired / allocation `released` / user `disabled` / **logout of the issuing session (#429, along the `login_session_id` lineage, see §2.4)** all invalidate it (the first three are re-checked by forwardAuth on every request; logout revocation is a write-side reclaim, forwardAuth only sees `state='revoked'`) |
 | Upstream visibility | **neither the preview cookie nor the portal session cookie ever reaches the preview upstream**: both are host-only and are only sent on their own host; the Traefik `strip-cookie` middleware deletes `Cookie` after the allow-through (fde-platform §6.4)——the request headers the upstream dev server receives contain **no `Cookie`** |
 
-#### 撤 grant 的口径（`state → revoked`，issue #252）
+#### Revoke-grant terms (`state → revoked`, issue #252)
 
-三个写入口共用同一条 UPDATE 形状（`portal/src/offboarding.js` 的 `release-network-routes`、
-`portal/src/portalloc.js` 的 `moveFdePreviewBlock`、`portal/src/admin.js` 的停用用户）；
-登出撤销（#429，`auth.js revokeSession` 的 CTE）是第四个写入口——**命中列换成 `login_session_id` 血缘**，
-但 SET 形状与谓词口径（只撤 `active`、`COALESCE` 写 `revoked_at`）与下面逐字同形：
+Three write entrypoints share one and the same UPDATE shape (the `release-network-routes` of
+`portal/src/offboarding.js`, the `moveFdePreviewBlock` of `portal/src/portalloc.js`, the user-disabling path of
+`portal/src/admin.js`); logout revocation (#429, the CTE of `auth.js revokeSession`) is the fourth write entrypoint——
+**the matched column becomes the `login_session_id` lineage**, but the SET shape and the predicate terms (only revoke `active`, write `revoked_at` via `COALESCE`) are verbatim the same as below:
 
 ```sql
 UPDATE preview_grants SET state = 'revoked', revoked_at = COALESCE(revoked_at, now())
- WHERE allocation_id = ANY($1::uuid[]) AND state = 'active'      -- 只撤 active
+ WHERE allocation_id = ANY($1::uuid[]) AND state = 'active'      -- only revoke active
 ```
 
-| 点 | 口径 | 为什么 |
+| Point | Terms | Why |
 |---|---|---|
-| 哪些状态会被撤 | **只有 `state='active'`** | forwardAuth 只认 `state='active'`（§2.7 第 2 步）⇒ 只有它还在授予访问 |
-| `used` 为什么不撤 | 保留原状，连 `used_at` 都不碰 | 已消费的 ticket 是**历史事实**、本身不再授予访问；还活着的是它派生的 `session`（`parent_ticket_id` 指向它），而 session 是 active、同批被单独撤。把 `used` 塞进 `revoked` 会撞 baseline 的双向 CHECK `(state = 'used') = (used_at IS NOT NULL)`（= `preview_grants_check3`，真机即 500）；「顺手 `used_at = NULL`」虽过 CHECK，却抹掉「这张票何时被谁消费」的审计事实（**篡改历史**，禁止） |
-| `expired` / `revoked` | 不动 | 已不授予访问，由 reaper 清理（本节 reaper 语义） |
-| 幂等 | 撤 **0 行也算成功**，语句**无条件发** | offboarding 的撤权**不许**挂在「本次真的释放了行」上：重试路径上本 FDE 的 allocation 早已 `released` ⇒ 守卫为假 ⇒ 撤权整段被**静默跳过**（真机留下 21 条残渣、步骤却记 `done`、`last_error` 空）。因此 id 集合取本 FDE 的**全部** allocation（含历史已 `released` 的），两个计数分开写日志 |
-| 存量残渣 | 一次性由迁移 `deploy/migrations/0020-preview-grant-revoke-repair.sql` 撤掉「已释放 allocation 上仍 `active`」的凭证；`used` 行按同一口径保留 | baseline 冻结（sha256）⇒ 数据修复只走增量迁移；迁移可重放（第二次零行变更），且**不碰任何约束** |
-| 回归保护 | `portal/test/preview-ports.test.js` 与 `portal/test/offboarding.test.js` 的 fake **逐条同名**模拟 `preview_grants` 的 baseline CHECK（含双向的 `used ⇔ used_at`），违反 ⇒ **语句级**抛 `23514`（规则集中在 `portal/test/preview-grant-checks.js`） | 旧 fake 只模拟 `revoked ⇔ revoked_at` ⇒ 这类 bug 在单测里**结构上不可能**被发现（#252 能活到真机的根因） |
+| Which states get revoked | **only `state='active'`** | forwardAuth only accepts `state='active'` (§2.7 step 2) ⇒ only that one is still granting access |
+| Why `used` is not revoked | kept as is, `used_at` is not even touched | a consumed ticket is **a historical fact** and by itself no longer grants access; what is still alive is the `session` it derived (`parent_ticket_id` points to it), and that session is active and is revoked separately in the same batch. Forcing `used` into `revoked` hits the baseline's bidirectional CHECK `(state = 'used') = (used_at IS NOT NULL)` (= `preview_grants_check3`, on a real machine that is a 500); "setting `used_at = NULL` in passing" does pass the CHECK, yet it erases the audit fact of "when and by whom this ticket was consumed" (**tampering with history**, forbidden) |
+| `expired` / `revoked` | untouched | they no longer grant access and are cleaned up by the reaper (this section's reaper semantics) |
+| Idempotency | revoking **0 rows also counts as success**, and the statement is **sent unconditionally** | offboarding's revocation **must not** hang on "this run really released rows": on a retry path this FDE's allocations were long ago `released` ⇒ the guard is false ⇒ the whole revocation is **silently skipped** (a real machine was left with 21 residue rows while the step was recorded as `done` with an empty `last_error`). Therefore the id set takes **all** of this FDE's allocations (including ones already `released` in the past), and the two counts are written to the log separately |
+| Pre-existing residue | one-off, by the migration `deploy/migrations/0020-preview-grant-revoke-repair.sql`, revoking the credentials still `active` on already released allocations; `used` rows are kept under the same terms | the baseline is frozen (sha256) ⇒ data repair only goes through incremental migrations; the migration is replayable (the second run changes zero rows), and **touches no constraint** |
+| Regression protection | the fakes of `portal/test/preview-ports.test.js` and `portal/test/offboarding.test.js` simulate the baseline CHECK of `preview_grants` **one by one under the same names** (including the bidirectional `used ⇔ used_at`), a violation ⇒ a **statement-level** throw of `23514` (the rules live in `portal/test/preview-grant-checks.js`) | the old fake only simulated `revoked ⇔ revoked_at` ⇒ this class of bug was **structurally impossible** to catch in unit tests (the root cause of #252 surviving to a real machine) |
 
-> DDL 已落地（schema.sql §4 / model.md §1.21）：`preview_grants` 表（`token_hash UNIQUE`、`kind ∈ {ticket,session}`、`state ∈ {active,used,revoked,expired}`、`user_id`→`users`（主体）、`issuer_id`→`users`（ticket 签发者，session 系统派生可空）、`allocation_id`→`port_allocations`、`parent_ticket_id`→`preview_grants.id`（ticket→session 关联，可空）、`expires_at`、`used_at`、`revoked_at`、`last_seen_at`、`created_at`、`created_ip`、`created_ua`），并加 reaper 定期清理过期行。
+> The DDL has landed (schema.sql §4 / model.md §1.21): the `preview_grants` table (`token_hash UNIQUE`, `kind ∈ {ticket,session}`, `state ∈ {active,used,revoked,expired}`, `user_id`→`users` (the subject), `issuer_id`→`users` (the ticket's issuer; for a session it is system-derived and nullable), `allocation_id`→`port_allocations`, `parent_ticket_id`→`preview_grants.id` (the ticket→session association, nullable), `expires_at`, `used_at`, `revoked_at`, `last_seen_at`, `created_at`, `created_ip`, `created_ua`), plus a reaper that periodically cleans up expired rows.
 >
-> **DDL/契约（B3/B4/B11）**：`issuer_id`（ticket 的签发者；session 为系统派生、可空）与 `parent_ticket_id`（ticket→session 关联，可空）已落 `preview_grants`；`user_id` 语义 = **主体（被授权访问的身份）**。reaper 语义：`active` 且 `expires_at <= now()` → `state='expired'`（懒打标）；allocation 释放 / 显式吊销 → `state='revoked'`（同事务写 `revoked_at`）；ticket 消费 → `state='used'`（同事务写 `used_at`）。**所有凭证查询显式带 `state='active'`**（B11）。
+> **DDL/contract (B3/B4/B11)**: `issuer_id` (the ticket's issuer; for a session it is system-derived and nullable) and `parent_ticket_id` (the ticket→session association, nullable) have landed in `preview_grants`; `user_id` semantics = **the subject (the identity granted access)**. reaper semantics: `active` and `expires_at <= now()` → `state='expired'` (lazy marking); allocation release / explicit revocation → `state='revoked'` (writing `revoked_at` in the same transaction); ticket consumption → `state='used'` (writing `used_at` in the same transaction). **Every credential query explicitly carries `state='active'`** (B11).
 >
-> **URL ticket 脱敏（B3）**：`preview_ticket` 是 URL 中的凭证，必须脱敏——① **审计**：`audit_log.details` 只记 `grant_kind='ticket'` + `grant_id` + token 哈希前缀，**不记 ticket 明文**；② **access log**：Traefik 原始 access log 对 `*.fde.<base>` 的 `preview_ticket` 查询参数**脱敏/不记录**（accessLog fields 排除 query，或 reconciler 对 `*.fde.<base>` 不记 query string）；③ **浏览器 history/地址栏**：第 6 步 `302 Location` 剔除 `preview_ticket`，地址栏/历史不留 ticket；④ **Referer**：预览响应统一 **`Referrer-Policy: no-referrer`**（fde-platform §6.3），ticket URL 不会经 Referer 泄漏给子资源/外链。
+> **URL ticket redaction (B3)**: `preview_ticket` is a credential in the URL and must be redacted——① **audit**: `audit_log.details` records only `grant_kind='ticket'` + `grant_id` + the token hash prefix, **not the ticket plaintext**; ② **access log**: Traefik's raw access log **redacts / does not record** the `preview_ticket` query parameter of `*.fde.<base>` (accessLog fields excludes the query, or the reconciler does not record the query string for `*.fde.<base>`); ③ **browser history / the address bar**: step 6's `302 Location` strips `preview_ticket`, so the address bar / history keep no ticket; ④ **Referer**: preview responses uniformly send **`Referrer-Policy: no-referrer`** (fde-platform §6.3), so the ticket URL never leaks to subresources / external links via Referer.
 
 ### 2.9 P1 本地账号生命周期（bootstrap / 建第二个 FDE / 禁用恢复 / 密码与 TOTP）
 
