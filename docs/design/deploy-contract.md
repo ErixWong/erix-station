@@ -104,34 +104,34 @@ Architecture decisions already made (spec appendix A D1~D10 + topology D-1~D-10)
 
 > **`station-db` container hardening (consistent with the other three services)**: `security_opt: [no-new-privileges]` + `cap_drop: [ALL]`, and explicitly adding back the minimal capabilities needed for postgres initialization `CHOWN` / `DAC_OVERRIDE` / `FOWNER` / `SETGID` / `SETUID` (the official entrypoint starts as root, chowns the data directory, then drops privileges to `postgres` via gosu). Already verified with an empty volume that bringing up the stack lets the DB complete first-time initialization (create the database / apply schema / set role passwords) and become healthy.
 
-### 2.3 healthcheck 命令与阈值（写死）
+### 2.3 healthcheck commands and thresholds (hard-coded)
 
-| 服务 | test | interval | timeout | retries | start_period |
+| Service | test | interval | timeout | retries | start_period |
 |---|---|---|---|---|---|
 | `station-db` | `["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]` | 5s | 5s | 10 | 10s |
-| `station-portal` | `["CMD", "node", "portal/src/cli.js", "healthcheck"]`（= 容器内 `fetch http://127.0.0.1:8080/healthz` 只看 `res.ok`；`/healthz` 与 `/api/health` 是同一个 handler，`portal/src/http.js:1218`） | 10s | 5s | 5 | 30s |
-| `station-litellm` | Python `urllib` GET `http://127.0.0.1:4000/health/readiness`；HTTP 200 即健康 | 10s | 5s | 6 | 60s |
-| `station-edge` | 无（见 §2.2；`--api=false` 下无 in-band ping） | — | — | — | — |
-| `station-docker-proxy` | `["CMD", "node", "-e", "fetch('http://127.0.0.1:2375/_ping')…"]`（proxy 自带的 `/_ping`；**本表此前写的是「无」，与 compose 不符，261128 现验更正**） | 10s | 5s | 5 | 5s |
+| `station-portal` | `["CMD", "node", "portal/src/cli.js", "healthcheck"]` (= in-container `fetch http://127.0.0.1:8080/healthz`, only looking at `res.ok`; `/healthz` and `/api/health` are the same handler, `portal/src/http.js:1218`) | 10s | 5s | 5 | 30s |
+| `station-litellm` | Python `urllib` GET `http://127.0.0.1:4000/health/readiness`; HTTP 200 means healthy | 10s | 5s | 6 | 60s |
+| `station-edge` | none (see §2.2; under `--api=false` there is no in-band ping) | — | — | — | — |
+| `station-docker-proxy` | `["CMD", "node", "-e", "fetch('http://127.0.0.1:2375/_ping')…"]` (`/_ping` shipped with the proxy itself; **this table previously wrote "none", which is inconsistent with compose, corrected by the 261128 present verification**) | 10s | 5s | 5 | 5s |
 
-> portal healthcheck 语义：`/api/health` 返回 200 当且仅当「DB 可达 + 迁移已到 head（§3）+ 无致命初始化错误」——这使 `depends_on: station-db (service_healthy)` 传递的 readiness 链成立（§8）。
+> portal healthcheck semantics: `/api/health` returns 200 if and only if "the DB is reachable + migrations are at head (§3) + no fatal initialization error" —— this makes the readiness chain propagated by `depends_on: station-db (service_healthy)` hold (§8).
 >
-> **判据是状态码 / 进程退出码，不是响应体（#515 / 261115-11 实测钉住，不是推理）**：
-> `station-portal healthcheck` 的实际执行链 = `node portal/src/cli.js healthcheck` → `fetch http://127.0.0.1:<PORT>/healthz`
-> → **只看 `res.ok`**（`portal/src/cli.js#healthcheck` 不解析 body）⇒ 容器健康日志里的 `Output` 就是 CLI 自己打的
-> 那一行 `ok`（实测 `docker inspect -f '{{json .State.Health}}' station-portal` 的 `Log[].Output = "ok\n"`、
-> `ExitCode: 0`）。推论：**往 200 的响应体里 additive 地加键对健康检查结构性安全**——本条就是为 #515 加的
-> `partialBuffer` 观测块留的口径（改前 `GET /healthz` = `{"status":"ok"}`，改后 =
-> `{"status":"ok","partialBuffer":{"entries":0,"maxEntries":32,"evictedActive":0}}`，同一条 compose 命令两次
-> 都 `rc=0`；块内字段与红线见 `docs/api/portal.md` §5.1 的那条已接受损失注记 +
-> `portal/test/healthz-partial-buffer.test.js`）。**反过来不成立**：状态码语义（200=就绪 / 503=`migration_failed`）
-> 与 503 的错误信封**不许**为观测目的而动——§8 的 readiness 链吃的是它们，不是 body。
+> **the criterion is the status code / the process exit code, not the response body (nailed by the #515 / 261115-11 measured test, not reasoning)**:
+> the actual execution chain of `station-portal healthcheck` = `node portal/src/cli.js healthcheck` → `fetch http://127.0.0.1:<PORT>/healthz`
+> → **only look at `res.ok`** (`portal/src/cli.js#healthcheck` does not parse the body) ⇒ the `Output` in the container health log is what the CLI prints itself
+> that `ok` line (measured: `docker inspect -f '{{json .State.Health}}' station-portal` gives `Log[].Output = "ok\n"`,
+> `ExitCode: 0`). Corollary: **additively adding keys into the 200 response body is structurally safe for the healthcheck** —— this very clause was added for #515
+> the criteria left by the `partialBuffer` observation block (before the change `GET /healthz` = `{"status":"ok"}`, after the change =
+> `{"status":"ok","partialBuffer":{"entries":0,"maxEntries":32,"evictedActive":0}}`, the same compose command twice
+> both give `rc=0`; for the fields in the block and the red lines see the accepted-loss note in `docs/api/portal.md` §5.1 +
+> `portal/test/healthz-partial-buffer.test.js`). **the converse does not hold**: the status-code semantics (200=ready / 503=`migration_failed`)
+> and the error envelope of 503 **must not** be touched for observation purposes —— the readiness chain in §8 consumes them, not the body.
 >
-> **同一口径的第二例（#586 / 工单 261116-12）**：`version: {station, revision, builtAt}` 也是 additive
-> 进 200 的（改后 = `{"status":"ok","version":{…},"partialBuffer":{…}}`），因为发版事故里「跑的到底是
-> 哪份构建」对外零读数。它**不带引擎版本**（portal 侧引擎与每台 FDE 的引擎是两个数，混进一个公开零鉴权
-> 端点必被读错），读法只有一条：`portal/src/version-info.js` → `readBuildInfo()` → 镜像内 `build-info.json`，
-> 取不到就是 `unknown`。判据：`portal/test/health-version.test.js`；三格口径见 `docs/api/portal.md` §4.16。
+> **a second case of the same criteria (#586 / ticket 261116-12)**: `version: {station, revision, builtAt}` is also additive
+> into the 200 (after the change = `{"status":"ok","version":{…},"partialBuffer":{…}}`), because in a release incident "which build is actually
+> running" had zero external reading. It **does not carry the engine version** (the engine on the portal side and the engine on each FDE are two numbers; mixing them into one public, zero-auth
+> endpoint will surely be misread); there is only one way to read it: `portal/src/version-info.js` → `readBuildInfo()` → `build-info.json` in the image,
+> if it cannot be fetched it is `unknown`. The criterion: `portal/test/health-version.test.js`; the three-cell criteria are in `docs/api/portal.md` §4.16.
 
 ### 2.4 `env_file` 约定与凭据注入
 
