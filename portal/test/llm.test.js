@@ -2916,7 +2916,7 @@ test('setFdeBudget 回读失败（keyInfo 抛错）⇒ PUT 响应仍带 model（
   // 写入已生效（COMMIT 已过）：DB 两列已更新。
   assert.equal(pool.bindings[0].budget_usd, 8);
   assert.equal(pool.bindings[0].budget_period, '1mo');
-  // 形状与 GET budget 一致：10 键含 model（回读失败不得缺 model，否则同一 PUT 端点两种形状）。
+  // 形状与 GET budget 一致：9 键含 model（回读失败不得缺 model，否则同一 PUT 端点两种形状）。
   assert.deepEqual(Object.keys(quota).sort(), [
     'budget_duration', 'budget_period', 'budget_reset_at', 'budget_usd', 'max_budget', 'model', 'remaining', 'spend', 'spend_scope',
   ]);
@@ -2928,6 +2928,22 @@ test('setFdeBudget 回读失败（keyInfo 抛错）⇒ PUT 响应仍带 model（
   assert.equal(quota.spend_scope, 'period');
   // 成功路径本会调 keyInfo（回读）且它抛错；回读失败分支不新增任何网关调用。
   assert.equal(pool.gatewayCalls.filter((c) => c.method === 'keyInfo').length, 1, '回读只试过 keyInfo 一次，失败分支不再碰网关');
+});
+
+test('setFdeBudget 回读失败 + 取 model 的 DB 查询也抛 ⇒ PUT 不失败、model 降级 null（#1092 评审修 1：补取字段不得把已生效的写入拖成 500）', async () => {
+  const pool = budgetPool({ budgetUsd: 8, budgetPeriod: '1mo' });
+  pool.keyInfoError = new Error('gateway unreachable');
+  // 让 catch 分支里那条 `SELECT … AS model` 也抛（模拟 DB 抖动）。
+  const realQuery = pool.query.bind(pool);
+  pool.query = async (sql, params) => {
+    if (String(sql).includes('AS model')) throw new Error('db blip');
+    return realQuery(sql, params);
+  };
+  const quota = await setFdeBudget(pool, { fdeName: 'alice', budgetUsd: 8, budgetPeriod: '1mo', gateway: pool });
+  assert.equal(pool.bindings[0].budget_usd, 8, '写入已生效');
+  assert.equal(quota.model, null, '补取 model 失败 ⇒ 降级 null，不编造');
+  assert.equal(quota.spend, null);
+  assert.equal(quota.remaining, null);
 });
 
 test('getFdeBudget：额度两列取 DB、明细取网关、绝不外汋明文 api_key、keyInfo 出网传 sha256（必修 1）、有 budget_duration⇒spend_scope=period', async () => {

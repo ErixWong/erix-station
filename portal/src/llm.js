@@ -1598,7 +1598,15 @@ export async function setFdeBudget(pool, { fdeName, budgetUsd, budgetPeriod = DE
     // #1092 评审修 1：回读失败只是**网关不可达**，DB 仍在 ⇒ model 仍要带（与成功路径 getFdeBudget→projectQuota
     // 同形，否则同一 PUT 端点两种形状，违背「形状同 GET」的文档承诺）。**不碰网关**，只再查一次 DB，且复用
     // #1081 的同源片段 fdeActiveBindingModelNameSql（谓词与心跳/会话派生同源，不手抄第二份）：有 active 绑定即真值，否则 null。
-    const modelRow = await pool.query(`SELECT ${fdeActiveBindingModelNameSql('$1')} AS model`, [userId]);
+    // ⚠ 这次 DB 查询**自身也要兜住**（#1092 评审修 1）：本分支的全部意义是「写入已生效，别让回读失败把 PUT 变成错误」。
+    //   若再取 model 也抛（DB 抖动），绝不能让它把 PUT 拖成 500 ⇒ 降级 model=null 并留 warn（不静默吞）。
+    let model = null;
+    try {
+      const modelRow = await pool.query(`SELECT ${fdeActiveBindingModelNameSql('$1')} AS model`, [userId]);
+      model = modelRow.rows?.[0]?.model ?? null;
+    } catch (modelErr) {
+      console.warn('setFdeBudget: 回读失败后再取 model 也失败，model 降级为 null（不影响已生效的写入）:', modelErr?.message ?? modelErr);
+    }
     return {
       budget_usd: hasBudget ? budgetUsd : null,
       budget_period: period,
@@ -1608,7 +1616,7 @@ export async function setFdeBudget(pool, { fdeName, budgetUsd, budgetPeriod = DE
       spend: null,
       remaining: null,
       spend_scope: hasBudget ? 'period' : 'lifetime',
-      model: modelRow.rows?.[0]?.model ?? null,
+      model,
     };
   }
 }
