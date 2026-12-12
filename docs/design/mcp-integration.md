@@ -355,7 +355,7 @@ export function createMcpTool({ pool, log })
 | action | behavior | failure semantics |
 |---|---|---|
 | `list` | list servers: `name / exposure / status / tool count`; for a server whose `tools` is empty, **trigger one `tools/list`** (lazy start) and backfill the DB (§6.6) | a single server's failure affects only that entry |
-| `search` | do a case-insensitive substring match over the **local cache** (`mcp.json`'s `tools`) (server name + tool name + description); return `server + tool + a short description`; `hidden` never appears | no hit ⇒ state plainly "no hit; if that server has never been connected, run `list` first to trigger discovery" |
+| `search` | do a case-insensitive substring match over the **local cache** (`mcp.json`'s `tools`) (server name + tool name + description); return `server + tool + a short description`; `hidden` never appears | no hit ⇒ state plainly 「无命中；若该 server 从未连过，先 `list` 触发发现」 — the emitted text, meaning: no hit; if this server has never connected, run `list` first to trigger discovery |
 | `call` | **must** give `server` + `tool`; allowed only if the cache has this tool for this server (prevents ambiguity and over-reach); lazy start then `tools/call` | `mcp_tool_unknown` / `mcp_tool_hidden` / `mcp_call_timeout` / `mcp_unreachable` / `mcp_frame_too_large` |
 | `status` | per server `{state, lastError, toolsCached}`, does not trigger a connection | — |
 
