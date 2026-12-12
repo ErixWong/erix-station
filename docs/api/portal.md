@@ -1044,22 +1044,22 @@ station-portal user enable  --login <login>
 >
 > ⚠️ awaiting the decision-maker's confirmation: whether TOTP itself is kept **mandatory** (spec §7.1 already writes "mandatory TOTP"; treated as decided here, only the algorithm parameters stay to be confirmed; **current state**: accounts with no TOTP enrolled already go passphrase-straight, so "mandatory" holds only for accounts that have TOTP enrolled, see the note above); whether the admin count ceiling is tightened to 1.
 
-### 2.10 授权矩阵（P1）
+### 2.10 The authorization matrix (P1)
 
-四类主体：`admin`（本地破窗 admin）、`普通 FDE`（本人资源）、`同租户已认证`（`org-visible` 的观者）、`公开`（未认证 / `public` 观者）。资源归属默认按「当前登录用户」过滤，他人资源一律 `404`（§1.2）。
+Four kinds of subjects: `admin` (the local break-glass admin), `ordinary FDE` (their own resources), `same-tenant authenticated` (a viewer of `org-visible`), `public` (unauthenticated / a `public` viewer). Resource ownership is filtered by "the currently logged-in user" by default; someone else's resources are uniformly `404` (§1.2).
 
-| 主体 | 自己的项目 | 自己的会话/run | 自己的审批（**未交付**，§4.8）| 预览访问（exposure） | 用户管理 / 全局 |
+| Subject | Their own projects | Their own sessions/runs | Their own approvals (**not delivered**, §4.8) | Preview access (exposure) | User management / global |
 |---|---|---|---|---|---|
-| `admin` | 读/写/删；运维视角可**读全部 FDE 项目**（每次读他人资源写审计 + 告警） | 读/写/stop；运维视角可读全部会话/run | 决定自己的审批单；运维视角可读全部审批单 | 可对任意 allocation 签发 ticket（含 `private` 他人；`issuer_id`=admin、主体 `user_id`=admin，forwardAuth 按主体 + **admin 例外**放行并写审计）与开 `public` | 建/禁用/恢复用户、重置口令/TOTP、吊销会话/ticket、offboarding（§2.9） |
-| `普通 FDE` | 仅本人项目（他人 → `404`） | 仅本人 session/run | 仅本人审批单（他人 → `404`） | 本人 `private` + 任意 `org-visible` + `public`；**不得开 `public`**（`403 forbidden`，§4.7） | 无 |
-| `同租户已认证` | ✗（`404`） | ✗（`404`） | ✗（`404`） | 仅 `org-visible` allocation 的预览（ticket 绑定其 `user_id`） | 无 |
-| `公开`（未认证） | ✗（`401`/`404`） | ✗ | ✗ | 仅 `public` allocation 的预览（无凭证，审计 `actor_id=NULL`） | 无 |
+| `admin` | read/write/delete; from the ops view may **read all FDE projects** (every read of someone else's resource writes audit + an alert) | read/write/stop; from the ops view may read all sessions/runs | decides their own approval requests; from the ops view may read all approval requests | may issue a ticket for any allocation (including someone else's `private`; `issuer_id`=admin, subject `user_id`=admin, forwardAuth passes it by subject + **the admin exception** and writes audit) and may turn on `public` | create/disable/restore users, reset passphrase/TOTP, revoke sessions/tickets, offboarding (§2.9) |
+| `ordinary FDE` | only their own projects (others → `404`) | only their own session/run | only their own approval requests (others → `404`) | their own `private` + any `org-visible` + `public`; **may not turn on `public`** (`403 forbidden`, §4.7) | none |
+| `same-tenant authenticated` | ✗ (`404`) | ✗ (`404`) | ✗ (`404`) | preview of `org-visible` allocations only (the ticket is bound to their `user_id`) | none |
+| `public` (unauthenticated) | ✗ (`401`/`404`) | ✗ | ✗ | preview of `public` allocations only (no credential, audit `actor_id=NULL`) | none |
 
-> 口径补充：`org-visible`/`public` 的预览仍需经 portal（§2.8 签发 ticket / 直接跳转），且 forwardAuth 每请求重查 `users.status` 与 allocation `state`（§2.7）；「同租户可见」只是 exposure 的放宽，不等于可读他人项目/会话/run 数据。
+> Terms supplement: previewing `org-visible`/`public` still goes through portal (§2.8 issues the ticket / direct redirect), and forwardAuth re-queries `users.status` and the allocation `state` on every request (§2.7); "same-tenant visible" is only a loosening of exposure, it does not mean someone else's project/session/run data may be read.
 >
-> **LLM 额度/用量（#808）**：普通 FDE 可通过 `/api/me/llm-quota`、`/api/me/llm-usage`（§2.14 / §2.15）读**自己的**额度/用量；**他人不可**——这两个端点人**一律**取 `session.user.fde_name`，**无 `fde_name` 参数面**，结构上看不了别人的账。读**别人**的额度/用量仍走 admin-only 的 §4.10。
+> **LLM quota/usage (#808)**: an ordinary FDE may read **their own** quota/usage via `/api/me/llm-quota`, `/api/me/llm-usage` (§2.14 / §2.15); **not anyone else's** — these two endpoints **always** take `session.user.fde_name` and have **no `fde_name` parameter surface**, so structurally you cannot look at someone else's bill. Reading **someone else's** quota/usage still goes through admin-only §4.10.
 >
-> **ticket 的 `issuer_id` 与主体 `user_id`（B4，三处口径一致）**：签发（§2.8）记录两者——`issuer_id` = 谁签的（登录用户），`user_id` = 主体（被授权访问的身份）；forwardAuth 的 `private` 判定（§2.7 第 5 步）用**主体** + **admin 例外**；审计（§2.7）同时记 `subject_id`/`issuer_id`。普通 FDE 自签 = issuer = subject = owner；admin 代签他人 private = issuer = subject = admin。
+> **The ticket's `issuer_id` and the subject `user_id` (B4, consistent across the three places)**: issuance (§2.8) records both — `issuer_id` = who signed it (the logged-in user), `user_id` = the subject (the identity granted access); forwardAuth's `private` check (§2.7 step 5) uses **the subject** + **the admin exception**; the audit (§2.7) records `subject_id`/`issuer_id` together. An ordinary FDE self-signing = issuer = subject = owner; an admin signing someone else's private on their behalf = issuer = subject = admin.
 
 ### 2.11 跨站请求防护（#234，工单 `feat-261013-01`）
 
