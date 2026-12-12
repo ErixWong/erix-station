@@ -98,6 +98,8 @@
 | [`../README.zh.md`](../README.zh.md) | **The Chinese mirror** of the repo front page [`../README.md`](../README.md): the language switch line sits at the top, the English version owns the wording | ✅ mirror (follows the English version) |
 | [`../deploy/README.zh.md`](../deploy/README.zh.md) | **The Chinese mirror** of the deployment notes [`../deploy/README.md`](../deploy/README.md): the language switch line sits at the top, the English version owns the wording | ✅ mirror (follows the English version) |
 | [`../runner/README.zh.md`](../runner/README.zh.md) | **The Chinese mirror** of the runner notes [`../runner/README.md`](../runner/README.md): the language switch line sits at the top, the English version owns the wording | ✅ mirror (follows the English version) |
+| [`../portal/README.zh.md`](../portal/README.zh.md) | **The Chinese mirror** of the portal notes [`../portal/README.md`](../portal/README.md): the language switch line sits at the top, the English version owns the wording | ✅ mirror (follows the English version) |
+| [`assets/admin-console/README.zh.md`](assets/admin-console/README.zh.md) | **The Chinese mirror** of the admin-console screenshot asset rules [`assets/admin-console/README.md`](assets/admin-console/README.md): the language switch line sits at the top, the English version owns the wording | ✅ mirror (follows the English version) |
 
 ---
 

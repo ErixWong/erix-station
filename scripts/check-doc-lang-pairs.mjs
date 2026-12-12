@@ -39,6 +39,7 @@ const PAIR_WHITELIST = [
   'deploy/README.md',
   'runner/README.md',
   'portal/README.md',
+  'docs/assets/admin-console/README.md',
 ];
 
 /** `X.md` → 同目录的 `X.zh.md` */

@@ -1,5 +1,7 @@
 # 管理台截图资产（`docs/assets/admin-console/`）
 
+> **Language:** English · [简体中文](README.zh.md)
+
 这里放**证据截图**：issue / PR 里引用它们时必须用 **`main` 上的地址**，不要从功能分支或临时分支引用
 （分支会被删、会被 force push，图就裂了——2026-11-28 实测踩过一次：把图寄存在 `assets-*` 分支上，
 后来自己都意识到不可靠）。

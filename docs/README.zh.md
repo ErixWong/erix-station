@@ -95,6 +95,8 @@
 | [`../README.zh.md`](../README.zh.md) | 仓库门面 [`../README.md`](../README.md) 的**中文镜像**：顶部是语言切换行，正文措辞以英文权威版为准 | ✅ 镜像（跟英文版走） |
 | [`../deploy/README.zh.md`](../deploy/README.zh.md) | 部署说明 [`../deploy/README.md`](../deploy/README.md) 的**中文镜像**：顶部是语言切换行，正文措辞以英文权威版为准 | ✅ 镜像（跟英文版走） |
 | [`../runner/README.zh.md`](../runner/README.zh.md) | runner 自述 [`../runner/README.md`](../runner/README.md) 的**中文镜像**：顶部是语言切换行，正文措辞以英文权威版为准 | ✅ 镜像（跟英文版走） |
+| [`../portal/README.zh.md`](../portal/README.zh.md) | portal 服务自述 [`../portal/README.md`](../portal/README.md) 的**中文镜像**：顶部是语言切换行，正文措辞以英文权威版为准 | ✅ 镜像（跟英文版走） |
+| [`assets/admin-console/README.zh.md`](assets/admin-console/README.zh.md) | 管理台证据截图的资产规矩 [`assets/admin-console/README.md`](assets/admin-console/README.md) 的**中文镜像**：顶部是语言切换行，正文措辞以英文权威版为准 | ✅ 镜像（跟英文版走） |
 
 ---
 
