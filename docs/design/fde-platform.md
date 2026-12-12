@@ -572,28 +572,28 @@ hostname := <fde> "-p-" <portLabel> "." <BASE_DOMAIN>   -- #57: <BASE_DOMAIN> is
 > - Networking and IPAM: `fde_networks`
 > - LLM gateway bindings: `fde_llm_bindings`
 
-### 9.2 三份数据不可混（重要）
+### 9.2 The three kinds of data must not be mixed (important)
 
-| 层 | 内容 | 谁看 | 可折叠 |
+| Layer | Content | Who reads it | Foldable |
 |---|---|---|---|
-| ① `messages` | 人看的对话（含 `synthetic` 标记） | UI / 人类 | 否 |
-| ② `transcript_rounds` | canonical 消息（模型上下文 + resume 源） | `runToolLoop` | 是（fold 只影响视图，档案完整） |
-| ③ `run_events` | 流式事件日志（带 seq） | 前端 / 重放 | 否 |
+| ① `messages` | The conversation humans read (includes the `synthetic` marker) | UI / humans | No |
+| ② `transcript_rounds` | canonical messages (the model context + the resume source) | `runToolLoop` | Yes (fold only affects the view, the archive stays complete) |
+| ③ `run_events` | The streaming event log (carries seq) | Frontend / replay | No |
 
-> **①≠②**。judge 会在 transcript 里注入 **user role 的合成消息**（如「【审计拦截】方向可能偏…」），wrapup 协议、方向提示、nudge 也都会进去。直接渲染 = 用户以为这话是自己说的。→ `messages.synthetic` 必须过滤/标记。
+> **①≠②**. judge injects **synthetic messages carrying the user role** into the transcript (for instance "[audit interception] the direction may be drifting…"), and the wrapup protocol, direction hints and nudges all go in there too. Rendering them directly = the user thinks they said it themselves. → `messages.synthetic` must be filtered or marked.
 
-### 9.3 store 适配器（接 erix-agent）
+### 9.3 The store adapter (plugging into erix-agent)
 
-实现 erix-agent 0.14.0 的 `TranscriptStore`：必需 `appendRound / load`；配对的 `saveRunState / loadRunState`、`markRunState` 是可选能力。Station adapter 通过 `erix-agent/contract-tests` 校验；详见 runner-integration §9。
+Implement erix-agent 0.14.0's `TranscriptStore`: `appendRound / load` are required; the paired `saveRunState / loadRunState` and `markRunState` are optional capabilities. The Station adapter is validated through `erix-agent/contract-tests`; see runner-integration §9 for details.
 
-四条注意：
+Four cautions:
 
-1. ~~**run snapshot 能力须成对**（`saveRunSnapshot` + `loadLatestRunSnapshot`）……~~ **已作废（issue #640）**：erix-agent 0.33.0 把 run snapshot 整个退役，本站已删这两个方法、agentd 转发、四个 internal 端点与承载表（迁移 `0041`）。恢复只靠账本（轮记录 + `transcript_recovery_rows`）。`checkpoint_failed` 作为**旧档案错误码**仍留在可重试值域里（理由见 `runner/lib/termination.js`），但新 run 不再产出它。
-2. **store adapter 必须包 retry**（这条不变，只是对象换成**账本写**：`appendRound` / `saveRunState` / 恢复行）。adapter = 调 portal internal 端点的 HTTP adapter（不直连 DB，D1'/D2'），重试参数见 [runner-integration.md](runner-integration.md) §9.2。
-3. **runId 用 UUID**，不要用 cwd 派生（多用户下会撞）。
-4. `run_events` / 用量 / session 状态**不属于** `TranscriptStore` 契约 → 由 portal 在 internal 端点侧补齐（事件落库与 seq 分配、`last_seq` 推进、`usage_ledger` 记账；agentd 只负责上报，runner-integration §4.2/§7）。
+1. ~~**The run snapshot capabilities must come in pairs** (`saveRunSnapshot` + `loadLatestRunSnapshot`)……~~ **Obsoleted (issue #640)**: erix-agent 0.33.0 retired run snapshot entirely; this site has deleted those two methods, the agentd forwarding, the four internal endpoints and the table backing them (migration `0041`). Recovery relies only on the ledger (round records + `transcript_recovery_rows`). `checkpoint_failed` stays in the retryable value domain as **a legacy archive error code** (for the reason see `runner/lib/termination.js`), but new runs no longer produce it.
+2. **The store adapter must wrap retry** (this rule is unchanged; only the target is now **ledger writes**: `appendRound` / `saveRunState` / recovery rows). The adapter = an HTTP adapter that calls portal internal endpoints (no direct DB connection, D1'/D2'); the retry parameters are in [runner-integration.md](runner-integration.md) §9.2.
+3. **Use a UUID for runId**; do not derive it from cwd (it collides when there are several users).
+4. `run_events` / usage / session state do **not belong** to the `TranscriptStore` contract → portal fills them in on the internal endpoint side (persisting events and assigning seq, advancing `last_seq`, `usage_ledger` bookkeeping; agentd is only responsible for reporting, runner-integration §4.2/§7).
 
-> **原「⚠️ 强烈建议：本地 file 优先 + DB 异步复制」已按决策者裁定作废（2026-09，issue #3 评论，D2'）**：存储为**纯 DB（Postgres），不做 file 副本**；runner 的 TranscriptStore 实现 = 调 portal internal 端点的 HTTP adapter。中心 DB 抖动风险改由 adapter 重试包装补偿（runner-integration §9.2），代价（抖动超过重试窗口会使在跑任务 `checkpoint_failed` 失败）记录在 runner-integration §9.4。
+> **The original "⚠️ Strongly recommended: local file first + async replication to the DB" has been obsoleted by the decision-maker's ruling (2026-09, issue #3 comment, D2')**: storage is **pure DB (Postgres), with no file copy**; the runner's TranscriptStore implementation = an HTTP adapter that calls portal internal endpoints. The central-DB jitter risk is instead compensated by the adapter's retry wrapper (runner-integration §9.2), and its cost (jitter beyond the retry window makes a running task fail with `checkpoint_failed`) is recorded in runner-integration §9.4.
 
 ---
 
