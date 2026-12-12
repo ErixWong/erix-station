@@ -612,27 +612,27 @@ Errors:
 > `error.details` carries `{pending_token, expires_in, email_hint, email_code_ttl_seconds}`——otherwise "the pending is not invalidated,
 > just click retry" does not hold at the protocol level (the user could only go back and re-enter the passphrase). The 503 of §2.3b does not carry it (the client already has the token).
 
-### 2.3c 自助重设口令（忘记口令）— `POST /api/auth/password-reset/{request,verify}`
+### 2.3c Self-service password reset (forgot passphrase) — `POST /api/auth/password-reset/{request,verify}`
 
-**issue #1034**。形态照 §2.3a 的 6 位邮箱验证码，但两点不同：它**不需要旧口令、也不需要会话**
-（调用方正是被锁在门外的人），且码落在**另一张表** `password_reset_codes`（migration 0054）。
-为什么不复用 `login_email_codes`：同一账号可以**同时**持有一枚登录码与一枚重设码，挤一张表就要加一列
-「这是哪一种」，于是每一条既有 SQL 都得补谓词——漏一处就是「用登录码把口令改了」。分表 ⇒ 两条链路互不改一行。
+**issue #1034**. Its shape follows the 6-digit email verification code of §2.3a, but it differs on two points: it **needs neither the old passphrase nor a session**
+(the caller is precisely the person locked outside), and the code lands in **another table** `password_reset_codes` (migration 0054).
+Why not reuse `login_email_codes`: one and the same account can hold **at the same time** a login code and a reset code, and cramming them into one table would mean adding a column
+"which kind this is", and then every existing SQL would have to carry an extra predicate —— miss one place and it becomes "changed the passphrase using a login code". Splitting the tables ⇒ the two flows never touch each other's rows.
 
 #### `POST /api/auth/password-reset/request` · body `{login}`
 
-| 情形 | 响应 |
+| Case | Response |
 |---|---|
-| **一切情形**（账号不存在 / 已停用 / 没绑邮箱 / 发信失败）| `200 {"status": "code_sent"}` —— **恒此形状、恒此状态码** |
-| 非 `POST` | `405 method_not_allowed` |
-| `login` 缺失 / 全空白 | `400 validation_failed` |
+| **Any case** (account does not exist / disabled / no email bound / send failed) | `200 {"status": "code_sent"}` —— **always this shape, always this status code** |
+| Not `POST` | `405 method_not_allowed` |
+| `login` missing / all whitespace | `400 validation_failed` |
 
-内部动作：账号 `status='active'` **且** `email` 非空 ⇒ 生成 6 位码 → 落 `password_reset_codes`
-（**只存 `sha256(code)`**）→ 发**单语**邮件（语言以该账号 `users.locale` 为权威，`NULL` 才谈判本次请求，同 §2.3a）。
-发信失败**不报错给调用方**（仍 `200`），但记 `log.warn` + 审计。
-审计 `auth.password_reset_requested` 的 `details` **只有** `{login, sent, reason}`（**绝不记码**，连哈希前缀都不记：
-与登录码不同，这枚码能直接改口令）。`reason` 取值：`account_not_found` / `account_disabled` /
-`email_not_registered` / `email_channel_disabled` / SMTP 侧 reason（如 `smtp_unreachable`）——**只在审计里可区分**。
+Internal action: account `status='active'` **and** `email` non-empty ⇒ generate a 6-digit code → store into `password_reset_codes`
+(**only `sha256(code)` is stored**) → send a **single-language** email (the language takes the account's `users.locale` as authoritative, and only when it is `NULL` does it negotiate this request, same as §2.3a).
+A send failure is **not reported as an error to the caller** (still `200`), but it records `log.warn` + audit.
+The audit `auth.password_reset_requested` `details` has **only** `{login, sent, reason}` (**never records the code**, not even the hash prefix:
+unlike the login code, this code can change the passphrase directly). `reason` takes values: `account_not_found` / `account_disabled` /
+`email_not_registered` / `email_channel_disabled` / the SMTP-side reason (e.g. `smtp_unreachable`) —— **distinguishable only within the audit**.
 
 **没有邮箱的账号怎么办（用户决策 2026-12-12，接受）**：`users.email` 为空的账号**无法自助重设**，
 只能走管理员面 `POST /api/admin/users/:id/reset-password`（§12）。这是**有意接受**的现状，不是缺口——
