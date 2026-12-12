@@ -64,36 +64,36 @@ Three reasons, none of them "too many files":
 
 ⚠ **04 and 05 are deliberately kept apart**: a scenario stress test ≠ the first-version commitment. Merging them into one would let "scenarios we discussed" be read as "things to build".
 
-## 4. 术语（完整定义在各文档里，这里只给最短判据）
+## 4. Terminology (full definitions are in each document; here only the shortest criterion)
 
-| 词 | 最短判据 | 定义在哪 |
+| Term | Shortest criterion | Defined where |
 |---|---|---|
-| **源（source）** | 把世界拉平成事实的适配器 | [02](02-event-model-and-verdict.md) |
-| **事实（fact）** | 落库的一行「某对象在某时刻处于某状态」 | [02](02-event-model-and-verdict.md) |
-| **边沿 / 状态** | 边沿＝发生一次；状态＝定期问「现在处于吗」 | [02](02-event-model-and-verdict.md) |
-| **作用域 / 事实对象 / 投递目标** | 三层，不许混：订阅盯什么 / 事件说的是哪个东西 / 通知落在哪 | [03](03-macro-model-and-catalog.md) |
-| **判决（verdict）** | 封闭四档：`pass / red / no-op-claim / needs-human` | [02](02-event-model-and-verdict.md) |
-| **证据（evidence）** | 能回到原始事实的坐标（URL / sha / `file:line` / run id） | [02](02-event-model-and-verdict.md) |
-| **宏（macro）** | 管理员定义的五格：锚 / `on_state` / 动作 / 判据 / 预算 | [03](03-macro-model-and-catalog.md) |
+| **Source** (`source`) | the adapter that flattens the world into facts | [02](02-event-model-and-verdict.md) |
+| **Fact** (`fact`) | a row stored in the database: "some object was in some state at some moment" | [02](02-event-model-and-verdict.md) |
+| **Edge / State** | edge = happens once; state = periodically ask "in it right now" | [02](02-event-model-and-verdict.md) |
+| **Scope / fact object / delivery target** | three layers, must not be mixed: what the subscription watches / which object the event is about / where the notification lands | [03](03-macro-model-and-catalog.md) |
+| **Verdict** (`verdict`) | four closed tiers: `pass / red / no-op-claim / needs-human` | [02](02-event-model-and-verdict.md) |
+| **Evidence** (`evidence`) | coordinates that lead back to the original fact (URL / sha / `file:line` / run id) | [02](02-event-model-and-verdict.md) |
+| **Macro** (`macro`) | five slots defined by the admin: anchor / `on_state` / action / criterion / budget | [03](03-macro-model-and-catalog.md) |
 
-## 5. 一页结论
+## 5. One-page conclusion
 
-1. **重心不是「消息流转」，是「判决」。** 前者是管道（便宜、可替换），后者是护城河
-   （站内八轮「绿灯不是证明」的血账）。**【推断，有大量既有事故支撑】**
-2. **它不是 n8n、也不是 Dify。** **【推断】** 别跟它们比「能连多少东西」，比「能证明什么」。
-3. **它与 erix-station 是上下两层，不是父子、不是 v1/v2。** station = 执行平面，本平台 = 决策平面。
-   **【实测】观察**：`portal/src` 25,048 行里可归为执行底座的部分已存在（代码称重 + `internal.js`
-   52 个导出归类）；**【推断】分层结论**：「所以它该做决策平面」是从那个观察推出来的，不是实测。
-4. **现在不抽取底座。** 抽取的许可证不是「产品分开了」，而是**第一个非 agent 负载**
-   —— 最可能是外部源的探针容器。**【推断】**
-5. **两版的分裂轴是「事件源与作用对象的边界」**（系统内 / 系统外），不是「功能多少」。
-   简化版 = 内部事件驱动内部资源，**零凭据、零出网、零新真相源**。**【推断】**
-6. **简化版砍掉的是外部的麻烦，不是系统的麻烦。** 回环、静默不触发、观测面选错、成本失控，
-   一个都没少。**【实测：站内同类事故各有先例】**
-7. **宏模型是简化版的形状，不是附加功能。** 把「用户可写的规则」换成「管理员定义的宏 + 用户订阅」
-   ⇒ 规则语言、规则权限模型、成本不可预估**三件一起消失**。**【推断】**
-8. **客户数 = 1 时，它的价值不按市场算，按「把你自己从八千行仪式里赎出多少小时」算。**
-   这个判据可证伪，第一周就能验。**【未验】** —— 这就是命题 5 要量的东西。
+1. **The center of gravity is not "message flow" but "the verdict."** The former is a pipe (cheap, replaceable), the latter is the moat
+   (the on-site ledger of incidents: eight rounds of "the green light is not proof"). **[inference — backed by a large body of existing incidents]**
+2. **It is not n8n, nor Dify.** **[inference]** Do not compete with them on "how many things it can connect"; compete on "what it can prove".
+3. **It and erix-station are the lower and upper layers, not parent/child, not v1/v2.** station = the execution plane, this platform = the decision plane.
+   **[measured] observation**: within `portal/src`'s 25,048 lines, the part classifiable as the execution substrate already exists (code weighing + `internal.js`
+   classifying its 52 exports); **[inference] the layering conclusion**: "therefore it should be the decision plane" is inferred from that observation, not measured.
+4. **Do not extract the substrate now.** The license to extract is not "the products have split" but **the first non-agent workload**
+   —— most likely the probe container of an external source. **[inference]**
+5. **The split axis between the two versions is "the boundary between the event source and the object acted upon"** (inside the system / outside the system), not "how many features".
+   The simplified version = internal events drive internal resources, **zero credentials, zero egress, zero new sources of truth**. **[inference]**
+6. **What the simplified version cuts is the external trouble, not the system's trouble.** a feedback loop, silent non-triggering, choosing the wrong observability surface, runaway cost,
+   not a single one is missing. **[measured: on-site, similar incidents each have their precedent]**
+7. **The macro model is the shape of the simplified version, not an add-on feature.** Replacing "user-writable rules" with "admin-defined macros + user subscriptions"
+   ⇒ the rules language, the rules permission model, unpredictable cost — **all three vanish together**. **[inference]**
+8. **When the number of customers = 1, its value is not reckoned by the market, but by "how many hours it redeems you out of eight thousand lines of ceremony".**
+   this criterion is falsifiable and can be verified in the first week. **[unverified]** —— this is exactly what Proposition 5 is meant to measure.
 
 ## 6. 与既有文档的关系
 
