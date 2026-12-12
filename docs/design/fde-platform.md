@@ -653,27 +653,27 @@ Four cautions:
 
 > **Responsibility boundary (the decision-maker 2026-09, issue #3)**: "the network cannot reach it" is implemented by the **network-layer egress policy** and is the **security team's responsibility**; the platform bears no implementation responsibility. The technical fact: Docker containers egress through the host NAT by default with no restrictions; the egress policy can only be enforced at the network layer (host iptables/nftables keyed on the docker network / container IP / veth interface, or a forced egress proxy with a domain allowlist, or network-device policy on the segment the containers sit on), and the platform's business code cannot implement it. The non-transferable part on the platform side is the **credential red line**: **zero LLM credentials** in the container (after H-B even the virtual key is not placed there — only a placeholder key + endpoint; the real virtual key is injected by Traefik per source subnet, §11.3), and the downstream real key is never delivered down.
 
-### 11.3 模式对比
+### 11.3 Mode comparison
 
-| 模式 | 形态 | key 进容器 | 能改 endpoint 绕过 | 需自写代理 |
+| Mode | Shape | key enters the container | Can the endpoint be changed to bypass | Needs a self-written proxy |
 |---|---|---|---|---|
-| A 直连 | 容器 → 网关（per-FDE 虚拟 key） | 是 | **能**（除非做出口管控） | 否 |
-| B 经 portal | 容器 → portal → 上游 | 否 | 不能 | **是**（SSE 透传） |
-| **C 网络强制（选定）** | 容器 → Traefik（按来源子网注入凭据）→ 网关，**且网关是唯一可达的 LLM 出口**（前提：安全团队网络层出口策略已实施，issue #3） | **否**（H-B 定稿 D-4，issue #5：容器零 LLM 凭据，Traefik 按 `ClientIP` 注入） | **不能** | 否 |
+| A Direct | container → gateway (per-FDE virtual key) | Yes | **Yes** (unless egress control is enforced) | No |
+| B Via portal | container → portal → upstream | No | Cannot | **Yes** (SSE passthrough) |
+| **C Network-enforced (selected)** | container → Traefik (injects the credential per source subnet) → gateway, **and the gateway is the only reachable LLM egress** (precondition: the security team's network-layer egress policy is already implemented, issue #3) | **No** (H-B final D-4, issue #5: zero LLM credentials in the container, Traefik injects per `ClientIP`) | **Cannot** | No |
 
-**选 C**：用现成网关做（不自己写流式代理），当前采用 LiteLLM；2026-09-20「上游直发 per-FDE key」是已被 issue #117 取代的历史方案。portal 只做：
+**Choose C**: build it on an off-the-shelf gateway (don't write your own streaming proxy); LiteLLM is currently adopted; the 2026-09-20 "direct-to-upstream per-FDE key" is a historical scheme already superseded by issue #117. The portal only does:
 
-1. 开通账号时调网关 admin API **建虚拟 key**（额度、模型白名单、别名 `alice@client-x`）——key 随后由 portal（经 reconciler）写入**宿主 Traefik 动态配置**（文件权限 600，仅 portal 可写、Traefik 只读），**不下发容器**
-2. 禁用账号时**吊销**（删 key + 删对应 LLM 注入路由）
-3. 定期拉用量 → 落 `usage_ledger`，做**业务口径**（按 FDE / 按客户项目，网关不知道这层映射）
+1. When provisioning an account, call the gateway admin API to **create a virtual key** (quota, model allowlist, alias `alice@client-x`) — the key is then written by the portal (via the reconciler) into the **host Traefik dynamic config** (file permission 600, only the portal can write, Traefik read-only), **never delivered to the container**
+2. When disabling an account, **revoke** (delete the key + delete the corresponding LLM injection route)
+3. Periodically pull usage → land it in `usage_ledger`, doing the **business-level accounting** (per FDE / per customer project; the gateway doesn't know this mapping layer)
 
-→ 待 Q1 确认公司是否已有网关；没有则先起一个网关容器（候选分析见 [`llm-gateway/llm-gateway-selection.md`](llm-gateway/llm-gateway-selection.md)：默认且唯一推荐 LiteLLM；one-api / one-hub 因停更淘汰，new-api 因源码级验证不达标出局——429 语义缺失、鉴权契约 rc 期间重写、凭据通道不可收紧，详见 [`llm-gateway/new-api-api-analysis.md`](llm-gateway/new-api-api-analysis.md)），仍走 C。
+→ Pending Q1 to confirm whether the company already has a gateway; if not, start a gateway container first (for the candidate analysis see [`llm-gateway/llm-gateway-selection.md`](llm-gateway/llm-gateway-selection.md): LiteLLM is the default and the only recommendation; one-api / one-hub are dropped because they have stopped being updated, and new-api is out because source-level verification fell short — missing 429 semantics, the auth contract rewritten during the rc period, and the credential channel cannot be tightened; for details see [`llm-gateway/new-api-api-analysis.md`](llm-gateway/new-api-api-analysis.md)), still go with C.
 
-> **H-B 链路（决策者 2026-09 定稿，issue #5 D-4；实测见 topology.md §10 证据 8）**：agent/worker 只认 `llm.<base>`——容器内**零 LLM 凭据**，仅占位 key + `endpoint=https://llm.<base>/v1`；请求经 Traefik（host:443），router `Host(llm.<base>) && ClientIP(<该 FDE 精确 subnet>，默认 `10.200.<n>.0/29`、大 FDE `10.201.<n>.0/28`)` 按**网络来源**判定身份，headers middleware **覆盖** `Authorization: Bearer <该 FDE binding 的真实上游 api_key>`（容器自带的任何 `Authorization` 均被覆盖；**2026-09-20 修订，issue #38**：不再注入 `X-FDE-Identity`、不再有平台虚拟 key——路由按 `fde_llm_bindings`（必须含 api_key）生成，无 binding 无路由，LLM 段独立文件 `llm-routes.yml` mode 600）；service = per-provider `llm-provider-<id>` → `llm_providers.base_url`（如 mock 数据面回环 `127.0.0.1:4000`，**上游直发**）；provider admin 配置面走 portal admin API。**禁止无 ClientIP 条件的兜底路由**（无匹配来源 404 = 默认拒绝）。配套：`aliasHeadersStrategy: delete`、provider service `flushInterval` 调小、LLM 路由配置 600（§6.4，topology.md §6）。（原「网关 admin 面不发布、只在 backend 网络」随 LiteLLM hub 取消而移除——issue #38，2026-09-20。）
+> **H-B chain (the decision-maker 2026-09 final, issue #5 D-4; for measured evidence see topology.md §10 evidence 8)**: agent/worker only recognize `llm.<base>` — **zero LLM credentials** in the container, only a placeholder key + `endpoint=https://llm.<base>/v1`; requests go through Traefik (host:443), the router `Host(llm.<base>) && ClientIP(<the exact subnet of that FDE>, default `10.200.<n>.0/29`; large FDE `10.201.<n>.0/28`)` judges identity by **network source**; the headers middleware **overwrites** `Authorization: Bearer <the real upstream api_key of that FDE binding>` (any `Authorization` the container brings is overwritten; **2026-09-20 revision, issue #38**: no longer inject `X-FDE-Identity`; no more platform virtual key — routes are generated from `fde_llm_bindings` (must contain api_key), no binding, no route, the LLM section is a separate file `llm-routes.yml` mode 600); service = per-provider `llm-provider-<id>` → `llm_providers.base_url` (e.g. the mock data-plane loopback `127.0.0.1:4000`, **direct to upstream**); the provider admin config plane goes through the portal admin API. **No fallback route without a ClientIP condition** (no matching source 404 = default deny). Supporting pieces: `aliasHeadersStrategy: delete`; provider service `flushInterval` reduced; LLM route config 600 (§6.4, topology.md §6). (the original "the gateway admin plane is not published, only on the backend network" was removed when the LiteLLM hub was cancelled — issue #38, 2026-09-20.)
 
-> **澄清（归属归位）**：LLM 网关是**独立组件**——公司已有网关，或平台另起的网关容器（如 LiteLLM），**不是 portal 内部的实现模块**；portal 侧只有「租户绑定」逻辑（上面的 1/2/3）。Q1（公司是否已有网关）保持未决，本文不替选型拍板。
+> **Clarification (attribution relocated)**: the LLM gateway is an **independent component** — the company already has a gateway, or a gateway container the platform stands up separately (e.g. LiteLLM); it is **not an internal implementation module of the portal**; on the portal side there is only the "tenant binding" logic (items 1/2/3 above). Q1 (whether the company already has a gateway) remains open; this document does not make the selection call for you.
 
-> 模式 C 的「唯一可达」是**依赖外部网络策略实现的前提**（安全团队职责，issue #3），不是平台自身交付物；该前提未成立时，模式 C 退化为「模式 A + 审计告警」（见 §11.4 降级路径）。
+> Mode C's "only reachable" is **a precondition that depends on an external network policy being implemented** (the security team's responsibility, issue #3), not a deliverable of the platform itself; when that precondition does not hold, Mode C degrades to "Mode A + audit alerts" (see the §11.4 degradation path).
 
 ### 11.4 配套细节
 
