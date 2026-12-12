@@ -775,18 +775,18 @@ FDE browser        portal                agentd               worker (inside exe
 - **Decision via two channels**: SSE `approval_decision` is the primary one (real-time); while the worker is suspended, agentd polls U11 every **5s** (⚠️) as a fallback (so an approval does not deadlock when SSE drops). Whichever arrives first takes effect.
 - **Timeout**: suspended for **10 minutes** (⚠️) with no decision → the worker side **treats it locally as denied** (decided by agentd, no portal cooperation needed); the portal-side approval reaper **synchronously moves the approval `pending → expired`** (writes `expired_at`; the authoritative audit state "timed out, undecided", portal.md §9.10 / topology.md §4-L6, issue #10). Late decision: clicking decide after `expired` → `409 approval_expired` (not accepted, state unchanged, writes audit `approval.decision_late`); when U11 polling sees `expired`, agentd converges as denied (the run has long since continued).
 
-### 10.2 边界情形
+### 10.2 Edge cases
 
-| 情形 | 行为 |
+| Case | Behaviour |
 |---|---|
-| **用户离线** | 审批单停 `pending`；worker 挂起等待但 **worker/agentd 均活着** → 心跳照常续租，run 不会被 re-claim；10min 超时 → denied → run 继续（模型收到拒绝反馈） |
-| 审批中途用户 stop | SSE `stop_request` → agentd 同时发 `abort` + 以 `denied` resolve 挂起的审批 → 引擎 abort 收敛（`aborted`） |
-| run 已终态后 FDE 才点审批 | portal 接受决定、写审计；agentd 侧无等待者，忽略 `approval_decision`（幂等） |
-| agentd 重启时存在挂起审批 | run 本身已被 re-claim + resume；审批单仍 `pending`，resume 后的 run 若再次执行到同一工具会**新建审批单**（`UNIQUE(run_id, tool_call_id)` 冲突 → portal 返回原单 `200 {approval_id}`，继续等原单决定） |
+| **User offline** | the approval stays `pending`; the worker is suspended waiting but **both worker/agentd are alive** → heartbeats keep renewing the lease as usual, the run is not re-claimed; the 10min timeout → denied → the run continues (the model receives the denial feedback) |
+| user stops mid-approval | SSE `stop_request` → agentd sends `abort` and at the same time resolves the suspended approval as `denied` → the engine converges via abort (`aborted`) |
+| the FDE clicks the approval only after the run is already terminal | portal accepts the decision and writes the audit entry; on the agentd side there is no waiter, so it ignores `approval_decision` (idempotent) |
+| a suspended approval exists when agentd restarts | the run itself has already been re-claimed + resumed; the approval is still `pending`, and if the resumed run executes the same tool again it **creates a new approval row** (`UNIQUE(run_id, tool_call_id)` conflict → portal returns the original row as `200 {approval_id}`, and the original row's decision keeps being awaited) |
 
 ---
 
-## 11. 凭据与安全模型
+## 11. Credentials and security model
 
 ### 11.1 容器内凭据清单（全部）
 
