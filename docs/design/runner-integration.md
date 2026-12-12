@@ -286,12 +286,12 @@ Kept open continuously (initiated and held by the container, outbound); on disco
 
 > **Why SSE downstream instead of the portal pushing to the container's :3000**: the original design (spec §10.3 "portal → container HTTP") required the container to listen on a port and the portal to hold a token and present it to the container on its own initiative. Under the outbound model the container has **zero listeners and zero inbound connections**; see §11.2 for the security gains. Downstream real-time needs are of only three kinds (dispatch wake-up / approval decision / stop), and SSE covers all of them; dispatch itself is already pull semantics (claim), so `run_assigned` is merely a hint that reduces idle latency.
 
-### 4.4 认证、授权与审计
+### 4.4 Authentication, authorization, and audit
 
-- token 生成：建容器时 portal 生成原文（`crypto.randomBytes(32)` base64url），**仅存哈希**（`containers.runner_token_hash`）并**注入容器 env `ERIX_STATION_TOKEN`**（D1'）；轮换/容器重建时 `token_generation + 1`，旧代次哈希失配 → `401 token_revoked`（issue #12）。
-- portal 只**校验**哈希、不再向容器出示原文（方向反转，出站模型）；`revoked_at` / `rotated_at` 记录吊销/轮换时刻（schema.sql / model.md §1.4）。
-- 每个 internal 请求：portal 校验 token → 解出容器 → 校验 `:id`（run/approval）归属该容器的用户 → 动作落 `audit_log`（`actor_id` 为容器属主；审批创建/状态收敛/心跳吊销响应等关键动作）。
-- token 泄漏处置：offboarding/吊销即失效（`401 token_revoked`）；容器重建时换新 token（§12）。
+- token generation: when the container is created, portal generates the plaintext (`crypto.randomBytes(32)` base64url), **stores only the hash** (`containers.runner_token_hash`) and **injects it into the container env `ERIX_STATION_TOKEN`** (D1'); on rotation / container rebuild `token_generation + 1`, and a hash from an older generation mismatches → `401 token_revoked` (issue #12).
+- portal only **verifies** the hash and never again presents the plaintext to the container (direction reversed, outbound model); `revoked_at` / `rotated_at` record the revocation / rotation moments (schema.sql / model.md §1.4).
+- every internal request: portal validates the token → resolves the container → validates that the `:id` (run/approval) belongs to that container's user → the action is written to `audit_log` (`actor_id` is the container's owner; the key actions are approval creation / state convergence / heartbeat revocation responses and the like).
+- token leak handling: offboarding/revocation invalidates it at once (`401 token_revoked`); a rebuilt container gets a new token (§12).
 
 ### 4.5 错误码与重试策略
 
