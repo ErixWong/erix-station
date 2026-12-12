@@ -693,3 +693,32 @@ describe('UserLlmPane · 三个下拉与单源表逐项对齐（#1091 切片 3�
     expect(new Set(ALL_TYPE_MODELS.map((model) => model.type)).size).toBe(7);
   });
 });
+
+// ── #1091 二轮评审：专用槽的**回填**路径也要真的被走到（旧夹具 vision=null，那条循环没被 vision 跑过）──
+describe('UserLlmPane · 三个槽位的回填按单源谓词解析（#1091 二轮）', () => {
+  it('config 三个槽位都配了模型时，三个下拉各自回填到该槽位那一行里的模型', async () => {
+    const cfgAll = {
+      config: {
+        ...GET_CONFIG.config,
+        main: { model_id: 'pk-at-text', name: 'N Text', type: 'text' },
+        embedding: { model_id: 'pk-at-emb', name: 'N Emb', type: 'embedding' },
+        vision: { model_id: 'pk-at-vis', name: 'N Vis', type: 'vision' },
+      },
+      active_run: false,
+    };
+    const { wrapper } = await mountPane(
+      (url, init) => (url === '/api/admin/fdes/alice/llm' && !init?.method ? jsonResponse(200, cfgAll) : undefined),
+      FDE_USER,
+      [],
+      ALL_TYPE_PROVIDERS,
+    );
+    const valueOf = (selector: string) => (wrapper.find(selector).element as HTMLSelectElement).value;
+
+    expect(valueOf('[data-test="main-model"]')).toBe('at-text');
+    expect(valueOf('[data-test="embedding-model"]')).toBe('at-emb');
+    // 本轮新增的重点是这一条：把循环里误写成 `slotAcceptsType('main', m.type)`（槽位拿错）之类
+    // 的漂移当场抓红。⚠ 它**不能**区分 `m.type === slot`（两个专用槽上与谓词今天等价），
+    // 那种等价写法的回归由闸的第 4 条（禁消费点出现任何 `.type` 比较）负责。
+    expect(valueOf('[data-test="vision-model"]')).toBe('at-vis');
+  });
+});

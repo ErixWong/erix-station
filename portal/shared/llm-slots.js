@@ -48,7 +48,9 @@ export const SLOT_MODEL_TYPES = Object.freeze({
  */
 const requireSlot = (slot) => {
   const types = SLOT_MODEL_TYPES[slot];
-  if (!types) {
+  // 用 Array.isArray 而不是 `!types`：本表是普通对象，`SLOT_MODEL_TYPES['constructor']` 这类
+  // **继承来的属性**同样 truthy，只判 falsy 会让它绕过下面这条显式报错（评审二轮的非阻塞项）。
+  if (!Array.isArray(types)) {
     throw new TypeError(`unknown llm slot: ${String(slot)}（只能是 ${Object.keys(SLOT_MODEL_TYPES).join('/')}）`);
   }
   return types;

@@ -15,8 +15,9 @@
  *      （把顺序打平也是一种副本）；
  *   3. 四个消费点文件各自 import 了单源（写法放宽：`@shared/llm-slots`、`@shared/llm-slots.js`、
  *      `../shared/llm-slots.js` 都算，花括号可跨行，也支持 `import * as ns` 命名空间写法）；
- *   4. 判据里**真的调用了**单源谓词：消费点不得再用字面量比模型类型，且每个该处理的槽位都找得到
- *      一次 `slotAcceptsType(`、总调用次数不低于该文件的下限；
+ *   4. 判据里**真的调用了**单源谓词：消费点不得再自己比 `model.type`（**比字面量、比变量都算**，
+ *      只有 `=== undefined` 那种判存在的写法放行），且每个该处理的槽位都找得到一次
+ *      `slotAcceptsType(`、总调用次数不低于该文件的下限；
  *   5. `DEDICATED_SLOT_KEYS` 是从表本身派生的（不是又抄一份专用槽名单），且未知槽位名一律
  *      显式抛错（不许退化成静默 false 或裸的 `Cannot read properties`）；
  *   6. `llm.js` 的死导出 `MAIN_SLOT_MODEL_TYPES` 已从导出面消失，且全仓没有任何旧本地声明；
@@ -50,6 +51,7 @@ const SLOT_VISION = TYPE_VISION;
 const MAIN_SLOTS = Object.freeze([SLOT_MAIN, SLOT_EMBEDDING, SLOT_VISION]);
 
 /** 网关目录里出现过的全部模型类型（第 4 条禁「字面量比类型」时要用它拼候选清单）。 */
+/** 网关目录里出现过的全部模型类型（第 4 条的形状禁比较之外，第 1 条还用它们钉「表不许溢出目录类型」）。 */
 const ALL_GATEWAY_TYPES = [TYPE_TEXT, TYPE_EMBEDDING, TYPE_VISION, 'rerank', 'audio-tts', 'audio-stt', 'image-gen'];
 
 const esc = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -102,14 +104,29 @@ const NS_IMPORT_RE = new RegExp(`import\\s*\\*\\s*as\\s+(\\w+)\\s+from\\s*['"\`]
 const slotCallRe = (slot) => new RegExp(`slotAcceptsType\\(\\s*['"\`]${esc(slot)}['"\`]`);
 const PARAM_CALL_RE = /slotAcceptsType\(\s*slot\b/;
 
-/** 消费点不得再用字面量比模型类型：判据只能来自单源谓词（第 4 条）。 */
-const TYPE_LITERAL_COMPARE_RE = new RegExp(`\\.\\s*type\\s*[!=]==\\s*['"\`](${ALL_GATEWAY_TYPES.map(esc).join('|')})['"\`]`);
+/**
+ * 消费点不得再自己比 `model.type`——判据只能来自单源谓词（第 4 条）。
+ *
+ * 为什么连「比到变量」也禁：`m.type === slot`（比到循环变量）这种写法只抓字面量的正则放得过，
+ * 而它正是「槽名 == 类型名」那个假设的载体——在两个专用槽上它与谓词**今天等价**，
+ * 所以行为测也照不出它，只有这条形状规则能挡住它回来（#1091 二轮评审的 blocking 项）。
+ * 例外：`=== undefined` 这类判存在（`llm.js` 拼 provider 载荷在用），不是槽位判据。
+ * 已知边界（宁可少咬也不误红）：`switch (model.type)`、`model['type'] === …`、以及拆成两行的比较，
+ * 都在本正则之外；扫不到 `.jsx`/`.svelte` 以外的新文件类型时也得同步 `SOURCE_EXT`。
+ *
+ * ⚠ 不要改回 lookahead 写法：`[!=]==?` 会回溯——`===` 可以只吃掉 `==`，剩下的 `=`
+ * 让 `(?!undefined)` 直接成立，于是 `=== undefined` 那个例外会被静默失效（实测过）。
+ * 所以这里拓出右值再判。
+ */
+const TYPE_COMPARE_RE = /\.type\s*[!=]==?\s*([^\s)&|,;]+)/g;
+/** 豁免的右值：判存在（`llm.js` 拼 provider 载荷在用），不是槽位判据。 */
+const isExemptCompareRhs = (rhs) => rhs === 'undefined' || rhs === 'void';
 
 /** 旧副本名：这些声明在全仓一律为 0（含 `llm.js`——它的 re-export 已在 #1091 修复轮删成死码）。 */
 const OLD_LOCAL_DECL_RE = /\b(?:const|let|var)\s+(?:MAIN_MODEL_TYPES|MAIN_SLOT_MODEL_TYPES|mainTypes)\b\s*=\s*([^;]{0,60})/g;
 
 const SKIP_DIRS = new Set(['node_modules', 'dist', 'build', 'coverage', 'target', 'vendor', 'out']);
-const SOURCE_EXT = new Set(['.js', '.mjs', '.cjs', '.ts', '.mts', '.tsx', '.vue']);
+const SOURCE_EXT = new Set(['.js', '.mjs', '.cjs', '.ts', '.mts', '.tsx', '.jsx', '.vue']);
 
 /** 扫全仓源码文件：点目录（`.git`/`.runs` 等运行产物）与 vendor 类目录一律跳过。 */
 function collectSourceFiles(dir, acc = []) {
@@ -127,11 +144,16 @@ function collectSourceFiles(dir, acc = []) {
 
 const countNeedle = (text, needle) => text.split(needle).length - 1;
 const relToRepo = (file) => file.slice(REPO.length + 1);
-/** 按行找命中：闸报错要能点名 `文件:行号`，而不是只说「这个文件有副本」。 */
-function lineHits(file, re, source = readFileSync(file, 'utf8')) {
+/**
+ * 按行抓消费点的 `.type` 比较，报错要点名 `文件:行号 (那一段写法)`，而不是只说「这个文件有副本」。
+ * 右值拓出来交给 isExemptCompareRhs 判豁免（见 TYPE_COMPARE_RE 上方的回溯陷阱说明）。
+ */
+function typeCompareHits(file, source = readFileSync(file, 'utf8')) {
   const hits = [];
   source.split(/\r?\n/).forEach((line, index) => {
-    if (new RegExp(re.source, re.flags.replace('g', '')).test(line)) hits.push(`${relToRepo(file)}:${index + 1}`);
+    for (const match of line.matchAll(TYPE_COMPARE_RE)) {
+      if (!isExemptCompareRhs(match[1])) hits.push(`${relToRepo(file)}:${index + 1}（${match[0].trim()}）`);
+    }
   });
   return hits;
 }
@@ -141,6 +163,15 @@ const { SLOT_MODEL_TYPES, DEDICATED_SLOT_KEYS, slotAcceptsType, slotRequiresTool
 const llm = await import(resolve(PORTAL, 'src/llm.js'));
 
 test('单源的字面取值：main=text/vision，embedding=embedding，vision=vision', () => {
+  // 表里只准出现网关目录里真有的类型（拼错一个字母会让那个槽永远选不到模型，而行为测看不出来）。
+  for (const [slot, types] of Object.entries(SLOT_MODEL_TYPES)) {
+    for (const type of types) {
+      assert.ok(
+        ALL_GATEWAY_TYPES.includes(type),
+        `SLOT_MODEL_TYPES.${slot} 收了目录外的类型「${type}」——要么拼错，要么忘了同步网关类型清单`,
+      );
+    }
+  }
   assert.deepEqual(
     SLOT_MODEL_TYPES,
     { main: [TYPE_TEXT, TYPE_VISION], embedding: [TYPE_EMBEDDING], vision: [TYPE_VISION] },
@@ -194,13 +225,18 @@ test('数组字面量全仓只在 portal/shared/llm-slots.js 出现一次，两�
   assert.deepEqual(offenders, [], '这些地方又抄了一份判据字面量（顺序打平也算），应当 import 单源并调谓词');
 });
 
-test('消费点不得再用字面量比模型类型（`.type === "text"` 这类写法一律 0 次）', () => {
+test('消费点不得再自己比 model.type（比字面量、比变量都算；`=== undefined` 除外）', () => {
   const offenders = [];
   for (const { rel } of CONSUMERS) {
     const file = resolve(PORTAL, rel);
-    offenders.push(...lineHits(file, TYPE_LITERAL_COMPARE_RE, read(rel)));
+    offenders.push(...typeCompareHits(file, read(rel)));
   }
-  assert.deepEqual(offenders, [], '这些行把判据又写回成字面量比较了——判据只能调单源谓词 slotAcceptsType(slot, type)');
+  assert.deepEqual(
+    offenders,
+    [],
+    '这些行把判据又写回了本地比较——判据只能调单源谓词 slotAcceptsType(slot, type)；'
+    + '尤其 `m.type === slot` 这种比到变量的写法，在两个专用槽上与谓词今天等价、行为测照不出，只能靠本条拦',
+  );
 });
 
 test('四个消费点文件各自 import 了单源（写法放宽：别名/相对路径/跨行花括号/命名空间都认）', () => {
@@ -268,6 +304,23 @@ test('未知或漏传槽位名一律显式抛错（不退化成静默 false，�
         assert.match(err.message, /main/, `${label} 的报错要列出可用槽位，便于定位打错的那一个`);
         return true;
       },
+    );
+  }
+});
+
+test('继承来的属性名也算未知槽位（不许绕过 requireSlot）', () => {
+  // 单源是普通对象，`SLOT_MODEL_TYPES['constructor']` 这类继承属性也 truthy；
+  // 守卫若只判 falsy，它们就会绕过显式报错（变成「不是数组」的裸 TypeError 或静默 false）。
+  for (const slot of ['constructor', 'toString', 'hasOwnProperty', '__proto__']) {
+    assert.throws(
+      () => slotAcceptsType(slot, TYPE_TEXT),
+      TypeError,
+      `slotAcceptsType('${slot}') 必须报 unknown llm slot，不许当「不接受」静默混过去`,
+    );
+    assert.throws(
+      () => slotRequiresToolCalling(slot),
+      TypeError,
+      `slotRequiresToolCalling('${slot}') 同上（不许静默返 false）`,
     );
   }
 });
