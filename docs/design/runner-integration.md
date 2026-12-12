@@ -35,32 +35,32 @@
 | git clone / git credentials / the project directory **content** | the FDE handles it itself inside the container (Spec §7.2/§12.2, decision-maker ruled); **preparing (ensuring existence of) the project directory belongs to agentd** (§6.2; since the D8 revision on 2026-09-24 worktree is no longer used) |
 | LLM egress control | the security team's network layer (Spec §11.2, issue #3) |
 
-### 1.3 为什么会话层由我们实现（D3'/D4'）
+### 1.3 Why the session layer is implemented by us (D3'/D4')
 
-上游 `docs/requirements.md` §2 明文：「❌ agent 人格/skills/会话管理/TUI/MCP」为**永远不做**的非目标。因此规格 §13.1 设想的前置重构（上游抽 `src/session` 发 0.4.0，P0）**不会发生，该 P0 作废删除**。会话层的四个动词在本平台的落点：
+Upstream `docs/requirements.md` §2 states explicitly: "❌ agent persona/skills/session management/TUI/MCP" are non-goals that will **never be done**. Therefore the prerequisite refactor envisioned in Spec §13.1 (upstream extracting `src/session` and releasing 0.4.0, P0) **will not happen; that P0 is voided and deleted**. Where the four verbs of the session layer land on this platform:
 
-| 会话动词 | 本平台落点 |
+| Session verb | Landing on this platform |
 |---|---|
-| `createSession` | portal `POST /api/sessions`（portal.md §4.2），纯 DB 操作 |
-| `submit` | portal `POST /api/sessions/:id/messages`（建 run + 入队）→ agentd claim → worker 组装 `runToolLoop` 参数（§6） |
-| `stop` | portal `POST /api/sessions/:id/stop`（写 `cancel_requested_at`）→ SSE `stop_request` → agentd abort worker（§4.3/§10） |
-| `history` | portal `GET /api/sessions/:id`（`messages` 层）；resume 源 = `transcript_rounds` 账本（**`checkpoint` 已于 #640 退役，不再是 resume 源**） |
+| `createSession` | portal `POST /api/sessions` (portal.md §4.2), a pure DB operation |
+| `submit` | portal `POST /api/sessions/:id/messages` (create a run + enqueue) → agentd claims → the worker assembles the `runToolLoop` arguments (§6) |
+| `stop` | portal `POST /api/sessions/:id/stop` (writes `cancel_requested_at`) → SSE `stop_request` → agentd aborts the worker (§4.3/§10) |
+| `history` | portal `GET /api/sessions/:id` (the `messages` layer); the resume source = the `transcript_rounds` ledger (**`checkpoint` was retired at #640 and is no longer the resume source**) |
 
-worker 侧对上游的**全部**依赖面（D4'，再没有别的）：
+The worker side's **entire** dependency surface on upstream (D4', nothing else):
 
-| 上游能力 | 导入路径 | 事实锚点（erix-agent v0.3.5 源码） |
+| Upstream capability | Import path | Fact anchor (erix-agent v0.3.5 source) |
 |---|---|---|
-| `runToolLoop` | `erix-agent` | 参数/返回值 typedef：`src/loop.js:562-626`；`termination` 取值集合：`src/loop.js:622` |
-| `TranscriptStore` 接口 | 接口约定 | 0.14.0 `appendRound` / `load` 必需；`saveRunState` / `loadRunState`、`markRunState` 为可选分层能力；Station 以 `transcriptStoreContract` 验证 |
-| 工具组装 | `erix-agent/tools` + 包根 | `createToolRegistry` / providers 从 tools 子路径导入；worker 从包根导入 provider / loop；notes 由包根 `createBuiltinNotesTools` 工厂装配；**文件工具（issue #228）= `createFileTools` 经本站 `createStationFileTools` 薄装配**（jail 谓词与调用方谓词相与；注册面 5 个工具），jail 仍由本站提供。⚠ 自 0.35.0 起那个工厂的来源是**本站收编件 `runner/lib/vendor/erix-file-tools-0.34.0.js`**（v0.34.0 逐字 + 2 行 import 适配；原因与纪律见 **§1.4**）；`classifyFileToolResult` **仍从上游 `erix-agent/tools` 取**（未变） |
-| 契约测试 | `erix-agent/contract-tests` | **已接入**：`transcriptStoreContract`（`runner/test/store-contract.test.js`、`portal/test/transcript-store.test.js`）、`toolResultEnvelopeContract`（`runner/test/tool-result-envelope-contract.test.js`）。**已退役（工单 261204-02 / S2）**：`fileToolsContract` —— 0.35 的那套钉的是「**没有谓词、核心集含 `glob`**」的工厂（传 `allowRead` 要抛 `TypeError`），与本站收编 v0.34.0 后故意保留的语义相反 ⇒ 从 `runner/test/file-tools-contract.test.js` 里拆掉；契约面改由本站自有的格承担（`file-tools.test.js` / `file-tools-contract.test.js` / `masked-paths.test.js` / `vendor-provenance.test.js`），详见 **§1.4**。⚠ 随包套件的接入面 tripwire（`portal/test/engine-upgrade-299.test.js` 判据③）同步要翻，见 **§1.4** 末尾。**未接入（期望，不是现状）**：`modelConfigProviderContract`——引擎侧 0.33.0 确有该导出（现读 `erix-agent/contract-tests` 的导出面），但本站零使用者（`grep -rnw modelConfigProviderContract portal runner test` 在代码面 0 命中）⇒ 要补的内容与判据 ⇒ [`../testing.md`](../testing.md) §3.6.3 |
-| 配置/凭据解析 | `erix-agent`（`config/*`） | `createJsonFileModelConfigProvider`（`~/.erix/config.json`，含占位 key + `endpoint=https://llm.<base>/v1`）为主；`createStaticModelConfigProvider` / `createEnvModelConfigProvider` / `resolveApiKey` / `apiKeyFile`（`src/config/api-key.js:9-30`）为上游能力，**H-B 下不使用 `apiKeyFile`/`resolveApiKey`**（容器内零 LLM 凭据，§11） |
-| 宿主行为注意事项 | 文档 | `docs/host-upgrade-guide-v030.md`：checkpoint fail-closed（§0-4）、多轮必须显式传 `task`（§1 应对清单-2）、`checkpoint_failed` 需宿主 adapter 包重试（§1 应对清单-4） |
+| `runToolLoop` | `erix-agent` | parameter/return-value typedef: `src/loop.js:562-626`; the `termination` value set: `src/loop.js:622` |
+| the `TranscriptStore` interface | interface convention | 0.14.0 `appendRound` / `load` required; `saveRunState` / `loadRunState`, `markRunState` are optional tiered capabilities; Station verifies with `transcriptStoreContract` |
+| tool assembly | `erix-agent/tools` + package root | `createToolRegistry` / providers imported from the tools subpath; the worker imports provider / loop from the package root; notes are assembled by the package-root `createBuiltinNotesTools` factory; **file tools (issue #228) = `createFileTools` via a thin station-side `createStationFileTools` wrapper** (the jail predicate ANDed with the caller predicate; the registration surface is 5 tools), the jail is still provided by the station. ⚠ from 0.35.0 onward that factory's source is **the station's vendored copy `runner/lib/vendor/erix-file-tools-0.34.0.js`** (v0.34.0 verbatim + 2 lines of import adaptation; for the reason and discipline see **§1.4**); `classifyFileToolResult` **is still taken from upstream `erix-agent/tools`** (unchanged) |
+| contract tests | `erix-agent/contract-tests` | **integrated**: `transcriptStoreContract` (`runner/test/store-contract.test.js`, `portal/test/transcript-store.test.js`), `toolResultEnvelopeContract` (`runner/test/tool-result-envelope-contract.test.js`). **retired (ticket 261204-02 / S2)**: `fileToolsContract` —— the 0.35 set pins a factory with "**no predicate, the core set includes `glob`**" (passing `allowRead` must throw `TypeError`), the opposite of the semantics the station deliberately kept after vendoring v0.34.0 ⇒ removed from `runner/test/file-tools-contract.test.js`; the contract surface is instead borne by the station's own grid (`file-tools.test.js` / `file-tools-contract.test.js` / `masked-paths.test.js` / `vendor-provenance.test.js`), details in **§1.4**. ⚠ the tripwire on the bundled suite's integration surface (`portal/test/engine-upgrade-299.test.js` criterion ③) must flip in sync, see the end of **§1.4**. **not integrated (expected, not current state)**: `modelConfigProviderContract` —— the engine side at 0.33.0 does export it (read live from `erix-agent/contract-tests`'s export surface), but the station has zero users (`grep -rnw modelConfigProviderContract portal runner test` yields 0 hits on the code surface) ⇒ the content and criteria to fill in ⇒ [`../testing.md`](../testing.md) §3.6.3 |
+| config/credential resolution | `erix-agent` (`config/*`) | `createJsonFileModelConfigProvider` (`~/.erix/config.json`, with a placeholder key + `endpoint=https://llm.<base>/v1`) is primary; `createStaticModelConfigProvider` / `createEnvModelConfigProvider` / `resolveApiKey` / `apiKeyFile` (`src/config/api-key.js:9-30`) are upstream capabilities, **under H-B `apiKeyFile`/`resolveApiKey` are not used** (zero LLM credentials inside the container, §11) |
+| host-behavior notes | docs | `docs/host-upgrade-guide-v030.md`: checkpoint fail-closed (§0-4), multi-turn must explicitly pass `task` (§1 response checklist-2), `checkpoint_failed` requires the host adapter to wrap a retry (§1 response checklist-4) |
 
-> **宿主组装的三个硬注意**（来自上游事实，worker 实现时必须遵守）：
-> 1. **多轮显式传 `task`**：本轮用户输入作为 `task` 字符串传入，否则 judge 拿旧种子当基准（`docs/host-upgrade-guide-v030.md` §1-2；`task > context.task > transcript 最后一条 user 文本`，`src/loop.js:597` typedef 注释）。
-> 2. **0.14.0 必需 store 方法仅两个**：`appendRound` + `load`。Station **曾经**成对暴露 `saveRunSnapshot` + `loadLatestRunSnapshot`（**2026-11-17 已删，#640**）启用 crash-resume snapshot；写失败由 adapter retry，耗尽后抛 `checkpoint_failed`。`saveRunState` 与状态通道分开：snapshot 不包含顶层 `state`，`markRunState` 写 status。
-> 3. **judge 默认行为**：`maxRounds >= 16` 且未显式传 `reflection` 时 judge 自动开启（`src/loop.js:562` 注释）。worker 必须**显式传** `reflection` 配置（开/关/参数），不依赖默认值（host-upgrade-guide §0-1）——具体策略 ⚠️ 见 §15。
+> **Three hard notes for host assembly** (from upstream facts, the worker implementation must obey):
+> 1. **Explicitly pass `task` for multi-turn**: this turn's user input is passed as the `task` string, otherwise the judge takes the old seed as the baseline (`docs/host-upgrade-guide-v030.md` §1-2; `task > context.task > transcript last user text`, `src/loop.js:597` typedef comment).
+> 2. **0.14.0 requires only two store methods**: `appendRound` + `load`. Station **once** exposed the pair `saveRunSnapshot` + `loadLatestRunSnapshot` (**deleted 2026-11-17, #640**) to enable the crash-resume snapshot; a write failure is retried by the adapter, and once the retries are exhausted it throws `checkpoint_failed`. `saveRunState` is kept separate from the state channel: the snapshot does not include the top-level `state`, `markRunState` writes status.
+> 3. **judge default behavior**: when `maxRounds >= 16` and `reflection` is not explicitly passed, the judge turns on automatically (`src/loop.js:562` comment). The worker must **explicitly pass** the `reflection` config (on/off/params) and not rely on the default (host-upgrade-guide §0-1) —— the concrete strategy ⚠️ see §15.
 
 ### 1.4 文件工具收编（vendored `erix-agent` **v0.34.0**，工单 261204-02 / S2）
 
