@@ -1,28 +1,28 @@
-# Portal API 契约
+# Portal API contract
 
 > **Language:** English · [简体中文](portal.zh.md)
 
-> 状态：**契约基线（供前端/后端/mock 并行开发）**
-> 依据：[`../design/fde-platform.md`](../design/fde-platform.md)（规格，下称「规格 §x」）、[`../design/principles.md`](../design/principles.md)（原理）、[`../env.md`](../env.md)（环境事实，下称「env §x」）。
+> Status: **contract baseline (for parallel frontend / backend / mock development)**
+> Based on: [`../design/fde-platform.md`](../design/fde-platform.md) (the spec, referred to below as "spec §x"), [`../design/principles.md`](../design/principles.md) (the rationale), [`../env.md`](../env.md) (environment facts, referred to below as "env §x").
 >
-> **本文只定义「契约形状」**（端点、schema、错误语义、事件信封），不定义实现。前端可只依据本文 + mock 数据开发；后端实现与本文冲突时以规格为准并提 issue。
+> **This document only defines "the contract shape"** (endpoints, schemas, error semantics, the event envelope); it does not define the implementation. The frontend can develop from this document + mock data alone; when a backend implementation conflicts with this document, the spec prevails and an issue is filed.
 >
-✅ **Q7 已定稿**（原生 `node:http` + 原生前端、零 Web 框架，运行时依赖 `pg` 与 YAML 配置解析器，principles §4；fde-platform 附录 A）：不影响本文任何契约形状；文中实现注记按定稿口径给出。
+✅ **Q7 is settled** (native `node:http` + a native frontend, zero web frameworks, runtime dependencies `pg` and a YAML config parser, principles §4; fde-platform appendix A): it does not affect any contract shape in this document; the implementation notes in the text are given in the terms of the settled decision.
 
 ---
 
-## 0. 总览
+## 0. Overview
 
-> **环境取值纪律**：契约形状只由规格 + principles 决定，**与环境无关**。文中一切域名/URL 以 env.md §10 的部署变量（`BASE_DOMAIN` / `PORTAL_HOST` / `FDE_WILDCARD_HOST`）为准；JSON 示例中出现的具体域名（`station.fde.erix.vip`、`alice-p-8001.fde.erix.vip` 等）均假设 **`BASE_DOMAIN=fde.erix.vip`（#57 定稿：`BASE_DOMAIN` = **伞域** = `fde.<可注册域>`，不再是可注册域）**，仅作 mock 示例，不构成设计约束。**`*.localhost` 不是“开发期变通”**：它是 `BASE_DOMAIN` 的**代码默认兜底值（本地起服，env §0/§1）**，代码默认值为 `localhost`（即本地起服 `http://station.localhost:8090`，不套伞域前缀），代码路径与生产完全一致（dev `http://station.<BASE_DOMAIN>:8090`，生产 `https://station.<BASE_DOMAIN>`，scheme/端口从公开入口配置派生）。部署目标环境不一定是任何已实测的机器。
+> **Environment-value discipline**: the contract shape is decided only by the spec + principles and is **unrelated to the environment**. Every domain/URL in the text follows the deployment variables in env.md §10 (`BASE_DOMAIN` / `PORTAL_HOST` / `FDE_WILDCARD_HOST`); the concrete domains that appear in JSON examples (`station.fde.erix.vip`, `alice-p-8001.fde.erix.vip`, etc.) all assume **`BASE_DOMAIN=fde.erix.vip` (#57 settled: `BASE_DOMAIN` = **the umbrella domain** = `fde.<registrable domain>`, no longer the registrable domain)**, and are mock examples only — they do not constitute a design constraint. **`*.localhost` is not "a development-period workaround"**: it is the **code default fallback of `BASE_DOMAIN` (local startup, env §0/§1)**, with the code default being `localhost` (that is, local startup `http://station.localhost:8090`, no umbrella-domain prefix), and the code path is identical to production (dev `http://station.<BASE_DOMAIN>:8090`, production `https://station.<BASE_DOMAIN>`, scheme/port derived from the public entry configuration). The deployment target environment is not necessarily any machine that has been measured.
 
-| 项 | 取值 | 来源 |
+| Item | Value | Source |
 |---|---|---|
-| Base URL | `https://<PORTAL_HOST>`（`PORTAL_HOST = station.<BASE_DOMAIN>`，BASE_DOMAIN 为伞域 ⇒ 如 `https://station.fde.erix.vip`）；本地起服默认兜底 `http://station.localhost:8090`（`BASE_DOMAIN` 代码缺省 = `localhost`） | env §1/§10（#57 定稿伞域口径） |
-| 服务监听 | portal 容器内 `:8080`，publish **仅 `127.0.0.1:8080`（宿主回环）**，由 Traefik（host 网络）反代与 forwardAuth；不暴露 LAN | 规格 §5.3 / §6.4 / topology.md §2.2 |
-| 字符集 / 格式 | 全部 `application/json; charset=utf-8`（SSE 端点除外） | — |
-| 时间格式 | ISO 8601 UTC（如 `2026-09-12T08:30:00.000Z`） | — |
-| ID 约定 | `run_id` 用 **UUID**（规格 §9.3：不要 cwd 派生）；其余 ID 为不透明字符串，前端不得解析其结构 | 规格 §9.3 |
-| 鉴权 | session cookie（见 §2）；`/api/forward-auth` 由 Traefik 内部调用，不对浏览器暴露语义 | 规格 §6 |
+| Base URL | `https://<PORTAL_HOST>` (`PORTAL_HOST = station.<BASE_DOMAIN>`, BASE_DOMAIN is the umbrella domain ⇒ e.g. `https://station.fde.erix.vip`); local startup default fallback `http://station.localhost:8090` (`BASE_DOMAIN` code default = `localhost`) | env §1/§10 (#57 settled: umbrella-domain terms) |
+| Service listening | inside the portal container `:8080`, publish **only `127.0.0.1:8080` (host loopback)**, reverse-proxied and forwardAuth'd by Traefik (host network); not exposed to the LAN | spec §5.3 / §6.4 / topology.md §2.2 |
+| Charset / format | all `application/json; charset=utf-8` (SSE endpoints excluded) | — |
+| Time format | ISO 8601 UTC (e.g. `2026-09-12T08:30:00.000Z`) | — |
+| ID conventions | `run_id` uses **UUID** (spec §9.3: not derived from cwd); the remaining IDs are opaque strings and the frontend must not parse their structure | spec §9.3 |
+| Authentication | session cookie (see §2); `/api/forward-auth` is called internally by Traefik and exposes no semantics to the browser | spec §6 |
 
 ### 0.1 端点清单
 
