@@ -1076,6 +1076,21 @@ test('#255⑤ portal.md：新端点、新错误码、登录新字段、§2.11a �
     assert.match(zhDoc, /\*\*都不带\*\*——还没会话的人谈不上受限/, 'portal.zh.md 的字段表「都不带」原语必须仍是中文（M-7）');
   }
 
+  // M-8a/b：§2.3 与 §2.3a 的发会话段已英文化 ⇒ 锚点换英文字面，中文原语挪进下面的镜像钉（条数只增不减）。
+  assert.match(login, /\*\*step two is where this branch really issues the session\*\*/, '§2.3 必须留下「第二步才是真正发会话的地方」的英文原语（M-8：防受限旗标的理由被译丢）');
+  assert.match(login, /the restricted flag must be carried out here/, '§2.3 要写明受限旗标必须在这里带出去（M-8）');
+  assert.match(login, /could only find out that it owes a password change by "the first request returning 403"/, '§2.3 的「只能靠第一个请求返 403 才发现」那条否定要留在英文文档里（M-8）');
+  assert.match(login, /\*\*does not change because this field was added\*\*/, '§2.3 的 user 键集不因增字段而变（M-8 英文原语）');
+  assert.match(login, /`password_change_required` \(#255\) \*\*must appear and is always a boolean\*\*/, '§2.3a 的 200 响应必须明写「必须出现且恒为布尔」（M-8 英文原语）');
+  assert.match(login, /## 2\.3a|### 2\.3a `POST \/api\/auth\/login\/email-code` \(issue #449/, '§2.3a 标题的英文括号必须仍在（M-8 标题已英文化）');
+  {
+    const zhDoc = fs.readFileSync(path.join(HERE, '../../docs/api/portal.zh.md'), 'utf8');
+    assert.match(zhDoc, /\*\*第二步才是本分支真正发会话的地方\*\*/, 'portal.zh.md 的 §2.3「第二步才是真正发会话的地方」原语必须仍是中文（M-8）');
+    assert.match(zhDoc, /\*\*不因这次增字段而变\*\*/, 'portal.zh.md 的 §2.3 user 键集原语必须仍是中文（M-8）');
+    assert.match(zhDoc, /`password_change_required`（#255）\*\*必须出现且恒为布尔\*\*/, 'portal.zh.md 的 §2.3a「必须出现且恒为布尔」原语必须仍是中文（M-8）');
+    assert.ok(zhDoc.includes('### 2.3a `POST /api/auth/login/email-code`（issue #449：邮箱验证码第二步）'), 'portal.zh.md 的 §2.3a 标题必须仍是中文原语（M-8）');
+  }
+
   // §2.6 /api/me 增列
   const me = section('### 2.6 `GET /api/me`', '### 2.6a ');
   assert.match(me, /"must_change_password"/);

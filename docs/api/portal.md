@@ -526,7 +526,7 @@ The verification code and the attempt limits (decision 6, all configurable):
   the body has one Chinese line + one English line (each language writes out the same code and the same validity period once), and the two safety notices at the end are bilingual as well.
   Rationale: the recipient may not read Chinese, and the verification-code mail is the **only** source of credentials for logging in——not understanding it is the same as not receiving it.
   The number of minutes of validity is computed on the spot from `EMAIL_CODE_TTL_SECONDS` (default 600s ⇒ 10 minutes); the body and the response field `email_code_ttl_seconds` share the same source.
-- **only `sha256(the code)` is stored** (`login_email_codes.code_hash`), never the plaintext; a successful verification is one atomic `UPDATE … WHERE consumed_at IS NULL AND expires_at > now AND code_hash = $h AND attempts < max_attempts … RETURNING id` ⇒ at most one success under concurrency / replay.
+- **only `sha256(code)` is stored** (`login_email_codes.code_hash`), never the plaintext; a successful verification is one atomic `UPDATE … WHERE consumed_at IS NULL AND expires_at > now AND code_hash = $h AND attempts < max_attempts … RETURNING id` ⇒ at most one success under concurrency / replay.
 - **a wrong code does not burn the `pending_token`**: it only does `attempts + 1` on that code (when the limit is reached the code is invalidated at the same time), the user can keep trying / resending; the `pending_token` itself is consumed only on success.
 - **the code row is written to the database only "after the send succeeds"** (review rework ①): first `send()`, and only on `ok` the `INSERT login_email_codes`. When the send fails the database holds **not one code row**, so the start of the cooldown for a failed retry is never produced by "a mail the user never received" (otherwise resending right after a 503 would always hit the 60s cooldown ⇒ 429).
 - **rate limiting (two gates, each independent)**:
@@ -544,7 +544,7 @@ Errors:
 | HTTP | code | Scenario |
 |---|---|---|
 | 400 | `validation_failed` | `pending_token` / `code` missing |
-| 401 | `email_code_invalid` | wrong code / the code does not exist / the code has expired / the attempts are used up——**the same code** (no distinction, prevents probing). The `message` of `too_many_attempts` says "please log in again to get a new verification code" |
+| 401 | `email_code_invalid` | wrong code / the code does not exist / the code has expired / the attempts are used up——**the same code** (no distinction, prevents probing). The `message` of `too_many_attempts` spells out `请重新登录获取新验证码`, in English: log in again to get a new verification code |
 | 401 | `pending_expired` | `pending_token` expired / does not exist / **already consumed** (including "a replay of the same code": the successful attempt has already consumed the pending) → go through step one again |
 | 429 | `rate_limited` | the account-level failure rate limit above (carries `Retry-After`) |
 
