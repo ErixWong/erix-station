@@ -603,6 +603,49 @@ test('#204 B 安全性证据：崩溃后 runs.status=running + run_queue=pending
   assert.equal(ticket2.run.attempt, 2);
 });
 
+// ---------------------------------------------------------------------------
+// issue #1088：claim 时刻把绑定主模型名快照进 runs.model（非 runner 回报真值）。
+// ---------------------------------------------------------------------------
+test('#1088 claim 写入 runs.model：有 active 绑定 ⇒ == main_model_name（且写进 runs 行）', async () => {
+  const bindings = [{ fde_id: 'u1', state: 'active', gateway: 'litellm', api_key: 'sk-bound', main_model_id: 'info-1', main_model_name: 'deepseek-flash', embedding_model_id: null, vision_model_id: null }];
+  const { pool, userId, containerId } = seedClaimable({ bindings });
+  const container = { id: containerId, user_id: userId };
+  const user = { id: userId, login: 'alice' };
+  const ticket = await claimRun(pool, { container, user, capacity: 1, holdMs: 10 });
+  assert.equal(ticket.run.model, 'deepseek-flash', 'ticket 回报绑定名');
+  assert.equal(pool.runs[0].model, 'deepseek-flash', '#1088：claim 必须把绑定名写进 runs.model');
+});
+
+test('#1088 claim 写入 runs.model：无绑定 / 脏绑定（副槽不成对）⇒ NULL（不是空串/undefined）', async () => {
+  const a = seedClaimable();
+  const c = { id: a.containerId, user_id: a.userId };
+  const u = { id: a.userId, login: 'alice' };
+  const ta = await claimRun(a.pool, { container: c, user: u, capacity: 1, holdMs: 10 });
+  assert.equal(ta.run.model, null, '无绑定 ⇒ ticket model null');
+  assert.equal(a.pool.runs[0].model, null, '无绑定 ⇒ runs.model NULL');
+  const dirty = [{ fde_id: 'u1', state: 'active', gateway: 'litellm', api_key: 'sk', main_model_id: 'info-2', main_model_name: 'should-not-show', embedding_model_id: 'e1', vision_model_id: null }];
+  const b = seedClaimable({ bindings: dirty });
+  const tb = await claimRun(b.pool, { container: { id: b.containerId, user_id: b.userId }, user: { id: b.userId, login: 'alice' }, capacity: 1, holdMs: 10 });
+  assert.equal(tb.run.model, null, '脏绑定 ⇒ ticket model null');
+  assert.equal(b.pool.runs[0].model, null, '脏绑定 ⇒ runs.model NULL（不是空串）');
+});
+
+test('#1088 attempt>1 重新 claim ⇒ runs.model 覆盖为最近一次的绑定名', async () => {
+  const { pool, userId, containerId } = seedClaimable({
+    bindings: [{ fde_id: 'u1', state: 'active', gateway: 'litellm', api_key: 'sk', main_model_id: 'info-a', main_model_name: 'model-A', embedding_model_id: null, vision_model_id: null }],
+  });
+  const container = { id: containerId, user_id: userId };
+  const user = { id: userId, login: 'alice' };
+  await claimRun(pool, { container, user, capacity: 1, holdMs: 10 });
+  assert.equal(pool.runs[0].model, 'model-A');
+  pool.llm.bindings = [{ fde_id: 'u1', state: 'active', gateway: 'litellm', api_key: 'sk', main_model_id: 'info-b', main_model_name: 'model-B', embedding_model_id: null, vision_model_id: null }];
+  pool.queue[0].lease_until = Date.now() - 1; // 租约过期 ⇒ 可重领（attempt>1）
+  const t2 = await claimRun(pool, { container, user, capacity: 1, holdMs: 10 });
+  assert.ok(t2, '租约过期后必须能重领');
+  assert.equal(t2.run.attempt, 2);
+  assert.equal(pool.runs[0].model, 'model-B', 'attempt>1 重新 claim ⇒ runs.model 覆盖为最新绑定名');
+});
+
 // ⚠ 旧用例「putCheckpoint：revision CAS（前进 200 / 旧 revision 409 checkpoint_stale）」已随
 //   issue #640 删除：`putCheckpoint` / `getLatestCheckpoint` 两个函数、四个 `/checkpoint*` 端点与
 //   快照表（迁移 `0041`）同批退役 ⇒ 没有 CAS 可测了。

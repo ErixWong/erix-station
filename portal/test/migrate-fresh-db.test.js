@@ -69,6 +69,38 @@ const withFreshDatabase = (fn) => fixture.withFreshDatabase(({ database }) => fn
 const mkPool = (url, opts) => guardPoolErrors(
   createPool(url, opts), (m) => console.error(`[migrate-fresh-db] ${m}`));
 
+/**
+ * 把一份迁移 SQL 按**顶层** `;` 切成一条条语句，用来忠实模拟 `psql -f`（无 -1）逐条执行的语义。
+ * 跳过 `$$ ... $$` dollar-quote 与 `'...'` 单引号内部的 `;`（DO 块体内有分号不能切）。
+ * **同样跳过 `--` 行注释内部的 `;`**：psql 本身认注释，不会在注释里的分号上切语句；
+ *   若不跳，头注里形如 `` `UPDATE … NOT NULL;` `` 的示例分号会把注释切碎、残片以反引号开头送到 psql
+ *   ⇒ 凭空多出 `42601 syntax error at or near "`"` 碎片（非迁移真错）。注释行仍并入它后面那条语句（合法 SQL）。
+ * 注释行会并入它后面那条语句（合法 SQL）；返回体已去首尾空白。剔纯注释语句。
+ */
+function splitTopLevelStatements(sql) {
+  const out = [];
+  let cur = '';
+  let inDollar = false;
+  let inQuote = false;
+  for (let i = 0; i < sql.length; i += 1) {
+    const c = sql[i];
+    if (!inQuote && sql.startsWith('$$', i)) { inDollar = !inDollar; cur += '$$'; i += 1; continue; }
+    // `--` 行注释（非 dollar/引号内）：整行摄进 cur，行内的 `;` 不当成语句边界（psql 也不会在注释里切）。
+    if (!inDollar && !inQuote && c === '-' && sql[i + 1] === '-') {
+      const nl = sql.indexOf('\n', i);
+      const seg = nl === -1 ? sql.slice(i) : sql.slice(i, nl);
+      cur += seg; i += seg.length - 1; continue;
+    }
+    if (!inDollar && c === "'") { inQuote = !inQuote; cur += c; continue; }
+    if (!inDollar && !inQuote && c === ';') { out.push(cur); cur = ''; continue; }
+    cur += c;
+  }
+  if (cur.trim()) out.push(cur);
+  return out
+    .map((s) => s.trim())
+    .filter((s) => s.replace(/--[^\n]*/g, '').trim().length > 0);
+}
+
 async function ownersOf(database) {
   const pool = mkPool(dbUrl(database), { max: 1 });
   try {
@@ -391,8 +423,8 @@ test('0041 撤 run_checkpoints：全新库跑到 head、表确实不在、DROP �
       // includes('0041') 断「0041 确在链上」，head 断「链末」——两件事。
       assert.ok(versions.includes('0041-retire-run-checkpoints'),
         '台账必须有 0041（迁移 runner 真的应用了它，而不是只躺在目录里）');
-      assert.equal(versions[versions.length - 1], '0054-password-reset-codes',
-        'head 就是 0054-password-reset-codes（#1034 的重设码表；#850 的 0049 之后一路追加至 54；只在有 PG 时跑）');
+      assert.equal(versions[versions.length - 1], '0057-runs-model',
+        'head 就是 0057-runs-model（#1088 的 runs.model + 删 chat_sessions.model；#1034 的 0054 之后追加至 57；只在有 PG 时跑）');
       assert.equal(versions.length, computeExpectedVersions().length, '台账 = baseline + 全部增量');
 
       // ② 表真的不在了（`to_regclass` 不存在给 NULL，不因缺表报错）。
@@ -464,7 +496,7 @@ test('0054-password-reset-codes：全新库建表成功、整文件重放两次�
       const ledger = await pool.query('SELECT version FROM schema_migrations ORDER BY version');
       const versions = ledger.rows.map((r) => r.version);
       assert.ok(versions.includes('0054-password-reset-codes'), '台账必须有 0054（runner 真应用了它）');
-      assert.equal(versions[versions.length - 1], '0054-password-reset-codes', '0054 是 head');
+      assert.equal(versions[versions.length - 1], '0057-runs-model', '0054 之后 0057 是当前 head（#1088）');
 
       // 建表确实到位（to_regclass 不存在给 NULL）。
       assert.notEqual(
@@ -498,6 +530,294 @@ test('0054-password-reset-codes：全新库建表成功、整文件重放两次�
       assert.equal(again, versions.length, '重放整条链：台账行数不变');
     } finally {
       await pool.end();
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// #1088：0057 的全新库效果 + 幂等重放。断两件事：
+//   ① 迁移跑完 → runs 有 model 列（可空）、chat_sessions 无 model 列（死列已删）；
+//   ② 再跑一遍 0057（IF [NOT] EXISTS）⇒ 列形状零变化（幂等）；同时证明**删列前的非 NULL 预检在列
+//     已不存在时跳过**（不炸在「列不存在」上）。只在有 PG 时跑。
+// ---------------------------------------------------------------------------
+test('0057-runs-model：全新库 runs 有 model 列 / chat_sessions 无 model 列 + 重放幂等', { skip: SKIP }, async () => {
+  const MIG0057 = fs.readFileSync(
+    path.join(HERE, '../../deploy/migrations/0057-runs-model.sql'), 'utf8');
+  await withFreshDatabase(async (database) => {
+    const pool = mkPool(dbUrl(database), { max: 1 });
+    try {
+      await migrate(pool, { env: { DATABASE_URL: dbUrl(database) }, log: { log: () => {} } });
+      const hasModel = async (table) => (await pool.query(
+        `SELECT 1 FROM information_schema.columns
+          WHERE table_schema = 'public' AND table_name = $1 AND column_name = 'model'`,
+        [table])).rows.length;
+      assert.equal(await hasModel('runs'), 1, '迁移后 runs 必须有 model 列');
+      assert.equal(await hasModel('chat_sessions'), 0, '迁移后 chat_sessions 必须无 model 列（死列已删）');
+      const nullable = await pool.query(
+        `SELECT is_nullable FROM information_schema.columns
+          WHERE table_schema = 'public' AND table_name = 'runs' AND column_name = 'model'`);
+      assert.equal(nullable.rows[0].is_nullable, 'YES', 'runs.model 必须可空（历史行保持 NULL，不回填）');
+      await pool.query(MIG0057); // 幂等重放（IF [NOT] EXISTS ⇒ 零 DDL；且此刻列已不存在 ⇒ 预检必须跳过而不是报错）
+      assert.equal(await hasModel('runs'), 1, '重放 0057 后 runs.model 仍在');
+      assert.equal(await hasModel('chat_sessions'), 0, '重放 0057 后 chat_sessions 仍无 model 列');
+    } finally {
+      await pool.end();
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// #1088 评审第 2 轮（必改 1）：0057 的**删列前非 NULL 预检**（数据安全护栏）。
+//   上一条用例给不了这个信号：全新库里 chat_sessions 一行都没有，「恒 NULL」是平凡的。
+//   这里把「旧版本实例 / 其它部署真带着历史值」这个形状造出来：迁移跑完后把列补回来并插一行非 NULL，
+//   再重跑 0057 ⇒ 必须**中止**（data_exception）且**列还在**（DDL 未执行、数据未丢）。
+//   口径：**宁可让部署卡住、也不静默丢数据**（人工导出确认 → 清空 → 重跑）。只在有 PG 时跑。
+// ---------------------------------------------------------------------------
+test('0057-runs-model：chat_sessions.model 有非 NULL 值 ⇒ 迁移中止且列还在（删列护栏）', { skip: SKIP }, async () => {
+  const MIG0057 = fs.readFileSync(
+    path.join(HERE, '../../deploy/migrations/0057-runs-model.sql'), 'utf8');
+  await withFreshDatabase(async (database) => {
+    const pool = mkPool(dbUrl(database), { max: 1 });
+    try {
+      await migrate(pool, { env: { DATABASE_URL: dbUrl(database) }, log: { log: () => {} } });
+      const hasModel = async (table) => (await pool.query(
+        `SELECT 1 FROM information_schema.columns
+          WHERE table_schema = 'public' AND table_name = $1 AND column_name = 'model'`,
+        [table])).rows.length;
+
+      // ① 干净库（model 全 NULL）：迁移成功、列被删。
+      assert.equal(await hasModel('runs'), 1, '① runs.model 必须已加上');
+      assert.equal(await hasModel('chat_sessions'), 0, '① 干净库（无非 NULL）迁移后 chat_sessions.model 必须已被删');
+
+      // 还原成「旧实例带着历史值」的形状：列还在 + 1 行非 NULL（全新库表是空的，必须自己造）。
+      await pool.query(`ALTER TABLE chat_sessions ADD COLUMN model text`);
+      await pool.query(`
+        WITH u AS (
+          INSERT INTO users (login, email) VALUES ('guardrail-user', 'guardrail@e.io') RETURNING id
+        ), p AS (
+          INSERT INTO projects (user_id, name, repo_url, root_path, slot)
+               SELECT id, 'guardrailproj', 'file:///srv/guardrailproj.git', '~/projects/guardrailproj', 0
+                 FROM u RETURNING id, user_id
+        )
+        INSERT INTO chat_sessions (user_id, project_id, model)
+             SELECT user_id, id, 'deepseek-v3 (legacy)' FROM p`);
+      const nonNull = async () => (await pool.query(
+        `SELECT count(*)::int AS n FROM chat_sessions WHERE model IS NOT NULL`)).rows[0].n;
+      assert.equal(await nonNull(), 1, '前置条件：此刻确实有 1 行非 NULL');
+
+      // ② 有非 NULL 值 ⇒ 重跑 0057 必须**报错中止**（而不是静默删列），且 DDL 一点没执行。
+      const err = await pool.query(MIG0057).then(() => null, (e) => e);
+      assert.ok(err, '② 有非 NULL 历史值时重跑 0057 必须报错（静默成功 = 静默丢数据）');
+      assert.equal(err.code, '22000', `② 必须是 data_exception(22000)，实得 ${err.code} / ${err.message}`);
+      assert.match(String(err.message), /chat_sessions\.model/, '② 错误要点名是哪一列');
+      assert.match(String(err.message), /重跑/, '② 错误要告诉运维处置方式（人工确认后重跑）');
+      assert.equal(await hasModel('chat_sessions'), 1, '② 中止后列必须还在（DDL 未执行 = 什么都没改）');
+      assert.equal(await nonNull(), 1, '② 中止后那行历史值必须还在（没被删列带走）');
+
+      // 处置走通（头注写的三步）：人工清空 ⇒ 重跑 ⇒ 列被删（护栏不是一堵死墙）。
+      await pool.query(`UPDATE chat_sessions SET model = NULL WHERE model IS NOT NULL`);
+      await pool.query(MIG0057);
+      assert.equal(await hasModel('chat_sessions'), 0, '清空后重跑必须把列删掉');
+
+      // ③ 重放：迁移已应用后再次执行同一文件 ⇒ 不报错（预检跳过）。
+      const replay = await pool.query(MIG0057).then(() => null, (e) => e);
+      assert.equal(replay, null, `③ 已应用后重放必须不报错（预检须容忍列已不存在），实得 ${replay?.message}`);
+      assert.equal(await hasModel('runs'), 1, '③ 重放后 runs.model 仍在');
+
+      // 反向自证：护栏不是恒真——此刻该列真的已不在，裸查它必须报「列不存在」（42703）；
+      //   这同时说明上面③的通过靠的是预检先判存在性，而不是 PG 对缺列宽松。
+      const bare = await pool.query(`SELECT count(*) FROM chat_sessions WHERE model IS NOT NULL`)
+        .then(() => null, (e) => e);
+      assert.ok(bare, '裸查已删的列必须报错（否则「预检先判存在性」那条断言是恒真的）');
+      assert.equal(bare.code, '42703', `裸查缺列应是 42703，实得 ${bare.code}`);
+    } finally {
+      await pool.end();
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// #1088 第 3 轮（本轮病根）：忠实模拟「裸跑 psql -f」——不包事务地逐条执行迁移文件的每条顶层语句。
+//   【为什么不能直接 pool.query(整份文件)】实测结论（node-pg 8.23 + PG 16）：单次 query() 发多条
+//   语句走 simple query protocol，在 PostgreSQL 侧是**一个隐式事务**——任一 RAISE 全块回滚。所以上面那几条
+//   用 pool.query(MIG0057) 恰好也「中止且不丢数据」，抓不到裸跑漏洞。真实 `psql -f`（无 -1、无 ON_ERROR_STOP）
+//   **不把整文件包成一个事务**——每条顶层语句各是独立隐式事务、一条错后续照跑，才是本轮发现的丢数据现场。
+//   ⇒ 故这里用 splitTopLevelStatements 按顶层 `;` 切开，逐条 pool.query（每条 = 各自独立隐式事务），
+//   出错就 catch 继续（模拟无 ON_ERROR_STOP 的 psql），断言事后：列/值仍在、runs.model 未加。
+//   【钉住的事实】裸跑安全性依赖「预检与 DDL 在同一个 DO 块（单语句原子）」，**不依赖客户端行为**：
+//   切开后没有任何一条顶层语句是裸 ALTER TABLE（DDL 全在 DO 块内），所以 DDL 所在那条 DO 块 RAISE 时整块回滚。
+//   只在有 PG 时跑。
+// ---------------------------------------------------------------------------
+test('0057-runs-model：裸跑逐语句（模拟 psql -f 无事务包装）⇒ 非 NULL 时中止且列/值仍在、runs.model 未加', { skip: SKIP }, async () => {
+  const MIG0057 = fs.readFileSync(
+    path.join(HERE, '../../deploy/migrations/0057-runs-model.sql'), 'utf8');
+  await withFreshDatabase(async (database) => {
+    const pool = mkPool(dbUrl(database), { max: 1 });
+    try {
+      await migrate(pool, { env: { DATABASE_URL: dbUrl(database) }, log: { log: () => {} } });
+      const hasModel = async (table) => (await pool.query(
+        `SELECT 1 FROM information_schema.columns
+          WHERE table_schema = 'public' AND table_name = $1 AND column_name = 'model'`,
+        [table])).rows.length;
+
+      // 还原成「旧实例带着历史值」的 0057 前形状：runs 无 model 列、chat_sessions 有 model 列 + 1 行非 NULL。
+      await pool.query(`ALTER TABLE runs DROP COLUMN IF EXISTS model`);
+      await pool.query(`ALTER TABLE chat_sessions DROP COLUMN IF EXISTS model`);
+      await pool.query(`ALTER TABLE chat_sessions ADD COLUMN model text`);
+      await pool.query(`
+        WITH u AS (
+          INSERT INTO users (login, email) VALUES ('bare-user', 'bare@e.io') RETURNING id
+        ), p AS (
+          INSERT INTO projects (user_id, name, repo_url, root_path, slot)
+               SELECT id, 'bareproj', 'file:///srv/bareproj.git', '~/projects/bareproj', 0
+                 FROM u RETURNING id, user_id
+        )
+        INSERT INTO chat_sessions (user_id, project_id, model)
+             SELECT user_id, id, 'deepseek-v3 (legacy)' FROM p`);
+      const nonNull = async () => (await pool.query(
+        `SELECT count(*)::int AS n FROM chat_sessions WHERE model IS NOT NULL`)).rows[0].n;
+      assert.equal(await nonNull(), 1, '前置条件：此刻确实有 1 行非 NULL');
+
+      // ★ 结构前提：切开后**没有一条顶层语句是裸 ALTER TABLE**，且 DDL 所在那条本身是 DO 块（与预检同块）。
+      //   这正是「裸跑逐条也原子」的结构保证——若是旧形状（预检后跟裸 ALTER），此处会切出裸 ALTER。
+      const stmts = splitTopLevelStatements(MIG0057);
+      assert.ok(stmts.length >= 2, `切分应得 >= 2 条顶层语句（SET + DO…），实得 ${stmts.length}`);
+      const bareAlter = stmts.filter((s) => /^\s*ALTER\s+TABLE/i.test(s.replace(/--[^\n]*/g, '').trim()));
+      assert.equal(bareAlter.length, 0,
+        `裸跑逐条时顶层不应有裸 ALTER TABLE（DDL 全在 DO 块内），实得 ${bareAlter.length} 条`);
+      const ddlStmt = stmts.find((s) => /ALTER TABLE runs ADD COLUMN/i.test(s));
+      assert.ok(ddlStmt, '有含 ADD runs.model 的语句');
+      assert.match(ddlStmt, /DO\s+\$\$/i, 'ADD runs.model 所在的顶层语句本身就是 DO 块（DDL 与预检同块 ⇒ 单语句原子）');
+
+      // ★ 逐条执行（每条 = 独立隐式事务）、出错就继续（模拟 psql 无 ON_ERROR_STOP）。
+      const errs = [];
+      for (const s of stmts) {
+        const e = await pool.query(s).then(() => null, (err) => err);
+        if (e) errs.push(e);
+      }
+      assert.ok(errs.length >= 1, '非 NULL 时至少预检那条 DO 块会报错（护栏真的触发了）');
+      assert.ok(errs.some((e) => e.code === '22000'),
+        `其中必须有一条是 data_exception(22000)（预检 RAISE），实得码：${errs.map((e) => e.code).join(',')}`);
+      // ★ 修 2（第 4 轮）：预检中止后（runs.model 未加），末尾只读证据块不得再抛第二条 ERROR。
+      //   旧形状里它会 `SELECT COUNT(*) FROM runs WHERE model IS NOT NULL` ⇒ `column "model" does not exist`，
+      //   裸跑时表现为第二条 ERROR，让人误以为出了两件事。现在它先查 runs.model 存否⇒缺列跳过⇒全程恰好一条 ERROR。
+      assert.equal(errs.length, 1,
+        `中止后只应有预检这一条 ERROR（证据块缺列须跳过，不再有误导性第二条噪音），实得 ${errs.length} 条：${errs.map((e) => `${e.code}:${e.message}`.slice(0, 80)).join(' | ')}`);
+      assert.match(errs[0].message, /chat_sessions\.model 有 1 行非 NULL/, '唯一那条 ERROR 必须是预检的数据护栏报错（不是缺列噪音）');
+
+      // ★ 事后状态（本轮验收核心）：列未被删、历史值未丢、runs.model 未加——DDL 随预检同块回滚了。
+      assert.equal(await hasModel('chat_sessions'), 1, '裸跑中止后 chat_sessions.model 必须还在（DDL 随块回滚）');
+      assert.equal(await nonNull(), 1, '裸跑中止后那行历史值必须还在（没被删列带走）');
+      assert.equal(await hasModel('runs'), 0, '裸跑中止后 runs.model 必须未加（同块回滚）');
+    } finally {
+      await pool.end();
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 0057 预检的**并发写窗口**（issue #1088 第 4 轮，评审必改）：`SELECT COUNT(*)` 只持读锁，
+// 计数之后、DROP COLUMN 之前若有写入者提交一行非 NULL ⇒ 预检形同虚设、值被静默丢弃。
+// 修法：计数之前先 `LOCK TABLE chat_sessions IN SHARE ROW EXCLUSIVE MODE`（与 INSERT/UPDATE/DELETE
+// 互斥、与纯 SELECT 兼容）。本用例真库验两件事：
+//   ① 该锁级别确实挡住并发 UPDATE：A 显式持锁且事务不放 ⇒ B 的 UPDATE 命中 statement_timeout(57014)；
+//   ② 一个**已提交**的非 NULL 值（模拟滚动部署里还在跑的旧实例 / 手工 UPDATE 抢在计数前落地）⇒ 迁移预检必须中止。
+// 为什么子用例①是确定性而非赌竞态：A 的 `BEGIN; LOCK …` 一旦返回，表锁就握在 A 打开的事务里直到 COMMIT/ROLLBACK，
+//   与 B 何时发 UPDATE 无关——这把「SHARE ROW EXCLUSIVE ⊥ UPDATE 的 ROW EXCLUSIVE」钉成可复现事实；
+//   「迁移确实用了这个锁、且在 COUNT 之前」由 migrations.test.js 的静态形状断言另行钉死。
+// ---------------------------------------------------------------------------
+test('0057-runs-model：预检表锁堵并发写窗口（SHARE ROW EXCLUSIVE 挡 UPDATE + 已提交非 NULL 令预检中止）', { skip: SKIP }, async () => {
+  const MIG0057 = fs.readFileSync(
+    path.join(HERE, '../../deploy/migrations/0057-runs-model.sql'), 'utf8');
+  await withFreshDatabase(async (database) => {
+    // 先跑到一个既有库（head），再还原成 0057 前形状：runs 无 model、chat_sessions 有 model 列 + 1 行 model IS NULL。
+    const boot = mkPool(dbUrl(database), { max: 1 });
+    try {
+      await migrate(boot, { env: { DATABASE_URL: dbUrl(database) }, log: { log: () => {} } });
+      await boot.query(`ALTER TABLE runs DROP COLUMN IF EXISTS model`);
+      await boot.query(`ALTER TABLE chat_sessions DROP COLUMN IF EXISTS model`);
+      await boot.query(`ALTER TABLE chat_sessions ADD COLUMN model text`);
+      await boot.query(`
+        WITH u AS (
+          INSERT INTO users (login, email) VALUES ('race-user', 'race@e.io') RETURNING id
+        ), p AS (
+          INSERT INTO projects (user_id, name, repo_url, root_path, slot)
+               SELECT id, 'raceproj', 'file:///srv/raceproj.git', '~/projects/raceproj', 0
+                 FROM u RETURNING id, user_id
+        )
+        INSERT INTO chat_sessions (user_id, project_id, model)
+             SELECT user_id, id, NULL FROM p`);
+    } finally {
+      await boot.end();
+    }
+
+    const sessionHasModel = async (pool) => (await pool.query(
+      `SELECT 1 FROM information_schema.columns
+        WHERE table_schema = 'public' AND table_name = 'chat_sessions' AND column_name = 'model'`)).rows.length;
+
+    const poolA = mkPool(dbUrl(database), { max: 1 });
+    const poolB = mkPool(dbUrl(database), { max: 1 });
+    try {
+      // ★ 子用例①（真实并发·确定性）：A 持 SHARE ROW EXCLUSIVE 且事务不提交，B 的 UPDATE 必须被阻塞（57014）。
+      const a = await poolA.connect();
+      try {
+        await a.query('BEGIN');
+        await a.query('LOCK TABLE chat_sessions IN SHARE ROW EXCLUSIVE MODE');
+        const b = await poolB.connect();
+        try {
+          await b.query('SET statement_timeout = 200');
+          const upd = await b.query(`UPDATE chat_sessions SET model = 'racing-writer' WHERE model IS NULL`)
+            .then(() => null, (err) => err);
+          assert.ok(upd, 'A 持 SHARE ROW EXCLUSIVE 时，B 的 UPDATE 必须拿不到表锁（应报错而非静默成功）');
+          assert.equal(upd.code, '57014',
+            `B 的 UPDATE 应因等表锁命中 statement_timeout（57014），实得 ${upd.code}：${upd.message}`);
+        } finally {
+          b.release();
+        }
+        await a.query('ROLLBACK'); // 释放锁（未真正改数据）
+      } finally {
+        a.release();
+      }
+      // A 释放后，同一条 UPDATE 必须成功（区分「只是被锁挡住」与「被永久拒绝」）。
+      const b2 = await poolB.connect();
+      try {
+        await b2.query('SET statement_timeout = 5000');
+        await b2.query(`UPDATE chat_sessions SET model = 'after-release' WHERE model IS NULL`);
+        const got = (await b2.query(
+          `SELECT count(*)::int AS n FROM chat_sessions WHERE model = 'after-release'`)).rows[0].n;
+        assert.equal(got, 1, '锁释放后同一条 UPDATE 必须成功 ⇒ 刚才只是被阻塞');
+        await b2.query(`UPDATE chat_sessions SET model = NULL WHERE model = 'after-release'`); // 复位供子用例②
+      } finally {
+        b2.release();
+      }
+
+      // ★ 子用例②（行为正确性 / combo F）：另一连接写入非 NULL 并**提交**（抢在计数前落地的写入者），
+      //   再逐条裸跑迁移 ⇒ 预检必须数到它并以 22000 中止（列不删、值不丢、runs.model 未加）。
+      const b3 = await poolB.connect();
+      try {
+        await b3.query(`UPDATE chat_sessions SET model = 'committed-before-count' WHERE model IS NULL`);
+      } finally {
+        b3.release();
+      }
+      const runPool = mkPool(dbUrl(database), { max: 1 });
+      try {
+        const errs = [];
+        for (const s of splitTopLevelStatements(MIG0057)) {
+          const e = await runPool.query(s).then(() => null, (err) => err);
+          if (e) errs.push(e);
+        }
+        assert.ok(errs.some((e) => e.code === '22000'),
+          `并发提交的非 NULL 值必须让预检以 data_exception(22000) 中止，实得码：${errs.map((e) => e.code).join(',')}`);
+        assert.equal(await sessionHasModel(runPool), 1, '预检中止 ⇒ chat_sessions.model 仍在（没被 DROP 带走）');
+        const kept = (await runPool.query(
+          `SELECT count(*)::int AS n FROM chat_sessions WHERE model = 'committed-before-count'`)).rows[0].n;
+        assert.equal(kept, 1, '触发中止的那行值必须还在（预检守住了它，没被静默丢弃）');
+      } finally {
+        await runPool.end();
+      }
+    } finally {
+      await poolA.end();
+      await poolB.end();
     }
   });
 });

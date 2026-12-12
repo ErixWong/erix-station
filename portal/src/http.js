@@ -5210,7 +5210,7 @@ async function handleGetRun(req, res, ctx, runId) {
   }
   const r = await ctx.pool.query(
     `SELECT r.id, r.session_id, r.status, r.termination, r.usage, r.error, r.cancel_requested_at,
-            r.queued_at, r.started_at, r.ended_at
+            r.queued_at, r.started_at, r.ended_at, r.model
        FROM runs r JOIN chat_sessions s ON s.id = r.session_id
       WHERE r.id = $1 AND s.user_id = $2`,
     [runId, session.user.id],
@@ -5225,6 +5225,8 @@ async function handleGetRun(req, res, ctx, runId) {
       queued_at: row.queued_at?.toISOString?.() ?? null,
       started_at: row.started_at?.toISOString?.() ?? null,
       ended_at: row.ended_at?.toISOString?.() ?? null,
+      // issue #1088：claim 时刻的绑定名快照（非 runner 回报真值，最多差 ≤15s）；历史/无绑定行 NULL。
+      model: row.model ?? null,
     },
   });
 }
