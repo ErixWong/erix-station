@@ -641,55 +641,55 @@ Reason for choosing (b): the U2 terminal-state payload already carries `terminat
 
 ---
 
-## 9. store adapter 契约（HTTP 版，D2'）
+## 9. store adapter contract (HTTP variant, D2')
 
-### 9.1 TranscriptStore 方法 → internal 端点映射（0.14.0）
+### 9.1 TranscriptStore methods → internal endpoint mapping (0.14.0)
 
-worker 侧的 `TranscriptStore` 实现 = **IPC client**（`store_request` → agentd → internal 端点）；agentd 是无状态转发（加 `Authorization` + `X-Claim-Token`）。0.14.0 仅 `appendRound` 与 `load` 必需；以下其余方法均是 Station 选择实现的可选能力，`loadRunStateStatus` 是宿主扩展而非引擎契约。
+The worker-side `TranscriptStore` implementation = **IPC client** (`store_request` → agentd → internal endpoints); agentd is a stateless forwarder (it adds `Authorization` + `X-Claim-Token`). As of 0.14.0 only `appendRound` and `load` are required; every other method below is an optional capability a Station may implement, and `loadRunStateStatus` is a host extension rather than an engine contract.
 
-> ⚠ **erix-agent 0.33.0（issue #530 / 上游 #838）对本表的两处事实变更（表体暂不动，理由见下）**：
-> ① **`saveRunSnapshot` / `loadLatestRunSnapshot` 两行自 0.33.0 起引擎不再调用**（run snapshot 退役，
->    恢复只靠账本）⇒ 这两行、`ipc.js` 白名单、agentd 路由、portal internal 两个端点与
->    快照表当时是**死代码**（不报错，但无人调）。#530 拍的是 **D1 一律不动**（先摘申报、
->    本体另单收尾）⇒ **那条「另单」已经落地：issue #640 把两行、`ipc.js` 白名单、agentd 路由、
->    portal 四个 internal 端点与那张表（迁移 `0041` DROP）整条删掉了**。下面表体里那两行快照方法
->    因此**只剩历史**（保留是为了让旧日志/旧档案里的名字还能对上），不再是方法面。
-> ② **上游契约套件里的能力名 `runSnapshot` 已删除**（现查 0.33.0 `test/contract/transcript-store.js`：
->    `OPTIONAL_CAPABILITIES` 只剩 `runState` / `runStateStatus` / `rawRows` / `fastPathProbes`）
->    ⇒ `runner/test/store-contract.test.js` 的 `optionalCapabilities` 已摘掉 `runSnapshot`
->    （再声明会撞「不在 OPTIONAL_CAPABILITIES 名单里」）；`runState` / `runStateStatus` 继续申报。
->    ⚠ 摘的只是**申报**，不是能力本身（见 ①：方法本体还在，D1）。
+> ⚠ **erix-agent 0.33.0 (issue #530 / upstream #838) makes two factual changes to this table (the table body is left untouched for now; see the rationale below)**:
+> ① **The `saveRunSnapshot` / `loadLatestRunSnapshot` rows are no longer called by the engine as of 0.33.0** (run snapshot retired,
+>    recovery relies on the ledger alone) ⇒ those two rows, the `ipc.js` allowlist, the agentd routes, the two portal internal endpoints and
+>    the snapshot table were **dead code** at that point (no error is raised, but nobody calls them). What #530 settled on is **D1: touch nothing** (strip the declaration first,
+>    retire the implementation itself in a separate ticket) ⇒ **that "separate ticket" has landed: issue #640 deleted the two rows, the `ipc.js` allowlist, the agentd routes,
+>    the four portal internal endpoints and that table (migration `0041` DROP), the whole way**. The two snapshot-method rows in the table body below
+>    therefore **survive only as history** (they are kept so names in old logs / old archives still line up) and are no longer part of the method surface.
+> ② **The capability name `runSnapshot` has been deleted from the upstream contract suite** (checked now against 0.33.0 `test/contract/transcript-store.js`:
+>    `OPTIONAL_CAPABILITIES` now holds only `runState` / `runStateStatus` / `rawRows` / `fastPathProbes`)
+>    ⇒ the `optionalCapabilities` list in `runner/test/store-contract.test.js` has dropped `runSnapshot`
+>    (declaring it again would trip 'not in the OPTIONAL_CAPABILITIES list'); `runState` / `runStateStatus` keep being declared.
+>    ⚠ Only the **declaration** was stripped, not the capability itself (see ①: the method body is still there, D1).
 
-| store 方法 | IPC `method` | internal 端点 | 落库 | 幂等语义 |
+| store method | IPC `method` | internal endpoint | persistence | idempotency semantics |
 |---|---|---|---|---|
-| `appendRound(runId, record)` | `appendRound` | U5 `PUT .../transcript/rounds/:round` | `transcript_rounds` | `UNIQUE(run_id, round)`；body 带 `dedupKey`，portal 命中冲突 → `200 {inserted:false}`（对齐上游 dedupKey 语义：`src/store/file.js:51-56`/`167`） |
-| `load(runId)` | `load` | U6 `GET .../transcript` | 读 `transcript_rounds` 按 `(round, append_seq)` 升序（#338 的真 keyset 游标 + agentd 翻页拉齐全量） | 只读；**返回前必须做读侧折叠**（`runner/lib/transcript-fold.js`，#351：上游 0.23 把消息行折回轮行是 **store 的 `load()` 职责**，引擎只 `foldLedgerMessages` 不做载体折叠） |
-| `loadRawRows(runId)`（**#501**）| `loadRawRows` | **同 U6**（与 `load` 共用 agentd 的 `fetchAllTranscriptRecords`，无新端点）| 同上，但**不过读侧折叠** | 只读；**runner 侧调用者 = resume 的锚点探针**（`resume-manager.js:889-892`，在落盘行上找 `partOf` 首片行）——预写那半条（`append-user-turn.js:310-313` 的 MISS 分支，#714/#765 结清悬空 `tool_use`）跑在 portal 进程内、不经本文件 ⇒ 缺本 case 会落到 switch 末尾 `default` 抛 `unknown store method`（整次 resume 挂掉，比探针缺席更糟）|
-| `recall(runId, from?, to?, pattern?)` | `recall` | U7 `GET .../transcript/recall` | 读 `transcript_rounds`（含 `folded_payload`，对齐上游「折叠原文同属档案」`src/store/file.js:252-261`） | 只读 |
-| `markRunState(runId, state)` | `markRunState` | `running` → U2 `PUT .../state`；其他状态 → `PUT .../runstate {state}` | 终态仍走既有写路径，portal 写入独立 `runs.run_state_status` / `chat_sessions.engine_run_state_status`；只读另走 `GET .../runstate/status` | 覆盖写；不合并进 run-state JSONB |
-| ~~`saveRunSnapshot(runId, snapshot)`~~ | ~~`saveRunSnapshot`~~ | ~~U8 `PUT .../checkpoint`~~ | ~~快照表~~ | **已随 #640 整条删除**（0.33.0 引擎不再调）。历史语义备查：单行 latest-only 覆盖写 + revision CAS，`seq` 仅本地元数据 |
-| ~~`loadLatestRunSnapshot(runId)`~~ | ~~`loadLatestRunSnapshot`~~ | ~~U9 `GET .../checkpoint/latest`~~ | 同上 | **已随 #640 删除**；恢复只靠账本（`transcript_rounds` + `transcript_recovery_rows`） |
-| `saveRunState(runId, runState)` | `saveRunState` | `PUT .../runstate {run_state}` | `runs.run_state` / `chat_sessions.engine_run_state` JSONB 合并写；过滤顶层 `state`，并入 `runId`（reference 语义 = 上游 file store） | 合并写 |
-| `loadRunState(runId)` | `loadRunState` | `GET .../runstate` | 读快照 JSONB；无 → `204` → adapter 返回 `undefined` | 只读；legacy 快照内的 `state` 保留可读 |
-| `loadRunStateStatus(runId)` | `loadRunStateStatus` | `GET .../runstate/status` | 读 `run_state_status` / `engine_run_state_status`；缺失时回退 legacy 快照 `state`，损坏记录抛错 | 只读；portal 响应含 `status.status`，adapter 返回状态字符串 |
+| `appendRound(runId, record)` | `appendRound` | U5 `PUT .../transcript/rounds/:round` | `transcript_rounds` | `UNIQUE(run_id, round)`; the body carries `dedupKey`, and on a portal-side conflict → `200 {inserted:false}` (aligns with upstream dedupKey semantics: `src/store/file.js:51-56`/`167`) |
+| `load(runId)` | `load` | U6 `GET .../transcript` | reads `transcript_rounds` ascending by `(round, append_seq)` (#338's real keyset cursor + agentd paging to pull the full set) | read-only; **read-side folding must run before returning** (`runner/lib/transcript-fold.js`, #351: upstream 0.23 folding message rows back into round rows is **the store's `load()` responsibility**, the engine only calls `foldLedgerMessages` and does no carrier folding) |
+| `loadRawRows(runId)` (**#501**) | `loadRawRows` | **same U6** (shares agentd's `fetchAllTranscriptRecords` with `load`, no new endpoint) | same as above, but **no read-side folding** | read-only; **runner-side caller = resume's anchor probe** (`resume-manager.js:889-892`, looking for the first shard row of `partOf` among the persisted rows) — the pre-written half-row (the MISS branch of `append-user-turn.js:310-313`, #714/#765 settling dangling `tool_use`) runs inside the portal process and does not go through this file ⇒ a missing case falls through to the `default` at the end of the switch and throws `unknown store method` (the whole resume dies, worse than an absent probe)|
+| `recall(runId, from?, to?, pattern?)` | `recall` | U7 `GET .../transcript/recall` | reads `transcript_rounds` (including `folded_payload`, aligning with upstream's 'folded originals belong to the archive too' `src/store/file.js:252-261`) | read-only |
+| `markRunState(runId, state)` | `markRunState` | `running` → U2 `PUT .../state`; other states → `PUT .../runstate {state}` | terminal states still take the existing write path, portal writes into the separate `runs.run_state_status` / `chat_sessions.engine_run_state_status`; reads go separately via `GET .../runstate/status` | overwrite write; not merged into the run-state JSONB |
+| ~~`saveRunSnapshot(runId, snapshot)`~~ | ~~`saveRunSnapshot`~~ | ~~U8 `PUT .../checkpoint`~~ | ~~snapshot table~~ | **deleted in full along with #640** (the 0.33.0 engine no longer calls it). Historical semantics for reference: single-row latest-only overwrite write + revision CAS, `seq` is local metadata only |
+| ~~`loadLatestRunSnapshot(runId)`~~ | ~~`loadLatestRunSnapshot`~~ | ~~U9 `GET .../checkpoint/latest`~~ | same as above | **deleted along with #640**; recovery relies on the ledger alone (`transcript_rounds` + `transcript_recovery_rows`) |
+| `saveRunState(runId, runState)` | `saveRunState` | `PUT .../runstate {run_state}` | `runs.run_state` / `chat_sessions.engine_run_state` JSONB merge write; filters out the top-level `state`, merges in `runId` (reference semantics = upstream file store) | merge write |
+| `loadRunState(runId)` | `loadRunState` | `GET .../runstate` | reads the snapshot JSONB; none → `204` → the adapter returns `undefined` | read-only; the `state` inside legacy snapshots stays readable |
+| `loadRunStateStatus(runId)` | `loadRunStateStatus` | `GET .../runstate/status` | reads `run_state_status` / `engine_run_state_status`; when missing it falls back to the legacy snapshot `state`, and a corrupt record throws | read-only; the portal response contains `status.status`, the adapter returns the state string |
 
-> **`load()` 的折叠语义（issue #351）**：上游 0.23.0「一条消息一落盘」之后，**读侧折叠属于 store**（`host-consumer-contract.md:2405-2409`：`foldMessageRows` 由 file/memory 两个内置 store 的 `load()` 调用；:2442：宿主读账本必须经 `load()`）。引擎 `resume-manager` 只调 `foldLedgerMessages`（把 `partOf` 分片接回原消息），**不做载体折叠**，且它的 `seq` 播种（`resume-manager.js:239-241`）面向的就是「折叠过的输出」。本站 adapter 过去直通原始行⇒ `:input:` 行可以插在 `tool_use` 与它迟到的 `tool_result` 之间（真标本 `index 56`）、链式 `partOf` 把聚合结果劈成两条（`index 81`）⇒ 会话**永久** `invalid_messages`。⇒ 折叠接在 `runner/lib/store.js#load`，**且必须接在全量拉齐之后**（agentd 已聚合游标翻页）：接在 portal 分页端点的页内会在「一轮跨两页」时漏折（#338 同根）。口径与展示面那份同源，两边 `SHARED-FOLD-CORE` 区间由 `runner/test/store-load-fold.test.js` 逐字节钉住。
-> **run-state 双通道**：`saveRunState` 只存快照数据；`markRunState` 写独立状态记录，不触碰宿主 `runs.status`（唯一权威仍由 U2 终态收敛，不变式 3）。旧 `state` 不回填，status reader 缺新记录时兼容读取。
-> **recall（0.8.0 退役）**：引擎不再调用 `store.recall`，worker 也不再注册 recall 工具（档案取回归 note 工作流：note_list → note_read）；U7 端点与 adapter 方法保留（既有断言面与只读兼容，非孤儿）。
-> **notes 落盘位置（issue #46 → **#392 B 片**）**：NotesStore 不再落 run 工作区（D8 修订前为 run worktree）。
-> **0.10.0 起**迁 run 数据目录 `<home>/runs/<runId>/notes/`（logical-run 作用域，跨 attempt 保留）；
-> **#392 B 片起作用域再抬一层到会话**：`<home>/sessions/<safeSessionScope(sessionId)>/notes`
-> （`runner/lib/run-data.js:75`），同一会话的**每个** run 看到同一个 notes 目录 + 同一个 `scopeRef`
-> ⇒ 跨 run 可见（旧语义下「一条用户消息就是一个 run」⇒ 笔记天然无效）。
-> 目录由 agentd 在 RUN_START 前用 `prepareSessionNotesDir` 预建（agentd 跑 1001 / worker 跑 1002，
-> 1001 建的 755 目录 worker 写不进），经 `notes_dir` 下行；**终态不清理**（清理它就把跨 run 语义杀了），
-> 也**不在** `runs/` 24h 与 `runs-archive/` 168h 两条 sweep 的覆盖里 —— 回收归**会话生命周期**
-> （portal 删会话时连带删目录），不要接在 run sweep 上。
-> `sessionId` 落盘前过白名单（`[A-Za-z0-9._-]{1,128}` 且无 `..`），否则退化为 `sess-h-<sha256 前24>`。
-> 降级：无 `session_id` 或预建失败 ⇒ 退回 `<home>/runs/<runId>/notes`（run 作用域，旧语义）+ warn。
-> 详见 0.10.0 迁移与 #392 B 片。
+> **`load()` folding semantics (issue #351)**: since upstream 0.23.0's 'one message per persisted row', **read-side folding belongs to the store** (`host-consumer-contract.md:2405-2409`: `foldMessageRows` is called by the `load()` of both built-in stores, file and memory; :2442: a host reading the ledger must go through `load()`). The engine's `resume-manager` only calls `foldLedgerMessages` (welding `partOf` shards back into the original message) and **does no carrier folding**, and its `seq` seeding (`resume-manager.js:239-241`) targets precisely 'folded output'. This site's adapter used to pass the raw rows straight through ⇒ an `:input:` row could land between a `tool_use` and its late-arriving `tool_result` (real specimen `index 56`), and a chained `partOf` split an aggregated result into two (`index 81`) ⇒ the session is **permanently** `invalid_messages`. ⇒ folding hooks in at `runner/lib/store.js#load`, **and must hook in after the full set has been pulled** (agentd already aggregates the cursor pages): hooking it inside a single page of the portal's paginated endpoint would miss folds whenever 'one round spans two pages' (same root as #338). The rules share one source with the display-side copy, and the `SHARED-FOLD-CORE` regions on both sides are pinned byte-for-byte by `runner/test/store-load-fold.test.js`.
+> **run-state dual channel**: `saveRunState` stores only the snapshot data; `markRunState` writes a separate state record and does not touch the host's `runs.status` (the single authority is still converged by the U2 terminal state, invariant 3). Old `state` values are not backfilled, and the status reader reads them compatibly when the new record is missing.
+> **recall (retired in 0.8.0)**: the engine no longer calls `store.recall`, and the worker no longer registers the recall tool either (archive retrieval went back to the note workflow: note_list → note_read); the U7 endpoint and the adapter method are kept (the existing assertion surface and read-only compatibility, not orphans).
+> **where notes are persisted (issue #46 → **#392 part B**)**: NotesStore no longer lands in the run workspace (the run worktree, before the D8 revision).
+> **as of 0.10.0** it moved to the run data directory `<home>/runs/<runId>/notes/` (logical-run scope, kept across attempts);
+> **with #392 part B the scope is lifted one more level, to the session**: `<home>/sessions/<safeSessionScope(sessionId)>/notes`
+> (`runner/lib/run-data.js:75`), so **every** run of the same session sees the same notes directory and the same `scopeRef`
+> ⇒ visible across runs (under the old semantics 'one user message is one run' ⇒ notes were naturally inert).
+> the directory is pre-created by agentd before RUN_START using `prepareSessionNotesDir` (agentd runs as 1001 / the worker as 1002,
+> a 755 directory created by 1001 is not writable by the worker), and it is passed downstream through `notes_dir`; **it is not cleaned up at the terminal state** (cleaning it up would kill the cross-run semantics),
+> it is also **not covered** by either of the two sweeps, `runs/` 24h and `runs-archive/` 168h — reclamation belongs to the **session lifecycle**
+> (portal deletes the directory along with the session); do not hook it onto the run sweep.
+> `sessionId` passes a whitelist before being persisted (`[A-Za-z0-9._-]{1,128}` and no `..`), otherwise it degrades to `sess-h-<sha256 first-24-hex>`.
+> Degradation: no `session_id`, or pre-creation fails ⇒ fall back to `<home>/runs/<runId>/notes` (run scope, the old semantics) + warn.
+> See the 0.10.0 migration and #392 part B for details.
 
-> `saveCheckpoint` / `loadLatestCheckpoint` 是 0.13.0 前的旧名；Station adapter 只向 0.14.0 引擎暴露 `saveRunSnapshot` / `loadLatestRunSnapshot`，内部 `/checkpoint` HTTP 路径沿用作协议细节。
+> `saveCheckpoint` / `loadLatestCheckpoint` are the pre-0.13.0 names; the Station adapter exposes only `saveRunSnapshot` / `loadLatestRunSnapshot` to the 0.14.0 engine, while the internal `/checkpoint` HTTP path stays in use as a protocol detail.
 
 ### 9.2 checkpoint 重试包装（fail-closed 语义下的补偿）
 
