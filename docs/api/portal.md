@@ -650,7 +650,7 @@ whether this account has an email bound, see the anti-enumeration entry below), 
 | Case | Response |
 |---|---|
 | Success | `200 {"status": "ok"}`; within the **same transaction**: ① `UPDATE users SET password_hash=…, must_change_password=false` (**a passphrase set by the person themselves, no forced password change anymore**, opposite to the admin reset in §8.14) ② **revoke** the user's sessions in full (copies of the old passphrase must go invalid on the spot, same policy as §8.14) ③ consume the code (`consumed_at`) ④ audit `auth.password_reset_completed` (does not record the passphrase) |
-| wrong code / expired / attempts exhausted / login does not exist | `401 password_reset_code_invalid` (its en variant is `en: "The verification code is invalid or has expired"`), program-sent copy `验证码无效或已过期` —— **all four share the same shape and code**, otherwise this endpoint is an account-existence probe |
+| wrong code / expired / attempts exhausted / login does not exist | `401 password_reset_code_invalid` (its en variant is `en: 'The verification code is invalid or has expired'`), program-sent copy `验证码无效或已过期` at portal/src/http.js:6003 —— **all four share the same shape and code**, otherwise this endpoint is an account-existence probe |
 | new passphrase non-compliant (empty / exceeds `MAX_PASSWORD_LENGTH`) | `400 validation_failed` + `details.field="new_password"` (same ruler as §2.6a: `validatePassword` + hot-read upper limit) |
 | `login` or `code` missing | `400 validation_failed` |
 
