@@ -1,50 +1,50 @@
-# portal/ — 管理平台服务（零框架 node:http）
+# portal/ — the management platform service (zero-framework node:http)
 
 > **Language:** English · [简体中文](README.zh.md)
 
-P1 walking skeleton：认证骨架 + 迁移 runner + 极简原生页面。运行时依赖仅 `pg`。
+P1 walking skeleton: auth skeleton + migration runner + minimal native pages. The only runtime dependency is `pg`.
 
-**用户面前端（issue #61）**：`portal/frontend/` 是 Vue 3 SPA（Vite 8 + TS + vue-router 4 hash 模式 +
-pinia + Tailwind v4 + vitest），`npm run build` 产物由 Docker 多阶段构建注入 `static/app/`，
-`portal/src/http.js` 的 serveStatic 将 `/` 与 `/assets/*` 映射到该注入目录（开发态 `vite dev` 走
-`:5173` 代理到 portal `:8080`）。旧整页 HTML（`static/index.html` / `static/admin.html`）与
-`static/vendor/` 已于 P4 退役删除；`GET /admin` 由后端 302 到 SPA hash 路由 `/#/admin`（认证与
-角色判断交给前端路由守卫）。前端单测：`cd portal/frontend && npm test`（typecheck：`npm run typecheck`）。
+**The user-facing frontend (issue #61)**: `portal/frontend/` is a Vue 3 SPA (Vite 8 + TS + vue-router 4 hash mode +
+pinia + Tailwind v4 + vitest), the `npm run build` output is injected into `static/app/` by the Docker multi-stage build,
+serveStatic in `portal/src/http.js` maps `/` and `/assets/*` to that injected directory (in development `vite dev` runs on
+`:5173`, proxying to portal `:8080`). The old full-page HTML (`static/index.html` / `static/admin.html`) and
+`static/vendor/` were retired and deleted in P4; `GET /admin` is 302-redirected by the backend to the SPA hash route `/#/admin` (authentication and
+role checks are left to the frontend router guard). Frontend unit tests: `cd portal/frontend && npm test` (typecheck: `npm run typecheck`).
 
-## 目录
+## Contents
 
 ```
 portal/
-  Dockerfile            # node:22-slim，非 root node 用户
+  Dockerfile            # node:22-slim, non-root node user
   src/
-    config.js           # 从环境变量读配置（含 COOKIE_PROFILE 开发/生产差异）
-    db.js               # pg 连接池
-    migrate.js          # 按序应用 docs/data/schema.sql + bootstrap.sql（幂等）
-    auth.js             # session 只存 token_hash / timingSafeEqual / 过期吊销
-    http.js             # 路由分发（healthz / login / logout / me + 静态页）
+    config.js           # reads configuration from environment variables (including the COOKIE_PROFILE dev/prod difference)
+    db.js               # pg connection pool
+    migrate.js          # applies docs/data/schema.sql + bootstrap.sql in order (idempotent)
+    auth.js             # session stores only token_hash / timingSafeEqual / expiry revocation
+    http.js             # route dispatch (healthz / login / logout / me + static pages)
     cli.js              # serve / migrate / bootstrap-admin / healthcheck
-  static/              # 静态根（Vue SPA 产物由 Docker 构建注入 static/app/）
-  test/                 # node --test 单测
+  static/              # static root (the Vue SPA build output is injected into static/app/ by the Docker build)
+  test/                 # node --test unit tests
 ```
 
-## 不经 docker 本地跑（需先有 Postgres）
+## Run locally without docker (requires an existing Postgres)
 
 ```bash
-# 起一个临时 Postgres 或指向已有库
+# start a temporary Postgres, or point at an existing database
 export DATABASE_URL='postgres://station:station@127.0.0.1:5432/station'
 export COOKIE_PROFILE=dev-http
-npm run db:migrate                 # 建表 + bootstrap
-npm start                          # 起 portal（默认 :8080）
-# 另开终端建 admin
-node portal/src/cli.js bootstrap-admin --login admin --password <临时口令>
+npm run db:migrate                 # create the tables + bootstrap
+npm start                          # start portal (default :8080)
+# in another terminal, create the admin
+node portal/src/cli.js bootstrap-admin --login admin --password <temporary passphrase>
 ```
 
-## 经 compose 跑
+## Run via compose
 
-见 [`deploy/README.md`](../deploy/README.md)。
+See [`deploy/README.md`](../deploy/README.md).
 
-## 测试
+## Tests
 
 ```bash
-npm test          # node --test（portal/test/*.test.js，注入 fake pool，不碰真实环境）
+npm test          # node --test (portal/test/*.test.js, injects a fake pool, does not touch the real environment)
 ```
