@@ -1,5 +1,7 @@
 # runner/ — 容器内 agent worker（WP3b 已实现）
 
+> **Language:** English · [简体中文](README.zh.md)
+
 FDE 容器内两个进程（依据 `docs/design/runner-integration.md`）：
 
 - **`station-agentd`**（`agentd.js`）：常驻守护/桥接。唯一持 per-container token（env `ERIX_STATION_TOKEN`，仅本进程内存）；全出站（SSE 下行 + POST 上行 → portal internal API）；心跳续租、claim 长轮询领任务、准备工作目录、fork worker 子进程、事件批量上报、store_request 转发、终态 barrier。

@@ -31,6 +31,7 @@ const WHITELIST = [
   'docs/design/topology.md',
   'docs/design/user-space.md',
   'deploy/README.md',
+  'runner/README.md',
 ];
 
 function runRepo() {
@@ -113,6 +114,11 @@ const GREEN_FILES = {
   'deploy/README.md':
     '# English\n\n> **Language:** English · [简体中文](README.zh.md)\n\nBody.\n',
   'deploy/README.zh.md':
+    '# 中文\n\n> **语言：** [English](README.md) · 简体中文\n\n正文。\n',
+  // docs(261212-10 L-1)：runner/README.md 语言对——夹具跟着白名单走。
+  'runner/README.md':
+    '# English\n\n> **Language:** English · [简体中文](README.zh.md)\n\nBody.\n',
+  'runner/README.zh.md':
     '# 中文\n\n> **语言：** [English](README.md) · 简体中文\n\n正文。\n',
 };
 
