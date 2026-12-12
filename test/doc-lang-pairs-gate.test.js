@@ -19,6 +19,7 @@ const WHITELIST = [
   'docs/README.md',
   'AGENTS.md',
   'docs/deploy/edge-routing.md',
+  'docs/deploy/new-site-bringup.md',
   'docs/design/principles.md',
   'docs/ops/ci-release.md',
   'docs/ops/ledger-brick-inspection.md',
@@ -78,6 +79,11 @@ const GREEN_FILES = {
     '# English\n\n> **Language:** English · [简体中文](runner-integration.zh.md)\n\nBody.\n',
   'docs/design/runner-integration.zh.md':
     '# 中文\n\n> **语言：** [English](runner-integration.md) · 简体中文\n\n正文。\n',
+  // 261212-03：docs/deploy/new-site-bringup.md 语言对——夹具跟着白名单走。
+  'docs/deploy/new-site-bringup.md':
+    '# English\n\n> **Language:** English · [简体中文](new-site-bringup.zh.md)\n\nBody.\n',
+  'docs/deploy/new-site-bringup.zh.md':
+    '# 中文\n\n> **语言：** [English](new-site-bringup.md) · 简体中文\n\n正文。\n',
 };
 
 /** @param {{ files?: Record<string, string> }} [spec] */
