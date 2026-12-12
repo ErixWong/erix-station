@@ -250,7 +250,7 @@ writing to a persistent directory outside the package (`~/.erix/`, `/var/`, `/sr
       "lifecycle": "run",
       "timeout_ms": 60000,
       "slots": [{ "name": "GITHUB_TOKEN", "inject": "env", "required": true }],
-      "tools": [{ "name": "create_issue", "description": "创建 issue" }]
+      "tools": [{ "name": "create_issue", "description": "create an issue" }]
     },
     {
       "name": "searxng-hub",
@@ -260,7 +260,7 @@ writing to a persistent directory outside the package (`~/.erix/`, `/var/`, `/sr
       "lifecycle": "run-keep-alive",
       "timeout_ms": 60000,
       "slots": [{ "name": "AUTHORIZATION", "inject": "header", "required": true }],
-      "tools": [{ "name": "search", "description": "搜索", "inputSchema": { "type": "object" } }]
+      "tools": [{ "name": "search", "description": "search", "inputSchema": { "type": "object" } }]
     }
   ]
 }
@@ -275,8 +275,8 @@ writing to a persistent directory outside the package (`~/.erix/`, `/var/`, `/sr
 
 ```json
 { "version": 1,
-  "skills": [ ... 原样 ... ],
-  "mcp": [ { "name": "github", "description": "GitHub 仓库与 PR 操作", "exposure": "deferred", "tool_count": 2 } ] }
+  "skills": [ ... unchanged ... ],
+  "mcp": [ { "name": "github", "description": "GitHub repository and PR operations", "exposure": "deferred", "tool_count": 2 } ] }
 ```
 
 - **only put name / description / exposure / tool_count**, **do not put tool names** (tool names in the context would be hundreds of tokens;
