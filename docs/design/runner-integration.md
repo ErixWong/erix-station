@@ -624,7 +624,7 @@ Reason for choosing (b): the U2 terminal-state payload already carries `terminat
 
 > Rationale: the human eye already perceives smooth output at 3–5 chars/100ms as "real-time typing"; the extra latency introduced by the server-side 250ms batching is absorbed by the frontend animation queue, and total traffic drops by an order of magnitude (deltas merged into batches).
 
-### 8.2 端到端延迟预算表（首字符到达眼球）
+### 8.2 End-to-end latency budget table (first character reaching the eye)
 
 | Segment | Budget | Basis |
 |---|---|---|
