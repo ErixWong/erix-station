@@ -93,7 +93,10 @@ test('迁移 0006-session-transcript：文件存在、编号连续、语句全�
 // ⇒ 这道闸把「改了一个字节」提前到**测试期**暴露。改这个常量**不是**修复手段：
 // 几乎总是改错了文件（新 DDL 应写成新编号迁移）。真要 re-baseline，先按
 // `deploy/migrations/README.md` §「baseline 校验和失配了怎么办」走完运维步骤，再同步改这里。
-const BASELINE_SHA256 = 'sha256:a14283abca97baf907db8e6dd4b58ee81e0401c1f85ee3f1b57946cfe8235d81';
+// ⚠ #1081：本行是 re-baseline——docs/data/schema.sql 只改了一行注释（chat_sessions.model 标 legacy，
+//   与 docs/data/model.md 口径对齐），DDL 未动。按上方纪律，改注释同样会改字节⇒必须同步登记值；
+//   既有部署若比对到旧 baseline 需按 deploy/migrations/README.md「校验和失配」运维步骤处理。
+const BASELINE_SHA256 = 'sha256:099c017560ba7fc1b6cac56e06c287d2281ab2240058a0db1d0cc91739c946b9';
 
 test('baseline 冻结：docs/data/schema.sql 的 sha256 等于登记值（改一个字节都算改历史）', () => {
   // 与 `migrate.js:287` 同式：读 utf8 全文再 hash（不是 hash 文件字节流，两者对合法 UTF-8 等价）。

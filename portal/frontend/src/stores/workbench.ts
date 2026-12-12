@@ -1257,6 +1257,7 @@ export const useWorkbenchStore = defineStore('workbench', () => {
     dirCwd.value = cwd;
     sessionId.value = null;
     sessionMessageCount.value = null; // #197：同 resetSessionView——离开会话不得残留旧计数
+    sessionModel.value = null; // #1081：模型名同属会话级状态——复位位置与 sessionCompaction 逐处对齐（不得串会话/串账号残留）
     sessionCompaction.value = null; // #451：压缩累计同属会话级状态
     sessionFolds.value = []; // #816：折叠索引同属会话级状态——复位位置与 sessionCompaction 逐处对齐（不得串会话/串账号残留）
     sessionCoach.value = null; // coach：教练态同属会话级状态——复位位置与 sessionCompaction 逐处对齐（不得串会话/串账号残留）
@@ -1642,6 +1643,7 @@ export const useWorkbenchStore = defineStore('workbench', () => {
     saveDraft();
     sessionId.value = null;
     sessionMessageCount.value = null; // #197：无选中会话 → 不得复用旧会话的计数
+    sessionModel.value = null; // #1081：模型名同属会话级状态——复位位置与 sessionCompaction 逐处对齐（不得串会话/串账号残留）
     sessionCompaction.value = null; // #451：无选中会话 → 压缩累计一并清（否则切走再切回会看到上一个会话的数）
     sessionFolds.value = []; // #816：折叠索引同属会话级状态——复位位置与 sessionCompaction 逐处对齐（不得串会话/串账号残留）
     sessionCoach.value = null; // coach：教练态同属会话级状态——复位位置与 sessionCompaction 逐处对齐（不得串会话/串账号残留）
@@ -1700,6 +1702,7 @@ export const useWorkbenchStore = defineStore('workbench', () => {
     sessions.value = [];
     sessionId.value = null;
     sessionMessageCount.value = null;
+    sessionModel.value = null; // #1081：换账号复位——模型名同属会话级状态，不得把上一个账号的绑定名留给新账号（复位位置与 sessionCompaction 逐处对齐）
     sessionCompaction.value = null; // #451：换账号复位——上一个账号的压缩累计不得留到新账号
     sessionFolds.value = []; // #816：折叠索引同属会话级状态——复位位置与 sessionCompaction 逐处对齐（不得串会话/串账号残留）
     sessionCoach.value = null; // coach：教练态同属会话级状态——复位位置与 sessionCompaction 逐处对齐（不得串会话/串账号残留）

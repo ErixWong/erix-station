@@ -201,6 +201,9 @@ test('#1081② 无可用绑定 ⇒ model 严格 null（空串/undefined/旧列�
     ['api_key 为 NULL', [binding({ api_key: null })]],
     ["api_key 为空串", [binding({ api_key: '' })]],
     ['main_model_id 为 NULL', [binding({ main_model_id: null })]],
+    ['main_model_id 为空串（与心跳 JS falsy 判据等价，#1081 评审）', [binding({ main_model_id: '' })]],
+    ['main_model_name 为空串（心跳会抛错，派生侧必须不显示）', [binding({ main_model_name: '' })]],
+    ['main_model_name 为 NULL（心跳会抛错，派生侧必须不显示）', [binding({ main_model_name: null })]],
   ];
   for (const [label, bindings] of cases) {
     const pool = new ModelPool({ bindings, rows: [sessionRow()] });
@@ -302,5 +305,28 @@ test('#1081⑥ 派生片段的谓词与 getFdeLlmHeartbeatModels 逐字同源（
     assert.ok(heartbeat.includes(lit), `心跳 SQL 缺谓词 ${lit}（两处必须一起改）`);
   }
   assert.ok(fragment.includes('main_model_id IS NOT NULL'), '派生片段必须校 main_model_id（心跳在 JS 侧校，SQL 侧得自己写）');
+  assert.ok(fragment.includes("b.main_model_id IS NOT NULL AND b.main_model_id <> ''"), '派生片段必须把 main_model_id 的空串判据也写进 SQL（#1081 评审：与心跳 JS falsy 等价）');
+  assert.ok(fragment.includes("b.main_model_name IS NOT NULL AND b.main_model_name <> ''"), '派生片段必须校 main_model_name 非空（心跳对缺名是抛错，派生侧对应为不显示）');
   assert.ok(fragment.includes(`AS ${SESSION_BOUND_MODEL_COLUMN}`), '列名取自常量');
+});
+
+// ---------------------------------------------------------------------------
+// fake 把门：新谓词真的在把关（缺任一条当场抛，不做静默放宽的假绿）
+// ---------------------------------------------------------------------------
+
+test('#1081⑦ 派生片段缺任一新谓词 ⇒ fake 当场抛（REQUIRED_PREDICATES 缺一条就抛错）', () => {
+  const sql = sessionBoundModelSelectSql('s.user_id');
+  // 逐条剥掉新增的两类判据，fake 必须拒收（证明筛选谓词真的在把关）。
+  const stripped = [
+    sql.replace(/AND b\.main_model_id IS NOT NULL AND b\.main_model_id <> ''/, "AND b.main_model_id IS NOT NULL /* 空串判据丢了 */"),
+    sql.replace(/AND b\.main_model_name IS NOT NULL AND b\.main_model_name <> ''/, '/* 名字判据丢了 */'),
+  ];
+  for (const s of stripped) {
+    assert.notEqual(s, sql, '剥除必须真的命中（否则测试空跑）');
+    assert.throws(
+      () => deriveSessionBoundModelColumn(s, { ownerUserId: UID, bindings: [binding()] }),
+      /少了谓词/,
+      '缺新谓词必须当场抛（与 getFdeLlmHeartbeatModels 逐字同源）',
+    );
+  }
 });

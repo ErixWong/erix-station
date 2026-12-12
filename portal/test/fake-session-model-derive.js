@@ -23,7 +23,7 @@ export function isStandaloneFdeBindingQuery(sql) {
   return /FROM\s+fde_llm_bindings\b/i.test(String(sql)) && !hasSessionBoundModelColumn(sql);
 }
 
-/** 派生片段必须逐字带上的五条谓词（与心跳同源；缺一条 = 真相源漂移）。 */
+/** 派生片段必须逐字带上的九条谓词（与心跳同源；缺一条 = 真相源漂移）。 */
 const REQUIRED_PREDICATES = [
   /b\.fde_id\s*=/,
   /b\.state\s*=\s*'active'/,
@@ -31,6 +31,9 @@ const REQUIRED_PREDICATES = [
   /b\.api_key\s+IS\s+NOT\s+NULL/,
   /b\.api_key\s*<>\s*''/,
   /b\.main_model_id\s+IS\s+NOT\s+NULL/,
+  /b\.main_model_id\s*<>\s*''/,
+  /b\.main_model_name\s+IS\s+NOT\s+NULL/,
+  /b\.main_model_name\s*<>\s*''/,
 ];
 
 /**
@@ -54,12 +57,13 @@ export function deriveSessionBoundModelColumn(sql, { ownerUserId, bindings = [] 
   }
   const binding = bindings.find((b) => b.fde_id === ownerUserId);
   if (!binding) return { [column]: undefined };
-  // 五条谓词上面已硬校验存在 ⇒ 这里就照它们筛桩行（不做「桩行无条件放行」的假绿）。
+  // 九条谓词上面已硬校验存在 ⇒ 这里就照它们筛桩行（不做「桩行无条件放行」的假绿）。
   if (binding.state !== 'active') return { [column]: undefined };
   if (binding.gateway !== 'litellm') return { [column]: undefined };
   if (binding.api_key == null || binding.api_key === '') return { [column]: undefined };
-  if (binding.main_model_id == null) return { [column]: undefined };
-  return { [column]: binding.main_model_name ?? undefined };
+  if (binding.main_model_id == null || binding.main_model_id === '') return { [column]: undefined };
+  if (binding.main_model_name == null || binding.main_model_name === '') return { [column]: undefined };
+  return { [column]: binding.main_model_name };
 }
 
 /** 断言用的正查：llm.js 片段与心跳 SQL 的公共谓词文本（两侧任一处改动都会红）。 */

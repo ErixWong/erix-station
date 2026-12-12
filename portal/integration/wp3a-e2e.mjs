@@ -166,8 +166,8 @@ function seedRun({ runId, queueId }) {
     INSERT INTO projects (id, user_id, name, repo_url, root_path, slot, template)
     VALUES ('${S.projectId}', '${S.userId}', 'proj1', 'https://git.example/alice/proj1.git', '~/projects/proj1', 0, 'node')
     ON CONFLICT (id) DO NOTHING;
-    INSERT INTO chat_sessions (id, user_id, project_id, title, model, last_seq)
-    VALUES ('${S.sessionId}', '${S.userId}', '${S.projectId}', 'e2e', 'mock-model', 0)
+    INSERT INTO chat_sessions (id, user_id, project_id, title, last_seq)
+    VALUES ('${S.sessionId}', '${S.userId}', '${S.projectId}', 'e2e', 0)
     ON CONFLICT (id) DO NOTHING;
     INSERT INTO runs (id, session_id, status) VALUES ('${runId}', '${S.sessionId}', 'queued');
     INSERT INTO run_queue (id, run_id, container_id, status) VALUES ('${queueId}', '${runId}', '${S.containerId}', 'pending');
@@ -301,7 +301,7 @@ test('WP3a 端到端：internal API + run 状态机 + 方案 B re-claim + LiteLL
       portal: PORTAL,
       portalContainerName: STATION_PORTAL_NAME,
       dbContainerName: STATION_DB_NAME,
-      modelName: 'mock-model', // 与 fake-agentd llm 段 / seedRun 的 chat_sessions.model 同源（#268 M3）
+      modelName: 'mock-model', // 供 fake-agentd llm 段 / FDE 绑定使用（#268 M3）；#1081 后 chat_sessions.model 列已不读不写
       mockDelay: 0,
       adminLogin: 'wp3a-admin',
       adminPassword: 'wp3a-admin-pass-123',

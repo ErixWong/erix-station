@@ -1162,8 +1162,12 @@ function attachHeartbeatModelMetadata(target, model) {
  * issue #1081：会话 `model` 的**派生** SQL 片段——唯一真相源 `fde_llm_bindings.main_model_name`。
  *
  * 谓词与下面 `getFdeLlmHeartbeatModels` 的 WHERE **逐字同源**（active + litellm + 非空虚拟 key），
- * 只多一条 `main_model_id IS NOT NULL`：那边是 JS 侧 `if (!row?.main_model_id) return null`，
- * SQL 侧没有 JS，必须把同一条判据写进 WHERE，否则「有 id 缺失、名字乱填」的脏行会被这里认成有效。
+ * 并把心跳在 JS 侧的两条 falsy 判据一并写进 WHERE（SQL 侧没有 JS，必须等价落到谓词里）：
+ *   * `main_model_id IS NOT NULL AND <> ''`：对应心跳 `if (!row?.main_model_id) return null`——
+ *     空串 `''` 在 JS 是 falsy，`IS NOT NULL` 单独不足以等价，故补 `<> ''`，否则空串两边结论相反。
+ *   * `main_model_name IS NOT NULL AND <> ''`：心跳对「id 有、名缺/空」是**抛错**（整次心跳失败、
+ *     runner 退回占位 config），派生侧没有抛错这条路 ⇒ 最诚实的对应行为是**不显示**（子查询落空 =
+ *     null），绝不把空串当模型名显示出去。
  * 两处任一侧改动都必须同步另一侧（心跳 ⇒ runner 真正用的模型；本片段 ⇒ 门户展示 + claim ticket 下发）。
  *
  * ⚠ 这是**标量子查询**而非 JOIN：`RETURNING` 不能 JOIN，而会话读侧五处（fetchSession /
@@ -1185,7 +1189,9 @@ function attachHeartbeatModelMetadata(target, model) {
 export function fdeActiveBindingModelNameSql(userIdExpr) {
   return `(SELECT b.main_model_name FROM fde_llm_bindings b
              WHERE b.fde_id = ${userIdExpr} AND b.state = 'active' AND b.gateway = 'litellm'
-               AND b.api_key IS NOT NULL AND b.api_key <> '' AND b.main_model_id IS NOT NULL)`;
+               AND b.api_key IS NOT NULL AND b.api_key <> ''
+               AND b.main_model_id IS NOT NULL AND b.main_model_id <> ''
+               AND b.main_model_name IS NOT NULL AND b.main_model_name <> '')`;
 }
 
 /** issue #1081：会话 DTO 的派生模型列名（**五处读侧 + rowToSession 必须同这一份**）。 */
