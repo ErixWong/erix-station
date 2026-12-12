@@ -103,28 +103,28 @@ reason; **do not** overwrite it with the 0.35 file of the same name (that one ha
 
 ---
 
-## 2. 进程模型
+## 2. Process Model
 
-### 2.1 容器内进程树
+### 2.1 The Process Tree Inside the Container
 
 ```
-FDE 容器（不 publish 任何端口；仅接自己的 `fde-<name>` `/29` 网络，H-B D-1）
+FDE container (publishes no port at all; attaches only to its own `fde-<name>` `/29` network, H-B D-1)
 │
-├─ PID 1: tini（docker run --init）            ← 只负责 reap 孤儿 + 信号转发
+├─ PID 1: tini (docker run --init)            ← solely responsible for reaping orphans + forwarding signals
 │   │
-│   └─ station-agentd（主进程，常驻守护/桥接）     ← 唯一持 per-container token
-│       │     唯一出站：SSE 下行 + POST 上行 → portal（经 Traefik，https://station.<base>/api/internal/*）
-│       │     职责：心跳/领任务/事件批量上报/审批中转/stop 中转/worker 池/孤儿清理
+│   └─ station-agentd (main process, resident daemon/bridge)     ← sole holder of the per-container token
+│       │     sole outbound: SSE downstream + POST upstream → portal (via Traefik, https://station.<base>/api/internal/*)
+│       │     duties: heartbeat / task pickup / batched event reporting / approval relay / stop relay / worker pool / orphan cleanup
 │       │
-│       ├─ station-runner（worker，run A）       ← fork 子进程，每 run 一个
-│       │     cwd = ~/projects/<project>（D8 修订 2026-09-24 起，不再用 worktree）
-│       │     跑 runToolLoop；无凭据；事件经 IPC 交 agentd
-│       │     └─ （工具副作用：bash 起的 dev server 等，detached 后由 PID 1 收养）
+│       ├─ station-runner (worker, run A)       ← forked child process, one per run
+│       │     cwd = ~/projects/<project> (D8 revision, since 2026-09-24; no longer uses worktree)
+│       │     runs runToolLoop; holds no credentials; hands events to agentd via IPC
+│       │     └─ (tool side effects: dev servers started by bash etc., adopted by PID 1 once detached)
 │       │
-│       └─ station-runner（worker，run B）       ← 并发 run 各一个（上限见 §13）
+│       └─ station-runner (worker, run B)       ← one per concurrent run (see §13 for the cap)
 │
-└─ dev servers（:4000+，FDE /agent 经 bash 工具以 setsid/detached 方式拉起）
-    父进程退出后被 PID 1（tini）收养，**刻意存活**（预览语义，规格 §8/§12.3）
+└─ dev servers (:4000+, brought up by FDE /agent via the bash tool using setsid/detached)
+    adopted by PID 1 (tini) after its parent exits, **deliberately kept alive** (preview semantics, spec §8/§12.3)
 ```
 
 ### 2.2 谁是谁的父进程
