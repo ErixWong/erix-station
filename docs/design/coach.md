@@ -387,15 +387,15 @@ this is the existing contract. The coach nudge will add +1 to it —— **this i
 
 ---
 
-## 8. API 契约
+## 8. API contract
 
-三个端点，鉴权同 `GET /api/sessions/:id`（非属主 / 不存在 / 已归档一律 404，不泄露存在性）。
+Three endpoints, with the same auth as `GET /api/sessions/:id` (non-owner / nonexistent / archived all get 404, so existence is not leaked).
 
-| 方法 | 路径 | 请求 | 响应 |
+| Method | Path | Request | Response |
 |---|---|---|---|
 | `GET` | `/api/sessions/:id/coach` | — | `{ enabled, interval_ms, state, nudge_count, checked_at, ticked_at, nudged_at, next_check_at, last_verdict, last_advice, last_error, disabled_reason }` |
-| `PUT` | `/api/sessions/:id/coach` | `{ enabled?: boolean, interval_ms?: number }`（只给其一也可） | 同 `GET` |
-| `POST` | `/api/sessions/:id/coach/check` | `{}` | 同 `GET`（判定结果写进 DTO；同步执行，服务端上限 30s，内部判定调用 20s 超时） |
+| `PUT` | `/api/sessions/:id/coach` | `{ enabled?: boolean, interval_ms?: number }` (either one alone is fine) | Same as `GET` |
+| `POST` | `/api/sessions/:id/coach/check` | `{}` | Same as `GET` (the verdict is written into the DTO; executed synchronously, server-side cap 30s, the internal verdict call times out at 20s) |
 
 - 没有 coach 行的会话：`GET` 返回 `{ enabled:false, state:'off', interval_ms:默认值, … }`（不建行）。
 - `PUT enabled:true`（首次）⇒ `INSERT` 行；`PUT enabled:true`（曾关过）⇒ 清 `disabled_reason`、`nudge_count` 归零、
