@@ -380,10 +380,10 @@ The anchor is `synthetic=true` ⇒ its body is taken from the anchor itself (`se
 > **Why not a text prefix (macro feedback's actual emitted prefix `[系统] `, portal/src/macro-review.js:29)**: the prefix is for humans to read, the read side will still treat it as user text; `synthetic` is a structural marker,
 > the read side can judge it mechanically. Using a prefix and a structural marker at once would become two sets of criteria.
 
-### 7.4 会话"消息数"
+### 7.4 The session's "message count"
 
-`listSessions` / `getSession` 的 `message_count` 是 `messages` 表的**全部行数（含 synthetic）**（`portal/src/sessions.js:210,324`），
-这是既有契约。教练督促会把它 +1 —— **这是"总消息数"，不是"用户消息数"**，不要拿它当活跃度指标。
+`message_count` of `listSessions` / `getSession` is **all rows of the `messages` table (including synthetic)** (`portal/src/sessions.js:210,324`),
+this is the existing contract. The coach nudge will add +1 to it —— **this is the "total message count", not the "user message count"**; do not use it as an activity metric.
 
 ---
 
