@@ -1024,24 +1024,24 @@ into deny-by-default"); ③ `cat .env` inside `shell` **still reads the whole fi
 
 ---
 
-## 附录：关键上游事实速查（erix-agent v0.3.5 实测）
+## Appendix: quick reference of key upstream facts (measured on erix-agent v0.3.5)
 
-| 事实 | 位置 |
+| Fact | Location |
 |---|---|
-| `LoopEvent` typedef（8 类 union） | `src/loop.js:532-543`（union 在 :533） |
+| `LoopEvent` typedef (8-kind union) | `src/loop.js:532-543` (the union is at :533) |
 | `JudgeEvent` typedef | `src/loop.js:545-552` |
-| `runToolLoop` 参数 typedef | `src/loop.js:562-617` |
-| 返回值 typedef（`termination` union 在 :622） | `src/loop.js:618-626` |
-| abort → `termination.reason="aborted"` 映射（`fail()`） | `src/loop.js:712-717` |
-| `emitEvent` 同步 void（`onEvent?.(event)`） | `src/loop.js:1124-1126` |
-| resume 去重（`executedToolIds` / `checkpointResults`） | `src/loop.js:1179-1180` |
-| checkpoint 成对判定（`hasCheckpointStore`） | `src/loop.js:1181-1184` |
-| fail-closed 抛 `checkpoint_failed`（工具执行前/后） | `src/loop.js:1249-1255` / `:1317-1322` |
-| `TranscriptStore` 接口 typedef（6 方法） | `src/store/file.js:186-194` |
-| dedupKey → recordKey / 追加前去重 | `src/store/file.js:51-56` / `:167` |
-| checkpoint 覆盖写（tmp+rename）；`appendCheckpoint` = `saveCheckpoint` 别名 | `src/store/file.js:279-297` |
-| 公共导出清单（runToolLoop / providers / store / config / 压缩 / judge） | `src/index.js` |
-| tools 子路径导出（jail / file-tools / registry / providers / recall） | `src/tools/index.js:1-9` |
-| package exports（`.` / `./tools` / `./contract-tests`） | `package.json:23-27` |
-| 会话管理/skills/MCP 为永久非目标 | `docs/requirements.md` §2「非目标（永远不做）」 |
-| 宿主升级注意（fail-closed / 显式 task / adapter 包重试 / judge 默认） | `docs/host-upgrade-guide-v030.md` §0 / §1 |
+| `runToolLoop` parameter typedef | `src/loop.js:562-617` |
+| return-value typedef (`termination` union at :622) | `src/loop.js:618-626` |
+| abort → `termination.reason="aborted"` mapping (`fail()`) | `src/loop.js:712-717` |
+| `emitEvent` synchronous void (`onEvent?.(event)`) | `src/loop.js:1124-1126` |
+| resume dedup (`executedToolIds` / `checkpointResults`) | `src/loop.js:1179-1180` |
+| checkpoint pairing check (`hasCheckpointStore`) | `src/loop.js:1181-1184` |
+| fail-closed throwing `checkpoint_failed` (before / after tool execution) | `src/loop.js:1249-1255` / `:1317-1322` |
+| `TranscriptStore` interface typedef (6 methods) | `src/store/file.js:186-194` |
+| dedupKey → recordKey / dedup before append | `src/store/file.js:51-56` / `:167` |
+| checkpoint overwrite write (tmp+rename); `appendCheckpoint` = alias of `saveCheckpoint` | `src/store/file.js:279-297` |
+| public export list (runToolLoop / providers / store / config / compaction / judge) | `src/index.js` |
+| tools subpath exports (jail / file-tools / registry / providers / recall) | `src/tools/index.js:1-9` |
+| package exports (`.` / `./tools` / `./contract-tests`) | `package.json:23-27` |
+| session management / skills / MCP are permanent non-goals | `docs/requirements.md` §2 "non-goals (never done)" |
+| host upgrade notes (fail-closed / explicit task / adapter-package retries / judge default) | `docs/host-upgrade-guide-v030.md` §0 / §1 |
