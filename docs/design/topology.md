@@ -99,31 +99,31 @@
 
 ---
 
-## 4. 全链路（L1–L10）
+## 4. End-to-end paths (L1–L10)
 
-### L1 用户 → portal
+### L1 user → portal
 
-`浏览器 https://station.<base>` → Traefik(host:443) → `127.0.0.1:8080` → portal。
-认证 = portal 自己的 **host-only session cookie `__Host-fde_session`**（`Secure`/`HttpOnly`/`SameSite=Lax`/`Path=/`、**无 `Domain`**；issue #6 后，取值细节以 [`../api/portal.md`](../api/portal.md) §2.5 为准）。SSE 回传需 `flushInterval`（§6 第 5/10 条）。
+`browser https://station.<base>` → Traefik(host:443) → `127.0.0.1:8080` → portal.
+Authentication = portal's own **host-only session cookie `__Host-fde_session`** (`Secure`/`HttpOnly`/`SameSite=Lax`/`Path=/`, **no `Domain`**; after issue #6, the value details defer to [`../api/portal.md`](../api/portal.md) §2.5). Sending SSE back requires `flushInterval` (§6 items 5/10).
 
-### L2 用户 → 预览
+### L2 user → preview
 
-`浏览器 https://<fde>-<tok>-<port>.fde.<base>` → Traefik → **forwardAuth**（`127.0.0.1:8080/api/forward-auth`，查 `port_allocations.hostname` + 按 token 哈希查 `preview_grants`，**不解析 cookie `sub`**；portal 自身会话校验才查 `login_sessions`）→ 200 后代理到 `http://10.200.<n>.2:<port>`。
-预览凭证 = **一次性 ticket（`?preview_ticket=`）换取的 host-only 预览 cookie `__Host-fde_preview`**，**绝不用 portal session cookie**（portal cookie 为 host-only、不会发到预览域，issue #6）。**这是唯一「用户直连容器」的链路**（iframe 内嵌 portal 页面）。执行顺序 / 失败语义 / 信任边界见 §5.2。
+`browser https://<fde>-<tok>-<port>.fde.<base>` → Traefik → **forwardAuth** (`127.0.0.1:8080/api/forward-auth`, look up `port_allocations.hostname` + look up `preview_grants` by the token's hash, **does not parse the cookie `sub`**; only portal's own session validation queries `login_sessions`) → after 200, proxy to `http://10.200.<n>.2:<port>`.
+Preview credential = **a host-only preview cookie `__Host-fde_preview` exchanged for a one-time ticket (`?preview_ticket=`)**, **never the portal session cookie** (the portal cookie is host-only and is not sent to the preview domain, issue #6). **This is the only "user direct connection to a container" path** (a portal page embedded in an iframe). Execution order / failure semantics / trust boundary: see §5.2.
 
-### L3 agentd → portal（internal API）
+### L3 agentd → portal (internal API)
 
 ```
-N 个 worker ──IPC──▶ agentd（唯一 HTTP 客户端、唯一持 token）
-                        │ https://station.<base>/api/internal/*（--add-host station.<base>:<网关IP>）
+All N workers ──IPC──▶ agentd (sole-HTTP-client, sole token-holder)
+                        │ https://station.<base>/api/internal/*(--add-host station.<base>:<gateway-IP>)
                         ▼
-                  Traefik:443 → ipAllowList(精确 CIDR，由 fde_networks 派生，§5.1) → 127.0.0.1:8080 → portal（Bearer 校验）
+                  Traefik:443 → ipAllowList(exact CIDR, derived from fde_networks, §5.1) → 127.0.0.1:8080 → portal (Bearer validation)
 ```
 
-- **物理通道只有一条**（agentd 聚合），worker 零凭据、零网络 IO
-- 逻辑上按 `run_id` 隔离：claim（长轮询）/ heartbeat（含租约续期）/ events（批量）/ rounds / usage / approvals（`checkpoint` 已随 #640 退役） / finish（端点契约见 [runner-integration.md](runner-integration.md) §4.2）
-- 断线：agentd 重连 + 未确认事件重传（at-least-once + `client_event_id` 幂等，见 issue #8）
-- **hosts 注入（创建 FDE 容器时，docker `--add-host` 或等价受控方式）**：`station.<base>` 与 `llm.<base>` 都映射到**该 FDE 的 bridge 网关 IP**（默认池 `10.200.<n>.1`；大 FDE `10.201.<n>.1`），**不走内网/公网 DNS**。开发期 `*.localhost` 变通对容器无效，必须同样注入（env.md §0/§1）
+- **there is only one physical channel** (aggregated by agentd), workers have zero credentials and zero network IO
+- logically isolated by `run_id`: claim (long polling) / heartbeat (incl. lease renewal) / events (batch) / rounds / usage / approvals (`checkpoint` retired along with #640) / finish (endpoint contract: see [runner-integration.md](runner-integration.md) §4.2)
+- disconnection: agentd reconnects + unacknowledged events are resent (at-least-once + `client_event_id` idempotency, see issue #8)
+- **hosts injection (when the FDE container is created, docker `--add-host` or an equivalent controlled way)**: `station.<base>` and `llm.<base>` both map to **that FDE's bridge gateway IP** (default pool `10.200.<n>.1`; large FDE `10.201.<n>.1`), **not via internal/public DNS**. The development-time `*.localhost` workaround does not work for containers and must be injected the same way (env.md §0/§1)
 
 ### L4 用户 →「自己容器里的 agent」（对话）—— **不存在直连链路**
 
