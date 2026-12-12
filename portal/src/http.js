@@ -1329,6 +1329,11 @@ async function route(req, res, ctx) {
         ? { status: 'ok', version: healthVersionBlock(), partialBuffer: pb }
         : { status: 'ok', version: healthVersionBlock() });
     }
+    // #1031 第5片：**有意不本地化**——这是机器端点（容器 healthcheck / 编排探针）的例外，
+    //   不是「用户看不到」（评审已核：任何人直接 GET `/api/health`、`/healthz` 都能读到这行英文）。
+    //   判据：`cli.js` 的 healthcheck 只看 HTTP 状态决定退出码，不解析 message；仓库里也没有前端或
+    //   管理台消费并展示它。要让机器探针的输出跟着请求头变语言，只会给「服务到底就绪没」这件事
+    //   加一层无关变量。若哪天有页面展示它，这里就该一并本地化（那时这条豁免作废）。
     return sendJson(res, 503, errorBody('migration_failed', 'not ready'));
   }
 

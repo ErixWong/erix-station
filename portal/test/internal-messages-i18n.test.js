@@ -227,10 +227,13 @@ test('#1031 第5片：内部通道未知子路径兜底 404 双语（cookie 腿 
     const byProfile = await hit(s.base, req);
     assert.equal(byProfile.error.message, 'not found', '属主 locale=en 且零语言头 ⇒ 英文');
 
-    // 脏值腿：'zz' 不在白名单 ⇒ 归一为「未设」⇒ 落回 resolveRequestLocale（这里没头 ⇒ 默认中文）。
-    // 钉的是「直写点与 :1133 同一口径」：脏值不得当成「已设」把回退整个吃掉。
+    // 脏值腿：'zz' 不在白名单 ⇒ 归一为「未设」⇒ 落回 resolveRequestLocale。
+    // ⚠ 评审 nit：原写法**没带语言头**，于是「错误地直接回默认中文、压根没调 resolveRequestLocale」
+    //   也会绿——那是假绿。改成带 `Cookie: locale=en`：脏值必须**让位给请求头**（出英文），
+    //   才能证明回退链真的走了；同时补断状态码（原用例没断，404 变成 200 也看不见）。
     pool.users[0].locale = 'zz';
-    const dirty = await hit(s.base, req);
-    assert.equal(dirty.error.message, '不存在', '脏 locale 不得挡住请求头回退（与 catch 同口径）');
+    const dirty = await hit(s.base, { ...req, cookie: 'locale=en' });
+    assert.equal(dirty.status, 404, '兜底 404 的状态码也要断');
+    assert.equal(dirty.error.message, 'not found', '脏 locale 不得挡住请求头回退（与 catch 同口径）');
   } finally { await s.close(); }
 });

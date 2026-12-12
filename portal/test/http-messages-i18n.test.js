@@ -403,7 +403,11 @@ const DIRECT_CASES = [
     zh: '不存在', en: 'not found',
   },
   {
-    name: '静态资源缺失 404（serveStatic 与 sendStaticFile 两处兜底）',
+    // ⚠ 判据边界（评审 nit，已核实）：这条打的是 **serveStatic 的首次 statSync 失败**那处兜底
+    //   （`http.js:7558-7559`），**不是** `sendStaticFile` 里的两个 locale 分支（`:7568`/`:7573`）——
+    //   后者只有「两次同步 stat 之间文件被并发删/替换」才会走到，本用例到不了。别把它读成
+    //   「sendStaticFile 已覆盖」。（要真覆盖得加一个可控的二次 stat seam，本片不做。）
+    name: '静态资源缺失 404（serveStatic 首次 stat 失败那处兜底；不含 sendStaticFile 的二次 stat 分支）',
     withCookie: false,
     req: () => ({ method: 'GET', p: '/assets/no-such-asset.js' }),
     status: 404, code: 'not_found',
