@@ -1,68 +1,68 @@
-# 事件驱动平台 —— 代号「锯脂鲤」
+# Event-driven platform —— codename "锯脂鲤"
 
 > **Language:** English · [简体中文](README.zh.md)
 
-> **状态：第一版已批准开发（2026-11-15）。**
-> **在范围内**：M1 终态通知 / M8 静默告警 / **M9 完成审查** / M7 定时任务
-> + [09](09-observability.md) 可观测性（用户面板 + 管理台执行历史）。
-> **仍在可研、不排期**：E3 端口对账 / E4 证书 / `run-recover` / 语义源 / 工作项账本 / 外部集成。
+> **Status: the first version is approved for development (2026-11-15).**
+> **In scope**: M1 terminal-state notification / M8 silent alert / **M9 completion review** / M7 scheduled task
+> + [09](09-observability.md) observability (user panel + admin-console execution history).
+> **Still in research, not scheduled**: E3 port reconciliation / E4 certificates / `run-recover` / semantic source / work-item ledger / external integration.
 >
-> ⚠ 本目录**只写第一版的判据与决策**；实现细节进代码与 PR，不回流到这里。
+> ⚠ This directory **only records the first version's criteria and decisions**; implementation details go into the code and PRs, and do not flow back here.
 
-**结论标注三档，全文统一**：
-**【实测】**＝本轮在仓库/真机上查证过；**【推断】**＝按原理推导、尚未验证；**【未验】**＝明确没证。
+**Conclusion labels come in three tiers, used uniformly throughout**:
+**[measured]** = verified this round on the repo/real machines; **[inferred]** = derived from principles, not yet verified; **[unverified]** = explicitly not proven.
 
 ---
 
-## 0. 决策卡（先看这 6 行）
+## 0. Decision card (read these 6 lines first)
 
-| 问题 | 答案 |
+| Question | Answer |
 |---|---|
-| 做什么 | M1 终态通知 / M8 静默告警 / M9 完成审查 / M7 定时任务 + 可观测性 |
-| 不做什么 | 端口对账、证书、失败恢复、语义源、工作项账本、外部集成（**全在可研**） |
-| 第一版的关键取舍 | **只有一个判决者**（审查 agent）；平台只采集事实、不替它下判决（[08](08-watch-and-review.md) §1） |
-| 它是什么 | 一个「事件 → 事实 → 规则 → 判决」的平台；产物是**一条被证据关闭的工作项**，不是一次触发 |
-| 与 n8n / Dify 的差别 | n8n 节点是 API 调用，我们的动作是**判据执行**；Dify 用户造应用给别人用，我们给自己找人干活 |
-| 怎么验证它有用 | 执行历史（[09](09-observability.md)）：触发数 / 通过率 / 跳过率 / 成本，四个数一起看 |
+| What it does | M1 terminal-state notification / M8 silent alert / M9 completion review / M7 scheduled task + observability |
+| What it does not do | port reconciliation, certificates, failure recovery, semantic source, work-item ledger, external integration (**all still in research**) |
+| The first version's key trade-off | **there is only one adjudicator** (the review agent); the platform only collects facts and does not render the verdict for it ([08](08-watch-and-review.md) §1) |
+| What it is | a platform of "event → fact → rule → verdict"; the output is **a work item closed by evidence**, not a single trigger |
+| The difference from n8n / Dify | n8n nodes are API calls, our actions are **criteria execution**; Dify users build apps for others to use, we find people to work for ourselves |
+| How to verify it is useful | execution history ([09](09-observability.md)): trigger count / pass rate / skip rate / cost, look at all four numbers together |
 
 ---
 
-## 1. 一句话
+## 1. In one sentence
 
-> 把世界里发生的事拉平成一张可查询的影子表，在表上写「什么状态算需要行动」，
-> 让带契约的执行者去行动，并**用独立于执行者的判据**验收它到底算不算数。
+> Flatten what happens in the world into one queryable shadow table, write on the table "what state counts as needing action",
+> let contract-bearing executors act, and **with criteria independent of the executor** accept whether it truly counts.
 
-## 2. 为什么单独一个目录
+## 2. Why a separate directory
 
-三条理由，都不是「文件太多」：
+Three reasons, none of them "too many files":
 
-1. **它不是 station 的规格。** station 的规格回答「一个 run 怎么安全地发生」；本目录回答
-   「这个 run 该不该发生、发生完算不算数」。混进 `fde-platform.md` 会让两份文档互相污染
-   —— 而 station 马上要做大升级，污染代价会翻倍。
-2. **它跨产品。** 同一套模型既要服务 station（开发工位），也要服务一个独立产品（数字员工）。
-   写进 station 的规格就等于把产品边界写死在第一个客户身上。
-3. **它是可研，不是定稿。** 目录边界让「哪些是已定、哪些是待证」一眼可分。
+1. **It is not the station spec.** The station spec answers "how one run happens safely"; this directory answers
+   "whether this run should happen, and whether it counts once it happens". Mixing it into `fde-platform.md` would let the two documents pollute each other
+   —— and station is about to get a major upgrade, so the cost of pollution would double.
+2. **It spans products.** The same model must serve both station (the development workstation) and a standalone product (the digital employee).
+   Writing it into the station spec amounts to hard-coding the product boundary onto the first customer.
+3. **It is research, not a finalized spec.** The directory boundary makes "what is decided and what is still to be proven" distinguishable at a glance.
 
-## 3. 文件地图（**按阅读顺序；本表就是份数的唯一入口**）
+## 3. File map (**in reading order; this table is the single entry point for the number of documents**)
 
-> ⚠ **不要把份数再写成一句活**（本目录子文档数 = 本表行数，加一份只需在本表加一行）。
-> 旧版在 `docs/README.md` 里写死了「9 份 + README」，加到第 10 份后当场失真（#777 现验：
-> 本目录的子文档数 = 本表行数；#777 取证时现验过一次份数，但**不把份数写进正文**（写下来下次加文档就失真）⇒ 入口与本注都只指向本表，不再抄数字。
+> ⚠ **Do not write the number of documents as a sentence again** (the number of sub-documents in this directory = the number of rows in this table; adding one document only needs one new row in this table).
+> The old version hard-coded "9 documents + README" in `docs/README.md`, and it went stale on the spot once it grew to the 10th (#777 verified on the spot:
+> the number of sub-documents in this directory = the number of rows in this table; #777 verified the count once during evidence collection, but **the number of documents is not written into the body** (write it down and it goes stale the next time a document is added) ⇒ the entry point and this note both point only to this table, no more copying the number.
 
-| 文件 | 回答什么问题 | 读完能回答 |
+| File | What question it answers | What you can answer after reading |
 |---|---|---|
-| [01-decision-and-feasibility](01-decision-and-feasibility.md) | 定位（vs n8n/Dify、与 station 的 L0/L1/P1/P2 分层）+ 简化版/加强版 scope + **五条可证伪命题与三档结论标准** | 「这值得做吗」「做多少」「怎么证明」 |
-| [02-event-model-and-verdict](02-event-model-and-verdict.md) | 事件怎么建模（六字段、封闭 `state`、影子表、边沿 vs 状态、幂等）+ **判决模型**（四档、证据、判据独立性、变异） | 「为什么不能直接订阅事件」「什么算干完了」 |
-| [03-macro-model-and-catalog](03-macro-model-and-catalog.md) | 宏五格、三面分离、代码 vs DB、**能力清单**（5 事件 × 12 动作 × 6 参数类型） | 「为什么不需要规则语言」「我们到底能提供什么」 |
-| [04-scenarios](04-scenarios.md) | 五个典型场景逐个搭宏 + **一个反例**（会话砖化不是宏）+ 压出的设计缺口 | 「宏到底长什么样」「它在哪里不够用」 |
-| [05-first-macros](05-first-macros.md) | 第一版配哪几条（M1 终态通知 / M8 静默告警 / M7 定时任务），E2/E3/E4 为什么挂账 | 「第一版到底做多少」 |
-| [06-execution-and-recovery](06-execution-and-recovery.md) | 打卡型宏为什么不需要 subagent、自动开会话的三件事、**完成→审查→回灌**、**失败→分诊→恢复** | 「每天自动跑行不行」「审查结果怎么灌回去」 |
-| [07-surfaces-and-panel](07-surfaces-and-panel.md) | 管理台模板定义 / 用户会话下拉 / 后台执行三面 + **用户端 trigger→action→result 面板** | 「界面怎么给」「跑了没有」 |
-| [08-watch-and-review](08-watch-and-review.md) | **值守与审查的收口**：一条链、**一个判决者**（平台只采集事实不下判决，为何撤掉机械判据层）+ 概念图（M1/M8/M9/M7 ↔ 值守）+ 事实采集清单 + **读活目录**（#690 撤掉了原「worktree 冻结副本」方案）+ 只读（不给 shell）+ **判决第一行固定格式** + 回灌 | 「这套框架到底长什么样」「为什么不做机械层」 |
-| [09-observability](09-observability.md) | **可观测性**：怎么回答「执行了没有、结果如何」——**三层问题**（看过吗 / 命中吗 / 做成了吗）+ 四态判定表 + 用户值守面板 + 管理台 List & Filter + 汇总口径 | 「它到底跑了没有」「为什么没跑」 |
-| [10-implementation-contract](10-implementation-contract.md) | **实现契约**：枚举单一真源 / W2→W3 意图对象 / 五组 HTTP API 的请求响应 / 归属补丁 / 判据命令 / W4 拆分 / M7 执行器 | 「实现者之间怎么对接」「别各自发挥」 |
+| [01-decision-and-feasibility](01-decision-and-feasibility.md) | positioning (vs n8n/Dify, the L0/L1/P1/P2 layering with station) + reduced/enhanced scope + **five falsifiable propositions and the three-tier conclusion standard** | "is this worth doing", "how much to do", "how to prove it" |
+| [02-event-model-and-verdict](02-event-model-and-verdict.md) | how events are modeled (six fields, closed `state`, shadow table, edge vs state, idempotency) + **the verdict model** (four tiers, evidence, criteria independence, mutation) | "why you cannot subscribe to events directly", "what counts as done" |
+| [03-macro-model-and-catalog](03-macro-model-and-catalog.md) | the macro's five cells, three-surface separation, code vs DB, **the capability catalog** (5 events × 12 actions × 6 parameter types) | "why no rule language is needed", "what we can actually provide" |
+| [04-scenarios](04-scenarios.md) | building a macro for five typical scenarios one by one + **one counter-example** (a bricked session is not a macro) + the design gaps squeezed out | "what a macro actually looks like", "where it falls short" |
+| [05-first-macros](05-first-macros.md) | which entries the first version ships (M1 terminal-state notification / M8 silent alert / M7 scheduled task), why E2/E3/E4 are left on the books | "how much the first version actually does" |
+| [06-execution-and-recovery](06-execution-and-recovery.md) | why clock-in macros need no subagent, the three things about auto-opening a session, **completion → review → feedback**, **failure → triage → recovery** | "is running it automatically every day fine", "how the review result flows back" |
+| [07-surfaces-and-panel](07-surfaces-and-panel.md) | admin-console template definition / user session dropdown / background execution, three surfaces + **the user-side trigger→action→result panel** | "how to present the interface", "did it run" |
+| [08-watch-and-review](08-watch-and-review.md) | **the convergence of watch and review**: one chain, **one adjudicator** (the platform only collects facts and does not render verdicts, why the mechanical criteria layer was removed) + a concept diagram (M1/M8/M9/M7 ↔ watch) + a fact-collection checklist + **reading the live directory** (#690 removed the original "worktree frozen copy" plan) + read-only (no shell given) + **a fixed format for the verdict's first line** + feedback | "what this framework actually looks like", "why not build a mechanical layer" |
+| [09-observability](09-observability.md) | **observability**: how to answer "did it run, and with what result"——**three-tier questions** (seen? / hit? / done?) + the four-state verdict table + the user watch panel + admin-console List & Filter + the aggregation terms | "did it actually run", "why it did not run" |
+| [10-implementation-contract](10-implementation-contract.md) | **the implementation contract**: the single source of truth for enums / the W2→W3 intent object / request-response for the five HTTP API groups / the ownership patch / the criteria command / the W4 split / the M7 executor | "how implementers interface with each other", "don't each improvise" |
 
-⚠ **04 与 05 故意分开**：场景压力测试 ≠ 首版承诺。合成一份会让「讨论过的场景」被读成「要做的东西」。
+⚠ **04 and 05 are deliberately kept apart**: a scenario stress test ≠ the first-version commitment. Merging them into one would let "scenarios we discussed" be read as "things to build".
 
 ## 4. 术语（完整定义在各文档里，这里只给最短判据）
 
