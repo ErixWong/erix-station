@@ -641,24 +641,24 @@ Reason for choosing (b): the U2 terminal-state payload already carries `terminat
 
 ---
 
-## 9. store adapter 契约（HTTP 版，D2'）
+## 9. store adapter contract (HTTP variant, D2')
 
-### 9.1 TranscriptStore 方法 → internal 端点映射（0.14.0）
+### 9.1 TranscriptStore methods → internal endpoint mapping (0.14.0)
 
-worker 侧的 `TranscriptStore` 实现 = **IPC client**（`store_request` → agentd → internal 端点）；agentd 是无状态转发（加 `Authorization` + `X-Claim-Token`）。0.14.0 仅 `appendRound` 与 `load` 必需；以下其余方法均是 Station 选择实现的可选能力，`loadRunStateStatus` 是宿主扩展而非引擎契约。
+The worker-side `TranscriptStore` implementation = **IPC client** (`store_request` → agentd → internal endpoints); agentd is a stateless forwarder (it adds `Authorization` + `X-Claim-Token`). As of 0.14.0 only `appendRound` and `load` are required; every other method below is an optional capability a Station may implement, and `loadRunStateStatus` is a host extension rather than an engine contract.
 
-> ⚠ **erix-agent 0.33.0（issue #530 / 上游 #838）对本表的两处事实变更（表体暂不动，理由见下）**：
-> ① **`saveRunSnapshot` / `loadLatestRunSnapshot` 两行自 0.33.0 起引擎不再调用**（run snapshot 退役，
->    恢复只靠账本）⇒ 这两行、`ipc.js` 白名单、agentd 路由、portal internal 两个端点与
->    快照表当时是**死代码**（不报错，但无人调）。#530 拍的是 **D1 一律不动**（先摘申报、
->    本体另单收尾）⇒ **那条「另单」已经落地：issue #640 把两行、`ipc.js` 白名单、agentd 路由、
->    portal 四个 internal 端点与那张表（迁移 `0041` DROP）整条删掉了**。下面表体里那两行快照方法
->    因此**只剩历史**（保留是为了让旧日志/旧档案里的名字还能对上），不再是方法面。
-> ② **上游契约套件里的能力名 `runSnapshot` 已删除**（现查 0.33.0 `test/contract/transcript-store.js`：
->    `OPTIONAL_CAPABILITIES` 只剩 `runState` / `runStateStatus` / `rawRows` / `fastPathProbes`）
->    ⇒ `runner/test/store-contract.test.js` 的 `optionalCapabilities` 已摘掉 `runSnapshot`
->    （再声明会撞「不在 OPTIONAL_CAPABILITIES 名单里」）；`runState` / `runStateStatus` 继续申报。
->    ⚠ 摘的只是**申报**，不是能力本身（见 ①：方法本体还在，D1）。
+> ⚠ **erix-agent 0.33.0 (issue #530 / upstream #838) makes two factual changes to this table (the table body is left untouched for now; see the rationale below)**:
+> ① **The `saveRunSnapshot` / `loadLatestRunSnapshot` rows are no longer called by the engine as of 0.33.0** (run snapshot retired,
+>    recovery relies on the ledger alone) ⇒ those two rows, the `ipc.js` allowlist, the agentd routes, the two portal internal endpoints and
+>    the snapshot table were **dead code** at that point (no error is raised, but nobody calls them). What #530 settled on is **D1: touch nothing** (strip the declaration first,
+>    retire the implementation itself in a separate ticket) ⇒ **that "separate ticket" has landed: issue #640 deleted the two rows, the `ipc.js` allowlist, the agentd routes,
+>    the four portal internal endpoints and that table (migration `0041` DROP), the whole way**. The two snapshot-method rows in the table body below
+>    therefore **survive only as history** (they are kept so names in old logs / old archives still line up) and are no longer part of the method surface.
+> ② **The capability name `runSnapshot` has been deleted from the upstream contract suite** (checked now against 0.33.0 `test/contract/transcript-store.js`:
+>    `OPTIONAL_CAPABILITIES` now holds only `runState` / `runStateStatus` / `rawRows` / `fastPathProbes`)
+>    ⇒ the `optionalCapabilities` list in `runner/test/store-contract.test.js` has dropped `runSnapshot`
+>    (declaring it again would trip 'not in the OPTIONAL_CAPABILITIES list'); `runState` / `runStateStatus` keep being declared.
+>    ⚠ Only the **declaration** was stripped, not the capability itself (see ①: the method body is still there, D1).
 
 | store 方法 | IPC `method` | internal 端点 | 落库 | 幂等语义 |
 |---|---|---|---|---|
