@@ -1,68 +1,68 @@
-# H-B 网络与访问拓扑（topology.md）
+# H-B Network & Access Topology (topology.md)
 
 > **Language:** English · [简体中文](topology.zh.md)
 
-> 状态：**定稿（决策者 2026-09 确认 H-B 方案）**
-> 依据：GitHub issue #5 的两条定稿评论——[评论 1「H-B 定稿」](https://github.com/ErixWong/erix-station/issues/5)（拓扑、网络/IP 分配、全链路、存储策略、决策记录）与[评论 2「实测证据 · 加固清单 · reconciler 职责 · 影响面」](https://github.com/ErixWong/erix-station/issues/5)（9 项实测证据、10 条加固清单、reconciler 职责、影响面与落地顺序）。两条评论均为决策者确认过的定稿，本文**只承载、不改变**其决策。
+> Status: **final (the decision-maker confirmed the H-B plan in 2026-09)**
+> Basis: the two final comments on GitHub issue #5 —— [comment 1 "H-B final"](https://github.com/ErixWong/erix-station/issues/5) (topology, networking/IP allocation, the full request chain, the storage strategy, the decision record) and [comment 2 "measured evidence · hardening checklist · reconciler duties · blast radius"](https://github.com/ErixWong/erix-station/issues/5) (9 items of measured evidence, 10 hardening items, reconciler duties, blast radius and landing order). Both comments are finals confirmed by the decision-maker; this document **only carries them and does not change** their decisions.
 >
-> **本文是 H-B 网络与访问拓扑的单一事实来源（single source of truth）**：拓扑结构、网络/IP 分配、全链路 L1–L10、路由模型、加固清单、连通矩阵、reconciler 职责、流式与存储策略、实测证据，一律以本文为准。
+> **This document is the single source of truth for the H-B network and access topology**: the topology structure, network/IP allocation, the full chains L1–L10, the routing model, the hardening checklist, the connectivity matrix, reconciler duties, the streaming and storage strategy, the measured evidence, all of it defers to this document.
 >
-> **与既有文档的关系（已对齐，2026-09-16 审计复核）**：规格 [`fde-platform.md`](fde-platform.md) §3/§5/§6.4/§10.3/§11/§12.3/§14、[`runner-integration.md`](runner-integration.md) §4/§10/§11、[`../env.md`](../env.md) §5/§6 均已按本文修订（旧 `edge`/`control` 拓扑、internal API 不经 Traefik、portal 不 publish、容器内放 LLM key 文件等旧描述已清）；如有残留冲突**以本文为准**。
+> **Relationship to the existing documents (aligned, re-checked by the 2026-09-16 audit)**: the specifications [`fde-platform.md`](fde-platform.md) §3/§5/§6.4/§10.3/§11/§12.3/§14, [`runner-integration.md`](runner-integration.md) §4/§10/§11 and [`../env.md`](../env.md) §5/§6 have all been revised to follow this document (the old descriptions are gone: the `edge`/`control` topology, the internal API bypassing Traefik, portal not published, an LLM key file placed inside the container); any leftover conflict **defers to this document**.
 >
-> **issue #117 phase 2 更新**：不改变 H-B 的网络信任边界；替换 2026-09 LLM 段「注入真实上游 key、per-provider 直发」为「注入 LiteLLM per-FDE virtual key、所有 FDE 共用 `llm-gateway` service」。本节仍留有实施前的流量实测记录，当前字段语义以 [`../data/model.md`](../data/model.md) §1.20 为准。
+> **issue #117 phase 2 update**: the H-B network trust boundaries are unchanged; it replaces the 2026-09 LLM section's "inject the real upstream key, per-provider direct dispatch" with "inject a LiteLLM per-FDE virtual key, all FDEs share the `llm-gateway` service". This section still keeps the pre-implementation traffic measurement records; the current field semantics follow [`../data/model.md`](../data/model.md) §1.20.
 
 ---
 
-## 1. 定稿决策 D-1 ~ D-10
+## 1. Final decisions D-1 ~ D-10
 
-| # | 决策 | 说明 |
+| # | Decision | Explanation |
 |---|---|---|
-| D-1 | **每 FDE 一条独立 `/29` 网络**，取消原 `control` 共享网络 | 隔离靠拓扑（无共享网络 + Docker 不转发跨 bridge 流量），不靠规则 |
-| D-2 | **Traefik 走 host 网络（零 docker 网络接入）** | 宿主天然是每座 bridge 的 `.1` 端点 → 可达所有 `/29`；避免 N 次接入（30 FDE = 31 张网卡，实测见 §10 证据 7） |
-| D-3 | **portal 走容器网络**（`backend`，与 station-db 同网）+ `publish 127.0.0.1:8080` | 仅宿主回环可达 → 不暴露给 LAN（保住不变式 2） |
-| D-4 | **FDE 容器零 LLM 凭据**：Traefik 按来源子网注入 `Authorization` | 见 §4-L7；比「虚拟 key 放容器」更强（实测可覆盖伪造头，§10 证据 8） |
-| D-5 | **internal API 经 Traefik**（`/api/internal/*` + 来源白名单 + per-container token） | 避免 portal 接入每条 FDE 网络 |
-| D-6 | **文件投递走 portal 直写宿主 bind mount**（`/srv/erix/users/<fde>/`） | 无需任何入站网络（详见 issue #7） |
-| D-7 | **流式**：单一合并点（agentd，250ms/2KB）+ 边界 flush；reasoning 粗粒度落库；工具结果阈值另存 | 见 §9 |
-| D-8 | **加固三件套**：`INPUT` + `DOCKER-USER` 两层防火墙规则 + `ipAllowList` + `aliasHeadersStrategy: delete`（原「仅 DOCKER-USER」经 §6.1 评审修正为两层） | 见 §6.1 |
-| D-9 | **reconciler 声明式收敛**（网络、路由、IP 漂移） | 见 §8 |
-| D-10 | **子网由 portal 管 IPAM**（DB 注册表，系统推荐、管理员可改） | 见 §3 |
+| D-1 | **one dedicated `/29` network per FDE**, the old shared `control` network is dropped | isolation comes from topology (no shared network + Docker does not forward traffic across bridges), not from rules |
+| D-2 | **Traefik runs on the host network (zero docker network attachments)** | the host is naturally the `.1` endpoint of every bridge → it can reach every `/29`; avoids N attachments (30 FDEs = 31 NICs, measured: see §10 evidence 7) |
+| D-3 | **portal runs on a container network** (`backend`, the same network as station-db) + `publish 127.0.0.1:8080` | reachable only from the host loopback → not exposed to the LAN (preserves invariant 2) |
+| D-4 | **FDE containers hold zero LLM credentials**: Traefik injects `Authorization` by source subnet | see §4-L7; stronger than "putting a virtual key in the container" (measured: it can override a forged header, §10 evidence 8) |
+| D-5 | **the internal API goes through Traefik** (`/api/internal/*` + a source allowlist + per-container tokens) | avoids attaching portal to every FDE network |
+| D-6 | **file delivery is portal writing straight into a host bind mount** (`/srv/erix/users/<fde>/`) | no inbound network needed at all (details in issue #7) |
+| D-7 | **streaming**: a single merge point (agentd, 250ms/2KB) + a flush at boundaries; reasoning is persisted at coarse granularity; tool results above the threshold are stored separately | see §9 |
+| D-8 | **the hardening trio**: the two-layer firewall rules `INPUT` + `DOCKER-USER`, plus `ipAllowList` + `aliasHeadersStrategy: delete` (the original "DOCKER-USER only" was corrected to two layers by the §6.1 review) | see §6.1 |
+| D-9 | **declarative convergence by the reconciler** (networks, routes, IP drift) | see §8 |
+| D-10 | **subnets are managed by portal's IPAM** (a DB registry, system-recommended, an administrator may change it) | see §3 |
 
 ---
 
-## 2. 网络清单与成员表
+## 2. Network inventory and member tables
 
-### 2.1 终态拓扑
+### 2.1 End state topology
 
 ```
 ┌──────────────────────────────────────────────────────────────────────┐
-│ 宿主：既是所有 bridge 的路由器（.1 端点），也是 ingress 的宿主栈         │
+│ Host: all-bridge router (.1-endpoint) + ingress-stack                │
 │                                                                      │
-│  Traefik（host 网络，独占 80/443，--api=false）                        │
-│    ├─ station.<base>        → http://127.0.0.1:8080 （portal，回环）   │
-│    ├─ *.fde.<base>          → http://10.200.<n>.2:<port>（预览）      │
-│    ├─ llm.<base>            → http://127.0.0.1:4100 （LiteLLM 数据面） │
-│    └─ /api/internal/*       → http://127.0.0.1:8080 （ipAllowList）    │
+│  Traefik(host-network, 80/443-only, --api=false)                     │
+│    ├─ station.<base>        → http://127.0.0.1:8080 (portal-loopback) │
+│    ├─ *.fde.<base>          → http://10.200.<n>.2:<port>(preview)    │
+│    ├─ llm.<base>            → http://127.0.0.1:4100 (LiteLLM data-plane) │
+│    └─ /api/internal/*       → http://127.0.0.1:8080 (ipAllowList)    │
 │                                                                      │
-│  backend 网络（172.30.0.0/24）：portal（publish 127.0.0.1:8080）+ station-db + station-docker-proxy + station-litellm（litellm profile）│
+│  backend network(172.30.0.0/24):portal(publish 127.0.0.1:8080)+ station-db + station-docker-proxy + station-litellm(litellm profile)│
 │                                                                      │
-│  fde-alice 10.200.1.0/29：alice 主容器(.2) + 她的自有服务(.3)…          │
-│  fde-bob   10.200.2.0/29：bob 主容器(.2) + …                          │
+│  fde-alice 10.200.1.0/29:alice main-container(.2) + her-own-services(.3)… │
+│  fde-bob   10.200.2.0/29:bob main-container(.2) + …                  │
 └──────────────────────────────────────────────────────────────────────┘
 ```
 
-### 2.2 组件 × 网络 × 地址表
+### 2.2 Component × network × address table
 
-| 组件 | 网络归属 | 对外暴露 |
+| Component | Network membership | External exposure |
 |---|---|---|
-| Traefik | **host** | 宿主 80/443（唯一 ingress） |
-| portal | `backend` | 仅 `127.0.0.1:8080`（回环） |
-| station-db | `backend` | 无（仅 portal 可达） |
-| `station-docker-proxy` | `backend` | 无（仅 portal 经 `tcp://station-docker-proxy:2375` 可达；`docker.sock` 唯一挂载点，自研 admission proxy，deploy-contract §5.1） |
-| `station-litellm` | `backend` | 数据面/管理面共用 `127.0.0.1:4100`（回环）；portal 通过 backend 网络访问管理 API |
-| FDE 容器 | **仅自己的 `/29`** | 无 publish（预览经 Traefik） |
-| ~~`edge` 网络~~ | **取消** | Traefik 在 host，不需要 |
-| ~~`control` 网络~~ | **取消** | 共享网络是横向越权的根因（issue #5 正文的证据），D-1 取消 |
+| Traefik | **host** | host 80/443 (the only ingress) |
+| portal | `backend` | only `127.0.0.1:8080` (loopback) |
+| station-db | `backend` | none (reachable only by portal) |
+| `station-docker-proxy` | `backend` | none (reachable only by portal via `tcp://station-docker-proxy:2375`; the single mount point of `docker.sock`, a self-built admission proxy, deploy-contract §5.1) |
+| `station-litellm` | `backend` | the data plane and the admin plane share `127.0.0.1:4100` (loopback); portal reaches the admin API over the backend network |
+| FDE containers | **only their own `/29`** | no publish (preview goes through Traefik) |
+| ~~`edge` network~~ | **dropped** | Traefik is on the host, so it is not needed |
+| ~~`control` network~~ | **dropped** | a shared network is the root cause of lateral privilege escalation (evidence in the body of issue #5), dropped by D-1 |
 
 ### 2.3 三条网络一览
 
