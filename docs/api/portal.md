@@ -491,17 +491,17 @@ Errors:
 | 401 | `pending_expired` | `pending_token` expired / does not exist / already used → go through step one again |
 | 429 | `rate_limited` | the rate limit for consecutive TOTP failures (carries `Retry-After`) |
 
-### 2.3a `POST /api/auth/login/email-code`（issue #449：邮箱验证码第二步）
+### 2.3a `POST /api/auth/login/email-code` (issue #449: the email verification code as step two)
 
-第二步的另一条路：**未注册 TOTP 且开关打开**的账号（§2.2 第二因素选择规则第④分支）在这里交验证码，成功后建立会话。**本端点同样接受 ① `second_factor_choice` 签发的 `pending_token`**（#449 二选一：两路共用同一枚令牌、单次消费 ⇒ 谁先成功谁建会话，另一条自然失效）；走这条路且**该账号有 TOTP** 时，审计 `method` 记 `email_code_alt`。
+The other path for step two: accounts that **have not enrolled TOTP and whose switch is on** (the ④ branch of the §2.2 second-factor selection rule) hand over the verification code here, and the session is issued once it passes. **This endpoint also accepts the `pending_token` issued by ① `second_factor_choice`** (#449 pick one of two: the two paths share this one token, consumed once ⇒ whichever succeeds first establishes the session, and the other one expires naturally); when this path is taken and **the account has TOTP**, the audit `method` records `email_code_alt`.
 
-请求：
+Request:
 
 ```json
 { "pending_token": "pt_9f2c...", "code": "123456" }
 ```
 
-响应 `200`（**与 §2.3 逐字同口径**）：
+Response `200` (**word-for-word in the terms of §2.3**):
 
 ```json
 {
@@ -510,22 +510,22 @@ Errors:
 }
 ```
 
-同时下发 session cookie（属性见 §2.5）。`password_change_required`（#255）**必须出现且恒为布尔**——与 §2.3 同一理由（第二步才是真正发会话的地方）；`user` 的键集与 §2.3 完全相同。
+At the same time the session cookie is issued (attributes in §2.5). `password_change_required` (#255) **must appear and is always a boolean**——for the same reason as in §2.3 (step two is where the session is actually issued); the key set of `user` is exactly the same as in §2.3.
 
-验证码与尝试上限（决策 6，全部可配）：
+The verification code and the attempt limits (decision 6, all configurable):
 
-| 项 | 默认 | env |
+| Item | Default | env |
 |---|---|---|
-| 码形态 | 6 位数字（`crypto.randomInt(0, 1_000_000)` 左补零） | — |
-| 码有效期 | 600s | `EMAIL_CODE_TTL_SECONDS` |
-| 单 `pending_token` 最多校验尝试 | 5 次 | `EMAIL_CODE_MAX_ATTEMPTS` |
-| 重发冷却 | 60s | `EMAIL_CODE_RESEND_COOLDOWN_SECONDS` |
-| 单 `pending_token` 最多重发 | 3 次 | `EMAIL_CODE_MAX_RESENDS` |
+| code shape | 6 digits (`crypto.randomInt(0, 1_000_000)`, zero-padded on the left) | — |
+| code validity period | 600s | `EMAIL_CODE_TTL_SECONDS` |
+| maximum verification attempts per `pending_token` | 5 times | `EMAIL_CODE_MAX_ATTEMPTS` |
+| resend cooldown | 60s | `EMAIL_CODE_RESEND_COOLDOWN_SECONDS` |
+| maximum resends per `pending_token` | 3 times | `EMAIL_CODE_MAX_RESENDS` |
 
-- **邮件本身是双语的**（2026-11-10 用户要求）：主题 `FDE Station 登录验证码 / Sign-in verification code`，
-  正文中文一行 + 英文一行（两种语言各写一次同一个码与同一个有效期），末尾两句安全提示同样双语。
-  理由：收件人未必读得懂中文，而验证码邮件是登录的**唯一**凭据来源——看不懂就等于收不到。
-  有效期分钟数由 `EMAIL_CODE_TTL_SECONDS` 现算（默认 600s ⇒ 10 分钟），正文与响应字段 `email_code_ttl_seconds` 同源。
+- **the mail itself is bilingual** (user request of 2026-11-10): the subject is `FDE Station 登录验证码 / Sign-in verification code`,
+  the body has one Chinese line + one English line (each language writes out the same code and the same validity period once), and the two safety notices at the end are bilingual as well.
+  Rationale: the recipient may not read Chinese, and the verification-code mail is the **only** source of credentials for logging in——not understanding it is the same as not receiving it.
+  The number of minutes of validity is computed on the spot from `EMAIL_CODE_TTL_SECONDS` (default 600s ⇒ 10 minutes); the body and the response field `email_code_ttl_seconds` share the same source.
 - **只存 `sha256(码)`**（`login_email_codes.code_hash`），绝不存明文；成功校验是一条原子 `UPDATE … WHERE consumed_at IS NULL AND expires_at > now AND code_hash = $h AND attempts < max_attempts … RETURNING id` ⇒ 并发/重放至多一次成功。
 - **码错不烧 `pending_token`**：只把该码的 `attempts + 1`（达到上限时同时作废该码），用户还能接着试/重发；`pending_token` 本身只在成功时被消费。
 - **码行在「发信成功之后」才落库**（评审返修 ①）：先 `send()`、`ok` 才 `INSERT login_email_codes`。发信失败时库里**一条码行都没有**，所以失败重试的冷却起算点不会由「一封用户没收到的信」产生（否则 503 之后立刻重发必撞 60s 冷却 ⇒ 429）。
