@@ -479,27 +479,27 @@ After a `run_start` arrives:
 - Isolation measures (best effort, not a physical guarantee): ① double-write protection (`lease_lost`) ensures every event/checkpoint/terminal-state write from the old worker is rejected, **so the truth is never polluted** (the transcript/event stream reflects only the attempt of the current lease holder); ② event `client_event_id` carries an attempt prefix, strictly dividing the new attempt's events from the old attempt's; ③ the portal writes `audit_log` (`run.lease_superseded`) on re-claim and the UI annotates "this run has had its lease change hands"; ④ after receiving `lease_lost`, agentd best-effort `SIGTERM/SIGKILL`s the local worker.
 - **No promise to physically terminate the old worker** (impossible while the container is partitioned); if the container itself is already dead (rebuild scenario), side effects stop naturally. For contrast, what "no automatic resume" means under Option A: the old run goes straight to a terminal state, so there is no "old worker of the same run vs. fencing" problem, but the price is manual user intervention on every crash + cross-run checkpoint remapping.
 
-### 6.6 run 终态产物回收（issue #64 R1，v1）
+### 6.6 Reclaiming run terminal-state artifacts (issue #64 R1, v1)
 
-**问题**：worktree 用完即焚（`cleanupWorktree`）+ run 数据目录终态 purge，agent 交付的文件产物曾只存活在聊天记录里（issue #64 根因 R1）。
+**Problem**: the worktree is burned after use (`cleanupWorktree`) and the run data directory is purged at the terminal state, so file artifacts delivered by the agent used to survive only in the chat history (issue #64 root cause R1).
 
-**捕获时机与执行者**：agentd 在 **run 终态确认之后、清场（`cleanupRun` 含 run 数据目录归档）之前**捕获：
+**Capture timing and executor**: agentd captures **after the run's terminal state is confirmed and before the cleanup (`cleanupRun`, which includes archiving the run data directory)**:
 
-| 路径 | 捕获？ | 说明 |
+| Path | Captured? | Notes |
 |---|---|---|
-| `onWorkerFinished` 且 U2 终态收敛成功 | ✅ | finished / failed / aborted（worker 自然收敛） |
-| `onWorkerFinished` 且 U2 返回 `409 run_terminal`（幂等命中） | ✅ | 视为终态确认（同 run 重复收敛） |
-| stop 路径 `onWorkerExit`（dropReason=`stop_request`/`stop_heartbeat`） | ✅ | 补报 aborted 的分支是终态；捕获完成后照常清场 |
-| `lease_lost` / `revoked` / agentd shutdown | ❌ | 非本端收敛，run 可能由新租约续跑 |
-| worker 崩溃 → `releaseAndRequeue`（resume） | ❌ | run 未终态，attempt 间项目目录本就保留 |
+| `onWorkerFinished` and U2 terminal convergence succeeds | ✅ | finished / failed / aborted (worker converges naturally) |
+| `onWorkerFinished` and U2 returns `409 run_terminal` (idempotent hit) | ✅ | treated as terminal confirmation (repeat convergence of the same run) |
+| stop path `onWorkerExit` (dropReason=`stop_request`/`stop_heartbeat`) | ✅ | the branch that reports aborted afterwards is terminal; cleanup proceeds as usual once capture completes |
+| `lease_lost` / `revoked` / agentd shutdown | ❌ | not converged on this side; the run may continue under a new lease |
+| worker crash → `releaseAndRequeue` (resume) | ❌ | the run is not terminal; the project directory is kept between attempts anyway |
 
-**捕获内容**（`runner/lib/artifacts.js`）：git 仓库（项目目录）→ `git diff HEAD`（含 staged）→ `diff.patch` + `git status --porcelain` 的 untracked（`??`，目录折叠递归展开）新文件快照；非 git 目录 → 全量文件清单（排除 `.git`/`node_modules`/`.notes`）。打包为单 tar.gz：`diff.patch` + `files/NNNNNN`（tar 条目名恒为短名，真实路径只在 manifest 内——读写两侧免 longname/pax 编码）+ `manifest.json`（`run_id / git / truncated / diff_bytes / files[{path,size,sha256,tar}]`）。文件快照累计上限 **20MB**（`ERIX_ARTIFACT_MAX_BYTES` 可调），超限截断并在 `manifest.truncated` 标记（不静默丢）。空变更（无 diff 且无新文件）→ 不上传，兼容现状（`artifacts` 表无行 = 无产物）。
+**What is captured** (`runner/lib/artifacts.js`): a git repository (project directory) → `git diff HEAD` (including staged) → `diff.patch` plus snapshots of the new untracked files from `git status --porcelain` (`??`, collapsed directory entries expanded recursively); a non-git directory → a full file listing (excluding `.git`/`node_modules`/`.notes`). Packaged as a single tar.gz: `diff.patch` + `files/NNNNNN` (tar entry names are always short names, the real paths live only inside the manifest — both the read and the write side are spared longname/pax encoding) + `manifest.json` (`run_id / git / truncated / diff_bytes / files[{path,size,sha256,tar}]`). Cumulative cap on file snapshots **20MB** (adjustable via `ERIX_ARTIFACT_MAX_BYTES`); beyond the cap it truncates and marks it in `manifest.truncated` (never dropped silently). Empty change (no diff and no new files) → nothing is uploaded, matching the status quo (no row in the `artifacts` table = no artifact).
 
-**存放与上报**：agentd 经 U13（`PUT /api/internal/runs/:id/artifact`，body = tar.gz 字节流 + `X-Sha-256`）上传 portal；portal 校验大小上限 + sha + 归属（终态后租约已释放 → 不校验 X-Claim-Token），落盘持久卷 `ERIX_ARTIFACTS_ROOT/<runId>.tar.gz`（默认 `/srv/erix/artifacts`，portal 容器 bind mount，deploy-contract §2.2 ④；tmp + rename 原子替换），并写 `artifacts` 表一行（`kind='worktree_bundle'`、`manifest` jsonb——迁移 0005；`UNIQUE(run_id, kind)` 兜底幂等，重复上传 409 `artifact_exists` **不覆盖**）。
+**Storage and reporting**: agentd uploads to the portal via U13 (`PUT /api/internal/runs/:id/artifact`, body = the tar.gz byte stream + `X-Sha-256`); the portal validates the size cap + sha + ownership (after the terminal state the lease has already been released → X-Claim-Token is **not** validated), writes to the persistent volume `ERIX_ARTIFACTS_ROOT/<runId>.tar.gz` (default `/srv/erix/artifacts`, bind-mounted into the portal container, deploy-contract §2.2 ④; tmp + rename for an atomic replace), and writes one row into the `artifacts` table (`kind='worktree_bundle'`, `manifest` jsonb — migration 0005; `UNIQUE(run_id, kind)` backstops idempotency, a duplicate upload gets 409 `artifact_exists` and **does not overwrite**).
 
-**取回**：`GET /api/runs/:id/artifact`（用户面，admin 或 run 属主，非属主 404 不泄露存在性）流式返回 tar.gz。**前端产物视图（R3）本期不做**，为后续项。
+**Retrieval**: `GET /api/runs/:id/artifact` (user-facing, admin or the run's owner; a non-owner gets 404 so existence is not leaked) streams the tar.gz back. **The front-end artifact view (R3) is not done this iteration**, it is a follow-up item.
 
-**失败语义**：捕获/上传失败**不得阻塞清场**——warn 日志 + 结果 `{ok:false}`，清场照常；上传 409 `artifact_exists` 视为幂等成功（不覆盖）。
+**Failure semantics**: a capture/upload failure **must not block the cleanup** — a warn log plus the result `{ok:false}`, and the cleanup proceeds as usual; an upload returning 409 `artifact_exists` counts as an idempotent success (no overwrite).
 
 ---
 
