@@ -284,19 +284,19 @@ To switch to a review run later, change only the implementation, not the loop or
 
 ---
 
-## 5.6 顺序：**先判后说**（与 pi 相反，这是站内的关键差别）
+## 5.6 Order: **verdict first, then speak** (the opposite of pi, this is the key difference inside the station)
 
 ```
-到点 → 判官看证据（一次小 LLM 调用，不投任何消息）→ 判定
-                                                   ├─ DONE / BLOCKED ⇒ 关 + 通知（一个字都不投）
-                                                   └─ CONTINUE ⇒ 才把那一句"下一步"投进会话
+time is up → the judge reads the evidence (one small LLM call, posts no message) → the verdict
+                                                   ├─ DONE / BLOCKED ⇒ close + notify (not one character posted)
+                                                   └─ CONTINUE ⇒ only then is that one "next step" sentence posted into the session
 ```
 
-- **没有"先发一句、等它回复、再拿回复去判"这一步**。pi 必须先要清单，是因为它停手之后没有别的证据来源；
-  station 的 portal 手里有 transcript 尾、run 终态、git 状态（§5.1）⇒ 判官直接看证据，省掉一整轮 run。
-- 投进去的那一句**就是干活指令**，不是"请列清单"；它那一轮跑完就结束，不产生"回复 → 再判一次"的往返。
-- 判官也**不是容器里的 subagent run**：是 portal 侧一次 chat 调用（§5.4）。容器内只读审查 run 是备选，
-  留了 `judge()` 缝，v1 不用。
+- **There is no step of "post a sentence first, wait for its reply, then judge with that reply"**. pi must ask for the list first, because once it stops it has no other source of evidence;
+  the station's portal holds the tail of the transcript, the run's terminal state, and the git state (§5.1) ⇒ the judge reads the evidence directly, saving a whole run.
+- the sentence posted in **is the work instruction**, not "please list the tasks"; its round ends when it finishes running, and it produces no "reply → judge again" round-trip.
+- the judge is also **not a subagent run inside the container**: it is one chat call on the portal side (§5.4). A read-only review run inside the container is the fallback,
+  the `judge()` seam is left in place, v1 does not use it.
 
 ---
 
