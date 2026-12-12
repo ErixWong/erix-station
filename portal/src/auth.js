@@ -150,8 +150,11 @@ export async function authenticate(pool, login, password, { log } = {}) {
   // #255：多读一列 `must_change_password`，但**不塞进 `user`**（§2.2 的 user DTO 形状不动）：
   // 登录响应用的是顶层的 `password_change_required`（见 http.js），两条各自自己的口径。
   // #449：同理多读 `email`（只用于第二因素选择与发信，**不进 user DTO**）。
+  // #1087：多读一列 `auth_epoch`——**凭据验证那一刻**的版本号。登录路径拿它当 `createSession` 的
+  // `expectedAuthEpoch`，**不许**在建会话前另读一次：另读 = 读到的是重设后的新版 ⇒ 条件插入照过
+  // ⇒ 签出一枚基于旧口令证明的会话（本单阻断项 #1）。它只在登录流程内部用，**不进** user DTO。
   const res = await pool.query(
-    `SELECT id, login, display_name, role, fde_name, auth_source, status, password_hash, must_change_password, email, mail_otp_enabled, file_upload_enabled, totp_login_enabled, locale
+    `SELECT id, login, display_name, role, fde_name, auth_source, status, password_hash, must_change_password, email, mail_otp_enabled, file_upload_enabled, totp_login_enabled, locale, auth_epoch
        FROM users WHERE lower(login) = lower($1) AND status = 'active'`,
     [login],
   );
@@ -188,21 +191,41 @@ export async function authenticate(pool, login, password, { log } = {}) {
     //    true，「没读到」的正确含义是「没被谁关掉过」⇒ 存量 TOTP 用户必须照旧能用 TOTP。
     //    写成 `=== true` 就等于让一次漏选列把所有人打回口令直通。
     totpLoginEnabled: row.totp_login_enabled !== false,
+    // #1087 阻断项 #1：这一位是**口令校验这同一刻**从同一行读到的认证版本号（不是事后再读一次）。
+    // 口令直通路径直接拿它当 `expectedAuthEpoch`；要过二因素的路径把它写进 pending 行携带下去。
+    // 缺键（旧驱动/漏选列）按 0：与存量账号「从未重设」同义，条件插入照旧命中。
+    authEpoch: Number(row.auth_epoch ?? 0),
   };
 }
 
-/** 建立第一步的待决令牌：只存 sha256(token)，短期、绑定 user、单次消费。 */
+/**
+ * 建立第一步的待决令牌：只存 sha256(token)，短期、绑定 user、单次消费。
+ *
+ * #1087 阻断项 #1：`authEpoch` 是**第一步口令验证那一刻**读到的认证版本号（`authenticate` 那一行顺带读回的），
+ * 随 pending 行一起落库**携带**到第二步。为什么必须由调用方带进来、而不是这里自己读一次：
+ * 「pending 创建」本身就发生在口令验证**之后**，若此刻自己现读，落在两者之间的重设会把新版当期望值带下去
+ * ⇒ 第二步的条件插入照过 ⇒ 又是一枚基于旧口令证明的会话（正是本单要堵的那个窗口）。
+ * 不传（非登录路径的旧调用点）才回退成 SQL 里的现读子查询。
+ */
 export async function createPendingToken(
   pool,
   userId,
-  { ip = null, userAgent = null, ttlSeconds = 120, now = new Date() } = {},
+  { ip = null, userAgent = null, ttlSeconds = 120, now = new Date(), authEpoch } = {},
 ) {
   const token = await generatePendingToken();
   const tokenHash = hashToken(token);
   const expiresAt = new Date(now.getTime() + ttlSeconds * 1000);
+  if (authEpoch !== undefined) {
+    await pool.query(
+      `INSERT INTO login_pending (user_id, token_hash, created_at, expires_at, created_ip, created_ua, auth_epoch)
+       VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+      [userId, tokenHash, now, expiresAt, ip, userAgent, authEpoch],
+    );
+    return { token, tokenHash, expiresAt };
+  }
   await pool.query(
-    `INSERT INTO login_pending (user_id, token_hash, created_at, expires_at, created_ip, created_ua)
-     VALUES ($1, $2, $3, $4, $5, $6)`,
+    `INSERT INTO login_pending (user_id, token_hash, created_at, expires_at, created_ip, created_ua, auth_epoch)
+     VALUES ($1, $2, $3, $4, $5, $6, (SELECT auth_epoch FROM users WHERE id = $1))`,
     [userId, tokenHash, now, expiresAt, ip, userAgent],
   );
   return { token, tokenHash, expiresAt };
@@ -224,7 +247,12 @@ export async function findPendingUser(pool, token, { now = new Date() } = {}) {
 
 /**
  * 单次原子消费待决令牌：`UPDATE ... WHERE used_at IS NULL AND expires_at > now()`。
- * 仅在 TOTP 校验成功后调用；返回 userId；过期/已用/不存在 → null。
+ * 仅在 TOTP 校验成功后调用；过期/已用/不存在 → null。
+ *
+ * #1087 阻断项 #1：返回 `{ userId, authEpoch }`。`authEpoch` 是**第一步口令验证那一刻**写进 pending 行的那一版
+ * 认证版本号（见 `createPendingToken`），登录路径据此建会话——**不许**在建会话前现读 `users.auth_epoch`。
+ * 于是重设若落在「第一步之后、第二步建会话之前」，它 bump 的是新版，而这里带回的是旧版 ⇒ 条件插入命中 0 行。
+ * 旧行（迁移 0056 之前落的 pending）该列落 0 ⇒ 带回 0，与当时签出的会话同源，不误拒。
  */
 export async function consumePendingToken(pool, token, { now = new Date() } = {}) {
   if (!token || typeof token !== 'string') return null;
@@ -232,10 +260,12 @@ export async function consumePendingToken(pool, token, { now = new Date() } = {}
   const res = await pool.query(
     `UPDATE login_pending SET used_at = $2
       WHERE token_hash = $1 AND used_at IS NULL AND expires_at > $2
-      RETURNING user_id`,
+      RETURNING user_id, auth_epoch`,
     [tokenHash, now],
   );
-  return res.rows?.[0]?.user_id ?? null;
+  const row = res.rows?.[0];
+  if (!row) return null;
+  return { userId: row.user_id, authEpoch: Number(row.auth_epoch ?? 0) };
 }
 
 /**
@@ -334,17 +364,87 @@ export async function loadActiveUser(pool, userId) {
 export async function createSession(
   pool,
   userId,
-  { ip = null, userAgent = null, ttlSeconds = DEFAULT_SESSION_TTL_SECONDS, now = new Date() } = {},
+  { ip = null, userAgent = null, ttlSeconds = DEFAULT_SESSION_TTL_SECONDS, now = new Date(), expectedAuthEpoch } = {},
 ) {
   const token = await generateSessionToken();
   const tokenHash = hashToken(token);
   const expiresAt = new Date(now.getTime() + ttlSeconds * 1000);
+  // #1082：给了 expectedAuthEpoch ⇒ 用**一条**条件 INSERT 把「凭据是否已被撤销」并进插入本身：
+  //   只有当 users.auth_epoch 仍等于登录路径读到的那一版时才插得进去。口令重设在「读到版本号」与
+  //   「插入」之间又 bump 了 auth_epoch ⇒ SELECT 分支命中 0 行 ⇒ 不插入 ⇒ 返回 null（**不抛**）：
+  //   「这次会话不能签发」的裁决交回调用方（登录路径据此 401、不写 cookie）。
+  //   ⚠ 必须是单条 INSERT…SELECT，不能拆成「先读 epoch 再插」——那两步之间还能被重设插队。
+  //   #1087 应修项 #3：同一句里把 `$7` **也写进会话行的 `auth_epoch` 列**（不只当 WHERE 谓词）——
+  //   会话行因此记住「我是按哪一版认证状态签的」，`findSessionUser` 才能在读取时兜住写偏斜：
+  //   插入语句的快照比重设提交更早时，它看到的还是旧 epoch ⇒ 插得进去，但那枚会话带着旧版本号，
+  //   读取时对不上当前 epoch ⇒ 401。**两道闸都要在**（插入条件是正常竞态的第一道，读取校验是偏斜的第二道）。
+  if (expectedAuthEpoch !== undefined) {
+    const res = await pool.query(
+      `INSERT INTO login_sessions (user_id, token_hash, created_at, expires_at, last_seen_at, ip, user_agent, auth_epoch)
+       SELECT u.id, $2, $3, $4, $3, $5, $6, $7 FROM users u WHERE u.id = $1 AND u.auth_epoch = $7
+       RETURNING id`,
+      [userId, tokenHash, now, expiresAt, ip, userAgent, expectedAuthEpoch],
+    );
+    if ((res.rowCount ?? res.rows?.length ?? 0) === 0) return null;
+    return { token, tokenHash, expiresAt };
+  }
+  // 不带 expectedAuthEpoch：条件谓词逐字不变（既有内部用途的调用点不受影响）。
+  // #1087：但会话行的 `auth_epoch` 要取该用户**当前**值（读一次）——**不能写 0**：写 0 会让这条老路径
+  // 建出的会话在读取时被 `findSessionUser` 的版本号校验误拒（用户没改过口令却被踢下线）。
+  const currentAuthEpoch = await readAuthEpoch(pool, userId);
   await pool.query(
-    `INSERT INTO login_sessions (user_id, token_hash, created_at, expires_at, last_seen_at, ip, user_agent)
-     VALUES ($1, $2, $3, $4, $3, $5, $6)`,
-    [userId, tokenHash, now, expiresAt, ip, userAgent],
+    `INSERT INTO login_sessions (user_id, token_hash, created_at, expires_at, last_seen_at, ip, user_agent, auth_epoch)
+     VALUES ($1, $2, $3, $4, $3, $5, $6, $7)`,
+    [userId, tokenHash, now, expiresAt, ip, userAgent, currentAuthEpoch ?? 0],
   );
   return { token, tokenHash, expiresAt };
+}
+
+/**
+ * 读账号当前的认证版本号（#1082）。
+ * ⚠ #1087 之后登录路径**不许**再拿它当 `expectedAuthEpoch`：现读拿到的是「读的那一刻」的版本，
+ *   不是「凭据验证那一刻」的版本（重设落在两者之间就会被当成新版，正是阻断项 #1 的窗口）。
+ *   登录侧的版本号只从 `authenticate` 的行（口令步）或 `consumePendingToken` 的带回值（二因素步）来。
+ *   它现在只服务两件事：给不带 `expectedAuthEpoch` 的 `createSession` 旧分支取当前值，以及测试/运维读。
+ * 查不到账号返回 null（调用方据此按认证失败处理）。
+ */
+export async function readAuthEpoch(pool, userId) {
+  const res = await pool.query(`SELECT auth_epoch FROM users WHERE id = $1`, [userId]);
+  const row = res.rows?.[0];
+  if (!row || row.auth_epoch === null || row.auth_epoch === undefined) return null;
+  return Number(row.auth_epoch);
+}
+
+/**
+ * 口令发生变更 ⇒ **同时**做两件事（#1087 阻断项 #2：此前只有 `password-reset.js` 会 bump，而它只盖住了
+ * 自助重设那一条链）：
+ *   ① `users.auth_epoch + 1`：作废**所有**在此之前校验过、但还没落会话的凭据证明（正卡在
+ *     「pending 已消费、会话未建」窗口里的那次登录），以及在此之前签出的会话（读取时版本号对不上）；
+ *   ② 作废该用户全部**未消费**的 `login_pending`（口径与 `consumePendingToken` 同：消费 = 置 `used_at`）。
+ *
+ * 为什么两条缺一不可：② 只按 `used_at IS NULL` 命中，**看不见**已被本次登录消费掉的那枚 pending；
+ * ① 只作废「凭据证明」，**不阻止**攻击者拿尚未消费的旧 pending 继续走完第二步。
+ * 典型事故：账号被盗 → 管理员重设口令 → 攻击者手上那枚未完成二因素的 pending 仍能换出会话。
+ *
+ * ⚠ 第一参数是 **client**（不是 pool）：bump 必须与「换口令」在**同一个事务**里，否则两者之间又开出一个
+ *   「口令已换、版本未升」的窗口。调用方自己 `pool.connect()` / `BEGIN`，把 client 交进来。
+ * 返回 bump 后的新 `auth_epoch`（账号不存在返回 null）。调用方若还要**保留当前会话**（自助改密 §2.6a），
+ * 必须拿这个新值去刷会话行（见 `admin.changeOwnPassword`）。
+ */
+export async function bumpAuthEpoch(client, userId, { now = new Date() } = {}) {
+  const res = await client.query(
+    `UPDATE users SET auth_epoch = auth_epoch + 1 WHERE id = $1 RETURNING auth_epoch`,
+    [userId],
+  );
+  const row = res.rows?.[0];
+  // ② 作废未消费的待决登录（与 bump 同事务：两件事要么都成立，要么都没发生）。
+  await client.query(
+    `UPDATE login_pending SET used_at = $2
+       WHERE user_id = $1 AND used_at IS NULL`,
+    [userId, now],
+  );
+  if (!row || row.auth_epoch === null || row.auth_epoch === undefined) return null;
+  return Number(row.auth_epoch);
 }
 
 /** 按 token 哈希查活跃会话，返回 { user, session } 或 null（过期/吊销均拒绝）。 */
@@ -353,6 +453,13 @@ export async function findSessionUser(pool, token, { now = new Date() } = {}) {
   const tokenHash = hashToken(token);
   // #255：`must_change_password` 必须随会话一起读出——受限会话门（http.js `RESTRICTED_SESSION_ALLOWLIST`）
   // 就坐在这条查表上，另开一条查表就是每个 API 请求多一次往返。
+  // #1087 应修项 #3（**本条是写偏斜的正面防线**）：`s.auth_epoch = u.auth_epoch`。挡的是这样的写偏斜：
+  //   `INSERT … SELECT … WHERE auth_epoch = $n` 在 READ COMMITTED 下，插入语句的**快照**取在口令重设提交
+  //   **之前** ⇒ 它看到的还是旧 epoch ⇒ 插得进去；而重设那条 `UPDATE login_sessions … WHERE revoked_at IS NULL`
+  //   又看不见这笔**尚未提交**的插入行 ⇒ 两笔都提交后，那枚基于旧凭据的会话活了下来。
+  //   会话行自带签出时的版本号 ⇒ 这里与当前 `u.auth_epoch` 一比，对不上就是 null（HTTP 层 401）。
+  //   ⚠ **不许**因此去掉 `createSession` 插入时的条件——那是第一道闸，挡的是正常竞态（无需偏斜就能中），
+  //   本条只兜「快照偏斜」这一种。两道闸各挡一半，都不可省。
   const res = await pool.query(
     `SELECT u.id, u.login, u.display_name, u.role, u.fde_name, u.auth_source, u.status,
             u.must_change_password, u.file_upload_enabled, u.locale, s.id AS session_id, s.expires_at, s.last_seen_at
@@ -361,6 +468,7 @@ export async function findSessionUser(pool, token, { now = new Date() } = {}) {
       WHERE s.token_hash = $1
         AND s.revoked_at IS NULL
         AND s.expires_at > $2
+        AND s.auth_epoch = u.auth_epoch
         AND u.status = 'active'`,
     [tokenHash, now],
   );

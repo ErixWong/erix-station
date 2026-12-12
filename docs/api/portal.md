@@ -560,6 +560,15 @@
 | `auth.email_code_verified` | 校验通过并发了会话 | `{login, method, at}`，`method` = `email_code`（该账号无 TOTP，§2.2 第④分支）或 **`email_code_alt`**（该账号**同时有 TOTP**，走的是 ① 分支里较弱的那一条，#449）；同时另有一条 `auth.login_success`，**两处 `method` 同值**（一次登录一个口径）|
 | `auth.email_code_invalid` | ——**不写** | 码错不落审计：这是可重试的日常动作，写了只会被爆破尝试刷成噪声；失败次数由限流器持有 |
 
+**认证版本号（`users.auth_epoch`，#1082 → #1087 返修）**：口令重设与登录三步（校凭据 / 消费 pending / 建会话）**不在同一个事务里**，光靠「重设时吊销现存会话」挡不住**已经过了凭据验证、还没建会话**的那次登录。四条口径：
+
+| 环节 | 口径 |
+|---|---|
+| 取值时机 | 版本号在**凭据验证那一刻**取得：口令步从 `authenticate` 那同一行顺带读回；二因素步把它写进 `login_pending.auth_epoch` 携带，第二步由 `consumePendingToken` 原样带回。**不许**在建会话前现读 `users.auth_epoch`——现读会把「口令验过之后才落库的重设」当成新版本 ⇒ 条件插入照过 ⇒ 签出一枚基于旧口令证明的会话（#1087 阻断项 #1）|
+| 建会话（**第一道闸**）| `createSession` 是一条 `INSERT … SELECT … WHERE u.id = $1 AND u.auth_epoch = $n`（同一句把该版本号**也写进会话行**）：版本已变 ⇒ 命中 0 行 ⇒ 返回 `null` ⇒ §2.2 / §2.3 / §2.3a 各自用**本步既有的等价 401**（口令直通 `unauthorized`、二因素 `pending_expired`）答复且**不写会话 cookie**（不新增错误码、响应形状不变）|
+| 读会话（**第二道闸**）| 会话行记下自己签出时的版本（`login_sessions.auth_epoch`，迁移 `0056`），每次请求的 `findSessionUser` 比 `s.auth_epoch = u.auth_epoch`。它挡的是**写偏斜**：插入语句的快照比重设提交更早时它看到旧版本⇒插得进去，而重设那条 `UPDATE login_sessions … WHERE revoked_at IS NULL` 又看不见这笔未提交的插入行。⚠ 它**不替代**第一道闸（正常竞态无需偏斜就能中，两道各挡一半）|
+| 谁会 bump | **所有**口令变更路径都 bump **并同时作废未消费的 pending**（迁移 0056 给 `login_pending` 加这一列，就是为了让「作废」有一个与 bump 同事务的落点）：自助重设（§2.3c）、管理员重置（§12）、本人自助改密（§2.6a）。此前只有第一条会 bump ⇒ 被盗账号被管理员重设后，攻击者手上那枚未完成的 pending 照样能换出会话（#1087 阻断项 #2）|
+
 ### 2.3b `POST /api/auth/login/email-code/resend`（issue #449：重发验证码）
 
 **本端点同样接受 ① `second_factor_choice` 签发的 `pending_token`**（#449 二选一），并且从工单 feat-261110-01 起**兼任首次发信**：二选一分支第一步不发信，客户端在用户**切到邮箱验证码那一档**时调本端点发出第一封 —— 库里零码行 ⇒ `recordResend` 的「零行 = 首次发信」语义，**不套 60s 冷却**（懒发信不需要新端点，也不改 `login-email-code.js`）。已经发过就不因为反复切档而反复发信（客户端拿 `emailSent` 防重复）；用户主动点「重发」同样走本端点，那时才是语义上的重发（作废旧码 + 换新码 + 起 60s 冷却）。
@@ -789,7 +798,9 @@ cookie 值为**不透明会话令牌**（无 `sub`/无结构）：服务端只�
 
 照抄管理员那条的全量吊销会把人当场踢下线：旗标刚清却要重新登录，而门此时已经放行 ⇒ 用户只看到「登录又过期了」，体感是「改密失败」。反向照抄（管理员重置也保留当前会话）会把管理员自己那个「拿着旧口令的会话」留在场上，是更糟的方向。
 
-**实现口径**：验当前口令复用 `auth.verifyPassword`（校验 scrypt 自描述哈希的那把尺子，不再写第二套判据）；「换哈希 + 清旗标 + 吊销其它会话」在**单条 CTE 语句**里原子完成，不存在「哈希已换但会话没吊销」的中间态。
+**实现口径**：验当前口令复用 `auth.verifyPassword`（校验 scrypt 自描述哈希的那把尺子，不再写第二套判据）；「换哈希 + 清旗标 + **bump `auth_epoch`（连带作废未消费的 `login_pending`）** + 吊销其它会话 + **把当前会话行的 `auth_epoch` 刷到新值**」在**一个事务**里原子完成（#1087 起 bump 需要自己一条语句，原先的单条 CTE 装不下，改由事务保证原子），不存在「哈希已换但会话没吊销」的中间态。
+
+> **实现上靠 `auth_epoch` 版本号（#1087）**：自助改密与管理员重置同口径 bump，而 bump 会把该用户**全部**旧会话（含当前这枚）判为失效；因此同一事务里把**当前会话行**的 `auth_epoch` 一起更新到新值——即「**当前会话随新 epoch 重签**」（token 不变，版本号跟上），上表「保留当前会话、只吊销其它会话」才在读取侧的版本校验（§2.3a 末「认证版本号」第二道闸）下仍然成立。少了这一笔，用户改完密自己当场 401（`sessions_revoked` 仍是 1，但人会看到「登录又过期了」）。
 
 错误（**不新造码**）：
 
@@ -1013,7 +1024,7 @@ station-portal user enable  --login <login>
 | 口令哈希 | **argon2id**；参数（⚠️ 待决策者确认，倾向 OWASP 2026）：`m=19 MiB, t=2, p=1`；本地账号与 OIDC 账号分离（OIDC 无 `password_hash`） |
 | 口令强度 | 长度下限 **12**（⚠️ 待决策者确认；**现状未实现**，`validatePassword` 只校验「非空 + ≤上限」，本单不引入最小长度——见 §2.6a）；不做复杂组合规则；自助改密要求**新口令不得与当前相同**（§2.6a）|
 | 首登强制改密（#255，工单 `feat-261013-03`）| **已实现**：`users.must_change_password`（迁移 `0021`，`NOT NULL DEFAULT false`）+ 受限会话门（§2.11a）+ 出口 `POST /api/me/password`（§2.6a）。置 `true` 的只有两条**代设**路径：`admin.createUser`（新建与同名 disabled 行重新激活**两条分支都置**）与 `admin.resetUserPassword`；**`cli.js bootstrap-admin` 故意不置**（它打印的那枚口令就是本人第一次看到的那一枚，再要求改密是空转，且会把 dev/CI 的 bootstrap 账号锁进改密屏——不对称的理由写在代码注释里，由测试钉住）。存量行不回填（吃 `DEFAULT false`）⇒ 升级不会把已部署环境全员锁死 |
-| 口令重置 | 管理员面 `POST /api/admin/users/:id/reset-password`（§12）：置 `must_change_password=true` 并**吊销该用户全部会话**（防旧会话续用）；CLI `station-portal user set-password --login <login>`（admin 本地执行）同口径。**自助**改密走 §2.6a（保留当前会话、只吊销其它会话）。**忘记口令**自 issue #1034 起**也走公开 API 自助**（§2.3c 邮箱验证码，零会话可调用）：与 §12 的差别在旗标与调用者——**管理员代设 ⇒ `must_change_password=true`**（逼用户再改一次），**本人凭码自设 ⇒ `false`**（刚重设完又逼他改一次是折腾）；会话两边都是**全量吊销**。`actor_id` 天然不同（管理员 vs 本人），审计里两条路径可区分 |
+| 口令重置 | 管理员面 `POST /api/admin/users/:id/reset-password`（§12）：置 `must_change_password=true` 并**吊销该用户全部会话**（防旧会话续用）；CLI `station-portal user set-password --login <login>`（admin 本地执行）同口径。**自助**改密走 §2.6a（保留当前会话、只吊销其它会话）。**忘记口令**自 issue #1034 起**也走公开 API 自助**（§2.3c 邮箱验证码，零会话可调用）：与 §12 的差别在旗标与调用者——**管理员代设 ⇒ `must_change_password=true`**（逼用户再改一次），**本人凭码自设 ⇒ `false`**（刚重设完又逼他改一次是折腾）；会话两边都是**全量吊销**。**自 issue #1087 起三条口令变更路径同口径**：管理员重置与本人改密也 bump `users.auth_epoch` 并作废未消费的 `login_pending`（此前只有自助重设会 bump ⇒ 被盗账号被管理员重设后，攻击者手上那枚未完成的 pending 仍能换出会话）；本人改密额外把**当前会话**随新 epoch 重签（§2.6a）。`actor_id` 天然不同（管理员 vs 本人），审计里两条路径可区分 |
 | TOTP | **强制**（规格 §7.1；现状对未注册账号不成立，见下注）：RFC 6238 `SHA-1 / 6 位 / 30s`，校验窗口 ±1 步 + 单码防重放（同 30s 窗口内同码只接受一次）；种子 base32，仅 bootstrap/`user create` 时下发 |
 | TOTP 重置 | `station-portal user reset-totp --login <login>`：重生成种子并输出 otpauth URI/二维码；**强制该用户重新走两步登录** |
 | 限流 | 登录爆破与 TOTP 连续失败走 §2.2/§2.3 的 `429 rate_limited`（`Retry-After`） |

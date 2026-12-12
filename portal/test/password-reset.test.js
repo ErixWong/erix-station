@@ -561,6 +561,7 @@ test('#1034⑰ 重设后待决登录（旧口令过了第一步的 pending）不
 
     // 重设事务应已把该用户的未消费 pending 置 used_at ⇒ 第二步消费它必须失败。
     assert.ok(h.pool.pending.every((p) => p.used_at !== null), '重设后该用户不该再有未消费 pending');
+    // #1087：`consumePendingToken` 现在回 `{ userId, authEpoch }`，不可消费仍回 `null` ⇒ 判据不变。
     assert.equal(await auth.consumePendingToken(h.pool, token), null,
       '用旧 pending token 走第二步必须换不出会话');
   } finally { await h.close(); }
@@ -627,7 +628,7 @@ test('#1034⑲ 审计写失败 ⇒ 口令/码/会话/待决登录全部回滚（
     // 事务里插的审计被回滚 ⇒ completed 零行。
     assert.equal(h.pool.audit.filter((a) => a.action === 'auth.password_reset_completed').length, 0);
     // 回滚后 pending 仍可消费。
-    assert.equal(await auth.consumePendingToken(h.pool, token), 'u1', '回滚后 pending 仍可用');
+    assert.equal((await auth.consumePendingToken(h.pool, token)).userId, 'u1', '回滚后 pending 仍可用');
   } finally { await h.close(); }
 });
 
