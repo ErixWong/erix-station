@@ -549,41 +549,41 @@ The platform **gathers all files that would conflict with a clone into `.erix/` 
 - **`.gitignore` conflict strategy**: what the platform writes is a **minimal** `.gitignore` (containing only `.erix/`). If the repository's own `.gitignore` overwrites the platform version during clone/checkout → the platform detects at the **next reconciliation** that `.erix/` is not ignored, and then **appends/merges the `.erix/` line** back (reads the repository `.gitignore`'s existing lines + makes sure `.erix/` is among them, atomic rewrite). This is the one and only place where "the platform merges its way back into a repository file", because it directly determines whether the platform files are disturbed by git.
 - **Clone-method guidance** (written into `.erix/AGENTS.md` and `~/AGENTS.md`): because the directory is not empty (it contains `.erix/` and `.gitignore`), the FDE uses `git init + remote add + fetch + checkout` or `clone into a temporary directory and then move it`; neither method touches `.erix/`.
 
-### 9.3 用户手改平台文件会怎样
+### 9.3 What happens if the user hand-edits a platform file
 
-| 文件 | 手改后果 | 平台行为 |
+| File | Consequence of a hand-edit | Platform behavior |
 |---|---|---|
-| `ports.json` | agent 读到被改的端口视图 | **对账重物化覆盖**（DB 是真相）；同时写 `audit_log`（`materialize.drift`）+ 告警（P2 通知通道，状态 P1 可查） |
-| `config.json` | 手改 endpoint/model/key | **对账重物化覆盖**为平台值；但真正防「改 endpoint」靠网络（`llm.<base>` 唯一可达，Traefik 注入真 key），文件被改**无害**（占位 key 无价值） |
-| `manifest.json`（0444） | 改哈希/删文件可破坏一致性校验 | 读方校验失败 → 重读 → 仍失败则告警 + 暂停领新 run（§5.4）；对账重物化恢复 |
-| `.erix/AGENTS.md`、`~/AGENTS.md`、`.gitignore` | 改约定（`~/AGENTS.md` 还携带平台约束的单一真相，§4.1.2） | 对账重物化覆盖为平台模板值 |
-| `skills/`、`todos/`、`cache/`、`projects/<p>` 仓库内容、`worktrees/`（**遗留目录**：D8 修订后平台不再创建，老工位里可能还在） | **FDE 合法自管内容，平台不碰** | 永不覆盖、永不告警 |
+| `ports.json` | the agent reads the modified port view | **reconciliation rematerialization overwrites it** (the DB is the truth); it also writes `audit_log` (`materialize.drift`) + an alert (P2 notification channel, the state is queryable in P1) |
+| `config.json` | hand-editing endpoint/model/key | **reconciliation rematerialization overwrites it** with the platform value; but what actually prevents "changing the endpoint" is the network (`llm.<base>` is the only reachable target, Traefik injects the real key), so the file being modified is **harmless** (the placeholder key has no value) |
+| `manifest.json` (0444) | changing the hash / deleting the file can break the consistency check | the reader's check fails → re-read → if it still fails, alert + pause taking new runs (§5.4); reconciliation rematerialization restores it |
+| `.erix/AGENTS.md`, `~/AGENTS.md`, `.gitignore` | changing conventions (`~/AGENTS.md` also carries the single source of truth of platform constraints, §4.1.2) | reconciliation rematerialization overwrites it with the platform template value |
+| `skills/`, `todos/`, `cache/`, `projects/<p>` repository content, `worktrees/` (**legacy directory**: after the D8 revision the platform no longer creates it, it may still exist in old workstations) | **legitimately FDE self-managed content, the platform does not touch it** | never overwritten, never alerted |
 
-> 统一口径：**平台文件（§4.1 表）一旦漂移，一律「DB 派生值覆盖 + 审计 + 告警」，绝不向 FDE 的改动妥协**；FDE 自管内容（§4.2 表）平台永不干预。这正是「DB 是真相、文件是派生视图」在写边界上的体现（principles §1 原理三）。
+> Unified rule: **once a platform file (the §4.1 table) drifts, the handling is uniformly "overwrite with the DB-derived value + audit + alert", never compromising to the FDE's change**; for FDE self-managed content (the §4.2 table) the platform never intervenes. This is exactly "the DB is the truth, the files are a derived view" as expressed on the write boundary (principles §1 principle three).
 
 ---
 
-## 10. 与 `port_allocations` / `route_outbox` 的一致性
+## 10. Consistency with `port_allocations` / `route_outbox`
 
-**结论：文件 revision 与路由 revision 不需要同一 generation，但必须同源、同轮收敛、都可幂等重建。**
+**Conclusion: the file revision and the route revision do not need the same generation, but they must come from the same source, converge in the same round, and both be rebuildable idempotently.**
 
-| 维度 | 路由（Traefik file provider） | 用户空间文件（`ports.json` 等） |
+| Dimension | Routing (the Traefik file provider) | User-space files (`ports.json` etc.) |
 |---|---|---|
-| 真相源 | `port_allocations`（DB） | 同左 |
-| 发布机制 | `route_outbox` + `route_revisions` + reconciler → Traefik 动态配置 | `materialize_outbox` + `materialize_revisions` + materializer（§7.1）→ bind mount |
-| 消费者 | Traefik（host 网络） | FDE 容器内 agentd/worker |
-| 原子性域 | 单份 Traefik 动态配置（tmp + 校验 + `mv`，topology §8） | 单 FDE 的 `manifest.json`（generation） |
-| revision | `route_revisions.(aggregate,aggregate_id).revision` | `materialize_revisions.fde_id.revision`（outbox 版本 head）；文件侧另记 `generation` / per-file `revision`（§5.3） |
+| Source of truth | `port_allocations` (DB) | same as the left |
+| Publication mechanism | `route_outbox` + `route_revisions` + reconciler → Traefik dynamic config | `materialize_outbox` + `materialize_revisions` + materializer (§7.1) → bind mount |
+| Consumer | Traefik (host network) | agentd/worker inside the FDE container |
+| Atomicity domain | a single Traefik dynamic config file (tmp + validation + `mv`, topology §8) | one FDE's `manifest.json` (generation) |
+| revision | `route_revisions.(aggregate,aggregate_id).revision` | `materialize_revisions.fde_id.revision` (the outbox version head); the file side separately records `generation` / per-file `revision` (§5.3) |
 
-**为什么不共享一个 generation**：
-1. 两者**消费者不同、可达性判定不同**：路由可用性由 forward-auth 查 DB hostname（portal.md §2.7），文件视图由 agent 查 `ports.json`——互相独立，没有「必须同刻生效」的正确性要求。
-2. 两者的**原子性域不同**：Traefik 配置是「全平台一份文件」，用户空间是「每 FDE 一份 manifest」——把两者硬塞进同一代只会让一次端口变更牵动全平台 manifest，放大失败面。
-3. **正确性由「同源 + 最终一致 + 定时对账」保证**：两者都从同一 DB 快照派生，都在同一轮 reconciler 收敛里发布；短暂偏斜（路由先于/后于文件生效）只造成「预览 URL 暂不可达」或「端口暂不可见」，不造成错误分配/越权（§7.2），对账兜底收敛。
+**Why they do not share one generation**:
+1. The two have **different consumers and different reachability checks**: route availability is checked by forward-auth querying the DB hostname (portal.md §2.7), the file view is checked by the agent querying `ports.json`—— they are mutually independent, with no correctness requirement that they "must take effect at the same instant".
+2. The two have **different atomicity domains**: the Traefik config is "one file for the whole platform", user space is "one manifest per FDE"—— forcing both into the same generation would only let one port change ripple through every manifest on the platform, amplifying the failure surface.
+3. **Correctness is guaranteed by "same source + eventual consistency + periodic reconciliation"**: both derive from the same DB snapshot and both publish within the same reconciler convergence round; a brief skew (the route taking effect before/after the file) only causes "the preview URL is temporarily unreachable" or "the port is temporarily invisible", it does not cause a wrong allocation and does not cause out-of-authority access (§7.2), and periodic reconciliation converges as the fallback.
 
-**落地要求**：
-- 一次 DB 事务（如建项目）同时写 `port_allocations` + `route_outbox` + `materialize_outbox` 行 + 递增 `materialize_revisions.revision`（§7.1），**保证同源、同起点**。
-- materializer 与 route reconciler 在**同一对账轮**内消费各自的 outbox，先后顺序不强制（各自幂等）。
-- 定时对账做「DB ↔ 路由文件 ↔ 用户空间文件」三向比对（topology §8 四向对账的子集），漂移即修。
+**Implementation requirements**:
+- one DB transaction (e.g. creating a project) writes the `port_allocations` + `route_outbox` + `materialize_outbox` rows and increments `materialize_revisions.revision` (§7.1) at the same time, **guaranteeing the same source and the same starting point**.
+- the materializer and the route reconciler consume their own outboxes within the **same reconciliation round**; the ordering between them is not forced (each is idempotent).
+- periodic reconciliation performs a three-way comparison of "DB ↔ route file ↔ user-space file" (a subset of the four-way reconciliation in topology §8); drift is fixed on the spot.
 
 ---
 
