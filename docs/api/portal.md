@@ -892,33 +892,33 @@ The failure response body uniformly uses the §1.1 error envelope (`code` per ea
 
 Every decision (whether it passes or not, whether ticket/session/public/preflight) writes `audit_log` (`action='auth.forward_auth'`, `actor_id` = the credential's **subject** `user_id` (`NULL` for `public`/no-credential/preflight), `target` = hostname, `details` = {uri, method, exposure, result, grant_kind, subject_id, issuer_id}; `grant_kind` ∈ `ticket`/`session`/`public`/`preflight` (#241))——"who looked at which port, when" (principle two). **`details` must not record the ticket / cookie plaintext** (only `grant_id` and the first 8 characters of the token hash). **A forwardAuth failure (portal 5xx / connection failure / timeout) → deny-all on the Traefik side** (reject by default, never allow through; a basic-auth fallback may be layered on, spec §6.2 / topology.md §5.2).
 
-### 2.8 `POST /api/ports/:id/preview-ticket` + 预览 ticket / 预览 cookie 语义
+### 2.8 `POST /api/ports/:id/preview-ticket` + preview ticket / preview cookie semantics
 
-#### 签发（`POST /api/ports/:id/preview-ticket`）
+#### Issuance (`POST /api/ports/:id/preview-ticket`)
 
-浏览器 API，要求有效 session cookie（§2.5）。用于「portal 打开预览」：portal 校验当前用户对该 allocation 的可见性后，签发一次性 ticket 并返回带 ticket 的预览 URL。
+Browser API, requires a valid session cookie (§2.5). Used by "open the preview from the portal": after the portal verifies the current user's visibility of that allocation, it issues a one-time ticket and returns the preview URL carrying the ticket.
 
-> 路径参数 `:id` = `port_allocations.id`（UUID）。它的**读取面**是 §4.7a 的 `GET /api/me/ports` 与
-> `GET /api/admin/fdes/:fdeName/ports`（#246 交付② 补上的那条缺失的路；在那之前没有任何列端口的 API，
-> 签票只能靠人查库）。
+> Path parameter `:id` = `port_allocations.id` (UUID). Its **read side** is `GET /api/me/ports` in §4.7a and
+> `GET /api/admin/fdes/:fdeName/ports` (the missing route added back by #246 delivery ②; before that there was no API listing ports at all,
+> issuing tickets could only be done by a human querying the database).
 
-请求：无体（空 JSON `{}`）。
+Request: no body (empty JSON `{}`).
 
-响应 `201`：
+Response `201`:
 
 ```json
 {
-  "ticket": "pt_<随机 256-bit base64url>",
+  "ticket": "pt_<random 256-bit base64url>",
   "url": "https://alice-p-8001.fde.erix.vip?preview_ticket=pt_…",
   "expires_in": 60
 }
 ```
 
-| 字段 | 说明 |
+| Field | Description |
 |---|---|
-| `ticket` | 一次性、短 TTL 的不透明 token；只可经 `?preview_ticket=` 使用一次 |
-| `url` | **预览完整域**（`<fde>-p-<portLabel>.<BASE_DOMAIN>`，fde-platform §8.5；#246 后端口段是号池里的 5 位号，**不是**固定的 `40XX`）+ `?preview_ticket=`，前端**直接跳转/作为 iframe src**，不得自行拼接（规格 §8-4）。scheme/端口按**公开入口**派生（#57：dev `http://…:8090`、生产 https 默认端口不进 URL；实现 `projects.previewUrl(hostname, { publicBaseUrl: portalPublicBaseUrl })`） |
-| `expires_in` | TTL 秒数（**60s ⚠️ 待决策者确认**） |
+| `ticket` | a one-time, short-TTL opaque token; usable exactly once, and only via `?preview_ticket=` |
+| `url` | **the preview's fully-qualified domain** (`<fde>-p-<portLabel>.<BASE_DOMAIN>`, fde-platform §8.5; after #246 the port segment is a 5-digit number from the number pool, **not** a fixed `40XX`) + `?preview_ticket=`, the front end **navigates to it directly / uses it as the iframe src** and must not assemble it itself (spec §8-4). scheme/port are derived from the **public entrypoint** (#57: dev `http://…:8090`, production https with the default port not put in the URL; implementation `projects.previewUrl(hostname, { publicBaseUrl: portalPublicBaseUrl })`) |
+| `expires_in` | TTL in seconds (**60s ⚠️ awaiting the decision-maker's confirmation**) |
 
 签发规则：
 - 当前用户对该 allocation 的可见性必须成立：`private` → 仅 owner **或 admin**（admin 例外，写审计 + 告警）；`org-visible` → 任意已认证用户；`public` → 真公开免凭证（**默认不给，仅 admin 可开**）——签发侧同样仅 admin 可为 `public` allocation 签发 bootstrap ticket。不成立 → `404 not_found`（他人资源不泄露存在性，§1.2）。
