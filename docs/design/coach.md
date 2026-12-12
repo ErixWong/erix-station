@@ -179,7 +179,7 @@ The time gate (`now - r.ended_at >= effectiveIntervalMs(c)`) is computed in JS, 
 | ⑥ | queued message exists | `queued_inputs.status ∈ pending/delivering` | skip (the user is about to speak) |
 | ⑦ | a verdict already in flight | `judging_at` within the 5-minute lease | skip (§4.4) |
 | ⑧ | never ran | no terminal run (`ended_at IS NULL`) | skip (no evidence to judge) |
-| ⑨ | not yet due | `now - ended_at < 生效间隔` | skip |
+| ⑨ | not yet due | `now - ended_at < effectiveIntervalMs` | skip |
 | ⑩ | daily cap | the session has posted ≥ 20 that day **or** that user has posted ≥ 60 that day | skip (**does not turn off**, only pauses until tomorrow) |
 
 **The backoff**: `effectiveIntervalMs = interval_ms × 2^min(nudge_count, 2)`, capped at 4x.
