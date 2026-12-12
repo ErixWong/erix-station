@@ -743,26 +743,26 @@ Zero migration for existing data: the windows of the 6 live deployments on dev a
 
 **Unknown pricing must be explicit (never silently 0)**
 
-- 管理台 `GET /api/admin/llm/models`（及 providers 内嵌的 models）为每个模型带：
-  - `pricing_configured: boolean` —— **input/output 两项都有**才为 `true`（LiteLLM 需要两项才能完整计价；只填一半仍视为未配置）。
-  - `pricing_source: 'override' | 'cost_map' | 'none'` —— 显式定价 / 命中 LiteLLM 内置价目表 / 无。
-  - `input_cost_per_token`、`output_cost_per_token` —— 生效值（每 token）。
-- 前端 LLM tab 对 `pricing_configured=false` 的模型显式展示「未设定价」徽标（不静默展示 0），新增/编辑表单也给出「留空 → 该模型用量金额将记 0」的提示。编辑表单只回填**显式**定价，不回填价目表自动命中的值（避免把当日价目表冻结成覆盖值）。
-- 网关侧：未定价模型 `spend` 记 `0`（LiteLLM 会 WARNING 提示缺 `input_cost_per_token/output_cost_per_token`）；若开启 `block_requests_for_models_without_pricing`，未定价模型的请求会被**直接拒绝**而非记 0。
+- The admin console's `GET /api/admin/llm/models` (and the models embedded in providers) carries the following for every model:
+  - `pricing_configured: boolean` —— `true` only when **both the input and the output item are present** (LiteLLM needs both to price completely; filling only half still counts as unconfigured).
+  - `pricing_source: 'override' | 'cost_map' | 'none'` —— explicit pricing / hit LiteLLM's built-in price table / none.
+  - `input_cost_per_token`, `output_cost_per_token` —— the effective values (per token).
+- The front end's LLM tab shows an explicit "no pricing set" badge for models with `pricing_configured=false` (it does not silently display 0), and the add/edit form also gives the hint "leave it blank → this model's usage amount will be recorded as 0". The edit form prefills only **explicit** pricing, not values automatically hit in the price table (to avoid freezing the day's price table into an override value).
+- Gateway side: an unpriced model records `spend` as `0` (LiteLLM emits a WARNING about the missing `input_cost_per_token/output_cost_per_token`); if `block_requests_for_models_without_pricing` is enabled, requests to unpriced models are **rejected outright** rather than recorded as 0.
 
-**spend 与 `max_budget` / 429**
+**spend and `max_budget` / 429**
 
-- `spend` 由 LiteLLM 按「token 数 × 该模型单价」累计到虚拟 key / user；定价配好后管理台铸出的 key `spend` 才会增长。
-- `max_budget` 超限 → LiteLLM 对数据面请求返回 **429**；erix-agent `classifyHttpError`（`src/providers/errors.js`）把 429 归类为 `code='rate_limited'`、`retryable=true`（`RETRYABLE_CODES` 含 `rate_limited`）→ 宿主需友好提示且避免继续重试烧配额（与 §11.4「额度用尽」一致）。
-- **已下发（#719，2026-11-23 改造为周期额度）**：portal 铸 key / 重存 key 时**已按管理台设定的额度下发 `max_budget` + `budget_duration`**（单位 **USD / 周期**，周期由 `budget_duration` 决定）。管理台用户管理的「额度（USD / 周期）」区即可设/清额度（金额输入 + 周期下拉），无需再到 LiteLLM 侧手设：
-  - 额度落库在 `fde_llm_bindings.budget_usd` + `budget_period`（迁移 0047，两列同 NULL / 同非 NULL），是状态的**真相**（不变式 3：key 是牲口）——key 被吊销/重铸后额度会从这两列重新下发到新 key（`generateFdeKey` 与 `updateKey` 重存的所有路径：改白名单重存、key 缺失重铸、onboard 恢复），修「key 轮换丢额度」。
-  - **周期白名单只允许 `'1d'` 与 `'1mo'`（默认 `'1mo'`）**，且 portal **绝不自己推导/换算周期**，只把白名单字符串原样透传给 LiteLLM。语义（主 agent 在运行中的 LiteLLM v1.103.2 容器实测）：
-    - `1d`：每天 `reset_time_of_day`（本环境 `Asia/Shanghai` + `00:00` ⇒ 本地零点）。
-    - `1mo`：**每月 1 日** `reset_time_of_day`；且 `value != 1` 直接抛错（`duration_parser.py:355 _handle_month_reset`）——**只支持 1 个月**，`2mo` 不可用。
-    - `30d`：被**特判成月**（`_handle_day_reset` 里 `value == 30` ⇒ 月重置），**不是“30 天后”**。
-    - `7d`：**每周一**，不是“7 天后”。
-    - `1m`：**1 分钟**，不是 1 个月。
-    ⇒ 所以 `30d`/`7d`/`1m` 都不能当“多少天/月”用，一律不列入白名单。
+- `spend` is accumulated by LiteLLM onto the virtual key / user as "token count × that model's unit price"; only once pricing is configured does the `spend` of a key minted by the admin console start growing.
+- Exceeding `max_budget` → LiteLLM returns **429** for data-plane requests; erix-agent's `classifyHttpError` (`src/providers/errors.js`) classifies 429 as `code='rate_limited'` with `retryable=true` (`RETRYABLE_CODES` contains `rate_limited`) → the host must give a friendly hint and avoid keep retrying and burning quota (consistent with §11.4 "quota exhausted").
+- **Shipped (#719, reworked into a period quota on 2026-11-23)**: when the portal mints a key / re-saves a key it **already issues `max_budget` + `budget_duration` per the quota set in the admin console** (unit **USD / period**, the period being decided by `budget_duration`). The "quota (USD / period)" section of the admin console's user management can set or clear the quota (amount input + period dropdown), no more hand-setting it on the LiteLLM side:
+  - The quota lands in the DB as `fde_llm_bindings.budget_usd` + `budget_period` (migration 0047, the two columns are both NULL / both non-NULL), and that is **the source of truth** (invariant 3: the key is livestock) —— after a key is revoked/re-minted the quota is re-issued from these two columns onto the new key (every path where `generateFdeKey` and `updateKey` re-save a key: re-saving after an allowlist change, re-minting when the key is missing, onboard recovery), fixing "key rotation loses the quota".
+  - **The period allowlist allows only `'1d'` and `'1mo'` (default `'1mo'`)**, and the portal **never derives or converts a period itself**; it passes the allowlist strings through to LiteLLM verbatim. The semantics (measured by the main agent on the running LiteLLM v1.103.2 container):
+    - `1d`: every day at `reset_time_of_day` (this environment: `Asia/Shanghai` + `00:00` ⇒ local midnight).
+    - `1mo`: **the 1st of every month** at `reset_time_of_day`; and `value != 1` throws outright (`duration_parser.py:355 _handle_month_reset`) —— **only 1 month is supported**, `2mo` is unavailable.
+    - `30d`: **special-cased into a month** (`value == 30` inside `_handle_day_reset` ⇒ month reset), **not "30 days later"**.
+    - `7d`: **every Monday**, not "7 days later".
+    - `1m`: **1 minute**, not 1 month.
+    ⇒ So `30d`/`7d`/`1m` cannot be used as "how many days/months", and none of them is put on the allowlist.
   - 重置锚点靠 `litellm_settings.timezone:"Asia/Shanghai"` + `budget_reset_time:"00:00"`（见 `deploy/litellm/config.yaml`）：默认 UTC 零点 = 本地 08:00，锚到本地 00:00 才与「一天」直觉一致。
   - **重置任务约 597s 一跳**（LiteLLM 后台 budget reset 循环的粒度），重置时刻之后额度不一定瞬时归零，最坏有一个跳的滞后。
   - **`proxy_batch_write_at: 60`** ⇒ 只影响 **spend 落库/报表与日聚合的时效**（约每 60s 一跳），**不是超发窗口，不要当上限承诺**。因为**超限判定在鉴权阶段先做预算预留**：LiteLLM v1.103.2 对**可估价**请求在转发前调用 `reserve_budget_for_request`（`proxy/spend_tracking/budget_reservation.py:205-296`），用 tokenizer 估输入 token、按模型定价估上限并预留到额度计数器，响应回来再结算——所以额度在请求进上游前就已占用，不依赖这 60s 的批量落库。
