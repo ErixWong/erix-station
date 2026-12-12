@@ -967,33 +967,33 @@ FDE browser        portal                agentd               worker (inside exe
 
 **Why this table is more useful than an "approve" button**: when something goes wrong, the investigation path is "first look at that record in `tool_calls` → then see which "What catches it" column it belongs to" — if it belongs to `shell`, you go check the container network and the disk, instead of going looking for an approval entry point that does not exist.
 
-### 17.1 `maskedPaths` 只挡文件工具，挡不住 `shell`（不对称是设计，不是漏洞）
+### 17.1 `maskedPaths` only constrains the file tools; it cannot block `shell` (the asymmetry is by design, not a hole)
 
-> 来源：issue #231（工单 fix-261115-02，2026-11-15）。本单把 `maskedPaths` 接进生产链路之前，先发现
-> 它**从来就只有一半覆盖**，而这件事只在代码注释里（`runner/lib/shell-tools.js` 头注），文档里没登记过。
-> 不登记就会反复被当成「遮蔽漏了 shell」的 bug 提回来，下一次改动顺手「把它兼容上」——那才是真回归。
+> Source: issue #231 (ticket fix-261115-02, 2026-11-15). Before this ticket wired `maskedPaths` into the production path, what we first found was
+> that it **had only ever been half-covered**, and this fact lived only in a code comment (the header comment of `runner/lib/shell-tools.js`); it had never been registered in the docs.
+> If it stays unregistered, it keeps being filed back as a bug of "masking missed shell", and the next change casually "makes it compatible" — that is the real regression.
 
-**事实**（判据：`runner/test/masked-paths.test.js`，三条主判据各带变异自证）：
+**The facts** (criteria: `runner/test/masked-paths.test.js`, each of the three main criteria carrying its own mutation self-proof):
 
-| 入口 | 项目目录内的 `.env` | 说明 |
+| Entry point | `.env` inside the project directory | Notes |
 |---|---|---|
-| `readFile` / `searchText` / `tree` | **挡**（`错误：读取被宿主边界拒绝：.env`，内容零字节回传，`tree`/`searchText` 只留下排除账） | 走 jail 的 `assertReadable` + 装配层读谓词 |
-| `writeFile` / `edit` | **不挡** | 旧口径逐字对齐 `assertReadable`：**只挡读不挡写** |
-| `shell`（`cat .env`） | **不挡** | `lib/shell-tools.js` 头注：「shell 有意越过 worktree 文件牢笼——容器是信任边界（不变式 1）」 |
+| `readFile` / `searchText` / `tree` | **blocked** (returns the text result "read rejected by the host boundary: .env", zero bytes of content returned; `tree`/`searchText` leave only an exclusion ledger) | goes through the jail's `assertReadable` + the assembly-layer read predicate |
+| `writeFile` / `edit` | **not blocked** | the legacy wording follows `assertReadable` verbatim: **it blocks reads, not writes** |
+| `shell` (`cat .env`) | **not blocked** | header comment of `lib/shell-tools.js`: "shell deliberately reaches beyond the worktree file cage — the container is the trust boundary (invariant 1)" |
 
-**为什么不把 `shell` 也挡上**：
+**Why `shell` is not blocked as well**:
 
-1. **不对称的根源是不变式 1**（「容器是信任边界」，AGENTS.md §2）。FDE 容器里能跑 `cat` 的东西，本来就能跑
-   `grep` / `python -c` / `xxd`；要在 `shell` 里堵住一个文件名，得去解析命令行（`cat .env`、`cat <.env`、
-   `less .env`、`tar cf - . | …`），那是一个命令语义解释器，不是一个边界。#249 当年拒的正是这类
-   「按命令内容启发式上闸」。
-2. **它的定位是「防止敏感内容被主动读进 transcript / 上下文」**，不是安全加固：模型拿 `readFile` 读一个
-   200KB 的 `.env` / `*.pem` 会整块进上下文（白烧轮次 + 密钥进对话记录），这条路径**又长又静默**，
-   所以值得用一行名单挡掉。而 `shell` 的输出本来就有 32KB 上限 + 退出码 + 命令文本落 `tool_calls`，
-   是**短且可审计**的路径。两者不对称不是因为漏了一半，是因为它们防的是两件不同的事。
-3. **真正的安全加固不在这里**：容器隔离 / 不 publish 端口 / 单 FDE 网络 / LLM 唯一出口 / env 无平台凭据
-   （`ERIX_STATION_TOKEN` 由 agentd 剔除）。问「FDE 能不能拿到自己的 `.env`」——能，而且应当能；
-   问「平台的密钥会不会从这儿泄」——不从这里泄（worker 不持平台凭据）。
+1. **The root of the asymmetry is invariant 1** ("the container is the trust boundary", AGENTS.md §2). Anything in the FDE container that can run `cat` can already run
+   `grep` / `python -c` / `xxd`; blocking one file name inside `shell` would mean parsing the command line (`cat .env`, `cat <.env`,
+   `less .env`, `tar cf - . | …`); that is a command-semantics interpreter, not a boundary. What #249 refused back then was exactly this kind of
+   "gating heuristically on command content".
+2. **Its remit is "keeping sensitive content from being deliberately read into the transcript / context"**, not security hardening: when the model uses `readFile` on a
+   200KB `.env` / `*.pem`, the whole block enters the context (turns burned in vain + keys entering the conversation record); that path is **long and silent**,
+   so it is worth blocking with a one-line list. `shell` output, by contrast, already has a 32KB cap + an exit code + the command text landing in `tool_calls`, it is a
+   **short and auditable** path. The two are asymmetric not because half of it was missed, but because they guard two different things.
+3. **The real security hardening is not here**: container isolation / no published ports / a single FDE network / the LLM's sole egress / no platform credentials in env
+   (`ERIX_STATION_TOKEN` is stripped by agentd). Ask "can the FDE get hold of its own `.env`" — yes, and it should;
+   ask "will the platform's keys leak from here" — they do not leak from here (the worker holds no platform credentials).
 
 **口径范围**：遮蔽集合只针对**项目目录以内**（`.env*` / `.git/config` / `.npmrc` / `*.pem` / `id_*`）。
 FDE home 下的 `~/.ssh`、`~/.git-credentials`、`~/.erix/*` 本来就在 jail 根之外（文件工具一直读不到，
