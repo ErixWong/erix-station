@@ -15,6 +15,7 @@ import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils';
 import { createPinia, setActivePinia } from 'pinia';
 import { i18n, setLocale } from '../i18n';
 import { useAdminStore, type AdminUser, type KeyUsageRow } from '../stores/admin';
+import { SLOT_MODEL_TYPES } from '@shared/llm-slots';
 
 /**
  * 「二次验证」那一档里两个勾选框所在的那一块（feat-261110-03）。
@@ -871,5 +872,48 @@ describe('AdminUsersView 开户主模型接受 vision（mount + fetch 桩，fix-
     await w.find('[data-test="new-user-llm-provider"]').setValue('pv');
     await flushPromises();
     expect(optTexts(w, '[data-test="new-user-main-model"]')).toContain('Kimi Vision (kimi-vision)');
+  });
+
+  // ── #1091 修复轮（切片 3，评审第 5 条）：三个下拉的候选项必须「恰好等于」单源表推出的集合。
+  // 上面那条钉的是「vision 应该出现」；本条钉「不多不少」。期望集合当场由 `@shared/llm-slots`
+  // 推（本文件不写第二份类型白名单），“import 了单源但判据仍写死类型”会当场红。
+  const ALL_TYPE_MODELS = [
+    { id: 'at-text', provider_id: 'pv', model_id: 'pk-at-text', model_name: 'n-text', name: 'N Text', type: 'text', tool_calling: true, context_window: null, enabled: true },
+    { id: 'at-emb', provider_id: 'pv', model_id: 'pk-at-emb', model_name: 'n-emb', name: 'N Emb', type: 'embedding', tool_calling: true, context_window: null, enabled: true },
+    { id: 'at-vis', provider_id: 'pv', model_id: 'pk-at-vis', model_name: 'n-vis', name: 'N Vis', type: 'vision', tool_calling: true, context_window: null, enabled: true },
+    { id: 'at-rerank', provider_id: 'pv', model_id: 'pk-at-rerank', model_name: 'n-rerank', name: 'N Rerank', type: 'rerank', tool_calling: true, context_window: null, enabled: true },
+    { id: 'at-tts', provider_id: 'pv', model_id: 'pk-at-tts', model_name: 'n-tts', name: 'N Tts', type: 'audio-tts', tool_calling: true, context_window: null, enabled: true },
+    { id: 'at-stt', provider_id: 'pv', model_id: 'pk-at-stt', model_name: 'n-stt', name: 'N Stt', type: 'audio-stt', tool_calling: true, context_window: null, enabled: true },
+    { id: 'at-img', provider_id: 'pv', model_id: 'pk-at-img', model_name: 'n-img', name: 'N Img', type: 'image-gen', tool_calling: true, context_window: null, enabled: true },
+    // 类型在主槽那一行里，但不支持工具调用 → 只能被 tool_calling 这条筛掉。
+    { id: 'at-text-no-tc', provider_id: 'pv', model_id: 'pk-at-no-tc', model_name: 'n-no-tc', name: 'N NoTc', type: 'text', tool_calling: false, context_window: null, enabled: true },
+  ];
+  const optionIds = (w: Awaited<ReturnType<typeof mountViewWithProviders>>, sel: string) => w
+    .find(sel)
+    .findAll('option')
+    .map((o) => o.attributes('value'))
+    .filter((v) => v !== undefined && v !== '');
+  const expectedIdsFor = (slot: keyof typeof SLOT_MODEL_TYPES) => ALL_TYPE_MODELS
+    .filter((m) => m.enabled === true
+      && SLOT_MODEL_TYPES[slot].includes(m.type)
+      && (slot !== 'main' || m.tool_calling === true))
+    .map((m) => m.id);
+
+  it('三个模型下拉的候选项恰好等于单源表推出的集合（全网关类型 × 全槽位）', async () => {
+    const w = await mountViewWithProviders([
+      { id: 'pv', name: 'alltypes', base_url: 'https://alltypes.example.com/v1', enabled: true, models: ALL_TYPE_MODELS },
+    ]);
+    await w.find('[data-test="new-user-llm-provider"]').setValue('pv');
+    await flushPromises();
+
+    expect(optionIds(w, '[data-test="new-user-main-model"]').sort()).toEqual(expectedIdsFor('main').sort());
+    expect(optionIds(w, '[data-test="new-user-embedding-model"]').sort()).toEqual(expectedIdsFor('embedding').sort());
+    expect(optionIds(w, '[data-test="new-user-vision-model"]').sort()).toEqual(expectedIdsFor('vision').sort());
+
+    // 防自证：表推出的集合不得为空，夹具必须真的覆盖 7 种网关类型。
+    expect(expectedIdsFor('main').length).toBeGreaterThan(0);
+    expect(expectedIdsFor('embedding').length).toBeGreaterThan(0);
+    expect(expectedIdsFor('vision').length).toBeGreaterThan(0);
+    expect(new Set(ALL_TYPE_MODELS.map((m) => m.type)).size).toBe(7);
   });
 });

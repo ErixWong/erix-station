@@ -10,6 +10,7 @@ import { modelOptionLabel } from '../lib/modelLabel';
 import { fmtUsdCompact } from '../lib/money';
 import { usageCadenceOf, usageKindOf } from '../lib/usageLabel';
 import { useAuthStore } from '../stores/auth';
+import { slotAcceptsType } from '@shared/llm-slots';
 
 const { t, locale } = useI18n();
 const admin = useAdminStore();
@@ -110,26 +111,25 @@ const deleteMatchesLogin = computed(() =>
 const onboardableGitHosts = computed(() =>
   admin.gitHosts.filter((host) => host.enabled && host.provider !== 'azure'),
 );
-// vision 是能看图的对话模型（后端 typeToMode('vision') 落 mode=chat），所以可当主模型；
-// 口径与后端 MAIN_SLOT_MODEL_TYPES 一致。
-const MAIN_MODEL_TYPES = ['text', 'vision'];
+// 槽位允许的模型类型是**单源**（#1091）：判据一律取 `@shared/llm-slots`，不在此自己维护一份。
+// vision 是能看图的对话模型（后端 typeToMode('vision') 落 mode=chat），所以可当主模型。
 const isEnabledModel = (model: LlmModel) => model.enabled;
 const onboardableLlmProviders = computed<LlmProvider[]>(() =>
   admin.providers.filter((provider) =>
-    provider.models.some((model) => isEnabledModel(model) && MAIN_MODEL_TYPES.includes(model.type) && model.tool_calling)),
+    provider.models.some((model) => isEnabledModel(model) && slotAcceptsType('main', model.type) && model.tool_calling)),
 );
 const selectedNewLlmProvider = computed(() =>
   onboardableLlmProviders.value.find((provider) => provider.id === userForm.llm.provider_id) ?? null,
 );
 const newMainModelOptions = computed(() =>
   (selectedNewLlmProvider.value?.models ?? [])
-    .filter((model) => isEnabledModel(model) && MAIN_MODEL_TYPES.includes(model.type) && model.tool_calling),
+    .filter((model) => isEnabledModel(model) && slotAcceptsType('main', model.type) && model.tool_calling),
 );
 const newEmbeddingModelOptions = computed(() =>
-  (selectedNewLlmProvider.value?.models ?? []).filter((model) => isEnabledModel(model) && model.type === 'embedding'),
+  (selectedNewLlmProvider.value?.models ?? []).filter((model) => isEnabledModel(model) && slotAcceptsType('embedding', model.type)),
 );
 const newVisionModelOptions = computed(() =>
-  (selectedNewLlmProvider.value?.models ?? []).filter((model) => isEnabledModel(model) && model.type === 'vision'),
+  (selectedNewLlmProvider.value?.models ?? []).filter((model) => isEnabledModel(model) && slotAcceptsType('vision', model.type)),
 );
 const addUserLlmValid = computed(() =>
   admin.providersLoaded
