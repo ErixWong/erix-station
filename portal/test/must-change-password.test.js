@@ -1136,7 +1136,58 @@ test('#255⑤ portal.md：新端点、新错误码、登录新字段、§2.11a �
   // §2.6 /api/me 增列
   const me = section('### 2.6 `GET /api/me`', '### 2.6a ');
   assert.match(me, /"must_change_password"/);
-  assert.match(me, /`must_change_password`（#255/);
+  assert.match(me, /`must_change_password` \(#255, purely additive\)/, '§2.6 的字段行必须带英文的 (#255, purely additive)（M-11：旧的全角括号钉改指英文原语，中文钉在下面镜像里补）');
+  assert.match(me, /Whether the current session is \*\*restricted\*\*/, '§2.6 必须写明当前会话是否受限（英文原语，M-11）');
+  assert.match(me, /same source and same value as `password_change_required` in the §2\.2 login response/, '§2.6 与 §2.2 同源同值的互指不许改号（M-11）');
+  assert.match(me, /single data source for rebuilding the change-passphrase screen after an SPA refresh/, '§2.6「SPA 刷新后重建改密屏的唯一数据源」必须留在英文原语里（M-11）');
+  assert.match(me, /the frontend sees nothing but a wall of 403s/, '§2.6「挡住它，前端只看见一片 403」的后果必须留在英文原语里（M-11）');
+  assert.match(me, /one and the same constructor/, '§2.6 四条 user DTO 路径共用同一构造函数的约定必须留在英文原语里（M-11）');
+  assert.match(me, /\*\*do not re-fetch `\/api\/me`\*\*/, '§2.6「不重拉 /api/me」的原因必须留在英文原语里（M-11）');
+  assert.match(me, /\(\*\*session state\*\*, not user state\)/, '§2.6 must_change_password 是会话态、不属用户态的定性必须留在英文原语里（M-11）');
+  {
+    const zhDoc = fs.readFileSync(path.join(HERE, '../../docs/api/portal.zh.md'), 'utf8');
+    assert.ok(zhDoc.includes('`must_change_password`（#255，纯 additive）'), 'portal.zh.md 的 §2.6 全角括号标注必须仍是中文（M-11）');
+    assert.ok(zhDoc.includes('SPA 刷新后重建改密屏的唯一数据源'), 'portal.zh.md 的 §2.6「唯一数据源」原语必须仍是中文（M-11）');
+    assert.ok(zhDoc.includes('当前会话是否**受限**'), 'portal.zh.md 的 §2.6「受限」原语必须仍是中文（M-11）');
+    assert.ok(zhDoc.includes('不属用户态'), 'portal.zh.md 的 §2.6「不属用户态」原语必须仍是中文（M-11）');
+  }
+
+  // M-11：§2.4 登出与 §2.5 cookie 属性表已英文化 ⇒ 锚点/期望换成写下的英文原语，中文原语挪进镜像钉（条数只增不减）。
+  const logout = section('### 2.4 `POST /api/auth/logout`', '### 2.5 Session cookie attributes');
+  assert.match(logout, /\*\*the row is not deleted\*\*/, '§2.4「不删行」必须留在英文原语里，不许被写成删行（M-11）');
+  assert.match(logout, /`401 unauthorized`/, '§2.4 未登录调用的 `401 unauthorized` 必须逐字在（M-11）');
+  assert.match(logout, /`401 preview_session_invalid`/, '§2.4 登出后旧预览 cookie 打 forwardAuth 的 401 code 必须逐字在（M-11）');
+  assert.match(logout, /only `active` is revoked/, '§2.4「只撤 active」的限定必须留在英文原语里（M-11）');
+  assert.match(logout, /`used` is a historical fact/, '§2.4「used 是历史事实不动」必须留在英文原语里（M-11）');
+  assert.match(logout, /it does not implicate by `user_id`/, '§2.4 多设备按血缘命中、不按 user_id 连坐必须留在英文原语里（M-11）');
+  assert.match(logout, /\*\*not\*\* an absolute lifetime/, '§2.4 闲置上限不是绝对寿命必须留在英文原语里，不许弱化（M-11）');
+  assert.match(logout, /migration `0025`, no backfill/, '§2.4 发布窗口 0025 不回填必须留在英文原语里（M-11）');
+
+  const cookieAttrs = section('### 2.5 Session cookie attributes', '### 2.6 `GET /api/me`');
+  assert.ok(cookieAttrs.includes('| Name | `__Host-fde_session` |'), '§2.5 名称行必须保住「属性名列 + cookie 字面值」形状（M-11）');
+  assert.ok(cookieAttrs.includes('| `Domain` | **not set** (host-only) |'), '§2.5 Domain 不设（host-only）的取值必须留在英文原语里（M-11）');
+  assert.ok(cookieAttrs.includes('| `Path` | `/` |'), '§2.5 Path 取值必须逐字是 /（M-11）');
+  assert.ok(cookieAttrs.includes('| `HttpOnly` | yes |'), '§2.5 HttpOnly 取值必须是 yes（M-11）');
+  assert.ok(cookieAttrs.includes('| `Secure` | yes |'), '§2.5 Secure 取值必须是 yes（M-11）');
+  assert.ok(cookieAttrs.includes('| `SameSite` | `Lax` |'), '§2.5 SameSite 取值必须逐字是 Lax（M-11）');
+  assert.ok(cookieAttrs.includes('| `Max-Age` | 7 days, rolling refresh'), '§2.5 Max-Age 7 天滚动续签必须留在英文原语里（M-11）');
+  assert.match(cookieAttrs, /`Lax` is not this site's only cross-site defense line/, '§2.5「Lax 不是本站唯一的跨站防线」的注必须留在英文原语里（M-11）');
+  assert.match(cookieAttrs, /judge by the registrable domain/, '§2.5 注 2「SameSite 与 Sec-Fetch-Site 判的都是注册域」必须留在英文原语里（M-11）');
+  assert.match(cookieAttrs, /must not let it through directly because of `same-site`/, '§2.5 判据 b 不得因 same-site 直接放行必须留在英文原语里（M-11）');
+  assert.match(cookieAttrs, /the old `cookie\.sub` in the terms of is retired/, '§2.5 旧 cookie.sub 口径作废必须留在英文原语里（M-11）');
+  assert.match(cookieAttrs, /`fde_session_dev` \(drops the `__Host-` prefix\)/, '§2.5 dev-http 行必须保住去前缀名称与方向（M-11）');
+  assert.match(cookieAttrs, /forbidden from entering deployment configuration/, '§2.5 dev-http 仅限本机联调、禁止进部署配置必须留在英文原语里（M-11）');
+  {
+    const zhDoc = fs.readFileSync(path.join(HERE, '../../docs/api/portal.zh.md'), 'utf8');
+    assert.ok(zhDoc.includes('**不删行**'), 'portal.zh.md 的 §2.4「不删行」原语必须仍是中文（M-11）');
+    assert.ok(zhDoc.includes('不按 `user_id` 连坐'), 'portal.zh.md 的 §2.4「不按 user_id 连坐」原语必须仍是中文（M-11）');
+    assert.ok(zhDoc.includes('这是闲置上限**不是**绝对寿命'), 'portal.zh.md 的 §2.4 闲置上限原语必须仍是中文（M-11）');
+    assert.ok(zhDoc.includes('**不设**（host-only）'), 'portal.zh.md 的 §2.5 Domain 原语必须仍是中文（M-11）');
+    assert.ok(zhDoc.includes('不是本站唯一的跨站防线'), 'portal.zh.md 的 §2.5 跨站防线原语必须仍是中文（M-11）');
+    assert.ok(zhDoc.includes('判的都是注册域'), 'portal.zh.md 的 §2.5 注册域原语必须仍是中文（M-11）');
+    assert.ok(zhDoc.includes('旧 `cookie.sub` 口径作废'), 'portal.zh.md 的 §2.5 cookie.sub 作废原语必须仍是中文（M-11）');
+    assert.ok(zhDoc.includes('仅限本机联调、禁止进入部署配置'), 'portal.zh.md 的 §2.5 dev-http 限制原语必须仍是中文（M-11）');
+  }
 
   // §2.6a 自助改密端点：请求/响应/错误码/会话语义（http.js 的注释直接引用这一节，锚点必须在）
   const ep = section('### 2.6a `POST /api/me/password`', '### 2.7 `GET /api/forward-auth`');
