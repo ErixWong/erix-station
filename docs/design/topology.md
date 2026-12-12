@@ -64,38 +64,38 @@
 | ~~`edge` network~~ | **dropped** | Traefik is on the host, so it is not needed |
 | ~~`control` network~~ | **dropped** | a shared network is the root cause of lateral privilege escalation (evidence in the body of issue #5), dropped by D-1 |
 
-### 2.3 三条网络一览
+### 2.3 The three networks at a glance
 
-| 网络 | 类型 | 成员 | 子网 |
+| Network | Type | Members | Subnet |
 |---|---|---|---|
-| host | 宿主网络栈 | Traefik（host 网络模式） | —（不占 docker 网络） |
-| `backend` | docker bridge（compose 管理，`subnet` 显式声明） | portal + station-db + station-docker-proxy + station-litellm（`litellm` profile opt-in） | **显式 `172.30.0.0/24`**（与 FDE 池 `10.200.0.0/16` / `10.201.0.0/16` 彻底隔离） |
-| `fde-<name>` | docker bridge（portal 经 Docker API 按 `--subnet` 显式创建） | 该 FDE 的主容器 + 其自有服务（db/redis/sidecar） | `10.200.<n>.0/29`（大 FDE 为 `10.201.<n>.0/28`，见 §3） |
+| host | host network stack | Traefik (host network mode) | — (occupies no docker network) |
+| `backend` | docker bridge (managed by compose, `subnet` explicitly declared) | portal + station-db + station-docker-proxy + station-litellm (`litellm` profile opt-in) | **explicit `172.30.0.0/24`** (fully isolated from the FDE pools `10.200.0.0/16` / `10.201.0.0/16`) |
+| `fde-<name>` | docker bridge (portal creates it explicitly via the Docker API with `--subnet`) | that FDE's main container + its own services (db/redis/sidecar) | `10.200.<n>.0/29` (a large FDE uses `10.201.<n>.0/28`, see §3) |
 
 ---
 
-## 3. 地址规划与 IPAM
+## 3. Address planning and IPAM
 
-| 项 | 取值 |
+| Item | Value |
 |---|---|
-| 默认池 | `default-address-pools: [{ base: "10.200.0.0/16", size: 29 }]` → **8192** 条 FDE 网络 |
-| 大 FDE 段 | 预留 `10.201.0.0/16`（`/28`，13 个容器位）给需要多个自有服务的 FDE |
-| `/28` 内分配 | `.1` 宿主网关 / `.2` FDE 主容器 / `.3–.14` FDE 自有服务与备用（12 位；可分配 `.2–.14` 共 13 位） |
-| `/29` 内分配 | `.1` 宿主网关 / `.2` FDE 主容器 / `.3` FDE 自有服务（db/redis/sidecar）/ `.4–.6` 备用（5 位） |
-| IPAM 归属 | **portal 管**：DB 表 `fde_networks`（见 [schema.sql](../data/schema.sql) / [model.md](../data/model.md) §1.17；`fde_id` 主键、`subnet`/`network_name` 唯一、`prefix_len ∈ {29,28}`、`pool ∈ {default,large}`、`state` allocated→active→released）；系统推荐下一块空闲，管理员可改；docker 用 `--subnet` 显式创建 |
-| 扩展 | Docker 不能改已有网络子网 → 扩容 = 重建网络（数据在 bind mount，容器是牲口） |
+| default pool | `default-address-pools: [{ base: "10.200.0.0/16", size: 29 }]` → **8192** FDE networks |
+| large FDE range | `10.201.0.0/16` is reserved (`/28`, 13 container slots) for FDEs that need several of their own services |
+| allocation within `/28` | `.1` host gateway / `.2` FDE main container / `.3–.14` FDE own services and spare (12 slots; assignable `.2–.14`, 13 in total) |
+| allocation within `/29` | `.1` host gateway / `.2` FDE main container / `.3` FDE own services (db/redis/sidecar) / `.4–.6` spare (5 slots) |
+| IPAM ownership | **portal manages it**: DB table `fde_networks` (see [schema.sql](../data/schema.sql) / [model.md](../data/model.md) §1.17; `fde_id` primary key, `subnet`/`network_name` unique, `prefix_len ∈ {29,28}`, `pool ∈ {default,large}`, `state` allocated→active→released); the system recommends the next free block and the administrator may change it; docker creates the network explicitly with `--subnet` |
+| extension | Docker cannot change the subnet of an existing network → scaling out = recreating the network (the data lives in the bind mount, containers are cattle) |
 
-> **保留地址与可分配范围**：`/29` = 8 位（`.0` 网络、`.1` 网关、`.7` 广播 → 可分配 `.2–.6` 共 **5** 位）；`/28` = 16 位（`.0` 网络、`.1` 网关、`.15` 广播 → 可分配 `.2–.14` 共 **13** 位）。**`10.200.0.0/16` 与 `10.201.0.0/16` 保留给 FDE 网络专用**；`backend`（`172.30.0.0/24`）与其它 compose/自动网络不得使用这两段。
+> **Reserved addresses and the assignable range**: `/29` = 8 addresses (`.0` network, `.1` gateway, `.7` broadcast → assignable `.2–.6`, **5** in total); `/28` = 16 addresses (`.0` network, `.1` gateway, `.15` broadcast → assignable `.2–.14`, **13** in total). **`10.200.0.0/16` and `10.201.0.0/16` are reserved for FDE networks only**; `backend` (`172.30.0.0/24`) and the other compose/automatic networks must not use these two ranges.
 
-> 注：H-B 下平台服务**不占用** FDE 子网地址，所以 `/29` 的 5 个容器位**全部留给 FDE 侧**（这正是选 `/29` 而非 `/30` 的理由：有些 FDE 要跑自己的 db/多服务）。
+> Note: under H-B the platform services **do not occupy** any FDE subnet address, so all 5 container slots of the `/29` are **left entirely to the FDE side** (this is exactly the reason for choosing `/29` rather than `/30`: some FDEs have to run their own db/multiple services).
 
-**portal 分配器语义**：
+**portal allocator semantics**:
 
-1. onboarding 时查 `fde_networks`，推荐下一块空闲子网（默认池 `/29`；管理员显式指定时从大 FDE 段取 `/28`）；
-2. 管理员可在推荐值基础上改（同池内换块、或显式提为 `/28`，见 §12 遗留项 2）；
-3. 写 `fde_networks` 与 `docker network create --subnet` 同属 reconciler 的 onboarding 编排（§8），DB 是注册表真相；
-4. offboarding 回收子网（`fde_networks.state` 流转），块可复用；
-5. 已建网络的子网不可改 → 「扩容 = 重建网络」：重建由 reconciler 执行，容器数据在 bind mount 不受影响（原理三）。
+1. at onboarding, query `fde_networks` and recommend the next free subnet (default pool `/29`; when the administrator explicitly asks for one, take a `/28` from the large FDE range);
+2. the administrator may change the recommended value (switch to another block within the same pool, or explicitly raise it to `/28`, see §12 leftover item 2);
+3. writing `fde_networks` and `docker network create --subnet` both belong to the reconciler's onboarding orchestration (§8), DB is the registry's source of truth;
+4. offboarding reclaims the subnet (`fde_networks.state` transitions), the block can be reused;
+5. the subnet of an already created network cannot be changed → "scaling out = recreating the network": the rebuild is executed by the reconciler, and the container data in the bind mount is unaffected (principle three).
 
 ---
 
