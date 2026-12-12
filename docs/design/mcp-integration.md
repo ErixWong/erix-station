@@ -590,13 +590,13 @@ idle ──list/call needs metadata or a call──▶ starting ──handshake 
 
 ---
 
-## 9. 审批：P1 不做，改为 fail-closed（审计必修 6）
+## 9. approval: P1 not done, changed to fail-closed (audit must-fix 6)
 
-- 事实：`agentd.js:1157-1160` 对 `APPROVAL_REQUEST` **一律回 denied**；审批 API/UI 未交付；
-  `approvals` 表要求 `tool_call_id` 关联**已存在**的 `tool_calls` 行。
-- ⇒ **P1 不实现运行时审批**。危险工具只能标 `exposure='hidden'`（不物化、不可达）。
-- 明确写下：**审批通道（API + UI + IPC 落库顺序）是 P2 的前置**，并在 `#609` 的开工前置里列出。
-- 绝不允许「因为没接审批所以先自动执行」——这是 fail-open，红线。
+- fact: `agentd.js:1157-1160` **always replies denied** to `APPROVAL_REQUEST`; the approval API/UI is not delivered;
+  the `approvals` table requires `tool_call_id` to reference an **already existing** `tool_calls` row.
+- ⇒ **P1 does not implement runtime approval**. A dangerous tool may only be marked `exposure='hidden'` (not materialized, unreachable).
+- explicitly written down: **the approval channel (API + UI + IPC order of landing in the DB) is a prerequisite of P2**, and it is listed among the start prerequisites of `#609`.
+- it is never allowed to "execute automatically first because approval is not wired up" —— this is fail-open, a red-line.
 
 ---
 
