@@ -260,55 +260,55 @@ Traefik evaluation order: **router rules (including `ClientIP`, `PathPrefix`) �
 
 ---
 
-## 6. 加固清单（10 条，必须全部配置）
+## 6. Hardening checklist (10 items, all 10 must be configured)
 
-| # | 项 | 配置 | 为什么 |
+| # | Item | Configuration | Why |
 |---|---|---|---|
-| 1 | Traefik 关闭管理面 | `--api=false`（dashboard/API 全关） | FDE 能访问 Traefik，开着就是跳板 |
-| 2 | **头别名防伪造** | `entryPoints.<name>.http.aliasHeadersStrategy: delete`（或 `reject`） | 实测警告：`X_FDE_Identity` 之类别名头可绕过注入（§10 证据 9）。**必须挂在 `http` 层级下**——写成 `entryPoints.<name>.aliasHeadersStrategy` 会错层 → Traefik 启动失败（fde-platform.md §6.4 注释） |
-| 3 | **禁止兜底路由** | 不写 `Host(llm.<base>)` 的通配路由（无 ClientIP 条件） | 实测：无匹配来源 404 = 默认拒绝，兜底等于开门 |
-| 4 | internal 路由来源白名单 | `/api/internal/*` 加 `ipAllowList`（从 `fde_networks` 精确派生，每 `subnet` 一条 `/29` 或 `/28`，§5.1） | internal API 走 ingress，必须限制来源（含大 FDE `/28` 段） |
-| 5 | 流式 | 共享 LiteLLM service（`llm-gateway`）`responseForwarding.flushInterval` 调小（≤100ms） | 否则 token 流被缓冲成整段 |
-| 6 | LiteLLM admin API 隔离 | 管理 API 与数据面共用 listener；宿主仅 loopback publish，portal 通过 backend 网络访问；master key 只由 portal 配置 | FDE 只能经 Traefik 的受限数据面访问，不可直达管理 API |
-| 7 | **容器 → 宿主服务收紧（分层）** | INPUT（宿主本地服务）+ DOCKER-USER（转发/publish）两层，见 §6.1 | **实测**：FDE 容器可达宿主 `gitea:3000`/`mssql:1433`/`portainer:9000`（所有方案共同缺口）；原「只写 DOCKER-USER」不成立（§6.1） |
-| 8 | Traefik 动态配置含 per-FDE LiteLLM virtual key（`llm-routes.yml`，独立文件 mode 600） | 宿主文件权限 **600**，仅 portal 可写、Traefik 只读 | 凭据集中点，必须锁死 |
-| 9 | per-container token | 仅存哈希 + `generation/revoked_at`；原文只注入容器 env、portal 不存明文；容器重建/离职原子吊销 | 见 issue #12；边界与残余风险见 §6.2 |
-| 10 | SSE 与长轮询超时 | 路由 read/write timeout ≥ 5min；SSE 禁缓冲 | claim 长轮询与 SSE 都用长连接 |
+| 1 | Traefik management plane off | `--api=false` (dashboard/API all off) | FDE can reach Traefik; leaving it open makes it a pivot |
+| 2 | **Header alias anti-spoofing** | `entryPoints.<name>.http.aliasHeadersStrategy: delete` (or `reject`) | Measured warning: alias headers such as `X_FDE_Identity` can bypass injection (§10 evidence 9). **Must be attached under the `http` level** — writing `entryPoints.<name>.aliasHeadersStrategy` mislevels it → Traefik fails to start (fde-platform.md §6.4 comment) |
+| 3 | **No fallback route** | Do not write a wildcard route for `Host(llm.<base>)` (no ClientIP condition) | Measured: unmatched source 404 = default-deny; a fallback equals leaving the door open |
+| 4 | internal route source allowlist | `/api/internal/*` adds an `ipAllowList` (derived exactly from `fde_networks`, one `/29` or `/28` per `subnet`, §5.1) | internal API goes through ingress, sources must be restricted (includes large-FDE `/28` ranges) |
+| 5 | Streaming | Shared LiteLLM service (`llm-gateway`) `responseForwarding.flushInterval` reduced (≤100ms) | Otherwise the token stream is buffered into one block |
+| 6 | LiteLLM admin API isolation | The admin API and the data plane share a listener; the host publishes on loopback only, portal accesses it via the backend network; the master key is configured only by portal | FDE can only access via Traefik's restricted data plane, not the admin API directly |
+| 7 | **Container → host-service tightening (layered)** | INPUT (host-local services) + DOCKER-USER (forward/publish), two layers, see §6.1 | **Measured**: FDE containers can reach host `gitea:3000`/`mssql:1433`/`portainer:9000` (a gap common to all proposals); the original "write only DOCKER-USER" does not hold (§6.1) |
+| 8 | Traefik dynamic config includes per-FDE LiteLLM virtual key (`llm-routes.yml`, standalone file mode 600) | Host file permission **600**, writable only by portal, read-only for Traefik | Central point of credentials, must be locked down |
+| 9 | per-container token | Store only the hash + `generation/revoked_at`; the plaintext is injected only into the container env, portal stores no plaintext; atomic revocation on container rebuild/departure | See issue #12; boundary and residual risks see §6.2 |
+| 10 | SSE and long-polling timeout | Route read/write timeout ≥ 5min; SSE disables buffering | claim long-polling and SSE both use long connections |
 
-### 6.1 分层防火墙模型（容器 → 宿主收紧：INPUT + DOCKER-USER）
+### 6.1 Layered firewall model (container → host tightening: INPUT + DOCKER-USER)
 
-> **评审修正**：原第 7 条「只写 `DOCKER-USER`」不成立——`DOCKER-USER` 在 FORWARD 链，而**容器访问宿主本地服务走 INPUT**；publish 端口在 PREROUTING 已 DNAT（到 FORWARD 时目的地址已被改写，`-d <宿主IP>` 匹配不到）。故改为两层，规则由 `fde_networks` 的**精确 CIDR** 生成（每 `subnet` 一条，含 `/28`，§5.1），**不硬编码单一池**；`10.200.0.0/16` 与 `10.201.0.0/16` 仅为取值池（**池范围 ≠ 放行范围**）。
+> **Review correction**: the original item 7 "write only `DOCKER-USER`" does not hold — `DOCKER-USER` is in the FORWARD chain, whereas **container access to host-local services goes through INPUT**; publish ports are already DNAT-ed at PREROUTING (by the time at FORWARD the destination address has been rewritten, `-d <the host IP address>` won't match). Hence changed to two layers, rules generated from the **exact CIDR** of `fde_networks` (one per `subnet`, including `/28`, §5.1), **no hard-coded single pool**; `10.200.0.0/16` and `10.201.0.0/16` are merely allocation pools (**pool range ≠ allowed range**).
 
-**① INPUT 链（宿主本地服务）**：
+**① INPUT chain (host-local services)**:
 
 ```
 -A INPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
--A INPUT -s <FDE CIDR> -p tcp --dport 443 -j ACCEPT   # Traefik（host 网络）
--A INPUT -s <FDE CIDR> -j DROP                         # 其它宿主本地端口
+-A INPUT -s <FDE CIDR> -p tcp --dport 443 -j ACCEPT   # Traefik (host network)
+-A INPUT -s <FDE CIDR> -j DROP                         # other host-local ports
 ```
 
-（等价可用 `-i br-fde-*` 接口匹配；`-s <CIDR>` 更精确、天然覆盖 `/28` 与两池。）
+(Equivalently, match by interface `-i br-fde-*`; `-s <CIDR>` is more precise and naturally covers `/28` and both pools.)
 
-**② DOCKER-USER 链（转发与 publish）**：
+**② DOCKER-USER chain (forward and publish)**:
 
 ```
 -A DOCKER-USER -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
 -A DOCKER-USER -s <FDE CIDR> -m conntrack --ctstate DNAT -j DROP
 ```
 
-- **不得阻断容器出网 NAT 与 DNS**：容器出网（MASQUERADE）与跨 bridge 转发由 Docker 自身规则 / DOCKER-ISOLATION 处理；上面的规则只额外收紧 FDE 子网的 publish/DNAT 路径，默认策略保持 RETURN（落回 Docker 规则）。容器 DNS 是 netns 内 `127.0.0.11`（Docker 内嵌 DNS），**不经宿主 INPUT**；若容器显式改用外部 resolver（如网关 `.1` 或公网 DNS），需在 INPUT 放行对应 UDP/TCP 53（否则保持 `127.0.0.11` 默认）。
-- **规则持久化**：INPUT 不被 Docker 管理；DOCKER-USER 在 docker daemon 重启时重建并清空自定义规则。两者都需在 host 重启 / daemon reload 后重新应用（systemd unit `After=docker.service` 或 portal reconciler 启动钩子，从 `fde_networks` 全量生成）。
+- **Do not block container egress NAT and DNS**: container egress (MASQUERADE) and cross-bridge forwarding are handled by Docker's own rules / DOCKER-ISOLATION; the rules above only additionally tighten the FDE subnet's publish/DNAT path, and the default policy stays RETURN (falling back to Docker's rules). Container DNS is `127.0.0.11` inside the netns (Docker embedded DNS), and **does not go through host INPUT**; if a container explicitly switches to an external resolver (e.g. the gateway `.1` or public DNS), the corresponding UDP/TCP 53 must be allowed in INPUT (otherwise keep the `127.0.0.11` default).
+- **Rule persistence**: INPUT is not managed by Docker; DOCKER-USER is rebuilt and its custom rules cleared when the docker daemon restarts. Both must be re-applied after host reboot / daemon reload (a systemd unit with `After=docker.service`, or a portal reconciler startup hook, generating the full set from `fde_networks`).
 
-**验收矩阵（目标环境实测，逐项打勾）**：
+**Acceptance matrix (measured in the target environment, checked off item by item)**:
 
-| 用例 | 期望 |
+| Case | Expectation |
 |---|---|
-| FDE → 宿主 `:443`（Traefik） | ✅ 通 |
-| FDE → 宿主 `:8080` / `:4000`（portal / LLM 网关数据面回环） | ❌ 拒 |
-| FDE → 宿主 publish `gitea:3000` / `mssql:1433` / `portainer:9000` | ❌ 拒 |
-| FDE → 互联网 HTTPS | 按安全团队出口策略（issue #3） |
-| FDE → DNS | ✅（netns `127.0.0.11`） |
-| FDE A → FDE B | ❌（DOCKER-ISOLATION） |
+| FDE → host `:443` (Traefik) | ✅ allowed |
+| FDE → host `:8080` / `:4000` (portal / LLM gateway data-plane loopback) | ❌ denied |
+| FDE → host publish `gitea:3000` / `mssql:1433` / `portainer:9000` | ❌ denied |
+| FDE → internet HTTPS | per the security team's egress policy (issue #3) |
+| FDE → DNS | ✅ (netns `127.0.0.11`) |
+| FDE A → FDE B | ❌ (DOCKER-ISOLATION) |
 
 ### 6.2 容器内 token 边界与残余风险
 
