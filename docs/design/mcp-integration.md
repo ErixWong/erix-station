@@ -749,24 +749,24 @@ a single call has a platform-side record.
   write end**, and any process holding the same write end can make "the read end never reaches EOF" (measured: because of one orphan fake server, `node --test`
   hung as a whole). on the platform side there is no agentd that can finish off for us, so this must be done inside the process itself (criterion HA-10).
 
-### 14.2 授权判据（三条**全部**成立才放行）
+### 14.2 the authorization criteria (only allowed when **all** three criteria hold)
 
-| # | 判据 | 表 / 列 | 拒绝 reason |
+| # | criterion | table / column | deny reason |
 | --- | --- | --- | --- |
-| 1 | 该 FDE 对该条目有安装行且**已启用** | `fde_capability_installs.enabled = true`（按 `fde_id` + `item_id`） | `not_installed` / `install_disabled` |
-| 2 | 条目已发布 | `capability_items.state = 'published'` | `item_not_published` |
-| 3 | 条目是 MCP | `capability_items.kind = 'mcp'` | `item_not_mcp` |
+| 1 | the FDE has an install row for this entry and it is **enabled** | `fde_capability_installs.enabled = true` (by `fde_id` + `item_id`) | `not_installed` / `install_disabled` |
+| 2 | the entry is published | `capability_items.state = 'published'` | `item_not_published` |
+| 3 | the entry is MCP | `capability_items.kind = 'mcp'` | `item_not_mcp` |
 
-另有一条前置：**容器身份里必须有 `fde_name`**（拿不到 ⇒ 无法回答「这台容器属于哪个 FDE」⇒
-只能拒，`container_identity_missing`）。
+There is one more precondition: **the container identity must carry `fde_name`** (if it cannot be obtained ⇒ we cannot answer "which FDE this container belongs to" ⇒
+we can only deny, `container_identity_missing`).
 
-- **拒绝 ⇒ 零上游请求**（不是「拒绝了但先问一下上游」）：判据不过就 return，既不 spawn 也不发帧。
-  这条被两路证据钉住：假 server 自己的调用计数文件为 0、以及 hub 的 `callTool` spy 计数为 0。
-- 与 §5.1 的关系：§5.1 的物化读面（`listMcpServersForFde`）额外滤 `exposure === 'hidden'`，
-  那是**下发清单**的口径；本节的判据**不含** exposure——「能不能调」只看上面三条，
-  别把两件事绑在一起（绑了就会出现「管理台看得见但调不通」或反之）。
-- 本片**不读** `capability_param_values` 的值（见 §14.3）；也不做 §9 的审批通道（`hidden` 工具
-  在 hub 里的审批仍是 P2）。
+- **deny ⇒ zero upstream requests** (not "denied but first ask upstream"): if a criterion fails we return, neither spawning nor sending a frame.
+  This is pinned by two lines of evidence: the fake server's own call-count file reads 0, and the hub's `callTool` spy count reads 0.
+- relation to §5.1: §5.1's materialized read face (`listMcpServersForFde`) additionally filters `exposure === 'hidden'`,
+  that is the terms of the **shipped list**; the criteria in this section do **not include** exposure——whether a call is allowed looks only at the three criteria above,
+  do not tie the two together (tying them would produce "visible in the admin console but the call does not go through" or the reverse).
+- this slice does **not read** the values of `capability_param_values` (see §14.3); nor does it do the approval channel of §9 (approval of `hidden` tools
+  in the hub is still P2).
 
 ### 14.3 凭据载体：平台凭据文件（**不进库、不进镜像、不下发 FDE**）
 
