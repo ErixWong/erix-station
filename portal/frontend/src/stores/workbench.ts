@@ -1493,6 +1493,7 @@ export const useWorkbenchStore = defineStore('workbench', () => {
     dirCwd.value = cwd;
     sessionId.value = null;
     sessionMessageCount.value = null; // #197：同 resetSessionView——离开会话不得残留旧计数
+    sessionModel.value = null; // #1081：模型名同属会话级状态——createDir 的目录切换复位块同口径（不得串会话残留）
     sessionCompaction.value = null; // #451：压缩累计同属会话级状态
     sessionFolds.value = []; // #816：折叠索引同属会话级状态——复位位置与 sessionCompaction 逐处对齐（不得串会话/串账号残留）
     sessionCoach.value = null; // coach：教练态同属会话级状态——复位位置与 sessionCompaction 逐处对齐（不得串会话/串账号残留）

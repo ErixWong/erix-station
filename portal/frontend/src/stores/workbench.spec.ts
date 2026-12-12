@@ -1457,6 +1457,27 @@ describe('issue #189：折叠段 folded 字段与原文懒加载', () => {
     expect(store.sessionModel).toBeNull();
   });
 
+  // #1081 评审补漏：`sessionId.value = null` 有四处（selectDir / createDir 的目录切换 / resetSessionView /
+  // resetForUserSwitch），模型名必须**逐处**跟着清——createDir 那一处最初被漏掉（新建目录后旧会话的
+  // 绑定名会留在顶标上）。这里钉 createDir 路径。
+  it('#1081 sessionModel：createDir 的目录切换也清空（四处复位点逐处对齐）', async () => {
+    mockFetch((url, init) => {
+      if (url.includes('/events/history')) return { status: 200, body: { events: [], next_cursor: null } };
+      if (url.includes('/api/sessions/s1')) {
+        return { status: 200, body: { session: { id: 's1', active_run_id: null, model: 'deepseek-flash' }, messages: [], last_seq: 0 } };
+      }
+      if (url.startsWith('/api/sessions') && init?.method === 'POST') {
+        return { status: 201, body: { session: { id: 's9', active_run_id: null, model: 'deepseek-flash' } } };
+      }
+      return { status: 200, body: { items: [] } };
+    });
+    const store = useWorkbenchStore();
+    await store.openSession('s1');
+    expect(store.sessionModel, '前置自检：model 已进 store').toBe('deepseek-flash');
+    await store.createDir('newproj');
+    expect(store.sessionModel, '新建目录切走后不得残留上一个会话的绑定名').toBeNull();
+  });
+
   // #816 第③步：折叠索引的 store 接线（与上面 #451 同一形状，但**空态不同**：无折叠是 `[]` 而不是 null）。
   it('#816 sessionFolds：详情 DTO 的 folds 进 store并派生 latestFold/foldedThroughRound；无折叠=[]；脏项丢；离开会话清空', async () => {
     let folds: unknown = [
