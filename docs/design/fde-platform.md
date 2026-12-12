@@ -203,76 +203,76 @@ entryPoints:
 ```
 
 ```yaml
-# ===== 动态配置（portal 经 reconciler 写 file provider，与 DB port_allocations / route outbox 同源）=====
+# ===== dynamic configuration (portal writes file provider via reconciler, same source as DB port_allocations / route outbox) =====
 http:
   routers:
-    # portal（登录/项目/对话/SSE 的浏览器入口）
+    # portal (browser ingress for login/projects/chat/SSE)
     portal:
       rule: "Host(`station.<base>`)"
       entryPoints: [websecure]
       priority: 100
       service: portal
-    # internal API：挂在 station.<base> 链上 + 来源白名单（H-B 定稿 D-5）。
-    # priority 必须 > portal，否则同 Host 下 portal 路由可能先命中、绕过 internal 的 ipAllowList。
+    # internal API: mounted on the station.<base> chain + source allowlist (H-B final D-5).
+    # priority must be > portal, otherwise under the same Host the portal route may match first and bypass internal's ipAllowList.
     internal:
       rule: "Host(`station.<base>`) && PathPrefix(`/api/internal`)"
       entryPoints: [websecure]
       priority: 200
       middlewares: [internal-allow]
       service: portal
-    # 预览：每 allocation 一条 router + 一条 service（Host 精确匹配，各自独立 priority）。
-    # 否决原「单条 HostRegexp + service: fde-dynamic」的「零 per-port 配置」方案——
-    # 单 service 无法表达 per-allocation 的后端地址与生命周期（issue #9，topology.md §5）
+    # preview: one router + one service per allocation (exact Host match, each with its own priority).
+    # Rejected the original "single HostRegexp + service: fde-dynamic" "zero per-port config" plan --
+    # a single service cannot express per-allocation backend addresses and lifecycle (issue #9, topology.md §5)
     fde-alice-p-4000:
       rule: "Host(`alice-p-4000.fde.<base>`)"
       entryPoints: [websecure]
       priority: 200
       middlewares: [fde-auth, strip-cookie]
       service: fde-alice-p-4000
-    # LLM 注入：每 FDE 一条 router + 一条 headers middleware（各自独立 priority）；
-    # 身份来自网络来源（ClientIP），非自报；禁止写无 ClientIP 条件的兜底路由（无匹配 404 = 默认拒绝）
-    # （issue #117 phase 2：按 fde_llm_bindings 逐 binding 注入 LiteLLM virtual key；
-    #  所有 FDE 共用 llm-gateway service；无 binding 不生成 LLM 路由 = fail-closed；
-    #  本段实际发布在独立文件 llm-routes.yml，mode 600）
+    # LLM injection: one router + one headers middleware per FDE (each with its own priority);
+    # identity comes from network source (ClientIP), not self-reported; forbidden to write a fallback route without a ClientIP condition (no match 404 = default deny)
+    # (issue #117 phase 2: inject LiteLLM virtual key per binding by fde_llm_bindings;
+    #  all FDEs share the llm-gateway service; no binding generates no LLM route = fail-closed;
+    #  this segment is actually published in a separate file llm-routes.yml, mode 600)
     llm-alice:
       rule: "Host(`llm.<base>`) && ClientIP(`10.200.1.0/29`)"
       entryPoints: [websecure]
       priority: 200
       middlewares: [llm-key-alice]
       service: llm-gateway
-    # 大 FDE（/28）示例：rule: "Host(`llm.<base>`) && ClientIP(`10.201.7.0/28`)"（subnet 由 fde_networks 派生，topology.md §5.1）
+    # Large FDE (/28) example: rule: "Host(`llm.<base>`) && ClientIP(`10.201.7.0/28`)" (subnet derived from fde_networks, topology.md §5.1)
   middlewares:
     fde-auth:
       forwardAuth:
-        address: "http://127.0.0.1:8080/api/forward-auth"   # Traefik 在 host、portal 发布在回环，不再走容器网络寻址
-        authRequestHeaders: [X-Forwarded-Host, X-Forwarded-Uri, X-Forwarded-Method, X-Forwarded-Proto, Cookie, Origin, Access-Control-Request-Method, Accept-Language]   # #241：Origin/ACRM 必须进白名单，否则 portal 无法识别预检、也无法回显 ACAO（白名单外的头一律丢弃）；#1031：Accept-Language 进白名单，否则预览 host 的 deny 文案（未分配域名/票无效/已释放…）无法按读者语言出——没设过 locale cookie 的用户会恒落回中文
+        address: "http://127.0.0.1:8080/api/forward-auth"   # Traefik is on the host, portal is published on loopback, no longer addressed over the container network
+        authRequestHeaders: [X-Forwarded-Host, X-Forwarded-Uri, X-Forwarded-Method, X-Forwarded-Proto, Cookie, Origin, Access-Control-Request-Method, Accept-Language]   # #241: Origin/ACRM must be in the allowlist, otherwise portal can neither recognize preflight nor echo ACAO (headers outside the allowlist are all dropped); #1031: Accept-Language in the allowlist, otherwise the preview host's deny text (domain unassigned / ticket invalid / released...) cannot render in the reader's language -- users who never set a locale cookie always fall back to Chinese
         authResponseHeaders: [X-Auth-User]
     strip-cookie:
       headers:
         customRequestHeaders:
-          Cookie: ""   # 放行后删除 Cookie：预览 cookie 只到 forwardAuth、绝不透传上游（B2 实测验证）
+          Cookie: ""   # after allow, delete Cookie: preview cookie reaches only forwardAuth, never passed through to upstream (B2 measured verification)
     internal-allow:
       ipAllowList:
-        # 从 fde_networks 精确派生：state ∈ {allocated,active} 的每个 subnet 一条（topology.md §5.1）。
-        # 示例（若 fde_networks 现有 10.200.1.0/29 与 10.201.7.0/28 两块）：
+        # derived precisely from fde_networks: one entry per subnet whose state in {allocated,active} (topology.md §5.1).
+        # example (if fde_networks currently has the two blocks 10.200.1.0/29 and 10.201.7.0/28):
         sourceRange: ["10.200.1.0/29", "10.201.7.0/28"]
-        # ⚠️ 池范围 ≠ 放行范围：10.200.0.0/16 / 10.201.0.0/16 仅是取值池，禁止直接写入 sourceRange
-        # 不配置 ipStrategy.depth / ipStrategy.excludedIPs：默认按 request remote address 判定（不读 X-Forwarded-For）
+        # WARNING: pool range != allowed range: 10.200.0.0/16 / 10.201.0.0/16 are only value pools, forbidden to write directly into sourceRange
+        # do not configure ipStrategy.depth / ipStrategy.excludedIPs: default to judging by request remote address (does not read X-Forwarded-For)
     llm-key-alice:
       headers:
-        customRequestHeaders:                 # 覆盖容器自带的任何 Authorization（实测可覆盖伪造头）
-          Authorization: "Bearer <alice binding 的真实上游 api_key>"   # 2026-09-20 修订（issue #38）：不再有平台虚拟 key / X-FDE-Identity
+        customRequestHeaders:                 # override any Authorization shipped with the container (measured: forged headers can be overridden)
+          Authorization: "Bearer <alice binding 的真实上游 api_key>"   # 2026-09-20 revision (issue #38): there is no longer a platform virtual key / X-FDE-Identity
   services:
     portal:
       loadBalancer:
         servers: [{ url: "http://127.0.0.1:8080" }]
     fde-alice-4000:
       loadBalancer:
-        servers: [{ url: "http://10.200.1.2:4000" }]   # 容器 IP；重建漂移由 reconciler 重写（H-B 唯一技术债，topology.md §4-L8/§8）
+        servers: [{ url: "http://10.200.1.2:4000" }]   # container IP; drift on rebuild is rewritten by reconciler (H-B's only tech debt, topology.md §4-L8/§8)
     llm-provider-<id 前 8 位>:
       loadBalancer:
-        servers: [{ url: "<llm_providers.base_url，如 http://127.0.0.1:4000>" }]   # 2026-09-20 修订（issue #38）：per-provider 上游直发，不再共享 llm-hub
-        # responseForwarding.flushInterval 必须调小（≤100ms），否则 token 流被缓冲成整段（topology.md §6 第 5 条）
+        servers: [{ url: "<llm_providers.base_url，如 http://127.0.0.1:4000>" }]   # 2026-09-20 revision (issue #38): send directly to per-provider upstream, no longer share llm-hub
+        # responseForwarding.flushInterval must be set small (<=100ms), otherwise the token stream is buffered into one chunk (topology.md §6 item 5)
 ```
 
 > **预览链路 Cookie 边界（B2，已用 `traefik:v3` + `traefik/whoami` 实跑验证）**：`fde-auth` 的 `authRequestHeaders` 是**最小 allowlist**——forwardAuth 只收到 `X-Forwarded-*`（Host/Uri/Method/Proto）与 `Cookie`（预览凭证 `__Host-fde_preview`；portal session cookie 为 host-only、到不了预览 host）。放行后 `strip-cookie` 中间件**删除 `Cookie`**，保证预览上游（dev server）收到的请求头里**没有 `Cookie`**（whoami 回显：上游无 `Cookie` 头）。**方法覆盖（#263 复测补实，2026-10-13）**：剥除对 **GET/POST/PUT/PATCH/DELETE 全方法一致**（同版本 `traefik:v3.7.13` 干净试验台 + 现网 echo 双方法复测），B2 承诺成立；曾疑似的「只对读方法生效」不可复现，已证伪关单。应用自己的会话凭证因此**不得依赖 Cookie**，要走 `Authorization: Bearer`（告知面见 `~/AGENTS.md` 预览访问节第 7 条 / #262）。**302 阶段**：forwardAuth 返回 `302 + Set-Cookie + Location` 时，Traefik 把该响应**原样透传给浏览器**（不剥离 `Set-Cookie`、不缓存）；`Location` 必须用**绝对 URL**（portal §2.7 第 6 步已如此，相对路径会被 Traefik 改写成相对 forwardAuth 地址）。
