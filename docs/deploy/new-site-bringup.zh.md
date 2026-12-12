@@ -256,10 +256,12 @@ curl -s -o /dev/null -w '%{http_code}\n' -k --resolve admin.<base>:<admin-port>:
 bootstrap admin。写形态，不写具体用户名。**今天这个账号像浏览器那样认证**：`POST /api/auth/login`，
 然后吃会话 cookie。签发 / 列表 / 吊销 token 那几个端点在服务里是**关着的**
 （`portal/src/http.js:102`，`TOKEN_ROUTES_ENABLED`），所以没有任何路由能发给你一枚 API token，也没有任何
-CLI 子命令能签一枚——所以上面那个会话登录才是已文档化的形状。**Bearer 那道缝本身仍然有效：**一个带
-有效且未吊销 token 的 `Authorization: Bearer` 请求能认证通过，并拿到 `X-Auth-Method: api_token`
-（`portal/src/http.js:6008-6019`，由 `portal/test/api-tokens.test.js:284` 钉住），所以存量 token 不是死凭据
-——只是今天没法经 API 新建它。自动化持有的那份凭据不进仓库，权限 `600`。
+CLI 子命令能签一枚——所以上面那个会话登录才是已文档化的形状。**Bearer 那道缝本身仍然有效：**一个带有效且未吊销 token、**且不与会话 cookie 同现**的
+`Authorization: Bearer` 请求能认证通过，并拿到 `X-Auth-Method: api_token`
+（`portal/src/http.js:6008-6019`，由 `portal/test/api-tokens.test.js:284` 钉住）——同一个请求上两种凭证
+二选一：cookie **与** Bearer 同现会被拒为 `400` `ambiguous_credential`
+（`portal/src/http.js:5997-6000`，由 `portal/test/api-tokens.test.js:276` 钉住）。所以存量 token
+不是死凭据——只是今天没法经 API 新建它。自动化持有的那份凭据不进仓库，权限 `600`。
 
 ## 7. 建第一个用户工作容器
 

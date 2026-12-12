@@ -290,9 +290,11 @@ cookie. The token mint / list / revoke endpoints are switched off in the service
 (`portal/src/http.js:102`, `TOKEN_ROUTES_ENABLED`), so there is no route that hands out an API token, and
 no CLI subcommand mints one either — that is why the session login above is the documented shape.
 **The bearer seam itself still works:** a request carrying a valid, non-revoked token in
-`Authorization: Bearer` authenticates and gets `X-Auth-Method: api_token`
-(`portal/src/http.js:6008-6019`, pinned by `portal/test/api-tokens.test.js:284`), so an existing token is
-not a dead credential — it just cannot be created through the API today. Keep whatever credential the
+`Authorization: Bearer`, **and no session cookie**, authenticates and gets `X-Auth-Method: api_token`
+(`portal/src/http.js:6008-6019`, pinned by `portal/test/api-tokens.test.js:284`) — the two credentials are
+mutually exclusive on one request: cookie **and** Bearer together are rejected with `400`
+`ambiguous_credential` (`portal/src/http.js:5997-6000`, pinned by `portal/test/api-tokens.test.js:276`). So
+an existing token is not a dead credential — it just cannot be created through the API today. Keep whatever credential the
 automation holds out of the repository, at mode `600`.
 
 ## 7. Create the first user work container
