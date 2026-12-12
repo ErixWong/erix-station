@@ -719,7 +719,7 @@ The cookie value is an **opaque session token** (no `sub`, no structure): the se
 
 ### 2.6 `GET /api/me`
 
-响应 `200`：
+Response `200`:
 
 ```json
 {
@@ -737,16 +737,16 @@ The cookie value is an **opaque session token** (no `sub`, no structure): the se
 }
 ```
 
-| 字段 | 说明 |
+| Field | Description |
 |---|---|
-| `role` | `fde` \| `admin`。**平台本地指派**（管理台 / `bootstrap-admin`）；OIDC 只做认证、不从 claim 同步（裁决 2026-11-30，规格 §7.1，⚠️ 待决策者确认） |
-| `fde_name` | 该用户的 FDE 标识（= 容器名 `fde-<name>` 的 `<name>`、预览域名首段），无容器时为 `null` |
-| `auth_source` | `local` \| `oidc`（P1 恒为 `local`） |
-| `must_change_password`（#255，纯 additive）| 当前会话是否**受限**（与 §2.2 登录响应的 `password_change_required` 同源同值，只是载体不同）。本端点在 §2.11a 的放行清单里，因此它是 **SPA 刷新后重建改密屏的唯一数据源**——挡住它，前端就只能看到一片 403 而不知道该把用户送去哪儿 |
-| `file_upload_enabled`（#472 片 A，纯 additive）| 该用户能不能用上传端点（`users.file_upload_enabled`，迁移 `0029`，`NOT NULL DEFAULT false`；**上传端点本体是片 B**，届时落在 §4.14）。服务端恒给**布尔**（库里给 `'f'` / `NULL` 等形状也收成 `false`），前端判据一律 `=== true`。**它只在这个 user DTO 里**，不在登录响应顶层（顶层那个位置是 `mail_otp_enabled`，属宿主判定输入）|
-| `locale`（#828 P1，纯 additive）| 该用户的**账号级语言偏好**（`users.locale`，迁移 `0048`，`VARCHAR(8)`，**可空**）。`null` = 未设过 = **跟随浏览器**（不是第三个哨兵值）；非空只收 `zh-CN` / `en`。**登录响应与 `GET /api/me` 都带这一位**（四条 user DTO 路径共用 `toSessionUser`，见下段）；前端登录后拿到非 `null` 就写 cookie + `localStorage`（下次登录不用重选）。**浏览器路径**服务端不拿它定语言（仍按 cookie → `Accept-Language` → `zh-CN`）；**例外**是内部通道（`/api/internal/*`，#853）：那边没有 cookie 罐子、runner 也不发语言头，语言取自容器属主的 `users.locale`|
+| `role` | `fde` \| `admin`. **Assigned locally by the platform** (admin console / `bootstrap-admin`); OIDC only authenticates and does not sync it from claims (ruling 2026-11-30, spec §7.1, ⚠️ awaiting the decision-maker's confirmation) |
+| `fde_name` | that user's FDE identifier (= the `<name>` of the container name `fde-<name>`, the first label of the preview domain); `null` when there is no container |
+| `auth_source` | `local` \| `oidc` (P1 is always `local`) |
+| `must_change_password` (#255, purely additive) | Whether the current session is **restricted** (same source and same value as `password_change_required` in the §2.2 login response, only the carrier differs). This endpoint is in §2.11a's allowlist, so it is **the single data source for rebuilding the change-passphrase screen after an SPA refresh** —— block it, and the frontend sees nothing but a wall of 403s without knowing where to send the user |
+| `file_upload_enabled` (#472 slice A, purely additive) | Whether this user may use the upload endpoints (`users.file_upload_enabled`, migration `0029`, `NOT NULL DEFAULT false`; **the upload endpoints themselves are slice B**, which lands in §4.14 then). The server side always hands out a **boolean** (shapes such as `'f'` / `NULL` in the database collapse to `false` too), and the frontend criterion is uniformly `=== true`. **It lives only inside this user DTO**, not at the top level of the login response (that top-level slot is `mail_otp_enabled`, an input to the host decision)|
+| `locale` (#828 P1, purely additive) | that user's **account-level language preference** (`users.locale`, migration `0048`, `VARCHAR(8)`, **nullable**). `null` = never set = **follow the browser** (not a third sentinel value); when non-empty only `zh-CN` / `en` are accepted. **Both the login response and `GET /api/me` carry this bit** (the four user DTO paths share `toSessionUser`, see the paragraph below); after login the frontend writes cookie + `localStorage` as soon as it gets a non-`null` value (no re-selection needed at the next login). On the **browser path** the server side does not use it to decide the language (still cookie → `Accept-Language` → `zh-CN`); the **exception** is the internal channel (`/api/internal/*`, #853): there is no cookie jar there and the runner sends no language header either, so the language is taken from the container owner's `users.locale`|
 
-**四条 user DTO 路径键集一致（#472 片 A，不是巧合而是约定）**：`POST /api/auth/login`（口令直通）、`POST /api/auth/login/totp`、邮箱码第二步、以及本端点，四处下发的 `user` 对象由**同一个构造函数**产出（`portal/src/auth.js` 的 `toSessionUser`）。原因：SPA 的 `login()` / `submitEmailCode()` 把**登录响应里的 `user`** 直接存进 store，且**不重拉 `/api/me`** ⇒ 只给本端点补字段会让新键在「刚登录的那整个会话」里不存在（按钮不出现，直到整页刷新）。唯一允许的额外键是本端点的 `must_change_password`（**会话态**，不属用户态），由 §2.11a 的受限会话门消费。
+**The four user DTO paths have identical key sets (#472 slice A, not a coincidence but a convention)**: `POST /api/auth/login` (passphrase pass-through), `POST /api/auth/login/totp`, the second step of the email code, and this endpoint; the `user` objects handed out by the four places are produced by **one and the same constructor** (`toSessionUser` in `portal/src/auth.js`). Reason: the SPA's `login()` / `submitEmailCode()` store **the `user` from the login response** straight into the store and **do not re-fetch `/api/me`** ⇒ adding fields only to this endpoint would leave the new key absent during "that whole just-logged-in session" (the button does not appear until a full page reload). The only extra key that is allowed is this endpoint's `must_change_password` (**session state**, not user state), consumed by §2.11a's restricted-session gate.
 
 ### 2.6b `PATCH /api/me/locale`（#828 P1：本人改账号级语言偏好）
 
