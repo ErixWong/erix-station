@@ -365,28 +365,28 @@ export function createMcpTool({ pool, log })
 ### 6.4 The lifecycle state machine (per server)
 
 ```
-idle ──list/call 需要元数据或调用──▶ starting ──握手成功──▶ ready
-  ▲                                      │失败(1 次重试)      │
-  └──── idle（run 内复用；close 由 run 收尾统一做） ◀── error ──┘
+idle ──list/call needs metadata or a call──▶ starting ──handshake succeeded──▶ ready
+  ▲                                      │failure (1 retry)      │
+  └──── idle (reused within the run; close is done uniformly at run teardown) ◀── error ──┘
 ```
 
-- `lifecycle='run'` 与 `'run-keep-alive'` 在 P1 **行为相同**（run 内都保活、run 结束都关）；
-  字段存在是为了 P2 的形态②不返工——**注释必须写明这一点**，别让下一个人以为是死配置
-  （与 `exposure` 不同：`exposure` 在 P1 有真实差异，见 §4.3）。
-- `error`：下一次需要时**重试连接一次**；同一 run 内连续失败 ≥3 次 ⇒ 熔断到 run 结束
-  （后续调用直接 `mcp_unreachable`，不再烧 30 s 超时）。
+- `lifecycle='run'` and `'run-keep-alive'` behave the **same** in P1 (both stay alive within the run, both close when the run ends);
+  the field exists so P2 form ② needs no rework ——**the comment must state this explicitly**, don't let the next person think it's dead config
+  (unlike `exposure`: `exposure` has a real difference in P1, see §4.3).
+- `error`: the next time it is needed, **retry the connection once**; ≥3 consecutive failures within the same run ⇒ fuse to the end of the run
+  (subsequent calls return `mcp_unreachable` directly, no more burning 30 s timeouts).
 
-### 6.5 上下文注入（L3 扩展）
+### 6.5 Context injection (L3 extension)
 
-`runner/lib/capability-index.js` 增加与「平台技能」并列的一段：
+`runner/lib/capability-index.js` adds a section alongside "platform skills":
 
 ```
-## 平台 MCP 服务（能力市场）
-- github — GitHub 仓库与 PR 操作；工具 2 个；用法：mcp({action:"search"}) 找工具后 call
+## 平台 MCP 服务（能力市场） // gloss: Platform MCP services, the capability marketplace
+- github — GitHub 仓库与 PR 操作；工具 2 个；用法：mcp({action:"search"}) 找工具后 call // gloss: GitHub repo and PR operations; 2 tools; usage: find tools via the search action, then call
 ```
 
-- `direct` 的工具**不进这段**（它们已是独立工具，模型直接看得到）；`hidden` 永不出现。
-- 四条口径沿用：只来自原文 / 字节确定 / 失败降级 / **与 skills 共享 4 KiB**（§5.2）。
+- tools of `direct` **do not enter this section** (they are already standalone tools the model sees directly); `hidden` never appears.
+- the four rules carry over: only from source text / byte-deterministic / degrade on failure / **shares 4 KiB with skills** (§5.2).
 
 ### 6.6 元数据回填（让 `search` 在 server 挂掉时仍可用）
 
