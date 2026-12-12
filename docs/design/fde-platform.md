@@ -357,31 +357,31 @@ Two **identity guardrails** (issue #648):
 
 **Account-creation execution (issue #111 A; the LLM binding updated per issue #146)**: when the admin console creates an FDE, email, `fde_name`, an enabled Git host, plus a provider from the LiteLLM catalog and at least one enabled primary model that supports tool-calling are mandatory. When the catalog is unreachable (the LiteLLM profile is not enabled or is failing) it fails closed and refuses to create the user. The user, the model selection (stored in the `fde_onboarding.steps` JSONB), the Git host binding and the queue record are written within the same DB transaction. The portal background runs provision, user-space materialize and `llm-binding` in sequence and persists step status; a failed LLM key creation only records that step as `failed` and does not block the account itself, while the overall terminal state still follows the Git credential status, taking `done` / `awaiting_credential`. **In `per_fde_pat` mode the credential has not been dropped at account-creation time and the user sits in `awaiting_credential`, yet materialization still takes effect as usual (see [`user-space.md`](user-space.md) §8.1) — platform files are never missing because a credential is still pending**; when an admin/FDE drops the credential and flips the status back to `active`, the portal enqueues one extra materialize revision within the same transaction (issue #183). **The same definition of "live" status also applies to container reconciliation (issue #185)**: an `awaiting_credential` FDE is still inside the reconciler's "should have a container" expected set — when deleting/replacing a Git credential flips the status to `awaiting_credential`, the existing container **must not** be judged an orphan and deleted and recreated (a running run is not killed); `disabled` is still excluded (after offboarding the container is cleaned up as usual). An admin can retry that individual step with onboarding retry; if a binding already exists (for example the admin configured one by hand first), the account-creation step is skipped and does not overwrite. Failures in other steps are still retried explicitly by an admin, and completed steps are skipped.
 
-### 7.3 offboarding（issue #110，已实现；政策定稿见 issue #160）
+### 7.3 offboarding (issue #110, implemented; the final policy is in issue #160)
 
-> **政策（决策者拍板）：下线 = 只停用，不删号。** `users` 行与全部关联 DB 记录**永久保留**（审计要求至少保留 10 年）；workspace **默认不自动清理**；上游 Git 账号通过 `prohibit_login` 吊销访问而**不删上游账号**。
+> **Policy (ruled by the decision-maker): decommission = disable only, never delete the account.** The `users` row and all associated DB records are **retained permanently** (audit requires at least 10 years of retention); a workspace is **not auto-cleaned by default**; upstream Git accounts have access revoked via `prohibit_login` and the **upstream account is not deleted**.
 
 ```
-立即停用账号/失效登录会话并停止活动 run
-→ 停容器 + 吊销 runner token + 吊销 LLM 虚拟 key + 删除 Git 凭据与 CLI 配置
-→ 吊销上游 Git 账号访问（minted 账号置 prohibit_login=true；per_fde_pat 用户自管凭据不触碰，GitLab 暂缓）
-→ 释放网络、端口与路由（并撤销该 FDE 全部 allocation 上**仍 `active`** 的预览凭证：按 allocation id 无条件幂等撤，`used` 保留原状——#252，portal.md §2.8）
-→ （仅当显式配置保留期时）记录 workspace 到期时间 —— 删除只发生在运维显式开启后的 workspace 目录
+Immediately disable the account / invalidate login sessions and stop active runs
+→ stop the container + revoke the runner token + revoke the LLM virtual key + delete the Git credentials and CLI config
+→ revoke upstream Git account access (minted accounts get prohibit_login=true; self-managed credentials of per_fde_pat users are untouched, GitLab deferred)
+→ release the network, ports and routes (and revoke the preview grant credentials that are **still `active`** on all allocations of that FDE: revoked unconditionally and idempotently by allocation id, `used` left as is — #252, portal.md §2.8)
+→ (only when a retention period is explicitly configured) record the workspace expiry time — deletion only happens in workspace directories once ops has explicitly enabled it
 ```
 
-八个幂等步骤（`portal/src/offboarding.js` 的 `STEPS`）：`disable-user` / `stop-container` / `revoke-runner-token` / `revoke-llm-key` / `delete-git-credential` / `revoke-git-account-access` / `release-network-routes` / `schedule-workspace-purge`。
+Eight idempotent steps (`STEPS` in `portal/src/offboarding.js`): `disable-user` / `stop-container` / `revoke-runner-token` / `revoke-llm-key` / `delete-git-credential` / `revoke-git-account-access` / `release-network-routes` / `schedule-workspace-purge`.
 
-管理台 `DELETE /api/admin/users/:id` **任何情况下都不删除 `users` 行**：事务内立即设 `status='disabled'` + `disabled_at`、清 `login_sessions`/`login_pending`/`api_tokens`、撤销 `preview_grants`（只撤 `state='active'`，`used` 保留原状，#252）；有 FDE 资源或 workspace 存在的返回 `202` 并持久化 offboarding 队列，否则返回 `204`（同样只是停用）。worker 按步骤幂等执行，失败可由管理员重试，账号保持 disabled。
+The admin console's `DELETE /api/admin/users/:id` **never deletes the `users` row under any circumstance**: inside the transaction it immediately sets `status='disabled'` + `disabled_at`, clears `login_sessions`/`login_pending`/`api_tokens`, and revokes `preview_grants` (only `state='active'` is revoked, `used` left as is, #252); if FDE resources or a workspace exist it returns `202` and persists the offboarding queue, otherwise it returns `204` (likewise only a disable). The worker executes step by step idempotently, failures can be retried by an admin, and the account stays disabled.
 
-`ERIX_WORKSPACE_RETENTION_DAYS` 默认 **`0`（永不自动清理）**，此时 `workspace_purge_after` 恒为 `NULL`；显式正数才记录到期时间。到期 sweep 只处理 `fde_offboarding.state='done'` 的记录，先用真实路径守护删除 `/srv/erix/users/<fde_name>`，**不删除任何 DB 行**——用户、Git 绑定、offboarding 记录与审计全部保留。
+`ERIX_WORKSPACE_RETENTION_DAYS` defaults to **`0` (never auto-clean)**, in which case `workspace_purge_after` is always `NULL`; only an explicit positive number records an expiry time. The expiry sweep only handles records with `fde_offboarding.state='done'`, first guards the deletion of `/srv/erix/users/<fde_name>` with the real path, and **deletes no DB rows at all** — users, Git bindings, offboarding records and audit are all retained.
 
-**重新雇用同名 FDE**（issue #161）：复用原 disabled 行而非新建，两次雇佣沿用同一用户 ID 与审计/历史；保留策略与重雇细节见 [`user-space.md`](user-space.md) 的「Offboarding 与保留策略」「重新激活」两段。
+**Re-hiring an FDE with the same name** (issue #161): the original disabled row is reused rather than creating a new one, and the two employments carry over the same user ID and audit/history; for the retention policy and rehire details see the "Offboarding and retention policy" and "Reactivation" sections of [`user-space.md`](user-space.md).
 
-并配一个**定时与 IdP 对账**的任务（拉 IdP 用户列表 → 比对 → 停用；issue #135，SSO 范围，尚未实现）。SSO 侧停用 ≠ 本平台停用——**onboarding 和 offboarding 是同一 workflow 的两端，只做前者是内部平台最常见的腐烂方式**。
+and it comes with a **scheduled reconciliation with the IdP** task (pull the IdP user list → compare → disable; issue #135, SSO scope, not yet implemented). Being disabled on the SSO side ≠ disabled on this platform — **onboarding and offboarding are the two ends of the same workflow, and doing only the former is the most common way an internal platform rots**.
 
 ---
 
-## 8. 端口分配模型
+## 8. Port allocation model
 
 ### 8.1 DB 是真相，JSON 是派生视图
 
