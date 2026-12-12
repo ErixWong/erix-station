@@ -1,5 +1,7 @@
 # Portal API 契约
 
+> **Language:** English · [简体中文](portal.zh.md)
+
 > 状态：**契约基线（供前端/后端/mock 并行开发）**
 > 依据：[`../design/fde-platform.md`](../design/fde-platform.md)（规格，下称「规格 §x」）、[`../design/principles.md`](../design/principles.md)（原理）、[`../env.md`](../env.md)（环境事实，下称「env §x」）。
 >
