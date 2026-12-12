@@ -154,21 +154,21 @@ FDE container (publishes no port at all; attaches only to its own `fde-<name>` `
 
 ---
 
-## 3. 职责表：agentd vs worker vs portal
+## 3. Responsibility table: agentd vs worker vs portal
 
-| 维度 | station-agentd | station-runner（worker） | station-portal |
+| Dimension | station-agentd | station-runner (worker) | station-portal |
 |---|---|---|---|
-| **凭据** | 唯一持 per-container token（env `ERIX_STATION_TOKEN`） | **无任何平台凭据**（fork 时 env 剔除 token） | 持 DB 凭据；校验 token |
-| **UID / 权限** | 独立 UID（唯一持 token 的进程）；最小 capability，不授 `CAP_SYS_PTRACE` | **不同 UID**（fork 时切 UID + 剔除 token）；无特权能力 | 宿主侧进程，不进入容器（无容器 UID 语义） |
-| **网络** | 唯一出站：→ portal（SSE + POST，经 Traefik host:443）；不监听任何对外端口 | **无任何平台网络 IO**；只经 IPC 与 agentd 通讯；LLM 请求经 worker 内 provider 发 `llm.<base>`（占位 key，真 key 由 Traefik 注入，规格 §11） | 监听 `:8080`（仅宿主回环 `127.0.0.1:8080`）；internal 端点经 Traefik 回环到 portal |
-| **DB** | 不直连（无凭据） | 不直连 | **唯一业务写方**（D1'） |
-| **任务** | claim 长轮询领任务；lease 续期（随心跳）；准备工作（项目目录）；认领失败 release；**run 终态产物捕获上传（U13，issue #64，§6.6）** | 跑 `runToolLoop`；组装引擎参数（provider/tools/store/task） | 入队（`run_queue`）；租约判定与 re-claim；状态收敛 |
-| **事件** | 批量（250ms/2KB）、重试、顺序保证、spool 兜底 | 引擎回调 → IPC 即发（不批量） | 分配 seq、写 `run_events`、SSE 广播 |
-| **transcript**（~~/checkpoint~~ 已退役，#640） | store_request 的无状态转发（加 Authorization） | `TranscriptStore` HTTP adapter（IPC 版）的调用方 | 端点落 `transcript_rounds`（快照表随 #640 撤，见 §9.1 注与 §9.2） |
-| **审批** | 中转：worker await ↔ portal 审批单；SSE 快通道 + 轮询兜底；10min 超时拒绝 | 在 `executeTool` 包装层发起并 await；收到拒绝则返回 tool_result「被拒绝」 | 审批单 CRUD、决定写库、SSE 下发 |
-| **停止** | SSE `stop_request` / 心跳兜底 → IPC `abort` | `AbortController.abort()` → 引擎收敛 `aborted`（`src/loop.js:712-717`） | 写 `cancel_requested_at`；发 SSE；心跳响应兜底 |
-| **进程** | fork/kill worker；孤儿清理 | 单 run 生命周期 | Docker API 管容器 |
-| **明确不做** | 不执行工具、不碰 LLM、不解析 transcript 内容 | 不持凭据、不直连 portal/DB、不管理端口 | 不跑 agent、不执行工具、不自写 LLM 代理（规格 §4） |
+| **Credentials** | sole holder of the per-container token (env `ERIX_STATION_TOKEN`) | **no platform credentials at all** (the token is stripped from env at fork time) | holds DB credentials; validates the token |
+| **UID / privileges** | its own UID (the only process that holds the token); least capability, `CAP_SYS_PTRACE` is not granted | **a different UID** (UID switch at fork time + token stripped); no privileged capabilities | a host-side process that never enters the container (no container UID semantics) |
+| **Network** | sole outbound: → portal (SSE + POST, via Traefik host:443); does not listen on any outward-facing port | **no platform network IO whatsoever**; communicates with agentd only over IPC; LLM requests are sent by the provider inside the worker to `llm.<base>` (placeholder key, the real key is injected by Traefik, spec §11) | listens on `:8080` (host loopback only, `127.0.0.1:8080`); internal endpoints loop back to portal via Traefik |
+| **DB** | no direct connection (no credentials) | no direct connection | **the only business writer** (D1') |
+| **Tasks** | long-poll claim to pick up tasks; lease renewal (rides the heartbeat); preparation work (project directory); release on claim failure; **captures and uploads artifacts at run terminal state (U13, issue #64, §6.6)** | runs `runToolLoop`; assembles engine parameters (provider/tools/store/task) | enqueues (`run_queue`); lease adjudication and re-claim; state convergence |
+| **Events** | batching (250ms/2KB), retries, ordering guarantees, spool backstop | engine callback → sent immediately over IPC (no batching) | assigns seq, writes `run_events`, broadcasts over SSE |
+| **transcript** (~~/checkpoint~~ retired, #640) | stateless forwarding of store_request (adds Authorization) | the caller of the `TranscriptStore` HTTP adapter (the IPC variant) | the endpoint persists into `transcript_rounds` (the snapshot table was withdrawn along with #640, see the note in §9.1 and §9.2) |
+| **Approvals** | relay: worker await ↔ portal approval ticket; SSE fast lane + polling backstop; rejected after a 10min timeout | initiates and awaits inside the `executeTool` wrapper; on a rejection it returns a tool_result saying "rejected" | approval-ticket CRUD, writes the decision to the DB, delivers over SSE |
+| **Stop** | SSE `stop_request` / heartbeat backstop → IPC `abort` | `AbortController.abort()` → the engine converges to `aborted` (`src/loop.js:712-717`) | writes `cancel_requested_at`; emits SSE; the heartbeat response is the backstop |
+| **Processes** | forks/kills workers; orphan cleanup | a single run's lifecycle | manages containers via the Docker API |
+| **Explicitly does not** | does not execute tools, does not touch the LLM, does not parse transcript content | holds no credentials, no direct connection to portal/DB, does not manage ports | does not run agents, does not execute tools, does not write its own LLM proxy (spec §4) |
 
 ---
 
