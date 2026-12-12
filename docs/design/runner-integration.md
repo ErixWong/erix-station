@@ -866,17 +866,17 @@ FDE browser        portal                agentd               worker (inside exe
 
 ---
 
-## 14. 可观测与日志
+## 14. Observability and logging
 
-| 项 | 位置 / 形式 |
+| Item | Location / form |
 |---|---|
-| agentd 日志 | stdout → `docker logs fde-<name>`（json-file driver）；关键生命周期单行 JSON（`{ts, level, msg, run_id?}`） |
-| worker 日志 | stdout/stderr 经 IPC `log` 消息 → agentd 加 `run_id` 前缀统一输出（避免多 run 交错不可读） |
-| 关键事件（必打） | 容器启动/token 校验通过、SSE 连接建立/断开/重连、claim 成功/超时、项目目录准备、worker fork/exit（码）、事件批发送（条数/重试次数）、spool 启用/清排、审批发起/决定/超时、abort 收发、run 收敛上报 |
-| 平台侧真相 | 事件/工具调用/judge/审批/用量/审计全在 DB（原理三），看板直接查库（规格 §14） |
-| 排障入口 | ① `docker logs fde-<name>` 看 agentd；② `runs.error` + `run_events` 尾段看 run 死因；③ `containers.last_heartbeat` 看活性；④ `run_queue` 看租约/attempts |
+| agentd logs | stdout → `docker logs fde-<name>` (json-file driver); key lifecycle events as single-line JSON (`{ts, level, msg, run_id?}`) |
+| worker logs | stdout/stderr passed through IPC `log` messages → agentd prepends a `run_id` prefix and emits them uniformly (avoiding multi-run interleaving that is unreadable) |
+| Key events (must log) | container start / token check passed, SSE connect / disconnect / reconnect, claim success / timeout, project directory prepared, worker fork/exit (code), event batch sent (count / retry count), spool enabled / drained, approval issued / decided / timeout, abort send / receive, run convergence reported |
+| Platform-side source of truth | events / tool calls / judge / approvals / usage / audit all live in the DB (principle three), the dashboard queries the DB directly (spec §14) |
+| Troubleshooting entry points | ① `docker logs fde-<name>` for agentd; ② `runs.error` + the tail of `run_events` for the run's cause of death; ③ `containers.last_heartbeat` for liveness; ④ `run_queue` for lease/attempts |
 
-> 与 D6（`docs/ops/runbook.md`，docs/README.md 待补齐清单）的引用点：runbook 的「任务卡住」排查 = 本文 §12 矩阵逐行对照；「容器起不来」= §2 进程模型；日志位置以本节为准。
+> Cross-reference points with D6 (`docs/ops/runbook.md`, the to-be-filled list in docs/README.md): the runbook's "task stuck" troubleshooting = line-by-line against the matrix in §12 of this document; "container will not start" = §2 process model; log locations are governed by this section.
 
 ---
 
