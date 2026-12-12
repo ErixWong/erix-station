@@ -158,31 +158,31 @@ The dev server inside the container **still listens** on ports (4000+), it is ju
 
 ---
 
-## 6. 访问控制与认证
+## 6. Access control and authentication
 
-### 6.1 「只有本人可见」= 两件事同时成立
+### 6.1 "visible only to its owner" = two things holding at the same time
 
-| 层 | 机制 | 挡住的攻击 |
+| Layer | Mechanism | Attacks it blocks |
 |---|---|---|
-| ① **网络拓扑** | 每 FDE 独立 `/29`；dev 端口不 publish；Traefik 在 host 网络、零接入即可达所有容器（H-B，§5） | 其他 FDE 的容器直连；内网/公网直连宿主机端口 |
-| ② **门口授权** | Traefik forwardAuth：按 token 哈希查 `preview_grants`（预览凭证）解析 `user_id`，再与 hostname 对应 allocation 的 `fde_id` 及 `exposure` 比对（owner 本人或显式 admin 例外，见 portal.md §2.7 第 5 步；**不解析 cookie `sub`**；portal 自身会话校验才查 `login_sessions`，同为哈希口径；细节见 [portal.md](../api/portal.md) §2.7 / [topology.md](topology.md) §5.2） | 同在 VPN 的其他人、会话被钓鱼、链接被转发 |
+| ① **Network topology** | a dedicated `/29` per FDE; dev ports not published; Traefik on the host network reaches every container with zero attachment (H-B, §5) | other FDEs' containers connecting directly; direct connections from the internal network / the public internet to host ports |
+| ② **Front-door authorization** | Traefik forwardAuth: looks up `preview_grants` (the preview grant credentials) by token hash to resolve `user_id`, then compares it against the `fde_id` and the `exposure` of the allocation the hostname maps to (the owner in person or an explicit admin are exceptions, see portal.md §2.7 step 5; **the cookie `sub` is not resolved**; `login_sessions` is consulted only for the portal's own session check, also by hash; details in [portal.md](../api/portal.md) §2.7 / [topology.md](topology.md) §5.2) | other people on the same VPN, a phished session, a forwarded link |
 
-**只有①没②**：任何能连 ingress 的人都能看 → 需求不达成。
-**只有②没①**：一句 `curl 172.x.x.x:4000` 绕过门 → 更糟（有防护的错觉）。
+**① without ②**: anyone who can reach ingress can see it → the requirement is not met.
+**② without ①**: one `curl 172.x.x.x:4000` bypasses the door → worse (the illusion of protection).
 
-> **核心原则：认证放在边缘，应用自身不感知。** dev server 不做任何改造；容器内的 agent 用 `127.0.0.1` 访问自己的服务，完全不受影响。
+> **Core principle: authentication sits at the edge, and the application itself is unaware of it.** The dev server gets no modification at all; the agent inside the container reaches its own services over `127.0.0.1`, completely unaffected.
 
-### 6.2 为什么不用 IP 白名单 / basic auth 作主机制
+### 6.2 Why not IP allowlists / basic auth as the primary mechanism
 
-- **IP allowlist**：VPN 池与 DHCP 会变；**公司出口 NAT 会把所有人塌缩成同一源 IP**（要么宽到人人可看，要么严到自己进不去）；多设备/手机/客户现场失效。→ 正确用法是「整个平台只在 VPN 内网可达」这一层。
-- **basic auth**：浏览器按 host+realm 自动重发凭据（共享浏览器/录屏泄漏面）；每子域弹密码；静态密钥轮换与离职要逐容器改；无法表达分级可见性；无访问审计；不复用 SSO。→ 只作**兜底**（forwardAuth 挂掉时 deny-all）或内部非浏览器客户端使用。
+- **IP allowlist**: VPN pools and DHCP change; **the company's egress NAT collapses everyone into the same source IP** (either loose enough that everyone can see it, or strict enough that you cannot even get in); it fails on multiple devices, phones, customer sites. → the right layer to use it at is "the whole platform is reachable only inside the VPN internal network".
+- **basic auth**: the browser resends credentials automatically per host+realm (a leak surface on shared browsers / screen recordings); a password prompt per subdomain; static key rotation and departures mean editing container by container; it cannot express graded visibility; no access auditing; SSO is not reused. → use it only as **a fallback** (deny-all when forwardAuth is down) or for internal non-browser clients.
 
-### 6.3 域名与 cookie（必踩的两个坑）
+### 6.3 Domains and cookies (the two traps you will certainly hit)
 
-| 坑 | 解法 |
+| Trap | The fix |
 |---|---|
-| **SameSite 打死 iframe**：portal 在 `station.a.com`、预览在 `b.com` → cross-site → iframe 里 cookie 不发送，预览显示登录页 | **把 FDE 页面放在与 portal 同一 registrable domain 下**：portal = `station.<base>`，预览 = `alice-p-4000.fde.<base>`。同 site → `SameSite=Lax` 在 iframe 内正常发送。⚠️ **P1 预览凭证不再是 portal session cookie**：portal 签发一次性 ticket，forwardAuth 换取**预览 host 的 host-only 预览 cookie**（portal session cookie 为 host-only、绝不发到预览域）——同 registrable domain 布局仍保留，是为让「预览 host 自己的 cookie」在 iframe 内为 same-site；细节见 [portal.md](../api/portal.md) §2.5/§2.7/§2.8 |
-| CSP / 缓存 / Referer 泄漏 | `Content-Security-Policy: frame-ancestors https://station.<base>`；`Cache-Control: private, no-store`；`Referrer-Policy: no-referrer` |
+| **SameSite kills the iframe**: the portal is on `station.a.com`, the preview on `b.com` → cross-site → inside the iframe the cookie is not sent, and the preview shows the login page | **Put the FDE pages under the same registrable domain as the portal**: portal = `station.<base>`, preview = `alice-p-4000.fde.<base>`. Same site → `SameSite=Lax` sends normally inside the iframe. ⚠️ **the P1 preview grant credential is no longer the portal session cookie**: the portal issues a one-time ticket, and forwardAuth exchanges it for **a host-only preview cookie on the preview host** (the portal session cookie is host-only and is never sent to the preview domain) — the same registrable domain layout is kept so that "the preview host's own cookie" is same-site inside the iframe; details in [portal.md](../api/portal.md) §2.5/§2.7/§2.8 |
+| CSP / caching / Referer leaks | `Content-Security-Policy: frame-ancestors https://station.<base>`; `Cache-Control: private, no-store`; `Referrer-Policy: no-referrer` |
 
 ### 6.4 Traefik 骨架（H-B，决策者 2026-09 定稿，issue #5）
 
