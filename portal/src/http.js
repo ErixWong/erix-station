@@ -1176,7 +1176,9 @@ export function createServer({
         return;
       }
       if (err instanceof LlmGatewayError) {
-        sendJson(res, err.status, errorBody('llm_gateway_error', pickMessage(err, locale)));
+        // issue #1086 必修③：`err.details`（只可能来自上游失败，内容已经过 safeMessage 脱敏）透到
+        // 错误体；`details` 为 undefined 时 `errorBody` 不写这个键 ⇒ 其余抛点的错误体键集合一字不变。
+        sendJson(res, err.status, errorBody('llm_gateway_error', pickMessage(err, locale), false, err.details));
         return;
       }
       if (err instanceof gitCredential.GitCredentialError) {
@@ -3108,7 +3110,10 @@ async function handleAdminApi(req, res, ctx, url) {
         throw new HttpError(err.httpStatus ?? 409, 'last_admin', String(err.message ?? err), { details: err.details, en: err.en });
       }
       // 对账循环仍在后台跑，失败不致命——把原因回给 admin（无敏感信息）。
-      throw new HttpError(500, 'provision_failed', String(err?.message ?? err));
+      // issue #1086 评审阻断项：这条兜底以前把 `err.en` 丢掉 ⇒ `onboardFde` 里那些**已带英文对**的
+      // 错误（`GitMintError` / provisioner / ipam / portalloc）在 `locale=en` 下只会出中文。
+      // message / code / status 一字不动，只按上面 `last_admin` 分支同样式补 `en` 透传。
+      throw new HttpError(500, 'provision_failed', String(err?.message ?? err), { en: err?.en });
     }
     // 成功侧审计：管理员建了一张 FDE 网络 + 一台容器（§2 必须审计的变更）。
     //   只在 onboardFde 成功返回后记——失败已在上面 catch 里 throw 出去（失败侧由 provisioner 记 fde.network_create_failed）。

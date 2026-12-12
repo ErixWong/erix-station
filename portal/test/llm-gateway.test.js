@@ -137,9 +137,14 @@ test('LiteLLM key-update errors preserve status and redact the supplied virtual 
       () => client.updateKey({ key: virtualKey, models: ['deepseek-flash'] }),
       (err) => err instanceof LlmGatewayError
         && err.status === 404
+        // issue #1086 必修③：对外文案 = 固定双语（上游回什么不再决定管理员看到什么语言），
+        // 脱敏后的上游细节只存 `details.upstream` 与 `upstreamMessage`（两者都不得含密钥）。
+        && err.message === 'LiteLLM 上游请求失败'
+        && err.en === 'LiteLLM upstream request failed'
         && !err.message.includes(virtualKey)
         && !err.upstreamMessage.includes(virtualKey)
-        && err.message.includes('[redacted]'),
+        && !err.details.upstream.includes(virtualKey)
+        && err.details.upstream.includes('[redacted]'),
     );
   } finally {
     await stub.close();
@@ -167,9 +172,13 @@ test('LiteLLM errors preserve status and redact master and upstream keys', async
       }),
       (err) => err instanceof LlmGatewayError
         && err.status === 422
+        && err.message === 'LiteLLM 上游请求失败'
+        && err.en === 'LiteLLM upstream request failed'
         && !err.message.includes(masterKey)
         && !err.message.includes(upstreamKey)
-        && err.message.includes('[redacted]'),
+        && !err.details.upstream.includes(masterKey)
+        && !err.details.upstream.includes(upstreamKey)
+        && err.details.upstream.includes('[redacted]'),
     );
     state.status = 401;
     await assert.rejects(
@@ -197,9 +206,11 @@ test('LiteLLM key-info errors redact the virtual key supplied in the query strin
       () => client.keyInfo(virtualKey),
       (err) => err instanceof LlmGatewayError
         && err.status === 401
+        && err.message === 'LiteLLM 上游请求失败'
         && !err.message.includes(virtualKey)
         && !err.upstreamMessage.includes(virtualKey)
-        && err.message.includes('[redacted]'),
+        && !err.details.upstream.includes(virtualKey)
+        && err.details.upstream.includes('[redacted]'),
     );
   } finally {
     await stub.close();
