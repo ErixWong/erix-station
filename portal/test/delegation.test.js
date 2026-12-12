@@ -310,7 +310,8 @@ test('B1 判据1 跨用户不可见：B 拿 A 的 sessionId ⇒ 404，且响应�
     );
     // 「不泄露存在性」的可执行形式：两条路的 message 一模一样（错误信封由 http.js 由 code/message 生成）
     assert.equal(crossUser.message, missing.message);
-    assert.equal(crossUser.message, 'session not found');
+    // #1031 第3片：这一路的 message 出自 `sessions.js#fetchSession`（本已改中文 + `en` 对）。
+    assert.equal(crossUser.message, '会话不存在');
     // 越权的人**不该**从错误码里读出「这个 session 存在」⇒ 归属 404 必须早于任何读盘
     assert.deepEqual(h.fsSpy.calls, []);
   } finally { h.cleanup(); }

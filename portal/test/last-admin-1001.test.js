@@ -405,7 +405,10 @@ test('#1001 ③ offboarding.disableUser：唯一 active admin 下线 ⇒ 步骤�
   const { pool, res, users } = await runOffboard([admin]);
   assert.equal(res.state, 'failed', `期望步骤失败，实际 ${res.state}`);
   assert.equal(res.step, 'disable-user');
-  assert.match(String(res.error), /last active administrator/);
+  // #1031 第 4 片：这条 last_admin 是**手搓错误对象**，message 已改中文原文、英文移到 `err.en`。
+  //   断言从「英文原文」改成「中文 + en 两条腿都在」（只钉中文会让「en 被删」静默通过）。
+  assert.match(String(res.error), /没有 active 管理员/);
+  assert.match(String(res.error), /销号/);
   assert.equal(users.find((u) => u.id === 'u-solo-admin').status, 'active', 'status 必须仍是 active');
   assertRowLockThenGuard(pool.calls, 'offboarding');
 });

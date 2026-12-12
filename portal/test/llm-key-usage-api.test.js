@@ -147,8 +147,9 @@ test('KU-API-1 admin GET 200，响应形如 { rows: [...] }（含 spend_scope �
     assert.equal(row.spend, 1.23, '按 token 命中 ⇒ spend 来自网关读数');
     assert.equal(row.spend_scope, 'period', 'key 有 budget_duration ⇒ scope=period');
     assert.deepEqual(Object.keys(row).sort(), [
-      'budget_duration', 'budget_period', 'budget_reset_at', 'budget_usd', 'fde_name', 'max_budget', 'remaining', 'spend', 'spend_scope',
-    ]);
+      'budget_duration', 'budget_period', 'budget_reset_at', 'budget_usd', 'fde_name', 'max_budget', 'model', 'remaining', 'spend', 'spend_scope',
+    ], '#1092：projectQuota 多一个 model 键（管理侧 key-usage 不显式传 ⇒ null）');
+    assert.equal(row.model, null, '管理侧 key-usage 不取 main_model_name ⇒ model 恒 null');
     assert.equal(s.pool.bindingQueryCount, 1, '整表一次读，不逐人');
   } finally {
     await s.close();

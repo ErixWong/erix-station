@@ -51,7 +51,7 @@ describe('MacroRunFilter：admin 5 个筛选 / user 2 个筛选', () => {
     expect(wrapper.get('[data-test="macro-run-filter"]').attributes('data-scope')).toBe('admin');
   });
 
-  it('user scope：只有模板 / 判决，没有状态 / 时间 / 用户（口径同 MacroDrawer）', () => {
+  it('user scope：只有模板 / 判决，没有状态 / 时间 / 用户（口径同旧用户面流水抽屉）', () => {
     const { wrapper } = mountScope('user');
     expect(wrapper.find('[data-test="filter-template"]').exists()).toBe(true);
     expect(wrapper.find('[data-test="filter-verdict"]').exists()).toBe(true);

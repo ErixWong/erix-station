@@ -296,3 +296,49 @@ test('GET /api/runs/:id/artifact：属主流式取回 tar.gz；非属主 404；a
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+// issue #1088：GET /api/runs/:id 的 run DTO 暴露 claim 时刻的 model 快照（非 runner 回报真值）。
+// 最小专用池：只服务 requireSession 的 login_sessions 鉴权 + handleGetRun 的 runs 查询（其余空行）。
+function makeRunDtoPool({ userId = 'u1', row = null } = {}) {
+  const user = {
+    id: userId, login: userId, display_name: userId, role: 'fde', fde_name: userId,
+    auth_source: 'local', status: 'active',
+    session_id: 'sess-1', expires_at: new Date(Date.now() + 3600e3), last_seen_at: new Date(),
+  };
+  return {
+    async query(sql) {
+      if (sql.includes('FROM login_sessions s') && sql.includes('JOIN users')) return { rows: [user] };
+      if (sql.includes('FROM runs r') && sql.includes('JOIN chat_sessions s') && sql.includes('WHERE r.id = $1 AND s.user_id = $2')) {
+        return { rows: row ? [{ id: RUN_ID, session_id: 's1', status: 'finished', termination: null, usage: null, error: null, cancel_requested_at: null, queued_at: new Date(), started_at: null, ended_at: null, model: row.model }] : [] };
+      }
+      return { rows: [] };
+    },
+    async connect() { return { query: (s, p) => this.query(s, p), release() {} }; },
+    async end() {},
+  };
+}
+
+test('GET /api/runs/:id：DTO 暴露 model（claim 快照）；历史/无绑定行 model=null；未知 run 404', async () => {
+  const srv = await startHttp({ pool: makeRunDtoPool({ row: { model: 'deepseek-flash' } }) });
+  try {
+    const r = await fetch(`${srv.base}/api/runs/${RUN_ID}`, { headers: { cookie: sessionCookie } });
+    assert.equal(r.status, 200);
+    const body = await r.json();
+    assert.equal(body.run.model, 'deepseek-flash', 'DTO 暴露 runs.model（#1088）');
+  } finally { await srv.close(); }
+
+  const srvNull = await startHttp({ pool: makeRunDtoPool({ row: { model: null } }) });
+  try {
+    const r = await fetch(`${srvNull.base}/api/runs/${RUN_ID}`, { headers: { cookie: sessionCookie } });
+    assert.equal(r.status, 200);
+    const body = await r.json();
+    assert.ok('model' in body.run, 'model 键必须存在');
+    assert.equal(body.run.model, null, '无绑定/历史行 ⇒ model 序列化为 null（不是缺键）');
+  } finally { await srvNull.close(); }
+
+  const srvMissing = await startHttp({ pool: makeRunDtoPool({ row: null }) });
+  try {
+    const r = await fetch(`${srvMissing.base}/api/runs/${RUN_ID}`, { headers: { cookie: sessionCookie } });
+    assert.equal(r.status, 404, '非属主/未知 run ⇒ 404 不泄露存在性');
+  } finally { await srvMissing.close(); }
+});

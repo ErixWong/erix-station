@@ -220,7 +220,7 @@ export async function fetchSession(
   { forUpdate = false, withMessageCount = false, includeArchived = false } = {},
 ) {
   if (typeof sessionId !== 'string' || !UUID_RE.test(sessionId)) {
-    throw new SessionError('not_found', 'session not found', { httpStatus: 404 });
+    throw new SessionError('not_found', '会话不存在', { httpStatus: 404, en: 'session not found' });
   }
   const lock = forUpdate ? ' FOR UPDATE' : '';
   // 与 listSessions 那条内嵌子查询逐字同款（索引同理：UNIQUE (session_id, seq) 首列等值 COUNT）。
@@ -228,17 +228,17 @@ export async function fetchSession(
     ? `,\n            (SELECT COUNT(*) FROM messages m WHERE m.session_id = s.id) AS message_count`
     : '';
   const res = await pool.query(
-    `SELECT s.id, s.user_id, s.project_id, s.cwd, s.title, s.title_source, s.model, s.status, s.last_seq, s.origin${countCol}
+    `SELECT s.id, s.user_id, s.project_id, s.cwd, s.title, s.title_source, ${llm.sessionBoundModelSelectSql('s.user_id')}, s.status, s.last_seq, s.origin${countCol}
        FROM chat_sessions s
       WHERE s.id = $1${lock}`,
     [sessionId],
   );
   const row = res.rows?.[0];
   if (!row || row.user_id !== userId) {
-    throw new SessionError('not_found', 'session not found', { httpStatus: 404 });
+    throw new SessionError('not_found', '会话不存在', { httpStatus: 404, en: 'session not found' });
   }
   if (includeArchived !== true && row.status !== 'active') {
-    throw new SessionError('not_found', 'session not found', { httpStatus: 404 });
+    throw new SessionError('not_found', '会话不存在', { httpStatus: 404, en: 'session not found' });
   }
   return row;
 }
@@ -321,7 +321,7 @@ export async function listSessions(
   }
   params.push(n + 1);
   const res = await pool.query(
-    `SELECT s.id, s.project_id, s.cwd, s.title, s.title_source, s.model, s.last_seq, s.origin, s.created_at, s.updated_at,
+    `SELECT s.id, s.project_id, s.cwd, s.title, s.title_source, ${llm.sessionBoundModelSelectSql('s.user_id')}, s.last_seq, s.origin, s.created_at, s.updated_at,
             (SELECT r.id FROM runs r WHERE r.session_id = s.id AND r.status IN ${ACTIVE_RUN_STATES} ORDER BY r.queued_at DESC LIMIT 1) AS active_run_id,
             -- issue #197：每会话消息数（侧栏列表展示）。口径与头部状态行同源（StreamPanel sessionStats ←
             -- getSession DTO 的 messages 长度）：= 该会话在 messages 表的全部行数，含 synthetic、
@@ -350,14 +350,11 @@ export async function listSessions(
  * 「＋新建目录」语义；直写 FDE 家目录 bind mount <userSpaceRoot>/<fde>/projects/<name>）。
  * projects 表写入路径已退役：不再要求/不再写 project_id（列留档，迁移 0008 解除 NOT NULL）。
  */
-export async function createSession(pool, { userId, projectId, title, model, config }) {
+export async function createSession(pool, { userId, projectId, title, config }) {
   const cwd = validateSessionCwd(projectId);
   const name = CWD_RE.exec(cwd)[1];
   if (title !== undefined && (typeof title !== 'string' || title.length > 200)) {
     throw new SessionError('validation_failed', 'title 必须为 ≤200 字符的字符串', { en: 'title must be a string of at most 200 characters', details: { field: 'title' } });
-  }
-  if (model !== undefined && (typeof model !== 'string' || model.length > 100)) {
-    throw new SessionError('validation_failed', 'model 必须为 ≤100 字符的字符串', { en: 'model must be a string of at most 100 characters', details: { field: 'model' } });
   }
 
   // 「＋新建目录」语义：目录不存在则创建（权限口径同 provisioner/materializer 工作区目录：
@@ -387,11 +384,13 @@ export async function createSession(pool, { userId, projectId, title, model, con
   // issue #88：显式传 title = 用户起名（含空串显式置空视为接管）→ 'manual'，自动更新不再覆盖；
   // 未传 → 'auto'，等首条消息后的自动标题（session-title.js）。
   const titleSource = title === undefined ? 'auto' : 'manual';
+  // issue #1081：不再写 `chat_sessions.model`（入参与列均已退役 ⇒ 列留档不写）；DTO 的 `model`
+  // 由下面 RETURNING 里的派生子查询给出（与 fetchSession/listSessions 同一份片段）。
   const res = await pool.query(
-    `INSERT INTO chat_sessions (user_id, cwd, title, model, title_source)
-     VALUES ($1, $2, $3, $4, $5)
-     RETURNING id, user_id, project_id, cwd, title, title_source, model, status, last_seq, created_at, updated_at`,
-    [userId, cwd, title ?? '', model ?? null, titleSource],
+    `INSERT INTO chat_sessions (user_id, cwd, title, title_source)
+     VALUES ($1, $2, $3, $4)
+     RETURNING id, user_id, project_id, cwd, title, title_source, ${llm.sessionBoundModelSelectSql('chat_sessions.user_id')}, status, last_seq, created_at, updated_at`,
+    [userId, cwd, title ?? '', titleSource],
   );
   return rowToSession(res.rows[0]);
 }
@@ -700,7 +699,7 @@ export async function getFoldedPayload(
     };
   }
   // ③ 两条路都拿不出正文 ⇒ 这时候才真的叫“没有原文”。
-  throw new SessionError('folded_payload_not_found', 'folded payload not found', { httpStatus: 404 });
+  throw new SessionError('folded_payload_not_found', '折叠内容不存在', { httpStatus: 404, en: 'folded payload not found' });
 }
 
 /** `foldedRoundRange` 形态校验：两个非负整数且 from ≤ to；其余-shape 一律当“无范围”。 */
@@ -897,11 +896,11 @@ export async function updateSession(pool, { userId, sessionId, title }) {
   const res = await pool.query(
     `UPDATE chat_sessions SET title = $2, title_source = 'manual', updated_at = now()
       WHERE id = $1 AND status = 'active'
-      RETURNING id, user_id, project_id, cwd, title, title_source, model, status, last_seq, created_at, updated_at`,
+      RETURNING id, user_id, project_id, cwd, title, title_source, ${llm.sessionBoundModelSelectSql('chat_sessions.user_id')}, status, last_seq, created_at, updated_at`,
     [sessionId, title],
   );
   if (res.rows.length === 0) {
-    throw new SessionError('not_found', 'session not found', { httpStatus: 404 });
+    throw new SessionError('not_found', '会话不存在', { httpStatus: 404, en: 'session not found' });
   }
   return rowToSession(res.rows[0]);
 }
@@ -917,7 +916,7 @@ export async function archiveSession(pool, { userId, sessionId }) {
       [s.id],
     );
     if (active.rows.length > 0) {
-      throw new SessionError('run_in_progress', 'session has an active run', { httpStatus: 409 });
+      throw new SessionError('run_in_progress', '会话正在运行，无法执行该操作', { httpStatus: 409, en: 'session has an active run' });
     }
     await client.query(`UPDATE chat_sessions SET status = 'archived', updated_at = now() WHERE id = $1`, [s.id]);
     // coach S2b ⑤（§6.1/§7.5）：会话归档 ⇒ 关教练（同 ④ 的理由：run 终态反推不出用户意图）。
@@ -1009,7 +1008,7 @@ export async function postMessage(pool, {
       [s.id],
     );
     if (active.rows.length > 0) {
-      throw new SessionError('run_in_progress', 'session has an active run', { httpStatus: 409 });
+      throw new SessionError('run_in_progress', '会话正在运行，无法执行该操作', { httpStatus: 409, en: 'session has an active run' });
     }
 
     // 同 setFdeLlmConfig 使用 per-FDE advisory lock，使新 run 与 key/model binding 变更全序。
@@ -1052,7 +1051,7 @@ export async function postMessage(pool, {
       [userId],
     );
     if (!container.rows?.[0]) {
-      throw new SessionError('no_active_container', 'no active FDE container for user', { httpStatus: 409 });
+      throw new SessionError('no_active_container', '当前用户没有运行中的 FDE 容器', { httpStatus: 409, en: 'no active FDE container for user' });
     }
 
     // seq 原子分配（§9.3）+ user 消息
@@ -1119,7 +1118,7 @@ export async function postMessage(pool, {
       await appendUserInputTurn(client, { key: s.id, text: safeContent, messageId: msg.rows[0].id });
     } catch (err) {
       if (err instanceof TypeError) {
-        throw new SessionError('validation_failed', err.message, { details: { field: 'content' } });
+        throw new SessionError('validation_failed', err.message, { details: { field: 'content' }, en: err.message });
       }
       // issue #261123-20：唯一写入口的体积保险丝（transcript-store.js#appendRound）拒了预写
       // ⇒ 维持 400 语义，**不许升格成 500**：业务闸 MAX_MESSAGE_CONTENT_LENGTH 正常时压得住，
@@ -1415,7 +1414,7 @@ export async function stopSession(pool, { userId, sessionId, notify }) {
         [s.id],
       );
       if (replay.rows.length === 0) {
-        throw new SessionError('no_active_run', 'no active run on session', { httpStatus: 409 });
+        throw new SessionError('no_active_run', '会话没有正在运行的 run', { httpStatus: 409, en: 'no active run on session' });
       }
       res = replay.rows;
     }
@@ -1573,11 +1572,11 @@ export async function generateAiTitle(pool, {
   const upd = await pool.query(
     `UPDATE chat_sessions SET title = $2, title_source = 'manual', updated_at = now()
       WHERE id = $1 AND status = 'active'
-      RETURNING id, user_id, project_id, cwd, title, title_source, model, status, last_seq, created_at, updated_at`,
+      RETURNING id, user_id, project_id, cwd, title, title_source, ${llm.sessionBoundModelSelectSql('chat_sessions.user_id')}, status, last_seq, created_at, updated_at`,
     [sessionId, title],
   );
   if (upd.rows.length === 0) {
-    throw new SessionError('not_found', 'session not found', { httpStatus: 404 });
+    throw new SessionError('not_found', '会话不存在', { httpStatus: 404, en: 'session not found' });
   }
   const session = rowToSession(upd.rows[0]);
   log?.info?.(`[ai-title] 会话标题已更新（session=${sessionId}，source=${provider.source}）：${title}`);
@@ -1598,7 +1597,10 @@ function rowToSession(r) {
     // #526（10 篇 §4 第 4 条）：会话来源。`human`（默认）/ `macro:<宏名>`；侧栏「自动化」分组按
     // `origin LIKE 'macro:%'` 过滤（写入侧归 W7）。旧行/未带列的查询兔底 'human'。
     origin: r.origin ?? 'human',
-    model: r.model,
+    // issue #1081：会话 `model` 是**派生值**（读时子查询自 `fde_llm_bindings.main_model_name`，
+    // 谓词逐字同心跳），不是 `chat_sessions.model` 列。列名五处读侧同源（llm.js 片段常量）。
+    // 无 active 绑定 ⇒ 子查询无行 ⇒ `undefined` ⇒ 这里兼平成 `null`（DTO 契约：无值 = null）。
+    model: r[llm.SESSION_BOUND_MODEL_COLUMN] ?? null,
     status: r.status,
     last_seq: Number(r.last_seq),
     created_at: r.created_at?.toISOString?.() ?? r.created_at,

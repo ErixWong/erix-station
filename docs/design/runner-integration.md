@@ -1,231 +1,233 @@
-# FDE 容器内 runner 集成设计
+# FDE in-container runner integration design
 
-> 状态：**设计基线；runner 已实现**（部署/实现边界见 `runner/README.md`）。
-> 依据：[`fde-platform.md`](fde-platform.md)（主规格，下称「规格 §x」）、[`principles.md`](principles.md)（原理与硬约束）、[`../api/portal.md`](../api/portal.md)（API 契约，下称「portal.md §x」）、[`../data/model.md`](../data/model.md) + [`../data/schema.sql`](../data/schema.sql)（数据模型，下称「model.md §x」）、上游引擎源码 [erix-agent](https://github.com/ErixWong/erix-agent)（runner 的 pin **以 `runner/package.json` 的 `erix-agent` 字段现读为准**，261204 现查 = **0.36.0**（工单 261204-01 升 pin，工单 261204-07 追号；与根 `package.json` 同源；0.36.0 为**纯加法版**（给终局 `summarizer_failed` 的 `error.details` 加预算事实），未动默认值与事件面）；⚠ **0.35.0 删了 `createFileTools` 的 `allowRead`/`allowWrite`（上游 #1051）并退役 `searchText`** ⇒ 本站的文件工具自 0.35 起**不再直接装上游件**，而是收编 v0.34.0 的实现（**§1.4**）；本文保留的 v0.3.5 / v0.9.0 / v0.14.0 行号与设计决策均为**历史锚点**，store 现状以 §9 与 `runner/lib/store.js` 为准）。
+> **Language:** English · [简体中文](runner-integration.zh.md)
+
+> Status: **design baseline; runner implemented** (for the deployment / implementation boundary see `runner/README.md`).
+> Basis: [`fde-platform.md`](fde-platform.md) (the main spec, referred to below as "Spec §x"), [`principles.md`](principles.md) (principles and hard constraints), [`../api/portal.md`](../api/portal.md) (API contract, referred to below as "portal.md §x"), [`../data/model.md`](../data/model.md) + [`../data/schema.sql`](../data/schema.sql) (data model, referred to below as "model.md §x"), and the upstream engine source [erix-agent](https://github.com/ErixWong/erix-agent) (runner's pin is **read live from the `erix-agent` field of `runner/package.json`**, read on 261204 = **0.36.0** (ticket 261204-01 raised the pin, ticket 261204-07 assigned the number; same source as the root `package.json`; 0.36.0 is a **purely additive release** (it adds the budget facts to the terminal `summarizer_failed`'s `error.details`), leaving the defaults and the event surface untouched); ⚠ **0.35.0 removed `createFileTools`'s `allowRead`/`allowWrite` (upstream #1051) and retired `searchText`** ⇒ this site's file tools from 0.35 onward **no longer install the upstream package directly**, but vendored the v0.34.0 implementation (**§1.4**); the v0.3.5 / v0.9.0 / v0.14.0 line numbers and design decisions retained in this document are all **historical anchors**, and store's current state is governed by §9 and `runner/lib/store.js`.
 >
-> **本文是平台最核心的实现层设计**：FDE 容器内 `station-agentd` / `station-runner` 两个可执行的进程模型、与 portal 的出站协议、IPC、run 生命周期、事件路径、store adapter、审批中转、失败恢复。目标是「实现者可直接照做」。
+> **This document is the platform's most core implementation-layer design**: the process model of the two executables `station-agentd` / `station-runner` inside the FDE container, the outbound protocol with portal, IPC, the run lifecycle, the event path, the store adapter, approval relaying, failure recovery. The goal is that "an implementer can follow it directly".
 >
-> **已定决策（不可改）**：
-> - **D1' 容器不持有 DB 凭据**：所有 DB 写入经 portal 的 internal HTTP API；容器唯一的平台凭据是 **per-container token**（建容器时生成、存 DB、注入容器）。Postgres 的业务写方只有 portal。（决策者裁定 B 方案；覆盖规格 §10.3「容器 → portal 写 DB」的旧描述）
-> - **D2' 存储纯 DB（Postgres），不做 file 副本**：runner 的 TranscriptStore 实现 = 调 portal internal 端点的 HTTP adapter，不是直连 PG，也不落本地 JSONL 副本。（决策者裁定；**明确不采纳**规格 §9.3「本地 file 优先 + DB 异步复制」的强烈建议，其 DB 抖动风险改由 §9.2 的重试包装补偿，代价见 §9.4）
-> - **D3' 会话层（createSession/submit/stop/history）由本平台实现**：上游 erix-agent 把「会话管理 / skills / MCP」列为**永久非目标**（erix-agent `docs/requirements.md` §2「非目标（永远不做）」），因此规格 §13.1「等上游抽 `src/session` 发 0.4.0」的 P0 **作废**。
-> - **D4' 引擎接口面**：只用上游 run 级能力——`runToolLoop` + `TranscriptStore` 接口 + `erix-agent/tools`（jail / file-tools / registry / recall）+ `erix-agent/contract-tests` + `config/*`。
+> **Settled decisions (not changeable)**:
+> - **D1' the container holds no DB credentials**: all DB writes go through portal's internal HTTP API; the container's only platform credential is a **per-container token** (generated when the container is created, stored in DB, injected into the container). The only business writer to Postgres is portal. (the decision-maker ruled for plan B; overrides the old description in Spec §10.3 "container → portal writes DB")
+> - **D2' storage is pure DB (Postgres), no file replica**: runner's TranscriptStore implementation = an HTTP adapter calling portal's internal endpoints, not a direct connection to PG, and it does not drop a local JSONL replica. (the decision-maker ruled; **explicitly does not adopt** the strong recommendation in Spec §9.3 "local file first + async DB replication", whose DB-flakiness risk is instead compensated by the retry wrapper in §9.2, cost see §9.4)
+> - **D3' the session layer (createSession/submit/stop/history) is implemented by this platform**: upstream erix-agent lists "session management / skills / MCP" as a **permanent non-goal** (erix-agent `docs/requirements.md` §2 "non-goals (never done)"), so the P0 in Spec §13.1 "wait for upstream to extract `src/session` and release 0.4.0" is **voided**.
+> - **D4' the engine interface surface**: only use upstream's run-level capabilities —— `runToolLoop` + the `TranscriptStore` interface + `erix-agent/tools` (jail / file-tools / registry / recall) + `erix-agent/contract-tests` + `config/*`.
 
 ---
 
-## 1. 目标、非目标与上游边界
+## 1. Goals, non-goals and the upstream boundary
 
-### 1.1 目标
+### 1.1 Goals
 
-1. 在 FDE 容器内提供**常驻桥接进程（station-agentd）**与**每 run 一个的执行进程（station-runner worker）**，把 portal 的会话/任务模型对接到 erix-agent 的 `runToolLoop`。
-2. 全部平台通讯**出站**（容器不监听任何对外端口），满足三条不变式（仓库 README）与原理一/三/四。
-3. run 的事件、transcript、checkpoint、用量、审批全部经 portal internal API 落中心 DB（D1'/D2'），容器可随时重建（原理三）。
-4. 支撑规格 §10 的事件流与 portal.md §5 的 SSE 语义（断线重放、seq 单调）。
+1. Provide a **resident bridge process (station-agentd)** and a **per-run execution process (station-runner worker)** inside the FDE container, hooking portal's session/task model into erix-agent's `runToolLoop`.
+2. All platform communication is **outbound** (the container listens on no outward port), satisfying the three invariants (repo README) and principles one / three / four.
+3. A run's events, transcript, checkpoint, usage, and approvals all land in the central DB via the portal internal API (D1'/D2'), so the container can be rebuilt at any time (principle three).
+4. Support the event stream of Spec §10 and the SSE semantics of portal.md §5 (disconnect replay, monotonic seq).
 
-### 1.2 非目标
+### 1.2 Non-goals
 
-| 非目标 | 归属 |
+| Non-goal | Owner |
 |---|---|
-| agent 逻辑（工具循环、压缩、judge、checkpoint 恢复语义） | erix-agent（原理五） |
-| 会话管理 / skills / MCP | 上游**永久非目标**（`docs/requirements.md` §2）；本平台**自己实现会话层**（D3'），skills/MCP 本期不做 |
-| 容器创建/销毁/镜像/资源限额 | portal（Docker API，规格 §4/§14） |
-| 端口分配与路由 | portal（规格 §8） |
-| git clone / git 凭据 / 项目目录 **内容** | FDE 在容器内自理（规格 §7.2/§12.2，决策者裁定）；项目目录的**准备（确保存在）归 agentd**（§6.2；D8 修订 2026-09-24 起不再使用 worktree） |
-| LLM 出口管控 | 安全团队网络层（规格 §11.2，issue #3） |
+| agent logic (the tool loop, compaction, judge, checkpoint-recovery semantics) | erix-agent (principle five) |
+| session management / skills / MCP | upstream **permanent non-goal** (`docs/requirements.md` §2); this platform **implements the session layer itself** (D3'), skills/MCP not done this iteration |
+| container create/destroy/image/resource limits | portal (Docker API, Spec §4/§14) |
+| port allocation and routing | portal (Spec §8) |
+| git clone / git credentials / the project directory **content** | the FDE handles it itself inside the container (Spec §7.2/§12.2, decision-maker ruled); **preparing (ensuring existence of) the project directory belongs to agentd** (§6.2; since the D8 revision on 2026-09-24 worktree is no longer used) |
+| LLM egress control | the security team's network layer (Spec §11.2, issue #3) |
 
-### 1.3 为什么会话层由我们实现（D3'/D4'）
+### 1.3 Why the session layer is implemented by us (D3'/D4')
 
-上游 `docs/requirements.md` §2 明文：「❌ agent 人格/skills/会话管理/TUI/MCP」为**永远不做**的非目标。因此规格 §13.1 设想的前置重构（上游抽 `src/session` 发 0.4.0，P0）**不会发生，该 P0 作废删除**。会话层的四个动词在本平台的落点：
+Upstream `docs/requirements.md` §2 states explicitly: "❌ agent persona/skills/session management/TUI/MCP" are non-goals that will **never be done**. Therefore the prerequisite refactor envisioned in Spec §13.1 (upstream extracting `src/session` and releasing 0.4.0, P0) **will not happen; that P0 is voided and deleted**. Where the four verbs of the session layer land on this platform:
 
-| 会话动词 | 本平台落点 |
+| Session verb | Landing on this platform |
 |---|---|
-| `createSession` | portal `POST /api/sessions`（portal.md §4.2），纯 DB 操作 |
-| `submit` | portal `POST /api/sessions/:id/messages`（建 run + 入队）→ agentd claim → worker 组装 `runToolLoop` 参数（§6） |
-| `stop` | portal `POST /api/sessions/:id/stop`（写 `cancel_requested_at`）→ SSE `stop_request` → agentd abort worker（§4.3/§10） |
-| `history` | portal `GET /api/sessions/:id`（`messages` 层）；resume 源 = `transcript_rounds` 账本（**`checkpoint` 已于 #640 退役，不再是 resume 源**） |
+| `createSession` | portal `POST /api/sessions` (portal.md §4.2), a pure DB operation |
+| `submit` | portal `POST /api/sessions/:id/messages` (create a run + enqueue) → agentd claims → the worker assembles the `runToolLoop` arguments (§6) |
+| `stop` | portal `POST /api/sessions/:id/stop` (writes `cancel_requested_at`) → SSE `stop_request` → agentd aborts the worker (§4.3/§10) |
+| `history` | portal `GET /api/sessions/:id` (the `messages` layer); the resume source = the `transcript_rounds` ledger (**`checkpoint` was retired at #640 and is no longer the resume source**) |
 
-worker 侧对上游的**全部**依赖面（D4'，再没有别的）：
+The worker side's **entire** dependency surface on upstream (D4', nothing else):
 
-| 上游能力 | 导入路径 | 事实锚点（erix-agent v0.3.5 源码） |
+| Upstream capability | Import path | Fact anchor (erix-agent v0.3.5 source) |
 |---|---|---|
-| `runToolLoop` | `erix-agent` | 参数/返回值 typedef：`src/loop.js:562-626`；`termination` 取值集合：`src/loop.js:622` |
-| `TranscriptStore` 接口 | 接口约定 | 0.14.0 `appendRound` / `load` 必需；`saveRunState` / `loadRunState`、`markRunState` 为可选分层能力；Station 以 `transcriptStoreContract` 验证 |
-| 工具组装 | `erix-agent/tools` + 包根 | `createToolRegistry` / providers 从 tools 子路径导入；worker 从包根导入 provider / loop；notes 由包根 `createBuiltinNotesTools` 工厂装配；**文件工具（issue #228）= `createFileTools` 经本站 `createStationFileTools` 薄装配**（jail 谓词与调用方谓词相与；注册面 5 个工具），jail 仍由本站提供。⚠ 自 0.35.0 起那个工厂的来源是**本站收编件 `runner/lib/vendor/erix-file-tools-0.34.0.js`**（v0.34.0 逐字 + 2 行 import 适配；原因与纪律见 **§1.4**）；`classifyFileToolResult` **仍从上游 `erix-agent/tools` 取**（未变） |
-| 契约测试 | `erix-agent/contract-tests` | **已接入**：`transcriptStoreContract`（`runner/test/store-contract.test.js`、`portal/test/transcript-store.test.js`）、`toolResultEnvelopeContract`（`runner/test/tool-result-envelope-contract.test.js`）。**已退役（工单 261204-02 / S2）**：`fileToolsContract` —— 0.35 的那套钉的是「**没有谓词、核心集含 `glob`**」的工厂（传 `allowRead` 要抛 `TypeError`），与本站收编 v0.34.0 后故意保留的语义相反 ⇒ 从 `runner/test/file-tools-contract.test.js` 里拆掉；契约面改由本站自有的格承担（`file-tools.test.js` / `file-tools-contract.test.js` / `masked-paths.test.js` / `vendor-provenance.test.js`），详见 **§1.4**。⚠ 随包套件的接入面 tripwire（`portal/test/engine-upgrade-299.test.js` 判据③）同步要翻，见 **§1.4** 末尾。**未接入（期望，不是现状）**：`modelConfigProviderContract`——引擎侧 0.33.0 确有该导出（现读 `erix-agent/contract-tests` 的导出面），但本站零使用者（`grep -rnw modelConfigProviderContract portal runner test` 在代码面 0 命中）⇒ 要补的内容与判据 ⇒ [`../testing.md`](../testing.md) §3.6.3 |
-| 配置/凭据解析 | `erix-agent`（`config/*`） | `createJsonFileModelConfigProvider`（`~/.erix/config.json`，含占位 key + `endpoint=https://llm.<base>/v1`）为主；`createStaticModelConfigProvider` / `createEnvModelConfigProvider` / `resolveApiKey` / `apiKeyFile`（`src/config/api-key.js:9-30`）为上游能力，**H-B 下不使用 `apiKeyFile`/`resolveApiKey`**（容器内零 LLM 凭据，§11） |
-| 宿主行为注意事项 | 文档 | `docs/host-upgrade-guide-v030.md`：checkpoint fail-closed（§0-4）、多轮必须显式传 `task`（§1 应对清单-2）、`checkpoint_failed` 需宿主 adapter 包重试（§1 应对清单-4） |
+| `runToolLoop` | `erix-agent` | parameter/return-value typedef: `src/loop.js:562-626`; the `termination` value set: `src/loop.js:622` |
+| the `TranscriptStore` interface | interface convention | 0.14.0 `appendRound` / `load` required; `saveRunState` / `loadRunState`, `markRunState` are optional tiered capabilities; Station verifies with `transcriptStoreContract` |
+| tool assembly | `erix-agent/tools` + package root | `createToolRegistry` / providers imported from the tools subpath; the worker imports provider / loop from the package root; notes are assembled by the package-root `createBuiltinNotesTools` factory; **file tools (issue #228) = `createFileTools` via a thin station-side `createStationFileTools` wrapper** (the jail predicate ANDed with the caller predicate; the registration surface is 5 tools), the jail is still provided by the station. ⚠ from 0.35.0 onward that factory's source is **the station's vendored copy `runner/lib/vendor/erix-file-tools-0.34.0.js`** (v0.34.0 verbatim + 2 lines of import adaptation; for the reason and discipline see **§1.4**); `classifyFileToolResult` **is still taken from upstream `erix-agent/tools`** (unchanged) |
+| contract tests | `erix-agent/contract-tests` | **integrated**: `transcriptStoreContract` (`runner/test/store-contract.test.js`, `portal/test/transcript-store.test.js`), `toolResultEnvelopeContract` (`runner/test/tool-result-envelope-contract.test.js`). **retired (ticket 261204-02 / S2)**: `fileToolsContract` —— the 0.35 set pins a factory with "**no predicate, the core set includes `glob`**" (passing `allowRead` must throw `TypeError`), the opposite of the semantics the station deliberately kept after vendoring v0.34.0 ⇒ removed from `runner/test/file-tools-contract.test.js`; the contract surface is instead borne by the station's own grid (`file-tools.test.js` / `file-tools-contract.test.js` / `masked-paths.test.js` / `vendor-provenance.test.js`), details in **§1.4**. ⚠ the tripwire on the bundled suite's integration surface (`portal/test/engine-upgrade-299.test.js` criterion ③) must flip in sync, see the end of **§1.4**. **not integrated (expected, not current state)**: `modelConfigProviderContract` —— the engine side at 0.33.0 does export it (read live from `erix-agent/contract-tests`'s export surface), but the station has zero users (`grep -rnw modelConfigProviderContract portal runner test` yields 0 hits on the code surface) ⇒ the content and criteria to fill in ⇒ [`../testing.md`](../testing.md) §3.6.3 |
+| config/credential resolution | `erix-agent` (`config/*`) | `createJsonFileModelConfigProvider` (`~/.erix/config.json`, with a placeholder key + `endpoint=https://llm.<base>/v1`) is primary; `createStaticModelConfigProvider` / `createEnvModelConfigProvider` / `resolveApiKey` / `apiKeyFile` (`src/config/api-key.js:9-30`) are upstream capabilities, **under H-B `apiKeyFile`/`resolveApiKey` are not used** (zero LLM credentials inside the container, §11) |
+| host-behavior notes | docs | `docs/host-upgrade-guide-v030.md`: checkpoint fail-closed (§0-4), multi-turn must explicitly pass `task` (§1 response checklist-2), `checkpoint_failed` requires the host adapter to wrap a retry (§1 response checklist-4) |
 
-> **宿主组装的三个硬注意**（来自上游事实，worker 实现时必须遵守）：
-> 1. **多轮显式传 `task`**：本轮用户输入作为 `task` 字符串传入，否则 judge 拿旧种子当基准（`docs/host-upgrade-guide-v030.md` §1-2；`task > context.task > transcript 最后一条 user 文本`，`src/loop.js:597` typedef 注释）。
-> 2. **0.14.0 必需 store 方法仅两个**：`appendRound` + `load`。Station **曾经**成对暴露 `saveRunSnapshot` + `loadLatestRunSnapshot`（**2026-11-17 已删，#640**）启用 crash-resume snapshot；写失败由 adapter retry，耗尽后抛 `checkpoint_failed`。`saveRunState` 与状态通道分开：snapshot 不包含顶层 `state`，`markRunState` 写 status。
-> 3. **judge 默认行为**：`maxRounds >= 16` 且未显式传 `reflection` 时 judge 自动开启（`src/loop.js:562` 注释）。worker 必须**显式传** `reflection` 配置（开/关/参数），不依赖默认值（host-upgrade-guide §0-1）——具体策略 ⚠️ 见 §15。
+> **Three hard notes for host assembly** (from upstream facts, the worker implementation must obey):
+> 1. **Explicitly pass `task` for multi-turn**: this turn's user input is passed as the `task` string, otherwise the judge takes the old seed as the baseline (`docs/host-upgrade-guide-v030.md` §1-2; `task > context.task > transcript last user text`, `src/loop.js:597` typedef comment).
+> 2. **0.14.0 requires only two store methods**: `appendRound` + `load`. Station **once** exposed the pair `saveRunSnapshot` + `loadLatestRunSnapshot` (**deleted 2026-11-17, #640**) to enable the crash-resume snapshot; a write failure is retried by the adapter, and once the retries are exhausted it throws `checkpoint_failed`. `saveRunState` is kept separate from the state channel: the snapshot does not include the top-level `state`, `markRunState` writes status.
+> 3. **judge default behavior**: when `maxRounds >= 16` and `reflection` is not explicitly passed, the judge turns on automatically (`src/loop.js:562` comment). The worker must **explicitly pass** the `reflection` config (on/off/params) and not rely on the default (host-upgrade-guide §0-1) —— the concrete strategy ⚠️ see §15.
 
-### 1.4 文件工具收编（vendored `erix-agent` **v0.34.0**，工单 261204-02 / S2）
+### 1.4 Vendoring the file tools (vendored `erix-agent` **v0.34.0**, ticket 261204-02 / S2)
 
-**事实（现在是什么）：两个 vendored 文件**
+**Fact (what it is now): two vendored files**
 
-| 件 | 来源 | 适配 |
+| File | Source | Adaptation |
 |---|---|---|
-| `runner/lib/vendor/erix-file-tools-0.34.0.js` | `erix-agent` **v0.34.0** 的 `src/tools/file-tools.js`（2524 行逐字复制 + 顶部 provenance 头） | **只有 2 行 import**：`../loop/abort.js` → `../abort.js`（本站 `runner/lib/abort.js` 同名导出 `throwIfAborted`）、`../tokens.js` → `./erix-tokens-0.34.0.js`。其余逐字未改 |
-| `runner/lib/vendor/erix-tokens-0.34.0.js` | 同版 `src/tokens.js`（243 行） | 零（它本身零 import） |
+| `runner/lib/vendor/erix-file-tools-0.34.0.js` | `src/tools/file-tools.js` of `erix-agent` **v0.34.0** (2524 lines copied verbatim + a provenance header on top) | **only 2 lines of import**: `../loop/abort.js` → `../abort.js` (this station's `runner/lib/abort.js` exports `throwIfAborted` under the same name), `../tokens.js` → `./erix-tokens-0.34.0.js`. Everything else verbatim unchanged |
+| `runner/lib/vendor/erix-tokens-0.34.0.js` | `src/tokens.js` of the same version (243 lines) | zero (it itself has zero imports) |
 
-**为什么收编 0.34 而不是跟到 0.35**：erix-agent 0.35.0（上游 **#1051**）删了 `createFileTools` 的
-`allowRead`/`allowWrite`（**传了就抛 `TypeError`**）并退役了 `searchText`。而本站的四道边界全部寄生在
-这两个谓词上：jail 读边界、**只读例外**（#259 `readExceptions`）、**`maskedPaths` 遮蔽**（#231）、
-**写边界 + 写拒因分诊**（`runner/lib/file-tools.js` 的 `canRead`/`canWrite`）。ADR-009 定的是
-「库不提供沙箱，**牢笼由宿主提供**」——谓词是宿主喂边界的唯一入口，入口被删只剩两条路：要么把边界
-从库里拿掉（对模型语义大改，且 `searchText` 从注册面消失），要么把实现搬进来继续喂谓词。裁决是后者
-= **行为零变化**；先例：显示投影收编（#812）。
+**Why vendor 0.34 rather than follow to 0.35**: erix-agent 0.35.0 (upstream **#1051**) removed `createFileTools`'s
+`allowRead`/`allowWrite` (**passing them throws `TypeError`**) and retired `searchText`. Yet this station's four boundaries all parasitize
+on these two predicates: the jail read boundary, the **read-only exceptions** (#259 `readExceptions`), the **`maskedPaths` masking** (#231),
+the **write boundary + write-refusal-cause triage** (`canRead`/`canWrite` in `runner/lib/file-tools.js`). What ADR-009 settled is
+"the library provides no sandbox, **the cage is provided by the host**" —— the predicate is the host's sole entry point to feed the boundary, and with the entry point deleted only two paths remain: either remove the boundary
+from the library (a major change to the model's semantics, and `searchText` vanishing from the registration surface), or bring the implementation in and keep feeding the predicates. The ruling is the latter
+= **zero behavior change**; precedent: vendoring the display projection (#812).
 
-**锁（`runner/test/vendor-provenance.test.js`，四条均为写死的字面量）**：① sha256 常量；② 头部含
-`v0.34.0` 与 `src/tools/file-tools.js`；③ **行为锁**：`createFileTools({ cwd, allowRead: () => false })`
-**不抛**且 `readFile` 回「被宿主边界拒绝」（`allowRead: () => true` 读到内容）；④ `definitions` 里**有**
-`searchText`（收编的第二个理由，0.35 那份没有）。
+**Locks (`runner/test/vendor-provenance.test.js`, all four are hard-coded literals)**: ① the sha256 constant; ② the header contains
+`v0.34.0` and `src/tools/file-tools.js`; ③ the **behavior lock**: `createFileTools({ cwd, allowRead: () => false })`
+does **not throw** and `readFile` returns "rejected by the host boundary" (`allowRead: () => true` reads content); ④ `definitions` **has**
+`searchText` (the second reason for vendoring; the 0.35 one does not have it).
 
-**纪律**：改这个 vendored 文件必须**同批**改 `vendor-provenance.test.js` 的 sha256 常量并在 commit 写
-理由；**不要**拿 0.35 的同名文件盖上去（那份无谓词，盖上去 = `TypeError` + jail 全线失效）。
+**Discipline**: changing this vendored file must, in the **same batch**, also change the sha256 constant in `vendor-provenance.test.js` and, in the commit, write the
+reason; **do not** overwrite it with the 0.35 file of the same name (that one has no predicates; overwriting = `TypeError` + the jail fails across the board).
 
-**代价（主动接受，不是暂过）**
-1. 上游 `fileToolsContract` 不再对本站工厂跑（它 0.35 版钉「传 `allowRead` 要抛」且核心集含 `glob`）；
-   契约面由本站自有的格承担：`file-tools.test.js` / `file-tools-contract.test.js` / `masked-paths.test.js`
-   / `vendor-provenance.test.js`（+ `system-prompt.test.js` 的工具面描述）。**上游升版不再自动验收本站的
-   文件工具面**，升引擎时要手动跑这五个格。
-2. `runner/test/abort-signal.test.js`（#211 那格）原先钉的是工厂 import 的**字面来源**
-   `'erix-agent/tools'`，来源换成收编件后该格必须同批翻成「来源 = `./vendor/erix-file-tools-0.34.0.js`」
-   （并单钉 `classifyFileToolResult` 仍取上游）。**不许**把旧字面留在装配层注释里糊过正则——那是「注释绿」，
-   已在本单复核时改掉并写进该格注记。
-3. 两处随包面随收编同批翻（复核时落地，不是遗留）：`portal/test/engine-upgrade-299.test.js` 判据③的
-   套件登记册移除 `fileToolsContract`（有意替换，契约面转由本站自有格承担）；
-   `deploy/env-legs-exceptions.json` 登记 vendored 件自带的 `ERIX_FILE_READ_MAX_BYTES`（本站**从不注入**，
-   §5 口径不变 ⇒ 三腿一条不补），并同步 `#579` 全量闸的例外表清单（16→17）。
+**Cost (actively accepted, not a temporary pass)**
+1. The upstream `fileToolsContract` no longer runs against this station's factory (its 0.35 version pins "passing `allowRead` must throw" and its core set includes `glob`);
+   the contract surface is borne by the station's own grid: `file-tools.test.js` / `file-tools-contract.test.js` / `masked-paths.test.js`
+   / `vendor-provenance.test.js` (+ the tool-surface description in `system-prompt.test.js`). **Upstream upgrades no longer automatically accept this station's
+   file-tools surface**; when upgrading the engine, run these five grids manually.
+2. `runner/test/abort-signal.test.js` (the #211 grid) originally pinned the **literal source** of the factory import,
+   `'erix-agent/tools'`; after the source was switched to the vendored copy, that grid must, in the same batch, flip to "source = `./vendor/erix-file-tools-0.34.0.js`"
+   (and separately pin that `classifyFileToolResult` is still taken from upstream). You **must not** leave the old literal in an assembly-layer comment to fool the regex —— that is "comment-green",
+   already fixed during this ticket's review and written into that grid's note.
+3. Two bundled-surface spots flip in the same batch as the vendoring (landed during review, not leftovers): the registry of criterion ③ in `portal/test/engine-upgrade-299.test.js`
+   removes `fileToolsContract` (a deliberate replacement, the contract surface handed over to the station's own grids);
+   `deploy/env-legs-exceptions.json` registers the `ERIX_FILE_READ_MAX_BYTES` that the vendored file carries (this station **never injects it,
+   the §5 policy is unchanged ⇒ none of the three legs is supplemented), and syncs the exception-table list of the `#579` full gate (16→17).
 
 ---
 
-## 2. 进程模型
+## 2. Process Model
 
-### 2.1 容器内进程树
+### 2.1 The Process Tree Inside the Container
 
 ```
-FDE 容器（不 publish 任何端口；仅接自己的 `fde-<name>` `/29` 网络，H-B D-1）
+FDE container (publishes no port at all; attaches only to its own `fde-<name>` `/29` network, H-B D-1)
 │
-├─ PID 1: tini（docker run --init）            ← 只负责 reap 孤儿 + 信号转发
+├─ PID 1: tini (docker run --init)            ← solely responsible for reaping orphans + forwarding signals
 │   │
-│   └─ station-agentd（主进程，常驻守护/桥接）     ← 唯一持 per-container token
-│       │     唯一出站：SSE 下行 + POST 上行 → portal（经 Traefik，https://station.<base>/api/internal/*）
-│       │     职责：心跳/领任务/事件批量上报/审批中转/stop 中转/worker 池/孤儿清理
+│   └─ station-agentd (main process, resident daemon/bridge)     ← sole holder of the per-container token
+│       │     sole outbound: SSE downstream + POST upstream → portal (via Traefik, https://station.<base>/api/internal/*)
+│       │     duties: heartbeat / task pickup / batched event reporting / approval relay / stop relay / worker pool / orphan cleanup
 │       │
-│       ├─ station-runner（worker，run A）       ← fork 子进程，每 run 一个
-│       │     cwd = ~/projects/<project>（D8 修订 2026-09-24 起，不再用 worktree）
-│       │     跑 runToolLoop；无凭据；事件经 IPC 交 agentd
-│       │     └─ （工具副作用：bash 起的 dev server 等，detached 后由 PID 1 收养）
+│       ├─ station-runner (worker, run A)       ← forked child process, one per run
+│       │     cwd = ~/projects/<project> (D8 revision, since 2026-09-24; no longer uses worktree)
+│       │     runs runToolLoop; holds no credentials; hands events to agentd via IPC
+│       │     └─ (tool side effects: dev servers started by bash etc., adopted by PID 1 once detached)
 │       │
-│       └─ station-runner（worker，run B）       ← 并发 run 各一个（上限见 §13）
+│       └─ station-runner (worker, run B)       ← one per concurrent run (see §13 for the cap)
 │
-└─ dev servers（:4000+，FDE /agent 经 bash 工具以 setsid/detached 方式拉起）
-    父进程退出后被 PID 1（tini）收养，**刻意存活**（预览语义，规格 §8/§12.3）
+└─ dev servers (:4000+, brought up by FDE /agent via the bash tool using setsid/detached)
+    adopted by PID 1 (tini) after its parent exits, **deliberately kept alive** (preview semantics, spec §8/§12.3)
 ```
 
-### 2.2 谁是谁的父进程
+### 2.2 Who Is Whose Parent Process
 
-| 进程 | 父进程 | 拉起时机 | 退出语义 |
+| Process | Parent process | Started when | Exit semantics |
 |---|---|---|---|
-| tini（PID 1） | docker（`--init`） | 容器启动 | 容器生命周期 |
-| `station-agentd` | tini | 容器 entrypoint | agentd 退出 = 容器主进程退出 = 容器退出（`restart: unless-stopped` 由 Docker 拉起，规格 §14） |
-| `station-runner`（worker） | agentd（`child_process.fork`，独立进程组） | claim 到 run 且项目目录就绪后 | run 终态即退出；崩溃由 agentd 捕获（§6.4/§12） |
-| dev servers | 起初是 worker 的 bash 工具子进程；`setsid`/nohup 后脱离进程组 | run 进行中（agent 行为） | **run 结束不杀**；真正退出时被 tini reap |
+| tini (PID 1) | docker (`--init`) | container startup | container lifecycle |
+| `station-agentd` | tini | container entrypoint | agentd exiting = the container's main process exiting = the container exits (`restart: unless-stopped` has Docker bring it up, spec §14) |
+| `station-runner` (worker) | agentd (`child_process.fork`, separate process group) | after a run is claimed and the project directory is ready | exits as soon as the run reaches a terminal state; a crash is caught by agentd (§6.4/§12) |
+| dev servers | at first child processes of the worker's bash tool; after `setsid`/nohup they leave the process group | while a run is in progress (agent behavior) | **not killed when the run ends**; reaped by tini once they actually exit |
 
-### 2.3 PID 1 与进程编排：方案与取舍 ⚠️
+### 2.3 PID 1 and process orchestration: options and trade-offs ⚠️
 
-| 方案 | 形态 | 优点 | 缺点 | 结论 |
+| Option | Shape | Pros | Cons | Verdict |
 |---|---|---|---|---|
-| **(a) tini + agentd（倾向）** | `docker run --init`，entrypoint 直接 exec agentd | 零额外组件；reap/信号转发由 tini 兜底；agentd 自己管 worker 池（它需要 fork 语义与 IPC 通道，supervisord 给不了） | agentd 崩 → 容器重启（Docker `unless-stopped` 兜底，符合「容器是牲口」） | **倾向采用** ⚠️ 待决策者确认 |
-| (b) supervisord 为 PID 1 | supervisord 管 agentd | 成熟守护；agentd 崩溃重拉免费 | 多一层配置与进程；agentd 崩溃时容器不退出（worker 可能已全部脱离控制，状态要靠 portal 租约收敛——反而不如直接重启容器干净） | 备选 |
-| (c) agentd 直接做 PID 1 | entrypoint = agentd | 最简 | Node 默认不 reap 无主子进程 → dev server 退出留 zombie；信号语义要自己写对 | 否决（zombie 是长期运行容器的慢性病） |
+| **(a) tini + agentd (leaning)** | `docker run --init`, entrypoint directly execs agentd | zero extra components; reap and signal forwarding are backstopped by tini; agentd manages the worker pool itself (it needs fork semantics and an IPC channel, which supervisord cannot give) | agentd crashes → container restarts (Docker `unless-stopped` backstops it, consistent with "containers are cattle") | **leaning toward adopting** ⚠️ awaiting the decision-maker's confirmation |
+| (b) supervisord as PID 1 | supervisord supervises agentd | mature daemon; relaunching agentd after a crash comes for free | one extra layer of configuration and processes; the container does not exit when agentd crashes (workers may all have slipped out of control, and state has to converge via portal leases -- which is in fact less clean than simply restarting the container) | alternative |
+| (c) agentd itself as PID 1 | entrypoint = agentd | simplest | by default Node does not reap orphaned processes → a dev server exit leaves a zombie; you have to get the signal semantics right yourself | rejected (zombies are a chronic ailment of long-running containers) |
 
-> **决策点**：(a) 与 (b) 的真实差异只在「agentd 崩溃时容器是否整体重启」。按原理三（容器是牲口、状态在中心），**整体重启更干净**：agentd 崩 → 容器退出 → Docker 拉起 → 新 agentd 重新 SSE + claim，run 由 portal 租约机制 re-claim（§6.4）。
+> **Decision point**: the real difference between (a) and (b) is only "whether the container restarts as a whole when agentd crashes". Under principle three (containers are cattle, state lives in the center), **restarting as a whole is cleaner**: agentd crashes → the container exits → Docker brings it up → the new agentd redoes SSE + claim, and the run is re-claimed through portal's lease mechanism (§6.4).
 
-### 2.4 孤儿清理策略
+### 2.4 Orphan cleanup strategy
 
-- worker 以**独立进程组** fork（`setsid`）；run 收敛后 agentd 对 worker 进程组 `SIGTERM`（5s 宽限）→ `SIGKILL`。
-- bash 工具内以 `setsid` / `nohup ... &` 启动的 dev server **已脱离 worker 进程组**，不受上条影响（这是 dev server 跨 run 存活的机制，不是漏洞）。
-- 脱离进程的退出由 tini reap；agentd 定期（60s）扫描自身子进程表，回收已退出未 wait 的 worker 句柄并核对 run 状态（防 IPC 消息丢失导致的悬挂）。
+- the worker is forked with its **own process group** (`setsid`); after the run converges, agentd sends `SIGTERM` to the worker's process group (5s grace) → `SIGKILL`.
+- a dev server started inside the bash tool with `setsid` / `nohup ... &` **has left the worker's process group** and is not covered by the rule above (this is the mechanism by which dev servers survive across runs, not a leak).
+- exits of detached processes are reaped by tini; agentd periodically (60s) scans its own child table, reclaiming handles of workers that have exited but were never waited on, and cross-checks run state (guarding against hangs caused by lost IPC messages).
 
 ---
 
-## 3. 职责表：agentd vs worker vs portal
+## 3. Responsibility table: agentd vs worker vs portal
 
-| 维度 | station-agentd | station-runner（worker） | station-portal |
+| Dimension | station-agentd | station-runner (worker) | station-portal |
 |---|---|---|---|
-| **凭据** | 唯一持 per-container token（env `ERIX_STATION_TOKEN`） | **无任何平台凭据**（fork 时 env 剔除 token） | 持 DB 凭据；校验 token |
-| **UID / 权限** | 独立 UID（唯一持 token 的进程）；最小 capability，不授 `CAP_SYS_PTRACE` | **不同 UID**（fork 时切 UID + 剔除 token）；无特权能力 | 宿主侧进程，不进入容器（无容器 UID 语义） |
-| **网络** | 唯一出站：→ portal（SSE + POST，经 Traefik host:443）；不监听任何对外端口 | **无任何平台网络 IO**；只经 IPC 与 agentd 通讯；LLM 请求经 worker 内 provider 发 `llm.<base>`（占位 key，真 key 由 Traefik 注入，规格 §11） | 监听 `:8080`（仅宿主回环 `127.0.0.1:8080`）；internal 端点经 Traefik 回环到 portal |
-| **DB** | 不直连（无凭据） | 不直连 | **唯一业务写方**（D1'） |
-| **任务** | claim 长轮询领任务；lease 续期（随心跳）；准备工作（项目目录）；认领失败 release；**run 终态产物捕获上传（U13，issue #64，§6.6）** | 跑 `runToolLoop`；组装引擎参数（provider/tools/store/task） | 入队（`run_queue`）；租约判定与 re-claim；状态收敛 |
-| **事件** | 批量（250ms/2KB）、重试、顺序保证、spool 兜底 | 引擎回调 → IPC 即发（不批量） | 分配 seq、写 `run_events`、SSE 广播 |
-| **transcript**（~~/checkpoint~~ 已退役，#640） | store_request 的无状态转发（加 Authorization） | `TranscriptStore` HTTP adapter（IPC 版）的调用方 | 端点落 `transcript_rounds`（快照表随 #640 撤，见 §9.1 注与 §9.2） |
-| **审批** | 中转：worker await ↔ portal 审批单；SSE 快通道 + 轮询兜底；10min 超时拒绝 | 在 `executeTool` 包装层发起并 await；收到拒绝则返回 tool_result「被拒绝」 | 审批单 CRUD、决定写库、SSE 下发 |
-| **停止** | SSE `stop_request` / 心跳兜底 → IPC `abort` | `AbortController.abort()` → 引擎收敛 `aborted`（`src/loop.js:712-717`） | 写 `cancel_requested_at`；发 SSE；心跳响应兜底 |
-| **进程** | fork/kill worker；孤儿清理 | 单 run 生命周期 | Docker API 管容器 |
-| **明确不做** | 不执行工具、不碰 LLM、不解析 transcript 内容 | 不持凭据、不直连 portal/DB、不管理端口 | 不跑 agent、不执行工具、不自写 LLM 代理（规格 §4） |
+| **Credentials** | sole holder of the per-container token (env `ERIX_STATION_TOKEN`) | **no platform credentials at all** (the token is stripped from env at fork time) | holds DB credentials; validates the token |
+| **UID / privileges** | its own UID (the only process that holds the token); least capability, `CAP_SYS_PTRACE` is not granted | **a different UID** (UID switch at fork time + token stripped); no privileged capabilities | a host-side process that never enters the container (no container UID semantics) |
+| **Network** | sole outbound: → portal (SSE + POST, via Traefik host:443); does not listen on any outward-facing port | **no platform network IO whatsoever**; communicates with agentd only over IPC; LLM requests are sent by the provider inside the worker to `llm.<base>` (placeholder key, the real key is injected by Traefik, spec §11) | listens on `:8080` (host loopback only, `127.0.0.1:8080`); internal endpoints loop back to portal via Traefik |
+| **DB** | no direct connection (no credentials) | no direct connection | **the only business writer** (D1') |
+| **Tasks** | long-poll claim to pick up tasks; lease renewal (rides the heartbeat); preparation work (project directory); release on claim failure; **captures and uploads artifacts at run terminal state (U13, issue #64, §6.6)** | runs `runToolLoop`; assembles engine parameters (provider/tools/store/task) | enqueues (`run_queue`); lease adjudication and re-claim; state convergence |
+| **Events** | batching (250ms/2KB), retries, ordering guarantees, spool backstop | engine callback → sent immediately over IPC (no batching) | assigns seq, writes `run_events`, broadcasts over SSE |
+| **transcript** (~~/checkpoint~~ retired, #640) | stateless forwarding of store_request (adds Authorization) | the caller of the `TranscriptStore` HTTP adapter (the IPC variant) | the endpoint persists into `transcript_rounds` (the snapshot table was withdrawn along with #640, see the note in §9.1 and §9.2) |
+| **Approvals** | relay: worker await ↔ portal approval ticket; SSE fast lane + polling backstop; rejected after a 10min timeout | initiates and awaits inside the `executeTool` wrapper; on a rejection it returns a tool_result saying "rejected" | approval-ticket CRUD, writes the decision to the DB, delivers over SSE |
+| **Stop** | SSE `stop_request` / heartbeat backstop → IPC `abort` | `AbortController.abort()` → the engine converges to `aborted` (`src/loop.js:712-717`) | writes `cancel_requested_at`; emits SSE; the heartbeat response is the backstop |
+| **Processes** | forks/kills workers; orphan cleanup | a single run's lifecycle | manages containers via the Docker API |
+| **Explicitly does not** | does not execute tools, does not touch the LLM, does not parse transcript content | holds no credentials, no direct connection to portal/DB, does not manage ports | does not run agents, does not execute tools, does not write its own LLM proxy (spec §4) |
 
 ---
 
-## 4. portal ↔ agentd 协议（全出站）
+## 4. portal ↔ agentd protocol (all-outbound)
 
-### 4.1 总览
+### 4.1 Overview
 
-| 项 | 取值 |
+| Item | Value |
 |---|---|
-| Base URL | `https://station.<base>/api/internal`（容器内 `--add-host station.<base>:<本 FDE 网关 IP>`，H-B D-5；`station.<base>` 由 env §10 部署变量 `PORTAL_HOST` 决定） |
-| 网络路径 | **经 Traefik**：`Host(station.<base>) && PathPrefix(/api/internal)` + `ipAllowList`（由 `fde_networks` 精确派生，每 `subnet` 一条，topology.md §5.1）限源后回环到 portal `127.0.0.1:8080`；portal 对 internal 前缀不做 forwardAuth（鉴权靠 per-container token，审计由端点自身写 `audit_log` 关键动作） |
-| 认证 | 每个请求 `Authorization: Bearer <per-container token>`；portal 由 token 解出 `container_id` / `user_id`，后续所有 `:run_id` 资源校验归属该容器（防跨容器伪造 run_id） |
-| 连接 | 两条长驻出站连接：`GET .../stream`（SSE 下行）+ 循环 `POST .../claim`（长轮询）；其余为短请求 |
-| 语义基调 | **at-least-once + 幂等**：所有写端点携带客户端幂等键，portal 端 DB 唯一约束兜底；agentd 对所有 5xx/网络错误无限指数退避重试（见 §4.5） |
+| Base URL | `https://station.<base>/api/internal` (inside the container: `--add-host station.<base>:<this FDE's gateway IP>`, H-B D-5; `station.<base>` is determined by the env §10 deployment variable `PORTAL_HOST`) |
+| Network path | **via Traefik**: `Host(station.<base>) && PathPrefix(/api/internal)` + `ipAllowList` (derived exactly from `fde_networks`, one entry per `subnet`, topology.md §5.1); after source restriction it loops back to portal `127.0.0.1:8080`; portal does not run forwardAuth on the internal prefix (authentication relies on the per-container token, and auditing is done by the endpoint itself writing key actions to `audit_log`) |
+| Authentication | every request carries `Authorization: Bearer <per-container token>`; portal derives `container_id` / `user_id` from the token, and every later `:run_id` resource is verified as belonging to that container (guards against forged run_ids across containers) |
+| Connections | two long-lived outbound connections: `GET .../stream` (SSE downstream) + a looping `POST .../claim` (long poll); everything else is short requests |
+| Semantic baseline | **at-least-once + idempotent**: every write endpoint carries a client-side idempotency key, backstopped by a DB unique constraint on the portal side; agentd retries every 5xx/network error with unbounded exponential backoff (see §4.5) |
 
-### 4.2 上行端点（POST/PUT/GET，Bearer）
+### 4.2 Upstream endpoints (POST/PUT/GET, Bearer)
 
-| # | 端点 | 用途 | 请求体要点 | 响应要点 | 幂等 |
+| # | Endpoint | Purpose | Request-body highlights | Response highlights | Idempotency |
 |---|---|---|---|---|---|
-| U1 | `POST /api/internal/claim` | **领任务（长轮询）** | `{capacity, hold_ms}`（hold 上限 30s ⚠️） | `200 {ticket}` 或 `204`（hold 超时无任务） | lease + `claim_token`（见下） |
-| U2 | `PUT /api/internal/runs/:id/state` | `markRunState("running")` 的 run 生命周期信号；worker 结束后的宿主终态收敛 | `{state: "running"}` 或宿主终态 `{state: "finished"\|"failed", termination, usage, rounds, final_text, error?}` | `200` | 终态写入幂等（终态不可变，重复提交返回首次结果） |
-| U3 | `POST /api/internal/runs/:id/events` | **事件批量上报** | `{batch_id, events: [{client_event_id, type, ts, payload}]}` | `200 {stored, seq_first, seq_last}` | `client_event_id` 唯一（§7.3）。**#502：`stored` 只数 durable 档**（碎片不落库 ⇒ `stored` 常小于提交条数，`seq_first/seq_last` 全碎片批次为 `null`）——**协议形状一字未改**，runner 侧唯一读者是 agentd 的 debug 日志，无人按 `stored == events.length` 裁决 |
-| U4 | `POST /api/internal/heartbeat` | 心跳 + 租约续期 + stop 兜底轮询 | `{agent_version, runner_version?, build_revision?, runs: [{run_id, status, worker_pid, claim_token}], listeners?: [{port, pid, cwd, cmd, branch, started_at}]}`（`listeners` = 观测层 MVP 的 additive 字段，缺省 = 旧 agentd、不碰 `port_observations`，语义见 §4.2） | `200 {now, stop_run_ids: [], revoked: false, runs: [{run_id, lease}]}`（部分失败；`revoked` 字段保留但恒 false——吊销走鉴权阶段 `401 token_revoked`，见 §4.2） | 天然幂等（覆盖写 `last_heartbeat`、续 lease；逐 run 按 claim_token fencing；listeners 整批替换） |
-| U5 | `PUT /api/internal/runs/:id/transcript/rounds/:round` | store：`appendRound` | RoundRecord（含 `dedupKey`、`folded`、`messages`、`foldedPayload`） | `200 {inserted: bool}` | `UNIQUE(run_id, round)` + dedupKey（§9.3） |
-| U6 | `GET /api/internal/runs/:id/transcript` | store：`load` | — | `200 {records: [...]}` | 只读 |
-| U7 | `GET /api/internal/runs/:id/transcript/recall` | store：`recall` | query：`from_round` / `to_round` / `pattern` | `200 {text}` | 只读 |
-| ~~U8~~ | ~~`PUT /api/internal/runs/:id/checkpoint`~~ | ~~store：`saveRunSnapshot`~~ | **已退役（2026-11-17，#640）**：erix-agent 0.33.0 起引擎不再调用，端点与表一起删除；调用得 `404 not_found` | — | 恢复只靠账本 |
-| ~~U9~~ | ~~`GET /api/internal/runs/:id/checkpoint/latest`~~ | ~~store：`loadLatestRunSnapshot`~~ | **已退役（2026-11-17，#640）**，同上 ⇒ `404 not_found` | — | — |
-| U10 | `POST /api/internal/runs/:id/approvals` | 创建审批单 | `{tool_call_id, round, name, input_digest}` | `201 {approval_id}` | 一个工具调用至多一单（`approvals` `UNIQUE(run_id, tool_call_id)`，schema.sql） |
-| U11 | `GET /api/internal/approvals/:id` | 审批决定**轮询兜底** | — | `200 {status, decided_by?, decided_at?, note?}` | 只读 |
-| U12 | `POST /api/internal/runs/:id/release` | 主动放弃已领任务（准备工作失败 / worker 崩溃） | `{reason}` | `200`；portal 收敛：`runs.status='cancelling'` → queue `cancelled` + runs `finished`（aborted，A2）；否则 `attempts < max_attempts` → 回 `pending`（**attempts 不变**，A1）；`attempts >= max_attempts` → `done` + runs `failed(max_attempts_exceeded)`（耗尽） | 重复 release 返回首次结果 |
-| U13 | `PUT /api/internal/runs/:id/artifact` | **run 终态产物 bundle 上传**（issue #64 R1，§6.6） | body = tar.gz 字节流（`diff.patch` + `files/NNNNNN` 快照 + `manifest.json`）；header `X-Sha-256` | `200 {artifact_id, size, sha256, truncated}`；重复上传 `409 artifact_exists`（不覆盖） | `UNIQUE(run_id, kind)`（kind=`worktree_bundle`，迁移 0005）；**终态后租约已释放 → 不校验 X-Claim-Token**，鉴权 = per-container token + run 属主校验（与读端点族「终态放宽租约」同口径） |
+| U1 | `POST /api/internal/claim` | **Claim a task (long polling)** | `{capacity, hold_ms}` (hold cap 30s ⚠️) | `200 {ticket}` or `204` (hold expired with no task) | lease + `claim_token` (see below) |
+| U2 | `PUT /api/internal/runs/:id/state` | run lifecycle signal for `markRunState("running")`; host-side terminal-state convergence after the worker ends | `{state: "running"}` or host terminal state `{state: "finished"\|"failed", termination, usage, rounds, final_text, error?}` | `200` | terminal-state writes are idempotent (terminal states are immutable; duplicate submissions return the first result) |
+| U3 | `POST /api/internal/runs/:id/events` | **Batch event reporting** | `{batch_id, events: [{client_event_id, type, ts, payload}]}` | `200 {stored, seq_first, seq_last}` | `client_event_id` unique (§7.3). **#502: `stored` only counts the durable tier** (fragments are not persisted ⇒ `stored` is often less than the number submitted; for all-fragment batches `seq_first/seq_last` are `null`) — **the protocol shape is unchanged**; the only reader on the runner side is agentd's debug log, and nobody rules on `stored == events.length` |
+| U4 | `POST /api/internal/heartbeat` | heartbeat + lease renewal + stop fallback polling | `{agent_version, runner_version?, build_revision?, runs: [{run_id, status, worker_pid, claim_token}], listeners?: [{port, pid, cwd, cmd, branch, started_at}]}`(`listeners` = additive fields of the observation-layer MVP; omitted = old agentd, `port_observations` untouched; semantics in §4.2) | `200 {now, stop_run_ids: [], revoked: false, runs: [{run_id, lease}]}` (partial failure; the `revoked` field is kept but always false — revocation is handled at the auth phase with `401 token_revoked`, see §4.2) | naturally idempotent (overwrite `last_heartbeat`, renew lease; per-run fencing by claim_token; listeners replaced wholesale) |
+| U5 | `PUT /api/internal/runs/:id/transcript/rounds/:round` | store: `appendRound` | RoundRecord (includes `dedupKey`, `folded`, `messages`, `foldedPayload`) | `200 {inserted: bool}` | `UNIQUE(run_id, round)` + dedupKey (§9.3) |
+| U6 | `GET /api/internal/runs/:id/transcript` | store: `load` | — | `200 {records: [...]}` | read-only |
+| U7 | `GET /api/internal/runs/:id/transcript/recall` | store: `recall` | query: `from_round` / `to_round` / `pattern` | `200 {text}` | read-only |
+| ~~U8~~ | ~~`PUT /api/internal/runs/:id/checkpoint`~~ | ~~store: `saveRunSnapshot`~~ | **retired (2026-11-17, #640)**: since erix-agent 0.33.0 the engine no longer calls it; the endpoint and its table were dropped together; calls get `404 not_found` | — | recovery relies on the ledger alone |
+| ~~U9~~ | ~~`GET /api/internal/runs/:id/checkpoint/latest`~~ | ~~store: `loadLatestRunSnapshot`~~ | **retired (2026-11-17, #640)**, same as above ⇒ `404 not_found` | — | — |
+| U10 | `POST /api/internal/runs/:id/approvals` | create an approval request | `{tool_call_id, round, name, input_digest}` | `201 {approval_id}` | at most one request per tool call (`approvals` `UNIQUE(run_id, tool_call_id)`, schema.sql) |
+| U11 | `GET /api/internal/approvals/:id` | **polling fallback** for approval decisions | — | `200 {status, decided_by?, decided_at?, note?}` | read-only |
+| U12 | `POST /api/internal/runs/:id/release` | deliberately abandon a claimed task (prep failure / worker crash) | `{reason}` | `200`; portal convergence: `runs.status='cancelling'` → queue `cancelled` + runs `finished` (aborted, A2); otherwise `attempts < max_attempts` → back to `pending` (**attempts unchanged**, A1); `attempts >= max_attempts` → `done` + runs `failed(max_attempts_exceeded)` (exhausted) | duplicate release returns the first result |
+| U13 | `PUT /api/internal/runs/:id/artifact` | **run terminal-state artifact bundle upload** (issue #64 R1, §6.6) | body = tar.gz byte stream (`diff.patch` + `files/NNNNNN` snapshots + `manifest.json`); header `X-Sha-256` | `200 {artifact_id, size, sha256, truncated}`; duplicate upload `409 artifact_exists` (no overwrite) | `UNIQUE(run_id, kind)` (kind=`worktree_bundle`, migration 0005); **after the terminal state the lease is already released → X-Claim-Token is not checked**; auth = per-container token + run ownership check (same rule as the read-endpoint family's "lease relaxed after terminal state") |
 
-**claim（U1）长轮询 hold 语义与超时**：
+**claim (U1) long-polling hold semantics and timeouts**:
 
 ```
 agentd                          portal
   │── POST /claim {hold_ms:30000} ─▶│
-  │                                 │ 有 pending 行：
+  │                                 │ pending rows exist:
   │                                 │   SELECT ... FOR UPDATE SKIP LOCKED
   │                                 │   → status='claimed', claimed_at=now,
   │                                 │     lease_until=now+90s, attempts++
   │◀────────── 200 {ticket} ────────│
-  │                                 │ 无 pending 行：挂起连接（不持有事务/锁）
-  │                                 │   · DB LISTEN/NOTIFY 或进程内事件唤醒 → 再查一次
-  │                                 │   · 到 hold_ms 仍无 → 204
-  │◀────────── 204 ─────────────────│（agentd 立即发起下一次 claim）
+  │                                 │ no pending rows: park the connection (holds no transaction/lock)
+  │                                 │   · DB LISTEN/NOTIFY or an in-process event wakes it → query once more
+  │                                 │   · still none at hold_ms → 204
+  │◀────────── 204 ─────────────────│(agentd immediately issues the next claim)
 ```
 
-- ticket 载荷：`{queue_id, claim_token, lease_expires_at, run: {id, session_id, attempt, project: {name, root_path}, task, message_id, model, resume, attachments}}`（`lease_expires_at` 为 API 载荷字段名，对应 schema 列 `run_queue.lease_until`，见 portal.md §9.3；`attempt` = 本次 claim 后的 `run_queue.attempts`，供 worker 生成 `client_event_id` 与审计；`resume = attempt > 1`）。
-- `claim_token`：本次认领的凭证；U2/U3/U5-U12 携带（header `X-Claim-Token`）、**心跳 U4 逐 run 携带**（`runs[].claim_token`），portal 校验「该 run 当前有效租约 = 此 token」——**防止旧 agentd（崩溃恢复后）与新 agentd 双写同一 run**（re-claim 后旧 token 失效，`409 lease_lost` / 心跳 `lease_lost`）。
-- **领取资格（user_id 路由，issue #8；A2 收紧）**：portal 按「认领容器的 user_id == run 归属 user_id」（run → session → user，由 token 解出）判定领取资格，**不以 `run_queue.container_id`（容器实例）过滤**——容器重建后新容器（同 user）天然可领取旧队列行；`container_id` 仅作入队时目标快照、`owner_container_id` 记当前持有者（schema.sql §8 / model.md §1.16）。**同时只认领 `runs.status IN ('queued','running')` 的 run**：`cancelling`（用户已 stop）/ 终态（`finished`/`failed`）绝不进入认领结果（A2）。
-- **唤醒机制**：portal 在 `POST /messages` 入队后 `NOTIFY run_queue`（或单节点进程内 EventEmitter，规格 §10.2 同构）唤醒挂起的 claim；这是「拉取 + portal 侧事件唤醒」，push 优化（P2）后置 ⚠️。
-- 并发容量：`capacity` = agentd 当前可再接收的 run 数（§13）；portal 一次至多派发 `capacity` 条（响应数组或逐条，实现细节，契约按单条设计、数组为兼容扩展）。
+- ticket payload: `{queue_id, claim_token, lease_expires_at, run: {id, session_id, attempt, project: {name, root_path}, task, message_id, model, resume, attachments}}`(`lease_expires_at` is the API payload field name, mapping to the schema column `run_queue.lease_until`, see portal.md §9.3; `attempt` = `run_queue.attempts` after this claim, used by the worker to generate `client_event_id` and for auditing; `resume = attempt > 1`).
+- `claim_token`: the credential for this claim; carried by U2/U3/U5-U12 (header `X-Claim-Token`) and **carried per run by heartbeat U4** (`runs[].claim_token`); portal validates that the run's current valid lease is exactly this token — **preventing an old agentd (after crash recovery) and a new agentd from double-writing the same run** (after re-claim the old token is invalid, `409 lease_lost` / heartbeat `lease_lost`).
+- **Claim eligibility (user_id routing, issue #8; tightened by A2)**: portal decides eligibility by "the claiming container's user_id == the run's owning user_id" (run → session → user, derived from the token), and **never filters by `run_queue.container_id` (the container instance)** — after a container rebuild the new container (same user) can naturally claim the old queue rows; `container_id` is only a target snapshot taken at enqueue time, while `owner_container_id` records the current holder (schema.sql §8 / model.md §1.16). **At the same time only runs with `runs.status IN ('queued','running')` are claimed**: `cancelling` (user already stopped it) / terminal states (`finished`/`failed`) never enter the claim result (A2).
+- **Wake-up mechanism**: after enqueuing on `POST /messages`, portal runs `NOTIFY run_queue` (or, on a single node, an in-process EventEmitter; spec §10.2 isomorphic) to wake the parked claim; this is "pull + portal-side event wake-up"; the push optimization (P2) is deferred ⚠️.
+- Concurrency capacity: `capacity` = the number of runs agentd can still accept right now (§13); portal dispatches at most `capacity` items at a time (a response array vs. item-by-item is an implementation detail; the contract is designed per item, with the array as a compatibility extension).
 
-**heartbeat（U4）语义**：
+**heartbeat (U4) semantics**:
 
-- 间隔 **15s**（⚠️）；每次携带当前活跃 run 列表，**逐 run 携带 `claim_token`** → portal 对每个 run 校验「当前有效租约的 `claim_token` == 请求携带值」后决定是否续租（`lease_until = now + 90s` ⚠️）。
-- 请求体（U4）：
+- Interval **15s** (⚠️); each beat carries the current active run list and **carries `claim_token` per run** → portal decides whether to renew the lease only after validating, for every run, that "the `claim_token` of the current valid lease == the value carried in the request" (`lease_until = now + 90s` ⚠️).
+- Request body (U4):
 
   ```json
   {
@@ -241,14 +243,14 @@ agentd                          portal
   }
   ```
 
-  `listeners`（端口呈现优化 MVP，迁移 `0022 port_observations`，additive）：agentd 采样 `/proc` 得到的
-  **真实监听快照**（最多 64 条；采样失败只报空数组，绝不拖死心跳）。portal 对该容器**整批替换**
-  `port_observations`（未观测到的端口自然消失，陈旧注解无需显式释放），供 `GET /api/me/ports` 附
-  `observed` 注解（portal.md §4.7a）。**缺字段 = 旧 agentd 未上报 ⇒ 不碰观测**（与「上报了空数组 =
-  此刻什么都没在听」语义不同）；写库失败只警告，不影响心跳其余语义（新 agentd + 未跑 0022 的旧库也要能跑）。
-  定位是**只读观测展示**，不是端口管控（#246 不变式：不检查、不限制、不 reconcile）。
+  `listeners` (port-surfacing optimization MVP, migration `0022 port_observations`, additive): sampled by agentd from `/proc`, a
+  **snapshot of real listeners** (at most 64 entries; a sampling failure reports an empty array only and never dooms the heartbeat). Portal **replaces wholesale**
+  `port_observations` for that container (unobserved ports disappear naturally; stale annotations need no explicit release), so `GET /api/me/ports` can attach
+  `observed` annotations (portal.md §4.7a). **A missing field = an old agentd that never reported ⇒ observability is untouched** (different from "an empty array was reported =
+  nothing is listening right now"); a DB write failure only warns and does not affect the rest of the heartbeat semantics (a new agentd plus an old DB without 0022 must still work).
+  Its role is **read-only observability display**, not port governance (the #246 invariant: no checking, no restricting, no reconcile).
 
-- 响应（**部分失败**：单个 run 的租约丢失不使整次心跳失败）：
+- Response (**partial failure**: losing a single run's lease does not fail the whole heartbeat):
 
   ```json
   {
@@ -262,784 +264,784 @@ agentd                          portal
   }
   ```
 
-- 逐 run 结果语义：`lease: renewed` = claim_token 匹配，已续租；`lease: lease_lost` = claim_token 不匹配（该 run 已被 re-claim / 租约易主）→ agentd **本地 abort 该 run 的 worker、丢弃其缓冲与 spool**，不再续传该 run 的任何写。
-- `lease_lost` vs `revoked`：`lease_lost` 是 **run 级**（单个 run 的租约被取代），在 `200` 内表达；`revoked`（token 吊销 / offboard）是 **容器级**且**不在 `200` 内表达**——吊销由 `authenticateContainer` 在鉴权阶段直接返回 `401 token_revoked`（三条路径同径：SSE revoke / claim 401 / heartbeat 401 → `beginRevoke`，issue #22 方案②）。agentd 收到即 drain（abort 全部在跑 run → 等 worker 真退出 → 清场）后退出（审计 #34 F-A/F-C）。`401/5xx` 对非吊销原因才是整次心跳失败（指数退避重试）。
-- 响应 `stop_run_ids`：portal 侧 `cancel_requested_at` 已置位但 SSE `stop_request` 可能未达的 run——**停止指令的兜底通道**（SSE 为主、心跳为备）。
-- portal 侧判定：**连续 3 次心跳丢失（45s ⚠️）判容器死**（`containers.status → exited` 语义，model.md §2.4）；run 级处置走租约到期 re-claim（§6.4/§6.5）。
+- Per-run result semantics: `lease: renewed` = claim_token matched, lease renewed; `lease: lease_lost` = claim_token mismatched (that run has been re-claimed / its lease changed hands) → agentd **aborts that run's worker locally and discards its buffer and spool**, never resuming any write for that run.
+- `lease_lost` vs `revoked`: `lease_lost` is **run-level** (a single run's lease was superseded), expressed inside `200`; `revoked` (token revocation / offboard) is **container-level** and **is not expressed inside `200`** — revocation is returned directly by `authenticateContainer` at the auth phase as `401 token_revoked` (three signal sources take one path: SSE revoke / claim 401 / heartbeat 401 → `beginRevoke`, issue #22 option ②). On receiving it agentd drains (aborts every running run → waits for the worker to really exit → clears the field) and then exits (audit #34 F-A/F-C). Only `401/5xx` for non-revocation reasons fails the whole heartbeat (exponential-backoff retries).
+- Response `stop_run_ids`: runs whose `cancel_requested_at` has already been set on the portal side but whose SSE `stop_request` may not have arrived — **the fallback channel for stop commands** (SSE primary, heartbeat as backup).
+- Portal-side determination: **3 consecutive missed heartbeats (45s ⚠️) declare the container dead** (`containers.status → exited` semantics, model.md §2.4); run-level handling goes through lease-expiry re-claim (§6.4/§6.5).
 
-**usage 上报**：不单设端点——run 用量随 U2 终态载荷（`usage`）上报，portal 同事务写 `runs.usage` + `usage_ledger`（`source='erix'`，一 run 一条，`UNIQUE(run_id, source)`，model.md §1.14）。
+**usage reporting**: no dedicated endpoint — run usage is reported with the U2 terminal payload (`usage`), and portal writes `runs.usage` + `usage_ledger` in the same transaction (`source='erix'`, one row per run, `UNIQUE(run_id, source)`, model.md §1.14).
 
-### 4.3 下行通道：`GET /api/internal/stream`（SSE）
+### 4.3 Downstream channel: `GET /api/internal/stream` (SSE)
 
-常连；断线指数退避重连（1s→2s→5s→10s→30s 封顶）。事件类型表：
+Kept open continuously; on disconnect, reconnect with exponential backoff (1s→2s→5s→10s→30s capped). Event type table:
 
-| `event:` | 字段 | 语义 | agentd 动作 |
+| `event:` | Fields | Semantics | agentd action |
 |---|---|---|---|
-| `run_assigned` | `{run_id, queue_id}` | **唤醒 hint**：有新任务可领。**不携带权威载荷**（载荷以 claim 响应为准）——hint 到达时任务可能已被其他 capacity 领走，agentd 必须容忍 | 若当前 claim 处于 hold 间隙则立即发起 claim |
-| `approval_decision` | `{approval_id, run_id, decision, note, decided_at}` | 审批结果**快通道** | resolve 对应 worker 的 await（§10） |
-| `stop_request` | `{run_id, reason}` | portal 已写 `cancel_requested_at`（portal.md §4.5），要求终止 | IPC `abort` → worker；若无此 run（已结束）忽略 |
-| `steer_request` | `{run_id}` | **转向请求**（issue #370，portal.md §4.3a）：那句话已进 `queued_inputs`，portal 已给该 run 打 `cancel_requested_at` 但 **`runs.status` 仍是 `running`** | IPC `steer_arm` → worker **装标记**（**不发 `abort`、不起 SIGKILL 宽限**，见 §5 与 §6.3-9）；无此 run 或 worker 已退 ⇒ 忽略（队列仍在 DB，终态出队会把它投成新 run） |
-| `revoke` | `{reason}` | token 吊销 / 容器停用 | 停领新任务；**abort 全部在跑 run**（worker 收敛）后退出——三个信号源（SSE revoke / claim 401 / heartbeat 401 token_revoked）同径（issue #22 beginRevoke） |
-| `ping` | `{ts}` | 15s 保活（也可作 SSE 注释行） | 更新「下行健康」标记；连续丢失触发重连 |
+| `run_assigned` | `{run_id, queue_id}` | **wake-up hint**: a new task can be claimed. **Carries no authoritative payload** (the claim response is authoritative) — by the time the hint arrives the task may already have been taken by other capacity, and agentd must tolerate that | if the current claim is inside a hold gap, issue a claim immediately |
+| `approval_decision` | `{approval_id, run_id, decision, note, decided_at}` | **fast channel** for approval results | resolve the await of the corresponding worker (§10) |
+| `stop_request` | `{run_id, reason}` | portal has already written `cancel_requested_at` (portal.md §4.5) and demands termination | IPC `abort` → worker; if there is no such run (already finished), ignore it |
+| `steer_request` | `{run_id}` | **steer request** (issue #370, portal.md §4.3a): that sentence is already in `queued_inputs`, and portal has stamped `cancel_requested_at` on the run but **`runs.status` is still `running`** | IPC `steer_arm` → the worker **arms the flag** (**no `abort` is sent and no SIGKILL grace period starts**; see §5 and §6.3-9); if there is no such run or the worker already exited ⇒ ignore (the queue row stays in the DB; dequeue at the terminal state will project it as a new run) |
+| `revoke` | `{reason}` | token revocation / container decommission | stop claiming new tasks; **abort every running run** (workers converge) and then exit — the three signal sources (SSE revoke / claim 401 / heartbeat 401 token_revoked) take one path (issue #22 beginRevoke) |
+| `ping` | `{ts}` | 15s keep-alive (may also be sent as an SSE comment line) | update the "downstream health" flag; consecutive losses trigger a reconnect |
 
-> **为什么 SSE 下行而非 portal push 容器 :3000**：原方案（规格 §10.3「portal → 容器 HTTP」）要求容器监听端口 + portal 持 token 主动向容器出示。出站模型下容器**零监听、零入站**，安全收益见 §11.2。下行实时性需求只有三类（派单唤醒 / 审批决定 / 停止），SSE 全部覆盖；其中派单本就是拉取语义（claim），`run_assigned` 只是降低空转延迟的 hint。
+> **Why SSE downstream instead of the portal pushing to the container's :3000**: the original design (spec §10.3 "portal → container HTTP") required the container to listen on a port and the portal to hold a token and present it to the container on its own initiative. Under the outbound model the container has **zero listeners and zero inbound connections**; see §11.2 for the security gains. Downstream real-time needs are of only three kinds (dispatch wake-up / approval decision / stop), and SSE covers all of them; dispatch itself is already pull semantics (claim), so `run_assigned` is merely a hint that reduces idle latency.
 
-### 4.4 认证、授权与审计
+### 4.4 Authentication, authorization, and audit
 
-- token 生成：建容器时 portal 生成原文（`crypto.randomBytes(32)` base64url），**仅存哈希**（`containers.runner_token_hash`）并**注入容器 env `ERIX_STATION_TOKEN`**（D1'）；轮换/容器重建时 `token_generation + 1`，旧代次哈希失配 → `401 token_revoked`（issue #12）。
-- portal 只**校验**哈希、不再向容器出示原文（方向反转，出站模型）；`revoked_at` / `rotated_at` 记录吊销/轮换时刻（schema.sql / model.md §1.4）。
-- 每个 internal 请求：portal 校验 token → 解出容器 → 校验 `:id`（run/approval）归属该容器的用户 → 动作落 `audit_log`（`actor_id` 为容器属主；审批创建/状态收敛/心跳吊销响应等关键动作）。
-- token 泄漏处置：offboarding/吊销即失效（`401 token_revoked`）；容器重建时换新 token（§12）。
+- token generation: when the container is created, portal generates the plaintext (`crypto.randomBytes(32)` base64url), **stores only the hash** (`containers.runner_token_hash`) and **injects it into the container env `ERIX_STATION_TOKEN`** (D1'); on rotation / container rebuild `token_generation + 1`, and a hash from an older generation mismatches → `401 token_revoked` (issue #12).
+- portal only **verifies** the hash and never again presents the plaintext to the container (direction reversed, outbound model); `revoked_at` / `rotated_at` record the revocation / rotation moments (schema.sql / model.md §1.4).
+- every internal request: portal validates the token → resolves the container → validates that the `:id` (run/approval) belongs to that container's user → the action is written to `audit_log` (`actor_id` is the container's owner; the key actions are approval creation / state convergence / heartbeat revocation responses and the like).
+- token leak handling: offboarding/revocation invalidates it at once (`401 token_revoked`); a rebuilt container gets a new token (§12).
 
-### 4.5 错误码与重试策略
+### 4.5 Error codes and retry policy
 
-internal 端点错误信封沿用 portal.md §1.1；下表为本通道特有 code：
+The internal endpoints reuse the error envelope of portal.md §1.1; the table below lists the codes specific to this channel:
 
-| HTTP | code | 含义 | agentd 处理 |
+| HTTP | code | Meaning | agentd handling |
 |---|---|---|---|
-| 401 | `token_invalid` / `token_revoked` | token 错/吊销 | 停领新任务；`token_revoked` 时按 `revoke` 流程退出 |
-| 403 | `run_ownership_mismatch` | run 不属本容器 | 记日志告警（视为 bug/攻击），不重试 |
-| 404 | `run_not_found` | run 不存在（已清理） | 停止相关上报，收敛本地状态 |
-| 409 | `run_terminal` | 向终态 run 写事件/state（checkpoint 已退役 #640） | 幂等命中：视为成功（`stored` 语义），不再重试 |
-| 409 | `lease_lost` | `X-Claim-Token` 失效（run 已被 re-claim）；心跳 U4 则以 run 级 `lease: lease_lost` 表达（非 HTTP 错误，§4.2） | 本地 abort 该 run 的 worker（若还在跑），丢弃缓冲与 spool |
-| ~~409~~ | ~~`checkpoint_stale`~~ | **已退役（#640）**：run snapshot 删除后不再产生 | 视为「本快照已过期」，**不重试**（以最新为准，§9.5） |
-| 400 | `validation_failed` | 载荷不合法（与公开端点统一 400，portal.md §9.13） | 不重试，记错误日志（视为 bug） |
-| 429 | `rate_limited` | portal 自我保护 | 遵循 `Retry-After` 退避 |
-| 5xx / 网络错误 | — | portal/DB 抖动 | **无限指数退避重试**（1s→2s→5s→10s→30s 封顶，抖动 ±20%）；事件缓冲走 §7.4 背压与 spool |
+| 401 | `token_invalid` / `token_revoked` | wrong token / revoked | stop claiming new tasks; on `token_revoked` exit via the `revoke` flow |
+| 403 | `run_ownership_mismatch` | the run does not belong to this container | log an alert (treated as a bug/attack); do not retry |
+| 404 | `run_not_found` | the run does not exist (already cleaned up) | stop the related reporting and converge the local state |
+| 409 | `run_terminal` | writing events/state to a terminal run (checkpoint retired, #640) | idempotent hit: treated as success (`stored` semantics); no further retry |
+| 409 | `lease_lost` | `X-Claim-Token` invalid (the run has been re-claimed); heartbeat U4 instead expresses it at run level as `lease: lease_lost` (not an HTTP error, §4.2) | abort that run's worker locally (if it is still running) and discard its buffer and spool |
+| ~~409~~ | ~~`checkpoint_stale`~~ | **retired (#640)**: no longer produced after run snapshots were deleted | treat it as "this snapshot is stale"; **do not retry** (the newest version wins, §9.5) |
+| 400 | `validation_failed` | payload invalid (unified with the public endpoints' 400, portal.md §9.13) | do not retry; log the error (treated as a bug) |
+| 429 | `rate_limited` | portal self-protection | honour the `Retry-After` backoff |
+| 5xx / network error | — | portal/DB jitter | **unbounded exponential-backoff retries** (1s→2s→5s→10s→30s capped, jitter ±20%); event buffering follows the backpressure and spool rules of §7.4 |
 
-> 补充 run 级错误码（`runs.error.code` 取值，经 U2 终态载荷上报、**非 HTTP code**）：`max_attempts_exceeded`（attempts 耗尽，portal 置终态，§6.4/§6.5）、`spool_full`（spool 写满且内存队列也满，worker 主动失败，§7.5）、`container_exited`（容器死亡且 attempts 耗尽后的终态标注）。这些码的展示口径见 portal.md §6.4。
+> Additional run-level error codes (values of `runs.error.code`, reported via the U2 terminal payload, **not HTTP codes**): `max_attempts_exceeded` (attempts exhausted, portal sets the terminal state, §6.4/§6.5), `spool_full` (the spool is full and the in-memory queue is full too, so the worker fails itself, §7.5), `container_exited` (the terminal annotation applied after the container died with attempts exhausted). The display rules for these codes are in portal.md §6.4.
 
 ---
 
-## 5. agentd ↔ worker IPC 消息表
+## 5. agentd ↔ worker IPC message table
 
-传输：Node `child_process.fork` 内建 IPC 通道（JSON 序列化，有序、可靠、带背压信号）。所有消息 `{type, ...}`；请求/响应式消息带 `req_id`（worker 侧单调递增）。
+Transport: the IPC channel built into Node `child_process.fork` (JSON serialization, ordered, reliable, with backpressure signals). All messages are `{type, ...}`; request/response-style messages carry a `req_id` (monotonically increasing on the worker side).
 
-| `type` | 方向 | 字段 | 语义 |
+| `type` | Direction | Fields | Semantics |
 |---|---|---|---|
-| `worker_ready` | worker→agentd | `{pid}` | fork 后握手；agentd 收到后才发 `run_start` |
-| `run_start` | agentd→worker | `{run_id, session_id, attempt, task, cwd, project, model, resume, attachments, config: {model_config_path, reflection, wrapup}}` | worker 据此组装 `runToolLoop` 参数（§6.3；`config.json` 内为占位 key + `endpoint=https://llm.<base>/v1`，无独立 key 文件）；`cwd` = 项目目录 `~/projects/<project>`（D8 修订 2026-09-24 起，不再用 worktree）；`attempt` = 本次 start 次数（生成 `client_event_id`，§7.3）；`reflection`/`wrapup` 引擎策略由 portal 随 run_start 下发（§6.3-8 的载体） |
-| `event` | worker→agentd | `{run_id, client_event_id, type, ts, payload}` | 引擎回调透传（`onEvent` 8 类 / `onDelta` / `onReasoningDelta` / `onToolCall` / `onJudge`），**逐条即发**，批量在 agentd（§7.2）；`onUsage` **不产 IPC `event`**（仅喂 U2 终态载荷，§6.3-6）；`client_event_id` = `run_id:attempt:计数`（§7.3，重启/重领不碰撞） |
-| `store_request` | worker→agentd | `{req_id, method, args}` | `method ∈ appendRound/load/loadRawRows/recall/markRunState/saveRunState/loadRunState/loadRunStateStatus`（`saveRunSnapshot` / `loadLatestRunSnapshot` 已于 #640 删除；⚠ **#500 的恢复行三件套 `appendRecoveryRow` / `listRecoveryRows` / `clearRecoveryRows`（名字现查 `runner/lib/ipc.js`）同走 `store_request`，但本清单与 §9.1 表至今未登记**——代码面现由 `runner/test/agentd-store-route.test.js` #501 判据② 钉住「白名单每项必须有 agentd case」，文档面待补）；agentd 映射到 U2/U5-U9/runstate（§9.1），加 token 转发；`recall` 为 legacy 兼容，`loadRunStateStatus` 为宿主扩展 |
-| `store_response` | agentd→worker | `{req_id, ok, result?, error?: {code, message, retryable}}` | 对应 `store_request`；`ok:false` 时 worker 侧 adapter 按 §9.2 重试策略处理 |
-| `approval_request` | worker→agentd | `{req_id, run_id, tool_call_id, round, name, input_digest}` | `executeTool` 包装层发起；worker 挂起等待 |
-| `approval_decision` | agentd→worker | `{req_id, approval_id, decision: "approved"\|"denied", note?}` | resolve worker 的 await；超时/拒绝语义见 §10 |
-| `abort` | agentd→worker | `{run_id, reason}` | 停止指令（SSE `stop_request` 或心跳兜底触发）；worker 调 `AbortController.abort()` |
-| `steer_arm` | agentd→worker | `{run_id}` | **（issue #370）「本轮跑完再停」的标记，不是停止指令**。worker 只置一个布尔，真正 `abort()` 的位置是引擎的 `onRound`（§6.3-9）。**与 `abort` 的区别就是本条存在的全部理由**：`abort` 那条路径 agentd 同时起 5s SIGKILL 宽限并按进程组杀（§2.4），会把正在执行的工具调用砍成残缺；`steer_arm` 不动 `ctx.dropped`、不起宽限、不杀进程组，于是本轮的轮次与 usage 完整。终态信封的 `termination.detail` 补 `'steered'`（**不改 `reason`**，仍 `aborted`）供前端区分展示 |
-| `run_finished` | worker→agentd | `{run_id, ok, termination?, usage?, rounds?, final_text?, error?: {code, message, retryable}}` | `runToolLoop` resolve/reject 后发送；worker 随后自行 `process.exit` |
-| `log` | worker→agentd | `{run_id, level, msg}` | stdout/stderr 转发（agentd 加 run 前缀统一输出，§14） |
-| `shell_liveness` | worker→agentd | `{run_id, phase: "spawn"\|"heartbeat"\|"exit", pgid, command?, elapsed_ms?}` | **（issue #288）宿主内部信号，不是事件**：`spawn`/`exit` 报子命令的进程组 id（shell 工具 `spawn(..., {detached:true})` ⇒ 子命令自成一组，**不在 worker 组里**），agentd 记入本次 attempt 的登记集，在每一条 worker 终止路径（watchdog kill / abort / 退出清理）SIGKILL worker 组**之后**逐个 `-pgid` 补杀（否则常驻命令会跨 attempt 无限累加）；`heartbeat`（默认 30s，`ERIX_SHELL_LIVENESS_MS`）是 shell 执行期零引擎 IPC 期间的保活冒泡，依赖「任意 IPC 刷 `lastIpcAt`」这条既有口径防止 F6 watchdog 误杀真在跑的长命令。**两者都不得进事件通道**（不落 `run_events`、不推 SSE），agentd 侧只 `log('debug', …)` 记账 |
+| `worker_ready` | worker→agentd | `{pid}` | Handshake after fork; agentd sends `run_start` only after receiving it |
+| `run_start` | agentd→worker | `{run_id, session_id, attempt, task, cwd, project, model, resume, attachments, config: {model_config_path, reflection, wrapup}}` | the worker uses this to assemble the `runToolLoop` arguments (§6.3; `config.json` holds a placeholder key + `endpoint=https://llm.<base>/v1`, with no separate key file); `cwd` = the project directory `~/projects/<project>` (since the D8 revision 2026-09-24, worktree is no longer used); `attempt` = the count of this start (generates `client_event_id`, §7.3); the `reflection`/`wrapup` engine policies are sent down by portal together with run_start (the carrier of §6.3-8) |
+| `event` | worker→agentd | `{run_id, client_event_id, type, ts, payload}` | engine callbacks passed through (`onEvent` 8 kinds / `onDelta` / `onReasoningDelta` / `onToolCall` / `onJudge`), **sent immediately one by one**, batching happens in agentd (§7.2); `onUsage` **does not emit an IPC `event`** (it only feeds the U2 terminal payload, §6.3-6); `client_event_id` = `run_id:attempt:counter` (§7.3, no collision across restart / re-claim) |
+| `store_request` | worker→agentd | `{req_id, method, args}` | `method ∈ appendRound/load/loadRawRows/recall/markRunState/saveRunState/loadRunState/loadRunStateStatus`(`saveRunSnapshot` / `loadLatestRunSnapshot` were deleted in #640; ⚠ **#500's recovery-row trio `appendRecoveryRow` / `listRecoveryRows` / `clearRecoveryRows` (names looked up live in `runner/lib/ipc.js`) also travels over `store_request`, but neither this list nor the §9.1 table has ever registered them** — on the code side this is now pinned by `runner/test/agentd-store-route.test.js` #501 criterion ② "every whitelist entry must have an agentd case", on the documentation side it is still to be added); agentd maps them to U2/U5-U9/runstate (§9.1) and adds token forwarding; `recall` is for legacy compatibility, `loadRunStateStatus` is a host extension |
+| `store_response` | agentd→worker | `{req_id, ok, result?, error?: {code, message, retryable}}` | the counterpart of `store_request`; when `ok:false` the worker-side adapter handles it per the §9.2 retry policy |
+| `approval_request` | worker→agentd | `{req_id, run_id, tool_call_id, round, name, input_digest}` | initiated by the `executeTool` wrapper layer; the worker suspends and waits |
+| `approval_decision` | agentd→worker | `{req_id, approval_id, decision: "approved"\|"denied", note?}` | resolves the worker's await; for timeout / denial semantics see §10 |
+| `abort` | agentd→worker | `{run_id, reason}` | stop command (triggered by SSE `stop_request` or the heartbeat fallback); the worker calls `AbortController.abort()` |
+| `steer_arm` | agentd→worker | `{run_id}` | **(issue #370) the "finish this round, then stop" marker, not a stop command**. the worker only sets a boolean; where the real `abort()` happens is the engine's `onRound` (§6.3-9). **The difference from `abort` is the entire reason this entry exists**: on the `abort` path agentd simultaneously starts a 5s SIGKILL grace period and kills by process group (§2.4), which cuts an in-flight tool call into a truncated state; `steer_arm` does not touch `ctx.dropped`, does not start the grace period, does not kill the process group, so this round's rounds and usage stay complete. The terminal envelope's `termination.detail` gains `'steered'` (**`reason` is not changed**, still `aborted`) so the front end can distinguish them in display |
+| `run_finished` | worker→agentd | `{run_id, ok, termination?, usage?, rounds?, final_text?, error?: {code, message, retryable}}` | sent after `runToolLoop` resolves/rejects; the worker then `process.exit` on its own |
+| `log` | worker→agentd | `{run_id, level, msg}` | stdout/stderr forwarding (agentd adds a run prefix and emits uniformly, §14) |
+| `shell_liveness` | worker→agentd | `{run_id, phase: "spawn"\|"heartbeat"\|"exit", pgid, command?, elapsed_ms?}` | **(issue #288) a host-internal signal, not an event**: `spawn`/`exit` report the child command's process-group id (the shell tool's `spawn(..., {detached:true})` ⇒ the child command forms its own group, **not inside the worker group**), which agentd records into the registration set of the current attempt and then, on every worker termination path (watchdog kill / abort / exit cleanup), re-kills one by one as `-pgid` **after** SIGKILLing the worker group (otherwise resident commands would accumulate across attempts without bound); `heartbeat` (default 30s, `ERIX_SHELL_LIVENESS_MS`) is the keep-alive bubbling during shell execution, when there is zero engine IPC, and it relies on the existing rule "any IPC refreshes `lastIpcAt`" to keep the F6 watchdog from mistakenly killing a long command that really is running. **Neither may enter the event channel** (not written to `run_events`, not pushed over SSE); the agentd side only books it with `log('debug', …)` |
 
-> **背压**：`process.send()` 返回 `false` 表示通道缓冲满 → worker 暂停发送并等 `drain`；但引擎回调（`onEvent` 等）是同步 void（`src/loop.js:1124-1126` 的 `emitEvent` 不等待），无法反压引擎。因此 worker 侧维护**内存事件队列**（上限见 §7.4），`event` 消息一律先入队再由发送循环 drain。
+> **Backpressure**: `process.send()` returning `false` means the channel buffer is full → the worker pauses sending and waits for `drain`; but the engine callbacks (`onEvent` etc.) are synchronous void (`emitEvent` at `src/loop.js:1124-1126` does not wait), so the engine cannot be back-pressured. Therefore the worker side maintains an **in-memory event queue** (for the limit see §7.4); `event` messages are always enqueued first and then drained by the send loop.
 
-> **为什么不用 worker 本地 HTTP（127.0.0.1）**：fork IPC 自带有序/可靠/背压，零端口零配置；loopback HTTP 是「第二条路」，无收益。
+> **Why not worker-local HTTP (127.0.0.1)**: fork IPC ships with ordered/robust/backpressured delivery, zero ports and zero configuration; loopback HTTP would be "a second path" with no benefit.
 
 ---
 
-## 6. run 生命周期状态机
+## 6. run lifecycle state machine
 
-### 6.1 组合状态（runs.status × run_queue.status × 容器侧进程态）
+### 6.1 Combined state (runs.status × run_queue.status × container-side process state)
 
 ```
  portal: POST /messages
-   │  同事务：runs(queued) + run_queue(pending) + messages(user 行)   [portal 负责]
+   │  same transaction: runs(queued) + run_queue(pending) + messages(user row)   [portal responsible]
    ▼
- ┌─────────────┐ run_queue: pending ──(NOTIFY / 事件唤醒)──┐
+ ┌─────────────┐ run_queue: pending ──(NOTIFY / event wake-up)──┐
  │ runs: queued│                                            ▼
- └─────────────┘                              agentd: POST /claim（hold ≤30s）
-        │                                      │ 200 ticket：run_queue → claimed
+ └─────────────┘                              agentd: POST /claim (hold ≤30s)
+        │                                      │ 200 ticket: run_queue → claimed
         │                                      │   lease_until = now+90s
-        │                                      │   attempts++，发 claim_token     [portal 负责]
+        │                                      │   attempts++, send claim_token     [portal responsible]
         │                                      ▼
-        │                            【claimed（租约态）】runs 仍 queued
-        │                                      │ agentd 准备工作：
-        │                                      │   确保项目目录 ~/projects/<project> 存在（mkdir -p）
-        │                                      │   （D8 修订 2026-09-24 起，不再 git worktree add）
-        │                                      │   fork worker → run_start        [agentd 负责]
-        │                            准备失败 → POST /release → queue 回 pending / cancelled
+        │                            [claimed (lease state)] runs still queued
+        │                                      │ agentd preparation:
+        │                                      │   ensure the project dir ~/projects/<project> exists (mkdir -p)
+        │                                      │   (since the D8 revision 2026-09-24, no more git worktree add)
+        │                                      │   fork worker → run_start        [agentd responsible]
+        │                            prep failed → POST /release → queue back to pending / cancelled
         │                                      ▼
         │                            PUT state running ──▶ ┌──────────────┐
-        │                                                  │ runs: running│  [agentd 上报，portal 落库]
+        │                                                  │ runs: running│  [agentd reports, portal persists to DB]
         │                                                  └──────┬───────┘
-        │            心跳 15s 续租（lease 回到 now+90s）            │  runToolLoop 执行
-        │            事件批量上报（seq 分配/落库/SSE）               │
+        │            heartbeat 15s renews the lease (lease back to now+90s)   │  runToolLoop executes
+        │            batched event reporting (seq alloc / DB / SSE)                │
         │                                                          ▼
-        │            POST /stop（用户） ──▶ cancel_requested_at ──▶ SSE stop_request / 心跳 stop_run_ids
-        │                                  （runs → cancelling）   │  [portal 负责标记；agentd 负责 abort]
+        │            POST /stop (user) ──▶ cancel_requested_at ──▶ SSE stop_request / heartbeat stop_run_ids
+        │                                  (runs → cancelling)     │  [portal marks the flag; agentd is responsible for abort]
         │                                                          ▼
-        │                            worker run_finished ──▶ PUT state（终态载荷）
+        │                            worker run_finished ──▶ PUT state (terminal payload)
         │                                                          ▼
-        │                    ┌─────────────────────────────────────────────┐
-        └───────────────────▶│ runs: finished / failed（终态，不可再变）      │  [portal 负责收敛，同事务]
-                             │  + run_queue → done/cancelled               │
-                             │  + messages 回写 assistant 行（final_text）   │
-                             │  + usage_ledger（source='erix'）             │
-                             │  + run 级端口释放（P2，model.md §2.2）        │
-                             └─────────────────────────────────────────────┘
+        │                    ┌──────────────────────────────────────────────────────────┐
+        └───────────────────▶│ runs: finished / failed (terminal, cannot change again)  │  [portal converges, same transaction]
+                             │  + run_queue → done/cancelled                            │
+                             │  + messages: write back the assistant row (final_text)   │
+                             │  + usage_ledger (source='erix')                          │
+                             │  + run-level port release (P2, model.md §2.2)            │
+                             └──────────────────────────────────────────────────────────┘
 ```
 
-> 与 model.md §2.1 的关系：本文增加了**租约态（claimed）**这一 queue 层子状态（`runs.status` 不变，仍 `queued`）；「cancelling 的收敛者恒为 runner」（model.md §2.1）保持不变——容器死时由 portal 判死路径直接置 `failed`（`container_exited`）。
+> Relationship to model.md §2.1: this document adds the **lease state (claimed)**, a queue-layer sub-state (`runs.status` unchanged, still `queued`); "the converger of cancelling is always the runner" (model.md §2.1) stays unchanged — when the container dies, portal's death-judgement path sets `failed` directly (`container_exited`).
 
-### 6.2 每一步的负责方
+### 6.2 Who is responsible for each step
 
-| 步骤 | 负责方 | 失败表现与处置 |
+| Step | Responsible party | Failure manifestation and handling |
 |---|---|---|
-| 入队（runs queued + queue pending + user message） | portal | 事务失败 → `POST /messages` 5xx，无副作用 |
-| 项目目录准备（确保 `~/projects/<name>` 存在） | **agentd**（run 启动前必须存在，故不能留给 agent；D8 修订 2026-09-24，AGENTS.md §7：agent 直接在项目目录工作，不再 `git worktree add`） | 失败 → `POST /release`；`attempts >= max_attempts` → runs `failed`（`max_attempts_exceeded`） |
-| 项目目录「清理」 | **无**——项目目录是用户资产，run 结束后**绝不删除**（D8 修订，原 worktree remove/prune 已拆除）。清场前照常先捕获终态产物（U13，issue #64，§6.6） | — |
-| worker fork + 参数组装 | agentd / worker | fork 失败 → 同 release 路径 |
-| 状态收敛（终态事务） | portal | 见 §6.4 agentd 崩溃路径 |
-| 租约续期 | agentd（随心跳）→ portal 落库 | 续期失败重试；90s 未续 → re-claim 窗口打开 |
+| Enqueue (runs queued + queue pending + user message) | portal | Transaction fails → `POST /messages` 5xx, no side effects |
+| Project directory preparation (ensure `~/projects/<name>` exists) | **agentd** (must exist before the run starts, so it cannot be left to the agent; D8 revision 2026-09-24, AGENTS.md §7: the agent works directly in the project directory, no more `git worktree add`) | fails → `POST /release`; `attempts >= max_attempts` → runs `failed` (`max_attempts_exceeded`) |
+| Project directory "cleanup" | **none** — the project directory is a user asset, **never deleted** after the run ends (D8 revision, the original worktree remove/prune has been dismantled). Before clearing the scene, the terminal artifacts are captured first as usual (U13, issue #64, §6.6) | — |
+| worker fork + argument assembly | agentd / worker | fork fails → same release path |
+| State convergence (terminal transaction) | portal | see §6.4 agentd crash path |
+| Lease renewal | agentd (rides the heartbeat) → portal persists to DB | renewal fails and retries; 90s without renewal → the re-claim window opens |
 
-### 6.3 worker 组装 `runToolLoop` 参数（照做清单）
+### 6.3 worker assembles the `runToolLoop` parameters (do-as-specified checklist)
 
-收到 `run_start` 后：
+After a `run_start` arrives:
 
-1. **provider**：读 `config.json` 前先经 `manifest.json` 校验（user-space §5.4 硬规则：generation/sha256 一致才读，防跨文件混合版本）→ `createJsonFileModelConfigProvider`（`~/.erix/config.json`）resolve `default` slot；judge/fold 用 `audit` / `fold` slot（规格 §11.4）；API key 用**占位 key**（`endpoint=https://llm.<base>/v1`）——**worker 组装 provider 不需要任何真实密钥**，真实虚拟 key 由 Traefik 按来源子网注入（H-B D-4，§11/§16.2）。
-1b. **模型元数据与显式输出上限**（issue #309 切片 2）。portal 心跳下行的 `models.main` 除 `{model,type}` 外另带 `context_window` / `max_output_tokens`（权威位 = litellm `model_info.*`；切片 1 已在 portal 侧落数据面并加「不得超过 1/4」的写前校验）。链路与约束：
-   - **链**：`parseHeartbeatModels`（**只收正整数**，其它形态丢该键但 `main.model` 照样解析；仍只走 IPC 内存，不落任何文件/日志）→ `RUN_START.models`（run 启动瞬间锁定的快照）→ worker 调 `resolveModelMetadata(msg.models, { computeBudget })`（`runner/lib/llm-models.js` 纯函数；第二入参是**依赖注入位**，worker 传 `erix-agent` 包根导出的 `computeBudget`，见下一条）→ `runToolLoop({ modelMetadata: {contextWindowTokens, maxOutputTokens}, maxTokens })`。**不传 `context` 本身**（本站压缩参数只有窗口与输出上限两个来源）。
-   - **为什么必须接**：缺这两个数时引擎的压缩总开关不进入（`budgetTokens` 未定义 ⇒ `overBudget` 恒 false）、单轮聚合输出预算整体关闭、输出截断上限退回 4096，且此前**全链路零告警**（真机 92 轮 run `compaction=0`）。`maxTokens` 要**显式发**：不传时 `max_tokens` 由 provider 默认值决定，relay 侧改默认就会静默改变本站行为。
-   - **必须钳制（硬红线）**：`computeBudget()` / `validateBudget()` 在 erix-agent 0.20.0 `src/loop/orchestrator.js:1141-1148` **没有 try/catch**，`ctx − maxOut − max(2000,⌈10%·ctx⌉) ≤ 0` 直接抛 `KitError invalid_budget`（`retryable:false`）⇒ **每个 run 第 1 轮之前就失败**，比「不压缩」更糟。判据在纯函数里（worker 只装配 + 告警）：合法且 `≤ floor(ctx/4)` ⇒ 原样；`max_output_tokens` 非法或超 1/4 ⇒ **钳成 `floor(ctx/4)`** 并 IPC `MSG.LOG` warn（带原值与钳后值），run 照跑；`context_window` 非法/缺失 ⇒ **`modelMetadata` 与 `maxTokens` 都不传**（= 现状，引擎自己发一次性 `model_metadata_missing`）+ warn，**不硬塞 0**（`context_window: 0` 本身就过不了 `computeBudget`）。
-   - **小窗口也要兜（切片 2b 补的最后一条死法，原先列为「已知边界：本单不做」，现在做了）**：`context_window` **合法但很小**时，`≤ floor(ctx/4)` 这条**保不住命**——引擎真正的判据是 `ctx − maxOut − max(2000,⌈10%·ctx⌉) > 0`，钳完 1/4 预算仍可能非正（实测：`ctx=1001`→钳后 250→预算 **−1249**、`ctx=2000`→500→**−500**、`ctx=2666`→666→**0**，全抛；`ctx=2667`→666→1 才活）。现实触发面 = 管理员把 `context_window` 误填成 2048 这类笔误 ⇒ 该 FDE **每次 run 启动即死且不可重试**。兜法：**不复制公式**，而是拿上游自己那道闸——`erix-agent` **包根导出**的 `computeBudget({contextWindowTokens, maxOutputTokens})`（实测 `262144/65536 → 170393`），经**第二入参依赖注入**传给纯函数；拿到候选值（原样**或**钳后）后调它，**抛 ⇒ 整对不传**（= 上一条支路：压缩关、run 照活、引擎发一次性 `model_metadata_missing`），且**优先于「钳了」的结论**。不传 probe 则跳过这道检查（`llm-models.js` 零依赖性质与既有纯函数用例的兼容面），因此**worker 必须传**（源码级锁）。本站代码里出现 `2000` / `0.1` 即视为公式复制，有用例钉住。
-   - **告警口径**：不可用支路的两种成因（a. `context_window` 不是正整数；b. 窗口合法但钳完预算仍非正 = 闸抛）**共用一条** IPC `MSG.LOG`（warn，仍不新增事件类型），文案分别点名成因，b 额外带上行原值。
-   - **命名纪律**：整条链只有两种拼写——心跳原样的 `context_window`/`max_output_tokens`，与引擎入参的 `contextWindowTokens`/`maxOutputTokens`/`maxTokens`；camelCase 那三个**只允许出现在 worker 构造引擎入参的那一处**（唯一映射点，源码里用一对 `#309:engine-model-params:start|end` 注释标记钉住）。**唯一例外**（切片 2b）：`llm-models.js` 调上游那道闸时**必须**写 `computeBudget({ contextWindowTokens, maxOutputTokens })`——那是上游的入参名而非本站的第三种形态，防漂移用例只扫 `worker.js` 的构造点，所以 **worker.js 里不得出现这些 camelCase 字面量**。防漂移锁与行为级判据（桩收到的**真 HTTP 请求体里 `max_tokens` === 生效值**）在 `runner/test/model-metadata.test.js`，纯函数判据在 `runner/test/llm-models.test.js`。告警走现成 IPC `MSG.LOG`（warn），**不新增事件类型**（否则多出一条用户可见的 run_events/U3 事件）。
-   - **已知副作用（均核过行号，不顺手修）**：wrap-up 归一化 judge 的请求**继承**宿主 `maxTokens`（`orchestrator.js:3115`）⇒ 其输出上限从「provider 默认」变成本站那个数（**变严**）；round judge / 扩轮 judge **不受影响**（`:2319` 固定 1024）；`fold-llm` 压缩 summarizer 也继承（`:1175`）——本站仍**不**显式选 `context.strategy`，超预算时引擎用 `createSlidingWindowStrategy()` 兜底（`:2503`）。
-   - **⚠ 运维坑**：与 5b 同型——改动全在 **worker 进程**里 ⇒ **必须重建 FDE 镜像并 `docker rm -f` 掉全部 `fde-*` 容器**才生效（`ensureFdeContainer` 不检镜像漂移）。
-2. **task**：`run_start.task`（本轮用户输入）显式传入（§1.3 硬注意-1）。
-2b. **system prompt 与 AGENTS.md 链注入**（issue #451，设计稿 `docs/design/agents-md-layering-2026-11-05.md`）：`config.input.system = SYSTEM_PROMPT + agentsMdSection`。`agentsMdSection` 由 `runner/lib/agents-md.js` 在 **`startRun` 内部**（cwd 已知之后）采集一次：祖先链 `$HOME` → `$HOME/projects` → `cwd` 的 `AGENTS.md`（由外到内，平台节 `scope=platform` 不可被下层覆盖）+ `cwd` 下一层子目录的**索引**（只列路径，≤5 条）。边界：只读 `$HOME` 及其子孙（`realpath` 越界 = symlink 逃逸 ⇒ 跳过）；只注入**文件原文**（不解析/不改写）；单文件 16 KiB / 全链 48 KiB，超限从**内层**开始截（平台节完整）；任何读取失败降级为跳过 + note，**绝不让 run 失败**；渲染禁时间戳/run id/generation（system 是 prompt 缓存的稳定前缀），无约定文件时注入段为空串（`system` 逐字节等于原值）。记账走现成 IPC `MSG.LOG`（info，文件数/字节/截断），**不新增事件类型**；本单**不改 jail 读写边界**（当时 #259 仍独立——它已于 261116 落地，只动读侧，见上面第 3 条与）。判据：`runner/test/agents-md.test.js` + `runner/test/system-prompt.test.js` 的两条接线锁。⚠ 运维坑与 5b 同型：逻辑全在 worker 进程里 ⇒ 改动要重建 FDE 镜像并 `docker rm -f` 让 reconcile 重建。
-3. **tools / executeTool**：`createJail`（jail 根 = `run_start.cwd`，即项目目录；本站自己的宿主边界，ADR-009。**issue #259 起读边界 = 项目根 ∪ 只读例外** `platformReadExceptions()` = `$HOME/AGENTS.md` 与 `$HOME/.erix`，**可写边界不变**（`writable: [cwd]`）——例外只进 `assertReadable`，`resolve` / `resolveForWrite` 的严格语义逐字保留；`..` / symlink 在 realpath 后才判前缀，所以例外不能借它走出清单；**例外根自己也走同一个归属判据**（261116 返工，审计 LOW-1：条目 realpath 后必须仍在声明它的目录之内，否则丢弃形同不存在 + `warn` 点名两个路径，**但不许因此让 jail 构造失败**；家目录内的合法重排仍可读）；`maskedPaths` 在例外内继续生效）+ `createStationFileTools`（**issue #228 起**：对 `createFileTools` 做薄装配；⚠ **erix-agent 0.35.0 起那个工厂来自本站收编件 `runner/lib/vendor/erix-file-tools-0.34.0.js`**（v0.34.0 逐字），谓词入参不变 ⇒ 本段口径逐字不变，原因与代价见 **§1.4**；工具面 = **`readFile` / `searchText` / `tree` / `edit` / `writeFile` 五个**，不暴露弃用别名 `rg` / `grep`；边界谓词 = 调用方谓词 ∧ ¬遮蔽（`maskedPaths`，只挡读）∧ jail 谓词，**相与不是替换**——#259 的例外只放宽 jail 那一项，既不能翻调用方谓词也不能让遮蔽失效）+ `createShellTools` + `createNotesTools` + `createToolRegistry`（file + shell + note 三组工具，PR #74 / issue #72）；`executeTool` 外包一层审批钩子（§10）与工具事件上报。code-server 清退（issue #71）后，容器内「跑命令」职能由 **shell 工具**承接（issue #72，PR #74）。
-   - **工具文案的边界口径 = 项目目录（`run_start.cwd`），不说 worktree**（issue #887）：`shell` 的 `description`、`cwd` 参数说明与三条校验报错都是**模型可见的行为边界指令**，D8 修订（附录 A.1）后隔离单元就是项目目录，文案再说 worktree 等于让模型守一条不存在的路。**`createShellTools({ worktreeRoot })` 的参数名保持不动**（值一直是项目目录；改名动调用方，属契约面）。字面期望钉在 `runner/test/shell-tools.test.js`（`#887` 那格）。
-   - **文件工具语义口径**：`readFile` **有界读**（单次默认 ≤ 262144 字节，行窗口流式；`ERIX_FILE_READ_MAX_BYTES` 可覆盖，本站**不注入**）、`searchText` 的 `mode` **必填**（`literal` / `regex`，无默认不猜）且默认跳过 `node_modules` / `dist` / `build` / `target` / `vendor` 与点目录（排除账在结果尾部 marker + `metadata.searchSkipped`）、`edit` 只做逐字节精确匹配（第二个写工具，写边界与 `writeFile` 同一个 jail `allowWrite`）；**`tree` 的根标签由本站在装配层归一成 `./`**（`''` / `'.'` / `'./'` 含尾斜杠变体 / 缺省 / `null`，以及解析后就是根的写法；上游只给 `path === "."` 这一种 `./`，其余给工作目录 basename，而真机上模型会把该标签拷回去当下一次 `path` 并 ENOENT——#228 真机验收踩到，#64 语义靠本收口保住；只改根标签，条目与 marker 不动；**上游侧已提单（erix-agent #215），修好后本收口可撤**）；越界 / 非可写 / 遮蔽路径返回 `错误：…被宿主边界拒绝：…` **文本结果**而非抛异常。`judge.writeToolNames` **不显式传**（0.18.0 默认 `["writeFile","edit"]` 已与本站工具面一致）。
-   - **`maskedPaths` 到底遮什么、遮不到什么**（issue #231，工单 fix-261115-02；完整口径与理由在 **§17.1**，本处只放接线事实）：名单的**单一真相** = `runner/lib/file-tools.js` 导出的 `STATION_MASKED_PATHS`（`.env*` / `.git/config` / `.npmrc` / `*.pem` / `id_*`），`worker.js` 把它**同时**传给 `createJail({…, maskedPaths})` 与 `createStationFileTools({…, maskedPaths})`——**两处都得传**：jail 是宿主边界（它的根是 realpath 过的），装配层那份是它的入参谓词（契约用例 `file-tools-contract.test.js` 钉的就是装配层这道）；只传一处 = 另一处的单测照样绿，而生产链路里那道闸是死的（#231 的病根正是「能力与单测都在，装配点 0 引用」）。条目分两类，**深度语义不同**：含 `*` / `?` 的**名字模式**按路径段匹配 ⇒ 任意深度命中；**前缀条目**只挡那一个路径（`sub/.npmrc` 不挡）。遮蔽**只作用于读谓词**（`writeFile` / `edit` 照旧能写），且不挡 `shell`。判据：`runner/test/masked-paths.test.js`。
-4. **store**：IPC 版 HTTP adapter（§9），`runId` = `run_start.run_id`（portal 生成的 UUID，规格 §9.3-3）。
-5. **resume**：`run_start.resume === true`（即 `attempt > 1` 的 re-claim）时传 `resume: true`（引擎从 checkpoint 恢复，跳过已执行工具——`executedToolIds` 去重，erix-agent 0.18.0 `loop/orchestrator.js:1770-1782` / `resume-manager.js:260-264`）。resume 时 adapter 先经 U9 读回当前 checkpoint 的 `revision`，本地计数从 `revision+1` 续起（§9.5），避免新 worker 从 0 起计被 CAS 误拒。
-5b. **恢复语义：挂起工具不再自动重放**。此前本站从未传 `replayPolicy` ⇒ 吃的是引擎默认 `"always-replay"`（`orchestrator.js:558`）：**「有 `tool_use`、无 `tool_result`」的挂起工具会在 resume 时从头再执行一遍**。真机：一条 `sleep 360` 的 shell 被杀后同 `call_id` 在 `run_events` 里出现 3 条 `tool_use`。⚠ 旧文档那句「副作用工具按 tool id 幂等」**只解决了记账不重复，没解决外部副作用**——`kill` 旧进程 / 重启 backend / 重跑测试这类非幂等命令每轮真的再掠一次桌。现改为传 `replayPolicy: 'per-tool-declaration'`（取值校验 `:634-635`，写错字面量直接 TypeError，不会静默退化）：
-    - **引擎行为**（`orchestrator.js:2565-2620`）：挂起条目的 `replay` 不是 `"safe"` ⇒ **不调 executor**，而是合成一条 `is_error: true` + `executionStatus: "interrupted"` 的 `tool_result`（正文附已归档的部分输出）**并发一条 `tool_replay_decision_required`**（`requiresHostDecision: true`）。**引擎自己不重试**——是否重跑交还给模型（模型看到那条解释后可以自己再调一次，那是**新的** `tool_use`，不是重放）。
-    - **本站工具面**：`shell` 显式声明顶层 `replay: 'unsafe'`（引擎读工具对象**顶层**，不是 `inputSchema`；`:707-715` 会把它从送模型的定义里剥掉 ⇒ 提示词零漂移）。上游 0.18.0 的 5 个文件工具**一个都没标** `replay`，而判据是 `definition?.replay === "safe"`（`:1781`）⇒ **未标注同样算非 safe ⇒ 文件工具挂起时也不重放**，本站不替上游代签「重放安全」（写文件幂等，少跑一次比多跑一次安全）。本仓**不升引擎**（仍 0.18.0）。
-    - **对用户可见的呈现**：一条**中性**分隔行「工具执行被中断，未重放，由模型决定是否重试（shell）」＋ 成对的那条工具卡片亮成 `✗`。走 `onSep` 分隔行、**不走 `.syserr`**（“没重放”不等于失败：引擎只是把选择权交回模型），也不新增 UI 结构。该事件已进历史回放白名单，**实时与刷新后两种可见性一致**（portal.md §5.3 第 15 行 + §4.4a）。
-    - **⚠ 运维坑**：本选项在 **worker 进程里**，旧 FDE 容器不重建就还是旧默认 `always-replay`（`ensureFdeContainer` 不检镜像漂移，§8.17 先例）⇒ **必须重建 FDE 镜像并 `docker rm -f` 让 reconcile 重建**。另：引擎**快照里已记的 `replay` 值优先于当前工具定义**（`:1775-1777`）⇒ 将来把某工具改成 `replay: "safe"` 对**存量挂起快照无效**，要翻案得同时动本选项。
-6. **回调**：`onEvent / onDelta / onReasoningDelta / onToolCall / onJudge` 全部桥接到 IPC `event`；**`onUsage` 不产 IPC `event`**——其值随 U2 终态载荷上报（含 usage，§7.6）；`onPersistenceError` 记日志（store 内部已重试，最终失败会以 `checkpoint_failed` 抛出）。**usage 双源去重**：`onEvent` 里的 `usage` 类事件与 `onUsage` 都可能出现 usage——**记账以 `onUsage` 为准**（随 U2 终态载荷 `usage` 上报 → `usage_ledger`，§4.2）；`onEvent` 的 `usage` 类事件仅实时展示、不产生第二条记账。
-7. **signal**：worker 持有 `AbortController`，IPC `abort` 时触发。
-8. **reflection**：显式传（不依赖 `maxRounds>=16` 的默认开启，§1.3 硬注意-3）；`wrapup` 显式传（对话型宿主参照 host-upgrade-guide §1 touwaka 的先例评估 `wrapup: false` ⚠️）。
-8c. **折叠摘要的两条死线显式传 60s / 300s**（工单 261204-03 / S3c）：`config.folding.context` 里 `summarizerTimeoutMs: 60000` + `summarizerBudgetMs: 300000`。为什么破例（本站口径本来是「省略 = 用上游默认」）：上游缺省是单发 30s（`provider-summarizer.js:170`）+ 整步 30s（`fold-llm.js:618`），而这两条是**首发与超窗重试共享**的一条死线 ⇒ 大折叠在重试那一发只剩 7–9s，摘要器写不完；0.35 起摘要器失败是**终态错误**（不是降级）⇒ 整条 run 死。实测两次同一 runId：`fold summarizer timed out after 7569ms` / `9081ms`。上游 `scripts/fold-e2e.mjs` 出于同一原因也显式写这两个值。代价：单次折叠最坏 30s → 300s（只在真折叠时发生）。判据：`runner/test/fold-strategy.test.js` 的 `#261204-03` 格。
- 8d. **recall 能力：`recall_read` 恒挂、`recall_ask` 与端口同生共死；端口从容器 `config.json` 的 `fold` 槽取（工单 261204-09 / S6 + 261204-10 / S6b）**：erix-agent 0.35+ 把回忆能力拆成两个**必须宿主显式挂载**的工具（都不在默认工具面）——`recall_read`（`createBuiltinRecallTools({ readLedgerRows })`，**零模型成本**的确定性回账本）+ `recall_ask`（`createRecallAskTool({ readLedgerRows })`，回忆子代理，**一次调用至多 `maxToolCalls + 4` 次模型请求**）。挂载面（261204-10 改）：`recall_read` **恒挂**（零模型成本、只依赖 `readLedgerRows`）；`recall_ask` **只在端口真接上时才进工具面**——引擎口径是「端口不给 ⇒ `recall_ask` 返 `status:"unavailable"`」，端口缺席还挂工具等于给模型一把**永远失败的**工具：白占工具位、还诱导它去调 ⇒ **工具与它的依赖同生共死**。执行侧的路由集也从 `schemas` 推出（名字不在已挂的面里就不走 recall 分支），不存在「没挂但能被执行」的第三态。`readLedgerRows = () => store.load(transcriptKey)`（store 返回的就是折叠后的账本行数组）。装配走 `runner/worker.js` 导出的纯函数 `buildRecallAssembly`（不起真容器即可单测，判据 `runner/test/recall-wiring.test.js`）。四条纪律：① **端口 `capabilities.ports.recallProvider` 用 `fold` 槽，且端口从容器 `config.json` 的 `fold` 槽取**（261204-10 改源）：`fold` 槽**不在心跳下行里**（`runner/lib/llm-models.js` 的 `parseHeartbeatModels` 只遍历 `main`/`embedding`/`vision` ⇒ `msg.models?.fold` 恒 undefined），**但在 `config.json` 里**（portal `src/materializer.js` 的 `renderConfigJson` 把 `slots: { default, audit, fold }` 物化进 `<home>/.erix/config.json`，worker 读的就是这个文件）⇒ 正确取法是调用点 `await modelProvider.resolve('fold')`（与主 provider **同一个 provider 实例、同一个文件**，不是 `msg.models.fold`），端口再用 `createOpenAIProvider({ endpoint, apiKey, model, timeouts })`——与主 provider **同一条构造路径**，三个入参全取自 fold 槽自己那一行（不从主 provider 借 endpoint/apiKey）。`resolve('fold')` 抛错（缺槽 / 文件不存在 / JSON 非法；`runner/lib/model-config.js` 缺槽即抛、**绝不回落 default**）是**正常形态**（旧容器、手改文件都可能没这一格）⇒ 调用点包 `try/catch` 只置 `undefined`：**不抛到 run 层、不新增事件类型、不刷 LOG**（可选能力，缺了不算错），也**绝不拿 main 顶**（决策：`recallProvider` 无主 provider 兜底）。端口只在真取到时才写 `capabilities.ports.recallProvider`；取不到 ⇒ 不写该键、也不挂 `recall_ask`。② **`recallTimeoutMs` 写死 `60_000`**（与 `summarizerTimeoutMs` 同族：不给的话引擎不注入 ⇒ 走「每次子调用不带超时」）；回忆子代理「单次调用做几次工具检索」那一档 context 键（工单 261204-12）**不暴露、走引擎缺省 6** ⇒ 本站不传该键，换算 `maxTurns = maxToolCalls + 4` ⇒ 一次 `recall_ask` 至多 6 + 4 = **10 次模型请求**。四条理由：① 它是**策略参数**（子代理检索深度）而不是运维参数——与「策略与折叠参数不是运维参数，不许加 env 旋钮」那条既有纪律同族，FDE 管理员没有信息去判断「我这个工位该 grep 几轮」；② 它曾是一格 runtime setting，但 portal 的 runtime setting **没有到 runner 的下发线**（现有五格都是 portal 自己的旋钮；runner 面旋钮的唯一既有通道是 provisioner 建容器时注入 env）⇒ 管理台里「看得见、改不动」、hint 自己写着「改它不产生实际效果」——**摆一个假输入框比不露更糟**，那一格已删（portal.md §4.21 现为**二十二格**）；③ 它不是好的成本杠杆：6→4 只省 20% 请求，代价是回忆质量下降，真要省成本该换 fold 模型槽或干脆不挂 `recall_ask`；④ 旧默认 4 是拍脑袋定的成本上限，**没有任何测量支撑**，既然不暴露就没理由偏离上游缺省。（已删的那格在 portal 侧的常量/parse/validate/registry 条目与本文上面的描述一并撤掉；`#392:context-strategy` 段与 `runner/lib/compact-knobs.js` 的白名单都不留这个键。）③ **审查 run（`RUN_REVIEW_ONLY=1`）连工具带端口带 context 键一起不给**（与只读三件套同一条隔离纪律），且**连 `resolve('fold')` 都不调**（不碰 config.json 的 fold 槽）——调用点真跑已有桩 modelProvider 判据（`runFoldSlotCallSite`，`recall-2`/`recall-3c`）。**`record.recallEvidence` 不接**：它是轮记录里的字段（非 store 层）、引擎零读者、宿主无注入点，落账只能 merge record ⇒ 违反「`transcript_rounds.record` 全量原样」红线；代价：`recall_read` 的 `evidenceRef` 回验只在拿到 ref 那一轮可用。
-8b. **转向（steer）：`onRound` 里 abort，不在别处**（issue #370）。IPC `steer_arm` 只置 `steerArmed = true`；`runToolLoop` 多传一个 `onRound: () => { if (steerArmed && !signal.aborted) abortController.abort(); }`。
-    - **为什么偏偏是 `onRound`**（erix-agent 0.25.0 源码实证；行号请按当天实际安装版本重核）：`onRound` 是**被 `await` 的**，且**在本轮 transcript 落库之后、`round_end` 之前**才响（`src/loop/orchestrator.js:4342`）；而轮循环**圈顶先查一次中止**（`:3722`，PR #291 必修 1 的原文：「本轮已跑完的记录照旧落库，只是不再为它发起下一轮请求」）。一「轮」在本引擎里 = 一次 provider 调用 + 它的工具调用执行 ⇒ 在这里 abort 拿到的正是「当前 assistant 轮的工具调用全部跑完、下一次 LLM 调用之前」，**与 pi 对 steer 投递点的定义逐字重合**（`pi-agent-core` `agent-loop.js` 在每轮工具执行完后 poll `steeringQueue`）。**上游零改动**：不需要 erix-agent 加 input port。
-    - **两条引擎红线**（都踩过坑，别再踩）：① **抛错不是控制流**——#173 起观察者回调抛错只记一笔诊断、run 继续（`onRound` 尤其如此），要停只认 `signal.abort()`；② **不得在 `onRound` 里 park 等下一条输入**冒充 input port——`onRound` 被 await，park 住就静默卡住 run，拿 90s 租约（§6.1）与 F6 静默看门狗（#288 `watchdog_silent`）冒险。所以本回调**同步返回、零 await**（有源码级用例钉住，`portal/test/queued-inputs-wiring.test.js`）。
-    - **每个 run 必须复位标记**：worker 进程被 agentd 复用给下一个 run（再次 `run_start`），`steerArmed` / `steeredThisRun` 漏复位 = 上个 run 的转向把下个 run 也停了。
-    - **终态呈现**：abort 之后引擎上抛 → §6.3-9 的 `buildFailureEnvelope({err, aborted, steered})` 给 `termination` 补 `detail: 'steered'`（**`reason` 仍是 `aborted`，绝不新增 reason**——值域由引擎定义，portal.md §5.3 的向后兼容红线）。前端据此把终态行保持中性并抑制「重试上一条」（用户已经转向了，重试是倒退）。
-    - **⚠ 运维坑**（与 5b / 1b 同型）：本逻辑全在 **worker 进程**里 ⇒ **必须重建 FDE 镜像并 `docker rm -f` 掉全部 `fde-*` 容器**才生效；旧容器收到 `steer_arm` 会当成未知 IPC 类型忽略 ⇒ 症状是「按了转向，run 照跑到自然结束，转向的话在终态后才发出」（功能退化，不报错）。
-9. **结束**：resolve → `run_finished {ok:true, termination, usage, rounds, final_text}`；reject → `run_finished {ok:false, termination, error, usage, rounds}`，**`termination` 原样透传引擎挂在错误上的对象**（issue #212：引擎的失败/中止走 `fail()` 抛异常，`annotateTermination` 把完整 termination 塞进 `error.termination`——`erix-agent/src/loop/termination.js:74-91`），引擎没给才回退 `{reason: aborted ? "aborted" : "failed"}`。**erix-agent 0.18.0 起（上游 #180）**：同一个错误对象上还挂与正常返回值同形的 `usage`/`rounds`，因此失败/中止分支也不再写死零值——`buildFailureEnvelope` 原样透传 `err.usage ?? {input_tokens:0, output_tokens:0}` / `err.rounds ?? 0`（引擎没挂时回退，不抛错）；`reason === "failed"` 的终局另带 additive 字段 `errorCode`（上游 #176，值域由引擎定义）。因此 `reason` 可以是 `failed` **或** `persistence_failed`（后者额外带 `operation`/`phase`/`sideEffect`：run snapshot / `markRunState` 没落盘，崩溃恢复可能重复副作用）。`error.code` = signal 已 abort → `aborted`，否则 `err.code ?? "failed"`；`error.retryable` = `err.retryable === true` 或码属上游可重试码集（`timeout` / `rate_limited` / `server` / `disconnect` / `checkpoint_failed`，见 portal.md §6.4；旧代码是只认两值的半截清单）。实现与单测：`runner/lib/termination.js` + `runner/test/termination.test.js`；竞态兜底（signal 已 abort 但引擎给兜底值 `failed` → 仍以 `aborted` 呈现，保住「停止」= finished 的既有口径）见 §5 终态与 `runner/agentd.js` 的 `state` 判定。
+1. **provider**: validate through `manifest.json` before reading `config.json` (user-space §5.4 hard rule: read only when generation/sha256 match, to prevent mixed versions across files) → `createJsonFileModelConfigProvider` (`~/.erix/config.json`) resolves the `default` slot; judge/fold use the `audit` / `fold` slots (spec §11.4); the API key uses a **placeholder key** (`endpoint=https://llm.<base>/v1`) — **the worker needs no real secret to assemble the provider**; the real virtual key is injected by Traefik based on the source subnet (H-B D-4, §11/§16.2).
+1b. **Model metadata and an explicit output cap** (issue #309 slice 2). The portal heartbeat's downlink `models.main` carries `context_window` / `max_output_tokens` in addition to `{model,type}` (authoritative source = litellm `model_info.*`; slice 1 already landed the data plane on the portal side and added a "must not exceed 1/4" write-time check). The chain and its constraints:
+   - **Chain**: `parseHeartbeatModels` (**accepts only positive integers**; other shapes drop that key but `main.model` still parses; still IPC memory only, never landing in any file/log) → `RUN_START.models` (the snapshot locked at the instant the run starts) → the worker calls `resolveModelMetadata(msg.models, { computeBudget })` (a pure function in `runner/lib/llm-models.js`; the second argument is a **dependency-injection slot**, the worker passes the `computeBudget` exported from the `erix-agent` package root, see the next bullet) → `runToolLoop({ modelMetadata: {contextWindowTokens, maxOutputTokens}, maxTokens })`. **Do not pass `context` itself** (on this site the compaction parameters have only these two sources: the window and the output cap).
+   - **Why it must be wired up**: without these two numbers the engine's compaction master switch never engages (`budgetTokens` undefined ⇒ `overBudget` is permanently false), the per-round aggregate output budget is entirely off, and the output truncation cap falls back to 4096 — and until now there were **zero warnings anywhere in the chain** (a real-machine 92-round run had `compaction=0`). `maxTokens` must be **sent explicitly**: when it is not passed, `max_tokens` is decided by the provider's default, and a relay-side default change would silently change this site's behavior.
+   - **Must clamp (hard red line)**: `computeBudget()` / `validateBudget()` in erix-agent 0.20.0 `src/loop/orchestrator.js:1141-1148` have **no try/catch**, and `ctx − maxOut − max(2000,⌈10%·ctx⌉) ≤ 0` throws `KitError invalid_budget` (`retryable:false`) outright ⇒ **every run fails before round 1**, which is worse than "no compaction". The decision logic lives in the pure function (the worker only assembles + warns): legal and `≤ floor(ctx/4)` ⇒ pass it through as-is; `max_output_tokens` illegal or above 1/4 ⇒ **clamp it to `floor(ctx/4)`** and emit an IPC `MSG.LOG` warn (carrying the original and the clamped value), the run goes on; `context_window` illegal/missing ⇒ **pass neither `modelMetadata` nor `maxTokens`** (= the status quo, the engine itself emits a one-time `model_metadata_missing`) + warn, **never force a 0 in** (`context_window: 0` cannot pass `computeBudget` on its own).
+   - **Tiny windows must also be caught (the last death mode, added by slice 2b; previously listed as "known boundary: not in this ticket", now done)**: when `context_window` is **legal but very small**, the `≤ floor(ctx/4)` rule **does not save the run** — the engine's real gate is `ctx − maxOut − max(2000,⌈10%·ctx⌉) > 0`, and the budget can still be non-positive after the 1/4 clamp (measured: `ctx=1001`→clamped 250→budget **−1249**, `ctx=2000`→500→**−500**, `ctx=2666`→666→**0**, all throw; `ctx=2667`→666→1 is the first one that survives). The real-world trigger = an admin mis-typing `context_window` as 2048 and similar typos ⇒ that FDE **dies at every run start, non-retryable**. The catch: **do not copy the formula**; delegate to upstream's own gate — `computeBudget({contextWindowTokens, maxOutputTokens})` **exported from the `erix-agent` package root** (measured `262144/65536 → 170393`), handed to the pure function via the **second-argument dependency injection**; once you have the candidate value (as-is **or** clamped), call it, **throws ⇒ neither half of the pair is passed** (= the previous branch: compaction off, the run stays alive, the engine emits a one-time `model_metadata_missing`), and this **takes precedence over the "we clamped it" conclusion**. If no probe is passed the check is skipped (preserving `llm-models.js`'s zero-dependency property and the compatibility surface of the existing pure-function tests), so the **worker must pass it** (source-level lock). Seeing `2000` / `0.1` anywhere in this site's code counts as formula duplication, and a test pins this.
+   - **Warning wording**: the two causes of the unavailable branch (a. `context_window` is not a positive integer; b. the window is legal but the budget is still non-positive after clamping = the gate throws) **share one** IPC `MSG.LOG` (warn, still no new event type), each wording naming its cause, b additionally carrying the raw values from the uplink.
+   - **Naming discipline**: the whole chain has exactly two spellings — the heartbeat's verbatim `context_window`/`max_output_tokens`, and the engine-input `contextWindowTokens`/`maxOutputTokens`/`maxTokens`; those three camelCase names **may only appear at the one place where the worker builds the engine inputs** (the single mapping point, pinned in the source by a pair of `#309:engine-model-params:start|end` comment markers). **The one exception** (slice 2b): when `llm-models.js` calls upstream's gate it **must** write `computeBudget({ contextWindowTokens, maxOutputTokens })` — those are upstream's parameter names, not a third spelling of ours; the anti-drift test only scans the construction site in `worker.js`, so **these camelCase literals must not appear in worker.js**. The anti-drift lock and the behavioral criterion (in the **real HTTP request body the stub receives, `max_tokens` === the effective value**) live in `runner/test/model-metadata.test.js`; the pure-function criteria live in `runner/test/llm-models.test.js`. Warnings ride the existing IPC `MSG.LOG` (warn) and **add no new event type** (otherwise one more user-visible run_events/U3 event would appear).
+   - **Known side effects (line numbers all verified, deliberately not fixed in passing)**: the wrap-up normalization judge request **inherits** the host's `maxTokens` (`orchestrator.js:3115`) ⇒ its output cap changes from "the provider default" to this site's number (**stricter**); round judge / extra-round judge are **unaffected** (`:2319` fixed at 1024); the `fold-llm` compaction summarizer also inherits (`:1175`) — this site still does **not** pick `context.strategy` explicitly, and when over budget the engine falls back to `createSlidingWindowStrategy()` (`:2503`).
+   - **⚠ Operational pitfall**: same shape as 5b — the changes all live in the **worker process** ⇒ you **must rebuild the FDE image and `docker rm -f` every `fde-*` container** for them to take effect (`ensureFdeContainer` does not check for image drift).
+2. **task**: pass `run_start.task` (this round's user input) in explicitly (§1.3 hard note-1).
+2b. **System prompt and the AGENTS.md chain injection** (issue #451, design doc `docs/design/agents-md-layering-2026-11-05.md`): `config.input.system = SYSTEM_PROMPT + agentsMdSection`. `agentsMdSection` is collected once by `runner/lib/agents-md.js` **inside `startRun`** (after the cwd is known): the `AGENTS.md` files along the ancestor chain `$HOME` → `$HOME/projects` → `cwd` (outermost first; the platform section `scope=platform` cannot be overridden by lower layers) plus an **index** of the one-level subdirectories under `cwd` (paths only, ≤5 entries). Boundaries: read only `$HOME` and its descendants (`realpath` leaving the root = symlink escape ⇒ skip); inject only the **verbatim file text** (no parsing / no rewriting); 16 KiB per file / 48 KiB for the whole chain, and when over the cap, truncate starting from the **inner** layers (the platform section stays complete); any read failure degrades to skip + note and **never fails the run**; rendering forbids timestamps/run id/generation (system is a stable prefix for prompt caching), and with no convention files the injected section is the empty string (`system` is byte-for-byte equal to the original value). Accounting rides the existing IPC `MSG.LOG` (info: file count/bytes/truncation), **no new event type**; this ticket does **not change the jail read/write boundaries** (#259 was still independent back then — it landed on 261116, touching only the read side; see item 3 above and). Criteria: the two wiring locks in `runner/test/agents-md.test.js` + `runner/test/system-prompt.test.js`. ⚠ Operational pitfall, same shape as 5b: the logic is all in the worker process ⇒ the change requires rebuilding the FDE image and `docker rm -f` so reconcile recreates the containers.
+3. **tools / executeTool**: `createJail` (jail root = `run_start.cwd`, i.e. the project directory; this site's own host boundary, ADR-009. **Since issue #259 the read boundary = the project root ∪ the read-only exceptions** `platformReadExceptions()` = `$HOME/AGENTS.md` and `$HOME/.erix`, **the writable boundary is unchanged** (`writable: [cwd]`) — the exceptions feed only `assertReadable`, and the strict semantics of `resolve` / `resolveForWrite` are kept verbatim; `..` / symlink prefixes are judged only after realpath, so an exception cannot use it to walk outside the list; **the exception roots themselves go through the same containment test** (261116 rework, audit LOW-1: after realpath an entry must still be inside the directory that declares it, otherwise it is dropped as if it never existed + `warn` naming both paths, **but jail construction must never fail because of it**; legitimate relocations inside the home directory stay readable); `maskedPaths` keeps taking effect inside the exceptions) + `createStationFileTools` (**since issue #228**: a thin assembly around `createFileTools`; ⚠ **since erix-agent 0.35.0 that factory comes from this site's vendored copy `runner/lib/vendor/erix-file-tools-0.34.0.js`** (v0.34.0 verbatim), the predicate inputs are unchanged ⇒ the wording of this paragraph is unchanged verbatim, reasons and cost in **§1.4**; tool surface = **the five `readFile` / `searchText` / `tree` / `edit` / `writeFile`**, the deprecated aliases `rg` / `grep` are not exposed; boundary predicate = caller predicate ∧ ¬masking (`maskedPaths`, blocks reads only) ∧ jail predicate, **an AND, not a replacement** — #259's exceptions only relax the jail term; they can neither flip the caller predicate nor defeat masking) + `createShellTools` + `createNotesTools` + `createToolRegistry` (the file + shell + note tool groups, PR #74 / issue #72); `executeTool` is wrapped with an approval hook (§10) and tool-event reporting. After code-server was retired (issue #71), running commands inside the container is carried by the **shell tools** (issue #72, PR #74).
+   - **The boundary wording in tool text = the project directory (`run_start.cwd`), never say worktree** (issue #887): the `shell` tool's `description`, the `cwd` parameter documentation, and the three validation errors are all **model-visible behavioral boundary instructions**; after the D8 revision (appendix A.1) the isolation unit is the project directory, and text that still says worktree makes the model guard a path that does not exist. **The parameter name of `createShellTools({ worktreeRoot })` stays untouched** (its value has always been the project directory; renaming would touch callers, i.e. the contract surface). The literal expectations are pinned in `runner/test/shell-tools.test.js` (the `#887` cell).
+   - **File-tool semantics**: `readFile` does **bounded reads** (default ≤ 262144 bytes per call, streaming over a line window; `ERIX_FILE_READ_MAX_BYTES` can override it, and this site **does not inject** it); `searchText`'s `mode` is **required** (`literal` / `regex`, no default, no guessing) and by default skips `node_modules` / `dist` / `build` / `target` / `vendor` and dot-directories (the exclusion accounting sits in the trailing result marker + `metadata.searchSkipped`); `edit` does byte-exact matching only (the second write tool, with the same jail `allowWrite` write boundary as `writeFile`); **the root label of `tree` is normalized to `./` by this site at the assembly layer** (`''` / `'.'` / `'./'` including trailing-slash variants / omitted / `null`, plus any spelling that resolves to the root; upstream only emits `./` for `path === "."` and gives the working directory's basename for everything else, while on real machines the model copies that label back as the next `path` and gets ENOENT — hit during #228's real-machine acceptance; the #64 semantics survive only because of this normalization; only the root label is changed, entries and the marker are untouched; **an issue was filed upstream (erix-agent #215), and once it is fixed this normalization can be removed**); out-of-bounds / non-writable / masked paths return a **text result** `错误：…被宿主边界拒绝：…` (verbatim program output, “Error: … rejected by the host boundary: …”) instead of throwing. `judge.writeToolNames` is **not passed explicitly** (the 0.18.0 default `["writeFile","edit"]` already matches this site's tool surface).
+   - **What `maskedPaths` actually masks, and what it does not** (issue #231, ticket fix-261115-02; the full policy and its reasons are in **§17.1**, only the wiring facts live here): the **single source of truth** for the list = `STATION_MASKED_PATHS` exported by `runner/lib/file-tools.js` (`.env*` / `.git/config` / `.npmrc` / `*.pem` / `id_*`), and `worker.js` passes it to **both** `createJail({…, maskedPaths})` and `createStationFileTools({…, maskedPaths})` — **both sites must be passed**: the jail is the host boundary (its root is realpath'd), and the assembly-layer copy is its input predicate (the contract test `file-tools-contract.test.js` pins exactly the assembly-layer one); passing only one = the other's unit tests stay green while that gate in the production path is dead (#231's root cause was precisely "the capability and its unit tests both existed, with 0 references at the assembly point"). Entries come in two kinds with **different depth semantics**: **name patterns** containing `*` / `?` match per path segment ⇒ they hit at any depth; **prefix entries** block exactly that one path (`sub/.npmrc` is not blocked). Masking **applies to read predicates only** (`writeFile` / `edit` can still write as before), and it does not block `shell`. Criteria: `runner/test/masked-paths.test.js`.
+4. **store**: the IPC-based HTTP adapter (§9), `runId` = `run_start.run_id` (a UUID generated by the portal, spec §9.3-3).
+5. **resume**: when `run_start.resume === true` (i.e. a re-claim with `attempt > 1`), pass `resume: true` (the engine restores from the checkpoint and skips already-executed tools — deduplicated via `executedToolIds`, erix-agent 0.18.0 `loop/orchestrator.js:1770-1782` / `resume-manager.js:260-264`). On resume the adapter first reads back the current checkpoint's `revision` via U9 and continues the local counter from `revision+1` (§9.5), so a new worker counting from 0 is not wrongly rejected by CAS.
+5b. **Resume semantics: suspended tools are no longer auto-replayed**. Before this, this site never passed `replayPolicy` ⇒ it took the engine default `"always-replay"` (`orchestrator.js:558`): **a suspended tool with "a `tool_use` but no `tool_result`" gets executed again from scratch on resume**. Real machine: after a `sleep 360` shell was killed, the same `call_id` appeared as 3 `tool_use` rows in `run_events`. ⚠ The old doc's line that "side-effect tools are idempotent by tool id" **only solved duplicate accounting, not external side effects** — non-idempotent commands like `kill`ing the old process / restarting the backend / re-running tests really did rake the table again every round. This now passes `replayPolicy: 'per-tool-declaration'` (value validation at `:634-635`; a wrong literal throws TypeError outright, no silent degradation):
+    - **Engine behavior** (`orchestrator.js:2565-2620`): if the suspended entry's `replay` is not `"safe"` ⇒ **the executor is not called**; instead a synthesized `tool_result` with `is_error: true` + `executionStatus: "interrupted"` is produced (its body carries the already-archived partial output) **and a `tool_replay_decision_required` is emitted** (`requiresHostDecision: true`). **The engine itself does not retry** — whether to re-run is handed back to the model (having seen that explanation it may call the tool once more itself, which is a **new** `tool_use`, not a replay).
+    - **This site's tool surface**: `shell` explicitly declares a top-level `replay: 'unsafe'` (the engine reads the **top level** of the tool object, not `inputSchema`; `:707-715` strips it from the definition sent to the model ⇒ zero prompt drift). Not **one** of upstream 0.18.0's 5 file tools labels `replay`, and the test is `definition?.replay === "safe"` (`:1781`) ⇒ **unlabeled counts as non-safe too ⇒ file tools are not replayed when suspended either**; this site does not co-sign "replay-safe" on upstream's behalf (writing files is idempotent, running once less is safer than once more). This repo **does not upgrade the engine** (still 0.18.0).
+    - **The user-visible presentation**: one **neutral** separator line "tool execution was interrupted, not replayed, the model decides whether to retry (shell)" + the paired tool card lit up as `✗`. It rides the `onSep` separator line and **does not go through `.syserr`** ("not replayed" is not a failure: the engine merely hands the choice back to the model), and no new UI structure is added. The event is already on the history-replay whitelist, so **visibility is identical live and after a refresh** (portal.md §5.3 row 15 + §4.4a).
+    - **⚠ Operational pitfall**: this option lives **inside the worker process**, and an old FDE container that is not rebuilt still carries the old default `always-replay` (`ensureFdeContainer` does not check for image drift, the §8.17 precedent) ⇒ **you must rebuild the FDE image and `docker rm -f` so reconcile recreates the containers**. Also: **a `replay` value already recorded in the engine's snapshot takes precedence over the current tool definition** (`:1775-1777`) ⇒ in the future, changing some tool to `replay: "safe"` is **ineffective for existing suspended snapshots**; overturning that requires touching this option at the same time.
+6. **Callbacks**: `onEvent / onDelta / onReasoningDelta / onToolCall / onJudge` are all bridged to the IPC `event`; **`onUsage` produces no IPC `event`** — its value is reported with the U2 terminal payload (which includes usage, §7.6); `onPersistenceError` is logged (the store already retries internally, and the final failure throws as `checkpoint_failed`). **usage dual-source dedup**: usage may appear both in `usage`-type events inside `onEvent` and in `onUsage` — **accounting uses `onUsage` as the source of truth** (reported via the U2 terminal payload's `usage` → `usage_ledger`, §4.2); the `usage`-type events in `onEvent` are for live display only and produce no second accounting entry.
+7. **signal**: the worker holds an `AbortController`, triggered on IPC `abort`.
+8. **reflection**: pass it explicitly (do not rely on the default enablement at `maxRounds>=16`, §1.3 hard note-3); `wrapup` is passed explicitly (a conversational host should evaluate `wrapup: false` against the touwaka precedent in host-upgrade-guide §1 ⚠️).
+8c. **The two fold-summarizer deadlines are passed explicitly as 60s / 300s** (ticket 261204-03 / S3c): in `config.folding.context`, `summarizerTimeoutMs: 60000` + `summarizerBudgetMs: 300000`. Why this breaks the rule (this site's stance is normally "omitted = use the upstream default"): the upstream defaults are 30s per attempt (`provider-summarizer.js:170`) + 30s for the whole step (`fold-llm.js:618`), and these two are **one deadline shared by the first attempt and the over-window retry** ⇒ on a large fold the retry attempt has only 7–9s left and the summarizer cannot finish; since 0.35 a summarizer failure is a **terminal error** (not a degradation) ⇒ the whole run dies. Measured twice on the same runId: `fold summarizer timed out after 7569ms` / `9081ms`. Upstream's `scripts/fold-e2e.mjs` also writes these two values explicitly for the same reason. Cost: worst case for a single fold goes 30s → 300s (only happens when a fold actually occurs). Criteria: the `#261204-03` cell in `runner/test/fold-strategy.test.js`.
+ 8d. **recall capability: `recall_read` is always mounted, and `recall_ask` lives and dies with its port; the port comes from the `fold` slot of the container's `config.json` (tickets 261204-09 / S6 + 261204-10 / S6b)**: erix-agent 0.35+ splits the recall capability into two tools that **the host must mount explicitly** (neither is on the default tool surface) — `recall_read` (`createBuiltinRecallTools({ readLedgerRows })`, a **zero-model-cost** deterministic read-back into the ledger) + `recall_ask` (`createRecallAskTool({ readLedgerRows })`, the recall sub-agent, **at most `maxToolCalls + 4` model requests per call**). Mount surface (changed by 261204-10): `recall_read` is **always mounted** (zero model cost, depends only on `readLedgerRows`); `recall_ask` **enters the tool surface only when the port is actually wired up** — the engine's rule is "no port ⇒ `recall_ask` returns `status:"unavailable"`", and mounting the tool while the port is absent hands the model a tool that **always fails**: it burns a tool slot and even lures the model into calling it ⇒ **the tool lives and dies with its dependency**. The execution-side routing set is also derived from `schemas` (a name not on the mounted surface does not take the recall branch), so there is no third state of "not mounted but still executable". `readLedgerRows = () => store.load(transcriptKey)` (what the store returns is exactly the array of folded ledger rows). Assembly goes through the pure function `buildRecallAssembly` exported by `runner/worker.js` (unit-testable without starting a real container; criteria in `runner/test/recall-wiring.test.js`). Four disciplines: ① **the port `capabilities.ports.recallProvider` uses the `fold` slot, and the port is taken from the `fold` slot of the container's `config.json`** (source changed by 261204-10): the `fold` slot is **not in the heartbeat downlink** (`parseHeartbeatModels` in `runner/lib/llm-models.js` only iterates `main`/`embedding`/`vision` ⇒ `msg.models?.fold` is always undefined), but it **is in `config.json`** (portal's `src/materializer.js` `renderConfigJson` materializes `slots: { default, audit, fold }` into `<home>/.erix/config.json`, and this file is exactly what the worker reads) ⇒ the correct way to get it is `await modelProvider.resolve('fold')` at the call site (**the same provider instance and the same file as the main provider**, not `msg.models.fold`), and the port is then built with `createOpenAIProvider({ endpoint, apiKey, model, timeouts })` — **the same construction path as the main provider**, with all three inputs taken from the fold slot's own row (never borrowing endpoint/apiKey from the main provider). `resolve('fold')` throwing (missing slot / file does not exist / invalid JSON; `runner/lib/model-config.js` throws on a missing slot and **never falls back to default**) is a **normal shape** (an old container or a hand-edited file may both lack this cell) ⇒ the call site wraps it in `try/catch` and only sets `undefined`: **do not throw to the run layer, do not add an event type, do not spam LOG** (an optional capability; missing it is not an error), and **never substitute main** (decision: `recallProvider` has no main-provider fallback). The port writes `capabilities.ports.recallProvider` only when it was actually obtained; not obtained ⇒ the key is not written and `recall_ask` is not mounted either. ② **`recallTimeoutMs` is hard-coded to `60_000`** (same family as `summarizerTimeoutMs`: if it is not given the engine injects nothing ⇒ "no timeout carried on each sub-call"); the context key for the recall sub-agent's "how many tool searches per call" (ticket 261204-12) is **not exposed and takes the engine default 6** ⇒ this site does not pass that key, and the conversion is `maxTurns = maxToolCalls + 4` ⇒ one `recall_ask` costs at most 6 + 4 = **10 model requests**. Four reasons: ① it is a **policy parameter** (the sub-agent's search depth), not an operations parameter — same family as the existing discipline "policy and folding parameters are not operations parameters, no env knobs", and an FDE admin has no information with which to judge "how many grep rounds my workstation should get"; ② it once was a runtime setting cell, but portal runtime settings have **no downlink line to the runner** (all five existing cells are portal's own knobs; the only pre-existing channel for a runner-side knob is the provisioner injecting env when it creates the container) ⇒ in the admin console it is "visible but unchangeable", and its own hint says "changing it produces no real effect" — **a fake input box is worse than not exposing it at all**, and that cell has been deleted (portal.md §4.21 is now **twenty-two cells**); ③ it is not a good cost lever: 6→4 saves only 20% of requests at the price of lower recall quality, and to really cut cost one should change the fold model slot or simply not mount `recall_ask`; ④ the old default of 4 was a made-up cost cap with **no measurement behind it**, and since it is not exposed there is no reason to deviate from the upstream default. (The deleted cell's constants/parse/validate/registry entries on the portal side and its description earlier in this document were withdrawn together with it; neither the `#392:context-strategy` section nor the whitelist in `runner/lib/compact-knobs.js` keeps this key.) ③ **a review run (`RUN_REVIEW_ONLY=1`) gets neither the tool, nor the port, nor the context key** (the same isolation discipline as the read-only trio), and it **does not even call `resolve('fold')`** (never touching config.json's fold slot) — the call site really running is already covered by a stub-modelProvider criterion (`runFoldSlotCallSite`, `recall-2`/`recall-3c`). **`record.recallEvidence` is not wired**: it is a field inside the round record (not the store layer), the engine has zero readers for it, and the host has no injection point, so writing it down would have to merge the record ⇒ violating the "`transcript_rounds.record` stored in full, verbatim" red line; cost: `recall_read`'s `evidenceRef` re-verification is available only in the round that received the ref.
+8b. **Steering (steer): abort inside `onRound`, nowhere else** (issue #370). IPC `steer_arm` only sets `steerArmed = true`; `runToolLoop` gets one extra `onRound: () => { if (steerArmed && !signal.aborted) abortController.abort(); }`.
+    - **Why precisely `onRound`** (source-verified against erix-agent 0.25.0; re-verify the line numbers against the version actually installed that day): `onRound` is **called with `await`**, and it fires **after this round's transcript has been persisted, before `round_end`** (`src/loop/orchestrator.js:4342`); while the round loop **checks for abort once at the top of each iteration** (`:3722`, the original wording of PR #291 must-fix 1: "records already completed for this round still get persisted, we simply no longer issue the next round's request for it"). One "round" in this engine = one provider call + its tool-call executions ⇒ aborting here yields exactly "all tool calls of the current assistant round have finished, before the next LLM call", **coinciding verbatim with pi's definition of the steer delivery point** (`pi-agent-core`'s `agent-loop.js` polls `steeringQueue` after each round's tool execution completes). **Zero upstream changes**: erix-agent does not need an added input port.
+    - **Two engine red lines** (both pits were already stepped in, step in no more): ① **throwing is not control flow** — since #173 a throwing observer callback only records one diagnostic and the run continues (`onRound` especially so); the only accepted way to stop is `signal.abort()`; ② **you must not park inside `onRound` waiting for the next input** to impersonate an input port — `onRound` is awaited, so parking silently wedges the run, gambling the 90s lease (§6.1) and the F6 silent watchdog (#288 `watchdog_silent`). Therefore this callback **returns synchronously, zero await** (pinned by a source-level test, `portal/test/queued-inputs-wiring.test.js`).
+    - **Every run must reset the flags**: the worker process is reused by agentd for the next run (another `run_start`), and a missed reset of `steerArmed` / `steeredThisRun` = the previous run's steer also stops the next run.
+    - **Terminal presentation**: after the abort the engine throws upward → §6.3-9's `buildFailureEnvelope({err, aborted, steered})` adds `detail: 'steered'` to `termination` (**`reason` stays `aborted`, and never introduce a new reason** — the value domain is defined by the engine, the portal.md §5.3 backward-compatibility red line). The front end keeps the terminal row neutral and suppresses "retry the previous one" accordingly (the user has already steered; retrying is a step backwards).
+    - **⚠ Operational pitfall** (same shape as 5b / 1b): this logic is entirely in the **worker process** ⇒ you **must rebuild the FDE image and `docker rm -f` every `fde-*` container** for it to take effect; an old container that receives `steer_arm` treats it as an unknown IPC type and ignores it ⇒ the symptom is "steer was pressed, the run still ran to natural end, and the steering message came out only after the terminal state" (functional degradation, no error).
+9. **End**: resolve → `run_finished {ok:true, termination, usage, rounds, final_text}`; reject → `run_finished {ok:false, termination, error, usage, rounds}`, with **`termination` passed through verbatim as the object the engine hung on the error** (issue #212: the engine's failure/abort paths go through `fail()` which throws, and `annotateTermination` stuffs the complete termination into `error.termination` — `erix-agent/src/loop/termination.js:74-91`); only when the engine gave nothing do we fall back to `{reason: aborted ? "aborted" : "failed"}`. **Since erix-agent 0.18.0 (upstream #180)**: the same error object also carries `usage`/`rounds` shaped like the normal return value, so the failure/abort branches no longer hard-code zero values either — `buildFailureEnvelope` passes through `err.usage ?? {input_tokens:0, output_tokens:0}` / `err.rounds ?? 0` verbatim (falling back when the engine attached nothing, without throwing); a terminal outcome with `reason === "failed"` additionally carries the additive field `errorCode` (upstream #176, value domain defined by the engine). Hence `reason` can be `failed` **or** `persistence_failed` (the latter additionally carries `operation`/`phase`/`sideEffect`: the run snapshot / `markRunState` never reached disk, so crash recovery may repeat side effects). `error.code` = signal already aborted → `aborted`, otherwise `err.code ?? "failed"`; `error.retryable` = `err.retryable === true` or the code belongs to upstream's retryable code set (`timeout` / `rate_limited` / `server` / `disconnect` / `checkpoint_failed`, see portal.md §6.4; the old code was a half-length list that recognized only two values). Implementation and unit tests: `runner/lib/termination.js` + `runner/test/termination.test.js`; the race fallback (signal already aborted but the engine supplied the default value `failed` → still presented as `aborted`, preserving the existing stance that "stop" = finished) is described in §5's terminal state and in the `state` decision of `runner/agentd.js`.
 
-### 6.4 异常路径（每步谁负责）
+### 6.4 Exception paths (who owns each step)
 
-> 方案 B（同 run_id re-claim）下，崩溃（worker/agentd/容器/网络分区）统一走「release/reaper → re-claim → resume」，**不直接终态**；真正的终态由 `attempts >= max_attempts` 或非重试性错误触发（§6.5）。
+> Under plan B (re-claim with the same run_id), a crash (worker/agentd/container/network partition) uniformly goes through "release/reaper → re-claim → resume" and **does not go straight to a terminal state**; a real terminal state is triggered by `attempts >= max_attempts` or by a non-retryable error (§6.5).
 
-| 场景 | 检测方 | 收敛路径 | 负责方 |
+| Scenario | Detected by | Convergence path | Owner |
 |---|---|---|---|
-| claim 后准备工作失败（项目目录/fork） | agentd | `POST /release` → `attempts < max_attempts` 回 `pending` 重新被领（**attempts 不变**）；`attempts >= max_attempts` → `done` + runs `failed(max_attempts_exceeded)` | agentd 上报，portal 重排 |
-| worker 崩溃（run 进行中） | agentd（`exit` 事件非预期码） | agentd `POST /release`（reason=worker_crashed）→ 立即 re-claim 同一 run（claim 时 `attempts++`，`resume:true`）→ 新 worker 从 checkpoint 续跑（§6.5） | agentd（release + re-claim） |
-| agentd / 容器崩溃 | portal（心跳 3 次丢失 = 45s ⚠️） | `containers` 视 `exited`；租约 90s 到期后 reaper（A1/A2）：`runs.status='cancelling'` → queue `cancelled` + runs `finished`（aborted）；否则 `attempts < max_attempts` → claimed 行回 `pending`（**attempts 不变**）；`attempts >= max_attempts` → `done` + runs `failed`。容器重启（Docker `unless-stopped`）后新 agentd re-claim，`resume:true` 继续 | portal（reaper）+ Docker（重启）+ agentd（re-claim） |
-| **stop 在 running 中 + 容器死（cancelling）** | portal（心跳丢失）+ reaper | 用户已 stop（`runs.status='cancelling'`）但容器死在 worker abort 之前：租约到期后 reaper **绝不回 pending 续跑**，直接 queue `cancelled` + runs `finished`（`termination.reason='aborted'`，A2）。这是「cancelling 收敛者恒为 runner」的唯一例外——runner 已死，portal 是唯一收敛方 | portal（reaper） |
-| re-claim 双写防护 | portal | 旧 `claim_token` 失效 → 旧 agentd（若复活）任何写请求 `409 lease_lost` / 心跳 `lease_lost` → 本地 abort、丢缓冲与 spool | portal 强制 |
-| 容器重建 | portal（offboarding/重建 workflow） | 旧 token 吊销、新 token 注入新容器；在跑 run 走租约到期 re-claim（同上）；**领取按 user_id 路由**（新容器同 user 可领，§4.2） | portal |
-| 租约丢失后的旧 worker 副作用 | —（见 §6.5「副作用策略」） | DB 状态写被 fencing 拒绝；外部副作用（shell/网络/LLM）平台无法物理终止（原理四），由 attempt 边界 + 审计标记隔离 | portal 标记 + agentd 尽力 abort |
-| stop 在 claim 前到达 | portal | **一步到位（#277）**：同一事务内 `runs → finished`（`termination.reason="aborted"` + `detail="cancelled_before_start"`）与 queue 行 → `cancelled`（清租约字段）；**不经 `cancelling`**——`cancelling` 的语义是「已执行过、正在等 worker 报终态」，而未被领取的 run 没有 worker 会去报（认领 SQL 排除 `cancelling`、终态只能经 U2 写、reaper 候选集也不含它，写进去就是永久卡死）。旧口径「runs → `cancelling` 后由 portal 直接收敛」已废（真机后果：20 分钟仍 `cancelling`、会话锁死），model.md §2.1 | portal |
+| Preparation after a successful claim fails (project directory/fork) | agentd | `POST /release` → if `attempts < max_attempts` back to `pending` to be claimed again (**attempts unchanged**); `attempts >= max_attempts` → `done` + runs `failed(max_attempts_exceeded)` | agentd reports, portal re-queues |
+| worker crash (run in progress) | agentd (unexpected code on the `exit` event) | agentd `POST /release` (reason=worker_crashed) → immediately re-claim the same run (`attempts++` at claim time, `resume:true`) → the new worker continues from the checkpoint (§6.5) | agentd (release + re-claim) |
+| agentd / container crash | portal (3 missed heartbeats = 45s ⚠️) | `containers` treated as `exited`; after the 90s lease expires the reaper (A1/A2): `runs.status='cancelling'` → queue `cancelled` + runs `finished` (aborted); otherwise `attempts < max_attempts` → the claimed row goes back to `pending` (**attempts unchanged**); `attempts >= max_attempts` → `done` + runs `failed`. After the container restarts (Docker `unless-stopped`) a new agentd re-claims and continues with `resume:true` | portal (reaper) + Docker (restart) + agentd (re-claim) |
+| **stop arrives while running + container dies (cancelling)** | portal (lost heartbeat) + reaper | the user already stopped (`runs.status='cancelling'`) but the container died before the worker aborted: after the lease expires the reaper **never sends it back to pending to continue running**, it goes straight to queue `cancelled` + runs `finished` (`termination.reason='aborted'`, A2). This is the only exception to "the converger of cancelling is always the runner" — the runner is dead, and portal is the sole converger | portal (reaper) |
+| re-claim double-write protection | portal | the old `claim_token` is invalidated → any write request from the old agentd (if it revives) gets `409 lease_lost` / its heartbeat gets `lease_lost` → it aborts locally and drops its buffer and spool | portal enforces |
+| Container rebuild | portal (offboarding/rebuild workflow) | the old token is revoked and a new token is injected into the new container; a run in progress goes through lease-expiry re-claim (same as above); **claiming is routed by user_id** (the new container of the same user can claim, §4.2) | portal |
+| Old worker's side effects after losing the lease | — (see §6.5 "side-effect policy") | DB state writes are rejected by fencing; external side effects (shell/network/LLM) cannot be physically terminated by the platform (principle four), and are isolated by attempt boundaries + audit markers | portal marks + agentd best-effort abort |
+| stop arrives before claim | portal | **one step to the end state (#277)**: within the same transaction `runs → finished` (`termination.reason="aborted"` + `detail="cancelled_before_start"`) and the queue row → `cancelled` (lease fields cleared); **it does not pass through `cancelling`** — the semantics of `cancelling` are "already executed, waiting for the worker to report a terminal state", and an unclaimed run has no worker that will report (the claim SQL excludes `cancelling`, terminal states can only be written via U2, and the reaper candidate set does not include it either; writing it in means a permanent wedge). The old stance "runs → `cancelling`, then portal converges it directly" is retired (its real-machine consequence: still `cancelling` after 20 minutes, session locked), model.md §2.1 | portal |
 
-### 6.5 崩溃恢复方案选择（issue #8）⚠️ 待决策者确认
+### 6.5 Choosing the crash-recovery approach (issue #8) ⚠️ pending decision-maker confirmation
 
-> **必须先做一个明确选择**：租约过期后旧 run 怎么办。本文按 principles §3（容器是牲口、状态在中心）与既有 claim/lease/resume 机制倾向 **方案 B（同 run_id re-claim）**；方案 A 记录在案作为备选。
+> **A deliberate choice must be made first**: what happens to the old run after its lease expires. Following principles §3 (containers are cattle, state lives in the centre) and the existing claim/lease/resume mechanism, this document leans **Option B (re-claim the same run_id)**; Option A is recorded on file as the fallback.
 
-| | 方案 A：不自动 resume（新 run + `resume_from_run_id`） | 方案 B：同 run_id re-claim（**倾向**） |
+| | Option A: no automatic resume (new run + `resume_from_run_id`) | Option B: re-claim the same run_id (**leaning**) |
 |---|---|---|
-| 崩溃后 | 旧 run 直接 `failed/container_exited`；用户新建 run 并显式带 `resume_from_run_id` | 新 agentd（或本地 agentd）re-claim **同一 run**，`resume:true` 续跑 |
-| checkpoint 查询 | 需跨 run 读源 run 的 checkpoint（`WHERE run_id = resume_from_run_id`） | `WHERE run_id = $1`（同一 run），无跨 run 语义 |
-| transcript resume 源 | 新 run 需把源 run 的 `transcript_rounds` 当自己 load 的输入 → adapter 跨 run 重映射 | `load(run_id)` = 同一 run 的 round，无重映射 |
-| 事件/attempt 边界 | 新 run 新事件空间，attempt 语义弱化 | 事件、attempt、副作用全绑原 run |
-| 审计 | 一次崩溃 = 两个 run（失败 + 新），需显式关联 | 一次崩溃 = 一个 run 多 attempt，按 attempt 记录 |
-| UI | 会话里出现「失败 run + 新 run」两条 | 会话里一个 run，attempt 计数展示（「第 N 次尝试」） |
-| 用户动作 | 需手动重发（多一步，易错） | 消息已入队，恢复自动、用户无感 |
+| After a crash | the old run goes straight to `failed/container_exited`; the user creates a new run and explicitly passes `resume_from_run_id` | a new agentd (or the local agentd) re-claims **the same run** and continues running with `resume:true` |
+| checkpoint query | must read the source run's checkpoint across runs (`WHERE run_id = resume_from_run_id`) | `WHERE run_id = $1` (the same run), no cross-run semantics |
+| transcript resume source | the new run must load the source run's `transcript_rounds` as its own input → the adapter remaps across runs | `load(run_id)` = rounds of the same run, no remapping |
+| event/attempt boundaries | a new run means a new event space, attempt semantics weaken | events, attempts and side effects all stay bound to the original run |
+| Audit | one crash = two runs (failed + new), needing explicit linking | one crash = one run with multiple attempts, recorded per attempt |
+| UI | the session shows two entries, "failed run + new run" | the session shows one run with an attempt counter ("attempt N") |
+| User action | must resend manually (one extra step, error-prone) | the message is already queued, recovery is automatic and unnoticed by the user |
 
-**选择方案 B 的理由**：
+**Reasons for choosing Option B**:
 
-1. **principles §3**：run 是「用户一次提交」的逻辑单元，容器是牲口；崩溃不应改变 run_id，只改变「谁在跑」。
-2. **机制复用**：现有 claim/lease/`claim_token`/`resume` 本就为 re-claim 设计（§4.2 ticket 已有 `resume`）；checkpoint 单行-per-run、`transcript_rounds` `UNIQUE(run_id, round)` 都以 run_id 为键，方案 B 无需跨 run 重映射。
-3. **容器崩溃场景天然是 B**：容器死时用户消息已在队列、无「用户新建 run」的机会窗口——必然仍要 re-claim 同一 run。方案 A 只在 worker 崩溃（agentd 存活）场景成立，两套恢复路径会分裂。
+1. **principles §3**: a run is the logical unit of "one user submission"; containers are cattle. A crash must not change the run_id, only "who is running it".
+2. **Mechanism reuse**: the existing claim/lease/`claim_token`/`resume` were designed for re-claim in the first place (§4.2 ticket already carries `resume`); the checkpoint is one-row-per-run and `transcript_rounds` has `UNIQUE(run_id, round)`, both keyed by run_id, so Option B needs no cross-run remapping.
+3. **The container-crash scenario is naturally B**: when the container dies the user message is already queued and there is no window of opportunity for "the user creates a new run" — re-claiming the same run is inevitable. Option A only holds in the worker-crash scenario (agentd alive); having both would split recovery into two paths.
 
-**对 run snapshot 查询契约的影响（方案 B）**：~~`loadLatestRunSnapshot(run_id)` 恒按本 run_id 单行读~~ ——
-**该方法与 U9 已于 2026-11-17 随 #640 退役**，此段仅存档方案 B 当年的推理；U9 返回 `revision`，resume 时 worker 续用 `revision+1` 起计（§9.5）。若决策者改选 A，需引入 `runs.resume_from_run_id`（源 run），U8/U9 按源 run 读写 snapshot、`load/recall` 按源 run 读 transcript——为 A 预留的列**本期不落 DDL**，仅记录改选 A 时的迁移路径。
+**Impact on the run snapshot query contract (Option B)**: ~~`loadLatestRunSnapshot(run_id)` always reads a single row by this run_id~~ ——
+**That method and U9 were retired on 2026-11-17 along with #640**; this paragraph only archives the reasoning behind Option B at the time; U9 returns `revision`, and on resume the worker continues counting from `revision+1` (§9.5). If the decision-maker switches to A, `runs.resume_from_run_id` (the source run) must be introduced, U8/U9 read and write the snapshot by the source run, and `load/recall` read the transcript by the source run — the column reserved for A **gets no DDL this iteration**; only the migration path for switching to A is recorded.
 
-**对审计与 UI 的影响（方案 B）**：`run_queue.attempts` 每次 claim 递增；`audit_log` 记录 `run.claim` / `run.lease_superseded` / `run.attempt_exhausted`；UI 的 run 详情显示「第 N 次尝试」；`run_end` 事件 payload 带 `attempt`。**方案 B 的代价（A5 定稿）**：`runs.status` 在崩溃恢复期间**保持 `queued`/`running`**，**不**出现 `running ↔ failed(attempt)`——attempt 级失败只记 `run_queue.attempts` + `audit_log`，**不写 `runs.status='failed'`**；真正的 run 级终态 `failed` 仅由 `max_attempts` 耗尽（`max_attempts_exceeded`）或非重试性错误（`checkpoint_failed` 重试耗尽 / `rate_limited`，§9.2 / model.md §2.9）触发。
+**Impact on audit and UI (Option B)**: `run_queue.attempts` increments on every claim; `audit_log` records `run.claim` / `run.lease_superseded` / `run.attempt_exhausted`; the run detail view in the UI shows "attempt N"; the `run_end` event payload carries `attempt`. **The price of Option B (A5 final)**: during crash recovery `runs.status` **stays `queued`/`running`**, and `running ↔ failed(attempt)` **never** appears — attempt-level failures are recorded only in `run_queue.attempts` + `audit_log` and **do not write `runs.status='failed'`**; a real run-level terminal `failed` is triggered only by exhausting `max_attempts` (`max_attempts_exceeded`) or by a non-retryable error (`checkpoint_failed` retries exhausted / `rate_limited`, §9.2 / model.md §2.9).
 
-**租约丢失后的副作用策略（gap #8）**：
+**Side-effect policy after losing the lease (gap #8)**:
 
-- **平台 fencing 只能挡「状态写」，不能挡「外部副作用」**——这是原理四的直接推论：shell/网络/LLM 调用发生在容器内、平台无网络/进程级强制手段，旧 worker 在分区期间可能继续产生外部副作用。
-- 隔离手段（尽力而为，非物理保证）：① 双写防护（`lease_lost`）保证旧 worker 的事件/checkpoint/终态全部被拒，**不污染真相**（transcript/事件流只反映当前租约持有者的 attempt）；② 事件 `client_event_id` 带 attempt 前缀，新 attempt 的事件与旧 attempt 严格分界；③ portal 在 re-claim 时写 `audit_log`（`run.lease_superseded`），UI 标注「该 run 曾发生租约易主」；④ agentd 收到 `lease_lost` 后尽力 `SIGTERM/SIGKILL` 本地 worker。
-- **不承诺物理终止旧 worker**（容器分区时做不到）；若容器本身已死（重建场景），副作用自然停止。方案 A 下「禁止自动 resume」的含义对照：旧 run 直接终态，不存在「同 run 旧 worker 与 fencing」问题，但代价是每次崩溃都要用户手动介入 + 跨 run checkpoint 重映射。
+- **Platform fencing can only block "state writes", not "external side effects"** — this is a direct corollary of principle four: shell/network/LLM calls happen inside the container, the platform has no network- or process-level means of enforcement, and an old worker may keep producing external side effects while partitioned.
+- Isolation measures (best effort, not a physical guarantee): ① double-write protection (`lease_lost`) ensures every event/checkpoint/terminal-state write from the old worker is rejected, **so the truth is never polluted** (the transcript/event stream reflects only the attempt of the current lease holder); ② event `client_event_id` carries an attempt prefix, strictly dividing the new attempt's events from the old attempt's; ③ the portal writes `audit_log` (`run.lease_superseded`) on re-claim and the UI annotates "this run has had its lease change hands"; ④ after receiving `lease_lost`, agentd best-effort `SIGTERM/SIGKILL`s the local worker.
+- **No promise to physically terminate the old worker** (impossible while the container is partitioned); if the container itself is already dead (rebuild scenario), side effects stop naturally. For contrast, what "no automatic resume" means under Option A: the old run goes straight to a terminal state, so there is no "old worker of the same run vs. fencing" problem, but the price is manual user intervention on every crash + cross-run checkpoint remapping.
 
-### 6.6 run 终态产物回收（issue #64 R1，v1）
+### 6.6 Reclaiming run terminal-state artifacts (issue #64 R1, v1)
 
-**问题**：worktree 用完即焚（`cleanupWorktree`）+ run 数据目录终态 purge，agent 交付的文件产物曾只存活在聊天记录里（issue #64 根因 R1）。
+**Problem**: the worktree is burned after use (`cleanupWorktree`) and the run data directory is purged at the terminal state, so file artifacts delivered by the agent used to survive only in the chat history (issue #64 root cause R1).
 
-**捕获时机与执行者**：agentd 在 **run 终态确认之后、清场（`cleanupRun` 含 run 数据目录归档）之前**捕获：
+**Capture timing and executor**: agentd captures **after the run's terminal state is confirmed and before the cleanup (`cleanupRun`, which includes archiving the run data directory)**:
 
-| 路径 | 捕获？ | 说明 |
+| Path | Captured? | Notes |
 |---|---|---|
-| `onWorkerFinished` 且 U2 终态收敛成功 | ✅ | finished / failed / aborted（worker 自然收敛） |
-| `onWorkerFinished` 且 U2 返回 `409 run_terminal`（幂等命中） | ✅ | 视为终态确认（同 run 重复收敛） |
-| stop 路径 `onWorkerExit`（dropReason=`stop_request`/`stop_heartbeat`） | ✅ | 补报 aborted 的分支是终态；捕获完成后照常清场 |
-| `lease_lost` / `revoked` / agentd shutdown | ❌ | 非本端收敛，run 可能由新租约续跑 |
-| worker 崩溃 → `releaseAndRequeue`（resume） | ❌ | run 未终态，attempt 间项目目录本就保留 |
+| `onWorkerFinished` and U2 terminal convergence succeeds | ✅ | finished / failed / aborted (worker converges naturally) |
+| `onWorkerFinished` and U2 returns `409 run_terminal` (idempotent hit) | ✅ | treated as terminal confirmation (repeat convergence of the same run) |
+| stop path `onWorkerExit` (dropReason=`stop_request`/`stop_heartbeat`) | ✅ | the branch that reports aborted afterwards is terminal; cleanup proceeds as usual once capture completes |
+| `lease_lost` / `revoked` / agentd shutdown | ❌ | not converged on this side; the run may continue under a new lease |
+| worker crash → `releaseAndRequeue` (resume) | ❌ | the run is not terminal; the project directory is kept between attempts anyway |
 
-**捕获内容**（`runner/lib/artifacts.js`）：git 仓库（项目目录）→ `git diff HEAD`（含 staged）→ `diff.patch` + `git status --porcelain` 的 untracked（`??`，目录折叠递归展开）新文件快照；非 git 目录 → 全量文件清单（排除 `.git`/`node_modules`/`.notes`）。打包为单 tar.gz：`diff.patch` + `files/NNNNNN`（tar 条目名恒为短名，真实路径只在 manifest 内——读写两侧免 longname/pax 编码）+ `manifest.json`（`run_id / git / truncated / diff_bytes / files[{path,size,sha256,tar}]`）。文件快照累计上限 **20MB**（`ERIX_ARTIFACT_MAX_BYTES` 可调），超限截断并在 `manifest.truncated` 标记（不静默丢）。空变更（无 diff 且无新文件）→ 不上传，兼容现状（`artifacts` 表无行 = 无产物）。
+**What is captured** (`runner/lib/artifacts.js`): a git repository (project directory) → `git diff HEAD` (including staged) → `diff.patch` plus snapshots of the new untracked files from `git status --porcelain` (`??`, collapsed directory entries expanded recursively); a non-git directory → a full file listing (excluding `.git`/`node_modules`/`.notes`). Packaged as a single tar.gz: `diff.patch` + `files/NNNNNN` (tar entry names are always short names, the real paths live only inside the manifest — both the read and the write side are spared longname/pax encoding) + `manifest.json` (`run_id / git / truncated / diff_bytes / files[{path,size,sha256,tar}]`). Cumulative cap on file snapshots **20MB** (adjustable via `ERIX_ARTIFACT_MAX_BYTES`); beyond the cap it truncates and marks it in `manifest.truncated` (never dropped silently). Empty change (no diff and no new files) → nothing is uploaded, matching the status quo (no row in the `artifacts` table = no artifact).
 
-**存放与上报**：agentd 经 U13（`PUT /api/internal/runs/:id/artifact`，body = tar.gz 字节流 + `X-Sha-256`）上传 portal；portal 校验大小上限 + sha + 归属（终态后租约已释放 → 不校验 X-Claim-Token），落盘持久卷 `ERIX_ARTIFACTS_ROOT/<runId>.tar.gz`（默认 `/srv/erix/artifacts`，portal 容器 bind mount，deploy-contract §2.2 ④；tmp + rename 原子替换），并写 `artifacts` 表一行（`kind='worktree_bundle'`、`manifest` jsonb——迁移 0005；`UNIQUE(run_id, kind)` 兜底幂等，重复上传 409 `artifact_exists` **不覆盖**）。
+**Storage and reporting**: agentd uploads to the portal via U13 (`PUT /api/internal/runs/:id/artifact`, body = the tar.gz byte stream + `X-Sha-256`); the portal validates the size cap + sha + ownership (after the terminal state the lease has already been released → X-Claim-Token is **not** validated), writes to the persistent volume `ERIX_ARTIFACTS_ROOT/<runId>.tar.gz` (default `/srv/erix/artifacts`, bind-mounted into the portal container, deploy-contract §2.2 ④; tmp + rename for an atomic replace), and writes one row into the `artifacts` table (`kind='worktree_bundle'`, `manifest` jsonb — migration 0005; `UNIQUE(run_id, kind)` backstops idempotency, a duplicate upload gets 409 `artifact_exists` and **does not overwrite**).
 
-**取回**：`GET /api/runs/:id/artifact`（用户面，admin 或 run 属主，非属主 404 不泄露存在性）流式返回 tar.gz。**前端产物视图（R3）本期不做**，为后续项。
+**Retrieval**: `GET /api/runs/:id/artifact` (user-facing, admin or the run's owner; a non-owner gets 404 so existence is not leaked) streams the tar.gz back. **The front-end artifact view (R3) is not done this iteration**, it is a follow-up item.
 
-**失败语义**：捕获/上传失败**不得阻塞清场**——warn 日志 + 结果 `{ok:false}`，清场照常；上传 409 `artifact_exists` 视为幂等成功（不覆盖）。
+**Failure semantics**: a capture/upload failure **must not block the cleanup** — a warn log plus the result `{ok:false}`, and the cleanup proceeds as usual; an upload returning 409 `artifact_exists` counts as an idempotent success (no overwrite).
 
 ---
 
-## 7. 事件路径与 seq
+## 7. Event paths and seq
 
-### 7.1 端到端路径
+### 7.1 End-to-end path
 
 ```
-引擎回调（onEvent/onDelta/onReasoningDelta/onToolCall/onJudge；同步 void，src/loop.js:1124-1126）
+Engine callbacks (onEvent/onDelta/onReasoningDelta/onToolCall/onJudge; synchronous void, src/loop.js:1124-1126)
   │  <1ms
   ▼
-worker 内存队列（client_event_id = run_id:attempt:计数；溢出走 spool，§7.5）
-  │  IPC event（drain 循环）
+worker in-memory queue (client_event_id = run_id:attempt:counter; overflow goes to the spool, §7.5)
+  │  IPC event (drain loop)
   ▼
-agentd 批量缓冲（250ms 或 2KB 先到者触发 ⚠️）
-  │  POST /api/internal/runs/:id/events（at-least-once，无限重试）
+agentd batch buffer (triggered by whichever comes first: 250ms or 2KB ⚠️)
+  │  POST /api/internal/runs/:id/events (at-least-once, unlimited retries)
   ▼
-portal：事务内 chat_sessions.last_seq 逐条 +1 分配 seq
-       → INSERT run_events（client_event_id 去重）
-       → 提交后进程内 EventEmitter 广播
-  │  SSE（id: <seq>；portal.md §5）
+portal: assigns seq inside the transaction by incrementing chat_sessions.last_seq by 1, one row at a time
+       → INSERT run_events (deduplicated by client_event_id)
+       → after commit, in-process EventEmitter broadcast
+  │  SSE (id: <seq>; portal.md §5)
   ▼
-浏览器 EventSource（断线 Last-Event-ID 补发，portal.md §5.2）
+Browser EventSource (after a disconnect, replays using Last-Event-ID, portal.md §5.2)
 ```
 
-### 7.2 批量参数
+### 7.2 Batch parameters
 
-| 参数 | 值 | 说明 |
+| Parameter | Value | Description |
 |---|---|---|
-| 时间窗口 | **250ms**（⚠️ 待决策者确认） | 到点即发，不论条数 |
-| 大小窗口 | **2KB**（⚠️） | 累积 payload 字节到阈值立即发（delta 洪峰时实际批次间隔远小于 250ms） |
-| 单批上限 | 200 条 / 256KB | 防单请求过大；超出切多批顺序发送 |
-| 顺序 | worker 单 run 内严格按 `client_event_id`（`run_id:attempt:计数`）递增 | 引擎回调本身有序；批量不重排；跨 attempt 由 attempt 前缀分界（§7.3） |
+| Time window | **250ms** (⚠️ pending confirmation by the decision-maker) | Flush when the window elapses, regardless of event count |
+| Size window | **2KB** (⚠️) | Flush immediately once accumulated payload bytes reach the threshold (during a delta flood the actual batch interval is far below 250ms) |
+| Per-batch cap | 200 events / 256KB | Keeps a single request from growing too large; the excess is split into multiple batches sent in order |
+| Order | Within one run the worker increments strictly per `client_event_id` (`run_id:attempt:counter`) | The engine callbacks are themselves ordered; batching never reorders them; across attempts the attempt prefix is the boundary (§7.3) |
 
-### 7.3 幂等与 seq
+### 7.3 Idempotency and seq
 
-- **at-least-once**：agentd 只有在收到 `200` 后才从缓冲确认删除；任何失败重试整批。
-- **幂等键**：`client_event_id`（`run_id + ":" + attempt + ":" + 单调计数`，worker 生成）。portal 端 `INSERT ... ON CONFLICT (run_id, client_event_id) DO NOTHING`，响应 `stored` 为实际插入数；重复批次安全。
-  - ✅ **已落地**：`run_events.client_event_id text` + `UNIQUE(run_id, client_event_id)` 已在 schema.sql（§3 run_events / model.md §1.12）；原「待补列」待办删除。
-  - **attempt 前缀（issue #8，重启不碰撞）**：`attempt` = 本次 start 次数（claim 后 `run_queue.attempts`，经 ticket `run.attempt` / IPC `run_start.attempt` 下发）；`计数` 为该 attempt 内从 0 递增。re-claim 后新 worker 计数归零也不与旧 attempt 碰撞——否则旧 attempt 的 `run_id:0`、`run_id:1` 会被新 attempt 当重复丢弃。
-- **只有 durable 档落库（issue #502）**：U3 的投递语义（at-least-once、`client_event_id` 幂等、批次 200 条、202/207 响应）**对全部档位不变**；变的是 portal 侧的落库面——`eventTierOf(type) === EVENT_TIER_STREAM` 的事件**不 INSERT、不分配 `seq`**，直接进 SSE（帧里**不带 `id:`**，免得浏览器把碎片记进 `Last-Event-ID`）。协议形状零变更：runner 仍然照发，`worker.js` 的 `client_event_id` 计数仍然逐事件递增，agentd 读的还是 `data.stored`。
-- **seq 分配**：portal 在**同一事务**内 `UPDATE chat_sessions SET last_seq = last_seq + 1 ... RETURNING`（model.md §1.6），只对 durable 档逐事件分配；`seq` 因此**允许跳号**（碎片不占号 + 重复投递烧号），客户端不得拿跳号当丢事件；`UNIQUE(session_id, seq)` 兜底（schema.sql §5 run_events）。seq 只在 portal 产生——worker/agentd 永不自造 seq。
-- **缺口检测（#502 后口径已改：跳号不是缺口）**：前端**不得**拿「`id` 跳号」当丢事件或重连触发条件——
-  `seq` 现在只对 **durable 档**逐事件分配，碎片不占号、重投会烧号 ⇒ 跳号是**常态**（见 §7.3 上面那条）。
-  真正的丢失信号只有两个：① portal 主动发的 `event: resync` 控制帧（补发前缓冲溢出，portal.md §5.1）；
-  ② 浏览器 `EventSource` 自己断线重连（天然携带 `Last-Event-ID`，补发 `seq > lastEventId` 的全部事件）。
-  重连游标用**本地已收到的最大 `seq`**（portal.md §5.1/#25 裁决）。portal 广播层仍按 seq 顺序推送（事务提交乱序时按 seq 重排后再发）。
-- **断线重放**：portal 端语义已在 portal.md §5.2 定义（补发大于 `Last-Event-ID` 的全部事件）；容器侧 portal↔agentd 通道**无重放概念**——agentd 未确认的事件本地持有，重连后续传。
-- **排序语义澄清（issue #8，解决「乱序不影响正确性」vs「严格递增」的矛盾）**：二者指不同的东西——
-  - `seq` 是 **session 全局回放游标**：按**到达顺序**分配、**单调递增**（SSE `Last-Event-ID` 依据）、
-    **自 #502 起允许跳号**（stream 档不分配 + 重投烧号，§7.3）——**「无空洞」已不是验收判据**；
-    它不是 run 内逻辑顺序。
-  - run 内**逻辑顺序**由 `client_event_id` 的 `(attempt, 计数)` 编码。
-  - 「乱序不影响正确性」成立，因为：① 逐事件 `client_event_id` 幂等去重，重复/乱序到达不产生副作用；② 事件自包含（无位置依赖）；③ 投递纪律保证 attempt N 的事件在 attempt N+1 之前全部 200 确认或丢弃（§7.5/§7.6），DB 内不存在跨 attempt 乱序混合。「严格递增」只对 `seq` 游标成立，二者不冲突。
+- **at-least-once**: agentd acknowledges and deletes from its buffer only after receiving `200`; on any failure the whole batch is retried.
+- **Idempotency key**: `client_event_id` (`run_id + ":" + attempt + ":" + monotonic counter`, generated by the worker). On the portal side, `INSERT ... ON CONFLICT (run_id, client_event_id) DO NOTHING`, and `stored` in the response is the number of rows actually inserted; duplicate batches are safe.
+  - ✅ **Landed**: `run_events.client_event_id text` + `UNIQUE(run_id, client_event_id)` are already in schema.sql (§3 run_events / model.md §1.12); the earlier "column still to be added" TODO is deleted.
+  - **attempt prefix (issue #8, no collision across restarts)**: `attempt` = which start this is (after claim, `run_queue.attempts`, delivered via ticket `run.attempt` / IPC `run_start.attempt`); `counter` increments from 0 within that attempt. After a re-claim, a new worker resetting the counter to zero still cannot collide with the old attempt — otherwise the old attempt's `run_id:0`, `run_id:1` would be discarded by the new attempt as duplicates.
+- **Only the durable tier is persisted (issue #502)**: U3's delivery semantics (at-least-once, `client_event_id` idempotency, batches of 200 events, 202/207 responses) are **unchanged for all tiers**; what changes is the portal side's persistence surface — events with `eventTierOf(type) === EVENT_TIER_STREAM` are **not INSERTed and are not assigned a `seq`**, and go straight to SSE (the frame carries **no `id:`**, so the browser does not record fragments into `Last-Event-ID`). Zero change in protocol shape: the runner still sends as before, the `client_event_id` counter in `worker.js` still increments per event, and agentd still reads `data.stored`.
+- **seq allocation**: the portal, inside **the same transaction**, runs `UPDATE chat_sessions SET last_seq = last_seq + 1 ... RETURNING` (model.md §1.6), allocating one per event only for the durable tier; `seq` therefore **is allowed to skip numbers** (fragments take no number + duplicate delivery burns numbers), and clients must not treat a skipped number as a lost event; `UNIQUE(session_id, seq)` backs this up (schema.sql §5 run_events). seq is produced only by the portal — worker/agentd never mint a seq themselves.
+- **Gap detection (the criterion changed after #502: a skipped number is not a gap)**: the front end **must not** treat "`id` skipped a number" as a lost event or as a trigger to reconnect —
+  `seq` is now allocated per event only for the **durable tier**; fragments take no number and redelivered batches burn numbers ⇒ skipping is **the norm** (see the item above in §7.3).
+  There are only two real loss signals: ① a `event: resync` control frame that the portal sends on its own initiative (the pre-replay buffer overflowed, portal.md §5.1);
+  ② the browser's own `EventSource` disconnecting and reconnecting (which naturally carries `Last-Event-ID`, replaying all events with `seq > lastEventId`).
+  The reconnect cursor uses **the largest `seq` already received locally** (portal.md §5.1/#25 ruling). The portal's broadcast layer still pushes in seq order (when transactions commit out of order, events are reordered by seq before sending).
+- **Reconnect replay**: the portal-side semantics are already defined in portal.md §5.2 (replay all events greater than `Last-Event-ID`); the container-side portal↔agentd channel has **no concept of replay** — events not yet acknowledged by agentd are held locally and continue being sent after reconnection.
+- **Ordering semantics clarified (issue #8, resolving the contradiction between "out-of-order does not affect correctness" and "strictly increasing")**: the two refer to different things —
+  - `seq` is the **session-global replay cursor**: allocated in **arrival order**, **monotonically increasing** (the basis for SSE `Last-Event-ID`),
+    **skipping numbers is allowed since #502** (the stream tier gets no allocation + redelivery burns numbers, §7.3) — **"no holes" is no longer an acceptance criterion**;
+    it is not the logical order within a run.
+  - The **logical order** within a run is encoded by `client_event_id`'s `(attempt, counter)`.
+  - "Out-of-order does not affect correctness" holds because: ① per-event `client_event_id` idempotent deduplication means duplicate or out-of-order arrivals produce no side effects; ② events are self-contained (no positional dependencies); ③ delivery discipline guarantees that all of attempt N's events are either acknowledged with 200 or discarded before attempt N+1 (§7.5/§7.6), so no cross-attempt out-of-order mixing exists in the DB. "Strictly increasing" holds only for the `seq` cursor; the two do not conflict.
 
-### 7.4 背压上限与应急持久化
+### 7.4 Backpressure limits and emergency persistence
 
-| 环节 | 上限（⚠️ 待决策者确认） | 超限行为 |
+| Stage | Limit (⚠️ pending confirmation by the decision-maker) | Behaviour when exceeded |
 |---|---|---|
-| worker 内存队列 | 10000 条或 4MB | 溢出写入 **spool 文件**（§7.5）；drain 后优先补发 spool。**注意：这只是事件通道的应急缓冲，不是 transcript 副本**（D2' 纯 DB 不受影响） |
-| agentd 每 run 缓冲 | 20000 条或 8MB | 超限同样落 spool；run 结束后 spool 重传完成才删除文件 |
-| agentd → portal POST | 无限重试（§4.5） | 事件不丢的保证点；终态 barrier 见 §7.6 |
+| worker in-memory queue | 10000 events or 4MB | Overflow is written to the **spool file** (§7.5); after draining, spool is replayed first. **Note: this is only the event channel's emergency buffer, not a copy of the transcript** (D2' pure DB is unaffected) |
+| agentd per-run buffer | 20000 events or 8MB | Exceeding the limit likewise lands in spool; the file is deleted only after spool retransmission finishes once the run has ended |
+| agentd → portal POST | unlimited retries (§4.5) | the point that guarantees events are not lost; the terminal-state barrier is in §7.6 |
 
-### 7.5 spool 契约（事件通道应急缓冲，issue #8）
+### 7.5 spool contract (event-channel emergency buffer, issue #8)
 
-> **P1 实现状态**：P1 为**内存缓冲**（固定窗口 + 退避重试，`runner/agentd.js`），**spool 落盘未实现**——本节落盘/fsync/`.ack` 游标/配额（`spool_full`）/启动扫描重传为 P2 契约；`runner/README.md` 与 `user-space.md` 的目录权限按契约先行保留。
+> **P1 implementation status**: P1 is an **in-memory buffer** (fixed window + backoff retry, `runner/agentd.js`); **spool persistence to disk is not implemented** — this section's disk persistence/fsync/`.ack` cursor/quota (`spool_full`)/startup-scan retransmission are the P2 contract; the directory permissions in `runner/README.md` and `user-space.md` are reserved ahead of time per the contract.
 >
-> spool 是**容器本地投递缓冲**，不是真相（真相在 `run_events`，第③层）；不是 transcript 副本（D2'）。容器内路径与用户空间物化契约对齐——**见 `docs/design/user-space.md`**；本文按 `~/.cache/station/spool/<run_id>.jsonl`（= `/home/<user>/.cache/station/spool/`，映射宿主 `/srv/erix/users/<fde>/home/.cache/station/spool/<run_id>.jsonl`，HOME bind mount 持久卷）写死，最终以 user-space.md 为准。
+> spool is the **container-local delivery buffer**, not the truth (the truth is in `run_events`, tier ③); it is not a copy of the transcript (D2'). The in-container path aligns with the user-space materialization contract — **see `docs/design/user-space.md`**; this document pins it as `~/.cache/station/spool/<run_id>.jsonl` (= `/home/<user>/.cache/station/spool/`, mapping to the host `/srv/erix/users/<fde>/home/.cache/station/spool/<run_id>.jsonl`, a HOME bind-mount persistent volume), with user-space.md as the final authority.
 
-| 项 | 契约 |
+| Item | Contract |
 |---|---|
-| 位置与持久卷 | `~/.cache/station/spool/<run_id>.jsonl`（每 run 一个文件；在 HOME bind mount 内，见 user-space.md §2.4），**必须落在持久卷上**——容器重建后 spool 不丢，新 agentd 可扫描重传 |
-| 格式与 append+fsync | append-only JSONL（每行一个事件 `{client_event_id, type, ts, payload}`）；`O_APPEND` 写入，**每个批次 `fsync`（fdatasync）后再视为已持久**，防止容器/进程崩溃丢尾部 |
-| ack 游标 | 每个 spool 配兄弟 `.ack` 文件记录「已 200 确认」的字节偏移/行号，ack 后 fsync；重启时从 ack 游标续传。**正确性不依赖 ack 游标**——`client_event_id` 幂等去重使「从 0 重传」也安全，ack 游标只是避免重复发送的优化 |
-| 损坏检测与修复 | 扫描时逐行 JSON 解析；若末行不完整（撕裂写），**截断到最后一个完整换行**、丢弃残缺尾行（该尾行从未 ack，run resume 时从 checkpoint 续跑，丢失仅限崩溃 attempt 的流式事件，非真相）；记日志告警 |
-| 配额与写满 | 每 run 上限（如 256MB）+ 每容器总上限（如 1GB，⚠️）。写满时：agentd 停止接收新事件（worker 内存队列继续吸收）；若内存队列也满 → worker 触发 `spool_full` 错误 → run 失败（`spool_full`，retryable）——**事件不静默丢，显式失败** |
-| 重启扫描 | agentd 启动时扫描 `spool/` 目录：损坏修复（截断）→ 逐文件按序重传未 ack 行 → **在 claim/启动新 run 之前完成**（保证旧 attempt 事件先于新 attempt 进入 DB） |
-| 删除时机 | 满足两个条件才删：① run 已终态（finished/failed/cancelled）② ack 游标到达 EOF（全部 200 确认）。终态 run 的 spool 由后台 sweep 定期清理；孤儿 spool（run_id 不存在/终态已久）同样 sweep |
+| Location and persistent volume | `~/.cache/station/spool/<run_id>.jsonl` (one file per run; inside the HOME bind mount, see user-space.md §2.4), **must land on a persistent volume** — after the container is rebuilt the spool is not lost, so a new agentd can scan and retransmit it |
+| Format and append+fsync | append-only JSONL (one event per line, `{client_event_id, type, ts, payload}`); written with `O_APPEND`, and **each batch counts as persisted only after `fsync` (fdatasync)**, so a container/process crash does not lose the tail |
+| ack cursor | each spool has a sibling `.ack` file recording the byte offset/line number of what has been acknowledged with 200, and it is fsynced after acking; on restart, retransmission resumes from the ack cursor. **Correctness does not depend on the ack cursor** — `client_event_id` idempotent deduplication makes retransmitting from 0 safe as well; the ack cursor is only an optimization to avoid duplicate sends |
+| Corruption detection and repair | while scanning, parse each line as JSON; if the last line is incomplete (torn write), **truncate to the last complete newline** and discard the partial tail line (that tail line was never acked; run resume continues from the checkpoint, and the loss is limited to the crashed attempt's streaming events, not the truth); log a warning |
+| Quota and filling up | per-run cap (e.g. 256MB) + per-container total cap (e.g. 1GB, ⚠️). When full: agentd stops accepting new events (the worker's in-memory queue keeps absorbing); if the in-memory queue is also full → the worker raises the `spool_full` error → the run fails (`spool_full`, retryable) — **events are never dropped silently; the failure is explicit** |
+| Restart scan | when agentd starts it scans the `spool/` directory: corruption repair (truncation) → retransmit un-acked lines in order, file by file → **completed before claiming/starting any new run** (guaranteeing the old attempt's events enter the DB before the new attempt's) |
+| Deletion timing | deleted only when both conditions hold: ① the run is terminal (finished/failed/cancelled) ② the ack cursor has reached EOF (everything acknowledged with 200). Spools of terminal runs are cleaned periodically by a background sweep; orphan spools (run_id does not exist / terminal for a long time) are swept the same way |
 
-> 与 §7.4 的边界：spool 只缓冲「尚未被 portal 200 确认」的**事件批**（第③层）；transcript（第②层）与 checkpoint 无本地副本（D2'）。spool 不落 DB（schema.sql §5 已注明「spool 非 DB 表」）。
+> The boundary with §7.4: spool buffers only the **event batches** not yet acknowledged with 200 by the portal (tier ③); the transcript (tier ②) and the checkpoint have no local copy (D2'). spool is not persisted to the DB (schema.sql §5 already notes "spool is not a DB table").
 
-### 7.6 `run_end` 唯一产生方、事件 batch ack 与 U2 终态 barrier（issue #8）
+### 7.6 Sole producer of `run_end`, event batch ack, and the U2 terminal-state barrier (issue #8)
 
-**`run_end` 唯一产生方（已定，A4）：portal 由 U2 终态合成。**
+**Sole producer of `run_end` (decided, A4): portal synthesizes it from the U2 terminal state.**
 
-| 方案 | 说明 | 取舍 |
+| Option | Description | Trade-off |
 |---|---|---|
-| (a) worker 经 U3 发 `run_end` 事件 | worker 把 `runToolLoop` 返回值作为 `type:"run_end"` 事件走事件批量上报 | 存在「`run_end` 事件先到、后续事件后到」的排序间隙；worker 在「发 run_end 后、U2 前」崩溃会留下无终态的事件 |
-| (b) portal 由 U2 合成（**已定**） | worker 不发 `run_end` 事件；portal 在 U2 终态事务里**合成**一条 `run_end` 事件（新 seq，payload 取 U2 的 termination/usage/rounds/final_text） | 终态状态 + `run_end` 事件**同事务原子提交**，无排序间隙；`run_end` 恒为 run 内最后一条事件 |
+| (a) worker emits the `run_end` event via U3 | worker reports the `runToolLoop` return value as a `type:"run_end"` event through the batched event upload | there is an ordering gap where "the `run_end` event arrives first, later events arrive after"; a worker crash "after sending run_end, before U2" leaves events without a terminal state |
+| (b) portal synthesizes it from U2 (**decided**) | worker does not emit `run_end` events; portal **synthesizes** one `run_end` event inside the U2 terminal-state transaction (new seq, payload taken from U2's termination/usage/rounds/final_text) | terminal state + the `run_end` event **commit atomically in the same transaction**, no ordering gap; `run_end` is always the last event within a run |
 
-选 (b) 的理由：U2 终态载荷本就携带 `termination/usage/rounds/final_text`（§4.2 U2），portal 合成只是把它写成一条带 seq 的事件；单写方、单事务，消除「事件在终态之后到达」整类 bug。worker 侧不再产生 `run_end` 事件（引擎返回值只喂 U2）。
+Reason for choosing (b): the U2 terminal-state payload already carries `termination/usage/rounds/final_text` (§4.2 U2), so portal synthesizing it only means writing it as one seq-bearing event; a single writer and a single transaction eliminate the entire class of "events arrive after the terminal state" bugs. The worker side no longer produces `run_end` events (the engine's return value only feeds U2).
 
-**确定性 `client_event_id` 与 DB 唯一性（A4）**：合成事件的 `client_event_id` 固定为 `run_id:final:run_end`（与 worker 事件的 `run_id:attempt:计数` 命名空间不碰撞）。schema.sql 已有两条兑底：① `UNIQUE(run_id, client_event_id)`（同 id 重放用 `ON CONFLICT DO NOTHING` 去重）；② 部分唯一索引 `UNIQUE(run_id) WHERE type='run_end'`（`run_events_run_end_key`）——**即使 client_event_id 不同，每个 run 也至多一条 `run_end`**。
+**Deterministic `client_event_id` and DB uniqueness (A4)**: the synthesized event's `client_event_id` is pinned to `run_id:final:run_end` (a namespace that does not collide with worker events' `run_id:attempt:counter`). schema.sql already has two backstops: ① `UNIQUE(run_id, client_event_id)` (replays with the same id are deduplicated with `ON CONFLICT DO NOTHING`); ② a partial unique index `UNIQUE(run_id) WHERE type='run_end'` (`run_events_run_end_key`) — **even if the client_event_id differs, each run has at most one `run_end`**.
 
-**U2 终态加锁顺序（A4）**：portal 在 U2 终态事务内按序执行——① `SELECT ... FROM runs WHERE id=$1 FOR UPDATE`（锁 run 行，串行化并发 U2 / reaper / release）；② 校验 `X-Claim-Token` 与当前 `run_queue.claim_token` 一致（或走 reaper 的 portal 收敛路径，见 §6.4 cancelling 例外）；③ 写 `runs` 终态（status/termination/usage/error/ended_at）；④ `run_queue → done`（或 `cancelled`）；⑤ 回写 `messages` + `usage_ledger`；⑥ 从 `chat_sessions.last_seq` 分配 seq 并 `INSERT run_events`（`type='run_end'`，`client_event_id='run_id:final:run_end'`，`ON CONFLICT (run_id, client_event_id) DO NOTHING`）。第 ⑥ 步的 seq 最大，使 `run_end` 恒为 run 内最后一条事件。
+**U2 terminal-state lock ordering (A4)**: portal executes the following in order inside the U2 terminal-state transaction — ① `SELECT ... FROM runs WHERE id=$1 FOR UPDATE` (locks the run row, serializing concurrent U2 / reaper / release); ② verify `X-Claim-Token` matches the current `run_queue.claim_token` (or take the reaper's portal convergence path, see the §6.4 cancelling exception); ③ write the `runs` terminal state (status/termination/usage/error/ended_at); ④ `run_queue → done` (or `cancelled`); ⑤ write back `messages` + `usage_ledger`; ⑥ allocate seq from `chat_sessions.last_seq` and `INSERT run_events` (`type='run_end'`, `client_event_id='run_id:final:run_end'`, `ON CONFLICT (run_id, client_event_id) DO NOTHING`). Step ⑥ has the largest seq, which makes `run_end` always the last event within a run.
 
-**事件 batch ack（U3）**：U3 响应 `200 {stored, seq_first, seq_last, stream_forwarded}`（最后一个键是 **#502 起 additive** 的计数）即「batch ack」= 该批事件已被 portal 受理。**#502 起「受理」不再等于「逐行落库」**：durable 档 = 已 INSERT 并分配 seq；stream 档 = 已转发给浏览器并进进程内累加器（不落库、不占 seq，因此不在此处获得持久性保证——它的持久性由**终态 `run_end` 载荷里的 `partial_text`**（形态 M：并进既有那一行，不新增事件行）或 `messages` 锚点兑现）。ack 语义（收到 `200` 才推进 spool 游标）不变。agentd 收到 `200` 才推进 spool ack 游标、从缓冲删除。
+**Event batch ack (U3)**: the U3 response `200 {stored, seq_first, seq_last, stream_forwarded}` is the "batch ack" = the batch of events has been accepted by portal (the last key is a count that is **additive since #502**). **Since #502 "accepted" no longer means "persisted row by row"**: the durable tier = already INSERTed and assigned a seq; the stream tier = already forwarded to the browser and put into the in-process accumulator (not persisted, consumes no seq, so it gains no durability guarantee here — its durability is cashed out by **`partial_text` in the terminal `run_end` payload** (shape M: merged into that existing row, no new event row) or by a `messages` anchor). The ack semantics (advance the spool cursor only on `200`) are unchanged. agentd advances the spool ack cursor and deletes from the buffer only after receiving `200`.
 
-> **`stored < 请求条数` 有两种原因，别只解释成幂等命中（#502）**：
-> ① **幂等命中**（传统含义）：批次里部分 `client_event_id` 已存在，`ON CONFLICT DO NOTHING` 跳过 ⇒ 仍 `200`、非错误；
-> ② **stream 档成功转发也不计入 `stored`**：`stored` 的语义是**真落库行数**，而碎片根本不 INSERT ⇒
->   一个全是碎片的批可以 `stored: 0` 且完全正常。看它单独「比请求条数小」得不出任何结论，
->   **要区分两种原因就读 additive 的 `stream_forwarded`**（只数**真的被转发**的碎片；重复投递那批碎片会被
->   累加器的首次观测去重挡掉 ⇒ 它是 0，这是 #502 之后**唯一**剩下的碎片级去重信号，portal.md §9.4a）。
->   **runner 今天不读它**（`runner/agentd.js:725` 那条 debug 日志只报 `stored` 与 `count`），旧 agentd 不读它
->   也照旧工作 ⇒ **协议形状零改动**；写它只为把「为什么 `stored` 比条数小」在排障时能直接看出来。
+> **There are two causes for `stored` being smaller than the requested count; do not explain it only as an idempotent hit (#502)**:
+> ① **Idempotent hit** (the traditional meaning): some `client_event_id` values in the batch already exist, `ON CONFLICT DO NOTHING` skips them ⇒ still `200`, not an error;
+> ② **the stream tier is not counted into `stored` even when forwarding succeeds**: `stored` means **rows actually persisted**, and fragments are never INSERTed at all ⇒
+>   a batch made up entirely of fragments can report `stored: 0` and be perfectly normal. Seeing it "smaller than the requested count" on its own supports no conclusion,
+>   **to tell the two causes apart, read the additive `stream_forwarded`** (it counts only fragments that were **actually forwarded**; the fragments of a duplicate delivery are
+>   blocked by the accumulator's first-observation deduplication ⇒ it is 0, and this is the **only** fragment-level dedup signal left after #502, portal.md §9.4a).
+>   **the runner does not read it today** (the debug log line at `runner/agentd.js:725` reports only `stored` and `count`), and old agentd does not read it either
+>   it keeps working as before ⇒ **zero change to the protocol shape**; it is written only so that "why is `stored` smaller than the count" is directly visible when troubleshooting.
 >
-> batch ack 是「已受理」确认（对 durable 档 = 已落库），**不是「已推送到浏览器」确认**——SSE 推送是 portal 落库后的派生动作（portal.md §5）。
+> batch ack is an "accepted" confirmation (for the durable tier = already persisted), **not a "pushed to the browser" confirmation** — the SSE push is a derived action portal takes after persisting (portal.md §5).
 
-**U2 终态提交 barrier**：agentd 在发送 U2 终态前必须满足：① 该 run 全部事件批已收到 `200`（batch ack 完成，含 spool 重传）；② 全部 store 调用（U5–U7 + run-state；**U8/U9 已退役，#640**）已完成。portal 端在 U2 终态事务内：置 runs 终态 + `run_queue → done` + 合成 `run_end` 事件（seq 最大）+ messages 回写 + usage_ledger。终态不可变；此后任何 U3/U5/U10/state 写 → `409 run_terminal`（§4.5；U8 已退役，#640）——即终态是「不再接受事件/checkpoint」的硬屏障。`run_end` 事件 payload 带 `attempt`（供 UI 标注第几次尝试）。
+**U2 terminal-state commit barrier**: before sending the U2 terminal state, agentd must satisfy: ① every event batch of that run has received `200` (batch ack complete, including spool retransmission); ② all store calls (U5–U7 + run-state; **U8/U9 are retired, #640**) have completed. On the portal side, inside the U2 terminal-state transaction: set the runs terminal state + `run_queue → done` + synthesize the `run_end` event (largest seq) + write back messages + usage_ledger. The terminal state is immutable; any later U3/U5/U10/state write → `409 run_terminal` (§4.5; U8 is retired, #640) — that is, the terminal state is the hard barrier past which events/checkpoints are no longer accepted. The `run_end` event payload carries `attempt` (so the UI can label which attempt it was).
 
 ---
 
-## 8. 打字机效果
+## 8. Typewriter effect
 
-### 8.1 分工
+### 8.1 Division of labour
 
-| 侧 | 职责 |
+| Side | Responsibility |
 |---|---|
-| 服务端 | **不逐字推流**：delta 事件走 §7.2 批量（250ms/2KB）；SSE 原样透传批次内事件 |
-| 前端 | 收到一批 `assistant_delta` 后**本地逐字动画**（20–30ms/字 ⚠️）；动画队列积压超过阈值（如 200 字）自动加速/跳播追平，避免「模型已说完、屏幕还在打」 |
+| server | **does not stream character by character**: delta events go through the §7.2 batching (250ms/2KB); SSE passes the events inside a batch through unchanged |
+| frontend | after receiving a batch of `assistant_delta` it runs a **local character-by-character animation** (20–30ms/char ⚠️); once the animation queue backlog exceeds a threshold (e.g. 200 chars) it automatically speeds up / skips ahead to catch up, avoiding "the model has finished speaking but the screen is still typing" |
 
-> 原理：人眼对 3–5 字/100ms 的平滑输出即感知为「实时打字」；服务端 250ms 批量引入的额外延迟被前端动画队列吸收，总流量下降一个数量级（delta 合并进批次）。
+> Rationale: the human eye already perceives smooth output at 3–5 chars/100ms as "real-time typing"; the extra latency introduced by the server-side 250ms batching is absorbed by the frontend animation queue, and total traffic drops by an order of magnitude (deltas merged into batches).
 
-### 8.2 端到端延迟预算表（首字符到达眼球）
+### 8.2 End-to-end latency budget table (first character reaching the eye)
 
-| 段 | 预算 | 依据 |
+| Segment | Budget | Basis |
 |---|---|---|
-| 引擎 `onDelta` → worker 队列 | <1ms | 同进程函数调用（`src/loop.js:610` 回调） |
-| worker → agentd（IPC） | 1–2ms | fork 通道，本机 |
-| agentd 批量窗口 | 0–250ms | §7.2（平均 ~125ms） |
-| agentd → portal POST | 2–10ms | 同宿主机（经 Traefik host:443 回环到 portal 回环 `127.0.0.1:8080`） |
-| portal 落库 + 广播 | 2–10ms | 单事务 + EventEmitter |
-| SSE → 浏览器 | 5–50ms | 内网/VPN |
-| **服务端小计** | **≈140–320ms（p50 ≈ 150ms）** | — |
-| 前端动画 | 20–30ms/字，队列自适应加速 | 视觉层，不阻塞后续批次渲染 |
+| engine `onDelta` → worker queue | <1ms | in-process function call (the `src/loop.js:610` callback) |
+| worker → agentd (IPC) | 1–2ms | fork channel, same host |
+| agentd batching window | 0–250ms | §7.2 (average ~125ms) |
+| agentd → portal POST | 2–10ms | same host (loops back via Traefik host:443 to the portal loopback `127.0.0.1:8080`) |
+| portal persist + broadcast | 2–10ms | single transaction + EventEmitter |
+| SSE → browser | 5–50ms | intranet / VPN |
+| **server subtotal** | **≈140–320ms (p50 ≈ 150ms)** | — |
+| frontend animation | 20–30ms/char, queue-adaptive speed-up | visual layer, does not block rendering of later batches |
 
-> 对照「直推逐字」方案：首字符快 ~120ms，但 SSE 消息量 ×50（每字一条），DB 写放大同倍。**批量 + 本地动画是以 ~120ms 不可感知延迟换一个数量级的负载**，取舍成立 ⚠️。
+> Compared with the "push every character directly" option: the first character is ~120ms faster, but SSE message volume is ×50 (one message per character), and DB write amplification scales by the same factor. **Batching + local animation trades ~120ms of imperceptible latency for an order of magnitude of load**; the trade-off holds ⚠️.
 
 ---
 
-## 9. store adapter 契约（HTTP 版，D2'）
+## 9. store adapter contract (HTTP variant, D2')
 
-### 9.1 TranscriptStore 方法 → internal 端点映射（0.14.0）
+### 9.1 TranscriptStore methods → internal endpoint mapping (0.14.0)
 
-worker 侧的 `TranscriptStore` 实现 = **IPC client**（`store_request` → agentd → internal 端点）；agentd 是无状态转发（加 `Authorization` + `X-Claim-Token`）。0.14.0 仅 `appendRound` 与 `load` 必需；以下其余方法均是 Station 选择实现的可选能力，`loadRunStateStatus` 是宿主扩展而非引擎契约。
+The worker-side `TranscriptStore` implementation = **IPC client** (`store_request` → agentd → internal endpoints); agentd is a stateless forwarder (it adds `Authorization` + `X-Claim-Token`). As of 0.14.0 only `appendRound` and `load` are required; every other method below is an optional capability a Station may implement, and `loadRunStateStatus` is a host extension rather than an engine contract.
 
-> ⚠ **erix-agent 0.33.0（issue #530 / 上游 #838）对本表的两处事实变更（表体暂不动，理由见下）**：
-> ① **`saveRunSnapshot` / `loadLatestRunSnapshot` 两行自 0.33.0 起引擎不再调用**（run snapshot 退役，
->    恢复只靠账本）⇒ 这两行、`ipc.js` 白名单、agentd 路由、portal internal 两个端点与
->    快照表当时是**死代码**（不报错，但无人调）。#530 拍的是 **D1 一律不动**（先摘申报、
->    本体另单收尾）⇒ **那条「另单」已经落地：issue #640 把两行、`ipc.js` 白名单、agentd 路由、
->    portal 四个 internal 端点与那张表（迁移 `0041` DROP）整条删掉了**。下面表体里那两行快照方法
->    因此**只剩历史**（保留是为了让旧日志/旧档案里的名字还能对上），不再是方法面。
-> ② **上游契约套件里的能力名 `runSnapshot` 已删除**（现查 0.33.0 `test/contract/transcript-store.js`：
->    `OPTIONAL_CAPABILITIES` 只剩 `runState` / `runStateStatus` / `rawRows` / `fastPathProbes`）
->    ⇒ `runner/test/store-contract.test.js` 的 `optionalCapabilities` 已摘掉 `runSnapshot`
->    （再声明会撞「不在 OPTIONAL_CAPABILITIES 名单里」）；`runState` / `runStateStatus` 继续申报。
->    ⚠ 摘的只是**申报**，不是能力本身（见 ①：方法本体还在，D1）。
+> ⚠ **erix-agent 0.33.0 (issue #530 / upstream #838) makes two factual changes to this table (the table body is left untouched for now; see the rationale below)**:
+> ① **The `saveRunSnapshot` / `loadLatestRunSnapshot` rows are no longer called by the engine as of 0.33.0** (run snapshot retired,
+>    recovery relies on the ledger alone) ⇒ those two rows, the `ipc.js` allowlist, the agentd routes, the two portal internal endpoints and
+>    the snapshot table were **dead code** at that point (no error is raised, but nobody calls them). What #530 settled on is **D1: touch nothing** (strip the declaration first,
+>    retire the implementation itself in a separate ticket) ⇒ **that "separate ticket" has landed: issue #640 deleted the two rows, the `ipc.js` allowlist, the agentd routes,
+>    the four portal internal endpoints and that table (migration `0041` DROP), the whole way**. The two snapshot-method rows in the table body below
+>    therefore **survive only as history** (they are kept so names in old logs / old archives still line up) and are no longer part of the method surface.
+> ② **The capability name `runSnapshot` has been deleted from the upstream contract suite** (checked now against 0.33.0 `test/contract/transcript-store.js`:
+>    `OPTIONAL_CAPABILITIES` now holds only `runState` / `runStateStatus` / `rawRows` / `fastPathProbes`)
+>    ⇒ the `optionalCapabilities` list in `runner/test/store-contract.test.js` has dropped `runSnapshot`
+>    (declaring it again would trip 'not in the OPTIONAL_CAPABILITIES list'); `runState` / `runStateStatus` keep being declared.
+>    ⚠ Only the **declaration** was stripped, not the capability itself (see ①: the method body is still there, D1).
 
-| store 方法 | IPC `method` | internal 端点 | 落库 | 幂等语义 |
+| store method | IPC `method` | internal endpoint | persistence | idempotency semantics |
 |---|---|---|---|---|
-| `appendRound(runId, record)` | `appendRound` | U5 `PUT .../transcript/rounds/:round` | `transcript_rounds` | `UNIQUE(run_id, round)`；body 带 `dedupKey`，portal 命中冲突 → `200 {inserted:false}`（对齐上游 dedupKey 语义：`src/store/file.js:51-56`/`167`） |
-| `load(runId)` | `load` | U6 `GET .../transcript` | 读 `transcript_rounds` 按 `(round, append_seq)` 升序（#338 的真 keyset 游标 + agentd 翻页拉齐全量） | 只读；**返回前必须做读侧折叠**（`runner/lib/transcript-fold.js`，#351：上游 0.23 把消息行折回轮行是 **store 的 `load()` 职责**，引擎只 `foldLedgerMessages` 不做载体折叠） |
-| `loadRawRows(runId)`（**#501**）| `loadRawRows` | **同 U6**（与 `load` 共用 agentd 的 `fetchAllTranscriptRecords`，无新端点）| 同上，但**不过读侧折叠** | 只读；**runner 侧调用者 = resume 的锚点探针**（`resume-manager.js:889-892`，在落盘行上找 `partOf` 首片行）——预写那半条（`append-user-turn.js:310-313` 的 MISS 分支，#714/#765 结清悬空 `tool_use`）跑在 portal 进程内、不经本文件 ⇒ 缺本 case 会落到 switch 末尾 `default` 抛 `unknown store method`（整次 resume 挂掉，比探针缺席更糟）|
-| `recall(runId, from?, to?, pattern?)` | `recall` | U7 `GET .../transcript/recall` | 读 `transcript_rounds`（含 `folded_payload`，对齐上游「折叠原文同属档案」`src/store/file.js:252-261`） | 只读 |
-| `markRunState(runId, state)` | `markRunState` | `running` → U2 `PUT .../state`；其他状态 → `PUT .../runstate {state}` | 终态仍走既有写路径，portal 写入独立 `runs.run_state_status` / `chat_sessions.engine_run_state_status`；只读另走 `GET .../runstate/status` | 覆盖写；不合并进 run-state JSONB |
-| ~~`saveRunSnapshot(runId, snapshot)`~~ | ~~`saveRunSnapshot`~~ | ~~U8 `PUT .../checkpoint`~~ | ~~快照表~~ | **已随 #640 整条删除**（0.33.0 引擎不再调）。历史语义备查：单行 latest-only 覆盖写 + revision CAS，`seq` 仅本地元数据 |
-| ~~`loadLatestRunSnapshot(runId)`~~ | ~~`loadLatestRunSnapshot`~~ | ~~U9 `GET .../checkpoint/latest`~~ | 同上 | **已随 #640 删除**；恢复只靠账本（`transcript_rounds` + `transcript_recovery_rows`） |
-| `saveRunState(runId, runState)` | `saveRunState` | `PUT .../runstate {run_state}` | `runs.run_state` / `chat_sessions.engine_run_state` JSONB 合并写；过滤顶层 `state`，并入 `runId`（reference 语义 = 上游 file store） | 合并写 |
-| `loadRunState(runId)` | `loadRunState` | `GET .../runstate` | 读快照 JSONB；无 → `204` → adapter 返回 `undefined` | 只读；legacy 快照内的 `state` 保留可读 |
-| `loadRunStateStatus(runId)` | `loadRunStateStatus` | `GET .../runstate/status` | 读 `run_state_status` / `engine_run_state_status`；缺失时回退 legacy 快照 `state`，损坏记录抛错 | 只读；portal 响应含 `status.status`，adapter 返回状态字符串 |
+| `appendRound(runId, record)` | `appendRound` | U5 `PUT .../transcript/rounds/:round` | `transcript_rounds` | `UNIQUE(run_id, round)`; the body carries `dedupKey`, and on a portal-side conflict → `200 {inserted:false}` (aligns with upstream dedupKey semantics: `src/store/file.js:51-56`/`167`) |
+| `load(runId)` | `load` | U6 `GET .../transcript` | reads `transcript_rounds` ascending by `(round, append_seq)` (#338's real keyset cursor + agentd paging to pull the full set) | read-only; **read-side folding must run before returning** (`runner/lib/transcript-fold.js`, #351: upstream 0.23 folding message rows back into round rows is **the store's `load()` responsibility**, the engine only calls `foldLedgerMessages` and does no carrier folding) |
+| `loadRawRows(runId)` (**#501**) | `loadRawRows` | **same U6** (shares agentd's `fetchAllTranscriptRecords` with `load`, no new endpoint) | same as above, but **no read-side folding** | read-only; **runner-side caller = resume's anchor probe** (`resume-manager.js:889-892`, looking for the first shard row of `partOf` among the persisted rows) — the pre-written half-row (the MISS branch of `append-user-turn.js:310-313`, #714/#765 settling dangling `tool_use`) runs inside the portal process and does not go through this file ⇒ a missing case falls through to the `default` at the end of the switch and throws `unknown store method` (the whole resume dies, worse than an absent probe)|
+| `recall(runId, from?, to?, pattern?)` | `recall` | U7 `GET .../transcript/recall` | reads `transcript_rounds` (including `folded_payload`, aligning with upstream's 'folded originals belong to the archive too' `src/store/file.js:252-261`) | read-only |
+| `markRunState(runId, state)` | `markRunState` | `running` → U2 `PUT .../state`; other states → `PUT .../runstate {state}` | terminal states still take the existing write path, portal writes into the separate `runs.run_state_status` / `chat_sessions.engine_run_state_status`; reads go separately via `GET .../runstate/status` | overwrite write; not merged into the run-state JSONB |
+| ~~`saveRunSnapshot(runId, snapshot)`~~ | ~~`saveRunSnapshot`~~ | ~~U8 `PUT .../checkpoint`~~ | ~~snapshot table~~ | **deleted in full along with #640** (the 0.33.0 engine no longer calls it). Historical semantics for reference: single-row latest-only overwrite write + revision CAS, `seq` is local metadata only |
+| ~~`loadLatestRunSnapshot(runId)`~~ | ~~`loadLatestRunSnapshot`~~ | ~~U9 `GET .../checkpoint/latest`~~ | same as above | **deleted along with #640**; recovery relies on the ledger alone (`transcript_rounds` + `transcript_recovery_rows`) |
+| `saveRunState(runId, runState)` | `saveRunState` | `PUT .../runstate {run_state}` | `runs.run_state` / `chat_sessions.engine_run_state` JSONB merge write; filters out the top-level `state`, merges in `runId` (reference semantics = upstream file store) | merge write |
+| `loadRunState(runId)` | `loadRunState` | `GET .../runstate` | reads the snapshot JSONB; none → `204` → the adapter returns `undefined` | read-only; the `state` inside legacy snapshots stays readable |
+| `loadRunStateStatus(runId)` | `loadRunStateStatus` | `GET .../runstate/status` | reads `run_state_status` / `engine_run_state_status`; when missing it falls back to the legacy snapshot `state`, and a corrupt record throws | read-only; the portal response contains `status.status`, the adapter returns the state string |
 
-> **`load()` 的折叠语义（issue #351）**：上游 0.23.0「一条消息一落盘」之后，**读侧折叠属于 store**（`host-consumer-contract.md:2405-2409`：`foldMessageRows` 由 file/memory 两个内置 store 的 `load()` 调用；:2442：宿主读账本必须经 `load()`）。引擎 `resume-manager` 只调 `foldLedgerMessages`（把 `partOf` 分片接回原消息），**不做载体折叠**，且它的 `seq` 播种（`resume-manager.js:239-241`）面向的就是「折叠过的输出」。本站 adapter 过去直通原始行⇒ `:input:` 行可以插在 `tool_use` 与它迟到的 `tool_result` 之间（真标本 `index 56`）、链式 `partOf` 把聚合结果劈成两条（`index 81`）⇒ 会话**永久** `invalid_messages`。⇒ 折叠接在 `runner/lib/store.js#load`，**且必须接在全量拉齐之后**（agentd 已聚合游标翻页）：接在 portal 分页端点的页内会在「一轮跨两页」时漏折（#338 同根）。口径与展示面那份同源，两边 `SHARED-FOLD-CORE` 区间由 `runner/test/store-load-fold.test.js` 逐字节钉住。
-> **run-state 双通道**：`saveRunState` 只存快照数据；`markRunState` 写独立状态记录，不触碰宿主 `runs.status`（唯一权威仍由 U2 终态收敛，不变式 3）。旧 `state` 不回填，status reader 缺新记录时兼容读取。
-> **recall（0.8.0 退役）**：引擎不再调用 `store.recall`，worker 也不再注册 recall 工具（档案取回归 note 工作流：note_list → note_read）；U7 端点与 adapter 方法保留（既有断言面与只读兼容，非孤儿）。
-> **notes 落盘位置（issue #46 → **#392 B 片**）**：NotesStore 不再落 run 工作区（D8 修订前为 run worktree）。
-> **0.10.0 起**迁 run 数据目录 `<home>/runs/<runId>/notes/`（logical-run 作用域，跨 attempt 保留）；
-> **#392 B 片起作用域再抬一层到会话**：`<home>/sessions/<safeSessionScope(sessionId)>/notes`
-> （`runner/lib/run-data.js:75`），同一会话的**每个** run 看到同一个 notes 目录 + 同一个 `scopeRef`
-> ⇒ 跨 run 可见（旧语义下「一条用户消息就是一个 run」⇒ 笔记天然无效）。
-> 目录由 agentd 在 RUN_START 前用 `prepareSessionNotesDir` 预建（agentd 跑 1001 / worker 跑 1002，
-> 1001 建的 755 目录 worker 写不进），经 `notes_dir` 下行；**终态不清理**（清理它就把跨 run 语义杀了），
-> 也**不在** `runs/` 24h 与 `runs-archive/` 168h 两条 sweep 的覆盖里 —— 回收归**会话生命周期**
-> （portal 删会话时连带删目录），不要接在 run sweep 上。
-> `sessionId` 落盘前过白名单（`[A-Za-z0-9._-]{1,128}` 且无 `..`），否则退化为 `sess-h-<sha256 前24>`。
-> 降级：无 `session_id` 或预建失败 ⇒ 退回 `<home>/runs/<runId>/notes`（run 作用域，旧语义）+ warn。
-> 详见 0.10.0 迁移与 #392 B 片。
+> **`load()` folding semantics (issue #351)**: since upstream 0.23.0's 'one message per persisted row', **read-side folding belongs to the store** (`host-consumer-contract.md:2405-2409`: `foldMessageRows` is called by the `load()` of both built-in stores, file and memory; :2442: a host reading the ledger must go through `load()`). The engine's `resume-manager` only calls `foldLedgerMessages` (welding `partOf` shards back into the original message) and **does no carrier folding**, and its `seq` seeding (`resume-manager.js:239-241`) targets precisely 'folded output'. This site's adapter used to pass the raw rows straight through ⇒ an `:input:` row could land between a `tool_use` and its late-arriving `tool_result` (real specimen `index 56`), and a chained `partOf` split an aggregated result into two (`index 81`) ⇒ the session is **permanently** `invalid_messages`. ⇒ folding hooks in at `runner/lib/store.js#load`, **and must hook in after the full set has been pulled** (agentd already aggregates the cursor pages): hooking it inside a single page of the portal's paginated endpoint would miss folds whenever 'one round spans two pages' (same root as #338). The rules share one source with the display-side copy, and the `SHARED-FOLD-CORE` regions on both sides are pinned byte-for-byte by `runner/test/store-load-fold.test.js`.
+> **run-state dual channel**: `saveRunState` stores only the snapshot data; `markRunState` writes a separate state record and does not touch the host's `runs.status` (the single authority is still converged by the U2 terminal state, invariant 3). Old `state` values are not backfilled, and the status reader reads them compatibly when the new record is missing.
+> **recall (retired in 0.8.0)**: the engine no longer calls `store.recall`, and the worker no longer registers the recall tool either (archive retrieval went back to the note workflow: note_list → note_read); the U7 endpoint and the adapter method are kept (the existing assertion surface and read-only compatibility, not orphans).
+> **where notes are persisted (issue #46 → **#392 part B**)**: NotesStore no longer lands in the run workspace (the run worktree, before the D8 revision).
+> **as of 0.10.0** it moved to the run data directory `<home>/runs/<runId>/notes/` (logical-run scope, kept across attempts);
+> **with #392 part B the scope is lifted one more level, to the session**: `<home>/sessions/<safeSessionScope(sessionId)>/notes`
+> (`runner/lib/run-data.js:75`), so **every** run of the same session sees the same notes directory and the same `scopeRef`
+> ⇒ visible across runs (under the old semantics 'one user message is one run' ⇒ notes were naturally inert).
+> the directory is pre-created by agentd before RUN_START using `prepareSessionNotesDir` (agentd runs as 1001 / the worker as 1002,
+> a 755 directory created by 1001 is not writable by the worker), and it is passed downstream through `notes_dir`; **it is not cleaned up at the terminal state** (cleaning it up would kill the cross-run semantics),
+> it is also **not covered** by either of the two sweeps, `runs/` 24h and `runs-archive/` 168h — reclamation belongs to the **session lifecycle**
+> (portal deletes the directory along with the session); do not hook it onto the run sweep.
+> `sessionId` passes a whitelist before being persisted (`[A-Za-z0-9._-]{1,128}` and no `..`), otherwise it degrades to `sess-h-<sha256 first-24-hex>`.
+> Degradation: no `session_id`, or pre-creation fails ⇒ fall back to `<home>/runs/<runId>/notes` (run scope, the old semantics) + warn.
+> See the 0.10.0 migration and #392 part B for details.
 
-> `saveCheckpoint` / `loadLatestCheckpoint` 是 0.13.0 前的旧名；Station adapter 只向 0.14.0 引擎暴露 `saveRunSnapshot` / `loadLatestRunSnapshot`，内部 `/checkpoint` HTTP 路径沿用作协议细节。
+> `saveCheckpoint` / `loadLatestCheckpoint` are the pre-0.13.0 names; the Station adapter exposes only `saveRunSnapshot` / `loadLatestRunSnapshot` to the 0.14.0 engine, while the internal `/checkpoint` HTTP path stays in use as a protocol detail.
 
-### 9.2 checkpoint 重试包装（fail-closed 语义下的补偿）
+### 9.2 checkpoint retry wrapper: compensation under fail-closed semantics
 
-D2' 纯 DB 意味着 portal/DB 抖动会直接传导到引擎的 fail-closed（工具执行前后写失败 → 抛 `checkpoint_failed`，任务直接失败：`src/loop.js:1249-1255`、`:1317-1322`）。按规格 §9.3-2 与 host-upgrade-guide §1-4，**adapter 必须包 retry**：
+D2' pure DB means portal/DB instability propagates straight into the engine's fail-closed (a failed write before/after tool execution → throws `checkpoint_failed` and the task fails outright: `src/loop.js:1249-1255`, `:1317-1322`). Per spec §9.3-2 and host-upgrade-guide §1-4, **the adapter must wrap retry**:
 
-| 项 | 策略（⚠️ 参数待确认） |
+| Item | Strategy (⚠️ parameters to be confirmed) |
 |---|---|
-| 重试次数 | 3 次（不含首次） |
-| 退避 | 1s → 2s → 5s（指数，±20% 抖动） |
-| 可重试错误 | 网络错误、5xx、429；`checkpoint_failed` 语义上可重试（规格 §9.3-2） |
-| 不可重试 | 4xx（`validation_failed` / `lease_lost` / `run_terminal` 之外的）→ 直接抛 |
-| 耗尽 | 错误透传引擎 → ~~`checkpoint_failed`~~ → run 失败，用户口径见 portal.md §6.2（「进度未丢失，可重新发送继续」）。⚠ **时间边界（erix-agent 0.33.0 + 本站 #640）**：这套重试现在服务的是**账本写**（`appendRound` / `saveRunState` / 恢复行），`checkpoint_failed` 只作为**旧档案的错误码**留在可重试值域里（`runner/lib/termination.js` 写明理由），新 run 不再产出它 |
+| retry count | 3 times (not counting the first attempt) |
+| backoff | 1s → 2s → 5s (exponential, ±20% jitter) |
+| retryable errors | network errors, 5xx, 429; `checkpoint_failed` is semantically retryable (spec §9.3-2) |
+| non-retryable | 4xx (other than `validation_failed` / `lease_lost` / `run_terminal`) → throw straight through |
+| exhausted | the error passes through to the engine → ~~`checkpoint_failed`~~ → run fails; for the user-facing wording see portal.md §6.2 ("progress was not lost, you can resend to continue"). ⚠ **Time boundary (erix-agent 0.33.0 + this site's #640)**: what this retry now serves is **ledger writes** (`appendRound` / `saveRunState` / recovery rows); `checkpoint_failed` remains in the retryable value domain only as **an error code of legacy records** (`runner/lib/termination.js` states the reason), and new runs no longer produce it |
 
-> ⚠ **下面这段 A3 是历史口径**（erix-agent 0.33.0 起 run snapshot 退役、本站 #640 撤表）：
-> 句子本身留着，因为**旧档案的 `runs.error_code` / `termination.errorCode` 里写着它**，重试判定要按它读；
-> 但新 run 的同类失败现在叫 `persistence_failed`（落的是账本写失败）。
+> ⚠ **The A3 passage below is the historical wording** (run snapshot retired since erix-agent 0.33.0, table dropped by this site's #640):
+> The sentence itself stays, because **legacy records carry it in their `runs.error_code` / `termination.errorCode`**, and retry decisions must be read against it;
+> but the same class of failure in a new run is now called `persistence_failed` (it records a failed ledger write).
 >
-> **A3 定稿：`checkpoint_failed` 是终态、不自动 re-claim**。它产生于 worker（`runToolLoop` fail-closed 抛错，adapter 3 次重试耗尽后透传），经 agentd U2 终态上报 `failed`（`error.code='checkpoint_failed', retryable=true`）；**不是**进程崩溃，因此不走 §6.4 的 release/re-claim——存储故障持续时 re-claim 只会原地重演。恢复时 checkpoint 取**最新已持久化那一份**（U9 返回的 `snapshot+revision`），失败的那次 save 未落库、不改变快照表的 `revision`；需「存储恢复 + 用户重发」（本期无跨 run resume，方案 A 不做）。完整口径见 model.md §2.9。
+> **A3 final: `checkpoint_failed` is a terminal state and does not auto re-claim**. It originates in the worker (`runToolLoop` throws fail-closed, passed through after the adapter's 3 retries are exhausted), and is reported through agentd U2 as terminal `failed` (`error.code='checkpoint_failed', retryable=true`); it is **not** a process crash, so it does not go through the release/re-claim of §6.4 — while the storage outage persists, re-claim only replays the same spot. On recovery the checkpoint taken is **the latest persisted one** (`snapshot+revision` returned by U9); the failed save never landed in the DB and does not change the snapshot table's `revision`; it requires "storage recovered + user resends" (no cross-run resume this period, Plan A not done). For the complete wording see model.md §2.9.
 
-### 9.3 transcript round 幂等
+### 9.3 transcript round idempotency
 
-- worker 每轮只 append 一次；重试经 IPC 同参数重发，portal 端 `UNIQUE(run_id, round)` + `dedupKey` 双保险。
-- `folded` 行与原始行共享 `(run_id, round)` 键空间：fold 后原轮更新 `folded=true` + `folded_payload`（`UPDATE` 而非新行），档案完整不删（规格 §9.2，model.md §1.10）。
+- the worker appends exactly once per round; retries resend over IPC with the same parameters, and the portal side keeps the double safeguard of `UNIQUE(run_id, round)` + `dedupKey`.
+- `folded` rows and original rows share the `(run_id, round)` key space: after fold the original round is updated in place with `folded=true` + `folded_payload` (an `UPDATE`, not a new row), and the archive stays complete and is not deleted (spec §9.2, model.md §1.10).
 
-### 9.4 D2' 的代价与边界（记录在案）
+### 9.4 the cost and the boundary of D2' (on record)
 
-规格 §9.3 曾「强烈建议本地 file 优先 + DB 异步复制」以吸收中心 DB 抖动；D2' 裁定**纯 DB 无 file 副本**后：
+Spec §9.3 once strongly recommended local file first + async DB replication to absorb central DB jitter; after D2' ruled **pure DB with no file replica**:
 
-- 中心 DB 抖动超过 ~8s（重试窗口）将**杀掉正在跑的任务**（`checkpoint_failed`）。接受该代价的理由：DB 与 portal 同宿主机（规格 §14），抖动窗口小；**失败后为终态，需存储恢复 + 用户重发（新 run）——不自动 re-claim**（A3 定稿，§9.5/§15-16；抖动持续时 re-claim 只会原地重演）。
-- **spool 文件（§7.5）不是 transcript 副本**：它只缓冲 SSE 事件流（第③层），第②层 transcript 无本地副本，D2' 语义完整。
-- resume 的全部前提（**账本**可读；~~checkpoint 成对~~ 已于 #640 退役）都在 DB，容器重建后由新 worker 经 portal 读回——原理三成立。
+- central DB jitter lasting longer than ~8s, the retry window, **kills the task in flight** (`checkpoint_failed`). Why the cost is accepted: the DB and the portal share the same host machine (spec §14), so the jitter window is small; **after failure it is a terminal state, requiring storage recovery + user resend, a new run — no auto re-claim** (A3 final, §9.5/§15-16; while the jitter persists re-claim only replays the same spot).
+- the spool file of §7.5 **is not a transcript replica**: it only buffers the SSE event stream, layer ③; layer ② transcript has no local copy, and D2' semantics stay intact.
+- all prerequisites of resume — the **ledger** readable; ~~checkpoint pairing~~ retired by #640 — live in the DB; after the container is rebuilt a new worker reads them back through the portal, so principle three holds.
 
-### 9.5 checkpoint 单调性（revision CAS，issue #8）
+### 9.5 checkpoint monotonicity (revision CAS, issue #8)
 
-**问题**：U8 曾接收 `seq` 但不落库，单行覆盖写无版本约束 → **延迟到达的旧快照会覆盖新快照**（分区/重试乱序时）。
+**The problem**: U8 once accepted `seq` but never persisted it, and the single-row overwrite write carried no version constraint → **a late-arriving stale snapshot overwrites the newer snapshot** (when partitions/retries deliver out of order).
 
-> ⚠ **本节整条随 issue #640 退役**（快照表已由迁移 `0041` DROP，U8/U9 端点已删）。留着是因为
-> 「revision CAS」这套说法还在旧 ledger、旧事件载荷与旧 runner 日志里被引用 —— **历史读法**，不是现状。
-> 现在的单调性真相在账本侧：`transcript_rounds.append_seq`（迁移 0016）与 `run_events.seq`。
+> ⚠ **This whole subsection is retired by issue #640** (the snapshot table was already DROPped by migration `0041`, the U8/U9 endpoints were deleted). It is kept because
+> the phrasing "revision CAS" is still referenced in the old ledger, old event payloads and old runner logs — it is a **historical reading**, not the current state.
+> The truth about monotonicity now lives on the ledger side: `transcript_rounds.append_seq`, migration 0016, and `run_events.seq`.
 
-**规则（历史）**：快照表当年加 `revision bigint NOT NULL DEFAULT 0`（单调 CAS 版本）；U8 请求带 `revision`（worker 每 run 从 0 递增），portal 落库用的形状：
+**The rule (historical)**: back then the snapshot table added `revision bigint NOT NULL DEFAULT 0` (a monotonic CAS version); a U8 request carried `revision` (the worker increments it per run starting from 0), and the shape the portal persisted was:
 
 ```sql
--- 历史形状；表已由 0041 撤，DDL 原文见 deploy/migrations/0006-session-transcript.sql
-INSERT INTO <快照表> (run_id, snapshot, revision, updated_at)
+-- historical shape; the table was dropped by 0041, and the original DDL text is in deploy/migrations/0006-session-transcript.sql
+INSERT INTO <snapshot table> (run_id, snapshot, revision, updated_at)
 VALUES ($1, $2, $3, now())
 ON CONFLICT (run_id) DO UPDATE
   SET snapshot = EXCLUDED.snapshot, revision = EXCLUDED.revision, updated_at = now()
-  WHERE <快照表>.revision < EXCLUDED.revision;  -- 旧 revision 0 行更新 → 409 checkpoint_stale
+  WHERE <snapshot table>.revision < EXCLUDED.revision;  -- a stale revision updates 0 rows → 409 checkpoint_stale
 ```
 
-- **旧快照被拒**：`revision <= 当前值` 时 `DO UPDATE ... WHERE` 不命中（0 行更新）→ portal 返回 `409 checkpoint_stale`；worker 侧视为「本快照已过期」，**不重试**（继续以最新为准）。
-- **重试安全**：同一 revision 重试同样被拒（`<` 不成立），但语义等价——portal 对 `checkpoint_stale` 返回 `200`（幂等命中）或 `409` 均可，agentd 不重试（对齐 §4.5）。
-- **与 `seq` 的关系**：`seq` 仍为**调用方本地元数据、不落库**；其数值在实现上可等于 revision（worker 用一个本地计数同时服务两者），但**权威单调性由 DB 的 `revision` 列保证**，`seq` 无任何约束力。
-- **resume 续计**：re-claim 后新 worker 先经 U9 读回当前 `revision`，本地计数从 `revision+1` 续起（§6.3-5），避免从 0 起计被 CAS 误拒；无 checkpoint（U9 `204`）→ 从 0 起计。
-- **与 attempt 的关系**：`revision` 是 checkpoint 快照的**跨 attempt 连续单调版本**（同一 run 内），`attempt` 是 start 次数；二者独立（checkpoint 不因 attempt 重置而回落，故 re-claim 后必须续计而非清零）。
+- **a stale snapshot is rejected**: when `revision <= current value` the `DO UPDATE ... WHERE` does not match — 0 rows updated → portal returns `409 checkpoint_stale`; on the worker side this counts as "this snapshot is already stale", **no retry**, keep going with the latest as the truth.
+- **retry safety**: a retry with the same revision is also rejected, `<` does not hold, but the semantics are equivalent — for `checkpoint_stale` the portal may return either `200` (an idempotent hit) or `409`, and agentd does not retry (aligned with §4.5).
+- **the relation to `seq`**: `seq` remains **caller-local metadata, not persisted**; in implementation its value may equal the revision — the worker uses one local counter to serve both — but **authoritative monotonicity is guaranteed by the DB's `revision` column**, and `seq` carries no binding force at all.
+- **resume keeps counting**: after a re-claim the new worker first reads the current `revision` back through U9, and its local counter continues from `revision+1` (§6.3-5), avoiding the count from 0, which the CAS would wrongly reject; if there is no checkpoint, i.e. U9 returns `204`, then the count starts from 0 instead.
+- **the relation to attempt**: `revision` is the checkpoint snapshot's **continuous monotonic version across attempts**, within one run, while `attempt` is the number of starts; the two are independent — a checkpoint never falls back because attempt resets, so after a re-claim one must keep counting rather than clear to zero.
 
 ---
 
-## 10. 审批中转时序
+## 10. Approval relay sequence
 
-### 10.1 正常时序
+### 10.1 Happy-path sequence
 
 ```
-FDE 浏览器        portal                agentd               worker（executeTool 内）
+FDE browser        portal                agentd               worker (inside executeTool)
      │              │                     │                     │
-     │              │                     │◀── approval_request │  工具命中审批策略（judged/高危）
-     │              │◀── U10 POST ────────│                     │  worker await 挂起
+     │              │                     │◀── approval_request │  tool call hits the approval policy (judged / high-risk)
+     │              │◀── U10 POST ────────│                     │  the worker's await suspends
      │              │    /approvals       │                     │
-     │              │ 建 approvals(pending)│                     │
-     │◀─SSE judge───│  （judge 事件已流经事件通道，portal.md §5.3-12）
-     │  审批卡片出现  │                     │                     │
+     │              │ creates an approvals row (pending)│         │
+     │◀─SSE judge───│  (the judge event has already flowed through the event channel, portal.md §5.3-12)
+     │  approval card appears│              │                     │
      │──POST /api/approvals/:id {decision}│                     │
-     │              │ 写 decided_at ──────┤                     │
-     │              │──SSE approval_decision────────────────────▶│（快通道）
+     │              │ writes decided_at ──┤                     │
+     │              │──SSE approval_decision────────────────────▶│ (fast channel)
      │              │                     │── approval_decision ▶│  resolve await
-     │              │                     │                     │  approved → 执行工具
-     │              │                     │                     │  denied   → 返回 tool_result「已被拒绝」
-     │              │◀── 事件流继续 ──────│◀──── event ─────────│
+     │              │                     │                     │  approved → execute the tool
+     │              │                     │                     │  denied   → return a tool_result "it has been denied"
+     │              │◀── event stream continues│◀──── event ─────────│
 ```
 
-- **denied 的表现**：worker 不抛错，而是把「该工具调用被 FDE 拒绝」作为 tool_result 文本返回引擎，由模型决定改道或收尾——避免一次拒绝炸掉整个 run。
-- **双通道取决定**：SSE `approval_decision` 为主（实时）；worker 挂起期间 agentd 每 **5s**（⚠️）轮询 U11 兜底（SSE 断线时审批不卡死）。先到者生效。
-- **超时**：挂起 **10 分钟**（⚠️）无决定 → worker 侧**本地按 denied** 处理（agentd 判定，无需 portal 配合）；portal 侧审批 reaper **同步把审批单 `pending → expired`**（写 `expired_at`，权威审计态「超时未决」，portal.md §9.10 / topology.md §4-L6，issue #10）。迟到决定：`expired` 后再点决定 → `409 approval_expired`（不被接受、不改状态、写审计 `approval.decision_late`）；U11 轮询到 `expired` 时 agentd 按 denied 收敛（run 早已继续）。
+- **How `denied` surfaces**: the worker does not throw; instead it returns "this tool call was denied by the FDE" to the engine as tool_result text, and the model decides whether to take another route or wrap up -- so a single denial does not blow up the whole run.
+- **Decision via two channels**: SSE `approval_decision` is the primary one (real-time); while the worker is suspended, agentd polls U11 every **5s** (⚠️) as a fallback (so an approval does not deadlock when SSE drops). Whichever arrives first takes effect.
+- **Timeout**: suspended for **10 minutes** (⚠️) with no decision → the worker side **treats it locally as denied** (decided by agentd, no portal cooperation needed); the portal-side approval reaper **synchronously moves the approval `pending → expired`** (writes `expired_at`; the authoritative audit state "timed out, undecided", portal.md §9.10 / topology.md §4-L6, issue #10). Late decision: clicking decide after `expired` → `409 approval_expired` (not accepted, state unchanged, writes audit `approval.decision_late`); when U11 polling sees `expired`, agentd converges as denied (the run has long since continued).
 
-### 10.2 边界情形
+### 10.2 Edge cases
 
-| 情形 | 行为 |
+| Case | Behavior |
 |---|---|
-| **用户离线** | 审批单停 `pending`；worker 挂起等待但 **worker/agentd 均活着** → 心跳照常续租，run 不会被 re-claim；10min 超时 → denied → run 继续（模型收到拒绝反馈） |
-| 审批中途用户 stop | SSE `stop_request` → agentd 同时发 `abort` + 以 `denied` resolve 挂起的审批 → 引擎 abort 收敛（`aborted`） |
-| run 已终态后 FDE 才点审批 | portal 接受决定、写审计；agentd 侧无等待者，忽略 `approval_decision`（幂等） |
-| agentd 重启时存在挂起审批 | run 本身已被 re-claim + resume；审批单仍 `pending`，resume 后的 run 若再次执行到同一工具会**新建审批单**（`UNIQUE(run_id, tool_call_id)` 冲突 → portal 返回原单 `200 {approval_id}`，继续等原单决定） |
+| **User offline** | the approval stays `pending`; the worker is suspended waiting but **both worker/agentd are alive** → heartbeats keep renewing the lease as usual, the run is not re-claimed; the 10min timeout → denied → the run continues (the model receives the denial feedback) |
+| user stops mid-approval | SSE `stop_request` → agentd sends `abort` and at the same time resolves the suspended approval as `denied` → the engine converges via abort (`aborted`) |
+| the FDE clicks the approval only after the run is already terminal | portal accepts the decision and writes the audit entry; on the agentd side there is no waiter, so it ignores `approval_decision` (idempotent) |
+| a suspended approval exists when agentd restarts | the run itself has already been re-claimed + resumed; the approval is still `pending`, and if the resumed run executes the same tool again it **creates a new approval row** (`UNIQUE(run_id, tool_call_id)` conflict → portal returns the original row as `200 {approval_id}`, and the original row's decision keeps being awaited) |
 
 ---
 
-## 11. 凭据与安全模型
+## 11. Credentials and security model
 
-### 11.1 容器内凭据清单（全部）
+### 11.1 Credential inventory inside the container (the complete list)
 
-| 凭据 | 位置 | 持有进程 | 说明 |
+| Credential | Location | Holding process | Notes |
 |---|---|---|---|
-| **per-container token** | env `ERIX_STATION_TOKEN`（建容器时 portal 注入） | **仅 agentd**；fork worker 时从 env 剔除（FDE 有 shell，同 UID 可读 agentd 的 `/proc/<pid>/environ` 属「FDE 自损」残余风险，见 §11.2） | 容器唯一平台凭据（D1'）；吊销即 `401 token_revoked` + SSE `revoke` |
-| LLM 网关虚拟 key | **容器内不存在**（H-B D-4）；真实虚拟 key 只存在于宿主 Traefik 动态配置（600，portal 可写、Traefik 只读） | **无进程可读**；Traefik 按来源子网注入 `Authorization` | 带额度/模型白名单/可吊销（规格 §11.3 模式 C 的凭据红线）；**不是平台凭据** |
-| git 凭据（token） | 平台托管：admin write-through 至**平台独占** `platform/git/credentials`（ro bind → `/run/erix/git/credentials`，#399，user-space §4.1.1）；FDE 自配：容器内自写 `~/.git-credentials` | Git 消费进程（镜像 `/etc/gitconfig`：fill-only helper 读平台那份且排前，`store` 读 FDE 那份兼答） | 不进 DB、平台日志或 audit payload；不通过环境变量投放；平台那份容器内**挂载级只读**，git 的 401-erase 写不到它 |
-| DB 凭据 | **无** | — | D1'：Postgres 业务写方只有 portal |
-| docker.sock | **不挂载** | — | 不变式一 |
+| **per-container token** | env `ERIX_STATION_TOKEN` (injected by portal when the container is created) | **agentd only**; stripped from the env when the worker is forked (the FDE has a shell, and under the same UID it can read agentd's `/proc/<pid>/environ` -- an "FDE self-harm" residual risk, see §11.2) | the container's one and only platform credential (D1'); revoking it yields `401 token_revoked` + SSE `revoke` |
+| LLM gateway virtual key | **does not exist inside the container** (H-B D-4); the real virtual key exists only in the host Traefik dynamic configuration (600, writable by portal, read-only for Traefik) | **no process can read it**; Traefik injects `Authorization` based on the source subnet | carries quota / model allowlist / revocability (the credential red line of spec §11.3 mode C); **it is not a platform credential** |
+| git credentials (token) | platform-managed: admin write-through to the **platform-exclusive** `platform/git/credentials` (ro bind → `/run/erix/git/credentials`, #399, user-space §4.1.1); FDE-configured: the container writes its own `~/.git-credentials` | the Git-consuming process (image's `/etc/gitconfig`: the fill-only helper reads the platform copy and is ordered first, `store` reads the FDE copy and answers as fallback) | never enters the DB, platform logs, or audit payloads; never delivered via environment variables; inside the container the platform copy is **read-only at mount level**, so git's 401-erase cannot write to it |
+| DB credentials | **none** | — | D1': portal is the only business writer into Postgres |
+| docker.sock | **not mounted** | — | invariant 1 |
 
-> **容器内零真实 LLM 凭据（H-B D-4 红线，issue #8 清理过时描述）**：容器 config（`~/.erix/config.json`）里只有**占位 key** + `endpoint=https://llm.<base>/v1`；**不存在任何真实 LLM key、没有 `ERIX_API_KEY_FILE`、没有独立 key 文件**——`erix-agent` 的 `apiKeyFile` / `resolveApiKey` / `createEnvModelConfigProvider` / `createStaticModelConfigProvider` 等真实凭据路径在 H-B 下**一律不使用**（§1.3/§6.3）。真实虚拟 key 只存在于宿主 Traefik 动态配置（600），由 Traefik 按来源子网注入 `Authorization`。凡出现「key 文件注入容器 / `ERIX_API_KEY_FILE`」的描述均视为过时。
+> **Zero real LLM credentials inside the container (H-B D-4 red line; issue #8 cleaned up the outdated descriptions)**: the container config (`~/.erix/config.json`) holds only a **placeholder key** + `endpoint=https://llm.<base>/v1`; **no real LLM key exists, there is no `ERIX_API_KEY_FILE`, and there is no separate key file** -- the real-credential code paths of `erix-agent` such as `apiKeyFile` / `resolveApiKey` / `createEnvModelConfigProvider` / `createStaticModelConfigProvider` are **never used** under H-B (§1.3/§6.3). The real virtual key exists only in the host Traefik dynamic configuration (600), and Traefik injects `Authorization` based on the source subnet. Any description of the form "the key file is injected into the container / `ERIX_API_KEY_FILE`" counts as outdated.
 
-### 11.2 「容器不监听端口」对比原 push 方案
+### 11.2 "The container listens on no port" vs. the original push design
 
-| 维度 | 原方案：portal → 容器 `:3000` push（规格 §10.3 旧描述） | 本文：全出站（SSE 下行 + POST 上行） |
+| Dimension | Original design: portal → container `:3000` push (the old description in spec §10.3) | This document: all-outbound (SSE downstream + POST upstream) |
 |---|---|---|
-| 容器攻击面 | 监听 3000，共享网络内任何容器可触达（凭 token 校验兜底） | **零监听**（平台通道）；3000 端口角色取消 |
-| token 流向 | portal 向容器**出示** token → token 在每个入站请求中传输，容器侧需校验实现 | token 只由容器向 portal 出示（单向）；portal 侧校验 |
-| 伪造面 | 误配置/未鉴权端点 = 任务执行入口暴露 | 无入站即无伪造入口；agentd 只信自己发起的 SSE 流 |
-| 网络依赖 | portal 需能解析/可达容器（容器名 DNS） | 只需容器 → portal 单向可达 |
-| 断连语义 | portal 需感知容器在线（健康检查轮询） | 心跳即在线证明；SSE 断开由 agentd 自重连 |
+| Container attack surface | listens on 3000, any container in the shared network can reach it (backstopped by token validation) | **zero listeners** (platform channel); the 3000 port role is cancelled |
+| token flow direction | portal **presents** the token to the container → the token travels in every inbound request, so the container side must implement validation | the token is presented only by the container to portal (one-way); validated on the portal side |
+| spoofing surface | a misconfigured / unauthenticated endpoint = the task-execution entry point is exposed | no inbound means no spoofing entry point; agentd trusts only the SSE stream that it initiated itself |
+| network dependency | portal must be able to resolve / reach the container (container-name DNS) | only one-way reachability container → portal is needed |
+| disconnection semantics | portal must sense whether the container is online (health-check polling) | the heartbeat is itself the proof of being online; an SSE drop is reconnected by agentd itself |
 
-> 不变式对应：不变式一（容器不持平台密钥——最小化为单 token 且不出 agentd）、不变式二（唯一入口——容器侧无入口）、不变式三（DB 是真相——容器零 DB 凭据、零本地真相）。原理四「先问有没有第二条路」：本设计在容器侧**没有第二条入站路**。
+> Invariant mapping: invariant 1 (the container holds no platform key -- minimized to a single token that never leaves agentd), invariant 2 (single entry point -- there is no entry point on the container side), invariant 3 (the DB is the truth -- zero DB credentials and zero local truth in the container). Principle four "first ask whether there is a second path": in this design there is **no second inbound path** on the container side.
 
-### 11.3 进程边界与残余风险（token 之外的加固）
+### 11.3 Process boundaries and residual risks (hardening beyond the token)
 
-**UID / 权限策略**：
+**UID / privilege policy**:
 
-- **不同 UID 优先**：agentd 与 worker 用**不同 UID**（agentd 是唯一持 token 的进程；worker 以更低权限 UID 运行）。`child_process.fork` 支持 `uid/gid` 参数，在 fork 时切到 worker UID；worker env 里**剔除 `ERIX_STATION_TOKEN`**。
-- **同 UID 时的取舍**：若镜像只有单用户（无法建第二个 UID），边界退化为「仅进程约定」——同 UID 下任何进程可读同 UID 进程的 `/proc/<pid>/environ`（含注入 token 的 env）。取舍：要么接受「worker 能读到 token」的残余风险（见下），要么给 agentd/worker 建两个 UID（推荐，模板默认做）。
+- **Different UIDs take priority**: agentd and the worker use **different UIDs** (agentd is the only process holding the token; the worker runs under a lower-privilege UID). `child_process.fork` supports `uid/gid` options, switching to the worker UID at fork time; `ERIX_STATION_TOKEN` is **stripped** from the worker env.
+- **The trade-off under the same UID**: if the image has only one user (no second UID can be created), the boundary degrades to "a process-level convention only" -- under the same UID any process can read the `/proc/<pid>/environ` of a same-UID process (including the env carrying the injected token). The trade-off: either accept the residual risk that "the worker can read the token" (see below), or create two UIDs for agentd/worker (recommended; the template does this by default).
 
-**`/proc/<pid>/environ` 可读性**：token 经 env 注入 → 出现在 agentd 的 `/proc/<pid>/environ`。同 UID 进程可读；不同 UID 下 Linux 默认权限阻断跨 UID 读取。这是「同 UID = 进程约定不可靠」的根因。
+**Readability of `/proc/<pid>/environ`**: the token is injected via env → it appears in agentd's `/proc/<pid>/environ`. Same-UID processes can read it; under different UIDs, Linux's default permissions block cross-UID reads. This is the root cause of "same UID = the process convention is unreliable".
 
-**禁止 ptrace + 最小 capability**：容器不授 `CAP_SYS_PTRACE`（禁 ptrace 读他进程内存/env）；capability 只授运行所需最小集（不授 `NET_ADMIN` / `SYS_ADMIN`）；seccomp/AppArmor 默认 profile 保持。worker 不授任何特权能力。
+**ptrace forbidden + minimal capabilities**: the container is not granted `CAP_SYS_PTRACE` (no ptrace reads of another process's memory/env); capabilities are granted only as the minimal set required to run (`NET_ADMIN` / `SYS_ADMIN` are not granted); the default seccomp/AppArmor profile is kept. The worker is granted no privileged capability at all.
 
-**残余风险声明（接受）**：FDE 拥有自己容器的 root（或等价权限）→ **接受「FDE 可破坏自己的平台状态」**——可伪造自己的事件 / usage / 终态（例如绕过 agentd 直连 portal 出示自己 token 编数据）。**跨 FDE 由归属校验挡住**：portal 用 token 解出 `container_id` / `user_id`，所有 `:run_id` / 审批资源校验归属该容器（§4.4）→ FDE 不能影响他人、不能读 DB / LLM 凭据。**平台只承诺「他人/平台状态不被单个 FDE 破坏」，不承诺「单个 FDE 自己的数据不被自己伪造」。**
+**Residual-risk statement (accepted)**: the FDE owns root of its own container (or equivalent privilege) → **it is accepted that "an FDE can corrupt its own platform state"** -- it can forge its own events / usage / terminal state (for example, bypass agentd, connect directly to portal, present its own token and invent data). **Across FDEs, ownership checks block it**: portal resolves `container_id` / `user_id` from the token, and every `:run_id` / approval resource is checked for belonging to that container (§4.4) → an FDE cannot affect others and cannot read DB / LLM credentials. **The platform only promises that "others'/the platform's state is not corrupted by a single FDE"; it does not promise that "a single FDE's own data is not forged by itself."**
 
-**bind mount 写边界**（`/srv/erix/users/<fde>/`）：
+**bind mount write boundary** (`/srv/erix/users/<fde>/`):
 
-| 文件/目录 | 写方 | 说明 |
+| File/directory | Writer | Notes |
 |---|---|---|
-| 模板 / `AGENTS.md` / `.erix/ports.json` | **portal 原子写**（tmp+rename） | 平台生成；容器只读到完整文件 |
-| `~/projects` / `~/cache`（v0.1.x 还含 `~/worktrees`，D8 修订后不再创建 ⇒ 规格 §12.2 / [`fde-platform.md`](fde-platform.md) 附录 A.1） | **FDE 可修改** | 工作区，平台不代管内容 |
+| templates / `AGENTS.md` / `.erix/ports.json` | **atomic write by portal** (tmp+rename) | generated by the platform; the container only ever reads complete files |
+| `~/projects` / `~/cache` (in v0.1.x also `~/worktrees`, no longer created after the D8 revision ⇒ spec §12.2 / [`fde-platform.md`](fde-platform.md) appendix A.1) | **modifiable by the FDE** | the workspace; the platform does not manage its contents |
 
 ---
 
-## 12. 失败与恢复矩阵
+## 12. Failure and recovery matrix
 
-| 故障 | 检测 | 恢复路径 | 负责方 | 幂等/重试依据 |
+| Failure | Detection | Recovery path | Owner | Idempotency / retry basis |
 |---|---|---|---|---|
-| **agentd 崩** | portal 心跳 3 次丢失（45s ⚠️） | Docker `unless-stopped` 重启容器 → 新 agentd 上线 → 租约 90s 到期 → re-claim（`resume:true`、`attempts++` 从 checkpoint 续跑） | portal（判死/reaper）+ Docker + agentd | lease + `claim_token`（旧写 `409 lease_lost` / 心跳 `lease_lost`）；引擎 resume 跳过已执行工具（`src/loop.js:1179-1180`），副作用工具按 tool id 幂等（host-upgrade-guide §0-4） |
-| **worker 崩** | agentd `exit` 非预期 | agentd `release` + 立即 re-claim 同一 run（`attempts++`、`resume:true`，§6.4）；`attempts >= max_attempts` → runs `failed(max_attempts_exceeded)` | agentd（release + re-claim） | checkpoint 成对 + revision CAS（§9.5）；transcript round 幂等（§9.3）；`client_event_id` 带 attempt 前缀不碰撞 |
-| **portal 崩** | agentd POST/SSE 失败 | agentd 无限退避重试 + 事件缓冲/spool；portal 无状态（状态在 DB），重启即恢复 | agentd（重试） | at-least-once + `client_event_id` 去重（§7.3）；spool ack 游标（§7.5） |
-| **DB 抖动** | portal 5xx → agentd 重试；引擎路径 store 调用失败 | 事件通道：重试缓冲，不丢；引擎关键路径：adapter 3 次重试（§9.2），耗尽 → `checkpoint_failed` run 失败（D2' 已接受的代价，§9.4） | agentd + portal | checkpoint UPSERT + revision CAS 幂等；`UNIQUE(run_id, round)` |
-| **容器重建** | portal 生命周期操作 | 新 token 注入新容器；在跑 run 走租约到期 re-claim（**按 user_id 路由领取**，§4.2）；workspace 卷保留（bind mount，规格 §12.1/§14），spool 持久卷保留（§7.5） | portal | 同上；token 吊销防旧容器复活；新容器同 user 可领旧队列行 |
-| **网络分区（容器↔portal）** | SSE 断开 + POST 超时 | agentd 本地缓冲 + spool；分区愈合后批量补传（seq 由 portal 按到达分配、游标严格递增；run 内逻辑顺序由 `client_event_id` 的 attempt 分界，§7.3）；超 lease 期间 portal 可能 re-claim → 分区侧 agentd 写请求 `409 lease_lost` / 心跳 `lease_lost` → abort 本地 worker、丢缓冲与 spool | agentd（缓冲/补传）+ portal（租约） | `claim_token` 双写防护（§6.4）；事件幂等键（attempt 前缀）；旧 worker 外部副作用由 attempt 边界 + 审计隔离（§6.5） |
+| **agentd crash** | portal heartbeat lost 3 times (45s ⚠️) | Docker `unless-stopped` restarts the container → new agentd comes online → lease expires at 90s → re-claim (`resume:true`, `attempts++`, continues from checkpoint) | portal (death verdict/reaper) + Docker + agentd | lease + `claim_token` (stale write `409 lease_lost` / heartbeat `lease_lost`); engine resume skips already-executed tools (`src/loop.js:1179-1180`), side-effect tools are idempotent by tool id (host-upgrade-guide §0-4) |
+| **worker crash** | agentd `exit` unexpected | agentd `release` + immediately re-claim the same run (`attempts++`, `resume:true`, §6.4); `attempts >= max_attempts` → runs `failed(max_attempts_exceeded)` | agentd (release + re-claim) | checkpoint in pairs + revision CAS (§9.5); transcript round idempotent (§9.3); `client_event_id` carries an attempt prefix so there is no collision |
+| **portal crash** | agentd POST/SSE failure | agentd retries with unbounded backoff + event buffering/spool; portal is stateless (state lives in the DB), a restart restores it | agentd (retry) | at-least-once + `client_event_id` dedup (§7.3); spool ack cursor (§7.5) |
+| **DB flakiness** | portal 5xx → agentd retries; store calls on the engine path fail | event channel: retry buffering, nothing dropped; engine critical path: adapter 3 retries (§9.2), exhausted → `checkpoint_failed` run failure, a cost accepted by D2' (§9.4) | agentd + portal | checkpoint UPSERT + revision CAS idempotent; `UNIQUE(run_id, round)` |
+| **container rebuilt** | portal lifecycle operations | new token injected into the new container; a run still running goes through lease expiry → re-claim (**claim routed by user_id**, §4.2); workspace volume retained (bind mount, spec §12.1/§14), spool persistent volume retained (§7.5) | portal | same as above; token revocation keeps an old container from coming back to life; a new container of the same user can claim the old queue rows |
+| **network partition (container↔portal)** | SSE disconnect + POST timeout | agentd local buffering + spool; after the partition heals, batch backfill (seq assigned by portal by arrival, cursor strictly increasing; logical order within a run delimited by the attempt boundary of `client_event_id`, §7.3); while the lease is exceeded portal may re-claim → the partitioned side's agentd write requests get `409 lease_lost` / heartbeat `lease_lost` → abort the local worker, drop the buffer and the spool | agentd (buffer/backfill) + portal (lease) | `claim_token` dual-write guard (§6.4); event idempotency key (attempt prefix); an old worker's external side effects are isolated by attempt boundary + audit (§6.5) |
 
 ---
 
-## 13. 并发模型（一容器多 project 多 run）
+## 13. Concurrency model (one container, many projects, many runs)
 
-| 资源 | 隔离点（每 run 独立） | 共享点（容器级） |
+| Resource | Isolation point (per-run, independent) | Shared point (container level) |
 |---|---|---|
-| 执行 | **worker 进程**（每 run 一个 fork，崩溃不传染） | CPU / 内存（容器限额，portal 创建参数，规格 §14） |
-| 工作目录 | 项目目录 `~/projects/<project>`（jail 根；D8 修订 2026-09-24 起不再用 worktree，agent 直接在项目目录工作） | 同左（无每 run 独立工作区） |
-| 分支 | 无平台分支（D8 修订后不再建 `agent/<runId>`，分支由 FDE 自治） | git 对象库 |
-| 端口 | run 级端口块（`4000+slot*8` 起，P2，规格 §8.2） | 项目级固定端口 |
-| store 键 | `runId`（UUID，portal 生成下发） | 中心 DB |
-| 审批上下文 | 每 `tool_call_id` 一单、每 run 独立挂起点 | 审批 UI 列表（按用户聚合） |
-| 事件序 | `client_event_id` 每 run 单调 | `chat_sessions.last_seq`（session 级分配器） |
-| HTTP 连接 | — | agentd 的 portal 连接池（SSE×1 + 短请求复用 keep-alive） |
-| LLM 凭据 | — | **无**（容器内零 LLM 凭据：占位 key + `endpoint=https://llm.<base>/v1`，真实 key 由 Traefik 按来源子网注入，H-B D-4） |
-| MCP | — | 本期不做（上游永久非目标，§1.2）；将来若做，连接池为容器级共享 ⚠️ |
+| Execution | **worker process** (one fork per run, a crash does not contaminate the others) | CPU / memory (container limits, portal creation parameters, spec §14) |
+| Working directory | project directory `~/projects/<project>` (jail root; since the D8 revision of 2026-09-24 no worktree is used, the agent works directly in the project directory) | same as left (no per-run independent workspace) |
+| Branch | no platform branch (after the D8 revision `agent/<runId>` is no longer created, branching is up to the FDE) | git object store |
+| Ports | run-level port block (starting at `4000+slot*8`, P2, spec §8.2) | project-level fixed ports |
+| store key | `runId` (UUID, generated and issued by portal) | central DB |
+| Approval context | one ticket per `tool_call_id`, an independent suspension point per run | approval UI list (aggregated by user) |
+| Event order | `client_event_id` monotonic per run | `chat_sessions.last_seq` (session-level allocator) |
+| HTTP connections | — | agentd's portal connection pool (SSE×1 + short requests reusing keep-alive) |
+| LLM credentials | — | **none** (zero LLM credentials inside the container: placeholder key + `endpoint=https://llm.<base>/v1`, the real key injected by Traefik based on the source subnet, H-B D-4) |
+| MCP | — | not in this iteration (a permanent non-goal upstream, §1.2); if it is ever done, the connection pool would be shared at container level ⚠️ |
 
-**并发上限**：agentd `capacity` = 最大并发 run 数，默认 **4**（⚠️ 待决策者确认）；claim 时如实申报，portal 不超发。worker_threads 评估（替代 fork 降内存）列为 **P2** 后置项 ⚠️。
+**Concurrency ceiling**: agentd `capacity` = maximum number of concurrent runs, default **4** (⚠️ pending the decision-maker's confirmation); declared truthfully at claim time, portal does not over-issue. The worker_threads evaluation (replacing fork to cut memory) is listed as a **P2** deferred item ⚠️.
 
 ---
 
-## 14. 可观测与日志
+## 14. Observability and logging
 
-| 项 | 位置 / 形式 |
+| Item | Location / form |
 |---|---|
-| agentd 日志 | stdout → `docker logs fde-<name>`（json-file driver）；关键生命周期单行 JSON（`{ts, level, msg, run_id?}`） |
-| worker 日志 | stdout/stderr 经 IPC `log` 消息 → agentd 加 `run_id` 前缀统一输出（避免多 run 交错不可读） |
-| 关键事件（必打） | 容器启动/token 校验通过、SSE 连接建立/断开/重连、claim 成功/超时、项目目录准备、worker fork/exit（码）、事件批发送（条数/重试次数）、spool 启用/清排、审批发起/决定/超时、abort 收发、run 收敛上报 |
-| 平台侧真相 | 事件/工具调用/judge/审批/用量/审计全在 DB（原理三），看板直接查库（规格 §14） |
-| 排障入口 | ① `docker logs fde-<name>` 看 agentd；② `runs.error` + `run_events` 尾段看 run 死因；③ `containers.last_heartbeat` 看活性；④ `run_queue` 看租约/attempts |
+| agentd logs | stdout → `docker logs fde-<name>` (json-file driver); key lifecycle events as single-line JSON (`{ts, level, msg, run_id?}`) |
+| worker logs | stdout/stderr passed through IPC `log` messages → agentd prepends a `run_id` prefix and emits them uniformly (avoiding multi-run interleaving that is unreadable) |
+| Key events (must log) | container start / token check passed, SSE connect / disconnect / reconnect, claim success / timeout, project directory prepared, worker fork/exit (code), event batch sent (count / retry count), spool enabled / drained, approval issued / decided / timeout, abort send / receive, run convergence reported |
+| Platform-side source of truth | events / tool calls / judge / approvals / usage / audit all live in the DB (principle three), the dashboard queries the DB directly (spec §14) |
+| Troubleshooting entry points | ① `docker logs fde-<name>` for agentd; ② `runs.error` + the tail of `run_events` for the run's cause of death; ③ `containers.last_heartbeat` for liveness; ④ `run_queue` for lease/attempts |
 
-> 与 D6（`docs/ops/runbook.md`，docs/README.md 待补齐清单）的引用点：runbook 的「任务卡住」排查 = 本文 §12 矩阵逐行对照；「容器起不来」= §2 进程模型；日志位置以本节为准。
+> Cross-reference points with D6 (`docs/ops/runbook.md`, the to-be-filled list in docs/README.md): the runbook's "task stuck" troubleshooting = line-by-line against the matrix in §12 of this document; "container will not start" = §2 process model; log locations are governed by this section.
 
 ---
 
-## 15. ⚠️ 待决策者确认清单（本文全部标注）
+## 15. ⚠️ Checklist pending the decision-maker's confirmation (all annotations in this document)
 
-| # | 事项 | 当前倾向 |
+| # | Item | Current inclination |
 |---|---|---|
-| 1 | 命名 `station-agentd` / `station-runner` | 采用（可改） |
-| 2 | 通讯形态：agentd → portal **SSE 下行 + POST 上行**，容器零监听（取代 portal → 容器 :3000 push） | 采用（§4/§11.2） |
-| 3 | 派单：**拉取**（claim 长轮询 hold ≤30s + portal 侧 NOTIFY/事件唤醒）；push 优化 P2 后置 | 采用（§4.2 U1） |
-| 4 | 租约/心跳参数：lease 90s、心跳 15s、3 次丢失（45s）判容器死 | 采用（§4.2/§6） |
-| 5 | 事件批量：250ms 或 2KB 先到者；打字机 20–30ms/字前端动画 | 采用（§7.2/§8） |
-| 6 | worker 隔离：每 run 一个 fork；P2 评估 worker_threads | 采用（§13） |
-| 7 | 审批：超时 10min → 按 denied 继续；超时后补决定的处置（§10.1 末） | 采用 |
-| 8 | ~~worktree~~ **D8 修订（2026-09-24，AGENTS.md §7）**：cwd 直达项目目录——agentd 只确保 `~/projects/<name>` 存在，不再创建/清理 worktree；目录内容归 FDE（原定，规格 §12.2） | 修订（§6.2） |
-| 9 | PID 1：tini（`docker --init`）+ agentd 主进程；agentd 崩 → 容器整体重启 | 倾向 (a)（§2.3） |
-| 10 | 单容器最大并发 run 数（capacity）= 4 | 待定（§13） |
-| 11 | internal 端点前缀 `/api/internal`、claim 载荷形状、`X-Claim-Token` 头 | 采用（§4） |
-| 12 | 背压上限（worker 10000 条/4MB；agentd 20000 条/8MB；spool 机制） | 采用（§7.4） |
-| 13 | store adapter 重试参数（3 次，1s/2s/5s） | 采用（§9.2） |
-| 14 | `reflection` / `wrapup` 的显式配置值（对话型宿主参照 host-upgrade-guide §1 评估 `wrapup:false`） | **已拍板 2026-09-22（issue #43）**：`reflection: { enabled: true, roundJudge: true }`（judge 扩轮开）、`wrapup: false` |
-| 15 | 审批轮询兜底间隔 5s | 采用（§10.1） |
-| 16 | 崩溃恢复方案：方案 A（新 run + `resume_from_run_id`，不自动 resume）vs 方案 B（同 run_id re-claim） | 已定 B（§6.5；A5 口径：attempt 失败不写 `runs.status='failed'`） |
-| 17 | `client_event_id` 含 attempt 前缀（`run_id:attempt:计数`） | 采用（§7.3） |
-| 18 | `run_end` 事件唯一产生方：portal 由 U2 合成（worker 不发） | 已定 (b)（§7.6；`client_event_id='run_id:final:run_end'` + 部分唯一索引） |
-| 19 | checkpoint 单调性：revision CAS（旧快照 → `409 checkpoint_stale`） | 采用（§9.5；已落 DDL） |
-| 20 | 心跳 U4 逐 run 携带 `claim_token` + 部分失败响应（run 级 `lease_lost`） | 采用（§4.2） |
-| 21 | 领取资格按 user_id 路由（非 container_id）；`max_attempts` 默认 3、耗尽 → `failed(max_attempts_exceeded)` | 采用（§4.2/§6.4；已落 DDL） |
-| 22 | spool 配额/写满/删除参数（每 run 256MB、每容器 1GB） | 待定（§7.5） |
+| 1 | Naming `station-agentd` / `station-runner` | Adopt (changeable) |
+| 2 | Communication shape: agentd → portal **SSE downstream + POST upstream**, the container listens on zero ports (replaces portal → container :3000 push) | Adopt (§4/§11.2) |
+| 3 | Dispatch: **pull** (claim long-poll hold ≤30s + portal-side NOTIFY/event wake-up); the push optimization is deferred to P2 | Adopt (§4.2 U1) |
+| 4 | Lease/heartbeat parameters: lease 90s, heartbeat 15s, 3 losses (45s) declares the container dead | Adopt (§4.2/§6) |
+| 5 | Event batching: whichever comes first, 250ms or 2KB; typewriter 20–30ms/character front-end animation | Adopt (§7.2/§8) |
+| 6 | worker isolation: one fork per run; evaluate worker_threads at P2 | Adopt (§13) |
+| 7 | Approval: timeout 10min → continue as denied; how to handle a decision supplied after the timeout (end of §10.1) | Adopt |
+| 8 | ~~worktree~~ **D8 revision (2026-09-24, AGENTS.md §7)**: cwd goes straight to the project directory — agentd only ensures `~/projects/<name>` exists, and no longer creates or cleans up worktrees; directory contents belong to the FDE (original plan, spec §12.2) | Revised (§6.2) |
+| 9 | PID 1: tini (`docker --init`) + the agentd main process; agentd crash → the whole container restarts | Inclination (a) (§2.3) |
+| 10 | Maximum concurrent runs per single container (capacity) = 4 | Pending (§13) |
+| 11 | internal endpoint prefix `/api/internal`, claim payload shape, `X-Claim-Token` header | Adopt (§4) |
+| 12 | Backpressure ceilings (worker 10000 items/4MB; agentd 20000 items/8MB; spool mechanism) | Adopt (§7.4) |
+| 13 | store adapter retry parameters (3 times, 1s/2s/5s) | Adopt (§9.2) |
+| 14 | explicit configuration values for `reflection` / `wrapup` (conversational hosts evaluate `wrapup:false` against host-upgrade-guide §1) | **Decided 2026-09-22 (issue #43)**: `reflection: { enabled: true, roundJudge: true }` (judge round expansion on), `wrapup: false` |
+| 15 | approval polling fallback interval 5s | Adopt (§10.1) |
+| 16 | Crash recovery scheme: scheme A (new run + `resume_from_run_id`, no automatic resume) vs scheme B (re-claim with the same run_id) | Decided B (§6.5; A5 rule: an attempt failure does not write `runs.status='failed'`) |
+| 17 | `client_event_id` includes an attempt prefix (`run_id:attempt:counter`) | Adopt (§7.3) |
+| 18 | The only producer of the `run_end` event: portal synthesizes it from U2 (the worker does not send it) | Decided (b) (§7.6; `client_event_id='run_id:final:run_end'` + partial unique index) |
+| 19 | checkpoint monotonicity: revision CAS (a stale snapshot → `409 checkpoint_stale`) | Adopt (§9.5; DDL already landed) |
+| 20 | heartbeat U4 carries `claim_token` per run + partial-failure response (run-level `lease_lost`) | Adopt (§4.2) |
+| 21 | claim eligibility routed by user_id (not container_id); `max_attempts` default 3, exhausted → `failed(max_attempts_exceeded)` | Adopt (§4.2/§6.4; DDL already landed) |
+| 22 | spool quota / fill-up / deletion parameters (256MB per run, 1GB per container) | Pending (§7.5) |
 
 ---
 
-## 16. 交叉引用与后续任务修订清单
+## 16. Cross-references and follow-up revision list
 
-### 16.1 本文引用的既有契约
+### 16.1 Existing contracts referenced by this document
 
-| 主题 | 位置 |
+| Topic | Location |
 |---|---|
-| 组件职责 / 网络 / 容器模板 | [规格](fde-platform.md) §4 / §5 / §12 |
-| 事件流与 SSE 语义（事件信封 13 类、Last-Event-ID） | [portal.md](../api/portal.md) §5；规格 §10 |
-| 数据表（runs / run_queue / run_events / transcript_rounds / transcript_recovery_rows / approvals / containers；~~快照表~~ 已由 `0041` 撤） | [model.md](../data/model.md) §1；[schema.sql](../data/schema.sql) |
-| 状态机基线（runs / queue / approvals） | [model.md](../data/model.md) §2 |
-| 三份数据边界（messages / transcript / events 不混） | 规格 §9.2；[model.md](../data/model.md) §3 |
-| 错误语义（`checkpoint_failed` / `rate_limited` / `container_exited`） | [portal.md](../api/portal.md) §6 |
-| runbook 引用点 | docs/README.md 待补齐清单 D6（本文 §14） |
+| Component responsibilities / network / container template | [Spec](fde-platform.md) §4 / §5 / §12 |
+| Event stream and SSE semantics (13 event-envelope types, Last-Event-ID) | [portal.md](../api/portal.md) §5; Spec §10 |
+| Data tables (runs / run_queue / run_events / transcript_rounds / transcript_recovery_rows / approvals / containers; ~~snapshot table~~ already removed by `0041`) | [model.md](../data/model.md) §1; [schema.sql](../data/schema.sql) |
+| State-machine baselines (runs / queue / approvals) | [model.md](../data/model.md) §2 |
+| The three data boundaries (messages / transcript / events are not mixed) | Spec §9.2; [model.md](../data/model.md) §3 |
+| Error semantics (`checkpoint_failed` / `rate_limited` / `container_exited`) | [portal.md](../api/portal.md) §6 |
+| runbook reference points | docs/README.md pending list D6 (this document §14) |
 
-### 16.2 本文引入、需后续任务对齐的既有文档/schema 修订（本文不负责改动）
+### 16.2 Revisions to existing docs/schema introduced by this document, to be aligned by follow-up tasks (this document is not responsible for making the changes)
 
-| # | 位置 | 冲突/缺口 | 建议修订 |
+| # | Location | Conflict / gap | Suggested revision |
 |---|---|---|---|
-| R1 | 规格 §10.3 | 「portal → 容器 HTTP push」「容器 → portal 写 DB + 心跳」与 D1'/D2' 及本文出站模型相反 | 改为：容器全出站（SSE + POST 上行 internal API）；删除容器 :3000 入站角色（§12.3 端口表同步去 3000 runner 行或改为「无」） |
-| R2 | 规格 §13.1 / §15 P0 | 「等上游抽 `src/session` 发 0.4.0」P0 已被 D3' 作废（上游永久非目标） | 删除 P0，P1 内容补上「会话层由 portal + agentd/worker 实现（见本文 §1.3）」 |
-| R3 | 规格 §9.3 末尾「强烈建议」 | 「本地 file 优先 + DB 异步复制」被 D2' 明确不采纳 | 改写为本文 §9.2/§9.4 的重试包装与代价说明 |
-| R4 | portal.md §6.3 | 「portal → FDE 容器 `http://fde-<name>:3000`」不复存在；`container_unreachable` 出现条件变化（pull 下拉取语义：消息落库即 202，容器恢复后自行领取） | ✅ 已改：portal.md §6.3 已按本文 §4 重写（拉模型落库即 202；`container_unreachable` 仅 push 下发模式保留，⚠️ 待决策者确认） |
-| R5 | schema.sql §8 `run_queue` | 缺租约字段 | ✅ 已落地：`lease_until timestamptz` + `claim_token text` + `attempts int NOT NULL DEFAULT 0` + `max_attempts int NOT NULL DEFAULT 3`（本文 §4.2/§6）；领取资格改按 user_id 路由（不再 `container_id=$1`，§4.2）；API 载荷名 `lease_expires_at` 保留并与 `lease_until` 对应（portal.md §9.3 已同步 `attempt`/release 语义） |
-| R6 | schema.sql `run_events`（§5 引擎持久化） | 缺事件幂等键 | ✅ 已落地：`client_event_id text` + `UNIQUE(run_id, client_event_id)`；格式升级为 `run_id:attempt:计数`（§7.3） |
-| R7 | schema.sql `containers`（§2） | 「portal 需持原文调用，故存原文」在出站模型下过时 | ✅ 已改：`containers.runner_token_hash` + `token_generation`/`revoked_at`/`rotated_at`（schema.sql / model.md §1.4） |
-| R8 | model.md §3「谁写」表 | 「runner 回写 assistant 回复」在 D1' 下实为 runner 上报、**portal 落库** | 措辞对齐 |
-| R9 | 上游行号引用 | 各文档原混用 v0.3.4 / v0.3.5 行号 | ✅ 已统一：全部按 v0.3.5（本地 HEAD 1a511eb）实测标注 |
-| R10 | 本文 §1.3/§5/§6.3/§11/§13 及 fde-platform.md §11 / env.md §6 | 「LLM 虚拟 key 文件注入容器（`apiKeyFile`）」已按 H-B D-4 作废：容器内零 LLM 凭据（占位 key + `endpoint=https://llm.<base>/v1`），真实虚拟 key 只存在于宿主 Traefik 动态配置（600） | 已对齐（本文 + fde-platform.md + env.md 均已注明作废；schema.sql 无 LLM 凭据列，无需改动） |
-| R11 | schema.sql 快照表（每 run 单行，无 `seq` 列；原名见冻结 baseline） | 本文 §4.2 U8/§9.1 曾写 `UPSERT (run_id, seq)` / `ORDER BY seq`，与 schema 单行覆盖写矛盾 | ✅ 已改：统一为 `ON CONFLICT (run_id) DO UPDATE`；并新增 `revision` 列 + CAS（`WHERE revision < EXCLUDED.revision`，§9.5）；`seq` 仅调用方本地元数据、不落库（portal.md §9.8 已同步 revision） |
-| R12 | portal.md §9.5（U4 heartbeat） | 请求 `runs[]` 缺 `claim_token`；响应无 run 级部分失败 | 本文 §4.2 已写清应改成什么样：请求 `runs[].claim_token`；响应加 `runs[]`（`lease: renewed / lease_lost`）+ `revoked` 字段保留（恒 false）。**修订（审计 #34 F-C）**：`lease_lost` 为 run 级、仍在 `200` 内表达（非 HTTP 错误）；`revoked`（容器级吊销）**不在 `200` 内表达**——由鉴权阶段 `401 token_revoked` 给出（SSE/claim/heartbeat 三径同源）。✅ 已转派：portal.md §9.5 已同步 |
-| R13 | portal.md §9.8（U8/U9 checkpoint） | 请求/响应无 `revision`；`seq` 口径过时 | U8 请求 `{revision, snapshot}`、响应 `200`/`409 checkpoint_stale`；U9 响应 `{checkpoint: {snapshot, revision, updated_at}}`；`seq` 仅本地元数据。✅ 已转派：portal.md §9.8 已同步 |
-| R14 | portal.md §9.4（U3 事件） | `client_event_id` 格式 `run_id:计数` 无 attempt 前缀 | 改为 `run_id:attempt:计数`（attempt 从 claim ticket `run.attempt` 下发）；事件排序/attempt 语义见本文 §7.3。✅ 已转派：portal.md §9.4 已同步 |
-| R15 | portal.md §5.3 / §9.6（run_end / U2） | `run_end` 来源未明确；「最后一批事件 200 后才能提交终态」缺 batch ack / 状态机 | `run_end` 事件由 portal 在 U2 终态事务合成（worker 不再经 U3 发 run_end）；payload 带 `attempt`；终态 barrier 见本文 §7.6。✅ 已转派：portal.md §5.3/§9.6 已同步 |
-| R16 | portal.md §9.3（U1 claim） | ticket 无 `attempt` 字段 | ticket `run` 加 `attempt`（= claim 后 `run_queue.attempts`）；`resume = attempt > 1`。✅ 已转派：portal.md §9.3 已同步 |
-| R17 | portal.md §6.4 / §9.11（release） | `attempts` 耗尽语义与终态码未定 | 新增 run 级错误码 `max_attempts_exceeded` / `spool_full`；`container_exited` 改为「容器死且 attempts 耗尽才终态」；release 语义 `attempts < max → pending` / `attempts >= max → done + failed`。✅ 已转派：portal.md §6.4/§9.11 已同步 |
-| R18 | portal.md §9.3（U1 claim） | claim 未过滤 `cancelling`/终态 | A2 定稿：认领资格新增 `runs.status IN ('queued','running')`——`cancelling`（用户已 stop）/终态绝不进入认领结果 |
-| R19 | portal.md §9.11（release）/ §6.4 | release/reaper 未分 `cancelling` 分支 | A1/A2 定稿：`cancelling` → queue `cancelled` + runs `finished`（aborted）；否则 `attempts < max` 回 pending（**attempts 不变**）、`attempts >= max` → done + `failed(max_attempts_exceeded)` |
-| R20 | portal.md §6.2（checkpoint_failed） | 「进度未丢失，可重新发送继续」暗示跨 run 续跑 | A3 定稿：`checkpoint_failed` 是终态、不自动 re-claim；checkpoint/transcript 数据仍保留（未损坏），但本期无跨 run resume，重发产生新 run |
-| R21 | portal.md §5.3 / §9.6（run_end / U2） | 缺确定性 `client_event_id` 与加锁顺序 | A4 定稿：`client_event_id='run_id:final:run_end'`；部分唯一索引 `UNIQUE(run_id) WHERE type='run_end'`；U2 加锁顺序见 §7.6 |
-| R22 | deploy-contract.md §3 | `schema_migrations`/baseline 未落地、缺 bootstrap 执行顺序 | A6 已落地：schema.sql §0 幂等创建角色（自包含，空库可单独执行）+ schema.sql §10（`schema_migrations` + 对象级 GRANT）；`docs/data/bootstrap.sql`（超级用户，附加 schema 级授权/环境特有设置，可重复执行）；baseline checksum 由迁移 runner 写入真实 sha256 |
+| R1 | Spec §10.3 | "portal → container HTTP push" and "container → portal writes the DB + heartbeat" are the opposite of D1'/D2' and this document's outbound model | Change to: the container is entirely outbound (SSE + POST upstream to the internal API); delete the container's :3000 inbound role (sync the §12.3 port table: drop the 3000 runner row or change it to "none") |
+| R2 | Spec §13.1 / §15 P0 | The P0 "wait for upstream to extract `src/session` and ship 0.4.0" has been voided by D3' (upstream is a permanent non-goal) | Delete P0; add to the P1 content "the session layer is implemented by portal + agentd/worker (see this document §1.3)" |
+| R3 | Spec §9.3 closing "strongly recommended" | "local file first + async DB replication" is explicitly not adopted by D2' | Rewrite as the retry wrapping and cost explanation of this document §9.2/§9.4 |
+| R4 | portal.md §6.3 | "portal → FDE container `http://fde-<name>:3000`" no longer exists; the conditions under which `container_unreachable` appears have changed (pull-model fetch semantics: the message is persisted and returns 202 immediately, and the container claims it by itself once it recovers) | ✅ Done: portal.md §6.3 has been rewritten per this document §4 (pull model: persisting returns 202; `container_unreachable` is kept only for the push dispatch mode, ⚠️ pending confirmation by the decision-maker) |
+| R5 | schema.sql §8 `run_queue` | Missing lease fields | ✅ Landed: `lease_until timestamptz` + `claim_token text` + `attempts int NOT NULL DEFAULT 0` + `max_attempts int NOT NULL DEFAULT 3` (this document §4.2/§6); claim eligibility now routes by user_id (no longer `container_id=$1`, §4.2); the API payload name `lease_expires_at` is kept and corresponds to `lease_until` (portal.md §9.3 has synced the `attempt`/release semantics) |
+| R6 | schema.sql `run_events` (§5 engine persistence) | Missing event idempotency key | ✅ Landed: `client_event_id text` + `UNIQUE(run_id, client_event_id)`; the format is upgraded to `run_id:attempt:counter` (§7.3) |
+| R7 | schema.sql `containers` (§2) | "portal must hold the plaintext in order to call it, so the plaintext is stored" is obsolete under the outbound model | ✅ Done: `containers.runner_token_hash` + `token_generation`/`revoked_at`/`rotated_at` (schema.sql / model.md §1.4) |
+| R8 | model.md §3 "who writes" table | "runner writes back the assistant reply" is, under D1', actually runner reporting upstream with **portal persisting it** | Align the wording |
+| R9 | Upstream line-number references | The docs originally mixed v0.3.4 / v0.3.5 line numbers | ✅ Unified: everything is annotated as measured against v0.3.5 (local HEAD 1a511eb) |
+| R10 | This document §1.3/§5/§6.3/§11/§13 and fde-platform.md §11 / env.md §6 | "inject the LLM virtual key into the container via a file (`apiKeyFile`)" has been voided by H-B D-4: zero LLM credentials inside the container (placeholder key + `endpoint=https://llm.<base>/v1`), the real virtual key exists only in the host's Traefik dynamic configuration (600) | Aligned (this document + fde-platform.md + env.md all state the voiding; schema.sql has no LLM credential column, so no change is needed) |
+| R11 | schema.sql snapshot table (one row per run, no `seq` column; original name see the frozen baseline) | This document §4.2 U8/§9.1 once wrote `UPSERT (run_id, seq)` / `ORDER BY seq`, contradicting the schema's single-row overwrite | ✅ Done: unified to `ON CONFLICT (run_id) DO UPDATE`; plus a new `revision` column + CAS (`WHERE revision < EXCLUDED.revision`, §9.5); `seq` is caller-local metadata only and is not persisted (portal.md §9.8 has synced revision) |
+| R12 | portal.md §9.5 (U4 heartbeat) | The request `runs[]` lacks `claim_token`; the response has no run-level partial failure | This document §4.2 has already spelled out what it should become: request `runs[].claim_token`; the response adds `runs[]` (`lease: renewed / lease_lost`) + the `revoked` field is kept (always false). **Revision (audit #34 F-C)**: `lease_lost` is run-level and is still expressed inside `200` (not an HTTP error); `revoked` (container-level revocation) is **not expressed inside `200`** — it is given by the authentication stage as `401 token_revoked` (the SSE/claim/heartbeat three paths share the same source). ✅ Reassigned: portal.md §9.5 has been synced |
+| R13 | portal.md §9.8 (U8/U9 checkpoint) | Request/response have no `revision`; the `seq` convention is obsolete | U8 request `{revision, snapshot}`, response `200`/`409 checkpoint_stale`; U9 response `{checkpoint: {snapshot, revision, updated_at}}`; `seq` is local metadata only. ✅ Reassigned: portal.md §9.8 has been synced |
+| R14 | portal.md §9.4 (U3 events) | The `client_event_id` format `run_id:counter` has no attempt prefix | Change to `run_id:attempt:counter` (attempt is delivered down from the claim ticket `run.attempt`); event ordering / attempt semantics are in this document §7.3. ✅ Reassigned: portal.md §9.4 has been synced |
+| R15 | portal.md §5.3 / §9.6 (run_end / U2) | The source of `run_end` was unspecified; "commit the terminal state only after the last batch of events returns 200" lacked batch ack / a state machine | The `run_end` event is synthesized by portal inside the U2 terminal-state transaction (the worker no longer sends run_end through U3); the payload carries `attempt`; the terminal-state barrier is in this document §7.6. ✅ Reassigned: portal.md §5.3/§9.6 have been synced |
+| R16 | portal.md §9.3 (U1 claim) | The ticket has no `attempt` field | Add `attempt` to the ticket `run` (= `run_queue.attempts` after the claim); `resume = attempt > 1`. ✅ Reassigned: portal.md §9.3 has been synced |
+| R17 | portal.md §6.4 / §9.11 (release) | The semantics of `attempts` exhaustion and the terminal-state codes were undecided | Add run-level error codes `max_attempts_exceeded` / `spool_full`; change `container_exited` to "terminal only when the container is dead and attempts are exhausted"; release semantics `attempts < max → pending` / `attempts >= max → done + failed`. ✅ Reassigned: portal.md §6.4/§9.11 have been synced |
+| R18 | portal.md §9.3 (U1 claim) | claim did not filter `cancelling` / terminal states | A2 final: claim eligibility adds `runs.status IN ('queued','running')` — `cancelling` (the user has already stopped it) / terminal states never enter the claim results |
+| R19 | portal.md §9.11 (release) / §6.4 | release/reaper had no `cancelling` branch | A1/A2 final: `cancelling` → queue `cancelled` + runs `finished` (aborted); otherwise `attempts < max` goes back to pending (**attempts unchanged**), `attempts >= max` → done + `failed(max_attempts_exceeded)` |
+| R20 | portal.md §6.2 (checkpoint_failed) | "progress is not lost, you can resend to continue" implied cross-run continuation | A3 final: `checkpoint_failed` is a terminal state with no automatic re-claim; the checkpoint/transcript data is still retained (not corrupted), but this iteration has no cross-run resume, and resending produces a new run |
+| R21 | portal.md §5.3 / §9.6 (run_end / U2) | Missing a deterministic `client_event_id` and lock ordering | A4 final: `client_event_id='run_id:final:run_end'`; partial unique index `UNIQUE(run_id) WHERE type='run_end'`; the U2 lock ordering is in §7.6 |
+| R22 | deploy-contract.md §3 | `schema_migrations`/baseline not landed, missing the bootstrap execution order | A6 landed: schema.sql §0 creates the roles idempotently (self-contained, can be run alone against an empty database) + schema.sql §10 (`schema_migrations` + object-level GRANT); `docs/data/bootstrap.sql` (superuser, adds schema-level grants / environment-specific settings, re-runnable); the baseline checksum is written with the real sha256 by the migration runner |
 
 ---
 
-## 17. 工具风险面（哪个工具能砸什么、靠什么兜着）
+## 17. Tool risk surface (which tool can smash what, and what catches it)
 
-> 来源：#249 裁决「不做工具审批」附带的缺口——文档里从来只写「有哪些工具」，没写「哪个能砸东西」。
-> 工具名以**注册面为准**（`createStationFileTools(...).exposedToolNames` + `shell` + 条件装配的 `note_*`），不手抄清单。
+> Source: the gap that came attached with the #249 ruling "no tool approval" — the docs only ever wrote down "which tools exist", never "which one can smash things".
+> Tool names follow **the registration surface** (`createStationFileTools(...).exposedToolNames` + `shell` + the conditionally assembled `note_*`); the list is not hand-copied.
 
-| 工具 | 能砸什么 | 靠什么兜着 | 审计落点 |
+| Tool | What it can smash | What catches it | Audit trail |
 |---|---|---|---|
-| `readFile` / `searchText` / `tree` | 读到不该看的字节（密钥、`.env`） | jail `assertReadable` + `maskedPaths`（内容一字节不回传，只进排除账）；单次 ≤ 262144 字节。⚠ 这道遮蔽**只在这一行**，`shell` 一行没有 ⇒ 见 §17.1 | `tool_calls` / `tool_outputs` |
-| `readFile` / `searchText` / `tree` | 读到不该看的字节（密钥、`.env`） | jail `assertReadable` + `maskedPaths`（内容一字节不回传，只进排除账）；单次 ≤ 262144 字节。⚠ **家目录里有一张显式白名单**（#259：`$HOME/AGENTS.md` 与 `$HOME/.erix`）——它是平台侧常量而非模型传参，家目录的其他位置依旧挡；**例外根被 symlink 搬走会被丢弃 + warn**（261116 返工），但这层检查的定位是**防例外静默扩张**而不是安全边界——同一张表里 `shell` 那行写明它根本不走 file jail | `tool_calls` / `tool_outputs` |
-| `writeFile` / `edit` | 覆盖项目内文件、批量改动 | jail **可写边界**＝项目目录；越界**直接失败且不落盘**；`edit` 只吃逐字节精确匹配，0 命中/多处命中整次不落盘 | 同上（成功回显短 diff） |
-| **`shell`** | **最大爆破半径**：`rm -rf`、`git push --force`、`curl \| sh`、往 `$HOME` 别处写、外呼网络 | **只有**：容器隔离（不 publish 端口、单 FDE 网络、LLM 唯一出口）+ 超时（默认 60s／上限 600s）+ 输出 32KB 上限 + cwd 词法 `..` 拒绝（**注释明写不做 symlink/realpath 防御**，`runner/lib/shell-tools.js:7`）+ env 无平台凭据（agentd 剔除 `ERIX_STATION_TOKEN`） | `tool_calls.command` + 退出码；网络侧靠 Traefik/防火墙（**#233 未实现＝已知缺口**） |
-| `note_write` / `note_complete` / `note_revoke` | 污染档案 | 落 run 数据目录（宿主自管，终态清理 + 启动 sweep TTL） | 同上 + run 数据目录 |
+| `readFile` / `searchText` / `tree` | Reads bytes it should not see (secrets, `.env`) | jail `assertReadable` + `maskedPaths` (not one byte of content is returned; it only enters the exclusion ledger); ≤ 262144 bytes per call. ⚠ This masking exists **on this row only**, `shell` has not a line of it ⇒ see §17.1 | `tool_calls` / `tool_outputs` |
+| `readFile` / `searchText` / `tree` | Reads bytes it should not see (secrets, `.env`) | jail `assertReadable` + `maskedPaths` (not one byte of content is returned; it only enters the exclusion ledger); ≤ 262144 bytes per call. ⚠ **there is an explicit allowlist inside the home directory** (#259: `$HOME/AGENTS.md` and `$HOME/.erix`) — it is a platform-side constant rather than a model-supplied argument, and the other places of the home directory are still blocked; **an exception root carried away by a symlink is dropped + warned** (261116 rework), but this layer of checking is positioned as **preventing silent expansion of the exceptions**, not as a security boundary — the `shell` row in this same table states plainly that it does not go through the file jail at all | `tool_calls` / `tool_outputs` |
+| `writeFile` / `edit` | Overwrites files inside the project, bulk changes | jail **writable boundary** = the project directory; going past it **fails outright and is not written to disk**; `edit` only accepts byte-exact matching, and 0 matches / multiple matches leave the whole call unwritten | Same as above (a successful call echoes a short diff) |
+| **`shell`** | **Largest blast radius**: `rm -rf`, `git push --force`, `curl \| sh`, writing elsewhere under `$HOME`, outbound network calls | **Only**: container isolation (no published ports, a single FDE network, the LLM's sole egress) + timeout (default 60s / cap 600s) + a 32KB output cap + lexical `..` rejection for cwd (**the comment states plainly that no symlink/realpath defense is done**, `runner/lib/shell-tools.js:7`) + no platform credentials in env (agentd strips `ERIX_STATION_TOKEN`) | `tool_calls.command` + the exit code; on the network side it relies on Traefik/the firewall (**#233 not implemented = a known gap**) |
+| `note_write` / `note_complete` / `note_revoke` | Pollutes the archive | Lands in the run data directory (managed by the host itself, cleaned up at terminal state + a startup sweep with TTL) | Same as above + the run data directory |
 
-**为什么这张表比一个「批准」按钮有用**：出事时的排查路径是「先看 `tool_calls` 里那条记录 → 再看它归哪一列『靠什么兜着』」——若归 `shell`，就去查容器网络与磁盘，而不是去找一个并不存在的审批入口。
+**Why this table is more useful than an "approve" button**: when something goes wrong, the investigation path is "first look at that record in `tool_calls` → then see which "What catches it" column it belongs to" — if it belongs to `shell`, you go check the container network and the disk, instead of going looking for an approval entry point that does not exist.
 
-### 17.1 `maskedPaths` 只挡文件工具，挡不住 `shell`（不对称是设计，不是漏洞）
+### 17.1 `maskedPaths` only constrains the file tools; it cannot block `shell` (the asymmetry is by design, not a hole)
 
-> 来源：issue #231（工单 fix-261115-02，2026-11-15）。本单把 `maskedPaths` 接进生产链路之前，先发现
-> 它**从来就只有一半覆盖**，而这件事只在代码注释里（`runner/lib/shell-tools.js` 头注），文档里没登记过。
-> 不登记就会反复被当成「遮蔽漏了 shell」的 bug 提回来，下一次改动顺手「把它兼容上」——那才是真回归。
+> Source: issue #231 (ticket fix-261115-02, 2026-11-15). Before this ticket wired `maskedPaths` into the production path, what we first found was
+> that it **had only ever been half-covered**, and this fact lived only in a code comment (the header comment of `runner/lib/shell-tools.js`); it had never been registered in the docs.
+> If it stays unregistered, it keeps being filed back as a bug of "masking missed shell", and the next change casually "makes it compatible" — that is the real regression.
 
-**事实**（判据：`runner/test/masked-paths.test.js`，三条主判据各带变异自证）：
+**The facts** (criteria: `runner/test/masked-paths.test.js`, each of the three main criteria carrying its own mutation self-proof):
 
-| 入口 | 项目目录内的 `.env` | 说明 |
+| Entry point | `.env` inside the project directory | Notes |
 |---|---|---|
-| `readFile` / `searchText` / `tree` | **挡**（`错误：读取被宿主边界拒绝：.env`，内容零字节回传，`tree`/`searchText` 只留下排除账） | 走 jail 的 `assertReadable` + 装配层读谓词 |
-| `writeFile` / `edit` | **不挡** | 旧口径逐字对齐 `assertReadable`：**只挡读不挡写** |
-| `shell`（`cat .env`） | **不挡** | `lib/shell-tools.js` 头注：「shell 有意越过 worktree 文件牢笼——容器是信任边界（不变式 1）」 |
+| `readFile` / `searchText` / `tree` | **blocked** (returns the text result `错误：读取被宿主边界拒绝：.env` — verbatim program output, “read rejected by the host boundary: .env” — zero bytes of content returned; `tree`/`searchText` leave only an exclusion ledger) | goes through the jail's `assertReadable` + the assembly-layer read predicate |
+| `writeFile` / `edit` | **not blocked** | the legacy wording follows `assertReadable` verbatim: **it blocks reads, not writes** |
+| `shell` (`cat .env`) | **not blocked** | header comment of `lib/shell-tools.js`: "shell deliberately reaches beyond the worktree file cage — the container is the trust boundary (invariant 1)" |
 
-**为什么不把 `shell` 也挡上**：
+**Why `shell` is not blocked as well**:
 
-1. **不对称的根源是不变式 1**（「容器是信任边界」，AGENTS.md §2）。FDE 容器里能跑 `cat` 的东西，本来就能跑
-   `grep` / `python -c` / `xxd`；要在 `shell` 里堵住一个文件名，得去解析命令行（`cat .env`、`cat <.env`、
-   `less .env`、`tar cf - . | …`），那是一个命令语义解释器，不是一个边界。#249 当年拒的正是这类
-   「按命令内容启发式上闸」。
-2. **它的定位是「防止敏感内容被主动读进 transcript / 上下文」**，不是安全加固：模型拿 `readFile` 读一个
-   200KB 的 `.env` / `*.pem` 会整块进上下文（白烧轮次 + 密钥进对话记录），这条路径**又长又静默**，
-   所以值得用一行名单挡掉。而 `shell` 的输出本来就有 32KB 上限 + 退出码 + 命令文本落 `tool_calls`，
-   是**短且可审计**的路径。两者不对称不是因为漏了一半，是因为它们防的是两件不同的事。
-3. **真正的安全加固不在这里**：容器隔离 / 不 publish 端口 / 单 FDE 网络 / LLM 唯一出口 / env 无平台凭据
-   （`ERIX_STATION_TOKEN` 由 agentd 剔除）。问「FDE 能不能拿到自己的 `.env`」——能，而且应当能；
-   问「平台的密钥会不会从这儿泄」——不从这里泄（worker 不持平台凭据）。
+1. **The root of the asymmetry is invariant 1** ("the container is the trust boundary", AGENTS.md §2). Anything in the FDE container that can run `cat` can already run
+   `grep` / `python -c` / `xxd`; blocking one file name inside `shell` would mean parsing the command line (`cat .env`, `cat <.env`,
+   `less .env`, `tar cf - . | …`); that is a command-semantics interpreter, not a boundary. What #249 refused back then was exactly this kind of
+   "gating heuristically on command content".
+2. **Its remit is "keeping sensitive content from being deliberately read into the transcript / context"**, not security hardening: when the model uses `readFile` on a
+   200KB `.env` / `*.pem`, the whole block enters the context (turns burned in vain + keys entering the conversation record); that path is **long and silent**,
+   so it is worth blocking with a one-line list. `shell` output, by contrast, already has a 32KB cap + an exit code + the command text landing in `tool_calls`, it is a
+   **short and auditable** path. The two are asymmetric not because half of it was missed, but because they guard two different things.
+3. **The real security hardening is not here**: container isolation / no published ports / a single FDE network / the LLM's sole egress / no platform credentials in env
+   (`ERIX_STATION_TOKEN` is stripped by agentd). Ask "can the FDE get hold of its own `.env`" — yes, and it should;
+   ask "will the platform's keys leak from here" — they do not leak from here (the worker holds no platform credentials).
 
-**口径范围**：遮蔽集合只针对**项目目录以内**（`.env*` / `.git/config` / `.npmrc` / `*.pem` / `id_*`）。
-FDE home 下的 `~/.ssh`、`~/.git-credentials`、`~/.erix/*` 本来就在 jail 根之外（文件工具一直读不到，
-只有 shell 能读，见 §6.3-3 与 #259）——那是**已有的边界**，不是「遮蔽漏了家目录」。
+**Scope of the policy**: the masked set targets only paths **inside the project directory** (`.env*` / `.git/config` / `.npmrc` / `*.pem` / `id_*`).
+`~/.ssh`, `~/.git-credentials`, `~/.erix/*` under the FDE home were already outside the jail root to begin with (the file tools have never been able to read them,
+only shell can read them, see §6.3-3 and #259) — that is **an existing boundary**, not "masking missed the home directory".
 
-**已知代价（刻意的误伤，出口都是「多绕一步 shell」而不是死路）**：签入仓库的 `.env.example` /
-`.env.sample` 模板同样被 `.env*` 命中；`id_mapping.csv` 这类普通名字被 `id_*` 命中；测试用的 `*.pem`
-夹具同样读不到。`SYSTEM_PROMPT` 已给出口（「被宿主边界拒绝」时不要原路径重试，用 shell 定点看那一个
-文件）。名单单一真相 = `STATION_MASKED_PATHS`（改口径只改那一处，`runner/worker.js` 不另拄一份）。
+**Known cost (deliberate over-masking, and the exit is always "detour one step through shell", never a dead end)**: the checked-in `.env.example` /
+`.env.sample` templates are hit by `.env*` just the same; ordinary names like `id_mapping.csv` are hit by `id_*`; test `*.pem`
+fixtures are equally unreadable. `SYSTEM_PROMPT` already gives an exit (when it says "rejected by the host boundary", do not retry the original path; use shell to look at that one
+file in a pinpoint way). The single source of truth of the list = `STATION_MASKED_PATHS` (to change the policy, change only that one place; `runner/worker.js` does not keep a second copy).
 
-**无 jail 的装配路径上，glob 遮蔽的 symlink 双向检查会退化成单向（生产不走这条路）**：遮蔽的双向 fail-closed
-只存在于 **jail 那一层**——`createJail.assertReadable` 拿的是**两个不同的值**（词法 `path.resolve(root, value)`
-与 `realpathWithMissing` 的结果）分别比一次。而**装配层自己那道**（`runner/lib/file-tools.js` 的 `withinMasked`，
-现 `:350`；二次审计当时记的是 `:346`，行号已因注记位移）把上游给的**同一个** `target` 同时当词法路径与
-realpath 结果交进去⇒ 只剩一种拼写在比。后果：**没有 jail 时**，「普通名字指向被遮名」这一面会漏（实测：
-`createStationFileTools({ cwd, maskedPaths: STATION_MASKED_PATHS })` 不供 jail，`alias.txt -> .env` 用 `readFile`
-直接拿到 `1: SECRET`；同一装配补上 jail 后回 `错误：…被宿主边界拒绝`）。反方向（`.env` 被改成了软链）
-不退化，段名还像密钥。**生产不走这条路**：`runner/worker.js:559-560` 同时给 `createJail` 与
-`createStationFileTools` 供了名单，两个方向都在 jail 里兜住（用例：`masked-paths.test.js` 的
-「symlink 两个方向都 fail-closed」与「cwd 写成目录的符号链接」两条）。另一面已登记的同型边界：
-无 jail + `cwd` 是目录软链时，**前缀**条目会因 realpath 根与 target 拼写不同而 miss（同一根源）。
-**处置：登记为事实，不为此改装配语义、不加参数**（装配层的 `maskedPaths` 本就是给「无 jail /
-jail 根 ≠ cwd」的调用方兜底的附加闸，不是安全边界；见 §6.3-3）。
+**On assembly paths with no jail, the symlink two-way check of glob masking degrades to one-way (production does not take this path)**: the two-way fail-closed of masking
+exists only at **the jail layer** — `createJail.assertReadable` takes **two different values** (the lexical `path.resolve(root, value)`
+and the result of `realpathWithMissing`) and compares each of them once. But **the assembly layer's own gate** (`withinMasked` in `runner/lib/file-tools.js`,
+now `:350`; the second audit recorded `:346` at the time, the line number has shifted because of annotations) hands the **same** `target` given by upstream in as both the lexical path and
+realpath result as well ⇒ only one spelling is being compared. Consequence: **without a jail**, the side of "an ordinary name pointing at a masked name" leaks (measured:
+`createStationFileTools({ cwd, maskedPaths: STATION_MASKED_PATHS })` with no jail supplied, `alias.txt -> .env` uses `readFile` to
+fetch `1: SECRET` directly; once the same assembly is given a jail it returns `错误：…被宿主边界拒绝` — verbatim program output — instead. The reverse direction (`.env` itself turned into a symlink)
+does not degrade, and the path segment still looks like a secret. **Production does not take this path**: `runner/worker.js:559-560` feeds the list to both `createJail` and
+`createStationFileTools`, so both directions are caught inside the jail (cases: the two entries in `masked-paths.test.js`
+named "both symlink directions fail closed" and "cwd written as a symlink to a directory"). The homologous boundary already registered on the other side:
+with no jail + `cwd` being a directory symlink, **prefix** entries miss because the realpath root and the target are spelled differently (same root cause).
+**Disposition: registered as a fact; we do not change assembly semantics for it and we add no parameter** (the assembly layer's `maskedPaths` is, to begin with, an extra gate backing up callers in the situation "no jail /
+jail root ≠ cwd"; it is not a security boundary (see §6.3-3).
 
-**不许当 bug 修的那三条**（`masked-paths.test.js` 里各带一条变异自证）：① 项目根的 `.env` 用 `readFile`
-拿不到，且错误点名被拒路径（jail 层直接抛 `JailError path_masked`）；② 同目录普通文件照读（防「把
-遮蔽改成默认拒绝」）；③ `shell` 里 `cat .env` **仍能读到全文**——红了就说明有人试图去「兼容」shell。
+**The three things that must not be fixed as bugs** (each carries its own mutation self-proof in `masked-paths.test.js`): ① the project root's `.env` is unreachable via `readFile`
+and the error names the rejected path (the jail layer throws `JailError path_masked` directly); ② an ordinary file in the same directory is still read as usual (guarding against "turning masking
+into deny-by-default"); ③ `cat .env` inside `shell` **still reads the whole file** — a red test there means someone tried to "make shell compatible".
 
 ---
 
-## 附录：关键上游事实速查（erix-agent v0.3.5 实测）
+## Appendix: quick reference of key upstream facts (measured on erix-agent v0.3.5)
 
-| 事实 | 位置 |
+| Fact | Location |
 |---|---|
-| `LoopEvent` typedef（8 类 union） | `src/loop.js:532-543`（union 在 :533） |
+| `LoopEvent` typedef (8-kind union) | `src/loop.js:532-543` (the union is at :533) |
 | `JudgeEvent` typedef | `src/loop.js:545-552` |
-| `runToolLoop` 参数 typedef | `src/loop.js:562-617` |
-| 返回值 typedef（`termination` union 在 :622） | `src/loop.js:618-626` |
-| abort → `termination.reason="aborted"` 映射（`fail()`） | `src/loop.js:712-717` |
-| `emitEvent` 同步 void（`onEvent?.(event)`） | `src/loop.js:1124-1126` |
-| resume 去重（`executedToolIds` / `checkpointResults`） | `src/loop.js:1179-1180` |
-| checkpoint 成对判定（`hasCheckpointStore`） | `src/loop.js:1181-1184` |
-| fail-closed 抛 `checkpoint_failed`（工具执行前/后） | `src/loop.js:1249-1255` / `:1317-1322` |
-| `TranscriptStore` 接口 typedef（6 方法） | `src/store/file.js:186-194` |
-| dedupKey → recordKey / 追加前去重 | `src/store/file.js:51-56` / `:167` |
-| checkpoint 覆盖写（tmp+rename）；`appendCheckpoint` = `saveCheckpoint` 别名 | `src/store/file.js:279-297` |
-| 公共导出清单（runToolLoop / providers / store / config / 压缩 / judge） | `src/index.js` |
-| tools 子路径导出（jail / file-tools / registry / providers / recall） | `src/tools/index.js:1-9` |
-| package exports（`.` / `./tools` / `./contract-tests`） | `package.json:23-27` |
-| 会话管理/skills/MCP 为永久非目标 | `docs/requirements.md` §2「非目标（永远不做）」 |
-| 宿主升级注意（fail-closed / 显式 task / adapter 包重试 / judge 默认） | `docs/host-upgrade-guide-v030.md` §0 / §1 |
+| `runToolLoop` parameter typedef | `src/loop.js:562-617` |
+| return-value typedef (`termination` union at :622) | `src/loop.js:618-626` |
+| abort → `termination.reason="aborted"` mapping (`fail()`) | `src/loop.js:712-717` |
+| `emitEvent` synchronous void (`onEvent?.(event)`) | `src/loop.js:1124-1126` |
+| resume dedup (`executedToolIds` / `checkpointResults`) | `src/loop.js:1179-1180` |
+| checkpoint pairing check (`hasCheckpointStore`) | `src/loop.js:1181-1184` |
+| fail-closed throwing `checkpoint_failed` (before / after tool execution) | `src/loop.js:1249-1255` / `:1317-1322` |
+| `TranscriptStore` interface typedef (6 methods) | `src/store/file.js:186-194` |
+| dedupKey → recordKey / dedup before append | `src/store/file.js:51-56` / `:167` |
+| checkpoint overwrite write (tmp+rename); `appendCheckpoint` = alias of `saveCheckpoint` | `src/store/file.js:279-297` |
+| public export list (runToolLoop / providers / store / config / compaction / judge) | `src/index.js` |
+| tools subpath exports (jail / file-tools / registry / providers / recall) | `src/tools/index.js:1-9` |
+| package exports (`.` / `./tools` / `./contract-tests`) | `package.json:23-27` |
+| session management / skills / MCP are permanent non-goals | `docs/requirements.md` §2 "non-goals (never done)" |
+| host upgrade notes (fail-closed / explicit task / adapter-package retries / judge default) | `docs/host-upgrade-guide-v030.md` §0 / §1 |

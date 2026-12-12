@@ -16,6 +16,10 @@ export interface MyQuota {
   spend: number | null;
   remaining: number | null;
   spend_scope: 'period' | 'lifetime' | null;
+  /** #1092：当前主模型名 = `fde_llm_bindings.main_model_name`（与会话详情 DTO 的 `model` **同一份真相源**，
+   *  只是搭 quota 的便车带出，好让无会话时顶栏也能显示）。**可空**：旧后端不带该键 / `no_binding` ⇒
+   *  `undefined`|`null` ⇒ 不显示，**不拿空串/占位值补**。刷新时机与会话 DTO 不同（quota 走后端 30s 缓存）。 */
+  model?: string | null;
 }
 
 /** `GET /api/me/llm-usage` 的日聚合行（形状逐字同 §4.10 usage）。 */

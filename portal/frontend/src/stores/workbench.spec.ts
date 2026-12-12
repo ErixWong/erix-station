@@ -1440,6 +1440,50 @@ describe('issue #189：折叠段 folded 字段与原文懒加载', () => {
     expect(store.sessionCompaction).toBeNull();
   });
 
+  // #1081：会话级模型名（顶标徽标的唯一真相源）与 sessionCompaction 同属会话级状态，
+  // 复位点必须逐处对齐——这里钉 resetSessionView 那一处（selectDir / resetForUserSwitch 同口径）。
+  it('#1081 sessionModel：详情 model 进 store；离开会话（resetSessionView）当场清空，不得串会话残留', async () => {
+    mockFetch((url) => {
+      if (url.includes('/events/history')) return { status: 200, body: { events: [], next_cursor: null } };
+      if (url.includes('/api/sessions/s1')) {
+        return { status: 200, body: { session: { id: 's1', active_run_id: null, model: 'deepseek-flash' }, messages: [], last_seq: 0 } };
+      }
+      return { status: 200, body: { items: [] } };
+    });
+    const store = useWorkbenchStore();
+    await store.openSession('s1');
+    expect(store.sessionModel).toBe('deepseek-flash');
+    store.resetSessionView();
+    expect(store.sessionModel).toBeNull();
+  });
+
+  // #1081 评审补漏：`sessionId.value = null` 有四处（selectDir / createDir 的目录切换 / resetSessionView /
+  // resetForUserSwitch），模型名必须**逐处**跟着清——createDir 那一处最初被漏掉（新建目录后旧会话的
+  // 绑定名会留在顶标上）。这里钉 createDir 路径。
+  it('#1081 sessionModel：createDir 的目录切换也清空（四处复位点逐处对齐）', async () => {
+    mockFetch((url, init) => {
+      if (url.includes('/events/history')) return { status: 200, body: { events: [], next_cursor: null } };
+      if (url.includes('/api/sessions/s1')) {
+        return { status: 200, body: { session: { id: 's1', active_run_id: null, model: 'deepseek-flash' }, messages: [], last_seq: 0 } };
+      }
+      if (url.startsWith('/api/sessions') && init?.method === 'POST') {
+        return { status: 201, body: { session: { id: 's9', active_run_id: null, model: 'deepseek-flash' } } };
+      }
+      return { status: 200, body: { items: [] } };
+    });
+    const store = useWorkbenchStore();
+    await store.openSession('s1');
+    expect(store.sessionModel, '前置自检：model 已进 store').toBe('deepseek-flash');
+    await store.createDir('newproj');
+    // 钉住「真的发过 POST /api/sessions」：桩的默认返回值也是成功形状，不 assert 的话
+    // 将来路由/方法改了（不再 POST 或不走 /api/sessions）会假绿。
+    const posted = vi.mocked(fetch).mock.calls.some(
+      ([u, init]) => String(u).startsWith('/api/sessions') && (init as RequestInit | undefined)?.method === 'POST',
+    );
+    expect(posted, 'createDir 期间必须真的发过一次 POST /api/sessions').toBe(true);
+    expect(store.sessionModel, '新建目录切走后不得残留上一个会话的绑定名').toBeNull();
+  });
+
   // #816 第③步：折叠索引的 store 接线（与上面 #451 同一形状，但**空态不同**：无折叠是 `[]` 而不是 null）。
   it('#816 sessionFolds：详情 DTO 的 folds 进 store并派生 latestFold/foldedThroughRound；无折叠=[]；脏项丢；离开会话清空', async () => {
     let folds: unknown = [
@@ -2623,6 +2667,27 @@ describe('#428 换账号复位（claimOwnership / resetForUserSwitch）', () => 
     expect(store.olderMessagesCursor).toBeNull();
     expect(store.es.toolCards.size).toBe(0);
     expect(connection.closed).toBe(true); // 连接本身必须断：否则带着 A 的会话继续收帧
+  });
+
+  it('#1081 sessionModel：换账号复位当场清空——不得把上一个账号的绑定名留给新账号（最严重那条）', async () => {
+    mockFetch((url) => {
+      if (url.startsWith('/api/dirs')) {
+        return { status: 200, body: { dirs: [{ name: 'alpha', cwd: '~/projects/alpha', running_count: 0, queued_count: 0 }] } };
+      }
+      if (url.includes('/events/history')) return { status: 200, body: { events: [], next_cursor: null } };
+      if (url.includes('/api/sessions/s1')) {
+        return { status: 200, body: { session: { id: 's1', active_run_id: null, model: '上一个账号的模型名' }, messages: [], last_seq: 0 } };
+      }
+      return { status: 200, body: { items: [] } };
+    });
+    const store = useWorkbenchStore();
+    store.claimOwnership('u1');
+    await store.initWorkspace();
+    await store.openSession('s1');
+    expect(store.sessionId).toBe('s1');
+    expect(store.sessionModel, '前置自检：A 的会话 model 已进 store').toBe('上一个账号的模型名');
+    store.resetForUserSwitch();
+    expect(store.sessionModel, '换账号后徽标不得显示上一个账号的模型名').toBeNull();
   });
 
   it('旁路面（#431 对账补钉）：动量状态机与工具卡片展开记忆（**模块级 Set**，最容易漏的一类）', async () => {

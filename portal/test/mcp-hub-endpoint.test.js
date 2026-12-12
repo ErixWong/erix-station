@@ -715,3 +715,38 @@ test('#981②评审 market 更新：失效必须排在写审计之前（审计�
   assert.ok(iInvalidate > 0 && iAudit > 0 && iInvalidate < iAudit,
     `失效必须在写审计之前（iInvalidate=${iInvalidate} iAudit=${iAudit}）`);
 });
+
+// ---------------------------------------------------------------------------
+// #1031 收尾卫生：错误码 → HTTP 状态的那张表是对象字面量，而 `code` 来自 hub 响应（可以是任意串）。
+// 旧写法 `HTTP_STATUS_FOR_HUB_ERROR[code] ?? 502` 在 `code='constructor'` 时命中的是
+// `Object.prototype.constructor`（一个函数）⇒ 发给客户端的**状态码会是个函数**。现在走
+// `ownValue`（见 `dict.js#ownValue`）：表外的码一律 502。
+// ---------------------------------------------------------------------------
+test('EP-17 hub 返回的错误码是 `Object.prototype` 上的名字 ⇒ 状态仍落回 502（不是函数）', async () => {
+  const { pool, token } = makePool({ items: [mcpItem({ manifest: { transport: 'stdio', command: process.execPath, args: [] } })] });
+  const dirty = ['constructor', 'toString', '__proto__', 'hasOwnProperty'];
+  let i = 0;
+  const fakeHub = {
+    callTool: async () => { const e = new Error('脏码'); e.code = dirty[i]; throw e; },
+    listTools: async () => ({ tools: [] }),
+    health: () => ({ state: 'ready' }),
+    shutdown: async () => {},
+  };
+  const staticDir = mkTmp('static');
+  const server = createServer({ pool, mcpHub: fakeHub, config: { ...BASE_CONFIG, cookie: cookieSettings('dev-mcp-hub', 600), staticDir }, log: { warn() {}, info() {}, error() {}, debug() {} } });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const base2 = `http://127.0.0.1:${server.address().port}`;
+  cleanups.push(async () => { server.closeAllConnections?.(); await new Promise((r) => server.close(r)); });
+
+  for (const code of dirty) {
+    i = dirty.indexOf(code);
+    const res = await fetch(`${base2}/api/internal/mcp/hub/call`, {
+      method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ slug: 'acme-search', tool: 'echo', args: {} }),
+    });
+    // 状态码必须是数字 502（旧写法下这里会是一个函数 ⇒ 直接报错或发出脏状态）。
+    assert.equal(res.status, 502, `code=${code} 应落回 502，实为 ${String(res.status)}`);
+    assert.match(String(res.status), /^\d+$/, `状态码不能是函数源码（code=${code}）`);
+    assert.deepEqual(await res.json(), { ok: false, error: { code } }, '响应仍只给错误码');
+  }
+});

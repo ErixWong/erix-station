@@ -85,7 +85,13 @@ export function terminationReasonOf(termination) {
 export function normalizeChildTermination(termination) {
   const reason = terminationReasonOf(termination);
   if (reason === undefined) return undefined;
-  return DELEGATE_REASON_NORMALIZATIONS[reason] ?? reason;
+  // 只认自有属性：`reason` 是运行时字符串，未知值要**原样透传**；直接 `??` 会在 `'constructor'`
+  // 上取到继承函数并把它当 reason 返回。
+  // ⚠ 这里**不** import `portal/src/dict.js#ownValue`：`runner/` 是独立包、单独进容器镜像，
+  //   生产代码从不跨包 import portal（只有测试会）。纪律同源，实现各留一份。
+  return Object.hasOwn(DELEGATE_REASON_NORMALIZATIONS, reason)
+    ? DELEGATE_REASON_NORMALIZATIONS[reason]
+    : reason;
 }
 
 /**

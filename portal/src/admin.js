@@ -1086,24 +1086,47 @@ export async function deleteUser(pool, { actorId, userId, config, log = console 
  * #255：同时置 `must_change_password = true`——管理员重置的口令是「管理员选一个、转告本人」的，
  * 不经过本人之手 ⇒ 重置后仍欠一次改密（清旗标的唯一出口是 `POST /api/me/password`，portal.md §2.6a）。
  * 对照：同文件的 `enrollUserTotp`/`resetUserTotp` 不动口令 ⇒ 不置旗标。
+ *
+ * #1087 阻断项 #2：**本函数此前不 bump `auth_epoch`、也不作废 `login_pending`**（只有 `password-reset.js` 会）。
+ * 典型事故：账号被盗 → 管理员重设口令 → 攻击者手上那枚**尚未完成二因素**的 pending 照样能换出会话；
+ * 而旧版只改哈希 ⇒ 即使它正卡在「pending 已消费、会话未建」的窗口里，那条条件 INSERT 也照插。
+ * ⇒ 现在走共用函数 `auth.bumpAuthEpoch`（同事务）：bump 作废旧凭据证明 + 作废全部未消费 pending。
+ * 因为 bump 需要 client（与换口令同事务），原先那条单语句 CTE 改成显式事务；错误码与响应形状逐字不变。
  */
 export async function resetUserPassword(pool, userId, password, { actorId = null, limits = {} } = {}) {
   validatePassword(password, limits);
   const existing = await pool.query(`SELECT id, login FROM users WHERE id = $1`, [userId]);
   if (!existing.rows[0]) throw new AdminError('not_found', '用户不存在', { en: 'user does not exist', httpStatus: 404 });
   const passwordHash = await auth.hashPassword(password);
-  const result = await pool.query(
-    `WITH target AS (
-       UPDATE users SET password_hash = $2, must_change_password = true WHERE id = $1 RETURNING id, login
-     ), revoked AS (
-       UPDATE login_sessions SET revoked_at = now()
-        WHERE user_id = (SELECT id FROM target) AND revoked_at IS NULL
-        RETURNING id
-     )
-     SELECT id, login FROM target`,
-    [userId, passwordHash],
-  );
-  if (!result.rows[0]) throw new AdminError('not_found', '用户不存在', { en: 'user does not exist', httpStatus: 404 });
+  const now = new Date();
+  const client = await pool.connect();
+  let result;
+  try {
+    await client.query('BEGIN');
+    // ① 换哈希 + 置首登改密旗标。
+    result = await client.query(
+      `UPDATE users SET password_hash = $2, must_change_password = true WHERE id = $1 RETURNING id, login`,
+      [userId, passwordHash],
+    );
+    if (!result.rows[0]) {
+      await client.query('ROLLBACK');
+      throw new AdminError('not_found', '用户不存在', { en: 'user does not exist', httpStatus: 404 });
+    }
+    // ② #1087：bump 认证版本号 + 作废未消费的待决登录（同事务，两件事要么都成立）。
+    await auth.bumpAuthEpoch(client, userId, { now });
+    // ③ 全量吊销现存会话（旧口令登进来的副本必须当场失效；留任何一条都等于没重置）。
+    await client.query(
+      `UPDATE login_sessions SET revoked_at = now()
+        WHERE user_id = $1 AND revoked_at IS NULL`,
+      [userId],
+    );
+    await client.query('COMMIT');
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw err;
+  } finally {
+    client.release?.();
+  }
   await recordAdminAudit(pool, actorId, 'admin.user_password_reset', result.rows[0].login);
   return { ok: true };
 }
@@ -1116,6 +1139,11 @@ export async function resetUserPassword(pool, userId, password, { actorId = null
  *      管理员那条是全量吊销，本端点照抄会把人当场踢下线，「改完密又要重新登录」= 体感改密失败，
  *      而受限会话门此时已经放行（旗标刚清），用户只会看到「登录又过期了」；
  *   ③ 成功后清 `must_change_password=false`（这就是改密屏的出口）。
+ *
+ * #1087 阻断项 #2：自助改密也是一次**口令变更** ⇒ 与管理员重置同口径走 `auth.bumpAuthEpoch`（bump 版本号
+ * + 作废未消费 pending，挡住「攻击者手上未完成的半程登录」）。它与管理员那条的唯一差别就在**当前会话**：
+ * bump 会把所有旧会话（含当前这枚）作废，所以同事务里把当前会话行的 `auth_epoch` 刷到新值（= 随新 epoch
+ * 重签），② 的「保留当前会话」才能在新读取闸下仍然成立（portal.md §2.6a）。
  *
  * 错误码复用（**不新造**）：
  *   - 当前口令不对 → `invalid_credentials` + 401，与登录失败同一个码：语义完全相同
@@ -1138,7 +1166,7 @@ export async function changeOwnPassword(pool, userId, currentPassword, newPasswo
   validatePassword(newPassword, limits, { field: 'new_password' });
   if (!currentSessionId) {
     // 没有会话 id 就没法「保留当前会话」——宁可不改，也不要退化成把人踢下线。
-    throw new AdminError('unauthorized', 'unauthorized', { httpStatus: 401 });
+    throw new AdminError('unauthorized', '未认证', { httpStatus: 401, en: 'unauthorized' });
   }
   const existing = await pool.query(
     `SELECT id, login, password_hash, auth_source FROM users WHERE id = $1 AND status = 'active'`,
@@ -1173,24 +1201,51 @@ export async function changeOwnPassword(pool, userId, currentPassword, newPasswo
     throw new AdminError('validation_failed', '新口令不得与当前口令相同', { en: 'the new password must not be the same as the current password', details: { field: 'new_password' } });
   }
   const passwordHash = await auth.hashPassword(newPassword);
-  // 单语句（CTE）⇒ 「换哈希 + 清旗标 + 吊销其它会话」原子完成，不存在「哈希已换但会话没吊销」的中间态。
-  const result = await pool.query(
-    `WITH target AS (
-       UPDATE users SET password_hash = $2, must_change_password = false WHERE id = $1 RETURNING id, login
-     ), revoked AS (
-       UPDATE login_sessions SET revoked_at = now()
-        WHERE user_id = (SELECT id FROM target)
+  // #1087：**一个事务**里办完四件事（原单语句 CTE 不够用：bump 要单独一条语句，那就必须靠事务保原子）：
+  //   ① 换哈希 + 清旗标 → ② bump `auth_epoch` 并作废未消费 pending（`auth.bumpAuthEpoch`，阻断项 #2）
+  //   → ③ 吊销该用户**其它**会话（`id <> 当前会话`，§2.6a 的「保留当前会话」）
+  //   → ④ 把**当前这枚会话**的 `auth_epoch` 刷到新值。
+  //
+  // ⚠ ④ 是「改完密自己不被踢」的唯一保障：bump 之后当前会话行还带着旧 epoch，而 `findSessionUser` 现在会
+  //   比 `s.auth_epoch = u.auth_epoch`（#3 的读取时兜底闸）——不刷这一笔，用户自己马上 401，§2.6a 就形同虚设。
+  //   所以自助改密的语义是「**当前会话随新 epoch 重签**（同一枚 token，版本号跟上），其它会话一律吊销」。
+  const client = await pool.connect();
+  const now = new Date();
+  let updated;
+  let sessionsRevoked = 0;
+  try {
+    await client.query('BEGIN');
+    updated = await client.query(
+      `UPDATE users SET password_hash = $2, must_change_password = false WHERE id = $1 RETURNING id, login`,
+      [userId, passwordHash],
+    );
+    if (!updated.rows[0]) {
+      await client.query('ROLLBACK');
+      throw new AdminError('unauthorized', '未认证', { httpStatus: 401, en: 'unauthorized' });
+    }
+    const newAuthEpoch = await auth.bumpAuthEpoch(client, userId, { now });
+    const revoked = await client.query(
+      `UPDATE login_sessions SET revoked_at = now()
+        WHERE user_id = $1
           AND revoked_at IS NULL
-          AND id <> $3
-        RETURNING id
-     )
-     SELECT id, login, (SELECT count(*) FROM revoked) AS revoked_sessions FROM target`,
-    [userId, passwordHash, currentSessionId],
-  );
-  if (!result.rows[0]) throw new AdminError('unauthorized', 'unauthorized', { httpStatus: 401 });
-  const sessionsRevoked = Number(result.rows[0].revoked_sessions ?? 0);
-  await recordAdminAudit(pool, userId, 'user.password_changed', result.rows[0].login, {
-    login: result.rows[0].login, self_service: true, sessions_revoked: sessionsRevoked,
+          AND id <> $2`,
+      [userId, currentSessionId],
+    );
+    sessionsRevoked = revoked.rowCount ?? revoked.rows?.length ?? 0;
+    await client.query(
+      `UPDATE login_sessions SET auth_epoch = $2
+        WHERE id = $1 AND revoked_at IS NULL`,
+      [currentSessionId, newAuthEpoch ?? 0],
+    );
+    await client.query('COMMIT');
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw err;
+  } finally {
+    client.release?.();
+  }
+  await recordAdminAudit(pool, userId, 'user.password_changed', updated.rows[0].login, {
+    login: updated.rows[0].login, self_service: true, sessions_revoked: sessionsRevoked,
   });
   return { ok: true, password_change_required: false, sessions_revoked: sessionsRevoked };
 }

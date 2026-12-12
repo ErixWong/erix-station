@@ -9,6 +9,7 @@ import net from 'node:net';
 import fs from 'node:fs';
 import path from 'node:path';
 import { URL } from 'node:url';
+import { ownValue } from './dict.js'; // 查表只认自有属性（见 `dict.js#ownValue`）
 import * as auth from './auth.js';
 import * as migrate from './migrate.js';
 import * as projects from './projects.js';
@@ -51,6 +52,8 @@ import * as uploadSettings from './upload-settings.js'; // #485 片 A：单文�
 import * as runtimeSettings from './runtime-settings.js'; // #677 P2a：会话 TTL 进管理台（DB > env > 默认，热读）
 import * as secrets from './secrets.js';   // #608：配置槽值的形态校验（只写不读）
 import * as loginEmailCode from './login-email-code.js'; // #449：登录第二因素「邮箱验证码」
+import * as passwordReset from './password-reset.js'; // #1034：自助重设口令（忘记口令）的码与事务（本文件只管 HTTP 与发信）
+import { passwordResetCodeMessage } from './mail-templates.js'; // #1034：重设口令验证码邮件（第三套单语模板，与登录码/测试信同口径）
 import * as apiTokens from './api-tokens.js'; // #736：API 令牌（Bearer 认证缝 + 管理台签发/吊销）
 import * as tlsCert from './tls-cert.js'; // #456：管理台证书生命周期（上传/校验/回滚）
 import * as delegation from './delegation.js'; // 子 run（delegation）读侧：名册 + 账本两个只读端点
@@ -63,7 +66,9 @@ import * as mcpCreds from './mcp-credentials.js'; // #946 阶段 3a：平台常�
 import { metricsApiPayload } from './system-metrics.js'; // #650：管理台系统监控（响应本体在那个模块，本文件只做匹配+递旋钮）
 // #946 3c：能力调用的进程内计数器（只计数，不往本文件加形状；读数经 `system-metrics.js` 的 `capabilities` 字段下发）
 import { incCapabilityCall, incPolicyDenied } from './capability-metrics.js';
-import { resolveRequestLocale } from './locale.js'; // #803 S1：请求语言谈判（错误文案 + 运行时设置 label/hint 共用，纯函数零依赖）
+// #803 S1：请求语言谈判（错误文案 + 运行时设置 label/hint 共用，纯函数零依赖）。
+// #1031 第 1 片：`resolveMailLocale`（发信只发单语：账号 locale 优先，NULL 才谈判请求）+ `DEFAULT_LOCALE`（模板表落回键）。
+import { DEFAULT_LOCALE, resolveMailLocale, resolveRequestLocale } from './locale.js';
 import { normalizeUserLocale, setUserLocale } from './db.js'; // #828 P1：账号级语言偏好的写侧归一化 + 写库
 import { enqueueMaterializeChange } from './outbox.js'; // #1008：语言变了要按新语言重物化该工位的 `~/AGENTS.md`
 
@@ -125,6 +130,11 @@ class HttpError extends Error {
   }
 }
 
+/** 405 的单一出口（#1031：文案双语；约 60 处调用点手抄同一个串，收在一处）。 */
+function methodNotAllowed() {
+  return new HttpError(405, 'method_not_allowed', '请求方法不被允许', { en: 'method not allowed' });
+}
+
 function sendJson(res, status, body, extraHeaders = {}) {
   const payload = JSON.stringify(body);
   res.writeHead(status, {
@@ -151,6 +161,21 @@ function errorBody(code, message, retryable = false, details) {
 function pickMessage(err, locale) {
   if (locale === 'en' && typeof err?.en === 'string' && err.en !== '') return err.en;
   return err.message;
+}
+
+/**
+ * 预览 host 的 deny 文案（#1031）：`preview.js#deny()` 返回的是**普通对象**（不是 Error），
+ * 而它的结果由 `handleForwardAuth` 用 `errorBody(code, message)` **直写**进响应——那条路不经
+ * `pickMessage`，所以语言选择必须在这里显式做一次。形状与 `pickMessage` 同口径：
+ * `locale === 'en'` 且有 `en` 对就出英文，否则出中文 `message`。
+ *
+ * ⚠ 依赖 `routes.js` 的 `authRequestHeaders` 白名单：auth 子请求只拿得到白名单里的头。
+ *   `Cookie`（带 `locale`）与 `Accept-Language` 都在列，否则本函数会恒落回中文。
+ */
+function denyMessage(result, req) {
+  const locale = resolveRequestLocale(req);
+  if (locale === 'en' && typeof result?.en === 'string' && result.en !== '') return result.en;
+  return result?.message;
 }
 
 function getCookie(req, name) {
@@ -776,7 +801,7 @@ function readJsonBody(req, limit = DEFAULT_JSON_BODY_LIMIT) {
     if (contentLength) {
       const n = Number(contentLength);
       if (Number.isFinite(n) && n > limit) {
-        reject(new HttpError(413, 'payload_too_large', 'request body too large', { details: { max_bytes: limit } }));
+        reject(new HttpError(413, 'payload_too_large', '请求体过大', { details: { max_bytes: limit }, en: 'request body too large' }));
         req.resume(); // 排空，配合响应 Connection: close
         return;
       }
@@ -786,7 +811,7 @@ function readJsonBody(req, limit = DEFAULT_JSON_BODY_LIMIT) {
     req.on('data', (c) => {
       size += c.length;
       if (size > limit) {
-        reject(new HttpError(413, 'payload_too_large', 'request body too large', { details: { max_bytes: limit } }));
+        reject(new HttpError(413, 'payload_too_large', '请求体过大', { details: { max_bytes: limit }, en: 'request body too large' }));
         req.removeAllListeners('data');
         req.resume();
         return;
@@ -799,7 +824,7 @@ function readJsonBody(req, limit = DEFAULT_JSON_BODY_LIMIT) {
       try {
         resolve(JSON.parse(raw));
       } catch {
-        reject(new HttpError(400, 'validation_failed', 'invalid JSON body'));
+        reject(new HttpError(400, 'validation_failed', '请求体不是合法 JSON', { en: 'invalid JSON body' }));
       }
     });
     req.on('error', (e) => reject(e));
@@ -813,7 +838,7 @@ function readRawBody(req, limit) {
     if (contentLength) {
       const n = Number(contentLength);
       if (Number.isFinite(n) && n > limit) {
-        reject(new HttpError(413, 'payload_too_large', 'request body too large', { details: { max_bytes: limit } }));
+        reject(new HttpError(413, 'payload_too_large', '请求体过大', { details: { max_bytes: limit }, en: 'request body too large' }));
         req.resume(); // 排空，配合响应 Connection: close
         return;
       }
@@ -823,7 +848,7 @@ function readRawBody(req, limit) {
     req.on('data', (c) => {
       size += c.length;
       if (size > limit) {
-        reject(new HttpError(413, 'payload_too_large', 'request body too large', { details: { max_bytes: limit } }));
+        reject(new HttpError(413, 'payload_too_large', '请求体过大', { details: { max_bytes: limit }, en: 'request body too large' }));
         req.removeAllListeners('data');
         req.resume();
         return;
@@ -942,6 +967,36 @@ export function createServer({
     blockMs: config.emailSendRateLimit?.blockMs ?? 15 * 60 * 1000,
     maxEntries: config.emailSendRateLimit?.maxEntries ?? config.loginRateLimit?.maxEntries ?? 10000,
   });
+  // #1034：自助重设口令的三道闸。**必须是新闸，绝不复用上面那把 `emailSendLimiter`**：
+  //   复用等于把两个功能的配额焊在一起——有人刷重设页就把同一 IP 的**登录**发信额度吃光，
+  //   正常用户连登录验证码都收不到（症状出现在另一个功能上，最难查的那种）。
+  //   冷却 60s：`maxFailures: 1` + `blockMs: 冷却` ⇒ 「这一分钟内已经发过」（限流器只有 `recordFailure`
+  //   一个计数入口，所以「1 次就封」就是「冷却期内不再发」）；
+  //   每日上限：`maxFailures: 上限` + `blockMs: 窗口` ⇒ 用完就封到窗口结束（= 名副其实的一日上限）。
+  //   两个数**照 `emailCodePolicy` 的口径取**（`passwordResetPolicy` 的缺省值直接读 `config.loginEmailCode`，
+  //   两把闸同源，不会一边收紧另一边忘了）。
+  const passwordResetPolicy = passwordReset.passwordResetPolicy(config);
+  const passwordResetSendCooldownLimiter = createRateLimiter({
+    maxFailures: config.passwordResetSendRateLimit?.cooldownMaxFailures ?? 1,
+    windowMs: passwordResetPolicy.cooldownSeconds * 1000,
+    blockMs: passwordResetPolicy.cooldownSeconds * 1000,
+    maxEntries: config.passwordResetSendRateLimit?.maxEntries ?? config.loginRateLimit?.maxEntries ?? 10000,
+  });
+  const passwordResetSendDailyLimiter = createRateLimiter({
+    maxFailures: config.passwordResetSendRateLimit?.dailyMaxFailures ?? passwordResetPolicy.dailySends,
+    windowMs: passwordResetPolicy.windowSeconds * 1000,
+    blockMs: passwordResetPolicy.windowSeconds * 1000,
+    maxEntries: config.passwordResetSendRateLimit?.maxEntries ?? config.loginRateLimit?.maxEntries ?? 10000,
+  });
+  // 校验侧按 **IP** 计数（防爆破 6 位码）。码自身另有 `attempts/max_attempts`（照 `login_email_codes` 的 5 次）
+  // —— 两道闸各管一头：IP 闸拦「一个来源狂试」，`attempts` 拦「换 IP 轮流试同一枚码」。
+  // 阈值照 `emailCodeRateLimit`（10 次/15 分钟）同量级：一次人手指打错三五次够用，脚本连打才被夹。
+  const passwordResetVerifyLimiter = createRateLimiter({
+    maxFailures: config.passwordResetVerifyRateLimit?.maxFailures ?? 10,
+    windowMs: config.passwordResetVerifyRateLimit?.windowMs ?? 15 * 60 * 1000,
+    blockMs: config.passwordResetVerifyRateLimit?.blockMs ?? 15 * 60 * 1000,
+    maxEntries: config.passwordResetVerifyRateLimit?.maxEntries ?? config.loginRateLimit?.maxEntries ?? 10000,
+  });
   // #449 管理台：**测试发信**按管理员限流（5 次/小时，key `mailtest:<adminId>`）。
   // 语义与 emailSendLimiter 同族（限流器只有 recordFailure 一个计数入口 ⇒ 每次尝试记一次），
   // 但**只在通道确实启用时**才记（未启用的 409 不烧配额，否则「还没配好就先把额度用光」）。
@@ -1031,6 +1086,11 @@ export function createServer({
     mailerProvider: mailProvider, emailCodeLimiter, emailSendLimiter, mailTestLimiter, docker,
     tlsUploadLimiter, tlsVerifyLimiter, tlsInspectLimiter, platformPromptsLimiter,
     authTokenMintLimiter,
+    // #1034：自助重设口令的三道闸（发码冷却 / 发码日上限 / 校验 IP 计数）。
+    passwordResetSendCooldownLimiter, passwordResetSendDailyLimiter, passwordResetVerifyLimiter,
+    // #1034 #2：「响应先走、发信后走」后，在飞的发信任务挂这里；测试用
+    //   `await Promise.all([...server.ctx.passwordResetSends])` 等它落定（不用 sleep 轮询）。
+    passwordResetSends: new Set(),
     // #456：真机校验的注入点（生产 = `tls.connect` + `/proc/net/route`；单测换成假 socket / 假路由表）。
     tlsConnect, tlsRoutePath,
     // #456：最近一次**真机校验**结果（内存态，单实例）。GET 只回缓存，绝不主动连（那是 verify 端点的事）。
@@ -1058,7 +1118,7 @@ export function createServer({
     return lazyDocker;
   };
 
-  return http.createServer(async (req, res) => {
+  const server = http.createServer(async (req, res) => {
     try {
       await route(req, res, ctx);
     } catch (err) {
@@ -1117,7 +1177,9 @@ export function createServer({
         return;
       }
       if (err instanceof LlmGatewayError) {
-        sendJson(res, err.status, errorBody('llm_gateway_error', pickMessage(err, locale)));
+        // issue #1086 必修③：`err.details`（只可能来自上游失败，内容已经过 safeMessage 脱敏）透到
+        // 错误体；`details` 为 undefined 时 `errorBody` 不写这个键 ⇒ 其余抛点的错误体键集合一字不变。
+        sendJson(res, err.status, errorBody('llm_gateway_error', pickMessage(err, locale), false, err.details));
         return;
       }
       if (err instanceof gitCredential.GitCredentialError) {
@@ -1197,6 +1259,10 @@ export function createServer({
       else res.destroy();
     }
   });
+  // 把 ctx 挂到返回的 server 上：供测试拿 `server.ctx.passwordResetSends` 等在飞发信任务（#1034 #2）。
+  //   生产不读这个属性（行为不变）；挂它比改返回值形状（`{server, ctx}`）代价小。
+  server.ctx = ctx;
+  return server;
 }
 
 /**
@@ -1241,7 +1307,7 @@ async function route(req, res, ctx) {
   // POST 等非幂等方法：SPA 页面路由下无意义，按惯例 405（不 302：避免改写非幂等请求的语义）。
   if (pathname === '/admin') {
     if (req.method !== 'GET' && req.method !== 'HEAD') {
-      throw new HttpError(405, 'method_not_allowed', 'method not allowed');
+      throw methodNotAllowed();
     }
     res.writeHead(302, { Location: '/#/admin' });
     res.end();
@@ -1250,7 +1316,7 @@ async function route(req, res, ctx) {
 
   if (pathname === '/healthz' || pathname === '/api/health') {
     if (req.method !== 'GET') {
-      throw new HttpError(405, 'method_not_allowed', 'method not allowed');
+      throw methodNotAllowed();
     }
     const ok = await checkReady(ctx.pool);
     // #515：就绪响应多带一块 `partialBuffer` 观测数字（**additive**，`status` 语义不变、503 形状不变、
@@ -1266,6 +1332,11 @@ async function route(req, res, ctx) {
         ? { status: 'ok', version: healthVersionBlock(), partialBuffer: pb }
         : { status: 'ok', version: healthVersionBlock() });
     }
+    // #1031 第5片：**有意不本地化**——这是机器端点（容器 healthcheck / 编排探针）的例外，
+    //   不是「用户看不到」（评审已核：任何人直接 GET `/api/health`、`/healthz` 都能读到这行英文）。
+    //   判据：`cli.js` 的 healthcheck 只看 HTTP 状态决定退出码，不解析 message；仓库里也没有前端或
+    //   管理台消费并展示它。要让机器探针的输出跟着请求头变语言，只会给「服务到底就绪没」这件事
+    //   加一层无关变量。若哪天有页面展示它，这里就该一并本地化（那时这条豁免作废）。
     return sendJson(res, 503, errorBody('migration_failed', 'not ready'));
   }
 
@@ -1296,7 +1367,15 @@ async function routeApi(req, res, ctx, url) {
     return sendJson(
       res,
       403,
-      errorBody('cross_origin_forbidden', 'cross-origin write request rejected', false, csrf.details),
+      // #1031 第5片：这条是「不经 throw 直写 errorBody」的文案，没有 `err.en` 可挑 ⇒ 就地按请求语言选
+      // （样式照本文件 :1255 / :1375 的既有写法）。`code`、状态码 403、`csrf.details` 与 #241 的 CORS
+      // deny 头全部照旧，只换 message 的语言腿。
+      errorBody(
+        'cross_origin_forbidden',
+        resolveRequestLocale(req) === 'en' ? 'cross-origin write request rejected' : '跨站写请求被拒绝',
+        false,
+        csrf.details,
+      ),
       corsDenyHeaders(req.headers.origin),
     );
   }
@@ -1366,7 +1445,7 @@ async function routeApi(req, res, ctx, url) {
   //（两份列表严格互补，`portal/test/routes.test.js` 用规则求值器钉住「/api/site 命中 admin-auth 而非 deny」）。
   if (pathname === '/api/site') {
     if (req.method !== 'GET') {
-      throw new HttpError(405, 'method_not_allowed', 'method not allowed');
+      throw methodNotAllowed();
     }
     const adminHostname = baseUrlHostname(config.adminPublicBaseUrl);
     if (adminHostname && requestHostname(req) === adminHostname) {
@@ -1382,6 +1461,23 @@ async function routeApi(req, res, ctx, url) {
     });
   }
 
+  // ---- #1034 自助重设口令（忘记口令）：两条公开端点（portal.md §2.3c）----
+  // 与登录族同层（`csrfGateFor` 之后、`logout` 之前），**不需要会话**——调用方正是被锁在门外的人。
+  // 两条都必须防账号枚举：形状/状态码与登录的 `invalid_credentials` 同一条纪律（见各自 handler 头注释）。
+  if (pathname === '/api/auth/password-reset/request') {
+    if (req.method !== 'POST') {
+      throw new HttpError(405, 'method_not_allowed', '请求方法不被允许', { en: 'method not allowed' });
+    }
+    return handlePasswordResetRequest(req, res, ctx);
+  }
+
+  if (pathname === '/api/auth/password-reset/verify') {
+    if (req.method !== 'POST') {
+      throw new HttpError(405, 'method_not_allowed', '请求方法不被允许', { en: 'method not allowed' });
+    }
+    return handlePasswordResetVerify(req, res, ctx);
+  }
+
   if (req.method === 'POST' && pathname === '/api/auth/logout') {
     // #736（设计点 12）：Bearer 令牌不能被「登出」，只能被吊销 ⇒ 400（不带 body 的旧语义不变）。
     if (getBearerToken(req).present) {
@@ -1391,7 +1487,7 @@ async function routeApi(req, res, ctx, url) {
       );
     }
     const token = getCookie(req, config.cookie.name);
-    if (!token) throw new HttpError(401, 'unauthorized', 'unauthorized');
+    if (!token) throw new HttpError(401, 'unauthorized', '未认证', { en: 'unauthorized' });
     await auth.revokeSession(pool, token);
     res.writeHead(204, { 'Set-Cookie': clearCookieHeader(config.cookie) });
     res.end();
@@ -1429,14 +1525,14 @@ async function routeApi(req, res, ctx, url) {
   // ---- #255 自助改密（首登强制改密的唯一出口，portal.md §2.6a）----
   if (pathname === '/api/me/password') {
     if (req.method === 'POST') return handleChangeMyPassword(req, res, ctx);
-    throw new HttpError(405, 'method_not_allowed', 'method not allowed');
+    throw methodNotAllowed();
   }
   // ---- #828 P1：本人改账号级语言偏好（会话认证，portal.md §2.6a）----
   // body `{ locale: 'zh-CN'|'en'|null }`；非法 ⇒ 400 `validation_failed` + `details.field='locale'`
   // （文案走 #803 双语机制：`HttpError` 带 `en`，`locale=en` 时出英文）；成功回 `{ locale: <归一化值> }`。
   // 服务端**不查库定语言**：这里只是写库，前端拿到响应后同时写 cookie + localStorage。
   if (pathname === '/api/me/locale') {
-    if (req.method !== 'PATCH') throw new HttpError(405, 'method_not_allowed', 'method not allowed');
+    if (req.method !== 'PATCH') throw methodNotAllowed();
     const session = await requireSession(req, ctx);
     requireJson(req);
     const body = await readJsonBody(req);
@@ -1498,14 +1594,14 @@ async function routeApi(req, res, ctx, url) {
       });
       return sendJson(res, 200, result);
     }
-    throw new HttpError(405, 'method_not_allowed', 'method not allowed');
+    throw methodNotAllowed();
   }
 
   // ---- #808 用户面额度 / 用量（portal.md §2.14 / §2.15）----
   // 与 git-credential 同一取法：人**一律**取 session.user.fde_name，**不接受**任何 fde_name 查询/路径参
   // 数（结构上看不了别人的账）。网关错误不吞（getSelfQuota 只把 not_found 收成 no_binding）。
   if (pathname === '/api/me/llm-quota') {
-    if (req.method !== 'GET') throw new HttpError(405, 'method_not_allowed', 'method not allowed');
+    if (req.method !== 'GET') throw methodNotAllowed();
     const session = await requireSession(req, ctx);
     const fdeName = session.user.fde_name;
     if (!fdeName) {
@@ -1521,7 +1617,7 @@ async function routeApi(req, res, ctx, url) {
     return sendJson(res, 200, result);
   }
   if (pathname === '/api/me/llm-usage') {
-    if (req.method !== 'GET') throw new HttpError(405, 'method_not_allowed', 'method not allowed');
+    if (req.method !== 'GET') throw methodNotAllowed();
     const session = await requireSession(req, ctx);
     const fdeName = session.user.fde_name;
     if (!fdeName) {
@@ -1767,7 +1863,7 @@ async function routeApi(req, res, ctx, url) {
   // FDE、写操作一律审计。`fde_id` 与 `fde_name` 都取自 session，**不接受请求体里的 fde**
   // （收了就等于任何人都能往别人的家目录写文件）。 ----
   if (pathname === '/api/market/items') {
-    if (req.method !== 'GET') throw new HttpError(405, 'method_not_allowed', 'method not allowed');
+    if (req.method !== 'GET') throw methodNotAllowed();
     const s = await requireSession(req, ctx);
     const fde = marketFdeOf(s);
     return sendJson(res, 200, await market.listUserItems({ pool: ctx.pool, fdeId: fde.id }));
@@ -1777,7 +1873,7 @@ async function routeApi(req, res, ctx, url) {
     const s = await requireSession(req, ctx);
     const fde = marketFdeOf(s);
     const slug = decodeURIComponent(marketItemMatch[1]);
-    if (req.method !== 'GET') throw new HttpError(405, 'method_not_allowed', 'method not allowed');
+    if (req.method !== 'GET') throw methodNotAllowed();
     // slug 在**路径层**就卡形状：不合法根本不可能存条目，让它进库查一轮只会把 400 拖成 404。
     if (!market.SKILL_SLUG_RE.test(slug)) {
       throw new HttpError(400, 'validation_failed', 'slug 不合法', { en: 'invalid slug', details: { field: 'slug', slug } });
@@ -1786,7 +1882,7 @@ async function routeApi(req, res, ctx, url) {
   }
   const marketActionMatch = pathname.match(/^\/api\/market\/items\/([^/]+)\/(install|uninstall|enabled)$/);
   if (marketActionMatch) {
-    if (req.method !== 'POST') throw new HttpError(405, 'method_not_allowed', 'method not allowed');
+    if (req.method !== 'POST') throw methodNotAllowed();
     const s = await requireSession(req, ctx);
     const fde = marketFdeOf(s);
     const slug = decodeURIComponent(marketActionMatch[1]);
@@ -1846,7 +1942,8 @@ async function routeApi(req, res, ctx, url) {
     return handleAdminApi(req, res, ctx, url);
   }
 
-  return sendJson(res, 404, errorBody('not_found', 'not found'));
+  // #1031 第5片：未知 API 路由的兜底 404——旧书签 / 前端写错路径都会撞上来，是**用户看得见**的文案。
+  return sendJson(res, 404, errorBody('not_found', resolveRequestLocale(req) === 'en' ? 'not found' : '不存在'));
 }
 
 // ---------------------------------------------------------------------------
@@ -1870,7 +1967,7 @@ function marketFdeOf(session) {
 
 async function requireAdmin(req, ctx) {
   const session = await requireSession(req, ctx);
-  if (session.user.role !== 'admin') throw new HttpError(403, 'forbidden', 'forbidden');
+  if (session.user.role !== 'admin') throw new HttpError(403, 'forbidden', '无权访问', { en: 'forbidden' });
   return session;
 }
 
@@ -2002,7 +2099,7 @@ async function handleUserApiTokens(req, res, ctx, match) {
     return sendJson(res, 200, { status: 'revoked', already_revoked: result.outcome === 'already' });
   }
 
-  throw new HttpError(405, 'method_not_allowed', 'method not allowed');
+  throw methodNotAllowed();
 }
 
 async function handleAdminApi(req, res, ctx, url) {
@@ -2142,7 +2239,7 @@ async function handleAdminApi(req, res, ctx, url) {
       });
       return sendJson(res, 200, result);
     }
-    throw new HttpError(405, 'method_not_allowed', 'method not allowed');
+    throw methodNotAllowed();
   }
 
   // LiteLLM credential proxy (a supplier maps 1:1 to a credential).
@@ -2524,7 +2621,7 @@ async function handleAdminApi(req, res, ctx, url) {
       res.end();
       return;
     }
-    throw new HttpError(405, 'method_not_allowed', 'method not allowed');
+    throw methodNotAllowed();
   }
 
   // Git host 注册表（issue #118）。
@@ -2540,7 +2637,7 @@ async function handleAdminApi(req, res, ctx, url) {
       const host = await gitHosts.createGitHost(ctx.pool, body, { actorId: session.user.id });
       return sendJson(res, 201, { host });
     }
-    throw new HttpError(405, 'method_not_allowed', 'method not allowed');
+    throw methodNotAllowed();
   }
   const adminGitHostMatch = pathname.match(/^\/api\/admin\/git-hosts\/([^/]+)$/);
   if (adminGitHostMatch) {
@@ -2560,7 +2657,7 @@ async function handleAdminApi(req, res, ctx, url) {
       res.end();
       return;
     }
-    throw new HttpError(405, 'method_not_allowed', 'method not allowed');
+    throw methodNotAllowed();
   }
 
   // ---- 管理台证书生命周期（issue #456 M1，契约 portal.md §4.13） ----
@@ -2570,23 +2667,23 @@ async function handleAdminApi(req, res, ctx, url) {
     // audit: 委托 — handleAdminTlsPut（同文件下方）记 admin.tls_updated。
     if (req.method === 'GET') return handleAdminTlsGet(req, res, ctx);
     if (req.method === 'PUT') return handleAdminTlsPut(req, res, ctx, session); // audit: delegated — handleAdminTlsPut（同文件下方，体内 auth.audit 记 admin.tls_updated）
-    throw new HttpError(405, 'method_not_allowed', 'method not allowed');
+    throw methodNotAllowed();
   }
   if (pathname === '/api/admin/tls/verify') {
     // 只读校验当前证书有效性、不改任何状态（无状态变更 ⇒ 不记）；正确性由下行 inline read-only 标记的零写信号判据保证。
     if (req.method === 'POST') return handleAdminTlsVerify(req, res, ctx, session); // audit: read-only — 不落库、不改持久状态；只更新内存缓存 ctx.tlsLive 与限流计数（探针不是变更，handleAdminTlsVerify 不写库）
-    throw new HttpError(405, 'method_not_allowed', 'method not allowed');
+    throw methodNotAllowed();
   }
   // #456 M2：**解析但不落盘**（唯一允许的后端追加）。给「粘贴 → 抽出域名 → 确认后才装」的两步交互用。
   if (pathname === '/api/admin/tls/inspect') {
     // 只解析粘贴的证书文本、不落盘不改状态（#456 M2 唯一允许的只解析端点）；正确性由下行 inline read-only 标记的零写信号判据保证。
     if (req.method === 'POST') return handleAdminTlsInspect(req, res, ctx, session); // audit: read-only — 不落库、不改持久状态；只解析粘贴的证书文本，仅碰限流计数（handleAdminTlsInspect 不写库）
-    throw new HttpError(405, 'method_not_allowed', 'method not allowed');
+    throw methodNotAllowed();
   }
   if (pathname === '/api/admin/tls/rollback') {
     // audit: 委托 — handleAdminTlsRollback（同文件下方）记 admin.tls_rolled_back。
     if (req.method === 'POST') return handleAdminTlsRollback(req, res, ctx, session); // audit: delegated — handleAdminTlsRollback（同文件下方，体内 auth.audit 记 admin.tls_rolled_back）
-    throw new HttpError(405, 'method_not_allowed', 'method not allowed');
+    throw methodNotAllowed();
   }
 
   // 管理台「邮件通道」配置（issue #449 写侧切片，契约 portal.md §4.12）：GET 读 / PUT 写 / POST 测试发信。
@@ -2619,12 +2716,12 @@ async function handleAdminApi(req, res, ctx, url) {
       });
       return sendJson(res, 200, result.settings);
     }
-    throw new HttpError(405, 'method_not_allowed', 'method not allowed');
+    throw methodNotAllowed();
   }
   if (pathname === '/api/admin/mail/test') {
     // audit: 委托 — handleAdminMailTest（同文件下方）记 admin.mail_test_sent/failed。
     if (req.method === 'POST') return handleAdminMailTest(req, res, ctx, session); // audit: delegated — handleAdminMailTest（同文件下方，体内 auth.audit 记 admin.mail_test_sent/failed）
-    throw new HttpError(405, 'method_not_allowed', 'method not allowed');
+    throw methodNotAllowed();
   }
 
   // 管理台「上传上限」（issue #485 片 A，契约 portal.md §4.15）：GET 读生效值 + 来源 / PUT 写。
@@ -2654,7 +2751,7 @@ async function handleAdminApi(req, res, ctx, url) {
       // 并且多写一条审计行（`upload-settings.test.js` US-18 钉这一点）。
       return sendJson(res, 200, result.settings);
     }
-    throw new HttpError(405, 'method_not_allowed', 'method not allowed');
+    throw methodNotAllowed();
   }
 
   // 管理台「提示词」面板（issue #596 片 A，契约 portal.md §4.19）：`GET` 读三块当前值 + 生效全文，
@@ -2667,13 +2764,13 @@ async function handleAdminApi(req, res, ctx, url) {
         pool: ctx.pool, log: ctx.log, locale: resolveRequestLocale(req),
       }));
     }
-    throw new HttpError(405, 'method_not_allowed', 'method not allowed');
+    throw methodNotAllowed();
   }
   // 管理台提示词页的**生效面**（issue #801，契约 portal.md §4.19-5）：按工位给「盘上那份」+
   // 「按 DB 该有那份」两份账，让页面能回答「模型现在被说了什么」而不是「库里存着什么」。
   // **只读：零写、零审计**（页每次挂载都发；`GET /api/admin/prompts` 本来也不审计）。
   if (pathname === '/api/admin/prompts/effective-agents-md') {
-    if (req.method !== 'GET') throw new HttpError(405, 'method_not_allowed', 'method not allowed');
+    if (req.method !== 'GET') throw methodNotAllowed();
     return sendJson(res, 200, await platformPrompts.getEffectiveAgentsMd({
       pool: ctx.pool,
       userSpaceRoot: ctx.config.userSpaceRoot,
@@ -2683,7 +2780,7 @@ async function handleAdminApi(req, res, ctx, url) {
   }
   const adminPromptMatch = pathname.match(/^\/api\/admin\/prompts\/(addendum|agents-md|title-prompt)$/);
   if (adminPromptMatch) {
-    if (req.method !== 'PUT') throw new HttpError(405, 'method_not_allowed', 'method not allowed');
+    if (req.method !== 'PUT') throw methodNotAllowed();
     // #664：保存一次会给**全部启用中的 FDE** 各扇出一条物化（见 `platformPromptsLimiter` 上方注释），
     // 所以按「操作者 + 端点」限流。闸在**读体之前**（超限连体都不必解析），且**只在真保存后**记一次
     // （`createRateLimiter` 只有 recordFailure 一个计数入口）——400 校验失败没有扇出，不烧配额。
@@ -2737,13 +2834,13 @@ async function handleAdminApi(req, res, ctx, url) {
         pool: ctx.pool, config: ctx.config, log: ctx.log, locale: resolveRequestLocale(req),
       }));
     }
-    throw new HttpError(405, 'method_not_allowed', 'method not allowed');
+    throw methodNotAllowed();
   }
   // key 的形状与 0046 的 CHECK（`^[a-z][a-z0-9_.]{2,63}$`）同形：不匹配的路径段（`../`、中文、
   // 超长）在这里就是「没有这个路由」⇒ 404，而不是拿去库里绕一圈再报 400。
   const adminRuntimeSettingMatch = pathname.match(/^\/api\/admin\/runtime-settings\/([a-z][a-z0-9_.]{2,63})$/);
   if (adminRuntimeSettingMatch) {
-    if (req.method !== 'PUT') throw new HttpError(405, 'method_not_allowed', 'method not allowed');
+    if (req.method !== 'PUT') throw methodNotAllowed();
     // 未知的 key 在**发 SQL 之前**拒（400 + `details.field='key'` + `details.known`）：未登记的 key
     // 写进去就是一行永不生效的孤儿配置。`updateRuntimeSettingAdmin` 里还有一道同样的闸（给
     // CLI/脚本用），两处同源（`isKnownSetting`），不是第二份真相。
@@ -2797,12 +2894,12 @@ async function handleAdminApi(req, res, ctx, url) {
       const allow = new Set(runtimeSettings.FDE_ENV_SETTING_KEYS);
       return sendJson(res, 200, { ...all, items: all.items.filter((i) => allow.has(i.key)) });
     }
-    throw new HttpError(405, 'method_not_allowed', 'method not allowed');
+    throw methodNotAllowed();
   }
   // key 形状与通用端点同形（^[a-z][a-z0-9_.]{2,63}$，不匹配⇒404）。
   const fdeEnvSettingMatch = pathname.match(/^\/api\/admin\/fde-env-settings\/([a-z][a-z0-9_.]{2,63})$/);
   if (fdeEnvSettingMatch) {
-    if (req.method !== 'PUT') throw new HttpError(405, 'method_not_allowed', 'method not allowed');
+    if (req.method !== 'PUT') throw methodNotAllowed();
     const key = decodeURIComponent(fdeEnvSettingMatch[1]);
     // 白名单闸（比通用端点多的一层）：不在 10 根名单里 ⇒ 400，field='key'，与通用端点的「未知 key」同形。
     if (!runtimeSettings.FDE_ENV_SETTING_KEYS.includes(key)) {
@@ -2859,7 +2956,7 @@ async function handleAdminApi(req, res, ctx, url) {
       });
       return sendJson(res, 201, { item });
     }
-    throw new HttpError(405, 'method_not_allowed', 'method not allowed');
+    throw methodNotAllowed();
   }
   const adminMarketStateMatch = pathname.match(/^\/api\/admin\/market\/items\/([^/]+)\/(publish|retire)$/);
   if (adminMarketStateMatch && req.method === 'POST') {
@@ -2916,7 +3013,7 @@ async function handleAdminApi(req, res, ctx, url) {
       });
       return sendJson(res, 200, { item: { id: itemId, slots: await market.listSlots({ pool: ctx.pool, itemId }) } });
     }
-    throw new HttpError(405, 'method_not_allowed', 'method not allowed');
+    throw methodNotAllowed();
   }
   const adminMarketItemMatch = pathname.match(/^\/api\/admin\/market\/items\/([^/]+)$/);
   if (adminMarketItemMatch) {
@@ -2943,7 +3040,7 @@ async function handleAdminApi(req, res, ctx, url) {
       });
       return sendJson(res, 200, { item });
     }
-    throw new HttpError(405, 'method_not_allowed', 'method not allowed');
+    throw methodNotAllowed();
   }
 
   // ---- #946 阶段 3a：平台常驻 MCP 条目的凭据管理面（**只回是否已配、永不回读值**）。
@@ -2981,7 +3078,7 @@ async function handleAdminApi(req, res, ctx, url) {
       await invalidateMcpSlug(slug, '凭据已撤销');   // issue #981 ②：撤销立即失效旧进程
       return sendJson(res, 200, out);   // {ok:true,set:false}
     }
-    throw new HttpError(405, 'method_not_allowed', 'method not allowed');
+    throw methodNotAllowed();
   }
 
   // FDE 容器 provision（调查结论：portal serve 进程有 config.dockerHost，client 懒建，端点可实现）
@@ -3009,10 +3106,15 @@ async function handleAdminApi(req, res, ctx, url) {
       // `INSERT INTO containers`）在判定之前就已提交 ⇒ 它们可能已落库。那是任何 onboardFde 失败
       // 都有的既有形状（不是 last_admin 特有），残留由对账循环收敛。错误码与 `updateUser`/`deleteUser` 同码。
       if (err?.code === 'last_admin') {
-        throw new HttpError(err.httpStatus ?? 409, 'last_admin', String(err.message ?? err), { details: err.details });
+        // issue #1031 第 4 片：`admin.js` 抛的 `last_admin` 自带英文对，这里重新包成 `HttpError` 时
+        // 必须把 `err.en` 透传下去，否则 `locale=en` 的管理员会拿到中文（message / code / details 一字不动）。
+        throw new HttpError(err.httpStatus ?? 409, 'last_admin', String(err.message ?? err), { details: err.details, en: err.en });
       }
       // 对账循环仍在后台跑，失败不致命——把原因回给 admin（无敏感信息）。
-      throw new HttpError(500, 'provision_failed', String(err?.message ?? err));
+      // issue #1086 评审阻断项：这条兜底以前把 `err.en` 丢掉 ⇒ `onboardFde` 里那些**已带英文对**的
+      // 错误（`GitMintError` / provisioner / ipam / portalloc）在 `locale=en` 下只会出中文。
+      // message / code / status 一字不动，只按上面 `last_admin` 分支同样式补 `en` 透传。
+      throw new HttpError(500, 'provision_failed', String(err?.message ?? err), { en: err?.en });
     }
     // 成功侧审计：管理员建了一张 FDE 网络 + 一台容器（§2 必须审计的变更）。
     //   只在 onboardFde 成功返回后记——失败已在上面 catch 里 throw 出去（失败侧由 provisioner 记 fde.network_create_failed）。
@@ -3129,7 +3231,7 @@ async function handleAdminApi(req, res, ctx, url) {
       });
       return sendJson(res, 200, { quota });
     }
-    throw new HttpError(405, 'method_not_allowed', 'method not allowed');
+    throw methodNotAllowed();
   }
 
   const adminFdeUsageMatch = pathname.match(/^\/api\/admin\/fdes\/([^/]+)\/llm\/usage$/);
@@ -3148,7 +3250,7 @@ async function handleAdminApi(req, res, ctx, url) {
       const usage = await llm.getFdeBudgetUsage(ctx.pool, { fdeName, gateway: ctx.llmGateway, days });
       return sendJson(res, 200, usage);
     }
-    throw new HttpError(405, 'method_not_allowed', 'method not allowed');
+    throw methodNotAllowed();
   }
 
   // 预览端口号池**占用总览**（issue #256 交付①，portal.md §4.7a）：只读。
@@ -3163,7 +3265,7 @@ async function handleAdminApi(req, res, ctx, url) {
 
   if (pathname === '/api/admin/preview-ports/usage') {
     if (req.method === 'GET') return handleAdminPreviewPortsUsage(req, res, ctx, session, url);
-    throw new HttpError(405, 'method_not_allowed', 'method not allowed');
+    throw methodNotAllowed();
   }
 
   // 预览端口（issue #246 交付②，portal.md §4.7a）：列他人端口 + **改块 = 搬迁**。
@@ -3171,14 +3273,14 @@ async function handleAdminApi(req, res, ctx, url) {
   if (adminFdePortsMatch) {
     const fdeName = decodeAdminFdeName(adminFdePortsMatch[1]);
     if (req.method === 'GET') return handleAdminListFdePorts(req, res, ctx, session, fdeName);
-    throw new HttpError(405, 'method_not_allowed', 'method not allowed');
+    throw methodNotAllowed();
   }
   const adminFdePortsBlockMatch = pathname.match(/^\/api\/admin\/fdes\/([^/]+)\/ports\/block$/);
   if (adminFdePortsBlockMatch) {
     // audit: 委托 — handleAdminMoveFdePortsBlock（同文件下方）记 admin.fde_ports_block_moved。
     const fdeName = decodeAdminFdeName(adminFdePortsBlockMatch[1]);
     if (req.method === 'POST') return handleAdminMoveFdePortsBlock(req, res, ctx, session, fdeName); // audit: delegated — handleAdminMoveFdePortsBlock（同文件下方，体内 auth.audit 记 admin.fde_ports_block_moved）
-    throw new HttpError(405, 'method_not_allowed', 'method not allowed');
+    throw methodNotAllowed();
   }
 
   // issue #727（契约 portal.md §4.22）：管理台按 FDE 只读浏览会话记录与项目文件。
@@ -3254,7 +3356,8 @@ async function handleAdminApi(req, res, ctx, url) {
     return handleAdminFdeFile(req, res, ctx, session, fdeName, url);
   }
 
-  return sendJson(res, 404, errorBody('not_found', 'not found'));
+  // #1031 第5片：admin 面未匹配路由的兜底 404（管理台点错菜单时看得见的文案）。译名复用 :6653 的既有对。
+  return sendJson(res, 404, errorBody('not_found', resolveRequestLocale(req) === 'en' ? 'not found' : '不存在'));
 }
 
 /** 路径参数 :fdeName 的解码 + 语法校验（口径照 admin 面既有端点：非法语法 400 validation_failed）。 */
@@ -3277,7 +3380,7 @@ function decodeAdminFdeName(raw) {
  */
 function requireAdminReadMethod(req) {
   if (req.method !== 'GET') {
-    throw new HttpError(405, 'method_not_allowed', 'method not allowed');
+    throw methodNotAllowed();
   }
 }
 
@@ -3620,7 +3723,12 @@ async function handleAdminMailTest(req, res, ctx, session) {
   ctx.mailTestLimiter.recordFailure(limiterKey);
 
   const at = new Date().toISOString();
-  const sent = await mailer.send(mailSettings.buildTestMessage({ to, at }));
+  // #1031 第 1 片：测试信也单语，语言取点测试信那位管理员的账号 locale（NULL 才谈判本次请求）。
+  const sent = await mailer.send(mailSettings.buildTestMessage({
+    to,
+    at,
+    locale: resolveMailLocale({ userLocale: session.user.locale, req }),
+  }));
   if (!sent.ok) {
     const reason = typeof sent.reason === 'string' && sent.reason !== '' ? sent.reason : 'send_failed';
     await auth.audit(ctx.pool, {
@@ -4034,7 +4142,8 @@ async function handleCreateSession(req, res, ctx) {
     userId: session.user.id,
     projectId: body?.cwd ?? body?.project_id, // P5：cwd 为准；project_id 为过渡别名（并行 worker 契约漂移兼容，issue #84）
     title: body?.title,
-    model: body?.model,
+    // issue #1081：body.model 已退役（会话 `model` = 读时派生自 FDE active 绑定，只读），
+    // 所以这里**不再**把入参往下传：传了也没人读，列也不再写。
     config: ctx.config,
   });
   return sendJson(res, 201, { session: created });
@@ -4332,7 +4441,7 @@ async function handleSessionStream(req, res, ctx, sessionId) {
       throw new HttpError(400, 'validation_failed', 'Last-Event-ID 必须为非负整数', { en: 'Last-Event-ID must be a non-negative integer' });
     }
     if (lastEventId > s.last_seq) {
-      throw new HttpError(404, 'not_found', 'last_event_id beyond session');
+      throw new HttpError(404, 'not_found', 'last_event_id 超出该会话范围', { en: 'last_event_id beyond session' });
     }
   }
 
@@ -4851,7 +4960,7 @@ async function handleSessionEventsHistory(req, res, ctx, sessionId) {
     `SELECT id FROM chat_sessions WHERE id = $1 AND user_id = $2 AND status = 'active'`,
     [sessionId, session.user.id],
   );
-  if (!own.rows?.length) throw new HttpError(404, 'not_found', 'session not found');
+  if (!own.rows?.length) throw new HttpError(404, 'not_found', '会话不存在', { en: 'session not found' });
   const url = new URL(req.url, 'http://x');
   let limit = Number(url.searchParams.get('limit') ?? HISTORY_EVENT_DEFAULT_LIMIT);
   if (!Number.isInteger(limit) || limit < 1) {
@@ -5098,17 +5207,17 @@ function buildRunTerminationItems(runRows) {
 async function handleGetRun(req, res, ctx, runId) {
   const session = await requireSession(req, ctx);
   if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(runId ?? '')) {
-    throw new HttpError(404, 'not_found', 'run not found');
+    throw new HttpError(404, 'not_found', '运行不存在', { en: 'run not found' });
   }
   const r = await ctx.pool.query(
     `SELECT r.id, r.session_id, r.status, r.termination, r.usage, r.error, r.cancel_requested_at,
-            r.queued_at, r.started_at, r.ended_at
+            r.queued_at, r.started_at, r.ended_at, r.model
        FROM runs r JOIN chat_sessions s ON s.id = r.session_id
       WHERE r.id = $1 AND s.user_id = $2`,
     [runId, session.user.id],
   );
   const row = r.rows?.[0];
-  if (!row) throw new HttpError(404, 'not_found', 'run not found');
+  if (!row) throw new HttpError(404, 'not_found', '运行不存在', { en: 'run not found' });
   return sendJson(res, 200, {
     run: {
       id: row.id, session_id: row.session_id, status: row.status,
@@ -5117,6 +5226,8 @@ async function handleGetRun(req, res, ctx, runId) {
       queued_at: row.queued_at?.toISOString?.() ?? null,
       started_at: row.started_at?.toISOString?.() ?? null,
       ended_at: row.ended_at?.toISOString?.() ?? null,
+      // issue #1088：claim 时刻的绑定名快照（非 runner 回报真值，最多差 ≤15s）；历史/无绑定行 NULL。
+      model: row.model ?? null,
     },
   });
 }
@@ -5240,6 +5351,8 @@ async function handleLoginStep1(req, res, ctx) {
       email: result.email,
       ip,
       mailer,
+      // #1087 阻断项 #1：凭据验证那一刻的版本号随 pending 携带下去（下游不现读）。
+      authEpoch: result.authEpoch,
     });
   }
   // 开关开着但 SMTP 没配 / 不可用 ⇒ **明确报错，绝不静默降级到口令**（静默降级是安全洞：
@@ -5260,7 +5373,7 @@ async function handleLoginStep1(req, res, ctx) {
   }
 
   if (secondFactor === 'email_code_required') {
-    return handleEmailCodeRequired(req, res, ctx, { user: result.user, email: result.email, ip });
+    return handleEmailCodeRequired(req, res, ctx, { user: result.user, email: result.email, ip, authEpoch: result.authEpoch });
   }
   // 未注册 TOTP（totp_secret 为空）且邮件通道未启用 → 跳过第二因素，口令直通建会话。
   // （偏离规格 §7.1「强制 TOTP」：NULL secret 原语义 = 第二步永远失败 = 永久锁死；
@@ -5268,11 +5381,21 @@ async function handleLoginStep1(req, res, ctx) {
   if (secondFactor === 'password_direct_no_second_factor') {
     // #677 P2a：会话 TTL 热读（口径与 `/api/me` 那一处逐字相同：DB > env > 默认，5s 缓存）。
     const ttlSeconds = await runtimeSettings.readSessionTtlSeconds({ pool, config, log: ctx.log });
+    // #1087 阻断项 #1：期望版本号取**口令验证那一刻**从同一行读到的 `result.authEpoch`，**不再**在建会话前
+    // 现读一次（`readAuthEpoch`）：现读会把落在「口令验过 → 读 epoch」之间的重设当成新版 ⇒ 条件插入照过
+    // ⇒ 签出基于旧口令证明的会话。本路径无 pending，口令步那一行就是凭据验证现场。
+    const expectedAuthEpoch = result.authEpoch;
     const session = await auth.createSession(pool, result.user.id, {
       ip,
       userAgent: req.headers['user-agent'] ?? null,
       ttlSeconds,
+      expectedAuthEpoch,
     });
+    // #1082：createSession 返回 null ⇒ 认证状态在校验之后、签发之前被改过（口令被重设 bump 了 auth_epoch）
+    //   ⇒ 按认证失败处理（既有码 unauthorized，不新增错误码），不写会话 cookie。
+    if (!session) {
+      throw new HttpError(401, 'unauthorized', '未认证', { en: 'unauthorized' });
+    }
     // #449：method 明确写出「这一层没做第二因素」（邮件通道未配置）——审计能区分「有两层」与「只有一层」。
     await auditLoginSuccess(pool, result.user, 'password_direct_no_second_factor');
     // 片 D：登录成功 ⇒ 清掉该 login+IP 的去重键（否则这人下一次失败会被上一轮计数吃掉）。
@@ -5297,6 +5420,8 @@ async function handleLoginStep1(req, res, ctx) {
     ip,
     userAgent: req.headers['user-agent'] ?? null,
     ttlSeconds: pendingTtlSeconds,
+    // #1087 阻断项 #1：把口令那一刻的版本号随 pending 行携带到第二步（第二步不现读）。
+    authEpoch: result.authEpoch,
   });
   return sendJson(res, 200, {
     status: 'totp_required',
@@ -5324,23 +5449,49 @@ function emailCodePolicy(config) {
 }
 
 /**
- * 邮箱码的邮件正文（**只在这里**拼入明文码；审计/日志绝不取这个字符串）。
- *
- * 双语（2026-11-10 用户要求「验证码邮件请使用双语」）：中文在前、英文紧随其后，两种语言各写一次
- * 有效期——收件人未必读得懂中文，而验证码邮件是登录的**唯一**凭据来源，看不懂就等于收不到。
- * 有效期分钟数从 `ttlSeconds` 现算（`EMAIL_CODE_TTL_SECONDS` 可覆盖），**不写死 10**。
+ * 邮箱码的**单语**模板表（issue #1031 第 1 片）：一个 locale 一套完整正文，不中英混排。
+ * 硬口径：`zh-CN` 里一个英文句子都没有，`en` 里一个汉字都没有（含「如非本人操作…」那两句提示）。
  */
-function emailCodeMessage(code, ttlSeconds) {
-  const minutes = Math.max(1, Math.round(ttlSeconds / 60));
-  return {
-    subject: 'FDE Station 登录验证码 / Sign-in verification code',
-    text: [
+const EMAIL_CODE_TEMPLATES = {
+  'zh-CN': {
+    subject: 'FDE Station 登录验证码',
+    text: (code, minutes) => [
       `你的登录验证码是 ${code}，${minutes} 分钟内有效。`,
-      `Your sign-in verification code is ${code}. It is valid for ${minutes} minutes.`,
       '',
       '如非本人操作，请忽略本邮件并考虑联系管理员。',
+    ],
+  },
+  en: {
+    subject: 'FDE Station sign-in verification code',
+    text: (code, minutes) => [
+      `Your sign-in verification code is ${code}. It is valid for ${minutes} minutes.`,
+      '',
       "If you didn't try to sign in, you can ignore this email — consider telling your administrator.",
-    ].join('\n'),
+    ],
+  },
+};
+
+/**
+ * 邮箱码的邮件正文（**只在这里**拼入明文码；审计/日志绝不取这个字符串）。
+ *
+ * 单语（issue #1031 第 1 片**推翻** 2026-11-10 的「验证码邮件请使用双语」）：一封只写一种语言。
+ * 取哪一种由调用方用 `resolveMailLocale({ userLocale: 账号.locale, req })` 决定——账号设过就以账号为准
+ * （跨设备一致），没设过才谈判 `Accept-Language` / `locale` cookie，最终落回 `DEFAULT_LOCALE`。
+ * 表里没有的 locale 一律落回 `DEFAULT_LOCALE`（不抛、不发双语）。
+ * 有效期分钟数从 `ttlSeconds` 现算（`EMAIL_CODE_TTL_SECONDS` 可覆盖），**不写死 10**。
+ * @param {string} code 明文验证码（只出现在返回的字符串里）
+ * @param {number} ttlSeconds 有效期秒数
+ * @param {unknown} [locale] 已谈出的语言，缺省 `DEFAULT_LOCALE`
+ * @returns {{subject: string, text: string}}
+ */
+export function emailCodeMessage(code, ttlSeconds, locale = DEFAULT_LOCALE) {
+  // 表里没有的 locale 一律落回缺省；只认自有属性——传 `'constructor'` / `'toString'` / `'__proto__'`
+  // 时 `template.text` 不能是个继承来的函数（同一条纪律只解释一次，见 `dict.js#ownValue`）。
+  const template = ownValue(EMAIL_CODE_TEMPLATES, locale, EMAIL_CODE_TEMPLATES[DEFAULT_LOCALE]);
+  const minutes = Math.max(1, Math.round(ttlSeconds / 60));
+  return {
+    subject: template.subject,
+    text: template.text(code, minutes).join('\n'),
   };
 }
 
@@ -5362,7 +5513,7 @@ function emailCodeMessage(code, ttlSeconds) {
  * 复用**不续命**（`expires_at` 用旧码字面值）：反复登录不许把码的寿命无限延长；旧行同时作废，
  * 一枚码同一时刻只服务一个 pending。复用没发信 ⇒ 不占发信限流配额、审计记 `auth.email_code_reused`。
  */
-async function handleEmailCodeRequired(req, res, ctx, { user, email, ip }) {
+async function handleEmailCodeRequired(req, res, ctx, { user, email, ip, authEpoch }) {
   const { pool, config } = ctx;
   // 这里再取一次（拿到的还是同一份 60s 缓存对象）；不用登录选择时那份是为了让本函数的依赖自己写清楚。
   const mailer = await ctx.mailerProvider.get();
@@ -5389,6 +5540,8 @@ async function handleEmailCodeRequired(req, res, ctx, { user, email, ip }) {
     ip,
     userAgent: req.headers['user-agent'] ?? null,
     ttlSeconds: pendingTtlSeconds,
+    // #1087 阻断项 #1：携带第一步（口令验证）那刻的版本号；本函数自己**不**读 auth_epoch。
+    authEpoch,
   });
 
   // #737：窗口内同账号已有未消费未过期的码 ⇒ 复用，不铸新码、不发信（`now` 现取一次，两处共用同值）。
@@ -5436,7 +5589,11 @@ async function handleEmailCodeRequired(req, res, ctx, { user, email, ip }) {
 
   const code = loginEmailCode.generateEmailCode();
 
-  const sent = await mailer.send({ to: email, ...emailCodeMessage(code, policy.ttlSeconds) });
+  // #1031 第 1 片：单语发信，语言以该账号的 `users.locale` 为权威，NULL 才谈判本次请求。
+  const sent = await mailer.send({
+    to: email,
+    ...emailCodeMessage(code, policy.ttlSeconds, resolveMailLocale({ userLocale: user.locale, req })),
+  });
   if (!sent.ok) {
     await auth.audit(pool, {
       actorId: user.id,
@@ -5521,7 +5678,7 @@ async function handleEmailCodeRequired(req, res, ctx, { user, email, ip }) {
  * `expires_in` 与邮件码路径同口径 `max(PENDING_TOKEN_TTL_SECONDS, EMAIL_CODE_TTL_SECONDS)`：两路共用一枚
  * pending，取短的那个会让先到的邮件码比 TOTP 窗口还短，没有理由这么于。
  */
-async function handleSecondFactorChoice(req, res, ctx, { user, email, ip, mailer }) {
+async function handleSecondFactorChoice(req, res, ctx, { user, email, ip, mailer, authEpoch }) {
   const { pool, config } = ctx;
   const policy = emailCodePolicy(config);
   // #677 Tier 2A：口令步 TTL 现读一次（默认 120）再与码 TTL 取 max；与另两条发码路径同一旋钮。
@@ -5534,6 +5691,8 @@ async function handleSecondFactorChoice(req, res, ctx, { user, email, ip, mailer
     ip,
     userAgent: req.headers['user-agent'] ?? null,
     ttlSeconds: pendingTtlSeconds,
+    // #1087 阻断项 #1：携带第一步（口令验证）那刻的版本号；本函数自己**不**读 auth_epoch。
+    authEpoch,
   });
 
   // 非消费型预检（见函数头）：不占配额、不计数，只回答「现在切过去发得出信吗」。
@@ -5625,13 +5784,22 @@ async function handleLoginEmailCode(req, res, ctx) {
     const message = result.reason === 'too_many_attempts'
       ? '验证码尝试次数已用尽，请重新登录获取新验证码'
       : '验证码错误或已失效';
-    throw new HttpError(401, 'email_code_invalid', message);
+    // #1031：这两句也是用户面文案，en 腿不能缺（此前只有中文 ⇒ locale=en 直出中文）。
+    const en = result.reason === 'too_many_attempts'
+      ? 'The verification code has been attempted too many times; log in again to get a new code'
+      : 'The verification code is incorrect or has expired';
+    throw new HttpError(401, 'email_code_invalid', message, { en });
   }
 
-  const consumedUserId = await auth.consumePendingToken(pool, pendingToken);
-  if (!consumedUserId) {
+  // #1087 阻断项 #1：版本号不在此处现读，而是由 `consumePendingToken` 从 pending 行**带回**——
+  //   那是第一步口令验证那一刻写进去的那一版。#1082 那版靠「读得比消费早」抢时序，只能缩小窗口而不能消除：
+  //   重设只要落在「口令验证之后、读 epoch 之前」，读到的就是新版 ⇒ 条件 INSERT 照插 ⇒ 坏会话。
+  //   现在重设落在两步之间任何一点，带回的都是旧版 ⇒ 条件 INSERT 命中 0 行。
+  const consumed = await auth.consumePendingToken(pool, pendingToken);
+  if (!consumed) {
     throw new HttpError(401, 'pending_expired', 'pending_token 过期或已使用，请重新登录', { en: 'pending_token expired or already used, please log in again' });
   }
+  const { userId: consumedUserId, authEpoch: expectedAuthEpoch } = consumed;
   ctx.emailCodeLimiter.reset(limiterKey);
 
   const loaded = await auth.loadActiveUser(pool, consumedUserId);
@@ -5645,7 +5813,13 @@ async function handleLoginEmailCode(req, res, ctx) {
     ip,
     userAgent: req.headers['user-agent'] ?? null,
     ttlSeconds,
+    expectedAuthEpoch,
   });
+  // #1082：null ⇒ 认证状态已变（口令在二因素期间被重设）⇒ 按认证失败处理（本步既有等价码 pending_expired，
+  //   不新增错误码），不写会话 cookie。
+  if (!session) {
+    throw new HttpError(401, 'pending_expired', 'pending_token 过期或已使用，请重新登录', { en: 'pending_token expired or already used, please log in again' });
+  }
   // 审计要能区分「走的是哪条」：同一枚 pending 可以是 `second_factor_choice` 签发的（该账号有 TOTP），
   // 用户选了邮件码 = 主动走了较弱的那一条 ⇒ 记 `email_code_alt`（#449 OR 语义的可审计口径）。
   // 无 TOTP 的账号（`email_code_required`）仍是 `email_code`（现状值不改）。
@@ -5747,7 +5921,11 @@ async function handleLoginEmailCodeResend(req, res, ctx) {
   // ⇒ 用户手上的旧码仍然有效，且「立刻重试」不会被自己没收到的那封信的 created_at 卡 60s。
   // （代价：若发信成功而 INSERT 失败——纯 DB 故障——用户拿到的码不在库里。那是 500 级故障，
   //   与「发信失败被冷却卡 60s」这条**必然发生**的日常路径相比，取舍明确。）
-  const sent = await mailer.send({ to: loaded.email, ...emailCodeMessage(code, policy.ttlSeconds) });
+  const sent = await mailer.send({
+    to: loaded.email,
+    // #1031 第 1 片：重发与首次发信同语言（都以账号 locale 为权威）。
+    ...emailCodeMessage(code, policy.ttlSeconds, resolveMailLocale({ userLocale: loaded.user.locale, req })),
+  });
   if (!sent.ok) {
     await auth.audit(pool, {
       actorId: loaded.user.id,
@@ -5801,6 +5979,239 @@ async function handleLoginEmailCodeResend(req, res, ctx) {
     // 与第一步两个分支同名的字段：登录页的「N 分钟内有效」只有一个来源。
     email_code_ttl_seconds: policy.ttlSeconds,
   });
+}
+
+/**
+ * #1034：发码限流的键（**IP 与 login 各一把**）。
+ * `login` 只做**近似**小写归一（限流键必须是确定性的，而真判据在 SQL 侧 `lower()`，
+ * 见迁移 0053 头注释里的 `İ`：两边各归一一次会得到不同的串，这里只求「同一人同一键」）。
+ */
+function passwordResetSendKeys(login, ip) {
+  const loginKey = String(login ?? '').trim().toLowerCase();
+  const keys = [`pwreset-ip:${ip}`];
+  if (loginKey !== '') keys.push(`pwreset-login:${loginKey}`);
+  return keys;
+}
+
+/**
+ * #1034：`401 password_reset_code_invalid` 的**唯一**出口。
+ * 「码错 / 过期 / 尝试用尽 / 账号不存在 / 账号已停用」全部逐字共用这一份（同状态码、同 `code`、
+ * 同 `message`、同 `details`）——否则这条端点就是一台账号存在性探针（防枚举的另一半边；
+ * request 那半边是「恒 200 + 恒 `{status:'code_sent'}`」）。
+ */
+function passwordResetCodeInvalidError() {
+  return new HttpError(401, 'password_reset_code_invalid', '验证码无效或已过期', {
+    en: 'The verification code is invalid or has expired',
+  });
+}
+
+/** 429 统一下手（带 `Retry-After`），三把闸共用一个形状。 */
+function passwordResetRateLimitedError(check) {
+  return new HttpError(429, 'rate_limited', '尝试过于频繁，请稍后再试', {
+    en: 'Too many attempts, please try again later',
+    retryable: true,
+    headers: { 'Retry-After': String(check.retryAfterSeconds) },
+  });
+}
+
+/**
+ * `POST /api/auth/password-reset/request`（portal.md §2.3c）：要一枚重设口令的验证码。
+ *
+ * **防枚举是本端点的全部难点**，而它靠的是三件同时成立（缺一件就仍然可探测）：
+ *   ① 状态码恒 200；② 响应体恒 `{ status: 'code_sent' }`（**不**带 `email_hint`、不带「已发送」之类
+ *      会因账号而异的字段，也不带 `sent`——它只进审计）；③ **限流计数也无条件记**：
+ *      假 login 照样烧配额。否则「响应一样但只有真账号会被限流」本身就是一条新信号。
+ * 四种不发信的分叉（账号不存在 / 已停用 / 没绑邮箱 / 发信失败）只往**审计**里区分（`reason`），
+ * 响应里一律看不出。发信失败也不报错给调用方（仍 200），但记 `log.warn` + 审计。
+ *
+ * 落库先于发信（契约写定的顺序）：发信失败时库里会留一枚未消费的码，下一次请求会插新行并
+ * 作废旧行（`invalidateOtherCodes`），所以不会累积；反过来若先插后废，用户上一封邮件里的码
+ * 在「本次发信失败」后会被无辜作废，而他根本不知道新码长什么样。
+ */
+async function handlePasswordResetRequest(req, res, ctx) {
+  const { pool, config } = ctx;
+  requireJson(req);
+  const body = await readJsonBody(req);
+  const login = typeof body.login === 'string' ? body.login.trim() : '';
+  if (!login) {
+    throw new HttpError(400, 'validation_failed', 'login 为必填字段', { en: 'login is required' });
+  }
+
+  const ip = clientIp(req);
+  const policy = passwordReset.passwordResetPolicy(config);
+
+  // 闸在动作之前（与 `handleEmailCodeRequired` 同一顺序契约：被限流时连码行都不该留下）。
+  const keys = passwordResetSendKeys(login, ip);
+  for (const key of keys) {
+    const cooldown = ctx.passwordResetSendCooldownLimiter.check(key);
+    if (!cooldown.allowed) throw passwordResetRateLimitedError(cooldown);
+    const daily = ctx.passwordResetSendDailyLimiter.check(key);
+    if (!daily.allowed) throw passwordResetRateLimitedError(daily);
+  }
+  // 计数**无条件**（不看账号存不存在、也不看信发没发得出去），理由见函数头的防枚举三件③。
+  for (const key of keys) {
+    ctx.passwordResetSendCooldownLimiter.recordFailure(key);
+    ctx.passwordResetSendDailyLimiter.recordFailure(key);
+  }
+
+  const account = await passwordReset.findAccountForReset(pool, login);
+  const pepper = config.previewSessionSigningKey;
+  // 能进入「铸码 + 发信」的判据：账号活跃 + 有邮箱 + 邮件通道可用。判定与响应形状对
+  //   「不存在 / 停用 / 无邮箱 / 通道关」一律同一个 200（防枚举）；发不发信的区分只落进审计。
+  let startedSend = false;
+  if (account && account.status === 'active'
+      && typeof account.email === 'string' && account.email.trim() !== '') {
+    const mailer = await ctx.mailerProvider.get();
+    if (mailer?.enabled === true) {
+      const code = passwordReset.generateCode();
+      const now = new Date();
+      const created = await passwordReset.createCode(pool, {
+        userId: account.id,
+        code,
+        ttlSeconds: policy.ttlSeconds,
+        maxAttempts: policy.maxAttempts,
+        ip,
+        userAgent: req.headers['user-agent'] ?? null,
+        pepper,
+        now,
+      });
+      // #1031 第 1 片同口径的单语发信：语言以该账号的 `users.locale` 为权威，NULL 才谈判本次请求。
+      const locale = resolveMailLocale({ userLocale: account.locale, req });
+      const message = {
+        to: account.email,
+        ...passwordResetCodeMessage(code, policy.ttlSeconds, locale),
+      };
+      // 响应先走、发信后走（#1034 #2）：`mailer.send` 的 SMTP 往返（实测百毫秒级）不能出现在响应之前，
+      //   否则「存在且可发信」这一支会比其余四支慢出一个把恒 200 防枚举整个旁路的计时侧信道（10–40× 延迟差）。
+      //   发信、重发作废旧码、以及发信结果审计（含 `sent/reason`）都搬进下面这个**脱离**的异步任务；
+      //   同步路径到此就 `sendJson(200)`。审计留在同步路径上会变成同样的计时信号，故一并搬走。
+      const task = (async () => {
+        const sentAt = new Date();
+        let sent = false;
+        let reason = null;
+        const mail = await mailer.send(message);
+        if (mail?.ok) {
+          sent = true;
+          // 重发语义：新码确实发出去了，旧码才当场作废（同一账号同时只有一枚可用码，校验侧无二义）。
+          await passwordReset.invalidateOtherCodes(pool, {
+            userId: account.id, keepCodeHash: created.codeHash, now: sentAt,
+          });
+        } else {
+          reason = mail?.reason ?? 'send_failed';
+          // #1034 #4：这枚没送到的新码若不撤掉，会遮蔽用户手上仍有效的旧码 ⇒ 把他锁在流程外。
+          //   按 id 精确消费掉本次这枚 ⇒ 先前仍有效的旧码重新成为「最新未消费」而恢复可用。
+          await passwordReset.discardCode(pool, { id: created.id, now: sentAt });
+          ctx.log?.warn?.(`[auth] password reset code send failed login=${JSON.stringify(login)} reason=${reason}`);
+        }
+        await auth.audit(pool, {
+          actorId: account.id,
+          action: 'auth.password_reset_requested',
+          target: login,
+          details: { login, sent, reason },
+        }).catch(() => {});
+      })();
+      // 在飞任务收进 `ctx.passwordResetSends`：测试用 `await Promise.all([...ctx.passwordResetSends])`
+      //   等它落定（不要用 sleep 轮询）。任何异常都在此收口 ⇒ 绝不冒泡成未捕获拒绝拖垮进程。
+      ctx.passwordResetSends?.add(task);
+      Promise.resolve(task)
+        .catch((err) => {
+          ctx.log?.warn?.(`[auth] password reset send task failed login=${JSON.stringify(login)} err=${err?.message ?? err}`);
+        })
+        .finally(() => ctx.passwordResetSends?.delete(task));
+      startedSend = true;
+    }
+  }
+
+  // 「不发信」的四条分叉（不存在 / 停用 / 无邮箱 / 通道关）：同步落一条审计。这几支本来就没有 SMTP 往返，
+  //   计时上彼此对称；只有「可发信」那一支被异步化拉平（与它们同为立即返回）。
+  //   「可发信」那支的审计已搬进异步任务（见上），故此处 `if (!startedSend)` 才补，避免双写。
+  if (!startedSend) {
+    const reason = !account ? 'account_not_found'
+      : account.status !== 'active' ? 'account_disabled'
+        : (typeof account.email !== 'string' || account.email.trim() === '') ? 'email_not_registered'
+          : 'email_channel_disabled';
+    // 审计只记 `{ login, sent, reason }`——**绝不记码**（连哈希前缀都不记：这枚码能直接改口令）。
+    //   `actorId` 取查到的账号（查不到就是 `null`：未认证面，不能编一个不存在的操作者）。
+    await auth.audit(pool, {
+      actorId: account?.id ?? null,
+      action: 'auth.password_reset_requested',
+      target: login,
+      details: { login, sent: false, reason },
+    }).catch(() => {});
+  }
+
+  return sendJson(res, 200, { status: 'code_sent' });
+}
+
+/**
+ * `POST /api/auth/password-reset/verify`（portal.md §2.3c）：凭码直接设新口令。
+ *
+ * 失败一律 `401 password_reset_code_invalid`（同形同码），新口令不合规是 `400 validation_failed`
+ * + `details.field='new_password'`（与 §2.6a 同一把尺：`admin.validatePassword` + 热读上限）。
+ * 成功侧的四件事（换口令 / 清 `must_change_password` / 全量吊销会话 / 消费码 + 审计）在
+ * `passwordReset.completePasswordReset` 的**一个事务**里办完，为何必须同事务见那边的注释。
+ *
+ * ⚠ 不在这里跑 `kdfSemaphore`：`auth.hashPassword` 是 scrypt（本来该护），但本端点跑到那一步
+ *   必须已经验过一枚**正确且未消费**的码 ⇒ 没有码的人根本触发不了 scrypt（与登录不同：那边
+ *   口令步本身就是免费入口）。真正的 brute-force 钳在两道闸上（IP 计数 + 码的 `attempts`）。
+ */
+async function handlePasswordResetVerify(req, res, ctx) {
+  const { pool, config } = ctx;
+  requireJson(req);
+  const body = await readJsonBody(req);
+  const login = typeof body.login === 'string' ? body.login.trim() : '';
+  const code = typeof body.code === 'string' ? body.code.trim() : '';
+  if (!login || !code) {
+    throw new HttpError(400, 'validation_failed', 'login 与 code 均为必填', { en: 'Both login and code are required' });
+  }
+  // 新口令形状先校（与 §2.6a 同口径：非空 + ≤上限；#677 Tier 2A：上限是热读旋钮 ⇒ 本请求现读一次）。
+  // 畸形容求不该消耗 scrypt 配额，也不该先撞限流计数。
+  const maxPasswordLength = await runtimeSettings.readMaxPasswordLength({ pool, config, log: ctx.log });
+  admin.validatePassword(body.new_password, { maxPasswordLength }, { field: 'new_password' });
+
+  const ip = clientIp(req);
+  const limiterKey = `pwreset-verify:${ip}`;
+  const check = ctx.passwordResetVerifyLimiter.check(limiterKey);
+  if (!check.allowed) throw passwordResetRateLimitedError(check);
+
+  const account = await passwordReset.findAccountForReset(pool, login);
+  if (!account || account.status !== 'active') {
+    // 「账号不存在」与「码错」必须同形同码（见 `passwordResetCodeInvalidError`）。
+    ctx.passwordResetVerifyLimiter.recordFailure(limiterKey);
+    ctx.log?.warn?.(`[auth] password reset verify rejected reason=${account ? 'account_disabled' : 'account_not_found'} login=${JSON.stringify(login)}`);
+    throw passwordResetCodeInvalidError();
+  }
+
+  const checked = await passwordReset.verifyCode(pool, { userId: account.id, code, pepper: config.previewSessionSigningKey, now: new Date() });
+  if (!checked.ok) {
+    ctx.passwordResetVerifyLimiter.recordFailure(limiterKey);
+    // `reason` 只进日志（不拼进响应）：响应必须同形。
+    ctx.log?.warn?.(`[auth] password reset verify rejected reason=${checked.reason} login=${JSON.stringify(login)}`);
+    throw passwordResetCodeInvalidError();
+  }
+
+  const passwordHash = await auth.hashPassword(body.new_password);
+  const done = await passwordReset.completePasswordReset(pool, {
+    userId: account.id,
+    codeHash: checked.codeHash,
+    passwordHash,
+    now: new Date(),
+    // 审计与写同事务（严格写）：写不进去 ⇒ 口令也没改。`details` 不含口令、不含码。
+    audit: {
+      actorId: account.id,
+      action: 'auth.password_reset_completed',
+      target: account.login,
+      details: { login: account.login },
+    },
+  });
+  if (!done.ok) {
+    // 走到这里 = 码在「读判」与「原子消费」之间被别人用掉了（重放/并发）或账号刚被停用。
+    ctx.passwordResetVerifyLimiter.recordFailure(limiterKey);
+    ctx.log?.warn?.(`[auth] password reset verify rejected reason=${done.reason} login=${JSON.stringify(login)}`);
+    throw passwordResetCodeInvalidError();
+  }
+  ctx.passwordResetVerifyLimiter.reset(limiterKey);
+  return sendJson(res, 200, { status: 'ok' });
 }
 
 async function handleLoginTotp(req, res, ctx) {
@@ -5860,10 +6271,13 @@ async function handleLoginTotp(req, res, ctx) {
     throw new HttpError(401, 'totp_invalid', 'TOTP 校验失败', { en: 'TOTP verification failed' });
   }
 
-  const consumedUserId = await auth.consumePendingToken(pool, pendingToken);
-  if (!consumedUserId) {
+  // #1087 阻断项 #1：版本号由 `consumePendingToken` 从 pending 行带回（第一步口令那刻写进去的），
+  //   本处不再现读 `users.auth_epoch`（理由同邮箱码路径：现读会把「口令验过之后才落库的重设」当成新版）。
+  const consumed = await auth.consumePendingToken(pool, pendingToken);
+  if (!consumed) {
     throw new HttpError(401, 'pending_expired', 'pending_token 过期或已使用，请重新登录', { en: 'pending_token expired or already used, please log in again' });
   }
+  const { userId: consumedUserId, authEpoch: expectedAuthEpoch } = consumed;
 
   ctx.totpLimiter.reset(accountKey);
   ctx.totpTokenLimiter.reset(tokenKey);
@@ -5874,7 +6288,13 @@ async function handleLoginTotp(req, res, ctx) {
     ip,
     userAgent: req.headers['user-agent'] ?? null,
     ttlSeconds,
+    expectedAuthEpoch,
   });
+  // #1082：null ⇒ 认证状态已变（口令在 TOTP 二因素期间被重设，正是 issue 里的那个窗口）⇒ 按认证失败
+  //   处理（本步既有等价码 pending_expired，不新增错误码），不写会话 cookie。
+  if (!session) {
+    throw new HttpError(401, 'pending_expired', 'pending_token 过期或已使用，请重新登录', { en: 'pending_token expired or already used, please log in again' });
+  }
   await auditLoginSuccess(pool, result.user, 'totp');
   // 片 D：TOTP 第二因素成功 ⇒ 清去重键（用 result.user.login，与该步失败时解析的 login 同形）。
   loginAudit.resetLoginFailure(result.user.login, ip);
@@ -5987,10 +6407,10 @@ async function requireSession(req, ctx) {
   const cookieToken = getCookie(req, ctx.config.cookie.name);
   const bearer = getBearerToken(req);
   if (!cookieToken && !bearer.present) {
-    throw new HttpError(401, 'unauthorized', 'unauthorized');
+    throw new HttpError(401, 'unauthorized', '未认证', { en: 'unauthorized' });
   }
   const session = await resolveSession(req, ctx);
-  if (!session) throw new HttpError(401, 'unauthorized', 'unauthorized');
+  if (!session) throw new HttpError(401, 'unauthorized', '未认证', { en: 'unauthorized' });
   return session;
 }
 
@@ -6065,7 +6485,7 @@ async function handleForwardAuth(req, res, ctx) {
     // #241：deny 也带 CORS 头（状态码与错误信封不变）。落点在 portal：实测 Traefik v3.7.13
     // 会把 auth 子响应的头透给客户端，所以无需在边缘再加 cors 中间件（避免与上游应用自带的
     // ACAO 重复，那会让浏览器报「multiple values」而打断本已正常的带凭据请求）。
-    return sendJson(res, result.status, errorBody(result.code, result.message), corsDenyHeaders(origin));
+    return sendJson(res, result.status, errorBody(result.code, denyMessage(result, req)), corsDenyHeaders(origin));
   }
 
   // 放行 → allocated→active 幂等升级（fde-platform §8.6）；不写 route outbox、不重发路由。
@@ -6214,7 +6634,7 @@ async function handlePreviewTicket(req, res, ctx, portId) {
   });
   if (result.error) {
     const { status, code } = result.error;
-    throw new HttpError(status, code, code === 'not_found' ? 'not found' : code);
+    throw new HttpError(status, code, code === 'not_found' ? '不存在' : code, { en: code === 'not_found' ? 'not found' : code });
   }
 
   // 记录本次成功签发（作为限流计数），防单用户短时刷 ticket。
@@ -6259,19 +6679,19 @@ async function handleBatchPreviewTickets(req, res, ctx) {
 
   // ① 形状校验（零 SQL）：可选字段；给了就必须是非空、无重复、合法的 UUID 字符串数组，且不超过上限。
   //    `details.field` 恒为 `allocation_ids`（前端按 field 定位输入，不解析文案）。
-  const invalid = (message) => new HttpError(400, 'validation_failed', message, { details: { field: 'allocation_ids' } });
+  const invalid = (message, en) => new HttpError(400, 'validation_failed', message, { details: { field: 'allocation_ids' }, en });
   let requestedIds = null;
   if (rawIds !== undefined && rawIds !== null) {
-    if (!Array.isArray(rawIds)) throw invalid('allocation_ids 必须是字符串数组');
-    if (rawIds.length === 0) throw invalid('allocation_ids 不能为空数组（不传该字段表示「本 FDE 全部活行」）');
+    if (!Array.isArray(rawIds)) throw invalid('allocation_ids 必须是字符串数组', 'allocation_ids must be an array of strings');
+    if (rawIds.length === 0) throw invalid('allocation_ids 不能为空数组（不传该字段表示「本 FDE 全部活行」）', 'allocation_ids must not be an empty array (omit the field to mean every live row of this FDE)');
     if (rawIds.length > PREVIEW_PORT_COUNT) {
-      throw invalid(`一次最多签发 ${PREVIEW_PORT_COUNT} 张预览票（收到 ${rawIds.length} 个 allocation_ids）`);
+      throw invalid(`一次最多签发 ${PREVIEW_PORT_COUNT} 张预览票（收到 ${rawIds.length} 个 allocation_ids）`, `at most ${PREVIEW_PORT_COUNT} preview tickets per request (received ${rawIds.length} allocation_ids)`);
     }
     requestedIds = rawIds.map((raw) => {
-      if (typeof raw !== 'string' || !UUID_RE.test(raw.toLowerCase())) throw invalid('allocation_ids 的每一项都必须是 allocation UUID');
+      if (typeof raw !== 'string' || !UUID_RE.test(raw.toLowerCase())) throw invalid('allocation_ids 的每一项都必须是 allocation UUID', 'every item of allocation_ids must be an allocation UUID');
       return raw.toLowerCase();
     });
-    if (new Set(requestedIds).size !== requestedIds.length) throw invalid('allocation_ids 不允许重复（同一行签两张票只会浪费一张）');
+    if (new Set(requestedIds).size !== requestedIds.length) throw invalid('allocation_ids 不允许重复（同一行签两张票只会浪费一张）', 'allocation_ids must not contain duplicates (two tickets for the same row just waste one)');
   }
 
   // ② 解析目标行（一次 SELECT，**零签发**）：显式 id 走归属校验；不给则取本 FDE 全部活行（port ASC）。
@@ -6289,14 +6709,14 @@ async function handleBatchPreviewTickets(req, res, ctx) {
     });
     if (rejected) {
       // 不区分「不存在 / 已释放 / 别人的」：三种都回同一句（否则就成了存在性探针）。
-      throw new HttpError(404, 'not_found', 'not found');
+      throw new HttpError(404, 'not_found', '不存在', { en: 'not found' });
     }
     targets = requestedIds.map((id) => byId.get(id));
   } else {
     targets = await portalloc.listFdePreviewPorts(ctx.pool, { fdeId: session.user.id });
     if (targets.length > PREVIEW_PORT_COUNT) {
       // 平台不变式是一块 = `PREVIEW_PORT_COUNT` 行；活行超上限（历史遗留）只能显式分批签。
-      throw invalid(`本 FDE 的活行有 ${targets.length} 条，超过一次上限 ${PREVIEW_PORT_COUNT}：请显式传 allocation_ids 分批签`);
+      throw invalid(`本 FDE 的活行有 ${targets.length} 条，超过一次上限 ${PREVIEW_PORT_COUNT}：请显式传 allocation_ids 分批签`, `this FDE has ${targets.length} live rows, above the per-request limit of ${PREVIEW_PORT_COUNT}: pass allocation_ids explicitly to issue them in batches`);
     }
   }
   // 没有可签的行（admin 无 FDE / 尚未分段）：201 + 空列表（与 GET /api/me/ports 的「空列表不是 404」同口径），
@@ -6339,7 +6759,7 @@ async function handleBatchPreviewTickets(req, res, ctx) {
       });
       if (result.error) {
         const { status, code } = result.error;
-        throw new HttpError(status, code, code === 'not_found' ? 'not found' : code);
+        throw new HttpError(status, code, code === 'not_found' ? '不存在' : code, { en: code === 'not_found' ? 'not found' : code });
       }
       ctx.previewTicketLimiter.recordFailure(rlKey);
       issued.push({ target, result });
@@ -6719,16 +7139,21 @@ async function handleInternal(req, res, ctx, url) {
   // #845：内部通道没有浏览器、没有 cookie 罐子 ⇒ 语言只能从「这条请求属于谁」取。
   // 只在内部面设置（浏览器路径不设 ⇒ 那边继续只按请求自带的 `Cookie: locale=` / `Accept-Language` 谈判，账号值不插队）。
   req.localeHint = user.locale ?? null;
+  // #1031 第5片：本函数内两处兜底 404（`sessions/*` 与 `runs/*` 末尾）是**直写** errorBody、不经
+  // `pickMessage`。语言口径与请求 catch 逐字一致（#845：内部面按属主 profile，先归一再回退请求头），
+  // 不是新机制——是把 :1133 那两行搬到唯一需要它的地方。
+  const _localeHint = normalizeUserLocale(req.localeHint);
+  const locale = (_localeHint.ok ? _localeHint.value : null) ?? resolveRequestLocale(req);
 
   // SSE 下行通道（§9.12）
   if (pathname === '/api/internal/stream') {
-    if (req.method !== 'GET') throw new HttpError(405, 'method_not_allowed', 'method not allowed');
+    if (req.method !== 'GET') throw methodNotAllowed();
     return handleInternalStream(req, res, ctx, identity);
   }
 
   // U1 claim（长轮询，§9.3）
   if (pathname === '/api/internal/claim') {
-    if (req.method !== 'POST') throw new HttpError(405, 'method_not_allowed', 'method not allowed');
+    if (req.method !== 'POST') throw methodNotAllowed();
     requireJson(req);
     const body = await readJsonBody(req);
     const capacity = body.capacity ?? 1;
@@ -6774,7 +7199,7 @@ async function handleInternal(req, res, ctx, url) {
   //   ② 审计只记 server / 槽位名，绝不记值；
   //   ③ 响应不缓存（no-store），避免中间层留存。
   if (pathname === '/api/internal/mcp/servers') {
-    if (req.method !== 'GET') throw new HttpError(405, 'method_not_allowed', 'method not allowed');
+    if (req.method !== 'GET') throw methodNotAllowed();
     // ⚠ `fde_name` 在 `identity.container` 上，**不在** `identity.user` 上（真机 e2e 抓到的）：
     // 写成 `user.fde_name` ⇒ 恒 undefined ⇒ 早退空清单 ⇒ 症状是「装了 MCP 但 run 里 declared=1
     // registered=0 missing=1」，而 portal 侧一切正常（没有任何报错）。
@@ -6809,7 +7234,7 @@ async function handleInternal(req, res, ctx, url) {
   // 而拿到凭据就等于拿到“能直连那堆内网”的能力——而“不直连私网”正是要保的边界。
   // 所以这里只给三样：入口（本端点）、卡尺（下面三条授权判据）、账（两条审计）。
   if (pathname === '/api/internal/mcp/hub/call') {
-    if (req.method !== 'POST') throw new HttpError(405, 'method_not_allowed', 'method not allowed');
+    if (req.method !== 'POST') throw methodNotAllowed();
     requireJson(req);
     const body = await readJsonBody(req);
     const slug = typeof body?.slug === 'string' ? body.slug : '';
@@ -6873,7 +7298,9 @@ async function handleInternal(req, res, ctx, url) {
       return sendJson(res, 200, { ok: true, result });
     } catch (err) {
       const code = String(err?.code ?? mcpHubLib.HUB_ERRORS.UNREACHABLE);
-      const status = mcpHubLib.HTTP_STATUS_FOR_HUB_ERROR[code] ?? 502;
+      // `code` 来自 MCP hub 响应、可以是任意串：只认自有属性，不能让 `'constructor'` 这类名把
+      // HTTP 状态变成一个函数（见 `dict.js#ownValue`）；表外的错误码照旧落回 502。
+      const status = ownValue(mcpHubLib.HTTP_STATUS_FOR_HUB_ERROR, code, 502);
       // （错误计数已在内层 `callTool` 的 try/catch 里记过 ⇒ 这里不再记，避免双计）
       await auth.audit(ctx.pool, {
         actorId: null,
@@ -6887,7 +7314,7 @@ async function handleInternal(req, res, ctx, url) {
     }
   }
   if (pathname === '/api/internal/mcp/tools-cache') {
-    if (req.method !== 'POST') throw new HttpError(405, 'method_not_allowed', 'method not allowed');
+    if (req.method !== 'POST') throw methodNotAllowed();
     requireJson(req);
     const body = await readJsonBody(req);
     const slug = typeof body?.slug === 'string' ? body.slug : '';
@@ -6898,7 +7325,7 @@ async function handleInternal(req, res, ctx, url) {
     return sendJson(res, 200, out);
   }
   if (pathname === '/api/internal/heartbeat') {
-    if (req.method !== 'POST') throw new HttpError(405, 'method_not_allowed', 'method not allowed');
+    if (req.method !== 'POST') throw methodNotAllowed();
     requireJson(req);
     const body = await readJsonBody(req);
     // issue #289：把 serve 进程的 llmGateway 单例透传给心跳对账；必须传 ctx.llmGateway 本身，
@@ -6910,7 +7337,7 @@ async function handleInternal(req, res, ctx, url) {
   // U11 approval 结果轮询兜底（§9.10）
   const approvalMatch = pathname.match(/^\/api\/internal\/approvals\/([^/]+)$/);
   if (approvalMatch) {
-    if (req.method !== 'GET') throw new HttpError(405, 'method_not_allowed', 'method not allowed');
+    if (req.method !== 'GET') throw methodNotAllowed();
     const approvalId = decodeURIComponent(approvalMatch[1]);
     const result = await internal.getApproval(ctx.pool, { container, user, approvalId, claimToken: claimTokenHeader(req) });
     return sendJson(res, 200, result);
@@ -6931,7 +7358,7 @@ async function handleInternal(req, res, ctx, url) {
     const base = { container, user, key, claimToken, writerRunId };
 
     if (sub === '') {
-      if (req.method !== 'GET') throw new HttpError(405, 'method_not_allowed', 'method not allowed');
+      if (req.method !== 'GET') throw methodNotAllowed();
       const limit = Number(url.searchParams.get('limit') || 10000);
       // issue #338：游标是**不透明串** `<round>:<append_seq>`（真 keyset 断点），必须**原样透传**——
       // 旧代码 `Number(...)` 会把 `"1:1070"` 变成 `NaN` ⇒ 第二页从「从头」重读 ⇒ agentd 的分页循环
@@ -6946,7 +7373,7 @@ async function handleInternal(req, res, ctx, url) {
     }
     const sessionRoundMatch = sub.match(/^\/rounds\/(\d+)$/);
     if (sessionRoundMatch) {
-      if (req.method !== 'PUT') throw new HttpError(405, 'method_not_allowed', 'method not allowed');
+      if (req.method !== 'PUT') throw methodNotAllowed();
       requireJson(req);
       const body = await readJsonBody(req, INTERNAL_ROUND_LIMIT);
       const result = await internal.putSessionRound(ctx.pool, { ...base, round: Number(sessionRoundMatch[1]), body });
@@ -6956,7 +7383,7 @@ async function handleInternal(req, res, ctx, url) {
     //   issue #640 删除：erix-agent 0.33.0 不再读写 run snapshot ⇒ 落到本分支末尾的 **404 `not_found`**
     //   （不是 405：路径本身已不存在，旧 agentd 打过来要当「端点没了」而非「方法不对」）。
     if (sub === '/runstate/status') {
-      if (req.method !== 'GET') throw new HttpError(405, 'method_not_allowed', 'method not allowed');
+      if (req.method !== 'GET') throw methodNotAllowed();
       const result = await internal.loadSessionRunStateStatus(ctx.pool, base);
       if (result === null) {
         res.writeHead(204);
@@ -6987,7 +7414,7 @@ async function handleInternal(req, res, ctx, url) {
         const result = await internal.clearSessionRecoveryRows(ctx.pool, base);
         return sendJson(res, 200, result); // {cleared:true|false}
       }
-      throw new HttpError(405, 'method_not_allowed', 'method not allowed');
+      throw methodNotAllowed();
     }
     if (sub === '/runstate') {
       if (req.method === 'PUT') {
@@ -7005,9 +7432,10 @@ async function handleInternal(req, res, ctx, url) {
         }
         return sendJson(res, 200, result);
       }
-      throw new HttpError(405, 'method_not_allowed', 'method not allowed');
+      throw methodNotAllowed();
     }
-    return sendJson(res, 404, errorBody('not_found', 'not found'));
+    // #1031 第5片：`/api/internal/sessions/*` 未匹配子路径的兜底 404。
+    return sendJson(res, 404, errorBody('not_found', locale === 'en' ? 'not found' : '不存在'));
   }
 
   // runs/:id/*
@@ -7018,7 +7446,7 @@ async function handleInternal(req, res, ctx, url) {
     const claimToken = claimTokenHeader(req);
 
     if (sub === '/state') {
-      if (req.method !== 'PUT') throw new HttpError(405, 'method_not_allowed', 'method not allowed');
+      if (req.method !== 'PUT') throw methodNotAllowed();
       requireJson(req);
       const body = await readJsonBody(req);
       // #322 真机取证：`config` 必须下传 —— 自动改名要在 portal 侧调网关，网关地址只有 ctx.config 里那份
@@ -7027,14 +7455,14 @@ async function handleInternal(req, res, ctx, url) {
       return sendJson(res, 200, result);
     }
     if (sub === '/events') {
-      if (req.method !== 'POST') throw new HttpError(405, 'method_not_allowed', 'method not allowed');
+      if (req.method !== 'POST') throw methodNotAllowed();
       requireJson(req);
       const body = await readJsonBody(req, INTERNAL_EVENTS_LIMIT);
       const result = await internal.postEvents(ctx.pool, { container, user, runId, claimToken, body });
       return sendJson(res, 200, result);
     }
     if (sub === '/release') {
-      if (req.method !== 'POST') throw new HttpError(405, 'method_not_allowed', 'method not allowed');
+      if (req.method !== 'POST') throw methodNotAllowed();
       requireJson(req);
       const body = await readJsonBody(req);
       const result = await internal.releaseRun(ctx.pool, { container, user, runId, claimToken, body });
@@ -7043,7 +7471,7 @@ async function handleInternal(req, res, ctx, url) {
     // ⚠ 旧 U8/U9（`PUT /runs/:id/checkpoint` 与 `GET /runs/:id/checkpoint/latest`）已随 issue #640 删除
     //   （run snapshot 整条竖切退役）⇒ 两个路径现在落到本函数末尾的 **404 `not_found`**，不是 405/500。
     if (sub === '/runstate/status') {
-      if (req.method !== 'GET') throw new HttpError(405, 'method_not_allowed', 'method not allowed');
+      if (req.method !== 'GET') throw methodNotAllowed();
       const result = await internal.loadRunStateStatus(ctx.pool, { container, user, runId, claimToken });
       if (result === null) {
         res.writeHead(204);
@@ -7068,17 +7496,17 @@ async function handleInternal(req, res, ctx, url) {
         }
         return sendJson(res, 200, result);
       }
-      throw new HttpError(405, 'method_not_allowed', 'method not allowed');
+      throw methodNotAllowed();
     }
     if (sub === '/transcript') {
-      if (req.method !== 'GET') throw new HttpError(405, 'method_not_allowed', 'method not allowed');
+      if (req.method !== 'GET') throw methodNotAllowed();
       const limit = Number(url.searchParams.get('limit') || 10000);
       const cursor = url.searchParams.get('cursor') ? Number(url.searchParams.get('cursor')) : null;
       const result = await internal.getTranscript(ctx.pool, { container, user, runId, claimToken, limit, cursor });
       return sendJson(res, 200, result);
     }
     if (sub === '/transcript/recall') {
-      if (req.method !== 'GET') throw new HttpError(405, 'method_not_allowed', 'method not allowed');
+      if (req.method !== 'GET') throw methodNotAllowed();
       const fromRound = Number(url.searchParams.get('from_round') ?? 0);
       const toRoundRaw = url.searchParams.get('to_round');
       const toRound = toRoundRaw === null ? null : Number(toRoundRaw);
@@ -7088,7 +7516,7 @@ async function handleInternal(req, res, ctx, url) {
     }
     if (sub === '/artifact') {
       // U13（issue #64 R1）：run 终态产物 bundle 上传。终态后租约已释放 → 仅容器 token + 属主校验。
-      if (req.method !== 'PUT') throw new HttpError(405, 'method_not_allowed', 'method not allowed');
+      if (req.method !== 'PUT') throw methodNotAllowed();
       const maxBytes = ctx.config.artifactMaxBytes ?? 20 * 1024 * 1024;
       // +1 余量：恰好超限的请求也能给出 413 而非连接截断。
       const data = await readRawBody(req, maxBytes + 1);
@@ -7106,7 +7534,7 @@ async function handleInternal(req, res, ctx, url) {
       return sendJson(res, 200, result);
     }
     if (sub === '/approvals') {
-      if (req.method !== 'POST') throw new HttpError(405, 'method_not_allowed', 'method not allowed');
+      if (req.method !== 'POST') throw methodNotAllowed();
       requireJson(req);
       const body = await readJsonBody(req);
       const result = await internal.createApproval(ctx.pool, { container, user, runId, claimToken, body });
@@ -7115,7 +7543,7 @@ async function handleInternal(req, res, ctx, url) {
 
     const roundMatch = sub.match(/^\/transcript\/rounds\/(\d+)$/);
     if (roundMatch) {
-      if (req.method !== 'PUT') throw new HttpError(405, 'method_not_allowed', 'method not allowed');
+      if (req.method !== 'PUT') throw methodNotAllowed();
       requireJson(req);
       const body = await readJsonBody(req, INTERNAL_ROUND_LIMIT);
       const round = Number(roundMatch[1]);
@@ -7124,7 +7552,8 @@ async function handleInternal(req, res, ctx, url) {
     }
   }
 
-  return sendJson(res, 404, errorBody('not_found', 'not found'));
+  // #1031 第5片：`/api/internal/*` 未匹配子路径的兜底 404（runner 侧只读 code/status，改文案不碰契约）。
+  return sendJson(res, 404, errorBody('not_found', locale === 'en' ? 'not found' : '不存在'));
 }
 
 /** SSE 下行：注册到 hub，15s 保活，断开时注销（§9.12）。 */
@@ -7149,14 +7578,17 @@ function handleInternalStream(req, res, ctx, identity) {
 
 async function serveStatic(req, res, ctx, url) {
   if (req.method !== 'GET' && req.method !== 'HEAD') {
-    throw new HttpError(405, 'method_not_allowed', 'method not allowed');
+    throw methodNotAllowed();
   }
+  // #1031 第5片：静态面的 403/404 是**直写** errorBody（没有 Error 对象、不经 `pickMessage`）
+  // ⇒ 照 :1255 的既有样式就地按 locale 二选一；本层算一次供下面几处与 `sendStaticFile` 共用。
+  const locale = resolveRequestLocale(req);
   const staticRoot = path.resolve(ctx.config.staticDir);
   let rel;
   try {
     rel = decodeURIComponent(url.pathname);
   } catch {
-    throw new HttpError(400, 'validation_failed', 'invalid path');
+    throw new HttpError(400, 'validation_failed', '路径不合法', { en: 'invalid path' });
   }
   // issue #61 P2 翻转：/ 服务 Vue SPA——dist 由 Docker 多阶段构建注入 staticDir/app/
   //（vite base '/'，产物引用 /assets/*，故 /assets/ 前缀映射到注入目录；hash 路由承担子路径，
@@ -7167,26 +7599,28 @@ async function serveStatic(req, res, ctx, url) {
   const filePath = path.resolve(staticRoot, `.${rel}`);
   const relPath = path.relative(staticRoot, filePath);
   if (relPath.startsWith('..') || path.isAbsolute(relPath)) {
-    return sendJson(res, 403, errorBody('forbidden', 'forbidden'));
+    // #1031 第5片：路径穿越越界的 403；译名复用 :1953 `HttpError(403,'forbidden',…)` 的同词对。
+    return sendJson(res, 403, errorBody('forbidden', locale === 'en' ? 'forbidden' : '无权访问'));
   }
   try {
     const stat = fs.statSync(filePath);
-    if (!stat.isFile()) return sendJson(res, 404, errorBody('not_found', 'not found'));
-    return sendStaticFile(res, filePath);
+    if (!stat.isFile()) return sendJson(res, 404, errorBody('not_found', locale === 'en' ? 'not found' : '不存在'));
+    return sendStaticFile(res, filePath, locale);
   } catch {
-    return sendJson(res, 404, errorBody('not_found', 'not found'));
+    return sendJson(res, 404, errorBody('not_found', locale === 'en' ? 'not found' : '不存在'));
   }
 }
 
-/** 发送单个静态文件（serveStatic 专用；不存在走 404）。 */
-function sendStaticFile(res, filePath) {
+/** 发送单个静态文件（serveStatic 专用；不存在走 404）。`locale` 由 serveStatic 传入：本函数拿不到 `req`，
+ *  语言只能在有 `req` 的那层算（#1031 第5片）。 */
+function sendStaticFile(res, filePath, locale) {
   try {
     const stat = fs.statSync(filePath);
-    if (!stat.isFile()) return sendJson(res, 404, errorBody('not_found', 'not found'));
+    if (!stat.isFile()) return sendJson(res, 404, errorBody('not_found', locale === 'en' ? 'not found' : '不存在'));
     const contentType = MIME[path.extname(filePath).toLowerCase()] || 'application/octet-stream';
     res.writeHead(200, { 'Content-Type': contentType });
     fs.createReadStream(filePath).pipe(res);
   } catch {
-    return sendJson(res, 404, errorBody('not_found', 'not found'));
+    return sendJson(res, 404, errorBody('not_found', locale === 'en' ? 'not found' : '不存在'));
   }
 }

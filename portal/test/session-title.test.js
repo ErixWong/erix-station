@@ -174,7 +174,8 @@ function sessionsPool() {
       queries.push({ sql, params });
       if (sql.includes('SELECT fde_name FROM users')) return { rows: [{ fde_name: 'alice' }] };
       if (sql.startsWith('INSERT INTO chat_sessions')) {
-        state.row = { ...state.row, title: params[2], title_source: params[4] };
+        // #1081：INSERT 列已删 `model` ⇒ title_source 从 params[4] 前移到 params[3]。
+        state.row = { ...state.row, title: params[2], title_source: params[3] };
         return { rows: [{ ...state.row }] };
       }
       if (sql.startsWith('UPDATE chat_sessions')) {
@@ -200,13 +201,13 @@ test('createSession：不传 title → title_source=auto（等待自动标题）
     const s1 = await createSession(p1, { userId: 'u1', projectId: '~/projects/demo', config: cfg });
     assert.equal(s1.title_source, 'auto');
     const insert1 = p1.queries.find((q) => q.sql.startsWith('INSERT INTO chat_sessions'));
-    assert.equal(insert1.params[4], 'auto');
+    assert.equal(insert1.params[3], 'auto');
 
     const p2 = sessionsPool();
     const s2 = await createSession(p2, { userId: 'u1', projectId: '~/projects/demo', title: '我的会话', config: cfg });
     assert.equal(s2.title_source, 'manual', '建会话显式起名 = 手工标题，自动更新不得覆盖');
     const insert2 = p2.queries.find((q) => q.sql.startsWith('INSERT INTO chat_sessions'));
-    assert.equal(insert2.params[4], 'manual');
+    assert.equal(insert2.params[3], 'manual');
   } finally {
     fs.rmSync(userSpaceRoot, { recursive: true, force: true });
   }

@@ -90,8 +90,11 @@ async function hit(base, { method, p, cookie, ct = 'application/json', body }) {
 }
 
 /**
- * 8 类最常撞的 http.js 抛错。每类给出一个「造请求」的工厂（接 base/cookie，locale 腿由外部拼），
+ * 12 类最常撞的 http.js 抛错。每类给出一个「造请求」的工厂（接 base/cookie，locale 腿由外部拼），
  * 以及期望的 zh / en 文案（逐字，抄自抛出点）。`withCookie` 标记该路由需带管理员会话 cookie。
+ *
+ * #1031 第3片新增后 4 类：那批「原本纯英文、没 `en` 对」的抛点收进双语机制后的英文腿钉子
+ * （405 单一出口 `methodNotAllowed()` / 401 / 413 / 404 会话不存在）——只改中文侧不算接上双语。
  */
 const CASES = [
   {
@@ -150,9 +153,38 @@ const CASES = [
     zh: 'to 必须是有效邮箱地址',
     en: 'to must be a valid email address',
   },
+  // ---- 以下为 #1031 第3片（用户面文案双语）新增：每类的 en 腿就是「`en` 对真接上了」的判据 ----
+  {
+    name: '405 单一出口 methodNotAllowed()（原 63 处手抄样板收在一处）',
+    withCookie: true,
+    req: (base, cookie) => ({ method: 'GET', p: '/api/me/password', cookie }),
+    zh: '请求方法不被允许',
+    en: 'method not allowed',
+  },
+  {
+    name: '401 未认证：登出没带会话 cookie',
+    withCookie: false,
+    req: () => ({ method: 'POST', p: '/api/auth/logout', body: {} }),
+    zh: '未认证',
+    en: 'unauthorized',
+  },
+  {
+    name: '413 请求体过大（默认 JSON body 上限 64 KiB）',
+    withCookie: false,
+    req: () => ({ method: 'POST', p: '/api/auth/login', body: JSON.stringify({ login: 'x', password: 'y'.repeat(70 * 1024) }) }),
+    zh: '请求体过大',
+    en: 'request body too large',
+  },
+  {
+    name: '404 会话不存在：GET /api/sessions/<uuid>（fake pool 无此行）',
+    withCookie: true,
+    req: (base, cookie) => ({ method: 'GET', p: '/api/sessions/9b2f8f6e-0000-4000-8000-000000000009', cookie }),
+    zh: '会话不存在',
+    en: 'session not found',
+  },
 ];
 
-test('http.js 报错文案：locale=en 出英文逐字、缺省出中文逐字（8 类各两腿）', async () => {
+test('http.js 报错文案：locale=en 出英文逐字、缺省出中文逐字（12 类各两腿）', async () => {
   const { base, cookie, close } = await startServer();
   try {
     for (const c of CASES) {
@@ -230,4 +262,223 @@ test('login-email-code 与 idempotency 的内部断言（RangeError/Error/TypeEr
 
   // 结论：http.js catch 中这三类都落最后兜底，兜底现按语言挑 sendJson(res, 500, errorBody('internal', locale === 'en' ? 'internal error' : '服务器内部错误'))，
   // 中文断言文案永远不会出现在客户端响应体里，无需补 en。
+});
+
+// ---------------------------------------------------------------------------
+// #1031 返修：预览 host 的 deny 文案（`preview.js#deny` → `http.js#denyMessage`）
+//
+// 为什么单独一条：deny 的结果**不经** `pickMessage`（那是 Error 的口），走的是
+// `errorBody(result.code, result.message)` 直写。所以它的语言选择是另一条代码路径，
+// 上面 CASES 那套（都经 pickMessage）覆盖不到它。
+// 预览 host 的 deny 是**用户面**：用户在浏览器里直接打开 `<fde>-p-<port>.<域名>` 看到的就是它。
+// ---------------------------------------------------------------------------
+
+/** 只有 forward-auth 需要的最小池：一条 allocated 的 port_allocation + 审计槽。 */
+class ForwardAuthPool extends FakePool {
+  constructor() {
+    super({ users: [] });
+  }
+
+  async query(sql, params = []) {
+    if (sql.includes('INSERT INTO audit_log')) return { rows: [] };
+    if (sql.includes('FROM port_allocations a')) {
+      return {
+        rows: [{
+          id: 'pa1', fde_id: 'u1', state: 'allocated', exposure: 'private',
+          hostname: 'alice-p-4100.fde.erix.vip', fde_name: 'alice', user_status: 'active',
+        }],
+      };
+    }
+    return super.query(sql, params);
+  }
+}
+
+async function startForwardAuthServer() {
+  const staticDir = trackTmp(fs.mkdtempSync(path.join(os.tmpdir(), 'station-http-msg-static-')));
+  const config = {
+    cookie: cookieSettings('dev-msg-fa', 604800),
+    sessionTtlSeconds: 604800, sessionRenewIntervalSeconds: 3600,
+    loginRateLimit: { maxFailures: 100, windowMs: 60_000, blockMs: 60_000, maxEntries: 10000 },
+    totpRateLimit: { maxFailures: 100, windowMs: 60_000, blockMs: 60_000, perTokenMaxFailures: 100, maxEntries: 10000 },
+    kdfConcurrency: 2, kdfQueueLimit: 100, kdfQueueTimeoutMs: 30000,
+    maxLoginLength: 128, maxPasswordLength: 256,
+    totp: { issuer: 'erix-station-test', digits: 6, period: 30, window: 1 },
+    dockerHost: 'tcp://127.0.0.1:1', staticDir,
+  };
+  const server = createServer({
+    pool: new ForwardAuthPool(), config, docker: null,
+    llmGateway: { async listCredentials() { return { credentials: [] }; }, async listModels() { return { data: [] }; } },
+    log: { error: () => {}, warn: () => {}, log: () => {} },
+  });
+  await new Promise((res) => server.listen(0, '127.0.0.1', res));
+  return { base: `http://127.0.0.1:${server.address().port}`, close: () => new Promise((res) => server.close(res)) };
+}
+
+async function hitForwardAuth(base, headers) {
+  const res = await fetch(`${base}/api/forward-auth`, {
+    method: 'POST',
+    headers: {
+      'x-forwarded-host': 'alice-p-4100.fde.erix.vip',
+      'x-forwarded-uri': '/',
+      'x-forwarded-method': 'GET',
+      'x-forwarded-proto': 'https',
+      ...headers,
+    },
+  });
+  return { status: res.status, error: (await res.json())?.error };
+}
+
+test('#1031 预览 deny 双语：无票访问 ⇒ 中文腿（默认）与英文腿（Cookie: locale=en）逐字各自成立', async () => {
+  const s = await startForwardAuthServer();
+  try {
+    // 中文腿：不带任何语言线索 ⇒ DEFAULT_LOCALE(zh-CN)，中文原文。
+    const zh = await hitForwardAuth(s.base, {});
+    assert.equal(zh.status, 403);
+    assert.equal(zh.error.code, 'preview_ticket_required', '错误码不变（形状不动）');
+    assert.equal(zh.error.message, '需要预览票才能访问', '中文腿逐字');
+    assert.equal('en' in zh.error, false, '`en` 不许外泄到错误体');
+
+    // 英文腿：`Cookie: locale=en`。
+    const en = await hitForwardAuth(s.base, { cookie: 'locale=en' });
+    assert.equal(en.status, 403);
+    assert.equal(en.error.code, 'preview_ticket_required');
+    assert.equal(en.error.message, 'preview ticket required', '英文腿逐字');
+
+    // 第二根腿：`Accept-Language`（没设过 locale cookie 的用户走这条；它靠 routes.js 的
+    // `authRequestHeaders` 白名单被转发进来——白名单缺它这条就会恒落回中文）。
+    // ⚠ 本腿证明的**只有**「portal 收到 Accept-Language 时会选英文」这一层。真机上它成不成立还取决于
+    //   运行中的 Traefik 是否加载了含该头的配置（`routes.test.js` 只证明生成器会写出它）——
+    //   那一段需要真机 e2e，不在本单覆盖内。别把这条绿当成「真机通了」。
+    const byHeader = await hitForwardAuth(s.base, { 'accept-language': 'en-US,en;q=0.9' });
+    assert.equal(byHeader.status, 403, '状态码不变（只是文案换语言）');
+    assert.equal(byHeader.error.code, 'preview_ticket_required', '错误码不变');
+    assert.equal(byHeader.error.message, 'preview ticket required', 'Accept-Language 腿');
+  } finally {
+    await s.close();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// #1031 第 5 片：**不经 `pickMessage`** 的直写 `errorBody(code, message)`
+//
+// 上面 CASES 那一整批都经 `throw` ⇒ 出口有 `pickMessage` 挑语言。这一批没有 Error 对象：
+// routeApi / handleAdminApi 的兜底 404、静态面的 403/404、以及 #234 的 CSRF 拒绝，都是
+// `sendJson(res, status, errorBody(code, '裸文案'))`——语言必须在调用点显式选，否则英文文案
+// 直接发给中文用户。修法照本文件既有样式（http.js :1255 / :1383 的 `locale === 'en' ? en : zh`）。
+//
+// 为什么必须钉**英文腿**：只把中文文案补上、英文侧仍是硬编码，中文用户看着好了、英文用户拿到中文，
+// 双语并没有接上。故每条都真发一次 `Cookie: locale=en` 的 HTTP 请求，逐字断言 `error.message`。
+// 同时钉住「只换了文案语言」：`code`、状态码、错误体键集合、`csrf.details`、#241 的 CORS deny 头全部不变。
+// ---------------------------------------------------------------------------
+
+/** 一次请求并把响应头带回来（CSRF 那条要钉 #241 的 CORS deny 头没被顺手改掉）。 */
+async function hitWithHeaders(base, { method, p, cookie, ct = 'application/json', body, origin }) {
+  const headers = {};
+  if (ct) headers['content-type'] = ct;
+  if (cookie) headers['cookie'] = cookie;
+  if (origin) headers.origin = origin;
+  const res = await fetch(base + p, {
+    method, headers,
+    body: body === undefined ? undefined : (typeof body === 'string' ? body : JSON.stringify(body)),
+  });
+  const text = await res.text();
+  let json = null;
+  try { json = JSON.parse(text); } catch { /* 非 JSON：留 null */ }
+  return { status: res.status, error: json?.error, headers: res.headers };
+}
+
+const DIRECT_CASES = [
+  {
+    name: '未知 API 路由 404（routeApi 兜底：旧书签 / 前端写错路径都会撞上来）',
+    withCookie: false,
+    req: () => ({ method: 'GET', p: '/api/this-route-does-not-exist' }),
+    status: 404, code: 'not_found',
+    zh: '不存在', en: 'not found', // 复用 http.js :6653 的同词对，不自创译名
+  },
+  {
+    name: 'admin 面未匹配路由 404（handleAdminApi 兜底）',
+    withCookie: true,
+    req: (base, cookie) => ({ method: 'GET', p: '/api/admin/no-such-admin-route', cookie }),
+    status: 404, code: 'not_found',
+    zh: '不存在', en: 'not found',
+  },
+  {
+    // ⚠ 判据边界（评审 nit，已核实）：这条打的是 **serveStatic 的首次 statSync 失败**那处兜底
+    //   （`http.js:7558-7559`），**不是** `sendStaticFile` 里的两个 locale 分支（`:7568`/`:7573`）——
+    //   后者只有「两次同步 stat 之间文件被并发删/替换」才会走到，本用例到不了。别把它读成
+    //   「sendStaticFile 已覆盖」。（要真覆盖得加一个可控的二次 stat seam，本片不做。）
+    name: '静态资源缺失 404（serveStatic 首次 stat 失败那处兜底；不含 sendStaticFile 的二次 stat 分支）',
+    withCookie: false,
+    req: () => ({ method: 'GET', p: '/assets/no-such-asset.js' }),
+    status: 404, code: 'not_found',
+    zh: '不存在', en: 'not found',
+  },
+  {
+    name: '静态路径越界 403（复用 http.js :1953 `HttpError(403,\'forbidden\',…)` 的同词对）',
+    withCookie: false,
+    req: () => ({ method: 'GET', p: '/%2e%2e%2f%2e%2e%2fetc%2fpasswd' }),
+    status: 403, code: 'forbidden',
+    zh: '无权访问', en: 'forbidden',
+  },
+];
+
+test('#1031 第5片 直写 errorBody：locale=en 出英文逐字、缺省出中文逐字（未知 API 路由 / admin 兜底 / 静态 404 / 静态 403）', async () => {
+  const { base, cookie, close } = await startServer();
+  try {
+    for (const c of DIRECT_CASES) {
+      const enCookie = c.withCookie ? `${cookie}; locale=en` : 'locale=en';
+      const zhCookie = c.withCookie ? cookie : undefined;
+
+      const enRes = await hit(base, { ...c.req(base, enCookie), cookie: enCookie });
+      assert.equal(enRes.status, c.status, `${c.name}：en 腿状态码不得随语言变`);
+      assert.ok(enRes.error, `${c.name}：en 腿应返回 error 信封（实际 status=${enRes.status}）`);
+      assert.equal(enRes.error.code, c.code, `${c.name}：en 腿 code 逐字不变`);
+      assert.equal(enRes.error.message, c.en, `${c.name}：en 腿文案逐字`);
+      assert.ok(!('en' in enRes.error), `${c.name}：\`en\` 不得出现在错误体里（en 腿）`);
+
+      const zhRes = await hit(base, { ...c.req(base, zhCookie), cookie: zhCookie });
+      assert.equal(zhRes.status, c.status, `${c.name}：缺省腿状态码`);
+      assert.ok(zhRes.error, `${c.name}：缺省腿应返回 error 信封（实际 status=${zhRes.status}）`);
+      assert.equal(zhRes.error.code, c.code, `${c.name}：缺省腿 code 逐字不变`);
+      assert.equal(zhRes.error.message, c.zh, `${c.name}：缺省腿文案逐字（既有中文行为不破的钉子）`);
+      assert.ok(!('en' in zhRes.error), `${c.name}：\`en\` 不得出现在错误体里（缺省腿）`);
+    }
+  } finally {
+    await close();
+  }
+});
+
+test('#1031 第5片 CSRF 拒绝文案双语：details 与 #241 的 CORS deny 头照旧，只换 message 的语言腿', async () => {
+  const { base, cookie, close } = await startServer();
+  try {
+    const legs = [
+      // 新译名（本单登记）：`跨站写请求被拒绝` / `cross-origin write request rejected`
+      ['缺省腿（中文）', cookie, '跨站写请求被拒绝'],
+      ['en 腿（Cookie: locale=en）', `${cookie}; locale=en`, 'cross-origin write request rejected'],
+    ];
+    for (const [label, ck, expected] of legs) {
+      const res = await hitWithHeaders(base, {
+        method: 'POST', p: '/api/projects', cookie: ck, body: {}, origin: 'https://evil.example',
+      });
+      assert.equal(res.status, 403, `${label}：状态码不变（只换语言）`);
+      assert.equal(res.error.code, 'cross_origin_forbidden', `${label}：错误码不变`);
+      assert.equal(res.error.retryable, false, `${label}：retryable 不变`);
+      assert.equal(res.error.message, expected, `${label}：文案逐字`);
+      assert.ok(!('en' in res.error), `${label}：\`en\` 不得外泄到错误体`);
+      assert.deepEqual(
+        Object.keys(res.error).sort(), ['code', 'details', 'message', 'retryable'],
+        `${label}：错误体键集合不变（details 必须还在）`,
+      );
+      assert.deepEqual(
+        res.error.details, { origin: 'https://evil.example', sec_fetch_site: null, method: 'POST' },
+        `${label}：csrf.details 一字不许丢（审计与客户端定位都靠它）`,
+      );
+      // #241 既有断言所在：deny 必须继续带回 CORS 头，否则浏览器拿不到这条消息。本片没动 sendJson 的头参。
+      assert.equal(res.headers.get('access-control-allow-origin'), 'https://evil.example', `${label}：CORS deny 头照旧`);
+      assert.equal(res.headers.get('access-control-allow-credentials'), 'true', `${label}：CORS deny 头照旧`);
+      assert.equal(res.headers.get('vary'), 'Origin', `${label}：CORS deny 头照旧`);
+    }
+  } finally {
+    await close();
+  }
 });

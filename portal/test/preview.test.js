@@ -642,8 +642,12 @@ test('#57 authorizeForwardAuth：未分配预览域 / 失效书签 → 404 且�
   assert.equal(res.outcome, 'deny');
   assert.equal(res.status, 404);
   assert.equal(res.code, 'not_found', '错误码不变');
-  assert.match(res.message, /preview host not found/, '可操作提示替代 bare not found');
-  assert.match(res.message, /unassigned preview domain or stale bookmark/);
+  // #1031：`message` 现在是**中文原文**，可操作提示改由 `en` 对承载（两条腿都要钉：
+  // 只钉一条的话，把另一条删了也照样绿）。
+  assert.match(res.message, /预览地址不存在/, '中文腿：可操作提示替代 bare not found');
+  assert.match(res.message, /未分配的预览域名/);
+  assert.match(res.en, /preview host not found/, '英文腿：可操作提示');
+  assert.match(res.en, /unassigned preview domain or stale bookmark/);
 });
 
 test('#57 issuePreviewTicket：返回的预览 URL 按公开入口派生（dev http:8090 / 生产 https）', async () => {

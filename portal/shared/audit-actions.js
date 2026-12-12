@@ -452,6 +452,18 @@ export const AUDIT_ACTIONS = Object.freeze([
     readAudit: 'not_required', why: '复用未过期码（免重发）留痕；记哈希前缀不记明文码。', labelKey: 'audit.action.auth.email_code_reused',
     fields: Object.freeze(['login', 'email_hint', 'code_hash_prefix', 'reused_from_code_id', 'expires_at', 'at']),
   }),
+  // #1034：自助重设口令（忘记口令）。两条都与登录邮箱码同族，但 **fields 里一个与码有关的键都没有**：
+  // 这枚码能直接改口令（登录码只能登进去），所以连 12 位哈希前缀也不记——外泄面越小越好。
+  Object.freeze({
+    action: 'auth.password_reset_requested', namespace: 'auth', severity: 'normal',
+    readAudit: 'not_required', why: '重设口令验证码下发（未认证面）；只记 login/sent/reason（四种不发信分叉靠 reason 区分，响应上看不出来），绝不记码。', labelKey: 'audit.action.auth.password_reset_requested',
+    fields: Object.freeze(['login', 'sent', 'reason']),
+  }),
+  Object.freeze({
+    action: 'auth.password_reset_completed', namespace: 'auth', severity: 'high',
+    readAudit: 'not_required', why: '口令被本人重设且全量会话吊销（安全信号 high）；不记口令也不记码，只记 login。', labelKey: 'audit.action.auth.password_reset_completed',
+    fields: Object.freeze(['login']),
+  }),
 
   // ── user 命名空间：自助改密 + 用户面能力市场动作。
   Object.freeze({

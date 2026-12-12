@@ -13,6 +13,7 @@ import { cookieSettings } from '../src/config.js';
 import * as auth from '../src/auth.js';
 
 import { FakePool } from './fake-pool.js';
+import { isStandaloneFdeBindingQuery } from './fake-session-model-derive.js'; // #1081
 import { fakeTranscriptRounds } from './fake-transcript-rounds.js';
 
 const USER = {
@@ -79,7 +80,8 @@ class MessagePool extends FakePool {
       return { rows: [] };
     }
     // issue #117 precheck: active LiteLLM binding with virtual key and selected main model.
-    if (sql.includes('FROM fde_llm_bindings')) {
+    // #1081：会话 SELECT 现在也含 `FROM fde_llm_bindings`（派生 model 列的子查询）⇒ 只认真读绑定行的语句。
+    if (isStandaloneFdeBindingQuery(sql)) {
       return { rows: this.llmUpstreamOk ? [{ ok: 1 }] : [] };
     }
     if (sql.includes('FROM chat_sessions s')) return { rows: [this.sessionRow] };

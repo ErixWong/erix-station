@@ -10,6 +10,7 @@ import crypto from 'node:crypto';
 import { EVENT_TIER_STREAM, eventTierOf } from 'erix-agent'; // issue #502：碎片档的**唯一**判据来自引擎分级表
 import { hashToken, audit } from './auth.js';
 import { purgeExpired } from './idempotency.js';
+import { ownValue } from './dict.js'; // 查表只认自有属性（见 `dict.js#ownValue`）
 // issue #650：宿主指标保留期清理挂**本文件已有的小时级清理槽**（与幂等键 TTL 同一槽）。
 // ⚠ 这行 import 新开了一条循环引用：`internal → system-metrics → provisioner → internal`。它是安全的：
 //   两侧用到的都是**函数声明**（提升）且都只在运行期调用，模块初始化期不读对方导出的 `const`；
@@ -17,7 +18,7 @@ import { purgeExpired } from './idempotency.js';
 import { purgeSystemMetrics } from './system-metrics.js';
 import { allocSeq } from './seq.js';
 import { snapshotQueuedInputs, drainAfterRunTerminal } from './queued-inputs.js'; // #370
-import { getFdeLlmHeartbeatModels } from './llm.js';
+import { getFdeLlmHeartbeatModels, sessionBoundModelSelectSql, fdeActiveBindingModelNameSql, SESSION_BOUND_MODEL_COLUMN } from './llm.js'; // #1081：会话 model 的派生片段与心跳同源（#1088：claim 写 runs.model 复用同一份谓词）
 import { scheduleAutoTitle } from './session-title.js';
 import { fetchInputTextByMessageId, fetchRunAssistantText } from './session-text.js';
 import { samePayload, dedupConflictDetails, DEDUP_CONFLICT_CODE } from './transcript-payload.js';
@@ -36,6 +37,9 @@ import { attachLoopWatch, sleepCancellable } from './loop-timing.js'; // issue #
 //   （消费端在 cli.js 组装、经 `config.onMacroIntents` 注入回来），否则 internal 侧会绕过 cli 接线、
 //   还可能重复起 sweep loop。
 import { claimMacroRun } from './macros.js';
+// issue #1031：账号语言设定（`users.locale`）⇒ 下行到 ticket 供 worker 强制回复语言。
+// `locale.js` 零依赖（不 import 任何 portal/src 模块），不成环。
+import { normalizeLocale } from './locale.js';
 
 const LEASE_SECONDS = 90; // ⚠️ runner §4.2（待决策者确认）
 const REAPER_INTERVAL_MS = 15000; // run 租约 reaper 扫描间隔（lease 90s 的 1/6，schema.sql §8 注释）
@@ -164,6 +168,8 @@ export function assembleTicket({
         typeof baseDomain === 'string' && baseDomain.length > 0
       ? `${gitIdentity.login}@${baseDomain}`
       : undefined;
+  // issue #1031：账号语言设定。`normalizeLocale` 对非字符串/脏值返回 `null`，正是我们要的「没设过」。
+  const locale = normalizeLocale(gitIdentity?.locale);
   return {
     queue_id: queueId,
     claim_token: claimToken,
@@ -176,6 +182,8 @@ export function assembleTicket({
       project: { name: project?.name ?? '', root_path: project?.root_path ?? '' },
       task: message?.content ?? '',
       message_id: message?.id ?? null,
+      // issue #1081：这里的值 = 会话属主 active FDE 绑定的 `main_model_name`（`claimRun` 的 SQL
+      // 已改为读时派生），不再来自 `chat_sessions.model`（那列已退役）。null = 无 active 绑定。
       model: run.model ?? null,
       // issue #627 ③：本次 run 的轮数上限（宿主写在 `runs.run_state.host_max_rounds`）。
       // null = 没声明 ⇒ runner 继续用容器级 ERIX_MAX_ROUNDS 默认。agentd 拿到非空值时
@@ -184,6 +192,9 @@ export function assembleTicket({
       // issue #662：本次 run 是否为只读审查 run（宿主写在 `runs.run_state.host_review_only`）。
       // 严格布尔：`true` ⇒ agentd 置 `RUN_REVIEW_ONLY='1'`；`false`/null（没声明）⇒ 不设（回落容器默认）。
       review_only: run.review_only === true ? true : null,
+      // issue #1031：账号语言设定（`users.locale` 经 `normalizeLocale` 收成 'zh-CN'/'en'/null）。
+      // 与 `git_identity` 同一手法：`null`（没设过）⇒ **整个键不出现**，既有 ticket 形状逐字节不变。
+      ...(locale ? { locale } : {}),
       resume: attempts > 1,
       attachments: Array.isArray(message?.attachments) ? message.attachments : [],
       ...(gitName || gitEmail ? { git_identity: { name: gitName, email: gitEmail } } : {}),
@@ -314,15 +325,35 @@ async function tryClaim(pool, { container, user, capacity, now = new Date(), bas
   const row = claimed.rows?.[0];
   if (!row) return null;
 
+  // issue #1088：claim 时刻把「当时的绑定主模型名」快照进 `runs.model`，并与 ticket 字段读取合并为
+  //   **一条** `UPDATE runs … FROM chat_sessions … RETURNING`（原子：写快照 + 取 ticket 字段同一语句、同一行锁）。
+  //   写入值与 ticket 的派生列都取自 #1081 那份同源片段（`fdeActiveBindingModelNameSql`，谓词逐字同
+  //   `getFdeLlmHeartbeatModels`）⇒ 存进 runs.model 的 = ticket 回报给 runner 的 bound_model_name，二者不会漂。
+  //   诚实度：这是 **claim 时刻的绑定名**，不是 runner 回报的真值（runner 不回报，见 llm.js 注释/迁移 0057 头），
+  //   与真值的差异**不是硬上限**：连续成功心跳时约一个心跳周期（默认 15s），但心跳失败时 agentd 不会刷新
+  //   `state.llmModels`（只记日志），差异会更久；启动阶段心跳超时还会 fail-open 用占位 config 的模型名。
+  //   所以本列是「claim 时刻 portal 侧能拿到的绑定名」，不是「runner 那一刻确实用了什么」的保证。无绑定/脏绑定（副槽不成对）⇒ 派生落空写 NULL（不是空串）。
+  //   attempt > 1 重新 claim ⇒ 覆盖为**最近一次执行**时的绑定名（本列语义 = 这次 run 最近一次 claim 用的模型）。
+  //   只写 `model` 一列：runs 无 `updated_at` 列，本 UPDATE 不触碰 status/started_at/其他任何列。
   const run = await pool.query(
-    `SELECT r.id, r.session_id, s.model, s.cwd,
-            (r.run_state ->> 'host_max_rounds')::int AS max_rounds,
-            (r.run_state ->> 'host_review_only')::boolean AS review_only
-       FROM runs r JOIN chat_sessions s ON s.id = r.session_id WHERE r.id = $1`,
+    `UPDATE runs r
+        SET model = ${fdeActiveBindingModelNameSql('s.user_id')}
+       FROM chat_sessions s
+      WHERE r.id = $1 AND s.id = r.session_id
+      RETURNING r.id, r.session_id, ${sessionBoundModelSelectSql('s.user_id')}, s.cwd,
+                (r.run_state ->> 'host_max_rounds')::int AS max_rounds,
+                (r.run_state ->> 'host_review_only')::boolean AS review_only`,
     [row.run_id],
   );
   const runRow = run.rows?.[0];
-  if (!runRow) return null;
+  if (!runRow) {
+    // issue #1088 评审第 2 轮：只补可观测性，**不改控制流**（仍 return null）。上面那条 UPDATE 已经把
+    //   queue 行 claim 了（attempts+1、租约已置），而 run 行取不到 ⇒ 本次 claim 白耗：ticket 没发出去、
+    //   attempts 却涨了。最常见成因是本语句 `FROM chat_sessions s … WHERE s.id = r.session_id` 是内连接，
+    //   而**会话已被删**（run 行成了孤儿）；不留痕就只能从「reaper 看到租约到期」反推。
+    log?.warn?.(`[internal] claimed queue row but run row not found (session likely deleted, claim wasted): run_id=${row.run_id} queue_id=${row.queue_id} attempts=${row.attempts}`);
+    return null;
+  }
 
   // P5：cwd 为权威绑定；run.project 快照（目录名/根路径）供旧 agentd 过渡兼容。
   const projectName = typeof runRow.cwd === 'string'
@@ -366,7 +397,7 @@ async function tryClaim(pool, { container, user, capacity, now = new Date(), bas
     queueId: row.queue_id,
     claimToken: row.claim_token,
     leaseUntil: row.lease_until,
-    run: { id: runRow.id, session_id: runRow.session_id, model: runRow.model, cwd: runRow.cwd ?? null,
+    run: { id: runRow.id, session_id: runRow.session_id, model: runRow[SESSION_BOUND_MODEL_COLUMN] ?? null, cwd: runRow.cwd ?? null,
       max_rounds: runRow.max_rounds ?? null, review_only: runRow.review_only === true ? true : null },
     project,
     message: { ...currentMessage, content: taskText },
@@ -917,7 +948,9 @@ export const TERMINATION_REASON_TO_MACRO_STATE = Object.freeze({
 
 /** 把一个引擎 `termination.reason` 归到宏的封闭终态枚举之一（未列出的 ⇒ `completed`）。 */
 export function macroStateOfTermination(reason) {
-  return TERMINATION_REASON_TO_MACRO_STATE[reason] ?? 'completed';
+  // `reason` 来自引擎、可以是任意串：只认自有属性，不能让 `'constructor'` / `'toString'` 这类名
+  // 把终态变成一个函数（见 `dict.js#ownValue`）；未列出的 reason 照旧 ⇒ `completed`。
+  return ownValue(TERMINATION_REASON_TO_MACRO_STATE, reason, 'completed');
 }
 
 /**

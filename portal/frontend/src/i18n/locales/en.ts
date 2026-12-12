@@ -67,6 +67,36 @@ export const en = {
     emailSending: 'Sending a code…',
     emailChannelUnavailable: 'Email is unavailable right now — please use your authenticator app.',
   },
+  // Ticket feat-261211-05 (issue #1034): the two-step “forgot password” reset
+  // (stores/passwordReset.ts + a panel inside the login card).
+  // ⚠ Anti-enumeration rule: `/api/auth/password-reset/request` answers **HTTP 200 always** — a missing
+  // account, a disabled account, an account with no email and a failed send are all the same response.
+  // So `codeSent` may only say “*if* the account exists and has an email bound”: “a code was sent to your
+  // email” would have the frontend announce that the account exists and cancel the point of the design.
+  passwordReset: {
+    link: 'Forgot your password?',
+    requestTitle: 'Reset your password',
+    requestHint: 'Enter your login name; if that account exists and has an email address bound, a code goes to it.',
+    loginLabel: 'Login name',
+    loginPlaceholder: 'Your login name',
+    submit: 'Send code',
+    verifySubmit: 'Set the new password',
+    submitting: 'Working…',
+    codeSent: 'If the account exists and has an email address bound, a verification code has been sent',
+    verifyTitle: 'Enter the code and set a new password',
+    verifyHint:
+      'The new password has to meet the password rules; once it is changed every existing sign-in stops working, so you will sign in again with the new password.',
+    codeLabel: 'Verification code',
+    newPasswordLabel: 'New password',
+    confirmPasswordLabel: 'Confirm new password',
+    mismatch: 'The two new passwords do not match: type the new password once more.',
+    cooldown: 'Too many attempts, so you are rate limited for now: please submit again in {seconds} seconds — clicking only extends it.',
+    back: '← Back to login',
+    done: 'Your password was reset: please sign in with the new password',
+    // Unmapped codes fall back to the server message (see passwordResetErrorText); this line is only the
+    // last resort when the server sent no message at all — an empty error line reads as “nothing happened”.
+    genericFailure: 'This reset attempt did not go through: check the login name and retry, or contact your administrator if it keeps failing.',
+  },
   // #255 forced first-login password change (views/ForcePasswordChangeView.vue). Restricted session
   // escape hatch (portal.md §2.11a). No hard-coded port/host; no promise about a minimum length
   // rule the backend (§2.9.4) does not enforce yet.
@@ -144,9 +174,13 @@ export const en = {
     who: '{login} ({role} / {fde})',
     whoNoFde: '{login} ({role})',
     cwdCopyTitle: '{cwd} (click to copy)',
+    // issue #1081: header "current model" badge. Value = the session owner's active FDE binding
+    // (main_model_name, derived at read time on the backend). It answers "which model the **next**
+    // run will use" — **not** "which model the running run is using" (runs has no model column and
+    // run_start is not in the SSE allowlist).
+    modelBadge: '{name}',
+    modelBadgeTitle: '{name}',
     toLatest: '↓ Latest',
-    // issue #595: header entry to the capability market (views/MarketView.vue, route #/market).
-    marketEntry: 'Market',
     resizeSidebar: 'Resize sidebar',
     // issue #816 step 3+6: fold bar / expand panel / right rail. Chrome text lives here; the range
     // (「第 7–12 轮」) and the headline half are **data-derived** strings in lib/foldIndex — one spelling
@@ -1922,7 +1956,7 @@ export const en = {
       providerLabel: 'Provider',
       virtualKeyLabel: 'Current virtual key:',
       mainModelLabel: 'Main model',
-      mainModelCapabilities: 'text · tool_calling',
+      mainModelCapabilities: 'text / vision · tool_calling',
       embeddingLabel: 'Embedding (optional)',
       visionLabel: 'Vision (optional)',
       notConfigured: '(not configured)',
@@ -2258,6 +2292,9 @@ export const en = {
     emailSendFailed:
       'The code email could not be sent this time: click “Send again” — you do not need to retype your password.',
     pendingExpired: 'This sign-in attempt has expired: please enter your login name and password again.',
+    // feat-261211-05 (issue #1034): `401 password_reset_code_invalid` (mapped in stores/passwordReset.ts).
+    // Same wording discipline as emailCodeInvalid: say what to do next, never promise a retry will work.
+    passwordResetCodeInvalid: 'That code is wrong or has expired: go back and send a new one, or start over with your login name.',
   },
   gitLight: {
     loading: 'Checking…',
@@ -2318,33 +2355,8 @@ export const en = {
   // ⚠ Raw enum values (`quiet_hours`, …) never reach the UI: the human mapping lives in
   // `lib/macroView.ts` (`skipMessageKey` / `verdictMessageKey`).
   macro: {
-    title: 'Watch log',
     loading: 'Loading…',
     loadFailed: 'Failed to load',
-    retry: 'Retry',
-    chip: {
-      enabled: 'Automation · {count} on',
-      none: 'Automation · none on',
-    },
-    config: {
-      title: 'Configure ▾',
-      intro: 'Checking a box applies immediately — no save button; runs already triggered are not rolled back.',
-      userScopeHint: 'Set up by an admin (user level, not subscribed per session)',
-      userScopeEnable: 'Enable',
-      userScopeEnabled: 'Enabled',
-      userScopeCancel: 'Unsubscribe',
-      userScopeChooseDir: 'Choose a directory to run in',
-    },
-    card: {
-      enabledCount: '{count} enabled',
-      lastEvaluated: 'last evaluated {at}',
-      notEvaluated: 'not evaluated yet',
-    },
-    health: {
-      stale: '⚠ last evaluation was {minutes} min ago, expected every {everySeconds}s (stale after {staleAfterSeconds}s) · macros may not be firing',
-      neverEvaluated: '⚠ these templates have never been evaluated · macros may not be firing',
-      nextStep: 'If it keeps not refreshing, ask an admin to check the executor.',
-    },
     filter: {
       template: 'Template',
       verdict: 'Verdict',
@@ -2418,28 +2430,6 @@ export const en = {
       at: 'Time',
       cwd: 'Directory',
       task: 'Task description',
-    },
-    action: {
-      regenerate: 'Regenerate',
-      stopRun: 'Stop run',
-      openSettings: 'Open settings',
-      refresh: 'Refresh',
-      close: 'Close',
-      back: 'Back',
-    },
-    detail: {
-      depth: 'depth {depth}',
-      noAction: 'Executed',
-    },
-    // `07` §15: per-run numbers are measured, the summary is marked as an estimate and collapsed by
-    // default; with no confirmed unit price we show tokens only and never a currency amount.
-    cost: {
-      tokens: 'tokens',
-      monthly: 'This month',
-      triggers: '{count} triggers in this session',
-      unknown: 'usage unknown',
-      estimateToggle: 'Estimate details',
-      estimateHint: 'estimate (unit price comes from the pricing config and may be off)',
     },
     // Business empty states per `07` §17.2 (technical states use `loading` / `loadFailed`).
     empty: {
@@ -2549,10 +2539,5 @@ export const en = {
     coachBlocked: 'Progress coach: stuck',
     coachEscalated: 'Progress coach: nudges hit the limit',
     coachDegraded: 'Progress coach: judging unavailable',
-  },
-  // `07` §21.4: a separate collapsed "Automation" group in the sidebar; sessions inside are read-only.
-  macroSidebar: {
-    group: 'Automation',
-    readOnlyHint: 'Macro sessions are read-only — you cannot send messages here',
   },
 } as const satisfies MessageSchema;

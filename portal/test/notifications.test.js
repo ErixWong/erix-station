@@ -93,7 +93,7 @@ test('#526 0036 落地：notifications 表 + chat_sessions.origin 默认 human',
     assert.equal(cols.rows.find((r) => r.column_name === 'title_params').data_type, 'jsonb', 'title_params 是 jsonb');
     const idCol = cols.rows.find((r) => r.column_name === 'id');
     assert.equal(idCol.character_maximum_length, 32, 'id 是 VARCHAR(32)');
-    // 应用侧写时间（AGENTS.md §3.4）：DDL 不许 DEFAULT CURRENT_TIMESTAMP
+    // 应用侧写时间（全局 AGENTS.md §3.4）：DDL 不许 DEFAULT CURRENT_TIMESTAMP
     const defs = await pool.query(
       `SELECT column_name, column_default FROM information_schema.columns
         WHERE table_schema='public' AND table_name='notifications' AND column_name IN ('created_at','read_at')`);

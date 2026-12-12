@@ -545,6 +545,53 @@ test('#650 pickBucketSeconds：目标 ≤240 点，取**最小**能装下的档�
   assert.equal(pickBucketSeconds('abc'), BUCKET_SECONDS[0]);
 });
 
+// #1097 评审应修：`range` 来自请求参数（`?range=…`），原来用 `METRIC_RANGES[range] ? … : 兜底` 判定。
+//   对象字面量继承 `Object.prototype` ⇒ `?range=constructor` 命中继承函数（真值）**绕过回落**，
+//   函数被当秒数用，响应还会把那个名字原样回给前端。这里钉三个继承名都落回缺省档。
+test('#1097 脏 range（`constructor` / `toString` / `__proto__`）必须落回缺省档，不许被当成合法档位', async () => {
+  clearSeriesCache();
+  const pool = new MetricsPool();
+  const clock = makeClock();
+  for (const dirty of ['constructor', 'toString', '__proto__', 'hasOwnProperty', 'valueOf']) {
+    clearSeriesCache();
+    const r = await querySeries(pool, { range: dirty, now: clock.now });
+    assert.equal(r.range, '1h', `脏 range=${dirty} 必须落回缺省 1h，实际 ${String(r.range)}`);
+    assert.equal(r.bucketSeconds, pickBucketSeconds(METRIC_RANGES['1h']),
+      `脏 range=${dirty} 的分桶必须按缺省档算（不是把函数当秒数）`);
+    assert.equal(typeof r.bucketSeconds, 'number', '分桶秒数必须是数字');
+  }
+  // 另两个入口同口径（评审 nit：只测 querySeries 的话，另两处单独退回旧写法不会被发现）。
+  for (const dirty of ['constructor', '__proto__']) {
+    clearSeriesCache();
+    const d = await queryDiskSeries(pool, { range: dirty, now: clock.now });
+    assert.equal(d.range, '1h', `queryDiskSeries 脏 range=${dirty} 必须落回缺省`);
+    assert.equal(typeof d.bucketSeconds, 'number');
+  }
+  // ⚠ `metricsApiPayload` 收的是**一个对象**（`{pool, sampler, retentionDays, range, now}`），
+  //   不是位置参数。原来这里写成 `metricsApiPayload(pool, null, null, 'constructor')` ⇒ 第一个实参
+  //   被当成那个对象、`range` 走缺省 ⇒ 断言靠默认值通过，**什么也没验证**（#1097 第三轮复审 nit，
+  //   10/10 置信度，我认）。这里改成对象形参，并断言**不是**靠默认值。
+  for (const dirty of ['constructor', '__proto__']) {
+    clearSeriesCache();
+    const payload = await metricsApiPayload({ pool, range: dirty, now: clock.now });
+    assert.equal(payload.range, '1h', `metricsApiPayload 脏 range=${dirty} 必须落回缺省 1h`);
+    assert.equal(typeof payload.series.bucketSeconds, 'number', 'payload 的 bucketSeconds 在 series 里');
+  }
+  // 非字符串：三个入口都要覆盖（原来只测了 querySeries）。
+  for (const weird of [undefined, null, 42, {}, Object.create(null), Symbol('6h')]) {
+    const label = typeof weird === 'object' && weird !== null ? Object.prototype.toString.call(weird) : String(weird);
+    clearSeriesCache();
+    const w = await querySeries(pool, { range: weird, now: clock.now });
+    assert.equal(w.range, '1h', `querySeries 非字符串 range=${label} 必须落回缺省`);
+    clearSeriesCache();
+    const wd = await queryDiskSeries(pool, { range: weird, now: clock.now });
+    assert.equal(wd.range, '1h', `queryDiskSeries 非字符串 range=${label} 必须落回缺省`);
+    clearSeriesCache();
+    const wp = await metricsApiPayload({ pool, range: weird, now: clock.now });
+    assert.equal(wp.range, '1h', `metricsApiPayload 非字符串 range=${label} 必须落回缺省`);
+  }
+});
+
 test('#650 querySeries：服务端分桶 + 按 range 缓存 5s + 脏值不当 0', async () => {
   clearSeriesCache();
   const pool = new MetricsPool();

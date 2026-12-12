@@ -1,8 +1,8 @@
 // issue #803 S1：服务端下发文案的请求语言谈判（**零依赖、纯函数、可单测**）。
 //
 // 为什么单独成文件：谈判逻辑要在 `http.js`（错误响应出口）与 `runtime-settings.js`（管理台
-// label/hint）两侧共用，而这两者都不能反过来依赖对方；放这里既不成环（本文件不 import 任何
-// `portal/src` 模块）又可独立单测。
+// label/hint）两侧共用，而这两者都不能反过来依赖对方；放这里既不成环（本文件只 import 零依赖的
+// `./dict.js`，别的一概不碰）又可独立单测。
 //
 // ⚠ **别 import `./http.js`**：`http.js` 是错误出口、会 import 本文件，反向 import 直接成环。
 //   cookie 解析在本文件里自持一份（`http.js` 的 `getCookie` 是同形态参照，**不去改它**）。
@@ -13,6 +13,8 @@
 //     `q <= 0` 的项按 RFC 算「不要」⇒ 不参与匹配，详见 `parseAcceptLanguage` 的头注）
 //   ③ 缺省 `zh-CN`。
 //   任何脏输入都不许抛，逐级落回；无 req / 无 headers 也要能调用。
+
+import { ownValue } from './dict.js'; // 查表只认自有属性（`dict.js` 自身零依赖，见 `dict.js#ownValue`）
 
 /** 支持的语言白名单（顺序即展示口径，`zh-CN` 在前）。 */
 export const SUPPORTED_LOCALES = Object.freeze(['zh-CN', 'en']);
@@ -34,9 +36,9 @@ const EXACT_LOCALES = Object.freeze({ 'zh-cn': 'zh-CN', 'en': 'en' });
 export function normalizeLocale(value) {
   if (typeof value !== 'string') return null;
   const key = value.trim().toLowerCase();
-  // `Object.hasOwn` 而不是 `EXACT_LOCALES[key]`：`{}` 字面量带着 `Object.prototype`，
-  // `'constructor'` / `'toString'` 这类名会命中继承来的值（一个函数）而漏过白名单。
-  return Object.hasOwn(EXACT_LOCALES, key) ? EXACT_LOCALES[key] : null;
+  // 只认自有属性：`'constructor'` / `'toString'` 这类名会命中继承来的值（一个函数）而漏过白名单
+  // （同一条纪律只解释一次，见 `dict.js#ownValue`）。
+  return ownValue(EXACT_LOCALES, key, null);
 }
 
 /**
@@ -137,4 +139,35 @@ export function resolveRequestLocale(req) {
     // 兜底：谈判逻辑本身不该抛，但「任何脏输入都不许抛」是硬契约，宁可落回缺省也不冒 500 的险。
     return DEFAULT_LOCALE;
   }
+}
+
+/**
+ * 发信语言裁决（issue #1031 第 1 片：邮件只发单语）：**账号优先于请求**。
+ *
+ * 为什么账号是权威：`users.locale` 是人在自己的偏好页里显式设过的值，同一账号在管理台、
+ * 命令行、手机上登录都该收到同一种语言的信；而请求头只是「这一次的连接恰好说什么语言」，
+ * 换台设备就变，拿它决定长期投递语言会造成同一人今天中文明天英文。因此：
+ *   ① `userLocale` 是受支持的值（`normalizeLocale` 认得）⇒ 直接返回，**完全不看 req**；
+ *   ② `userLocale` 是 `null`/`undefined`/空白串 = 「从没设过」⇒ 退化成一次请求谈判
+ *     （`Cookie: locale` → `Accept-Language` → `DEFAULT_LOCALE`），即 `resolveRequestLocale(req)`；
+ *     `req` 缺省（后台任务/脚本触发）时该函数自己落回 `zh-CN`；
+ *   ③ **非空但不支持的值**（`fr` 这类脏值）⇒ `DEFAULT_LOCALE`，**不**拿请求顶替。
+ *     迁楚 `0048` 刻意不给 DB CHECK（值域是写侧策略），所以手工 `UPDATE` 能把脏值写进库；
+ *     那种情况下跟着浏览器语言跑，等于把一条**数据损坏**静默包装成「用户偏好」——
+ *     而它本该是一个看得见的缺省。与用户拍板的「谁设错了谁倒霉」同口径。
+ *
+ * **永不抛**：两个被调函数各自都不抛（`normalizeLocale` 对脏值给 `null`，
+ * `resolveRequestLocale` 内部 try/catch 兜底），所以这里没有可抛的路径。
+ *
+ * @param {{userLocale?: unknown, req?: {headers?: Record<string, unknown>}|null}} [opts]
+ * @returns {'zh-CN'|'en'}
+ */
+export function resolveMailLocale({ userLocale = null, req = null } = {}) {
+  const explicit = normalizeLocale(userLocale);
+  if (explicit !== null) return explicit;
+  // 评审返修：**只有「从没设过」才谈判请求**。非空但不支持的值（`fr` 这类脏值）是「设错了」
+  // 而不是「没设过」——拿请求头顶替等于把数据损坏包装成用户偏好（见上方 ③）。
+  const raw = typeof userLocale === 'string' ? userLocale.trim() : userLocale;
+  if (raw === null || raw === undefined || raw === '') return resolveRequestLocale(req);
+  return DEFAULT_LOCALE;
 }

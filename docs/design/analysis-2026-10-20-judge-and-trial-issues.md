@@ -1,5 +1,9 @@
 # 试用问题 + judge 行为：当前分析汇总（定稿待拍）
 
+> **Dated snapshot · Chinese only.** This page records what was observed on 2026-10-20
+> (versions, image digests and test counts are values of that day). It is not current truth —
+> start at [`docs/README.md`](../README.md) (English) instead.
+
 | 项 | 值 |
 |---|---|
 | 编写时间 | **2026-10-20 09:27 +0800（周二）**（`date` 实测，非推断） |

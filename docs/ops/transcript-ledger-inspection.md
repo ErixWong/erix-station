@@ -1,5 +1,10 @@
 # 会话账本巡检与修数据口径（`transcript_rounds`）
 
+> **Dated snapshot · Chinese only.** This page records what was observed on 2026-10-24, with dated addenda through 2026-11-13
+> (versions, image digests and test counts are values of those days). It is not current truth —
+> start at [`docs/README.md`](../README.md) (English) instead.
+> The still-usable method and criteria are summarized in English in [`docs/ops/ledger-brick-inspection.md`](ledger-brick-inspection.md).
+
 > **⚠ 版本绑定的快照 + 活口径混排**：本文锚在 erix-agent **0.23.x** 的写侧形状（现 pin 现查 `package.json`，早已不是 0.23.x）；
 > 「站内投影已解链、引擎 resume 仍需修数据」那类**当时结论属历史快照**，不保证仍成立。
 > **仍然可用的是方法与判据**：链式 `partOf` 的只读巡检 SQL（期望 0）、递归解链到链头的可重放幂等 UPDATE、备份/演练/回滚与复验顺序。

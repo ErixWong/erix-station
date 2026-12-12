@@ -20,6 +20,7 @@ import { createServer } from '../src/http.js';
 import { cookieSettings } from '../src/config.js';
 import { hashToken } from '../src/auth.js';
 import { FakePool } from './fake-pool.js';
+import { isStandaloneFdeBindingQuery } from './fake-session-model-derive.js'; // #1081
 import { createSessionTextHandler, engineTranscriptRow, inputTranscriptRow } from './fake-session-text.js';
 import { generateAiTitle } from '../src/sessions.js';
 import { generateAutoTitle } from '../src/session-title.js';
@@ -1598,7 +1599,7 @@ class TitlePool {
     }
     if (s.includes('FROM chat_sessions s')) return { rows: [{ ...this.sessionRow }] };
     if (s.includes('SELECT id, user_id, title, title_source')) return { rows: [{ ...this.sessionRow }] };
-    if (s.includes('FROM fde_llm_bindings')) return { rows: [TITLE_BINDING] };
+    if (isStandaloneFdeBindingQuery(s)) return { rows: [TITLE_BINDING] }; // #1081：不认会话里那段派生子查询
     if (s.startsWith('UPDATE chat_sessions')) {
       this.updates.push(params[1]);
       return { rows: [{ ...this.sessionRow, title: params[1], updated_at: new Date() }] };

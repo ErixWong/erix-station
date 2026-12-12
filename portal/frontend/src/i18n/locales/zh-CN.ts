@@ -80,6 +80,33 @@ export const zhCN = {
     emailSending: '正在发送验证码…',
     emailChannelUnavailable: '邮件通道当前不可用，请使用验证器应用。',
   },
+  // 工单 feat-261211-05（issue #1034）：「忘记口令」两步重设（stores/passwordReset.ts + 登录卡内面板）。
+  // ⚠ 防枚举红线：`/api/auth/password-reset/request` **恒 200**（账号不存在 / 停用 / 没绑邮箱 / 发信失败
+  // 四种情况响应完全一样），所以 `codeSent` 只能说「**如果**该账号存在并绑定了邮箱」——写成
+  // 「已发送到你的邮箱」就是替后端宣告「这个账号存在」，把防枚举设计的用意抵消掉了。
+  passwordReset: {
+    link: '忘记口令？',
+    requestTitle: '重设口令',
+    requestHint: '输入登录名；如果该账号存在并绑定了邮箱，验证码会发到那个邮箱。',
+    loginLabel: '登录名',
+    loginPlaceholder: '你的登录名',
+    submit: '发送验证码',
+    verifySubmit: '重设口令',
+    submitting: '处理中…',
+    codeSent: '如果该账号存在并绑定了邮箱，验证码已发出',
+    verifyTitle: '输入验证码并设置新口令',
+    verifyHint: '新口令要满足口令强度要求；改完后原来的登录状态全部失效，要用新口令重新登录。',
+    codeLabel: '验证码',
+    newPasswordLabel: '新口令',
+    confirmPasswordLabel: '确认新口令',
+    mismatch: '两次输入的新口令不一致：请把新口令再输一遍。',
+    cooldown: '尝试太频繁，已被临时限流：请 {seconds} 秒后再提交，期间反复点只会更久。',
+    back: '← 返回登录',
+    done: '口令已重设，请用新口令登录',
+    // 未收录的错误码一律退到服务端 message（见 passwordResetErrorText）；服务端连 message 都没给时
+    // 用这一句，免得红字区空着——空着对用户等于「什么都没发生」。
+    genericFailure: '这次重设没有成功：请核对登录名后重试，仍然失败就联系管理员。',
+  },
   // #255 首登强制改密（views/ForcePasswordChangeView.vue）：受限会话（portal.md §2.11a）的唯一出口界面文案。
   // 约束：不硬编码端口/域名（部署形态可变、docs/api/portal.md §2.5 cookie 口径与 host 无关），
   // 也不承诺口令最小长度（后端 §2.9.4 现状无该规则，前端不得先于后端承诺）。
@@ -151,9 +178,11 @@ export const zhCN = {
     who: '{login}（{role} / {fde}）',
     whoNoFde: '{login}（{role}）',
     cwdCopyTitle: '{cwd}（点击复制）',
+    // issue #1081：顶栏「当前模型」徽标。值 = 会话属主 active FDE 绑定的 main_model_name（后端读时派生）。
+    // 语义：「**下一个 run 会用哪个模型**」，不是「当前 run 正在用哪个」（runs 无 model 列、run_start 不下 SSE）。
+    modelBadge: '{name}',
+    modelBadgeTitle: '{name}',
     toLatest: '↓ 最新',
-    // issue #595：顶栏进能力市场的入口（views/MarketView.vue，路由 #/market）。
-    marketEntry: '市场',
     resizeSidebar: '调整侧栏宽度',
     // issue #816 第③⑥步：折叠常驻条 / 展开面板 / 右侧竖串。**外壳文案在这里**，
     // 而「第 7–12 轮」与标题那半句是**数据派生串**（lib/foldIndex：常驻条/面板/竖串卡三处共用同一个写法）。
@@ -1908,7 +1937,7 @@ export const zhCN = {
       providerLabel: '供应商',
       virtualKeyLabel: '当前虚拟 key：',
       mainModelLabel: '主模型',
-      mainModelCapabilities: 'text · tool_calling',
+      mainModelCapabilities: 'text / vision · tool_calling',
       embeddingLabel: 'Embedding（可空）',
       visionLabel: 'Vision（可空）',
       notConfigured: '（不配置）',
@@ -2246,6 +2275,9 @@ export const zhCN = {
     emailNotRegistered: '当前账号未登记邮箱，收不到登录验证码：请联系管理员补录邮箱后再登录。',
     emailSendFailed: '验证码邮件这次没发出去：点「重新发送」再试一次，不用重新输入口令。',
     pendingExpired: '这次登录等待已过期：请重新输入登录名与口令。',
+    // feat-261211-05（issue #1034）：`401 password_reset_code_invalid`（映射见 stores/passwordReset.ts）。
+    // 口径与 emailCodeInvalid 一致：只说下一步做什么，不承诺重试必然成功。
+    passwordResetCodeInvalid: '验证码不对或已失效：请返回上一步重新发送一枚，或重新填写登录名再来一次。',
   },
   gitLight: {
     loading: '检查中…',
@@ -2305,34 +2337,8 @@ export const zhCN = {
   // 改名 = 双语同时改，容易漏一边）。⚠ 原文枚举（`quiet_hours` 等）**不进 UI**：
   // 人话对照在 `lib/macroView.ts` 的 `skipMessageKey` / `verdictMessageKey` 里映射。
   macro: {
-    title: '值守流水',
     loading: '加载中…',
     loadFailed: '加载失败',
-    retry: '重试',
-    chip: {
-      enabled: '自动化 · {count} 启用',
-      none: '自动化 · 未启用',
-    },
-    config: {
-      title: '配置 ▾',
-      intro: '勾选即生效，没有保存按钮；已触发的历史不回滚。',
-      userScopeHint: '由管理员代配（用户级，不在会话里订阅）',
-      // issue #623：`scope='user'` 模板（如定时任务）在顶栏可自己订阅——选一个 `~/projects/<name>` 目录即可。
-      userScopeEnable: '启用',
-      userScopeEnabled: '已启用',
-      userScopeCancel: '取消订阅',
-      userScopeChooseDir: '选择运行目录',
-    },
-    card: {
-      enabledCount: '{count} 个启用',
-      lastEvaluated: '上次评估 {at}',
-      notEvaluated: '尚未评估',
-    },
-    health: {
-      stale: '⚠ 上次评估在 {minutes} 分钟前，预期每 {everySeconds} 秒一次（超过 {staleAfterSeconds} 秒算陈旧）· 宏可能不生效',
-      neverEvaluated: '⚠ 这些模板还没被评估过 · 宏可能不生效',
-      nextStep: '持续不刷新请让管理员看执行器状态。',
-    },
     filter: {
       template: '模板',
       verdict: '判决',
@@ -2406,27 +2412,6 @@ export const zhCN = {
       at: '时刻',
       cwd: '目录',
       task: '任务描述',
-    },
-    action: {
-      regenerate: '重新生成',
-      stopRun: '停止 run',
-      openSettings: '打开设置',
-      refresh: '刷新',
-      close: '关闭',
-      back: '返回',
-    },
-    detail: {
-      depth: '深度 {depth}',
-      noAction: '已执行',
-    },
-    // `07` §15：逐条实测、汇总标「估算」且默认折叠；单价未定 ⇒ 只给 token 不给钱。
-    cost: {
-      tokens: 'token',
-      monthly: '本月',
-      triggers: '本会话 {count} 次触发',
-      unknown: '用量未知',
-      estimateToggle: '估算详情',
-      estimateHint: '估算（单价来自定价配置，可能不准）',
     },
     // `07` §17.2 的业务空态（技术态另走 `loading` / `loadFailed`）。
     empty: {
@@ -2530,11 +2515,6 @@ export const zhCN = {
     coachBlocked: '进度教练：卡住了',
     coachEscalated: '进度教练：督促到上限了',
     coachDegraded: '进度教练：判定不可用',
-  },
-  // `07` §21.4：侧栏单独分组「自动化」，默认折叠，组内会话**不允许发消息**。
-  macroSidebar: {
-    group: '自动化',
-    readOnlyHint: '宏会话只读，不能在这里发消息',
   },
 } as const;
 

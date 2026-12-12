@@ -17,6 +17,7 @@ import * as auth from '../src/auth.js';
 import * as llm from '../src/llm.js';
 
 import { FakePool } from './fake-pool.js';
+import { isStandaloneFdeBindingQuery } from './fake-session-model-derive.js'; // #1081
 import { fakeTranscriptRounds } from './fake-transcript-rounds.js';
 
 const USER = {
@@ -124,7 +125,9 @@ class PrecheckPool extends FakePool {
       return { rows: this.binding ? [{ '?column?': 1 }] : [] };
     }
     // ---- B2 预检 / 心跳那条读绑定的 SELECT（同心跳谓词，逐列取回 id/name） ----
-    if (sql.includes('FROM fde_llm_bindings')) {
+    // #1081：会话 SELECT 现在也含 `FROM fde_llm_bindings`（派生 model 列的子查询）
+    // ⇒ 只认「真读绑定行」的语句，否则会话行会被绑定桩行顶掉（假 404 / 假 llm_not_configured）。
+    if (isStandaloneFdeBindingQuery(sql)) {
       return { rows: this.binding ? [this.binding] : [] };
     }
     if (sql.includes('FROM chat_sessions s')) return { rows: [this.sessionRow] };

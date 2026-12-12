@@ -1,0 +1,42 @@
+// issue #1031：`replyLocaleSection` 纯函数单测——账号语言偏好 ⇒ 生成要拼进 system 末尾的语言指令段。
+//
+// 为什么单独立一个文件而不是在 system-prompt.test.js 里测：`runner/worker.js` 一旦被 import
+//   就会真的起进程（fork/IPC/读 env 起跑），拿不到那一段 system 字符串；所以把生成逻辑抽成
+//   `runner/lib/reply-locale.js` 的纯函数，这里直接测它（同 `review-tools.js` 的纯函数下沉手法）。
+//   worker 侧「拼在最后、逐字节不变」的接线锁在 system-prompt.test.js 的 #451 接线锁② 里做。
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { replyLocaleSection } from '../lib/reply-locale.js';
+
+test('RUN_LOCALE 未设 / 脏值 ⇒ localeSection 为空串（system 拼接结果逐字节不变）', () => {
+  // 未设（undefined）：`system = ... + ''`，与改动前逐字节相同。
+  assert.equal(replyLocaleSection(undefined), '');
+  assert.equal(replyLocaleSection(null), '');
+  assert.equal(replyLocaleSection(''), '');
+  // 严格白名单、大小写敏感：这些脏值都不该注入。
+  assert.equal(replyLocaleSection('fr'), '');
+  assert.equal(replyLocaleSection('ZH-cn'), '');
+  assert.equal(replyLocaleSection('zh'), '');
+  assert.equal(replyLocaleSection('EN'), '');
+  assert.equal(replyLocaleSection('  zh-CN  '), '');
+  assert.equal(replyLocaleSection(123), '');
+  // 空串里不该带任何语言指令痕迹。
+  assert.ok(!replyLocaleSection(undefined).includes('## 回复语言'));
+  assert.ok(!replyLocaleSection(undefined).includes('## Reply language'));
+});
+
+test('RUN_LOCALE=zh-CN ⇒ 注入中文指令段，且显式声明优先于「交付规则」第 6 条', () => {
+  const s = replyLocaleSection('zh-CN');
+  assert.ok(s.startsWith('\n\n'), '必须以 \\n\\n 起头，才接得住「拼在最后覆盖前文」的语义');
+  assert.ok(s.includes('## 回复语言'));
+  assert.ok(s.includes('优先于上文「交付规则」第 6 条'));
+  assert.ok(s.includes('一律用中文回复与会话摘要'));
+});
+
+test('RUN_LOCALE=en ⇒ 注入英文指令段，且显式声明 overrides rule 6', () => {
+  const s = replyLocaleSection('en');
+  assert.ok(s.startsWith('\n\n'), '必须以 \\n\\n 起头');
+  assert.ok(s.includes('## Reply language'));
+  assert.ok(s.includes('overrides rule 6'));
+  assert.ok(s.includes("Reply and summarise in English regardless of the language of the user's message"));
+});

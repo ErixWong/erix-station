@@ -392,10 +392,10 @@ export async function getGitLight({ userSpaceRoot, fdeName, cwd, gitBin = 'git',
   try {
     rootSt = fs.lstatSync(root);
   } catch (err) {
-    if (err?.code === 'ENOENT') throw new DirError('not_found', 'directory not found', { httpStatus: 404 });
+    if (err?.code === 'ENOENT') throw new DirError('not_found', '目录不存在', { httpStatus: 404, en: 'directory not found' });
     throw err;
   }
-  if (rootSt.isSymbolicLink() || !rootSt.isDirectory()) throw new DirError('not_found', 'directory not found', { httpStatus: 404 });
+  if (rootSt.isSymbolicLink() || !rootSt.isDirectory()) throw new DirError('not_found', '目录不存在', { httpStatus: 404, en: 'directory not found' });
 
   const startedAt = now();
   const { repos: found, partial } = discoverRepos(root, { budgetMs: GIT_LIGHT_SCAN_BUDGET_MS, maxDirs: GIT_LIGHT_SCAN_MAX_DIRS, now });

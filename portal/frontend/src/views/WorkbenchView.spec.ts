@@ -68,7 +68,6 @@ async function mountWorkbench(
   user: AuthUser = FDE_USER,
   dirs = DIRS,
   gitLightBody: unknown = GIT_LIGHT_GREEN,
-  macroTemplatesBody: unknown = { items: [] },
   quotaBody: unknown = { quota: null, reason: 'no_binding' },
   usageBody: unknown = { days: [], totals: { spend: 0, total_tokens: 0 } },
 ) {
@@ -86,9 +85,6 @@ async function mountWorkbench(
     if (url.startsWith('/api/sessions')) return jsonResponse({ items: [] });
     // issue #359 P0b：收工灯（默认给"已收工"，个别用例自己换成脏载荷）
     if (url.startsWith('/api/git-light')) return jsonResponse(gitLightBody);
-    // issue #614：用户级抽屉要能拉到模板与全局流水
-    if (url.startsWith('/api/macro-templates')) return jsonResponse(macroTemplatesBody);
-    if (url.startsWith('/api/macro-runs')) return jsonResponse({ items: [], nextCursor: null });
     return jsonResponse({});
   }));
   const auth = useAuthStore();
@@ -702,45 +698,6 @@ describe('WorkbenchView · 上传后重判收工灯（issue #472）', () => {
   });
 });
 
-// ---------------------------------------------------------------------------
-// issue #614：顶栏用户级 MacroMenu 的 chip 以前没人接 `@open-runs` ⇒ 点了静默丢弃。
-//   这里钉：点了顶栏 chip ⇒ 用户级流水抽屉真打开，且拉的是 `/api/macro-runs`（不是会话级）。
-//   DOM 断言（不用 w.emitted()，NODE_ENV=production 下恒空）。
-// ---------------------------------------------------------------------------
-describe('WorkbenchView · 顶栏用户级 chip 开抽屉（issue #614）', () => {
-  const USER_TPL = {
-    id: 't-daily', kind: 'scheduled-task', name: '每日 9 点 · 用户级', params: {}, scope: 'user', audience: 'all',
-  };
-
-  const fetchUrls = () => vi.mocked(fetch).mock.calls
-    .map(([u]) => (typeof u === 'string' ? u : u instanceof URL ? u.href : u.url));
-
-  it('没选会话时点顶栏 chip ⇒ 抽屉仍打开，卡片出现用户级模板名，且请求 /api/macro-runs', async () => {
-    const wrapper = await mountWorkbench(FDE_USER, DIRS, GIT_LIGHT_GREEN, { items: [USER_TPL] });
-    // 默认挂载未选会话（会话列表空）——旧代码此时 openMacroDrawer 直接 return，点了没反应
-    expect(useWorkbenchStore().sessionId).toBeFalsy();
-
-    const topChip = wrapper.find('[data-test="macro-menu"][data-scope="user"] [data-test="macro-chip"]');
-    expect(topChip.exists()).toBe(true);
-    await topChip.trigger('click');
-    await flushPromises();
-
-    expect(wrapper.find('[data-test="macro-drawer"]').exists()).toBe(true);
-    expect(wrapper.text()).toContain('每日 9 点 · 用户级');
-    // 走的是用户级全局端点，不是会话级（没会话也没有 /api/sessions/.../macro-runs）
-    expect(fetchUrls().some((u) => u.startsWith('/api/macro-runs'))).toBe(true);
-    expect(fetchUrls().some((u) => /\/macro-runs$/.test(u.split('?')[0]) && u.includes('/sessions/'))).toBe(false);
-  });
-
-  it('反向：会话级 chip 不存在时（无会话）顶栏那颗仍是用户级、仍接了 open-runs', async () => {
-    // 无会话 ⇒ 会话头那份 MacroMenu 不渲染（v-if store.sessionId），只剩顶栏用户级那颗
-    const wrapper = await mountWorkbench(FDE_USER, DIRS, GIT_LIGHT_GREEN, { items: [USER_TPL] });
-    const chips = wrapper.findAll('[data-test="macro-menu"]');
-    expect(chips).toHaveLength(1);
-    expect(chips[0].attributes('data-scope')).toBe('user');
-  });
-});
-
 // ===========================================================================
 // issue #808：顶栏「账周期 + 本周期用量」徽标 + 明细弹窗。
 // ===========================================================================
@@ -766,7 +723,7 @@ describe('issue #808：顶栏账周期/用量徽标', () => {
   });
 
   it('有额度：徽标文案正确（月 + $2.05）、且在登出之前；点开弹窗有进度/剩余/清零与 30 天 chart 区', async () => {
-    const wrapper = await mountWorkbench(FDE_USER, DIRS, GIT_LIGHT_GREEN, { items: [] }, QUOTA_PERIOD, USAGE_30);
+    const wrapper = await mountWorkbench(FDE_USER, DIRS, GIT_LIGHT_GREEN, QUOTA_PERIOD, USAGE_30);
     const badge = wrapper.find('[data-test="usage-badge"]');
     expect(badge.exists()).toBe(true);
     expect(badge.text()).toContain('月');
@@ -1163,5 +1120,121 @@ describe('WorkbenchView · 文件预览面板挂载位（#1041）', () => {
     // 切目录 ⇒ 面板整个卸载（region / dialog 都不在），不继续显示旧 cwd 的文件
     expect(wrapper.find('[role="region"]').exists()).toBe(false);
     expect(wrapper.find('[role="dialog"]').exists()).toBe(false);
+  });
+});
+
+// issue #1043：automation（宏）用户面入口已整体撤下——既不能渲染任何入口 DOM，
+// 也不能在挂载时发出宏相关请求（入口的数据拉取也应随之消失）。
+// ---------------------------------------------------------------------------
+describe('WorkbenchView · automation 用户面入口已撤（issue #1043）', () => {
+  it('挂载后 4 个已知 macro 入口选择器均不存在，且 fetch 里无 /api/macro-templates / /api/macro-runs 请求', async () => {
+    // ⚠ 覆盖面只到「已知的 4 个 data-test 钩子 + 2 条宏 API 路径」：换标记的新入口它拦不住。
+    // 真正的兜底是三个组件文件已被删（`grep MacroMenu|MacroDrawer|MacroBell` 零命中）。
+    const wrapper = await mountWorkbench();
+    for (const sel of ['[data-test="macro-menu"]', '[data-test="macro-chip"]', '[data-test="macro-bell"]', '[data-test="macro-drawer"]']) {
+      expect(wrapper.find(sel).exists()).toBe(false);
+    }
+    const urls = vi.mocked(fetch).mock.calls.map((c) => String(c[0]));
+    expect(urls.some((u) => u.includes('/api/macro-templates'))).toBe(false);
+    expect(urls.some((u) => u.includes('/api/macro-runs'))).toBe(false);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// issue #1081：顶栏「当前模型」徽标。值 = 会话属主 active FDE 绑定的 main_model_name（后端读时派生，
+// 不是 chat_sessions.model 列）；语义是「**下一个 run 会用哪个模型**」，不是「当前 run 正在用哪个」。
+// 判据钉到格子：有值 ⇒ 渲染该名字 + `title === aria-label` 且为完整句子；无值 ⇒ 该徽标 DOM **整个不存在**
+//（不画 `-` / `null` / `undefined`）。⚠ 必须是 `<span>`：`header > button` 的直接子元素序列（登出
+// 最后一颗）是既有契约，写成裸 button 会让那批用例假红。
+// ---------------------------------------------------------------------------
+describe('WorkbenchView · 顶栏模型徽标（issue #1081）', () => {
+  it('有 model：只渲染模型名；title 与 aria-label 同值；不是 button（登出仍是最后一颗）', async () => {
+    const wrapper = await mountWorkbench();
+    const store = useWorkbenchStore();
+    store.sessionModel = 'deepseek-flash';
+    await flushPromises();
+
+    const badge = wrapper.find('[data-test="model-badge"]');
+    expect(badge.exists()).toBe(true);
+    expect(badge.element.tagName).toBe('SPAN');
+    expect(badge.text()).toBe('deepseek-flash');
+    expect(badge.attributes('title')).toBe('deepseek-flash');
+    expect(badge.attributes('aria-label')).toBe('deepseek-flash');
+    expect(badge.attributes('aria-label')).toBe(badge.attributes('title'));
+    // 顶栏既有契约：`header > button` 的最后一颗仍是登出（徽标不得插进那颗 button 序列）
+    expect(wrapper.findAll('header > button').at(-1)!.text()).toBe('登出');
+
+    // en 侧成对加键（同一语义的完整句子）
+    await switchToEnglish(wrapper);
+    expect(badge.text()).toBe('deepseek-flash');
+    expect(badge.attributes('title')).toBe('deepseek-flash');
+    expect(badge.attributes('aria-label')).toBe(badge.attributes('title'));
+  });
+
+  it('无 model（无会话 / 无 active 绑定 / 后端给 null）：徽标 DOM 整个不存在', async () => {
+    const wrapper = await mountWorkbench();
+    expect(wrapper.find('[data-test="model-badge"]').exists()).toBe(false);
+
+    // 先证明这条判据真的随值变（不是一直不存在），再换回后端的「无绑定」形状 null
+    const store = useWorkbenchStore();
+    store.sessionModel = 'deepseek-flash';
+    await flushPromises();
+    expect(wrapper.find('[data-test="model-badge"]').exists()).toBe(true);
+
+    store.sessionModel = null;
+    await flushPromises();
+    expect(wrapper.find('[data-test="model-badge"]').exists()).toBe(false);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// issue #1092：无会话时也显示当前主模型。徽标数据源不再是 `store.sessionModel` 单一来源，
+// 而是 `store.sessionModel || myUsage.quota.value?.model || null`（会话值优先，无会话时回落 quota 带出的 model）。
+// 徽标文案 / title 与 #1081 逐字不变。⚠ 用 DOM 断言（`w.emitted()` 在 NODE_ENV=production 恒空）。
+// ---------------------------------------------------------------------------
+describe('WorkbenchView · 顶栏模型徽标的无会话回落（issue #1092）', () => {
+  const QUOTA = (model: string | null) => ({
+    quota: {
+      budget_usd: 10, budget_period: '1mo', max_budget: 10, budget_duration: '1mo',
+      budget_reset_at: null, spend: 1, remaining: 9, spend_scope: 'period', model,
+    },
+    reason: null,
+  });
+
+  it('核心：无会话（sessionModel 空）+ quota 带 model ⇒ 徽标渲染该名字（不靠会话）', async () => {
+    const wrapper = await mountWorkbench(FDE_USER, DIRS, GIT_LIGHT_GREEN, QUOTA('gpt-main'));
+    const store = useWorkbenchStore();
+    expect(store.sessionModel).toBeFalsy(); // 前提：真的无会话
+
+    const badge = wrapper.find('[data-test="model-badge"]');
+    expect(badge.exists()).toBe(true);
+    expect(badge.element.tagName).toBe('SPAN');
+    expect(badge.text()).toBe('gpt-main');
+    expect(badge.attributes('title')).toBe('gpt-main');
+    expect(badge.attributes('aria-label')).toBe(badge.attributes('title'));
+    // 顶栏既有契约：`header > button` 的最后一颗仍是登出
+    expect(wrapper.findAll('header > button').at(-1)!.text()).toBe('登出');
+  });
+
+  it('会话值优先：sessionModel 有值 ⇒ 用 sessionModel（即使 quota.model 是另一个值）', async () => {
+    const wrapper = await mountWorkbench(FDE_USER, DIRS, GIT_LIGHT_GREEN, QUOTA('quota-side-model'));
+    const store = useWorkbenchStore();
+    store.sessionModel = 'session-model';
+    await flushPromises();
+
+    const badge = wrapper.find('[data-test="model-badge"]');
+    expect(badge.exists()).toBe(true);
+    expect(badge.text()).toBe('session-model');
+    expect(badge.text()).not.toContain('quota-side-model'); // 会话值赢，不落回 quota.model
+  });
+
+  it('两者都无（无会话 + quota 不带 model / no_binding）⇒ 徽标 DOM 整个不存在', async () => {
+    // 默认 quotaBody 是 no_binding（quota 为 null）；sessionModel 默认空 ⇒ displayModel=null。
+    const wrapper = await mountWorkbench();
+    expect(wrapper.find('[data-test="model-badge"]').exists()).toBe(false);
+
+    // 再证“真的随值变”：把 quota 换成带 model 的形状 ⇒ 徽标应出现（不是一直不存在）
+    const wrapper2 = await mountWorkbench(FDE_USER, DIRS, GIT_LIGHT_GREEN, QUOTA('gpt-main'));
+    expect(wrapper2.find('[data-test="model-badge"]').exists()).toBe(true);
   });
 });

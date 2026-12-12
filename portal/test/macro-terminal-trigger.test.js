@@ -292,3 +292,15 @@ test('#646 reason→state 映射覆盖六个封闭态 + 未知 reason 归 comple
   assert.ok(!REVIEWABLE_MACRO_STATES.includes('persistence_failed'));
   assert.ok(REVIEWABLE_MACRO_STATES.includes('completed'));
 });
+
+// #1031 收尾卫生：`reason` 来自引擎、可以是任意串。`TERMINATION_REASON_TO_MACRO_STATE` 是对象字面量
+// ⇒ `'constructor'` / `'toString'` 命中的是 `Object.prototype` 上的**函数**（真值），旧写法
+// `MAP[reason] ?? 'completed'` 的兜底永不触发 ⇒ 宏终态会变成一个函数。判据见 `dict.js#ownValue`。
+test('#1031 脏 reason（`Object.prototype` 上的名字）⇒ 仍归 completed，不能漏成继承值', () => {
+  for (const r of ['constructor', 'toString', '__proto__', 'hasOwnProperty', 'valueOf']) {
+    assert.equal(typeof macroStateOfTermination(r), 'string', `${r} 不能命中继承来的函数/原型`);
+    assert.equal(macroStateOfTermination(r), 'completed', `${r} 应落回 completed`);
+  }
+  // 反证：旧写法确实会漏（钉住这个坑真实存在，不是假想敌）。
+  assert.equal(typeof (TERMINATION_REASON_TO_MACRO_STATE['constructor'] ?? 'completed'), 'function');
+});

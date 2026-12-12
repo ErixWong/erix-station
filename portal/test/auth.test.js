@@ -92,8 +92,11 @@ test('createPendingToken 只存 hash；consumePendingToken 单次消费、过期
   // 非消费读取可重复拿到 user
   assert.equal(await auth.findPendingUser(pool, token, { now: new Date(t0.getTime() + 1000) }), 'u1');
 
-  const userId = await auth.consumePendingToken(pool, token, { now: new Date(t0.getTime() + 1000) });
-  assert.equal(userId, 'u1');
+  const consumed = await auth.consumePendingToken(pool, token, { now: new Date(t0.getTime() + 1000) });
+  // #1087 阻断项 #1：返回形状由 `userId` 改为 `{ userId, authEpoch }`——二因素第二步要用**第一步那一刻**的
+  // 版本号建会话（不现读），所以消费时必须把 pending 行里携带的那一版一起带回来。
+  assert.equal(consumed.userId, 'u1');
+  assert.equal(consumed.authEpoch, 0);
   // 消费后：读取与再次消费均 null（单次）
   assert.equal(await auth.findPendingUser(pool, token, { now: new Date(t0.getTime() + 2000) }), null);
   const again = await auth.consumePendingToken(pool, token, { now: new Date(t0.getTime() + 2000) });
@@ -106,6 +109,24 @@ test('consumePendingToken：过期 → null', async () => {
   const { token } = await auth.createPendingToken(pool, 'u1', { ttlSeconds: 120, now: t0 });
   const userId = await auth.consumePendingToken(pool, token, { now: new Date(t0.getTime() + 121 * 1000) });
   assert.equal(userId, null);
+});
+
+// #1087 阻断项 #1：版本号必须在**凭据验证那一刻**取得并随 pending 携带（而不是建会话前现读）。
+test('#1087 pending 携带口令那一刻的 auth_epoch：consumePendingToken 原样带回，不现读当前值', async () => {
+  // 账号已被重设过两次口令（auth_epoch=7）；第一步口令验证时读到 7。
+  const pool = new FakePool({ users: [{ id: 'u1', login: 'alice', status: 'active', auth_epoch: 7 }] });
+  const t0 = new Date('2026-01-01T00:00:00Z');
+  const { token } = await auth.createPendingToken(pool, 'u1', { ttlSeconds: 120, now: t0, authEpoch: 7 });
+  assert.equal(pool.pending[0].auth_epoch, 7, 'pending 行落下了第一步那一刻的版本号（#1 的携带）');
+
+  // 第一步之后口令又被重设（现库 auth_epoch=9）：消费带回的仍必须是**旧的那一版 7**。
+  pool.users[0].auth_epoch = 9;
+  const consumed = await auth.consumePendingToken(pool, token, { now: new Date(t0.getTime() + 1000) });
+  assert.deepEqual(consumed, { userId: 'u1', authEpoch: 7 }, '带回的是携带的那一版，不是库里的当前版');
+
+  // 拿它去建会话 ⇒ 条件插入按 7 比对、库里已是 9 ⇒ 插不进去（会话不签发）。
+  assert.equal(await auth.createSession(pool, 'u1', { expectedAuthEpoch: consumed.authEpoch, now: t0 }), null,
+    '凭据验证后口令又被重设 ⇒ 不得签出会话');
 });
 
 test('findSessionUser：过期与吊销都拒绝（真校验，不再假覆盖）', async () => {

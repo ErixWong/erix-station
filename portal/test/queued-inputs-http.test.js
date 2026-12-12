@@ -20,6 +20,7 @@ import { createServer } from '../src/http.js';
 import { cookieSettings } from '../src/config.js';
 import * as auth from '../src/auth.js';
 import { FakePool } from './fake-pool.js';
+import { isStandaloneFdeBindingQuery } from './fake-session-model-derive.js'; // #1081
 import { fakeTranscriptRounds } from './fake-transcript-rounds.js';
 import { MAX_QUEUED_INPUTS_PER_SESSION } from '../src/queued-inputs.js';
 
@@ -113,7 +114,8 @@ class QueuePool extends FakePool {
       return { rows: rows.map((q) => ({ id: q.id, kind: q.kind, content: q.content })) };
     }
     // ---- 会话 / 活跃 run / 容器 / LLM 绑定 ----
-    if (sql.includes('FROM fde_llm_bindings')) return { rows: this.llmUpstreamOk ? [{ ok: 1 }] : [] };
+    // #1081：会话 SELECT 现在也含 `FROM fde_llm_bindings`（派生 model 列的子查询）⇒ 只认真读绑定行的语句。
+    if (isStandaloneFdeBindingQuery(sql)) return { rows: this.llmUpstreamOk ? [{ ok: 1 }] : [] };
     if (sql.includes('FROM chat_sessions s')) {
       // 会话详情那条带 message_count 子查询；这里给个常量即可
       return { rows: [{ ...this.sessionRow, message_count: 3 }] };

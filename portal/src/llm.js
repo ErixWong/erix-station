@@ -4,6 +4,7 @@
 
 import { enqueueRouteChange } from './outbox.js';
 import { createLlmGatewayClient, LlmGatewayError } from './llm-gateway.js';
+import { SLOT_MODEL_TYPES, slotAcceptsType, slotRequiresToolCalling } from '../shared/llm-slots.js'; // #1091 槽位判据单源（先例：admin.js 的 ../shared/audit-actions.js）
 
 export { LlmGatewayError };
 
@@ -386,7 +387,8 @@ export async function validateFdeLlmSelection(gateway, input = {}) {
       details: { field: 'llm.provider_id' },
     });
   }
-  const select = (slotName, id, expectedType, requireToolCalling = false) => {
+  // #1091：第一个形参是**槽位键**（main/embedding/vision），允许类型与是否要 tool_calling 全由单源推得。
+  const select = (slot, slotName, id) => {
     if (id == null || id === '') return null;
     const model = provider.models.find((item) => String(modelId(item)) === id);
     if (!model) {
@@ -396,16 +398,15 @@ export async function validateFdeLlmSelection(gateway, input = {}) {
       });
     }
     return validateSlotModel(model, {
+      slot,
       slotName: `llm.${slotName}`,
       modelId: id,
       providerId: provider_id,
-      expectedType,
-      requireToolCalling,
     });
   };
-  select('main_model_id', main_model_id, 'text', true);
-  select('embedding_model_id', embedding_model_id, 'embedding');
-  select('vision_model_id', vision_model_id, 'vision');
+  select('main', 'main_model_id', main_model_id);
+  select('embedding', 'embedding_model_id', embedding_model_id);
+  select('vision', 'vision_model_id', vision_model_id);
   return {
     provider_id,
     main_model_id,
@@ -449,7 +450,7 @@ export async function updateProvider(gateway, name, { base_url, enabled, credent
   if (base_url !== undefined && !values) {
     const payload = await client.listCredentials();
     const current = rowsFrom(payload, ['credentials', 'data']).find((item) => credentialName(item) === name);
-    if (!current) throw new LlmError('not_found', 'credential not found', { httpStatus: 404 });
+    if (!current) throw new LlmError('not_found', '凭据不存在', { httpStatus: 404, en: 'credential not found' });
     values = { api_base: base_url };
   }
   const body = {
@@ -763,7 +764,7 @@ export async function createModel(gateway, input = {}) {
 async function findGatewayModel(client, id) {
   const models = gatewayModels(await client.listModels());
   const found = models.find((model) => String(modelId(model)) === String(id));
-  if (!found) throw new LlmError('not_found', 'model not found', { httpStatus: 404 });
+  if (!found) throw new LlmError('not_found', '模型不存在', { httpStatus: 404, en: 'model not found' });
   return found;
 }
 
@@ -920,7 +921,7 @@ export async function deleteModel(gateway, id) {
 function slot(model_id, name, type) {
   if (model_id == null) return null;
   if (typeof name !== 'string' || name.length === 0) {
-    throw new LlmGatewayError(502, 'Active LiteLLM binding is missing the data-plane model name');
+    throw new LlmGatewayError(502, '当前生效的 LiteLLM 绑定缺少数据面模型名', { en: 'Active LiteLLM binding is missing the data-plane model name' });
   }
   return { model_id, name, type };
 }
@@ -1154,6 +1155,60 @@ function attachHeartbeatModelMetadata(target, model) {
   if (maxOutputTokens !== null) target.max_output_tokens = maxOutputTokens;
 }
 
+/**
+ * issue #1081：会话 `model` 的**派生** SQL 片段——唯一真相源 `fde_llm_bindings.main_model_name`。
+ *
+ * 谓词与下面 `getFdeLlmHeartbeatModels` 的 WHERE **逐字同源**（active + litellm + 非空虚拟 key），
+ * 并把心跳在 JS 侧的两条 falsy 判据一并写进 WHERE（SQL 侧没有 JS，必须等价落到谓词里）：
+ *   * `main_model_id IS NOT NULL AND <> ''`：对应心跳 `if (!row?.main_model_id) return null`——
+ *     空串 `''` 在 JS 是 falsy，`IS NOT NULL` 单独不足以等价，故补 `<> ''`，否则空串两边结论相反。
+ *   * `main_model_name IS NOT NULL AND <> ''`：心跳对「id 有、名缺/空」是**抛错**（整次心跳失败、
+ *     runner 退回占位 config），派生侧没有抛错这条路 ⇒ 最诚实的对应行为是**不显示**（子查询落空 =
+ *     null），绝不把空串当模型名显示出去。
+ * 两处任一侧改动都必须同步另一侧（心跳 ⇒ runner 真正用的模型；本片段 ⇒ 门户展示 + claim ticket 下发）。
+ *
+ * ⚠ 这是**标量子查询**而非 JOIN：`RETURNING` 不能 JOIN，而会话读侧五处（fetchSession /
+ * listSessions / 三处 RETURNING）必须口径一致，故统一用子查询 + 同一份片段常量，避免五份手写漂移。
+ * `fde_llm_bindings.fde_id` 是 PRIMARY KEY ⇒ 等值命中主键，每行一次索引查找，无行数放大。
+ *
+ * @param {string} userIdExpr 关联到会话属主（= fde_id）的 SQL 表达式：读侧 SELECT 传 `'s.user_id'`，
+ *        `INSERT/UPDATE … RETURNING` 里传 `'chat_sessions.user_id'`（RETURNING 的相关子查询按目标行解析）。
+ *
+ * ⚠ 语义口径（与前端顶标同源，别当 run 级真值）：这一列回答的是「**下一个 run 会用哪个模型**」，
+ * **不是**「当前这个 run 正在用哪个」——后者前端拿不到（`runs` 表没有 model 列，`run_start` 也不在
+ * SSE 白名单，运行态语义事件一律不下发）。三条时间线：
+ *   * **run 内部永不变**：`runner/worker.js:650` 的 `resolveRunModel` 在 run 开始处算一次、只塞进
+ *     引擎 config（`:718`），引擎每轮 LLM 调用复用它 ⇒ 长 run 全程锁在 RUN_START 那一刻的快照上；
+ *   * **下一个 run 生效**：心跳默认 15000ms（`runner/agentd.js:62` 的 `ERIX_HEARTBEAT_MS`）
+ *     ⇒ 改绑定后最多 15s，下一个 RUN_START 带新名；
+ *   * **护栏**：run 进行中改绑定后端直接拒（本文件 `409 active_run_conflict`，需 `force=true`）。
+ *
+ * ⚠ 与心跳抛错分支的等价（#1081 评审）：`getFdeLlmHeartbeatModels` 除了主模型判据，还对
+ *   **embedding / vision 槽**有一条抛错分支（约 1222 行）：
+ *     `if ((row.embedding_model_id && !row.embedding_model_name) || (row.vision_model_id && !row.vision_model_name)) throw 502`
+ *   ——即「某副槽有 id 但 name 缺失/空串」时**整次心跳抛错**，runner 拿不到 models、退回占位 config。
+ *   心跳用的是 JS falsy（`''` 也算缺），故下面用 `COALESCE(..., '')` 把 NULL 折成空串后比空串，逐字等价。
+ *   派生侧最诚实的对应是**不显示**（子查询落空 = null），绝不宣称「下一个 run 会用这个模型」：
+ *   这种脏绑定下 runner 根本不会用主模型名跑，若仍显示主名等于撒谎。
+ */
+export function fdeActiveBindingModelNameSql(userIdExpr) {
+  return `(SELECT b.main_model_name FROM fde_llm_bindings b
+             WHERE b.fde_id = ${userIdExpr} AND b.state = 'active' AND b.gateway = 'litellm'
+               AND b.api_key IS NOT NULL AND b.api_key <> ''
+               AND b.main_model_id IS NOT NULL AND b.main_model_id <> ''
+               AND b.main_model_name IS NOT NULL AND b.main_model_name <> ''
+               AND NOT (COALESCE(b.embedding_model_id, '') <> '' AND COALESCE(b.embedding_model_name, '') = '')
+               AND NOT (COALESCE(b.vision_model_id, '') <> '' AND COALESCE(b.vision_model_name, '') = ''))`;
+}
+
+/** issue #1081：会话 DTO 的派生模型列名（**五处读侧 + rowToSession 必须同这一份**）。 */
+export const SESSION_BOUND_MODEL_COLUMN = 'bound_model_name';
+
+/** issue #1081：把派生子查询装成 SELECT/RETURNING 里的一列（列名见 `SESSION_BOUND_MODEL_COLUMN`）。 */
+export function sessionBoundModelSelectSql(userIdExpr) {
+  return `${fdeActiveBindingModelNameSql(userIdExpr)} AS ${SESSION_BOUND_MODEL_COLUMN}`;
+}
+
 /** Model ids are LiteLLM model_info.id strings and need no join to a Station-owned catalog. */
 export async function getFdeLlmHeartbeatModels(pool, userId, opts = {}) {
   const r = await pool.query(
@@ -1169,10 +1224,10 @@ export async function getFdeLlmHeartbeatModels(pool, userId, opts = {}) {
   const row = r.rows[0];
   if (!row?.main_model_id) return null;
   if (!row.main_model_name) {
-    throw new LlmGatewayError(502, 'Active LiteLLM binding is missing the data-plane model name');
+    throw new LlmGatewayError(502, '当前生效的 LiteLLM 绑定缺少数据面模型名', { en: 'Active LiteLLM binding is missing the data-plane model name' });
   }
   if ((row.embedding_model_id && !row.embedding_model_name) || (row.vision_model_id && !row.vision_model_name)) {
-    throw new LlmGatewayError(502, 'Active LiteLLM binding is missing a data-plane model name');
+    throw new LlmGatewayError(502, '当前生效的 LiteLLM 绑定缺少数据面模型名', { en: 'Active LiteLLM binding is missing a data-plane model name' });
   }
   // Backward compatibility: without an injected gateway client nothing is reconciled, so the
   // heartbeat keeps returning exactly the stored snapshot (internal.js behaviour is unchanged).
@@ -1401,7 +1456,7 @@ export async function assertFdeLlmReady(pool, userId, { gateway = null, listMode
 
 export async function getFdeLlmEcho(pool, fdeName) {
   const u = await pool.query(`SELECT id FROM users WHERE fde_name = $1 AND status = 'active'`, [fdeName]);
-  if (u.rows.length === 0) throw new LlmError('not_found', 'not found', { httpStatus: 404 });
+  if (u.rows.length === 0) throw new LlmError('not_found', '不存在', { httpStatus: 404, en: 'not found' });
   const config = await getFdeLlmConfig(pool, u.rows[0].id);
   if (!config) return null;
   return { ...config, api_key: config.api_key == null ? null : maskKey(config.api_key) };
@@ -1431,7 +1486,14 @@ function intOr0(value) {
 // 时才按周期归零（⇒ 'period'，本周期已用）；无 budget_duration（无额度）时是终身累计（⇒ 'lifetime'）。
 // 实测 dev <fde_name> 的 key spend=0.084178176，而近 14 天日聚合合计只有 0.038631168 ⇒ 无额度时把
 // spend 当「今日已用」是错的，必须按 spend_scope 区分；前端不要自己重新推导。
-function projectQuota(dbBudgetUsd, dbBudgetPeriod, infoPayload) {
+//
+// 第 4 个参数 `model`（#1092）：**会话详情 DTO 的 `model` 的同一份真相源** ——
+// `fde_llm_bindings.main_model_name`（`getFdeLlmConfig` 的 `config.main.name`，见 slot()），只是**搭 quota 的便车**
+// 顺带带出来，好让「当前主模型」这个纯 FDE 级信息在**无会话**时也能渲染（顶栏徽标是全局位置，数据本就不该绑会话）。
+// 传 `config.main?.name ?? null`（getFdeBudget）⇒ 有 active 绑定即为主模型名；
+// 无 active 绑定时 getFdeBudget 在打网关 keyInfo 之前就抛 `not_found`（压根走不到这里）⇒ 端点响应是
+// `{ quota: null, reason: 'no_binding' }`，本就没有 quota、自然无 model，语义正确。
+function projectQuota(dbBudgetUsd, dbBudgetPeriod, infoPayload, model) {
   const info = (infoPayload && typeof infoPayload === 'object' && infoPayload.info
     && typeof infoPayload.info === 'object') ? infoPayload.info : (infoPayload ?? {});
   const maxBudget = numOrNull(info.max_budget);
@@ -1447,6 +1509,8 @@ function projectQuota(dbBudgetUsd, dbBudgetPeriod, infoPayload) {
     spend,
     remaining,
     spend_scope: budgetDuration ? 'period' : 'lifetime',
+    // #1092：与会话 DTO `model` 同源（main_model_name）；未显式传（如管理侧 key-usage 复用本投影）⇒ null。
+    model: model ?? null,
   };
 }
 
@@ -1473,7 +1537,7 @@ export async function setFdeBudget(pool, { fdeName, budgetUsd, budgetPeriod = DE
   // 建议 4：事务**不跨网关调用**（updateKey 有 10s 超时，不该在持 advisory lock 时网络 I/O）。
   // ① 先读 binding（不持锁）拿 api_key + generation；网关失败 ⇒ 什么都没写（事务尚未开）。
   const u = await pool.query(`SELECT id FROM users WHERE fde_name = $1 AND status = 'active'`, [fdeName]);
-  if (u.rows.length === 0) throw new LlmError('not_found', 'not found', { httpStatus: 404 });
+  if (u.rows.length === 0) throw new LlmError('not_found', '不存在', { httpStatus: 404, en: 'not found' });
   const userId = u.rows[0].id;
   const before = await pool.query(
     `SELECT api_key, generation FROM fde_llm_bindings WHERE fde_id = $1 AND state = 'active' AND gateway = 'litellm'`,
@@ -1481,7 +1545,7 @@ export async function setFdeBudget(pool, { fdeName, budgetUsd, budgetPeriod = DE
   );
   const beforeRow = before.rows[0];
   if (!beforeRow || !beforeRow.api_key) {
-    throw new LlmError('not_found', 'no active litellm binding', { httpStatus: 404 });
+    throw new LlmError('not_found', '没有生效的 LiteLLM 绑定', { httpStatus: 404, en: 'no active litellm binding' });
   }
   const apiKeyBefore = beforeRow.api_key;
   const generationBefore = beforeRow.generation;
@@ -1528,6 +1592,18 @@ export async function setFdeBudget(pool, { fdeName, budgetUsd, budgetPeriod = DE
     return await getFdeBudget(pool, { fdeName, gateway });
   } catch (readbackErr) {
     console.warn('setFdeBudget: commit 后回读网关额度失败，返回 DB 口径（spend/remaining 置 null）:', readbackErr?.message ?? readbackErr);
+    // #1092 评审修 1：回读失败只是**网关不可达**，DB 仍在 ⇒ model 仍要带（与成功路径 getFdeBudget→projectQuota
+    // 同形，否则同一 PUT 端点两种形状，违背「形状同 GET」的文档承诺）。**不碰网关**，只再查一次 DB，且复用
+    // #1081 的同源片段 fdeActiveBindingModelNameSql（谓词与心跳/会话派生同源，不手抄第二份）：有 active 绑定即真值，否则 null。
+    // ⚠ 这次 DB 查询**自身也要兜住**（#1092 评审修 1）：本分支的全部意义是「写入已生效，别让回读失败把 PUT 变成错误」。
+    //   若再取 model 也抛（DB 抖动），绝不能让它把 PUT 拖成 500 ⇒ 降级 model=null 并留 warn（不静默吞）。
+    let model = null;
+    try {
+      const modelRow = await pool.query(`SELECT ${fdeActiveBindingModelNameSql('$1')} AS model`, [userId]);
+      model = modelRow.rows?.[0]?.model ?? null;
+    } catch (modelErr) {
+      console.warn('setFdeBudget: 回读失败后再取 model 也失败，model 降级为 null（不影响已生效的写入）:', modelErr?.message ?? modelErr);
+    }
     return {
       budget_usd: hasBudget ? budgetUsd : null,
       budget_period: period,
@@ -1537,6 +1613,7 @@ export async function setFdeBudget(pool, { fdeName, budgetUsd, budgetPeriod = DE
       spend: null,
       remaining: null,
       spend_scope: hasBudget ? 'period' : 'lifetime',
+      model,
     };
   }
 }
@@ -1544,13 +1621,14 @@ export async function setFdeBudget(pool, { fdeName, budgetUsd, budgetPeriod = DE
 /** 读一个 FDE 的周期额度 + 额度态（binding 取 DB 真相，额度明细取网关 keyInfo）。绝不外汋完整 api_key。 */
 export async function getFdeBudget(pool, { fdeName, gateway } = {}) {
   const u = await pool.query(`SELECT id FROM users WHERE fde_name = $1 AND status = 'active'`, [fdeName]);
-  if (u.rows.length === 0) throw new LlmError('not_found', 'not found', { httpStatus: 404 });
+  if (u.rows.length === 0) throw new LlmError('not_found', '不存在', { httpStatus: 404, en: 'not found' });
   const config = await getFdeLlmConfig(pool, u.rows[0].id);
   if (!config || !config.api_key) {
-    throw new LlmError('not_found', 'no active litellm binding', { httpStatus: 404 });
+    throw new LlmError('not_found', '没有生效的 LiteLLM 绑定', { httpStatus: 404, en: 'no active litellm binding' });
   }
   const info = await getGatewayClient(gateway).keyInfo(config.api_key);
-  return projectQuota(config.budget_usd ?? null, config.budget_period ?? null, info);
+  // #1092：顺手把「当前主模型」搭在 quota 上带出（与会话 DTO model 同源 = main_model_name），供无会话时的顶栏徽标。
+  return projectQuota(config.budget_usd ?? null, config.budget_period ?? null, info, config.main?.name ?? null);
 }
 
 /**
@@ -1587,10 +1665,10 @@ export async function getFdeBudgetFromDb(pool, { fdeName } = {}) {
 export async function getFdeBudgetUsage(pool, { fdeName, gateway, days = 30 } = {}) {
   const d = Number.isFinite(days) && days >= 1 ? Math.min(Math.floor(days), 90) : 30;
   const u = await pool.query(`SELECT id FROM users WHERE fde_name = $1 AND status = 'active'`, [fdeName]);
-  if (u.rows.length === 0) throw new LlmError('not_found', 'not found', { httpStatus: 404 });
+  if (u.rows.length === 0) throw new LlmError('not_found', '不存在', { httpStatus: 404, en: 'not found' });
   const config = await getFdeLlmConfig(pool, u.rows[0].id);
   if (!config || !config.gateway_user_id) {
-    throw new LlmError('not_found', 'no active litellm binding', { httpStatus: 404 });
+    throw new LlmError('not_found', '没有生效的 LiteLLM 绑定', { httpStatus: 404, en: 'no active litellm binding' });
   }
   // 本地 UTC+8：把 UTC 时刻平移 480 分钟后取 ISO 日期前缀，得到的就是北京时间那一天。
   const nowMs = Date.now();
@@ -1741,6 +1819,7 @@ export async function listFdeKeyUsage(pool, { gateway } = {}) {
           spend: null,
           remaining: null,
           spend_scope: null,
+          model: null, // #1092：与下方 projectQuota 分支同形（管理侧不显式传 model ⇒ null）。
         };
       }
       return { fde_name: row.fde_name, ...projectQuota(dbBudgetUsd, dbPeriod, key) };
@@ -1748,7 +1827,10 @@ export async function listFdeKeyUsage(pool, { gateway } = {}) {
   };
 }
 
-function validateSlotModel(model, { slotName, modelId, providerId, expectedType, requireToolCalling }) {
+function validateSlotModel(model, { slot, slotName, modelId, providerId }) {
+  // #1091：允许类型走 slotAcceptsType、tool_calling 要求走 slotRequiresToolCalling（单源），
+  // ⚠ 错误文案逐字不变（已被既有用例钉住）：期望列表由 SLOT_MODEL_TYPES[slot].join('/') 拼出。
+  const allowedTypes = SLOT_MODEL_TYPES[slot];
   const fail = (message, en) => {
     // issue #803 S2-D3：本处 fail 是局部闭包（仅一个形参 message），英文对加为第二个可选形参；省略时行为逐字不变。
     throw new LlmError('validation_failed', message, {
@@ -1760,15 +1842,15 @@ function validateSlotModel(model, { slotName, modelId, providerId, expectedType,
   const actualCredential = modelCredentialName(model);
   if (providerId && actualCredential !== providerId) fail(`${slotName} 模型与 credential 不匹配`, `the ${slotName} model does not match the credential`);
   const type = modelType(model);
-  if (type !== expectedType) fail(`${slotName} 模型类型不匹配（期望 ${expectedType}，实际 ${type}）`, `the ${slotName} model type does not match (expected ${expectedType}, got ${type})`);
-  if (requireToolCalling && !modelToolCalling(model)) fail(`${slotName} 模型不支持 tool_calling`, `the ${slotName} model does not support tool_calling`);
+  if (!slotAcceptsType(slot, type)) fail(`${slotName} 模型类型不匹配（期望 ${allowedTypes.join('/')}，实际 ${type}）`, `the ${slotName} model type does not match (expected one of ${allowedTypes.join('/')}, got ${type})`);
+  if (slotRequiresToolCalling(slot) && !modelToolCalling(model)) fail(`${slotName} 模型不支持 tool_calling`, `the ${slotName} model does not support tool_calling`);
   return model;
 }
 
 async function selectGatewayModels(gateway, { providerId, mainModelId, embeddingModelId, visionModelId }) {
   const client = getGatewayClient(gateway);
   const models = gatewayModels(await client.listModels());
-  const select = (slotName, id, expectedType, requireToolCalling = false) => {
+  const select = (slot, slotName, id) => {
     if (id == null) return null;
     const model = models.find((item) => String(modelId(item)) === String(id));
     if (!model) {
@@ -1778,14 +1860,14 @@ async function selectGatewayModels(gateway, { providerId, mainModelId, embedding
       });
     }
     return validateSlotModel(model, {
-      slotName, modelId: id, providerId, expectedType, requireToolCalling,
+      slot, slotName, modelId: id, providerId,
     });
   };
   return {
     client,
-    main: select('main', mainModelId, 'text', true),
-    embedding: select('embedding', embeddingModelId, 'embedding'),
-    vision: select('vision', visionModelId, 'vision'),
+    main: select('main', 'main', mainModelId),
+    embedding: select('embedding', 'embedding', embeddingModelId),
+    vision: select('vision', 'vision', visionModelId),
   };
 }
 
@@ -1793,7 +1875,7 @@ async function ensureGatewayUser(client, { fdeName, userId }) {
   const result = await client.createUser({ user_email: `fde-${fdeName}@station.invalid` });
   const gatewayUserId = result?.user_id ?? result?.id;
   if (typeof gatewayUserId !== 'string' || !gatewayUserId) {
-    throw new LlmGatewayError(502, 'LiteLLM did not return a user_id');
+    throw new LlmGatewayError(502, 'LiteLLM 未返回 user_id', { en: 'LiteLLM did not return a user_id' });
   }
   return gatewayUserId;
 }
@@ -1826,7 +1908,7 @@ async function generateFdeKey(client, { fdeId, fdeName, gatewayUserId, selectedM
       : {}),
   });
   if (typeof result?.key !== 'string' || !result.key) {
-    throw new LlmGatewayError(502, 'LiteLLM did not return a virtual key');
+    throw new LlmGatewayError(502, 'LiteLLM 未返回虚拟密钥', { en: 'LiteLLM did not return a virtual key' });
   }
   return {
     gatewayUserId: userId,
@@ -1877,7 +1959,7 @@ export async function setFdeLlmConfig(pool, {
       ? `status IN ('active', 'awaiting_credential')`
       : `status = 'active'`;
     const u = await client.query(`SELECT id, fde_name FROM users WHERE fde_name = $1 AND ${statusFilter}`, [fdeName]);
-    if (u.rows.length === 0) throw new LlmError('not_found', 'not found', { httpStatus: 404 });
+    if (u.rows.length === 0) throw new LlmError('not_found', '不存在', { httpStatus: 404, en: 'not found' });
     const userId = u.rows[0].id;
     const existing = await client.query(
       `SELECT provider_id, api_key, gateway, gateway_user_id, key_id, key_alias, state,
@@ -2037,7 +2119,7 @@ export async function setFdeLlmConfig(pool, {
       try {
         await gatewayClient.deleteKey({ keys: [generated.apiKey] });
       } catch {
-        throw new LlmGatewayError(502, 'Binding save failed and the newly generated LiteLLM key could not be cleaned up');
+        throw new LlmGatewayError(502, '绑定保存失败，且新生成的 LiteLLM 密钥未能清理', { en: 'Binding save failed and the newly generated LiteLLM key could not be cleaned up' });
       }
     }
     throw err;
@@ -2184,7 +2266,7 @@ export async function syncFdeLlmBindingOnOnboard(pool, { fdeId, fdeName, restore
       try {
         await gatewayClient.deleteKey({ keys: [generated.apiKey] });
       } catch {
-        throw new LlmGatewayError(502, 'Onboard failed and the newly generated LiteLLM key could not be cleaned up');
+        throw new LlmGatewayError(502, '开户失败，且新生成的 LiteLLM 密钥未能清理', { en: 'Onboard failed and the newly generated LiteLLM key could not be cleaned up' });
       }
     }
     throw err;
@@ -2203,7 +2285,7 @@ export async function deleteFdeLlmConfig(pool, { actorId = null, fdeName, gatewa
     await client.query('BEGIN');
     await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`llm-binding:${fdeName}`]);
     const u = await client.query(`SELECT id FROM users WHERE fde_name = $1 AND status = 'active'`, [fdeName]);
-    if (!u.rows.length) throw new LlmError('not_found', 'not found', { httpStatus: 404 });
+    if (!u.rows.length) throw new LlmError('not_found', '不存在', { httpStatus: 404, en: 'not found' });
     const binding = await client.query(
       `SELECT api_key, key_alias, gateway FROM fde_llm_bindings WHERE fde_id = $1 FOR UPDATE`,
       [u.rows[0].id],

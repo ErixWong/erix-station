@@ -34,14 +34,8 @@ import LocaleSwitch from '../components/LocaleSwitch.vue';
 // issue #359（决策 §7 D9）P0b：顶栏「收工灯」——只回答“你的活儿被 git 保护住了吗”，平台零 git 写。
 import GitLightBadge from '../components/GitLightBadge.vue';
 import UsageBadge from '../components/UsageBadge.vue';
-// issue #528（事件平台 W5）：宏用户面三件——会话头的「自动化」chip、顶栏铃铛、覆盖式流水抽屉。
-// 入口职责分开（`07` §3.1）：chip 只开抽屉，抽屉里的 [配置 ▾] 只开模板下拉。
-import MacroMenu from '../components/MacroMenu.vue';
-import MacroDrawer from '../components/MacroDrawer.vue';
-import MacroBell from '../components/MacroBell.vue';
 // coach（feat-261130-17，§10.1）：顶栏右簇第一项——进度教练的开关 + 倒计时（面板在它自己里）。
 import CoachSwitch from '../components/CoachSwitch.vue';
-import { useMacroStore } from '../stores/macro';
 import { useGitLight } from '../composables/useGitLight';
 import { useMyUsage } from '../composables/useMyUsage';
 import { toDisplayText } from '../api'; // issue #281：失败详情进文案前过一道收口（不渗 [object Object]/undefined）
@@ -64,39 +58,6 @@ const who = computed(() => {
   return u.fde_name
     ? t('workbench.who', { login: u.login, role: u.role, fde: u.fde_name })
     : t('workbench.whoNoFde', { login: u.login, role: u.role });
-});
-
-// ---- issue #528：宏用户面的接线 ----
-const macro = useMacroStore();
-const macroDrawerOpen = ref(false);
-/** 抽屉的会话指向：`string` ⇒ 会话级；`null` ⇒ 用户级全局（issue #614）。 */
-const macroDrawerSessionId = ref<string | null>(null);
-
-/** 会话头 chip：开该会话的流水抽屉（`07` §3.1——不在这里开模板下拉）。 */
-function openSessionMacroDrawer(): void {
-  if (!store.sessionId) return;
-  macroDrawerSessionId.value = store.sessionId;
-  macroDrawerOpen.value = true;
-  void macro.openDrawer(store.sessionId);
-}
-
-/** 顶栏用户级 chip：开用户级全局流水抽屉（跨会话；流水走 `/api/macro-runs`，卡片显示用户级模板）。 */
-function openUserMacroDrawer(): void {
-  macroDrawerSessionId.value = null;
-  macroDrawerOpen.value = true;
-  void macro.openDrawer(null);
-}
-
-function closeMacroDrawer(): void {
-  macroDrawerOpen.value = false;
-  macro.closeDrawer();
-}
-
-/** 切会话 ⇒ 会话抽屉与面板数据一起收（不要把上一个会话的订阅/流水留在屏上）。
- *  用户级抽屉不绑会话（issue #614），切会话不把它关掉。 */
-watch(() => store.sessionId, () => {
-  if (macroDrawerOpen.value && macroDrawerSessionId.value !== null) closeMacroDrawer();
-  macro.reset();
 });
 
 // ---- 路由钩子注入（store 保持 router 无关，便于单测）----
@@ -272,6 +233,15 @@ watch(
 // ---- issue #808：顶栏「账周期/用量」徽标（数据层 useMyUsage，判断 lib/usageLabel）----
 // 额度是**人**的维度（不随目录变）⇒ dirCwd 变化不重拉；登录后拉一次 + 60s 轮询（composable 自带）。
 const myUsage = useMyUsage();
+// #1092：顶栏「当前模型」徽标的数据源。**两个来源，会话值优先**：
+//   ① `store.sessionModel`——会话详情 DTO 的 model（随 openSession / refreshSession(run 终态) 刷新，更即时）；
+//   ② `myUsage.quota.value?.model`——quota 便车带出的 main_model_name（与会话 DTO 同源，走后端 30s 缓存，独立于会话）
+//      ⇒ **无会话时**也能渲染（本单核心：顶栏是全局位置，「当前模型」是 FDE 级信息，本就不该绑会话）。
+// 两者都无（无会话 + 无 active 绑定 / 旧后端缺键）⇒ `null` ⇒ 徽标整段不渲染（不画 `-`/`null`/`undefined`）。
+// ❗会话值优先带来的陈旧窗口（#1092 评审，明确接受）：若绑定在会话空闲期间被改，会话值可能一直显示旧名，
+//   直到下一次会话详情刷新（openSession / run 终态 refreshSession）；此时 quota 的轮询更新不会覆盖会话值——
+//   这是刻意的（会话内的显示以该会话读到的值为准），不是缺陷。
+const displayModel = computed<string | null>(() => store.sessionModel || myUsage.quota.value?.model || null);
 onMounted(() => {
   if (auth.user) void myUsage.load();
 });
@@ -469,13 +439,6 @@ function onFoldNodeClick(index: number): void {
         @refresh="gitLight.load()"
         @prefill="onGitLightPrefill"
       />
-      <!-- issue #528：会话级宏入口（与收工灯同族的「会话级设置」）。只列 `scope='session'` 的模板。 -->
-      <MacroMenu
-        v-if="store.sessionId"
-        scope="session"
-        :session-id="store.sessionId"
-        @open-runs="openSessionMacroDrawer"
-      />
       <span data-test="who" class="text-black/50 text-sm">{{ who }}</span>
       <!-- issue #808：账周期/用量徽标（紧跟用户名；无绑定时整块不渲染）。flex-1 撑位挪到它**之后**的空 span，
            保证徽标紧跟 who；徽标是 header > button，位置在「登出」之前（既有断言）。 -->
@@ -493,6 +456,23 @@ function onFoldNodeClick(index: number): void {
         @open="onOpenUsage"
         @refresh-usage="myUsage.loadUsage()"
       />
+      <!-- issue #1081：顶栏「当前模型」徽标。值 = 会话属主 active FDE 绑定的 main_model_name
+           （后端读时派生，不是 chat_sessions.model 列）。语义：**下一个 run 会用哪个模型**，
+           不是「当前这个 run 正在用哪个」——runs 表没有 model 列、run_start 不在 SSE 白名单，
+           run 级真值前端拿不到。时间线：run 内部锁在 RUN_START 快照（worker 的 resolveRunModel 只算一次）；
+           改绑定后最多一个心跳（默认 15s）对**下一个** run 生效；界面只在 openSession / refreshSession
+           （run 终态补拉）重取 ⇒ 长 run 进行中本徽标不自己变；run 进行中改绑定后端直接拒
+           （409 active_run_conflict，需 force=true）。
+           ⚠ 必须用 `<span>`：下面那批 `header > button` 断言拿的是**直接子元素**序列
+           （登出必须最后一颗，与 CoachSwitch 同一个坑），写成裸 button 会让它们假红。
+           两者都无（无会话 + 无 active 绑定 / 旧后端缺键）才整段不渲染，不画 `-` / `null` / `undefined`。 -->
+      <span
+        v-if="displayModel"
+        data-test="model-badge"
+        class="rounded-md border border-black/10 px-2 py-0.5 text-sm text-black/60"
+        :title="t('workbench.modelBadgeTitle', { name: displayModel })"
+        :aria-label="t('workbench.modelBadgeTitle', { name: displayModel })"
+      >{{ t('workbench.modelBadge', { name: displayModel }) }}</span>
       <span class="flex-1"></span>
       <!-- coach（feat-261130-17，设计稿 §10.1）：右簇第一项，与「宏 / 铃铛」读作一组。
            ⚠ 它的根节点是 `<div>`（里面两颗 button）——下面那批 `header > button` 断言拿的是
@@ -504,17 +484,8 @@ function onFoldNodeClick(index: number): void {
         :coach="store.sessionCoach"
         @update="store.setSessionCoach($event)"
       />
-      <!-- issue #595 M1：能力市场入口（`#/market`）。用 `<a>` 而不是 `<button>`：既有顶栏单测拿的是
-           `header > button` 序列（登出必须是最后一颗），多一颗 button 会把那些用例假红。 -->
-      <router-link
-        data-test="market-entry-link"
-        :to="{ name: 'market' }"
-        class="text-sm underline"
-      >{{ t('workbench.marketEntry') }}</router-link>
-      <!-- issue #528：顶栏那份是**用户级**模板（只读，管理员代配）+ 通知铃铛（未读角标）。 -->
-      <!-- issue #614：chip 点击必须打开**用户级**流水抽屉（以前没人接 emit ⇒ 静默丢弃）。 -->
-      <MacroMenu scope="user" @open-runs="openUserMacroDrawer" />
-      <MacroBell />
+      <!-- issue #1051：能力市场入口（`#/market`）已从顶栏撤下——用户面不再有入口，
+           但路由 / MarketView / 管理台发布台全部保留（同 automation 撤法：撤入口、留能力）。 -->
       <LocaleSwitch />
       <button
         class="rounded-md border border-black/20 text-sm px-2.5 py-1 hover:bg-black/5"
@@ -720,13 +691,5 @@ function onFoldNodeClick(index: number): void {
         @close="previewTarget = null"
       />
     </main>
-
-    <!-- issue #528：覆盖式右抽屉（不是并排）。挂在根层：遮罩要盖整个视口，包含侧栏与顶栏。
-         issue #614：用户级抽屉 `session-id=null`，不能再用 `store.sessionId` 门掉（无会话也要能开）。 -->
-    <MacroDrawer
-      v-if="macroDrawerOpen"
-      :session-id="macroDrawerSessionId"
-      @close="closeMacroDrawer"
-    />
   </div>
 </template>

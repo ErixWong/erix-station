@@ -10,6 +10,7 @@ import { modelOptionLabel } from '../lib/modelLabel';
 import { fmtUsdCompact } from '../lib/money';
 import { usageCadenceOf, usageKindOf } from '../lib/usageLabel';
 import { useAuthStore } from '../stores/auth';
+import { slotAcceptsType } from '@shared/llm-slots';
 
 const { t, locale } = useI18n();
 const admin = useAdminStore();
@@ -110,23 +111,25 @@ const deleteMatchesLogin = computed(() =>
 const onboardableGitHosts = computed(() =>
   admin.gitHosts.filter((host) => host.enabled && host.provider !== 'azure'),
 );
+// 槽位允许的模型类型是**单源**（#1091）：判据一律取 `@shared/llm-slots`，不在此自己维护一份。
+// vision 是能看图的对话模型（后端 typeToMode('vision') 落 mode=chat），所以可当主模型。
 const isEnabledModel = (model: LlmModel) => model.enabled;
 const onboardableLlmProviders = computed<LlmProvider[]>(() =>
   admin.providers.filter((provider) =>
-    provider.models.some((model) => isEnabledModel(model) && model.type === 'text' && model.tool_calling)),
+    provider.models.some((model) => isEnabledModel(model) && slotAcceptsType('main', model.type) && model.tool_calling)),
 );
 const selectedNewLlmProvider = computed(() =>
   onboardableLlmProviders.value.find((provider) => provider.id === userForm.llm.provider_id) ?? null,
 );
 const newMainModelOptions = computed(() =>
   (selectedNewLlmProvider.value?.models ?? [])
-    .filter((model) => isEnabledModel(model) && model.type === 'text' && model.tool_calling),
+    .filter((model) => isEnabledModel(model) && slotAcceptsType('main', model.type) && model.tool_calling),
 );
 const newEmbeddingModelOptions = computed(() =>
-  (selectedNewLlmProvider.value?.models ?? []).filter((model) => isEnabledModel(model) && model.type === 'embedding'),
+  (selectedNewLlmProvider.value?.models ?? []).filter((model) => isEnabledModel(model) && slotAcceptsType('embedding', model.type)),
 );
 const newVisionModelOptions = computed(() =>
-  (selectedNewLlmProvider.value?.models ?? []).filter((model) => isEnabledModel(model) && model.type === 'vision'),
+  (selectedNewLlmProvider.value?.models ?? []).filter((model) => isEnabledModel(model) && slotAcceptsType('vision', model.type)),
 );
 const addUserLlmValid = computed(() =>
   admin.providersLoaded
@@ -637,6 +640,28 @@ function formatMoment(value: string): string {
   return Number.isNaN(timestamp) ? value : new Date(timestamp).toLocaleString(locale.value);
 }
 
+/**
+ * issue #1086 评审必修②：开户/下线失败原因的**双语选择**。
+ * 后端存两条腿：`error` 是中文原文（既有字段，含义与取值一字未动），`errorEn` 是**新增可选**的英文。
+ * 判据是「两个字段都在 ⇒ 按当前 locale 选一条」，**不是**「用 errorEn 替掉 error」：
+ * `locale !== 'en'` 或 `errorEn` 缺失（旧数据、未带 `en` 的抛错）时，渲染结果与改前逐字相同。
+ * 文案本身来自后端 ⇒ 本层**不新增 i18n 键**，只在「选哪个字符串」这一层加逻辑。
+ */
+function workflowErrorText(workflow: { error?: string | null; errorEn?: string | null } | null | undefined): string {
+  if (locale.value === 'en' && workflow?.errorEn) return workflow.errorEn;
+  return workflow?.error ?? '';
+}
+
+/**
+ * issue #1086 评审必修②（复审第 2 轮）：开户面板的失败原因。
+ * LLM 绑定是**单步失败**——此时外层 `onboarding.error` 为 `null`，错误挂在嵌套的 `llm_binding` 上，
+ * 原来面板只看外层 ⇒ 那种失败在资料面板里**一个字都不显示**。这里逐层回落，且每层都走
+ * `workflowErrorText`，保证英文管理员拿到的是英文腿。
+ */
+function onboardingErrorText(onboarding: { error?: string | null; errorEn?: string | null; llm_binding?: { error?: string | null; errorEn?: string | null } | null } | null | undefined): string {
+  return workflowErrorText(onboarding) || workflowErrorText(onboarding?.llm_binding);
+}
+
 /** issue #497：「最后活动」= 最近一次**用户输入**。空值措辞必须是「从未活动」。 */
 function formatLastActivity(value: string | null): string {
   // ⚠ 红线：`null` 走「从未活动」，**绝不**渲染成「今天」或空串——
@@ -732,11 +757,17 @@ function seatCell(user: AdminUser): SeatCell {
   const ib = user.onboarding;
   const purgeAt = ob?.workspace_purge_after ? formatLastLogin(ob.workspace_purge_after) : null;
   // 有错误时 hover 让位给错误原文（旧行为，AdminView 有用例钉着）：那一格里错误比重新描述一遍状态有用。
+  // ⚠ #1086 评审必修②（复审第 2 轮）：**取文案必须走 `workflowErrorText`**——这里原来直取
+  //   `ob.error` / `ib.error` / `ib.llm_binding.error`，于是英文管理员 hover 看到的仍是中文腿。
+  //   `pickErr` 保持既有「只在 error 非 null 时才让位」的判定（空串/缺失照旧回落状态描述），
+  //   只把「取哪条腿」换成按 locale 选。
+  const pickErr = (w?: { error?: string | null; errorEn?: string | null } | null) =>
+    ((w?.error ?? null) === null ? null : workflowErrorText(w));
   const err = ob?.state === 'failed'
-    ? ob.error ?? null
+    ? pickErr(ob)
     : ib?.llm_binding?.state === 'failed'
-      ? ib.llm_binding.error ?? null
-      : ib?.state === 'failed' ? ib.error ?? null : null;
+      ? pickErr(ib.llm_binding)
+      : ib?.state === 'failed' ? pickErr(ib) : null;
   const hover = (stateText: string, retained: boolean) => {
     const parts = [seatName, stateText];
     if (retained) parts.push(t('admin.fde.workspaceRetained'));
@@ -1506,8 +1537,8 @@ onBeforeUnmount(() => {
         <section v-if="editUser?.onboarding" data-test="profile-onboarding" class="mt-4 grid gap-2 border-t border-black/10 pt-3 text-sm">
           <h4 class="font-semibold">{{ t('admin.fde.colOnboarding') }}</h4>
           <p>{{ t(`admin.fde.onboarding.${editUser.onboarding.state}`) }}</p>
-          <p v-if="editUser.onboarding.error" class="break-words text-red-700" :title="editUser.onboarding.error">
-            {{ editUser.onboarding.error }}
+          <p v-if="onboardingErrorText(editUser.onboarding)" class="break-words text-red-700" :title="onboardingErrorText(editUser.onboarding)">
+            {{ onboardingErrorText(editUser.onboarding) }}
           </p>
           <button
             v-if="editUser.onboarding.state === 'failed' && !editUser.offboarding"
@@ -1526,8 +1557,8 @@ onBeforeUnmount(() => {
           <p v-if="editUser.offboarding.workspace_purge_after">
             {{ t('admin.fde.workspacePurgeAfter', { date: formatLastLogin(editUser.offboarding.workspace_purge_after) }) }}
           </p>
-          <p v-if="editUser.offboarding.error" class="break-words text-red-700" :title="editUser.offboarding.error">
-            {{ editUser.offboarding.error }}
+          <p v-if="editUser.offboarding.error" class="break-words text-red-700" :title="workflowErrorText(editUser.offboarding)">
+            {{ workflowErrorText(editUser.offboarding) }}
           </p>
           <button
             v-if="editUser.offboarding.state === 'failed'"

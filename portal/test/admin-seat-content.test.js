@@ -330,6 +330,15 @@ test('#727-1b 非 GET 一律 405 method_not_allowed', async () => {
 test('#727-2 跨 FDE 的 sessionId 与不存在的 sessionId：404 响应体逐字相同', async () => {
   const s = await startStack();
   try {
+    // #1031 第3片：四条断言现在分属两个批次——`''` 与 `/folded/1` 走会话面（sessions.js 的
+    // fetchSession，本已改中文 + en 对）⇒ 出中文；`/events/history` 走管理台自己的错误工厂
+    // （admin-seat-content.js:60 的 AdminError，属管理面 ⇒ 下一片才双语）⇒ 仍是英文。
+    // ⇒ 按 kind 分别钉死，不给「只改一处断言就全绿」的假象（两体逐字相同那条钉子不动）。
+    const EXPECTED_MSG = {
+      '': '会话不存在',
+      '/events/history': 'session not found',
+      '/folded/1': '会话不存在',
+    };
     for (const kind of ['', '/events/history', '/folded/1']) {
       const mine = await s.get(`/api/admin/fdes/alice/sessions/${S_BOB}${kind}`);
       const none = await s.get(`/api/admin/fdes/alice/sessions/${S_MISSING}${kind}`);
@@ -337,7 +346,7 @@ test('#727-2 跨 FDE 的 sessionId 与不存在的 sessionId：404 响应体逐�
       assert.equal(none.status, 404, kind);
       assert.equal(mine.text, none.text, kind); // 「不泄露存在性」的判据：两体逐字相同
       assert.equal(mine.body.error.code, 'not_found', kind);
-      assert.equal(mine.body.error.message, 'session not found', kind);
+      assert.equal(mine.body.error.message, EXPECTED_MSG[kind], kind);
     }
     // FDE 本身不存在 ⇒ 与 http.js 的 resolveAdminFde 同码同文案。
     const r = await s.get('/api/admin/fdes/nosuch/dirs');
@@ -514,7 +523,7 @@ test('#727-5 文件树：四条 400 与 after 续页、truncated 语义', async 
       ['proj-a/linkdir', 'path 含符号链接，拒绝读取', 400],
       ['proj-a/.git', 'path 不得进入 .git 目录', 400],
       ['proj-a/.git/HEAD', 'path 不得进入 .git 目录', 400],
-      ['nope', 'path not found', 404],
+      ['nope', '路径不存在', 404],
     ];
     for (const [p, msg, status, details] of cases) {
       const r = await s.get(`/api/admin/fdes/alice/files/tree?path=${p}`);

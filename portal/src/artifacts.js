@@ -87,7 +87,7 @@ export async function putRunArtifact(pool, {
       WHERE r.id = $1 AND s.user_id = $2`,
     [runId, user.id],
   );
-  if (!own.rows?.[0]) throw new InternalError(404, 'run_not_found', 'run not found');
+  if (!own.rows?.[0]) throw new InternalError(404, 'run_not_found', '运行不存在', { en: 'run not found' });
 
   // manifest 以 tar 内 manifest.json 为准（agentd 生成，随包下行，下载侧同一份）。
   let manifest = null;
@@ -120,7 +120,7 @@ export async function putRunArtifact(pool, {
   if (!inserted) {
     // 幂等命中：已有产物，删除临时文件并拒绝（409，不覆盖既有产物）。
     fs.rmSync(tmpPath, { force: true });
-    throw new InternalError(409, 'artifact_exists', 'artifact already uploaded for this run');
+    throw new InternalError(409, 'artifact_exists', '该运行已经上传过交付物', { en: 'artifact already uploaded for this run' });
   }
   fs.renameSync(tmpPath, finalPath);
   log.info?.(`[artifacts] run=${runId} bundle stored (${data.length}B, truncated=${manifest.truncated === true})`);
@@ -150,13 +150,13 @@ export async function getRunArtifact(pool, { sessionUser, runId, artifactsRoot }
     [runId, ARTIFACT_KIND],
   );
   const row = r.rows?.[0];
-  if (!row) throw new InternalError(404, 'artifact_not_found', 'no artifact for this run');
+  if (!row) throw new InternalError(404, 'artifact_not_found', '该运行没有交付物', { en: 'no artifact for this run' });
   if (sessionUser.role !== 'admin' && row.owner_id !== sessionUser.id) {
-    throw new InternalError(404, 'artifact_not_found', 'no artifact for this run');
+    throw new InternalError(404, 'artifact_not_found', '该运行没有交付物', { en: 'no artifact for this run' });
   }
   const filePath = row.path || path.join(artifactsRoot, `${runId}.tar.gz`);
   if (!fs.existsSync(filePath)) {
-    throw new InternalError(500, 'artifact_file_missing', 'artifact file missing on volume');
+    throw new InternalError(500, 'artifact_file_missing', '交付物文件在卷上缺失', { en: 'artifact file missing on volume' });
   }
   return { filePath, row };
 }

@@ -1,0 +1,203 @@
+// @ts-check
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+
+// 语言配对闸的落地覆盖（工单 261211-03 / issue #1025）：白名单里每份英文权威版必须有同目录中文镜像，
+// 且两边的语言切换行互相点名。口径见 scripts/check-doc-lang-pairs.mjs 的文件头注释。
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const CLI = path.join(ROOT, 'scripts', 'check-doc-lang-pairs.mjs');
+
+/** 白名单（真仓库）：与脚本里的常量保持一致（#1026 起含 AGENTS.md；#1027 加三份活文档；#1029 加运维方法页）——
+ *  白名单加一条这里必须同步一条，否则夹具绿例与真仓库会分叉。 */
+const WHITELIST = [
+  'README.md',
+  'docs/README.md',
+  'AGENTS.md',
+  'docs/deploy/edge-routing.md',
+  'docs/deploy/new-site-bringup.md',
+  'docs/design/principles.md',
+  'docs/ops/ci-release.md',
+  'docs/ops/ledger-brick-inspection.md',
+  'docs/env.md',
+  'docs/data/model.md',
+  'docs/design/runner-integration.md',
+  'docs/design/fde-platform.md',
+  'docs/design/deploy-contract.md',
+  'docs/design/topology.md',
+];
+
+function runRepo() {
+  return execFileSync(process.execPath, [CLI], { cwd: ROOT, encoding: 'utf8' });
+}
+
+/**
+ * 在**夹具**里跑一次并留住退出码与输出。
+ * ⚠ 必须跑夹具里那份副本：脚本的 ROOT 从它自己的文件位置推，跑仓库那份再改 cwd 也没用。
+ */
+function runCapture(dir) {
+  const cli = path.join(dir, 'scripts', 'check-doc-lang-pairs.mjs');
+  try {
+    return { rc: 0, out: execFileSync(process.execPath, [cli], { cwd: dir, encoding: 'utf8' }) };
+  } catch (/** @type {any} */ e) {
+    return { rc: e.status ?? 1, out: `${e.stdout || ''}${e.stderr || ''}` };
+  }
+}
+
+/** 完整绿的一套：白名单里每一份英文权威版 + 同目录中文镜像，顶部都有切换行。 */
+const GREEN_FILES = {
+  'README.md': '# English\n\n> **Language:** English · [简体中文](README.zh.md)\n\nBody.\n',
+  'README.zh.md': '# 中文\n\n> **语言：** [English](README.md) · 简体中文\n\n正文。\n',
+  'docs/README.md': '# Map (English)\n\n> **Language:** English · [简体中文](README.zh.md)\n\nBody.\n',
+  'docs/README.zh.md': '# 文档地图（中文）\n\n> **语言：** [English](README.md) · 简体中文\n\n正文。\n',
+  'AGENTS.md': '# English\n\n> **Language:** English · [简体中文](AGENTS.zh.md)\n\nBody.\n',
+  'AGENTS.zh.md': '# 中文\n\n> **语言：** [English](AGENTS.md) · 简体中文\n\n正文。\n',
+  'docs/deploy/edge-routing.md': '# Edge routing (English)\n\n> **Language:** English · [简体中文](edge-routing.zh.md)\n\nBody.\n',
+  'docs/deploy/edge-routing.zh.md': '# 边缘路由（中文）\n\n> **语言：** [English](edge-routing.md) · 简体中文\n\n正文。\n',
+  'docs/design/principles.md': '# Design principles (English)\n\n> **Language:** English · [简体中文](principles.zh.md)\n\nBody.\n',
+  'docs/design/principles.zh.md': '# 设计原理（中文）\n\n> **语言：** [English](principles.md) · 简体中文\n\n正文。\n',
+  'docs/ops/ci-release.md': '# CI and GHCR release (English)\n\n> **Language:** English · [简体中文](ci-release.zh.md)\n\nBody.\n',
+  'docs/ops/ci-release.zh.md': '# CI 与 GHCR 发布（中文）\n\n> **语言：** [English](ci-release.md) · 简体中文\n\n正文。\n',
+  // #1029：子目录里的语言对——夹具必须跟着白名单走，否则白名单加一条就把绿例拉成 missing-*。
+  'docs/ops/ledger-brick-inspection.md':
+    '# English\n\n> **Language:** English · [简体中文](ledger-brick-inspection.zh.md)\n\nBody.\n',
+  'docs/ops/ledger-brick-inspection.zh.md':
+    '# 中文\n\n> **语言：** [English](ledger-brick-inspection.md) · 简体中文\n\n正文。\n',
+  // T2-片E-1：docs/env.md 语言对——夹具跟着白名单走。
+  'docs/env.md':
+    '# English\n\n> **Language:** English · [简体中文](env.zh.md)\n\nBody.\n',
+  'docs/env.zh.md':
+    '# 中文\n\n> **语言：** [English](env.md) · 简体中文\n\n正文。\n',
+  // T2-片F-1：docs/data/model.md 语言对——夹具跟着白名单走。
+  'docs/data/model.md':
+    '# English\n\n> **Language:** English · [简体中文](model.zh.md)\n\nBody.\n',
+  'docs/data/model.zh.md':
+    '# 中文\n\n> **语言：** [English](model.md) · 简体中文\n\n正文。\n',
+  // T2-片G-1：docs/design/runner-integration.md 语言对——夹具跟着白名单走。
+  'docs/design/runner-integration.md':
+    '# English\n\n> **Language:** English · [简体中文](runner-integration.zh.md)\n\nBody.\n',
+  'docs/design/runner-integration.zh.md':
+    '# 中文\n\n> **语言：** [English](runner-integration.md) · 简体中文\n\n正文。\n',
+  // 261212-03：docs/deploy/new-site-bringup.md 语言对——夹具跟着白名单走。
+  'docs/deploy/new-site-bringup.md':
+    '# English\n\n> **Language:** English · [简体中文](new-site-bringup.zh.md)\n\nBody.\n',
+  'docs/deploy/new-site-bringup.zh.md':
+    '# 中文\n\n> **语言：** [English](new-site-bringup.md) · 简体中文\n\n正文。\n',
+  // docs(261212-06)：docs/design/fde-platform.md 语言对——夹具跟着白名单走。
+  'docs/design/fde-platform.md':
+    '# English\n\n> **Language:** English · [简体中文](fde-platform.zh.md)\n\nBody.\n',
+  'docs/design/fde-platform.zh.md':
+    '# 中文\n\n> **语言：** [English](fde-platform.md) · 简体中文\n\n正文。\n',
+  // docs(261212-07)：docs/design/deploy-contract.md 语言对——夹具跟着白名单走。
+  'docs/design/deploy-contract.md':
+    '# English\n\n> **Language:** English · [简体中文](deploy-contract.zh.md)\n\nBody.\n',
+  'docs/design/deploy-contract.zh.md':
+    '# 中文\n\n> **语言：** [English](deploy-contract.md) · 简体中文\n\n正文。\n',
+  // docs(261212-08)：docs/design/topology.md 语言对——夹具跟着白名单走。
+  'docs/design/topology.md':
+    '# English\n\n> **Language:** English · [简体中文](topology.zh.md)\n\nBody.\n',
+  'docs/design/topology.zh.md':
+    '# 中文\n\n> **语言：** [English](topology.md) · 简体中文\n\n正文。\n',
+};
+
+/** @param {{ files?: Record<string, string> }} [spec] */
+function makeFixture(spec = {}) {
+  const dir = mkdtempSync(path.join(tmpdir(), 'langpairs-gate-'));
+  mkdirSync(path.join(dir, 'scripts'), { recursive: true });
+  copyFileSync(CLI, path.join(dir, 'scripts', 'check-doc-lang-pairs.mjs'));
+  for (const [rel, body] of Object.entries(spec.files ?? GREEN_FILES)) {
+    const abs = path.join(dir, rel);
+    mkdirSync(path.dirname(abs), { recursive: true });
+    writeFileSync(abs, body);
+  }
+  return dir;
+}
+
+test('语言配对闸：真仓库最终树必须全绿（白名单两份都在、镜像都在）', () => {
+  let out = '';
+  try {
+    out = runRepo();
+  } catch (/** @type {any} */ e) {
+    assert.fail(`闸门红：\n${e.stdout || ''}${e.stderr || ''}`);
+  }
+  assert.match(out, /VERDICT ok/);
+  assert.match(out, new RegExp(`白名单 ${WHITELIST.length} 对`));
+});
+
+test('夹具绿例：两份都成对且互相点名', (t) => {
+  const dir = makeFixture();
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const r = runCapture(dir);
+  assert.equal(r.rc, 0, `该绿却红：\n${r.out}`);
+  assert.match(r.out, new RegExp(`VERDICT ok（白名单 ${WHITELIST.length} 对 / 成对且互相点名 ${WHITELIST.length} 对）`));
+});
+
+test('红例 1：中文镜像缺失必须点名 missing-zh', (t) => {
+  const { 'README.zh.md': _drop, ...rest } = GREEN_FILES;
+  const dir = makeFixture({ files: rest });
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const r = runCapture(dir);
+  assert.equal(r.rc, 1, `缺镜像却 exit 0：\n${r.out}`);
+  assert.match(r.out, /^RED missing-zh: README\.zh\.md 不存在/m);
+  assert.match(r.out, /VERDICT red（1 条）/);
+});
+
+test('红例 2：英文文件被改名（白名单里的名字没了）也判红——改名绕过不算', (t) => {
+  const { 'docs/README.md': _drop, ...rest } = GREEN_FILES;
+  const dir = makeFixture({ files: rest });
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const r = runCapture(dir);
+  assert.equal(r.rc, 1, `白名单里的英文文件没了却 exit 0：\n${r.out}`);
+  assert.match(r.out, /^RED missing-en: docs\/README\.md 不存在/m);
+});
+
+test('红例 3：英文文件缺语言切换行（正文没有镜像 basename 字面）', (t) => {
+  const dir = makeFixture({
+    files: { ...GREEN_FILES, 'README.md': '# English\n\n> 顶部没有切换行。\n\nBody.\n' },
+  });
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const r = runCapture(dir);
+  assert.equal(r.rc, 1, `切换行缺失却 exit 0：\n${r.out}`);
+  assert.match(r.out, /^RED switch-en: README\.md 顶部区（第一个 ## 之前）没有「README\.zh\.md」字面/m);
+});
+
+test('红例 4：中文镜像缺语言切换行（正文没有英文文件名）', (t) => {
+  const dir = makeFixture({
+    files: { ...GREEN_FILES, 'docs/README.zh.md': '# 文档地图（中文）\n\n> 顶部没有切换行。\n\n正文。\n' },
+  });
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const r = runCapture(dir);
+  assert.equal(r.rc, 1, `中文侧切换行缺失却 exit 0：\n${r.out}`);
+  assert.match(r.out, /^RED switch-zh: docs\/README\.zh\.md 顶部区（第一个 ## 之前）没有「README\.md」字面/m);
+});
+
+test('红例 5：删掉顶部切换行、但正文仍然提到对方文件名 ⇒ 必须红（#1032 评审：全文 includes 不承重）', (t) => {
+  const dir = makeFixture({
+    files: {
+      ...GREEN_FILES,
+      // 顶部区（第一个 ## 之前）已经没有 README.zh.md，但目录表那一行仍然列它。
+      'README.md': '# English\n\n> 顶部没有切换行了。\n\n## Layout\n\n| `README.zh.md` | the Chinese mirror |\n',
+    },
+  });
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const r = runCapture(dir);
+  assert.equal(r.rc, 1, `顶部切换行被删却仍 exit 0：\n${r.out}`);
+  assert.match(r.out, /^RED switch-en: README\.md 顶部区（第一个 ## 之前）没有「README\.zh\.md」字面/m);
+});
+
+test('红例 6：切换行存在但被挤到正文（第一个 ## 之后）⇒ 同样红', (t) => {
+  const dir = makeFixture({
+    files: {
+      ...GREEN_FILES,
+      'docs/README.zh.md': '# 文档地图（中文）\n\n## 一、现有文档\n\n> **语言：** [English](README.md) · 简体中文\n',
+    },
+  });
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const r = runCapture(dir);
+  assert.equal(r.rc, 1, `切换行不在顶部区却仍算通过：\n${r.out}`);
+  assert.match(r.out, /^RED switch-zh: docs\/README\.zh\.md 顶部区/m);
+});

@@ -35,7 +35,10 @@ import {
   LlmError,
   LLM_MODEL_TYPES,
   typeToMode,
+  validateFdeLlmSelection,
 } from '../src/llm.js';
+// #1091 修复轮（切片 3）：表驱动用例的**期望值直接从单源推**，本文件不再写一份类型白名单字面量。
+import { SLOT_MODEL_TYPES } from '../shared/llm-slots.js';
 import { createServer } from '../src/http.js';
 import { fakeTranscriptRounds } from './fake-transcript-rounds.js';
 import { postMessage } from '../src/sessions.js';
@@ -305,6 +308,7 @@ class LlmFakePool {
     // 因此 gatewayCalls 里记录的 key 应当是 64 位 hex，绝不是 sk-... 明文。
     const hashed = createHash('sha256').update(String(key ?? '')).digest('hex');
     this.gatewayCalls.push({ method: 'keyInfo', key: hashed });
+    if (this.keyInfoError) throw this.keyInfoError;
     return { info: { key_alias: hashed, ...(this.keyInfoExtra ?? {}) } };
   }
 
@@ -595,6 +599,17 @@ class LlmFakePool {
         }))
         .sort((a, b) => String(a.fde_name).localeCompare(String(b.fde_name)));
       return { rows };
+    }
+
+    // #1092 修 1：setFdeBudget 回读失败分支再查一次 DB 取 model（复用 fdeActiveBindingModelNameSql，
+    // 谓词与心跳/会话派生同源）。镜像子查询谓词：active+litellm+api_key/主槽 id+name 非空 + 副槽护栏。
+    if (sql.includes('AS model') && sql.includes('COALESCE(b.embedding_model_id')) {
+      const uid = params[0];
+      const b = this.bindings.find((x) => x.fde_id === uid && x.state === 'active' && x.gateway === 'litellm'
+        && x.api_key && x.main_model_id && x.main_model_name
+        && !(x.embedding_model_id && !x.embedding_model_name)
+        && !(x.vision_model_id && !x.vision_model_name));
+      return { rows: [{ model: b ? b.main_model_name : null }] };
     }
 
     return { rows: [] };
@@ -1855,6 +1870,7 @@ function seedPool({ userStatus = 'active' } = {}) {
       { id: 'm-main-notool', provider_id: 'p1', model_id: 'deepseek-flash', name: 'DeepSeek Flash (no tools)', type: 'text', tool_calling: false, enabled: true },
       { id: 'm-emb', provider_id: 'p1', model_id: 'text-embedding-3', name: 'Emb3', type: 'embedding', tool_calling: false, enabled: true },
       { id: 'm-vis', provider_id: 'p1', model_id: 'deepseek-flash', name: 'DeepSeek Flash Vision', type: 'vision', tool_calling: false, enabled: true },
+      { id: 'm-vis-tc', provider_id: 'p1', model_id: 'deepseek-flash', name: 'DeepSeek Flash Vision TC', type: 'vision', tool_calling: true, enabled: true },
       { id: 'm-other-provider', provider_id: 'p2', model_id: 'deepseek-flash', name: 'DeepSeek Flash (other)', type: 'text', tool_calling: true, enabled: true },
       { id: 'm-disabled', provider_id: 'p1', model_id: 'deepseek-flash', name: 'DeepSeek Flash (blocked)', type: 'text', tool_calling: true, enabled: false },
     ],
@@ -1936,6 +1952,52 @@ test('setFdeLlmConfig：embedding 位选了 text 模型 → 400（type 不匹配
       main_model_id: 'm-main', embedding_model_id: 'm-main',
     }),
     (e) => e instanceof LlmError && e.httpStatus === 400 && e.code === 'validation_failed' && e.details.field === 'embedding',
+  );
+});
+
+// fix-261211-05：主模型槽接受 type=vision 且 tool_calling 的对话模型（LiteLLM 目录里 k3 类模型就属这类）。
+test('setFdeLlmConfig：main 位选了 type=vision 且 tool_calling 的模型 → 成功', async () => {
+  const pool = seedPool();
+  const echo = await saveFdeConfig(pool, { fdeName: 'alice', provider_id: 'p1', main_model_id: 'm-vis-tc' });
+  assert.equal(echo.main.model_id, 'm-vis-tc');
+});
+
+test('setFdeLlmConfig：main 位选了 embedding 模型 → 400（type 不匹配，期望 text/vision）', async () => {
+  const pool = seedPool();
+  await assert.rejects(
+    () => saveFdeConfig(pool, { fdeName: 'alice', provider_id: 'p1', main_model_id: 'm-emb' }),
+    (e) => e instanceof LlmError && e.httpStatus === 400 && e.code === 'validation_failed'
+      && e.details.field === 'main'
+      && e.message.includes('期望 text/vision') && e.message.includes('实际 embedding')
+      && /expected one of text\/vision, got embedding/.test(e.en ?? ''),
+  );
+});
+
+// fix-261211-05：开户路径的第一道闸就是 `validateFdeLlmSelection`（`http.js` 在 `createUser` 之前调它），
+// 上面那两条只覆盖 `setFdeLlmConfig`（管理台改配那条路），覆盖不到 `details.field='llm.main_model_id'`
+// 这层，所以判据在这里单独钉一次。
+const onboardingGateway = {
+  async listCredentials() {
+    return { credentials: [{ credential_name: 'p1', credential_info: { credential_name: 'p1' } }] };
+  },
+  async listModels() {
+    return {
+      data: [
+        { model_name: 'k3', litellm_params: { litellm_credential_name: 'p1' }, model_info: { id: 'vis-tc', mode: 'chat', type: 'vision', tool_calling: true } },
+        { model_name: 'emb3', litellm_params: { litellm_credential_name: 'p1' }, model_info: { id: 'emb-1', mode: 'embedding', type: 'embedding' } },
+      ],
+    };
+  },
+};
+
+test('validateFdeLlmSelection：main 选 type=vision 且 tool_calling → 通过；选 embedding → 拒（期望 text/vision）', async () => {
+  const selection = await validateFdeLlmSelection(onboardingGateway, { provider_id: 'p1', main_model_id: 'vis-tc' });
+  assert.equal(selection.main_model_id, 'vis-tc');
+  await assert.rejects(
+    () => validateFdeLlmSelection(onboardingGateway, { provider_id: 'p1', main_model_id: 'emb-1' }),
+    (e) => e instanceof LlmError && e.httpStatus === 400 && e.code === 'validation_failed'
+      && e.details.field === 'llm.main_model_id'
+      && e.message.includes('期望 text/vision') && e.message.includes('实际 embedding'),
   );
 });
 
@@ -2849,12 +2911,49 @@ test('setFdeBudget 网关 updateKey 失败⇒不写 DB（两列都不许分叉�
   assert.equal(pool.bindings[0].budget_usd, null);
 });
 
+test('setFdeBudget 回读失败（keyInfo 抛错）⇒ PUT 响应仍带 model（DB 口径主模型名）、spend/remaining 置 null（#1092 修 1：PUT 与 GET 同形）', async () => {
+  const pool = budgetPool({ budgetUsd: 8, budgetPeriod: '1mo' });
+  pool.keyInfoError = new Error('gateway unreachable');
+  const quota = await setFdeBudget(pool, { fdeName: 'alice', budgetUsd: 8, budgetPeriod: '1mo', gateway: pool });
+  // 写入已生效（COMMIT 已过）：DB 两列已更新。
+  assert.equal(pool.bindings[0].budget_usd, 8);
+  assert.equal(pool.bindings[0].budget_period, '1mo');
+  // 形状与 GET budget 一致：9 键含 model（回读失败不得缺 model，否则同一 PUT 端点两种形状）。
+  assert.deepEqual(Object.keys(quota).sort(), [
+    'budget_duration', 'budget_period', 'budget_reset_at', 'budget_usd', 'max_budget', 'model', 'remaining', 'spend', 'spend_scope',
+  ]);
+  // 回读失败只是网关不可达、DB 仍在 ⇒ model = 该 FDE 的 main_model_name（不碰网关，只再查一次 DB）。
+  assert.equal(quota.model, 'gpt-4o-mini');
+  assert.equal(quota.spend, null);
+  assert.equal(quota.remaining, null);
+  assert.equal(quota.budget_usd, 8);
+  assert.equal(quota.spend_scope, 'period');
+  // 成功路径本会调 keyInfo（回读）且它抛错；回读失败分支不新增任何网关调用。
+  assert.equal(pool.gatewayCalls.filter((c) => c.method === 'keyInfo').length, 1, '回读只试过 keyInfo 一次，失败分支不再碰网关');
+});
+
+test('setFdeBudget 回读失败 + 取 model 的 DB 查询也抛 ⇒ PUT 不失败、model 降级 null（#1092 评审修 1：补取字段不得把已生效的写入拖成 500）', async () => {
+  const pool = budgetPool({ budgetUsd: 8, budgetPeriod: '1mo' });
+  pool.keyInfoError = new Error('gateway unreachable');
+  // 让 catch 分支里那条 `SELECT … AS model` 也抛（模拟 DB 抖动）。
+  const realQuery = pool.query.bind(pool);
+  pool.query = async (sql, params) => {
+    if (String(sql).includes('AS model')) throw new Error('db blip');
+    return realQuery(sql, params);
+  };
+  const quota = await setFdeBudget(pool, { fdeName: 'alice', budgetUsd: 8, budgetPeriod: '1mo', gateway: pool });
+  assert.equal(pool.bindings[0].budget_usd, 8, '写入已生效');
+  assert.equal(quota.model, null, '补取 model 失败 ⇒ 降级 null，不编造');
+  assert.equal(quota.spend, null);
+  assert.equal(quota.remaining, null);
+});
+
 test('getFdeBudget：额度两列取 DB、明细取网关、绝不外汋明文 api_key、keyInfo 出网传 sha256（必修 1）、有 budget_duration⇒spend_scope=period', async () => {
   const pool = budgetPool({ budgetUsd: 8, budgetPeriod: '1mo', keyInfoExtra: { max_budget: 8, budget_duration: '1mo', budget_reset_at: '2026-12-01T00:00:00Z', spend: 2.5 } });
   const quota = await getFdeBudget(pool, { fdeName: 'alice', gateway: pool });
-  // quota 形状固定 8 键（前端标签唯一依赖 spend_scope）。
+  // quota 形状固定 9 键（前端标签唯一依赖 spend_scope；#1092 新增 model = main_model_name 同源）。
   assert.deepEqual(Object.keys(quota).sort(), [
-    'budget_duration', 'budget_period', 'budget_reset_at', 'budget_usd', 'max_budget', 'remaining', 'spend', 'spend_scope',
+    'budget_duration', 'budget_period', 'budget_reset_at', 'budget_usd', 'max_budget', 'model', 'remaining', 'spend', 'spend_scope',
   ]);
   assert.equal(quota.budget_usd, 8);
   assert.equal(quota.budget_period, '1mo');
@@ -3033,8 +3132,9 @@ test('PUT /llm/budget ⇒ 200 {quota}，updateKey 带额度+周期；GET 回显 
     assert.equal(get.status, 200);
     const gj = await get.json();
     assert.deepEqual(Object.keys(gj.quota).sort(), [
-      'budget_duration', 'budget_period', 'budget_reset_at', 'budget_usd', 'max_budget', 'remaining', 'spend', 'spend_scope',
-    ]);
+      'budget_duration', 'budget_period', 'budget_reset_at', 'budget_usd', 'max_budget', 'model', 'remaining', 'spend', 'spend_scope',
+    ], 'GET 回显 quota 全 9 键（#1092：含 model）');
+    assert.equal(gj.quota.model, 'gpt-4o-mini', '#1092：admin GET budget 的 quota.model == main_model_name（同源）');
     const clr = await fetch(`${base}/api/admin/fdes/alice/llm/budget`, { method: 'PUT', headers: H, body: JSON.stringify({ budget_usd: null }) });
     assert.equal(clr.status, 200);
     assert.equal(pool.llm.bindings[0].budget_usd, null);
@@ -3280,4 +3380,83 @@ test('listFdeKeyUsage：key 的 spend 是空白串 ⇒ 该行 spend 为 null（�
   assert.equal(out.rows[0].spend, null, '空白串被当 0 就会把「没读数」显示成「一分没花」');
   assert.equal(out.rows[0].max_budget, null);
   assert.equal(out.rows[0].remaining, null);
+});
+
+// ── #1091 修复轮（切片 3，评审第 5 条）：证明判据真的来自单源，而不是「import 了但没用」──────
+// 上面那些既有用例钉的是具体几个取值；本段是**表驱动**：一个 provider 覆盖 `LLM_MODEL_TYPES`
+// 的全部类型（外加一条 type 在主槽行内但不支持工具调用的），逐槽位 × 逐类型跑
+// `validateFdeLlmSelection`，期望集合当场从 `portal/shared/llm-slots.js` 推。
+// 所以：单源表改了而消费点没改 → 红；消费点自己又写一份判据而单源没改 → 也红。
+const SLOT_TABLE_PROVIDER = 'p1';
+/** 主槽基准值：一条在 `main` 行内且支持工具调用的模型（跑另外两个槽位时拿它当主槽的合法值）。 */
+const SLOT_TABLE_MAIN_ANCHOR = 'tbl-anchor-text';
+const slotTableModelRow = (id, type, toolCalling) => ({
+  model_name: `tbl-${id}`,
+  litellm_params: { litellm_credential_name: SLOT_TABLE_PROVIDER },
+  // `mode` 用被测模块自己的 `typeToMode` 推：本文件不手工维护第二份「类型→mode」对应关系。
+  model_info: { id, mode: typeToMode(type), type, tool_calling: toolCalling, enabled: true },
+});
+const slotTableGateway = {
+  async listCredentials() {
+    return {
+      credentials: [
+        { credential_name: SLOT_TABLE_PROVIDER, credential_info: { credential_name: SLOT_TABLE_PROVIDER } },
+      ],
+    };
+  },
+  async listModels() {
+    return {
+      data: [
+        slotTableModelRow(SLOT_TABLE_MAIN_ANCHOR, 'text', true),
+        // 每种网关类型各一条，都启用、都支持工具调用。
+        ...LLM_MODEL_TYPES.map((type) => slotTableModelRow(`tbl-${type}`, type, true)),
+        // 类型本身在主槽行内，但不支持工具调用 → 主槽必须拒（钉住 tool_calling 这条额外要求）。
+        slotTableModelRow('tbl-no-tc', 'text', false),
+      ],
+    };
+  },
+};
+const SLOT_TABLE_CASES = [
+  ...LLM_MODEL_TYPES.map((type) => ({ id: `tbl-${type}`, type, toolCalling: true })),
+  { id: 'tbl-no-tc', type: 'text', toolCalling: false },
+];
+
+test('validateFdeLlmSelection：每个槽位放行的类型恰好等于单源表推出的集合（全类型 × 全槽位表驱动）', async () => {
+  const slotKeys = Object.keys(SLOT_MODEL_TYPES);
+  let checked = 0;
+  for (const slot of slotKeys) {
+    for (const item of SLOT_TABLE_CASES) {
+      const input = {
+        provider_id: SLOT_TABLE_PROVIDER,
+        main_model_id: SLOT_TABLE_MAIN_ANCHOR,
+        // 槽位对应的字段名就是 `${slot}_model_id`；跑主槽时这一行会覆盖上面的基准值。
+        [`${slot}_model_id`]: item.id,
+      };
+      // 期望值从单源现推：类型 ∈ 该槽那一行，再加主槽额外的 tool_calling 要求。
+      const expectsPass = SLOT_MODEL_TYPES[slot].includes(item.type) && !(slot === 'main' && !item.toolCalling);
+      const label = `${slot} 槽 ← type=${item.type} / tool_calling=${item.toolCalling}`;
+      if (expectsPass) {
+        const selection = await validateFdeLlmSelection(slotTableGateway, input);
+        assert.equal(selection[`${slot}_model_id`], item.id, `${label}：单源表说该放行，就必须放行并原样回显 model_id`);
+      } else {
+        await assert.rejects(
+          () => validateFdeLlmSelection(slotTableGateway, input),
+          (e) => e instanceof LlmError && e.httpStatus === 400 && e.code === 'validation_failed',
+          `${label}：不在单源表 ${slot} 那一行的类型不许被放行（判据在消费点漂移了）`,
+        );
+      }
+      checked += 1;
+    }
+  }
+  assert.equal(checked, slotKeys.length * SLOT_TABLE_CASES.length, '表驱动必须跑满每个槽位 × 每种类型');
+});
+
+test('validateFdeLlmSelection：主槽额外要求 tool_calling（拒的理由必须是工具调用，不是类型）', async () => {
+  await assert.rejects(
+    () => validateFdeLlmSelection(slotTableGateway, { provider_id: SLOT_TABLE_PROVIDER, main_model_id: 'tbl-no-tc' }),
+    (e) => e instanceof LlmError && e.httpStatus === 400 && e.code === 'validation_failed'
+      && e.details.field === 'llm.main_model_id'
+      && e.message.includes('tool_calling') && !e.message.includes('类型不匹配'),
+    '这条模型的类型在单源主槽那一行里，被拒只能是因为 slotRequiresToolCalling 这一额外要求',
+  );
 });

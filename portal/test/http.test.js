@@ -1027,6 +1027,7 @@ test('KDF 队列满 → 503 kdf_busy（快速失败，不无限排队）', async
           rows: [{ id: 'u1', login: 'alice', display_name: 'Alice', role: 'admin', fde_name: null, auth_source: 'local', status: 'active', password_hash: passwordHash }],
         };
       }
+      if (sql.includes('INSERT INTO login_sessions')) return { rows: [{ id: 's1' }], rowCount: 1 }; // #1082：条件插入按 RETURNING 判命中，薄夹具须建模「插入 1 行」
       return { rows: [] };
     },
     async end() {},
@@ -1092,8 +1093,10 @@ test('forward-auth fail-closed：无预览凭证 403 / 未知 host 404（可操�
     // #57：404 文案换成可操作提示（错误码不变）。
     const unknownBody = await unknown.json();
     assert.equal(unknownBody.error.code, 'not_found');
-    assert.match(unknownBody.error.message, /preview host not found/);
-    assert.match(unknownBody.error.message, /unassigned preview domain or stale bookmark/);
+    // #1031：`message` 现在是中文原文，英文可操作提示改由 `en` 对承载；两条腿都钉
+    // （只钉一条的话，删掉另一条也照样绿）。本请求不带任何语言线索 ⇒ 默认 zh-CN。
+    assert.match(unknownBody.error.message, /预览地址不存在/);
+    assert.match(unknownBody.error.message, /未分配的预览域名/);
 
     const nocred = await fetch(`${s.base}/api/forward-auth`, { headers: { 'x-forwarded-host': 'alice-p-4016.fde.erix.vip' } });
     assert.equal(nocred.status, 403);
@@ -1532,7 +1535,7 @@ test('POST /api/ports/:id/preview-ticket：无会话 401；有会话 201 且存�
       if (sql.includes('UPDATE users SET last_totp_step')) { user.last_totp_step = Number(params[1]); return { rows: [{ id: user.id }] }; }
       if (sql.includes('INSERT INTO login_sessions')) {
         this.session = { id: 's1', user_id: user.id, token_hash: params[1], created_at: params[2], expires_at: params[3], last_seen_at: params[2], revoked_at: null };
-        return { rows: [] };
+        return { rows: [{ id: 's1' }], rowCount: 1 }; // #1082：条件插入按 RETURNING 判命中，此处建模「epoch 未变 ⇒ 插入 1 行」
       }
       if (sql.includes('FROM login_sessions s') && sql.includes('JOIN users')) {
         if (!this.session || this.session.revoked_at) return { rows: [] };

@@ -88,11 +88,12 @@ test('getSelfQuota：有 active 绑定 ⇒ quota 与 getFdeBudget 同形、spend
 
   assert.equal(result.reason, null);
   assert.equal(result.quota.spend_scope, 'period', '有 budget_duration ⇒ 本周期口径');
-  // 字段齐全：与 §4.10 / getFdeBudget 的 projectQuota 形状逐字一致
+  // 字段齐全：与 §4.10 / getFdeBudget 的 projectQuota 形状逐字一致（#1092：新增 model，本例 main_model_name=null ⇒ null）
   assert.deepEqual(Object.keys(result.quota).sort(), [
     'budget_duration', 'budget_period', 'budget_reset_at', 'budget_usd',
-    'max_budget', 'remaining', 'spend', 'spend_scope',
+    'max_budget', 'model', 'remaining', 'spend', 'spend_scope',
   ]);
+  assert.equal(result.quota.model, null, '默认夹具 main_model_name=null ⇒ model null');
   assert.equal(result.quota.budget_usd, 100);   // DB 真相
   assert.equal(result.quota.budget_period, '1mo');
   assert.equal(result.quota.max_budget, 100);   // 网关读数
@@ -101,12 +102,24 @@ test('getSelfQuota：有 active 绑定 ⇒ quota 与 getFdeBudget 同形、spend
   assert.equal(result.quota.budget_duration, '1mo');
 });
 
+// #1092：quota 顺手带出「当前主模型」（与会话 DTO model 同源 = fde_llm_bindings.main_model_name），
+// 供顶栏徽标在无会话时也能渲染。搭 getSelfQuota → getFdeBudget 这条真实链路验（变异自证就挨在这里）。
+test('getSelfQuota：有 active 绑定且带 main_model_name ⇒ quota.model === main_model_name（与会话 DTO 同源，#1092）', async () => {
+  const pool = makeLlmStubPool({ binding: makeBinding({ main_model_id: 'm-1', main_model_name: 'deepseek-flash' }) });
+  const gateway = makeGateway({ keyInfoResult: QUOTA_INFO });
+  const result = await getSelfQuota(pool, { fdeName: 'alice', gateway });
+  assert.equal(result.reason, null);
+  assert.equal(result.quota.model, 'deepseek-flash', 'model 取 config.main.name = main_model_name');
+});
+
 test('getSelfQuota：无 active 绑定 ⇒ quota=null、reason=no_binding（getFdeBudget 抛 not_found）', async () => {
   const pool = makeLlmStubPool({ binding: null });
   const gateway = makeGateway({ keyInfoResult: QUOTA_INFO });
   const result = await getSelfQuota(pool, { fdeName: 'alice', gateway });
   assert.equal(result.quota, null);
   assert.equal(result.reason, 'no_binding');
+  // #1092：无 active 绑定 ⇒ getFdeBudget 在打网关 keyInfo 前就抛 ⇒ 整体无 quota、自然无 model（语义正确，不补占位）。
+  assert.ok(!('model' in (result.quota ?? {})), 'no_binding 时不产出 model（无 quota）');
   // 无绑定时 getFdeBudget 在打网关 keyInfo 之前就抛，故根本没查网关
   assert.equal(gateway.keyInfoCalls.length, 0);
 });

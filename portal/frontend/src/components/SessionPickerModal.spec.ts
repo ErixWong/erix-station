@@ -13,6 +13,7 @@ interface BodyItem {
   cwd?: string;
   updated_at?: string;
   active_run_id?: string | null;
+  origin?: string | null;
 }
 
 const T0 = '2026-09-20T08:00:00.000Z';
@@ -96,6 +97,19 @@ describe('SessionPickerModal（issue #94 评审裁决瘦身版）', () => {
     const listbox = wrapper.find('ul[role="listbox"]');
     expect(listbox.exists()).toBe(true);
     expect(listbox.findAll('li[role="option"]')).toHaveLength(2);
+    wrapper.unmount();
+  });
+
+  it('issue #1043：返回含宏会话（origin=macro:*）时过滤掉——列表只剩普通会话、宏会话 id 不出现', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => okBody([
+      { id: 's1', title: '部署脚本', cwd: '~/projects/demo', updated_at: T0 },
+      { id: 's2', title: '数据库迁移', cwd: '~/projects/demo', updated_at: T0 },
+      { id: 'mac-sess-9', title: 'mac-sess-9', cwd: '~/projects/demo', updated_at: T0, origin: 'macro:x' },
+    ])));
+    const wrapper = mountModal();
+    await tick();
+    expect(wrapper.findAll('li[role="option"]')).toHaveLength(2);
+    expect(wrapper.text()).not.toContain('mac-sess-9');
     wrapper.unmount();
   });
 

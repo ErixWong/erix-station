@@ -1281,6 +1281,9 @@ export function perRunKnobs(run) {
   const out = {};
   if (run?.max_rounds != null) out.max_rounds = run.max_rounds;
   if (run?.review_only === true) out.review_only = true;
+  // issue #1031：账号语言。白名单严格收（与 `buildWorkerEnv` 同一口径）——这里漏一个字段，
+  // 整条 `run_state → ticket → runStart → childEnv` 就在最后一米静默断开（#627/#662 的真机事故）。
+  if (run?.locale === 'zh-CN' || run?.locale === 'en') out.locale = run.locale;
   return out;
 }
 
@@ -1288,6 +1291,12 @@ function buildWorkerEnv(runStart, baseEnv = process.env) {
   const childEnv = { ...baseEnv };
   // §11：worker 无凭据——剔除 token；HOME 指向 erix（工作区属主）。
   delete childEnv.ERIX_STATION_TOKEN;
+  // issue #1031 评审返修：**先剔掉**再从本次 run 设。`{ ...baseEnv }` 会把 agentd 自己的
+  // 环境原样带给子进程；若容器级 env 里有人写了 `RUN_LOCALE`（compose 全容器注入、或运维
+  // 手工 `docker exec -e`），那么本次 run 的账号没设语言时会**继承**上一层的值，于是
+  // 「NULL ⇒ 保持跟消息语言」变成「NULL ⇒ 被别人的设定强制」。区分「没声明」与「声明了」：
+  // 不声明就一个字都不能留。
+  delete childEnv.RUN_LOCALE;
   childEnv.HOME = CFG.home;
   childEnv.FDE_CONTAINER_USER = CFG.homeUser;
   const identity = runStart?.git_identity;
@@ -1312,6 +1321,11 @@ function buildWorkerEnv(runStart, baseEnv = process.env) {
   //   与「声明关」，不设时 worker 回落到容器默认（baseEnv 里本来就没这个变量）。
   if (runStart?.review_only === true) {
     childEnv.RUN_REVIEW_ONLY = '1';
+  }
+  // issue #1031：账号语言偏好（portal 侧 ticket.run.locale）⇒ worker 强制回复语言。
+  // 白名单严格收（只认 zh-CN / en）：脏值/缺失一律不设 ⇒ worker 回落到「跟用户消息语言」。
+  if (runStart?.locale === 'zh-CN' || runStart?.locale === 'en') {
+    childEnv.RUN_LOCALE = runStart.locale;
   }
   return childEnv;
 }

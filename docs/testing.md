@@ -294,8 +294,9 @@ PATH=~/.local/node24/bin:$PATH npm test     # 若测试用到 await using（Node
 > 5. API 令牌端点（签发/列表/吊销）**当前停用**（`portal/src/http.js` 的 `TOKEN_ROUTES_ENABLED=false` ⇒ 三端点 `404`）
 >    ⇒ 脚本一律用脚本账号的 session（见第 2 条），**别把 Bearer 配方写进新脚本**；启用后契约 ⇒ `docs/api/portal.md` §2.13。
 > 6. dev 入口 URL、口令文件路径、宿主端口占用一律从冷层取，别写进本文。
-> 7. 用 API 建 dev 账号的两条坑（实测 261125）：`llm.main_model_id` 必选**文本**类模型（被目录归为
->    vision 的 id 会被 `validation_failed`「模型类型不匹配」拒，即使它已是某个现有 FDE 的绑定）；
+> 7. 用 API 建 dev 账号的两条坑（实测 261211）：`llm.main_model_id` 必选**对话类**且支持 `tool_calling` 的
+>    模型——主模型槽接受 `text` / `vision` 两类（`vision` 是能看图的对话模型，目录里同名的 vision
+>    槽是另一回事），`embedding` 等非对话类仍被 `validation_failed`「模型类型不匹配」拒；
 >    `must_change_password` 在建号与管理员重置两条路都写死 `true`（受限会话会挡业务接口），
 >    dev 直改库清掉。
 > 8. **脚本账号要跑 run，先确认它有 active LLM binding**（#802，照抄配方查假 404 的人由此拦下）：

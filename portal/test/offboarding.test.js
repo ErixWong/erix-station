@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {
   initialOffboardingSteps,
+  offboardingStatus,
   retryOffboarding,
   runOffboardingOnce,
   startOffboardingLoop,
@@ -392,6 +393,45 @@ test('offboarding persists the failed step and retry resumes without repeating c
   assert.equal(pool.job.attempt, 2);
   assert.equal(credentialAttempts, 2);
   assert.equal(docker.calls.filter(([action]) => action === 'stop').length, 1);
+});
+
+// issue #1086 评审必修②：下线失败也存两条腿（`last_error` 中文不动，英文进 `steps[step].errorEn`）。
+// 管理台看的就是这里：`AdminUsersView` 的 `editUser.offboarding.error`。
+test('#1086 必修②：下线失败另存英文腿（last_error 不动，DTO 可选 errorEn，重排后不残留）', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'station-offboarding-en-'));
+  await fs.promises.rm(root, { recursive: true, force: true });
+  const pool = new OffboardingPool();
+  const options = {
+    docker: fakeDocker(),
+    lockFde: async (_pool, _name, work) => work(),
+    removeCredential() {
+      // 形状同真的 `GitCredentialError`：中文 `message` + `en`。
+      throw Object.assign(new Error('Git 凭据文件无法删除'), { en: 'unable to delete the git credential file' });
+    },
+    log: { warn() {} },
+  };
+  const config = { userSpaceRoot: root, workspaceRetentionDays: 30, dockerHost: 'unused' };
+
+  const failed = await runOffboardingOnce(pool, config, options);
+  assert.equal(failed.step, 'delete-git-credential');
+  assert.equal(pool.job.last_error, 'Git 凭据文件无法删除');
+  assert.equal(pool.job.steps['delete-git-credential'].error, 'Git 凭据文件无法删除');
+  assert.equal(pool.job.steps['delete-git-credential'].errorEn, 'unable to delete the git credential file');
+  assert.equal(failed.errorEn, 'unable to delete the git credential file');
+
+  const status = offboardingStatus({
+    state: pool.job.state,
+    steps: pool.job.steps,
+    last_error: pool.job.last_error,
+    workspace_purge_after: pool.job.workspace_purge_after,
+  });
+  assert.equal(status.error, 'Git 凭据文件无法删除');
+  assert.equal(status.errorEn, 'unable to delete the git credential file');
+
+  const retried = await retryOffboarding(pool, FDE_ID);
+  assert.equal(retried.retried, true);
+  assert.equal('errorEn' in pool.job.steps['delete-git-credential'], false);
+  assert.equal('errorEn' in retried, false);
 });
 
 test('offboarding revokes an active LiteLLM key and retries a gateway failure', async (t) => {

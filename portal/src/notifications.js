@@ -11,7 +11,7 @@
  *     投递成功且收件人含该用户 ⇒ `info`；投递失败且收件人含该用户 ⇒ `error`；
  *     收件人只有管理员 ⇒ **不写 notifications 行**（只进执行历史）。
  *     ——所以 `deliverIntent` 的入参是收件人清单 + 成败，而不是动作类型。
- *  2. 时间字段应用侧写（AGENTS.md §3.4：DDL 无 DEFAULT CURRENT_TIMESTAMP）：
+ *  2. 时间字段应用侧写（全局 AGENTS.md §3.4：DDL 无 DEFAULT CURRENT_TIMESTAMP）：
  *     `created_at` / `read_at` 都由本文件带 `now` 写入，同一个调用内共用一个时刻。
  *
  * keyset 分页口径与 `macros.js` 的 macro-runs 游标同款：`base64url(JSON({t: ISO, i: id}))`，

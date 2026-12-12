@@ -108,7 +108,7 @@ function collapse(): void {
   store.collapseDelegatePanel();
 }
 
-// Esc 收起（照 MacroMenu / 抽屉的键盘出口）。⚠ 抽屉也听 Esc ⇒ 抽屉开着时**让位**给它，
+// Esc 收起（照站内弹层的键盘出口口径，#1043 前还有宏 chip/抽屉同一约定）。⚠ 子 run 抽屉也听 Esc ⇒ 它开着时**让位**给它，
 // 一次 Esc 只该关掉最上层那一样。
 function onKeydown(e: KeyboardEvent): void {
   if (e.key !== 'Escape' || !visible.value) return;

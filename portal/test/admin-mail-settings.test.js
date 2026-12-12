@@ -107,7 +107,7 @@ function makeProvider({ pool, fail = null }) {
   return { provider, state };
 }
 
-async function startServer({ mailSettings = null, fail = null } = {}) {
+async function startServer({ mailSettings = null, fail = null, adminLocale } = {}) {
   const staticDir = trackTmp(fs.mkdtempSync(path.join(os.tmpdir(), 'station-static-mailadmin-')));
   fs.writeFileSync(path.join(staticDir, 'index.html'), 'SECRET_INDEX');
   const config = {
@@ -126,8 +126,10 @@ async function startServer({ mailSettings = null, fail = null } = {}) {
   };
   const pool = new FakePool({
     users: [
-      { id: ADMIN_ID, login: 'admin', role: 'admin', status: 'active', auth_source: 'local' },
-      { id: FDE_ID, login: 'alice', role: 'fde', fde_name: 'alice', status: 'active', auth_source: 'local' },
+      // #1031 第 1 片：`locale` 是发测试信时的语言权威（`session.user.locale`）。
+      // 不传 `adminLocale` 时保持既有形状（`null` = 从没设过 ⇒ 落回请求谈判）。
+      { id: ADMIN_ID, login: 'admin', role: 'admin', status: 'active', auth_source: 'local', locale: adminLocale ?? null },
+      { id: FDE_ID, login: 'alice', role: 'fde', fde_name: 'alice', status: 'active', auth_source: 'local', locale: null },
     ],
   });
   if (mailSettings) pool.mailSettings = mailSettings;
@@ -488,20 +490,21 @@ test('#449管理台⑧-1 测试发信成功 ⇒ 200 {ok,to,at} + 审计 admin.ma
     assert.equal(srv.state.sent.length, 1);
     const message = srv.state.sent[0];
     assert.equal(message.to, 'ops@example.com');
-    // feat-261111-01：探活信改双语。钉的不是「有英文单词」而是**同一件事两种语言各写一次**：
-    // 主题、正文的「这是测试信」与「这不是验证码」、以及时间戳那一行都得两边成对。
+    // #1031 第 1 片：探活信改**单语**（推翻 feat-261111-01 的双语）。该 admin 行 `locale: null`
+    // ⇒ 落回请求谈判，而 fetch 这条请求既没有 `locale` cookie 也没有 `Accept-Language` ⇒ zh-CN，
+    // 于是正文只有中文：钉的是「英文一行都不剩」，而不是「有英文」。
     assert.match(message.subject, /邮件通道测试/, '主题：中文');
-    assert.match(message.subject, /mail channel test/i, '主题：英文（与中文同一件事）');
+    assert.ok(!/mail channel test/i.test(message.subject), `主题不再夹英文：${message.subject}`);
     assert.ok(message.text.includes(res.body.at), '正文带本次时间戳');
     assert.match(message.text, /测试邮件/, '正文说明这是测试信（中文）');
-    assert.match(message.text, /test email/i, '正文说明这是测试信（英文）');
+    assert.ok(!/test email/i.test(message.text), `正文不再中英各写一遍：${message.text}`);
     assert.match(message.text, /不是登录验证码/, '正文说清这不是验证码（中文）');
-    assert.match(message.text, /not a sign-in verification code/i, '正文说清这不是验证码（英文）');
-    // 时间戳那一行：必须**同一行**双语，不能只在正文里某处漂一句英文。
+    assert.ok(!/not a sign-in verification code/i.test(message.text), '英文提示不在中文版里');
+    // 时间戳那一行也只有中文：双语时代它是「发送时间 / Sent at:」，现在不许再漂英文标签。
     const stampLine = message.text.split('\n').find((line) => line.includes(res.body.at)) ?? '';
     assert.ok(stampLine, '时间戳单独占一行');
     assert.match(stampLine, /发送时间/, '时间戳行：中文标签');
-    assert.match(stampLine, /Sent at/, '时间戳行：英文标签');
+    assert.ok(!stampLine.includes('Sent at'), `时间戳行也只有中文：${stampLine}`);
     // 这条口径**不许放宽**：探活信不是验证码信，正文里不得出现 6 位码。
     assert.ok(!/\b\d{6}\b/.test(message.text), '测试信正文不含验证码');
     assert.ok(!res.text.includes(PASSWORD), '响应里没有口令');
@@ -733,4 +736,71 @@ test('#449管理台 邮箱正则与 admin.js 建号口径一字不差', () => {
   const pattern = '/^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$/';
   assert.ok(adminSrc.includes(pattern), 'admin.js 建号仍用同一个邮箱正则');
   assert.ok(mailSrc.includes(pattern), 'mail-settings.js 用同一个邮箱正则（smtp.from / to）');
+});
+
+// ---------------------------------------------------------------------------
+// #1031 第 1 片：测试信按**账号** locale 发单语。两条各自钉一个分支：
+//   ① 账号设过（locale=en）⇒ 账号是权威，正文纯英文（fetch 不发 Accept-Language，若还看请求会是中文）；
+//   ② 账号没设过（locale=null）⇒ 才轮到请求，`Cookie: locale=zh-CN` 能决定语言。
+// ---------------------------------------------------------------------------
+
+test('#1031邮件单语① admin 账号 locale=en ⇒ 测试信正文一个汉字都没有', async () => {
+  const srv = await startServer({ mailSettings: {
+    transport: 'smtp',
+    smtp_host: 'relay.internal',
+    smtp_port: 2525,
+    smtp_secure: false,
+    smtp_user: 'svc',
+    smtp_password: PASSWORD,
+    smtp_from: 'noreply@example.com',
+    connection_timeout_ms: 1000,
+    greeting_timeout_ms: 2000,
+    socket_timeout_ms: 3000,
+    updated_at: new Date(),
+    updated_by: null,
+  }, adminLocale: 'en' });
+  try {
+    const res = await postTest(srv, { to: 'ops@example.com' });
+    assert.equal(res.status, 200);
+    assert.equal(srv.state.sent.length, 1);
+    const message = srv.state.sent[0];
+    assert.ok(!/[\p{Script=Han}]/u.test(message.text), `英文版残留汉字：${message.text}`);
+    assert.ok(!/[\p{Script=Han}]/u.test(message.subject), `英文版主题残留汉字：${message.subject}`);
+    assert.match(message.subject, /mail channel test/i, '主题：英文');
+    assert.match(message.text, /Sent at: /, '时间戳行是英文标签');
+    assert.ok(message.text.includes(res.body.at), '时间戳照旧写进正文');
+    assert.ok(!/\b\d{6}\b/.test(message.text), '依旧不含验证码');
+  } finally {
+    await srv.close();
+  }
+});
+
+test('#1031邮件单语② admin locale=null 且请求 Cookie: locale=zh-CN ⇒ 正文是中文', async () => {
+  const srv = await startServer({ mailSettings: {
+    transport: 'smtp',
+    smtp_host: 'relay.internal',
+    smtp_port: 2525,
+    smtp_secure: false,
+    smtp_user: 'svc',
+    smtp_password: PASSWORD,
+    smtp_from: 'noreply@example.com',
+    connection_timeout_ms: 1000,
+    greeting_timeout_ms: 2000,
+    socket_timeout_ms: 3000,
+    updated_at: new Date(),
+    updated_by: null,
+  }, adminLocale: null });
+  try {
+    // 会话 cookie 与语言 cookie 共存于同一个 Cookie 头（服务端自己解析，两者不串）。
+    const res = await postTest(srv, { to: 'ops@example.com' }, `${srv.adminCookie}; locale=zh-CN`);
+    assert.equal(res.status, 200);
+    assert.equal(srv.state.sent.length, 1);
+    const message = srv.state.sent[0];
+    assert.match(message.text, /测试邮件/, `账号没设过时应听请求的 zh-CN：${message.text}`);
+    assert.ok(!/[A-Za-z]{2,}\s+[A-Za-z]{2,}\s+[A-Za-z]{2,}/.test(
+      message.text.replace(/FDE Station/g, '').replace(/SMTP/g, ''),
+    ), `中文版漂着英文句子：${message.text}`);
+  } finally {
+    await srv.close();
+  }
 });
