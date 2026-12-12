@@ -412,36 +412,36 @@ reconciler publishes idempotently → Traefik file provider (one router+service 
 
 **The third place (#257 + #258, final 2026-10-12)**: ③ `~/AGENTS.md` is **the single source of truth for the application-side requirement chain** (which conditions preview access must satisfy + who produces each error shape), and ② keeps only a **mandatory pointer** to it — "read `~/AGENTS.md` before starting work" — without restating the rules (copying them into the prompt would make a second source of truth); for the responsibility boundary, the red lines and the anti-drift assertions see [`user-space.md`](user-space.md) §4.1.2.
 
-### 8.2 分配策略（开户即发**全局号池里的一个对齐块**；issue #246 定稿，取代 #240 的「人人都是 4000–4009」）
+### 8.2 Allocation policy (onboarding issues **one aligned block from the global port pool**; issue #246 final, replacing #240's "everyone gets 4000–4009")
 
-> **裁决（决策者 2026-10-11，issue #246）**：全局**只有一个号池 `22000–29999`**（8000 个号 = **800 段**）。
-> 开户默认发「**池内最小的未占用对齐块**」（第 1 个 FDE `22000–22009`，下一个 `22010–22019` …，块大小 10）；
-> **管理员可覆盖**（指定块起点或单个端口）。**重叠 = 硬不变式**（决策者：「分配时候要检查重叠性」）：
-> 活行内 `port` **全局唯一**，由迁移 **0019** 的部分唯一索引 `port_allocations_live_global_port_key
-> UNIQUE (port) WHERE state <> 'released'` 在 **DB 层**保证；`released` 行不占位 ⇒ **号码可回收复用**。
+> **Ruling (the decision-maker, 2026-10-11, issue #246)**: there is **only one port pool globally, `22000–29999`** (8000 numbers = **800 blocks**).
+> Onboarding hands out by default "**the smallest unoccupied aligned block in the pool**" (the 1st FDE `22000–22009`, the next `22010–22019` …, block size 10);
+> **an admin can override it** (specifying a block start or a single port). **Overlap = a hard invariant** (the decision-maker: "allocation must check for overlap"):
+> within live rows `port` is **globally unique**, enforced by migration **0019**'s partial unique index `port_allocations_live_global_port_key
+> UNIQUE (port) WHERE state <> 'released'` at the **DB layer**; `released` rows hold no place ⇒ **numbers can be reclaimed and reused**.
 >
-> **历史（#240，已被本节取代）**：#240 把分配粒度定在 **FDE 级**、但端口写死 `4000–4009`（人人同一段），
-> 而既有索引只按 FDE 判重 ⇒ 真机 `<fde_name>` 与 `tetris` 同时持有 4000–4009（**10 组重叠**）。
-> 本单只换「挑哪些号」，**不改** #240 定的其它口径：粒度仍是 FDE 级；原「项目创建分配块首单端口 +
-> 8 端口块（slot）+ 每用户总配额」的方案仍作废（项目注册制已随 P5 退役，`projects.slot` 不再参与端口分配，
-> `port_allocations.project_id` 已被迁移 0008 DROP，run 级端口块仍是 P2）；**仍不存在「超限」，
-> 错误码 `port_quota_exceeded` 仍是已删除状态**（portal.md §1.2 / §3.3；不新造替代错误码）。
+> **History (#240, superseded by this section)**: #240 fixed the allocation granularity at the **FDE level** but hardcoded the ports as `4000–4009` (everyone the same stretch),
+> while the existing index only judged duplicates per FDE ⇒ the real machine's `<fde_name>` and `tetris` held 4000–4009 at the same time (**10 groups of overlap**).
+> This ticket only swaps out "which numbers are picked"; it does **not change** the other rulings #240 set: the granularity stays FDE-level; the original plan of "project creation allocates the block's first port +
+> an 8-port block (slot) + a per-user total quota" is still void (project registration was retired with P5, `projects.slot` no longer takes part in port allocation,
+> `port_allocations.project_id` has already been DROPped by migration 0008, and run-level port blocks are still P2); **an "over the limit" case still does not exist,
+> and the error code `port_quota_exceeded` is still a deleted state** (portal.md §1.2 / §3.3; no replacement error code is minted).
 
-| 项 | 取值 | 依据 |
+| Item | Value | Basis |
 |---|---|---|
-| 粒度 | `scope='fde'`（迁移 **0018** 放开的第三个值；`run_id` 恒 NULL，与 `CHECK ((scope='run') = (run_id IS NOT NULL))` 自洽） | §7.2 第 3 步、迁移 0018 |
-| 条数 | 默认**一个块 = 10 个**，开户一次写完；不做配额、不再追加；管理员可改块 | 决策者裁决（#246） |
-| 号池 | 全局唯一池 **`22000–29999`**（800 段）；常量单一来源 `portal/src/previewpool.js`，与迁移 0019 同口径 | 决策者裁决（#246）、迁移 0019 |
-| 端口选取 | **池内最小的未占用对齐块**（起点对齐 10 的倍数）；占用判据 = **全局活行**（`state <> 'released'`，不分 FDE/scope/role），**整块**判定（块内任一号被占就整块跳过） | `previewpool.js:firstFreePreviewBlockStart`、`portalloc.js:choosePreviewBlockStart` |
-| 重叠不变式 | 活行内 `port` **全局唯一**，由 **DB** 保证；应层**不做**「先查后插」查重，只算候选块 + 把 `23505` 翻成 `preview_port_block_taken`（带重试提示）后由调用方重试 | 迁移 **0019** 的 `port_allocations_live_global_port_key` |
-| `port` CHECK | **按状态分支**：活行必须 `BETWEEN 22000 AND 29999`；`state='released'` 行保留历史号码（`BETWEEN 4000 AND 29999`） | 迁移 **0019** |
-| 角色 | `role='spare'`（复用既有枚举，不新造） | schema.sql §4 |
-| 可见性 | `exposure='private'`（对外分享走 §2.8 预览 ticket） | §6.5 |
-| 状态 | `state='allocated'`；首次 forward-auth 放行才幂等升 `active` | §8.6 |
-| 管理员改块 | **= 搬迁**（#246 交付②）：`POST /api/admin/fdes/:fdeName/ports/block` 在**单个事务**里释放旧块 + 撤 grant + 插新块 + 入队两条派生链；**不是追加**（`ensureFdePreviewPorts` 是 insert-only，只复用它就会留 20 条活行）；目标块被外来活行占住 ⇒ `409 preview_port_block_taken`，**不偷偷换块** | `portalloc.js:moveFdePreviewBlock`、portal.md §4.7a |
-| 列端口的读取面 | `GET /api/me/ports`（本人）与 `GET /api/admin/fdes/:fdeName/ports`（admin，**读他人必写审计**）；只列活行、`port ASC`、DTO 必含 `id`——否则签票端点 `POST /api/ports/:id/preview-ticket` 无法被人用 | portal.md §4.7a |
-| 抢号重试 | 未显式指定块起点 ⇒ 遇 `preview_port_block_taken` 开**新事务重算**，**总尝试 3 次**（`PREVIEW_BLOCK_MAX_ATTEMPTS`）；显式指定 ⇒ 不重算。⚠ 重试**只覆盖端口分配这一小段**（开户里它在网络/容器之后、LLM 联动之前 ⇒ 已建网络/容器不回滚） | `portalloc.js:provisionFdePreviewPorts`、`provisioner.js` 开户步骤序列 |
-| 容器固定角色 | `3001` **已取消**（code-server 清退，容器唯一交互入口为 FDE 对话界面，issue #71，决策者 2026-09-24；原 `3000` runner 内部 API 同样已取消：容器平台通道零监听、全出站，§10.3，issue #3 评论） | 原 §8.2 保留项 |
+| Granularity | `scope='fde'` (the third value opened up by migration **0018**; `run_id` is always NULL, consistent with `CHECK ((scope='run') = (run_id IS NOT NULL))`) | §7.2 step 3, migration 0018 |
+| Count | by default **one block = 10 rows**, written in one shot at onboarding; no quota, nothing added later; an admin can change the block | the decision-maker's ruling (#246) |
+| Port pool | the single global pool **`22000–29999`** (800 blocks); the single source of the constants is `portal/src/previewpool.js`, the same stance as migration 0019 | the decision-maker's ruling (#246), migration 0019 |
+| Port selection | **the smallest unoccupied aligned block in the pool** (the start aligned to a multiple of 10); the occupancy test = **global live rows** (`state <> 'released'`, regardless of FDE/scope/role), judged **block-wide** (if any number inside the block is taken, the whole block is skipped) | `previewpool.js:firstFreePreviewBlockStart`, `portalloc.js:choosePreviewBlockStart` |
+| Overlap invariant | within live rows `port` is **globally unique**, guaranteed by the **DB**; the application layer does **not** run a "query before insert" duplicate check; it only computes a candidate block and translates `23505` into `preview_port_block_taken` (carrying a retry hint), and the caller retries | migration **0019**'s `port_allocations_live_global_port_key` |
+| `port` CHECK | **branched by state**: a live row must satisfy `BETWEEN 22000 AND 29999`; a `state='released'` row keeps its historical number (`BETWEEN 4000 AND 29999`) | migration **0019** |
+| Role | `role='spare'` (reusing the existing enum, nothing newly minted) | schema.sql §4 |
+| Visibility | `exposure='private'` (outward sharing goes through the §2.8 preview ticket) | §6.5 |
+| State | `state='allocated'`; only when forward-auth first lets a request through is it idempotently promoted to `active` | §8.6 |
+| Admin changes the block | **= relocation** (#246 delivery ②): `POST /api/admin/fdes/:fdeName/ports/block` releases the old block + revokes the grants + inserts the new block + enqueues the two derived chains **inside a single transaction**; **not an append** (`ensureFdePreviewPorts` is insert-only, so merely reusing it would leave 20 live rows); if the target block is held by a foreign live row ⇒ `409 preview_port_block_taken`, and **the block is not swapped out quietly** | `portalloc.js:moveFdePreviewBlock`, portal.md §4.7a |
+| Read surface for listing ports | `GET /api/me/ports` (the user themself) and `GET /api/admin/fdes/:fdeName/ports` (admin, **reading someone else's must write an audit record**); only live rows are listed, `port ASC`, and the DTO must contain `id` — otherwise the ticket-minting endpoint `POST /api/ports/:id/preview-ticket` cannot be used by a person | portal.md §4.7a |
+| Retry on a taken block | when no block start is explicitly given ⇒ on `preview_port_block_taken` **start a new transaction and recompute**, **3 attempts in total** (`PREVIEW_BLOCK_MAX_ATTEMPTS`); when one is given explicitly ⇒ no recomputation. ⚠ The retry **covers only the small stretch of port allocation** (in onboarding it sits after the network/container and before the LLM linkage ⇒ an already-created network/container is not rolled back) | `portalloc.js:provisionFdePreviewPorts`, the onboarding step sequence in `provisioner.js` |
+| Fixed container roles | `3001` is **dropped** (code-server retired, the container's only interactive entry point is the FDE chat interface, issue #71, the decision-maker 2026-09-24; the original `3000` runner internal API is likewise dropped: the container's platform channel listens on nothing and is entirely outbound, §10.3, issue #3 comment) | kept over from the old §8.2 |
 
 - **容器侧不做端口管控**（决策者裁决 2）：平台只保证**分给本 FDE 的那一段**预览域名**有路由**；FDE 容器实际
   监听什么端口平台**不检查、不限制、不 reconcile**。「严格管理容器内端口」的设想作废，改为
