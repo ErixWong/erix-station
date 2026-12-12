@@ -310,27 +310,27 @@ Traefik evaluation order: **router rules (including `ClientIP`, `PathPrefix`) �
 | FDE → DNS | ✅ (netns `127.0.0.11`) |
 | FDE A → FDE B | ❌ (DOCKER-ISOLATION) |
 
-### 6.2 容器内 token 边界与残余风险
+### 6.2 In-container token boundary and residual risks
 
-- **UID 策略**：agentd 与 worker 用**不同 UID**（优先）；agentd 是唯一持 token 的进程，worker 以低权限 UID 运行、`fork` 时从 env 剔除 token。同 UID 时（如镜像只有单用户），边界退化为「仅进程约定」——残余风险靠最小 capability + 禁 ptrace 缓解（详见 [runner-integration.md](runner-integration.md) §3/§11）。
-- **`/proc/<pid>/environ` 可读性**：同 UID 下任何进程可读同 UID 进程的 `/proc/<pid>/environ`（含注入 token 的 env）——这是「同 UID 时进程约定不可靠」的根因；不同 UID 下 Linux 默认权限阻断跨 UID 读取。
-- **禁止 ptrace、最小 capability**：容器模板不授 `CAP_SYS_PTRACE`（禁 ptrace 读他进程内存/env），capability 只授运行所需最小集（不授 `NET_ADMIN`/`SYS_ADMIN`）；seccomp/AppArmor 默认 profile 保持。
-- **残余风险声明（接受）**：FDE 拥有自己容器的 root（或等价权限）→ **接受「FDE 可破坏自己的平台状态」**——可伪造自己的事件/usage/终态（例如绕过 agentd 直连 portal 出示自己 token 编数据）。**跨 FDE 由归属校验挡住**（portal 用 token 解出 `container_id`/`user_id`，所有 `:run_id` 资源校验归属，防跨容器伪造 run_id）；FDE 不能影响他人，也不能越权读 DB / LLM 凭据。
-- **bind mount 写边界**：portal 原子写 `/srv/erix/users/<fde>/` 下**平台生成的文件**（模板 / AGENTS.md / `.erix/ports.json`——tmp+rename 原子写，容器只读到完整文件）；`~/projects`、`~/cache` 等**允许 FDE 修改**（那是他的工作区，平台不代管内容；v0.1.x 此处还列 `~/worktrees`，D8 修订后 agentd 不再创建 ⇒ [`fde-platform.md`](fde-platform.md) 附录 A.1）。
+- **UID policy**: agentd and worker use **different UIDs** (preferred); agentd is the only process holding the token, worker runs with a low-privilege UID and strips the token from env on `fork`. When they share a UID (e.g. the image has only a single user), the boundary degrades to "process convention only" — the residual risk is mitigated by minimal capability + no ptrace (see [runner-integration.md](runner-integration.md) §3/§11).
+- **`/proc/<pid>/environ` readability**: under the same UID, any process can read another same-UID process's `/proc/<pid>/environ` (including the env with the injected token) — this is the root cause of "process convention is unreliable under the same UID"; under different UIDs, Linux default permissions block cross-UID reads.
+- **No ptrace, minimal capability**: the container template does not grant `CAP_SYS_PTRACE` (no ptrace reading other processes' memory/env), capability grants only the minimal set needed to run (no `NET_ADMIN`/`SYS_ADMIN`); seccomp/AppArmor default profiles kept.
+- **Residual risk statement (accepted)**: the FDE owns root of its own container (or equivalent privilege) → **accept that "the FDE can corrupt its own platform state"** — it can forge its own events/usage/end state (e.g. bypass agentd, connect to portal directly, present its own token and fabricate data). **Cross-FDE is blocked by ownership checks** (portal resolves `container_id`/`user_id` from the token, all `:run_id` resources check ownership, preventing cross-container run_id forgery); an FDE cannot affect others, nor read DB / LLM credentials out of privilege.
+- **bind mount write boundary**: portal atomically writes the **platform-generated files** under `/srv/erix/users/<fde>/` (templates / AGENTS.md / `.erix/ports.json` — atomic write via tmp+rename, the container only ever reads complete files); `~/projects`, `~/cache` and the like **are allowed to be modified by the FDE** (that is his workspace, the platform does not manage its contents; v0.1.x also listed `~/worktrees` here, after the D8 revision agentd no longer creates it ⇒ [`fde-platform.md`](fde-platform.md) Appendix A.1).
 
 ---
 
-## 7. 连通矩阵（终态）
+## 7. Connectivity matrix (end state)
 
-| 源 → 目标 | 结果 | 保证 |
+| Source → target | Result | Guarantee |
 |---|---|---|
-| FDE A → FDE B（任意端口） | 禁止 | 无共享网络 + 宿主不转发 |
-| FDE → station-db | 禁止 | 无网络路径 + 无凭据 |
-| FDE → 宿主 :443（Traefik） | 允许 | INPUT（443 放行）+ DOCKER-USER（其它宿主端口拒绝，§6.1）——`ipAllowList` 仅用于 ③ internal API 行，不参与本行 |
-| FDE → 宿主其它端口 | 禁止 | INPUT + DOCKER-USER（分层，§6.1） |
-| 浏览器 → `station.<base>` / `*.fde.<base>` | 允许 | Traefik 路由 + forwardAuth |
-| portal → station-db | 允许 | `backend` 网络 |
-| 用户 → agent（直连） | **不存在** | 经 portal 汇合 |
+| FDE A → FDE B (any port) | denied | no shared network + host does not forward |
+| FDE → station-db | denied | no network path + no credentials |
+| FDE → host :443 (Traefik) | allowed | INPUT (443 allowed) + DOCKER-USER (other host ports denied, §6.1) — `ipAllowList` is used only in the ③ internal API row, not in this row |
+| FDE → host other ports | denied | INPUT + DOCKER-USER (layered, §6.1) |
+| browser → `station.<base>` / `*.fde.<base>` | allowed | Traefik routing + forwardAuth |
+| portal → station-db | allowed | `backend` network |
+| user → agent (direct) | **does not exist** | converged through portal |
 
 ---
 
