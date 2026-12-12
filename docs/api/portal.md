@@ -279,27 +279,27 @@ List endpoints use uniform cursor pagination:
 - **Request body validation comes first**: an invalid request body returns `400 validation_failed` first and does **not occupy** the placeholder row (otherwise one typo would make a legitimate retry on the same key hit 409 reuse).
 - **Invalid key**: not a string / length > 128 / contains control characters (**including CR/LF etc. that appear only on the two ends**, judged before trim) → `400 validation_failed`; no such header, or only whitespace = no idempotency semantics (pass straight through).
 
-### 1.5 请求体与 `Content-Type`（issue #236 第 2 条）
+### 1.5 The request body and `Content-Type` (issue #236 item 2)
 
-所有**读 JSON 体**的写方法端点（`POST` / `PUT` / `DELETE`，实现里统一走 `requireJson` + `readJsonBody`）遵守同一张表：
+All write-method endpoints that **read a JSON body** (`POST` / `PUT` / `DELETE`, which all go through `requireJson` + `readJsonBody` in the implementation) obey the same table:
 
-| 请求 | `Content-Type` | 结果 |
+| Request | `Content-Type` | Result |
 |---|---|---|
-| 无 body（`Content-Length: 0`，或既无 CL 也无 `Transfer-Encoding`） | **未带** | **放行**（体按 `{}` 处理） |
-| 无 body | `application/json`（可带 `; charset=…`） | 放行 |
-| 无 body | 其它类型（`text/plain` 等，含显式空串） | `400 validation_failed`（「`Content-Type` 必须为 `application/json`」） |
-| **有** body | `application/json`（可带参数） | 放行 |
-| **有** body | 未带 / 其它类型 | `400 validation_failed`（同上） |
-| 有 body（`Transfer-Encoding: chunked`） | 未带 | `400 validation_failed`（体在读完前不可知 ⇒ fail-closed） |
+| no body (`Content-Length: 0`, or neither CL nor `Transfer-Encoding`) | **not sent** | **allowed** (the body is treated as `{}`) |
+| no body | `application/json` (may carry `; charset=…`) | allowed |
+| no body | other types (`text/plain` etc., including an explicit empty string) | `400 validation_failed` ("`Content-Type` must be `application/json`") |
+| body **present** | `application/json` (may carry parameters) | allowed |
+| body **present** | not sent / other types | `400 validation_failed` (same as above) |
+| body present (`Transfer-Encoding: chunked`) | not sent | `400 validation_failed` (the body is unknowable until it has been fully read ⇒ fail-closed) |
 
-- **为什么放宽第一行**：`curl -X POST .../stop` 这类**空 body 的 POST** 不带 `Content-Type`，此前一律 `400`（前端总发 `body:'{}'`，所以 UI 无感；手工客户端/脚本按 REST 常识发空 body 就踩）。口径与直觉一致：**只校验「有 body 时必须是 json」**（issue #236 决策者倾向的 ①）。
-- **不放宽的两格**：「显式声明了非 json」与「带体但没声明」仍 `400`——前者是调用方有意声明的类型，后者可能是表单提交，都不是本次要放行的形状。
-- **`GET` / `HEAD` 与 SSE 不经过本闸**；`/api/internal/*`（容器 → portal）与 `/api/forward-auth` 也是同一套判据（它们**总是**带 json 体，行为不变）。
-- ⚠ 本闸是**纯请求体形状**校验，与 §2.11 的跨站写防线（`cross_origin_forbidden`）是**两件独立的事**，后者在鉴权与 handler 之前执行，不受本节影响。
+- **Why the first row was relaxed**: a **POST with an empty body** such as `curl -X POST .../stop` carries no `Content-Type`, and previously it always got `400` (the frontend always sends `body:'{}'`, so the UI never noticed; hand-made clients / scripts that send an empty body by REST common sense stepped on it). The terms agree with intuition: **only validate "when there is a body it must be json"** (item ①, the one the issue #236 decision-maker leaned toward).
+- **The two cells that are not relaxed**: "explicitly declared a non-json type" and "has a body but declared none" still get `400` — the former is a type the caller declared deliberately, the latter may be a form submission, and neither is a shape this change means to allow.
+- **`GET` / `HEAD` and SSE do not pass through this gate**; `/api/internal/*` (container → portal) and `/api/forward-auth` use the same set of criteria as well (they **always** carry a json body, behavior unchanged).
+- ⚠ This gate validates **the shape of the request body alone**, and it and the cross-site write defense of §2.11 (`cross_origin_forbidden`) are **two independent things**; the latter runs before authentication and the handler, and is not affected by this section.
 
 ---
 
-## 2. 认证
+## 2. Authentication
 
 ### 2.1 登录方式（P1）
 
