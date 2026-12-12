@@ -8,6 +8,7 @@
 import { computed, onMounted, ref, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { api, ApiError } from '../api';
+import { SLOT_MODEL_TYPES } from '@shared/llm-slots';
 import { modelOptionLabel } from '../lib/modelLabel';
 import { useAdminStore, type AdminUser, type GitHost, type LlmModel, type LlmProvider } from '../stores/admin';
 
@@ -63,9 +64,8 @@ const selectedGitHost = computed(() => props.gitHosts.find((host) => host.id ===
 const enabledGitHosts = computed(() => props.gitHosts.filter((host) => host.enabled));
 const actionButtonSizeClass = 'inline-flex min-h-8 items-center whitespace-nowrap rounded-md px-2.5 py-1.5 text-sm';
 
-// vision 是能看图的对话模型（后端 typeToMode('vision') 落 mode=chat），所以可当主模型；
-// 口径与后端 MAIN_SLOT_MODEL_TYPES 一致。
-const MAIN_MODEL_TYPES = ['text', 'vision'];
+// 槽位允许的模型类型是**单源**（#1091）：判据一律取 `@shared/llm-slots`，不在此自己维护一份。
+// vision 是能看图的对话模型（后端 typeToMode('vision') 落 mode=chat），所以可当主模型。
 
 // 当前供应商下启用中的模型（旧 ms = (p?.models ?? []).filter((m) => m.enabled)）。
 const enabledModels = computed<LlmModel[]>(() => {
@@ -73,7 +73,7 @@ const enabledModels = computed<LlmModel[]>(() => {
   return (p?.models ?? []).filter((m) => m.enabled);
 });
 
-const mainOptions = computed(() => enabledModels.value.filter((m) => MAIN_MODEL_TYPES.includes(m.type) && m.tool_calling === true));
+const mainOptions = computed(() => enabledModels.value.filter((m) => SLOT_MODEL_TYPES.main.includes(m.type) && m.tool_calling === true));
 const embeddingOptions = computed(() => enabledModels.value.filter((m) => m.type === 'embedding'));
 const visionOptions = computed(() => enabledModels.value.filter((m) => m.type === 'vision'));
 
@@ -112,7 +112,7 @@ function fillModelSelects() {
   embeddingModelId.value = '';
   visionModelId.value = '';
   if (cfg.value?.main?.model_id) {
-    const cur = ms.find((m) => m.model_id === cfg.value!.main!.model_id && m.tool_calling === true && MAIN_MODEL_TYPES.includes(m.type));
+    const cur = ms.find((m) => m.model_id === cfg.value!.main!.model_id && m.tool_calling === true && SLOT_MODEL_TYPES.main.includes(m.type));
     if (cur) mainModelId.value = cur.id;
   }
   for (const slot of ['embedding', 'vision'] as const) {
