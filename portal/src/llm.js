@@ -1185,13 +1185,23 @@ function attachHeartbeatModelMetadata(target, model) {
  *   * **下一个 run 生效**：心跳默认 15000ms（`runner/agentd.js:62` 的 `ERIX_HEARTBEAT_MS`）
  *     ⇒ 改绑定后最多 15s，下一个 RUN_START 带新名；
  *   * **护栏**：run 进行中改绑定后端直接拒（本文件 `409 active_run_conflict`，需 `force=true`）。
+ *
+ * ⚠ 与心跳抛错分支的等价（#1081 评审）：`getFdeLlmHeartbeatModels` 除了主模型判据，还对
+ *   **embedding / vision 槽**有一条抛错分支（约 1222 行）：
+ *     `if ((row.embedding_model_id && !row.embedding_model_name) || (row.vision_model_id && !row.vision_model_name)) throw 502`
+ *   ——即「某副槽有 id 但 name 缺失/空串」时**整次心跳抛错**，runner 拿不到 models、退回占位 config。
+ *   心跳用的是 JS falsy（`''` 也算缺），故下面用 `COALESCE(..., '')` 把 NULL 折成空串后比空串，逐字等价。
+ *   派生侧最诚实的对应是**不显示**（子查询落空 = null），绝不宣称「下一个 run 会用这个模型」：
+ *   这种脏绑定下 runner 根本不会用主模型名跑，若仍显示主名等于撒谎。
  */
 export function fdeActiveBindingModelNameSql(userIdExpr) {
   return `(SELECT b.main_model_name FROM fde_llm_bindings b
              WHERE b.fde_id = ${userIdExpr} AND b.state = 'active' AND b.gateway = 'litellm'
                AND b.api_key IS NOT NULL AND b.api_key <> ''
                AND b.main_model_id IS NOT NULL AND b.main_model_id <> ''
-               AND b.main_model_name IS NOT NULL AND b.main_model_name <> '')`;
+               AND b.main_model_name IS NOT NULL AND b.main_model_name <> ''
+               AND NOT (COALESCE(b.embedding_model_id, '') <> '' AND COALESCE(b.embedding_model_name, '') = '')
+               AND NOT (COALESCE(b.vision_model_id, '') <> '' AND COALESCE(b.vision_model_name, '') = ''))`;
 }
 
 /** issue #1081：会话 DTO 的派生模型列名（**五处读侧 + rowToSession 必须同这一份**）。 */

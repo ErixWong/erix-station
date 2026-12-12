@@ -1475,6 +1475,12 @@ describe('issue #189：折叠段 folded 字段与原文懒加载', () => {
     await store.openSession('s1');
     expect(store.sessionModel, '前置自检：model 已进 store').toBe('deepseek-flash');
     await store.createDir('newproj');
+    // 钉住「真的发过 POST /api/sessions」：桩的默认返回值也是成功形状，不 assert 的话
+    // 将来路由/方法改了（不再 POST 或不走 /api/sessions）会假绿。
+    const posted = vi.mocked(fetch).mock.calls.some(
+      ([u, init]) => String(u).startsWith('/api/sessions') && (init as RequestInit | undefined)?.method === 'POST',
+    );
+    expect(posted, 'createDir 期间必须真的发过一次 POST /api/sessions').toBe(true);
     expect(store.sessionModel, '新建目录切走后不得残留上一个会话的绑定名').toBeNull();
   });
 

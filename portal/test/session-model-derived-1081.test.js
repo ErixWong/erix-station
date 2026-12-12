@@ -216,6 +216,44 @@ test('#1081② 无可用绑定 ⇒ model 严格 null（空串/undefined/旧列�
 });
 
 // ---------------------------------------------------------------------------
+// ②b 副槽（embedding / vision）不成对 ⇒ model 为 null（与心跳抛错分支等价，#1081 评审）
+//     心跳：`if ((row.embedding_model_id && !row.embedding_model_name) || (row.vision_model_id && !row.vision_model_name)) throw 502`
+//     ⇒ 脏绑定下 runner 拿不到 models、退回占位 config；派生侧最诚实的对应是不显示（null）。
+//     每条反例都配一条「成对齐全」的正例对照，证明不是把所有行都判空。
+// ---------------------------------------------------------------------------
+
+test('#1081②b 副槽有 id 但 name 缺/空 ⇒ model 严格 null；成对齐全则正常显名（正反成对，与心跳抛错等价）', async () => {
+  const read = async (binder) => {
+    const pool = new ModelPool({ bindings: [binder], rows: [sessionRow()] });
+    const detail = await getSession(pool, { userId: UID, sessionId: SID, includeMessages: false });
+    const { items } = await listSessions(pool, { userId: UID });
+    return [detail.session.model, 'model' in detail.session, items[0].model];
+  };
+
+  // 正例（成对齐全）：主/embedding/vision 三者 id+name 都在 ⇒ 必须正常返回 main_model_name。
+  const good = binding({
+    embedding_model_id: 'emb-id-1', embedding_model_name: 'bge-m3',
+    vision_model_id: 'vis-id-1', vision_model_name: 'qwen-vl',
+  });
+  const [goodDetail, goodHasKey, goodList] = await read(good);
+  assert.equal(goodDetail, 'deepseek-flash', '成对齐全：详情 model 必须是主模型名（不能被判空）');
+  assert.ok(goodHasKey, '成对齐全：键必须在');
+  assert.equal(goodList, 'deepseek-flash', '成对齐全：列表 model 同样是主模型名（正例对照）');
+
+  // 反例① embedding 有 id 但 name = 空串 ⇒ null（心跳会抛）。
+  const [eDetail, eHasKey, eList] = await read(binding({ embedding_model_id: 'emb-id-1', embedding_model_name: '' }));
+  assert.equal(eDetail, null, 'embedding 有 id 但 name=空串 ⇒ 详情 model 必须 null');
+  assert.ok(eHasKey, '反例①：键必须在（缺键 ≠ null）');
+  assert.equal(eList, null, '反例①：列表 model 也必须 null');
+
+  // 反例② vision 有 id 但 name = NULL ⇒ null（心跳会抛）。
+  const [vDetail, vHasKey, vList] = await read(binding({ vision_model_id: 'vis-id-1', vision_model_name: null }));
+  assert.equal(vDetail, null, 'vision 有 id 但 name=NULL ⇒ 详情 model 必须 null');
+  assert.ok(vHasKey, '反例②：键必须在');
+  assert.equal(vList, null, '反例②：列表 model 也必须 null');
+});
+
+// ---------------------------------------------------------------------------
 // ③ 改绑定名 ⇒ 同一会话再读立刻拿到新名（证明是派生、不是快照）
 // ---------------------------------------------------------------------------
 
@@ -307,6 +345,8 @@ test('#1081⑥ 派生片段的谓词与 getFdeLlmHeartbeatModels 逐字同源（
   assert.ok(fragment.includes('main_model_id IS NOT NULL'), '派生片段必须校 main_model_id（心跳在 JS 侧校，SQL 侧得自己写）');
   assert.ok(fragment.includes("b.main_model_id IS NOT NULL AND b.main_model_id <> ''"), '派生片段必须把 main_model_id 的空串判据也写进 SQL（#1081 评审：与心跳 JS falsy 等价）');
   assert.ok(fragment.includes("b.main_model_name IS NOT NULL AND b.main_model_name <> ''"), '派生片段必须校 main_model_name 非空（心跳对缺名是抛错，派生侧对应为不显示）');
+  assert.ok(fragment.includes("AND NOT (COALESCE(b.embedding_model_id, '') <> '' AND COALESCE(b.embedding_model_name, '') = '')"), '派生片段必须带 embedding 成对判据（#1081 评审：对应心跳副槽抛错分支）');
+  assert.ok(fragment.includes("AND NOT (COALESCE(b.vision_model_id, '') <> '' AND COALESCE(b.vision_model_name, '') = '')"), '派生片段必须带 vision 成对判据（#1081 评审：对应心跳副槽抛错分支）');
   assert.ok(fragment.includes(`AS ${SESSION_BOUND_MODEL_COLUMN}`), '列名取自常量');
 });
 
@@ -320,6 +360,8 @@ test('#1081⑦ 派生片段缺任一新谓词 ⇒ fake 当场抛（REQUIRED_PRED
   const stripped = [
     sql.replace(/AND b\.main_model_id IS NOT NULL AND b\.main_model_id <> ''/, "AND b.main_model_id IS NOT NULL /* 空串判据丢了 */"),
     sql.replace(/AND b\.main_model_name IS NOT NULL AND b\.main_model_name <> ''/, '/* 名字判据丢了 */'),
+    sql.replace(/AND NOT \(COALESCE\(b\.embedding_model_id, ''\) <> '' AND COALESCE\(b\.embedding_model_name, ''\) = ''\)/, '/* embedding 成对判据丢了 */'),
+    sql.replace(/AND NOT \(COALESCE\(b\.vision_model_id, ''\) <> '' AND COALESCE\(b\.vision_model_name, ''\) = ''\)/, '/* vision 成对判据丢了 */'),
   ];
   for (const s of stripped) {
     assert.notEqual(s, sql, '剥除必须真的命中（否则测试空跑）');

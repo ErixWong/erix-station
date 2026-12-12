@@ -23,7 +23,7 @@ export function isStandaloneFdeBindingQuery(sql) {
   return /FROM\s+fde_llm_bindings\b/i.test(String(sql)) && !hasSessionBoundModelColumn(sql);
 }
 
-/** 派生片段必须逐字带上的九条谓词（与心跳同源；缺一条 = 真相源漂移）。 */
+/** 派生片段必须逐字带上的十一条谓词（与心跳同源；缺一条 = 真相源漂移）。 */
 const REQUIRED_PREDICATES = [
   /b\.fde_id\s*=/,
   /b\.state\s*=\s*'active'/,
@@ -34,6 +34,10 @@ const REQUIRED_PREDICATES = [
   /b\.main_model_id\s*<>\s*''/,
   /b\.main_model_name\s+IS\s+NOT\s+NULL/,
   /b\.main_model_name\s*<>\s*''/,
+  // #1081 评审：对应心跳的 embedding/vision 抛错分支（副槽有 id 但 name 缺/空串 ⇒ 心跳整次抛、
+  // runner 退回占位 config；派生侧最诚实的对应是不显示 = 子查询落空 null）。
+  /NOT\s*\(\s*COALESCE\(b\.embedding_model_id,\s*''\)\s*<>\s*''\s+AND\s+COALESCE\(b\.embedding_model_name,\s*''\)\s*=\s*''\s*\)/,
+  /NOT\s*\(\s*COALESCE\(b\.vision_model_id,\s*''\)\s*<>\s*''\s+AND\s+COALESCE\(b\.vision_model_name,\s*''\)\s*=\s*''\s*\)/,
 ];
 
 /**
@@ -57,12 +61,21 @@ export function deriveSessionBoundModelColumn(sql, { ownerUserId, bindings = [] 
   }
   const binding = bindings.find((b) => b.fde_id === ownerUserId);
   if (!binding) return { [column]: undefined };
-  // 九条谓词上面已硬校验存在 ⇒ 这里就照它们筛桩行（不做「桩行无条件放行」的假绿）。
+  // 十一条谓词上面已硬校验存在 ⇒ 这里就照它们筛桩行（不做「桩行无条件放行」的假绿）。
   if (binding.state !== 'active') return { [column]: undefined };
   if (binding.gateway !== 'litellm') return { [column]: undefined };
   if (binding.api_key == null || binding.api_key === '') return { [column]: undefined };
   if (binding.main_model_id == null || binding.main_model_id === '') return { [column]: undefined };
   if (binding.main_model_name == null || binding.main_model_name === '') return { [column]: undefined };
+  // #1081 评审：与心跳抛错分支等价——副槽有 id 但 name 空/NULL（JS falsy：'' 也算缺）⇒ 派生不显示。
+  if ((binding.embedding_model_id != null && binding.embedding_model_id !== '')
+      && (binding.embedding_model_name == null || binding.embedding_model_name === '')) {
+    return { [column]: undefined };
+  }
+  if ((binding.vision_model_id != null && binding.vision_model_id !== '')
+      && (binding.vision_model_name == null || binding.vision_model_name === '')) {
+    return { [column]: undefined };
+  }
   return { [column]: binding.main_model_name };
 }
 
