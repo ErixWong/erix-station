@@ -1002,29 +1002,29 @@ docker compose exec portal station-portal bootstrap-admin \
 
 **SQL fallback** (a recovery path only when portal cannot start, ⚠️ dangerous): `INSERT` a `users` row directly — you must generate `password_hash` with the same argon2id parameters as portal and encode `totp_secret` correctly in base32; this path bypasses audit and the hash-consistency check, **so it is discard-after-use and the audit must be filled in afterwards**.
 
-#### 2.9.2 第二个及后续 FDE 用户（P1 用 CLI）
+#### 2.9.2 The second and subsequent FDE users (P1 uses the CLI)
 
 ```
 docker compose exec portal station-portal user create \
   --login <login> --role fde --fde-name <name> [--display-name ...] [--email ...]
 ```
 
-- 建 `users`（`role='fde'`、`auth_source='local'`、`status='active'`、`fde_name=<name>`，`fde_name` 全局唯一）；生成初始口令 + TOTP 种子，同上输出。
-- **只建账号，不建容器**：容器的子网/网络/端口/模板由 onboarding workflow（规格 §7.2）作为**单独的 admin 动作**触发（H-B D-1/D-6/D-10）。P1 需第二个 FDE 用户 = 先本命令建账号，再跑 onboarding。
-- 每步写 `audit_log`（`user.create`）。
+- Creates the `users` row (`role='fde'`, `auth_source='local'`, `status='active'`, `fde_name=<name>`, `fde_name` is globally unique); generates the initial passphrase + a TOTP seed, output as above.
+- **Creates only the account, not the container**: the container's subnet/network/port/template is triggered by the onboarding workflow (spec §7.2) as **a separate admin action** (H-B D-1/D-6/D-10). Needing a second FDE user in P1 = create the account with this command first, then run onboarding.
+- Writes `audit_log` at every step (`user.create`).
 
-> 选型说明（⚠️ 已按 principles §4 倾向并写死，供决策者确认）：P1 **不新增公开用户管理端点**（`POST /api/users` 等），避免把「建账号 + 下发 TOTP 种子」这类高敏操作放进浏览器攻击面；P2 接入 OIDC 后由 IdP 承担 provisioning，本地 CLI 仅作破窗。若决策者要求「管理员在 UI 里建第二个 FDE」，再补 `POST /api/users`（admin-only）+ 复核 TOTP 下发通道——本期不做。
+> Choice note (⚠️ already written as fixed per the principles §4 lean, for the decision-maker's confirmation): P1 **adds no public user-management endpoint** (`POST /api/users` etc.), to keep high-sensitivity operations such as "create an account + hand out the TOTP seed" out of the browser attack surface; once P2 integrates OIDC the IdP takes on provisioning, and the local CLI is only break-glass. If the decision-maker requires "the admin creates the second FDE in the UI", add `POST /api/users` (admin-only) + review the TOTP hand-out channel — not done in this iteration.
 
-#### 2.9.3 禁用 / 恢复
+#### 2.9.3 Disable / restore
 
 ```
 station-portal user disable --login <login> [--reason "..."]
 station-portal user enable  --login <login>
 ```
 
-- `disable`：`users.status → disabled` + `disabled_at=now()`；**同事务**吊销该用户全部 `login_sessions`（`revoked_at`）、`preview_grants`（**只吊销 `state='active'` 的凭证**——`used` 是历史事实，保留原状，见 §2.8「撤 grant 的口径」/#252）、`api_tokens`。此后登录（§2.2）、forwardAuth（§2.7 第 5 步 `users.status='disabled'`）、internal 归属均拒绝。**容器停止/runner token/LLM 虚拟 key 吊销属 offboarding（规格 §7.3），是独立命令**，不在本命令内。
-- `enable`：`status → active`、清 `disabled_at`；**无自动恢复路径**（model.md §1.1 状态机）。恢复后用户需重新登录、重新签发预览 ticket。
-- 审计：`user.disable` / `user.enable`（actor = 执行 admin）。
+- `disable`: `users.status → disabled` + `disabled_at=now()`; **in the same transaction** revoke all of that user's `login_sessions` (`revoked_at`), `preview_grants` (**only revoke the credentials with `state='active'`** — `used` is a historical fact and is left as it is, see §2.8's revoke-grant terms / #252) and `api_tokens`. After this, login (§2.2), forwardAuth (§2.7 step 5 `users.status='disabled'`) and internal attribution are all refused. **Container stop / runner token / LLM virtual key revocation belong to offboarding (spec §7.3) and are a separate command**, not part of this one.
+- `enable`: `status → active`, clear `disabled_at`; **there is no automatic restore path** (model.md §1.1 state machine). After restoring, the user must log in again and re-issue preview tickets.
+- Audit: `user.disable` / `user.enable` (actor = the admin who ran it).
 
 #### 2.9.4 密码 / TOTP 策略
 
