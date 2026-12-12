@@ -1,485 +1,487 @@
-# FDE Station 设计文档
+# FDE Station Design Specification
 
-> 状态：**规格 + 平台已上线**（v0.1.62，5 台 FDE 容器在跑，2026-11-10 复核；各节里仍标「未实现 / 待决策 / 待公司确认」的项以该处标注为准，不在本行统包）
-> 来源：2026-09-12 六轮设计讨论，归档于内网 Gitea issue #24（主机名见冷层 `~/projects/docs/station-dev-machine.md`）
-> 上游：erix-agent（引擎）；本文只描述**宿主平台**。
+> **Language:** English · [简体中文](fde-platform.zh.md)
+
+> Status: **specification + platform already live** (v0.1.62, 5 FDE containers running, re-checked 2026-11-10; items still marked "not implemented / pending decision / pending company confirmation" inside a section are governed by that section's own marker — this line does not blanket them)
+> Origin: six rounds of design discussion on 2026-09-12, archived in an internal-network Gitea issue #24 (its hostname lives in the cold layer: `~/projects/docs/station-dev-machine.md`)
+> Upstream: erix-agent (the engine); this document describes **the host platform** only.
 >
-> **本文只写「是什么」**。要理解「为什么」、查看**被否决的方案**、以及未覆盖场景如何推导，读 [`principles.md`](principles.md)。
-> 待补齐的文档清单见 [`../README.md`](../README.md)。
+> **This document states only "what it is".** To understand "why", to see **the rejected options**, and how to derive scenarios it does not cover, read [`principles.md`](principles.md).
+> The list of documents still to be written is in [`../README.md`](../README.md).
 
 ---
 
-## 0. 待决问题（阻塞后续，先看这里）
+## 0. Open questions (blocking downstream work, look here first)
 
-| # | 问题 | 影响 | 状态 |
+| # | Question | Impact | Status |
 |---|---|---|---|
-| Q1 | 公司是否已有统一 LLM 网关（候选分析与活跃度筛查见 [`llm-gateway/llm-gateway-selection.md`](llm-gateway/llm-gateway-selection.md)；one-api / one-hub 已因停更淘汰） | 决定 portal 是「租户绑定」还是「兼做网关」（§11） | ⚠️ 待定 |
-| Q2 | 出口管控（egress）职责归属 | 平台侧保证凭据层（虚拟 key）+ 审计；网络层阻断（容器能否出网、可访问哪些域名）由安全团队负责（§11） | ✅ 已定：外部依赖（安全团队），决策者 2026-09（issue #3） |
-| Q3 | 本地 admin 的定位：仅破窗，还是 FDE 也可用？ | 认证设计（§6） | ⚠️ 待定 |
-| Q4 | LLM 虚拟 key 粒度：每 FDE 一把，还是每客户项目一把？ | 成本归属精度 vs key 数量（§11） | ⚠️ 待定 |
-| Q5 | 端口分级：项目级 + run 级都做，还是先只做项目级？ | 端口模型复杂度（§8） | ⚠️ 待定 |
-| Q6 | 部署形态：同一台宿主机裸 docker，还是将来上 K8s？ | 编排实现（§14）。当前按**裸 Linux host + Docker** 设计 | 暂按裸机 |
-| Q7 | portal 技术栈与依赖政策：零依赖 Node，还是允许框架依赖？ | 实现选型 | ✅ 已定稿（原生 `node:http` + 原生前端、零 Web 框架；运行时依赖 `pg` 与 YAML 配置解析器，principles.md；WP1 落地） |
+| Q1 | Does the company already have a unified LLM gateway (candidate analysis and activity screening: see [`llm-gateway/llm-gateway-selection.md`](llm-gateway/llm-gateway-selection.md); one-api / one-hub were dropped because they stopped being updated) | Decides whether the portal does "tenant binding" or "also acts as the gateway" (§11) | ⚠️ undecided |
+| Q2 | Ownership of egress control | The platform side guarantees the credential layer (virtual key) plus auditing; network-layer blocking (whether a container may reach the network, which domains it may visit) is the security team's job (§11) | ✅ decided: external dependency (security team), decision-maker 2026-09 (issue #3) |
+| Q3 | What local admin is for: break-glass only, or also available to FDEs? | Authentication design (§6) | ⚠️ undecided |
+| Q4 | LLM virtual key granularity: one key per FDE, or one per customer project? | Cost attribution precision vs the number of keys (§11) | ⚠️ undecided |
+| Q5 | Port tiers: build both the project level and the run level, or start with the project level only? | Port-model complexity (§8) | ⚠️ undecided |
+| Q6 | Deployment shape: bare docker on the same host machine, or K8s later? | Orchestration implementation (§14). Currently designed for **a bare Linux host + Docker** | Provisionally bare metal |
+| Q7 | The portal's tech stack and dependency policy: zero-dependency Node, or are framework dependencies allowed? | Implementation choice | ✅ decided (native `node:http` + native frontend, zero web frameworks; runtime dependencies are `pg` and a YAML config parser, principles.md; landed in WP1) |
 
 ---
 
-## 1. 定位
+## 1. Positioning
 
-**给 FDE 的开发工位平台。**
+**The development workstation platform for FDEs.**
 
 | | |
 |---|---|
-| **是什么** | 管理「每个 FDE 一台容器小电脑」的生命周期、身份、访问路径、成本；提供统一的 Web 对话界面驱动容器里的 erix agent；让 FDE 能访问自己项目起的 dev server 页面 |
-| **不是什么** | 不是 agent 实现（那是 erix-agent）；不是多角色编排器（erix 的边界止于单任务）；不是代码托管 |
-| **为什么自研** | FDE 的工作形态（多客户项目并行、需要真机跑 dev server + 浏览器验证、需要人接管）与通用 CI/沙箱平台不匹配；且 erix-agent 的宿主契约（`runToolLoop` 注入式）天然适合做这件事 |
+| **What it is** | Manages the lifecycle, identity, access paths and cost of "one container mini computer per FDE"; provides one shared Web chat interface that drives the erix agent inside the containers; lets an FDE reach the dev server pages started by their own projects |
+| **What it is not** | Not the agent implementation (that is erix-agent); not a multi-role orchestrator (erix's boundary stops at a single task); not code hosting |
+| **Why build it in-house** | The shape of FDE work (several customer projects in parallel, needing a real machine to run dev servers plus browser verification, needing a human to take over) does not match general-purpose CI / sandbox platforms; and erix-agent's host contract (the injectable `runToolLoop`) is naturally suited to doing this |
 
-### 关键前提（讨论已确认）
+### Key premises (confirmed in the discussion)
 
-- 宿主是**一台裸 Linux host**，Docker 自管容器（无 K8s）
-- 容器成本**不是约束**
-- **隔离单元是项目目录（cwd），不是容器**——容器只是「一台小电脑」（v0.1.x 原案写的是「repository / worktree」，**D8 已修订** ⇒ 附录 A.1）
-- 同一项目可以并行多个 run（`ERIX_AGENTD_CAPACITY` 默认 2，run 的数据/notes/transcript/产物各自 per-run 隔离）；**工作文件碰撞由用户自担（git 兜底）**，真出现踩踏再按项目粒度加执行锁——**没有 worktree**（见 [`directory-as-project.md`](directory-as-project.md)「同项目并行放行」）；回流仍走 fork/PR
-- 结对开发**不需要**：fork + PR 即可
+- The host is **one bare Linux host**; containers are managed by Docker itself (no K8s)
+- Container cost **is not a constraint**
+- **The isolation unit is the project directory (cwd), not the container** — the container is just "a mini computer" (the v0.1.x original wrote "repository / worktree"; **D8 has revised it** ⇒ appendix A.1)
+- Several runs may run in parallel in the same project (`ERIX_AGENTD_CAPACITY` defaults to 2; a run's data/notes/transcript/artifacts are isolated per run); **clashes on working files are borne by the user (git is the backstop)**, and only if trampling actually shows up do we add an execution lock at project granularity — **there are no worktrees** (see [`directory-as-project.md`](directory-as-project.md) "parallel runs in the same project allowed"); back-flow still goes through fork/PR
+- Pair programming is **not needed**: fork + PR is enough
 
 ---
 
-## 2. 术语（避免和已有概念混淆）
+## 2. Terminology (to avoid confusion with existing concepts)
 
-| 术语 | 含义 |
+| Term | Meaning |
 |---|---|
-| **FDE 容器** | 一个 FDE 的「小电脑」，长期存在的开发环境 |
-| **project** | 容器内的一个仓库目录 `~/projects/<project>` |
-| **run** | 一次 `runToolLoop` 生命周期（一个 agent 任务） |
-| **worktree** | git 自身的 linked worktree。**当前不是 run 的隔离单元**：run 直接在 `~/projects/<project>`（cwd）里工作（D8 修订 ⇒ 附录 A.1）。v0.1.x 时代的定义是「一个 run 独占的 git worktree `~/worktrees/<project>-<runId>`，分支 `agent/<runId>`」，`prepareWorktree`/`cleanupWorktree` 已整体拆除 |
-| **slot** | 分配给一个 run 的端口块 |
-| **session** | 对话会话（UI 概念），一个 session 串起多次 run |
-| **ingress** | 唯一入口网关（Traefik），所有外部访问必经之路 |
+| **FDE container** | One FDE's "mini computer": a long-lived development environment |
+| **project** | A repository directory inside the container: `~/projects/<project>` |
+| **run** | One `runToolLoop` lifecycle (one agent task) |
+| **worktree** | git's own linked worktree. **It is currently not the isolation unit of a run**: a run works directly inside `~/projects/<project>` (cwd) (the D8 revision ⇒ appendix A.1). The v0.1.x-era definition was "a git worktree exclusively owned by one run, `~/worktrees/<project>-<runId>`, branch `agent/<runId>`", and `prepareWorktree`/`cleanupWorktree` have since been removed wholesale |
+| **slot** | A block of ports assigned to one run |
+| **session** | A chat session (a UI concept); one session strings several runs together |
+| **ingress** | The single entry gateway (Traefik), the mandatory path of every external request |
 
-> ⚠️ 注意 `projects` 一词的双重含义：**开发机**上的 `~/projects/` 是工作区根（pi 逐级加载 AGENTS.md 的地方）；**FDE 容器**里的 `~/projects/<project>` 是用户项目目录。写文档/代码时务必显式区分。
+> ⚠️ Beware the double meaning of the word `projects`: on the **dev machine**, `~/projects/` is the workspace root (where pi loads AGENTS.md level by level); inside an **FDE container**, `~/projects/<project>` is a user project directory. When writing documents or code, always distinguish them explicitly.
 
 ---
 
-## 3. 总体架构
+## 3. Overall architecture
 
-> **issue #117 phase 2 当前口径**：本文件后续保留的旧 LLM 网关细节若提及真实上游 key、per-provider 直发或 station-mock-llm，均属历史方案；当前由 LiteLLM 持有模型目录和上游 credential，Traefik 注入 per-FDE virtual key 并将所有 FDE 路由送往单一 `llm-gateway` service。运行契约见 [`../data/model.md`](../data/model.md) §1.20 与 [`../../deploy/litellm/README.md`](../../deploy/litellm/README.md)。
+> **Current stance for issue #117 phase 2**: where the old LLM-gateway details kept further down in this file mention a real upstream key, per-provider direct sending, or station-mock-llm, all of that is a historical design; today LiteLLM holds the model catalog and the upstream credential, and Traefik injects the per-FDE virtual key and sends every FDE route to the single `llm-gateway` service. The runtime contract is in [`../data/model.md`](../data/model.md) §1.20 and [`../../deploy/litellm/README.md`](../../deploy/litellm/README.md).
 
 ```
                           ┌──────────────────────────────────────────────┐
-   FDE 浏览器 ───────────▶│  ingress: Traefik（host 网络，独占 80/443，   │
-                          │  --api=false，唯一 ingress；不接任何 docker 网络）│
+  FDE browser ───────────▶│  ingress: Traefik (host net; owns 80/443,     │
+                          │ --api=false; sole ingress; joins no docker net)   │
                           └───┬───────────────┬──────────────┬───────────┘
       station.<domain>        │               │ *.fde.<domain>│  llm.<domain>
-      （portal：登录/项目/对话） │               │ （项目预览）   │（LLM 调用：Traefik
-                              ▼               ▼              │  按来源子网注入凭据）
+    (portal: login/projects/chat)│               │ (proj preview) │(LLM calls: Traefik
+                              ▼               ▼              │  injects credentials by source subnet)
                     ┌──────────────────┐  ┌──────────────────────────────┐ ▼
-                    │  station-portal  │  │ FDE 容器 "alice"（仅自己的   │ ┌───────────────┐
-                    │  用户/项目/端口   │  │  /29，如 10.200.1.0/29）    │ │ LLM 网关      │
-                    │  容器生命周期     │  │  station-agentd（守护/桥接）   │ │（backend 网络；│
-                    │  事件/SSE        │  │  station-runner（每 run 子进程）│ │ 数据面 publish │
+                    │  station-portal  │  │ FDE container "alice" (own   │ ┌───────────────┐
+                    │  users/proj/ports │  │ own /29, e.g. 10.200.1.0/29 │ │ LLM gateway   │
+                    │  lifecycle        │  │  station-agentd (daemon/bridge)│ │(backend net;   │
+                    │  events/SSE      │  │  station-runner (child proc/run)│ │ data-plane pub;│
                     └────────┬─────────┘  │  :4000+ dev servers          │ │ 127.0.0.1:4100 │
-                    backend 网络           │  workspace volume            │ │ admin 不发布） │
-                    publish 仅            └──────────────┬───────────────┘ └───────────────┘
-                    127.0.0.1:8080       唯一业务写方      │ 全出站（零监听）：
-                    ┌────────▼─────────┐                │ 经 Traefik /api/internal
-                    │  station-db      │◀───────────────┘（SSE 下行 + POST 上行）
-                    │  postgres        │  （internal API 经 Traefik 回环到 portal；容器不直连 DB）
+                    backend network        │  workspace volume            │ │ admin unpub)   │
+                    publish only          └──────────────┬───────────────┘ └───────────────┘
+                    127.0.0.1:8080       sole DB writer    │ all outbound (zero listening):
+                    ┌────────▼─────────┐                │ via Traefik /api/internal
+                    │  station-db      │◀───────────────┘(SSE downlink + POST uplink)
+                    │  postgres        │  (the internal API loops back to the portal via Traefik; the container never connects to the DB directly)
                     └──────────────────┘
 ```
 
-> 容器内进程命名（station-agentd / station-runner）⚠️ 待决策者确认；容器 ↔ portal 全出站模型为决策者裁定（2026-09，issue #3 评论，D1'/D2'），详见 §10.3 与 [runner-integration.md](runner-integration.md)；H-B 下全出站**经 Traefik**（internal API + LLM 注入，决策者 2026-09，issue #5 定稿）。
+> Process names inside the container (station-agentd / station-runner) ⚠️ pending the decision-maker's confirmation; the fully-outbound container ↔ portal model is the decision-maker's ruling (2026-09, issue #3 comment, D1'/D2'), see §10.3 and [runner-integration.md](runner-integration.md); under H-B everything outbound goes **through Traefik** (internal API + LLM injection, decision-maker 2026-09, issue #5 final).
 
-**网络**（H-B 定稿，决策者 2026-09，issue #5）：
+**Networking** (H-B final, decision-maker 2026-09, issue #5):
 ```
-Traefik：host 网络（零 docker 网络接入；宿主天然是每座 bridge 的 .1 端点，可达所有 /29）
-docker network: backend    ← portal + station-db + station-litellm（litellm profile）
-docker network: fde-alice  ← 只给 alice 的容器（10.200.1.0/29，portal 管 IPAM）
-docker network: fde-bob    ← ...（10.200.2.0/29）
-~~edge / control~~ 已取消：Traefik 在 host 不需要 edge；control 共享网络是横向越权根源（§5）
+Traefik: host network (no docker network attached at all; the host is naturally the .1 endpoint of every bridge, so it can reach every /29)
+docker network: backend    ← portal + station-db + station-litellm (litellm profile)
+docker network: fde-alice  ← only alice's containers (10.200.1.0/29, the portal manages IPAM)
+docker network: fde-bob    ← ... (10.200.2.0/29)
+~~edge / control~~ dropped: Traefik on the host needs no edge; the shared control network was the root of lateral privilege escalation (§5)
 ```
 
-> **网络与访问拓扑的单一事实来源见 [`topology.md`](topology.md)**（拓扑、IPAM、链路 L1–L10、路由模型、加固清单、连通矩阵、reconciler、实测证据）；本文 §5/§6.4/§10.3/§11 已按 H-B 对齐，细节以 topology.md 为准。
+> **The single source of truth for the network and access topology is [`topology.md`](topology.md)** (topology, IPAM, links L1–L10, routing model, hardening checklist, connectivity matrix, reconciler, measured evidence); §5/§6.4/§10.3/§11 of this document are already aligned to H-B, and the details are governed by topology.md.
 
 ---
 
-## 4. 组件职责
+## 4. Component responsibilities
 
-| 组件 | 职责 | 明确不做 |
+| Component | Responsibilities | Explicitly not done |
 |---|---|---|
-| `station-edge`（Traefik，**host 网络**，独占 80/443，`--api=false`） | TLS、按 host 路由、forwardAuth、**LLM 凭据按来源子网注入**（H-B，§11）、访问日志（原始，非审计真相）、唯一对外入口 | 不碰业务逻辑 |
-| `station-portal` | 用户系统、项目/端口分配、容器生命周期、事件与消息、SSE、LLM 网关**租户绑定**（虚拟 key 的开通/吊销/额度，见 §11；网关本身是独立组件，不是 portal 内部模块）、用量记账 | 不跑 agent、不做工具执行、不自写 LLM 流式代理 |
-| `station-db`（Postgres） | 用户/会话/消息/transcript/events/端口表/用量/审计 | 不存代码 |
-| `fde-<name>`（FDE 容器） | `station-agentd`（常驻守护/桥接，唯一出站连 portal）+ `station-runner`（每 run 一个子进程，跑 erix agent）+ dev servers（进程模型见 [runner-integration.md](runner-integration.md) §2，命名 ⚠️ 待决策者确认）；平台状态一律经 portal internal API 落 DB——**容器不直连 DB**（决策者 2026-09，issue #3 评论） | 不 publish 端口、**不监听任何对外端口**、不挂 `docker.sock`、**不持有平台密钥（含 DB 凭据）**——唯一平台凭据为 per-container token，仅 agentd 持有 |
+| `station-edge` (Traefik, **host networking**, exclusively owns 80/443, `--api=false`) | TLS, routing by host, forwardAuth, **LLM credential injection by source subnet** (H-B, §11), access logs (raw, not the audit truth), the single outward-facing entry point | Does not touch business logic |
+| `station-portal` | The user system, project/port allocation, container lifecycle, events and messages, SSE, LLM-gateway **tenant binding** (opening / revoking / quota of virtual keys, see §11; the gateway itself is a separate component, not a module inside the portal), usage accounting | Does not run agents, does not execute tools, does not hand-roll an LLM streaming proxy |
+| `station-db` (Postgres) | Users/sessions/messages/transcript/events/port tables/usage/audit | Does not store code |
+| `fde-<name>` (an FDE container) | `station-agentd` (the resident daemon/bridge, the only thing making outbound connections to the portal) + `station-runner` (one child process per run, running the erix agent) + dev servers (process model: see [runner-integration.md](runner-integration.md) §2, naming ⚠️ pending the decision-maker's confirmation); platform state always lands in the DB through the portal's internal API — **the container never connects to the DB directly** (decision-maker 2026-09, issue #3 comment) | Does not publish ports, **listens on no outward-facing port**, does not mount `docker.sock`, **holds no platform secret (DB credentials included)** — the only platform credential is the per-container token, held by agentd alone |
 
-**只有 `station-docker-proxy` 挂 `/var/run/docker.sock`（只读）**；portal **不直挂**，经 `DOCKER_HOST=tcp://station-docker-proxy:2375` 访问 Docker API——proxy 为（自研零依赖 Node admission proxy，方法+路径白名单 12 条 + `POST /containers/create` 参数级 allowlist；完整契约见 deploy-contract §5.1。原「tecnativa/docker-socket-proxy + 类别级 env 白名单」方案已被替换）。FDE 容器永不挂。
+**Only `station-docker-proxy` mounts `/var/run/docker.sock` (read-only)**; the portal **does not mount it directly**, it reaches the Docker API through `DOCKER_HOST=tcp://station-docker-proxy:2375` — the proxy is an in-house zero-dependency Node admission proxy (a 12-entry method+path allowlist plus a parameter-level allowlist for `POST /containers/create`; the full contract is in deploy-contract §5.1. The earlier "tecnativa/docker-socket-proxy + category-level env allowlist" design has been replaced). FDE containers never mount it.
 
 ---
 
-## 5. 网络与隔离模型（H-B，决策者 2026-09 定稿，issue #5）
+## 5. Networking and isolation model (H-B final, decision-maker 2026-09, issue #5)
 
-> 本节已按 H-B 定稿重写（issue #5 两条定稿评论）。**单一事实来源是 [`topology.md`](topology.md)**（全链路 L1–L10、连通矩阵、10 条加固清单、9 项实测证据、reconciler 职责），本节只保留规格层面的模型与不变式。
+> This section has been rewritten for the H-B final (the two final ruling comments in issue #5). **The single source of truth is [`topology.md`](topology.md)** (the full L1–L10 link chain, the connectivity matrix, the 10-item hardening checklist, the 9 measured pieces of evidence, the reconciler's responsibilities); this section keeps only the spec-level model and its invariants.
 
-### 5.1 拓扑（决定一切）
+### 5.1 Topology (this decides everything)
 
-**网络清单**：
+**Network inventory**:
 
-| 网络 | 成员 | 子网 |
+| Network | Members | Subnet |
 |---|---|---|
-| **host** | Traefik（host 网络模式，零 docker 网络接入，独占 80/443） | —（不占 docker 网络） |
-| **`backend`** | portal（publish 仅 `127.0.0.1:8080` 回环）+ station-db + station-docker-proxy + LLM 网关（issue #117 phase 1 以 opt-in profile 加入） | **显式 `172.30.0.0/24`**（与 FDE 池 `10.200.0.0/16` / `10.201.0.0/16` 隔离，topology.md §2/§3；成员表以 deploy-contract §2.1 为准） |
-| **`fde-<name>`** | 该 FDE 的主容器 + 其自有服务（db/redis/sidecar） | **每 FDE 一条独立 `/29`**（默认池 `10.200.0.0/16`；大 FDE 预留 `10.201.0.0/16` `/28`），portal 管 IPAM（topology.md §3） |
+| **host** | Traefik (host network mode, no docker network attached at all, exclusively owns 80/443) | — (occupies no docker network) |
+| **`backend`** | portal (publish only on the `127.0.0.1:8080` loopback) + station-db + station-docker-proxy + the LLM gateway (joins via an opt-in profile in issue #117 phase 1) | **explicit `172.30.0.0/24`** (isolated from the FDE pools `10.200.0.0/16` / `10.201.0.0/16`, topology.md §2/§3; the member table follows deploy-contract §2.1) |
+| **`fde-<name>`** | that FDE's main container + its own services (db/redis/sidecar) | **one dedicated `/29` per FDE** (default pool `10.200.0.0/16`; large FDEs reserve `10.201.0.0/16` `/28`), the portal manages IPAM (topology.md §3) |
 
-**取消 `control`（本次修正点）**：原「portal + db + 所有 FDE 容器共享 `control`」意味着任何 FDE 容器都能直连 portal 与其它 FDE 容器——**共享网络是横向越权的隔离漏洞根源**（issue #5 正文证据）。H-B 下 portal 不再与任何 FDE 容器同网，容器 → portal 的 internal 通道改经 Traefik（§5.3）。
+**Dropping `control` (the correction in this revision)**: the old "portal + db + all FDE containers sharing `control`" meant that any FDE container could connect directly to the portal and to other FDE containers — **the shared network is the root of the isolation hole behind lateral privilege escalation** (evidence in the body of issue #5). Under H-B the portal no longer shares a network with any FDE container; the container → portal internal channel now goes through Traefik (§5.3).
 
-**隔离机制：发起（originate）vs 转发（forward）**：
+**Isolation mechanism: originate vs forward**:
 
-- 宿主是每座 bridge 的 `.1` 端点，所以从宿主**发起**到任何 `/29` 容器的连接天然可行——Traefik 在 host 网络即继承此能力（实测：host 网络服务 → 自定义 bridge 容器 ✅，topology.md §10 证据 1）
-- 容器之间跨 bridge 的**转发**被 `DOCKER-ISOLATION` 链丢弃：FDE A → FDE B 任意端口被拦，连「多归属容器做 L3 转发 + 双向静态路由」也不通（实测，topology.md §10 证据 3/5）
-- → **FDE 间隔离由拓扑保证、零配置**：没有共享网络，就没有第二条路
+- The host is the `.1` endpoint of every bridge, so a connection **originated** from the host to any container in a `/29` works by nature — Traefik on the host network inherits exactly this capability (measured: host-network service → custom bridge container ✅, topology.md §10 evidence 1)
+- **Forwarding** between containers across bridges is dropped by the `DOCKER-ISOLATION` chains: FDE A → FDE B is blocked on every port, and even "a multi-homed container doing L3 forwarding + two-way static routes" does not get through (measured, topology.md §10 evidence 3/5)
+- → **isolation between FDEs is guaranteed by the topology, with zero configuration**: with no shared network, there is no second path
 
-### 5.2 必须同时堵的洞（H-B 更新版）
+### 5.2 Holes that must be plugged at the same time (H-B updated version)
 
-| 洞 | 后果 | 堵法 |
+| Hole | Consequence | The fix |
 |---|---|---|
-| `-p 4000:4000` publish 到宿主机 | 绕过 ingress，直接访问 | FDE 容器一律不 publish；只有 Traefik（host 网络）占 80/443 |
-| 共享 docker 网络 | alice 的容器 `curl bob:4000` 直达 | **每 FDE 独立 `/29`**，无任何共享网络（`control` 已取消，§5.1） |
-| **容器 → 宿主服务**（新增洞） | **实测**：FDE 容器经网关 IP 可达宿主 `gitea:3000` / `mssql:1433` / `portainer:9000`（所有方案共同缺口，topology.md §6 第 7 条） | **分层防火墙**：INPUT（宿主本地服务）+ DOCKER-USER（转发/publish）两层收紧，规则由 `fde_networks` 精确 CIDR 生成（覆盖两池，含 `/28`）——详见 topology.md §6.1 |
-| 容器内自建隧道（cloudflared/ngrok） | 绕过平台直接对外 | 安全团队网络层策略（§11.4，issue #3）+ 平台审计 |
+| `-p 4000:4000` published on the host | bypasses ingress, direct access | FDE containers are never published; only Traefik (host network) holds 80/443 |
+| shared docker network | alice's container reaches bob directly with `curl bob:4000` | **a dedicated `/29` per FDE**, no shared network at all (`control` is dropped, §5.1) |
+| **container → host service** (a newly added hole) | **measured**: from an FDE container the host's `gitea:3000` / `mssql:1433` / `portainer:9000` are reachable via the gateway IP (a gap shared by all options, topology.md §6 item 7) | **layered firewall**: tighten two layers, INPUT (host-local services) + DOCKER-USER (forwarded/published traffic), with rules generated from the exact CIDRs of `fde_networks` (covers both pools, including `/28`) — see topology.md §6.1 |
+| a tunnel built inside the container (cloudflared/ngrok) | bypasses the platform and goes straight to the outside | the security team's network-layer policy (§11.4, issue #3) + platform auditing |
 
-### 5.3 「不 publish」不等于「不监听」；H-B 下的实际路径
+### 5.3 "not published" does not mean "listens on no port"; the actual paths under H-B
 
-容器内 dev server **仍然监听**端口（4000+），只是仅在容器自己的 `/29` 内可达：
+The dev server inside the container **still listens** on ports (4000+), it is just reachable only inside the container's own `/29`:
 
-- **预览**：Traefik（host）→ forwardAuth（`http://127.0.0.1:8080/api/forward-auth`）→ 直连容器 IP `http://10.200.<n>.2:<port>`（每 allocation 一条 router+service，§6.4；topology.md §4-L2）
-- **平台通道全出站经 Traefik**（方向反转为决策者 2026-09 裁定，issue #3 评论；经 Traefik 为 H-B 定稿 D-5，issue #5）：容器内不再有 runner 监听端口（3000 角色取消，§12.3），portal **不主动访问容器**；`station-agentd` 全出站——`https://station.<base>/api/internal/*`（容器侧 `--add-host station.<base>:<网关IP>`），Traefik 上以 `ipAllowList`（由 `fde_networks` 精确派生，每 `subnet` 一条 `/29` 或 `/28`，topology.md §5.1）限源后回环到 portal `127.0.0.1:8080`（SSE 下行 + POST 上行，§10.3；取舍对比见 [runner-integration.md](runner-integration.md) §11.2；topology.md §4-L3）
-- **LLM 调用**：worker → `https://llm.<base>` → Traefik 按来源子网注入 per-FDE LiteLLM virtual key → 单一 `llm-gateway` service → LiteLLM（默认宿主回环 `127.0.0.1:4100`；topology.md §4-L7）
-- **hosts 注入（创建 FDE 容器时，docker `--add-host` 或等价受控方式）**：容器内解析 `station.<base>` 与 `llm.<base>` 都**不走内网/公网 DNS**，映射到该 FDE 的 bridge 网关 IP（默认池 `10.200.<n>.1`；大 FDE `10.201.<n>.1`）。开发期 `*.localhost` 变通对容器无效，必须同样注入（env.md §0/§1；topology.md §4-L3）
+- **Preview**: Traefik (host) → forwardAuth (`http://127.0.0.1:8080/api/forward-auth`) → straight to the container IP `http://10.200.<n>.2:<port>` (one router+service per allocation, §6.4; topology.md §4-L2)
+- **All platform channels are outbound, through Traefik** (the direction reversal is the decision-maker's 2026-09 ruling, comment on issue #3; going through Traefik is H-B final D-5, issue #5): no runner listens on a port inside the container any more (the 3000 role is dropped, §12.3), and the portal **never accesses the container on its own**; `station-agentd` is entirely outbound — `https://station.<base>/api/internal/*` (container side: `--add-host station.<base>:<gateway IP>`), and on Traefik an `ipAllowList` (derived exactly from `fde_networks`, one `/29` or `/28` per `subnet`, topology.md §5.1) restricts the source before looping back to the portal at `127.0.0.1:8080` (SSE downlink + POST uplink, §10.3; for the trade-off comparison see [runner-integration.md](runner-integration.md) §11.2; topology.md §4-L3)
+- **LLM calls**: worker → `https://llm.<base>` → Traefik injects the per-FDE LiteLLM virtual key by source subnet → a single `llm-gateway` service → LiteLLM (default host loopback `127.0.0.1:4100`; topology.md §4-L7)
+- **hosts injection (when the FDE container is created, via docker `--add-host` or an equivalent controlled way)**: inside the container, resolving `station.<base>` and `llm.<base>` **goes through neither internal nor public DNS**, and both map to that FDE's bridge gateway IP (default pool `10.200.<n>.1`; large FDEs `10.201.<n>.1`). The development-time `*.localhost` workaround is invalid inside containers and must be injected the same way (env.md §0/§1; topology.md §4-L3)
 
 ---
 
-## 6. 访问控制与认证
+## 6. Access control and authentication
 
-### 6.1 「只有本人可见」= 两件事同时成立
+### 6.1 "visible only to its owner" = two things holding at the same time
 
-| 层 | 机制 | 挡住的攻击 |
+| Layer | Mechanism | Attacks it blocks |
 |---|---|---|
-| ① **网络拓扑** | 每 FDE 独立 `/29`；dev 端口不 publish；Traefik 在 host 网络、零接入即可达所有容器（H-B，§5） | 其他 FDE 的容器直连；内网/公网直连宿主机端口 |
-| ② **门口授权** | Traefik forwardAuth：按 token 哈希查 `preview_grants`（预览凭证）解析 `user_id`，再与 hostname 对应 allocation 的 `fde_id` 及 `exposure` 比对（owner 本人或显式 admin 例外，见 portal.md §2.7 第 5 步；**不解析 cookie `sub`**；portal 自身会话校验才查 `login_sessions`，同为哈希口径；细节见 [portal.md](../api/portal.md) §2.7 / [topology.md](topology.md) §5.2） | 同在 VPN 的其他人、会话被钓鱼、链接被转发 |
+| ① **Network topology** | a dedicated `/29` per FDE; dev ports not published; Traefik on the host network reaches every container with zero attachment (H-B, §5) | other FDEs' containers connecting directly; direct connections from the internal network / the public internet to host ports |
+| ② **Front-door authorization** | Traefik forwardAuth: looks up `preview_grants` (the preview grant credentials) by token hash to resolve `user_id`, then compares it against the `fde_id` and the `exposure` of the allocation the hostname maps to (the owner in person or an explicit admin are exceptions, see portal.md §2.7 step 5; **the cookie `sub` is not resolved**; `login_sessions` is consulted only for the portal's own session check, also by hash; details in [portal.md](../api/portal.md) §2.7 / [topology.md](topology.md) §5.2) | other people on the same VPN, a phished session, a forwarded link |
 
-**只有①没②**：任何能连 ingress 的人都能看 → 需求不达成。
-**只有②没①**：一句 `curl 172.x.x.x:4000` 绕过门 → 更糟（有防护的错觉）。
+**① without ②**: anyone who can reach ingress can see it → the requirement is not met.
+**② without ①**: one `curl 172.x.x.x:4000` bypasses the door → worse (the illusion of protection).
 
-> **核心原则：认证放在边缘，应用自身不感知。** dev server 不做任何改造；容器内的 agent 用 `127.0.0.1` 访问自己的服务，完全不受影响。
+> **Core principle: authentication sits at the edge, and the application itself is unaware of it.** The dev server gets no modification at all; the agent inside the container reaches its own services over `127.0.0.1`, completely unaffected.
 
-### 6.2 为什么不用 IP 白名单 / basic auth 作主机制
+### 6.2 Why not IP allowlists / basic auth as the primary mechanism
 
-- **IP allowlist**：VPN 池与 DHCP 会变；**公司出口 NAT 会把所有人塌缩成同一源 IP**（要么宽到人人可看，要么严到自己进不去）；多设备/手机/客户现场失效。→ 正确用法是「整个平台只在 VPN 内网可达」这一层。
-- **basic auth**：浏览器按 host+realm 自动重发凭据（共享浏览器/录屏泄漏面）；每子域弹密码；静态密钥轮换与离职要逐容器改；无法表达分级可见性；无访问审计；不复用 SSO。→ 只作**兜底**（forwardAuth 挂掉时 deny-all）或内部非浏览器客户端使用。
+- **IP allowlist**: VPN pools and DHCP change; **the company's egress NAT collapses everyone into the same source IP** (either loose enough that everyone can see it, or strict enough that you cannot even get in); it fails on multiple devices, phones, customer sites. → the right layer to use it at is "the whole platform is reachable only inside the VPN internal network".
+- **basic auth**: the browser resends credentials automatically per host+realm (a leak surface on shared browsers / screen recordings); a password prompt per subdomain; static key rotation and departures mean editing container by container; it cannot express graded visibility; no access auditing; SSO is not reused. → use it only as **a fallback** (deny-all when forwardAuth is down) or for internal non-browser clients.
 
-### 6.3 域名与 cookie（必踩的两个坑）
+### 6.3 Domains and cookies (the two traps you will certainly hit)
 
-| 坑 | 解法 |
+| Trap | The fix |
 |---|---|
-| **SameSite 打死 iframe**：portal 在 `station.a.com`、预览在 `b.com` → cross-site → iframe 里 cookie 不发送，预览显示登录页 | **把 FDE 页面放在与 portal 同一 registrable domain 下**：portal = `station.<base>`，预览 = `alice-p-4000.fde.<base>`。同 site → `SameSite=Lax` 在 iframe 内正常发送。⚠️ **P1 预览凭证不再是 portal session cookie**：portal 签发一次性 ticket，forwardAuth 换取**预览 host 的 host-only 预览 cookie**（portal session cookie 为 host-only、绝不发到预览域）——同 registrable domain 布局仍保留，是为让「预览 host 自己的 cookie」在 iframe 内为 same-site；细节见 [portal.md](../api/portal.md) §2.5/§2.7/§2.8 |
-| CSP / 缓存 / Referer 泄漏 | `Content-Security-Policy: frame-ancestors https://station.<base>`；`Cache-Control: private, no-store`；`Referrer-Policy: no-referrer` |
+| **SameSite kills the iframe**: the portal is on `station.a.com`, the preview on `b.com` → cross-site → inside the iframe the cookie is not sent, and the preview shows the login page | **Put the FDE pages under the same registrable domain as the portal**: portal = `station.<base>`, preview = `alice-p-4000.fde.<base>`. Same site → `SameSite=Lax` sends normally inside the iframe. ⚠️ **the P1 preview grant credential is no longer the portal session cookie**: the portal issues a one-time ticket, and forwardAuth exchanges it for **a host-only preview cookie on the preview host** (the portal session cookie is host-only and is never sent to the preview domain) — the same registrable domain layout is kept so that "the preview host's own cookie" is same-site inside the iframe; details in [portal.md](../api/portal.md) §2.5/§2.7/§2.8 |
+| CSP / caching / Referer leaks | `Content-Security-Policy: frame-ancestors https://station.<base>`; `Cache-Control: private, no-store`; `Referrer-Policy: no-referrer` |
 
-### 6.4 Traefik 骨架（H-B，决策者 2026-09 定稿，issue #5）
+### 6.4 Traefik skeleton (H-B, decision-maker 2026-09 final, issue #5)
 
 ```yaml
-# ===== 静态配置（traefik.yml / CLI args）=====
-# Traefik 跑 host 网络，独占 80/443，管理面全关
-api: false   # --api=false：FDE 能访问 Traefik，开着 dashboard/API 就是跳板（topology.md §6 第 1 条）
+# ===== static configuration (traefik.yml / CLI args) =====
+# Traefik runs on the host network, exclusively owns 80/443, admin fully off
+api: false   # --api=false: FDE can reach Traefik, so leaving dashboard/API on makes it a jump host (topology.md §6 item 1)
 entryPoints:
   websecure:
     address: ":443"
     http:
-      # 实测结论：aliasHeadersStrategy 必须挂在 entryPoints.websecure.http 下——
-      # 写成 entryPoints.websecure.aliasHeadersStrategy 会让 Traefik 直接启动失败（schema 校验报错）。
-      aliasHeadersStrategy: delete   # 防头别名伪造：X_FDE_Identity 之类别名头可绕过注入，
-                                     # Traefik 自身启动即告警（实测，topology.md §10 证据 9）
-      # public entryPoint 不信任 forwarded headers：不配 forwardedHeaders.insecure，
-      # 来源判定一律用 request remote address（见动态配置与下方「安全前提」注）。
+      # Measured conclusion: aliasHeadersStrategy must be placed under entryPoints.websecure.http --
+      # Writing it as entryPoints.websecure.aliasHeadersStrategy makes Traefik fail to start outright (schema validation error).
+      aliasHeadersStrategy: delete   # Prevent header-alias spoofing: alias headers such as X_FDE_Identity can bypass injection,
+                                     # Traefik itself warns at startup (measured, topology.md §10 evidence 9)
+      # the public entryPoint does not trust forwarded headers: do not configure forwardedHeaders.insecure,
+      # source determination always uses the request remote address (see the dynamic config and the "security premise" note below).
 ```
 
 ```yaml
-# ===== 动态配置（portal 经 reconciler 写 file provider，与 DB port_allocations / route outbox 同源）=====
+# ===== dynamic configuration (portal writes file provider via reconciler, same source as DB port_allocations / route outbox) =====
 http:
   routers:
-    # portal（登录/项目/对话/SSE 的浏览器入口）
+    # portal (browser ingress for login/projects/chat/SSE)
     portal:
       rule: "Host(`station.<base>`)"
       entryPoints: [websecure]
       priority: 100
       service: portal
-    # internal API：挂在 station.<base> 链上 + 来源白名单（H-B 定稿 D-5）。
-    # priority 必须 > portal，否则同 Host 下 portal 路由可能先命中、绕过 internal 的 ipAllowList。
+    # internal API: mounted on the station.<base> chain + source allowlist (H-B final D-5).
+    # priority must be > portal, otherwise under the same Host the portal route may match first and bypass internal's ipAllowList.
     internal:
       rule: "Host(`station.<base>`) && PathPrefix(`/api/internal`)"
       entryPoints: [websecure]
       priority: 200
       middlewares: [internal-allow]
       service: portal
-    # 预览：每 allocation 一条 router + 一条 service（Host 精确匹配，各自独立 priority）。
-    # 否决原「单条 HostRegexp + service: fde-dynamic」的「零 per-port 配置」方案——
-    # 单 service 无法表达 per-allocation 的后端地址与生命周期（issue #9，topology.md §5）
+    # preview: one router + one service per allocation (exact Host match, each with its own priority).
+    # Rejected the original "single HostRegexp + service: fde-dynamic" "zero per-port config" plan --
+    # a single service cannot express per-allocation backend addresses and lifecycle (issue #9, topology.md §5)
     fde-alice-p-4000:
       rule: "Host(`alice-p-4000.fde.<base>`)"
       entryPoints: [websecure]
       priority: 200
       middlewares: [fde-auth, strip-cookie]
       service: fde-alice-p-4000
-    # LLM 注入：每 FDE 一条 router + 一条 headers middleware（各自独立 priority）；
-    # 身份来自网络来源（ClientIP），非自报；禁止写无 ClientIP 条件的兜底路由（无匹配 404 = 默认拒绝）
-    # （issue #117 phase 2：按 fde_llm_bindings 逐 binding 注入 LiteLLM virtual key；
-    #  所有 FDE 共用 llm-gateway service；无 binding 不生成 LLM 路由 = fail-closed；
-    #  本段实际发布在独立文件 llm-routes.yml，mode 600）
+    # LLM injection: one router + one headers middleware per FDE (each with its own priority);
+    # identity comes from network source (ClientIP), not self-reported; forbidden to write a fallback route without a ClientIP condition (no match 404 = default deny)
+    # (issue #117 phase 2: inject LiteLLM virtual key per binding by fde_llm_bindings;
+    #  all FDEs share the llm-gateway service; no binding generates no LLM route = fail-closed;
+    #  this segment is actually published in a separate file llm-routes.yml, mode 600)
     llm-alice:
       rule: "Host(`llm.<base>`) && ClientIP(`10.200.1.0/29`)"
       entryPoints: [websecure]
       priority: 200
       middlewares: [llm-key-alice]
       service: llm-gateway
-    # 大 FDE（/28）示例：rule: "Host(`llm.<base>`) && ClientIP(`10.201.7.0/28`)"（subnet 由 fde_networks 派生，topology.md §5.1）
+    # Large FDE (/28) example: rule: "Host(`llm.<base>`) && ClientIP(`10.201.7.0/28`)" (subnet derived from fde_networks, topology.md §5.1)
   middlewares:
     fde-auth:
       forwardAuth:
-        address: "http://127.0.0.1:8080/api/forward-auth"   # Traefik 在 host、portal 发布在回环，不再走容器网络寻址
-        authRequestHeaders: [X-Forwarded-Host, X-Forwarded-Uri, X-Forwarded-Method, X-Forwarded-Proto, Cookie, Origin, Access-Control-Request-Method, Accept-Language]   # #241：Origin/ACRM 必须进白名单，否则 portal 无法识别预检、也无法回显 ACAO（白名单外的头一律丢弃）；#1031：Accept-Language 进白名单，否则预览 host 的 deny 文案（未分配域名/票无效/已释放…）无法按读者语言出——没设过 locale cookie 的用户会恒落回中文
+        address: "http://127.0.0.1:8080/api/forward-auth"   # Traefik is on the host, portal is published on loopback, no longer addressed over the container network
+        authRequestHeaders: [X-Forwarded-Host, X-Forwarded-Uri, X-Forwarded-Method, X-Forwarded-Proto, Cookie, Origin, Access-Control-Request-Method, Accept-Language]   # #241: Origin/ACRM must be in the allowlist, otherwise portal can neither recognize preflight nor echo ACAO (headers outside the allowlist are all dropped); #1031: Accept-Language in the allowlist, otherwise the preview host's deny text (domain unassigned / ticket invalid / released...) cannot render in the reader's language -- users who never set a locale cookie always fall back to Chinese
         authResponseHeaders: [X-Auth-User]
     strip-cookie:
       headers:
         customRequestHeaders:
-          Cookie: ""   # 放行后删除 Cookie：预览 cookie 只到 forwardAuth、绝不透传上游（B2 实测验证）
+          Cookie: ""   # after allow, delete Cookie: preview cookie reaches only forwardAuth, never passed through to upstream (B2 measured verification)
     internal-allow:
       ipAllowList:
-        # 从 fde_networks 精确派生：state ∈ {allocated,active} 的每个 subnet 一条（topology.md §5.1）。
-        # 示例（若 fde_networks 现有 10.200.1.0/29 与 10.201.7.0/28 两块）：
+        # derived precisely from fde_networks: one entry per subnet whose state in {allocated,active} (topology.md §5.1).
+        # example (if fde_networks currently has the two blocks 10.200.1.0/29 and 10.201.7.0/28):
         sourceRange: ["10.200.1.0/29", "10.201.7.0/28"]
-        # ⚠️ 池范围 ≠ 放行范围：10.200.0.0/16 / 10.201.0.0/16 仅是取值池，禁止直接写入 sourceRange
-        # 不配置 ipStrategy.depth / ipStrategy.excludedIPs：默认按 request remote address 判定（不读 X-Forwarded-For）
+        # ⚠️ pool range ≠ allowed range: 10.200.0.0/16 / 10.201.0.0/16 are only value pools, forbidden to write directly into sourceRange
+        # do not configure ipStrategy.depth / ipStrategy.excludedIPs: default to judging by request remote address (does not read X-Forwarded-For)
     llm-key-alice:
       headers:
-        customRequestHeaders:                 # 覆盖容器自带的任何 Authorization（实测可覆盖伪造头）
-          Authorization: "Bearer <alice binding 的真实上游 api_key>"   # 2026-09-20 修订（issue #38）：不再有平台虚拟 key / X-FDE-Identity
+        customRequestHeaders:                 # override any Authorization shipped with the container (measured: forged headers can be overridden)
+          Authorization: "Bearer <the real upstream api_key of the alice binding>"   # 2026-09-20 revision (issue #38): there is no longer a platform virtual key / X-FDE-Identity
   services:
     portal:
       loadBalancer:
         servers: [{ url: "http://127.0.0.1:8080" }]
     fde-alice-4000:
       loadBalancer:
-        servers: [{ url: "http://10.200.1.2:4000" }]   # 容器 IP；重建漂移由 reconciler 重写（H-B 唯一技术债，topology.md §4-L8/§8）
-    llm-provider-<id 前 8 位>:
+        servers: [{ url: "http://10.200.1.2:4000" }]   # container IP; drift on rebuild is rewritten by reconciler (H-B's only tech debt, topology.md §4-L8/§8)
+    llm-provider-<first 8 chars of id>:
       loadBalancer:
-        servers: [{ url: "<llm_providers.base_url，如 http://127.0.0.1:4000>" }]   # 2026-09-20 修订（issue #38）：per-provider 上游直发，不再共享 llm-hub
-        # responseForwarding.flushInterval 必须调小（≤100ms），否则 token 流被缓冲成整段（topology.md §6 第 5 条）
+        servers: [{ url: "<llm_providers.base_url, e.g. http://127.0.0.1:4000>" }]   # 2026-09-20 revision (issue #38): send directly to per-provider upstream, no longer share llm-hub
+        # responseForwarding.flushInterval must be set small (≤100ms), otherwise the token stream is buffered into one chunk (topology.md §6 item 5)
 ```
 
-> **预览链路 Cookie 边界（B2，已用 `traefik:v3` + `traefik/whoami` 实跑验证）**：`fde-auth` 的 `authRequestHeaders` 是**最小 allowlist**——forwardAuth 只收到 `X-Forwarded-*`（Host/Uri/Method/Proto）与 `Cookie`（预览凭证 `__Host-fde_preview`；portal session cookie 为 host-only、到不了预览 host）。放行后 `strip-cookie` 中间件**删除 `Cookie`**，保证预览上游（dev server）收到的请求头里**没有 `Cookie`**（whoami 回显：上游无 `Cookie` 头）。**方法覆盖（#263 复测补实，2026-10-13）**：剥除对 **GET/POST/PUT/PATCH/DELETE 全方法一致**（同版本 `traefik:v3.7.13` 干净试验台 + 现网 echo 双方法复测），B2 承诺成立；曾疑似的「只对读方法生效」不可复现，已证伪关单。应用自己的会话凭证因此**不得依赖 Cookie**，要走 `Authorization: Bearer`（告知面见 `~/AGENTS.md` 预览访问节第 7 条 / #262）。**302 阶段**：forwardAuth 返回 `302 + Set-Cookie + Location` 时，Traefik 把该响应**原样透传给浏览器**（不剥离 `Set-Cookie`、不缓存）；`Location` 必须用**绝对 URL**（portal §2.7 第 6 步已如此，相对路径会被 Traefik 改写成相对 forwardAuth 地址）。
+> **Preview-link Cookie boundary (B2, already verified by a real run with `traefik:v3` + `traefik/whoami`)**: `fde-auth`'s `authRequestHeaders` is a **minimal allowlist** -- forwardAuth receives only `X-Forwarded-*` (Host/Uri/Method/Proto) and `Cookie` (the preview credential `__Host-fde_preview`; the portal session cookie is host-only and cannot reach the preview host). After allowlisting, the `strip-cookie` middleware **deletes `Cookie`**, ensuring the request headers the preview upstream (dev server) receives have **no `Cookie`** (whoami echo: upstream has no `Cookie` header). **Method coverage (#263 re-tested and confirmed, 2026-10-13)**: stripping is **consistent across GET/POST/PUT/PATCH/DELETE** (same-version `traefik:v3.7.13` clean testbed + live echo two-method re-test), the B2 promise holds; the once-suspected "only effective for read methods" is not reproducible and has been falsified and closed. The app's own session credentials therefore **must not rely on Cookie**, but go through `Authorization: Bearer` (for the notice see `~/AGENTS.md` preview-access section item 7 / #262). **The 302 stage**: when forwardAuth returns `302 + Set-Cookie + Location`, Traefik **passes that response through to the browser verbatim** (does not strip `Set-Cookie`, does not cache); `Location` must be an **absolute URL** (portal §2.7 step 6 already does this; a relative path would be rewritten by Traefik into a path relative to the forwardAuth address).
 
-> **预检与 deny 的 CORS（#241，2026-10-11 在 `traefik:v3.7.13` 真机实测）**：① **预检免鉴权在 portal 完成**（不在边缘加 `cors`/`headers` 中间件）：上游 dev server 自己已回 `Access-Control-Allow-Origin`，Traefik 的 CORS 中间件在反向代理**之前**写头、`ReverseProxy` 对后端响应是 **`Add` 而非 `Set`**，叠加后客户端会收到两个 `Access-Control-Allow-Origin` → 浏览器报「contains multiple values」而打断本已正常的带凭据请求。预检被 portal 判为放行后，Traefik 将 `OPTIONS` 原样转发给上游，由应用自己回 `Access-Control-Allow-*`（实测 204 + 全套头）。② **deny 分支的响应头会被 Traefik 透给客户端**：auth 子响应返回 `403` 时，客户端收到的状态码、响应体与**自定义响应头**均为 portal 所发（实测 `Access-Control-Allow-Origin`/`-Allow-Credentials`/`Vary` 均出现；`Connection`/`Keep-Alive` 这类逐跳头会被丢掉）。因此 ACAO 回显只需在 portal 的 deny 分支做（详 portal.md §2.7）。
+> **Preflight and deny CORS (#241, measured on real hardware with `traefik:v3.7.13` on 2026-10-11)**: ① **preflight is allowed without auth at portal** (no `cors`/`headers` middleware added at the edge): the upstream dev server already returns `Access-Control-Allow-Origin` itself; Traefik's CORS middleware writes headers **before** the reverse proxy, and `ReverseProxy` does **`Add` rather than `Set`** on the backend response, so stacked the client receives two `Access-Control-Allow-Origin` → the browser reports "contains multiple values" and breaks an otherwise-healthy credentialed request. After the preflight is judged allowed by portal, Traefik forwards `OPTIONS` verbatim to the upstream, and the app returns `Access-Control-Allow-*` itself (measured 204 + full set of headers). ② **the deny branch's response headers are passed through by Traefik to the client**: when the auth sub-response returns `403`, the status code, response body, and **custom response headers** the client receives are all sent by portal (measured: `Access-Control-Allow-Origin`/`-Allow-Credentials`/`Vary` all appear; per-hop headers like `Connection`/`Keep-Alive` are dropped). So echoing ACAO only needs to be done in portal's deny branch (see portal.md §2.7).
 
-portal 的 `/api/forward-auth` 逻辑：**解析 `X-Forwarded-Host` → 精确查 `port_allocations.hostname` → 按 token 哈希查 `preview_grants`（一次性 ticket / host-only 预览 cookie；portal 自身会话才查 `login_sessions`）→ 按 `exposure` 授权**（**不解析 session cookie 的 `sub`**）。端口/槽位白名单、审计日志都在这里做；执行顺序与失败语义见 [portal.md](../api/portal.md) §2.7 与 [topology.md](topology.md) §5.2，此处不重复定义。
+portal's `/api/forward-auth` logic: **parse `X-Forwarded-Host` → look up `port_allocations.hostname` exactly → look up `preview_grants` by token hash (one-time ticket / host-only preview cookie; only portal's own session looks up `login_sessions`) → authorize by `exposure`** (**does not parse the session cookie's `sub`**). Port/slot allowlisting and audit logging all happen here; for execution order and failure semantics see [portal.md](../api/portal.md) §2.7 and [topology.md](topology.md) §5.2, not redefined here.
 
-**管理台入口已落实（#450 / feat-261105-01，2026-11-05）**：管理面不再只是「同一个 host 上多几个
-`/api/admin/*` 端点」，而是**独立入口 + 独立 host**——entrypoint `adminsecure`（端口 9443，静态配置里写死）
-+ host `admin.<伞域>`（`ADMIN_PUBLIC_HOST` 可覆盖）。该入口只挂三条 router（管理 API `/api/admin/*`、
-登录相关 `/api/auth/*` + `/api/me`、SPA catch-all），全部带 `tls: {}`（证书来自 `dynamic/tls.yml` 装载面）；
-用户入口用更高优先级（300）的 deny 路由把 `/api/admin/*` 挡成 `404`，管理台入口则用显式排除规则把
-白名单以外的 `/api/*` 同样挡成 `404`。**预览路由仍只挂用户入口**（管理台 host 够不到别人的预览）。
-能力边界因此由「host × entrypoint 的交集」决定，与页面在哪个 origin 渲染无关（hash 路由不改）。
-细节与真机验证矩阵见 [`../deploy/edge-routing.md`](../deploy/edge-routing.md)。
+**The admin console entry is in place (#450 / feat-261105-01, 2026-11-05)**: the admin plane is no longer just "a few more
+`/api/admin/*` endpoints on the same host", but a separate entrypoint + separate host** -- entrypoint `adminsecure` (port 9443, hardcoded in the static config)
++ host `admin.<umbrella domain>` (overridable by `ADMIN_PUBLIC_HOST`). This entrypoint mounts only three routers (admin API `/api/admin/*`,
+auth-related `/api/auth/*` + `/api/me`, SPA catch-all), all with `tls: {}` (certs loaded from `dynamic/tls.yml`);
+The user entrypoint uses a higher-priority (300) deny route to block `/api/admin/*` as `404`, while the admin entrypoint uses explicit exclusion rules to block
+non-allowlisted `/api/*` as `404` too. **Preview routes still mount only on the user entrypoint** (the admin host cannot reach others' previews).
+Capability boundaries are therefore decided by the intersection of "host x entrypoint", independent of which origin the page renders in (hash routing unchanged).
+For details and the real-machine verification matrix, see [`../deploy/edge-routing.md`](../deploy/edge-routing.md).
 
-**管理台导航是左侧分组侧栏（issue #818）**：顶栏只留「我是谁 / 我怎么出去」（标题 · 身份 ·
-语言 · 登出），15 项栏目全部下沉到侧栏的 **6 个组**（用户与工位 / 模型与能力 / 平台接入 / 平台配置 /
-运行观察 / 宏）+ 底部固定一项「关于」（不分组：它不帮人做决定）。侧栏与正文是**两个独立滚动面**，
-窄屏（< 900px）自动收成 44px 图标轨，全词提示靠 CSS 的 `:focus-within` / `:focus-visible` 出（键盘可达，
-不做汉堡抽屉）。**展开策略**：默认只展开当前路由所在组，导航时强制展开目标组（刚点进去的组收起着 =
-看不见自己在哪）；「跳到…」过滤态下所有组强制展开，清空即恢复。展开态存浏览器 `localStorage`，键
-`admin.nav.expanded`（值 = 组 id 数组）——**它是「这台浏览器今天想看哪几组」，不是账号属性，故不进 DB**。
-组名是新的 i18n 键 `admin.navGroup.*`（`admin.tabs.*` 那 15 项的名字与路由一个字没改）。
-**组图标是自维护内联 SVG**（不引图标库）：几何在 `portal/frontend/src/lib/icons.ts`，渲染只走
-`components/AppIcon.vue`；取不到键 ⇒ 空 `<svg>` 不抛（少一个装饰，而不是整块导航没了）。
-新增图标的流程与「什么时候才值得换成图标库」的触发条件写在该文件头注释里（后续 #817 复用同一套规矩）。
+**Admin console nav is a grouped left sidebar (issue #818)**: the top bar keeps only "who am I / how do I get out" (title / identity /
+language / logout), all 15 sections sink into the sidebar's **6 groups** (Users & workspaces / Models & capabilities / Platform access / Platform config /
+Runtime observability / Macros) + one pinned item "About" at the bottom (no group: it doesn't help anyone decide). The sidebar and the content are **two independent scroll surfaces**,
+narrow screens (< 900px) auto-collapse into a 44px icon rail, full-word tooltips come from CSS `:focus-within` / `:focus-visible` (keyboard-accessible,
+no hamburger drawer). **Expansion policy**: by default only the group of the current route is expanded, navigating forces the target group expanded (the group you just clicked into staying collapsed =
+you can't see where you are); under the "Jump to..." filter state all groups are force-expanded, clearing restores it. Expansion state is stored in the browser `localStorage`, key
+`admin.nav.expanded` (value = array of group ids) -- **it is "which groups this browser wants to see today", not an account attribute, so it does not go into the DB**.
+Group names are new i18n keys `admin.navGroup.*` (the names and routes of those 15 items in `admin.tabs.*` are not changed by a single character).
+**Group icons are self-maintained inline SVG** (no icon library imported): the geometry is in `portal/frontend/src/lib/icons.ts`, rendering goes only through
+`components/AppIcon.vue`; a missing key ⇒ an empty `<svg>` is returned and it does not throw (one decoration missing, not the whole navigation gone).
+The procedure for adding an icon and the trigger condition for "when it's worth switching to an icon library" are written in that file's header comment (later #817 reuses the same rules).
 
-**路由由 portal 生成、经 reconciler 幂等发布到 Traefik file provider，与 DB 的端口分配表同源**（DB 事务写 `port_allocations` + route outbox/revision，§8.1）——不允许手工改，也不允许 FDE 容器打 label 自注册（「路由表里没有 = 不可达」「FDE 不能自注册路由」这两条性质必须成立）。动态配置文件含全部虚拟 key，宿主文件权限 **600**，仅 portal 可写、Traefik 只读（topology.md §6 第 8 条）。
+**Routes are generated by portal and idempotently published to the Traefik file provider via reconciler, same source as the DB port allocation table** (DB transaction writes `port_allocations` + route outbox/revision, §8.1) -- manual edits are not allowed, nor are FDE containers allowed to self-register via labels (the two properties "not in the route table = unreachable" and "FDE cannot self-register routes" must hold). The dynamic config file contains all virtual keys, host file permission **600**, writable only by portal and read-only for Traefik (topology.md §6 item 8).
 
-> **LLM 网关凭据入口收紧（H-B）**：LLM 网关数据面只接受 Traefik 经 `fde-<name>-llm` router 注入的 `Authorization` 头；网关须显式**拒绝**其它凭据输入通道（`X-API-Key`、HTTP Basic、cookie、query token）——否则容器可绕过「来源子网 → 身份」判定直接出示凭据（topology.md §4-L7）。
+> **LLM gateway credential entry tightened (H-B)**: the LLM gateway data plane accepts only the `Authorization` header injected by Traefik via the `fde-<name>-llm` router; the gateway must explicitly **reject** other credential input channels (`X-API-Key`, HTTP Basic, cookie, query token) — otherwise a container can bypass the "source subnet → identity" determination and present credentials directly (topology.md §4-L7).
 
-> **安全前提（ipAllowList / ClientIP 均按 request remote address 判定，不读 `X-Forwarded-For`）**：容器**直达宿主 Traefik（host:443）、中间无任何代理**，是「来源子网 = 身份」成立的前提。作为配置约束写死：public entryPoint 不配 `forwardedHeaders.insecure`；`ipAllowList` / `ClientIP` 不配基于 XFF 的 `ipStrategy`（`depth` / `excludedIPs`）。**验收项**：伪造/重复 `X-Forwarded-For` 头不得影响来源判定（topology.md §10 证据 8 的反向断言）。
+> **Security premise (ipAllowList / ClientIP both judge by request remote address, does not read `X-Forwarded-For`)**: containers go **directly to the host Traefik (host:443), with no proxy in between**, which is the premise for "source subnet = identity" to hold. Written as a config constraint: the public entryPoint does not configure `forwardedHeaders.insecure`; `ipAllowList` / `ClientIP` do not configure an XFF-based `ipStrategy` (`depth` / `excludedIPs`). **Acceptance item**: forged/duplicated `X-Forwarded-For` headers must not affect source determination (the reverse assertion of topology.md §10 evidence 8).
 
-### 6.5 访问分级（沿用 Codespaces 词汇）
+### 6.5 Access tiers (reusing the Codespaces vocabulary)
 
-| 级别 | 含义 |
+| Tier | Meaning |
 |---|---|
-| `private`（默认） | 仅 owner 可访问（owner 预览凭证，或显式 admin 例外——判定主体为预览凭证非 session，见 portal.md §2.7 第 5 步） |
-| `org-visible` | 认证同事可见（需要时再开）——**未启用**：写侧无入口（见下方口径注） |
-| `public` | token 链接 / 真公开（**默认不给**）——**未启用**：同上 |
+| `private` (default) | Only the owner can access (the owner's preview grant credential, or an explicit admin exception — the deciding subject is the preview grant credential, not the session; see portal.md §2.7 step 5) |
+| `org-visible` | Visible to authenticated colleagues (opened only when needed) — **not enabled**: the write side has no entry (see the stance note below) |
+| `public` | token link / truly public (**not granted by default**) — **not enabled**: same as above |
 
-> ⚠ **交付口径（#250 裁决，2026-10-11）**：本表的三档是**词汇表的完整集**，被交付的只有 `private`。
-> 全仓唯一写点 = 开户时写死 `private`（`portal/src/portalloc.js:101`），**无 UPDATE**（真机 20 条活 allocation 全 `private`）。
-> 理由（决策者）：**预览不对外分享**——测试环境一旦被长期开放，就会被当成生产环境；人对人临时分享走 §2.8 一次性 ticket。
-> 另：访问控制挡得住「访问」，**挡不住「误认」**——外来者唯一看得见的标记是域名（现 `*.fde.erix.vip:8090` 看起来像真站）；
-> 若要对外标示测试性质（候选：`*.lab.erix.vip` 一类伞域），那是**对外品牌决策**，需同时改 Traefik host 与 cookie domain，**未决**。
+> ⚠ **Delivery stance (#250 ruling, 2026-10-11)**: the three tiers in this table are **the complete set of the vocabulary**; what is actually delivered is only `private`.
+> The only write point in the whole repo = `private` hardcoded at account creation (`portal/src/portalloc.js:101`), **no UPDATE** (on a real host all 20 live allocations are `private`).
+> Rationale (the decision-maker): **previews are not shared externally** — once a test environment is left open long-term, it comes to be treated as production; ad-hoc person-to-person sharing goes through the §2.8 one-time ticket.
+> Also: access control blocks "access" but **cannot block "misidentification"** — the only marker an outsider can see is the domain (the current `*.fde.erix.vip:8090` looks like the real site);
+> If we want to signal the test nature externally (candidates: an umbrella domain such as `*.lab.erix.vip`), that is **an external branding decision**, requiring changes to both the Traefik host and the cookie domain; **unresolved**.
 
 ---
 
-## 7. 账号生命周期
+## 7. Account lifecycle
 
-### 7.1 双通道认证
+### 7.1 Dual-channel authentication
 
-| | FDE 日常 | 本地 admin |
+| | FDE day-to-day | Local admin |
 |---|---|---|
-| 来源 | OIDC（JIT provisioning：首次登录按 email 建档；**role 不由 claim 决定**） | portal 本地表 |
-| 凭据 | 公司 SSO | 口令哈希 + **强制 TOTP**（目标 argon2id；P1 骨架暂用 `crypto.scrypt`，迁移项见 portal.md §2.9.4） |
-| 数量 | N | 1~2 个（写进值班文档） |
-| 用途 | 日常 | break-glass、初始 bootstrap（第一个 admin 只能本地建） |
-| 审计 | 常规 | **每次登录/操作强制审计 + 告警**（本地账号登录本身即异常信号） |
+| Source | OIDC (JIT provisioning: on first login the record is provisioned by email; **role is not decided by claims**) | portal local tables |
+| Credential | Company SSO | Password hash + **mandatory TOTP** (target argon2id; the P1 skeleton temporarily uses `crypto.scrypt`, migration item in portal.md §2.9.4) |
+| Count | N | 1~2 (written into the on-call document) |
+| Purpose | Day-to-day | break-glass, initial bootstrap (the first admin can only be created locally) |
+| Audit | Routine | **mandatory audit + alert on every login/operation** (a local-account login is itself an anomaly signal) |
 
-**`role` 由平台本地指派**（管理台 / `bootstrap-admin`），IdP 的 group claim **不参与授权**（裁决 `2026-11-30`）：
-SSO 只回答「你是谁」（按 email JIT 建档），「你能做什么」只在 portal 本地表里决定。
-⇒ OIDC 接入**不依赖** group claim 名称，只需要 issuer + client 注册；管理台的角色下拉是本项目的授权入口，不是待删除的临时件。
+**`role` is assigned locally by the platform** (admin console / `bootstrap-admin`); the IdP's group claims **do not participate in authorization** (ruling `2026-11-30`):
+SSO only answers "who you are" (record provisioned via JIT by email); "what you may do" is decided only in the portal's local tables.
+⇒ OIDC onboarding does **not depend** on group claim names, it only needs issuer + client registration; the admin console's role dropdown is this project's authorization entry, not a temporary piece waiting to be deleted.
 
-两条**身份护栏**（issue #648）：
-- **最后一名 active admin 不会死于一次 PATCH**：把某账号的 `role` 改成非 `admin` 或把 `status` 改成 `disabled`，只要改完之后库里不再存在 active admin ⇒ `409 last_admin`。判据按**目标账号**判、与 actor 是不是 admin 无关；**但 `actor` 就是目标本身（自降级/自停用）时不可用确认位豁免**——降完再没人能把自己升回管理台，所以 `confirm_last_admin: true` 也照样拦（`details.field` 指真正在改的那一格）。只有**另一名** admin 处置最后一名 active admin 时，才靠 `confirm_last_admin: true` 放行并另落一行审计。契约见 portal.md §`PATCH /api/admin/users/:id`。表格里的「数量 1~2 个」靠它兜住：break-glass 账号不致于在误点后彻底没人能进管理台。
-  - **同一不变量也覆盖三条自动写路径（issue #1001）**：`git-credential.js`（`updateAssignedAccount` 撤销凭据 active→awaiting_credential）、`provisioner.js`（`onboardFde` 对齐 git 状态 active→awaiting_credential）、`offboarding.js`（§7.3 的 `disable-user` 步置 `disabled`）同样会把人移出 active admin 集合；三条已接入与管理台 PATCH/DELETE **同一把** advisory 锁 + 同一条 `UPDATE ... WHERE` 护栏（绝不另起新锁键），**取锁次序也与管理台同序**（先取目标行 `... FOR UPDATE`、再取 `pg_advisory_xact_lock`，否则两边方向相反会互等成环），命中时以 `last_admin` 抛出 ⇒ **`409`**（`git-credential` 那条经 `DELETE /api/admin/fdes/:name/git-credential?host=…` 直接回 409；`provision` 那条由 `http.js` 的 catch 专支映射成 409，不会被扫成 `500 provision_failed`；`disable-user` 那条是后台步机，只把该步置 `failed`）。**被拒后的状态**：`users.status` 一定不变（护栏 UPDATE 同事务回滚）；凭据删除已把预判提到文件/审计之前 ⇒ 被拒时两者都不动；但 `onboardFde` 更早的步骤（网络分配、`containers` 行）**可能已提交**——那是任何 onboardFde 失败都有的既有形状，重试由对账循环收敛，不是「什么都没变」。详见 portal.md §`PATCH /api/admin/users/:id`。
-- **没工位的人不停在工作台**：工作台准入闸只看「有没有工位」（`!fde_name`，与 `role` 无关）——`role='fde'` 但 `fde_name` 为空的人（#648 的第 ④ 类）在工作台上每趟 API 都是服务端报错（`/api/dirs` 的 500 `internal` 与 `/api/sessions` 的 `validation_failed`），所以他像无工位管理员一样被改写去管理台；而「既有工位又是管理员」的人照旧进得了工作台。
+Two **identity guardrails** (issue #648):
+- **The last active admin cannot be killed by a single PATCH**: changing some account's `role` to a non-`admin` value, or its `status` to `disabled`, whenever the result leaves no active admin in the database ⇒ `409 last_admin`. The test is judged on the **target account**, regardless of whether the actor is an admin; **but when `actor` is the target itself (self-demotion / self-disable) the confirmation flag cannot exempt it** — once demoted, nobody could promote that person back into the admin console, so `confirm_last_admin: true` is blocked all the same (`details.field` points at the cell actually being changed). Only when **another** admin handles the last active admin does `confirm_last_admin: true` let it through, and an extra audit line is recorded. The contract is in portal.md §`PATCH /api/admin/users/:id`. The "count 1~2" row of the table above is held up by this: break-glass accounts are not left with nobody able to enter the admin console at all after a misclick.
+  - **The same invariant also covers the three automatic write paths (issue #1001)**: `git-credential.js` (`updateAssignedAccount` revoking a credential, active→awaiting_credential), `provisioner.js` (`onboardFde` aligning with git state, active→awaiting_credential) and `offboarding.js` (the `disable-user` step of §7.3 setting `disabled`) can equally move a person out of the active-admin set; all three have been wired to the **same** advisory lock as the admin console's PATCH/DELETE + the same `UPDATE ... WHERE` guardrail (never introducing a separate new lock key), **and they take locks in the same order as the admin console** (first take the target row with `... FOR UPDATE`, then `pg_advisory_xact_lock`, otherwise the two opposite directions would wait on each other into a cycle), and on a hit they throw `last_admin` ⇒ **`409`** (the `git-credential` one answers 409 directly via `DELETE /api/admin/fdes/:name/git-credential?host=…`; the `provision` one is mapped to 409 by a dedicated catch branch in `http.js`, so it is not swept into `500 provision_failed`; the `disable-user` one is a background step machine that only marks that step `failed`). **State after rejection**: `users.status` definitely does not change (the guardrail UPDATE rolls back in the same transaction); credential deletion has already hoisted the pre-check ahead of the file/audit writes ⇒ so on rejection neither is touched; but `onboardFde`'s earlier steps (network allocation, the `containers` row) **may already be committed** — that is the pre-existing shape shared by any onboardFde failure, retried to convergence by the reconciliation loop, it is not "nothing changed". Details in portal.md §`PATCH /api/admin/users/:id`.
+- **Someone without a workspace is not left parked in the workbench**: the workbench admission gate only looks at "is there a workspace" (`!fde_name`, independent of `role`) — a person with `role='fde'` but an empty `fde_name` (the ④ class of #648) gets a server-side error on every API call in the workbench (the 500 `internal` from `/api/dirs` and the `validation_failed` from `/api/sessions`), so they are rewritten to the admin console just like an admin without a workspace; whereas someone who has both a workspace and admin rights still gets into the workbench as before.
 
-### 7.2 onboarding = 一个 workflow（5 步）
+### 7.2 onboarding = one workflow (5 steps)
 
-1. 建 user 记录（角色来自 claim）
-2. **分配子网（IPAM）→ 建 `fde-<name>` 网络 → 起容器**（H-B 定稿 D-1/D-10，issue #5）：portal 查 `fde_networks` 推荐下一块空闲 `/29`（管理员可改），`docker network create --subnet` 显式创建；容器**只接自己这条网络**（不再有 `control` 接入），bind mount 用户空间
-3. **预分配一整段预览域名 + 同事务触发派生链**（issue #240 引入、issue #246 交付①把端口来源换成全局号池；决策者 2026-10-11 裁决）：`portal/src/portalloc.js` 的 `ensureFdePreviewPorts` 在**一个 DB 事务**里写 `port_allocations` **一整块 10 行**（`scope='fde'`、端口 = **全局号池 `22000–29999` 里最小的未占用对齐块**（#246；旧实现写死 `4000–4009`）、`role='spare'`、`exposure='private'`、`state='allocated'`，口径），并在**同一事务**内入队 route outbox/revision + materialize revision ⇒ reconciler **幂等发布** Traefik 路由、materializer 重写 `~/.erix/ports.json`，两条派生链都不需要人工触发（PG 事务无法含文件写入，故仍是「事务写 desired state + outbox」、由 reconciler 异步落盘，§8.1；历史上 `port_allocations` 从没被产品代码写过，手工插完之后路由与 `ports.json` 一律不动——这正是 #240 要消灭的动作）。幂等判据 = 既有部分唯一索引 `port_allocations_live_port_key (fde_id, port) WHERE state <> 'released'` + `ON CONFLICT DO NOTHING`（**与 #246 的全局索引并存**：同 FDE 重跑零插入，跳 FDE 撞号则整笔回滚并报 `preview_port_block_taken`）⇒ 重跑 `cli.js provision-fde` 只补缺口、已齐备则零插入零入队，输出行带 `block=<起>-<止>`
-4. **物化用户空间文件（bind mount）**：portal 直写宿主 `/srv/erix/users/<fde>/`（H-B 定稿 D-6，issue #7，无需任何入站网络；原「落容器内文件需容器网络可达」类表述随之作废）——含 `AGENTS.md`、`~/.erix/config.json`、项目 `.erix/ports.json`、模板与 `manifest.json`。**文件清单、路径映射、原子写、UID/权限、失败重试、重建幂等、项目目录归属的完整契约见 [`user-space.md`](user-space.md)**（本条由原「写模板/AGENTS.md」单点描述扩充为该契约）
-5. **创建 LLM 绑定**：按建号表单必选的 LiteLLM provider 与主模型（可选 embedding / vision）创建模型白名单受限的 per-FDE 虚拟 key 并发布 LLM 注入路由；key 只写进宿主 Traefik 动态配置（600），**不进容器**（容器内零 LLM 凭据，§11）
+1. Create the user record (role comes from the claim)
+2. **Allocate a subnet (IPAM) → create the `fde-<name>` network → start the container** (H-B final D-1/D-10, issue #5): portal queries `fde_networks` to recommend the next free `/29` (an admin may change it), created explicitly with `docker network create --subnet`; the container **attaches only to its own network** (no more `control` attachment), with the user space bind-mounted
+3. **Pre-allocate a whole stretch of preview domains + trigger the derived chains in the same transaction** (introduced by issue #240, with issue #246 delivery ① switching the port source to the global number pool; the decision-maker ruled on 2026-10-11): `ensureFdePreviewPorts` in `portal/src/portalloc.js` writes **a whole block of 10 rows** into `port_allocations` **inside one DB transaction** (`scope='fde'`, port = **the smallest unoccupied aligned block in the global pool `22000–29999`** (#246; the old implementation hardcoded `4000–4009`), `role='spare'`, `exposure='private'`, `state='allocated'`, that is the stance), and **within the same transaction** enqueues the route outbox/revision + materialize revision ⇒ the reconciler **publishes the Traefik routes idempotently** and the materializer rewrites `~/.erix/ports.json`; neither derived chain needs a manual trigger (a PG transaction cannot contain file writes, so it is still "write the desired state + outbox in a transaction", flushed to disk asynchronously by the reconciler, §8.1; historically `port_allocations` was never written by product code, and after rows were inserted by hand the routes and `ports.json` never moved — that is exactly the action #240 set out to eliminate). The idempotency test = the existing partial unique index `port_allocations_live_port_key (fde_id, port) WHERE state <> 'released'` + `ON CONFLICT DO NOTHING` (**coexisting with #246's global index**: rerunning for the same FDE inserts nothing, while a number collision across FDEs rolls the whole thing back and reports `preview_port_block_taken`) ⇒ rerunning `cli.js provision-fde` only fills the gap, and if the block is already complete it inserts nothing and enqueues nothing, with the output line carrying `block=<start>-<end>`
+4. **Materialize the user-space files (bind mount)**: portal writes the host `/srv/erix/users/<fde>/` directly (H-B final D-6, issue #7, no inbound network needed at all; the earlier wording "landing files inside the container requires the container network to be reachable" is thereby void) — including `AGENTS.md`, `~/.erix/config.json`, the project's `.erix/ports.json`, the templates and `manifest.json`. **The complete contract for the file list, path mapping, atomic writes, UID/permissions, failure retry, rebuild idempotency and project-directory ownership is in [`user-space.md`](user-space.md)** (this item was expanded from the original single-point description "write templates/AGENTS.md" into that contract)
+5. **Create the LLM binding**: from the LiteLLM provider and primary model required by the account-creation form (embedding / vision optional) create a model-allowlist-restricted per-FDE virtual key and publish the LLM injection route; the key is written only into the host's Traefik dynamic config (600), **never into the container** (zero LLM credentials inside the container, §11)
 
-> **边界**：平台交付到「**容器内一个仓库目录** + 端口分配 + 模板」为止。平台不绑定单一 git host 产品；管理台可新建 Gitea/GitLab（可选平台代铸）与 GitHub host。GitHub 以 `per_fde_pat` 支持：平台无法为其代铸 per-FDE 凭据（凭据由管理员/FDE 提供，host 的 mode 恒为「需凭据」，配置 admin key 会被拒绝），azure 仍空悬。agent 代劳 clone，Git 凭据由 FDE 经 portal 投放（#110）到平台独占的 `platform/git/credentials`（#399：ro bind 进容器 `/run/erix/git`，git 的 401-erase 删不动；FDE 自配凭据仍写自己的 `home/.git-credentials`）；GitHub 另写 `~/.config/gh/hosts.yml` 供 gh CLI 读取。此 write-through 凭据文件不进 DB/日志/audit payload，细节见 [`user-space.md`](user-space.md) §4.1.1。平台不下发 SSH key（SSH 强制私钥 `0600` 与组可读 `0640` 冲突）。
+> **Boundary**: the platform delivers up to "**one repository directory inside the container** + port allocation + templates" and no further. The platform is not bound to a single git host product; the admin console can create Gitea/GitLab (optionally platform-minted) and GitHub hosts. GitHub is supported via `per_fde_pat`: the platform cannot mint per-FDE credentials for it (credentials are provided by the admin/FDE, the host's mode is permanently "needs credentials", and configuring an admin key is rejected), azure remains unclaimed. The agent does the clone on their behalf; Git credentials are dropped by the FDE through the portal (#110) into the platform-exclusive `platform/git/credentials` (#399: bind-mounted read-only into the container at `/run/erix/git`, so git's 401-erase cannot delete it; FDE-self-configured credentials still go into their own `home/.git-credentials`); GitHub additionally writes `~/.config/gh/hosts.yml` for the gh CLI to read. This write-through credential file does not enter the DB, logs, or audit payloads; details in [`user-space.md`](user-space.md) §4.1.1. The platform does not distribute SSH keys (SSH's mandatory private-key `0600` conflicts with group-readable `0640`).
 
-**开户执行（issue #111 A；LLM 绑定按 issue #146 更新）**：管理台新建 FDE 时 email、`fde_name`、启用中的 Git host，以及 LiteLLM 目录中的 provider 和至少一个启用且支持 tool-calling 的主模型必填。目录不可达（LiteLLM profile 未启用或故障）时 fail-closed，拒绝创建用户。用户、模型选择（保存在 `fde_onboarding.steps` JSONB）、Git host 绑定与队列记录在同一 DB 事务内写入。portal 后台依次执行 provision、用户空间 materialize、`llm-binding` 并持久化步骤状态；LLM key 创建失败只将该步骤记为 `failed`，不阻断账户主体，整体终态仍按 Git 凭据状态取 `done` / `awaiting_credential`。**`per_fde_pat` 模式下开户时凭据尚未投放、用户处于 `awaiting_credential`，但物化照常生效（见 [`user-space.md`](user-space.md) §8.1）——平台文件不因凭据待补而缺失**；管理员/FDE 投放凭据把状态翻回 `active` 时 portal 会在同一事务内补入队一次物化 revision（issue #183）。**同一「活」状态口径也适用于容器对账（issue #185）**：`awaiting_credential` 的 FDE 仍在 reconciler 的「应有容器」期望集内——删/换 Git 凭据把状态翻成 `awaiting_credential` 时，既有容器**不得**被判孤儿删除重建（正在跑的 run 不被杀）；`disabled` 仍排除（offboarding 后容器照常被清）。管理员可用 onboarding retry 重试该独立步骤；若已有 binding（例如管理员先手配），开户步骤跳过且不覆盖。其他步骤失败仍由管理员显式重试，已完成步骤跳过。
+**Account-creation execution (issue #111 A; the LLM binding updated per issue #146)**: when the admin console creates an FDE, email, `fde_name`, an enabled Git host, plus a provider from the LiteLLM catalog and at least one enabled primary model that supports tool-calling are mandatory. When the catalog is unreachable (the LiteLLM profile is not enabled or is failing) it fails closed and refuses to create the user. The user, the model selection (stored in the `fde_onboarding.steps` JSONB), the Git host binding and the queue record are written within the same DB transaction. The portal background runs provision, user-space materialize and `llm-binding` in sequence and persists step status; a failed LLM key creation only records that step as `failed` and does not block the account itself, while the overall terminal state still follows the Git credential status, taking `done` / `awaiting_credential`. **In `per_fde_pat` mode the credential has not been dropped at account-creation time and the user sits in `awaiting_credential`, yet materialization still takes effect as usual (see [`user-space.md`](user-space.md) §8.1) — platform files are never missing because a credential is still pending**; when an admin/FDE drops the credential and flips the status back to `active`, the portal enqueues one extra materialize revision within the same transaction (issue #183). **The same definition of "live" status also applies to container reconciliation (issue #185)**: an `awaiting_credential` FDE is still inside the reconciler's "should have a container" expected set — when deleting/replacing a Git credential flips the status to `awaiting_credential`, the existing container **must not** be judged an orphan and deleted and recreated (a running run is not killed); `disabled` is still excluded (after offboarding the container is cleaned up as usual). An admin can retry that individual step with onboarding retry; if a binding already exists (for example the admin configured one by hand first), the account-creation step is skipped and does not overwrite. Failures in other steps are still retried explicitly by an admin, and completed steps are skipped.
 
-### 7.3 offboarding（issue #110，已实现；政策定稿见 issue #160）
+### 7.3 offboarding (issue #110, implemented; the final policy is in issue #160)
 
-> **政策（决策者拍板）：下线 = 只停用，不删号。** `users` 行与全部关联 DB 记录**永久保留**（审计要求至少保留 10 年）；workspace **默认不自动清理**；上游 Git 账号通过 `prohibit_login` 吊销访问而**不删上游账号**。
+> **Policy (ruled by the decision-maker): decommission = disable only, never delete the account.** The `users` row and all associated DB records are **retained permanently** (audit requires at least 10 years of retention); a workspace is **not auto-cleaned by default**; upstream Git accounts have access revoked via `prohibit_login` and the **upstream account is not deleted**.
 
 ```
-立即停用账号/失效登录会话并停止活动 run
-→ 停容器 + 吊销 runner token + 吊销 LLM 虚拟 key + 删除 Git 凭据与 CLI 配置
-→ 吊销上游 Git 账号访问（minted 账号置 prohibit_login=true；per_fde_pat 用户自管凭据不触碰，GitLab 暂缓）
-→ 释放网络、端口与路由（并撤销该 FDE 全部 allocation 上**仍 `active`** 的预览凭证：按 allocation id 无条件幂等撤，`used` 保留原状——#252，portal.md §2.8）
-→ （仅当显式配置保留期时）记录 workspace 到期时间 —— 删除只发生在运维显式开启后的 workspace 目录
+Immediately disable the account / invalidate login sessions and stop active runs
+→ stop the container + revoke the runner token + revoke the LLM virtual key + delete the Git credentials and CLI config
+→ revoke upstream Git account access (minted accounts get prohibit_login=true; self-managed credentials of per_fde_pat users are untouched, GitLab deferred)
+→ release the network, ports and routes (and revoke the preview grant credentials that are **still `active`** on all allocations of that FDE: revoked unconditionally and idempotently by allocation id, `used` left as is — #252, portal.md §2.8)
+→ (only when a retention period is explicitly configured) record the workspace expiry time — deletion only happens in workspace directories once ops has explicitly enabled it
 ```
 
-八个幂等步骤（`portal/src/offboarding.js` 的 `STEPS`）：`disable-user` / `stop-container` / `revoke-runner-token` / `revoke-llm-key` / `delete-git-credential` / `revoke-git-account-access` / `release-network-routes` / `schedule-workspace-purge`。
+Eight idempotent steps (`STEPS` in `portal/src/offboarding.js`): `disable-user` / `stop-container` / `revoke-runner-token` / `revoke-llm-key` / `delete-git-credential` / `revoke-git-account-access` / `release-network-routes` / `schedule-workspace-purge`.
 
-管理台 `DELETE /api/admin/users/:id` **任何情况下都不删除 `users` 行**：事务内立即设 `status='disabled'` + `disabled_at`、清 `login_sessions`/`login_pending`/`api_tokens`、撤销 `preview_grants`（只撤 `state='active'`，`used` 保留原状，#252）；有 FDE 资源或 workspace 存在的返回 `202` 并持久化 offboarding 队列，否则返回 `204`（同样只是停用）。worker 按步骤幂等执行，失败可由管理员重试，账号保持 disabled。
+The admin console's `DELETE /api/admin/users/:id` **never deletes the `users` row under any circumstance**: inside the transaction it immediately sets `status='disabled'` + `disabled_at`, clears `login_sessions`/`login_pending`/`api_tokens`, and revokes `preview_grants` (only `state='active'` is revoked, `used` left as is, #252); if FDE resources or a workspace exist it returns `202` and persists the offboarding queue, otherwise it returns `204` (likewise only a disable). The worker executes step by step idempotently, failures can be retried by an admin, and the account stays disabled.
 
-`ERIX_WORKSPACE_RETENTION_DAYS` 默认 **`0`（永不自动清理）**，此时 `workspace_purge_after` 恒为 `NULL`；显式正数才记录到期时间。到期 sweep 只处理 `fde_offboarding.state='done'` 的记录，先用真实路径守护删除 `/srv/erix/users/<fde_name>`，**不删除任何 DB 行**——用户、Git 绑定、offboarding 记录与审计全部保留。
+`ERIX_WORKSPACE_RETENTION_DAYS` defaults to **`0` (never auto-clean)**, in which case `workspace_purge_after` is always `NULL`; only an explicit positive number records an expiry time. The expiry sweep only handles records with `fde_offboarding.state='done'`, first guards the deletion of `/srv/erix/users/<fde_name>` with the real path, and **deletes no DB rows at all** — users, Git bindings, offboarding records and audit are all retained.
 
-**重新雇用同名 FDE**（issue #161）：复用原 disabled 行而非新建，两次雇佣沿用同一用户 ID 与审计/历史；保留策略与重雇细节见 [`user-space.md`](user-space.md) 的「Offboarding 与保留策略」「重新激活」两段。
+**Re-hiring an FDE with the same name** (issue #161): the original disabled row is reused rather than creating a new one, and the two employments carry over the same user ID and audit/history; for the retention policy and rehire details see the "Offboarding and retention policy" and "Reactivation" sections of [`user-space.md`](user-space.md).
 
-并配一个**定时与 IdP 对账**的任务（拉 IdP 用户列表 → 比对 → 停用；issue #135，SSO 范围，尚未实现）。SSO 侧停用 ≠ 本平台停用——**onboarding 和 offboarding 是同一 workflow 的两端，只做前者是内部平台最常见的腐烂方式**。
+and it comes with a **scheduled reconciliation with the IdP** task (pull the IdP user list → compare → disable; issue #135, SSO scope, not yet implemented). Being disabled on the SSO side ≠ disabled on this platform — **onboarding and offboarding are the two ends of the same workflow, and doing only the former is the most common way an internal platform rots**.
 
 ---
 
-## 8. 端口分配模型
+## 8. Port allocation model
 
-### 8.1 DB 是真相，JSON 是派生视图
+### 8.1 The DB is the source of truth, the JSON is a derived view
 
 ```
-DB: port_allocations（权威，唯一写入口）
- ├─ id / fde_id / scope(project|run|fde)      ← 'fde' 由迁移 0018 放开（#240，§8.2）
- ├─ run_id（scope='fde' 时恒 NULL；project_id 已随 P5 退役，迁移 0008）
+DB: port_allocations (authoritative, the only write entry point)
+ ├─ id / fde_id / scope(project|run|fde)      ← 'fde' opened up by migration 0018 (#240, §8.2)
+ ├─ run_id (always NULL when scope='fde'; project_id was retired with P5, migration 0008)
  ├─ port / role
- ├─ hostname / url            ← 与 Traefik 路由同源生成
+ ├─ hostname / url            ← generated from the same source as the Traefik route
  ├─ exposure(private|org-visible|public)
  └─ state(allocated|active|released) + released_at
-        │ 同一 DB 事务另写 route outbox/revision（H-B 定稿，issue #5/#9；
-        │ PG 事务无法含文件写入，故不再是「路由与 DB 同一事务」）
+        │ the same DB transaction also writes the route outbox/revision (H-B final, issue #5/#9;
+        │ a PG transaction cannot contain file writes, so this is no longer "the route and the DB in one transaction")
         ▼
-reconciler 幂等发布 → Traefik file provider（每 allocation 一条 router+service，§6.4）
-        │ portal 单向写出（直写宿主 bind mount，D-6/issue #7，无需容器网络可达；契约见 user-space.md）
+reconciler publishes idempotently → Traefik file provider (one router+service per allocation, §6.4)
+        │ portal writes one way (writes straight into the host bind mount, D-6/issue #7, no container network reachability needed; the contract is in user-space.md)
         ▼
-容器内 ~/.erix/ports.json（FDE 级单一文件，P5 去项目化，directory-as-project §3；agent 只读，永不写）
+~/.erix/ports.json inside the container (a single FDE-level file, de-projectised by P5, directory-as-project §3; read-only for the agent, never written)
 ```
 
-**为什么 DB 是真相**：URL 与 Traefik 路由必须同源（不一致 = 502 的来源）；主机/portal/Traefik 重启后由 reconciler 凭 DB 全量重建全部 JSON + 路由（自愈，topology.md §8）；并发申请靠唯一约束 + 事务；谁在用、何时回收、给谁看过只有 DB 装得下。
+**Why the DB is the source of truth**: the URL and the Traefik route must come from the same source (a mismatch is where 502s come from); after a host/portal/Traefik restart the reconciler rebuilds all JSON + routes in full from the DB (self-healing, topology.md §8); concurrent requests rely on the unique constraint + a transaction; only the DB can hold who is using what, when it is reclaimed, and who has been shown it.
 
-**为什么还要 JSON**：agent 读端口无需发 API（少一个失败点，可离线）；可 grep、可调试；符合「这台小电脑」的心智模型。
+**Why the JSON is still there**: an agent can read its ports without issuing an API call (one fewer failure point, works offline); it can be grepped and used for debugging; it fits the "this little computer" mental model.
 
-**同步规则**：平台 → 容器**单向**。#240 起**没有「申请新端口」这条路**：开户时已预建一整段（§8.2：全局号池里的一个对齐块），#246 起**哪几个号是运行时决定的** ⇒ 容器内一律从 `~/.erix/ports.json` 取（**它就是唯一真相**）、绝不自己挑、也不要凭记忆假定是某几个固定端口。#246 交付② 也**没有**打开 FDE 自服务写入口：改块仍是**管理员端点**（§8.2 表「管理员改块」行 / portal.md §4.7a），FDE 侧只能经 §4.7a 的列端点**读**。
+**Sync rule**: platform → container, **one way**. Since #240 **there is no "request a new port" path**: onboarding already pre-creates a whole stretch (§8.2: one aligned block from the global port pool), and since #246 **which numbers you get is decided at run time** ⇒ inside the container you always take them from `~/.erix/ports.json` (**it is the only source of truth**), never pick your own, and never assume from memory that they are some fixed ports. #246 delivery ② also does **not** open an FDE self-service write entry point: changing the block is still **an admin endpoint** (the "admin changes the block" row of the §8.2 table / portal.md §4.7a), and the FDE side can only **read** through the list endpoints of §4.7a.
 
-**告知的两处落点（容器侧不做端口管控，只告知）**：① `~/.erix/ports.json`（本图的派生终点，一整段 allocation + 每条真实 `url`）；② `runner/worker.js` 的 `SYSTEM_PROMPT`（复述「端口段由平台分配 / **清单是唯一真相** / 必须从清单里选且绑 `0.0.0.0` / 不要自造域名或端口 / 不要要求平台再加」）。两处都由同一份 DB 事实派生。防漂移测试：`portal/test/materializer.test.js`、`runner/test/system-prompt.test.js`——#246 后这两处**都不允许出现端口数字**（旧写法「复述 4000–4009」本质是拄一份第二清单，换号池时必然漂）；需要时从 `portal/src/previewpool.js` 的常量推导，不在测试里重打一遍。
+**The two places where it is announced (the container side does no port control, it only announces)**: ① `~/.erix/ports.json` (the derived endpoint of this diagram: a whole stretch of allocations + each one's real `url`); ② the `SYSTEM_PROMPT` in `runner/worker.js` (restating "the port stretch is allocated by the platform / **the manifest is the only source of truth** / you must pick from the manifest and bind `0.0.0.0` / do not invent domains or ports / do not ask the platform to add more"). Both places are derived from the same DB facts. Anti-drift tests: `portal/test/materializer.test.js`, `runner/test/system-prompt.test.js` — after #246 neither place may contain a port number (the old wording "restating 4000–4009" was in essence carrying a second manifest around, which is bound to drift when the port pool changes); derive from the constants in `portal/src/previewpool.js` when needed instead of retyping them in the tests.
 
-**第三处落点（#257 + #258，2026-10-12 定稿）**：③ `~/AGENTS.md` 是**应用侧要求链的单一真相**（预览访问要满足哪几条 + 每种错误形态是谁给的），② 对它只留「开工先读 `~/AGENTS.md`」的**强制指针**而不复述规则（抄进提示词就是第二份真相）——职责边界、红线与防漂移断言见 [`user-space.md`](user-space.md) §4.1.2。
+**The third place (#257 + #258, final 2026-10-12)**: ③ `~/AGENTS.md` is **the single source of truth for the application-side requirement chain** (which conditions preview access must satisfy + who produces each error shape), and ② keeps only a **mandatory pointer** to it — "read `~/AGENTS.md` before starting work" — without restating the rules (copying them into the prompt would make a second source of truth); for the responsibility boundary, the red lines and the anti-drift assertions see [`user-space.md`](user-space.md) §4.1.2.
 
-### 8.2 分配策略（开户即发**全局号池里的一个对齐块**；issue #246 定稿，取代 #240 的「人人都是 4000–4009」）
+### 8.2 Allocation policy (onboarding issues **one aligned block from the global port pool**; issue #246 final, replacing #240's "everyone gets 4000–4009")
 
-> **裁决（决策者 2026-10-11，issue #246）**：全局**只有一个号池 `22000–29999`**（8000 个号 = **800 段**）。
-> 开户默认发「**池内最小的未占用对齐块**」（第 1 个 FDE `22000–22009`，下一个 `22010–22019` …，块大小 10）；
-> **管理员可覆盖**（指定块起点或单个端口）。**重叠 = 硬不变式**（决策者：「分配时候要检查重叠性」）：
-> 活行内 `port` **全局唯一**，由迁移 **0019** 的部分唯一索引 `port_allocations_live_global_port_key
-> UNIQUE (port) WHERE state <> 'released'` 在 **DB 层**保证；`released` 行不占位 ⇒ **号码可回收复用**。
+> **Ruling (the decision-maker, 2026-10-11, issue #246)**: there is **only one port pool globally, `22000–29999`** (8000 numbers = **800 blocks**).
+> Onboarding hands out by default "**the smallest unoccupied aligned block in the pool**" (the 1st FDE `22000–22009`, the next `22010–22019` …, block size 10);
+> **an admin can override it** (specifying a block start or a single port). **Overlap = a hard invariant** (the decision-maker: "allocation must check for overlap"):
+> within live rows `port` is **globally unique**, enforced by migration **0019**'s partial unique index `port_allocations_live_global_port_key
+> UNIQUE (port) WHERE state <> 'released'` at the **DB layer**; `released` rows hold no place ⇒ **numbers can be reclaimed and reused**.
 >
-> **历史（#240，已被本节取代）**：#240 把分配粒度定在 **FDE 级**、但端口写死 `4000–4009`（人人同一段），
-> 而既有索引只按 FDE 判重 ⇒ 真机 `<fde_name>` 与 `tetris` 同时持有 4000–4009（**10 组重叠**）。
-> 本单只换「挑哪些号」，**不改** #240 定的其它口径：粒度仍是 FDE 级；原「项目创建分配块首单端口 +
-> 8 端口块（slot）+ 每用户总配额」的方案仍作废（项目注册制已随 P5 退役，`projects.slot` 不再参与端口分配，
-> `port_allocations.project_id` 已被迁移 0008 DROP，run 级端口块仍是 P2）；**仍不存在「超限」，
-> 错误码 `port_quota_exceeded` 仍是已删除状态**（portal.md §1.2 / §3.3；不新造替代错误码）。
+> **History (#240, superseded by this section)**: #240 fixed the allocation granularity at the **FDE level** but hardcoded the ports as `4000–4009` (everyone the same stretch),
+> while the existing index only judged duplicates per FDE ⇒ the real machine's `<fde_name>` and `tetris` held 4000–4009 at the same time (**10 groups of overlap**).
+> This ticket only swaps out "which numbers are picked"; it does **not change** the other rulings #240 set: the granularity stays FDE-level; the original plan of "project creation allocates the block's first port +
+> an 8-port block (slot) + a per-user total quota" is still void (project registration was retired with P5, `projects.slot` no longer takes part in port allocation,
+> `port_allocations.project_id` has already been DROPped by migration 0008, and run-level port blocks are still P2); **an "over the limit" case still does not exist,
+> and the error code `port_quota_exceeded` is still a deleted state** (portal.md §1.2 / §3.3; no replacement error code is minted).
 
-| 项 | 取值 | 依据 |
+| Item | Value | Basis |
 |---|---|---|
-| 粒度 | `scope='fde'`（迁移 **0018** 放开的第三个值；`run_id` 恒 NULL，与 `CHECK ((scope='run') = (run_id IS NOT NULL))` 自洽） | §7.2 第 3 步、迁移 0018 |
-| 条数 | 默认**一个块 = 10 个**，开户一次写完；不做配额、不再追加；管理员可改块 | 决策者裁决（#246） |
-| 号池 | 全局唯一池 **`22000–29999`**（800 段）；常量单一来源 `portal/src/previewpool.js`，与迁移 0019 同口径 | 决策者裁决（#246）、迁移 0019 |
-| 端口选取 | **池内最小的未占用对齐块**（起点对齐 10 的倍数）；占用判据 = **全局活行**（`state <> 'released'`，不分 FDE/scope/role），**整块**判定（块内任一号被占就整块跳过） | `previewpool.js:firstFreePreviewBlockStart`、`portalloc.js:choosePreviewBlockStart` |
-| 重叠不变式 | 活行内 `port` **全局唯一**，由 **DB** 保证；应层**不做**「先查后插」查重，只算候选块 + 把 `23505` 翻成 `preview_port_block_taken`（带重试提示）后由调用方重试 | 迁移 **0019** 的 `port_allocations_live_global_port_key` |
-| `port` CHECK | **按状态分支**：活行必须 `BETWEEN 22000 AND 29999`；`state='released'` 行保留历史号码（`BETWEEN 4000 AND 29999`） | 迁移 **0019** |
-| 角色 | `role='spare'`（复用既有枚举，不新造） | schema.sql §4 |
-| 可见性 | `exposure='private'`（对外分享走 §2.8 预览 ticket） | §6.5 |
-| 状态 | `state='allocated'`；首次 forward-auth 放行才幂等升 `active` | §8.6 |
-| 管理员改块 | **= 搬迁**（#246 交付②）：`POST /api/admin/fdes/:fdeName/ports/block` 在**单个事务**里释放旧块 + 撤 grant + 插新块 + 入队两条派生链；**不是追加**（`ensureFdePreviewPorts` 是 insert-only，只复用它就会留 20 条活行）；目标块被外来活行占住 ⇒ `409 preview_port_block_taken`，**不偷偷换块** | `portalloc.js:moveFdePreviewBlock`、portal.md §4.7a |
-| 列端口的读取面 | `GET /api/me/ports`（本人）与 `GET /api/admin/fdes/:fdeName/ports`（admin，**读他人必写审计**）；只列活行、`port ASC`、DTO 必含 `id`——否则签票端点 `POST /api/ports/:id/preview-ticket` 无法被人用 | portal.md §4.7a |
-| 抢号重试 | 未显式指定块起点 ⇒ 遇 `preview_port_block_taken` 开**新事务重算**，**总尝试 3 次**（`PREVIEW_BLOCK_MAX_ATTEMPTS`）；显式指定 ⇒ 不重算。⚠ 重试**只覆盖端口分配这一小段**（开户里它在网络/容器之后、LLM 联动之前 ⇒ 已建网络/容器不回滚） | `portalloc.js:provisionFdePreviewPorts`、`provisioner.js` 开户步骤序列 |
-| 容器固定角色 | `3001` **已取消**（code-server 清退，容器唯一交互入口为 FDE 对话界面，issue #71，决策者 2026-09-24；原 `3000` runner 内部 API 同样已取消：容器平台通道零监听、全出站，§10.3，issue #3 评论） | 原 §8.2 保留项 |
+| Granularity | `scope='fde'` (the third value opened up by migration **0018**; `run_id` is always NULL, consistent with `CHECK ((scope='run') = (run_id IS NOT NULL))`) | §7.2 step 3, migration 0018 |
+| Count | by default **one block = 10 rows**, written in one shot at onboarding; no quota, nothing added later; an admin can change the block | the decision-maker's ruling (#246) |
+| Port pool | the single global pool **`22000–29999`** (800 blocks); the single source of the constants is `portal/src/previewpool.js`, the same stance as migration 0019 | the decision-maker's ruling (#246), migration 0019 |
+| Port selection | **the smallest unoccupied aligned block in the pool** (the start aligned to a multiple of 10); the occupancy test = **global live rows** (`state <> 'released'`, regardless of FDE/scope/role), judged **block-wide** (if any number inside the block is taken, the whole block is skipped) | `previewpool.js:firstFreePreviewBlockStart`, `portalloc.js:choosePreviewBlockStart` |
+| Overlap invariant | within live rows `port` is **globally unique**, guaranteed by the **DB**; the application layer does **not** run a "query before insert" duplicate check; it only computes a candidate block and translates `23505` into `preview_port_block_taken` (carrying a retry hint), and the caller retries | migration **0019**'s `port_allocations_live_global_port_key` |
+| `port` CHECK | **branched by state**: a live row must satisfy `BETWEEN 22000 AND 29999`; a `state='released'` row keeps its historical number (`BETWEEN 4000 AND 29999`) | migration **0019** |
+| Role | `role='spare'` (reusing the existing enum, nothing newly minted) | schema.sql §4 |
+| Visibility | `exposure='private'` (outward sharing goes through the §2.8 preview ticket) | §6.5 |
+| State | `state='allocated'`; only when forward-auth first lets a request through is it idempotently promoted to `active` | §8.6 |
+| Admin changes the block | **= relocation** (#246 delivery ②): `POST /api/admin/fdes/:fdeName/ports/block` releases the old block + revokes the grants + inserts the new block + enqueues the two derived chains **inside a single transaction**; **not an append** (`ensureFdePreviewPorts` is insert-only, so merely reusing it would leave 20 live rows); if the target block is held by a foreign live row ⇒ `409 preview_port_block_taken`, and **the block is not swapped out quietly** | `portalloc.js:moveFdePreviewBlock`, portal.md §4.7a |
+| Read surface for listing ports | `GET /api/me/ports` (the user themself) and `GET /api/admin/fdes/:fdeName/ports` (admin, **reading someone else's must write an audit record**); only live rows are listed, `port ASC`, and the DTO must contain `id` — otherwise the ticket-minting endpoint `POST /api/ports/:id/preview-ticket` cannot be used by a person | portal.md §4.7a |
+| Retry on a taken block | when no block start is explicitly given ⇒ on `preview_port_block_taken` **start a new transaction and recompute**, **3 attempts in total** (`PREVIEW_BLOCK_MAX_ATTEMPTS`); when one is given explicitly ⇒ no recomputation. ⚠ The retry **covers only the small stretch of port allocation** (in onboarding it sits after the network/container and before the LLM linkage ⇒ an already-created network/container is not rolled back) | `portalloc.js:provisionFdePreviewPorts`, the onboarding step sequence in `provisioner.js` |
+| Fixed container roles | `3001` is **dropped** (code-server retired, the container's only interactive entry point is the FDE chat interface, issue #71, the decision-maker 2026-09-24; the original `3000` runner internal API is likewise dropped: the container's platform channel listens on nothing and is entirely outbound, §10.3, issue #3 comment) | kept over from the old §8.2 |
 
-- **容器侧不做端口管控**（决策者裁决 2）：平台只保证**分给本 FDE 的那一段**预览域名**有路由**；FDE 容器实际
-  监听什么端口平台**不检查、不限制、不 reconcile**。「严格管理容器内端口」的设想作废，改为
-  **告知 + 尽力**（落点见 §8.1 末段）。
-- **应用侧的要求链以 `~/AGENTS.md` 为准，本文不重抄**（#257 + #258 落点定稿，2026-10-12）：「在预览域名下跑通
-  一个应用」还需要满足一组**与端口分配无关、全在应用侧**的条件（主机白名单 / 跳端口带凭据 / 后端 CORS /
-  逐 host 各放行一次 / 应用自己的登录态不要用 Cookie（#262：边缘全方法剥 `Cookie` 头）等）；它们的**单一真相**
-  是 materializer 下发的 `~/AGENTS.md` 里那一节（口径见 [`user-space.md`](user-space.md) §4.1.2），
-  `runner/worker.js` 的 `SYSTEM_PROMPT` 只放「先读它」的强制指针。本节与 §8.4 只登记**口径来源**，
-  不重抄规则（重抄就是第二份会过期的真相源）。
-- **派生必须自动**（决策者裁决 4）：写库与 route outbox / materialize revision 入队**同一事务**，
-  禁止依赖人工 `enqueueFullRebuild` / `runMaterializerOnce`。
-- **幂等与存量补齐**（决策者裁决 7）：`ensureFdePreviewPorts` 的幂等判据仍是**部分唯一索引 +
-  `ON CONFLICT (fde_id, port) WHERE state <> 'released' DO NOTHING`**（不是「先查后插」，没有 TOCTOU）
-  ⇒ 二次调用零插入、零入队；缺几条补几条，且**块起点从本 FDE 已有活行反推**（重跑不会又开新段）；
-  老 FDE 重跑 `node portal/src/cli.js provision-fde --fde-name <name>` 即补齐整段（输出行带 `block=<起>-<止>`）。
-- **跳 FDE 侵吞的块不硬补**：如果本 FDE 已有的块里存在**外来**活行（历史手工插行 / 管理员改块都可能造成），
-  就整段换下一个空闲块，而不是在残缺段里插到一半被全局索引拒（`portal/test/portalloc.test.js` 钉住）。
-- **存量已由迁移 0019 一次性重排**（取代 #240 的「遗留行不迁移」）：活行按 `fde_name` 定序重排进号池，
-  `hostname`/`url` 同事务重写（base 域从旧 hostname 反推，不硬编码伞域）；装不进一个块的溢出活行（真机只有
-  `tetris` 的 **4100**）置 `released`；`released` 历史行（真机 `portsprobe` 的 4000–4009）**保留旧号码不重写**。
-  已接受的代价：<fde_name> / tetris 现有预览 URL 全部改写，**容器内应用要改监听端口**，旧链接失效。
-- **管理员改块是搬迁事务，不是再发一块**（#246 交付②，本节最容易做错的一句）：`ensureFdePreviewPorts`
-  全文件零 `UPDATE port_allocations`（**insert-only**），所以「改块」若直接复用它补一段，旧 10 条行仍活、
-  继续占号、旧域名仍可访问（真机就会是 20 条活行）。因此 `moveFdePreviewBlock` 在**同一事务**里先按
-  offboarding 的先例释放旧行（`state='released'` + `released_at=COALESCE(…, now())`）并撤销其
-  `preview_grants`（`state='revoked'` + `revoked_at=COALESCE(…, now())`，**只动 `state='active'`**：
-  `used` 是历史事实、保留原状，把它塞进 `revoked` 会撞 baseline 的双向 CHECK `(state='used') = (used_at IS NOT NULL)`
-  即 #252 那个真机 500；撤权**无条件发**，撤 0 行也算成功。口径全文见 portal.md §2.8「撤 grant 的口径」），再插新块；
-  固定顺序与“任一步失败 ⇒ 整笔回滚零残留”由 `portal/test/preview-ports.test.js` 逐序钉住（契约见 portal.md §4.7a）。
-  `released` 行不占位 ⇒ **号码可回收**（搬出去再搬回同一块必须能成功）。
-- **抢号重算不等于整笔开户回滚**（#246 交付② 补交付① 的边界）：重试只覆盖「端口分配」这一小段——开户顺序是
-  「网络与容器已落地之后、LLM 联动之前」调端口分配（`provisioner.js` 已核实）⇒ 冲突时**已建的网络/容器不回滚**，
-  LLM binding 尚未执行。`withFdeLock` 的锁键是 `fde:${fdeName}`，**串行化不了不同 FDE 抢同一个空闲块**，
-  所以「索引 + 新事务重算」才是正解（别指望加锁）；重算上限 3 次，用尽后把兑底动作指给管理员改块端点。
-- 定期 reaper 回收 `released_at` 过期项；Traefik 配置由 reconciler 按 route outbox 幂等发布（§8.1，H-B）
+- **The container side does no port management** (decision-maker ruling 2): the platform only guarantees that the stretch of preview domains **assigned to this FDE** **has a route**; which
+  port the FDE container actually listens on, the platform **does not check, does not restrict, does not reconcile**. The idea of "strictly managing ports inside the container" is void, replaced by
+  **inform + best effort** (for where that lands, see the closing paragraph of §8.1).
+- **The application-side requirement chain is governed by `~/AGENTS.md`; this document does not recopy it** (#257 + #258 landing points final, 2026-10-12): "getting an application
+  to run under a preview domain" also requires meeting a set of conditions **unrelated to port allocation, all on the application side** (host allowlist / carrying credentials when hopping ports / backend CORS /
+  one release per host / the application's own login state must not use cookies (#262: the edge strips the `Cookie` header for every method), etc.); their **single source of truth**
+  is that section of the `~/AGENTS.md` handed down by the materializer (for the stance, see [`user-space.md`](user-space.md) §4.1.2),
+  and `runner/worker.js`'s `SYSTEM_PROMPT` carries only a mandatory pointer to "read that first". This section and §8.4 only register **where the stance comes from**
+  and do not recopy the rules (a recopy would be a second source of truth that goes stale).
+- **Derivation must be automatic** (decision-maker ruling 4): writing to the DB and enqueuing the route outbox / materialize revision happen in the **same transaction**,
+  relying on a manual `enqueueFullRebuild` / `runMaterializerOnce` is forbidden.
+- **Idempotence and backfilling existing rows** (decision-maker ruling 7): the idempotence criterion of `ensureFdePreviewPorts` remains **the partial unique index +
+  `ON CONFLICT (fde_id, port) WHERE state <> 'released' DO NOTHING`** (not "query first, then insert"; there is no TOCTOU)
+  ⇒ a second call inserts zero rows and enqueues nothing; it backfills exactly as many rows as are missing, and **the block start is derived backwards from this FDE's existing live rows** (a rerun does not open another segment);
+  an existing FDE reruns `node portal/src/cli.js provision-fde --fde-name <name>` to backfill the whole segment (the output line carries `block=<start>-<end>`).
+- **A block encroached on by another FDE is not force-patched**: if the block this FDE already has contains **foreign** live rows (historical manual inserts / an admin changing a block can both cause that),
+  the whole segment moves to the next free block, instead of inserting half-way into the incomplete segment and being rejected by the global index (pinned by `portal/test/portalloc.test.js`).
+- **Existing rows were reshuffled once and for all by migration 0019** (replacing #240's "legacy rows are not migrated"): live rows are ordered by `fde_name` and reshuffled into the port pool,
+  and `hostname`/`url` are rewritten in the same transaction (the base domain is derived backwards from the old hostname, no umbrella domain is hard-coded); overflow live rows that do not fit into one block (on the real machine only
+  `tetris`'s **4100**) are set to `released`; `released` historical rows (on the real machine `portsprobe`'s 4000–4009) **keep their old numbers and are not rewritten**.
+  The accepted cost: every existing preview URL of <fde_name> / tetris is rewritten, **the applications inside the container must change the port they listen on**, and old links break.
+- **An admin changing a block is a relocation transaction, not issuing another block** (#246 delivery ②, the easiest sentence in this section to get wrong): `ensureFdePreviewPorts`
+  has zero `UPDATE port_allocations` in the entire file (**insert-only**), so if "changing the block" just reuses it to append a segment, the old 10 rows are still live,
+  keep occupying numbers, and the old domains stay reachable (on the real machine it would end up with 20 live rows). So `moveFdePreviewBlock`, inside **one transaction**, first follows
+  the offboarding precedent to release the old rows (`state='released'` + `released_at=COALESCE(…, now())`) and revokes their
+  `preview_grants` (`state='revoked'` + `revoked_at=COALESCE(…, now())`, **touching only `state='active'`**:
+  `used` is historical fact and is left as it is; stuffing it into `revoked` would hit the baseline's two-way CHECK `(state='used') = (used_at IS NOT NULL)`
+  i.e. that real-machine 500 of #252; revocation is **sent unconditionally**, and revoking 0 rows also counts as success. The full stance is in portal.md §2.8 "the stance for revoking grants"), then the new block is inserted;
+  The fixed order and "any step failing ⇒ the whole transaction rolls back leaving zero residue" are pinned step by step by `portal/test/preview-ports.test.js` (contract: see portal.md §4.7a).
+  `released` rows hold no slot ⇒ **numbers are reclaimable** (moving out and then back into the same block must succeed).
+- **Recomputing after a number race is not rolling back the whole account creation** (#246 delivery ②, a boundary added on top of delivery ①): the retry covers only the small stretch of "port allocation" — the account-creation order is
+  calling port allocation "after the network and container have landed, before the LLM linkage" (`provisioner.js` verified) ⇒ on a conflict **the already-created network/container is not rolled back**,
+  the LLM binding has not run yet. `withFdeLock`'s lock key is `fde:${fdeName}`, which **cannot serialize different FDEs racing for the same free block**,
+  so "the index + recompute in a new transaction" is the right answer (do not count on locking); recomputation is capped at 3 attempts, and once they are used up the fallback action is pointed at the admin change-block endpoint.
+- A periodic reaper reclaims entries whose `released_at` has expired; the Traefik configuration is published idempotently by the reconciler from the route outbox (§8.1, H-B)
 
-### 8.3 `ports.json` 结构
+### 8.3 `ports.json` structure
 
-> **canonical schema 以 [`user-space.md`](user-space.md) §4.3.1 为准**（含 `schema`/`generation` 包裹与 `state` 字段）；下方仅为字段语义示意。字段名用 snake_case，`run_id` 恒为 run UUID（P5 后 hostname/url 不再含项目名段/run-tok，统一 `<fde>-p-<portLabel>`，§8.5）。
+> **The canonical schema is governed by [`user-space.md`](user-space.md) §4.3.1 (it includes the `schema`/`generation` wrapper and the `state` field); what follows is only an illustration of the field semantics. Field names use snake_case, and `run_id` is always a run UUID (after P5, hostname/url no longer contain a project-name segment/run-tok, uniformly `<fde>-p-<portLabel>`, §8.5).
 
 ```json
 {
@@ -496,445 +498,445 @@ reconciler 幂等发布 → Traefik file provider（每 allocation 一条 router
 }
 ```
 
-### 8.4 容器内两条硬约定
+### 8.4 Two hard conventions inside the container
 
-1. 端口一律从 `~/.erix/ports.json` 取，**不要自己挑**（#240 预建、#246 改为号池块：平台从全局号池 22000–29999 里发**属于本工位的一整段**（默认 10 个），且**没有**「申请新端口」这条路，§8.2。端口的**唯一真相就是这份清单**——不要凭记忆假定是某几个固定号）
-2. dev server 必须绑 **`0.0.0.0`**（容器内）——与常规安全建议相反，因为容器网络私有且只有 ingress 能进；绑 `127.0.0.1` 会导致 ingress 够不着
+1. Ports always come from `~/.erix/ports.json`; **do not pick your own** (#240 pre-created them, #246 changed this into a port-pool block: the platform hands out **a whole segment belonging to this station** from the global port pool 22000–29999 (10 by default), and there is **no** "apply for a new port" path, §8.2. The **single source of truth for ports is this very manifest** — do not assume from memory that it is some few fixed numbers)
+2. The dev server must bind **`0.0.0.0`** (inside the container) — contrary to the usual security advice, because the container network is private and only ingress can get in; binding `127.0.0.1` leaves ingress unable to reach it
 
-### 8.5 hostname grammar（写死；P5 去项目化后无项目名段；#57 阶段2 伞域修订）
+### 8.5 hostname grammar (hard-coded; no project-name segment after P5 de-projectization; #57 stage-2 umbrella-domain revision)
 
-> **`BASE_DOMAIN` 语义 = 伞域（#57 定稿）**：`BASE_DOMAIN` 不再是「可注册域」，而是**伞域** `fde.<可注册域>`（现取 `fde.erix.vip`）。
-> 派生结果：portal = `station.<BASE_DOMAIN>` = `station.fde.erix.vip`、LLM = `llm.<BASE_DOMAIN>` = `llm.fde.erix.vip`（两条生成式在 `config.js`，不动）；
-> 预览域 = `<fde>-p-<portLabel>.<BASE_DOMAIN>` = `alice-p-8001.fde.erix.vip`（#246 后端口段来自号池 ⇒ 实际形态 `alice-p-22000.fde.erix.vip`）——**语法里写死的 `.fde.` 段已删除**（伞域本身已含 `fde.`，否则叠加成 `.fde.fde.erix.vip`）。
-> 代码默认兜底 = `BASE_DOMAIN=localhost`（`config.js`，本地起服不改环境变量的形态；要给本地也套伞域则显式配 `BASE_DOMAIN=fde.localhost`）；dev 走 `http://…:8090`、生产走 `https/443`，**同一代码路径**（URL 的 scheme/端口从公开入口 `config.portalPublicBaseUrl` 派生，见 `projects.previewUrl`）。
+> **`BASE_DOMAIN` semantics = umbrella domain (#57 final)**: `BASE_DOMAIN` is no longer "the registrable domain" but the **umbrella domain** `fde.<registrable domain>` (currently `fde.erix.vip`).
+> Derived results: portal = `station.<BASE_DOMAIN>` = `station.fde.erix.vip`, LLM = `llm.<BASE_DOMAIN>` = `llm.fde.erix.vip` (both generators live in `config.js` and are untouched);
+> preview domain = `<fde>-p-<portLabel>.<BASE_DOMAIN>` = `alice-p-8001.fde.erix.vip` (after #246 the port segment comes from the port pool ⇒ the actual shape is `alice-p-22000.fde.erix.vip`) — **the hard-coded `.fde.` segment in the grammar has been deleted** (the umbrella domain already contains `fde.`; otherwise it would stack into `.fde.fde.erix.vip`).
+> code default fallback = `BASE_DOMAIN=localhost` (`config.js`, the shape when you start the server locally without touching env vars; to put an umbrella domain on local too, configure `BASE_DOMAIN=fde.localhost` explicitly); dev goes over `http://…:8090`, production over `https/443`, **the same code path** (the URL's scheme/port is derived from the public entry `config.portalPublicBaseUrl`, see `projects.previewUrl`).
 
-> **唯一入口**：`hostname` / `url` 由 **portal 生成**（§8.1「DB 是真相」；实现唯一入口 `portal/src/projects.js` `buildHostname`，URL 另见同模块 `previewUrl`），前端只展示/跳转、agent 只读——**任何其它方不得拼接/改写**（portal.md §8-4 / 本节 §8.4）。
-> **长度约束（DNS 标签安全的前提，#202 如实写；预算宽度随 #246 号池变宽）**：单标签上限 **63** 字符、整域名 ≤ **253**（RFC 1035）。首标签 `<fde>-p-<portLabel>` 的固定段 = `-p-`（3）+ 端口段宽度（**取池内最大端口的位数**：#240 时代恒 4 位 ⇒ 7；#246 号池是 5 位 ⇒ **8**）⇒ **FDE 名参与预览域名的预算 = 63 − 8 = 55**（旧口径是 56 ⇒ **56 字符的名字现在开户即 400**）。两个数都从 `portal/src/previewpool.js` 的池边界**推导**（`MAX_FDE_NAME_LEN_FOR_HOSTNAME`），不写死端口也不写死预算：写死 `4000` 就会让 56 字符的名字过应用校验、再到 INSERT 被 0017 的 CHECK 以 23514 炸掉（旧实现的真实翻车路径）。`buildHostname` 的 `padStart(4,'0')` **不截断**，5 位端口原样入域名（旧文档的「项目名段 / 最长 134」形态已随 P5 去项目化作废，存量 hostname 由迁移 0008 重写；#246 重排存量时由迁移 0019 重写首标签端口段）。
-> **强制点（四层，同一口径逐标签 ≤63 + 总长 ≤253）**：① 开户即 400（`admin.js createUser` → `projects.validateFdeNameForHostname`，对**最终 hostname** 整体校验，探测端口取**池内最宽**的号 ⇒ 探到最坏情况；错误文案含实际长度与「缩短到 55 以内」）；② **预分配前**（#240：`portalloc.js ensureFdePreviewPorts` 写 hostname 之前按同一函数复检，`code='preview_hostname_invalid'`——否则一段里有 1 条拼错就会让 0017 的 DB CHECK 在开户事务中途炸成裸 23514）；③ 路由生成 fail-closed（`routes.js isValidHostname`）；④ DB 兜底 CHECK（迁移 **0017**，整域名正则，NOT VALID）。FDE_NAME_RE（≤63）本身不改：目录名/容器名/git-credential 路径不受 DNS 标签约束，56..63 字符在那些路径仍合法。
+> **Single entry point**: `hostname` / `url` are **generated by portal** (§8.1 "the DB is the source of truth"; the single implementation entry is `portal/src/projects.js` `buildHostname`, for URLs also see `previewUrl` in the same module), the frontend only displays/redirects and the agent only reads — **no other party may concatenate or rewrite them** (portal.md §8-4 / this section §8.4).
+> **Length constraint (the precondition for DNS-label safety, written as-is in #202; the budget width widens with the #246 port pool)**: single-label cap **63** characters, whole domain ≤ **253** (RFC 1035). The fixed part of the first label `<fde>-p-<portLabel>` = `-p-` (3) + the port-segment width (**take the digit count of the largest port in the pool**: in the #240 era it was always 4 digits ⇒ 7; the #246 pool has 5 digits ⇒ **8**) ⇒ **the budget the FDE name gets inside the preview domain = 63 − 8 = 55** (the old figure was 56 ⇒ **a 56-character name now gets a 400 at account creation**). Both numbers are **derived** from the pool bounds in `portal/src/previewpool.js` (`MAX_FDE_NAME_LEN_FOR_HOSTNAME`); neither the port nor the budget is hard-coded: hard-coding `4000` would let a 56-character name pass application validation and then get blown up at INSERT by 0017's CHECK with 23514 (the real failure path of the old implementation). `buildHostname`'s `padStart(4,'0')` is **not truncated**, a 5-digit port enters the domain verbatim (the old documented shape "project-name segment / at most 134" was voided along with P5 de-projectization, existing hostnames were rewritten by migration 0008, and when #246 rearranges existing rows migration 0019 rewrites the first-label port segment).
+> **Enforcement points (four layers, all on the same rule: per-label ≤63 + total length ≤253)**: ① 400 at account creation (`admin.js createUser` → `projects.validateFdeNameForHostname`, validating the **final hostname** as a whole; the probe port takes the **widest** number in the pool ⇒ the worst case gets probed; the error message carries the actual length and "shorten to within 55"); ② **before pre-allocation** (#240: `portalloc.js ensureFdePreviewPorts` re-checks with the same function before writing the hostname, `code='preview_hostname_invalid'` — otherwise a single mistyped row in a segment would let 0017's DB CHECK explode into a bare 23514 in the middle of the account-creation transaction); ③ route generation is fail-closed (`routes.js isValidHostname`); ④ the DB backstop CHECK (migration **0017**, whole-domain regex, NOT VALID). FDE_NAME_RE (≤63) itself does not change: directory names / container names / git-credential paths are not bound by DNS-label limits, so 56..63 characters stay legal on those paths.
 
-**grammar**（小写、DNS 标签安全）：
+**grammar** (lowercase, DNS-label safe):
 
 ```
-hostname := <fde> "-p-" <portLabel> "." <BASE_DOMAIN>   -- #57：<BASE_DOMAIN> 即伞域 fde.<可注册域>，语法不再插 .fde. 段
-<fde>       := [a-z0-9]([a-z0-9-]{0,53}[a-z0-9])?   -- users.fde_name；字符集同 schema.sql CHECK，预览域名长度预算 ≤55（#246，见上）
-<portLabel> := [0-9]{4,}                        -- 十进制；不足 4 位零填充，**超过 4 位不截断**（号池端口是 5 位）
+hostname := <fde> "-p-" <portLabel> "." <BASE_DOMAIN>   -- #57: <BASE_DOMAIN> is the umbrella domain fde.<registrable domain>; the grammar no longer inserts a .fde. segment
+<fde>       := [a-z0-9]([a-z0-9-]{0,53}[a-z0-9])?   -- users.fde_name; the character set matches the schema.sql CHECK, the preview-domain length budget is ≤55 (#246, see above)
+<portLabel> := [0-9]{4,}                        -- decimal; zero-pad when shorter than 4 digits, **do not truncate when longer than 4 digits** (port-pool ports are 5 digits)
 
--- 完整域示例：alice-p-22000.fde.erix.vip（= <fde>-p-<portLabel> + 伞域 fde.erix.vip）
+-- full-domain example: alice-p-22000.fde.erix.vip (= <fde>-p-<portLabel> + umbrella domain fde.erix.vip)
 ```
 
-| 段 | 字符集 | 长度 | 生成规则 |
+| segment | character set | length | generation rule |
 |---|---|---|---|
-| `<fde>` | `[a-z0-9-]`，小写，不以 `-` 开头/结尾 | 1..55（预览域名预算；字符集本身允许到 63，仅开户的域名口径收紧） | `users.fde_name`（= 容器名 `fde-<name>` 的 `<name>`、预览域名首段） |
-| `-p-` | 字面量 | 3 | 固定标记（P5 去项目化：原 `p-<project-name>` 的项目名段已删除） |
-| `<portLabel>` | `[0-9]` | ≥4 | 端口十进制：**不足 4 位零填充、超过 4 位不截断**（#246 号池端口是 5 位，如 `22000`；旧口径「恒 4 位、4000..4999」已作废） |
+| `<fde>` | `[a-z0-9-]`, lowercase, does not start or end with `-` | 1..55 (preview-domain budget; the character set itself allows up to 63, only the account-creation domain rule is tightened) | `users.fde_name` (= the `<name>` part of the container name `fde-<name>`, and the first segment of the preview domain) |
+| `-p-` | literal | 3 | fixed marker (P5 de-projectization: the project-name segment of the old `p-<project-name>` has been deleted) |
+| `<portLabel>` | `[0-9]` | ≥4 | port in decimal: **zero-pad when shorter than 4 digits, do not truncate when longer than 4 digits** (#246 port-pool ports are 5 digits, e.g. `22000`; the old rule "always 4 digits, 4000..4999" is voided) |
 
-- **不可变性（写死）**：`hostname` / `url` 是 allocation 的**一次性分配标识，运行期永不改写**。保证书签/分享链接/iframe/预览卡片不漂移（原理三「URL 稳定」，§8.2 项目级固定端口用途）。**唯一例外**：迁移 **0019** 把存量活行一次性重排进号池时同事务重写首标签端口段（决策者已接受「存量预览 URL 全部改写、旧链接失效」这个代价，§8.2）；除此之外只有 `released` 会让一个 host 退役。
-- **碰撞处理**：`fde_name` 全局唯一 + **端口在活行内全局唯一**（#246 起不再只是「同 FDE 内唯一」）⇒ hostname 天然无碰撞；兜底是两条唯一索引：`port_allocations_live_hostname_key`（schema.sql 既有）+ **`port_allocations_live_global_port_key`（迁移 0019）**。
-- **段长组合不在 schema 层**：schema.sql `users.fde_name` CHECK 只管字符集/单段 ≤63，不管「63 − 7」这类组合预算——组合口径由上述三层应用/DB 强制点执行（#202）。
+- **Immutability (hard-coded)**: `hostname` / `url` are a **one-off allocation identifier, never rewritten at runtime**. That is what keeps bookmarks / shared links / iframes / preview cards from drifting (principle three "URL stability"; §8.2 for the project-level fixed-port use). **The only exception**: when migration **0019** rearranges the existing live rows into the port pool in one shot, it rewrites the first-label port segment in the same transaction (the decision-maker has accepted the price "every existing preview URL is rewritten and the old links break", §8.2); apart from that, only `released` retires a host.
+- **Collision handling**: `fde_name` is globally unique + **the port is globally unique among live rows** (since #246 this is no longer merely "unique within the same FDE") ⇒ hostnames have no collision by construction; the backstop is two unique indexes: `port_allocations_live_hostname_key` (already present in schema.sql) + **`port_allocations_live_global_port_key` (migration 0019)**.
+- **Combined segment lengths are not handled at the schema layer**: the `users.fde_name` CHECK in schema.sql only governs the character set / a single label ≤63, not combination budgets like "63 − 7" — the combined rule is enforced by the application/DB enforcement points above (#202).
 
-### 8.6 `allocated → active` 的触发条件与幂等更新（写死）
+### 8.6 Trigger conditions for `allocated → active` and the idempotent update (hard-coded)
 
-> **裁决**：`allocated → active` 由 **首次 forward-auth 放行** 触发（预览链路首次成功授权）。选它而非「runner 上报监听」的理由：forward-auth 放行是「端口已经过边缘授权并实际被访问过」的确定信号，且**不需要新增任何 internal 端点**；「runner 上报监听」要求 agentd 可靠探测 detached dev server 的监听状态（额外探测机制 + 新端点）。model.md §2.2 已同步定稿。
+> **Ruling**: `allocated → active` is triggered by **the first forward-auth pass** (the first successful authorization on the preview path). Why this instead of "the runner reports a listener": a forward-auth pass is a definite signal that "the port has been authorized at the edge and was actually accessed", and it **adds no new internal endpoint at all**; "the runner reports a listener" would require agentd to reliably probe the listening state of a detached dev server (an extra probing mechanism + a new endpoint). model.md §2.2 has been synced to the same final wording.
 
-- **判定**：Traefik 回调 `/api/forward-auth`（portal.md §2.7）返回 `200 + X-Auth-User`（放行）即触发。
-- **写库时机**：portal 在**同一次 forward-auth 处理内**，放行判定通过后执行幂等升级：
+- **The test**: the Traefik callback to `/api/forward-auth` (portal.md §2.7) returns `200 + X-Auth-User` (a pass) — that triggers it.
+- **When the DB is written**: portal performs the idempotent upgrade **inside that same forward-auth handling**, after the pass test succeeds:
   ```sql
   UPDATE port_allocations
   SET state = 'active'
   WHERE id = $1 AND state = 'allocated';
   ```
-  `WHERE state='allocated'` 保证**幂等**：首次放行才升级，后续放行影响 0 行、不重复写；已 `released` 不会误升级。
-- **不触发路由重发布**：`allocated` 与 `active` 的转发语义一致（forward-auth 第 2 步两者都放行，portal.md §2.7），故升级**不写 route outbox、不重发 Traefik 路由**——`active` 只是 UI「在线」展示态 + 报表口径。
-- **重建恢复**：`active` 状态在 DB（原理三），FDE 容器 / Traefik 路由 / `ports.json` 重建后 **DB 里的 `state='active'` 不回落**（DB 是真相，重建只是重新物化派生视图）；reconciler 凭 DB 全量重建路由时按当前 `state` 生成，不依赖「是否曾放行」的历史事件。唯一回退路径是 `released`（项目删除 / run 结束 / reaper），无 `active → allocated` 逆转换。
-- **语义边界（尽力而为，不是强在线探针）**：forward-auth 放行只证明「授权通过且请求到达边缘」，**不**证明上游 dev server 返回 200（授权与上游健康是两件事）。因此 `active` 的语义 =「已获准访问过」，UI「在线」应按此口径；dev server 强在线探针（reconciler 定期对上游 200 探测）留作 P2 预览卡片可选增强，P1 不做。
-- **P1 影响**：P1 无预览路由（deploy-contract.md §7 P1 范围），故 P1 期间 allocation 恒为 `allocated`，`active` 只在 P2 预览启用后出现；不影响 P1 端口分配/物化/回收。
+  `WHERE state='allocated'` guarantees **idempotence**: only the first pass upgrades, later passes affect 0 rows and never write again; an already `released` row is never upgraded by mistake.
+- **No route re-publish**: `allocated` and `active` have identical forwarding semantics (forward-auth step 2 passes both, portal.md §2.7), so the upgrade **writes nothing to the route outbox and re-sends no Traefik route** — `active` is only a UI "online" display state plus a reporting measure.
+- **Recovery after a rebuild**: the `active` state lives in the DB (principle three); after the FDE container / Traefik routes / `ports.json` are rebuilt, **`state='active'` in the DB does not fall back** (the DB is the source of truth, a rebuild merely re-materializes the derived view). When the reconciler rebuilds all routes from the DB it generates them from the current `state` and does not depend on historical "was it ever passed" events. The only path backwards is `released` (project deletion / run end / reaper); there is no `active → allocated` reverse transition.
+- **Semantic boundary (best effort, not a hard online probe)**: a forward-auth pass only proves "authorization passed and the request reached the edge"; it does **not** prove that the upstream dev server returned 200 (authorization and upstream health are two different things). Therefore the meaning of `active` = "has been authorized and accessed", and the UI "online" indicator should follow that measure; a hard online probe of the dev server (the reconciler periodically probing the upstream for a 200) is left as an optional P2 preview-card enhancement, not done in P1.
+- **P1 impact**: P1 has no preview routes (deploy-contract.md §7 P1 scope), so during P1 an allocation stays `allocated` and `active` only appears once P2 previews are enabled; this does not affect P1 port allocation / materialization / reclamation.
 
 ---
 
-## 9. 数据模型
+## 9. Data model
 
-### 9.1 表清单（草案）
+### 9.1 Table list (draft)
 
-> **表结构以 [`schema.sql`](../data/schema.sql) + [`model.md`](../data/model.md) 为唯一事实来源**（可执行 DDL，`psql -f` 空库可实测）。本节不再维护内联草图表清单——历史草案遗漏了新表与 `client_event_id`、且 checkpoint 的 `seq` 口径过时，直接引用以消歧。
+> **The table structures take [`schema.sql`](../data/schema.sql) + [`model.md`](../data/model.md) as the single source of truth** (executable DDL, measured to run against an empty database with `psql -f`). This section no longer maintains an inline draft table list — the historical drafts left out new tables and `client_event_id`, and the checkpoint `seq` rule was outdated, so we reference them directly to remove the ambiguity.
 >
-> 表分组一览（写入方 / 状态机 / 三份数据边界见 model.md §0/§2/§3）：
-> - 账号与认证：`users` / `login_sessions` / `api_tokens`
-> - 容器与项目：`containers` / `projects`
-> - 会话与对话：`chat_sessions` / `runs` / `messages`
-> - 端口分配与路由：`port_allocations` / `route_outbox` / `route_revisions`
-> - 引擎持久化：`transcript_rounds` / `transcript_recovery_rows` / `run_events`（含 `client_event_id`）
->   （~~每 run 单行那张快照表~~ 已随 issue #640 由迁移 `0041` 撤：erix-agent 0.33.0 起没有 run snapshot）
-> - 工具与审批：`tool_calls` / `tool_outputs` / `judge_decisions` / `approvals` / `artifacts`
-> - 用量与审计：`usage_ledger` / `audit_log`
-> - 任务队列：`run_queue`（含租约字段）
-> - 网络与 IPAM：`fde_networks`
-> - LLM 网关绑定：`fde_llm_bindings`
+> Tables grouped at a glance (for the writers / state machines / the boundaries between the three kinds of data see model.md §0/§2/§3):
+> - Accounts and authentication: `users` / `login_sessions` / `api_tokens`
+> - Containers and projects: `containers` / `projects`
+> - Sessions and conversations: `chat_sessions` / `runs` / `messages`
+> - Port allocation and routing: `port_allocations` / `route_outbox` / `route_revisions`
+> - Engine persistence: `transcript_rounds` / `transcript_recovery_rows` / `run_events` (includes `client_event_id`)
+>   (~~that single-row-per-run snapshot table~~ was removed by migration `0041` along with issue #640: since erix-agent 0.33.0 there is no run snapshot)
+> - Tools and approvals: `tool_calls` / `tool_outputs` / `judge_decisions` / `approvals` / `artifacts`
+> - Usage and audit: `usage_ledger` / `audit_log`
+> - Task queue: `run_queue` (includes the lease fields)
+> - Networking and IPAM: `fde_networks`
+> - LLM gateway bindings: `fde_llm_bindings`
 
-### 9.2 三份数据不可混（重要）
+### 9.2 The three kinds of data must not be mixed (important)
 
-| 层 | 内容 | 谁看 | 可折叠 |
+| Layer | Content | Who reads it | Foldable |
 |---|---|---|---|
-| ① `messages` | 人看的对话（含 `synthetic` 标记） | UI / 人类 | 否 |
-| ② `transcript_rounds` | canonical 消息（模型上下文 + resume 源） | `runToolLoop` | 是（fold 只影响视图，档案完整） |
-| ③ `run_events` | 流式事件日志（带 seq） | 前端 / 重放 | 否 |
+| ① `messages` | The conversation humans read (includes the `synthetic` marker) | UI / humans | No |
+| ② `transcript_rounds` | canonical messages (the model context + the resume source) | `runToolLoop` | Yes (fold only affects the view, the archive stays complete) |
+| ③ `run_events` | The streaming event log (carries seq) | Frontend / replay | No |
 
-> **①≠②**。judge 会在 transcript 里注入 **user role 的合成消息**（如「【审计拦截】方向可能偏…」），wrapup 协议、方向提示、nudge 也都会进去。直接渲染 = 用户以为这话是自己说的。→ `messages.synthetic` 必须过滤/标记。
+> **①≠②**. judge injects **synthetic messages carrying the user role** into the transcript (for instance "[audit interception] the direction may be drifting…"), and the wrapup protocol, direction hints and nudges all go in there too. Rendering them directly = the user thinks they said it themselves. → `messages.synthetic` must be filtered or marked.
 
-### 9.3 store 适配器（接 erix-agent）
+### 9.3 The store adapter (plugging into erix-agent)
 
-实现 erix-agent 0.14.0 的 `TranscriptStore`：必需 `appendRound / load`；配对的 `saveRunState / loadRunState`、`markRunState` 是可选能力。Station adapter 通过 `erix-agent/contract-tests` 校验；详见 runner-integration §9。
+Implement erix-agent 0.14.0's `TranscriptStore`: `appendRound / load` are required; the paired `saveRunState / loadRunState` and `markRunState` are optional capabilities. The Station adapter is validated through `erix-agent/contract-tests`; see runner-integration §9 for details.
 
-四条注意：
+Four cautions:
 
-1. ~~**run snapshot 能力须成对**（`saveRunSnapshot` + `loadLatestRunSnapshot`）……~~ **已作废（issue #640）**：erix-agent 0.33.0 把 run snapshot 整个退役，本站已删这两个方法、agentd 转发、四个 internal 端点与承载表（迁移 `0041`）。恢复只靠账本（轮记录 + `transcript_recovery_rows`）。`checkpoint_failed` 作为**旧档案错误码**仍留在可重试值域里（理由见 `runner/lib/termination.js`），但新 run 不再产出它。
-2. **store adapter 必须包 retry**（这条不变，只是对象换成**账本写**：`appendRound` / `saveRunState` / 恢复行）。adapter = 调 portal internal 端点的 HTTP adapter（不直连 DB，D1'/D2'），重试参数见 [runner-integration.md](runner-integration.md) §9.2。
-3. **runId 用 UUID**，不要用 cwd 派生（多用户下会撞）。
-4. `run_events` / 用量 / session 状态**不属于** `TranscriptStore` 契约 → 由 portal 在 internal 端点侧补齐（事件落库与 seq 分配、`last_seq` 推进、`usage_ledger` 记账；agentd 只负责上报，runner-integration §4.2/§7）。
+1. ~~**The run snapshot capabilities must come in pairs** (`saveRunSnapshot` + `loadLatestRunSnapshot`)……~~ **Obsoleted (issue #640)**: erix-agent 0.33.0 retired run snapshot entirely; this site has deleted those two methods, the agentd forwarding, the four internal endpoints and the table backing them (migration `0041`). Recovery relies only on the ledger (round records + `transcript_recovery_rows`). `checkpoint_failed` stays in the retryable value domain as **a legacy archive error code** (for the reason see `runner/lib/termination.js`), but new runs no longer produce it.
+2. **The store adapter must wrap retry** (this rule is unchanged; only the target is now **ledger writes**: `appendRound` / `saveRunState` / recovery rows). The adapter = an HTTP adapter that calls portal internal endpoints (no direct DB connection, D1'/D2'); the retry parameters are in [runner-integration.md](runner-integration.md) §9.2.
+3. **Use a UUID for runId**; do not derive it from cwd (it collides when there are several users).
+4. `run_events` / usage / session state do **not belong** to the `TranscriptStore` contract → portal fills them in on the internal endpoint side (persisting events and assigning seq, advancing `last_seq`, `usage_ledger` bookkeeping; agentd is only responsible for reporting, runner-integration §4.2/§7).
 
-> **原「⚠️ 强烈建议：本地 file 优先 + DB 异步复制」已按决策者裁定作废（2026-09，issue #3 评论，D2'）**：存储为**纯 DB（Postgres），不做 file 副本**；runner 的 TranscriptStore 实现 = 调 portal internal 端点的 HTTP adapter。中心 DB 抖动风险改由 adapter 重试包装补偿（runner-integration §9.2），代价（抖动超过重试窗口会使在跑任务 `checkpoint_failed` 失败）记录在 runner-integration §9.4。
+> **The original "⚠️ Strongly recommended: local file first + async replication to the DB" has been obsoleted by the decision-maker's ruling (2026-09, issue #3 comment, D2')**: storage is **pure DB (Postgres), with no file copy**; the runner's TranscriptStore implementation = an HTTP adapter that calls portal internal endpoints. The central-DB jitter risk is instead compensated by the adapter's retry wrapper (runner-integration §9.2), and its cost (jitter beyond the retry window makes a running task fail with `checkpoint_failed`) is recorded in runner-integration §9.4.
 
 ---
 
-## 10. 事件流与实时层
+## 10. The event stream and the realtime layer
 
-### 10.1 事件信封
+### 10.1 The event envelope
 
-| erix 回调 | 信封 |
+| erix callback | Envelope |
 |---|---|
-| `onEvent`（`round_start`/`attempt`/`tool_use`/`tool_result`/`usage`/`round_end`/…） | `{seq, ts, session_id, run_id, type: 同 LoopEvent}`（其中 `usage` 类事件**仅实时展示**，不参与记账，见下） |
+| `onEvent` (`round_start`/`attempt`/`tool_use`/`tool_result`/`usage`/`round_end`/…) | `{seq, ts, session_id, run_id, type: same as LoopEvent}` (among these the `usage`-type events are **for realtime display only** and do not take part in bookkeeping, see below) |
 | `onDelta` / `onReasoningDelta` | `{type:"assistant_delta"｜"reasoning_delta", text}` |
-| `onToolCall`（参数增量） | `{type:"tool_call_delta", ...}` |
+| `onToolCall` (argument deltas) | `{type:"tool_call_delta", ...}` |
 | `onJudge` | `{type:"judge", kind, action, decision}` |
-| `runToolLoop` 返回值 | 喂 U2 终态载荷（`termination`/`usage`/`rounds`/`final_text`），**不直接产事件**——`run_end` 事件由 portal 在 U2 终态事务合成（runner §7.6） |
+| The `runToolLoop` return value | Feeds the U2 terminal payload (`termination`/`usage`/`rounds`/`final_text`), and **does not produce events directly** — the `run_end` event is synthesized by portal inside the U2 terminal transaction (runner §7.6) |
 
-`seq`（erix 不提供）由宿主在落库时分配。
+`seq` (erix does not provide it) is assigned by the host when the rows are persisted.
 
-> **usage 唯一权威来源**：记账以 `onUsage`（随 U2 终态载荷 `usage` 上报 → `runs.usage` + `usage_ledger`，`source='erix'`，一 run 一条）为准；`onEvent` 中出现的 `usage` 类事件**只作实时展示、不产生第二条记账**（runner-integration §4.2/§6.3）。
-> **`run_end` 唯一产生方**：portal 由 U2 终态合成（worker 不再经 U3 发 `run_end`，runner §7.6）——上表「runToolLoop 返回值」一行只说明数据来源，不表示 worker 直接发事件。
+> **The single authoritative source of usage**: bookkeeping defers to `onUsage` (reported along with the U2 terminal payload `usage` → `runs.usage` + `usage_ledger`, `source='erix'`, one row per run); the `usage`-type events that appear in `onEvent` are **only for realtime display and produce no second bookkeeping row** (runner-integration §4.2/§6.3).
+> **The single producer of `run_end`**: portal synthesizes it from the U2 terminal state (the worker no longer sends `run_end` through U3, runner §7.6) — the "runToolLoop return value" row in the table above only states where the data comes from, it does not mean the worker emits events directly.
 
-### 10.2 传输
+### 10.2 Transport
 
-- **SSE 而非 WebSocket**：事件单向（输入走 POST），SSE 自带断线重连 + `Last-Event-ID`
-- **事件先落 DB，portal 从 DB 读并推流**——不直接透传容器的流。好处：**portal 重启不杀正在跑的任务**（run loop 在容器、状态在 DB）；多端同步；断线按 seq 补发
-- 单节点用进程内 EventEmitter 即可；多节点再上 DB LISTEN/NOTIFY 或 pub/sub
+- **SSE rather than WebSocket**: events are one-way (input goes over POST), and SSE brings its own disconnect-reconnect plus `Last-Event-ID`
+- **Events are persisted to the DB first, then portal reads from the DB and pushes the stream** — it does not pass the container's stream straight through. The benefits: **a portal restart does not kill the tasks that are running** (the run loop is in the container, the state is in the DB); synchronization across several clients; after a disconnect, missed events are replayed by seq
+- A single node only needs an in-process EventEmitter; with several nodes, add DB LISTEN/NOTIFY or pub/sub
 
-### 10.3 portal ↔ 容器（全出站，B 方案；决策者 2026-09，issue #3 评论）
+### 10.3 portal ↔ container (entirely outbound, option B; the decision-maker 2026-09, issue #3 comment)
 
-> 本节按决策者裁定重写（D1'/D2'，覆盖原「portal → 容器 push + 容器写 DB」描述）。完整协议（端点、租约、事件批量、审批中转）见 [runner-integration.md](runner-integration.md) §4；internal 端点契约见 [../api/portal.md](../api/portal.md) §9。
+> This section was rewritten according to the decision-maker's ruling (D1'/D2', superseding the original description "portal → container push + the container writes the DB"). For the complete protocol (endpoints, leases, event batching, approval relay) see [runner-integration.md](runner-integration.md) §4; for the internal endpoint contract see [../api/portal.md](../api/portal.md) §9.
 
-- **容器 → portal**：唯一通道 = portal 的 **internal HTTP API**（`/api/internal/*`，H-B 定稿 D-5（issue #5）：**经 Traefik**——`Host(station.<base>) && PathPrefix(/api/internal)` + `ipAllowList`（由 `fde_networks` 精确派生，每 `subnet` 一条，topology.md §5.1）限源后回环到 portal `127.0.0.1:8080`；容器侧经 `--add-host station.<base>:<网关IP>` 访问，见 topology.md §4-L3。原「仅 `control` 网络可达、不经 Traefik」随 `control` 取消一并作废）。所有平台状态写入（事件 / transcript / checkpoint / 用量 / 审批 / 状态收敛）都经该 API 由 **portal 落库**——**容器不直连 DB，Postgres 的业务写方只有 portal**。容器唯一的平台凭据是 **per-container token**（建容器时生成、存 DB、注入容器 env），每个请求以 `Authorization: Bearer` 出示，且只能操作本 FDE 的资源。
-- **portal → 容器**：**不主动推、不要求容器监听端口**。改为 agentd 出站维持 **SSE 长连接（下行）**：派单唤醒 hint / 审批决定 / 停止指令 / 吊销；派单本身为**拉取**（claim 长轮询 hold + portal 侧 NOTIFY/事件唤醒；push 作为 P2 优化后置 ⚠️ 待决策者确认）。
-- **租约与心跳**（参数 ⚠️ 待决策者确认）：claim 发租约（lease 90s），心跳 15s 续期并兼作停止指令的兜底轮询；连续 3 次心跳丢失（45s）判容器死，租约到期允许 re-claim。
-- **取消**：`AbortController` 跨不了进程 → portal 写 DB `cancel_requested_at` 标记，经 SSE `stop_request` 下发 + 心跳响应兜底，agentd abort 对应 worker；终态收敛仍由 runner 侧上报、portal 落库。
-- **为什么这样做**：容器是信任边界（原理一）——DB 凭据不进容器（泄漏面最小化，offboarding 吊销 token 即断）；容器零监听零入站（攻击面最小化，容器侧无需鉴权实现）；portal 无需感知容器在线（心跳即在线证明）。
+- **container → portal**: the only channel = portal's **internal HTTP API** (`/api/internal/*`, H-B final D-5, issue #5: **through Traefik** — `Host(station.<base>) && PathPrefix(/api/internal)` + `ipAllowList` (derived exactly from `fde_networks`, one entry per `subnet`, topology.md §5.1) restricting the source, then looping back to portal's `127.0.0.1:8080`; the container side reaches it through `--add-host station.<base>:<gateway IP>`, see topology.md §4-L3. The original "reachable only from the `control` network, not through Traefik" was obsoleted together with the cancellation of `control`). All platform state writes (events / transcript / checkpoint / usage / approvals / state convergence) go through that API and are **persisted by portal to the DB** — **the container does not connect to the DB directly, and portal is the only business writer in Postgres**. The container's only platform credential is the **per-container token** (generated when the container is created, stored in the DB, injected into the container env), presented on every request with `Authorization: Bearer`, and it may only operate on this FDE's resources.
+- **portal → container**: **no active push, and the container listens on no port**. Instead agentd keeps an outbound **long-lived SSE connection (downstream)**: dispatch wake hints / approval decisions / stop commands / revocation; dispatching itself is **pull** (claim long-poll hold + NOTIFY/event wake on the portal side; push is deferred as a P2 optimization ⚠️ pending the decision-maker's confirmation).
+- **Lease and heartbeat** (parameters ⚠️ pending the decision-maker's confirmation): claim issues a lease (lease 90s), the heartbeat renews every 15s and doubles as the fallback poll for stop commands; 3 consecutive lost heartbeats (45s) declare the container dead, and lease expiry allows re-claim.
+- **Cancellation**: `AbortController` cannot cross processes → portal writes a `cancel_requested_at` marker in the DB, delivers it over the SSE `stop_request` with the heartbeat response as fallback, and agentd aborts the matching worker; terminal-state convergence is still reported by the runner side and persisted by portal.
+- **Why do it this way**: the container is the trust boundary (principle one) — DB credentials never enter the container (the leak surface is minimized, and revoking the token at offboarding cuts it off); the container has zero listening and zero inbound (the attack surface is minimized, and no authorization implementation is needed on the container side); portal does not need to know whether a container is online (the heartbeat is the proof of being online).
 
 ---
 
-## 11. LLM 接入与出口管控
+## 11. LLM access and egress control
 
-> **方向与实施更新（issue #117，2026-10-03）**：已恢复 LiteLLM per-FDE virtual key 方案并完成 phase 2：LiteLLM 是 credential 与模型目录真相源；portal admin API 代理 credentials/models，Station binding 存 LiteLLM `model_info.id`、数据面 `model_name` 与 virtual key；Traefik 每 FDE 按来源子网注入 key，所有 router 共用 `llm-gateway` data-plane service。`model_info.id` 与请求体中的 `model_name` 是不同值，不能互换。实现细节见 [`../data/model.md`](../data/model.md) §1.20；本节中注明 2026-09-20 的直连上游描述均为历史方案。
+> **Direction and implementation update (issue #117, 2026-10-03)**: the LiteLLM per-FDE virtual key scheme has been restored and phase 2 is complete: LiteLLM is the source of truth for credentials and for the model catalogue; the portal admin API proxies credentials/models, and the Station binding stores the LiteLLM `model_info.id`, the data-plane `model_name` and the virtual key; Traefik injects the key per FDE according to the source subnet, and all routers share the `llm-gateway` data-plane service. `model_info.id` and the `model_name` in the request body are different values and must not be swapped. For implementation details see [`../data/model.md`](../data/model.md) §1.20; the direct-to-upstream descriptions marked 2026-09-20 in this section are all the historical scheme.
 
-### 11.1 先拆问题
+### 11.1 First, break the problem down
 
-| # | 问题 | 本质 |
+| # | Question | Essence |
 |---|---|---|
-| i | 上游凭据归谁持有 | 公司统一 token hub vs portal 自持 |
-| ii | FDE 能不能改 endpoint/model/key | **控制面强制，本质是网络出口问题** |
-| iii | 数据能不能发到外部 LLM | **网络出口问题** |
+| i | Who holds the upstream credentials | A company-wide token hub vs portal holding them itself |
+| ii | Can an FDE change endpoint/model/key | **Enforced on the control plane; in essence it is a network egress problem** |
+| iii | Can data be sent out to an external LLM | **A network egress problem** |
 
-### 11.2 核心洞察（决定方案）
+### 11.2 The core insight (what drives the approach)
 
-> **FDE 在自己容器里有 shell，不可能靠文件权限阻止他改配置。**
-> 只读挂载、非 root、平台注入——**只能防「误改」**。他能 kill 掉 runner 自己起一个进程，或直接 `curl` 外部 API。
+> **The FDE has a shell inside their own container; you cannot stop them from editing the config with file permissions.**
+> Read-only mounts, non-root, platform injection — **can only prevent "accidental edits"**. They can kill the runner and start their own process, or `curl` an external API directly.
 
-**唯一有效的保证是：网络到不了。** 把 LLM 网关做成唯一可达的 LLM 出口，其他 LLM 域名 DNS 不解析 / IP 不可达 → 改 endpoint、换 key 均无效。
+**The only effective guarantee is: the network cannot reach it.** Make the LLM gateway the only reachable LLM egress; other LLM domains get no DNS resolution / the IP is unreachable → changing the endpoint or swapping the key is equally ineffective.
 
-> **职责边界（决策者 2026-09，issue #3）**：「网络到不了」由**网络层出口策略**实现，属**安全团队职责**，平台不负实施责任。技术事实：Docker 容器默认经宿主机 NAT 出网且无任何限制；出口策略只能在网络层实施（宿主机 iptables/nftables 按 docker 网络/容器 IP/veth 接口、或强制 egress 代理按域名白名单、或网络设备对容器所在网段做策略），平台业务代码实现不了。平台侧不可推卸的部分是**凭据红线**：容器内**零 LLM 凭据**（H-B 后连虚拟 key 也不放——仅占位 key + endpoint，真实虚拟 key 由 Traefik 按来源子网注入，§11.3），永不下放下游真实 key。
+> **Responsibility boundary (the decision-maker 2026-09, issue #3)**: "the network cannot reach it" is implemented by the **network-layer egress policy** and is the **security team's responsibility**; the platform bears no implementation responsibility. The technical fact: Docker containers egress through the host NAT by default with no restrictions; the egress policy can only be enforced at the network layer (host iptables/nftables keyed on the docker network / container IP / veth interface, or a forced egress proxy with a domain allowlist, or network-device policy on the segment the containers sit on), and the platform's business code cannot implement it. The non-transferable part on the platform side is the **credential red line**: **zero LLM credentials** in the container (after H-B even the virtual key is not placed there — only a placeholder key + endpoint; the real virtual key is injected by Traefik per source subnet, §11.3), and the downstream real key is never delivered down.
 
-### 11.3 模式对比
+### 11.3 Mode comparison
 
-| 模式 | 形态 | key 进容器 | 能改 endpoint 绕过 | 需自写代理 |
+| Mode | Shape | key enters the container | Can the endpoint be changed to bypass | Needs a self-written proxy |
 |---|---|---|---|---|
-| A 直连 | 容器 → 网关（per-FDE 虚拟 key） | 是 | **能**（除非做出口管控） | 否 |
-| B 经 portal | 容器 → portal → 上游 | 否 | 不能 | **是**（SSE 透传） |
-| **C 网络强制（选定）** | 容器 → Traefik（按来源子网注入凭据）→ 网关，**且网关是唯一可达的 LLM 出口**（前提：安全团队网络层出口策略已实施，issue #3） | **否**（H-B 定稿 D-4，issue #5：容器零 LLM 凭据，Traefik 按 `ClientIP` 注入） | **不能** | 否 |
+| A Direct | container → gateway (per-FDE virtual key) | Yes | **Yes** (unless egress control is enforced) | No |
+| B Via portal | container → portal → upstream | No | Cannot | **Yes** (SSE passthrough) |
+| **C Network-enforced (selected)** | container → Traefik (injects the credential per source subnet) → gateway, **and the gateway is the only reachable LLM egress** (precondition: the security team's network-layer egress policy is already implemented, issue #3) | **No** (H-B final D-4, issue #5: zero LLM credentials in the container, Traefik injects per `ClientIP`) | **Cannot** | No |
 
-**选 C**：用现成网关做（不自己写流式代理），当前采用 LiteLLM；2026-09-20「上游直发 per-FDE key」是已被 issue #117 取代的历史方案。portal 只做：
+**Choose C**: build it on an off-the-shelf gateway (don't write your own streaming proxy); LiteLLM is currently adopted; the 2026-09-20 "direct-to-upstream per-FDE key" is a historical scheme already superseded by issue #117. The portal only does:
 
-1. 开通账号时调网关 admin API **建虚拟 key**（额度、模型白名单、别名 `alice@client-x`）——key 随后由 portal（经 reconciler）写入**宿主 Traefik 动态配置**（文件权限 600，仅 portal 可写、Traefik 只读），**不下发容器**
-2. 禁用账号时**吊销**（删 key + 删对应 LLM 注入路由）
-3. 定期拉用量 → 落 `usage_ledger`，做**业务口径**（按 FDE / 按客户项目，网关不知道这层映射）
+1. When provisioning an account, call the gateway admin API to **create a virtual key** (quota, model allowlist, alias `alice@client-x`) — the key is then written by the portal (via the reconciler) into the **host Traefik dynamic config** (file permission 600, only the portal can write, Traefik read-only), **never delivered to the container**
+2. When disabling an account, **revoke** (delete the key + delete the corresponding LLM injection route)
+3. Periodically pull usage → land it in `usage_ledger`, doing the **business-level accounting** (per FDE / per customer project; the gateway doesn't know this mapping layer)
 
-→ 待 Q1 确认公司是否已有网关；没有则先起一个网关容器（候选分析见 [`llm-gateway/llm-gateway-selection.md`](llm-gateway/llm-gateway-selection.md)：默认且唯一推荐 LiteLLM；one-api / one-hub 因停更淘汰，new-api 因源码级验证不达标出局——429 语义缺失、鉴权契约 rc 期间重写、凭据通道不可收紧，详见 [`llm-gateway/new-api-api-analysis.md`](llm-gateway/new-api-api-analysis.md)），仍走 C。
+→ Pending Q1 to confirm whether the company already has a gateway; if not, start a gateway container first (for the candidate analysis see [`llm-gateway/llm-gateway-selection.md`](llm-gateway/llm-gateway-selection.md): LiteLLM is the default and the only recommendation; one-api / one-hub are dropped because they have stopped being updated, and new-api is out because source-level verification fell short — missing 429 semantics, the auth contract rewritten during the rc period, and the credential channel cannot be tightened; for details see [`llm-gateway/new-api-api-analysis.md`](llm-gateway/new-api-api-analysis.md)), still go with C.
 
-> **H-B 链路（决策者 2026-09 定稿，issue #5 D-4；实测见 topology.md §10 证据 8）**：agent/worker 只认 `llm.<base>`——容器内**零 LLM 凭据**，仅占位 key + `endpoint=https://llm.<base>/v1`；请求经 Traefik（host:443），router `Host(llm.<base>) && ClientIP(<该 FDE 精确 subnet>，默认 `10.200.<n>.0/29`、大 FDE `10.201.<n>.0/28`)` 按**网络来源**判定身份，headers middleware **覆盖** `Authorization: Bearer <该 FDE binding 的真实上游 api_key>`（容器自带的任何 `Authorization` 均被覆盖；**2026-09-20 修订，issue #38**：不再注入 `X-FDE-Identity`、不再有平台虚拟 key——路由按 `fde_llm_bindings`（必须含 api_key）生成，无 binding 无路由，LLM 段独立文件 `llm-routes.yml` mode 600）；service = per-provider `llm-provider-<id>` → `llm_providers.base_url`（如 mock 数据面回环 `127.0.0.1:4000`，**上游直发**）；provider admin 配置面走 portal admin API。**禁止无 ClientIP 条件的兜底路由**（无匹配来源 404 = 默认拒绝）。配套：`aliasHeadersStrategy: delete`、provider service `flushInterval` 调小、LLM 路由配置 600（§6.4，topology.md §6）。（原「网关 admin 面不发布、只在 backend 网络」随 LiteLLM hub 取消而移除——issue #38，2026-09-20。）
+> **H-B chain (the decision-maker 2026-09 final, issue #5 D-4; for measured evidence see topology.md §10 evidence 8)**: agent/worker only recognize `llm.<base>` — **zero LLM credentials** in the container, only a placeholder key + `endpoint=https://llm.<base>/v1`; requests go through Traefik (host:443), the router `Host(llm.<base>) && ClientIP(<the exact subnet of that FDE>, default `10.200.<n>.0/29`; large FDE `10.201.<n>.0/28`)` judges identity by **network source**; the headers middleware **overwrites** `Authorization: Bearer <the real upstream api_key of that FDE binding>` (any `Authorization` the container brings is overwritten; **2026-09-20 revision, issue #38**: no longer inject `X-FDE-Identity`; no more platform virtual key — routes are generated from `fde_llm_bindings` (must contain api_key), no binding, no route, the LLM section is a separate file `llm-routes.yml` mode 600); service = per-provider `llm-provider-<id>` → `llm_providers.base_url` (e.g. the mock data-plane loopback `127.0.0.1:4000`, **direct to upstream**); the provider admin config plane goes through the portal admin API. **No fallback route without a ClientIP condition** (no matching source 404 = default deny). Supporting pieces: `aliasHeadersStrategy: delete`; provider service `flushInterval` reduced; LLM route config 600 (§6.4, topology.md §6). (the original "the gateway admin plane is not published, only on the backend network" was removed when the LiteLLM hub was cancelled — issue #38, 2026-09-20.)
 
-> **澄清（归属归位）**：LLM 网关是**独立组件**——公司已有网关，或平台另起的网关容器（如 LiteLLM），**不是 portal 内部的实现模块**；portal 侧只有「租户绑定」逻辑（上面的 1/2/3）。Q1（公司是否已有网关）保持未决，本文不替选型拍板。
+> **Clarification (attribution relocated)**: the LLM gateway is an **independent component** — the company already has a gateway, or a gateway container the platform stands up separately (e.g. LiteLLM); it is **not an internal implementation module of the portal**; on the portal side there is only the "tenant binding" logic (items 1/2/3 above). Q1 (whether the company already has a gateway) remains open; this document does not make the selection call for you.
 
-> 模式 C 的「唯一可达」是**依赖外部网络策略实现的前提**（安全团队职责，issue #3），不是平台自身交付物；该前提未成立时，模式 C 退化为「模式 A + 审计告警」（见 §11.4 降级路径）。
+> Mode C's "only reachable" is **a precondition that depends on an external network policy being implemented** (the security team's responsibility, issue #3), not a deliverable of the platform itself; when that precondition does not hold, Mode C degrades to "Mode A + audit alerts" (see the §11.4 degradation path).
 
-### 11.4 配套细节
+### 11.4 Supporting details
 
-- **容器内零 LLM 凭据**（H-B 定稿 D-4，issue #5）：容器 config 里只有占位 key + `endpoint=https://llm.<base>/v1`（`llm.<base>` 经 §5.3 hosts 注入解析到本 FDE 网关 IP）；Station DB 只存 LiteLLM virtual key（`fde_llm_bindings.api_key`），不存上游 `api_key`；virtual key 由 portal 注入宿主 Traefik 动态配置 `llm-routes.yml`（**600**，portal 可写、Traefik 只读；存储纪律见 [`../data/model.md`](../data/model.md) §1.20）。
-- **judge / fold 用便宜模型**：`ModelConfigProvider.resolve(slot)` 支持 `default` / `audit` / `fold`；长任务 judge 会 +10~30% 调用量
-- **额度用尽**：网关 429 → erix 分类 `KitError(rate_limited, retryable)` → 宿主需友好提示，且避免重试继续烧配额
-- **对账**：网关 usage 与 erix `onUsage` 两套数都要记（差异来自 judge/fold 的额外调用）
-- **出口 allowlist 移交给安全团队的网络层策略**（白名单内容由安全团队维护）：npm registry、pypi、GitHub/内部 git、镜像仓库；**LLM 域名不在白名单**——这是「唯一出口」的实现方式（决策者 2026-09，issue #3）。平台对安全团队的接口：容器网络名/命名规范（`fde-<name>`）+ 子网段 `10.200.0.0/16` 与 `10.201.0.0/16`（默认池 `/29` 与大 FDE `/28` 池；均保留给 FDE 网络专用，`control` 已取消，H-B 定稿 issue #5）、审计事件、以及「上游 LLM 只经网关」的架构事实
-- 若安全团队的出口策略未实施 → 「防用外部 key」降级为**审计 + 告警**，须管理层**书面知情**（性质不同）
+- **Zero LLM credentials in the container** (H-B final D-4, issue #5): the container config holds only a placeholder key + `endpoint=https://llm.<base>/v1` (`llm.<base>` resolves via the §5.3 hosts injection to this FDE's gateway IP); the Station DB stores only the LiteLLM virtual key (`fde_llm_bindings.api_key`), not the upstream `api_key`; the virtual key is injected by the portal into the host Traefik dynamic config `llm-routes.yml` (**600**, the portal can write, Traefik read-only; for storage discipline see [`../data/model.md`](../data/model.md) §1.20).
+- **Use cheaper models for judge / fold**: `ModelConfigProvider.resolve(slot)` supports `default` / `audit` / `fold`; a long-running judge adds +10~30% to the call volume
+- **Quota exhausted**: the gateway 429 → erix classifies it as `KitError(rate_limited, retryable)` → the host must show a friendly prompt, and avoid letting retries keep burning quota
+- **Reconciliation**: both the gateway's usage and erix's `onUsage` numbers must be recorded (the difference comes from judge/fold's extra calls)
+- **The egress allowlist is handed over to the security team's network-layer policy** (the allowlist contents are maintained by the security team): npm registry, pypi, GitHub/internal git, image registries; **LLM domains are not on the allowlist** — this is how "the only egress" is implemented (the decision-maker 2026-09, issue #3). The platform's interface to the security team: the container network name/naming convention (`fde-<name>`) + the subnet segments `10.200.0.0/16` and `10.201.0.0/16` (the default pool `/29` and the large-FDE `/28` pool; both are reserved exclusively for FDE networks, `control` has been removed, H-B final issue #5), audit events, and the architectural fact that "upstream LLMs go only through the gateway"
+- If the security team's egress policy is not implemented → "preventing the use of external keys" degrades to **audit + alerts**, and management must give **written acknowledgement** (a different nature)
 
-**LiteLLM 接入侧的事实面**（261124 自 `AGENTS.md` 热层搬入；热层只留判据）
+**The factual surface of the LiteLLM integration side** (moved in from the `AGENTS.md` hot layer on 261124; the hot layer keeps only the criteria)
 
-- **起栈形态**：`station-litellm` 是**可选 `litellm` profile**，需显式 `docker compose --profile litellm up -d`；
-  数据面与管理面**同端口**（端口与变量见 `docs/env.md` §8.2 / deploy-contract §2）。
-- **虚拟 key 明文为什么入库**：Traefik headers middleware 注入需要明文 ⇒ 明文只存
-  `fde_llm_bindings.api_key`（存储纪律见 `docs/data/model.md`）；**同 alias 铸新 key 会撞 LiteLLM
-  的唯一约束**，所以改配置只能走 `/key/update` 原地更新白名单。
-- **旧 `api_key`（上游真 key）已在迁移 `0010` 被清除并置 `revoked`** ⇒ 上游真 key 现在只存在于
-  LiteLLM credential（加密存 LiteLLM DB）。
-- **credential 没有启停语义**：模型的启停只能映射到 `/model/block|unblock`。
-- **`litellm_params.model`（管理台「Upstream model id」）不自动加前缀**：要写成
-  `<provider 前缀>/<上游模型>`（如 `openai/deepseek-flash`）——显式优于隐式。
-- **不对外暴露 LiteLLM 自带 UI**（不在验收面上，其前端有已知缺陷）。
-- **端到端 mock 响应由 LiteLLM 原生 `mock_response` 提供**；`station-mock-llm` 与
-  `portal/mock-gateway/` 已删除。LLM 集成 e2e（`wp3a`/`wp3b`/`wp4`/`wp5`/`wp6`）通过管理台 API
-  建 credential / mock model 与 FDE binding，覆盖虚拟 key 白名单与注入链，已不依赖旧架构。
+- **Stack bring-up shape**: `station-litellm` is an **optional `litellm` profile**, requiring an explicit `docker compose --profile litellm up -d`;
+  the data plane and the management plane share the **same port** (for the port and variables see `docs/env.md` §8.2 / deploy-contract §2).
+- **Why the virtual key's plaintext is stored in the DB**: the Traefik headers middleware injection needs plaintext ⇒ the plaintext is stored only in
+  `fde_llm_bindings.api_key` (for storage discipline see `docs/data/model.md`); **minting a new key with the same alias collides with LiteLLM
+  's unique constraint**, so config changes can only go through `/key/update` to update the allowlist in place.
+- **The old `api_key` (the real upstream key) was cleared in migration `0010` and set to `revoked`** ⇒ the real upstream key now exists only in
+  the LiteLLM credential (encrypted at rest in the LiteLLM DB).
+- **A credential has no enable/disable semantics**: a model's enable/disable can only be mapped to `/model/block|unblock`.
+- **`litellm_params.model` (the admin console's "Upstream model id") is not auto-prefixed**: write it as
+  `<provider prefix>/<upstream model>` (e.g. `openai/deepseek-flash`) — explicit beats implicit.
+- **Do not expose LiteLLM's built-in UI externally** (it is not on the acceptance surface, and its front end has known defects).
+- **End-to-end mock responses are provided by LiteLLM's native `mock_response`**; `station-mock-llm` and
+  `portal/mock-gateway/` have been deleted. The LLM integration e2e (`wp3a`/`wp3b`/`wp4`/`wp5`/`wp6`) goes through the admin console API
+  to create the credential / mock model and FDE binding, covering the virtual key allowlist and the injection chain; it no longer depends on the old architecture.
 
-### 11.5 用量与计费（定价、未知定价、spend 与 429）（issue #164）
+### 11.5 Usage and billing (pricing, unknown pricing, spend and 429) (issue #164)
 
-> 背景：管理台铸出的 per-FDE 虚拟 key `spend` 曾恒为 `0.0`——LiteLLM 成本表**按模型名匹配**，而我们的模型目录是自定义名（`deepseek-v4-pro`、`glm-5.3-flash-awq` 等），内置价目表里没有这些名字 → 金额算不出来。
+> Background: the per-FDE virtual key minted by the admin console used to have `spend` permanently at `0.0` — LiteLLM's cost table **matches by model name**, and our model catalog uses custom names (`deepseek-v4-pro`, `glm-5.3-flash-awq`, etc.), which the built-in price table does not contain → the amount cannot be computed.
 
-**定价从哪来（LiteLLM v1.103.2 口径，已实测）**
+**Where pricing comes from (LiteLLM v1.103.2 behavior, measured)**
 
-- 单价单位是 **USD / token**（不是每 1M）。管理台 UI 以「USD / 1M tokens」呈现，提交前换算为每 token（÷1e6）。
-- 自定义模型必须**显式**声明单价，写在 **`litellm_params.input_cost_per_token` / `litellm_params.output_cost_per_token`**。
-- ⚠️ **不要写在 `model_info`**：v1.103.2 在 `/model/new` 与 `/model/{id}/update` 上用 `without_server_derived_pricing()` 剥离 `model_info` 里的定价字段（`model_info` 是服务端派生/展示数据）；真正生效的是 `litellm_params`，`Deployment.__init__` 再把它镜像进 `model_info`。`GET /model/info` 的 `model_info.pricing_overrides` 列出该 deployment 显式覆盖的定价字段，可用来区分「显式定价」与「价目表自动命中」。
-- 清空定价：`PATCH /model/{id}/update` 的 `litellm_params` 带显式 `null`（`NULL_CLEARABLE_LITELLM_PARAMS` 会把该字段从 `litellm_params` 与 `model_info` 两处移除）；字段缺省则保持原值。
-- **`max_output_tokens` 与 `litellm_params.max_tokens` 绑死同值（#309 切片 1）**：门户把「单次响应输出预算上限」写在 `model_info.max_output_tokens`（`model_info` 自带的真字段），并同值写 `litellm_params.max_tokens`（真正生效的那一侧）；清空走同一对（`model_info` 显式 `null` + `litellm_params` 不带键）。写之前必过 **`≤ floor(context_window / 4)`** 硬上限（**产品约束**，决策者 #309 定稿：管理员能心算 + 给输入留窗口空间）。⚠ 不要把它写成「引擎安全必需」：引擎只在**预算非正**时抛 `invalid_budget`（`ctx=262144` 填 `200000` 预算仍为正、能跑），而带外配置根本不经过这道写侧校验 ⇒ 致命面由 runner 侧那道上游闸兜（切片 2b）。契约与理由见 [`../api/portal.md`](../api/portal.md) §4.9）。
-  - **读侧是生效值的四级回退（#309 切片 1.5；形态口径 #316 收紧）**：`model_info.max_output_tokens ?? litellm_params.max_tokens ?? floor(正整数 context_window / 4) ?? null` —— 都没配就按窗口的 1/4 假定（窗口不可得才算不出；**数字串/整值浮点先归一成正整数，真小数算不可得**，与 runner 同一条 `positiveIntOrNull()`），于是**缺元数据不再等于关压缩**：门户总会算出一个生效值并随心跳下行，引擎的压缩开关默认是开的。而这个回退值**恰好等于手填上限**（同为 `floor(ctx/4)`）⇒ 平台自己造不出被自己校验拒的值。不区分「配置值 vs 假定值」（决策者定稿），门户 DTO / 表单 / 心跳下行就一列 `max_output_tokens`；各层名字对照见 portal.md §4.9。（本切片只改门户写/读/心跳下行；runner 接线是切片 2，入口归一是 #316。）
+- The unit price is in **USD / token** (not per 1M). The admin console UI presents it as "USD / 1M tokens" and converts it to per token before submitting (÷1e6).
+- Custom models must declare unit prices **explicitly**, written in **`litellm_params.input_cost_per_token` / `litellm_params.output_cost_per_token`**.
+- ⚠️ **Do not write it in `model_info`**: v1.103.2 strips the pricing fields from `model_info` via `without_server_derived_pricing()` on `/model/new` and `/model/{id}/update` (`model_info` is server-derived/display data); what actually takes effect is `litellm_params`, and `Deployment.__init__` then mirrors it into `model_info`. `model_info.pricing_overrides` in `GET /model/info` lists the pricing fields this deployment explicitly overrides, which can be used to tell "explicit pricing" apart from "automatic price-table hits".
+- Clearing pricing: pass an explicit `null` in the `litellm_params` of `PATCH /model/{id}/update` (`NULL_CLEARABLE_LITELLM_PARAMS` removes that field from both `litellm_params` and `model_info`); an omitted field keeps its original value.
+- **`max_output_tokens` and `litellm_params.max_tokens` are bound to the same value (#309 slice 1)**: the portal writes the "per-response output budget ceiling" into `model_info.max_output_tokens` (a real field that `model_info` ships with) and writes the same value into `litellm_params.max_tokens` (the side that actually takes effect); clearing goes through the same pair (`model_info` explicit `null` + no key in `litellm_params`). Before writing, it must pass the hard ceiling **`≤ floor(context_window / 4)`** (**product constraint**, decision-maker final on #309: admins can compute it mentally + leave window room for input). ⚠ Do not phrase it as "engine-safety necessity": the engine throws `invalid_budget` only when **the budget is non-positive** (`ctx=262144` filled with `200000` still yields a positive budget and can run), and out-of-band configuration never goes through this write-side validation at all ⇒ the fatal surface is caught by runner's upstream gate (slice 2b). For the contract and the rationale see [`../api/portal.md`](../api/portal.md) §4.9).
+  - **The read side is a four-level fallback for the effective value (#309 slice 1.5; shape tightened by #316)**: `model_info.max_output_tokens ?? litellm_params.max_tokens ?? floor(positive integer context_window / 4) ?? null` — when nothing is configured it assumes 1/4 of the window (it can only fail to compute when the window is unavailable; **digit strings / integral floats are normalized to positive integers first, true decimals count as unavailable**, using the very same `positiveIntOrNull()` as the runner), so **missing metadata no longer means compression is off**: the portal always computes an effective value and ships it downstream with the heartbeat, and the engine's compression switch defaults to on. And this fallback value **exactly equals the hand-filled ceiling** (also `floor(ctx/4)`) ⇒ the platform cannot by itself produce a value its own validation would reject. No distinction between "configured value vs assumed value" (decision-maker final), so the portal DTO / form / heartbeat downstream carry a single `max_output_tokens` column; for the name mapping across layers see portal.md §4.9. (This slice only changes the portal's write/read/heartbeat downstream; wiring the runner is slice 2, and entry normalization is #316.)
 
-**写侧的上下文窗口硬下限：`CONTEXT_WINDOW_MIN = 65_536`（issue #318，2026-10-20）**
+**The write-side hard floor for the context window: `CONTEXT_WINDOW_MIN = 65_536` (issue #318, 2026-10-20)**
 
-管理员把窗口配得很小（手滑把 262144 打成 2048，或真加了个小窗口模型）而输出上限留空时，门户**保存成功、零提示**，
-而引擎预算 `窗口 − 输出上限 − max(2000, 10%×窗口)` 算出来非正 ⇒ runner 那道上游闸把整对元数据不发给引擎
-⇒ **压缩静默关闭**（界面上看不见，只有 runner 一条 warn）。加了硬下限后 `ctx ≤ 2666` 那个死区在门户里根本进不来，
-不需要额外的提示逻辑。写侧口径（两行校验、次序、两种 `reason`、落盘形态）见 portal.md §4.9；这里只留**为什么是 64k**。
+When an admin configures a very small window (slipping and typing 262144 as 2048, or genuinely adding a small-window model) and leaves the output ceiling empty, the portal **saves successfully with zero warnings**,
+while the engine budget `window − output ceiling − max(2000, 10%×window)` comes out non-positive ⇒ runner's upstream gate does not send the whole metadata pair to the engine
+⇒ **compression silently turns off** (invisible in the UI, only one runner warn). With the hard floor added, the dead zone of `ctx ≤ 2666` simply cannot be entered through the portal,
+so no extra warning logic is needed. The write-side contract (two-line validation, ordering, the two `reason` values, on-disk shape) is in portal.md §4.9; only **why 64k** stays here.
 
-实测依据（2026-10-20，dev 栈现查，不是估的）：
+Measured basis (2026-10-20, queried live on the dev stack, not estimated):
 
-| 量 | 值 |
+| Quantity | Value |
 |---|---|
-| 固定前缀（系统提示词 + 工具定义，实测 `usage.cacheRead`） | **≈ 3,328 tokens** |
-| 一个「只回两个字」的单轮回回来回 | **3,829–4,404 tokens** |
-| 单 run 输入 tokens（近 7 天 35 条终态 run） | **平均 27,641 / 最小 3,555 / 最大 257,207** |
-| 引擎「预算非正」临界 | **ctx ≤ 2666** |
+| Fixed prefix (system prompt + tool definitions, measured `usage.cacheRead`) | **≈ 3,328 tokens** |
+| A single "reply with only two words" turn round trip | **3,829–4,404 tokens** |
+| Input tokens of a single run (35 terminal runs over the last 7 days) | **average 27,641 / min 3,555 / max 257,207** |
+| Engine "non-positive budget" threshold | **ctx ≤ 2666** |
 
-⇒ **为什么是 64k 而不是 32k**：65,536 ≈ 16 个「最省的单轮回回」，也≈ 平均单 run 输入量的 **2.3 倍**；
-而 32 KiB 只有平均量的 **1.2 倍**（约第 8 个最省的回回就开始反复压缩，等于把压缩从「偶发」变成「常态」）。
-低于 32k 的模型在本平台跑不了真实任务。这三个数也写在 `portal/src/llm.js` 的 `CONTEXT_WINDOW_MIN` 注释里
-——**改这个数之前请先看它们**，否则下一个人只会看到一个来历不明的 64k。
+⇒ **Why 64k and not 32k**: 65,536 ≈ 16 of the "cheapest single-turn round trips", and also ≈ **2.3 times** the average per-run input amount;
+while 32 KiB is only **1.2 times** the average amount (from roughly the 8th cheapest round trip on it starts compressing repeatedly, which turns compression from "occasional" into "the norm").
+Models below 32k cannot run real tasks on this platform. These three numbers are also written in the `CONTEXT_WINDOW_MIN` comment in `portal/src/llm.js`
+ — **please look at them before changing this number**, otherwise the next person will only see an unexplained 64k.
 
-⚠ **定性：这是产品约束，不是引擎安全必需**（与 1/4 上限同一条定性）：引擎唯一的致命判据是「预算非正」，
-`ctx=32768 / maxOut=8192` 的预算约 21,507（引擎**跑得动**），我们拒它是产品决定。真正兜住致命面的仍是
-runner 那道上游闸（#309 切片 2b）——**带外配置根本不经过门户写侧**，所以这道闸与门户下限是两层、谁都不许拆；
-口径不变：**配错元数据最多让压缩关掉，绝不能把 run 弄死**。
-存量零迁移：dev 现网 6 条 deployment 的窗口是 `262144` / `512000`，全部通过（不盘点也不回填）。
+⚠ **Characterization: this is a product constraint, not an engine-safety necessity** (the same characterization as the 1/4 ceiling): the engine's only fatal criterion is "budget non-positive",
+the budget of `ctx=32768 / maxOut=8192` is about 21,507 (the engine **can run it**), and refusing it is a product decision. What truly catches the fatal surface is still
+runner's upstream gate (#309 slice 2b) — **out-of-band configuration never goes through the portal write side at all**, so that gate and the portal floor are two layers and neither may be removed;
+The contract stays unchanged: **misconfigured metadata may at most turn compression off, and must never kill a run**.
+Zero migration for existing data: the windows of the 6 live deployments on dev are `262144` / `512000`, all pass (no inventory and no backfill).
 
-**未知定价必须显式（不静默为 0）**
+**Unknown pricing must be explicit (never silently 0)**
 
-- 管理台 `GET /api/admin/llm/models`（及 providers 内嵌的 models）为每个模型带：
-  - `pricing_configured: boolean` —— **input/output 两项都有**才为 `true`（LiteLLM 需要两项才能完整计价；只填一半仍视为未配置）。
-  - `pricing_source: 'override' | 'cost_map' | 'none'` —— 显式定价 / 命中 LiteLLM 内置价目表 / 无。
-  - `input_cost_per_token`、`output_cost_per_token` —— 生效值（每 token）。
-- 前端 LLM tab 对 `pricing_configured=false` 的模型显式展示「未设定价」徽标（不静默展示 0），新增/编辑表单也给出「留空 → 该模型用量金额将记 0」的提示。编辑表单只回填**显式**定价，不回填价目表自动命中的值（避免把当日价目表冻结成覆盖值）。
-- 网关侧：未定价模型 `spend` 记 `0`（LiteLLM 会 WARNING 提示缺 `input_cost_per_token/output_cost_per_token`）；若开启 `block_requests_for_models_without_pricing`，未定价模型的请求会被**直接拒绝**而非记 0。
+- The admin console's `GET /api/admin/llm/models` (and the models embedded in providers) carries the following for every model:
+  - `pricing_configured: boolean` — `true` only when **both the input and the output item are present** (LiteLLM needs both to price completely; filling only half still counts as unconfigured).
+  - `pricing_source: 'override' | 'cost_map' | 'none'` — explicit pricing / hit LiteLLM's built-in price table / none.
+  - `input_cost_per_token`, `output_cost_per_token` — the effective values (per token).
+- The front end's LLM tab shows an explicit "no pricing set" badge for models with `pricing_configured=false` (it does not silently display 0), and the add/edit form also gives the hint "leave it blank → this model's usage amount will be recorded as 0". The edit form prefills only **explicit** pricing, not values automatically hit in the price table (to avoid freezing the day's price table into an override value).
+- Gateway side: an unpriced model records `spend` as `0` (LiteLLM emits a WARNING about the missing `input_cost_per_token/output_cost_per_token`); if `block_requests_for_models_without_pricing` is enabled, requests to unpriced models are **rejected outright** rather than recorded as 0.
 
-**spend 与 `max_budget` / 429**
+**spend and `max_budget` / 429**
 
-- `spend` 由 LiteLLM 按「token 数 × 该模型单价」累计到虚拟 key / user；定价配好后管理台铸出的 key `spend` 才会增长。
-- `max_budget` 超限 → LiteLLM 对数据面请求返回 **429**；erix-agent `classifyHttpError`（`src/providers/errors.js`）把 429 归类为 `code='rate_limited'`、`retryable=true`（`RETRYABLE_CODES` 含 `rate_limited`）→ 宿主需友好提示且避免继续重试烧配额（与 §11.4「额度用尽」一致）。
-- **已下发（#719，2026-11-23 改造为周期额度）**：portal 铸 key / 重存 key 时**已按管理台设定的额度下发 `max_budget` + `budget_duration`**（单位 **USD / 周期**，周期由 `budget_duration` 决定）。管理台用户管理的「额度（USD / 周期）」区即可设/清额度（金额输入 + 周期下拉），无需再到 LiteLLM 侧手设：
-  - 额度落库在 `fde_llm_bindings.budget_usd` + `budget_period`（迁移 0047，两列同 NULL / 同非 NULL），是状态的**真相**（不变式 3：key 是牲口）——key 被吊销/重铸后额度会从这两列重新下发到新 key（`generateFdeKey` 与 `updateKey` 重存的所有路径：改白名单重存、key 缺失重铸、onboard 恢复），修「key 轮换丢额度」。
-  - **周期白名单只允许 `'1d'` 与 `'1mo'`（默认 `'1mo'`）**，且 portal **绝不自己推导/换算周期**，只把白名单字符串原样透传给 LiteLLM。语义（主 agent 在运行中的 LiteLLM v1.103.2 容器实测）：
-    - `1d`：每天 `reset_time_of_day`（本环境 `Asia/Shanghai` + `00:00` ⇒ 本地零点）。
-    - `1mo`：**每月 1 日** `reset_time_of_day`；且 `value != 1` 直接抛错（`duration_parser.py:355 _handle_month_reset`）——**只支持 1 个月**，`2mo` 不可用。
-    - `30d`：被**特判成月**（`_handle_day_reset` 里 `value == 30` ⇒ 月重置），**不是“30 天后”**。
-    - `7d`：**每周一**，不是“7 天后”。
-    - `1m`：**1 分钟**，不是 1 个月。
-    ⇒ 所以 `30d`/`7d`/`1m` 都不能当“多少天/月”用，一律不列入白名单。
-  - 重置锚点靠 `litellm_settings.timezone:"Asia/Shanghai"` + `budget_reset_time:"00:00"`（见 `deploy/litellm/config.yaml`）：默认 UTC 零点 = 本地 08:00，锚到本地 00:00 才与「一天」直觉一致。
-  - **重置任务约 597s 一跳**（LiteLLM 后台 budget reset 循环的粒度），重置时刻之后额度不一定瞬时归零，最坏有一个跳的滞后。
-  - **`proxy_batch_write_at: 60`** ⇒ 只影响 **spend 落库/报表与日聚合的时效**（约每 60s 一跳），**不是超发窗口，不要当上限承诺**。因为**超限判定在鉴权阶段先做预算预留**：LiteLLM v1.103.2 对**可估价**请求在转发前调用 `reserve_budget_for_request`（`proxy/spend_tracking/budget_reservation.py:205-296`），用 tokenizer 估输入 token、按模型定价估上限并预留到额度计数器，响应回来再结算——所以额度在请求进上游前就已占用，不依赖这 60s 的批量落库。
-  - **无法估价的请求**（`estimate_request_max_cost` 返回 `None`，例如模型不在成本表里）回退到「读时判定」；而这类模型通常又没配定价 ⇒ `spend` 恒记 0 ⇒ 额度对它**永不触发**（与下一条「未定价模型不生效」是同一条因果，管理台额度区已显式警告）。
-  - **未定价模型不生效**：`pricing_configured=false` 的模型 `spend` 恒记 0（§11.5 上文），累计不到额度上 ⇒ 周期额度对「只用未定价模型」的 FDE 实际拦不住（管理台已在额度区显式警告）。
-  - **`tpd_limit` 为何不可用**：该端点是 **batch-only**（`/user/daily/activity` 的 `tpd_limit` 只在批量查询里回，不能按 key 直接下发成限额），故本单只用 `max_budget`（USD），不用 tpd_limit。
-  - **`spend` 是运行计数器 ⇒ `spend_scope`**：`/key/info` 的 `spend` 只有在存在 `budget_duration` 时才按周期归零；**无额度时是终身累计**。因此 `getFdeBudget` 返回 `spend_scope`：`budget_duration` 非空⇒`'period'`（本周期已用），无额度⇒`'lifetime'`（终身累计）——这是前端已用标签的**唯一依据**（无额度的 FDE 不得把 `spend` 标成“本周期已用”）。
-   - **管理台用户列表「周期 / 用量」列走整表 bulk 端点（issue #800）**：`GET /api/admin/llm/key-usage` 一次 `/key/list` 覆盖全部 key，按 `key_id == token` 匹配（不用 `key_alias`）；**金额口径与上面的额度闸门同源（同一个 key 运行计数器）**，portal 不自算周期、不重推 scope——`spend_scope` 仍是「本周期 vs 终身」的唯一判据（`null` = 无读数，渲染成「—」而非 0）。
-  - **首次设额度不清零历史（实测口径，不是 bug）**：`/key/update` 只改 `max_budget` / `budget_duration`，**不动 `spend`** ⇒
-    设额度那一刻的 `spend` 仍是历史累计，`remaining = max_budget − spend` 因此一开始就可能小于额度
-    （dev 实测：<fde_name> 设 `0.5`/月时 `spend=0.0844` ⇒ 剩余 `0.4156`）。这与 LiteLLM 的**判定口径一致**
-    （它也用同一个计数器比 `max_budget`），所以不是显示 bug；要让额度「从本月重新起算」，只能在设额度时把 `spend` 显式归零
-    —— **本单不做**（属产品决定：归零会抹掉累计花费，`total_spend` 另存）。
-  - **日聚合表是 UTC 日桶**（`common_daily_activity.py:563-600`）：`/user/daily/activity` 返回的是 **UTC 日**分桶；`timezone`（我们传 480）**只用于决定 end_date 是否把今天扩成一个 UTC 桶**，历史日期是 **pass-through**（不会把 UTC 桶重算成 UTC+8 日）。因此「本周期已用」（网关实时计数器、本地周期）与用量表最后一行（UTC 日桶）**天然可能对不上**，两者**不互相校验**。
-- **真机验收（2026-11-24，dev 栈 + LiteLLM v1.103.2，主 agent 亲跑）**：① 额度超限 → `429 {"type":"budget_exceeded"}`；② 周期错点：`1mo` ⇒ `2026-12-01 00:00 +08`、`1d` ⇒ 次日 `00:00 +08`（config 生效后实测）；③ `/user/daily/activity/aggregated?timezone=480` 响应形状与映射一致；④ `/key/update` 传 `max_budget:null,budget_duration:null` ⇒ 两列一并清空；⑤ 管理台三端点端到端：`GET /llm/budget`（无额度 ⇒ `spend_scope:"lifetime"`）、`PUT 0.5/1mo` 后与 `/key/info` 逐字段对账一致、`GET /llm/usage?days=7` 七行、`?days=` 空串 ⇒ 400。唯一未观测的是「跨过真实零点那一刻的自动归零」（需等一个周期；重置任务约 597s 一跳）。
+- `spend` is accumulated by LiteLLM onto the virtual key / user as "token count × that model's unit price"; only once pricing is configured does the `spend` of a key minted by the admin console start growing.
+- Exceeding `max_budget` → LiteLLM returns **429** for data-plane requests; erix-agent's `classifyHttpError` (`src/providers/errors.js`) classifies 429 as `code='rate_limited'` with `retryable=true` (`RETRYABLE_CODES` contains `rate_limited`) → the host must give a friendly hint and avoid keep retrying and burning quota (consistent with §11.4 "quota exhausted").
+- **Shipped (#719, reworked into a period quota on 2026-11-23)**: when the portal mints a key / re-saves a key it **already issues `max_budget` + `budget_duration` per the quota set in the admin console** (unit **USD / period**, the period being decided by `budget_duration`). The "quota (USD / period)" section of the admin console's user management can set or clear the quota (amount input + period dropdown), no more hand-setting it on the LiteLLM side:
+  - The quota lands in the DB as `fde_llm_bindings.budget_usd` + `budget_period` (migration 0047, the two columns are both NULL / both non-NULL), and that is **the source of truth** (invariant 3: the key is livestock) — after a key is revoked/re-minted the quota is re-issued from these two columns onto the new key (every path where `generateFdeKey` and `updateKey` re-save a key: re-saving after an allowlist change, re-minting when the key is missing, onboard recovery), fixing "key rotation loses the quota".
+  - **The period allowlist allows only `'1d'` and `'1mo'` (default `'1mo'`)**, and the portal **never derives or converts a period itself**; it passes the allowlist strings through to LiteLLM verbatim. The semantics (measured by the main agent on the running LiteLLM v1.103.2 container):
+    - `1d`: every day at `reset_time_of_day` (this environment: `Asia/Shanghai` + `00:00` ⇒ local midnight).
+    - `1mo`: **the 1st of every month** at `reset_time_of_day`; and `value != 1` throws outright (`duration_parser.py:355 _handle_month_reset`) — **only 1 month is supported**, `2mo` is unavailable.
+    - `30d`: **special-cased into a month** (`value == 30` inside `_handle_day_reset` ⇒ month reset), **not "30 days later"**.
+    - `7d`: **every Monday**, not "7 days later".
+    - `1m`: **1 minute**, not 1 month.
+    ⇒ So `30d`/`7d`/`1m` cannot be used as "how many days/months", and none of them is put on the allowlist.
+  - The reset anchor relies on `litellm_settings.timezone:"Asia/Shanghai"` + `budget_reset_time:"00:00"` (see `deploy/litellm/config.yaml`): the default UTC midnight = 08:00 local, and only anchoring to local 00:00 matches the intuition of "a day".
+  - **The reset task ticks about every 597s** (the granularity of LiteLLM's background budget reset loop); after the reset moment the quota is not necessarily zeroed instantly, with a lag of one tick at worst.
+  - **`proxy_batch_write_at: 60`** ⇒ it only affects **the freshness of spend persistence/reporting and the daily aggregation** (a tick roughly every 60s), it is **not an overspend window and must not be promised as a ceiling**. Because **the over-quota check makes a budget reservation during authentication first**: for **priceable** requests, before forwarding, LiteLLM v1.103.2 calls `reserve_budget_for_request` (`proxy/spend_tracking/budget_reservation.py:205-296`), which estimates the input tokens with the tokenizer, estimates the upper bound from the model's pricing and reserves it onto the quota counter, then settles when the response comes back — so the quota is already occupied before the request reaches upstream, independent of this 60s batch write.
+  - **Requests that cannot be cost-estimated** (`estimate_request_max_cost` returns `None`, e.g. the model is not in the cost table) fall back to "judgement at read time"; and such models usually also have no pricing configured ⇒ `spend` is recorded as 0 forever ⇒ the quota **never triggers** for them (the same causal chain as the next bullet, "ineffective for unpriced models"; the admin console's quota section already warns about it explicitly).
+  - **Ineffective for unpriced models**: for a model with `pricing_configured=false` the `spend` is recorded as 0 forever (§11.5 above), so it never accumulates onto the quota ⇒ a period quota cannot actually block an FDE that "only uses unpriced models" (the admin console already warns about this explicitly in the quota section).
+  - **Why `tpd_limit` is unusable**: that endpoint is **batch-only** (the `tpd_limit` of `/user/daily/activity` comes back only in batch queries and cannot be issued per key as a limit), so this ticket uses only `max_budget` (USD), not tpd_limit.
+  - **`spend` is a running counter ⇒ `spend_scope`**: the `spend` in `/key/info` is zeroed per period only when a `budget_duration` exists; **with no quota it is a lifetime accumulation**. Hence `getFdeBudget` returns `spend_scope`: a non-empty `budget_duration` ⇒ `'period'` (used in this period), no quota ⇒ `'lifetime'` (lifetime accumulation) — this is the **sole basis** for the front end's used-amount label (an FDE without a quota must not label `spend` as "used this period").
+   - **The admin console's user list "period / usage" columns go through the whole-table bulk endpoint (issue #800)**: `GET /api/admin/llm/key-usage` covers all keys with one `/key/list` call, matching by `key_id == token` (not `key_alias`); **the amount basis is the same source as the quota gate above (the very same per-key running counter)**, the portal does not compute the period itself nor re-derive the scope — `spend_scope` remains the sole arbiter of "this period vs lifetime" (`null` = no reading, rendered as "—" rather than 0).
+  - **Setting a quota for the first time does not zero the history (measured reading, not a bug)**: `/key/update` only changes `max_budget` / `budget_duration` and **does not touch `spend`** ⇒
+    the `spend` at the moment the quota is set is still the historical accumulation, so `remaining = max_budget − spend` may already be below the quota from the start
+    (dev measured: when `<fde_name>` was set to `0.5`/month, `spend=0.0844` ⇒ remaining `0.4156`). This is **consistent with LiteLLM's own judgement basis**
+    (it also compares the same counter against `max_budget`), so it is not a display bug; to make the quota "restart from this month", the only way is to explicitly zero `spend` while setting the quota
+ — **not done in this ticket** (a product decision: zeroing wipes the accumulated spend, `total_spend` is stored separately).
+  - **The daily aggregation table is UTC day buckets** (`common_daily_activity.py:563-600`): what `/user/daily/activity` returns is bucketed by **UTC day**; `timezone` (we pass 480) **is only used to decide whether end_date extends today into a UTC bucket**, historical dates are **pass-through** (UTC buckets are not recomputed into UTC+8 days). Hence "used this period" (the gateway's real-time counter, local period) and the last row of the usage table (UTC day buckets) **may naturally disagree**, and the two **do not cross-validate each other**.
+- **Real-machine acceptance (2026-11-24, dev stack + LiteLLM v1.103.2, run personally by the main agent)**: ① quota exceeded → `429 {"type":"budget_exceeded"}`; ② period reset points: `1mo` ⇒ `2026-12-01 00:00 +08`, `1d` ⇒ the next day `00:00 +08` (measured after the config took effect); ③ the response shape of `/user/daily/activity/aggregated?timezone=480` matches the mapping; ④ passing `max_budget:null,budget_duration:null` to `/key/update` ⇒ both columns cleared together; ⑤ the admin console's three endpoints end to end: `GET /llm/budget` (no quota ⇒ `spend_scope:"lifetime"`), after `PUT 0.5/1mo` reconciled field by field against `/key/info` with a match, `GET /llm/usage?days=7` seven rows, `?days=` an empty string ⇒ 400. The only thing not observed is "the automatic zeroing at the moment the real midnight is crossed" (needs to wait one period; the reset task ticks about every 597s).
 
 ---
 
-## 12. 容器模板与工作区约定
+## 12. Container template and workspace conventions
 
-### 12.1 目录布局与路径映射
+### 12.1 Directory layout and path mapping
 
-宿主 `/srv/erix/users/<fde>/`，FDE 容器内映射为 `/home/<user>/`（HOME）。**路径映射表、文件清单、原子写、UID/权限、失败重试、重建幂等、项目目录归属的完整契约见 [`user-space.md`](user-space.md)**——本节只保留规格层面的骨架，细节以该契约为准（原「bind mount 到容器内同路径（路径一致性约定）」的临时表述已按 issue #7 修正为「宿主路径 ↔ `/home/<user>` 显式映射」）。
+The host `/srv/erix/users/<fde>/` maps to `/home/<user>/` (HOME) inside the FDE container. **The full contract for the path mapping table, the file inventory, atomic writes, UID/permissions, failure retry, rebuild idempotence and project-directory ownership is in [`user-space.md`](user-space.md)** — this section keeps only the spec-level skeleton, and the details defer to that contract (the provisional wording "bind mount to the same path inside the container (a path-consistency convention)" has been corrected per issue #7 to "host path ↔ `/home/<user>` explicit mapping").
 
 ```
-/srv/erix/users/<fde>/            # 宿主机（user-space.md §2）
-├── home/                          # 挂到容器 /home/<user>（HOME：.git-credentials[FDE 自配] + .erix/{config.json,mcp.json,skills,todos} + .cache/station/spool）
-├── platform/git/                  # 平台托管 Git 凭据（#399：portal 独占写，ro bind → 容器 /run/erix/git）
-├── projects/<project>/            # 仓库；含 .erix/{ports.json,AGENTS.md} + .gitignore
-├── worktrees/<project>-<runId>/   # 历史遗留目录：D8 修订后 agentd 不再创建（老用户空间里可能仍存在，平台不回收）
-└── cache/                         # 依赖缓存（npm/pnpm/pip）
+/srv/erix/users/<fde>/            # the host machine (user-space.md §2)
+├── home/                          # mounted into the container as /home/<user> (HOME: .git-credentials [configured by the FDE itself] + .erix/{config.json,mcp.json,skills,todos} + .cache/station/spool)
+├── platform/git/                  # platform-managed Git credentials (#399: portal writes exclusively, ro bind → container /run/erix/git)
+├── projects/<project>/            # repositories; contains .erix/{ports.json,AGENTS.md} + .gitignore
+├── worktrees/<project>-<runId>/   # legacy directory: no longer created by agentd after the D8 revision (may still exist in older user spaces, the platform does not reclaim it)
+└── cache/                         # dependency caches (npm/pnpm/pip)
 ```
 
-> **容器网络（H-B 定稿，issue #5）**：FDE 容器**只接自己的 `/29`**（不接 `backend`、无 `control`）；Traefik 不在容器内（host 网络）；容器内**零 LLM 凭据**（§11）。文件投递（模板/AGENTS.md/ports.json）由 portal 直写上述宿主 bind mount（D-6），不需任何入站网络；属主/权限/原子写见 [`user-space.md`](user-space.md) §5/§6。
+> **Container networking (H-B final, issue #5)**: the FDE container **joins only its own `/29`** (no `backend`, no `control`); Traefik is not inside the container (host network); **zero LLM credentials** inside the container (§11). File delivery (templates/AGENTS.md/ports.json) is written straight to the host bind mounts above by portal (D-6) and needs no inbound network at all; ownership/permissions/atomic writes are in [`user-space.md`](user-space.md) §5/§6.
 
-### 12.2 容器内约定（写进 FDE 容器的 AGENTS.md）
+### 12.2 Conventions inside the container (written into the FDE container's AGENTS.md)
 
-- 一个项目 = `~/projects/<project>`；**一个 run 的 cwd 就是 `~/projects/<project>`**（D8 修订）。v0.1.x 的口径「一个 run = `~/worktrees/<project>-<runId>` + 分支 `agent/<runId>`」已随之作废（⇒ A.1）
-- 端口从 `~/projects/<project>/.erix/ports.json` 取，不自己挑；dev server 绑 `0.0.0.0`
-- 回流走 fork/PR，不直接在主干改
-- **git 一切归 agent（FDE）在容器内自理**：改代码、commit、分支、以及 `git worktree` 的创建与清理——平台不代管内容，也**不再**创建/清理 worktree（v0.1.x 曾把「创建与清理归 agentd」写进这里，随 D8 修订一并作废 ⇒ A.1；同期「`.git` 是共享的，清理时别误删其他 run 的 worktree」那条约束也不再适用）
-- `node_modules` 每个项目目录一份（v0.1.x 是「每 worktree 一份」）→ 用 pnpm store / npm cache 共享
-- agent 代劳执行 clone；Git 凭据由 FDE 经 portal 投放到 `~/.git-credentials`（#110，`0640`、FDE 属主、不进 DB/环境变量；见 [`user-space.md`](user-space.md) §4.1.1）。平台不下发 SSH key（SSH 强制私钥 `0600` 与组可读 `0640` 冲突）。
+- One project = `~/projects/<project>`; **the cwd of a run is `~/projects/<project>` itself** (the D8 revision). The v0.1.x wording "one run = `~/worktrees/<project>-<runId>` + branch `agent/<runId>`" was retired along with it (⇒ A.1)
+- Ports are taken from `~/projects/<project>/.erix/ports.json`, not picked by yourself; the dev server binds `0.0.0.0`
+- Changes flow back through fork/PR, not edited directly on the trunk
+- **Everything git belongs to the agent (the FDE) to handle itself inside the container**: editing code, commits, branches, and the creation and cleanup of `git worktree` — the platform does not manage content on its behalf and **no longer** creates or cleans up worktrees (v0.1.x once wrote "creation and cleanup belong to agentd" here, retired along with the D8 revision ⇒ A.1; the constraint from the same period "`.git` is shared, so when cleaning up do not accidentally delete other runs' worktrees" no longer applies either)
+- one `node_modules` per project directory (v0.1.x had one per worktree) → share it via a pnpm store / npm cache
+- the agent performs the clone on the FDE's behalf; Git credentials are placed at `~/.git-credentials` by the FDE through portal (#110, `0640`, owned by the FDE, never in the DB or environment variables; see [`user-space.md`](user-space.md) §4.1.1). The platform does not distribute SSH keys (SSH enforces private key `0600`, which conflicts with group-readable `0640`).
 
-> **平台文件读取纪律**：`ports.json` / `config.json` 一律经 `manifest.json` 校验后再读（防跨文件混合版本），见 [`user-space.md`](user-space.md) §3/§5.4。
+> **The platform's file-reading discipline**: `ports.json` / `config.json` are always read only after being validated by `manifest.json` (to prevent mixed versions across files), see [`user-space.md`](user-space.md) §3/§5.4.
 
-### 12.3 端口模板（FDE 容器内）
+### 12.3 Port template (inside the FDE container)
 
-| 端口 | 用途 | 暴露 |
+| Port | Purpose | Exposure |
 |---|---|---|
-| ~~3000~~ | ~~`station-runner` 内部 API~~ **已取消**：容器平台通道零监听、全出站（§10.3，决策者 2026-09，issue #3 评论） | — |
-| ~~3001~~ | ~~code-server~~ **已取消**：容器唯一交互入口为 FDE 对话界面（issue #71，决策者 2026-09-24；对齐 3000 取消先例） | — |
-| 号池段（默认 `22000–22009`） | **平台开户即预建的一整段预览域名**（`scope='fde'`、`role='spare'`）：dev servers / 浏览器调试（#240 预建、#246 改为从全局号池 `22000–29999` 发对齐块，§8.2）。具体号段看容器内 `~/.erix/ports.json` | FDE 私，可分享 |
-| 其它端口 | 未预分配（run 级端口块仍是 P2；平台不做容器侧端口管控，容器爱监听什么监听什么，但没有 allocation 就没有路由） | — |
+| ~~3000~~ | ~~`station-runner` internal API~~ **cancelled**: the container's platform channel has zero listeners and is entirely outbound (§10.3, the decision-maker 2026-09, issue #3 comment) | — |
+| ~~3001~~ | ~~code-server~~ **cancelled**: the container's only interactive entry point is the FDE chat UI (issue #71, the decision-maker 2026-09-24; aligned with the precedent of cancelling 3000) | — |
+| Port-pool range (default `22000–22009`) | **a whole block of preview domains pre-created by the platform at onboarding** (`scope='fde'`, `role='spare'`): dev servers / browser debugging (#240 pre-created, #246 changed to issuing an aligned block from the global port pool `22000–29999`, §8.2). The concrete range is in `~/.erix/ports.json` inside the container | Private to the FDE, shareable |
+| Other ports | Not pre-allocated (run-level port blocks are still P2; the platform does no container-side port governance, the container may listen to whatever it likes, but without an allocation there is no routing) | — |
 
-> H-B 对齐确认（issue #5）：容器内**无 runner 监听端口**（3000 已取消，平台通道全出站经 Traefik，§5.3/§10.3）；Traefik 不在容器内（host 网络）；以上端口均不 publish，仅经 Traefik 每 allocation 一条路由可达（§6.4）。
+> H-B alignment confirmation (issue #5): **no runner listening port** inside the container (3000 is cancelled, the platform channel is entirely outbound through Traefik, §5.3/§10.3); Traefik is not inside the container (host network); none of the ports above is published, each is reachable only through one route per allocation via Traefik (§6.4).
 
 ### 12.4 Playwright
 
-装进 FDE 容器（chromium ≈1GB），**不做独立 sidecar**——避免跨容器 `localhost` 的持续坑（sidecar 里的 `localhost` 不是 FDE 的 localhost）。成本不是约束时这是正确取舍。
+Installed into the FDE container (chromium ≈1GB), **no separate sidecar** — to avoid the recurring pitfall of cross-container `localhost` (the `localhost` inside a sidecar is not the FDE's localhost). When cost is not a constraint this is the right trade-off.
 
 ---
 
-## 13. 与 erix-agent 的依赖
+## 13. Dependencies on erix-agent
 
-### 13.1 会话层与宿主组装：本平台实现（原「等上游抽 src/session」P0 已作废）
+### 13.1 The session layer and host assembly: implemented by this platform (the former P0 "wait for upstream to extract src/session" is retired)
 
-宿主组装逻辑（config → provider → store → session → 组装 `runToolLoop` 参数）平台需要自己的一份。原设想「在 erix-agent 抽 `src/session/`（`createSession` / `submit` / `stop` / `history`）发 0.4.0」**不会发生**：上游把会话管理明确列为**永久非目标**——erix-agent `docs/requirements.md` §2「非目标（永远不做）」原文：「❌ agent 人格/skills/会话管理/TUI/MCP」。因此该 P0 **作废删除**（决策者 2026-09，issue #3 评论）。
+The host assembly logic (config → provider → store → session → assembling the `runToolLoop` arguments) is something the platform needs its own copy of. The original plan "extract `src/session/` (`createSession` / `submit` / `stop` / `history`) in erix-agent and ship 0.4.0" **will not happen**: upstream explicitly lists session management as a **permanent non-goal** — the verbatim wording of erix-agent `docs/requirements.md` §2 "Non-goals (never done)": "❌ agent personas/skills/session management/TUI/MCP". Hence that P0 is **retired and deleted** (the decision-maker 2026-09, issue #3 comment).
 
-→ **会话层与宿主组装由本平台实现**：portal（会话 CRUD / 入队 / 状态收敛）+ FDE 容器内 `station-agentd` / `station-runner`（claim / 执行 / 上报）+ DB。对上游的依赖**只剩 run 级接口面**：`runToolLoop` + `TranscriptStore` 接口（`appendRound` / `load` 必需，分层能力可选）+ `erix-agent/tools`（tool registry / providers；jail、file 与 notes 由宿主或 notes 工厂装配）+ `erix-agent/contract-tests` + `config/*`。
+→ **The session layer and host assembly are implemented by this platform**: portal (session CRUD / enqueueing / status convergence) + `station-agentd` / `station-runner` inside the FDE container (claim / execute / report) + the DB. What is left of the dependency on upstream is **only the run-level interface surface**: `runToolLoop` + the `TranscriptStore` interface (`appendRound` / `load` required, tiering capabilities optional) + `erix-agent/tools` (tool registry / providers; jail, file and notes are assembled by the host or by the notes factory) + `erix-agent/contract-tests` + `config/*`.
 
-完整进程模型、出站协议、store adapter 与 run 生命周期设计见 [`runner-integration.md`](runner-integration.md)。
+The complete process model, outbound protocol, store adapter and run lifecycle design are in [`runner-integration.md`](runner-integration.md).
 
-### 13.2 erix 侧缺口（均可在宿主侧包掉，不改库）
+### 13.2 Gaps on the erix side (all can be wrapped on the host side, without changing the library)
 
-1. `TranscriptStore` 无 list/search → 宿主 SQL 天然解决
-2. `LoopEvent` 无 seq/ts/持久化 → 宿主 store decorator 补
-3. `onEvent` 是同步 void，事件分散在 6 个回调 → 建议 additive 增补 `assistant_delta` / `reasoning_delta` / `tool_call_delta` / `judge` 类型（可选增强）
-4. **多轮必须显式传 `task`**（host-upgrade-guide §2），否则 judge 拿旧种子当基准
-5. ~~`checkpoint_failed` fail-closed 语义~~ → 见 §9.3（**历史**：0.33.0 起同类失败是 `persistence_failed`，`checkpoint_failed` 只作旧档案读法）
-6. `erix-agent/contract-tests` 应接入 CI（长期运行的宿主必需）
+1. `TranscriptStore` has no list/search → the host's SQL solves it naturally
+2. `LoopEvent` has no seq/ts/persistence → patched by a host store decorator
+3. `onEvent` is a synchronous void and events are spread across 6 callbacks → an additive addition is suggested: the `assistant_delta` / `reasoning_delta` / `tool_call_delta` / `judge` types (an optional enhancement)
+4. **Multi-turn must pass `task` explicitly** (host-upgrade-guide §2), otherwise the judge takes the old seed as the baseline
+5. ~~`checkpoint_failed` fail-closed semantics~~ → see §9.3 (**history**: since 0.33.0 the same class of failure is `persistence_failed`, and `checkpoint_failed` is kept only as a legacy archive reading)
+6. `erix-agent/contract-tests` should be wired into CI (a must for a long-running host)
 
 ---
 
-## 14. 部署与运维（裸 Linux host + Docker）
+## 14. Deployment and operations (bare Linux host + Docker)
 
-> **部署契约（compose 字段、镜像 pin、healthcheck、DB 迁移、Traefik 静态/动态配置、防火墙应用方式、socket-proxy、FDE 容器创建参数、readiness 语义、P1 范围）已独立成文：[`deploy-contract.md`](deploy-contract.md)**（P1 部署契约）。本节只保留规格层面的不变式与决策，字段级细节以该契约为准。
+> **The deployment contract (compose fields, image pins, healthcheck, DB migrations, Traefik static/dynamic configuration, how the firewall is applied, socket-proxy, FDE container creation parameters, readiness semantics, P1 scope) has been split out into its own document: [`deploy-contract.md`](deploy-contract.md)** (the P1 deployment contract). This section keeps only the spec-level invariants and decisions; field-level details defer to that contract.
 >
-> （注：任务原文写「§12 部署段」，但本文 §12 是「容器模板与工作区约定」，部署段实为 §14——按实际位置引用，本节即原「部署与运维」段。）
+> (Note: the task brief said "the deployment section of §12", but §12 of this document is "container templates and workspace conventions", and the deployment section is actually §14 — cite it by its actual location; this section is the original "deployment and operations" section.)
 
-- 平台栈用 `deploy/docker-compose.yml`：`station-edge`（Traefik，**host 网络**，独占 80/443，`--api=false`）+ `station-portal`（`backend` 网络，publish 仅 `127.0.0.1:8080` 回环）+ `station-db`（`backend` 网络，不 publish）+ `station-docker-proxy`（`backend` 网络，仅 portal 可达）；`station-litellm` 为显式 opt-in 的 `litellm` profile（H-B 定稿，issue #5；**compose 字段/healthcheck/volume/镜像 pin 见 deploy-contract.md §2/§3**）
-- FDE 容器由 portal 通过 Docker API 动态创建（模板化，非 compose）；**创建契约（网络 `--subnet`/`--add-host`/UID-GID/capability/agentd 命令）见 deploy-contract.md §5**
-- **数据持久化**：bind mount 一律 `/docker/<名称>/`（平台统一约定）；用户空间 `/srv/erix/users/<fde>/`（宿主路径，FDE 容器内映射 `/home/<user>`，见 [`user-space.md`](user-space.md) §2）；**宿主源↔容器目标↔权限见 deploy-contract.md §2**
-- `restart: unless-stopped`；DB 与 portal 配 healthcheck（**阈值与 readiness 语义见 deploy-contract.md §2/§8**）
-- **容器资源限额**：FDE 容器的创建参数（如 `--memory` 限额）只能由 portal 经 Docker API 设置（容器创建参数为平台侧独有）；`node_modules` 每项目目录一份（v0.1.x 写的是「每 worktree 一份」）的磁盘/内存压力在容器内由 FDE 用 pnpm store / npm cache 自行缓解（§12.2）
-- **可靠性**：中心 DB 是全平台单点；portal 无状态（状态在 DB），可重启。**DB 备份/高可用不在本项目范围**（系统级方案负责，决策者 2026-09，issue #3 评论）——平台侧只保证数据落卷（bind mount，见上）、DB 处于可被系统级备份方案备份的形态
-- **可观测**：run 事件、judge 决策、工具调用、访问审计、用量都在 DB，直接做看板
-- **长任务无人看** → 完成/失败/需审批时通知（邮件或 IM webhook）——**延后（P2+），P1 不做**（决策者 2026-09，issue #3 评论）。§7.1 本地 admin 登录告警、§11.4 出口策略未实施时的管理层书面知情，语义保留（它们是设计结论），但**通知通道实现同属延后事项**，不阻塞 P1
-- **运行时超时/租约/心跳/背压/时间权威/日志轮转**：见 [`env.md`](../env.md) §11「P1 运行时参数表」
-- **防火墙应用方式**（iptables-nft、幂等、fail-closed、docker/宿主重启恢复）：见 deploy-contract.md §4
+- The platform stack uses `deploy/docker-compose.yml`: `station-edge` (Traefik, **host networking**, exclusively on 80/443, `--api=false`) + `station-portal` (`backend` network, publish only the `127.0.0.1:8080` loopback) + `station-db` (`backend` network, not published) + `station-docker-proxy` (`backend` network, reachable only by the portal); `station-litellm` is an explicit opt-in `litellm` profile (H-B final, issue #5; **compose fields/healthcheck/volume/image pins: see deploy-contract.md §2/§3**)
+- FDE containers are created dynamically by the portal through the Docker API (templated, not compose); **the creation contract (network `--subnet`/`--add-host`/UID-GID/capability/agentd commands): see deploy-contract.md §5**
+- **Data persistence**: bind mounts always live under `/docker/<name>/` (a uniform platform convention); user space `/srv/erix/users/<fde>/` (a host path, mapped to `/home/<user>` inside the FDE container, see [`user-space.md`](user-space.md) §2); **host source ↔ container target ↔ permissions: see deploy-contract.md §2**
+- `restart: unless-stopped`; the DB and the portal are configured with a healthcheck (**thresholds and readiness semantics: see deploy-contract.md §2/§8**)
+- **Container resource limits**: the creation parameters of an FDE container (e.g. a `--memory` limit) can only be set by the portal via the Docker API (container creation parameters are exclusive to the platform side); the disk/memory pressure of one `node_modules` per project directory (v0.1.x wrote "one per worktree") is mitigated inside the container by the FDE itself using a pnpm store / npm cache (§12.2)
+- **Reliability**: the central DB is a single point for the whole platform; the portal is stateless (state lives in the DB) and can be restarted. **DB backup / high availability are out of scope for this project** (owned by the system-level solution, the decision-maker 2026-09, comment on issue #3) — the platform side only guarantees that data lands on volume (bind mount, see above) and that the DB is in a form a system-level backup solution can back up
+- **Observability**: run events, judge decisions, tool calls, access auditing, and usage all live in the DB, so dashboards can be built directly on them
+- **Long tasks go unwatched** → notify on completion / failure / when approval is needed (email or IM webhook) — **deferred (P2+), not done in P1** (the decision-maker 2026-09, comment on issue #3). The §7.1 local admin-login alert and the §11.4 management written acknowledgement for when the egress policy is not implemented keep their semantics (they are design conclusions), but **implementing the notification channel is itself a deferred item**; it does not block P1
+- **Runtime timeouts / leases / heartbeats / backpressure / time authority / log rotation**: see [`env.md`](../env.md) §11 "P1 runtime parameter table"
+- **How the firewall is applied** (iptables-nft, idempotent, fail-closed, recovery after docker/host restarts): see deploy-contract.md §4
 
 ---
 
-## 15. 分期计划
+## 15. Phased plan
 
-| 阶段 | 内容 | 验收 |
+| Phase | Content | Acceptance |
 |---|---|---|
-| **P1** | Traefik + portal + DB + 单 FDE 容器（含 station-agentd / station-runner）；登录、项目列表、对话（SSE）、停止 | 真机走通「登录→建项目→对话→工具卡片→停止」；playwright + vision 验证 |
-| **P2** | 多 FDE、run 级端口块 + 预览卡片/iframe、事件重放、~~工具审批~~（**已摘除**：裁决不交付，理由与重新考虑的条件见 principles §3 / issue #249；`approvals` 表与 internal U10/U11 保留作协议留档）、账号生命周期 workflow（项目级端口分配已在 P1/deploy-contract §7.1） | 断线重连不漏事件；**FDE A 无法访问 FDE B 的任何端口** |
-| **P3** | LLM 网关 + 用量记账 + 审计（出口管控为**外部依赖**：安全团队网络层策略，issue #3，非平台交付项） | 成本可按客户项目归集；安全团队出口策略实施后「改 endpoint 无效」，未实施时降级为审计+告警 |
+| **P1** | Traefik + portal + DB + a single FDE container (incl. station-agentd / station-runner); login, project list, chat (SSE), stop | On real hardware "login → create project → chat → tool card → stop" runs through end to end; verified with playwright + vision |
+| **P2** | multiple FDEs, run-level port blocks + preview cards/iframe, event replay, ~~tool approval~~ (**removed**: the ruling is not to deliver it; for the reason and the conditions under which it could be reconsidered see principles §3 / issue #249; the `approvals` table and internal U10/U11 are kept as protocol archive), account lifecycle workflow (project-level port allocation is already in P1/deploy-contract §7.1) | reconnecting after a disconnect misses no event; **FDE A cannot reach any port of FDE B** |
+| **P3** | LLM gateway + usage metering + audit (egress control is an **external dependency**: the security team's network-layer policy, issue #3, not a platform deliverable) | costs can be attributed per customer project; after the security team's egress policy is in place, "changing the endpoint has no effect", and while it is not in place this degrades to audit + alert |
 
-> **原 P0（「等 erix-agent 抽 `src/session/` 发 0.4.0」）已删除**（决策者 2026-09，issue #3 评论）：上游把会话管理列为永久非目标（§13.1），会话层由本平台自实现。**P1 内容不变，只是解除了外部依赖阻塞**——P1 现为第一阶段。
+> **The original P0 ("wait for erix-agent to extract `src/session/` and release 0.4.0") has been deleted** (the decision-maker 2026-09, comment on issue #3): upstream lists session management as a permanent non-goal (§13.1), so the session layer is implemented by this platform itself. **The content of P1 is unchanged; only the external-dependency block has been lifted** — P1 is now the first phase.
 
-> **与 erix-agent 的跨仓库关系**（与项目 AGENTS.md 约定一致）：
+> **The cross-repository relationship with erix-agent** (consistent with the project's AGENTS.md conventions):
 >
-> 1. 若将来发现引擎能力缺口，仍以 **issue 形式提给 erix-agent 仓库**；本仓库不实现引擎逻辑。当前**无阻塞性上游缺口**（会话层自实现，§13.1）。
-> 2. **版本 pin 策略**：erix-station 侧 pin 具体 erix-agent 版本进入 FDE 容器镜像/模板，升级走 canary；版本记录点为 `containers.agent_version`（§9.1）。
-> 3. 本项目**不修改** erix-agent 行为，只依赖其公开 API（`runToolLoop` / `TranscriptStore` / `erix-agent/tools` / `contract-tests` / `config/*`，§13.1）。
+> 1. If a capability gap in the engine turns up in the future, still **file it as an issue against the erix-agent repository**; this repository does not implement engine logic. There is currently **no blocking upstream gap** (the session layer is self-implemented, §13.1).
+> 2. **Version pin policy**: the erix-station side pins a specific erix-agent version into the FDE container image/template, and upgrades go through canary; the version is recorded in `containers.agent_version` (§9.1).
+> 3. This project **does not modify** erix-agent behaviour; it depends only on its public API (`runToolLoop` / `TranscriptStore` / `erix-agent/tools` / `contract-tests` / `config/*`, §13.1).
 
 ---
 
-## 附录 A：决策记录
+## Appendix A: decision record
 
-| # | 决策 | 理由 |
+| # | Decision | Rationale |
 |---|---|---|
-| D1 | ingress 用 **Traefik**，路由由 portal 生成写入 file provider | 动态配置简单、内置 forwardAuth、自动证书；路由与 DB 端口表强一致可审计 |
-| D2 | 登录走 **SSO(OIDC) + 本地 break-glass admin** | SSO 日常；本地账号是 IdP 故障时唯一通道，强制 TOTP + 审计 |
-| D3 | ~~每 FDE 容器 = `control` + `fde-<name>` 双网络接入~~ **已被 H-B 取代**（决策者 2026-09，issue #5 定稿 D-1）：每 FDE 仅自己的 `/29`，**取消 `control`**；portal 在 `backend` 网络，Traefik 在 host | 共享 `control` 是横向越权根源；隔离靠拓扑（无共享网络 + Docker 不转发跨 bridge），「FDE 互相不可达」不变 |
-| D4 | **不 publish 任何 FDE 端口** | 堵死绕过 ingress 的第二条路；所有 auth 生效的前提 |
-| D5 | dev 端口由**平台分配**，DB 为真相 + `.erix/ports.json` 为派生副本（单向） | 防冲突/URL 漂移；agent 不自己挑端口 |
-| D6 | LLM 走**模式 C：唯一可达的网关出口**；其中「FDE 改不了 endpoint」**依赖网络层出口策略（安全团队职责），平台不负实施责任**；策略未实施时降级为审计+告警，须管理层书面知情（决策者 2026-09，issue #3） | 「FDE 改不了 endpoint」只能靠网络强制，不能靠文件权限 |
-| D7 | 事件/transcript 落中心 DB，portal 从 DB 读并发 SSE；**只有 durable 档落库**（issue #502 形态 M：stream 档碎片只转发不落库、不占 `seq`；未完稿正文终态**并进既有 `run_end` 的载荷**（`payload.partial_text`，零新类型零新索引），断线补发用 portal 进程内累加器且**只看内存**） | portal 重启不杀任务；断线可按 Last-Event-ID 补发（未定稿那段靠 `roundSeq` 与前端对账，不靠水位线）。碎片入库的代价是「一次事务 + 五个索引更新」换 **2.09 个字符**（dev 真库现查 `avg(length(payload->>'text'))`；早前工单里那个 3.82 是同一条 SQL 的旧读数，已按现查改正），且不落库也不丢内容——碎片可重生，终稿在 `messages`/`transcript_rounds`，未定稿在 `run_end.partial_text` |
-| D8 | 隔离单元 = **worktree**（`agent/<runId>` 分支）〔**已修订 ⇒ A.1：现为项目目录（cwd）**〕 | 原案理由（**已失效**）：不同 worktree 隔离 ⇒ 同仓库并发不冲突、回流走 fork/PR。**cwd 隔离不保证工作文件无冲突**：并行 run 各 own 自己的数据/产物，但同一份项目文件会互相看见，碰撞由用户自担（真踩再加 per-cwd 执行锁，见 A.1） |
-| D9 | **认证放边缘**，dev server 与 agent 不感知认证 | 安全设施对 agent 工具链透明；应用零改造 |
-| D10 | 仓库名 `erix-station`，展示名 **FDE Station** | 标识短（天天打）、展示名说清语义 |
+| D1 | ingress uses **Traefik**; routes are generated by the portal and written into the file provider | dynamic configuration is simple, forwardAuth is built in, certificates are automatic; routes stay strongly consistent with the DB port table, which is auditable |
+| D2 | login goes through **SSO(OIDC) + a local break-glass admin** | SSO day to day; the local account is the only channel when the IdP fails, TOTP + audit enforced |
+| D3 | ~~each FDE container attaches to two networks, `control` + `fde-<name>`~~ **superseded by H-B** (the decision-maker 2026-09, issue #5 final, D-1): each FDE gets only its own `/29`, **`control` is dropped**; portal is on the `backend` network, Traefik is on host networking | the shared `control` was the root cause of lateral over-reach; isolation comes from topology (no shared network + Docker does not forward across bridges), and "FDEs are mutually unreachable" is unchanged |
+| D4 | **no FDE port is published** | closes off the second path that bypasses ingress; the precondition for all auth taking effect |
+| D5 | dev ports are **allocated by the platform**, the DB is the source of truth + `.erix/ports.json` is a derived copy (one-way) | prevents conflicts / URL drift; the agent does not pick its own ports |
+| D6 | LLM goes through **mode C: the only reachable gateway egress**; therein "the FDE cannot change the endpoint" **depends on the network-layer egress policy (the security team's responsibility), and the platform bears no implementation responsibility**; while the policy is not implemented this degrades to audit + alert, and management's written acknowledgement is required (the decision-maker 2026-09, issue #3) | "the FDE cannot change the endpoint" can only be enforced by the network, not by file permissions |
+| D7 | events/transcript land in the central DB, portal reads from the DB and emits SSE; **only the durable tier is persisted** (issue #502 form M: stream-tier fragments are only forwarded, never persisted, and take no `seq`; the terminal state of an unfinished body is **merged into the existing `run_end` payload** (`payload.partial_text`, zero new types, zero new indexes), and disconnect backfill uses an in-process accumulator inside portal that **only looks at memory**) | a portal restart does not kill tasks; after a disconnect, backfill works by Last-Event-ID (the not-yet-final stretch is reconciled with the frontend via `roundSeq`, not by a watermark). The price of persisting fragments is "one transaction + five index updates" in exchange for **2.09 characters** (queried live on the real dev DB: `avg(length(payload->>'text'))`; the 3.82 in the earlier ticket was a stale reading of the very same SQL, corrected against the live query), and not persisting them loses no content either — fragments can be regenerated, the final draft lives in `messages`/`transcript_rounds`, the not-yet-final one in `run_end.partial_text` |
+| D8 | isolation unit = **worktree** (the `agent/<runId>` branch) [**revised ⇒ A.1: it is now the project directory (cwd)**] | the original rationale (**now void**): isolating separate worktrees ⇒ concurrency in the same repository does not conflict, and back-flow goes through fork/PR. **cwd isolation does not guarantee conflict-free working files**: parallel runs each own their own data/artifacts, but the same project files are visible to one another, and collisions are borne by the user (add a per-cwd execution lock once it actually bites, see A.1) |
+| D9 | **authentication sits at the edge**, the dev server and the agent are unaware of authentication | the security apparatus stays transparent to the agent's toolchain; zero changes for the application |
+| D10 | repository name `erix-station`, display name **FDE Station** | the identifier is short (typed every day), and the display name states the meaning clearly |
 
-### A.1 修订记录
+### A.1 Revision record
 
-| # | 修订 | 时间 / 决策者 | 理由与实证 |
+| # | Revision | Time / decision-maker | Rationale and evidence |
 |---|---|---|---|
-| D8 | 隔离单元由 **worktree**（`agent/<runId>` 分支）改为 **项目目录（cwd）**，实施 #81 P2.5 | 2026-09-24 | FDE 是开发者本人的工位容器（非服务端牲口场），交付物应天然持久于 `~/projects/<project>`；worktree 的临时性（run 终态即焚）与神秘容器路径一直在泄漏复杂度给用户和模型（真机反复实证：俄罗斯方块手动抢救、`hello.sh` 报 worktree 路径）。隔离收益实际拿不到：`agentd` `capacity=1` 串行执行 + 每 session 单活跃 run，并行碰撞在当前形态不存在。落地：`prepareWorktree` / `cleanupWorktree` 拆除、产物捕获（`f402a11`）目标改项目目录、`run` 数据目录归档（P1）不变、非 git 项目不再需要 mkdir 兜底；参照系 pi（agent 直接在项目目录工作）。代价与边界：agent 弄脏项目由用户 git 自治（工位语义本就如此）；将来真要并行跑同一项目，再按项目粒度加执行锁，**不预支** worktree 复杂度 |
+| D8 | the isolation unit changes from **worktree** (the `agent/<runId>` branch) to **the project directory (cwd)**, implemented in #81 P2.5 | 2026-09-24 | the FDE is the developer's own desk container (not a server-side cattle farm), and deliverables should naturally persist in `~/projects/<project>`; the temporariness of the worktree (burned as soon as the run reaches a terminal state) and the mysterious container path kept leaking complexity to users and models alike (repeatedly demonstrated on real hardware: the Tetris project rescued by hand, `hello.sh` reporting a worktree path). The isolation benefit was never actually obtained: `agentd` `capacity=1` executes serially + one active run per session, so parallel collisions do not exist in the current shape. What landed: `prepareWorktree` / `cleanupWorktree` removed, artifact capture (`f402a11`) retargeted to the project directory, `run` data-directory archiving (P1) unchanged, and non-git projects no longer need an mkdir fallback; the reference point is pi (the agent works directly in the project directory). Cost and boundary: an agent dirtying the project is governed by the user's own git discipline (that is what a desk means); if running the same project in parallel ever really becomes needed, add an execution lock per project then — **do not prepay** the worktree complexity |
 
-### A.2 补充决策：#359「收工灯」（`AGENTS.md` 里被叫作 `D9`）
+### A.2 Supplementary decision: #359 "wrap-up light" (called `D9` in `AGENTS.md`)
 
-- **理由**：界面只承载「这个目录的工作有没有被 git 兜住」这一件事——git 细节对专业人士是噪音
-  （他自己会问 AI），对非专业人士是噪音加噪音。**未跟踪与未提交同罪**（都是零兜底），故同归于红；
-  红是**进度不是警报**（agent 一改就红，直到收工），所以措辞用状态词、不给 `⚠` 与告警底色。
-- **告知面先行**：产品闭环要求容器里的 agent 真会「收工即提交」，而它看不见灯 ⇒ 要求必须先写进它读的
-  `~/AGENTS.md`，灯（P0a/P0b）后上。顺序反了就是「灯长期红/黄、
-  而没人负责让它变绿」。
-- **实现坐标**（261110 现验，`git ls-files`）：判定与聚合 `portal/src/gitlight.js`（判据测试
-  `portal/test/gitlight.test.js`）；前端 `portal/frontend/src/lib/gitLight.ts`、
-  `composables/useGitLight.ts`、`components/GitLightBadge.vue`（各带同名 `.spec.ts`）；
-  API `GET /api/git-light?cwd=`（`docs/api/portal.md`）。
-- **不做什么**（防范围蔓延）：分支列表/分支数、detached、worktree/子模块结构、最后提交时刻、↑N/↓N、
-  diff 内容、inotify 事件源——全不做（实测记录在 issue #359 正文与附录）。
+- **Rationale**: the UI carries exactly one thing, "whether the work in this directory is covered by git" — git details are noise to a professional
+  (he would just ask the AI himself), and noise piled on noise to a non-professional. **Untracked and uncommitted are equally red** (both mean zero coverage), so both land in red;
+  red is **progress, not an alarm** (the agent goes red the moment it edits anything, until it wraps up), so the wording uses state words and gives no `⚠` and no alarm background color.
+- **The notification side comes first**: closing the product loop requires that the agent inside the container really does "commit as soon as it wraps up", and it cannot see the light ⇒ the requirement must first be written into the
+  `~/AGENTS.md` that it reads, and the light (P0a/P0b) comes after. Get the order backwards and you get "the light sitting red/yellow for a long time,
+  with nobody responsible for turning it green".
+- **Implementation coordinates** (verified live on 261110, `git ls-files`): the verdict and its aggregation live in `portal/src/gitlight.js` (its criterion tests
+  `portal/test/gitlight.test.js`); the frontend in `portal/frontend/src/lib/gitLight.ts`,
+  `composables/useGitLight.ts`, `components/GitLightBadge.vue` (each with a `.spec.ts` of the same name);
+  and the API is `GET /api/git-light?cwd=` (`docs/api/portal.md`).
+- **What is not done** (guarding against scope creep): the branch list / branch count, detached, worktree/submodule structure, the time of the last commit, ↑N/↓N,
+  diff content, the inotify event source — none of it is done (measured records are in the body and the appendix of issue #359).
 
-**状态面与实现边界**（261124 自 `AGENTS.md` 热层搬入）
+**The status surface and the implementation boundary** (moved in from the `AGENTS.md` hot layer on 261124)
 
-- **四态语义**：🔴 未落地（未提交 / 未跟踪 / 0 提交但有内容）→ 🟡 未推送（有提交未推 / 无远端 /
-  从未 fetch）→ 🟢 已收工；⚪ 读不到或未查完 ⇒ **⚪ 不得渲染成绿**（绿是承诺，没扫完就没资格承诺）。
-  一句话给用户的判据：「每天忙完之后要保证它是绿的」。
-- **portal 零 git 写**：不 init / 不 commit / 不 push / 不 checkout / 不代 clone（与「平台不 clone」
-  同口径）。写一律走 run = 界面上的「让 AI 收尾」，而且**只预填输入框不自动发**（发 run 占 capacity
-  且花 token）。搞不清就「问 AI」——**每个态都留这条兜底**。唯一保留的 git 细节是**仓库名**，
-  因为预填给 AI 的话必须指名目标仓库（一个目录多个仓库是真实现状）。
-- **数据源与成本上界**：宿主 portal 直读 `<userSpaceRoot>/<fde>/projects/<dir>/.git`（与 `/api/dirs`、
-  `/api/files/tree` 同一条 bind mount 通道）；一个仓库 = 一条 `git status --porcelain -uall` +
-  三次纯文本读 sha。**不得用 `-uno`**（实测它让 0 提交的根仓库对三个脏子仓库报空输出且 rc=0，
-  自认干净 ⇒ 直接撒谎）。上界靠 `.gitignore` 剪枝 + stdout 流式数到 50 即 kill + 2s 超时（超时落 ⚪）。
+- **Four-state semantics**: 🔴 not landed (uncommitted / untracked / 0 commits but has content) → 🟡 not pushed (commits not pushed / no remote /
+  never fetched) → 🟢 wrapped up; ⚪ unreadable or not fully scanned ⇒ **⚪ must never be rendered as green** (green is a promise; without a finished scan you have no standing to make one).
+  the one-line criterion given to the user: "each day after being busy you must keep it green".
+- **portal performs zero git writes**: no init / no commit / no push / no checkout / no cloning on someone's behalf (same footing as "the
+  platform does not clone"). Writes always go through a run = the "let the AI wrap it up" in the UI, and it is **prefilled only, never auto-sent** (firing a run occupies capacity
+  and spends tokens). When in doubt, "ask the AI" — **this fallback is kept in every state**. The only git detail kept is **the repository name**,
+  because the text prefilled for the AI must name the target repository (several repositories in one directory is the actual state of things).
+- **Data source and cost upper bound**: the host portal reads `<userSpaceRoot>/<fde>/projects/<dir>/.git` directly (the same bind-mount channel as `/api/dirs`,
+  `/api/files/tree`); one repository = one `git status --porcelain -uall` +
+  three plain-text sha reads. **`-uno` must not be used** (measured: it makes a root repository with 0 commits report empty output and rc=0 for three dirty sub-repositories,
+  taking itself to be clean ⇒ it simply lies). The upper bound comes from `.gitignore` pruning + counting stdout as a stream and killing at 50 + a 2s timeout (a timeout falls to ⚪).
 
-### A.3 编号说明：本表的 `D9` 与 `AGENTS.md` 的 `D9` 不是同一件事
+### A.3 Numbering note: the `D9` in this table and the `D9` in `AGENTS.md` are not the same thing
 
-本表 `D8` = worktree（修订见 A.1）、`D9` = **认证放边缘**；而 `AGENTS.md` §7 与 portal 代码里的 `D9`
-是 A.2 那条（2026-10-24 拍板，issue #359）。两边编号各自已被引用（261110 实测：全仓 `*.md` 里 `D8`
-30 处、`D9` 24 处，含 `docs/api/portal.md` 与在飞的 `docs/design/event-platform/*.md`），
-**没有做重排**。引用 `D9` 时必须同时给出 issue 号（#359）或本表决策名，否则坐标不唯一。
+In this table `D8` = worktree (revision: see A.1) and `D9` = **authentication sits at the edge**, whereas the `D9` in `AGENTS.md` §7 and in the portal code
+is the one in A.2 (ruled on 2026-10-24, issue #359). Both sides' numbering has already been cited on its own (measured on 261110: across all `*.md` in the repo, `D8`
+appears 30 times and `D9` 24 times, including `docs/api/portal.md` and the in-flight `docs/design/event-platform/*.md`),
+**no renumbering was done**. Any reference to `D9` must carry the issue number (#359) or the decision name in this table, otherwise the coordinate is not unique.
