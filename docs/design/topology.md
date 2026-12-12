@@ -223,40 +223,40 @@ Two concrete examples (assuming `fde_networks` currently holds two rows):
 
 > **Pool range ≠ allow range**: `10.200.0.0/16` and `10.201.0.0/16` are only the **value pool** of `fde_networks.subnet` (subnets are carved out of these two blocks); they are **not** the allow range, and the allow range is always the exact `subnet` that actually exists in `fde_networks`. Any configuration that writes `/16` directly into `sourceRange` / `ClientIP` / iptables is a bug.
 
-### 5.2 认证与授权链路执行顺序总表（四条链）
+### 5.2 Master table of the authentication/authorization chain execution order (four chains)
 
-> 本文与 [`../api/portal.md`](../api/portal.md) §2.5/§2.7/§2.8 的 cookie/ticket 口径**一致**：portal session cookie 与预览 cookie 均为 **host-only（`__Host-` 前缀、不设 `Domain`、`Secure`/`HttpOnly`/`SameSite=Lax`）**；预览访问走**一次性 ticket + host-only 预览 cookie**，**绝不使用 portal session cookie**（issue #6）。本表是执行顺序与失败语义的唯一落点，cookie/ticket 取值细节以 portal.md 为准。
+> This document is **consistent** with the cookie/ticket wording of [`../api/portal.md`](../api/portal.md) §2.5/§2.7/§2.8: the portal session cookie and the preview cookie are both **host-only (the `__Host-` prefix, no `Domain`, `Secure`/`HttpOnly`/`SameSite=Lax`)**; preview access goes through **a one-time ticket + a host-only preview cookie**, and **never uses the portal session cookie** (issue #6). This table is the single place of record for the execution order and the failure semantics; the cookie/ticket value details defer to portal.md.
 
-#### Traefik 中间件执行顺序（通用）
+#### Traefik middleware execution order (general)
 
-Traefik 求值顺序：**router 规则（含 `ClientIP`、`PathPrefix`）→ 中间件（按 `middlewares:` 声明顺序）→ service**。平台用到的中间件及**必须的先后**：
+Traefik evaluation order: **router rules (including `ClientIP`, `PathPrefix`) → middleware (in the `middlewares:` declaration order) → service**. The middleware the platform uses and **the mandatory ordering**:
 
-1. `redirect`（scheme http→https）——挂在 entryPoint 层，先于一切
-2. `ipAllowList`（来源白名单，internal 路由）——**必须在任何业务中间件之前**，先挡非白名单来源
-3. `forwardAuth`（身份 + 授权，预览路由 `fde-auth`）——在代理到上游**之前**执行
-4. `headers`（LLM 凭据注入，`llm-key-<fde>`）：在代理前覆盖为该 FDE 的 LiteLLM virtual key，由 LiteLLM 执行模型白名单
+1. `redirect` (scheme http→https)——mounted at the entryPoint layer, before everything
+2. `ipAllowList` (source allowlist, internal route)——**must come before any business middleware**, blocking non-allowlisted sources first
+3. `forwardAuth` (identity + authorization, preview route `fde-auth`)——executed **before** proxying to the upstream
+4. `headers` (LLM credential injection, `llm-key-<fde>`): before proxying, overwrite with this FDE's LiteLLM virtual key; LiteLLM enforces the model allowlist
 
-> `redirect`（scheme http→https）只挂在 **entryPoint 层**，不参与 router 中间件链，因此恒先于一切业务中间件。router 中间件链按需叠加：internal=`ipAllowList`；预览=`forwardAuth` → `strip-cookie`；LLM=`headers`。若将来同路由叠加多类，顺序恒为 `ipAllowList` → `forwardAuth` → `headers`。
+> `redirect` (scheme http→https) is mounted only at the **entryPoint layer**, does not join the router middleware chain, and is therefore always before every business middleware. The router middleware chain stacks as needed: internal=`ipAllowList`; preview=`forwardAuth` → `strip-cookie`; LLM=`headers`. If several kinds are ever stacked on the same route, the order is always `ipAllowList` → `forwardAuth` → `headers`.
 
-#### 四条链路总表
+#### Master table of the four chains
 
-| 链路 | 中间件/检查（按顺序） | 每层失败 → HTTP code | redirect? | 写审计? |
+| Chain | Middleware/checks (in order) | Failure at each layer → HTTP code | redirect? | Audit written? |
 |---|---|---|---|---|
-| **① 浏览器 → portal**（`station.<base>`） | TLS 终结 → Host 匹配 → portal 自身 session cookie 校验（按 `login_sessions.token_hash` 查库）→ 路由 handler | TLS/主机不匹配 → 连接失败 / `404`；session 无效 → `401 unauthorized`（JSON） | `401` 前端跳登录页 | portal 写登录/登出/关键动作 `audit_log`；Traefik access log 仅原始 |
-| **② 浏览器 → 预览**（`*.fde.<base>`） | TLS → Host 精确匹配（per-allocation router）→ `forwardAuth`（`fde-auth`，回调 `127.0.0.1:8080/api/forward-auth`）：①hostname 查 `port_allocations` ②state ③凭证（ticket 优先 / 预览 cookie）④exposure 判定 → service（容器 IP:port） | hostname 无 → `404`；state released → `403`；无凭证 → `403 forbidden（preview_ticket_required）`（**`public` exposure 例外：跳过凭证校验，仍须过 hostname/state**）；ticket 过期/无效 → `401`；ticket 已用/撤销/不匹配 → `403`；exposure 越权/用户禁用 → `403`；forwardAuth 自身 5xx/超时 → **deny-all** | `403`/`401`（凭证类）→ Traefik **原样透传** portal 的 JSON（`preview_ticket_required` / `preview_session_invalid` / `preview_session_expired`）；**portal 前端不拦这三个码**——预览只有「新标签页」一种形态（前端无 iframe 承载），重新签票的入口本来就在工作台面板的端口/进程面板上 ⇒ 用户回面板再点一次「打开」。**#997 裁决：不做弹出页引导页**（`Max-Age` 去掉后这条只在**真闲置满 TTL / 登出 / 端口释放**时发生，为一句指路话付 HTML + CORS 分流的代价不值） | forwardAuth **每次判定**（pass/fail）写 `audit_log` |
-| **③ 容器 → internal API**（`/api/internal/*`） | TLS（容器→Traefik）→ `Host(station) && PathPrefix(/api/internal)` + **`ipAllowList`（remote address，每 FDE 精确 subnet）** → service portal → portal Bearer 校验（`containers.runner_token_hash` 按代次比对）→ 归属校验（`run → session → user_id`）→ handler | 来源不在白名单 → `403`（Traefik）；Bearer 缺失/错 → `401 token_invalid`；吊销 → `401 token_revoked`；归属不符 → `403 run_ownership_mismatch`（或 `404`） | 否（容器不是浏览器，不 302） | portal 对关键动作（claim/心跳/吊销/越权）写 `audit_log` |
-| **④ LLM 数据面**（`llm.<base>`） | TLS（容器→Traefik）→ `Host(llm) && ClientIP(精确 subnet)`（身份=网络来源，无匹配来源 404）→ `headers`（`llm-key-<fde>` 注入并覆盖 `Authorization` 为该 FDE 的 LiteLLM virtual key）→ 共享 service `llm-gateway` → LiteLLM（上游 credential 与模型目录由 LiteLLM 管理） | 无匹配 ClientIP → `404`（无兜底路由）；无 active binding → 不生成路由（fail-closed）；TLS → 连接失败 | 否 | 不逐请求写 portal `audit_log`（量太大）；用量/成本走 `usage_ledger`，Traefik access log 原始 |
+| **① browser → portal** (`station.<base>`) | TLS termination → Host match → portal's own session cookie check (looked up in the DB by `login_sessions.token_hash`) → route handler | TLS/host mismatch → connection failure / `404`; invalid session → `401 unauthorized` (JSON) | on `401` the front-end jumps to the login page | portal writes `audit_log` for login/logout/key actions; the Traefik access log is raw only |
+| **② browser → preview** (`*.fde.<base>`) | TLS → exact Host match (per-allocation router) → `forwardAuth` (`fde-auth`, calling back `127.0.0.1:8080/api/forward-auth`): ①look up the hostname in `port_allocations` ②state ③credentials (ticket first / preview cookie) ④exposure decision → service (container IP:port) | no such hostname → `404`; state released → `403`; no credentials → `403 forbidden (preview_ticket_required)` (**`public` exposure exception: credential checks are skipped, but hostname/state must still pass**); ticket expired/invalid → `401`; ticket already used/revoked/mismatched → `403`; exposure over-privilege/user disabled → `403`; forwardAuth itself 5xx/timeout → **deny-all** | `403`/`401` (credential-class) → Traefik **passes portal's JSON through verbatim** (`preview_ticket_required` / `preview_session_invalid` / `preview_session_expired`); **the portal front-end does not intercept these three codes**——the preview has only one form, "a new tab" (the front-end has no iframe to host it), and the entry point for re-signing a ticket already sits on the workspace panel's port/process panel ⇒ the user goes back to the panel and clicks "open" once more. **#997 ruling: no popup guide page** (after `Max-Age` was removed this only happens on **genuine idle reaching the TTL / logout / port release**; paying HTML + CORS split for one sentence of directions is not worth it) | forwardAuth writes `audit_log` **on every decision** (pass/fail) |
+| **③ container → internal API** (`/api/internal/*`) | TLS (container→Traefik) → `Host(station) && PathPrefix(/api/internal)` + **`ipAllowList` (remote address, the exact subnet of each FDE)** → service portal → portal Bearer check (`containers.runner_token_hash` compared by generation) → ownership check (`run → session → user_id`) → handler | source not in the allowlist → `403` (Traefik); Bearer missing/wrong → `401 token_invalid`; revoked → `401 token_revoked`; ownership mismatch → `403 run_ownership_mismatch` (or `404`) | No (a container is not a browser, no 302) | portal writes `audit_log` for key actions (claim/heartbeat/revocation/over-privilege) |
+| **④ LLM data plane** (`llm.<base>`) | TLS (container→Traefik) → `Host(llm) && ClientIP(exact subnet)` (identity = network source, no matching source 404) → `headers` (`llm-key-<fde>` injected, overwriting `Authorization` with this FDE's LiteLLM virtual key) → shared service `llm-gateway` → LiteLLM (the upstream credential and model catalog are managed by LiteLLM) | no matching ClientIP → `404` (no fallback route); no active binding → no route generated (fail-closed); TLS → connection failure | No | does not write portal `audit_log` per request (volume too large); usage/cost goes through `usage_ledger`, the Traefik access log is raw |
 
-#### 失败语义与信任边界（写死）
+#### Failure semantics and trust boundary (hard-coded)
 
-- **forwardAuth 故障 → deny-all**：portal 5xx / 连接失败 / 超时时，Traefik `forwardAuth` 默认拒绝（请求**不到达**预览上游），**禁止任何 fail-open 配置**；可叠加 basic-auth 兜底（规格 §6.2，仅作 forwardAuth 挂掉时的降级，不是主机制）。
-- **`X-Forwarded-*` 信任边界**：
-  - public entryPoint **不配** `forwardedHeaders.insecure`（不信任客户端 `X-Forwarded-*`）。
-  - forwardAuth 中间件 **不配** `trustForwardHeader: true`（默认 false）→ Traefik 用真实 `Host`/`URI`/`Method` **覆盖** `X-Forwarded-Host`/`X-Forwarded-Uri`/`X-Forwarded-Method` 后再回调 portal——portal 只信 Traefik 覆盖后的值，客户端自报无法伪造。
-  - `ipAllowList` / `ClientIP` **不配**基于 XFF 的 `ipStrategy`（`depth`/`excludedIPs`）——来源判定只用 request remote address（§5）。
-  - `aliasHeadersStrategy: delete`（§6 第 2 条）——防 `X_FDE_Identity` 之类别名头绕过注入。
-  - **推论**：直接以浏览器访问 `https://station.<base>/api/forward-auth`（`Host=station.<base>`）会被 forwardAuth 以「hostname 无对应 allocation」拒为 `404`，无法冒用预览授权（§5 公共约定「forwardAuth 只被 Traefik 回调」由此成立）。
-- **审计归属**：portal `audit_log` 是审计真相；Traefik access log 是原始日志，不作审计依据（规格 §4 组件职责）。
+- **forwardAuth failure → deny-all**: when portal returns 5xx / connection failure / timeout, Traefik `forwardAuth` refuses by default (the request **does not reach** the preview upstream), **any fail-open configuration is forbidden**; basic-auth may be layered as a fallback (spec §6.2, only a degradation while forwardAuth is down, not the primary mechanism).
+- **`X-Forwarded-*` trust boundary**:
+  - the public entryPoint **does not configure** `forwardedHeaders.insecure` (client-supplied `X-Forwarded-*` is not trusted).
+  - the forwardAuth middleware **does not configure** `trustForwardHeader: true` (default false) → Traefik **overwrites** `X-Forwarded-Host`/`X-Forwarded-Uri`/`X-Forwarded-Method` with the real `Host`/`URI`/`Method` before calling portal back——portal only trusts the values Traefik overwrote, so a client's self-reported ones cannot be forged.
+  - `ipAllowList` / `ClientIP` **do not configure** an XFF-based `ipStrategy` (`depth`/`excludedIPs`)——source determination only uses the request remote address (§5).
+  - `aliasHeadersStrategy: delete` (§6 item 2)——keeps alias headers such as `X_FDE_Identity` from bypassing the injection.
+  - **Corollary**: visiting `https://station.<base>/api/forward-auth` directly with a browser (`Host=station.<base>`) is refused by forwardAuth as `404` because "no allocation matches this hostname", so preview authorization cannot be impersonated (this is what makes §5's shared convention "forwardAuth is only called back by Traefik" hold).
+- **Audit ownership**: portal `audit_log` is the source of truth for auditing; the Traefik access log is raw logging and is not an audit basis (spec §4 component responsibilities).
 
 ---
 
