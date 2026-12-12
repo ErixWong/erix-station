@@ -334,40 +334,40 @@ Traefik evaluation order: **router rules (including `ClientIP`, `PathPrefix`) �
 
 ---
 
-## 8. reconciler 职责（声明式收敛）
+## 8. reconciler responsibilities (declarative convergence)
 
-> 接入/网络/路由都是「编排状态」，不进 compose 声明；容器 restart 保留、**recreate 会丢** → 必须有 reconciler。
+> attach/networking/routing are all "orchestration state" and do not enter the compose declaration; they survive container restart but **are lost on recreate** → a reconciler is mandatory.
 
-| 时机 | 动作 |
+| when | action |
 |---|---|
-| **onboarding** | 分配子网（DB）→ **建网络前经 Docker API 校验子网与既有网络 / `fde_networks` 无重叠** → 建 `fde-<name>` 网络（`--subnet`）→ 起容器 → 写 ports 路由 + LLM 路由（**2026-09-20 修订，issue #38**：仅当已配 `fde_llm_bindings`（含 api_key），否则无 LLM 路由、fail-closed）→ 写模板/AGENTS.md（bind mount）；LLM binding 由 admin API 维护，**不在 onboarding 建** |
-| **offboarding** | **吊销 token + 吊销 LLM binding（`revokeFdeLlmConfigTx`，同事务；2026-09-20 修订，issue #38）→ 释放子网（同事务）** → 停容器 → 删路由（含 LLM 段收敛）→ 删网络（审计 #34 F-B：token 必须先于资源删除失效，且与「离开 desired」同事务——否则 DB 写失败窗口内旧 token 仍有效，或被 reconcile 复活） |
-| **portal/Traefik 启动** | 从 DB 全量重建缺失状态（幂等）：路由文件、内部端点、网络记录对账 |
-| **定时对账** | DB ↔ docker（容器/网络/IP）↔ Traefik 路由 ↔ `fde_networks` 四向一致；漂移即修 + 告警 |
-| **容器重建后** | 检测 IP 变化 → 重写该 FDE 的预览路由与 LLM 路由（LLM 段在 `llm-routes.yml`，**2026-09-20 修订，issue #38**：按 binding 生成、含上游 key 明文 0600；H-B 的唯一技术债 L8，由本行兜住） |
+| **onboarding** | allocate the subnet (DB) → **before creating the network, verify via the Docker API that the subnet does not overlap existing networks / `fde_networks`** → create the `fde-<name>` network (`--subnet`) → start the container → write ports routes + LLM routes (**2026-09-20 revision, issue #38**: only when `fde_llm_bindings` is configured (incl. api_key), otherwise there is no LLM route, fail-closed) → write templates/AGENTS.md (bind mount); the LLM binding is maintained by the admin API, **not created in onboarding** |
+| **offboarding** | **revoke the token + revoke the LLM binding (`revokeFdeLlmConfigTx`, same transaction; 2026-09-20 revision, issue #38) → release the subnet (same transaction)** → stop the container → delete routes (incl. convergence of the LLM segment) → delete the network (audit #34 F-B: the token must stop being valid before resources are deleted, and that must happen in the same transaction as "leaving desired" — otherwise, inside the window of a failed DB write the old token is still valid, or gets revived by reconcile) |
+| **portal/Traefik startup** | rebuild the missing state in full from the DB (idempotent): reconcile route files, internal endpoints, network records |
+| **periodic reconciliation** | DB ↔ docker (containers/networks/IP) ↔ Traefik routes ↔ `fde_networks` four-way consistency; drift is repaired immediately + alert |
+| **after container recreation** | detect the IP change → rewrite this FDE's preview routes and LLM routes (the LLM segment lives in `llm-routes.yml`, **2026-09-20 revision, issue #38**: generated per binding, holds the upstream key in cleartext with mode 0600; L8, the one piece of technical debt of H-B, is covered by this row) |
 
-**路由发布预算与收敛机制**（outbox reconciler，配合 §5）：
+**Route publish budget and convergence mechanism** (outbox reconciler, together with §5):
 
-- **debounce/批量合并**：outbox 到达后按短窗口（如 200ms）聚合同批 revision，一次生成整份 Traefik 动态配置（而非逐 allocation 写文件/reload）。
-- **临时文件校验后原子替换**：生成到临时文件 → Traefik 配置 schema 校验（或 dry-check）→ `mv` 原子替换 → reload。**失败保留上一版本文件**（不回滚到空/半截）；`attempts < max` 时退回 `pending` 退避重试，`attempts` 耗尽（≥5 ⚠️）才置 `failed`（人工介入终态）+ 告警（状态机与 schema.sql / model.md §2.5 一致）。
-- **reload SLO**：P95 < 2s（从 outbox 落库到 Traefik 生效；目标环境实测）。批量合并不逐条 reload 是达标前提。
-- **预期最大路由数**：30 FDE × 每 FDE 端口数（每项目 1 个项目级端口 + 块内 7 个 run 级，§8.2）→ 数百条 router+service；file provider 单文件承载无压力，reload 频率受 debounce 控制。
-- **批量 offboarding**：N 个 FDE 同时 offboard 时，reconciler 合并为一次生成 + 一次 reload（tombstone 批量处理），不逐 FDE reload。
+- **debounce/batch coalescing**: after the outbox arrives, aggregate the revisions of the same batch over a short window (e.g. 200ms) and generate the whole Traefik dynamic config in one go (instead of writing files/reloading per allocation).
+- **atomic replacement after validating the temp file**: generate into a temp file → Traefik config schema validation (or dry-check) → `mv` atomic replacement → reload. **on failure the previous version of the file is kept** (no rollback to empty/half-written); while `attempts < max` it goes back to `pending` and retries with backoff, and only when `attempts` is exhausted (≥5 ⚠️) is it set to `failed` (a terminal state needing manual intervention) + alert (the state machine matches schema.sql / model.md §2.5).
+- **reload SLO**: P95 < 2s (from the outbox row landing in the DB to Traefik taking effect; measured in the target environment). Batch coalescing rather than reloading one item at a time is the precondition for meeting it.
+- **expected maximum route count**: 30 FDE × ports per FDE (1 project-level port per project + 7 run-level ports inside the block, §8.2) → several hundred router+service entries; a single file of the file provider handles that with no pressure, and the reload rate is kept in check by debounce.
+- **batch offboarding**: when N FDEs offboard at the same time, the reconciler coalesces them into one generation + one reload (tombstones handled in batch), not a reload per FDE.
 
 ---
 
-## 9. 流式与存储策略
+## 9. streaming and storage policy
 
-**合并（避免打爆 DB）**：worker 只做累积与**边界 flush**（`tool_use`/`tool_result`/`round_end`/`judge`/`run_end` 前必须 flush，否则 UI 顺序错乱）；agentd 是**唯一时间窗口**（250ms 或 2KB，单批 ≤200 条/256KB）。
-→ 80 chunk/s 合并后 ≈ **4–8 行/秒/run**。
+**Coalescing (to avoid blowing up the DB)**: the worker only does accumulation and the **boundary flush** (a flush is mandatory before `tool_use`/`tool_result`/`round_end`/`judge`/`run_end`, otherwise the UI order is scrambled); agentd holds the **only time window** (250ms or 2KB, a single batch ≤200 entries/256KB).
+→ 80 chunk/s become ≈ **4–8 rows/second/run** after coalescing.
 
-**事件 → UI**：`assistant_delta` 逐字动画（前端 20–30ms/字）｜`reasoning_delta` **折叠面板**｜`tool_call_delta`→`tool_use`→`tool_result` 工具卡片状态机｜`judge` 轻提示｜`usage` 头部计数｜`attempt/recovering/recovered` 重试指示｜`run_end` 收尾。
+**events → UI**: `assistant_delta` per-character animation (front end 20–30ms/char) | `reasoning_delta` **collapsible panel** | `tool_call_delta`→`tool_use`→`tool_result` tool-card state machine | `judge` light hint | `usage` header counters | `attempt/recovering/recovered` retry indicator | `run_end` wrap-up.
 
-**存储（已确认）**：
+**Storage (confirmed)**:
 
-- **reasoning：粗粒度合并落 `run_events`**（如每 2KB 一条），UI 默认折叠
-- **工具结果全文：阈值另存 `tool_outputs` 表**（事件里只放 `result_digest` + 引用）
-- `run_end` 必须等所有事件批 200 确认后才发（barrier，见 issue #8）
+- **reasoning: coarsely coalesced into `run_events`** (e.g. one row per 2KB), collapsed by default in the UI
+- **full tool-result text: stored separately in the `tool_outputs` table past a threshold** (the event carries only `result_digest` + a reference)
+- `run_end` may only be sent once every event batch has been acknowledged with 200 (barrier, see issue #8)
 
 ---
 
