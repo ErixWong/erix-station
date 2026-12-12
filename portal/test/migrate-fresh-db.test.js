@@ -391,8 +391,8 @@ test('0041 撤 run_checkpoints：全新库跑到 head、表确实不在、DROP �
       // includes('0041') 断「0041 确在链上」，head 断「链末」——两件事。
       assert.ok(versions.includes('0041-retire-run-checkpoints'),
         '台账必须有 0041（迁移 runner 真的应用了它，而不是只躺在目录里）');
-      assert.equal(versions[versions.length - 1], '0054-password-reset-codes',
-        'head 就是 0054-password-reset-codes（#1034 的重设码表；#850 的 0049 之后一路追加至 54；只在有 PG 时跑）');
+      assert.equal(versions[versions.length - 1], '0055-runs-model',
+        'head 就是 0055-runs-model（#1088 的 runs.model + 删 chat_sessions.model；#1034 的 0054 之后追加至 55；只在有 PG 时跑）');
       assert.equal(versions.length, computeExpectedVersions().length, '台账 = baseline + 全部增量');
 
       // ② 表真的不在了（`to_regclass` 不存在给 NULL，不因缺表报错）。
@@ -464,7 +464,7 @@ test('0054-password-reset-codes：全新库建表成功、整文件重放两次�
       const ledger = await pool.query('SELECT version FROM schema_migrations ORDER BY version');
       const versions = ledger.rows.map((r) => r.version);
       assert.ok(versions.includes('0054-password-reset-codes'), '台账必须有 0054（runner 真应用了它）');
-      assert.equal(versions[versions.length - 1], '0054-password-reset-codes', '0054 是 head');
+      assert.equal(versions[versions.length - 1], '0055-runs-model', '0054 之后 0055 是当前 head（#1088）');
 
       // 建表确实到位（to_regclass 不存在给 NULL）。
       assert.notEqual(
@@ -496,6 +496,37 @@ test('0054-password-reset-codes：全新库建表成功、整文件重放两次�
 
       const again = (await pool.query('SELECT count(*)::int AS n FROM schema_migrations')).rows[0].n;
       assert.equal(again, versions.length, '重放整条链：台账行数不变');
+    } finally {
+      await pool.end();
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// #1088：0055 的全新库效果 + 幂等重放。断两件事：
+//   ① 迁移跑完 → runs 有 model 列（可空）、chat_sessions 无 model 列（死列已删）；
+//   ② 再跑一遍 0055（IF [NOT] EXISTS）⇒ 列形状零变化（幂等）。只在有 PG 时跑。
+// ---------------------------------------------------------------------------
+test('0055-runs-model：全新库 runs 有 model 列 / chat_sessions 无 model 列 + 重放幂等', { skip: SKIP }, async () => {
+  const MIG0055 = fs.readFileSync(
+    path.join(HERE, '../../deploy/migrations/0055-runs-model.sql'), 'utf8');
+  await withFreshDatabase(async (database) => {
+    const pool = mkPool(dbUrl(database), { max: 1 });
+    try {
+      await migrate(pool, { env: { DATABASE_URL: dbUrl(database) }, log: { log: () => {} } });
+      const hasModel = async (table) => (await pool.query(
+        `SELECT 1 FROM information_schema.columns
+          WHERE table_schema = 'public' AND table_name = $1 AND column_name = 'model'`,
+        [table])).rows.length;
+      assert.equal(await hasModel('runs'), 1, '迁移后 runs 必须有 model 列');
+      assert.equal(await hasModel('chat_sessions'), 0, '迁移后 chat_sessions 必须无 model 列（死列已删）');
+      const nullable = await pool.query(
+        `SELECT is_nullable FROM information_schema.columns
+          WHERE table_schema = 'public' AND table_name = 'runs' AND column_name = 'model'`);
+      assert.equal(nullable.rows[0].is_nullable, 'YES', 'runs.model 必须可空（历史行保持 NULL，不回填）');
+      await pool.query(MIG0055); // 幂等重放（IF [NOT] EXISTS ⇒ 零 DDL）
+      assert.equal(await hasModel('runs'), 1, '重放 0055 后 runs.model 仍在');
+      assert.equal(await hasModel('chat_sessions'), 0, '重放 0055 后 chat_sessions 仍无 model 列');
     } finally {
       await pool.end();
     }
