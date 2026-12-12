@@ -133,19 +133,19 @@ Architecture decisions already made (spec appendix A D1~D10 + topology D-1~D-10)
 > endpoint will surely be misread); there is only one way to read it: `portal/src/version-info.js` → `readBuildInfo()` → `build-info.json` in the image,
 > if it cannot be fetched it is `unknown`. The criterion: `portal/test/health-version.test.js`; the three-cell criteria are in `docs/api/portal.md` §4.16.
 
-### 2.4 `env_file` 约定与凭据注入
+### 2.4 `env_file` conventions and credential injection
 
-- **P1 落地**：`deploy/docker-compose.yml` 经 **`deploy/.env`（600 权限，不入库）** 的 compose 变量插值注入全部环境变量；**口令不写死、不进 compose 正文、不进仓库**（`deploy/.env.example` 只含占位 `change-me-dev-only`）。部署期可再把凭据拆到宿主 600 文件（`/docker/<名称>/.env.<名称>`）由 `env_file` 引用（项目 AGENTS.md §6，env §6）。
-- **portal 的三个连接身份（口令均经 600 权限 `deploy/.env` 注入）**：
+- **P1 landing**: `deploy/docker-compose.yml` injects all environment variables via compose variable interpolation through **`deploy/.env` (600 permissions, not committed to the repo)**; **passwords are not hard-coded, not in the compose body, not in the repo** (`deploy/.env.example` only contains the placeholder `change-me-dev-only`). At deploy time credentials can further be split into host 600 files (`/docker/<name>/.env.<name>`) referenced by `env_file` (project AGENTS.md §6, env §6).
+- **portal's three connection identities (all passwords are injected via the 600-permission `deploy/.env`)**:
 
-  | 身份 | 环境变量 | 角色 | 用途 |
+  | Identity | Env variable | Role | Purpose |
   |---|---|---|---|
-  | 运行时 | `DATABASE_URL` | `station_portal`（最小 DML GRANT） | portal 业务读写 |
-  | 迁移 | `MIGRATE_DATABASE_URL` | `station_platform`（DDL/表 owner） | 增量迁移 `deploy/migrations/*.sql` |
-  | bootstrap | `BOOTSTRAP_DATABASE_URL` | 超级用户（`POSTGRES_USER`） | schema.sql/bootstrap.sql 的角色/授权/ownership（仅 bootstrap 步骤用） |
+  | runtime | `DATABASE_URL` | `station_portal` (minimal DML GRANT) | portal business read/write |
+  | migration | `MIGRATE_DATABASE_URL` | `station_platform` (DDL/table owner) | incremental migrations `deploy/migrations/*.sql` |
+  | bootstrap | `BOOTSTRAP_DATABASE_URL` | superuser (`POSTGRES_USER`) | role/grant/ownership of schema.sql/bootstrap.sql (used only by the bootstrap step) |
 
-- `DB_PASSWORD`（超级用户 `POSTGRES_PASSWORD`）部署时生成、存 600 权限 `deploy/.env`（env §10）；生产环境所有 `change-me-dev-only` 占位必须改掉。
-- LLM 虚拟 key **不进任何 env_file/容器**：真实 key 只存在于 portal 经 reconciler 写出的宿主 Traefik 动态配置（600，portal 可写、Traefik 只读，topology §6 第 8 条）。
+- `DB_PASSWORD` (the superuser `POSTGRES_PASSWORD`) is generated at deploy time and stored in the 600-permission `deploy/.env` (env §10); in production all `change-me-dev-only` placeholders must be changed.
+- The LLM virtual key **does not enter any env_file/container**: the real key exists only in the host Traefik dynamic configuration written out by portal via the reconciler (600, portal writable, Traefik read-only, topology §6 item 8).
 
 ---
 
