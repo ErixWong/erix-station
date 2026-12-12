@@ -40,6 +40,7 @@ const PAIR_WHITELIST = [
   'runner/README.md',
   'portal/README.md',
   'docs/assets/admin-console/README.md',
+  'docs/design/event-platform/README.md',
 ];
 
 /** `X.md` → 同目录的 `X.zh.md` */

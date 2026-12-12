@@ -34,6 +34,7 @@ const WHITELIST = [
   'runner/README.md',
   'portal/README.md',
   'docs/assets/admin-console/README.md',
+  'docs/design/event-platform/README.md',
 ];
 
 function runRepo() {
@@ -131,6 +132,11 @@ const GREEN_FILES = {
   'docs/assets/admin-console/README.md':
     '# English\n\n> **Language:** English · [简体中文](README.zh.md)\n\nBody.\n',
   'docs/assets/admin-console/README.zh.md':
+    '# 中文\n\n> **语言：** [English](README.md) · 简体中文\n\n正文。\n',
+  // docs(261212-10 L-3a)：docs/design/event-platform/README.md 语言对——夹具跟着白名单走。
+  'docs/design/event-platform/README.md':
+    '# English\n\n> **Language:** English · [简体中文](README.zh.md)\n\nBody.\n',
+  'docs/design/event-platform/README.zh.md':
     '# 中文\n\n> **语言：** [English](README.md) · 简体中文\n\n正文。\n',
 };
 
