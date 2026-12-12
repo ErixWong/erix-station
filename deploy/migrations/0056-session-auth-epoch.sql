@@ -48,13 +48,36 @@ ALTER TABLE login_pending ADD COLUMN IF NOT EXISTS auth_epoch bigint NOT NULL DE
 -- #3 兜底：会话行记住「我是按哪一版认证状态签的」，findSessionUser 据此在读取时拒掉写偏斜建出的会话。
 ALTER TABLE login_sessions ADD COLUMN IF NOT EXISTS auth_epoch bigint NOT NULL DEFAULT 0;
 
--- 重放证据（纯读）：打印两表规模与「版本号已非 0」的行数；第二遍应与第一遍一致（本迁移只补列、不动数据）。
+-- ⚠ 存量会话必须**回填**到属主当前的版本号，不能停在默认 0（#1087 复审应修）。
+--   反例（真会发生）：某用户在本迁移之前用旧代码自助改过口令 ⇒ `users.auth_epoch` 已是 N>0，
+--   之后又用新口令登录、拿到一枚合法会话（旧代码没这列，落库无版本号）。迁移后这枚会话变成 0，
+--   而账号是 N ⇒ `findSessionUser` 的 `s.auth_epoch = u.auth_epoch` 判不过 ⇒ **改密后本来活得好好的
+--   会话被登出**，直到用户重新登录。那不是我想要的「只拦本该已吊销的会话」。
+--   口径：迁移那一刻**还活着**的会话（`revoked_at IS NULL`），一律视为「按属主当前认证状态签发」。
+--   历史漏洞（改密时没吊销到的旧会话）本就不因这列而变好或变坏——回填 0 与回填 N 都不改变它的处境，
+--   而回填 0 会额外误杀合法会话。
+UPDATE login_sessions s
+   SET auth_epoch = u.auth_epoch
+  FROM users u
+ WHERE s.user_id = u.id
+   AND s.revoked_at IS NULL
+   AND s.auth_epoch <> u.auth_epoch;
+
+-- `login_pending` 反过来：**故意不回填**（保持 0 = fail-closed）。
+--   理由：pending 的 TTL 只有几分钟，回填 0 的代价是「部署瞬间正在登录的人要重登一次」；
+--   而回填 N 会复活「改密之前建、但旧代码没作废」的 pending —— 那正是 #1082/#1087 要堵的口子。
+--   两害相权：让极少数人重登一次，也不让一枚该死的 pending 复活。
+--   （新代码写 pending 时自带版本号；这条只影响迁移前遗留的行。）
+
+-- 重放证据（纯读、**不扫业务表**）：#1087 复审应修——原来这里对两表各做两次全表 COUNT(*)，
+--   而本迁移的 ALTER 表锁会一直持有到扫描结束（`lock_timeout` 只管「等锁」，不管「持锁后扫多久」），
+--   表一大就会把在线实例对这些表的请求长时间阻塞。改用 `pg_class.reltuples`（规划器估算，不扫表）。
 DO $$
 DECLARE p bigint; q bigint; s bigint; t bigint;
 BEGIN
-  SELECT COUNT(*) INTO p FROM login_pending;
+  SELECT reltuples::bigint INTO p FROM pg_class WHERE oid = 'login_pending'::regclass;
+  SELECT reltuples::bigint INTO s FROM pg_class WHERE oid = 'login_sessions'::regclass;
   SELECT COUNT(*) INTO q FROM login_pending WHERE auth_epoch > 0;
-  SELECT COUNT(*) INTO s FROM login_sessions;
   SELECT COUNT(*) INTO t FROM login_sessions WHERE auth_epoch > 0;
-  RAISE NOTICE '0056: login_pending 共 % 行（auth_epoch > 0 的 % 行）/ login_sessions 共 % 行（auth_epoch > 0 的 % 行）', p, q, s, t;
+  RAISE NOTICE '0056: login_pending 约 % 行（auth_epoch > 0 的 % 行）/ login_sessions 约 % 行（auth_epoch > 0 的 % 行）', p, q, s, t;
 END $$;
