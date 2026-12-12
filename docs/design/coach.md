@@ -495,27 +495,27 @@ never "error" or "failure".
 
 ---
 
-## 11. 状态派生（唯一一处定义，面板与 API 都读它）
+## 11. State derivation (the single place it is defined; both the panel and the API read it)
 
-优先级从上到下，命中即停：
+Priority runs top to bottom; stop at the first match:
 
-| 序 | 条件 | `state` | 面板文案 |
+| Order | Condition | `state` | Panel copy |
 |---|---|---|---|
-| 1 | 无行 / `enabled=false` 且 `disabled_reason='user_off'` | `off` | 没在跑（已关） |
-| 2 | `disabled_reason='done'` | `done` | 已完成，自动关了 |
-| 3 | `disabled_reason='blocked'` | `blocked` | 卡住了，等你定方向 |
-| 4 | `disabled_reason='escalated'` | `escalated` | 连续 6 次都还有活，已停 |
-| 5 | `disabled_reason='user_stop'` | `user_stop` | 你按了停止 |
-| 6 | `disabled_reason='archived'` | `archived` | 会话已归档 |
-| 7 | `disabled_reason='degraded'` | `degraded` | 判定不可用（看 `last_error`） |
-| 8 | `enabled` ∧ `judging_at` 在 5 分钟租约内 | `checking` | 判定中… |
-| 9 | `now - ticked_at > 3 × 60s`（或 `ticked_at IS NULL`） | `degraded` | 循环没在跑（平台故障） |
-| 10 | `enabled` ∧ `next_check_at > now` | `waiting` | 已武装，{n} 分钟后检查 |
-| 11 | `enabled` ∧ `next_check_at <= now` | `due` | 已武装，下一拍就判 |
+| 1 | no row / `enabled=false` and `disabled_reason='user_off'` | `off` | Not running (off) |
+| 2 | `disabled_reason='done'` | `done` | Finished, switched off on its own |
+| 3 | `disabled_reason='blocked'` | `blocked` | Stuck, waiting for you to set the direction |
+| 4 | `disabled_reason='escalated'` | `escalated` | Still had work 6 times in a row, stopped |
+| 5 | `disabled_reason='user_stop'` | `user_stop` | You pressed stop |
+| 6 | `disabled_reason='archived'` | `archived` | The session is archived |
+| 7 | `disabled_reason='degraded'` | `degraded` | The verdict is unavailable (see `last_error`) |
+| 8 | `enabled` ∧ `judging_at` is within the 5 minute lease | `checking` | Judging… |
+| 9 | `now - ticked_at > 3 × 60s` (or `ticked_at IS NULL`) | `degraded` | The loop is not running (platform failure) |
+| 10 | `enabled` ∧ `next_check_at > now` | `waiting` | Armed, checks in {n} minutes |
+| 11 | `enabled` ∧ `next_check_at <= now` | `due` | Armed, the next tick judges |
 
-⚠ **健康位（第 9 行）看 `ticked_at` 的 60s 心跳，不看 `checked_at`**：正常等 20 分钟的会话 `checked_at` 可能很旧，
-但 `ticked_at` 每拍都新（§3 字段纪律）。这一行就是 `09` §2 那张四态表里"水位线陈旧 = 循环没跑"的那一格，
-只是把水位线换成了**每拍都写**的那一个。
+⚠ **The health slot (row 9) looks at the 60s heartbeat of `ticked_at`, not at `checked_at`**: a session that is normally waiting 20 minutes may have an old `checked_at`,
+but `ticked_at` is fresh on every tick (§3 field discipline). This row is exactly that one cell of the four-state table in `09` §2, "watermark stale = the loop is not running",
+only the watermark has been swapped for the one that is **written on every tick**.
 
 ---
 
