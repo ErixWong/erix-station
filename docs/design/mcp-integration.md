@@ -161,24 +161,24 @@ CREATE UNIQUE INDEX IF NOT EXISTS capability_param_values_fde_uq
 **There is no `default_value` column** (a v1 design flaw: declared but with nowhere to land). The values of `config` slots are likewise filled in by the administrator,
 the "local fallback" is written in the skill/client code (`context?.secrets?.X ?? 'http://localhost:8080'`).
 
-### 3.1 存储口径：**明文**（`portal/src/secrets.js`）
+### 3.1 Storage terms: **plaintext** (`portal/src/secrets.js`)
 
-> **v2 的加密方案已撤销**（2026-11-17 决策，迁移 `0042-mcp-plaintext-values.sql`）。
-> 原设计是 AES-256-GCM + `MCP_SECRET_KEY`（`deploy/.env`）；评估后判定：portal 与 DB 同机、
-> `.env` 与 DB 同盘 ⇒ 主机沦陷时两样一起丢，加密只挡得住「DB 单点泄漏」（dump / 备份 / 只读账号）
-> 那三条，代价却是「多一个必须保管的部署变量 + 换 key 要全员重填」。内部平台、单个 IT 角色、
-> token 个位数 ⇒ **先明文，等真出现「DB 要给第三方只读」或「备份要出内网」再加回来**
-> （那时是加一列 + 懒迁移，**不动对外接口**）。判据与完整理由写在那个迁移文件的头部注释里。
+> **The v2 encryption scheme is withdrawn** (decision of 2026-11-17, migration `0042-mcp-plaintext-values.sql`).
+> The original design was AES-256-GCM + `MCP_SECRET_KEY` (`deploy/.env`); after evaluation the verdict was: portal and the DB are on the same machine,
+> `.env` and the DB are on the same disk ⇒ when the host is compromised both are lost together, and encryption only holds off "single-point DB leaks" (dump / backup / read-only account)
+> those three cases, while the cost is "one more deployment variable that must be safeguarded + everyone must refill when the key rotates". An internal platform, a single IT role,
+> tokens number in the single digits ⇒ **plaintext for now, and add it back once "the DB must be given to a third party read-only" or "backups must leave the intranet" really appears**
+> (that would be adding one column + lazy migration, **without touching the outward interface**). The criteria and the full reasoning are written in the header comment of that migration file.
 
-- 存储：`capability_param_values.value_plain text NOT NULL`。空串**不允许**（与「未设置」语义分不开，
-  代码在写入前就拒；删除用 `null`）。
-- **只写不读**（这条是真正挡住「值泄漏到界面」的闸，与加不加密无关）：API 只回
-  `{name, kind, inject, required, has_value, updated_at, updated_by}`；任何响应/DOM/日志/审计里
-  都不出现值，连长度都不记。
-- **值不进文件**：`~/.erix/mcp.json` 只带槽位声明（name/inject/required）。
-- **明文只在 run 内存里活一次**：agentd 代取 → 注入子进程 env（stdio）或请求头（http），run 结束随进程消失。
-- 缺必填槽 ⇒ 该 server 视为 `missing slots`（不注册、不可启用，fail-closed）。
-- 注入面**只认声明过的槽**：库里手工塞的野行不会进子进程环境（判据 `secrets.test.js` S-4）。
+- Storage: `capability_param_values.value_plain text NOT NULL`. An empty string is **not allowed** (its semantics cannot be separated from "unset",
+  the code rejects it before writing; deletion uses `null`).
+- **write-only, never read back** (this is the gate that actually blocks "values leaking into the UI", independent of whether anything is encrypted): the API returns only
+  `{name, kind, inject, required, has_value, updated_at, updated_by}`; in no response/DOM/log/audit does the value appear,
+  not even its length is recorded.
+- **Values never enter files**: `~/.erix/mcp.json` carries only the slot declaration (name/inject/required).
+- **plaintext lives in run memory only once**: agentd fetches it on behalf → injected into the child process env (stdio) or the request headers (http), and disappears with the process when the run ends.
+- a missing required slot ⇒ that server is treated as `missing slots` (not registered, cannot be enabled, fail-closed).
+- the injection surface **only honours declared slots**: rogue rows stuffed into the table by hand do not enter the child process environment (criterion `secrets.test.js` S-4).
 
 ---
 
