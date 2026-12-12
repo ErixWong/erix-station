@@ -400,7 +400,7 @@ Three endpoints, with the same auth as `GET /api/sessions/:id` (non-owner / none
 - For a session with no coach row, `GET` returns `{ enabled:false, state:'off', interval_ms:<default>, … }` (no row is created).
 - `PUT enabled:true` (the first time) ⇒ `INSERT` a row; `PUT enabled:true` (it was turned off before) ⇒ clear `disabled_reason`, reset `nudge_count` to zero,
   **`nudged_day_count` is not cleared** (otherwise "turn it off and back on" would bypass the daily cap); `PUT enabled:false` ⇒ `disabled_reason='user_off'`, `nudge_count` reset to zero.
-- `state` is a **derived value** (§11), not a column. `next_check_at` = `ended_at of the last run + the effective interval` (no run ⇒ `null`).
+- `state` is a **derived value** (§11), not a column. `next_check_at` = the last run's `ended_at` + the effective interval (no run ⇒ `null`).
 - **The gate on `POST .../check`**: it ignores **the time gate and the backoff**, but **must still pass** ①②③④⑤⑥⑧ of §4.2 (user / session / container / no active run / nothing queued / a terminal run exists)
   **and ⑦ the single-flight lease**, **and it must pass the daily cap** (⑩) —— the check you click by hand also counts toward `nudge_count` and `nudged_day_count`:
   otherwise "clicking it a few more times" would bypass the backoff and both daily caps, and every brake would fail.
