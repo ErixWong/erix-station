@@ -549,44 +549,44 @@ idle ──list/call needs metadata or a call──▶ starting ──handshake 
 | GET | `/api/internal/mcp/servers` | `{servers:[…resolved…], missing:[{name,slots}]}`; includes the plaintext values; the audit records only the server/slot names |
 | POST | `/api/internal/mcp/tools-cache` | `{slug, tools:[…]}` ⇒ writes `manifest.tools_cache` |
 
-### 7.3 错误码（新增）
+### 7.3 the error codes (new)
 
-| 码 | HTTP | 场景 |
+| Code | HTTP | Scenario |
 |---|---|---|
-| `capability_reason_required` | 400 | MCP 缺准入理由 |
-| `capability_slot_invalid` | 400 | 槽位名/kind/inject/组合矩阵不合法 |
-| `capability_secret_missing` | 409 | 启用时缺必填槽（`details.missing`） |
-| `capability_package_shape` | 400 | skill 包命中 §4.5 |
-| `capability_slot_invalid` | 400 | 槽值空串 / 超过 1024 字符 / 槽未声明 |
-| `mcp_unreachable` / `mcp_call_timeout` | 502 / 504 | 运行期（不进市场 API） |
-| `mcp_frame_too_large` | 502 | 运行期单帧超 32 MiB（server 不吐换行）⇒ 进程被回收（不进市场 API） |
-| `mcp_tool_unknown` / `mcp_tool_ambiguous` / `mcp_tool_hidden` | 运行期工具错误 | 见 §6.3 |
+| `capability_reason_required` | 400 | MCP missing the admission reason |
+| `capability_slot_invalid` | 400 | slot name/kind/inject/combination matrix invalid |
+| `capability_secret_missing` | 409 | missing a required slot when enabling (`details.missing`) |
+| `capability_package_shape` | 400 | the skill package matches §4.5 |
+| `capability_slot_invalid` | 400 | empty slot value / over 1024 characters / slot not declared |
+| `mcp_unreachable` / `mcp_call_timeout` | 502 / 504 | runtime (does not enter the market API) |
+| `mcp_frame_too_large` | 502 | at runtime a single frame exceeds 32 MiB (the server emits no newline) ⇒ the process is reclaimed (does not enter the market API) |
+| `mcp_tool_unknown` / `mcp_tool_ambiguous` / `mcp_tool_hidden` | runtime tool errors | see §6.3 |
 
 ---
 
-## 8. 前端
+## 8. the frontend
 
-### 8.1 管理台（`AdminMarketView.vue` 扩展）
+### 8.1 the admin console (extending `AdminMarketView.vue`)
 
-- 发布/编辑：`kind` 切换。`kind='mcp'` 时字段组 =
-  `transport` · `command`+`args`（stdio）/ `url`（http）· `exposure`（三档，带一行解释）·
-  `lifecycle` · `timeout_ms` · **`reason`（必选下拉）** · `slots` 可增删行（name/kind/inject/required/description，
-  `inject` 由 `transport` 自动锁定并显示只读说明）。
-- 详情新增「凭据」区：每槽 `name / kind / has_value / updated_at` + 「设置」modal（写入后只显示「已设置」）；
-  **没有任何读取入口**（源码级断言：不存在 `GET` 值字段的消费）。
-- 工具清单区：`manifest.tools_cache` + `tools_cache_at`；为空时写「还没有 FDE 连过这个 server」。
+- publish/edit: switch `kind`. When `kind='mcp'` the field group =
+  `transport` · `command`+`args` (stdio) / `url` (http) · `exposure` (three tiers, with a one-line explanation) ·
+  `lifecycle` · `timeout_ms` · **`reason` (required dropdown)** · `slots` rows can be added/removed (name/kind/inject/required/description,
+  `inject` is auto-locked by `transport` and shown with a read-only note).
+- the detail view adds a `凭据` panel — the credentials panel, key admin.market.secrets.title, portal/frontend/src/i18n/locales/zh-CN.ts:1174 / en.ts:1176 — for each slot it shows `name / kind / has_value / updated_at` + a `设置` button — Set, zh-CN.ts:1178 / en.ts:1180, a write-only modal; after writing it only shows `已设置` — Set, zh-CN.ts:1188 / en.ts:1190;
+  **there is no read entry point** (a source-level assertion: no consumer of a `GET` value field exists).
+- tool list area: `manifest.tools_cache` + `tools_cache_at`; when empty it writes `还没有` FDE `连过这个 server` — i18n key market.mcp.toolsUnknown, zh-CN.ts:913 / en.ts:910, the English reads "tool count unknown, no FDE has reached this server yet".
 
-### 8.2 用户面（`MarketView.vue` 扩展）
+### 8.2 the user-facing side (extending `MarketView.vue`)
 
-- 卡片加 `kind` 徽标 + `reason` 的 i18n 文案（不显示英文枚举）。
-- MCP 卡片：`exposure` + 工具数；`secrets_ready=false` ⇒ 启用按钮 disabled + 「等待管理员配置凭据」。
-- **没有填值输入框**。
+- cards add a `kind` badge + the i18n copy for `reason` (the raw English enum is not shown).
+- MCP cards: `exposure` + the tool count; `secrets_ready=false` ⇒ the enable button is disabled + `等待管理员配置凭据` — Waiting for an admin to set the credentials, i18n key market.mcp.secretsPending at portal/frontend/src/i18n/locales/zh-CN.ts:905, en.ts:902.
+- **there is no value-entry input box**.
 
 ### 8.3 i18n
 
 `market.kind.{skill,mcp}` · `market.reason.{stateful,tool_surface_gt_12,shared_quota,credential_boundary}` ·
 `market.mcp.{secretsPending,exposure:{direct,deferred,hidden},toolsUnknown}` ·
-`admin.market.secrets.{title,set,hasValue,missing,keyMissing}` · `admin.market.form.mcp.*`。
+`admin.market.secrets.{title,set,hasValue,missing,keyMissing}` · `admin.market.form.mcp.*`.
 
 ---
 
