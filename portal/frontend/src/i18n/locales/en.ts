@@ -178,8 +178,8 @@ export const en = {
     // (main_model_name, derived at read time on the backend). It answers "which model the **next**
     // run will use" — **not** "which model the running run is using" (runs has no model column and
     // run_start is not in the SSE allowlist).
-    modelBadge: 'Model: {name}',
-    modelBadgeTitle: 'Configured main model: {name} · used by the next run',
+    modelBadge: '{name}',
+    modelBadgeTitle: '{name}',
     toLatest: '↓ Latest',
     resizeSidebar: 'Resize sidebar',
     // issue #816 step 3+6: fold bar / expand panel / right rail. Chrome text lives here; the range
