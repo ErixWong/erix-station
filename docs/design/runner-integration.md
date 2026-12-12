@@ -952,20 +952,20 @@ FDE browser        portal                agentd               worker (inside exe
 
 ---
 
-## 17. 工具风险面（哪个工具能砸什么、靠什么兜着）
+## 17. Tool risk surface (which tool can smash what, and what catches it)
 
-> 来源：#249 裁决「不做工具审批」附带的缺口——文档里从来只写「有哪些工具」，没写「哪个能砸东西」。
-> 工具名以**注册面为准**（`createStationFileTools(...).exposedToolNames` + `shell` + 条件装配的 `note_*`），不手抄清单。
+> Source: the gap that came attached with the #249 ruling "no tool approval" — the docs only ever wrote down "which tools exist", never "which one can smash things".
+> Tool names follow **the registration surface** (`createStationFileTools(...).exposedToolNames` + `shell` + the conditionally assembled `note_*`); the list is not hand-copied.
 
-| 工具 | 能砸什么 | 靠什么兜着 | 审计落点 |
+| Tool | What it can smash | What catches it | Audit trail |
 |---|---|---|---|
-| `readFile` / `searchText` / `tree` | 读到不该看的字节（密钥、`.env`） | jail `assertReadable` + `maskedPaths`（内容一字节不回传，只进排除账）；单次 ≤ 262144 字节。⚠ 这道遮蔽**只在这一行**，`shell` 一行没有 ⇒ 见 §17.1 | `tool_calls` / `tool_outputs` |
-| `readFile` / `searchText` / `tree` | 读到不该看的字节（密钥、`.env`） | jail `assertReadable` + `maskedPaths`（内容一字节不回传，只进排除账）；单次 ≤ 262144 字节。⚠ **家目录里有一张显式白名单**（#259：`$HOME/AGENTS.md` 与 `$HOME/.erix`）——它是平台侧常量而非模型传参，家目录的其他位置依旧挡；**例外根被 symlink 搬走会被丢弃 + warn**（261116 返工），但这层检查的定位是**防例外静默扩张**而不是安全边界——同一张表里 `shell` 那行写明它根本不走 file jail | `tool_calls` / `tool_outputs` |
-| `writeFile` / `edit` | 覆盖项目内文件、批量改动 | jail **可写边界**＝项目目录；越界**直接失败且不落盘**；`edit` 只吃逐字节精确匹配，0 命中/多处命中整次不落盘 | 同上（成功回显短 diff） |
-| **`shell`** | **最大爆破半径**：`rm -rf`、`git push --force`、`curl \| sh`、往 `$HOME` 别处写、外呼网络 | **只有**：容器隔离（不 publish 端口、单 FDE 网络、LLM 唯一出口）+ 超时（默认 60s／上限 600s）+ 输出 32KB 上限 + cwd 词法 `..` 拒绝（**注释明写不做 symlink/realpath 防御**，`runner/lib/shell-tools.js:7`）+ env 无平台凭据（agentd 剔除 `ERIX_STATION_TOKEN`） | `tool_calls.command` + 退出码；网络侧靠 Traefik/防火墙（**#233 未实现＝已知缺口**） |
-| `note_write` / `note_complete` / `note_revoke` | 污染档案 | 落 run 数据目录（宿主自管，终态清理 + 启动 sweep TTL） | 同上 + run 数据目录 |
+| `readFile` / `searchText` / `tree` | Reads bytes it should not see (secrets, `.env`) | jail `assertReadable` + `maskedPaths` (not one byte of content is returned; it only enters the exclusion ledger); ≤ 262144 bytes per call. ⚠ This masking exists **on this row only**, `shell` has not a line of it ⇒ see §17.1 | `tool_calls` / `tool_outputs` |
+| `readFile` / `searchText` / `tree` | Reads bytes it should not see (secrets, `.env`) | jail `assertReadable` + `maskedPaths` (not one byte of content is returned; it only enters the exclusion ledger); ≤ 262144 bytes per call. ⚠ **there is an explicit allowlist inside the home directory** (#259: `$HOME/AGENTS.md` and `$HOME/.erix`) — it is a platform-side constant rather than a model-supplied argument, and the other places of the home directory are still blocked; **an exception root carried away by a symlink is dropped + warned** (261116 rework), but this layer of checking is positioned as **preventing silent expansion of the exceptions**, not as a security boundary — the `shell` row in this same table states plainly that it does not go through the file jail at all | `tool_calls` / `tool_outputs` |
+| `writeFile` / `edit` | Overwrites files inside the project, bulk changes | jail **writable boundary** = the project directory; going past it **fails outright and is not written to disk**; `edit` only accepts byte-exact matching, and 0 matches / multiple matches leave the whole call unwritten | Same as above (a successful call echoes a short diff) |
+| **`shell`** | **Largest blast radius**: `rm -rf`, `git push --force`, `curl \| sh`, writing elsewhere under `$HOME`, outbound network calls | **Only**: container isolation (no published ports, a single FDE network, the LLM's sole egress) + timeout (default 60s / cap 600s) + a 32KB output cap + lexical `..` rejection for cwd (**the comment states plainly that no symlink/realpath defense is done**, `runner/lib/shell-tools.js:7`) + no platform credentials in env (agentd strips `ERIX_STATION_TOKEN`) | `tool_calls.command` + the exit code; on the network side it relies on Traefik/the firewall (**#233 not implemented = a known gap**) |
+| `note_write` / `note_complete` / `note_revoke` | Pollutes the archive | Lands in the run data directory (managed by the host itself, cleaned up at terminal state + a startup sweep with TTL) | Same as above + the run data directory |
 
-**为什么这张表比一个「批准」按钮有用**：出事时的排查路径是「先看 `tool_calls` 里那条记录 → 再看它归哪一列『靠什么兜着』」——若归 `shell`，就去查容器网络与磁盘，而不是去找一个并不存在的审批入口。
+**Why this table is more useful than an "approve" button**: when something goes wrong, the investigation path is "first look at that record in `tool_calls` → then see which "What catches it" column it belongs to" — if it belongs to `shell`, you go check the container network and the disk, instead of going looking for an approval entry point that does not exist.
 
 ### 17.1 `maskedPaths` 只挡文件工具，挡不住 `shell`（不对称是设计，不是漏洞）
 
