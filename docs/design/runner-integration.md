@@ -555,13 +555,13 @@ Browser EventSource (after a disconnect, replays using Last-Event-ID, portal.md 
   - The **logical order** within a run is encoded by `client_event_id`'s `(attempt, counter)`.
   - "Out-of-order does not affect correctness" holds because: ① per-event `client_event_id` idempotent deduplication means duplicate or out-of-order arrivals produce no side effects; ② events are self-contained (no positional dependencies); ③ delivery discipline guarantees that all of attempt N's events are either acknowledged with 200 or discarded before attempt N+1 (§7.5/§7.6), so no cross-attempt out-of-order mixing exists in the DB. "Strictly increasing" holds only for the `seq` cursor; the two do not conflict.
 
-### 7.4 背压上限与应急持久化
+### 7.4 Backpressure limits and emergency persistence
 
-| 环节 | 上限（⚠️ 待决策者确认） | 超限行为 |
+| Stage | Limit (⚠️ pending confirmation by the decision-maker) | Behaviour when exceeded |
 |---|---|---|
-| worker 内存队列 | 10000 条或 4MB | 溢出写入 **spool 文件**（§7.5）；drain 后优先补发 spool。**注意：这只是事件通道的应急缓冲，不是 transcript 副本**（D2' 纯 DB 不受影响） |
-| agentd 每 run 缓冲 | 20000 条或 8MB | 超限同样落 spool；run 结束后 spool 重传完成才删除文件 |
-| agentd → portal POST | 无限重试（§4.5） | 事件不丢的保证点；终态 barrier 见 §7.6 |
+| worker in-memory queue | 10000 events or 4MB | Overflow is written to the **spool file** (§7.5); after draining, spool is replayed first. **Note: this is only the event channel's emergency buffer, not a copy of the transcript** (D2' pure DB is unaffected) |
+| agentd per-run buffer | 20000 events or 8MB | Exceeding the limit likewise lands in spool; the file is deleted only after spool retransmission finishes once the run has ended |
+| agentd → portal POST | unlimited retries (§4.5) | the point that guarantees events are not lost; the terminal-state barrier is in §7.6 |
 
 ### 7.5 spool 契约（事件通道应急缓冲，issue #8）
 
