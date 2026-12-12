@@ -847,22 +847,22 @@ FDE browser        portal                agentd               worker (inside exe
 
 ---
 
-## 13. 并发模型（一容器多 project 多 run）
+## 13. Concurrency model (one container, many projects, many runs)
 
-| 资源 | 隔离点（每 run 独立） | 共享点（容器级） |
+| Resource | Isolation point (per-run, independent) | Shared point (container level) |
 |---|---|---|
-| 执行 | **worker 进程**（每 run 一个 fork，崩溃不传染） | CPU / 内存（容器限额，portal 创建参数，规格 §14） |
-| 工作目录 | 项目目录 `~/projects/<project>`（jail 根；D8 修订 2026-09-24 起不再用 worktree，agent 直接在项目目录工作） | 同左（无每 run 独立工作区） |
-| 分支 | 无平台分支（D8 修订后不再建 `agent/<runId>`，分支由 FDE 自治） | git 对象库 |
-| 端口 | run 级端口块（`4000+slot*8` 起，P2，规格 §8.2） | 项目级固定端口 |
-| store 键 | `runId`（UUID，portal 生成下发） | 中心 DB |
-| 审批上下文 | 每 `tool_call_id` 一单、每 run 独立挂起点 | 审批 UI 列表（按用户聚合） |
-| 事件序 | `client_event_id` 每 run 单调 | `chat_sessions.last_seq`（session 级分配器） |
-| HTTP 连接 | — | agentd 的 portal 连接池（SSE×1 + 短请求复用 keep-alive） |
-| LLM 凭据 | — | **无**（容器内零 LLM 凭据：占位 key + `endpoint=https://llm.<base>/v1`，真实 key 由 Traefik 按来源子网注入，H-B D-4） |
-| MCP | — | 本期不做（上游永久非目标，§1.2）；将来若做，连接池为容器级共享 ⚠️ |
+| Execution | **worker process** (one fork per run, a crash does not contaminate the others) | CPU / memory (container limits, portal creation parameters, spec §14) |
+| Working directory | project directory `~/projects/<project>` (jail root; since the D8 revision of 2026-09-24 no worktree is used, the agent works directly in the project directory) | same as left (no per-run independent workspace) |
+| Branch | no platform branch (after the D8 revision `agent/<runId>` is no longer created, branching is up to the FDE) | git object store |
+| Ports | run-level port block (starting at `4000+slot*8`, P2, spec §8.2) | project-level fixed ports |
+| store key | `runId` (UUID, generated and issued by portal) | central DB |
+| Approval context | one ticket per `tool_call_id`, an independent suspension point per run | approval UI list (aggregated by user) |
+| Event order | `client_event_id` monotonic per run | `chat_sessions.last_seq` (session-level allocator) |
+| HTTP connections | — | agentd's portal connection pool (SSE×1 + short requests reusing keep-alive) |
+| LLM credentials | — | **none** (zero LLM credentials inside the container: placeholder key + `endpoint=https://llm.<base>/v1`, the real key injected by Traefik based on the source subnet, H-B D-4) |
+| MCP | — | not in this iteration (a permanent non-goal upstream, §1.2); if it is ever done, the connection pool would be shared at container level ⚠️ |
 
-**并发上限**：agentd `capacity` = 最大并发 run 数，默认 **4**（⚠️ 待决策者确认）；claim 时如实申报，portal 不超发。worker_threads 评估（替代 fork 降内存）列为 **P2** 后置项 ⚠️。
+**Concurrency ceiling**: agentd `capacity` = maximum number of concurrent runs, default **4** (⚠️ pending the decision-maker's confirmation); declared truthfully at claim time, portal does not over-issue. The worker_threads evaluation (replacing fork to cut memory) is listed as a **P2** deferred item ⚠️.
 
 ---
 
