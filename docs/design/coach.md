@@ -187,32 +187,32 @@ Default 20 minutes ⇒ in practice **20 → 40 → 80 minutes** (capped at 80). 
 
 **Failure backoff** (§5.5): after consecutive failures the next attempt also doubles (`× 2^min(fail_count, 2)`), to avoid "burning a verdict every 60 seconds once the binding is broken".
 
-### 4.3 一拍的处理预算与去重
+### 4.3 One tick's processing budget and dedup
 
-- **tick 自身重入时等同一轮**（照 `macro-eval.js:183` 的 `inflight`：`if (inflight) return inflight` ——
-  不是"丢掉这一拍"，是**不并发**）。
-- **一拍最多处理 5 个会话**（`COACH_MAX_PER_TICK`），按 `ended_at` 升序（等得最久的先判），剩下的下一拍继续。
-  理由：判定是一次真实 LLM 调用，armed 会话多起来时一拍串行 N 次会把 60s 周期撑爆。
-- 单会话判定失败**不影响**同拍其它会话（逐个 try/catch，`last_error` 各自记）。
-- **容器 capacity 是 2**（`runner/agentd.js:60`）：教练起的 run 会与同容器其它 run 争槽位，排队是正常结果、不是失败。
-  一拍 5 个会话 ≠ 同时起 5 个 run：它们各自排队，教练只等"投递成功"，不等 run 结束。
-- **单副本前提**（与 SSE hub、`macro-eval` 同一前提）：一拍只有一个进程在跑。**多副本部署时这一条会变成"两个进程各催一次"**——
-  届时必须先加 `pg_advisory_xact_lock(hashtext('coach:' || session_id))`（或给 `postMessage` 传幂等键），否则不许上多副本。
-  判据写在代码注释里，别只写在文档里。
+- **when the tick itself re-enters, it awaits the same round** (per `macro-eval.js:183`'s `inflight`: `if (inflight) return inflight` ——
+  not "drop this tick", but **no concurrency**).
+- **one tick processes at most 5 sessions** (`COACH_MAX_PER_TICK`), ordered by `ended_at` ascending (the longest-waiting is judged first), the rest continue on the next tick.
+  Reason: the verdict is a real LLM call; when armed sessions pile up, running N of them serially in one tick would blow past the 60s period.
+- a single session's verdict failure **does not affect** the other sessions in the same tick (try/catch per session, `last_error` recorded for each)
+- **container capacity is 2** (`runner/agentd.js:60`): runs the coach starts contend for slots with other runs in the same container; queueing is a normal outcome, not a failure.
+  5 sessions in one tick ≠ starting 5 runs at once: they each queue separately, and the coach only waits for the post to succeed, not for the run to end.
+- **single-replica premise** (the same premise as the SSE hub and `macro-eval`): only one process runs per tick. **Under a multi-replica deployment this turns into "two processes each nudging once"**——
+  by then you must first add `pg_advisory_xact_lock(hashtext('coach:' || session_id))` (or pass an idempotency key to `postMessage`), otherwise multi-replica is not allowed.
+  put the criterion in a code comment, not only in the doc.
 
-### 4.4 单飞租约（自动与手动共用一把锁）
+### 4.4 The single-flight lease (automatic and manual share one lock)
 
-`judging_at` 是一把 **CAS 租约**，自动 tick 与 `POST .../check` **都必须先抢到它**才能调判定：
+`judging_at` is a **CAS lease**; both the automatic tick and `POST .../check` **must acquire it first** before invoking the verdict:
 
 ```sql
 UPDATE session_coach SET judging_at = now()
  WHERE session_id = $1 AND enabled
    AND (judging_at IS NULL OR judging_at < now() - interval '5 minutes')
-RETURNING 1;      -- 空 ⇒ 409 coach_busy（有人正在判）
+RETURNING 1;      -- empty ⇒ 409 coach_busy (someone is already judging)
 ```
 
-抢不到就不判、不投（这一条同时挡住"连点 5 次现在检查"）。**租约不自动释放**：判定结束（成功或失败）时 `judging_at = NULL`，
-进程崩溃留下的租约靠 5 分钟 TTL 自然过期。**投递前必须重查** `enabled` 与 `nudge_count` 未变（用户在判定期间关了开关 ⇒ 丢弃这次结果，不投）。
+If it cannot be acquired, there is no verdict and no post (this also blocks "clicking check-now 5 times in a row"). **The lease is not released automatically**: when the verdict finishes (success or failure), `judging_at = NULL`,
+A lease left behind by a process crash expires naturally via the 5-minute TTL. **Before posting, re-check** that `enabled` and `nudge_count` are unchanged (if the user turned the switch off during the verdict ⇒ discard this result, do not post).
 
 ---
 
