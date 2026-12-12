@@ -1359,7 +1359,15 @@ async function routeApi(req, res, ctx, url) {
     return sendJson(
       res,
       403,
-      errorBody('cross_origin_forbidden', 'cross-origin write request rejected', false, csrf.details),
+      // #1031 第5片：这条是「不经 throw 直写 errorBody」的文案，没有 `err.en` 可挑 ⇒ 就地按请求语言选
+      // （样式照本文件 :1255 / :1375 的既有写法）。`code`、状态码 403、`csrf.details` 与 #241 的 CORS
+      // deny 头全部照旧，只换 message 的语言腿。
+      errorBody(
+        'cross_origin_forbidden',
+        resolveRequestLocale(req) === 'en' ? 'cross-origin write request rejected' : '跨站写请求被拒绝',
+        false,
+        csrf.details,
+      ),
       corsDenyHeaders(req.headers.origin),
     );
   }
@@ -1926,7 +1934,8 @@ async function routeApi(req, res, ctx, url) {
     return handleAdminApi(req, res, ctx, url);
   }
 
-  return sendJson(res, 404, errorBody('not_found', 'not found'));
+  // #1031 第5片：未知 API 路由的兜底 404——旧书签 / 前端写错路径都会撞上来，是**用户看得见**的文案。
+  return sendJson(res, 404, errorBody('not_found', resolveRequestLocale(req) === 'en' ? 'not found' : '不存在'));
 }
 
 // ---------------------------------------------------------------------------
@@ -3334,7 +3343,8 @@ async function handleAdminApi(req, res, ctx, url) {
     return handleAdminFdeFile(req, res, ctx, session, fdeName, url);
   }
 
-  return sendJson(res, 404, errorBody('not_found', 'not found'));
+  // #1031 第5片：admin 面未匹配路由的兜底 404（管理台点错菜单时看得见的文案）。译名复用 :6653 的既有对。
+  return sendJson(res, 404, errorBody('not_found', resolveRequestLocale(req) === 'en' ? 'not found' : '不存在'));
 }
 
 /** 路径参数 :fdeName 的解码 + 语法校验（口径照 admin 面既有端点：非法语法 400 validation_failed）。 */
@@ -7080,6 +7090,11 @@ async function handleInternal(req, res, ctx, url) {
   // #845：内部通道没有浏览器、没有 cookie 罐子 ⇒ 语言只能从「这条请求属于谁」取。
   // 只在内部面设置（浏览器路径不设 ⇒ 那边继续只按请求自带的 `Cookie: locale=` / `Accept-Language` 谈判，账号值不插队）。
   req.localeHint = user.locale ?? null;
+  // #1031 第5片：本函数内两处兜底 404（`sessions/*` 与 `runs/*` 末尾）是**直写** errorBody、不经
+  // `pickMessage`。语言口径与请求 catch 逐字一致（#845：内部面按属主 profile，先归一再回退请求头），
+  // 不是新机制——是把 :1133 那两行搬到唯一需要它的地方。
+  const _localeHint = normalizeUserLocale(req.localeHint);
+  const locale = (_localeHint.ok ? _localeHint.value : null) ?? resolveRequestLocale(req);
 
   // SSE 下行通道（§9.12）
   if (pathname === '/api/internal/stream') {
@@ -7368,7 +7383,8 @@ async function handleInternal(req, res, ctx, url) {
       }
       throw methodNotAllowed();
     }
-    return sendJson(res, 404, errorBody('not_found', 'not found'));
+    // #1031 第5片：`/api/internal/sessions/*` 未匹配子路径的兜底 404。
+    return sendJson(res, 404, errorBody('not_found', locale === 'en' ? 'not found' : '不存在'));
   }
 
   // runs/:id/*
@@ -7485,7 +7501,8 @@ async function handleInternal(req, res, ctx, url) {
     }
   }
 
-  return sendJson(res, 404, errorBody('not_found', 'not found'));
+  // #1031 第5片：`/api/internal/*` 未匹配子路径的兜底 404（runner 侧只读 code/status，改文案不碰契约）。
+  return sendJson(res, 404, errorBody('not_found', locale === 'en' ? 'not found' : '不存在'));
 }
 
 /** SSE 下行：注册到 hub，15s 保活，断开时注销（§9.12）。 */
@@ -7512,6 +7529,9 @@ async function serveStatic(req, res, ctx, url) {
   if (req.method !== 'GET' && req.method !== 'HEAD') {
     throw methodNotAllowed();
   }
+  // #1031 第5片：静态面的 403/404 是**直写** errorBody（没有 Error 对象、不经 `pickMessage`）
+  // ⇒ 照 :1255 的既有样式就地按 locale 二选一；本层算一次供下面几处与 `sendStaticFile` 共用。
+  const locale = resolveRequestLocale(req);
   const staticRoot = path.resolve(ctx.config.staticDir);
   let rel;
   try {
@@ -7528,26 +7548,28 @@ async function serveStatic(req, res, ctx, url) {
   const filePath = path.resolve(staticRoot, `.${rel}`);
   const relPath = path.relative(staticRoot, filePath);
   if (relPath.startsWith('..') || path.isAbsolute(relPath)) {
-    return sendJson(res, 403, errorBody('forbidden', 'forbidden'));
+    // #1031 第5片：路径穿越越界的 403；译名复用 :1953 `HttpError(403,'forbidden',…)` 的同词对。
+    return sendJson(res, 403, errorBody('forbidden', locale === 'en' ? 'forbidden' : '无权访问'));
   }
   try {
     const stat = fs.statSync(filePath);
-    if (!stat.isFile()) return sendJson(res, 404, errorBody('not_found', 'not found'));
-    return sendStaticFile(res, filePath);
+    if (!stat.isFile()) return sendJson(res, 404, errorBody('not_found', locale === 'en' ? 'not found' : '不存在'));
+    return sendStaticFile(res, filePath, locale);
   } catch {
-    return sendJson(res, 404, errorBody('not_found', 'not found'));
+    return sendJson(res, 404, errorBody('not_found', locale === 'en' ? 'not found' : '不存在'));
   }
 }
 
-/** 发送单个静态文件（serveStatic 专用；不存在走 404）。 */
-function sendStaticFile(res, filePath) {
+/** 发送单个静态文件（serveStatic 专用；不存在走 404）。`locale` 由 serveStatic 传入：本函数拿不到 `req`，
+ *  语言只能在有 `req` 的那层算（#1031 第5片）。 */
+function sendStaticFile(res, filePath, locale) {
   try {
     const stat = fs.statSync(filePath);
-    if (!stat.isFile()) return sendJson(res, 404, errorBody('not_found', 'not found'));
+    if (!stat.isFile()) return sendJson(res, 404, errorBody('not_found', locale === 'en' ? 'not found' : '不存在'));
     const contentType = MIME[path.extname(filePath).toLowerCase()] || 'application/octet-stream';
     res.writeHead(200, { 'Content-Type': contentType });
     fs.createReadStream(filePath).pipe(res);
   } catch {
-    return sendJson(res, 404, errorBody('not_found', 'not found'));
+    return sendJson(res, 404, errorBody('not_found', locale === 'en' ? 'not found' : '不存在'));
   }
 }
