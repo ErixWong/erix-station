@@ -1125,3 +1125,55 @@ describe('WorkbenchView · 顶栏模型徽标（issue #1081）', () => {
     expect(wrapper.find('[data-test="model-badge"]').exists()).toBe(false);
   });
 });
+
+// ---------------------------------------------------------------------------
+// issue #1092：无会话时也显示当前主模型。徽标数据源不再是 `store.sessionModel` 单一来源，
+// 而是 `store.sessionModel || myUsage.quota.value?.model || null`（会话值优先，无会话时回落 quota 带出的 model）。
+// 徽标文案 / title 与 #1081 逐字不变。⚠ 用 DOM 断言（`w.emitted()` 在 NODE_ENV=production 恒空）。
+// ---------------------------------------------------------------------------
+describe('WorkbenchView · 顶栏模型徽标的无会话回落（issue #1092）', () => {
+  const QUOTA = (model: string | null) => ({
+    quota: {
+      budget_usd: 10, budget_period: '1mo', max_budget: 10, budget_duration: '1mo',
+      budget_reset_at: null, spend: 1, remaining: 9, spend_scope: 'period', model,
+    },
+    reason: null,
+  });
+
+  it('核心：无会话（sessionModel 空）+ quota 带 model ⇒ 徽标渲染该名字（不靠会话）', async () => {
+    const wrapper = await mountWorkbench(FDE_USER, DIRS, GIT_LIGHT_GREEN, QUOTA('gpt-main'));
+    const store = useWorkbenchStore();
+    expect(store.sessionModel).toBeFalsy(); // 前提：真的无会话
+
+    const badge = wrapper.find('[data-test="model-badge"]');
+    expect(badge.exists()).toBe(true);
+    expect(badge.element.tagName).toBe('SPAN');
+    expect(badge.text()).toBe('模型：gpt-main');
+    expect(badge.attributes('title')).toBe('当前配置的主模型：gpt-main · 下一次运行使用');
+    expect(badge.attributes('aria-label')).toBe(badge.attributes('title'));
+    // 顶栏既有契约：`header > button` 的最后一颗仍是登出
+    expect(wrapper.findAll('header > button').at(-1)!.text()).toBe('登出');
+  });
+
+  it('会话值优先：sessionModel 有值 ⇒ 用 sessionModel（即使 quota.model 是另一个值）', async () => {
+    const wrapper = await mountWorkbench(FDE_USER, DIRS, GIT_LIGHT_GREEN, QUOTA('quota-side-model'));
+    const store = useWorkbenchStore();
+    store.sessionModel = 'session-model';
+    await flushPromises();
+
+    const badge = wrapper.find('[data-test="model-badge"]');
+    expect(badge.exists()).toBe(true);
+    expect(badge.text()).toBe('模型：session-model');
+    expect(badge.text()).not.toContain('quota-side-model'); // 会话值赢，不落回 quota.model
+  });
+
+  it('两者都无（无会话 + quota 不带 model / no_binding）⇒ 徽标 DOM 整个不存在', async () => {
+    // 默认 quotaBody 是 no_binding（quota 为 null）；sessionModel 默认空 ⇒ displayModel=null。
+    const wrapper = await mountWorkbench();
+    expect(wrapper.find('[data-test="model-badge"]').exists()).toBe(false);
+
+    // 再证“真的随值变”：把 quota 换成带 model 的形状 ⇒ 徽标应出现（不是一直不存在）
+    const wrapper2 = await mountWorkbench(FDE_USER, DIRS, GIT_LIGHT_GREEN, QUOTA('gpt-main'));
+    expect(wrapper2.find('[data-test="model-badge"]').exists()).toBe(true);
+  });
+});
