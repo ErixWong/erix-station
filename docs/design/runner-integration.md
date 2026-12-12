@@ -613,16 +613,16 @@ Reason for choosing (b): the U2 terminal-state payload already carries `terminat
 
 ---
 
-## 8. 打字机效果
+## 8. Typewriter effect
 
-### 8.1 分工
+### 8.1 Division of labour
 
-| 侧 | 职责 |
+| Side | Responsibility |
 |---|---|
-| 服务端 | **不逐字推流**：delta 事件走 §7.2 批量（250ms/2KB）；SSE 原样透传批次内事件 |
-| 前端 | 收到一批 `assistant_delta` 后**本地逐字动画**（20–30ms/字 ⚠️）；动画队列积压超过阈值（如 200 字）自动加速/跳播追平，避免「模型已说完、屏幕还在打」 |
+| server | **does not stream character by character**: delta events go through the §7.2 batching (250ms/2KB); SSE passes the events inside a batch through unchanged |
+| frontend | after receiving a batch of `assistant_delta` it runs a **local character-by-character animation** (20–30ms/char ⚠️); once the animation queue backlog exceeds a threshold (e.g. 200 chars) it automatically speeds up / skips ahead to catch up, avoiding "the model has finished speaking but the screen is still typing" |
 
-> 原理：人眼对 3–5 字/100ms 的平滑输出即感知为「实时打字」；服务端 250ms 批量引入的额外延迟被前端动画队列吸收，总流量下降一个数量级（delta 合并进批次）。
+> Rationale: the human eye already perceives smooth output at 3–5 chars/100ms as "real-time typing"; the extra latency introduced by the server-side 250ms batching is absorbed by the frontend animation queue, and total traffic drops by an order of magnitude (deltas merged into batches).
 
 ### 8.2 端到端延迟预算表（首字符到达眼球）
 
