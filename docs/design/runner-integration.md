@@ -834,16 +834,16 @@ FDE browser        portal                agentd               worker (inside exe
 
 ---
 
-## 12. 失败与恢复矩阵
+## 12. Failure and recovery matrix
 
-| 故障 | 检测 | 恢复路径 | 负责方 | 幂等/重试依据 |
+| Failure | Detection | Recovery path | Owner | Idempotency / retry basis |
 |---|---|---|---|---|
-| **agentd 崩** | portal 心跳 3 次丢失（45s ⚠️） | Docker `unless-stopped` 重启容器 → 新 agentd 上线 → 租约 90s 到期 → re-claim（`resume:true`、`attempts++` 从 checkpoint 续跑） | portal（判死/reaper）+ Docker + agentd | lease + `claim_token`（旧写 `409 lease_lost` / 心跳 `lease_lost`）；引擎 resume 跳过已执行工具（`src/loop.js:1179-1180`），副作用工具按 tool id 幂等（host-upgrade-guide §0-4） |
-| **worker 崩** | agentd `exit` 非预期 | agentd `release` + 立即 re-claim 同一 run（`attempts++`、`resume:true`，§6.4）；`attempts >= max_attempts` → runs `failed(max_attempts_exceeded)` | agentd（release + re-claim） | checkpoint 成对 + revision CAS（§9.5）；transcript round 幂等（§9.3）；`client_event_id` 带 attempt 前缀不碰撞 |
-| **portal 崩** | agentd POST/SSE 失败 | agentd 无限退避重试 + 事件缓冲/spool；portal 无状态（状态在 DB），重启即恢复 | agentd（重试） | at-least-once + `client_event_id` 去重（§7.3）；spool ack 游标（§7.5） |
-| **DB 抖动** | portal 5xx → agentd 重试；引擎路径 store 调用失败 | 事件通道：重试缓冲，不丢；引擎关键路径：adapter 3 次重试（§9.2），耗尽 → `checkpoint_failed` run 失败（D2' 已接受的代价，§9.4） | agentd + portal | checkpoint UPSERT + revision CAS 幂等；`UNIQUE(run_id, round)` |
-| **容器重建** | portal 生命周期操作 | 新 token 注入新容器；在跑 run 走租约到期 re-claim（**按 user_id 路由领取**，§4.2）；workspace 卷保留（bind mount，规格 §12.1/§14），spool 持久卷保留（§7.5） | portal | 同上；token 吊销防旧容器复活；新容器同 user 可领旧队列行 |
-| **网络分区（容器↔portal）** | SSE 断开 + POST 超时 | agentd 本地缓冲 + spool；分区愈合后批量补传（seq 由 portal 按到达分配、游标严格递增；run 内逻辑顺序由 `client_event_id` 的 attempt 分界，§7.3）；超 lease 期间 portal 可能 re-claim → 分区侧 agentd 写请求 `409 lease_lost` / 心跳 `lease_lost` → abort 本地 worker、丢缓冲与 spool | agentd（缓冲/补传）+ portal（租约） | `claim_token` 双写防护（§6.4）；事件幂等键（attempt 前缀）；旧 worker 外部副作用由 attempt 边界 + 审计隔离（§6.5） |
+| **agentd crash** | portal heartbeat lost 3 times (45s ⚠️) | Docker `unless-stopped` restarts the container → new agentd comes online → lease expires at 90s → re-claim (`resume:true`, `attempts++`, continues from checkpoint) | portal (death verdict/reaper) + Docker + agentd | lease + `claim_token` (stale write `409 lease_lost` / heartbeat `lease_lost`); engine resume skips already-executed tools (`src/loop.js:1179-1180`), side-effect tools are idempotent by tool id (host-upgrade-guide §0-4) |
+| **worker crash** | agentd `exit` unexpected | agentd `release` + immediately re-claim the same run (`attempts++`, `resume:true`, §6.4); `attempts >= max_attempts` → runs `failed(max_attempts_exceeded)` | agentd (release + re-claim) | checkpoint in pairs + revision CAS (§9.5); transcript round idempotent (§9.3); `client_event_id` carries an attempt prefix so there is no collision |
+| **portal crash** | agentd POST/SSE failure | agentd retries with unbounded backoff + event buffering/spool; portal is stateless (state lives in the DB), a restart restores it | agentd (retry) | at-least-once + `client_event_id` dedup (§7.3); spool ack cursor (§7.5) |
+| **DB flakiness** | portal 5xx → agentd retries; store calls on the engine path fail | event channel: retry buffering, nothing dropped; engine critical path: adapter 3 retries (§9.2), exhausted → `checkpoint_failed` run failure, a cost accepted by D2' (§9.4) | agentd + portal | checkpoint UPSERT + revision CAS idempotent; `UNIQUE(run_id, round)` |
+| **container rebuilt** | portal lifecycle operations | new token injected into the new container; a run still running goes through lease expiry → re-claim (**claim routed by user_id**, §4.2); workspace volume retained (bind mount, spec §12.1/§14), spool persistent volume retained (§7.5) | portal | same as above; token revocation keeps an old container from coming back to life; a new container of the same user can claim the old queue rows |
+| **network partition (container↔portal)** | SSE disconnect + POST timeout | agentd local buffering + spool; after the partition heals, batch backfill (seq assigned by portal by arrival, cursor strictly increasing; logical order within a run delimited by the attempt boundary of `client_event_id`, §7.3); while the lease is exceeded portal may re-claim → the partitioned side's agentd write requests get `409 lease_lost` / heartbeat `lease_lost` → abort the local worker, drop the buffer and the spool | agentd (buffer/backfill) + portal (lease) | `claim_token` dual-write guard (§6.4); event idempotency key (attempt prefix); an old worker's external side effects are isolated by attempt boundary + audit (§6.5) |
 
 ---
 
