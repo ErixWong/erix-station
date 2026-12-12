@@ -722,30 +722,30 @@ Spec §9.3 once strongly recommended local file first + async DB replication to 
 - the spool file of §7.5 **is not a transcript replica**: it only buffers the SSE event stream, layer ③; layer ② transcript has no local copy, and D2' semantics stay intact.
 - all prerequisites of resume — the **ledger** readable; ~~checkpoint pairing~~ retired by #640 — live in the DB; after the container is rebuilt a new worker reads them back through the portal, so principle three holds.
 
-### 9.5 checkpoint 单调性（revision CAS，issue #8）
+### 9.5 checkpoint monotonicity (revision CAS, issue #8)
 
-**问题**：U8 曾接收 `seq` 但不落库，单行覆盖写无版本约束 → **延迟到达的旧快照会覆盖新快照**（分区/重试乱序时）。
+**The problem**: U8 once accepted `seq` but never persisted it, and the single-row overwrite write carried no version constraint → **a late-arriving stale snapshot overwrites the newer snapshot** (when partitions/retries deliver out of order).
 
-> ⚠ **本节整条随 issue #640 退役**（快照表已由迁移 `0041` DROP，U8/U9 端点已删）。留着是因为
-> 「revision CAS」这套说法还在旧 ledger、旧事件载荷与旧 runner 日志里被引用 —— **历史读法**，不是现状。
-> 现在的单调性真相在账本侧：`transcript_rounds.append_seq`（迁移 0016）与 `run_events.seq`。
+> ⚠ **This whole subsection is retired by issue #640** (the snapshot table was already DROPped by migration `0041`, the U8/U9 endpoints were deleted). It is kept because
+> the phrasing "revision CAS" is still referenced in the old ledger, old event payloads and old runner logs — it is a **historical reading**, not the current state.
+> The truth about monotonicity now lives on the ledger side: `transcript_rounds.append_seq`, migration 0016, and `run_events.seq`.
 
-**规则（历史）**：快照表当年加 `revision bigint NOT NULL DEFAULT 0`（单调 CAS 版本）；U8 请求带 `revision`（worker 每 run 从 0 递增），portal 落库用的形状：
+**The rule (historical)**: back then the snapshot table added `revision bigint NOT NULL DEFAULT 0` (a monotonic CAS version); a U8 request carried `revision` (the worker increments it per run starting from 0), and the shape the portal persisted was:
 
 ```sql
--- 历史形状；表已由 0041 撤，DDL 原文见 deploy/migrations/0006-session-transcript.sql
-INSERT INTO <快照表> (run_id, snapshot, revision, updated_at)
+-- historical shape; the table was dropped by 0041, for the original DDL see deploy/migrations/0006-session-transcript.sql
+INSERT INTO <snapshot table> (run_id, snapshot, revision, updated_at)
 VALUES ($1, $2, $3, now())
 ON CONFLICT (run_id) DO UPDATE
   SET snapshot = EXCLUDED.snapshot, revision = EXCLUDED.revision, updated_at = now()
-  WHERE <快照表>.revision < EXCLUDED.revision;  -- 旧 revision 0 行更新 → 409 checkpoint_stale
+  WHERE <snapshot table>.revision < EXCLUDED.revision;  -- a stale revision updates 0 rows → 409 checkpoint_stale
 ```
 
-- **旧快照被拒**：`revision <= 当前值` 时 `DO UPDATE ... WHERE` 不命中（0 行更新）→ portal 返回 `409 checkpoint_stale`；worker 侧视为「本快照已过期」，**不重试**（继续以最新为准）。
-- **重试安全**：同一 revision 重试同样被拒（`<` 不成立），但语义等价——portal 对 `checkpoint_stale` 返回 `200`（幂等命中）或 `409` 均可，agentd 不重试（对齐 §4.5）。
-- **与 `seq` 的关系**：`seq` 仍为**调用方本地元数据、不落库**；其数值在实现上可等于 revision（worker 用一个本地计数同时服务两者），但**权威单调性由 DB 的 `revision` 列保证**，`seq` 无任何约束力。
-- **resume 续计**：re-claim 后新 worker 先经 U9 读回当前 `revision`，本地计数从 `revision+1` 续起（§6.3-5），避免从 0 起计被 CAS 误拒；无 checkpoint（U9 `204`）→ 从 0 起计。
-- **与 attempt 的关系**：`revision` 是 checkpoint 快照的**跨 attempt 连续单调版本**（同一 run 内），`attempt` 是 start 次数；二者独立（checkpoint 不因 attempt 重置而回落，故 re-claim 后必须续计而非清零）。
+- **a stale snapshot is rejected**: when `revision <= current value` the `DO UPDATE ... WHERE` does not match — 0 rows updated → portal returns `409 checkpoint_stale`; on the worker side this counts as "this snapshot is already stale", **no retry**, keep going with the latest as the truth.
+- **retry safety**: a retry with the same revision is also rejected, `<` does not hold, but the semantics are equivalent — for `checkpoint_stale` the portal may return either `200`, an idempotent hit, or `409`, and agentd does not retry (aligned with §4.5).
+- **the relation to `seq`**: `seq` remains **caller-local metadata, not persisted**; in implementation its value may equal the revision — the worker uses one local counter to serve both — but **authoritative monotonicity is guaranteed by the DB's `revision` column**, and `seq` carries no binding force at all.
+- **resume keeps counting**: after a re-claim the new worker first reads the current `revision` back through U9, and its local counter continues from `revision+1` (§6.3-5), avoiding the count from 0, which the CAS would wrongly reject; if there is no checkpoint, i.e. U9 returns `204`, then the count starts from 0 instead.
+- **the relation to attempt**: `revision` is the checkpoint snapshot's **continuous monotonic version across attempts**, within one run, while `attempt` is the number of starts; the two are independent — a checkpoint never falls back because attempt resets, so after a re-claim one must keep counting rather than clear to zero.
 
 ---
 
