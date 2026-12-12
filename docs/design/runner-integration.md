@@ -563,23 +563,23 @@ Browser EventSource (after a disconnect, replays using Last-Event-ID, portal.md 
 | agentd per-run buffer | 20000 events or 8MB | Exceeding the limit likewise lands in spool; the file is deleted only after spool retransmission finishes once the run has ended |
 | agentd → portal POST | unlimited retries (§4.5) | the point that guarantees events are not lost; the terminal-state barrier is in §7.6 |
 
-### 7.5 spool 契约（事件通道应急缓冲，issue #8）
+### 7.5 spool contract (event-channel emergency buffer, issue #8)
 
-> **P1 实现状态**：P1 为**内存缓冲**（固定窗口 + 退避重试，`runner/agentd.js`），**spool 落盘未实现**——本节落盘/fsync/`.ack` 游标/配额（`spool_full`）/启动扫描重传为 P2 契约；`runner/README.md` 与 `user-space.md` 的目录权限按契约先行保留。
+> **P1 implementation status**: P1 is an **in-memory buffer** (fixed window + backoff retry, `runner/agentd.js`); **spool persistence to disk is not implemented** — this section's disk persistence/fsync/`.ack` cursor/quota (`spool_full`)/startup-scan retransmission are the P2 contract; the directory permissions in `runner/README.md` and `user-space.md` are reserved ahead of time per the contract.
 >
-> spool 是**容器本地投递缓冲**，不是真相（真相在 `run_events`，第③层）；不是 transcript 副本（D2'）。容器内路径与用户空间物化契约对齐——**见 `docs/design/user-space.md`**；本文按 `~/.cache/station/spool/<run_id>.jsonl`（= `/home/<user>/.cache/station/spool/`，映射宿主 `/srv/erix/users/<fde>/home/.cache/station/spool/<run_id>.jsonl`，HOME bind mount 持久卷）写死，最终以 user-space.md 为准。
+> spool is the **container-local delivery buffer**, not the truth (the truth is in `run_events`, tier ③); it is not a copy of the transcript (D2'). The in-container path aligns with the user-space materialization contract — **see `docs/design/user-space.md`**; this document pins it as `~/.cache/station/spool/<run_id>.jsonl` (= `/home/<user>/.cache/station/spool/`, mapping to the host `/srv/erix/users/<fde>/home/.cache/station/spool/<run_id>.jsonl`, a HOME bind-mount persistent volume), with user-space.md as the final authority.
 
-| 项 | 契约 |
+| Item | Contract |
 |---|---|
-| 位置与持久卷 | `~/.cache/station/spool/<run_id>.jsonl`（每 run 一个文件；在 HOME bind mount 内，见 user-space.md §2.4），**必须落在持久卷上**——容器重建后 spool 不丢，新 agentd 可扫描重传 |
-| 格式与 append+fsync | append-only JSONL（每行一个事件 `{client_event_id, type, ts, payload}`）；`O_APPEND` 写入，**每个批次 `fsync`（fdatasync）后再视为已持久**，防止容器/进程崩溃丢尾部 |
-| ack 游标 | 每个 spool 配兄弟 `.ack` 文件记录「已 200 确认」的字节偏移/行号，ack 后 fsync；重启时从 ack 游标续传。**正确性不依赖 ack 游标**——`client_event_id` 幂等去重使「从 0 重传」也安全，ack 游标只是避免重复发送的优化 |
-| 损坏检测与修复 | 扫描时逐行 JSON 解析；若末行不完整（撕裂写），**截断到最后一个完整换行**、丢弃残缺尾行（该尾行从未 ack，run resume 时从 checkpoint 续跑，丢失仅限崩溃 attempt 的流式事件，非真相）；记日志告警 |
-| 配额与写满 | 每 run 上限（如 256MB）+ 每容器总上限（如 1GB，⚠️）。写满时：agentd 停止接收新事件（worker 内存队列继续吸收）；若内存队列也满 → worker 触发 `spool_full` 错误 → run 失败（`spool_full`，retryable）——**事件不静默丢，显式失败** |
-| 重启扫描 | agentd 启动时扫描 `spool/` 目录：损坏修复（截断）→ 逐文件按序重传未 ack 行 → **在 claim/启动新 run 之前完成**（保证旧 attempt 事件先于新 attempt 进入 DB） |
-| 删除时机 | 满足两个条件才删：① run 已终态（finished/failed/cancelled）② ack 游标到达 EOF（全部 200 确认）。终态 run 的 spool 由后台 sweep 定期清理；孤儿 spool（run_id 不存在/终态已久）同样 sweep |
+| Location and persistent volume | `~/.cache/station/spool/<run_id>.jsonl` (one file per run; inside the HOME bind mount, see user-space.md §2.4), **must land on a persistent volume** — after the container is rebuilt the spool is not lost, so a new agentd can scan and retransmit it |
+| Format and append+fsync | append-only JSONL (one event per line, `{client_event_id, type, ts, payload}`); written with `O_APPEND`, and **each batch counts as persisted only after `fsync` (fdatasync)**, so a container/process crash does not lose the tail |
+| ack cursor | each spool has a sibling `.ack` file recording the byte offset/line number of what has been acknowledged with 200, and it is fsynced after acking; on restart, retransmission resumes from the ack cursor. **Correctness does not depend on the ack cursor** — `client_event_id` idempotent deduplication makes retransmitting from 0 safe as well; the ack cursor is only an optimization to avoid duplicate sends |
+| Corruption detection and repair | while scanning, parse each line as JSON; if the last line is incomplete (torn write), **truncate to the last complete newline** and discard the partial tail line (that tail line was never acked; run resume continues from the checkpoint, and the loss is limited to the crashed attempt's streaming events, not the truth); log a warning |
+| Quota and filling up | per-run cap (e.g. 256MB) + per-container total cap (e.g. 1GB, ⚠️). When full: agentd stops accepting new events (the worker's in-memory queue keeps absorbing); if the in-memory queue is also full → the worker raises the `spool_full` error → the run fails (`spool_full`, retryable) — **events are never dropped silently; the failure is explicit** |
+| Restart scan | when agentd starts it scans the `spool/` directory: corruption repair (truncation) → retransmit un-acked lines in order, file by file → **completed before claiming/starting any new run** (guaranteeing the old attempt's events enter the DB before the new attempt's) |
+| Deletion timing | deleted only when both conditions hold: ① the run is terminal (finished/failed/cancelled) ② the ack cursor has reached EOF (everything acknowledged with 200). Spools of terminal runs are cleaned periodically by a background sweep; orphan spools (run_id does not exist / terminal for a long time) are swept the same way |
 
-> 与 §7.4 的边界：spool 只缓冲「尚未被 portal 200 确认」的**事件批**（第③层）；transcript（第②层）与 checkpoint 无本地副本（D2'）。spool 不落 DB（schema.sql §5 已注明「spool 非 DB 表」）。
+> The boundary with §7.4: spool buffers only the **event batches** not yet acknowledged with 200 by the portal (tier ③); the transcript (tier ②) and the checkpoint have no local copy (D2'). spool is not persisted to the DB (schema.sql §5 already notes "spool is not a DB table").
 
 ### 7.6 `run_end` 唯一产生方、事件 batch ack 与 U2 终态 barrier（issue #8）
 
