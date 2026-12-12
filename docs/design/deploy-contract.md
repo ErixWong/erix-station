@@ -348,27 +348,27 @@ Own chain `STATION-DOCKER-USER` (tightening forwarding/publish, pulled into DOCK
 >
 > **`CAP_KILL` and `no-new-privileges` (B7)**: The container starts as root, then drops to UID 1001; `setuid(1001)` clears effective/permitted capabilities by default, so agentd must call `prctl(PR_SET_KEEPCAPS, 1)` before the drop, then call `capset()` after the drop to narrow the effective set to only `CAP_KILL` (if still needed) — otherwise cross-UID kill of the worker will get `EPERM`. `no-new-privileges` does **not** prohibit this mechanism (`PR_SET_KEEPCAPS` only retains capabilities already granted within the bounding set, not privilege escalation); if the implementation does not retain `CAP_KILL`, it must switch to same-UID / supervisor model (runner §11.3 alternative). Cross-UID signal smoke test see testing.md §3.8.
 
-### 6.3 UID/GID（引用 user-space §6.1）
+### 6.3 UID/GID (references user-space §6.1)
 
-| 角色 | UID | GID | 运行位置 |
+| Role | UID | GID | Runs at |
 |---|---|---|---|
-| FDE 用户 `erix` | 1000 | 1000 | FDE 容器（工作区属主、dev servers） |
-| `erix-agentd` | 1001 | 1000 | 唯一持 token，root 启动后 drop 到 1001 |
-| `erix-worker` | 1002 | 1000 | fork 时切 UID + 从 env 剔除 token |
+| FDE user `erix` | 1000 | 1000 | FDE container (workspace owner, dev servers) |
+| `erix-agentd` | 1001 | 1000 | sole token holder, starts as root then drops to 1001 |
+| `erix-worker` | 1002 | 1000 | UID switched at fork + token removed from env |
 
-镜像内预建 `erix`(1000) / `erix-agentd`(1001) / `erix-worker`(1002) 三用户（同 GID 1000）；容器内 HOME = `/home/<user>`（`FDE_CONTAINER_USER=erix`，⚠️ 固定 `erix` 待决策者确认，user-space §2.4）。
+Three users pre-created in the image: `erix`(1000) / `erix-agentd`(1001) / `erix-worker`(1002) (same GID 1000); HOME inside container = `/home/<user>` (`FDE_CONTAINER_USER=erix`, ⚠️ hard-coded `erix` pending the decision-maker's confirmation, user-space §2.4).
 
-### 6.4 用户空间挂载（引用 user-space §2.4）
+### 6.4 User space mounts (references user-space §2.4)
 
-| 宿主源 | FDE 容器目标 | 属主 |
+| Host source | FDE container target | Owner |
 |---|---|---|
 | `/srv/erix/users/<fde>/home` | `/home/<user>` | `erix`(1000) |
 | `/srv/erix/users/<fde>/projects` | `/home/<user>/projects` | `erix`(1000) |
-| `/srv/erix/users/<fde>/worktrees` | `/home/<user>/worktrees` | **已拆除**（D8 修订 + #81 P2.5，原 `erix`(1000)）：agentd 不再建 worktree，老工位里可能仍有残留目录 |
+| `/srv/erix/users/<fde>/worktrees` | `/home/<user>/worktrees` | **Decommissioned** (D8 revision + #81 P2.5, was `erix`(1000)): agentd no longer creates worktrees, old workstations may still have residual directories |
 | `/srv/erix/users/<fde>/cache` | `/home/<user>/cache` | `erix`(1000) |
-| `/srv/erix/users/<fde>/platform/git`（**`:ro`**，#399） | `/run/erix/git` | portal(root)，目录 `0755`/文件 `0644` |
+| `/srv/erix/users/<fde>/platform/git` (**`:ro`**, #399) | `/run/erix/git` | portal(root), directories `0755`/files `0644` |
 
-> 平台文件（`config.json`/`ports.json`/`AGENTS.md`/`manifest.json`）由 portal（materializer）以 root 直写宿主 bind mount（tmp+fsync+rename 原子替换），属主 root:root、模式 `0644`/`0444`，容器只读（防误改，非安全边界）——完整契约见 user-space §4/§5/§6。
+> Platform files (`config.json`/`ports.json`/`AGENTS.md`/`manifest.json`) are written directly to the host bind mount by portal (materializer) as root (tmp+fsync+rename atomic replace), owner root:root, mode `0644`/`0444`, read-only inside the container (prevents accidental modification, not a security boundary) — full contract see user-space §4/§5/§6.
 
 ---
 
