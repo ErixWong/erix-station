@@ -935,7 +935,7 @@ TOTP 是 opt-in（`users.totp_secret` 为空即跳过第二因素），而现网
 
 主键：`PRIMARY KEY (item_id, version, path)`。
 
-**不可变性**：包内容**按 `(item_id, version)` 不可变**——改版是新增行 + `capability_items.version` 前移，已有的 `(item_id, version, path)` 行不原地更新。理由记在迁移 `0039-capability-market.sql` 的头注释里：版本回滚在 P0 不开 UI，但 DB 必须留得下历史版本。迁移测试钉住这个形状（零 `UPDATE` 回填）。
+**不可变性——是约定，不是数据库约束**：包内容**按 `(item_id, version)` 不可变**是**约定**——改版是新增行 + `capability_items.version` 前移，已有的 `(item_id, version, path)` 行不原地更新。理由记在迁移 `0039-capability-market.sql` 的头注释里：版本回滚在 P0 不开 UI，但 DB 必须留得下历史版本。**表结构本身不强制它**：本表唯一的约束是 `PRIMARY KEY (item_id, version, path)`（加一个外键），全部迁移里没有 CHECK 也没有触发器，所以事后一条 `UPDATE` 照样能写进去。迁移测试钉的是键形状，以及**本迁移自身不含 `UPDATE` 回填**——不是运行期的保证。
 
 **值域 / 状态机**：`path` 必须是相对路径；无状态机。
 
