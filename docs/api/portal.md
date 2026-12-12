@@ -301,13 +301,13 @@ All write-method endpoints that **read a JSON body** (`POST` / `PUT` / `DELETE`,
 
 ## 2. Authentication
 
-### 2.1 登录方式（P1）
+### 2.1 Login methods (P1)
 
-**P1 用本地账号**：口令哈希 + TOTP 第二因素（规格 §7.1 本地通道的同一套机制；P1 骨架暂用 Node 内置 `crypto.scrypt`，目标 argon2id 按 §2.9.4 平滑迁移；env §4 ⚠️ 待决策者确认：OIDC provider 事实缺失，OIDC 接入延后到 P2，届时按规格 §7.1 走 JIT provisioning；**角色仍由平台本地指派**，不从 claim 同步（裁决 `2026-11-30`））。
+**P1 uses local accounts**: passphrase hashing + the TOTP second factor (the same mechanism as the local channel of spec §7.1; the P1 skeleton provisionally uses Node's built-in `crypto.scrypt`, with the goal of argon2id and to migrate smoothly per §2.9.4; env §4 ⚠️ awaiting the decision-maker's confirmation: the OIDC provider facts are missing, OIDC integration is deferred to P2, at which point it follows spec §7.1 with JIT provisioning; **roles are still assigned locally by the platform**, not synced from claims (ruling `2026-11-30`)).
 
-- **两步登录的适用范围（现状）**：**已注册 TOTP**（`users.totp_secret` 非 NULL/空串）的本地账号走两步（§2.2 → §2.3）；**未注册 TOTP**（`totp_secret` 为 NULL 或空串）的本地账号——**邮件通道启用时走邮箱验证码**（§2.2 → §2.3a/§2.3b，issue #449），**邮件通道未启用时口令直通建会话**（§2.2 直接返回 `authenticated`，没有第二步）——用户决策 2026-09-22，实现 d605015。**TOTP 是 opt-in**：现网账号都没注册 TOTP，所以第二因素实际由邮箱码这一层承担（前提是管理台把 `mail_settings` 配成 `transport='smtp'`，§2.3a）。规格 §7.1「强制 TOTP」是**设计目标**，此处为已落地的偏离：CLI 建号（§2.9.1/§2.9.2）与 `reset-totp` 一律下发种子，故经 CLI 创建的账号仍是强制两步；偏离只对「种子为空」的账号生效（原语义下第二步必然失败 = 账号永久锁死）。
-- 第一个 admin 由部署 bootstrap 在本地建（规格 §7.1）；**TOTP 种子由 bootstrap 流程生成下发，不走公开 API**（P1 契约不含注册端点；忘记口令的自助重设自 #1034 起有 §2.3c，但**注册仍不开放**）。
-- OIDC 接入后登录入口变化（跳转 SSO），但 **cookie、session 语义、本文其余端点全部不变**——前端无需感知。
+- **Scope of two-step login (current state)**: local accounts with **TOTP enrolled** (`users.totp_secret` not NULL/empty string) go through two steps (§2.2 → §2.3); local accounts with **TOTP not enrolled** (`totp_secret` NULL or empty string)——**when the email channel is enabled, go through an email verification code** (§2.2 → §2.3a/§2.3b, issue #449), **when the email channel is not enabled, the passphrase pass-through creates a session** (§2.2 returns `authenticated` directly, no second step)——user decision 2026-09-22, implementation d605015. **TOTP is opt-in**: no account on the live deployment has enrolled TOTP, so the second factor is actually carried by the email-code layer (on the condition that the admin console configures `mail_settings` to `transport='smtp'`, §2.3a). Spec §7.1 "force TOTP" is a **design goal**, and here is a shipped deviation: account creation via the CLI (§2.9.1/§2.9.2) and `reset-totp` always issue a seed, so accounts created through the CLI are still forced two-step; the deviation only takes effect for accounts whose "seed is empty" (under the original semantics the second step would necessarily fail = the account is locked forever).
+- The first admin is created locally by the deployment bootstrap (spec §7.1); **the TOTP seed is generated and issued by the bootstrap flow, not through the public API** (the P1 contract contains no registration endpoint; self-service reset of a forgotten passphrase has §2.3c since #1034, but **registration is still not open**).
+- After OIDC integration the login entry changes (redirect to SSO), but **the cookie, session semantics, and all the other endpoints in this document remain unchanged**——the frontend need not be aware.
 
 ### 2.2 `POST /api/auth/login`
 
