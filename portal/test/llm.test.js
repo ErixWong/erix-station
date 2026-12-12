@@ -37,6 +37,8 @@ import {
   typeToMode,
   validateFdeLlmSelection,
 } from '../src/llm.js';
+// #1091 修复轮（切片 3）：表驱动用例的**期望值直接从单源推**，本文件不再写一份类型白名单字面量。
+import { SLOT_MODEL_TYPES } from '../shared/llm-slots.js';
 import { createServer } from '../src/http.js';
 import { fakeTranscriptRounds } from './fake-transcript-rounds.js';
 import { postMessage } from '../src/sessions.js';
@@ -3328,4 +3330,83 @@ test('listFdeKeyUsage：key 的 spend 是空白串 ⇒ 该行 spend 为 null（�
   assert.equal(out.rows[0].spend, null, '空白串被当 0 就会把「没读数」显示成「一分没花」');
   assert.equal(out.rows[0].max_budget, null);
   assert.equal(out.rows[0].remaining, null);
+});
+
+// ── #1091 修复轮（切片 3，评审第 5 条）：证明判据真的来自单源，而不是「import 了但没用」──────
+// 上面那些既有用例钉的是具体几个取值；本段是**表驱动**：一个 provider 覆盖 `LLM_MODEL_TYPES`
+// 的全部类型（外加一条 type 在主槽行内但不支持工具调用的），逐槽位 × 逐类型跑
+// `validateFdeLlmSelection`，期望集合当场从 `portal/shared/llm-slots.js` 推。
+// 所以：单源表改了而消费点没改 → 红；消费点自己又写一份判据而单源没改 → 也红。
+const SLOT_TABLE_PROVIDER = 'p1';
+/** 主槽基准值：一条在 `main` 行内且支持工具调用的模型（跑另外两个槽位时拿它当主槽的合法值）。 */
+const SLOT_TABLE_MAIN_ANCHOR = 'tbl-anchor-text';
+const slotTableModelRow = (id, type, toolCalling) => ({
+  model_name: `tbl-${id}`,
+  litellm_params: { litellm_credential_name: SLOT_TABLE_PROVIDER },
+  // `mode` 用被测模块自己的 `typeToMode` 推：本文件不手工维护第二份「类型→mode」对应关系。
+  model_info: { id, mode: typeToMode(type), type, tool_calling: toolCalling, enabled: true },
+});
+const slotTableGateway = {
+  async listCredentials() {
+    return {
+      credentials: [
+        { credential_name: SLOT_TABLE_PROVIDER, credential_info: { credential_name: SLOT_TABLE_PROVIDER } },
+      ],
+    };
+  },
+  async listModels() {
+    return {
+      data: [
+        slotTableModelRow(SLOT_TABLE_MAIN_ANCHOR, 'text', true),
+        // 每种网关类型各一条，都启用、都支持工具调用。
+        ...LLM_MODEL_TYPES.map((type) => slotTableModelRow(`tbl-${type}`, type, true)),
+        // 类型本身在主槽行内，但不支持工具调用 → 主槽必须拒（钉住 tool_calling 这条额外要求）。
+        slotTableModelRow('tbl-no-tc', 'text', false),
+      ],
+    };
+  },
+};
+const SLOT_TABLE_CASES = [
+  ...LLM_MODEL_TYPES.map((type) => ({ id: `tbl-${type}`, type, toolCalling: true })),
+  { id: 'tbl-no-tc', type: 'text', toolCalling: false },
+];
+
+test('validateFdeLlmSelection：每个槽位放行的类型恰好等于单源表推出的集合（全类型 × 全槽位表驱动）', async () => {
+  const slotKeys = Object.keys(SLOT_MODEL_TYPES);
+  let checked = 0;
+  for (const slot of slotKeys) {
+    for (const item of SLOT_TABLE_CASES) {
+      const input = {
+        provider_id: SLOT_TABLE_PROVIDER,
+        main_model_id: SLOT_TABLE_MAIN_ANCHOR,
+        // 槽位对应的字段名就是 `${slot}_model_id`；跑主槽时这一行会覆盖上面的基准值。
+        [`${slot}_model_id`]: item.id,
+      };
+      // 期望值从单源现推：类型 ∈ 该槽那一行，再加主槽额外的 tool_calling 要求。
+      const expectsPass = SLOT_MODEL_TYPES[slot].includes(item.type) && !(slot === 'main' && !item.toolCalling);
+      const label = `${slot} 槽 ← type=${item.type} / tool_calling=${item.toolCalling}`;
+      if (expectsPass) {
+        const selection = await validateFdeLlmSelection(slotTableGateway, input);
+        assert.equal(selection[`${slot}_model_id`], item.id, `${label}：单源表说该放行，就必须放行并原样回显 model_id`);
+      } else {
+        await assert.rejects(
+          () => validateFdeLlmSelection(slotTableGateway, input),
+          (e) => e instanceof LlmError && e.httpStatus === 400 && e.code === 'validation_failed',
+          `${label}：不在单源表 ${slot} 那一行的类型不许被放行（判据在消费点漂移了）`,
+        );
+      }
+      checked += 1;
+    }
+  }
+  assert.equal(checked, slotKeys.length * SLOT_TABLE_CASES.length, '表驱动必须跑满每个槽位 × 每种类型');
+});
+
+test('validateFdeLlmSelection：主槽额外要求 tool_calling（拒的理由必须是工具调用，不是类型）', async () => {
+  await assert.rejects(
+    () => validateFdeLlmSelection(slotTableGateway, { provider_id: SLOT_TABLE_PROVIDER, main_model_id: 'tbl-no-tc' }),
+    (e) => e instanceof LlmError && e.httpStatus === 400 && e.code === 'validation_failed'
+      && e.details.field === 'llm.main_model_id'
+      && e.message.includes('tool_calling') && !e.message.includes('类型不匹配'),
+    '这条模型的类型在单源主槽那一行里，被拒只能是因为 slotRequiresToolCalling 这一额外要求',
+  );
 });

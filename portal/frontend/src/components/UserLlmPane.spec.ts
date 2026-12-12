@@ -6,7 +6,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { flushPromises, mount } from '@vue/test-utils';
 import { createPinia, setActivePinia } from 'pinia';
 import UserLlmPane from './UserLlmPane.vue';
-import type { AdminUser, GitHost, LlmProvider } from '../stores/admin';
+import { SLOT_MODEL_TYPES } from '@shared/llm-slots';
+import type { AdminUser, GitHost, LlmModel, LlmProvider } from '../stores/admin';
 import { i18n, setLocale } from '../i18n';
 
 const FDE_USER = {
@@ -80,6 +81,7 @@ async function mountPane(
   extra?: (url: string, init?: RequestInit) => Response | Promise<Response> | undefined,
   user: AdminUser = FDE_USER,
   gitHosts: GitHost[] = [],
+  providers: LlmProvider[] = PROVIDERS,
 ) {
   const fetchFn = fetchMock((url, init) => extra?.(url, init)
     ?? (url === '/api/admin/fdes/alice/llm' && !init?.method
@@ -91,7 +93,7 @@ async function mountPane(
   const pinia = createPinia();
   setActivePinia(pinia);
   const wrapper = mount(UserLlmPane, {
-    props: { user, providers: PROVIDERS, gitHosts },
+    props: { user, providers, gitHosts },
     global: { plugins: [pinia, i18n] },
   });
   await flushPromises();
@@ -636,5 +638,58 @@ describe('UserLlmPane · 周期额度（#719）', () => {
     const puts = quotaPuts(fetchFn);
     expect(puts).toHaveLength(1);
     expect(JSON.parse(String(puts[0][1]?.body))).toEqual({ budget_usd: 3 }); // 无 budget_period
+  });
+});
+
+// ── #1091 修复轮（切片 3，评审第 5 条）：三个下拉的候选项必须「恰好等于」单源表推出的集合─────
+// 上面那些既有用例钉的是「vision 模型应该出现」；本例钉的是「除此之外一个都不许多、一个都不许少」。
+// 期望集合当场由 `@shared/llm-slots` 推（本文件不写第二份类型白名单），所以「import 了单源但
+// 判据仍写死类型字面量」这种漂移会当场红。不用 w.emitted()，只看 DOM。
+const ALL_TYPE_MODELS: LlmModel[] = [
+  { id: 'at-text', provider_id: 'p1', model_id: 'pk-at-text', model_name: 'n-text', name: 'N Text', type: 'text', tool_calling: true, context_window: null, enabled: true },
+  { id: 'at-emb', provider_id: 'p1', model_id: 'pk-at-emb', model_name: 'n-emb', name: 'N Emb', type: 'embedding', tool_calling: true, context_window: null, enabled: true },
+  { id: 'at-vis', provider_id: 'p1', model_id: 'pk-at-vis', model_name: 'n-vis', name: 'N Vis', type: 'vision', tool_calling: true, context_window: null, enabled: true },
+  { id: 'at-rerank', provider_id: 'p1', model_id: 'pk-at-rerank', model_name: 'n-rerank', name: 'N Rerank', type: 'rerank', tool_calling: true, context_window: null, enabled: true },
+  { id: 'at-tts', provider_id: 'p1', model_id: 'pk-at-tts', model_name: 'n-tts', name: 'N Tts', type: 'audio-tts', tool_calling: true, context_window: null, enabled: true },
+  { id: 'at-stt', provider_id: 'p1', model_id: 'pk-at-stt', model_name: 'n-stt', name: 'N Stt', type: 'audio-stt', tool_calling: true, context_window: null, enabled: true },
+  { id: 'at-img', provider_id: 'p1', model_id: 'pk-at-img', model_name: 'n-img', name: 'N Img', type: 'image-gen', tool_calling: true, context_window: null, enabled: true },
+  // 类型在主槽那一行里，但不支持工具调用 → 只能被 tool_calling 这条筛掉，不能靠类型字面量。
+  { id: 'at-text-no-tc', provider_id: 'p1', model_id: 'pk-at-no-tc', model_name: 'n-no-tc', name: 'N NoTc', type: 'text', tool_calling: false, context_window: null, enabled: true },
+] as LlmModel[];
+
+const ALL_TYPE_PROVIDERS = [
+  { id: 'p1', name: 'alltypes', base_url: 'https://alltypes.example.com/v1', models: ALL_TYPE_MODELS },
+] as LlmProvider[];
+
+type PaneWrapper = Awaited<ReturnType<typeof mountPane>>['wrapper'];
+
+/** 下拉里的候选主键（排除「（不配置）」那个空值 option）。 */
+const optionIds = (wrapper: PaneWrapper, selector: string) => wrapper
+  .find(selector)
+  .findAll('option')
+  .map((option) => option.attributes('value'))
+  .filter((value) => value !== undefined && value !== '');
+
+/** 期望集合：启用中 && 类型在该槽那一行 && （主槽）支持工具调用 —— 全部从单源表推。 */
+const expectedIdsFor = (slot: keyof typeof SLOT_MODEL_TYPES) => ALL_TYPE_MODELS
+  .filter((model) => model.enabled === true
+    && SLOT_MODEL_TYPES[slot].includes(model.type)
+    && (slot !== 'main' || model.tool_calling === true))
+  .map((model) => model.id);
+
+describe('UserLlmPane · 三个下拉与单源表逐项对齐（#1091 切片 3）', () => {
+  it('挂上覆盖全部网关类型的 provider 后，三个下拉的候选项恰好等于表推出的集合', async () => {
+    const { wrapper } = await mountPane(undefined, FDE_USER, [], ALL_TYPE_PROVIDERS);
+
+    expect(optionIds(wrapper, '[data-test="main-model"]').sort()).toEqual(expectedIdsFor('main').sort());
+    expect(optionIds(wrapper, '[data-test="embedding-model"]').sort()).toEqual(expectedIdsFor('embedding').sort());
+    expect(optionIds(wrapper, '[data-test="vision-model"]').sort()).toEqual(expectedIdsFor('vision').sort());
+
+    // 防自证：表推出来的集合不能是空的（否则上面的对比退化成「两边都空」）。
+    expect(expectedIdsFor('main').length).toBeGreaterThan(0);
+    expect(expectedIdsFor('embedding').length).toBeGreaterThan(0);
+    expect(expectedIdsFor('vision').length).toBeGreaterThan(0);
+    // 夹具完整性：必须真的挂上了所有网关类型，否则「恰好等于」只是小集合的巧合。
+    expect(new Set(ALL_TYPE_MODELS.map((model) => model.type)).size).toBe(7);
   });
 });
