@@ -447,46 +447,46 @@ Contract and error codes: `docs/api/portal.md` §4.14; the ceiling knob: `FILE_U
 
 ---
 
-## 7. 失败与重试状态机（DB commit → materializer → file revision → retry/backoff → alert）
+## 7. Failure and retry state machine (DB commit → materializer → file revision → retry/backoff → alert)
 
-### 7.1 物化链路（与 route outbox 同构，独立 outbox 表）
+### 7.1 The materialization chain (isomorphic to the route outbox, a separate outbox table)
 
 ```
-① DB 事务提交 desired state
-   （例：建项目 = projects + port_allocations + route_outbox(port_allocation) + materialize_outbox 行）
+① DB transaction commits desired state
+   (e.g. creating a project = projects + port_allocations + route_outbox(port_allocation) + materialize_outbox rows)
         │
-② materializer 消费（claim，FOR UPDATE SKIP LOCKED，租约 60s）
-   · 只领取 revision = materialize_revisions.revision（head）的 pending 行
-   · 以 DB desired state 重读为纯函数输入，渲染目标文件内容（§5.5）
-   · 逐文件 tmp → fsync → rename → fsync 目录（§5.1）
-   · 最后写 manifest.json（generation+1，§5.3）
+② materializer consumes (claim, FOR UPDATE SKIP LOCKED, lease 60s)
+   · claims only the pending rows whose revision = materialize_revisions.revision (head)
+   · re-reads the DB desired state as pure-function input and renders the target files' content (§5.5)
+   · per file: tmp → fsync → rename → fsync the directory (§5.1)
+   · finally writes manifest.json (generation+1, §5.3)
         │
-③ 成功 → 标记 published + 递增 materialize_revisions.revision head + 记录 generation
-   失败 → attempts+1，退避重试（1s→2s→5s→10s→30s 封顶，±20% 抖动）
-        │ attempts 耗尽（≥5 ⚠️）→ failed + 告警；保留上一版文件（不回滚、不写半截）
+③ success → mark published + increment materialize_revisions.revision head + record generation
+   failure → attempts+1, retry with backoff (1s→2s→5s→10s→30s capped, ±20% jitter)
+        │ attempts exhausted (≥5 ⚠️) → failed + alert; keep the previous version of the file (no rollback, no half-written file)
 ```
 
-> **A7 定稿：materializer outbox 使用独立表 `materialize_outbox` + `materialize_revisions`**（已落 schema.sql §9 / model.md §1.22，不复用 `route_outbox`）。理由：避免与路由 reconciler 争抢同一行/同一租约/同一键空间，且聚合键（per-FDE）、租约、attempts、失败语义各自独立清晰。
+> **A7 finalized: the materializer outbox uses the separate tables `materialize_outbox` + `materialize_revisions`** (already landed in schema.sql §9 / model.md §1.22, `route_outbox` is not reused). Reason: avoid contending with the route reconciler over the same row / the same lease / the same key space, and the aggregation key (per-FDE), the lease, attempts, and failure semantics are each independently clear.
 >
-> **写入路径（portal，同一 DB 事务）**：写 desired state（`projects` / `port_allocations` 等）+ `INSERT materialize_outbox(op, revision, payload)` + 同事务递增 `materialize_revisions.revision`（`INSERT ... ON CONFLICT (fde_id) DO UPDATE SET revision = materialize_revisions.revision + 1`）。
+> **Write path (portal, in the same DB transaction)**: write desired state (`projects` / `port_allocations` etc.) + `INSERT materialize_outbox(op, revision, payload)` + increment `materialize_revisions.revision` in the same transaction (`INSERT ... ON CONFLICT (fde_id) DO UPDATE SET revision = materialize_revisions.revision + 1`).
 >
-> **消费路径（materializer）**：`FOR UPDATE SKIP LOCKED` 领取 `revision = materialize_revisions.revision`（head）的 `pending` 行 → `processing`（写 `claimed_at/lease_until/worker_id`）→ 以 **DB desired state 重读**为纯函数输入渲染该 FDE 全部平台文件（§5.5，不依赖 payload 增量）→ 逐文件 tmp+fsync+rename（§5.1）→ 最后 manifest.json（generation+1，§5.3）→ `published`。失败 → `attempts+1` 退回 `pending` 退避重试；耗尽 → `failed` + 告警（保留上一版文件）。崩溃恢复：materializer 启动时+定时任务把 `state='processing' AND lease_until<now()` 回收为 `pending`（`attempts+1`）。
+> **Consume path (materializer)**: `FOR UPDATE SKIP LOCKED` claims the `pending` rows with `revision = materialize_revisions.revision` (head) → `processing` (writes `claimed_at/lease_until/worker_id`) → re-reads **the DB desired state** as pure-function input and renders all platform files of that FDE (§5.5, does not depend on payload deltas) → per file tmp+fsync+rename (§5.1) → finally manifest.json (generation+1, §5.3) → `published`. On failure → `attempts+1` back to `pending` and retry with backoff; exhausted → `failed` + alert (the previous version of the file is kept). Crash recovery: at materializer startup + a scheduled task reap `state='processing' AND lease_until<now()` back to `pending` (`attempts+1`).
 >
-> **快照隔离 + 同 FDE 串行 + latest-wins**：materializer 重读 DB desired state 为唯一输入（纯函数）→ 渲染结果只依赖「领取时刻已提交」的快照，天然快照隔离；每个 FDE 同时只有一个 `revision = head` 被领取 → 同 FDE 并发物化天然串行；`revision < head` 的晚到旧事件/旧 tombstone **一律丢弃**（latest-wins）。
+> **Snapshot isolation + per-FDE serialization + latest-wins**: the materializer re-reads the DB desired state as the only input (a pure function) → the rendered result depends only on the snapshot "committed at claim time", which is snapshot isolation by nature; at any moment each FDE has only one `revision = head` claimed → concurrent materializations of the same FDE are serialized by nature; late-arriving old events / old tombstones with `revision < head` are **discarded without exception** (latest-wins).
 >
-> **已删除文件清理**：materializer 每次消费对该 FDE 做声明式全量收敛——磁盘上存在但 DB desired state 已无的文件（如项目删除后的 `projects/<p>/.erix/*`）**落盘删除**，并在 manifest.json 中移除对应项（`op='delete'` 是触发信号，权威内容以 DB 为准）。
+> **Cleanup of deleted files**: every time it consumes, the materializer does a declarative full convergence for that FDE —— files present on disk but no longer in the DB desired state (e.g. `projects/<p>/.erix/*` after a project deletion) are **deleted on disk**, and the corresponding entry is removed from manifest.json (`op='delete'` is the trigger signal, the authoritative content is what the DB says).
 
-### 7.2 「DB 已提交但文件未发布」的语义与读取方行为
+### 7.2 The semantics of "DB committed but the file is not yet published" and the reader's behavior
 
-这是**派生视图必然存在的持久化缺口**（DB 真相已变、文件还没跟上）。语义与处置：
+This is **a persistence gap that necessarily exists in a derived view** (the DB truth has changed, the files have not caught up). Semantics and handling:
 
-| 读取方 | 看到什么 | 后果与兜底 |
+| The reader | What it sees | Consequence and fallback |
 |---|---|---|
-| **agentd / worker（读 `ports.json`）** | 旧的、**完整且自洽**的快照（单文件原子替换 + manifest 保证不会读到半截/混合） | 可能暂不知道新端口。但端口申请是**发 API、DB 分配**（规格 §8.1），agent 绝不会「因文件没更新而自己去挑端口」→ 无错误分配风险。 |
-| **forward-auth / 预览路由** | 不受文件影响——读 **DB**（`port_allocations.hostname` 精确查，portal.md §2.7） | 路由可用性由 route outbox/reconciler 决定，与用户空间文件无关 |
-| **materializer** | 该缺口由**重试 + 定时对账**收敛 | 缺口有界：退避重试耗尽前必收敛；耗尽则 `failed` + 告警，对账任务继续重试 |
+| **agentd / worker (reads `ports.json`)** | an old snapshot that is **complete and self-consistent** (single-file atomic replacement + the manifest guarantees you never read a half-written/mixed view) | it may momentarily not know the new port. But a port request is **an API call, allocated in the DB** (spec §8.1), the agent will never "pick a port itself because the file has not updated" → no wrong-allocation risk. |
+| **forward-auth / preview routing** | unaffected by the files —— it reads the **DB** (exact lookup on `port_allocations.hostname`, portal.md §2.7) | route availability is decided by the route outbox/reconciler, unrelated to user-space files |
+| **materializer** | this gap is converged by **retry + periodic reconciliation** | the gap is bounded: it must converge before the backoff retries are exhausted; if exhausted, `failed` + alert, and the reconciliation task keeps retrying |
 
-**核心不变式**：**文件是 DB 的派生视图，DB 是真相**。文件落后只会造成「新端口暂时不可见」，**不会造成错误分配、不会造成越权**（分配唯一性在 DB 唯一约束 + 事务，路由可达性在 DB hostname 精确查）。因此该缺口是「可用性偏斜」，不是「正确性缺口」。
+**Core invariant**: **the files are a derived view of the DB, the DB is the truth**. Files lagging behind only cause "the new port is temporarily invisible"; they **do not cause a wrong allocation and do not cause out-of-authority access** (allocation uniqueness lives in the DB unique constraint + transaction, route reachability lives in the exact DB hostname lookup). So this gap is an "availability skew", not a "correctness gap".
 
 ### 7.3 磁盘满 / 权限错误的处置
 
