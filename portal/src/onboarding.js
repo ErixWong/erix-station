@@ -39,14 +39,20 @@ function currentStep(steps) {
 export function onboardingStatus(row) {
   if (!row?.state) return null;
   const steps = parseSteps(row.steps ?? {});
+  const step = ['done', 'awaiting_credential'].includes(row.state) ? null : currentStep(steps);
   return {
     state: row.state,
-    step: ['done', 'awaiting_credential'].includes(row.state) ? null : currentStep(steps),
+    step,
     error: row.last_error ?? null,
+    // issue #1086 评审必修②（英文腿）：`error` 的含义与取值**一字未动**（仍是 `last_error` 的中文原文）；
+    // 英文只在「失败那一步确实落了 `errorEn`」时多一个**可选**键 ⇒ 未失败行的 DTO 键集合与改前逐字相同。
+    // 为什么存 `steps[step].errorEn` 而不是新列 `last_error_en`：见 `saveFailure` 上的注释。
+    ...(steps[step]?.errorEn ? { errorEn: steps[step].errorEn } : {}),
     ...(steps['llm-binding'] ? {
       llm_binding: {
         state: steps['llm-binding'].state,
         error: steps['llm-binding'].error ?? null,
+        ...(steps['llm-binding'].errorEn ? { errorEn: steps['llm-binding'].errorEn } : {}),
       },
     } : {}),
   };
@@ -147,6 +153,13 @@ async function saveStep(pool, fdeId, stepName, value) {
 }
 
 async function saveFailure(pool, fdeId, stepName, value, error) {
+  // issue #1086 评审必修②（落库形态选择）：英文腿存 `steps[step].errorEn`，**不**新增 `last_error_en` 列。理由：
+  //   1. `last_error` 是既有 `text` 列，语义（给人读的失败原文）一字不改 ⇒ 不触任何迁移；
+  //      `deploy/schema.sql` 是**运行时校验件**（#1081 已踩过：改 schema 会让既有部署拒启动），新列要配迁移 +
+  //      基线变更，比一个 JSON 键重得多。
+  //   2. 中文与英文必须成对且同源：中文已经在 `steps[step].error` 里，英文落在**同一步、同一条 UPDATE**
+  //      的 JSON 里 ⇒ 不可能只更新一半（新列与 steps 是两个写点，存在“中文已写、英文没写”的窗口）。
+  //   3. 读路零改动：`admin.js` 拼 DTO 时本就 `SELECT` 了 `onboarding_steps`，加列反而要改管理台列表查询。
   const message = String(error?.message ?? error);
   await pool.query(
     `UPDATE fde_onboarding
@@ -161,6 +174,13 @@ async function saveFailure(pool, fdeId, stepName, value, error) {
 function safeLlmBindingError(error) {
   if (error instanceof LlmError) return error.message;
   if (error instanceof LlmGatewayError) return `LiteLLM virtual-key setup failed (HTTP ${error.status})`;
+  return 'LLM binding setup failed; check LiteLLM and database availability before retrying';
+}
+
+// issue #1086 必修②：上面那条的英文腿。LlmError/LlmGatewayError 自带 `en` ⇒ 用它的；
+// 另两条本来就是英文固定句 ⇒ 与中文腿同值（不新增文案，只保证 DTO 两腿都有值）。
+function safeLlmBindingErrorEn(error) {
+  if (error instanceof LlmError || error instanceof LlmGatewayError) return error.en ?? error.message;
   return 'LLM binding setup failed; check LiteLLM and database availability before retrying';
 }
 
@@ -239,7 +259,9 @@ export async function runOnboardingOnce(pool, config, {
           });
         } catch (err) {
           const message = safeLlmBindingError(err);
-          steps[step] = { ...stepValue, state: 'failed', error: message };
+          const messageEn = safeLlmBindingErrorEn(err);
+          // issue #1086 必修②：失败那一步同时存中英两腿（`error` 的取值一字未动）。
+          steps[step] = { ...stepValue, state: 'failed', error: message, errorEn: messageEn };
           await saveStep(pool, row.fde_id, step, steps[step]);
           log.warn?.(`[onboarding] failed fde=${row.fde_id} step=${step}: ${message}`);
           activeStep = null;
@@ -250,6 +272,7 @@ export async function runOnboardingOnce(pool, config, {
       steps[step] = { ...stepValue, state: 'done' };
       if (step === 'provision') delete steps[step].previousTokenRef;
       delete steps[step].error;
+      delete steps[step].errorEn;   // issue #1086 必修②：重跑成功后不残留上一轮的英文腿
       await saveStep(pool, row.fde_id, step, steps[step]);
     }
 
@@ -264,10 +287,14 @@ export async function runOnboardingOnce(pool, config, {
   } catch (err) {
     const failedStep = activeStep ?? currentStep(steps) ?? STEPS.at(-1);
     const message = failedStep === 'llm-binding' ? safeLlmBindingError(err) : String(err?.message ?? err);
-    const value = { ...steps[failedStep], state: 'failed', error: message };
+    // issue #1086 必修②（英文腿）：`err.en` 就在错误对象上（GitMintError / provisioner / ipam /
+    // portalloc 都已带），以前只存中文 ⇒ 管理台把 `last_error` 直接给英文管理员看。这里另存一份英文，
+    // `last_error` 与 `steps[step].error` 的取值仍一字不改（不改既有列/字段语义）。
+    const messageEn = failedStep === 'llm-binding' ? safeLlmBindingErrorEn(err) : String(err?.en ?? '');
+    const value = { ...steps[failedStep], state: 'failed', error: message, ...(messageEn ? { errorEn: messageEn } : {}) };
     await saveFailure(pool, row.fde_id, failedStep, value, message);
     log.warn?.(`[onboarding] failed fde=${row.fde_id} step=${failedStep}: ${message}`);
-    return { claimed: true, fdeId: row.fde_id, state: 'failed', step: failedStep, error: message };
+    return { claimed: true, fdeId: row.fde_id, state: 'failed', step: failedStep, error: message, ...(messageEn ? { errorEn: messageEn } : {}) };
   }
 }
 
@@ -296,6 +323,7 @@ export async function retryOnboarding(pool, fdeId) {
     if (failedStep) {
       steps[failedStep] = { ...steps[failedStep], state: 'pending' };
       delete steps[failedStep].error;
+      delete steps[failedStep].errorEn;   // issue #1086 必修②：重排后不残留旧英文腿
     }
     const updated = await client.query(
       `UPDATE fde_onboarding

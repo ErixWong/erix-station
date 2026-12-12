@@ -1666,6 +1666,42 @@ describe('AdminView · FDE 用户', () => {
     wrapper.unmount();
   });
 
+  // issue #1086 评审必修②：后端把失败原因存成**两条腿**（`error` = 中文原文，`errorEn` = 新增可选英文），
+  // 界面只在「选哪个字符串」这一层按当前 locale 选——**不是**用 errorEn 替掉 error，
+  // 也不新增任何 i18n 键（文案本身来自后端）。
+  it('开户/下线失败原因按 locale 选中英两条腿（两腿都在才切换）', async () => {
+    const users: AdminUser[] = [{
+      id: 'u-en', login: 'bob', display_name: 'Bob', role: 'fde', fde_name: 'bob-fde',
+      status: 'disabled', totp_enabled: false, last_login_at: null, last_activity_at: null,
+      onboarding: {
+        state: 'failed', step: 'provision',
+        error: 'gitea API 请求失败（HTTP 502）', errorEn: 'gitea API request failed (HTTP 502)',
+      },
+      offboarding: {
+        state: 'failed', step: 'delete-git-credential',
+        error: 'Git 凭据文件无法删除', errorEn: 'unable to delete the git credential file',
+        workspace_purge_after: null,
+      },
+    }];
+    const { wrapper } = await mountAdmin('/admin/users', (url, init) => {
+      if (url === '/api/admin/users' && !init?.method) return jsonResponse(200, { items: users });
+      return undefined;
+    });
+    await wrapper.get('[data-test="edit-user"]').trigger('click');
+    const panel = wrapper.get('[data-test="edit-panel-profile"]');
+    // 缺省 zh-CN：中文原文（渲染结果与改前逐字相同，英文不得漏进去）。
+    expect(panel.get('[data-test="profile-onboarding"]').text()).toContain('gitea API 请求失败（HTTP 502）');
+    expect(panel.get('[data-test="profile-offboarding"]').text()).toContain('Git 凭据文件无法删除');
+    expect(panel.text()).not.toContain('gitea API request failed');
+
+    setLocale('en');
+    await flushPromises();
+    expect(panel.get('[data-test="profile-onboarding"]').text()).toContain('gitea API request failed (HTTP 502)');
+    expect(panel.get('[data-test="profile-offboarding"]').text()).toContain('unable to delete the git credential file');
+    expect(panel.text()).not.toContain('Git 凭据文件无法删除');
+    wrapper.unmount();
+  });
+
   it('整体开户已完成但 LLM 绑定失败时仍显示错误并可重试', async () => {
     let users: AdminUser[] = [{
       id: 'u-llm', login: 'llm-user', display_name: 'LLM User', role: 'fde', fde_name: 'llm-user',

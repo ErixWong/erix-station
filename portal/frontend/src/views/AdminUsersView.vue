@@ -640,6 +640,18 @@ function formatMoment(value: string): string {
   return Number.isNaN(timestamp) ? value : new Date(timestamp).toLocaleString(locale.value);
 }
 
+/**
+ * issue #1086 评审必修②：开户/下线失败原因的**双语选择**。
+ * 后端存两条腿：`error` 是中文原文（既有字段，含义与取值一字未动），`errorEn` 是**新增可选**的英文。
+ * 判据是「两个字段都在 ⇒ 按当前 locale 选一条」，**不是**「用 errorEn 替掉 error」：
+ * `locale !== 'en'` 或 `errorEn` 缺失（旧数据、未带 `en` 的抛错）时，渲染结果与改前逐字相同。
+ * 文案本身来自后端 ⇒ 本层**不新增 i18n 键**，只在「选哪个字符串」这一层加逻辑。
+ */
+function workflowErrorText(workflow: { error?: string | null; errorEn?: string | null } | null | undefined): string {
+  if (locale.value === 'en' && workflow?.errorEn) return workflow.errorEn;
+  return workflow?.error ?? '';
+}
+
 /** issue #497：「最后活动」= 最近一次**用户输入**。空值措辞必须是「从未活动」。 */
 function formatLastActivity(value: string | null): string {
   // ⚠ 红线：`null` 走「从未活动」，**绝不**渲染成「今天」或空串——
@@ -1509,8 +1521,8 @@ onBeforeUnmount(() => {
         <section v-if="editUser?.onboarding" data-test="profile-onboarding" class="mt-4 grid gap-2 border-t border-black/10 pt-3 text-sm">
           <h4 class="font-semibold">{{ t('admin.fde.colOnboarding') }}</h4>
           <p>{{ t(`admin.fde.onboarding.${editUser.onboarding.state}`) }}</p>
-          <p v-if="editUser.onboarding.error" class="break-words text-red-700" :title="editUser.onboarding.error">
-            {{ editUser.onboarding.error }}
+          <p v-if="editUser.onboarding.error" class="break-words text-red-700" :title="workflowErrorText(editUser.onboarding)">
+            {{ workflowErrorText(editUser.onboarding) }}
           </p>
           <button
             v-if="editUser.onboarding.state === 'failed' && !editUser.offboarding"
@@ -1529,8 +1541,8 @@ onBeforeUnmount(() => {
           <p v-if="editUser.offboarding.workspace_purge_after">
             {{ t('admin.fde.workspacePurgeAfter', { date: formatLastLogin(editUser.offboarding.workspace_purge_after) }) }}
           </p>
-          <p v-if="editUser.offboarding.error" class="break-words text-red-700" :title="editUser.offboarding.error">
-            {{ editUser.offboarding.error }}
+          <p v-if="editUser.offboarding.error" class="break-words text-red-700" :title="workflowErrorText(editUser.offboarding)">
+            {{ workflowErrorText(editUser.offboarding) }}
           </p>
           <button
             v-if="editUser.offboarding.state === 'failed'"
