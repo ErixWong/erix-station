@@ -191,7 +191,7 @@ CREATE TABLE chat_sessions (
   user_id    uuid NOT NULL REFERENCES users (id),
   project_id uuid NOT NULL REFERENCES projects (id),
   title      text NOT NULL DEFAULT '',
-  model      text,                               -- legacy（issue #1081）：已退役，不读不写；会话 model 由读时派生自 fde_llm_bindings.main_model_name
+  model      text,                               -- 会话级模型覆盖；NULL = 平台默认
   status     text NOT NULL DEFAULT 'active'
              CHECK (status IN ('active', 'archived')),
   last_seq   bigint NOT NULL DEFAULT 0,          -- 事件/消息 seq 分配器：与 run_events、messages 同事务递增
