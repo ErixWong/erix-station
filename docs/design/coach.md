@@ -216,25 +216,25 @@ A lease left behind by a process crash expires naturally via the 5-minute TTL. *
 
 ---
 
-## 5. 判定
+## 5. The verdict
 
-### 5.1 证据包（上限 8 KiB，照 `macro-review.js:43` 的 `MAX_BRIEF_BYTES` 先例）
+### 5.1 The evidence bundle (cap 8 KiB, following the precedent of `MAX_BRIEF_BYTES` at `macro-review.js:43`)
 
-| 证据 | 来源 | 截断 / 取不到时 |
+| evidence | source | truncation / when unavailable |
 |---|---|---|
-| 会话标题 / cwd | `chat_sessions` | 原样；`cwd` 为 null ⇒ 直接记"无 git 证据" |
-| 最近 3 条**用户**轮 | `fetchUserTextTurns`（`portal/src/session-text.js:124`） | 各 500 字（按 §7.2 修正后已排除合成轮） |
-| 最后一条 assistant 正文 | `fetchRunAssistantText`（`:156`） | 4000 字 |
-| 最后 run 的 `termination.reason` / `ended_at` | `runs` | 原样 |
-| git 状态 | `getGitLight`（`portal/src/gitlight.js:377`） | light + 各仓库 dirty/untracked 计数 + `partial` 标记 |
-| 教练自己的历史 | `session_coach` | 今日已投 N 次 + 上次判定与建议（防判官每拍给同一句） |
+| session title / cwd | `chat_sessions` | as-is; `cwd` is null ⇒ record "no git evidence" directly |
+| the last 3 **user** turns | `fetchUserTextTurns` (`portal/src/session-text.js:124`) | 500 chars each (synthetic turns already excluded after the §7.2 fix) |
+| the last assistant body | `fetchRunAssistantText` (`:156`) | 4000 chars |
+| the last run's `termination.reason` / `ended_at` | `runs` | as-is |
+| git status | `getGitLight` (`portal/src/gitlight.js:377`) | light + per-repo dirty/untracked counts + the `partial` flag |
+| the coach's own history | `session_coach` | posted N times today + the last verdict and advice (so the judge does not give the same line every tick) |
 
-⚠ **`getGitLight` 会抛错，不会自己"降级成证据"**：它校验 `cwd`（非法 ⇒ `validation_failed`）、目录缺失 ⇒ `not_found`、
-缺 `userSpaceRoot`/`fdeName` ⇒ `internal`。**必须 try/catch 包住**，四种情形（`cwd` 为 null / 目录不在 / 无仓库 / 无 git 可执行）
-一律在证据包里写"无 git 证据"，并把 `gitlight` 的 `no_repo` / `covered_by_outer_repo` / `grey` / `partial` 原样透传给判官。
-**不许把"没查到"当成"干净"**。
+⚠ **`getGitLight` throws; it does not "downgrade itself into evidence"**: it validates `cwd` (invalid ⇒ `validation_failed`), missing directory ⇒ `not_found`,
+missing `userSpaceRoot`/`fdeName` ⇒ `internal`. **It must be wrapped in try/catch**; the four cases (`cwd` is null / the directory is not there / no repo / no git executable)
+all write "no git evidence" into the evidence bundle, and pass `gitlight`'s `no_repo` / `covered_by_outer_repo` / `grey` / `partial` through to the judge as-is.
+**Do not treat "not found" as "clean"**.
 
-判官用的模型 = 该 FDE 的**活绑定**（`resolveTitleLlmProvider`，`portal/src/title-llm.js:89`；无绑定返回 `null`），不另配模型。
+The model the judge uses = that FDE's **live binding** (`resolveTitleLlmProvider`, `portal/src/title-llm.js:89`; returns `null` when there is no binding); no separate model is configured.
 
 ### 5.2 提示词契约（判官提示词是本模块的一部分，不许外置成可配文本）
 
