@@ -290,43 +290,43 @@ writing to a persistent directory outside the package (`~/.erix/`, `/var/`, `/sr
 
 ### 6.1 The value-fetch channel: **the worker holds no token; agentd fetches on its behalf**
 
-事实（审计核实）：`runner/agentd.js:1089-1102` 的 `buildWorkerEnv` **删除** `ERIX_STATION_TOKEN`；
-per-container token 只属于 agentd。⇒ v1 的「worker 直调 `/api/internal/*`」**做不出来**。
+Fact (audit-verified): `buildWorkerEnv` in `runner/agentd.js:1089-1102` **removes** `ERIX_STATION_TOKEN`;
+the per-container token belongs to agentd alone. ⇒ v1's "worker calls `/api/internal/*` directly" is **not implementable**.
 
-v2 方案（新增 IPC，两条消息）：
+v2 plan (new IPC, two messages):
 
 ```js
 // worker → agentd
 MSG.MCP_CONFIG_REQUEST  { req_id, run_id }
-// agentd → worker（agentd 用自己 token 调 GET /api/internal/mcp/servers，只回本次 run 需要的数据）
-MSG.MCP_CONFIG_RESPONSE { req_id, ok, servers:[…含明文槽值…], missing:[{name,slots}] }
+// agentd → worker (agentd calls GET /api/internal/mcp/servers with its own token, returning only the data this run needs)
+MSG.MCP_CONFIG_RESPONSE { req_id, ok, servers:[…plaintext slot values…], missing:[{name,slots}] }
 
-// worker → agentd（元数据回填；agentd 代发 POST /api/internal/mcp/tools-cache）
+// worker → agentd (metadata backfill; agentd sends POST /api/internal/mcp/tools-cache on its behalf)
 MSG.MCP_TOOLS_CACHE     { req_id, slug, tools:[{name,description,inputSchema?}] }
 ```
 
-- 明文值**只经 IPC 内存传递**，agentd 不写盘、不写日志（脱敏规则见 §10.3）。
-- agentd 侧对 `MCP_CONFIG_REQUEST` 的实现要点：用 `ctx.config` 里的 token 发 HTTP；失败 ⇒
-  `{ok:false, error}`，worker 侧降级为「本次 run 无 MCP」（`MSG.LOG warn`），**不打死 run**。
-- 一次 run **只取一次**（run 启动时），不做热更新（改了市场配置 ⇒ 下一次 run 生效，与技能同口径）。
+- plaintext values travel **through IPC memory only**; agentd does not hit disk and does not write logs (redaction rules: see §10.3).
+- key points of the agentd-side implementation of `MCP_CONFIG_REQUEST`: send HTTP using the token in `ctx.config`; on failure ⇒
+  `{ok:false, error}`; the worker side degrades to "no MCP for this run" (`MSG.LOG warn`), **does not kill the run**.
+- fetched **only once per run** (at run start), no hot reload (changing the marketplace config ⇒ it takes effect on the next run, the same rule as skills).
 
-### 6.2 模块划分与签名
+### 6.2 Module layout and signatures
 
 ```
-runner/lib/mcp-client.js   传输层：stdio / http（握手、超时、会话、取消、close）
-runner/lib/mcp-tool.js     工具面：网关工具 + direct 工具展开 + 元数据索引 + hidden 拒绝
-runner/lib/mcp-servers.js  组装：读 ~/.erix/mcp.json + 经 IPC 取值 → 交给 pool
-runner/agentd.js           代理：MCP_CONFIG_REQUEST / MCP_TOOLS_CACHE + 进程组登记回收
-runner/worker.js           接线：装配、执行路由、run 收尾 closeAll、reviewOnly 排除
+runner/lib/mcp-client.js   transport layer: stdio / http (handshake, timeout, session, cancel, close)
+runner/lib/mcp-tool.js     tool surface: the gateway tool + direct tool expansion + metadata index + hidden rejection
+runner/lib/mcp-servers.js  assembly: read ~/.erix/mcp.json + fetch values via IPC → hand to pool
+runner/agentd.js           proxy: MCP_CONFIG_REQUEST / MCP_TOOLS_CACHE + process-group registration and reclamation
+runner/worker.js           wiring: assembly, execution routing, run-end closeAll, reviewOnly exclusion
 ```
 
 ```js
 // mcp-client.js
 export function createMcpClient({ server, resolved, log, spawnImpl, fetchImpl })
-// → { name, exposure, lifecycle, tools,                       // tools 来自 mcp.json 的缓存
+// → { name, exposure, lifecycle, tools,                       // tools come from the mcp.json cache
 //     listTools({signal}) → [{name,description,inputSchema}],
 //     callTool(tool, args, {signal}) → { text, isError, truncated, fullPath },
-//     status() → {state, error?}, close() → Promise<void> }   // 幂等
+//     status() → {state, error?}, close() → Promise<void> }   // idempotent
 
 export function createMcpPool({ servers, missing, log, spawnImpl, fetchImpl })
 // → { get(name), list(), directTools(), closeAll() }
@@ -334,10 +334,10 @@ export function createMcpPool({ servers, missing, log, spawnImpl, fetchImpl })
 // mcp-tool.js
 export function createMcpTool({ pool, log })
 // → { schemas: [MCP_GATEWAY_SCHEMA, ...directSchemas], executeTool(name, input, ctx) }
-//   ctx: { signal, runId }；direct 工具名形如 mcp__<server>__<tool>
+//   ctx: { signal, runId }; direct tool names look like mcp__<server>__<tool>
 ```
 
-### 6.3 网关工具 schema（固定，不随 server 数变化）
+### 6.3 The gateway tool schema (fixed, does not vary with the number of servers)
 
 ```jsonc
 { "name": "mcp",
