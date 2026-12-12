@@ -363,24 +363,24 @@ Transport: the IPC channel built into Node `child_process.fork` (JSON serializat
         │                            PUT state running ──▶ ┌──────────────┐
         │                                                  │ runs: running│  [agentd reports, portal persists to DB]
         │                                                  └──────┬───────┘
-        │            心跳 15s 续租（lease 回到 now+90s）            │  runToolLoop 执行
-        │            事件批量上报（seq 分配/落库/SSE）               │
+        │            heartbeat 15s renews the lease (lease back to now+90s)   │  runToolLoop executes
+        │            batched event reporting (seq alloc / DB / SSE)                │
         │                                                          ▼
-        │            POST /stop（用户） ──▶ cancel_requested_at ──▶ SSE stop_request / 心跳 stop_run_ids
-        │                                  （runs → cancelling）   │  [portal 负责标记；agentd 负责 abort]
+        │            POST /stop (user) ──▶ cancel_requested_at ──▶ SSE stop_request / heartbeat stop_run_ids
+        │                                  (runs → cancelling)     │  [portal marks the flag; agentd is responsible for abort]
         │                                                          ▼
-        │                            worker run_finished ──▶ PUT state（终态载荷）
+        │                            worker run_finished ──▶ PUT state (terminal payload)
         │                                                          ▼
         │                    ┌─────────────────────────────────────────────┐
-        └───────────────────▶│ runs: finished / failed（终态，不可再变）      │  [portal 负责收敛，同事务]
+        └───────────────────▶│ runs: finished / failed (terminal, cannot change again)  │  [portal converges, same transaction]
                              │  + run_queue → done/cancelled               │
-                             │  + messages 回写 assistant 行（final_text）   │
-                             │  + usage_ledger（source='erix'）             │
-                             │  + run 级端口释放（P2，model.md §2.2）        │
+                             │  + messages: write back the assistant row (final_text)  │
+                             │  + usage_ledger (source='erix')             │
+                             │  + run-level port release (P2, model.md §2.2)        │
                              └─────────────────────────────────────────────┘
 ```
 
-> 与 model.md §2.1 的关系：本文增加了**租约态（claimed）**这一 queue 层子状态（`runs.status` 不变，仍 `queued`）；「cancelling 的收敛者恒为 runner」（model.md §2.1）保持不变——容器死时由 portal 判死路径直接置 `failed`（`container_exited`）。
+> Relationship to model.md §2.1: this document adds the **lease state (claimed)**, a queue-layer sub-state (`runs.status` unchanged, still `queued`); "the converger of cancelling is always the runner" (model.md §2.1) stays unchanged — when the container dies, portal's death-judgement path sets `failed` directly (`container_exited`).
 
 ### 6.2 每一步的负责方
 
