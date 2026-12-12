@@ -77,6 +77,15 @@ BEGIN
   ) INTO has_col;
 
   IF has_col THEN
+    -- 挡住并发写入：计数与 DROP 之间不许有人提交新的非 NULL 值（否则预检形同虚设）。
+    --   为什么需要：`SELECT COUNT(*)` 只持有读锁，DO 块的语句原子性只保证「出错时整块回滚」，
+    --   **并不锁住计数结果**；滚动部署里还在跑的旧实例、或有人手工 UPDATE，一行非 NULL 值可能在
+    --   计数之后、`DROP COLUMN` 之前提交 ⇒ 仍被静默丢弃（预检数到 0，DROP 却带走刚提交的那行）。
+    --   锁级别选择：SHARE ROW EXCLUSIVE 与 INSERT/UPDATE/DELETE 互斥、但与纯 SELECT 兼容——
+    --   正好拦住写入者、又不挡住只读；表小（dev 库 205 行），一次 COUNT + 一次 DROP COLUMN 毫秒级，持锁窗口很短。
+    --   在 migrate.js 的单事务里，此锁会持有到 COMMIT（比裸跑 psql 的语句级持锁久一点），可接受——
+    --   迁移期本就该停写，被挡住会命中上面的 lock_timeout 变成可重试错误。
+    LOCK TABLE chat_sessions IN SHARE ROW EXCLUSIVE MODE;
     SELECT COUNT(*) INTO n FROM chat_sessions WHERE model IS NOT NULL;
     IF n > 0 THEN
       RAISE EXCEPTION '0055: chat_sessions.model 有 % 行非 NULL —— 删列会丢数据。请先人工确认这些值（导出/清空）后重跑迁移；迁移已中止，未做任何 DDL。', n
@@ -97,9 +106,20 @@ END $$;
 
 -- 重放证据（纯读）：runs.model 非空行数 + chat_sessions.model 是否已不存在（应为 false）。
 --   本块同样只查 information_schema、不碰 `chat_sessions.model` 这个列名 ⇒ 列被删后重放也不报错。
+--   但 `runs.model` 本块要直接引用（COUNT），若上一预检块因非 NULL 中止（runs.model 尚未加）⇒ 裸跑时会报
+--   `column "model" does not exist`，表现为第二条 ERROR，让人误以为出了两件事。故先查该列在否：
+--   不存在 ⇒ RAISE NOTICE 说明并 RETURN（只留预检那一条 ERROR），存在 ⇒ 照旧统计。
 DO $$
-DECLARE n bigint; still_has boolean;
+DECLARE n bigint; still_has boolean; has_run_model boolean;
 BEGIN
+  SELECT EXISTS (
+    SELECT 1 FROM information_schema.columns
+     WHERE table_schema = 'public' AND table_name = 'runs' AND column_name = 'model'
+  ) INTO has_run_model;
+  IF NOT has_run_model THEN
+    RAISE NOTICE '0055: runs.model 不存在（预检中止或尚未创建）⇒ 跳过证据统计';
+    RETURN;
+  END IF;
   SELECT COUNT(*) INTO n FROM runs WHERE model IS NOT NULL;
   SELECT EXISTS (
     SELECT 1 FROM information_schema.columns

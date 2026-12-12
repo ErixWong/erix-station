@@ -2180,10 +2180,25 @@ test('迁移 0055-runs-model：ADD runs.model + 删列前非 NULL 预检 + DROP 
   //    幂等：重放第二遍时列已被本迁移删掉 ⇒ `WHERE model IS NOT NULL` 会因「列不存在」直接报错，
   //    所以合并块与末尾证据块**两处都必须先查 information_schema.columns**（前者 SELECT EXISTS(... ) INTO has_col，后者 EXISTS 赋值 still_has）。
   const noComment = sql.replace(/^\s*--.*$/gm, '');
-  assert.equal((noComment.match(/information_schema/gi) || []).length, 2,
-    '合并预检块与重放证据块各查一次 information_schema（两处都得容忍「列已不存在」）');
+  //    修 2（第 4 轮）后共 3 处 information_schema：① 预检块判 chat_sessions.model 存在（INTO has_col）；
+  //    ② 证据块判 runs.model 是否存在（缺列 ⇒ 跳过统计，别再抛第二条 column does not exist 噪音）；③ 证据块判 chat_sessions.model 是否仍在（still_has）。
+  assert.equal((noComment.match(/information_schema/gi) || []).length, 3,
+    '预检块 1 处 + 证据块 2 处（runs.model 存在性 + chat_sessions.model 仍在性）共查 3 次 information_schema（三处都得容忍「列已不存在」）');
   assert.match(sql, /SELECT EXISTS \(\s*SELECT 1 FROM information_schema\.columns[\s\S]{0,240}?chat_sessions[\s\S]{0,120}?model[\s\S]{0,80}?\)\s*INTO has_col/i,
     '合并块必须先判列存在性并 SELECT INTO has_col（重放时列不存在 ⇒ 只跳过预检、只跑 ADD）');
+
+  // 修 1（第 4 轮，评审必改）：COUNT 与 DROP 之间的并发写窗口——必须**在计数之前**先拿与写入者互斥的表锁。
+  //   静态形状断言（兜底）：预检块内必须出现 `LOCK TABLE chat_sessions IN SHARE ROW EXCLUSIVE MODE`，且在 COUNT 之前。
+  //   （真并发阻塞在 migrate-fresh-db 里跑；删掉 LOCK 行 ⇒ 本条红 = 变异自证 #5 的静态兜底。）
+  assert.match(sql, /LOCK TABLE chat_sessions IN SHARE ROW EXCLUSIVE MODE/i,
+    '预检必须先 LOCK TABLE … SHARE ROW EXCLUSIVE（与 INSERT/UPDATE/DELETE 互斥、与读兼容，堵「计数之后、DROP 之前提交非 NULL」的窗口）');
+  assert.ok(sql.search(/LOCK TABLE chat_sessions IN SHARE ROW EXCLUSIVE MODE/i) < sql.search(/SELECT COUNT\(\*\) INTO n FROM chat_sessions/i),
+    'LOCK 必须在 COUNT 之前（先锁再数；否则数到的 0 不保证到 DROP 时还是 0）');
+  // 修 2（第 4 轮）：证据块必须先判 runs.model 是否存在，缺列 ⇒ 跳过统计（别招出预检之外的第二条 ERROR）。
+  assert.match(sql, /SELECT EXISTS \(\s*SELECT 1 FROM information_schema\.columns[\s\S]{0,240}?\bruns\b[\s\S]{0,120}?model[\s\S]{0,80}?\)\s*INTO has_run_model/i,
+    '证据块必须先判 runs.model 存在性并 SELECT INTO has_run_model');
+  assert.match(sql, /IF NOT has_run_model THEN[\s\S]{0,240}?RAISE NOTICE[\s\S]{0,160}?RETURN/is,
+    '证据块：runs.model 不存在 ⇒ RAISE NOTICE 说明并 RETURN（只留预检那一条 ERROR，消掉误导性第二条噪音）');
 
   // ★ 新形状核心：只有一个**执行 DDL 的** DO 块（预检+DDL 合块），另一块是只读重放证据（不含 ALTER）。
   const doBlocks = sql.match(/DO\s+\$\$[\s\S]*?END\s+\$\$\s*;/gi) || [];
