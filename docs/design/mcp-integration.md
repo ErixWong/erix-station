@@ -341,28 +341,28 @@ export function createMcpTool({ pool, log })
 
 ```jsonc
 { "name": "mcp",
-  "description": "调用平台配置的 MCP 服务器。list 看有哪些 server；search 找工具（用本地元数据缓存，server 没连也能搜）；call 调工具；status 看连接态。",
+  "description": "Call MCP servers configured on the platform. list shows which servers exist; search finds tools (uses the local metadata cache, searchable even when a server is not connected); call invokes a tool; status shows the connection state.",
   "inputSchema": { "type": "object",
     "properties": {
       "action": { "type": "string", "enum": ["list","search","call","status"] },
-      "server": { "type": "string", "description": "server 名（call 时必填）" },
-      "tool":   { "type": "string", "description": "工具名（call 时必填）" },
-      "args":   { "type": "object", "description": "工具参数，原样透传" },
-      "query":  { "type": "string", "description": "search 关键词" } },
+      "server": { "type": "string", "description": "server name (required for call)" },
+      "tool":   { "type": "string", "description": "tool name (required for call)" },
+      "args":   { "type": "object", "description": "tool arguments, passed through verbatim" },
+      "query":  { "type": "string", "description": "search keyword" } },
     "required": ["action"] } }
 ```
 
-| action | 行为 | 失败语义 |
+| action | behavior | failure semantics |
 |---|---|---|
-| `list` | 列 server：`name / exposure / status / 工具数`；对 `tools` 为空的 server **触发一次 `tools/list`**（懒启动）并回填 DB（§6.6） | 单 server 失败只影响该条 |
-| `search` | 在**本地缓存**（`mcp.json` 的 `tools`）上做不区分大小写子串匹配（server 名 + 工具名 + 描述）；返回 `server + tool + 一行描述`；`hidden` 永不出现 | 无命中 ⇒ 明说「无命中；若该 server 从未连过，先 `list` 触发发现」 |
-| `call` | **必须**给 `server` + `tool`；缓存里该 server 存在该工具才允许（防歧义与越权）；懒启动后 `tools/call` | `mcp_tool_unknown` / `mcp_tool_hidden` / `mcp_call_timeout` / `mcp_unreachable` / `mcp_frame_too_large` |
-| `status` | 每 server `{state, lastError, toolsCached}`，不触发连接 | — |
+| `list` | list servers: `name / exposure / status / tool count`; for a server whose `tools` is empty, **trigger one `tools/list`** (lazy start) and backfill the DB (§6.6) | a single server's failure affects only that entry |
+| `search` | do a case-insensitive substring match over the **local cache** (`mcp.json`'s `tools`) (server name + tool name + description); return `server + tool + a short description`; `hidden` never appears | no hit ⇒ state plainly "no hit; if that server has never been connected, run `list` first to trigger discovery" |
+| `call` | **must** give `server` + `tool`; allowed only if the cache has this tool for this server (prevents ambiguity and over-reach); lazy start then `tools/call` | `mcp_tool_unknown` / `mcp_tool_hidden` / `mcp_call_timeout` / `mcp_unreachable` / `mcp_frame_too_large` |
+| `status` | per server `{state, lastError, toolsCached}`, does not trigger a connection | — |
 
-**同名工具歧义**：不同 server 有同名工具时，`call` 必须带 `server`；只给 `tool` ⇒
-`mcp_tool_ambiguous`（`details.candidates`）。
+**Same-name tool ambiguity**: when different servers have tools with the same name, `call` must carry `server`; giving only `tool` ⇒
+`mcp_tool_ambiguous` (`details.candidates`).
 
-### 6.4 生命周期状态机（每 server）
+### 6.4 The lifecycle state machine (per server)
 
 ```
 idle ──list/call 需要元数据或调用──▶ starting ──握手成功──▶ ready
