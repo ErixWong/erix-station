@@ -977,7 +977,7 @@ FDE browser        portal                agentd               worker (inside exe
 
 | Entry point | `.env` inside the project directory | Notes |
 |---|---|---|
-| `readFile` / `searchText` / `tree` | **blocked** (returns the text result "read rejected by the host boundary: .env", zero bytes of content returned; `tree`/`searchText` leave only an exclusion ledger) | goes through the jail's `assertReadable` + the assembly-layer read predicate |
+| `readFile` / `searchText` / `tree` | **blocked** (returns the text result `错误：读取被宿主边界拒绝：.env` — verbatim program output, “read rejected by the host boundary: .env” — zero bytes of content returned; `tree`/`searchText` leave only an exclusion ledger) | goes through the jail's `assertReadable` + the assembly-layer read predicate |
 | `writeFile` / `edit` | **not blocked** | the legacy wording follows `assertReadable` verbatim: **it blocks reads, not writes** |
 | `shell` (`cat .env`) | **not blocked** | header comment of `lib/shell-tools.js`: "shell deliberately reaches beyond the worktree file cage — the container is the trust boundary (invariant 1)" |
 
@@ -1010,7 +1010,7 @@ and the result of `realpathWithMissing`) and compares each of them once. But **t
 now `:350`; the second audit recorded `:346` at the time, the line number has shifted because of annotations) hands the **same** `target` given by upstream in as both the lexical path and
 realpath result as well ⇒ only one spelling is being compared. Consequence: **without a jail**, the side of "an ordinary name pointing at a masked name" leaks (measured:
 `createStationFileTools({ cwd, maskedPaths: STATION_MASKED_PATHS })` with no jail supplied, `alias.txt -> .env` uses `readFile` to
-fetch `1: SECRET` directly; once the same assembly is given a jail it returns the host-boundary rejection instead. The reverse direction (`.env` itself turned into a symlink)
+fetch `1: SECRET` directly; once the same assembly is given a jail it returns `错误：…被宿主边界拒绝` — verbatim program output — instead. The reverse direction (`.env` itself turned into a symlink)
 does not degrade, and the path segment still looks like a secret. **Production does not take this path**: `runner/worker.js:559-560` feeds the list to both `createJail` and
 `createStationFileTools`, so both directions are caught inside the jail (cases: the two entries in `masked-paths.test.js`
 named "both symlink directions fail closed" and "cwd written as a symlink to a directory"). The homologous boundary already registered on the other side:
