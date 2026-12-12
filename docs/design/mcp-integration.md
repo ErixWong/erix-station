@@ -647,22 +647,22 @@ idle ──list/call needs metadata or a call──▶ starting ──handshake 
 - `agentd-mcp.test.js`: `MCP_CONFIG_REQUEST` goes through the token proxy (a fake fetch); on failure ⇒ degrade without killing the run;
   once `MCP_PROCESS` is registered, a watchdog kill also kills that pgid (**reverse**: without registration it is not killed).
 
-**前端**
-- `AdminMarketView.spec.ts`：kind=mcp 字段组；`reason` 缺失不发请求；slots 增删；`inject` 随 transport 锁定；
-  凭据面板只显示「已设置/未设置」+ **源码级断言不存在读值请求**。
-- `MarketView.spec.ts`：kind 徽标；`secrets_ready=false` ⇒ 启用禁用 + 文案；**无填值输入框（DOM 断言）**。
-- `localeParity.spec.ts`：新 key 双语成对。
+**frontend**
+- `AdminMarketView.spec.ts`: the kind=mcp field group; no request is sent when `reason` is missing; adding and removing slots; `inject` is locked to the transport;
+  the credential panel shows only "set/not set" + **a source-level assertion that no value-reading request exists**.
+- `MarketView.spec.ts`: the kind badge; `secrets_ready=false` ⇒ the enable button is disabled + the copy; **no value-input box (a DOM assertion)**.
+- `localeParity.spec.ts`: new keys come in pairs across the two languages.
 
-**真机 e2e（主 agent 亲自）**
-1. 起 **mock MCP server**（stdio node 脚本，暴露 `echo` + `delete_all` 两个工具，`ECHO_PREFIX` 从 env 读）；
-2. admin 发布 `kind='mcp'`（stdio + 槽 `ECHO_PREFIX`，`exposure=deferred`，reason=stateful）→ 设值 → 发布；
-3. `alice` 安装 + 启用 → `~/.erix/mcp.json` 出现该 server 且 **grep 不到槽值**；
-4. 会话里 `mcp list` → `search` → `call echo` ⇒ 返回 `PREFIX:hello`（证明注入生效）；
-5. `list` 触发元数据回填 ⇒ DB `manifest.tools_cache` 有值 ⇒ 下次物化 `mcp.json` 带 tools；
-6. 删槽值再启用 ⇒ 409；补齐后恢复；
-7. 把该条目改 `hidden` 重新发布 ⇒ 新 run 里 server 不出现、`call` 报 `mcp_tool_hidden`；
-8. 正常结束 + 点「停止」+ 造一次 watchdog kill 三条路径 ⇒ `pgrep -f mock-mcp` 均为 0；
-9. `direct` 档另建一个条目 ⇒ 工具面出现 `mcp__<server>__echo` 独立工具且可直接调。
+**e2e on a real deployment (the main agent does it personally)**
+1. start a **mock MCP server** (a stdio node script exposing the two tools `echo` + `delete_all`, `ECHO_PREFIX` is read from env);
+2. admin publishes `kind='mcp'` (stdio + the slot `ECHO_PREFIX`, `exposure=deferred`, reason=stateful) → set the value → publish;
+3. `alice` installs + enables → the server appears in `~/.erix/mcp.json` and **the slot value cannot be grepped**;
+4. in a session `mcp list` → `search` → `call echo` ⇒ returns `PREFIX:hello` (proving the injection works);
+5. `list` triggers the metadata backfill ⇒ the DB `manifest.tools_cache` has a value ⇒ the next materialized `mcp.json` carries tools;
+6. delete the slot value and enable again ⇒ 409; it recovers once filled in;
+7. change that entry to `hidden` and republish ⇒ the server does not appear in a new run and `call` reports `mcp_tool_hidden`;
+8. the three paths: normal end + clicking "stop" + engineering one watchdog kill ⇒ `pgrep -f mock-mcp` is 0 in all of them;
+9. create another entry in the `direct` tier ⇒ the tool surface shows the independent tool `mcp__<server>__echo` and it can be called directly.
 
 ---
 
