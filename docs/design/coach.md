@@ -337,20 +337,20 @@ When `{advice}` is empty the whole line degrades to `判定：还有未完成项
 
 ---
 
-## 7. 读侧副作用与修正（**评审重点**）
+## 7. Read-side side effects and fixes (**review focus**)
 
-督促是"平台替用户说的话"，它会在四处被读成"用户说的话"。四处都必须处理，否则教练会污染别人的账。
+The nudge is "the platform speaking on the user's behalf", and it is read as "what the user said" in four places. All four places must be handled, or the coach will pollute someone else's ledger.
 
-### 7.1 `users.last_activity_at`（issue #497）
+### 7.1 `users.last_activity_at` (issue #497)
 
-`postMessage` 无条件写它（`portal/src/sessions.js:963-973`），而它的语义是"用户**按下发送那一刻**"
-（全仓只有 `postMessage` 与 `enqueueQueuedInput`（`portal/src/queued-inputs.js:157`）两个写入点）。
+`postMessage` writes it unconditionally (`portal/src/sessions.js:963-973`), while its meaning is "the very moment the user **presses send**"
+(only `postMessage` and `enqueueQueuedInput` (`portal/src/queued-inputs.js:157`) are the two write points in the whole repo).
 
-⇒ **给那条 UPDATE 加守卫**：`triggerKind !== 'synthetic'` 才写。判据：一条 coach 督促后 `last_activity_at` 不变（单测钉死）。
+⇒ **Add a guard to that UPDATE**: write only when `triggerKind !== 'synthetic'`. The criterion: after one coach nudge, `last_activity_at` stays unchanged (pinned by a unit test).
 
-⚠ 这条守卫同时修正一个**现状 bug**：`scheduled-task` 宏起的 run（`macro-scheduled.js:201`）与宏审查 run
-（`macro-dispatcher.js:287-289`）也走 `triggerKind='synthetic'`，今天同样把"平台起的任务"记成了"用户活跃"。
-修的时候给这三条调用方各补一条用例。
+⚠ This guard also fixes a **present bug**: the run started by the `scheduled-task` macro (`macro-scheduled.js:201`) and the macro review run
+(`macro-dispatcher.js:287-289`) also go through `triggerKind='synthetic'`; today they likewise record "tasks started by the platform" as "user active".
+When fixing, add one test case for each of these three callers.
 
 ### 7.2 会话标题素材（两处，不是一处）
 
