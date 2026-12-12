@@ -1386,26 +1386,26 @@ This table originally read "`transcript_rounds.messages` (a single run can reach
 
 ---
 
-## 6. ⚠️ 待决策者确认汇总（本文与 schema.sql 出现的全部标注）
+## 6. ⚠️ Summary of items pending decision-maker confirmation (every such marker appearing in this document and in schema.sql)
 
-| # | 事项 | 当前倾向（principles §4） | 影响 |
+| # | Item | Current lean (principles §4) | Impact |
 |---|---|---|---|
-| 1 | Q1/Q4：`usage_ledger` 粒度与 `cost` 口径 | Q1→(b) 自建 LiteLLM 不写代理；Q4→(a) 每 FDE 一把 key + 项目标签 | §5；`runs.cost` / `usage_ledger.cost` P1 可空 |
-| 2 | Q5 端口分级：先只做项目级 | 倾向 (b) 起步 | `port_allocations.scope/run_id` 字段先行保留（§1.9） |
-| 3 | `run_queue` 表：pull 模型为终态，push 仅作 P2 优化后置（⚠️ 待决策者确认，不作默认契约） | 规格 §10.3 旧描述「单机可先 push」已不再作为默认 | §1.16（表先行落地，push 模式不启用） |
-| 4 | `port_allocations` `allocated → active` 触发条件 | ✅ 已定稿：首次 forward-auth 放行（幂等升级，重建不回落，规格 §8.6） | §2.2 |
-| 5 | 三表「不混」的 DB 角色分离（GRANT 强制） | ✅ 已落地：`station_platform`（DDL）/`station_portal`（DML）已入 schema.sql §0（幂等创建）+ schema.sql §10（最小 DML GRANT）；`bootstrap.sql` 作附加初始化（A6） | §3-4 |
-| ~~6~~ ✅ 已定稿（D2'）：纯 DB 无 file 副本，该建议作废（规格 §9.3 已改写） | 规格已改写 | §1.11（代价说明） |
-| 7 | `tool_outputs` 阈值（bytes） | 未定（建议如 4KB/8KB） | §1.19；决定「事件里放 digest、全文落表」的边界 |
-| 8 | `route_outbox` 聚合类型枚举（`port_allocation`/`llm_binding`/…） | 实现时定全量清单 | §1.18；reconciler debounce/SLO 已定（topology.md §8），枚举待补 |
-| 9 | `fde_networks` 复用前「腾行」的精确做法 | `DELETE` 已释放行 vs 保留并改 `subnet`；历史由 `audit_log` 承载 | §1.17（`UNIQUE(subnet)` 全局唯一所致） |
-| 10 | 崩溃恢复方案：**方案 A（新 run + `resume_from_run_id`，不自动 resume）** vs **方案 B（同 run_id re-claim，倾向）** | 倾向 B（principles §3 + 现有 claim/lease/resume 机制；checkpoint/transcript 单行-per-run 天然同 run_id） | §2.8；影响 checkpoint 查询契约、审计/UI（runner-integration §6.5） |
-| 11 | `client_event_id` 是否含 attempt 前缀（`run_id:attempt:计数`） | 含（re-claim 后计数归零不碰撞） | §1.12；portal.md §9.4 已同步 |
-| 12 | `run_end` 事件唯一产生方：worker 经 U3 vs portal 由 U2 合成 | portal 由 U2 合成（单事务，无事件/终态排序间隙） | §1.12/§2.1；portal.md §5.3 已同步 |
-| 13 | checkpoint 单调性：`revision` CAS（旧快照拒绝） | ~~采用（快照表 `revision` 已落 DDL）~~ ⇒ **已撤销**：表随 #640 由 `0041` DROP，单调性改由 `transcript_rounds.append_seq`（0016）承担 | §1.11（历史）；portal.md §9.8（已标退役） |
-| 14 | 心跳 U4 逐 run 携带 `claim_token` + 部分失败响应 | 采用 | §1.16；portal.md §9.5 已同步 |
-| 15 | spool 契约（路径/配额/写满/删除） | 见 runner-integration §7.5（参数 ⚠️） | 不入库（非真相）；§1.12 |
-| 16 | `max_attempts` 默认值与耗尽终态 | 默认 3；耗尽 → `failed(max_attempts_exceeded)` | §1.16/§2.8（已落 DDL） |
-| 17 | materializer outbox 复用 `route_outbox` vs 新增表 | ✅ 新增 `materialize_outbox` + `materialize_revisions`（A7，避免与路由 reconciler 争抢） | §1.22；user-space.md §7.1 |
-| 18 | `checkpoint_failed` 是否自动 re-claim | 不自动 re-claim（终态，人工重发；A3 定稿） | §2.9；portal.md §6.2 需同步提示口径 |
-| 19 | ⚠️ `system_metrics` / `system_metrics_disks` 用 `sampled_at`（`timestamptz`）当主键，**偏离 §3.4「主键一律 `VARCHAR(32)`」**（issue #650，migration 0044） | 保留偏离（自然键 = 采样时刻，天然幂等；`newId()` 只是每行 32 字节死重；理由全文见 §1.34）；若要回到规范是一次 additive 迁移 | §1.34–§1.35；`deploy/migrations/0044-system-metrics.sql` 头注同步标注 |
+| 1 | Q1/Q4: `usage_ledger` granularity and the `cost` rule | Q1→(b) self-host LiteLLM, do not write a proxy; Q4→(a) one key per FDE + project tag | §5; `runs.cost` / `usage_ledger.cost` nullable in P1 |
+| 2 | Q5 port tiering: project level only to start | lean to start with (b) | the `port_allocations.scope/run_id` fields are kept up front (§1.9) |
+| 3 | `run_queue` table: the pull model is the end state, push is only a deferred P2 optimisation (⚠️ pending decision-maker confirmation, not the default contract) | the old spec §10.3 wording "a single machine may push first" is no longer the default | §1.16 (the table lands first, push mode not enabled) |
+| 4 | `port_allocations` `allocated → active` trigger condition | ✅ decided: the first forward-auth pass-through (idempotent upgrade, a rebuild does not fall back, spec §8.6) | §2.2 |
+| 5 | DB role separation keeping the three tables "unmixed" (enforced via GRANT) | ✅ landed: `station_platform` (DDL) / `station_portal` (DML) are in schema.sql §0 (idempotent creation) + schema.sql §10 (minimal DML GRANT); `bootstrap.sql` serves as additional initialisation (A6) | §3-4 |
+| ~~6~~ ✅ decided (D2'): pure DB with no file copy, that proposal is void (spec §9.3 has been rewritten) | the spec has been rewritten | §1.11 (cost explanation) |
+| 7 | the `tool_outputs` threshold (bytes) | undecided (suggest e.g. 4KB/8KB) | §1.19; it decides the boundary of "put a digest in the event, keep the full text in the table" |
+| 8 | the `route_outbox` aggregate-type enum (`port_allocation`/`llm_binding`/…) | the full list is fixed at implementation time | §1.18; the reconciler debounce/SLO is settled (topology.md §8), the enum still needs filling in |
+| 9 | the exact way to "free the row" before reusing `fde_networks` | `DELETE` the released rows vs keep them and change `subnet`; history is carried by `audit_log` | §1.17 (because `UNIQUE(subnet)` is globally unique) |
+| 10 | crash-recovery plan: **plan A (new run + `resume_from_run_id`, no automatic resume)** vs **plan B (re-claim under the same run_id, the lean)** | lean B (principles §3 + the existing claim/lease/resume mechanism; checkpoint/transcript being one row per run is naturally the same run_id) | §2.8; affects the checkpoint query contract, audit/UI (runner-integration §6.5) |
+| 11 | whether `client_event_id` includes an attempt prefix (`run_id:attempt:count`) | it does (after a re-claim the counter resets to zero, so no collision) | §1.12; portal.md §9.4 kept in sync |
+| 12 | the sole producer of the `run_end` event: worker via U3 vs portal synthesising it from U2 | portal synthesises it from U2 (single transaction, no event/terminal-state ordering gap) | §1.12/§2.1; portal.md §5.3 kept in sync |
+| 13 | checkpoint monotonicity: `revision` CAS (stale snapshots rejected) | ~~adopted (the snapshot table's `revision` had landed in the DDL)~~ ⇒ **withdrawn**: the table was DROPped by `0041` along with #640, monotonicity is now carried by `transcript_rounds.append_seq` (0016) | §1.11 (history); portal.md §9.8 (marked retired) |
+| 14 | heartbeat U4 carries `claim_token` per run + a partial-failure response | adopted | §1.16; portal.md §9.5 kept in sync |
+| 15 | the spool contract (path / quota / full / deletion) | see runner-integration §7.5 (parameters ⚠️) | not persisted to the DB (not truth); §1.12 |
+| 16 | the `max_attempts` default and the terminal state when exhausted | default 3; exhausted → `failed(max_attempts_exceeded)` | §1.16/§2.8 (already in the DDL) |
+| 17 | materializer outbox: reuse `route_outbox` vs a new table | ✅ new `materialize_outbox` + `materialize_revisions` (A7, to avoid contending with the routing reconciler) | §1.22; user-space.md §7.1 |
+| 18 | whether `checkpoint_failed` triggers an automatic re-claim | no automatic re-claim (terminal state, manual re-dispatch; A3 decided) | §2.9; portal.md §6.2 needs a matching wording |
+| 19 | ⚠️ `system_metrics` / `system_metrics_disks` use `sampled_at` (`timestamptz`) as the primary key, **deviating from §3.4 "primary keys are uniformly `VARCHAR(32)`"** (issue #650, migration 0044) | the deviation is kept (the natural key = the sampling instant, idempotent by nature; `newId()` would just be 32 bytes of dead weight per row; full reasoning in §1.34); going back to the convention would be one additive migration | §1.34–§1.35; the header comment of `deploy/migrations/0044-system-metrics.sql` is annotated in sync |
