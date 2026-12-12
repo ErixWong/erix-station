@@ -490,7 +490,7 @@ COACH_VERDICT: DONE|CONTINUE|BLOCKED
 
 `zh-CN.ts` / `en.ts` **成对**新增（`portal/frontend/src/i18n/localeParity.spec.ts` 会红）：
 `coach.chip.*`、`coach.panel.*`、`coach.state.*`、`coach.reason.*`、`notification.coach.*`。
-状态词与原因词**用状态词不用告警词**（照 D9 的措辞纪律）：`已完成 / 卡住了 / 你按了停止 / 判定不可用 / 已归档`，
+状态词与原因词**用状态词不用告警词**（照 D9 的措辞纪律）：`已完成 / 卡住了 / 你按了停止 / 判定不可用 / 已归档`（程序真发文案，逐字见 zh-CN.ts:2448-2453 与 en.ts:2469-2474），
 不用"异常""失败"。
 
 ---
