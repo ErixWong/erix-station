@@ -692,30 +692,30 @@ Over the limit ⇒ `429 rate_limited` + `Retry-After`. The two verification gate
   - The other reclamation paths are unchanged: a user being `disabled` revokes **all** of that user's active grants (§2.9.3, including proxy-signed ones),
     an allocation being `released` revokes every active on that allocation (§2.8); this logout path is a narrow one **by lineage**.
 
-### 2.5 session cookie 属性
+### 2.5 Session cookie attributes
 
-**P1 本地登录下发的是 host-only 会话 cookie**——只对 `station.<BASE_DOMAIN>` 发送，**绝不覆盖预览泛域名**（issue #6：旧设计用父域 `Domain=.erix.vip` 会让预览域名也收到 portal 会话 cookie，属安全缺陷，已作废）。
+**What P1 local login issues is a host-only session cookie** —— it is sent only to `station.<BASE_DOMAIN>` and **never covers the preview wildcard domain** (issue #6: the old design used the parent domain `Domain=.erix.vip`, which let the preview domains receive the portal session cookie too; that was a security defect and has been retired).
 
-| 属性 | 取值（生产 / HTTPS） | 理由 / 来源 |
+| Attribute | Value (production / HTTPS) | Rationale / source |
 |---|---|---|
-| 名称 | `__Host-fde_session` | `__Host-` 前缀强制浏览器要求 cookie 具备 `Secure` + `Path=/` + 无 `Domain`（host-only），防止子域继承与覆盖 |
-| `Domain` | **不设**（host-only） | 只发往 `station.<BASE_DOMAIN>`；预览 host 与任意子域都不会收到（issue #6） |
-| `Path` | `/` | `__Host-` 前缀要求 |
-| `HttpOnly` | 是 | 防 XSS 窃取 |
-| `Secure` | 是 | `__Host-` 前缀要求；生产/自签 HTTPS 恒为 `Secure` |
-| `SameSite` | `Lax` | 门户为顶级站点，`Lax` 覆盖顶级导航与同站子资源；**预览访问不再依赖本 cookie**（见 §2.8：预览走一次性 ticket + host-only 预览 cookie），故不再受 iframe 约束，也不得再以「预览需要」为由放宽为父域 cookie。**注（#234）：`Lax` 不是本站唯一的跨站防线**，服务端另有一道 Origin / `Sec-Fetch-Site` 同源校验（§2.11），两者叠加才构成完整防线；cookie 属性本身本单未改。**注 2（#234 返修）：`SameSite` 与 `Sec-Fetch-Site` 判的都是注册域**，而 portal 与预览 host 同坐 `erix.vip` ⇒ 预览 host 的写请求**会带上本 cookie**（Lax 不挡同站）且 SFS 只报 `same-site`，因此 §2.11 的判据 b **不得因 `same-site` 直接放行**（否则本站最现实的 CSRF 形状会绕过防线）|
-| `Max-Age` | 7 天，滚动续期（每次活跃请求刷新服务端 `expires_at` 并重发 cookie） | 与 `login_sessions.expires_at` 对应 |
+| Name | `__Host-fde_session` | the `__Host-` prefix forces the browser to require `Secure` + `Path=/` + no `Domain` (host-only), preventing subdomain inheritance and overriding |
+| `Domain` | **not set** (host-only) | sent only to `station.<BASE_DOMAIN>`; neither the preview host nor any subdomain receives it (issue #6) |
+| `Path` | `/` | required by the `__Host-` prefix |
+| `HttpOnly` | yes | prevents theft by XSS |
+| `Secure` | yes | required by the `__Host-` prefix; production / self-signed HTTPS is always `Secure` |
+| `SameSite` | `Lax` | the portal is a top-level site, and `Lax` covers top-level navigation and same-site subresources; **preview access no longer depends on this cookie** (see §2.8: the preview path uses a one-off ticket + a host-only preview cookie), so it is no longer constrained by iframes, and the cookie must not be relaxed into a parent-domain cookie on the grounds that "the preview needs it" either. **Note (#234): `Lax` is not this site's only cross-site defense line**, the server side has one further same-origin check on Origin / `Sec-Fetch-Site` (§2.11), and only the two stacked together make up the complete defense line; the cookie attributes themselves are not changed by this ticket. **Note 2 (#234 rework): both `SameSite` and `Sec-Fetch-Site` judge by the registrable domain**, and the portal and the preview host both sit on `erix.vip` ⇒ a write request from the preview host **does carry this cookie** (Lax does not block same-site) and SFS only reports `same-site`, so criterion b of §2.11 **must not let it through directly because of `same-site`** (otherwise the most realistic CSRF shape on this site would bypass the defense line)|
+| `Max-Age` | 7 days, rolling refresh (every active request refreshes the server-side `expires_at` and re-sends the cookie) | corresponds to `login_sessions.expires_at` |
 
-cookie 值为**不透明会话令牌**（无 `sub`/无结构）：服务端只存 `login_sessions.token_hash`（如 `sha256(token)`），可单条吊销——offboarding「失效登录会话」依赖此性质（规格 §7.3）。**任何代码都不得把 cookie 值当作带字段的对象解析**（旧 `cookie.sub` 口径作废，见 §2.7）。
+The cookie value is an **opaque session token** (no `sub`, no structure): the server side stores only `login_sessions.token_hash` (e.g. `sha256(token)`), so a single row can be revoked —— offboarding's "invalidate login sessions" depends on this property (spec §7.3). **No code may parse the cookie value as an object with fields** (the old `cookie.sub` in the terms of is retired, see §2.7).
 
-**开发期 `Secure` 处理**（对应审计矛盾清单第 9 条：env.md §0 允许 HTTP/自签 HTTPS 直联，而 cookie 固定 `Secure=true`）：
+**Dev-time `Secure` handling** (corresponding to item 9 of the audit contradiction list: env.md §0 allows direct HTTP / self-signed HTTPS access, while the cookie is fixed at `Secure=true`):
 
-| 开发形态 | cookie 名称 | `Secure` | 说明 |
+| Dev shape | cookie name | `Secure` | Notes |
 |---|---|---|---|
-| 自签 HTTPS（`https://station.localhost:…` 或自签根） | `__Host-fde_session`（不变） | 是 | 走 HTTPS 时 `Secure` 照常生效，仅需浏览器信任自签/内部 CA（env §2）；**无需改 cookie** |
-| 纯 HTTP（`http://station.localhost:8090`） | `fde_session_dev`（去 `__Host-` 前缀） | **否** | `__Host-` 前缀在无 `Secure` 时会被浏览器**拒绝**，故 HTTP 联调必须切到无前缀名称并关 `Secure`；由 portal 配置项 `COOKIE_PROFILE`（`prod` \| `dev-http`）切换，`dev-http` **仅限本机联调、禁止进入部署配置**（否则破坏 host-only/secure 不变式） |
+| Self-signed HTTPS (`https://station.localhost:…` or a self-signed root) | `__Host-fde_session` (unchanged) | yes | over HTTPS `Secure` takes effect as usual, the browser only needs to trust the self-signed / internal CA (env §2); **no cookie change needed** |
+| Plain HTTP (`http://station.localhost:8090`) | `fde_session_dev` (drops the `__Host-` prefix) | **no** | the `__Host-` prefix is **rejected** by the browser when `Secure` is absent, so HTTP joint debugging must switch to the unprefixed name and turn `Secure` off; it is switched by the portal config item `COOKIE_PROFILE` (`prod` \| `dev-http`), and `dev-http` is **for local joint debugging only, forbidden from entering deployment configuration** (otherwise it breaks the host-only/secure invariant) |
 
-> env.md 已落地（env §10 deploy 变量）：单一 `COOKIE_PROFILE=prod|dev-http`（`prod` → `__Host-fde_session` + `Secure=true`；`dev-http` → `fde_session_dev` + `Secure=false`，**仅限本机 HTTP 联调、禁止进部署配置**）。生产必须恒为 `__Host-fde_session` + `Secure=true`。
+> env.md has landed (env §10 deploy variables): a single `COOKIE_PROFILE=prod|dev-http` (`prod` → `__Host-fde_session` + `Secure=true`; `dev-http` → `fde_session_dev` + `Secure=false`, **local HTTP joint debugging only, forbidden from entering deployment configuration**). Production must always be `__Host-fde_session` + `Secure=true`.
 
 ### 2.6 `GET /api/me`
 
