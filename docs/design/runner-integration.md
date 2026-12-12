@@ -626,18 +626,18 @@ Reason for choosing (b): the U2 terminal-state payload already carries `terminat
 
 ### 8.2 端到端延迟预算表（首字符到达眼球）
 
-| 段 | 预算 | 依据 |
+| Segment | Budget | Basis |
 |---|---|---|
-| 引擎 `onDelta` → worker 队列 | <1ms | 同进程函数调用（`src/loop.js:610` 回调） |
-| worker → agentd（IPC） | 1–2ms | fork 通道，本机 |
-| agentd 批量窗口 | 0–250ms | §7.2（平均 ~125ms） |
-| agentd → portal POST | 2–10ms | 同宿主机（经 Traefik host:443 回环到 portal 回环 `127.0.0.1:8080`） |
-| portal 落库 + 广播 | 2–10ms | 单事务 + EventEmitter |
-| SSE → 浏览器 | 5–50ms | 内网/VPN |
-| **服务端小计** | **≈140–320ms（p50 ≈ 150ms）** | — |
-| 前端动画 | 20–30ms/字，队列自适应加速 | 视觉层，不阻塞后续批次渲染 |
+| engine `onDelta` → worker queue | <1ms | in-process function call (the `src/loop.js:610` callback) |
+| worker → agentd (IPC) | 1–2ms | fork channel, same host |
+| agentd batching window | 0–250ms | §7.2 (average ~125ms) |
+| agentd → portal POST | 2–10ms | same host (loops back via Traefik host:443 to the portal loopback `127.0.0.1:8080`) |
+| portal persist + broadcast | 2–10ms | single transaction + EventEmitter |
+| SSE → browser | 5–50ms | intranet / VPN |
+| **server subtotal** | **≈140–320ms (p50 ≈ 150ms)** | — |
+| frontend animation | 20–30ms/char, queue-adaptive speed-up | visual layer, does not block rendering of later batches |
 
-> 对照「直推逐字」方案：首字符快 ~120ms，但 SSE 消息量 ×50（每字一条），DB 写放大同倍。**批量 + 本地动画是以 ~120ms 不可感知延迟换一个数量级的负载**，取舍成立 ⚠️。
+> Compared with the "push every character directly" option: the first character is ~120ms faster, but SSE message volume is ×50 (one message per character), and DB write amplification scales by the same factor. **Batching + local animation trades ~120ms of imperceptible latency for an order of magnitude of load**; the trade-off holds ⚠️.
 
 ---
 
