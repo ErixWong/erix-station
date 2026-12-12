@@ -438,21 +438,21 @@ Three hard criteria:
 2. **No new token type is invented**: this `pending_token` can be consumed by **both** §2.3 (`/login/totp`) and §2.3a (`/login/email-code`). Whichever succeeds first establishes the session; `login_pending` is single-use, so after success the other path expires naturally (calling it again ⇒ `401 pending_expired`).
 3. The audit can tell which path was taken: TOTP succeeds ⇒ `method='totp'`; the email code succeeds and **the account has TOTP** ⇒ `method='email_code_alt'`; the email code succeeds with no TOTP (the ④ branch) ⇒ `method='email_code'` (the enum at the end of §2.2). **Lazy send adds no audit action at all**: step one has tried nothing, so it **writes no** send audit (writing a failure audit is a false entry); `auth.email_code_sent` / `auth.email_code_failed` are now produced by §2.3a and §2.3b (the audit table at the end of §2.3a).
 
-| 字段 | 说明 |
+| Field | Description |
 |---|---|
-| `password_change_required`（#255，工单 `feat-261013-03`，纯 additive）| `true` ⇒ 本次下发的会话是**受限会话**（`users.must_change_password=true`：口令由管理员开户/重置时代设，还没经过本人之手），除 §2.11a 放行清单外的 `/api/*` 一律 `403 password_change_required`（§1.2）。**前端应在拿到 cookie 的那一刻就把用户弹到改密屏**，而不是先碰一个 403 再猜。`false` 也必须**出现**（恒为布尔，不靠缺省省掉）。两个**发会话**的分支都有（本分支与 §2.3 第二步）；`totp_required` 中间响应与所有失败响应（401）**都不带**——还没会话的人谈不上受限，发了反而泄露「这个账号欠一次改密」 |
+| `password_change_required` (#255, ticket `feat-261013-03`, purely additive) | `true` ⇒ the session issued this time is a **restricted session** (`users.must_change_password=true`: the passphrase was set on the user's behalf when the admin opened or reset the account, and has never passed through the person's own hands), and every `/api/*` outside the §2.11a allow-list gets `403 password_change_required` (§1.2). **The frontend should bounce the user to the change-password screen the moment it gets the cookie**, rather than hitting a 403 first and then guessing. `false` must also **appear** (always a boolean, do not skip it by relying on a default). Both branches that **issue a session** carry it (this branch and the step two of §2.3); the `totp_required` intermediate response and all failure responses (401) **do not carry it at all** —— a person who has no session yet cannot be called restricted, and sending it would instead leak "this account owes one password change" |
 
-请求约束（S3）：`Content-Type` 必须为 `application/json`（否则 `400 validation_failed`）；`login` ≤ 128、`password` ≤ 256 字符（否则 `400 validation_failed`）；请求体超过上限（默认 64KiB，`Content-Length` 或流式字节）→ `413 payload_too_large`（标准错误信封）。`login` 匹配**大小写无关**（`ERIC` / `Eric` 均命中 `eric`，#1011）：归一化在 SQL 侧 `lower(login) = lower($1)` 完成，库里**保留输入的原始大小写**（显示保真，不在写侧小写化入库）。
+Request constraints (S3): `Content-Type` must be `application/json` (otherwise `400 validation_failed`); `login` ≤ 128 and `password` ≤ 256 characters (otherwise `400 validation_failed`); a request body over the cap (default 64KiB, `Content-Length` or streamed bytes) → `413 payload_too_large` (the standard error envelope). `login` matching is **case-insensitive** (`ERIC` / `Eric` both hit `eric`, #1011): the normalization is done on the SQL side by `lower(login) = lower($1)`, and the database **keeps the original case of the input** (display fidelity; do not lowercase on the write side when storing).
 
-错误：
+Errors:
 
-| HTTP | code | 场景 |
+| HTTP | code | Scenario |
 |---|---|---|
-| 401 | `invalid_credentials` | 用户名或口令错误（**不区分是哪种**，防用户枚举） |
-| 409 | `email_not_registered` | 口令正确、未注册 TOTP、邮件通道启用，但该账号**没有邮箱**（§1.2 / §2.2 选择规则第⑤分支）。**不会退回纯口令** |
-| 429 | `rate_limited` | 同一 login / IP 连续失败触发限流；响应带 `Retry-After` 头（秒） |
-| 503 | `email_send_failed` | 第④分支发信失败（SMTP 超时/拒绝/配置读不到）。`retryable: true`，`error.details` = `{pending_token, expires_in, email_hint, email_code_ttl_seconds}`（第一次响应就失败，客户端还没拿到过令牌，不带它就无法「点重试」；`email_code_ttl_seconds` 让收下令牌直接进第二步的客户端仍能写出有效期）；`pending_token` 不作废，且**库里没有码行** ⇒ 立刻调 §2.3b 重发即可（不受 60s 冷却约束）。⚠ **#449 二选一（① 分支）不适用**：那里发信失败不是错，只降级成仅 TOTP（`200`）|
-| 503 | `email_channel_unavailable` | 第④分支：`mail_otp_enabled` 开着但邮件通道整体不可用（未配置 / 急停 / 读不出）。**绝不静默降级到口令**（否则用户以为过了第二因素，其实只过了口令）。同样**不适用于 ① 分支**（那里降级成仅 TOTP，不报错）|
+| 401 | `invalid_credentials` | wrong login name or passphrase (**no distinction between the two**, prevents user enumeration) |
+| 409 | `email_not_registered` | the passphrase is correct, TOTP not enrolled, the email channel enabled, but the account **has no email on record** (§1.2 / the ⑤ branch of the §2.2 selection rule). **It does not fall back to the passphrase alone** |
+| 429 | `rate_limited` | consecutive failures for the same login / IP trigger the rate limit; the response carries the `Retry-After` header (seconds) |
+| 503 | `email_send_failed` | the ④ branch fails to send (SMTP timeout / rejected / the config cannot be read). `retryable: true`, `error.details` = `{pending_token, expires_in, email_hint, email_code_ttl_seconds}` (the very first response already fails and the client has never been given the token, so without it there is no way to "click retry"; `email_code_ttl_seconds` lets a client that received the token and went straight into step two still write out the validity period); `pending_token` is not invalidated, and **the database has no code row** ⇒ calling §2.3b to resend right away works (not bound by the 60s cooldown). ⚠ **#449 pick one of two (the ① branch) does not apply here**: there a failed send is not an error, it only degrades to TOTP only (`200`) |
+| 503 | `email_channel_unavailable` | the ④ branch: `mail_otp_enabled` is on but the email channel as a whole is unavailable (not configured / kill switch / cannot be read). **Never silently degrade to the passphrase** (otherwise the user believes the second factor passed, when in fact only the passphrase passed). Likewise **not applicable to the ① branch** (there it degrades to TOTP only and reports no error) |
 
 ### 2.3 `POST /api/auth/login/totp`
 

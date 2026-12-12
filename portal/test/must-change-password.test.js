@@ -1056,7 +1056,10 @@ test('#255⑤ portal.md：新端点、新错误码、登录新字段、§2.11a �
   // §2.2 / §2.3 登录响应新字段（两个发会话的分支都要写）
   const login = section('### 2.2 `POST /api/auth/login`', '### 2.4 `POST /api/auth/logout`');
   assert.match(login, /"password_change_required"/, '§2.2 的直通响应示例要带这一位');
-  assert.match(login, /`password_change_required`（#255/, '§2.2 要有这一位的字段说明行');
+  // M-7：§2.2 的字段说明行已英文化 ⇒ 锚点换成英文字面（ASCII 括号 + 空格 + 工单号），中文原语挪进下面的镜像钉。
+  assert.match(login, /`password_change_required` \(#255, ticket `feat-261013-03`, purely additive\)/, '§2.2 要有这一位的字段说明行（英文原语）');
+  assert.match(login, /the `totp_required` intermediate response and all failure responses \(401\) \*\*do not carry it at all\*\*/, '§2.2 的字段表必须明写英文的「都不带」（M-7：防 §2.3 译完后这条否定整段消失）');
+  assert.match(login, /is a \*\*restricted session\*\*/, '§2.2 的字段表要留下「受限会话」的英文原语（M-7）');
   assert.match(login, /totp_required.*不带|本响应\*\*不带\*\* `password_change_required`/s, '要写明中间响应不带这一位');
 
   // M-6c：§2.2 的示例区已英文化，钉英文原语，防有人把「中间响应不带这一位」的否定断言整段删掉（只增不删）。
@@ -1069,6 +1072,8 @@ test('#255⑤ portal.md：新端点、新错误码、登录新字段、§2.11a �
     const zhDoc = fs.readFileSync(path.join(HERE, '../../docs/api/portal.zh.md'), 'utf8');
     assert.ok(zhDoc.includes('### 2.2 `POST /api/auth/login`'), 'portal.zh.md 的 §2.2 标题必须仍是原样');
     assert.match(zhDoc, /本响应\*\*不带\*\* `password_change_required`/, 'portal.zh.md 的中间响应「不带」原语必须仍是中文');
+    assert.ok(zhDoc.includes('`password_change_required`（#255，工单 `feat-261013-03`，纯 additive）'), 'portal.zh.md 的 §2.2 字段说明行必须仍是中文原语（M-7）');
+    assert.match(zhDoc, /\*\*都不带\*\*——还没会话的人谈不上受限/, 'portal.zh.md 的字段表「都不带」原语必须仍是中文（M-7）');
   }
 
   // §2.6 /api/me 增列
