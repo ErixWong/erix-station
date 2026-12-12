@@ -357,3 +357,128 @@ test('#1031 预览 deny 双语：无票访问 ⇒ 中文腿（默认）与英文
     await s.close();
   }
 });
+
+// ---------------------------------------------------------------------------
+// #1031 第 5 片：**不经 `pickMessage`** 的直写 `errorBody(code, message)`
+//
+// 上面 CASES 那一整批都经 `throw` ⇒ 出口有 `pickMessage` 挑语言。这一批没有 Error 对象：
+// routeApi / handleAdminApi 的兜底 404、静态面的 403/404、以及 #234 的 CSRF 拒绝，都是
+// `sendJson(res, status, errorBody(code, '裸文案'))`——语言必须在调用点显式选，否则英文文案
+// 直接发给中文用户。修法照本文件既有样式（http.js :1255 / :1383 的 `locale === 'en' ? en : zh`）。
+//
+// 为什么必须钉**英文腿**：只把中文文案补上、英文侧仍是硬编码，中文用户看着好了、英文用户拿到中文，
+// 双语并没有接上。故每条都真发一次 `Cookie: locale=en` 的 HTTP 请求，逐字断言 `error.message`。
+// 同时钉住「只换了文案语言」：`code`、状态码、错误体键集合、`csrf.details`、#241 的 CORS deny 头全部不变。
+// ---------------------------------------------------------------------------
+
+/** 一次请求并把响应头带回来（CSRF 那条要钉 #241 的 CORS deny 头没被顺手改掉）。 */
+async function hitWithHeaders(base, { method, p, cookie, ct = 'application/json', body, origin }) {
+  const headers = {};
+  if (ct) headers['content-type'] = ct;
+  if (cookie) headers['cookie'] = cookie;
+  if (origin) headers.origin = origin;
+  const res = await fetch(base + p, {
+    method, headers,
+    body: body === undefined ? undefined : (typeof body === 'string' ? body : JSON.stringify(body)),
+  });
+  const text = await res.text();
+  let json = null;
+  try { json = JSON.parse(text); } catch { /* 非 JSON：留 null */ }
+  return { status: res.status, error: json?.error, headers: res.headers };
+}
+
+const DIRECT_CASES = [
+  {
+    name: '未知 API 路由 404（routeApi 兜底：旧书签 / 前端写错路径都会撞上来）',
+    withCookie: false,
+    req: () => ({ method: 'GET', p: '/api/this-route-does-not-exist' }),
+    status: 404, code: 'not_found',
+    zh: '不存在', en: 'not found', // 复用 http.js :6653 的同词对，不自创译名
+  },
+  {
+    name: 'admin 面未匹配路由 404（handleAdminApi 兜底）',
+    withCookie: true,
+    req: (base, cookie) => ({ method: 'GET', p: '/api/admin/no-such-admin-route', cookie }),
+    status: 404, code: 'not_found',
+    zh: '不存在', en: 'not found',
+  },
+  {
+    // ⚠ 判据边界（评审 nit，已核实）：这条打的是 **serveStatic 的首次 statSync 失败**那处兜底
+    //   （`http.js:7558-7559`），**不是** `sendStaticFile` 里的两个 locale 分支（`:7568`/`:7573`）——
+    //   后者只有「两次同步 stat 之间文件被并发删/替换」才会走到，本用例到不了。别把它读成
+    //   「sendStaticFile 已覆盖」。（要真覆盖得加一个可控的二次 stat seam，本片不做。）
+    name: '静态资源缺失 404（serveStatic 首次 stat 失败那处兜底；不含 sendStaticFile 的二次 stat 分支）',
+    withCookie: false,
+    req: () => ({ method: 'GET', p: '/assets/no-such-asset.js' }),
+    status: 404, code: 'not_found',
+    zh: '不存在', en: 'not found',
+  },
+  {
+    name: '静态路径越界 403（复用 http.js :1953 `HttpError(403,\'forbidden\',…)` 的同词对）',
+    withCookie: false,
+    req: () => ({ method: 'GET', p: '/%2e%2e%2f%2e%2e%2fetc%2fpasswd' }),
+    status: 403, code: 'forbidden',
+    zh: '无权访问', en: 'forbidden',
+  },
+];
+
+test('#1031 第5片 直写 errorBody：locale=en 出英文逐字、缺省出中文逐字（未知 API 路由 / admin 兜底 / 静态 404 / 静态 403）', async () => {
+  const { base, cookie, close } = await startServer();
+  try {
+    for (const c of DIRECT_CASES) {
+      const enCookie = c.withCookie ? `${cookie}; locale=en` : 'locale=en';
+      const zhCookie = c.withCookie ? cookie : undefined;
+
+      const enRes = await hit(base, { ...c.req(base, enCookie), cookie: enCookie });
+      assert.equal(enRes.status, c.status, `${c.name}：en 腿状态码不得随语言变`);
+      assert.ok(enRes.error, `${c.name}：en 腿应返回 error 信封（实际 status=${enRes.status}）`);
+      assert.equal(enRes.error.code, c.code, `${c.name}：en 腿 code 逐字不变`);
+      assert.equal(enRes.error.message, c.en, `${c.name}：en 腿文案逐字`);
+      assert.ok(!('en' in enRes.error), `${c.name}：\`en\` 不得出现在错误体里（en 腿）`);
+
+      const zhRes = await hit(base, { ...c.req(base, zhCookie), cookie: zhCookie });
+      assert.equal(zhRes.status, c.status, `${c.name}：缺省腿状态码`);
+      assert.ok(zhRes.error, `${c.name}：缺省腿应返回 error 信封（实际 status=${zhRes.status}）`);
+      assert.equal(zhRes.error.code, c.code, `${c.name}：缺省腿 code 逐字不变`);
+      assert.equal(zhRes.error.message, c.zh, `${c.name}：缺省腿文案逐字（既有中文行为不破的钉子）`);
+      assert.ok(!('en' in zhRes.error), `${c.name}：\`en\` 不得出现在错误体里（缺省腿）`);
+    }
+  } finally {
+    await close();
+  }
+});
+
+test('#1031 第5片 CSRF 拒绝文案双语：details 与 #241 的 CORS deny 头照旧，只换 message 的语言腿', async () => {
+  const { base, cookie, close } = await startServer();
+  try {
+    const legs = [
+      // 新译名（本单登记）：`跨站写请求被拒绝` / `cross-origin write request rejected`
+      ['缺省腿（中文）', cookie, '跨站写请求被拒绝'],
+      ['en 腿（Cookie: locale=en）', `${cookie}; locale=en`, 'cross-origin write request rejected'],
+    ];
+    for (const [label, ck, expected] of legs) {
+      const res = await hitWithHeaders(base, {
+        method: 'POST', p: '/api/projects', cookie: ck, body: {}, origin: 'https://evil.example',
+      });
+      assert.equal(res.status, 403, `${label}：状态码不变（只换语言）`);
+      assert.equal(res.error.code, 'cross_origin_forbidden', `${label}：错误码不变`);
+      assert.equal(res.error.retryable, false, `${label}：retryable 不变`);
+      assert.equal(res.error.message, expected, `${label}：文案逐字`);
+      assert.ok(!('en' in res.error), `${label}：\`en\` 不得外泄到错误体`);
+      assert.deepEqual(
+        Object.keys(res.error).sort(), ['code', 'details', 'message', 'retryable'],
+        `${label}：错误体键集合不变（details 必须还在）`,
+      );
+      assert.deepEqual(
+        res.error.details, { origin: 'https://evil.example', sec_fetch_site: null, method: 'POST' },
+        `${label}：csrf.details 一字不许丢（审计与客户端定位都靠它）`,
+      );
+      // #241 既有断言所在：deny 必须继续带回 CORS 头，否则浏览器拿不到这条消息。本片没动 sendJson 的头参。
+      assert.equal(res.headers.get('access-control-allow-origin'), 'https://evil.example', `${label}：CORS deny 头照旧`);
+      assert.equal(res.headers.get('access-control-allow-credentials'), 'true', `${label}：CORS deny 头照旧`);
+      assert.equal(res.headers.get('vary'), 'Origin', `${label}：CORS deny 头照旧`);
+    }
+  } finally {
+    await close();
+  }
+});
