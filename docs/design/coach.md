@@ -54,27 +54,27 @@ Whether a new requirement should become a **macro** or **a built-in feature**: p
 
 ---
 
-## 2. 与 pi 的 `coach` 扩展的对应关系
+## 2. The correspondence with pi's `coach` extension
 
-pi 的 coach 是**会话运行时的插件**（`session_start` 起 timer、`agent_settled` 记时间、`pi.sendMessage({triggerTurn})` 唤醒会话、
-`pi-subagents` RPC 起判官）。erix-agent **没有对等物**：它是一次 `runToolLoop` 的库，`capabilities.hooks` 的 18 个回调
-全部在 run 内（`docs/host-consumer-contract.md` §capabilities），run 返回后引擎不再持有任何东西 ⇒ 没有 timer、没有会话所有权、
-没有"往空闲会话投一句话"的 API。所以 coach 的五件套在 station 里这样落地：
+pi's coach is **a plugin in the session runtime** (`session_start` starts the timer, `agent_settled` records the time, `pi.sendMessage({triggerTurn})` wakes the session,
+`pi-subagents` RPC starts the judge). erix-agent has **no counterpart**: it is a library for a single `runToolLoop`, and the 18 callbacks of `capabilities.hooks`
+are all inside the run (`docs/host-consumer-contract.md` §capabilities); after the run returns the engine no longer holds anything ⇒ there is no timer, no session ownership,
+no API for "post a single sentence into an idle session". So the 5-piece set of coach is landed in station like this:
 
-| 件 | pi | station |
+| component | pi | station |
 |---|---|---|
-| 定时器 | 会话进程内 `setInterval` | portal 的**第 11 个**常驻循环（`portal/src/cli.js:154-166` 现有 10 项：materializer / onboarding / offboarding / routes / routes-drift / macro-eval / macro-sweep / provisioner / reaper / system-metrics） |
-| 五条件闸 | armed ∧ 空闲 ∧ 无排队 ∧ 无在飞子任务 ∧ 到点 | 一条 SQL + JS 闸（§4）；**"在飞子任务"这条不移植**：delegation 是父 run 内的嵌套 `runToolLoop`（`runner/worker.js:949-1093`），子跑的时候父 run 仍是 `running` |
-| 督促 | `pi.sendMessage({triggerTurn})` | `postMessage`（`portal/src/sessions.js:862`，自带"同会话只能一个活跃 run"的 409，`:911`） |
-| 判官 | 独立子 agent（有工具） | **portal 侧一次 chat 调用**（§5）；容器内只读审查 run 是备选，见 §5.4 |
-| 状态 | `<cwd>/.pi/coach.json` | DB 表 `session_coach`（§3）—— 不变式 3：DB 是真相，容器是牲口 |
-| 会话保命 lease | 注册 pi-web liveness lease | 不需要（station 没有 idle 会话回收） |
+| the timer | `setInterval` inside the session process | portal's **11th** resident loop (`portal/src/cli.js:154-166` currently has 10 items: materializer / onboarding / offboarding / routes / routes-drift / macro-eval / macro-sweep / provisioner / reaper / system-metrics) |
+| the five-condition gate | armed ∧ idle ∧ no queued message ∧ no in-flight subtask ∧ due | one SQL query + a JS gate (§4); **the "in-flight subtask" condition is not ported**: delegation is a nested `runToolLoop` inside the parent run (`runner/worker.js:949-1093`), while the child runs the parent run is still `running` |
+| the nudge | `pi.sendMessage({triggerTurn})` | `postMessage` (`portal/src/sessions.js:862`, which comes with a 409 for "only one active run per session", `:911`) |
+| the judge | an independent sub-agent (with tools) | **one chat call on the portal side** (§5); a read-only review run inside the container is the fallback, see §5.4 |
+| the state | `<cwd>/.pi/coach.json` | the DB table `session_coach` (§3) —— invariant 3: the DB is the truth, the container is expendable |
+| the session-liveness lease | register a pi-web liveness lease | not needed (station has no idle-session reclamation) |
 
-**照抄的三条纪律**：① 判官不是主 agent 自己（自证可以一句话让教练闭嘴）；② 协议行**机械解析**，不做语义猜测；
-③ 判官不持有权力（停不停由宿主读结论后执行）。
+**The three disciplines copied verbatim**: ① the judge is not the main agent itself (self-attestation can shut the coach up with a single sentence); ② the protocol line is **parsed mechanically**, with no semantic guessing;
+③ the judge holds no power (whether to stop is decided by the host after it reads the verdict).
 
-**故意不照抄的一条**：pi 在判官起不来时"降级成一条通用督促"。本站**不降级**——判定失败就当本拍没发生（§5.5），
-因为盲催是纯成本，而 pi 那边没有别的证据来源才必须降级。
+**The one discipline deliberately not copied**: when the judge fails to come up, pi "degrades into a generic nudge". This site **does not degrade** —— a failed verdict is treated as if this tick never happened (§5.5),
+because a blind nudge is pure cost, and pi has to degrade only because it has no other source of evidence.
 
 ---
 
