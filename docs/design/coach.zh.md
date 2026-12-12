@@ -377,7 +377,7 @@ COACH_VERDICT: DONE|CONTINUE|BLOCKED
 （`portal/frontend/src/stores/workbench.ts:915-921`，i18n `workbench.systemInjection`）。
 ⇒ 用户看到的是"平台替我发了一句"，不是"我说过这句话"。
 
-> **为什么不用文本前缀（像宏回灌那样 `[系统] `）**：前缀是给人看的，读侧仍会把它当用户文本；`synthetic` 是结构标记，
+> **为什么不用文本前缀（像宏回灌那样 `[系统] `，`portal/src/macro-review.js:29`）**：前缀是给人看的，读侧仍会把它当用户文本；`synthetic` 是结构标记，
 > 读侧能机械判。前缀 + 结构标记同时用会变成两套判据。
 
 ### 7.4 会话"消息数"
