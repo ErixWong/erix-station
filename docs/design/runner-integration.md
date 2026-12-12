@@ -777,7 +777,7 @@ FDE browser        portal                agentd               worker (inside exe
 
 ### 10.2 Edge cases
 
-| Case | Behaviour |
+| Case | Behavior |
 |---|---|
 | **User offline** | the approval stays `pending`; the worker is suspended waiting but **both worker/agentd are alive** → heartbeats keep renewing the lease as usual, the run is not re-claimed; the 10min timeout → denied → the run continues (the model receives the denial feedback) |
 | user stops mid-approval | SSE `stop_request` → agentd sends `abort` and at the same time resolves the suspended approval as `denied` → the engine converges via abort (`aborted`) |
@@ -800,17 +800,17 @@ FDE browser        portal                agentd               worker (inside exe
 
 > **Zero real LLM credentials inside the container (H-B D-4 red line; issue #8 cleaned up the outdated descriptions)**: the container config (`~/.erix/config.json`) holds only a **placeholder key** + `endpoint=https://llm.<base>/v1`; **no real LLM key exists, there is no `ERIX_API_KEY_FILE`, and there is no separate key file** -- the real-credential code paths of `erix-agent` such as `apiKeyFile` / `resolveApiKey` / `createEnvModelConfigProvider` / `createStaticModelConfigProvider` are **never used** under H-B (§1.3/§6.3). The real virtual key exists only in the host Traefik dynamic configuration (600), and Traefik injects `Authorization` based on the source subnet. Any description of the form "the key file is injected into the container / `ERIX_API_KEY_FILE`" counts as outdated.
 
-### 11.2 「容器不监听端口」对比原 push 方案
+### 11.2 "The container listens on no port" vs. the original push design
 
-| 维度 | 原方案：portal → 容器 `:3000` push（规格 §10.3 旧描述） | 本文：全出站（SSE 下行 + POST 上行） |
+| Dimension | Original design: portal → container `:3000` push (the old description in spec §10.3) | This document: all-outbound (SSE downstream + POST upstream) |
 |---|---|---|
-| 容器攻击面 | 监听 3000，共享网络内任何容器可触达（凭 token 校验兜底） | **零监听**（平台通道）；3000 端口角色取消 |
-| token 流向 | portal 向容器**出示** token → token 在每个入站请求中传输，容器侧需校验实现 | token 只由容器向 portal 出示（单向）；portal 侧校验 |
-| 伪造面 | 误配置/未鉴权端点 = 任务执行入口暴露 | 无入站即无伪造入口；agentd 只信自己发起的 SSE 流 |
-| 网络依赖 | portal 需能解析/可达容器（容器名 DNS） | 只需容器 → portal 单向可达 |
-| 断连语义 | portal 需感知容器在线（健康检查轮询） | 心跳即在线证明；SSE 断开由 agentd 自重连 |
+| Container attack surface | listens on 3000, any container in the shared network can reach it (backstopped by token validation) | **zero listeners** (platform channel); the 3000 port role is cancelled |
+| token flow direction | portal **presents** the token to the container → the token travels in every inbound request, so the container side must implement validation | the token is presented only by the container to portal (one-way); validated on the portal side |
+| spoofing surface | a misconfigured / unauthenticated endpoint = the task-execution entry point is exposed | no inbound means no spoofing entry point; agentd trusts only the SSE stream that it initiated itself |
+| network dependency | portal must be able to resolve / reach the container (container-name DNS) | only one-way reachability container → portal is needed |
+| disconnection semantics | portal must sense whether the container is online (health-check polling) | the heartbeat is itself the proof of being online; an SSE drop is reconnected by agentd itself |
 
-> 不变式对应：不变式一（容器不持平台密钥——最小化为单 token 且不出 agentd）、不变式二（唯一入口——容器侧无入口）、不变式三（DB 是真相——容器零 DB 凭据、零本地真相）。原理四「先问有没有第二条路」：本设计在容器侧**没有第二条入站路**。
+> Invariant mapping: invariant 1 (the container holds no platform key -- minimized to a single token that never leaves agentd), invariant 2 (single entry point -- there is no entry point on the container side), invariant 3 (the DB is the truth -- zero DB credentials and zero local truth in the container). Principle four "first ask whether there is a second path": in this design there is **no second inbound path** on the container side.
 
 ### 11.3 进程边界与残余风险（token 之外的加固）
 
