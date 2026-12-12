@@ -618,34 +618,34 @@ idle ──list/call needs metadata or a call──▶ starting ──handshake 
 
 ---
 
-## 11. 测试矩阵（缺一条不算完成；标注「反向」的必须能因实现退化而红）
+## 11. the test matrix (missing one means not done; the ones marked "reverse" must go red when the implementation regresses)
 
 **portal**
-- `market-mcp.test.js`：transport/slots/reason 负例 12 条（保留名、`secret+context`、`stdio+header`、
-  `http+env`、非法 exposure/lifecycle、`resident≠false`、url 非 http(s)、command 含空格、slots 重名…）；
-  `kind='mcp'` 安装**不落盘**（断言 `skills/` 目录未变）；启用缺槽 409 + `details.missing`（**反向**：补齐后可启用）；
-  `GET secrets` 不含值（**反向**：响应 JSON 里 grep 明文 = 0）；`PUT secrets` 后 `has_value=true`；
-  无 key 时写值 503 且**解密路径不可用**（server 进 missing）。
-- `secrets.test.js`：加解密往返；**AAD 跨 FDE 搬移解不开（反向）**；换 item 解不开；key 长度校验。
-- `materializer-mcp.test.js`：`mcp.json` 形状 + name 升序 + 两次渲染逐字节相同 + **秘密扫描（canary 不出现）**；
-  `hidden` 整条不出现（**反向**）；空安装 `{"version":1,"servers":[]}`；`capabilities.json` 的 `mcp` 段
-  只含 name/description/exposure/tool_count（**断言不含工具名**）+ skills 段在预算紧张时不被挤掉（**反向**）。
+- `market-mcp.test.js`: 12 negative cases for transport/slots/reason (reserved names, `secret+context`, `stdio+header`,
+  `http+env`, illegal exposure/lifecycle, `resident≠false`, a url that is not http(s), a command containing a space, duplicate slot names…);
+  installing `kind='mcp'` **does not touch the disk** (asserts the `skills/` directory is unchanged); enabling with a missing slot 409 + `details.missing` (**reverse**: once filled in it can be enabled);
+  `GET secrets` contains no values (**reverse**: grepping the plaintext in the response JSON = 0); after `PUT secrets`, `has_value=true`;
+  writing a value with no key 503 and **the decryption path is unavailable** (the server moves into missing).
+- `secrets.test.js`: the encrypt/decrypt round trip; **AAD moved across FDEs cannot be decrypted (reverse)**; switching the item cannot be decrypted; key length validation.
+- `materializer-mcp.test.js`: the shape of `mcp.json` + names in ascending order + two renders byte-identical + **a secret scan (the canary does not appear)**;
+  `hidden` does not appear at all (**reverse**); an empty installation `{"version":1,"servers":[]}`; the `mcp` section of `capabilities.json`
+  contains only name/description/exposure/tool_count (**asserts that no tool names are present**) + the skills section is not squeezed out when the budget is tight (**reverse**).
 
 **runner**
-- `mcp-client.test.js`：握手顺序；`tools/list` 缓存；`call` 成功 / `isError`；单请求超时；
-  `initialize` 失败重试一次而 `call` **不重试（反向）**；`close()` 幂等且信号序列
-  `stdin.end → SIGTERM → SIGKILL`；HTTP `Mcp-Session-Id` 缓存与 404 重握手；
-  **重定向跨 origin 丢弃注入头（反向）**。
-- `mcp-tool.test.js`：四动作；**server 全挂时 `search` 仍从缓存命中（反向：删缓存则无命中）**；
-  `call` 缺 `server` / 未知工具 / 同名歧义 三种拒绝；`hidden` 工具 `mcp_tool_hidden`（**反向**）；
-  `direct` 工具展开成独立 schema 且 `executeTool` 能路由（**反向**：改回 deferred 则不展开）；
-  `signal` 取消（断言发出 `notifications/cancelled`）。
-- `mcp-servers.test.js`：读 `mcp.json` + IPC 取值的成功/失败两态；缺槽 ⇒ 不注册 + `missing`；
-  **保留名在 runner 侧二次拒绝（反向）**。
-- `capability-index.test.js` 扩展：`mcp` 段渲染；**与 skills 共享 4 KiB 时 skills 不被截断（反向）**；
-  空 `mcp` 段 ⇒ 输出逐字节等于 v1（**反向**，防回归）。
-- `agentd-mcp.test.js`：`MCP_CONFIG_REQUEST` 走 token 代理（假 fetch）；失败 ⇒ 降级不打死 run；
-  `MCP_PROCESS` 登记后 watchdog kill 会补杀该 pgid（**反向**：不登记则不杀）。
+- `mcp-client.test.js`: the handshake order; `tools/list` caching; `call` success / `isError`; the per-request timeout;
+  `initialize` retries once on failure while `call` **is not retried (reverse)**; `close()` is idempotent and the signal sequence
+  `stdin.end → SIGTERM → SIGKILL`; HTTP `Mcp-Session-Id` caching and a re-handshake on 404;
+  **a redirect crossing an origin drops the injected headers (reverse)**.
+- `mcp-tool.test.js`: the four actions; **when every server is down `search` still hits from the cache (reverse: delete the cache and there is no hit)**;
+  `call` missing `server` / an unknown tool / same-name ambiguity are the three refusals; a `hidden` tool gives `mcp_tool_hidden` (**reverse**);
+  `direct` tools expand into independent schemas and `executeTool` can route them (**reverse**: switching back to deferred does not expand them);
+  `signal` cancellation (asserts that `notifications/cancelled` is emitted).
+- `mcp-servers.test.js`: reading `mcp.json` + fetching values over IPC, both the success and the failure state; a missing slot ⇒ not registered + `missing`;
+  **reserved names are rejected a second time on the runner side (reverse)**.
+- `capability-index.test.js` extension: rendering the `mcp` section; **when sharing 4 KiB with skills, skills are not truncated (reverse)**;
+  an empty `mcp` section ⇒ the output is byte-for-byte equal to v1 (**reverse**, anti-regression).
+- `agentd-mcp.test.js`: `MCP_CONFIG_REQUEST` goes through the token proxy (a fake fetch); on failure ⇒ degrade without killing the run;
+  once `MCP_PROCESS` is registered, a watchdog kill also kills that pgid (**reverse**: without registration it is not killed).
 
 **前端**
 - `AdminMarketView.spec.ts`：kind=mcp 字段组；`reason` 缺失不发请求；slots 增删；`inject` 随 transport 锁定；
