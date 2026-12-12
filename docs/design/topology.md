@@ -125,50 +125,50 @@ All N workers ──IPC──▶ agentd (sole-HTTP-client, sole token-holder)
 - disconnection: agentd reconnects + unacknowledged events are resent (at-least-once + `client_event_id` idempotency, see issue #8)
 - **hosts injection (when the FDE container is created, docker `--add-host` or an equivalent controlled way)**: `station.<base>` and `llm.<base>` both map to **that FDE's bridge gateway IP** (default pool `10.200.<n>.1`; large FDE `10.201.<n>.1`), **not via internal/public DNS**. The development-time `*.localhost` workaround does not work for containers and must be injected the same way (env.md §0/§1)
 
-### L4 用户 →「自己容器里的 agent」（对话）—— **不存在直连链路**
+### L4 user → "the agent in their own container" (conversation) —— **no direct connection link exists**
 
 ```
-① 浏览器 POST /api/sessions/:id/messages → Traefik → portal
-② portal 同事务：messages(user) + runs(queued) + run_queue(pending) → 202
-③ agentd 经 L3 claim（原子认领 + 租约）→ fork worker
-④ worker 跑 runToolLoop
-⑤ 引擎回调 → IPC → agentd → L3 批量 events → portal 分配 seq 落库 → SSE → 浏览器
+① browser POST /api/sessions/:id/messages → Traefik → portal
+② portal, same transaction: messages(user) + runs(queued) + run_queue(pending) → 202
+③ agentd claims via L3 (atomic claim + lease) → fork worker
+④ worker runs runToolLoop
+⑤ engine callback → IPC → agentd → L3 batch events → portal assigns seq and persists → SSE → browser
 ```
 
-> 用户与 agent 之间**没有直连通道**，portal(+DB) 是汇合点。用户感知的「每个 agent」= 每个 session/run 的逻辑通道。
+> There is **no direct connection channel** between the user and the agent; portal(+DB) is the rendezvous point. What the user perceives as "each agent" = a logical channel per session/run.
 
-### L5 停止
+### L5 stop
 
-`portal 写 cancel_requested_at` → agentd（下行 SSE / 心跳响应）→ IPC abort → worker `AbortController.abort()` → `termination.reason=aborted` → 事件回传。
+`portal writes cancel_requested_at` → agentd (downstream SSE / heartbeat response) → IPC abort → worker `AbortController.abort()` → `termination.reason=aborted` → event sent back.
 
-### L6 审批
+### L6 approval
 
-`worker 在 executeTool await` → IPC → agentd → L3 → portal 建审批单 → 用户浏览器（L1）决定 → portal 写库 → agentd（下行）→ worker 继续/拒绝；**超时 10min 由 portal 打 `expired`**（修 issue #10 的审计失真）。
+`worker in executeTool await` → IPC → agentd → L3 → portal creates the approval ticket → user browser (L1) decides → portal writes to the DB → agentd (downstream) → worker continues/rejects; **the 10min timeout is marked `expired` by portal** (fixes the audit distortion of issue #10).
 
-### L7 LLM 调用（**Traefik 注入 per-FDE virtual key**）
+### L7 LLM call (**Traefik injects a per-FDE virtual key**)
 
-> **当前实现（issue #117 phase 2）**：本节早期流量记录仅作历史背景；目前 Traefik 覆盖 `Authorization` 为该 FDE 的 LiteLLM virtual key，所有 FDE router 共用 `llm-gateway` service，LiteLLM 对 virtual key 强制模型白名单。上游 credential 由 LiteLLM 管理。详见 [`../data/model.md`](../data/model.md) §1.20。
+> **Current implementation (issue #117 phase 2)**: the early traffic records in this section are historical background only; today Traefik overwrites `Authorization` with that FDE's LiteLLM virtual key, all FDE routers share the `llm-gateway` service, and LiteLLM enforces a model allowlist on the virtual key. The upstream credential is managed by LiteLLM. See [`../data/model.md`](../data/model.md) §1.20.
 
 ```
-worker（零凭据，占位 key + endpoint=https://llm.<base>/v1；`llm.<base>` 经 L3 的 hosts 注入解析到本 FDE 网关 IP）
-  │ POST https://llm.<base>/v1/chat/completions（可带任意 Authorization）
+worker (zero credentials, placeholder key + endpoint=https://llm.<base>/v1; `llm.<base>` resolves via L3's hosts injection to this FDE's gateway IP)
+  │ POST https://llm.<base>/v1/chat/completions (may carry any Authorization)
   ▼
 Traefik(host:443)
-  ① router：Host(`llm.<base>`) && ClientIP(`<该 FDE 精确 subnet>`)   ← 身份来自网络来源，非自报；subnet 由 fde_networks 精确派生：默认池 `10.200.<n>.0/29`、大 FDE `10.201.<n>.0/28`（§5.1）
-  ② middleware：customRequestHeaders 覆盖 Authorization 为该 FDE 的 LiteLLM virtual key；LiteLLM 执行模型白名单
-  ③ service → 单一 `llm-gateway` service → LiteLLM（默认宿主回环 `http://127.0.0.1:4100`）；上游 credential 由 LiteLLM 管理
+  ① router: Host(`llm.<base>`) && ClientIP(`<this FDE's exact subnet>`)   ← identity comes from the network source, not self-reported; subnet is derived exactly from fde_networks: default pool `10.200.<n>.0/29`, large FDE `10.201.<n>.0/28` (§5.1)
+  ② middleware: customRequestHeaders overwrites Authorization with that FDE's LiteLLM virtual key; LiteLLM enforces the model allowlist
+  ③ service → single `llm-gateway` service → LiteLLM (default host loopback `http://127.0.0.1:4100`); upstream credential managed by LiteLLM
   ▼
-上游 provider（额度/模型白名单/用量由上游 key 自身承担）
+upstream provider (quota/model allowlist/usage borne by the upstream key itself)
 ```
 
-**实测**：A 子网拿到 alice 的 key、B 子网拿到 bob 的 key；两者主动带的 `Authorization: Bearer STOLEN-KEY` **被覆盖**；无匹配来源 **404**（§10 证据 8）。
-**配套**：`aliasHeadersStrategy: delete`（防头别名伪造，Traefik 自行警告过，§10 证据 9）、无兜底路由、流式 `flushInterval`（**2026-09-20 修订，issue #38**：LLM 段独立 `llm-routes.yml` mode 600；不再建 LiteLLM hub，admin 面约束随之移除）。
-**边界**：「不能直连外部 LLM」仍靠**安全团队网络层出口策略**（issue #3），Traefik 只负责平台允许的那条路。
+**Measured**: subnet A gets alice's key and subnet B gets bob's key; the `Authorization: Bearer STOLEN-KEY` both deliberately carried **is overwritten**; an unmatched source gets **404** (§10 evidence 8).
+**Supporting measures**: `aliasHeadersStrategy: delete` (prevents header-alias spoofing, Traefik itself warned about it, §10 evidence 9), no fallback route, streaming `flushInterval` (**2026-09-20 revision, issue #38**: the LLM part gets its own `llm-routes.yml` at mode 600; the LiteLLM hub is no longer built, and the admin-side constraint is removed along with it).
+**Boundary**: "no direct connection to an external LLM" still relies on **the security team's network-layer egress policy** (issue #3); Traefik is only responsible for the one path the platform allows.
 
-### L8 端口/路由发布与 IP 漂移
+### L8 port/route publication and IP drift
 
-建项目 → portal 同事务写 `port_allocations` + **route outbox** → reconciler 生成 Traefik 动态配置（**每 allocation 一条 router+service**，修 issue #9 的「单通配 service」缺陷，见 §5）→ file provider reload。
-容器重建（IP 变）→ reconciler 检测 → 重写后端 IP → reload。**这是 H-B 的唯一技术债**（后端用 IP 而非容器名），由 reconciler 兜住（§8）。
+Creating a project → portal writes `port_allocations` in the same transaction + **route outbox** → reconciler generates the Traefik dynamic config (**one router+service per allocation**, fixing the "single wildcard service" defect of issue #9, see §5) → file provider reload.
+Container rebuilt (IP changes) → reconciler detects it → rewrites the backend IP → reload. **This is H-B's only technical debt** (the backend uses an IP rather than the container name), held in place by reconciler (§8).
 
 ### L9 数据库
 
