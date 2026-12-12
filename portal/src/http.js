@@ -5341,6 +5341,8 @@ async function handleLoginStep1(req, res, ctx) {
       email: result.email,
       ip,
       mailer,
+      // #1087 阻断项 #1：凭据验证那一刻的版本号随 pending 携带下去（下游不现读）。
+      authEpoch: result.authEpoch,
     });
   }
   // 开关开着但 SMTP 没配 / 不可用 ⇒ **明确报错，绝不静默降级到口令**（静默降级是安全洞：
@@ -5361,7 +5363,7 @@ async function handleLoginStep1(req, res, ctx) {
   }
 
   if (secondFactor === 'email_code_required') {
-    return handleEmailCodeRequired(req, res, ctx, { user: result.user, email: result.email, ip });
+    return handleEmailCodeRequired(req, res, ctx, { user: result.user, email: result.email, ip, authEpoch: result.authEpoch });
   }
   // 未注册 TOTP（totp_secret 为空）且邮件通道未启用 → 跳过第二因素，口令直通建会话。
   // （偏离规格 §7.1「强制 TOTP」：NULL secret 原语义 = 第二步永远失败 = 永久锁死；
@@ -5369,8 +5371,10 @@ async function handleLoginStep1(req, res, ctx) {
   if (secondFactor === 'password_direct_no_second_factor') {
     // #677 P2a：会话 TTL 热读（口径与 `/api/me` 那一处逐字相同：DB > env > 默认，5s 缓存）。
     const ttlSeconds = await runtimeSettings.readSessionTtlSeconds({ pool, config, log: ctx.log });
-    // #1082：建会话前读一次 auth_epoch 作为条件插入的期望值（本路径无 pending，读在建会话前即可）。
-    const expectedAuthEpoch = await auth.readAuthEpoch(pool, result.user.id);
+    // #1087 阻断项 #1：期望版本号取**口令验证那一刻**从同一行读到的 `result.authEpoch`，**不再**在建会话前
+    // 现读一次（`readAuthEpoch`）：现读会把落在「口令验过 → 读 epoch」之间的重设当成新版 ⇒ 条件插入照过
+    // ⇒ 签出基于旧口令证明的会话。本路径无 pending，口令步那一行就是凭据验证现场。
+    const expectedAuthEpoch = result.authEpoch;
     const session = await auth.createSession(pool, result.user.id, {
       ip,
       userAgent: req.headers['user-agent'] ?? null,
@@ -5406,6 +5410,8 @@ async function handleLoginStep1(req, res, ctx) {
     ip,
     userAgent: req.headers['user-agent'] ?? null,
     ttlSeconds: pendingTtlSeconds,
+    // #1087 阻断项 #1：把口令那一刻的版本号随 pending 行携带到第二步（第二步不现读）。
+    authEpoch: result.authEpoch,
   });
   return sendJson(res, 200, {
     status: 'totp_required',
@@ -5501,7 +5507,7 @@ export function emailCodeMessage(code, ttlSeconds, locale = DEFAULT_LOCALE) {
  * 复用**不续命**（`expires_at` 用旧码字面值）：反复登录不许把码的寿命无限延长；旧行同时作废，
  * 一枚码同一时刻只服务一个 pending。复用没发信 ⇒ 不占发信限流配额、审计记 `auth.email_code_reused`。
  */
-async function handleEmailCodeRequired(req, res, ctx, { user, email, ip }) {
+async function handleEmailCodeRequired(req, res, ctx, { user, email, ip, authEpoch }) {
   const { pool, config } = ctx;
   // 这里再取一次（拿到的还是同一份 60s 缓存对象）；不用登录选择时那份是为了让本函数的依赖自己写清楚。
   const mailer = await ctx.mailerProvider.get();
@@ -5528,6 +5534,8 @@ async function handleEmailCodeRequired(req, res, ctx, { user, email, ip }) {
     ip,
     userAgent: req.headers['user-agent'] ?? null,
     ttlSeconds: pendingTtlSeconds,
+    // #1087 阻断项 #1：携带第一步（口令验证）那刻的版本号；本函数自己**不**读 auth_epoch。
+    authEpoch,
   });
 
   // #737：窗口内同账号已有未消费未过期的码 ⇒ 复用，不铸新码、不发信（`now` 现取一次，两处共用同值）。
@@ -5664,7 +5672,7 @@ async function handleEmailCodeRequired(req, res, ctx, { user, email, ip }) {
  * `expires_in` 与邮件码路径同口径 `max(PENDING_TOKEN_TTL_SECONDS, EMAIL_CODE_TTL_SECONDS)`：两路共用一枚
  * pending，取短的那个会让先到的邮件码比 TOTP 窗口还短，没有理由这么于。
  */
-async function handleSecondFactorChoice(req, res, ctx, { user, email, ip, mailer }) {
+async function handleSecondFactorChoice(req, res, ctx, { user, email, ip, mailer, authEpoch }) {
   const { pool, config } = ctx;
   const policy = emailCodePolicy(config);
   // #677 Tier 2A：口令步 TTL 现读一次（默认 120）再与码 TTL 取 max；与另两条发码路径同一旋钮。
@@ -5677,6 +5685,8 @@ async function handleSecondFactorChoice(req, res, ctx, { user, email, ip, mailer
     ip,
     userAgent: req.headers['user-agent'] ?? null,
     ttlSeconds: pendingTtlSeconds,
+    // #1087 阻断项 #1：携带第一步（口令验证）那刻的版本号；本函数自己**不**读 auth_epoch。
+    authEpoch,
   });
 
   // 非消费型预检（见函数头）：不占配额、不计数，只回答「现在切过去发得出信吗」。
@@ -5775,13 +5785,15 @@ async function handleLoginEmailCode(req, res, ctx) {
     throw new HttpError(401, 'email_code_invalid', message, { en });
   }
 
-  // #1082：读 auth_epoch 必须早于消费 pending——否则重设落在「消费之后、建会话之前」的窗口里会先把
-  //   auth_epoch 抬到新版，我们读到的就是新版 ⇒ 条件 INSERT 仍插得进去 ⇒ 坏会话（正是本单要修的窗口）。
-  const expectedAuthEpoch = await auth.readAuthEpoch(pool, userId);
-  const consumedUserId = await auth.consumePendingToken(pool, pendingToken);
-  if (!consumedUserId) {
+  // #1087 阻断项 #1：版本号不在此处现读，而是由 `consumePendingToken` 从 pending 行**带回**——
+  //   那是第一步口令验证那一刻写进去的那一版。#1082 那版靠「读得比消费早」抢时序，只能缩小窗口而不能消除：
+  //   重设只要落在「口令验证之后、读 epoch 之前」，读到的就是新版 ⇒ 条件 INSERT 照插 ⇒ 坏会话。
+  //   现在重设落在两步之间任何一点，带回的都是旧版 ⇒ 条件 INSERT 命中 0 行。
+  const consumed = await auth.consumePendingToken(pool, pendingToken);
+  if (!consumed) {
     throw new HttpError(401, 'pending_expired', 'pending_token 过期或已使用，请重新登录', { en: 'pending_token expired or already used, please log in again' });
   }
+  const { userId: consumedUserId, authEpoch: expectedAuthEpoch } = consumed;
   ctx.emailCodeLimiter.reset(limiterKey);
 
   const loaded = await auth.loadActiveUser(pool, consumedUserId);
@@ -6253,13 +6265,13 @@ async function handleLoginTotp(req, res, ctx) {
     throw new HttpError(401, 'totp_invalid', 'TOTP 校验失败', { en: 'TOTP verification failed' });
   }
 
-  // #1082：读 auth_epoch 必须早于消费 pending（理由同邮箱码路径：重设落在「消费之后、建会话之前」的
-  //   窗口会先抬新版 auth_epoch，读到新版 ⇒ 条件 INSERT 仍插得进去 ⇒ 坏会话）。
-  const expectedAuthEpoch = await auth.readAuthEpoch(pool, userId);
-  const consumedUserId = await auth.consumePendingToken(pool, pendingToken);
-  if (!consumedUserId) {
+  // #1087 阻断项 #1：版本号由 `consumePendingToken` 从 pending 行带回（第一步口令那刻写进去的），
+  //   本处不再现读 `users.auth_epoch`（理由同邮箱码路径：现读会把「口令验过之后才落库的重设」当成新版）。
+  const consumed = await auth.consumePendingToken(pool, pendingToken);
+  if (!consumed) {
     throw new HttpError(401, 'pending_expired', 'pending_token 过期或已使用，请重新登录', { en: 'pending_token expired or already used, please log in again' });
   }
+  const { userId: consumedUserId, authEpoch: expectedAuthEpoch } = consumed;
 
   ctx.totpLimiter.reset(accountKey);
   ctx.totpTokenLimiter.reset(tokenKey);

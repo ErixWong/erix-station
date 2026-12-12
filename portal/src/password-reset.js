@@ -17,6 +17,10 @@
 
 import crypto from 'node:crypto';
 
+// #1087：口令变更时「bump 认证版本号 + 作废未消费 pending」的共用实现收在 `auth.bumpAuthEpoch`（三条链共用，
+// 不只本模块）。本模块是它的第一个调用方；`auth.js` 不反向依赖本模块，无引入循环。
+import * as auth from './auth.js';
+
 export const PASSWORD_RESET_CODE_LENGTH = 6;
 export const PASSWORD_RESET_CODE_MODULUS = 1_000_000;
 /** 爆破预算：照 `login_email_codes` 的 5 次（`max_attempts` 落库，逐码累计，不按会话刷新）。 */
@@ -295,13 +299,11 @@ export async function completePasswordReset(pool, {
     }
     // ② 换口令。带上 `status = 'active'`：发码与用码之间账号可能被人停用，
     //    给停用账号换成能登录的口令是一个绕过管理动作的后门。
-    //    #1082：同一条 UPDATE 里 `auth_epoch = auth_epoch + 1`——把「这次重设」变成一个版本号 bump，
-    //    使同一事务里下面 ③b 那条 `UPDATE login_pending WHERE used_at IS NULL` 命中不到、但此刻正卡在
-    //    「pending 已消费、会话未建」窗口里的那次登录，随后那条条件 INSERT 会因 auth_epoch 已变而插不进去
-    //    （见 auth.js#createSession）。与 password_hash / must_change_password 同一条语句、同一个事务，不新开一条。
+    //    #1087：版本号不再藏在本条 UPDATE 里，而是下一步走共用函数 `auth.bumpAuthEpoch`（三条口令变更链
+    //    只有一份 bump 口径，不会「只有重设链会 bump」）。与 ②b / ③ / ④ 仍在**同一个事务**里，语义不变。
     const updated = await client.query(
       `UPDATE users
-           SET password_hash = $2, must_change_password = false, auth_epoch = auth_epoch + 1
+           SET password_hash = $2, must_change_password = false
          WHERE id = $1 AND status = 'active'
          RETURNING id, login`,
       [userId, passwordHash],
@@ -310,6 +312,11 @@ export async function completePasswordReset(pool, {
       await client.query('ROLLBACK');
       return { ok: false, reason: 'account_unavailable' };
     }
+    // ②b #1087：同一事务里 bump `users.auth_epoch` **并**作废该用户全部未消费的 `login_pending`。
+    //     bump 的作用：此刻正卡在「pending 已消费、会话未建」窗口里的那次登录（下面 ③ 那条
+    //     `UPDATE login_pending WHERE used_at IS NULL` 命中不到它）随后那条条件 INSERT 会因版本已变而插不进去
+    //     （见 auth.js#createSession）。与 password_hash / must_change_password 同一个事务，不新开事务。
+    await auth.bumpAuthEpoch(client, userId, { now });
     // ③ 全量吊销（含本条都不留：重设者本来就没会话——他是被锁在门外的人）。
     const revoked = await client.query(
       `UPDATE login_sessions
@@ -317,14 +324,10 @@ export async function completePasswordReset(pool, {
          WHERE user_id = $1 AND revoked_at IS NULL`,
       [userId],
     );
-    // ③b 作废该用户全部**未消费**的待决登录（#1034 #3）：「用旧口令过了第一步、还没走完二因素」
-    //    的那枚 `login_pending` 在重设后不能再换出会话——否则旧口令留下的半程登录能绕过新口令。
-    //    口径与 `consumePendingToken` 同（消费 = 置 `used_at`）；只按 user_id + `used_at IS NULL` 命中未消费的。
-    await client.query(
-      `UPDATE login_pending SET used_at = $2
-         WHERE user_id = $1 AND used_at IS NULL`,
-      [userId, now],
-    );
+    // ③b 作废该用户全部**未消费**的待决登录（#1034 #3 提出，#1087 收进 ②b 的共用函数）：
+    //    「用旧口令过了第一步、还没走完二因素」的那枚 `login_pending` 在重设后不能再换出会话。
+    //    现在与 bump 同为一笔（`auth.bumpAuthEpoch` 里的那条 `UPDATE login_pending SET used_at = $2
+    //    WHERE user_id = $1 AND used_at IS NULL`，口径与 `consumePendingToken` 同）——不在此处再写一遍。
     // ④ 审计（严格写：不 catch，失败就让上面的写一起回滚）。
     if (audit) {
       await client.query(

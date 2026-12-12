@@ -150,7 +150,10 @@ export class FakePool {
     // #1082 `readAuthEpoch`：登录路径在建会话前读认证版本号。**刻意用「只读一列」的窄形状**
     //   （含 SELECT auth_epoch）——它含 `FROM users WHERE id` 但不含 must_change_password / totp_secret，
     //   本不会被下面 loadActiveUser / verifyTotp 两条分支接走；显式前置只为免日后加列时误撞。
-    if (sql.includes('SELECT auth_epoch FROM users WHERE id')) {
+    // ⚠ #1087：必须锁死**开头是 SELECT**。`createPendingToken` 不带 authEpoch 时那条 INSERT 的值位
+    //   是个 `(SELECT auth_epoch FROM users WHERE id = $1)` 子查询，按 `includes` 会被这条误接走
+    //   ⇒ pending 行根本没插进去（表现为 `pool.pending.length === 0`）。
+    if (sql.trimStart().startsWith('SELECT auth_epoch FROM users WHERE id')) {
       const u = this.users.find((x) => x.id === params[0]);
       return { rows: u ? [{ auth_epoch: Number(u.auth_epoch ?? 0) }] : [] };
     }
@@ -192,7 +195,18 @@ export class FakePool {
     // createPendingToken
     if (sql.includes('INSERT INTO login_pending')) {
       const [userId, tokenHash, createdAt, expiresAt] = params;
-      this.pending.push({ user_id: userId, token_hash: tokenHash, created_at: createdAt, expires_at: expiresAt, used_at: null });
+      // #1087 阻断项 #1：**按 SQL 说的做**——只有列清单里真的写了 `auth_epoch` 才落这一列。
+      //   产品漏写 ⇒ pending 行不带版本号 ⇒ consumePendingToken 带回 0 ⇒ 建会话按 0 比 ⇒ 竞态用例转红。
+      //   两种形状：`$7` 参数（登录路径携带**口令那一刻**的版本号）与 `(SELECT auth_epoch FROM users …)`
+      //   子查询（非登录旧调用点，现读当前值）——后者按用户当前 auth_epoch 落值。
+      const writesEpochCol = /INSERT INTO login_pending \([^)]*\bauth_epoch\b/i.test(sql);
+      const epochVal = /\$7/.test(sql) && params.length >= 7
+        ? Number(params[6] ?? 0)
+        : Number(this.users.find((x) => x.id === userId)?.auth_epoch ?? 0);
+      this.pending.push({
+        user_id: userId, token_hash: tokenHash, created_at: createdAt, expires_at: expiresAt, used_at: null,
+        ...(writesEpochCol ? { auth_epoch: epochVal } : {}),
+      });
       return { rows: [] };
     }
 
@@ -230,7 +244,14 @@ export class FakePool {
       );
       if (!p) return { rows: [] };
       p.used_at = now;
-      return { rows: [{ user_id: p.user_id }] };
+      // #1087 阻断项 #1：`RETURNING` 里点了 `auth_epoch` 才回这一列（同一条 fake 红线：漏选列必须看得见）。
+      //   产品侧靠它拿到**第一步那刻**的版本号去建会话；fake 直接透传 pending 行里携带来那一版。
+      return {
+        rows: [{
+          user_id: p.user_id,
+          ...(/\bauth_epoch\b/.test(sql) ? { auth_epoch: Number(p.auth_epoch ?? 0) } : {}),
+        }],
+      };
     }
 
     // verifyTotpForUser：原子推进 last_totp_step
@@ -262,6 +283,9 @@ export class FakePool {
           expires_at: expiresAt,
           last_seen_at: createdAt,
           revoked_at: null,
+          // #1087 应修项 #3：会话行的 `auth_epoch` 也只「按 SQL 说的做」——列清单里写了才落值（产品写的是 `$7`）。
+          //   产品漏写 ⇒ 会话不带版本号 ⇒ 读取时被 `s.auth_epoch = u.auth_epoch` 拒掉（真实库里也是这个方向）。
+          ...(/INSERT INTO login_sessions \([^)]*\bauth_epoch\b/i.test(sql) ? { auth_epoch: Number(authEpoch ?? 0) } : {}),
         };
         this.sessions.push(s);
         return { rows: [{ id: s.id }], rowCount: 1 };
@@ -271,7 +295,7 @@ export class FakePool {
 
     // createSession
     if (sql.includes('INSERT INTO login_sessions')) {
-      const [userId, tokenHash, createdAt, expiresAt] = params;
+      const [userId, tokenHash, createdAt, expiresAt, , , authEpoch] = params;
       const s = {
         id: 's' + (this.sessions.length + 1),
         user_id: userId,
@@ -280,6 +304,9 @@ export class FakePool {
         expires_at: expiresAt,
         last_seen_at: createdAt,
         revoked_at: null,
+        // #1087：不带 expectedAuthEpoch 的旧分支也要落版本号（产品从 `readAuthEpoch` 读当前值后作为 `$7` 传入）。
+        //   漏传/漏列 ⇒ 会话带 0 ⇒ 读取时被版本校验拒 ⇒「老路径建出的会话自己被踢」这类回归在单测里看得见。
+        ...(/INSERT INTO login_sessions \([^)]*\bauth_epoch\b/i.test(sql) ? { auth_epoch: Number(authEpoch ?? 0) } : {}),
       };
       this.sessions.push(s);
       return { rows: [] };
@@ -294,6 +321,12 @@ export class FakePool {
       if (!s) return { rows: [] };
       const u = this.users.find((x) => x.id === s.user_id && x.status === 'active');
       if (!u) return { rows: [] };
+      // #1087 应修项 #3（**写偏斜的正面防线**）：SQL 里写了 `s.auth_epoch = u.auth_epoch` 才校这一道。
+      //   「按 SQL 说的做」：产品删掉那半句（变异验证）⇒ 带旧版本号的会话照样能读出 ⇒ #3 用例转红。
+      if (/s\.auth_epoch\s*=\s*u\.auth_epoch/.test(sql)
+          && Number(s.auth_epoch ?? 0) !== Number(u.auth_epoch ?? 0)) {
+        return { rows: [] };
+      }
       return {
         rows: [
           {
@@ -455,17 +488,65 @@ export class FakePool {
       return { rows: [{ id: u.id, login: u.login }], rowCount: 1 };
     }
 
+    // #1087 阻断项 #2 `auth.bumpAuthEpoch`：口令变更 → 版本号 +1。**按 SQL 说的做**：SQL 里没有
+    //   `auth_epoch = auth_epoch + 1` 就不 bump ⇒「某一处漏了 bump」的变异用例直接转红。
+    //   排在事务②那条之后（那条认 `SET password_hash = $2`，与这条的窄形状不互掠）；事务内登记撤销账。
+    if (sql.trimStart().startsWith('UPDATE users')
+        && /auth_epoch\s*=\s*auth_epoch\s*\+\s*1/.test(sql) && !sql.includes('SET password_hash')) {
+      const u = this.users.find((x) => x.id === params[0]);
+      if (!u) return { rows: [], rowCount: 0 };
+      const before = u.auth_epoch;
+      u.auth_epoch = Number(u.auth_epoch ?? 0) + 1;
+      if (this._txUndo) this._txUndo.push(() => { u.auth_epoch = before; });
+      return { rows: [{ auth_epoch: u.auth_epoch }], rowCount: 1 };
+    }
+
+    // #1087：管理员 `resetUserPassword` 由单语句 CTE 改成**显式事务**后，这条是裸的 `UPDATE users`
+    //   （`must_change_password = true`，与自助改密那条同族）。假库以前只认 CTE 形状（不识别 ⇒ 空行），
+    //   现在必须自己接住：否则管理员重设在用例里恒为 404，「重置后旧 pending 作废」这类判据无法表达。
+    if (sql.trimStart().startsWith('UPDATE users')
+        && sql.includes('SET password_hash = $2') && /must_change_password\s*=\s*true/.test(sql)) {
+      const [userId, passwordHash] = params;
+      const u = this.users.find((x) => x.id === userId && (/status\s*=\s*'active'/.test(sql) ? x.status === 'active' : true));
+      if (!u) return { rows: [], rowCount: 0 };
+      const before = { password_hash: u.password_hash, must_change_password: u.must_change_password };
+      u.password_hash = passwordHash;
+      u.must_change_password = true;
+      if (this._txUndo) {
+        this._txUndo.push(() => { u.password_hash = before.password_hash; u.must_change_password = before.must_change_password; });
+      }
+      return { rows: [{ id: u.id, login: u.login }], rowCount: 1 };
+    }
+
     // 事务③：全量吊销该用户的会话（与管理员重置同口径：旧口令的副本必须当场失效）。
     // 同样锁死开头：admin 的 CTE 里那句 `UPDATE login_sessions` 缩在 WITH 子句里，不该被这里接走。
     if (sql.trimStart().startsWith('UPDATE login_sessions')
         && sql.includes('SET revoked_at = now()') && sql.includes('user_id = $1')) {
-      const [userId] = params;
-      const hit = this.sessions.filter((x) => x.user_id === userId && x.revoked_at === null);
+      const [userId, excludeSessionId] = params;
+      // #1087（自助改密 §2.6a）：SQL 写了 `id <> $2` 就必须**留下当前会话**（按 SQL 说的做）。
+      //   产品漏了这半句 ⇒ 当前会话也被吊销 ⇒「改完密当前会话仍可用」的用例转红。
+      const excludesCurrent = /\bid\s*<>\s*\$2/.test(sql);
+      const hit = this.sessions.filter((x) => x.user_id === userId && x.revoked_at === null
+        && !(excludesCurrent && x.id === excludeSessionId));
       for (const s of hit) s.revoked_at = new Date();
       if (this._txUndo && hit.length > 0) {
         this._txUndo.push(() => { for (const s of hit) s.revoked_at = null; });
       }
       return { rows: [], rowCount: hit.length };
+    }
+
+    // #1087 阻断项 #2（自助改密的「保留当前会话」靠这一笔成立）：把当前会话行的版本号刷成 bump 后的新值
+    //   = 同一枚 token **随新 epoch 重签**。按 SQL 说的做：产品漏这一笔 ⇒ 当前会话带旧版本号
+    //   ⇒ 被 `findSessionUser` 的 `s.auth_epoch = u.auth_epoch` 拒掉 ⇒ §2.6a 用例转红（而不是假绿）。
+    if (sql.trimStart().startsWith('UPDATE login_sessions SET auth_epoch')) {
+      const [sessionId, authEpoch] = params;
+      const s = this.sessions.find((x) => x.id === sessionId
+        && (!/revoked_at\s+IS\s+NULL/.test(sql) || x.revoked_at === null));
+      if (!s) return { rows: [], rowCount: 0 };
+      const before = s.auth_epoch;
+      s.auth_epoch = Number(authEpoch ?? 0);
+      if (this._txUndo) this._txUndo.push(() => { s.auth_epoch = before; });
+      return { rows: [], rowCount: 1 };
     }
 
     // revokeSession（#429 后是实现里的同语句 CTE：吊销会话 + 按 login_session_id 血缘撤 active 预览 grant）。
