@@ -505,24 +505,24 @@ After a `run_start` arrives:
 
 ## 7. Event paths and seq
 
-### 7.1 端到端路径
+### 7.1 End-to-end path
 
 ```
-引擎回调（onEvent/onDelta/onReasoningDelta/onToolCall/onJudge；同步 void，src/loop.js:1124-1126）
+Engine callbacks (onEvent/onDelta/onReasoningDelta/onToolCall/onJudge; synchronous void, src/loop.js:1124-1126)
   │  <1ms
   ▼
-worker 内存队列（client_event_id = run_id:attempt:计数；溢出走 spool，§7.5）
-  │  IPC event（drain 循环）
+worker in-memory queue (client_event_id = run_id:attempt:counter; overflow goes to the spool, §7.5)
+  │  IPC event (drain loop)
   ▼
-agentd 批量缓冲（250ms 或 2KB 先到者触发 ⚠️）
-  │  POST /api/internal/runs/:id/events（at-least-once，无限重试）
+agentd batch buffer (triggered by whichever comes first: 250ms or 2KB ⚠️)
+  │  POST /api/internal/runs/:id/events (at-least-once, unlimited retries)
   ▼
-portal：事务内 chat_sessions.last_seq 逐条 +1 分配 seq
-       → INSERT run_events（client_event_id 去重）
-       → 提交后进程内 EventEmitter 广播
-  │  SSE（id: <seq>；portal.md §5）
+portal: assigns seq inside the transaction by incrementing chat_sessions.last_seq by 1, one row at a time
+       → INSERT run_events (deduplicated by client_event_id)
+       → after commit, in-process EventEmitter broadcast
+  │  SSE (id: <seq>; portal.md §5)
   ▼
-浏览器 EventSource（断线 Last-Event-ID 补发，portal.md §5.2）
+Browser EventSource (after a disconnect, replays using Last-Event-ID, portal.md §5.2)
 ```
 
 ### 7.2 批量参数
