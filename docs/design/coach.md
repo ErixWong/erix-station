@@ -473,12 +473,12 @@ Interval [10m ▾ 20m 30m 1h]          [Check now]
   (the judge's own calls are not billed, see §15.1); if it cannot be obtained, the whole segment is omitted — `0` is not written.
 - When it is off: the state cell shows "not running (off)" + the reason, and the controls leave only the switch and the interval — **no countdown is shown** (there is no countdown to speak of).
 
-### 10.3 用户发送撞上教练 run 时的兜底
+### 10.3 The fallback when a user send collides with a coach run
 
-教练在投递那一刻可能刚好抢在用户前面建了 run ⇒ 用户的 `POST /messages` 会拿到 409 `run_in_progress`，
-而现状是前端直接报错。**改法（通用改进，不是教练专属）**：`store.send()` 收到 409 `run_in_progress` 时
-降级为 `sendQueued('follow_up')`（队列通路本来就存在，`portal/src/queued-inputs.js`），并给一条"已排队"提示。
-判据：教练 run 在飞时用户发送不失败、不丢字，且队列条出现。
+At the moment of delivery the coach may have just created a run ahead of the user ⇒ the user's `POST /messages` gets a 409 `run_in_progress`,
+whereas today the frontend simply throws an error. **The fix (a general improvement, not coach-specific)**: when `store.send()` receives a 409 `run_in_progress`,
+it degrades to `sendQueued('follow_up')` (the queue path already exists, `portal/src/queued-inputs.js`), and shows a "queued" notice.
+Verdict: while a coach run is in flight, a user send neither fails nor loses text, and the queue bar appears.
 
 ### 10.4 不做
 
