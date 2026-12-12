@@ -428,32 +428,32 @@ Three endpoints, with the same auth as `GET /api/sessions/:id` (non-owner / none
 
 ## 10. UI
 
-### 10.1 顶栏 pill（主入口：开关 + 倒计时）
+### 10.1 The top-bar pill (main entry point: the toggle + the countdown)
 
-落点：**顶栏右簇第一项**（`portal/frontend/src/views/WorkbenchView.vue:483` 的 `flex-1` 之后、市场入口之前），
-与"宏 / 通知铃铛"读作一组：
+Landing spot: **the first item in the top bar's right cluster** (after `portal/frontend/src/views/WorkbenchView.vue:483`'s `flex-1`, before the marketplace entry),
+read as one group with "macros / the notification bell":
 
 ```
-… [教练 ▮ 12m]  市场  [宏 · 1 开]  🔔  [中/EN]  [登出]
-        └ 左半：开关（点一下开/关）   └ 右半：倒计时（点一下开面板）
+… [Coach ▮ 12m]  Marketplace  [Macro · 1 on]  🔔  [ZH/EN]  [Log out]
+        └ left half: the toggle (one click on/off)   └ right half: the countdown (one click opens the panel)
 ```
 
-- **一个 pill，两个点击区，各做一件事**（`07` §3.1「一次点击只做一件事」）：左半是 switch（开/关），右半是倒计时（开面板）。
-- `<md` 只显示左半（开关），倒计时与面板内容都在面板里看——顶栏在窄屏放不下 5 个条目。
-- ⚠ **红线**：顶栏既有单测拿的是 `header > button` 序列（登出必须是最后一颗，见 `WorkbenchView.vue:486-487` 的注释）。
-  `CoachSwitch.vue` 的根节点必须是 `<div>`（里面两颗 button），否则那批用例**假红**。
-- 新组件形状照 `GitLightBadge`（相对定位容器 + 绝对定位面板，点击外部关闭）。
+- **One pill, two click zones, each does one thing** (`07` §3.1 "one click does exactly one thing"): the left half is the switch (on/off), the right half is the countdown (open the panel).
+- At `<md` only the left half (the toggle) shows; the countdown and the panel contents are all read inside the panel — the top bar cannot fit 5 items on a narrow screen.
+- ⚠ **Red line**: the top bar's existing unit tests read the `header > button` sequence (log-out must be the last one; see the comment at `WorkbenchView.vue:486-487`).
+  The root node of `CoachSwitch.vue` must be a `<div>` (holding the two buttons), or that batch of cases is **falsely red**.
+- The new component's shape follows `GitLightBadge` (relative-positioned container + absolutely-positioned panel, click outside to close).
 
-| 态 | pill 文案 | 说明 |
+| state | pill text | description |
 |---|---|---|
-| 关（含从没开过） | `教练 关` | 中性灰，不是告警色 |
-| 开，未到点 | `教练 · 12m 后` | 距下次检查 > 1 分钟显示剩余整分 |
-| 开，已到点（下一拍就判） | `教练 · 即将检查` | ≤ 1 分钟 |
-| 开，判定在飞 | `教练 · 判定中` | `judging_at` 在 5 分钟租约内（**跨请求可见**，所以刷新后也显示它） |
-| 已自动关 | `教练 · 已完成` / `· 卡住了` / `· 你按了停止` / `· 判定不可用` / `· 已归档` | 可一键重开；`title` 里带原因与建议 |
+| off (including never turned on) | `教练 关` | neutral grey, not an alert color |
+| on, not yet due | `教练 · 12m 后` | when the next check is > 1 minute away, show the remaining whole minutes |
+| on, due now (judged on the next tick) | `教练 · 即将检查` | ≤ 1 minute |
+| on, a verdict is in flight | `教练 · 判定中` | `judging_at` is within a 5-minute lease (**visible across requests**, so it still shows after a refresh) |
+| auto-closed | `教练 · 已完成` / `· 卡住了` / `· 你按了停止` / `· 判定不可用` / `· 已归档` | one click to re-open; the `title` carries the reason and the suggestion |
 
-（`判定中` 是**真的** chip 状态：`judging_at` 是落库的租约（§4.4），所以刷新、换标签页、换设备都看得到它。
-进程崩溃留下的租约最多显示 5 分钟，之后按 `due` 处理。）
+(`判定中` is a **real** chip state: `judging_at` is a lease persisted to the DB (§4.4), so it is visible after a refresh, after switching tabs, or on another device.
+a lease left by a crashed process shows for at most 5 minutes, then it is handled as `due`).
 
 ### 10.2 面板（点倒计时打开，520px 以内浮层）
 
