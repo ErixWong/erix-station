@@ -1,0 +1,285 @@
+# Bring up a new site from a bare host
+
+> **Language:** English · [简体中文](new-site-bringup.zh.md)
+
+> **Who this is for.** The operator of one overseas site who has never seen the code: a blank bare
+> host (their own Linux, outbound internet, a domain and a public entry), no remote hand-holding. The
+> goal is to stand the platform up and prove to themselves that it came up correctly. Every behaviour
+> claim below carries a `file:line`; every command has been checked to exist (opened in a script/CLI,
+> or run as shown). Placeholders in angle brackets (`<base>`, `<PORTAL_HOST_PORT>`, `<fde>`) are filled
+> in by the operator; no real secret value appears anywhere in this document.
+>
+> **What this handbook is not.** It does not re-copy the living documents it points to. The release /
+> digest-pin rules, monitoring switches, idle-DB reading rules, ledger-repair reading, routing
+> internals and the full parameter inventory are listed in §10 as "not copied here" with their owner.
+
+## 0. What a site is, and the resources you must already hold
+
+A "site" is one self-contained platform on one host: a Postgres (`station-db`), the portal service
+(`station-portal`), a hardened Docker API proxy (`station-docker-proxy`), an edge router
+(`station-edge`), and — only when you turn it on — an LLM gateway (`station-litellm`). Everything else
+is throwaway: user work containers are created and destroyed by the platform, rebuildable from the
+database plus the host directories (the three invariants, `AGENTS.md` §2).
+
+Check each prerequisite **now**, before you copy any code. Each is a runnable command with the shape of
+a passing answer.
+
+| Resource | Why | Verify it now (command → expected) |
+|---|---|---|
+| Docker Engine + Compose v2 | the whole stack runs on Compose | `docker version` and `docker compose version` → both print a version, no error |
+| Ports 80 and 443 free on the host | the edge listens on them in production (`TRAEFIK_WEB_PORT=80`, `docs/env.md` §5) | `ss -tlnp` shows nothing bound to `:80`/`:443` (the shape of the check is the one in `deploy/README.md` §"端口与本机避让") |
+| A wildcard DNS zone `*.<base>` → this host | previews and the admin host resolve under it; the preview host grammar is `<fde>-p-<portLabel>.<base>` (`docs/env.md` §1) | resolve any throwaway name `probe.<base>` and it answers with the host's public address |
+| A certificate that covers `*.<base>` | the admin host `admin.<base>` and the user surface `station.<base>` both need TLS (`docs/deploy/edge-routing.md` §5) | you can place a `tls.crt`/`tls.key` pair (placement and the reload handle are owned by `docs/deploy/edge-routing.md` §5, not re-taught here) |
+| A public 443 in front of the host | users reach the site from outside | from a machine off the host, `openssl s_client -connect <host>:443 -servername station.<base>` completes a handshake once the edge is up (proven form: `docs/deploy/edge-routing.md` §5 end) |
+| Host data directories under `/docker/<name>/` | the database's data lives at `STATION_DB_DIR`, whose default is `/docker/station-db` (`deploy/docker-compose.yml` the `station-db` service) | `ls -d /docker` exists and is writable by the account that runs `docker`; the user-space root (`ERIX_USERSPACE_ROOT_HOST`, default `/srv/erix/users`, `docs/env.md` §6) likewise |
+| Outbound internet to the model upstream | model calls leave the host | from the host, an HTTPS request to your upstream provider's host returns a TLS handshake; the per-container egress policy is `docs/env.md` §6 |
+
+## 1. Get the code and the dependencies
+
+```
+git clone <repository url> && cd <repository>
+npm ci
+```
+
+`npm ci` installs from the lockfile (there is a `package-lock.json`); Node must be `>=22`
+(`package.json` `engines`). The portal's frontend has its own install step when you build it
+(`npm run check:frontend` drives `npm --prefix portal/frontend`).
+
+**Worktree gotcha (this is how the repo is developed).** Each git worktree carries its **own**
+`node_modules`; dependencies are not shared between worktrees, and a worktree with no `node_modules`
+runs nothing. If you created this checkout with `git worktree add`, run `npm ci` inside **that**
+directory before expecting any `npm run …` to work.
+
+## 2. Fill in `deploy/.env`
+
+Start from the template and make it unreadable to anyone but the owner (the template says so itself at
+its header line, "含口令的 .env 文件权限必须为 600"):
+
+```
+cp deploy/.env.example deploy/.env
+chmod 600 deploy/.env
+```
+
+There are three classes of value. Do not put a real secret value into any tracked file.
+
+**Required, no default — Compose refuses `up` without them** (`${VAR:?}`, issue #643). These three
+references have no fallback in `deploy/docker-compose.yml`, so the stack cannot start while they are
+blank:
+
+- `STATION_PORTAL_IMAGE` (image reference, `deploy/docker-compose.yml:135`)
+- `STATION_DOCKER_PROXY_IMAGE` (`deploy/docker-compose.yml:70`)
+- `FDE_IMAGE` (also drives the proxy's `IMAGE_ALLOWLIST` by exact match, `deploy/docker-compose.yml:98` and `:322`)
+
+Each accepts two shapes: a local build tag (`…:local`), or a pinned digest (`…@sha256:<digest>`) — a
+deployed site pins the digest (see `docs/ops/ci-release.md` §2, `deploy/.env.example` "镜像 pin").
+
+**Placeholders that must be replaced — the shipped default is a `change-me` value, not a real one.**
+These default to `change-me`-style strings in `deploy/.env.example` and must be swapped for
+operator-generated secrets before the first `up`:
+
+- the three database passwords (`POSTGRES_PASSWORD`, `PLATFORM_DB_PASSWORD`, `PORTAL_DB_PASSWORD`): all
+  default to `change-me-dev-only`
+- `SESSION_SIGNING_KEY`: defaults to `erix-station-dev-signing-key-change-me`
+- if you will use the gateway: `LITELLM_MASTER_KEY` (must start `sk-`), `LITELLM_SALT_KEY`,
+  `LITELLM_DB_PASSWORD` are blank in the template
+
+Where the values come from: you generate them (any strong random per secret). Set
+`COOKIE_PROFILE=prod` so the session cookie is the `__Host-` variant with `Secure` (the template's
+`dev-http` is for local HTTP only). **Once models or credentials exist, `LITELLM_SALT_KEY` cannot
+change again** (it encrypts stored credential values — `deploy/litellm/README.md` end).
+
+## 3. Bring up the core stack (order and "it is up" for each step)
+
+`station-litellm` is an **opt-in profile** — `docker compose up` does not start it
+(`profiles: [litellm]`, `deploy/docker-compose.yml:371`). The core stack is database → portal → edge;
+the portal declares a hard dependency on the database becoming healthy
+(`depends_on … service_healthy`, `deploy/docker-compose.yml` the `station-portal` service), so Compose
+sequences them for you.
+
+```
+docker compose --env-file deploy/.env -f deploy/docker-compose.yml up -d --build
+docker compose --env-file deploy/.env -f deploy/docker-compose.yml ps
+```
+
+The `ps` output is the first "is it up" signal: `station-db` and `station-portal` report `healthy`,
+`station-edge` reports `running`. Then confirm each surface:
+
+- **Database** — its readiness is `pg_isready` inside the container
+  (`deploy/docker-compose.yml` the `station-db` healthcheck); a `healthy` row in `ps` is the pass.
+- **Portal** — loopback only, container port fixed at 8080 (`deploy/docker-compose.yml` the `station-portal`
+  `ports`, published to `127.0.0.1:<PORTAL_HOST_PORT>`):
+  `curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:<PORTAL_HOST_PORT>/healthz` → `200`
+  (command form from `deploy/README.md`; what `200` means is §5).
+- **Edge** — host-network, so check the host's listen sockets: `ss -tln` shows `:80` and `:443` bound
+  (edge has no port mapping to inspect, because under `network_mode: host` Docker discards published
+  ports — `docs/deploy/edge-routing.md` §4).
+
+Start the gateway only when you want model routing; it is off by default:
+
+```
+docker compose --env-file deploy/.env --profile litellm -f deploy/docker-compose.yml up -d station-litellm
+curl -fsS http://127.0.0.1:<LITELLM_HOST_PORT>/health/readiness
+```
+
+(readiness form from `deploy/litellm/README.md`; the gateway is the single LLM path, so if a site needs
+no models you may leave this profile off entirely.)
+
+## 4. Run the migrations
+
+The portal applies migrations on start (`MIGRATE_ON_START=1`, `deploy/docker-compose.yml` the
+`station-portal` env). You can also drive them yourself, which is what a fresh site should verify once
+by hand:
+
+```
+npm run db:migrate
+```
+
+That is `node portal/src/cli.js migrate` (`package.json` scripts). **The role prerequisite:** the
+migration connection must be the platform database role, not a superuser. The portal container already
+points `MIGRATE_DATABASE_URL` at that role (`deploy/docker-compose.yml:171`), and `00-init.sh` /
+`bootstrap.sql` reassign every business table and sequence to it. If you run migrations by hand against
+a connection that is a superuser instead, the run **fails** — this is measured behaviour, not a
+hypothetical:
+
+- What you see: the runner switches its identity to the platform role before applying the incremental
+  migrations and fails fast if it cannot (`portal/src/migrate.js` `enterMigrationRole`, and the error
+  text at `portal/src/migrate.js:102-109`). The underlying database error is `ALTER SEQUENCE … OWNED BY`
+  rejected because the sequence and its table have different owners, hit at migration
+  `0016-transcript-append-seq.sql` (`deploy/migrations/README.md` "迁移身份").
+- Why a superuser triggers it: with only `DATABASE_URL` set (no `MIGRATE_DATABASE_URL`), the runner falls
+  back to `DATABASE_URL`, which is the bootstrap superuser, so the manual path always mismatches the
+  owner that `bootstrap.sql` just set (`deploy/migrations/README.md` "迁移身份").
+- The fix: point `MIGRATE_DATABASE_URL` (or the `PLATFORM_DB_USER` the runner reads) at the platform role
+  before you run again.
+
+**The migration ledger** is the table `schema_migrations` (columns `version` and `checksum`). To read it:
+
+```
+docker compose --env-file deploy/.env -f deploy/docker-compose.yml exec station-db \
+  psql -U station -d <POSTGRES_DB> -c 'SELECT version FROM schema_migrations ORDER BY version'
+```
+
+**Migrations are append-only; never change the bytes of a file that has already run.** The runner records
+a `sha256` for each applied file and **refuses to start** when a recorded checksum no longer matches
+(`portal/src/migrate.js:346-348` for incremental files, `portal/src/migrate.js:318-322` for the frozen
+baseline `docs/data/schema.sql`). Editing an already-applied migration — even a comment — therefore
+breaks every existing database on its next start (a comment-only edit did exactly that; see
+`deploy/migrations/README.md` "baseline 校验和失配了怎么办", issue #977). New schema evolution is always a
+**new** file in `deploy/migrations/`.
+
+## 5. Health check
+
+```
+npm run healthcheck
+```
+
+That is `node portal/src/cli.js healthcheck` (`package.json` scripts). What it actually does: the
+command fetches `http://127.0.0.1:<port>/healthz` and exits `0` only on HTTP `200`
+(`portal/src/cli.js` `healthcheck`). A `200` from `/healthz` means the database is reachable **and** the
+migrations are at head — that readiness is decided server-side, so a site that has not finished migrating
+answers `503`, not `200` (`docs/design/deploy-contract.md` §2.3 / §8). This is also the container
+healthcheck the Compose file wires (`deploy/docker-compose.yml` the `station-portal` healthcheck).
+
+## 6. The first person, and the admin surface
+
+The first operator is created by the bootstrap command (there is no signup path that can grant the first
+admin — `docs/env.md` §4.1):
+
+```
+docker exec -i station-portal node portal/src/cli.js bootstrap-admin --login <login> --password <temp>
+```
+
+(form from `deploy/README.md`). It runs as the bootstrap superuser, creates the first active admin, and
+prints a generated password and a TOTP provisioning line — capture them at once, they are shown only
+then. Subsequent people are added from the admin console; the second factor today is TOTP, with email
+codes for login (the current authentication surface is `docs/env.md` §4.1).
+
+The admin console is a separate host and port: `admin.<base>` on the edge's `adminsecure` entrypoint at
+port `9443` (`docs/deploy/edge-routing.md` §1). Verify it answers through the edge, not by hitting the IP
+directly:
+
+```
+curl -s -o /dev/null -w '%{http_code}\n' --resolve admin.<base>:9443:127.0.0.1 https://admin.<base>:9443/
+```
+
+(the `--resolve` form and why a bare IP fails the certificate check are both `docs/deploy/edge-routing.md`
+§5). On a first deployment with no certificate placed yet this returns over Traefik's built-in
+self-signed certificate; place your `*.<base>` certificate and it is trusted (placement:
+`docs/deploy/edge-routing.md` §5).
+
+**Scripts and automation use a different account shape than humans:** a dedicated automation account
+holding an API token, not the human's interactive login and not the bootstrap admin. Write the form, not
+a specific username or token path — the token is created in the admin surface and kept by the automation
+at mode `600`.
+
+## 7. Create the first user work container
+
+Work containers are created by the platform (the portal calls the Docker API through
+`station-docker-proxy`), not by hand. From the UI, opening a session for a user provisions their
+container. The operator-side command shape, if you need it directly, is
+`node portal/src/cli.js provision-fde --fde-name <fde>` (`portal/src/cli.js`).
+
+Two things about these containers are the point of the platform and you must not "fix" them:
+
+- **The container's ports are allocated by the platform and are not published to the host.** The database
+  (`port_allocations`) is the source of truth; nothing binds them on the host (`AGENTS.md` §2, invariant
+  1; `docs/env.md` §5). Access is only through the edge (`AGENTS.md` §2, invariant 2).
+- **Each container gets its own model key against the gateway allowlist.** Changing what a key may use is
+  an in-place allowlist update — do not re-mint the key (`AGENTS.md` §4.2). The gateway publishes a single
+  LLM service; that is the only model path (`deploy/litellm/README.md`).
+
+## 8. Go-live acceptance checklist (the deliverable — every line is runnable)
+
+Run these from the host unless stated otherwise; the expected output is the pass shape.
+
+| # | Check | Command | Expected shape |
+|---|---|---|---|
+| 1 | HTTPS entry is up | `ss -tln` | `:80` and `:443` are bound by the edge |
+| 2 | Portal is ready | `npm run healthcheck` | exits `0` (means DB reachable + migrations at head, §5) |
+| 3 | User surface serves | `curl -s -o /dev/null -w '%{http_code}\n' --resolve station.<base>:443:127.0.0.1 https://station.<base>/` | `200` (the SPA) |
+| 4 | Login works | from the admin host `https://admin.<base>:9443/`, sign in as the bootstrap admin | the console loads and shows the signed-in user |
+| 5 | A session runs a run | in the UI, open a session and send a message | a run appears and streams; the container exists (`docker ps` shows `fde-<fde>`) |
+| 6 | The event stream is reachable | open the session's events (the SSE surface the portal serves) | events arrive; reconnecting with a cursor does not replay from zero |
+| 7 | Invariant: no published port | `docker inspect -f '{{json .NetworkSettings.Ports}}' fde-<fde>` | `{}` / null — nothing published to the host |
+| 8 | Invariant: no Docker socket | `docker inspect -f '{{range .Mounts}}{{.Source}} {{end}}' fde-<fde>` | no `/var/run/docker.sock` in the list (only the proxy mounts it) |
+| 9 | Invariant: no platform secret | `docker inspect -f '{{json .Config.Env}}' fde-<fde>` | none of the platform DB passwords or `SESSION_SIGNING_KEY` appear |
+| 10 | Invariant: bypassing the edge is unreachable | reach an allocated preview port directly (not through the edge) | it is denied / refused — reaching the platform without the edge is a bug, not a shortcut (`AGENTS.md` §2, invariant 2) |
+| 11 | Model calls go only through the gateway | from inside the container, resolve the LLM host `llm.<base>` and note the upstream host is not on the container egress allowlist | outbound model traffic is only to the gateway (`docs/env.md` §6 egress; `deploy/litellm/README.md`) |
+
+Checks 1–2 are host-side; 3–6 are the human path; 7–11 are the invariants you must be able to re-prove
+after any change.
+
+## 9. Rollback
+
+- **Application side — pin by digest and roll back by changing the pin.** The rules live in
+  `docs/ops/ci-release.md` §2; this handbook does not re-copy them.
+- **Schema side — one fact.** Migrations are forward-only: there is no "down". So **rolling back the
+  schema means restoring a backup**, not un-applying migrations. The runner refuses to start if an
+  already-applied file's bytes changed (§4), which is the same fact seen from the other side.
+- **Backup is the site's prerequisite, not this project's deliverable.** Before go-live the site must
+  already run a whole-database backup and must have **completed one restore drill** (restored a backup
+  into a spare database and confirmed it serves). Whether this project ships its own backup script is
+  undecided and tracked as **issue #1084** — this handbook does not pre-decide it. The platform's own
+  data locations to back up are the database data directory (`STATION_DB_DIR`) and the user-space root
+  (`ERIX_USERSPACE_ROOT_HOST`).
+
+## 10. Where to go when something is wrong (and what this handbook does not copy)
+
+Pointers — each owner document states its own job:
+
+- Ingress, hosts, the deny matrix, certificates: `docs/deploy/edge-routing.md`.
+- Release and the digest-pin deploy/rollback rules: `docs/ops/ci-release.md`.
+- Monitoring switches, retention, the add-a-disk procedure: `docs/ops/system-metrics.md`.
+- Idle database load reading rules: `docs/ops/db-idle-load.md`.
+- How to read a repaired ledger / brick inspection: `docs/ops/ledger-brick-inspection.md`.
+- The full deployment parameter inventory: `docs/env.md` §11.
+- Start/stop order and common troubleshooting (the still-owed runbook, issue §D6): see `docs/README.md`.
+
+**What this handbook deliberately does not copy** (so the truth stays in one place):
+
+- the release pipeline and the digest-pin mechanics → `docs/ops/ci-release.md` §2
+- monitoring switches and retention policy → `docs/ops/system-metrics.md`
+- the idle-DB load measurement baseline → `docs/ops/db-idle-load.md`
+- how to read a repaired ledger → `docs/ops/ledger-brick-inspection.md`
+- routing internals (router priorities, the deny implementation, cert reload) → `docs/deploy/edge-routing.md`
+- the complete list of every parameter and its value → `docs/env.md`
