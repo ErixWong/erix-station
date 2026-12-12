@@ -525,14 +525,14 @@ portal: assigns seq inside the transaction by incrementing chat_sessions.last_se
 Browser EventSource (after a disconnect, replays using Last-Event-ID, portal.md §5.2)
 ```
 
-### 7.2 批量参数
+### 7.2 Batch parameters
 
-| 参数 | 值 | 说明 |
+| Parameter | Value | Description |
 |---|---|---|
-| 时间窗口 | **250ms**（⚠️ 待决策者确认） | 到点即发，不论条数 |
-| 大小窗口 | **2KB**（⚠️） | 累积 payload 字节到阈值立即发（delta 洪峰时实际批次间隔远小于 250ms） |
-| 单批上限 | 200 条 / 256KB | 防单请求过大；超出切多批顺序发送 |
-| 顺序 | worker 单 run 内严格按 `client_event_id`（`run_id:attempt:计数`）递增 | 引擎回调本身有序；批量不重排；跨 attempt 由 attempt 前缀分界（§7.3） |
+| Time window | **250ms** (⚠️ pending confirmation by the decision-maker) | Flush when the window elapses, regardless of event count |
+| Size window | **2KB** (⚠️) | Flush immediately once accumulated payload bytes reach the threshold (during a delta flood the actual batch interval is far below 250ms) |
+| Per-batch cap | 200 events / 256KB | Keeps a single request from growing too large; the excess is split into multiple batches sent in order |
+| Order | Within one run the worker increments strictly per `client_event_id` (`run_id:attempt:counter`) | The engine callbacks are themselves ordered; batching never reorders them; across attempts the attempt prefix is the boundary (§7.3) |
 
 ### 7.3 幂等与 seq
 
