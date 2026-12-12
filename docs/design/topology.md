@@ -199,13 +199,13 @@ Allow: FDE subnet → host :443; deny: FDE subnet → any other host port (measu
 - The LLM shared service (`llm-gateway`)'s `responseForwarding.flushInterval` must be set small (≤100ms), otherwise the token stream gets buffered into whole blocks (§6 item 5).
 - **Source determination always uses the request remote address (it does not read `X-Forwarded-For`)**: `ipAllowList` (the internal route) and `ClientIP` (the LLM route) match the remote address by default; the public entryPoint does not configure `forwardedHeaders.insecure`, and middleware does not configure an XFF-based `ipStrategy`. "container straight to the host Traefik, no intermediate proxy" is the security precondition for "source subnet = identity" to hold, and is hard-coded as a configuration constraint; **acceptance**: forged/duplicated `X-Forwarded-For` must not affect source determination (§10 evidence 8, reverse assertion).
 
-### 5.1 来源规则派生（唯一口径）
+### 5.1 Origin rules derived (the single source of truth)
 
-> **所有「按来源子网放行/判定」的规则共用同一条派生结果**：internal 路由 `ipAllowList`、LLM 路由 `ClientIP`、宿主 INPUT、DOCKER-USER——**禁止在任何文档/配置里把 `/16` 聚合池直接写进放行范围**。
+> **Every rule that "allows/decides by source subnet" shares one and the same derived result**: the internal route `ipAllowList`, the LLM route `ClientIP`, the host INPUT, DOCKER-USER——**no document or configuration may write the `/16` aggregate pool directly into the allow range**.
 
-派生规则：对 `fde_networks` 中 `state ∈ {allocated, active}` 的每一行，取其 `subnet`（精确 `/29` 或 `/28`）生成一条来源规则；上述四处**全部复用这一派生结果**。
+Derivation rule: for every row in `fde_networks` whose `state ∈ {allocated, active}`, take its `subnet` (an exact `/29` or `/28`) and generate one origin rule; all four places above **reuse this one derived result**.
 
-派生 SQL（portal/reconciler 每次全量生成时执行）：
+Derived SQL (executed by portal/reconciler on every full generation):
 
 ```sql
 SELECT subnet
@@ -214,14 +214,14 @@ WHERE state IN ('allocated', 'active')
 ORDER BY subnet;
 ```
 
-两个具体示例（假设 `fde_networks` 现有两行）：
+Two concrete examples (assuming `fde_networks` currently holds two rows):
 
-| `fde_id` | `subnet` | `pool` | 派生的来源规则 |
+| `fde_id` | `subnet` | `pool` | The derived origin rule |
 |---|---|---|---|
-| alice | `10.200.1.0/29` | `default` | `ipAllowList` 一条 `10.200.1.0/29`；LLM `ClientIP(`10.200.1.0/29`)`；INPUT/DOCKER-USER `-s 10.200.1.0/29` |
-| bob（大 FDE） | `10.201.7.0/28` | `large` | `ipAllowList` 一条 `10.201.7.0/28`；LLM `ClientIP(`10.201.7.0/28`)`；INPUT/DOCKER-USER `-s 10.201.7.0/28` |
+| alice | `10.200.1.0/29` | `default` | one `ipAllowList` entry `10.200.1.0/29`; LLM `ClientIP(`10.200.1.0/29`)`; INPUT/DOCKER-USER `-s 10.200.1.0/29` |
+| bob (a large FDE) | `10.201.7.0/28` | `large` | one `ipAllowList` entry `10.201.7.0/28`; LLM `ClientIP(`10.201.7.0/28`)`; INPUT/DOCKER-USER `-s 10.201.7.0/28` |
 
-> **池范围 ≠ 放行范围**：`10.200.0.0/16` 与 `10.201.0.0/16` 只是 `fde_networks.subnet` 的**取值池**（子网从这两段中切出），**不是**放行范围；放行范围恒为 `fde_networks` 中实际存在的精确 `subnet`。任何把 `/16` 直接写进 `sourceRange` / `ClientIP` / iptables 的配置都是 bug。
+> **Pool range ≠ allow range**: `10.200.0.0/16` and `10.201.0.0/16` are only the **value pool** of `fde_networks.subnet` (subnets are carved out of these two blocks); they are **not** the allow range, and the allow range is always the exact `subnet` that actually exists in `fde_networks`. Any configuration that writes `/16` directly into `sourceRange` / `ClientIP` / iptables is a bug.
 
 ### 5.2 认证与授权链路执行顺序总表（四条链）
 
