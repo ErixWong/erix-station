@@ -674,23 +674,23 @@ Over the limit ⇒ `429 rate_limited` + `Retry-After`. The two verification gate
 
 ### 2.4 `POST /api/auth/logout`
 
-- 响应 `204`，**吊销**服务端 `login_sessions` 行（`auth.revokeSession()` 是 `UPDATE … revoked_at = now()`，**不删行**），并下发过期 cookie 清除客户端副本。
-- 未登录调用返回 `401 unauthorized`。
-- **#429（方案 B「凭证血缘」）：登出同时回收本次登录会话签发的预览凭证。**同一事务形状的
-  单语句 CTE：吊销 `login_sessions` 行 + 按 `preview_grants.login_session_id` 血缘把**仍
-  `state='active'`** 的 ticket 与派生 session 一并置 `revoked`（只撤 `active`、`revoked_at` 用
-  `COALESCE`——与 #252 撤 grant 口径同形；`used` 是历史事实不动）。登出后旧预览 cookie 打
-  forwardAuth 得 `401 preview_session_invalid`，重新从 portal 签票即恢复。
-  - **为什么回收落在登出时刻而不是 forwardAuth**：登录 cookie 是 host-only 于 `station.<base>` 的
-    （§2.5 / issue #6），物理上到不了预览 host，forwardAuth 请求里没有可判的登录主体
-    （§2.11a 原话「门在它身上没有可判的主体」）；回收只能发生在 portal 同时握着两套凭证语境的入口。
-    forwardAuth 保持每请求零新增查表。
-  - **多设备语义**：血缘按 `login_session_id` 命中，不按 `user_id` 连坐——A 在设备 1 登出，
-    设备 2 的登录会话所签预览票不受影响。
-  - **发布窗口**：`login_session_id` 可空（迁移 `0025`，不回填）。血缘缺失的存量活跃凭证登出救不了，
-    最迟闲置满 TTL 由 `expires_at` 到期（session 默认 15min **闲置**口径，#997 起 cookie 不带 `Max-Age`；⚠️ 这是闲置上限**不是**绝对寿命，见 §2.8「绝对上限」行），一次性窗口、无数据修复。
-  - 其它回收路径不变：用户 `disabled` 撤销该用户**全部** active grant（§2.9.3，含代签），
-    allocation `released` 撤销该 allocation 上全部 active（§2.8）；登出这条是**按血缘**的窄口径。
+- Responds with `204`, **revokes** the server-side `login_sessions` row (`auth.revokeSession()` is `UPDATE … revoked_at = now()`, **the row is not deleted**), and issues an expired cookie to clear the client-side copy.
+- A call made without a session returns `401 unauthorized`.
+- **#429 (plan B "credential lineage"): logging out also reclaims the preview credentials issued by this login session.** A single-statement CTE of the
+  same transaction shape: revoke the `login_sessions` row + follow the `preview_grants.login_session_id` lineage to also set the tickets and
+  derived sessions that are **still `state='active'`** to `revoked` (only `active` is revoked, `revoked_at` uses
+  `COALESCE` —— the same shape as #252's grant revocation in the terms of; `used` is a historical fact and is left untouched). After logging out, an old preview cookie hitting
+  forwardAuth gets `401 preview_session_invalid`; issuing a fresh ticket from the portal restores it.
+  - **Why the reclamation lands at logout time rather than at forwardAuth**: the login cookie is host-only on `station.<base>`,
+    (§2.5 / issue #6), so physically it cannot reach the preview host, and a forwardAuth request carries no identifiable login subject
+    (§2.11a's words: "the gate has no identifiable subject on it"); reclamation can only happen at the entrance where the portal holds both credential contexts at once.
+    forwardAuth keeps zero new table lookups per request.
+  - **Multi-device semantics**: the lineage matches by `login_session_id`, it does not implicate by `user_id` —— when A logs out on device 1,
+    the preview ticket signed by device 2's login session is unaffected.
+  - **Release window**: `login_session_id` is nullable (migration `0025`, no backfill). Existing active credentials whose lineage is missing cannot be rescued by logging out,
+    at the latest `expires_at` expires them once the full idle TTL is reached (session default 15min **idle** in the terms of, since #997 the cookie carries no `Max-Age`; ⚠️ this is an idle ceiling, **not** an absolute lifetime, see the "absolute ceiling" row of §2.8), a one-off window, no data repair.
+  - The other reclamation paths are unchanged: a user being `disabled` revokes **all** of that user's active grants (§2.9.3, including proxy-signed ones),
+    an allocation being `released` revokes every active on that allocation (§2.8); this logout path is a narrow one **by lineage**.
 
 ### 2.5 session cookie 属性
 
