@@ -715,39 +715,39 @@ by the admission rationale of §4 it should go through form factor ②/③ (P2/P
 **not copied over**: install by URL (= gives the user arbitrary code execution + arbitrary egress), OAuth/keychain (there is none in the container, and it conflicts with "credentials only on the platform"),
 launching all of them at session start (a per-run worker + pi measured 100 servers = 7 GB in practice).
 
-## 14. 形态③ hub：调用面 / 授权判据 / 凭据载体 / 审计事件（issue #946 阶段 2a，portal 侧）
+## 14. form factor ③ hub: the call surface / the authorization criteria / the credential carrier / the audit events (issue #946 phase 2a, portal side)
 
-**一句话**：私网 MCP server 的凭据**只住在平台**；FDE 容器**既不持凭据、也不直连私网**，
-它只能把「调哪个 server 的哪个工具、参数是什么」交给平台，由平台代打一次并回传结果。
+**in one sentence**: the credentials of private-network MCP servers **live only on the platform**; the FDE container **holds neither the credentials nor a direct connection to the private network**,
+it can only hand "which tool of which server to call, and what the arguments are" to the platform, and the platform makes the call once on its behalf and returns the result.
 
-为什么不让容器自己连：**拿到凭据就等于拿到「能直连那整片内网」的能力**。形态②（值注进容器 env）
-把这两样一起给了 FDE——容器里跑的是用户可控的代码，于是「私网只对平台可达」这条边界实际上
-是随凭据一起下发的。形态③把两者切开：**能力下发（能调哪个工具），凭据不下发（连不上别的）**。
-代价是多一次跳（容器 → 平台 → 私网），换来的是：换凭据不动 FDE、私网地址不出平台、
-一次调用有平台侧的账。
+why not let the container connect itself: **getting the credential equals getting the ability to "connect directly to that whole intranet"**. form factor ② (injecting values into the container env)
+gives both of these to the FDE together —— what runs inside the container is user-controllable code, so the boundary "the private network is reachable only by the platform" is in fact
+distributed together with the credential. form factor ③ cuts the two apart: **capability is distributed (which tool can be called), the credential is not distributed (cannot reach anything else)**.
+the cost is one extra hop (container → platform → private network), and what is gained is: changing the credential does not touch the FDE, private-network addresses do not leave the platform,
+a single call has a platform-side record.
 
-### 14.1 调用面
+### 14.1 the call surface
 
-- 端点：`POST /api/internal/mcp/hub/call`（挂在既有 `/api/internal/*` 段里，鉴权沿用
-  **per-container Bearer token**，不另造第二套；契约见 `docs/api/portal.md` §4.18-3）。
-- 入参只有三样：`{ slug, tool, args }`；出参 `{ ok: true, result }`（`result` 是 MCP
-  `tools/call` 的原样返回）或 `{ ok: false, error: { code } }`。
-- **FDE 身份只从容器 token 推出**（`fde_name` 在 `identity.container` 上、不在 `user` 上——
-  这条与 `/api/internal/mcp/servers` 同一个坑同一个写法），不接受 body/query 指定 FDE。
-- 进程池（`portal/src/mcp-hub.js`）：按 `slug` **懒启动 + 常驻复用**；进程死亡或超时 ⇒
-  **本次调用不重试**（`tools/call` 可能已执行完副作用，§0 结论 6 同口径），下一次调用再把它拉起来。
-- 重启**指数退避且有上限**：只有「启动 / 握手失败」才计失败（起来之后死掉不计，否则一次崩溃
-  就把下次调用压住），退避 `250 ms` 起、`×2`、封顶 `30 s`；窗口内的新调用直接 `429 mcp_backoff`
-  ——**闸门拦在 spawn 之前**，所以「别无限重试打爆私网」是靠不 spawn 兑现的，不是靠 sleep。
-- 进程纪律**照抄 §6.8 / §12.1**（`detached:true` 自成进程组 ⇒ kill 打 `-pgid`；
-  `stdin.end()` → `SIGTERM` → 宽限 → `SIGKILL`；组长自然退出**不补刀**；env **白名单** + 槽位值）。
-  **不 import `runner/lib/mcp-client.js`**：portal 镜像的构建上下文与 `runner/` 隔离
-  （同 `portal/src/build-info.js` 的「跳包不 import，测试钉同步」口径），而且两边生命周期本来就不同
-  （runner 那份是**每 run 一次**、run 收尾全停；hub 要**跨 run 常驻**）。
-- **兜底硬地板**：hub 在 `process.on('exit')` 里对在册子进程整组 `SIGKILL`，并在回收时销毁三个管道。
-  理由不是整洁而是**挂死**：组长 `detached:true` ⇒ 子进程不随宿主退出，孤儿握着**继承来的 stdout
-  写端**，任何拿着同一写端的进程都能让「读端永远等不到 EOF」（实测：`node --test` 因一个孤儿
-  假 server 整片卡住）。平台侧没有 agentd 可以补杀，所以这条必须自己在进程里做（判据 HA-10）。
+- endpoint: `POST /api/internal/mcp/hub/call` (mounted in the existing `/api/internal/*` section, authentication reuses
+  **per-container Bearer token**, no second scheme is built; the contract is in `docs/api/portal.md` §4.18-3).
+- the input has only three fields: `{ slug, tool, args }`; the output is `{ ok: true, result }` (`result` is the verbatim return of MCP
+  `tools/call`) or `{ ok: false, error: { code } }`.
+- **the FDE identity is derived only from the container token** (`fde_name` is on `identity.container`, not on `user` ——
+  this is the same pitfall and the same handling as `/api/internal/mcp/servers`), and the body/query may not specify the FDE.
+- the process pool (`portal/src/mcp-hub.js`): by `slug` **lazy start + resident reuse**; a process dying or timing out ⇒
+  **this call is not retried** (`tools/call` may already have run its side effects, in the same terms as conclusion 6 of §0), and it is launched again on the next call.
+- restart uses **exponential backoff with a ceiling**: only "start / handshake failure" counts as a failure (dying after it is up is not counted, otherwise one crash
+  would hold back the next call), the backoff starts at `250 ms`, `×2`, capped at `30 s`; a new call within the window gets `429 mcp_backoff` straight away
+  ——**the gate blocks before spawn**, so "do not hammer the private network with infinite retries" is delivered by not spawning, not by sleeping.
+- process discipline **copies §6.8 / §12.1 verbatim** (`detached:true` forms its own process group ⇒ kill hits `-pgid`;
+  `stdin.end()` → `SIGTERM` → grace → `SIGKILL`; the group leader exiting naturally **no finish-off**; env **whitelist** + slot values).
+  **does not import `runner/lib/mcp-client.js`**: the build context of the portal image is isolated from `runner/`
+  (in the same terms as `portal/src/build-info.js`'s "cross-package, do not import; tests pin the sync"), and the two lifecycles are different to begin with
+  (the runner one is **once per run** and fully stopped at run end; the hub must **stay resident across runs**).
+- **the fallback hard floor**: the hub `SIGKILL`s the whole group of registered child processes inside `process.on('exit')`, and destroys the three pipes during reaping.
+  the reason is not tidiness but **hanging**: with the group leader `detached:true` ⇒ the child does not exit with the host, and an orphan holds **the inherited stdout
+  write end**, and any process holding the same write end can make "the read end never reaches EOF" (measured: because of one orphan fake server, `node --test`
+  hung as a whole). on the platform side there is no agentd that can finish off for us, so this must be done inside the process itself (criterion HA-10).
 
 ### 14.2 授权判据（三条**全部**成立才放行）
 
