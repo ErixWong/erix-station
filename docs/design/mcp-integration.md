@@ -341,14 +341,14 @@ export function createMcpTool({ pool, log })
 
 ```jsonc
 { "name": "mcp",
-  "description": "Call MCP servers configured on the platform. list shows which servers exist; search finds tools (uses the local metadata cache, searchable even when a server is not connected); call invokes a tool; status shows the connection state.",
+  "description": "调用平台配置的 MCP 服务器。list 看有哪些 server；search 找工具（用本地元数据缓存，server 没连也能搜）；call 调工具；status 看连接态。", // English gloss: list = which servers exist; search = find tools via the local metadata cache, works even when a server is not connected; call = invoke a tool; status = the connection state
   "inputSchema": { "type": "object",
     "properties": {
       "action": { "type": "string", "enum": ["list","search","call","status"] },
-      "server": { "type": "string", "description": "server name (required for call)" },
-      "tool":   { "type": "string", "description": "tool name (required for call)" },
-      "args":   { "type": "object", "description": "tool arguments, passed through verbatim" },
-      "query":  { "type": "string", "description": "search keyword" } },
+      "server": { "type": "string", "description": "server 名（call 时必填）" }, // gloss: server name, required for call
+      "tool":   { "type": "string", "description": "工具名（call 时必填）" }, // gloss: tool name, required for call
+      "args":   { "type": "object", "description": "工具参数，原样透传" }, // gloss: tool arguments, passed through verbatim
+      "query":  { "type": "string", "description": "search 关键词" } }, // gloss: search keywords
     "required": ["action"] } }
 ```
 
