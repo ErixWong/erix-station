@@ -505,81 +505,81 @@ After a `run_start` arrives:
 
 ## 7. Event paths and seq
 
-### 7.1 端到端路径
+### 7.1 End-to-end path
 
 ```
-引擎回调（onEvent/onDelta/onReasoningDelta/onToolCall/onJudge；同步 void，src/loop.js:1124-1126）
+Engine callbacks (onEvent/onDelta/onReasoningDelta/onToolCall/onJudge; synchronous void, src/loop.js:1124-1126)
   │  <1ms
   ▼
-worker 内存队列（client_event_id = run_id:attempt:计数；溢出走 spool，§7.5）
-  │  IPC event（drain 循环）
+worker in-memory queue (client_event_id = run_id:attempt:counter; overflow goes to the spool, §7.5)
+  │  IPC event (drain loop)
   ▼
-agentd 批量缓冲（250ms 或 2KB 先到者触发 ⚠️）
-  │  POST /api/internal/runs/:id/events（at-least-once，无限重试）
+agentd batch buffer (triggered by whichever comes first: 250ms or 2KB ⚠️)
+  │  POST /api/internal/runs/:id/events (at-least-once, unlimited retries)
   ▼
-portal：事务内 chat_sessions.last_seq 逐条 +1 分配 seq
-       → INSERT run_events（client_event_id 去重）
-       → 提交后进程内 EventEmitter 广播
-  │  SSE（id: <seq>；portal.md §5）
+portal: assigns seq inside the transaction by incrementing chat_sessions.last_seq by 1, one row at a time
+       → INSERT run_events (deduplicated by client_event_id)
+       → after commit, in-process EventEmitter broadcast
+  │  SSE (id: <seq>; portal.md §5)
   ▼
-浏览器 EventSource（断线 Last-Event-ID 补发，portal.md §5.2）
+Browser EventSource (after a disconnect, replays using Last-Event-ID, portal.md §5.2)
 ```
 
-### 7.2 批量参数
+### 7.2 Batch parameters
 
-| 参数 | 值 | 说明 |
+| Parameter | Value | Description |
 |---|---|---|
-| 时间窗口 | **250ms**（⚠️ 待决策者确认） | 到点即发，不论条数 |
-| 大小窗口 | **2KB**（⚠️） | 累积 payload 字节到阈值立即发（delta 洪峰时实际批次间隔远小于 250ms） |
-| 单批上限 | 200 条 / 256KB | 防单请求过大；超出切多批顺序发送 |
-| 顺序 | worker 单 run 内严格按 `client_event_id`（`run_id:attempt:计数`）递增 | 引擎回调本身有序；批量不重排；跨 attempt 由 attempt 前缀分界（§7.3） |
+| Time window | **250ms** (⚠️ pending confirmation by the decision-maker) | Flush when the window elapses, regardless of event count |
+| Size window | **2KB** (⚠️) | Flush immediately once accumulated payload bytes reach the threshold (during a delta flood the actual batch interval is far below 250ms) |
+| Per-batch cap | 200 events / 256KB | Keeps a single request from growing too large; the excess is split into multiple batches sent in order |
+| Order | Within one run the worker increments strictly per `client_event_id` (`run_id:attempt:counter`) | The engine callbacks are themselves ordered; batching never reorders them; across attempts the attempt prefix is the boundary (§7.3) |
 
-### 7.3 幂等与 seq
+### 7.3 Idempotency and seq
 
-- **at-least-once**：agentd 只有在收到 `200` 后才从缓冲确认删除；任何失败重试整批。
-- **幂等键**：`client_event_id`（`run_id + ":" + attempt + ":" + 单调计数`，worker 生成）。portal 端 `INSERT ... ON CONFLICT (run_id, client_event_id) DO NOTHING`，响应 `stored` 为实际插入数；重复批次安全。
-  - ✅ **已落地**：`run_events.client_event_id text` + `UNIQUE(run_id, client_event_id)` 已在 schema.sql（§3 run_events / model.md §1.12）；原「待补列」待办删除。
-  - **attempt 前缀（issue #8，重启不碰撞）**：`attempt` = 本次 start 次数（claim 后 `run_queue.attempts`，经 ticket `run.attempt` / IPC `run_start.attempt` 下发）；`计数` 为该 attempt 内从 0 递增。re-claim 后新 worker 计数归零也不与旧 attempt 碰撞——否则旧 attempt 的 `run_id:0`、`run_id:1` 会被新 attempt 当重复丢弃。
-- **只有 durable 档落库（issue #502）**：U3 的投递语义（at-least-once、`client_event_id` 幂等、批次 200 条、202/207 响应）**对全部档位不变**；变的是 portal 侧的落库面——`eventTierOf(type) === EVENT_TIER_STREAM` 的事件**不 INSERT、不分配 `seq`**，直接进 SSE（帧里**不带 `id:`**，免得浏览器把碎片记进 `Last-Event-ID`）。协议形状零变更：runner 仍然照发，`worker.js` 的 `client_event_id` 计数仍然逐事件递增，agentd 读的还是 `data.stored`。
-- **seq 分配**：portal 在**同一事务**内 `UPDATE chat_sessions SET last_seq = last_seq + 1 ... RETURNING`（model.md §1.6），只对 durable 档逐事件分配；`seq` 因此**允许跳号**（碎片不占号 + 重复投递烧号），客户端不得拿跳号当丢事件；`UNIQUE(session_id, seq)` 兜底（schema.sql §5 run_events）。seq 只在 portal 产生——worker/agentd 永不自造 seq。
-- **缺口检测（#502 后口径已改：跳号不是缺口）**：前端**不得**拿「`id` 跳号」当丢事件或重连触发条件——
-  `seq` 现在只对 **durable 档**逐事件分配，碎片不占号、重投会烧号 ⇒ 跳号是**常态**（见 §7.3 上面那条）。
-  真正的丢失信号只有两个：① portal 主动发的 `event: resync` 控制帧（补发前缓冲溢出，portal.md §5.1）；
-  ② 浏览器 `EventSource` 自己断线重连（天然携带 `Last-Event-ID`，补发 `seq > lastEventId` 的全部事件）。
-  重连游标用**本地已收到的最大 `seq`**（portal.md §5.1/#25 裁决）。portal 广播层仍按 seq 顺序推送（事务提交乱序时按 seq 重排后再发）。
-- **断线重放**：portal 端语义已在 portal.md §5.2 定义（补发大于 `Last-Event-ID` 的全部事件）；容器侧 portal↔agentd 通道**无重放概念**——agentd 未确认的事件本地持有，重连后续传。
-- **排序语义澄清（issue #8，解决「乱序不影响正确性」vs「严格递增」的矛盾）**：二者指不同的东西——
-  - `seq` 是 **session 全局回放游标**：按**到达顺序**分配、**单调递增**（SSE `Last-Event-ID` 依据）、
-    **自 #502 起允许跳号**（stream 档不分配 + 重投烧号，§7.3）——**「无空洞」已不是验收判据**；
-    它不是 run 内逻辑顺序。
-  - run 内**逻辑顺序**由 `client_event_id` 的 `(attempt, 计数)` 编码。
-  - 「乱序不影响正确性」成立，因为：① 逐事件 `client_event_id` 幂等去重，重复/乱序到达不产生副作用；② 事件自包含（无位置依赖）；③ 投递纪律保证 attempt N 的事件在 attempt N+1 之前全部 200 确认或丢弃（§7.5/§7.6），DB 内不存在跨 attempt 乱序混合。「严格递增」只对 `seq` 游标成立，二者不冲突。
+- **at-least-once**: agentd acknowledges and deletes from its buffer only after receiving `200`; on any failure the whole batch is retried.
+- **Idempotency key**: `client_event_id` (`run_id + ":" + attempt + ":" + monotonic counter`, generated by the worker). On the portal side, `INSERT ... ON CONFLICT (run_id, client_event_id) DO NOTHING`, and `stored` in the response is the number of rows actually inserted; duplicate batches are safe.
+  - ✅ **Landed**: `run_events.client_event_id text` + `UNIQUE(run_id, client_event_id)` are already in schema.sql (§3 run_events / model.md §1.12); the earlier "column still to be added" TODO is deleted.
+  - **attempt prefix (issue #8, no collision across restarts)**: `attempt` = which start this is (after claim, `run_queue.attempts`, delivered via ticket `run.attempt` / IPC `run_start.attempt`); `counter` increments from 0 within that attempt. After a re-claim, a new worker resetting the counter to zero still cannot collide with the old attempt — otherwise the old attempt's `run_id:0`, `run_id:1` would be discarded by the new attempt as duplicates.
+- **Only the durable tier is persisted (issue #502)**: U3's delivery semantics (at-least-once, `client_event_id` idempotency, batches of 200 events, 202/207 responses) are **unchanged for all tiers**; what changes is the portal side's persistence surface — events with `eventTierOf(type) === EVENT_TIER_STREAM` are **not INSERTed and are not assigned a `seq`**, and go straight to SSE (the frame carries **no `id:`**, so the browser does not record fragments into `Last-Event-ID`). Zero change in protocol shape: the runner still sends as before, the `client_event_id` counter in `worker.js` still increments per event, and agentd still reads `data.stored`.
+- **seq allocation**: the portal, inside **the same transaction**, runs `UPDATE chat_sessions SET last_seq = last_seq + 1 ... RETURNING` (model.md §1.6), allocating one per event only for the durable tier; `seq` therefore **is allowed to skip numbers** (fragments take no number + duplicate delivery burns numbers), and clients must not treat a skipped number as a lost event; `UNIQUE(session_id, seq)` backs this up (schema.sql §5 run_events). seq is produced only by the portal — worker/agentd never mint a seq themselves.
+- **Gap detection (the criterion changed after #502: a skipped number is not a gap)**: the front end **must not** treat "`id` skipped a number" as a lost event or as a trigger to reconnect —
+  `seq` is now allocated per event only for the **durable tier**; fragments take no number and redelivered batches burn numbers ⇒ skipping is **the norm** (see the item above in §7.3).
+  There are only two real loss signals: ① a `event: resync` control frame that the portal sends on its own initiative (the pre-replay buffer overflowed, portal.md §5.1);
+  ② the browser's own `EventSource` disconnecting and reconnecting (which naturally carries `Last-Event-ID`, replaying all events with `seq > lastEventId`).
+  The reconnect cursor uses **the largest `seq` already received locally** (portal.md §5.1/#25 ruling). The portal's broadcast layer still pushes in seq order (when transactions commit out of order, events are reordered by seq before sending).
+- **Reconnect replay**: the portal-side semantics are already defined in portal.md §5.2 (replay all events greater than `Last-Event-ID`); the container-side portal↔agentd channel has **no concept of replay** — events not yet acknowledged by agentd are held locally and continue being sent after reconnection.
+- **Ordering semantics clarified (issue #8, resolving the contradiction between "out-of-order does not affect correctness" and "strictly increasing")**: the two refer to different things —
+  - `seq` is the **session-global replay cursor**: allocated in **arrival order**, **monotonically increasing** (the basis for SSE `Last-Event-ID`),
+    **skipping numbers is allowed since #502** (the stream tier gets no allocation + redelivery burns numbers, §7.3) — **"no holes" is no longer an acceptance criterion**;
+    it is not the logical order within a run.
+  - The **logical order** within a run is encoded by `client_event_id`'s `(attempt, counter)`.
+  - "Out-of-order does not affect correctness" holds because: ① per-event `client_event_id` idempotent deduplication means duplicate or out-of-order arrivals produce no side effects; ② events are self-contained (no positional dependencies); ③ delivery discipline guarantees that all of attempt N's events are either acknowledged with 200 or discarded before attempt N+1 (§7.5/§7.6), so no cross-attempt out-of-order mixing exists in the DB. "Strictly increasing" holds only for the `seq` cursor; the two do not conflict.
 
-### 7.4 背压上限与应急持久化
+### 7.4 Backpressure limits and emergency persistence
 
-| 环节 | 上限（⚠️ 待决策者确认） | 超限行为 |
+| Stage | Limit (⚠️ pending confirmation by the decision-maker) | Behaviour when exceeded |
 |---|---|---|
-| worker 内存队列 | 10000 条或 4MB | 溢出写入 **spool 文件**（§7.5）；drain 后优先补发 spool。**注意：这只是事件通道的应急缓冲，不是 transcript 副本**（D2' 纯 DB 不受影响） |
-| agentd 每 run 缓冲 | 20000 条或 8MB | 超限同样落 spool；run 结束后 spool 重传完成才删除文件 |
-| agentd → portal POST | 无限重试（§4.5） | 事件不丢的保证点；终态 barrier 见 §7.6 |
+| worker in-memory queue | 10000 events or 4MB | Overflow is written to the **spool file** (§7.5); after draining, spool is replayed first. **Note: this is only the event channel's emergency buffer, not a copy of the transcript** (D2' pure DB is unaffected) |
+| agentd per-run buffer | 20000 events or 8MB | Exceeding the limit likewise lands in spool; the file is deleted only after spool retransmission finishes once the run has ended |
+| agentd → portal POST | unlimited retries (§4.5) | the point that guarantees events are not lost; the terminal-state barrier is in §7.6 |
 
-### 7.5 spool 契约（事件通道应急缓冲，issue #8）
+### 7.5 spool contract (event-channel emergency buffer, issue #8)
 
-> **P1 实现状态**：P1 为**内存缓冲**（固定窗口 + 退避重试，`runner/agentd.js`），**spool 落盘未实现**——本节落盘/fsync/`.ack` 游标/配额（`spool_full`）/启动扫描重传为 P2 契约；`runner/README.md` 与 `user-space.md` 的目录权限按契约先行保留。
+> **P1 implementation status**: P1 is an **in-memory buffer** (fixed window + backoff retry, `runner/agentd.js`); **spool persistence to disk is not implemented** — this section's disk persistence/fsync/`.ack` cursor/quota (`spool_full`)/startup-scan retransmission are the P2 contract; the directory permissions in `runner/README.md` and `user-space.md` are reserved ahead of time per the contract.
 >
-> spool 是**容器本地投递缓冲**，不是真相（真相在 `run_events`，第③层）；不是 transcript 副本（D2'）。容器内路径与用户空间物化契约对齐——**见 `docs/design/user-space.md`**；本文按 `~/.cache/station/spool/<run_id>.jsonl`（= `/home/<user>/.cache/station/spool/`，映射宿主 `/srv/erix/users/<fde>/home/.cache/station/spool/<run_id>.jsonl`，HOME bind mount 持久卷）写死，最终以 user-space.md 为准。
+> spool is the **container-local delivery buffer**, not the truth (the truth is in `run_events`, tier ③); it is not a copy of the transcript (D2'). The in-container path aligns with the user-space materialization contract — **see `docs/design/user-space.md`**; this document pins it as `~/.cache/station/spool/<run_id>.jsonl` (= `/home/<user>/.cache/station/spool/`, mapping to the host `/srv/erix/users/<fde>/home/.cache/station/spool/<run_id>.jsonl`, a HOME bind-mount persistent volume), with user-space.md as the final authority.
 
-| 项 | 契约 |
+| Item | Contract |
 |---|---|
-| 位置与持久卷 | `~/.cache/station/spool/<run_id>.jsonl`（每 run 一个文件；在 HOME bind mount 内，见 user-space.md §2.4），**必须落在持久卷上**——容器重建后 spool 不丢，新 agentd 可扫描重传 |
-| 格式与 append+fsync | append-only JSONL（每行一个事件 `{client_event_id, type, ts, payload}`）；`O_APPEND` 写入，**每个批次 `fsync`（fdatasync）后再视为已持久**，防止容器/进程崩溃丢尾部 |
-| ack 游标 | 每个 spool 配兄弟 `.ack` 文件记录「已 200 确认」的字节偏移/行号，ack 后 fsync；重启时从 ack 游标续传。**正确性不依赖 ack 游标**——`client_event_id` 幂等去重使「从 0 重传」也安全，ack 游标只是避免重复发送的优化 |
-| 损坏检测与修复 | 扫描时逐行 JSON 解析；若末行不完整（撕裂写），**截断到最后一个完整换行**、丢弃残缺尾行（该尾行从未 ack，run resume 时从 checkpoint 续跑，丢失仅限崩溃 attempt 的流式事件，非真相）；记日志告警 |
-| 配额与写满 | 每 run 上限（如 256MB）+ 每容器总上限（如 1GB，⚠️）。写满时：agentd 停止接收新事件（worker 内存队列继续吸收）；若内存队列也满 → worker 触发 `spool_full` 错误 → run 失败（`spool_full`，retryable）——**事件不静默丢，显式失败** |
-| 重启扫描 | agentd 启动时扫描 `spool/` 目录：损坏修复（截断）→ 逐文件按序重传未 ack 行 → **在 claim/启动新 run 之前完成**（保证旧 attempt 事件先于新 attempt 进入 DB） |
-| 删除时机 | 满足两个条件才删：① run 已终态（finished/failed/cancelled）② ack 游标到达 EOF（全部 200 确认）。终态 run 的 spool 由后台 sweep 定期清理；孤儿 spool（run_id 不存在/终态已久）同样 sweep |
+| Location and persistent volume | `~/.cache/station/spool/<run_id>.jsonl` (one file per run; inside the HOME bind mount, see user-space.md §2.4), **must land on a persistent volume** — after the container is rebuilt the spool is not lost, so a new agentd can scan and retransmit it |
+| Format and append+fsync | append-only JSONL (one event per line, `{client_event_id, type, ts, payload}`); written with `O_APPEND`, and **each batch counts as persisted only after `fsync` (fdatasync)**, so a container/process crash does not lose the tail |
+| ack cursor | each spool has a sibling `.ack` file recording the byte offset/line number of what has been acknowledged with 200, and it is fsynced after acking; on restart, retransmission resumes from the ack cursor. **Correctness does not depend on the ack cursor** — `client_event_id` idempotent deduplication makes retransmitting from 0 safe as well; the ack cursor is only an optimization to avoid duplicate sends |
+| Corruption detection and repair | while scanning, parse each line as JSON; if the last line is incomplete (torn write), **truncate to the last complete newline** and discard the partial tail line (that tail line was never acked; run resume continues from the checkpoint, and the loss is limited to the crashed attempt's streaming events, not the truth); log a warning |
+| Quota and filling up | per-run cap (e.g. 256MB) + per-container total cap (e.g. 1GB, ⚠️). When full: agentd stops accepting new events (the worker's in-memory queue keeps absorbing); if the in-memory queue is also full → the worker raises the `spool_full` error → the run fails (`spool_full`, retryable) — **events are never dropped silently; the failure is explicit** |
+| Restart scan | when agentd starts it scans the `spool/` directory: corruption repair (truncation) → retransmit un-acked lines in order, file by file → **completed before claiming/starting any new run** (guaranteeing the old attempt's events enter the DB before the new attempt's) |
+| Deletion timing | deleted only when both conditions hold: ① the run is terminal (finished/failed/cancelled) ② the ack cursor has reached EOF (everything acknowledged with 200). Spools of terminal runs are cleaned periodically by a background sweep; orphan spools (run_id does not exist / terminal for a long time) are swept the same way |
 
-> 与 §7.4 的边界：spool 只缓冲「尚未被 portal 200 确认」的**事件批**（第③层）；transcript（第②层）与 checkpoint 无本地副本（D2'）。spool 不落 DB（schema.sql §5 已注明「spool 非 DB 表」）。
+> The boundary with §7.4: spool buffers only the **event batches** not yet acknowledged with 200 by the portal (tier ③); the transcript (tier ②) and the checkpoint have no local copy (D2'). spool is not persisted to the DB (schema.sql §5 already notes "spool is not a DB table").
 
 ### 7.6 `run_end` 唯一产生方、事件 batch ack 与 U2 终态 barrier（issue #8）
 
