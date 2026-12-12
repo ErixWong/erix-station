@@ -412,37 +412,37 @@ Control group (same operation, different identity): `chmod 2770` as `gid=1000` �
 
 setgid affects only **the group of newly created children**, it changes not a single mode bit; "whether the group can write" is decided by **umask (which decides the mode bits)** and **group membership (which decides who is in the group)**. To really let some new process (whose primary group is not 1000) also collaborate on the user space, the correct action is to add it into GID 1000 / set `fsgid=1000`, or adjust `umask`; **adding a setgid bit to its directory does not solve this problem**. ⚠ Do not touch `cap_add` merely to "make the document come true as 2770" —— that puts the cart before the horse (issue #273 explicitly chooses C: change the framing, do not add the cap).
 
-### 6.3 禁止 symlink / path traversal（写侧硬规则）
+### 6.3 symlink / path traversal forbidden (hard rule on the write side)
 
-materializer 所有写入路径**只能由 DB 白名单值派生**，并做符号链接防御：
+All of the materializer's write paths **can only be derived from DB allowlist values**, and it applies symlink defense:
 
-1. **名字白名单**：`<fde>` 与 `<project>` 只取 DB 值，`<project>` 受 `CHECK (name ~ '^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$')` 约束（schema.sql），`<fde>` 同受用户名校验——**不可能**出现 `..`、`/`、绝对路径、空段。任何拼出的路径先 `realpath`/规范校验，越出 `/srv/erix/users/<fde>/` 即拒。
-2. **`O_NOFOLLOW` + `O_EXCL`**：写 temp 用 `O_CREAT|O_EXCL|O_NOFOLLOW`；rename 前对**目标路径的每一段目录**做 `lstat` 校验：是符号链接 → **拒绝 + 告警**（视为 FDE 篡改，`materialize_path_tampered`）。`rename()` 本身**不跟随目标文件的符号链接**（替换的是链接本身），所以最终文件不能被预置 symlink 劫持；真正要防的是**目录段**被换成 symlink（如把 `projects/proj1/.erix` 换成指向他 FDE 目录的链接）。
-3. **先建目录、后写文件**：materializer 先 `mkdir -p` 并校验目录属主（不满足则 `chown`/重建），再写文件；目录缺失时创建，目录为 symlink 时拒写。
-4. **从不读回用户空间内容做决策**：materializer 的输入**只来自 DB**，不把用户空间文件当输入——避免「FDE 篡改文件 → 平台行为被污染」。
+1. **Name allowlist**: `<fde>` and `<project>` only take DB values, `<project>` is constrained by `CHECK (name ~ '^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$')` (schema.sql), `<fde>` is likewise subject to the username validation —— it is **impossible** for `..`, `/`, an absolute path, or an empty segment to appear. Any assembled path first goes through `realpath`/canonicalization validation; anything escaping `/srv/erix/users/<fde>/` is rejected.
+2. **`O_NOFOLLOW` + `O_EXCL`**: the temp is written with `O_CREAT|O_EXCL|O_NOFOLLOW`; before rename, every directory segment of **the target path** is validated with `lstat`: if it is a symlink → **reject + alert** (treated as FDE tampering, `materialize_path_tampered`). `rename()` itself **does not follow the target file's symlink** (what it replaces is the link itself), so the final file cannot be hijacked by a pre-planted symlink; what really has to be defended against is a **directory segment** being swapped for a symlink (e.g. `projects/proj1/.erix` swapped for a link pointing into another FDE's directory).
+3. **Create the directory first, then write the file**: the materializer first `mkdir -p` and validates the directory's owner (if it does not satisfy, `chown`/recreate), then writes the file; a missing directory is created, a directory that is a symlink is refused for writing.
+4. **Never read user-space content back to make decisions**: the materializer's input **comes only from the DB**, and it does not treat user-space files as input —— to avoid "FDE tampers with a file → platform behavior gets polluted".
 
 ---
 
-### 6.4 入向通道：portal 代替用户往牢笼里写文件（issue #472 片 B）
+### 6.4 The inbound channel: portal writes files into the cage on behalf of the user (issue #472 slice B)
 
-§5~§6 通篇是**出向**：materializer 从 DB 派生内容、往用户空间发布平台文件，「从不读回用户空间内容做决策」（§6.3 第 4 条）。
-`POST /api/files/upload` 是第一个**入向**通道：内容是用户递进来的字节，portal 以 **root** 落盘。
-它不复用 outbox/revision（那是「平台拥有的文件」的机制，上传的文件平台不拥有、也不重物化），但**权限与路径纪律完全继承本节**：
+§5~§6 are throughout about the **outbound** direction: the materializer derives content from the DB and publishes platform files into the user space, "Never read user-space content back to make decisions" (§6.3 item 4).
+`POST /api/files/upload` is the first **inbound** channel: the content is bytes handed in by the user, and portal writes it to disk as **root**.
+It does not reuse outbox/revision (that is the mechanism for "platform-owned files"; uploaded files are not owned by the platform and are not re-materialized either), but **the permission and path discipline carries over from this section in full**:
 
-| 规则 | 上传通道的落地 |
+| Rule | How the upload channel lands it |
 |---|---|
-| §6.1 portal 写入身份是 root | **必须 `chown` 到 `fdeUid`/`fdeGid`（1000/1000）**。⚠ uid 和 gid **两个都要传**：`fchown(fd, uid, -1)` 会留下 `gid=0`（root 组），于是文件在用户自己的工位里、却属于 root 组，容器内的 agent（1000/1000）**改不动自己刚收到的东西** —— 这是「上传成功但后续写不进去」的成因，比直接报错难查 |
-| §6.2 组写位由属组 + umask 达成，不靠 setgid | 落盘模式固定 **`0660`**（`dirs.UPLOAD_FILE_MODE`）：属主可写 + 同组可写。`0600` 会把 worker（1002，同组 1000）挡在外面 |
-| §6.3 禁 symlink / traversal | 目录段复用 `resolveJailedRoot`（逐段 `lstat` 拒 symlink、越界 400）；**最终目标是 symlink 一律 400，与是否覆盖无关**（`rename` 替换的是链接本身 ⇒ 覆盖语义保不住 jail）。`name` 是单段名 + 255 **字节**上限（ext4 `NAME_MAX`）|
-| §5.1 原子写 | 逐 chunk 写同目录 temp → `fchmod`/`fchown` → `fsync` → 提交 temp 改名进位；**任何失败路径都不留 `.tmp`**（超限/断流/提交失败先 unlink）|
-| §6.3「不读回用户空间做决策」 | 仍然成立：上传只**写**，写之前只看目标的 `lstat` 形态（symlink/目录/存在性），从不把用户空间的内容当平台决策的输入 |
+| §6.1 portal's write identity is root | **must `chown` to `fdeUid`/`fdeGid` (1000/1000)**. ⚠ uid and gid **both must be passed**: `fchown(fd, uid, -1)` leaves `gid=0` (the root group), so the file sits in the user's own workstation yet belongs to the root group, and the agent inside the container (1000/1000) **cannot modify the thing it just received** —— this is the cause of "the upload succeeded but the later write cannot get in", harder to investigate than a straight error |
+| §6.2 the group-write bit is achieved by group ownership + umask, not by setgid | the on-disk mode is fixed at **`0660`** (`dirs.UPLOAD_FILE_MODE`): owner-writable + group-writable. `0600` would shut worker (1002, same group 1000) out |
+| §6.3 symlink / traversal forbidden | the directory segments reuse `resolveJailedRoot` (per-segment `lstat` rejects symlinks, an escape gives 400); **if the final target is a symlink it is 400 without exception, regardless of whether it is an overwrite** (`rename` replaces the link itself ⇒ overwrite semantics cannot preserve the jail). `name` is a single-segment name + a 255 **byte** ceiling (ext4 `NAME_MAX`) |
+| §5.1 atomic write | write a temp in the same directory chunk by chunk → `fchmod`/`fchown` → `fsync` → commit by renaming the temp into place; **no failure path leaves a `.tmp` behind** (over-limit / broken stream / failed commit unlink first) |
+| §6.3 "do not read user space back to make decisions" | still holds: the upload only **writes**, and before writing it only looks at the target's `lstat` shape (symlink/directory/existence), it never treats user-space content as input for a platform decision |
 
-**no-clobber 是这条通道独有的一条**：出向通道的文件由平台拥有，重物化时**理应**替换；入向的文件是用户的，
-静默覆盖 = 丢掉用户的东西。所以提交点用 `link()`（`EEXIST` ⇒ `409 file_exists`）而不是 `rename()`
-——`rename` **总是**替换目标，「先 `lstat` 再 rename」两步之间目标可被容器内的 agent 创建，
-那半截用户数据就在一次看起来成功的上传里没了。`overwrite=1` 是用户明确表过态以后的事。
+**no-clobber is the one rule unique to this channel**: files on the outbound channel are owned by the platform and **ought to** be replaced when re-materialized; the inbound files belong to the user,
+silently overwriting = throwing away the user's stuff. So the commit point uses `link()` (`EEXIST` ⇒ `409 file_exists`) instead of `rename()`
+—— `rename` **always** replaces the target, and between the two steps of "first `lstat`, then rename" the target can be created by the agent inside the container,
+that partial user data would be gone inside an upload that looks successful. `overwrite=1` is something that happens only after the user has explicitly said so.
 
-契约与错误码：`docs/api/portal.md` §4.14；上限旋钮：`docs/env.md` §10.1 的 `FILE_UPLOAD_MAX_BYTES`。
+Contract and error codes: `docs/api/portal.md` §4.14; the ceiling knob: `FILE_UPLOAD_MAX_BYTES` in `docs/env.md` §10.1.
 
 
 ---
