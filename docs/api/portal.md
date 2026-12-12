@@ -647,15 +647,15 @@ whether this account has an email bound, see the anti-enumeration entry below), 
 
 #### `POST /api/auth/password-reset/verify` · body `{login, code, new_password}`
 
-| 情形 | 响应 |
+| Case | Response |
 |---|---|
-| 成功 | `200 {"status": "ok"}`；**同一事务**内：① `UPDATE users SET password_hash=…, must_change_password=false`（**本人设的口令，不再强制改密**，与 §8.14 管理员重置相反）② **全量吊销**该用户会话（旧口令的副本必须当场失效，与 §8.14 同口径）③ 消费该码（`consumed_at`）④ 审计 `auth.password_reset_completed`（不记口令）|
-| 码错 / 已过期 / 尝试用尽 / login 不存在 | `401 password_reset_code_invalid`「验证码无效或已过期」（`en: "The verification code is invalid or has expired"`）——**四种同形同码**，否则本端点就是一台账号存在性探针 |
-| 新口令不合规（空 / 超 `MAX_PASSWORD_LENGTH`）| `400 validation_failed` + `details.field="new_password"`（与 §2.6a 同一把尺：`validatePassword` + 热读上限）|
-| `login` 或 `code` 缺失 | `400 validation_failed` |
+| Success | `200 {"status": "ok"}`; within the **same transaction**: ① `UPDATE users SET password_hash=…, must_change_password=false` (**a passphrase set by the person themselves, no forced password change anymore**, opposite to the admin reset in §8.14) ② **revoke** the user's sessions in full (copies of the old passphrase must go invalid on the spot, same policy as §8.14) ③ consume the code (`consumed_at`) ④ audit `auth.password_reset_completed` (does not record the passphrase) |
+| wrong code / expired / attempts exhausted / login does not exist | `401 password_reset_code_invalid` (its en variant is `en: "The verification code is invalid or has expired"`), program-sent copy `验证码无效或已过期` —— **all four share the same shape and code**, otherwise this endpoint is an account-existence probe |
+| new passphrase non-compliant (empty / exceeds `MAX_PASSWORD_LENGTH`) | `400 validation_failed` + `details.field="new_password"` (same ruler as §2.6a: `validatePassword` + hot-read upper limit) |
+| `login` or `code` missing | `400 validation_failed` |
 
-新口令形状不合规矩时**不动码**（既不消费也不加 `attempts`）：一个手滑不该把码打废。
-重放（同一个码用两次）⇒ 第二次就是上面那个 `401`，与「码错」同形（单次消费）。
+When the new passphrase's shape breaks the rules, the code is **left untouched** (neither consumed nor does `attempts` increase): one slip of the hand should not waste the code.
+A replay (the same code used twice) ⇒ the second time it is that same `401` above, same shape as "wrong code" (single-use consumption).
 
 **限流（三道闸，全部是新闸）**——不复用登录的 `emailSendLimiter`：复用等于把两个功能的配额焊在一起，
 刷重设页会把同一 IP 的**登录**发信额度吃光（症状出现在另一个功能上）。缺省值与 `emailCodePolicy` 同源：
