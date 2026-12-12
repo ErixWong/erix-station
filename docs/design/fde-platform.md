@@ -93,9 +93,9 @@
 **Networking** (H-B final, decision-maker 2026-09, issue #5):
 ```
 Traefik: host network (no docker network attached at all; the host is naturally the .1 endpoint of every bridge, so it can reach every /29)
-docker network: backend    ← portal + station-db + station-litellm（litellm profile）
+docker network: backend    ← portal + station-db + station-litellm (litellm profile)
 docker network: fde-alice  ← only alice's containers (10.200.1.0/29, the portal manages IPAM)
-docker network: fde-bob    ← ...（10.200.2.0/29）
+docker network: fde-bob    ← ... (10.200.2.0/29)
 ~~edge / control~~ dropped: Traefik on the host needs no edge; the shared control network was the root of lateral privilege escalation (§5)
 ```
 
