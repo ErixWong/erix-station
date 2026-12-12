@@ -185,28 +185,28 @@
 
 ---
 
-## 1. 通用约定
+## 1. General conventions
 
-### 1.1 错误信封
+### 1.1 The error envelope
 
-所有非 2xx 响应统一为：
+All non-2xx responses use a single shared envelope:
 
 ```json
 {
   "error": {
     "code": "validation_failed",
-    "message": "name 为必填字段",
+    "message": "name is a required field",
     "retryable": false,
     "details": { "field": "name" }
   }
 }
 ```
 
-| 字段 | 类型 | 说明 |
+| Field | Type | Description |
 |---|---|---|
-| `code` | string | 机器可读错误码（见 §1.2 与 §6），前端分支只能用 `code`，不得匹配 `message` |
-| `message` | string | 人可读描述（中文），可直接展示 |
-| `retryable` | boolean | 是否可安全重试（语义见 §6） |
+| `code` | string | machine-readable error code (see §1.2 and §6); the frontend branches only on `code`, never matches `message` |
+| `message` | string | human-readable description (Chinese); can be shown directly |
+| `retryable` | boolean | whether it can be safely retried (semantics in §6) |
 | `details` | object? | 附加结构（字段名、run_id 等） |
 
 ### 1.2 通用错误码
