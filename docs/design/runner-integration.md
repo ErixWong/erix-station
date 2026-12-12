@@ -749,31 +749,31 @@ ON CONFLICT (run_id) DO UPDATE
 
 ---
 
-## 10. 审批中转时序
+## 10. Approval relay sequence
 
-### 10.1 正常时序
+### 10.1 Happy-path sequence
 
 ```
-FDE 浏览器        portal                agentd               worker（executeTool 内）
+FDE browser        portal                agentd               worker (inside executeTool)
      │              │                     │                     │
-     │              │                     │◀── approval_request │  工具命中审批策略（judged/高危）
-     │              │◀── U10 POST ────────│                     │  worker await 挂起
+     │              │                     │◀── approval_request │  tool call hits the approval policy (judged / high-risk)
+     │              │◀── U10 POST ────────│                     │  the worker's await suspends
      │              │    /approvals       │                     │
-     │              │ 建 approvals(pending)│                     │
-     │◀─SSE judge───│  （judge 事件已流经事件通道，portal.md §5.3-12）
-     │  审批卡片出现  │                     │                     │
+     │              │ creates an approvals row (pending)│         │
+     │◀─SSE judge───│  (the judge event has already flowed through the event channel, portal.md §5.3-12)
+     │  approval card appears│              │                     │
      │──POST /api/approvals/:id {decision}│                     │
-     │              │ 写 decided_at ──────┤                     │
-     │              │──SSE approval_decision────────────────────▶│（快通道）
+     │              │ writes decided_at ──┤                     │
+     │              │──SSE approval_decision────────────────────▶│ (fast channel)
      │              │                     │── approval_decision ▶│  resolve await
-     │              │                     │                     │  approved → 执行工具
-     │              │                     │                     │  denied   → 返回 tool_result「已被拒绝」
-     │              │◀── 事件流继续 ──────│◀──── event ─────────│
+     │              │                     │                     │  approved → execute the tool
+     │              │                     │                     │  denied   → return a tool_result "it has been denied"
+     │              │◀── event stream continues│◀──── event ─────────│
 ```
 
-- **denied 的表现**：worker 不抛错，而是把「该工具调用被 FDE 拒绝」作为 tool_result 文本返回引擎，由模型决定改道或收尾——避免一次拒绝炸掉整个 run。
-- **双通道取决定**：SSE `approval_decision` 为主（实时）；worker 挂起期间 agentd 每 **5s**（⚠️）轮询 U11 兜底（SSE 断线时审批不卡死）。先到者生效。
-- **超时**：挂起 **10 分钟**（⚠️）无决定 → worker 侧**本地按 denied** 处理（agentd 判定，无需 portal 配合）；portal 侧审批 reaper **同步把审批单 `pending → expired`**（写 `expired_at`，权威审计态「超时未决」，portal.md §9.10 / topology.md §4-L6，issue #10）。迟到决定：`expired` 后再点决定 → `409 approval_expired`（不被接受、不改状态、写审计 `approval.decision_late`）；U11 轮询到 `expired` 时 agentd 按 denied 收敛（run 早已继续）。
+- **How `denied` surfaces**: the worker does not throw; instead it returns "this tool call was denied by the FDE" to the engine as tool_result text, and the model decides whether to take another route or wrap up -- so a single denial does not blow up the whole run.
+- **Decision via two channels**: SSE `approval_decision` is the primary one (real-time); while the worker is suspended, agentd polls U11 every **5s** (⚠️) as a fallback (so an approval does not deadlock when SSE drops). Whichever arrives first takes effect.
+- **Timeout**: suspended for **10 minutes** (⚠️) with no decision → the worker side **treats it locally as denied** (decided by agentd, no portal cooperation needed); the portal-side approval reaper **synchronously moves the approval `pending → expired`** (writes `expired_at`; the authoritative audit state "timed out, undecided", portal.md §9.10 / topology.md §4-L6, issue #10). Late decision: clicking decide after `expired` → `409 approval_expired` (not accepted, state unchanged, writes audit `approval.decision_late`); when U11 polling sees `expired`, agentd converges as denied (the run has long since continued).
 
 ### 10.2 边界情形
 
