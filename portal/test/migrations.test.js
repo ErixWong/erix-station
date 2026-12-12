@@ -2169,39 +2169,52 @@ test('迁移 0055-runs-model：ADD runs.model + 删列前非 NULL 预检 + DROP 
   assert.equal(Number(files[files.length - 1].slice(0, 4)), MIGRATION_HEAD, '末位号 = MIGRATION_HEAD（现势 55）');
 
   const sql = fs.readFileSync(path.join(dir, file), 'utf8');
-  // ⓪ 删列前的数据安全预检（issue #1088 评审第 2 轮）：**宁可让部署卡住，也不静默丢数据**。
-  //    静态只能钉形状（真库上「非 NULL ⇒ 中止」在 migrate-fresh-db.test.js 里跑）。
-  assert.match(sql, /DO\s+\$\$/i, '必须有一个 DO 预检块');
-  assert.match(sql, /RAISE EXCEPTION/, '预检块必须 RAISE EXCEPTION 中止（不是 RAISE NOTICE 呷过去）');
+  // ⓪①② 已**合并成单个 DO 块**（issue #1088 第 3 轮）：非 NULL 预检（fail closed）+ 两条 DDL（EXECUTE）同块。
+  //    加固理由：`psql -f`（无 -1、无 ON_ERROR_STOP）每条顶层语句各是独立隐式事务——若预检与 DDL 是两条
+  //    顶层语句，裸跑时预检 RAISE 只回滚自己、后面的 ALTER 照跑 ⇒ 列被删、历史值丢失（实测）。合并成单块后
+  //    整块是一条语句 ⇒ 块内任一 RAISE 整块回滚 ⇒ 裸跑也原子。静态只能钉形状（真库裸跑在 migrate-fresh-db 里跑）。
+  assert.match(sql, /RAISE EXCEPTION/, '预检必须 RAISE EXCEPTION 中止（不是 RAISE NOTICE 呷过去）');
   assert.match(sql, /USING\s+ERRCODE\s*=\s*'data_exception'/i, "中止必须带 USING ERRCODE = 'data_exception'（22000）");
   assert.match(sql, /SELECT COUNT\(\*\) INTO n FROM chat_sessions WHERE model IS NOT NULL/i,
     '预检必须现查非 NULL 行数（不是只靠头注里那条 dev 库实测）');
   //    幂等：重放第二遍时列已被本迁移删掉 ⇒ `WHERE model IS NOT NULL` 会因「列不存在」直接报错，
-  //    所以预检与末尾证据块**两处都必须先查 information_schema.columns**。
+  //    所以合并块与末尾证据块**两处都必须先查 information_schema.columns**（前者 SELECT EXISTS(... ) INTO has_col，后者 EXISTS 赋值 still_has）。
   const noComment = sql.replace(/^\s*--.*$/gm, '');
   assert.equal((noComment.match(/information_schema/gi) || []).length, 2,
-    '预检块与重放证据块各查一次 information_schema（两处都得容忍「列已不存在」）');
-  assert.match(sql, /IF NOT EXISTS \(\s*SELECT 1 FROM information_schema\.columns[\s\S]{0,240}?chat_sessions[\s\S]{0,120}?model/i,
-    '预检块必须先判列存在性，不存在 ⇒ 跳过（重放安全）');
-  const dropIdx = sql.search(/ALTER TABLE chat_sessions DROP COLUMN IF EXISTS model;/i);
-  assert.ok(sql.search(/DO\s+\$\$/i) < dropIdx, '预检 DO 块必须在 DROP COLUMN 之前（中止时未做任何 DDL）');
-  assert.ok(sql.search(/RAISE EXCEPTION/i) < dropIdx, 'RAISE EXCEPTION 必须在 DROP COLUMN 之前');
-  // ② 两条 DDL 逐字钉：加列（可空无默认）+ 删列（死列，预检过了才轮得到它）
-  assert.match(sql, /ALTER TABLE runs ADD COLUMN IF NOT EXISTS model text;/i, '必须 ADD runs.model text（可空无默认）');
-  assert.match(sql, /ALTER TABLE chat_sessions DROP COLUMN IF EXISTS model;/i, '必须 DROP chat_sessions.model（死列）');
-  // 剔 DO 块后校语句头：只允许 SET lock_timeout / ALTER TABLE（DO 块内部有分号，先整块剔；
-  //   **必须带 g**：本文件现在有两个 DO 块（预检 + 重放证据），只剔第一个会把残留的第二个当成语句头误判）
+    '合并预检块与重放证据块各查一次 information_schema（两处都得容忍「列已不存在」）');
+  assert.match(sql, /SELECT EXISTS \(\s*SELECT 1 FROM information_schema\.columns[\s\S]{0,240}?chat_sessions[\s\S]{0,120}?model[\s\S]{0,80}?\)\s*INTO has_col/i,
+    '合并块必须先判列存在性并 SELECT INTO has_col（重放时列不存在 ⇒ 只跳过预检、只跑 ADD）');
+
+  // ★ 新形状核心：只有一个**执行 DDL 的** DO 块（预检+DDL 合块），另一块是只读重放证据（不含 ALTER）。
+  const doBlocks = sql.match(/DO\s+\$\$[\s\S]*?END\s+\$\$\s*;/gi) || [];
+  assert.equal(doBlocks.length, 2, '恰好两个 DO 块：合并的「预检+DDL」块 + 只读「重放证据」块');
+  const ddlBlocks = doBlocks.filter((b) => /EXECUTE[\s\S]*ALTER TABLE/i.test(b));
+  assert.equal(ddlBlocks.length, 1, '只有一个执行 DDL 的 DO 块（EXECUTE ALTER 全在同一块 ⇒ 裸跑 psql -f 也原子）');
+  assert.ok(doBlocks.some((b) => !/ALTER TABLE/i.test(b)), '另一块（重放证据）不含 ALTER TABLE ⇒ 只读、重放安全');
+  const ddl = ddlBlocks[0];
+  //   钉「预检 RAISE 与 ADD 同块」且 RAISE 在 ADD 之前（预检先于 DDL）。
+  assert.match(ddl, /EXECUTE\s+'ALTER TABLE runs ADD COLUMN IF NOT EXISTS model text'/i,
+    'ADD runs.model 必须以 EXECUTE 出现在 DDL 块内（可空无默认）');
+  assert.ok(ddl.search(/RAISE EXCEPTION/i) < ddl.search(/EXECUTE\s+'ALTER TABLE runs ADD COLUMN/i),
+    'RAISE EXCEPTION 与 ADD 同块、且 RAISE 在 ADD 之前（预检不过 ⇒ 到不了 DDL）');
+  //   钉「DROP COLUMN 的 EXECUTE 在 IF has_col 分支内」（幂等：列已删 ⇒ 不重复 DROP）。
+  assert.match(ddl, /IF has_col THEN\s*EXECUTE\s+'ALTER TABLE chat_sessions DROP COLUMN IF EXISTS model'/i,
+    "DROP chat_sessions.model 的 EXECUTE 必须在 `IF has_col THEN` 分支内（重放/列已删时不 DROP）");
+
+  // 剔 DO 块后校语句头：DDL 已全进块 ⇒ 顶层**不得再有裸 ALTER TABLE**，只允许 SET lock_timeout。
+  //   **必须带 g**：本文件有两个 DO 块，只剔第一个会把残留的第二个当成语句头误判。
   const withoutDo = sql.replace(/^\s*DO\s+\$\$[\s\S]*?END\s+\$\$\s*;/gim, '');
   assert.ok(withoutDo.length < sql.length, 'DO 块必须存在且能被整块剔除');
-  assert.ok(!/DO\s+\$\$/i.test(withoutDo), '两个 DO 块（预检 + 重放证据）都被剔干净（剔除正则得带 g）');
-  const stmts = withoutDo.replace(/^\s*--.*$/gm, '').split(';').map((s) => s.trim()).filter((s) => s.length > 0);
-  assert.ok(stmts.length >= 3, '剔 DO 后至少剩 SET + 2 ALTER');
+  assert.ok(!/DO\s+\$\$/i.test(withoutDo), '两个 DO 块（预检+DDL、重放证据）都被剔干净（剔除正则得带 g）');
+  const noDoNoComment = withoutDo.replace(/^\s*--.*$/gm, ''); // 剔注释后再判：头注里写了“ALTER TABLE”字样不算裸语句
+  assert.ok(!/ALTER TABLE/i.test(noDoNoComment),
+    '顶层不得有裸 ALTER TABLE：两条 DDL 都在 DO 块内（EXECUTE）⇒ 这是「裸跑也原子」的结构保证');
+  const stmts = noDoNoComment.split(';').map((s) => s.trim()).filter((s) => s.length > 0);
+  assert.ok(stmts.length >= 1, '剔 DO 后至少剩 SET lock_timeout');
   for (const stmt of stmts) {
     const head = stmt.toUpperCase();
-    assert.ok(
-      head.startsWith('SET LOCK_TIMEOUT') || head.startsWith('ALTER TABLE RUNS ADD COLUMN') || head.startsWith('ALTER TABLE CHAT_SESSIONS DROP COLUMN'),
-      `0055 只允许 SET lock_timeout / ADD runs.model / DROP chat_sessions.model，发现：${head.slice(0, 60)}`,
-    );
+    assert.ok(head.startsWith('SET LOCK_TIMEOUT'),
+      `0055 顶层只允许 SET lock_timeout（DDL 全在 DO 块内），发现：${head.slice(0, 60)}`);
   }
   // ③ 不写顶层 BEGIN/COMMIT（事务边界归 migrate.js runner）
   assert.doesNotMatch(sql, /^\s*BEGIN\s*;/im, '不写顶层 BEGIN');

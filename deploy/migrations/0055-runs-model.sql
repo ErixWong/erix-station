@@ -24,10 +24,16 @@
 --     ① 导出确认：`SELECT id, model FROM chat_sessions WHERE model IS NOT NULL;`
 --     ② 确认这些值无用（或已另存）后清空：`UPDATE chat_sessions SET model = NULL WHERE model IS NOT NULL;`
 --     ③ 重跑迁移（本文件可重放，见下）。
---   位置：预检在**任何 DDL 之前**（连 `runs ADD COLUMN` 都还没跑），所以「中止」=「什么都没改」——
---   migrate.js 的每迁移单事务会回滚，即便有人**裸**跑整文件，简单查询的隐式事务同样把前面的语句一起回滚。
---   幂等：第二遍重放时该列已被本迁移删掉，`SELECT … WHERE model IS NOT NULL` 会因「列不存在」直接报错，
---   所以预检先查 `information_schema.columns`，列不存在 ⇒ 跳过预检（零 DDL、不报错）。
+--   位置与安全边界：预检与两条 DDL 都在**同一个 DO 块**里（块内任一 RAISE ⇒ 整块回滚 ⇒ 中止 = 什么都没改）。
+--   生产路径 `portal/src/migrate.js` 每迁移单事务，本就安全；**本块把 DDL 并入预检，是为了让裸跑也安全**。
+--   实测结论（issue #1088 第 3 轮，别再论证）：`psql -f 0055.sql`（无 `-1`、无 `ON_ERROR_STOP`）**不把整文件
+--   包成一个事务**——每条顶层语句各是独立隐式事务。旧版把预检与 DDL 分成两条顶层语句时，裸跑实测：
+--   预检打印 ERROR，但后面的 `ADD`/`DROP` 照常执行 ⇒ `chat_sessions.model` 被删、`runs.model` 被加、历史值随列消失。
+--   （旧版本此处那句「即便有人裸跑整文件，简单查询的隐式事务同样把前面的语句一起回滚」是错的，实测后果相反，已删。）
+--   现在 DDL 已在预检同一个 DO 块内 ⇒ 单语句原子，裸跑也安全；不依赖任何客户端把多语句包成事务的行为。
+--   若要手工跑，仍推荐 `psql -1 -v ON_ERROR_STOP=1 -f 0055.sql`（整文件包一个事务 + 出错即停）。
+--   幂等：第二遍重放时该列已被本迁移删掉 ⇒ `SELECT … WHERE model IS NOT NULL` 会因「列不存在」直接报错，
+--   所以预检先查 `information_schema.columns`（`has_col`）：列不存在 ⇒ 跳过预检、只跑 `ADD COLUMN IF NOT EXISTS`（重放安全，不报错）。
 --
 -- ⚠ 诚实度（必须在 model.md/portal.md 同步）：本列是「**claim 时刻的绑定名**」，**不是 runner 回报的真值**。
 --   runner（`worker.js`）算出的 modelName 只塞进引擎 config、不回报 portal ⇒ 真值在 portal 侧拿不到（那是 B 方案，
@@ -54,31 +60,40 @@
 
 SET lock_timeout = '5s';
 
--- ⓪ 删列前的数据安全预检（fail closed）：`chat_sessions.model` 还有非 NULL 值 ⇒ 中止，什么都不改。
+-- ⓪①② 合并成**单个 DO 块**（用 EXECUTE 跑 DDL）：删列前非 NULL 预检（fail closed）+ 两条 DDL 同块原子。
+--   为什么必须同块（issue #1088 第 3 轮实测的护栏漏洞）：`psql -f`（无 `-1`、无 `ON_ERROR_STOP`）**不把整文件
+--   包进一个事务**——每条顶层语句各是独立隐式事务，所以「DO 预检块」与它**后面**的 `ALTER TABLE` 是两条独立语句：
+--   预检 RAISE 只回滚它自己，后面的 `ADD`/`DROP` 照跑 ⇒ 列被删、历史值随列消失（实测：裸跑后 chat_sessions.model 没了、
+--   runs.model 加了、s2.model 历史值丢失）。把 DDL 塞进预检同一个 DO 块后，**整个块是一条语句**：
+--   块内任一 RAISE ⇒ 整块回滚 ⇒ 裸跑 `psql -f` 也原子（不依赖客户端把多语句包成事务）。这就是本次加固的全部理由。
 --   语义与处置见头注「⚠ 数据安全护栏」：**宁可让部署卡住、也不静默丢数据**（人工导出确认 → 清空该列 → 重跑）。
---   列已不存在（本迁移已应用过的库重放第二遍）⇒ 跳过，幂等安全。
+--   幂等：列已不存在（本迁移已应用过的库重放第二遍）⇒ `has_col=false` ⇒ 只跑 `ADD COLUMN IF NOT EXISTS`，不报错。
 DO $$
-DECLARE n bigint;
+DECLARE n bigint; has_col boolean;
 BEGIN
-  IF NOT EXISTS (
+  SELECT EXISTS (
     SELECT 1 FROM information_schema.columns
      WHERE table_schema = 'public' AND table_name = 'chat_sessions' AND column_name = 'model'
-  ) THEN
-    RAISE NOTICE '0055: chat_sessions.model 已不存在 ⇒ 跳过非 NULL 预检（幂等重放，零 DDL）';
-    RETURN;
+  ) INTO has_col;
+
+  IF has_col THEN
+    SELECT COUNT(*) INTO n FROM chat_sessions WHERE model IS NOT NULL;
+    IF n > 0 THEN
+      RAISE EXCEPTION '0055: chat_sessions.model 有 % 行非 NULL —— 删列会丢数据。请先人工确认这些值（导出/清空）后重跑迁移；迁移已中止，未做任何 DDL。', n
+        USING ERRCODE = 'data_exception';
+    END IF;
+  ELSE
+    RAISE NOTICE '0055: chat_sessions.model 已不存在 ⇒ 跳过非 NULL 预检（幂等重放）';
   END IF;
-  SELECT COUNT(*) INTO n FROM chat_sessions WHERE model IS NOT NULL;
-  IF n > 0 THEN
-    RAISE EXCEPTION '0055: chat_sessions.model 有 % 行非 NULL —— 删列会丢数据。请先人工确认这些值（导出/清空）后重跑迁移；迁移已中止，未做任何 DDL。', n
-      USING ERRCODE = 'data_exception';
+
+  -- 预检通过才走到这里；两条 DDL 与预检同块 ⇒ 裸跑 psql -f 也原子（块内任一 RAISE ⇒ 整块回滚）。
+  --   ① run 级模型快照：可空、无默认（历史行保持 NULL，不回填）。
+  EXECUTE 'ALTER TABLE runs ADD COLUMN IF NOT EXISTS model text';
+  --   ② 删除会话级死列：#1081 起 model 已是读时派生、无代码读写；只在列还在（has_col）时删，重放安全。
+  IF has_col THEN
+    EXECUTE 'ALTER TABLE chat_sessions DROP COLUMN IF EXISTS model';
   END IF;
 END $$;
-
--- ① run 级模型快照：可空、无默认（历史行保持 NULL，不回填）。
-ALTER TABLE runs ADD COLUMN IF NOT EXISTS model text;
-
--- ② 删除会话级死列：#1081 起 model 已是读时派生，无代码读写；是否真有数据由上面的预检逐库现查（预检不过 ⇒ 到不了这里）。
-ALTER TABLE chat_sessions DROP COLUMN IF EXISTS model;
 
 -- 重放证据（纯读）：runs.model 非空行数 + chat_sessions.model 是否已不存在（应为 false）。
 --   本块同样只查 information_schema、不碰 `chat_sessions.model` 这个列名 ⇒ 列被删后重放也不报错。

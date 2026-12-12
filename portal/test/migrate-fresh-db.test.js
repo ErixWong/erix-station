@@ -69,6 +69,29 @@ const withFreshDatabase = (fn) => fixture.withFreshDatabase(({ database }) => fn
 const mkPool = (url, opts) => guardPoolErrors(
   createPool(url, opts), (m) => console.error(`[migrate-fresh-db] ${m}`));
 
+/**
+ * 把一份迁移 SQL 按**顶层** `;` 切成一条条语句，用来忠实模拟 `psql -f`（无 -1）逐条执行的语义。
+ * 跳过 `$$ ... $$` dollar-quote 与 `'...'` 单引号内部的 `;`（DO 块体内有分号不能切）。
+ * 注释行会并入它后面那条语句（合法 SQL）；返回体已去首尾空白。剔纯注释语句。
+ */
+function splitTopLevelStatements(sql) {
+  const out = [];
+  let cur = '';
+  let inDollar = false;
+  let inQuote = false;
+  for (let i = 0; i < sql.length; i += 1) {
+    const c = sql[i];
+    if (!inQuote && sql.startsWith('$$', i)) { inDollar = !inDollar; cur += '$$'; i += 1; continue; }
+    if (!inDollar && c === "'") { inQuote = !inQuote; cur += c; continue; }
+    if (!inDollar && !inQuote && c === ';') { out.push(cur); cur = ''; continue; }
+    cur += c;
+  }
+  if (cur.trim()) out.push(cur);
+  return out
+    .map((s) => s.trim())
+    .filter((s) => s.replace(/--[^\n]*/g, '').trim().length > 0);
+}
+
 async function ownersOf(database) {
   const pool = mkPool(dbUrl(database), { max: 1 });
   try {
@@ -598,6 +621,79 @@ test('0055-runs-model：chat_sessions.model 有非 NULL 值 ⇒ 迁移中止且�
         .then(() => null, (e) => e);
       assert.ok(bare, '裸查已删的列必须报错（否则「预检先判存在性」那条断言是恒真的）');
       assert.equal(bare.code, '42703', `裸查缺列应是 42703，实得 ${bare.code}`);
+    } finally {
+      await pool.end();
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// #1088 第 3 轮（本轮病根）：忠实模拟「裸跑 psql -f」——不包事务地逐条执行迁移文件的每条顶层语句。
+//   【为什么不能直接 pool.query(整份文件)】实测结论（node-pg 8.23 + PG 16）：单次 query() 发多条
+//   语句走 simple query protocol，在 PostgreSQL 侧是**一个隐式事务**——任一 RAISE 全块回滚。所以上面那几条
+//   用 pool.query(MIG0055) 恰好也「中止且不丢数据」，抓不到裸跑漏洞。真实 `psql -f`（无 -1、无 ON_ERROR_STOP）
+//   **不把整文件包成一个事务**——每条顶层语句各是独立隐式事务、一条错后续照跑，才是本轮发现的丢数据现场。
+//   ⇒ 故这里用 splitTopLevelStatements 按顶层 `;` 切开，逐条 pool.query（每条 = 各自独立隐式事务），
+//   出错就 catch 继续（模拟无 ON_ERROR_STOP 的 psql），断言事后：列/值仍在、runs.model 未加。
+//   【钉住的事实】裸跑安全性依赖「预检与 DDL 在同一个 DO 块（单语句原子）」，**不依赖客户端行为**：
+//   切开后没有任何一条顶层语句是裸 ALTER TABLE（DDL 全在 DO 块内），所以 DDL 所在那条 DO 块 RAISE 时整块回滚。
+//   只在有 PG 时跑。
+// ---------------------------------------------------------------------------
+test('0055-runs-model：裸跑逐语句（模拟 psql -f 无事务包装）⇒ 非 NULL 时中止且列/值仍在、runs.model 未加', { skip: SKIP }, async () => {
+  const MIG0055 = fs.readFileSync(
+    path.join(HERE, '../../deploy/migrations/0055-runs-model.sql'), 'utf8');
+  await withFreshDatabase(async (database) => {
+    const pool = mkPool(dbUrl(database), { max: 1 });
+    try {
+      await migrate(pool, { env: { DATABASE_URL: dbUrl(database) }, log: { log: () => {} } });
+      const hasModel = async (table) => (await pool.query(
+        `SELECT 1 FROM information_schema.columns
+          WHERE table_schema = 'public' AND table_name = $1 AND column_name = 'model'`,
+        [table])).rows.length;
+
+      // 还原成「旧实例带着历史值」的 0055 前形状：runs 无 model 列、chat_sessions 有 model 列 + 1 行非 NULL。
+      await pool.query(`ALTER TABLE runs DROP COLUMN IF EXISTS model`);
+      await pool.query(`ALTER TABLE chat_sessions DROP COLUMN IF EXISTS model`);
+      await pool.query(`ALTER TABLE chat_sessions ADD COLUMN model text`);
+      await pool.query(`
+        WITH u AS (
+          INSERT INTO users (login, email) VALUES ('bare-user', 'bare@e.io') RETURNING id
+        ), p AS (
+          INSERT INTO projects (user_id, name, repo_url, root_path, slot)
+               SELECT id, 'bareproj', 'file:///srv/bareproj.git', '~/projects/bareproj', 0
+                 FROM u RETURNING id, user_id
+        )
+        INSERT INTO chat_sessions (user_id, project_id, model)
+             SELECT user_id, id, 'deepseek-v3 (legacy)' FROM p`);
+      const nonNull = async () => (await pool.query(
+        `SELECT count(*)::int AS n FROM chat_sessions WHERE model IS NOT NULL`)).rows[0].n;
+      assert.equal(await nonNull(), 1, '前置条件：此刻确实有 1 行非 NULL');
+
+      // ★ 结构前提：切开后**没有一条顶层语句是裸 ALTER TABLE**，且 DDL 所在那条本身是 DO 块（与预检同块）。
+      //   这正是「裸跑逐条也原子」的结构保证——若是旧形状（预检后跟裸 ALTER），此处会切出裸 ALTER。
+      const stmts = splitTopLevelStatements(MIG0055);
+      assert.ok(stmts.length >= 2, `切分应得 >= 2 条顶层语句（SET + DO…），实得 ${stmts.length}`);
+      const bareAlter = stmts.filter((s) => /^\s*ALTER\s+TABLE/i.test(s.replace(/--[^\n]*/g, '').trim()));
+      assert.equal(bareAlter.length, 0,
+        `裸跑逐条时顶层不应有裸 ALTER TABLE（DDL 全在 DO 块内），实得 ${bareAlter.length} 条`);
+      const ddlStmt = stmts.find((s) => /ALTER TABLE runs ADD COLUMN/i.test(s));
+      assert.ok(ddlStmt, '有含 ADD runs.model 的语句');
+      assert.match(ddlStmt, /DO\s+\$\$/i, 'ADD runs.model 所在的顶层语句本身就是 DO 块（DDL 与预检同块 ⇒ 单语句原子）');
+
+      // ★ 逐条执行（每条 = 独立隐式事务）、出错就继续（模拟 psql 无 ON_ERROR_STOP）。
+      const errs = [];
+      for (const s of stmts) {
+        const e = await pool.query(s).then(() => null, (err) => err);
+        if (e) errs.push(e);
+      }
+      assert.ok(errs.length >= 1, '非 NULL 时至少预检那条 DO 块会报错（护栏真的触发了）');
+      assert.ok(errs.some((e) => e.code === '22000'),
+        `其中必须有一条是 data_exception(22000)（预检 RAISE），实得码：${errs.map((e) => e.code).join(',')}`);
+
+      // ★ 事后状态（本轮验收核心）：列未被删、历史值未丢、runs.model 未加——DDL 随预检同块回滚了。
+      assert.equal(await hasModel('chat_sessions'), 1, '裸跑中止后 chat_sessions.model 必须还在（DDL 随块回滚）');
+      assert.equal(await nonNull(), 1, '裸跑中止后那行历史值必须还在（没被删列带走）');
+      assert.equal(await hasModel('runs'), 0, '裸跑中止后 runs.model 必须未加（同块回滚）');
     } finally {
       await pool.end();
     }
