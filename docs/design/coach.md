@@ -455,23 +455,23 @@ read as one group with "macros / the notification bell":
 (`判定中` is a **real** chip state: `judging_at` is a lease persisted to the DB (§4.4), so it is visible after a refresh, after switching tabs, or on another device.
 a lease left by a crashed process shows for at most 5 minutes, then it is handled as `due`).
 
-### 10.2 面板（点倒计时打开，520px 以内浮层）
+### 10.2 The panel (opens when you click the countdown, an overlay up to 520px wide)
 
 ```
-进度教练                                     [开关]
-空闲超过 20 分钟就请独立判定还差什么；还差就直接接着做，判完自动关。
+Progress coach                                    [Switch]
+When idle exceeds 20 minutes, ask an independent judge what is still missing; if anything is missing, keep going, and auto-close after the verdict.
 ──────────────────────────────────────────
-状态   已武装 · 上次 15:12 判「还有活」· 下次 15:32 · 今天 3 次
-建议   （判定给的那一句，原样；没有就整行不出）
-间隔   [10m ▾ 20m 30m 1h]          [现在检查一次]
+State    armed · last 15:12 judged "still has work" · next 15:32 · 3 times today
+Suggestion (the one sentence the verdict gives, verbatim; if there is none, the whole row is omitted)
+Interval [10m ▾ 20m 30m 1h]          [Check now]
 ```
 
-- **必须有**的四格：状态、上次判定 + 建议、下次检查时刻、开关。少任何一格，用户就只能猜（这正是 pi 斜杠命令的病）。
-- **数据来源只有一个**：`GET /api/sessions/:id/coach`（打开面板即拉一次，之后 15s 一次）。**不做乐观更新**——
-  开关与间隔都以 `PUT` 的**响应体**为准（它来自 `RETURNING`，说的是库里现在的值），本地不自己造状态。
-- **成本**：`今天 3 次 · 1.2k token`。token = 当日 `run_state->>'host_coach' = 'true'` 的那些 run 的 `usage` 之和
-  （判官调用不进账，见 §15.1）；拿不到就整段不出，不写 `0`。
-- 关着的时候：状态格显示"没在跑（已关）"+ 原因，控件只剩开关与间隔 —— **不显示倒计时**（没有倒计时可言）。
+- The four cells that **must be present**: state, last verdict + suggestion, next check time, switch. Miss any one and the user can only guess (this is exactly pi's slash-command ailment).
+- **There is only one data source**: `GET /api/sessions/:id/coach` (fetched once when the panel opens, then once every 15s). **No optimistic updates** —
+  the switch and the interval both follow the `PUT` **response body** (it comes from `RETURNING`, reporting the value currently in the DB); the client never fabricates state.
+- **Cost**: `今天 3 次 · 1.2k token`. token = the sum, over the day's runs with `run_state->>'host_coach' = 'true'`, of their `usage`
+  (the judge's own calls are not billed, see §15.1); if it cannot be obtained, the whole segment is omitted — `0` is not written.
+- When it is off: the state cell shows "not running (off)" + the reason, and the controls leave only the switch and the interval — **no countdown is shown** (there is no countdown to speak of).
 
 ### 10.3 用户发送撞上教练 run 时的兜底
 
