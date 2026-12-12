@@ -33,6 +33,7 @@ const PAIR_WHITELIST = [
   'docs/data/model.md',
   'docs/design/runner-integration.md',
   'docs/design/fde-platform.md',
+  'docs/design/deploy-contract.md',
 ];
 
 /** `X.md` → 同目录的 `X.zh.md` */
