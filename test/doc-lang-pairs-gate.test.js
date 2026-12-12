@@ -37,6 +37,7 @@ const WHITELIST = [
   'docs/design/event-platform/README.md',
   'deploy/migrations/README.md',
   'docs/design/mcp-integration.md',
+  'docs/design/coach.md',
 ];
 
 function runRepo() {
