@@ -1112,16 +1112,16 @@ Four kinds of subjects: `admin` (the local break-glass admin), `ordinary FDE` (t
 
 **The allow-through list** (one-to-one with the code constant, every entry carries a `reason` in the code; the test cases pin it entry by entry: "not one required item may be missing"):
 
-| 方法 + 路径 | 为什么必须放行 |
+| Method + path | Why it must be let through |
 |---|---|
-| `GET /api/me` | 受限会话的唯一数据源：前端靠它拿「我是谁 + 为什么被弹去改密」（§2.6 的 `must_change_password`）。挡掉它 = SPA 只看见一片 403，不知道该把用户送去哪儿 |
-| `POST /api/me/password`（**不限方法**）| 受限状态的**唯一出口**（§2.6a），挡掉就是死锁。整条路径放行而不挑方法：非 `POST` 该由路由自己回 `405`，不能被门改写成 403——403 会让前端以为「连改密这条路也被锁了」 |
-| `POST /api/auth/logout` | 登出永远可达：不想改密的人至少能换账号/退出；挡住它会把人钉在一个自己进不去的会话里 |
-| `POST /api/auth/login`、`POST /api/auth/login/totp`、`POST /api/auth/login/email-code`、`POST /api/auth/login/email-code/resend` | 登录的三个第二步与重发不得被挡（§2.2/§2.3/§2.3a/§2.3b）：第一步此刻还没有会话，本门对无会话请求本就无效；列进来是防「受限用户重新登录」被自己的旧会话形状误伤（受限账号的旧 cookie 会跟着新登录请求一起发出），也让清单与 §0.1 端点表对齐 |
-| `POST /api/login`、`POST /api/logout`（**旧路径**）| ⚠ **新旧两条都覆盖**：`POST /api/login → 307 → /api/auth/login`（§0.1）这对重写在本门**之后**，所以旧路径**确实会走到本门**（不是「到不了所以不用列」）。不列，一个还带着旧会话 cookie 的受限用户连「重新登录」「退出」这两个动作本身都会被 403 锁死 |
-| `GET /api/site` | #450 A2 的 host 信息端点（§2.12）**本身就是公开端点**（无会话也 200、只回**本面那一个**对外 base URL），拿「欠不欠改密」去挡它不自洽；而它被挡的后果不是 403 而是**静默降级**——前端路由守卫把「site 不可用」当成 fail-open（不改道、不跳转），于是受限会话在错的 host 上照样渲染出一片 404 的页面 |
-| `* /api/forward-auth` | ⚠ **本单最大的雷**：Traefik forwardAuth 回调（§2.7）。`routes.js` 的 `authRequestHeaders` 白名单带 `Cookie` ⇒ 浏览器 cookie 会原样进这条回调；而它的语义是「这片预览该不该放行」，被门挡成 403 `password_change_required` 时 **Traefik 只把它当成认证失败** ⇒ 该用户 `*.fde.<base>` 名下**全部**预览端口一起挂，而他要改的只是口令 |
-| `* /api/internal/*`（前缀）| 容器 → portal（§9）：per-container Bearer token 鉴权、**不带登录 cookie**，改密状态与它无关（与 #234 的豁免同一批理由）|
+| `GET /api/me` | the only data source of a restricted session: the front end relies on it to get "who am I + why I was bounced to change the password" (`must_change_password` of §2.6). Blocking it = the SPA sees nothing but a field of 403 and does not know where to send the user |
+| `POST /api/me/password` (**not restricted to one method**)| the **only way out** of the restricted state (§2.6a), and blocking it is a deadlock. The whole path is let through without picking a method: a non-`POST` should be answered `405` by the route itself and must not be rewritten by the gate into 403 —— 403 would make the front end think that "even the way out of changing the password is locked" |
+| `POST /api/auth/logout` | logging out is always reachable: someone who does not want to change the password can at least switch accounts or leave; blocking it would pin a person into a session they cannot get out of |
+| `POST /api/auth/login`, `POST /api/auth/login/totp`, `POST /api/auth/login/email-code`, `POST /api/auth/login/email-code/resend` | the three second steps of logging in and the resend must not be blocked (§2.2/§2.3/§2.3a/§2.3b): at the first step there is no session yet, so this gate is inert for session-less requests anyway; they are listed to keep "a restricted user logging in again" from being hurt by its own old session shape (the old cookie of a restricted account goes out together with the new login request), and to keep the list aligned with the endpoint table of §0.1 |
+| `POST /api/login`, `POST /api/logout` (**the old paths**)| ⚠ **both the old entry and the new one are covered**: the rewrite pair `POST /api/login → 307 → /api/auth/login` (§0.1) runs **after** this gate, so the old paths **do reach this gate** (it is not "unreachable, so there is no need to list them"). Without them, a restricted user still carrying an old session cookie is locked out by 403 of the two actions themselves, "log in again" and "log out" |
+| `GET /api/site` | the host-information endpoint of #450 A2 (§2.12) **is itself a public endpoint** (200 even with no session, and it only returns **the one** outward base URL of this face); using "whether a password change is owed" to block it is incoherent, and the consequence of blocking it is not 403 but **silent degradation** —— the front-end route guard treats "site unavailable" as fail-open (no reroute, no redirect), so a restricted session on the wrong host still renders a field of 404 pages |
+| `* /api/forward-auth` | ⚠ **the biggest landmine of this ticket**: the Traefik forwardAuth callback (§2.7). The `authRequestHeaders` allowlist in `routes.js` carries `Cookie` ⇒ the browser cookie goes into this callback verbatim; yet its meaning is "should this preview be let through", and when the gate blocks it into 403 `password_change_required`, **Traefik treats it only as an authentication failure** ⇒ **every** preview port under that user's `*.fde.<base>` goes down together, when all they owe is a passphrase change |
+| `* /api/internal/*` (prefix)| container → portal (§9): authenticated by a per-container Bearer token, **carries no login cookie**, and the password-change state has nothing to do with it (the same batch of reasons as the exemptions of #234)|
 
 清单之外 ⇒ `403` + §1.2 的 `password_change_required`（`details = {action:"change_password", endpoint:"POST /api/me/password"}`）。
 
