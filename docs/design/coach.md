@@ -417,12 +417,12 @@ Three endpoints, with the same auth as `GET /api/sessions/:id` (non-owner / none
 
 ---
 
-## 9. 谁来通知前端
+## 9. Who notifies the frontend
 
-- 自动关（done / blocked / escalated / user_stop / degraded / archived）**没有 SSE 帧**：用户下一次 `refreshSession`
-  （打开会话 / run 结束 / 手动刷新）或面板轮询时看到新状态。理由：这些事件发生在会话**空闲**时，此时前端可能根本没开着；
-  而"必须让人知道"的诉求由**站内通知**（`MacroBell` 角标）承担——那是用户主动去看的地方。
-- 投了督促 ⇒ 那是一条真消息 ⇒ 走既有 `messages` + `run_end` 通路，前端照常实时出现。
+- Auto-close (done / blocked / escalated / user_stop / degraded / archived) **carries no SSE frame**: the user sees the new state on the next `refreshSession`
+  (opening the session / a run ending / a manual refresh) or on the panel's polling. The reason: these events happen while the session is **idle**, when the frontend may not even be open;
+  and the demand that people "must be told" is carried by the **in-site notification** (the `MacroBell` badge) —— that is where users go look on their own initiative.
+- A nudge was cast ⇒ it is a real message ⇒ it travels the existing `messages` + `run_end` path, and it shows up live in the frontend as usual.
 
 ---
 
