@@ -1297,7 +1297,11 @@ export async function onboardFde(pool, config, {
             if (r.rows.length === 0) {
               const still = await client.query(`SELECT role, status FROM users WHERE id = $1`, [userId]);
               if (still.rows[0]?.role === 'admin' && still.rows[0]?.status === 'active') {
-                const err = new Error('this is the last active administrator, so aligning the git credential to awaiting_credential would leave no one in the admin console');
+                // #1031 第 4 片：这条是**手搓错误对象**（不经 AdminError 类），`en` 得自己挂上——
+                //   `http.js:3092` 把它重包成 HttpError 时透传 `err.en`，缺了英文腿中文管理员就只能看英文。
+                //   中文口径与 `admin.js` 的 last_admin 两条同族（「至少留一名 active admin」）。
+                const err = new Error('这会让系统里没有 active 管理员，因此不能把该账号的 Git 凭据对齐到 awaiting_credential');
+                err.en = 'this is the last active administrator, so aligning the git credential to awaiting_credential would leave no one in the admin console';
                 err.code = 'last_admin';
                 err.httpStatus = 409;
                 err.details = { userId };

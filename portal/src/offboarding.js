@@ -64,10 +64,14 @@ function isoDate(value) {
 export function offboardingStatus(row) {
   if (!row?.state) return null;
   const steps = parseSteps(row.steps ?? {});
+  const step = row.state === 'done' ? null : currentStep(steps);
   return {
     state: row.state,
-    step: row.state === 'done' ? null : currentStep(steps),
+    step,
     error: row.last_error ?? null,
+    // issue #1086 评审必修②：与 onboarding 同形状的**可选**英文腿（只在失败那一步落了 `errorEn` 时出现）；
+    // `error` 仍是 `last_error` 的中文原文，含义与取值一字未动。落库形态选型见 `saveFailure` 注释。
+    ...(steps[step]?.errorEn ? { errorEn: steps[step].errorEn } : {}),
     workspace_purge_after: isoDate(row.workspace_purge_after),
   };
 }
@@ -164,6 +168,9 @@ async function saveStep(pool, fdeId, stepName, value) {
 }
 
 async function saveFailure(pool, fdeId, stepName, value, error) {
+  // issue #1086 评审必修②（落库形态）：英文存 `steps[step].errorEn`（不新增 `last_error_en` 列），
+  // 与 `portal/src/onboarding.js` 同选型（不触迁移、中英同一条 UPDATE 里成对写入、读路不改 SELECT）；
+  // `last_error` 仍是中文原文，列语义一字不动。
   const message = String(error?.message ?? error);
   await pool.query(
     `UPDATE fde_offboarding
@@ -202,7 +209,9 @@ async function disableUser(pool, fdeId) {
     if (r.rows.length === 0) {
       const still = await client.query(`SELECT role, status FROM users WHERE id = $1`, [fdeId]);
       if (still.rows[0]?.role === 'admin' && still.rows[0]?.status === 'active') {
-        const err = new Error('this is the last active administrator, so offboarding (disabling) this account would leave no one in the admin console');
+        // #1031 第 4 片：手搓错误对象，`en` 自己挂（理由同 provisioner.js 同族那条）。
+        const err = new Error('这会让系统里没有 active 管理员，因此不能停用该账号（销号）');
+        err.en = 'this is the last active administrator, so offboarding (disabling) this account would leave no one in the admin console';
         err.code = 'last_admin';
         err.httpStatus = 409;
         err.details = { userId: fdeId };
@@ -433,6 +442,7 @@ export async function runOffboardingOnce(pool, config, {
 
         steps[step] = { ...stepValue, state: 'done' };
         delete steps[step].error;
+        delete steps[step].errorEn;   // issue #1086 必修②：重跑成功后不残留上一轮的英文腿
         await saveStep(pool, row.fde_id, step, steps[step]);
       }
     });
@@ -444,10 +454,13 @@ export async function runOffboardingOnce(pool, config, {
   } catch (err) {
     const failedStep = activeStep ?? currentStep(steps) ?? STEPS.at(-1);
     const message = String(err?.message ?? err);
-    const value = { ...steps[failedStep], state: 'failed', error: message };
+    // issue #1086 必修②（英文腿）：下线失败同样另存一份英文（`revoke-git-account-access` 一步的
+    // `GitMintError` / `GitCredentialError` 就带 `en`）；`last_error` 与 `steps[step].error` 取值一字未动。
+    const messageEn = String(err?.en ?? '');
+    const value = { ...steps[failedStep], state: 'failed', error: message, ...(messageEn ? { errorEn: messageEn } : {}) };
     await saveFailure(pool, row.fde_id, failedStep, value, message);
     log.warn?.(`[offboarding] failed fde=${row.fde_id} step=${failedStep}: ${message}`);
-    return { claimed: true, fdeId: row.fde_id, state: 'failed', step: failedStep, error: message };
+    return { claimed: true, fdeId: row.fde_id, state: 'failed', step: failedStep, error: message, ...(messageEn ? { errorEn: messageEn } : {}) };
   }
 }
 
@@ -468,6 +481,7 @@ export async function retryOffboarding(pool, fdeId) {
     if (failedStep) {
       steps[failedStep] = { ...steps[failedStep], state: 'pending' };
       delete steps[failedStep].error;
+      delete steps[failedStep].errorEn;   // issue #1086 必修②：重排后不残留旧英文腿
     }
     const updated = await client.query(
       `UPDATE fde_offboarding

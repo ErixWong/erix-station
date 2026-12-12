@@ -66,7 +66,7 @@ function validateHost(host) {
 function getCredentialPath(config, fdeName) {
   validateFde(fdeName);
   if (typeof config?.userSpaceRoot !== 'string' || config.userSpaceRoot === '') {
-    throw new GitCredentialError('credential_storage_unavailable', 'git credential storage unavailable', { httpStatus: 500 });
+    throw new GitCredentialError('credential_storage_unavailable', 'Git 凭据存储不可用', { httpStatus: 500, en: 'git credential storage unavailable' });
   }
 
   const root = path.resolve(config.userSpaceRoot);
@@ -78,12 +78,12 @@ function getCredentialPath(config, fdeName) {
     const homeReal = fs.realpathSync(homeDir);
     const relative = path.relative(rootReal, homeReal);
     if (relative === '' || relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) {
-      throw new GitCredentialError('credential_path_unsafe', 'git credential path is unsafe', { httpStatus: 500 });
+      throw new GitCredentialError('credential_path_unsafe', 'Git 凭据路径不安全', { httpStatus: 500, en: 'git credential path is unsafe' });
     }
   } catch (err) {
     if (err instanceof GitCredentialError) throw err;
     if (err?.code === 'materialize_path_tampered' || err?.code === 'ELOOP') {
-      throw new GitCredentialError('credential_path_unsafe', 'git credential path is unsafe', { httpStatus: 500 });
+      throw new GitCredentialError('credential_path_unsafe', 'Git 凭据路径不安全', { httpStatus: 500, en: 'git credential path is unsafe' });
     }
     throw err;
   }
@@ -97,7 +97,7 @@ function getCredentialPath(config, fdeName) {
 export function getPlatformCredentialPath(config, fdeName) {
   validateFde(fdeName);
   if (typeof config?.userSpaceRoot !== 'string' || config.userSpaceRoot === '') {
-    throw new GitCredentialError('credential_storage_unavailable', 'git credential storage unavailable', { httpStatus: 500 });
+    throw new GitCredentialError('credential_storage_unavailable', 'Git 凭据存储不可用', { httpStatus: 500, en: 'git credential storage unavailable' });
   }
   const root = path.resolve(config.userSpaceRoot);
   const fdeDir = path.join(root, fdeName);
@@ -108,12 +108,12 @@ export function getPlatformCredentialPath(config, fdeName) {
     const fdeReal = fs.realpathSync(fdeDir);
     const relative = path.relative(rootReal, fdeReal);
     if (relative === '' || relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) {
-      throw new GitCredentialError('credential_path_unsafe', 'git credential path is unsafe', { httpStatus: 500 });
+      throw new GitCredentialError('credential_path_unsafe', 'Git 凭据路径不安全', { httpStatus: 500, en: 'git credential path is unsafe' });
     }
   } catch (err) {
     if (err instanceof GitCredentialError) throw err;
     if (err?.code === 'materialize_path_tampered' || err?.code === 'ELOOP') {
-      throw new GitCredentialError('credential_path_unsafe', 'git credential path is unsafe', { httpStatus: 500 });
+      throw new GitCredentialError('credential_path_unsafe', 'Git 凭据路径不安全', { httpStatus: 500, en: 'git credential path is unsafe' });
     }
     throw err;
   }
@@ -131,7 +131,7 @@ export function ensurePlatformCredentialDir({ config, fdeName, log = console } =
 export function removeGitCredentialFile({ config, fdeName } = {}) {
   validateFde(fdeName);
   if (typeof config?.userSpaceRoot !== 'string' || config.userSpaceRoot === '') {
-    throw new GitCredentialError('credential_storage_unavailable', 'git credential storage unavailable', { httpStatus: 500 });
+    throw new GitCredentialError('credential_storage_unavailable', 'Git 凭据存储不可用', { httpStatus: 500, en: 'git credential storage unavailable' });
   }
 
   const root = path.resolve(config.userSpaceRoot);
@@ -167,7 +167,7 @@ export function removeGitCredentialFile({ config, fdeName } = {}) {
     if (err?.code !== 'ENOENT') throw err;
   }
   if (stat && !stat.isFile()) {
-    throw new GitCredentialError('credential_file_invalid', 'git credential file must be a regular file', { httpStatus: 500 });
+    throw new GitCredentialError('credential_file_invalid', 'Git 凭据文件必须是普通文件', { httpStatus: 500, en: 'git credential file must be a regular file' });
   }
   if (stat) fs.unlinkSync(target);
   let removedPlatform = false;
@@ -181,7 +181,7 @@ export function removeGitCredentialFile({ config, fdeName } = {}) {
       if (err?.code !== 'ENOENT') throw err;
     }
     if (platformStat && !platformStat.isFile()) {
-      throw new GitCredentialError('credential_file_invalid', 'git credential file must be a regular file', { httpStatus: 500 });
+      throw new GitCredentialError('credential_file_invalid', 'Git 凭据文件必须是普通文件', { httpStatus: 500, en: 'git credential file must be a regular file' });
     }
     if (platformStat) {
       fs.unlinkSync(platformTarget);
@@ -201,13 +201,13 @@ function readCredentialFile(target) {
   try {
     fd = fs.openSync(target, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
     if (!fs.fstatSync(fd).isFile()) {
-      throw new GitCredentialError('credential_file_invalid', 'git credential file must be a regular file', { httpStatus: 500 });
+      throw new GitCredentialError('credential_file_invalid', 'Git 凭据文件必须是普通文件', { httpStatus: 500, en: 'git credential file must be a regular file' });
     }
     return fs.readFileSync(fd, 'utf8');
   } catch (err) {
     if (err?.code === 'ENOENT') return '';
     if (err?.code === 'ELOOP' || err?.code === 'materialize_path_tampered') {
-      throw new GitCredentialError('credential_path_unsafe', 'git credential path is unsafe', { httpStatus: 500 });
+      throw new GitCredentialError('credential_path_unsafe', 'Git 凭据路径不安全', { httpStatus: 500, en: 'git credential path is unsafe' });
     }
     throw err;
   } finally {
@@ -259,7 +259,7 @@ function encodeUserInfo(value) {
   try {
     return encodeURIComponent(value);
   } catch {
-    fail('credential', 'credential contains invalid Unicode');
+    fail('credential', 'credential 含非法 Unicode', 'credential contains invalid Unicode');
   }
 }
 
@@ -426,7 +426,7 @@ async function resolveGitHost(pool, host) {
 
 function assertAuditPool(pool) {
   if (typeof pool?.query !== 'function') {
-    throw new GitCredentialError('audit_unavailable', 'credential audit unavailable', { httpStatus: 500 });
+    throw new GitCredentialError('audit_unavailable', '凭据审计不可用', { httpStatus: 500, en: 'credential audit unavailable' });
   }
 }
 

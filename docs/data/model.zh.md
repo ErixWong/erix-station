@@ -69,6 +69,7 @@ DDL 全局约定（schema.sql 头部亦有注）：
 | `must_change_password` | boolean `NOT NULL DEFAULT false`（迁移 `0021`，issue #614）：true ⇒ 受限会话（`RESTRICTED_SESSION_ALLOWLIST`），只允许改密码等极少数路由；`POST /api/me/password` 改密成功后清回 false。**新建用户与管理员重置密码会置 true**，强制本人首次登录改密；`bootstrap-admin` 不置（吃默认 false） |
 | `totp_login_enabled` | boolean `NOT NULL DEFAULT true`（迁移 `0030`，issue #500）：per-user 登录是否启用 TOTP 第二步。与 `totp_enabled`（=已绑密钥）**分开**——「已绑定」≠「登录要用」，关掉登录**不清 `totp_secret`**（重新开启即恢复） |
 | `locale` | per-user 账号级语言偏好（迁移 `0048`，`VARCHAR(8)`，**可空**，issue #828 P1）。`NULL` = 「没设过」= **跟随浏览器**（不是第三个哨兵值；「显式选了中文」与「没设过」由此区分）；非空只收 `zh-CN` / `en` 两档。**值域不写 DB CHECK**（同 `0036`/`0046` 分层：写进 CHECK，「DB 值非法 ⇒ 回落浏览器」那条判据在真机上就进不去），归一化交写侧白名单 `db.js#normalizeUserLocale`（`en-US`/`en-GB`→`en`、`zh`/`zh-Hans`/`zh_CN`→`zh-CN`、空串/`null`→`null`）。优先级（前后端同序）：账号值 > cookie > localStorage > 浏览器语言 > `zh-CN`。谁能改：本人 `PATCH /api/me/locale` 或管理员 `PATCH /api/admin/users/:id`（`createUser` 不接受该入参，开户一律 `NULL`）。**服务端不查库定语言**（库是跨设备真相、cookie 是每请求载体，登录后由前端把前者灌进后者）。消费方：登录响应与 `GET /api/me` 的 user DTO 带 `locale`（可能 `null`，P2 前端据此落 cookie；portal.md §2.6） |
+| `auth_epoch` | bigint `NOT NULL DEFAULT 0`（迁移 `0055` + `0056`，issue #1082 / #1087）：per-user 的**认证版本号**。**所有**改口令路径都在「换 `password_hash` 的同一个事务」里 bump 它（`auth_epoch = auth_epoch + 1`）**并作废该用户全部未消费的 `login_pending`** —— 三条路径：`passwordReset.completePasswordReset`（§2.3c 自助重设）、`admin.resetUserPassword`（§12 管理员重置）、`admin.changeOwnPassword`（§2.6a 本人改密），共用入口是 `auth.bumpAuthEpoch(client, userId)`。#1087 之前只有自助重设会 bump ⇒ 被盗账号被管理员重设后，攻击者手上那枚已建 pending、未完成二因素的半程登录照样能换出会话。版本号在**凭据验证那一刻**取得：口令步从 `authenticate` 同一行读回，二因素步经 `login_pending.auth_epoch` 携带、由 `consumePendingToken` 原样带回；`createSession` 以 `INSERT … SELECT … WHERE u.auth_epoch = $n` 条件插入，同时把该值写进 `login_sessions.auth_epoch`。凭据验证之后的任一时刻被 bump（三步 `校验 / 消费 / 建会话` **不共事务**，所以重设那条 `UPDATE login_pending SET used_at WHERE used_at IS NULL` 既命中不到已消费的 pending，也碰不到尚未创建的）⇒ INSERT 命中 0 行 ⇒ `createSession` 返回 `null` ⇒ 登录路径 401 且**不发会话 cookie**，而不是用一纸过期的凭据证明铸出会话。读取会话也被卡（`findSessionUser` 比 `s.auth_epoch = u.auth_epoch`）：这挡的是**写偏斜**——READ COMMITTED 下那条 INSERT 的快照可能取在重设提交**之前**（看到旧值 ⇒ 插得进去），而重设的 `UPDATE login_sessions … WHERE revoked_at IS NULL` 又看不见这笔未提交的行 ⇒ 会话活得比重设还久；读取时的比对把它变成 401。读取时那道**不替代**插入时那条（第一道挡正常竞态，第二道挡偏斜）。选型上**不用行锁**（行锁会把锁放到登录热路径上、把同账号的并发登录串起来）。`0` = 从未重设（存量行的 DEFAULT，存量账号不受影响） |
 
 **状态机**：常规账号 `active → disabled`；Git 开户 `active → awaiting_credential → active`（必须写入指定 host 的 PAT）；offboarding 可从任一态转为 `disabled`。
 产生方：onboarding workflow / Git credential 管理 / 对账任务；消费方：登录、forward-auth、容器调度（仅 `active` 可运行）。
@@ -76,6 +77,10 @@ DDL 全局约定（schema.sql 头部亦有注）：
 ### 1.2 `login_sessions` — 登录会话
 
 cookie 令牌的**哈希**存储（`token_hash` 唯一），可单条吊销（`revoked_at`）——offboarding「失效登录会话」依赖此性质（规格 §7.3；portal.md §2.5）。7 天滚动续期：`expires_at` 每次活跃请求刷新。
+
+| 关键字段 | 语义 |
+|---|---|
+| `auth_epoch` | bigint `NOT NULL DEFAULT 0`（迁移 `0056`，issue #1087）：**本枚会话签出时的认证版本号**，由 `createSession` 在条件插入那同一句里写入。`findSessionUser` 每次请求都校 `s.auth_epoch = u.auth_epoch`，因此一枚靠**写偏斜**活下来的会话（它的 INSERT 快照比那次重设的提交更早，导致重设的吊销 UPDATE 看不见它）会被回答成 401，而不是继续存活。不带 `expectedAuthEpoch` 的 `createSession` 旧分支写的是该账号的**当前值**——那里硬写 `0` 会把从未重设的账号自己锁在门外。`admin.changeOwnPassword` 在同一事务里把**当前会话**的行刷到新 epoch（= 随新 epoch 重签），这就是 portal.md §2.6a「本人改密保留当前会话」在新读取闸下的成立方式 |
 
 ### 1.3 `api_tokens` — 程序化访问令牌
 
@@ -511,6 +516,7 @@ forwardAuth 按「预览 token 的哈希」查本表解析 `user_id` 后做 expo
 | `user_id` | 绑定用户（`→ users.id`）；令牌不能跨用户使用 |
 | `expires_at` | 短期 TTL（默认 120s）；过期后消费失败 → `401 pending_expired` |
 | `used_at` | 单次消费标记：原子 `UPDATE ... SET used_at=now() WHERE token_hash=$1 AND used_at IS NULL AND expires_at > now()`，影响 0 行 = 过期/已用/不存在 |
+| `auth_epoch` | bigint `NOT NULL DEFAULT 0`（迁移 `0056`，issue #1087）：把**口令步那一刻**取得的认证版本号携带到第二步，`consumePendingToken` 原样带回、建会话就按**这一版**比——登录路径**不许**在建会话前现读 `users.auth_epoch`（现读会把「口令验过之后才落库的重设」当成新版 ⇒ 又用过期凭据证明铸出一枚会话）。改口令时也会作废该账号全部未消费的 pending（`UPDATE login_pending SET used_at = … WHERE user_id = … AND used_at IS NULL`，与 bump 同事务），这正是「管理员重设被盗账号后，攻击者手上那枚半程登录失效」的实现 |
 | `created_ip` / `created_ua` | 签发来源（审计/排障） |
 
 写入方 = portal（登录第一步）；消费方 = portal（登录第二步，单次原子消费）。

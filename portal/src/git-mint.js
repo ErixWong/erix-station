@@ -6,10 +6,14 @@ const DEFAULT_TIMEOUT_MS = 10_000;
 const httpErrorResponses = new WeakMap();
 
 export class GitMintError extends Error {
-  constructor(code, message, { httpStatus = 502 } = {}) {
+  // issue #1031 第 4 片（管理面双语）：新增可选 `en` 英文对（同 AdminError/GitCredentialError 口径）。
+  // `super(message)` 仍传中文原文；http.js 没有 GitMintError 分支，本类的文案现在只经 provisioner/offboarding
+  // 进 `last_error`（给人读的），`en` 先把英文腿存下来，出口接 pickMessage 时不用回头改文案。
+  constructor(code, message, { httpStatus = 502, en } = {}) {
     super(message);
     this.code = code;
     this.httpStatus = httpStatus;
+    this.en = en;
   }
 }
 
@@ -18,18 +22,18 @@ function inputBase(baseUrl, adminKey, login) {
   try {
     parsed = new URL(baseUrl);
   } catch {
-    throw new GitMintError('git_host_invalid', 'git host base_url is invalid', { httpStatus: 400 });
+    throw new GitMintError('git_host_invalid', 'Git 主机 base_url 不合法', { httpStatus: 400, en: 'git host base_url is invalid' });
   }
   if (!['http:', 'https:'].includes(parsed.protocol) || !parsed.hostname || parsed.username || parsed.password
       || parsed.search || parsed.hash) {
-    throw new GitMintError('git_host_invalid', 'git host base_url is invalid', { httpStatus: 400 });
+    throw new GitMintError('git_host_invalid', 'Git 主机 base_url 不合法', { httpStatus: 400, en: 'git host base_url is invalid' });
   }
   if (typeof adminKey !== 'string' || adminKey.trim() === '') {
-    throw new GitMintError('git_admin_key_missing', 'git host admin key is not configured', { httpStatus: 400 });
+    throw new GitMintError('git_admin_key_missing', 'Git 主机管理员密钥尚未配置', { httpStatus: 400, en: 'git host admin key is not configured' });
   }
   if (typeof login !== 'string' || login.trim() === '' || login.length > 255
       || /[\u0000-\u001f\u007f]/.test(login)) {
-    throw new GitMintError('git_login_invalid', 'remote login is invalid', { httpStatus: 400 });
+    throw new GitMintError('git_login_invalid', '远端登录名不合法', { httpStatus: 400, en: 'remote login is invalid' });
   }
   return parsed.href.replace(/\/+$/, '');
 }
@@ -56,12 +60,12 @@ async function requestJson({ fetchImpl, timeoutMs, provider, url, method, header
         data = JSON.parse(text);
       } catch {
         if (response.ok) {
-          throw new GitMintError('git_host_invalid_response', `${provider} API returned invalid JSON`);
+          throw new GitMintError('git_host_invalid_response', `${provider} API 返回了不合法的 JSON`, { en: `${provider} API returned invalid JSON` });
         }
       }
     }
     if (!response.ok) {
-      const error = new GitMintError('git_host_request_failed', `${provider} API request failed (HTTP ${response.status})`);
+      const error = new GitMintError('git_host_request_failed', `${provider} API 请求失败（HTTP ${response.status}）`, { en: `${provider} API request failed (HTTP ${response.status})` });
       httpErrorResponses.set(error, { status: response.status, data });
       throw error;
     }
@@ -69,9 +73,9 @@ async function requestJson({ fetchImpl, timeoutMs, provider, url, method, header
   } catch (err) {
     if (err instanceof GitMintError) throw err;
     if (controller.signal.aborted || err?.name === 'AbortError') {
-      throw new GitMintError('git_host_timeout', `${provider} API request timed out`);
+      throw new GitMintError('git_host_timeout', `${provider} API 请求超时`, { en: `${provider} API request timed out` });
     }
-    throw new GitMintError('git_host_unreachable', `${provider} API request failed`);
+    throw new GitMintError('git_host_unreachable', `${provider} API 请求失败`, { en: `${provider} API request failed` });
   } finally {
     clearTimeout(timer);
   }
@@ -82,7 +86,7 @@ function tokenResult(provider, data) {
   const tokenPlaintext = provider === 'gitea' ? (data?.sha1 ?? data?.token) : data?.token;
   if ((typeof tokenRef !== 'string' && typeof tokenRef !== 'number')
       || typeof tokenPlaintext !== 'string' || tokenPlaintext.length === 0) {
-    throw new GitMintError('git_host_invalid_response', `${provider} API omitted token details`);
+    throw new GitMintError('git_host_invalid_response', `${provider} API 未返回令牌详情`, { en: `${provider} API omitted token details` });
   }
   return { tokenRef: String(tokenRef), tokenPlaintext };
 }
@@ -112,7 +116,7 @@ function giteaExistingUser(data) {
       || typeof data?.login !== 'string' || data.login === ''
       || typeof data?.login_name !== 'string'
       || typeof data?.source_id !== 'number') {
-    throw new GitMintError('git_host_invalid_response', 'gitea API omitted user details');
+    throw new GitMintError('git_host_invalid_response', 'gitea API 未返回用户详情', { en: 'gitea API omitted user details' });
   }
   // #148 real-host repro (Gitea 1.27.2): POST /admin/users without login_name
   // returns login_name: ""; PATCH /admin/users/{login} requires a non-empty LoginName
@@ -143,7 +147,7 @@ async function revokePlatformGiteaTokens({
     headers: { authorization: userAuthorization },
   });
   if (!Array.isArray(tokens)) {
-    throw new GitMintError('git_host_invalid_response', 'gitea API returned invalid token list');
+    throw new GitMintError('git_host_invalid_response', 'gitea API 返回了不合法的令牌列表', { en: 'gitea API returned invalid token list' });
   }
 
   // Two deletion sources, resolved to names first (Gitea's DELETE addresses tokens by name):
@@ -232,10 +236,14 @@ async function mintGitea({
         && existing.isAdmin !== true
         && /^station-[0-9a-f]{24}@users\.invalid$/.test(existing.email);
       if (!platformOwned) {
+        // issue #1086 评审必修④：原先把中文与英文**拼在同一条 `message`** 里（两种语言都半吊子）。
+        // 拆成中文 `message` + `en` 两条腿；码与 httpStatus 一字不动。
         throw new GitMintError('git_login_not_platform_owned',
-          '该 Git 登录名已被一个并非平台代铸的账号占用，无法安全改密或撤销其 token；请改用 per_fde_pat 提供自有 PAT'
-          + ' (this Git login is not platform-owned; provide your own PAT via per_fde_pat)',
-          { httpStatus: 409 });
+          '该 Git 登录名已被一个并非平台代铸的账号占用，无法安全改密或撤销其 token；请改用 per_fde_pat 提供自有 PAT',
+          {
+            httpStatus: 409,
+            en: 'this Git login is occupied by an account the platform did not mint, so its password cannot be reset and its tokens cannot be revoked safely; provide your own PAT via per_fde_pat',
+          });
       }
 
       // Gitea has no admin endpoint to mint another user's token; its user token endpoint
@@ -321,7 +329,7 @@ async function mintGitea({
     }
     if (created && !(err instanceof GitMintError)) {
       // No upstream exception text is surfaced because it may contain request credentials.
-      throw new GitMintError('git_host_unreachable', 'gitea API request failed');
+      throw new GitMintError('git_host_unreachable', 'gitea API 请求失败', { en: 'gitea API request failed' });
     }
     throw err;
   }
@@ -350,7 +358,7 @@ async function mintGitlab({ baseUrl, adminKey, login, fetchImpl = fetch, timeout
     });
     userId = user?.id;
     if (typeof userId !== 'number' && typeof userId !== 'string') {
-      throw new GitMintError('git_host_invalid_response', 'gitlab API omitted user id');
+      throw new GitMintError('git_host_invalid_response', 'gitlab API 未返回用户 id', { en: 'gitlab API omitted user id' });
     }
     const token = await requestJson({
       fetchImpl,
@@ -440,8 +448,9 @@ export async function mintGitlabAccount(options = {}) {
 
 export async function mintGitAccount({ provider, mode, ...options } = {}) {
   if (mode !== 'minted' || !['gitea', 'gitlab'].includes(provider)) {
-    throw new GitMintError('mint_unsupported', `platform token minting is unsupported for ${provider ?? 'unknown'} (${mode ?? 'unknown'})`, {
+    throw new GitMintError('mint_unsupported', `不支持为 ${provider ?? 'unknown'}（${mode ?? 'unknown'}）铸造平台令牌`, {
       httpStatus: 400,
+      en: `platform token minting is unsupported for ${provider ?? 'unknown'} (${mode ?? 'unknown'})`,
     });
   }
   return provider === 'gitea' ? mintGiteaAccount(options) : mintGitlabAccount(options);
