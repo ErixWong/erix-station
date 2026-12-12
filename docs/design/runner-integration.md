@@ -184,50 +184,50 @@ FDE container (publishes no port at all; attaches only to its own `fde-<name>` `
 | Connections | two long-lived outbound connections: `GET .../stream` (SSE downstream) + a looping `POST .../claim` (long poll); everything else is short requests |
 | Semantic baseline | **at-least-once + idempotent**: every write endpoint carries a client-side idempotency key, backstopped by a DB unique constraint on the portal side; agentd retries every 5xx/network error with unbounded exponential backoff (see §4.5) |
 
-### 4.2 上行端点（POST/PUT/GET，Bearer）
+### 4.2 Upstream endpoints (POST/PUT/GET, Bearer)
 
-| # | 端点 | 用途 | 请求体要点 | 响应要点 | 幂等 |
+| # | Endpoint | Purpose | Request-body highlights | Response highlights | Idempotency |
 |---|---|---|---|---|---|
-| U1 | `POST /api/internal/claim` | **领任务（长轮询）** | `{capacity, hold_ms}`（hold 上限 30s ⚠️） | `200 {ticket}` 或 `204`（hold 超时无任务） | lease + `claim_token`（见下） |
-| U2 | `PUT /api/internal/runs/:id/state` | `markRunState("running")` 的 run 生命周期信号；worker 结束后的宿主终态收敛 | `{state: "running"}` 或宿主终态 `{state: "finished"\|"failed", termination, usage, rounds, final_text, error?}` | `200` | 终态写入幂等（终态不可变，重复提交返回首次结果） |
-| U3 | `POST /api/internal/runs/:id/events` | **事件批量上报** | `{batch_id, events: [{client_event_id, type, ts, payload}]}` | `200 {stored, seq_first, seq_last}` | `client_event_id` 唯一（§7.3）。**#502：`stored` 只数 durable 档**（碎片不落库 ⇒ `stored` 常小于提交条数，`seq_first/seq_last` 全碎片批次为 `null`）——**协议形状一字未改**，runner 侧唯一读者是 agentd 的 debug 日志，无人按 `stored == events.length` 裁决 |
-| U4 | `POST /api/internal/heartbeat` | 心跳 + 租约续期 + stop 兜底轮询 | `{agent_version, runner_version?, build_revision?, runs: [{run_id, status, worker_pid, claim_token}], listeners?: [{port, pid, cwd, cmd, branch, started_at}]}`（`listeners` = 观测层 MVP 的 additive 字段，缺省 = 旧 agentd、不碰 `port_observations`，语义见 §4.2） | `200 {now, stop_run_ids: [], revoked: false, runs: [{run_id, lease}]}`（部分失败；`revoked` 字段保留但恒 false——吊销走鉴权阶段 `401 token_revoked`，见 §4.2） | 天然幂等（覆盖写 `last_heartbeat`、续 lease；逐 run 按 claim_token fencing；listeners 整批替换） |
-| U5 | `PUT /api/internal/runs/:id/transcript/rounds/:round` | store：`appendRound` | RoundRecord（含 `dedupKey`、`folded`、`messages`、`foldedPayload`） | `200 {inserted: bool}` | `UNIQUE(run_id, round)` + dedupKey（§9.3） |
-| U6 | `GET /api/internal/runs/:id/transcript` | store：`load` | — | `200 {records: [...]}` | 只读 |
-| U7 | `GET /api/internal/runs/:id/transcript/recall` | store：`recall` | query：`from_round` / `to_round` / `pattern` | `200 {text}` | 只读 |
-| ~~U8~~ | ~~`PUT /api/internal/runs/:id/checkpoint`~~ | ~~store：`saveRunSnapshot`~~ | **已退役（2026-11-17，#640）**：erix-agent 0.33.0 起引擎不再调用，端点与表一起删除；调用得 `404 not_found` | — | 恢复只靠账本 |
-| ~~U9~~ | ~~`GET /api/internal/runs/:id/checkpoint/latest`~~ | ~~store：`loadLatestRunSnapshot`~~ | **已退役（2026-11-17，#640）**，同上 ⇒ `404 not_found` | — | — |
-| U10 | `POST /api/internal/runs/:id/approvals` | 创建审批单 | `{tool_call_id, round, name, input_digest}` | `201 {approval_id}` | 一个工具调用至多一单（`approvals` `UNIQUE(run_id, tool_call_id)`，schema.sql） |
-| U11 | `GET /api/internal/approvals/:id` | 审批决定**轮询兜底** | — | `200 {status, decided_by?, decided_at?, note?}` | 只读 |
-| U12 | `POST /api/internal/runs/:id/release` | 主动放弃已领任务（准备工作失败 / worker 崩溃） | `{reason}` | `200`；portal 收敛：`runs.status='cancelling'` → queue `cancelled` + runs `finished`（aborted，A2）；否则 `attempts < max_attempts` → 回 `pending`（**attempts 不变**，A1）；`attempts >= max_attempts` → `done` + runs `failed(max_attempts_exceeded)`（耗尽） | 重复 release 返回首次结果 |
-| U13 | `PUT /api/internal/runs/:id/artifact` | **run 终态产物 bundle 上传**（issue #64 R1，§6.6） | body = tar.gz 字节流（`diff.patch` + `files/NNNNNN` 快照 + `manifest.json`）；header `X-Sha-256` | `200 {artifact_id, size, sha256, truncated}`；重复上传 `409 artifact_exists`（不覆盖） | `UNIQUE(run_id, kind)`（kind=`worktree_bundle`，迁移 0005）；**终态后租约已释放 → 不校验 X-Claim-Token**，鉴权 = per-container token + run 属主校验（与读端点族「终态放宽租约」同口径） |
+| U1 | `POST /api/internal/claim` | **Claim a task (long polling)** | `{capacity, hold_ms}` (hold cap 30s ⚠️) | `200 {ticket}` or `204` (hold expired with no task) | lease + `claim_token` (see below) |
+| U2 | `PUT /api/internal/runs/:id/state` | run lifecycle signal for `markRunState("running")`; host-side terminal-state convergence after the worker ends | `{state: "running"}` or host terminal state `{state: "finished"\|"failed", termination, usage, rounds, final_text, error?}` | `200` | terminal-state writes are idempotent (terminal states are immutable; duplicate submissions return the first result) |
+| U3 | `POST /api/internal/runs/:id/events` | **Batch event reporting** | `{batch_id, events: [{client_event_id, type, ts, payload}]}` | `200 {stored, seq_first, seq_last}` | `client_event_id` unique (§7.3). **#502: `stored` only counts the durable tier** (fragments are not persisted ⇒ `stored` is often less than the number submitted; for all-fragment batches `seq_first/seq_last` are `null`) — **the protocol shape is unchanged**; the only reader on the runner side is agentd's debug log, and nobody rules on `stored == events.length` |
+| U4 | `POST /api/internal/heartbeat` | heartbeat + lease renewal + stop fallback polling | `{agent_version, runner_version?, build_revision?, runs: [{run_id, status, worker_pid, claim_token}], listeners?: [{port, pid, cwd, cmd, branch, started_at}]}`(`listeners` = additive fields of the observation-layer MVP; omitted = old agentd, `port_observations` untouched; semantics in §4.2) | `200 {now, stop_run_ids: [], revoked: false, runs: [{run_id, lease}]}` (partial failure; the `revoked` field is kept but always false — revocation is handled at the auth phase with `401 token_revoked`, see §4.2) | naturally idempotent (overwrite `last_heartbeat`, renew lease; per-run fencing by claim_token; listeners replaced wholesale) |
+| U5 | `PUT /api/internal/runs/:id/transcript/rounds/:round` | store: `appendRound` | RoundRecord (includes `dedupKey`, `folded`, `messages`, `foldedPayload`) | `200 {inserted: bool}` | `UNIQUE(run_id, round)` + dedupKey (§9.3) |
+| U6 | `GET /api/internal/runs/:id/transcript` | store: `load` | — | `200 {records: [...]}` | read-only |
+| U7 | `GET /api/internal/runs/:id/transcript/recall` | store: `recall` | query: `from_round` / `to_round` / `pattern` | `200 {text}` | read-only |
+| ~~U8~~ | ~~`PUT /api/internal/runs/:id/checkpoint`~~ | ~~store: `saveRunSnapshot`~~ | **retired (2026-11-17, #640)**: since erix-agent 0.33.0 the engine no longer calls it; the endpoint and its table were dropped together; calls get `404 not_found` | — | recovery relies on the ledger alone |
+| ~~U9~~ | ~~`GET /api/internal/runs/:id/checkpoint/latest`~~ | ~~store: `loadLatestRunSnapshot`~~ | **retired (2026-11-17, #640)**, same as above ⇒ `404 not_found` | — | — |
+| U10 | `POST /api/internal/runs/:id/approvals` | create an approval request | `{tool_call_id, round, name, input_digest}` | `201 {approval_id}` | at most one request per tool call (`approvals` `UNIQUE(run_id, tool_call_id)`, schema.sql) |
+| U11 | `GET /api/internal/approvals/:id` | **polling fallback** for approval decisions | — | `200 {status, decided_by?, decided_at?, note?}` | read-only |
+| U12 | `POST /api/internal/runs/:id/release` | deliberately abandon a claimed task (prep failure / worker crash) | `{reason}` | `200`; portal convergence: `runs.status='cancelling'` → queue `cancelled` + runs `finished` (aborted, A2); otherwise `attempts < max_attempts` → back to `pending` (**attempts unchanged**, A1); `attempts >= max_attempts` → `done` + runs `failed(max_attempts_exceeded)` (exhausted) | duplicate release returns the first result |
+| U13 | `PUT /api/internal/runs/:id/artifact` | **run terminal-state artifact bundle upload** (issue #64 R1, §6.6) | body = tar.gz byte stream (`diff.patch` + `files/NNNNNN` snapshots + `manifest.json`); header `X-Sha-256` | `200 {artifact_id, size, sha256, truncated}`; duplicate upload `409 artifact_exists` (no overwrite) | `UNIQUE(run_id, kind)` (kind=`worktree_bundle`, migration 0005); **after the terminal state the lease is already released → X-Claim-Token is not checked**; auth = per-container token + run ownership check (same rule as the read-endpoint family's "lease relaxed after terminal state") |
 
-**claim（U1）长轮询 hold 语义与超时**：
+**claim (U1) long-polling hold semantics and timeouts**:
 
 ```
 agentd                          portal
   │── POST /claim {hold_ms:30000} ─▶│
-  │                                 │ 有 pending 行：
+  │                                 │ pending rows exist:
   │                                 │   SELECT ... FOR UPDATE SKIP LOCKED
   │                                 │   → status='claimed', claimed_at=now,
   │                                 │     lease_until=now+90s, attempts++
   │◀────────── 200 {ticket} ────────│
-  │                                 │ 无 pending 行：挂起连接（不持有事务/锁）
-  │                                 │   · DB LISTEN/NOTIFY 或进程内事件唤醒 → 再查一次
-  │                                 │   · 到 hold_ms 仍无 → 204
-  │◀────────── 204 ─────────────────│（agentd 立即发起下一次 claim）
+  │                                 │ no pending rows: park the connection (holds no transaction/lock)
+  │                                 │   · DB LISTEN/NOTIFY or an in-process event wakes it → query once more
+  │                                 │   · still none at hold_ms → 204
+  │◀────────── 204 ─────────────────│(agentd immediately issues the next claim)
 ```
 
-- ticket 载荷：`{queue_id, claim_token, lease_expires_at, run: {id, session_id, attempt, project: {name, root_path}, task, message_id, model, resume, attachments}}`（`lease_expires_at` 为 API 载荷字段名，对应 schema 列 `run_queue.lease_until`，见 portal.md §9.3；`attempt` = 本次 claim 后的 `run_queue.attempts`，供 worker 生成 `client_event_id` 与审计；`resume = attempt > 1`）。
-- `claim_token`：本次认领的凭证；U2/U3/U5-U12 携带（header `X-Claim-Token`）、**心跳 U4 逐 run 携带**（`runs[].claim_token`），portal 校验「该 run 当前有效租约 = 此 token」——**防止旧 agentd（崩溃恢复后）与新 agentd 双写同一 run**（re-claim 后旧 token 失效，`409 lease_lost` / 心跳 `lease_lost`）。
-- **领取资格（user_id 路由，issue #8；A2 收紧）**：portal 按「认领容器的 user_id == run 归属 user_id」（run → session → user，由 token 解出）判定领取资格，**不以 `run_queue.container_id`（容器实例）过滤**——容器重建后新容器（同 user）天然可领取旧队列行；`container_id` 仅作入队时目标快照、`owner_container_id` 记当前持有者（schema.sql §8 / model.md §1.16）。**同时只认领 `runs.status IN ('queued','running')` 的 run**：`cancelling`（用户已 stop）/ 终态（`finished`/`failed`）绝不进入认领结果（A2）。
-- **唤醒机制**：portal 在 `POST /messages` 入队后 `NOTIFY run_queue`（或单节点进程内 EventEmitter，规格 §10.2 同构）唤醒挂起的 claim；这是「拉取 + portal 侧事件唤醒」，push 优化（P2）后置 ⚠️。
-- 并发容量：`capacity` = agentd 当前可再接收的 run 数（§13）；portal 一次至多派发 `capacity` 条（响应数组或逐条，实现细节，契约按单条设计、数组为兼容扩展）。
+- ticket payload: `{queue_id, claim_token, lease_expires_at, run: {id, session_id, attempt, project: {name, root_path}, task, message_id, model, resume, attachments}}`(`lease_expires_at` is the API payload field name, mapping to the schema column `run_queue.lease_until`, see portal.md §9.3; `attempt` = `run_queue.attempts` after this claim, used by the worker to generate `client_event_id` and for auditing; `resume = attempt > 1`).
+- `claim_token`: the credential for this claim; carried by U2/U3/U5-U12 (header `X-Claim-Token`) and **carried per run by heartbeat U4** (`runs[].claim_token`); portal validates that the run's current valid lease is exactly this token — **preventing an old agentd (after crash recovery) and a new agentd from double-writing the same run** (after re-claim the old token is invalid, `409 lease_lost` / heartbeat `lease_lost`).
+- **Claim eligibility (user_id routing, issue #8; tightened by A2)**: portal decides eligibility by "the claiming container's user_id == the run's owning user_id" (run → session → user, derived from the token), and **never filters by `run_queue.container_id` (the container instance)** — after a container rebuild the new container (same user) can naturally claim the old queue rows; `container_id` is only a target snapshot taken at enqueue time, while `owner_container_id` records the current holder (schema.sql §8 / model.md §1.16). **At the same time only runs with `runs.status IN ('queued','running')` are claimed**: `cancelling` (user already stopped it) / terminal states (`finished`/`failed`) never enter the claim result (A2).
+- **Wake-up mechanism**: after enqueuing on `POST /messages`, portal runs `NOTIFY run_queue` (or, on a single node, an in-process EventEmitter; spec §10.2 isomorphic) to wake the parked claim; this is "pull + portal-side event wake-up"; the push optimization (P2) is deferred ⚠️.
+- Concurrency capacity: `capacity` = the number of runs agentd can still accept right now (§13); portal dispatches at most `capacity` items at a time (a response array vs. item-by-item is an implementation detail; the contract is designed per item, with the array as a compatibility extension).
 
-**heartbeat（U4）语义**：
+**heartbeat (U4) semantics**:
 
-- 间隔 **15s**（⚠️）；每次携带当前活跃 run 列表，**逐 run 携带 `claim_token`** → portal 对每个 run 校验「当前有效租约的 `claim_token` == 请求携带值」后决定是否续租（`lease_until = now + 90s` ⚠️）。
-- 请求体（U4）：
+- Interval **15s** (⚠️); each beat carries the current active run list and **carries `claim_token` per run** → portal decides whether to renew the lease only after validating, for every run, that "the `claim_token` of the current valid lease == the value carried in the request" (`lease_until = now + 90s` ⚠️).
+- Request body (U4):
 
   ```json
   {
@@ -243,14 +243,14 @@ agentd                          portal
   }
   ```
 
-  `listeners`（端口呈现优化 MVP，迁移 `0022 port_observations`，additive）：agentd 采样 `/proc` 得到的
-  **真实监听快照**（最多 64 条；采样失败只报空数组，绝不拖死心跳）。portal 对该容器**整批替换**
-  `port_observations`（未观测到的端口自然消失，陈旧注解无需显式释放），供 `GET /api/me/ports` 附
-  `observed` 注解（portal.md §4.7a）。**缺字段 = 旧 agentd 未上报 ⇒ 不碰观测**（与「上报了空数组 =
-  此刻什么都没在听」语义不同）；写库失败只警告，不影响心跳其余语义（新 agentd + 未跑 0022 的旧库也要能跑）。
-  定位是**只读观测展示**，不是端口管控（#246 不变式：不检查、不限制、不 reconcile）。
+  `listeners` (port-surfacing optimization MVP, migration `0022 port_observations`, additive): sampled by agentd from `/proc`, a
+  **snapshot of real listeners** (at most 64 entries; a sampling failure reports an empty array only and never dooms the heartbeat). Portal **replaces wholesale**
+  `port_observations` for that container (unobserved ports disappear naturally; stale annotations need no explicit release), so `GET /api/me/ports` can attach
+  `observed` annotations (portal.md §4.7a). **A missing field = an old agentd that never reported ⇒ observability is untouched** (different from "an empty array was reported =
+  nothing is listening right now"); a DB write failure only warns and does not affect the rest of the heartbeat semantics (a new agentd plus an old DB without 0022 must still work).
+  Its role is **read-only observability display**, not port governance (the #246 invariant: no checking, no restricting, no reconcile).
 
-- 响应（**部分失败**：单个 run 的租约丢失不使整次心跳失败）：
+- Response (**partial failure**: losing a single run's lease does not fail the whole heartbeat):
 
   ```json
   {
@@ -264,52 +264,52 @@ agentd                          portal
   }
   ```
 
-- 逐 run 结果语义：`lease: renewed` = claim_token 匹配，已续租；`lease: lease_lost` = claim_token 不匹配（该 run 已被 re-claim / 租约易主）→ agentd **本地 abort 该 run 的 worker、丢弃其缓冲与 spool**，不再续传该 run 的任何写。
-- `lease_lost` vs `revoked`：`lease_lost` 是 **run 级**（单个 run 的租约被取代），在 `200` 内表达；`revoked`（token 吊销 / offboard）是 **容器级**且**不在 `200` 内表达**——吊销由 `authenticateContainer` 在鉴权阶段直接返回 `401 token_revoked`（三条路径同径：SSE revoke / claim 401 / heartbeat 401 → `beginRevoke`，issue #22 方案②）。agentd 收到即 drain（abort 全部在跑 run → 等 worker 真退出 → 清场）后退出（审计 #34 F-A/F-C）。`401/5xx` 对非吊销原因才是整次心跳失败（指数退避重试）。
-- 响应 `stop_run_ids`：portal 侧 `cancel_requested_at` 已置位但 SSE `stop_request` 可能未达的 run——**停止指令的兜底通道**（SSE 为主、心跳为备）。
-- portal 侧判定：**连续 3 次心跳丢失（45s ⚠️）判容器死**（`containers.status → exited` 语义，model.md §2.4）；run 级处置走租约到期 re-claim（§6.4/§6.5）。
+- Per-run result semantics: `lease: renewed` = claim_token matched, lease renewed; `lease: lease_lost` = claim_token mismatched (that run has been re-claimed / its lease changed hands) → agentd **aborts that run's worker locally and discards its buffer and spool**, never resuming any write for that run.
+- `lease_lost` vs `revoked`: `lease_lost` is **run-level** (a single run's lease was superseded), expressed inside `200`; `revoked` (token revocation / offboard) is **container-level** and **is not expressed inside `200`** — revocation is returned directly by `authenticateContainer` at the auth phase as `401 token_revoked` (three signal sources take one path: SSE revoke / claim 401 / heartbeat 401 → `beginRevoke`, issue #22 option ②). On receiving it agentd drains (aborts every running run → waits for the worker to really exit → clears the field) and then exits (audit #34 F-A/F-C). Only `401/5xx` for non-revocation reasons fails the whole heartbeat (exponential-backoff retries).
+- Response `stop_run_ids`: runs whose `cancel_requested_at` has already been set on the portal side but whose SSE `stop_request` may not have arrived — **the fallback channel for stop commands** (SSE primary, heartbeat as backup).
+- Portal-side determination: **3 consecutive missed heartbeats (45s ⚠️) declare the container dead** (`containers.status → exited` semantics, model.md §2.4); run-level handling goes through lease-expiry re-claim (§6.4/§6.5).
 
-**usage 上报**：不单设端点——run 用量随 U2 终态载荷（`usage`）上报，portal 同事务写 `runs.usage` + `usage_ledger`（`source='erix'`，一 run 一条，`UNIQUE(run_id, source)`，model.md §1.14）。
+**usage reporting**: no dedicated endpoint — run usage is reported with the U2 terminal payload (`usage`), and portal writes `runs.usage` + `usage_ledger` in the same transaction (`source='erix'`, one row per run, `UNIQUE(run_id, source)`, model.md §1.14).
 
-### 4.3 下行通道：`GET /api/internal/stream`（SSE）
+### 4.3 Downstream channel: `GET /api/internal/stream` (SSE)
 
-常连；断线指数退避重连（1s→2s→5s→10s→30s 封顶）。事件类型表：
+Kept open continuously; on disconnect, reconnect with exponential backoff (1s→2s→5s→10s→30s capped). Event type table:
 
-| `event:` | 字段 | 语义 | agentd 动作 |
+| `event:` | Fields | Semantics | agentd action |
 |---|---|---|---|
-| `run_assigned` | `{run_id, queue_id}` | **唤醒 hint**：有新任务可领。**不携带权威载荷**（载荷以 claim 响应为准）——hint 到达时任务可能已被其他 capacity 领走，agentd 必须容忍 | 若当前 claim 处于 hold 间隙则立即发起 claim |
-| `approval_decision` | `{approval_id, run_id, decision, note, decided_at}` | 审批结果**快通道** | resolve 对应 worker 的 await（§10） |
-| `stop_request` | `{run_id, reason}` | portal 已写 `cancel_requested_at`（portal.md §4.5），要求终止 | IPC `abort` → worker；若无此 run（已结束）忽略 |
-| `steer_request` | `{run_id}` | **转向请求**（issue #370，portal.md §4.3a）：那句话已进 `queued_inputs`，portal 已给该 run 打 `cancel_requested_at` 但 **`runs.status` 仍是 `running`** | IPC `steer_arm` → worker **装标记**（**不发 `abort`、不起 SIGKILL 宽限**，见 §5 与 §6.3-9）；无此 run 或 worker 已退 ⇒ 忽略（队列仍在 DB，终态出队会把它投成新 run） |
-| `revoke` | `{reason}` | token 吊销 / 容器停用 | 停领新任务；**abort 全部在跑 run**（worker 收敛）后退出——三个信号源（SSE revoke / claim 401 / heartbeat 401 token_revoked）同径（issue #22 beginRevoke） |
-| `ping` | `{ts}` | 15s 保活（也可作 SSE 注释行） | 更新「下行健康」标记；连续丢失触发重连 |
+| `run_assigned` | `{run_id, queue_id}` | **wake-up hint**: a new task can be claimed. **Carries no authoritative payload** (the claim response is authoritative) — by the time the hint arrives the task may already have been taken by other capacity, and agentd must tolerate that | if the current claim is inside a hold gap, issue a claim immediately |
+| `approval_decision` | `{approval_id, run_id, decision, note, decided_at}` | **fast channel** for approval results | resolve the await of the corresponding worker (§10) |
+| `stop_request` | `{run_id, reason}` | portal has already written `cancel_requested_at` (portal.md §4.5) and demands termination | IPC `abort` → worker; if there is no such run (already finished), ignore it |
+| `steer_request` | `{run_id}` | **steer request** (issue #370, portal.md §4.3a): that sentence is already in `queued_inputs`, and portal has stamped `cancel_requested_at` on the run but **`runs.status` is still `running`** | IPC `steer_arm` → the worker **arms the flag** (**no `abort` is sent and no SIGKILL grace period starts**; see §5 and §6.3-9); if there is no such run or the worker already exited ⇒ ignore (the queue row stays in the DB; dequeue at the terminal state will project it as a new run) |
+| `revoke` | `{reason}` | token revocation / container decommission | stop claiming new tasks; **abort every running run** (workers converge) and then exit — the three signal sources (SSE revoke / claim 401 / heartbeat 401 token_revoked) take one path (issue #22 beginRevoke) |
+| `ping` | `{ts}` | 15s keep-alive (may also be sent as an SSE comment line) | update the "downstream health" flag; consecutive losses trigger a reconnect |
 
-> **为什么 SSE 下行而非 portal push 容器 :3000**：原方案（规格 §10.3「portal → 容器 HTTP」）要求容器监听端口 + portal 持 token 主动向容器出示。出站模型下容器**零监听、零入站**，安全收益见 §11.2。下行实时性需求只有三类（派单唤醒 / 审批决定 / 停止），SSE 全部覆盖；其中派单本就是拉取语义（claim），`run_assigned` 只是降低空转延迟的 hint。
+> **Why SSE downstream instead of the portal pushing to the container's :3000**: the original design (spec §10.3 "portal → container HTTP") required the container to listen on a port and the portal to hold a token and present it to the container on its own initiative. Under the outbound model the container has **zero listeners and zero inbound connections**; see §11.2 for the security gains. Downstream real-time needs are of only three kinds (dispatch wake-up / approval decision / stop), and SSE covers all of them; dispatch itself is already pull semantics (claim), so `run_assigned` is merely a hint that reduces idle latency.
 
-### 4.4 认证、授权与审计
+### 4.4 Authentication, authorization, and audit
 
-- token 生成：建容器时 portal 生成原文（`crypto.randomBytes(32)` base64url），**仅存哈希**（`containers.runner_token_hash`）并**注入容器 env `ERIX_STATION_TOKEN`**（D1'）；轮换/容器重建时 `token_generation + 1`，旧代次哈希失配 → `401 token_revoked`（issue #12）。
-- portal 只**校验**哈希、不再向容器出示原文（方向反转，出站模型）；`revoked_at` / `rotated_at` 记录吊销/轮换时刻（schema.sql / model.md §1.4）。
-- 每个 internal 请求：portal 校验 token → 解出容器 → 校验 `:id`（run/approval）归属该容器的用户 → 动作落 `audit_log`（`actor_id` 为容器属主；审批创建/状态收敛/心跳吊销响应等关键动作）。
-- token 泄漏处置：offboarding/吊销即失效（`401 token_revoked`）；容器重建时换新 token（§12）。
+- token generation: when the container is created, portal generates the plaintext (`crypto.randomBytes(32)` base64url), **stores only the hash** (`containers.runner_token_hash`) and **injects it into the container env `ERIX_STATION_TOKEN`** (D1'); on rotation / container rebuild `token_generation + 1`, and a hash from an older generation mismatches → `401 token_revoked` (issue #12).
+- portal only **verifies** the hash and never again presents the plaintext to the container (direction reversed, outbound model); `revoked_at` / `rotated_at` record the revocation / rotation moments (schema.sql / model.md §1.4).
+- every internal request: portal validates the token → resolves the container → validates that the `:id` (run/approval) belongs to that container's user → the action is written to `audit_log` (`actor_id` is the container's owner; the key actions are approval creation / state convergence / heartbeat revocation responses and the like).
+- token leak handling: offboarding/revocation invalidates it at once (`401 token_revoked`); a rebuilt container gets a new token (§12).
 
-### 4.5 错误码与重试策略
+### 4.5 Error codes and retry policy
 
-internal 端点错误信封沿用 portal.md §1.1；下表为本通道特有 code：
+The internal endpoints reuse the error envelope of portal.md §1.1; the table below lists the codes specific to this channel:
 
-| HTTP | code | 含义 | agentd 处理 |
+| HTTP | code | Meaning | agentd handling |
 |---|---|---|---|
-| 401 | `token_invalid` / `token_revoked` | token 错/吊销 | 停领新任务；`token_revoked` 时按 `revoke` 流程退出 |
-| 403 | `run_ownership_mismatch` | run 不属本容器 | 记日志告警（视为 bug/攻击），不重试 |
-| 404 | `run_not_found` | run 不存在（已清理） | 停止相关上报，收敛本地状态 |
-| 409 | `run_terminal` | 向终态 run 写事件/state（checkpoint 已退役 #640） | 幂等命中：视为成功（`stored` 语义），不再重试 |
-| 409 | `lease_lost` | `X-Claim-Token` 失效（run 已被 re-claim）；心跳 U4 则以 run 级 `lease: lease_lost` 表达（非 HTTP 错误，§4.2） | 本地 abort 该 run 的 worker（若还在跑），丢弃缓冲与 spool |
-| ~~409~~ | ~~`checkpoint_stale`~~ | **已退役（#640）**：run snapshot 删除后不再产生 | 视为「本快照已过期」，**不重试**（以最新为准，§9.5） |
-| 400 | `validation_failed` | 载荷不合法（与公开端点统一 400，portal.md §9.13） | 不重试，记错误日志（视为 bug） |
-| 429 | `rate_limited` | portal 自我保护 | 遵循 `Retry-After` 退避 |
-| 5xx / 网络错误 | — | portal/DB 抖动 | **无限指数退避重试**（1s→2s→5s→10s→30s 封顶，抖动 ±20%）；事件缓冲走 §7.4 背压与 spool |
+| 401 | `token_invalid` / `token_revoked` | wrong token / revoked | stop claiming new tasks; on `token_revoked` exit via the `revoke` flow |
+| 403 | `run_ownership_mismatch` | the run does not belong to this container | log an alert (treated as a bug/attack); do not retry |
+| 404 | `run_not_found` | the run does not exist (already cleaned up) | stop the related reporting and converge the local state |
+| 409 | `run_terminal` | writing events/state to a terminal run (checkpoint retired, #640) | idempotent hit: treated as success (`stored` semantics); no further retry |
+| 409 | `lease_lost` | `X-Claim-Token` invalid (the run has been re-claimed); heartbeat U4 instead expresses it at run level as `lease: lease_lost` (not an HTTP error, §4.2) | abort that run's worker locally (if it is still running) and discard its buffer and spool |
+| ~~409~~ | ~~`checkpoint_stale`~~ | **retired (#640)**: no longer produced after run snapshots were deleted | treat it as "this snapshot is stale"; **do not retry** (the newest version wins, §9.5) |
+| 400 | `validation_failed` | payload invalid (unified with the public endpoints' 400, portal.md §9.13) | do not retry; log the error (treated as a bug) |
+| 429 | `rate_limited` | portal self-protection | honour the `Retry-After` backoff |
+| 5xx / network error | — | portal/DB jitter | **unbounded exponential-backoff retries** (1s→2s→5s→10s→30s capped, jitter ±20%); event buffering follows the backpressure and spool rules of §7.4 |
 
-> 补充 run 级错误码（`runs.error.code` 取值，经 U2 终态载荷上报、**非 HTTP code**）：`max_attempts_exceeded`（attempts 耗尽，portal 置终态，§6.4/§6.5）、`spool_full`（spool 写满且内存队列也满，worker 主动失败，§7.5）、`container_exited`（容器死亡且 attempts 耗尽后的终态标注）。这些码的展示口径见 portal.md §6.4。
+> Additional run-level error codes (values of `runs.error.code`, reported via the U2 terminal payload, **not HTTP codes**): `max_attempts_exceeded` (attempts exhausted, portal sets the terminal state, §6.4/§6.5), `spool_full` (the spool is full and the in-memory queue is full too, so the worker fails itself, §7.5), `container_exited` (the terminal annotation applied after the container died with attempts exhausted). The display rules for these codes are in portal.md §6.4.
 
 ---
 
