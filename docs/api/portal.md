@@ -657,20 +657,20 @@ whether this account has an email bound, see the anti-enumeration entry below), 
 When the new passphrase's shape breaks the rules, the code is **left untouched** (neither consumed nor does `attempts` increase): one slip of the hand should not waste the code.
 A replay (the same code used twice) ⇒ the second time it is that same `401` above, same shape as "wrong code" (single-use consumption).
 
-**限流（三道闸，全部是新闸）**——不复用登录的 `emailSendLimiter`：复用等于把两个功能的配额焊在一起，
-刷重设页会把同一 IP 的**登录**发信额度吃光（症状出现在另一个功能上）。缺省值与 `emailCodePolicy` 同源：
+**Rate limiting (three gates, all of them are new gates)** —— it does not reuse the login's `emailSendLimiter`: reusing would weld the quotas of two features together,
+hammering the reset page would eat up the same IP's **login** sending quota (the symptom shows up on another feature). The default values share the same source as `emailCodePolicy`:
 
-| 闸 | 范围 | 缺省阈值 |
+| Gate | Scope | Default threshold |
 |---|---|---|
-| 发码冷却 | 按 IP、按 login（各计一份）| 60s（= `EMAIL_CODE_RESEND_COOLDOWN_SECONDS` 口径）|
-| 发码每日上限 | 按 IP、按 login | 3 次/日（= `EMAIL_CODE_MAX_RESENDS` 口径）|
-| 校验 | 按 IP | 10 次/15 分钟（与 `emailCodeRateLimit` 同量级）|
-| 码自身 | 单码 | `attempts` / `max_attempts` = 5（照 `login_email_codes`）|
+| code-send cooldown | by IP, by login (counted separately) | 60s (= `EMAIL_CODE_RESEND_COOLDOWN_SECONDS` policy) |
+| code-send daily cap | by IP, by login | 3 times/day (= `EMAIL_CODE_MAX_RESENDS` policy) |
+| verification | by IP | 10 times / 15 minutes (same order of magnitude as `emailCodeRateLimit`) |
+| the code itself | single code | `attempts` / `max_attempts` = 5 (following `login_email_codes`) |
 
-超限 ⇒ `429 rate_limited` + `Retry-After`。两道校验闸各管一头：IP 闸拦「一个来源狂试」，`attempts` 拦「换 IP 轮流试同一枚码」。
+Over the limit ⇒ `429 rate_limited` + `Retry-After`. The two verification gates each guard one end: the IP gate stops "one source hammering away", `attempts` stops "switching IPs to take turns trying the same code".
 
-**邮件文案**（`portal/src/mail-templates.js`，第三套单语模板）：正文必须点明「这是重设口令的验证码，
-**不是登录验证码**」——两种码会同时存在，不点破用户就会把登录码抄进重设框，然后拿到一个他解释不了的 401。
+**Mail copy** (`portal/src/mail-templates.js`, the third single-language template): the body must plainly carry the program's literals `这是重设口令的验证码`, `不是登录验证码`, sent literally at portal/src/mail-templates.js:28
+—— an English gloss for the above reads "this is the password-reset code, not the login code"; both kinds of code coexist at the same time, and if this is not stated plainly the user will paste the login code into the reset box and get a 401 they cannot explain.
 
 ### 2.4 `POST /api/auth/logout`
 
