@@ -866,44 +866,44 @@ The complete process model, outbound protocol, store adapter and run lifecycle d
 
 ---
 
-## 15. 分期计划
+## 15. Phased plan
 
-| 阶段 | 内容 | 验收 |
+| Phase | Content | Acceptance |
 |---|---|---|
-| **P1** | Traefik + portal + DB + 单 FDE 容器（含 station-agentd / station-runner）；登录、项目列表、对话（SSE）、停止 | 真机走通「登录→建项目→对话→工具卡片→停止」；playwright + vision 验证 |
-| **P2** | 多 FDE、run 级端口块 + 预览卡片/iframe、事件重放、~~工具审批~~（**已摘除**：裁决不交付，理由与重新考虑的条件见 principles §3 / issue #249；`approvals` 表与 internal U10/U11 保留作协议留档）、账号生命周期 workflow（项目级端口分配已在 P1/deploy-contract §7.1） | 断线重连不漏事件；**FDE A 无法访问 FDE B 的任何端口** |
-| **P3** | LLM 网关 + 用量记账 + 审计（出口管控为**外部依赖**：安全团队网络层策略，issue #3，非平台交付项） | 成本可按客户项目归集；安全团队出口策略实施后「改 endpoint 无效」，未实施时降级为审计+告警 |
+| **P1** | Traefik + portal + DB + a single FDE container (incl. station-agentd / station-runner); login, project list, chat (SSE), stop | On real hardware "login → create project → chat → tool card → stop" runs through end to end; verified with playwright + vision |
+| **P2** | multiple FDEs, run-level port blocks + preview cards/iframe, event replay, ~~tool approval~~ (**removed**: the ruling is not to deliver it; for the reason and the conditions under which it could be reconsidered see principles §3 / issue #249; the `approvals` table and internal U10/U11 are kept as protocol archive), account lifecycle workflow (project-level port allocation is already in P1/deploy-contract §7.1) | reconnecting after a disconnect misses no event; **FDE A cannot reach any port of FDE B** |
+| **P3** | LLM gateway + usage metering + audit (egress control is an **external dependency**: the security team's network-layer policy, issue #3, not a platform deliverable) | costs can be attributed per customer project; after the security team's egress policy is in place, "changing the endpoint has no effect", and while it is not in place this degrades to audit + alert |
 
-> **原 P0（「等 erix-agent 抽 `src/session/` 发 0.4.0」）已删除**（决策者 2026-09，issue #3 评论）：上游把会话管理列为永久非目标（§13.1），会话层由本平台自实现。**P1 内容不变，只是解除了外部依赖阻塞**——P1 现为第一阶段。
+> **The original P0 ("wait for erix-agent to extract `src/session/` and release 0.4.0") has been deleted** (the decision-maker 2026-09, comment on issue #3): upstream lists session management as a permanent non-goal (§13.1), so the session layer is implemented by this platform itself. **The content of P1 is unchanged; only the external-dependency block has been lifted** — P1 is now the first phase.
 
-> **与 erix-agent 的跨仓库关系**（与项目 AGENTS.md 约定一致）：
+> **The cross-repository relationship with erix-agent** (consistent with the project's AGENTS.md conventions):
 >
-> 1. 若将来发现引擎能力缺口，仍以 **issue 形式提给 erix-agent 仓库**；本仓库不实现引擎逻辑。当前**无阻塞性上游缺口**（会话层自实现，§13.1）。
-> 2. **版本 pin 策略**：erix-station 侧 pin 具体 erix-agent 版本进入 FDE 容器镜像/模板，升级走 canary；版本记录点为 `containers.agent_version`（§9.1）。
-> 3. 本项目**不修改** erix-agent 行为，只依赖其公开 API（`runToolLoop` / `TranscriptStore` / `erix-agent/tools` / `contract-tests` / `config/*`，§13.1）。
+> 1. If a capability gap in the engine turns up in the future, still **file it as an issue against the erix-agent repository**; this repository does not implement engine logic. There is currently **no blocking upstream gap** (the session layer is self-implemented, §13.1).
+> 2. **Version pin policy**: the erix-station side pins a specific erix-agent version into the FDE container image/template, and upgrades go through canary; the version is recorded in `containers.agent_version` (§9.1).
+> 3. This project **does not modify** erix-agent behaviour; it depends only on its public API (`runToolLoop` / `TranscriptStore` / `erix-agent/tools` / `contract-tests` / `config/*`, §13.1).
 
 ---
 
-## 附录 A：决策记录
+## Appendix A: decision record
 
-| # | 决策 | 理由 |
+| # | Decision | Rationale |
 |---|---|---|
-| D1 | ingress 用 **Traefik**，路由由 portal 生成写入 file provider | 动态配置简单、内置 forwardAuth、自动证书；路由与 DB 端口表强一致可审计 |
-| D2 | 登录走 **SSO(OIDC) + 本地 break-glass admin** | SSO 日常；本地账号是 IdP 故障时唯一通道，强制 TOTP + 审计 |
-| D3 | ~~每 FDE 容器 = `control` + `fde-<name>` 双网络接入~~ **已被 H-B 取代**（决策者 2026-09，issue #5 定稿 D-1）：每 FDE 仅自己的 `/29`，**取消 `control`**；portal 在 `backend` 网络，Traefik 在 host | 共享 `control` 是横向越权根源；隔离靠拓扑（无共享网络 + Docker 不转发跨 bridge），「FDE 互相不可达」不变 |
-| D4 | **不 publish 任何 FDE 端口** | 堵死绕过 ingress 的第二条路；所有 auth 生效的前提 |
-| D5 | dev 端口由**平台分配**，DB 为真相 + `.erix/ports.json` 为派生副本（单向） | 防冲突/URL 漂移；agent 不自己挑端口 |
-| D6 | LLM 走**模式 C：唯一可达的网关出口**；其中「FDE 改不了 endpoint」**依赖网络层出口策略（安全团队职责），平台不负实施责任**；策略未实施时降级为审计+告警，须管理层书面知情（决策者 2026-09，issue #3） | 「FDE 改不了 endpoint」只能靠网络强制，不能靠文件权限 |
-| D7 | 事件/transcript 落中心 DB，portal 从 DB 读并发 SSE；**只有 durable 档落库**（issue #502 形态 M：stream 档碎片只转发不落库、不占 `seq`；未完稿正文终态**并进既有 `run_end` 的载荷**（`payload.partial_text`，零新类型零新索引），断线补发用 portal 进程内累加器且**只看内存**） | portal 重启不杀任务；断线可按 Last-Event-ID 补发（未定稿那段靠 `roundSeq` 与前端对账，不靠水位线）。碎片入库的代价是「一次事务 + 五个索引更新」换 **2.09 个字符**（dev 真库现查 `avg(length(payload->>'text'))`；早前工单里那个 3.82 是同一条 SQL 的旧读数，已按现查改正），且不落库也不丢内容——碎片可重生，终稿在 `messages`/`transcript_rounds`，未定稿在 `run_end.partial_text` |
-| D8 | 隔离单元 = **worktree**（`agent/<runId>` 分支）〔**已修订 ⇒ A.1：现为项目目录（cwd）**〕 | 原案理由（**已失效**）：不同 worktree 隔离 ⇒ 同仓库并发不冲突、回流走 fork/PR。**cwd 隔离不保证工作文件无冲突**：并行 run 各 own 自己的数据/产物，但同一份项目文件会互相看见，碰撞由用户自担（真踩再加 per-cwd 执行锁，见 A.1） |
-| D9 | **认证放边缘**，dev server 与 agent 不感知认证 | 安全设施对 agent 工具链透明；应用零改造 |
-| D10 | 仓库名 `erix-station`，展示名 **FDE Station** | 标识短（天天打）、展示名说清语义 |
+| D1 | ingress uses **Traefik**; routes are generated by the portal and written into the file provider | dynamic configuration is simple, forwardAuth is built in, certificates are automatic; routes stay strongly consistent with the DB port table, which is auditable |
+| D2 | login goes through **SSO(OIDC) + a local break-glass admin** | SSO day to day; the local account is the only channel when the IdP fails, TOTP + audit enforced |
+| D3 | ~~each FDE container attaches to two networks, `control` + `fde-<name>`~~ **superseded by H-B** (the decision-maker 2026-09, issue #5 final, D-1): each FDE gets only its own `/29`, **`control` is dropped**; portal is on the `backend` network, Traefik is on host networking | the shared `control` was the root cause of lateral over-reach; isolation comes from topology (no shared network + Docker does not forward across bridges), and "FDEs are mutually unreachable" is unchanged |
+| D4 | **no FDE port is published** | closes off the second path that bypasses ingress; the precondition for all auth taking effect |
+| D5 | dev ports are **allocated by the platform**, the DB is the source of truth + `.erix/ports.json` is a derived copy (one-way) | prevents conflicts / URL drift; the agent does not pick its own ports |
+| D6 | LLM goes through **mode C: the only reachable gateway egress**; therein "the FDE cannot change the endpoint" **depends on the network-layer egress policy (the security team's responsibility), and the platform bears no implementation responsibility**; while the policy is not implemented this degrades to audit + alert, and management's written acknowledgement is required (the decision-maker 2026-09, issue #3) | "the FDE cannot change the endpoint" can only be enforced by the network, not by file permissions |
+| D7 | events/transcript land in the central DB, portal reads from the DB and emits SSE; **only the durable tier is persisted** (issue #502 form M: stream-tier fragments are only forwarded, never persisted, and take no `seq`; the terminal state of an unfinished body is **merged into the existing `run_end` payload** (`payload.partial_text`, zero new types, zero new indexes), and disconnect backfill uses an in-process accumulator inside portal that **only looks at memory**) | a portal restart does not kill tasks; after a disconnect, backfill works by Last-Event-ID (the not-yet-final stretch is reconciled with the frontend via `roundSeq`, not by a watermark). The price of persisting fragments is "one transaction + five index updates" in exchange for **2.09 characters** (queried live on the real dev DB: `avg(length(payload->>'text'))`; the 3.82 in the earlier ticket was a stale reading of the very same SQL, corrected against the live query), and not persisting them loses no content either — fragments can be regenerated, the final draft lives in `messages`/`transcript_rounds`, the not-yet-final one in `run_end.partial_text` |
+| D8 | isolation unit = **worktree** (the `agent/<runId>` branch) [**revised ⇒ A.1: it is now the project directory (cwd)**] | the original rationale (**now void**): isolating separate worktrees ⇒ concurrency in the same repository does not conflict, and back-flow goes through fork/PR. **cwd isolation does not guarantee conflict-free working files**: parallel runs each own their own data/artifacts, but the same project files are visible to one another, and collisions are borne by the user (add a per-cwd execution lock once it actually bites, see A.1) |
+| D9 | **authentication sits at the edge**, the dev server and the agent are unaware of authentication | the security apparatus stays transparent to the agent's toolchain; zero changes for the application |
+| D10 | repository name `erix-station`, display name **FDE Station** | the identifier is short (typed every day), and the display name states the meaning clearly |
 
-### A.1 修订记录
+### A.1 Revision record
 
-| # | 修订 | 时间 / 决策者 | 理由与实证 |
+| # | Revision | Time / decision-maker | Rationale and evidence |
 |---|---|---|---|
-| D8 | 隔离单元由 **worktree**（`agent/<runId>` 分支）改为 **项目目录（cwd）**，实施 #81 P2.5 | 2026-09-24 | FDE 是开发者本人的工位容器（非服务端牲口场），交付物应天然持久于 `~/projects/<project>`；worktree 的临时性（run 终态即焚）与神秘容器路径一直在泄漏复杂度给用户和模型（真机反复实证：俄罗斯方块手动抢救、`hello.sh` 报 worktree 路径）。隔离收益实际拿不到：`agentd` `capacity=1` 串行执行 + 每 session 单活跃 run，并行碰撞在当前形态不存在。落地：`prepareWorktree` / `cleanupWorktree` 拆除、产物捕获（`f402a11`）目标改项目目录、`run` 数据目录归档（P1）不变、非 git 项目不再需要 mkdir 兜底；参照系 pi（agent 直接在项目目录工作）。代价与边界：agent 弄脏项目由用户 git 自治（工位语义本就如此）；将来真要并行跑同一项目，再按项目粒度加执行锁，**不预支** worktree 复杂度 |
+| D8 | the isolation unit changes from **worktree** (the `agent/<runId>` branch) to **the project directory (cwd)**, implemented in #81 P2.5 | 2026-09-24 | the FDE is the developer's own desk container (not a server-side cattle farm), and deliverables should naturally persist in `~/projects/<project>`; the temporariness of the worktree (burned as soon as the run reaches a terminal state) and the mysterious container path kept leaking complexity to users and models alike (repeatedly demonstrated on real hardware: the Tetris project rescued by hand, `hello.sh` reporting a worktree path). The isolation benefit was never actually obtained: `agentd` `capacity=1` executes serially + one active run per session, so parallel collisions do not exist in the current shape. What landed: `prepareWorktree` / `cleanupWorktree` removed, artifact capture (`f402a11`) retargeted to the project directory, `run` data-directory archiving (P1) unchanged, and non-git projects no longer need an mkdir fallback; the reference point is pi (the agent works directly in the project directory). Cost and boundary: an agent dirtying the project is governed by the user's own git discipline (that is what a desk means); if running the same project in parallel ever really becomes needed, add an execution lock per project then — **do not prepay** the worktree complexity |
 
 ### A.2 补充决策：#359「收工灯」（`AGENTS.md` 里被叫作 `D9`）
 
