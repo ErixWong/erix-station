@@ -920,31 +920,31 @@ Response `201`:
 | `url` | **the preview's fully-qualified domain** (`<fde>-p-<portLabel>.<BASE_DOMAIN>`, fde-platform §8.5; after #246 the port segment is a 5-digit number from the number pool, **not** a fixed `40XX`) + `?preview_ticket=`, the front end **navigates to it directly / uses it as the iframe src** and must not assemble it itself (spec §8-4). scheme/port are derived from the **public entrypoint** (#57: dev `http://…:8090`, production https with the default port not put in the URL; implementation `projects.previewUrl(hostname, { publicBaseUrl: portalPublicBaseUrl })`) |
 | `expires_in` | TTL in seconds (**60s ⚠️ awaiting the decision-maker's confirmation**) |
 
-签发规则：
-- 当前用户对该 allocation 的可见性必须成立：`private` → 仅 owner **或 admin**（admin 例外，写审计 + 告警）；`org-visible` → 任意已认证用户；`public` → 真公开免凭证（**默认不给，仅 admin 可开**）——签发侧同样仅 admin 可为 `public` allocation 签发 bootstrap ticket。不成立 → `404 not_found`（他人资源不泄露存在性，§1.2）。
-- allocation 必须 `state ∈ {allocated,active}`；已 `released` 视同不存在 → `404`。
-- **每条预览 host 各自签票**（#240：一个 FDE 开户即有一整段 allocation；#246 交付①把端口来源换成
-  **全局号池 `22000–29999` 里最小的未占用对齐块**（默认 10 个一段，管理员可改），所以**具体是哪几个号
-  运行时才决定**，本文档不写死端口区间——唯一真相是 `~/.erix/ports.json` 与该 FDE 的 allocation 行）：
-  ticket 与派生的预览 cookie 都**绑一条 allocation / 一个 host**——`preview_grants.allocation_id` 只指向
-  签票时那一条，`__Host-fde_preview` 是 host-only cookie（本节末），所以 `…-p-22000.…` 上拿到的凭证
-  **不会**让 `…-p-22001.…` 免凭证通过：一段里的每个域名都要逐个签票、逐个种 cookie——**#247 交付的批量端点**
-  （§4.7a `POST /api/me/ports/batch-tickets`）把「逐个签」收成**一次请求签 N 张**，票仍是逐张 per-host；
-  `forwardAuth` 第 1 步按请求的 hostname 精确查 `port_allocations`（§2.7），换个 host 就查不到那张票。
-  反过来也成立：**给某条 allocation 签的票不会让它指向别的 host**（`url` 由该 allocation 自己的
-  `hostname` 生成，规格 §8-4 前端不得自行拼接）。
-- portal 生成随机 token，只存 `preview_grants`（`kind='ticket'`，`token_hash=sha256(ticket)`，**`issuer_id` = 当前登录用户（签发者）**、`user_id` = **主体（被授权访问的身份：普通 FDE 自签 = issuer = subject；admin 代签他人 private = subject 为 admin）**、`allocation_id`、`expires_at=now+60s`、`created_ip/created_ua`）。**不存 ticket 明文**（与 `login_sessions.token_hash` 同口径）。
+Issuance rules:
+- The current user's visibility of that allocation must hold: `private` → owner **or admin** only (admin is an exception, writes an audit entry + an alert); `org-visible` → any authenticated user; `public` → truly public and credential-free (**not granted by default, only admin may enable it**)——on the issuance side too, only admin may issue a bootstrap ticket for a `public` allocation. If it does not hold → `404 not_found` (another's resource does not leak its existence, §1.2).
+- the allocation must have `state ∈ {allocated,active}`; an already `released` one is treated as nonexistent → `404`.
+- **Each preview host issues its own ticket** (#240: opening one FDE account yields a whole block of allocations; #246 delivery ① replaced the port source with
+  **the smallest unoccupied aligned block in the global number pool `22000–29999`** (10 per segment by default, the admin may change it), so **which exact numbers
+  are involved is only decided at runtime**, and this document does not hard-code a port range——the only source of truth is `~/.erix/ports.json` and that FDE's allocation rows):
+  the ticket and the derived preview cookie are both **bound to one allocation / one host**——`preview_grants.allocation_id` points only to
+  the row that existed when the ticket was issued, and `__Host-fde_preview` is a host-only cookie (end of this section), so a credential obtained on `…-p-22000.…`
+  **will not** let `…-p-22001.…` pass credential-free: every domain in a block must be ticketed one by one and seeded with a cookie one by one——**the batch endpoint delivered by #247**
+  (§4.7a `POST /api/me/ports/batch-tickets`) folds "ticket them one by one" into **N tickets issued in one request**, and each ticket is still per-host;
+  `forwardAuth` step 1 looks up `port_allocations` exactly by the request's hostname (§2.7); change the host and that ticket is not found.
+  The reverse also holds: **a ticket issued for one allocation will not point it at another host** (`url` is generated from that allocation's own
+  `hostname`, spec §8-4: the front end must not assemble it itself).
+- the portal generates a random token and stores it only in `preview_grants` (`kind='ticket'`, `token_hash=sha256(ticket)`, **`issuer_id` = the currently logged-in user (the issuer)**, `user_id` = **the subject (the identity granted access: an ordinary FDE signing for itself = issuer = subject; an admin signing for someone else's `private` allocation = subject is the admin)**, `allocation_id`, `expires_at=now+60s`, `created_ip/created_ua`). **The ticket plaintext is not stored** (in the same terms as `login_sessions.token_hash`).
 
-#### ticket 语义（`preview_grants.kind='ticket'`）
+#### Ticket semantics (`preview_grants.kind='ticket'`)
 
-| 项 | 取值 / 语义 |
+| Item | Value / semantics |
 |---|---|
-| 签名 / 存储 | **不透明随机 token + 服务端哈希查找**（`sha256`）；选**有状态**而非「无状态 HMAC 签名」——一次性（single-use）与撤销必须有服务端状态支撑，纯签名 ticket 无法可靠地「用一次即失效」或「显式撤销」 |
-| TTL | **60s ⚠️ 待决策者确认**（覆盖人工点击/iframe 首帧的间隙，又不至于可被长期重放） |
-| 一次性（crash-safe） | 首次校验在**同一 DB 事务**内消费 ticket + 派生 session + 记 `ticket→session` 关联（§2.7 第 6 步）；响应丢失后**同一 ticket 安全重放**（返回同一 bootstrap 结果、不产生第二个 session token）；仅当已消费且派生的 session 已 `revoked`/`expired` 才 `403 preview_ticket_used` |
-| 撤销 | `state='active' → 'revoked'`（同事务置 `revoked_at`）即失效；**用户登出时按 `login_session_id` 血缘撤销本次会话签发的未用 ticket（#429，必选非可选，见 §2.4）**；admin 吊销 / allocation 释放另走各自路径（下表与 §2.9.3） |
-| 与 allocation 释放联动 | allocation `state → released`（项目删除 / run 结束 / reaper / offboarding / 管理员改块）时，**同一事务**把该 allocation 上**仍 `state='active'`** 的凭证全部置 `state='revoked'`（同事务写 `revoked_at`）；`used`/`expired`/`revoked` **一律不动**（口径见下方「撤 grant 的口径」）；且 forwardAuth 第 2 步始终重查 allocation `state`，双保险 |
-| 血缘列 `login_session_id`（#429，迁移 `0025`） | 签发该凭证的**登录会话**（`→ login_sessions.id`，`ON DELETE SET NULL`，**可空不回填**）：ticket 行在签发时写入，session 行在 forwardAuth 兑换时**继承** ticket 的值。登出撤销按此列命中（§2.4）；血缘缺失（存量/无会话上下文签发）= 登出救不了，靠自身 TTL 到期 |
+| Signing / storage | **an opaque random token + a server-side hash lookup** (`sha256`); **stateful** was chosen over "stateless HMAC signing"——one-time (single-use) and revocation must be backed by server-side state, a purely signed ticket cannot reliably "expire after one use" or "be explicitly revoked" |
+| TTL | **60s ⚠️ awaiting the decision-maker's confirmation** (covers the gap of a human click / the iframe's first frame, without being long enough to allow long-term replay) |
+| One-time (crash-safe) | the first validation consumes the ticket + derives the session + records the `ticket→session` association **in the same DB transaction** (§2.7 step 6); after a lost response **the same ticket replays safely** (returns the same bootstrap result, produces no second session token); only when it is already consumed and the derived session is already `revoked`/`expired` does it return `403 preview_ticket_used` |
+| Revocation | `state='active' → 'revoked'` (setting `revoked_at` in the same transaction) takes effect immediately; **when the user logs out, the unused tickets issued by this session are revoked along the `login_session_id` lineage (#429, mandatory not optional, see §2.4)**; admin revocation / allocation release take their own paths (the table below and §2.9.3) |
+| Coupling with allocation release | when an allocation goes `state → released` (project deletion / run end / reaper / offboarding / the admin moves the block), **in the same transaction** every credential on that allocation that is **still `state='active'`** is set to `state='revoked'` (writing `revoked_at` in the same transaction); `used`/`expired`/`revoked` are **never touched** (in the terms of "the revoke-grant terms" below); and forwardAuth step 2 always re-checks the allocation `state`, double insurance |
+| Lineage column `login_session_id` (#429, migration `0025`) | the **login session** that issued the credential (`→ login_sessions.id`, `ON DELETE SET NULL`, **nullable, never backfilled**): the ticket row writes it at issuance, the session row **inherits** the ticket's value when forwardAuth exchanges it. Logout revocation matches on this column (§2.4); missing lineage (pre-existing rows / issuance without session context) = logout cannot rescue it, it relies on its own TTL expiring |
 
 #### 预览 cookie 语义（`preview_grants.kind='session'`）
 
