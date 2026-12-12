@@ -371,14 +371,14 @@ When fixing, add one test case for each of these three callers.
 
 The criterion: after 3 coach nudges in a row, the context the AI renaming fetches is still the user's own words, and no extra rename is triggered.
 
-### 7.3 合成锚点的呈现
+### 7.3 How the synthetic anchor is rendered
 
-锚点 `synthetic=true` ⇒ 正文取自锚点自身（`session-view.js:810`）、前端渲染成"系统注入"样式
-（`portal/frontend/src/stores/workbench.ts:915-921`，i18n `workbench.systemInjection`）。
-⇒ 用户看到的是"平台替我发了一句"，不是"我说过这句话"。
+The anchor is `synthetic=true` ⇒ its body is taken from the anchor itself (`session-view.js:810`), and the front end renders it as a "system injection" style
+(`portal/frontend/src/stores/workbench.ts:915-921`, i18n `workbench.systemInjection`).
+⇒ what the user sees is "the platform posted a line for me", not "I said this".
 
-> **为什么不用文本前缀（像宏回灌那样 `[系统] `）**：前缀是给人看的，读侧仍会把它当用户文本；`synthetic` 是结构标记，
-> 读侧能机械判。前缀 + 结构标记同时用会变成两套判据。
+> **Why not a text prefix (macro feedback's actual emitted prefix `[系统] `, portal/src/macro-review.js:29)**: the prefix is for humans to read, the read side will still treat it as user text; `synthetic` is a structural marker,
+> the read side can judge it mechanically. Using a prefix and a structural marker at once would become two sets of criteria.
 
 ### 7.4 会话"消息数"
 
