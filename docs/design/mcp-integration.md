@@ -666,17 +666,17 @@ idle ──list/call needs metadata or a call──▶ starting ──handshake 
 
 ---
 
-## 12. 不做（P2 / P3，附触发条件）
+## 12. not done (P2 / P3, with the trigger condition)
 
-| 项 | 触发条件 |
+| item | the trigger condition |
 |---|---|
-| **形态②**：FDE 容器内常驻 MCP 服务 | 出现「必须跨 run 保住连接」（每 run 重连 >5 s，或要 PTY/后台任务） |
-| **形态③**：平台侧共享 hub（#609） | 多 FDE 共享服务/凭据；ssh 类上架。**阶段 2a 已开工**（#946）：调用面 / 授权判据 / 凭据载体 / 审计见 §14；**runner 侧接入是 2b**，管理面（`health()` 的上游）是阶段 3 |
-| **运行时审批**（API + UI + IPC 落库） | P2 前置；P1 用 hidden fail-closed |
-| resources / prompts / sampling / elicitation / tasks / MCP Apps | 有具体业务场景 |
-| codemode 类脚本执行器 | 先有「脚本工具」能力 |
-| OAuth | 上游只支持 OAuth 且业务必须用 |
-| 技能子进程隔离 | 出现「技能 hang 死 run」真机事故（ADR-008 不变） |
+| **form factor ②**: a resident MCP service inside the FDE container | the appearance of "the connection must be kept across runs" (each-run reconnect >5 s, or a PTY/background task is needed) |
+| **form factor ③**: a platform-side shared hub (#609) | multi-FDE shared services/credentials; ssh-type entries are offered. **phase 2a has started** (#946): the call surface / the authorization criteria / the credential carrier / the audit events, see §14; **the runner-side integration is 2b**, and the management plane (upstream of `health()`) is phase 3 |
+| **runtime approval** (API + UI + IPC persisted to the DB) | a prerequisite of P2; P1 uses hidden fail-closed |
+| resources / prompts / sampling / elicitation / tasks / MCP Apps | there is a concrete business scenario |
+| a codemode-style script executor | the "script tool" capability exists first |
+| OAuth | the upstream only supports OAuth and the business must use it |
+| skill-subprocess isolation | the appearance of a real-machine incident where "a skill hangs the run" (ADR-008 unchanged) |
 
 ---
 
