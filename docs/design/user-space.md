@@ -488,41 +488,41 @@ This is **a persistence gap that necessarily exists in a derived view** (the DB 
 
 **Core invariant**: **the files are a derived view of the DB, the DB is the truth**. Files lagging behind only cause "the new port is temporarily invisible"; they **do not cause a wrong allocation and do not cause out-of-authority access** (allocation uniqueness lives in the DB unique constraint + transaction, route reachability lives in the exact DB hostname lookup). So this gap is an "availability skew", not a "correctness gap".
 
-### 7.3 磁盘满 / 权限错误的处置
+### 7.3 Handling disk full / permission errors
 
-| 故障 | 表现 | 处置 |
+| Failure | Symptom | Handling |
 |---|---|---|
-| **磁盘满（ENOSPC）** | temp 写失败 / fsync 失败 | 与工作区同盘 → 同时影响 FDE 工作，属**宿主级事故**。materializer 退避重试（§7.1），连续失败标记 `failed` + **立即告警**（code `disk_full`）。不清空任何既有文件（保留上一版）。 |
-| **权限错误（EACCES / EPERM）** | 目录属主被改 / mount 只读 / UID 映射错 | **配置错误，非瞬时**：立即告警（code `permission_denied`），**不**做高频盲重试（降为低频对账重试），提示运维核对 §6 的 UID/GID/mount。 |
-| **路径被篡改（symlink）** | `lstat` 校验失败 | **立即告警**（code `materialize_path_tampered`），标记 `failed`；不写、不 follow（§6.3）。 |
-| **rename 跨设备（EXDEV）** | 同目录写 temp 但目录被换成跨设备链接 | 视为路径篡改/配置错误，同上告警（正常设计下不会发生：temp 与目标恒同目录，§5.1）。 |
+| **Disk full (ENOSPC)** | temp write fails / fsync fails | Same disk as the workspace → also affects FDE work, a **host-level incident**. The materializer retries with backoff (§7.1), repeated failures mark `failed` + **immediate alert** (code `disk_full`). No existing file is emptied (the previous version is kept). |
+| **Permission error (EACCES / EPERM)** | directory owner changed / mount read-only / UID mapping wrong | **A configuration error, not transient**: alert immediately (code `permission_denied`), do **not** do high-frequency blind retries (reduced to low-frequency reconciliation retries), prompt ops to check the UID/GID/mount of §6. |
+| **Path tampered (symlink)** | `lstat` validation fails | **Immediate alert** (code `materialize_path_tampered`), mark `failed`; do not write, do not follow (§6.3). |
+| **rename across devices (EXDEV)** | temp is written in the same directory but the directory was replaced by a cross-device link | Treated as path tampering / a configuration error, alert the same way as above (will not happen under the normal design: temp and the target are always in the same directory, §5.1). |
 
-> 告警通道本身（邮件/IM webhook）为**延后事项（P2+）**（规格 §14），但**告警状态**（`failed` + code）是 materializer 的落库事实，P1 即可实现、可查询，不阻塞。
+> The alert channel itself (email/IM webhook) is a **deferred item (P2+)** (spec §14), but the **alert state** (`failed` + code) is a fact the materializer persists in the DB, implementable and queryable already in P1, and it does not block.
 
 ---
 
-## 8. 重建与幂等
+## 8. Rebuild and idempotency
 
-### 8.1 谁触发全量重物化
+### 8.1 Who triggers a full rematerialization
 
-| 触发 | 触发方 | 范围 |
+| Trigger | Triggered by | Scope |
 |---|---|---|
-| onboarding（建 FDE） | materializer（portal） | 该 FDE 全量：`home/` 骨架 + `~/.erix/*` + `~/AGENTS.md` + 空 `projects/ cache/`（v0.1.x 还含空 `worktrees/`，已随 D8 修订 + #81 P2.5 拆除） |
-| 建项目 / 删项目 | materializer | 该项目目录 + 该 FDE `manifest.json` |
-| 端口分配 / 释放 | materializer | 该项目 `ports.json` + `manifest.json` |
-| **portal / 容器重建后** | materializer 的**启动对账**（topology §8「portal/Traefik 启动时从 DB 全量重建缺失状态」） | 全 FDE 全量：逐 FDE 比对 manifest `sha256`，缺失/不一致即重物化 |
-| **FDE 容器重建** | reconciler 检测容器 recreate → materializer 重物化该 FDE | 该 FDE 全量（保证新容器拿到完整、自洽文件；bind mount 数据本就在，重物化是幂等确认） |
-| 定时对账 | materializer（周期，如每 5min ⚠️） | 漂移检测：manifest 记录 vs DB 派生 vs 磁盘实际，三向比对，漂移即修 + 告警 |
+| onboarding (creating an FDE) | materializer (portal) | That FDE in full: the `home/` skeleton + `~/.erix/*` + `~/AGENTS.md` + empty `projects/ cache/` (v0.1.x also included an empty `worktrees/`, removed with the D8 revision + #81 P2.5) |
+| Creating a project / deleting a project | materializer | That project directory + that FDE's `manifest.json` |
+| Port allocation / release | materializer | That project's `ports.json` + `manifest.json` |
+| **After the portal / container is rebuilt** | the materializer's **startup reconciliation** (topology §8 "on portal/Traefik startup, rebuild the missing state in full from the DB") | All FDEs in full: compare each FDE's manifest `sha256`, rematerialize when missing / inconsistent |
+| **FDE container rebuilt** | the reconciler detects a container recreate → the materializer rematerializes that FDE | That FDE in full (guarantees the new container gets complete, self-consistent files; the bind mount data is already there, rematerialization is an idempotent confirmation) |
+| Periodic reconciliation | materializer (periodic, e.g. every 5min ⚠️) | Drift detection: manifest records vs DB-derived vs actual on-disk state, three-way comparison, drift is repaired on the spot + alert |
 
-> **物化状态范围（issue #183）**：materializer 对 `users.status ∈ {active, awaiting_credential}` 的 FDE 都物化——`awaiting_credential`（容器/工作区已在、Git 凭据待补）也是「活」状态，凭据待补**不**阻塞平台文件（否则 agent run 会因缺 `~/.erix/config.json` 而 ENOENT 崩溃）；**`disabled`（offboarding 后）不物化**。凭据到达把状态翻回 `active` 时，portal 会在**同一事务**内补入队一次物化 revision（幂等，head/latest-wins）。
+> **Materialization state scope (issue #183)**: the materializer materializes every FDE whose `users.status ∈ {active, awaiting_credential}` —— `awaiting_credential` (the container/workspace is already there, the Git credential is still pending) is also an "alive" state, a pending credential does **not** block the platform files (otherwise an agent run would crash with ENOENT from a missing `~/.erix/config.json`); **`disabled` (after offboarding) is not materialized**. When a credential arrives and flips the state back to `active`, the portal enqueues one extra materialization revision within the **same transaction** (idempotent, head/latest-wins).
 
-### 8.2 幂等规则
+### 8.2 Idempotency rules
 
-1. **纯函数**：文件内容 = `f(DB 快照)`，DB 快照相同 → 字节级相同（§5.5）。
-2. **内容不变不重写**：materializer 先比对「目标文件当前 sha256 vs 待写内容 sha256」，相同则**跳过写**（不 rename、不 bump 文件 revision）。
-3. **generation 只在内容实际变化时递增**：全量重物化若所有文件内容都没变 → `manifest.json` 也不重写、generation 不变 → FDE 侧无谓的「变化」信号为零。
-4. **原子替换天然幂等**：即使重复 rename 同一内容，结果也是同一字节流，无累积副作用。
-5. **失败保留上一版**：任何失败都不删既有文件（§7.1），重试从头执行同一纯函数，最终收敛到同一结果。
+1. **Pure function**: file content = `f(DB snapshot)`, the same DB snapshot → byte-level identical (§5.5).
+2. **No rewrite when the content is unchanged**: the materializer first compares "the target file's current sha256 vs the sha256 of the content to be written", and when they are the same it **skips the write** (no rename, no bump of the file revision).
+3. **generation only increments when the content actually changes**: if a full rematerialization finds that no file content changed → `manifest.json` is not rewritten either and generation stays unchanged → the pointless "change" signals on the FDE side are zero.
+4. **Atomic replacement is naturally idempotent**: even renaming the same content repeatedly, the result is the same byte stream, with no accumulated side effects.
+5. **Failures keep the previous version**: no failure deletes existing files (§7.1), the retry runs the same pure function from the start and eventually converges to the same result.
 
 ---
 
