@@ -733,12 +733,12 @@ Spec §9.3 once strongly recommended local file first + async DB replication to 
 **The rule (historical)**: back then the snapshot table added `revision bigint NOT NULL DEFAULT 0` (a monotonic CAS version); a U8 request carried `revision` (the worker increments it per run starting from 0), and the shape the portal persisted was:
 
 ```sql
--- 历史形状；表已由 0041 撤，DDL 原文见 deploy/migrations/0006-session-transcript.sql
-INSERT INTO <快照表> (run_id, snapshot, revision, updated_at)
+-- historical shape; the table was dropped by 0041, and the original DDL text is in deploy/migrations/0006-session-transcript.sql
+INSERT INTO <snapshot table> (run_id, snapshot, revision, updated_at)
 VALUES ($1, $2, $3, now())
 ON CONFLICT (run_id) DO UPDATE
   SET snapshot = EXCLUDED.snapshot, revision = EXCLUDED.revision, updated_at = now()
-  WHERE <快照表>.revision < EXCLUDED.revision;  -- 旧 revision 0 行更新 → 409 checkpoint_stale
+  WHERE <snapshot table>.revision < EXCLUDED.revision;  -- a stale revision updates 0 rows → 409 checkpoint_stale
 ```
 
 - **a stale snapshot is rejected**: when `revision <= current value` the `DO UPDATE ... WHERE` does not match — 0 rows updated → portal returns `409 checkpoint_stale`; on the worker side this counts as "this snapshot is already stale", **no retry**, keep going with the latest as the truth.
