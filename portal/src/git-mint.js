@@ -236,10 +236,14 @@ async function mintGitea({
         && existing.isAdmin !== true
         && /^station-[0-9a-f]{24}@users\.invalid$/.test(existing.email);
       if (!platformOwned) {
+        // issue #1086 评审必修④：原先把中文与英文**拼在同一条 `message`** 里（两种语言都半吊子）。
+        // 拆成中文 `message` + `en` 两条腿；码与 httpStatus 一字不动。
         throw new GitMintError('git_login_not_platform_owned',
-          '该 Git 登录名已被一个并非平台代铸的账号占用，无法安全改密或撤销其 token；请改用 per_fde_pat 提供自有 PAT'
-          + ' (this Git login is not platform-owned; provide your own PAT via per_fde_pat)',
-          { httpStatus: 409 });
+          '该 Git 登录名已被一个并非平台代铸的账号占用，无法安全改密或撤销其 token；请改用 per_fde_pat 提供自有 PAT',
+          {
+            httpStatus: 409,
+            en: 'this Git login is occupied by an account the platform did not mint, so its password cannot be reset and its tokens cannot be revoked safely; provide your own PAT via per_fde_pat',
+          });
       }
 
       // Gitea has no admin endpoint to mint another user's token; its user token endpoint
