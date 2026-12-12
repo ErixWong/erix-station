@@ -234,9 +234,9 @@ because these two files are the most recently written ones and are the easiest f
 - **`sequence must have same owner as table it is linked to` (`routine=process_owned_by`, typically in 0016)**:
   the migration identity is wrong —— the connection role is not the table owner (see the "migration identity" section above). First look in the logs for whether there is
   `[migrate] SET ROLE <platform role>`: absent ⇒ the target role resolved to the current role (the owner measured in the database is that very role);
-  present `[migrate] migration identity switch failed` ⇒ point `MIGRATE_DATABASE_URL` at the platform database role as that message tells you to.
+  present `[migrate] 迁移身份切换失败`, meaning the migration identity switch failed, ⇒ point `MIGRATE_DATABASE_URL` at the platform database role as that message tells you to.
   do **not** go and change the contents of `0016-*.sql` (checksum frozen, every existing database would refuse to start).
-- **`[migrate] migration identity switch failed, current connection role X cannot SET ROLE to platform database role Y`**: change `MIGRATE_DATABASE_URL`
+- **`[migrate] 迁移身份切换失败：当前连接角色 X 无法 SET ROLE 到平台库角色 Y`**, that is, the current connection role X cannot SET ROLE to the platform database role Y: change `MIGRATE_DATABASE_URL`
   to point at Y (`PLATFORM_DB_USER` in `deploy/.env`), or make X a member of Y. Do **not** read it as a data problem.
 - **`column "claim_token" does not exist` (or other baseline columns missing)**: this means the target database's **tables were not created by 0001**
   (typically: a hand-built database / a mismatched dump was imported). The runner does not self-heal —— please **rebuild the database** and re-run the migrations, do not work around it by changing migration files.
