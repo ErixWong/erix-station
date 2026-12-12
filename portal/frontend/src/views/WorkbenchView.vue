@@ -436,6 +436,23 @@ function onFoldNodeClick(index: number): void {
         @open="onOpenUsage"
         @refresh-usage="myUsage.loadUsage()"
       />
+      <!-- issue #1081：顶栏「当前模型」徽标。值 = 会话属主 active FDE 绑定的 main_model_name
+           （后端读时派生，不是 chat_sessions.model 列）。语义：**下一个 run 会用哪个模型**，
+           不是「当前这个 run 正在用哪个」——runs 表没有 model 列、run_start 不在 SSE 白名单，
+           run 级真值前端拿不到。时间线：run 内部锁在 RUN_START 快照（worker 的 resolveRunModel 只算一次）；
+           改绑定后最多一个心跳（默认 15s）对**下一个** run 生效；界面只在 openSession / refreshSession
+           （run 终态补拉）重取 ⇒ 长 run 进行中本徽标不自己变；run 进行中改绑定后端直接拒
+           （409 active_run_conflict，需 force=true）。
+           ⚠ 必须用 `<span>`：下面那批 `header > button` 断言拿的是**直接子元素**序列
+           （登出必须最后一颗，与 CoachSwitch 同一个坑），写成裸 button 会让它们假红。
+           无值（无会话 / 无 active 绑定 / 旧后端缺键）整段不渲染，不画 `-` / `null` / `undefined`。 -->
+      <span
+        v-if="store.sessionModel"
+        data-test="model-badge"
+        class="rounded-md border border-black/10 px-2 py-0.5 text-sm text-black/60"
+        :title="t('workbench.modelBadgeTitle', { name: store.sessionModel })"
+        :aria-label="t('workbench.modelBadgeTitle', { name: store.sessionModel })"
+      >{{ t('workbench.modelBadge', { name: store.sessionModel }) }}</span>
       <span class="flex-1"></span>
       <!-- coach（feat-261130-17，设计稿 §10.1）：右簇第一项，与「宏 / 铃铛」读作一组。
            ⚠ 它的根节点是 `<div>`（里面两颗 button）——下面那批 `header > button` 断言拿的是

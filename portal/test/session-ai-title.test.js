@@ -13,6 +13,7 @@ import * as auth from '../src/auth.js';
 import { generateAiTitle, AI_TITLE_MAX_TOKENS } from '../src/sessions.js';
 import { TITLE_LLM_MAX_TOKENS } from '../src/title-llm.js';
 import { createSessionTextHandler, inputTranscriptRow } from './fake-session-text.js';
+import { isStandaloneFdeBindingQuery, deriveSessionBoundModelColumn } from './fake-session-model-derive.js';
 import { FakePool } from './fake-pool.js';
 
 const USER = {
@@ -80,13 +81,24 @@ class AiTitlePool extends FakePool {
     this.seenSql.push(s);
     const hit = this.sessionText(s, params);
     if (hit) return hit;
-    if (s.includes('FROM chat_sessions s')) return { rows: [this.sessionRow] };
-    if (s.includes('FROM fde_llm_bindings')) return { rows: this.binding ? [this.binding] : [] };
+    if (s.includes('FROM chat_sessions s')) {
+      // #1081：会话行的 `model` 不再是列 ⇒ 按 SQL 说的做：SQL 里带了派生片段才从 binding 桩行算。
+      return { rows: [{ ...this.sessionRow, ...deriveSessionBoundModelColumn(s, { ownerUserId: this.sessionRow.user_id, bindings: this.binding ? [this.binding] : [] }) }] };
+    }
+    // #1081：上面的会话 SELECT 现在也含 `FROM fde_llm_bindings`（派生子查询）⇒ 必须区分
+    // 「真读整行绑定」与「只挂了那一列」，否则 AI 改名的 UPDATE … RETURNING 会被误认成绑定查询。
+    if (isStandaloneFdeBindingQuery(s)) return { rows: this.binding ? [this.binding] : [] };
     if (s.startsWith('UPDATE chat_sessions SET title')) {
       this.titleUpdates.push({ sql: s, params });
       this.sessionRow.title = params[1];
       this.sessionRow.title_source = 'manual';
-      return { rows: [{ ...this.sessionRow, updated_at: new Date('2026-10-01T01:00:00.000Z') }] };
+      return {
+        rows: [{
+          ...this.sessionRow,
+          ...deriveSessionBoundModelColumn(s, { ownerUserId: this.sessionRow.user_id, bindings: this.binding ? [this.binding] : [] }),
+          updated_at: new Date('2026-10-01T01:00:00.000Z'),
+        }],
+      };
     }
     return super.query(sql, params);
   }

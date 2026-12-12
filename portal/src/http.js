@@ -4119,7 +4119,8 @@ async function handleCreateSession(req, res, ctx) {
     userId: session.user.id,
     projectId: body?.cwd ?? body?.project_id, // P5：cwd 为准；project_id 为过渡别名（并行 worker 契约漂移兼容，issue #84）
     title: body?.title,
-    model: body?.model,
+    // issue #1081：body.model 已退役（会话 `model` = 读时派生自 FDE active 绑定，只读），
+    // 所以这里**不再**把入参往下传：传了也没人读，列也不再写。
     config: ctx.config,
   });
   return sendJson(res, 201, { session: created });

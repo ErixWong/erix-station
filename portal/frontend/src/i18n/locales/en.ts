@@ -174,6 +174,12 @@ export const en = {
     who: '{login} ({role} / {fde})',
     whoNoFde: '{login} ({role})',
     cwdCopyTitle: '{cwd} (click to copy)',
+    // issue #1081: header "current model" badge. Value = the session owner's active FDE binding
+    // (main_model_name, derived at read time on the backend). It answers "which model the **next**
+    // run will use" — **not** "which model the running run is using" (runs has no model column and
+    // run_start is not in the SSE allowlist).
+    modelBadge: 'Model: {name}',
+    modelBadgeTitle: 'Configured main model: {name} · used by the next run',
     toLatest: '↓ Latest',
     resizeSidebar: 'Resize sidebar',
     // issue #816 step 3+6: fold bar / expand panel / right rail. Chrome text lives here; the range

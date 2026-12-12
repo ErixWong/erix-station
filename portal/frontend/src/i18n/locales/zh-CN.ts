@@ -178,6 +178,10 @@ export const zhCN = {
     who: '{login}（{role} / {fde}）',
     whoNoFde: '{login}（{role}）',
     cwdCopyTitle: '{cwd}（点击复制）',
+    // issue #1081：顶栏「当前模型」徽标。值 = 会话属主 active FDE 绑定的 main_model_name（后端读时派生）。
+    // 语义：「**下一个 run 会用哪个模型**」，不是「当前 run 正在用哪个」（runs 无 model 列、run_start 不下 SSE）。
+    modelBadge: '模型：{name}',
+    modelBadgeTitle: '当前配置的主模型：{name} · 下一次运行使用',
     toLatest: '↓ 最新',
     resizeSidebar: '调整侧栏宽度',
     // issue #816 第③⑥步：折叠常驻条 / 展开面板 / 右侧竖串。**外壳文案在这里**，

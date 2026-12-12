@@ -1158,6 +1158,60 @@ function attachHeartbeatModelMetadata(target, model) {
   if (maxOutputTokens !== null) target.max_output_tokens = maxOutputTokens;
 }
 
+/**
+ * issue #1081：会话 `model` 的**派生** SQL 片段——唯一真相源 `fde_llm_bindings.main_model_name`。
+ *
+ * 谓词与下面 `getFdeLlmHeartbeatModels` 的 WHERE **逐字同源**（active + litellm + 非空虚拟 key），
+ * 并把心跳在 JS 侧的两条 falsy 判据一并写进 WHERE（SQL 侧没有 JS，必须等价落到谓词里）：
+ *   * `main_model_id IS NOT NULL AND <> ''`：对应心跳 `if (!row?.main_model_id) return null`——
+ *     空串 `''` 在 JS 是 falsy，`IS NOT NULL` 单独不足以等价，故补 `<> ''`，否则空串两边结论相反。
+ *   * `main_model_name IS NOT NULL AND <> ''`：心跳对「id 有、名缺/空」是**抛错**（整次心跳失败、
+ *     runner 退回占位 config），派生侧没有抛错这条路 ⇒ 最诚实的对应行为是**不显示**（子查询落空 =
+ *     null），绝不把空串当模型名显示出去。
+ * 两处任一侧改动都必须同步另一侧（心跳 ⇒ runner 真正用的模型；本片段 ⇒ 门户展示 + claim ticket 下发）。
+ *
+ * ⚠ 这是**标量子查询**而非 JOIN：`RETURNING` 不能 JOIN，而会话读侧五处（fetchSession /
+ * listSessions / 三处 RETURNING）必须口径一致，故统一用子查询 + 同一份片段常量，避免五份手写漂移。
+ * `fde_llm_bindings.fde_id` 是 PRIMARY KEY ⇒ 等值命中主键，每行一次索引查找，无行数放大。
+ *
+ * @param {string} userIdExpr 关联到会话属主（= fde_id）的 SQL 表达式：读侧 SELECT 传 `'s.user_id'`，
+ *        `INSERT/UPDATE … RETURNING` 里传 `'chat_sessions.user_id'`（RETURNING 的相关子查询按目标行解析）。
+ *
+ * ⚠ 语义口径（与前端顶标同源，别当 run 级真值）：这一列回答的是「**下一个 run 会用哪个模型**」，
+ * **不是**「当前这个 run 正在用哪个」——后者前端拿不到（`runs` 表没有 model 列，`run_start` 也不在
+ * SSE 白名单，运行态语义事件一律不下发）。三条时间线：
+ *   * **run 内部永不变**：`runner/worker.js:650` 的 `resolveRunModel` 在 run 开始处算一次、只塞进
+ *     引擎 config（`:718`），引擎每轮 LLM 调用复用它 ⇒ 长 run 全程锁在 RUN_START 那一刻的快照上；
+ *   * **下一个 run 生效**：心跳默认 15000ms（`runner/agentd.js:62` 的 `ERIX_HEARTBEAT_MS`）
+ *     ⇒ 改绑定后最多 15s，下一个 RUN_START 带新名；
+ *   * **护栏**：run 进行中改绑定后端直接拒（本文件 `409 active_run_conflict`，需 `force=true`）。
+ *
+ * ⚠ 与心跳抛错分支的等价（#1081 评审）：`getFdeLlmHeartbeatModels` 除了主模型判据，还对
+ *   **embedding / vision 槽**有一条抛错分支（约 1222 行）：
+ *     `if ((row.embedding_model_id && !row.embedding_model_name) || (row.vision_model_id && !row.vision_model_name)) throw 502`
+ *   ——即「某副槽有 id 但 name 缺失/空串」时**整次心跳抛错**，runner 拿不到 models、退回占位 config。
+ *   心跳用的是 JS falsy（`''` 也算缺），故下面用 `COALESCE(..., '')` 把 NULL 折成空串后比空串，逐字等价。
+ *   派生侧最诚实的对应是**不显示**（子查询落空 = null），绝不宣称「下一个 run 会用这个模型」：
+ *   这种脏绑定下 runner 根本不会用主模型名跑，若仍显示主名等于撒谎。
+ */
+export function fdeActiveBindingModelNameSql(userIdExpr) {
+  return `(SELECT b.main_model_name FROM fde_llm_bindings b
+             WHERE b.fde_id = ${userIdExpr} AND b.state = 'active' AND b.gateway = 'litellm'
+               AND b.api_key IS NOT NULL AND b.api_key <> ''
+               AND b.main_model_id IS NOT NULL AND b.main_model_id <> ''
+               AND b.main_model_name IS NOT NULL AND b.main_model_name <> ''
+               AND NOT (COALESCE(b.embedding_model_id, '') <> '' AND COALESCE(b.embedding_model_name, '') = '')
+               AND NOT (COALESCE(b.vision_model_id, '') <> '' AND COALESCE(b.vision_model_name, '') = ''))`;
+}
+
+/** issue #1081：会话 DTO 的派生模型列名（**五处读侧 + rowToSession 必须同这一份**）。 */
+export const SESSION_BOUND_MODEL_COLUMN = 'bound_model_name';
+
+/** issue #1081：把派生子查询装成 SELECT/RETURNING 里的一列（列名见 `SESSION_BOUND_MODEL_COLUMN`）。 */
+export function sessionBoundModelSelectSql(userIdExpr) {
+  return `${fdeActiveBindingModelNameSql(userIdExpr)} AS ${SESSION_BOUND_MODEL_COLUMN}`;
+}
+
 /** Model ids are LiteLLM model_info.id strings and need no join to a Station-owned catalog. */
 export async function getFdeLlmHeartbeatModels(pool, userId, opts = {}) {
   const r = await pool.query(

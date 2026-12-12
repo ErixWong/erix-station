@@ -21,6 +21,7 @@ import { createServer } from '../src/http.js';
 import { cookieSettings } from '../src/config.js';
 import * as auth from '../src/auth.js';
 import { FakePool } from './fake-pool.js';
+import { isStandaloneFdeBindingQuery } from './fake-session-model-derive.js'; // #1081
 import { fakeTranscriptRounds } from './fake-transcript-rounds.js';
 import { MAX_MESSAGE_CONTENT_LENGTH } from '../src/sessions.js';
 
@@ -88,7 +89,9 @@ class MessageLimitPool extends FakePool {
       return { rows: [] };
     }
     // ---- 会话 / 活跃 run / 容器 / LLM 绑定 ----
-    if (sql.includes('FROM fde_llm_bindings')) return { rows: [{ ok: 1 }] };
+    // #1081：会话 SELECT / UPDATE … RETURNING 现在也含 `FROM fde_llm_bindings`（派生 model 列）
+    // ⇒ 只认「真读绑定行」的语句，否则会话行会被绑定桩行顶掉（假 404）。
+    if (isStandaloneFdeBindingQuery(sql)) return { rows: [{ ok: 1 }] };
     if (sql.includes('FROM chat_sessions s')) return { rows: [{ ...this.sessionRow, message_count: 3 }] };
     if (/FROM runs r/.test(sql) && /status IN \('queued', 'running', 'cancelling'\)/.test(sql)) return { rows: [] };
     if (sql.includes('FROM runs')) return { rows: [] };

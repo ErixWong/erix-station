@@ -17,7 +17,7 @@ import { purgeExpired } from './idempotency.js';
 import { purgeSystemMetrics } from './system-metrics.js';
 import { allocSeq } from './seq.js';
 import { snapshotQueuedInputs, drainAfterRunTerminal } from './queued-inputs.js'; // #370
-import { getFdeLlmHeartbeatModels } from './llm.js';
+import { getFdeLlmHeartbeatModels, sessionBoundModelSelectSql, SESSION_BOUND_MODEL_COLUMN } from './llm.js'; // #1081：会话 model 的派生片段与心跳同源
 import { scheduleAutoTitle } from './session-title.js';
 import { fetchInputTextByMessageId, fetchRunAssistantText } from './session-text.js';
 import { samePayload, dedupConflictDetails, DEDUP_CONFLICT_CODE } from './transcript-payload.js';
@@ -181,6 +181,8 @@ export function assembleTicket({
       project: { name: project?.name ?? '', root_path: project?.root_path ?? '' },
       task: message?.content ?? '',
       message_id: message?.id ?? null,
+      // issue #1081：这里的值 = 会话属主 active FDE 绑定的 `main_model_name`（`claimRun` 的 SQL
+      // 已改为读时派生），不再来自 `chat_sessions.model`（那列已退役）。null = 无 active 绑定。
       model: run.model ?? null,
       // issue #627 ③：本次 run 的轮数上限（宿主写在 `runs.run_state.host_max_rounds`）。
       // null = 没声明 ⇒ runner 继续用容器级 ERIX_MAX_ROUNDS 默认。agentd 拿到非空值时
@@ -323,7 +325,9 @@ async function tryClaim(pool, { container, user, capacity, now = new Date(), bas
   if (!row) return null;
 
   const run = await pool.query(
-    `SELECT r.id, r.session_id, s.model, s.cwd,
+    // issue #1081：ticket 的 `run.model` 必须是绑定值 ⇒ 同 sessions.js 五处读侧那一份派生片段
+    //（谓词逐字同 `getFdeLlmHeartbeatModels`），不再读 `s.model`。
+    `SELECT r.id, r.session_id, ${sessionBoundModelSelectSql('s.user_id')}, s.cwd,
             (r.run_state ->> 'host_max_rounds')::int AS max_rounds,
             (r.run_state ->> 'host_review_only')::boolean AS review_only
        FROM runs r JOIN chat_sessions s ON s.id = r.session_id WHERE r.id = $1`,
@@ -374,7 +378,7 @@ async function tryClaim(pool, { container, user, capacity, now = new Date(), bas
     queueId: row.queue_id,
     claimToken: row.claim_token,
     leaseUntil: row.lease_until,
-    run: { id: runRow.id, session_id: runRow.session_id, model: runRow.model, cwd: runRow.cwd ?? null,
+    run: { id: runRow.id, session_id: runRow.session_id, model: runRow[SESSION_BOUND_MODEL_COLUMN] ?? null, cwd: runRow.cwd ?? null,
       max_rounds: runRow.max_rounds ?? null, review_only: runRow.review_only === true ? true : null },
     project,
     message: { ...currentMessage, content: taskText },

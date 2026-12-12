@@ -28,6 +28,7 @@ import { runReviewTaskDefault } from '../src/macro-dispatcher.js';
 import { createServer } from '../src/http.js';
 import { cookieSettings } from '../src/config.js';
 import { FakePool } from './fake-pool.js';
+import { isStandaloneFdeBindingQuery } from './fake-session-model-derive.js'; // #1081
 
 const USER_ID = '00000000-0000-4000-8000-000000000905';
 const SESSION_ID = '90500905-0000-4000-8000-000000000905';
@@ -60,7 +61,7 @@ class ChokePool {
   }
 
   async query(sql, params = []) {
-    if (/FROM fde_llm_bindings/i.test(sql)) {
+    if (isStandaloneFdeBindingQuery(sql)) {
       this.bindingsQueries.push(sql);
       return { rows: this.ready ? [{ '?column?': 1 }] : readinessRows(sql) };
     }
@@ -120,7 +121,9 @@ class MacroPrecheckPool {
   }
 
   async query(sql, params = []) {
-    if (/FROM fde_llm_bindings/i.test(sql)) return { rows: this.ready ? [{ '?column?': 1 }] : readinessRows(sql) };
+    // #1081：会话 SELECT 现在也含 `FROM fde_llm_bindings`（派生 model 列的子查询）
+    // ⇒ 只认「真读绑定行」的语句，否则预检会拿到 `readinessRows` 当会话行（假 404）。
+    if (isStandaloneFdeBindingQuery(sql)) return { rows: this.ready ? [{ '?column?': 1 }] : readinessRows(sql) };
     if (/INSERT INTO runs/i.test(sql)) {
       this.runs.push({ id: params[0] });
       return { rows: [{ id: params[0], status: 'queued' }] };
@@ -238,7 +241,7 @@ class ApiPool extends FakePool {
   }
 
   async query(sql, params = []) {
-    if (/FROM fde_llm_bindings/i.test(sql)) return { rows: readinessRows(sql) };
+    if (isStandaloneFdeBindingQuery(sql)) return { rows: readinessRows(sql) };
     if (/FROM chat_sessions s/i.test(sql)) return { rows: [this.sessionRow] };
     if (/INSERT INTO runs/i.test(sql)) {
       this.runs.push({ id: params[0] });
