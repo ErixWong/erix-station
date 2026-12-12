@@ -249,13 +249,13 @@ COACH_VERDICT: DONE|CONTINUE|BLOCKED
 
 (write nothing after the last line.)
 
-### 5.3 解析（机械，零语义猜测）
+### 5.3 The parsing (mechanical, zero semantic guessing)
 
-照 pi 的 `parseJudgeVerdict`（`coach-core.js:132`）：从后往前找**最后一次**出现的协议行；该行整行严格匹配；
-**紧邻前一行必须是空行**（第 0 行除外）；找不到 ⇒ `null`。建议正文 = 空行之前的全部内容（压空白、截 500 字）。
+Following pi's `parseJudgeVerdict` (`coach-core.js:132`): scan from the back for the **last** occurrence of the protocol line; that whole line must match strictly exactly;
+**the immediately preceding line must be blank** (except line 0); not found ⇒ `null`. The advice body = all content before the blank line (collapse whitespace, truncate to 500 chars).
 
-⚠ 不复用宏审查的"首行判决"（`macro-review.js:32` 的 `VERDICT_LINE_RE`）：那是**首行**、中文词表、四档语义；
-教练要的是**末行 + 三档**。两者形状不同，合并会造出"一套正则两种语义"。
+⚠ Do not reuse the macro review's "first-line verdict" (`VERDICT_LINE_RE` at `macro-review.js:32`): that is **first line**, a Chinese word list, four-tier semantics;
+what the coach wants is **last line + three tiers**. The two shapes differ; merging them would create "one regex, two semantics".
 
 ### 5.4 为什么判官在 portal 侧，而不是容器内只读 run
 
