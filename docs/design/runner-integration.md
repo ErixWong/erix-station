@@ -895,17 +895,17 @@ FDE browser        portal                agentd               worker (inside exe
 | 9 | PID 1: tini (`docker --init`) + the agentd main process; agentd crash → the whole container restarts | Inclination (a) (§2.3) |
 | 10 | Maximum concurrent runs per single container (capacity) = 4 | Pending (§13) |
 | 11 | internal endpoint prefix `/api/internal`, claim payload shape, `X-Claim-Token` header | Adopt (§4) |
-| 12 | 背压上限（worker 10000 条/4MB；agentd 20000 条/8MB；spool 机制） | 采用（§7.4） |
-| 13 | store adapter 重试参数（3 次，1s/2s/5s） | 采用（§9.2） |
-| 14 | `reflection` / `wrapup` 的显式配置值（对话型宿主参照 host-upgrade-guide §1 评估 `wrapup:false`） | **已拍板 2026-09-22（issue #43）**：`reflection: { enabled: true, roundJudge: true }`（judge 扩轮开）、`wrapup: false` |
-| 15 | 审批轮询兜底间隔 5s | 采用（§10.1） |
-| 16 | 崩溃恢复方案：方案 A（新 run + `resume_from_run_id`，不自动 resume）vs 方案 B（同 run_id re-claim） | 已定 B（§6.5；A5 口径：attempt 失败不写 `runs.status='failed'`） |
-| 17 | `client_event_id` 含 attempt 前缀（`run_id:attempt:计数`） | 采用（§7.3） |
-| 18 | `run_end` 事件唯一产生方：portal 由 U2 合成（worker 不发） | 已定 (b)（§7.6；`client_event_id='run_id:final:run_end'` + 部分唯一索引） |
-| 19 | checkpoint 单调性：revision CAS（旧快照 → `409 checkpoint_stale`） | 采用（§9.5；已落 DDL） |
-| 20 | 心跳 U4 逐 run 携带 `claim_token` + 部分失败响应（run 级 `lease_lost`） | 采用（§4.2） |
-| 21 | 领取资格按 user_id 路由（非 container_id）；`max_attempts` 默认 3、耗尽 → `failed(max_attempts_exceeded)` | 采用（§4.2/§6.4；已落 DDL） |
-| 22 | spool 配额/写满/删除参数（每 run 256MB、每容器 1GB） | 待定（§7.5） |
+| 12 | Backpressure ceilings (worker 10000 items/4MB; agentd 20000 items/8MB; spool mechanism) | Adopt (§7.4) |
+| 13 | store adapter retry parameters (3 times, 1s/2s/5s) | Adopt (§9.2) |
+| 14 | explicit configuration values for `reflection` / `wrapup` (conversational hosts evaluate `wrapup:false` against host-upgrade-guide §1) | **Decided 2026-09-22 (issue #43)**: `reflection: { enabled: true, roundJudge: true }` (judge round expansion on), `wrapup: false` |
+| 15 | approval polling fallback interval 5s | Adopt (§10.1) |
+| 16 | Crash recovery scheme: scheme A (new run + `resume_from_run_id`, no automatic resume) vs scheme B (re-claim with the same run_id) | Decided B (§6.5; A5 rule: an attempt failure does not write `runs.status='failed'`) |
+| 17 | `client_event_id` includes an attempt prefix (`run_id:attempt:counter`) | Adopt (§7.3) |
+| 18 | The only producer of the `run_end` event: portal synthesizes it from U2 (the worker does not send it) | Decided (b) (§7.6; `client_event_id='run_id:final:run_end'` + partial unique index) |
+| 19 | checkpoint monotonicity: revision CAS (a stale snapshot → `409 checkpoint_stale`) | Adopt (§9.5; DDL already landed) |
+| 20 | heartbeat U4 carries `claim_token` per run + partial-failure response (run-level `lease_lost`) | Adopt (§4.2) |
+| 21 | claim eligibility routed by user_id (not container_id); `max_attempts` default 3, exhausted → `failed(max_attempts_exceeded)` | Adopt (§4.2/§6.4; DDL already landed) |
+| 22 | spool quota / fill-up / deletion parameters (256MB per run, 1GB per container) | Pending (§7.5) |
 
 ---
 
