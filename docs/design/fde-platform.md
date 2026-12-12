@@ -383,34 +383,34 @@ and it comes with a **scheduled reconciliation with the IdP** task (pull the IdP
 
 ## 8. Port allocation model
 
-### 8.1 DB 是真相，JSON 是派生视图
+### 8.1 The DB is the source of truth, the JSON is a derived view
 
 ```
-DB: port_allocations（权威，唯一写入口）
- ├─ id / fde_id / scope(project|run|fde)      ← 'fde' 由迁移 0018 放开（#240，§8.2）
- ├─ run_id（scope='fde' 时恒 NULL；project_id 已随 P5 退役，迁移 0008）
+DB: port_allocations (authoritative, the only write entry point)
+ ├─ id / fde_id / scope(project|run|fde)      ← 'fde' opened up by migration 0018 (#240, §8.2)
+ ├─ run_id (always NULL when scope='fde'; project_id was retired with P5, migration 0008)
  ├─ port / role
- ├─ hostname / url            ← 与 Traefik 路由同源生成
+ ├─ hostname / url            ← generated from the same source as the Traefik route
  ├─ exposure(private|org-visible|public)
  └─ state(allocated|active|released) + released_at
-        │ 同一 DB 事务另写 route outbox/revision（H-B 定稿，issue #5/#9；
-        │ PG 事务无法含文件写入，故不再是「路由与 DB 同一事务」）
+        │ the same DB transaction also writes the route outbox/revision (H-B final, issue #5/#9;
+        │ a PG transaction cannot contain file writes, so this is no longer "the route and the DB in one transaction")
         ▼
-reconciler 幂等发布 → Traefik file provider（每 allocation 一条 router+service，§6.4）
-        │ portal 单向写出（直写宿主 bind mount，D-6/issue #7，无需容器网络可达；契约见 user-space.md）
+reconciler publishes idempotently → Traefik file provider (one router+service per allocation, §6.4)
+        │ portal writes one way (writes straight into the host bind mount, D-6/issue #7, no container network reachability needed; the contract is in user-space.md)
         ▼
-容器内 ~/.erix/ports.json（FDE 级单一文件，P5 去项目化，directory-as-project §3；agent 只读，永不写）
+~/.erix/ports.json inside the container (a single FDE-level file, de-projectised by P5, directory-as-project §3; read-only for the agent, never written)
 ```
 
-**为什么 DB 是真相**：URL 与 Traefik 路由必须同源（不一致 = 502 的来源）；主机/portal/Traefik 重启后由 reconciler 凭 DB 全量重建全部 JSON + 路由（自愈，topology.md §8）；并发申请靠唯一约束 + 事务；谁在用、何时回收、给谁看过只有 DB 装得下。
+**Why the DB is the source of truth**: the URL and the Traefik route must come from the same source (a mismatch is where 502s come from); after a host/portal/Traefik restart the reconciler rebuilds all JSON + routes in full from the DB (self-healing, topology.md §8); concurrent requests rely on the unique constraint + a transaction; only the DB can hold who is using what, when it is reclaimed, and who has been shown it.
 
-**为什么还要 JSON**：agent 读端口无需发 API（少一个失败点，可离线）；可 grep、可调试；符合「这台小电脑」的心智模型。
+**Why the JSON is still there**: an agent can read its ports without issuing an API call (one fewer failure point, works offline); it can be grepped and used for debugging; it fits the "this little computer" mental model.
 
-**同步规则**：平台 → 容器**单向**。#240 起**没有「申请新端口」这条路**：开户时已预建一整段（§8.2：全局号池里的一个对齐块），#246 起**哪几个号是运行时决定的** ⇒ 容器内一律从 `~/.erix/ports.json` 取（**它就是唯一真相**）、绝不自己挑、也不要凭记忆假定是某几个固定端口。#246 交付② 也**没有**打开 FDE 自服务写入口：改块仍是**管理员端点**（§8.2 表「管理员改块」行 / portal.md §4.7a），FDE 侧只能经 §4.7a 的列端点**读**。
+**Sync rule**: platform → container, **one way**. Since #240 **there is no "request a new port" path**: onboarding already pre-creates a whole stretch (§8.2: one aligned block from the global port pool), and since #246 **which numbers you get is decided at run time** ⇒ inside the container you always take them from `~/.erix/ports.json` (**it is the only source of truth**), never pick your own, and never assume from memory that they are some fixed ports. #246 delivery ② also does **not** open an FDE self-service write entry point: changing the block is still **an admin endpoint** (the "admin changes the block" row of the §8.2 table / portal.md §4.7a), and the FDE side can only **read** through the list endpoints of §4.7a.
 
-**告知的两处落点（容器侧不做端口管控，只告知）**：① `~/.erix/ports.json`（本图的派生终点，一整段 allocation + 每条真实 `url`）；② `runner/worker.js` 的 `SYSTEM_PROMPT`（复述「端口段由平台分配 / **清单是唯一真相** / 必须从清单里选且绑 `0.0.0.0` / 不要自造域名或端口 / 不要要求平台再加」）。两处都由同一份 DB 事实派生。防漂移测试：`portal/test/materializer.test.js`、`runner/test/system-prompt.test.js`——#246 后这两处**都不允许出现端口数字**（旧写法「复述 4000–4009」本质是拄一份第二清单，换号池时必然漂）；需要时从 `portal/src/previewpool.js` 的常量推导，不在测试里重打一遍。
+**The two places where it is announced (the container side does no port control, it only announces)**: ① `~/.erix/ports.json` (the derived endpoint of this diagram: a whole stretch of allocations + each one's real `url`); ② the `SYSTEM_PROMPT` in `runner/worker.js` (restating "the port stretch is allocated by the platform / **the manifest is the only source of truth** / you must pick from the manifest and bind `0.0.0.0` / do not invent domains or ports / do not ask the platform to add more"). Both places are derived from the same DB facts. Anti-drift tests: `portal/test/materializer.test.js`, `runner/test/system-prompt.test.js` — after #246 neither place may contain a port number (the old wording "restating 4000–4009" was in essence carrying a second manifest around, which is bound to drift when the port pool changes); derive from the constants in `portal/src/previewpool.js` when needed instead of retyping them in the tests.
 
-**第三处落点（#257 + #258，2026-10-12 定稿）**：③ `~/AGENTS.md` 是**应用侧要求链的单一真相**（预览访问要满足哪几条 + 每种错误形态是谁给的），② 对它只留「开工先读 `~/AGENTS.md`」的**强制指针**而不复述规则（抄进提示词就是第二份真相）——职责边界、红线与防漂移断言见 [`user-space.md`](user-space.md) §4.1.2。
+**The third place (#257 + #258, final 2026-10-12)**: ③ `~/AGENTS.md` is **the single source of truth for the application-side requirement chain** (which conditions preview access must satisfy + who produces each error shape), and ② keeps only a **mandatory pointer** to it — "read `~/AGENTS.md` before starting work" — without restating the rules (copying them into the prompt would make a second source of truth); for the responsibility boundary, the red lines and the anti-drift assertions see [`user-space.md`](user-space.md) §4.1.2.
 
 ### 8.2 分配策略（开户即发**全局号池里的一个对齐块**；issue #246 定稿，取代 #240 的「人人都是 4000–4009」）
 
