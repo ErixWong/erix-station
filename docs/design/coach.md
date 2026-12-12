@@ -1,4 +1,6 @@
-# coach —— 进度教练（会话空闲督促）
+# coach —— progress coach (urging an idle session)
+
+> **Language:** English · [简体中文](coach.zh.md)
 
 > **状态**：设计稿 v2（已过一轮独立评审，10 处必修已改）。实现未开工。判据见 §13，落地切片见 §14。
 > **定位**：**内置功能**。不是宏（`macro-kinds` 的第 5 个 kind），也不是"扩展/脚本"（本仓库没有、也不引入第三类机制）。
