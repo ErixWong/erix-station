@@ -1927,7 +1927,7 @@ test('D1 两头说法：env 旋钮登记进 env.md 与 .env.example，端点与 
   }
   const invented = [...codes].filter((t) => !KNOWN_CODES.includes(t) && !KNOWN_REASONS.includes(t));
   assert.deepEqual(invented.sort(), [], `§4.19 只许用既有错误码（发明了：${invented.join(', ')}）`);
-  const codeTable = apiDoc.slice(apiDoc.indexOf('### 1.2 通用错误码'), apiDoc.indexOf('### 1.3'));
+  const codeTable = apiDoc.slice(apiDoc.indexOf('### 1.2 The general error codes'), apiDoc.indexOf('### 1.3'));
   assert.ok(codeTable.length > 200, '通用错误码那一节必须还在（切片要用它当基线）');
   assert.doesNotMatch(codeTable, /prompt/i, '§1.2 不许出现提示词专用的新错误码（本单**零新码**）');
 

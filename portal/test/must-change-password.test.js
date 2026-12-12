@@ -1038,13 +1038,20 @@ test('#255⑤ portal.md：新端点、新错误码、登录新字段、§2.11a �
   };
 
   // §0.1 端点清单
-  const toc = section('### 0.1 The endpoint inventory', '## 1. 通用约定');
+  const toc = section('### 0.1 The endpoint inventory', '## 1. General conventions');
   assert.match(toc, /POST \/api\/me\/password/, '新端点必须进端点表');
 
   // §1.2 错误码表
-  const codes = section('### 1.2 通用错误码', '### 1.3 分页');
+  const codes = section('### 1.2 The general error codes', '### 1.3 Pagination');
   assert.match(codes, /403 \| `password_change_required`/, '错误码表必须有这一行（前端只按 code 分支）');
-  assert.match(codes, /受限会话被拦/);
+  assert.match(codes, /the restricted session is blocked/);
+
+  // 中文钉（只增不删）：镜像 portal.zh.md 仍保留中文标题与中文原语，防有人误把中文文档一起改掉。
+  {
+    const zhDoc = fs.readFileSync(path.join(HERE, '../../docs/api/portal.zh.md'), 'utf8');
+    assert.ok(zhDoc.includes('### 1.2 通用错误码'), 'portal.zh.md 的 §1.2 标题必须仍是中文');
+    assert.match(zhDoc, /受限会话被拦/, 'portal.zh.md 的受限会话原语必须仍是中文');
+  }
 
   // §2.2 / §2.3 登录响应新字段（两个发会话的分支都要写）
   const login = section('### 2.2 `POST /api/auth/login`', '### 2.4 `POST /api/auth/logout`');
