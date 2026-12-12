@@ -167,25 +167,25 @@ SELECT c.session_id, c.interval_ms, c.nudge_count, c.fail_count, c.nudged_day, c
 
 The time gate (`now - r.ended_at >= effectiveIntervalMs(c)`) is computed in JS, because the backoff depends on `nudge_count` and `fail_count`.
 
-### 4.2 闸门（任一命中 ⇒ 本会话本拍什么都不做，但仍写 `ticked_at`）
+### 4.2 The gate (any one hit ⇒ the session does nothing this tick, but still writes `ticked_at`)
 
-| # | 闸 | 判据 | 命中后 |
+| # | gate | criterion | on hit |
 |---|---|---|---|
-| ① | 会话已归档 | `chat_sessions.status <> 'active'` | **自动关**（`disabled_reason='archived'`）；归档动作本身也顺手关（§6） |
-| ② | 用户已禁用 / 离职中 | `users.status <> 'active'` | 不参与（offboarding 会把 run 打成 `aborted`，别把它当"用户按停止"） |
-| ③ | 非人类会话 | `origin <> 'human'` | 不参与（宏会话 / 审查会话由各自的机制管） |
-| ④ | 容器不可用 | 无 `status<>'removed' ∧ revoked_at IS NULL` 的容器 | 跳过（否则 `postMessage` 必抛 `no_active_container`，白判一次） |
-| ⑤ | 有活跃 run | `runs.status ∈ queued/running/cancelling` | 跳过 |
-| ⑥ | 有排队消息 | `queued_inputs.status ∈ pending/delivering` | 跳过（用户正要说） |
-| ⑦ | 已有判定在飞 | `judging_at` 在 5 分钟租约内 | 跳过（§4.4） |
-| ⑧ | 没跑过 | 没有终态 run（`ended_at IS NULL`） | 跳过（没有可判的证据） |
-| ⑨ | 没到点 | `now - ended_at < 生效间隔` | 跳过 |
-| ⑩ | 日上限 | 会话当日已投 ≥ 20 **或** 该用户当日已投 ≥ 60 | 跳过（**不关**，只停到明天） |
+| ① | session archived | `chat_sessions.status <> 'active'` | **auto-off** (`disabled_reason='archived'`); the archive action itself also closes it in passing (§6) |
+| ② | user disabled / leaving | `users.status <> 'active'` | not eligible (offboarding marks the run as `aborted`; do not treat it as "the user pressed stop") |
+| ③ | non-human session | `origin <> 'human'` | not eligible (macro sessions / review sessions are handled by their own mechanisms) |
+| ④ | container unavailable | no container with `status<>'removed' ∧ revoked_at IS NULL` | skip (otherwise `postMessage` always throws `no_active_container`, a wasted verdict) |
+| ⑤ | active run exists | `runs.status ∈ queued/running/cancelling` | skip |
+| ⑥ | queued message exists | `queued_inputs.status ∈ pending/delivering` | skip (the user is about to speak) |
+| ⑦ | a verdict already in flight | `judging_at` within the 5-minute lease | skip (§4.4) |
+| ⑧ | never ran | no terminal run (`ended_at IS NULL`) | skip (no evidence to judge) |
+| ⑨ | not yet due | `now - ended_at < 生效间隔` | skip |
+| ⑩ | daily cap | the session has posted ≥ 20 that day **or** that user has posted ≥ 60 that day | skip (**does not turn off**, only pauses until tomorrow) |
 
-**退避**：`effectiveIntervalMs = interval_ms × 2^min(nudge_count, 2)`，封顶 4 倍。
-默认 20 分钟 ⇒ 实际是 **20 → 40 → 80 分钟**（封顶 80）。真没活 / 判定误判时不会每 20 分钟尬聊一次（照 pi 的实测结论）。
+**The backoff**: `effectiveIntervalMs = interval_ms × 2^min(nudge_count, 2)`, capped at 4x.
+Default 20 minutes ⇒ in practice **20 → 40 → 80 minutes** (capped at 80). When there really is no work / the verdict is a false positive, it will not force an awkward chat every 20 minutes (per pi's measured conclusion).
 
-**失败退避**（§5.5）：连续失败时下一次尝试也翻倍（`× 2^min(fail_count, 2)`），避免"绑定坏了就每 60 秒烧一次判定"。
+**Failure backoff** (§5.5): after consecutive failures the next attempt also doubles (`× 2^min(fail_count, 2)`), to avoid "burning a verdict every 60 seconds once the binding is broken".
 
 ### 4.3 一拍的处理预算与去重
 
