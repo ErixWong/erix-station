@@ -283,7 +283,7 @@ portal's `/api/forward-auth` logic: **parse `X-Forwarded-Host` → look up `port
 
 **The admin console entry is in place (#450 / feat-261105-01, 2026-11-05)**: the admin plane is no longer just "a few more
 `/api/admin/*` endpoints on the same host", but a separate entrypoint + separate host** -- entrypoint `adminsecure` (port 9443, hardcoded in the static config)
-+ host `admin.<伞域>` (overridable by `ADMIN_PUBLIC_HOST`). This entrypoint mounts only three routers (admin API `/api/admin/*`,
++ host `admin.<umbrella domain>` (overridable by `ADMIN_PUBLIC_HOST`). This entrypoint mounts only three routers (admin API `/api/admin/*`,
 auth-related `/api/auth/*` + `/api/me`, SPA catch-all), all with `tls: {}` (certs loaded from `dynamic/tls.yml`);
 The user entrypoint uses a higher-priority (300) deny route to block `/api/admin/*` as `404`, while the admin entrypoint uses explicit exclusion rules to block
 non-allowlisted `/api/*` as `404` too. **Preview routes still mount only on the user entrypoint** (the admin host cannot reach others' previews).
