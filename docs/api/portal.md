@@ -770,22 +770,22 @@ Response `200` (returns the **normalized** value that was persisted; writing `nu
 
 > **Why the language is not decided by querying the database**: the database is "the cross-device truth" and the cookie is "the carrier of each request". After login the frontend pours the value stored in the database into the cookie, and from then on the server side still negotiates **every browser** request by cookie → `Accept-Language` → `zh-CN` (§0.1, the read side is unchanged), with no need to query `users` on every request. **This convention governs only the browser path**: the internal channel (`/api/internal/*`, #853) is the exception —— there is no cookie there and the runner sends no `Accept-Language` either, so the language is taken from the container owner's `users.locale`. This endpoint is **not** in §2.11a's restricted-session allowlist (a session that still owes a passphrase change does not change the language for now).
 
-### 2.6a `POST /api/me/password`（#255：本人自助改密，受限会话的出口）
+### 2.6a `POST /api/me/password` (#255: self-service passphrase change, the way out of the restricted session)
 
-受限会话（§2.11a）的唯一出口；但**不要求**先处于受限状态——任何已认证用户都能用它换口令。
+The only way out of the restricted session (§2.11a); but it does **not require** being in the restricted state first —— any authenticated user can use it to change their passphrase.
 
-请求：
+Request:
 
 ```json
-{ "current_password": "管理员代设的那一枚", "new_password": "本人自己选的", "confirm_password": "本人自己选的（可省）" }
+{ "current_password": "the one the admin set on your behalf", "new_password": "the one you pick yourself", "confirm_password": "the one you pick yourself (optional)" }
 ```
 
-| 请求字段 | 必填 | 说明 |
+| Request field | Required | Description |
 |---|---|---|
-| `current_password` | 是 | 当前生效的那一枚；不对 ⇒ `401 invalid_credentials`（不新造码，理由见下「错误」）|
-| `new_password` | 是 | 本人选的新口令；不合规或与当前相同 ⇒ `400 validation_failed` + `details.field='new_password'` |
-| `confirm_password`（#255 收尾，纯 additive）| **否** | **客户端一致性校验**：服务端不拿它参与凭据判定，只做一件事——**带了就必须等于 `new_password`**，否则 `400 validation_failed` + `details.field='confirm_password'`。**为什么保留**：改密表单多一格「确认新口令」是防拼写错误把人锁在门外（设完自己登不上）的常规体验，服务端要能接住它，而不是继续当未知键忽略——忽略的后果是「两次是否一致」只在前端判，绕过前端的调用可以把两个不同的新口令发上去照样成功。**为什么不做成必填**：这一节此前只定义了两个字段，已经有绕过前端的调用方（脚本 / 集成测试）在发两个键，变成必填就是把它们当场打挂；⇒ **没带 ⇒ 行为与以前一字不差**（也不要求必填后补默认值） |
-> **与前端 ①/② 的协调口径**：前端表单在提交前本地就拦掉「两格不一致」（`onSubmit()` 不发请求），所以**正常路径看不到这个 400**；真收到时前端按 `details.field='confirm_password'` 把红标落到「确认新口令」那一格（映射表 `portal/frontend/src/lib/forcePasswordErrors.ts`，用例 `forcePasswordErrors.spec.ts`）。
+| `current_password` | yes | the one currently in effect; wrong ⇒ `401 invalid_credentials` (no new code is invented, see "Errors" below)|
+| `new_password` | yes | the new passphrase the user picks; non-compliant or identical to the current one ⇒ `400 validation_failed` + `details.field='new_password'` |
+| `confirm_password` (#255 wrap-up, purely additive) | **no** | **Client-side consistency check**: the server side does not let it take part in the credential judgment and does exactly one thing —— **if it is sent it must equal `new_password`**, otherwise `400 validation_failed` + `details.field='confirm_password'`. **Why it is kept**: having one extra "confirm new passphrase" box in the change-passphrase form is the usual experience that keeps a spelling mistake from locking a person out (they finish setting it and cannot log in themselves); the server side has to be able to receive it instead of going on ignoring it as an unknown key —— the consequence of ignoring it is that "whether the two match" is judged only in the frontend, and a caller that bypasses the frontend can send two different new passphrases and still succeed. **Why it is not made required**: this section previously defined only two fields, and callers that bypass the frontend (scripts / integration tests) are already sending two keys, so turning it into a required one would break them on the spot; ⇒ **not sent ⇒ the behavior is identical to before, word for word** (nor is a default value demanded once it becomes required) |
+> **The coordination with frontend ①/② in the terms of that form**: the frontend form blocks "the two boxes disagree" locally before submitting (`onSubmit()` sends no request), so **the normal path never sees this 400**; when it really is received, the frontend follows `details.field='confirm_password'` and drops the red marker on the "confirm new passphrase" box (mapping table `portal/frontend/src/lib/forcePasswordErrors.ts`, cases `forcePasswordErrors.spec.ts`).
 
 响应 `200`：
 

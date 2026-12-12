@@ -1215,6 +1215,33 @@ test('#255⑤ portal.md：新端点、新错误码、登录新字段、§2.11a �
   // §2.6a 自助改密端点：请求/响应/错误码/会话语义（http.js 的注释直接引用这一节，锚点必须在）
   const ep = section('### 2.6a `POST /api/me/password`', '### 2.7 `GET /api/forward-auth`');
   assert.match(ep, /current_password/);
+  // M-12b：§2.6a 的请求侧已英文化 ⇒ 锚点改钉英文原语（三个字段名逐字、可选性、两条错误分支的 HTTP+code、
+  // 「没带 ⇒ 行为一字不差」这条不回归承诺），中文原语挪进下面的镜像钉（只增不删）。
+  assert.match(ep, /self-service passphrase change/, '§2.6a 标题要留下「本人自助改密」的英文原语（M-12b）');
+  assert.match(ep, /the way out of the restricted session/, '§2.6a 是受限会话的出口，这条不许丢（M-12b）');
+  assert.match(ep, /does \*\*not require\*\* being in the restricted state first/, '不要求先处于受限状态（英文原语，M-12b）');
+  assert.match(ep, /\| `current_password` \| yes \|/, 'current_password 的必填要写出来（M-12b）');
+  assert.match(ep, /wrong ⇒ `401 invalid_credentials` \(no new code is invented/, '旧口令错的 HTTP+code 与「不新造码」理由逐字（M-12b）');
+  assert.match(ep, /non-compliant or identical to the current one ⇒ `400 validation_failed` \+ `details\.field='new_password'`/, '新口令不合规/与旧相同的 HTTP+code+details.field 逐字（M-12b）');
+  assert.match(ep, /`confirm_password` \(#255 wrap-up, purely additive\)/, 'confirm_password 的 #255 与 purely additive 标注要留着（M-12b）');
+  assert.match(ep, /\*\*no\*\* \| \*\*Client-side consistency check\*\*/, 'confirm_password 非必填 + 只做客户端一致性校验（英文原语，M-12b）');
+  assert.match(ep, /if it is sent it must equal `new_password`/, '带了就必须等于 new_password（英文原语，M-12b）');
+  assert.match(ep, /`400 validation_failed` \+ `details\.field='confirm_password'`/, 'confirm 不一致的 HTTP+code+details.field 逐字（M-12b）');
+  assert.match(ep, /not sent ⇒ the behavior is identical to before, word for word/, '没带 ⇒ 行为与以前一字不差的不回归承诺（M-12b）');
+  assert.match(ep, /frontend ①\/②/, '与前端 ①/② 的协调段要留着，符号不 ASCII 化（M-12b）');
+  assert.match(ep, /the normal path never sees this 400/, '正常路径看不到这个 400（英文原语，M-12b）');
+  assert.match(ep, /forcePasswordErrors\.ts/, '映射表与用例的出处要留在文档里（M-12b）');
+  {
+    const zhDoc = fs.readFileSync(path.join(HERE, '../../docs/api/portal.zh.md'), 'utf8');
+    assert.ok(zhDoc.includes('### 2.6a `POST /api/me/password`（#255：本人自助改密，受限会话的出口）'), 'portal.zh.md 的 §2.6a 标题必须仍是中文原语（M-12b）');
+    assert.ok(zhDoc.includes('受限会话（§2.11a）的唯一出口；但**不要求**先处于受限状态'), 'portal.zh.md 的「唯一出口/不要求先受限」必须仍是中文（M-12b）');
+    assert.ok(zhDoc.includes('管理员代设的那一枚'), 'portal.zh.md 的请求示例中文原语必须仍在（M-12b）');
+    assert.ok(zhDoc.includes('本人自己选的（可省）'), 'portal.zh.md 的 confirm_password 示例「可省」必须仍是中文（M-12b）');
+    assert.ok(zhDoc.includes('`confirm_password`（#255 收尾，纯 additive）'), 'portal.zh.md 的全角括号标注必须仍是中文（M-12b）');
+    assert.ok(zhDoc.includes('客户端一致性校验'), 'portal.zh.md 的「客户端一致性校验」必须仍是中文（M-12b）');
+    assert.ok(zhDoc.includes('带了就必须等于 `new_password`'), 'portal.zh.md 的「带了就必须等于」必须仍是中文（M-12b）');
+    assert.ok(zhDoc.includes('与前端 ①/② 的协调口径'), 'portal.zh.md 的「与前端 ①/② 的协调口径」必须仍是中文（M-12b）');
+  }
   assert.match(ep, /confirm_password/, '§2.6a 要把可选的 confirm_password 写清（服务端已校，契约不能接着漏）');
   assert.match(ep, /sessions_revoked/);
   assert.match(ep, /invalid_credentials/);
