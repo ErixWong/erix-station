@@ -426,35 +426,35 @@ Three users pre-created in the image: `erix`(1000) / `erix-agentd`(1001) / `erix
 
 ---
 
-## 9. ⚠️ 待决策者确认 + 转派同步点
+## 9. ⚠️ awaiting the decision-maker + handed-off sync points
 
-### 9.1 本文待决策者确认（按 principles §4 倾向，未新造数值）
+### 9.1 This document awaiting the decision-maker (per the preferred reading in principles §4, no new values invented)
 
-| # | 事项 | 当前倾向 |
+| # | Item | Current preferred reading |
 |---|---|---|
-| 1 | `postgres:16` / `traefik:v3` / socket-proxy 的具体 patch 号与 digest | 部署期事实，由 env §9 探测后 pin（P1 开发按 env §0，不阻塞）；LiteLLM 已按 issue #117 pin `v1.103.2` + digest |
-| 2 | FDE 镜像 cap 精确清单（`--cap-add` 最小集） | 以 FDE 镜像 smoke test 收敛；禁止 `NET_ADMIN`/`SYS_ADMIN`/`SYS_PTRACE` |
-| 3 | 容器内用户名固定 `erix` | 固定 `erix`（user-space §2.4 同口径） |
-| 4 | 日志轮转 `max-size`/`max-file` 具体值 | env §11.4 运维约定 |
+| 1 | The specific patch numbers and digests of `postgres:16` / `traefik:v3` / socket-proxy | Deployment-time facts, pinned after being probed by env §9 (P1 development follows env §0, not blocking); LiteLLM has already been pinned to `v1.103.2` + digest per issue #117 |
+| 2 | The exact cap list for the FDE image (the minimal `--cap-add` set) | Converged by the FDE image smoke test; `NET_ADMIN`/`SYS_ADMIN`/`SYS_PTRACE` are forbidden |
+| 3 | The in-container user name is fixed to `erix` | Fixed to `erix` (the same reading as user-space §2.4) |
+| 4 | The specific log-rotation `max-size`/`max-file` values | The ops convention in env §11.4 |
 
-### 9.2 转派同步点（已销账）
+### 9.2 Handed-off sync points (settled)
 
-| # | 目标文档 | 需同步 |
+| # | Target document | What to sync |
 |---|---|---|
-| S2 | `data/model.md` §2.2 | ✅ 已落地：`allocated → active` 定案为「首次 forward-auth 放行」（model.md 已改为定稿口径） |
-| S3 | `data/schema.sql` | ✅ 已落地：`users.fde_name` CHECK 与 `schema_migrations` 表均已入库 |
-| S4 | `api/portal.md` §9（internal） | 无需新增端口上报端点（§8.6 选 forward-auth 触发，不选 runner 上报）——确认不新增即可 |
-| S5 | `docs/README.md` 待补齐清单 | 记录本文为「P1 部署契约」已交付——`deploy/` 已落地并运行（README「现在有什么」已更新），本文是其契约依据 |
+| S2 | `data/model.md` §2.2 | ✅ landed: `allocated → active` is ruled as "released on the first forward-auth pass" (model.md has been rewritten to the final wording) |
+| S3 | `data/schema.sql` | ✅ landed: the `users.fde_name` CHECK and the `schema_migrations` table have both landed in the schema |
+| S4 | `api/portal.md` §9 (internal) | No new port-reporting endpoint is needed (§8.6 chose the forward-auth trigger, not runner reporting) —— confirming that nothing new is added is enough |
+| S5 | `docs/README.md` outstanding-documents list | Records that this document has been delivered as the "P1 deployment contract" —— `deploy/` has landed and is running (the README "what exists now" section has been updated), and this document is its contractual basis |
 
 ---
 
-## 10. 交叉引用
+## 10. Cross-references
 
-| 主题 | 位置 |
+| Topic | Location |
 |---|---|
-| 主规格（网络/端口/容器模板/分期） | [`fde-platform.md`](fde-platform.md) §5/§8/§12/§15 |
-| 网络与访问拓扑（单一事实来源） | [`topology.md`](topology.md) |
-| 用户空间物化（UID/权限/原子写） | [`user-space.md`](user-space.md) |
-| 容器内进程/凭据/出站协议 | [`runner-integration.md`](runner-integration.md) |
-| 部署参数 + 运行时参数 | [`../env.md`](../env.md) §10/§11 |
-| 数据模型/状态机 | [`../data/model.md`](../data/model.md) |
+| The main specification (network/ports/container templates/phasing) | [`fde-platform.md`](fde-platform.md) §5/§8/§12/§15 |
+| Network and access topology (single source of truth) | [`topology.md`](topology.md) |
+| User-space materialization (UID/permissions/atomic writes) | [`user-space.md`](user-space.md) |
+| In-container processes/credentials/outbound protocol | [`runner-integration.md`](runner-integration.md) |
+| Deployment parameters + runtime parameters | [`../env.md`](../env.md) §10/§11 |
+| Data model/state machine | [`../data/model.md`](../data/model.md) |
