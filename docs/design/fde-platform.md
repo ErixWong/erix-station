@@ -443,41 +443,41 @@ reconciler publishes idempotently → Traefik file provider (one router+service 
 | Retry on a taken block | when no block start is explicitly given ⇒ on `preview_port_block_taken` **start a new transaction and recompute**, **3 attempts in total** (`PREVIEW_BLOCK_MAX_ATTEMPTS`); when one is given explicitly ⇒ no recomputation. ⚠ The retry **covers only the small stretch of port allocation** (in onboarding it sits after the network/container and before the LLM linkage ⇒ an already-created network/container is not rolled back) | `portalloc.js:provisionFdePreviewPorts`, the onboarding step sequence in `provisioner.js` |
 | Fixed container roles | `3001` is **dropped** (code-server retired, the container's only interactive entry point is the FDE chat interface, issue #71, the decision-maker 2026-09-24; the original `3000` runner internal API is likewise dropped: the container's platform channel listens on nothing and is entirely outbound, §10.3, issue #3 comment) | kept over from the old §8.2 |
 
-- **容器侧不做端口管控**（决策者裁决 2）：平台只保证**分给本 FDE 的那一段**预览域名**有路由**；FDE 容器实际
-  监听什么端口平台**不检查、不限制、不 reconcile**。「严格管理容器内端口」的设想作废，改为
-  **告知 + 尽力**（落点见 §8.1 末段）。
-- **应用侧的要求链以 `~/AGENTS.md` 为准，本文不重抄**（#257 + #258 落点定稿，2026-10-12）：「在预览域名下跑通
-  一个应用」还需要满足一组**与端口分配无关、全在应用侧**的条件（主机白名单 / 跳端口带凭据 / 后端 CORS /
-  逐 host 各放行一次 / 应用自己的登录态不要用 Cookie（#262：边缘全方法剥 `Cookie` 头）等）；它们的**单一真相**
-  是 materializer 下发的 `~/AGENTS.md` 里那一节（口径见 [`user-space.md`](user-space.md) §4.1.2），
-  `runner/worker.js` 的 `SYSTEM_PROMPT` 只放「先读它」的强制指针。本节与 §8.4 只登记**口径来源**，
-  不重抄规则（重抄就是第二份会过期的真相源）。
-- **派生必须自动**（决策者裁决 4）：写库与 route outbox / materialize revision 入队**同一事务**，
-  禁止依赖人工 `enqueueFullRebuild` / `runMaterializerOnce`。
-- **幂等与存量补齐**（决策者裁决 7）：`ensureFdePreviewPorts` 的幂等判据仍是**部分唯一索引 +
-  `ON CONFLICT (fde_id, port) WHERE state <> 'released' DO NOTHING`**（不是「先查后插」，没有 TOCTOU）
-  ⇒ 二次调用零插入、零入队；缺几条补几条，且**块起点从本 FDE 已有活行反推**（重跑不会又开新段）；
-  老 FDE 重跑 `node portal/src/cli.js provision-fde --fde-name <name>` 即补齐整段（输出行带 `block=<起>-<止>`）。
-- **跳 FDE 侵吞的块不硬补**：如果本 FDE 已有的块里存在**外来**活行（历史手工插行 / 管理员改块都可能造成），
-  就整段换下一个空闲块，而不是在残缺段里插到一半被全局索引拒（`portal/test/portalloc.test.js` 钉住）。
-- **存量已由迁移 0019 一次性重排**（取代 #240 的「遗留行不迁移」）：活行按 `fde_name` 定序重排进号池，
-  `hostname`/`url` 同事务重写（base 域从旧 hostname 反推，不硬编码伞域）；装不进一个块的溢出活行（真机只有
-  `tetris` 的 **4100**）置 `released`；`released` 历史行（真机 `portsprobe` 的 4000–4009）**保留旧号码不重写**。
-  已接受的代价：<fde_name> / tetris 现有预览 URL 全部改写，**容器内应用要改监听端口**，旧链接失效。
-- **管理员改块是搬迁事务，不是再发一块**（#246 交付②，本节最容易做错的一句）：`ensureFdePreviewPorts`
-  全文件零 `UPDATE port_allocations`（**insert-only**），所以「改块」若直接复用它补一段，旧 10 条行仍活、
-  继续占号、旧域名仍可访问（真机就会是 20 条活行）。因此 `moveFdePreviewBlock` 在**同一事务**里先按
-  offboarding 的先例释放旧行（`state='released'` + `released_at=COALESCE(…, now())`）并撤销其
-  `preview_grants`（`state='revoked'` + `revoked_at=COALESCE(…, now())`，**只动 `state='active'`**：
-  `used` 是历史事实、保留原状，把它塞进 `revoked` 会撞 baseline 的双向 CHECK `(state='used') = (used_at IS NOT NULL)`
-  即 #252 那个真机 500；撤权**无条件发**，撤 0 行也算成功。口径全文见 portal.md §2.8「撤 grant 的口径」），再插新块；
-  固定顺序与“任一步失败 ⇒ 整笔回滚零残留”由 `portal/test/preview-ports.test.js` 逐序钉住（契约见 portal.md §4.7a）。
-  `released` 行不占位 ⇒ **号码可回收**（搬出去再搬回同一块必须能成功）。
-- **抢号重算不等于整笔开户回滚**（#246 交付② 补交付① 的边界）：重试只覆盖「端口分配」这一小段——开户顺序是
-  「网络与容器已落地之后、LLM 联动之前」调端口分配（`provisioner.js` 已核实）⇒ 冲突时**已建的网络/容器不回滚**，
-  LLM binding 尚未执行。`withFdeLock` 的锁键是 `fde:${fdeName}`，**串行化不了不同 FDE 抢同一个空闲块**，
-  所以「索引 + 新事务重算」才是正解（别指望加锁）；重算上限 3 次，用尽后把兑底动作指给管理员改块端点。
-- 定期 reaper 回收 `released_at` 过期项；Traefik 配置由 reconciler 按 route outbox 幂等发布（§8.1，H-B）
+- **The container side does no port management** (decision-maker ruling 2): the platform only guarantees that the stretch of preview domains **assigned to this FDE** **has a route**; which
+  port the FDE container actually listens on, the platform **does not check, does not restrict, does not reconcile**. The idea of "strictly managing ports inside the container" is void, replaced by
+  **inform + best effort** (for where that lands, see the closing paragraph of §8.1).
+- **The application-side requirement chain is governed by `~/AGENTS.md`; this document does not recopy it** (#257 + #258 landing points final, 2026-10-12): "getting an application
+  to run under a preview domain" also requires meeting a set of conditions **unrelated to port allocation, all on the application side** (host allowlist / carrying credentials when hopping ports / backend CORS /
+  one release per host / the application's own login state must not use cookies (#262: the edge strips the `Cookie` header for every method), etc.); their **single source of truth**
+  is that section of the `~/AGENTS.md` handed down by the materializer (for the stance, see [`user-space.md`](user-space.md) §4.1.2),
+  and `runner/worker.js`'s `SYSTEM_PROMPT` carries only a mandatory pointer to "read that first". This section and §8.4 only register **where the stance comes from**
+  and do not recopy the rules (a recopy would be a second source of truth that goes stale).
+- **Derivation must be automatic** (decision-maker ruling 4): writing to the DB and enqueuing the route outbox / materialize revision happen in the **same transaction**,
+  relying on a manual `enqueueFullRebuild` / `runMaterializerOnce` is forbidden.
+- **Idempotence and backfilling existing rows** (decision-maker ruling 7): the idempotence criterion of `ensureFdePreviewPorts` remains **the partial unique index +
+  `ON CONFLICT (fde_id, port) WHERE state <> 'released' DO NOTHING`** (not "query first, then insert"; there is no TOCTOU)
+  ⇒ a second call inserts zero rows and enqueues nothing; it backfills exactly as many rows as are missing, and **the block start is derived backwards from this FDE's existing live rows** (a rerun does not open another segment);
+  an existing FDE reruns `node portal/src/cli.js provision-fde --fde-name <name>` to backfill the whole segment (the output line carries `block=<start>-<end>`).
+- **A block encroached on by another FDE is not force-patched**: if the block this FDE already has contains **foreign** live rows (historical manual inserts / an admin changing a block can both cause that),
+  the whole segment moves to the next free block, instead of inserting half-way into the incomplete segment and being rejected by the global index (pinned by `portal/test/portalloc.test.js`).
+- **Existing rows were reshuffled once and for all by migration 0019** (replacing #240's "legacy rows are not migrated"): live rows are ordered by `fde_name` and reshuffled into the port pool,
+  and `hostname`/`url` are rewritten in the same transaction (the base domain is derived backwards from the old hostname, no umbrella domain is hard-coded); overflow live rows that do not fit into one block (on the real machine only
+  `tetris`'s **4100**) are set to `released`; `released` historical rows (on the real machine `portsprobe`'s 4000–4009) **keep their old numbers and are not rewritten**.
+  The accepted cost: every existing preview URL of <fde_name> / tetris is rewritten, **the applications inside the container must change the port they listen on**, and old links break.
+- **An admin changing a block is a relocation transaction, not issuing another block** (#246 delivery ②, the easiest sentence in this section to get wrong): `ensureFdePreviewPorts`
+  has zero `UPDATE port_allocations` in the entire file (**insert-only**), so if "changing the block" just reuses it to append a segment, the old 10 rows are still live,
+  keep occupying numbers, and the old domains stay reachable (on the real machine it would end up with 20 live rows). So `moveFdePreviewBlock`, inside **one transaction**, first follows
+  the offboarding precedent to release the old rows (`state='released'` + `released_at=COALESCE(…, now())`) and revokes their
+  `preview_grants` (`state='revoked'` + `revoked_at=COALESCE(…, now())`, **touching only `state='active'`**:
+  `used` is historical fact and is left as it is; stuffing it into `revoked` would hit the baseline's two-way CHECK `(state='used') = (used_at IS NOT NULL)`
+  i.e. that real-machine 500 of #252; revocation is **sent unconditionally**, and revoking 0 rows also counts as success. The full stance is in portal.md §2.8 "the stance for revoking grants"), then the new block is inserted;
+  The fixed order and "any step failing ⇒ the whole transaction rolls back leaving zero residue" are pinned step by step by `portal/test/preview-ports.test.js` (contract: see portal.md §4.7a).
+  `released` rows hold no slot ⇒ **numbers are reclaimable** (moving out and then back into the same block must succeed).
+- **Recomputing after a number race is not rolling back the whole account creation** (#246 delivery ②, a boundary added on top of delivery ①): the retry covers only the small stretch of "port allocation" — the account-creation order is
+  calling port allocation "after the network and container have landed, before the LLM linkage" (`provisioner.js` verified) ⇒ on a conflict **the already-created network/container is not rolled back**,
+  the LLM binding has not run yet. `withFdeLock`'s lock key is `fde:${fdeName}`, which **cannot serialize different FDEs racing for the same free block**,
+  so "the index + recompute in a new transaction" is the right answer (do not count on locking); recomputation is capped at 3 attempts, and once they are used up the fallback action is pointed at the admin change-block endpoint.
+- A periodic reaper reclaims entries whose `released_at` has expired; the Traefik configuration is published idempotently by the reconciler from the route outbox (§8.1, H-B)
 
 ### 8.3 `ports.json` 结构
 
