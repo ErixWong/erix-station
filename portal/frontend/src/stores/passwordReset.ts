@@ -166,8 +166,13 @@ export const usePasswordResetStore = defineStore('passwordReset', {
      * @param {{allowServerMessage?: boolean}} [opts]
      *   `allowServerMessage` 缺省 true（verify 步：服务端说的是「码错/口令不合规」，与账号状态无关）。
      *   request 步传 false —— 那个端点的契约是「恒 200 同形」，**任何**错误分支都不该被前端原样广播；
-     *   除 429（已单独落成冷却秒数）与 400（形状错，服务端消息说的是字段不是账号）外一律用通用文案。
-     *   这是对「契约将来被违反」的防御，不是当前已确认的泄漏（现行契约没有这类分支）。
+     *   只有 `code === 'validation_failed'` 才放行服务端原文（那是**请求形状**错，说的是哪个字段，
+     *   与账号状态无关；后端该端点唯一的 400 就是它：`login 为必填字段`）。
+     *
+     *   ⚠ 为什么按 **code** 而不是按 `status === 400` 放行（评审返修）：状态码不是语义。若将来有人
+     *   在该端点加一条 `400 email_not_registered`（或任何带账号状态的 4xx），按状态码放行就会让界面
+     *   替它广播「这个账号没有邮箱」——防枚举被一个状态码宽度抹掉。按 code 白名单，新码默认走通用文案。
+     *   这是对「契约将来被违反」的防御，不是当前已确认的泄漏（现行契约只有 `validation_failed`）。
      */
     absorbFailure(err: unknown, { allowServerMessage = true } = {}) {
       const seconds = retryAfterSeconds(err);
@@ -177,7 +182,7 @@ export const usePasswordResetStore = defineStore('passwordReset', {
         return;
       }
       this.resetCooldownSeconds = 0;
-      const isShapeError = err instanceof ApiError && err.status === 400;
+      const isShapeError = err instanceof ApiError && err.code === 'validation_failed';
       this.resetError = allowServerMessage || isShapeError
         ? passwordResetErrorText(err)
         : i18n.global.t('passwordReset.genericFailure');

@@ -280,32 +280,51 @@ describe('LoginView 忘记口令（issue #1034 两步重设）', () => {
 // ---------------------------------------------------------------------------
 
 describe('#1034 评审返修：竞态与残留', () => {
-  it('① 请求在途时「返回」被禁用，且旧请求回来不许推进新面板', async () => {
-    // 用对象 holder 而不是裸 let：TS 会把闭包里赋值的裸 let 收窄成初值 null，
-    // 后面 `resolveRequest?.(…)` 会被判成不可调用（实测 TS2349）。
-    const pending: { resolve?: (r: Response) => void } = {};
-    const fetchMock = stubResetFetch({
-      request: () => new Promise<Response>((res) => { pending.resolve = res; }),
+  // 复审要求补的那条（原用例只「关面板」、没有「新请求也在飞」⇒ 验不到旧请求的 finally
+  //   会不会把新请求的 resetting 清掉，也就验不到「会不会永久卡在处理中」）。
+  //   本用例用两个可控延迟请求把这条路径真正走一遍。
+  it('① 两个请求交叠：旧请求回来既不许推进新面板，也不许清掉新请求的 resetting', async () => {
+    const pending: Array<(r: Response) => void> = [];
+    stubResetFetch({
+      request: () => new Promise<Response>((res) => { pending.push(res); }),
       verify: () => jsonResponse(200, { status: 'ok' }),
     });
     const { wrapper } = await mountLogin();
-    await openPanelAndRequest(wrapper);
 
-    // 第一道闸：在途时「返回」必须禁用
-    const back = wrapper.find('[data-test="forgot-password-back"]');
-    expect(back.attributes('disabled')).toBeDefined();
-
-    // 第二道闸（绕过 UI 直接关面板）：旧请求回来时**不许**把新面板推进第二步
+    // 旧请求 A 起飞（alice）
+    await wrapper.find('[data-test="forgot-password-link"]').trigger('click');
+    await wrapper.find('[data-test="forgot-password-login"]').setValue('alice');
+    await wrapper.find('[data-test="forgot-password-panel"] form').trigger('submit.prevent');
+    await flushPromises();
     const store = usePasswordResetStore();
-    store.closeReset();
-    await flushPromises();
-    expect(store.resetStep).toBe('request');
+    expect(store.resetting).toBe(true);
+    // 在途时「返回」必须禁用（第一道闸）
+    expect(wrapper.find('[data-test="forgot-password-back"]').attributes('disabled')).toBeDefined();
 
-    pending.resolve?.(jsonResponse(200, { status: 'code_sent' }));
+    // 绕过 UI 关面板（A 仍在飞）→ 换登录名重开 → 新请求 B 起飞。
+    //   走视图的 closeResetPanel（面板开关是视图态，`store.closeReset()` 只动 store 不动它）；
+    //   `<script setup>` 未 defineExpose，setup 绑定只在 dev 的 `$.setupState` 上拿得到。
+    const setupState = (wrapper.vm as unknown as { $: { setupState: Record<string, unknown> } }).$.setupState;
+    (setupState.closeResetPanel as () => void)();
+    await flushPromises();
+    expect(store.resetting).toBe(false);
+    await wrapper.find('[data-test="forgot-password-link"]').trigger('click');
+    await wrapper.find('[data-test="forgot-password-login"]').setValue('bob');
+    await wrapper.find('[data-test="forgot-password-panel"] form').trigger('submit.prevent');
+    await flushPromises();
+    expect(store.resetting).toBe(true);
+
+    // A 这时才回来 ⇒ 代际已变：不许推进步骤、**不许清掉 B 的 resetting**
+    pending[0]?.(jsonResponse(200, { status: 'code_sent' }));
     await flushPromises();
     expect(store.resetStep).toBe('request');
+    expect(store.resetting).toBe(true);
+
+    // B 回来 ⇒ 正常推进并复位
+    pending[1]?.(jsonResponse(200, { status: 'code_sent' }));
+    await flushPromises();
+    expect(store.resetStep).toBe('verify');
     expect(store.resetting).toBe(false);
-    expect(callsTo(fetchMock, PASSWORD_RESET_REQUEST_PATH).length).toBe(1);
   });
 
   // ⚠ 判据边界（实测过变异，别把它读成更强的结论）：本用例证明的是
@@ -330,5 +349,42 @@ describe('#1034 评审返修：竞态与残留', () => {
     expect((wrapper.find('[data-test="forgot-password-code"]').element as HTMLInputElement).value).toBe('');
     expect((wrapper.find('[data-test="forgot-password-new"]').element as HTMLInputElement).value).toBe('');
     expect((wrapper.find('[data-test="forgot-password-confirm"]').element as HTMLInputElement).value).toBe('');
+  });
+});
+
+describe('#1034 复审返修：request 步的错误放行按 code 白名单', () => {
+  // 复审应修：原来按 `status === 400` 放行服务端原文 ⇒ 若后端将来在该端点加一条带账号状态的 400
+  // （例如 `email_not_registered`），界面就会替它广播「这个账号没有邮箱」，防枚举被状态码宽度抹掉。
+  // 现在只放行 `code === 'validation_failed'`（形状错：说的是哪个字段）。
+  it('400 但 code 不是 validation_failed ⇒ 显示通用文案，不显示服务端原文', async () => {
+    stubResetFetch({
+      request: () => jsonResponse(400, {
+        error: { code: 'email_not_registered', message: '该账号没有绑定邮箱', retryable: false },
+      }),
+    });
+    const { wrapper } = await mountLogin();
+    await wrapper.find('[data-test="forgot-password-link"]').trigger('click');
+    await wrapper.find('[data-test="forgot-password-login"]').setValue('alice');
+    await wrapper.find('[data-test="forgot-password-panel"] form').trigger('submit.prevent');
+    await flushPromises();
+
+    const text = wrapper.text();
+    expect(text).not.toContain('该账号没有绑定邮箱'); // 服务端原文一个字都不许露
+    expect(text).toContain(zhCN.passwordReset.genericFailure);
+  });
+
+  it('400 且 code=validation_failed（形状错）⇒ 仍显示服务端原文', async () => {
+    stubResetFetch({
+      request: () => jsonResponse(400, {
+        error: { code: 'validation_failed', message: 'login 为必填字段', retryable: false },
+      }),
+    });
+    const { wrapper } = await mountLogin();
+    await wrapper.find('[data-test="forgot-password-link"]').trigger('click');
+    await wrapper.find('[data-test="forgot-password-login"]').setValue('alice');
+    await wrapper.find('[data-test="forgot-password-panel"] form').trigger('submit.prevent');
+    await flushPromises();
+
+    expect(wrapper.text()).toContain('login 为必填字段');
   });
 });
