@@ -98,30 +98,30 @@ or the image version is newer/older than the database. The two cases are handled
   the second pass must be 0, and a trailing DO guard catches "the predicate was narrowed"); for real-database replay evidence see `DELIVERY.md`).
   The one before it, `0019-preview-port-pool.sql` (**#246 delivery ①: the global preview-port number pool `22000–29999` with block allocation**——the four statements'
   **order must not be swapped**: ⓪ by name `DROP CONSTRAINT IF EXISTS port_allocations_port_check` → ① reorder the existing **live rows**
-  进号池（按 `fde_name` 定序，一人一个 10 个的对齐块；`hostname`/`url` 的端口段**同事务**重写，base 域从旧
-  hostname 反推、**不硬编码伞域**；装不下的溢出活行置 `released`；`released` 行一律不动⇒ 历史号码保留）
-  → ①′ 守卫 DO 块（池外活行 / hostname 与端口不同步 ⇒ 带表名与例外的 RAISE，换掉裸 23514）
-  → ② `port` CHECK 换为**按状态分支**（活行 `BETWEEN 22000 AND 29999`；`released` 行 `BETWEEN 4000 AND 29999`
-  保留历史号码），建成 **VALID**（正解就是「活行全在池内」，要真校存量）→ ③ 新建全局部分唯一索引
-  **`port_allocations_live_global_port_key UNIQUE (port) WHERE state <> 'released'`**（跨 FDE 不重叠由 DB
-  保证；`released` 不占位 ⇒ 号码可复用；普通 `CREATE UNIQUE INDEX`，**`CONCURRENTLY` 在显式事务里不可用**）。
-  旧 CHECK 的 4000–4999 与新池**不相交** ⇒ 不先摘它，① 自己的 UPDATE 就当场 23514（这就是必须多一步 ⓪ 的原因）。
-  ⚠ PG 的 `lpad(text,n)` 会**截断**超过 n 的串（实测 `lpad('22010',4,'0')='2201'`）⇒ 重写端口段不得用 lpad。
-  `docs/data/schema.sql` 冻结 baseline **一个字节未改**（§8.7/§8.8）；静态断言见 `portal/test/migrations.test.js`。
-  前一道 `0018-port-allocations-scope-fde.sql`（#240 开户预分配 10 条 FDE 级预览域名：`port_allocations.scope`
-  的 CHECK 由 `('project','run')` 放开为 `('project','run','fde')`，按名 DROP→ADD 可重放；**只改这一条
-  CHECK**——`CHECK ((scope='run') = (run_id IS NOT NULL))` 原样保留（`scope='fde'` 的行 `run_id` 恒 NULL），
-  且**不新建索引**（幂等靠 baseline 既有的部分唯一索引 `port_allocations_live_port_key (fde_id, port)
-  WHERE state <> 'released'`，写侧 `ON CONFLICT` 必须带上该谓词才能推断冲突目标；#246 后它与新的全局索引**并存**）；前一道
-  `0017-port-allocations-hostname-check.sql` 为 #202 预览域名 hostname 的 DB 兜底 CHECK（整域名正则
-  逐标签 ≤63 + 总长 ≤253，NOT VALID，存量收敛动作见迁移头注释）；再前一道 `0016-transcript-append-seq.sql`
-  为 transcript 同 round 保序：新增 `append_seq` + 存量按 `created_at, id` 确定性回填 + 部分索引）。
-  **P1 compose 显式设
-  `MIGRATE_ON_START: "1"`**——单实例平台起栈即自动补增量，不再需要人工补跑（deploy-contract §3.1）；
-  多实例部署必须置 `0` 并外部跑迁移。
+  into the number pool (ordered by `fde_name`, one aligned block of 10 per person; the port segment of `hostname`/`url` is rewritten in the **same transaction**, the base domain is derived from the old
+  hostname, **no hardcoded umbrella domain**; live rows that overflow and do not fit are set to `released`; `released` rows are never touched⇒ historical numbers are kept)
+  → ①′ a guard DO block (live rows outside the pool / hostname out of sync with the port ⇒ a RAISE carrying the table name and the exception, replacing the bare 23514)
+  → ② the `port` CHECK is replaced by one that **branches on state** (live rows `BETWEEN 22000 AND 29999`; `released` rows `BETWEEN 4000 AND 29999`
+  keeping historical numbers), created as **VALID** (the correct premise is exactly that all live rows are inside the pool, so it really validates the existing rows) → ③ create a new global partial unique index
+  **`port_allocations_live_global_port_key UNIQUE (port) WHERE state <> 'released'`** (non-overlap across FDEs is guaranteed by the DB
+  guarantee; `released` does not occupy a slot ⇒ numbers can be reused; a plain `CREATE UNIQUE INDEX`, **`CONCURRENTLY` is not available inside an explicit transaction**).
+  the old CHECK's 4000–4999 and the new pool are **disjoint** ⇒ unless it is dropped first, ①'s own UPDATE hits 23514 on the spot (this is why an extra step ⓪ must come first).
+  ⚠ PG's `lpad(text,n)` **truncates** strings longer than n (measured: `lpad('22010',4,'0')='2201'`) ⇒ the port segment must not be rewritten with lpad.
+  the `docs/data/schema.sql` frozen baseline is **unchanged by a single byte** (§8.7/§8.8); static assertions see `portal/test/migrations.test.js`.
+  The one before it, `0018-port-allocations-scope-fde.sql` (#240 account-opening pre-allocation of 10 FDE-level preview domains: the CHECK on `port_allocations.scope`
+  is loosened from `('project','run')` to `('project','run','fde')`, replayable by DROP→ADD by name; **only this one
+  CHECK is changed**——`CHECK ((scope='run') = (run_id IS NOT NULL))` is kept as-is (rows with `scope='fde'` always have `run_id` NULL),
+  and **no new index is created** (idempotency relies on the partial unique index the baseline already has, `port_allocations_live_port_key (fde_id, port)
+  WHERE state <> 'released'`, and the write side's `ON CONFLICT` must carry that predicate in order to infer the conflict target; after #246 it **coexists** with the new global index); the one before that,
+  `0017-port-allocations-hostname-check.sql` is the DB backstop CHECK for #202 preview-domain hostnames (a whole-domain regex
+  with each label ≤63 plus a total length ≤253, NOT VALID; the convergence action for existing rows is in the migration's header comment); the one before that, `0016-transcript-append-seq.sql`
+  is for keeping order within the same transcript round: adds `append_seq` + a deterministic backfill of existing rows ordered by `created_at, id` + a partial index).
+  **P1 compose sets
+  `MIGRATE_ON_START: "1"` explicitly**——on the single-instance platform, bringing the stack up backfills the increments automatically, so there is no need for a manual re-run (deploy-contract §3.1);
+  a multi-instance deployment must set it to `0` and run the migrations externally.
 
-> 迁移身份 = `station_platform`（DDL，表 owner）；运行时身份 = `station_portal`（最小 DML）。
-> 见 `docs/design/deploy-contract.md` §2.4/§3 与 `docs/env.md` §10。**为什么这是硬约束而不是建议，见下节。**
+> Migration identity = `station_platform` (DDL, the table owner); runtime identity = `station_portal` (minimal DML).
+> See `docs/design/deploy-contract.md` §2.4/§3 and `docs/env.md` §10. **Why this is a hard constraint rather than a suggestion: see the next section.**
 
 ## 增量迁移清单（0027–0035）
 
