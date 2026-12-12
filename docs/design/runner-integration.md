@@ -127,14 +127,14 @@ FDE container (publishes no port at all; attaches only to its own `fde-<name>` `
     adopted by PID 1 (tini) after its parent exits, **deliberately kept alive** (preview semantics, spec §8/§12.3)
 ```
 
-### 2.2 谁是谁的父进程
+### 2.2 Who Is Whose Parent Process
 
-| 进程 | 父进程 | 拉起时机 | 退出语义 |
+| Process | Parent process | Started when | Exit semantics |
 |---|---|---|---|
-| tini（PID 1） | docker（`--init`） | 容器启动 | 容器生命周期 |
-| `station-agentd` | tini | 容器 entrypoint | agentd 退出 = 容器主进程退出 = 容器退出（`restart: unless-stopped` 由 Docker 拉起，规格 §14） |
-| `station-runner`（worker） | agentd（`child_process.fork`，独立进程组） | claim 到 run 且项目目录就绪后 | run 终态即退出；崩溃由 agentd 捕获（§6.4/§12） |
-| dev servers | 起初是 worker 的 bash 工具子进程；`setsid`/nohup 后脱离进程组 | run 进行中（agent 行为） | **run 结束不杀**；真正退出时被 tini reap |
+| tini (PID 1) | docker (`--init`) | container startup | container lifecycle |
+| `station-agentd` | tini | container entrypoint | agentd exiting = the container's main process exiting = the container exits (`restart: unless-stopped` has Docker bring it up, spec §14) |
+| `station-runner` (worker) | agentd (`child_process.fork`, separate process group) | after a run is claimed and the project directory is ready | exits as soon as the run reaches a terminal state; a crash is caught by agentd (§6.4/§12) |
+| dev servers | at first child processes of the worker's bash tool; after `setsid`/nohup they leave the process group | while a run is in progress (agent behavior) | **not killed when the run ends**; reaped by tini once they actually exit |
 
 ### 2.3 PID 1 与进程编排：方案与取舍 ⚠️
 
