@@ -488,10 +488,10 @@ Verdict: while a coach run is in flight, a user send neither fails nor loses tex
 
 ### 10.5 i18n
 
-`zh-CN.ts` / `en.ts` **成对**新增（`portal/frontend/src/i18n/localeParity.spec.ts` 会红）：
-`coach.chip.*`、`coach.panel.*`、`coach.state.*`、`coach.reason.*`、`notification.coach.*`。
-状态词与原因词**用状态词不用告警词**（照 D9 的措辞纪律）：`已完成 / 卡住了 / 你按了停止 / 判定不可用 / 已归档`，
-不用"异常""失败"。
+`zh-CN.ts` / `en.ts` are added **in pairs** (`portal/frontend/src/i18n/localeParity.spec.ts` would go red):
+`coach.chip.*`, `coach.panel.*`, `coach.state.*`, `coach.reason.*`, `notification.coach.*`.
+The state words and reason words **use state words, not alarm words** (following D9's wording discipline): `已完成 / 卡住了 / 你按了停止 / 判定不可用 / 已归档` — program-emitted copy kept verbatim; English: finished / stuck / you stopped it / judging unavailable / archived, see zh-CN.ts:2448-2453 and en.ts:2469-2474,
+never "error" or "failure".
 
 ---
 
