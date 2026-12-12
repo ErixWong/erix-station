@@ -388,21 +388,21 @@ idle ──list/call needs metadata or a call──▶ starting ──handshake 
 - tools of `direct` **do not enter this section** (they are already standalone tools the model sees directly); `hidden` never appears.
 - the four rules carry over: only from source text / byte-deterministic / degrade on failure / **shares 4 KiB with skills** (§5.2).
 
-### 6.6 元数据回填（让 `search` 在 server 挂掉时仍可用）
+### 6.6 Metadata backfill (keeping `search` usable when a server is down)
 
-- `mcp.json` 的 `tools` 就是缓存（来自 DB `manifest.tools_cache`）。
-- `list` 对 `tools` 为空的 server 触发一次 `tools/list`；成功且与缓存不同 ⇒
-  `MSG.MCP_TOOLS_CACHE` → agentd → `POST /api/internal/mcp/tools-cache` → portal 写
-  `manifest.tools_cache` + `tools_cache_at` → 下次物化生效。
-- 缓存**永不含 `hidden` 的工具**（物化时过滤，DB 保留原始缓存）。
-- 为什么不由管理台「测试连接」：**portal 绝不执行/连接第三方代码**（§10.1）。
+- `mcp.json`'s `tools` is the cache (from the DB `manifest.tools_cache`).
+- for a server whose `tools` is empty, `list` triggers one `tools/list`; on success and differing from the cache ⇒
+  `MSG.MCP_TOOLS_CACHE` → agentd → `POST /api/internal/mcp/tools-cache` → portal writes
+  `manifest.tools_cache` + `tools_cache_at` → takes effect at the next materialization.
+- the cache **never contains `hidden` tools** (filtered at materialization, the DB keeps the raw cache).
+- why not by the admin console's "test connection": **portal never executes/connects third-party code** (§10.1).
 
-### 6.7 结果处理
+### 6.7 Result handling
 
-- 拼接 `content[].type==='text'`；`image`/`resource` ⇒ `[image omitted]`。
-- **>20 KiB 掐中间**（头 12 KiB + 尾 8 KiB + `…N chars truncated…`），全文落
-  `/tmp/erix-mcp/<runId>-<rand>.txt`（容器内，不落用户项目），结果里给路径。
-- `tool_result` 额外带 `server` / `tool` 字段（便于 UI 显示来源）。
+- concatenate `content[].type==='text'`; `image`/`resource` ⇒ `[image omitted]`.
+- **>20 KiB: cut the middle** (head 12 KiB + tail 8 KiB + `…N chars truncated…`), the full text is written to
+  `/tmp/erix-mcp/<runId>-<rand>.txt` (inside the container, not into the user project), the path is given in the result.
+- `tool_result` additionally carries `server` / `tool` fields (so the UI can show the source).
 
 ### 6.8 收尾与进程组（审计必修 7）
 
