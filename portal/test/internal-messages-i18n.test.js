@@ -204,3 +204,33 @@ test('现状钉：内部通道不带任何语言信号 ⇒ 出中文（默认 lo
       'runner 不发 locale cookie / Accept-Language ⇒ 内部通道默认恒为中文（现状，非缺陷）');
   } finally { await s.close(); }
 });
+
+// ── 7. #1031 第 5 片：内部通道兜底 404 是**直写** errorBody（没有 Error 对象、不经 `pickMessage`）──
+// 前面 6 类都经 `throw new InternalError` ⇒ 出口有 `pickMessage`；`/api/internal/*` 未匹配子路径的
+// 两处兜底 404 却是 `sendJson(res, 404, errorBody('not_found', 'not found'))`，因此恒英文。
+// 语言口径与请求 catch 逐字一致（#845：内部面按属主 profile，先 normalizeUserLocale 归一，
+// 非法/未设才回退 `resolveRequestLocale`）——runner 两个语言头都不发，只有 profile 这条路走得通。
+test('#1031 第5片：内部通道未知子路径兜底 404 双语（cookie 腿 + 属主 profile 腿 + 脏值回退）', async () => {
+  const { pool, token } = seedClaimable();
+  const s = await startServer(pool);
+  try {
+    const req = { method: 'GET', p: '/api/internal/runs/run1/no-such-subpath', token, ct: null };
+    await twoLeg(s, req, {
+      code: 'not_found',
+      enMsg: 'not found',
+      zhMsg: '不存在',
+      keys: KEYSET_NO_DETAILS,
+    });
+
+    // 属主 profile 腿：不带任何语言头，把用户 locale 设成 en ⇒ 必须出英文（这是内部面唯一可达的英文路）。
+    pool.users[0].locale = 'en';
+    const byProfile = await hit(s.base, req);
+    assert.equal(byProfile.error.message, 'not found', '属主 locale=en 且零语言头 ⇒ 英文');
+
+    // 脏值腿：'zz' 不在白名单 ⇒ 归一为「未设」⇒ 落回 resolveRequestLocale（这里没头 ⇒ 默认中文）。
+    // 钉的是「直写点与 :1133 同一口径」：脏值不得当成「已设」把回退整个吃掉。
+    pool.users[0].locale = 'zz';
+    const dirty = await hit(s.base, req);
+    assert.equal(dirty.error.message, '不存在', '脏 locale 不得挡住请求头回退（与 catch 同口径）');
+  } finally { await s.close(); }
+});
