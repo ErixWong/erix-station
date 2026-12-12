@@ -84,40 +84,40 @@
 | Admin | `POST /api/admin/tls/inspect` | **Parse but do not persist** (#456 M2, §4.13-3a): `{certPem,keyPem?}` → certificate metadata + a `keyMatches` tri-state + the coverage determination + `warnings`. **zero side effects** (no disk/DB/audit writes, does not touch `tlsLive`, does not burn the upload quota); 120 times per hour per admin |
 | Admin | `POST /api/admin/tls/verify` | **verified against a real deployment** (#456, §4.13): connects to the default gateway's `TRAEFIK_ADMIN_PORT` + `servername=adminHost`, compares `fingerprint256` ⇒ `live`/`mismatch`/`unreachable`. 30 times per hour per admin |
 | Admin | `POST /api/admin/tls/rollback` | **roll back to the previous generation** (#456, §4.13). Restore from `certs/prev/` + rewrite `tls.yml` + the ledger (`kind='rollback'`) + the audit log; no prev ⇒ `404 tls_no_previous` |
-| 会话 | `GET /api/sessions` | 会话列表 |
-| 会话 | `POST /api/sessions` | 创建会话 |
-| 会话 | `GET /api/sessions/:id` | 会话详情（含消息历史 + `last_seq`） |
-| 会话 | `PATCH /api/sessions/:id` | 改标题 |
-| 会话 | `POST /api/sessions/:id/ai-title` | AI 改名（按需调一次 LLM 生成标题，§4.5a） |
-| 会话 | `GET /api/sessions/:id/coach` | 读进度教练态 CoachDTO（§4.5b） |
-| 会话 | `PUT /api/sessions/:id/coach` | 开/关教练、改间隔（§4.5c） |
-| 会话 | `POST /api/sessions/:id/coach/check` | 立即检查（忽略时间闸，其余闸全保留；§4.5d） |
-| 会话 | `DELETE /api/sessions/:id` | 归档会话 |
-| 对话 | `POST /api/sessions/:id/messages` | 发消息（创建 run） |
-| 对话 | `GET /api/sessions/:id/events` | **SSE 事件流**（§5） |
-| 对话 | `GET /api/sessions/:id/folded/:round` | 折叠段「查看原文」（§4.4b，#189；**#375 改口径**：有 `foldedRoundRange` 就从账本重建） |
-| 子 run | `GET /api/sessions/:id/delegates?runId=` | **子 run 名册**（§4.4c，delegation P2：读 FDE 家目录的名册文件，零 DDL） |
-| 子 run | `GET /api/sessions/:id/delegates/:childRunId?runId=&tail=` | **子 run 账本投影**（§4.4c，与主对话同形的只读消息流） |
-| 对话 | `GET /api/sessions/:id/events/history` | run_events 展示类事件历史（§4.4a，刷新后重建卡片/面板；另含两类**响应期合成项** `partial_output` §4.4a-1 / `run_termination` §4.4a-2） |
-| 对话 | `POST /api/sessions/:id/stop` | 停止当前 run |
-| 对话 | `GET /api/runs/:id` | run 详情（状态 / termination / usage / error） |
-| 端口 | `GET /api/projects/:id/ports` | **已退役 `410`**：端口事实的读取面是 FDE 级 `~/.erix/ports.json`（§4.7 / 规格 §8.2） |
-| 端口 | `GET /api/me/ports` | **本人预览端口列表**（#246 交付②，§4.7a：只列活行、含签票要的 `id`） |
-| 端口 | `GET /api/admin/fdes/:fdeName/ports` | **管理员列他人预览端口**（#246 交付②，§4.7a；读他人资源**必写审计**） |
-| 端口 | `POST /api/admin/fdes/:fdeName/ports/block` | **管理员改块 = 搬迁事务**（#246 交付②，§4.7a：同事务释放旧块 + 撤 grant + 插新块 + 入队两条派生链） |
-| 端口 | `GET /api/admin/preview-ports/usage` | **号池占用总览（只读）**（#256 交付①，§4.7a：哪几段被占 / 哪几段整段空闲 + `fde_names`，让改块先选空闲段；读他人资源必写审计） |
-| 端口 | `PATCH /api/ports/:id` | 改可见级别（exposure）——⚠ **未交付**（无路由，实测 `404`；口径已裁决：预览不对外分享，见 principles §3 / #250）|
-| 端口 | `POST /api/ports/:id/preview-ticket` | 签发一次性预览 ticket（§2.8） |
-| 端口 | `POST /api/me/ports/batch-tickets` | **一键放行整组：一次请求签 N 张预览票**（#247，§4.7a：上限 = 号池块大小、越界 `404`、审计逐张、零新错误码） |
-| 文件 | `POST /api/files/upload?cwd=&path=&name=[&overwrite=1]` | **入向通道：上传一个文件**（#472 片 B，§4.14：**请求体是原始字节，不是 multipart**；per-user 能力位 `file_upload_enabled` 在**收 body 之前**判 ⇒ 未授权 `403 upload_disabled`；流式落盘不读进内存；同名 `409 file_exists`，`overwrite=1` 才替换）|
-| 文件 | `GET /api/file?mode=json\|stream\|download` | 单文件预览（缺省 `json` 行为不变）；`stream` 带 Range/MIME/Disposition，`download` 附件（#366 P0，§4.11） |
-| 文件 | `GET /api/admin/preview-misses` | 415/413 预览未命中日聚合（#366 P1，§4.11；管理员） |
-| 审批 | `GET /api/approvals` | 待审批工具调用列表——⚠ **未交付**（无路由，实测 `404`；能力已裁决不交付，见 principles §3 / #249）|
-| 审批 | `POST /api/approvals/:id` | 审批决定——⚠ **未交付**（同上；internal 面 U10/U11 保留作协议留档）|
-| LLM 管理 | `GET /api/admin/llm/providers` | 供应商 + 模型列表（模型对象的两个名字见 §4.9） |
-| LLM 管理 | `POST /api/admin/llm/providers` | **新建 credential**（一个供应商 = 一条 LiteLLM credential）：`{(credential_name\|name), base_url?, api_key?, description?, credential_info?, credential_values?}` ⇒ **`201`** `{provider}`，响应里 `models` **恒为 `[]`**（§4.9-1）|
-| LLM 管理 | `PATCH /api/admin/llm/providers/:id` | **改 credential**：`{base_url?, credential_info?, credential_values?}`；⚠ **带 `enabled` 就 `400`**——credential **没有启停**语义（§4.9-1）|
-| LLM 管理 | `DELETE /api/admin/llm/providers/:id` | 删 credential ⇒ **`204` 无体**；它名下的模型一并消失（§4.9-1）|
+| Session | `GET /api/sessions` | the session list |
+| Session | `POST /api/sessions` | create a session |
+| Session | `GET /api/sessions/:id` | session detail (includes the message history + `last_seq`) |
+| Session | `PATCH /api/sessions/:id` | rename the title |
+| Session | `POST /api/sessions/:id/ai-title` | AI-generated rename (calls an LLM once on demand to generate the title, §4.5a) |
+| Session | `GET /api/sessions/:id/coach` | read the progress-coach state CoachDTO (§4.5b) |
+| Session | `PUT /api/sessions/:id/coach` | enable/disable the coach, change the interval (§4.5c) |
+| Session | `POST /api/sessions/:id/coach/check` | check now (the time gate is ignored; all other gates stay in force; §4.5d) |
+| Session | `DELETE /api/sessions/:id` | archive the session |
+| Conversation | `POST /api/sessions/:id/messages` | send a message (creates a run) |
+| Conversation | `GET /api/sessions/:id/events` | **the SSE event stream** (§5) |
+| Conversation | `GET /api/sessions/:id/folded/:round` | the folded segment's "view original" (§4.4b, #189; **#375 changes the rule**: when `foldedRoundRange` exists it is rebuilt from the ledger) |
+| Sub-run | `GET /api/sessions/:id/delegates?runId=` | **the sub-run roster** (§4.4c, delegation P2: reads the roster file in the FDE's home directory, zero DDL) |
+| Sub-run | `GET /api/sessions/:id/delegates/:childRunId?runId=&tail=` | **the sub-run ledger projection** (§4.4c, a read-only message stream shaped like the main conversation) |
+| Conversation | `GET /api/sessions/:id/events/history` | the history of the display-class run_events events (§4.4a, rebuilds the cards/panels after a refresh; also includes two kinds of **response-time synthesized items**: `partial_output` §4.4a-1 / `run_termination` §4.4a-2) |
+| Conversation | `POST /api/sessions/:id/stop` | stop the current run |
+| Conversation | `GET /api/runs/:id` | run detail (status / termination / usage / error) |
+| Port | `GET /api/projects/:id/ports` | **retired `410`**: the read surface for port facts is the FDE-level `~/.erix/ports.json` (§4.7 / spec §8.2) |
+| Port | `GET /api/me/ports` | **the own preview-port list** (#246 deliverable ②, §4.7a: lists only live rows, includes the `id` a ticket signing needs) |
+| Port | `GET /api/admin/fdes/:fdeName/ports` | **admin lists other people's preview ports** (#246 deliverable ②, §4.7a; reading someone else's resource **always writes the audit log**) |
+| Port | `POST /api/admin/fdes/:fdeName/ports/block` | **an admin changing a block = a relocation transaction** (#246 deliverable ②, §4.7a: in the same transaction release the old block + revoke the grant + insert the new block + enqueue the two derivation chains) |
+| Port | `GET /api/admin/preview-ports/usage` | **pool occupancy overview (read-only)** (#256 deliverable ①, §4.7a: which segments are occupied / which segments are free end to end + `fde_names`, so that changing a block picks a free segment first; reading someone else's resource must write the audit log) |
+| Port | `PATCH /api/ports/:id` | change the visibility level (exposure)——⚠ **not delivered** (no route, measured `404`; the ruling is settled: previews are not shared externally, see principles §3 / #250) |
+| Port | `POST /api/ports/:id/preview-ticket` | issue a one-time preview ticket (§2.8) |
+| Port | `POST /api/me/ports/batch-tickets` | **release a whole group in one click: N preview tickets signed by a single request** (#247, §4.7a: the cap = the pool block size, out of range `404`, the audit log is written per ticket, zero new error codes) |
+| File | `POST /api/files/upload?cwd=&path=&name=[&overwrite=1]` | **the inbound channel: upload a file** (#472 slice B, §4.14: **the request body is raw bytes, not multipart**; the per-user capability bit `file_upload_enabled` is checked **before the body is received** ⇒ unauthorized `403 upload_disabled`; streamed to disk without being read into memory; same name `409 file_exists`, replaced only with `overwrite=1`) |
+| File | `GET /api/file?mode=json\|stream\|download` | single-file preview (the default `json` behaviour is unchanged); `stream` carries Range/MIME/Disposition, `download` is an attachment (#366 P0, §4.11) |
+| File | `GET /api/admin/preview-misses` | daily aggregation of 415/413 preview misses (#366 P1, §4.11; admin) |
+| Approval | `GET /api/approvals` | the list of tool calls awaiting approval——⚠ **not delivered** (no route, measured `404`; the capability is ruled not to ship, see principles §3 / #249) |
+| Approval | `POST /api/approvals/:id` | the approval decision——⚠ **not delivered** (same as above; the internal surface U10/U11 is kept as an archived protocol) |
+| LLM admin | `GET /api/admin/llm/providers` | providers + model list (the two names of the model object are covered in §4.9) |
+| LLM admin | `POST /api/admin/llm/providers` | **create a credential** (one provider = one LiteLLM credential): `{(credential_name\|name), base_url?, api_key?, description?, credential_info?, credential_values?}` ⇒ **`201`** `{provider}`, `models` in the response is **always `[]`** (§4.9-1) |
+| LLM admin | `PATCH /api/admin/llm/providers/:id` | **change a credential**: `{base_url?, credential_info?, credential_values?}`; ⚠ **any `enabled` yields `400`**——credentials have **no enable/disable** semantics (§4.9-1) |
+| LLM admin | `DELETE /api/admin/llm/providers/:id` | delete a credential ⇒ **`204` with no body**; the models under it disappear with it (§4.9-1) |
 | LLM 管理 | `GET /api/admin/llm/models` | **模型目录全量**（唯一真相源 = LiteLLM 的 DB，本站只转发 + 投影）⇒ `{items:[…]}`，**无分页、无筛选参数**（§4.9-1）|
 | LLM 管理 | `POST /api/admin/llm/models/:id/block` | **停用模型**（本站唯一的启停入口）：无 body ⇒ `{model_id, enabled:false}`，转发上游 `POST /model/block`（§4.9-1）|
 | LLM 管理 | `POST /api/admin/llm/models/:id/unblock` | **启用模型**：无 body ⇒ `{model_id, enabled:true}`，转发上游 `POST /model/unblock`（§4.9-1）|
