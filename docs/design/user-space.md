@@ -56,33 +56,33 @@ The FDE-side files that the platform materializes (templates, `AGENTS.md`, `port
 
 > **Mounted into the portal container: yes**. portal is the only service that needs to write the user space (D-6), so only portal mounts `/srv/erix/users` (RW). `station-edge` (Traefik) and `station-db` do **not** mount the user space——Traefik only reads the dynamic configuration under its own `/docker/station-edge/` (600), and station-db only mounts its own pg data. This single-writer property, "only portal may write the user space", is isomorphic to "the only business writer into Postgres is portal" (D1').
 
-### 2.3 宿主目录布局（`/srv/erix/users/<fde>/`）
+### 2.3 Host directory layout (`/srv/erix/users/<fde>/`)
 
 ```
 /srv/erix/users/<fde>/
-├── home/                       # 容器 HOME 的内容（挂到 /home/<user>）
-│   ├── AGENTS.md               # 平台文件（**工位约定 + 平台约束的单一真相**：含预览访问要求链，§4.1.2）
-│   ├── .git-credentials        # 遗留/FDE 自配凭据（github 等自配 host 归它；平台托管行已迁 platform/，§4.1.1）
+├── home/                       # container HOME content (mounted to /home/<user>)
+│   ├── AGENTS.md               # platform file (**the single source of truth for workstation conventions + platform constraints**: includes the preview access requirement chain, §4.1.2)
+│   ├── .git-credentials        # legacy/FDE self-configured credentials (self-configured hosts such as github belong to it; the platform-managed line has been migrated to platform/, §4.1.1)
 │   ├── .config/
-│   │   ├── tea/config.yml      # Gitea CLI 凭据（按 git_hosts provider 投放，§4.1.1）
-│   │   ├── gh/hosts.yml        # GitHub CLI 凭据（同上）
-│   │   └── glab-cli/config.yml # GitLab CLI 凭据（同上）
+│   │   ├── tea/config.yml      # Gitea CLI credentials (provisioned by the git_hosts provider, §4.1.1)
+│   │   ├── gh/hosts.yml        # GitHub CLI credentials (same as above)
+│   │   └── glab-cli/config.yml # GitLab CLI credentials (same as above)
 │   ├── .erix/
-│   │   ├── config.json         # 平台文件（LLM 占位 key + endpoint + model slots）
-│   │   ├── mcp.json            # 平台文件（本期空骨架；MCP 本期不做）
-│   │   ├── manifest.json       # 平台文件（多文件一致性提交点，§5.3）
-│   │   ├── skills/             # FDE/agent 自管（平台不物化内容）
-│   │   └── todos/              # FDE/agent 自管（平台不物化内容）
-│   └── .cache/station/spool/   # 事件 spool（agentd/worker 写，平台不碰）
-├── platform/git/               # 平台托管 Git 凭据（#399；portal 独占写，ro bind 进容器 /run/erix/git）
-│   └── credentials             # credential-store 行格式；镜像 /etc/gitconfig 的 fill-only helper 读它
-├── projects/<project>/         # 仓库目录（agent clone 目标）
-│   ├── .gitignore              # 平台文件（忽略 .erix/ 等，§11）
+│   │   ├── config.json         # platform file (LLM placeholder key + endpoint + model slots)
+│   │   ├── mcp.json            # platform file (empty skeleton this iteration; MCP is not done this iteration)
+│   │   ├── manifest.json       # platform file (multi-file consistency commit point, §5.3)
+│   │   ├── skills/             # FDE/agent self-managed (the platform does not materialize its content)
+│   │   └── todos/              # FDE/agent self-managed (the platform does not materialize its content)
+│   └── .cache/station/spool/   # event spool (written by agentd/worker, the platform does not touch it)
+├── platform/git/               # platform-managed Git credentials (#399; portal has exclusive write, ro bind into the container /run/erix/git)
+│   └── credentials             # credential-store line format; the fill-only helper mirroring /etc/gitconfig reads it
+├── projects/<project>/         # repository directory (agent clone target)
+│   ├── .gitignore              # platform file (ignore .erix/ etc., §11)
 │   └── .erix/
-│       ├── ports.json          # 平台文件（该项目的端口派生视图）
-│       └── AGENTS.md           # 平台文件（该项目级约定，含 clone 指引，§11）
-├── worktrees/<project>-<runId>/# 历史遗留：D8 修订后 agentd 不再建 worktree（老用户空间里可能仍存在；平台不创建也不回收）
-└── cache/                      # 依赖缓存（pnpm store / npm / pip；FDE 自管）
+│       ├── ports.json          # platform file (the port-derived view for this project)
+│       └── AGENTS.md           # platform file (project-level conventions for this project, includes clone guidance, §11)
+├── worktrees/<project>-<runId>/# legacy: after the D8 revision agentd no longer creates worktrees (may still exist in old user spaces; the platform does not create or reclaim them)
+└── cache/                      # dependency cache (pnpm store / npm / pip; FDE self-managed)
 ```
 
 ### 2.4 FDE 容器挂载表（bind mount 源 → 目标）
