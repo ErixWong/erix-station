@@ -523,31 +523,31 @@ idle ──list/call needs metadata or a call──▶ starting ──handshake 
   - `resolveMcpServersForFde({pool, config, fde})`: only takes `published && enabled`, skips `hidden`
 - `portal/src/materializer.js`: `renderMcpJson(servers)` (§5.1) + `renderCapabilitiesJson` adds the `mcp` section (§5.2).
 
-### 7.2 API（`docs/api/portal.md` 新增 §4.18；错误信封沿用 `{error:{code,message,retryable,details}}`）
+### 7.2 API (adds the new §4.18 in `docs/api/portal.md`; the error envelope carries over `{error:{code,message,retryable,details}}`)
 
-**管理面**（`/api/admin/market/*`，仅管理台入口）：
+**Admin-facing side** (`/api/admin/market/*`, admin-console entry only):
 
-| 方法 | 路径 | 说明 |
+| Method | Path | Description |
 |---|---|---|
-| POST | `/api/admin/market/items` | `kind='mcp'` 不需要 bundle；字段面 §4 |
-| PUT | `/api/admin/market/items/:id` | 改 transport/args/slots ⇒ 必须 bump `version` |
-| GET | `/api/admin/market/items/:id/secrets` | `{item:{slots:[{name,kind,inject,required,has_value,updated_at,updated_by}]}}`（**永不含值**） |
-| PUT | `/api/admin/market/items/:id/secrets` | `{scope:'global'|'fde', fde_id?, values:{NAME:"…"|null}}`；`null` = 删除该值 |
+| POST | `/api/admin/market/items` | `kind='mcp'` needs no bundle; field surface §4 |
+| PUT | `/api/admin/market/items/:id` | changing transport/args/slots ⇒ must bump `version` |
+| GET | `/api/admin/market/items/:id/secrets` | `{item:{slots:[{name,kind,inject,required,has_value,updated_at,updated_by}]}}` (**never includes the value**) |
+| PUT | `/api/admin/market/items/:id/secrets` | `{scope:'global'|'fde', fde_id?, values:{NAME:"…"|null}}`; `null` = delete the value |
 
-**用户面**（`/api/market/*`）：
+**User-facing side** (`/api/market/*`):
 
-| 方法 | 路径 | 说明 |
+| Method | Path | Description |
 |---|---|---|
-| GET | `/api/market/items` | 每条带 `kind / reason / exposure / secrets_ready` |
-| POST | `/api/market/items/:slug/install` | `kind='mcp'` ⇒ 只写绑定（缺凭据允许安装，不可启用） |
-| POST | `/api/market/items/:slug/enabled` | 缺必填槽 ⇒ `409 capability_secret_missing`（`details.missing`） |
+| GET | `/api/market/items` | each item carries `kind / reason / exposure / secrets_ready` |
+| POST | `/api/market/items/:slug/install` | `kind='mcp'` ⇒ only writes the binding (installing is allowed without credentials, but it cannot be enabled) |
+| POST | `/api/market/items/:slug/enabled` | missing a required slot ⇒ `409 capability_secret_missing` (`details.missing`) |
 
-**内部通道**（`/api/internal/*`，**仅 agentd 调用**，per-container token）：
+**Internal channel** (`/api/internal/*`, **called by agentd only**, per-container token):
 
-| 方法 | 路径 | 说明 |
+| Method | Path | Description |
 |---|---|---|
-| GET | `/api/internal/mcp/servers` | `{servers:[…resolved…], missing:[{name,slots}]}`；含明文值；审计只记 server/slot 名 |
-| POST | `/api/internal/mcp/tools-cache` | `{slug, tools:[…]}` ⇒ 写 `manifest.tools_cache` |
+| GET | `/api/internal/mcp/servers` | `{servers:[…resolved…], missing:[{name,slots}]}`; includes the plaintext values; the audit records only the server/slot names |
+| POST | `/api/internal/mcp/tools-cache` | `{slug, tools:[…]}` ⇒ writes `manifest.tools_cache` |
 
 ### 7.3 错误码（新增）
 
