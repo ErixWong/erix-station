@@ -282,11 +282,15 @@ test('issue #1034 自助重设口令全链路（隔离栈真 e2e）', { timeout:
   // ---- 资源生命周期：cleanup 提到「第一个资源创建」之前，并用 try/finally 覆盖整段 setup（#7）----
   //   旧写法只在 t.after 里清理；mkdtemp / writeTraefikStatic / createSmtpSink 一旦在 t.after 注册之前抛错，
   //   临时目录 / sink 监听 / 容器就漏（t.after 根本没挂上）。现在从建目录那刻起就落在 try 内，finally 必清。
-  let stackUp = false;
+  // 评审返修（#1042 复审 nit）：**不靠 `stackUp` 决定要不要 down**。`compose up` 可能「容器已起来一半
+  //   但命令最终失败」——那时 `stackUp` 还是 false，而残留的容器/网络/卷是真会漏的。改为「尝试过 up
+  //   就无条件 down -v」（down 对不存在的栈是幂等 no-op，代价只有一次 docker 往返）。
+  //   同理 `sink.close()` 要 await：不 await 时监听口可能在进程退出前没释放，下一次跑撞 EADDRINUSE。
+  let upAttempted = false;
   let sink = null;
-  const cleanup = () => {
-    safe(() => sink?.close());
-    if (stackUp) safe(() => compose('down -v'));
+  const cleanup = async () => {
+    if (sink) await sink.close().catch(() => {});
+    if (upAttempted) safe(() => compose('down -v'));
     for (const k of ['userspaceRoot', 'dynamicRoot', 'staticRoot']) {
       if (S[k]) safe(() => fs.rmSync(S[k], { recursive: true, force: true }));
     }
@@ -314,13 +318,15 @@ test('issue #1034 自助重设口令全链路（隔离栈真 e2e）', { timeout:
       await sink.listen;
       assert.equal(sink.port, Number(SMTP_SINK_PORT), 'SMTP sink 应绑到 SMTP_SINK_PORT');
       // 放宽发送冷却/日限（键含 pwreset-ip:<ip>，否则同 IP 第 2 次 request 判 429）。
+      // ⚠ 置位必须在 up **之前**：`compose` 是 `execSync`（同步抛），若它在中途失败，
+      //   容器可能已经起来一半而这一行还没执行 ⇒ 残留就没人 down 了（复审 nit 的原话）。
+      upAttempted = true;
       compose('up -d --build', {
         MIGRATE_ON_START: '1',
         LLM_GATEWAY_HOST: `http://127.0.0.1:${LITELLM_HOST_PORT}`,
         EMAIL_CODE_RESEND_COOLDOWN_SECONDS: '0',
         EMAIL_CODE_MAX_RESENDS: '10000',
       });
-      stackUp = true;
       await waitFor(async () => {
         const r = await fetch(`${PORTAL}/healthz`).catch(() => null);
         return r && r.status === 200 ? true : null;

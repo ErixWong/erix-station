@@ -83,6 +83,12 @@ export function generateCode({ random } = {}) {
  *   * `password-reset-code-v1` 前缀 ⇒ 与将来可能复用同一 pepper 的其它用途做域分隔，避免跨用途摘要碰撞/重放。
  *
  * pepper 缺失 / 空串 ⇒ **抛错**（宁可炸，也不静默退化成无盐——那正是这条要修的洞）。
+ *
+ * ⚠ **这条防线的强度 = pepper 的强度，不是 HMAC 本身**（复审 nit 点名）：
+ *   dev 下 `SESSION_SIGNING_KEY` 有个**公开**的占位默认值（`erix-station-dev-signing-key-change-me`，
+ *   见 `config.js`），谁拿到 dev 库 + 这个公开默认值，就能照旧离线枚举——那种环境下 HMAC 不提供
+ *   任何额外防线。生产模式缺失/占位值会 fail-closed 拒绝启动（`config.js` 的 F14），所以**生产必须**
+ *   注入强随机值；这条保护成立的前提是「pepper 强随机且保密」，不是「用了 HMAC」。
  */
 export function hashCode(code, { userId, pepper } = {}) {
   if (typeof pepper !== 'string' || pepper === '') {
