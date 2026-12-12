@@ -182,48 +182,48 @@ the "local fallback" is written in the skill/client code (`context?.secrets?.X ?
 
 ---
 
-## 4. 配置槽、组合矩阵与准入
+## 4. The configuration slot, the combination matrix and admission
 
-### 4.1 声明校验（portal 侧，`validateMcpFields`）
+### 4.1 Declaration validation (portal side, `validateMcpFields`)
 
-| 字段 | 规则 | 拒绝码 |
+| Field | Rule | Reject code |
 |---|---|---|
-| `name` | `^[A-Z][A-Z0-9_]{0,63}$`，item 内唯一，不得命中保留名 | `capability_slot_invalid` |
-| `kind` | `config` \| `secret` | 同上 |
-| `inject` | 见 §4.2 矩阵 | 同上 |
-| `required` | 布尔 | 同上 |
-| `description` | 非空 | 同上 |
+| `name` | `^[A-Z][A-Z0-9_]{0,63}$`, unique within an item, must not hit a reserved name | `capability_slot_invalid` |
+| `kind` | `config` \| `secret` | Same as above |
+| `inject` | See the §4.2 matrix | Same as above |
+| `required` | Boolean | Same as above |
+| `description` | Non-empty | Same as above |
 
-**保留名**（两侧都判：portal 校验 + runner 注入前再判）：`PATH` `HOME` `NODE_OPTIONS` `LD_PRELOAD`
+**Reserved names** (checked on both sides: portal validation + re-checked before runner injection): `PATH` `HOME` `NODE_OPTIONS` `LD_PRELOAD`
 `LD_LIBRARY_PATH` `PYTHONPATH` `PYTHONSTARTUP` `HTTP_PROXY` `HTTPS_PROXY` `NO_PROXY` `ALL_PROXY`
-`NODE_EXTRA_CA_CERTS` `SSL_CERT_FILE`，以及 `ERIX_*` / `STATION_*` / `SKILL_*` / `MCP_*`。
+`NODE_EXTRA_CA_CERTS` `SSL_CERT_FILE`, and `ERIX_*` / `STATION_*` / `SKILL_*` / `MCP_*`.
 
-### 4.2 组合矩阵（v1 只约束了 `secret+context`，不够）
+### 4.2 The combination matrix (v1 only constrained `secret+context`, which is not enough)
 
-| 条目 kind | transport | 允许的 inject |
+| Entry kind | transport | Allowed inject |
 |---|---|---|
-| skill | — | `context`（**唯一**） |
-| mcp | `stdio` | `env`（**唯一**） |
-| mcp | `http` | `header`（**唯一**） |
+| skill | — | `context` (**only**) |
+| mcp | `stdio` | `env` (**only**) |
+| mcp | `http` | `header` (**only**) |
 
-`secret` 额外规则：不得 `context`。任何组合不在表内 ⇒ `400 capability_slot_invalid`（`details` 带
-`{transport, inject}`）。这样「stdio 却要 header」这种配置在发布期就被拒，不会拖到运行期才发现。
+`secret` extra rule: must not be `context`. Any combination not in the table ⇒ `400 capability_slot_invalid` (`details` carries
+`{transport, inject}). This way a configuration like "stdio yet header" is rejected at publish time, not dragged to runtime to be discovered.
 
-### 4.3 两个旋钮的可观察差异（v1 的死配置问题）
+### 4.3 The observable difference of the two knobs (v1's dead configuration problem)
 
-| exposure | 物化（`mcp.json`） | 工具面 | 上下文成本 |
+| exposure | Materialization (`mcp.json`) | Tool surface | Context cost |
 |---|---|---|---|
-| **`direct`** | 该 server 的每个工具**带完整 `inputSchema`**（单 server schema 总量 ≤ 64 KiB，超出降级为 deferred + warn） | **展开成独立工具** `mcp__<server>__<tool>`，模型可直接调（省一次 search 往返） | 每个工具 ≈200 token/轮，**计入 direct 预算 ≤8 个** |
-| **`deferred`**（默认） | 只带 `{name, description}`（**无 inputSchema**） | 只有网关工具；必须先 `search` 拿到 schema 再 `call` | 0（只有网关工具固定成本） |
-| **`hidden`** | **不物化**（server 与工具都不出现） | 不可达（`mcp_tool_hidden`） | 0 |
+| **`direct`** | Every tool of the server **carries the full `inputSchema`** (total schema size of a single server ≤ 64 KiB, exceeding it downgrades to deferred + warn) | **expanded into standalone tools** `mcp__<server>__<tool>`, the model can call directly (saves one search round-trip) | Each tool ≈200 tokens/turn, **counted toward the direct budget ≤8** |
+| **`deferred`** (default) | carries only `{name, description}` (**no inputSchema**) | only the gateway tool; must first `search` to get the schema then `call` | 0 (only the gateway tool's fixed cost) |
+| **`hidden`** | **not materialized** (neither the server nor the tools appear) | unreachable (`mcp_tool_hidden`) | 0 |
 
-`direct` 的工具名映射：`mcp__<server>__<tool>`（与 pi 内置 MCP 同构，便于日后迁移）；server 名与工具名里的
-非 `[a-zA-Z0-9_]` 字符替换为 `_`，冲突时该工具降级为 deferred（warn）。
+`direct` tool-name mapping: `mcp__<server>__<tool>` (isomorphic to pi's built-in MCP, to ease later migration); in the server name and tool name
+characters other than `[a-zA-Z0-9_]` are replaced with `_`; on conflict the tool is downgraded to deferred (warn).
 
-### 4.4 准入理由（MCP 必填）
+### 4.4 Admission rationale (required for MCP)
 
-`reason ∈ {stateful, tool_surface_gt_12, shared_quota, credential_boundary}`；缺失 ⇒
-`400 capability_reason_required`。理由进 DTO 与 UI。`skill` 带 reason ⇒ 忽略。
+`reason ∈ {stateful, tool_surface_gt_12, shared_quota, credential_boundary}`; missing ⇒
+`400 capability_reason_required`. The rationale goes into the DTO and the UI. A `skill` carrying a reason ⇒ ignored.
 
 ### 4.5 skill 包红色形状（本单同时补，`validateBundle` 硬拒）
 
