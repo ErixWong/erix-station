@@ -789,15 +789,15 @@ Relation to §3.1 / §7.2 (why one thing has two carriers, not a duplicated impl
 - the masking fallback follows §10.3: if the value has passed through the stderr tail it is replaced with `***<slot-name>` (criteria HA-4/EP-5 use a sentinel value to assert
   "response body / error body / auditing", all three places exclude it).
 
-### 14.4 审计事件（两条，都不带 args）
+### 14.4 the audit events (two, both do not carry args)
 
-| 事件 | 触发 | `details`（**全集**，不是「至少这些」） |
+| event | trigger | `details` (**the full set**, not "at least these") |
 | --- | --- | --- |
-| `capability_policy_denied` | 授权判据不过（`403`） | `{ fde, slug, tool, reason }` |
-| `internal.mcp_hub_call` | 走到上游（成功 `outcome:'ok'` / 失败 `outcome:'error'` + `code`） | `{ fde, slug, tool, outcome, durationMs }`（失败多一个 `code`） |
+| `capability_policy_denied` | the authorization criteria fail (`403`) | `{ fde, slug, tool, reason }` |
+| `internal.mcp_hub_call` | reaches upstream (success `outcome:'ok'` / failure `outcome:'error'` + `code`) | `{ fde, slug, tool, outcome, durationMs }` (failure adds one `code`) |
 
-- `target` 都是 `fde:<fde_name>`，`actor_id` 都是 `null`（内部通道没有「人」这个行动者）。
-- **为什么不带 `args`**：审计是长期留存面，而工具参数里装的是用户数据（可能是查询串、文件路径、
-  整段文本）。带 `args` 会让「谁在什么时候调了哪个工具」这条运维账变成第二份业务数据副本，
-  而它并没有被任何界面消费。同理 `internal.mcp_hub_call` **不带结果正文**。
-- 凭据值同样不可能从审计里读出来（值只在内存与子进程 env 里）。
+- `target` is always `fde:<fde_name>`, `actor_id` is always `null` (the internal channel has no "person" actor).
+- **why it does not carry `args`**: auditing is a long-term retention surface, and what the tool parameters carry is user data (possibly query strings, file paths,
+  whole blocks of text). Carrying `args` would turn the ops log "who called which tool at what time" into a second copy of business data,
+  and it is not consumed by any UI. Likewise `internal.mcp_hub_call` **does not carry the result body**.
+- the credential value likewise cannot be read out from auditing (the value exists only in memory and the child-process env).
