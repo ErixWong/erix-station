@@ -6,14 +6,14 @@
 > (`0001-idempotency-keys.sql`, portal.md §1.4 idempotency ledger); the naming/ordering/idempotency rules are for the migration runner
 > (`portal/src/migrate.js` reads it) and for later rounds to use.
 >
-> **baseline is frozen**: `docs/data/schema.sql` (`version='0000_baseline'`) must not be changed again since P1——
+> **baseline is frozen**: `docs/data/schema.sql` (`version='0000_baseline'`) must not be changed again since P1 — 
 > changing it makes the real `sha256` recorded by `00-init.sh`/runner mismatch, and the runner refuses to start outright (§3.2 guards against rewriting history).
 > **not even comments may be changed** (2026-11-30 measured: a comment-only change `41dff016` made all existing databases refuse to start against a new build, issue #977);
 > the gate = the test case in `portal/test/migrations.test.js` that pins the sha256.
 > new DDL is always written as a new-numbered migration file (this directory), and is **not** written back to the baseline; see the recovery path for a mismatch below.
 >
 > **applied migration files are likewise immutable (2026-10-08 measured and confirmed)**: the runner records a `sha256` for **every** applied migration
-> (`schema_migrations.checksum`); a mismatch means refusing to start——**not even comments may be changed**. So the correct way to do "add a sentence / fix a typo" is
+> (`schema_migrations.checksum`); a mismatch means refusing to start — **not even comments may be changed**. So the correct way to do "add a sentence / fix a typo" is
 > to write it into this document or a new migration, and **never edit historical migration files retroactively**; troubleshooting clues are written here too (see "troubleshooting" at the end).
 
 ### What to do when the baseline checksum mismatches (the recovery path, issue #977)
@@ -45,7 +45,7 @@ or the image version is newer/older than the database. The two cases are handled
 4. After a successful backfill, startup prints `[migrate] baseline checksum recorded (sha256:…)`; compare this hash line with
    the constant in that gate in `npm test` once; the two sides must match.
 
-> Why can't we "let the runner rewrite automatically on a mismatch": that way no one could discover that the frozen artifact had been changed——
+> Why can't we "let the runner rewrite automatically on a mismatch": that way no one could discover that the frozen artifact had been changed — 
 > The whole point of the checksum is to **stop**. The sentinel path is a deliberately left-in manual opening, not automatic healing.
 
 ## Directory responsibilities
@@ -70,7 +70,7 @@ or the image version is newer/older than the database. The two cases are handled
   and stay idempotent (`IF NOT EXISTS` / `ADD COLUMN IF NOT EXISTS`, etc.), see deploy-contract §3.2.
 - **applied migrations must not be modified again**: the runner records each migration file's `sha256`; a change means a mismatch and refusal to start.
   Migrations not yet released (not yet in any deployed database) may be iterated on within the same PR, but after release only new numbers may be appended.
-- Tables/sequences newly created inside a migration automatically get `station_portal`'s minimal DML grants——the baseline already sets
+- Tables/sequences newly created inside a migration automatically get `station_portal`'s minimal DML grants — the baseline already sets
   `ALTER DEFAULT PRIVILEGES FOR ROLE station_platform` (schema.sql §10), so there is no need to repeat `GRANT` in migrations.
 
 ## The image and execution
@@ -82,21 +82,21 @@ or the image version is newer/older than the database. The two cases are handled
 - Current state (**the paragraph below only goes up to 0026, it is a reading from 2026-11-06**; for 0027–0034 see the "incremental migration inventory" section below): the incremental migrations already include
   `0001-idempotency-keys.sql` (the idempotency ledger for write operations) through
   `0026-login-email-codes.sql` (**#449 the second login factor "email verification code"**: `login_email_codes` one row per code +
-  `mail_settings` the single-row email-channel configuration——SMTP parameters are stored in the DB and the passphrase is plaintext, in the same terms as `git_hosts.admin_key`;
+  `mail_settings` the single-row email-channel configuration — SMTP parameters are stored in the DB and the passphrase is plaintext, in the same terms as `git_hosts.admin_key`;
   the `docs/data/schema.sql` frozen baseline is unchanged by a single byte, static assertions see `portal/test/migrations.test.js`) through
   `0021-user-must-change-password.sql` (**#255 force a password change on first login**: adds to `users`
-  **`must_change_password boolean NOT NULL DEFAULT false`** ——a single `ADD COLUMN IF NOT EXISTS` (replayable as a whole,
+  **`must_change_password boolean NOT NULL DEFAULT false`**  — a single `ADD COLUMN IF NOT EXISTS` (replayable as a whole,
   the second pass is a zero-DDL no-op; PG 11+ does not rewrite the table for a constant DEFAULT), followed by two **read-only** DO blocks: one that, when the column is missing / not
   NOT NULL / the default is not false, `RAISE`s on the spot (the default is a contract: `cli.js bootstrap-admin` and existing rows both rely on it staying
   `false`; if it drifts, the dev/CI bootstrap account is locked into the change-password screen), the other prints "total N rows / of which true M rows" as replay evidence.
   **existing rows are not backfilled** (`DEFAULT false`): this ticket only treats "people whose password gets set on their behalf from now on"; setting true once would have every deployed environment
   lock everyone the moment it upgrades (the front-end UI is not in this ticket, and once locked there is no way out). Static assertions see `portal/test/migrations.test.js`.
-  The one before it, `0020-preview-grant-revoke-repair.sql` (**#252: clear the preview-credential residue still `active` on released allocations**——
+  The one before it, `0020-preview-grant-revoke-repair.sql` (**#252: clear the preview-credential residue still `active` on released allocations** — 
   a pure data repair, **zero DDL** (the baseline's frozen artifact is untouched by a single byte); the predicate is same-source as the code, **revokes only `state='active'`**,
   `used` rows are **kept as-is** in #252's terms (stuffing used into `revoked` would hit the two-way CHECK `(state='used') = (used_at IS NOT NULL)`
   i.e. the `preview_grants_check3` on the real machine; clearing `used_at` in passing would tamper with history); replayable as a whole (a leading NOTICE prints the number of rows to fix,
   the second pass must be 0, and a trailing DO guard catches "the predicate was narrowed"); for real-database replay evidence see `DELIVERY.md`).
-  The one before it, `0019-preview-port-pool.sql` (**#246 delivery ①: the global preview-port number pool `22000–29999` with block allocation**——the four statements'
+  The one before it, `0019-preview-port-pool.sql` (**#246 delivery ①: the global preview-port number pool `22000–29999` with block allocation** — the four statements'
   **order must not be swapped**: ⓪ by name `DROP CONSTRAINT IF EXISTS port_allocations_port_check` → ① reorder the existing **live rows**
   into the number pool (ordered by `fde_name`, one aligned block of 10 per person; the port segment of `hostname`/`url` is rewritten in the **same transaction**, the base domain is derived from the old
   hostname, **no hardcoded umbrella domain**; live rows that overflow and do not fit are set to `released`; `released` rows are never touched⇒ historical numbers are kept)
@@ -110,14 +110,14 @@ or the image version is newer/older than the database. The two cases are handled
   the `docs/data/schema.sql` frozen baseline is **unchanged by a single byte** (§8.7/§8.8); static assertions see `portal/test/migrations.test.js`.
   The one before it, `0018-port-allocations-scope-fde.sql` (#240 account-opening pre-allocation of 10 FDE-level preview domains: for `port_allocations.scope`
   the CHECK is loosened from `('project','run')` to `('project','run','fde')`, replayable by DROP→ADD by name; **only this one
-  CHECK is changed**——`CHECK ((scope='run') = (run_id IS NOT NULL))` is kept as-is (rows with `scope='fde'` always have `run_id` NULL),
+  CHECK is changed** — `CHECK ((scope='run') = (run_id IS NOT NULL))` is kept as-is (rows with `scope='fde'` always have `run_id` NULL),
   and **no new index is created** (idempotency relies on the partial unique index the baseline already has, `port_allocations_live_port_key (fde_id, port)
   WHERE state <> 'released'`, and the write side's `ON CONFLICT` must carry that predicate in order to infer the conflict target; after #246 it **coexists** with the new global index); the one before that,
   `0017-port-allocations-hostname-check.sql` is the DB backstop CHECK for #202 preview-domain hostnames (a whole-domain regex
   with each label ≤63 plus a total length ≤253, NOT VALID; the convergence action for existing rows is in the migration's header comment); the one before that, `0016-transcript-append-seq.sql`
   is for keeping order within the same transcript round: adds `append_seq` + a deterministic backfill of existing rows ordered by `created_at, id` + a partial index).
   **P1 compose sets
-  `MIGRATE_ON_START: "1"` explicitly**——on the single-instance platform, bringing the stack up backfills the increments automatically, so there is no need for a manual re-run (deploy-contract §3.1);
+  `MIGRATE_ON_START: "1"` explicitly** — on the single-instance platform, bringing the stack up backfills the increments automatically, so there is no need for a manual re-run (deploy-contract §3.1);
   a multi-instance deployment must set it to `0` and run the migrations externally.
 
 > Migration identity = `station_platform` (DDL, the table owner); runtime identity = `station_portal` (minimal DML).
@@ -139,12 +139,12 @@ or the image version is newer/older than the database. The two cases are handled
 | `0033-delta-events-not-persisted.sql` | clears the historical rows of `assistant_delta` / `reasoning_delta` / `tool_call_delta` (**shape M: pure cleanup, zero DDL**, batched with `FOR UPDATE SKIP LOCKED`) | #502 |
 | `0034-prune-stale-run-checkpoints.sql` | clears the two kinds of snapshots in the snapshot table (the whole table has since been dropped by `0041`) that are **never read again**: (a) run-scoped ones whose run is already terminal, (b) session-scoped ones whose session is archived or has seen no activity for 14 days; **pure cleanup, zero DDL**, batched by `ctid` + `FOR UPDATE SKIP LOCKED`, keeping only one row per key for active sessions | the leftover ledger of #502 (ticket 261114-03, PR #509) |
 | `0041-retire-run-checkpoints.sql` | **drops the table**: `SET LOCAL lock_timeout = '5s';` + one `DROP TABLE IF EXISTS <snapshot table>;` (the verbatim shape is in the file and in `portal/test/migrations.test.js`) (erix-agent 0.33.0 turned the whole run snapshot vertical slice into dead code; before dropping, the real check found 17 rows / 565,248 B, `max(updated_at)` = 2026-11-11, the FK is on the child side, zero view/trigger dependencies). **No `CASCADE`, no `VACUUM`, no hand-written `BEGIN/COMMIT`** (the shape is pinned by `portal/test/migrations.test.js`, and the real drop is verified on a fresh database by `portal/test/migrate-fresh-db.test.js`) | #640 |
-| `0036-upload-settings.sql` | creates the `upload_settings` single-row table (`max_file_bytes bigint`)——moves the single-file upload limit from "startup env + rebuild the container" into the admin console, **read fresh on each upload** ⇒ a change takes effect immediately. `FILE_UPLOAD_MAX_BYTES` is downgraded to a fallback value. **The product range 1 MiB–1 GiB is deliberately not written into a DB CHECK** (the reason is in the file's header comment: with a CHECK written, the criterion "invalid DB value ⇒ fall back to env" can no longer be reached on a real machine)| #485 slice A (ticket fix-261116-04) |
-| `0046-runtime-settings.sql` | creates the `runtime_settings` key-value table (`key text PK` + `value jsonb` + `updated_at` + `updated_by`)——**the base of #677 P1**: moves "configuration has only one source of truth, env" to "DB > env > default"; P1 **does not migrate a single real knob** (`RUNTIME_SETTING_REGISTRY` is an empty object; migrating them batch by batch is P3). Why key-value rather than a single-row multi-column table like 0026/0036: in P3 each added knob takes only one `INSERT` instead of one DDL. The key shape is written as a DB CHECK, the value range is **deliberately not written** (same layering as 0036: once a CHECK is written, the criterion "invalid DB value ⇒ the read side falls back to env" can no longer be reached on a real machine). Read/write side `portal/src/runtime-settings.js` (six hard criteria follow `upload-settings.js`), wiring in `serve()` of `cli.js` (after `migrate()`, before `createServer`, and all `start*Loop` share one config); criteria `portal/test/runtime-settings.test.js` RS-1..RS-11 | #677 P1 (ticket feat-261119-01) |
-| `0048-users-locale.sql` | `users.locale VARCHAR(8)` (**nullable**): an account-level language preference——the preference used to live only in the browser (#804), switching devices or clearing site data forced re-choosing it, and this column is **the cross-device source of truth** (on next login the login response carries it back and the front-end feeds it into the cookie). `NULL` = "not set" = **follow the browser** (no `'auto'` sentinel is introduced, otherwise "explicitly chose Chinese" and "not set" could not be told apart); only `zh-CN`/`en` are accepted. **The value range is deliberately not written as a DB CHECK** (same layering as 0036/0046: once written into a CHECK, the criterion "invalid DB value ⇒ fall back to the browser" can no longer be reached on a real machine), normalization is left to the write-side whitelist (`db.js#normalizeUserLocale`: `en-US`/`en-GB`→`en`, `zh`/`zh-Hans`/`zh_CN`→`zh-CN`, empty string→`null`). Read/write side `PATCH /api/me/locale` + admin console `PATCH /api/admin/users/:id`; the server **does not query the database to decide the language** (the cookie already carries the account's value; querying the database would only add one round trip before login, when it is of no use); criteria `portal/test/user-locale.test.js` | #828 P1 (ticket feat-261126-09) |
+| `0036-upload-settings.sql` | creates the `upload_settings` single-row table (`max_file_bytes bigint`) — moves the single-file upload limit from "startup env + rebuild the container" into the admin console, **read fresh on each upload** ⇒ a change takes effect immediately. `FILE_UPLOAD_MAX_BYTES` is downgraded to a fallback value. **The product range 1 MiB–1 GiB is deliberately not written into a DB CHECK** (the reason is in the file's header comment: with a CHECK written, the criterion "invalid DB value ⇒ fall back to env" can no longer be reached on a real machine)| #485 slice A (ticket fix-261116-04) |
+| `0046-runtime-settings.sql` | creates the `runtime_settings` key-value table (`key text PK` + `value jsonb` + `updated_at` + `updated_by`) — **the base of #677 P1**: moves "configuration has only one source of truth, env" to "DB > env > default"; P1 **does not migrate a single real knob** (`RUNTIME_SETTING_REGISTRY` is an empty object; migrating them batch by batch is P3). Why key-value rather than a single-row multi-column table like 0026/0036: in P3 each added knob takes only one `INSERT` instead of one DDL. The key shape is written as a DB CHECK, the value range is **deliberately not written** (same layering as 0036: once a CHECK is written, the criterion "invalid DB value ⇒ the read side falls back to env" can no longer be reached on a real machine). Read/write side `portal/src/runtime-settings.js` (six hard criteria follow `upload-settings.js`), wiring in `serve()` of `cli.js` (after `migrate()`, before `createServer`, and all `start*Loop` share one config); criteria `portal/test/runtime-settings.test.js` RS-1..RS-11 | #677 P1 (ticket feat-261119-01) |
+| `0048-users-locale.sql` | `users.locale VARCHAR(8)` (**nullable**): an account-level language preference — the preference used to live only in the browser (#804), switching devices or clearing site data forced re-choosing it, and this column is **the cross-device source of truth** (on next login the login response carries it back and the front-end feeds it into the cookie). `NULL` = "not set" = **follow the browser** (no `'auto'` sentinel is introduced, otherwise "explicitly chose Chinese" and "not set" could not be told apart); only `zh-CN`/`en` are accepted. **The value range is deliberately not written as a DB CHECK** (same layering as 0036/0046: once written into a CHECK, the criterion "invalid DB value ⇒ fall back to the browser" can no longer be reached on a real machine), normalization is left to the write-side whitelist (`db.js#normalizeUserLocale`: `en-US`/`en-GB`→`en`, `zh`/`zh-Hans`/`zh_CN`→`zh-CN`, empty string→`null`). Read/write side `PATCH /api/me/locale` + admin console `PATCH /api/admin/users/:id`; the server **does not query the database to decide the language** (the cookie already carries the account's value; querying the database would only add one round trip before login, when it is of no use); criteria `portal/test/user-locale.test.js` | #828 P1 (ticket feat-261126-09) |
 
-⚠ `0033` has a **deployment order** requirement, see the next section——it is not as light as "just another DELETE".
-⚠ `0034` has the same ailment: **even once the migration has finished clearing, the disk does not shrink on its own**——it only clears rows (measured on dev, after clearing 70/87 rows
+⚠ `0033` has a **deployment order** requirement, see the next section — it is not as light as "just another DELETE".
+⚠ `0034` has the same ailment: **even once the migration has finished clearing, the disk does not shrink on its own** — it only clears rows (measured on dev, after clearing 70/87 rows
 `pg_total_relation_size` moved only from 4,644,864 B to 4,628,480 B, −0.35%); to reclaim the disk one must run manually after the deployment
 **`VACUUM (FULL, ANALYZE) <snapshot table>;`** (it cannot be written into a migration file: `VACUUM` does not run inside a transaction block, same as the `0033` entry below;
 ⚠ that table has since been dropped by `0041` ⇒ this operational action is **history** from then on; now only `VACUUM (FULL, ANALYZE) run_events;` is needed,
@@ -168,7 +168,7 @@ measured **4.64 MB → 565 KB** (565,248 B, −87.8%, `VACUUM FULL` took 0.179 s
 ## The migration identity: incremental migrations **must** be executed by the platform database role (issue #280)
 
 **Terms**: the connection that runs `deploy/migrations/*` must be **the platform database role** (`PLATFORM_DB_USER` in `deploy/.env`,
-defaulting to `station_platform`)——that is, the user of `MIGRATE_DATABASE_URL`. The path that only sets `DATABASE_URL` is covered below.
+defaulting to `station_platform`) — that is, the user of `MIGRATE_DATABASE_URL`. The path that only sets `DATABASE_URL` is covered below.
 
 **Why** (not fastidiousness, a hard PG constraint):
 - the DO block at `docs/data/bootstrap.sql:50-62` **normalizes the owner of the tables and sequences under `public` to the platform database role**
@@ -184,13 +184,13 @@ defaulting to `station_platform`)——that is, the user of `MIGRATE_DATABASE_UR
 the compose path explicitly sets `MIGRATE_DATABASE_URL=station_platform` (`deploy/docker-compose.yml:149`), so it is not triggered.
 
 **The runner's handling (since issue #280, `portal/src/migrate.js`)**:
-- Landing point: `SET ROLE` is issued **after** `applyBootstrap` and **before** the incremental migration loop. It must come after bootstrap——
+- Landing point: `SET ROLE` is issued **after** `applyBootstrap` and **before** the incremental migration loop. It must come after bootstrap — 
   `bootstrap.sql` needs `CREATE ROLE`/`ALTER ROLE`/`GRANT` (a non-superuser cannot run it, measured 42501), and "who is the owner" is itself decided by it.
 - the target role is **not hardcoded**, resolution order: explicit `opts.platformRole` / `PLATFORM_DB_USER` (named by configuration)
   > the user of `MIGRATE_DATABASE_URL` (falling back to `DATABASE_URL`) > **the table owner measured in the database** (the
   `tableowner` of `schema_migrations`, or the most frequent one under `public` when it cannot be measured). The third tier is the key for the disaster-recovery path: when only `DATABASE_URL` is set,
   the connection-string user is the superuser (= the current role, which is the same as naming no one), and PG's constraint literally reads "same owner as the table".
-- **the current role already being the target role ⇒ a no-op with no side effects** (not a single `SET ROLE` is issued)——that is what the compose path looks like, it does not fall back.
+- **the current role already being the target role ⇒ a no-op with no side effects** (not a single `SET ROLE` is issued) — that is what the compose path looks like, it does not fall back.
 - **`SET ROLE` refused ⇒ fail fast**, reporting an actionable error (naming `MIGRATE_DATABASE_URL` and the two roles),
   **not silently skipped** (silence = the trap is still there), and it does not leave people to read PG's internal error inside 0016.
 - both the **loop end and exception paths** issue `RESET ROLE`: pg reuses connections, and a leftover `SET ROLE` would also change the owner semantics of
@@ -199,7 +199,7 @@ the compose path explicitly sets `MIGRATE_DATABASE_URL=station_platform` (`deplo
   INSERT/UPDATE on that table (which holds once bootstrap normalizes the owner; for the real-database assertions see `migrate-fresh-db.test.js`).
 
 **Why it was not fixed earlier**: moving the owner sync **before** or **after** the migration saves nothing either (0016 blows up inside the loop, the sync cannot run,
-measured and rejected). Also **the file content of `0016-*.sql` cannot be changed**——the runner compares the checksum by sha256, changing bytes = every existing database refuses to start.
+measured and rejected). Also **the file content of `0016-*.sql` cannot be changed** — the runner compares the checksum by sha256, changing bytes = every existing database refuses to start.
 if more grants are needed, **add** a numbered migration (and sync the numbering assertions in `portal/test/migrations.test.js`); the baseline `schema.sql` is not touched.
 
 **Testing terms**: for this real order (empty database → baseline → bootstrap → all incrementals, and deliberately run as a non-owner role) the only
@@ -209,7 +209,7 @@ real-database coverage is `portal/test/migrate-fresh-db.test.js`; when `TEST_DAT
 
 `schema_migrations.checksum` stores **the sha256 of each applied migration file** (`portal/src/migrate.js` compares file by file),
 a mismatch is `checksum mismatch` ⇒ **every existing database refuses to start** (see that entry under "troubleshooting" below). So the two items below **can only be written in this document**,
-**cannot be edited retroactively into the header comments of the migration files** —— changing one character equals changing the checksum:
+**cannot be edited retroactively into the header comments of the migration files**  —  changing one character equals changing the checksum:
 
 - **The sentence "lets the concurrent write side wait at most the time of one batch" in the header comment of `0033` is wrong** (lines 43-45 of the original, the bytes are frozen). The fact is:
   the runner executes the migration inside a **single transaction** (the convention "this file does not write BEGIN/COMMIT itself, the runner is responsible", see "Per-file conventions" above),
@@ -220,25 +220,25 @@ a mismatch is `checksum mismatch` ⇒ **every existing database refuses to start
   , this file only guarantees the replayability of "second pass 0 rows".
 - **The 14-day predicate of `0034` does not exclude "sessions that still have live runs under them"**. The predicate of branch (b) is
   `rc.updated_at < v_cutoff AND transcript_key::uuid IN (SELECT id FROM chat_sessions WHERE status <> 'active' OR updated_at < now() - interval '14 days')`
-  —— the criteria are all on the timestamps of the **sessions**, `runs.status` is not looked at even once. A live check on the dev real database measured **0 rows affected**, so today it is not a defect;
+   —  the criteria are all on the timestamps of the **sessions**, `runs.status` is not looked at even once. A live check on the dev real database measured **0 rows affected**, so today it is not a defect;
   but if in the future a "session untouched for 14 days that still has `queued`/`running` runs hanging under it" appears, that branch will clear it away together with that snapshot.
   **the worst-case impact has an upper bound**: that run loses the snapshot fallback = the optional capability of crash relay (the session body is still
   `transcript_rounds`, visible after a refresh, the body is not lost). ⇒ **a future cleanup migration should add this exclusion** (new number, do not change `0034`).
 
-**The same red line also exists elsewhere** (not new in this section): "the file content of `0016-*.sql` cannot be changed —— the runner compares the checksum by sha256,
+**The same red line also exists elsewhere** (not new in this section): "the file content of `0016-*.sql` cannot be changed  —  the runner compares the checksum by sha256,
 changing bytes = every existing database refuses to start" is written at the end of the "migration identity" section below. This section only **explicitly extends the same yardstick to `0033`/`0034`**,
 because these two files are the most recently written ones and are the easiest for someone to treat as "just comments, tweak them in passing".
 
 ## Troubleshooting
 
 - **`sequence must have same owner as table it is linked to` (`routine=process_owned_by`, typically in 0016)**:
-  the migration identity is wrong —— the connection role is not the table owner (see the "migration identity" section above). First look in the logs for whether there is
+  the migration identity is wrong  —  the connection role is not the table owner (see the "migration identity" section above). First look in the logs for whether there is
   `[migrate] SET ROLE <platform role>`: absent ⇒ the target role resolved to the current role (the owner measured in the database is that very role);
   present `[migrate] 迁移身份切换失败`, meaning the migration identity switch failed, ⇒ point `MIGRATE_DATABASE_URL` at the platform database role as that message tells you to.
   do **not** go and change the contents of `0016-*.sql` (checksum frozen, every existing database would refuse to start).
 - **`[migrate] 迁移身份切换失败：当前连接角色 X 无法 SET ROLE 到平台库角色 Y`**, that is, the current connection role X cannot SET ROLE to the platform database role Y: change `MIGRATE_DATABASE_URL`
   to point at Y (`PLATFORM_DB_USER` in `deploy/.env`), or make X a member of Y. Do **not** read it as a data problem.
 - **`column "claim_token" does not exist` (or other baseline columns missing)**: this means the target database's **tables were not created by 0001**
-  (typically: a hand-built database / a mismatched dump was imported). The runner does not self-heal —— please **rebuild the database** and re-run the migrations, do not work around it by changing migration files.
+  (typically: a hand-built database / a mismatched dump was imported). The runner does not self-heal  —  please **rebuild the database** and re-run the migrations, do not work around it by changing migration files.
 - **`checksum mismatch` / the runner refuses to start**: someone has changed an applied migration or the baseline. Restoring the original file contents from `git log` is enough,
   do **not** delete `schema_migrations` rows to "replay" (that would skip DDL, leaving a half-finished schema).
