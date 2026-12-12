@@ -272,54 +272,54 @@ Own chain `STATION-DOCKER-USER` (tightening forwarding/publish, pulled into DOCK
 
 > **Relaxed in WP2b (the Docker APIs portal can actually use through socket-proxy)**: under `POST=1` all methods inside the two categories `CONTAINERS=1`/`NETWORKS=1` are allowed——`/_ping`, `/version`, `/containers/json`, `/containers/create`, `/containers/{id}/json`, `/containers/{id}/start|stop`, `DELETE /containers/{id}`, `/networks`, `/networks/create`, `/networks/{id}`, `DELETE /networks/{id}`. **The real path-level minimum surface falls back on the portal-side code-layer allowlist** (see "implementation deviation" below).
 
-### 5.1 ✅ 自研 admission proxy 实现了契约的路径级+参数级白名单
+### 5.1 ✅ the in-house admission proxy implements the contract's path-level + parameter-level allowlist
 
-> **已替换 tecnativa/docker-socket-proxy**：自研零依赖 Node admission proxy（`deploy/fde-proxy/server.js`，compose 服务 `station-docker-proxy`）落地 §5 的「路径级最小面」意图——**方法+路径白名单（12 条契约路径）+ POST /containers/create 参数级策略校验**，不再依赖「socket-proxy 类别级 + portal 代码层」的软边界。
+> **Replaced tecnativa/docker-socket-proxy**: the in-house zero-dependency Node admission proxy (`deploy/fde-proxy/server.js`, compose service `station-docker-proxy`) lands the "path-level minimum surface" intent of §5——**method+path allowlist (12 contract paths) + POST /containers/create parameter-level policy validation**, no longer depending on the soft boundary of "socket-proxy category level + portal code layer".
 
-（历史记录，供上下文：）对 `tecnativa/docker-socket-proxy:v0.5.0` 的 haproxy 模板实测确认：
+(historical record, for context:) measured confirmation against the haproxy template of `tecnativa/docker-socket-proxy:v0.5.0`:
 
-- **`POST` 是一个全局方法门**：模板首行 `http-request deny unless METH_GET \|\| { env(POST) -m bool }`——`POST=1` 放行**所有**非 GET 方法，**没有**「按 endpoint 类别/路径区分 POST」的粒度，因此无法在该镜像上用 env 表达路径级 POST 白名单。
+- **`POST` is a global method gate**: the first line of the template is `http-request deny unless METH_GET \|\| { env(POST) -m bool }`——`POST=1` allows **all** non-GET methods, with **no** granularity for "distinguishing POST by endpoint category/path", so a path-level POST allowlist cannot be expressed with env on that image.
 
-**自研 proxy 落地（真正安全边界）**：
+**What the in-house proxy lands (the real security boundary)**:
 
-- **路径白名单（12 条）**：`GET /_ping`、`GET /version`、`GET /containers/json`、`POST /containers/create`、`GET /containers/{name}/json`、`POST /containers/{name}/start|stop`、`DELETE /containers/{name}`、`GET /networks`、`POST /networks/create`、`GET /networks/{name}`、`DELETE /networks/{name}`；其余路径一律 403。
-- **create 参数级校验（§5 B6，在 proxy 内强制）**：拒绝 `Privileged` / `PidMode=host` / `NetworkMode=host`；`PortBindings` 必须空；`CapDrop` 必须含 `ALL`；`SecurityOpt` 必须含 `no-new-privileges`；binds source 必须在 `USERSPACE_ROOT` 之下且不含 `docker.sock`；`Image` 必须匹配 `IMAGE_ALLOWLIST` 前缀（env 可配）。不合规 → 403 + 理由。
-- **运行身份**：`user: "0:1000"`——uid 0（root）以 owner 权限读写 `docker.sock`（宿主 `root:docker` 660）；gid 1000（erix 组）以 group 权限穿越 `0770` 用户空间目录（user-space §6.2：口径就是 `0770`，无 setgid；issue #273）。`cap_drop: ALL` 下 root **无 `DAC_OVERRIDE`**，必须靠组权限才能 `realpath` 校验 bind source（防 symlink 逃逸），否则 `0770` 目录（other=---）会 `EACCES` 导致 bind 校验误判「not resolvable」。
-- **其余放行路径原样转发（含流式）**。
+- **Path allowlist (12 entries)**: `GET /_ping`, `GET /version`, `GET /containers/json`, `POST /containers/create`, `GET /containers/{name}/json`, `POST /containers/{name}/start|stop`, `DELETE /containers/{name}`, `GET /networks`, `POST /networks/create`, `GET /networks/{name}`, `DELETE /networks/{name}`; all other paths get 403.
+- **create parameter-level validation (§5 B6, enforced inside the proxy)**: rejects `Privileged` / `PidMode=host` / `NetworkMode=host`; `PortBindings` must be empty; `CapDrop` must contain `ALL`; `SecurityOpt` must contain `no-new-privileges`; the binds source must be under `USERSPACE_ROOT` and must not contain `docker.sock`; `Image` must match an `IMAGE_ALLOWLIST` prefix (configurable via env). Non-compliant → 403 + reason.
+- **Runtime identity**: `user: "0:1000"`——uid 0 (root) reads and writes `docker.sock` with owner permissions (host `root:docker` 660); gid 1000 (erix group) traverses the `0770` user-space directories with group permissions (user-space §6.2: the criterion is exactly `0770`, no setgid; issue #273). Under `cap_drop: ALL` root has **no `DAC_OVERRIDE`**, so group permissions are what make `realpath` validation of the bind source possible (prevents symlink escape); otherwise the `0770` directories (other=---) return `EACCES` and bind validation misjudges it as "not resolvable".
+- **Remaining allowed paths are forwarded as-is (including streaming)**.
 
-**白名单理由（每项都对应 portal 实际所需的最小面）**：
+**Allowlist rationale (each item corresponds to the minimum surface portal actually needs)**:
 
-- `CONTAINERS`：FDE 容器生命周期（create/start/stop/rm/inspect/ps）——portal 核心职责。
-- `NETWORKS`：FDE 网络生命周期（`network create --subnet` / inspect / ls / rm），onboarding/offboarding。
-- **删除 `VOLUMES`**：portal 用 **bind mount** 而非 docker volume（user-space §2.2 的四条 rw 宿主路径 + #399 的一条 ro 凭据源），不需要 `VOLUMES` API（`inspect/ls` 卷观察无必要、且多一个被攻破后可枚举宿主卷的面）。
-- **不授 `IMAGES`**：FDE 镜像由宿主部署时预拉取（§1），portal 不需要、也不应能拉任意镜像（防被攻破后拉恶意镜像）。
-- **不授 `EXEC`**：portal 被攻破后 `docker exec` 进任意容器 = 跨信任边界提权（违反不变式一）。
-- **不授 `SYSTEM`/`AUTH`/`SECRETS`**：防读宿主 docker 配置/凭据/secret。
-- **不授 `BUILD`/`COMMIT`**：防镜像篡改/逃逸面。
+- `CONTAINERS`: the FDE container lifecycle (create/start/stop/rm/inspect/ps)——portal's core responsibility.
+- `NETWORKS`: the FDE network lifecycle (`network create --subnet` / inspect / ls / rm), onboarding/offboarding.
+- **Removed `VOLUMES`**: portal uses **bind mount** rather than docker volume (the four rw host paths of user-space §2.2 + the one ro credential source of #399), and does not need the `VOLUMES` API (`inspect/ls` volume observation is unnecessary, and it is one more surface from which host volumes can be enumerated once compromised).
+- **Not granted `IMAGES`**: the FDE image is pre-pulled by the host at deployment time (§1); portal does not need it and should not be able to pull arbitrary images (prevents pulling a malicious image once compromised).
+- **Not granted `EXEC`**: once portal is compromised, `docker exec` into any container = privilege escalation across a trust boundary (violates invariant one).
+- **Not granted `SYSTEM`/`AUTH`/`SECRETS`**: prevents reading host docker config/credentials/secrets.
+- **Not granted `BUILD`/`COMMIT`**: prevents image tampering/escape surface.
 
-> **参数级约束（B6：`POST /containers/create` 参数级 allowlist 已在 admission proxy 内强制，不再依赖 portal 代码层）**：真正的最小面 = proxy 在 `POST /containers/create` **之前**强制校验的创建字段 allowlist——
+> **Parameter-level constraints (B6: the `POST /containers/create` parameter-level allowlist is already enforced inside the admission proxy, no longer depending on the portal code layer)**: the real minimum surface = the create-field allowlist that the proxy enforces **before** `POST /containers/create`——
 >
-> - **镜像**：只允许**预拉取/本地 build 的 `FDE_IMAGE` 不可变引用**（issue #27 双轨两形态：① `image@sha256:…`；② `sha256:<imageId>`，env §10）；拒绝任何 tag-only / 其它镜像 / `image` 为空。
-> - **网络**：只允许 `fde-<name>`（本 FDE 的网络名，与 `fde_networks.network_name` 一致）；拒绝 `backend` / `host` / `bridge` / 其它网络名。
-> - **bind mount**：白名单 = `USER_SPACE_ROOT/<fde>/{home,projects,cache}` 三条 rw 宿主源（单一真值 = `provisioner.js#JAIL_RUN_CWD_HOST_SUFFIXES`）+ **一条只读源** `USER_SPACE_ROOT/<fde>/platform/git → /run/erix/git:ro`（#399 平台托管凭据；dest 固定、mode 必须 `ro`、源必须以 `platform/git` 结尾，三条任一不满足即 403）（user-space §2.4 / §6.4）；拒绝其它宿主路径（尤其 `/var/run/docker.sock`、`/docker/**`、`/`）。v0.1.x 白名单里还有第四条 `worktrees`，已随 **D8 修订 + #81 P2.5** 拆除（⇒ [`fde-platform.md`](fde-platform.md) 附录 A.1）。
-> - **禁止项（硬拒绝）**：`--privileged`、`--pid=host`、`--network=host`、`--device`、`--cap-add` 超出 §6.2 白名单、`--security-opt` 以外的任意 security 选项、`--publish`（`-p`）。
-> - **`--ip`**：只允许该 FDE `/29`（或 `/28`）内的固定位（`.2`）；其它 IP 拒绝。
+> - **Image**: only allow **the immutable reference of the pre-pulled / locally built `FDE_IMAGE`** (issue #27 dual track, two forms: ① `image@sha256:…`; ② `sha256:<imageId>`, env §10); reject any tag-only image / other image / empty `image`.
+> - **Network**: only allow `fde-<name>` (this FDE's network name, consistent with `fde_networks.network_name`); reject `backend` / `host` / `bridge` / other network names.
+> - **bind mount**: allowlist = the three rw host sources `USER_SPACE_ROOT/<fde>/{home,projects,cache}` (single source of truth = `provisioner.js#JAIL_RUN_CWD_HOST_SUFFIXES`) + **one read-only source** `USER_SPACE_ROOT/<fde>/platform/git → /run/erix/git:ro` (#399 platform-managed credentials; dest fixed, mode must be `ro`, source must end with `platform/git`, any one of the three unsatisfied means 403) (user-space §2.4 / §6.4); reject other host paths (especially `/var/run/docker.sock`, `/docker/**`, `/`). The v0.1.x allowlist also had a fourth entry `worktrees`, removed together with **D8 revision + #81 P2.5** (⇒ [`fde-platform.md`](fde-platform.md) appendix A.1).
+> - **Forbidden items (hard reject)**: `--privileged`, `--pid=host`, `--network=host`, `--device`, `--cap-add` beyond the §6.2 allowlist, any security option other than `--security-opt`, `--publish` (`-p`).
+> - **`--ip`**: only allow the fixed address `.2` within that FDE's `/29` (or `/28`); other IPs are rejected.
 >
-> **被攻破时的爆炸半径**：portal 被攻破后，攻击者经 admission proxy **至多**能「在已授权 FDE 位点用 `FDE_IMAGE` digest 起一个满足 allowlist 的容器」——即**该 FDE 自己的 /29 内的资源滥用 + 可读该 FDE 的 bind mount**；**不能**拉任意镜像、`exec` 进其它容器、publish 端口、挂 `docker.sock`、`privileged`/host PID/host network 逃逸宿主、改其它网络/卷。**跨 FDE 与宿主逃逸被 allowlist 挡住**；纵向提权（`EXEC`/`SYSTEM`/`AUTH`/`SECRETS`）被 proxy 路径白名单挡住。残余风险 = 单个被攻破 FDE 的数据面（原理四：FDE 自损本就接受，见 runner §11.3）。
+> **Blast radius when compromised**: after portal is compromised, an attacker going through the admission proxy can **at most** "start a container satisfying the allowlist at an already-authorized FDE slot using the `FDE_IMAGE` digest"——that is, **resource abuse inside that FDE's own /29 + read access to that FDE's bind mount**; it **cannot** pull arbitrary images, `exec` into other containers, publish ports, mount `docker.sock`, escape the host via `privileged`/host PID/host network, or change other networks/volumes. **Cross-FDE and host escape are blocked by the allowlist**; vertical privilege escalation (`EXEC`/`SYSTEM`/`AUTH`/`SECRETS`) is blocked by the proxy path allowlist. Residual risk = the data plane of the single compromised FDE (principle four: FDE self-harm is accepted to begin with, see runner §11.3).
 
-> **残余风险（第三轮加固，记录不改代码）**：
-> 1. **bind TOCTOU**：proxy 校验 bind source 后、Docker 真正挂载前，宿主路径可能被换成 symlink。触发前提是攻击者能改宿主 bind source（portal 被攻破才可，FDE 用户无法触达 proxy——FDE 只接自己的 `/29`，不在 `backend`）。记为已知残余风险。
-> 2. **生命周期对象替换竞态**：inspect 通过后、按名 start/stop/rm 前，同名对象可能被替换（inspect-后-按名操作竞态）。同上，攻击者须能改 proxy 可见的 Docker 对象（= portal 被攻破），归入同一类别。
+> **Residual risks (third round of hardening, recorded without changing code)**:
+> 1. **bind TOCTOU**: after the proxy validates the bind source and before Docker actually mounts it, the host path may be swapped for a symlink. The trigger precondition is that the attacker can change the host bind source (only possible once portal is compromised; FDE users cannot reach the proxy——an FDE only attaches to its own `/29` and is not in `backend`). Recorded as a known residual risk.
+> 2. **Lifecycle object replacement race**: after inspect passes and before the by-name start/stop/rm, an object of the same name may be replaced (the inspect-then-by-name-operation race). Same as above: the attacker must be able to change Docker objects visible to the proxy (= portal compromised), so it falls into the same category.
 
-> FDE 容器**永不挂 `docker.sock`、也访问不到 admission proxy**（FDE 只接自己的 `/29`，不在 `backend`）。
+> An FDE container **never mounts `docker.sock`, and cannot reach the admission proxy either** (an FDE only attaches to its own `/29`, not in `backend`).
 
 ---
 
-## 6. FDE 容器创建契约（portal 经 Docker API，模板化）
+## 6. FDE container creation contract (portal via Docker API, templated)
 
-> ⚠️ **WP2b 已交付**：portal 经 **`station-docker-proxy`**（自研 admission proxy，方法+路径白名单 12 条 + create 参数级 allowlist）创建/启动/停止/删除 FDE 容器；本节字段级契约为 `portal/src/provisioner.js` 的实现依据（创建字段 allowlist 见 §5.1）。
+> ⚠️ **WP2b delivered**: portal creates/starts/stops/deletes FDE containers through **`station-docker-proxy`** (the in-house admission proxy, method+path allowlist of 12 entries + create parameter-level allowlist); the field-level contract of this section is the implementation basis for `portal/src/provisioner.js` (the create-field allowlist is in §5.1).
 >
-> 路径/UID/权限的**完整契约**以 [`user-space.md`](user-space.md) 为准（本文 §6 引用、不重写）。以下字段级契约供 portal 的容器创建实现照做。
+> The **complete contract** for paths/UID/permissions takes [`user-space.md`](user-space.md) as the source of truth (this document §6 references it, does not rewrite it). The field-level contract below is what portal's container-creation implementation follows as written.
 
 ### 6.1 网络创建（显式 subnet）
 
