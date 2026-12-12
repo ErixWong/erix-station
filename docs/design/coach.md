@@ -352,24 +352,24 @@ The nudge is "the platform speaking on the user's behalf", and it is read as "wh
 (`macro-dispatcher.js:287-289`) also go through `triggerKind='synthetic'`; today they likewise record "tasks started by the platform" as "user active".
 When fixing, add one test case for each of these three callers.
 
-### 7.2 会话标题素材（两处，不是一处）
+### 7.2 Session title material (two places, not one)
 
-- **正文**：自动 / 手工改名读"最近 N 条**用户**轮"（`portal/src/session-title.js:206-209` → `fetchUserTextTurns`）。
-  而 `fetchUserTextTurns`（`portal/src/session-text.js:124-146`）**不走** `userTurnTexts` 那套过滤——它按
-  `role='user' AND cancelled_at IS NULL` 取锚点，合成锚点的正文由投影原样带回 ⇒ 教练督促会被当成用户原话。
-- **计数**：`session-title.js:214-216` 的 `newUserCount` 是 `SELECT count(*) FROM messages WHERE role='user' AND seq > $2`，
-  **没排 synthetic** ⇒ 教练督促会触发一次自动改名。
+- **Body**: automatic / manual renaming reads "the most recent N **user** turns" (`portal/src/session-title.js:206-209` → `fetchUserTextTurns`).
+  yet `fetchUserTextTurns` (`portal/src/session-text.js:124-146`) does **not go through** the `userTurnTexts` filtering —— it takes the anchor by
+  `role='user' AND cancelled_at IS NULL`; a synthetic anchor's body is brought back as-is by the projection ⇒ the coach nudge will be mistaken for the user's own words.
+- **Count**: the `newUserCount` at `session-title.js:214-216` is `SELECT count(*) FROM messages WHERE role='user' AND seq > $2`,
+  **does not exclude synthetic** ⇒ the coach nudge will trigger one automatic rename.
 
-⇒ **在 `fetchUserTextTurns` 里按锚点 `synthetic` 过滤**（锚点行自带该列，零额外查询），并给 `newUserCount` 的 SQL 加
-`AND synthetic = false`。
+⇒ **Filter by the anchor's `synthetic` inside `fetchUserTextTurns`** (the anchor row already carries that column, zero extra queries), and add to `newUserCount`'s SQL
+`AND synthetic = false`.
 
-⚠ **两个"不许动"**：
-- `fetchInputTextByMessageId`（`session-text.js:97-110`）是 **run task 的取文路径**（`internal.js:349`）——
-  教练督促**必须**仍能作为 task 文本交给 agent，**不许**在那里过滤。
-- `macro-review.js:180` 也调 `fetchUserTextTurns`，但它取的是**审查会话**里那条 brief——brief 由 `postMessage` 写，
-  锚点 `synthetic=false` ⇒ 不受影响。**加一条用例钉住"brief 仍取得回来"**，别让过滤把它一起吃掉。
+⚠ **Two "do not touch" cases**:
+- `fetchInputTextByMessageId` (`session-text.js:97-110`) is **the run task's text-fetch path** (`internal.js:349`) ——
+  the coach nudge **must** still be handed to the agent as task text; **do not** filter it there.
+- `macro-review.js:180` also calls `fetchUserTextTurns`, but it fetches the brief in the **review session** —— the brief is written by `postMessage`,
+  the anchor is `synthetic=false` ⇒ unaffected. **Add a test pinning "the brief can still be fetched back"**, so the filter does not swallow it too.
 
-判据：连续 3 条教练督促后，AI 改名取到的上下文仍是用户原话、且没有被额外触发一次改名。
+The criterion: after 3 coach nudges in a row, the context the AI renaming fetches is still the user's own words, and no extra rename is triggered.
 
 ### 7.3 合成锚点的呈现
 
