@@ -709,18 +709,18 @@ D2' pure DB means portal/DB instability propagates straight into the engine's fa
 >
 > **A3 final: `checkpoint_failed` is a terminal state and does not auto re-claim**. It originates in the worker (`runToolLoop` throws fail-closed, passed through after the adapter's 3 retries are exhausted), and is reported through agentd U2 as terminal `failed` (`error.code='checkpoint_failed', retryable=true`); it is **not** a process crash, so it does not go through the release/re-claim of §6.4 — while the storage outage persists, re-claim only replays the same spot. On recovery the checkpoint taken is **the latest persisted one** (`snapshot+revision` returned by U9); the failed save never landed in the DB and does not change the snapshot table's `revision`; it requires "storage recovered + user resends" (no cross-run resume this period, Plan A not done). For the complete wording see model.md §2.9.
 
-### 9.3 transcript round 幂等
+### 9.3 transcript round idempotency
 
-- worker 每轮只 append 一次；重试经 IPC 同参数重发，portal 端 `UNIQUE(run_id, round)` + `dedupKey` 双保险。
-- `folded` 行与原始行共享 `(run_id, round)` 键空间：fold 后原轮更新 `folded=true` + `folded_payload`（`UPDATE` 而非新行），档案完整不删（规格 §9.2，model.md §1.10）。
+- the worker appends exactly once per round; retries resend over IPC with the same parameters, and the portal side keeps the double safeguard of `UNIQUE(run_id, round)` + `dedupKey`.
+- `folded` rows and original rows share the `(run_id, round)` key space: after fold the original round is updated in place with `folded=true` + `folded_payload` (an `UPDATE`, not a new row), and the archive stays complete and is not deleted (spec §9.2, model.md §1.10).
 
-### 9.4 D2' 的代价与边界（记录在案）
+### 9.4 the cost and the boundary of D2' (on record)
 
-规格 §9.3 曾「强烈建议本地 file 优先 + DB 异步复制」以吸收中心 DB 抖动；D2' 裁定**纯 DB 无 file 副本**后：
+Spec §9.3 once strongly recommended local file first + async DB replication to absorb central DB jitter; after D2' ruled **pure DB with no file replica**:
 
-- 中心 DB 抖动超过 ~8s（重试窗口）将**杀掉正在跑的任务**（`checkpoint_failed`）。接受该代价的理由：DB 与 portal 同宿主机（规格 §14），抖动窗口小；**失败后为终态，需存储恢复 + 用户重发（新 run）——不自动 re-claim**（A3 定稿，§9.5/§15-16；抖动持续时 re-claim 只会原地重演）。
-- **spool 文件（§7.5）不是 transcript 副本**：它只缓冲 SSE 事件流（第③层），第②层 transcript 无本地副本，D2' 语义完整。
-- resume 的全部前提（**账本**可读；~~checkpoint 成对~~ 已于 #640 退役）都在 DB，容器重建后由新 worker 经 portal 读回——原理三成立。
+- central DB jitter lasting longer than ~8s, the retry window, **kills the task in flight** (`checkpoint_failed`). Why the cost is accepted: the DB and the portal share the same host machine (spec §14), so the jitter window is small; **after failure it is a terminal state, requiring storage recovery + user resend, a new run — no auto re-claim** (A3 final, §9.5/§15-16; while the jitter persists re-claim only replays the same spot).
+- the spool file of §7.5 **is not a transcript replica**: it only buffers the SSE event stream, layer ③; layer ② transcript has no local copy, and D2' semantics stay intact.
+- all prerequisites of resume — the **ledger** readable; ~~checkpoint pairing~~ retired by #640 — live in the DB; after the container is rebuilt a new worker reads them back through the portal, so principle three holds.
 
 ### 9.5 checkpoint 单调性（revision CAS，issue #8）
 
