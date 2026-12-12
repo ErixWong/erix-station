@@ -176,7 +176,12 @@ test('#946 3c 白名单与上游枚举**逐字一致**（上游加值而这里�
 // 而写侧只能靠无原型：普通对象上 `map['__proto__'] = n` 不建自有属性）；读侧走 `ownValue`
 // （见 `dict.js#ownValue`）。
 // ---------------------------------------------------------------------------
-test('格E 脏标签（`constructor` / `__proto__`）打计数：计数仍是数字，不是字符串拼接', () => {
+// ⚠ 判据边界（#1097 评审 nit，已核实）：**这条打不红计数点的 `ownValue`**——`constructor` /
+//   `__proto__` 在到达计数桶之前就被闭集白名单折进 `other` 了，所以即使把计数点退回
+//   `map[key] ?? 0`，本用例照样全绿。它钉的是**结果**（白名单折叠后计数是数字、桶里不多出继承名键），
+//   不是**机制**；机制由 `dict.test.js` 的 DV-2…DV-5 覆盖（那几条在 `ownValue` 退回 `??` 时会红）。
+//   别把这条读成「计数点已覆盖」。
+test('格E 脏标签（`constructor` / `__proto__`）被白名单折进 other：计数是数字、桶里不多出继承名键（不含计数点机制覆盖）', () => {
   incCapabilityCall({ surface: 'hub', outcome: 'error', errorClass: 'constructor' });
   incCapabilityCall({ surface: 'hub', outcome: 'error', errorClass: 'constructor' });
   incCapabilityCall({ surface: 'hub', outcome: 'error', errorClass: '__proto__' });

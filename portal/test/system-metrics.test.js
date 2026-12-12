@@ -545,6 +545,23 @@ test('#650 pickBucketSeconds：目标 ≤240 点，取**最小**能装下的档�
   assert.equal(pickBucketSeconds('abc'), BUCKET_SECONDS[0]);
 });
 
+// #1097 评审应修：`range` 来自请求参数（`?range=…`），原来用 `METRIC_RANGES[range] ? … : 兜底` 判定。
+//   对象字面量继承 `Object.prototype` ⇒ `?range=constructor` 命中继承函数（真值）**绕过回落**，
+//   函数被当秒数用，响应还会把那个名字原样回给前端。这里钉三个继承名都落回缺省档。
+test('#1097 脏 range（`constructor` / `toString` / `__proto__`）必须落回缺省档，不许被当成合法档位', async () => {
+  clearSeriesCache();
+  const pool = new MetricsPool();
+  const clock = makeClock();
+  for (const dirty of ['constructor', 'toString', '__proto__', 'hasOwnProperty', 'valueOf']) {
+    clearSeriesCache();
+    const r = await querySeries(pool, { range: dirty, now: clock.now });
+    assert.equal(r.range, '1h', `脏 range=${dirty} 必须落回缺省 1h，实际 ${String(r.range)}`);
+    assert.equal(r.bucketSeconds, pickBucketSeconds(METRIC_RANGES['1h']),
+      `脏 range=${dirty} 的分桶必须按缺省档算（不是把函数当秒数）`);
+    assert.equal(typeof r.bucketSeconds, 'number', '分桶秒数必须是数字');
+  }
+});
+
 test('#650 querySeries：服务端分桶 + 按 range 缓存 5s + 脏值不当 0', async () => {
   clearSeriesCache();
   const pool = new MetricsPool();

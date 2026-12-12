@@ -10,7 +10,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { ownValue } from '../src/dict.js';
+import { ownValue, hasOwnKey } from '../src/dict.js';
 
 test('DV-1 自有键命中：返回表里的值，不是兜底', () => {
   assert.equal(ownValue({ path: '路径' }, 'path', '原词'), '路径');
@@ -39,7 +39,7 @@ test('DV-6 自有属性与继承属性同名 ⇒ 取自有那个（白名单里�
   assert.equal(ownValue({ toString: '自有' }, 'toString', '兜底'), '自有');
 });
 
-test('DV-7 兜底原样返回：函数 / 对象 / 0 / false / 空串 / null 都不会被 `??`/`||` 语义吃掉', () => {
+test('DV-7 兜底原样返回：函数 / 对象 / 0 / false / 空串 / null 一个都不许被吃掉', () => {
   const fn = () => '兜底函数';
   const obj = { text: '兜底对象' };
   assert.equal(ownValue({}, 'nope', fn), fn);
@@ -67,4 +67,25 @@ test('DV-10 冻结的表（`Object.freeze` 过的模板）照样能读', () => {
   const frozen = Object.freeze({ 'zh-CN': { subject: '主题' } });
   assert.deepEqual(ownValue(frozen, 'zh-CN', { subject: '兜底' }), { subject: '主题' });
   assert.deepEqual(ownValue(frozen, 'constructor', { subject: '兜底' }), { subject: '兜底' });
+});
+
+// #1097 评审应修时我写错的那一笔：拿 `ownValue` 当「成员判定」用（它返回值，不是键）。
+// 这里把两者的分工钉住，免得下一个人再换错。
+test('DV-11 `hasOwnKey` 是成员判定：继承名一律 false，自有名 true', () => {
+  const MAP = { '1h': 3600, '6h': 21600 };
+  assert.equal(hasOwnKey(MAP, '1h'), true);
+  assert.equal(hasOwnKey(MAP, '6h'), true);
+  for (const k of ['constructor', 'toString', '__proto__', 'hasOwnProperty', 'valueOf', 'nope']) {
+    assert.equal(hasOwnKey(MAP, k), false, `继承名/未知名 ${k} 必须是 false`);
+  }
+});
+
+test('DV-12 `ownValue` 与 `hasOwnKey` 不可互换（白名单校验必须返回键本身）', () => {
+  const MAP = { '1h': 3600 };
+  const input = '1h';
+  // 正解：成员判定 ⇒ 返回 **input**（键）
+  assert.equal(hasOwnKey(MAP, input) ? input : 'default', '1h');
+  // 错解：拿 ownValue 当判定 ⇒ 返回的是表里的**值**（3600），拿它当 key 就全错
+  assert.equal(ownValue(MAP, input, 'default'), 3600);
+  assert.notEqual(ownValue(MAP, input, 'default'), input);
 });
