@@ -186,35 +186,35 @@ Architecture decisions already made (spec appendix A D1~D10 + topology D-1~D-10)
 
 ---
 
-## 4. Traefik 静态/动态配置 + 证书 + 防火墙应用方式
+## 4. Traefik static / dynamic configuration + certificates + how the firewall is applied
 
-### 4.1 静态配置（`traefik.yml` / CLI args）
+### 4.1 Static configuration (`traefik.yml` / CLI args)
 
-| 项 | 取值 | 依据 |
+| Item | Value | Basis |
 |---|---|---|
-| `api` | **`false`**（dashboard/API 全关） | topology §6 第 1 条 |
-| `entryPoints.websecure.address` | `:${TRAEFIK_WEBSECURE_PORT}`（443） | env §5 |
-| `entryPoints.websecure.http.aliasHeadersStrategy` | **`delete`**（必须挂在 `http` 层级下，写成 entryPoint 顶层会启动失败） | topology §6 第 2 条 / 规格 §6.4 |
-| `entryPoints.web.address` | `:${TRAEFIK_WEB_PORT}`（80，仅作 http→https 跳转） | env §5 |
-| public entryPoint `forwardedHeaders.insecure` | **不配**（不信任客户端 `X-Forwarded-*`） | topology §5 公共约定 |
-| `providers.file.directory` | `/etc/traefik/dynamic/`（动态配置目录，reconciler 写出的 file provider） | topology §5 |
-| `providers.file.watch` | `true`（文件替换后自动 reload；配合 reconciler 的临时文件+原子替换） | topology §8 |
-| `certificatesResolvers.le.acme.dnsChallenge` | Let's Encrypt **DNS-01**，`provider`/凭据经环境变量注入（**不写进 traefik.yml**），SAN = 伞域通配一张 `*.fde.erix.vip`（station/llm/预览全在单标签覆盖内，env §2 #57；旧三条 SAN 并集口径作废） | env §2（🕓 部署期启用；P1 开发自签/http，env §0） |
-| `log.level` | **`INFO`**（生产）；P1 联调可 `DEBUG`。`--api=false` 下 access log 仍正常输出 | — |
-| `accessLog.filePath` | `/var/log/traefik/access.log`（原始日志，**不作审计依据**，topology §5.2） | — |
+| `api` | **`false`** (dashboard/API fully off) | topology §6 item 1 |
+| `entryPoints.websecure.address` | `:${TRAEFIK_WEBSECURE_PORT}` (443) | env §5 |
+| `entryPoints.websecure.http.aliasHeadersStrategy` | **`delete`** (must sit under the `http` level; writing it at the entryPoint top level fails startup) | topology §6 item 2 / spec §6.4 |
+| `entryPoints.web.address` | `:${TRAEFIK_WEB_PORT}` (80, http→https redirect only) | env §5 |
+| public entryPoint `forwardedHeaders.insecure` | **not configured** (client `X-Forwarded-*` is not trusted) | topology §5 common conventions |
+| `providers.file.directory` | `/etc/traefik/dynamic/` (dynamic configuration directory, the file provider written out by the reconciler) | topology §5 |
+| `providers.file.watch` | `true` (auto reload after a file replacement; pairs with the reconciler's temp file + atomic replace) | topology §8 |
+| `certificatesResolvers.le.acme.dnsChallenge` | Let's Encrypt **DNS-01**, `provider`/credentials injected via env vars (**not written into traefik.yml**), SAN = a single umbrella-domain wildcard `*.fde.erix.vip` (station/llm/preview all fall inside single-label coverage, env §2 #57; the old three-SAN union reading is obsolete) | env §2 (🕓 enabled at deployment time; P1 development self-signed/http, env §0) |
+| `log.level` | **`INFO`** (production); `DEBUG` is acceptable for P1 joint debugging. With `--api=false` the access log still outputs normally | — |
+| `accessLog.filePath` | `/var/log/traefik/access.log` (raw logs, **not a basis for audits**, topology §5.2) | — |
 
-### 4.2 动态配置目录与权限
+### 4.2 Dynamic configuration directory and permissions
 
-- 目录：宿主 `/docker/station-edge/dynamic/`（600 文件），容器内 `/etc/traefik/dynamic/`（RO）。
-- **单一写方**：portal（reconciler）生成整份动态配置 → 临时文件 → schema 校验 → `mv` 原子替换 → file provider reload；失败保留上一版文件（topology §8）。
-- **写边界（B5）**：portal 只 RW `dynamic/` 与 `firewall/` 两个子目录；`traefik.yml`（静态）、`acme.json`、`logs/` **不挂给 portal**（§2.2）。Traefik 对 `dynamic/` 只读、对 `acme.json` 单独 RW（600，仅 Traefik）、对 `logs/` RW（仅 Traefik）。
-- 动态配置内容（P1 最小集）：portal 路由 + internal 路由（`Host(station.<base>) && PathPrefix(/api/internal)` + `ipAllowList` 由 `fde_networks` 精确派生）+ `fde-auth` forwardAuth 中间件（P2）。**P1 不含预览路由、不含真实 LLM 注入路由**（§7）；仅 P1 开发期可**可选启用** dev-only LLM mock 路由（`llm.<base>` → 回环 mock，§7.3 选项 1，零真实凭据）。
-- 每 allocation 一条 router+service（否决单通配 service，topology §5）；hub service `responseForwarding.flushInterval ≤ 100ms`（P3 流式）。
+- Directory: host `/docker/station-edge/dynamic/` (600 files), in-container `/etc/traefik/dynamic/` (RO).
+- **Single writer**: portal (reconciler) generates the entire dynamic configuration → temp file → schema validation → `mv` atomic replace → file provider reload; on failure the previous version of the file is kept (topology §8).
+- **Write boundary (B5)**: portal has RW only on the two subdirectories `dynamic/` and `firewall/`; `traefik.yml` (static), `acme.json`, `logs/` are **not mounted to portal** (§2.2). Traefik is read-only on `dynamic/`, separately RW on `acme.json` (600, Traefik only), and RW on `logs/` (Traefik only).
+- Dynamic configuration content (P1 minimum set): portal routes + internal routes (`Host(station.<base>) && PathPrefix(/api/internal)` + `ipAllowList` derived exactly from `fde_networks`) + the `fde-auth` forwardAuth middleware (P2). **P1 includes no preview routes and no real LLM injection routes** (§7); only during P1 development may a dev-only LLM mock route be **optionally enabled** (`llm.<base>` → loopback mock, §7.3 option 1, zero real credentials).
+- One router+service per allocation (a single wildcard service was rejected, topology §5); hub service `responseForwarding.flushInterval ≤ 100ms` (P3 streaming).
 
-### 4.3 证书/ACME 存储与权限
+### 4.3 Certificate/ACME storage and permissions
 
-- `acme.json`：`/docker/station-edge/acme.json`，权限 **600**，仅 Traefik 读写（§2.2）。
-- P1 开发期：自签证书或直接 http（cookie 走 `COOKIE_PROFILE=dev-http`，env §0/§10）；部署期：DNS-01（env §2，🕓）。
+- `acme.json`: `/docker/station-edge/acme.json`, permissions **600**, read and write by Traefik only (§2.2).
+- P1 development period: self-signed certificates or plain http (cookies use `COOKIE_PROFILE=dev-http`, env §0/§10); deployment period: DNS-01 (env §2, 🕓).
 
 ### 4.4 防火墙应用方式（选定）
 
