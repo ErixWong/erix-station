@@ -16,6 +16,8 @@
 //   4. **单行 upsert**：`INSERT … ON CONFLICT (id) DO UPDATE`（id 恒 1）。不用「先查再决定 INSERT/UPDATE」，
 //      并发两个管理员同时保存时不会撞主键（迁移 0026 的 `CHECK (id = 1)` 把单行写成 DB 事实）。
 
+import { ownValue } from './dict.js'; // 查表只认自有属性（见 `dict.js#ownValue`）
+
 const TRANSPORTS = new Set(['disabled', 'smtp']);
 
 // 与 `admin.js#createUser` 建号同一个正则口径（`^[^\s@]+@[^\s@]+\.[^\s@]+$`）。两处必须一字不差——
@@ -308,12 +310,9 @@ const TEST_MAIL_TEMPLATES = {
  */
 export function buildTestMessage({ to, at, locale = 'zh-CN' }) {
   const stamp = at instanceof Date ? at.toISOString() : String(at ?? new Date().toISOString());
-  // `Object.hasOwn` 而不是 `TEST_MAIL_TEMPLATES[locale] ?? …`：`{}` 字面量带着 `Object.prototype`，
-  // 传 `'constructor'` / `'__proto__'` 这类名会命中继承来的函数 ⇒ `template.text` 不是函数、直接
-  // TypeError，而不是落回缺省。本函数已 export，口径同 `locale.js#normalizeLocale`（那边 :53 同一条账）。
-  const template = Object.hasOwn(TEST_MAIL_TEMPLATES, locale)
-    ? TEST_MAIL_TEMPLATES[locale]
-    : TEST_MAIL_TEMPLATES['zh-CN'];
+  // 表外的语言落回缺省；只认自有属性——`'constructor'` / `'__proto__'` 不能让 `template.text`
+  // 是个继承来的函数（同一条纪律只解释一次，见 `dict.js#ownValue`）。
+  const template = ownValue(TEST_MAIL_TEMPLATES, locale, TEST_MAIL_TEMPLATES['zh-CN']);
   return {
     to,
     subject: template.subject,

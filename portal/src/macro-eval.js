@@ -13,6 +13,7 @@
 //   求值成功（无论命中与否）→ UPDATE last_evaluated_at；求值抛异常 → **不写**（保持陈旧暴露故障）。
 //   ⇒ **先求值成功、再推进水位线**（顺序反了会把「求值抛异常」显示成健康），
 //     且**逐条写不批量**（批量会把失败的一起推进）。见 `tick()` 里 `advanceWatermark` 的位置。
+import { ownValue } from './dict.js';
 import { claimMacroRun, finishMacroRun, applyExpiredAssignments } from './macros.js';
 // 评估间隔与陈旧余量是**跨端面**常量（执行器与用户面共用）⇒ 权威位在
 // `shared/macro-kinds.js`（issue #528 / 契约 `10` 篇 §1），本文件只 re-export。
@@ -476,7 +477,8 @@ export async function evalSilence(pool, a, nowMs, { log } = {}) {
       [run.id],
     );
     const lastEv = evRes.rows[0] ?? null;
-    const phase = lastEv ? (SILENCE_PHASE_OF_EVENT[lastEv.type] ?? null) : null;
+    // 只认自有属性：`type` 是 runner 上报的字符串，`'constructor'` 会读到继承函数而不是 null。
+    const phase = lastEv ? ownValue(SILENCE_PHASE_OF_EVENT, lastEv.type, null) : null;
     if (!phase) continue; // 最后一条不属于可判相位（如 tool_result/run_end）⇒ 不判
     const threshold = silenceThresholdForPhase(phase, a.params);
     if (threshold == null) continue; // 该相位默认关（awaiting_llm）⇒ 不判
