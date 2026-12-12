@@ -12,6 +12,8 @@ import { ref, nextTick, computed, watch, onUnmounted } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { useI18n } from 'vue-i18n';
 import { useAuthStore, afterLoginRoute, type LoginSecondFactor } from '../stores/auth';
+// 工单 feat-261211-05（issue #1034）：忘记口令的两步重设（独立 store，不挤登录 store）。
+import { usePasswordResetStore } from '../stores/passwordReset';
 import { useSiteStore } from '../stores/site';
 import { hasNoSeat } from '../lib/seat';
 // feat-261202-01：判「这是不是用户面」只认**正面证据**（`userBaseUrl` 命中当前 host），与 router 同一口径。
@@ -196,6 +198,112 @@ watch(
   { immediate: true },
 );
 onUnmounted(stopCooldownTicker);
+
+// ---- 工单 feat-261211-05（issue #1034）：「忘记口令」两步重设 ----
+// 流程状态全在 `stores/passwordReset.ts`（独立 store，理由见那个文件的头注释）。这里只做四件事：
+//   ① 面板开关（`resetPanelOpen` 是**纯视图态**：「现在看的是重设面还是登录面」不是应用状态，
+//      不进 store 才不会与 `auth.pendingToken`（登录第二步）拼出「两个第二步」那种脏组合）；
+//   ② 四个输入框的绑定；
+//   ③ 确认口令不一致时**就地拦**（不发那次必然 400 的往返）；
+//   ④ 429 冷却的每秒滴答（计时器在视图、秒数在 store，与上面 `auth.cooldownSeconds` 完全同口径）。
+const reset = usePasswordResetStore();
+const resetPanelOpen = ref(false);
+const resetLogin = ref('');
+const resetCode = ref('');
+const resetNew = ref('');
+const resetConfirm = ref('');
+/** 口令不一致只在**用户已经试过提交**之后说（一边打词一边飘红是噪音，不是信息）。 */
+const mismatchShown = ref(false);
+const resetMismatch = computed(() => mismatchShown.value && resetNew.value !== resetConfirm.value);
+/** 重设成功后回到登录表单时的那句提示（一次性：打开重设面板时清掉）。 */
+const resetDoneNotice = ref('');
+
+function openResetPanel() {
+  reset.startReset();
+  // 登录名带上已经输入的那一个：多数人是输错口令才发现要重设，登录名那一项本来就是对的。
+  resetLogin.value = login.value;
+  clearResetInputs();
+  resetDoneNotice.value = '';
+  resetPanelOpen.value = true;
+}
+
+/**
+ * 清空重设面板上的四项输入与不一致旗标（评审返修 ②）。
+ *
+ * 为什么必须清：面板只是被 `v-if` 藏起来，组件还挂载着 —— 验证码与新口令会**留在内存里**。
+ * 「关掉面板 → 别人过来用这台机器」这种场景下，那是最不该留的东西。打开与关闭两条路径都调它。
+ */
+function clearResetInputs() {
+  resetCode.value = '';
+  resetNew.value = '';
+  resetConfirm.value = '';
+  mismatchShown.value = false;
+}
+
+function closeResetPanel() {
+  resetPanelOpen.value = false;
+  reset.closeReset();
+  clearResetInputs();
+  stopResetCooldownTicker();
+}
+
+async function onResetRequest() {
+  await reset.requestReset(resetLogin.value.trim());
+}
+
+/**
+ * 第二步提交。两件事按顺序做：
+ *   ① 两个新口令不一致 ⇒ **就地拦**、不发请求（后端最多回一个 400 `validation_failed`，而这一次往返
+ *      对用户没有任何信息量——两个框里写的不一样，前端已经知道了）；
+ *   ② 成功 ⇒ 关面板、回登录表单，并给一句「口令已重设，请用新口令登录」。
+ *      **不自动登录**：这一步已经把该账号的**全部旧会话**吊销了，能用的只有「用户拿新口令重登」。
+ */
+async function onResetVerify() {
+  if (resetNew.value !== resetConfirm.value) {
+    mismatchShown.value = true;
+    return;
+  }
+  const ok = await reset.verifyReset({
+    login: resetLogin.value.trim(),
+    code: resetCode.value.trim(),
+    newPassword: resetNew.value,
+  });
+  if (!ok) return;
+  resetDoneNotice.value = t('passwordReset.done');
+  resetPanelOpen.value = false;
+  reset.closeReset();
+  clearResetInputs();
+  stopResetCooldownTicker();
+  // 登录表单里的旧口令已经没有意义（旧会话全被吊销），留着只会让人拿它再撞一次登录。
+  password.value = '';
+  login.value = resetLogin.value;
+}
+
+// 429 冷却倒计时：秒数由 store 持有（`Retry-After`），这里只负责每秒滴答（计时器不进 store 的理由与
+// 上面 `cooldownTimer` 完全一样）。面板关掉时就停：面板不在屏上，没人看那个数字。
+let resetCooldownTimer: ReturnType<typeof setInterval> | null = null;
+function stopResetCooldownTicker() {
+  if (resetCooldownTimer !== null) {
+    clearInterval(resetCooldownTimer);
+    resetCooldownTimer = null;
+  }
+}
+watch(
+  () => reset.resetCooldownSeconds,
+  (seconds) => {
+    if (seconds <= 0) {
+      stopResetCooldownTicker();
+      return;
+    }
+    if (resetCooldownTimer !== null) return; // 已在滴答：不重置相位
+    resetCooldownTimer = setInterval(() => {
+      reset.tickResetCooldown();
+      if (reset.resetCooldownSeconds <= 0) stopResetCooldownTicker();
+    }, 1000);
+  },
+  { immediate: true },
+);
+onUnmounted(stopResetCooldownTicker);
 </script>
 
 <template>
@@ -216,6 +324,91 @@ onUnmounted(stopCooldownTicker);
           {{ entryRoleError }}
         </p>
 
+        <!-- 工单 feat-261211-05（issue #1034）：「忘记口令」就在**登录卡内**切面板，不新开路由/新页面
+             （重设完还要回到同一张卡上的登录表单，新开一路反而要把人再送一次）。面板与下面的
+             登录/二因素表单**互斥**（`v-if` / `v-else`）：面板在屏上时登录 form 根本不渲染，所以
+             `wrapper.find('form')` 这类按结构定位的既有断言不会被新面板干扰。
+             ⚠ 面板里的非错误类提示一律 `role="status"`，不用 `role="alert"`：既有断言用
+             `find('[role="alert"]')` 取**第一个** alert（上面那条入口提示 + 下面那条 `auth.error`）。 -->
+        <div v-if="resetPanelOpen" data-test="forgot-password-panel">
+          <!-- 第一步：只要登录名。⚠ 这个端点**恒 200**（防枚举）⇒ 第二步顶部的文案只能说
+               「如果该账号存在并绑定了邮箱，验证码已发出」。 -->
+          <form v-if="reset.resetStep === 'request'" @submit.prevent="onResetRequest">
+            <p class="text-sm font-medium mb-1">{{ t('passwordReset.requestTitle') }}</p>
+            <p class="text-black/50 text-sm mb-3">{{ t('passwordReset.requestHint') }}</p>
+            <label class="block text-xs text-black/50 mb-1" for="resetLogin">{{ t('passwordReset.loginLabel') }}</label>
+            <input
+              id="resetLogin" data-test="forgot-password-login" v-model="resetLogin"
+              autocomplete="username" :placeholder="t('passwordReset.loginPlaceholder')"
+              class="w-full rounded-md border border-black/20 px-3 py-1.5 mb-3 focus:outline-none focus:ring-2 focus:ring-brand/40 focus:border-brand"
+            >
+            <button
+              type="submit" data-test="forgot-password-submit" :disabled="reset.resetting"
+              class="w-full rounded-md bg-brand hover:bg-brand-hover active:bg-brand-active text-white py-1.5 disabled:opacity-75"
+            >{{ reset.resetting ? t('passwordReset.submitting') : t('passwordReset.submit') }}</button>
+            <button
+              type="button" data-test="forgot-password-back" :disabled="reset.resetting"
+              class="w-full rounded-md border border-black/20 text-black/80 py-1.5 mt-2 hover:bg-black/5 disabled:opacity-60"
+              @click="closeResetPanel()"
+            >{{ t('passwordReset.back') }}</button>
+          </form>
+          <!-- 第二步：6 位验证码 + 新口令 + 确认新口令。确认不一致由 `resetMismatch` 就地挡。 -->
+          <form v-else @submit.prevent="onResetVerify">
+            <p class="text-sm font-medium mb-1">{{ t('passwordReset.verifyTitle') }}</p>
+            <p data-test="forgot-password-code-sent" role="status" class="text-black/50 text-sm mb-2">
+              {{ t('passwordReset.codeSent') }}
+            </p>
+            <p class="text-black/50 text-sm mb-3">{{ t('passwordReset.verifyHint') }}</p>
+            <label class="block text-xs text-black/50 mb-1" for="resetCode">{{ t('passwordReset.codeLabel') }}</label>
+            <input
+              id="resetCode" data-test="forgot-password-code" v-model="resetCode"
+              inputmode="numeric" maxlength="6" autocomplete="one-time-code"
+              class="w-full rounded-md border border-black/20 px-3 py-1.5 mb-3 focus:outline-none focus:ring-2 focus:ring-brand/40 focus:border-brand"
+            >
+            <label class="block text-xs text-black/50 mb-1" for="resetNew">{{ t('passwordReset.newPasswordLabel') }}</label>
+            <input
+              id="resetNew" data-test="forgot-password-new" v-model="resetNew"
+              type="password" autocomplete="new-password"
+              class="w-full rounded-md border border-black/20 px-3 py-1.5 mb-3 focus:outline-none focus:ring-2 focus:ring-brand/40 focus:border-brand"
+            >
+            <label class="block text-xs text-black/50 mb-1" for="resetConfirm">{{ t('passwordReset.confirmPasswordLabel') }}</label>
+            <input
+              id="resetConfirm" data-test="forgot-password-confirm" v-model="resetConfirm"
+              type="password" autocomplete="new-password"
+              class="w-full rounded-md border border-black/20 px-3 py-1.5 mb-3 focus:outline-none focus:ring-2 focus:ring-brand/40 focus:border-brand"
+            >
+            <p v-if="resetMismatch" data-test="forgot-password-mismatch" role="alert" class="text-red-600 text-sm mb-3 -mt-1">
+              {{ t('passwordReset.mismatch') }}
+            </p>
+            <button
+              type="submit" data-test="forgot-password-submit" :disabled="reset.resetting"
+              class="w-full rounded-md bg-brand hover:bg-brand-hover active:bg-brand-active text-white py-1.5 disabled:opacity-75"
+            >{{ reset.resetting ? t('passwordReset.submitting') : t('passwordReset.verifySubmit') }}</button>
+            <button
+              type="button" data-test="forgot-password-back" :disabled="reset.resetting"
+              class="w-full rounded-md border border-black/20 text-black/80 py-1.5 mt-2 hover:bg-black/5 disabled:opacity-60"
+              @click="closeResetPanel()"
+            >{{ t('passwordReset.back') }}</button>
+          </form>
+          <!-- 两步共用的失败行：限流时只说「等多少秒」（数字来自 `Retry-After`），其余说 store 已本地化的
+               失败文案。两者不会同时出现（有 `Retry-After` 时 store 不另写一条 `resetError`）。 -->
+          <p v-if="reset.resetCooldownSeconds > 0" data-test="forgot-password-cooldown" role="status" class="text-black/60 text-sm mt-2 mb-0">
+            {{ t('passwordReset.cooldown', { seconds: reset.resetCooldownSeconds }) }}
+          </p>
+          <p v-if="reset.resetError" data-test="forgot-password-error" role="alert" class="text-red-600 text-sm mt-2 mb-0">
+            {{ reset.resetError }}
+          </p>
+        </div>
+
+        <!-- 登录面：面板在屏上时整块隐掉（与上面的 `v-if="resetPanelOpen"` 互斥）。 -->
+        <template v-else>
+        <!-- 重设成功后的落点：回到登录表单 + 一句「请用新口令登录」（**不自动登录**：旧会话已被吊销）。
+             它挂在 `<template v-else>` **内部**：这是「登录表单上方的一条提示」，不是与登录表单并列的
+             第三种界面态（写成 `v-else-if` 会让提示把登录表单顶掉，人就没地方输入新口令了）。 -->
+        <p v-if="resetDoneNotice" data-test="password-reset-done" role="status" class="text-sm text-emerald-700 mb-3">
+          {{ resetDoneNotice }}
+        </p>
+
         <!-- 第一步：login + password -->
         <form v-if="!auth.pendingToken" @submit.prevent="onLoginSubmit">
           <label class="block text-xs text-black/50 mb-1" for="loginName">{{ t('login.loginName') }}</label>
@@ -232,6 +425,14 @@ onUnmounted(stopCooldownTicker);
             type="submit" :disabled="auth.loading"
             class="w-full rounded-md bg-brand hover:bg-brand-hover active:bg-brand-active text-white py-1.5 disabled:opacity-75"
           >{{ t('login.next') }}</button>
+          <!-- 工单 feat-261211-05（issue #1034）：忘记口令入口。**只在第一步出现**（本表单就是第一步，
+               二因素第二步在下面的 `<template v-else>` 里）；`auth.loading` 时禁用（提交中不插队）。
+               用 `<button type="button">` 而不是 `<a href>`：点了不换路由，只切卡片内的面板。 -->
+          <button
+            type="button" data-test="forgot-password-link" :disabled="auth.loading"
+            class="w-full text-black/60 text-sm py-1.5 mt-1 underline hover:text-black"
+            @click="openResetPanel()"
+          >{{ t('passwordReset.link') }}</button>
         </form>
 
         <!-- 第二步（#449）：两条通道共用一枚 pending_token ⇒ 上方放 switch，下方是当前档的表单。
@@ -346,6 +547,11 @@ onUnmounted(stopCooldownTicker);
         </p>
 
         <p class="text-red-600 text-sm mt-3 mb-0" role="alert">{{ auth.error }}</p>
+        </template>
+        <!-- ↑ 闭合上面的 `<template v-else>`（工单 feat-261211-05）：登录第一步、二因素第二步、
+             邮箱通道不可用说明与 `auth.error` 这一整块都是「登录面」的东西，面板在屏上时整块隐掉
+             （面板自带一条 `data-test="forgot-password-error"`，不要把登录错误漏到面板下面）。
+             内部行**不重新缩进**：#449 那条源码级断言只比对 trim 后的行，缩进不影响它。 -->
       </div>
     </div>
   </div>

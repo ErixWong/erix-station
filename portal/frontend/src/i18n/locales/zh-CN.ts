@@ -80,6 +80,33 @@ export const zhCN = {
     emailSending: '正在发送验证码…',
     emailChannelUnavailable: '邮件通道当前不可用，请使用验证器应用。',
   },
+  // 工单 feat-261211-05（issue #1034）：「忘记口令」两步重设（stores/passwordReset.ts + 登录卡内面板）。
+  // ⚠ 防枚举红线：`/api/auth/password-reset/request` **恒 200**（账号不存在 / 停用 / 没绑邮箱 / 发信失败
+  // 四种情况响应完全一样），所以 `codeSent` 只能说「**如果**该账号存在并绑定了邮箱」——写成
+  // 「已发送到你的邮箱」就是替后端宣告「这个账号存在」，把防枚举设计的用意抵消掉了。
+  passwordReset: {
+    link: '忘记口令？',
+    requestTitle: '重设口令',
+    requestHint: '输入登录名；如果该账号存在并绑定了邮箱，验证码会发到那个邮箱。',
+    loginLabel: '登录名',
+    loginPlaceholder: '你的登录名',
+    submit: '发送验证码',
+    verifySubmit: '重设口令',
+    submitting: '处理中…',
+    codeSent: '如果该账号存在并绑定了邮箱，验证码已发出',
+    verifyTitle: '输入验证码并设置新口令',
+    verifyHint: '新口令要满足口令强度要求；改完后原来的登录状态全部失效，要用新口令重新登录。',
+    codeLabel: '验证码',
+    newPasswordLabel: '新口令',
+    confirmPasswordLabel: '确认新口令',
+    mismatch: '两次输入的新口令不一致：请把新口令再输一遍。',
+    cooldown: '尝试太频繁，已被临时限流：请 {seconds} 秒后再提交，期间反复点只会更久。',
+    back: '← 返回登录',
+    done: '口令已重设，请用新口令登录',
+    // 未收录的错误码一律退到服务端 message（见 passwordResetErrorText）；服务端连 message 都没给时
+    // 用这一句，免得红字区空着——空着对用户等于「什么都没发生」。
+    genericFailure: '这次重设没有成功：请核对登录名后重试，仍然失败就联系管理员。',
+  },
   // #255 首登强制改密（views/ForcePasswordChangeView.vue）：受限会话（portal.md §2.11a）的唯一出口界面文案。
   // 约束：不硬编码端口/域名（部署形态可变、docs/api/portal.md §2.5 cookie 口径与 host 无关），
   // 也不承诺口令最小长度（后端 §2.9.4 现状无该规则，前端不得先于后端承诺）。
@@ -2244,6 +2271,9 @@ export const zhCN = {
     emailNotRegistered: '当前账号未登记邮箱，收不到登录验证码：请联系管理员补录邮箱后再登录。',
     emailSendFailed: '验证码邮件这次没发出去：点「重新发送」再试一次，不用重新输入口令。',
     pendingExpired: '这次登录等待已过期：请重新输入登录名与口令。',
+    // feat-261211-05（issue #1034）：`401 password_reset_code_invalid`（映射见 stores/passwordReset.ts）。
+    // 口径与 emailCodeInvalid 一致：只说下一步做什么，不承诺重试必然成功。
+    passwordResetCodeInvalid: '验证码不对或已失效：请返回上一步重新发送一枚，或重新填写登录名再来一次。',
   },
   gitLight: {
     loading: '检查中…',
