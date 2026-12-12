@@ -1595,6 +1595,10 @@ export async function setFdeBudget(pool, { fdeName, budgetUsd, budgetPeriod = DE
     return await getFdeBudget(pool, { fdeName, gateway });
   } catch (readbackErr) {
     console.warn('setFdeBudget: commit 后回读网关额度失败，返回 DB 口径（spend/remaining 置 null）:', readbackErr?.message ?? readbackErr);
+    // #1092 评审修 1：回读失败只是**网关不可达**，DB 仍在 ⇒ model 仍要带（与成功路径 getFdeBudget→projectQuota
+    // 同形，否则同一 PUT 端点两种形状，违背「形状同 GET」的文档承诺）。**不碰网关**，只再查一次 DB，且复用
+    // #1081 的同源片段 fdeActiveBindingModelNameSql（谓词与心跳/会话派生同源，不手抄第二份）：有 active 绑定即真值，否则 null。
+    const modelRow = await pool.query(`SELECT ${fdeActiveBindingModelNameSql('$1')} AS model`, [userId]);
     return {
       budget_usd: hasBudget ? budgetUsd : null,
       budget_period: period,
@@ -1604,6 +1608,7 @@ export async function setFdeBudget(pool, { fdeName, budgetUsd, budgetPeriod = DE
       spend: null,
       remaining: null,
       spend_scope: hasBudget ? 'period' : 'lifetime',
+      model: modelRow.rows?.[0]?.model ?? null,
     };
   }
 }

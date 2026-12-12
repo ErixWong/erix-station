@@ -227,6 +227,9 @@ const myUsage = useMyUsage();
 //   ② `myUsage.quota.value?.model`——quota 便车带出的 main_model_name（与会话 DTO 同源，走后端 30s 缓存，独立于会话）
 //      ⇒ **无会话时**也能渲染（本单核心：顶栏是全局位置，「当前模型」是 FDE 级信息，本就不该绑会话）。
 // 两者都无（无会话 + 无 active 绑定 / 旧后端缺键）⇒ `null` ⇒ 徽标整段不渲染（不画 `-`/`null`/`undefined`）。
+// ❗会话值优先带来的陈旧窗口（#1092 评审，明确接受）：若绑定在会话空闲期间被改，会话值可能一直显示旧名，
+//   直到下一次会话详情刷新（openSession / run 终态 refreshSession）；此时 quota 的轮询更新不会覆盖会话值——
+//   这是刻意的（会话内的显示以该会话读到的值为准），不是缺陷。
 const displayModel = computed<string | null>(() => store.sessionModel || myUsage.quota.value?.model || null);
 onMounted(() => {
   if (auth.user) void myUsage.load();

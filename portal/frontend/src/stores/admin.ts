@@ -234,6 +234,8 @@ export interface KeyUsageRow {
   spend: number | null;
   remaining: number | null;
   spend_scope: 'period' | 'lifetime' | null;
+  // #1092：key-usage 不显式取主模型名 ⇒ 恒 null；仅补类型与后端同形，本单不在管理台展示。
+  model?: string | null;
 }
 
 export interface GitHost {
