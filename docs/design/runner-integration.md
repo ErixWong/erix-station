@@ -382,16 +382,16 @@ Transport: the IPC channel built into Node `child_process.fork` (JSON serializat
 
 > Relationship to model.md §2.1: this document adds the **lease state (claimed)**, a queue-layer sub-state (`runs.status` unchanged, still `queued`); "the converger of cancelling is always the runner" (model.md §2.1) stays unchanged — when the container dies, portal's death-judgement path sets `failed` directly (`container_exited`).
 
-### 6.2 每一步的负责方
+### 6.2 Who is responsible for each step
 
-| 步骤 | 负责方 | 失败表现与处置 |
+| Step | Responsible party | Failure manifestation and handling |
 |---|---|---|
-| 入队（runs queued + queue pending + user message） | portal | 事务失败 → `POST /messages` 5xx，无副作用 |
-| 项目目录准备（确保 `~/projects/<name>` 存在） | **agentd**（run 启动前必须存在，故不能留给 agent；D8 修订 2026-09-24，AGENTS.md §7：agent 直接在项目目录工作，不再 `git worktree add`） | 失败 → `POST /release`；`attempts >= max_attempts` → runs `failed`（`max_attempts_exceeded`） |
-| 项目目录「清理」 | **无**——项目目录是用户资产，run 结束后**绝不删除**（D8 修订，原 worktree remove/prune 已拆除）。清场前照常先捕获终态产物（U13，issue #64，§6.6） | — |
-| worker fork + 参数组装 | agentd / worker | fork 失败 → 同 release 路径 |
-| 状态收敛（终态事务） | portal | 见 §6.4 agentd 崩溃路径 |
-| 租约续期 | agentd（随心跳）→ portal 落库 | 续期失败重试；90s 未续 → re-claim 窗口打开 |
+| Enqueue (runs queued + queue pending + user message) | portal | Transaction fails → `POST /messages` 5xx, no side effects |
+| Project directory preparation (ensure `~/projects/<name>` exists) | **agentd** (must exist before the run starts, so it cannot be left to the agent; D8 revision 2026-09-24, AGENTS.md §7: the agent works directly in the project directory, no more `git worktree add`) | fails → `POST /release`; `attempts >= max_attempts` → runs `failed` (`max_attempts_exceeded`) |
+| Project directory "cleanup" | **none** — the project directory is a user asset, **never deleted** after the run ends (D8 revision, the original worktree remove/prune has been dismantled). Before clearing the scene, the terminal artifacts are captured first as usual (U13, issue #64, §6.6) | — |
+| worker fork + argument assembly | agentd / worker | fork fails → same release path |
+| State convergence (terminal transaction) | portal | see §6.4 agentd crash path |
+| Lease renewal | agentd (rides the heartbeat) → portal persists to DB | renewal fails and retries; 90s without renewal → the re-claim window opens |
 
 ### 6.3 worker 组装 `runToolLoop` 参数（照做清单）
 
