@@ -11,12 +11,33 @@ export function hashKeyForInfo(key) {
 }
 
 export class LlmGatewayError extends Error {
-  constructor(status, message) {
+  // issue #1031 第 4 片（管理面双语）：英文对加为第三个可选形参（同 LlmError/AdminError 口径）。
+  // `super(message)` 仍传中文原文，http.js 的 LlmGatewayError 分支经 pickMessage 按 locale 读 `err.en`。
+  // issue #1086 评审必修③：上游失败那三处的**对外文案**改为固定双语，脱敏后的上游细节改放
+  //   `details.upstream`（出口可见）与 `upstreamMessage`（`llm.js#composeUpstreamFailure` 与脱敏断言的读法）。
+  //   `upstreamMessage` 缺省仍与 `message` 同值 ⇒ 固定文案那批抛点（主密钥未配/超时）一字不改。
+  constructor(status, message, { en, details, upstreamMessage } = {}) {
     super(message);
     this.name = 'LlmGatewayError';
     this.status = status;
-    this.upstreamMessage = message;
+    this.upstreamMessage = upstreamMessage ?? message;
+    this.en = en;
+    this.details = details;
   }
+}
+
+// issue #1086 必修③：上游失败的**对外**文案是稳定的固定句（中英各一条），
+// 上游回什么（英文报错、HTML、中文……）不再决定管理员看到什么语言；细节只进 `details.upstream`。
+const UPSTREAM_FAILED_MESSAGE = 'LiteLLM 上游请求失败';
+const UPSTREAM_FAILED_EN = 'LiteLLM upstream request failed';
+
+/** `detail` 必须是已经过 `safeMessage` 脱敏的文本（既有脱敏逻辑一字不动）。 */
+function upstreamFailureError(status, detail) {
+  return new LlmGatewayError(status, UPSTREAM_FAILED_MESSAGE, {
+    en: UPSTREAM_FAILED_EN,
+    details: { upstream: detail },
+    upstreamMessage: detail,
+  });
 }
 
 function collectSecrets(value, out = []) {
@@ -80,7 +101,7 @@ export function createLlmGatewayClient({
 
   async function request(method, pathname, { body, query } = {}) {
     if (typeof masterKey !== 'string' || masterKey.length === 0) {
-      throw new LlmGatewayError(503, 'LiteLLM master key is not configured');
+      throw new LlmGatewayError(503, 'LiteLLM 主密钥尚未配置', { en: 'LiteLLM master key is not configured' });
     }
     const url = new URL(`${baseUrl}${pathname}`);
     if (query) {
@@ -106,18 +127,19 @@ export function createLlmGatewayClient({
         });
       } catch (err) {
         if (controller.signal.aborted) {
-          throw new LlmGatewayError(504, `LiteLLM request timed out after ${timeoutMs}ms`);
+          throw new LlmGatewayError(504, `LiteLLM 请求超时（${timeoutMs}ms）`, { en: `LiteLLM request timed out after ${timeoutMs}ms` });
         }
-        throw new LlmGatewayError(502, safeMessage(err?.message || 'LiteLLM request failed', secrets));
+        // issue #1086 必修③：对外固定双语，脱敏细节进 details.upstream。
+        throw upstreamFailureError(502, safeMessage(err?.message || 'LiteLLM request failed', secrets));
       }
       let text;
       try {
         text = await response.text();
       } catch (err) {
         if (controller.signal.aborted) {
-          throw new LlmGatewayError(504, `LiteLLM request timed out after ${timeoutMs}ms`);
+          throw new LlmGatewayError(504, `LiteLLM 请求超时（${timeoutMs}ms）`, { en: `LiteLLM request timed out after ${timeoutMs}ms` });
         }
-        throw new LlmGatewayError(502, safeMessage(err?.message || 'LiteLLM request failed', secrets));
+        throw upstreamFailureError(502, safeMessage(err?.message || 'LiteLLM request failed', secrets));
       }
       let payload = null;
       if (text) {
@@ -128,7 +150,8 @@ export function createLlmGatewayClient({
         }
       }
       if (!response.ok) {
-        throw new LlmGatewayError(response.status, safeMessage(errorMessage(payload), secrets));
+        // issue #1086 必修③：上游响应体里的文本不再直接当对外文案（它是什么语言就显示什么语言）。
+        throw upstreamFailureError(response.status, safeMessage(errorMessage(payload), secrets));
       }
       return payload;
     } finally {

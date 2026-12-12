@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   enqueueOnboarding,
+  onboardingStatus,
   recoverInterruptedOnboardings,
   retryOnboarding,
   runOnboardingOnce,
@@ -150,6 +151,48 @@ function workflow(pool, { provision, materialize, bindLlm, log = { warn() {} } }
     }),
   });
 }
+
+// issue #1086 评审必修②：失败时**两条腿**——`last_error` 仍是中文原文（列语义不动），英文另存
+// `steps[step].errorEn`（选型理由见 `onboarding.js#saveFailure` 的注），DTO 多一个**可选** `errorEn`。
+test('#1086 必修②：开户失败另存英文腿（last_error 不动，errorEn 可选，重排后不残留）', async () => {
+  const pool = new OnboardingPool();
+  const mintError = Object.assign(new Error('gitea API 请求失败（HTTP 502）'), {
+    en: 'gitea API request failed (HTTP 502)', code: 'git_host_request_failed',
+  });
+  const failed = await workflow(pool, { provision: async () => { throw mintError; } });
+
+  // 中文腿一字未动：`last_error` 与 `steps[step].error` 都还是中文原文。
+  assert.equal(pool.onboarding.last_error, 'gitea API 请求失败（HTTP 502）');
+  assert.equal(pool.onboarding.steps.provision.error, 'gitea API 请求失败（HTTP 502）');
+  assert.equal(failed.error, 'gitea API 请求失败（HTTP 502）');
+  // 英文腿：存在失败那一步的 JSON 里（不新增列），并出现在返回值上。
+  assert.equal(pool.onboarding.steps.provision.errorEn, 'gitea API request failed (HTTP 502)');
+  assert.equal(failed.errorEn, 'gitea API request failed (HTTP 502)');
+
+  // DTO：`error` 含义与取值不变，`errorEn` 是新增可选键。
+  const status = onboardingStatus({
+    state: 'failed', steps: pool.onboarding.steps, last_error: pool.onboarding.last_error,
+  });
+  assert.equal(status.step, 'provision');
+  assert.equal(status.error, 'gitea API 请求失败（HTTP 502）');
+  assert.equal(status.errorEn, 'gitea API request failed (HTTP 502)');
+
+  // 重排（retry）后两腿都清干净，不残留上一轮的英文。
+  const retried = await retryOnboarding(pool, FDE_ID);
+  assert.equal(retried.retried, true);
+  assert.equal('errorEn' in pool.onboarding.steps.provision, false);
+  assert.equal('errorEn' in retried, false);
+
+  // 抛错没带 `en` ⇒ 不写 errorEn ⇒ DTO 键集合与改前逐字相同（旧数据/旧抛点行为不变）。
+  const plainPool = new OnboardingPool();
+  await workflow(plainPool, { provision: async () => { throw new Error('boom without en'); } });
+  assert.equal('errorEn' in plainPool.onboarding.steps.provision, false);
+  const plain = onboardingStatus({
+    state: 'failed', steps: plainPool.onboarding.steps, last_error: plainPool.onboarding.last_error,
+  });
+  assert.equal('errorEn' in plain, false);
+  assert.equal(plain.error, 'boom without en');
+});
 
 test('enqueueOnboarding 幂等写入待办步骤并更新 Git host 映射', async () => {
   const pool = new OnboardingPool({ state: 'failed' });
@@ -322,6 +365,9 @@ test('LLM binding 失败只标记独立步骤，不阻断开户；可单独重�
     state: 'failed',
     models: LLM_SELECTION,
     error: 'LLM binding setup failed; check LiteLLM and database availability before retrying',
+    // issue #1086 必修②：失败那一步多一个英文腿（本例抛的是手搓 `Error`，safeLlmBindingErrorEn 与
+    // 中文腿同值——那两条固定句本就是英文）；`error` 取值一字未动。
+    errorEn: 'LLM binding setup failed; check LiteLLM and database availability before retrying',
   });
   assert.ok(!warnings.join('\n').includes('sk-never-log-this'));
 

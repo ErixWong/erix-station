@@ -1166,7 +1166,7 @@ export async function changeOwnPassword(pool, userId, currentPassword, newPasswo
   validatePassword(newPassword, limits, { field: 'new_password' });
   if (!currentSessionId) {
     // 没有会话 id 就没法「保留当前会话」——宁可不改，也不要退化成把人踢下线。
-    throw new AdminError('unauthorized', 'unauthorized', { httpStatus: 401 });
+    throw new AdminError('unauthorized', '未认证', { httpStatus: 401, en: 'unauthorized' });
   }
   const existing = await pool.query(
     `SELECT id, login, password_hash, auth_source FROM users WHERE id = $1 AND status = 'active'`,
@@ -1221,7 +1221,7 @@ export async function changeOwnPassword(pool, userId, currentPassword, newPasswo
     );
     if (!updated.rows[0]) {
       await client.query('ROLLBACK');
-      throw new AdminError('unauthorized', 'unauthorized', { httpStatus: 401 });
+      throw new AdminError('unauthorized', '未认证', { httpStatus: 401, en: 'unauthorized' });
     }
     const newAuthEpoch = await auth.bumpAuthEpoch(client, userId, { now });
     const revoked = await client.query(

@@ -59,7 +59,7 @@
 | 管理 | `PATCH /api/admin/users/:id` | 更新用户资料、角色、FDE 名称或状态 |
 | 管理 | `DELETE /api/admin/users/:id` | 停用用户；有 FDE 资源时异步下线（用户行永久保留） |
 | 管理 | `POST /api/admin/users/:id/offboarding/retry` | 重试失败的 FDE 下线任务 |
-| 管理 | `POST /api/admin/users/:id/onboard/retry` | 重试失败的 FDE **开户**任务：`{onboarding:{state,step,error,llm_binding?}}`。**只有「既不失败、也没有可重排的失败步骤」才是 `200` 原样回**：`state=running` ⇒ **`409 onboarding_running`**（`http.js:2195-2197`）；`state ∈ {done, awaiting_credential}` 但 `llm-binding` 步骤 `failed` ⇒ **照样重新排队**（`onboarding.js:284-287` 的 `hasFailedLlmBinding` 分支）。判定原文：`if (row.state !== 'failed' && !(hasFailedLlmBinding && ['done', 'awaiting_credential'].includes(row.state))) return onboardingStatus(row);` |
+| 管理 | `POST /api/admin/users/:id/onboard/retry` | 重试失败的 FDE **开户**任务：`{onboarding:{state,step,error,errorEn?,llm_binding?}}`。**只有「既不失败、也没有可重排的失败步骤」才是 `200` 原样回**：`state=running` ⇒ **`409 onboarding_running`**（`http.js:2195-2197`）；`state ∈ {done, awaiting_credential}` 但 `llm-binding` 步骤 `failed` ⇒ **照样重新排队**（`onboarding.js:317-320` 的 `hasFailedLlmBinding` 分支）。判定原文：`if (row.state !== 'failed' && !(hasFailedLlmBinding && ['done', 'awaiting_credential'].includes(row.state))) return onboardingStatus(row);` |
 | 管理 | `POST /api/admin/users/:id/reset-password` | 重置口令并强制重新登录 |
 | 管理 | `POST /api/admin/users/:id/totp-reset` | 清除 TOTP 绑定并强制重新登录 |
 | 管理 | `POST /api/admin/users/:id/totp-enroll` | 补绑/重绑 TOTP；新种子只在本次响应下发并强制重新登录 |
@@ -2972,7 +2972,7 @@ vs `name` 显示名）见上方 #296 那一段，`context_window` / `max_output_
 | --- | --- | --- | --- |
 | `PUT /api/admin/fdes/:fde/llm/budget` | body `{ budget_usd: number \| null, budget_period?: '1d' \| '1mo' }`（`budget_usd=null` = 不限，`budget_period` 被忽略并一并清空；否则需为 ≤ 100000 的有限正数，`budget_period` 缺省默认 `'1mo'`）| `200 { quota }`（形状同 GET）| `400 validation_failed`（`details.field='budget_usd'`：0/负/NaN/超上限；`details.field='budget_period'`：不在 `{1d,1mo}` 白名单，如 `30d`/`7d`/`1m`/`monthly`/空串；**任一非法均不调网关、不写 DB**）；`404 not_found`（无 active litellm binding）；`502`/`503`/`504` `LlmGatewayError`（网关失败 ⇒ **不写 DB**，宁可保持旧值也不造 DB/key 分叉） |
 | `GET /api/admin/fdes/:fde/llm/budget` | — | `200 { quota }`：`{ budget_usd, budget_period, max_budget, budget_duration, budget_reset_at, spend, remaining, spend_scope }`（`budget_usd`/`budget_period` 取自 DB，其余取自 `keyInfo`；`remaining = max_budget - spend`，无额度时 `null`；**`spend_scope` 是前端已用标签的唯一依据**：`budget_duration` 非空 ⇒ `'period'`（`spend` 是本周期已用），无额度 ⇒ `'lifetime'`（`spend` 是终身累计））| `404 not_found`（无 active binding）；`5xx` 同上。**响应永不出现完整 `api_key`** |
- | `GET /api/admin/llm/key-usage` | —（无参数）| `200 { truncated: boolean, rows: [{ fde_name, budget_usd, budget_period, max_budget, budget_duration, budget_reset_at, spend, remaining, spend_scope }] }`：整表**一次**列出全部 active litellm 绑定的额度态；`budget_usd`/`budget_period` 取自 DB，其余按 **`key_id == 网关 token`** 匹配 `/key/list` 的 key 对象取网关读数；**`spend_scope` 仍是已用标签的唯一判据**，`null` = 无读数（无 active key / 网关里查不到该 token）⇒ 前端渲染「—」，**不得当成 0**；`truncated=true` = **只是部分结果**（网关 key 数超过翻页保险丝，或它未报 `total_pages` 却给了满满一页），未覆盖的绑定同样走 `spend=null` ⇒「—」，不谎称“一分没花” | 网关失败⇒ `llm_gateway_error`，**状态码沿用上游那个**（`LlmGatewayError.status` 原样透传，所以上游 401/403/5xx 就回什么，不是恒 5xx；文案是 `safeMessage` 脉敏后的上游文本）⇒ 整列降级「—」，用户列表本身不受影响；`403 forbidden`（非 admin）|
+ | `GET /api/admin/llm/key-usage` | —（无参数）| `200 { truncated: boolean, rows: [{ fde_name, budget_usd, budget_period, max_budget, budget_duration, budget_reset_at, spend, remaining, spend_scope }] }`：整表**一次**列出全部 active litellm 绑定的额度态；`budget_usd`/`budget_period` 取自 DB，其余按 **`key_id == 网关 token`** 匹配 `/key/list` 的 key 对象取网关读数；**`spend_scope` 仍是已用标签的唯一判据**，`null` = 无读数（无 active key / 网关里查不到该 token）⇒ 前端渲染「—」，**不得当成 0**；`truncated=true` = **只是部分结果**（网关 key 数超过翻页保险丝，或它未报 `total_pages` 却给了满满一页），未覆盖的绑定同样走 `spend=null` ⇒「—」，不谎称“一分没花” | 网关失败⇒ `llm_gateway_error`，**状态码沿用上游那个**（`LlmGatewayError.status` 原样透传，所以上游 401/403/5xx 就回什么，不是恒 5xx；**对外文案是固定双语**（`LiteLLM 上游请求失败` / `LiteLLM upstream request failed`，issue #1086 必修③：上游回什么不再决定管理员看到什么语言），`safeMessage` 脱敏后的上游细节走错误体的 `details.upstream`，不含密钥）⇒ 整列降级「—」，用户列表本身不受影响；`403 forbidden`（非 admin）|
 | `GET /api/admin/fdes/:fde/llm/usage?days=30` | `days` 缺省 30；需为 1–90 的整数 | `200 { days: [{ date, spend, prompt_tokens, completion_tokens, total_tokens, api_requests }], totals: { spend, total_tokens } }`（日期区间按本地 UTC+8 算，向 LiteLLM 传 `timezone=480`）| `400 validation_failed`（`details.field='days'`：非整数 / <1 / >90）；`404 not_found`（无 binding 或无 `gateway_user_id`）；`5xx` 同上 |
 
 > `spend` 是**运行计数器**：仅当存在 `budget_duration` 时才按周期归零；无额度时是**终身累计**。
@@ -6446,7 +6446,7 @@ Returns `204` when deleted; returns `409 host_in_use` while `fde_git_accounts` r
 
 The JSON body may contain `git_host_id`. The selected provider is recorded in `containers.git_provider`. `minted` hosts provision an account and scoped token; token plaintext is written to the FDE `.git-credentials` file and never stored in the database. `per_fde_pat` hosts finish with `users.status='awaiting_credential'` until the administrator writes the FDE's PAT through the Git credential endpoint. The response includes `status` and `git_provider`.
 
-When the status alignment would take the **last active administrator** out of the active-admin set, the endpoint returns `409 last_admin` (`details.userId`, issue #1001) — the provision catch maps that code explicitly, so it is **not** swept into `500 provision_failed`. Side-effect state after such a rejection: `users.status` is unchanged (the guarded `UPDATE` is rolled back), while earlier steps of `onboardFde` (the IPAM network row, allocated in its own transaction, and the `containers` row) may already be committed — that shape is shared by **any** `onboardFde` failure and is not specific to `last_admin`; the reconcile loop converges on retry.
+When the status alignment would take the **last active administrator** out of the active-admin set, the endpoint returns `409 last_admin` (`details.userId`, issue #1001) — the provision catch maps that code explicitly, so it is **not** swept into `500 provision_failed`. Side-effect state after such a rejection: `users.status` is unchanged (the guarded `UPDATE` is rolled back), while earlier steps of `onboardFde` (the IPAM network row, allocated in its own transaction, and the `containers` row) may already be committed — that shape is shared by **any** `onboardFde` failure and is not specific to `last_admin`; the reconcile loop converges on retry. Every other `onboardFde` failure is swept into `500 provision_failed`, and since issue #1086 that fallback **passes the error's `en` leg through** (same shape as the `last_admin` branch): errors that already carry an English counterpart — `GitMintError`, ipam / portalloc / provisioner errors — now reach an `locale=en` administrator in English instead of Chinese, while errors without `en` behave exactly as before.
 
 ## 12. Admin user management (issues #128, #139)
 
@@ -6454,7 +6454,7 @@ All user-management routes require `requireAdmin`: no session returns `401 unaut
 
 ### `GET /api/admin/users`
 
-Returns `{ "items": [...] }`. Each item contains `id`, `login`, `display_name`, `role`, `fde_name`, `git_host_id`, `auth_source`, `status`, `created_at`, `totp_enabled` (boolean), `last_login_at` (the newest `login_sessions.created_at`, or `null`), `last_activity_at` (the newest real user input, or `null`; see the note below), `locale`（#828 P1：账号级语言偏好，`null` = 跟随浏览器）, and `offboarding` (`null` or `{ "state", "step", "error", "workspace_purge_after" }`). Offboarding `state` is `pending`, `running`, `done`, or `failed`; `step` identifies the current/failed workflow step and is `null` when complete. Revoked sessions remain part of login history.
+Returns `{ "items": [...] }`. Each item contains `id`, `login`, `display_name`, `role`, `fde_name`, `git_host_id`, `auth_source`, `status`, `created_at`, `totp_enabled` (boolean), `last_login_at` (the newest `login_sessions.created_at`, or `null`), `last_activity_at` (the newest real user input, or `null`; see the note below), `locale`（#828 P1：账号级语言偏好，`null` = 跟随浏览器）, and `offboarding` (`null` or `{ "state", "step", "error", "errorEn", "workspace_purge_after" }`; `errorEn` is an **additive optional** English leg — see the note below the onboarding retry endpoint). Offboarding `state` is `pending`, `running`, `done`, or `failed`; `step` identifies the current/failed workflow step and is `null` when complete. Revoked sessions remain part of login history.
 
 **管理台用户表的渲染口径（issue #817，纯前端，不动本契约）**：这些字段在表里只占**一列**（列名「工位 / Seat」），
 且**一态一行**：`—`（无 `onboarding` 无 `offboarding`）/ `就绪`（`onboarding.state=done` 且未下线，淡字——默认态不抢注意力）/
@@ -6555,12 +6555,17 @@ Deleting the current administrator returns `409 self_delete`. Resources with an 
 - `retryOnboarding` 返 `null`（没开户任务行）时再查一次 `users`：行不存在 ⇒ `404 not_found`；
   人在但没有开户任务 ⇒ `409 onboarding_not_found`。任式不同但码相不同，前端得分别处理。
 - 任务当前 `state='running'` ⇒ `409 onboarding_running`（**不排队**，重试不会堆叠）。
-- 成功 `200 { "onboarding": { state, step, error, llm_binding? } }`（形状见 `onboarding.js:39-53`）：
+- 成功 `200 { "onboarding": { state, step, error, errorEn?, llm_binding? } }`（形状见 `onboarding.js:39-59`）：
   `state` 新值是 `pending`（只**重新排队**，真执行的仍是后台 worker）；`step` 在 `done`/`awaiting_credential`
   时是 `null`；`llm_binding` 子对象**只在 steps 里有 `llm-binding` 这一步时**才出现（additive）。
+- **失败原因的两条腿（issue #1086 必修②）**：`error` 仍是 `fde_onboarding.last_error` / `fde_offboarding.last_error` 的
+  **中文原文**（列语义与取值一字未动）；`errorEn` 是**可选**的英文腿，只在「失败那一步确实带了 `en`」时出现，
+  落库形态是 `steps[<step>].errorEn`（**不**新增 `last_error_en` 列：不触迁移、中英在同一条 UPDATE 里成对写入、
+  管理台列表的 `SELECT` 零改动）。消费端（管理台 `AdminUsersView`）的判据是「**两个字段都在才按 locale 选**」，
+  不是用 `errorEn` 替掉 `error`；重排（retry）与步骤重跑成功都会清掉两腿。
 - **幂等口径（重要）**：只有 `state='failed'`（或 `done`/`awaiting_credential` 但 `llm-binding` 步 `failed`）
   才会真的把**第一个失败步**重置成 `pending` 并清 `last_error`；**其它状态原样返回、不碰库**
-  （`onboarding.js:285-287`）——所以重复点「重试」是个 `200` 的 no-op，不会重跑已完成的开户。
+  （`onboarding.js:318-320`）——所以重复点「重试」是个 `200` 的 no-op，不会重跑已完成的开户。
 - 本端点**不**创建新用户、**不**新建 `fde_onboarding` 行（那是 §2.9 创建路径的事）。
 
 ### `POST /api/admin/users/:id/offboarding/retry`
