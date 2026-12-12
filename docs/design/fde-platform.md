@@ -184,7 +184,7 @@ The dev server inside the container **still listens** on ports (4000+), it is ju
 | **SameSite kills the iframe**: the portal is on `station.a.com`, the preview on `b.com` → cross-site → inside the iframe the cookie is not sent, and the preview shows the login page | **Put the FDE pages under the same registrable domain as the portal**: portal = `station.<base>`, preview = `alice-p-4000.fde.<base>`. Same site → `SameSite=Lax` sends normally inside the iframe. ⚠️ **the P1 preview grant credential is no longer the portal session cookie**: the portal issues a one-time ticket, and forwardAuth exchanges it for **a host-only preview cookie on the preview host** (the portal session cookie is host-only and is never sent to the preview domain) — the same registrable domain layout is kept so that "the preview host's own cookie" is same-site inside the iframe; details in [portal.md](../api/portal.md) §2.5/§2.7/§2.8 |
 | CSP / caching / Referer leaks | `Content-Security-Policy: frame-ancestors https://station.<base>`; `Cache-Control: private, no-store`; `Referrer-Policy: no-referrer` |
 
-### 6.4 Traefik 骨架（H-B，决策者 2026-09 定稿，issue #5）
+### 6.4 Traefik skeleton (H-B, decision-maker 2026-09 final, issue #5)
 
 ```yaml
 # ===== static configuration (traefik.yml / CLI args) =====
@@ -275,38 +275,38 @@ http:
         # responseForwarding.flushInterval must be set small (<=100ms), otherwise the token stream is buffered into one chunk (topology.md §6 item 5)
 ```
 
-> **预览链路 Cookie 边界（B2，已用 `traefik:v3` + `traefik/whoami` 实跑验证）**：`fde-auth` 的 `authRequestHeaders` 是**最小 allowlist**——forwardAuth 只收到 `X-Forwarded-*`（Host/Uri/Method/Proto）与 `Cookie`（预览凭证 `__Host-fde_preview`；portal session cookie 为 host-only、到不了预览 host）。放行后 `strip-cookie` 中间件**删除 `Cookie`**，保证预览上游（dev server）收到的请求头里**没有 `Cookie`**（whoami 回显：上游无 `Cookie` 头）。**方法覆盖（#263 复测补实，2026-10-13）**：剥除对 **GET/POST/PUT/PATCH/DELETE 全方法一致**（同版本 `traefik:v3.7.13` 干净试验台 + 现网 echo 双方法复测），B2 承诺成立；曾疑似的「只对读方法生效」不可复现，已证伪关单。应用自己的会话凭证因此**不得依赖 Cookie**，要走 `Authorization: Bearer`（告知面见 `~/AGENTS.md` 预览访问节第 7 条 / #262）。**302 阶段**：forwardAuth 返回 `302 + Set-Cookie + Location` 时，Traefik 把该响应**原样透传给浏览器**（不剥离 `Set-Cookie`、不缓存）；`Location` 必须用**绝对 URL**（portal §2.7 第 6 步已如此，相对路径会被 Traefik 改写成相对 forwardAuth 地址）。
+> **Preview-link Cookie boundary (B2, already verified by a real run with `traefik:v3` + `traefik/whoami`)**: `fde-auth`'s `authRequestHeaders` is a **minimal allowlist** -- forwardAuth receives only `X-Forwarded-*` (Host/Uri/Method/Proto) and `Cookie` (the preview credential `__Host-fde_preview`; the portal session cookie is host-only and cannot reach the preview host). After allowlisting, the `strip-cookie` middleware **deletes `Cookie`**, ensuring the request headers the preview upstream (dev server) receives have **no `Cookie`** (whoami echo: upstream has no `Cookie` header). **Method coverage (#263 re-tested and confirmed, 2026-10-13)**: stripping is **consistent across GET/POST/PUT/PATCH/DELETE** (same-version `traefik:v3.7.13` clean testbed + live echo two-method re-test), the B2 promise holds; the once-suspected "only effective for read methods" is not reproducible and has been falsified and closed. The app's own session credentials therefore **must not rely on Cookie**, but go through `Authorization: Bearer` (for the notice see `~/AGENTS.md` preview-access section item 7 / #262). **The 302 stage**: when forwardAuth returns `302 + Set-Cookie + Location`, Traefik **passes that response through to the browser verbatim** (does not strip `Set-Cookie`, does not cache); `Location` must be an **absolute URL** (portal §2.7 step 6 already does this; a relative path would be rewritten by Traefik into a path relative to the forwardAuth address).
 
-> **预检与 deny 的 CORS（#241，2026-10-11 在 `traefik:v3.7.13` 真机实测）**：① **预检免鉴权在 portal 完成**（不在边缘加 `cors`/`headers` 中间件）：上游 dev server 自己已回 `Access-Control-Allow-Origin`，Traefik 的 CORS 中间件在反向代理**之前**写头、`ReverseProxy` 对后端响应是 **`Add` 而非 `Set`**，叠加后客户端会收到两个 `Access-Control-Allow-Origin` → 浏览器报「contains multiple values」而打断本已正常的带凭据请求。预检被 portal 判为放行后，Traefik 将 `OPTIONS` 原样转发给上游，由应用自己回 `Access-Control-Allow-*`（实测 204 + 全套头）。② **deny 分支的响应头会被 Traefik 透给客户端**：auth 子响应返回 `403` 时，客户端收到的状态码、响应体与**自定义响应头**均为 portal 所发（实测 `Access-Control-Allow-Origin`/`-Allow-Credentials`/`Vary` 均出现；`Connection`/`Keep-Alive` 这类逐跳头会被丢掉）。因此 ACAO 回显只需在 portal 的 deny 分支做（详 portal.md §2.7）。
+> **Preflight and deny CORS (#241, measured on real hardware with `traefik:v3.7.13` on 2026-10-11)**: 1. **preflight is allowed without auth at portal** (no `cors`/`headers` middleware added at the edge): the upstream dev server already returns `Access-Control-Allow-Origin` itself; Traefik's CORS middleware writes headers **before** the reverse proxy, and `ReverseProxy` does **`Add` rather than `Set`** on the backend response, so stacked the client receives two `Access-Control-Allow-Origin` -> the browser reports "contains multiple values" and breaks an otherwise-healthy credentialed request. After the preflight is judged allowed by portal, Traefik forwards `OPTIONS` verbatim to the upstream, and the app returns `Access-Control-Allow-*` itself (measured 204 + full set of headers). 2. **the deny branch's response headers are passed through by Traefik to the client**: when the auth sub-response returns `403`, the status code, response body, and **custom response headers** the client receives are all sent by portal (measured: `Access-Control-Allow-Origin`/`-Allow-Credentials`/`Vary` all appear; per-hop headers like `Connection`/`Keep-Alive` are dropped). So echoing ACAO only needs to be done in portal's deny branch (see portal.md §2.7).
 
-portal 的 `/api/forward-auth` 逻辑：**解析 `X-Forwarded-Host` → 精确查 `port_allocations.hostname` → 按 token 哈希查 `preview_grants`（一次性 ticket / host-only 预览 cookie；portal 自身会话才查 `login_sessions`）→ 按 `exposure` 授权**（**不解析 session cookie 的 `sub`**）。端口/槽位白名单、审计日志都在这里做；执行顺序与失败语义见 [portal.md](../api/portal.md) §2.7 与 [topology.md](topology.md) §5.2，此处不重复定义。
+portal's `/api/forward-auth` logic: **parse `X-Forwarded-Host` -> look up `port_allocations.hostname` exactly -> look up `preview_grants` by token hash (one-time ticket / host-only preview cookie; only portal's own session looks up `login_sessions`) -> authorize by `exposure`** (**does not parse the session cookie's `sub`**). Port/slot allowlisting and audit logging all happen here; for execution order and failure semantics see [portal.md](../api/portal.md) §2.7 and [topology.md](topology.md) §5.2, not redefined here.
 
-**管理台入口已落实（#450 / feat-261105-01，2026-11-05）**：管理面不再只是「同一个 host 上多几个
-`/api/admin/*` 端点」，而是**独立入口 + 独立 host**——entrypoint `adminsecure`（端口 9443，静态配置里写死）
-+ host `admin.<伞域>`（`ADMIN_PUBLIC_HOST` 可覆盖）。该入口只挂三条 router（管理 API `/api/admin/*`、
-登录相关 `/api/auth/*` + `/api/me`、SPA catch-all），全部带 `tls: {}`（证书来自 `dynamic/tls.yml` 装载面）；
-用户入口用更高优先级（300）的 deny 路由把 `/api/admin/*` 挡成 `404`，管理台入口则用显式排除规则把
-白名单以外的 `/api/*` 同样挡成 `404`。**预览路由仍只挂用户入口**（管理台 host 够不到别人的预览）。
-能力边界因此由「host × entrypoint 的交集」决定，与页面在哪个 origin 渲染无关（hash 路由不改）。
-细节与真机验证矩阵见 [`../deploy/edge-routing.md`](../deploy/edge-routing.md)。
+**The admin console entry is in place (#450 / feat-261105-01, 2026-11-05)**: the admin plane is no longer just "a few more
+`/api/admin/*` endpoints on the same host", but a separate entrypoint + separate host** -- entrypoint `adminsecure` (port 9443, hardcoded in the static config)
++ host `admin.<伞域>` (overridable by `ADMIN_PUBLIC_HOST`). This entrypoint mounts only three routers (admin API `/api/admin/*`,
+auth-related `/api/auth/*` + `/api/me`, SPA catch-all), all with `tls: {}` (certs loaded from `dynamic/tls.yml`);
+The user entrypoint uses a higher-priority (300) deny route to block `/api/admin/*` as `404`, while the admin entrypoint uses explicit exclusion rules to block
+non-allowlisted `/api/*` as `404` too. **Preview routes still mount only on the user entrypoint** (the admin host cannot reach others' previews).
+Capability boundaries are therefore decided by the intersection of "host x entrypoint", independent of which origin the page renders in (hash routing unchanged).
+For details and the real-machine verification matrix, see [`../deploy/edge-routing.md`](../deploy/edge-routing.md).
 
-**管理台导航是左侧分组侧栏（issue #818）**：顶栏只留「我是谁 / 我怎么出去」（标题 · 身份 ·
-语言 · 登出），15 项栏目全部下沉到侧栏的 **6 个组**（用户与工位 / 模型与能力 / 平台接入 / 平台配置 /
-运行观察 / 宏）+ 底部固定一项「关于」（不分组：它不帮人做决定）。侧栏与正文是**两个独立滚动面**，
-窄屏（< 900px）自动收成 44px 图标轨，全词提示靠 CSS 的 `:focus-within` / `:focus-visible` 出（键盘可达，
-不做汉堡抽屉）。**展开策略**：默认只展开当前路由所在组，导航时强制展开目标组（刚点进去的组收起着 =
-看不见自己在哪）；「跳到…」过滤态下所有组强制展开，清空即恢复。展开态存浏览器 `localStorage`，键
-`admin.nav.expanded`（值 = 组 id 数组）——**它是「这台浏览器今天想看哪几组」，不是账号属性，故不进 DB**。
-组名是新的 i18n 键 `admin.navGroup.*`（`admin.tabs.*` 那 15 项的名字与路由一个字没改）。
-**组图标是自维护内联 SVG**（不引图标库）：几何在 `portal/frontend/src/lib/icons.ts`，渲染只走
-`components/AppIcon.vue`；取不到键 ⇒ 空 `<svg>` 不抛（少一个装饰，而不是整块导航没了）。
-新增图标的流程与「什么时候才值得换成图标库」的触发条件写在该文件头注释里（后续 #817 复用同一套规矩）。
+**Admin console nav is a grouped left sidebar (issue #818)**: the top bar keeps only "who am I / how do I get out" (title / identity /
+language / logout), all 15 sections sink into the sidebar's **6 groups** (Users & workspaces / Models & capabilities / Platform access / Platform config /
+Runtime observability / Macros) + one pinned item "About" at the bottom (no group: it doesn't help anyone decide). The sidebar and the content are **two independent scroll surfaces**,
+narrow screens (< 900px) auto-collapse into a 44px icon rail, full-word tooltips come from CSS `:focus-within` / `:focus-visible` (keyboard-accessible,
+no hamburger drawer). **Expansion policy**: by default only the group of the current route is expanded, navigating forces the target group expanded (the group you just clicked into staying collapsed =
+you can't see where you are); under the "Jump to..." filter state all groups are force-expanded, clearing restores it. Expansion state is stored in the browser `localStorage`, key
+`admin.nav.expanded` (value = array of group ids) -- **it is "which groups this browser wants to see today", not an account attribute, so it does not go into the DB**.
+Group names are new i18n keys `admin.navGroup.*` (the names and routes of those 15 items in `admin.tabs.*` are not changed by a single character).
+**Group icons are self-maintained inline SVG** (no icon library imported): the geometry is in `portal/frontend/src/lib/icons.ts`, rendering goes only through
+`components/AppIcon.vue`; a missing key => an empty `<svg>` is returned and it does not throw (one decoration missing, not the whole navigation gone).
+The procedure for adding an icon and the trigger condition for "when it's worth switching to an icon library" are written in that file's header comment (later #817 reuses the same rules).
 
-**路由由 portal 生成、经 reconciler 幂等发布到 Traefik file provider，与 DB 的端口分配表同源**（DB 事务写 `port_allocations` + route outbox/revision，§8.1）——不允许手工改，也不允许 FDE 容器打 label 自注册（「路由表里没有 = 不可达」「FDE 不能自注册路由」这两条性质必须成立）。动态配置文件含全部虚拟 key，宿主文件权限 **600**，仅 portal 可写、Traefik 只读（topology.md §6 第 8 条）。
+**Routes are generated by portal and idempotently published to the Traefik file provider via reconciler, same source as the DB port allocation table** (DB transaction writes `port_allocations` + route outbox/revision, §8.1) -- manual edits are not allowed, nor are FDE containers allowed to self-register via labels (the two properties "not in the route table = unreachable" and "FDE cannot self-register routes" must hold). The dynamic config file contains all virtual keys, host file permission **600**, writable only by portal and read-only for Traefik (topology.md §6 item 8).
 
-> **LLM 网关凭据入口收紧（H-B）**：LLM 网关数据面只接受 Traefik 经 `fde-<name>-llm` router 注入的 `Authorization` 头；网关须显式**拒绝**其它凭据输入通道（`X-API-Key`、HTTP Basic、cookie、query token）——否则容器可绕过「来源子网 → 身份」判定直接出示凭据（topology.md §4-L7）。
+> **LLM gateway credential entry tightened (H-B)**: the LLM gateway data plane accepts only the `Authorization` header injected by Traefik via the `fde-<name>-llm` router; the gateway must explicitly **reject** other credential input channels (`X-API-Key`, HTTP Basic, cookie, query token) -- otherwise a container can bypass the "source subnet -> identity" determination and present credentials directly (topology.md §4-L7).
 
-> **安全前提（ipAllowList / ClientIP 均按 request remote address 判定，不读 `X-Forwarded-For`）**：容器**直达宿主 Traefik（host:443）、中间无任何代理**，是「来源子网 = 身份」成立的前提。作为配置约束写死：public entryPoint 不配 `forwardedHeaders.insecure`；`ipAllowList` / `ClientIP` 不配基于 XFF 的 `ipStrategy`（`depth` / `excludedIPs`）。**验收项**：伪造/重复 `X-Forwarded-For` 头不得影响来源判定（topology.md §10 证据 8 的反向断言）。
+> **Security premise (ipAllowList / ClientIP both judge by request remote address, does not read `X-Forwarded-For`)**: containers go **directly to the host Traefik (host:443), with no proxy in between**, which is the premise for "source subnet = identity" to hold. Written as a config constraint: the public entryPoint does not configure `forwardedHeaders.insecure`; `ipAllowList` / `ClientIP` do not configure an XFF-based `ipStrategy` (`depth` / `excludedIPs`). **Acceptance item**: forged/duplicated `X-Forwarded-For` headers must not affect source determination (the reverse assertion of topology.md §10 evidence 8).
 
 ### 6.5 访问分级（沿用 Codespaces 词汇）
 
