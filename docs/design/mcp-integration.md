@@ -83,27 +83,27 @@ notifications/cancelled   {requestId, reason}     ← sent when the user hits st
 
 ---
 
-## 2. 三种形态（这张表决定一切）
+## 2. The three form factors (this table decides everything)
 
-| 形态 | 谁持有进程 | 生命周期 | 能保住什么 | P1 |
+| Form factor | Who holds the process | Lifecycle | What survives | P1 |
 |---|---|---|---|---|
-| **① run 内** | worker（一 run 一 fork，`agentd.js:1106`） | run 结束 kill 进程组 | 本次 run 内的连接/会话 | ✅ |
-| **② FDE 容器内常驻** | agentd（跨 run） | 空闲回收 / 崩溃重启 | 跨 run 的连接、会话、PTY、后台任务 | ❌ P2 |
-| **③ 平台侧共享 hub** | 平台（跨 FDE） | 平台运维 | 跨 run + 跨 FDE，凭据与审计集中（**不含配额承诺**） | ✅ 已交付（见文首「现状」；形态② 仍未交付） |
+| **① inside a run** | worker (one fork per run, `agentd.js:1106`) | kills the process group when the run ends | the connections/sessions inside this run | ✅ |
+| **② resident inside the FDE container** | agentd (across runs) | idle reclamation / restart on crash | cross-run connections, sessions, PTYs, background tasks | ❌ P2 |
+| **③ platform-side shared hub** | the platform (across FDEs) | platform operations | cross-run + cross-FDE, credentials and audit centralized (**no quota commitment**) | ✅ delivered (see the "current state" note at the top of this doc; form factor ② is still not delivered) |
 
-**反例入库**：`touwaka/data/skills/erix-ssh`（frozen draft，`is_resident: 1`）自述等四样东西
-（常驻进程契约 / 权限边界 / 凭据处理 / 用户可见审计）——**没有一样属于「包」**。
-⇒ skill 包禁止常驻/会话/持久化形状（`skill-authoring.md` §5，发布校验硬拒）。
+**A counter-example is on file**: `touwaka/data/skills/erix-ssh` (frozen draft, `is_resident: 1`) self-describes four things
+(the resident-process contract / permission boundary / credential handling / user-visible audit) —— **no single one of them belongs to the "package"**.
+⇒ skill packages forbid the resident/session/persistence shape (`skill-authoring.md` §5, hard-rejected by publish validation).
 
-`resident` 的**当前**取值口径（一行说完，别再看旧版的「P1 只接受 `false`」）：
+The **current** accepted values of `resident` (one line, do not go back to the old "P1 only accepts `false`"):
 
-| 取值 | 现状 | 说明 |
+| Value | Current state | Notes |
 |---|---|---|
-| `false` | ✅ 接受 | 形态①（run 内），默认 |
-| `platform` | ✅ 接受 | 形态③ 已交付（见文首「现状」） |
-| `container` | ❌ `409 capability_kind_unsupported` | 形态② 未交付 |
+| `false` | ✅ accepted | form factor ① (inside a run), the default |
+| `platform` | ✅ accepted | form factor ③ delivered (see the "current state" note at the top of this doc) |
+| `container` | ❌ `409 capability_kind_unsupported` | form factor ② not delivered |
 
-> 文首「现状」节里的「§2 写着 P1 只接受 `false`」指的是**当时的范围声明**，以本表为准。
+> The "§2 says P1 only accepts `false`" in the "current state" note at the top of this doc refers to **a scope declaration as of that time**; this table governs.
 
 ---
 
