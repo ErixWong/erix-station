@@ -802,3 +802,47 @@ describe('FilePreviewPanel 四轮复审：焦点归还落空（#1044）', () => 
   });
 
 });
+
+describe('FilePreviewPanel 终评 F1：跨通道切换时旧响应必须失效（#1044）', () => {
+  it('JSON 预览切到非 JSON（PDF）时，旧请求迟到不许改标题', async () => {
+    // 反例（终评 99% 置信度、给了复现步骤）：切到 b.pdf 后不会再调 loadJson，序号不变，
+    // 旧响应回来仍被判「当前」⇒ 头部显示 📄 a.txt，正文却是 PDF。只判正文抓不到，必须判标题。
+    let resolveA: ((r: Response) => void) | undefined;
+    vi.stubGlobal('fetch', vi.fn(() => new Promise<Response>((res) => { resolveA = res; })));
+    const wrapper = mount(FilePreviewPanel, {
+      props: { cwd: '~/projects/demo', path: 'a.txt' },
+      global: { plugins: [i18n] },
+      attachTo: document.body,
+    });
+    await flushPromises();
+    await wrapper.setProps({ path: 'b.pdf' }); // 非 JSON 通道：不会再发 /api/file
+    await flushPromises();
+    resolveA!(okFile('text', 'AAA', 'a.txt')); // 旧请求迟到成功
+    await tick();
+    expect(wrapper.text()).not.toContain('a.txt');
+    expect(wrapper.text()).toContain('b.pdf');
+    wrapper.unmount();
+  });
+
+  it('JSON 预览切到非 JSON 时，旧请求的**失败**也不许盖住新内容', async () => {
+    // 旧请求失败会写 error，而模板里 error 分支排在通道分支之前 ⇒ 整块变成错误页 + 下载链接，
+    // 但下载链接指向新文件。比成功覆盖更难察觉。
+    let rejectA: (() => void) | undefined;
+    vi.stubGlobal('fetch', vi.fn(() => new Promise<Response>((res, rej) => {
+      rejectA = () => rej(new Error('boom'));
+      void res;
+    })));
+    const wrapper = mount(FilePreviewPanel, {
+      props: { cwd: '~/projects/demo', path: 'a.txt' },
+      global: { plugins: [i18n] },
+      attachTo: document.body,
+    });
+    await flushPromises();
+    await wrapper.setProps({ path: 'b.pdf' });
+    await flushPromises();
+    rejectA!();
+    await tick();
+    expect(wrapper.find('[role="alert"]').exists()).toBe(false);
+    wrapper.unmount();
+  });
+});

@@ -8,8 +8,11 @@
 // **为什么用 lg 不用 md**（#1044 F1）：侧栏可拖到 480px（useSidebarWidth 的 SIDEBAR_MAX），
 //   768–1023px 视口放不下「侧栏 480 + 消息 24rem + inline 面板」，硬开面板会横向溢出；
 //   故 inline 面板从 ≥1024px 才开始，窄于此一律走全屏 sheet。
-// **已知妥协**：移动端虽全屏但**不是模态**（role=region、无 aria-modal），键盘 Tab / 读屏可游走到
-// 面板背后的内容。要修得按视口感知加 matchMedia 分支（jsdom 没有 matchMedia 实现，单测钉不住），本单不做。
+// **视口分档的语义**：宽屏（>=1024px）是**并列 region**——无 aria-modal、不锁背景滚动、Tab 不受约束
+// （要能 Tab 到旁边的对话）；窄屏（<1024px）有全屏遮罩，语义就是**真模态**：role=dialog +
+// aria-modal=true + 锁背景滚动（引用计数共享锁，见 useBodyScrollLock）+ Tab 在面板内循环。
+// 档位由 useIsWide（matchMedia）告知；jsdom 无 matchMedia 实现 ⇒ 降级为宽屏（不做额外约束）。
+// 断点与 useViewport 的 WIDE_QUERY（1024px）必须一致，改一处要改两处。
 // 渲染通道（lib/previewRoute.ts 的纯函数按扩展名分流）：
 //   native-json —— 文本/Markdown/图片：/api/file JSON 契约，逐字节沿用 #84 行为
 //                  （Markdown 复用 lib/markdown.ts + mermaid；文本 <pre>；图片 base64 <img>）；
@@ -96,6 +99,11 @@ const mdSourceMode = ref(false);
 // 旧实现只在 onMounted 拉一次 ⇒ 点第二个文件会出现「标题变、内容还是上一个文件」。
 // 顺带清掉上一个文件的降级态与 Markdown 源码态（否则新文件一挂载就先显示旧状态）。
 watch(() => [props.cwd, props.path], () => {
+  // #1044 终评 F1：换目标时**无条件**让在飞请求失效。
+  // 只在 native-json 分支里 ++ 是不够的：JSON 预览切到非 JSON（PDF/音视频/office）时
+  // 不会再调 loadJson，序号不变 ⇒ 旧响应回来仍被判「当前」，把标题写成上一个文件
+  // （实测：切到 b.pdf 后头部仍显示 📄 a.txt）。
+  loadSeq += 1;
   officeFail.value = '';
   mdSourceMode.value = false;
   preview.value = null;

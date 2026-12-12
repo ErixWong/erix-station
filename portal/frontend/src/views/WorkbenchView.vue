@@ -222,7 +222,7 @@ const drawerOpen = ref(false);
 watch([() => store.dirCwd, () => store.sessionId], () => { drawerOpen.value = false; previewTarget.value = null; });
 
 // ---- issue #1041：文件预览面板的目标（由 SidebarPanel emit preview-file 递上来）----
-// 状态为何在视图：面板要是 <main> 内消息 <section> 的**兄弟**（桌面 inline、移动全屏 sheet），
+// 状态为何在视图：面板要是 <main> 内消息 <section> 的**兄弟**（>=1024px inline、更窄走全屏 sheet），
 // 而目录树在 <aside> 里——状态留在侧栏就只能挂回遮罩层。null = 面板未挂载（v-if）。
 const previewTarget = ref<{ cwd: string; path: string } | null>(null);
 function onPreviewFile(payload: { cwd: string; path: string }) {
