@@ -1095,7 +1095,7 @@ usage 与保活：子的 usage 逐字段加进父的 `RUN_FINISHED.usage`（累�
 - 子 run 在界面上**不是会话**：刷新后要从工具卡上的 `runId` 重新拉，没有「最近会话」那个入口。
 - `cancel` 对前台子无效（引擎事实）⇒ 中止只走 signal，界面不提供「停下某个子」的按钮。
 - 名册与账本**无 TTL**，会累积；清理器未写（§18.3）。
-- 子共用父 cwd ⇒ **写并行会互踩**；对外只说「上下文隔离 + 读密集并行」，不多说一分。
+- 子**默认**共用父 cwd，但给了就用给的：`cwdFor = (requested) => path.resolve(requested ?? parentCwd ?? process.cwd())`，其结果成为子的 `cwd`（`runner/lib/delegation.js:263, 280, 302`）——P1 不做子独立 cwd 校验。**可写边界仍是父的**：子的 file/shell 执行走**父的 executeTool** ⇒ 同一个 `registry` ⇒ **同一个沙箱**（`runner/worker.js:1086-1088`，jail 建在 `runner/worker.js:751`），所以子给了越界 cwd 会在工具层被 jail 拒——属预期，不是缺陷。后果：同在父 cwd 里的子 ⇒ **写并行会互踩**；对外只说「上下文隔离 + 读密集并行」，不多说一分。
 - 子的 notes 作用域 = 父的 `sessionId`，且子刻意不给 notes 工具（§18.2）——这是**刻意**，不是疏忽。
 - 子沿用父的折叠策略，因此一个被折叠的子会多付一发摘要调用。
 

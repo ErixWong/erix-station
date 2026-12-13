@@ -1095,7 +1095,7 @@ Usage and liveness: the child's usage is summed field by field into the parent's
 - A child run is **not a session** in the interface: after a refresh it must be re-fetched from the `runId` on the tool card, there is no "recent sessions" entry for it.
 - `cancel` does not reach a foreground child (engine fact) ⇒ abort travels only over the signal, and the interface offers no "stop this child" button.
 - The roster and the ledgers have **no TTL** and accumulate; the cleaner is unwritten (§18.3).
-- Children share the parent's cwd ⇒ **parallel writes trample each other**; describe the capability as "context isolation + read-heavy parallelism" and nothing stronger.
+- Children **default to** the parent's cwd, but a requested one is honoured: `cwdFor = (requested) => path.resolve(requested ?? parentCwd ?? process.cwd())`, and that result becomes the child's `cwd` (`runner/lib/delegation.js:263, 280, 302`) — P1 performs no per-child cwd validation. The **writable boundary stays the parent's**: the child's file/shell execution rides the parent's `executeTool` ⇒ the same `registry` ⇒ the **same single jail** (`runner/worker.js:1086-1088`, jail built at `runner/worker.js:751`), so a child given an out-of-bounds cwd is rejected at the tool layer — expected, not a bug. Consequence: children sitting in the parent's cwd ⇒ **parallel writes trample each other**; describe the capability as "context isolation + read-heavy parallelism" and nothing stronger.
 - A child's notes scope is the parent's `sessionId` and children deliberately get no note tools (§18.2) — that is deliberate, not an oversight.
 - Children reuse the parent's folding strategy, so a folded child costs one extra summariser call.
 
