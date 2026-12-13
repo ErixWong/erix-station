@@ -1382,7 +1382,14 @@ test('#255⑤ portal.md：新端点、新错误码、登录新字段、§2.11a �
   assert.match(site, /\*\*fail-open, no reroute, no redirect\*\*/, '客户端拿不到时 fail-open、不改道不跳转要留（M-17）');
   assert.match(site, /\*\*accepts only positive evidence\*\*/, '用户面只认正面证据要留（M-17）');
   assert.match(site, /\*\*the default must still be `zh-CN`\*\*/, '缺省必须还是 zh-CN 的既有契约要留（M-17）');
-  assert.match(site, /`分派失败: 未知的模板类型`/, '程序真发的界面中文原语必须逐字留在英文文档里（M-17）');
+  assert.match(site, /`分派失败：未知的模板类型`/, '程序真发的界面中文原语必须按代码发出的标点逐字留在英文文档里（M-17；评审 cp-2612131916-z9bm9r 抓到英文侧把全角冒号写成 ASCII，那样 grep 不回字面串）');
+  {
+    // 把这条钉从「文本相等」升级成「与代码发出值相等」：直接读 i18n 里的 dispatchUnknownKind。
+    const locale = fs.readFileSync(path.join(HERE, '../../portal/frontend/src/i18n/locales/zh-CN.ts'), 'utf8');
+    const emitted = locale.match(/dispatchUnknownKind:\s*'([^']+)'/);
+    assert.ok(emitted, 'zh-CN.ts 里必须有 dispatchUnknownKind 的中文值（这条钉的前提）');
+    assert.ok(site.includes('`' + emitted[1] + '`'), '英文文档引用的这条界面中文必须与代码发出的字面串逐字相同（含全角标点）');
+  }
   assert.match(site, /`服务器内部错误`, the literal at portal\/src\/http\.js:1258/, '程序真发的兜底中文原文 + file:line 锚要留在英文文档里（M-17）');
   assert.match(site, /Dispatch failed: unknown template kind\./, '程序真发的 en 界面串要逐字留在英文文档里（M-17）');
   assert.match(site, /\*\*never cuts in on the browser path\*\*/, '账号值绝不在浏览器路径插队（#828 P2b 不许被 #845 回退）要留（M-17）');
