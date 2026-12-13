@@ -1,5 +1,7 @@
 # 技能包编写指南（skill authoring）
 
+> **语言：** [English](skill-authoring.md) · 简体中文
+
 > 给**发布技能的人**（管理员）与**写技能代码的人**（含 agent）看。契约来源：
 > [`capability-market.md`](capability-market.md) §3（包规范/校验）、[`mcp-integration.md`](mcp-integration.md) §4（配置槽、红色形状）。
 > 本文只写「怎么写一个能被市场收下、能被模型正确调用」的包；发布/安装的产品面见前两份。
