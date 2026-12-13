@@ -604,14 +604,14 @@ S1 → S2 → S3 run serially; S4 depends on S3's API shape, but its tests may b
 
 ---
 
-## 16. 与既有决策的关系
+## 16. How it relates to the existing decisions
 
-| 决策 / 文档 | 关系 |
+| Decision / document | Relation |
 |---|---|
-| `AGENTS.md` §7 D8 修订（不预支复杂度） | 本设计照此：不做通用扩展面，一个负载就写一个内置模块 |
-| `event-platform/01` §6.5（零凭据 / 零容器 / 零身份） | coach 全在 portal 内，不新增凭据、不起容器、不建身份 |
-| `event-platform/03` §1（宏 = 范围缩减） | 不修订。本设计**不改**宏模型，只补一条"该是宏还是内置"的四问判据（§1.1） |
-| `event-platform/09` §2（四态判定表） | **复用**其词汇，不另立状态语言（§11；水位线换成 `ticked_at`） |
-| `event-platform/README` §5 第 7 条（管理员定义的宏 + 用户订阅） | **不修订**：coach 不是宏，是内置功能；"用户不能写规则"这条红线不变 |
-| `design/conversation-state.md`（transcript 是文本真相） | 督促走 `postMessage` 的既有预写路径，不另开写入口 |
-| `AGENTS.md` §7 D9（措辞用状态词不给告警色） | 面板状态词照此（§10.5） |
+| `AGENTS.md` §7 D8 revision (do not prepay for complexity) | this design follows it: no general extension surface, one payload means one built-in module |
+| `event-platform/01` §6.5 (zero credentials / zero containers / zero identity) | coach is entirely inside portal; it adds no credentials, starts no container, creates no identity |
+| `event-platform/03` §1 (macro = scope reduction) | not revised. This design **does not change** the macro model, it only adds the four-question criterion for "should this be a macro or a built-in" (§1.1) |
+| `event-platform/09` §2 (four-state verdict table) | **reuses** its vocabulary, does not set up a separate state language (§11; the watermark is changed to `ticked_at`) |
+| `event-platform/README` §5 item 7 (admin-defined macros + user subscriptions) | **not revised**: coach is not a macro, it is a built-in feature; the red line "users cannot write rules" does not change |
+| `design/conversation-state.md` (the transcript is the text truth) | nudging goes through the existing pre-write path of `postMessage`, no new write entry point is opened |
+| `AGENTS.md` §7 D9 (wording uses state words, gives no warning color) | the panel's state words follow it (§10.5) |
