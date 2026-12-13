@@ -48,6 +48,7 @@ const PAIR_WHITELIST = [
   'docs/design/event-platform/05-first-macros.md',
   'docs/design/event-platform/06-execution-and-recovery.md',
   'docs/design/event-platform/07-surfaces-and-panel.md',
+  'docs/design/event-platform/08-watch-and-review.md',
 ];
 
 /** `X.md` → 同目录的 `X.zh.md` */
