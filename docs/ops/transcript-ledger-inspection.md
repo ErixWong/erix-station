@@ -271,25 +271,25 @@ first confirm that no new rows have grown past `created_at`/`append_seq`). Once 
 
 ---
 
-## 3. 别做的事
+## 3. Things not to do
 
-- **不要**在巡检阶段跑任何写语句（本文 §1 全是只读）。
-- **不要**新增迁移文件或改 `docs/data/schema.sql`：这次修数据是**运维动作**，不是 schema 变更（零 DDL）。
-- **不要**顺手「重写整条 record」或「把分片行合并成一行」：那会破坏 `dedup_key` 幂等与 `append_seq` 保序，
-  而 `partOf` 改指链头已经足够让读侧折回一条聚合消息。
-- **不要**把「页面看起来正常」当作账本没问题的证据（§0 的边界说明）。
+- **Do not** run any write statement during the inspection stage (§1 of this text is entirely read-only).
+- **Do not** add a migration file or change `docs/data/schema.sql`: this data repair is an **operations action**, not a schema change (zero DDL).
+- **Do not** casually "rewrite the whole record" or "merge the piece rows into one row": that breaks the idempotence of `dedup_key` and the order that `append_seq` preserves,
+  while re-pointing `partOf` at the chain head is already enough for the read side to fold back into one aggregated message.
+- **Do not** treat "the page looks normal" as evidence that the ledger is fine (the boundary note in §0).
 
 ---
 
-## 4. 与代码侧的关系（谁负责什么）
+## 4. The relation to the code side (who owns what)
 
-| 环节 | 责任方 | 状态 |
+| Step | Owner | Status |
 |---|---|---|
-| 写侧把 `partOf` 写成链 | erix-agent（`orchestrator.js`） | 0.23.x 现状 |
-| 读侧折叠只认一跳 | erix-agent（`store/message-rows.js#foldMessageRows` / `#foldLedgerMessages`） | 上游 **#415** 未修 |
-| 站内展示投影解链 | erix-station（`portal/src/transcript-fold.js#planFold`，**临时闸**） | **#341 已交付**；上游落地并升 pin 后撤闸（源码级哨兵会变红提示） |
-| **引擎 resume 面解链** | erix-station（同一份折叠接在 `runner/lib/store.js#load`，agentd 游标聚合之后） | **#351 已交付**：两类砖化形状在引擎侧一起免疫，存量会话读侧自愈（无需修数据） |
-| 引擎 resume 的账本修数据 | 运维（本文 §2） | 每次升级/巡检后按 §1 判、按 §2 修 |
+| the write side writes `partOf` as a chain | erix-agent (`orchestrator.js`) | the 0.23.x status quo |
+| the read-side fold only understands one hop | erix-agent (`store/message-rows.js#foldMessageRows` / `#foldLedgerMessages`) | upstream **#415**, not fixed |
+| the in-site display projection unwinds chains | erix-station (`portal/src/transcript-fold.js#planFold`, a **temporary gate**) | **#341 delivered**; the gate comes off once upstream lands and the pin is raised (the source-level sentinel turns red to remind you) |
+| **unwinding chains on the engine's resume surface** | erix-station (the same fold wired into `runner/lib/store.js#load`, after the agentd cursor aggregation) | **#351 delivered**: both bricked shapes are immune on the engine side at once, and existing sessions heal on the read side (no data repair needed) |
+| ledger data repair for the engine's resume | operations (§2 of this text) | after every upgrade / inspection, judge by §1 and repair by §2 |
 
 ---
 
