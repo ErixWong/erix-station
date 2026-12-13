@@ -112,45 +112,45 @@ This is what "evidence must be re-checkable" looks like concretely inside a macr
 
 ---
 
-## 6. 场景五：每天 9 点 → 昨天的日报
+## 6. Scenario 5: every day at 9 → yesterday's daily report
 
 | Cell | Value |
 |---|---|
-| `anchor_type` | **用户**（覆盖其所有目录）——第五种锚类型，见 §8.C |
-| `on_state` | `clock: 09:00`（时钟源，**边沿**触发：一天一次） |
-| `action` | 任务型：起一个 run 汇总昨天（哪些 run、哪些提交、哪些红过又变绿） |
-| `criteria` | ① 每条结论带坐标（run id / sha / 文件名）；② **不许出现「应该」「可能」**；③ 报告落文件（不许只在对话里活着） |
-| `budget` | 每用户每日 1 次 |
+| `anchor_type` | **user** (covering all their directories) —— a fifth anchor type, see §8.C |
+| `on_state` | `clock: 09:00` (clock source, **edge** trigger: once a day) |
+| `action` | task type: start a run that summarises yesterday (which runs, which commits, which went red and then turned green) |
+| `criteria` | ① every conclusion carries coordinates (run id / sha / file name); ② **"should" and "maybe" must not appear**; ③ the report lands in a file (it must not live only inside the conversation) |
+| `budget` | once per user per day |
 
-**时钟源是特殊的**：它不是「某对象处于某状态」，是「到点了」。所以它的 `object_key` 是日期
-（`clock:2026-11-08`），`state='tick'`——**幂等键因此天然是「一天一次」**，不需要额外去重。
-这是时钟源唯一比别的源简单的地方。
+**The clock source is special**: it is not "some object is in some state", it is "the time has come". So its `object_key` is the date
+(`clock:2026-11-08`), `state='tick'` —— **the idempotence key is therefore naturally "once a day"**, no extra de-duplication needed.
+This is the only place where the clock source is simpler than the other sources.
 
-⚠ **但它是「状态型」伪装成「边沿型」的陷阱**：如果 tick 因为容量满被跳过，`clock:2026-11-08`
-这一天就永远不会有 `tick` 了 ⇒ 日报**静默缺失**。⇒ 时钟源的谓词必须能补：
-「今天还没有 `tick` 且已过 09:00」才是触发条件，而不是「刚好 09:00」。
+⚠ **But it is the trap of a "state type" disguised as an "edge type"**: if the tick is skipped because capacity is full, `clock:2026-11-08`
+that day never gets a `tick` ⇒ the daily report is **silently missing**. ⇒ The clock source's predicate must be able to catch up:
+"today has no `tick` yet and 09:00 has passed" is the trigger condition, not "exactly 09:00".
 
-**这条与站内 §8.87 同源**：判据落在「刚好那一刻」上，错过就没了；落在「状态」上才能补。
+**This shares its root with §8.87 on this station**: a criterion placed on "exactly that instant" is gone once you miss it; only one placed on a "state" can catch up.
 
 ---
 
-## 7. 场景六：预览端口起了但应用回 502
+## 7. Scenario 6: the preview port is up but the app answers 502
 
 | Cell | Value |
 |---|---|
-| `anchor_type` | **端口**（或目录） |
+| `anchor_type` | **port** (or directory) |
 | `on_state` | `preview: listening-but-unhealthy` |
-| `action` | 通知型：投一句话到该目录会话（附「403/502 分别是什么意思」） |
-| `criteria` | 容器内 `curl -sS -o /dev/null -w '%{http_code}' 127.0.0.1:<port>/` 拿到 2xx/3xx（**零凭据**，见下） |
-| `budget` | 每端口每日 2 次 |
+| `action` | notification type: deliver one line to that directory's session (attaching "what 403 and 502 each mean") |
+| `criteria` | inside the container, `curl -sS -o /dev/null -w '%{http_code}' 127.0.0.1:<port>/` returns 2xx/3xx (**zero credentials**, see below) |
+| `budget` | twice per port per day |
 
-**这个场景的价值：它说明某些源天然长在容器里。**
+**The value of this scenario: it shows that some sources naturally live inside the container.**
 
-- 平台侧要知道「应用回什么」需要**一张预览票**（无票是 403，票要人点）——那是能力注入问题。
-- 容器内 `curl 127.0.0.1:<port>` **零凭据、零出网**，而且正好是「应用自己看到的世界」。
+- For the platform side to know "what the app answers" it needs **a preview ticket** (no ticket means 403, and the ticket needs a person to click it) —— that is a capability-injection question.
+- Inside the container, `curl 127.0.0.1:<port>` has **zero credentials and zero egress**, and it is exactly "the world the app itself sees".
 
-⇒ 照抄 `collectListeners` 的形态：**探测在容器、结果捐在心跳载荷里、写失败只 warn、新鲜度在读侧过滤**
-（[02](02-event-model-and-verdict.md) §4）。**不要为了这个去给平台发探针票。**
+⇒ Copy the shape of `collectListeners`: **the probe runs in the container, the result is donated in the heartbeat payload, a write failure only warns, freshness is filtered on the read side**
+([02](02-event-model-and-verdict.md) §4). **Do not issue a probe ticket to the platform for this.**
 
 ---
 
