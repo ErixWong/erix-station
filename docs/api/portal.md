@@ -1196,15 +1196,15 @@ Both kinds **keep the output field names unchanged** (zero front-end changes). T
 
 ---
 
-### 2.13 API 令牌（#736：脚本 / agent 不再走登录、不再寄邮件）
+### 2.13 API tokens (#736: scripts / agents no more logging in, no more emailed codes)
 
-> **当前状态（261125 停用）**：三个管理台端点（签发/列表/吊销）**已停用**——`portal/src/http.js`
-> 里模块级常量 `TOKEN_ROUTES_ENABLED=false` 门掉路由匹配 ⇒ `POST/GET/DELETE /api/admin/users/:login/tokens[/:id]`
-> 一律落通用 `404 not_found`。但 **Bearer 认证缝仍生效**（`Authorization: Bearer` 照常验令牌、发 `X-Auth-Method: api_token`、不发 `Set-Cookie`）；`api_tokens` 库里 0 行 ⇒ 任何 Bearer 恒 `401`。怎么打开：把 `TOKEN_ROUTES_ENABLED` 改成 `true`（就一个常量）。为什么关：全仓 0 个调用方 + 「不过期、代签的管理员钥匙」没人敢签，界面单 #746 已关；详见。下面的**契约表、错误码、三步 curl 全部保留**——它们描述的是「启用后」的契约。
+> **Current state (disabled on 261125)**: the three admin console endpoints (mint / list / revoke) **are disabled** —— `portal/src/http.js`
+> where the module-level constant `TOKEN_ROUTES_ENABLED=false` gates the route matching —— the constant is at portal/src/http.js:105 and the gate at portal/src/http.js:1937 ⇒ `POST/GET/DELETE /api/admin/users/:login/tokens[/:id]`
+> all land on the generic `404 not_found`. But **the Bearer authentication seam is still in force** (`Authorization: Bearer` verifies tokens as usual, sends `X-Auth-Method: api_token` —— emitted at portal/src/http.js:6392 —— and sends no `Set-Cookie`); `api_tokens` has 0 rows in the database ⇒ any Bearer is always `401`. How to open it: change `TOKEN_ROUTES_ENABLED` to `true` (just one constant). Why it is closed: 0 callers repo-wide + nobody dares to sign "an admin-signed key that never expires", and the UI ticket #746 is already closed; see the details. The **contract table, the error codes and the three-step curl below are all kept** —— they describe the contract "after it is enabled".
 
-长期 runner、脚本、agent 要调 portal API，以前只能「登录换会话 cookie」；开了邮箱
-验证码的账号每次口令步都寄一封真邮件且永远拿不到会话。`api_tokens` 表早已存在（DDL
-`docs/data/schema.sql:128`）但代码里零 INSERT——本节就是补这块，不是新发明。
+Long-lived runners, scripts and agents that need to call the portal API could previously only "log in to trade for a session cookie"; an account
+with the email verification code turned on sends a real email at every password step and never gets a session. The `api_tokens` table has long existed (the DDL
+`docs/data/schema.sql:128`) but the code contains zero INSERT —— this section fills exactly that gap, it is not a new invention.
 
 **设计口径（已拍板）**：
 - **签发权**：只有 admin 能签（代 FDE）；本期**不做**自助签发。
