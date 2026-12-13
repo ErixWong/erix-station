@@ -407,7 +407,7 @@ the model is jailed in the project cwd, and a file it writes would turn the user
 ### 4.9 "Macro session": a concept M7 cannot avoid
 
 a run must hang on a session (`runs.session_id NOT NULL`), so "file + notification" still needs a session.
-The first version suggests: **reuse one macro session per (user, macro)**, `origin = macro:<name>`, title `<宏名> · 长期` — kept verbatim, the literal title format emitted by portal/src/macro-scheduled.js:58.
+The first version suggests: **reuse one macro session per (user, macro)**, `origin = macro:<name>`, title `<宏名> · 长期` — kept verbatim: that is the title format written verbatim in the source comment `portal/src/macro-scheduled.js:58`; the code emits `<template name>` followed by the `· 长期` suffix constant (`MACRO_SESSION_TITLE_SUFFIX`, `:23`), so only the name part is substituted.
 
 Three reasons; the second is the key one:
 
