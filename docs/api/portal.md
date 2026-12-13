@@ -5765,9 +5765,9 @@ portal only asks "is this event stream tier". Verified just now (engine installe
 
 Errors: `400 validation_failed` (count/byte overflow, `payload` not an object, `client_event_id` malformed); `401 token_invalid / token_revoked`; `403 run_ownership_mismatch`; `404 run_not_found`; `409 lease_lost`; `409 run_terminal` (a terminal run no longer accepts events——terminal barrier, runner §7.6); `429 rate_limited`; 5xx unbounded backoff retry (§9.13).
 
-### 9.5 `POST /api/internal/heartbeat`（U4：心跳 + 租约续期）
+### 9.5 `POST /api/internal/heartbeat` (U4: heartbeat + lease renewal)
 
-请求（间隔 **15s** ⚠️）：
+Request (interval **15s** ⚠️):
 
 ```json
 {
@@ -5780,22 +5780,22 @@ Errors: `400 validation_failed` (count/byte overflow, `payload` not an object, `
 }
 ```
 
-> **版本是构建产物，不是运维旋钮**（issue #404 结案）。三个版本字段一律来自 FDE 镜像构建期烘进去的
-> `/opt/erix/build-info.json`（`runner/Dockerfile` 写、`runner/lib/build-info.js` 读）；读不到就报
-> `unknown`，**不再有 `'0.1.0'` 这类兜底常量**——一个看起来合法的假值比空值更难发现。
-> `ERIX_AGENT_VERSION` 只剩 override 身份（默认不设，portal 仅在显式钉值时注入）。
+> **Versions are build artifacts, not ops knobs** (issue #404 closed). The three version fields uniformly come from the file baked into the FDE image at build time:
+> `/opt/erix/build-info.json` (written by `runner/Dockerfile`, read by `runner/lib/build-info.js`); if it cannot be read it reports
+> `unknown`, **there is no longer any fallback constant like `'0.1.0'`**——a plausible-looking fake value is harder to spot than an empty one.
+> `ERIX_AGENT_VERSION` only retains override status (unset by default; portal injects it only when a value is explicitly pinned).
 
-| 字段 | 说明 |
+| Field | Description |
 |---|---|
-| `agent_version` | **erix-agent（引擎）版本**，构建产物；portal 会落账到 `containers.agent_version`（仅当与现值不同，见下）。空/缺 ⇒ 不写，**不会拿 `unknown` 去覆盖上一次的真值**（兼容旧 agentd） |
-| `runner_version` | station runner 自身版本（`additive`，旧 portal 忽略） |
-| `build_revision` | 构建所用 git commit（`additive`；本地/dev 构建为 `unknown`） |
-| `runs[].run_id` | 当前活跃 run 的 id |
-| `runs[].status` | `running`（agentd 只上报在跑的 run；终态 run 在 U2 后即从列表移除）。其余值保留、portal 忽略 |
-| `runs[].worker_pid` | 该 run 的 worker 进程 pid（观测用） |
-| `runs[].claim_token` | **逐 run 携带**：本次认领的 `claim_token`（§9.3）。portal 对每个 run 校验「当前有效租约的 claim_token == 请求携带值」后决定是否续租（runner §4.2） |
+| `agent_version` | the **erix-agent (engine) version**, a build artifact; portal books it into `containers.agent_version` (only when different from the current value, see below). Empty/missing ⇒ do not write, **it will not use `unknown` to overwrite the previous true value** (compatible with old agentd) |
+| `runner_version` | the station runner's own version (`additive`, ignored by old portal) |
+| `build_revision` | the git commit used for the build (`additive`; local/dev builds are `unknown`) |
+| `runs[].run_id` | the id of the currently active run |
+| `runs[].status` | `running` (agentd only reports runs that are running; a terminal run is removed from the list right after U2). Other values are reserved, portal ignores them |
+| `runs[].worker_pid` | the worker process pid for this run (for observation) |
+| `runs[].claim_token` | **carried per run**: the `claim_token` of this claim (§9.3). portal decides whether to renew by checking, for each run, that "the claim_token of the currently valid lease == the value carried in the request" (runner §4.2) |
 
-响应 `200`（**部分失败**：单个 run 的租约丢失不使整次心跳失败）：
+Response `200` (**partial failure**: losing one run's lease does not fail the whole heartbeat):
 
 ```json
 {
@@ -5809,53 +5809,53 @@ Errors: `400 validation_failed` (count/byte overflow, `payload` not an object, `
 }
 ```
 
-| 字段 | 说明 |
+| Field | Description |
 |---|---|
-| `now` | 服务端时间（供 agentd 校时） |
-| `stop_run_ids` | portal 侧 `cancel_requested_at` 已置位但 SSE `stop_request` 可能未达的 run——**停止指令的兜底通道**（SSE 为主、心跳为备）；agentd 对列出的 run 执行 abort |
-| `revoked` | 保留字段，**当前恒为 `false`**：吊销不走 200——`authenticateContainer` 对 `revoked_at` 非空的行在鉴权阶段直接 `401 token_revoked`（审计 #34 F-C；agentd 的 200 分支仅作同径兜底） |
-| `runs[]` | **逐 run 续租结果**。未出现在请求 `runs[]` 里的 run 不产生结果行 |
-| `runs[].lease` | `renewed`（claim_token 匹配，已续租 `lease_until = now + 90s` ⚠️）或 `lease_lost`（claim_token 不匹配——该 run 已被 re-claim / 租约易主） |
-| `runs[].lease_until` | 仅 `lease: renewed` 时返回（续租后的到期时刻） |
-| `runs[].reason` | 仅 `lease: lease_lost` 时返回：`reclaimed`（已 re-claim）/ `released`（已被 U12 释放）/ `terminal`（已终态） |
-| `models` | 下行 LLM 数据面配置（#117）：`{ main: {model, type}, embedding?, vision? }`，值为 LiteLLM 的 `model_name`（**不是** DB 槽位里的 `model_info.id`）；无 active LiteLLM binding → `null`。模型名的漂移对账见下「模型名对账（#289）」。#309 的下行形状：`{ main: { model, type, context_window?, max_output_tokens? }, embedding?, vision? }` —— `main` 可额外带 `context_window` 与 `max_output_tokens`（与门户模型列表**同一个 `toModel()` 生效值**，且**按对账后的新名**取同一个 deployment；回退口径与别名对照表见 §4.9），**只在非 null 时带键**（没值就整个键不出现，不是 `key: null`）。⚠ **#316：两个键的值是**归一后的正整数**（门户侧与 runner 同一条 `positiveIntOrNull()` 判据）：存成数字串的窗口（`"262144"`）会**以 number** 下行；真小数（`262144.5`）/ `≤0` / 非数字算「不可得」⇒ 那个键**不出现**（而不是把一个 runner 一定会丢掉的值发下去）。⚠ **切片 1.5 的行为变化（有意）**：`max_output_tokens` 现在是**生效值**（没手填过则是 `floor(context_window/4)`，§4.9 的四级回退链、同一份算法）⇒ **配了 `context_window` 但从未手填过预算的存量部署现在开始带这两个键**（不再与 #309 之前逐字节相同）——这正是本切片的卖点：缺元数据不再等于关压缩。「两键都不出现」现在只剩**连 `context_window` 都没配**（以及拿不到目录）那几种；而**不注入 gateway 的老调用形状仍逐字节不变**（兼容面，测试钉着）。名字就 `max_output_tokens` 一个拼写（与门户 DTO 同名同值，别名对照表见 §4.9）。embedding/vision 不带元数据。元数据**复用对账那一次 `GET /model/info`**（不新增网关调用），网关抖动/未注入 client 时退回无元数据且不抛错；runner 接线是 #309 切片 2 |
+| `now` | server time (for agentd clock sync) |
+| `stop_run_ids` | runs whose portal-side `cancel_requested_at` is set but whose SSE `stop_request` may not have arrived——**the fallback channel for the stop command** (SSE primary, heartbeat backup); agentd executes abort for the listed runs |
+| `revoked` | reserved field, **currently always `false`**: revocation does not go through 200——`authenticateContainer` gives `401 token_revoked` directly at the auth stage for rows with a non-null `revoked_at` (audit #34 F-C; agentd's 200 branch is only a same-path fallback) |
+| `runs[]` | **per-run renewal results**. A run not present in the request `runs[]` produces no result row |
+| `runs[].lease` | `renewed` (claim_token matched, lease renewed to `lease_until = now + 90s` ⚠️) or `lease_lost` (claim_token mismatch——this run has been re-claimed / the lease changed hands) |
+| `runs[].lease_until` | returned only when `lease: renewed` (the expiry moment after renewal) |
+| `runs[].reason` | returned only when `lease: lease_lost`: `reclaimed` (already re-claimed) / `released` (already released by U12) / `terminal` (already terminal) |
+| `models` | downstream LLM data-plane config (#117): `{ main: {model, type}, embedding?, vision? }`, the value is a LiteLLM `model_name` (**not** the `model_info.id` in the DB slot); no active LiteLLM binding → `null`. For model-name drift reconciliation see "Model-name reconciliation (#289)" below. The #309 downstream shape: `{ main: { model, type, context_window?, max_output_tokens? }, embedding?, vision? }` —— `main` may additionally carry `context_window` and `max_output_tokens` (the **same `toModel()` effective value as the portal model list**, and it fetches the same deployment **by the reconciled new name**; for the fallback convention and the alias mapping table see §4.9), **carrying the key only when non-null** (if there is no value the whole key is absent, not `key: null`). ⚠ **#316: the values of the two keys are** normalized positive integers **(the same `positiveIntOrNull()` criterion on both the portal side and runner): a window stored as a numeric string (`"262144"`) goes downstream **as a number**; a real decimal (`262144.5`) / `≤0` / non-number counts as "unavailable" ⇒ that key **is absent** (rather than sending down a value the runner will surely drop). ⚠ **Slice 1.5's behavior change (intentional)**: `max_output_tokens` is now the **effective value** (if never hand-filled it is `floor(context_window/4)`, the four-level fallback chain of §4.9, the same algorithm) ⇒ **existing deployments that set `context_window` but never hand-filled the budget now start carrying these two keys** (no longer byte-identical to before #309)——this is exactly this slice's selling point: missing metadata no longer equals disabling compression. "Both keys absent" now only remains in the cases where **even `context_window` is unset** (and the catalog cannot be fetched); and **the old call shape without an injected gateway stays byte-identical** (compatibility surface, pinned by tests). There is only one spelling of the name, `max_output_tokens` (same name and value as the portal DTO, alias mapping table in §4.9). embedding/vision carry no metadata. The metadata **reuses that one `GET /model/info` from the reconciliation** (no new gateway call); on gateway flakiness / an un-injected client it falls back to no metadata and does not throw; the runner wiring is #309 slice 2 |
 
-语义（与 runner §4.2 U4 一致）：
+Semantics (consistent with runner §4.2 U4):
 
-- **续租**：portal 对每个 run 校验 `claim_token` 匹配当前有效租约 → 续租（`lease_until = now + 90s` ⚠️）；不匹配 → `lease: lease_lost`。
-- **`lease_lost` vs `revoked`**：`lease_lost` 是 **run 级**（单个 run 的租约被取代）→ agentd **本地 abort 该 run 的 worker、丢弃其缓冲与 spool**，不再续传该 run 的任何写；`revoked` 是 **容器级**（token 吊销 / offboard）→ agentd 停领新任务、drain（abort 全部在跑 run → 等 worker 退出；v0.1.x 这一步还包含「清理 worktree」，D8 修订后 agentd 不再创建 worktree ⇒ 无此清理动作）后退出。`revoked` **不在 `200` 内表达**：吊销由鉴权阶段 `401 token_revoked` 给出（SSE revoke / claim 401 / heartbeat 401 三径同源，issue #22）；`401/5xx` 对非吊销原因才是整次心跳失败（指数退避重试）。
-- **停止兑底**：`stop_run_ids` 是 portal 侧 `cancel_requested_at` 已置位但 SSE `stop_request` 可能未达的 run 的兑底通道（SSE 为主、心跳为备）。
+- **Renewal**: portal checks, for each run, that `claim_token` matches the currently valid lease → renews (`lease_until = now + 90s` ⚠️); mismatch → `lease: lease_lost`.
+- **`lease_lost` vs `revoked`**: `lease_lost` is **run-level** (a single run's lease was superseded) → agentd **aborts that run's worker locally, discards its buffer and spool**, and stops re-sending any write for that run; `revoked` is **container-level** (token revoked / offboard) → agentd stops claiming new tasks and drains (aborts all running runs → waits for workers to exit; in v0.1.x this step also included "cleaning up the worktree", and after the D8 revision agentd no longer creates a worktree ⇒ there is no such cleanup action) then exits. `revoked` is **not expressed inside `200`**: revocation is given by the auth stage's `401 token_revoked` (SSE revoke / claim 401 / heartbeat 401, three paths share one source, issue #22); `401/5xx` is a whole-heartbeat failure only for non-revocation reasons (exponential backoff retry).
+- **Stop fallback**: `stop_run_ids` is the fallback channel for runs whose portal-side `cancel_requested_at` is set but whose SSE `stop_request` may not have arrived (SSE primary, heartbeat backup).
 
-幂等：天然幂等（覆盖写 `last_heartbeat`、续 lease）。portal 侧判定：**连续 3 次心跳丢失（45s ⚠️）判容器死**；run 级处置走租约到期 re-claim（runner §6.4）。
+Idempotency: naturally idempotent (overwrite-write `last_heartbeat`, renew lease). portal-side determination: **3 consecutive missed heartbeats (45s ⚠️) marks the container dead**; run-level handling goes through lease-expiry re-claim (runner §6.4).
 
-错误：`400 validation_failed`（`runs[].claim_token` 缺失/格式非法）；`401 token_invalid / token_revoked`；`429 rate_limited`；5xx 无限退避重试（§9.13）。
+Errors: `400 validation_failed` (`runs[].claim_token` missing/malformed); `401 token_invalid / token_revoked`; `429 rate_limited`; 5xx unbounded backoff retry (§9.13).
 
-#### 模型名对账（#289）
+#### Model-name reconciliation (#289)
 
-LiteLLM 侧带外改名（管理员在网关 UI 改 `model_name`）后，`fde_llm_bindings.*_model_name` 与 per-FDE virtual key 的 `models` 白名单**两处快照同时过期** ⇒ 数据面按名字拒请求，用户看到的却是 auth 类 403。心跳路径上 portal 会自愈这个漂移。
+After an out-of-band rename on the LiteLLM side (an admin changes `model_name` in the gateway UI), the `fde_llm_bindings.*_model_name` and the per-FDE virtual key's `models` allowlist **expire as two snapshots at the same time** ⇒ the data plane rejects requests by name, but the user sees an auth-type 403. On the heartbeat path portal self-heals this drift.
 
-- **触发点**：**只有 U4 心跳**（`internal.heartbeat` → `getFdeLlmHeartbeatModels(pool, user.id, { gateway: ctx.llmGateway })`）。**不是定时任务**——没有独立循环、没有 portal 启动扫描；FDE 不在跑（无心跳）就完全不产生写。
-- **判据**：`model_info.id → model_name`。id 是稳定身份（Station 槽位存的就是它），名字是可改的别名 ⇒ 拿 id 反查到的名字与库里不同即漂移。
-- **动作顺序（固定，反序会造出持续 403）**：
-  1. 先 `POST /key/update` 把该 FDE virtual key 的 `models` 白名单扩成**新旧名并存**（旧名不摘：摘掉对修 403 无必要，且会打断仍带旧名在飞的流量）；
-  2. 后 `UPDATE fde_llm_bindings SET <命中列>, updated_at = now() WHERE fde_id=$1 AND state='active'`（只 SET 漂移列，多槽位漂移合成一条 UPDATE）。
+- **Trigger point**: **only the U4 heartbeat** (`internal.heartbeat` → `getFdeLlmHeartbeatModels(pool, user.id, { gateway: ctx.llmGateway })`). **Not a scheduled task**——there is no separate loop, no portal startup scan; if the FDE is not running (no heartbeat) it produces no writes at all.
+- **Criterion**: `model_info.id → model_name`. The id is the stable identity (that is exactly what the Station slot stores), the name is a mutable alias ⇒ the name reverse-looked-up from the id differs from the one in the DB, that is drift.
+- **Action order (fixed; reversing it produces a persistent 403)**:
+  1. first `POST /key/update` to widen that FDE virtual key's `models` allowlist to **both the old and new names coexisting** (the old name is not removed: removing it is unnecessary for fixing 403 and would interrupt traffic still in flight under the old name);
+  2. then `UPDATE fde_llm_bindings SET <hit column>, updated_at = now() WHERE fde_id=$1 AND state='active'` (only SET the drifted columns; multi-slot drift is merged into one UPDATE).
 
-  反序（先回写 DB、后扩白名单）会留下「DB 已是新名 / key 仍只认旧名」的窗口——下行新名立刻被 key 白名单拒，且这个分叉**不会被下一次心跳自愈**（下一次心跳比对时两边已一致）。
-- **三种保守放行（全部只 `console.warn`、不抛错，心跳照常返回 `200`，下行继续用旧名）**。运维按 `reason` 字面量 grep（前缀 `[llm] binding model name reconcile`）：
+  Reversing (write back to DB first, widen the allowlist after) leaves a window of "the DB already has the new name / the key still accepts only the old name"——the downstream new name is immediately rejected by the key allowlist, and this fork **will not be self-healed by the next heartbeat** (by the next heartbeat's comparison the two sides already agree).
+- **Three conservative pass-throughs (all only `console.warn`, no throw, the heartbeat still returns `200`, downstream keeps using the old name)**. Ops grep by the `reason` literal (prefix `[llm] binding model name reconcile`):
 
-  | 情形 | 日志行 | `reason` 字面量 |
+  | Case | Log line | `reason` literal |
   |---|---|---|
-  | 网关不可达 / `GET /model/info` 抖动 | `... reconcile skipped` | `model_list_unavailable` |
-  | `model_info.id` 不在网关返回的映射里（模型已删/换 id） | `... reconcile skipped` | `unknown_model_id` |
-  | `/key/update` 失败 | `... reconcile failed` | **无 `reason` 字段**（只有 `slots` / `error_status`） |
-  | 白名单已扩但回写 `fde_llm_bindings` 抛错 | `... reconcile failed` | `binding_update_failed` |
+  | gateway unreachable / `GET /model/info` flaky | `... reconcile skipped` | `model_list_unavailable` |
+  | `model_info.id` not in the mapping returned by the gateway (model deleted / id changed) | `... reconcile skipped` | `unknown_model_id` |
+  | `/key/update` failed | `... reconcile failed` | **no `reason` field** (only `slots` / `error_status`) |
+  | allowlist widened but writing back `fde_llm_bindings` threw | `... reconcile failed` | `binding_update_failed` |
 
-  第四行是安全态而非半残态：key 已接受新旧两名 ⇒ 下行旧名照样可服务，绝不下行新名（否则出现「DB 旧名 / 下行新名」分叉）。
-- **已接受代价**：
-  - 带外改名到「下一次心跳 + 映射 TTL」之间仍发旧名，最坏 ≈ 心跳间隔 15s + `model_list` 缓存 60s ⇒ 这段时间的 403 不消除，只是**不再无限持续**；
-  - `unknown_model_id` 在心跳路径**只 warn 不失败**——这条路径上抛错只会砸到 agentd，砸不到用户；用户可见的 fail-fast 在切片 B2（消息发送前预检）。
-- **TTL 缓存按 client 对象身份分槽**（`llm.js` 模块内单槽缓存，`ttlMs` 缺省 60s）⇒ 接线**必须**传 serve 启动时的 `ctx.llmGateway` 单例；在心跳路径里 `createLlmGatewayClient(...)` 现造 client 会让身份比较恒不相等 ⇒ **每次心跳多打一次 `GET /model/info`**。此约束由 `portal/test/llm-reconcile.test.js` 的端到端用例钉住（两跳心跳断言 `listModels` 只被调一次）。
-- **本切片不新增错误码**：`llm_model_not_found` 属切片 B2，尚未登记在 §错误码表，别按它 grep。
+  The fourth row is a safe state, not a half-broken one: the key already accepts both the old and new names ⇒ serving the downstream old name still works, and the downstream new name is never used (otherwise a "DB old name / downstream new name" fork appears).
+- **Accepted cost**:
+  - between an out-of-band rename and "the next heartbeat + the mapping TTL" the old name is still sent, worst case ≈ heartbeat interval 15s + `model_list` cache 60s ⇒ the 403 during that window is not eliminated, it just **no longer persists indefinitely**;
+  - `unknown_model_id` on the heartbeat path **only warns, does not fail**——throwing on this path would only hit agentd, not the user; the user-visible fail-fast is in slice B2 (pre-check before sending a message).
+- **The TTL cache slots by client-object identity** (a single-slot cache inside the `llm.js` module, `ttlMs` defaults to 60s) ⇒ the wiring **must** pass the `ctx.llmGateway` singleton from serve startup; constructing a client on the spot with `createLlmGatewayClient(...)` on the heartbeat path makes the identity comparison always unequal ⇒ **each heartbeat fires one extra `GET /model/info`**. This constraint is pinned by the end-to-end case in `portal/test/llm-reconcile.test.js` (a two-hop heartbeat asserts `listModels` is called only once).
+- **This slice adds no new error code**: `llm_model_not_found` belongs to slice B2, not yet registered in the § error-code table, do not grep by it.
 
 ### 9.6 `PUT /api/internal/runs/:id/state`（U2：run 状态收敛）
 
