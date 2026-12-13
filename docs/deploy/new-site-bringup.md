@@ -27,7 +27,7 @@ a passing answer.
 | Resource | Why | Verify it now (command → expected) |
 |---|---|---|
 | Docker Engine + Compose v2 | the whole stack runs on Compose | `docker version` and `docker compose version` → both print a version, no error |
-| The entry ports you decided on, free on the host | the shipped edge static file binds `8090` (`web`), `8443` (`websecure`) and `9443` (`adminsecure`) (`deploy/traefik/traefik.yml:12`, `:16`, `:29`); a site that wants `80`/`443` supplies its own static file (§2.1) | `ss -tlnp` shows nothing bound to the ports you chose (the shape of the check is the one in `deploy/README.md` §"端口与本机避让") |
+| The entry ports you decided on, free on the host | the shipped edge static file binds `8090` (`web`), `8443` (`websecure`) and `9443` (`adminsecure`) (`deploy/traefik/traefik.yml:12`, `:16`, `:29`); a site that wants `80`/`443` supplies its own static file (§2.1) | `ss -tlnp` shows nothing bound to the ports you chose (the shape of the check is the one in `deploy/README.md` §"Ports and avoiding clashes on the host (env §0)") |
 | A wildcard DNS zone `*.<base>` → this host | previews and the admin host resolve under it; the preview host grammar is `<fde>-p-<portLabel>.<base>` (`docs/env.md` §1) | resolve any throwaway name `probe.<base>` and it answers with the host's public address |
 | A certificate that covers `*.<base>` | the admin host `admin.<base>` **always** needs TLS; the user surface `station.<base>` needs it once you enable the HTTPS entry (§2.1) (`docs/deploy/edge-routing.md` §5) | you can place a `tls.crt`/`tls.key` pair (placement and the reload handle are owned by `docs/deploy/edge-routing.md` §5, not re-taught here) |
 | A public entry port in front of the host | users reach the site from outside | from a machine off the host, `openssl s_client -connect <host>:<secure-port> -servername station.<base>` completes a handshake once the edge is up **and** the TLS entry is enabled (§2.1) (proven form: `docs/deploy/edge-routing.md` §5 end) |
@@ -228,7 +228,7 @@ a `sha256` for each applied file and **refuses to start** when a recorded checks
 (`portal/src/migrate.js:346-348` for incremental files, `portal/src/migrate.js:318-322` for the frozen
 baseline `docs/data/schema.sql`). Editing an already-applied migration — even a comment — therefore
 breaks every existing database on its next start (a comment-only edit did exactly that; see
-`deploy/migrations/README.md` "baseline 校验和失配了怎么办", issue #977). New schema evolution is always a
+`deploy/migrations/README.md` "What to do when the baseline checksum mismatches (the recovery path, issue #977)"). New schema evolution is always a
 **new** file in `deploy/migrations/`.
 
 ## 5. Health check
