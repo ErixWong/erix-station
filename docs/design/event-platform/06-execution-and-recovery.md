@@ -175,26 +175,26 @@ so the claim "cross-session memory doesn't exist" (§3) doesn't hold for macro s
 
 ---
 
-**第 2 部分 · 回灌：审查（完成 → 复查 → 灌回去）与恢复（失败 → 分诊 → 救回来）**
+**Part 2 · Feedback: review (done → re-check → feed back) and recovery (failure → triage → rescue)**
 
 ---
 
-> 状态：可研（2026-11-08）。上游：[09](03-macro-model-and-catalog.md) 词汇表、[10](05-first-macros.md) 第一版宏、
-> [03](02-event-model-and-verdict.md) 判决、[02](02-event-model-and-verdict.md) §7 回环。
-> 决策者口径（2026-11-08）：「参数在模板里定义就好」；两条流程原文见 §11/§12 开头。
+> Status: feasibility (2026-11-08). Upstream: the vocabulary of [09](03-macro-model-and-catalog.md), the first-version macros of [10](05-first-macros.md),
+> the verdict of [03](02-event-model-and-verdict.md), the loop-back of [02](02-event-model-and-verdict.md) §7.
+> Decision-maker's caliber (2026-11-08): "defining the parameters in the template is enough"; the original text of the two flows is at the start of §11/§12.
 
 ---
 
-## 9. 先接受一条简化：参数进模板，不进订阅
+## 9. First accept one simplification: parameters go into the template, not into the subscription
 
-上一轮我把 `threshold` / `phases` 放进订阅参数。**产品上第一版不该这么做**，理由：
+Last round I put `threshold` / `phases` into the subscription parameters. **The first version shouldn't do this product-wise**, for these reasons:
 
-- 参数进订阅 ⇒ 同一个宏在不同人手里有 N 种行为，**运维无法审计「这个宏到底在干什么」**
-- 宏的全部价值是「范围缩减」：管理员定义一次，所有人行为一致，最坏成本可算
-- 现在也没有第二个用户提出过参数需求
+- parameters into the subscription ⇒ the same macro has N behaviors in different people's hands, **ops can't audit "what this macro is actually doing"**
+- a macro's entire value is "scope reduction": the admin defines it once, everyone behaves the same, the worst-case cost is computable
+- and no second user has ever raised a parameter need
 
-⇒ **模型上**参数仍然分两类（源的 `state` 枚举 vs 规则参数，[09](03-macro-model-and-catalog.md) §14.8），
-但**第一版所有参数写在宏模板里**，订阅只有「开 / 关 + 作用域」。等真有人需要再开。
+⇒ **in the model**, parameters are still split into two kinds (the source's `state` enum vs rule parameters, [09](03-macro-model-and-catalog.md) §14.8),
+but **the first version writes all parameters into the macro template**, and the subscription has only "on / off + scope". Enable it once someone actually needs it.
 
 ---
 
