@@ -5195,7 +5195,7 @@ and the full `/actions` projection with zero audit); the two interleaving cases 
   > { "session_id": "s_3kd9", "run_id": "9d3b2f1e-...",
   >   "roundSeq": 143,          // the seq of that round's round_start on the server side; null if never observed (the frontend discards the whole frame on that basis)
   >   "round": 2,               // round number (for display; reconciliation uses only roundSeq)
-  >   "text": "还在流的那段正文", // contains **only the current round**; reset when the round changes (never stitched across rounds into a sentence the UI never showed)
+  >   "text": "the text still streaming", // contains **only the current round**; reset when the round changes (never stitched across rounds into a sentence the UI never showed)
   >   "reasoning": "…",         // accumulated independently, not reset per round; the UI does not display it today, used for manual troubleshooting
   >   "chunks": 42,             // number of text chunks in this round (not the number of reasoning chunks)
   >   "truncated": false,        // true only when this round's text exceeds the buffer cap 16384
