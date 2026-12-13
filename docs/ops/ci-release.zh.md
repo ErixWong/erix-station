@@ -4,8 +4,7 @@
 
 > 面向：主 agent / 运维。覆盖 `.github/workflows/ci.yml`（质量门禁 + 镜像构建校验）与
 > `.github/workflows/release.yml`（tag → GHCR 三镜像 + digest 清单）。
-> 不替代：`docs/design/deploy-contract.md`（应该是什么样）、`docs/env.md`（参数口径）、
-> `docs/ops/deployment-2026-10-10.md`（实际部署成了什么样）。
+> 不替代：`docs/design/deploy-contract.md`（应该是什么样）、`docs/env.md`（参数口径）。
 >
 > 三条硬口径：**① 只用 `ubuntu-latest` 单一运行器（禁止 matrix）；② 镜像名全小写；
 > ③ 推送关 provenance/sbom，digest 要能和部署机 `docker image inspect .Id` 对上。**
@@ -428,3 +427,21 @@ userspace/端口下发对账 → 预览签票链路 → 去置备 + offboarding 
 - `portal/Dockerfile:2` 与本仓 §1 的前端那一步（步骤 ④）同理：镜像构建阶段也**不能**在 builder 里设 `NODE_ENV=production`。
 - workflow 里嵌 JS 时**不要**用单引号包裹的多行 `node -e '...'`：JS 里的 `''` 会关掉 shell 引号
   （actionlint/shellcheck SC1078 抓到过），一律走 `cat > "$RUNNER_TEMP/x.mjs" <<'MJS'` 再 `node` 执行。
+- **旧容器报 `healthy` 不是新版本的部署证据**（已退场的交接单 2026-10-15）：
+  第一次核对 `fde-alice` healthy，那次跑的还是**上一个**镜像。
+  本版动过 `runner/` ⇒ 说「部署已验」之前先比镜像 id
+  （`docker inspect -f '{{.Image}}' fde-<name>` 与清单 `imageId` 对——口径见上面 §7 第 5 步）。
+- **「变异没红」有两种成因**：覆盖真有缺口，或**变异本身是空操作**
+  （往映射表里加一对本来就存在的映射 ⇒ `rc=0`）。**先证明 diff 真变了行为，再谈覆盖了什么。**
+  这条把一个「绿」正确定性成真覆盖缺口（`StreamPanel.cardOut` 从没喂过非特殊值），补测后同一变异恰 1 红。
+- **说「测试 fake 拦得住」必须附变异测试结果**（已退场的演练记录 2026-10-11，#252：
+  撤预览凭证的谓词写成 `state IN ('active','used')`，而 CHECK 是**双向**的 ⇒ 45 条已消费 ticket 一改就 `23514`；
+  同一条谓词还挂在 offboarding 的「本次是否释放了行」守卫上 ⇒ 重试时整段跳过撤权、步骤仍记 `done`，留下 21 条残渣）。
+- **PR 可能在你的最后一次 push 落地之前就被合并**：一份设计稿 PR 只并进了第一版，审计后的三轮修改全留在分支上
+  （main 里是旧版）。合并前确认 **PR head SHA == 你验过的 SHA**；合并后 `git log` + `grep` 现验 main 是不是最终版——
+  漏了就 rebase 到当前 main 另开 PR（**别** force-push 已合并的分支）。（已退场的交接单 2026-11-30）
+- **改代码/文档一律独立 worktree，提交前先认分支**：共享树里别的会话在你 `git switch -c` 之后、提交之前把分支切走了，
+  提交落到了**别人的分支**上。不伤对方的补救是 `git branch -f <你的分支> <那个提交>`——**不要**去 reset 别人的分支。
+  每次提交前 `git branch --show-current`。（已退场的交接单 2026-11-30）
+- **worker 报「零交付」之前先查 worktree 的 reflog**：活可能已经提交好了，此时重派会让同一个 worktree 出现两个写者
+  （写下这条的前一晚已因此红过一次）。（已退场的交接单 2026-10-15）

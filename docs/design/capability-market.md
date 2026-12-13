@@ -5,7 +5,7 @@
 > Positioning: **the platform materializes a "skill package" into a per-FDE-authorized read-only snapshot (`platform/skills` → in the container `/run/erix/skills`, ro),
 > and turns "how the model knows this thing exists" into a deterministic host-side injection**. The admin console owns publish/retire; the workbench owns browse/install/enable.
 > ⚠ **Since #946 the landing point has changed**: skills are no longer laid down in `~/.erix/skills/`, but in a platform-held content-hash snapshot (the old directory keeps read compatibility only,
-> and the loader no longer sees it) — for snapshots / pointers / rollback see `skill-snapshot-2026-11-29.md`.
+> and the loader no longer sees it) — for snapshots / pointers / rollback see `skill-snapshot.md`.
 > ⚠ **The MCP consumer has shipped** (#946 phases 2a–3d, `2026-11-30`): `kind='mcp'` is no longer 409; in-run stdio / remote
 > HTTP / **platform-side shared hub (form ③)** — all three can be installed and run; the protocol contract, the platform credential file, the authorization criteria, and the metric definitions are in
 > [`mcp-integration.md`](mcp-integration.md), in its opening "current status" (「现状」) section. This page covers only the "package" concept and the general market contract.

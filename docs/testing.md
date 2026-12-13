@@ -315,6 +315,12 @@ Security-regression cases (§3.1/§3.2) **cannot be unit tests alone** — they 
 >     `fetch(url, { headers: { Host: 'manual.example:9999' } })` still arrives with the real target as `Host` (measured: the server saw
 >     `127.0.0.1:<port>`), while `node:http` given `headers: { Host: … }` arrives with exactly the value written. In front of an edge that routes by
 >     hostname, a probe that silently loses its `Host` sees **404 everywhere** and reads like a routing bug ([measured] 261014).
+> 13. **Smoke / acceptance probes must be started from inside a container, not from the host** ([measured] 2026-10-13): a transparent
+>     proxy on the host (iptables OUTPUT owner/cgroup matching + a Host-based router) hijacks requests that **host processes** send to the
+>     station ports and delivers them to a stale instance ⇒ a freshly set password answers `401` and it reads like a platform failure,
+>     while the same request started inside the container's netns is clean (`200`). Recipe: `docker exec station-portal node …`, or a
+>     `--net host` container. **Never read a host `curl` `401` as a platform defect.** Which proxy runs on this machine is a machine fact
+>     ⇒ cold tier `~/projects/docs/station-dev-machine.md`, not this document.
 
 ### 1.4 Current acceptance checklist (P1 / P2 / P3)
 

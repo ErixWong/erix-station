@@ -280,7 +280,7 @@ Portainer 与本平台的关系（平台规范固定，不随环境变化）：P
 | `PLATFORM_DB_USER` / `PLATFORM_DB_PASSWORD` | 迁移身份（DDL/表 owner）；口令存 **600 权限 `deploy/.env`**（§6），⚠️ 必须改 | `station_platform` / — |
 | `PORTAL_DB_USER` / `PORTAL_DB_PASSWORD` | 运行时身份（最小 DML GRANT）；口令存 **600 权限 `deploy/.env`**（§6），⚠️ 必须改 | `station_portal` / — |
 | `MIGRATE_ON_START` | 是否由 portal 在**监听端口前**自动应用增量迁移（`deploy/migrations/*.sql`，身份 `station_platform`）；compose 显式置 **`1`**——P1 单实例平台自动迁移安全，避免「部署后忘跑迁移 → 表缺失」（deploy-contract §3.1） | `1`（单实例）；⚠️ **多实例部署必须置 `0` 并外部跑一次 `node portal/src/cli.js migrate`**（并发 DDL/发布风险不上启动路径） |
-| `PORTAL_IMAGE` | 平台规范固定（规格 §14）；自构建（build context `portal/`） | `erix-station/portal:<git-sha>`（不可变 tag；部署时再 `docker inspect --format '{{.Id}}'` 记 digest） |
+| `PORTAL_IMAGE` | —— 真正承载它的 compose 变量名是 `STATION_PORTAL_IMAGE`（`deploy/docker-compose.yml:135`）；`PORTAL_IMAGE` 是规格 §14 的逻辑名 平台规范固定（规格 §14）；自构建（build context `portal/`） | `erix-station/portal:<git-sha>`（不可变 tag；部署时再 `docker inspect --format '{{.Id}}'` 记 digest） |
 | `POSTGRES_IMAGE` | 平台规范固定（规格 §14）；官方镜像（compose 变量名 `POSTGRES_IMAGE`） | `postgres:16.15`；生产必须 pin 到 `postgres:16.<patch>` **再 pin digest**（⚠️ 具体值部署时由 §9 产出后填） |
 | `TRAEFIK_IMAGE` | 平台规范固定（规格 §14）；官方镜像 | `traefik:v3`；生产必须 pin 到 `traefik:v3.<minor>.<patch>` **再 pin digest**（⚠️ 同上；P1 开发可临时 `traefik:v3` 并记录 resolved digest） |
 | `STATION_DOCKER_PROXY_IMAGE` | 平台规范固定（deploy-contract §5.1）；自构建（build context `deploy/fde-proxy/`）；**compose 无缺省值：缺值即拒 `${VAR:?}`（#643）**，值只从 `deploy/.env` 来 | `erix-station/fde-proxy:<git-sha>`（自研 admission proxy；tecnativa/docker-socket-proxy 方案已废弃）；本地构建写 `:local`，部署 pin 见（issue #27） |
@@ -299,7 +299,7 @@ Portainer 与本平台的关系（平台规范固定，不随环境变化）：P
 | `LITELLM_SALT_KEY` | LiteLLM 加密 DB 凭据的 salt；写入 `litellm` 库数据后不可更改；只放 `deploy/.env`（600） | 独立强随机值 |
 | `LITELLM_DB_USER` / `LITELLM_DB_PASSWORD` | 独立 LiteLLM 数据库角色；新建 DB 数据目录时由 `deploy/db-init/01-litellm.sh` 创建角色与库；容器 `DATABASE_URL` 指向 `station-db:5432/litellm`，不得复用 portal 的 DB 角色 | `litellm` / 独立随机值 |
 | `DATABASE_URL`（LiteLLM 容器） | Compose 内部构造的 PostgreSQL URL，连接 `station-db` 上的 `litellm` 数据库 | `postgresql://litellm:…@station-db:5432/litellm` |
-| `COOKIE_PROFILE` | 平台规范固定（portal.md §2.5 已声明的同步点，本节落地） | `prod`（→ `__Host-fde_session` + `Secure=true`）\| `dev-http`（→ `fde_session_dev` + `Secure=false`，**仅限 HTTP 部署/联调**（无 `Secure` ⇒ 拿不到 `__Host-` 前缀，cookie 被看到即会话被冒用；2026-10-10 首次部署按决策者口径用于私有网 http 部署，代价与 https 两条路线见 #234 与 `docs/ops/deployment-2026-10-10.md`）） |
+| `COOKIE_PROFILE` | 平台规范固定（portal.md §2.5 已声明的同步点，本节落地） | `prod`（→ `__Host-fde_session` + `Secure=true`）\| `dev-http`（→ `fde_session_dev` + `Secure=false`，**仅限 HTTP 部署/联调**（无 `Secure` ⇒ 拿不到 `__Host-` 前缀，cookie 被看到即会话被冒用；2026-10-10 首次部署按决策者口径用于私有网 http 部署，代价与 https 两条路线见 #234）） |
 | `FIREWALL_ENABLED` | 平台规范固定（topology.md §6.1 / deploy-contract.md）；⚠ **未落地**（仓库里零读者 ⇒ §10.7 类 II） | `1`（生产恒 `1`；`0` 仅限无其它宿主服务的隔离开发机——关闭即放弃「FDE→宿主其它端口」收紧） |
 | `TRAEFIK_CONFIG_DIR` | 平台规范固定（deploy-contract.md；由 `DATA_ROOT` 派生）；⚠ **台账名且未落地**（⇒ §10.7） | `/docker/station-edge/`（静态 `traefik.yml` + `dynamic/` 目录 + `acme.json` + `logs/` + `firewall/` 规则文件） |
 | `FIREWALL_RULES_PATH` | 平台规范固定（deploy-contract.md；由 `TRAEFIK_CONFIG_DIR` 派生）；⚠ **未落地**：写 `rules.v4` 的代码与 compose 挂载都还没有（⇒ §10.7 类 II） | `/docker/station-edge/firewall/`（规则文件 `rules.v4`，权限 **600**） |
@@ -484,7 +484,7 @@ Portainer 与本平台的关系（平台规范固定，不随环境变化）：P
 - **不改会怎样**：`revision`/`built_at` 就是 `unknown`——**不是烘进假版本**，CI 的 portal/FDE tripwire 会当场红（`ci.yml` 的 build-info 步骤、`scripts/check-build-info.mjs`）。
 - **口径**：本表不写死取值（版本真相在 `package.json` 与 git 修订）；**部署期不该动它们**，动它们的是构建命令（`ci-release.md` §3/§7）。
 
-`STATION_SKILLS_DIR`（#946 阶段②语义变更，**不是** deploy 旋钮）：FDE 镜像内的 **runner worker** 读它（`runner/worker.js`），portal 从不读 ⇒ env-legs 口径下登记为例外（`deploy/env-legs-exceptions.json`）、不在 deploy 声明面。**旧语义**是「镜像内置的 bundled 技能目录」（`/opt/erix/skills`，镜像 `COPY skills` 烘进去）；**#946 起镜像不再 `COPY skills`，它改成「平台技能只读快照的挂载根」**，默认 `/run/erix/skills`（`platform/skills` ro bind 的容器固定目标）。worker 从 `<STATION_SKILLS_DIR>/active.json` 解析当前快照，把 `skillsDir` 指到 `<root>/snapshots/<active>`——一旦传 `skillsDir`，loader 就**只认那一个目录**（`~/.erix/skills` 与 `<cwd>/.erix/skills` 两条用户通道随之关闭）。机制/回滚见 `design/skill-snapshot-2026-11-29.md`。
+`STATION_SKILLS_DIR`（#946 阶段②语义变更，**不是** deploy 旋钮）：FDE 镜像内的 **runner worker** 读它（`runner/worker.js`），portal 从不读 ⇒ env-legs 口径下登记为例外（`deploy/env-legs-exceptions.json`）、不在 deploy 声明面。**旧语义**是「镜像内置的 bundled 技能目录」（`/opt/erix/skills`，镜像 `COPY skills` 烘进去）；**#946 起镜像不再 `COPY skills`，它改成「平台技能只读快照的挂载根」**，默认 `/run/erix/skills`（`platform/skills` ro bind 的容器固定目标）。worker 从 `<STATION_SKILLS_DIR>/active.json` 解析当前快照，把 `skillsDir` 指到 `<root>/snapshots/<active>`——一旦传 `skillsDir`，loader 就**只认那一个目录**（`~/.erix/skills` 与 `<cwd>/.erix/skills` 两条用户通道随之关闭）。机制/回滚见 `design/skill-snapshot.md`。
 
 **类 C：portal / FDE 实例的运行时属性（3 个，宿主该管）**
 

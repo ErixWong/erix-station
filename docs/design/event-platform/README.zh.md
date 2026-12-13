@@ -102,7 +102,7 @@
 | [`../fde-platform.md`](../fde-platform.md) | **station 的主规格**。本目录不修改它，只引用它的事实（容器/网络/边缘/身份/钱） |
 | [`../principles.md`](../principles.md) | 推导未覆盖场景时仍以它为准；本目录若与它冲突，以它为准并提 issue |
 | [`../conversation-state.md`](../conversation-state.md) | 会话/run/账本三层的现状。本平台的「工作项」**不是**会话 |
-| [`../security-posture-2026-11-05.md`](../security-posture-2026-11-05.md) | 风险清单 R1–R9 / 方案 S1–S6。本平台**不得引入新的凭据暴露面** |
+| 冷层 `~/projects/docs/station-dev-machine.md`（原先持有这些内容的带日期安全现状页已于 2026-12-14 退仓） | 风险清单 R1–R9 / 方案 S1–S6。本平台**不得引入新的凭据暴露面** |
 | [`../../ops/transcript-ledger-inspection.md`](../../ops/transcript-ledger-inspection.md) | 账本形状巡检手册，是本平台「机械源」的第一批真实用例 |
 | [`../../../AGENTS.md`](../../../AGENTS.md) | 最有价值的需求文档：每一节人工仪式都是本平台的候选用例 |
 
