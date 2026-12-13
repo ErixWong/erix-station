@@ -2174,7 +2174,26 @@ Cost red line: `hasTranscript` reads no content; a missing roster directory ⇒ 
 > **Red line: `state` is roster vocabulary (7 values: `queued` / `running` / `completed` / `failed` / `aborted` / `timeout` / `interrupted`), and only `termination` is an engine reason.**
 > The engine's `TERMINATION_TO_STATE` rules everything it does not list as `failed`, and P1 has already normalised `no_tool` / `continuation_exhausted` —— which this site treats as a normal wrap-up —— into `end_turn` ⇒ such children read as `completed` in the roster. So **the UI's severity grading takes `termination` as the authority and goes through `portal/frontend/src/lib/terminationReasons.ts` (`RUN_TERMINATION_SYSERR_REASONS`); do not look only at `state`** —— looking only at `state` would tint as green the terminal states that should be red, such as `persistence_failed` / `final_guard_unverified`. This module only passes through and never normalises (closedness of the write-side vocabulary is an engine invariant; using it as a filter on the read side would only hide real child runs).
 
-Two further known boundaries (not bugs, design §9): the roster and the ledger have no TTL and accumulate (cleanup belongs to a later phase); children share the parent's cwd ⇒ parallel writes trample each other, so externally say only "context isolation + read-heavy parallelism".
+Two further known boundaries (not bugs, boundary list: `docs/design/runner-integration.md` §18.5): the roster and the ledger have no TTL and accumulate (cleanup belongs to a later phase); children share the parent's cwd ⇒ parallel writes trample each other, so externally say only "context isolation + read-heavy parallelism".
+
+**Front-end consumption of `activity=1` (issue #593, implemented)** — the disciplines that decide its cost; every row below was read out of the file it names [measured]:
+
+| Discipline | Shape | Why this shape |
+|---|---|---|
+| what wakes the polling | the current round containing a `delegate` tool card — **not** "the current round contains a tool call" (`portal/frontend/src/composables/useDelegateActivity.ts`) | one roster request per round suffices; a background child must not make the main line pay for it |
+| the interval | a fixed `setInterval` at `DELEGATE_POLL_MS` = 2000 ms (`portal/frontend/src/lib/delegate.ts:55`, **reusing** the drawer's constant instead of opening a second number) plus an `inFlight` single-flight guard (`useDelegateActivity.ts:328`, `:365`) | deliberately **not** the drawer's chained `setTimeout`: under chaining "single-flight" is unfalsifiable (one can always claim the next shot simply has not been issued yet) |
+| a hidden tab | `document.visibilityState !== 'visible'` ⇒ no request is sent while the interval keeps running (`useDelegateActivity.ts:332`) | a background tab must not hold sockets open |
+| failures | silent until `failThreshold` consecutive failures, then the bar degrades into a quiet state (`useDelegateActivity.ts:349`) — the badge is a status surface, never a countdown and never an alarm | a status surface that shouts is worse than one that stays quiet |
+| the live count | `stale` (⚪) children are drawn but **not counted** as live | D9's "⚪ must not be rendered as green": a background child whose roster row stayed `running` is "unknown", not "running" |
+| the badge and the panel | the badge mounts inside the run-status bar (`RunStatusBar.vue:218`) and renders nothing while N = 0 — an empty badge must not take a row; the panel has exactly one mount point (`WorkbenchView.vue:669`) and its open state lives in the store (`stores/workbench.ts:651`, `delegatePanelOpen`), which is what keeps badge and panel to one mount point each | two mount points double every request |
+| the entry point | a panel row opens the **existing** read-only drawer (`DelegateChildDrawer.vue`): `activity` is the summary layer and the drawer is the detail layer, they do not replace each other | the drawer answers "what did it say", the badge answers "is it still running" |
+| colours | badge and row colours come from the station grading ruler (`lib/delegate.ts` riding on `lib/terminationReasons.ts`; the sole source of the red set is `RUN_TERMINATION_SYSERR_REASONS`, `lib/delegate.ts:13`) | the roster's `state` is engine vocabulary — colouring by it paints `persistence_failed` green |
+
+**Why polling and not a second SSE surface** [inference]: a child run owns no event stream (see item 1 above), so SSE would need one subscription per child and would still miss the very shape this polling exists for — a background child whose parent has already ended, where no live socket is left to subscribe to.
+
+**One boundary that stays** [measured]: the `delegate` tool card's preview slot still shows no task text — `getToolPreview`'s `PREVIEW_KEYS` are `command` / `path` / `file_path` / `pattern` / `query` (`portal/frontend/src/lib/toolSummary.ts:5`) and a `delegate` argument carries none of them. The live text lives in the badge, the panel and the drawer, not on the card.
+
+**Explicitly not done (stage 2 of #593)**: slot counts `N/M` [measured: `DelegateActivityBar.vue` carries no capacity field], roster TTL archiving [measured: `portal/src/delegation.js` cleans no roster — only the `activity` cache has a TTL], and a real-time channel (websocket / a second SSE surface / polling the database).
 
 ### 4.5 `POST /api/sessions/:id/stop`
 
@@ -4037,11 +4056,11 @@ Errors expose only the **error code** (no `message`: the tail of the upstream st
 **In one line**: the three things the platform says to the agent (the **addendum convention** of `~/AGENTS.md`, the
 **full-section override** of `~/AGENTS.md`, and **the system prompt of the conversation title**) change from "edit `portal/src/materializer.js` and rebuild the station-portal image" into
 "an administrator edits one line in the console ⇒ it takes effect on the next run / the next rename". The truth lives in `platform_prompts` (migration `0043`, a single-row table).
-The contract (why it is designed this way) is §2–§8 of `docs/design/admin-prompts-panel-2026-11-16.md`; this section is the API wording.
+The contract — including why it is designed this way — is this section: §4.19-1 (read side), §4.19-2 (write side), §4.19-3 (rendering and the byte gate), §4.19-4 (effective timing), §4.19-5 ("the copy actually in effect"). The dated design note this block came out of (issue #596 slice A, 2026-11-16) has been digested into those sections and deleted.
 
 **`""` means "follow the built-in"** (the same semantics in all three columns, no `NULL` ever appears in the DB): the read side therefore does **not need** to tell "not configured" from
 `"configured as empty", `isDefault` has exactly one criterion (`text === ''`). An empty full-section override = **do not override** —— there is no
-configuration called "override with an empty document" (the identity line is appended by code, so the file is never empty).
+configuration called "override with an empty document" (the identity line is appended by code, so the file is never empty). **The database carries no length CHECK on purpose** — the layering is the one migration 0036 established: physical absurdity is the DB's job to stop, while the product's acceptable range is policy that the **write side** enforces (§4.19-2). `updated_by` is a uuid **with no foreign key**, deliberately (migration `0043`: an administrator's row being deactivated or deleted must not take the configuration with it).
 
 **The effective timing is the whole value of this block**, the three differ from each other, and the page must show them one by one:
 
@@ -4079,6 +4098,8 @@ the "never saved" reading of `null`/`null`**. The reason: seeding goes through `
 `updated_at` is `timestamptz NOT NULL DEFAULT now()` ⇒ on a brand-new database that column **has a value** (the moment the migration ran),
 `updated_by` is the NULL. Looking only at `updated_at` would let the interface claim a "last save" that no administrator ever did,
 so the definition of "never saved" hangs on **there being no writer** (criterion `P14`; the migration does not touch `updated_at`, that would disturb deployed databases).
+
+**Why that row is seeded** [measured: `deploy/migrations/0043-platform-prompts.sql`]: `SAVE_SQL` takes the single row with `FOR UPDATE` (`portal/src/platform-prompts.js:229`), and **a table with no row offers it nothing to lock**. Without the seed row, the first two concurrent saves both derive "the other columns" from an empty snapshot and each writes the other's fresh value straight back to `''` (a lost update), and the audit's `previous_*` then records an empty string instead of the value that immediately preceded it. Seeding the row means `FOR UPDATE` always has a lock to take. ⚠ The read side must still cope with "no row at all" (a hand-run `TRUNCATE`, a database carried in from somewhere else) ⇒ the fall-back-to-the-built-in path must never be removed.
 
 ⚠ The `9021` in the example is only "the byte size of today's built-in template rendered as `example`", **not a contract value** ——
 one template edit changes it (the built-in template's truth lives in `materializer.js`, whose red line is zero port numbers and zero umbrella-domain literals in the whole file).
@@ -4211,6 +4232,13 @@ while the DTO's `effectiveText` / `templateBytes` still use `example` (that is a
 Criterion: `P13` (build a group of inputs that the example name fits but the worst-case name does not ⇒ it must be a 400 with no cell written, and pin that the identity line's
 bytes sent in the SQL parameters are exactly the worst-case copy).
 
+**The built-in default texts are bilingual (issue #1008, option A)** [measured]:
+
+- `AGENTS_MD_TEMPLATE_BODY`, `AGENTS_MD_ADDENDUM_HEADER` and `TITLE_SYSTEM_PROMPT` each have an English twin (`AGENTS_MD_TEMPLATE_BODY_EN` at `portal/src/materializer.js:366`, `AGENTS_MD_ADDENDUM_HEADER_EN` at `:456`, `TITLE_SYSTEM_PROMPT_EN` at `portal/src/title-llm.js:58`); the Chinese originals are **not moved by one byte**. The administrator's override / addendum is **copied byte for byte** — language takes no part in any processing of it (when `override !== ''` the locale is not even consulted).
+- **How the language is chosen**: the `~/AGENTS.md` copy follows the **workstation owner's** `users.locale` (looked up by `fde_name`, `portal/src/platform-prompts.js:360`); the conversation-title system prompt follows the **session owner's** `users.locale` (`title-llm.js#titleSystemPromptFor`, `portal/src/title-llm.js:71`). Every value passes through `normalizeUserLocale()`, and **`null` / a dirty value / no row / a failed read ⇒ `zh-CN`** (= the byte-for-byte behaviour before that ticket, which is why its existing criteria did not have to move). The admin console DTO and the HTTP response render the **built-in default text** by the **request language** (`resolveRequestLocale(req)`) — the two questions are different and stay separate.
+- **The write-side byte gate takes the worst case across the two languages**: at save time nobody knows which language this text will later render into, so `agentsMdGateRenderBudget()` (`portal/src/materializer.js:546`) takes `templateBytes` as the **larger** of the two template bodies (`:514`), the addendum section overhead `addendumOverheadBytes` the same way (`:521`), and the identity line the **longer** of the two (for one `fdeName`, max by bytes).
+- The English body's self-discipline: **the item count corresponds one-to-one with the Chinese and the byte count does not exceed it** — and it does **not** reach for raising `AGENTS_MD_INJECT_MAX_BYTES` to get past the write-side gate.
+
 #### 4.19-4 `materializeEnqueued` and the effective timing
 
 After a successful save, **every enabled FDE** (`status IN ('active','awaiting_credential')`, the same
@@ -4293,6 +4321,10 @@ an unconfigured user-space root is `500 internal` (a configuration problem is st
 
 ⚠ **The `example` preview of §4.19-1 and this section's real-workstation rendering are two different things**: §4.19-1's `templateBytes`/`effectiveText` render with the fixed example name `example` (so things are comparable with zero dynamic values), this section uses the real workstation name ⇒ with the same DB input the two byte counts may differ (the identity line grows with the real name).
 Unit tests: `portal/test/platform-prompts-effective.test.js` (`E1`–`E14` + HTTP `H1`–`H4`).
+
+**Wording red lines on this card (issue #801)**: the effective face is **progress, not an alarm** — `stale` is worded as a state and gets no warning background, and "not overridden" must never be worded as "not configured" (the first says *following the built-in*, the second claims *there is nothing at all*). "Reload" answers back (`prompts-reloaded-at` [measured] `portal/frontend/src/views/AdminPromptsView.vue:600`) and, while a draft exists, says outright that reloading discards it.
+
+**Explicitly not done — the other half of "the copy actually sent out"**: the per-run / per-session injection replay (*which* copy one given run ate, through which session). It stays deferred because it needs a **coordinate** before "this run" means anything: a session or a directory (`sessions.cwd`) has to be picked first. Whoever wants that half files a separate ticket and **names the coordinate source** (a session id, or `sessions.cwd`) — "the page can select it" is not a source.
 
 ---
 

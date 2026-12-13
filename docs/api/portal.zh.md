@@ -2174,7 +2174,26 @@ GET /api/sessions/:id/delegates/:childRunId?runId=<parentRunId>&tail=100
 > **红线：`state` 是名册词汇（7 值：`queued` / `running` / `completed` / `failed` / `aborted` / `timeout` / `interrupted`），`termination` 才是引擎 reason。**
 > 引擎的 `TERMINATION_TO_STATE` 把未列出的一切判成 `failed`，而 P1 已把本站当正常收尾的 `no_tool` / `continuation_exhausted` 归一成 `end_turn` ⇒ 这类子在名册里是 `completed`。所以 **UI 分级以 `termination` 为准、过 `portal/frontend/src/lib/terminationReasons.ts`（`RUN_TERMINATION_SYSERR_REASONS`），不要只看 `state`**——只看 `state` 会把 `persistence_failed` / `final_guard_unverified` 这些该红的终态染成绿色。本模块只透传不归一（写侧的词汇封闭性是引擎的不变量，读侧拿它当过滤器只会藏掉真子 run）。
 
-另两条已知边界（不是 bug，设计 §9）：名册与账本无 TTL，会累积（清理是后续期）；子共用父 cwd ⇒ 写并行会互踩，对外只说「上下文隔离 + 读密集并行」。
+另两条已知边界（不是 bug，边界清单见 `docs/design/runner-integration.md` §18.5）：名册与账本无 TTL，会累积（清理是后续期）；子共用父 cwd ⇒ 写并行会互踩，对外只说「上下文隔离 + 读密集并行」。
+
+**`activity=1` 的前端消费口径（issue #593，已实现）**——决定它成本的几条纪律，下面每一格都从它点名的文件里现读 [measured]：
+
+| 纪律 | 形状 | 为什么是这个形状 |
+|---|---|---|
+| 什么唤醒轮询 | 「本轮存在 `delegate` 工具卡」——**不是**「本轮有工具调用」（`portal/frontend/src/composables/useDelegateActivity.ts`） | 一轮一发名册请求就够；后台的子不该让主线替它付钱 |
+| 间隔 | 固定 `setInterval`，`DELEGATE_POLL_MS` = 2000ms（`portal/frontend/src/lib/delegate.ts:55`，**复用**抽屉那个常量，不另开第二个数）+ `inFlight` 单飞守卫（`useDelegateActivity.ts:328`、`:365`） | **故意不用**抽屉那种链式 `setTimeout`：链式之下「单飞」不可证伪（永远可以说「下一发还没发出去」） |
+| 标签页隐藏 | `document.visibilityState !== 'visible'` ⇒ 不发请求，interval 继续跑（`useDelegateActivity.ts:332`） | 后台标签页不许占着连接 |
+| 失败 | 连续失败到 `failThreshold` 之前一律静默，之后那条降级成安静态（`useDelegateActivity.ts:349`）——徽标是状态面，既不是倒计时也不是警报 | 会喊的状态面比安静的更糟 |
+| 活数怎么算 | `stale`（⚪）照样画出来，但**不计**进「在跑」 | D9「⚪ 不得画成绿」：父已终态而名册还留 `running` 的后台子是「未知」，不是「在跑」 |
+| 徽标与面板 | 徽标挂在 run 状态条里（`RunStatusBar.vue:218`），N=0 时什么都不渲染——空徽标不许占一行；面板只有一个挂载点（`WorkbenchView.vue:669`），开关态在 store 里（`stores/workbench.ts:651`、`delegatePanelOpen`），这正是「徽标与面板各一个挂载点」的落点 | 两个挂载点会让每一发请求都翻倍 |
+| 入口 | 面板一行点开**既有的**只读抽屉（`DelegateChildDrawer.vue`）：`activity` 是摘要层，抽屉是详情层，两者不互相替换 | 抽屉答「它说了什么」，徽标答「它还在不在跑」 |
+| 颜色 | 徽标与行的颜色来自本站分级尺规（`lib/delegate.ts` 架在 `lib/terminationReasons.ts` 上；红色集合的唯一来源是 `RUN_TERMINATION_SYSERR_REASONS`，`lib/delegate.ts:13`） | 名册 `state` 是引擎词汇，拿它上色会把 `persistence_failed` 画成绿 |
+
+**为什么是轮询而不是再开一条 SSE** [inference]：子 run 自己没有事件流（见上面第 1 条），SSE 就得一个子一条订阅，而且仍覆盖不到这条轮询存在的理由那个形状——父已经结束、名册还停在 `running` 的后台子，那里已经没有活连接可订阅。
+
+**一条留下的边界** [measured]：`delegate` 工具卡的预览位仍不显示任务文本——`getToolPreview` 的 `PREVIEW_KEYS` 是 `command` / `path` / `file_path` / `pattern` / `query`（`portal/frontend/src/lib/toolSummary.ts:5`），`delegate` 的参数一个都不带。实时文本在徽标、面板与抽屉里，不在卡上。
+
+**明确不做（#593 阶段 2）**：槽位计数 `N/M` [measured：`DelegateActivityBar.vue` 里没有 capacity 字段]、名册 TTL 归档 [measured：`portal/src/delegation.js` 不清名册——只有 `activity` 缓存有 TTL]，以及真·实时通道（websocket / 第二条 SSE / 轮询数据库）。
 
 ### 4.5 `POST /api/sessions/:id/stop`
 
@@ -4037,11 +4056,11 @@ markdown 渲染器，`null` 会渲染成字面量 "null"）。`slug` 形状不�
 **一句话**：平台对 agent 说的三句话（`~/AGENTS.md` 的**补充约定**、`~/AGENTS.md` 的**整段覆写**、
 **会话标题的 system**）从「改 `portal/src/materializer.js` + 重建 station-portal 镜像」变成
 「管理台改一行 ⇒ 下一次 run / 下一次改名生效」。真相在 `platform_prompts`（迁移 `0043`，单行表）。
-契约（为什么这么设计）见 `docs/design/admin-prompts-panel-2026-11-16.md` §2–§8；本节是 API 口径。
+契约（含为什么这么设计）就是本节：§4.19-1（读侧）、§4.19-2（写侧）、§4.19-3（渲染与字节闸）、§4.19-4（生效时机）、§4.19-5（「真正生效的那份文本」）。这块当初出自的那份带日期设计稿（issue #596 A 片，2026-11-16）已消化进上述各节并删除。
 
 **`""` 就是「跟随内置」**（三列同语义，DB 里不出现 `NULL`）：读侧因此**不需要**区分「没配」与
 「配了空」，`isDefault` 判据只有一条（`text === ''`）。整段覆写取空串 = **不要覆写** —— 没有
-「覆写成一份空文档」这种配置（标识行由代码追加，文件永远不为空）。
+「覆写成一份空文档」这种配置（标识行由代码追加，文件永远不为空）。**库里故意不写长度 CHECK** —— 分层是迁移 0036 立下的那一套：物理上的荒谬归 DB 挡，产品可接受的区间是策略、由**写侧**挡（§4.19-2）。`updated_by` 是 uuid 但**故意不建外键**（迁移 `0043`：管理员那行被停用或删掉，不许把配置一起带走）。
 
 **生效时机是这块的全部价值**，三条各不相同，页面必须逐条显示：
 
@@ -4079,6 +4098,8 @@ markdown 渲染器，`null` 会渲染成字面量 "null"）。`slug` 形状不�
 `updated_at` 是 `timestamptz NOT NULL DEFAULT now()` ⇒ 全新库上那一列**有值**（迁移跑过的那一刻），
 `updated_by` 才是 NULL。只看 `updated_at` 就等于让界面宣称一个管理员从没做过的「最后保存」，
 所以「从未保存」的定义定在**没有写者**上（判据 `P14`；不在迁移里动 `updated_at`，那会牵动已部署库）。
+
+**那一行为什么要种** [measured：`deploy/migrations/0043-platform-prompts.sql`]：`SAVE_SQL` 靠 `FOR UPDATE` 锁那一行（`portal/src/platform-prompts.js:229`），而**表里没有行时它什么都锁不到**。不种这一行，头两次并发保存都从空快照派生「其余列」，各自把对方刚写的值直接刷回 `''`（丢更新），审计的 `previous_*` 也就记成空串而不是紧邻的前一个值。把行种出来，`FOR UPDATE` 就永远有锁可拿。⚠ 读侧仍必须能面对「一行都没有」（手工 `TRUNCATE`、从别处搬来的库）⇒ 回落内置那条路径不许删。
 
 ⚠ 例子里的 `9021` 只是「今天这一份内置模板按 `example` 渲染出来的字节数」，**不是契约值** ——
 模板一改它就变（内置模板的真相在 `materializer.js`，红线是它全文零端口数字、零伞域字面量）。
@@ -4211,6 +4232,13 @@ DTO 的 `effectiveText` / `templateBytes` 仍用 `example`（那是给人看的�
 判据：`P13`（造一组「示例名装得下、最坏名装不下」的输入 ⇒ 必须 400 且一格不写，并钉 SQL 送参里
 那份标识行字节就是最坏情况那一份）。
 
+**内置默认文本是双语的（issue #1008，方案 A）** [measured]：
+
+- `AGENTS_MD_TEMPLATE_BODY`、`AGENTS_MD_ADDENDUM_HEADER`、`TITLE_SYSTEM_PROMPT` 各有一份英文件（`AGENTS_MD_TEMPLATE_BODY_EN` 在 `portal/src/materializer.js:366`、`AGENTS_MD_ADDENDUM_HEADER_EN` 在 `:456`、`TITLE_SYSTEM_PROMPT_EN` 在 `portal/src/title-llm.js:58`），中文原件**一个字节都不动**。管理员的 override / addendum **逐字节照搬** —— 语言不参与对它的任何加工（`override !== ''` 时连 locale 都不查）。
+- **语言怎么选**：`~/AGENTS.md` 那一份跟**工位属主**的 `users.locale`（按 `fde_name` 查，`portal/src/platform-prompts.js:360`）；会话标题的 system prompt 跟**会话属主**的 `users.locale`（`title-llm.js#titleSystemPromptFor`，`portal/src/title-llm.js:71`）。取值一律过 `normalizeUserLocale()`，**`null` / 脏值 / 查不到 / 读失败 ⇒ `zh-CN`**（= 那张单之前的逐字节行为，这也是它既有判据一条都不用改的原因）。管理台 DTO 与 HTTP 响应里的**内置默认文本**按**请求语言**渲染（`resolveRequestLocale(req)`）—— 两个问题不同，也保持分开。
+- **写侧字节闸取两种语言的更坏那份**：保存时不知道这份文本日后会渲染成哪种语言，所以 `agentsMdGateRenderBudget()`（`portal/src/materializer.js:546`）的 `templateBytes` 取两份模板正文的**较大**值（`:514`），追加段节头开销 `addendumOverheadBytes` 同理（`:521`），标识行取两者的**更长**那份（同一个 `fdeName`，按字节取 max）。
+- 英文正文的自律：**条数与中文一一对应、字节数不超过中文** —— 而且**不靠抬高** `AGENTS_MD_INJECT_MAX_BYTES` 去绕过写侧闸。
+
 #### 4.19-4 `materializeEnqueued` 与生效时机
 
 保存成功之后给**全部启用中的 FDE**（`status IN ('active','awaiting_credential')`，与全量重建同一条
@@ -4293,6 +4321,10 @@ DTO 的 `effectiveText` / `templateBytes` 仍用 `example`（那是给人看的�
 
 ⚠ **§4.19-1 的 `example` 预览与本节的真工位渲染是两件事**：§4.19-1 的 `templateBytes`/`effectiveText` 用固定示例名 `example` 渲染（为了可对比、零动态量），本节用真工位名 ⇒ 同一份 DB 输入，两处字节可以不同（标识行随真名变长）。
 单测：`portal/test/platform-prompts-effective.test.js`（`E1`–`E14` + HTTP `H1`–`H4`）。
+
+**这张卡的措辞红线（issue #801）**：生效面是**进度，不是警报** —— `stale` 用状态词、不给告警底色；「不覆写」永远不许写成「没配置」（前者说「跟随内置」，后者说「什么都没有」）。「重新读取」要有反馈（`prompts-reloaded-at` [measured] `portal/frontend/src/views/AdminPromptsView.vue:600`），且存在草稿时直说重新读取会丢弃草稿。
+
+**明确不做 ——「真正发出去的那份文本」的另一半**：按 run / 按会话的注入回放（某一个 run 实际吃的是哪一份、经哪个会话）。它留在后面，是因为要先有**坐标**「这个 run」才谈得上意义：得先选定一个会话或一个目录（`sessions.cwd`）。要那半截的人另开一单，并**指明坐标来源**（会话 id，或 `sessions.cwd`）—— 「页面能选」不是来源。
 
 ---
 
