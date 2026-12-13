@@ -678,25 +678,25 @@ to a phase name.
 | T6 orphan processing reclaim | create `state='processing' AND lease_until < now()` | the reaper reclaims it to `pending` (attempts+1) (schema.sql §9 comment) | does not deadlock, returns to publishable |
 | T7 the `active` trigger does not republish routes | forward-auth allowing triggers `allocated→active` (spec §8.6) | the upgrade does not write outbox and does not republish routes (spec §8.6 「不触发路由重发布」 (does not trigger route republication)) | no extra outbox row / no reload |
 
-### 3.6 API 契约（internal U1–U12；契约 = portal §9 + runner §4/§5 + schema.sql）
+### 3.6 API contract (internal U1–U12; contract = portal §9 + runner §4/§5 + schema.sql)
 
-> **本文不重复定义契约**：U1–U12 的请求/响应/错误码以 portal §9.2–§9.13 为唯一事实来源（runner §4.2 同源）。这里只给「契约测试如何接、每端点必测哪些码」。
+> **This document does not redefine the contract**: the request/response/error codes of U1–U12 take portal §9.2–§9.13 as the single source of truth (runner §4.2 is the same source). What this gives is only "how to hook up the contract tests, and which codes each endpoint must test".
 
-#### 3.6.1 错误码统一（400 vs 422 结论）
+#### 3.6.1 Error-code unification (the 400 vs 422 conclusion)
 
-internal 通道与公开端点的 `validation_failed` **统一为 `400`**（portal §9.13 末「✅ 已统一」+ §1.2）。契约测试必须显式断言：
+The `validation_failed` of the internal channel and the public endpoints is **unified to `400`** (end of portal §9.13 「✅ 已统一」 (already unified) + §1.2). The contract tests must explicitly assert:
 
-| 断言 | 期望 |
+| Assertion | Expected |
 |---|---|
-| 载荷非法 → | `400 validation_failed`（**绝不 422**） |
-| 越权资源 → | `403 run_ownership_mismatch` 或 `404`（不泄露存在性，portal §1.2/§9.13） |
-| token 错/吊销 → | `401 token_invalid` / `401 token_revoked` |
-| 租约失配 → | `409 lease_lost` |
-| 终态写 → | `409 run_terminal`（幂等命中视成功，portal §9.13） |
-| ~~checkpoint 旧 revision → `409 checkpoint_stale`~~ | **已退役（#640）**：`checkpoint_stale` 不再由本站任何路径产出（表与端点都没了）；旧 agentd 打过来是 `404 not_found` |
-| 5xx/网络 → | 无限指数退避重试（agentd 侧，portal §9.13/§4.5） |
+| invalid payload → | `400 validation_failed` (**never 422**) |
+| resource not owned → | `403 run_ownership_mismatch` or `404` (does not leak existence, portal §1.2/§9.13) |
+| token wrong/revoked → | `401 token_invalid` / `401 token_revoked` |
+| lease mismatch → | `409 lease_lost` |
+| write after terminal state → | `409 run_terminal` (an idempotent hit counts as success, portal §9.13) |
+| ~~checkpoint with an old revision → `409 checkpoint_stale`~~ | **retired (#640)**: `checkpoint_stale` is no longer produced by any path on this site (both the table and the endpoint are gone); an old agentd hitting it gets `404 not_found` |
+| 5xx / network → | unbounded exponential-backoff retry (on the agentd side, portal §9.13/§4.5) |
 
-#### 3.6.2 U1–U12 契约测试矩阵（必测最小集）
+#### 3.6.2 U1–U12 contract-test matrix (minimum must-test set)
 
 > 以 portal §9 各端点「错误」表为准；下表是**每端点至少覆盖的幂等/错误分支**，实现时逐条落成 `node --test` 用例（打真实 HTTP 或 in-process stub，见 §2.1/§2.2）。
 
