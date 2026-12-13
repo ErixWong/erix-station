@@ -4778,73 +4778,73 @@ one row). The session and directory kinds are **not deduplicated** (one row per 
 - **When present**, the reader's own side assembles it in its own current language (`portal/frontend/src/components/MacroBell.vue`; an unregistered key falls back to
   `title` rather than exposing a bare key name; **when absent**, `title` is shown as is —— **existing rows stay byte-for-byte unchanged**, and the server never rewrites `title` per request language.
 
-### 4.24 宏 / 通知用户面（#526 / #614 / #623：模板、订阅、通知）
+### 4.24 The macro / notification user face (#526 / #614 / #623: templates, subscriptions, notifications)
 
-七条都在用户入口面（`/api/*`，**不**在 `/api/admin/*`——`http.js` 里那几条注释写明了 #450 的边缘白名单
-不允许把它们放进管理台面）。业务全在 `portal/src/macro-routes.js`（`http.js` 只做「匹配 → 鉴权 → 调用 → 发 JSON」），
-数据读写在 `portal/src/macros.js` 与 `portal/src/notifications.js`。
+All seven live on the user entry face (`/api/*`, **not** under `/api/admin/*` —— the comments in `http.js` spell out that #450's edge allowlist
+does not allow them on the admin console face). All the business logic is in `portal/src/macro-routes.js` (`http.js` only does "match → authenticate → call → emit JSON"),
+and reading and writing the data is in `portal/src/macros.js` and `portal/src/notifications.js`.
 
-**七条共同的四件事**（各小节只写差异）：
+**The four things all seven share** (each subsection below records only the differences):
 
-- **谁能调**：一律 `requireSession` ⇒ 任何已登录用户，**属主恒等于当前会话的 user**（`userId` 取自会话，
-  请求里给 `userId` 也没有用——没有任何一条读它）。没有角色门：admin 与普通 FDE 走同一条码路。
-  未带 cookie / 令牌、或会话失效 ⇒ `401 unauthorized`（§1.2）。
-- **错误载体**：**业务侧**的错误经 `MacroError` / `SessionError` 抛出（`http.js:1147`、`:1061` 两处映射到 §1.1 的信封）。
-  ⚠ 但**载体不止这两个**：鉴权与请求体解析这一层抛的是 `HttpError`（未带 cookie / 令牌、会话失效 ⇒ `401 unauthorized`
-  `http.js:5207`、`:5210`；cookie 与 Bearer 同时给 ⇒ `400 ambiguous_credential` `http.js:5169-5173`；`Authorization` 非
-  Bearer ⇒ `401 unsupported_scheme` `http.js:5182`；体超限 / 体不是合法 JSON ⇒ `413 payload_too_large` `http.js:767`、
-  `400 validation_failed` `http.js:790`——这两格只能落在**读请求体**的那条上，本批七条里只有 §4.24.3 的 PUT，
-  其余六条压根不读体）。**分派前还有两道直发信封、不经 throw 的闸**（`403 cross_origin_forbidden`
-  `http.js:1255-1260`；`403 password_change_required` `http.js:1268-1279`——七条都不在 #255 的放行清单
-  `RESTRICTED_SESSION_ALLOWLIST`（`http.js:575-655`）里，清单里没有宏 / 通知面的任何一条）。**未分类异常**
-  （含 PG 直接抛上来的裸错误，顶层没有对应的映射分支）在顶层落 `500 internal`（`http.js:1155`）。
-  以上**只用既有码**（业务侧的 `validation_failed` / `not_found` / `forbidden` / `conflict`，加宿主层 §1.2 里既有的那些），
-  零新码、零新映射规则。
-- **他人资源即 404**：订阅与通知的「不是你的」与「不存在」同一个 `404 not_found`，不泄露存在性（§1.2 末段同口径）。
-- **只有通知列表分页**：七条里**只有 `GET /api/notifications` 有分页**（`notifications.js:117` 收 `limit`/`cursor`、`:138` 给
-  `nextCursor`）——**这条不是本面通则**，模板列表（§4.24.1 那条「分页：**无**」）与 §4.24.2 的订阅列表**都不分页**
-  （请求里既无游标也无 `limit` 参数；它们各自的**内部**条数上限见两小节的「分页」行）。就那条唯一分页的列表而言：
-  游标键是 `nextCursor`，**不是** §1.3 的 `next_cursor`；
-  `limit` 缺省 `50`、上限 `100`（`notifications.js:24-25`、`:76-79`，也**不是** §1.3 写的缺省 20）。这是它与 §1.3 通则的
-  实际差异，改动前先对齐（不改代码，故此处只记录现状；§1.3 本身不动）。
+- **Who may call**: always `requireSession` ⇒ any logged-in user, **the owner is always the user of the current session** (`userId` is taken from the session,
+  passing `userId` in the request does nothing either —— not one of them reads it). There is no role gate: admin and ordinary FDE take the same code path.
+  No cookie / token, or an expired session ⇒ `401 unauthorized` (§1.2).
+- **Error carrier**: **business-side** errors are thrown through `MacroError` / `SessionError` (`http.js:1147` and `:1061` are the two places that map them onto the §1.1 envelope).
+  ⚠ but **these two are not the only carriers**: the authentication and request-body-parsing layer throws `HttpError` (no cookie / token, expired session ⇒ `401 unauthorized`
+  at `http.js:5207` and `:5210`; cookie and Bearer given together ⇒ `400 ambiguous_credential` `http.js:5169-5173`; `Authorization` that is not
+  Bearer ⇒ `401 unsupported_scheme` `http.js:5182`; body over the size limit / body is not valid JSON ⇒ `413 payload_too_large` `http.js:767`,
+  `400 validation_failed` `http.js:790` —— those two slots can only land on the endpoint that **reads the request body**, and in this batch of seven that is only the PUT of §4.24.3;
+  the other six never read a body at all). **Before dispatch there are two more gates that emit the envelope directly, without going through a throw** (`403 cross_origin_forbidden`
+  `http.js:1255-1260`; `403 password_change_required` `http.js:1268-1279` —— none of the seven appear in #255's pass-through list
+  `RESTRICTED_SESSION_ALLOWLIST` (`http.js:575-655`), and that list contains not a single macro / notification endpoint). **Unclassified exceptions**
+  (including bare errors PG throws straight up, for which the top level has no matching mapping branch) land at the top level as `500 internal` (`http.js:1155`).
+  All of the above **only uses existing codes** (the business-side `validation_failed` / `not_found` / `forbidden` / `conflict`, plus those already listed in the host layer's §1.2),
+  zero new codes, zero new mapping rules.
+- **Another user's resource is a 404**: for subscriptions and notifications, "not yours" and "does not exist" share one `404 not_found`, leaking no existence (same wording as the closing paragraph of §1.2).
+- **Only the notification list paginates**: of the seven, **only `GET /api/notifications` has pagination** (`notifications.js:117` accepts `limit`/`cursor`, `:138` yields
+  `nextCursor`) —— **this one is not a general rule for the whole face**; the template list (the "Pagination: **none**" line in §4.24.1) and the subscription list of §4.24.2 **both do not paginate**
+  (the request carries neither a cursor nor a `limit` parameter; their respective **internal** row caps are on the "Pagination" line of those two subsections). For that single paginated list:
+  the cursor key is `nextCursor`, **not** §1.3's `next_cursor`;
+  `limit` defaults to `50` and is capped at `100` (`notifications.js:24-25`, `:76-79`, and again **not** the default 20 that §1.3 states). This is its real difference from the §1.3 general
+  rule, so align things before changing anything (the code is not changed, hence only the current state is recorded here; §1.3 itself is left alone).
 
-#### 4.24.1 模板列表：`/api/macro-templates`
+#### 4.24.1 Template list: `/api/macro-templates`
 
-- **请求形状**：无 query、无 body。handler 只把 `{pool}` 传下去，**任何** query 参数都不读（写了 `?kind=` 也只是被忽略）。
-- **响应键名（逐字）**：`{ "items": [ … ] }`，每一项恰好六键：
-  `id`、`kind`、`name`、`params`（缺省成 `{}`）、`scope`、`audience`。
-  这是**白名单**映射，不是删列：`enabled` / `created_by` / `created_at` / `updated_at` / `deleted_at` **不下发**。
-- **可见集合**：SQL 侧 `deleted_at IS NULL` ∧ `audience = 'all'`（`audience='admin'` 的模板不发给普通用户），
-  再在应用侧筛 `enabled === true` ⇒ 停用的模板连条目都没有。
-- **分页**：**无**。`ORDER BY kind, name`，条数上限 200（`listTemplates` 的 `limit` 缺省 200，调用方没传 ⇒ 模板多于 200 条时会静默截断）。
-- **错误码**：`401 unauthorized` 是这条链上**唯一主动返回**的业务错误（没有 `MacroError` 抛出点：`listTemplates` 的
-  `kinds`/`audience` 参数未被使用）；⚠ 「只有 401」**不穷尽**——未分类异常仍按 §1.2 落 `500 internal`（`http.js:1155`，
-  不新造码），宿主层那两道闸与鉴权面的其余落点见本节「错误载体」。
-- **副作用**：零（一条 `SELECT`）。
+- **Request shape**: no query, no body. The handler only passes `{pool}` down and reads **no** query parameter at all (writing `?kind=` is simply ignored).
+- **Response key names (verbatim)**: `{ "items": [ … ] }`, and each item has exactly six keys:
+  `id`, `kind`, `name`, `params` (defaulted to `{}`), `scope`, `audience`.
+  This is a **whitelist** mapping, not a column-dropping view: `enabled` / `created_by` / `created_at` / `updated_at` / `deleted_at` are **not sent down**.
+- **Visible set**: on the SQL side `deleted_at IS NULL` ∧ `audience = 'all'` (templates with `audience='admin'` are not sent to ordinary users),
+  then the application side filters `enabled === true` ⇒ a disabled template does not even get an entry.
+- **Pagination**: **none**. `ORDER BY kind, name`, row cap 200 (`listTemplates`'s `limit` defaults to 200 and the caller passes none ⇒ once there are more than 200 templates it is silently truncated).
+- **Error codes**: `401 unauthorized` is the **only** business error this chain **returns deliberately** (there is no `MacroError` throw site: `listTemplates`'s
+  `kinds`/`audience` parameters are unused); ⚠ "only 401" is **not exhaustive** —— an unclassified exception still lands at `500 internal` per §1.2 (`http.js:1155`,
+  no new code invented), and the two host-layer gates plus the other authentication landing points are under this section's "Error carrier".
+- **Side effects**: zero (one `SELECT`).
 
-#### 4.24.2 我的用户级订阅：`/api/macro-assignments`
+#### 4.24.2 My user-level subscriptions: `/api/macro-assignments`
 
-- **请求形状**：无 query、无 body（`userId` 取会话）。
-- **响应键名（逐字）**：`{ "items": [ … ] }`，每一项是订阅快照，十一个键：
-  `id`、`template_id`、`user_id`、`session_id`、`cwd`、`until`、`enabled`、`expired`、`effective_enabled`、
-  `last_evaluated_at`、`created_at`。`session_id` 在这一面上恒 `null`（用户级订阅不绑会话）；
-  `expired` 是**算出来的展示态**（`until <= now`），不是库里的第四种状态；`effective_enabled = (enabled === true && !expired)`。
-- **可见集合**：只返回**模板 `scope = 'user'`** 的那些订阅（会话级订阅走 `§4` 的会话面端点，不混在这里）。
-  实现是「先查 user-scope 模板 id 集合 → 取该用户全部订阅 → 在应用侧按 `template_id` 过滤」，
-  而取回那一步写死 `LIMIT 500` ⇒ **过滤发生在截断之后**：某用户订阅总数超 500 时本面可能少报（本单未实测这条腿，标**未覆盖**）。
-- **分页**：无（`ORDER BY created_at, id`）。
-- **错误码**：`401 unauthorized`（这条链上**唯一主动返回**的业务错误）；未分类异常 ⇒ `500 internal`（§1.2，`http.js:1155`，
-  不新造码）。
-- **副作用**：**这个 GET 有写，而且写的面比读的面大** —— 读之前先跑一次到期关账（`listAssignments` 进来第一件事就是
-  `applyExpiredAssignments(pool, { now, userId })`，`macros.js:552-555`）：把 `enabled AND until IS NOT NULL AND until <= now`
-  的订阅 `UPDATE … enabled = false`（`macros.js:515-522`）。⚠ 两件事必须分开读：
-  ① **副作用范围 > 返回集合**：那条 `UPDATE` 的谓词**只有 `user_id`**（`macros.js:518-519`），「只留 `scope='user'`」是
-  **之后**才在应用侧按 `template_id` 过滤出来的（`macro-routes.js:97-101`）⇒ 该用户**会话级订阅**里过期的那些也会被
-  这次 GET 停用掉，但它们**不在响应里**（§4.24.3 写完那一次关账是同一个函数、同一个谓词，`macros.js:610`，同理）。
-  ② **列表含已停用的行**：`listAssignments` 的 `includeDisabled` **缺省 `true`**（`macros.js:553`），本端点没关掉它
-  （`where.push('enabled')` 那条只在 `includeDisabled` 为假时才加，`macros.js:561`）⇒ `enabled: false` /
-  `effective_enabled: false` 的订阅照样出现在 `items[]` 里，「停用」不是「消失」。
-  所以它不是纯只读，重复调用会收敛（第二次通常 0 行）。
+- **Request shape**: no query, no body (`userId` comes from the session).
+- **Response key names (verbatim)**: `{ "items": [ … ] }`, each item being a subscription snapshot with eleven keys:
+  `id`, `template_id`, `user_id`, `session_id`, `cwd`, `until`, `enabled`, `expired`, `effective_enabled`,
+  `last_evaluated_at`, `created_at`. `session_id` is always `null` on this face (a user-level subscription is not bound to a session);
+  `expired` is a **computed display state** (`until <= now`), not a fourth state in the database; `effective_enabled = (enabled === true && !expired)`.
+- **Visible set**: only subscriptions whose **template has `scope = 'user'`** are returned (session-level subscriptions go through the `§4` session-face endpoints, not mixed in here).
+  The implementation is "query the user-scope template id set first → fetch all of that user's subscriptions → filter by `template_id` on the application side",
+  and the fetching step hard-codes `LIMIT 500` ⇒ **the filtering happens after the truncation**: when a user's total subscriptions exceed 500 this face may under-report (this leg was not [measured] in this ticket, marked **not covered**).
+- **Pagination**: none (`ORDER BY created_at, id`).
+- **Error codes**: `401 unauthorized` (the **only** business error this chain returns deliberately); an unclassified exception ⇒ `500 internal` (§1.2, `http.js:1155`,
+  no new code invented).
+- **Side effects**: **this GET does write, and what it writes is broader than what it reads** —— before reading it runs one expiry close-out (`listAssignments`'s very first act is
+  `applyExpiredAssignments(pool, { now, userId })`, `macros.js:552-555`): subscriptions with `enabled AND until IS NOT NULL AND until <= now`
+  get `UPDATE … enabled = false` (`macros.js:515-522`). ⚠ two things must be read apart:
+  ① **the side-effect scope is larger than the returned set**: that `UPDATE`'s predicate contains **only `user_id`** (`macros.js:518-519`), and "keep only `scope='user'`" is
+  done **afterwards**, by filtering on `template_id` on the application side (`macro-routes.js:97-101`) ⇒ the expired ones among that user's **session-level subscriptions** also get
+  disabled by this GET, but they are **not in the response** (the close-out run after that §4.24.3 write is the same function with the same predicate, `macros.js:610`, same reasoning).
+  ② **the list contains already-disabled rows**: `listAssignments`'s `includeDisabled` **defaults to `true`** (`macros.js:553`), and this endpoint does not turn it off
+  (the `where.push('enabled')` clause is added only when `includeDisabled` is falsy, `macros.js:561`) ⇒ subscriptions with `enabled: false` /
+  `effective_enabled: false` still appear in `items[]`; "disabled" is not "gone".
+  So it is not purely read-only, and repeated calls converge (the second call usually touches 0 rows).
 
 #### 4.24.3 订阅 / 改期：`/api/macro-assignments`（写）
 
