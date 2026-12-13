@@ -6302,32 +6302,32 @@ Getting the decision and the suspension semantics (runner §10.1/§10.2):
 - **Denial semantics**: on denied the worker **does not throw**——it returns "this tool call was denied by the FDE" to the engine as tool_result text, and the model decides whether to change course or wrap up, so that one denial does not blow up the whole run.
 - during suspension the heartbeat keeps renewing the lease as usual, and the run is not re-claimed.
 
-### 9.11 `POST /api/internal/runs/:id/release`（U12：主动放弃已领任务）
+### 9.11 `POST /api/internal/runs/:id/release` (U12: actively abandon a claimed task)
 
-claim 后准备工作（v0.1.x：worktree 创建 / worker fork；D8 修订后 agentd 只保证 `~/projects/<name>` 存在，不再建 worktree ⇒ [`../design/fde-platform.md`](../design/fde-platform.md) 附录 A.1）失败或 worker 崩溃时使用（runner §6.2/§6.4）。
+Used when the post-claim preparation work (v0.1.x: worktree creation / worker fork; after the D8 revision agentd only guarantees that `~/projects/<name>` exists and no longer creates a worktree ⇒ [`../design/fde-platform.md`](../design/fde-platform.md) appendix A.1) fails, or when the worker crashes (runner §6.2/§6.4).
 
-请求：
+Request:
 
 ```json
 { "reason": "worktree_failed" }
 ```
 
-worker 被杀后重排的上报形态（**issue #288 additive**；没有 kill 就一个额外字段都不发）：
+The reporting shape for a re-queue after the worker was killed (**issue #288 additive**; with no kill, not a single extra field is sent):
 
 ```json
 { "reason": "watchdog_silent", "killed_by": "watchdog", "silent_ms": 301584 }
 ```
 
-| 字段 | 说明 |
+| Field | Description |
 |---|---|
-| `reason` | string，必填，非空，≤ 64 字符。开放值（便于扩新场景，**无枚举白名单** ⇒ 新值不需协同发版），常用：`worktree_failed`（worktree 创建失败；**历史遗留值**——D8 修订后 runner 不再建 worktree，新代码不再产生它，但它是开放值、旧 agentd 与历史事件里仍存在，值本身不改）/ `worker_crashed`（worker 非预期退出）/ `fork_failed` / `prep_failed` / `agent_shutdown`；**#288 起新增 `watchdog_silent`**（F6 执行期静默看门狗判死，之前误报 `worker_crashed`） |
-| `killed_by` | **issue #288 additive**，可选：`watchdog`（F6 执行期静默被判死，缺陷 A 的看门狗）\| `crash`（worker 非预期退出）。**只认这两个值**；缺省或非法值 ⇒ 视为「没有 kill 报告」，**不 400、不写事件**（旧 agentd 与「压根没起 worker」的 release 全走这条路）。它决定 portal 是否合成 `attempt_killed`（§5.3 第 14 类） |
-| `silent_ms` | **issue #288 additive**，可选 number：判死前的静默时长。portal 只在 `Number.isFinite(v) && v >= 0` 时写入事件载荷（四舍五入取整），否则**整个键不出现**——绝不拿 `0` 冒充「有静默时长」（与 #283 的 `duration_ms` 同一口径） |
-| `next_retry_in_ms` | **issue #288 additive**，可选 number：预留给「宿主侧退避」，portal 会原样写进事件载荷；**当前 agentd 不发这个字段**（不发就没有该键） |
+| `reason` | string, required, non-empty, ≤ 64 characters. An open value set (easy to extend to new scenarios, **no enumeration whitelist** ⇒ new values need no coordinated release), common ones: `worktree_failed` (worktree creation failed; **a legacy value**——after the D8 revision the runner no longer builds worktrees and new code no longer produces it, but it is an open value and still exists in old agentd and in historical events; the value itself is not changed) / `worker_crashed` (the worker exited unexpectedly) / `fork_failed` / `prep_failed` / `agent_shutdown`; **new since #288: `watchdog_silent`** (the F6 in-execution silence watchdog declared it dead; previously misreported as `worker_crashed`) |
+| `killed_by` | **issue #288 additive**, optional: `watchdog` (declared dead by the F6 in-execution silence watchdog, the watchdog of defect A) \| `crash` (the worker exited unexpectedly). **Only these two values are accepted**; a missing or illegal value ⇒ treated as "no kill report", **no 400 and no event written** (old agentd, and releases where "the worker never started at all", all take this road). It decides whether portal synthesizes `attempt_killed` (§5.3 type 14) |
+| `silent_ms` | **issue #288 additive**, optional number: the silent duration before death was declared. portal writes it into the event payload only when `Number.isFinite(v) && v >= 0` (rounded to an integer), otherwise **the entire key is absent**——`0` is never used to fake "there is a silent duration" (same wording as `duration_ms` in #283) |
+| `next_retry_in_ms` | **issue #288 additive**, optional number: reserved for "host-side backoff"; portal writes it into the event payload verbatim; **the current agentd does not send this field** (not sent means the key is absent) |
 
-**「无 kill ⇒ 零字段」口径（#288，agentd 侧已落实）**：agentd 只有在**真的**杀掉 worker 时才带 `killed_by`/`silent_ms`；`fork_failed` / `prepare_cwd_failed` / `run_data_failed` / `agent_shutdown` 这类 release 一个额外字段都不发，portal 因此一条 `attempt_killed` 都不写（零事件面），旧 agentd 与新版 portal 混跑同样成立。
+**The "no kill ⇒ zero fields" wording (#288, implemented on the agentd side)**: agentd carries `killed_by`/`silent_ms` only when it **really** killed the worker; releases of the `fork_failed` / `prepare_cwd_failed` / `run_data_failed` / `agent_shutdown` kind send not a single extra field, so portal writes not one `attempt_killed` (a zero event surface), and the same holds when old agentd runs mixed with a new portal.
 
-响应 `200`（返回对象）：
+Response `200` (returns an object):
 
 ```json
 {
@@ -6340,30 +6340,30 @@ worker 被杀后重排的上报形态（**issue #288 additive**；没有 kill �
 }
 ```
 
-| 字段 | 说明 |
+| Field | Description |
 |---|---|
-| `outcome` | `requeued`（回 `pending` 待重领）\| `failed_max_attempts`（耗尽，run 终态 `failed`）\| `cancelled`（run 已停） |
+| `outcome` | `requeued` (back to `pending` awaiting a re-claim) \| `failed_max_attempts` (exhausted, the run's terminal state is `failed`) \| `cancelled` (the run has stopped) |
 
-**状态转换（与 `max_attempts` 对齐，默认 3，schema.sql `run_queue.max_attempts`）**：
+**State transitions (aligned with `max_attempts`, default 3, schema.sql `run_queue.max_attempts`)**:
 
-| 前置条件 | portal 动作 | `outcome` |
+| Precondition | portal action | `outcome` |
 |---|---|---|
-| `X-Claim-Token` 失配（run 已被 re-claim） | 拒绝，不产生任何状态变化 | —（`409 lease_lost`） |
-| `run_queue.status = 'cancelled'` 或 `runs.status = 'cancelling'`（用户已 stop） | queue → `cancelled`；runs → `finished`（`termination.reason='aborted'`） | `cancelled` |
-| `attempts < max_attempts` | `run_queue` → `pending`（清 `owner_container_id`/`lease_until`/`claimed_at`，**保留 `claim_token`** 供重复 release 幂等重放，fencing 由清空 lease_until 保证）；**`runs.status` 不变**（attempt 级失败不回跳，A5 定稿；崩溃现场为 `running` 则重排后仍为 `running`，不回写 `queued`）。**带 `killed_by` 时同事务追加一条 `attempt_killed`（§5.3 第 14 类，幂等键 `<run_id>:attempt-killed:<attempt>` + `ON CONFLICT DO NOTHING`，seq 走 `allocSeq`，提交后推 session SSE）**；§9.6 U2 转换表的 `running→queued` 维持**非法**，release 不再绕过它；重领靠 `tryClaim` 的 `runs.status IN ('queued','running')` + 租约过期/`pending`（与 run 状态无关于消息安全，消息安全靠「同事务写 transcript + 插 `run_queue`」）。同 run re-claim 后 `attempt > 1` 续跑（model.md §2.8 A1/A5） | `requeued` |
-| `attempts >= max_attempts` | queue → `done`；runs → `failed`（`max_attempts_exceeded`） | `failed_max_attempts` |
+| `X-Claim-Token` mismatch (the run has already been re-claimed) | refused, produces no state change at all | —(`409 lease_lost`) |
+| `run_queue.status = 'cancelled'` or `runs.status = 'cancelling'` (the user already stopped) | queue → `cancelled`; runs → `finished` (`termination.reason='aborted'`) | `cancelled` |
+| `attempts < max_attempts` | `run_queue` → `pending` (clears `owner_container_id`/`lease_until`/`claimed_at`, **keeps `claim_token`** so that a repeated release can replay idempotently, with fencing guaranteed by clearing lease_until); **`runs.status` is unchanged** (an attempt-level failure does not jump back, A5 finalized; if the crash scene was `running`, it is still `running` after the re-queue and is not written back to `queued`). **When `killed_by` is present, the same transaction appends one `attempt_killed` (§5.3 type 14, idempotency key `<run_id>:attempt-killed:<attempt>` + `ON CONFLICT DO NOTHING`, seq via `allocSeq`, pushed to the session SSE after commit)**; the `running→queued` row of the §9.6 U2 transition table stays **illegal**, release no longer bypasses it; re-claiming relies on `tryClaim`'s `runs.status IN ('queued','running')` plus lease expiry/`pending` (message safety is independent of the run state; message safety rests on "writing the transcript and inserting `run_queue` in the same transaction"). After a re-claim on the same run, `attempt > 1` continues (model.md §2.8 A1/A5) | `requeued` |
+| `attempts >= max_attempts` | queue → `done`; runs → `failed` (`max_attempts_exceeded`) | `failed_max_attempts` |
 
-**组合语义**：
+**Combined semantics**:
 
-- **`attempts < 3` 且 cancelled**：cancelled 分支优先（用户 stop 优先于 re-queue）——stop 语义不可被 release 反转。
-- **lease_lost**：release 的前提是「agentd 仍持有有效租约」；若 run 已被 re-claim（旧 `claim_token` 失效），release 一律 `409 lease_lost`（防旧 agentd 释放他人已领的 run）。
-- **重复 release**：同 `claim_token` 下、run 尚未被重领时，第二次 release 返回首次结果（幂等，无二次状态迁移）；若首次 release 后 run 已被重领，则旧 `claim_token` → `409 lease_lost`。
-- **kill 报告与事件（#288）**：`attempt_killed` 与队列改写**同一事务**（挪到 `COMMIT` 之后就是缺陷：提交成功但补写事件失败 ⇒ 用户永远看不到那次重排）；`COMMIT` 失败 ⇒ 事件与 seq 一起回滚，不留「说被杀但没重排」的孤儿事件。同一 attempt 的 at-least-once 重复上报 ⇒ 仍恰一条，且第二次不推 SSE。
-- **终态 additive（#288）**：`attempts >= max_attempts` 分支合成 `run_end` 的 `error.code` **仍是 `max_attempts_exceeded`**（既有契约不得改，§6.4）；带 kill 信息时 additive 挂 `last_reason` / `last_silent_ms`（无 kill ⇒ 两个键都不出现）。
-- **reaper 的对称路径（issue #292）**：本端点的前提是「agentd 还活着并主动上报」。**上报者自己死了**（agentd 被杀 / 容器 `docker kill` / OOM / 网络断）⇒ 根本不会有 U12 调用，收敛改由 run 租约 reaper（`reapExpiredRuns`，每 15s 扫 `status='claimed' AND lease_until < now()`）完成，矩阵与上表一致。它同样在**`attempts < max_attempts`（回 pending）分支的同一事务内**合成一条 `attempt_killed`（§5.3 第 14 类：同一个幂等键 `<run_id>:attempt-killed:<attempt>`、`seq` 走 `allocSeq`、`ON CONFLICT (run_id, client_event_id) DO NOTHING RETURNING id`、**没真插入行不推 SSE**、`COMMIT` 之后才推）；固定 `killed_by:'crash'` / `reason:'lease_expired'`、**不带 `silent_ms`**。`attempts >= max_attempts` 分支同样 additive 挂 `last_reason:'lease_expired'`（`error.code` 仍是 `max_attempts_exceeded`，**不带 `last_silent_ms`**）；`cancelling` 分支仍只合成 `run_end(aborted)`、不写 `attempt_killed`。**不新增错误码、不改 `outcome` 取值**（reaper 不是 HTTP 端点，它的结果只在内部循环里）；已知边界：租约未过期而 worker 已死的窗口内（≤ 90s）仍然零事件——reaper 只能看见「没人续租」这个事实。
-- **新 `reason` 值 `watchdog_silent`（#288）**：F6 执行期静默看门狗判死时用它在 `reapWorker` 的 `onWorkerExit` 里报 `reason`（缺陷 A 之前误报 `worker_crashed`）。`reason` 是自由字符串（无枚举白名单），旧 portal 遇到未知值照旧照常 requeue，**不需要协同发版**。
+- **`attempts < 3` and cancelled**: the cancelled branch takes priority (a user stop outranks re-queue)——stop semantics cannot be reversed by release.
+- **lease_lost**: the precondition of release is that "agentd still holds a valid lease"; if the run has already been re-claimed (the old `claim_token` is invalid), release always returns `409 lease_lost` (so an old agentd cannot release a run someone else has claimed).
+- **Repeated release**: under the same `claim_token`, while the run has not yet been re-claimed, the second release returns the first result (idempotent, no second state transition); if after the first release the run has been re-claimed, the old `claim_token` → `409 lease_lost`.
+- **Kill reports and events (#288)**: `attempt_killed` and the queue rewrite share **one transaction** (moving it after `COMMIT` is a defect: the commit succeeds but the follow-up event write fails ⇒ the user never sees that re-queue); a failed `COMMIT` ⇒ the event and its seq roll back together, leaving no orphan event that "says killed but never re-queued". At-least-once duplicate reporting of the same attempt ⇒ still exactly one row, and the second time does not push SSE.
+- **Terminal-state additive (#288)**: the `attempts >= max_attempts` branch synthesizes `run_end` whose `error.code` **is still `max_attempts_exceeded`** (an existing contract must not be changed, §6.4); when kill information is present it adds `last_reason` / `last_silent_ms` additively (no kill ⇒ neither key appears).
+- **The reaper's symmetric path——issue #292**: this endpoint presupposes that "agentd is still alive and reports actively". When **the reporter itself dies**——agentd killed / container `docker kill` / OOM / network cut——⇒ there is no U12 call at all, and convergence is instead done by the run-lease reaper, `reapExpiredRuns`, which every 15s scans `status='claimed' AND lease_until < now()`, with a matrix identical to the table above. It likewise synthesizes one `attempt_killed` **inside the same transaction of the `attempts < max_attempts` back-to-pending branch**, per §5.3 type 14: the same idempotency key `<run_id>:attempt-killed:<attempt>`, `seq` via `allocSeq`, `ON CONFLICT (run_id, client_event_id) DO NOTHING RETURNING id`, **no SSE push when no row was really inserted**, and the push happens only after `COMMIT`; fixed `killed_by:'crash'` / `reason:'lease_expired'`, **no `silent_ms`**. The `attempts >= max_attempts` branch likewise adds `last_reason:'lease_expired'` additively, `error.code` is still `max_attempts_exceeded`, **no `last_silent_ms`**; the `cancelling` branch still only synthesizes `run_end(aborted)` and does not write `attempt_killed`. **No new error code, and the `outcome` values do not change**——the reaper is not an HTTP endpoint, its result stays inside the internal loop; known boundary: inside the window where the lease has not expired but the worker is dead, ≤ 90s, there are still zero events——the reaper can only observe the fact that "nobody renewed the lease".
+- **New `reason` value `watchdog_silent`——#288**: when the F6 in-execution silence watchdog declares death, it uses this value to report `reason` inside `onWorkerExit` of `reapWorker`; before defect A it was misreported as `worker_crashed`. `reason` is a free string with no enumeration whitelist, and an old portal that meets an unknown value still requeues as usual——**no coordinated release needed**.
 
-错误：`400 validation_failed`（`reason` 缺失/超长）；`401 token_invalid / token_revoked`；`403 run_ownership_mismatch`；`404 run_not_found`；`409 lease_lost`；`409 run_terminal`（run 已终态，release 无意义）；`429 rate_limited`；5xx 无限退避重试（§9.13）。
+Errors: `400 validation_failed` (`reason` missing / too long); `401 token_invalid / token_revoked`; `403 run_ownership_mismatch`; `404 run_not_found`; `409 lease_lost`; `409 run_terminal` (the run is already terminal, release is meaningless); `429 rate_limited`; 5xx with unlimited backoff retry (§9.13).
 
 ### 9.12 `GET /api/internal/stream`（SSE 下行通道）
 
