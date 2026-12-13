@@ -4047,7 +4047,7 @@ configuration called "override with an empty document" (the identity line is app
 
 | Block | DB column | Where it lands | Effective when |
 |---|---|---|---|
-| The platform addendum convention | `agents_md_addendum` | the addendum section at the end of `~/AGENTS.md`, its heading `平台补充约定` is program-sent at `portal/src/materializer.js:444` (en variant at `:457`) | save ⇒ re-materialisation enqueued ⇒ **that workstation's next run** |
+| The platform addendum convention | `agents_md_addendum` | the addendum section at the end of `~/AGENTS.md`, its heading `平台补充约定` is program-sent at portal/src/materializer.js:444 and its en variant at :457 | save ⇒ re-materialisation enqueued ⇒ **that workstation's next run** |
 | Full-section override of the platform convention | `agents_md_override` | replaces the body of `renderHomeAgentsMd()` (the identity line is still appended by code)| same as above |
 | Conversation-title prompt | `title_prompt` | the system used when `title-llm.js` sends the request | save ⇒ **the next rename** (manual "AI rename" and automatic rename share one parsing path)|
 
@@ -4063,7 +4063,7 @@ a broken configuration surface must not take materialisation and renaming down w
 {
   "addendum":    { "text": "", "isDefault": true, "maxBytes": 8192, "bytes": 0 },
   "agentsMd":    { "override": "", "isOverridden": false, "isDefault": true,
-                   "templateBytes": 9021, "effectiveBytes": 9021, "effectiveText": "# FDE 工位约定\n…",   // the built-in template's first line, program-sent at portal/src/materializer.js:256; the en variant `# FDE Seat Conventions` is at :367
+                   "templateBytes": 9021, "effectiveBytes": 9021, "effectiveText": "# FDE 工位约定\n…",   // the built-in template's first line, program-sent at portal/src/materializer.js:256; the en variant "# FDE Seat Conventions" is at :367
                    "maxBytes": 16384, "renderedLimitBytes": 16384 },
   "titlePrompt": { "text": "", "isDefault": true, "defaultText": "<the built-in TITLE_SYSTEM_PROMPT>",
                    "maxBytes": 2000, "bytes": 0 },
@@ -4148,7 +4148,7 @@ With a `Retry-After: <seconds>` response header. The default threshold is **30 s
 hitting it blocks for 60 minutes (`blockMs`); `config.platformPromptsRateLimit.{maxFailures,windowMs,blockMs,maxEntries}`
 can override it (not an env knob, the same tier as `mailTestRateLimit` / `tlsUploadRateLimit`: defaults only in code, not wired to env).
 The basis of the threshold (written into the `http.js` comments): one save enqueues for **every enabled workstation** (the predicate
-): one materialisation row plus one audit row each,
+`fde_name IS NOT NULL AND status IN ('active','awaiting_credential')`): one materialisation row plus one audit row each,
 the consumer's latest-wins merges only "real rewrites", not the write amplification of enqueuing, so it is clamped at the source; 30 leaves ≥3× of headroom for hand editing,
 and it is in the same order of magnitude as the existing login-class limiters (between login 5 / mailTest 5 / tlsUpload 10 / tlsInspect 120).
 
@@ -4163,8 +4163,8 @@ identity line = (FDE identity: <fdeName>)      ← in both modes it is appended 
 The addendum's **section heading and preamble are written by the platform** (the wording is the one finalised in contract §5: where it conflicts with the 8 hard constraints above, **the ones above win**);
 the administrator's text is **copied byte for byte, neither processed nor rewritten**. The built-in template itself is bound by the existing red lines (zero port numbers, zero umbrella-domain literals),
 not one assertion of `portal/test/materializer.test.js` about the **default rendering** was changed ("when no new argument is passed the output is byte-for-byte equal to
-what it was before this ticket ⇒ materialisation is idempotent, the sha does not change ⇒ the file is not rewritten"; these two claims are carried by that file's 8
-existing assertions named `renderHomeAgentsMd: …` plus this ticket's `P1`; **the number starting with `M` is not written here** —— in this repository it is already
+what it was before this ticket ⇒ materialisation is idempotent, the sha does not change ⇒ the file is not rewritten"; these two claims are carried by that file's 8 existing `renderHomeAgentsMd`: …
+assertions plus this ticket's `P1`; **the number starting with `M` is not written here** —— in this repository it is already
 taken by `materializer.test.js:750`, see the note at the end of this section).
 
 **The rendering gate is mandatory, not a nicety**: the injection side (`runner/lib/agents-md.js`) has a 16 KiB ceiling on the whole file,
@@ -4179,7 +4179,7 @@ until one day they find the convention cut in half. The gate sits in **two place
 the `details` the two gates report are byte-for-byte the same shape (constants are carried into SQL by JS as parameters, SQL copies no numbers; this wording goes back earliest to
 `$5/$6` in §4.15-4 —— after #698b that ticket's range judgement has converged into one place in JS, but "one place for the constants, carried in as parameters" has not changed. And the claim "that arithmetic in SQL ≡ the real rendering" is **pinned in two parts, each covering half**, do not blur them:
 
-- on the **JS side**, "the budget formula ≡ the real bytes of `renderHomeAgentsMd`" is pinned
+- on the **JS side**, "the budget formula ≡ the real bytes of `renderHomeAgentsMd`" is pinned by `P6b`
 (`portal/test/platform-prompts.test.js`), group by group. That criterion itself states in its comments: that arithmetic of
 (`octet_length` / `convert_to`) in SQL is **never** executed in the unit tests —— the fake pool never executes SQL.
 - on the **SQL side** that byte arithmetic is pinned by `P6b-db` (`portal/integration/platform-prompts-db.mjs`): it really runs
@@ -4250,7 +4250,7 @@ both the "the setting is in effect while there is no audit row" window and the "
 > ⚠ `materializer.js` ⇄ `platform-prompts.js` are a **two-way reference**: both sides use the other's exports only **inside function bodies**,
 > whoever reads the other's binding once at module top level hits a TDZ at evaluation time (criterion `P11` starts two child processes and loads once in each order to pin it).
 > Unit tests: `portal/test/platform-prompts.test.js` (the cells `P1`–`P15` and their variants + `T1`/`T1b` + `D1`),
-> `portal/test/materializer.test.js` ("the default rendering is byte-for-byte unchanged" is carried by that file's 8 existing `renderHomeAgentsMd: …`
+> `portal/test/materializer.test.js` ("the default rendering is byte-for-byte unchanged" is carried by that file's 8 existing `renderHomeAgentsMd：…`
 > assertions, this branch changes none of them; **the criterion number starting with `M` is not used here** —— in this repository it is already
 > taken by `materializer.test.js:750` (a user's own `AGENTS.md`/`.gitignore` surviving the stale clean-up),
 > `portal/test/migrations.test.js` (the 0043 segment + the gate that `NNNN` numbers are globally unique).
