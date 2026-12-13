@@ -850,11 +850,11 @@ P1 delivery complete = all of the following hold simultaneously (for the histori
 
 | Category | Why it must run on a real machine | Landing point |
 |---|---|---|
-| §3.1 network isolation (N1–N3/N6) | verify the real behavior of docker networks / host firewall, which unit tests cannot simulate | N1–N3/N6 can run in local development; N4 belongs to P2; N5 measured on the target environment |
+| §3.1 network isolation (N1–N3/N6) | verify the real behavior of docker networks / host firewall, which unit tests cannot simulate | N1–N3/N6 can run in local development; N4 belongs to P2; N5 [measured] on the target environment |
 | §3.2 authentication (B/C) | Traefik forwardAuth/ipAllowList/XFF is real middleware behavior | real Traefik + portal stack |
 | §3.5 route publication (T1–T3) | file provider + reload is real Traefik behavior | real Traefik |
 | §3.7 browser verification | rendering / SSE disconnect resumption is real browser behavior | Playwright MCP + vision MCP |
-| the full topology §6.1 acceptance matrix | the target environment's host-service facts (gitea/mssql/portainer) | **measured on the target environment, ticked item by item** (topology §6.1) |
+| the full topology §6.1 acceptance matrix | the target environment's host-service facts (gitea/mssql/portainer) | **[measured] on the target environment, ticked item by item** (topology §6.1) |
 
 **Unit tests alone suffice for**: pure logic (§1.2.2) — pure functions other than the SQL semantics of seq allocation, idempotency-key format, hostname grammar, revision CAS, manifest validation, exposure-matrix verdict, error-code mapping.
 
