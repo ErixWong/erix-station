@@ -97,80 +97,80 @@ This function currently has no auditable credential columns (`updateUser` cannot
 
 ---
 
-## 2. 判据：什么该被审计（口径，不是清单）
+## 2. Criterion: what should be audited (a rule, not a list)
 
-审计面 = **下面三类之一**，缺一即洞：
+The audit surface = **one of the three classes below**; missing any is a hole:
 
-1. **管理员改变了平台状态**（配置、开关、白名单、预算、模板、凭据、主机注册表）——「谁打开了开关」。
-2. **管理员或用户改变了他人状态**（建号/改号/删号/重置口令/重置 TOTP/下线/重试开户）。
-3. **读了他人私域内容**（会话正文、项目文件、端口清单、folded 快照）。
+1. **An admin changed platform state** (configuration, switches, allowlists, budgets, templates, credentials, host registry) — "who turned on the switch".
+2. **An admin or user changed someone else's state** (create/edit/delete account, reset password, reset TOTP, offboard, retry provisioning).
+3. **Read someone else's private-area content** (session bodies, project files, port lists, folded snapshots).
 
-**明确不审计**（用户裁决 2026-12-01：「只记录变更 + 读了他人私域内容」，见 §10）：
+**Explicitly not audited** (user decision 2026-12-01: "only record changes + reads of someone else's private-area content", see §10):
 
-- **聚合列表读**：`GET /api/admin/users`、`market/items` 列表、`macro-runs` 列表——它们不含他人私域内容，
-  且每次开页面一行会把真事件淹掉（现网 `admin.fde_sessions_listed` 418 行已经占了 10%，是上限不是起点）。
-- **高频自动判定**：`auth.forward_auth`（每请求一行，规格要求写，保留原口径）、reconciler 的 latest-wins 丢弃
-  （`model.md:1205` 已定不写）。
-- **失败路径**：只在「状态真的变了」时写；校验失败/403/404 不写（否则爆破与误点会把账刷成噪声，
-  口径同 `portal.md:749` 口令那条）。例外：`auth.csrf_denied` / `auth.login_malformed_hash` 这类**本身就是安全信号**的拒绝。
+- **Aggregate list reads**: `GET /api/admin/users`, the `market/items` list, the `macro-runs` list — they do not contain someone else's private-area content,
+  and one row per page open would drown out real events (production `admin.fde_sessions_listed` 418 rows already account for 10%, that is a ceiling not a starting point).
+- **High-frequency automatic decisions**: `auth.forward_auth` (one row per request, the spec requires it, keep the original convention), the reconciler's latest-wins drop
+  (`model.md:1205` has already decided not to write it).
+- **Failure paths**: write only when "state really changed"; validation failure / 403 / 404 are not written (otherwise brute-forcing and mis-clicks would flush the ledger into noise,
+  the convention matches the password one at `portal.md:749`). Exception: rejections that **are themselves a security signal**, such as `auth.csrf_denied` / `auth.login_malformed_hash`.
 
 ---
 
-## 3. 动作名是契约：单一真源 `portal/shared/audit-actions.js`
+## 3. Action names are a contract: single source of truth `portal/shared/audit-actions.js`
 
-**问题**：现在 55 个动作名散在 14 个文件里，拼写靠自觉（`admin.capability_publish` 与 `admin.capability_created`
-两个词形并存，`:2639` vs `:2620`）。
+**Problem**: the 55 action names are currently scattered across 14 files, with spelling left to self-discipline (the two word forms `admin.capability_publish` and `admin.capability_created`
+coexist, `:2639` vs `:2620`).
 
-**做法**：新建 `portal/shared/audit-actions.js`（与 `macro-kinds.js` 同一定位：前后端共用、防漂测试钉住），
-每个动作一条：
+**Approach**: create `portal/shared/audit-actions.js` (same positioning as `macro-kinds.js`: shared by frontend and backend, pinned by an anti-drift test),
+one entry per action:
 
 ```js
 { action: 'admin.git_host_updated',
   namespace: 'admin',           // admin | auth | user | llm | run | container | network | internal | approval
-  severity: 'normal',           // normal | high（high 目前只用于 UI 高亮，不触发外发，见 §10）
-  readAudit: 'required',        // required | not_required（§2 的口径，写在这里供覆盖闸读）
-  labelKey: 'audit.action.admin.git_host_updated',   // i18n key，前端不硬编码文案
-  fields: ['provider', 'mode', 'admin_key_replaced'], // details 的展示顺序（只列键名，值仍原样透传）
+  severity: 'normal',           // normal | high (high is currently used only for UI highlighting, does not trigger outbound, see §10)
+  readAudit: 'required',        // required | not_required (the criterion in §2, written here for the coverage gate to read)
+  labelKey: 'audit.action.admin.git_host_updated',   // i18n key; the frontend does not hardcode copy
+  fields: ['provider', 'mode', 'admin_key_replaced'], // display order of details (only the key names are listed, values are still passed through verbatim)
 }
 ```
 
-- **写侧只用 registry 里的常量**（`ACTIONS.ADMIN_GIT_HOST_UPDATED`），禁止裸字符串；模板拼接
-  （现存的 `admin.capability_${action}`、`user.capability_${action}`）改为 registry 里的 `family` 展开，
-  由 `auditAction(family, variant)` 返回真名。
-- **读侧**：`labelKey` 交给前端 `t()`；未知动作（历史行 / 未来新增）回落原样显示，**不报错、不吞行**。
-- **防漂**：`portal/test/audit-actions-registry.test.js`——扫 `portal/src/**/*.js` 里 `INSERT INTO audit_log`
-  与 `audit(` 调用的 action 实参，要求全部 ∈ registry（模板字面量按 family 前缀判）。
+- **The write side uses only constants from the registry** (`ACTIONS.ADMIN_GIT_HOST_UPDATED`), bare strings are forbidden; template concatenation
+  (the existing `admin.capability_${action}`, `user.capability_${action}`) becomes a `family` expansion in the registry,
+  and `auditAction(family, variant)` returns the real name.
+- **The read side**: `labelKey` is handed to the frontend `t()`; unknown actions (historical rows / future additions) fall back to verbatim display, **does not throw, does not drop rows**.
+- **Anti-drift**: `portal/test/audit-actions-registry.test.js` — scans the action arguments of `INSERT INTO audit_log` and `audit(` calls in `portal/src/**/*.js`,
+  requiring all of them to be ∈ registry (template literals are judged by family prefix).
 
 ---
 
-## 4. 读面增强（片 B）
+## 4. Read-side enhancements (slice B)
 
-### 4.1 后端 `GET /api/admin/audit`（在 §4.25 契约上增量，不改既有参数语义）
+### 4.1 Backend `GET /api/admin/audit` (an increment on the §4.25 contract, does not change existing parameter semantics)
 
-| 参数 | 语义 |
+| Parameter | Semantics |
 |---|---|
-| `action`（已有） | 前缀匹配。**语义不变**，但前端改为服务端发 |
-| `target`（新增） | 精确匹配优先；`target=` 传前缀时按 `target LIKE 'x%'`（与 action 同一条转义口径：`%`/`_` 转义） |
-| `actor`（已有，前端补入口） | uuid 或 login，语义不变 |
-| `from`/`to`/`before`/`limit`（已有） | 不变 |
-| `format=csv`（新增） | 导出当前筛选结果（上限 `AUDIT_EXPORT_MAX = 10000` 行；超限**截断并在响应头 `X-Audit-Truncated: 1` 告知**，不静默）。导出本身写一条 `admin.audit_exported`（`details = {filter, rows, truncated}`） |
+| `action` (existing) | prefix match. **Semantics unchanged**, but the frontend now sends it server-side |
+| `target` (new) | exact match first; when `target=` is given a prefix, use `target LIKE 'x%'` (the same escaping convention as action: escape `%`/`_`) |
+| `actor` (existing, frontend adds an input) | uuid or login, semantics unchanged |
+| `from`/`to`/`before`/`limit` (existing) | unchanged |
+| `format=csv` (new) | export the current filtered result (cap `AUDIT_EXPORT_MAX = 10000` rows; over the cap it is **truncated and signaled in the response header `X-Audit-Truncated: 1`**, not silent). The export itself writes one `admin.audit_exported` (`details = {filter, rows, truncated}`) |
 
-`GET /api/admin/audit/actions`（新增）：返回 registry 里**全部**动作 `[{action, labelKey, severity, fields}]`，
-供前端做下拉与列渲染。**只读、零审计**（每次挂载都发，同 `prompts/effective-agents-md` 口径）。
+`GET /api/admin/audit/actions` (new): returns **all** actions in the registry `[{action, labelKey, severity, fields}]`,
+for the frontend to build the dropdown and column rendering. **Read-only, zero audit** (sent on every mount, same convention as `prompts/effective-agents-md`).
 
-### 4.2 前端 `AdminAuditView.vue`
+### 4.2 Frontend `AdminAuditView.vue`
 
-- 筛选全部改**服务端**（`action` 下拉 + `actor` 输入 + `target` 输入 + from/to），改任一项 ⇒ 清游标、从第一页重拉
-  （与现有 from/to 同一条路径，`onRangeChange` 的现成模式）；输入类 300ms debounce。**debounce 的等待窗口内旧请求
-  与旧游标也要立即作废**（序号 +1、`next_before` 清空、列表清空并置 loading），否则旧响应晚到会覆盖新结果、
-  「加载更多」会把新筛选 + 旧游标拼在一起。
-- 动作列：`t(labelKey)`，旁边保留原动作名（`title` 或次要小字）——**可读性与可 grep 性都要**。
-- `details` 列：按 registry `fields` 渲染成 key-value 小表；不在 `fields` 里的键仍原样列在末尾（不丢信息）。
-- 新增「导出 CSV」按钮，走 `format=csv`。**文件名不带筛选摘要**（以实现为准修正本稿）：实现是
-  `audit-<YYYYMMDD-HHmmss>.csv`（时间取 **UTC+8**，管理员可读的本地时刻）。为什么这样定：文件名里塞用户
-  输入的筛选值等于新开一个**文件名注入面**（`/` `\` `"` CR LF `..` 都会进 `Content-Disposition`，还得为它
-  另做一套转义），而筛选信息在 CSV 内容里与 `admin.audit_exported` 的 `details.filter` 都看得到，不必挤进文件名。
-- 既有四条口径（keyset 分页 / 空态与错误态不互相伪装 / 详情折叠 / 错误文案原文）**全部保留**。
+- All filters move **server-side** (`action` dropdown + `actor` input + `target` input + from/to); changing any one ⇒ clear the cursor and re-fetch from the first page
+  (the same path as the existing from/to, the ready-made pattern of `onRangeChange`); input fields get a 300ms debounce. **Within the debounce wait window the old request
+  and the old cursor must also be invalidated immediately** (increment the sequence number by 1, clear `next_before`, clear the list and set loading), otherwise a late old response would overwrite new results and
+  "load more" would stitch new filters + the old cursor together.
+- Action column: `t(labelKey)`, keeping the original action name beside it (`title` or a secondary small label) — **both readability and greppability are required**.
+- `details` column: rendered as a small key-value table per the registry `fields`; keys not in `fields` are still listed verbatim at the end (no information is dropped).
+- Add an "Export CSV" button, going through `format=csv`. **The filename carries no filter summary** (correcting this draft to match the implementation): the implementation is
+  `audit-<YYYYMMDD-HHmmss>.csv` (the time is taken in **UTC+8**, a local moment readable to the admin). Why it is decided this way: putting user-entered filter values in the filename opens a new
+  **filename-injection surface** (`/` `\` `"` CR LF `..` all go into `Content-Disposition`, and it would need its own escaping scheme),
+  while the filter information is visible both in the CSV content and in `admin.audit_exported`'s `details.filter`, so it need not be squeezed into the filename.
+- All four existing conventions (keyset pagination / empty state and error state do not masquerade as each other / detail folding / error message verbatim) **are all kept**.
 
 ---
 
