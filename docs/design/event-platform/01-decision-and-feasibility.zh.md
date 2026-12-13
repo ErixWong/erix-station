@@ -117,9 +117,9 @@ n8n 的一个节点是**一次 API 调用**。本平台的一个动作是：
 
 ```
 L0  runtime kernel   租户 · 牢笼(jail) · 网络/入口 · 租约/认领/心跳/回收 · 能力注入(虚拟 key)
-                      —— 不认识任何引擎，只知道「有个 workload 在领活、续租、要能力」
+                      // —— 不认识任何引擎，只知道「有个 workload 在领活、续租、要能力」
 L1  agent runtime    runs · transcript · termination · queue · run_state
-                      —— 故意耦合 erix-agent（就一个引擎，这是决定，不是缺陷）
+                      // —— 故意耦合 erix-agent（就一个引擎，这是决定，不是缺陷）
 P1  erix-station     开发工位：projects · dirs · cwd 锚 · git 灯 · 预览端口
 P2  本平台           工作项 · 角色 · 契约 · 判据 · 源适配器
 ```
@@ -408,7 +408,7 @@ P2  本平台           工作项 · 角色 · 契约 · 判据 · 源适配器
 源①  npm dist-tags.latest              机械 · 免费 · 一分钟一次
        state: unchanged | new-version
 源②  「这次升级对本仓会红几格」          语义 · 一次 run · 必须带 evidence
-       state: trivial | breaking | blocked-by-上游未发版   ← 封闭枚举
+       state: trivial | breaking | blocked-by-上游未发版   // ← 封闭枚举
        evidence: 读了哪两个包目录 diff、哪几条判据翻红、npm pack 的 shasum
 动作   trivial → 起一个升 pin 的 run
        breaking → 通知人并附证据

@@ -78,12 +78,12 @@ and "the person saw it and responded" is itself again a source. **This is why it
 in-house already has a **channel template that ran a full round** (#352 port observation) **[measured]**:
 
 ```
-runner/lib/listeners.js  collectListeners({procPath, home})   ← observation runs in the container (credentials are here too), root dir injectable = a fixture for unit tests
+runner/lib/listeners.js  collectListeners({procPath, home})   // ← observation runs in the container (credentials are here too), root dir injectable = a fixture for unit tests
 agentd.js:437-447        try { collect(...) } catch { listeners = [] }
-                                                              ← a broken probe must not affect the heartbeat
+                                                              // ← a broken probe must not affect the heartbeat
       └─ piggybacked in the U4 heartbeat payload (not a new endpoint, reuses the lease channel)
 internal.js:1122-1195    stores into port_observations; a write failure only warns, the heartbeat continues
-      └─ first SELECT the old rows → DELETE → whole-batch INSERT               ← "the fact at this moment", freshness evicts automatically
+      └─ first SELECT the old rows → DELETE → whole-batch INSERT               // ← "the fact at this moment", freshness evicts automatically
 portalloc.js:381         the freshness window filters on the READ side ("only rows within the window count as still listening right now")
 ```
 

@@ -117,9 +117,9 @@ the name is not wrong, but **it cannot be called infrastructure**, because infra
 
 ```
 L0  runtime kernel   tenant · cage (jail) · network / ingress · lease / claim / heartbeat / reap · capability injection (virtual key)
-                      —— knows no engine, only that "some workload is claiming work, renewing a lease, asking for a capability"
+                      // —— knows no engine, only that "some workload is claiming work, renewing a lease, asking for a capability"
 L1  agent runtime    runs · transcript · termination · queue · run_state
-                      —— deliberately coupled to erix-agent (there is one engine, that is a decision, not a defect)
+                      // —— deliberately coupled to erix-agent (there is one engine, that is a decision, not a defect)
 P1  erix-station     development station: projects · dirs · cwd anchor · git light · preview port
 P2  this platform    work item · role · contract · criterion · source adapter
 ```
@@ -408,7 +408,7 @@ The by-products will be extremely valuable:
 src①  npm dist-tags.latest              mechanical · free · once a minute
        state: unchanged | new-version
 src②  "how many cells this upgrade turns red in this repo"          semantic · one run · must carry evidence
-       state: trivial | breaking | blocked-by-upstream   ← a closed enumeration
+       state: trivial | breaking | blocked-by-upstream   // ← a closed enumeration
        evidence: which two package-directory diffs were read, which criteria turned red, the shasum from npm pack
 action   trivial → start a run that bumps the pin
        breaking → notify the person with the evidence attached

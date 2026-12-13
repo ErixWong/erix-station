@@ -78,12 +78,12 @@
 站内已经有一条**完整跑过一轮的通道模板**（#352 端口观测）**【实测】**：
 
 ```
-runner/lib/listeners.js  collectListeners({procPath, home})   ← 观测在容器（凭据也在这边），根目录可注入 = 单测用 fixture
+runner/lib/listeners.js  collectListeners({procPath, home})   // ← 观测在容器（凭据也在这边），根目录可注入 = 单测用 fixture
 agentd.js:437-447        try { collect(...) } catch { listeners = [] }
-                                                              ← 探测器坏了不许影响心跳
+                                                              // ← 探测器坏了不许影响心跳
       └─ 捐在 U4 heartbeat 载荷里（不是新端点，复用租约通道）
 internal.js:1122-1195    落 port_observations；写失败只 warn，心跳继续
-      └─ 先 SELECT 旧 → DELETE → 整批 INSERT               ← 「此刻的事实」，新鲜度自动淘汰
+      └─ 先 SELECT 旧 → DELETE → 整批 INSERT               // ← 「此刻的事实」，新鲜度自动淘汰
 portalloc.js:381         新鲜度窗在【读侧】过滤（「窗口内的行才算此刻还在听」）
 ```
 
