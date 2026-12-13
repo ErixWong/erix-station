@@ -152,7 +152,7 @@ The temporary-stack up/down commands are in §2.2. Integration tests are driven 
 > #933 caught another case in `admin-nav-cols` and it has been fixed. ② the host-map variable name is `E2E_RESOLVE` (`host=ip,host=ip`);
 > the old name `E2E_HOST_MAP` **is retired** (#932 slice 3, user ruling (c)): as long as it is **non-empty** (an empty string is treated as not provided) it **is judged red** — the retirement message is literally `E2E_HOST_MAP 已停用：改用 E2E_RESOLVE（旧名不再生效）` (E2E_HOST_MAP retired: use E2E_RESOLVE (old name no longer in effect)), the 7 scripts that **always run** each check once via `assert.fail`, unaffected by `E2E_UI` / `E2E_UI_SOFT` (the message contains no environment-level phrase ⇒ the classifier judges red, soft cannot eat it).
 > 解析出的多条映射必须用**逗号**拼进 chromium 的 `--host-resolver-rules`——空格分隔会让浏览器
-> `ERR_NAME_NOT_RESOLVED`（实测，别再试第二种写法）。③ 旧名已**停用**（#932 切片 3，用户裁决 (c)）：只要 `E2E_HOST_MAP` 非空（空串按未提供）就判红，**不区分是否同时设了 `E2E_RESOLVE`、也不区分值是否相同**，旧名的值一律不再进映射；连「停用检测」一起删的判据见下方「旧名移除条件现验」一段——**条件本身可核对**，不按版本或「世代」计时。
+> `ERR_NAME_NOT_RESOLVED`（[measured]，别再试第二种写法）。③ 旧名已**停用**（#932 切片 3，用户裁决 (c)）：只要 `E2E_HOST_MAP` 非空（空串按未提供）就判红，**不区分是否同时设了 `E2E_RESOLVE`、也不区分值是否相同**，旧名的值一律不再进映射；连「停用检测」一起删的判据见下方「旧名移除条件现验」一段——**条件本身可核对**，不按版本或「世代」计时。
 > 接线时注意各脚本**缺省映射的条目数本来就不同**（有的只映管理台子域），别被统一缺省值改掉行为。
 >
 > **切片 2 落地状态（#932）**：调用方共 **7 支**，现已**全部**走 lib——`admin-locale` / `admin-nav-cols`（#933）
@@ -221,7 +221,7 @@ The temporary-stack up/down commands are in §2.2. Integration tests are driven 
 > `缺失`/`ENOENT`」——这正是 `E2E_UI_SOFT=1` 文案在教用户降级的那类（「这台机器今天跑不了活栈 ⇒ 带 soft 降级」）；
 > 旧版把 docker/容器缺项当判红，等于把这条退路废掉。未识别原因仍**一律判红**。
 >
-> **`ETIMEDOUT` 拆连接前/连接后（#938 办②；二轮把口径改成以实测为准，不再断言 Node 语义）**：实测现象是
+> **`ETIMEDOUT` 拆连接前/连接后（#938 办②；二轮把口径改成以 [measured] 为准，不再断言 Node 语义）**：[measured] 现象是
 > 超时在**连接还没建立**（坏坐标/无路由，socket 静默到超时）与**已连接但对端不回数据**（服务活着却不响应）
 > 两种情形下长得一样 ⇒ soft 会把后者当环境级放行掉。四支
 > `httpRequest` 封装（`portal/integration/seat-content-e2e.mjs:157`+`:180`、`llm-usage-e2e.mjs:181`+`:204`、
@@ -232,7 +232,7 @@ The temporary-stack up/down commands are in §2.2. Integration tests are driven 
 > - `ETIMEDOUT 20000ms（已连接后无响应）` ⇒ **一律判红**，与 `E2E_UI_SOFT` 无关；
 > - 没带后缀的裸 `ETIMEDOUT` 分不清是哪一种 ⇒ 保守当**不是**环境级（分不清就不放行）。
 >
-> **以实测形态为准（评审说「连接前超时不走 `req.setTimeout` 回调 ⇒（连接未建立）分支不可达」，实测否掉）**：
+> **以 [measured] 形态为准（评审说「连接前超时不走 `req.setTimeout` 回调 ⇒（连接未建立）分支不可达」，[measured] 否掉）**：
 > 坐标指 `192.0.2.1`（blackhole）时，`E2E_HTTP=1` **不给** soft 的红点里出现 **19 次 `ETIMEDOUT 20000ms（连接未建立）`、
 > 0 次「已连接后无响应」**（#938 二轮复测：seat 19× / llm 10× / user 14×，均 RC=1）；给 soft 则 **9 条「已软降级」全带
 > `连接未建立`**、RC=0（复测：seat 9× / llm 3× / user 5×）⇒ 回调确实在连接前触发。另：分类器单测只把两种后缀**当字符串**喂；
@@ -248,7 +248,7 @@ The temporary-stack up/down commands are in §2.2. Integration tests are driven 
 > **现验两面**（只认退出码）：错口令 `seat` ⇒ `RC=1`（全 skip「假通过」分支）；错口令 `version-surface` ⇒ `RC=1`
 > （部分 skip 分支：`A1 /api/health` 不依赖口令仍跑，红点走「不能用 skip 冒充通过」而非「假通过」）；正常栈
 > 四支 `E2E_HTTP=1` 各 `RC=0`、依赖登录的 HTTP 腿全真跑。**「每支仍剩 1 条 skip＝未点名的 UI 腿」是那次带夹具验收
-> （同一台活栈、栈上有会话/目录/第二台 FDE 等样本）的实测结果，不是所有栈况的保证**：腿跑不跑取决于样本，缺样本时
+> （同一台活栈、栈上有会话/目录/第二台 FDE 等样本）的 [measured] 结果，不是所有栈况的保证**：腿跑不跑取决于样本，缺样本时
 > 还会有**额外的显式 `t.skip()`**——例如 `portal/integration/seat-content-e2e.mjs:352`（没有会话可点开）/ `:393`
 > （找不到第二台有会话的 FDE）、`portal/integration/version-surface-e2e.mjs:379`-`:380`（`fdes=[]` ⇒ A3 那句「每行都带标注」
 > 没有对象）。所以判「是不是假通过」只认 `assertNamedLegsRan` 的结果级判据与退出码，**别拿「skip 条数＝1」当口径**；
@@ -267,7 +267,7 @@ The temporary-stack up/down commands are in §2.2. Integration tests are driven 
 
 #### 1.2.4 Security regression
 
-Security-regression cases (§3.1/§3.2) **cannot be unit tests alone** — they verify the real behavior of "container network / host firewall / edge authorization", so they must run on a real docker network and a real Traefik/portal stack. The parts runnable on this machine are verified with real containers (this machine's docker-group quirk and its bypass command are in the cold tier); the target-environment-fact parts (e.g. whether the host really runs `gitea:3000`/`mssql:1433`/`portainer:9000`) must be **measured on the target environment** (topology §6.1「验收矩阵（目标环境实测，逐项打勾）」 (acceptance matrix — target-environment measured, ticked item by item)).
+Security-regression cases (§3.1/§3.2) **cannot be unit tests alone** — they verify the real behavior of "container network / host firewall / edge authorization", so they must run on a real docker network and a real Traefik/portal stack. The parts runnable on this machine are verified with real containers (this machine's docker-group quirk and its bypass command are in the cold tier); the target-environment-fact parts (e.g. whether the host really runs `gitea:3000`/`mssql:1433`/`portainer:9000`) must be **[measured] on the target environment** (topology §6.1「验收矩阵（目标环境实测，逐项打勾）」 (acceptance matrix — target-environment measured, ticked item by item)).
 
 ### 1.3 Local machine coordinates & dev-probe policy (values live outside this repo)
 
