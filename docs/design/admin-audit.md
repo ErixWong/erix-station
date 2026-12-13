@@ -244,15 +244,15 @@ warn: it neither blocks green nor hides the suspicious block from human eyes.
 
 ---
 
-## 8. 不做清单（以及为什么）
+## 8. Explicitly not done list (and why)
 
-| 不做 | 理由 |
+| Explicitly not done | Why |
 |---|---|
-| 审计行**外发告警**（邮件/webhook/宏） | **用户裁决 2026-12-01：不做**。规格 §7.1 的「+ 告警」不再兑现成外发通道：先把账写全、能查（登录成功/失败都在账上），喊人另议 |
-| 审计行**防篡改**（哈希链 / 只追加权限 / WORM） | 需要先回答「谁有 DB 写权」——有写权的人能改账，哈希链也拦不住他改链。真要做得先落权限模型，属独立单 |
-| 把 `forward_auth` 行**降采样** | 规格明确要求每次判定都写；降采样会破「谁在什么时候看了哪个端口」 |
-| 审计行**脱敏重放**（回显旧值全文） | 现口径是「只记形状不记值」（口令/密钥/ticket），回显旧值会把这个红线翻回来 |
-| 单独建「管理台操作日志」第二张表 | 一份事实一个源（`principles.md` 实现者硬约束）：`audit_log` 就是那张表，缺的是覆盖不是表 |
+| **Outbound alerting** for audit rows (email/webhook/macro) | **User ruling 2026-12-01: explicitly not done**. The "+ alerting" of spec §7.1 is no longer cashed in as an outbound channel: first get the ledger complete and queryable (login success and failure are both on the ledger); paging people is discussed separately |
+| **Tamper resistance** for audit rows (hash chain / append-only privileges / WORM) | Answering "who holds DB write privilege" comes first — anyone with write privilege can edit the ledger, and a hash chain cannot stop that person from rewriting the chain. Doing it for real first requires a privilege model to land; it belongs to a separate ticket |
+| **Downsampling** the `forward_auth` rows | The spec explicitly requires a write on every decision; downsampling would break "who looked at which port, when" |
+| **Desensitized replay** of audit rows (echoing the full old value) | The current convention is "record the shape, not the value" (passwords/keys/tickets); echoing the old value would flip that red line back |
+| A second table named "admin console operation log" | One fact, one source (the implementer hard constraint in `principles.md`): `audit_log` is that table; what is missing is coverage, not a table |
 
 ---
 
