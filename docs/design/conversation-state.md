@@ -26,16 +26,16 @@ The root cause of the current state: **runId is simultaneously the ops unit and 
 
 What the model needs each turn is byte-level context (the fact "which file did I write last turn" is hidden inside the write tool call), and neither half is a complete answer. #70's text injection is a transitional plan: the direction is right (the host supplies it explicitly), the data source is wrong (plain text + manual truncation).
 
-## 2. 参照系：pi 的两个关键决策
+## 2. Reference frame: pi's two key decisions
 
-pi（本地单用户，无远端宿主）的会话模型与 erix-agent store 机制**同构**，但更彻底：
+pi's session model (local single-user, no remote host) is **isomorphic** to erix-agent's store mechanism, but more thorough:
 
-1. **真相 append-only，永不删除**：一个 session = 一个 JSONL 树文件，所有条目（消息/工具/压缩/分支摘要）追加写入，物理上永不删。compaction 是**视图层**——追加 `CompactionEntry`（摘要 + `firstKeptEntryId`），下次发给 LLM 的上下文从「摘要 + 保留段」重建；真相层完整保留。
-2. **用户消息先落树、执行只是消费者**：每条用户消息是往树上追加节点，执行（agent loop）无身份、随时可弃；崩溃恢复 = 重新加载文件。
+1. **The truth is append-only, never deleted**: one session = one JSONL tree file, every entry (message / tool / compaction / branch summary) is appended and, physically, never deleted. compaction is a **view layer** — it appends a `CompactionEntry` (summary + `firstKeptEntryId`); the context sent to the LLM next time is rebuilt from "summary + kept segment"; the truth layer is kept in full.
+2. **User messages land on the tree first, execution is only a consumer**: each user message appends a node to the tree, execution (the agent loop) has no identity and can be discarded at any time; crash recovery = reload the file.
 
-对照结论：erix-agent 的 store（round 0 种子入档 + 每轮 appendRound 累积）**已经是 append-only 累积模型**（`resume-manager.js:245`），缺的不是机制，是 station 的接线方式——transcript key 用了 runId，且终态清场把真相当垃圾删了。
+Contrast conclusion: erix-agent's store (round 0 seed archived + each turn accumulated by appendRound) **is already an append-only accumulation model** (`resume-manager.js:245`); what's missing is not the mechanism but station's wiring — the transcript key uses runId, and terminal-state cleanup deletes the truth like trash.
 
-## 3. 目标态
+## 3. Target state
 
 ```
 用户视角：一个 session = 一段连续对话 + 一个工作区
@@ -51,14 +51,14 @@ pi（本地单用户，无远端宿主）的会话模型与 erix-agent store 机
         worker 领任务时拿到「树 + 新叶子」，崩溃不影响树
 ```
 
-- **run 降级为纯运维单元**：领任务、租约、事件、计费——不承担会话语义
-- **会话真相单源**：engine transcript，key = session，DB 承载，append-only + 归档 TTL
-- **messages 表降级为 UI 投影**（从树投影），不再双写
-- **新用户消息先落树、再派工**：portal 收到消息 → 写 session transcript → 派执行
+- **run is demoted to a pure ops unit**: claiming tasks, leases, events, billing — it carries no conversation semantics
+- **single source of conversation truth**: engine transcript, key = session, carried by the DB, append-only + archive TTL
+- **messages table is demoted to a UI projection** (projected from the tree), no more double-write
+- **a new user message lands on the tree first, then is dispatched**: portal receives the message → writes the session transcript → dispatches execution
 
-### 3a 运行中说的话：先入队，投递时才落树（issue #370）
+### 3a What is said while running: enqueue first, land on the tree only at delivery (issue #370)
 
-目标态此前只规定了「消息怎么进树」，没规定「**任务正在跑时进来的话**什么时候进树」。补齐的口径：
+The target state previously only specified "how messages enter the tree", not "when **a message that arrives while the task is running** enters the tree". The clarified stance:
 
 ```
 运行中进来的话 ──► queued_inputs（DB，模型看不见，UI 显示为「待发送」）
@@ -67,14 +67,14 @@ pi（本地单用户，无远端宿主）的会话模型与 erix-agent store 机
                   postMessage（唯一发送路）──► transcript + messages 锚点 + 新 run
 ```
 
-三条不可让步的点：
+Three non-negotiable points:
 
-- **入队绝不写 `messages` / `transcript_rounds`**。§6 把 `messages` 定成纯锚点行、正文真相在树；而**还没说出口的话**一旦进树，就同时被模型看见并被界面渲染成「已发送」——那是把「排队」实现成了「插话且撒谎」。投递那一刻才走既有写入路径，**入队面零写入第①/②层**。
-- **队列是状态，不是历史**：真相在 `queued_inputs`，快照由会话详情全量给出，SSE 的 `queue_update` 只是通知（不落 `run_events`、不参与回放）。这条区分决定了它为什么能在刷新、换设备、断线重连之后仍然在那里——也正是 pi 内存队列（`Agent.steeringQueue`，其自身注释承认 "dead wrapper (no state) means the queue is gone"）在本架构下不能照抄的原因。**但「投递那一刻」是个分界**：那句话从此刻起**不再是队列内容**，它已经走既有写入路径成了一条普通用户消息（**历史**），所以它的展示落点在**对话流**里（`queue_update` 帧带 `delivered` 就是它，前端据此当场出 user 气泡），**不在队列条里**——队列条只装还没说出口的那几条（issue #799）。
-- **`queue_update.blocked` 是原因码，不是失败；推了它也不消费队列行**（#805）：那行仍是 `pending`，下一次终态还会再来捞，所以界面渲的是「这句本轮没发 + 为什么」，不是「发送失败」。**也不是所有原因都上 UI**：只有 `not_deliverable_at_terminal` / `container_not_running` / `deliver_failed` 会发帧；认领 CAS 被别处终态抢先（`claimed_by_other`）是正常握手、赢的一方自己会推带 `delivered` 的帧，会话已归档 / 没了则没有收件人（`drainAfterRunTerminal` 对非 active 会话直接 `return null`，连码都没有）——两条都是**故意不发**，不是遗漏。逐码口径与理由见 `docs/api/portal.md` §5.3 尾注。
-- **投递由服务端在 run 终态驱动，不由浏览器驱动**。pi/pi-web 用 `agent_end` 回调出队，那是浏览器进程里的回调：关页面 = 那句话蒸发。本站是「容器是牲口、DB 是真相」，出队点必须在 portal 的**终态产出处**（五处，见 `docs/data/model.md` §1.29 与 `portal/test/queued-inputs-wiring.test.js` 的接线断言）——关掉页面，队照样在，也照样会发。
+- **Enqueueing never writes `messages` / `transcript_rounds`**. §6 defines `messages` as pure anchor rows with the body truth living in the tree; and once a **not-yet-spoken message** enters the tree, it is at once seen by the model and rendered by the UI as "sent" — that implements "queued" as "interrupt-and-lie". Only at the moment of delivery does it go through the existing write path; **the enqueue surface writes zero to layer ①/②**.
+- **The queue is state, not history**: the truth lives in `queued_inputs`, the snapshot is given in full by the session detail, and the SSE `queue_update` is only a notification (not written to `run_events`, not part of replay). This distinction is what lets it still be there after a refresh, a device switch, or a reconnect after a drop — and it is exactly why pi's in-memory queue (`Agent.steeringQueue`, whose own comment admits "dead wrapper (no state) means the queue is gone") cannot be copied verbatim under this architecture. **But "the moment of delivery" is a boundary**: from that moment that line is **no longer queue content**; it has already gone through the existing write path and become an ordinary user message (**history**), so its display lands in **the conversation stream** (the `queue_update` frame carrying `delivered` is it, and the front end emits a user bubble on the spot accordingly), **not in the queue bar** — the queue bar holds only those not yet spoken (issue #799).
+- **`queue_update.blocked` is a reason code, not a failure; pushing it does not consume the queue row either** (#805): the row is still `pending`, the next terminal state will come to fetch it again, so the UI renders "this line wasn't sent this turn + why", not "send failed". **And not every reason goes to the UI**: only `not_deliverable_at_terminal` / `container_not_running` / `deliver_failed` emit a frame; a claim CAS preempted by a terminal state elsewhere (`claimed_by_other`) is a normal handshake — the winning side pushes a frame carrying `delivered` itself — and if the session is archived / gone there is no recipient (`drainAfterRunTerminal` returns `null` directly for a non-active session, no code at all) — both are **deliberately not sent**, not omissions. For the per-code stance and reasons see `docs/api/portal.md` §5.3 footnote.
+- **Delivery is driven by the server at run terminal state, not by the browser**. pi/pi-web dequeues via an `agent_end` callback, which is a callback inside the browser process: closing the page = that line evaporates. This station is "containers are cattle, the DB is the truth", so the dequeue point must be at portal's **terminal-state production points** (five of them, see `docs/data/model.md` §1.29 and the wiring assertions in `portal/test/queued-inputs-wiring.test.js`) — close the page, the queue is still there and will still send.
 
-转向（steer）在本模型下**不改变树的形状**：它只是让当前 run 在轮边界停下（runner §6.3-8b），随后那句话作为一条普通用户消息追加到同一棵 session 树上、起一个新 run 续接。会话真相仍然单源，run 仍然只是运维单元。
+Steering (steer) does **not change the tree's shape** under this model: it only makes the current run stop at a turn boundary (runner §6.3-8b); then that line is appended to the same session tree as an ordinary user message, and a new run is started to continue. The conversation truth is still single-sourced, and run is still just an ops unit.
 
 ## 4. 引擎现状核对（源码证据，2026-09-24 晚修正）
 
