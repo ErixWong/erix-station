@@ -254,16 +254,16 @@ macro_runs  已有：assignment_id · anchor · criterion · bucket · status
 ⚠ **One new column**: `macro_assignments.last_evaluated_at` (the watermark from §1).
 This is the only field this document needs to add to the data shape —— without it, question ① cannot be answered.
 
-## 7. 分页与保留
+## 7. Paging and retention
 
-⚠ 执行历史**会无限增长**，不能只画「最近若干条」。
+⚠ The execution history **grows without bound**, so you cannot just draw "the most recent few".
 
-| 项 | 第一版做法 |
+| Item | First-version approach |
 |---|---|
-| 分页 | keyset（`WHERE (started_at, id) < (?, ?)`），照 `listSessions` 的现成形状 |
-| 筛选索引 | `(template_id, started_at)` / `(status, started_at)` / `(user_id, started_at)` |
-| 导出 | ❌ 不做（会绕开权限面） |
-| 保留 | 同 `audit_log` 不删，但默认只查近 7 天 |
+| paging | keyset `WHERE (started_at, id) < (?, ?)`, following the existing shape of `listSessions` |
+| filter indexes | `(template_id, started_at)` / `(status, started_at)` / `(user_id, started_at)` |
+| export | ❌ explicitly not done (it would bypass the permission surface) |
+| retention | same as `audit_log`: nothing deleted, but only the last 7 days are queried by default |
 
 ## 8. 汇总口径
 
