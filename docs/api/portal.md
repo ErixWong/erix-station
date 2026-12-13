@@ -2612,54 +2612,54 @@ Response `201` (the envelope follows the existing list endpoints, `{items:[...]}
 }
 ```
 
-| 字段 | 说明 |
+| Field | Description |
 |---|---|
-| `id` / `port` | 这条票对应的 allocation 与端口（前端按 `id` 把票对回列表行；顺序已与请求一致） |
-| `url` | **已带 `?preview_ticket=` 的完整地址**（与单据端点 §2.8 同形同口径：scheme/端口按公开入口派生，前端不得自行拼接） |
-| `ticket` | 一次性短效 token（只存 `sha256`，§2.8） |
-| `expires_at` | ISO 时间戳；**整批共用一个**（同一个签发时刻 + 现读 `preview.ticket_ttl_seconds`，**DB > env > 默认**，契约见 §4.21）⇒ 前端不需要为每张票各算一次 TTL。单据端点给的是 `expires_in`（秒），本端点给绝对时刻，理由：一次开 N 个标签页时「各自剩多少秒」没有意义，**必须立刻开**才是判据 |
+| `id` / `port` | the allocation and the port this ticket belongs to (the frontend maps the ticket back to its list row by `id`; the order already matches the request) |
+| `url` | **the full address already carrying `?preview_ticket=`** (same shape and same rule as the single-ticket endpoint §2.8: scheme/port are derived from the public entry point, the frontend must not stitch it together itself) |
+| `ticket` | a one-time short-lived token (only its `sha256` is stored, §2.8) |
+| `expires_at` | an ISO timestamp; **the whole batch shares one** (one issuing instant + a freshly read `preview.ticket_ttl_seconds`, **DB > env > default**, contract in §4.21) ⇒ the frontend does not have to compute a TTL per ticket. The single-ticket endpoint returns `expires_in` (seconds), this one returns an absolute moment, because when N tabs open at once "how many seconds each has left" is meaningless, and **they must be opened immediately** is the criterion |
 
-校验顺序即判据（①② 在任何 SQL 之前）：
+The validation order is the criterion (①② before any SQL):
 
-| 序 | 条件 | HTTP / code |
+| # | Condition | HTTP / code |
 |---|---|---|
-| ① | `allocation_ids` 不是数组 / 空数组 / 含非 UUID 串 / 含重复 / 超过 `PREVIEW_PORT_COUNT` 项 | `400 validation_failed`，`details.field='allocation_ids'`（**零 SQL**、零签发） |
-| ② | 任一 id **不属于本人 FDE** / 不存在 / 对应行已 `released` | `404 not_found`（三种情况回**同一句**：否则就是存在性探针；与单据端点 §2.8 同码） |
-| ③ | 隐含集合的活行数 > `PREVIEW_PORT_COUNT` | `400 validation_failed`，`details.field='allocation_ids'` |
-| ④ | 限流（按「用户 + IP」，`PREVIEW_TICKET_RATE_LIMIT_*`）已满 | `429 rate_limited`（`retryable=true` + `Retry-After`，与单据端点同码） |
+| ① | `allocation_ids` is not an array / an empty array / contains a non-UUID string / contains duplicates / more than `PREVIEW_PORT_COUNT` entries | `400 validation_failed`, `details.field='allocation_ids'` (**zero SQL**, nothing issued) |
+| ② | any id **does not belong to the caller's own FDE** / does not exist / its row is already `released` | `404 not_found` (all three cases return **one and the same sentence**: otherwise it becomes an existence probe; the same code as the single-ticket endpoint §2.8) |
+| ③ | the implicit set has more live rows than `PREVIEW_PORT_COUNT` | `400 validation_failed`, `details.field='allocation_ids'` |
+| ④ | the rate limit (per "user + IP", `PREVIEW_TICKET_RATE_LIMIT_*`) is exhausted | `429 rate_limited` (`retryable=true` + `Retry-After`, the same code as the single-ticket endpoint) |
 
-- **零新错误码**：上表四个码全部是既有码（`validation_failed` / `not_found` / `rate_limited`），本端点不新增任何 `error.code`。
-- **`retryable` 语义**：只有 `429 rate_limited` 是 `retryable=true`（等 `Retry-After` 后重试同一请求是安全的——本端点
-  不落任何业务状态）。`400`（形状/上限）与 `404`（归属）重试同一请求必败，`retryable=false`，要先改请求。
-- **限流按张计数**：一次请求签 N 张就吃掉 N 个配额（`check` 一次 + 逐张 `recordFailure`）⇒ 批量**不会**把
-  `20/60s` 放大 10 倍；被限流的那次**一张都不签**。
-- **原子性（对外「要么全成、要么报错」）**：不开大事务（每张票是一次独立 INSERT，读者逐张独立消费，
-  包进一个事务不会更原子，只会白占连接）。实现是「**先全量预检 → 再逐张签发 → 失败补偿**」：
-  预检（①②③）在任何签发之前完成 ⇒ 越界/超限这类可预期失败**零写入**；签发途中的意外（并发下 allocation 被释放、
-  DB 抖动）会用一条 `UPDATE preview_grants SET state='revoked', revoked_at=COALESCE(revoked_at, now())` 把本批
-  **已签的票全部收回**再抛错（既有 `500` 口径）⇒ 既**不返回半截 `items`**，库里也不留 TTL 内还能换预览 cookie 的残票。
-- **审计：逐张各写一行**（`action='auth.preview_ticket_issued'`、`actor_id`=签发者、`target`=该行的预览 host、
-  `details={grant_kind:'ticket', allocation_id, port, token_hash_prefix, expires_at}`）。口径照 §2.8 B3：
-  **绝不入 ticket 明文、也绝不入带票的 `url`**（与 forward-auth 审计的 `pathOnly` 同一条纪律）；
-  `400/404/429` **不写**审计。
-  ⚠ 单据端点 `POST /api/ports/:id/preview-ticket` 目前**写零行审计**（实现现状，见 §2.8），本端点是**新增**这条审计，
-  不改单据端点（`preview.js` 的 `issuePreviewTicket` 一字未动，签发口径仍只有一份）。
-- **实现**：`portal/src/http.js#handleBatchPreviewTickets`（分派/校验/限流/审计）+ 复用
-  `portal/src/preview.js#issuePreviewTicket`（**不复制签发逻辑**：幂等/哈希/过期/TTL 只有一份）；
-  测试 `portal/test/preview-ports.test.js` 的 `#247①~⑧`。
+- **Zero new error codes**: all four codes in the table above are existing codes (`validation_failed` / `not_found` / `rate_limited`), and this endpoint introduces no new `error.code`.
+- **The meaning of `retryable`**: only `429 rate_limited` has `retryable=true` (retrying the same request after `Retry-After` is safe —— this endpoint
+  persists no business state whatsoever). `400` (shape/cap) and `404` (ownership) must fail when the same request is retried, `retryable=false`, the request itself has to change first.
+- **The rate limit counts per ticket**: one request that signs N tickets burns N units of quota (one `check` plus a `recordFailure` per ticket) ⇒ batching does **not**
+  `20/60s` by 10; the throttled attempt **signs not a single ticket**.
+- **Atomicity (externally "either all succeed or an error is reported")**: no big transaction is opened (each ticket is an independent INSERT, consumers take them one by one independently,
+  wrapping them in a transaction would not be more atomic, it would only hold a connection for nothing). The implementation is "**pre-check everything → then issue one by one → compensate on failure**":
+  the pre-check (①②③) completes before any issuing ⇒ predictable failures such as out-of-range/over-cap mean **zero writes**; an accident during issuing (under concurrency the allocation gets released,
+  a flaky DB) is answered with a single `UPDATE preview_grants SET state='revoked', revoked_at=COALESCE(revoked_at, now())` that takes back **every ticket of this batch
+  already issued** and then rethrows (the existing `500` rule) ⇒ it **never returns a half-length `items`**, and the database keeps no leftover ticket that could still be exchanged for a preview cookie within its TTL.
+- **Audit: one row per ticket** (`action='auth.preview_ticket_issued'`, `actor_id=` the issuer, `target=` the preview host of that row,
+  `details={grant_kind:'ticket', allocation_id, port, token_hash_prefix, expires_at}`). The rule follows §2.8 B3:
+  **never the ticket plaintext, and never the ticket-carrying `url`** (the same discipline as `pathOnly` in the forward-auth audit);
+  `400/404/429` **write no** audit record.
+  ⚠ the single-ticket endpoint `POST /api/ports/:id/preview-ticket` currently **writes zero audit rows** (the implementation as it stands, see §2.8); this endpoint **adds** this audit record
+  and does not change the single-ticket endpoint (`issuePreviewTicket` in `preview.js` is untouched by one word, so there is still exactly one issuing rule).
+- **Implementation**: `portal/src/http.js#handleBatchPreviewTickets` (dispatch / validation / rate limit / audit) + reuse of
+  `portal/src/preview.js#issuePreviewTicket` (**the issuing logic is not copied**: idempotence / hashing / expiry / TTL exist only once);
+  the tests `#247①~⑧` in `portal/test/preview-ports.test.js`.
 
-#### 自动选块的冲突重算（补交付① 的已知边界，无新契约但影响本端点的用法）
+#### Conflict recomputation on an automatically chosen block (closes a known edge of delivery ①, no new contract but it changes how this endpoint is used)
 
-`provisionFdePreviewPorts`：**未**显式指定 `blockStart` 时遇 `preview_port_block_taken` ⇒ 开**新事务**重算
-（重取全局占用 → 取下一个整块空闲对齐块），**总尝试上限 3 次**（首试 + 重算 2 次，`PREVIEW_BLOCK_MAX_ATTEMPTS`）；
-用尽后抛同一码，文案把兜底动作指给本节的改块端点。**显式指定 `blockStart` ⇒ 不重算**（管理员指定的段被占就是要人看一眼）。
+`provisionFdePreviewPorts`: when `blockStart` is **not** given explicitly and `preview_port_block_taken` is hit ⇒ a **new transaction** recomputes
+(re-reads the global occupancy → takes the next entirely free aligned block), with **a total attempt cap of 3** (first try + 2 recomputations, `PREVIEW_BLOCK_MAX_ATTEMPTS`);
+Once they are exhausted the same code is thrown, and the message points the fallback action at this section's block-change endpoint. **An explicitly given `blockStart` ⇒ no recomputation** (a segment the admin named being taken is exactly the case that should get a human to look).
 
-> ⚠ **重试只覆盖「端口分配」这一小段**（不是整笔开户回滚重来）：开户顺序是「网络与容器已落地之后、LLM 联动之前」
-> 调端口分配（`provisioner.js` 已核实）⇒ 冲突时**已建的网络/容器不回滚**，LLM binding 尚未执行。
-> 已有的 `withFdeLock` 锁键是 `fde:${fdeName}`，**串行化不了不同 FDE 抢同一个空闲块**，
-> 所以「迁移 0019 的全局部分唯一索引 + 新事务重算」才是正解，不要指望加锁（规格 §8.2）。
+> ⚠ **the retry covers only the small "port allocation" stretch** (not the whole account opening rolling back and starting over): the provisioning order calls port allocation
+>   after the network and the containers have landed and before the LLM linkage (`provisioner.js` verified) ⇒ on conflict **the network/containers already built are not rolled back**, the LLM binding has not run yet.
+> the existing `withFdeLock` lock key is `fde:${fdeName}`, which **cannot serialize different FDEs grabbing the same free block**,
+> so "the global partial unique index of migration 0019 + recomputation in a new transaction" is the right answer; do not count on adding a lock (spec §8.2).
 
-> **前端已接入（#246 交付② 单 B）**；#247 的批量端点也已接入：工作台左侧栏的预览端口面板有「打开全部预览 / Open all previews」，一次点击 = 签 + 开 N 个标签页（**不做二次确认**——票默认 60 秒过期，有效期可在管理台改 `1..3600`、下一次签票生效）；弹窗被拦时面板给出带票的可点链接列表兜底。批量签票**同样只在点击时发生**（挂载/折叠/刷新都不签）。
+> **the frontend is already wired up —— #246 delivery ② ticket B**; the #247 batch endpoint is wired up too: the preview-port panel in the workbench's left sidebar has an "Open all previews" entry, one click = sign + open N tabs (**no second confirmation** —— tickets expire after 60 seconds by default, the validity can be changed in the admin console to `1..3600` and takes effect on the next ticket issued); when the popup gets blocked the panel falls back to a list of clickable links that carry the ticket. Batch ticket issuing **likewise happens only on click**: mounting / collapsing / refreshing sign nothing.
 
 ### 4.8 工具审批（Approvals）
 
