@@ -188,24 +188,24 @@ Click the × on the chip, or untick it in the dropdown. History that already tri
 
 ---
 
-## 4. 后台：执行器在 portal 进程里，与浏览器无关
+## 4. Background: the executor lives in the portal process, independent of the browser
 
-### 4.1 为什么必须与浏览器无关
+### 4.1 Why it must be independent of the browser
 
-站内已有先例：[08](06-execution-and-recovery.md) 的队列**落在 DB**（`queued_inputs`），
-因为 pi 那种「内存队列 + 浏览器回调」的形态，关页面就等于队列蒸发。
+The site already has a precedent: the queue in [08](06-execution-and-recovery.md) **lands in the DB** (`queued_inputs`),
+because the pi shape of "in-memory queue + browser callback" means that closing the page evaporates the queue.
 
-⇒ 模板订阅落 DB，执行器在 portal 进程内：
+⇒ template assignments land in the DB, and the executor runs inside the portal process:
 
-| 事件 | 浏览器 | 后台 |
+| Event | Browser | Background |
 |---|---|---|
-| 用户 assign | 发一次 `PUT` | 写 DB |
-| 用户关页面 | —— | **继续跑** |
-| 用户换设备 | —— | 继续跑 |
-| portal 重启 | —— | 从 DB 恢复（订阅是状态，不是内存） |
-| 触发条件命中 | 不需要在线 | 执行动作 |
+| user assigns | sends one `PUT` | writes to the DB |
+| user closes the page | —— | **keeps running** |
+| user switches device | —— | keeps running |
+| portal restarts | —— | restored from the DB (assignments are state, not memory) |
+| trigger condition hits | need not be online | performs the action |
 
-### 4.2 触发链
+### 4.2 Trigger chain
 
 ```
 ① 边沿（E1）：run 终态写入 → 同一事务/紧随其后 → 查该会话启用的 session 模板
@@ -213,16 +213,16 @@ Click the × on the chip, or untick it in the dropdown. History that already tri
 ② 状态（评估循环）：每 N 秒 → 静默告警、定时任务
 ```
 
-⚠ **① 必须挂在「终态已 COMMIT」之后**：终态事务里做外部动作会把事务拉长，
-且失败会连带回滚终态（站内 `drainQueueAfterRun` 就是这个形状，照抄）。
+⚠ **① must hang off "the terminal state has COMMITted"**: doing external work inside the terminal-state transaction stretches the transaction,
+and a failure would roll the terminal state back along with it (in-site `drainQueueAfterRun` has exactly this shape; copy it).
 
-### 4.3 与容器并发的关系（`capacity=2`）
+### 4.3 Relation to container concurrency (`capacity=2`)
 
-回灌会起新 run，而**同会话只允许一个活跃 run**（会话级约束）⇒ 它排在人后面。这是**对的**：人优先于机器人。
-⚠ **不是靠容器 `capacity` 保证的**：`capacity=2` 只说明容器能同时跑两个 run，
-不保证谁先谁后；人优先必须由会话级互斥 + 调度规则落实（见 [08](08-watch-and-review.md) §11.1）。
-但如果用户连续发消息，回灌会一直被挤 ⇒ 需要有「最多等多久就放弃并通知」的上限
-（否则就是 [11](06-execution-and-recovery.md) §11.4 那个 `deferred` 的无限变体）。
+Feeding back starts a new run, and **only one active run per session is allowed** (a session-level constraint) ⇒ it lines up behind the human. That is **correct**: the human outranks the bot.
+⚠ **This is not guaranteed by the container `capacity`**: `capacity=2` only says the container can run two runs at the same time,
+it does not guarantee who goes first; human priority has to be enforced by session-level exclusion + scheduling rules (see [08](08-watch-and-review.md) §11.1).
+but if the user keeps sending messages, the feed-back keeps getting squeezed ⇒ there must be a cap on "wait at most this long, then give up and notify"
+otherwise it is the unbounded variant of that `deferred` in [11](06-execution-and-recovery.md) §11.4.
 
 ---
 
