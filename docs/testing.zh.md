@@ -759,3 +759,104 @@ node --input-type=module -e \
 
 **P1 验收主链路（对应 spec 的 §15 P1 行）**，每步一张截图 + 一次 vision 确认：
 
+| 步骤 | 断言（vision 读图确认） |
+|---|---|
+| 登录（本地账号 + TOTP） | 登录表单 → 两步 → 进入项目列表 |
+| 建项目 | 表单 → 出现项目卡片（含分配到的端口/URL，取自 `PortAllocation.url`，前端不拼接） |
+| 对话 | 发一条消息 → SSE 逐字 / 工具卡片动画（`assistant_delta` → `tool_use`/`tool_result` 卡片） |
+| 停止 | 停止后 run 收敛到 `termination.reason="aborted"`，UI 显示为已停止 |
+
+#### 3.7.2 SSE `Last-Event-ID` 断线续传验收步骤
+
+> 契约：portal §5.2（`id` 字段恒等于 `seq`；重连时带 `Last-Event-ID` 重发 seq 大于它的事件；没有 `Last-Event-ID` 的首次连接不重发）。验收分两层：
+
+**API 层（curl，快，可脚本化）**：
+
+> cookie 名随 `COOKIE_PROFILE` 切换（env §10 / portal §2.5）：`prod` → `__Host-fde_session`（`Secure`），`dev-http` → `fde_session_dev`（`Secure=false`）。下面的命令以 `prod` 为例；开发期 http 联调时换成 `fde_session_dev` 并把协议改成 http。
+
+```bash
+# 1) 打开 SSE，记录事件 seq（用 curl -N 抓前几行）
+curl -sN -H 'Cookie: __Host-fde_session=<token>' \
+  'https://station.<base>/api/sessions/<sid>/events' | head -5
+# 预期：data 行里含有递增的 seq，id: <seq>
+
+# 2) 断线后带 Last-Event-ID 重连，验证重发
+curl -sN -H 'Last-Event-ID: 128' -H 'Cookie: ...' \
+  'https://station.<base>/api/sessions/<sid>/events'
+# 预期：先把 seq>128 的历史事件全部重发一遍，再切到实时流（portal §5.2 第 2 步）
+
+# 3) boundary: Last-Event-ID > last_seq → 404; less than the archive retention → 410 replay_unavailable (currently not triggered, see portal §5.2 注)
+curl -s -o /dev/null -w '%{http_code}' -H 'Last-Event-ID: 999999999' .../events
+# 预期：404
+```
+
+**浏览器层（playwright + vision，模拟 EventSource 自动重连）**：
+
+```text
+① playwright opens the conversation page, using browser_evaluate to create an EventSource('/api/sessions/<sid>/events'),
+   collect the received seq into window.__seqs
+② use browser_evaluate to disconnect the EventSource (close()), wait 1s then rebuild (EventSource automatically carries Last-Event-ID)
+③ browser_evaluate returns window.__seqs, assert: no duplicates, **after the rebuild no already-confirmed seq is lost** (the seq received after reconnect
+   are all > the maximum before disconnect). ⚠ **you must not assert "no gaps / seq is continuous"** — since #502 gaps are legal (the stream tier does not consume a number +
+   duplicate deliveries burn a number), taking continuity as the criterion is a false red (for the wording see `docs/data/model.md` §1.12 and portal.md §5.1).
+④ screenshot + vision confirms "the conversation bubbles are complete, with no missing segments"
+```
+
+通过判据：`seq` **单调递增，以 `UNIQUE(session_id, seq)` 作兜底**（**不要求连续无洞**，空洞不是丢事件），重发不丢事件
+（重连后从断点之后继续，且不会丢掉已落库的事件），不重复。**客户端不得把空洞当作重连触发器**（portal.md §5.1 的
+#25 裁决；#502 之后它是更硬的事实：否则每个有流式输出的 run 都会被误判成丢事件 → 重连风暴）。
+
+---
+
+### 3.8 容器进程模型冒烟（守住不变式 1；契约 = deploy §6.2 + runner §2.4/§11.3）
+
+> 对应 B7（agentd 跨 UID 杀 worker 需要 `CAP_KILL`）与 B12（单一 init，不是双 init）。在真机栈起来后跑（起一个 FDE 容器）；本地可用伪造 FDE 镜像（含 `station-agentd` 二进制）预验。
+
+| 用例 | 命令（真机 FDE 容器 `fde-alice`） | 预期 | 通过判据 |
+|---|---|---|---|
+| S1 单一 init | `docker inspect fde-alice --format '{{.HostConfig.Init}} {{.Path}}'` | `Init=true` 且 `Path` 是 `station-agentd`（**不是** `tini`） | 没有双 init（deploy §6.2/§1） |
+| S2 僵尸回收 | 在容器里起一个后台进程并让它退出后：`docker exec fde-alice ps -ef` | 没有 `<defunct>` / `Z` 状态残留 | tini 回收（deploy §6.2 注） |
+| S3 跨 UID kill（B7） | 认领一个 run；agentd（UID 1001）在 stop/lease_lost 时向 worker（UID 1002）发 `SIGTERM`→`SIGKILL`；用 `docker exec fde-alice ps -o uid,pid,cmd` 确认 worker 已退出 | worker 进程被终止，退出码合理，没有 `EPERM` 日志 | agentd 持有 `CAP_KILL` 且 `PR_SET_KEEPCAPS` 生效（deploy §6.2 注；失败就是 `EPERM`，需要切到同 UID/监督进程模型） |
+
+### 3.9 P1 对话验收用的 LLM mock 网关（deploy §7.3）
+
+> 集成对话经 LiteLLM 原生的 `mock_response` 验证真实产品路径，不访问真实上游 LLM。
+
+| 用例 | 动作 | 预期 | 通过判据 |
+|---|---|---|---|
+| L1 请求发出去了 | 经管理台 API 建一个 LiteLLM credential/mock model 并绑到该 FDE；worker 经 Traefik 发 `/v1/chat/completions` | LiteLLM 的原生 mock 响应返回 assistant 消息，run `finished` | 请求走通了真实路由与密钥注入链路 |
+| L2 模型白名单 | 用 FDE 虚拟 key 请求一个选中的模型、一个未选中的模型，以及 `/v1/models` | 选中模型 200；未选中模型 403；列表里只含被允许的模型 | WP6 e2e |
+| L3 零真实凭据 | 检查 runner 配置、容器环境与 LiteLLM 测试凭据 | FDE 不持有真实上游凭据；测试凭据里不含真实 key | deploy §7.3 红线 |
+
+---
+
+## 4. 验收判定与门禁
+
+### 4.1 「P1 交付完成」的条件
+
+P1 交付完成 = 下面每条同时成立（P1 的历史脉络见 §1.4）：
+
+1. **语法/单元测试全绿**：`node --check` 0 错误 + `npm test` 全绿（§1.2.1/§1.2.2）。
+2. **临时栈集成通过**：§2.2 的 `psql -f schema.sql` 在空库上跑通 + 集成测试（DB 约束/路由/物化/lease CAS）通过，且临时资源清理断言通过（§2.2.4）。
+3. **P1 真机主链路跑通**：spec §15 P1 行「登录→建项目→对话→工具卡片→停止」经 playwright + vision 跑通（§3.7.1），截图可读，console 无致命错误。
+4. **P1 范围的安全回归通过**：§3.1 里本地可跑的 N1–N3/N6 + §3.2 C（内部 token）+ §3.4 R4/R7/R10/R11 在真机上通过（R6 已随 #640 退役 ⇒ 不再是待办项，判据见那条 §3.4 行；§4.2 认定为「必须真机」的项目；N4 属于 P2）。
+5. **契约测试已接线**：§3.6.3 的 `erix-agent/contract-tests` 跑通（store adapter ✅ 已接线；config provider ❌ **未接线 ⇒ 这一条今天只满足一半**，判据与要补的内容在 §3.6.3 的「接线落点」），且深路径导入被拒的反向断言通过（✅ 当前可复现：`node --input-type=module -e "import('erix-agent/tools/jail').then(()=>process.exit(1),e=>console.log(e.code))"` ⇒ `ERR_PACKAGE_PATH_NOT_EXPORTED`）。
+
+> ⚠️ **P1 是否包含 preview/真实 LLM（待决策者确认）**：按 deploy §7.2 已定 **P1 排除** preview iframe、多 FDE，以及**真实 LLM 网关**（属于 P2/P3）；**P1 对话验收用 mock 网关、零真实凭据（deploy §7.3 + §3.9）**。因此：
+> - **若按「P1 排除 preview/真实 LLM」**（当前文档的定稿立场）：§3.2 B（preview ticket）、§3.1 N4 的「多 FDE」完整版，以及真实 LLM 注入（topology §4-L7）**都不属于 P1 验收**，属于 P2/P3；P1 只需保证单点「未部署的 preview 路由 = fail-closed」（`*.fde.<base>` 没有路由 → 404/不可达），对话路径用 §3.9 的 mock 断言。
+> - **若决策者改判「P1 包含 preview」**：把 §3.2 B 与 §3.5 T1（preview 路由端到端）提进 P1 验收，并要求先签核 preview ticket 的 TTL（60s ⚠️）与 preview 会话（服务端 `expires_at`）的 TTL（15min ⚠️）（portal §2.8 ⚠️）。**若「P1 包含真实 LLM」**：把 topology §4-L7 的真实 LLM 注入验收（A 子网拿到 alice 的 key / B 子网拿到 bob 的 key / 伪造的 Authorization 头被覆盖 / 无匹配来源 404，topology §10 证据 8）提进 P1，且需要一个真实 LLM 网关（LiteLLM）—— 这会引入「真实 LLM 配额」依赖（§5），决策者必须明确接受。
+
+### 4.2 哪些测试必须在真机上跑（只靠单元测试不够）
+
+| 类别 | 为什么必须真机跑 | 落点 |
+|---|---|---|
+| §3.1 网络隔离（N1–N3/N6） | 验证 docker 网络 / 宿主防火墙的真实行为，单元测试模拟不了 | N1–N3/N6 本地开发可跑；N4 属于 P2；N5 [measured] 在目标环境 |
+| §3.2 鉴权（B/C） | Traefik forwardAuth/ipAllowList/XFF 是真实中间件行为 | 真实 Traefik + portal 栈 |
+| §3.5 路由发布（T1–T3） | file provider + reload 是真实 Traefik 行为 | 真实 Traefik |
+| §3.7 浏览器验证 | 渲染 / SSE 断线续传是真实浏览器行为 | Playwright MCP + vision MCP |
+| topology §6.1 验收矩阵完整版 | 目标环境的宿主服务事实（gitea/mssql/portainer） | **在目标环境 [measured]，逐项打勾**（topology §6.1） |
+
+**只靠单元测试就够的**：纯逻辑（§1.2.2）—— 除 seq 分配的 SQL 语义外的纯函数、幂等键格式、hostname 语法、revision CAS、manifest 校验、exposure 矩阵判定、错误码映射。
+
+### 4.3 失败时的处理（拦下合并 vs. 开 issue）
+
