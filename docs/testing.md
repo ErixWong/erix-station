@@ -646,23 +646,23 @@ to a phase name.
 
 > M6/M7/M8's "alert state": the alert **notification channel** is a P2+ deferred item (user-space §7.3), but `failed` + code are facts the materializer writes to the database, queryable already in P1. Assert "the state is persisted to the database"; do not require "an email/IM was received".
 
-### 3.4 崩溃恢复 / 幂等（守不变式 3；契约 = runner §6/§7/§9 + schema.sql + model §2.8）
+### 3.4 Crash recovery / idempotency (guards invariant 3; contract = runner §6/§7/§9 + schema.sql + model §2.8)
 
-> 契约依据：runner §6.4/§6.5（崩溃路径）、§7.3/§7.5/§7.6（事件幂等/spool/run_end）、~~§9.5（revision CAS）~~（随 #640 退役）；schema.sql §5（`run_events.client_event_id` 唯一）、§8（`run_queue` 租约字段）；~~§5（快照表单行，表名见冻结 baseline）~~（已由迁移 `0041` 撤，issue #640 ⇒ 恢复面只剩 `transcript_rounds` + `transcript_recovery_rows`）；model §2.8（方案 B 恢复流程）。
+> Contract basis: runner §6.4/§6.5 (crash paths), §7.3/§7.5/§7.6 (event idempotency / spool / run_end), ~~§9.5 (revision CAS)~~ — retired (issue #640); schema.sql §5 (`run_events.client_event_id` unique), §8 (`run_queue` lease fields); ~~§5 (snapshot table single row, table name see the frozen baseline)~~ (removed by migration `0041`, issue #640 ⇒ the recovery surface is only `transcript_rounds` + `transcript_recovery_rows`); model §2.8 (Plan B recovery flow).
 
-| 用例 | 动作 | 期望 | 判定 |
+| Case | Action | Expected | Pass criteria |
 |---|---|---|---|
-| R1 kill agentd | `docker kill fde-alice`（agentd=容器主进程） | Docker `unless-stopped` 拉起；心跳 3 次丢失（45s）→ 租约 90s 到期 → re-claim（`resume:true`）→ ~~从 checkpoint 续跑~~ **从账本续跑**（`transcript_rounds` + 恢复行；快照那条路随 #640 没了）（runner §6.4） | run 未终态前被同 run_id re-claim；`run_queue.attempts` +1；`resume=true` |
-| R2 kill worker | 仅 kill worker 进程（agentd 存活） | agentd `release`（`worker_crashed`）→ 立即 re-claim（`attempts++`、`resume:true`）（runner §6.4） | 同上，但 release 由 agentd 发起 |
-| R3 容器重启（整容器） | `docker restart fde-alice` | 新 agentd 扫描 spool → 重传未 ack → re-claim 续跑（runner §7.5/§6.4） | spool 不丢（在 HOME bind mount 持久卷）+ 事件不重不漏 |
-| R4 重复 batch（同 `client_event_id`） | 重发同一 U3 批次 | `INSERT ... ON CONFLICT (run_id, client_event_id) DO NOTHING`，响应 `stored < 请求条数`、`200`，不产生重复事件（schema.sql §5 + portal §9.4） | `run_events` 中该 `client_event_id` 恰一条 |
-| R5 乱序 batch | 乱序重发 attempt N 与 N+1 的批次 | 逐事件幂等去重；`seq` 按到达顺序分配、**单调递增**（#502 起**允许跳号**：stream 档不占号 + 重复投递烧号）；run 内逻辑顺序由 `client_event_id` 的 `(attempt,计数)` 编码（runner §7.3） | 无重复行 + `seq` 单调递增（**不要求连续**） |
-| ~~R6 checkpoint 旧 revision 被拒（CAS）~~ | **已退役（#640）**：U8/U9 端点已删 ⇒ 打过去 `404 not_found`（回归断言在 `portal/test/http-runstate.test.js`） | ~~`409 checkpoint_stale`~~ | — |
-| R7 lease 过期回收 + `claim_token` fencing | 让租约过期（不续租）→ 另一 agentd re-claim → 旧 agentd 写 | reaper 回收租约；旧 `claim_token` 任何写 → `409 lease_lost` / 心跳 `lease_lost`（runner §4.2/§6.4） | 旧写被拒、不污染 DB |
-| R8 spool 写满 | 塞满 spool 配额（每 run 256MB / 每容器 1GB ⚠️）且内存队列也满 | 事件不静默丢，run 显式 `spool_full`（retryable）（runner §7.5 + portal §6.4） | run 失败码 = `spool_full` |
-| R9 spool 损坏（撕裂写） | 制造末行不完整 | 扫描截断到最后一个完整换行、丢弃残缺尾行、告警（runner §7.5） | 不崩溃、不重传残缺行、日志告警 |
-| R10 `run_end` 唯一产生方 | 跑完一个 run | `run_end` 事件**仅由 portal 在 U2 终态事务合成**（worker 不经 U3 发 run_end，runner §7.6）；该事件 seq 为该 run 最大 | `run_events` 中该 run 恰一条 `type='run_end'`，且来源为 U2 终态事务 |
-| R11 终态 barrier | 终态后写 U3/run-state | `409 run_terminal`（portal §9.6/§9.13） | 终态不可再写 |
+| R1 kill agentd | `docker kill fde-alice` (agentd = the container's main process) | Docker `unless-stopped` brings it up; heartbeat lost 3 times (45s) → the 90s lease expires → re-claim (`resume:true`) → ~~resume from checkpoint~~ **resume from the ledger** (`transcript_rounds` + recovery rows; the snapshot path is gone with #640) (runner §6.4) | re-claimed under the same run_id before the run reaches a terminal state; `run_queue.attempts` +1; `resume=true` |
+| R2 kill worker | kill only the worker process (agentd stays alive) | agentd `release` (`worker_crashed`) → immediate re-claim (`attempts++`, `resume:true`) (runner §6.4) | same as above, but the release is initiated by agentd |
+| R3 container restart (whole container) | `docker restart fde-alice` | the new agentd scans the spool → retransmits un-acked events → re-claims and resumes (runner §7.5/§6.4) | the spool is not lost (on the HOME bind-mount persistent volume) + events are neither duplicated nor dropped |
+| R4 duplicate batch (same `client_event_id`) | resend the same U3 batch | `INSERT ... ON CONFLICT (run_id, client_event_id) DO NOTHING`, the response is `stored < requested count`, `200`, no duplicate events are produced (schema.sql §5 + portal §9.4) | exactly one row for that `client_event_id` in `run_events` |
+| R5 out-of-order batch | resend the batches for attempt N and N+1 out of order | per-event idempotent dedup; `seq` is assigned in arrival order and is **monotonically increasing** (since #502 **gaps are allowed**: stream-tier records do not consume a number + duplicate deliveries burn numbers); the logical order within a run is encoded by `client_event_id`'s `(attempt,count)` (runner §7.3) | no duplicate rows + `seq` monotonically increasing (**continuity is not required**) |
+| ~~R6 a checkpoint with an old revision is rejected (CAS)~~ | **retired (issue #640)**: the U8/U9 endpoints are deleted ⇒ hitting them returns `404 not_found` (the regression assertion lives in `portal/test/http-runstate.test.js`) | ~~`409 checkpoint_stale`~~ | — |
+| R7 expired-lease reclaim + `claim_token` fencing | let the lease expire (no renewal) → another agentd re-claims → the old agentd writes | the reaper reclaims the lease; any write with the old `claim_token` → `409 lease_lost` / heartbeat `lease_lost` (runner §4.2/§6.4) | the old write is rejected and does not pollute the DB |
+| R8 spool full | fill the spool quota (256MB per run / 1GB per container ⚠️) and also fill the in-memory queue | events are not silently dropped, the run becomes explicitly `spool_full` (retryable) (runner §7.5 + portal §6.4) | the run failure code = `spool_full` |
+| R9 spool corrupted (torn write) | make the last line incomplete | the scan truncates to the last complete newline, discards the incomplete trailing line, and alerts (runner §7.5) | does not crash, does not retransmit the partial line, logs an alert |
+| R10 the sole producer of `run_end` | finish a run | the `run_end` event is **synthesized only by portal in the U2 terminal transaction** (the worker does not send run_end via U3, runner §7.6); that event's seq is the run's maximum | exactly one `type='run_end'` row for the run in `run_events`, and its source is the U2 terminal transaction |
+| R11 terminal barrier | write to U3/run-state after the terminal state | `409 run_terminal` (portal §9.6/§9.13) | no further writes after the terminal state |
 
 ### 3.5 路由发布（守不变式 2；契约 = topology §5/§8 + schema.sql `route_outbox`/`route_revisions` + model §2.5）
 
