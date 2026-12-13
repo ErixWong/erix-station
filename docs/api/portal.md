@@ -4461,66 +4461,66 @@ the six hard rules) is in the header comment of `portal/src/runtime-settings.js`
 | `mcp.config_timeout_ms` | `ERIX_MCP_CONFIG_TIMEOUT_MS` | integer `1000..600000` ms (default `10000`; only affects agent startup inside the container, not the portal process itself) | `restart` | same as above: read live when the container is built and injected into the container env ⇒ only affects newly created FDE containers; an already-running container needs a recreate before it takes effect |
 | `agentd.capacity` | `ERIX_AGENTD_CAPACITY` | integer `1..64` lanes (default `2`; each lane = one full worker, the 64 upper bound is the admin console's ceiling, the runner side sets no interval) | `restart` | same as above: read live when the container is built and injected into the container env ⇒ only affects newly created FDE containers; an already-running container needs a recreate before it takes effect |
 
-二十二格共用同一套机件（`parse`/`validate`/5s 缓存/在飞合并/写路径失效），差别只在「谁在什么时候读它」。
+The twenty-two cells share one and the same machinery (`parse`/`validate`/a 5s cache/in-flight coalescing/write-path invalidation); they differ only in "who reads it, and when".
 
-后三格（#677 P3 第六批：三个循环的空闲退避上限）也是同一套机件，但是**三份独立实例**（各自一份
-缓存与在飞槽）：共用一份就是「保存开户那格的上限，把对账那一格的缓存一起抹掉」。现读位置是
-**每一拍决定 sleep 之前**，不是循环启动时算一次（后者就是快照：改完要重启才生效）。
+The last three cells (#677 P3 batch six: the idle-backoff ceilings of three loops) use that same machinery too, but as **three independent instances** (each with its own
+cache and in-flight slot): sharing one instance would mean "saving the onboarding cell's ceiling wipes the reconciliation cell's cache along with it". The read-live site is
+**every tick, before it decides to sleep**, not once when the loop starts (the latter would be a snapshot: the change would then need a restart to take effect).
 
-最后三格（#677 P3 第七批：delegate 子 run 的 `delegate.max` / `delegate.child_rounds` /
-`delegate.child_timeout_ms`）是**第一批 `applyMode: restart` 的**，也是本表里「保存不等于已跑的容器变了」那一类的头三行（第八批又加了 7 行同形，见下）：值不是 portal 进程读的，而是 **FDE 容器内的 worker** 读的，portal 只在 provision 容器
-那一刻把生效值写进容器 env（`provisioner.js#buildContainerConfig`）。所以：portal 侧**仍现读**
-（保存后下一个新容器就拿新值，不等 portal 重启），但已在跑的容器带着自己那份 env 继续跑，
-**要重建才生效**——管理台那三个格子的 hint 已明写这句（判据 RS-67/RS-68）。
-它们的值域同样**不是发明的**：逐条抄自 `runner/lib/config.js` 已有的钳位（`parseDelegateMax` /
-`parseDelegateChildRounds` / `parseDelegateChildTimeoutMs`，判据 RS-64 钉住同源）。两层不冲突：
-registry 这一层拒越界（写进去就是“管理台存了个容器不会用的数”），runner 那一层钳位**保留不动**
-（“容器 env 被人手改过 / 镜像比 portal 老”时的最后一道防线）。`ERIX_DELEGATE_ENABLED` 本批**故意
-不迁**：它的 env 语义是「未设/空 = 开、显式只认字符串 `1`」，与这套「严格正整数 + 区间」不同形（另片处理）。
+The final three cells (#677 P3 batch seven: the delegate child run's `delegate.max` / `delegate.child_rounds` /
+`delegate.child_timeout_ms`) are **the first batch with `applyMode: restart`**, and also the first three rows of this table's class "saving does not mean a running container changed" (batch eight added 7 more rows of the same shape, see below): the value is not read by the portal process but by **the worker inside the FDE container**, and portal only, at the very moment it provisions the container,
+writes the effective value into the container env (`provisioner.js#buildContainerConfig`). So: the portal side **still reads it live**
+(after a save the next new container already gets the new value, without waiting for a portal restart), but a container that is already running keeps going on its own copy of the env,
+**it takes a recreate before it takes effect** —— the admin console's hint for those three cells states this outright (gates RS-67/RS-68).
+Their value ranges are likewise **not invented**: copied item by item from the clamping that already exists in `runner/lib/config.js` (`parseDelegateMax` /
+`parseDelegateChildRounds` / `parseDelegateChildTimeoutMs`, gate RS-64 pins the shared source). The two layers do not conflict:
+the registry layer rejects out-of-range values (storing one would mean "the admin console holds a number the container will never use"), while the runner layer's clamping **stays untouched**
+(the last line of defence for "someone hand-edited the container env / the image is older than portal"). `ERIX_DELEGATE_ENABLED` is **deliberately
+not migrated in this batch**: its env semantics are "unset/empty = on, an explicit value only accepts the string `1`", a different shape from this "strict positive integer + interval" scheme (handled in another slice).
 
-再往下七格（#677 第八批：FDE 容器 env 旋钮 `run.max_rounds` / `shell.timeout_ms` / `shell.max_timeout_ms` /
-`shell.output_max_bytes` / `artifact.capture_budget_ms` / `mcp.config_timeout_ms` / `agentd.capacity`）是
-**第八批 `applyMode: restart` 的**，形状与 delegate 三格同：值由 **FDE 容器内的 runner** 读，portal 只在 provision
-那一刻把生效值（`DB > env > 默认` 三档现读，`provisioner.js#buildContainerConfig`）写进容器 env。搬进来后
- compose 里那 7 行 `ERIX_*` **降为兜底位**：DB 有值 ⇒ 用 DB，DB 无值 ⇒ 用 env，都没有 ⇒ 代码默认（三档读取各有单测，
-`portal/test/runtime-settings-fde-env.test.js`）。⚠ 这 7 根的读取点全在**模块加载 / 常驻进程启动快照**
-（`agentd.js:60`、`lib/artifacts.js:27`、`worker.js:134`、`lib/shell-tools.js:20`），改 DB 后**必须重启 / 重建 FDE 容器**
-才生效——所以本批把工单原分类的 A 组（`run.max_rounds`）也一并标 `restart`：它的生效时机由「注入形状 = 建容器时
-写进 env」决定，不因它是 A 组而能每 run 现读（诚实标注，不假装热）。值域逐条抄自 runner 已有解析（`config.js#parseMaxRounds`、
-`shell-tools.js` 的 `parseIntEnv` 等，RS-64/RS-65 钉住同源）；runner 侧越界钳位保留不动（最后一道防线）。
-`deploy/fde-proxy/server.js` 的 `ENV_KEY_ALLOW` 那 10 个 env 键**一字未动**。
+The next seven cells (#677 batch eight: the FDE container env knobs `run.max_rounds` / `shell.timeout_ms` / `shell.max_timeout_ms` /
+`shell.output_max_bytes` / `artifact.capture_budget_ms` / `mcp.config_timeout_ms` / `agentd.capacity`) are
+**the batch-eight `applyMode: restart` set**, with the same shape as the delegate three: the values are read by **the runner inside the FDE container**, and portal only, at the provision
+moment, writes the effective value (three tiers read live: `DB > env > default`, `provisioner.js#buildContainerConfig`) into the container env. After the move,
+those 7 `ERIX_*` lines in compose are **demoted to fallback slots**: a DB value wins, no DB value falls back to env, neither present falls back to the code default (each of the three tiers has its own unit test,
+`portal/test/runtime-settings-fde-env.test.js`). ⚠ All 7 read sites sit in a **module-load / long-lived-process start-up snapshot**
+(`agentd.js:60`, `lib/artifacts.js:27`, `worker.js:134`, `lib/shell-tools.js:20`), so after a DB change you **must restart / recreate the FDE container**
+before the new value takes effect —— so this batch marks the ticket's original group A (`run.max_rounds`) as `restart` too: its timing of effect is decided by "injection shape = written into env when the container is built",
+it is not read live on every run just because it belongs to group A (honest labelling, no pretending it is hot). The value ranges are copied item by item from the runner's existing parsers (`config.js#parseMaxRounds`,
+`parseIntEnv` in `shell-tools.js` and friends, RS-64/RS-65 pin the shared source); the runner side's out-of-range clamping stays untouched (the last line of defence).
+The 10 env keys in `ENV_KEY_ALLOW` in `deploy/fde-proxy/server.js` are **untouched, not one character changed**.
 
 
-**第六批那三个旋钮的值域也不是新发明的**，逐条抄自循环侧已有的钳位逻辑：开户 / 销号的旧路径是
-`envInt(name, 30000, { max: MAX_BACKOFF_MS_SAFE })`（上界 60s 是 Node timer 的 32 位语义边界，
-越过它退避会退化成 1ms 空转）⇒ 区间 `1..60000`；越界的 env 旧路径是「回落默认 30000 + warn」，
-搬进 registry 后是「闸拒 ⇒ 回落 registry 默认 30000」，**生效值逐字相同**。
-对账那一格不同：`provisioner.js#resolveIdleBackoffMaxMs()` 在共享上限之后还要按**本循环的业务上限**
-钳到 15000（「漂移即修」的发现延迟是业务承诺，不许被一个 env 放宽到 4 倍）⇒ 本格的值域上界就是
-`15000`；又因为它的默认值恰好也等于 15000，「越界 ⇒ 回落默认」与「越界 ⇒ 钳到上限」落到同一个数，
-所以既有行为（`PROVISIONER_IDLE_BACKOFF_MAX_MS=60000` ⇒ 生效 `15000` 且 warn 点名旋钮，判据
-`portal/test/deploy-env-idle-backoff.test.js` G4）**原样保留**，`resolveIdleBackoffMaxMs` 本体未动。
-`5000` 是运维逃生口（退避阶梯会被夹成恒定 5s = #520 之前的固定节拍）。
+**The value ranges of batch six's three knobs are not newly invented either**, copied item by item from the clamping logic already living on the loop side: the old path of onboarding / offboarding was
+`envInt(name, 30000, { max: MAX_BACKOFF_MS_SAFE })` (the 60s upper bound is the 32-bit semantics boundary of a Node timer,
+past it the backoff degenerates into a 1ms spin) ⇒ the interval `1..60000`; for an out-of-range env the old path was "fall back to the default 30000 + warn",
+after the move into the registry it is "the gate rejects ⇒ fall back to the registry default 30000", and **the effective value is character-for-character the same**.
+The reconciliation cell is different: `provisioner.js#resolveIdleBackoffMaxMs()` also clamps by **this loop's business ceiling** after the shared ceiling
+to 15000 (the detection latency behind "fix drift as soon as it is seen" is a business promise, and no env may widen it 4-fold) ⇒ this cell's value-range upper bound is
+exactly `15000`; and because its default happens to be 15000 too, "out of range ⇒ fall back to the default" and "out of range ⇒ clamp to the ceiling" land on the same number,
+so the existing behaviour (`PROVISIONER_IDLE_BACKOFF_MAX_MS=60000` ⇒ effective `15000`, with the warn naming the knob, gate
+`portal/test/deploy-env-idle-backoff.test.js` G4) is **kept as is**, and the body of `resolveIdleBackoffMaxMs` itself is untouched.
+`5000` is an operator's escape hatch (the backoff ladder gets squeezed into a constant 5s = the fixed cadence from before #520).
 
-**上界 `3650` 是产品口径不是算术溢出**：超过 10 年的「离职保留」与「永不清理」在运维上不可区分，
-而后者已有确定表达（`0`）⇒ 上界外的值只能是把单位填错了（想写 30 天写成秒/毫秒那一族）。
-越界的 env 值被闸拦下后回落**默认 `0`**，是更保守的一档（少删目录，不会误删）。
-`preview.ticket_ttl_seconds` 的上界 `3600`（1 小时）同样是产品口径：预览票是「点开一条链接临时进面板」
-的一次性短票，短才有意义（越短被截获/重放的窗口越小）；`3600` = 一张票最多覆盖一次排障会话，再长就该发
-会话 cookie 而不是票。下界 `1`（**不含 `0`**）与上面 `retention_days` 那种「`0` = 有语义」相反：这里 `0`
-秒的票签出来立刻过期 = 白发，只会造成「签了却进不去」的困惑，所以 `0` 判非法。默认 `60` 与 `config.js`
-的 `previewTicketTtlSeconds` 同源。
+**The upper bound `3650` is a product decision, not arithmetic overflow**: past 10 years, "offboarding retention" and "never clean up" are indistinguishable operationally,
+and the latter already has a definite expression (`0`) ⇒ a value beyond the upper bound can only be a mis-filled unit (the family of "meant 30 days, wrote seconds/milliseconds").
+An out-of-range env value, once the gate blocks it, falls back to the **default `0`**, which is the more conservative tier (fewer directories deleted, never a wrong deletion).
+The upper bound `3600` of `preview.ticket_ttl_seconds` (1 hour) is likewise a product decision: a preview ticket is the one-shot short ticket for "clicking a link to enter the panel briefly",
+and short is what makes it meaningful (the shorter it is, the smaller the interception/replay window); `3600` = one ticket covers at most one troubleshooting session, beyond that issue
+a session cookie instead of a ticket. The lower bound `1` (**`0` not included**) is the opposite of `retention_days`' "0 = carries meaning" above: here a `0`-second
+ticket expires the instant it is signed = issued for nothing, and only produces the "signed but cannot get in" confusion, so `0` is judged invalid. The default `60` shares
+its source with `previewTicketTtlSeconds` in `config.js`.
 
-`session.auto_title_min_new` 的上界 `100` 也同样是产品口径，但**这句必须说准**（#710 LOW①）：`100` 的
-含义是「阈值可以设到很高」，**不是「设到 100 就等于关掉」**。`shouldRefreshTitle()` 除了「距上次自动
-更新 ≥ N 轮」这条主判据外，还有一条**话题漂移旁路**（`≥1` 轮新消息且最新用户消息与现标题**关键词零
-重合** ⇒ 刷新），而**这条旁路不吃 N**：`minNew=100` + 只 1 轮新消息 + 零重合，照样 `refresh=true`
-（判据：`portal/test/session-title.test.js`「零重合旁路不受 `minNew` 上界约束」那一格）。所以真要关掉
-自动改名请用总开关 `ERIX_SESSION_AUTO_TITLE=0`，别把本旋钮的上界当开关用。
-下界 `1`（**不含 `0`**）与第三格同理：`0` 轮 = 每拍重算标题、白烧 token，且与「首条（`auto_title_seq`
-为 `NULL`）必生成」叠成歧义 ⇒ `0` 判非法（`auto_title_min_new_out_of_range`）。默认 `3` **三处同源**：
-本 registry 的 `defaultValue`、`config.js` 的 `sessionAutoTitleMinNew`（`intEnv` 兜底 3）、
-`session-title.js` 的 `AUTO_TITLE_DEFAULT_MIN_NEW`。
+The upper bound `100` of `session.auto_title_min_new` is likewise a product decision, but **this sentence must be stated precisely** (#710 LOW①): `100` means
+"the threshold can be set very high", **not "setting it to 100 turns the feature off"**. Besides the main gate "≥ N rounds since the last automatic
+update", there is also a **topic-drift bypass** (`≥1` round of new messages and the newest user message shares **zero keywords
+with the current title** ⇒ refresh), and **this bypass does not consume N**: `minNew=100` + 1 round of new messages + zero overlap still yields `refresh=true`
+(the gate is the case at `portal/test/session-title.test.js:75`, whose emitted title reads `零重合旁路不受 minNew 上界约束` —— "the zero-overlap bypass is not bound by the `minNew` upper bound"; the source title wraps `minNew` in backticks and opens with `shouldRefreshTitle` plus a full-width colon, so that span is a verbatim program literal, not prose). So to really turn automatic renaming off
+use the master switch `ERIX_SESSION_AUTO_TITLE=0`, and do not treat this knob's upper bound as a switch.
+The lower bound `1` (**`0` not included**) follows the third cell's reasoning: `0` rounds = the title is recomputed on every tick, burning tokens for nothing, and combined with "the first message (with `auto_title_seq`
+being `NULL`) must always generate one" the pair turns ambiguous ⇒ `0` is judged invalid (`auto_title_min_new_out_of_range`). The default `3` is **sourced from three places**:
+this registry's `defaultValue`, `sessionAutoTitleMinNew` in `config.js` (`intEnv` falls back to 3),
+and `AUTO_TITLE_DEFAULT_MIN_NEW` in `session-title.js`.
 
 #### `GET /api/admin/runtime-settings`（管理员）
 
