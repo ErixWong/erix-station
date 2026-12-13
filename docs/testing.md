@@ -830,21 +830,21 @@ Pass criteria: `seq` is **monotonically increasing with `UNIQUE(session_id, seq)
 
 ---
 
-## 4. 验收判定与门禁
+## 4. Acceptance verdicts and gates
 
-### 4.1 「P1 交付完成」的条件
+### 4.1 Conditions for "P1 delivery complete"
 
-P1 交付完成 = 同时满足：
+P1 delivery complete = all of the following hold simultaneously (for the historical context of P1 see §1.4):
 
-1. **语法/单测全绿**：`node --check` 0 错误 + `npm test` 全绿（§1.2.1/§1.2.2）。
-2. **临时栈集成通过**：§2.2 的 `psql -f schema.sql` 空库可执行 + 集成测试（DB 约束/路由/物化/租约 CAS）通过，且临时资源清理断言通过（§2.2.4）。
-3. **P1 真机主链路走通**：规格 §15 P1 行「登录→建项目→对话→工具卡片→停止」用 playwright + vision 走通（§3.7.1），截图可读、无致命 console 错误。
-4. **P1 范围安全回归通过**：§3.1 中本机可跑的 N1–N3/N6 + §3.2 C（internal token）+ §3.4 R4/R7/R10/R11 真机通过（R6 已随 #640 退役 ⇒ 不再是待过项，判据见 §3.4 该行；§4.2 判「必须真机」的项；N4 归 P2）。
-5. **契约测试接入**：§3.6.3 的 `erix-agent/contract-tests` 跑通（store adapter ✅ 已接入；config provider ❌ **未接入 ⇒ 本条今天只满足一半**，判据与要补的内容见 §3.6.3 的「接入落点」），深路径导入被拒的负向断言通过（✅ 现验可复现：`node --input-type=module -e "import('erix-agent/tools/jail').then(()=>process.exit(1),e=>console.log(e.code))"` ⇒ `ERR_PACKAGE_PATH_NOT_EXPORTED`）。
+1. **Syntax/unit tests all green**: `node --check` 0 errors + `npm test` all green (§1.2.1/§1.2.2).
+2. **Temporary-stack integration passes**: §2.2's `psql -f schema.sql` runs on an empty DB + integration tests (DB constraints/routing/materialization/lease CAS) pass, and the temporary-resource cleanup assertion passes (§2.2.4).
+3. **P1 real-machine main path works**: spec §15 P1 row "login→create project→conversation→tool card→stop" works via playwright + vision (§3.7.1), screenshots are readable, no fatal console errors.
+4. **P1-scope security regression passes**: the locally-runnable N1–N3/N6 from §3.1 + §3.2 C (internal token) + §3.4 R4/R7/R10/R11 pass on a real machine (R6 has retired with #640 ⇒ no longer a pending item, see the criteria in that §3.4 row; the items §4.2 deems "must be on a real machine"; N4 belongs to P2).
+5. **Contract tests wired in**: §3.6.3's `erix-agent/contract-tests` runs through (store adapter ✅ wired in; config provider ❌ **not wired in ⇒ this item is only half satisfied today**, the criteria and what to add are in §3.6.3's "wiring landing point"), and the negative assertion that deep-path imports are rejected passes (✅ currently reproducible: `node --input-type=module -e "import('erix-agent/tools/jail').then(()=>process.exit(1),e=>console.log(e.code))"` ⇒ `ERR_PACKAGE_PATH_NOT_EXPORTED`).
 
-> ⚠️ **P1 是否含预览/真实 LLM（待决策者确认）**：按 deploy §7.2 已定 **P1 不含**预览 iframe、多 FDE、**真实 LLM 网关**（归 P2/P3）；**P1 对话验收走无真实凭据的 mock 网关（deploy §7.3 + §3.9）**。因此：
-> - **若按「P1 不含预览/真实 LLM」**（当前文档定稿）：§3.2 B（preview ticket）、§3.1 N4 的「多 FDE」完整版、真实 LLM 注入（topology §4-L7）**不属于 P1 验收**，归 P2/P3；P1 只须保证「未部署预览路由 = fail-closed」（`*.fde.<base>` 无路由 → 404/不可达）这一条，对话链路用 §3.9 的 mock 断言。
-> - **若决策者改判「P1 含预览」**：把 §3.2 B 与 §3.5 T1（预览路由端到端）提入 P1 验收，并要求 preview ticket TTL（60s ⚠️）、预览会话（服务端 `expires_at`）TTL（15min ⚠️）先拍板（portal §2.8 ⚠️）。**若「P1 含真实 LLM」**：把 topology §4-L7 的真实 LLM 注入验收（A 子网拿 alice key / B 子网拿 bob key / 伪造 Authorization 被覆盖 / 无匹配来源 404，topology §10 证据 8）提入 P1，且需真实 LLM 网关（LiteLLM）——这会引入「真实 LLM 配额」依赖（§5），须决策者明确接受。
+> ⚠️ **Whether P1 includes preview/real LLM (pending decision-maker confirmation)**: per deploy §7.2 it is settled that **P1 excludes** the preview iframe, multi-FDE, and the **real LLM gateway** (belonging to P2/P3); **P1 conversation acceptance uses a mock gateway with no real credentials (deploy §7.3 + §3.9)**. Therefore:
+> - **If following "P1 excludes preview/real LLM"** (the current doc's finalized stance): §3.2 B (preview ticket), the full "multi-FDE" version of §3.1 N4, and real LLM injection (topology §4-L7) **are not part of P1 acceptance**, belonging to P2/P3; P1 only needs to guarantee the single point "undeployed preview route = fail-closed" (`*.fde.<base>` with no route → 404/unreachable), and the conversation path uses §3.9's mock assertions.
+> - **If the decision-maker re-judges "P1 includes preview"**: promote §3.2 B and §3.5 T1 (preview route end-to-end) into P1 acceptance, and require first signing off the preview ticket TTL (60s ⚠️) and the preview-session (server-side `expires_at`) TTL (15min ⚠️) (portal §2.8 ⚠️). **If "P1 includes real LLM"**: promote topology §4-L7's real-LLM-injection acceptance (A subnet gets the alice key / B subnet gets the bob key / a forged Authorization header is overwritten / no matching source 404, topology §10 evidence 8) into P1, and a real LLM gateway (LiteLLM) is needed — this introduces a "real LLM quota" dependency (§5), which the decision-maker must explicitly accept.
 
 ### 4.2 哪些测试必须真机跑（不能只单测）
 
