@@ -1,29 +1,29 @@
-# 07 · 界面：管理台 / 用户面 / 后台执行 / 流水面板
+# 07 · Surfaces: Admin Console / User Surface / Background Execution / Run Panel
 
 > **Language:** English · [简体中文](07-surfaces-and-panel.zh.md)
 
-> 状态：可研（2026-11-08，2026-11-15 更新分期）。上游：[03](03-macro-model-and-catalog.md) 宏五格、
-> [05](05-first-macros.md) 第一版**四条**、[06](06-execution-and-recovery.md) 回灌。
-> 决策者口径（2026-11-08）：「admin console 里的模板定义」「用户界面只需要给个下拉菜单，
-> 选择一个然后 assign 到当前会话」「设置好了这个应该是在后台跑的」。
+> Status: feasibility (2026-11-08, phasing updated 2026-11-15). Upstream: [03](03-macro-model-and-catalog.md) the five macro cells,
+> [05](05-first-macros.md) the first version's **four macros**, [06](06-execution-and-recovery.md) feeding results back.
+> The decision-maker's own words (2026-11-08): "defining the template in the admin console", "the user interface only needs a dropdown,
+> pick one and assign it to the current session", "once this is set up it should be running in the background".
 
 ---
 
-## 1. 先拆一个词：「模板」其实是三层
+## 1. First split one word: "template" is really three layers
 
-不拆开，管理台和用户面会各说各话。
+If it is not split, the admin console and the user surface will talk past each other.
 
-| 层 | 是什么 | 谁定 | 能不能写逻辑 |
+| Layer | What it is | Who defines it | Can it carry logic |
 |---|---|---|---|
-| **模板类型**（kind） | 代码里注册的几种行为骨架：`run-notify` / `run-silence-alert` / **`run-review`** / `scheduled-task`（第一版）· `run-recover`（**后续候选**） | **开发者** | 是（但只有开发者） |
-| **模板实例**（template） | 管理台建的一条：`kind` + 参数 + 名字 + 可见范围 | **管理员** | ❌ 只填参数 |
-| **订阅**（assignment） | 用户把某个模板实例挂到某个会话 | **用户** | ❌ 只有开/关 |
+| **Template kind** (kind) | The handful of behaviour skeletons registered in code: `run-notify` / `run-silence-alert` / **`run-review`** / `scheduled-task` (first version) · `run-recover` (**later candidate**) | **Developer** | Yes (but only the developer) |
+| **Template instance** (template) | One entry created in the admin console: `kind` + parameters + name + visibility scope | **Admin** | ❌ fills in parameters only |
+| **Assignment** (assignment) | A user attaches one template instance to one session | **User** | ❌ on/off only |
 
-用户说的「管理台里的模板定义」= **第二层**；「下拉菜单 assign 到当前会话」= **第三层**。
+What the user calls "defining the template in the admin console" = **the second layer**; "a dropdown, pick one, assign it to the current session" = **the third layer**.
 
-⚠ **第一层不能开放给管理员**。理由不是保守，是 [06](03-macro-model-and-catalog.md) §5 那条：
-判据要能被**变异测试**、被 review、被 diff。放进 DB 编辑就等于把判据变成数据，而数据不能被测试
-—— 站内 #331「配了没人读」正是这一族的尸体。
+⚠ **The first layer cannot be opened up to admins**. The reason is not conservatism, it is the one in [06](03-macro-model-and-catalog.md) §5:
+the criterion has to be **mutation-testable**, reviewable, diffable. Moving it into the DB to edit turns the criterion into data, and data cannot be tested
+—— in-site #331 "configured but nobody reads it" is exactly a corpse of this family.
 
 ---
 
