@@ -1,31 +1,33 @@
-# 会话账本巡检与修数据口径（`transcript_rounds`）
+# Session-ledger inspection and the data-repair rules (`transcript_rounds`)
 
-> **Dated snapshot · Chinese only.** This page records what was observed on 2026-10-24, with dated addenda through 2026-11-13
+> **Language:** English · [简体中文](transcript-ledger-inspection.zh.md)
+
+> **Dated snapshot.** This page records what was observed on 2026-10-24, with dated addenda through 2026-11-13
 > (versions, image digests and test counts are values of those days). It is not current truth —
-> start at [`docs/README.md`](../README.md) (English) instead.
-> The still-usable method and criteria are summarized in English in [`docs/ops/ledger-brick-inspection.md`](ledger-brick-inspection.md).
+> start at [`docs/README.md`](../README.md) instead.
+> The still-usable method and criteria are summarized in [`docs/ops/ledger-brick-inspection.md`](ledger-brick-inspection.md).
 
-> **⚠ 版本绑定的快照 + 活口径混排**：本文锚在 erix-agent **0.23.x** 的写侧形状（现 pin 现查 `package.json`，早已不是 0.23.x）；
-> 「站内投影已解链、引擎 resume 仍需修数据」那类**当时结论属历史快照**，不保证仍成立。
-> **仍然可用的是方法与判据**：链式 `partOf` 的只读巡检 SQL（期望 0）、递归解链到链头的可重放幂等 UPDATE、备份/演练/回滚与复验顺序。
-> 会话与 transcript 的**现状口径**看 [`../design/conversation-state.md`](../design/conversation-state.md)（逐阶段状态只在它那一张表里）。
+> **⚠ A version-bound snapshot interleaved with living criteria**: this text is anchored to the write-side shape of erix-agent **0.23.x** (read the current pin live from `package.json`; it has not been 0.23.x for a long time);
+> the verdicts of the kind "the in-site projection has been un-chained, the engine's resume still needs the data repaired" **belong to the historical snapshot** and are not guaranteed to still hold.
+> **What is still usable is the method and the criteria**: the read-only inspection SQL for chained `partOf` (expected 0), the replayable idempotent UPDATE that unwinds a chain to its head recursively, and the backup / rehearsal / rollback and re-verification order.
+> For the **current state of sessions and transcripts** read [`../design/conversation-state.md`](../design/conversation-state.md) (the per-stage state lives only in that one table of that page).
 
-> 适用版本：erix-agent **0.23.x**（「一条消息一落盘」写侧）。归属：erix-station **#341** / 上游 **erix-agent #415**。
-> §6 是第三种形状（**写侧** 1 MiB 溢出，#371 / #375 / erix-agent #460），与前两类的判据完全不同：**量字节**，不是查形状。
-> 本文只讲**读**（巡检 SQL）与**修数据**（可重放的 UPDATE）口径；**本文不含任何在本次交付里执行过的 SQL**。
+> Applies to erix-agent **0.23.x** (the "one message, one row written" write side). Ownership: erix-station **#341** / upstream **erix-agent #415**.
+> §6 is the third shape (the **write-side** 1 MiB overflow, #371 / #375 / erix-agent #460); its criteria are completely different from the first two kinds: **measure bytes**, do not inspect shapes.
+> This text covers only the rules for **reading** (inspection SQL) and for **repairing data** (a replayable UPDATE); **this text contains no SQL that was executed during this delivery**.
 
 ---
 
-## 0. 为什么会有这篇
+## 0. Why this page exists
 
-0.23.0 起，一轮的正文不再写在轮记录上，而是**一条消息一成型就落一行** `kind: "message"`
-（`dedupKey = <key>:msg:<round>:<seq>`，`seq` 轮内从 0 递增）。一轮里的多个 `tool_result` 本该是
-**同一条** user 消息的多个 content block，现在各写一行，靠 `partOf` 指认「我是哪条逻辑消息的分片」。
+From 0.23.0 on, a turn's text is no longer written on the turn record; instead **one row lands as soon as one message takes shape**, `kind: "message"`
+(`dedupKey = <key>:msg:<round>:<seq>`, `seq` counting up from 0 inside the turn). The several `tool_result`s of one turn should be
+several content blocks of **one and the same** user message; now each writes its own row and uses `partOf` to state "which logical message I am a piece of".
 
-写侧（`erix-agent/src/loop/orchestrator.js`）落分片时是**覆盖式**的：
+The write side (`erix-agent/src/loop/orchestrator.js`) appends the pieces in **overwrite** style:
 
 ```js
-// 每落一片就覆盖一次 ⇒ 第 3 个并行工具调用起，partOf 指向的是**前一片分片行**
+// every piece appended overwrites once more ⇒ from the 3rd parallel tool call on, partOf points at **the previous piece row**
 const persistedRowKey = await appendMessageRowToTranscript(
   { role: "user", content: [toolResult] },
   round,
@@ -34,27 +36,27 @@ const persistedRowKey = await appendMessageRowToTranscript(
 if (persistedRowKey !== undefined) toolResultRowKey = persistedRowKey;
 ```
 
-于是账本里出现**链式** `partOf`：`msg:1:3 → msg:1:2 → msg:1:1`（而不是都指 `msg:1:1`）。
+So the ledger ends up with a **chained** `partOf`: `msg:1:3 → msg:1:2 → msg:1:1` (instead of all of them pointing at `msg:1:1`).
 
-**后果分两面**：
+**The consequences cut two ways**:
 
-| 面 | 现状 |
+| Side | Current state |
 |---|---|
-| 站内展示投影（`portal/src/session-view.js#projectSessionMessages`） | **自 #341 起已解链**（`portal/src/transcript-fold.js#planFold` 让分片行也登记自己的 key）⇒ 折叠回 1 条聚合 `tool_result`，与 0.22 形状一致 |
-| **引擎 resume**（`foldLedgerMessages` + `validateMessages`） | **仍会坏**：上游 `foldMessageRows` / `foldLedgerMessages` 只认「一跳」，链上第 2 片起查不到目标 ⇒ 一条聚合 `tool_result` 被劈成多条 user 消息 ⇒ `invalid_messages`，会话永久卡死。⚠ **「本站修不了，只能修数据」2026-10-24 作废**：本站 `transcript-fold.js` 是上游读侧的**超集**（链式也解），差的只是把它接到**引擎面向的** `store.load()` ⇒ **#351 已实现**（`runner/lib/store.js#load` + `runner/lib/transcript-fold.js`）：接上后两类在引擎侧一起免疫、存量读侧自愈 |
+| the in-site display projection (`portal/src/session-view.js#projectSessionMessages`) | **un-chained since #341** (`portal/src/transcript-fold.js#planFold` lets a piece row register its own key as well) ⇒ folds back into 1 aggregated `tool_result`, the same shape as 0.22 |
+| **the engine's resume** (`foldLedgerMessages` + `validateMessages`) | **still breaks**: upstream `foldMessageRows` / `foldLedgerMessages` only understand **one hop**, so from the 2nd piece of a chain on the target is not found ⇒ one aggregated `tool_result` is split into several user messages ⇒ `invalid_messages`, the session is stuck permanently. ⚠ **"this site cannot fix it, only the data can be repaired" was voided on 2026-10-24**: this site's `transcript-fold.js` is a **superset** of the upstream read side (it unwinds chains too); the only thing missing was wiring it into the **engine-facing** `store.load()` ⇒ **#351 has implemented it** (`runner/lib/store.js#load` + `runner/lib/transcript-fold.js`): once wired, both kinds become immune on the engine side at once, and existing rows heal on the read side |
 
-> **⚠ 口径更正（2026-10-24，#351）**：旧版那句「引擎 resume 侧本站修不了，只能修数据（等上游 #415）」**作废**。
-> 同一份链式 `partOf` 夹具实测：上游 `foldMessageRows` **FAIL**（`tool_result ids do not match…`，user 消息被劈成 2 条）、
-> 本站 `transcript-fold` **OK**（1 条）⇒ 本站那份折叠是上游读侧的**超集**。引擎 resume 读的是 `store.load()`，
-> 而本站 `runner/lib/store.js` 直通 portal 原始行 ⇒ **引擎从来没经过任何折叠**。
-> 契约依据：`host-consumer-contract.md:2405-2409`（`foldMessageRows` 由内置 store 的 `load()` 调用）与 `:2442`（宿主读账本必须经 `load()`）；
-> `src/loop/resume-manager.js:239-241` 的 `seq` 播种本就为**折叠后的** `load()` 输出设计。
-> 修法已落在 #351（`runner/lib/store.js#load` 接折叠）；§2 的修数据自此降级为兜底、已砖会话读侧自愈。上游同题 [#458](https://github.com/ErixWong/erix-agent/issues/458)。
+> **⚠ Rule correction (2026-10-24, #351)**: the old sentence "the engine's resume side cannot be fixed here, only the data can be repaired (waiting for upstream #415)" **is voided**.
+> On the same chained `partOf` fixture, `[measured]`: upstream `foldMessageRows` **FAIL** (`tool_result ids do not match…`, the user message split into 2),
+> this site's `transcript-fold` **OK** (1 message) ⇒ this site's fold is a **superset** of the upstream read side. The engine's resume reads through `store.load()`,
+> and this site's `runner/lib/store.js` passes the portal's raw rows straight through ⇒ **the engine never went through any folding**.
+> Contract basis: `host-consumer-contract.md:2405-2409` (`foldMessageRows` is called by the built-in store's `load()`) and `:2442` (a host must read the ledger through `load()`);
+> the `seq` seeding in `src/loop/resume-manager.js:239-241` was already designed for the output of a **post-fold** `load()`.
+> The fix landed in #351 (`runner/lib/store.js#load` wires the fold); the data repair of §2 is since then a fallback, and already-bricked sessions heal on the read side. The upstream twin issue is [#458](https://github.com/ErixWong/erix-agent/issues/458).
 
-> ⚠ 另一个已实测的边界（别拿它当「没坏」的证据）：站内投影对链式 `partOf` **不显症状** ——
-> 上游 `src/display/projection.js#toolResultsOf(messages)` 扫整条 record 的全部 messages 并按
-> `tool_use_id` 建 Map，被劈出去那条 user 消息里的 `tool_result` 照样配得上对。所以**「页面看起来正常」
-> 不代表账本没链**；判断只能靠下面的巡检 SQL。
+> ⚠ Another boundary that is `[measured]` (do not take it as evidence of "not broken"): the in-site projection shows **no symptom** for a chained `partOf` ——
+> upstream `src/display/projection.js#toolResultsOf(messages)` scans every message of the whole record and builds a Map by
+> `tool_use_id`, so the `tool_result` inside that split-off user message still pairs up. So **"the page looks normal"
+> does not mean the ledger is un-chained**; the judgement can only rest on the inspection SQL below.
 
 ---
 
