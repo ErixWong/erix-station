@@ -224,16 +224,16 @@ a specific session, that is the FDE user's own business). Expanding a row reveal
 The last row is the direct consequence of "admins run templates too": **an admin-scope template feeds back into no user session,
 only the admin console can show its result**.
 
-## 5. 两边差异（一张表）
+## 5. The difference between the two sides (one table)
 
-| | 管理台 | 用户 |
+| | Admin console | User |
 |---|---|---|
-| 范围 | 全部用户 | 只有自己的会话 |
-| 筛选 | 模板 / 状态 / 判决 / 时间 / **用户** | 模板 / 判决 |
-| 列 | 时间 / 模板 / **用户** / 触发 / 状态 / 判决 | 时间 / 触发 / 判决 / 动作 |
-| 详情 | 快照 id / `reason` / 时间线 / 成本 | 判决 + 整改正文 + 成本 |
-| 会话链接 | ❌ | ✅（就是本会话） |
-| 分页 | keyset + 加载更多 | 最近 20 条，滚动加载 |
+| scope | every user | only their own sessions |
+| filters | template / status / verdict / time / **user** | template / verdict |
+| columns | time / template / **user** / trigger / status / verdict | time / trigger / verdict / action |
+| details | snapshot id / `reason` / timeline / cost | the verdict + the rework body + cost |
+| session link | ❌ | ✅ (it is this very session) |
+| paging | keyset + load more | the latest 20 rows, scroll to load |
 
 ## 6. 数据来源（不新建表）
 
