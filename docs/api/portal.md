@@ -3460,36 +3460,36 @@ Cookie: <会话 cookie>
 | query | `overwrite` | **only the literal `1`** counts as overwriting; default/`0`/`true`/anything else is "do not overwrite" |
 | body | raw bytes | ⚠ **not multipart**, and not JSON/base64 either: what the portal has to carry is exactly the bytes that sit on disk, so multipart's boundary parsing, memory buffering and file-name encoding problems are all unwanted |
 
-#### 4.14-2 闸门顺序（顺序本身是判据）
+#### 4.14-2 Gate order (the order itself is the criterion)
 
 ```
 ① requireSession                    → 401 unauthorized
-② session.user.fde_name 为空        → 400 fde_name_required（没工位 ⇒ 没有落点）
-③ file_upload_enabled !== true      → 403 upload_disabled      ← 必须在读 body 之前
-③b 现取生效上限（`upload_settings` → env → 默认，§4.15）      ← 在 ③ **之后**（未授权的账号不花这次查询）
-④ receiveUpload(...)                → jail/名字/目标检查 → 流式落 temp → 提交
+② session.user.fde_name empty       → 400 fde_name_required (no workstation ⇒ no landing spot)
+③ file_upload_enabled !== true      → 403 upload_disabled      ← must happen before the body is read
+③b read the effective cap per request (`upload_settings` → env → default, §4.15)      ← **after** ③ (an unauthorized account does not pay for this query)
+④ receiveUpload(...)                → jail/name/target checks → stream into temp → commit
 ```
 
-三条各自成立的理由：
+Why each of the three holds on its own:
 
-1. **能力位在读 body 之前（③）**。②③ 都在打开 temp、消费请求流**之前**抛出。上传的 body 是几十 MiB，
-   先收完再拒 ⇒ 没开权限的账号能用一个请求把 portal 的磁盘与带宽打一遍，而 portal 是全平台单点。
-   单测的钉法不是「响应码对」而是**「答复那一刻 `req` 的 `data` 事件数为 0」**
-   （`portal/test/http-upload.test.js`；⚠ 答复**之后** Node 会用 `_dump` 把没人读的 body 排空，
-   所以累计计数必然 >0 —— 判据必须取答复前的快照，否则这条变异不死）。
-2. **流式落盘，不把 body 读进内存**。逐 chunk 写 temp（`fsutil.writeTempFileFromStream`）+ `fsync` +
-   超限时**主动 destroy 流**并删 temp。上限**每次请求现取**，优先级 `upload_settings.max_file_bytes`（DB，管理台）
-   `>` FILE_UPLOAD_MAX_BYTES `>` 默认 33554432（32 MiB）——取数与回落口径见 §4.15，env 旋钮见 `docs/env.md` §10.1。
-   反过来说：门户共用的 JSON 请求体上限（默认 64 KiB，`http.js` 的 `DEFAULT_JSON_BODY_LIMIT`）**不适用**在这里 —— 那是 JSON 请求体的口径，
-   拿它卡上传会把所有真实文件判成 413。
-3. **no-clobber 用 `link`，不用 `rename`**。`rename(2)` **总是替换**目标，所以「先 `lstat` 看存在、
-   再 rename」这两步之间 agent（或另一个上传）创建了同名文件时会被**静默覆盖**。提交点用
-   `linkSync(temp, target)`：`EEXIST` ⇒ 清 temp + `409 file_exists`，这是唯一的硬判据；
-   `lstat` 那条只是「早退」的快速路径（省掉一次几十 MiB 的传输），**不是**安全依据。
-   `overwrite=1` 才走 `rename` 原子替换。目标是 symlink 时**无论 overwrite 一律 400**
-   （`rename` 替换的是链接本身 ⇒ 覆盖语义保不住 jail）。覆盖分支还有一个用户可触发的边界：目标在
-   传输期间被**换成目录** ⇒ `rename` 抛 `EISDIR`/`ENOTEMPTY`，服务端把它映射成 `409 file_exists`
-   （`details.reason='target_is_dir'`）而不是让它变成 500。
+1. **The capability bit comes before reading the body (③)**. ② and ③ both throw **before** temp is opened and the request stream is consumed. An upload's body is tens of MiB,
+   accepting it all and only then rejecting ⇒ an account without the capability bit can take portal's disk and bandwidth through with one request, and portal is the whole platform's single point.
+   The unit test does not pin "the response code is right" but **"at the moment the reply is sent, `req` has seen 0 `data` events"**
+   (`portal/test/http-upload.test.js`; ⚠ **after** the reply Node drains the unattended body with `_dump`,
+   so the cumulative count is necessarily >0 —— the criterion has to take the snapshot before the reply, otherwise this mutation never dies).
+2. **Stream to disk, do not read the body into memory**. Write chunk by chunk into temp (`fsutil.writeTempFileFromStream`) + `fsync` +
+   on overshoot **deliberately destroy the stream** and delete temp. The cap is **read fresh on every request**, precedence `upload_settings.max_file_bytes` (DB, admin console)
+   `>` FILE_UPLOAD_MAX_BYTES `>` default 33554432 (32 MiB) —— the fetch and fallback semantics are in §4.15, the env knob in `docs/env.md` §10.1.
+   Conversely: the portal's shared JSON request-body cap (default 64 KiB, `DEFAULT_JSON_BODY_LIMIT` in `http.js`) does **not** apply here —— that is the JSON request-body semantics,
+   using it to gate uploads would sentence every real file to 413.
+3. **no-clobber uses `link`, not `rename`**. `rename(2)` **always replaces** the target, so between "first `lstat` to see whether it exists,
+   then rename" —— if an agent (or another upload) creates a file of the same name in between, it gets **silently overwritten**. The commit point uses
+   `linkSync(temp, target)`: `EEXIST` ⇒ clean up temp + `409 file_exists`, and that is the only hard criterion;
+   the `lstat` check is only the early-exit fast path (it saves a tens-of-MiB transfer), it is **not** the safety basis.
+   Only `overwrite=1` takes the atomic `rename` replacement. When the target is a symlink it is **400 regardless of overwrite**
+   (`rename` replaces the link itself ⇒ the overwrite semantics cannot hold the jail). The overwrite branch has one more user-triggerable boundary: if the target
+   is **swapped for a directory** during the transfer, `rename` throws `EISDIR`/`ENOTEMPTY`, and the server maps that into `409 file_exists`
+   (`details.reason='target_is_dir'`) instead of letting it turn into a 500.
 
 #### 4.14-3 落盘属主与模式（不是可选项）
 
