@@ -1620,8 +1620,10 @@ async function startRun(msg) {
     if (summarizerFailure) {
       sendIpc(process, { type: MSG.LOG, run_id: runId, level: summarizerFailure.level, msg: summarizerFailure.msg });
     }
-    // issue #1128：撞轮数上限也可以是**失败终局**（引擎在硬上限处直接判 `max_rounds_cap` 并把
-    // termination 挂在错误上 ⇒ 走这里）。同一个只读函数、同一本账；只记日志，不改终态、不改事件。
+    // issue #1128：撞轮数上限**在现有引擎版本下走不到这里**（引擎在硬上限处是 `return
+    // finish("max_rounds_cap")`，不是抛错），这是**防御性接线**：哪天引擎把它改成抛错、或者
+    // forceFinalizer / finalGuard 那条路上冒出带这个 reason 的 termination，这处就接得上。
+    // 与上面成功路径共用同一份 `maxRoundsBudget`，两处不会分叉；只记日志，不改终态、不改事件。
     const capNotice = maxRoundsCapNotice({ termination, rounds, maxRounds: maxRoundsBudget });
     if (capNotice) {
       sendIpc(process, { type: MSG.LOG, run_id: runId, level: capNotice.level, msg: capNotice.msg });
