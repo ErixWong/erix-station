@@ -6088,72 +6088,72 @@ Response `200 {ok:true}`. Errors: `400 validation_failed` (run_state is not an o
 
 Response `200 { "run_state": { ... } }`; never written → `204` (the adapter returns `undefined`, and resume continues normally as "no state"). **A terminal run is still readable** (~~read semantics same as U9~~; U9 was retired along with #640). Errors: `401/403/404`; `409 lease_lost` while non-terminal; `429`; 5xx with backoff retry (§9.13).
 
-### 9.8b session transcript（S1–S6，issue #81 P2）
+### 9.8b session transcript (S1–S6, issue #81 P2)
 
-> **实现状态（2026-09）**：已随 `portal/src/internal.js` + `portal/src/http.js` 实现，迁移 `0006-session-transcript.sql`。
-> 依据 `docs/design/conversation-state.md` §4.1：transcript key 从 runId 切到 **sessionId**（= `:key`），
-> 照抄 erix-agent CLI「预写入 + resume」模式（引擎零改动）。`runId` 退回纯运维身份。
+> **Implementation status (2026-09)**: implemented along with `portal/src/internal.js` + `portal/src/http.js`, migration `0006-session-transcript.sql`.
+> Per `docs/design/conversation-state.md` §4.1: the transcript key switches from runId to **sessionId** (= `:key`),
+> copying the erix-agent CLI "pre-write + resume" pattern verbatim (zero engine changes). `runId` reverts to a purely operational identity.
 
-**与 run 作用域端点（U5–U7/runstate）并存**：这些端点不动，旧 runner 继续可用（向后兼容）；**U8/U9（run snapshot）已于 2026-11-17 退役（#640）**，不在这些端点之列；
-S 系列端点是 P2 起 runner 的默认路径。存储 = 既有表加列 + 部分唯一索引（评估记录见迁移文件头注释）：
-`transcript_rounds.transcript_key/dedup_key`（生成列，`record->>'dedupKey'`）、
-`chat_sessions.engine_run_state`。（0006 还给快照表加过 `transcript_key` + 部分唯一索引 —— 那张表已随
-#640 被 `0041` 撤掉，但 **0006 的字节是冻结的**，不改写历史。）
+**Coexists with the run-scoped endpoints (U5–U7/runstate)**: those endpoints are untouched and old runners keep working (backward compatible); **U8/U9 (run snapshot) were retired on 2026-11-17 (#640)** and are not among these endpoints;
+the S-series endpoints are the runner's default path from P2 on. Storage = existing tables plus columns + partial unique indexes (the assessment record is in the migration file's header comment):
+(`transcript_rounds.transcript_key/dedup_key` generated columns, `record->>'dedupKey'`),
+`chat_sessions.engine_run_state`. (0006 also added `transcript_key` + a partial unique index to the snapshot table —— that table was later dropped by
+#640's `0041`, but **the bytes of 0006 are frozen**; history is not rewritten.)
 
-**鉴权三层**（对齐 §9.1 per-container token）：① `Authorization: Bearer`；② session 属主校验
-（`:key` = `chat_sessions.id`，须属于该容器用户，否则 404 `session_not_found` / 403
-`session_ownership_mismatch`）；③ **writer run fencing**：所有 S 端点必带 `?run_id=<writer runId>`
-query 参数 + `X-Claim-Token` 头——writer run 必须属于该 session（否则 400 `transcript_key_mismatch`）
-且持当前有效租约（否则 409 `lease_lost`）。终态后 queue 释放 claim_token → 一切写自动
-409 `lease_lost`（S 端点不提供终态后读；读写都发生在活跃租约窗口内）。
+**Three auth layers** (aligned with the §9.1 per-container token): ① `Authorization: Bearer`; ② session ownership check
+(`:key` = `chat_sessions.id`, it must belong to that container's user, otherwise 404 `session_not_found` / 403
+`session_ownership_mismatch`); ③ **writer run fencing**: every S endpoint must carry the `?run_id=<writer runId>`
+query parameter plus the `X-Claim-Token` header——the writer run must belong to that session (otherwise 400 `transcript_key_mismatch`)
+and hold the currently valid lease (otherwise 409 `lease_lost`). After the terminal state the queue releases the claim_token → every write automatically
+returns 409 `lease_lost` (the S endpoints offer no post-terminal reads; both reads and writes happen inside the active lease window).
 
-**行语义（与 U5 的关键差异）**：CLI 模式下宿主预写行与上一轮引擎记录**同行号**（round = latestRound），
-故 S2 的行唯一性判据是 `(transcript_key, dedup_key)` 而非 `(key, round)`；`dedup_key` 幂等——
-崩溃重跑同 dedupKey 重放返回 `{inserted:false}`（**绝不产生重复 user 消息**），同 dedupKey 不同 body
-409 `round_conflict`（fold 更新 false→true 视为合法 UPDATE，同 U5 口径）。S1 行序
-`round ASC, append_seq ASC`（迁移 0016 的持久化追加序：同 round 多行按入档**追加**序；`created_at` 会有
-完全相同的行、不能确定性还原——与下面「S1 分页」同一条口径）。
+**Row semantics (the key difference from U5)**: in CLI mode the host's pre-written row shares the **same round number** as the previous round's engine record (round = latestRound),
+so S2's row-uniqueness criterion is `(transcript_key, dedup_key)` rather than `(key, round)`; `dedup_key` is idempotent——
+on a crash re-run, replaying the same dedupKey returns `{inserted:false}` (**never produces a duplicate user message**); the same dedupKey with a different body
+409 `round_conflict` (the fold update false→true counts as a legitimate UPDATE, same wording as U5). S1 row order is
+`round ASC, append_seq ASC` (the persisted append order of migration 0016: several rows in the same round follow the archival **append** order; `created_at` can have
+exactly identical rows and cannot be reconstructed deterministically——the same wording as the "S1 pagination" section below).
 
-| 端点 | 语义 |
+| Endpoint | Semantics |
 |---|---|
-| `GET /api/internal/transcript/:key` | load 全量（`limit`/`cursor` 分页；**cursor 是不透明串** `<round>:<append_seq>`，见下「S1 分页」） |
-| `PUT /api/internal/transcript/:key/rounds/:round` | appendRound（body = RoundRecord 全量，dedupKey 必填 ≤256 字符，body ≤1MB） |
-| ~~`PUT /api/internal/transcript/:key/checkpoint`~~ | **已退役（#640）**：⇒ `404 not_found`，见 §9.8 |
-| ~~`GET /api/internal/transcript/:key/checkpoint/latest`~~ | **已退役（#640）**：同上 |
-| `PUT /api/internal/transcript/:key/runstate` | saveRunState `{run_state}` / markRunState 终态标记 `{state}`（合并写，blob 并入 `runId = :key`，引擎契约 `loadRunState(key).runId === key`）；不动 `runs.status` |
-| `GET /api/internal/transcript/:key/runstate` | loadRunState；无 → 204 |
+| `GET /api/internal/transcript/:key` | load everything (`limit`/`cursor` pagination; **cursor is an opaque string** `<round>:<append_seq>`, see "S1 pagination" below) |
+| `PUT /api/internal/transcript/:key/rounds/:round` | appendRound (body = the full RoundRecord, dedupKey required ≤256 characters, body ≤1MB) |
+| ~~`PUT /api/internal/transcript/:key/checkpoint`~~ | **retired (#640)**: ⇒ `404 not_found`, see §9.8 |
+| ~~`GET /api/internal/transcript/:key/checkpoint/latest`~~ | **retired (#640)**: same as above |
+| `PUT /api/internal/transcript/:key/runstate` | saveRunState `{run_state}` / markRunState terminal marker `{state}` (merge write, the blob folds in `runId = :key`, engine contract `loadRunState(key).runId === key`); does not touch `runs.status` |
+| `GET /api/internal/transcript/:key/runstate` | loadRunState; none → 204 |
 
-**S1 分页（`GET /api/internal/transcript/:key`，issue #338）**：
+**S1 pagination (`GET /api/internal/transcript/:key`, issue #338)**:
 
-- `?limit=<1..10000，默认 10000>`：**按行**截断（量纲是**行**，不是轮——0.23 账本一轮是多行：
-  1 条载体 `:engine:round:<n>` + 1 条 assistant `:msg:<n>:0` + 每个工具调用 1 条 `:msg:`，实测约
-  2–3.3 行/轮 ⇒ 一页 10000 行 ≈ 3000–5000 轮）。
-- `?cursor=<round>:<append_seq>`：**不透明串**，即 `(round, append_seq)` 的**全序断点**（游标值不要自己拼，
-  只把上一页的 `next_cursor` 原样回传）。服务端按 `(round, append_seq) > (cursor_round, cursor_seq)` 取行，
-  索引 `transcript_rounds_session_append_idx (transcript_key, round, append_seq)` 直接支撑（零 DDL）。
-- 响应：`{ "records": [...], "next_cursor": "<round>:<append_seq>" | null }`。`records` 的字段集与
-  **写入口的 record 逐字相同**（`append_seq` 是分页内部列，**不进**返回集）；`next_cursor` = 本页**最后一行**
-  的断点，**本页 0 行时才为 `null`**（取到行就必须给游标，哪怕正好切在一轮中间）。
-- **允许一轮跨页，绝不跳行**：旧实现只带 round 且过滤 `round > cursor`（严格大于）⇒ 页边界切在一轮肚子里时
-  该轮剩余行被**永久跳过** ⇒ 引擎 `foldLedgerMessages` 建出的序列里 `tool_use` 没结清 ⇒ `validateMessages`
-  抛 `invalid_messages`（切点稳定、重试无效）。故 `records` 里**同 round 可能分布在相邻两页**，调用方必须
-  按 `next_cursor` 翻到底再拼，不得用「round 变了」当页边界。
-- 游标形态非法（不匹配 `^[0-9]+:[0-9]+$`，含旧版纯数字游标）⇒ `400 validation_failed`（`details.field = 'cursor'`，
-  **零新错误码**）。**故意不做**纯数字旧游标兼容：唯一消费者是 agentd，它只回传 portal 给的串。
-- **同轮多行与「载体」**：`records` 里同一 `round` 可能有多个**载体候选行**（`…:engine:round:<n>`、
-  `…:engine:round:<n>:resume`）——这是崩溃恢复的正常形状（0.23 的 `:resume` 行只带引擎控制文本，见
-  `orchestrator.js` 的 `messages: cloneState(resumeEngineText)`）。宿主侧逐行投影**每轮取行序第一个载体**，
-  口径与 #339 定性（已从「待修缺陷」改判为「已钉住的哨兵」）见
-  `docs/design/conversation-state.md` §6「逐行投影的载体口径与 #339 定性更正」。
-  **本端点只负责按 `(round, append_seq)` 原样给行**，不做任何折叠、合并或去重。
+- `?limit=<1..10000，默认 10000>`: truncates **by row** (the unit is **rows**, not rounds——one round of a 0.23 ledger spans several rows:
+  1 carrier `:engine:round:<n>` + 1 assistant `:msg:<n>:0` + 1 `:msg:` per tool call, [measured] about
+  2–3.3 rows/round ⇒ one page of 10000 rows ≈ 3000–5000 rounds).
+- `?cursor=<round>:<append_seq>`: an **opaque string**, i.e. the **total-order cut point** of `(round, append_seq)` (do not assemble cursor values yourself,
+  only pass the previous page's `next_cursor` back verbatim). The server selects rows with `(round, append_seq) > (cursor_round, cursor_seq)`,
+  backed directly by the index `transcript_rounds_session_append_idx (transcript_key, round, append_seq)` (zero DDL).
+- Response: `{ "records": [...], "next_cursor": "<round>:<append_seq>" | null }`. The field set of `records` is
+  **verbatim identical to the record at the write entry point** (`append_seq` is an internal pagination column and does **not enter** the returned set); `next_cursor` = this page's **last row**
+  cut point, and **is `null` only when this page has 0 rows** (once rows are fetched a cursor must be given, even if the cut lands in the middle of a round).
+- **a round may span pages, but rows are never skipped**: the old implementation carried only round and filtered with `round > cursor` (strictly greater) ⇒ when a page boundary cut inside a round,
+  the remaining rows of that round were **permanently skipped** ⇒ in the sequence built by the engine's `foldLedgerMessages` a `tool_use` was left unresolved ⇒ `validateMessages`
+  threw `invalid_messages` (the cut point is stable, retrying does not help). So **the same round may be spread over two adjacent pages** in `records`, and callers must
+  page through to the end via `next_cursor` and only then concatenate; "the round changed" must not be used as a page boundary.
+- an illegal cursor shape (does not match `^[0-9]+:[0-9]+$`, including legacy numeric-only cursors) ⇒ `400 validation_failed` (`details.field = 'cursor'`,
+  **zero new error codes**). **Deliberately no** compatibility with legacy numeric-only cursors: the only consumer is agentd, and it only passes back strings that portal gave it.
+- **several rows in one round and the "carrier"**: the same `round` in `records` may have several **carrier candidate rows** (`…:engine:round:<n>`,
+  `…:engine:round:<n>:resume`)——this is the normal shape of crash recovery (0.23's `:resume` rows carry only engine control text, see
+  `messages: cloneState(resumeEngineText)` in `orchestrator.js`). The host-side line-by-line projection **takes the first carrier in row order for each round**,
+  the wording and the #339 classification (reclassified from "defect to be fixed" to "pinned sentinel") are in
+  `docs/design/conversation-state.md` §6 `逐行投影的载体口径与 #339 定性更正`——cross-document heading kept verbatim, that file's line 153; gloss: the carrier wording of line-by-line projection and the #339 reclassification correction.
+  **this endpoint only hands out rows verbatim in `(round, append_seq)` order**; it performs no folding, merging, or deduplication.
 
-**runner 侧接线**：`markRunState('running')` 仍走 U2 真 runId（runs 表生命周期，sessionId 绝不进 U2）；
-宿主预写 dedupKey = `<key>:input:<messageId>`（`messageId` 经 U1 ticket `run.message_id` 下行）；
-resume=true 时不传 initialMessages/initialUserMessage（引擎恢复记录即完整上文）；**P3 PR③ 起两侧都永不传 `initialMessages`**
-（issue #69 的「文本注入」链路已整体退役：ticket `run.history`、`RUN_START.history`、`runner/lib/history.js`
-与 env `STATION_HISTORY_MAX_*` 全部删除；非 resume 只传 `initialUserMessage = run.task`，对齐上游 CLI 的
-`...(resume ? {} : { initialUserMessage })`）。部署顺序：
-**portal 先上（S 端点纯增量，旧 runner 无感），FDE 镜像（runner/agentd/worker）后上**。
+**Runner-side wiring**: `markRunState('running')` still goes through U2 with the real runId (the runs table lifecycle; sessionId never enters U2);
+the host pre-writes dedupKey = `<key>:input:<messageId>` (`messageId` comes down via the U1 ticket `run.message_id`);
+when resume=true it does not pass initialMessages/initialUserMessage (the engine's recovered records are the full context); **from P3 PR③ on, neither side ever passes `initialMessages`**
+(the "text injection" chain of issue #69 was retired wholesale: the ticket `run.history`, `RUN_START.history`, `runner/lib/history.js`
+and the `STATION_HISTORY_MAX_*` env are all deleted; non-resume passes only `initialUserMessage = run.task`, matching the upstream CLI's
+`...(resume ? {} : { initialUserMessage })`). Deployment order:
+**portal deploys first (the S endpoints are purely additive and old runners notice nothing), the FDE image (runner/agentd/worker) deploys afterwards**.
 
 ### 9.8c 终态标记通道与账本恢复行（#500 / #43；#777 A3 补登记）
 
