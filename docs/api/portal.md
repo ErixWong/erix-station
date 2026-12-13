@@ -5203,53 +5203,53 @@ and the full `/actions` projection with zero audit); the two interleaving cases 
   >   "source": "memory",        // always memory after form M: there is no 'db' fallback and no 'none' placeholder
   >   "ts": "2026-11-13T09:00:02.130Z", "type": "partial_output" }
   > ```
-  > **`textSegment` = 正文段的代际号（261115-01 复审 ②，additive 键）**：上面 `chunks` / `roundSeq` /
-  > `truncated` 三个键的语义**一字未动**，本键只是**多出来**的一个单调不减计数。
-  > · **语义**（服务端侧，`portal/src/run-partial-buffer.js`）：只在**正文段边界** +1，两处——
-  >   ① `round_start`（本轮正文槽位重置，与 `chunks` 归零同一处）；② durable `round_end` 插入成功后
-  >   提交后的 `closeRound`（`internal.js` 的 COMMIT-后通道 ⇒ `closeRoundText`）。
-  >   **其余任何路径都不加、不清零、不回退**（包括碎片累加、截断、重投去重）。
-  >   为什么不能用 `chunks` 当代际信号：它在那两处同样**归零**，新段也从 0 起 ⇒ 旧段 5 片、新段 2 片
-  >   会被当成「更旧的快照」丢掉。
-  > · **前端用途**（`portal/frontend/src/composables/useEventStream.ts` 的 `case 'partial_output'`）：
-  >   区分两种「快照比当前正文短」，而**文本形状分不出它们**——
-  >   ① 「新的一段」（哪怕更短、哪怕恰好是旧那一段的前缀）⇒ **接受**；
-  >   ② 「同一段被 `textCap`（16384）夹过的那一份」⇒ **忽略**（#513 E2 的截断保护，不许被本键改动）。
-  >   规则三条：代际**大于**本连接已记录的 ⇒ 接受并推进记录；**等于**且快照是当前正文的严格前缀 ⇒ 忽略；
-  >   **小于**已记录的 ⇒ 忽略（过期一代，不推进记录，否则水位线会倒退）。
-  > · **兼容性**：纯 additive ⇒ **旧客户端不读它**（照旧只走上面那条前缀规则），多发一个键不破任何既有口径。
-  >   帧里**缺** `textSegment`（旧后端）或本连接**从未**观测过该 run 的代际号（刚重连）⇒ 前端**退回前缀规则**
-  >   （**不报错、不崩**）。⚠ 但这条兼容口径仍是**保守**的，「不报错不丢帧」是说过头了：旧后端下若同轮
-  >   正文**合法地**变短、且恰是当前正文的**严格前缀**，那一帧会被**忽略**（宁可不覆盖，也不抹掉用户
-  >   已经看到的那段后缀；实现见 `useEventStream.ts` 的「规则 2 / 两个兜底档」，有用例钉住）。刷新或下一帧
-  >   变长就补得回来 ⇒ 代价是「一时少一段」，不是「丢一帧」。
-  > · 本键**不进** `Last-Event-ID` 坐标、**不落库**（与快照帧本身同生命周期）、**不是**轮号（轮号是 `round`）。
+  > **`textSegment` = the text segment's generation number (261115-01 review ②, an additive key)**: the semantics of the three keys `chunks` / `roundSeq` /
+  > `truncated` above are **untouched, word for word**; this key is only **one more** monotonically non-decreasing counter.
+  > · **Semantics** (server side, `portal/src/run-partial-buffer.js`): it increments by 1 only at **text-segment boundaries**, in two places ——
+  >   ① `round_start` (this round's text slot is reset, the same place `chunks` is zeroed); ② the `closeRound` after commit
+  >   following a successful insert of a durable `round_end` (the post-COMMIT channel in `internal.js` ⇒ `closeRoundText`).
+  >   **No other path increments, zeroes or rewinds it** (including fragment accumulation, truncation, and re-delivery deduplication).
+  >   Why `chunks` cannot serve as the generation signal: it is likewise **zeroed** at those same two places, and a new segment also starts at 0 ⇒ an old segment of 5 chunks and a new one of 2
+  >   would be discarded as an "older snapshot".
+  > · **Frontend use** (`case 'partial_output'` in `portal/frontend/src/composables/useEventStream.ts`):
+  >   it tells apart two kinds of "the snapshot is shorter than the current text", which **the text shape cannot distinguish** ——
+  >   ① "a new segment" (even if shorter, even if it happens to be a prefix of the old segment) ⇒ **accept**;
+  >   ② "the same segment, the part squeezed by `textCap` (16384)" ⇒ **ignore** (the truncation protection of #513 E2, not allowed to be altered by this key).
+  >   Three rules: a generation **greater** than the one already recorded on this connection ⇒ accept and advance the record; **equal** and the snapshot is a strict prefix of the current text ⇒ ignore;
+  >   **less** than the recorded one ⇒ ignore (a generation too old; the record is not advanced, otherwise the watermark would go backwards).
+  > · **Compatibility**: purely additive ⇒ **old clients do not read it** (as before they only follow the prefix rule above); sending one extra key breaks no existing rule.
+  >   The frame **lacks** `textSegment` (old backend) or this connection has **never** observed that run's generation number (just reconnected) ⇒ the frontend **falls back to the prefix rule**
+  >   (**no error, no crash**). ⚠ But this compatibility rule is still **conservative**, and "no error, no lost frame" overstated it: under an old backend, if within the same round
+  >   the text legitimately becomes **shorter** and happens to be a **strict prefix** of the current text, that frame is **ignored** (rather than overwrite, it will not erase the
+  >   suffix the user has already seen; the implementation is "rule 2 / the two fallback tiers" in `useEventStream.ts`, pinned by tests). A refresh or the next longer frame
+  >   fills it back in ⇒ the cost is "one segment missing for a moment", not "a lost frame".
+  > · This key does **not** enter the `Last-Event-ID` coordinate, is **not persisted** (it shares the snapshot frame's own lifecycle), and is **not** the round number (the round number is `round`).
   >
-  > **单副本前提（形态 M 明确接受的限制）**：累加器与 SSE hub 都是 **per-process** 的 ⇒ 本节的补发能力
-  > 假设 portal 单副本部署。多副本时「断在另一个副本上」必然看不到那段正文（表现 = 少一段未定稿，
-  > 不是脏数据），要跨副本补发得先把累加器换成共享存储（登记在 §8.125 的后续里）。
-  > **已接受损失（缓冲 LRU 逐掉活跃 run，issue #515；裁决 = ② 轻量版 + ③ 同做，261115-11 / 工单 fix-261115-11；，原始取证 §8.126.4）—— 潜伏项，现已显式接受**：
-  > 缓冲的条目上限 `maxEntries = 32`（`run-partial-buffer.js` 的 `PARTIAL_MAX_ENTRIES_DEFAULT`）。
-  > ⚠ **N=32 的来源要说准：它是内存槽上限，不是并发上限，也不是任何「平台允许同时跑几个 run」的声明**——
-  > 单 entry 两路（`text` / `reasoning`）**各自**夹到 `textCap` 16,384 字符 ≈ 64 KB ⇒ 全表 32 × 64 KB ≈ 2 MB；
-  > 取 32 而非 256 的理由是「**当前部署**下单 portal 进程同时跑的 run 是个位数 ⇒ 十倍余量，多出来是常驻浪费」（**不是**代码上限，见下一条）（算术在
-  > `run-partial-buffer.js` 文件头）。它**不与 portal 级 active-run 上限绑定**——那种上限今天不存在（见下面裁决 ①）。
-  > `evictOne()` **优先逐已终态的 entry**（`markTerminal` 标过的那些）；只有当**同时 >32 个活跃 run 且一条终态
-  > 条目都没得逐**时，它才必须逐一个**仍在流**的 run。
-  > **后果有两种形态（工单 #515 原文只写了第一种；第二种是 261115-11 复现时实测补的，它已由 #545 修掉）**：
-  >   · **形态 ①：逐出后该 run 不再吐字** ⇒ 槽位不重建 ⇒ `runEndPartialKeys` 读到空快照 ⇒ `run_end` 里
-  >     **不加 `partial_text` 键** ⇒ 那半轮正文永久丢。已跑完的轮次仍在（`round_end.final_text`），两处都空
-  >     则历史里只剩 §4.4a-1 判据 3 的**占位项**（表现 = 「那段没了」+ 一行中性提示，不是脏数据）。
-  >   · **形态 ②（#515 时的行为，现已修）：逐出后该 run 继续吐字** ⇒ 后续碎片把它**重建成一个 blank entry**。
-  >     当时终态直接写出**一段从中间起笔的尾巴**（逐出之前那段永久丢，内存与库里都没有它，也没有 DB 回落），
-  >     而**没有任何标记说明它是尾巴**：`partial_round` 掉到 `0`（轮号随 blank 一起没了）、`chunks` 从 0
-  >     重开、`textSegment` 回落到 0、`roundSeq` 掉到 `null`。⚠ **尾巴比缺字段更坑：缺字段是中性占位，
-  >     尾巴冒充整段** —— 有 `partial_text` ⇒ 历史投影**不出**占位项 ⇒ 用户把一段「看着完整、其实从半句开始」
-  >     的正文当全文；而 `roundSeq: null` 会让本节的补发判据（「run + `roundSeq` 两端都匹配才覆盖气泡」）
-  >     **整帧丢弃** ⇒ 重连也补不回来。
-  >   · **现口径（#545 已修，工单 fix-261127-18，裁决 = 「宁缺毋伪」：不写尾巴，而不是给尾巴加标记）**：
-  >     缓冲自己**记住「谁被以活跃态逐出过」**（`run-partial-buffer.js` 里的 `tailOnlyRuns` 有界集合，
-  >     上限 = `maxEntries`，超出按插入序丢最老；`drop()` / `markTerminal()` / `clear()` 会清掉该 runId ——
+  > **Single-replica premise (a limitation form M explicitly accepts)**: both the accumulator and the SSE hub are **per-process** ⇒ the resend capability described in this section
+  > assumes portal is deployed as a single replica. With multiple replicas, "disconnected on another replica" necessarily cannot see that stretch of text (the symptom = one unfinalised segment missing,
+  > not dirty data); cross-replica resend would first require swapping the accumulator for shared storage (registered in the follow-ups of §8.125).
+  > **Accepted loss (buffer LRU evicts an active run, issue #515; ruling = ② lightweight version + ③ done together, 261115-11 / ticket fix-261115-11, original forensics §8.126.4) —— a latent item, now explicitly accepted**:
+  > The buffer's entry cap `maxEntries = 32` (`PARTIAL_MAX_ENTRIES_DEFAULT` in `run-partial-buffer.js`).
+  > ⚠ **Where N=32 comes from must be stated precisely: it is a memory-slot cap, not a concurrency cap, and not a claim of any "number of runs the platform allows to run at once" ——**
+  > a single entry's two lanes (`text` / `reasoning`) are each **separately** clamped to `textCap` 16,384 characters ≈ 64 KB ⇒ for the whole table 32 × 64 KB ≈ 2 MB;
+  > the reason for 32 rather than 256 is that "**under the current deployment** the number of runs a single portal process runs at once is a single digit ⇒ tenfold headroom, anything more is resident waste" (**not** a code cap, see the next item) (the arithmetic is in
+  > the `run-partial-buffer.js` file header). It is **not bound to any portal-level active-run cap** —— such a cap does not exist today (see ruling ① below).
+  > `evictOne()` **evicts already-terminal entries first** (the ones flagged by `markTerminal`); only when there are **more than 32 active runs at once and not a single terminal**
+  > entry left to evict **does it have to evict a run that is still streaming**.
+  > **The consequence has two forms (the original ticket #515 wrote only the first; the second was added from [measured] during the 261115-11 reproduction, and it has since been fixed by #545)**:
+  >   · **Form ①: after eviction the run stops emitting text** ⇒ the slot is not rebuilt ⇒ `runEndPartialKeys` reads an empty snapshot ⇒ `run_end`
+  >     **carries no `partial_text` key** ⇒ that half-round's text is lost permanently. Already completed rounds are still there (`round_end.final_text`); if both are empty
+  >     then history is left with only the **placeholder item** of §4.4a-1 criterion 3 (the symptom = "that stretch is gone" plus one neutral notice line, not dirty data).
+  >   · **Form ② (the behaviour back at #515, now fixed): after eviction the run keeps emitting text** ⇒ later fragments **rebuild it as a blank entry**.
+  >     At the time the terminal state wrote out **a tail that starts mid-stream** (the stretch before the eviction was lost permanently, present neither in memory nor in the database, and there was no DB fallback),
+  >     and **nothing marked it as a tail**: `partial_round` fell to `0` (the round number vanished together with the blank), `chunks` restarted
+  >     from 0, `textSegment` fell back to 0, `roundSeq` fell to `null`. ⚠ **A tail is worse than a missing field: a missing field is a neutral placeholder,
+  >     a tail impersonates the whole segment** —— with `partial_text` the historical projection **does not** emit a placeholder item ⇒ the user takes a stretch that "looks complete but actually starts mid-sentence"
+  >     as the full text; and `roundSeq: null` makes this section's resend criterion ("overwrite the bubble only when both sides, run + `roundSeq`, match")
+  >     **discard the whole frame** ⇒ even a reconnect cannot fill it back in.
+  >   · **Current rule (fixed by #545, ticket fix-261127-18, ruling = "rather omit than falsify": do not write a tail, rather than mark a tail)**:
+  >     the buffer itself **remembers "which runs were evicted while active"** (the bounded `tailOnlyRuns` set in `run-partial-buffer.js`,
+  >     capped at `maxEntries`, overflow drops the oldest by insertion order; `drop()` / `markTerminal()` / `clear()` remove that runId ——
   >     已终结的 run 不该长期攥着记账），新建槽时（`observe()` **与** `stage().observe()` 共用的那个入口，
   >     真实写路径走的是 `stage()`）给它打上 **`tailOnly: true`**；快照 `view()` additive 地暴露它
   >     （没被逐出过的槽照旧给 `false`，不新增「键缺席」那种第二语义），而
