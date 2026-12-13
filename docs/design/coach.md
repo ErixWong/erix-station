@@ -545,14 +545,14 @@ to book it you have to open a separate slot; do not change the accounting terms 
 | `portal/test/coach-routes.test.js` | the auth 404 for `GET/PUT/check`, 400 when `interval_ms` is out of range, the three 409s `coach_disabled` / `coach_no_evidence` / `coach_busy`, and the derived `state` values matching the §11 table **row by row** |
 | `portal/frontend/src/components/CoachSwitch.spec.ts` | the four-state chip copy `关 / 12m 后 / 即将检查 / 已完成` — program-emitted copy kept verbatim, pinned at portal/frontend/src/i18n/locales/zh-CN.ts:2430-2434 and portal/frontend/src/i18n/locales/en.ts:2450-2454; the panel's four cells; no countdown while it is off; the copy naming why it auto-closed; the 15s poll while the panel is open; and it stops the moment the panel closes |
 
-### 13.2 门禁（退出码）
+### 13.2 Gates (the exit code)
 
 ```bash
-npm test                       # 根单测全绿
-npm run check:frontend         # typecheck + vitest（单文件用 timeout 240 npm test -- src/xxx.spec.ts）
-npm run check:doc-portable     # 本文件不含任何内网坐标
-npm run check:doc-impl         # 落地时必须同步 api/portal.md（路由）与 data/model.md（迁移）
-npm run check:agents-hotlayer  # 只在改 AGENTS.md 时需要
+npm test                       # the root unit tests are all green
+npm run check:frontend         # typecheck + vitest — for a single file: timeout 240 npm test -- src/xxx.spec.ts
+npm run check:doc-portable     # this file contains no intranet coordinates
+npm run check:doc-impl         # when this lands, api/portal.md (routes) and data/model.md (migrations) must be synced in step
+npm run check:agents-hotlayer  # only needed when AGENTS.md changes
 ```
 
 ### 13.3 真机验收（**判定用桩**，不许靠"让模型恰好判 CONTINUE"）
