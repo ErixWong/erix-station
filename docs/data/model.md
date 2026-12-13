@@ -1093,34 +1093,34 @@ Primary key: `PRIMARY KEY (transcript_key, dedup_key)`.
 **Who writes, who reads**: write = the loop in `portal/src/coach.js` plus the `PUT`/`check` routes (S2/S3 wiring; this table's first arming is an INSERT when the user turns the switch on); read = the coach loop's candidate query (the `enabled` partial index `session_coach_enabled_idx`), panel state derivation, and §11's single derivation function.
 
 
-### 1.50 `password_reset_codes` — 自助重设口令（忘记口令）的邮箱验证码（issue #1034，migration 0054）
+### 1.50 `password_reset_codes` — email verification codes for self-service password reset (forgotten password) (issue #1034, migration 0054)
 
-> **来源：增量迁移 [`deploy/migrations/0054-password-reset-codes.sql`](../../deploy/migrations/0054-password-reset-codes.sql)（唯一来源）**。
-> baseline `docs/data/schema.sql` 冻结、**不含本表**（同 §1.30）。
+> **Source: the incremental migration [`deploy/migrations/0054-password-reset-codes.sql`](../../deploy/migrations/0054-password-reset-codes.sql) — the only source.**
+> the baseline `docs/data/schema.sql` is frozen and **does not contain this table** (same as §1.30).
 
-口令忘了只能找管理员重置，而管理面本身也要口令 ⇒ 被锁在门外的人没有自助出路。本表给「本人持邮箱」
-这条路提供载体：`POST /api/auth/password-reset/request`（portal.md §2.3c）铸一枚 6 位码发到该账号邮箱，
-`.../verify` 凭码直接设新口令（**不需旧口令、不需会话**）。**一行一枚码**；同一账号「最新一条未消费」才是当前有效码
-（重发 = 插新行 + 作废旧行）。为什么不复用 §1.30：那张表的主键语义是「一枚码挂在一个 pending 上」（
-`pending_token_hash` NOT NULL），而重设发生在**还没有任何 pending** 的时候；且两种码会**同时存在**，
-挤一张表就要加一列「这是哪一种」，每条既有 SQL 都得补谓词——漏一处就是「用登录码把口令改了」。
+A forgotten password used to mean asking an administrator to reset it, while the admin surface itself demands a password ⇒ someone locked out has no self-service way back in. This table is the
+carrier for the "the person themselves, holding their own mailbox" route: `POST /api/auth/password-reset/request` (portal.md §2.3c) mints a 6-digit code and mails it to that account's address,
+`.../verify` takes the code and sets the new password directly (**no old password, no session needed**). **One row per code**; for one account only the **latest unconsumed row** is the currently valid code
+(a resend = insert a new row + invalidate the old one). Why not reuse §1.30: the primary-key semantics of that table are "one code hangs off one pending" (
+`pending_token_hash` NOT NULL), whereas a reset happens when **there is no pending at all yet**; and the two kinds of code can **coexist**, so
+cramming them into one table means adding a "which kind is this" column, and every existing SQL statement would have to grow a predicate — one missed spot and you get "the password was changed with a login code".
 
-| 关键字段 | 语义 |
+| Key fields | Semantics |
 |---|---|
-| `user_id` | 目标账号（重设是**账号维度**的动作，没有 pending 可挂）。**不建 FK**：账号被删后这些行还是「谁在什么时候动过什么」的证据，建 FK 会让删人被历史行拦住（与 §1.30 的 `pending_token_hash` 同理由）|
-| `code_hash` | `sha256(6 位数字码)` hex——**只存哈希，绝不存明文**。与 §1.30 不同：审计**连前缀也不记**（这枚码能直接改口令，外泄面要更小）|
-| `created_at` / `expires_at` | 发码时刻与 TTL（缺省 600s，取 `loginEmailCode.ttlSeconds` 同口径）。读路径与成功消费都带 `expires_at > now` 谓词 |
-| `attempts` / `max_attempts` | 单码校验失败计数与上限（缺省 5，照 `login_email_codes`）。**码错只累加 attempts**；`attempts + 1 >= max_attempts` 时同一条语句写 `consumed_at` 作废。两道闸各管一头：IP 限流拦「一个来源狂试」，`attempts` 拦「换 IP 轮流试同一枚码」|
-| `resend_count` | 同一账号的累计重发次数（「今天发了几封」的**事后取证**；真正的上限在应用侧限流器，缺省 3 次/日，取 `EMAIL_CODE_MAX_RESENDS` 口径）|
-| `consumed_at` | 单次消费：**成功校验**（事务里那条原子 `UPDATE … RETURNING id`，`rowCount=0` 即重放）、**重发时作废旧码**、**尝试次数用尽** 三处写它。`NULL` = 仍可能有效 |
-| `created_ip` / `created_ua` | 签发来源（审计/排障），与 `login_pending` 同口径 |
+| `user_id` | target account (a reset is an **account-level** action, there is no pending to hang it on). **No FK**: after an account is deleted these rows remain evidence of "who touched what, when", and an FK would let history rows block deleting the account (same reasoning as `pending_token_hash` in §1.30)|
+| `code_hash` | `sha256(the 6-digit code)` hex — **only the hash is stored, never the plaintext**. Unlike §1.30: the audit trail **does not even record the prefix** (this code can change the password outright, so its exposure surface must be smaller)|
+| `created_at` / `expires_at` | when the code was issued and its TTL (default 600s, the same yardstick as `loginEmailCode.ttlSeconds`). The read path and successful consumption both carry the `expires_at > now` predicate |
+| `attempts` / `max_attempts` | per-code verification-failure count and its ceiling (default 5, following `login_email_codes`). **A wrong code only increments attempts**; once `attempts + 1 >= max_attempts`, that same statement writes `consumed_at` to invalidate the code. The two gates each cover one end: IP rate limiting stops "one source hammering away", `attempts` stops "rotating IPs against one and the same code"|
+| `resend_count` | cumulative resend count for the same account (the **after-the-fact evidence** for "how many emails went out today"; the real ceiling sits in the application-side limiter, default 3/day, the `EMAIL_CODE_MAX_RESENDS` yardstick)|
+| `consumed_at` | single use: three places write it — **successful verification** (that atomic `UPDATE … RETURNING id` inside the transaction, where `rowCount=0` means a replay), **invalidating the old code on resend**, and **attempts exhausted**. `NULL` = may still be valid |
+| `created_ip` / `created_ua` | where the code was issued from (audit / troubleshooting), the same yardstick as `login_pending` |
 
-索引：`password_reset_codes_user_idx (user_id, created_at DESC)` —— 读路径只有一条（按账号取最新未消费），`DESC` 让「最新」落在索引上不必排序。
+Index: `password_reset_codes_user_idx (user_id, created_at DESC)` — there is exactly one read path (take the latest unconsumed row of an account); `DESC` makes "the latest" land on the index, so no sorting is needed.
 
-**谁写谁读**：写 = `portal/src/password-reset.js`（`createCode` / `invalidateOtherCodes` / `completePasswordReset` 事务）；
-读 = 同一模块的 `verifyCode`。**没有第二个消费者**（不参与 SSE、不影响任何状态机）。
-换口令与全量吊销会话在 `completePasswordReset` 的**一个事务**里与消费码同批完成（`users.password_hash` /
-`must_change_password=false` + `login_sessions.revoked_at=now()` + 审计）——否则存在「口令已换、会话未刷」的中间态。
+**Who writes, who reads**: write = `portal/src/password-reset.js` (the `createCode` / `invalidateOtherCodes` / `completePasswordReset` transaction);
+read = `verifyCode` in the same module. **There is no second consumer** (it joins no SSE stream and affects no state machine).
+Changing the password and revoking every session complete in the same batch as consuming the code, inside **one transaction** of `completePasswordReset` (`users.password_hash` /
+`must_change_password=false` + `login_sessions.revoked_at=now()` + the audit row) — otherwise there is an intermediate state of "password already changed, sessions not yet refreshed".
 
 ---
 
