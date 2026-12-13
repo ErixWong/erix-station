@@ -306,6 +306,11 @@ Security-regression cases (§3.1/§3.2) **cannot be unit tests alone** — they 
 >     yet in a worktree with its own clean `node_modules` the same batch is all green — **this red is not a code regression**. Probe before running a baseline:
 >     `find . -maxdepth 3 -type d -name node_modules -not -path "./node_modules/*"`; apart from `portal/frontend/node_modules` there should be nothing else,
 >     and if there is, move it away first then re-run (the root `npm ci` only reinstalls the root `node_modules`, it does not clear nested installs).
+> 11. **Counting "how many messages the human sent" must filter `role` and `synthetic`** ([measured] 261214): `messages` stores both roles (`role` is constrained to
+>     `('user','assistant')` at `docs/data/schema.sql:233`) and the platform writes user-role rows on the human's behalf (`synthetic = true`,
+>     `docs/data/schema.sql:235`; the insert is `portal/src/sessions.js:1096-1097`), so `count(*) FROM messages` is not "how often a person spoke". The acceptance
+>     form of a "one message, zero rework" run is `count(*) … WHERE role = 'user' AND synthetic = false` = 1 plus a new `runs` row (the product itself uses the same
+>     filter: `portal/src/session-title.js:216`). Counting all rows was the original mis-count of the 2026-10-12 night-shift drill, corrected that same evening.
 
 ### 1.4 Current acceptance checklist (P1 / P2 / P3)
 
@@ -756,6 +761,8 @@ Integration landing points (**mark each item "integrated / not integrated", the 
 ```
 
 Pass criteria: vision returns confirmation that "the expected UI elements/copy/state appear"; the console has no fatal errors (`browser_console_messages` filtered by `error`); the key requests succeed (`browser_network_requests` filtered by 5xx).
+
+**A project's own Playwright instance is not the default instance — the parameter names differ** ([measured] 261012; on 261214 `docker ps` re-confirmed that the container is still there, the MCP calls themselves were not re-run that day): clicking / typing take **`target`** (not `ref`), `browser_console_messages` **requires** `level`, `browser_network_requests` **requires** `static`, `browser_take_screenshot` **requires** `scale` (only `css` / `device`). Writing the default instance's parameter names against a project instance (`<project>_playwright`; the station one on this machine is `erix_station_playwright`) errors out on every call.
 
 **The P1 acceptance main path (corresponding to the §15 P1 row of the spec)**, one screenshot + one vision confirmation per step:
 
