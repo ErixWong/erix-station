@@ -5578,39 +5578,39 @@ Three key points:
 | Long-lived connections | `GET .../stream` (SSE downstream, §9.12) + a looping `POST .../claim` (long polling, §9.3); the rest are short requests |
 | Semantic keynote | **at-least-once + idempotent**: every write endpoint carries a client idempotency key, with a DB unique constraint on the portal side as the backstop; agentd retries every 5xx/network error with unbounded exponential backoff (§9.13) |
 
-### 9.2 端点清单
+### 9.2 Endpoint list
 
-| # | 方法 + 路径 | 用途 | 幂等 |
+| # | Method + path | Purpose | Idempotency |
 |---|---|---|---|
-| U1 | `POST /api/internal/claim` | 领任务（长轮询，§9.3） | lease + `claim_token` |
-| U2 | `PUT /api/internal/runs/:id/state` | run 状态收敛（markRunState + 终态，§9.6） | 终态不可变，重复提交返回首次结果 |
-| U3 | `POST /api/internal/runs/:id/events` | 事件批量上报（§9.4） | `client_event_id` 唯一 |
-| U4 | `POST /api/internal/heartbeat` | 心跳 + 租约续期 + stop 兜底轮询（§9.5） | 天然幂等（覆盖写） |
-| U5 | `PUT /api/internal/runs/:id/transcript/rounds/:round` | store：`appendRound`（§9.7） | `UNIQUE(run_id, round)` + `dedupKey` |
-| U6 | `GET /api/internal/runs/:id/transcript` | store：`load`（§9.7） | 只读 |
-| U7 | `GET /api/internal/runs/:id/transcript/recall` | store：`recall`（§9.7；P1 可 501） | 只读 |
-| ~~U8~~ | ~~`PUT /api/internal/runs/:id/checkpoint`~~ | **已退役（#640）** | 任何方法都 `404 not_found`（见 §9.8） |
-| ~~U9~~ | ~~`GET /api/internal/runs/:id/checkpoint/latest`~~ | **已退役（#640）** | 同上 |
-| — | `PUT /api/internal/runs/:id/runstate` | store：`saveRunState` / markRunState 终态标记（§9.8a，0.9.0 八方法契约，issue #43） | `runs.run_state` jsonb 合并写 |
-| — | `GET /api/internal/runs/:id/runstate` | store：`loadRunState`（§9.8a） | 只读；无 → 204 |
-| U10 | `POST /api/internal/runs/:id/approvals` | 创建审批单（§9.10） | 一个工具调用至多一单 |
-| U11 | `GET /api/internal/approvals/:id` | 审批决定轮询兜底（§9.10） | 只读 |
-| U12 | `POST /api/internal/runs/:id/release` | 主动放弃已领任务（§9.11） | 重复 release 返回首次结果 |
-| U13 | `PUT /api/internal/runs/:id/artifact` | **run 终态产物 bundle 上传**（issue #64 R1，runner §6.6） | `UNIQUE(run_id, kind)`；重复上传 409 `artifact_exists`（不覆盖） |
-| S1 | `GET /api/internal/transcript/:key` | store：`load`（session 维度，§9.8b，issue #81 P2） | 只读 |
-| S2 | `PUT /api/internal/transcript/:key/rounds/:round` | store：`appendRound`（§9.8b） | `(transcript_key, dedup_key)` 部分唯一索引 |
-| ~~S3~~ | ~~`PUT /api/internal/transcript/:key/checkpoint`~~ | **已退役（#640）** | 任何方法都 `404 not_found`（见 §9.8b） |
-| ~~S4~~ | ~~`GET /api/internal/transcript/:key/checkpoint/latest`~~ | **已退役（#640）** | 同上 |
-| S5 | `PUT /api/internal/transcript/:key/runstate` | store：`saveRunState` / markRunState 终态标记（§9.8b） | `chat_sessions.engine_run_state` jsonb 合并写 |
-| S6 | `GET /api/internal/transcript/:key/runstate` | store：`loadRunState`（§9.8b） | 只读；无 → 204 |
-| — | `GET /api/internal/runs/:id/runstate/status` | store：`loadRunStateStatus`——引擎 run-state **终态标记**的只读通道（§9.8c）| 只读；无 → 204 |
-| — | `GET /api/internal/transcript/:key/runstate/status` | 同上，session 作用域（§9.8c）| 只读；无 → 204 |
-| R1 | `GET /api/internal/transcript/:key/recovery-rows` | store：`listRecoveryRows`（账本恢复行，#500，§9.8c）| 只读；**空 = `{rows:[]}`，永不 204** |
-| R2 | `PUT /api/internal/transcript/:key/recovery-rows` | store：`appendRecoveryRow`（§9.8c）| `PRIMARY KEY (transcript_key, dedup_key)` + payload 指纹 |
-| R3 | `DELETE /api/internal/transcript/:key/recovery-rows` | store：`clearRecoveryRows`（fresh start 前清台，§9.8c）| 天然幂等（`{cleared:false}` = 本来就没有）|
-| — | `GET /api/internal/stream` | SSE 下行通道（§9.12） | — |
+| U1 | `POST /api/internal/claim` | claim a task (long polling, §9.3) | lease + `claim_token` |
+| U2 | `PUT /api/internal/runs/:id/state` | run state convergence (markRunState + terminal state, §9.6) | the terminal state is immutable, a repeated submission returns the first result |
+| U3 | `POST /api/internal/runs/:id/events` | event batch upload (§9.4) | `client_event_id` unique |
+| U4 | `POST /api/internal/heartbeat` | heartbeat + lease renewal + the stop fallback poll (§9.5) | naturally idempotent (overwrite write) |
+| U5 | `PUT /api/internal/runs/:id/transcript/rounds/:round` | store: `appendRound` (§9.7) | `UNIQUE(run_id, round)` + `dedupKey` |
+| U6 | `GET /api/internal/runs/:id/transcript` | store: `load` (§9.7) | read-only |
+| U7 | `GET /api/internal/runs/:id/transcript/recall` | store: `recall` (§9.7; P1 may return 501) | read-only |
+| ~~U8~~ | ~~`PUT /api/internal/runs/:id/checkpoint`~~ | **retired (#640)** | any method gets `404 not_found` (see §9.8) |
+| ~~U9~~ | ~~`GET /api/internal/runs/:id/checkpoint/latest`~~ | **retired (#640)** | same as above |
+| — | `PUT /api/internal/runs/:id/runstate` | store: `saveRunState` / markRunState terminal marker (§9.8a, the 0.9.0 eight-method contract, issue #43) | `runs.run_state` jsonb merge write |
+| — | `GET /api/internal/runs/:id/runstate` | store: `loadRunState` (§9.8a) | read-only; nothing → 204 |
+| U10 | `POST /api/internal/runs/:id/approvals` | create the approval ticket (§9.10) | at most one ticket per tool call |
+| U11 | `GET /api/internal/approvals/:id` | the fallback poll of the approval decision (§9.10) | read-only |
+| U12 | `POST /api/internal/runs/:id/release` | give up a claimed task deliberately (§9.11) | a repeated release returns the first result |
+| U13 | `PUT /api/internal/runs/:id/artifact` | **run terminal-state artifact bundle upload** (issue #64 R1, runner §6.6) | `UNIQUE(run_id, kind)`; a repeated upload gets 409 `artifact_exists` (no overwrite) |
+| S1 | `GET /api/internal/transcript/:key` | store: `load` (session scope, §9.8b, issue #81 P2) | read-only |
+| S2 | `PUT /api/internal/transcript/:key/rounds/:round` | store: `appendRound` (§9.8b) | the `(transcript_key, dedup_key)` partial unique index |
+| ~~S3~~ | ~~`PUT /api/internal/transcript/:key/checkpoint`~~ | **retired (#640)** | any method gets `404 not_found` (see §9.8b) |
+| ~~S4~~ | ~~`GET /api/internal/transcript/:key/checkpoint/latest`~~ | **retired (#640)** | same as above |
+| S5 | `PUT /api/internal/transcript/:key/runstate` | store: `saveRunState` / markRunState terminal marker (§9.8b) | `chat_sessions.engine_run_state` jsonb merge write |
+| S6 | `GET /api/internal/transcript/:key/runstate` | store: `loadRunState` (§9.8b) | read-only; nothing → 204 |
+| — | `GET /api/internal/runs/:id/runstate/status` | store: `loadRunStateStatus`——the read-only channel of the engine run-state **terminal marker** (§9.8c)| read-only; nothing → 204 |
+| — | `GET /api/internal/transcript/:key/runstate/status` | the same, session scope (§9.8c)| read-only; nothing → 204 |
+| R1 | `GET /api/internal/transcript/:key/recovery-rows` | store: `listRecoveryRows` (ledger recovery rows, #500, §9.8c)| read-only; **empty = `{rows:[]}`, never 204** |
+| R2 | `PUT /api/internal/transcript/:key/recovery-rows` | store: `appendRecoveryRow` (§9.8c)| `PRIMARY KEY (transcript_key, dedup_key)` + the payload fingerprint |
+| R3 | `DELETE /api/internal/transcript/:key/recovery-rows` | store: `clearRecoveryRows` (clearing the stage before a fresh start, §9.8c)| naturally idempotent (`{cleared:false}` = there was nothing) |
+| — | `GET /api/internal/stream` | the SSE downstream channel (§9.12) | — |
 
-> usage **不单设端点**：随 U2 终态载荷上报（§9.9）。
+> usage **gets no endpoint of its own**: it is reported with the U2 terminal payload (§9.9).
 
 ### 9.3 `POST /api/internal/claim`（U1：领任务，长轮询）
 
