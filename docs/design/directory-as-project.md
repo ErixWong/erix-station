@@ -59,38 +59,38 @@ only "the port-allocation anchor" is hard; the rest (session ownership, run cwd,
 
 ## 5. materializer and templates
 
-- 项目级物化（`.gitignore` / `.erix/ports.json` / `.erix/AGENTS.md`）退役；stale
-  清理会顺带移除存量项目脚手架（manifest 追踪制，安全）。
-- clone 指引与端口指引并进 FDE 级 `AGENTS.md`（工位约定单点）。
-- `projects.slot` / `template` 预留字段随实体一并退役。
+- Project-level materialization (`.gitignore` / `.erix/ports.json` / `.erix/AGENTS.md`) retires; the stale
+  cleanup removes the existing project scaffolding along the way (manifest-tracked, so it is safe).
+- The clone guidance and the port guidance move into the FDE-level `AGENTS.md` (the single point for workstation conventions).
+- The `projects.slot` / `template` reserved fields retire together with the entity.
 
-## 6. 迁移与部署
+## 6. Migration and deployment
 
-- 迁移增量：`chat_sessions` 加 cwd 列（回填 = projects.root_path 关联值）→ 数据校验 →
-  应用层切读写 → project_id 退役。现有 6 项目 / 10 会话，量小一次到位。
-- agentd：`run.project.name` → `run.cwd`；`prepareProjectCwd` 语义不变（mkdir 确保）。
-- 部署序：**portal 先上（新代码兼容双列过渡）→ FDE 镜像后上**。
+- Migration delta: `chat_sessions` gains a cwd column (backfill = the joined projects.root_path value) → data verification →
+  the application layer switches its reads and writes → project_id retires. There are 6 projects / 10 sessions today, so the volume is small enough to land in one pass.
+- agentd: `run.project.name` → `run.cwd`; `prepareProjectCwd` semantics unchanged (mkdir ensures it).
+- Deployment order: **portal ships first (the new code tolerates both columns through the transition) → the FDE image ships after**.
 
-## 7. 非目标（防蔓延）
+## 7. Non-goals (scope guard)
 
-- 不做递归浏览与任意路径手输（逐级展开是唯一导航）；
-- 不做执行锁（同项目并行放行，pi 对齐）；
-- 文件面板只读，不做编辑/上传；
-- transcript 存储 / session key 不动（P2 定稿不推翻）；
-- 不动 admin 的 FDE/容器/LLM 管理面。
+- Explicitly not done: recursive browsing and free-form path entry (level-by-level expansion is the only navigation);
+- Explicitly not done: an execution lock (same-project parallelism is allowed, pi alignment);
+- the file panel is read-only, Explicitly not done: editing / upload;
+- transcript storage / session key untouched (the P2 decision is not overturned);
+- admin's FDE / container / LLM management surfaces are not touched.
 
-## 8. P6（独立跟进，不阻塞 P5）
+## 8. P6 (followed up separately, does not block P5)
 
-文件面板点击预览：代码高亮 / Markdown 渲染 / 图片直显 + git 变更标记 +
-run 终态自动刷新（SSE 已有终态事件）。实现通道 = portal 读 bind mount，只读，
-边界 = 会话 cwd。
+File-panel click-to-preview: code highlighting / Markdown rendering / direct image display + git change markers +
+auto-refresh on the run's terminal state (the SSE side already carries terminal events). Implementation channel = portal reads the bind mount, read-only,
+boundary = the session cwd.
 
-## 9. 补记（issue #284）：目录名不再受「域名段」约束
+## 9. Addendum (issue #284): directory names are no longer constrained by "domain label" rules
 
-§3 的「URL 去项目名段」有个常被忘掉的推论：**目录名自此不进 hostname**（hostname =
-`<工位名>-p-<端口>.<伞域>`，迁移 `0008-deprojectize.sql`），于是「DNS label / 合法域名段」不再是
-目录名的约束来源——`projects` 表那条 `PROJECT_NAME_RE` 只服务已退役、只读的 `projects` 表。
-目录名在服务端的唯一硬边界是「`~/projects/` 一级目录 + 无路径穿越」（`sessions.js` 的
-`CWD_RE` / `validateSessionCwd`：只拒 `.` / `..` / 控制字符，字符集与长度不限，下划线天然合法）。
-前端「＋ 新建目录」表单的 `DIR_NAME_RE` 是**另一层更严的、只管新建**的便利校验（issue #284 已补上
-`_`，与后端对齐）；存量目录（哪怕含其它字符）始终可以在目录下拉里直接选中使用。
+The "URL loses its project-name segment" of §3 has a frequently forgotten corollary: **a directory name no longer enters the hostname** (hostname =
+`<workstation-name>-p-<port>.<umbrella-domain>`, migration `0008-deprojectize.sql`), so "DNS label / valid domain-label segment" is no longer
+a source of constraint on directory names — that `PROJECT_NAME_RE` on the `projects` table only serves the retired, read-only `projects` table.
+The only hard server-side boundary on a directory name is "a one-level directory of `~/projects/` + no path traversal" (the
+`CWD_RE` / `validateSessionCwd` in `sessions.js`: it only rejects `.` / `..` / control characters, with no limit on the character set or the length, so an underscore is naturally legal).
+The `DIR_NAME_RE` of the front-end 「＋ 新建目录」 ("+ New directory") form is **a second, stricter convenience check that only governs newly created directories** (issue #284 has since added
+`_` to it, aligning with the back end); existing directories (even ones carrying other characters) can always be picked directly in the directory dropdown.
