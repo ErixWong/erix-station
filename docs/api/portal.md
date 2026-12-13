@@ -2120,25 +2120,25 @@ GET /api/sessions/:id/delegates/:childRunId?runId=<parentRunId>&tail=100
 |---|---|---|
 | `childRunId` | string | the roster **file name** (the engine rules the same way: a record whose `runId` disagrees with the file name = a corrupt artefact) |
 | `state` | string | the roster's seven-value enum, see below; a non-string ⇒ that file is counted into `skipped` |
-| `cwd` / `model` | string \| null | 子的 cwd（P1 沿用父的）与模型；缺位 `null` |
-| `createdAt` / `endedAt` / `updatedAt` | number \| null | 毫秒 epoch（引擎 `updatedAt` 是单调水位） |
-| `termination` | string \| null | **引擎 reason 字符串**（见下方红线）；对象形态一律 `null` |
-| `errorMessage` | string \| null | 子 run 抛错时的错误文本（引擎侧截到 1000 字符） |
-| `resultTruncated` | boolean | `resultText` 被截断过（不下发正文本身，只要它） |
-| `hasTranscript` | boolean | 账本在不在——**只用 `existsSync` 填**，不为此读文件内容 |
+| `cwd` / `model` | string \| null | the child's cwd (P1 reuses the parent's) and its model; `null` when absent |
+| `createdAt` / `endedAt` / `updatedAt` | number \| null | millisecond epoch (the engine's `updatedAt` is a monotonic watermark) |
+| `termination` | string \| null | **the engine's reason string** (see the red line below); an object shape always yields `null` |
+| `errorMessage` | string \| null | the error text when the child run throws (clamped to 1000 characters on the engine side) |
+| `resultTruncated` | boolean | `resultText` was truncated at some point (the body itself is not shipped, only this flag) |
+| `hasTranscript` | boolean | whether the ledger exists —— **filled with `existsSync` only**, no file content is read for it |
 
-`skipped` = 被跳过的坏名册件数（JSON 解析失败 / 非对象 / `runId` 与文件名不符 / `state` 非字符串）。**一个坏文件不打成 500**：名册是普通 JSON 文件，而抽屉每 2s 轮询一次。名册目录不存在 ⇒ `{ "items": [], "skipped": 0 }`（**不是 404**：「还没派过子 run」与「刚点下 delegate、文件还没落」都是正常态）。原子写的临时件 `<id>.json.tmp-<pid>-<n>` 不算候选，也不计进 `skipped`。
+`skipped` = the number of corrupt roster files skipped (JSON parse failure / not an object / `runId` disagrees with the file name / `state` is not a string). **One bad file does not become a 500**: the roster is an ordinary JSON file, and the drawer polls every 2s. A missing roster directory ⇒ `{ "items": [], "skipped": 0 }` (**not 404**: "no child run dispatched yet" and "delegate just clicked, file not landed yet" are both normal states). The temporary file of an atomic write, `<id>.json.tmp-<pid>-<n>`, is not a candidate and is not counted into `skipped`.
 
-**`activity=1`（#593，可选）**：给每条 item 追加一个 `activity` 对象，回答「这个子 run **现在**在干啥」。**不带（或带 `0` / `true` / 其它任何值）时响应与上表逐字段相同**——`activity` 键根本不出现，也不读任何账本（判据：形状不变）。
+**`activity=1` (#593, optional)**: appends an `activity` object to every item, answering "what is this child run doing **right now**". **When it is absent (or sent as `0` / `true` / any other value) the response is field-for-field identical to the table above** —— the `activity` key does not appear at all, and no ledger is read (the criterion: the shape stays unchanged).
 
-| 字段 | 类型 | 口径 |
+| Field | Type | Contract |
 |---|---|---|
-| `at` | number \| null | 账本文件 `mtimeMs`（**写盘证据**，不是消息自己的 `ts`）。非活态子 / 账本还没落 ⇒ **不写这个键** |
-| `turns` | number \| null | 投影后的逻辑消息数；账本超上限或没落盘 ⇒ `null` |
-| `kind` | `'tool' \| 'text' \| 'tool_result' \| 'none'` | 最近一个可定性的动作：投影后**从后往前**扫，第一条能定性为动作的消息 |
-| `tool` / `args` | string | 仅 `kind='tool'`：工具名 / 参数摘要（各 ≤120 **码点**，超长末位 `…`） |
-| `text` | string | 仅 `kind ∈ {'text','tool_result'}`：正文片段（≤120 码点） |
-| `stale` | boolean | 父 run 已终态**而**子仍是活态 ⇒ `true`（语义见下） |
+| `at` | number \| null | the ledger file's `mtimeMs` (**evidence of a disk write**, not the message's own `ts`). A non-live child / a ledger that has not landed ⇒ **this key is not written** |
+| `turns` | number \| null | the number of logical messages after projection; a ledger over the ceiling or not on disk ⇒ `null` |
+| `kind` | `'tool' \| 'text' \| 'tool_result' \| 'none'` | the most recent qualifiable action: after projection, scan **back to front** for the first message that can be qualified as an action |
+| `tool` / `args` | string | only when `kind='tool'`: tool name / argument digest (each ≤120 **code points**, with a trailing `…` when longer) |
+| `text` | string | only when `kind ∈ {'text','tool_result'}`: a body fragment (≤120 code points) |
+| `stale` | boolean | the parent run has reached a terminal state **but** the child is still live ⇒ `true` (semantics below) |
 
 成本与降级（每条都有判据）：
 
