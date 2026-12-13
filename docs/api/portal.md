@@ -5155,52 +5155,52 @@ not being truncated) / export booking (`filter` records only effective values, i
 and the full `/actions` projection with zero audit); the two interleaving cases that discard stale requests / stale cursors inside the frontend's debounce window are in
 `portal/frontend/src/views/AdminAuditView.spec.ts`.
 
-## 5. SSE 事件流（`GET /api/sessions/:id/events`）
+## 5. SSE event stream (`GET /api/sessions/:id/events`)
 
-### 5.1 传输语义
+### 5.1 Transport semantics
 
-- **SSE 而非 WebSocket**（规格 §10.2）：事件单向，输入走 `POST .../messages`。
-- **事件先落 DB，portal 从 DB 读并推流**（规格 §10.2 / D7）：portal 重启不杀正在跑的 run；`seq` 由宿主在落库事务内**逐事件原子 +1 分配**（`UPDATE chat_sessions SET last_seq = last_seq + 1 ... RETURNING`，`UNIQUE(session_id, seq)` 兜底），**每个 session 内严格单调递增、无空洞**——不存在「并发落库产生合法间隙」的情况（runner §7.3）。
-  （⚠ 本句写于 #502 之前：「**无空洞**」这一半已作废，跳号自 #502 起合法，口径见紧下面那条实现注记与
-  `docs/data/model.md` §1.12；「严格单调递增」与「不是并发造成的间隙」两半仍然成立。）
-  > **实现注记（issue #502，#25 裁决的续集）**：**「无空洞」自本单起彻底不成立**——① stream 档碎片
-  > （`assistant_delta` / `reasoning_delta` / `tool_call_delta`）**不分配 `seq`**（只转发，见 §5.3 表里那三行），
-  > ② U3 写循环去掉了「先 `SELECT` 查重」的预检，重复投递会先烧掉 `seq` 再由 `ON CONFLICT DO NOTHING` 丢掉。
-  > 结论对客户端不变、但更强：**跳号不是丢事件**，`chat_sessions.last_seq` 仍单调、`UNIQUE(session_id, seq)` 仍兜底。
-  > 下面 #25 那段关于「空洞」的措辞保留在原文里，但**它那句「无空洞只对 `messages ∪ run_events`
-  > 联合序列成立」也自本单起作废**：D-8 去掉逐事件的 `SELECT 1` 预查后，重复投递会**先烧掉一个 `seq`**
-  > 再由 `ON CONFLICT DO NOTHING` 丢掉，而那一号 **`messages` 与 `run_events` 两张表都不落行**
-  > ⇒ **联合序列同样有洞**（依据：`portal/src/internal.js` 的 U3 写循环与
-  > `portal/test/internal-delta-not-persisted.test.js` 里「seq 允许跳号」那条用例）。
-  > 口径收敛成一句：**`seq` 只保证单调**（它是回放游标，不是无洞的序号），`UNIQUE(session_id, seq)` 仍兜底。
-  > **补发不再只依赖 DB，但也只看内存（形态 M）**：断线重连时「已经流出去、但按定义不落库」的那段
-  > **当前轮**正文由 portal **进程内累加器**（`portal/src/run-partial-buffer.js`）补出。
-  > **没有 DB 回落**（#502 之前那层「退回库里那一行 `partial_output`」已随该种行一起删除）：
-  > 已完成轮次的正文是 `round_end.final_text`、那半轮是 `run_end.payload.partial_text`，两者都在
-  > §4.4a-1 的**历史投影**里；补发通路只负责**还在流的那一轮**，越界去库里拼一份「看起来像流式」的正文
-  > 就是拿已完成轮次的终稿冒充未定稿。**内存没有 ⇒ 一帧都不发**（也不发空帧去清气泡）。
-  > **也没有占位帧**：`source:'none'` 那类占位现在只在历史投影里出（§4.4a-1 判据 3）。
-  > 补发顺序仍是**「库里已定稿的事件 → 未完稿快照」**，快照帧**不带 `id:`**（碎片没有 seq 坐标系，
-  > 进了 `Last-Event-ID` 就等于下一次重连拿一个不存在的 seq 当游标）。
-  > **形态 M 删掉了 `uptoSeq` 闸门**：碎片不落库 ⇒ 它没有 seq，而 `Last-Event-ID` 是 seq ⇒ 两套坐标硬比，
-  > 比赢就漏发（少一段还没写完的正文，刷新即回）、比输就重发（把已有正文再盖一遍）。替代判据是
-  > **两端对同一个事实**：快照帧带 `roundSeq` = 服务端那一轮 `round_start` 的 seq（事实档，本来就有 seq），
-  > 前端记下**自己观测到的**该 run 当前轮起点 seq，**两个都匹配（run + roundSeq）才覆盖气泡，否则整帧丢弃**。
-  > 服务端因此**不再猜水位线**（`lastEventId` 再大也照发，重复由前端丢弃兜住）。
-  > 首次连接（无 `Last-Event-ID`）仍然一条历史都不补发（下面第 3 条不变）；已标终态的 run 也不再出快照
-  > （它的内容已经在 DB 里，走历史投影）。
-  > 快照帧的字段（`event: partial_output`，**无 `id:` 行**）：
+- **SSE rather than WebSocket** (spec §10.2): events are one-way, input goes through `POST .../messages`.
+- **Events land in the DB first; portal reads them from the DB and streams them out** (spec §10.2 / D7): a portal restart does not kill a running run; `seq` is allocated by the host inside the persisting transaction, **atomically +1 per event** (`UPDATE chat_sessions SET last_seq = last_seq + 1 ... RETURNING`, with `UNIQUE(session_id, seq)` as backstop), **strictly monotonically increasing within each session, no gaps** —— there is no case of "concurrent persistence producing legitimate gaps" (runner §7.3).
+  (⚠ This sentence was written before #502: the "**no gaps**" half is voided, skipped numbers are legal from #502 on, the rule is in the implementation note immediately below and
+  `docs/data/model.md` §1.12; the two halves "strictly monotonically increasing" and "not gaps caused by concurrency" still hold.)
+  > **Implementation note (issue #502, the sequel to the #25 ruling)**: **"no gaps" stops holding entirely from this ticket on** —— ① the stream-tier fragments
+  > (`assistant_delta` / `reasoning_delta` / `tool_call_delta`) **are not allocated a `seq`** (forwarded only, see those three rows in the §5.3 table),
+  > ② the U3 write loop dropped the "`SELECT` first to look for duplicates" pre-check, so a duplicate delivery burns a `seq` first and is then dropped by `ON CONFLICT DO NOTHING`.
+  > The conclusion for clients is unchanged but stronger: **a skipped number is not a lost event**, `chat_sessions.last_seq` is still monotonic and `UNIQUE(session_id, seq)` still backstops it.
+  > The wording of the #25 passage about "gaps" is kept in the original text, but **its sentence "no gaps holds only for the `messages ∪ run_events`
+  > combined sequence" is also voided from this ticket on**: after D-8 dropped the per-event `SELECT 1` pre-query, a duplicate delivery **burns a `seq` first**
+  > and is then dropped by `ON CONFLICT DO NOTHING`, and that number **lands no row in either `messages` or `run_events`**
+  > ⇒ **the combined sequence has gaps too** (basis: the U3 write loop in `portal/src/internal.js` and
+  > the "seq is allowed to skip numbers" case in `portal/test/internal-delta-not-persisted.test.js`).
+  > The rule converges to one sentence: **`seq` only guarantees monotonicity** (it is a replay cursor, not a gap-free sequence number), `UNIQUE(session_id, seq)` still backstops it.
+  > **Resend no longer depends on the DB alone, but still looks only at memory (form M)**: on reconnect after a disconnect, the part of the
+  > **current round** text that "has already been streamed out but by definition is never persisted" is filled in by portal's **in-process accumulator** (`portal/src/run-partial-buffer.js`).
+  > **There is no DB fallback** (the pre-#502 layer that "fell back to the `partial_output` row in the database" was deleted together with that kind of row):
+  > the text of a completed round is `round_end.final_text`, and that half-round's is `run_end.payload.partial_text`, both of which are in
+  > the **historical projection** of §4.4a-1; the resend path is responsible only for **the round that is still streaming**, and reaching into the database to assemble a "looks like streaming" text
+  > would be passing off a completed round's final draft as an unfinalised one. **Not in memory ⇒ not a single frame is sent** (no empty frame is sent to clear the bubble either).
+  > **There are also no placeholder frames**: placeholders of the `source:'none'` kind now appear only in the historical projection (§4.4a-1 criterion 3).
+  > The resend order is still **"finalised events from the database → unfinalised snapshot"**, and snapshot frames **carry no `id:`** (fragments have no seq coordinate system,
+  > putting it into `Last-Event-ID` would mean the next reconnect uses a seq that does not exist as its cursor).
+  > **Form M removed the `uptoSeq` gate**: fragments are not persisted ⇒ they have no seq, while `Last-Event-ID` is a seq ⇒ comparing two coordinate systems head-on,
+  > winning the comparison means a missed send (a stretch of text not yet finished is missing, a refresh brings it back), losing it means a re-send (overwriting the existing text a second time). The replacement criterion is
+  > **both ends facing the same fact**: a snapshot frame carries `roundSeq` = the seq of the server's `round_start` for that round (the fact row, which has a seq anyway),
+  > the frontend records the seq of the current round of that run **as observed by itself**, and **only when both match (run + roundSeq) does it overwrite the bubble, otherwise the whole frame is discarded**.
+  > The server therefore **no longer guesses the watermark** (it sends anyway however large `lastEventId` is, duplicates are caught by the frontend discarding them).
+  > A first connection (no `Last-Event-ID`) still resends nothing from history (item 3 below is unchanged); a run already marked terminal no longer emits a snapshot either
+  > (its content is already in the DB and goes through the historical projection).
+  > The fields of a snapshot frame (`event: partial_output`, **no `id:` line**):
   >
   > ```jsonc
   > { "session_id": "s_3kd9", "run_id": "9d3b2f1e-...",
-  >   "roundSeq": 143,          // 服务端那一轮 round_start 的 seq；没观测到就是 null（前端据此整帧丢弃）
-  >   "round": 2,               // 轮号（展示用，对账只用 roundSeq）
-  >   "text": "还在流的那段正文", // 只含**当前这一轮**；换轮就重置（不跨轮拼成一句界面上没出现过的话）
-  >   "reasoning": "…",         // 独立累加，不随轮重置；前端今天不展示，人工排障用
-  >   "chunks": 42,             // 本轮正文片数（不是 reasoning 的片数）
-  >   "truncated": false,        // 本轮正文超过缓冲上限 16384 才 true
-  >   "textSegment": 3,         // **正文段代际号**（261115-01 复审 ② 的 additive 键，语义见下面那条注记）
-  >   "source": "memory",        // 形态 M 之后恒为 memory：没有 'db' 回落，也没有 'none' 占位
+  >   "roundSeq": 143,          // the seq of that round's round_start on the server side; null if never observed (the frontend discards the whole frame on that basis)
+  >   "round": 2,               // round number (for display; reconciliation uses only roundSeq)
+  >   "text": "还在流的那段正文", // contains **only the current round**; reset when the round changes (never stitched across rounds into a sentence the UI never showed)
+  >   "reasoning": "…",         // accumulated independently, not reset per round; the UI does not display it today, used for manual troubleshooting
+  >   "chunks": 42,             // number of text chunks in this round (not the number of reasoning chunks)
+  >   "truncated": false,        // true only when this round's text exceeds the buffer cap 16384
+  >   "textSegment": 3,         // **text-segment generation number** (an additive key from 261115-01 review ②; semantics in the note below)
+  >   "source": "memory",        // always memory after form M: there is no 'db' fallback and no 'none' placeholder
   >   "ts": "2026-11-13T09:00:02.130Z", "type": "partial_output" }
   > ```
   > **`textSegment` = 正文段的代际号（261115-01 复审 ②，additive 键）**：上面 `chunks` / `roundSeq` /
