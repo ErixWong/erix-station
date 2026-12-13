@@ -155,7 +155,7 @@ But **a subscription cannot be bound to a session**, three reasons:
 Once "do B after A" is allowed, you are back to a DAG, and then back to a visual orchestrator ([01](01-decision-and-feasibility.md) §5).
 
 **The substitute is a blackboard**: macros never call each other; they only see each other through **the anchor's state**.
-`A finishes → the anchor's state changed → B's on_state matches`. This needs no composition syntax.
+`A finishes → the anchor's state changed → B's on_state = hit`. This needs no composition syntax.
 
 ---
 
