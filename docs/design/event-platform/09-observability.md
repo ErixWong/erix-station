@@ -277,18 +277,18 @@ A high skip rate means the parameters are misconfigured (for instance a quiet pe
 
 ⚠ **The percentage's denominator is "completed", not "fired"** —— the skipped ones have no verdict and must not enter the denominator.
 
-## 9. 实现落点
+## 9. Where the implementation lands
 
-| 件 | 位置 | 行数量级 |
+| Piece | Location | Order of magnitude in lines |
 |---|---|---|
-| `AdminMacroRunsView.vue` | 管理台新 tab | ~380 |
-| `MacroDrawer.vue` | 工作台（用户面板） | ~320 |
-| `MacroRunFilter.vue` | 共用筛选条（`props.scope: 'admin' \| 'user'`） | ~90 |
-| `GET /api/admin/macro-runs` | 管理台 | 5 个筛选 + keyset |
-| `GET /api/sessions/:id/macro-runs` | 用户 | 2 个筛选 + keyset |
+| `AdminMacroRunsView.vue` | the admin console's new tab | ~380 |
+| `MacroDrawer.vue` | the workbench (the user's panel) | ~320 |
+| `MacroRunFilter.vue` | the shared filter bar, `props.scope: 'admin' \| 'user'` | ~90 |
+| `GET /api/admin/macro-runs` | the admin console | 5 filters + keyset |
+| `GET /api/sessions/:id/macro-runs` | the user | 2 filters + keyset |
 
-⚠ **共用一个筛选组件、两个 API** —— 不要做「一个 API 带 `scope` 参数」，
-那会让权限判断散在查询条件里。
+⚠ **One shared filter component, two APIs** —— do not build "one API carrying a `scope` parameter",
+that would scatter the permission decision across the query conditions.
 
 ## 10. 待定
 
