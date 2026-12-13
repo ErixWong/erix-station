@@ -63,6 +63,7 @@ const PAIR_WHITELIST = [
   'docs/ops/transcript-ledger-inspection.md',
   'docs/design/capability-market.md',
   'docs/design/skill-authoring.md',
+  'docs/design/llm-gateway/new-api-api-analysis.md',
 
 ];
 

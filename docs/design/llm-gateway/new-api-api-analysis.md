@@ -289,7 +289,7 @@ Aggregates: `GET /api/log/stat` (`router/api-router.go:313` + `controller/log.go
 
 **(4) Limitations and caveats**
 
-- detail filtering **accepts only `token_name`** (`controller/log.go:19`; `model/log.go:478-480` `logs.token_name = ?`); the `Log` table has a `token_id` column and index (`model/log.go:71`) but **there is no matching query parameter** (`tokenId` is absent from the `GetAllLogs` signature at `model/log.go:464`). → reconciliation approach: portal enforces uniqueness of `token_name` (e.g. `fde@client/project`), or filters a second time client-side on the `token_id` in the response.
+- detail filtering **accepts only `token_name`** (`controller/log.go:19`; `model/log.go:478-480` `logs.token_name = ?`); the `Log` table has a `token_id` column and index (`model/log.go:71`) but **there is no matching query parameter** (tokenId is absent from the `GetAllLogs` signature at `model/log.go:464`). → reconciliation approach: portal enforces uniqueness of `token_name` (e.g. `fde@client/project`), or filters a second time client-side on the `token_id` in the response.
 - `/api/log/search`, `/api/log/self/search` are deprecated (`controller/log.go:64-77` returns `该接口已废弃` -- "this interface is deprecated" -- directly); do not use them.
 - log storage can be separated: the primary database supports SQLite/MySQL/PostgreSQL, and the log database may additionally be ClickHouse (`AGENTS.md`, section "Tech Stack"); `common.UsingLogDatabase(common.DatabaseTypeClickHouse)` affects the pagination/sorting implementation (`model/log.go:140-145,466-470`).
 
@@ -303,7 +303,7 @@ Aggregates: `GET /api/log/stat` (`router/api-router.go:313` + `controller/log.go
 
 ## Verification checklist against the selection document (source-level verdicts on the three §5.2 items that must be [measured])
 
-Selection document §5.2 requires that these three items be actually tested before choosing new-api. This pass is a source-level verdict (it was not [measured] at runtime); the verdicts are:
+Selection document §5.2 requires that these three items be [measured] before choosing new-api. This pass is a source-level verdict (it was not [measured] at runtime); the verdicts are:
 
 | §5.2 item that must be [measured] | Source-level verdict | Basis and conclusion |
 |---|---|---|

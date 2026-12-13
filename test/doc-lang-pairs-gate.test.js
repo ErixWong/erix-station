@@ -57,6 +57,7 @@ const WHITELIST = [
   'docs/ops/transcript-ledger-inspection.md',
   'docs/design/capability-market.md',
   'docs/design/skill-authoring.md',
+  'docs/design/llm-gateway/new-api-api-analysis.md',
 
 ];
 
@@ -271,6 +272,11 @@ const GREEN_FILES = {
     '# English\n\n> **Language:** English · [简体中文](skill-authoring.zh.md)\n\nBody.\n',
   'docs/design/skill-authoring.zh.md':
     '# 中文\n\n> **语言：** [English](skill-authoring.md) · 简体中文\n\n正文。\n',
+  // docs(261214-06)：docs/design/llm-gateway/new-api-api-analysis.md 语言对——夹具跟着白名单走。
+  'docs/design/llm-gateway/new-api-api-analysis.md':
+    '# English\n\n> **Language:** English · [简体中文](new-api-api-analysis.zh.md)\n\nBody.\n',
+  'docs/design/llm-gateway/new-api-api-analysis.zh.md':
+    '# 中文\n\n> **语言：** [English](new-api-api-analysis.md) · 简体中文\n\n正文。\n',
 
 };
 
