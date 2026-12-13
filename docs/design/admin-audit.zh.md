@@ -17,10 +17,10 @@
 | 件 | 落点 |
 |---|---|
 | 表 | `docs/data/schema.sql:473`（`audit_log`，只追加；索引 `:481` ts、`:482` (actor_id, ts)） |
-| 写入口 | `portal/src/auth.js:439` `audit()`（**best-effort，失败会抛，不吞**）；各模块另有同事务写（见 §5） |
-| 读面 | `portal/src/http.js:1976` 路由 → `handleAdminAudit`（`:3017` 起）：keyset `before`、`action` 前缀、`actor`（uuid 或 login）、`from`/`to`、`limit`（默认 50 / 上限 200） |
+| 写入口 | `portal/src/auth.js:547` `audit()`（**best-effort，失败会抛，不吞**）；各模块另有同事务写（见 §5） |
+| 读面 | `portal/src/http.js:2153` 路由 → `handleAdminAudit`（`:3424` 起）：keyset `before`、`action` 前缀、`actor`（uuid 或 login）、`from`/`to`、`limit`（默认 50 / 上限 200） |
 | 页面 | `portal/frontend/src/views/AdminAuditView.vue`（挂 `AdminLayout.vue:102` 的 observe 组） |
-| 契约 | `docs/api/portal.md` §4.25（`:4990` 起）、`docs/data/model.md` §1.15（`:372`） |
+| 契约 | `docs/api/portal.md` §4.25（`:5096` 起）、`docs/data/model.md` §1.15（`:383`） |
 
 ### 1.2 现网实测（`station-db`，只读 SELECT，2026-12-01）
 

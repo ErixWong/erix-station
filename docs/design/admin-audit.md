@@ -17,10 +17,10 @@
 | Item | Where it lives |
 |---|---|
 | Table | `docs/data/schema.sql:473` (`audit_log`, append-only; index `:481` ts, `:482` (actor_id, ts)) |
-| Write entry | `portal/src/auth.js:439` `audit()` (**best-effort, throws on failure, does not swallow**); each module has its own same-transaction writes (see §5) |
-| Read side | `portal/src/http.js:1976` route → `handleAdminAudit` (from `:3017`): keyset `before`, `action` prefix, `actor` (uuid or login), `from`/`to`, `limit` (default 50 / max 200) |
+| Write entry | `portal/src/auth.js:547` `audit()` (**best-effort, throws on failure, does not swallow**); each module has its own same-transaction writes (see §5) |
+| Read side | `portal/src/http.js:2153` route → `handleAdminAudit` (from `:3424`): keyset `before`, `action` prefix, `actor` (uuid or login), `from`/`to`, `limit` (default 50 / max 200) |
 | Page | `portal/frontend/src/views/AdminAuditView.vue` (mounted in the observe group of `AdminLayout.vue:102`) |
-| Contract | `docs/api/portal.md` §4.25 (from `:4990`), `docs/data/model.md` §1.15 (`:372`) |
+| Contract | `docs/api/portal.md` §4.25 (from `:5096`), `docs/data/model.md` §1.15 (`:383`) |
 
 ### 1.2 [measured] on the live deployment (`station-db`, read-only SELECT, 2026-12-01)
 
