@@ -739,14 +739,14 @@ It also suggested "macro records inherit the `.roundsep` semantic tiers and do n
 
 ---
 
-## 21. 前端契约（开工前必须定，本文给默认值）
+## 21. Frontend contract (must be settled before work starts; this document gives defaults)
 
-> 2026-11-15 补。审计指出这五项未定会让不同实现者自行选语义 ⇒ 必然返工。
-> 以下**给默认值**，决策者不反对就按这个实现。
+> Added on 2026-11-15. The audit pointed out that leaving these five items undefined lets different implementers pick their own semantics ⇒ rework is inevitable.
+> The following **gives default values**; if the decision-maker does not object, they get implemented as stated.
 
-### 21.1 i18n 键命名
+### 21.1 i18n key naming
 
-沿用站内 `admin.*` / `workbench.*` 的层级，**中英成对**（站内硬规矩，删一个零引用键也要成对删）。
+Keep the site's `admin.*` / `workbench.*` hierarchy, **Chinese and English in pairs** (a hard site rule: deleting a zero-reference key means deleting the pair).
 
 ```
 macro.title / macro.empty / macro.loading / macro.loadFailed / macro.retry
@@ -764,23 +764,23 @@ admin.macros.title / .intro / .new / .subscribers / .disable / .softDelete
 admin.macroRuns.title / .filter.* / .summary.* / .timeline.*
 ```
 
-**约 60 个键。** 键名一旦定就不再改（改名 = 双语同时改，容易漏一边）。
+**About 60 keys.** Once a key name is set it is never renamed (renaming = changing both languages at once, and one side is easy to miss).
 
-### 21.2 窄屏规则
+### 21.2 Narrow-screen rule
 
-站内验收视口是 **1280×768**，但侧栏可拖到很窄。规则：
+The site's acceptance viewport is **1280×768**, but the sidebar can be dragged very narrow. The rule:
 
-| 视口宽度 | 抽屉行为 |
+| Viewport width | drawer behaviour |
 |---|---|
-| ≥ 1024px | 右侧覆盖 480–520px |
-| 768–1023px | 右侧覆盖 **`w-full max-w-md`**（约 448px） |
-| < 768px | **全屏覆盖**（`w-full`），带返回箭头 |
+| ≥ 1024px | right-side overlay 480–520px |
+| 768–1023px | right-side overlay **`w-full max-w-md`** (about 448px) |
+| < 768px | **full-screen overlay** (`w-full`), with a back arrow |
 
-⚠ 不做「并排」，任何宽度都不做（§11 已定）。
+⚠ No side-by-side, at any width (§11 is already decided).
 
-### 21.3 通知落点（L1 回执）
+### 21.3 Where notifications land (the L1 acknowledgement)
 
-**已定：独立 `notifications` 表 + 顶栏铃铛。**
+**Decided: a standalone `notifications` table + the top-bar bell.**
 
 ```
 notifications
@@ -788,21 +788,21 @@ notifications
   read_at(nullable) · created_at
 ```
 
-理由：M1 默认只通知失败面，量小，值得给一个干净地方；复用会话流会让"对话"和"系统消息"
-混在一起（D9 的教训正是侧栏/流被机器人塞满）。
+Reason: by default M1 notifies only the failure surface, the volume is small, and it deserves a clean place of its own; reusing the conversation stream would mix "conversation" and "system messages"
+together (the lesson of D9 is exactly that the sidebar and the stream got crammed full of bots).
 
-⚠ **surface 由收件人推导，不由动作类型推导**（决策者 2026-11-15）：
+⚠ **the surface is derived from the recipient, not from the action type** (decision-maker, 2026-11-15):
 
-| 收件人 | 前台 |
+| Recipient | foreground |
 |---|---|
-| 含当前用户 | **可见**（`notifications` 一条） |
-| 只含管理员 | **静默**（只进执行历史，不打扰用户） |
+| includes the current user | **visible** (one `notifications` row) |
+| admins only | **silent** (it only goes into the execution history, it does not bother the user) |
 
-⚠ **失败按收件人分流**：发给当前用户的失败 ⇒ 升级成红色通知；发给管理员的失败 ⇒ 内置告警，用户看不到。
+⚠ **Failures are split by recipient**: a failure sent to the current user ⇒ escalated into a red notification; a failure sent to an admin ⇒ a built-in alert that the user never sees.
 
-### 21.4 宏会话在侧栏怎么显示
+### 21.4 How macro sessions show up in the sidebar
 
-**已定：单独分组「自动化」，默认折叠。**
+**Decided: a separate group "Automations", collapsed by default.**
 
 ```
 ▸ 自动化 (3)          ← 默认收起，点开才显示
@@ -811,35 +811,35 @@ notifications
    号池审计
 ```
 
-理由：不折叠会淹掉用户自己的会话（D9 的教训）；完全不显示则用户找不到审查过程。
+Reason: without collapsing it would drown the user's own sessions (the lesson of D9); showing nothing at all means the user cannot find the review process.
 
-⚠ 分组只在**有宏会话时**出现，没有就不占位。
-⚠ 分组内的会话**不允许用户发消息**（只读入口），避免把宏会话当普通对话用。
+⚠ The group appears only when there **are macro sessions**; when there are none it takes no space.
+⚠ Sessions inside the group **do not let the user send messages** (a read-only entry), so a macro session is not used as an ordinary conversation.
 
-### 21.5 前端测试判据
+### 21.5 Frontend test criteria
 
-每个新 `.vue` 配 `.spec.ts`，**只测这五类**（不做快照测试）：
+Every new `.vue` comes with a `.spec.ts`, and **only these five kinds are tested** (no snapshot tests):
 
-| 判据 | 断言什么 |
+| Criterion | what it asserts |
 |---|---|
-| 空态四选一 | 加载中 / 加载失败 / 无订阅 / 有订阅未触发，各自渲染对应文案 |
-| 跳过聚合 | 连续同因跳过渲染成**一条**汇总行，不同因不合并 |
-| 判决映射 | 五个 `verdict` 值各自渲染成 §6.1 的词，**不用 DOM 快照** |
-| 成本缺失 | 无 usage 时**不渲染** `↑0 ↓0`（不补 0） |
-| 健康告警位置 | 水位线陈旧时，告警渲染在**顶部状态条**，不在空态区 |
+| one of the four empty states | loading / load failed / no subscription / subscribed but never triggered, each renders its matching text |
+| skip aggregation | consecutive same-reason skips render as **one** summary row; different reasons are not merged |
+| verdict mapping | the five `verdict` values each render as the wording in §6.1, **no DOM snapshot** |
+| missing cost | when there is no usage, `↑0 ↓0` is **not rendered** (never padded with 0) |
+| health alert placement | when the watermark is stale, the alert renders in the **top status bar**, not in the empty-state area |
 
-⚠ 按站内口径**别用 `w.emitted()`**（`NODE_ENV=production` 下恒空），改用 DOM / 请求桩断言。
-⚠ 判绿只看退出码：`npm test; echo rc=$?`。
+⚠ Per the site's rule, **do not use `w.emitted()`** (it is permanently empty under `NODE_ENV=production`); assert on the DOM or on a request stub instead.
+⚠ Green is judged only by the exit code: `npm test; echo rc=$?`.
 
-### 21.6 首发参数默认值（05 §9 的收敛）
+### 21.6 First-release parameter defaults (converging 05 §9)
 
-| 项 | 默认值 | 可改吗 |
+| Item | default value | changeable? |
 |---|---|---|
-| M1 `states` | `failed/capped/aborted/persistence_failed/guard_unverified`（**不含 `completed`**） | 用户可显式勾 `completed` |
-| M8 `threshold` | **15m**，范围 1m–2h | 宏模板参数 |
-| M8 `phases` | 只开 `tool_running`；`awaiting_llm` 默认关 | 宏模板参数 |
-| M7 `at` | 订阅时必填，无默认 | 用户填 |
-| M7 `jitter` | **±10m**，范围 0–30m | 宏模板参数 |
-| M9 `review_depth` | **1**（整改一次） | 宏模板参数 |
-| M9 `max_rounds` | **8** | 宏模板参数 |
-| `until` | **次日 09:00**；允许「长期」但需显式勾选 | 用户选 |
+| M1 `states` | `failed/capped/aborted/persistence_failed/guard_unverified` (**without `completed`**) | the user may explicitly tick `completed` |
+| M8 `threshold` | **15m**, range 1m–2h | a macro template parameter |
+| M8 `phases` | only `tool_running` is on; `awaiting_llm` is off by default | a macro template parameter |
+| M7 `at` | required at subscription time, no default | filled by the user |
+| M7 `jitter` | **±10m**, range 0–30m | a macro template parameter |
+| M9 `review_depth` | **1** (one round of rectification) | a macro template parameter |
+| M9 `max_rounds` | **8** | a macro template parameter |
+| `until` | **09:00 the next day**; "long term" is allowed but must be ticked explicitly | chosen by the user |
