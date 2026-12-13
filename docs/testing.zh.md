@@ -1,8 +1,6 @@
 # 测试与验收契约（testing.md）
 
-> **语言：** [English](testing.md) · 简体中文
-
-> 状态：**契约基线（补齐「阻塞 P1 交付的 D5 缺口」）**
+> 状态：**契约基线（补齐「阻塞 P1 交付的 D5 缺口」）** · **语言：** [English](testing.md) · 简体中文
 > 依据：全局约定 [`~/projects/AGENTS.md`](../../../projects/AGENTS.md) §2.2/§2.3/§3.2（下文简称「global §x」）、[`fde-platform.md`](design/fde-platform.md)（总规格，「spec §x」）、[`topology.md`](design/topology.md)（H-B 拓扑的唯一事实来源，「topology §x」）、[`user-space.md`](design/user-space.md)（用户空间物化契约，「user-space §x」）、[`deploy-contract.md`](design/deploy-contract.md)（P1 部署契约，「deploy §x」）、[`runner-integration.md`](design/runner-integration.md)（容器内进程模型，「runner §x」）、[`portal.md`](api/portal.md)（portal API 契约，「portal §x」）、[`schema.sql`](data/schema.sql) + [`model.md`](data/model.md)（数据模型，「schema.sql §x」/「model §x」）、[`env.md`](env.md)（部署参数，「env §x」）。
 >
 > **本文只定义「测什么、怎么测、什么算通过」的契约，以及可执行的验收计划；不写实现代码。** 每条命令都能在本地机器上执行（Node 22/24、`~/.dotnet`、python venv、直连 docker —— 本地 docker-group 的怪癖在冷层 —— 以及经 `postgres:16` 镜像跑 psql）；没有伪命令。对任何涉及「目标环境事实」的安全回归用例，本文区分「本地开发可跑」与「必须在真实目标环境机器上跑」两层，以避免假通过。
