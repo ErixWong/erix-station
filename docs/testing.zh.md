@@ -698,3 +698,64 @@ SQL
 
 #### 3.6.2 U1–U12 契约测试矩阵（最小必测集）
 
+> 以 portal §9 各端点的「错误」表为准；下表是**每个端点必须覆盖的幂等/错误分支最小集**，逐行落成 `node --test` 用例（打真 HTTP 或进程内桩，见 §2.1/§2.2）。
+
+| 端点 | 必测的幂等 / 错误分支 |
+|---|---|
+| U1 claim | `400`（capacity/hold_ms 越界）、`200`/`204`（长轮询）、重新认领条件（lease 过期 / attempts<max / user_id 路由，portal §9.3） |
+| U2 state | 合法迁移表逐行 + `409 invalid_transition` + 重复终态同 payload `200`（`idempotent:true`）/ 不同 payload `409 run_terminal`（portal §9.6） |
+| U3 events | 空批次 `200 {stored:0,seq_first:null,seq_last:null}`、重复批次 `stored < requested count`、`400`（超限 / 非对象 payload / 格式错），终态 `409 run_terminal`（portal §9.4） |
+| U4 heartbeat | 逐 run lease 续期 `renewed` / `lease_lost`（reason 取值）、靠 `401 token_revoked` 吊销（不是 200 `revoked:true`，审计 #34 F-C）、`stop_run_ids` 兜底（portal §9.5） |
+| U5 transcript | 同轮同 body `200 {inserted:false}` / 不同 body `409 round_conflict` / 不同 dedupKey `409 round_conflict`（portal §9.7） |
+| U6/U7 load/recall | 分页 `next_cursor`（U6 的 run 作用域 = 轮号；S1 的 session 作用域 = 不透明串 `<round>:<append_seq>`，portal §9.8b），U7 的 `501 not_implemented` 降级（P1 可以返回 501，portal §9.7）。⚠ 旧文案里列的 `400 response_too_large` **并不存在**（`grep -rn response_too_large portal/src` 零命中；读侧没有大小闸，见 portal §9.7 的更正） |
+| ~~U8/U9 checkpoint~~ | **已退役（#640）**：四个 `/checkpoint*` 端点，带合法内部鉴权去打，必须返回 `404 not_found`（**不是 500/405**）；判据在 `portal/test/http-runstate.test.js`；表被迁移 `0041` 删除，真库用例在 `portal/test/migrate-fresh-db.test.js` |
+| U10/U11 approvals | 重复创建返回原 ticket `200`、迟到的决策 `409 approval_expired`、U11 轮询（portal §9.10） |
+| U12 release | `requeued`/`failed_max_attempts`/`cancelled` 三个分支 + 重复 release 幂等 + `409 lease_lost`（portal §9.11） |
+
+#### 3.6.3 与 `erix-agent` 的 `contract-tests` 集成
+
+> 契约锚：runner §1.3 "契约测试 | `erix-agent/contract-tests` | `package.json:23-27` exports；`test/contract/index.js` 导出 `transcriptStoreContract` / `modelConfigProviderContract`"。**这个包只导出 `.` / `./tools` / `./contract-tests`**，深路径导入会被 `ERR_PACKAGE_PATH_NOT_EXPORTED` 拒。
+
+集成步骤（**本文此前那句「当前 `erix-agent` 尚未安装」已过期**；261128 现验：根 `package.json` 与 `runner/package.json` 都把 `erix-agent` 钉在 `0.34.0`（当天 bump，#895；写这句时是 0.33.0），且三套契约用例已在跑 ⇒ §5 表里第 4 行同步修正；下面的命令作为「升级后重新验一遍导出面」的可复现配方保留）：
+
+```bash
+# 1) 安装并钉版本（**版本钉法以现读 `package.json` / `runner/package.json` 的 `erix-agent` 字段为准**；本文不硬写版本号，spec §14/§13.2）
+ERIX_AGENT_VERSION="$(node -p "require('./package.json').dependencies['erix-agent']")"
+npm install "erix-agent@$ERIX_AGENT_VERSION"
+
+# 2) 校验导出面（只允许这三个入口）
+node --input-type=module -e \
+  "import('erix-agent/contract-tests').then(m => { console.log(Object.keys(m).sort().join(',')); })"
+# 预期输出里含有：transcriptStoreContract,modelConfigProviderContract（261128 在 **0.34.0** 上现读：这个子路径共导出 12 个契约，两个名字都在其中 ⇒ 预期成立；0.33.0 同法实测也是 12 个且清单逐字未变；`erix-agent/tools/jail` 仍报 `ERR_PACKAGE_PATH_NOT_EXPORTED`）
+
+# 3) 深路径导入必须被拒（反向断言）
+node --input-type=module -e \
+  "import('erix-agent/tools/jail').then(() => process.exit(1), e => { console.log(e.code); process.exit(e.code === 'ERR_PACKAGE_PATH_NOT_EXPORTED' ? 0 : 1); })"
+# 预期输出：ERR_PACKAGE_PATH_NOT_EXPORTED（退出码 0）
+```
+
+集成落点（**每项标「已集成 / 未集成」，判据是仓内读到的 import 点，不是本文的意图**）：
+
+- **store adapter 契约测试**（✅ **已集成**：`runner/test/store-contract.test.js` 与 `portal/test/transcript-store.test.js` 都 `import { transcriptStoreContract } from 'erix-agent/contract-tests'`）：用 `transcriptStoreContract` 跑**本平台的 HTTP store adapter**（实现 `TranscriptStore` 当前的方法，映射到 portal 内部 U5–U7 与 run-state 端点；**U8/U9（run 快照）已随 #640 退役**，runner §9.1）。跑法：起一个实现这些端点的进程内桩（§2.1 假货），把 adapter 指向那个桩，让契约测试逐方法断言。**这验的是「我们的 adapter 满足上游 store 接口语义」，不是 portal 的业务逻辑**。
+- **config provider 契约测试**（❌ **未集成 ⇒ 真实缺口**：`grep -rnw modelConfigProviderContract` 在 `portal/`、`runner/`、`test/` 的全部 `*.js`/`*.mjs`/`*.ts`/`*.vue` 文件里**0 命中**；它只被本文与 [`design/runner-integration.md`](design/runner-integration.md) §1.3 的表格点名（文档里的提及数随本文自身编辑而变，别抄那个数字 —— 判据是上面那条 `grep -rnw`）⇒ 那些地方陈述的是**期望**，不是现状；⚠ 引擎侧**确实有**这个导出，261128 在 0.34.0 上现读的 `erix-agent/contract-tests` 导出面含 `modelConfigProviderContract`（这个子路径有 12 个契约，清单从 0.33.0→0.34.0 逐字未变）⇒ 缺的是**本机没在跑它**，不是上游没有）。要补的内容：拿 `modelConfigProviderContract` 去跑**本平台的物化 `config.json`** 的解析结果（顶层键 `slots` + 占位键 + `endpoint=https://llm.<base>/v1` + `default/audit/fold` 三个槽，user-space §4.3.2）过 `createJsonFileModelConfigProvider` —— 断言三槽可解析、占位键可读（真键由 Traefik 注入，容器内零凭据，runner §11.1）。本机**已经在用**那个 provider（`runner/worker.js` 里 import `createJsonFileModelConfigProvider`），只是没跑上游那套契约 ⇒ 缺口是「装配没被上游语义钉住」，不是「功能没做」。
+- **其它已集成的套件**（此前没在这份文档里登记过）：`runner/test/file-tools-contract.test.js` 跑 `fileToolsContract`（issue #228），`runner/test/tool-result-envelope-contract.test.js` 跑 `toolResultEnvelopeContract` ⇒ 判据是这两个文件里的 `import ... from 'erix-agent/contract-tests'`。反例：`engineApiContract` 已不再被本机集成（`portal/src/display-projection.js` 之后，见 `portal/test/engine-upgrade-299.test.js` 里的注记）。
+- **CI 集成**：spec §13.2-6 "`erix-agent/contract-tests` 应集成进 CI（长驻宿主机必需）" —— 落点是 `npm test` 的子集（`contract-tests` 目录），随全绿门禁一起执行。✅ 已满足：上面点名的三套套件都在 `node --test` 的根发现面上（`runner/test/*.js` 与 `portal/test/*.js`），随 `npm test`（`ci.yml` step ②）执行。
+
+### 3.7 浏览器验证流程（playwright MCP → 截图 → vision MCP；守住不变式 2，P1 验收主路径）
+
+> 全局 §2.2/§2.3：Playwright MCP 截图 → vision MCP 读图确认。工具名带 `playwright_` / `vision_` 前缀；截图落在 `/docker/playwright-mcp/`（默认实例，宿主路径）。SSE `Last-Event-ID` 断线续传的验收步骤在 §3.7.2。
+
+#### 3.7.1 标准三步浏览器验证
+
+```text
+① navigate: playwright_browser_navigate { url: "http://station.localhost:8090" (dev) or https://station.<base> }
+② snapshot / interaction: browser_snapshot to confirm elements → browser_click/browser_type/browser_fill_form to walk the flow
+③ screenshot + read the image: browser_take_screenshot { filename: "p1-login.png" }
+   → vision_playwright_screenshot { path: "/home/node/.playwright-mcp/p1-login.png", question: "Does the page show the login form?" }
+   (or read the host path directly /docker/playwright-mcp/p1-login.png: vision_analyze_image)
+```
+
+通过判据：vision 返回「预期的 UI 元素/文案/状态出现了」的确认；console 没有致命错误（`browser_console_messages` 按 `error` 过滤）；关键请求成功（`browser_network_requests` 按 5xx 过滤）。
+
+**P1 验收主链路（对应 spec 的 §15 P1 行）**，每步一张截图 + 一次 vision 确认：
+
