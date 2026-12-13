@@ -2103,23 +2103,23 @@ A typical folded segment (a few dozen rounds, 1–3 calls per round) is in the t
 
 A child run **is not a session** in the UI (`docs/design/delegation-2026-11-08.md` §1: the two DDL clauses `runs.session_id NOT NULL` + `runs_one_active_per_session` rule out "child = real run"), so the context is read from **files** through these two read-only endpoints. Zero DDL, zero new event types, zero new error codes, zero audit (same contract as `GET /api/sessions/:id`).
 
-数据源是 FDE 家目录里引擎自己写的两份文件（`<userSpaceRoot>/<fde>/home/delegation/`，容器内同一棵树挂在 `/home/erix/delegation/`）：名册 `roster/<parentRunId>/<childRunId>.json`（每父 run 一个目录）、账本 `transcripts/<childRunId>.jsonl`。⚠ **「每 run 一个账本文件」从 erix-agent 0.32.0 起不再是事实**（#499）：子账本用的就是引擎入口导出的 `createFileTranscriptStore`（`runner/lib/delegation.js:229`），而该 store 从 0.32.0（上游 #769）起**每 run 写两个文件**——`<runId>.jsonl`（轮记录，本站读的就是这一份）+ `<runId>.recovery.jsonl`（**恢复行通道**，`src/store/file.js:75` 的 `recoveryRowsPath()`，工具执行 / 部分正文落盘时由引擎 `appendRecoveryRow` 写，fresh start 时 `clearRecoveryRows` 直接删文件）。本站口径不变：**只读 `.jsonl` 那一份**（`portal/src/delegation.js` 的路径构造只拼 `<childRunId>.jsonl`，§4.4c 的 `hasTranscript` / 8 MiB 上限 / 坏行跳过全部只管它），恢复行文件**不认识也不读**（本站 #301 不开 `partialPersistence` ⇒ 今天子 run 写不写它都不影响界面）；但列目录 / 算磁盘空 / 写清理脚本的人要知道它存在，**一个子 run 不再只对应一个文件**。**路径只能由两个 id 拼**：`runId` 必须是 uuid、`childRunId` 必须是 `sub-<uuid>`，两个正则锁死后 `path.resolve` + 前缀断言；调用方传不了任何路径片段（`portal/src/delegation.js`，不复用 `dirs.js#resolveJailedFile`——它的 jail 根是 `projects/<name>`，与本单不是同一棵树）。
+The data source is two kinds of file the engine writes itself inside the FDE home directory (`<userSpaceRoot>/<fde>/home/delegation/`, the same tree mounted at `/home/erix/delegation/` inside the container): the roster `roster/<parentRunId>/<childRunId>.json` (one directory per parent run) and the ledger `transcripts/<childRunId>.jsonl`. ⚠ **"one ledger file per run" stopped being a fact with erix-agent 0.32.0** (#499): the child ledger uses exactly the `createFileTranscriptStore` exported by the engine entry point (`runner/lib/delegation.js:229`), and that store has, since 0.32.0 (upstream #769), **written two files per run** —— `<runId>.jsonl` (the round records, and this is the one this site reads) + `<runId>.recovery.jsonl` (**the recovery-row channel**, `recoveryRowsPath()` at `src/store/file.js:75`, written by the engine's `appendRecoveryRow` when tool executions / partial bodies land on disk, and deleted as a whole file by `clearRecoveryRows` on a fresh start). This site's contract is unchanged: **only the `.jsonl` copy is read** (the path construction in `portal/src/delegation.js` joins nothing but `<childRunId>.jsonl`, and §4.4c's `hasTranscript` / 8 MiB ceiling / bad-row skipping all govern only it); the recovery-row file is **neither recognised nor read** (this site #301 does not enable `partialPersistence` ⇒ whether a child run writes it today makes no difference to the UI); but whoever lists directories / sizes free disk / writes cleanup scripts must know it exists, **a child run no longer maps to a single file**. **The path can only be assembled from the two ids**: `runId` must be a uuid and `childRunId` must be `sub-<uuid>`; once those two regexes lock it down, `path.resolve` + a prefix assertion; a caller cannot pass in any path segment (`portal/src/delegation.js`, which does not reuse `dirs.js#resolveJailedFile` —— its jail root is `projects/<name>`, not the same tree as this ticket).
 
-鉴权同 `GET /api/sessions/:id`（`fetchSession` 同一个 404，不泄露存在性），再叠两层：**`runId` 必须属于该会话**（查 `runs` 表）、**`childRunId` 必须出现在该 parent 的名册里**（形状合法不等于存在）。`runId` 是**必填** query 参数（名册按父 run 分片，没有父身份就不知道该读哪个目录）。
+Auth is the same as `GET /api/sessions/:id` (the very same 404 from `fetchSession`, no existence leak), with two more layers stacked on top: **`runId` must belong to that session** (a lookup in the `runs` table) and **`childRunId` must appear in that parent's roster** (a legal shape is not the same as existing). `runId` is a **required** query parameter (the roster is sharded by parent run; without the parent identity nobody knows which directory to read).
 
 ```
 GET /api/sessions/:id/delegates?runId=<parentRunId>[&activity=1]
-  → { "items": [ <DelegateItem> … ], "skipped": 0 }          // createdAt 升序
+  → { "items": [ <DelegateItem> … ], "skipped": 0 }          // ascending by createdAt
 GET /api/sessions/:id/delegates/:childRunId?runId=<parentRunId>&tail=100
   → { "childRunId": "sub-…", "state": "completed", "messages": [ … ], "truncated": false, "totalTurns": 3 }
 ```
 
-**`items[]`（`DelegateItem`）是逐字段白名单**，不是名册记录原样下发（里面还有 `resultText` 整段子 run 终稿、`pid`、`statusPath`、`verification`、`taskDigest`、`budgetSource`，下发它们等于把 UI 没要的东西变成契约）：
+**`items[]` (`DelegateItem`) is a field-by-field whitelist**, not the roster record shipped verbatim (it also carries `resultText`, the child run's whole final draft, plus `pid`, `statusPath`, `verification`, `taskDigest`, `budgetSource`; shipping those would turn what the UI never asked for into a contract):
 
-| 字段 | 类型 | 口径 |
+| Field | Type | Contract |
 |---|---|---|
-| `childRunId` | string | 名册**文件名**（引擎同裁定：记录里的 `runId` 与文件名不符 = 损坏件） |
-| `state` | string | 名册七值枚举，见下；非字符串 ⇒ 该文件计进 `skipped` |
+| `childRunId` | string | the roster **file name** (the engine rules the same way: a record whose `runId` disagrees with the file name = a corrupt artefact) |
+| `state` | string | the roster's seven-value enum, see below; a non-string ⇒ that file is counted into `skipped` |
 | `cwd` / `model` | string \| null | 子的 cwd（P1 沿用父的）与模型；缺位 `null` |
 | `createdAt` / `endedAt` / `updatedAt` | number \| null | 毫秒 epoch（引擎 `updatedAt` 是单调水位） |
 | `termination` | string \| null | **引擎 reason 字符串**（见下方红线）；对象形态一律 `null` |
