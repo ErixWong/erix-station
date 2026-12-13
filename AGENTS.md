@@ -112,7 +112,7 @@ docs/       # docs map docs/README.md + design/ + api/ + data/ + ops/ + deploy/ 
 - **Evidence and rationale state the shape, not the value**: acceptance bookkeeping writes "sent to the email bound to that account and received", **not** the email address /
   hostname / absolute path / port; a comment writes "the stock has ones with underscores", **not** the real directory name / container name / entry address.
   **Evidence paragraphs are the concentration camp of identity and coordinates.**
-- **Handoff notes (`docs/ops/handoff-*.md`) are written in English** — title and date format unchanged; existing handoffs are not backfilled, they keep the dated-snapshot banner (#1029). **That banner is not the end state**: a dated page sitting in `docs/` is exactly what §3 rules out, and the banner only stops a reader from misreading it ⇒ rejected-option record in `docs/design/principles.md` §3 (user ruling 2026-12-14, #1024); removing or renaming the dated pages is a separate ticket.
+- **Handoff notes do not land in `docs/`** — they are temporary by nature, so they live in the **issue (or the PR body)**, not in the doc library; whatever in a handoff is worth keeping permanently goes into the living doc for that topic, without a date. Existing `docs/ops/handoff-*.md` pages are not backfilled by this rule — removing them is `docs(261214-11)` (user ruling 2026-12-14, #1024).
 
 ### 6.1 Code PR Review Requirements (the main agent must finish these personally before merging; doc PRs are not required)
 

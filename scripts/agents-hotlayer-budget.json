@@ -1,6 +1,6 @@
 {
   "hotBytesBudget": 20480,
-  "measuredHotBytes": 16452,
-  "measuredTotalBytes": 16452,
+  "measuredHotBytes": 16354,
+  "measuredTotalBytes": 16354,
   "note": "预算 = 显式目标值；只有 `--sync` 能写（手改视为伪造读数）"
 }
