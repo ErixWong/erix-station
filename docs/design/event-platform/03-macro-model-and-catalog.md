@@ -1,54 +1,54 @@
-# 03 · 宏模型与能力清单：管理员定义，用户直接用
+# 03 · Macro model and capability catalog: admins define it, users just use it
 
 > **Language:** English · [简体中文](03-macro-model-and-catalog.zh.md)
 
-> 状态：可研（2026-11-07）。本文记录一个**改变简化版 scope 的决定性收敛**：
-> 把「用户可写的规则」换成「**管理员定义的宏目录 + 用户订阅**」。
-> 前提仍未变：只做设计，不做开发。
+> Status: feasibility (2026-11-07). This document records **a decisive convergence that changed the simplified scope**:
+> replacing "user-writable rules" with "**an admin-defined macro catalog + user subscriptions**".
+> The premise is unchanged: design only, no development.
 
 ---
 
-## 1. 结论
+## 1. Conclusion
 
-> **宏不是「省掉用户配置」的便利功能，它是一次范围缩减：把「需要一门规则语言」降级成「需要一张目录表」。**
+> **A macro is not a convenience feature that "spares users configuration"; it is a scope reduction: it downgrades "needing a rule language" to "needing one catalog table".**
 >
-> ⚠ **但它不是「复杂度消除」，是「复杂度集中」**：场景五的「这周没提交」、场景四的「这次升级会红几格」——
-> 宏表达不了，必须由**源**算完以 `state` 枚举交出来。⇒ 复杂度从「N 个用户写的规则」搬到「M 个源」
-> （`M << N`、可测、可审查、可版本化）。这才是宏模型的真正论证，不是「用户省事」。
-> 代价：**源会成为平台里最重的代码**，每个源都必须有「state 枚举是什么意思」的文档与判据，否则它就是黑箱。
+> ⚠ **But this is not "complexity elimination", it is "complexity concentration"**: scenario five's "not submitted this week", scenario four's "how many cells this release turns red" ——
+> macros cannot express them; a **source** must compute them and deliver them as the `state` enum. ⇒ complexity moves from "rules written by N users" to "M sources"
+> (`M << N`, testable, reviewable, versionable). This is the real argument for the macro model, not "less hassle for users".
+> The price: **sources will become the heaviest code in the platform**; every source must have documentation and criteria for "what its `state` enum means", otherwise it is a black box.
 
-三件事同时消失：
+Three things vanish at once:
 
-| 原本要写的 | 宏之后 |
+| What had to be written | After macros |
 |---|---|
-| 规则表达式语言（谓词、条件、组合） | **不存在**——宏内部零分支（§4.1） |
-| 规则的权限模型（谁能写、谁能改、谁能看） | **不存在**——用户不能写规则，只能订阅（§6） |
-| 成本不可预估（用户自建规则 × 模型调用） | **可预估**——预算随宏一起定义，管理员能算总账（§6） |
+| Rule expression language (predicates, conditions, composition) | **Does not exist** —— zero branches inside a macro (§4.1) |
+| Permission model for rules (who may write, change, see) | **Does not exist** —— users cannot write rules, only subscribe (§6) |
+| Unpredictable cost (user-built rules × model calls) | **Predictable** —— the budget is defined together with the macro, admins can total it up (§6) |
 
-而它换来的东西不是「用户省事」，是 [03](02-event-model-and-verdict.md) 那篇的核心命题落地：
-**把一个已经被验证过的验收流程变成可复用的。**
-（不是复用「流程」——见 §3，那是 n8n template 的做法，也是我们不该学的。）
+What it buys is not "less hassle for users" — it lands the core thesis of [03](02-event-model-and-verdict.md):
+**turning an acceptance flow that has already been proven into a reusable one.**
+(Not reusing the "flow" —— see §3, that is the n8n template way, and it is not what we should learn.)
 
-### 1.1 该做成「宏」还是「内置功能」（四问）
+### 1.1 Should it be a "macro" or a "built-in feature" (four questions)
 
-宏目录是**配置型**的：触发条件取自事件表、动作取自 12 个动作、参数只能是数据（§15.2）、**零分支**。
-任何一条新需求先过四问，**四问全过 ⇒ 宏；任一项不过 ⇒ 内置功能**（不是「第 5 个 kind」，也不是
-「写个脚本挂上去」——本站没有第三类机制）：
+The macro catalog is **configuration-type**: trigger conditions come from the event tables, actions come from the 12 actions, parameters can only be data (§15.2), **zero branches**.
+Every new requirement first passes the four questions; **all four pass ⇒ macro; any one fails ⇒ built-in feature** (not "a 5th kind", and not
+"hang a script on it" —— this site has no third mechanism):
 
-| # | 问 | 不过的典型样子 |
+| # | Question | Typical shape when it fails |
 |---|---|---|
-| 1 | 触发条件是事件表里**已枚举**的 `state` 吗（由**源**算出、宏只做比对） | 让宏自己算「现在算不算进入某状态」：退避状态机（「距上次停下 ≥ 生效间隔，且每连续命中一次翻倍」） |
-| 2 | 动作是 12 个动作的组合，且**零分支**吗 | 「先请一次判定，再按判定结果决定投什么」 |
-| 3 | 参数只能是**数据**（枚举 / 整数 / 时长 / 路径 / 文本），且**不含行为**吗 | 提示词、模型、退避倍数 |
-| 4 | 不需要专属状态与专属控件吗 | 倒计时、上次判定 + 建议、自动关的原因、下拉与「现在跑一次」 |
+| 1 | Is the trigger condition a `state` **already enumerated** in the event tables (computed by a **source**, the macro only compares) | Making the macro compute "do we enter some state now" itself: a backoff state machine ("time since last stop ≥ effective interval, and double on each consecutive hit") |
+| 2 | Is the action a combination of the 12 actions, with **zero branches** | "First request one verdict, then decide what to deliver based on the verdict" |
+| 3 | Are the parameters only **data** (enum / integer / duration / path / text), and **free of behavior** | Prompts, models, backoff multipliers |
+| 4 | Does it need no dedicated state and no dedicated controls | Countdown, last verdict + suggestion, reason for auto-close, dropdown and "run once now" |
 
-⚠ 第 1 问容易被读错，先说清：**`silent` 这类 `state` 背后可以是连续量算出来的**（`threshold` 就是宏参数），
-那不违规 —— 违规的是**让宏自己去算「现在算不算进入该 state」**。判据是「谁负责判定状态」：源负责 ⇒ 宏可以订阅；
-宏负责 ⇒ 它已经不是宏了。
+⚠ Question 1 is easy to misread, so state it clearly first: **behind a `state` like `silent` there can be continuous quantities computed** (`threshold` is itself a macro parameter),
+that does not violate the rule —— what violates is **letting the macro itself compute "do we enter this state now"**. The criterion is "who owns deciding the state": the source owns it ⇒ the macro may subscribe;
+the macro owns it ⇒ it is no longer a macro.
 
-⚠ **四问不是风格偏好，是「一个负载 = 没有通用层的证据」那条纪律的入口**
-（[01](01-decision-and-feasibility.md) §6.6 第 1 条：D8 预支 worktree 复杂度后整块拆掉是同型错）。
-**不做通用扩展面**：真要出现第二个同形需求，抄骨架（迁移 + 循环 + 账本 + 面板一行），不抽骨架。
+⚠ **The four questions are not a style preference; they are the entry point of the discipline "one workload = evidence of a missing general layer"**
+([01](01-decision-and-feasibility.md) §6.6 item 1: D8 prepaying worktree complexity then dismantling the whole block is the same-shaped mistake).
+**No general extension surface**: if a second same-shaped requirement really appears, copy the skeleton (migration + loop + ledger + one panel row), do not abstract the skeleton.
 
 先例：[`../coach.md`](../coach.md) §1（进度教练四问全否 ⇒ 内置）。
 
