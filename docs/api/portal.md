@@ -4455,7 +4455,7 @@ the six hard rules) is in the header comment of `portal/src/runtime-settings.js`
 | `delegate.child_timeout_ms` | `ERIX_DELEGATE_CHILD_TIMEOUT_MS` | integer `1000..240000` ms (default `240000`; **the upper bound must stay < agentd's 300s watchdog**: while a child run executes, the parent worker refreshes `lastIpcAt` from the child's heartbeats, so a budget above the watchdog with no heartbeat arriving ⇒ the parent worker is SIGKILLed and **the whole command is replayed**, #288) | `restart` | same as above: read live when the container is built and injected into the container env ⇒ only affects newly created FDE containers; an already-running container needs a recreate before it takes effect |
 | `run.max_rounds` | `ERIX_MAX_ROUNDS` | integer `1..200` rounds (default `16`; the 200 upper bound shares its source with `runner/lib/config.js#parseMaxRounds`) | `restart` | same as above: read live when the container is built and injected into the container env (`provisioner.js#buildContainerConfig`) ⇒ only affects newly created FDE containers; an already-running container needs a recreate before it takes effect |
 | `shell.timeout_ms` | `ERIX_SHELL_TIMEOUT_MS` | integer `1000..3600000` ms (default `60000`; shares its source with `parseIntEnv` in `runner/lib/shell-tools.js`) | `restart` | same as above: read live when the container is built and injected into the container env ⇒ only affects newly created FDE containers; an already-running container needs a recreate before it takes effect |
-| `shell.max_timeout_ms` | `ERIX_SHELL_MAX_TIMEOUT_MS` | integer `1000..3600000` ms (default `600000`; the clamping ceiling of a single call, `DEFAULT` is clamped to ≤ this value automatically; shares its source with `runner/lib/shell-tools.js`) | `restart` | same as above: read live when the container is built and injected into the container env ⇒ only affects newly created FDE containers; an already-running container needs a recreate before it takes effect |
+| `shell.max_timeout_ms` | `ERIX_SHELL_MAX_TIMEOUT_MS` | integer `1000..3600000` ms (default `600000`; the clamping ceiling of a single call, DEFAULT is clamped to ≤ this value automatically; shares its source with `runner/lib/shell-tools.js`) | `restart` | same as above: read live when the container is built and injected into the container env ⇒ only affects newly created FDE containers; an already-running container needs a recreate before it takes effect |
 | `shell.output_max_bytes` | `ERIX_SHELL_OUTPUT_MAX_BYTES` | integer `1024..1048576` bytes (default `32768`; shares its source with `runner/lib/shell-tools.js`) | `restart` | same as above: read live when the container is built and injected into the container env ⇒ only affects newly created FDE containers; an already-running container needs a recreate before it takes effect |
 | `artifact.capture_budget_ms` | `ERIX_ARTIFACT_CAPTURE_BUDGET_MS` | integer `1000..3600000` ms (default `60000`; the runner side only requires a positive integer, the interval's upper bound is the admin console's gate) | `restart` | same as above: read live when the container is built and injected into the container env ⇒ only affects newly created FDE containers; an already-running container needs a recreate before it takes effect |
 | `mcp.config_timeout_ms` | `ERIX_MCP_CONFIG_TIMEOUT_MS` | integer `1000..600000` ms (default `10000`; only affects agent startup inside the container, not the portal process itself) | `restart` | same as above: read live when the container is built and injected into the container env ⇒ only affects newly created FDE containers; an already-running container needs a recreate before it takes effect |
@@ -4482,7 +4482,7 @@ The next seven cells (#677 batch eight: the FDE container env knobs `run.max_rou
 `shell.output_max_bytes` / `artifact.capture_budget_ms` / `mcp.config_timeout_ms` / `agentd.capacity`) are
 **the batch-eight `applyMode: restart` set**, with the same shape as the delegate three: the values are read by **the runner inside the FDE container**, and portal only, at the provision
 moment, writes the effective value (three tiers read live: `DB > env > default`, `provisioner.js#buildContainerConfig`) into the container env. After the move,
-those 7 `ERIX_*` lines in compose are **demoted to fallback slots**: a DB value wins, no DB value falls back to env, neither present falls back to the code default (each of the three tiers has its own unit test,
+those 7 `ERIX_*` lines in compose are **demoted to fallback slots**: the DB has a value ⇒ use the DB, the DB has none ⇒ use env, neither is present ⇒ the code default (each of the three tiers has its own unit test,
 `portal/test/runtime-settings-fde-env.test.js`). ⚠ All 7 read sites sit in a **module-load / long-lived-process start-up snapshot**
 (`agentd.js:60`, `lib/artifacts.js:27`, `worker.js:134`, `lib/shell-tools.js:20`), so after a DB change you **must restart / recreate the FDE container**
 before the new value takes effect —— so this batch marks the ticket's original group A (`run.max_rounds`) as `restart` too: its timing of effect is decided by "injection shape = written into env when the container is built",
@@ -4515,7 +4515,7 @@ The upper bound `100` of `session.auto_title_min_new` is likewise a product deci
 "the threshold can be set very high", **not "setting it to 100 turns the feature off"**. Besides the main gate "≥ N rounds since the last automatic
 update", there is also a **topic-drift bypass** (`≥1` round of new messages and the newest user message shares **zero keywords
 with the current title** ⇒ refresh), and **this bypass does not consume N**: `minNew=100` + 1 round of new messages + zero overlap still yields `refresh=true`
-(the gate is the case at `portal/test/session-title.test.js:75`, whose emitted title reads `零重合旁路不受 minNew 上界约束` —— "the zero-overlap bypass is not bound by the `minNew` upper bound"; the source title wraps `minNew` in backticks and opens with `shouldRefreshTitle` plus a full-width colon, so that span is a verbatim program literal, not prose). So to really turn automatic renaming off
+(the gate is the case at `portal/test/session-title.test.js` line 75, whose emitted title reads `零重合旁路不受 minNew 上界约束` —— "the zero-overlap bypass is not bound by the `minNew` upper bound"; the source title wraps `minNew` in backticks and opens with `shouldRefreshTitle` plus a full-width colon, so that span is a verbatim program literal, not prose). So to really turn automatic renaming off
 use the master switch `ERIX_SESSION_AUTO_TITLE=0`, and do not treat this knob's upper bound as a switch.
 The lower bound `1` (**`0` not included**) follows the third cell's reasoning: `0` rounds = the title is recomputed on every tick, burning tokens for nothing, and combined with "the first message (with `auto_title_seq`
 being `NULL`) must always generate one" the pair turns ambiguous ⇒ `0` is judged invalid (`auto_title_min_new_out_of_range`). The default `3` is **sourced from three places**:
@@ -4528,7 +4528,7 @@ Response `200`:
 
 ```json
 { "items": [
-  { "key": "session.ttl_seconds", "label": "会话有效期（秒）",
+  { "key": "session.ttl_seconds", "label": "会话有效期（秒）", // emitted per request locale as a pair, label 登录会话有效期（秒） and labelEn Login session lifetime, see portal/src/runtime-settings.js:1069; the zh copy above is this doc's own abbreviation of it
     "value": 86400, "source": "db", "applyMode": "hot",
     "updatedAt": "2026-11-19T02:11:04.000Z", "updatedBy": "…" } ] }
 ```
@@ -4550,13 +4550,13 @@ Response `200`:
   (carries `<path>Source='db'` on the config) still holds the **DB snapshot from start-up** as the number in hand when the row cannot be read
   ⇒ `source` truthfully reports `db`, while `reason` forks on "why it could not be read" (a fault and an unconfigured state must not share one reason):
   · `db_read_failed_using_boot_snapshot` —— the query throws / times out / there is no pool (the fault family) = **genuinely unreadable**
-    ⇒ operators should go look at the DB (the warn in `portal/src/runtime-settings.js:2820` reads `⇒ 暂用启动时的 DB 快照` = "using the start-up DB snapshot for now", and names the failed read);
+    ⇒ operators should go look at the DB (the warn at portal/src/runtime-settings.js:2820 names `read_failed…` and adds `⇒ 暂用启动时的 DB 快照` = "using the start-up DB snapshot for now");
   · `no_row_using_boot_snapshot` —— **the query succeeded, the table simply has no such row** (normal: nobody has configured it yet)
-    = **not a read failure** ⇒ operators should change the value in the admin console instead of checking the connection (a separate warn at `portal/src/runtime-settings.js:2823` naming `DB 查询成功、但表里
-没有这一行` = "the query succeeded, but the table has no such row", and it must not reuse the fault branch's text).
+    = **not a read failure** ⇒ operators should change the value in the admin console instead of checking the connection (a separate warn at portal/src/runtime-settings.js:2823 names it
+as `DB 查询成功、但表里没有这一行` = "the DB query succeeded, but the table has no such row", and it must not reuse the fault branch's text).
   the `reason` values of all other cases stay verbatim (`no_row` / `read_failed` / `read_timeout` / the row exists but its value is unusable);
   both tiers return `200` and neither throws. Gates: `portal/test/runtime-settings.test.js`
-  the two cases `#709 MED① DB 读失败⇒热读用启动时 DB 快照且 source 如实报 db + 点名 boot snapshot` (`portal/test/runtime-settings.test.js:2868`) and `#709b LOW① 查询成功 + 无那一行 ⇒ reason 不是读失败（no_row_using_boot_snapshot）` (`:2927`).
+  the two cases at `portal/test/runtime-settings.test.js` line 2868, #709 MED① `DB 读失败…` in full `DB 读失败⇒热读用启动时 DB 快照且 source 如实报 db + 点名 boot snapshot`, and line 2927, #709b LOW① `查询成功 + 无那一行 ⇒ reason 不是读失败 no_row_using_boot_snapshot`.
 - `applyMode` has two tiers: `hot` = **the next read already takes effect** (no restart needed); `restart` = restarting `station-portal` is required before it takes effect.
   This tier is a **declaration**, not a promise —— the page renders it as given, do not guess for yourself.
 - `hint` (**an optional key**): a one-line hint meant for the admin, present only if that registry cell registers it; **if it is not registered the key is absent**
