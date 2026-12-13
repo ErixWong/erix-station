@@ -2,38 +2,38 @@
 
 > English (authoritative) · [简体中文](directory-as-project.zh.md)
 
-> Status:定稿（2026-09-24，决策者拍板）。上游决策链：D8 修订（cwd 直达项目目录，AGENTS.md §7）
-> 的逻辑终点——worktree 拆除后，「项目注册」的存在感只剩一个下拉框，本设计把它也拆掉。
-> 参照系：pi web（session = cwd 的绑定体，项目是推导出的分组视图，零注册）。
+> Status: final (2026-09-24, ruled by the decision-maker). Upstream decision chain: the D8 revision (cwd reaches the project directory directly, AGENTS.md §7)
+> taken to its logical end — after the worktree was torn down, "project registration" was left with nothing but one dropdown, and this design removes that too.
+> Reference frame: pi web (session = the binding of a cwd; a project is a derived grouping view; zero registration).
 
-## 1. 背景与动机
+## 1. Background and motivation
 
-「项目注册制」的前提是「平台先于工作」，但工位现实是「工作先于平台」：agent 直接
-`mkdir ~/projects/demo_app && git clone` 十秒完成，注册沦为事后补票或干脆不补，
-平台视图与磁盘真实状态漂移。验尸 projects 实体承载的五项职责，仅「端口分配锚点」是硬的，
-其余（会话归属、run cwd、脚手架、slot/template）均可字符串化或退役。
+The premise of the "project registration" regime was "the platform comes before the work", but the workstation reality is "the work comes before
+the platform": an agent finishes `mkdir ~/projects/demo_app && git clone` in ten seconds, so registration degenerates into an after-the-fact
+ticket-punch or is skipped outright, and the platform view drifts from the real state on disk. Autopsying the five duties the projects entity carried,
+only "the port-allocation anchor" is hard; the rest (session ownership, run cwd, scaffolding, slot/template) can all be stringified or retired.
 
-## 2. 核心语义（定稿）
+## 2. Core semantics (final)
 
-- **容器 = 给用户的一台小电脑；目录 = 项目**。平台从治理者退为「设施提供者 + 观察者」。
-- **会话 = cwd + transcript 的绑定体**：`chat_sessions.project_id` → `cwd text`
-  （存 `~/projects/<name>` 相对形式）；建会话时定死，会话期内不可改绑。
-- **项目列表 = 推导视图**：`DISTINCT cwd FROM chat_sessions` ∪ `~/projects/` 一级目录枚举，
-  无注册实体。
-- **约定升级为边界**：会话 cwd 只能是 `~/projects/` 一级目录（不做任意路径手输）。
-- **同项目并行放行（pi 对齐，不锁）**：`ERIX_AGENTD_CAPACITY` 默认 1 → 2（env 可调）。
-  run 数据目录/notes/transcript/artifacts 全部 per-run/per-session 隔离，同 cwd 并行
-  无结构冲突；工作文件碰撞 = 用户自担（git 兜底），踩踏案例出现后再补 per-cwd 执行锁
-  （纯加法；claim SQL 方案已存档于 issue 讨论）。
+- **Container = one small computer handed to the user; directory = project**. The platform retreats from governor to "facility provider + observer".
+- **Session = the binding of a cwd + transcript**: `chat_sessions.project_id` → `cwd text`
+  (stored in the `~/projects/<name>` relative form); fixed when the session is created, and it cannot be re-bound during the session.
+- **Project list = a derived view**: `DISTINCT cwd FROM chat_sessions` ∪ the one-level directory enumeration of `~/projects/`,
+  with no registration entity.
+- **A convention is promoted to a boundary**: a session cwd may only be a one-level directory of `~/projects/` (Explicitly not done: free-form path entry).
+- **Same-project parallelism is allowed (pi alignment, no lock)**: `ERIX_AGENTD_CAPACITY` default 1 → 2 (tunable via env).
+  The run data dir / notes / transcript / artifacts are all isolated per-run/per-session, so parallel runs in the same cwd have
+  no structural conflict; working-file collisions = the user's own risk (git is the backstop); once a stomping case shows up, a per-cwd execution lock
+  is added on top (pure addition; the claim SQL plan is archived in the issue discussion).
 
-## 3. 端口去项目化
+## 3. Ports de-projectized
 
-- `port_allocations.project_id` 退役（迁移置空/删列按最小代价）；hostname 改
-  `<fde>-p-<port>.fde.localhost`（URL 去项目名段，顺带消灭目录名→域名段的合法化清洗）。
-- `ports.json` 升 FDE 级单一文件 `~/.erix/ports.json`；Traefik 动态配置模板同步。
-- dev 环境旧 URL（`<fde>-p-<project>-<port>`）一次性切换，不做双读过渡。
+- `port_allocations.project_id` retires (the migration nulls the column or drops it, whichever costs less); the hostname becomes
+  `<fde>-p-<port>.fde.localhost` (the URL loses its project-name segment, which incidentally kills the directory-name → domain-label sanitisation).
+- `ports.json` is promoted to a single FDE-level file `~/.erix/ports.json`; the Traefik dynamic-config template follows.
+- The old dev-environment URLs (`<fde>-p-<project>-<port>`) switch over in one pass; Explicitly not done: a dual-read transition.
 
-## 4. UI（决策者拍板的布局）
+## 4. UI (the layout ruled by the decision-maker)
 
 ```
 ┌────────────────────────────────┬──────────────────────────┐
@@ -49,15 +49,15 @@
 └────────────────────────────────┴──────────────────────────┘
 ```
 
-- **目录下拉**：`~/projects/` 一级目录（portal 直读宿主机 bind mount 枚举，零容器改动）；
-  下拉项带运行态徽标（`llm-smoke ●2`，跨目录活跃感知的唯一入口）；含「＋ 新建目录」。
-- **↻ 单按钮双刷**：同时刷新目录下拉与目录树。
-- **目录树面板**：根 = 选中目录（= 会话 cwd = jail root，三锚合一）；懒展开
-  （`GET /tree?path=` 单层 API）；默认全折叠、不跨刷新记忆；点击暂不处理。
-- **会话列表**：左侧竖排沿用现状组件，`WHERE cwd = 选中目录`。
-- **admin 台**：项目 CRUD 退役为只读；FDE/容器管理不动。
+- **Directory dropdown**: the one-level directories of `~/projects/` (portal reads the host bind mount directly to enumerate them, zero container changes);
+  entries carry a running-state badge (`llm-smoke ●2`, the only entry point for cross-directory activity awareness); the list also holds 「＋ 新建目录」 ("+ New directory").
+- **↻ one button, two refreshes**: refreshes the directory dropdown and the directory tree together.
+- **Directory tree panel**: root = the selected directory (= session cwd = jail root, three anchors in one); lazy expansion
+  (`GET /tree?path=` single-level API); fully collapsed by default, not remembered across refreshes; a node click is not handled yet.
+- **Session list**: the left-hand vertical list reuses the existing component, `WHERE cwd = <selected directory>`.
+- **Admin console**: project CRUD retires to read-only; FDE/container management untouched.
 
-## 5. materializer 与模板
+## 5. materializer and templates
 
 - 项目级物化（`.gitignore` / `.erix/ports.json` / `.erix/AGENTS.md`）退役；stale
   清理会顺带移除存量项目脚手架（manifest 追踪制，安全）。
