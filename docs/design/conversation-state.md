@@ -242,9 +242,9 @@ The round number is kept only in **positions with information value**: ① the f
 The data source is `session.folds[]` (session-level, **always present**, not limited by the `messages` window; the contract is in the `session.folds[]` section of `docs/api/portal.md`);
 the read-side narrowing and derivation are all gathered in `portal/frontend/src/lib/foldIndex.ts` (pure functions + spec, the template only interpolates). The three rendering pieces, one sentence each:
 
-- **Resident bar**: above the message stream, **outside the scroll container** (so it does not disappear with scrolling), one line `已折叠 N 轮 · <headline of the latest one>` (i.e. "N rounds folded · <headline of the latest one>"),
+- **Resident bar**: above the message stream, **outside the scroll container** (so it does not disappear with scrolling), one line `已折叠 N 轮 · <headline of the latest one>` (the emitted template is `🗜 已折叠 {rounds} 轮 · {headline}` at portal/frontend/src/i18n/locales/zh-CN.ts:190 — the leading `🗜 ` is part of what ships; gloss: "N rounds folded · <headline of the latest one>"),
   `N` = the latest fold's `to`; when `folds === []` not one byte is emitted, and clicking toggles the expand panel.
-- **Expand panel**: right below the resident bar, listing **all** folds one by one, one line = `range · headline (given only when different from the range) · 工具足迹 ( · 摘要被夹断)` (the Chinese are the emitted UI tokens "tool footprint" / "summary truncated").
+- **Expand panel**: right below the resident bar, listing **all** folds one by one, one line = `range · headline (given only when different from the range) · 工具足迹 ( · 摘要被夹断)` (the Chinese are the emitted UI tokens `工具足迹…` and `（摘要被夹断）` — the second one ships with full-width parentheses at portal/frontend/src/i18n/locales/zh-CN.ts:199; the English glosses are "tool footprint" / "summated UI tokens "tool footprint" / "summary truncated").
 - **Right-side vertical strip**: 36px, on the same row as the message stream, **not part of scrolling** (container `relative` + nodes absolutely positioned), one fold one dot,
   the latest one solid; hover shows a card (pure CSS, does not follow the mouse), clicking a node = open the panel and scroll to that row; under `<768px` it is simply hidden, no separate drawer.
 
