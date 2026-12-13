@@ -17,6 +17,7 @@
 //      专属文案时兜进通用文案。
 import { toDisplayText, type ApiError } from '../api';
 import { i18n } from '../i18n';
+import { ownValue } from './ownValue';
 // 字节显示复用「上传上限」页那一份换算（同一站内口径，不另写一份 MiB 换算）。
 import { formatBytes } from './uploadSettings';
 
@@ -812,7 +813,12 @@ export type MarketStateKey =
 
 /** state → i18n 键；未知 state 退回 `market.state.unknown`（不裸露枚举字面量）。 */
 export function stateMessageKey(state: string | null | undefined): MarketStateKey {
-  const suffix = typeof state === 'string' ? STATE_KEY[state] : undefined;
+  // `state` 是服务端原文 ⇒ 只认自有属性（见 `lib/ownValue.ts#ownValue`）：旧写法
+  // `STATE_KEY['constructor']` 是继承来的**函数**（不是 `undefined`）⇒ 下面拼出
+  // `market.state.function Object() …` 这种键（语言包没这个键 ⇒ 屏幕上裸露原文）。
+  const suffix = typeof state === 'string'
+    ? ownValue<CapabilityState | undefined>(STATE_KEY, state, undefined)
+    : undefined;
   return suffix === undefined ? 'market.state.unknown' : `market.state.${suffix}`;
 }
 
@@ -824,7 +830,10 @@ export type MarketKindKey = 'market.kind.skill' | 'market.kind.mcp' | 'market.ki
 
 /** kind → i18n 键；不认识的种类退到 `unknown`（不把 `quartz` 这种英文枚举直接上屏）。 */
 export function kindMessageKey(kind: string | null | undefined): MarketKindKey {
-  const suffix = typeof kind === 'string' ? KIND_KEY[kind] : undefined;
+  // 同上：`kind` 是服务端原文，只认自有键；认不出照旧退 `market.kind.unknown`。
+  const suffix = typeof kind === 'string'
+    ? ownValue<'skill' | 'mcp' | undefined>(KIND_KEY, kind, undefined)
+    : undefined;
   return suffix === undefined ? 'market.kind.unknown' : `market.kind.${suffix}`;
 }
 
@@ -841,7 +850,10 @@ export type MarketReasonKey =
  * 认不出 ⇒ `market.reason.unknown`（不裸露枚举）。调用方自己处理「服务端没说 ⇒ 整段不出」（`null`）。
  */
 export function reasonMessageKey(reason: string | null | undefined): MarketReasonKey {
-  const suffix = typeof reason === 'string' ? REASON_KEY[reason] : undefined;
+  // 同上：`reason` 是服务端原文，只认自有键；认不出照旧退 `market.reason.unknown`。
+  const suffix = typeof reason === 'string'
+    ? ownValue<McpReason | undefined>(REASON_KEY, reason, undefined)
+    : undefined;
   return suffix === undefined ? 'market.reason.unknown' : `market.reason.${suffix}`;
 }
 
@@ -855,7 +867,10 @@ export type MarketExposureKey =
 
 /** 暴露档 → i18n 键（§8.3：`market.mcp.exposure.{direct,deferred,hidden}`）；认不出 ⇒ `unknown`。 */
 export function exposureMessageKey(exposure: string | null | undefined): MarketExposureKey {
-  const suffix = typeof exposure === 'string' ? EXPOSURE_KEY[exposure] : undefined;
+  // 同上：`exposure` 是服务端原文，只认自有键；认不出照旧退 `market.mcp.exposure.unknown`。
+  const suffix = typeof exposure === 'string'
+    ? ownValue<McpExposure | undefined>(EXPOSURE_KEY, exposure, undefined)
+    : undefined;
   return suffix === undefined ? 'market.mcp.exposure.unknown' : `market.mcp.exposure.${suffix}`;
 }
 
@@ -1057,7 +1072,14 @@ export function marketErrorText(error: unknown): string {
       ? t('market.errors.validationGeneric')
       : t('market.errors.validationFailed', { field });
   }
-  const key: MarketErrorKey | undefined = ERROR_KEY_BY_CODE[code];
+  // `code` 是服务端原文 ⇒ 只认自有属性（见 `lib/ownValue.ts#ownValue`）。旧写法
+  // `ERROR_KEY_BY_CODE['constructor']` 拿到的是继承来的函数，被当作 `MarketErrorKey` 使：
+  // 现在 switch 里没有一个 `case` 能对上它，所以它碰巧也落 `default`（输出一字不差），
+  // 但这份「碰巧」靠的是「表里没有与函数相等的值」——一旦有人往表里添个继承来的名字就翻车。
+  // 未知名行为与改前一致：`undefined` ⇒ `default` ⇒ `market.errors.generic`（带服务端原文）。
+  const key: MarketErrorKey | undefined = ownValue<MarketErrorKey | undefined>(
+    ERROR_KEY_BY_CODE, code, undefined,
+  );
   switch (key) {
     case 'market.errors.notFound':
       return t('market.errors.notFound');
