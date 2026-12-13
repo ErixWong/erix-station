@@ -290,9 +290,9 @@ A high skip rate means the parameters are misconfigured (for instance a quiet pe
 ⚠ **One shared filter component, two APIs** —— do not build "one API carrying a `scope` parameter",
 that would scatter the permission decision across the query conditions.
 
-## 10. 待定
+## 10. Undecided
 
-1. 管理台的「用户」列显示全名还是脱敏（`e***c`）。本文倾向全名 —— 核心是「不能看用户聊什么」，
-   而「谁的模板失败了」是运维必需信息且不含内容。
-2. 用户面板是否给一个「显示未命中的评估」的调试开关（默认关）。
-3. 时间线的粒度：只记关键节点（本文）还是全量事件。
+1. Whether the admin console's "user" column shows the full name or a masked form (`e***c`). This document leans toward the full name —— the core rule is "you may not see what the user talks about",
+   and "whose template failed" is operationally necessary information that carries no content.
+2. Whether the user panel gets a debug switch for "show the evaluations that did not match" (off by default).
+3. The timeline's granularity: record only the key nodes (this document) or every event.
