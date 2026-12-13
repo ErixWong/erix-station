@@ -22,14 +22,14 @@ All six tickets (#524–#529) are each writable on their own, but put together t
 
 ---
 
-## 1. 枚举单一真源
+## 1. Single source of truth for the enumerations
 
-**位置**：`portal/shared/macro-kinds.js`（前后端共用，`portal/src/` 与
-`portal/frontend/src/` 都从这里 import）。
+**Location**: `portal/shared/macro-kinds.js` (shared by the backend and the frontend; both `portal/src/` and
+`portal/frontend/src/` import from it).
 
-⚠ 放 `portal/shared/` 而不是 `portal/frontend/src/lib/`：后端不能 import 前端。
-⚠ 若构建链不方便共享，退路是 `portal/src/macro-kinds.js` + 前端在构建时从它生成
-—— **但只有一个真源，不许两边各维护一份**。
+⚠ It goes in `portal/shared/`, not in `portal/frontend/src/lib/`: the backend cannot import the frontend.
+⚠ If the build chain cannot share it conveniently, the fallback is `portal/src/macro-kinds.js` + the frontend generating from it at build time
+—— **but there is exactly one source of truth; the two sides may not each maintain a copy**.
 
 ```js
 export const KINDS = ['run-notify', 'run-silence-alert', 'run-review', 'scheduled-task'];
@@ -45,14 +45,14 @@ export const SKIPPED_REASON = [
 
 export const VERDICT = ['pass', 'red', 'no-op-claim', 'needs-human', 'unclassified'];
 
-/** 每个 kind 的参数 schema（唯一的参数定义处，UI 与执行器都读它） */
+/** The parameter schema of each kind (the only place parameters are defined; the UI and the executors both read it) */
 export const KIND_SCHEMA = {
   'run-notify': {
     scope: 'session',
     fields: {
       states:  { type: 'enum[]', values: [...], default: ['failed','capped','aborted',
                  'persistence_failed','guard_unverified'] },
-      channel: { type: 'enum', values: ['site'], default: 'site' },  // 第一版只有站内
+      channel: { type: 'enum', values: ['site'], default: 'site' },  // the first version ships only the in-site channel
     },
   },
   'run-silence-alert': {
@@ -75,7 +75,7 @@ export const KIND_SCHEMA = {
     scope: 'user',
     fields: {
       at:        { type: 'time', required: true },          // HH:MM UTC+8
-      cwd:       { type: 'path', required: true },          // 订阅时由用户选，不在模板里
+      cwd:       { type: 'path', required: true },          // chosen by the user when subscribing, not in the template
       task:      { type: 'text', required: true, max: 8000 },
       maxRounds: { type: 'int', default: 16, min: 1, max: 100 },
       jitter:    { type: 'duration', default: '10m', min: '0m', max: '30m' },
@@ -84,10 +84,10 @@ export const KIND_SCHEMA = {
 };
 ```
 
-⚠ **`maxRounds` vs `max_rounds` 不许混用**：`scheduled-task` 用 `maxRounds`（它起的是普通 run），
-`run-review` 用 `max_rounds`（审查 run）。两者不同名是**故意的**，因为语义不同（见 `05` §4.2/§4.3）。
+⚠ **`maxRounds` vs `max_rounds` must not be mixed**: `scheduled-task` uses `maxRounds` (it starts an ordinary run),
+`run-review` uses `max_rounds` (the review run). The two not sharing a name is **deliberate**, because the semantics differ (see `05` §4.2/§4.3).
 
-**校验两处都要做**：写入时（API）+ 执行时（评估器/执行器）。UI 只消费同一份 schema 生成表单。
+**Validation must run in both places**: at write time (the API) + at execution time (the evaluator/executor). The UI only consumes the same schema to generate its forms.
 
 ---
 
