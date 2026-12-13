@@ -323,3 +323,30 @@ PATH=~/.local/node24/bin:$PATH npm test     # 若测试用到 await using（Node
 - P1-6 网络隔离（本地可跑；N4 移到 P2）→ 见 §3.1（N1–N3/N6）
 - P1-7 真机主链路 → 见 §3.7.1
 - P1-8 contract-tests 集成 → 见 §3.6.3
+
+仍未关闭（可执行）：
+
+- **P1-8（余量）**：contract-tests 各套件里，`store` / `file-tools` / `tool-result` 已集成并进了 `npm test` 面；**config-provider 那一条还没集成** → 见 §3.6.3（集成落点）。
+
+**P2（多 FDE、run 级端口分配 + preview、事件重放、工具审批、账号生命周期）**
+
+> 端口分期（spec §8.2/§7.1）：**项目级端口（每项目 1 个）属于 P1**；**run 级端口（一个块内每 run 7 个）+ preview 属于 P2** —— P1 验收已覆盖项目级端口分配。
+
+| # | 验收项 | 命令 | 预期输出 | 判定标准 |
+|---|---|---|---|---|
+| P2-1 | preview ticket/cookie 全分支 | §3.2 B1–B9 | 401/403/404 每个分支 + portal cookie 不外泄 | 逐项匹配（§3.2 B） |
+| P2-2 | FDE A 访问不了 FDE B | §3.1 N4（多 FDE 真机） | 被拒 | topology §7 |
+| P2-3 | 断线重连不漏事件 | §3.7.2 | `Last-Event-ID` 重发，seq **单调递增**（⚠ **#502 起允许空洞**；别把空洞当成丢事件） | §3.7.2 |
+| P2-4 | 路由发布端到端 | §3.5 T1–T3 | 生成 router+service、原子替换、失败时保留上一版 | §3.5 |
+| P2-5 | 工具审批 + 超时 `expired` | §3.6.2 U10/U11 | 审批决策 / 10min 超时 / 迟到的决策 `409` | §3.6.2 |
+| P2-6 | 账号生命周期工作流 | onboarding/offboarding 脚本（spec §7.2/§7.3） | 建子网 / 起容器 / 分配端口 / 物化 + 停容器 / 吊销 | 脚本跑通 |
+
+**P3（LLM 网关 + 用量计量 + 审计）**
+
+| # | 验收项 | 命令 | 预期输出 | 判定标准 |
+|---|---|---|---|---|
+| P3-1 | LLM 注入（源子网 → 身份） | topology §4-L7 [measured]（§10 证据 8） | A 子网拿到 alice 的 key、伪造的 Authorization 被覆盖、无匹配 → 404 | topology §10 证据 8 |
+| P3-2 | 成本按客户项目聚合 | 拉 gateway usage → `usage_ledger` | `source='gateway'` 的行，按 `key_alias`/`project_id` 聚合 | model §5 |
+| P3-3 | 改 endpoint 不起作用 | [measured] 出口策略落地之后 | 外部 LLM 域名不可达，只有 `llm.<base>` 可达 | spec §11（安全团队策略依赖，issue #3） |
+| P3-4 | 审计 | `audit_log` 查询（关键动作：登录 / 端口分配 / preview 授予 / LLM 调用） | 关键动作落审计日志且可检索 | spec §14 |
+
