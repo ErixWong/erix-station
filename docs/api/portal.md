@@ -5093,44 +5093,44 @@ is swallowed as a run id ⇒ it turns into a `404`.
   this is the semantics on this face most easily "optimised away" as a side improvement. **No pagination, no `limit`** (a single aggregation), and `usage` is likewise always `null`.
 - **Side effects**: zero for all three (a `SELECT` / one aggregation).
 
-### 4.25 管理台审计日志读取（`GET /api/admin/audit`，issue #964）
+### 4.25 Admin console audit-log reads (`GET /api/admin/audit`, issue #964)
 
-`audit_log` 一直在被写（admin / git-credential / mcp-credentials / mcp-hub），本面是它的**只读读面**：
-一条 `SELECT`，零写、零审计；鉴权同其余 `/api/admin/*`（非管理员 `403`，无会话 `401`）。
+`audit_log` has always been written to (admin / git-credential / mcp-credentials / mcp-hub); this surface is its **read-only read surface**:
+one `SELECT`, zero writes, zero audit; authorization is the same as the rest of `/api/admin/*` (non-admin `403`, no session `401`).
 
-- **游标 = keyset**：`audit_log.id` 是 bigint identity，数值降序即生成序逆序 ⇒ `WHERE id < $before ORDER BY id DESC`，
-  不用 `OFFSET`。`before` 非整数 ⇒ 忽略（从头）。
-- **`action`**：**前缀**匹配；通配符 `%` 只作**参数值**递驱动（`LIKE $n`），绝不拼进 SQL 文本（防注入）。
-- **`actor`**：表里存的是 `actor_id`（uuid）——传 uuid ⇒ 直接比 `actor_id`；否则按 `users.login` 解析（`LEFT JOIN users`）。
-- **`from` / `to`**（issue #946 ④）：按 `ts` 的**闭区间**过滤（`ts >= from` ∧ `ts <= to`）。值可以是 ISO 8601
-  或任何 `new Date()` 能解析的时刻；**非法值 ⇒ 静默忽略**（同本面其余参数，不报 400）；`from > to` ⇒ 空结果、不报错。
-  `audit_log.ts` 上有 `audit_log_ts_idx`。⚠ 边界是**精确时刻**：前端按分钟粒度选 ⇒ 要含 `12:00` 这一整分钟，`to` 得选到 `12:01`。
-- **`limit`**：缺省 50、上限 200；非法/非正 ⇒ 静默回落默认（这是一条“看历史”的读面，不是写入口，不报 400）。
-- **响应**：`{ items: [{ id, at, actor, action, target, details }], next_before }`。
-  `at` 由 `ts` 格式化为 ISO；`actor` 优先给可解析的 `login`、否则回落 `actor_id`、否则 `null`；
-  `details` **原样透传**（不改形状）。`next_before` 满页时是末条 `id`，不满页时 `null`。
+- **Cursor = keyset**: `audit_log.id` is a bigint identity, so descending numeric order is reverse creation order ⇒ `WHERE id < $before ORDER BY id DESC`;
+  `OFFSET` is not used. A non-integer `before` ⇒ ignored (start from the beginning).
+- **`action`**: **prefix** matching; the wildcard `%` is passed only as a **parameter value** (`LIKE $n`) and is never concatenated into the SQL text (injection prevention).
+- **`actor`**: the table stores `actor_id` (uuid) —— pass a uuid ⇒ compared against `actor_id` directly; otherwise resolved via `users.login` (`LEFT JOIN users`).
+- **`from` / `to`** (issue #946 ④): filtered over a **closed interval** on `ts` (`ts >= from` ∧ `ts <= to`). A value may be ISO 8601
+  or any instant `new Date()` can parse; **an invalid value ⇒ silently ignored** (same as the other parameters on this surface, no 400); `from > to` ⇒ empty result, no error.
+  `audit_log.ts` has `audit_log_ts_idx`. ⚠ The boundaries are **exact instants**: the frontend selects at minute granularity ⇒ to include the whole minute of `12:00`, `to` must be set to `12:01`.
+- **`limit`**: default 50, cap 200; invalid / non-positive ⇒ silently falls back to the default (this is a "view history" read surface, not a write entry point, no 400).
+- **Response**: `{ items: [{ id, at, actor, action, target, details }], next_before }`.
+  `at` is `ts` formatted as ISO; `actor` prefers a resolvable `login`, otherwise falls back to `actor_id`, otherwise `null`;
+  `details` is **passed through as-is** (the shape is not changed). `next_before` is the `id` of the last row on a full page, and `null` on a partial page.
 
-**写侧约定（前端展示时不得重新往 `details` 里添值）**：hub 调用那条只记形状（`fde`/`slug`/`tool`/`outcome`/`durationMs`，
-**不含** `args` 与结果正文）；MCP 凭据那条只有 `{ slot, set }`（**绝不**含明文的值）。本约束由
-`portal/test/audit-view-964.test.js` 的源码级断言钉住。
+**Write-side conventions (the frontend must not add values back into `details` when displaying)**: the hub-call entry records only shape (`fde`/`slug`/`tool`/`outcome`/`durationMs`,
+**not** `args` or the result body); the MCP-credential entry has only `{ slot, set }` (**never** a plaintext value). This constraint is
+pinned by source-level assertions in `portal/test/audit-view-964.test.js`.
 
-#### 4.25a 片 B 增量（#986：`target` 筛 + `format=csv` 导出 + `actions` 投影）
+#### 4.25a Slice B increment (#986: `target` filter + `format=csv` export + `actions` projection)
 
-在 §4.25 的读面上**只增不改**（既有参数语义一字不动）：
+On §4.25's read surface this is **additions only, no changes** (existing parameter semantics are untouched, word for word):
 
-- **`target`**（新增）：**前缀**匹配，与 `action` **同一条转义口径**——`
-  %`、`_` 先转义再拼 `%`，SQL 文本只写 `a.target LIKE $n ESCAPE '\\'`（`%`/`_` 只作参数值，
-  绝不拼进 SQL 文本）。读面：**空值忽略**（不报 400）；**非空一律当前缀，不做格式校验**（没有「非法 `target`」
-  这个概念：任何非空字符串都是一个合法前缀，包不上就返回空集）。
-  **索引**：现网只有 `audit_log_ts_idx` 与 `audit_log_actor_idx`（`docs/data/schema.sql:481-482`）；
-  `audit_log_target_ts_idx` 是**片 C** 才加的迁移（计划见 `docs/design/admin-audit.md` §7）——在那之前
-  `target LIKE` 走**全表扫**，现量级 ~4 千行可接受（不是已落地的优化，别当成现有索引在承诺里）。
-- **`format=csv`**（新增）：导出**当前筛选**的结果（不带 `before`，不分页）。
-  - 上限常量 `AUDIT_EXPORT_MAX = 10000` 行；**超限截断**并在响应头 **`X-Audit-Truncated: 1`** 告知（不静默）；
-    未超限则不带该头。
-  - `Content-Type: text/csv; charset=utf-8`；`Content-Disposition: attachment; filename="audit-<YYYYMMDD-HHmmss>.csv"`
-    （时间取 **UTC+8**）。
-  - **列固定** `id,ts,actor,action,target,details`（行分隔 CRLF）；`details` 先 `JSON.stringify` 再按 **RFC4180**
+- **`target`** (new): **prefix** matching, under **the same escaping rule** as `action` —— `
+  %` and `_` are escaped first and then `%` is appended; the SQL text only writes `a.target LIKE $n ESCAPE '\\'` (`%`/`_` are only parameter values,
+  never concatenated into the SQL text). Read surface: **empty values are ignored** (no 400); **any non-empty value is taken as a prefix, with no format validation** (there is no
+  concept of an "invalid `target`": any non-empty string is a valid prefix, and if nothing matches an empty set is returned).
+  **Indexes**: the live deployment only has `audit_log_ts_idx` and `audit_log_actor_idx` (`docs/data/schema.sql:481-482`);
+  `audit_log_target_ts_idx` is a migration added only in **Slice C** (plan: `docs/design/admin-audit.md` §7) —— until then
+  `target LIKE` does a **full table scan**, acceptable at the current scale of ~4 thousand rows (this is not an optimisation that has landed; do not promise the index as if it existed).
+- **`format=csv`** (new): exports the results of the **current filter** (no `before`, no pagination).
+  - Cap constant `AUDIT_EXPORT_MAX = 10000` rows; **truncated when over the cap**, announced by the response header **`X-Audit-Truncated: 1`** (not silent);
+    when the cap is not exceeded the header is absent.
+  - `Content-Type: text/csv; charset=utf-8`; `Content-Disposition: attachment; filename="audit-<YYYYMMDD-HHmmss>.csv"`
+    (the time is taken in **UTC+8**).
+  - **Columns fixed**: `id,ts,actor,action,target,details` (row separator CRLF); `details` is `JSON.stringify`-ed first and then escaped per **RFC4180**
     转义（含 `,` `"` CR LF ⇒ 双引号包裹、内部 `"` 双写）。
   - **防 CSV 公式注入**：单元格**跳过前导空白/控制字符**后，首个非空白字符 ∈ `=` `+` `-` `@` ⇒ 前置 `'` 抑制
     （导出的都是**别人**的行，不能赌其中没有以这些字符开头的 target/actor）。为什么要跳过前导空白：
