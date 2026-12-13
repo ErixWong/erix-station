@@ -1761,52 +1761,52 @@ The **read-only history path** for the frontend to rebuild tool cards / judge pa
 - **Size guard**: string leaf values in the payload are uniformly truncated to 2000 characters (`tool_use.input` / `tool_call_delta.arguments_delta` can be very large), the JSON shape stays legal.
 - **Auth**: same as `GET /api/sessions/:id` (session cookie; non-owner / does not exist → `404 not_found`, does not leak existence).
 
-#### 4.4a-1 合成项 `partial_output`（issue #300 / 形态 M #502：中止 / 失败 run 的部分正文）
+#### 4.4a-1 the synthesized item `partial_output` (issue #300 / form M #502: the partial body of an aborted / failed run)
 
-缺陷：`runner/worker.js:1182` 的 catch 固定 `final_text: ''` ⇒ 被停止 / 失败的 run 在 `messages` 里**零助手
-锚点**，而对话正文本来就从锚点渲染 ⇒ 界面上这次 run **正文区一片空白**（工具卡片在、正文没）。
-它**已经说出口的话**必须从别处找回来，且**不许**为此新造一种落库行 —— 形态 M 的结论就是这一句。
-纯宿主侧只读重建：不动 `runner/`、不消费 `err.finalText`、不写 `messages`。
+defect: the catch at `runner/worker.js:1182` fixes `final_text: ''` ⇒ a stopped / failed run has **zero assistant
+anchors** in `messages`, and the dialogue body is by nature rendered from anchors ⇒ on the interface this run's **body area is a blank** (the tool cards are there, the body is not).
+Its **already-spoken words** must be recovered from elsewhere, and you **may not** mint a new kind of persisted row for it —— that one sentence is exactly form M's conclusion.
+A pure host-side read-only rebuild: does not touch `runner/`, does not consume `err.finalText`, does not write `messages`.
 
-**正文来源只有两处（都是已经存在的 durable 事实，形态 M 的核心）**：
+**There are only two sources of body text (both are already-existing durable facts, the core of form M)**:
 
-| # | 来源 | 覆盖哪一段 | 谁写的 |
+| # | Source | Which segment it covers | Who writes it |
 |---|---|---|---|
-| 1 | `run_events` 里 `type='round_end'` 的 `payload.final_text` | **已经跑完的每一轮**的终稿，按 `seq` **升序**拼接 | 引擎事实档，写入侧一直在写（`internal.js` 的 U3 落库通路） |
-| 2 | `run_events` 里 `type='run_end'` 的 `payload.partial_text` | **被停住的那半轮**（还没产出 `round_end` 的那段） | portal 在**合成 `run_end` 的同一条 INSERT** 里并键写入（`internal.js#runEndPartialKeys`，六个终态点共用；判据见 §5.4） |
+| 1 | the `payload.final_text` of `type='round_end'` in `run_events` | the final draft of **each round that already ran to completion**, concatenated in `seq` **ascending** order | the engine's fact ledger, the write side has always been writing (the U3 persistence path in `internal.js`) |
+| 2 | the `payload.partial_text` of `type='run_end'` in `run_events` | **the half-round that was stopped** (the segment that had not yet produced a `round_end`) | portal writes it in **the same INSERT that synthesizes `run_end`** as extra keys (`internal.js#runEndPartialKeys`, shared by the six terminal-state points; the criterion, see §5.4) |
 
-两处都没有 ⇒ **不再退回**「去把碎片行捞回来聚合」（碎片已不落库，见 `docs/data/model.md` 的 #502 小节），
-而是给一条**占位合成项**（下面「存在性判据」第 3 条）。
+if both places have nothing ⇒ **no longer fall back** to "go fish the fragment rows back and aggregate" (fragments are no longer persisted, see the #502 subsection in `docs/data/model.md`),
+instead give one **placeholder synthesized item** (item 3 of the "existence criterion" below).
 
-**存在性判据（一条 run 至多一条合成项）**：
+**Existence criterion (at most one synthesized item per run)**:
 
-| # | 条件 | 为什么 |
+| # | Condition | Why |
 |---|---|---|
-| 1 | 该 run 是**本页的候选**：窗口白名单行里出现过它的 `run_id`，**或**本页 seq 窗口内有它的 `run_end` 行（issue #514：「`queued` 从未开始就被取消」的 run 只写一行 `run_end`，在白名单行里零影子 ⇒ 旧判据下它既拿不到正文项也拿不到占位项） | 两路都没命中 ⇒ 连候选判定查询都不发（零候选零额外查询，成本红线不变） |
-| 2 | `runs.status IN ('finished','failed')` **且**该 run **零助手锚点**（`messages` 里 `role='assistant'` 的任意行，**含 `synthetic = true`**） | `queued`/`running`/`cancelling` 不是终态——「还在跑就标已中止」是新造的误导；**有锚点的 run 绝不能再渲染一遍**（重复正文就是这个坑，也正是 `partial_text` 只在**无锚点**时才写的原因，两处判据逐字同构） |
-| 3 | 两处来源拼出**非空**文本 ⇒ 正文项；**都空** ⇒ **占位项**（`text: ''` + `placeholder: true`） | 占位是 #278「不许留空白」的落点：这次 run 一个字都没留住时，界面仍要有一行中性提示，而不是空气泡。**注意占位只在这里发**，SSE 补发通路**不发**占位帧 |
+| 1 | the run is **a candidate of this page**: its `run_id` appeared among the window's whitelist rows, **or** there is its `run_end` row within this page's seq window (issue #514: a run that was "cancelled from `queued` before ever starting" writes only one `run_end` row, casting zero shadow among whitelist rows ⇒ under the old criterion it gets neither a body item nor a placeholder item) | if neither path hits ⇒ not even the candidate-determination query is sent (zero candidates zero extra queries, the cost red line unchanged) |
+| 2 | `runs.status IN ('finished','failed')` **and** the run has **zero assistant anchors** (any row with `role='assistant'` in `messages`, **including `synthetic = true`**) | `queued`/`running`/`cancelling` are not terminal states —— "mark it aborted while it's still running" is a newly-invented misleading; **a run that has anchors must never be rendered again** (a duplicated body is exactly this pit, and also why `partial_text` is written only when there are **no anchors**; the two criteria are structurally identical word for word) |
+| 3 | the two sources concatenate to **non-empty** text ⇒ a body item; **both empty** ⇒ a **placeholder item** (`text: ''` + `placeholder: true`) | the placeholder is the landing point of #278 "must not leave a blank": when this run kept not a single character, the interface still needs a neutral hint line rather than an empty bubble. **Note the placeholder is emitted only here**; the SSE resend path does **not** emit placeholder frames |
 
-字段（与既有事件项**同形**，前端不需要分支去认「新形状」）：
+Fields (**the same shape as existing event items**, the frontend needs no branch to recognize a "new shape"):
 
-| 字段 | 类型 | 口径 |
+| Field | Type | Convention |
 |---|---|---|
-| `seq` | number | 该 run 的**全局** `MAX(e.seq)`（`SELECT MAX(e.seq) FROM run_events e WHERE e.run_id = r.id`，**不受 `before` 分页窗口约束**；**不新分配**、不占 `chat_sessions.last_seq`）⇒ 位置落在该 run 内容**末尾**，分页窗口外的行也算得进来。⚠ 副作用：一个跨好几页的 run，它的全局最大 seq 比任何更早页的 `before` 都大 ⇒ **合成项会在每一页重演一遍**，所以入口按 `seq < before` 只留「属于本页那一页」的那一份（`http.js#buildHistorySynthItems`，#502 审计 M-6④；只卡上界，不卡下界） |
-| `run_id` | string | 所属 run |
-| `type` | string | 固定 `partial_output`（**合成类型，`run_events` 表里查不到这一行**——表里只有 `round_end` / `run_end` 那些真实行） |
-| `payload.text` | string | 来源 1 按 `seq` 升序拼接 + 来源 2 追加；脏值（`final_text` / `partial_text` 不是字符串）整条跳过，不拼成 `[object Object]` |
-| `payload.chunks` | number | **拼进正文的已完成轮次数**（= 来源 1 的 `round_end` 条数，**不含**那半轮）。⚠ 口径在形态 M 变了：#502 之前是「拼进来的碎片行数」，碎片不落库之后那个数就没有来源了 |
-| `payload.truncated` | boolean | **两个来源取或，任一侧为真即真**（#513 第 3 条把它从「只有投影自己切长度」改成两路）：① 本端点聚合后超 `PARTIAL_PROJECTION_TEXT_CAP = 65,536`（一直就有）；② 库里那份 `run_end.partial_text` **本身就已经是被夹过的**（`run_end.payload.partial_truncated`，见下面那张 additive 键表）。不取 ② 就是把一段被缓冲夹到 16,384 的正文说成「完整」（**谎报**，不是少报）。**载荷里不塞 `…（已截断）` 文本**，截断标记由前端出——与 §4.4 的「大小防护」刻意不同：合成项要给前端一个可判定的布尔） |
-| `payload.placeholder` | boolean | 占位项才有（只认真字面量 `true`）；**这是 #278 不空白红线在形态 M 之后的唯一落点** |
-| `payload.source` | string | 人工排障用：`round_end` / `run_end` / `round_end+run_end` / `none`（占位）。前端不读 |
+| `seq` | number | the run's **global** `MAX(e.seq)` (`SELECT MAX(e.seq) FROM run_events e WHERE e.run_id = r.id`, **not constrained by the `before` pagination window**; **not newly allocated**, does not occupy `chat_sessions.last_seq`) ⇒ its position lands at the **end** of that run's content, and rows outside the pagination window are counted too. ⚠ side effect: a run spanning several pages has a global max seq larger than any earlier page's `before` ⇒ **the synthesized item would replay on every page**, so the entry keeps only the one that `seq < before` puts in "this page" (`http.js#buildHistorySynthItems`, #502 audit M-6④; only the upper bound is clipped, not the lower bound) |
+| `run_id` | string | the run it belongs to |
+| `type` | string | fixed `partial_output` (**a synthesized type, this row cannot be found in the `run_events` table** —— the table only has the real rows like `round_end` / `run_end`) |
+| `payload.text` | string | source 1 concatenated in `seq` ascending order + source 2 appended; dirty values (`final_text` / `partial_text` not a string) are skipped whole, not concatenated into `[object Object]` |
+| `payload.chunks` | number | **the number of completed rounds concatenated into the body** (= the number of `round_end` rows in source 1, **not** counting that half-round). ⚠ the convention changed in form M: before #502 it was "the number of fragment rows concatenated in", and once fragments are no longer persisted that number has no source |
+| `payload.truncated` | boolean | **the two sources OR'd together, true if either side is true** (#513 item 3 changed it from "only the projection itself clamps length" to both paths): ① this endpoint after aggregation exceeds `PARTIAL_PROJECTION_TEXT_CAP = 65,536` (has always existed); ② the `run_end.partial_text` in the DB **itself is already clamped** (`run_end.payload.partial_truncated`, see that additive-keys table below). Not taking ② is calling a body that the buffer clamped to 16,384 "complete" (**a false report**, not an under-report). **the `…(truncated)` text is NOT stuffed into the payload**, the truncation mark is emitted by the frontend —— deliberately different from §4.4's "size guard": the synthesized item must give the frontend a decidable boolean |
+| `payload.placeholder` | boolean | only present on a placeholder item (recognizes only the literal `true`); **this is the single landing point of the #278 no-blank red line after form M** |
+| `payload.source` | string | for manual troubleshooting: `round_end` / `run_end` / `round_end+run_end` / `none` (placeholder). The frontend does not read it |
 
-**写入侧那三个 additive 键（`run_events` 里 `type='run_end'` 的 `payload`，`internal.js#runEndPartialKeys`）**
-—— 与合成 `run_end` 的**同一条 INSERT** 落库（六个终态点共用一个 helper），**不开新事件行、不加 DDL**：
+**the three additive keys on the write side (the `payload` of `type='run_end'` in `run_events`, `internal.js#runEndPartialKeys`)**
+—— persisted in **the same INSERT** as the synthesized `run_end` (one helper shared by the six terminal-state points), **no new event row, no new DDL**:
 
-| 键 | 类型 | 口径 |
+| Key | Type | Convention |
 |---|---|---|
-| `partial_text` | string | 被停住那半轮的正文，取自进程内缓冲**当前那一轮**的正文槽（`round_end` 落库成功后那一轮的槽已被 `closeRound` 关掉 ⇒ 这里**不会**重复已完成轮次，#502 审计第 2 条）。**只在零助手锚点时写**；缓冲里没有这个 run、或正文为空 ⇒ **三个键一个都不写**（也不写空键）。第三种「不写」的情形（#545）：那一槽是**被逐出后重建的尾巴**（快照 `tailOnly === true`，从中间起笔、开头永久丢了）⇒ 也**三个键一个都不写**，宁缺毋伪（口径见 §5.1 那条「已接受损失」） |
-| `partial_round` | number | 那段正文所属的轮号（缓冲槽里的 `round`；拿不到数就是 `0`） |
-| `partial_truncated` | boolean | **#513 新增的键**：正文槽**自己**被缓冲上限 `textCap = 16,384` 夹过尾就是 `true`。取的是快照的 `textTruncated`（实现注记见下）。读侧**只认真字面量 `true`**：缺键（#513 之前落的 `run_end` 行本来就不可能有这个键）与脏值都当「没截」，不拿脏值谎报 |
+| `partial_text` | string | the body of that stopped half-round, taken from the **current round's** body slot of the in-process buffer (once a `round_end` persists successfully that round's slot has been closed by `closeRound` ⇒ this **does not** duplicate completed rounds, #502 audit item 2). **written only when there are zero assistant anchors**; if the buffer has no such run, or the body is empty ⇒ **not one of the three keys is written** (nor an empty key). A third "do not write" case (#545): that slot is **the tail rebuilt after eviction** (snapshot `tailOnly === true`, starting mid-way, the head permanently lost) ⇒ **also not one of the three keys is written**, preferring omission to falsity (the convention, see that "already-accepted loss" line in §5.1) |
+| `partial_round` | number | the round number that body belongs to (the `round` in the buffer slot; `0` if the number cannot be obtained) |
+| `partial_truncated` | boolean | **a key added in #513**: `true` if the body slot **itself** had its tail clamped by the buffer cap `textCap = 16,384`. It takes the snapshot's `textTruncated` (see the implementation note below). The read side **recognizes only the literal `true`**: a missing key (the `run_end` rows persisted before #513 could not have had this key) and a dirty value are both treated as "not truncated", not falsely reported with a dirty value |
 
 > **实现注记（#513 审计第 3 条：为什么不用 `snap.truncated`）**：缓冲快照里那个 `truncated`
 > （`run-partial-buffer.js` 的 `truncatedByCap`）是正文与**推理两路共用**的观测位——`reasoning` 累加超上限
