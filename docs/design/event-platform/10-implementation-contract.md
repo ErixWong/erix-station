@@ -254,17 +254,17 @@ Use `portal/test/pg-fixture.js` to bring up an isolated database + **inject a st
 
 ---
 
-## 6. W4 拆分（工作量重估）
+## 6. Splitting W4 (workload re-estimate)
 
-审计判定 W4 超出一次派单的安全范围（文件系统快照 + 执行器隔离 + 异步生命周期三块高风险）。
-拆成两张：
+The audit judged W4 to be beyond the safe scope of a single dispatch (three high-risk blocks: filesystem snapshot + executor isolation + asynchronous lifecycle).
+Split into two tickets:
 
-| 新单 | 内容 | 判据 |
+| New ticket | Content | Criterion |
 |---|---|---|
-| **W4a 只读隔离** | 只读工具装配（不给 `shell` / 不给 `note`，两处装配点同口径） | 单测：给回 `shell` 时只读用例必须红 |
-| **W4b 判决与生命周期** | 事实采集、工作包打包、首行解析、fail closed、回灌、`until` 竞争 | e2e：§5 的五条断言 |
+| **W4a read-only isolation** | read-only tool assembly (no `shell` / no `note`, the same rule at both assembly points) | unit test: when `shell` is handed back, the read-only case must be red |
+| **W4b verdict and lifecycle** | fact collection, work-package packaging, first-line parsing, fail closed, feed-back, the `until` race | e2e: the five assertions of §5 |
 
-⚠ **#690（不做快照）**：原 W4a 的「worktree 建/清 + 脏文件搬运 + 内容级一致性校验 + 预算 + 孤儿清扫」已整体砍掉——审查 run 直接读原会话的**活目录**（`~/projects/<项目名>`，理由见 `08` §5.1），W4b 不再依赖快照产物（`snapshot_id` / worktree 路径）。`macro_runs.worktree_path` / `snapshot_id` 两列保留为历史遗留、不再写入；只读面（`RUN_REVIEW_ONLY` 链路）与快照无关，继续保留。
+⚠ **#690 (no snapshot)**: the old W4a's "worktree create/clean + dirty-file moving + content-level consistency check + budget + orphan sweep" has been cut as a whole —— the review run reads the original session's **live directory** directly (`~/projects/<project-name>`, reason in `08` §5.1), and W4b no longer depends on any snapshot artifact (`snapshot_id` / worktree path). The two columns `macro_runs.worktree_path` / `snapshot_id` are kept as historical leftovers and are never written again; the read-only surface (the `RUN_REVIEW_ONLY` chain) is unrelated to snapshots and stays.
 
 ---
 
