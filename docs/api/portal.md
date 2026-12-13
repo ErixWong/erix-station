@@ -6062,7 +6062,7 @@ the four agentd forwards, the four portal-side routes and four storage functions
 `204` semantics, the 0034 note about terminal runs reading empty) is kept in git history as history and **is no longer a live contract**.
 
 **Same-named things that still stand** (do not delete them along with the endpoints): the error code `checkpoint_failed` is still a historical value
-inside the **retryable code domain** (retry decisions for old archives must read it; `runner/lib/termination.js` states the reason); the
+inside the **retryable code domain** (retry decisions for old archives must read it; `runner/lib/termination.js` states the reason); the `persistence_error.phase`
 `checkpoint_before_tool` / `checkpoint_after_tool` phases must still be displayable in old events and old terminal states;
 the `checkpoint` event type in the event stream, and the always-0 `deterministic.errors.checkpoint` in run state, are unrelated to this table.
 
