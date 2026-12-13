@@ -11,6 +11,7 @@
 //      数值字段（port / 三档超时）**不在前端做业务校验**：空/非整数一律发 `null`（= 用服务端默认值），
 //      非法值由服务端回 `400 validation_failed` + `details.field`，页面按字段标红。
 import type { ApiError } from '../api';
+import { ownValue } from './ownValue';
 
 /** 端点路径（唯一拼法，视图与 store 共用）。 */
 export const MAIL_SETTINGS_PATH = '/api/admin/mail/settings';
@@ -197,7 +198,9 @@ const FIELD_KEYS: Readonly<Record<string, MailFieldKey>> = {
  */
 export function mailFieldKey(field: unknown): MailFieldKey | null {
   if (typeof field !== 'string') return null;
-  return FIELD_KEYS[field] ?? null;
+  // `field` 是服务端 `error.details.field` 原文 ⇒ 只认自有属性（见 `lib/ownValue.ts#ownValue`）：
+  // 旧写法 `FIELD_KEYS['constructor']` 拿到的是继承来的**函数**（真值）⇒ `?? null` 的兜底永不触发。
+  return ownValue<MailFieldKey | null>(FIELD_KEYS, field, null);
 }
 
 /**

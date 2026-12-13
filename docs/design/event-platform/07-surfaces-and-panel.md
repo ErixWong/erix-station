@@ -1,33 +1,35 @@
-# 07 · 界面：管理台 / 用户面 / 后台执行 / 流水面板
+# 07 · Surfaces: Admin Console / User Surface / Background Execution / Run Panel
 
-> 状态：可研（2026-11-08，2026-11-15 更新分期）。上游：[03](03-macro-model-and-catalog.md) 宏五格、
-> [05](05-first-macros.md) 第一版**四条**、[06](06-execution-and-recovery.md) 回灌。
-> 决策者口径（2026-11-08）：「admin console 里的模板定义」「用户界面只需要给个下拉菜单，
-> 选择一个然后 assign 到当前会话」「设置好了这个应该是在后台跑的」。
+> **Language:** English · [简体中文](07-surfaces-and-panel.zh.md)
+
+> Status: feasibility (2026-11-08, phasing updated 2026-11-15). Upstream: [03](03-macro-model-and-catalog.md) the five macro cells,
+> [05](05-first-macros.md) the first version's **four macros**, [06](06-execution-and-recovery.md) feeding results back.
+> The decision-maker's own words (2026-11-08): "defining the template in the admin console", "the user interface only needs a dropdown,
+> pick one and assign it to the current session", "once this is set up it should be running in the background".
 
 ---
 
-## 1. 先拆一个词：「模板」其实是三层
+## 1. First split one word: "template" is really three layers
 
-不拆开，管理台和用户面会各说各话。
+If it is not split, the admin console and the user surface will talk past each other.
 
-| 层 | 是什么 | 谁定 | 能不能写逻辑 |
+| Layer | What it is | Who defines it | Can it carry logic |
 |---|---|---|---|
-| **模板类型**（kind） | 代码里注册的几种行为骨架：`run-notify` / `run-silence-alert` / **`run-review`** / `scheduled-task`（第一版）· `run-recover`（**后续候选**） | **开发者** | 是（但只有开发者） |
-| **模板实例**（template） | 管理台建的一条：`kind` + 参数 + 名字 + 可见范围 | **管理员** | ❌ 只填参数 |
-| **订阅**（assignment） | 用户把某个模板实例挂到某个会话 | **用户** | ❌ 只有开/关 |
+| **Template kind** (kind) | The handful of behaviour skeletons registered in code: `run-notify` / `run-silence-alert` / **`run-review`** / `scheduled-task` (first version) · `run-recover` (**later candidate**) | **Developer** | Yes (but only the developer) |
+| **Template instance** (template) | One entry created in the admin console: `kind` + parameters + name + visibility scope | **Admin** | ❌ fills in parameters only |
+| **Assignment** (assignment) | A user attaches one template instance to one session | **User** | ❌ on/off only |
 
-用户说的「管理台里的模板定义」= **第二层**；「下拉菜单 assign 到当前会话」= **第三层**。
+What the user calls "defining the template in the admin console" = **the second layer**; "a dropdown, pick one, assign it to the current session" = **the third layer**.
 
-⚠ **第一层不能开放给管理员**。理由不是保守，是 [06](03-macro-model-and-catalog.md) §5 那条：
-判据要能被**变异测试**、被 review、被 diff。放进 DB 编辑就等于把判据变成数据，而数据不能被测试
-—— 站内 #331「配了没人读」正是这一族的尸体。
+⚠ **The first layer cannot be opened up to admins**. The reason is not conservatism, it is the one in [06](03-macro-model-and-catalog.md) §5:
+the criterion has to be **mutation-testable**, reviewable, diffable. Moving it into the DB to edit turns the criterion into data, and data cannot be tested
+—— in-site #331 "configured but nobody reads it" is exactly a corpse of this family.
 
 ---
 
-## 2. 管理台：模板**实例化**，不是编辑器
+## 2. Admin console: template **instantiation**, not an editor
 
-### 2.1 界面长什么样
+### 2.1 What the screen looks like
 
 ```
 ┌ 模板 ─────────────────────────────────────────────────────────┐
@@ -42,63 +44,63 @@
 └────────────────────────────────────────────────────────────────┘
 ```
 
-**没有连线画布、没有条件分支、没有表达式输入框。** 点「新建模板」是选一个 kind，
-然后按那个 kind 的 schema 出 3–5 个字段。
+**No connection canvas, no conditional branching, no expression input box.** Clicking "new template" picks one kind,
+then that kind's schema renders 3–5 fields.
 
-### 2.2 每个 kind 的字段（= [10](05-first-macros.md) 的宏五格，只暴露该暴露的）
+### 2.2 Fields per kind (= the five macro cells in [10](05-first-macros.md), exposing only what should be exposed)
 
-| kind | 管理员要填的 | 写死在代码里（不可改） |
+| kind | What the admin fills in | Hardcoded in code (cannot change) |
 |---|---|---|
-| `run-notify` | 名字 · `states` 多选 · `channel` | `anchor_type=用户`、动作 = 站内通知 |
-| `run-review` | 名字 · `review_depth`(0/1) · `on_fail`(回灌/仅通知) · `max_rounds` | 审查者工具面、判据三条、证据包 |
-| `run-recover` | 名字 · `max_attempts` · `notify_channel` | 分诊表（[11](06-execution-and-recovery.md) §12.1）、哪些 reason 才起 agent |
-| `scheduled-task` | 名字 · `at` · `cwd` · `task` · `maxRounds` | 状态型 tick 语义、jitter、失败必通知 |
+| `run-notify` | name · `states` multi-select · `channel` | `anchor_type=user`, action = in-site notification |
+| `run-review` | name · `review_depth`(0/1) · `on_fail`(feed back / notify only) · `max_rounds` | the reviewer's tool surface, the three criteria, the evidence bundle |
+| `run-recover` | name · `max_attempts` · `notify_channel` | the triage table ([11](06-execution-and-recovery.md) §12.1), which reasons may start an agent |
+| `scheduled-task` | name · `at` · `cwd` · `task` · `maxRounds` | state-style tick semantics, jitter, failure must notify |
 
-⚠ **`run-review` / `run-recover` 的分诊表不可配置**：它决定「哪些失败该起 agent」。
-让管理员改它 = 允许把 timeout 配成「起 agent 分析」，那是 [11](06-execution-and-recovery.md) §12.1 明令禁止的白烧钱。
+⚠ **The triage table of `run-review` / `run-recover` is not configurable**: it decides "which failures should start an agent".
+Letting an admin change it = allowing timeout to be configured as "start an agent to analyse", which is the explicitly forbidden money burn in [11](06-execution-and-recovery.md) §12.1.
 
-### 2.3 模板实例的字段
+### 2.3 Fields of a template instance
 
-| 字段 | 说明 |
+| Field | Notes |
 |---|---|
-| `id` | 平台生成 |
-| `kind` | 四选一，**建完不可改** |
-| `name` | 用户下拉里看到的字（≤ 40） |
-| `params` | 该 kind 的参数字典（§2.2） |
+| `id` | generated by the platform |
+| `kind` | one of four, **cannot be changed after creation** |
+| `name` | the text users see in the dropdown (≤ 40) |
+| `params` | the parameter dictionary of that kind (§2.2) |
 | `audience` | `all` / `admin` |
-| `enabled` | 全局开关（关掉 ⇒ 所有订阅一起失效） |
-| `scope` | `session` / `user`（见 §3.2） |
-| `created_by` / `created_at` | 审计 |
-| `deleted_at` | 软删时间戳（null = 未删） |
+| `enabled` | global switch (off ⇒ every assignment dies with it) |
+| `scope` | `session` / `user` (see §3.2) |
+| `created_by` / `created_at` | audit |
+| `deleted_at` | soft-delete timestamp (null = not deleted) |
 
-⚠ **`scope` 在建的时候就定死**：`scheduled-task` 只能是 `user`，其余只能是 `session`。
-不允许「一个模板既能挂会话又能挂用户」—— 那会让「它到底在盯什么」变成运行时才知道的事。
+⚠ **`scope` is nailed down at creation time**: `scheduled-task` can only be `user`, everything else can only be `session`.
+"one template that can hang off both a session and a user" is not allowed —— that would turn "what is it actually watching" into something only knowable at runtime.
 
-#### 删除规则：**没有数据冲突就硬删，有就软删**（2026-11-15 定）
+#### Deletion rule: **hard delete when there is no data conflict, soft delete when there is** (decided 2026-11-15)
 
-判据一句话：**有没有别的行指着它。** 指着它的数据有三处：
+The criterion in one sentence: **whether any other row points at it.** Three places point at it:
 
-| # | 引用方 | 怎么指 |
+| # | Referrer | How it points |
 |---|---|---|
-| 1 | `macro_assignments` | `template_id`（FK） |
-| 2 | `macro_runs` | 经 `assignment_id` 间接指 |
-| 3 | `notifications` | 经 `macro_run_id` → `assignment_id` 间接指 |
+| 1 | `macro_assignments` | `template_id` (FK) |
+| 2 | `macro_runs` | indirectly, via `assignment_id` |
+| 3 | `notifications` | indirectly, via `macro_run_id` → `assignment_id` |
 
-⇒ 规则：
+⇒ The rule:
 
-| 情形 | 动作 |
+| Case | Action |
 |---|---|
-| 1、2、3 **都不存在** | **物理删**（干干净净，不留 `deleted_at`） |
-| 有 1 但 2、3 都没有 | **物理删**，订阅一起删（级联；先确认一次） |
-| **2 或 3 存在** | **只能软删**（`deleted_at`）：列表默认不显示，执行历史仍能 JOIN 到名字 |
+| 1, 2, 3 **all absent** | **physical delete** (clean, no `deleted_at` left behind) |
+| 1 exists but neither 2 nor 3 | **physical delete**, the assignments go with it (cascade; confirm once first) |
+| **2 or 3 exists** | **soft delete only** (`deleted_at`): hidden from the default list, the run history can still JOIN to the name |
 
-⚠ **为什么有 `macro_runs` 就不能硬删**：[09](09-observability.md) §6 是
-`macro_runs JOIN assignments JOIN templates`。物理删模板 ⇒ 历史行整批消失或丢失名字，
-**执行历史不可靠** —— 而那正是这套设计唯一的验证面。
+⚠ **Why a hard delete is impossible once `macro_runs` exist**: [09](09-observability.md) §6 is
+`macro_runs JOIN assignments JOIN templates`. Physically deleting a template ⇒ whole batches of history rows disappear or lose their names,
+**the run history becomes untrustworthy** —— and that is the one verification surface this design has.
 
-⚠ **查询口径**：执行历史用 `LEFT JOIN macro_templates`，软删模板显示成 `名称（已删除）`。
+⚠ **Query shape**: the run history uses `LEFT JOIN macro_templates`; a soft-deleted template is shown as `名称（已删除）` —— the zh UI label meaning "name, deleted"; emitted by templateLabel at portal/frontend/src/views/AdminMacroRunsView.vue:140 from the locale key admin.macroRuns.deletedSuffix, portal/frontend/src/i18n/locales/zh-CN.ts:1305, and the en locale renders the same key as a space followed by "deleted".
 
-⚠ **UI 上要说清**：两个按钮不是"删除/软删除"，是**一个按钮 + 两句话**：
+⚠ **The UI has to say it clearly**: not two buttons "delete / soft-delete", but **one button + two sentences**:
 
 ```
 [删除]
@@ -106,64 +108,64 @@
   这个模板有 12 次执行记录 → 删除后记录仍保留，但模板会标记为「已删除」。
 ```
 
-### 2.4 `audience` 只有两档，理由同 [10](05-first-macros.md) §4.3 的枚举纪律
+### 2.4 `audience` has exactly two levels, for the same reason as the enum discipline in [10](05-first-macros.md) §4.3
 
-- `all`：所有用户都能在自己的会话里看到并 assign
-- `admin`：只有管理员能 assign（运维型，如「号池审计」）
+- `all`: every user can see it in their own session and assign it
+- `admin`: only admins may assign it, operations-shaped, e.g. "account-pool audit"
 
-⚠ 不做「指定某几个用户」—— 那是权限系统，第一版不该长出来。
+⚠ No "pick these few specific users" —— that is a permissions system, which the first version should not grow.
 
 ---
 
-## 3. 用户面：会话头部一个下拉
+## 3. User surface: one dropdown in the session header
 
-### 3.1 位置：chip 与下拉**职责分开**
+### 3.1 Position: the chip and the dropdown have **separate duties**
 
-**会话头部**（标题右边），不是输入框旁边。理由：
+**The session header** (right of the title), not beside the input box. Reasons:
 
-- 输入框旁边是「发消息」的语义区，模板是「这个会话的长期设置」，放一起会让人以为发一次就生效一次
-- 会话头部已经有标题、模型、git 灯这些「会话级设置」，同族
+- Beside the input box is the "send a message" semantic area; a template is "a long-term setting of this session"; putting them together makes people think one send triggers one run
+- The session header already carries title, model and the git light, i.e. "session-level settings"; same family
 
-⚠ **一次点击只能做一件事**（初稿没写清，会把两个功能叠在同一个 chip 上）：
+⚠ **One click may do exactly one thing** (the first draft did not state this; it would stack two functions on the same chip):
 
-| 元素 | 点击后 |
+| Element | After the click |
 |---|---|
-| `自动化 · 2 启用` chip | 打开**流水抽屉**（[13](07-surfaces-and-panel.md)） |
-| 抽屉内的 `[配置 ▾]` | 打开**模板下拉**（assign / 取消） |
-| 抽屉内每条的 `[›]` | 展开该条详情 |
+| `Automations · 2 enabled` chip | opens the **run drawer** ([13](07-surfaces-and-panel.md)) |
+| `[Config ▾]` inside the drawer | opens the **template dropdown** (assign / unassign) |
+| the `[›]` of each row inside the drawer | expands that row's detail |
 
-**为什么 chip 不直接开下拉**：流水才是用户想验证的东西（“它到底跑了没有”）；
-配置是低频动作，放进抽屉里作为二级入口就够。
+**Why the chip does not open the dropdown directly**: the run stream is what the user wants to verify ("did it actually run");
+configuring is a low-frequency action; a second-level entry inside the drawer is enough.
 
-⚠ **入口不放左栏底部**：`SidebarPanel.vue:401` 的底部栈只有 `max-h-[50vh]` 一个滚动区，
-且已被「监听段 + 目录树」占满，再塞一个入口会挤掉工作区导航。
+⚠ **The entry does not go at the bottom of the left column**: the bottom stack at `SidebarPanel.vue:401` has exactly one scroll area, `max-h-[50vh]`,
+and it is already filled by the watch section + the directory tree; squeezing in one more entry would push out the workspace navigation.
 
-### 3.2 ⚠ 只列**会话级**模板
+### 3.2 ⚠ List **session-level** templates only
 
-| scope | 例子 | 在哪 assign |
+| scope | Example | Where it gets assigned |
 |---|---|---|
-| `session` | 终态通知、静默告警、**完成审查**（第一版）；失败恢复（后续候选） | **会话右上角「值守」** |
-| `user` | 每日 9 点定时任务（第一版，管理员代配） | **不在会话里** —— 它是用户级设置 |
+| `session` | terminal-state notification, silence alert, **completion review** (first version); failure recovery (later candidate) | **the "watch" control at the top-right of the session** |
+| `user` | the daily 9 o'clock scheduled task (first version, an admin configures it on the user's behalf) | **not inside a session** —— it is a user-level setting |
 
-⚠ **分期（2026-11-15 定）**：[05](05-first-macros.md) 第一版是 **M1 / M8 / M9 / M7 四条**，
-其中 **M9 = 完成审查**已从「后续候选」升入第一版（见 [08](08-watch-and-review.md) §9）；
-**只剩 `run-recover`（失败恢复）是后续候选**。
+⚠ **Phasing (decided 2026-11-15)**: the first version in [05](05-first-macros.md) is **the four M1 / M8 / M9 / M7**,
+and **M9 = completion review** has been promoted from "later candidate" into the first version (see [08](08-watch-and-review.md) §9);
+**only `run-recover` (failure recovery) is left as a later candidate**.
 
-⚠ **分期必须显式写出来**（评审 blocker）：本节前面的模板类型与下拉示例把多条 kind 列在一起，
-容易被读成「第一版都有」。现按上表分开标：**审查进第一版，恢复留后续**。
+⚠ **The phasing has to be written out explicitly** (review blocker): the template kinds and the dropdown examples earlier in this section list several kinds side by side,
+so it is easy to read as "the first version has them all". They are now marked separately per the table above: **review is in the first version, recovery stays later**.
 
-「assign 到当前会话」这句话天然只对 `session` scope 成立。定时任务不属于任何会话
-（[08](06-execution-and-recovery.md)：它起自己的宏会话）。
+The sentence "assign it to the current session" only ever holds for `session` scope. A scheduled task belongs to no session
+([08](06-execution-and-recovery.md): it starts its own macro session).
 
-⇒ **已定（2026-11-08，经独立评审后从“建议”升级为结论）**：
-**用户面只做 `session` scope 的下拉；`user` scope 的由管理员在管理台直接指定给某个用户。**
-这样用户面就真的是「一个下拉」，不需要第二个设置页。
+⇒ **Decided (2026-11-08, upgraded from a "suggestion" to a conclusion after independent review)**:
+**the user surface only offers the `session` scope dropdown; `user` scope entries are assigned by an admin, in the admin console, directly to a given user.**
+That way the user surface really is "one dropdown", and no second settings page is needed.
 
-⚠ **`user` scope 的流水不在用户面显示**（[13](07-surfaces-and-panel.md) §19.1）。
-它自己起宏会话，结果在侧栏会话列表里可见 —— 不需要第二个流水面板。
-初稿在 [13](07-surfaces-and-panel.md) §19 把这条列为“待定”，与本节的“已定”冲突，已统一。
+⚠ **`user` scope runs are not shown in the user surface** ([13](07-surfaces-and-panel.md) §19.1).
+It starts its own macro session and its results are visible in the sidebar session list —— no second run panel is needed.
+The first draft listed this as "undecided" in [13](07-surfaces-and-panel.md) §19, which clashed with this section's "decided"; they are now unified.
 
-### 3.3 交互：选中即生效，不插消息流
+### 3.3 Interaction: selecting takes effect immediately, nothing is inserted into the message stream
 
 ```
 ┌ 完成审查 ▾ ┐
@@ -173,37 +175,37 @@
 └──────────────────────────────────────────────────────┘
 ```
 
-- 打勾即写库、即生效，**没有「保存」按钮**
-- **不往消息流里插任何东西** —— 消息流是「发生过什么」，配置变更不是
-- 已启用的模板在会话头部显示成一个 chip，点开可以取消
+- Ticking writes to the DB and takes effect at once, **there is no "save" button**
+- **nothing at all is inserted into the message stream** —— the message stream is "what happened"; a configuration change is not
+- an enabled template shows up in the session header as one chip; opening it lets you cancel it
 
-⚠ **为什么不做成「发一条消息就触发一次」**：那会把宏降级成 prompt 模板，
-而它真正要的是「这个会话之后每次 run 结束都跑一遍」。两者的生命周期差一个数量级。
+⚠ **Why not "send one message, trigger one run"**: that would downgrade the macro into a prompt template,
+while what it actually wants is "run once after every future run of this session". The two lifecycles differ by an order of magnitude.
 
-### 3.4 取消
+### 3.4 Cancelling
 
-点 chip 上的 ×，或在下拉里取消勾选。已触发的历史**不回滚**（它们已经发生了）。
+Click the × on the chip, or untick it in the dropdown. History that already triggered **is not rolled back** (it already happened).
 
 ---
 
-## 4. 后台：执行器在 portal 进程里，与浏览器无关
+## 4. Background: the executor lives in the portal process, independent of the browser
 
-### 4.1 为什么必须与浏览器无关
+### 4.1 Why it must be independent of the browser
 
-站内已有先例：[08](06-execution-and-recovery.md) 的队列**落在 DB**（`queued_inputs`），
-因为 pi 那种「内存队列 + 浏览器回调」的形态，关页面就等于队列蒸发。
+The site already has a precedent: the queue in [08](06-execution-and-recovery.md) **lands in the DB** (`queued_inputs`),
+because the pi shape of "in-memory queue + browser callback" means that closing the page evaporates the queue.
 
-⇒ 模板订阅落 DB，执行器在 portal 进程内：
+⇒ template assignments land in the DB, and the executor runs inside the portal process:
 
-| 事件 | 浏览器 | 后台 |
+| Event | Browser | Background |
 |---|---|---|
-| 用户 assign | 发一次 `PUT` | 写 DB |
-| 用户关页面 | —— | **继续跑** |
-| 用户换设备 | —— | 继续跑 |
-| portal 重启 | —— | 从 DB 恢复（订阅是状态，不是内存） |
-| 触发条件命中 | 不需要在线 | 执行动作 |
+| user assigns | sends one `PUT` | writes to the DB |
+| user closes the page | —— | **keeps running** |
+| user switches device | —— | keeps running |
+| portal restarts | —— | restored from the DB (assignments are state, not memory) |
+| trigger condition hits | need not be online | performs the action |
 
-### 4.2 触发链
+### 4.2 Trigger chain
 
 ```
 ① 边沿（E1）：run 终态写入 → 同一事务/紧随其后 → 查该会话启用的 session 模板
@@ -211,82 +213,82 @@
 ② 状态（评估循环）：每 N 秒 → 静默告警、定时任务
 ```
 
-⚠ **① 必须挂在「终态已 COMMIT」之后**：终态事务里做外部动作会把事务拉长，
-且失败会连带回滚终态（站内 `drainQueueAfterRun` 就是这个形状，照抄）。
+⚠ **① must hang off "the terminal state has COMMITted"**: doing external work inside the terminal-state transaction stretches the transaction,
+and a failure would roll the terminal state back along with it (in-site `drainQueueAfterRun` has exactly this shape; copy it).
 
-### 4.3 与容器并发的关系（`capacity=2`）
+### 4.3 Relation to container concurrency (`capacity=2`)
 
-回灌会起新 run，而**同会话只允许一个活跃 run**（会话级约束）⇒ 它排在人后面。这是**对的**：人优先于机器人。
-⚠ **不是靠容器 `capacity` 保证的**：`capacity=2` 只说明容器能同时跑两个 run，
-不保证谁先谁后；人优先必须由会话级互斥 + 调度规则落实（见 [08](08-watch-and-review.md) §11.1）。
-但如果用户连续发消息，回灌会一直被挤 ⇒ 需要有「最多等多久就放弃并通知」的上限
-（否则就是 [11](06-execution-and-recovery.md) §11.4 那个 `deferred` 的无限变体）。
+Feeding back starts a new run, and **only one active run per session is allowed** (a session-level constraint) ⇒ it lines up behind the human. That is **correct**: the human outranks the bot.
+⚠ **This is not guaranteed by the container `capacity`**: `capacity=2` only says the container can run two runs at the same time,
+it does not guarantee who goes first; human priority has to be enforced by session-level exclusion + scheduling rules (see [08](08-watch-and-review.md) §11.1).
+but if the user keeps sending messages, the feed-back keeps getting squeezed ⇒ there must be a cap on "wait at most this long, then give up and notify"
+otherwise it is the unbounded variant of that `deferred` in [11](06-execution-and-recovery.md) §11.4.
 
 ---
 
-## 5. 可见面（不能省）
+## 5. The visible surface (not optional)
 
-「后台跑」的反面是「用户看不见它在跑」。没有可见面，「跑了但没触发」和「根本没跑」长得一模一样
-—— 站内 #331 死光纤、#371 事件承接面都是这个死法。
+The opposite of "running in the background" is "the user cannot see it running". Without a visible surface, "it ran but never triggered" and "it never ran at all" look exactly alike
+—— in-site #331 dead fibre and #371 event receiving surface both died that way.
 
-### 5.1 会话头部：已启用 N 个
+### 5.1 Session header: N enabled
 
-一行 chip：`⚙ 2 个模板`。点开是列表 + 每个的「上次触发时间 / 上次判决 / 下次预计」。
+One chip line: `⚙ 2 templates`. Opening it gives a list plus, for each, "last triggered at / last verdict / next expected".
 
-### 5.2 每次触发：消息流里一条分隔条
+### 5.2 Every trigger: one separator bar in the message stream
 
 ```
 ──────── 宏：完成审查 · 整改（3 条未竟事宜）→ 已回灌 ────────
 ```
 
-- 复用现有 `.roundsep` 分隔条（[#236]），不新增 UI 结构
-- 判决用词以 [08](08-watch-and-review.md) §6.1 的映射表为**唯一来源**：
-  `通过` / `整改` / `未证实有改动` / `需人工` / `未判`（平台状态）。
-  旧稿里的「未通过」「未达成」已全部替换；若在别处见到，按本表纠正。
-- 点开能看到证据（审查报告、finding 列表）
+- reuses the existing `.roundsep` separator bar ([#236]), no new UI structure is added
+- the verdict wording treats the mapping table in [08](08-watch-and-review.md) §6.1 as its **single source**:
+  `通过` / `整改` / `未证实有改动` / `需人工` / `未判` (platform status) —— these five zh UI labels are what the platform emits: keys verdict.pass / red / noop / human / unclassified in portal/frontend/src/i18n/locales/zh-CN.ts:2366-2370.
+  "not passed" and "not achieved" from the old draft have been replaced everywhere; if you see them elsewhere, correct them to this table.
+- opening it shows the evidence (the review report, the finding list)
 
-### 5.3 「为什么没触发」
+### 5.3 "Why did it not trigger"
 
-模板卡片上必须能回答这四问：
+The template card must be able to answer these four questions:
 
-| 问题 | 数据 |
+| Question | Data |
 |---|---|
-| 它看过吗 | `last_evaluated_at` |
-| 谓词命中了吗 | `last_state` |
-| 命中了为什么没动 | `skipped_reason`（预算 / 静默时段 / 人在场 / `deferred` 超时） |
-| 动了结果如何 | `last_verdict` + 链接 |
+| did it look | `last_evaluated_at` |
+| did the predicate hit | `last_state` |
+| it hit, why nothing happened | `skipped_reason` (budget / quiet period / human present / `deferred` timeout) |
+| it acted, what came of it | `last_verdict` + link |
 
-⚠ **`skipped_reason` 是这一格的全部价值**。站内反复出现的「配置了但没有消费者」
-在界面上表现为「开关是开的、什么都没发生」—— 只有 `skipped_reason` 能把它们分开。
+⚠ **`skipped_reason` is the whole value of this cell**. The recurring in-site case "configured but no consumer"
+shows up in the UI as "the switch is on and nothing happened" —— only `skipped_reason` can tell them apart.
 
 ---
 
-## 6. 权限与 API 落点
+## 6. Permissions and where the API lands
 
-### 6.1 端点（受 #450 边缘白名单约束）
+### 6.1 Endpoints (bound by the #450 edge allowlist)
 
-| 端点 | 谁 | 落在哪个 host |
+| Endpoint | Who | Which host it lands on |
 |---|---|---|
-| `GET/POST/PATCH /api/admin/macro-templates` | 管理员 | `admin.<域>:9443` |
-| `GET /api/macro-templates` | 用户（按 `audience` 过滤） | 用户面 |
-| `GET/PUT /api/sessions/:id/macro-assignments` | 会话属主 | 用户面 |
+| `GET/POST/PATCH /api/admin/macro-templates` | admin | `admin.<domain>:9443` |
+| `GET /api/macro-templates` | user (filtered by `audience`) | user surface |
+| `GET/PUT /api/sessions/:id/macro-assignments` | the session's owner | user surface |
 
-⚠ **用户面的端点不能放 `/api/admin/*`**：管理台入口只白名单 `①SPA ②/api/admin ③/api/auth + /api/me`，
-而用户入口**deny** `/api/admin/*`。把用户操作塞进 admin 路径 = 让用户去第二个 host 点开关。
+⚠ **User-surface endpoints must not live under `/api/admin/*`**: the admin entry allowlists only `①SPA ②/api/admin ③/api/auth + /api/me`,
+while the user entry **deny**s `/api/admin/*`. Stuffing user operations into an admin path = sending the user to a second host to flip a switch.
 
-### 6.2 属主校验
+### 6.2 Owner check
 
-`macro-assignments` 的读写必须走 `fetchSession(client, sessionId, userId)`
-—— 站内既有口径：不存在与不属于你**返回同一个 404**（不泄露存在性）。
+Reads and writes of `macro-assignments` must go through `fetchSession(client, sessionId, userId)`
+—— the existing in-site convention: "does not exist" and "not yours" **return the same 404** (existence is not leaked).
 
-### 6.3 第一版不做破坏性模板
+### 6.3 The first version ships no destructive template
 
-模板动作只允许「通知 / 起 run / 回灌」三类。**没有**「自动提交」「重建容器」「改证书」。
-理由：那些要么是 [10](05-first-macros.md) §5 的破坏性组合，要么是平台自愈。
+Template actions are limited to three kinds: "notify / start a run / feed back". There is **no** "auto-commit", "rebuild the container" or "swap the certificate".
+Reason: those are either the destructive combinations of [10](05-first-macros.md) §5, or platform self-healing.
 
 ---
 
-## 7. 数据形状（只写形状，不写 DDL）
+## 7. Data shape (shape only, no DDL)
 
 ```
 macro_templates
@@ -321,87 +323,87 @@ macro_assignments   id · template_id · user_id · session_id(nullable) · cwd(
                     until(nullable) · enabled · last_evaluated_at
 ```
 
-⚠ `macro_runs` 的 `UNIQUE` 是**幂等的唯一执行点**。没有它，
-状态型模板会每分钟发一次，回灌型模板会无限循环。
+⚠ The `UNIQUE` on `macro_runs` is **the single enforcement point of idempotency**. Without it,
+state-style templates would fire once a minute and feed-back templates would loop forever.
 
-### ⚠ `status` 与 `criterion` 必须是两列（2026-11-16 修，审计 blocker）
+### ⚠ `status` and `criterion` must be two separate columns (fixed 2026-11-16, audit blocker)
 
-初稿把两者合成一列 `state`，并用它做幂等键 —— **那是错的**：
+The first draft merged them into a single column `state` and used that as the idempotency key —— **that was wrong**:
 
-| | 用途 | 会变吗 |
+| | Purpose | Does it change |
 |---|---|---|
-| `status` | 生命周期（pending → running → done） | **会变** |
-| `criterion` | 哪条判据产生的这次触发 | 不变 |
+| `status` | lifecycle (pending → running → done) | **it changes** |
+| `criterion` | which criterion produced this trigger | it does not |
 
-把 `status` 放进唯一键 ⇒ 一条记录从 `pending` 走到 `done` 之后唯一键就变了
-⇒ **同一触发可以被再次 claim，幂等直接失效**。
+Putting `status` inside the unique key ⇒ once a row walks from `pending` to `done` the unique key has changed
+⇒ **the same trigger can be claimed again and idempotency fails outright**.
 
-⇒ 幂等键 = `(assignment_id, anchor, criterion, bucket)`，**不含 `status`**。
-`bucket` 的含义：状态型事件的分档/日期桶；M9 上是触发它的 run id。
+⇒ the idempotency key = `(assignment_id, anchor, criterion, bucket)`, **it does not contain `status`**.
+What `bucket` means: the bucket / date bucket of a state-style event; on M9 it is the id of the run that triggered it.
 
 ---
 
-## 8. 一个必须先定的分叉：模板是代码还是数据
+## 8. A fork that must be settled first: is a template code or data
 
-这是本节唯一需要决策者拍的东西，两种都自洽，但代价完全不同。
+This is the only thing in this section that needs a ruling from the decision-maker; both variants are self-consistent, but their costs are completely different.
 
-| | **A. 模板类型 = 代码常量**（本文默认） | **B. 模板 = 管理台可编辑数据** |
+| | **A. template kinds = code constants** (this document's default) | **B. templates = data editable in the admin console** |
 |---|---|---|
-| 管理员能做 | 选 kind + 填参数 + 起名 | 从零定义锚/状态/动作/判据 |
-| 判据能不能被测试 | ✅ 变异测试、review、diff | ❌ 数据不能被测试 |
-| 会不会腐烂 | 不会（跟着代码过 CI） | 会（#331 那一族） |
-| 灵活性 | 四种骨架 × 参数 | 无限 |
-| 风险 | 想做的事骨架里没有 ⇒ 要发版 | 管理员造出一个没人能审计的东西 |
+| What the admin can do | pick a kind + fill parameters + name it | define anchor / state / action / criterion from scratch |
+| Can the criterion be tested | ✅ mutation testing, review, diff | ❌ data cannot be tested |
+| Will it rot | no, it passes CI together with the code | yes, the #331 family |
+| Flexibility | four skeletons × parameters | unlimited |
+| Risk | the thing you want is not in any skeleton ⇒ you have to ship a release | the admin produces something nobody can audit |
 
-**我的建议是 A**，理由不是保守：`run-review` 的判据（三条机械可查）和 `run-recover` 的分诊表
-都是**已经踩过坑的结论**（[11](06-execution-and-recovery.md)），把它们变成可编辑数据
-等于把踩坑记录变成可覆盖的配置。
+**My recommendation is A**, and the reason is not conservatism: the `run-review` criteria (three mechanically checkable ones) and the `run-recover` triage table
+are both **conclusions bought by actually falling into the hole** ([11](06-execution-and-recovery.md)); turning them into editable data
+means turning the record of those stumbles into configuration that can be overwritten.
 
-⚠ 但 A 有一个真实代价：**管理员想要的骨架如果不存在，只能等发版**。
-缓解办法：kind 的注册表写成一个数组，加一种 kind 是加一个文件 + 一条用例，
-发版成本是「一个 PR」，不是「一次架构变更」。
-
----
-
-## 9. 待定
-
-1. **§8 的分叉**：A（代码常量）还是 B（可编辑）。
-2. 会话头下拉的位置与形态：chip + 下拉，还是塞进现有的某个菜单。
-3. `user` scope 的定时任务，第一版到底给不给用户自助 assign（本文建议不给，管理员代配）。
-4. ~~模板实例能不能被删除~~ → **已定**（§2.3 末：有 `macro_runs` 只能软删）。
-5. 审查者起的会话在侧栏怎么显示（[11](06-execution-and-recovery.md) §15 同一问题）。
-
+⚠ But A has one real cost: **if the skeleton an admin wants does not exist, all they can do is wait for a release**.
+Mitigation: keep the kind registry as an array, so adding a kind means one file + one test case,
+the release cost is "one PR", not "an architecture change".
 
 ---
 
-**第 2 部分 · 宏面板：trigger → action → result 一条线**
+## 9. Undecided
+
+1. **The fork in §8**: A (code constants) or B (editable data).
+2. The position and shape of the session-header dropdown: chip + dropdown, or tucked into some existing menu.
+3. Whether the first version lets users self-assign `user` scope scheduled tasks (this document suggests not, an admin configures it for them).
+4. ~~Can a template instance be deleted~~ → **decided** (end of §2.3: with `macro_runs` present, soft delete only).
+5. How a session started by the reviewer is displayed in the sidebar (the same question as [11](06-execution-and-recovery.md) §15).
+
 
 ---
 
-> 状态：可研（2026-11-08）。上游：[12](07-surfaces-and-panel.md) 三个面、[11](06-execution-and-recovery.md) 回灌、
-> [03](02-event-model-and-verdict.md) 判决枚举。
-> 决策者口径（2026-11-08）：「用户端需要一个 panel，显示 trigger 及 action 和 result」。
+**Part 2 · The macro panel: one line through trigger → action → result**
 
 ---
 
-## 10. 单位必须是「一次触发」，不是「一条配置」
+> Status: feasibility (2026-11-08). Upstream: [12](07-surfaces-and-panel.md) the three surfaces, [11](06-execution-and-recovery.md) feeding results back,
+> [03](02-event-model-and-verdict.md) the verdict enum.
+> The decision-maker's own words (2026-11-08): "the user side needs a panel that shows the trigger and the action and the result".
 
-| 视角 | 一行是什么 | 能回答 | 不能回答 |
+---
+
+## 10. The unit must be "one trigger", not "one configuration"
+
+| Perspective | what one row is | what it can answer | what it cannot answer |
 |---|---|---|---|
-| **配置列表** | 一条已启用的模板 | 开了没有、参数是什么 | 它到底跑过没有 |
-| **触发流水** | 一次 trigger → action → result | 什么时候为什么动了、动了什么、结果如何 | 现在开了哪些 |
+| **Configuration list** | one enabled template | whether it is switched on, what the parameters are | whether it ever actually ran |
+| **Trigger stream** | one trigger → action → result | when it moved and why, what it touched, what the result was | which ones are enabled right now |
 
-用户要的是**第二种**。第一种只能证明"我点了开关"，第二种才能证明"系统真的在替我干活"
-—— 而后者才是这个平台的全部价值（[README](README.md) §14 第 8 条：「把我自己从八千行仪式里赎出多少小时」）。
+What the user wants is **the second one**. The first can only prove "I flipped a switch"; only the second can prove "the system really is working on my behalf"
+—— and the latter is the entire value of this platform ([README](README.md) §14 item 8: "how many hours it buys me back out of eight thousand lines of ritual").
 
-⚠ **配置入口仍然要有**（[12](07-surfaces-and-panel.md) §3 的下拉），但它只是入口，不是证据。
-两个东西分开：**下拉改配置，面板看流水。**
+⚠ **The configuration entry still has to exist** (the dropdown in [12](07-surfaces-and-panel.md) §3), but it is only an entry, not evidence.
+Two separate things: **the dropdown changes the configuration, the panel reads the run stream.**
 
 ---
 
-## 11. 位置与形态：**覆盖式**抽屉，不是并排
+## 11. Position and shape: an **overlay** drawer, not side-by-side
 
-从会话头部的「自动化」chip 打开，形态**照抄** `DelegateChildDrawer.vue` 的现有实现：
+Opened from the "Automations" chip in the session header; the shape **copies verbatim** the existing implementation of `DelegateChildDrawer.vue`:
 
 ```
 DelegateChildDrawer.vue:217   <div class="fixed inset-0 z-50">
@@ -409,22 +411,22 @@ DelegateChildDrawer.vue:218     <div class="absolute inset-0 bg-black/40" @click
 DelegateChildDrawer.vue:225     class="absolute inset-y-0 right-0 w-full max-w-xl"
 ```
 
-⇒ 它是**全屏遮罩 + 右侧覆盖面板**（`max-w-xl` = 576px），**不是**「消息流变窄 + 右栏并排」。
+⇒ It is **a full-screen scrim + a right-side covering panel** (`max-w-xl` = 576px), **not** "the message stream narrows + a right column side by side".
 
-**本面板取 480–520px**（比 delegate 窄一档：宏流水没有子 run 的完整对话那么宽的需求）。
+**This panel takes 480–520px** (one notch narrower than delegate: the macro run stream has no need to be as wide as a sub-run's full conversation).
 
-⚠ **这一条是本文初稿的 blocker（已改）**：初稿写「形状照 delegate 抽屉」，却画了一个
-「左消息流 + 右面板」并排的线框 —— 两者布局后果完全不同（并排 ⇒ 消息流变窄；覆盖 ⇒ 消息流不变但被遮住）。
-**承诺必须只有一个。**
+⚠ **This item was a blocker in the first draft of this document (since changed)**: the draft wrote "the shape follows the delegate drawer", yet drew a
+"left message stream + right panel" side-by-side wireframe —— the two have completely different layout consequences (side by side ⇒ the message stream narrows; overlay ⇒ the message stream stays put but is covered).
+**There must be only one promise.**
 
-为什么用覆盖而不是并排：
+Why overlay rather than side-by-side:
 
-- **已有先例**：delegate 抽屉、`ModalShell` 都是遮罩层，站内没有「并排常驻面板」的范式
-- **没有证据证明「消息流与流水需同时可读」**：用户 90% 的时间在消息流里，
-  看流水时是「暂停读消息去查一件事」，不是「一边读一边查」
-- 并排会再拆一次已有工作区（`WorkbenchView.vue:324-336` 已经是「流 → 状态条 → 队列条 → 输入框」四段）
-- 侧栏底部堆叠区（`SidebarPanel.vue:401`）只有 `max-h-[50vh]` 一个滚动区，
-  且已被「监听段 + 目录树」占满 ⇒ **主入口不能放那里**
+- **There is precedent**: the delegate drawer and `ModalShell` are both scrim layers; the site has no "persistent side-by-side panel" paradigm
+- **Nothing proves that "the message stream and the run stream must be readable at the same time"**: users spend 90% of their time in the message stream,
+  and when they read the run stream they are "pausing the message stream to check one thing", not "reading and checking at once"
+- side-by-side would split the existing workbench all over again (`WorkbenchView.vue:324-336` is already four segments: "stream → status bar → queue bar → input box")
+- The stacked area at the bottom of the sidebar (`SidebarPanel.vue:401`) has a single scroll region, `max-h-[50vh]`,
+  and it is already filled by "the watch segment + the directory tree" ⇒ **the main entry cannot go there**
 
 ```
 ┌─ 消息流（被遮罩，关闭后位置不变）───────────────┐
@@ -445,9 +447,9 @@ DelegateChildDrawer.vue:225     class="absolute inset-y-0 right-0 w-full max-w-x
 
 ---
 
-## 12. 一条记录是什么
+## 12. What one record is
 
-**默认两行**（时间/锚/状态 + 动作与结果），附注**只在有值时出现**：
+**Two lines by default** (time / anchor / status + the action and its result); the annotation **appears only when it has a value**:
 
 ```
 12:03 · run 9f3a · judge_done              已完成
@@ -455,91 +457,91 @@ DelegateChildDrawer.vue:225     class="absolute inset-y-0 right-0 w-full max-w-x
 ↑82k ↓3.1k · 4m12s · 深度 0
 ```
 
-| 行 | 内容 | 从哪来 | 无值时 |
+| Line | content | where it comes from | when there is no value |
 |---|---|---|---|
-| trigger | 时间 + 锚 + 判据 | `macro_runs.anchor` / `criterion` / `started_at` | 必填 |
-| action | 做了什么（通知 / 起 run / 回灌 / 跳过） | 动作类型 + `skipped_reason` | 必填 |
-| result | 判决（`pass` / `red` / `no-op-claim` / `needs-human`） | `macro_runs.verdict` | 必填 |
-| 附注 | 成本 + 耗时 + 深度 | `child_run` 的 usage / `depth` | **整行隐藏，不填 0** |
+| trigger | time + anchor + criterion | `macro_runs.anchor` / `criterion` / `started_at` | required |
+| action | what it did (notify / start a run / feed back / skip) | the action type + `skipped_reason` | required |
+| result | the verdict (`pass` / `red` / `no-op-claim` / `needs-human`) | `macro_runs.verdict` | required |
+| annotation | cost + elapsed time + depth | usage of `child_run` / `depth` | **the whole line is hidden, never filled with 0** |
 
-⚠ **附注行按数据有无显示**（初稿写成「固定三行 + 附注」，那是空占位）。
-没成本就不显示 `↑0 ↓0`，没链就不显示 `深度 0` —— 站内既有口径：
-**「不知道」不渲染成 0**（`RunStatusBar.vue:155-186` 就是按数据可用性逐段显示的）。
+⚠ **The annotation line is shown by whether the data is there** (the first draft wrote "a fixed three lines + annotation", which was an empty placeholder).
+No cost, so don't show `↑0 ↓0`; no chain, so don't show `depth 0` —— the site's existing convention:
+**"unknown" is not rendered as 0** (`RunStatusBar.vue:155-186` displays segment by segment according to data availability).
 
-⚠ **`depth` 只在链存在时显示**。审查回灌是唯一能成环的边（[11](06-execution-and-recovery.md) §13），
-用户看到 `深度 1` 就知道「这已经是最后一轮了，再不过就要转人工」；
-单条无链的记录写 `深度 0` 只是噪音。
+⚠ **`depth` is shown only when the chain exists**. The review feed-back is the only edge that can form a loop ([11](06-execution-and-recovery.md) §13),
+so a user who sees `depth 1` knows "this is already the last round; if it fails again it goes to a human";
+writing `depth 0` on a single record with no chain is just noise.
 
 ---
 
-## 13. 什么该显示，什么不该（这一节决定面板是工具还是噪音）
+## 13. What to show and what not to (this section decides whether the panel is a tool or noise)
 
-| 情况 | 显示吗 | 为什么 |
+| Situation | shown? | why |
 |---|---|---|
-| 谓词**没命中**（run 是 `judge_done` 但模板只盯 `failed`） | ❌ **不显示** | 每个 run 每条模板都有一条，纯噪音 |
-| 谓词命中 + 动作执行成功 | ✅ | 主体 |
-| 谓词命中 + **被跳过**（预算 / 静默时段 / 人在场 / `409`） | ✅ **必须** | 否则「开关是开的但没反应」 |
-| 动作执行**失败** | ✅ 红色 | |
-| 评估本身出错（读不到数据） | ✅ | 否则就是静默失败 |
+| the predicate **did not match** (the run is `judge_done` but the template only watches `failed`) | ❌ **not shown** | otherwise every run would have one row per template, pure noise |
+| predicate matched + the action executed successfully | ✅ | the bulk |
+| predicate matched + **skipped** (budget / quiet hours / a human is present / `409`) | ✅ **mandatory** | otherwise "the switch is on but nothing happened" |
+| the action **failed** | ✅ red | |
+| the evaluation itself errored (the data cannot be read) | ✅ | otherwise it is a silent failure |
 
-**「被跳过」是这一格的核心价值。** 站内反复出现的「配置了但没有消费者」
-在界面上表现为「开关是开的、什么都没发生」—— 只有 `skipped_reason` 能把它们分开。
+**"skipped" is the core value of this table.** The problem that keeps recurring on the site, "configured but with no consumer",
+shows up in the UI as "the switch is on and nothing happened" —— only `skipped_reason` can tell the two apart.
 
-### 13.1 呈现分级：颜色不承重，文字才是判据
+### 13.1 Rendering tiers: colour does not carry weight, the text is the criterion
 
-| 状态 | 颜色 | 文字 | 参考 |
+| Status | colour | text | reference |
 |---|---|---|---|
-| 成功 | **中性** | `已完成` | `.roundsep`（`style.css:17`） |
-| 跳过 | **灰色** | `已跳过 · 静默时段` | 同上，更淡 |
-| 失败 | **红** | `失败 · <原因>` | `.syserr`（`style.css:16`） |
-| 额度风险 | **琥珀** | `额度用完 · 查看额度` | 借 `judge-panel` 的琥珀色（`style.css:19`）**但不借它的面板形态** |
+| success | **neutral** | `已完成` —— the zh UI label, emitted through macro.status.done at portal/frontend/src/i18n/locales/zh-CN.ts:2358 | `.roundsep` (`style.css:17`) |
+| skipped | **grey** | `已跳过 · 静默时段` —— the zh UI labels macro.status.skipped at zh-CN.ts:2359 and macro.skip.quietHours at zh-CN.ts:2375, joined by the panel | same as above, lighter |
+| failed | **red** | `失败 · <原因>` —— the first part is the zh UI label macro.status.failed at zh-CN.ts:2360; the angle-bracket part is the author's placeholder for the reason | `.syserr` (`style.css:16`) |
+| quota risk | **amber** | `额度用完 · 查看额度` —— the first part echoes the zh UI label macro.skip.budget at zh-CN.ts:2374; the second is the author's proposed link text | borrows the amber of `judge-panel` (`style.css:19`) **but not its panel shape** |
 
-⚠ **颜色必须伴随文字标签**，且完整口径同时进 `title` 与 `aria-label` ——
-照 `GitLightBadge.vue:134-145` 的现成做法（那行注释写着「颜色不承重：点只是复述，语义在文字里」）。
+⚠ **Colour must always come with a text label**, and the full wording goes into both `title` and `aria-label` ——
+follow the ready-made practice at `GitLightBadge.vue:134-145` (the comment on that line says: colour carries no weight, the dot only restates it, the meaning lives in the text).
 
-⚠ **不要把所有宏状态涂成告警色**：`StreamPanel.vue:593` 把普通 `.roundsep`、
-黄色 `judge-panel`、红色 `.syserr` 分开渲染，宏记录沿用这套语义区分，不要新造第四种告警色。
+⚠ **Do not paint every macro status in alert colour**: `StreamPanel.vue:593` renders the plain `.roundsep`,
+the yellow `judge-panel` and the red `.syserr` separately; macro records inherit this semantic distinction, do not invent a fourth alert colour.
 
-### 13.2 跳过要**聚合**，不要逐条占位
+### 13.2 Skips must be **aggregated**, not one row per occurrence
 
-连续同因跳过不能一条一行（静默时段一晚上能攒十几条）：
+Consecutive skips with the same reason cannot be one row each (quiet hours can pile up a dozen entries in a single night):
 
 ```
 11:40 · run 7c21 · judge_done              已跳过
 静默时段 · 最近 5 次同原因                    [›]
 ```
 
-- 主列表只留**一条**汇总行，展开才看每次的时刻
-- **不同原因不合并**（`静默时段 ×3` 与 `额度用完 ×2` 是两件事）
-- **`human_present` 写中性事实**（`你刚发了消息，不插话`），**不归责用户**
+- the main list keeps only **one** summary row; you see each individual time only after expanding
+- **different reasons are never merged** (`静默时段 ×3` and `额度用完 ×2` are two separate things; the count suffix is the author's sample, the zh wording is the emitted labels macro.skip.quietHours at zh-CN.ts:2375 and macro.skip.budget at zh-CN.ts:2374)
+- **`human_present` states a neutral fact** (`你刚发了消息，不插话`, the zh UI label macro.skip.humanPresent at zh-CN.ts:2376), **it does not blame the user**
 
-### 13.3 `skipped_reason` 的人话对照（不在 UI 暴露原始枚举）
+### 13.3 Plain-language mapping of `skipped_reason` (the raw enum is not exposed in the UI)
 
-| `skipped_reason` | 人话 | 呈现 |
+| `skipped_reason` | plain language | rendering |
 |---|---|---|
-| `budget_exhausted` | 今日额度用完（20/20） | 琥珀 + 「查看额度」 |
-| `quiet_hours` | 静默时段（22:00–08:00） | 灰 |
-| `human_present` | 你刚发了消息，不插话 | 灰 |
-| `run_in_progress` | 会话里有 run 在跑 | 灰 |
-| `deferred` | 会话里有 run 在跑，等它结束再说（等到了就送） | 灰 |
-| `deferred_timeout` | 等排位超过 10 分钟，放弃 | 灰 |
+| `budget_exhausted` | `今日额度用完` (sample count 20/20) —— the zh UI label macro.skip.budget at zh-CN.ts:2374 | amber + "view quota" |
+| `quiet_hours` | `静默时段（22:00–08:00）` —— the zh UI label macro.skip.quietHours at zh-CN.ts:2375 | grey |
+| `human_present` | `你刚发了消息，不插话` —— the zh UI label macro.skip.humanPresent at zh-CN.ts:2376 | grey |
+| `run_in_progress` | a run is running in the session | grey |
+| `deferred` | a run is running in the session, wait until it ends (once it is waited out, it is delivered) | grey |
+| `deferred_timeout` | waiting for a slot exceeded 10 minutes, give up | grey |
 
-### 13.4 「它看过吗」单独一格
+### 13.4 "has it looked?" gets its own slot
 
-谓词没命中的评估**不进流水**，但用户仍然需要知道「这个模板是活的」。所以抽屉顶部
-（配置区）每条模板后面跟一行：
+An evaluation whose predicate did not match **does not enter the run stream**, yet the user still needs to know that "this template is alive". So at the top of the drawer
+(the configuration area) every template is followed by one line:
 
 ```
 完成审查 · 默认   已启用   上次评估 12:03:11   命中 3 次 / 跳过 1 次
 ```
 
-**「上次评估」是活的证据**。没有它，一个坏掉的评估循环和一个「从来没命中过」的模板长得一样。
+**"last evaluated" is the evidence that it is alive.** Without it, a broken evaluation loop and a template that "has never matched" look exactly alike.
 
 ---
 
-## 14. 审查链怎么显示
+## 14. How the review chain is displayed
 
-一次审查触发会生出 2–3 条记录，它们**不是并列的**，是一条链：
+One review trigger gives birth to 2–3 records, and they are **not peers** —— they are one chain:
 
 ```
 run 9f3a 结束（judge_done）
@@ -549,11 +551,11 @@ run 9f3a 结束（judge_done）
                  └─ 转人工 → 邮件已发
 ```
 
-显示形态：**默认折叠，首屏只给摘要 + 当前终态**。
+Display shape: **collapsed by default; the first screen gives only the summary + the current end state**.
 
-初稿写「不做折叠 —— 四级折起来反而看不见」，**那条是错的**：
-在 480–520px 的覆盖抽屉里，四级链的 run id、报告、动作文字会把主信息挤到看不见
-（`DelegateChildDrawer.vue:322-330` 的工具行已经靠截断才放得下）。
+The first draft wrote "no collapsing —— four levels folded up become harder to see", **and that was wrong**:
+inside a 480–520px overlay drawer, the run ids, reports and action text of a four-level chain would squeeze the main information out of view
+(`DelegateChildDrawer.vue:322-330` toolbar row already fits only thanks to truncation).
 
 ```
 run 9f3a 结束
@@ -562,189 +564,189 @@ run 9f3a 结束
              └─ 转人工 · 已发邮件给 alice
 ```
 
-四条口径：
+Four rules:
 
-1. **默认最多两层**，更深的收成「另有 N 步」
-2. **链的末端必须常显**（`转人工 · 已发邮件给 alice` / `发送失败`），
-   即使它在第三层 —— 否则用户看到「整改」不知道接下来会发生什么
-3. **竖线只在有子步骤时画**，单条记录不画连接线
-4. **run id 与报告全文进详情**，不复制进流水行
+1. **at most two levels by default**; anything deeper collapses into "N more steps"
+2. **the end of the chain must always stay visible** (`escalated to a human · email sent to alice` / `sending failed`),
+   even when it sits on the third level —— otherwise a user seeing `整改`, the zh verdict label macro.verdict.red at zh-CN.ts:2367, has no idea what happens next
+3. **the vertical line is drawn only when there are child steps**; a single record gets no connector
+4. **the run id and the full report belong to the detail view**, they are not copied into the run-stream row
 
-不做图形化树、不做时间线视图 —— 第一版深度 ≤ 1（[11](06-execution-and-recovery.md) §13.3），
-缩进 + 竖线够用。
+No graphical tree, no timeline view —— the first version's depth is ≤ 1 ([11](06-execution-and-recovery.md) §13.3),
+indentation + a vertical line are enough.
 
-⚠ 链的**末端必须明确**：`转人工` 那一行要写清「已发邮件给 alice」。
-否则用户看到「整改」却不知道接下来会发生什么。
+⚠ **The end of the chain must be explicit**: the "escalated to a human" line has to say "email sent to alice" plainly.
+Otherwise the user sees `整改`, the zh verdict label at zh-CN.ts:2367, and does not know what comes next.
 
 ---
 
-## 15. 成本：逐条真实，汇总只给估算
+## 15. Cost: per entry real, the aggregate only an estimate
 
-「后台跑」的反面是「账单在你不知道的时候涨」。但**逐条与汇总是两种精度**，不能混：
+The flip side of "running in the background" is "the bill grows while you are not looking". But **per entry and aggregate are two different precisions**; they must not be mixed:
 
-| 层 | 显示什么 | 精度 |
+| Layer | what it shows | precision |
 |---|---|---|
-| 每条记录 | `↑82k ↓3.1k · 4m12s` | **实测**（`runs.usage`） |
-| 抽屉底部 | `本会话 12 次触发 · ↑1.2M ↓38k` | **实测** |
-| 抽屉底部（折叠） | `≈ ¥x.xx（估算）` | **估算**，默认收起 |
+| each record | `↑82k ↓3.1k · 4m12s` | **measured** (`runs.usage`) |
+| bottom of the drawer | `12 triggers in this session · ↑1.2M ↓38k` | **measured** |
+| bottom of the drawer (collapsed) | `≈ ¥x.xx (estimated)` | **estimated**, collapsed by default |
 
-⚠ **三条不能越过的线**（初稿写了「≈ ¥x.xx」常驻，是过度设计）：
+⚠ **Three lines that must not be crossed** (the first draft kept "≈ ¥x.xx" permanently visible, which was over-design):
 
-1. **没有确认的单价就不显示金额** —— 单价来自 LiteLLM 的定价配置，可能没填（[#164] 那类「未设定价」）。
-   没填就只给 token，不给钱。
-2. **汇总范围必须先声明**（按会话 / 按模板 / 按人），否则同一个数字有两种读法。
-   范围未定 ⇒ 只显示「本会话」。
-3. **估算必须带「≈」和「估算」两个字**，且**默认折叠** —— 常驻金额会变成账单警报，
-   而它本身并不精确。
+1. **no confirmed unit price, no money shown** —— the unit price comes from LiteLLM's pricing configuration and may be unset (the "price not set" kind of [#164]).
+   If it is unset, give tokens only, never money.
+2. **the aggregation scope must be declared first** (per session / per template / per person), otherwise the same number has two readings.
+   Scope undecided ⇒ show only "this session".
+3. **an estimate must carry both the "≈" and the word "estimate"**, and **be collapsed by default** —— a permanently visible amount turns into a billing alarm,
+   while it is not precise in the first place.
 
-⚠ 用量缺失写「未知」，**不补 0**（同 §12 附注行口径）。
+⚠ Missing usage is written as "unknown", **never padded with 0** (same rule as the annotation row in §12).
 
-这条是 [10](05-first-macros.md) §7「月成本必须可见」的落地形态：
-**可见 ≠ 精确**。先保证能看到量级，再谈钱。
-
----
-
-## 16. 刷新策略
-
-| 时机 | 动作 |
-|---|---|
-| 打开抽屉 | 拉一次 |
-| 有**未完成**的记录（`finished_at IS NULL`） | 每 2s 轮询 |
-| 全部完成 | **停轮询** |
-| 消息流收到 `run_end` | 拉一次（新记录可能刚生成） |
-| 手动 ↻ | 拉一次 |
-
-同 `#8.103` 的 delegate 抽屉形状：单飞、可见性门控、终态即停。
-**不做常驻轮询** —— 面板关着的时候一个请求都不该发。
+This is the concrete form of [10](05-first-macros.md) §7 "the monthly cost must be visible":
+**visible ≠ precise**. First make sure the order of magnitude can be seen, then talk about money.
 
 ---
 
-## 17. 空态：**四种业务态 + 三种技术态**
+## 16. Refresh strategy
 
-「什么都没发生」是这个面板最常见的状态，所以空态不能是一句"暂无数据"。
-而且**加载失败不能伪装成空** —— 这是站内既有口径（`DelegateChildDrawer.vue:265-305`、
-`PreviewPortsPanel.vue:266-280` 都把首次加载 / 错误 / 空列表分开渲染）。
-
-### 17.1 技术态（与业务态分开，不可合并）
-
-| 情形 | 该说什么 |
+| Moment | action |
 |---|---|
-| 首次加载中 | skeleton / 「加载中」，**不显示空文案** |
-| 加载失败 | 「加载失败」+ 重试按钮 + 错误原文（过 `toDisplayText`） |
-| 无权限（会话不属于你） | 「无权查看」，**不伪装成「没有记录」** |
+| the drawer opens | fetch once |
+| there is an **unfinished** record (`finished_at IS NULL`) | poll every 2s |
+| everything finished | **stop polling** |
+| the message stream receives `run_end` | fetch once (a new record may have just been created) |
+| manual ↻ | fetch once |
 
-### 17.2 业务空态（四种）
+The same delegate-drawer shape as `#8.103`: single flight, visibility gating, stop at the terminal state.
+**No permanent polling** —— while the panel is closed it should not send a single request.
 
-| 情形 | 该说什么 |
+---
+
+## 17. Empty states: **four business states + three technical states**
+
+"Nothing happened" is the most common state of this panel, so the empty state cannot be one line of "no data".
+And **a load failure must not be disguised as empty** —— that is the site's existing rule (`DelegateChildDrawer.vue:265-305`,
+`PreviewPortsPanel.vue:266-280` both render the first load / the error / the empty list separately).
+
+### 17.1 Technical states (kept separate from the business states, never merged)
+
+| Situation | what to say |
 |---|---|
-| 没启用任何模板 | 「这个会话没挂模板」+ 一个「选择模板」按钮（直达下拉） |
-| 启用了但从没触发 | 「已启用 2 个，还没触发过。上次评估 12:03:11」 |
-| 启用了但一直被跳过 | 「最近 5 次都被跳过：额度用完 ×3、静默时段 ×2」+ 一句「要调额度吗」 |
-| 筛选后为空（如只看失败） | 「没有匹配的记录」+ 清除筛选 |
+| first load in progress | skeleton / "loading", **no empty-state text** |
+| load failed | "load failed" + a retry button + the raw error text (passed through `toDisplayText`) |
+| no permission (the session is not yours) | "no permission to view", **never disguised as "there are no records"** |
 
-### 17.3 ⚠ 健康告警**不放在流水的空白区**
+### 17.2 Business empty states (four kinds)
 
-初稿把「评估循环没跑」列在空态里，**位置错了**：它是平台健康，不是业务空态。
-应放在抽屉**顶部状态条**（与流水列表分离）：
+| Situation | what to say |
+|---|---|
+| no template enabled | "this session has no template attached" + a "choose template" button (straight to the dropdown) |
+| enabled but never triggered | "2 enabled, none has triggered yet. Last evaluated 12:03:11" |
+| enabled but always skipped | "the last 5 were all skipped: quota used up ×3, quiet hours ×2" + one line "want to adjust the quota?" |
+| empty after filtering (e.g. only failures) | "no records match" + clear the filter |
+
+### 17.3 ⚠ The health alert does **not go into the blank area of the run stream**
+
+The first draft listed "the evaluation loop is not running" among the empty states; **the placement was wrong**: it is platform health, not a business empty state.
+It belongs in the **status bar at the top of the drawer** (separated from the run list):
 
 ```
 ⚠ 上次评估在 47 分钟前，预期每 60 秒一次 · 宏可能不生效
 ```
 
-理由：
+Reasons:
 
-- 空态区的文案会被当成「我这边没配置好」，而这是**平台的问题**
-- 它可能在**有记录**时也存在（循环卡住但历史还在）⇒ 放空态里就永远看不见
-- 必须给**最后成功时刻 + 预期频率 + 下一步**三个信息，否则用户不知道要不要管
+- text in the empty-state area is read as "my side is not configured", while this is **the platform's problem**
+- it can also exist when there **are records** (the loop is stuck but the history is still there) ⇒ put it in the empty state and it is never seen
+- it must give the **three pieces of information: last success time + expected frequency + next step**, otherwise the user cannot tell whether to act
 
 ---
 
-## 18. 数据：复用 `macro_runs`
+## 18. Data: reuse `macro_runs`
 
-[12](07-surfaces-and-panel.md) §7 那张表就是面板的数据源，不需要新表：
+That table in [12](07-surfaces-and-panel.md) §7 is the panel's data source; no new table is needed:
 
-| 面板要的 | `macro_runs` 字段 |
+| what the panel needs | `macro_runs` field |
 |---|---|
 | trigger | `anchor` / `criterion` / `started_at` |
-| action | 动作类型 + `skipped_reason` |
+| action | the action type + `skipped_reason` |
 | result | `verdict` |
-| 链 | `parent_macro_run_id`（新增，指回上一条） |
-| 链接 | `child_session_id` / `child_run_id` |
-| 成本 | 从 `child_run_id` join `runs.usage` |
-| 深度 | `depth` |
+| the chain | `parent_macro_run_id` (new, points back to the previous record) |
+| links | `child_session_id` / `child_run_id` |
+| cost | join `runs.usage` from `child_run_id` |
+| depth | `depth` |
 
-⚠ 一次触发**只写一行**（不是三行）。trigger/action/result 是同一行的三个字段，
-不是三个事件 —— 否则「动作失败」会变成一条孤儿记录。
+⚠ One trigger **writes exactly one row** (not three rows). trigger/action/result are three fields of the same row,
+not three events —— otherwise "the action failed" would become an orphan record.
 
 ---
 
-## 19. 已定与待定
+## 19. Decided and undecided
 
-### 19.1 已定（不再开放）
+### 19.1 Decided (no longer open)
 
-| 事项 | 结论 | 依据 |
+| Item | conclusion | basis |
 |---|---|---|
-| 面板作用域 | **只做会话级** | [12](07-surfaces-and-panel.md) §3.2：第一版用户面只做 `session` scope |
-| `user` scope 流水 | **不在用户面显示** —— 它由管理员代配，结果落在它自己的宏会话里（侧栏可见） | 同上 |
-| 布局形态 | **覆盖式右抽屉 480–520px** | §11（`DelegateChildDrawer.vue:217-225`） |
-| 深层链 | **默认折叠** | §14 |
-| 月度金额 | **默认折叠 + 标估算 + 单价未定则不显示** | §15 |
+| panel scope | **session level only** | [12](07-surfaces-and-panel.md) §3.2: the first version's user surface does only `session` scope |
+| `user` scope run stream | **not shown in the user surface** —— an admin configures it on someone's behalf and the results land in its own macro session (visible in the sidebar) | same as above |
+| layout shape | **overlay right drawer, 480–520px** | §11 (`DelegateChildDrawer.vue:217-225`) |
+| deep chains | **collapsed by default** | §14 |
+| monthly amount | **collapsed by default + labelled as an estimate + hidden while the unit price is unset** | §15 |
 
-⚠ **初稿把「user scope 流水放哪」列为待定，与 [12](07-surfaces-and-panel.md) §3.2 的「只做 session scope」冲突。**
-一个文档说已定、一个说还开着 —— 这种「两头说法」是站内反复出现的事故形状（部署面说关、代码说开）。
-现在统一到「已定」：**第一版用户面不显示 `user` scope 的流水**。
+⚠ **The first draft listed "where does the user scope run stream go" as undecided, which conflicts with "session scope only" in [12](07-surfaces-and-panel.md) §3.2.**
+One document says decided and another says still open —— this "two stories" shape is a recurring accident pattern on the site (the deployment side says closed, the code says open).
+It is now unified under **decided**: **the first version's user surface does not show the `user` scope run stream**.
 
-### 19.2 待定
+### 19.2 Undecided
 
-1. **要不要给一个「显示未命中的评估」的调试开关**：默认关，排查时才开。
-2. 面板里的「判决」要不要可点开看证据（审查报告全文）：点开 = 新页面 vs 展开区。
-3. 月汇总的**单价来源**：从 LiteLLM 定价读，还是平台自己配一张价目表。
-4. 抽屉宽度 480 还是 520 —— 需要真机量一次消息流剩余宽度。
+1. **whether to offer a debug switch "show evaluations that did not match"**: off by default, turned on only while troubleshooting.
+2. whether the "verdict" in the panel can be clicked open to see the evidence (the full review report): click open = a new page vs an expandable area.
+3. the **unit price source** of the monthly aggregate: read it from LiteLLM's pricing, or have the platform configure its own price list.
+4. the drawer width, 480 or 520 —— the remaining message-stream width has to be measured once on a real device.
 
 ---
 
-## 20. 独立评审记录（2026-11-08）
+## 20. Independent review record (2026-11-08)
 
-本文初稿由主 agent 写完后，派 copilot（`gpt-6-luna` / `context=default` / `effort=xhigh`，
-`allow=work`，独立 detached worktree）做过一次**只读**的 UI 可用性评审，
-报告落在 `~/worker-reports-261108/copilot-ui-review-macro-panel.md`（68 行）。
+After the main agent finished the first draft of this document, it dispatched copilot (`gpt-6-luna` / `context=default` / `effort=xhigh`,
+`allow=work`, an independent detached worktree) for one **read-only** UI usability review,
+whose report landed at `~/worker-reports-261108/copilot-ui-review-macro-panel.md` (68 lines).
 
-**它的 file:line 引用我抽验了 8 条，全部对得上**（`13` 确实 198 行、`style.css:17/19`
-正是 `.roundsep` / `.roundsep.judge-panel`、`SidebarPanel.vue:401` 是 `max-h-[50vh]`、
-`RunStatusBar.vue:190` 是 `flex flex-wrap`、`GitLightBadge.vue:134-145` 是色点+文字+title/aria-label、
-`StreamPanel.vue:593` 是 `.roundsep`、`WorkbenchView.vue:324-336` 是四段分区、
-`DelegateChildDrawer.vue:217-225` 是覆盖式）⇒ 结论可采信。
+**I spot-checked 8 of its file:line references and every one of them lines up** (`13` really is 198 lines, `style.css:17/19`
+are exactly `.roundsep` / `.roundsep.judge-panel`, `SidebarPanel.vue:401` is `max-h-[50vh]`,
+`RunStatusBar.vue:190` is `flex flex-wrap`, `GitLightBadge.vue:134-145` is the colour dot + text + title/aria-label,
+`StreamPanel.vue:593` is `.roundsep`, `WorkbenchView.vue:324-336` is the four-segment split,
+`DelegateChildDrawer.vue:217-225` is the overlay shape) ⇒ its conclusions can be trusted.
 
-**采纳并已改的（7 处）**：
+**Adopted and already changed (7 places)**:
 
-| # | 初稿 | 改成 | 严重度 |
+| # | first draft | changed to | severity |
 |---|---|---|---|
-| 1 | 线框画成「消息流变窄 + 右栏并排」 | **覆盖式抽屉 480–520px**（照 `DelegateChildDrawer`） | blocker |
-| 2 | 「四级链不做折叠」 | **默认折叠，最多两层 + 「另有 N 步」** | major |
-| 3 | 固定三行 + 附注 | **附注按数据有无显示，不填 0** | minor |
-| 4 | 跳过逐条列 | **同因聚合** + 颜色分级 + `human_present` 不归责 | minor |
-| 5 | 常驻 `≈ ¥x.xx` | **默认折叠 + 标估算 + 单价未定则不显示** | major |
-| 6 | 空态只四种业务态 | **补三种技术态**（加载/失败/无权限）+ 健康告警移出空态区 | major |
-| 7 | `user` scope 流水列为待定 | **已定：不在用户面显示**（与 [12](07-surfaces-and-panel.md) §3.2 统一） | major |
+| 1 | the wireframe drew "the message stream narrows + a right column side by side" | **overlay drawer 480–520px** (following `DelegateChildDrawer`) | blocker |
+| 2 | "four-level chains are not collapsed" | **collapsed by default, at most two levels + "N more steps"** | major |
+| 3 | fixed three lines + annotation | **the annotation is shown by whether the data is there, never filled with 0** | minor |
+| 4 | skips listed one by one | **aggregated by the same reason** + colour tiers + `human_present` assigns no blame | minor |
+| 5 | permanently visible `≈ ¥x.xx` | **collapsed by default + labelled as an estimate + hidden while the unit price is unset** | major |
+| 6 | the empty states were only the four business states | **added three technical states** (loading / failure / no permission) + the health alert moved out of the empty-state area | major |
+| 7 | the `user` scope run stream listed as undecided | **decided: not shown in the user surface** (unified with [12](07-surfaces-and-panel.md) §3.2) | major |
 
-**没采纳的 1 条**：它建议「深度仅在链存在时显示」—— 已采纳（第 3 条的一部分）。
-它另建议「宏记录沿用 `.roundsep` 语义分级、不新造第四种告警色」—— 也已采纳（第 4 条）。
+**The 1 suggestion not adopted**: it suggested "show the depth only when the chain exists" —— that one was adopted (part of item 3).
+It also suggested "macro records inherit the `.roundsep` semantic tiers and do not invent a fourth alert colour" —— also adopted (item 4).
 
-**过程账（值得记）**：第一单同任务跑满 40 分钟被看门狗杀掉，**报告一个字节没落盘**
-—— 因为我把「每条结论必须指回行号」和「交付报告」串行化了。第二单在 prompt 开头加了
-「10 分钟内必须落盘、第 25 分钟不管写到哪立刻落盘」，45 分钟预算内正常完成。
-⇒ **派只读评审类任务，必须把「先落盘骨架」写进纪律，否则取证会吃掉全部预算。**
+**Process account (worth recording)**: the first run of the same task ran the full 40 minutes and was killed by the watchdog, **and not one byte of the report reached disk**
+—— because I had serialised "every conclusion must point back to a line number" with "deliver the report". The second run added at the start of its prompt:
+"must flush to disk within 10 minutes, at minute 25 flush immediately no matter how far it has got", and finished normally within the 45-minute budget.
+⇒ **For dispatched read-only review tasks, "flush the skeleton first" must be written into the discipline, otherwise evidence gathering eats the whole budget.**
 
 ---
 
-## 21. 前端契约（开工前必须定，本文给默认值）
+## 21. Frontend contract (must be settled before work starts; this document gives defaults)
 
-> 2026-11-15 补。审计指出这五项未定会让不同实现者自行选语义 ⇒ 必然返工。
-> 以下**给默认值**，决策者不反对就按这个实现。
+> Added on 2026-11-15. The audit pointed out that leaving these five items undefined lets different implementers pick their own semantics ⇒ rework is inevitable.
+> The following **gives default values**; if the decision-maker does not object, they get implemented as stated.
 
-### 21.1 i18n 键命名
+### 21.1 i18n key naming
 
-沿用站内 `admin.*` / `workbench.*` 的层级，**中英成对**（站内硬规矩，删一个零引用键也要成对删）。
+Keep the site's `admin.*` / `workbench.*` hierarchy, **Chinese and English in pairs** (a hard site rule: deleting a zero-reference key means deleting the pair).
 
 ```
 macro.title / macro.empty / macro.loading / macro.loadFailed / macro.retry
@@ -762,23 +764,23 @@ admin.macros.title / .intro / .new / .subscribers / .disable / .softDelete
 admin.macroRuns.title / .filter.* / .summary.* / .timeline.*
 ```
 
-**约 60 个键。** 键名一旦定就不再改（改名 = 双语同时改，容易漏一边）。
+**About 60 keys.** Once a key name is set it is never renamed (renaming = changing both languages at once, and one side is easy to miss).
 
-### 21.2 窄屏规则
+### 21.2 Narrow-screen rule
 
-站内验收视口是 **1280×768**，但侧栏可拖到很窄。规则：
+The site's acceptance viewport is **1280×768**, but the sidebar can be dragged very narrow. The rule:
 
-| 视口宽度 | 抽屉行为 |
+| Viewport width | drawer behaviour |
 |---|---|
-| ≥ 1024px | 右侧覆盖 480–520px |
-| 768–1023px | 右侧覆盖 **`w-full max-w-md`**（约 448px） |
-| < 768px | **全屏覆盖**（`w-full`），带返回箭头 |
+| ≥ 1024px | right-side overlay 480–520px |
+| 768–1023px | right-side overlay **`w-full max-w-md`** (about 448px) |
+| < 768px | **full-screen overlay** (`w-full`), with a back arrow |
 
-⚠ 不做「并排」，任何宽度都不做（§11 已定）。
+⚠ No side-by-side, at any width (§11 is already decided).
 
-### 21.3 通知落点（L1 回执）
+### 21.3 Where notifications land (the L1 acknowledgement)
 
-**已定：独立 `notifications` 表 + 顶栏铃铛。**
+**Decided: a standalone `notifications` table + the top-bar bell.**
 
 ```
 notifications
@@ -786,21 +788,21 @@ notifications
   read_at(nullable) · created_at
 ```
 
-理由：M1 默认只通知失败面，量小，值得给一个干净地方；复用会话流会让"对话"和"系统消息"
-混在一起（D9 的教训正是侧栏/流被机器人塞满）。
+Reason: by default M1 notifies only the failure surface, the volume is small, and it deserves a clean place of its own; reusing the conversation stream would mix "conversation" and "system messages"
+together (the lesson of D9 is exactly that the sidebar and the stream got crammed full of bots).
 
-⚠ **surface 由收件人推导，不由动作类型推导**（决策者 2026-11-15）：
+⚠ **the surface is derived from the recipient, not from the action type** (decision-maker, 2026-11-15):
 
-| 收件人 | 前台 |
+| Recipient | foreground |
 |---|---|
-| 含当前用户 | **可见**（`notifications` 一条） |
-| 只含管理员 | **静默**（只进执行历史，不打扰用户） |
+| includes the current user | **visible** (one `notifications` row) |
+| admins only | **silent** (it only goes into the execution history, it does not bother the user) |
 
-⚠ **失败按收件人分流**：发给当前用户的失败 ⇒ 升级成红色通知；发给管理员的失败 ⇒ 内置告警，用户看不到。
+⚠ **Failures are split by recipient**: a failure sent to the current user ⇒ escalated into a red notification; a failure sent to an admin ⇒ a built-in alert that the user never sees.
 
-### 21.4 宏会话在侧栏怎么显示
+### 21.4 How macro sessions show up in the sidebar
 
-**已定：单独分组「自动化」，默认折叠。**
+**Decided: a separate group "Automations", collapsed by default.**
 
 ```
 ▸ 自动化 (3)          ← 默认收起，点开才显示
@@ -809,35 +811,35 @@ notifications
    号池审计
 ```
 
-理由：不折叠会淹掉用户自己的会话（D9 的教训）；完全不显示则用户找不到审查过程。
+Reason: without collapsing it would drown the user's own sessions (the lesson of D9); showing nothing at all means the user cannot find the review process.
 
-⚠ 分组只在**有宏会话时**出现，没有就不占位。
-⚠ 分组内的会话**不允许用户发消息**（只读入口），避免把宏会话当普通对话用。
+⚠ The group appears only when there **are macro sessions**; when there are none it takes no space.
+⚠ Sessions inside the group **do not let the user send messages** (a read-only entry), so a macro session is not used as an ordinary conversation.
 
-### 21.5 前端测试判据
+### 21.5 Frontend test criteria
 
-每个新 `.vue` 配 `.spec.ts`，**只测这五类**（不做快照测试）：
+Every new `.vue` comes with a `.spec.ts`, and **only these five kinds are tested** (no snapshot tests):
 
-| 判据 | 断言什么 |
+| Criterion | what it asserts |
 |---|---|
-| 空态四选一 | 加载中 / 加载失败 / 无订阅 / 有订阅未触发，各自渲染对应文案 |
-| 跳过聚合 | 连续同因跳过渲染成**一条**汇总行，不同因不合并 |
-| 判决映射 | 五个 `verdict` 值各自渲染成 §6.1 的词，**不用 DOM 快照** |
-| 成本缺失 | 无 usage 时**不渲染** `↑0 ↓0`（不补 0） |
-| 健康告警位置 | 水位线陈旧时，告警渲染在**顶部状态条**，不在空态区 |
+| one of the four empty states | loading / load failed / no subscription / subscribed but never triggered, each renders its matching text |
+| skip aggregation | consecutive same-reason skips render as **one** summary row; different reasons are not merged |
+| verdict mapping | the five `verdict` values each render as the wording in §6.1, **no DOM snapshot** |
+| missing cost | when there is no usage, `↑0 ↓0` is **not rendered** (never padded with 0) |
+| health alert placement | when the watermark is stale, the alert renders in the **top status bar**, not in the empty-state area |
 
-⚠ 按站内口径**别用 `w.emitted()`**（`NODE_ENV=production` 下恒空），改用 DOM / 请求桩断言。
-⚠ 判绿只看退出码：`npm test; echo rc=$?`。
+⚠ Per the site's rule, **do not use `w.emitted()`** (it is permanently empty under `NODE_ENV=production`); assert on the DOM or on a request stub instead.
+⚠ Green is judged only by the exit code: `npm test; echo rc=$?`.
 
-### 21.6 首发参数默认值（05 §9 的收敛）
+### 21.6 First-release parameter defaults (converging 05 §9)
 
-| 项 | 默认值 | 可改吗 |
+| Item | default value | changeable? |
 |---|---|---|
-| M1 `states` | `failed/capped/aborted/persistence_failed/guard_unverified`（**不含 `completed`**） | 用户可显式勾 `completed` |
-| M8 `threshold` | **15m**，范围 1m–2h | 宏模板参数 |
-| M8 `phases` | 只开 `tool_running`；`awaiting_llm` 默认关 | 宏模板参数 |
-| M7 `at` | 订阅时必填，无默认 | 用户填 |
-| M7 `jitter` | **±10m**，范围 0–30m | 宏模板参数 |
-| M9 `review_depth` | **1**（整改一次） | 宏模板参数 |
-| M9 `max_rounds` | **8** | 宏模板参数 |
-| `until` | **次日 09:00**；允许「长期」但需显式勾选 | 用户选 |
+| M1 `states` | `failed/capped/aborted/persistence_failed/guard_unverified` (**without `completed`**) | the user may explicitly tick `completed` |
+| M8 `threshold` | **15m**, range 1m–2h | a macro template parameter |
+| M8 `phases` | only `tool_running` is on; `awaiting_llm` is off by default | a macro template parameter |
+| M7 `at` | required at subscription time, no default | filled by the user |
+| M7 `jitter` | **±10m**, range 0–30m | a macro template parameter |
+| M9 `review_depth` | **1** (one round of rectification) | a macro template parameter |
+| M9 `max_rounds` | **8** | a macro template parameter |
+| `until` | **09:00 the next day**; "long term" is allowed but must be ticked explicitly | chosen by the user |

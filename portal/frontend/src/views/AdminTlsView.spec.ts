@@ -820,3 +820,130 @@ describe('⑮ #462 链形态文案', () => {
     }
   });
 });
+
+// ---------------------------------------------------------------------------
+// PR #1113 应修B（TLS 那半边）：`FIELD_KEYS[admin.tlsSaveField] ?? null` 走的是原型链。
+// 服务端 `error.details.field` 是任意字符串，撞上的名字（`constructor` / `toString` / `__proto__`）
+// 时拿到的是 `Object.prototype` 上继承来的**函数**（真值）⇒ `?? null` 不触发 ⇒ `fieldError` 非 null
+// ⇒ `generalSaveError` 被压成 null：**服务端那条整表错误一个字都不显示，也没有任何框被标红**（两头空）。
+// ---------------------------------------------------------------------------
+
+describe('PR #1113 应修B：details.field 撞原型名 ⇒ 整表错误必须可见', () => {
+  function putFieldError(field: unknown): Response {
+    return errorResponse(400, 'validation_failed', `服务端点名的字段是 ${String(field)}`, { field });
+  }
+
+  /** 走到「保存失败」那一步（解析 → 填域名 → 点确认安装），返回挂载好的页面。 */
+  async function saveFailingWith(field: unknown): Promise<VueWrapper> {
+    stubDefault(statusDto(), { put: () => putFieldError(field) });
+    const wrapper = await mountView();
+    await pasteAndInspect(wrapper);
+    await wrapper.get('[data-test="tls-install"]').trigger('click');
+    await flushPromises();
+    return wrapper;
+  }
+
+  it('应修B①：`details.field=constructor` ⇒ 认不出 ⇒ `tls-save-error` 给出服务端原话，且没有框被标红', async () => {
+    const wrapper = await saveFailingWith('constructor');
+    try {
+      // 前提（防恒真）：store 确实把字段名原样带回来了，页面确实收到了失败。
+      expect(useAdminStore().tlsSaveField).toBe('constructor');
+      expect(useAdminStore().tlsSaveErr).toContain('服务端点名的字段是 constructor');
+      // 旧写法这里 `[data-test="tls-save-error"]` 根本不存在（整表错误被压成 null）⇒ 本行直接抛错。
+      expect(textOf(wrapper, 'tls-save-error')).toContain('服务端点名的字段是 constructor');
+      for (const key of ['cert', 'key', 'domains']) {
+        expect(wrapper.find(`[data-test="field-error-${key}"]`).exists(), `不该把 ${key} 框标红`).toBe(false);
+      }
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it('应修B②：`details.field=toString` / `__proto__` 同样两头空不再发生（整表错误可见）', async () => {
+    for (const field of ['toString', '__proto__', 'valueOf']) {
+      vi.unstubAllGlobals();
+      setActivePinia(createPinia());
+      const wrapper = await saveFailingWith(field);
+      try {
+        expect(textOf(wrapper, 'tls-save-error'), `${field} 时整表错误必须可见`).toContain(
+          `服务端点名的字段是 ${field}`,
+        );
+      } finally {
+        wrapper.unmount();
+      }
+    }
+  });
+
+  it('应修B③ 正向对照：`details.field=certPem` ⇒ 证书框标红、整表错误不重复出现（修复前后都绿）', async () => {
+    const wrapper = await saveFailingWith('certPem');
+    try {
+      expect(textOf(wrapper, 'field-error-cert')).toContain('服务端点名的字段是 certPem');
+      expect((wrapper.get('[data-test="tls-cert-input"]').element as HTMLTextAreaElement)
+        .getAttribute('aria-invalid')).toBe('true');
+      expect(wrapper.find('[data-test="tls-save-error"]').exists()).toBe(false);
+      expect(wrapper.find('[data-test="field-error-key"]').exists()).toBe(false);
+    } finally {
+      wrapper.unmount();
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// PR #1113 应修C：TLS warning 码的过滤走的是原型链。
+// 旧写法 `.filter((code) => WARNING_KEYS[code] !== undefined)` 对 `constructor` / `toString` /
+// `valueOf` 永真（`Object.prototype` 上继承来的函数），未知码没被过滤掉，随后
+// `t(WARNING_KEYS[code])` 把那个**函数**当 i18n 键传给 vue-i18n。
+// 改后：过滤用 `hasOwnKey`（成员判定），渲染复用同一份安全结果（`{ code, key }`），
+// 未知名照旧被过滤掉——与改前口径一致，只是这次真的滤掉了。
+// ---------------------------------------------------------------------------
+
+describe('PR #1113 应修C：未知的 warning 码必须被过滤（含原型名）', () => {
+  /** inspect 回给定 warnings，返回页面。 */
+  async function inspectWithWarnings(warnings: string[]): Promise<VueWrapper> {
+    stubDefault(statusDto(), { inspect: () => jsonResponse(200, inspectDto({ warnings })) });
+    const wrapper = await mountView();
+    await pasteAndInspect(wrapper);
+    return wrapper;
+  }
+
+  it('应修C①：合法码 + `constructor` ⇒ 只渲染合法那一条，页面上不许出现函数原文', async () => {
+    const wrapper = await inspectWithWarnings(['cert_expired', 'constructor']);
+    try {
+      const nodes = wrapper.findAll('[data-test="tls-warning"]').map((node) => node.text());
+      // 逐字比对整个数组：旧写法多出来的那一条（函数被当 i18n 键）会在失败信息里现形。
+      expect(nodes).toEqual(['这张证书已过期：装上去浏览器会直接拒绝。']);
+      expect(wrapper.find('[data-test="tls-inspect-result"]').exists()).toBe(true);
+      // 旧写法这里多出 `function Object() { [native code] }` 这类原文（函数被当成 i18n 键）。
+      expect(wrapper.text()).not.toContain('native code');
+      expect(wrapper.text()).not.toContain('function');
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it('应修C②：全是原型名（`toString` / `__proto__` / `valueOf` / `hasOwnProperty`）⇒ 一条都不渲染', async () => {
+    for (const code of ['toString', '__proto__', 'valueOf', 'hasOwnProperty']) {
+      vi.unstubAllGlobals();
+      setActivePinia(createPinia());
+      const wrapper = await inspectWithWarnings([code]);
+      try {
+        expect(wrapper.findAll('[data-test="tls-warning"]'), `${code} 该被过滤掉`).toHaveLength(0);
+        expect(wrapper.find('[data-test="tls-warnings"]').exists(), `${code} 不该撑起整段警告`).toBe(false);
+      } finally {
+        wrapper.unmount();
+      }
+    }
+  });
+
+  it('应修C③ 正向对照：两个合法码逐字各得其所（修复前后都绿，证明没把已知码一起滤掉）', async () => {
+    const wrapper = await inspectWithWarnings(['no_sans', 'chain_broken']);
+    try {
+      const nodes = wrapper.findAll('[data-test="tls-warning"]').map((node) => node.text());
+      expect(nodes).toHaveLength(2);
+      expect(nodes[0]).toContain('没有 DNS SAN');
+      expect(nodes[1]).toContain('接不上');
+    } finally {
+      wrapper.unmount();
+    }
+  });
+});
