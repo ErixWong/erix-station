@@ -258,6 +258,7 @@ produced no backend request" is judged from the access log (not by guessing stat
 | Symptom | Most likely cause |
 |---|---|
 | The admin-console entrypoint refuses the connection | the edge was not restarted (the static configuration is read only at startup); or a port change touched only one of the two places (§4) |
+| The whole stack looks healthy but every preview and internal route 404s | `routes.yml` was replaced **out of band** by an atomic rename (tmp + `mv`): the file provider's watcher does not necessarily pick that up (`providers.file.watch: true` at `deploy/traefik/traefik.yml:33-36` only reacts to events it actually sees), so the handle is `docker restart station-edge` ([measured] 261014; the container name re-checked 261214 via `docker ps`) |
 | The admin-console entrypoint 404s (even the SPA 404s) | `routes.yml` did not generate the admin-console section (`adminHost` missing); or the `admin-deny-api` rule is written wrong (the `/api` prefix covers `/`) |
 | Certificate-name mismatch on the admin-console entrypoint | the placed certificate does not cover `admin.<umbrella domain>`; or `certs/tls.key` is missing so `tls.yml` was deleted (falling back to the built-in self-signed certificate) |
 | 403 on the admin-console entrypoint | `ADMIN_IP_ALLOWLIST` is non-empty and the current origin is not in the list (the `403 Forbidden` comes from `admin-allow`) |

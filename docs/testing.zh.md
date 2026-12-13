@@ -311,6 +311,10 @@ PATH=~/.local/node24/bin:$PATH npm test     # 若测试用到 await using（Node
 >     所以 `count(*) FROM messages` 不等于「人开了几次口」。「一条消息 0 返修」这类验收的写法是 `count(*) … WHERE role = 'user' AND synthetic = false` = 1，
 >     并再看 `runs` 新行（同一条过滤产品自己就在用：`portal/src/session-title.js:216`）。
 >     数总行数是 2026-10-12 夜班演练最初写错的口径，当晚已更正。
+> 12. **容器内发 HTTP 探测要用 `node:http`，不要用 `fetch`**（[measured] 261214，node v22.23.2）：undici 自己管 `Host` 头，
+>     `fetch(url, { headers: { Host: 'manual.example:9999' } })` 到场时 `Host` 仍是真实目标（实测：服务端看到 `127.0.0.1:<port>`），
+>     而 `node:http` 写 `headers: { Host: … }` 到场的就是写进去的值。在按 host 路由的边缘前面，一个静默丢掉 `Host` 的探针会
+>     **满屏 404**，看起来像路由坏了（[measured] 261014）。
 
 ### 1.4 当前验收清单（P1 / P2 / P3）
 

@@ -311,6 +311,10 @@ Security-regression cases (§3.1/§3.2) **cannot be unit tests alone** — they 
 >     `docs/data/schema.sql:235`; the insert is `portal/src/sessions.js:1096-1097`), so `count(*) FROM messages` is not "how often a person spoke". The acceptance
 >     form of a "one message, zero rework" run is `count(*) … WHERE role = 'user' AND synthetic = false` = 1 plus a new `runs` row (the product itself uses the same
 >     filter: `portal/src/session-title.js:216`). Counting all rows was the original mis-count of the 2026-10-12 night-shift drill, corrected that same evening.
+> 12. **A container-side HTTP probe must use `node:http`, not `fetch`** ([measured] 261214, node v22.23.2): undici owns the `Host` header, so
+>     `fetch(url, { headers: { Host: 'manual.example:9999' } })` still arrives with the real target as `Host` (measured: the server saw
+>     `127.0.0.1:<port>`), while `node:http` given `headers: { Host: … }` arrives with exactly the value written. In front of an edge that routes by
+>     hostname, a probe that silently loses its `Host` sees **404 everywhere** and reads like a routing bug ([measured] 261014).
 
 ### 1.4 Current acceptance checklist (P1 / P2 / P3)
 

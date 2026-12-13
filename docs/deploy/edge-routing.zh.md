@@ -223,6 +223,7 @@ compose 的插值默认值、`loadConfig({}).adminPort` 三者逐字比对，任
 | 症状 | 大概率原因 |
 |---|---|
 | 管理台入口连接被拒 | 边缘没重启（静态配置只在启动时读）；或改端口只改了一处（§4） |
+| 整栈看着正常，但预览与内部路由全 404 | `routes.yml` 被**带外**的原子重命名替换（tmp + `mv`）：file provider 的 watcher 不一定会接住这个事件（`deploy/traefik/traefik.yml:33-36` 的 `providers.file.watch: true` 只对它真看得见的事件反应），把手是 `docker restart station-edge`（[measured] 261014；容器名 261214 用 `docker ps` 复核） |
 | 管理台入口 404（连 SPA 都 404） | `routes.yml` 没生成管理台段（`adminHost` 缺失）；或 `admin-deny-api` 规则写错（`/api` 前缀盖住了 `/`） |
 | 管理台入口证书名不匹配 | 放的证书没覆盖 `admin.<伞域>`；或 `certs/tls.key` 缺失导致 `tls.yml` 被删（回落内建自签） |
 | 管理台入口 403 | `ADMIN_IP_ALLOWLIST` 非空且当前来源不在名单里（`403 Forbidden` 来自 `admin-allow`） |
