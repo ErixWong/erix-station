@@ -68,7 +68,7 @@ docker exec station-db psql -U station -d station -At -F'|' -c \
 「每拍几条语句」用**假 pool** 跑一次真实函数计数（`runRoutesOnce` / `reconcileOnce` / `reapExpiredRuns` …），
 拍频是代码常量；两者相乘再与 §2 的表扫增量对量级：
 
-| 循环 | 语句/拍（空闲时，[measured]） | 改前拍频 | 改前 ≈语句/秒 | **本单之后** | 之后 ≈语句/秒 |
+| 循环 | 语句/拍（空闲时，实测） | 改前拍频 | 改前 ≈语句/秒 | **本单之后** | 之后 ≈语句/秒 |
 |---|---|---|---|---|---|
 | provisioner | **32**（6 个 FDE 稳态；1 个 FDE 是 7 ⇒ 每 FDE 5 条 + 每拍两次 `readFdeDesired`） | 1/5s | **6.4** | 空闲退避到 15s | **2.1** |
 | onboarding | **3**（`BEGIN` + `SELECT … FOR UPDATE SKIP LOCKED` + `COMMIT`） | 1/5s | 0.6 | 空闲退避到 30s | 0.1 |
@@ -79,7 +79,7 @@ docker exec station-db psql -U station -d station -At -F'|' -c \
 | materializer（#506） | **4** | 1/2s | 2.0 | 本单没动 | 2.0 |
 
 **结论 1（本单的份额）**：三个被退避的循环合计 7.6 → 2.3 语句/秒，省掉约 **5 条语句/秒**，
-与[measured]里 `containers` / `users` / `fde_networks` 三张表的份额一致（交叉验证成立）。
+与实测里 `containers` / `users` / `fde_networks` 三张表的份额一致（交叉验证成立）。
 
 **结论 2（判据 1 的 <3/秒 本单达不到，这不是漏做）**：本单没动、也不许动的 #506 那两个 outbox 循环
 空闲地板就是 **2s × 4 条语句 × 2 个循环 = 4 条语句/秒**，已经单独高于 3/秒；再叠上 §4 那部分 HTTP 侧份额。
@@ -94,7 +94,7 @@ docker exec station-db psql -U station -d station -At -F'|' -c \
 |---|---|---|
 | provisioner | `readFdeDesired`（`users`/`fde_networks`/`containers`）+ 每 FDE 锁内重读 `fde_networks` + 两条 `containers` UPDATE | ❌（本模块唯一的 `chat_sessions` 出现在 `deprovisionFde` 的两个事务里，不在对账路径） |
 | onboarding / offboarding | `fde_onboarding` / `fde_offboarding` 的认领 SELECT + UPDATE | ❌（`offboarding.js` 里那条 `UPDATE runs … FROM chat_sessions` 在 `disable-user` 步骤里，只有**真在销号**时才跑） |
-| reaper | `run_queue JOIN runs`（§3 [measured] 1 条） | ❌（合成 `run_end` 才碰会话，那要有到期租约） |
+| reaper | `run_queue JOIN runs`（§3 实测 1 条） | ❌（合成 `run_end` 才碰会话，那要有到期租约） |
 | routes / materializer | `*_outbox` 认领 + `*_revisions` | ❌ |
 | drift monitor | `readRouteDesiredState` + 三份文件 | ❌ |
 
@@ -106,7 +106,7 @@ docker exec station-db psql -U station -d station -At -F'|' -c \
    `run_queue` 44 与 `runs` 54 这两项（reaper 自己每拍只有 1 条）。
 2. **agentd 心跳**（`ERIX_HEARTBEAT_MS` 默认 15000）：每次心跳 1 条 `containers` UPDATE +
    `getFdeLlmHeartbeatModels`（`fde_llm_bindings`）+ listeners 整批替换（`port_observations`
-   `SELECT`+`DELETE`）。这与[measured]的 `fde_llm_bindings` 0.46/秒、`port_observations` 0.66/秒 对得上。
+   `SELECT`+`DELETE`）。这与实测的 `fde_llm_bindings` 0.46/秒、`port_observations` 0.66/秒 对得上。
 
 **没做到的那一步**：把「0.86/秒」精确拆到 1 还是 2。本机没有可用的语句级计数（§1.1），
 Traefik 访问日志与 portal 请求日志都不打，所以拿不到决定性读数——**这一格按「未精确拆分」交付**，
