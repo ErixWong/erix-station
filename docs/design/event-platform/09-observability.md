@@ -143,9 +143,9 @@ the raw error codes in `reason`, `worktree_path` —— those belong to the admi
 
 ⚠ `human_present` **states a neutral fact and never blames the user** (it does not say "because you were talking").
 
-## 4. 管理台：List + Filter Panel
+## 4. The admin console: List + Filter Panel
 
-新 tab「执行历史」，与「模板」并列：
+A new tab "Execution history", alongside "Templates":
 
 ```
 用户 / 模型 / 仓库 / 发信 / 证书 / 号池 / 模板 / 执行历史
@@ -173,23 +173,23 @@ the raw error codes in `reason`, `worktree_path` —— those belong to the admi
 └────────────────────────────────────────────────────────────────────┘
 ```
 
-### 4.1 筛选器五个，全部落在索引列上
+### 4.1 Five filters, all of them landing on indexed columns
 
-| 筛选 | 取值 | 为什么必须有 |
+| Filter | Values | Why it must exist |
 |---|---|---|
-| 模板 | `全部` + 每个模板 | 定位是哪个模板的问题 |
-| **状态** | `done` / `failed` / `skipped` / `running` | **必须分开** —— 「跳过」和「失败」是两回事 |
-| **判决** | `通过` / `整改` / `未证实有改动` / `需人工` / `未判` | 质量一眼看 |
-| 时间 | 近 24h / 7 天 / 30 天 / 自定义 | 默认 7 天（表无限增长） |
-| 用户 | 全部 + 用户名列表 | 定位到人（**不到会话**） |
+| template | `All` —— the emitted option label is macro.filter.allTemplates `全部模板` at portal/frontend/src/i18n/locales/zh-CN.ts:2345 | pin down which template has the problem |
+| **status** | `done` / `failed` / `skipped` / `running` | **they must stay separate** —— "skipped" and "failed" are two different things |
+| **verdict** | `通过` / `整改` / `未证实有改动` / `需人工` / `未判` —— the five zh labels the platform emits: keys verdict.pass / red / noop / human / unclassified at portal/frontend/src/i18n/locales/zh-CN.ts:2366-2370; the en labels read Pass / Rework / Change unproven / Needs a human / Unjudged | quality at a glance |
+| time | last 24h / 7 days / 30 days / custom | default 7 days (the table grows without bound) |
+| user | everyone + the list of user names | pin down the person, **not the session** |
 
-⚠ **筛选后的汇总要跟着变** —— 否则「通过 320 (88.6%)」和筛出来的 3 行对不上，
-用户会以为坏了。
+⚠ **The summary has to follow the filter** —— otherwise "Pass 320 (88.6%)" would not line up with the 3 rows the filter returned,
+and the user would assume something is broken.
 
-⚠ **没有 session 列、没有「点进会话」的链接**（决策者 2026-11-15：不允许管理后台跟踪特定会话，
-那是 FDE 用户自己的事）。点行展开的是**事实**，不是会话。
+⚠ **No session column, no "open the session" link** (decision-maker, 2026-11-15: the admin back office may not track
+a specific session, that is the FDE user's own business). Expanding a row reveals **facts**, not the session.
 
-### 4.2 详情：事实 + 时间线
+### 4.2 Details: facts + timeline
 
 ```
 ┌ run 4b02 · 完成审查 · 默认 ────────────────────────────┐
@@ -209,20 +209,20 @@ the raw error codes in `reason`, `worktree_path` —— those belong to the admi
 └───────────────────────────────────────────────────────┘
 ```
 
-**「时间线」是诊断的关键** —— 光有最终状态无法判断卡在哪一步。
+**The "timeline" is the key to diagnosis** —— with only the final state you cannot tell which step wedged.
 
-### 4.3 为什么管理员需要这个页
+### 4.3 Why the admin needs this page
 
-| 场景 | 没有它会怎样 |
+| Scenario | What happens without it |
 |---|---|
-| 模板建完没人用 | 不知道是没触发、还是触发了全被跳过 |
-| 某模板一直 `unclassified` | 用户抱怨「审查没用」，管理员查不到根因 |
-| 成本突然涨了 | 只能看总账，不知道是哪个模板 |
-| 要停用一个模板 | 不知道影响面（多少次、多少人） |
-| **`audience=admin` 的模板自己跑的结果** | 号池审计跑完了，管理员没地方看结论 |
+| a template is built and nobody uses it | you cannot tell whether nothing ever fired, or everything fired and every one was skipped |
+| one template keeps coming back `unclassified` | users complain "the review is useless", the admin cannot find the root cause |
+| cost suddenly rises | you can only see the grand total, not which template caused it |
+| you want to disable a template | you cannot see the blast radius (how many runs, how many people) |
+| **the results of a template with `audience=admin` running on its own** | the pool audit ran to completion and the admin has nowhere to read its conclusion |
 
-最后一行是「管理员也要运行模板」的直接后果：**admin-scope 模板不回灌到任何用户会话，
-只有管理台能看它的结果**。
+The last row is the direct consequence of "admins run templates too": **an admin-scope template feeds back into no user session,
+only the admin console can show its result**.
 
 ## 5. 两边差异（一张表）
 
