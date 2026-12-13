@@ -2338,33 +2338,33 @@ Errors:
 
 ### 4.6 `GET /api/runs/:id`
 
-run 详情（Run 对象，§4.1）。用于查看已结束 run 的 `termination` / `usage` / `error`（如 `rate_limited`），以及审批卡片跳转。`model` 是 **claim 时刻的绑定名快照**（#1088，非 runner 回报真值；差异不是硬上限，见 §4.1 Run 表与 `model.md` §1.7）。（例子自 erix-agent 0.33.0 起从 `checkpoint_failed` 换过来——那个码已不再产出，旧档案里仍有；见 §6.2。）
+Run detail (the Run object, §4.1). Used to inspect the `termination` / `usage` / `error` of a finished run (e.g. `rate_limited`), and for approval-card redirects. `model` is **a snapshot of the binding name taken at claim time** (#1088, not the true value reported back by the runner; a difference is not a hard ceiling, see the §4.1 Run table and `model.md` §1.7). (The example was switched away from `checkpoint_failed` since erix-agent 0.33.0——that code is no longer produced, but it still appears in old archives; see §6.2.)
 
-### 4.6a `GET /api/runs/:id/artifact`（issue #64 R1）
+### 4.6a `GET /api/runs/:id/artifact` (issue #64 R1)
 
-run 终态产物 bundle 取回（runner §6.6）。鉴权：**admin 或 run 属主**（session cookie；非属主 404，不泄露存在性——与 §4.6 同口径）。
+Retrieval of the terminal-state artifact bundle of a run (runner §6.6). Auth: **admin or the run's owner** (session cookie; a non-owner gets 404, existence is not leaked——same rule as §4.6).
 
-- 该 run 有产物（agentd 终态清场前经 U13 上传）→ `200`，`Content-Type: application/gzip` 流式返回 tar.gz（`Content-Disposition: attachment; filename="<runId>.tar.gz"`；`X-Artifact-Truncated` 标记是否被 20MB 上限截断）。包内结构：`diff.patch`（git diff HEAD，含 staged）+ `files/NNNNNN`（新文件快照，真实路径见 manifest）+ `manifest.json`。
-- 无产物（空变更未上传 / run 不存在 / 非属主）→ `404 not_found`。
+- The run has artifacts (uploaded by agentd via U13 before the terminal-state cleanup) → `200`, a tar.gz streamed back with `Content-Type: application/gzip` (`Content-Disposition: attachment; filename="<runId>.tar.gz"`; `X-Artifact-Truncated` marks whether it was truncated by the 20MB ceiling). Layout inside the bundle: `diff.patch` (git diff HEAD, includes staged) + `files/NNNNNN` (snapshots of new files, the real paths are in the manifest) + `manifest.json`.
+- No artifact (empty change not uploaded / run does not exist / not the owner) → `404 not_found`.
 
-### 4.7 端口列表
+### 4.7 Port list
 
-> ⚠ **已退役（P5 去项目化）**：实现对该方法返回 `410 project_api_retired`（`portal/src/http.js`）；以下正文是 P5 之前的历史契约，只作历史参考，不得当现行契约
+> ⚠ **Retired (P5 de-projectization)**: the implementation returns `410 project_api_retired` for this method (`portal/src/http.js`); the body below is the pre-P5 historical contract, kept for historical reference only, and must not be treated as the current contract
 
-> 本节只覆盖**已退役的项目维度**列表与未交付的 `PATCH /api/ports/:id`。**现役的列端口端点（本人 / 管理员）与
-> 管理员改块（= 搬迁）在 §4.7a**（issue #246 交付②）。
+> This section covers only the **retired project dimension** list and the undelivered `PATCH /api/ports/:id`. **The current port-listing endpoints (self / admin)
+> and the admin block change (= relocation) are in §4.7a** (issue #246 delivery ②).
 
-> ⚠ **实现状态（#242 端点全量自检，2026-10-11 实测）**：本节只描述 `GET /api/projects/:id/ports`（已退役 `410`，留档只读）与 `POST /api/ports/:id/preview-ticket`（活端点）。
-> 而 **`PATCH /api/ports/:id` 没有实现**：`http.js` 用户面分派（401–583）无该分支，只有 `preview-ticket` 一条子路径正则；真机 `PATCH /api/ports/<真实 id>` → `404 not_found`。
-> 下方的 `200 / 403 / 400 / 404` 契约属**未交付的写入口**（读侧 `exposure` 免票判定在 `preview.js` 已实现）——**已裁决不交付**（#250）。
-> 理由：预览不对外分享（测试环境会被当成生产），而 `public` 的语义就是「拿链接就能打开」——补这个写入口等于主动开门。
-> 真要把契约补上，口径是：**UPDATE + 一行审计 + materialize revision，同事务，不碰 route outbox**
-> （实测：`routes.js` 零 `exposure` 分支，每条 router 一律挂 forwardAuth，可见性由 portal 每请求动态判——**不需要重建路由**；
-> 要 materialize 只因 `materializer.js:109` 会把 `exposure` 带进容器内 `ports.json`，否则 FDE 自己看到的可见级别是过期的）。
+> ⚠ **Implementation status (#242 full endpoint self-check, measured 2026-10-11)**: this section describes only `GET /api/projects/:id/ports` (retired `410`, kept read-only for the record) and `POST /api/ports/:id/preview-ticket` (a live endpoint).
+> whereas **`PATCH /api/ports/:id` is not implemented**: the user-facing dispatch in `http.js` (401–583) has no such branch, and there is only one sub-path regex, the one for `preview-ticket`; on a real machine `PATCH /api/ports/<real id>` → `404 not_found`.
+> The `200 / 403 / 400 / 404` contract below belongs to an **undelivered write entry point** (the read-side `exposure` no-ticket decision is already implemented in `preview.js`)——**ruled not to be delivered** (#250).
+> Rationale: previews are not shared outside (the test environment would be taken for production), and the meaning of `public` is exactly "anyone with the link can open it"——adding this write entry point would be opening the door deliberately.
+> If the contract is to be completed after all, the rule is: **UPDATE + one audit line + materialize revision, in the same transaction, without touching the route outbox**
+> (measured: `routes.js` has zero `exposure` branches, every router unconditionally mounts forwardAuth, and portal decides visibility dynamically per request——**no route rebuild is needed**;
+> materialize is needed only because `materializer.js:109` carries `exposure` into the in-container `ports.json`, otherwise the visibility level the FDE sees for themselves would be stale).
 
 #### `GET /api/projects/:id/ports`
 
-响应 **`410`**（现行，`project_api_retired`）；~~`200`~~（P5 前历史）：
+Response **`410`** (current, `project_api_retired`); ~~`200`~~ (pre-P5 history):
 
 ```json
 {
@@ -2385,25 +2385,25 @@ run 终态产物 bundle 取回（runner §6.6）。鉴权：**admin 或 run 属�
 }
 ```
 
-| 字段 | 说明 |
+| Field | Description |
 |---|---|
-| `scope` | `project` \| `run`。**Q5 已决**（迁移 `0018` 放开第三值 `fde`：FDE 主机级号池，`run_id` 恒 NULL；项目级仅存量）。本节是 P5 前的历史契约，**现役**列端口见 §4.7a（`scope` 恒 `fde`） |
-| `role` | `frontend` \| `backend` \| `debug` \| `spare`（规格 §8.2 端口块用途） |
-| `url` | 由 portal 与 Traefik 路由同源生成（规格 §8.1）；前端**只展示/跳转此 url，永不自行拼接** |
-| `exposure` | `private`（默认）\| `org-visible` \| `public`（规格 §6.5） |
+| `scope` | `project` \| `run`. **Q5 settled** (migration `0018` opens the third value `fde`: a host-level number pool for the FDE, `run_id` is always NULL; project level only for legacy stock). This section is the pre-P5 historical contract; for the **current** port listing see §4.7a (`scope` is always `fde`) |
+| `role` | `frontend` \| `backend` \| `debug` \| `spare` (spec §8.2 port-block purposes) |
+| `url` | generated from the same source by portal and the Traefik route (spec §8.1); the frontend **only displays / jumps to this url, never concatenates it on its own** |
+| `exposure` | `private` (default) \| `org-visible` \| `public` (spec §6.5) |
 | `state` | `allocated` \| `active` \| `released` |
 
 #### `PATCH /api/ports/:id`
 
-请求：`{ "exposure": "org-visible" }`。
-响应 `200`：更新后的 PortAllocation。
-错误：
+Request: `{ "exposure": "org-visible" }`.
+Response `200`: the updated PortAllocation.
+Errors:
 
-| HTTP | code | 场景 |
+| HTTP | code | scenario |
 |---|---|---|
-| 403 | `forbidden` | 非 admin 申请 `public`（规格 §6.5：public 默认不给） |
-| 400 | `validation_failed` | 请求体非法（如 `exposure` 不在枚举内） |
-| 404 | `not_found` | allocation 不存在；已 `released` 的 allocation 视同不存在 |
+| 403 | `forbidden` | a non-admin requesting `public` (spec §6.5: public is not granted by default) |
+| 400 | `validation_failed` | invalid request body (e.g. `exposure` not in the enum) |
+| 404 | `not_found` | the allocation does not exist; an already `released` allocation is treated as non-existent |
 
 ### 4.7a 预览端口列表与管理员改块（issue #246 交付②）
 
