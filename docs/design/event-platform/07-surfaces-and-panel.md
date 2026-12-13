@@ -621,43 +621,43 @@ The same delegate-drawer shape as `#8.103`: single flight, visibility gating, st
 
 ---
 
-## 17. 空态：**四种业务态 + 三种技术态**
+## 17. Empty states: **four business states + three technical states**
 
-「什么都没发生」是这个面板最常见的状态，所以空态不能是一句"暂无数据"。
-而且**加载失败不能伪装成空** —— 这是站内既有口径（`DelegateChildDrawer.vue:265-305`、
-`PreviewPortsPanel.vue:266-280` 都把首次加载 / 错误 / 空列表分开渲染）。
+"Nothing happened" is the most common state of this panel, so the empty state cannot be one line of "no data".
+And **a load failure must not be disguised as empty** —— that is the site's existing rule (`DelegateChildDrawer.vue:265-305`,
+`PreviewPortsPanel.vue:266-280` both render the first load / the error / the empty list separately).
 
-### 17.1 技术态（与业务态分开，不可合并）
+### 17.1 Technical states (kept separate from the business states, never merged)
 
-| 情形 | 该说什么 |
+| Situation | what to say |
 |---|---|
-| 首次加载中 | skeleton / 「加载中」，**不显示空文案** |
-| 加载失败 | 「加载失败」+ 重试按钮 + 错误原文（过 `toDisplayText`） |
-| 无权限（会话不属于你） | 「无权查看」，**不伪装成「没有记录」** |
+| first load in progress | skeleton / "loading", **no empty-state text** |
+| load failed | "load failed" + a retry button + the raw error text (passed through `toDisplayText`) |
+| no permission (the session is not yours) | "no permission to view", **never disguised as "there are no records"** |
 
-### 17.2 业务空态（四种）
+### 17.2 Business empty states (four kinds)
 
-| 情形 | 该说什么 |
+| Situation | what to say |
 |---|---|
-| 没启用任何模板 | 「这个会话没挂模板」+ 一个「选择模板」按钮（直达下拉） |
-| 启用了但从没触发 | 「已启用 2 个，还没触发过。上次评估 12:03:11」 |
-| 启用了但一直被跳过 | 「最近 5 次都被跳过：额度用完 ×3、静默时段 ×2」+ 一句「要调额度吗」 |
-| 筛选后为空（如只看失败） | 「没有匹配的记录」+ 清除筛选 |
+| no template enabled | "this session has no template attached" + a "choose template" button (straight to the dropdown) |
+| enabled but never triggered | "2 enabled, none has triggered yet. Last evaluated 12:03:11" |
+| enabled but always skipped | "the last 5 were all skipped: quota used up ×3, quiet hours ×2" + one line "want to adjust the quota?" |
+| empty after filtering (e.g. only failures) | "no records match" + clear the filter |
 
-### 17.3 ⚠ 健康告警**不放在流水的空白区**
+### 17.3 ⚠ The health alert does **not go into the blank area of the run stream**
 
-初稿把「评估循环没跑」列在空态里，**位置错了**：它是平台健康，不是业务空态。
-应放在抽屉**顶部状态条**（与流水列表分离）：
+The first draft listed "the evaluation loop is not running" among the empty states; **the placement was wrong**: it is platform health, not a business empty state.
+It belongs in the **status bar at the top of the drawer** (separated from the run list):
 
 ```
 ⚠ 上次评估在 47 分钟前，预期每 60 秒一次 · 宏可能不生效
 ```
 
-理由：
+Reasons:
 
-- 空态区的文案会被当成「我这边没配置好」，而这是**平台的问题**
-- 它可能在**有记录**时也存在（循环卡住但历史还在）⇒ 放空态里就永远看不见
-- 必须给**最后成功时刻 + 预期频率 + 下一步**三个信息，否则用户不知道要不要管
+- text in the empty-state area is read as "my side is not configured", while this is **the platform's problem**
+- it can also exist when there **are records** (the loop is stuck but the history is still there) ⇒ put it in the empty state and it is never seen
+- it must give the **three pieces of information: last success time + expected frequency + next step**, otherwise the user cannot tell whether to act
 
 ---
 
