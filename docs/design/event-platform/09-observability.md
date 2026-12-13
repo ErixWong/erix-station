@@ -235,7 +235,7 @@ only the admin console can show its result**.
 | session link | ❌ | ✅ (it is this very session) |
 | paging | keyset + load more | the latest 20 rows, scroll to load |
 
-## 6. 数据来源（不新建表）
+## 6. Where the data comes from (no new table)
 
 ```
 macro_runs  已有：assignment_id · anchor · criterion · bucket · status
@@ -247,12 +247,12 @@ macro_runs  已有：assignment_id · anchor · criterion · bucket · status
   LEFT JOIN runs (child_run_id) → usage（token / 轮数）
 ```
 
-**一个查询、三表 JOIN**（不是「一个 JOIN」），不需要事件总线、不需要物化视图。
-⚠ 模板用 `LEFT JOIN`：软删的模板也要能显示出名字（[07](07-surfaces-and-panel.md) §2.3 末）。
-⚠ 硬删只发生在「没有任何 `macro_runs` / `notifications` 指着它」时 —— 所以 `LEFT JOIN` 只为软删兜底，不会因为硬删丢历史。
+**One query, a three-table JOIN** (not "one JOIN"); no event bus, no materialised view.
+⚠ The templates side uses `LEFT JOIN`: a soft-deleted template must still be able to show its name (end of [07](07-surfaces-and-panel.md) §2.3).
+⚠ A hard delete only happens when "nothing in `macro_runs` / `notifications` points at it" —— so `LEFT JOIN` only backstops soft deletes; a hard delete cannot lose history.
 
-⚠ **新增一列**：`macro_assignments.last_evaluated_at`（§1 的水位线）。
-这是本文唯一需要加到数据形状里的字段 —— 没有它，问题 ① 无法回答。
+⚠ **One new column**: `macro_assignments.last_evaluated_at` (the watermark from §1).
+This is the only field this document needs to add to the data shape —— without it, question ① cannot be answered.
 
 ## 7. 分页与保留
 
