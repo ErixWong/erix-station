@@ -539,9 +539,9 @@ An evaluation whose predicate did not match **does not enter the run stream**, y
 
 ---
 
-## 14. 审查链怎么显示
+## 14. How the review chain is displayed
 
-一次审查触发会生出 2–3 条记录，它们**不是并列的**，是一条链：
+One review trigger gives birth to 2–3 records, and they are **not peers** —— they are one chain:
 
 ```
 run 9f3a 结束（judge_done）
@@ -551,11 +551,11 @@ run 9f3a 结束（judge_done）
                  └─ 转人工 → 邮件已发
 ```
 
-显示形态：**默认折叠，首屏只给摘要 + 当前终态**。
+Display shape: **collapsed by default; the first screen gives only the summary + the current end state**.
 
-初稿写「不做折叠 —— 四级折起来反而看不见」，**那条是错的**：
-在 480–520px 的覆盖抽屉里，四级链的 run id、报告、动作文字会把主信息挤到看不见
-（`DelegateChildDrawer.vue:322-330` 的工具行已经靠截断才放得下）。
+The first draft wrote "no collapsing —— four levels folded up become harder to see", **and that was wrong**:
+inside a 480–520px overlay drawer, the run ids, reports and action text of a four-level chain would squeeze the main information out of view
+(`DelegateChildDrawer.vue:322-330` toolbar row already fits only thanks to truncation).
 
 ```
 run 9f3a 结束
@@ -564,19 +564,19 @@ run 9f3a 结束
              └─ 转人工 · 已发邮件给 alice
 ```
 
-四条口径：
+Four rules:
 
-1. **默认最多两层**，更深的收成「另有 N 步」
-2. **链的末端必须常显**（`转人工 · 已发邮件给 alice` / `发送失败`），
-   即使它在第三层 —— 否则用户看到「整改」不知道接下来会发生什么
-3. **竖线只在有子步骤时画**，单条记录不画连接线
-4. **run id 与报告全文进详情**，不复制进流水行
+1. **at most two levels by default**; anything deeper collapses into "N more steps"
+2. **the end of the chain must always stay visible** (`escalated to a human · email sent to alice` / `sending failed`),
+   even when it sits on the third level —— otherwise a user seeing `整改`, the zh verdict label macro.verdict.red at zh-CN.ts:2367, has no idea what happens next
+3. **the vertical line is drawn only when there are child steps**; a single record gets no connector
+4. **the run id and the full report belong to the detail view**, they are not copied into the run-stream row
 
-不做图形化树、不做时间线视图 —— 第一版深度 ≤ 1（[11](06-execution-and-recovery.md) §13.3），
-缩进 + 竖线够用。
+No graphical tree, no timeline view —— the first version's depth is ≤ 1 ([11](06-execution-and-recovery.md) §13.3),
+indentation + a vertical line are enough.
 
-⚠ 链的**末端必须明确**：`转人工` 那一行要写清「已发邮件给 alice」。
-否则用户看到「整改」却不知道接下来会发生什么。
+⚠ **The end of the chain must be explicit**: the "escalated to a human" line has to say "email sent to alice" plainly.
+Otherwise the user sees `整改`, the zh verdict label at zh-CN.ts:2367, and does not know what comes next.
 
 ---
 
