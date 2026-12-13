@@ -155,17 +155,17 @@ back to the fixed 5s cadence from before #520 (now that can actually be configur
 `station-portal.environment` (four `grep -c` checks all return 0) ⇒ on any standard deployment they are equally air.
 The fix has the same shape as this section: four interpolation lines + adding them to the same three-leg criterion.
 
-## 7. offboarding 的 1h 工作区清理：阈值不变，**节拍会晚**（LOW-3 的准口径）
+## 7. offboarding's 1h workspace sweep: the threshold is unchanged, **the cadence can be late** (the accurate wording for LOW-3)
 
-它不是独立定时器，而是**销号循环里每拍检查一次**的时间门（`now() - lastSweepAt >= SWEEP_INTERVAL_MS`）。
-所以 #520 把空闲拍退到 30s 之后，三种说法只有一种对：
+It is not an independent timer but a time gate **checked once per tick inside the offboarding loop** (`now() - lastSweepAt >= SWEEP_INTERVAL_MS`).
+So after #520 backed the idle tick off to 30s, only one of the three claims below is right:
 
-| 说法 | 对不对 |
+| Claim | Right? |
 |---|---|
-| 「1h 阈值变了」 | ❌ 阈值一个字节没改（`SWEEP_INTERVAL_MS = 60 * 60 * 1000`）|
-| 「会被空闲退避饿死」 | ❌ 闸门与「有没有活」解耦；改成「有活才扫」才会饿死（一个已全部处理完的平台永不扫）|
-| 「完全不影响日程」 | ❌ 检查频率就是它的节拍上限 ⇒ 典型晚 ~max/2（默认 ≈ 15s），**最坏晚一整个空闲拍 ≤ max（默认 30s）** |
+| "the 1h threshold changed" | ❌ the threshold did not change by a single byte (`SWEEP_INTERVAL_MS = 60 * 60 * 1000`) |
+| "it will be starved by the idle backoff" | ❌ the gate is decoupled from "is there any work"; switching it to "sweep only when there is work" is what would starve it (a platform that has finished processing everything would never sweep) |
+| "it does not affect the schedule at all" | ❌ the check frequency is the ceiling of its cadence ⇒ typically late by ~max/2 (default ≈ 15s), **worst case late by one whole idle tick ≤ max (default 30s)** |
 
-对 1h 粒度是噪声；但 `OFFBOARDING_IDLE_BACKOFF_MAX_MS=3600000` 那种配法会把清理拖到最坏晚 1h，
-那已经是拿旋钮改业务语义。判据：用例 C1（假时钟；不拿墙钟当判据 —— #531）。
-复测时要卡「清理是否按时」，请直看 portal 日志里 sweep 那一行的时间戳，别拿 30s 窗口反推。
+At 1h granularity that is noise; but a setting like `OFFBOARDING_IDLE_BACKOFF_MAX_MS=3600000` would drag the sweep to a worst-case lateness of 1h,
+which is already using a knob to change business semantics. Criterion: test case C1 (fake clock; the wall clock is not the criterion —— #531).
+When re-measuring and you have to pin down "did the sweep run on time", look straight at the timestamp of the sweep line in the portal log, do not infer it from a 30s window.
