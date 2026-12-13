@@ -60,7 +60,8 @@ const DENY_INFRA = [
 // EXEMPT：运维交接 / 历史取证账，允许保留**机器坐标**（DENY_INFRA）。
 // 新增 EXEMPT 必须是同类历史账，且写明理由。
 const EXEMPT = new Set([
-  'docs/ops/handoff-2026-10-15.md',
+  // 261214-11：带日期的运维交接 / 取证账已全部退场（临时件搬进冷层与本仓活文档后删除），
+  // 清单暂时为空。往里加东西之前先问：这页是不是该叫 `<主题>.md` 而不是 `<主题>-<日期>.md`？
 ]);
 
 // #897 窄判据（只管可机械判定的事实，不审文本语义）：宿主凭据坐标只许住在 `portal/integration/lib/dev-creds.mjs`。
