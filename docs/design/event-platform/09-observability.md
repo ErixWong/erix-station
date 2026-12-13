@@ -77,10 +77,10 @@ the historical rows tell you "what ran in the past", the watermark tells you "is
 ⚠ **No record ≠ not executed.** Displaying both "no match" and "the loop is dead" as "no records"
 is dressing a platform failure up as ordinary quiet —— a pit this station has fallen into.
 
-## 3. 用户面：会话内值守面板
+## 3. The user surface: the in-session watch drawer
 
-从会话右上角 `⚙ 值守` 打开，**覆盖式右抽屉 480–520px**
-（形态照 `DelegateChildDrawer.vue:217-225`，不是并排，见 [07](07-surfaces-and-panel.md) §11）。
+Opened from the `⚙ Watch` entry at the top-right of a session: **an overlay right drawer, 480–520px wide**
+(the shape follows `DelegateChildDrawer.vue:217-225`, not side by side; see [07](07-surfaces-and-panel.md) §11).
 
 ```
 ┌─ 消息流（被遮罩）────────────────┬ 值守 ─────────────────────────┐
@@ -103,7 +103,7 @@ is dressing a platform failure up as ordinary quiet —— a pit this station ha
 └──────────────────────────────────┴───────────────────────────────┘
 ```
 
-### 3.1 抽屉顶部：订阅卡片（回答「它活着吗」）
+### 3.1 The top of the drawer: the subscription card (answering "is it alive?")
 
 ```
 ┌ 值守 ──────────────────────────────────────┐
@@ -115,33 +115,33 @@ is dressing a platform failure up as ordinary quiet —— a pit this station ha
 └────────────────────────────────────────────┘
 ```
 
-**「上次评估 14:03:12」是用户能看到的唯一平台健康信号。**
-没有它，用户分不清「没触发」和「坏了」。
+**The "last evaluated 14:03:12" line is the only platform-health signal a user can see.**
+Without it, a user cannot tell "it never fired" apart from "it is broken".
 
-### 3.2 用户的筛选只有两个
+### 3.2 The user gets exactly two filters
 
-| 筛选 | 为什么 |
+| Filter | Why |
 |---|---|
-| 模板 | 「我只想看审查的」 |
-| 判决 | 「我只想看没通过的」 |
+| template | "I only want to see the review ones" |
+| verdict | "I only want to see the ones that did not pass" |
 
-⚠ **用户看不到**：`skipped_reason` 的原始枚举（显示成人话）、`snapshot_id`、
-`worktree_path`、`reason` 的原始错误码 —— 那些是管理员诊断面。
+⚠ **Invisible to users**: the raw `skipped_reason` enum (shown to them in human words), `snapshot_id`,
+the raw error codes in `reason`, `worktree_path` —— those belong to the admin's diagnostic surface.
 
-### 3.3 用户看到的 `skipped_reason` 人话对照
+### 3.3 The human-wording mapping of `skipped_reason` that users see
 
-| 内部值 | 用户看到 |
+| Internal value | What the user sees |
 |---|---|
-| `budget_exhausted` | 今日额度用完（20/20）· 琥珀 +「查看额度」 |
-| `quiet_hours` | 静默时段（22:00–08:00） |
-| `human_present` | 你刚发了消息，不插话 |
-| `run_in_progress` | 会话里有 run 在跑 |
-| `deferred` | 会话里有 run 在跑，等它结束再送 |
-| `deferred_timeout` | 等排位超过 10 分钟，放弃 |
-| `active_run_in_cwd` | 同一目录有 run 在跑 |
-| `cancelled_by_user` | 你取消了值守 |
+| `budget_exhausted` | `今日额度用完` (sample count 20/20) · amber + "view quota" —— the zh UI label macro.skip.budget at portal/frontend/src/i18n/locales/zh-CN.ts:2374 |
+| `quiet_hours` | `静默时段（22:00–08:00）` —— the zh UI label macro.skip.quietHours at portal/frontend/src/i18n/locales/zh-CN.ts:2375 |
+| `human_present` | `你刚发了消息，不插话` —— the zh UI label macro.skip.humanPresent at portal/frontend/src/i18n/locales/zh-CN.ts:2376 |
+| `run_in_progress` | `会话里有 run 在跑` —— the zh UI label macro.skip.runInProgress at portal/frontend/src/i18n/locales/zh-CN.ts:2377 |
+| `deferred` | `会话里有 run 在跑，等它结束再送` —— the zh UI label macro.skip.deferred at portal/frontend/src/i18n/locales/zh-CN.ts:2378 |
+| `deferred_timeout` | `等排位超过 10 分钟，放弃` —— the zh UI label macro.skip.deferredTimeout at portal/frontend/src/i18n/locales/zh-CN.ts:2379 |
+| `active_run_in_cwd` | `同一目录有 run 在跑` —— the zh UI label macro.skip.activeRunInCwd at portal/frontend/src/i18n/locales/zh-CN.ts:2380 |
+| `cancelled_by_user` | `你取消了值守` —— the zh UI label macro.skip.cancelledByUser at portal/frontend/src/i18n/locales/zh-CN.ts:2381 |
 
-⚠ `human_present` **写中性事实，不归责用户**（不写「因为你在说话」）。
+⚠ `human_present` **states a neutral fact and never blames the user** (it does not say "because you were talking").
 
 ## 4. 管理台：List + Filter Panel
 
