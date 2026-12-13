@@ -5281,19 +5281,19 @@ and the full `/actions` projection with zero audit); the two interleaving cases 
   > an exemption for this item either**: that one says "invisible across replicas", this one says "evicted within the same replica", and the two causes differ.
   > **Ruling ① (bind the buffer capacity to a portal-level hard active-run cap ⇒ structurally exclude eviction) is not done in this ticket**: portal today has no
   > hard active-run cap (claiming is `FOR UPDATE SKIP LOCKED` one row at a time, concurrency is bounded only by the number of runners and the session lease),
-  > 现造一个的爆炸半径超出一个缓冲修复 ⇒ 留后续单，不在本单预支。⚠ 后续修它时注意两条实测：(a) `observe()`
-  > 与 `stage().commit()` 里的 `while (entries.size >= maxEntries) evictOne()` 在「一条都逐不掉」时是**死循环**
-  >（把 `evictOne` 改成「全是活跃就直接 return」的变异实测 `rc=124` 挂死，不是变绿）⇒ 不能只在那里 `return`；
-  > (b) `maxEntries` 目前**没接 config / env**，只活在构造参数的默认值里。
-  > **实现注记（issue #25 裁决）**：「无空洞」只对 **`messages ∪ run_events` 联合序列**成立（两表共用 `chat_sessions.last_seq` 分配器，schema.sql §3）；SSE 只推 `run_events`，故**事件流单独看存在合法空洞**（user 消息、assistant 回写各占一个 seq）。因此客户端**不得**以「seq 跳号」作为重连触发条件（会把合法空洞误判为丢事件，重放后仍跳号 → 无限重连风暴，实测复现）。丢失恢复路径：① 服务端 `resync` 控制帧（缓冲溢出，见下）；② 浏览器 `EventSource` 自动重连天然携带 `Last-Event-ID`（§5.2 补发 `seq > lastEventId`）。前端仅在收到 `resync` 时主动 `close()` + 以 `?last_event_id=<本地已知最大 seq>` 重连。
-  > ⚠ **时间边界（261114-04 审计补）**：上面那句「无空洞只对联合序列成立」**写于 #25，已被 #502 推翻**——
-  > 重复投递先烧 `seq` 再被 `ON CONFLICT DO NOTHING` 丢掉 ⇒ 那一号两张表都不落行，**联合序列也不保证无洞**
-  > （见上面那条 #502 注记与 `docs/data/model.md` §1.12）。原文留着是取证它当时的口径；本注记**仍然有效的部分**
-  > 是后半句：客户端不得拿跳号当重连判据，丢失恢复只走 `resync` 与 `Last-Event-ID` 两条路。
-- 响应头：`Content-Type: text/event-stream`、`Cache-Control: no-cache`、`X-Accel-Buffering: no`。
-- 首连与每 15s 各发一次注释行 `: ping` **与命名事件 `event: ping`（data `{ts}`）**；`ping` 不占 `seq`，发射点是 `portal/src/http.js` 的 `writeSseEvent(res, 'ping', {ts})`。
-- 响应建议携带 `retry: 3000`，指导浏览器断线重连间隔。
-- **`resync` 控制帧**（宿主侧帧，**不属** §5.3 事件类型清单、不带 `seq`/`id`）：服务端补发前的缓冲溢出（上限 1000 条）时，portal 不再静默丢事件——向该连接写 `event: resync` + `data: {"reason":"buffer_overflow"}` 后 `res.end()`。该帧**不带** `last_seq`：重连游标由客户端用自己的本地水位线（已收到的最大 `seq`，含 `messages` 与 `run_events` 共用分配器造成的跳号）维护，服务端缓冲区里的最大 seq 不构成可靠游标（补发/写回窗口内可能漏）。客户端应立刻 `close()` 并以 `?last_event_id=<本地已知最大 seq>` 重连，由补发路径收敛（§5.2）。这是客户端唯一的主动重连触发条件（未知类型忽略原则仍适用于 §5.3 之外的其它扩展类型）。
+  > Inventing one now has a blast radius larger than one buffer fix ⇒ leave it to a follow-up ticket, do not pre-spend it here. ⚠ When later fixing it, note two [measured] findings: (a) `observe()`
+  > and the `while (entries.size >= maxEntries) evictOne()` in `stage().commit()` are an **infinite loop** when "not a single entry can be evicted"
+  >  (the mutation that changed `evictOne` to "if all are active, just return" [measured] `rc=124`, hanging, not turning green) ⇒ you cannot merely `return` there;
+  > (b) `maxEntries` is currently **not wired to config / env**, it only lives in the constructor parameter's default value.
+  > **Implementation note (the issue #25 ruling)**: "no gaps" holds only for the **`messages ∪ run_events` combined sequence** (the two tables share the `chat_sessions.last_seq` allocator, schema.sql §3); SSE only pushes `run_events`, so **the event stream viewed on its own has legitimate gaps** (user messages and assistant write-backs each take one seq). Therefore clients **must not** use "a skipped seq" as the reconnect trigger (it would misjudge a legitimate gap as a lost event, and after replay the numbers still skip → an infinite reconnect storm, [measured] reproduced). Loss-recovery paths: ① the server's `resync` control frame (buffer overflow, see below); ② the browser's `EventSource` automatic reconnect natively carries `Last-Event-ID` (resend of `seq > lastEventId`, §5.2). The frontend only actively `close()`s and reconnects with `?last_event_id=<locally known highest seq>` upon receiving `resync`.
+  > ⚠ **Time boundary (added by the 261114-04 audit)**: the sentence above "no gaps holds only for the combined sequence" **was written at #25 and has since been overturned by #502** ——
+  > a duplicate delivery burns a `seq` first and is then dropped by `ON CONFLICT DO NOTHING` ⇒ neither table lands a row for that number, so **even the combined sequence does not guarantee gap-freeness**
+  >  (see the #502 note above and `docs/data/model.md` §1.12). The original is kept as evidence of what the rule was at the time; the part of this note **that still holds**
+  > is the second half: clients must not treat skipped numbers as the reconnect criterion, and loss recovery goes only through the two paths `resync` and `Last-Event-ID`.
+- Response headers: `Content-Type: text/event-stream`, `Cache-Control: no-cache`, `X-Accel-Buffering: no`.
+- On first connect and once every 15s a comment line `: ping` is sent, **together with the named event `event: ping` (data `{ts}`)**; `ping` does not occupy a `seq`, and the emission point is `writeSseEvent(res, 'ping', {ts})` in `portal/src/http.js`.
+- The response is advised to carry `retry: 3000`, guiding the browser's disconnect-reconnect interval.
+- **The `resync` control frame** (a host-side frame, **not part of** the §5.3 event-type list, carries no `seq`/`id`): when the server-side buffer before resending overflows (cap 1000 entries), portal no longer silently drops events —— it writes `event: resync` + `data: {"reason":"buffer_overflow"}` to that connection and then `res.end()`s. This frame carries **no** `last_seq`: the reconnect cursor is maintained by the client with its own local watermark (the largest `seq` it has received, including the skips caused by the allocator shared by `messages` and `run_events`), and the largest seq inside the server's buffer does not make a reliable cursor (things can be missed within the resend/write-back window). The client should immediately `close()` and reconnect with `?last_event_id=<locally known highest seq>`, letting the resend path converge (§5.2). This is the client's only active reconnect trigger (the ignore-unknown-types principle still applies to other extension types outside §5.3).
 
 每条事件的 wire 格式（**两档两个形状**，#502）：
 
