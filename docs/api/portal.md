@@ -2140,22 +2140,22 @@ GET /api/sessions/:id/delegates/:childRunId?runId=<parentRunId>&tail=100
 | `text` | string | only when `kind ∈ {'text','tool_result'}`: a body fragment (≤120 code points) |
 | `stale` | boolean | the parent run has reached a terminal state **but** the child is still live ⇒ `true` (semantics below) |
 
-成本与降级（每条都有判据）：
+Cost and degradation (every item below has a criterion):
 
-- **只对活态子读账本**（`queued` / `running`）：终态子的终稿在名册 `resultText` 里，抽屉已能看全文 ⇒ 零文件动作。
-- **缓存键 = `(账本绝对路径, size, mtimeMs)`**：`stat` 没变就复用上次摘要，**零 `readFile`**。子 run 是逐消息追加（0.23「一条消息一落盘」）⇒ 2s 一轮里绝大多数命中缓存，稳态成本 ≈ N 次 `stat`。进程内 LRU（256 条 / TTL 5 min），丢失只意味着多读一次盘。
-- 账本 **> 8 MiB ⇒ 不读、不 413**：`{kind:'none', turns:null}`（与账本端点故意的差异：面板不是正文读取面，降级优于报错）。
-- **一条 SQL**：`activity=1` 走 `chat_sessions` × `users` × `runs` 一条 join（顺带取父 run 的 `status` 算 `stale`），不叠加 `resolveScope` 的三条查询。错误顺序仍是 **会话 404 → `runId` 形状 400 → `fde_name` 400 → 父 run 404**（越权的人不该从错误码读出「这个 session 存在」）。
+- **The ledger is read only for live children** (`queued` / `running`): a terminal child's final draft already sits in the roster's `resultText` and the drawer can show it in full ⇒ zero file actions.
+- **Cache key = `(absolute ledger path, size, mtimeMs)`**: if `stat` shows no change, the previous digest is reused, **zero `readFile`**. A child run appends message by message (0.23: "one message, one disk write") ⇒ within a 2s round the overwhelming majority hit the cache, and steady-state cost ≈ N `stat` calls. An in-process LRU (256 entries / TTL 5 min); losing it only means reading the disk one more time.
+- ledger **> 8 MiB ⇒ not read, not a 413**: `{kind:'none', turns:null}` (a deliberate divergence from the ledger endpoint: the panel is not a body-reading surface, degrading beats erroring).
+- **One SQL**: `activity=1` runs a single join over `chat_sessions` × `users` × `runs` (picking up the parent run's `status` along the way to compute `stale`), and does not stack `resolveScope`'s three queries. The error order is still **session 404 → `runId` shape 400 → `fde_name` 400 → parent run 404** (someone without rights must not read "this session exists" out of the status code).
 
-**`stale` 不是「门户判死」**：门户在宿主、名册里的 `pid` 在容器（两个 PID namespace），所以门户**不判死活、不改写名册**。`stale:true` 的真实成因是**后台子**：父 run 终态后 worker 200 ms 就 `process.exit(0)`（`runner/worker.js:1287`），嵌套的子 `runLoop` 随进程消失 ⇒ 引擎的 `finishRun` 永不执行 ⇒ 名册**永久**停在 `running`。前端据此画 ⚪ 且**不计入**活态数（D9 的「⚪ 不得渲染成绿」）。
+**`stale` is not "the portal pronounces death"**: the portal lives on the host while the roster's `pid` lives in the container (two PID namespaces), so the portal **judges neither life nor death and never rewrites the roster**. The real cause of `stale:true` is a **background child**: after the parent run terminates, the worker calls `process.exit(0)` within 200 ms (`runner/worker.js:1287`), the nested child's `runLoop` vanishes with the process ⇒ the engine's `finishRun` never executes ⇒ the roster stays **permanently** at `running`. The frontend therefore draws ⚪ and does **not count it into** the live count (D9's "⚪ must not be rendered as green").
 
-> 为什么要有这个参数而不是让前端自己读账本：面板每 2 s 一轮，前端逐个拉账本端点 = N 个请求 × 每次全量折叠投影（`foldLedgerRecords` → `projectTranscriptForDisplay`）；服务端一次 join + `stat` 缓存能把稳态成本压到「N 次 `stat` + 每 2 s 一条 SQL」。
+> Why this parameter exists instead of letting the frontend read the ledgers itself: the panel runs a round every 2 s, so the frontend pulling ledger endpoints one by one = N requests × a full fold projection each time (`foldLedgerRecords` → `projectTranscriptForDisplay`); one server-side join plus the `stat` cache squeezes the steady-state cost down to "N `stat` calls + one SQL every 2 s".
 
-`messages[]` 是**与主对话同形**的 turn：本仓投影 `projectTranscriptForDisplay`（`portal/src/display-projection.js`，来源见文件头）的输出（`role`/`text`/`blocks`/`toolCalls`/`reasoning`/`round`/`ts`/`key`/`meta` 逐字透传，#95 红线）上叠四个宿主字段 `id`（`<childRunId>:<全量下标>`）/ `seq`（全量下标，所以向前翻页时同一条消息的 id 不漂移）/ `run_id`（= `childRunId`）/ `created_at`。⚠ `created_at` 是**轮行落盘时刻**（投影的 `ts` 读的是载体行），不是消息成型时刻，只当轮级时间戳用。
+`messages[]` are turns **shaped the same as the main conversation**: on top of the output of the in-repo projection `projectTranscriptForDisplay` (`portal/src/display-projection.js`, provenance in its file header) —— with `role`/`text`/`blocks`/`toolCalls`/`reasoning`/`round`/`ts`/`key`/`meta` passed through verbatim (the #95 red line) —— four host fields are stacked: `id` (`<childRunId>:<full-list index>`) / `seq` (the full-list index, so one message's id does not drift when paging backwards) / `run_id` (= `childRunId`) / `created_at`. ⚠ `created_at` is **the moment the round row landed on disk** (the projection's `ts` reads the carrier row), not the moment the message took shape; use it only as a round-level timestamp.
 
-**折叠与切尾的顺序（不得改）**：读全量行 → `portal/src/transcript-fold.js#foldLedgerRecords` → `projectTranscriptForDisplay` → **才** `slice(-tail)`。在原始行上切会把一轮切成半轮（`:msg:<round>:<seq>` 分片行与它的载体行分散在切界两侧），折叠拿到缺片的一轮 ⇒ 工具结果配不上对（#337 的老病根）。⚠ `foldLedgerMessages` / `foldMessageRows` **不在 `erix-agent` 的导出面**（实测 `undefined`，深引被包 `exports` 挡），所以用的是本站镜像——它正是 `runner/lib/store.js#load` 用的同一份口径（两份 `SHARED-FOLD-CORE` 逐字节对拍），也是上游读侧的**超集**（多一道 `partOf` 解链闸）。本站两条入口共用同一份 `planFold`：`session-view.js` 走 `foldTranscriptRows`（DB 行）、这里走 `foldLedgerRecords`（文件记录），不是两套规则。
+**The order of folding and tail-cutting (must not change)**: read the full rows → `portal/src/transcript-fold.js#foldLedgerRecords` → `projectTranscriptForDisplay` → **only then** `slice(-tail)`. Cutting on the raw rows would chop one round into half a round (the `:msg:<round>:<seq>` fragment rows and their carrier row sit on opposite sides of the cut), folding then receives a round with missing pieces ⇒ tool results cannot be paired (the old root cause behind #337). ⚠ `foldLedgerMessages` / `foldMessageRows` **are not on `erix-agent`'s export surface** (measured `undefined`, deep imports are blocked by the package `exports`), so what is used is this site's mirror —— which is exactly the same contract `runner/lib/store.js#load` uses (the two `SHARED-FOLD-CORE` copies cross-checked byte for byte), and a **superset** of the upstream read side (one extra `partOf` chain-resolution gate). This site's two entry points share one `planFold`: `session-view.js` goes through `foldTranscriptRows` (DB rows), here it goes through `foldLedgerRecords` (file records) —— not two rule sets.
 
-**参数与错误**
+**Parameters and errors**
 
 | 情况 | 结果 |
 |---|---|
