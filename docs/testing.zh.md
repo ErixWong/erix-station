@@ -315,6 +315,12 @@ PATH=~/.local/node24/bin:$PATH npm test     # 若测试用到 await using（Node
 >     `fetch(url, { headers: { Host: 'manual.example:9999' } })` 到场时 `Host` 仍是真实目标（实测：服务端看到 `127.0.0.1:<port>`），
 >     而 `node:http` 写 `headers: { Host: … }` 到场的就是写进去的值。在按 host 路由的边缘前面，一个静默丢掉 `Host` 的探针会
 >     **满屏 404**，看起来像路由坏了（[measured] 261014）。
+> 13. **冒烟/验收的探测必须从容器内发起，不要在宿主机发**（[measured] 2026-10-13）：宿主机上的透明代理（iptables OUTPUT 按 owner/cgroup
+>     命中 + 按 Host 路由）会劫持**宿主进程**发往 station 端口的请求，把它送到一个陈旧实例 ⇒ 刚设的新口令回 `401`，
+>     看起来像平台故障；而同一条请求在容器 netns 内发起则是干净的（`200`）。写法：`docker exec station-portal node …`，或
+>     `--net host` 的容器。**别把宿主机 `curl` 的 `401` 读成平台缺陷。**
+>     本机跑的是哪个代理属机器事实
+>     ⇒ 冷层 `~/projects/docs/station-dev-machine.md`，不写进本文。
 
 ### 1.4 当前验收清单（P1 / P2 / P3）
 

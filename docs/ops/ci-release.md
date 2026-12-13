@@ -538,3 +538,25 @@ userspace/port issuance reconciliation → preview ticket-signing chain → de-p
 - `portal/Dockerfile:2` and this repo's §1 frontend step (step ④) follow the same rule: in the image build phase you **must not** set `NODE_ENV=production` inside the builder either.
 - When embedding JS in a workflow, **do not** wrap a multi-line `node -e '...'` in single quotes: a `''` inside the JS closes the shell quote
   (actionlint/shellcheck SC1078 caught this before); always do `cat > "$RUNNER_TEMP/x.mjs" <<'MJS'` and then execute it with `node`.
+- **An old container reporting `healthy` is not deployment evidence for the new version** (retired handoff note of 2026-10-15):
+  the first check of `fde-alice` came back healthy while that container was still running the **previous** image.
+  If the release touched `runner/`, compare image ids before calling the deploy verified
+  (`docker inspect -f '{{.Image}}' fde-<name>` vs the manifest `imageId` — the recipe is §7 step 5 above).
+- **"The mutation did not turn red" has two causes**: a real coverage gap, or **the mutation being a no-op**
+  (adding a pair that already existed in a mapping table ⇒ `rc=0`). Prove the diff really changed behaviour first,
+  then conclude what is covered. Applying this turned one honest "green" into a real coverage gap
+  (`StreamPanel.cardOut` had never been fed a non-special value); after the missing case was added the same mutation went exactly 1 red.
+- **A claim that "the test fake would catch it" must ship with a mutation-test result** (retired drill record of 2026-10-11, #252:
+  the preview-ticket revoke predicate was written `state IN ('active','used')` against a **two-way** CHECK ⇒ 45 consumed tickets
+  hit `23514` on the first change, and the same predicate guarded "did this step release rows" in offboarding, so a retry skipped the
+  whole revocation while the step was recorded `done`, leaving 21 rows of residue).
+- **A PR can be merged before your last push lands**: a design PR merged only its first version and the three audited revisions
+  stayed on the branch (main kept the old text). Before merging confirm **PR head SHA == the SHA you verified**;
+  after merging, `git log` + `grep` main for the final text — if something is missing, rebase onto current main and open another PR
+  (**do not** force-push an already merged branch). (retired handoff note of 2026-11-30)
+- **Work in a dedicated worktree and check the branch before committing**: on a shared tree a parallel session switched the branch
+  between `git switch -c` and the commit, so the commit landed on someone else's branch. The remedy that does not damage their work is
+  `git branch -f <your branch> <that commit>` — never reset someone else's branch. `git branch --show-current` before every commit.
+  (retired handoff note of 2026-11-30)
+- **Before reporting "the worker delivered nothing", check the worktree's reflog**: the work may already be committed, and re-dispatching
+  then puts two writers in one worktree (it had already cost a red run the night before it was written down). (retired handoff note of 2026-10-15)
