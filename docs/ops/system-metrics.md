@@ -1,34 +1,36 @@
-# 宿主资源监控（系统监控指标）：运维怎么做（issue #650）
+# Host resource monitoring (system metrics): how to operate it (issue #650)
 
-> **这一页只回答「怎么做」**：怎么关、怎么加盘、怎么读数、保留期怎么清、什么时候才该换方案。
-> 数据形状与字段语义在 `docs/data/model.md` §1.34–§1.35，API 契约在 `docs/api/portal.md` §4.20，
-> 参数登记在 `docs/env.md` §10.5，立案理由与决策账在 GitHub issue #650（本文不重复）。
-> 实现只有一处：`portal/src/system-metrics.js`（采样 / 落库 / 分桶 / API 载荷）+ `cli.js serve` 起采样器
-> + `internal.js` 的 reaper 清理槽 + `http.js` 的 `GET /api/admin/system/metrics`。
+> **Language:** English · [简体中文](system-metrics.zh.md)
 
-## 1. 它是怎么跑起来的（一句话形状）
+> **This page answers only "how to do it"**: how to switch it off, how to add a disk, how to read the numbers, how the retention window is cleaned, and when it is time to change approach.
+> The data shape and field semantics live in `docs/data/model.md` §1.34–§1.35, the API contract in `docs/api/portal.md` §4.20,
+> the parameters are registered in `docs/env.md` §10.5, and the reason for filing plus the decision ledger live in GitHub issue #650 (not repeated here).
+> There is exactly one implementation: `portal/src/system-metrics.js` (sampling / writing / bucketing / API payload) + the sampler started by `cli.js serve`
+> + the reaper cleanup slot in `internal.js` + `GET /api/admin/system/metrics` in `http.js`.
 
-`cli.js serve` 起一个采样器：每 `SYSTEM_METRICS_INTERVAL_SECONDS`（默认 30s）一拍，读容器内的
-`/proc/stat` `/proc/meminfo` `/proc/loadavg` `/proc/uptime` + `fs.statfsSync(各配置路径)` +
-Docker `/containers/json`，然后 ① 把这一拍留在**进程内**（给卡片）② 一个事务写
-`system_metrics` + `system_metrics_disks`（给历史曲线）。读面只有一个：
-`GET /api/admin/system/metrics`（admin only）。采样器**只在 `serve` 里起**，`createServer`（测试/e2e 用）不起它。
+## 1. How it runs (the shape in one sentence)
 
-## 2. 保留期与清理节拍
+`cli.js serve` starts one sampler: one tick every `SYSTEM_METRICS_INTERVAL_SECONDS` (default 30s), reading
+`/proc/stat` `/proc/meminfo` `/proc/loadavg` `/proc/uptime` inside the container + `fs.statfsSync(each configured path)` +
+the Docker `/containers/json`, and then ① it keeps that tick **in the process** (for the cards) ② one transaction writes
+`system_metrics` + `system_metrics_disks` (for the history chart). There is exactly one read surface:
+`GET /api/admin/system/metrics` (admin only). The sampler **is only started inside `serve`**; `createServer` (used by tests/e2e) does not start it.
 
-- **保留多久**：`SYSTEM_METRICS_RETENTION_DAYS`，默认 **30 天**（合法区间 1–365；越界值 `console.warn` 后
-  **回落默认**，不是夹到边界）。
-- **多久清一次**：**每小时一次**——挂在 `internal.js` reaper 已有的**小时级清理槽**上（与幂等键过期清理同一个槽），
-  一小时一个事务。**不单独起循环**，也不按采样拍清。
-- **怎么清**：`purgeSystemMetrics()` 一句
-  `DELETE FROM system_metrics WHERE sampled_at < now() - make_interval(days => $1) AND sampled_at < (SELECT MAX(sampled_at) …)`；
-  磁盘行不单独清，靠 `system_metrics_disks` 的 `ON DELETE CASCADE` 跟着走。
-  尾句是**保住最新一拍**：采样器停很久再启动时，「now() − 30d」可能已经晚于库里唯一那批旧行，全删会让历史图彻底空白。
-- **`ENABLED=0` 时照清**：采样停了但旧行还得按保留期缩，否则「关掉采样」反而让表永远堆在那儿。
-- **清理失败只 warn**：历史图少清一小时不弄坑任何东西，reaper 的主职（租约回收）不许被它拖住。
-- **膨胀量级**：30s 拍频 ⇒ 一天 2,880 行主表行、30 天 86,400 行（磁盘行 = 拍数 × 已监控文件系统数）。
-  想减一半体积就调大拍频，这是唯一旋钮；不需要分区，也不需要汇总层。
-- 看当前占用（共享 dev 栈，一律只读）：
+## 2. Retention window and cleanup cadence
+
+- **How long is kept**: `SYSTEM_METRICS_RETENTION_DAYS`, default **30 days** (legal range 1–365; an out-of-range value
+  **falls back to the default** after a `console.warn`, it is not clamped to the boundary).
+- **How often it is cleaned**: **once per hour** — hung on the **hourly cleanup slot** `internal.js`'s reaper already has
+  (the same slot as the idempotency-key expiry sweep), one transaction per hour. **No separate loop**, and it does not clean per sampling tick.
+- **How it cleans**: `purgeSystemMetrics()` is one sentence,
+  `DELETE FROM system_metrics WHERE sampled_at < now() - make_interval(days => $1) AND sampled_at < (SELECT MAX(sampled_at) …)`;
+  disk rows are not cleaned separately, they ride along with `ON DELETE CASCADE` on `system_metrics_disks`.
+  The trailing clause is **what protects the newest tick**: after the sampler has been stopped for a long time, "now() − 30d" may already be later than the only batch of old rows in the database, and deleting everything would leave the history chart completely blank.
+- **It still cleans when `ENABLED=0`**: sampling has stopped, but the old rows still have to shrink with the retention window, otherwise "switching sampling off" would instead leave the table piled up there forever.
+- **A failed cleanup only warns**: the history chart missing one hour of cleaning breaks nothing, and the reaper's main job (lease reclamation) must not be held up by it.
+- **Order of magnitude of the growth**: a 30s cadence ⇒ 2,880 main-table rows per day, 86,400 rows over 30 days (disk rows = number of ticks × number of monitored file systems).
+  To halve the size, raise the tick interval; that is the only knob. No partitioning is needed, and no rollup layer either.
+- Look at the current footprint (shared dev stack, read-only throughout):
 
   ```bash
   docker exec station-db psql -U station -d station -At -F'|' -c \
