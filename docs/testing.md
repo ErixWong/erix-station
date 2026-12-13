@@ -628,23 +628,23 @@ to a phase name.
 | C6 out-of-scope run (correct token, but the run is not this FDE's) | use alice's token to write bob's run | `403` (`run_ownership_mismatch`) or `404` (does not leak existence) | 403/404 (portal §9.13) |
 | C7 a session cookie cannot call the internal API / a token cannot call the public API | cross-call | the two auth schemes are not interchangeable (portal §9) | 401/403 respectively |
 
-### 3.3 文件物化（守不变式 3；契约 = user-space §4/§5/§6/§7/§8）
+### 3.3 File materialization (guards invariant 3; contract = user-space §4/§5/§6/§7/§8)
 
-> 契约依据：user-space §5.1（原子写）、§5.3（manifest 提交点）、§5.5（幂等序列化）、§6.1/§6.2（UID/权限）、§7.3（磁盘满/权限错误）、§8（重建幂等）。测试用**临时目录注入**（§2.1），不碰真实 `/srv/erix/users`。
+> Contract basis: user-space §5.1 (atomic write), §5.3 (manifest commit point), §5.5 (idempotent serialization), §6.1/§6.2 (UID/permissions), §7.3 (disk full / permission errors), §8 (rebuild idempotency). Tests use **temp-directory injection** (§2.1), never touching the real `/srv/erix/users`.
 
-| 用例 | 动作 | 期望 | 判定 |
+| Case | Action | Expected | Pass criteria |
 |---|---|---|---|
-| M1 原子写（半截不可见） | 物化写入过程中（temp 阶段）并发读目标文件 | 读者读到**旧完整文件**或**新完整文件**，绝无半截/空文件（同目录 tmp+rename，user-space §5.1） | 多次并发读，sha256 恒等于旧或新，无中间态 |
-| M2 跨文件一致性（manifest 提交点） | 一批物化同时改 `ports.json`+`manifest.json`，读方在两次 rename 之间读 | 读方检测到 sha256 不匹配 → 重读收敛到同一 generation（user-space §5.3） | 最终读到的 `ports.json.generation == manifest.generation` |
-| M3 manifest generation 单调 + 内容不变不递增 | 重复物化同一 DB 快照 | generation 不变、文件字节级相同（user-space §5.5/§8.2） | 两次输出 sha256 相等 |
-| M4 权限/属主 | 物化后 `stat` | 平台文件 root:root `0644`/`0444`（manifest `0444`）；工作区目录 `erix`(1000) `0770`（user-space §6.2，**无 setgid**；代码传 `2770` 但落盘 `0770`，成因与「为什么不是缺陷」见该节「为什么是 `0770` 而不是 `2770`」，issue #273） | 逐项匹配 |
-| M5 容器重建后重物化幂等 | 触发全量重物化（user-space §8.1） | 内容无变化 → 不重写、generation 不变（§8.2） | 文件 mtime 不变 + sha256 不变 |
-| M6 磁盘满（ENOSPC） | 对 temp 写入注入 ENOSPC | 不写半截、保留上一版、标记 `failed` + code=`disk_full` + 告警状态落库（user-space §7.3） | 上一版文件完好 + 失败状态可查 |
-| M7 权限错误（EACCES/EPERM） | 目录属主改错 / mount 只读 | 立即告警 code=`permission_denied`，低频对账重试，不高频盲重试（user-space §7.3） | 告警状态可查 |
-| M8 路径被篡改（symlink） | 把 `.erix` 目录换成 symlink | 拒写 + 告警 `materialize_path_tampered`（user-space §6.3/§7.3） | 不 follow、不写、告警 |
-| M9 读方经 manifest（硬规则） | worker/agentd 裸读 vs 校验后读 | 裸读被禁止（user-space §5.4），实现必须「先 manifest → 校验 sha256 → 再用」 | 代码审查断言（无裸读路径） |
+| M1 atomic write (no half-written file visible) | concurrently read the target file during materialization (the temp phase) | the reader sees either the **old complete file** or the **new complete file**, never a half-written/empty file (same-directory tmp+rename, user-space §5.1) | many concurrent reads, sha256 always equals the old or the new, no intermediate state |
+| M2 cross-file consistency (manifest commit point) | one materialization batch changes `ports.json`+`manifest.json` at once, and the reader reads between the two renames | the reader detects a sha256 mismatch → re-reads and converges to the same generation (user-space §5.3) | the finally-read `ports.json.generation == manifest.generation` |
+| M3 manifest generation is monotonic + does not increment when content is unchanged | re-materialize the same DB snapshot | generation unchanged, files byte-for-byte identical (user-space §5.5/§8.2) | the two outputs' sha256 are equal |
+| M4 permissions/owner | `stat` after materialization | platform files root:root `0644`/`0444` (manifest `0444`); workspace directory `erix`(1000) `0770` (user-space §6.2, **no setgid**; the code passes `2770` but it lands on disk as `0770` — for the cause and 「为什么不是缺陷」 (why it is not a defect), see that section's 「为什么是 `0770` 而不是 `2770`」 (why `0770` rather than `2770`), issue #273) | match item by item |
+| M5 re-materialization is idempotent after container rebuild | trigger a full re-materialization (user-space §8.1) | no content change → no rewrite, generation unchanged (§8.2) | file mtime unchanged + sha256 unchanged |
+| M6 disk full (ENOSPC) | inject ENOSPC into the temp write | does not write a half file, keeps the previous version, marks `failed` + code=`disk_full` + writes the alert state to the database (user-space §7.3) | the previous version's file is intact + the failure state is queryable |
+| M7 permission error (EACCES/EPERM) | the directory owner is set wrong / mount is read-only | alert immediately with code=`permission_denied`, retry via low-frequency reconciliation, no high-frequency blind retries (user-space §7.3) | the alert state is queryable |
+| M8 path tampered (symlink) | replace the `.erix` directory with a symlink | refuse to write + alert `materialize_path_tampered` (user-space §6.3/§7.3) | does not follow, does not write, alerts |
+| M9 the reader goes through the manifest (hard rule) | worker/agentd raw read vs verified read | raw reads are forbidden (user-space §5.4); the implementation must "manifest first → verify sha256 → then use" | code-review assertion (no raw-read path) |
 
-> M6/M7/M8 的「告警状态」：告警**通知通道**是 P2+ 延后事项（user-space §7.3），但 `failed` + code 是 materializer 落库事实，P1 即可查。断言「状态落库」，不要求「收到邮件/IM」。
+> M6/M7/M8's "alert state": the alert **notification channel** is a P2+ deferred item (user-space §7.3), but `failed` + code are facts the materializer writes to the database, queryable already in P1. Assert "the state is persisted to the database"; do not require "an email/IM was received".
 
 ### 3.4 崩溃恢复 / 幂等（守不变式 3；契约 = runner §6/§7/§9 + schema.sql + model §2.8）
 
