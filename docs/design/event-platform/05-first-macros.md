@@ -1,92 +1,92 @@
-# 05 · 第一版宏目录（决策：只做 E1 + E5；E2/E3/E4 挂账）
+# 05 · First-version macro catalog (decision: only E1 + E5; E2/E3/E4 deferred)
 
 > **Language:** English · [简体中文](05-first-macros.zh.md)
 
-> 状态：可研（2026-11-08）。上游：[09](03-macro-model-and-catalog.md) 的词汇表、[06](03-macro-model-and-catalog.md) 的五格、
-> [08](06-execution-and-recovery.md) 的会话口径。本文只回答一件事：**第一版配哪几条宏、每条填什么。**
+> Status: feasibility (2026-11-08). Upstream: the vocabulary of [09](03-macro-model-and-catalog.md), the five cells of [06](03-macro-model-and-catalog.md),
+> [08](06-execution-and-recovery.md) on the session scoping. This document answers exactly one thing: **which macros the first version configures, and what goes in each.**
 
 ---
 
-## 1. 先回答「推送完了有什么用」
+## 1. First answer the question "what is a push good for once it's done"
 
-用户的疑问很具体：**只能知道「推没推」，不知道「issue 处理完没有」，那这条事件有什么用？**
-这一节是它的答案；也是 E2 为什么值得留在事件清单（但第一版不配宏）的理由。
+The user's doubt is concrete: **if all I can tell is "was it pushed" and never "is the issue finished," what good is this event?**
+This section is the answer; and it is also why E2 is worth keeping in the event list (yet gets no macro in the first version).
 
-### 1.1 事件不回答业务问题，事件只回答「会不会做错决定」
+### 1.1 An event answers no business question; an event answers only "will this lead to a wrong decision"
 
-「issue 处理完了吗」是**业务判断**：要读 issue 状态、读代码、读评审意见——那是**语义源**，
-简化版明确不做（[04](01-decision-and-feasibility.md) §9）。硬塞进来，得到的是一个永远判不准的源。
+"Is the issue done?" is a **business judgment**: you must read the issue status, the code, the review comments —— that is a **semantic source**,
+the simplified version explicitly does not do it ([04](01-decision-and-feasibility.md) §9). Force it in, and you get a source that never judges correctly.
 
-E2 回答的是一个**可判定的窄问题**：**这个目录里的改动，有没有被 git 兜住。**
-它不声称知道「活干完没有」，只声称知道「东西丢不丢」。
+E2 answers a **narrow, decidable question**: **are the changes in this directory backed by git.**
+It does not claim to know "is the work finished," only "will anything be lost."
 
-### 1.2 「推送完了」与「issue 处理完了」是两根轴
+### 1.2 "Pushed" and "issue handled" are two separate axes
 
-| 轴 | 谁知道 | 可判定吗 |
+| Axis | who knows | decidable? |
 |---|---|---|
-| 活干完了吗 | 人 / 评审 / 判据 | 只有给了判据才可判定 |
-| 改动被 git 兜住了吗 | `git status` + ref 比对 | **纯机械，永远可判定** |
+| work all finished | human / review / criteria | decidable only when criteria are given |
+| changes backed by git | `git status` + ref comparison | **purely mechanical, always decidable** |
 
-两根轴交叉：
+The two axes cross:
 
-| | 已推送 | 未推送 |
+| | pushed | not pushed |
 |---|---|---|
-| **活真干完了** | 正常收工 | **危险**：活干完了，一断电就没了 |
-| **活没干完** | 半成品推上去了（至少没丢） | 正常中间状态 |
+| **work really finished** | normal wrap-up | **danger**: work is finished, a power cut and it's gone |
+| **work not finished** | a half-finished thing pushed (at least not lost) | normal intermediate state |
 
-⇒ E2 的价值不在右上/左下，在**左上那一格**：活真的干完了、人也以为收工了，但东西没兜住。
-这一格正是「不知道就会做错决定」的教科书例子——**他会在第二天打开电脑时发现昨天的活没了。**
+⇒ E2's value is not in the top-right/bottom-left, but in **the top-left cell**: the work really is finished, the person thinks they've wrapped up, but the thing isn't backed.
+This cell is a textbook case of "not knowing leads to a wrong decision" —— **he will open the computer the next day and find yesterday's work is gone.**
 
-### 1.3 所以 E2 有三个用途，只有第二个是「判决级」
+### 1.3 So E2 has three uses, and only the second is "verdict-grade"
 
-1. **收工提醒**（人忘了提交）—— 有用，但只是提醒，一条 cron 也能做。
-2. **E1 的反证面**（`judge_done` + `uncommitted`）—— **真正的价值**。
-   E1 是**执行者的自报**，E2 是**独立观测**；判决必须独立于执行者（[03](02-event-model-and-verdict.md) §14）。
-   E2 是站内**最便宜的独立证人**：一条 `git status`，零模型调用。
-3. **交接前的确认**（离开一天/一周前跑一次）—— 用途 1 的变体。
+1. **Wrap-up reminder** (the person forgot to commit) —— useful, but only a reminder; a single cron could do it too.
+2. **E1's counter-evidence face** (`judge_done` + `uncommitted`) —— **the real value**.
+   E1 is **the executor's self-report**, E2 is an **independent observation**; a verdict must be independent of the executor ([03](02-event-model-and-verdict.md) §14).
+   E2 is the station's **cheapest independent witness**: one `git status`, zero model calls.
+3. **Pre-handoff confirmation** (run once before leaving for a day/week) —— a variant of use 1.
 
-⚠ **判据：只用来发提醒的事件仍然可以是事件，但它不能单独支撑一个工作项。**
-E2 单独 ⇒ 一条提醒；E2 + E1 ⇒ 一条判决。所以 M2 里的 E2 **从不单独出现**——
-而它整个被决策者 2026-11-08 挂账了（§2），代价见 §2.1。
+⚠ **Criterion: an event used only to send reminders can still be an event, but it cannot on its own carry a work item.**
+E2 alone ⇒ one reminder; E2 + E1 ⇒ one verdict. So E2 in M2 **never appears alone** ——
+and it was entirely deferred by the decision-maker on 2026-11-08 (§2); the cost is in §2.1.
 
-### 1.4 反过来说：真要做「issue 完成」这个事件需要什么
+### 1.4 Conversely: what a real "issue completed" event would need
 
-需要外部 issue 源（Gitea / GitHub API）⇒ 加强版的源适配器，带来凭据、限流、状态映射三件麻烦。
-简化版不做。**这不是遗漏，是边界**（[04](01-decision-and-feasibility.md) §9 的分裂轴）。
+It needs an external issue source (Gitea / GitHub API) ⇒ an enhanced source adapter, bringing three headaches: credentials, rate limiting, status mapping.
+The simplified version does not do it. **This is not an omission, it is a boundary** (the split axis in [04](01-decision-and-feasibility.md) §9).
 
 ---
 
-## 2. 决策（2026-11-08，决策者）：第一版只做 **E1 + E5**
+## 2. Decision (2026-11-08, decision-maker): the first version does only **E1 + E5**
 
-> 原话：「我只需要 session 运行的消息（尤其是结束消息），时钟，这两个是必须。其他可以先不考虑。」
+> In their own words: "I only need the messages of a running session (above all the end message), and the clock —— these two are must-haves. The rest can be set aside for now."
 
-⇒ E2 / E3 / E4 **全部挂账**（E4 本来就挂），本文 §3 只留 **M1 / M8 / M9 / M7 四条**，M2–M6 保留在文档里但标 ⏸。
-（E2 后来降级为 M9 的事实来源，不再是独立宏；M9 于 2026-11-15 升入第一版。）
+⇒ E2 / E3 / E4 are **all deferred** (E4 was already on hold); §3 of this document keeps only **four: M1 / M8 / M9 / M7**, while M2–M6 stay in the document marked ⏸.
+(E2 was later downgraded to being the fact source of M9, no longer a standalone macro; M9 was promoted into the first version on 2026-11-15.)
 
-**这个切法比六条更干净，原因不是「少做」，是形状完整：**
+**This cut is cleaner than six macros, and the reason is not "do less" but "the shape is complete":**
 
-| 留下 | 事件形状 | 宏引擎要处理的那一类谓词 |
+| kept | event shape | the kind of predicate the macro engine must handle |
 |---|---|---|
-| **E1 run 终态** | **边沿**：那一刻发生一次，此后不变 | 「发生了」 |
-| **E5 时钟** | **状态**：今天还没 tick 且已过点 | 「现在处于」 |
+| **E1 run terminal state** | **edge**: happens once at that instant, unchanged after | "it happened" |
+| **E5 clock** | **state**: today hasn't ticked yet and the time has passed | "it is now in" |
 
-两种形状各一条 ⇒ **引擎侧一行代码都不少写**（规则表 / 谓词 / 血统 / 可见面四格照旧）。
-砍掉的是源，不是骨架。
+One of each shape ⇒ **not one line less on the engine side** (the four cells — rule table / predicate / lineage / visible surface — stay as before).
+What is cut is the sources, not the skeleton.
 
-### 2.1 ⚠ 砍掉 E2 的代价：第一版**没有任何独立于执行者的证人**
+### 2.1 ⚠ The cost of cutting E2: the first version has **no witness independent of the executor**
 
-E1 是**执行者自报**（引擎说 `judge_done`），E2 是**独立观测**（git 说东西在不在）。
-只剩 E1 时，「这次活干完了」这句话只能信执行者。
+E1 is **the executor's self-report** (the engine says `judge_done`), E2 is an **independent observation** (git says whether the thing is there).
+With only E1 left, the sentence "this job is done" can only trust the executor.
 
-- 对**通知**这件事完全够用 —— 要的就是「跑完了告诉我一声」，不需要验真。
-- 但 **判决层（[02](02-event-model-and-verdict.md)）在当时的方案里完全没被验证过**：判决枚举、证据坐标、
-  `no-op-claim` 全部空转。
+- Fully enough for **notifying** —— all you want is "tell me when it's done," no need to verify truth.
+- But the **verdict layer ([02](02-event-model-and-verdict.md)) was not verified at all in the plan of the time**: the verdict enum, evidence coordinates,
+  `no-op-claim` all spinning idle.
 
-⇒ **「宏引擎跑通了」≠「判决层验过了」。** 这两件事不是一回事，将来别混。
+⇒ **"the macro engine ran through" ≠ "the verdict layer is verified."** These two are not the same thing; don't conflate them later.
 
-⚠ **这段是 2026-11-08 的历史判断，已被 2026-11-15 的分期改动覆盖**：
-M9（审查）已升入第一版 ⇒ **判决层现在在第一版就有消费者**（四档枚举 + 证据坐标 + `no-op-claim`
-都通过 M9 落地，见 [08](08-watch-and-review.md) §6）。
+⚠ **This passage is a 2026-11-08 historical judgment, already superseded by the 2026-11-15 phasing change**:
+M9 (review) has been promoted into the first version ⇒ **the verdict layer now has a consumer in the first version** (the four-level enum + evidence coordinates + `no-op-claim`
+all land through M9; see [08](08-watch-and-review.md) §6).
 
 ---
 
