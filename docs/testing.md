@@ -808,15 +808,15 @@ Pass criteria: `seq` is **monotonically increasing with `UNIQUE(session_id, seq)
 
 ---
 
-### 3.8 容器进程模型 smoke test（守不变式 1；契约 = deploy §6.2 + runner §2.4/§11.3）
+### 3.8 Container process-model smoke test (guards invariant 1; contract = deploy §6.2 + runner §2.4/§11.3)
 
-> 对应 B7（agentd 跨 UID 杀 worker 需 `CAP_KILL`）与 B12（单一 init，不双重 init）。真机栈（起一个 FDE 容器）后跑；本机可用假 FDE 镜像（含 `station-agentd` 二进制）先验。
+> Corresponds to B7 (agentd killing a worker across UID requires `CAP_KILL`) and B12 (a single init, not double init). Run after the real-machine stack (bring up one FDE container); locally a fake FDE image (containing the `station-agentd` binary) can pre-verify.
 
-| 用例 | 命令（真机 FDE 容器 `fde-alice`） | 期望 | 判定 |
+| Case | Command (real-machine FDE container `fde-alice`) | Expected | Pass criteria |
 |---|---|---|---|
-| S1 单一 init | `docker inspect fde-alice --format '{{.HostConfig.Init}} {{.Path}}'` | `Init=true` 且 `Path` 为 `station-agentd`（**非** `tini`） | 无双重 init（deploy §6.2/§1） |
-| S2 僵尸回收 | 容器内起一个后台进程并退出后：`docker exec fde-alice ps -ef` | 无 `<defunct>` / `Z` 状态残留 | tini reap（deploy §6.2 note） |
-| S3 跨 UID kill（B7） | 领一个 run，agentd（UID 1001）在 stop/lease_lost 时对 worker（UID 1002）发 `SIGTERM`→`SIGKILL`；`docker exec fde-alice ps -o uid,pid,cmd` 确认 worker 已退出 | worker 进程被终止、退出码合理、无 `EPERM` 日志 | agentd 持 `CAP_KILL` + `PR_SET_KEEPCAPS` 生效（deploy §6.2 note；失败即 `EPERM` 需改同 UID/supervisor 模型） |
+| S1 single init | `docker inspect fde-alice --format '{{.HostConfig.Init}} {{.Path}}'` | `Init=true` and `Path` is `station-agentd` (**not** `tini`) | no double init (deploy §6.2/§1) |
+| S2 zombie reaping | after starting a background process inside the container and letting it exit: `docker exec fde-alice ps -ef` | no `<defunct>` / `Z` state residue | tini reap (deploy §6.2 note) |
+| S3 cross-UID kill (B7) | claim a run; agentd (UID 1001) sends `SIGTERM`→`SIGKILL` to the worker (UID 1002) on stop/lease_lost; `docker exec fde-alice ps -o uid,pid,cmd` confirms the worker has exited | the worker process is terminated, exit code reasonable, no `EPERM` log | agentd holds `CAP_KILL` + `PR_SET_KEEPCAPS` in effect (deploy §6.2 note; failure means `EPERM`, needing a switch to same-UID/supervisor model) |
 
 ### 3.9 P1 对话验收的 LLM mock 网关（deploy §7.3）
 
