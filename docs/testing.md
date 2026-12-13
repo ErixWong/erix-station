@@ -560,32 +560,32 @@ to a phase name.
 
 ---
 
-## 3. 必测清单（按契约逐项对应文档章节）
+## 3. Must-test checklist (mapped item by item to contract document sections)
 
-> 每条给出：**契约依据（文档章节）→ 测试动作 → 命令 → 期望输出 → 判定标准**。网络隔离与认证用例为**安全回归**（必须真机，见 §4.2）。
+> Each item gives: **contract basis (document section) → test action → command → expected output → pass criteria**. The network-isolation and authentication cases are **security regressions** (require real machines, see §4.2).
 
-### 3.1 网络隔离（守不变式 1/2；契约 = topology §5.1/§6.1/§7 + env §5.3）
+### 3.1 Network isolation (guards invariants 1/2; contract = topology §5.1/§6.1/§7 + env §5.3)
 
-**契约依据**：topology §6.1「分层防火墙模型」+「验收矩阵」、§7「连通矩阵」、§5.1「来源规则派生（唯一口径）」；env §5.3 的规则语义同源。验收矩阵（topology §6.1）共 6 行，必须逐行对应，**不得漏测**：
+**Contract basis**: topology §6.1「分层防火墙模型」(layered firewall model) +「验收矩阵」(acceptance matrix), §7「连通矩阵」(connectivity matrix), §5.1「来源规则派生（唯一口径）」(source-rule derivation, the single source of truth); env §5.3's rule semantics share the same origin. The acceptance matrix (topology §6.1) has 6 rows in total and must be matched row by row, **no row may be skipped**:
 
-> 下列命令复用 §2.2.3 的变量（`$FA_NET`/`$FA_GW`/`$FA_IP`/`$FB_IP`/`$CURL_IMAGE`/`$ALPINE_IMAGE`），先执行 §2.2.3 完成镜像 pull + 网络/假容器/seed；换其它 FDE 网络时改 §2.2.3 的 `FA_SUBNET`/`FB_SUBNET` 即可。
+> The commands below reuse the variables from §2.2.3 (`$FA_NET`/`$FA_GW`/`$FA_IP`/`$FB_IP`/`$CURL_IMAGE`/`$ALPINE_IMAGE`); run §2.2.3 first to complete image pull + network/fake-container/seed; to switch to another FDE network, just change `FA_SUBNET`/`FB_SUBNET` in §2.2.3.
 
-| # | 用例（对应 topology §6.1 验收矩阵） | 命令（本机可跑形式） | 期望输出 | 判定标准 |
+| # | Case (maps to topology §6.1 acceptance matrix) | Command (runnable locally) | Expected output | Pass criteria |
 |---|---|---|---|---|
-| N1 | FDE → 宿主 `:443`（Traefik）通 | 从 FDE 网络内发起：`docker run --rm --network $FA_NET $CURL_IMAGE -sk -m 5 https://$FA_GW:443/` | TLS 握手成功（自签时 `-k`），Traefik 响应（404/路由响应均可，关键在**连接建立**） | 通（exit 0 或收到 HTTP 响应） |
-| N2 | FDE → 宿主 `:8080`/`:4000`（portal / LLM 数据面回环）拒 | `docker run --rm --network $FA_NET $CURL_IMAGE -s -m 3 http://$FA_GW:8080/` | 连接超时/拒绝（无 HTTP 响应） | 拒（curl 非 0，`Connection refused` 或超时） |
-| N3 | FDE → 宿主 publish `gitea:3000`/`mssql:1433`/`portainer:9000` 拒 | `docker run --rm --network $FA_NET $CURL_IMAGE -s -m 3 http://$FA_GW:3000/`（1433/9000 同法） | 超时/拒绝 | **三端口全拒**（任何一端口可达 = 防火墙规则未生效，阻断） |
-| N4 | FDE A → FDE B 任意端口拒（跨 bridge 直连；**P2 多 FDE 验收**） | `docker run --rm --network $FA_NET $CURL_IMAGE -s -m 3 http://$FB_IP:4000/` | 超时/被拦（DOCKER-ISOLATION） | 拒（对应 topology §7「FDE A → FDE B 禁止」） |
-| N5 | FDE → 互联网 HTTPS 按出口策略 | 目标环境实测（本机开发机出口策略未实施 → 本机不测，见 §5） | 按安全团队策略（issue #3） | 目标环境实测 |
-| N6 | FDE → DNS 通（netns `127.0.0.11`） | `docker run --rm --network $FA_NET $ALPINE_IMAGE nslookup github.com 127.0.0.11` 或 `getent hosts` | 解析成功 | 通（默认内嵌 DNS） |
+| N1 | FDE → host `:443` (Traefik) reachable | Initiated from within the FDE network: `docker run --rm --network $FA_NET $CURL_IMAGE -sk -m 5 https://$FA_GW:443/` | TLS handshake succeeds (`-k` for self-signed), Traefik responds (404/routing response both acceptable, the point is **connection established**) | reachable (exit 0 or an HTTP response received) |
+| N2 | FDE → host `:8080`/`:4000` (portal / LLM data-plane loopback) rejected | `docker run --rm --network $FA_NET $CURL_IMAGE -s -m 3 http://$FA_GW:8080/` | connection timeout/refused (no HTTP response) | rejected (curl non-0, `Connection refused` or timeout) |
+| N3 | FDE → host publish `gitea:3000`/`mssql:1433`/`portainer:9000` rejected | `docker run --rm --network $FA_NET $CURL_IMAGE -s -m 3 http://$FA_GW:3000/` (1433/9000 same method) | timeout/refused | **all three ports rejected** (any reachable port = firewall rule not in effect, blocking failure) |
+| N4 | FDE A → FDE B any port rejected (direct cross-bridge; **P2 multi-FDE acceptance**) | `docker run --rm --network $FA_NET $CURL_IMAGE -s -m 3 http://$FB_IP:4000/` | timeout/blocked (DOCKER-ISOLATION) | rejected (maps to topology §7「FDE A → FDE B 禁止」 (forbidden)) |
+| N5 | FDE → internet HTTPS per egress policy | measured on the target environment (the egress policy is not implemented on this dev machine → not tested locally, see §5) | per the security team's policy (issue #3) | measured on the target environment |
+| N6 | FDE → DNS reachable (netns `127.0.0.11`) | `docker run --rm --network $FA_NET $ALPINE_IMAGE nslookup github.com 127.0.0.11` or `getent hosts` | resolution succeeds | reachable (default embedded DNS) |
 
-> 关键实现约束（写入断言，不只手工验证）：
-> - **N3 必须覆盖三个宿主服务**（`gitea:3000`/`mssql:1433`/`portainer:9000`）——这是 topology §6.1「所有方案共同缺口」的实测反例，漏一个即假通过。
-> - **来源规则派生唯一口径**（topology §5.1）：断言「放行/拒绝规则来自 `fde_networks` 中 `state ∈ {allocated,active}` 的**精确 `subnet`**（`/29`/`/28`），而非 `/16` 聚合池」。测试：`fde_networks` 里只有 `10.200.1.0/29` 时，`10.200.1.8`（同 /16 不同 /29）访问 internal API 应被 `ipAllowList` 拒（Traefik 403）。
-> - **N2 的 `:8080` 是「回环 publish」**：portal 只 publish `127.0.0.1:8080`，FDE 经网关 IP 访问的是宿主非回环地址，本就不应命中 publish；防火墙兜底 DROP 兜住残余路径。二者叠加才成立（topology §6.1 分层）。
-> - **防火墙 fail-closed**（deploy §4.4 ④）：规则缺失/校验失败时追加兜底 DROP（`10.200.0.0/16`、`10.201.0.0/16` 收紧到宿主本地端口与 DNAT，443 除外），断言「清空 `STATION-INPUT`/`STATION-DOCKER-USER` 后 N2/N3 仍拒」。
+> Key implementation constraints (encoded as assertions, not just manual verification):
+> - **N3 must cover all three host services** (`gitea:3000`/`mssql:1433`/`portainer:9000`) — this is a measured counter-example to topology §6.1「所有方案共同缺口」(a gap common to all designs); missing any one is a false pass.
+> - **Source-rule derivation is the single source of truth** (topology §5.1): assert 「allow/deny rules come from the **exact `subnet`** values (`/29`/`/28`) of entries in `fde_networks` with `state ∈ {allocated,active}`, not from the `/16` aggregate pool」. Test: when `fde_networks` contains only `10.200.1.0/29`, `10.200.1.8` (same /16, different /29) accessing the internal API must be rejected by `ipAllowList` (Traefik 403).
+> - **N2's `:8080` is a "loopback publish"**: portal publishes only `127.0.0.1:8080`, and an FDE reaching the gateway IP hits the host's non-loopback address, so it should never match the publish anyway; the firewall's fallback DROP catches the residual paths. Both layers together make this hold (topology §6.1 layering).
+> - **Firewall fail-closed** (deploy §4.4 ④): when rules are missing or validation fails, append a fallback DROP (`10.200.0.0/16`, `10.201.0.0/16` tightened to host-local ports and DNAT, except 443); assert 「after clearing `STATION-INPUT`/`STATION-DOCKER-USER`, N2/N3 are still rejected」.
 
-**假容器 / 假网络准备**（§2.2.3 复用）：N1–N3/N6 需一条 `/29` + 一个 whoami 假容器；**N4 需两条 `/29` + 两个 whoami**（P2 多 FDE 验收，§2.2.3 已一并创建 `-a`/`-b`）；N3 的宿主服务在本机开发机真实存在（§1.3），但**目标环境实测**仍需按 topology §6.1 在目标机重跑。
+**Fake-container / fake-network preparation** (reuses §2.2.3): N1–N3/N6 need one `/29` + one whoami fake container; **N4 needs two `/29` + two whoami** (P2 multi-FDE acceptance; §2.2.3 already creates `-a`/`-b` together); N3's host services really exist on this dev machine (§1.3), but **measured on the target environment** still requires re-running on the target machine per topology §6.1.
 
 ### 3.2 认证与边缘授权（守不变式 2；契约 = portal §2.5/§2.7/§2.8 + topology §5.2）
 
