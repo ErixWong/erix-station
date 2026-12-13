@@ -3716,7 +3716,7 @@ non-admin ⇒ `403 forbidden`); read-only ⇒ a non-GET never lands on this endp
 - `fdesPresent:false` ⇒ this block **could not be read** (the `containers` query threw), which is a different thing from "the server says there is no FDE" (`fdesPresent:true`
   + an empty array) (#350 uses the same rule); this endpoint therefore **always returns 200** and never turns the panel into a 500.
 - `snapshot:"provision"` is a **machine-readable rule annotation**, and on it the frontend must render the wording `provision 时快照` — literally "snapshot taken at provision",
-  the string emitted at `portal/frontend/src/i18n/locales/zh-CN.ts:1788`; when the annotation is missing the page says `口径未给出` — "no rule given", and it **must not treat it as a snapshot by default**.
+  the string emitted at portal/frontend/src/i18n/locales/zh-CN.ts:1788; when the annotation is missing the page says `口径未给出` — "no rule given", and it **must not treat it as a snapshot by default**.
 
 **Not done**: no user-side (workbench) version display — putting two engine numbers side by side for an FDE would need explanatory copy, and that would become a second ledger that can drift;
 the write chain of `containers.agent_version` is not touched (only a read surface was added), and there is no "expected version vs actual version" canary reconciliation (that needs its own column).
