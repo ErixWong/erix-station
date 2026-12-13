@@ -480,11 +480,11 @@ whereas today the frontend simply throws an error. **The fix (a general improvem
 it degrades to `sendQueued('follow_up')` (the queue path already exists, `portal/src/queued-inputs.js`), and shows a "queued" notice.
 Verdict: while a coach run is in flight, a user send neither fails nor loses text, and the queue bar appears.
 
-### 10.4 Not done
+### 10.4 Explicitly not done
 
-- Not done: a standalone "extension panel" (the general extension surface was already rejected in §1).
-- Not done: cramming the coach into `MacroDrawer` (the "attended-run stream"): that ledger belongs to `macro_runs`, and the coach is not a macro; mixing them in collapses two ledgers into one.
-- Not done: a coach history page — the coach's actions are just synthetic messages + notifications in the session, already visible via `GET /api/sessions/:id`; no separate page is opened.
+- **Explicitly not done**: a standalone "extension panel" (the general extension surface was already rejected in §1).
+- **Explicitly not done**: cramming the coach into `MacroDrawer` (the "attended-run stream"): that ledger belongs to `macro_runs`, and the coach is not a macro; mixing them in collapses two ledgers into one.
+- **Explicitly not done**: a coach history page — the coach's actions are just synthetic messages + notifications in the session, already visible via `GET /api/sessions/:id`; no separate page is opened.
 
 ### 10.5 i18n
 
