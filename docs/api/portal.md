@@ -4200,7 +4200,7 @@ the consequence: arithmetic broken in that SQL-side expression (say `$5::bigint 
 `npm test` stays all green, only `P6b-db` would go red and it is not on this pipeline. (One sentence added after review R8: this class of
 "**degenerate forms**" is now stopped inside `npm test` by the resident `P6c`; the limitation above still holds for "right shape but wrong value".)
 
-⚠ **The identity line inside the gate is computed from the worst case, not from the example name** (review F2): the identity line is `(FDE identity: <fdeName>)` (`portal/src/materializer.js:467`, whose zh variant uses full-width brackets), and at save time
+⚠ **The identity line inside the gate is computed from the worst case, not from the example name** — review F2: the identity line is `(FDE identity: <fdeName>)`, emitted exactly like that for the en locale at portal/src/materializer.js:467, while the zh locale emits the full-width `（FDE 标识：<fdeName>）`; and at save time
 one does not know which workstations this file will be rendered for (all enabled ones must be re-materialised), so the budget takes **the longest legal workstation name**:
 its length comes from the single truth `FDE_NAME_RE` in `projects.js` (`FDE_NAME_MAX_LEN`, computed rather than copying `63`; that character set
 is ASCII only `[a-z0-9-]` ⇒ characters ≡ bytes). Gating 16 KiB with `example` (7 characters) would let in a batch of inputs that "today do not exceed,
