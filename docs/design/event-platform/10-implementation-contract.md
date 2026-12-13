@@ -224,33 +224,33 @@ The "automation" group in the sidebar filters with `origin LIKE 'macro:%'` (`07`
 
 ---
 
-## 5. 判据命令（统一写法）
+## 5. Criterion commands (one unified form for CI and local alike)
 
-⚠ 站内 `npm test` 是 `node --test`（根目录），前端测试在 `portal/frontend`。
-**写错工作目录会测错或找不到脚本。**
+⚠ In this repo `npm test` is `node --test` (at the repository root); the frontend tests live in `portal/frontend`.
+**Get the working directory wrong and you either test the wrong thing or cannot find the script.**
 
-| 单 | 命令 |
+| Ticket | Command |
 |---|---|
 | W1 | `node --test portal/test/migrations.test.js portal/test/macros.test.js; echo rc=$?` |
 | W2 | `node --test portal/test/macro-eval.test.js; echo rc=$?` |
 | W3 | `node --test portal/test/macro-run.test.js portal/test/notifications.test.js; echo rc=$?` |
 | W4 | `node --test portal/test/macro-review.test.js; echo rc=$?` |
 | W5 | `cd portal/frontend && timeout 240 npm test -- src/components/MacroMenu.spec.ts; echo rc=$?` |
-| W6 | `cd portal/frontend && timeout 240 npm run typecheck; echo rc=$?` 然后 `timeout 240 npm test -- src/views/AdminMacrosView.spec.ts; echo rc=$?` |
+| W6 | `cd portal/frontend && timeout 240 npm run typecheck; echo rc=$?` then `timeout 240 npm test -- src/views/AdminMacrosView.spec.ts; echo rc=$?` |
 
-⚠ `echo rc=$?` 打印的是**前一条命令**的退出码，但整个 shell 最终返回 `echo` 的 0。
-判绿时**读打印出来的 `rc=` 值**，不要只看外层退出码。
+⚠ `echo rc=$?` prints the exit code of **the command right before it**, while the shell as a whole still returns `echo`'s 0.
+When judging green, **read the printed `rc=` value**; do not look only at the outer exit code.
 
-### W4 的 e2e 怎么自动化
+### How to automate W4's e2e
 
-用 `portal/test/pg-fixture.js` 起隔离库 + **注入桩审查 runner**（不真的调模型）：
+Use `portal/test/pg-fixture.js` to bring up an isolated database + **inject a stub review runner** (it does not actually call the model):
 
-1. 造一条 `macro_runs`（`criterion='semantic'`, `status='running'`）
-2. 桩返回 `结论：整改\n有 3 个未跟踪文件`
-3. 断言：原会话的**投影正文**（`session-view.js` 的输出）里含 `[系统]`
-   ⚠ **不要只查 `messages.content`** —— 普通用户消息写空串、正文在 `transcript_rounds`
-4. 桩返回 `随便一段没有首行的话` ⇒ 断言 `verdict='unclassified'` 且**没有**回灌
-5. 让原会话有活跃 run ⇒ 断言 `status='skipped'`、`skipped_reason='deferred'`、**`verdict` 保留原值**
+1. Insert one `macro_runs` row (`criterion='semantic'`, `status='running'`)
+2. The stub returns `结论：整改\n有 3 个未跟踪文件`
+3. Assert that the **projected body** of the original session (the output of `session-view.js`) contains `[系统]`
+   ⚠ **Do not check only `messages.content`** —— ordinary user messages are written as empty strings, the body lives in `transcript_rounds`
+4. The stub returns `some text with no first line` ⇒ assert `verdict='unclassified'` and **no** feed-back
+5. Give the original session an active run ⇒ assert `status='skipped'`, `skipped_reason='deferred'`, and **`verdict` keeps its original value**
 
 ---
 
