@@ -100,7 +100,6 @@
 | [`../portal/README.md`](../portal/README.md) | portal 服务自述：零框架 `node:http` 的目录结构（`src/config.js` / `db.js` / `migrate.js` / `auth.js` / `http.js` / `cli.js`）、Vue SPA 产物注入 `static/app/` 的静态映射、前端构建与 `typecheck` / 单测命令 | ✅ |
 | [`../runner/README.md`](../runner/README.md) | runner 自述：容器内 `station-agentd` 与 `station-runner` worker 的职责切分（token 只在 agentd、全出站、事件批量上报）、进程模型与 UID 降权链（1000/1001/1002）、镜像构建命令、容器内环境变量 | ✅ |
 | [`assets/admin-console/README.md`](assets/admin-console/README.md) | 管理台证据截图的资产规矩：只放打码图、命名 `<issue 号>-<讲什么>.png`、引用一律用 `main` 上的地址、e2e 截图不入仓，附现存清单表 | ✅ |
-| [`../deploy/station-login-note.md`](../deploy/station-login-note.md) | 2026-10-13 登录冒烟现场备忘：宿主机透明代理劫持宿主发起的 station 端口请求（按 Host 路由到陈旧实例 → 新口令 401），规避 = 验收一律容器内发起 | 📌 某日快照（2026-10-13，v0.1.5 当时现象）——非 current truth |
 | [`README.zh.md`](README.zh.md) | 本文档地图的**中文镜像**：与英文版逐行同改（新增条目两边都要有），顶部是语言切换行 | ✅ 镜像（跟英文版走） |
 | [`../README.zh.md`](../README.zh.md) | 仓库门面 [`../README.md`](../README.md) 的**中文镜像**：顶部是语言切换行，正文措辞以英文权威版为准 | ✅ 镜像（跟英文版走） |
 | [`../deploy/README.zh.md`](../deploy/README.zh.md) | 部署说明 [`../deploy/README.md`](../deploy/README.md) 的**中文镜像**：顶部是语言切换行，正文措辞以英文权威版为准 | ✅ 镜像（跟英文版走） |
