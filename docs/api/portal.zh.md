@@ -2181,6 +2181,7 @@ GET /api/sessions/:id/delegates/:childRunId?runId=<parentRunId>&tail=100
 | 纪律 | 形状 | 为什么是这个形状 |
 |---|---|---|
 | 什么唤醒轮询 | 「本轮存在 `delegate` 工具卡」——**不是**「本轮有工具调用」（`portal/frontend/src/composables/useDelegateActivity.ts`） | 一轮一发名册请求就够；后台的子不该让主线替它付钱 |
+| 轮询**何时停** | `shouldPoll` 要求 `parentRunId.value !== ''` **且** 存在 `delegate` 触发卡 **且** `!(allChildrenTerminal && !hasPendingCard)`（`useDelegateActivity.ts:274-278`）：名册里**全部**子都终态、**且**没有任何 `delegate` 卡还没有结果（`card.ok === null`，`useDelegateActivity.ts:259-266`）⇒ 停；一条都没拉到的空名册**不算**「全部终态」（`useDelegateActivity.ts:269-271`），因为账本文件可能只是还没落 | 第一个子终态就停，会在「还有 pending 卡可能再生子」时把面板冻住；空名册就停，会把「还没写」说成「没得看」 |
 | 间隔 | 固定 `setInterval`，`DELEGATE_POLL_MS` = 2000ms（`portal/frontend/src/lib/delegate.ts:55`，**复用**抽屉那个常量，不另开第二个数）+ `inFlight` 单飞守卫（`useDelegateActivity.ts:328`、`:365`） | **故意不用**抽屉那种链式 `setTimeout`：链式之下「单飞」不可证伪（永远可以说「下一发还没发出去」） |
 | 标签页隐藏 | `document.visibilityState !== 'visible'` ⇒ 不发请求，interval 继续跑（`useDelegateActivity.ts:332`） | 后台标签页不许占着连接 |
 | 失败 | 连续失败到 `failThreshold` 之前一律静默，之后那条降级成安静态（`useDelegateActivity.ts:349`）——徽标是状态面，既不是倒计时也不是警报 | 会喊的状态面比安静的更糟 |
