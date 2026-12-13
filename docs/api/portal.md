@@ -4770,13 +4770,13 @@ one row). The session and directory kinds are **not deduplicated** (one row per 
 
 ---
 
-### 4.23 通知列表的标题字段（#850：存「键 + 参数」，渲染时按读者语言拼）
+### 4.23 The title field of the notification list (#850: what is stored is "key + params", assembled in the reader's language only at render time)
 
-- 读侧返回的 `items[]` 里 `title` **恒在**；`title_key`（文本）与 `title_params`（对象）**可选出现**
-  （列由迁移 `0049-notifications-title-key.sql` 加，可空）。写侧是调度器/审查器（没有人、没有请求、
-  没有语言），所以入库的是**标题的键与参数**，不是某个语言的成品句子。
-- **出现时**由读者端按自己当前语言拼（`portal/frontend/src/components/MacroBell.vue`；键未登记时退回
-  `title`，不裸露键名）；**缺席时**原样显示 `title`——**存量行逐字不变**，服务端也不按请求语言改写 `title`。
+- In the `items[]` the read side returns, `title` is **always present**; `title_key` (text) and `title_params` (an object) **may appear**
+  (the columns were added by migration `0049-notifications-title-key.sql` and are nullable). The write side is the scheduler / the reviewer (no person, no request,
+  no language), so what gets stored is **the title's key and params**, never a finished sentence in some one language.
+- **When present**, the reader's own side assembles it in its own current language (`portal/frontend/src/components/MacroBell.vue`; an unregistered key falls back to
+  `title` rather than exposing a bare key name; **when absent**, `title` is shown as is —— **existing rows stay byte-for-byte unchanged**, and the server never rewrites `title` per request language.
 
 ### 4.24 宏 / 通知用户面（#526 / #614 / #623：模板、订阅、通知）
 
