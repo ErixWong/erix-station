@@ -134,79 +134,79 @@ W2's pre-check only avoids obviously wasted executions; it is not a correctness 
 
 ---
 
-## 3. HTTP API 契约
+## 3. HTTP API contract
 
-五组。**全部在 W3 之前补完 server 路由**（W5/W6 的 store 依赖它们）。
-⚠ 用户面端点**不能**放 `/api/admin/*`（#450 白名单）。
+Five groups. **All of them must have their server routes filled in before W3** (W5/W6's store depends on them).
+⚠ User-facing endpoints may **not** be placed under `/api/admin/*` (the #450 allowlist).
 
-### 3.1 通用约定
+### 3.1 Shared conventions
 
-- 错误信封：沿用站内既有形状（`{ error: { code, message, details? } }`），HTTP 状态码语义照 `SessionError`
-- 分页：keyset，`?cursor=<opaque>&limit=<1..100>`，响应 `{ items: [...], nextCursor: string|null }`
-- 属主校验：用户面一律走 `fetchSession(client, sessionId, userId)`，**非属主与不存在都返回 404**
-- 时间：一律 ISO 8601 UTC（`2026-11-16T02:30:00.000Z`），前端负责转本地
+- Error envelope: reuses the shape already used in the product (`{ error: { code, message, details? } }`); the HTTP status-code semantics follow `SessionError`
+- Pagination: keyset, `?cursor=<opaque>&limit=<1..100>`, response `{ items: [...], nextCursor: string|null }`
+- Ownership check: the user surface always goes through `fetchSession(client, sessionId, userId)`; **non-owner and does-not-exist both return 404**
+- Time: always ISO 8601 UTC (`2026-11-16T02:30:00.000Z`); the frontend converts it to local time
 
-### 3.2 用户面
+### 3.2 The user surface
 
-| 方法 | 路径 | 说明 |
+| Method | Path | Description |
 |---|---|---|
-| `GET` | `/api/macro-templates` | 列出 `audience='all'` 且 `enabled=true` 且 `deleted_at IS NULL` 的模板 |
-| `GET` | `/api/sessions/:id/macro-assignments` | 该会话已挂的订阅 |
-| `PUT` | `/api/sessions/:id/macro-assignments` | body `{ templateId, until }` ⇒ 幂等 upsert |
-| `DELETE` | `/api/sessions/:id/macro-assignments/:assignmentId` | 取消 |
-| `GET` | `/api/sessions/:id/macro-runs` | 流水，筛选 `?criterion=&verdict=&limit=&cursor=` |
-| `GET` | `/api/notifications` | 通知列表 `?unreadOnly=true&limit=&cursor=` |
-| `POST` | `/api/notifications/:id/read` | 标记已读 |
-| `GET` | `/api/notifications/unread-count` | 铃铛角标 |
+| `GET` | `/api/macro-templates` | lists the templates with `audience='all'` and `enabled=true` and `deleted_at IS NULL` |
+| `GET` | `/api/sessions/:id/macro-assignments` | the subscriptions currently attached to this session |
+| `PUT` | `/api/sessions/:id/macro-assignments` | body `{ templateId, until }` ⇒ idempotent upsert |
+| `DELETE` | `/api/sessions/:id/macro-assignments/:assignmentId` | unsubscribe |
+| `GET` | `/api/sessions/:id/macro-runs` | the run ledger, filters `?criterion=&verdict=&limit=&cursor=` |
+| `GET` | `/api/notifications` | the notification list `?unreadOnly=true&limit=&cursor=` |
+| `POST` | `/api/notifications/:id/read` | mark as read |
+| `GET` | `/api/notifications/unread-count` | the badge on the bell |
 
-`GET /api/macro-templates` 响应项：
+Response item of `GET /api/macro-templates`:
 ```json
 { "id": "...", "kind": "run-review", "name": "完成审查 · 默认",
   "params": { "review_depth": 1, "on_fail": "reflow", "max_rounds": 8 },
   "scope": "session", "audience": "all" }
 ```
-⚠ **不下发 `created_by` / `enabled` / `deleted_at`** —— 用户不需要，也不该看到运维字段。
+⚠ **`created_by` / `enabled` / `deleted_at` are not sent down** —— users neither need them nor should they see operations fields.
 
-### 3.3 管理台
+### 3.3 The admin console
 
-| 方法 | 路径 | 说明 |
+| Method | Path | Description |
 |---|---|---|
-| `GET` | `/api/admin/macro-templates` | 含停用/软删的，`?includeDeleted=true` |
+| `GET` | `/api/admin/macro-templates` | includes disabled / soft-deleted ones, `?includeDeleted=true` |
 | `POST` | `/api/admin/macro-templates` | body `{ kind, name, params, audience, scope }` |
-| `PATCH` | `/api/admin/macro-templates/:id` | body 只允许 `{ name?, params?, audience?, enabled? }`，**`kind`/`scope` 不可改** |
-| `DELETE` | `/api/admin/macro-templates/:id` | 按 `07` §2.3 的引用判定自动选硬删/软删 |
-| `GET` | `/api/admin/macro-runs` | 全局流水，筛选 `?templateId=&status=&verdict=&userId=&from=&to=&limit=&cursor=` |
-| `GET` | `/api/admin/macro-runs/summary` | 汇总（跟着筛选变） |
+| `PATCH` | `/api/admin/macro-templates/:id` | body allows only `{ name?, params?, audience?, enabled? }`; **`kind`/`scope` cannot be changed** |
+| `DELETE` | `/api/admin/macro-templates/:id` | automatically picks hard delete / soft delete per the reference check in `07` §2.3 |
+| `GET` | `/api/admin/macro-runs` | the global run ledger, filters `?templateId=&status=&verdict=&userId=&from=&to=&limit=&cursor=` |
+| `GET` | `/api/admin/macro-runs/summary` | the aggregate (it moves with the filters) |
 
-`GET /api/admin/macro-runs` 响应项：
+Response item of `GET /api/admin/macro-runs`:
 ```json
 { "id": "...", "startedAt": "...", "templateId": "...", "templateName": "完成审查 · 默认",
   "userId": "...", "userName": "alice", "anchor": "run:9f3a...", "criterion": "semantic",
   "status": "done", "verdict": "red", "durationMs": 252000,
   "usage": { "input": 82000, "output": 3100 } }
 ```
-⚠ **不含 `sessionId`、不含 `childSessionId`** —— 决策者 2026-11-15：管理后台不跟踪特定会话。
-点行展开的详情走 `GET /api/admin/macro-runs/:id`（同样不含 session）。
+⚠ **No `sessionId`, no `childSessionId`** —— decision-maker 2026-11-15: the admin backoffice does not track specific sessions.
+The details opened by clicking a row come from `GET /api/admin/macro-runs/:id` (also without session).
 
-`summary` 响应：
+The `summary` response:
 ```json
 { "triggered": 412, "done": 361, "skipped": 42, "failed": 9,
   "byVerdict": { "pass": 320, "red": 33, "no-op-claim": 4, "needs-human": 4, "unclassified": 8 },
   "usage": { "input": 48200000, "output": 1100000 } }
 ```
-⚠ **分母是 `done`（有判决的）不是 `triggered`**；`skipped` 单列不并入 `done`。
+⚠ **The denominator is `done` (the ones that got a verdict), not `triggered`**; `skipped` is a separate column and is never merged into `done`.
 
-### 3.4 通知的 `severity`
+### 3.4 The `severity` of notifications
 
-`notifications` 表加 `severity text NOT NULL DEFAULT 'info' CHECK (severity IN ('info','error'))`。
+Add `severity text NOT NULL DEFAULT 'info' CHECK (severity IN ('info','error'))` to the `notifications` table.
 
-推导规则（**不由动作类型推导，由收件人 + 结果推导**）：
+Derivation rule (**not derived from the action type, derived from the recipient + the outcome**):
 
-| 条件 | severity |
+| Condition | severity |
 |---|---|
-| 投递成功且收件人含当前用户 | `info` |
-| 投递失败且收件人含当前用户 | `error` |
-| 收件人只有管理员 | **不写 `notifications`**（只进执行历史） |
+| delivery succeeded and the recipients include the current user | `info` |
+| delivery failed and the recipients include the current user | `error` |
+| the recipients are only administrators | **do not write `notifications`** (execution history only) |
 
 ---
 
