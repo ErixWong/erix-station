@@ -365,36 +365,36 @@ loop-type failure is not replayed, because the time/intent has already expired; 
 
 ---
 
-## 13. 回灌是**唯一**能让系统成环的边
+## 13. Feedback is the **only** edge that can make the system loop
 
-前面所有宏都是「事件 → 动作」的一次性边。**回灌把动作的结果重新变成事件的输入** ——
-这是整个设计里唯一能成环的地方，也是唯一必须上血统的地方（[02](02-event-model-and-verdict.md) §7）。
+Every macro before this is a one-shot "event → action" edge. **Feedback turns the result of an action back into an event's input** ——
+this is the only place in the whole design that can form a loop, and the only place that must carry lineage ([02](02-event-model-and-verdict.md) §7).
 
-### 13.1 血统三件套（零迁移）
+### 13.1 The lineage three-piece set (zero migration)
 
-| 字段 | 取值 | 现状 |
+| field | value | current status |
 |---|---|---|
-| `runs.trigger_kind` | `synthetic` | CHECK 里已有，**至今零写入者** |
-| `runs.actor`（新增） | `macro:review` / `macro:recover` | 需新增列（或先塞进 `termination`/事件 payload） |
-| `depth`（可从 actor 链推） | 0 / 1 | 第一版可用「会话内已有几条 synthetic run」代替 |
+| `runs.trigger_kind` | `synthetic` | already in the CHECK, **zero writers to this day** |
+| `runs.actor` (new) | `macro:review` / `macro:recover` | needs a new column (or first stuff it into `termination`/event payload) |
+| `depth` (can be inferred from the actor chain) | 0 / 1 | the first version can substitute "how many synthetic runs are already in the session" |
 
-⚠ `trigger_kind` 的语义是**发起方式**，`actor` 是**谁干的** —— 两者不能合并
-（[02](02-event-model-and-verdict.md) 已有这条口径）。
+⚠ `trigger_kind`'s semantics is **how it was initiated**, `actor` is **who did it** —— the two can't be merged
+([02](02-event-model-and-verdict.md) already has this caliber).
 
-### 13.2 幂等：同一 `(session, run, finding_key)` 只回灌一次
+### 13.2 Idempotency: the same `(session, run, finding_key)` is fed back only once
 
-`finding_key` = 审查判决里那条 finding 的稳定标识（例如 `file:line:rule` 的哈希）。
-没有它，审查者换个措辞就会触发第二次回灌 —— 那就是成本螺旋的入口。
+`finding_key` = the stable identifier of that finding in the review verdict (e.g. the hash of `file:line:rule`).
+Without it, the reviewer rewording something will trigger a second feed-back —— and that's the entry to the cost spiral.
 
-### 13.3 上限：`depth ≤ 1`（即最多回灌一次）
+### 13.3 The cap: `depth ≤ 1` (i.e. at most one feed-back)
 
-### 13.4 三种死法
+### 13.4 The three death modes
 
-| 死法 | 症状 | 防线 |
+| death mode | symptom | defense |
 |---|---|---|
-| **成本螺旋** | 每轮审查都发现新问题，永远不收敛 | `depth ≤ 1` + 每会话每日审查次数上限 |
-| **抖动** | 审查者说 A 有问题 → 执行者改 A → 审查者说 A 改坏了 | 只回灌一次；第二次直接转人 |
-| **判决漂移** | 同一份产出，两次审查结论不同 | 判据快照（[03](02-event-model-and-verdict.md) §17）；两次差异超阈值 ⇒ 转人 |
+| **cost spiral** | every review round finds a new problem, never converging | `depth ≤ 1` + a per-session per-day review-count cap |
+| **flapping** | the reviewer says A has a problem → the executor fixes A → the reviewer says A was broken by the fix | feed back only once; the second time go straight to a human |
+| **verdict drift** | the same output, two reviews reach different conclusions | a criteria snapshot ([03](02-event-model-and-verdict.md) §17); if the two differ beyond a threshold ⇒ go to a human |
 
 ---
 
