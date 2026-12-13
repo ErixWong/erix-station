@@ -257,47 +257,47 @@ These channels are also used for **protocol determination**, which cements them 
 
 ---
 
-## Q4 用量/消费记录的程序化查询
+## Q4 programmatic query of usage / consumption records
 
-**结论：✅ 有，且足够做"网关侧用量 ↔ 业务侧记账"对账。** 管理面可按时间范围拉明细与聚合；令牌侧也能自查。唯一结构性限制：**明细筛选只支持 `token_name`（非唯一）**，不支持 `token_id`。
+**Verdict: ✅ present, and enough to reconcile "gateway-side usage ↔ business-side bookkeeping".** The admin plane can pull details and aggregates by time range; the token side can self-query as well. The one structural limitation: **detail filtering only supports `token_name` (which is not unique)**, `token_id` is not supported.
 
-### 证据
+### Evidence
 
-**(1) 管理面明细：`GET /api/log/`（AdminAuth）**
+**(1) Admin-side details: `GET /api/log/` (AdminAuth)**
 
-`router/api-router.go:312` + `controller/log.go:13-38` `GetAllLogs`，查询参数：
+`router/api-router.go:312` + `controller/log.go:13-38` `GetAllLogs`, query parameters:
 
 ```
-p / page_size（common.GetPageQuery，common/page_info.go:41-70，兼容 ps / size）
-type              日志类型：2=消费、1=充值、6=退款 …（model/log.go:85-92）
-start_timestamp / end_timestamp   （Unix 秒）
+p / page_size（common.GetPageQuery，common/page_info.go:41-70，兼容 ps / size）   // pagination; ps / size are accepted as aliases
+type              日志类型：2=消费、1=充值、6=退款 …（model/log.go:85-92）   // log type: 2 = consumption, 1 = top-up, 6 = refund, ...
+start_timestamp / end_timestamp   （Unix 秒）   // Unix seconds
 username / token_name / model_name / channel / group / request_id / upstream_request_id
 ```
 
-返回 `Log` 明细分页（`model/log.go:59-83`）：`created_at, type, quota, prompt_tokens, completion_tokens, model_name, token_name, token_id, channel, group, request_id, upstream_request_id, use_time, is_stream, other`。→ **`request_id` 可用于与 agent 侧 `onUsage` 逐条对齐**。
+Returns paginated `Log` details (`model/log.go:59-83`): `created_at, type, quota, prompt_tokens, completion_tokens, model_name, token_name, token_id, channel, group, request_id, upstream_request_id, use_time, is_stream, other`. → **`request_id` can be used to align record by record with the agent-side `onUsage`**.
 
-聚合：`GET /api/log/stat`（`router/api-router.go:313` + `controller/log.go:103-128`）在相同筛选下返回 `{quota, rpm, tpm}`。
+Aggregates: `GET /api/log/stat` (`router/api-router.go:313` + `controller/log.go:103-128`) returns `{quota, rpm, tpm}` under the same filters.
 
-**(2) 管理面日聚合：`GET /api/data/`、`/api/data/users`（AdminAuth）**
+**(2) Admin-side daily aggregation: `GET /api/data/`, `/api/data/users` (AdminAuth)**
 
-`router/api-router.go:336-341` + `controller/usedata.go:31-58`，落在 `quota_data` 表，按 `model_name, created_at` 分组并 `sum(quota)/sum(count)/sum(token_used)`（`model/usedata.go:173-183`）。注意用户自助版本 `GET /api/data/self` 有 **1 个月跨度上限**（`controller/usedata.go:63-76`），管理面 `/api/data/` 无此限制。
+`router/api-router.go:336-341` + `controller/usedata.go:31-58`, backed by the `quota_data` table, grouped by `model_name, created_at` with `sum(quota)/sum(count)/sum(token_used)` (`model/usedata.go:173-183`). Note the self-service version `GET /api/data/self` has a **1-month span limit** (`controller/usedata.go:63-76`); the admin-side `/api/data/` has no such limit.
 
-**(3) 令牌侧自查（无需管理凭据）**
+**(3) Token-side self-query (no admin credential needed)**
 
-- `GET /api/usage/token/`（`router/api-router.go:287-293`，`TokenAuthReadOnly`）→ `controller/token.go:229-276` `GetTokenUsage`：返回 `object=token_usage, total_granted, total_used, total_available, unlimited_quota, model_limits, model_limits_enabled, expires_at`。**是累计值，无时间范围**。该 handler 自己另解析 `Authorization`，要求严格的 `Bearer <x>` 两段式（`controller/token.go:230-240`），比 `TokenAuth` 更严。
-- `GET /api/log/token`（`router/api-router.go:343-345`，`TokenAuthReadOnly`）→ `controller/log.go:79-101` `GetLogByKey`：返回该令牌**最近 1000 条**日志（`model/log.go:140-148`，`common/constants.go:60 MaxRecentItems = 1000`），按 id 倒序，**无时间范围/分页参数**。
+- `GET /api/usage/token/` (`router/api-router.go:287-293`, `TokenAuthReadOnly`) → `controller/token.go:229-276` `GetTokenUsage`: returns `object=token_usage, total_granted, total_used, total_available, unlimited_quota, model_limits, model_limits_enabled, expires_at`. **These are cumulative values with no time range.** That handler parses `Authorization` on its own and demands the strict two-part `Bearer <x>` form (`controller/token.go:230-240`), stricter than `TokenAuth`.
+- `GET /api/log/token` (`router/api-router.go:343-345`, `TokenAuthReadOnly`) → `controller/log.go:79-101` `GetLogByKey`: returns the **most recent 1000** log rows for that token (`model/log.go:140-148`, `common/constants.go:60 MaxRecentItems = 1000`), ordered by id descending, **with no time-range/pagination parameters**.
 
-**(4) 限制与注意事项**
+**(4) Limitations and caveats**
 
-- 明细筛选**只认 `token_name`**（`controller/log.go:19`；`model/log.go:478-480` `logs.token_name = ?`），`Log` 表有 `token_id` 列与索引（`model/log.go:71`）但**没有对应的查询参数**（`model/log.go:464` `GetAllLogs` 签名中无 tokenId）。→ 对账方案：portal 强制 `token_name` 唯一（如 `fde@client/project`），或在客户端按响应里的 `token_id` 二次过滤。
-- `/api/log/search`、`/api/log/self/search` 已废弃（`controller/log.go:64-77`，直接返回 `该接口已废弃`），不要使用。
-- 日志存储可分离：主库支持 SQLite/MySQL/PostgreSQL，日志库可另配 ClickHouse（`AGENTS.md`「Tech Stack」），`common.UsingLogDatabase(common.DatabaseTypeClickHouse)` 影响分页/排序实现（`model/log.go:140-145,466-470`）。
+- detail filtering **accepts only `token_name`** (`controller/log.go:19`; `model/log.go:478-480` `logs.token_name = ?`); the `Log` table has a `token_id` column and index (`model/log.go:71`) but **there is no matching query parameter** (`tokenId` is absent from the `GetAllLogs` signature at `model/log.go:464`). → reconciliation approach: portal enforces uniqueness of `token_name` (e.g. `fde@client/project`), or filters a second time client-side on the `token_id` in the response.
+- `/api/log/search`, `/api/log/self/search` are deprecated (`controller/log.go:64-77` returns `该接口已废弃` -- "this interface is deprecated" -- directly); do not use them.
+- log storage can be separated: the primary database supports SQLite/MySQL/PostgreSQL, and the log database may additionally be ClickHouse (`AGENTS.md`, section "Tech Stack"); `common.UsingLogDatabase(common.DatabaseTypeClickHouse)` affects the pagination/sorting implementation (`model/log.go:140-145,466-470`).
 
-### 对本场景的含义（需求 #4）
+### What this means for our scenario (requirement #4)
 
-- 对账可行：portal 用 PAT 调 `GET /api/log/?type=2&start_timestamp=..&end_timestamp=..&token_name=..&page_size=..` 拉明细，按 `request_id` 与 agent `onUsage` 对齐；用 `GET /api/log/stat` 或 `/api/data/` 做日粒度费用核对。
-- 差异来源仍如选型文档所述（judge/fold 额外调用），且**免费模型跳过计费**（`relay/request_billing.go:61-63`）与"信任旁路不预扣但最终结算"会让"实时余额"与"已消费"存在窗口差；对账应以日志明细为准，而不是读 `remain_quota` 快照。
-- 需要 portal 侧维护 `token_name → binding` 唯一映射；这是新增的少量约定成本。
+- Reconciliation is feasible: portal uses a PAT to call `GET /api/log/?type=2&start_timestamp=..&end_timestamp=..&token_name=..&page_size=..` to pull the details and aligns them with the agent `onUsage` by `request_id`; `GET /api/log/stat` or `/api/data/` serves day-granularity cost checks.
+- The sources of divergence remain as the selection document describes them (extra judge/fold calls), and **free models skip billing** (`relay/request_billing.go:61-63`) plus "the trust bypass pre-consumes nothing yet settles in the end" leave a window where "live balance" and "already consumed" disagree; reconciliation should treat the log details as authoritative, not a `remain_quota` snapshot.
+- portal has to maintain a unique `token_name → binding` mapping; that is a small amount of newly added convention cost.
 
 ---
 
