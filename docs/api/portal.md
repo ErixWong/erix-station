@@ -1613,33 +1613,33 @@ the key is not written when there is none**): `toolCalls[]`, `reasoning`, `block
 - **frontend merge rule**: a duration already obtained via the realtime path (the `tool_result` event) takes priority, and the projection value fills in only when the card's existing `dur` is empty ——
   the same call will not change its display because of a refresh.
 
-**标题模型（issue #114 修订）**：
+**The title model (issue #114 revision)**:
 
-- **默认标题 = 首条用户消息截断**（零 LLM）：`POST /api/sessions/:id/messages` 建首条 `user` 消息时，若会话 `title` 为空且 `title_source='auto'`，取该消息前 30 字（被截断时尾加 `…`）落库，并推一条 `session_updated`（列表标题立即到位）。标题非空则幂等不动；与 `ERIX_SESSION_AUTO_TITLE` 开关**解耦**（开关关闭时照样生效）。
-- **手工改名**（§4.2 `PATCH`）与 **AI 改名**（§4.5a）落 `title_source='manual'`：任何自动流程不得覆盖。
-- **#88 自动起名默认关**：`ERIX_SESSION_AUTO_TITLE` 默认不生效（run 终态不再自动起名），env 显式设 `1` 开回；开关关闭不影响默认标题截断。
+- **the default title = the first user message truncated** (zero LLM): when `POST /api/sessions/:id/messages` creates the first `user` message, if the session `title` is empty and `title_source='auto'`, take the first 30 chars of that message (append `…` when truncated) into the DB, and push a `session_updated` (the list title is in place immediately). A non-empty title is left untouched idempotently; **decoupled** from the `ERIX_SESSION_AUTO_TITLE` switch (still takes effect when the switch is off).
+- **manual rename** (§4.2 `PATCH`) and **AI rename** (§4.5a) set `title_source='manual'`: no automated flow may overwrite it.
+- **#88 auto-naming is off by default**: `ERIX_SESSION_AUTO_TITLE` is not in effect by default (a run no longer auto-names at its terminal state), set env `1` explicitly to turn it back on; the switch being off does not affect the default title truncation.
 
 ### 4.3 `POST /api/sessions/:id/messages`
 
-发送用户消息并启动一次 run。**多轮对话宿主侧必须显式把本轮用户输入作为 `task` 传给引擎**（规格 §13.2-4），前端无需关心。
+Send a user message and start a run. **For multi-turn dialogue the host side must explicitly pass this turn's user input to the engine as `task`** (spec §13.2-4); the frontend need not care.
 
-请求：
+Request:
 
 ```json
 {
-  "content": "把登录按钮改成品牌色",
+  "content": "change the login button to the brand color",
   "attachments": []
 }
 ```
 
-| 字段 | 说明 |
+| Field | Description |
 |---|---|
-| `content` | 必填，非空字符串，**≤ 100,000 字符**（业务上限，超限 `400 validation_failed` + `details.field='content'`） |
-| `attachments` | 可选，数组，元素 `{ "kind": "file\|image", "path": "<容器内路径>", "name": "..." }`；P1 仅支持引用容器内已存在路径 |
+| `content` | required, a non-empty string, **≤ 100,000 characters** (the business cap; over the limit `400 validation_failed` + `details.field='content'`) |
+| `attachments` | optional, an array, elements `{ "kind": "file\|image", "path": "<in-container path>", "name": "..." }`; P1 only supports referencing paths already existing inside the container |
 
-> **两层上限（issue #677）**：**业务上限** `content` ≤ 100,000 字符（`sessions.js` 的 `MAX_MESSAGE_CONTENT_LENGTH`），超限 ⇒ `400 validation_failed` 且 `details.field='content'`；**传输上限** 请求体整体 ≤ **1 MiB**（`http.js` 的 `MESSAGE_BODY_LIMIT`），超限 ⇒ `413 payload_too_large` 且 `details.max_bytes` = 本端点上限。两层分层且互不误伤：一条中文 `content` 取满业务上限约 **300 KB**（UTF-8 每字符 3 字节），远超全站默认的 **64 KiB** 传输闸，故本端点与 §4.3a 单独放宽到 1 MiB（约束：> 业务上限 × 3 且 ≤ `MAX_ROUND_BYTES`），让「content 过长」这条业务错误真的可达（而不是先被传输层 413）。
+> **Two-layer caps (issue #677)**: the **business cap** `content` ≤ 100,000 characters (`MAX_MESSAGE_CONTENT_LENGTH` in `sessions.js`), over the limit ⇒ `400 validation_failed` and `details.field='content'`; the **transport cap** the whole request body ≤ **1 MiB** (`MESSAGE_BODY_LIMIT` in `http.js`), over the limit ⇒ `413 payload_too_large` and `details.max_bytes` = this endpoint's cap. The two layers are tiered and do not false-trigger each other: a Chinese `content` filling the business cap is about **300 KB** (UTF-8, 3 bytes per character), far above the site-wide default **64 KiB** transport gate, so this endpoint and §4.3a are separately relaxed to 1 MiB (constraint: > business cap × 3 and ≤ `MAX_ROUND_BYTES`), so that the "content too long" business error is actually reachable (rather than being hit by the transport layer's 413 first).
 
-响应 `202`（已受理；run 异步执行，进展走 SSE）：
+Response `202` (accepted; the run executes asynchronously, progress goes over SSE):
 
 ```json
 {
@@ -1648,81 +1648,81 @@ the key is not written when there is none**): `toolCalls[]`, `reasoning`, `block
 }
 ```
 
-错误：
+Errors:
 
-| HTTP | code | 场景 |
+| HTTP | code | Scenario |
 |---|---|---|
-| 400 | `validation_failed` | content 为空 / 超过 100,000 字符（`details.field='content'`） |
-| 413 | `payload_too_large` | 请求体整体超过 **1 MiB**（`MESSAGE_BODY_LIMIT`）；`details.max_bytes` = 本端点上限（区别于全站默认的 64 KiB） |
-| 404 | `not_found` | session 不存在/不属本人 |
-| 409 | `run_in_progress` | 该 session 已有进行中 run |
-| 409 | `llm_model_not_found` | **绑定的模型在网关里已不存在**（#261014 切片 B2）：属主 active binding 的某个已配置槽位 `model_info.id` 不在网关 `/model/info` 里。`details` = `{slot, model_id}`；判据/选型理由见 §1.2。预检位置：体校验与幂等占位之后、**开业务事务与写 transcript 之前**（issue #905：这两道判据自 #905 起住在写 `runs` 的唯一出口 `sessions.postMessage` 里，位置语义一字未改） ⇒ 失败时**不留用户消息、不入队 run、不把失败钉进幂等台账**（走 `release` 路径，同 key 可原样重试）。网关不可达时放行（消息照发）；无活绑定由下一条 `llm_not_configured` 负责。**但 #802 实测**：`llm_not_configured` 的判据是「无 FDE binding **且**无启用的 text provider+model」⇒ **目录里有已启用的 text 模型时该 409 不会触发**，于是无 binding 的账号仍会建出 run、到执行层才炸成上游裸 `404 page not found`（`error.code='not_found'`、`retryable:false`）；诊断锚点 = run 终态 `termination.detail === 'no_llm_binding'` 与执行层那条 `no_llm_binding:` warn（探法与 dev 修复手法 ⇒ `docs/testing.md` §1.3 第 8/9 条；不升格成建 run 时的硬 409 = 产品判据，未动） |
-| 409 | `no_active_container` | 拉模型补充分支：该用户**从未有过任何容器记录**（containers 无非 removed 行，无法确定 run 归属与入队目标）——落库即 202 前提是存在容器行（runs.container_id 非空）；已有但离线的容器不受此码影响（§6.3） |
-| 429 | `rate_limited` | 已知该用户 LLM 配额耗尽（上次 run 已确认），直接拒绝避免再烧配额（§6.1） |
-| 503 | `container_unreachable` | ⚠️ 仅 push 下发模式（待决策者确认）：FDE 容器不在线/不可达且**不产生** message/run 记录；拉模型（终态）落库即 202、不返回此码（§6.3） |
+| 400 | `validation_failed` | content is empty / exceeds 100,000 characters (`details.field='content'`) |
+| 413 | `payload_too_large` | the whole request body exceeds **1 MiB** (`MESSAGE_BODY_LIMIT`); `details.max_bytes` = this endpoint's cap (distinct from the site-wide default 64 KiB) |
+| 404 | `not_found` | session does not exist / does not belong to the user themselves |
+| 409 | `run_in_progress` | the session already has a run in progress |
+| 409 | `llm_model_not_found` | **the bound model no longer exists in the gateway** (#261014 slice B2): a configured slot's `model_info.id` in the owner's active binding is not in the gateway's `/model/info`. `details` = `{slot, model_id}`; for the criterion / selection rationale see §1.2. Pre-check location: after body validation and the idempotency placeholder, and **before opening the business transaction and writing the transcript** (issue #905: since #905 these two criteria live inside `sessions.postMessage`, the single exit that writes `runs`; the positional semantics were not changed by a word) ⇒ on failure it **leaves no user message, does not enqueue the run, and does not pin the failure into the idempotency ledger** (takes the `release` path, the same key may be retried as-is). When the gateway is unreachable it lets through (the message is sent as usual); with no active binding the next `llm_not_configured` is responsible. **But #802 measured**: the criterion of `llm_not_configured` is "no FDE binding **and** no enabled text provider+model" ⇒ **when the catalog has an enabled text model this 409 does not fire**, so an account with no binding still creates a run and only explodes at the execution layer into a raw upstream `404 page not found` (`error.code='not_found'`, `retryable:false`); the diagnostic anchor = the run's terminal `termination.detail === 'no_llm_binding'` and that `no_llm_binding:` warn at the execution layer (probing and dev fixing techniques ⇒ `docs/testing.md` §1.3 items 8/9; not promoted to a hard 409 at run creation = a product criterion, unchanged) |
+| 409 | `no_active_container` | pull-model supplementary branch: this user **has never had any container record** (no non-removed rows in containers, cannot determine run ownership and enqueue target) —— the precondition for persisting-and-202 is that a container row exists (runs.container_id non-empty); an existing but offline container is not affected by this code (§6.3) |
+| 429 | `rate_limited` | this user's LLM quota is known exhausted (confirmed by the last run), rejected directly to avoid burning more quota (§6.1) |
+| 503 | `container_unreachable` | ⚠️ push-delivery mode only (awaiting the decision-maker's confirmation): the FDE container is offline/unreachable and **produces no** message/run record; the pull model (terminal state) persists-and-202 and does not return this code (§6.3) |
 
-> 支持 `Idempotency-Key`（§1.4）：断网重发同 key 返回首次的 `message`/`run`，不产生重复消息。实现口径：TTL 24h；**先占位后执行 + 记账并入业务事务**（`in_progress` 占位 → 业务事务内 `record()` 转 `done`，同一次 COMMIT，故「同 key 至多一次副作用（记账与业务写入同事务）」）；`claim_token` owner fencing 使被抢回的旧持有者的迟到记账/释放失效（§1.4）；同 key 不同载荷 → `409 idempotency_key_reuse`；并发同 key 未收敛（占位 < 5 分钟）→ `409 idempotency_conflict`（`retryable: true`，稍后重试拿首次结果）；重放路径不重复副作用（不重复唤醒 runner）。
+> Supports `Idempotency-Key` (§1.4): resending the same key after a network drop returns the first `message`/`run`, producing no duplicate message. Implementation convention: TTL 24h; **claim first then execute + merge the accounting into the business transaction** (an `in_progress` claim → inside the business transaction `record()` turns it to `done`, in the same COMMIT, hence "at most one side effect per key (accounting and business writes in the same transaction)"); `claim_token` owner fencing invalidates the late accounting/release of an old holder that has been reclaimed (§1.4); same key with a different payload → `409 idempotency_key_reuse`; concurrent same key not yet converged (claim < 5 minutes) → `409 idempotency_conflict` (`retryable: true`, retry later to get the first result); the replay path does not repeat side effects (does not wake the runner again).
 
-### 4.3a `POST /api/sessions/:id/queued-inputs`（issue #370：运行中说话）
+### 4.3a `POST /api/sessions/:id/queued-inputs` (issue #370: speaking while running)
 
-任务正在跑时把话交进来。**一个端点、服务端裁决**：同一事务里读「本会话有没有活跃 run」，有 ⇒ 入队，无 ⇒ 直接发送（复用 §4.3 的全部语义）。前端**不许**自己先看 `running` 再决定调哪个端点——那会在「点发送那一刻 run 刚好结束」时退化成 409，把消息丢在地上（pi 源码注释称之为 *strand a message in an idle queue*；本端点的原子分岔就是为堵它）。
+Hand in a message while a task is running. **One endpoint, decided by the server**: within the same transaction it reads "does this session have an active run"; if yes ⇒ enqueue, if no ⇒ send directly (reusing all of §4.3's semantics). The frontend is **not allowed** to first look at `running` itself and then decide which endpoint to call —— that would degrade to a 409 in the case "the run happens to end at the moment of clicking send", dropping the message on the floor (pi's source comment calls this *strand a message in an idle queue*; this endpoint's atomic fork exists precisely to plug it).
 
-请求：
+Request:
 
 ```json
-{ "content": "慢一点，先说方案再动手", "attachments": [], "kind": "steer" }
+{ "content": "go slower, describe the plan before acting", "attachments": [], "kind": "steer" }
 ```
 
-| 字段 | 说明 |
+| Field | Description |
 |---|---|
-| `content` / `attachments` | 与 §4.3 **逐字同规则**（同一个 `validateMessageBody`），两层上限也同 §4.3：`content` ≤ 100,000 字符（业务闸，超限 `400 validation_failed` + `details.field='content'`），请求体整体 ≤ **1 MiB**（传输闸 `MESSAGE_BODY_LIMIT`，超限 `413 payload_too_large` + `details.max_bytes`）——本端点与 §4.3 共用同一个 `readJsonBody(req, MESSAGE_BODY_LIMIT)`，两层口径完全一致 |
-| `kind` | `"steer"`（**转向**：当前轮跑完就停下，用这句话继续）\| `"follow_up"`（**排队**：当前任务正常结束后按顺序发）。缺省 `steer`。其它值 → 400 |
+| `content` / `attachments` | **the exact same rules as §4.3** (the same `validateMessageBody`), the two-layer caps also same as §4.3: `content` ≤ 100,000 characters (the business gate, over the limit `400 validation_failed` + `details.field='content'`), the whole request body ≤ **1 MiB** (the transport gate `MESSAGE_BODY_LIMIT`, over the limit `413 payload_too_large` + `details.max_bytes`) —— this endpoint and §4.3 share the same `readJsonBody(req, MESSAGE_BODY_LIMIT)`, the two layers are exactly consistent |
+| `kind` | `"steer"` (**turn**: stop after the current round finishes, continue with this message) \| `"follow_up"` (**queue**: after the current task ends normally, send in order). Default `steer`. Other values → 400 |
 
-响应 `202`（与 §4.3 同码：两条路都是「已受理，后续异步发生」——直发那路是等 runner 领，入队那路是等终态投），两种形状（**前端两种都必须认**）：
+Response `202` (the same code as §4.3: both paths are "accepted, the rest happens asynchronously" —— the direct-send path waits for the runner to claim it, the enqueue path waits for the terminal-state delivery), two shapes (**the frontend must recognize both**):
 
 ```json
 { "posted": { "message": { "…": "…" }, "run": { "id": "…", "status": "queued" } }, "queued": null }
 { "posted": null, "queued": { "id": "…", "kind": "steer", "content": "…", "position": 7 } }
 ```
 
-错误：
+Errors:
 
-| HTTP | code | 场景 |
+| HTTP | code | Scenario |
 |---|---|---|
-| 400 | `validation_failed` | content 空 / `kind` 非白名单 |
-| 404 | `not_found` | session 不存在、不属本人、或已归档 |
-| 409 | `queue_full` | 未投递条数已达上限（`MAX_QUEUED_INPUTS_PER_SESSION` = 20）。`details.limit` 给具体数 |
-| 409/429/… | 同 §4.3 | **直发分支**原样透传 §4.3 的错误面（LLM 未绑定、模型漂移、配额…），不重新包装 |
+| 400 | `validation_failed` | content empty / `kind` not in the whitelist |
+| 404 | `not_found` | session does not exist, does not belong to the user, or is archived |
+| 409 | `queue_full` | the number of undelivered items has reached the cap (`MAX_QUEUED_INPUTS_PER_SESSION` = 20). `details.limit` gives the concrete number |
+| 409/429/… | same as §4.3 | the **direct-send branch** passes through §4.3's error surface as-is (LLM unbound, model drift, quota…), not re-wrapped |
 
-行为口径（改实现前必读）：
+Behavior convention (must-read before changing the implementation):
 
-- **入队只写 `queued_inputs`**，绝不写 `messages` 锚点行、绝不提前 `appendUserInputTurn`。正文真相在 `transcript_rounds`（§4.7 / #77 P3 PR②b B2），提前落 transcript 等于让**还没说出口的话**进模型上下文并被渲染成已发送。投递时才走 §4.3 那条唯一发送路。
-- `kind='steer'` 额外做两件事：记下 `interrupted_run_id` = 当时那个活跃 run，并给该 run 打 `cancel_requested_at`，**但 `runs.status` 保持 `running`（不进 `cancelling`）**。原因：`cancelling` 是「worker 立刻 SIGKILL 正在跑的工具」的开关（进程组杀，§4.5），而转向要的是「本轮跑完再停」。谁停、什么时候停，见 §9.12 的 `steer_request` 与 runner §「轮边界」。
-- 上限只在真的要入队这条路上算，直发分支不吃这个数。
-- 支持 `Idempotency-Key`（§1.4，同 §4.3 的台账），记账并入入队事务。
+- **enqueueing only writes `queued_inputs`**, never writes the `messages` anchor row, never calls `appendUserInputTurn` early. The body's truth is in `transcript_rounds` (§4.7 / #77 P3 PR②b B2); landing the transcript early means letting **words not yet spoken** enter the model context and be rendered as sent. Only at delivery does it go through §4.3's single send path.
+- `kind='steer'` does two extra things: records `interrupted_run_id` = the active run at that moment, and stamps that run with `cancel_requested_at`, **but `runs.status` stays `running` (does not enter `cancelling`)**. Reason: `cancelling` is the switch for "the worker immediately SIGKILLs the running tool" (process-group kill, §4.5), whereas a steer wants "finish this round then stop". Who stops and when, see `steer_request` in §9.12 and the runner's §"round boundary".
+- The cap is only counted on the path that really enqueues; the direct-send branch does not consume this number.
+- Supports `Idempotency-Key` (§1.4, same ledger as §4.3), and the accounting is merged into the enqueue transaction.
 
-### 4.3b `DELETE /api/sessions/:id/queued-inputs`（整队取回）
+### 4.3b `DELETE /api/sessions/:id/queued-inputs` (recall the whole queue)
 
-把该会话**未投递**的话全部拿回给用户（= pi 的 `clear_queue`）。返回 `200`：
+Hand back to the user all of this session's **undelivered** messages (= pi's `clear_queue`). Returns `200`:
 
 ```json
-{ "recalled": { "steering": ["慢一点"], "follow_up": ["跑完再改标题"] } }
+{ "recalled": { "steering": ["go slower"], "follow_up": ["rename the title after finishing"] } }
 ```
 
-- **只有整队，没有单条删除**：单条删要和投递方的领取竞态（pi 同样只给 `clear_queue` 一个动作）。
-- 状态迁移是 `pending → recalled`，**不硬删**（留一行给人查「他说过什么没发出去」）。
-- 已在 `delivering` 的**不动**——它已经变成一条正在建的 run，此时清它等于把已说出口的话再吐回输入框。
-  **例外：认领已过期**（`delivering` 但 `claimed_at` 早于 `CLAIM_STALE_MS`）的那一行**要取回**：
-  认领与建 run 跨两次提交，中间崩一次它就会停在 `delivering`（既不投递、也取不回、还算在上限里），
-  而没有后续 run 时用户看到的就是「队列里还有 1 条」且没有任何原因——那正是「消息蒸发」。
-  取回与出队用**同一个**过期尺，不另造常量。
-- 前端回填口径照 pi：取回的文在前、用户已打的草稿在后，中间空一行。
+- **only the whole queue, no single-item deletion**: single-item deletion would race with the delivery side's claim (pi likewise offers only the `clear_queue` action).
+- The state transition is `pending → recalled`, **no hard delete** (keep a row for a person to check "what he said that never went out").
+- Leave those already in `delivering` **untouched** —— it has already become a run being created, and clearing it now would spit already-spoken words back into the input box.
+  **Exception: a stale claim** (a row in `delivering` but whose `claimed_at` is earlier than `CLAIM_STALE_MS`) **is recalled**:
+  claiming and creating the run span two commits, and one crash in between leaves it stuck in `delivering` (neither delivered, nor recallable, yet still counted in the cap),
+  and with no subsequent run what the user sees is "1 item still in the queue" with no reason at all —— that is exactly "message evaporation".
+  Recall and dequeue use **the same** staleness yard, no new constant.
+- The frontend refill convention follows pi: the recalled text first, the user's already-typed draft after, with a blank line between.
 
-> 会话详情 `GET /api/sessions/:id` 的 `session.queued_messages` = `{steering:[{id,content}], follow_up:[{id,content}]}`，是刷新 / 多端 / 断线重连后队列的**唯一补齐来源**（在 DTO 出口挂载，不在 `sessions.getSession` 内部取——依赖方向与「只有详情需要它」两条理由见该处注释；快照取失败退化成空队列，不把详情拖成 5xx）（§5.3 第 17 类 `queue_update` 是 live-only、不落库）。additive：旧客户端不读它即可，旧后端不带它 ⇒ 前端退化成空队列。
+> The `session.queued_messages` of the session detail `GET /api/sessions/:id` = `{steering:[{id,content}], follow_up:[{id,content}]}`, the **single refill source** for the queue after a refresh / across clients / after a reconnect (mounted at the DTO exit, not fetched inside `sessions.getSession` —— see that comment for the two reasons: the dependency direction and "only the detail needs it"; a failed snapshot fetch degrades to an empty queue rather than dragging the detail into a 5xx) (§5.3 type 17 `queue_update` is live-only and not persisted). additive: an old client simply does not read it, an old backend not carrying it ⇒ the frontend degrades to an empty queue.
 
-### 4.4 `GET /api/sessions/:id/events`（SSE）
+### 4.4 `GET /api/sessions/:id/events` (SSE)
 
-实时事件流，详见 §5。
+The realtime event stream, see §5 for details.
 
 ### 4.4a `GET /api/sessions/:id/events/history`（issue #89：run_events 展示类事件历史）
 
