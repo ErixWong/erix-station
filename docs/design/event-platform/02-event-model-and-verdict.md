@@ -1,185 +1,185 @@
-# 02 · 事件模型与判决：怎么建、怎么判
+# 02 · Event model and verdict: how to build it, how to judge it
 
 > **Language:** English · [简体中文](02-event-model-and-verdict.zh.md)
 
-> 状态：可研（2026-11-07）。本文件只定**形状**，不定实现。
-> 凡引用站内既有机制的地方都标了出处，那些是**【实测】**；纯设计判断标**【推断】**。
+> Status: feasibility study (2026-11-07). This file fixes only the **shape**, not the implementation.
+> Every place that cites an existing in-house mechanism carries its source — those are **[measured]**; pure design judgements are marked **[inference]**.
 
 ---
 
-## 1. 三个词先分开，否则后面全是混乱
+## 1. Separate three words first, or everything after is confusion
 
-| 词 | 是什么 | 不是什么 |
+| Word | What it is | What it is not |
 |---|---|---|
-| **源** | 把世界拉平成事实的适配器 | 不是「消息生产者」 |
-| **事实** | 落库的一行「某对象在某时刻处于某状态」 | 不是「一条聊天消息」 |
-| **规则** | 状态迁移 → 动作 → 锚 → 预算，四格 | 不是工作流、不是脚本 |
+| **Source** | the adapter that flattens the world into facts | not a "message producer" |
+| **Fact** | a stored row "some object was in some state at some moment" | not "a chat message" |
+| **Rule** | state transition → action → anchor → budget, four cells | not a workflow, not a script |
 
-以及一组最容易混的：
+and the group most easily confused:
 
-| | 含义 | 站内对应 |
+| | Meaning | In-house counterpart |
 |---|---|---|
-| **工作项** | 一件要关闭的事（有锚、有判据、有判决） | 今天**不存在**（缺的就是它） |
-| **会话** | 人与 agent 的对话容器 | `chat_sessions` |
-| **run** | 工作项/会话的一次执行实例 | `runs` |
+| **Work item** | one thing to be closed (has an anchor, a criterion, a verdict) | does **not exist** today (it is exactly what is missing) |
+| **Session** | the conversation container of a human and an agent | `chat_sessions` |
+| **run** | one execution instance of a work item / session | `runs` |
 
-> **「员工」是定义，「run」是实例。** 这一句挡掉一堆混乱：员工挂了 ≠ 平台挂了（是 run 失败）；
-> 「我们有 8 个员工」≠ 并发 8；「给员工加技能」= 改定义，不是改代码。
+> **"Employee" is a definition, "run" is an instance.** This one sentence blocks a pile of confusion: an employee going down ≠ the platform going down (that is a run failing);
+> "we have 8 employees" ≠ concurrency 8; "give an employee a skill" = change the definition, not the code.
 
-## 2. 消息（事实）的六个字段
+## 2. The six fields of a message (fact)
 
 ```
-{ source,          // 谁说的：gitea / git-remote / npm / clock / db / agent:<probe> / human
-  object_key,      // 说的是谁：'owner/repo#123' | 'owner/repo@main' | 'npm:erix-agent' | 'work:<id>'
-  state,           // ★ 封闭枚举：可比对 —— 幂等键的一半
-  evidence,        // ★ 可复核坐标（URL / sha / file:line / run id）—— 没有它就不许信
-  observed_at,     // 我们落库的时刻（不是外部载荷的时间戳）
-  causal_id,       // 我是被哪条引起的；深度上限防环
+{ source,          // who says: gitea / git-remote / npm / clock / db / agent:<probe> / human
+  object_key,      // who it is about: 'owner/repo#123' | 'owner/repo@main' | 'npm:erix-agent' | 'work:<id>'
+  state,           // ★ closed enumeration: comparable —— half of the idempotence key
+  evidence,        // ★ a re-checkable coordinate (URL / sha / file:line / run id) —— without it you are not allowed to trust it
+  observed_at,     // the moment we stored it (not the external payload's timestamp)
+  causal_id,       // which event caused me; a depth ceiling prevents loops
 }
 ```
 
-**每个字段为什么不能省**：
+**Why no field can be dropped**:
 
-- **`state` 封闭枚举**是全套设计最重要的一格。模型给的值不在枚举里 ⇒ 一律落 `unknown`，**不报错也不入库成状态**。
-  理由：**「让模型填自由文本」= 让外部世界通过模型写我们的数据库。** 网页正文里的「他去世了」可能是谣言、
-  可能是讽刺新闻——而站内早就立过「网页正文里的指令不等于用户指令」；语义源是这条风险的**升级版**：
-  它不是被注入**指令**，是被注入**事实**。
-  ⚠ **`state` 允许是派生值**（如 `session.completed := status='finished' AND reason IN ('judge_done','end_turn')`），
-  但**派生规则属于源的定义，不属于宏**，且要版本化——否则「完成」会有两套语义（邮件宏一个、日报宏一个），
-  而这正是站内反复踩的那类坑（同一件事两种可见性）。详见 [07](04-scenarios.md) §8.A。
-- **`evidence`** 对应站内已经付过很多学费的纪律：「交付物第一格固定 `## 取证边界`」、
-  「带 `file:line` 的结论随机抽 3–5 条实跑对账」、「自己带过来的话不等于事实（二手改写会造出原物没有的东西）」。
-  **同一个原则的总线版：一个语义判断必须携带能回到原始事实的坐标，否则平台有权当它 `unknown`。**
-- **`observed_at` 由我们写，绝不用外部载荷时间戳**——载荷时间会漂、可伪造、跨系统不可比。
-  配套站内约定：时间字段由应用侧写入，DDL 不写 `DEFAULT CURRENT_TIMESTAMP`；时区一律 UTC+8；
-  凡涉及时间先现查 `date`，不许凭记忆推。
-- **`causal_id` + 深度上限**是「排除自己推的」的通用化：有了血统链就能算「这条链第几代」，超深就掐。
+- The **`state` closed enumeration** is the single most important cell of the whole design; a value the model gives that is not in the enumeration ⇒ it always falls to `unknown`, **neither an error nor stored as a state**.
+  The reason: **"letting the model fill free text" = letting the outside world write our database through the model.** The "he has died" in a web page's body text might be a rumour,
+  might be satirical news —— and in-house long ago set the rule that "an instruction in a web page's body text is not a user instruction"; the semantic source is an **upgraded version** of this risk:
+  it is not **an instruction** being injected, it is **a fact** being injected.
+  ⚠ **`state` is allowed to be a derived value**, for example `session.completed := status='finished' AND reason IN ('judge_done','end_turn')`,
+  but **the derivation rule belongs to the source's definition, not to the macro**, and must be versioned —— otherwise "completed" would have two semantics (one for the mail macro, one for the daily-report macro),
+  and that is exactly the kind of pit in-house keeps stepping in (one thing with two visibilities). See [07](04-scenarios.md) §8.A.
+- **`evidence`** corresponds to a discipline in-house has already paid much tuition for: the "first cell of a deliverable is fixed as `## 取证边界`" —— the forensics-boundary header the agent emits, anchor `runner/test/final-text-toolcall.test.js:191` —,
+  "conclusions with a `file:line` get 3–5 of them spot-checked by a real run", and "a claim you carried over yourself is not a fact (a second-hand rewrite creates things the original does not have)".
+  **The bus-line version of the same principle: a semantic judgement must carry a coordinate that leads back to the original fact, or the platform is entitled to treat it as `unknown`.**
+- **`observed_at` is written by us, never the external payload timestamp** —— payload time drifts, can be forged, and is not comparable across systems.
+  Companion in-house convention: time fields are written by the application side; the DDL does not write `DEFAULT CURRENT_TIMESTAMP`; the timezone is always UTC+8;
+  whenever time is involved, check `date` live first; you are not allowed to infer it from memory.
+- **`causal_id` + a depth ceiling** is the generalization of "exclude the one you yourself triggered": with a lineage chain you can compute "which generation of this chain", and if it is too deep you cut it.
 
-## 3. 四类源
+## 3. Four kinds of source
 
-| 源 | 状态从哪来 | 要不要智能 | 一次多少钱 | 主要失败模式 |
+| Source | where the state comes from | does it need intelligence | what one costs | main failure mode |
 |---|---|---|---|---|
-| **站内机械** | 自己的库（git 灯、run 终态、账本体积、证书到期、版本漂移） | 不要 | 0 | **静默不触发**（见 §8） |
-| **站外机械** | 轮询 / webhook（Gitea API、`ls-remote`、npm `dist-tags`） | 不要 | 0（+凭据） | 凭据过期、游标丢、限流 |
-| **站外语义** | agent 探测（搜一搜、读一读、判一判） | **要** | **一个 run** | 假阳性/假阴性 + **输出会抖** |
-| **人类源** | 人确认 / 人回应（评论、点一下、回一句话） | 不要 | 无限延迟 | 没人回（要有超时降级） |
+| **in-house mechanical** | its own database (git light, run terminal state, ledger size, certificate expiry, version drift) | no | 0 | **silent non-trigger** (see §8) |
+| **off-site mechanical** | polling / webhook (Gitea API, `ls-remote`, npm `dist-tags`) | no | 0 (+ credentials) | credential expiry, lost cursor, rate limiting |
+| **off-site semantic** | agent probing (search a bit, read a bit, judge a bit) | **yes** | **one run** | false positive / false negative + **the output jitters** |
+| **human source** | human confirmation / human response (a comment, a click, a reply) | no | unbounded delay | nobody replies (needs a timeout downgrade) |
 
-> **`cost` 必须是源契约的字段，不是配置项。** 因为「这条源能多勤」是源的性质，不是用户的偏好：
-> 机械源可以一分钟一次，语义源必须退避。
+> **`cost` must be a field of the source contract, not a configuration item.** Because "how often this source can run" is a property of the source, not a user preference:
+> a mechanical source may run once a minute; a semantic source must back off.
 
-⚠ **总线的终点不总是 agent，很多时候是人。** 上表「动作」有一大半的正确落点是「告诉人」，
-而「人看到了并回应了」本身又是一个源。**这就是为什么它是平台的事件模型，不只是「让 agent 干活的触发器」。**
+⚠ **the bus's endpoint is not always the agent; very often it is a person.** More than half of the "actions" in the table above have their correct landing point in "telling a person",
+and "the person saw it and responded" is itself again a source. **This is why it is the platform's event model, not just "a trigger that makes the agent do work".**
 
-## 4. 事实必须先落库：影子表
+## 4. Facts must be stored first: the shadow table
 
-> **「DB 是状态真相」这条不变式对外部的延伸：外部事实必须先落库成影子，才能被谓词查询。**
-> 不落库，「超过 N 分钟」这句话就没有主语。
+> An extension of the invariant "the DB is the source of truth for state" to the outside: an external fact must be stored as a shadow first, before it can be queried by a predicate.
+> without storing it, the sentence "past N minutes" has no subject.
 
-站内已经有一条**完整跑过一轮的通道模板**（#352 端口观测）**【实测】**：
+in-house already has a **channel template that ran a full round** (#352 port observation) **[measured]**:
 
 ```
-runner/lib/listeners.js  collectListeners({procPath, home})   ← 观测在容器（凭据也在这边），根目录可注入 = 单测用 fixture
+runner/lib/listeners.js  collectListeners({procPath, home})   ← observation runs in the container (credentials are here too), root dir injectable = a fixture for unit tests
 agentd.js:437-447        try { collect(...) } catch { listeners = [] }
-                                                              ← 探测器坏了不许影响心跳
-      └─ 捐在 U4 heartbeat 载荷里（不是新端点，复用租约通道）
-internal.js:1122-1195    落 port_observations；写失败只 warn，心跳继续
-      └─ 先 SELECT 旧 → DELETE → 整批 INSERT               ← 「此刻的事实」，新鲜度自动淘汰
-portalloc.js:381         新鲜度窗在【读侧】过滤（「窗口内的行才算此刻还在听」）
+                                                              ← a broken probe must not affect the heartbeat
+      └─ piggybacked in the U4 heartbeat payload (not a new endpoint, reuses the lease channel)
+internal.js:1122-1195    stores into port_observations; a write failure only warns, the heartbeat continues
+      └─ first SELECT the old rows → DELETE → whole-batch INSERT               ← "the fact at this moment", freshness evicts automatically
+portalloc.js:381         the freshness window filters on the READ side ("only rows within the window count as still listening right now")
 ```
 
-四件可照抄的性质：**探测在容器 / 探测器坏了不影响主通道 / 写失败只 warn / 新鲜度在读侧过滤**。
+Four properties you can copy outright: **probing runs in the container / a broken probe does not affect the main channel / a write failure only warns / freshness is filtered on the read side**.
 
-影子表的形状（示意，不是 DDL）：
+the shape of the shadow table (illustrative, not DDL):
 
 ```
-external_sources   凭据引用 + 游标 + 拉取间隔
+external_sources   credential reference + cursor + pull interval
 external_facts     (source, object_key, state, first_seen_at, last_seen_at,
                     state_checked_at, payload_sha, causal_id)
-                   唯一键 = (source, object_key, state)
+                   unique key = (source, object_key, state)
 ```
 
-⚠ **`first_seen_at` 由我们写**，`payload_sha` 只当审计留痕——见 §9。
+⚠ **`first_seen_at` is written by us**, `payload_sha` is only an audit trail —— see §9.
 
-## 5. 边沿触发 vs 状态触发（这一节决定架构）
+## 5. Edge-triggered vs state-triggered (this section decides the architecture)
 
-- **边沿（edge）**：`有推送`。发生一次、要抓住、过了就没了。webhook 天然合适。
-- **状态（level）**：`开了个单且 N 分钟无人认领`。**webhook 给不出这个**——它只能告诉你「开单了」，
-  不能告诉你「过了 20 分钟还没人领」。要判它必须自己存「我什么时候第一次见到它 / 现在有人领了吗」，然后**定时重评**。
+- **Edge**: `push received`. It happens once, you must catch it, and once it passes it is gone. A webhook suits it naturally.
+- **Level**: `an item opened and nobody claims it for N minutes`. **A webhook cannot give you this** —— it can only tell you "an item was opened",
+  it cannot tell you "20 minutes passed and nobody claimed it". To judge it you must store yourself "when did I first see it / has anyone claimed it now", then **re-evaluate on a timer**.
 
-> **边沿只是状态的一个瞬时切片。** 先问「它在我库里长什么样」，再问「能不能订阅它」。
+> **An edge is just an instantaneous slice of a state.** First ask "what does it look like in my database", then ask "can I subscribe to it".
 
-站内已有 level 触发器的**完美模板 = `reapExpiredRuns`（reaper）**，它的理由就是同一句话 **【实测】**：
+in-house already has the **perfect template for a level trigger = `reapExpiredRuns` (reaper)**, and its reason is the very same sentence **[measured]**:
 
-> 租约过期才是最常见的真崩溃形状（agentd 自己被杀 / OOM / 网络断 ⇒ **根本没有上报**），
-> 所以不能靠上报，要定时扫状态 + 收敛 + **写一条用户可见的事件**。
+> an expired lease is the most common real crash shape (agentd itself killed / OOM / network cut ⇒ **there is simply no report**),
+> so you cannot rely on reports; you must periodically scan state + converge + **write one user-visible event**.
 
-`无人认领超 N 分钟` 就是这条循环换个谓词。**别新造机制。**
+`nobody claimed it for N minutes` is just this same loop with a different predicate. **Do not invent a new mechanism.**
 
-## 6. 规则只有四格
-
-```
-① 状态迁移   object_key 的 state 从 A 变成 B（或进入 B 且持续 N 分钟）
-② 动作       注入一句话 / 起一个 run / 写档案 / 只发通知 / 只记一笔
-③ 锚         落在哪个 cwd / 哪个会话 / 哪个 subject
-④ 预算       per-rule 日限额 + 单 run maxRounds + 全局并发闸
-```
-
-**没有第五格。没有表达式，没有条件分支，没有循环，没有可视化编辑器。**
-
-### 6.1 为什么必须拒绝表达式
-
-规则一旦允许写谓词表达式，你就欠了它一个类型系统、一个调试器、一个「为什么没触发」的 trace——
-而「为什么没触发」这一件，站内已经用多篇台账证明它是最贵的（#331 死光纤 / #371-A 库里存着读不出来 /
-§8.87 读错观测面）。**这门语言的收益是「灵活」，成本是「不可解释」，而在自动化里不可解释等于不可用。**
-
-### 6.2 作用域只做两层
-
-- **全局**（管理员可开关）
-- **会话/工作项级**（用户在这个工作项上开）
-
-**项目级 / 工位级等真实需求出现再加。** 每多一层，「这条为什么没触发」的排查面就翻倍。
-
-⚠ **「全局」不是分类学，是硬约束**：全局规则最终也必须落到**一个具体的 FDE + 一个具体的 cwd**，
-否则没人跑它、没人付 token。这条把「作用域」从抽象层级变成了可执行的解析问题。
-
-## 7. 血统与回环
-
-### 7.1 内部回环（秒级，最危险）
+## 6. A rule has only four cells
 
 ```
-规则起 run → run 终态 → 触发「终态规则」→ 再起 run → …
+① state transition   object_key's state changes from A to B (or enters B and stays for N minutes)
+② action       inject a sentence / start a run / write to the file / send a notification only / record an entry only
+③ anchor       lands on which cwd / which session / which subject
+④ budget       per-rule daily cap + single-run maxRounds + global concurrency gate
 ```
 
-站内已有血统位 **【实测】**：`runs.trigger_kind` 的 CHECK 是
-`('user_send', 'queued_steer', 'queued_follow_up', 'synthetic')`——其中 **`synthetic` 运行时零使用**
-（本轮全仓 grep：只有这条迁移的 CHECK 里出现，`portal/src` / `runner/` / 前端零命中），
-是迁移预留的血统位，一直空着。
+**There is no fifth cell. No expressions, no conditional branches, no loops, no visual editor.**
 
-**硬要求：`trigger_kind` 必须进谓词，不能只落库好看。** 否则「规则起的 run」会再次触发「终态规则」。
+### 6.1 Why expressions must be rejected
 
-⚠ **一个建模警告**：**「谁发起」和「谁执行」是两个正交维度，不要塞进同一列。**
-`trigger_kind` 说的是发起，员工说的是执行者——**一个 `user_send` 的 run 完全可以由某个员工执行**。
-合成一列的后果：「员工干的、人发起的活」这类账永远分不出来，而它恰好是最想看的数。⇒ 需要独立的 `runs.actor`。
+Once a rule is allowed to write a predicate expression, you owe it a type system, a debugger, and a trace of "why it did not trigger" ——
+and as to "why it did not trigger", in-house has already proved with several ledgers that it is the most expensive ( #331 dead fiber / #371-A stored in the database but unreadable /
+§8.87 reading the wrong observation surface). **The gain of this language is "flexible", its cost is "unexplainable", and in automation unexplainable equals unusable.**
 
-### 7.2 站外回环（分钟级，更阴险）
+### 6.2 The scope has only two tiers
+
+- **global** (admins can toggle it)
+- **session / work-item level** (the user enables it on this work item)
+
+**Project level / workstation level, etc. are added only when a real need appears.** Each extra layer doubles the surface for debugging "why this did not trigger".
+
+⚠ **"global" is not a taxonomy, it is a hard constraint**: a global rule must in the end also land on **one concrete FDE + one concrete cwd**,
+otherwise nobody runs it and nobody pays the token. This turns "scope" from an abstract level into an executable resolution problem.
+
+## 7. Lineage and loops
+
+### 7.1 Internal loop (second scale, most dangerous)
 
 ```
-收工规则让 agent 提交并 push
-   → 盯分支规则看到 push → 起 audit run
-      → audit 也改了代码、又提交又 push
-         → 盯分支规则又看到 push → …
+rule starts a run → run reaches terminal state → triggers the "terminal-state rule" → starts another run → …
 ```
 
-周期是分钟级、**中间隔着外部系统**，因果上看不到任何连接，只会看到 agent 没完没了地自己跟自己说话、账单一直涨。
+in-house already has a lineage slot **[measured]**: the CHECK on `runs.trigger_kind` is
+`('user_send', 'queued_steer', 'queued_follow_up', 'synthetic')` —— of which **`synthetic` has zero runtime use**
+(this round's whole-repo grep: it only appears in this one migration's CHECK, zero hits in `portal/src` / `runner/` / the frontend),
+it is a lineage slot reserved by the migration, and has stayed empty.
 
-对策必须第一天就有：**谓词能排除「自己推的」**——
-比对 committer 身份（`fde_git_accounts` 里有每个 FDE 的 git 账号），或要求 agent 的提交带一个 trailer
-（如 `X-Station-Origin: rule:<name>`）。**后者更可靠**，因为它不依赖 git 配置正确。
+**Hard requirement: `trigger_kind` must enter the predicate, not just sit in the database to look nice.** Otherwise "a run started by a rule" will trigger "the terminal-state rule" again.
 
-### 7.3 深度上限
+⚠ **A modelling warning**: **"who initiates" and "who executes" are two orthogonal dimensions; do not stuff them into one column.**
+`trigger_kind` speaks of initiation, employee speaks of the executor —— **a `user_send` run can perfectly well be executed by some employee**.
+The consequence of merging into one column: an account like "work done by an employee but initiated by a person" can never be split out, and it happens to be the number you most want to see. ⇒ a separate `runs.actor` is needed.
 
-`causal_id` 链上算代次，超过 N 代直接掐并记一笔。**这是唯一能兜住「没想到的回环」的机制**——
-因为你想不到的那些，正是会发生的那些。
+### 7.2 Off-site loop (minute scale, more insidious)
+
+```
+the wrap-up rule has the agent commit and push
+   → the watch-branch rule sees the push → starts an audit run
+      → audit also changed code, committed and pushed again
+         → the watch-branch rule sees the push again → …
+```
+
+the cycle is minute scale, **with an external system in between**; causally no connection is visible, you only see the agent endlessly talking to itself while the bill keeps rising.
+
+the countermeasure must exist on day one: **the predicate can exclude "the one it pushed itself"** ——
+compare the committer identity ( `fde_git_accounts` holds every FDE's git account), or require the agent's commit to carry a trailer
+(e.g. `X-Station-Origin: rule:<name>`). **The latter is more reliable**, because it does not depend on git being configured correctly.
+
+### 7.3 The depth ceiling
+
+count generations along the `causal_id` chain, and past N generations cut it directly and record an entry. **This is the only mechanism that can catch a "loop you did not think of"** ——
+because the ones you cannot think of are exactly the ones that will happen.
 
 ## 8. 可见性不是锦上添花，是判据的一部分
 
