@@ -2518,23 +2518,23 @@ A whitespace string (`?limit=%20`) is **not** an empty string ⇒ it counts as a
 `details={total_blocks, free_count, occupied_block_count, limit}`. **Exactly one row**, and `details` **does not carry the whole response body**
  (it is a snapshot of the number pool; copying it into the audit table means one more copy that can drift); `400/403/405` **write no** audit record.
 
-#### `POST /api/admin/fdes/:fdeName/ports/block` —— 改块 = **搬迁**
+#### `POST /api/admin/fdes/:fdeName/ports/block` —— changing the block = **relocation**
 
-请求：`{ "block_start": 22010 }`。语义是**整段搬到新块**，不是「再发一块」：
-`ensureFdePreviewPorts` 是 insert-only（`portalloc.js` 全文件零 `UPDATE port_allocations`），
-**只复用它补一段会留下 20 条活行**（旧 10 条继续占号、旧域名继续可访问）——所以旧行必须在本事务里释放。
+Request: `{ "block_start": 22010 }`. The semantics are **move the whole segment to a new block**, not "issue one more block":
+`ensureFdePreviewPorts` is insert-only (zero `UPDATE port_allocations` in the entire `portalloc.js` file),
+**reusing only it to top up one segment would leave 20 live rows** (the old 10 keep occupying the numbers, the old hostnames stay reachable) —— so the old rows must be released inside this transaction.
 
-校验顺序即判据（①② 在任何 SQL 之前，③ 零写，④ 零残留）：
+The validation order is the criterion (①② before any SQL, ③ zero writes, ④ zero residue):
 
-| 序 | 条件 | HTTP / code |
+| # | Condition | HTTP / code |
 |---|---|---|
-| ① | `block_start` 不是整数 / 不在池 `22000–29999` 内 / 未按 10 对齐 | `400 validation_failed`（`details.field='block_start'`，文案给合法起点） |
-| ② | FDE 名超预览域名预算（§1.2 的 `preview_hostname_invalid`，预算 55） | `400 preview_hostname_invalid`（**不降级为 warn**） |
-| ③ | 目标块已经是本 FDE 的**整块**活行 | `200 {"changed": false, …}`，**零 SQL 写、零入队、零审计**（幂等） |
-| ④ | 目标块内有**外来**活行（占用判据 = 全局活行 `state <> 'released'`；本 FDE 自己的活行不算冲突） | `409 preview_port_block_taken`（**禁止**「偷偷换成第一个空闲块」，文案要点名被占的号与下一步动作） |
-| ⑤ | 事务内插入数 ≠ 10（并发抢号被 `ON CONFLICT … DO NOTHING` 吃掉） | `409 preview_port_block_taken` + 整笔回滚（**不许部分提交**） |
+| ① | `block_start` is not an integer / not inside the pool `22000–29999` / not aligned to 10 | `400 validation_failed` (`details.field='block_start'`, the message gives the legal starting points) |
+| ② | the FDE name exceeds the preview-domain budget (`preview_hostname_invalid` of §1.2, budget 55) | `400 preview_hostname_invalid` (**not downgraded to a warn**) |
+| ③ | the target block already holds **a whole block** of this FDE's live rows | `200 {"changed": false, …}`, **zero SQL writes, zero enqueues, zero audit** (idempotent) |
+| ④ | the target block contains **foreign** live rows (occupancy criterion = global live rows `state <> 'released'`; this FDE's own live rows are not a conflict) | `409 preview_port_block_taken` (**silently switching to the first free block is forbidden**; the message must name the taken numbers and the next action) |
+| ⑤ | the number of rows inserted inside the transaction ≠ 10 (concurrent number grabs eaten by `ON CONFLICT … DO NOTHING`) | `409 preview_port_block_taken` + the whole transaction rolls back (**no partial commit allowed**) |
 
-成功 `200`：
+On success `200`:
 
 ```json
 {
@@ -2549,31 +2549,31 @@ A whitespace string (`?limit=%20`) is **not** an empty string ⇒ it counts as a
 }
 ```
 
-**原子性（实现契约，测试逐序钉住 `portal/test/preview-ports.test.js`）**：单事务、固定顺序
+**Atomicity (an implementation contract, pinned step by step by the tests in `portal/test/preview-ports.test.js`)**: one transaction, a fixed order
 
 ```
 BEGIN
- → SELECT 本 FDE 活行端口 → SELECT 全局活行端口        ← ③④ 在此判定，两者都不写库
+ → SELECT this FDE's live-row ports → SELECT the global live-row ports        ← ③④ are decided here, neither of them writes to the DB
  → UPDATE port_allocations SET state='released', released_at=COALESCE(released_at, now())
  → UPDATE preview_grants SET state='revoked', revoked_at=COALESCE(revoked_at, now())
                                        WHERE allocation_id = ANY(...) AND state='active'
-                                                     ← 两句照 offboarding 的先例写法，**只动 state='active'**
-                                                       （`used` 保留原状、撤权**无条件发**，#252；见 §2.8「撤 grant 的口径」）
+                                                     ← these two statements follow the offboarding precedent, **touching only state='active'**
+                                                       (`used` stays as it is and the revocation is **emitted unconditionally**, #252; see the rule for revoking a grant in §2.8)
  → 10× INSERT … ON CONFLICT (fde_id, port) WHERE state <> 'released' DO NOTHING RETURNING id
- → route_revisions → route_outbox（每条新 allocation 一条）
- → materialize_revisions → materialize_outbox（每 FDE 一条）
+ → route_revisions → route_outbox (one row per new allocation)
+ → materialize_revisions → materialize_outbox (one row per FDE)
 COMMIT
 ```
 
-- 任一步失败 ⇒ 整笔 `ROLLBACK`，**零残留**（旧行仍活、无新行、两条 outbox 都没新行）。
-- 派生链照旧同事务入队 ⇒ Traefik 路由与 `~/.erix/ports.json` 自动跟上（旧 host 的路由消失、新 host 出现），
-  不需要人工 `enqueueFullRebuild` / `runMaterializerOnce`（规格 §8.2「派生必须自动」）。
-- `released` 行**不占位** ⇒ 号码可回收：搬出去再搬回**同一块**必须能成功（测试钉住）。
-- `released ⇔ released_at` / `revoked ⇔ revoked_at` 是 DB CHECK，两句 UPDATE 都写时间戳且不覆盖既有值（`COALESCE`）。
+- Any step failing ⇒ the whole thing `ROLLBACK`s, **zero residue** (the old rows are still live, there are no new rows, and neither outbox got one).
+- The derivation chain is enqueued in the same transaction as before ⇒ the Traefik routes and `~/.erix/ports.json` follow automatically (the route of the old host disappears, the new host shows up),
+  no manual `enqueueFullRebuild` / `runMaterializerOnce` is needed (spec §8.2 "derivations must be automatic").
+- `released` rows **take no space** ⇒ numbers are reclaimable: moving out and then back into **the same block** must succeed (pinned by a test).
+- `released ⇔ released_at` / `revoked ⇔ revoked_at` are DB CHECKs, and both UPDATE statements write the timestamp without overwriting an existing value (`COALESCE`).
 
-**审计口径**：真搬了才写一行 `action='admin.fde_ports_block_moved'`、`target=` 该 FDE 名、
-`details={fde_name, from_block_start, to_block_start, released_allocations, inserted_allocations, revoked_grants}`；
-`changed:false`（幂等空操作）按上表③ **不写审计**；`400/409` 不写。
+**Audit rule**: a row is written only when something really moved: `action='admin.fde_ports_block_moved'`, `target=` that FDE's name,
+`details={fde_name, from_block_start, to_block_start, released_allocations, inserted_allocations, revoked_grants}`;
+`changed:false` (an idempotent no-op) writes **no audit** per row ③ of the table above; `400/409` write none.
 
 #### `POST /api/me/ports/batch-tickets` —— 一键放行整组（issue #247）
 
