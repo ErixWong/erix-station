@@ -1542,76 +1542,76 @@ only passes through `termination`/`usage`/`rounds`/`finalText`), so "is compacti
 2026-11 measurement found that among 82 round records carrying stats the TTL layer had `triggered=75` / `tokensSaved=314518`, while both ledgers wrote
 "TTL not triggered" (the criterion was wrong: the TTL layer **does not emit** `compaction` events, it only writes `compactionStats`).
 
-`GET /api/sessions/:id` 的 `session.compaction`（**零 DDL、读侧聚合**，与 `projectSessionMessages`
-的折叠事实**共用那一次** `transcript_rounds` 扫描 ⇒ 查询次数不变）：
+the `session.compaction` of `GET /api/sessions/:id` (**zero DDL, read-side aggregation**, sharing
+**that one** `transcript_rounds` scan with the folded facts of `projectSessionMessages` ⇒ the number of queries stays unchanged):
 
 ```json
 { "rounds": 82, "layers": { "ttl": { "triggered": 75, "tokensSaved": 314518 } },
   "tokensSaved": 326863, "lastRound": 57 }
 ```
 
-| 键 | 口径 |
+| Key | Convention |
 |---|---|
-| `compaction`（整个键） | **缺席 = 本会话一次折叠都没有**（不是 0 次）：一条有效 `compactionStats` 都没有，或所有层 `triggered === 0` ⇒ 不给这个键 |
-| `rounds` | 至少有一层 `triggered > 0` 的轮数（按轮号去重） |
-| `layers.<id>` | **只列 `triggered > 0` 的层**（`foldLlm.triggered === 0` ⇒ 没有 `foldLlm` 键）；`id ∈ {ttl, slidingWindow, foldStatistical, foldLlm, anchors, enforceSize}`（= 引擎 `COMPACTION_PIPELINE` 顺序，白名单：新层要等宿主补 id + 文案才出现） |
-| `tokensSaved` | 各**已列**层 `tokensSaved` 之和 |
-| `lastRound` | 最后一次有折叠的轮号（无则键缺席） |
+| `compaction` (the whole key) | **absent = this session had not a single fold** (not 0 times): there is no valid `compactionStats` at all, or every layer has `triggered === 0` ⇒ the key is not given |
+| `rounds` | the number of rounds with at least one layer `triggered > 0` (deduplicated by round number) |
+| `layers.<id>` | **only lists layers with `triggered > 0`** (`foldLlm.triggered === 0` ⇒ no `foldLlm` key); `id ∈ {ttl, slidingWindow, foldStatistical, foldLlm, anchors, enforceSize}` (= the engine's `COMPACTION_PIPELINE` order, whitelist: a new layer appears only after the host adds its id + wording) |
+| `tokensSaved` | the sum of `tokensSaved` over the layers **that are listed** |
+| `lastRound` | the round number of the last fold (key absent if none) |
 
-脏数据处置（**绝不让一个坏轮记录把整个会话 DTO 打成 500**）：`compactionStats` 不是数组 / `layers`
-不是对象 / `triggered` 非「非负安全整数」/ `tokensSaved` 非有限非负数 ⇒ **该条跳过并计数**（跳过数
-只在返回值里给调用方，**不进 DTO**），其余轮照常汇总。按**数组遍历**（不假设长度恒 1；今天是每轮 1 条，
-那是实测事实不是契约）。
+dirty-data handling (**never let one bad round record turn the whole session DTO into a 500**): `compactionStats` is not an array / `layers`
+is not an object / `triggered` is not a "non-negative safe integer" / `tokensSaved` is not a finite non-negative number ⇒ **skip that entry and count it** (the skip count
+is given to the caller only in the return value, **not in the DTO**), and the other rounds are aggregated as usual. Iterate as an **array** (do not assume the length is always 1; today it is 1 entry per round,
+that is an observed fact, not a contract).
 
-前端落点：会话头部既有那行状态（`StreamPanel.vue` 的 `.session-stats`）下追加一行
-`本会话压缩：TTL 折叠 75 次（省 314.5k token）· …`——**不新造面板**、不进 `.syserr`（压缩是正常工作，
-不是故障）、token 走既有 `formatTokenCount`（`lib/compactionSummary.ts` 收窄 DTO，模板不碰脏值）。
+frontend placement: append a line under the existing status line in the session header (`.session-stats` in `StreamPanel.vue`)
+`this session compaction — TTL folded 75 times (saved 314.5k tokens) · …` —— **do not create a new panel**, do not enter `.syserr` (compaction is normal work,
+not a fault), and token counts go through the existing `formatTokenCount` (`lib/compactionSummary.ts` narrows the DTO, the template never touches dirty values).
 
-**`session.folds[]`（#816 第②步：会话级折叠索引，**恒在（无折叠为 `[]`）**）**
+**`session.folds[]` (#816 step ②: session-level fold index, **always present (`[]` when there are no folds)**)**
 
-折叠事实此前**只从 `messages[].folded.facts` 出去**，而 `messages` 是 `ORDER BY seq DESC LIMIT n` 的**窗口**
-（前端 `MESSAGES_PAGE_LIMIT = 100`，靠 `next_cursor` 向上懒加载）⇒ 折叠发生在窗口之外时，前端一个字节都收不到。
-而 `transcript_rounds` 是**整会话扫**的（`getSession` 的 `SELECT … ORDER BY round ASC, append_seq ASC`，不带窗口），
-`session.compaction`（#451）本来就是会话级——所以折叠索引可以**从同一趟扫描派生，零新增 SQL**（`collectTranscriptFacts`
-的第四个产物，与折叠事实/压缩聚合同一次 `recordForProjection`）。
+the fold facts previously **only went out via `messages[].folded.facts`**, and `messages` is a **window** of `ORDER BY seq DESC LIMIT n`
+(`MESSAGES_PAGE_LIMIT = 100` on the frontend, lazy-loaded upward via `next_cursor`) ⇒ when a fold happens outside the window, the frontend receives not a single byte.
+whereas `transcript_rounds` is scanned **whole-session** (`getSession`'s `SELECT … ORDER BY round ASC, append_seq ASC`, no window),
+and `session.compaction` (#451) is already session-level —— so the fold index can be **derived from the same scan, with zero new SQL** (the fourth product of `collectTranscriptFacts`
+the fold facts / compaction aggregation, using the same `recordForProjection`).
 
 ```json
 "folds": [
-  { "round": 12, "from": 1, "to": 5, "rounds": 4, "title": "调研 store 层", "origin": "semantic", "truncated": true },
-  { "round": 30, "from": 6, "to": 9, "rounds": 3, "title": "接入鉴权", "origin": "semantic" }
+  { "round": 12, "from": 1, "to": 5, "rounds": 4, "title": "survey the store layer", "origin": "semantic", "truncated": true },
+  { "round": 30, "from": 6, "to": 9, "rounds": 3, "title": "wire in authentication", "origin": "semantic" }
 ]
 ```
 
-| 键 | 口径 |
+| Key | Convention |
 |---|---|
-| `folds`（整个键） | **恒在**：无折叠为 `[]`。⚠ 与 `session.compaction` 的「键缺席而非零」**不同**——`folds` 是**列表**，空列表本身就是完整答案；`compaction` 是**聚合对象**，缺席才表示「一条统计都没有」。**别把两者「统一」成同一种缺席语义** |
-| 每项字段口径 | **复用 `messages[].folded.facts` 那把尺**（`foldedFactsFields`，不另写第二份）：`title`（trim）/ `summary` / `origin`（白名单）/ `toolCalls`（逐项清洗）/ `summaryDropped` / `titleFallback` / `truncated`（= `foldedFacts.truncated === true`），**逐子键取不到即不写**（不写 `null`/`false`/`0`/空串） |
-| `round` | 该折叠的**落账轮号**（`transcript_rounds.round`），区别于下面 `from`/`to`（被折走的区间） |
-| `from` / `to` / `rounds` | 折叠覆盖的**轮区间**（取自 `foldedFacts`，经安全整数口径） |
-| 排序 | **`from` 升序**（最旧在前），同 `from` 按 `round` 升序（`from` 取不到的排最后，实际已被下面的剔除规则排掉） |
-| 去重 | 同一 `(from, to)` 多条（引擎可能重复落账）⇒ **只留 `round` 最大的那条**（最新落账 = 累计后的真值） |
-| 剔除 | `from` / `to` 任一头取不到（非安全整数）⇒ **该项不进数组**（没有边界画不出来，不给半截） |
+| `folds` (the whole key) | **always present**: `[]` when there are no folds. ⚠ **different** from `session.compaction`'s "the key is absent rather than zero" —— `folds` is a **list**, an empty list is itself the complete answer; `compaction` is an **aggregate object**, and being absent is what means "not a single stat". **Do not "unify" the two into the same absence semantics** |
+| each entry's field convention | **reuses the same yard as `messages[].folded.facts`** (`foldedFactsFields`, no second copy written): `title` (trim) / `summary` / `origin` (whitelist) / `toolCalls` (cleaned item by item) / `summaryDropped` / `titleFallback` / `truncated` (= `foldedFacts.truncated === true`), **each subkey is not written when it cannot be obtained** (no `null`/`false`/`0`/empty string) |
+| `round` | the **record round number** of this fold (`transcript_rounds.round`), distinct from the `from`/`to` below (the folded-away interval) |
+| `from` / `to` / `rounds` | the **round interval** the fold covers (taken from `foldedFacts`, through the safe-integer convention) |
+| sort order | **`from` ascending** (oldest first), same `from` sorts by `round` ascending (those whose `from` cannot be obtained sort last, in practice already removed by the removal rule below) |
+| dedup | multiple entries for the same `(from, to)` (the engine may record twice) ⇒ **keep only the one with the largest `round`** (latest record = the accumulated truth) |
+| removal | if either the `from` / `to` head cannot be obtained (not a safe integer) ⇒ **that entry does not enter the array** (without boundaries it cannot be drawn, no half-segment given) |
 
-数据源与呈现：它是会话头部**常驻折叠条**的数据源（不受消息窗口限制），与就地展开的 `messages[].folded.facts` 各管各的（本单**不动** `folded.facts`）。
+data source and presentation: it is the data source for the **resident fold bar** in the session header (not limited by the message window), and each manages its own thing alongside the inline-expanded `messages[].folded.facts` (this ticket does **not touch** `folded.facts`).
 
-**对话流 DTO 的 `messages[]` 展示字段（`GET /api/sessions/:id`）**
+**the `messages[]` display fields of the dialogue-stream DTO (`GET /api/sessions/:id`)**
 
-助手锚点上除宿主元数据（`id`/`run_id`/`seq`/`role`/`content`/`synthetic`/`attachments`/`created_at`）外，
-还挂本仓投影 `projectTranscriptForDisplay`（`portal/src/display-projection.js`，来源见文件头）的展示字段（issue #188/#189：**逐字、原名透传，有则出现、
-无则不写该键**）：`toolCalls[]`、`reasoning`、`blocks`、`turnKeys`、`folded`。
+on the assistant anchor, besides the host metadata (`id`/`run_id`/`seq`/`role`/`content`/`synthetic`/`attachments`/`created_at`),
+it also carries the display fields of this repo's projection `projectTranscriptForDisplay` (`portal/src/display-projection.js`, see the file header for its source) (issue #188/#189: **verbatim, passed through under the original names, present when there is a value,
+the key is not written when there is none**): `toolCalls[]`, `reasoning`, `blocks`, `turnKeys`, `folded`.
 
-| 字段 | 来源 | 口径 |
+| Field | Source | Convention |
 |---|---|---|
-| `messages[].toolCalls[]` | 引擎投影 | `{key, name, id?, argsSummary?, resultPreview?, isError?, executionStatus?}`（预览长度由上游定） |
-| `messages[].toolCalls[].durationMs` | **引擎投影带**（issue #283 / #303） | 毫秒。由 erix-agent 官方投影在结果块 `erix.durationMs` 是有限数时带出（`DisplayTurn.toolCalls[]` 自带）；**投影不带 = 未知 ⇒ DTO 不出现这个键**（不写 `0`、不塞 `null`、也不拿时间差造假时长）。#303（erix-agent 0.34.0 后旧键 `duration` 退役）已删除「投影缺省 ⇒ 回落宿主 `tool_calls.duration_ms`」那条支路——时长只此一份来源，宿主不再为老记录补值。 |
-| `messages[].folded.hasSummary` | **宿主判定**（issue #390-A） | boolean。**这个键不是上游字段**，是 `portal/src/session-view.js` 按折叠行自己的 `record.summary` 形态算出来的：上游契约（erix-agent `src/store/file.js:25`）是 `summary?:{action:string,note:string}|"missing"` ⇒ 只有 `{action,note}` 且至少一项非空才算“有真摘要”，字面量 `"missing"`（现网 17/17 条折叠行都是这个值）、缺键、空壳都算没有。存否口径与 `round` 绑定：**轮号取不到就整个不带这个键**（缺席 = 前端“不知道”，不得当成 `false` 把旧数据的展开控件抹掉）。存要的作用是：没有真摘要时，摘要区只是把横幅标题换个说法重说一遍（“已压缩第 1–94 轮” vs “早期第 1–94 轮已折叠。”），前端据此不画展开控件。 |
-| `messages[].folded.facts` | 引擎 `record.foldedFacts`（issue #565 / #897，宿主仅逐项清洗、不重推导） | **嵌套键**（不是平铺 8 个键）：把账本里本就有的结构化事实透传进 DTO，供折叠呈现重设计（一行「范围 · title · 工具足迹」）直接取用。子键**全部缺席 = 不知道**：`title?string`（引擎已剥 marker、夹到 60 字符，原样）／`summary?string`（模型给的 description）／`origin?` ∈ 白名单 `['mechanical','semantic','host']`（白名单外一律不给键）／`from?number`·`to?number`（安全整数才给）／`rounds?number`（安全正整数才给）／`toolCalls?:{name:string,argsSummary?:string}[]`（逐项清洗：非空 trim 后 `name` 才收、空 `argsSummary` 不带该子键；清洗后为空 ⇒ 不给 `toolCalls` 键而非 `[]`；不截断、不改写内容）／`summaryDropped?:true`·`titleFallback?:true`（仅 `=== true` 才给）。每个子键取不到就**不写这个键**，绝不写 `null`/`false`/`0`/空串；`foldedFacts` 不是对象或是数组 ⇒ **整个 `facts` 键不出现**。`summary`/`summaryDropped`/`titleFallback` 是为引擎即将落地的 #897 预留的读点（0.33.0 上天然缺席，引擎补上后本站零改动即可用）。⚠ `facts.summary`（模型给的 description）与 `summaryText`（= `foldedFacts.text`，替代物正文）是**两份不同的东西**，不许合并成一个键。 |
+| `messages[].toolCalls[]` | engine projection | `{key, name, id?, argsSummary?, resultPreview?, isError?, executionStatus?}` (the preview length is set upstream) |
+| `messages[].toolCalls[].durationMs` | **carried by the engine projection** (issue #283 / #303) | milliseconds. erix-agent's official projection brings it out when the result block's `erix.durationMs` is a finite number (`DisplayTurn.toolCalls[]` carries it); **the projection not carrying it = unknown ⇒ the key does not appear in the DTO** (no `0`, no `null`, and no faking a duration from a time difference). #303 (after erix-agent 0.34.0 retired the old key `duration`) removed the branch "projection default ⇒ fall back to the host's `tool_calls.duration_ms`" —— the duration has only this one source, the host no longer backfills values for old records. |
+| `messages[].folded.hasSummary` | **host-determined** (issue #390-A) | boolean. **this key is not an upstream field**, it is computed by `portal/src/session-view.js` from the fold row's own `record.summary` shape: the upstream contract (erix-agent `src/store/file.js:25`) is `summary?:{action:string,note:string}|"missing"` ⇒ only `{action,note}` with at least one field non-empty counts as "having a real summary"; the literal `"missing"` (all 17/17 fold rows in production have this value), a missing key, and an empty shell all count as "none". Its presence convention is bound to `round`: **if the round number cannot be obtained, the whole key is not carried** (absent = the frontend "does not know"; it must not be treated as `false` and wipe out the old data's expand control). Its role when present is: when there is no real summary, the summary area merely restates the banner title in different words ("compacted rounds 1–94" vs "early rounds 1–94 folded."), and the frontend accordingly does not draw the expand control. |
+| `messages[].folded.facts` | engine `record.foldedFacts` (issue #565 / #897, the host only cleans item by item, does not re-derive) | **a nested key** (not 8 flat keys): passes the structured facts already in the ledger through into the DTO, for the fold-presentation redesign (one line "range · title · tool footprint") to consume directly. Every subkey **all absent = does not know**: `title?string` (the engine already stripped the marker and clipped to 60 chars, as-is) /`summary?string` (the description the model gave) /`origin?` ∈ whitelist `['mechanical','semantic','host']` (anything outside the whitelist gives no key) /`from?number`·`to?number` (given only when a safe integer) /`rounds?number` (given only when a safe positive integer) /`toolCalls?:{name:string,argsSummary?:string}[]` (cleaned item by item: `name` is accepted only after a non-empty trim, an empty `argsSummary` does not carry that subkey; after cleaning, empty ⇒ no `toolCalls` key rather than `[]`; no truncation, no rewriting of content) /`summaryDropped?:true`·`titleFallback?:true` (given only when `=== true`). Each subkey when it cannot be obtained is **not written**, never written as `null`/`false`/`0`/empty string; `foldedFacts` is not an object or is an array ⇒ **the whole `facts` key does not appear**. `summary`/`summaryDropped`/`titleFallback` are read points reserved for #897 that the engine is about to land (naturally absent on 0.33.0, and once the engine adds them this site needs zero change to use them). ⚠ `facts.summary` (the description the model gave) and `summaryText` (= `foldedFacts.text`, the replacement body) are **two different things** and must not be merged into one key. |
 
-- **旧数据口径**：引擎投影只在结果块带 `erix.durationMs` 时才给时长，**老记录（引擎当年就没写 `erix.*` 的那批）直接缺省该键**（不合成、不给 0，见 §5.3 第 7 行与 erix-agent #285）⇒ **DTO 不出现 `durationMs` 键**，
-  不写 `0`、不塞 `null`；前端据此不渲染时长（而不是显示 `0ms`）。旧数据**不可回填**。
-- **取数面**：#303 后 `durationMs` 只来自官方投影，`getSession` **不再**为时长去 `SELECT ... FROM tool_calls`（旧的宿主回落取数已删）。
-- **前端归并规则**：实时路（`tool_result` 事件）已拿到的时长优先，投影值只在卡片现有 `dur` 为空时填——
-  同一次调用不会因为刷新而改变显示。
+- **old-data convention**: the engine projection gives a duration only when the result block carries `erix.durationMs`; **old records (the batch the engine never wrote `erix.*` for at the time) simply omit the key** (no synthesis, no 0, see the 7th line of §5.3 and erix-agent #285) ⇒ **the `durationMs` key does not appear in the DTO**,
+  no `0` written, no `null` stuffed in; the frontend accordingly does not render a duration (rather than showing `0ms`). Old data **cannot be backfilled**.
+- **data-fetching surface**: since #303 `durationMs` comes only from the official projection; `getSession` **no longer** goes to `SELECT ... FROM tool_calls` for the duration (the old host fallback fetch was deleted).
+- **frontend merge rule**: a duration already obtained via the realtime path (the `tool_result` event) takes priority, and the projection value fills in only when the card's existing `dur` is empty ——
+  the same call will not change its display because of a refresh.
 
 **标题模型（issue #114 修订）**：
 
