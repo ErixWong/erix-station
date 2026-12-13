@@ -3203,28 +3203,28 @@ All three carry `actor_id = the current admin` and `target = 'mail_settings'`.
 
 ---
 
-### 4.13 管理台证书生命周期（`/api/admin/tls*`，#456 M1）
+### 4.13 Admin console certificate lifecycle (`/api/admin/tls*`, #456 M1)
 
-> 规格：issue #456（决策者 2026-11-05：**证书上传/更新/覆盖域名检查搬进管理台**，不手工登服务器放文件）。
-> 实现：`portal/src/tls-cert.js`（解析 / 校验 / 写盘 / 备份 / 回滚 / 真机握手比对）、
-> `portal/src/http.js`（分派 / 限流 / 审计）、`portal/src/tlsassets.js`（装载面，**只由它物化 `tls.yml`**）。
-> 表结构见 `docs/data/model.md` §1.32（迁移 `0027`）。部署面见 `docs/deploy/edge-routing.md` §5。
-> 四个端点全部过 `requireAdmin`：非 admin ⇒ `403 forbidden`，未登录 ⇒ `401 unauthorized`。
-> **#462（2026-11-05）**：判定从「只看第一段证书」升级为「按**整条链**判」（叶子选取 / 顺序 / 链完整性），
-> 新增 `tls_cert_order_invalid` / `tls_cert_chain_broken` 两个 400 码与三个 `warnings` 机器码；
-> `verify` 增加可选 `reason` / `chainDepth`。
-> **#456 M2 追加第五个：`POST /api/admin/tls/inspect`**（解析但不落盘，见 4.13-2a）——同样过 `requireAdmin`，
-> 但它**不参与** 4.13-1 的响应 DTO（它回的是「这份 PEM 里有什么」，不是「盘上现在是什么」）。
+> Spec: issue #456 (decision-maker 2026-11-05: **move certificate upload / renewal / domain-coverage checks into the admin console**, instead of logging into the server by hand to drop files).
+> Implementation: `portal/src/tls-cert.js` (parse / validate / write to disk / back up / roll back / real-machine handshake comparison),
+> `portal/src/http.js` (dispatch / rate-limit / audit), `portal/src/tlsassets.js` (the loading surface, **the only thing that materializes `tls.yml`**).
+> Table schema: see `docs/data/model.md` §1.32 (migration `0027`). Deployment surface: see `docs/deploy/edge-routing.md` §5.
+> All four endpoints go through `requireAdmin`: non-admin ⇒ `403 forbidden`, not logged in ⇒ `401 unauthorized`.
+> **#462 (2026-11-05)**: the judgement is upgraded from "look at only the first certificate block" to "judge by the **whole chain**" (leaf selection / order / chain integrity),
+> adds the two 400 codes `tls_cert_order_invalid` / `tls_cert_chain_broken` and three `warnings` machine codes;
+> `verify` gains the optional `reason` / `chainDepth`.
+> **#456 M2 adds a fifth one: `POST /api/admin/tls/inspect`** (parse but do not persist, see 4.13-2a)——it also goes through `requireAdmin`,
+> but it **does not participate** in the 4.13-1 response DTO (it answers "what is in this PEM", not "what is on disk right now").
 
-#### 4.13-0 分工：盘是真相，DB 只是台账
+#### 4.13-0 Division of labour: disk is the truth, the DB is only a ledger
 
-| 面 | 谁是真相 | 说明 |
+| Surface | Who is the truth | Notes |
 |---|---|---|
-| 当前生效的证书 | **`<dynamic>/certs/tls.crt` + `tls.key`** | GET 一律**读盘**（不信 DB）：`configured` 的判据是「两文件都在且证书能解析」 |
-| Traefik 用哪张证书 | **`<dynamic>/tls.yml`** | 由 `materializeTlsAssets()` 物化；**上传/回滚后必须重写它**才触发 reload（只换 `certs/*` 不会） |
-| 「谁什么时候装了什么」 | `tls_certificates`（DB） | 审计/历史，**不是**真相源；与盘不一致时以盘为准 |
+| The currently effective certificate | **`<dynamic>/certs/tls.crt` + `tls.key`** | GET always **reads from disk** (does not trust the DB): the criterion for `configured` is "both files are present and the certificate parses" |
+| Which certificate Traefik uses | **`<dynamic>/tls.yml`** | materialized by `materializeTlsAssets()`; **it must be rewritten after upload/rollback** to trigger a reload (swapping only `certs/*` will not) |
+| "who installed what and when" | `tls_certificates` (the DB) | audit/history, **not** the source of truth; when it disagrees with disk, disk wins |
 
-#### 4.13-1 响应 DTO（GET / PUT / verify / rollback **同一个形状**）
+#### 4.13-1 Response DTO (GET / PUT / verify / rollback **all share one shape**)
 
 ```json
 {
@@ -3243,38 +3243,38 @@ All three carry `actor_id = the current admin` and `target = 'mail_settings'`.
 }
 ```
 
-**键集是白名单，`portal/test/tls-api.test.js` ⑨ 逐键钉住**（顶层恰好五个键、`active` 恰好六个、`coverage` 两个、
-`previous` 四个）。无证书时 `active` / `previous` 为 `null`、`coverage.covered` 为 `false`。
+**The key set is a whitelist, `portal/test/tls-api.test.js` ⑨ nails it key by key** (top level exactly five keys, `active` exactly six, `coverage` two,
+`previous` four). With no certificate, `active` / `previous` are `null` and `coverage.covered` is `false`.
 
-| 字段 | 说明 |
+| Field | Notes |
 |---|---|
-| `configured` | 盘上**两文件齐**且证书可解析。`false` 时管理台入口回落到 Traefik 内建自签证书 |
-| `active.*` | 叶子证书的元数据。`fingerprintSha256` = `X509Certificate.fingerprint256`（**冒号分隔大写**，与 `getPeerCertificate().fingerprint256` 逐字符可比） |
-| `coverage.covered` | 证书是否覆盖 `adminHost`（`ADMIN_PUBLIC_HOST`，默认 `admin.<伞域>`）。口径见 4.13-3 |
-| `live.status` | `unknown`（还没验过 / 上传后已失效）/ `live` / `mismatch` / `unreachable`。**GET 只回缓存，绝不主动连** |
-| `live.error` | 仅 `unreachable` 出现：`timeout` / `no_default_gateway` / `no_certificate` / socket 错误码（`ECONNREFUSED` 等） |
-| `live.reason` | 仅 `mismatch` 出现（#462）：`fingerprint_mismatch`（端出来的是**另一张**）/ `chain_incomplete`（指纹一致但服务端**只发了 1 张**且非自签 ⇒ 客户端可能链校验失败）。**缺席 = 老服务端**，按指纹不一致说 |
-| `live.chainDepth` | 可选（#462）：服务端实际发出的链层数（`getPeerCertificate(true)` 数 `issuerCertificate`，最多 6 层防环；自签算 1）。**缺席 = 不知道，不写 0** |
-| `previous` | 可回滚的上一代（`certs/prev/`）。`null` = 没有备份 |
+| `configured` | **both files present** on disk and the certificate parses. When `false`, the admin console entry falls back to Traefik's built-in self-signed certificate |
+| `active.*` | Metadata of the leaf certificate. `fingerprintSha256` = `X509Certificate.fingerprint256` (**uppercase, colon-separated**, character-for-character comparable with `getPeerCertificate().fingerprint256`) |
+| `coverage.covered` | Whether the certificate covers `adminHost` (`ADMIN_PUBLIC_HOST`, default `admin.<umbrella-domain>`). Criterion see 4.13-3 |
+| `live.status` | `unknown` (not verified yet / invalidated after upload) / `live` / `mismatch` / `unreachable`. **GET only returns the cache, never connects on its own** |
+| `live.error` | Appears only on `unreachable`: `timeout` / `no_default_gateway` / `no_certificate` / socket error codes (`ECONNREFUSED` etc.) |
+| `live.reason` | Appears only on `mismatch` (#462): `fingerprint_mismatch` (what was served is **a different** certificate) / `chain_incomplete` (fingerprint matches but the server **only sent 1** and it is not self-signed ⇒ the client may fail chain validation). **Absence = an old server**, phrase it as a fingerprint mismatch |
+| `live.chainDepth` | Optional (#462): the number of chain layers the server actually sent (`getPeerCertificate(true)` counts `issuerCertificate`, at most 6 layers to prevent loops; self-signed counts as 1). **Absence = unknown, do not write 0** |
+| `previous` | The previous generation available for rollback (`certs/prev/`). `null` = there is no backup |
 
-**响应里绝不含**：私钥正文、`certPem`/`keyPem` 原文、任何密钥派生值（连 `publicKeyPem` 都不在白名单里）。
+**Never present in the response**: the private-key body, the `certPem`/`keyPem` raw text, any key-derived value (even `publicKeyPem` is not in the whitelist).
 
 #### 4.13-2 `GET /api/admin/tls`
 
-无请求参数。纯读、**不写审计**（每次进管理页都会调）。无证书 ⇒ `200` + `configured:false`（**不是 404**）。
+No request parameters. Pure read, **writes no audit** (called every time the admin page is entered). No certificate ⇒ `200` + `configured:false` (**not 404**).
 
-#### 4.13-2a `POST /api/admin/tls/inspect`（#456 M2：解析但不落盘）
+#### 4.13-2a `POST /api/admin/tls/inspect` (#456 M2: parse but do not persist)
 
-> 为「粘贴 → 自动抽出证书里的域名 → 用户确认后才装」的两步交互而存在：`PUT` 会直接落盘，
-> `GET` 只读盘上那张，都不回答「这份 PEM 里有什么」。这是 M2 唯一允许的后端追加。
+> It exists for the two-step interaction "paste → automatically extract the domains from the certificate → install only after the user confirms": `PUT` writes to disk directly,
+> `GET` only reads the one on disk, and neither answers "what is in this PEM". This is the only backend addition M2 allows.
 
 ```json
 { "certPem": "-----BEGIN CERTIFICATE-----\n…", "keyPem": "-----BEGIN PRIVATE KEY-----\n…" }
 ```
 
-`keyPem` **可省略**（`undefined` / `null` / 空白串三种写法等价）⇒ `keyMatches: null`。
+`keyPem` **may be omitted** (the three spellings `undefined` / `null` / a blank string are equivalent) ⇒ `keyMatches: null`.
 
-**`200` 响应**：
+**`200` response**:
 
 ```json
 {
@@ -3286,46 +3286,46 @@ All three carry `actor_id = the current admin` and `target = 'mail_settings'`.
 }
 ```
 
-| 字段 | 说明 |
+| Field | Notes |
 |---|---|
-| `cert` | **键集恰好六个**（与 §4.13-1 的 `active` 同一套字段，`portal/test/tls-api.test.js` ⑪ 逐键钉住）。`publicKeyPem` 不在里面 |
-| `keyMatches` | `true` / `false` / `null`（未给 `keyPem`）。**不配对不是错误**：只回事实，UI 据此禁用「确认安装」 |
-| `coverage` | 与 §4.13-1 同一口径。`covered:false` **不报错**（用户可能就是在传一张还没生效的证书） |
-| `warnings` | 机器码数组（服务端只发码不发话）：`cert_expired`（`notAfter <= now`）/ `not_yet_valid`（`notBefore > now`）/ `no_sans`（一个 DNS SAN 都没有，覆盖判定退 CN）/ `admin_host_not_covered`（与 `coverage.covered:false` 同义）/ **#462 三条链形态**：`chain_looks_leaf_only`（只有一张且非自签）/ `chain_order_suspect`（顺序可能反了，**只在没给私钥时**出现）/ `chain_broken`（段间接不上）。**这些不是错误码**，不登记 §1.2、不改任何 HTTP 状态 |
+| `cert` | **exactly six keys** (the same field set as `active` in §4.13-1, `portal/test/tls-api.test.js` ⑪ nails it key by key). `publicKeyPem` is not in it |
+| `keyMatches` | `true` / `false` / `null` (no `keyPem` given). **A mismatch is not an error**: only the fact is returned, and the UI disables "confirm install" accordingly |
+| `coverage` | Same criterion as §4.13-1. `covered:false` **is not an error** (the user may well be uploading a certificate that is not yet in effect) |
+| `warnings` | an array of machine codes (the server only emits codes, not prose): `cert_expired` (`notAfter <= now`) / `not_yet_valid` (`notBefore > now`) / `no_sans` (no DNS SAN at all, the coverage judgement falls back to CN) / `admin_host_not_covered` (synonymous with `coverage.covered:false`) / **#462 three chain shapes**: `chain_looks_leaf_only` (only one block and not self-signed) / `chain_order_suspect` (the order may be reversed, **appears only when no private key is given**) / `chain_broken` (the segments do not link up). **These are not error codes**, they are not registered in §1.2 and change no HTTP status |
 
-**`cert` 一律是「叶子」**（#462）：给了 `keyPem` 时是**与私钥配对**的那一段，没给时按约定取第一段。
-（旧实现取 `blocks[0]`，在「中间在前」的 bundle 上会把中间证书当叶子 ⇒ 报错/展示的对象都不对。）
+**`cert` is always the "leaf"** (#462): when `keyPem` is given it is the segment that **pairs with the private key**; when not given, it takes the first segment by convention.
+(the old implementation took `blocks[0]`, which on an "intermediate-first" bundle would treat the intermediate certificate as the leaf ⇒ both the object reported in the error and the object displayed would be wrong.)
 
-**链形态判定表（#462，`inspect` 与 `PUT` 共用同一套判据，`portal/test/tls-cert.test.js` C1–C7 逐条钉住）**：
+**Chain-shape decision table (#462, `inspect` and `PUT` share the same criteria, `portal/test/tls-cert.test.js` C1–C7 nails them one by one)**:
 
-| # | 输入 | `inspect`（只读） | `PUT`（安装） |
+| # | Input | `inspect` (read-only) | `PUT` (install) |
 |---|---|---|---|
-| C1 | 叶子 + 中间（bundle，正确顺序） | 200，**无 warning**，`cert` = 叶子 | 200 落盘（**原样字节**，不重排、不裁剪） |
-| C2 | 叶子 + 中间 + 根 | 200，**无 warning**（实测多发一张根无害） | 200 |
-| C3 | 只有叶子且**非自签** | 200 + `chain_looks_leaf_only` | **200**（警告不拒）+ 审计 `details.chainWarnings` |
-| C4 | 只有叶子且**自签** | 200，无 warning（自签的链就是 1 层） | 200 |
-| C5 | **顺序反了**（配对段不是第一段） | **400 `tls_cert_order_invalid`** | **400 同码** |
-| C6 | 顺序反了但**没给私钥**（拿不到配对证据） | 200 + `chain_order_suspect` | 400 `tls_cert_order_invalid`（`PUT` 一定带私钥 ⇒ 走 C5） |
-| C7 | 段间接不上（`checkIssued` false） | 200 + `chain_broken` | **400 `tls_cert_chain_broken`** |
+| C1 | leaf + intermediate (bundle, correct order) | 200, **no warning**, `cert` = leaf | 200 written to disk (**verbatim bytes**, no reordering, no trimming) |
+| C2 | leaf + intermediate + root | 200, **no warning** (measured: sending one extra root is harmless) | 200 |
+| C3 | leaf only and **not self-signed** | 200 + `chain_looks_leaf_only` | **200** (a warning does not reject) + audit `details.chainWarnings` |
+| C4 | leaf only and **self-signed** | 200, no warning (a self-signed chain is exactly 1 layer) | 200 |
+| C5 | **order reversed** (the paired segment is not the first) | **400 `tls_cert_order_invalid`** | **400 same code** |
+| C6 | order reversed but **no private key given** (no pairing evidence available) | 200 + `chain_order_suspect` | 400 `tls_cert_order_invalid` (`PUT` always carries a private key ⇒ takes C5) |
+| C7 | the segments do not link up (`checkIssued` false) | 200 + `chain_broken` | **400 `tls_cert_chain_broken`** |
 
-> C6 的判据（`inspect` 专用）：`blocks[0].subjectCN === blocks[1].issuerCN` **且** `blocks[0].issuerCN !== blocks[1].subjectCN`。
-> 顺序可疑时**不再叠**一条 `chain_broken`：两条同时发只会让人猜（修法完全不同——把叶子挑到前面 vs 换成对的中间证书）。
+> The C6 criterion (`inspect` only): `blocks[0].subjectCN === blocks[1].issuerCN` **and** `blocks[0].issuerCN !== blocks[1].subjectCN`.
+> When the order is suspect, **do not also stack** a `chain_broken`: emitting both at once only makes people guess (the fixes are completely different——pick the leaf to the front vs swap in the correct intermediate certificate).
 
-**错误形态**（沿用 M1 的码 + #462 两个新码）：
+**Error shapes** (reusing M1's codes + the two new #462 codes):
 
-| 判据 | 码 |
+| Criterion | Code |
 |---|---|
-| `certPem`/`keyPem` 非字符串、或单份 > 64 KiB（体级闸同 `PUT`：256 KiB） | `400 validation_failed` + `details.field` |
-| 证书 PEM 解析不出（含「一段都没有」） | `400 tls_cert_invalid` |
-| 私钥 PEM 解析不出（**仅当给了非空 `keyPem`**） | `400 tls_key_invalid` |
-| 顺序反了（给了私钥且配对段不是第一段，C5） | `400 tls_cert_order_invalid` + `details={firstSubjectCN, leafSubjectCN}` |
+| `certPem`/`keyPem` not a string, or a single one > 64 KiB (body-level gate same as `PUT`: 256 KiB) | `400 validation_failed` + `details.field` |
+| the certificate PEM cannot be parsed (including "not a single block") | `400 tls_cert_invalid` |
+| the private-key PEM cannot be parsed (**only when a non-empty `keyPem` is given**) | `400 tls_key_invalid` |
+| order reversed (private key given and the paired segment is not the first, C5) | `400 tls_cert_order_invalid` + `details={firstSubjectCN, leafSubjectCN}` |
 
-**零副作用（判据可红）**：不写盘、不写 `tls_certificates`、不写审计、不动 `tlsLive` 缓存、**不烧上传配额**。
-限流单独一档 **120 次/小时**（key `tlsinspect:<adminId>`，每次请求计一次；`PUT`/`rollback` 的 10 次/小时不受影响）。
-> 为什么单独一档：上传配额是留给「真会改线上握手」的操作；解析只是 CPU。120 次/小时够人手点几十次，
-> 也拦得住脚本刷。超限 ⇒ `429 rate_limited` + `Retry-After`。
+**Zero side effects (the criteria can turn red)**: does not write to disk, does not write `tls_certificates`, does not write audit, does not touch the `tlsLive` cache, **does not burn upload quota**.
+Rate limiting is its own tier, **120 times/hour** (key `tlsinspect:<adminId>`, counted once per request; the 10 times/hour for `PUT`/`rollback` is unaffected).
+> Why its own tier: the upload quota is reserved for operations that **really change the live handshake**; parsing is only CPU. 120 times/hour is enough for a person to click dozens of times by hand,
+> and also blocks scripted hammering. Over the limit ⇒ `429 rate_limited` + `Retry-After`.
 
-**审计**：不写（探针式读取，与 verify 同口径）。
+**Audit**: not written (a probe-style read, same criterion as verify).
 
 #### 4.13-3 `PUT /api/admin/tls`
 
@@ -3334,106 +3334,106 @@ All three carry `actor_id = the current admin` and `target = 'mail_settings'`.
   "confirmDomains": ["admin.fde.erix.vip", "fde.erix.vip"] }
 ```
 
-`certPem` = **整份 fullchain**（**叶子必须在前**；顺序反了会被 400 拒，见下表 4a/4b），
-`keyPem` = 对应私钥。两份各 **≤ 64 KiB**（超 ⇒ `400 validation_failed` + `details.field`）。
-**落盘字节 = 你提交的原样字节**（不重排、不裁剪、不重新序列化；`certs/tls.crt` 逐字节等于请求里的 `certPem`）。
-> 体级闸：本端点的请求体整体上限 **256 KiB**（不是默认的 JSON 请求体上限 64 KiB（`http.js` 的 `DEFAULT_JSON_BODY_LIMIT`）——两份 64 KiB 的 PEM
-> 加上 JSON 转义放不进 64 KiB，那样会先撞 `413 payload_too_large` 而拿不到字段级错误）。超过 256 KiB 仍是
-> `413 payload_too_large`（§1.2，全局语义不变）。
-`confirmDomains` 可选：前端把证书里提取到的名字预填成可编辑 input，用户删/补后回传；**它不能超出证书能力**。
+`certPem` = **the whole fullchain** (**the leaf must be first**; a reversed order is rejected with 400, see rows 4a/4b in the table below),
+`keyPem` = the corresponding private key. Each of the two is **≤ 64 KiB** (over ⇒ `400 validation_failed` + `details.field`).
+**Bytes on disk = the verbatim bytes you submitted** (no reordering, no trimming, no re-serialization; `certs/tls.crt` is byte-for-byte equal to the `certPem` in the request).
+> Body-level gate: this endpoint's request body overall cap is **256 KiB** (not the default JSON request-body cap of 64 KiB (`http.js`'s `DEFAULT_JSON_BODY_LIMIT`)——two 64 KiB PEMs
+> plus JSON escaping do not fit in 64 KiB; that way you would hit `413 payload_too_large` first and never get a field-level error). Over 256 KiB is still
+> `413 payload_too_large` (§1.2, global semantics unchanged).
+`confirmDomains` is optional: the front end prefills the names extracted from the certificate into an editable input, and the user sends it back after adding/removing; **it cannot exceed what the certificate covers**.
 
-**校验顺序（每条都能被单测打红；全部在写盘之前 ⇒ 失败零副作用）**：
+**Validation order (each one can be turned red by a unit test; all of them are before writing to disk ⇒ a failure has zero side effects)**:
 
-| # | 判据 | 失败码 |
+| # | Criterion | Failure code |
 |---|---|---|
-| 1 | `certPem`/`keyPem` 是字符串且 ≤ 64 KiB | `400 validation_failed`（`details.field`）|
-| 2 | 证书 PEM 可解析（**逐段**；一段都没有也算失败）| `400 tls_cert_invalid` |
-| 3 | 私钥 PEM 可解析（`createPrivateKey()`）| `400 tls_key_invalid` |
-| 4 | 公钥配对（两边 SPKI **DER** 逐字节比；**逐段**找配对的那张 = 选叶子）| `400 tls_key_mismatch`（一段都对不上）|
-| 4a | **顺序**：配对段必须是**第一段**（#462 C5）| `400 tls_cert_order_invalid`（`details={firstSubjectCN, leafSubjectCN}`）|
-| 4b | **链完整**：`blocks[i].checkIssued(blocks[i+1])` 逐对成立（#462 C7）| `400 tls_cert_chain_broken`（`details={index, subjectCN, issuerCN, nextSubjectCN}`）|
-| 5 | 未过期（`notAfter > now`）| `400 tls_cert_expired` |
-| 6 | **覆盖 `adminHost`** | `400 tls_cert_domain_mismatch`（`details={adminHost, missing:[adminHost], certDomains}`）|
-| 7 | `confirmDomains` 每项都被覆盖（可选）| `400 tls_cert_domain_mismatch`（`details.missing` 只列超出的、`details.field='confirmDomains'`）|
+| 1 | `certPem`/`keyPem` is a string and ≤ 64 KiB | `400 validation_failed` (`details.field`) |
+| 2 | the certificate PEM parses (**block by block**; not a single block also counts as failure) | `400 tls_cert_invalid` |
+| 3 | the private-key PEM parses (`createPrivateKey()`) | `400 tls_key_invalid` |
+| 4 | public-key pairing (compare both sides' SPKI **DER** byte for byte; **block by block** find the pairing one = select the leaf) | `400 tls_key_mismatch` (not a single block matches) |
+| 4a | **order**: the paired segment must be **the first** (#462 C5) | `400 tls_cert_order_invalid` (`details={firstSubjectCN, leafSubjectCN}`) |
+| 4b | **chain integrity**: `blocks[i].checkIssued(blocks[i+1])` holds pair by pair (#462 C7) | `400 tls_cert_chain_broken` (`details={index, subjectCN, issuerCN, nextSubjectCN}`) |
+| 5 | not expired (`notAfter > now`) | `400 tls_cert_expired` |
+| 6 | **covers `adminHost`** | `400 tls_cert_domain_mismatch` (`details={adminHost, missing:[adminHost], certDomains}`) |
+| 7 | every item of `confirmDomains` is covered (optional) | `400 tls_cert_domain_mismatch` (`details.missing` lists only the excess, `details.field='confirmDomains'`) |
 
-> ⚠ **4a 必须排在 4 之前报**（实现顺序：解析 → 选叶子 → **顺序** → 配对失败/链完整 → …）。旧实现把
-> 「顺序反了」报成 `tls_key_mismatch`——用户的私钥是对的，这个提示是误导（#462 的病根）。
-> 只有叶子（C3）**不是**错误：`200` + 审计 `details.chainWarnings: ['chain_looks_leaf_only']`（可接受的自担风险）。
+> ⚠ **4a must be reported before 4** (implementation order: parse → select leaf → **order** → pairing failure / chain integrity → …). The old implementation reported
+> "order reversed" as `tls_key_mismatch`——the user's private key is correct, so that hint is misleading (the root cause of #462).
+> Leaf only (C3) is **not** an error: `200` + audit `details.chainWarnings: ['chain_looks_leaf_only']` (an acceptable self-borne risk).
 
-**域名覆盖口径（与浏览器一致，三条都是判据）**：
+**Domain-coverage criterion (consistent with the browser, all three are criteria)**:
 
-- **通配符只匹配一层**：`*.fde.erix.vip` 覆盖 `admin.fde.erix.vip`，**不**覆盖 `a.b.fde.erix.vip`；
-- **大小写不敏感**、结尾点归一；
-- **有 SAN 时忽略 CN**（SAN 是唯一权威）；**无 SAN 时** CN 兜底。只认 `DNS:` 项（IP/email SAN 与「覆盖哪个 host」无关）。
+- **a wildcard matches only one layer**: `*.fde.erix.vip` covers `admin.fde.erix.vip`, and **does not** cover `a.b.fde.erix.vip`;
+- **case-insensitive**, trailing dot normalized;
+- **when there is a SAN, ignore CN** (the SAN is the only authority); **when there is no SAN**, CN serves as fallback. Only `DNS:` entries are honored (IP/email SANs are unrelated to "which host is covered").
 
-**成功后的顺序（固定）**：
+**The order after success (fixed)**:
 
-1. **限流**（每管理员 **10 次/小时**，key `tlsupload:<adminId>`；**只在真会落盘时计次**——校验失败不烧配额）；
-2. **备份上一代**到 `certs/prev/`（`tls.crt` 0644 / `tls.key` 0600 / `meta.json` = `{fingerprintSha256, subjectCN, notAfter, savedAt}`，**不含 PEM**；只保一代，覆盖式）；
-3. 写 `certs/tls.crt`（0644）；
-4. 写 `certs/tls.key`（**0600**，属主 = 进程 uid = root ⇒ 满足 Traefik 的读取前提）；
-5. `materializeTlsAssets()` 重写 `tls.yml`（**唯一 reload 把手**；`fingerprint` 行含 `keymtime`，只换私钥也会变）；
-6. 落 `tls_certificates` 一行（`kind='upload'`）；
-7. 审计 `admin.tls_updated`；
-8. 回 `200` + 4.13-1 的 DTO（`live` 重置为 `unknown`——上一张证书的校验结果对这张不成立）。
+1. **rate limit** (per admin **10 times/hour**, key `tlsupload:<adminId>`; **counted only when it will really write to disk**——a validation failure does not burn quota);
+2. **back up the previous generation** to `certs/prev/` (`tls.crt` 0644 / `tls.key` 0600 / `meta.json` = `{fingerprintSha256, subjectCN, notAfter, savedAt}`, **no PEM**; only one generation kept, overwrite-style);
+3. write `certs/tls.crt` (0644);
+4. write `certs/tls.key` (**0600**, owner = process uid = root ⇒ satisfies Traefik's read precondition);
+5. `materializeTlsAssets()` rewrites `tls.yml` (the **only reload handle**; the `fingerprint` line contains `keymtime`, so swapping only the key also changes it);
+6. write a row into `tls_certificates` (`kind='upload'`);
+7. audit `admin.tls_updated`;
+8. return `200` + the 4.13-1 DTO (`live` resets to `unknown`——the previous certificate's verification result does not hold for this one).
 
-任一步失败 ⇒ `500 internal` + `details.step`（`mkdir`/`backup`/`cert`/`key`/`materialize`），**说清是哪一步**；
-写 `key` 失败时会 best-effort 把 `crt` 还原成备份那一版（避免盘上留下「新 crt + 旧 key」的不配对组合）。
-DB 写失败**不回滚已生效的证书**（盘是真相，回滚才是更坏的后果），只记一条 `error` 日志。
+Any step failing ⇒ `500 internal` + `details.step` (`mkdir`/`backup`/`cert`/`key`/`materialize`), **making clear which step**;
+When writing `key` fails, it best-effort restores `crt` to the backup version (avoiding leaving a mismatched "new crt + old key" combination on disk).
+A DB write failure **does not roll back the already-effective certificate** (disk is the truth; rolling back would be the worse outcome); it only logs one `error` line.
 
 #### 4.13-4 `POST /api/admin/tls/verify`
 
-无请求体（`{}` 也行）。对管理台入口做**一次真 TLS 握手**，比 `fingerprint256`：
+No request body (`{}` is fine). Does **one real TLS handshake** against the admin entry and compares `fingerprint256`:
 
-- 连 **默认网关**（从 `/proc/net/route` 读 `Destination=00000000` 那行；`Gateway` 是小端 hex，
-  现网 `010020AC` ⇒ `172.32.0.1`）+ **`port = config.adminPort`**（`TRAEFIK_ADMIN_PORT`，默认 9443）
-  + **`servername = adminHost`**（SNI，让 Traefik 选中正确的证书）；
-- `rejectUnauthorized: false`，**判据只看指纹**。⚠ **不要**顺手加 hostname 校验：证书 SAN 只覆盖
-  `*.fde.erix.vip`，连 `127.0.0.1` 必然 `subjectAltName does not match`——那不是配置问题；
-- 超时 **5s**；三种结果 `live` / `mismatch` / `unreachable`（`error` 给原因）；
-- **#462：看链，不只比指纹**。用 `getPeerCertificate(true)` 数链深（`issuerCertificate` 存在、非空、
-  指纹不重复才继续，最多 6 层防环）：
-  | 情况 | 结果 |
+- Connects to the **default gateway** (reads the `Destination=00000000` line from `/proc/net/route`; `Gateway` is a little-endian hex,
+  the live network `010020AC` ⇒ `172.32.0.1`) + **`port = config.adminPort`** (`TRAEFIK_ADMIN_PORT`, default 9443)
+  + **`servername = adminHost`** (SNI, so Traefik picks the correct certificate);
+- `rejectUnauthorized: false`, **the criterion looks only at the fingerprint**. ⚠ Do **not** casually add a hostname check: the certificate's SAN only covers
+  `*.fde.erix.vip`, so connecting to `127.0.0.1` necessarily gets `subjectAltName does not match`——that is not a configuration problem;
+- timeout **5s**; three outcomes `live` / `mismatch` / `unreachable` (`error` gives the reason);
+- **#462: look at the chain, not just compare the fingerprint**. Use `getPeerCertificate(true)` to count the chain depth (`issuerCertificate` present, non-empty,
+  fingerprints not repeating to continue, at most 6 layers to prevent loops):
+  | Case | Result |
   |---|---|
-  | 指纹不一致 | `mismatch` + `reason:'fingerprint_mismatch'`（**现状语义不变**，只多一个 reason 字段） |
-  | 指纹一致、链深 ≥ 2 | `live` |
-  | 指纹一致、链深 < 2、**自签**（`subjectCN === issuerCN`） | `live`（自签的链就是 1 层） |
-  | 指纹一致、链深 < 2、**非自签** | `mismatch` + `reason:'chain_incomplete'` + `chainDepth`（服务端只发了 1 张 ⇒ 客户端可能 `unable to verify the first certificate`，实测） |
-  两个可选键**缺席 = 不知道**（不写 0、不写空串）。**绝不抛**：探针失败一律 `unreachable`；
-- 盘上无证书 ⇒ `live.status='unreachable'` + `error='no_certificate'`（没有可比的基准）；
-- 每管理员 **30 次/小时**（key `tlsverify:<adminId>`）；**不写审计**（探针不是变更）；
-- 结果缓存在进程内存（单实例），随后的 `GET` 直接回放；**上传/回滚成功会把它重置为 `unknown`**。
+  | fingerprint mismatch | `mismatch` + `reason:'fingerprint_mismatch'` (**current semantics unchanged**, only one extra reason field) |
+  | fingerprint matches, chain depth ≥ 2 | `live` |
+  | fingerprint matches, chain depth < 2, **self-signed** (`subjectCN === issuerCN`) | `live` (a self-signed chain is exactly 1 layer) |
+  | fingerprint matches, chain depth < 2, **not self-signed** | `mismatch` + `reason:'chain_incomplete'` + `chainDepth` (the server only sent 1 ⇒ the client may get `unable to verify the first certificate`, measured) |
+  The two optional keys **absent = unknown** (do not write 0, do not write an empty string). **Never throws**: a probe failure is always `unreachable`;
+- No certificate on disk ⇒ `live.status='unreachable'` + `error='no_certificate'` (there is no baseline to compare against);
+- per admin **30 times/hour** (key `tlsverify:<adminId>`); **writes no audit** (a probe is not a change);
+- The result is cached in process memory (single instance), and the subsequent `GET` replays it directly; **a successful upload/rollback resets it to `unknown`**.
 
 #### 4.13-5 `POST /api/admin/tls/rollback`
 
-把 `certs/prev/` 的两文件**拷回原位**（`fs.copyFile`，0644 / **0600**）+ `materializeTlsAssets()` + 台账（`kind='rollback'`）+ 审计。
-> **#462 / 安全文档 S4**：回滚走 `copyFile` 而不是 `readFile` + `write` —— 私钥不需要进进程内存；
-> 拷完显式 `chmod` 固定 644/600（`copyFile` 对**已存在**的目标不继承源模式）。
-`certs/prev/` 不存在或不完整 ⇒ **`404 tls_no_previous`**。回滚**不改写 `prev` 本身**（重复回滚幂等）。
-限流与上传共用同一个计数器（10 次/小时）。
+**Copies the two files back to their original place** from `certs/prev/` (`fs.copyFile`, 0644 / **0600**) + `materializeTlsAssets()` + the ledger (`kind='rollback'`) + audit.
+> **#462 / security doc S4**: rollback goes through `copyFile` rather than `readFile` + `write` —— the private key does not need to enter process memory;
+> after copying it explicitly `chmod`s to fix 644/600 (`copyFile` does not inherit the source mode for an **already existing** target).
+If `certs/prev/` does not exist or is incomplete ⇒ **`404 tls_no_previous`**. Rollback **does not rewrite `prev` itself** (repeated rollbacks are idempotent).
+Rate limiting shares the same counter as upload (10 times/hour).
 
-#### 4.13-6 审计口径
+#### 4.13-6 Audit wording
 
-| action | 触发 | `details` |
+| action | Trigger | `details` |
 |---|---|---|
-| `admin.tls_updated` | PUT 成功 | `{subjectCN, sans, fingerprintSha256, notAfter, backupCreated}` + 可选 `chainWarnings`（#462，**只有非空时才写**，例如只有叶子时的 `['chain_looks_leaf_only']`） |
-| `admin.tls_rolled_back` | rollback 成功 | 同上（`backupCreated` 恒 `false`——回滚不产生新备份）|
+| `admin.tls_updated` | PUT succeeds | `{subjectCN, sans, fingerprintSha256, notAfter, backupCreated}` + optional `chainWarnings` (#462, **written only when non-empty**, e.g. `['chain_looks_leaf_only']` when there is only a leaf) |
+| `admin.tls_rolled_back` | rollback succeeds | same as above (`backupCreated` is always `false`——rollback produces no new backup) |
 
-两条都带 `actor_id = 当前 admin`、`target = 'tls_certificate'`。**`details` 里没有 PEM、没有私钥、没有密钥派生值**。
+Both carry `actor_id = the current admin` and `target = 'tls_certificate'`. **There is no PEM, no private key, and no key-derived value in `details`**.
 
-#### 4.13-7 红线：私钥只落盘
+#### 4.13-7 Red line: the private key only lands on disk
 
-- **响应**：白名单键集（4.13-1），连 `publicKeyPem` 都不在里面。
-- **审计**：只有元数据（4.13-6）。
-- **日志**：只记「哪一步失败」（错误码 + 步骤名），不记 PEM 正文。
-- **DB**：`tls_certificates` 里没有任何 PEM 列（迁移 0027 的列清单被单测钉住）。
-- **读路径**（#462 / 安全文档 S4）：`readTlsAssets` 对 `certs/tls.key` **只 `stat`**（`size > 0` + `mtimeMs`），
-  **不 `readFile`**；回滚用 `copyFile`。⇒ portal 的读路径**永不接触私钥字节**，只有上传那一刻必须接收管理员递来的。
-- **盘上**：`certs/tls.key` **0600 且属主必须是 Traefik 进程的 uid**（`station-edge` 里 root 没有
-  `CAP_DAC_OVERRIDE`，属主/模式不对 ⇒ 9443 握手直接失败）。portal 容器内也是 root ⇒
-  `atomicWriteFile(path, pem, {mode: 0o600, root: dynamicDir})` 天然满足。**绝不**用 `chmod 644` 绕。
-- **`tls.yml`**：私钥只以**路径**出现。
-- 单测 `portal/test/tls-api.test.js` 的 ②⑧ 在响应体与审计 `details` 里搜 PEM/私钥片段；⑨ 钉住键集白名单。
+- **Response**: the whitelisted key set (4.13-1); even `publicKeyPem` is not in it.
+- **Audit**: only metadata (4.13-6).
+- **Logging**: records only "which step failed" (the error code + the step name), never the PEM body.
+- **DB**: `tls_certificates` has no PEM column at all (the column list of migration 0027 is nailed by a unit test).
+- **Read path** (#462 / security doc S4): `readTlsAssets` **only `stat`s** `certs/tls.key` (`size > 0` + `mtimeMs`),
+  **does not `readFile`**; rollback uses `copyFile`. ⇒ portal's read path **never touches the private-key bytes**, only the moment of upload must receive what the admin hands over.
+- **On disk**: `certs/tls.key` is **0600 and the owner must be the Traefik process's uid** (in `station-edge` root has no
+  `CAP_DAC_OVERRIDE`, so a wrong owner/mode ⇒ the 9443 handshake fails outright). Inside the portal container it is also root ⇒
+  `atomicWriteFile(path, pem, {mode: 0o600, root: dynamicDir})` satisfies this naturally. **Never** use `chmod 644` to work around it.
+- **`tls.yml`**: the private key appears only as a **path**.
+- The unit test `portal/test/tls-api.test.js`'s ②⑧ search the response body and the audit `details` for PEM/private-key fragments; ⑨ nails the key-set whitelist.
 
 ---
 
