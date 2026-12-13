@@ -53,12 +53,17 @@ test('#371-A 三处集合都含 persistence_error（只加一边就是「实时�
 
 test('#371-A 文档与实现同源：§5.3 有第 16 行、§4.4a 白名单也列了它', () => {
   const doc = read('docs/api/portal.md');
-  const s53 = doc.slice(doc.indexOf('### 5.3 事件信封完整类型清单'), doc.indexOf('## 6. 错误语义专题'));
+  const zh = read('docs/api/portal.zh.md');
+  const cut = (t, a, b) => t.slice(t.search(a), t.search(b));
+  const s53 = cut(doc, /^### 5\.3 /m, /^## 6\. /m);
+  const s53zh = cut(zh, /^### 5\.3 /m, /^## 6\. /m);
   assert.match(s53, /\| 16 \| `persistence_error`/, '§5.3 类型清单必须有第 16 行');
   // 三个最容易被人「顺手简化掉」的口径必须写在文档里，而不是只存在于代码注释：
   assert.match(s53, /diagnostics\.error/, '必须写明它走 diagnostics.error 而不是 onEvent（否则下一个人会去 onEvent 里找）');
   assert.match(s53, /engine_run_id/, '必须点明 engine_run_id ≠ station run id（#81 P2 老坑）');
-  assert.match(s53, /stack.*不透传|stack` 刻意不透传/, '必须写明 stack 不进 payload（这是刻意取舍，不是漏字段）');
+  assert.match(s53, /stack[^\n]{0,160}(is deliberately not passed through|\u4e0d\u900f\u4f20)/, '必须写明 stack 不进 payload（这是刻意取舍，不是漏字段）');
+  assert.match(s53zh, /### 5\.3 \u4e8b\u4ef6\u4fe1\u5c01\u5b8c\u6574\u7c7b\u578b\u6e05\u5355/, '中文镜像的 §5.3 标题必须还是原语');
+  assert.match(s53zh, /stack` \u523b\u610f\u4e0d\u900f\u4f20/, '中文镜像必须仍写明 stack 刻意不透传（主钉改英文后，中文原语钉在这里）');
   const s44a = doc.slice(doc.indexOf('### 4.4a '), doc.indexOf('### 4.5 '));
   assert.match(s44a, /`persistence_error`/, '§4.4a 可回放白名单必须列出该事件');
 });
