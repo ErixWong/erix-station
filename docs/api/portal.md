@@ -2251,7 +2251,7 @@ Errors:
 | HTTP | code | scenario |
 |---|---|---|
 | 404 | `not_found` | session does not exist / is not owned by the caller / already archived (same as §4.2 PATCH) |
-| 409 | `llm_not_configured` | **looks only at the session owner FDE's active binding** (#802 live-verification correction): no row satisfying `state='active' AND gateway='litellm' AND api_key 非空 AND main_model_id IS NOT NULL` exists —— `非空` = non-empty, the author's shorthand inside the SQL-shaped span —— so it is rejected **before the run is created** (since issue #905 the criterion lives in `assertFdeLlmReady` of `llm.js`, called by `postMessage` of `sessions.js` —— **the sole exit that writes `runs`** —— before the business transaction opens ⇒ a human message / a macro-task run / a read-only review run, **all three paths are blocked together**; unit tests `portal/test/message-precheck.test.js` and `portal/test/llm-precheck-chokepoint.test.js`). ⚠ The old wording "**and no enabled text provider+model**" is a leftover of the retired Station provider catalogue (the current source has **no** catalogue fallback; the body of this section at `:2112` has long been binding-only), so do not read it the old way again |
+| 409 | `llm_not_configured` | **looks only at the session owner FDE's active binding** (#802 live-verification correction): no row satisfying `state='active' AND gateway='litellm' AND api_key is non-empty AND main_model_id IS NOT NULL` exists —— so it is rejected **before the run is created** (since issue #905 the criterion lives in `assertFdeLlmReady` of `llm.js`, called by `postMessage` of `sessions.js` —— **the sole exit that writes `runs`** —— before the business transaction opens ⇒ a human message / a macro-task run / a read-only review run, **all three paths are blocked together**; unit tests `portal/test/message-precheck.test.js` and `portal/test/llm-precheck-chokepoint.test.js`). ⚠ The old wording "**and no enabled text provider+model**" is a leftover of the retired Station provider catalogue (the current source has **no** catalogue fallback; the body of this section at `:2112` has long been binding-only), so do not read it the old way again |
 | 409 | `no_user_messages` | the session has no user message yet (no usable context) |
 | 502 | `llm_upstream_failed` | upstream timeout / non-2xx / the response carries no usable title. `details` gives a structured reason (`{reason: 'timeout', timeoutMs}` / `{reason: 'network'}` / `{reason: 'upstream_status', status}`), and **carries only the status code and the time limit, never the key** (the `details` add-on structure in use since #255, see the error body in §2) |
 
@@ -2276,7 +2276,7 @@ Reads the coach state of the session, wrapped as `{ "coach": <CoachDTO> }`. Owne
 | `last_error` | string\|null | the last verdict/delivery error |
 | `disabled_reason` | string\|null | `user_off`/`done`/`blocked`/`escalated`/`user_stop`/`degraded`/`archived` or `null` |
 
-> **No coach row = off**: returns `{ enabled:false, interval_ms:1200000, state:'off', nudge_count:0, 其余 null }` —— the `其余` inside that span means "the rest"; **no row is created** (a read produces no side effect).
+> **No coach row = off**: returns `{ enabled:false, interval_ms:1200000, state:'off', nudge_count:0, rest null }`; **no row is created** (a read produces no side effect).
 
 Request: none.
 
