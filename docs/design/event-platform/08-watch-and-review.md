@@ -19,40 +19,40 @@
 **M9 has exactly one verdict-maker.** The platform only **collects facts**; it never draws conclusions on the agent's behalf;
 (scope limited to M9: the mechanical criteria of the other macros in `02`/`05`/`06` stay as they are, see §1.)
 
-## 1. 为什么 M9 不设「机械判据层」（范围：只限 M9）
+## 1. Why M9 Has No "Mechanical-Criteria Layer" (scope: M9 only)
 
-> ⚠ **范围限定（2026-11-15 审计后修正）**：本节撤掉的是「**M9 旁边再放一个机械判决者**」，
-> **不是**「整个平台不要机械检查」。`02`/`05`/`06` 里的机械判据（M7 的产出非空、失败分诊表、
-> 变异测试）**保留**。机械检查在本框架里的角色是**可引用事实与硬前置**，不是最终判决。
+> ⚠ **Scope limitation (corrected after the 2026-11-15 audit)**: what this section removes is "**placing another mechanical verdict-maker next to M9**",
+> **not** "the whole platform does away with mechanical checks". The mechanical criteria in `02`/`05`/`06` (M7's non-empty output, the failure triage table,
+> mutation testing) **are kept**. In this framework the role of mechanical checks is **citable facts and hard preconditions**, not the final verdict.
 
-曾经设计过「判据层 ①：机械（`gitlight` reason 直接出整改话，零 token），M9 语义层只在它全绿时才跑」。
-**撤掉了**，三条理由：
+An earlier design had "criteria layer ①: mechanical (the `gitlight` reason emits the rectification wording directly, zero tokens), and the M9 semantic layer only runs when it is all green".
+**It was dropped**, for three reasons:
 
-1. **Goodhart**：`git commit` 一下灯就绿，哪怕内容是垃圾（「一个空 commit 也能让灯绿」是站内既有结论）。
-2. **两个判决者，用户永远信便宜的那个**：机械层零 token 秒级、语义层一个 run 分钟级 ⇒
-   机械层会**替代**语义层，不是漏斗。
-3. **它给的是确定性的假象**：**界面只有 4 种灯色**（`portal/src/gitlight.js:41`
-   `LIGHT_ORDER = ['red','yellow','grey','green']` —— 注意它是**聚合排序键**，不是封闭 enum
-   **【实测：代码行】**），而工作树的状态空间远大于四种。
-   `reason` 也不是封闭枚举 —— 它是「这次采样为什么是这个色」，多仓库/部分扫描下取值会继续增加
-   （`unreadable` / `busy` / `unchecked_partial` / `no_repo` / `covered_by_outer_repo` / …）
-   **【推断：按代码分支推断，未穷举】**。
-   **藏起来的不确定性比显式的不确定性更危险** —— 看到"灯绿了"就不再追问，而问题还在。
+1. **Goodhart**: a single `git commit` turns the light green even if the content is garbage ("even an empty commit can turn the light green" is an existing conclusion in this codebase).
+2. **With two verdict-makers, users always trust the cheaper one**: the mechanical layer costs zero tokens and answers in seconds; the semantic layer takes a full run and minutes ⇒
+   the mechanical layer would **replace** the semantic layer, not act as a funnel.
+3. **What it gives is an illusion of determinism**: **the UI has only 4 light colors** (`portal/src/gitlight.js:41`
+   `LIGHT_ORDER = ['red','yellow','grey','green']` — note this is an **aggregation sort key**, not a closed enum
+   **【实测：代码行】[measured: code line]**), while the working tree's state space is far larger than four states.
+   `reason` is not a closed enum either — it means "why this sample came out this color", and under multi-repo / partial scans its values keep growing
+   (`unreadable` / `busy` / `unchecked_partial` / `no_repo` / `covered_by_outer_repo` / …)
+   **【推断：按代码分支推断，未穷举】[inference: inferred from code branches, not exhaustive]**.
+   **Hidden uncertainty is more dangerous than explicit uncertainty** — you see "the light is green" and stop asking questions, while the problem remains.
 
-⇒ **机械证据 ≠ 机械判据**。平台必须把事实采集得**完整且不可回避**（agent 只读，看不到就是不知道），
-但**不许替 agent 下结论**。
+⇒ **mechanical evidence ≠ mechanical criteria**. The platform must collect facts **completely and unavoidably** (the agent only reads; if it cannot see a fact, it does not know it),
+but **it must not draw conclusions on the agent's behalf**.
 
-⚠ **反例要认**：有些机械检查确实比模型可靠（「某条测试退出码必须为 0」「某文件必须存在」）。
-它们的正确位置是**硬前置**，但**硬前置不是第二个判决者** —— 措辞要精确：
+⚠ **Counterexamples must be acknowledged**: some mechanical checks really are more reliable than the model ("a certain test's exit code must be 0", "a certain file must exist").
+Their correct place is **hard preconditions**, but **a hard precondition is not a second verdict-maker** — the wording must be precise:
 
-| 说法 | 成立吗 |
+| Wording | Does it hold |
 |---|---|
-| 硬前置失败 ⇒ 直接落 `verdict=red`、不进模型 | ✅ 成立，但它是**短路**（一个判决，不是两个） |
-| 硬前置与模型**并列**各自发布判决，再合并 | ❌ 不许，这才是「两个判决者」 |
+| Hard precondition fails ⇒ straight `verdict=red`, the model is never entered | ✅ holds, but it is a **short circuit** (one verdict, not two) |
+| The hard precondition and the model **stand side by side**, each publishing a verdict, then merged | ❌ not allowed — that is exactly "two verdict-makers" |
 
-⇒ 判据：**硬前置失败时模型根本不跑**（短路），所以全程只有一个判决被产生。
-`§6.1` 的「产生者」列要相应写清：`red` 可能由**模型**产生，也可能由**硬前置短路**产生，
-但**同一行记录里只有一个**。
+⇒ The criterion: **when a hard precondition fails, the model does not run at all** (short circuit), so only one verdict is ever produced end to end.
+`§6.1`'s "producer" column must say this accordingly: `red` may be produced by the **model** or by a **hard-precondition short circuit**,
+but **a single record row carries only one**.
 
 ## 2. 概念图（五个东西的关系）
 
