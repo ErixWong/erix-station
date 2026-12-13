@@ -2500,23 +2500,23 @@ The example is self-consistent (derivable field by field): `occupied_blocks.leng
 `limit=3` ⇒ `items.length` = 3 and they are the **first 3 free segments in ascending order** (22000/22010 are taken ⇒ start at 22020; 22050 is taken ⇒ skip it),
 `has_more=true` because 797 − 3 = 794 segments are still not listed.
 
-| 字段 | 口径 |
+| Field | Rule |
 |---|---|
-| `pool` | 号池边界 / 块大小 / 段总数，**全部从 `previewpool.js` 推导**（端点实现里零端口字面量，单测有源码级断言） |
-| `occupied_blocks` | **只列有活行的段**，按 `start` 升序。占用判据 = **全局活行**（`state <> 'released'`，不分 FDE / scope / role），与迁移 0019 的 `port_allocations_live_global_port_key` **同口径**；`released` 行**不占位**（号码可回收是 #246 的硬判据） |
-| `occupied_count` | 该段活行数（`released` 不计） |
-| `fde_names` | **数组**（按名字升序、去重）。单端口覆盖可以造出「一段里多个 FDE」的 mixed 形状 ⇒ 只显示第一个会骗人 |
-| `free_blocks.items` | **整段无人占用**的对齐块起点，升序，默认前 `50` 段（`?limit=` 可改）。段内有 1 个活行就整段不进这里（与 `firstFreePreviewBlockStart` 的整块跳过一致，避免把外来行侵吞进自己的段里） |
-| `free_blocks.has_more` / `limit` | `has_more=true` ⇒ 还有更多空闲段没列出来（等价于 `summary.free > items.length`）；`limit` = 本次 `items` 的条数上限 |
-| `summary` | `partial` = 该段被占 1–9 个；`occupied` = 占满整块。`free + partial + occupied == total_blocks`，且 `partial + occupied == occupied_blocks.length`（数的是**全部**段，不是列出来的那几条） |
+| `pool` | number-pool bounds / block size / total segment count, **all derived from `previewpool.js`** (zero port literals in the endpoint implementation, and the unit test carries source-level assertions) |
+| `occupied_blocks` | **only segments that have live rows are listed**, ordered by `start` ascending. The occupancy criterion = **global live rows** (`state <> 'released'`, regardless of FDE / scope / role), the **same rule** as migration 0019's `port_allocations_live_global_port_key`; `released` rows **take no space** (a reclaimable number is a hard criterion of #246) |
+| `occupied_count` | the live-row count inside that segment (`released` not counted) |
+| `fde_names` | **an array** (ascending by name, deduplicated). A single-port override can produce a mixed shape with several FDEs in one segment ⇒ showing only the first one would lie |
+| `free_blocks.items` | aligned block starts of segments **that nobody occupies**, ascending, by default the first `50` segments (changeable via `?limit=`). One live row inside a segment keeps the whole segment out of here (consistent with `firstFreePreviewBlockStart`'s whole-block skipping, so foreign rows are not swallowed into someone else's segment) |
+| `free_blocks.has_more` / `limit` | `has_more=true` ⇒ more free segments are not listed (equivalent to `summary.free > items.length`); `limit` = the row cap for this `items` response |
+| `summary` | `partial` = 1–9 ports taken in that segment; `occupied` = the whole block is filled. `free + partial + occupied == total_blocks`, and `partial + occupied == occupied_blocks.length` (counting **all** segments, not only the listed few) |
 
-`?limit=` 口径：**缺省 / 空串（`?limit=`）= 不修改 ⇒ 用默认值 50**（与门户「留空 = 不修改」的既有语义一致）；
-给值则必须是 `1–800` 的整数，否则 `400 validation_failed` + `details.field='limit'`（复用既有码，**零新错误码**）。
-空白串（`?limit=%20`）**不是**空串 ⇒ 按非法值 400（口径边界不含糊）。
-**审计口径**：读他人资源**必须显式写一行**（照 `admin.fde_ports_listed` 的先例）——
-`action='admin.preview_ports_usage_listed'`、`target='preview_port_pool'`、
-`details={total_blocks, free_count, occupied_block_count, limit}`。**恰好一行**，且 `details` **不放整份响应体**
-（那是一张号池快照，抄进审计表等于多一份会漂移的副本）；`400/403/405` **不写**审计。
+`?limit=` rule: **omitted / empty string (`?limit=`) = do not modify ⇒ use the default 50** (consistent with the portal's existing "blank = do not modify" semantics);
+If a value is given it must be an integer in `1–800`, otherwise `400 validation_failed` + `details.field='limit'` (reuses existing codes, **zero new error codes**).
+A whitespace string (`?limit=%20`) is **not** an empty string ⇒ it counts as an illegal value, 400 (the rule boundary is not left vague).
+**Audit rule**: reading someone else's resources **must explicitly write one row** (following the `admin.fde_ports_listed` precedent) ——
+`action='admin.preview_ports_usage_listed'`, `target='preview_port_pool'`,
+`details={total_blocks, free_count, occupied_block_count, limit}`. **Exactly one row**, and `details` **does not carry the whole response body**
+ (it is a snapshot of the number pool; copying it into the audit table means one more copy that can drift); `400/403/405` **write no** audit record.
 
 #### `POST /api/admin/fdes/:fdeName/ports/block` —— 改块 = **搬迁**
 
