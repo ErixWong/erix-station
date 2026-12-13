@@ -1,21 +1,23 @@
-# new-api API 源码级分析（选型支撑材料 · 待验证项核实）
+# new-api API source-level analysis (selection-support material · checking the [unverified] items)
 
-> **分析对象**：`QuantumNous/new-api`，commit `69a50029819a26c53e6babd276d49cfe2f8880ad`（`main` 分支，提交时间 2026-09-15 14:00:05 +0800，`feat(channel): per-route pass-through for advanced custom channels (#7386)`）
-> **版本状态**：仓库**尚无 v1.0.0 正式版**；最新 tag / GitHub release 为 `v1.0.0-rc.37`（2026-09-11），首个 rc 为 `v1.0.0-rc.1`（2026-04-29），累计 65 个 rc tag。HEAD 在 rc.37 之后又累积 25 个 commit（2026-09-12 ~ 09-15）。
-> **分析日期**：2026-09-16
-> **分析方式**：只读源码分析（Go 后端 + TypeScript 前端 + `docs/`）。clone 到仓外研究目录 `~/projects/.research/new-api`（`--depth 50`），**未改动 erix-station 及其它任何仓库**。因分析环境无 Go 工具链、docker daemon 不可访问，**未做运行时实测**；下文所有结论均给出「文件:行号/函数名」来源，可复核。
-> **用途**：核实选型文档 [`llm-gateway-selection.md`](./llm-gateway-selection.md) §5.2 列为「选择 new-api 前必须实测」的三项，以及 §1 硬需求 #2/#3/#4/#5 在 new-api 侧的可行性。
+> **Language:** English · [简体中文](new-api-api-analysis.zh.md)
+
+> **Analysis target**: `QuantumNous/new-api`, commit `69a50029819a26c53e6babd276d49cfe2f8880ad` (`main` branch, commit time 2026-09-15 14:00:05 +0800, `feat(channel): per-route pass-through for advanced custom channels (#7386)`)
+> **Version status**: the repo **still has no v1.0.0 release**; the latest tag / GitHub release is `v1.0.0-rc.37` (2026-09-11), the first rc is `v1.0.0-rc.1` (2026-04-29), 65 rc tags in total. HEAD has accumulated another 25 commits after rc.37 (2026-09-12 ~ 09-15).
+> **Analysis date**: 2026-09-16
+> **Analysis method**: read-only source analysis (Go backend + TypeScript frontend + `docs/`). Cloned into a research directory outside the repos, `~/projects/.research/new-api` (`--depth 50`); **erix-station and every other repo were left untouched**. Because the analysis environment has no Go toolchain and the docker daemon is not reachable, **nothing was [measured] at runtime**; every conclusion below gives a "file:line/function name" source so it can be re-checked.
+> **Purpose**: verify the three items that the selection document [`llm-gateway-selection.md`](./llm-gateway-selection.md) §5.2 lists as "must be [measured] before choosing new-api", plus the feasibility of hard requirements #2/#3/#4/#5 (§1) on the new-api side.
 
 ---
 
-## 结论速览
+## Conclusions at a glance
 
-| 问题 | 结论 | 一句话 |
+| Question | Verdict | In one line |
 |---|---|---|
-| Q1 key 生命周期 admin API | ⚠️ 可脚本化，但**不是一等公民** | 令牌 CRUD 齐全（`POST/PUT/DELETE/GET /api/token/*`），但有 3 个自动化摩擦点：bootstrap 强依赖密码型会话（PAT 不能签发 PAT）、创建接口不返回 id/key（需 search + `/{id}/key` 两段式）、接口全为 user-scoped（无 admin 代建他人令牌） |
-| Q2 额度超限 HTTP 状态码 | ❌ **不是 429** | 令牌额度已耗尽/过期 → **401** `{"error":{"message":"Invalid token",...}}`；本次预扣不足 → **403** `code=pre_consume_token_quota_failed`；用户钱包/订阅不足 → **403** `code=insufficient_user_quota`。429 只属于「请求次数限流」与「上游透传」，与配额无关 |
-| Q3 凭据接受通道 | ❌ 硬编码多通道，**无配置可收紧** | `Authorization`（Bearer 前缀可省）、`x-api-key`、`x-goog-api-key`、query `key`、`mj-api-secret`、WebSocket 子协议 `openai-insecure-api-key.*` 全部硬编码在 `middleware/auth.go` 的 `TokenAuth`，`setting/` 与环境变量中都没有开关 |
-| Q4 用量查询 API | ✅ 有，可用于对账 | 管理面 `GET /api/log/`（时间范围 + token_name/username/model 过滤 + `request_id`）、`GET /api/log/stat`、`GET /api/data/` 日聚合；令牌侧 `GET /api/usage/token/`、`GET /api/log/token`。注意明细筛选**只认 `token_name`（非唯一）**，不支持 `token_id` |
+| Q1 key-lifecycle admin API | ⚠️ scriptable, but **not a first-class citizen** | Token CRUD is complete (`POST/PUT/DELETE/GET /api/token/*`), but there are 3 automation friction points: bootstrapping hard-depends on a password-based session (a PAT cannot issue a PAT), the create endpoint returns no id/key (needs the two-step search + `/{id}/key`), and every endpoint is user-scoped (no admin-side creation of another user's token) |
+| Q2 HTTP status code when quota is exceeded | ❌ **not 429** | Token quota exhausted/expired → **401** `{"error":{"message":"Invalid token",...}}`; this request's pre-consume shortfall → **403** `code=pre_consume_token_quota_failed`; user wallet/subscription shortfall → **403** `code=insufficient_user_quota`. 429 belongs only to "request-rate limiting" and "upstream pass-through", never to quota |
+| Q3 credential acceptance channels | ❌ hard-coded multi-channel, **no configuration to narrow it** | `Authorization` (the Bearer prefix may be omitted), `x-api-key`, `x-goog-api-key`, query `key`, `mj-api-secret`, WebSocket subprotocol `openai-insecure-api-key.*` are all hard-coded in `TokenAuth` of `middleware/auth.go`, and neither `setting/` nor the environment variables offer a switch |
+| Q4 usage-query API | ✅ present, usable for reconciliation | Admin side `GET /api/log/` (time range + token_name/username/model filters + `request_id`), `GET /api/log/stat`, `GET /api/data/` daily aggregation; token side `GET /api/usage/token/`, `GET /api/log/token`. Note that detail filtering **only accepts `token_name` (not unique)** and does not support `token_id` |
 
 ---
 

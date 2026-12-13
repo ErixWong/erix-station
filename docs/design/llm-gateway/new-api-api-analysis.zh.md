@@ -1,5 +1,7 @@
 # new-api API 源码级分析（选型支撑材料 · 待验证项核实）
 
+> **语言：** [English](new-api-api-analysis.md) · 简体中文
+
 > **分析对象**：`QuantumNous/new-api`，commit `69a50029819a26c53e6babd276d49cfe2f8880ad`（`main` 分支，提交时间 2026-09-15 14:00:05 +0800，`feat(channel): per-route pass-through for advanced custom channels (#7386)`）
 > **版本状态**：仓库**尚无 v1.0.0 正式版**；最新 tag / GitHub release 为 `v1.0.0-rc.37`（2026-09-11），首个 rc 为 `v1.0.0-rc.1`（2026-04-29），累计 65 个 rc tag。HEAD 在 rc.37 之后又累积 25 个 commit（2026-09-12 ~ 09-15）。
 > **分析日期**：2026-09-16
