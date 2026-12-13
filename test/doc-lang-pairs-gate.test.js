@@ -38,6 +38,7 @@ const WHITELIST = [
   'deploy/migrations/README.md',
   'docs/design/mcp-integration.md',
   'docs/design/coach.md',
+  'docs/design/event-platform/03-macro-model-and-catalog.md',
 ];
 
 function runRepo() {
@@ -156,6 +157,11 @@ const GREEN_FILES = {
     '# English\n\n> **Language:** English · [简体中文](coach.zh.md)\n\nBody.\n',
   'docs/design/coach.zh.md':
     '# 中文\n\n> **语言：** [English](coach.md) · 简体中文\n\n正文。\n',
+  // docs(261213-05)：docs/design/event-platform/03 语言对——夹具跟着白名单走。
+  'docs/design/event-platform/03-macro-model-and-catalog.md':
+    '# English\n\n> **Language:** English · [简体中文](03-macro-model-and-catalog.zh.md)\n\nBody.\n',
+  'docs/design/event-platform/03-macro-model-and-catalog.zh.md':
+    '# 中文\n\n> **语言：** [English](03-macro-model-and-catalog.md) · 简体中文\n\n正文。\n',
 };
 
 /** @param {{ files?: Record<string, string> }} [spec] */
