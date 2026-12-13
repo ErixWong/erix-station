@@ -1166,8 +1166,8 @@ The face is judged by the request host alone (`X-Forwarded-Host` first, then `Ho
 
 | Field | Semantics | Source (**no new configuration key**) |
 |---|---|---|
-| `userBaseUrl` | the outward-facing base URL of the user face (`station.<伞域>`), `scheme://host[:port]` | `config.portalPublicBaseUrl`, i.e. what `resolvePublicBaseUrl()` produces —— **the very same value handed to agentd today as `ERIX_STATION_BASE_URL`** (§9); the front end / container / preview URLs share this single source; **only delivered on the user face**, this key never appears on the admin face; the example value above is handed out literally at portal/src/http.js:1459 |
-| `adminBaseUrl` | the outward-facing base URL of the admin console (`admin.<伞域>:9443`) | `config.adminPublicBaseUrl` (A1's `resolveAdminPublicBaseUrl`: `https://<adminHost>[:<adminPort>]`, **no port at 443**, in the same terms as the websecure branch); **only delivered on the admin face**, this key never appears on the user face; the example value above is handed out literally at portal/src/http.js:1453 |
+| `userBaseUrl` | the outward-facing base URL of the user face (`station.<umbrella domain>`), `scheme://host[:port]` | `config.portalPublicBaseUrl`, i.e. what `resolvePublicBaseUrl()` produces —— **the very same value handed to agentd today as `ERIX_STATION_BASE_URL`** (§9); the front end / container / preview URLs share this single source; **only delivered on the user face**, this key never appears on the admin face; the example value above is handed out literally at portal/src/http.js:1459 |
+| `adminBaseUrl` | the outward-facing base URL of the admin console (`admin.<umbrella domain>:9443`) | `config.adminPublicBaseUrl` (A1's `resolveAdminPublicBaseUrl`: `https://<adminHost>[:<adminPort>]`, **no port at 443**, in the same terms as the websecure branch); **only delivered on the admin face**, this key never appears on the user face; the example value above is handed out literally at portal/src/http.js:1453 |
 
 **The three rules (all three are pinned in the unit tests)**:
 
