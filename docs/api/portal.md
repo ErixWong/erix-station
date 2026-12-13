@@ -1343,12 +1343,12 @@ There are only two differences —— **the person is taken from the session** a
   `admin.git_credential_deleted` —— **details contains only `fde_name` / `host` / `deleted`, so leaking the token is structurally impossible**.
   `PUT` **does not touch** the legacy home file (old-generation containers only recognize it; clearing it would break authentication on the spot).
 
-### 2.17 `GET /api/health`（就绪探针，#777 A4 补登记）
+### 2.17 `GET /api/health` (readiness probe, #777 A4 retroactive registration)
 
-与 `/healthz` 同一个 handler（`http.js:1218-1237`）：非 `GET` ⇒ `405 method_not_allowed`；DB 就绪
-⇒ `200 {status:"ok", version:{station,revision,builtAt}}`（`partialBuffer` **只在有缓冲实例时**才出现，additive）；
-不就绪 ⇒ `503` + 标准错误信封 `migration_failed`。**无需鉴权**（它就在路由分派之前），健康检查只看 `res.ok`、
-不解析 body。`version` 三格读不到时全是 `unknown`（#586）；本端点**不**报引擎版本（那在 §4.16）。
+The same handler as `/healthz` (`http.js:1218-1237`): non-`GET` ⇒ `405 method_not_allowed`; when the DB is ready
+⇒ `200 {status:"ok", version:{station,revision,builtAt}}` (`partialBuffer` appears **only when there is a buffered instance**, additive);
+not ready ⇒ `503` + the standard error envelope `migration_failed`. **No authentication needed** (it sits before route dispatch), and the health check only looks at `res.ok`,
+and does not parse the body. When none of the three `version` fields can be read they are all `unknown` (#586); this endpoint does **not** report the engine version (that is in §4.16).
 
 ## 3. 项目（Projects）
 
