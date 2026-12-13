@@ -46,23 +46,23 @@ So the ledger ends up with a **chained** `partOf`: `msg:1:3 → msg:1:2 → msg:
 | **the engine's resume** (`foldLedgerMessages` + `validateMessages`) | **still breaks**: upstream `foldMessageRows` / `foldLedgerMessages` only understand **one hop**, so from the 2nd piece of a chain on the target is not found ⇒ one aggregated `tool_result` is split into several user messages ⇒ `invalid_messages`, the session is stuck permanently. ⚠ **"this site cannot fix it, only the data can be repaired" was voided on 2026-10-24**: this site's `transcript-fold.js` is a **superset** of the upstream read side (it unwinds chains too); the only thing missing was wiring it into the **engine-facing** `store.load()` ⇒ **#351 has implemented it** (`runner/lib/store.js#load` + `runner/lib/transcript-fold.js`): once wired, both kinds become immune on the engine side at once, and existing rows heal on the read side |
 
 > **⚠ Rule correction (2026-10-24, #351)**: the old sentence "the engine's resume side cannot be fixed here, only the data can be repaired (waiting for upstream #415)" **is voided**.
-> On the same chained `partOf` fixture, `[measured]`: upstream `foldMessageRows` **FAIL** (`tool_result ids do not match…`, the user message split into 2),
+> On the same chained `partOf` fixture, [measured]: upstream `foldMessageRows` **FAIL** (`tool_result ids do not match…`, the user message split into 2),
 > this site's `transcript-fold` **OK** (1 message) ⇒ this site's fold is a **superset** of the upstream read side. The engine's resume reads through `store.load()`,
 > and this site's `runner/lib/store.js` passes the portal's raw rows straight through ⇒ **the engine never went through any folding**.
 > Contract basis: `host-consumer-contract.md:2405-2409` (`foldMessageRows` is called by the built-in store's `load()`) and `:2442` (a host must read the ledger through `load()`);
 > the `seq` seeding in `src/loop/resume-manager.js:239-241` was already designed for the output of a **post-fold** `load()`.
 > The fix landed in #351 (`runner/lib/store.js#load` wires the fold); the data repair of §2 is since then a fallback, and already-bricked sessions heal on the read side. The upstream twin issue is [#458](https://github.com/ErixWong/erix-agent/issues/458).
 
-> ⚠ Another boundary that is `[measured]` (do not take it as evidence of "not broken"): the in-site projection shows **no symptom** for a chained `partOf` ——
+> ⚠ Another boundary that is [measured] (do not take it as evidence of "not broken"): the in-site projection shows **no symptom** for a chained `partOf` ——
 > upstream `src/display/projection.js#toolResultsOf(messages)` scans every message of the whole record and builds a Map by
 > `tool_use_id`, so the `tool_result` inside that split-off user message still pairs up. So **"the page looks normal"
 > does not mean the ledger is un-chained**; the judgement can only rest on the inspection SQL below.
 
 ---
 
-## 1. 巡检（只读）
+## 1. Inspection (read-only)
 
-### 1.1 计数：有多少行「`partOf` 指向的行本身也带 `partOf`」
+### 1.1 Count: how many rows have "the row their `partOf` points at also carries `partOf`"
 
 ```sql
 SELECT count(*) AS chained_partof_rows
@@ -74,11 +74,11 @@ SELECT count(*) AS chained_partof_rows
                  AND b.record ? 'partOf');
 ```
 
-**期望值：`0`。**
-`> 0` ⇒ 这些会话在**引擎侧 resume 会坏**（`invalid_messages`）。站内投影自 #341 起能解链（刷新后正文/工具
-卡片都正常），但**引擎 resume 仍需修数据**（§2）。
+**Expected value: `0`.**
+`> 0` ⇒ these sessions **break in the engine-side resume** (`invalid_messages`). The in-site projection has been able to unwind chains since #341 (after a refresh the text and the tool
+lines all look normal), but **the engine's resume still needs the data repaired** (§2).
 
-### 1.2 定位：是哪些会话、哪些轮
+### 1.2 Locate: which sessions, which turns
 
 ```sql
 SELECT a.transcript_key,
@@ -96,7 +96,7 @@ SELECT a.transcript_key,
  ORDER BY a.transcript_key, a.round, a.append_seq;
 ```
 
-按会话汇总（给「影响面」用；`transcript_key` 就是 session id 的文本形态，见迁移 `0015`）：
+Aggregated per session (for the "blast radius"; `transcript_key` is the text form of the session id, see migration `0015`):
 
 ```sql
 SELECT a.transcript_key,
@@ -118,15 +118,15 @@ SELECT a.transcript_key,
 
 ```sql
 SELECT s.id AS session_id, s.title, s.user_id, agg.chained_rows, agg.first_round, agg.last_round
-  FROM (/* 上面那条按会话汇总 */) agg
+  FROM (/* the per-session aggregation above */) agg
   LEFT JOIN chat_sessions s ON s.id::text = agg.transcript_key
  ORDER BY agg.chained_rows DESC;
 ```
 
-### 1.3 单轮形状自检（修完复验 / 抽样看「一条聚合消息」）
+### 1.3 Single-turn shape self-check (re-verify after a repair / sample what "one aggregated message" looks like)
 
 ```sql
--- 该轮的分片行有几条、它们的 partOf 指向谁（修好后应当全部指向**同一条**首片的 dedupKey）
+-- how many piece rows this turn has and what their partOf points at (after a repair they should all point at the **same** first piece's dedupKey)
 SELECT a.round,
        a.record->>'dedupKey' AS dedup_key,
        a.record->>'partOf'   AS part_of
@@ -138,36 +138,36 @@ SELECT a.round,
 
 ---
 
-## 2. 修数据口径（递归解链到链头）
+## 2. The data-repair rules (recursively unwind each chain to its head)
 
-> **2026-10-24 定位**：本节是**兜底手段**（只治链式 `partOf` 一类）。#351 的折叠接线已落地 ⇒ 新会话不再需要修数据、
-> 已砖会话读侧自愈；在那之前它仍是引擎侧唯一可用的修法。今天真机那次修数据见 §5。
+> **Positioning (2026-10-24)**: this section is a **fallback measure** (it only treats the chained `partOf` kind). The fold wiring of #351 has landed ⇒ new sessions no longer need a data repair,
+> and already-bricked sessions heal on the read side; before that this was the only repair usable on the engine side. See §5 for the data repair run on the real machine today.
 
-**要改的只有一件事**：把每个**分片行**的 `record.partOf` 改成**链头**的 `dedupKey`
-（= 该轮那条「自己不带 `partOf`」的首片行）。改完链就退化成「一跳」，上游 `foldMessageRows` /
-`foldLedgerMessages` 立刻能折回一条聚合消息。**不新增行、不删行、不动 `messages` 派生列、零 DDL。**
+**There is only one thing to change**: set every **piece row**'s `record.partOf` to the `dedupKey` of the **chain head**
+(= that turn's first piece row, the one that carries no `partOf` of its own). Once changed, the chain degrades to "one hop", and upstream `foldMessageRows` /
+`foldLedgerMessages` can fold it back into a single aggregated message immediately. **No row added, no row deleted, the `messages` derived column untouched, zero DDL.**
 
-### 2.0 先做这三件事（顺序不能变）
+### 2.0 Do these three things first (the order cannot change)
 
-1. **备份**（就地快照；只快照带 `partOf` 的行，够回滚）：
+1. **Backup** (an in-place snapshot; snapshot only the rows carrying `partOf`, which is enough to roll back):
    ```sql
    CREATE TABLE transcript_rounds_partof_backup_20261023 AS
    SELECT id, transcript_key, round, record
      FROM transcript_rounds
     WHERE record ? 'partOf';
    ```
-2. **在临时库演练一遍**（`createdb station_rehearsal` → `psql -f docs/data/schema.sql` + `deploy/migrations/*`
-   或直接从备份库 `pg_dump | pg_restore` 一份），确认 §2.1 的 `SELECT` 与 §2.2 的 `UPDATE` 行数一致、
-   第二遍 `UPDATE` 影响 **0 行**。
-3. **先看 diff 再动手**：§2.1 是同一份逻辑的只读版本，输出就是「哪一行从哪个 key 改成哪个 key」。
+2. **Rehearse it once on a scratch database** (`createdb station_rehearsal` → `psql -f docs/data/schema.sql` + `deploy/migrations/*`
+   or `pg_dump | pg_restore` a copy straight from the backup database), and confirm that the `SELECT` of §2.1 and the `UPDATE` of §2.2 agree on the row count and that a
+   second `UPDATE` affects **0 rows**.
+3. **Read the diff before touching anything**: §2.1 is the read-only version of the same logic, and its output is exactly "which row changes from which key to which key".
 
-> 本文**不在本次交付里对任何真库执行 SQL**（dev 库由主 agent 管）。
+> This text **executes no SQL against any real database as part of this delivery** (the dev database is managed by the main agent).
 
-### 2.1 预演（只读）：解链后的目标值
+### 2.1 Rehearsal (read-only): the target values after unwinding
 
 ```sql
 WITH RECURSIVE hop AS (
-  -- 起点：每个带 partOf 的分片行
+  -- start: every piece row that carries partOf
   SELECT a.id            AS start_id,
          a.transcript_key,
          a.record->>'partOf' AS target_key,
@@ -175,7 +175,7 @@ WITH RECURSIVE hop AS (
     FROM transcript_rounds a
    WHERE a.record ? 'partOf'
   UNION ALL
-  -- 一跳一跳往下走：目标行自己还带 partOf ⇒ 继续追它的 partOf
+  -- walk down one hop at a time: if the target row itself still carries partOf ⇒ keep following its partOf
   SELECT hop.start_id,
          hop.transcript_key,
          b.record->>'partOf',
@@ -185,12 +185,12 @@ WITH RECURSIVE hop AS (
       ON b.transcript_key = hop.transcript_key
      AND b.record->>'dedupKey' = hop.target_key
    WHERE b.record ? 'partOf'
-     AND hop.depth < 32          -- 防环（真链最长 = 该轮并行工具数，32 足够）
+     AND hop.depth < 32          -- loop guard (the longest real chain = the number of parallel tools in that turn, 32 is plenty)
 ),
 resolved AS (
   SELECT DISTINCT ON (start_id)
          start_id,
-         target_key AS head_key,   -- 最后一跳的 target = 链头（自己不带 partOf 的那条）的 dedupKey
+         target_key AS head_key,   -- the last hop's target = the dedupKey of the chain head (the row that carries no partOf itself)
          depth
     FROM hop
    ORDER BY start_id, depth DESC
@@ -207,10 +207,10 @@ SELECT t.transcript_key,
  ORDER BY t.transcript_key, t.round, t.append_seq;
 ```
 
-**幂等自证**：已经指向链头的行，最后一跳的 `target_key` 就是它当前的 `partOf` ⇒ 被
-`IS DISTINCT FROM` 过滤掉，不出现在结果里（重放 = 0 行）。
+**Idempotence, self-proving**: for a row that already points at the chain head, the last hop's `target_key` is exactly its current `partOf` ⇒ it gets
+`IS DISTINCT FROM`-filtered out and never shows up in the result (a replay = 0 rows).
 
-### 2.2 修数据（可重放、幂等）
+### 2.2 Repair the data (replayable, idempotent)
 
 ```sql
 WITH RECURSIVE hop AS (
@@ -238,26 +238,26 @@ UPDATE transcript_rounds t
    AND t.record->>'partOf' IS DISTINCT FROM r.head_key;
 ```
 
-要点：
+Key points:
 
-- **只改 `record.partOf`**（`jsonb_set` 单键），record 里其他字段与 `messages` / `folded` / `folded_payload`
-  派生列一个字节不动。
-- **幂等**：第二遍跑 `UPDATE 0`。**不会**把已经正确的行改坏，也不依赖跑几次。
-- **悬空 `partOf`**（目标行不在命中集里，比如分页切在轮中间）**不会被动**：`hop` 只有深度 1 那一跳，
-  `head_key` 就是它原来的 `partOf` ⇒ 被 `IS DISTINCT FROM` 排除。
-- **`record->>'dedupKey'` 与 `dedup_key` 列等价**（写侧派生：`dedup_key = record.dedupKey ?? record.roundKey`，
-  迁移 `0006` 的部分唯一索引 `(transcript_key, dedup_key)` 保证同 key 单行）。巡检 SQL 沿用
-  `record->>'dedupKey'`（与 §1 一致，也是引擎 `foldMessageRows` 的判据口径）。
+- **Only `record.partOf` changes** (a single-key `jsonb_set`); every other field inside record and the
+  `messages` / `folded` / `folded_payload` derived columns do not move by a single byte.
+- **Idempotent**: the second run reports `UPDATE 0`. It **cannot** break rows that are already correct, and it does not depend on how many times it runs.
+- A **dangling `partOf`** (its target row is not in the hit set, e.g. a page boundary cut in the middle of a turn) **is left alone**: `hop` has only its depth-1 hop,
+  so `head_key` is its original `partOf` ⇒ excluded by `IS DISTINCT FROM`.
+- **`record->>'dedupKey'` is equivalent to the `dedup_key` column** (write-side derivation: `dedup_key = record.dedupKey ?? record.roundKey`;
+  the partial unique index `(transcript_key, dedup_key)` of migration `0006` guarantees a single row per key). The inspection SQL keeps
+  `record->>'dedupKey'` (consistent with §1, and it is also the criterion the engine's `foldMessageRows` uses).
 
-### 2.3 复验
+### 2.3 Re-verification
 
-1. 重跑 §1.1 ⇒ **必须是 `0`**。
-2. 重跑 §2.2 ⇒ **`UPDATE 0`**（幂等自证）。
-3. 抽查 §1.3：某一轮的所有分片行 `part_of` 全部等于同一条首片的 `dedupKey`。
-4. 真机：挑一个修过的会话发一条消息（触发 resume 读上下文）⇒ 不再 `invalid_messages`。
-   **已经因 `invalid_messages` 失败的 run 需要重发**（修数据只修账本，不会自动重跑）。
+1. Re-run §1.1 ⇒ **it must be `0`**.
+2. Re-run §2.2 ⇒ **`UPDATE 0`** (the idempotence self-proof).
+3. Spot-check §1.3: for some turn, every piece row's `part_of` equals the `dedupKey` of one and the same first piece.
+4. On a real machine: send one message in a repaired session (which triggers resume reading the context) ⇒ no more `invalid_messages`.
+   **A run that already failed with `invalid_messages` must be sent again** (the data repair fixes only the ledger; it does not re-run anything on its own).
 
-### 2.4 回滚
+### 2.4 Rollback
 
 ```sql
 UPDATE transcript_rounds t
@@ -266,8 +266,8 @@ UPDATE transcript_rounds t
  WHERE t.id = b.id;
 ```
 
-⚠ 回滚是**整条 record 覆盖**，只有在备份之后这些行没被别的东西写过时才安全（演练库上无所谓，真库上
-先确认 `created_at`/`append_seq` 没长出新行）。回滚完把备份表 `DROP TABLE` 掉，别留着当第二真相源。
+⚠ The rollback **overwrites the whole record**, and it is only safe if nothing else has written those rows since the backup (on a rehearsal database it does not matter; on a real database
+first confirm that no new rows have grown past `created_at`/`append_seq`). Once the rollback is done, `DROP TABLE` the backup table — do not keep it around as a second source of truth.
 
 ---
 
