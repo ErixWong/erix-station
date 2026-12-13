@@ -97,19 +97,19 @@ Until this is thought through, don't touch it.
 
 ---
 
-## 4. 「打卡」这个隐喻要小心
+## 4. The "check-in" metaphor needs care
 
-station **没有常驻 agent**。每天打卡 = **每天一个新实例**。它的「记忆」只有三个来源：
+station has **no resident agent**. A daily check-in = **a new instance each day**. Its "memory" has only three sources:
 
-| 来源 | 跨天可见吗 |
+| source | visible across days? |
 |---|---|
-| 会话账本（transcript） | 复用会话则可见，新建会话则不可见 |
-| 注入的 `AGENTS.md`（平台约定 + 项目约定） | ✅ 每次 run 都注入 |
-| **跨会话档案** | ❌ **今天不存在**（§3） |
+| session ledger (transcript) | visible if the session is reused, invisible if a new session is created |
+| injected `AGENTS.md` (platform conventions + project conventions) | ✅ injected on every run |
+| **cross-session dossier** | ❌ **doesn't exist today** (§3) |
 
-⇒ 它不是「员工每天醒来」，是「**员工每天重新入职，靠档案恢复上下文**」。
-这个隐喻的差别决定了：**档案是地基，不是可选项**。没有档案的打卡员工，每天都会重做昨天做过的事、
-重踩昨天踩过的坑——而这恰好是站内最贵的一类浪费（重复读 150 次、78.5% 重复率那次 §8.84 有实测）。
+⇒ it isn't "the employee wakes up each day", it's "**the employee is re-onboarded each day and recovers context from the dossier**".
+The difference in this metaphor settles it: **the dossier is the foundation, not an option**. A check-in employee without a dossier will, every day, redo what it did yesterday
+and re-step the pits it stepped in yesterday —— and that happens to be the most expensive kind of waste on the site (that instance of 150 repeated reads and a 78.5% repetition rate has [measured] figures in §8.84).
 
 ---
 
