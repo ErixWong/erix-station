@@ -2777,79 +2777,79 @@ So this number is not a knob where "whatever you fill in is what you get": **as 
 ⇒ **the portal must intercept before writing**. (Another easy mistake: filling in an "entirely legal but absurd" absolute value (example: with `ctx=262144` filling
 `200000`) raises no error, but only 35929 of budget is left ⇒ almost every round compacts —— the 1/4 ceiling is exactly what blocks this class.)
 
-- **写侧绑死双写**：`model_info.max_output_tokens`（权威位，门户列表与心跳下行读它）与
-  `litellm_params.max_tokens`（**调用方没发 `max_tokens` 时由 LiteLLM 注入给上游的那个值** ——
-  #309 事故里那个 131072 就是这么来的）**同值**；传 `null` 门户**按「两处一起清」的形状发请求**。
-  ⚠ **但在真网关上当前清不掉**（#317 改对的原口径是「传 `null` 两处一起清」）：真 LiteLLM v1.103.2 对
-  JSON `null` 是**忽略**语义（手工与门户两条路各实测一次：返 200 但值一字未动，issue **#314**）。
-  单测（`portal/test/llm.test.js`）钉的是**发给网关的请求形状**（fake 会清），不是网关行为。
-  ⇒ 管理台上这是一个「只能设值、不能清空」的字段；又因为编辑表单**留空 = 省略该字段**（下条，#314），
-  管理员不会看到「清空失败」的报错，只会看到「那个数清不掉」。
-  为什么必须双写——与上面 `call_name`/`name`「各写各的」**结论相反**：本字段是**数据面参数**
-  而不是展示元数据，只写 `model_info` 就是「门户显示 2000、数据面仍是默认值」的第二套真相源
-  （#296 拆的正是这类坑）；只写 `litellm_params` 则门户与心跳没有权威可读。
-- **读侧 = 生效值的四级回退链**（`toModel`，`GET /api/admin/llm/models` 与 providers 内嵌的 models，
-  以及心跳下行的 `models.main`——**同一个 `toModel()` 产物，不存在第二处算法**）：
+- **The write side hard-wires a double write**: `model_info.max_output_tokens` (the authoritative slot, read by the portal list and the heartbeat downstream) and
+  `litellm_params.max_tokens` (**the value LiteLLM injects upstream when the caller did not send `max_tokens`** ——
+  that is exactly where the 131072 in the #309 incident came from) **the same value in both**; when `null` is passed the portal **sends the request in the "clear both places" shape**.
+  ⚠ **but on a real gateway it cannot currently be cleared** (the wording #317 fixed reads "passing `null` clears both places"): real LiteLLM v1.103.2 treats
+  JSON `null` with **ignore** semantics (measured once on the manual path and once on the portal path: HTTP 200 returned while the value did not move by one character, issue **#314**).
+  The unit test (`portal/test/llm.test.js`) pins **the request shape sent to the gateway** (the fake does clear it), not the gateway's behaviour.
+  ⇒ in the admin console this is a "can set a value, cannot clear" field; and because the edit form treats **left empty = the field is omitted** (next bullet, #314),
+  the admin never sees a "clear failed" error, only "that number will not go away".
+  Why the double write is mandatory —— the **opposite conclusion** from `call_name`/`name` "each writes its own" above: this field is a **data-plane parameter**
+  rather than display metadata; writing only `model_info` yields a second source of truth shaped as "the portal shows 2000, the data plane is still the default"
+  (exactly the kind of trap #296 took apart); writing only `litellm_params` leaves the portal and the heartbeat with no authority to read.
+- **Read side = a four-level fallback chain for the effective value** (`toModel`, `GET /api/admin/llm/models` and the models embedded in providers,
+  plus the heartbeat downstream `models.main` —— **the same `toModel()` product, there is no second implementation**):
 
   ```
-  生效值 = model_info.max_output_tokens          -- 上游 LiteLLM 配了什么就是什么（权威位）
-         ?? litellm_params.max_tokens            -- 同上（今天真正被网关注进请求体的那个）
-         ?? floor(正整数 context_window / 4)        -- 都没配 ⇒ 按窗口的 1/4 假定（切片 1.5 新增；#316 把
-         ?? null                                  --   「正数」收紧成「正整数」：真小数窗口也算不出来）
+  effective value = model_info.max_output_tokens  -- whatever upstream LiteLLM was configured with (authoritative slot)
+         ?? litellm_params.max_tokens             -- same as above (the one the gateway really injects into the request body today)
+         ?? floor(positive integer context_window / 4) -- none is configured ⇒ assume 1/4 of the window (new in slice 1.5; #316 tightened
+         ?? null                                  --   "positive" into "positive integer": a genuinely fractional window cannot be computed either)
   ```
 
-  - 第 2 级的回退是**刻意的**：存量模型只有后者，不回退就会把已经配好的显示成「没配」。
-  - 第 3 级（**切片 1.5 的回退值**）：`context_window` 的取值口径与门户显示那一行**完全同源**
-    （`model_info.context_window ?? metadata.context_window`），且必须是**正整数**才算（#316）：
-    - **数字串**（`"128000"`）与**整值浮点**（`262144.0` / `"262144.0"` / `"1e3"`）⇒ **归一成正整数**后参与计算；
-    - **真小数**（`262144.5`）/ `0` / 负数 / 非数字串 / `NaN` / `Infinity` ⇒ 一律「窗口不可得」⇒ 直接走
-      第 4 级的 `null`，**绝不 floor（那是在替管理员编一个他没填的数）、绝不下发 0 或 NaN**。
-    这条判据与 runner 是**同一条**（`runner/lib/llm-models.js` 的 `positiveIntOrNull()`，镜像测试在对面）：
-    旧口径只要求「正数」，于是 `262144.5` 能在门户算出一个回退值而 runner 不认它 ⇒
-    **门户显示着窗口、压缩静默关**（#316 的病症）。今天「窗口可得」与「runner 能算出预算」是同一件事。
-  - **缺元数据不再等于关压缩**（本切片真正要买的性质）：引擎要 `contextWindowTokens` **和**
-    `maxOutputTokens` 同时存在才推得出 `budgetTokens`（压缩总开关），而「从没在门户手填过这个数」
-    才是存量模型的常态 ⇒ 门户总会算出一个生效值并下发，**引擎的压缩开关因此默认是开的**。
-    ⚠ **压缩仍关着的情形是三种**（#317：原文写的「唯一还关着的情形是连 `context_window` 都没配」不对）：
-    ① 连 `context_window` 都没配；② 窗口形态 runner 不认（真小数 / `≤0` / 非数字 ⇒ 门户与 runner 同一条
-    `positiveIntOrNull()` 判不可得 ⇒ 回退也算不出、心跳也不带这两个键，见上面第 3 级与
-    `runner/lib/llm-models.js`）；③ 窗口**小到** 1/4 兜底仍算不出正预算（`ctx ≤ 2666`：钳完仍是非正 ⇒
-    runner 注入的上游闸 `computeBudget` 抛 ⇒ 整对不传）。
-    ① ② 由上游的一次性 `model_metadata_missing` 诊断事件告警；③ 由 runner 的 `model metadata unusable`
-    warn 点名（文案会同时说「下行未带」与「形态非法」两种成因，#316）。
-  - **只有一列数字**：决策者明确否决了「区分配置值 vs 假定值」的字段拆分（原话：这有什么关系呢，
-    不管怎么来的，有个数字就行）⇒ **没有** `effective_max_output_tokens` / `max_output_tokens_source`
-    这类字段，DTO 里就是 `max_output_tokens` 一个键。
-  - legacy `max_tokens` 字段与其语义**一字未改**（兼容面：只被读，不会被回退写）；
-    同一次请求两者都传时以绑定字段为准。
-- **硬上限（决策者定稿，服务端是唯一判据）**：`max_output_tokens ≤ floor(context_window / 4)`。
-  有效窗口：本次提交的新值优先（同一条 PATCH 里两者都改时不能拿旧窗口判新预算），否则退到
-  该模型现存的 `model_info.context_window`。两种拒绝都是 `400 validation_failed`（**零新错误码**，§8.20）：
-  - 没窗口 ⇒ `details = {field: 'max_output_tokens', reason: 'context_window_missing'}`（不放行「只改一半」）；
-  - 超限 ⇒ `details = {field: 'max_output_tokens', max_allowed, context_window}`，`message` 点名「上限 = context_window 的 1/4」与两个数字。
-  1/4 **比引擎临界更严**（理由：1/4 是管理员能心算的数，不要求他们先翻一遍预算公式）；引擎侧那条
-  作为绝对兜底保留 ⇒ **双保险，谁都不许拆**。不传该字段时行为与改前逐字节一致（两个键都不出现）。
-  ⚠ **1/4 既是手填上限也是回退值**（切片 1.5）：两个数是同一个 `floor(context_window / 4)`
-  ⇒ 平台自己永远不会造出一个被自己校验拒掉的值（回退算出来的数再提交回去也合法）。
-  两处若要改数**必须一起改**（同一个 `Math.floor`、同一条窗口判据）。
-- **POST 新建**（`POST /api/admin/llm/providers/:id/models`）接受同一字段，1/4 用**本次提交的** `context_window` 判；
-  不传/传 `null` 时两个键都不写进网关 body。
-- **前端不做本地数字校验**（否则就是第二套会过期的规则）：表单只加提示「上限 = 上下文窗口的 1/4」，
-  超限一律由服务端拒且 `error.message` 原样透传（`stores/admin.ts` 的 `errText` 口径）。
-  #314 加的那个「按当前窗口 1/4 重设」按钮也不破这条规矩：它只是 `floor(窗口/4)` 把值**填进输入框**
-  （替人按一下计算器），不拦截、不提交、不判上下限，填出来的数照样过服务端。
-- ⚠ **新建与编辑两个表单的「留空」不是同一个意思**（#317 补；这是看懂上面「清不掉」的前提）：
-  **新建**时留空发的是**显式 `null`**（`portal/frontend/src/views/AdminView.vue` 的
-  `max_output_tokens: modelForm.max_output_tokens ? Number(...) : null`），而**编辑**（PATCH）留空发的是
-  **省略该字段**（`...(modelEditForm.max_output_tokens ? { max_output_tokens: ... } : {})`，
-  即 PATCH 的「不动」语义，表单根本没提供「清空」按钮）。后果：真网关上 `null` 是忽略语义（#314）
-  ⇒ **管理员永远看不到「清空失败」这个报错**（编辑表单不发 `null`），他只会看见「那个数清不掉」；
-  而新建时留空确实不写该键，所以「新建一个没配预算的模型」是成立的（读侧退到 `floor(ctx/4)`）。
-  **#314 的处置**（本版已做）：不动网关、不要求上游把 `max_tokens` 加进 `CLEARABLE_LITELLM_PARAMS`，而是
-  ① 编辑弹窗里给一个**「按当前窗口 1/4 重设」**（把值填成 `floor(窗口/4)`，与门户读侧回退同一个算法；
-  **只填值、不自动提交**，用户可继续编辑后自己点保存）；② 把「**留空 = 不修改**」写进该字段说明（两个表单的
-  不对称同屏说清：新建 = 不写该字段，编辑 = 省略该字段）；③ 表单里不再出现「清空」字样（做不到的事不给错觉）。
-  服务端零改动（重设只是前端的填值动作）。
+  - The level-2 fallback is **deliberate**: existing models only have the latter, and without a fallback something already configured would be shown as "not configured".
+  - Level 3 (**the fallback value of slice 1.5**): the way `context_window` is taken is **completely same-source** with the portal-display line
+    (`model_info.context_window ?? metadata.context_window`), and only a **positive integer** counts (#316):
+    - **numeric strings** (`"128000"`) and **integral floats** (`262144.0` / `"262144.0"` / `"1e3"`) ⇒ **normalised to a positive integer** before they take part in the arithmetic;
+    - **genuine fractions** (`262144.5`) / `0` / negatives / non-numeric strings / `NaN` / `Infinity` ⇒ always "window unavailable" ⇒ straight to
+      level 4's `null`, **never floor (that would invent, on the admin's behalf, a number he never filled in), never send down 0 or NaN**.
+    This judge is **the very same one** as the runner's (`positiveIntOrNull()` in `runner/lib/llm-models.js`, the mirror test lives on the other side):
+    the old rule only required "positive", so `262144.5` could produce a fallback value in the portal while the runner refused it ⇒
+    **the portal displays a window while compaction stays silently off** (the symptom of #316). Today "the window is available" and "the runner can compute a budget" are the same fact.
+  - **Missing metadata no longer means compaction off** (the property this slice is really buying): the engine needs `contextWindowTokens` **and**
+    `maxOutputTokens` present together before it can derive `budgetTokens` (the master switch of compaction), and "never hand-filled in the portal"
+    is the normal state of existing models ⇒ the portal always computes an effective value and sends it down, **so the engine's compaction switch is on by default**.
+    ⚠ **there are three cases where compaction stays off** (#317: the original wording "the only case still off is not having `context_window` configured at all" is wrong):
+    ① `context_window` is not configured at all; ② the runner does not accept the window shape (a genuine fraction / `≤0` / non-numeric ⇒ the one
+    `positiveIntOrNull()` rule shared by portal and runner says unavailable ⇒ the fallback cannot be computed either and the heartbeat carries neither key, see level 3 above and
+    `runner/lib/llm-models.js`); ③ the window is **so small** that even the 1/4 backstop yields no positive budget —— with `ctx ≤ 2666`, after clamping it is still non-positive ⇒
+    the upstream gate the runner injects, `computeBudget`, throws ⇒ the whole pair is not sent).
+    ① and ② are alerted by the upstream one-shot `model_metadata_missing` diagnostic event; ③ by the runner's `model metadata unusable`
+    warn, which names them (the wording states both causes, "not carried downstream" and "illegal shape", #316).
+  - **Only one number column**: the decision-maker explicitly vetoed the field split "configured value vs assumed value" (his words: what difference does it make,
+    however it came about, having a number is enough) ⇒ there are **no** fields such as `effective_max_output_tokens` / `max_output_tokens_source`;
+    the DTO carries exactly one key, `max_output_tokens`.
+  - the legacy `max_tokens` field and its semantics are **unchanged to the letter** (compatibility surface: it is only read, never written by the fallback);
+    when one request sends both, the bound field takes precedence.
+- **Hard ceiling (settled by the decision-maker; the server is the sole judge)**: `max_output_tokens ≤ floor(context_window / 4)`.
+  Effective window: the new value submitted this time wins (when one PATCH changes both, the old window must not judge the new budget), otherwise it falls back to
+  the model's existing `model_info.context_window`. Both rejections are `400 validation_failed` (**zero new error codes**, §8.20):
+  - no window ⇒ `details = {field: 'max_output_tokens', reason: 'context_window_missing'}` (no pass for "change only half");
+  - over the ceiling ⇒ `details = {field: 'max_output_tokens', max_allowed, context_window}`, and `message` names "the ceiling = 1/4 of context_window" and both numbers.
+  The 1/4 is **stricter than the engine's breaking point** (reason: 1/4 is a number an admin can compute in their head, they are not asked to look up the budget formula first); the engine-side one
+  stays as the absolute backstop ⇒ **belt and braces, nobody may take either apart**. When the field is not sent, the behaviour is byte-identical to before the change (neither key appears).
+  ⚠ **the 1/4 is both the manual-fill ceiling and the fallback value** (slice 1.5): the two numbers are the same `floor(context_window / 4)`
+  ⇒ the platform can never produce a value that its own validation would reject (a fallback-computed number stays legal when submitted back).
+  if the number is to change anywhere, **both places must change together** (the same `Math.floor`, the same window rule).
+- **POST create** (`POST /api/admin/llm/providers/:id/models`) accepts the same fields, and the 1/4 is judged with the **submitted** `context_window`;
+  when the field is not sent or sent as `null`, neither key is written into the gateway body.
+- **The front end does no local numeric validation** (otherwise it would be a second rule set that goes stale): the form only adds the hint "ceiling = 1/4 of the context window",
+  over-ceiling values are always rejected by the server and `error.message` is passed through verbatim (the `errText` convention in `stores/admin.ts`).
+  the "reset to 1/4 of the current window" button added by #314 does not break this rule either: it only applies `floor(window / 4)` to **fill the value into the input box**
+  (pressing the calculator on someone's behalf), it does not intercept, does not submit, does not judge any ceiling, and the filled-in number still goes through the server.
+- ⚠ **"left empty" does not mean the same thing in the create and the edit form** (added by #317; this is the precondition for understanding the "cannot be cleared" above):
+  in **create**, leaving it empty sends an **explicit `null`** (the `portal/frontend/src/views/AdminView.vue` line
+  `max_output_tokens: modelForm.max_output_tokens ? Number(...) : null`), while in **edit** (PATCH) leaving it empty sends
+  **that field omitted** (`...(modelEditForm.max_output_tokens ? { max_output_tokens: ... } : {})`,
+  i.e. PATCH's "leave untouched" semantics; the form offers no "clear" button at all). Consequence: on a real gateway `null` has ignore semantics (#314)
+  ⇒ **the admin never sees a "clear failed" error** (the edit form never sends `null`), he only sees "that number will not clear";
+  and in create, leaving it empty indeed does not write the key, so "creating a model with no budget configured" holds (the read side falls back to `floor(ctx/4)`).
+  **#314's resolution** (already done in this version): the gateway is untouched, upstream is not asked to add `max_tokens` to `CLEARABLE_LITELLM_PARAMS`; instead
+  ① the edit dialog gets a **"reset to 1/4 of the current window"** (fills the value as `floor(window / 4)`, the same algorithm as the portal read-side fallback;
+  **fill only, never auto-submit**, the user may keep editing and click save themselves); ② "**left empty = do not modify**" is written into that field's help text (the two forms'
+  asymmetry spelled out on one screen: create = the field is not written, edit = the field is omitted); ③ the word "clear" no longer appears in the forms (no illusion about what cannot be done).
+  zero server-side change (the reset is only a front-end filling action).
 
 **别名对照表：同一个东西在六层里有六个名字（#309 切片 1.5；runner 那一行是 #317 补的）**
 
