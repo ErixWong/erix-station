@@ -90,50 +90,50 @@ all land through M9; see [08](08-watch-and-review.md) §6).
 
 ---
 
-## 3. 第一版宏目录（**4 条**）
+## 3. First-version macro catalog (**4**)
 
-| # | 宏名 | 锚（作用域） | 事件 + 状态 | 动作 |
+| # | macro name | anchor (scope) | event + state | action |
 |---|---|---|---|---|
-| **M1** | `run-terminal-notify` | **会话** | E1 终态（边沿） | A5 站内通知（可选 A4 邮件） |
-| **M8** | `run-silence-alert` | **会话** | E1 `run.silent`（**状态**）+ 参数 `threshold` | A5 通知 + 停止链接 |
-| **M9** | `run-review` | **会话** | E1 终态（边沿） | 起审查 run（**读活目录** `~/projects/<项目名>` + 只读）→ 一句话回灌（v0.1.x 写的是「worktree + 只读」，**#690 起不再建快照/worktree** ⇒ [08](08-watch-and-review.md) §5.1） |
-| **M7** | `scheduled-task` | **用户** | E5 `tick(HH:MM)`（**状态**） | A3 起一个 run（宏会话复用） |
+| **M1** | `run-terminal-notify` | **session** | E1 terminal state (edge) | A5 in-site notification (optional A4 email) |
+| **M8** | `run-silence-alert` | **session** | E1 `run.silent` (**state**) + param `threshold` | A5 notification + stop link |
+| **M9** | `run-review` | **session** | E1 terminal state (edge) | start a review run (**read the live directory** `~/projects/<project-name>` + read-only) → one-line reply back (v0.1.x wrote "worktree + read-only", **#690 onward no longer builds a snapshot/worktree** ⇒ [08](08-watch-and-review.md) §5.1) |
+| **M7** | `scheduled-task` | **user** | E5 `tick(HH:MM)` (**state**) | A3 start a run (macro session reused) |
 
-⚠ **M9 是 2026-11-15 新增**（见 [08](08-watch-and-review.md) §9）：审查从「后续候选」升入第一版。
-理由：整个框架的重心在审查上；「自动值守」这个产品价值离开审查就不成立。
+⚠ **M9 was added on 2026-11-15** (see [08](08-watch-and-review.md) §9): review was promoted from "later candidate" into the first version.
+Reason: the center of gravity of the whole framework is on review; the product value of "automatic watch" does not hold without review.
 
-⚠ **作用域口径（与 [07](07-surfaces-and-panel.md) §2.2 一致，一处定稿）**：
+⚠ **Scope rule (consistent with [07](07-surfaces-and-panel.md) §2.2, finalized in one place)**:
 
-| scope | 宏 | 谁 assign | 为什么 |
+| scope | macro | who assigns | why |
 |---|---|---|---|
-| `session` | M1 / M8 / M9 | **用户在会话右上角「值守」** | 它盯的是「这个会话里的 run」，会话就是天然边界 |
-| `user` | M7 | **管理员在管理台指定给用户** | 定时任务不属于任何会话，它起自己的宏会话 |
+| `session` | M1 / M8 / M9 | **the user toggles "watch" at the top-right of the session** | what it watches is "the runs in this session"; the session is the natural boundary |
+| `user` | M7 | **an admin assigns it to a user in the admin console** | a scheduled task belongs to no session; it starts its own macro session |
 
-⚠ **「值守」不是新实体**：它就是「会话右上角勾的那几个 session-scope 订阅 + 一个 `until`」。
-勾了 M9 = 开了审查值守。详见 [08](08-watch-and-review.md) §2。
+⚠ **"Watch" is not a new entity**: it is just "the few session-scope subscriptions ticked at the top-right of the session + one `until`."
+Ticking M9 = turning on review watch. See [08](08-watch-and-review.md) §2 for details.
 
-**M1 + M8 合起来才是「run 的消息」的完整面**：M1 管「它结束了」（边沿），M8 管「它不说话了」（状态）。
-缺 M8 时，最长的那类故障恰好是唯一不会被通知的。理由见 §4.3。
+**M1 + M8 together are the complete face of "run's messages"**: M1 handles "it ended" (edge), M8 handles "it stopped talking" (state).
+Without M8, the longest kind of failure is exactly the only one that would never be notified. See §4.3 for the reason.
 
-**M7 就是最初那个问题**：「每天定时自动跑一个任务」——可行，前提是
-[06](06-execution-and-recovery.md) 那三件（`origin` 标记 / 确定性标题 / jitter 防 `capacity=2` 并发堆积）
-加上 §4.9 的宏会话复用。
+**M7 is exactly that original question**: "run a task automatically on a schedule every day" —— feasible, provided you add
+those three from [06](06-execution-and-recovery.md) (the `origin` marker / a deterministic title / jitter to keep `capacity=2` from piling up concurrently)
+plus the macro-session reuse of §4.9.
 
-⚠ **`capacity` 实际是 2，不是 1**（`runner/agentd.js:56` `ERIX_AGENTD_CAPACITY || 2`，`:418` 显式发送）
-**【实测】**。同一 cwd 可以并行两个 run ⇒ jitter 不能只防「同一分钟排队」，还要防「同一目录并发写」。
+⚠ **`capacity` is actually 2, not 1** (`runner/agentd.js:56` `ERIX_AGENTD_CAPACITY || 2`, `:418` sends it explicitly)
+**[measured]**. The same cwd can run two runs in parallel ⇒ jitter must guard not only against "queued in the same minute" but also against "concurrent writes in the same directory."
 
-### 3.1 挂账（⏸ 保留在文档里，第一版不配）
+### 3.1 Deferred (⏸ kept in the doc, not configured in the first version)
 
-| # | 宏名 | 挂账理由 |
+| # | macro name | why deferred |
 |---|---|---|
-| M2 | `done-but-not-committed` | 依赖 E2（决策者 2026-11-08 砍掉） |
-| M3 | `eod-git-sweep` | 依赖 E2 + E5 |
-| M4 | `port-drift-notify` | 依赖 E3 |
-| M5 | `port-pool-audit` | 依赖 E3 + E5 |
-| M6 | `daily-report` | 功能上被 M7 覆盖（M7 是它的通用形态）；差异见 §4.8 末 |
+| M2 | `done-but-not-committed` | depends on E2 (cut by the decision-maker on 2026-11-08) |
+| M3 | `eod-git-sweep` | depends on E2 + E5 |
+| M4 | `port-drift-notify` | depends on E3 |
+| M5 | `port-pool-audit` | depends on E3 + E5 |
+| M6 | `daily-report` | functionally covered by M7 (M7 is its general form); the difference is at the end of §4.8 |
 
-⚠ **M6 被 M7 吸收，不是被丢掉。** 日报 = 「定时任务 + 判据 + 平台落盘」的一个特例；
-第一版先做通用形态，日报作为**第一个任务模板**（不是一条独立宏）。
+⚠ **M6 is absorbed by M7, not dropped.** A daily report = a special case of "scheduled task + criteria + platform persistence";
+the first version builds the general form first, with the daily report as the **first task template** (not a standalone macro).
 
 ---
 
