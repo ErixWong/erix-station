@@ -573,17 +573,17 @@ When it is in effect the panel's state row says in plain words that the verdict 
 
 ---
 
-## 14. 落地切片（派工用）
+## 14. The landing slices (for dispatch)
 
-| 片 | 内容 | 完成判据 |
+| Slice | Content | Completion criterion |
 |---|---|---|
-| S1 | 迁移 `0051` + `portal/src/coach.js` 纯逻辑层（`shouldTick` / `effectiveIntervalMs` / `parseCoachVerdict` / `nextAction` / `formatNudge`）+ `coach-logic.test.js` | `node --test portal/test/coach-logic.test.js` rc=0；`docs/data/model.md` 登记新表 |
-| S2 | 循环 + 判定（`judge()` 可注入 + `COACH_JUDGE_STUB`）+ 单飞租约 + 失败退避 + `postMessage` 的 `synthetic` 选项 + `stopSession` 写 `user_stop` + 归档写 `archived` + §7 四处读侧修正 | `coach-loop` / `coach-side-effects` rc=0；`session-view` / `session-text` / `session-title` / `macro-review` 的**既有**用例全绿（读侧是共享路径，改了必须证明没动别人） |
-| S3 | HTTP 三个端点 + `getSession` DTO 的 `coach` 键 + `coach-routes` 测试 + `docs/api/portal.md` | `npm test` rc=0；`check:doc-impl` rc=0 |
-| S4 | `CoachSwitch.vue`（根节点 `<div>`，两颗 button，别动 `header > button` 序列）+ 两档轮询（chip armed 60s / 面板 15s）+ 会话级复位（照 `sessionCompaction` / `sessionFolds` 逐处对齐，不得串会话/串账号残留）+ i18n 成对 + 通知 titleKey + 前端 spec + §10.3 的 409 降级兜底 | `npm run check:frontend` rc=0；切会话后不残留上一个会话的 coach 态 |
-| S5 | 真机验收（§13.3 八步）+ 面板截图过 vision | 八步逐条留痕（issue 评论） |
+| S1 | Migration `0051` + the `portal/src/coach.js` pure-logic layer (`shouldTick` / `effectiveIntervalMs` / `parseCoachVerdict` / `nextAction` / `formatNudge`) + `coach-logic.test.js` | `node --test portal/test/coach-logic.test.js` rc=0; `docs/data/model.md` registers the new table |
+| S2 | Loop + verdict (`judge()` injectable + `COACH_JUDGE_STUB`) + single-flight lease + failure backoff + the `synthetic` option of `postMessage` + `stopSession` writes `user_stop` + archiving writes `archived` + the four read-side fixes in §7 | `coach-loop` / `coach-side-effects` rc=0; the **existing** cases of `session-view` / `session-text` / `session-title` / `macro-review` all green (the read side is a shared path; if you change it you must prove nobody else moved) |
+| S3 | The three HTTP endpoints + the `coach` key of the `getSession` DTO + the `coach-routes` test + `docs/api/portal.md` | `npm test` rc=0; `check:doc-impl` rc=0 |
+| S4 | `CoachSwitch.vue` (root node `<div>`, two buttons, do not touch the `header > button` sequence) + two polling tiers (chip armed 60s / panel 15s) + session-level reset (align at every point the way `sessionCompaction` / `sessionFolds` do; no cross-session / cross-account residue) + i18n in pairs + notification titleKey + the front-end spec + the 409 degrade fallback in §10.3 | `npm run check:frontend` rc=0; after switching sessions no residue of the previous session's coach state |
+| S5 | Real-deployment acceptance (the eight steps of §13.3) + the panel screenshot passes vision | the eight steps each leave a trace (an issue comment) |
 
-S1 → S2 → S3 串行；S4 依赖 S3 的 API 形状，但可与 S3 的测试并行写。
+S1 → S2 → S3 run serially; S4 depends on S3's API shape, but its tests may be written in parallel with S3.
 
 ---
 
