@@ -40,6 +40,7 @@ const WHITELIST = [
   'docs/design/mcp-integration.md',
   'docs/design/coach.md',
   'docs/design/admin-audit.md',
+  'docs/design/conversation-state.md',
   'docs/design/event-platform/04-scenarios.md',
   'docs/design/event-platform/05-first-macros.md',
   'docs/design/event-platform/06-execution-and-recovery.md',
@@ -228,6 +229,11 @@ const GREEN_FILES = {
         '# English\n\n> **Language:** English · [简体中文](admin-audit.zh.md)\n\nBody.\n',
   'docs/design/admin-audit.zh.md':
         '# 中文\n\n> **语言：** [English](admin-audit.md) · 简体中文\n\n正文。\n',
+  // docs(261213-07)：docs/design/conversation-state.md 语言对——切换行与互指
+  'docs/design/conversation-state.md':
+        '# English\n\n> **Language:** English · [简体中文](conversation-state.zh.md)\n\nBody.\n',
+  'docs/design/conversation-state.zh.md':
+        '# 中文\n\n> **语言：** [English](conversation-state.md) · 简体中文\n\n正文。\n',
 };
 
 /** @param {{ files?: Record<string, string> }} [spec] */

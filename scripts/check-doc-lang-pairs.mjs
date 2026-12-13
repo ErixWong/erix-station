@@ -46,6 +46,7 @@ const PAIR_WHITELIST = [
   'docs/design/mcp-integration.md',
   'docs/design/coach.md',
   'docs/design/admin-audit.md',
+  'docs/design/conversation-state.md',
   'docs/design/event-platform/04-scenarios.md',
   'docs/design/event-platform/05-first-macros.md',
   'docs/design/event-platform/06-execution-and-recovery.md',
