@@ -520,7 +520,7 @@ Consecutive skips with the same reason cannot be one row each (quiet hours can p
 | `skipped_reason` | plain language | rendering |
 |---|---|---|
 | `budget_exhausted` | `今日额度用完` (sample count 20/20) —— the zh UI label macro.skip.budget at zh-CN.ts:2374 | amber + "view quota" |
-| `quiet_hours` | `静默时段 (22:00–08:00)` —— the zh UI label macro.skip.quietHours at zh-CN.ts:2375 | grey |
+| `quiet_hours` | `静默时段（22:00–08:00）` —— the zh UI label macro.skip.quietHours at zh-CN.ts:2375 | grey |
 | `human_present` | `你刚发了消息，不插话` —— the zh UI label macro.skip.humanPresent at zh-CN.ts:2376 | grey |
 | `run_in_progress` | a run is running in the session | grey |
 | `deferred` | a run is running in the session, wait until it ends (once it is waited out, it is delivered) | grey |
