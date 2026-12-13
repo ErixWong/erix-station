@@ -39,55 +39,55 @@ the Docker `/containers/json`, and then ① it keeps that tick **in the process*
             pg_size_pretty((SELECT pg_total_relation_size('system_metrics')))"
   ```
 
-## 3. 怎么关（应急刹车）
+## 3. How to switch it off (the emergency brake)
 
-写库出问题（DB 快满 / 写放大 / 磁盘 IO 飙）或手工复测空闲负载基线（`docs/ops/db-idle-load.md`）时，
-一条 env 停掉，不用改代码发版：
+When writing to the database goes wrong (the DB is nearly full / write amplification / disk IO spiking), or when you re-measure the idle-load baseline by hand (`docs/ops/db-idle-load.md`),
+one env stops it — no code change, no release:
 
 ```yaml
 # deploy/docker-compose.yml → station-portal → environment
       SYSTEM_METRICS_ENABLED: "0"
 ```
 
-然后 **重建/重启 portal 容器**（`docker compose up -d --force-recreate station-portal`）——
-env 只在进程启动时读一次，改文件不重启是不生效的。
+Then **recreate / restart the portal container** (`docker compose up -d --force-recreate station-portal`) —
+the env is read once at process start, so editing the file without a restart does nothing.
 
-关掉之后会看到什么：
+What you will see after it is off:
 
-- 采样器**不建定时器**：一个字节都不写库，也不拖住关停。
-- `GET /api/admin/system/metrics` **仍然 200**，`latest: null`、`series` 是空点数组、`seriesError: null`。
-- 管理台「系统」页据此显示「**采样已关闭**」（不是错误页、不是 500）。⚠ 前端那一页是**下一单**（#650 本轮只交后端），
-  在此之前这个降级形状只在 API 响应里成立（`latest: null` 而不是 500）。
-- 保留期清理照旧在跑（见 §2）。
-- 恢复：把值改回 `1`（或删掉这一行，默认就是开）再重建容器。
+- The sampler **creates no timer**: it writes not a single byte to the database, and it does not hold up shutdown.
+- `GET /api/admin/system/metrics` **still answers 200**, with `latest: null`, `series` an empty array of points, and `seriesError: null`.
+- The admin console's "System" page therefore shows `采样已关闭` (the emitted zh label; the English label of the same key reads "Sampling is disabled (SYSTEM_METRICS_ENABLED=0): no new readings appear here.") — not an error page, not a 500. ⚠ that front-end page is **the next ticket** (#650 delivers only the backend this round),
+  so until then this degraded shape holds only in the API response (`latest: null` instead of a 500).
+- The retention cleanup keeps running as before (see §2).
+- To recover: set the value back to `1` (or delete that line, the default is on) and recreate the container.
 
-⚠ **这个开关只认严格的 `0` / `1`**。写成 `"false"` / `"no"` / `"0 "` 会 `console.warn` 一条然后
-**按默认（开）**处理——这是刻意的：应急刹车最怕「运维以为关了、实际没关」，所以拿拼写错误当开关是被禁止的。
-重启后请在 portal 日志里确认没有那条 warn，才算真的关掉了。
+⚠ **This switch only accepts a strict `0` / `1`**. Writing `"false"` / `"no"` / `"0 "` emits one `console.warn` and then
+**is treated as the default (on)** — deliberately: what an emergency brake fears most is "ops believe it is off while it never was", so treating a typo as a switch is forbidden.
+After the restart, confirm in the portal log that the warn is gone; only then is it really off.
 
-## 4. 读数口径：为什么卡片可能是 N 秒前的数
+## 4. How to read the numbers: why a card may be showing a value from N seconds ago
 
-同一个响应里有两个读数，来自**同一个采样器**，但取法不同：
+One response carries two readings that come from **the same sampler** but are taken differently:
 
-| 字段 | 来源 | 新鲜度 |
+| Field | Source | Freshness |
 |---|---|---|
-| `latest` | **进程内最新一拍**（内存副本，不回 DB） | 最多落后一个采样周期（默认 30s）；`sampled_at` 就是它的时刻 |
-| `series` | **DB 里已落库的行**，服务端按 `range` 分桶 | 落后一个采样周期 **+ 最多 5s 缓存**（`SERIES_CACHE_TTL_MS`，与前端 5s 轮询对齐） |
+| `latest` | **the newest tick held inside the process** (an in-memory copy, it does not go back to the DB) | at most one sampling period behind (default 30s); `sampled_at` is exactly its moment |
+| `series` | **rows already written in the DB**, bucketed server-side by `range` | one sampling period behind **+ up to 5s of cache** (`SERIES_CACHE_TTL_MS`, aligned with the front end's 5s polling) |
 
-- **卡片显示的是 `latest.sampled_at` 那一拍**，所以它天然是「N 秒前」而不是「此刻」——这是设计，不是 bug。
-  页面必须把 `sampled_at` 露出来（人看到「CPU 93%」的第一反应是「什么时候的」）。
-- `latest` 与 `series` 的最后一个点**可以不一致**（新拍已在内存但还没进 5s 缓存的分桶结果）。别拿它们做相等断言。
-- 卡片可能是 `null`：采样器没跑（§3）或还没第一拍。`latest` 里单个字段 `null` = **读不到**，
-  不是 0（`containers: null` = docker 不可达，不是「0 个容器」）。
-- `latest.diskUnreadable[]` 非空 = env 里配了但 `statfs` 失败的路径（带 `reason`）。它们**不落库**，
-  所以不会出现在历史曲线里；看到它就去看路径在容器内到底存不存在。
-- `containers.drift`（`onlyDb` / `onlyDocker` / `count`）是「DB 台账 ↔ Docker 实况」的对账，
-  `count > 0` 时先去看 FDE 生命周期，不要去怀疑采样器。
-- 图上的点是分桶值：`cpuAvg`/`cpuMax` 是桶内平均与峰值，`samples` 是这个桶聚合了几行原始点。
-  只有 1 个点的桶要在页面上说清粒度，否则「30 天里 CPU 峰值 99%」会被当成连续高负载。
-  #814 新增的 `memAvailable` / `memCached` / `swapUsed` / `load1` **同样是桶内平均**；磁盘曲线按
-  「桶 × 设备」聚合（一块盘一条线，同一窗口同一桶宽），而 `latest.diskUnreadable[]` 那些路径**不落库**，
-  所以它们**永远不出现在曲线里**——只在卡片那一格露面（一行读不到字节数的盘画进历史图只会是一条贴底的假线）。
+- **The card shows the tick named by `latest.sampled_at`**, so it is naturally "N seconds ago" rather than "this instant" — that is the design, not a bug.
+  The page has to surface `sampled_at` (a person's first reaction to "CPU 93%" is "as of when?").
+- The last point of `latest` and the last point of `series` **may differ** (a new tick is already in memory but has not reached the bucketed result behind the 5s cache). Do not build equality assertions on them.
+- A card may be `null`: the sampler is not running (§3), or the first tick has not happened yet. A single field being `null` inside `latest` = **unreadable**,
+  not 0 (`containers: null` = docker is unreachable, not "0 containers").
+- A non-empty `latest.diskUnreadable[]` = paths configured in env whose `statfs` failed (each with a `reason`). They **are not written to the database**,
+  so they never show up in the history chart; when you see one, go check whether that path actually exists inside the container.
+- `containers.drift` (`onlyDb` / `onlyDocker` / `count`) is the reconciliation of "the DB ledger ↔ the Docker reality";
+  when `count > 0`, look at the FDE lifecycle first and do not start by doubting the sampler.
+- The points on the chart are bucketed values: `cpuAvg`/`cpuMax` are the within-bucket average and peak, `samples` is how many raw rows that bucket aggregated.
+  A bucket holding a single point has to state its granularity on the page, otherwise "a CPU peak of 99% somewhere in 30 days" reads as continuous high load.
+  The `memAvailable` / `memCached` / `swapUsed` / `load1` added by #814 are **likewise within-bucket averages**; the disk curves aggregate by
+  "bucket × device" (one line per disk, the same window and the same bucket width), while those `latest.diskUnreadable[]` paths **are not written to the database**,
+  so they **never appear in the chart** — they only show up in that one card slot (drawing a disk whose byte counts cannot be read into the history chart would only add a fake line pinned to the bottom).
 
 ## 5. 加一块盘要改哪里（两步，**同一次改动**）
 
