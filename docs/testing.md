@@ -447,7 +447,7 @@ Verdict: exit code 0 under `ON_ERROR_STOP=1`, and no `ERROR`. This is the reprod
 
 #### 2.2.3 Fake FDE container (whoami dummy container + hand-written port_allocations)
 
-> Integration tests don't actually run the FDE image (that belongs to e2e/real-machine). Use a `traefik/whoami -port <p>` dummy container to stand in as the "dev server", then **hand-write `fde_networks` / `port_allocations` / `route_outbox` rows into the temporary DB**, so the reconciler can publish routes and the forwardAuth/isolation tests can hit them. `traefik/whoami` supports `-port` to set the listening port (measured on this machine via `--help`), and can listen directly on 4000 to align with the grammar port.
+> Integration tests don't actually run the FDE image (that belongs to e2e/real-machine). Use a `traefik/whoami -port <p>` dummy container to stand in as the "dev server", then **hand-write `fde_networks` / `port_allocations` / `route_outbox` rows into the temporary DB**, so the reconciler can publish routes and the forwardAuth/isolation tests can hit them. `traefik/whoami` supports `-port` to set the listening port ([measured] on this machine via `--help`), and can listen directly on 4000 to align with the grammar port.
 >
 > **This section starts two `/29` + two whoami (`-a`/`-b`)**: they serve both N1–N3/N6 (single FDE) and P2's N4 (FDE A → FDE B cross-bridge reject). All the variables below are reused in §3.1.
 
@@ -519,14 +519,14 @@ mask was historically written as "`R_OK` is required too", so such sources were 
 (not a real blockage: the same known path was still readable at that moment). The one that relaxed the mask (ancestors require only `X_OK`, `R_OK` is required only for the leaf) was PR #567.
 ⚠ "Tightening it back while you're at it" looks more like defense, but in fact it puts that false red back into the repo: the cases pinning it are
 `test/integration-e2e-preflight.test.js`'s `#575① A1` (ancestor `0o111`) / `A2` (ancestor `0o311`); both cells carry a real `chmod` fixture and an
-`fsImpl`-injected twin (on a root machine, when the real-`chmod` half of a cell is unreachable the twin takes over; whether it skips is decided by measurement, same caliber as the #570 writing in §2.2).
+`fsImpl`-injected twin (on a root machine, when the real-`chmod` half of a cell is unreachable the twin takes over; whether it skips is decided by a [measured] result, same caliber as the #570 writing in §2.2).
 
 **Host all-green ≠ the container can write in**: pre-flight is an observation from the **host user**'s perspective, while the container-side materializer uses **a different UID/GID** (the in-container user
-and the host user have different ids; measured, a mixed scene appears in the same directory — "the directory is owned by the container user, the file is owned by root") ⇒ a host-side `present`
+and the host user have different ids; [measured], a mixed scene appears in the same directory — "the directory is owned by the container user, the file is owned by root") ⇒ a host-side `present`
 all-green cannot imply "that user inside the container can write into that directory". This one must not rely on inference — it needs a real-machine verdict:
 `portal/integration/fde-userspace-write.mjs` (uses `docker exec --user <real in-container uid:gid>` to write a probe into that user's own directory,
 reads it back with the same uid and compares, then takes a **uid that is not the owner of the directory** to run a reverse leg confirming "when it can't be written, it really does fail"), and the test face
-`test/integration-fde-userspace-write.test.js` (first measures whether docker/the container exists, then decides to run or skip; you may not pass an injected version off as the real-machine version).
+`test/integration-fde-userspace-write.test.js` (first [measured] whether docker/the container exists, then decides to run or skip; you may not pass an injected version off as the real-machine version).
 
 #### 2.2.6 Phase sub-test granularity for isolation e2e (#227.4)
 
@@ -548,7 +548,7 @@ to a phase name.
   throw fatal` re-throws the failure to the original `catch` (the suites with a log dump rely on it to preserve the original behavior).
 - **Structural gate (judges only shape, not semantics)**: `portal/integration/isolation-negative.mjs` reads the five sources and asserts
   that the number of occurrences of `t.test(` + `phase:` is **≥3** (first drop whole lines starting with `//`, `*`, `/*`; template strings and multi-line calls both count),
-  the top-level test count is **exactly 1**, covering `test`/`it` (measured `it === test`) × bare call / `.only|skip|todo(` /
+  the top-level test count is **exactly 1**, covering `test`/`it` ([measured] `it === test`) × bare call / `.only|skip|todo(` /
   `['only'|'skip'|'todo'](` — six forms (R3 adds computed properties, R4 adds `it` and `todo`; capped here; any later registration form is
   handled as "recorded on file", and the gate is no longer widened). **This gate deliberately does text-shape only**: it guarantees that "someone merging phases back into one monolithic `test()` will
   be caught"; it does not guarantee AST-level rigor (inline comments, block comments not laid out with `*`, and code-like text inside template strings may all be miscounted);
@@ -576,16 +576,16 @@ to a phase name.
 | N2 | FDE → host `:8080`/`:4000` (portal / LLM data-plane loopback) rejected | `docker run --rm --network $FA_NET $CURL_IMAGE -s -m 3 http://$FA_GW:8080/` | connection timeout/refused (no HTTP response) | rejected (curl non-0, `Connection refused` or timeout) |
 | N3 | FDE → host publish `gitea:3000`/`mssql:1433`/`portainer:9000` rejected | `docker run --rm --network $FA_NET $CURL_IMAGE -s -m 3 http://$FA_GW:3000/` (1433/9000 same method) | timeout/refused | **all three ports rejected** (any reachable port = firewall rule not in effect, blocking failure) |
 | N4 | FDE A → FDE B any port rejected (direct cross-bridge; **P2 multi-FDE acceptance**) | `docker run --rm --network $FA_NET $CURL_IMAGE -s -m 3 http://$FB_IP:4000/` | timeout/blocked (DOCKER-ISOLATION) | rejected (maps to topology §7「FDE A → FDE B 禁止」 (forbidden)) |
-| N5 | FDE → internet HTTPS per egress policy | measured on the target environment (the egress policy is not implemented on this dev machine → not tested locally, see §5) | per the security team's policy (issue #3) | measured on the target environment |
+| N5 | FDE → internet HTTPS per egress policy | [measured] on the target environment (the egress policy is not implemented on this dev machine → not tested locally, see §5) | per the security team's policy (issue #3) | [measured] on the target environment |
 | N6 | FDE → DNS reachable (netns `127.0.0.11`) | `docker run --rm --network $FA_NET $ALPINE_IMAGE nslookup github.com 127.0.0.11` or `getent hosts` | resolution succeeds | reachable (default embedded DNS) |
 
 > Key implementation constraints (encoded as assertions, not just manual verification):
-> - **N3 must cover all three host services** (`gitea:3000`/`mssql:1433`/`portainer:9000`) — this is a measured counter-example to topology §6.1「所有方案共同缺口」(a gap common to all designs); missing any one is a false pass.
+> - **N3 must cover all three host services** (`gitea:3000`/`mssql:1433`/`portainer:9000`) — this is a [measured] counter-example to topology §6.1「所有方案共同缺口」(a gap common to all designs); missing any one is a false pass.
 > - **Source-rule derivation is the single source of truth** (topology §5.1): assert 「allow/deny rules come from the **exact `subnet`** values (`/29`/`/28`) of entries in `fde_networks` with `state ∈ {allocated,active}`, not from the `/16` aggregate pool」. Test: when `fde_networks` contains only `10.200.1.0/29`, `10.200.1.8` (same /16, different /29) accessing the internal API must be rejected by `ipAllowList` (Traefik 403).
 > - **N2's `:8080` is a "loopback publish"**: portal publishes only `127.0.0.1:8080`, and an FDE reaching the gateway IP hits the host's non-loopback address, so it should never match the publish anyway; the firewall's fallback DROP catches the residual paths. Both layers together make this hold (topology §6.1 layering).
 > - **Firewall fail-closed** (deploy §4.4 ④): when rules are missing or validation fails, append a fallback DROP (`10.200.0.0/16`, `10.201.0.0/16` tightened to host-local ports and DNAT, except 443); assert 「after clearing `STATION-INPUT`/`STATION-DOCKER-USER`, N2/N3 are still rejected」.
 
-**Fake-container / fake-network preparation** (reuses §2.2.3): N1–N3/N6 need one `/29` + one whoami fake container; **N4 needs two `/29` + two whoami** (P2 multi-FDE acceptance; §2.2.3 already creates `-a`/`-b` together); N3's host services really exist on this dev machine (§1.3), but **measured on the target environment** still requires re-running on the target machine per topology §6.1.
+**Fake-container / fake-network preparation** (reuses §2.2.3): N1–N3/N6 need one `/29` + one whoami fake container; **N4 needs two `/29` + two whoami** (P2 multi-FDE acceptance; §2.2.3 already creates `-a`/`-b` together); N3's host services really exist on this dev machine (§1.3), but **[measured] on the target environment** still requires re-running on the target machine per topology §6.1.
 
 ### 3.2 Authentication and edge authorization (guards invariant 2; contract = portal §2.5/§2.7/§2.8 + topology §5.2)
 
