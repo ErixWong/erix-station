@@ -388,8 +388,8 @@ a structured channel between agents does not need to be newly built —— in-ho
 
 - has a key (an idempotence coordinate, a form that can arrange a timeline)
 - has the six methods `write/read/list/complete/revoke/purge`, and the factory validates fail-closed at creation
-- **already measured**: "a note written by an agent returns to the model input through the semantic section" (§8.67 clip E; along the way it caught that the probe cannot take the second sentence of the body,
-  only the crib line —— this is the measured boundary of the chain "one agent's judgement entering another agent's input")
+- **[measured]**: "a note written by an agent returns to the model input through the semantic section" (§8.67 clip E; along the way it caught that the probe cannot take the second sentence of the body,
+  only the crib line —— this is the **[measured]** boundary of the chain "one agent's judgement entering another agent's input")
 
 ⚠ **A gap that must be solved together**: the scope of notes is `sessionId`, while objects like "celebrity / issue / branch" **span sessions**.
 ⇒ "where to put a cross-session machine file" is not a detail to be spoken of later; **it is a hard precondition of agent-as-source**.

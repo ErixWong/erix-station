@@ -147,7 +147,7 @@ The dependency direction is therefore one-way: **this platform → station, neve
    This is the same kind of mistake as D8 (front-loading worktree complexity, then removing the whole block), #247, §8.85 (deliberately not passing the three new engine leaves).
 2. **The cost of extraction is not in the files, it is in the contract.** In `internal.js` the general shapes and the engine shapes are **interwoven in the same export list**;
    `/api/internal/*` **carries no version marker at all** (zero grep hits this round). ⇒ Split it now and a broken contract would not ring, it would only fail silently.
-3. **The release tax would triple.** Today one release: bump six files → main CI → tag → pull three images (GHCR was measured as hit-or-miss,
+3. **The release tax would triple.** Today one release: bump six files → main CI → tag → pull three images (GHCR **[measured]** hit-or-miss,
    the fde image at 422MB with a single layer at 0 B/s is the norm) → pin three lines → `docker rm -f` on five machines to rebuild. Three artefacts = three version lines, three digest pins.
 
 **The licence for extracting (falsifiable)**:
@@ -298,7 +298,7 @@ And the one that truly is **not silent** (`expired`, a hard browser warning) is,
 |---|---|---|
 | post a sentence into a session / start a run | `postMessage` + `drainQueuedInputs` | CAS claim `pending→delivering` + **re-claim after expiry** + container-liveness gate + the blocking reason |
 | steer / stop | `steer_arm` + `onRound` abort | stop only after the current round finishes; adds no new run state |
-| write a note | the six notes methods | **measured: “a note written by the agent goes back into the model input”** |
+| write a note | the six notes methods | **[measured] “a note written by the agent goes back into the model input”** |
 | start / stop / rebuild a container | `provisioner.js` | 409 idempotence and the adopt branch already exist |
 | write a file (inside the jail) | the file tools (5) | the boundary predicate is an intersection, not a replacement |
 | change routes / swap certificates | `routes.js` / `tls-cert.js` | already carries auditing and rollback |
