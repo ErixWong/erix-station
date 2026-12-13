@@ -141,11 +141,16 @@ test('#288③ 三处白名单/监听集合都含该事件（只加一边就是�
 
 test('#288③ 文档与实现同源：§5.3 类型清单与 §4.4a 白名单都列了该事件', () => {
   const doc = read('docs/api/portal.md');
-  const section53 = doc.slice(doc.indexOf('### 5.3 事件信封完整类型清单'), doc.indexOf('## 6. 错误语义专题'));
+  const zh = read('docs/api/portal.zh.md');
+  const cut = (t, a, b) => t.slice(t.search(a), t.search(b));
+  const section53 = cut(doc, /^### 5\.3 /m, /^## 6\. /m);
+  const section53zh = cut(zh, /^### 5\.3 /m, /^## 6\. /m);
   assert.match(section53, new RegExp(`\\| 15 \\| \`${EVENT_TYPE}\``), '§5.3 类型清单必须有第 15 行');
   assert.match(section53, /requires_host_decision/, '§5.3 必须写下宿主侧字段名（前端/联调按它对齐）');
   assert.match(section53, /engine_run_id/,
     '§5.3 必须点明 engine_run_id 与信封 run_id 的区别（否则下一个读者会当它们是同一个 run id）');
+  assert.match(section53zh, /### 5\.3 \u4e8b\u4ef6\u4fe1\u5c01\u5b8c\u6574\u7c7b\u578b\u6e05\u5355/, '中文镜像的 §5.3 标题必须还是原语');
+  assert.match(section53zh, new RegExp(`\\| 15 \\| \`${EVENT_TYPE}\``), '中文镜像必须仍列第 15 类（主钉改英文后，中文原语钉在这里）');
   const section44a = doc.slice(doc.indexOf('### 4.4a '), doc.indexOf('### 4.5 '));
   assert.match(section44a, new RegExp(`\`?${EVENT_TYPE}\`?`), '§4.4a 可回放白名单必须列出该事件');
 });
