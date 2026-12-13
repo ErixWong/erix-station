@@ -6378,25 +6378,25 @@ Kept connected permanently; on a drop it reconnects with exponential backoff (1s
 | `revoke` | `{reason}` | token revoked / container decommissioned | stop claiming new tasks; runs in flight continue to their terminal state, then exit |
 | `ping` | `{ts}` | 15s keep-alive | update the "downlink health" marker; consecutive misses trigger a reconnect |
 
-### 9.13 错误码与重试策略（internal 通道）
+### 9.13 Error codes and retry policy (the internal channel)
 
-错误信封沿用 §1.1；下表为本通道特有 code（runner §4.5）：
+The error envelope follows §1.1; the table below lists the codes specific to this channel (runner §4.5):
 
-| HTTP | code | 含义 | agentd 处理 |
+| HTTP | code | Meaning | agentd handling |
 |---|---|---|---|
-| 400 | `validation_failed` | 载荷不合法（与 §1.2 公开端点**统一 400**，非 422） | **不重试**，记错误日志（视为 bug） |
-| 401 | `token_invalid` / `token_revoked` | token 错 / 吊销 | 停领新任务；`token_revoked` 时按 `revoke` 流程退出 |
-| 403 | `run_ownership_mismatch` | run 不属本容器 | 记日志告警（视为 bug/攻击），**不重试** |
-| 404 | `run_not_found` | run 不存在（已清理） | 停止相关上报，收敛本地状态 |
-| 409 | `run_terminal` | 向终态 run 写事件 / state / 审批（**checkpoint 已退役，#640**）；或不同载荷重复终态 | 幂等命中：**视为成功**（`stored` 语义），不再重试；不同载荷重复终态**不重试**（首次结果为准） |
-| 409 | `lease_lost` | `X-Claim-Token` 失效（run 已被 re-claim）；心跳 U4 则以 run 级 `lease: lease_lost` 表达（非 HTTP 错误，§9.5） | 本地 abort 该 run 的 worker（若还在跑），丢弃缓冲与 spool |
-| ~~409~~ | ~~`checkpoint_stale`~~ | **已退役（#640）**：checkpoint 的 `revision` CAS 随 run snapshot 一起删除，现役代码不再返回它 | 仅历史客户端可能见到，视为「本快照已过期」，**不重试**（以最新为准） |
-| 409 | `invalid_transition` | 非法状态转换（§9.6 转换表之外） | 视为 bug，**不重试** |
-| 409 | `round_conflict` | transcript 同 round 不同 body / 不同 dedupKey（§9.7 U5） | 视为 bug，**不重试** |
-| 429 | `rate_limited` | portal 自我保护 | 遵循 `Retry-After` 退避 |
-| 5xx（含 503）/ 网络错误 | — | portal/DB 抖动 | **无限指数退避重试**（1s→2s→5s→10s→30s 封顶，抖动 ±20%）；事件缓冲走背压与 spool（runner §7.4） |
+| 400 | `validation_failed` | the payload is invalid (**unified to 400** with the §1.2 public endpoints, not 422) | **never retry**, log an error (treated as a bug) |
+| 401 | `token_invalid` / `token_revoked` | token wrong / revoked | stop claiming new tasks; on `token_revoked`, exit via the `revoke` flow |
+| 403 | `run_ownership_mismatch` | the run does not belong to this container | log an alert (treated as bug/attack), **never retry** |
+| 404 | `run_not_found` | the run does not exist (already cleaned up) | stop the related reporting and converge the local state |
+| 409 | `run_terminal` | writing events / state / approvals to a terminal run (**checkpoint retired, #640**); or a repeated terminal state with a different payload | idempotent hit: **treated as success** (the `stored` semantics), no further retry; a repeated terminal state with a different payload **never retries** (the first result stands) |
+| 409 | `lease_lost` | `X-Claim-Token` invalid (the run has already been re-claimed); heartbeat U4 instead expresses it at run level as `lease: lease_lost` (not an HTTP error, §9.5) | abort that run's worker locally (if still running) and drop the buffer and the spool |
+| ~~409~~ | ~~`checkpoint_stale`~~ | **retired (#640)**: checkpoint's `revision` CAS was deleted together with the run snapshot, current code no longer returns it | only historical clients may still see it, treated as "this snapshot has expired", **never retry** (the newest prevails) |
+| 409 | `invalid_transition` | an illegal state transition (outside the §9.6 transition table) | treated as a bug, **never retry** |
+| 409 | `round_conflict` | transcript: same round with a different body / a different dedupKey (§9.7 U5) | treated as a bug, **never retry** |
+| 429 | `rate_limited` | portal self-protection | follow the `Retry-After` backoff |
+| 5xx (including 503) / network errors | — | portal/DB flakiness | **unlimited exponential backoff retry** (1s→2s→5s→10s→30s capped, jitter ±20%); the event buffer goes through backpressure and the spool (runner §7.4) |
 
-> ✅ 已统一：internal 通道的 `validation_failed` **与公开端点一致为 `400`**（原 422 已作废）；runner §4.5 也已同步为 400。
+> ✅ Unified: on the internal channel, `validation_failed` **is `400`, consistent with the public endpoints** (the former 422 is void); runner §4.5 has also been synced to 400.
 
 ## 10. Admin Git credential endpoints
 
