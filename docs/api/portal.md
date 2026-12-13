@@ -2222,21 +2222,21 @@ Called on demand (when the user presses the button) **once** against an OpenAI-c
   no longer "two paths each writing it once, with a lock that reads the other file's source to warn the counterpart". `portal/test/session-ai-title.test.js` was therefore re-pinned
   in two directions: the value is still 512 (#315's conclusion unchanged) + **`runner/lib/session-title.js` must not exist** (existing = the duplication revived).
 - **Persistence**: the response is sanitised through `sanitizeTitle` (strip quotes / take the first line / truncate to 30 characters), then `title` + `title_source='manual'` + `updated_at` are written; one `session_updated` is pushed (same as #88/#107, not stored in `run_events`).
-- **「例外」已消失（#322，2026-10-20）**：本端点过去被记成「portal 不持 LLM 客户端」这条原则的**例外**（用户拍板于
-  2026-10-01，#114，仅限本端点）。两件事让它不再是例外：① **那条原则的出处本来就是我记错的**（#88 原文是「只动 portal +
-  前端展示；runner/agentd 零改动（标题是 portal 会话元数据，不是引擎事务）」，方向相反）；② **#322 把标题统一到 portal 侧**
-  ⇒ portal 是标题的**唯一实现点**，不存在「破例」。现在的分层：`sessions.js` / `session-title.js` = 会话业务，
-  **`title-llm.js` = 标题业务**（prompt / 输入截断 / provider 解析 / 降级），**`llm-chat.js` = 对话调用面唯一出口**，
-  `llm.js` = 网关管理面（不发对话）。**「自动改名」也在这里**：run 终态后由 portal 用会话最后一段助手文本生成，
-  不经容器（§9.6 `title` 字段）。
-- ⚠ **接线的硬要求（#322 真机取证；v0.1.20 曾因此静默降级整整一个版本）**：自动改名跑在 `internal.js` 的终态链里，
-  那里没有现成的 config ⇒ **`http.js` 必须把 `ctx.config` 交给 `setRunState`，`finishRun` 再透传给 `scheduleAutoTitle`**。
-  少任何一跳 ⇒ `title-llm.js` 退回默认网关 `http://127.0.0.1:4100`，而**该地址在 portal 容器内是 ECONNREFUSED**
-  （数据面在容器内只能走 `LLM_GATEWAY_ADMIN_URL=http://station-litellm:4000`）⇒ **门槛命中后的每一次生成都静默失败**，退到「首条用户消息截断」，
-  而界面**看不出异常**（标题照样会变，只是不是模型起的）。⚠ **别与另一条独立的静默路径混淆**：防抖门槛未命中时
-  （已有标题且 `auto_title_seq IS NULL` ⇒ 需 ≥3 轮新 user 消息）整段直接 return，**连 warn 都不发**——
-  「标题是首条消息」不等于接线坏了，两者靠日志区分（有 warn = 接线/网关，无日志 = 门槛没命中）。
-- **key 纪律**：LiteLLM virtual key 只进 `Authorization` 头，**绝不进日志/错误信息/响应**（上游回显的 key 亦被脱敏）。
+- **The "exception" has disappeared (#322, 2026-10-20)**: this endpoint used to be recorded as an **exception** to the principle "portal holds no LLM client" (decided by the user on
+  2026-10-01, #114, this endpoint only). Two things made it stop being an exception: ① **the origin of that principle was something I had misremembered** (#88's original wording was
+  "only change portal + the frontend display; runner/agentd zero changes (the title is portal session metadata, not an engine transaction)", the opposite direction); ② **#322 unified titles onto the portal side**
+  ⇒ portal is the **only implementation point** for titles, so there is no "breaking the rule". The layering now: `sessions.js` / `session-title.js` = session business,
+  **`title-llm.js` = title business** (prompt / input truncation / provider resolution / degradation), **`llm-chat.js` = the sole exit of the chat-call surface**,
+  `llm.js` = the gateway management surface (sends no chat). **"Auto rename" lives here too**: after a run reaches a terminal state, portal generates the title from the session's last stretch of assistant text,
+  not through the container (§9.6 `title` field).
+- ⚠ **A hard requirement of the wiring (#322 real-machine forensics; v0.1.20 silently degraded for a whole release because of this)**: auto rename runs inside `internal.js`'s terminal-state chain,
+  where there is no ready-made config ⇒ **`http.js` must hand `ctx.config` to `setRunState`, and `finishRun` must pass it on to `scheduleAutoTitle`**.
+  Missing any hop ⇒ `title-llm.js` falls back to the default gateway `http://127.0.0.1:4100`, and **that address is ECONNREFUSED inside the portal container**
+  (inside the container the data plane can only go through `LLM_GATEWAY_ADMIN_URL=http://station-litellm:4000`) ⇒ **every generation after the threshold is hit fails silently**, falling back to "truncate the first user message",
+  while the UI **shows nothing abnormal** (the title still changes, it just was not named by the model). ⚠ **Do not confuse this with another independent silent path**: when the debounce threshold is not hit
+  (a title already exists and `auto_title_seq IS NULL` ⇒ ≥3 new user turns are needed) the whole block returns directly, **it does not even emit a warn** ——
+  "the title is the first message" does not mean the wiring is broken; the two are told apart by the logs (a warn = wiring/gateway, no log = the threshold was not hit).
+- **Key discipline**: the LiteLLM virtual key goes only into the `Authorization` header, and **never into logs / error messages / responses** (a key echoed back by the upstream is redacted as well).
 
 请求体：无（空 JSON `{}`）。
 
