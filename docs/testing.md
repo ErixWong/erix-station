@@ -587,46 +587,46 @@ to a phase name.
 
 **Fake-container / fake-network preparation** (reuses §2.2.3): N1–N3/N6 need one `/29` + one whoami fake container; **N4 needs two `/29` + two whoami** (P2 multi-FDE acceptance; §2.2.3 already creates `-a`/`-b` together); N3's host services really exist on this dev machine (§1.3), but **measured on the target environment** still requires re-running on the target machine per topology §6.1.
 
-### 3.2 认证与边缘授权（守不变式 2；契约 = portal §2.5/§2.7/§2.8 + topology §5.2）
+### 3.2 Authentication and edge authorization (guards invariant 2; contract = portal §2.5/§2.7/§2.8 + topology §5.2)
 
-> ⚠️ **P1 范围**：预览路由（`*.fde.<base>` forwardAuth + preview ticket/cookie）归 **P2**（deploy §7.2「P1 完全不部署预览路由」）。因此 §3.2 的预览 ticket 用例为 **P2 验收**；P1 的认证验收只含「portal 自身 session cookie」+「internal API token」+「forwardAuth 不泄露 cookie 的结构性断言（若 P1 写了 fde-auth 中间件但无预览路由，则以『未部署预览路由 = fail-closed』为 P1 断言）」。
+> ⚠️ **P1 scope**: preview routing (`*.fde.<base>` forwardAuth + preview ticket/cookie) belongs to **P2** (deploy §7.2 — P1 does not deploy preview routing at all). Therefore §3.2's preview-ticket cases are **P2 acceptance**; P1's authentication acceptance covers only "portal's own session cookie" + "internal API token" + "the structural assertion that forwardAuth does not leak the cookie (if P1 wrote the fde-auth middleware but has no preview routing, then the P1 assertion is 'preview routing not deployed = fail-closed')".
 
-**A. portal session cookie（P1）**
+**A. portal session cookie (P1)**
 
-| 用例 | 命令 | 期望 | 判定 |
+| Case | Command | Expected | Pass criteria |
 |---|---|---|---|
-| A1 未认证访问门户 API → 401 | `curl -s -o /dev/null -w '%{http_code}' https://station.<base>/api/me`（或 dev `http://station.localhost:8090/api/me`） | `401` + `{"error":{"code":"unauthorized"}}` | HTTP 401，code=`unauthorized` |
-| A2 session cookie host-only（无 `Domain`，`__Host-` 前缀） | 登录后检查 `Set-Cookie`：`curl -sv -X POST .../login/totp ... 2>&1 | grep -i set-cookie` | 生产 `__Host-fde_session=...; Secure; HttpOnly; SameSite=Lax; Path=/`，**无 `Domain=`**；`HttpOnly` 防 XSS | cookie 属性逐项匹配（portal §2.5） |
-| A3 预览域收不到 portal cookie | 断言 `Set-Cookie` 无 `Domain`（A2 即覆盖）；对 `*.fde.<base>` 的请求不带 `__Host-fde_session` | 浏览器请求预览域时 `Cookie` 头不含 `__Host-fde_session` | 抓包/playwright network 断言（P2） |
+| A1 unauthenticated access to the portal API → 401 | `curl -s -o /dev/null -w '%{http_code}' https://station.<base>/api/me` (or dev `http://station.localhost:8090/api/me`) | `401` + `{"error":{"code":"unauthorized"}}` | HTTP 401, code=`unauthorized` |
+| A2 session cookie host-only (no `Domain`, `__Host-` prefix) | after login check `Set-Cookie`: `curl -sv -X POST .../login/totp ... 2>&1 | grep -i set-cookie` | production `__Host-fde_session=...; Secure; HttpOnly; SameSite=Lax; Path=/`, **no `Domain=`**; `HttpOnly` guards against XSS | cookie attributes match item by item (portal §2.5) |
+| A3 the preview domain cannot receive the portal cookie | assert `Set-Cookie` has no `Domain` (A2 already covers it); requests to `*.fde.<base>` carry no `__Host-fde_session` | when the browser requests the preview domain, the `Cookie` header does not contain `__Host-fde_session` | packet capture / playwright network assertion (P2) |
 
-**B. forwardAuth / preview ticket（P2 验收；契约 = portal §2.7/§2.8）**
+**B. forwardAuth / preview ticket (P2 acceptance; contract = portal §2.7/§2.8)**
 
-> 每条都要能回答「返回什么码」+「**不泄露 portal session cookie**」。用 whoami 假容器当上游（回显请求头），断言上游**收不到**任何 cookie。
+> Each case must answer "what code is returned" + "**does not leak the portal session cookie**". Use a whoami fake container as the upstream (echoing request headers), and assert the upstream receives **no** cookie.
 
-| 用例 | 动作 | 期望返回码 + code | 判定 |
+| Case | Action | Expected return code + code | Pass criteria |
 |---|---|---|---|
-| B1 未认证访问任意 `*.fde.<base>` | `curl -s -o /dev/null -w '%{http_code}' https://alice-p-4000.fde.<base>/` | `403`（`preview_ticket_required`；无 ticket 无预览 cookie）| 403，且**响应/上游不含 `__Host-fde_session`** |
-| B2 hostname 无对应 allocation | 访问 `https://nope-p-4000.fde.<base>/` | `404`（`not_found`） | 404（「路由表里没有 = 不可达」；dev 实机下为带 #57 可操作提示的正文） |
-| B3 ticket 过期 / 不存在 / 格式非法 | `?preview_ticket=<过期/假>` | `401`（`preview_ticket_expired`/`preview_ticket_invalid`） | 401 |
-| B4 ticket 已用（重放） | 同一 ticket 第二次 | `403`（`preview_ticket_used`） | 403，重放防护 |
-| B5 ticket 已撤销 | `revoked_at` 置位后再用 | `403`（`preview_ticket_revoked`） | 403 |
-| B6 ticket allocation 不匹配 | 用 A 的 ticket 访问 B 的 hostname | `403`（`preview_ticket_mismatch`） | 403 |
-| B7 allocation 已释放 | 释放 allocation 后访问 | `403`（`allocation_released`，portal §2.7 第 2 步） | 403 |
-| B7b 同名 released 历史行遮蔽活行（#275） | 管理台把预览块搬出去再**搬回曾用号段**（如 `22000→22030→22000`，造成同 hostname 的活行 + released 行共存），再点「Open preview」 | **放行**（无凭证时 `403 preview_ticket_required`；带票则 `302`/`200`）——**不是** `allocation_released` | 签票仍 201；审计 `grant_kind` 不为 `NULL`（ticket 分支真的走到了）；`SELECT state,count(*) FROM port_allocations WHERE hostname='<预览 host>' GROUP BY 1` 能同时看到活行与 released 行 |
-| B8 forwardAuth 故障 → deny-all | 停 portal（或 forwardAuth 地址改到不可达）后访问预览 | Traefik **拒**（典型 503），**请求不到达上游** | 上游 whoami 无访问记录（access log 不增加）+ 客户端非 200-from-upstream |
-| B9 不泄露 portal session cookie（贯穿 B1–B8） | 检查预览响应与上游 | 预览链路**任何环节**不出现 `__Host-fde_session`；上游 dev server 永不接收 portal cookie | portal §2.7「forwardAuth 一律忽略 portal session cookie」 |
+| B1 unauthenticated access to any `*.fde.<base>` | `curl -s -o /dev/null -w '%{http_code}' https://alice-p-4000.fde.<base>/` | `403` (`preview_ticket_required`; no ticket, no preview cookie) | 403, and **the response/upstream does not contain `__Host-fde_session`** |
+| B2 hostname has no matching allocation | access `https://nope-p-4000.fde.<base>/` | `404` (`not_found`) | 404 (no entry in the route table = unreachable; on a real dev machine, a body carrying a #57 actionable hint) |
+| B3 ticket expired / not found / malformed | `?preview_ticket=<expired/fake>` | `401` (`preview_ticket_expired`/`preview_ticket_invalid`) | 401 |
+| B4 ticket already used (replay) | same ticket a second time | `403` (`preview_ticket_used`) | 403, replay protection |
+| B5 ticket revoked | reuse after `revoked_at` is set | `403` (`preview_ticket_revoked`) | 403 |
+| B6 ticket allocation mismatch | use A's ticket to access B's hostname | `403` (`preview_ticket_mismatch`) | 403 |
+| B7 allocation released | access after releasing the allocation | `403` (`allocation_released`, portal §2.7 step 2) | 403 |
+| B7b a same-name released history row shadows the live row (#275) | in the admin console move the preview block out and then **move it back to a previously-used range** (e.g. `22000→22030→22000`, leaving a live row + a released row for the same hostname coexisting), then click "Open preview" | **allowed** (`403 preview_ticket_required` without credentials; with a ticket `302`/`200`) — **not** `allocation_released` | issuing the ticket is still 201; the audit `grant_kind` is not `NULL` (the ticket branch really was exercised); `SELECT state,count(*) FROM port_allocations WHERE hostname='<preview host>' GROUP BY 1` shows both the live row and the released row |
+| B8 forwardAuth failure → deny-all | access the preview after stopping portal (or pointing the forwardAuth address somewhere unreachable) | Traefik **rejects** (typically 503), **the request never reaches the upstream** | the upstream whoami has no access record (access log does not grow) + the client gets non-200-from-upstream |
+| B9 does not leak the portal session cookie (across B1–B8) | inspect the preview response and the upstream | `__Host-fde_session` appears **nowhere** in the preview path; the upstream dev server never receives the portal cookie | portal §2.7 (forwardAuth always ignores the portal session cookie) |
 
-**C. internal API token（P1；契约 = portal §9.1/§9.2 + topology §5.2 链③）**
+**C. internal API token (P1; contract = portal §9.1/§9.2 + topology §5.2 chain ③)**
 
-| 用例 | 命令 | 期望 | 判定 |
+| Case | Command | Expected | Pass criteria |
 |---|---|---|---|
-| C1 无 token | `curl -s -o /dev/null -w '%{http_code}' -X POST https://station.<base>/api/internal/claim` | `401`（`token_invalid`） | 401 |
-| C2 错 token | `-H 'Authorization: Bearer WRONG'` | `401`（`token_invalid`） | 401 |
-| C3 已吊销 token | 用 `token_generation` 旧代次 | `401`（`token_revoked`） | 401 |
-| C4 来源不在 `ipAllowList` | 从**非 FDE 精确 subnet**（如宿主外网/其它 bridge，或同 /16 不同 /29 的容器）访问 internal | Traefik `403`（ipAllowList 拦截，**不达 portal**） | 403，且不落 `audit_log`（portal 没收到） |
-| C5 伪造/重复 `X-Forwarded-For` 不影响来源判定 | `-H 'X-Forwarded-For: 10.200.1.2'` 从白名单外访问 internal | 仍 403（来源判 remote address，topology §5 公共约定） | 403（XFF 不改变判定） |
-| C6 越权 run（token 对，run 不属本 FDE） | 用 alice 的 token 写 bob 的 run | `403`（`run_ownership_mismatch`）或 `404`（不泄露存在性） | 403/404（portal §9.13） |
-| C7 session cookie 不能调 internal / token 不能调公开 | 交叉调用 | 两套认证不互通（portal §9） | 分别 401/403 |
+| C1 no token | `curl -s -o /dev/null -w '%{http_code}' -X POST https://station.<base>/api/internal/claim` | `401` (`token_invalid`) | 401 |
+| C2 wrong token | `-H 'Authorization: Bearer WRONG'` | `401` (`token_invalid`) | 401 |
+| C3 revoked token | use an old `token_generation` generation | `401` (`token_revoked`) | 401 |
+| C4 source not in `ipAllowList` | access the internal API from a **non-FDE exact subnet** (e.g. the host's external network / another bridge, or a container in the same /16 but a different /29) | Traefik `403` (blocked by ipAllowList, **does not reach portal**) | 403, and nothing lands in `audit_log` (portal did not receive it) |
+| C5 spoofed/duplicated `X-Forwarded-For` does not affect source determination | `-H 'X-Forwarded-For: 10.200.1.2'` accessing the internal API from outside the allowlist | still 403 (source is judged by remote address, topology §5 common conventions) | 403 (XFF does not change the determination) |
+| C6 out-of-scope run (correct token, but the run is not this FDE's) | use alice's token to write bob's run | `403` (`run_ownership_mismatch`) or `404` (does not leak existence) | 403/404 (portal §9.13) |
+| C7 a session cookie cannot call the internal API / a token cannot call the public API | cross-call | the two auth schemes are not interchangeable (portal §9) | 401/403 respectively |
 
 ### 3.3 文件物化（守不变式 3；契约 = user-space §4/§5/§6/§7/§8）
 
