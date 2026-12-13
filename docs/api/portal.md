@@ -4557,45 +4557,45 @@ Response `200`:
   the `reason` values of all other cases stay verbatim (`no_row` / `read_failed` / `read_timeout` / the row exists but its value is unusable);
   both tiers return `200` and neither throws. Gates: `portal/test/runtime-settings.test.js`
   the two cases `#709 MED① DB 读失败⇒热读用启动时 DB 快照且 source 如实报 db + 点名 boot snapshot` (`portal/test/runtime-settings.test.js:2868`) and `#709b LOW① 查询成功 + 无那一行 ⇒ reason 不是读失败（no_row_using_boot_snapshot）` (`:2927`).
-- `applyMode` 两档：`hot` = **下一次读就生效**（不需要重启）；`restart` = 需重启 `station-portal` 才生效。
-  这一档是**声明**，不是承诺——页面照它显示，别自己猜。
-- `hint`（**可选键**）：给管理员看的一行提示，registry 那一格登记了才带；**没登记就不有这个键**
-  （不是 `null`、不是空串）⇒ 前端不许因此渲染一行空提示。它是**文案**，不参与任何判定，
-  也不是第二份真相：它说的事实以本节为准（目前登记了它的是 `workspace.retention_days`、
-  `preview.ticket_ttl_seconds`、`session.auto_title_min_new` 三格，第一格 `session.ttl_seconds` 没有；
-  `retention_days` 那句是因为它的 `0` 有一个反直觉的边界，见下面「`0` 的语义」那一小节）。
+- `applyMode` has two tiers: `hot` = **the next read already takes effect** (no restart needed); `restart` = restarting `station-portal` is required before it takes effect.
+  This tier is a **declaration**, not a promise —— the page renders it as given, do not guess for yourself.
+- `hint` (**an optional key**): a one-line hint meant for the admin, present only if that registry cell registers it; **if it is not registered the key is absent**
+  (neither `null` nor an empty string) ⇒ the frontend must not render an empty hint line because of that. It is **copy**, it takes part in no decision,
+  and it is not a second truth either: any fact it states is governed by this section (the cells that currently register it are `workspace.retention_days`,
+  `preview.ticket_ttl_seconds` and `session.auto_title_min_new`, while the first cell `session.ttl_seconds` has none;
+  the `retention_days` sentence exists because its `0` has a counter-intuitive boundary, see the "`0` semantics" subsection below).
 
-#### `PUT /api/admin/runtime-settings/{key}`（管理员）
+#### `PUT /api/admin/runtime-settings/{key}` (admin)
 
-请求体 `{ "value": <标量> }`（只收 JSON 标量：number / boolean / string；对象、数组、`null` 一律 400）。
+Body `{ "value": <scalar> }` (only JSON scalars are accepted: number / boolean / string; objects, arrays and `null` are always 400).
 
-- `200` ⇒ `{ "item": { …同 GET 的一项… } }`。DTO **只来自 `RETURNING`**，所以「我以为是这个值」与
-  「库里现在是这个值」不会分离。`item` 的 `label` / `hint` **按请求 locale 出**（与 GET 同一套谈判，
-  #803 返修 M1）：前端 `replaceRuntimeSetting` 会拿它顶掉界面上的那一行；`locale` 不参与任何裁决，
-  但**错误文案按请求 locale 出**（#803：`RuntimeSettingsError` 带中英对，出口按语言挑）——
-  写侧四类校验错（未登记的 key、值不是 JSON 标量两档、值不是有限数）与「审计没写进去」那条 500 都算。
-- **审计记录本身没有「文案」**：它是结构化四元组（`actor_id` / `action` / `target` 形如
-  `runtime_setting:<key>` / `details` 为 `{ key, value, previous_value }`）写进 `audit_log`，**不含自由文本**，
+- `200` ⇒ `{ "item": { …same shape as one GET item… } }`. The DTO **comes only from `RETURNING`**, so "what I thought the value was" and
+  "what the DB holds right now" cannot drift apart. `item`'s `label` / `hint` are **emitted by request locale** (the same negotiation as GET,
+  #803 rework M1): the frontend's `replaceRuntimeSetting` uses it to overwrite that line on screen; `locale` takes part in no decision,
+  but **error copy is emitted by request locale** (#803: `RuntimeSettingsError` carries a zh/en pair and the exit picks by language) ——
+  that covers all four write-side validation errors (an unregistered key, the value is not a JSON scalar in either of its two tiers, the value is not a finite number) plus the 500 for "the audit row did not get written".
+- **The audit record itself carries no "copy"**: it is a structured quadruple (`actor_id` / `action` / `target` shaped as
+  `runtime_setting:<key>` / `details` being `{ key, value, previous_value }`) written into `audit_log`, **with no free text in it**,
   So there is no such thing as "the audit copy is always Chinese". Today there is also **no route that reads it back** (the UI cannot fetch it; it exists for someone querying the DB to debug);
-  将来要显示，该翻的是**渲染层**（前端 i18n），不是这条记录。
-- `400 validation_failed`，`details.field` 三档：`key`（未登记；`details.known` 列可用 key）、
-  `value`（形状/区间不过）、`body`（体不是对象）。
-- **数值的两侧之分（`1e3` 这一类，#709 unproven 裁定）**：写侧只认 body 里的 JSON 类型。——
-  `{"value": 1e3}` 里的 `1e3` 是 **JSON number**（解析时已塌成整数），`1e3` 与 `1000` 是同一个值
-  ⇒ 区间内即 **`200` 收下、库里存 `1000`**（科学记数写法不会多出一套真相）；而 `{"value": "1e3"}`
-  是**字符串**，`validate` 只放 number ⇒ **`400 validation_failed`**（`details.field='value'`）。
-  这与 env 兜底位**相反**：env 那档走 `parse` 的 `/^[0-9]+$/`，`1e3` 过不了 ⇒ 视为没给、回落默认（见上方
-  env 那一档的口径与 `docs/env.md`）。一句话：`1e3` 写进 body 被收（=1000），写进 env / 当字符串都不算数。
-  判据 `runtime-settings.test.js` RS-31b。
-  **同一口径对本批的第四格 `session.auto_title_min_new` 逐字成立**（同一套写侧，不是第二套语义）：
-  `{"value": 1e2}` 里的 `1e2` 是 JSON number、解析时塌成 `100` ⇒ 区间内 `200` 收下、库里存 `100`；
-  `{"value": "1e2"}` 是字符串 ⇒ `400 validation_failed`（`details.field='value'`）；env 那档的 `1e2`
-  走 `parse` 的正则支过不了 ⇒ 视为没给、回落默认 `3`。判据 RS-40b。**这句话只写在本段，每格不重复。**
-- 路径段不匹配 key 形状（`^[a-z][a-z0-9_.]{2,63}$`，与迁移 `0046` 的 `CHECK` 同形）⇒ `404`
-  （「没有这个路由」，而不是拿去库里绕一圈）。
-- **写与审计在同一个事务里**（`BEGIN` → upsert → 审计 → 检查审计行数 === 1 → `COMMIT`）。
-  审计失败 ⇒ **设置一起回滚** ⇒ 「生效了但审计没写」在结构上不可表示。所以**调用方不要再补
-  `auth.audit`**（会重复记账）。
+  if it ever needs to be displayed, what should be translated is the **rendering layer** (frontend i18n), not this record.
+- `400 validation_failed`, `details.field` in three tiers: `key` (unregistered; `details.known` lists the usable keys),
+  `value` (shape or range rejected), `body` (the body is not an object).
+- **The two-sided split of numeric input (`1e3` and friends, adjudicated as #709 unproven)**: the write side recognises only the JSON type in the body. ——
+  the `1e3` inside `{"value": 1e3}` is a **JSON number** (already collapsed into an integer while parsing), and `1e3` and `1000` are the same value
+  ⇒ inside the range it is **accepted with `200` and stored as `1000`** (scientific notation does not add a second set of truth); whereas `{"value": "1e3"}`
+  is a **string** and `validate` admits only number ⇒ **`400 validation_failed`** (`details.field='value'`).
+  This is the **opposite** of the env fallback slot: that tier goes through `parse`'s `/^[0-9]+$/`, so `1e3` cannot pass ⇒ treated as not given, falls back to the default (see the
+  env-tier wording above and `docs/env.md`). In one line: `1e3` written into the body is accepted (=1000), while written into env or passed as a string it does not count.
+  Gate: `runtime-settings.test.js` RS-31b.
+  **The same wording holds character-for-character for this batch's fourth cell `session.auto_title_min_new`** (one and the same write side, not a second set of semantics):
+  the `1e2` inside `{"value": 1e2}` is a JSON number and collapses to `100` while parsing ⇒ inside the range `200` accepts it and the DB stores `100`;
+  `{"value": "1e2"}` is a string ⇒ `400 validation_failed` (`details.field='value'`); the `1e2` of the env tier
+  cannot pass `parse`'s regex branch ⇒ treated as not given, falls back to the default `3`. Gate RS-40b. **This sentence lives only in this paragraph, it is not repeated per cell.**
+- A path segment that does not match the key shape (`^[a-z][a-z0-9_.]{2,63}$`, the same shape as the `CHECK` of migration `0046`) ⇒ `404`
+  ("there is no such route"), rather than taking the value on a detour through the DB.
+- **The write and the audit live in the same transaction** (`BEGIN` → upsert → audit → check the audit row count === 1 → `COMMIT`).
+  If the audit fails ⇒ **the setting rolls back with it** ⇒ "it took effect but the audit row was not written" is structurally unrepresentable. So **callers must not add an extra
+  `auth.audit`** on top (that would book the same change twice).
 
 #### When it takes effect (the entire value of this section)
 
@@ -4651,54 +4651,54 @@ reads it live **on every title evaluation** (`readAutoTitleMinNew()`, before the
 naming warn per hot read. ⚠ The timing of effect reaches only as far as "the next evaluation round": it does not touch titles already persisted (those wait to be overwritten by the next refresh),
 nor is it a master switch (turning automatic renaming off is `ERIX_SESSION_AUTO_TITLE=0`, see the "upper bound `100`" passage above).
 
-#### `workspace.retention_days = 0` 的语义：关掉的是「清理动作」，不是「已排的期限」
+#### The semantics of `workspace.retention_days = 0`: what gets turned off is the cleanup action, not the already-scheduled deadline
 
-给运维的一句话：**关掉清理不等于取消已排定的删除。** `0` 改的只是「下一拍读到的那个数」，
-它不去改 `fde_offboarding` 里任何一行的 `workspace_purge_after`。于是两个方向都要说死，
-而且它们**刻意不对称**：
+The one line for operators: **turning cleanup off is not cancelling already-scheduled deletions.** `0` only changes "the number the next tick reads",
+it does not touch `workspace_purge_after` on any row of `fde_offboarding`. So both directions have to be nailed down,
+and they are **deliberately asymmetric**:
 
-- **A 方向 —— `0` 期间完成离职 ⇒ 永远不排期限。** 销号在 `retention_days = 0` 时走完
-  `schedule-workspace-purge` 那一步 ⇒ 那条 UPDATE **压根不发**，`workspace_purge_after` 留
-  `NULL`。之后把旋钮改成 `7`，也**不会**给这批工位补一个「现在 + 7 天」的期限：这个工位
-  不会被自动清理（要清理请人工删）。
-  为什么不补：写期限这件事挂在「离职完成」那一步，而它在 `0` 那一拍已经被跳过 —— 那一步
-  当场就替这次销号做完了决定。事后调高旋钮去补期限，等于用今天的配置改写昨天已经做完的
-  决定，而补出来的那个期限没经任何人同意（判据：`portal/test/offboarding.test.js` `#677 P3⑤`，
-  真库那边 `#677 P3⑦` 里也带了一条 `NULL` 对照行）。
-- **B 方向 —— 之前已排定且已过期 ⇒ 改回正数的下一拍就兑现，不重新等 N 天。** 更早按正数排过
-  期限、`workspace_purge_after` 已过期，随后把旋钮设成 `0`：那一拍清理直接 `disabled`
-  （**一条 SQL 都不发**），目录还在、期限也还在。再把旋钮改回 `7` ⇒ **下一拍就把它删掉**。
-  为什么刻意不重新等：重新等 7 天必须**重写那一行的期限**，而「暂停清理」这件事里没有任何
-  东西替那一行重新取得同意；更糟的是暂停的时长会被白送成一段新的宽限期 ——「暂停一周」
-  变成「给所有已到期工位又放一周假」，运维会把止血阀当成延期器用（判据：同文件
-  `#677 P3⑥` 假库效果 + `#677 P3⑦` 真库真时间）。
+- **Direction A —— offboarding completed while `0` ⇒ a deadline is never scheduled.** An offboarding that finishes while `retention_days = 0` passes
+  the `schedule-workspace-purge` step ⇒ that UPDATE **is never issued at all**, and `workspace_purge_after` stays
+  `NULL`. Setting the knob to `7` afterwards does **not** back-fill this batch of workspaces with a "now + 7 days" deadline either: such a workspace
+  is never cleaned up automatically (to clean it, delete it by hand).
+  Why no back-fill: writing the deadline hangs on the "offboarding completed" step, and that step had already been skipped on the `0` tick —— it
+  made the decision for that offboarding on the spot. Raising the knob afterwards to back-fill a deadline means rewriting with today's configuration
+  a decision that was already completed, and the back-filled deadline was agreed to by nobody (gate: `portal/test/offboarding.test.js` `#677 P3⑤`,
+  and the real-DB side `#677 P3⑦` carries a `NULL` control row as well).
+- **Direction B —— already scheduled and already expired ⇒ the tick after the knob goes back to a positive number honours it, without waiting N days again.** A deadline scheduled earlier under a positive number,
+  its `workspace_purge_after` already past, and then the knob set to `0`: that tick's cleanup goes straight to `disabled`
+  (**not one SQL is issued**), the directory is still there and so is the deadline. Setting the knob back to `7` ⇒ **the next tick deletes it**.
+  Why deliberately no re-wait: waiting 7 days again would have to **rewrite that row's deadline**, and nothing inside "pause the cleanup"
+  re-obtains consent for that row; worse, the paused duration would be given away as a brand-new grace period —— "paused for a week"
+  turns into "another week off for every workspace already due", and operators would use the tourniquet as a snooze button (gates: the same file's
+  `#677 P3⑥` fake-DB effect + `#677 P3⑦` real DB with real time).
 
-两句可执行的口径（是同一件事的两句说法，不是两条规则）：
+Two executable statements (two phrasings of one and the same thing, not two rules):
 
-- 期限只在「离职完成」那一步按**当时**读到的旋钮值写下；**改旋钮不补、不抹、不顺延**任何期限。
-- 清理那一拍的候选集是 `state = 'done' AND workspace_purge_after IS NOT NULL AND
-  workspace_purge_after <= <这一拍的 now>`：`NULL` 永远不在候选集里（A 方向），
-  已过期的一直在里面等着（B 方向）。旋钮只决定「这一拍跑不跑这条查询」。
+- A deadline is written only at the "offboarding completed" step, from the knob value read **at that moment**; **changing the knob never back-fills, never erases, never extends** any deadline.
+- The candidate set of the cleanup tick is `state = 'done' AND workspace_purge_after IS NOT NULL AND
+  workspace_purge_after <= <this tick's now>`: `NULL` is never in the candidate set (direction A),
+  an already-expired one stays in it waiting (direction B). The knob only decides whether this tick runs that query at all.
 
-管理台在 `workspace.retention_days` 那一格下面显示的小字（GET/PUT DTO 的 `hint`，见上面两节）
-说的就是上面这件事 —— 它是**给人看的文案**，真相仍以本节为准。
+The small print the admin console shows under the `workspace.retention_days` cell (the `hint` of the GET/PUT DTO, see the two subsections above)
+says exactly this —— it is **copy meant for humans**, and this section stays the truth.
 
-#### 与 §4.15 / §4.19 的关系
+#### The relationship to §4.15 / §4.19
 
-三块是同一类东西（「改一行不必重建镜像」的平台配置），差别只在**存储形状**与**生效时机**：
-§4.15 上传上限是单行表、每次上传现读；§4.19 提示词是单行三列、每次物化现读；本节的
-`runtime_settings` 是 key-value（P3 要一批批加旋钮，多列每批都要改 DDL，所以选 key-value）。
+The three are the same kind of thing (platform configuration where "changing one line does not mean rebuilding an image"); they differ only in **storage shape** and **timing of effect**:
+§4.15's upload cap is a single-row table read live on every upload; §4.19's prompts are one row of three columns read live on every materialisation; this section's
+`runtime_settings` is key-value (P3 keeps adding knobs batch after batch, and extra columns would mean a DDL change per batch, hence key-value).
 
-#### FDE env 旋钮 scoped 端点（`GET/PUT /api/admin/fde-env-settings`）
+#### Scoped endpoints for the FDE env knobs (`GET/PUT /api/admin/fde-env-settings`)
 
-只读写上面这 10 根（delegate 三格 + 本批七格）的窄接口，与通用 §4.21 同机制、同审计，只多一道白名单闸：
+A narrow interface that reads and writes only those 10 knobs above (the delegate three + this batch's seven), sharing the mechanism and the audit with the general §4.21, with one extra whitelist gate:
 
-| 端点 | 方法 | 行为 | 错误 |
+| endpoint | method | behaviour | errors |
 | --- | --- | --- | --- |
-| `/api/admin/fde-env-settings` | `GET` | 列出这 10 根的 DTO（同 §4.21 DTO 形状，含 `value`/`source`/`applyMode`），其余 registry 旋钮不在本列表 | 非管理员 `403` |
-| `/api/admin/fde-env-settings/{key}` | `PUT` | `{value}` 写入该键（走 `updateRuntimeSettingAdmin`：同一事务 upsert + 审计） | key 不在 10 根白名单 ⇒ `400` `details.field="key"`；值越界/非 JSON 标量 ⇒ `400` `details.field="value"`（零写库）；key 形状不匹配 ⇒ `404`；非 `PUT`/`GET` ⇒ `405` |
+| `/api/admin/fde-env-settings` | `GET` | lists the DTOs of those 10 knobs (the same §4.21 DTO shape, including `value`/`source`/`applyMode`), other registry knobs are not in this list | non-admin `403` |
+| `/api/admin/fde-env-settings/{key}` | `PUT` | `{value}` writes that key (through `updateRuntimeSettingAdmin`: upsert + audit in the same transaction) | the key is not in the 10-knob whitelist ⇒ `400` `details.field="key"`; the value out of range / not a JSON scalar ⇒ `400` `details.field="value"` (zero writes to the DB); the key shape does not match ⇒ `404`; neither `PUT` nor `GET` ⇒ `405` |
 
-白名单 = `runtime-settings.js#FDE_ENV_SETTING_KEYS`（10 根），**不接受任意键**；判据 `portal/test/runtime-settings-fde-env.test.js`（白名单外键 400、越界值 400、零写库）。
+The whitelist = `runtime-settings.js#FDE_ENV_SETTING_KEYS` (10 knobs), **no arbitrary key is accepted**; gate `portal/test/runtime-settings-fde-env.test.js` (a key outside the whitelist 400, an out-of-range value 400, zero writes to the DB).
 
 ### 4.22 管理台：FDE 会话与文件（只读，issue #727）
 
