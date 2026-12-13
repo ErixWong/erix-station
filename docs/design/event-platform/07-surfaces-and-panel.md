@@ -447,9 +447,9 @@ Why overlay rather than side-by-side:
 
 ---
 
-## 12. 一条记录是什么
+## 12. What one record is
 
-**默认两行**（时间/锚/状态 + 动作与结果），附注**只在有值时出现**：
+**Two lines by default** (time / anchor / status + the action and its result); the annotation **appears only when it has a value**:
 
 ```
 12:03 · run 9f3a · judge_done              已完成
@@ -457,20 +457,20 @@ Why overlay rather than side-by-side:
 ↑82k ↓3.1k · 4m12s · 深度 0
 ```
 
-| 行 | 内容 | 从哪来 | 无值时 |
+| Line | content | where it comes from | when there is no value |
 |---|---|---|---|
-| trigger | 时间 + 锚 + 判据 | `macro_runs.anchor` / `criterion` / `started_at` | 必填 |
-| action | 做了什么（通知 / 起 run / 回灌 / 跳过） | 动作类型 + `skipped_reason` | 必填 |
-| result | 判决（`pass` / `red` / `no-op-claim` / `needs-human`） | `macro_runs.verdict` | 必填 |
-| 附注 | 成本 + 耗时 + 深度 | `child_run` 的 usage / `depth` | **整行隐藏，不填 0** |
+| trigger | time + anchor + criterion | `macro_runs.anchor` / `criterion` / `started_at` | required |
+| action | what it did (notify / start a run / feed back / skip) | the action type + `skipped_reason` | required |
+| result | the verdict (`pass` / `red` / `no-op-claim` / `needs-human`) | `macro_runs.verdict` | required |
+| annotation | cost + elapsed time + depth | usage of `child_run` / `depth` | **the whole line is hidden, never filled with 0** |
 
-⚠ **附注行按数据有无显示**（初稿写成「固定三行 + 附注」，那是空占位）。
-没成本就不显示 `↑0 ↓0`，没链就不显示 `深度 0` —— 站内既有口径：
-**「不知道」不渲染成 0**（`RunStatusBar.vue:155-186` 就是按数据可用性逐段显示的）。
+⚠ **The annotation line is shown by whether the data is there** (the first draft wrote "a fixed three lines + annotation", which was an empty placeholder).
+No cost, so don't show `↑0 ↓0`; no chain, so don't show `depth 0` —— the site's existing convention:
+**"unknown" is not rendered as 0** (`RunStatusBar.vue:155-186` displays segment by segment according to data availability).
 
-⚠ **`depth` 只在链存在时显示**。审查回灌是唯一能成环的边（[11](06-execution-and-recovery.md) §13），
-用户看到 `深度 1` 就知道「这已经是最后一轮了，再不过就要转人工」；
-单条无链的记录写 `深度 0` 只是噪音。
+⚠ **`depth` is shown only when the chain exists**. The review feed-back is the only edge that can form a loop ([11](06-execution-and-recovery.md) §13),
+so a user who sees `depth 1` knows "this is already the last round; if it fails again it goes to a human";
+writing `depth 0` on a single record with no chain is just noise.
 
 ---
 
