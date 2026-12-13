@@ -1433,19 +1433,19 @@ Errors: `409 active_runs` —— there is a run in progress under the project, w
 
 ---
 
-## 4. 会话与对话（Sessions / Messages / Runs）
+## 4. Sessions and conversations (Sessions / Messages / Runs)
 
-- `session` = 对话会话（UI 概念），一个 session 串起多次 `run`（规格 §2）。
-- 一个 session **同一时刻最多一个进行中的 run**（由「一个 session 串起多次 run」的串行语义推导）。
+- `session` = a dialogue session (a UI concept); one session chains multiple `run`s (spec §2).
+- a session has **at most one run in progress at a time** (derived from the serial semantics of "one session chains multiple runs").
 
-### 4.1 ChatSession / Message / Run 对象
+### 4.1 The ChatSession / Message / Run objects
 
 ```json
 // ChatSession
 {
   "id": "s_3kd9",
   "project_id": "p_8h2k",
-  "title": "修登录页样式",
+  "title": "fix the login page styling",
   "model": "deepseek-flash",
   "status": "active",
   "last_seq": 128,
@@ -1455,37 +1455,37 @@ Errors: `409 active_runs` —— there is a run in progress under the project, w
 }
 ```
 
-| 字段 | 说明 |
+| Field | Description |
 |---|---|
 | `status` | `active` \| `archived` |
-| `last_seq` | 该 session 已分配的最大 `seq`（messages 与 run_events **共用同一分配器**，schema.sql §3；SSE 断线补发的基准，规格 §10.2） |
-| `active_run_id` | 进行中 run 的 id，无则 `null` |
-| `model` | **只读、读时派生**（issue #1081）：会话属主 active FDE LLM 绑定的 `main_model_name`（`fde_llm_bindings`，谓词与心跳同源）；无 active 绑定 ⇒ `null`。它回答的是「**下一个 run 会用哪个模型**」，不是「当前 run 正在用哪个」（`runs.model` 是 **claim 时刻的快照**、不是 runner 回报的实时真值；`run_start` 也不在 SSE 白名单 ⇒ 运行中的模型从不以实时事件形式到达前端）。`chat_sessions.model` 列已由增量迁移 `0057-runs-model.sql` **删除**（#1088；删前列已是 legacy、不读不写；**删列前带非 NULL 预检护栏**：旧实例/其它部署里该列若还有历史值 ⇒ 迁移直接中止而不是静默删列，人工导出确认→清空→重跑，见该迁移头注；冻结基线 `schema.sql` 里仍列着它，**以迁移为准**，见 model.md §1.6） |
+| `last_seq` | the maximum `seq` already allocated for this session (messages and run_events **share one allocator**, schema.sql §3; the baseline for SSE reconnect replay, spec §10.2) |
+| `active_run_id` | the id of the run in progress, `null` if none |
+| `model` | **read-only, derived on read** (issue #1081): the `main_model_name` of the session owner's active FDE LLM binding (`fde_llm_bindings`, same predicate as the heartbeat); with no active binding ⇒ `null`. It answers "**which model the next run will use**", not "which one the current run is using" (`runs.model` is **a snapshot at claim time**, not the live truth reported by the runner; `run_start` is also not on the SSE whitelist ⇒ the running model never reaches the frontend as a live event). The `chat_sessions.model` column was **dropped** by incremental migration `0057-runs-model.sql` (#1088; before the drop the column was already legacy, neither read nor written; **the column drop carries a non-NULL pre-check guardrail**: in an old instance / another deployment, if the column still has historical values ⇒ the migration aborts outright instead of silently dropping the column, requiring manual export confirmation → clear → rerun, see that migration's header comment; the frozen baseline `schema.sql` still lists it, **the migration is authoritative**, see model.md §1.6) |
 
 ```json
-// Message（§9.2 第①层：人看的对话）
+// Message (§9.2 layer ①: the dialogue humans read)
 {
   "id": "m_552",
   "session_id": "s_3kd9",
   "seq": 41,
   "role": "user",
-  "content": "把登录按钮改成品牌色",
+  "content": "change the login button to the brand color",
   "synthetic": false,
   "attachments": [],
   "created_at": "2026-09-12T09:00:00.000Z"
 }
 ```
 
-> **`cancelled` 只在被「起跑前取消」时出现**（issue #346）：用户在 run **起跑前**点停止 ⇒ 那句输入已落
-> `messages` + 账本，但 run 从未开始（`termination.detail = cancelled_before_start`）。取消路径给该 run 的
-> user 行打 `messages.cancelled_at`（非空 = 删除标记），对话流 DTO 于是带 `"cancelled": true`。
-> **两面口径故意不同**：引擎侧被滤掉（`transcript-store.js#CANCELLED_INPUT_ENGINE_EXCLUSION`，同时作用于
-> 站内 `load()`/`loadRawRows()` 与内部端点 `getSessionTranscript`）⇒ 下一个 run 不会把它当待办重做；
-> **界面侧不过滤**，正文照旧可见并由前端画删除线 +「已取消（未执行）」（`stream.cancelled.label`）。
-> 未标记的消息**不写这个键**（缺席 ≠ `false`，与 `textualized_tool_call` 同规矩），且只可能出现在
-> `role = "user"` 的行上。
+> **`cancelled` appears only when it was "cancelled before start"** (issue #346): the user clicks stop **before the run starts** ⇒ that input has already landed in
+> `messages` + the ledger, but the run never started (`termination.detail = cancelled_before_start`). The cancel path stamps that run's
+> user row with `messages.cancelled_at` (non-empty = deletion marker), so the dialogue-stream DTO carries `"cancelled": true`.
+> **the two sides deliberately differ**: on the engine side it is filtered out (`transcript-store.js#CANCELLED_INPUT_ENGINE_EXCLUSION`, acting on both
+> the in-site `load()`/`loadRawRows()` and the internal endpoint `getSessionTranscript`) ⇒ the next run will not redo it as a pending todo;
+> **the UI side does not filter**, the body stays visible and the frontend draws a strikethrough + "cancelled (not executed)" (`stream.cancelled.label`).
+> unmarked messages **do not write this key** (absent ≠ `false`, same rule as `textualized_tool_call`), and it can only appear
+> on rows with `role = "user"`.
 
-> **`synthetic` 必须参与渲染**（规格 §9.2）：`role` 为 `user` 但 `synthetic: true` 的消息是 judge/wrapup 注入的合成消息，UI 必须显著标记（如「系统注入」徽标），不得渲染成用户自己说的话。
+> **`synthetic` must participate in rendering** (spec §9.2): a message with `role` `user` but `synthetic: true` is a synthetic message injected by judge/wrapup; the UI must mark it prominently (e.g. a "system-injected" badge) and must not render it as something the user said themselves.
 
 ```json
 // Run
@@ -1504,43 +1504,43 @@ Errors: `409 active_runs` —— there is a run in progress under the project, w
 }
 ```
 
-| 字段 | 说明 |
+| Field | Description |
 |---|---|
 | `status` | `queued` \| `running` \| `cancelling` \| `finished` \| `failed` |
-| `termination` | run 结束时由 `runToolLoop` 返回值透传（见 §5.3 `run_end`），运行中为 `null`。类型为**对象** `{ "reason": string, "detail"?: string }`，`persistence_failed` 另带 `{ "operation": string, "phase": string, "sideEffect": string }`（erix-agent `src/loop/orchestrator.js:973-990`）；**0.18.0 起** `reason === "failed"` 的终局还可带 `{ "errorCode": string }`（引擎 additive 字段，上游 #176：值为错误上已有的分类码，无分类码时引擎给 `unknown`；值域由引擎定义，宿主原样透传、不解释语义）。<!-- DRIFT:termination-reason:begin -->`reason` 取值集合（erix-agent 0.18.0）：`reason ∈ {end_turn, no_tool, stall, max_rounds_cap, judge_done, continuation_exhausted, final_guard_unverified, aborted, failed, persistence_failed}`<!-- DRIFT:termination-reason:end -->（依据：`src/loop/orchestrator.js:511` typedef 的 9 值 + `:973-977` 的 `persistence_failed`；单一真相常量 `portal/frontend/src/lib/terminationReasons.ts`，与 §5.3 及 `docs/data/model.md` §1.7 由 `portal/test/termination-contract.test.js` 逐项对齐。旧文档里的 `reflection_stop` 已不是引擎取值，只可能出现在历史行。） |
-| `error` | 失败时为 `{ "code": "rate_limited", "message": "...", "retryable": true }`，结构同 §1.1 错误信封内层；成功为 `null`。run 级错误码见 §6（⚠ 本例从 `checkpoint_failed` 换成 `rate_limited`：前者自 erix-agent 0.33.0（#838 run snapshot 退役）已**不再产出**，见 §6.2；它仍是**旧档案**里的合法码，故可重试码集里那一项保留）|
-| `cost` | 记账口径依赖 Q1/Q4 ⚠️ 待决策者确认；P1 可为 `null` |
-| `model` | **issue #1088**：`runs.model` = **claim 时刻**属主 active FDE 绑定的主模型名快照（写入见 `model.md` §1.7）——答「**这次** run 用了哪个（claim 时刻）」，**不是** runner 回报的真值（runner 不回报；差异**不是硬上限**——连续成功心跳时约一个心跳周期，心跳失败时 agentd 不刷新缓存 ⇒ 更久，启动超时还会 fail-open 用占位模型名）。无绑定 / 脏绑定 / 迁移 0057 之前的历史行 ⇒ `null`（不是空串）。⚠ 与**会话** DTO 的 `model` 区分：会话那个是 **#1081 的读时派生值**（答「下一个 run 会用哪个」），**不随 `chat_sessions.model` 列被 0057 删除而消失**——列删了不等于 DTO 的 model 没了 |
+| `termination` | passed through from the return value of `runToolLoop` when the run ends (see `run_end` in §5.3); `null` while running. The type is **an object** `{ "reason": string, "detail"?: string }`, and `persistence_failed` additionally carries `{ "operation": string, "phase": string, "sideEffect": string }` (erix-agent `src/loop/orchestrator.js:973-990`); **since 0.18.0** a terminal `reason === "failed"` may additionally carry `{ "errorCode": string }` (an engine additive field, upstream #176: the value is a classification code already on the error, or `unknown` when there is none; the value domain is defined by the engine, the host passes it through as-is and does not interpret its meaning). <!-- DRIFT:termination-reason:begin -->the set of `reason` values (erix-agent 0.18.0): `reason ∈ {end_turn, no_tool, stall, max_rounds_cap, judge_done, continuation_exhausted, final_guard_unverified, aborted, failed, persistence_failed}`<!-- DRIFT:termination-reason:end --> (basis: the 9 values of the typedef at `src/loop/orchestrator.js:511` + `persistence_failed` at `:973-977`; the single-source-of-truth constant `portal/frontend/src/lib/terminationReasons.ts`, aligned item by item with §5.3 and `docs/data/model.md` §1.7 by `portal/test/termination-contract.test.js`. `reflection_stop` in old docs is no longer an engine value and can only appear in historical rows.) |
+| `error` | on failure it is `{ "code": "rate_limited", "message": "...", "retryable": true }`, structured like the inner layer of the §1.1 error envelope; `null` on success. For run-level error codes see §6 (⚠ this example was changed from `checkpoint_failed` to `rate_limited`: the former has been **no longer produced** since erix-agent 0.33.0 (#838 run snapshot retired), see §6.2; it is still a valid code in **old archives**, so that entry in the retryable-code set is kept) |
+| `cost` | the accounting convention depends on Q1/Q4 ⚠️ awaiting the decision-maker's confirmation; P1 may be `null` |
+| `model` | **issue #1088**: `runs.model` = a snapshot of the main-model name of the owner's active FDE binding **at claim time** (for the write see `model.md` §1.7) —— answers "which model **this** run used (at claim time)", and is **not** the truth reported by the runner (the runner does not report back; the difference **is not a hard cap** —— roughly one heartbeat period when heartbeats succeed consecutively, longer when a heartbeat fails and agentd does not refresh the cache ⇒ longer, and a startup timeout additionally fails open with a placeholder model name). No binding / dirty binding / historical rows before migration 0057 ⇒ `null` (not an empty string). ⚠ distinguish from the **session** DTO's `model`: that one is **#1081's derived-on-read value** (answering "which model the next run will use"), and **does not disappear when the `chat_sessions.model` column is dropped by 0057** —— dropping the column does not mean the DTO's model is gone |
 
-### 4.2 会话 CRUD
+### 4.2 Session CRUD
 
-| 端点 | 请求 | 响应 |
+| Endpoint | Request | Response |
 |---|---|---|
-| `GET /api/sessions?project_id=<id>` | 可选按项目过滤，分页 | `200 {items, next_cursor}` |
-| `POST /api/sessions` | `{ "cwd": "~/projects/<目录名>", "title": "可选" }`（`project_id` 为 P5 过渡别名，语义就是 cwd；**`model` 入参已删**（issue #1081）——会话模型改为读时派生自 FDE 绑定，写了也没人读） | `201 { "session": ChatSession }` |
-| `GET /api/sessions/:id` | — | `200 { "session": ChatSession, "messages": [Message...]（按 seq 升序、分页参数同 §1.3）, "last_seq": 128 }` |
-| `PATCH /api/sessions/:id` | `{ "title": "新标题" }` | `200 ChatSession` |
-| `DELETE /api/sessions/:id` | — | `204`（归档，`status → archived`；有进行中 run 时 `409 run_in_progress`） |
+| `GET /api/sessions?project_id=<id>` | optional filter by project, paginated | `200 {items, next_cursor}` |
+| `POST /api/sessions` | `{ "cwd": "~/projects/<dir-name>", "title": "optional" }` (`project_id` is a P5 transitional alias, semantically just the cwd; **the `model` parameter is removed** (issue #1081) —— the session model is now derived on read from the FDE binding, so writing it would be read by nobody) | `201 { "session": ChatSession }` |
+| `GET /api/sessions/:id` | — | `200 { "session": ChatSession, "messages": [Message...] (ascending by seq, pagination params same as §1.3), "last_seq": 128 }` |
+| `PATCH /api/sessions/:id` | `{ "title": "new title" }` | `200 ChatSession` |
+| `DELETE /api/sessions/:id` | — | `204` (archived, `status → archived`; `409 run_in_progress` when a run is in progress) |
 
-**`cwd` 校验真值（P5，issue #284 校正；实现 `portal/src/sessions.js` 的 `CWD_RE` + `validateSessionCwd`）**：
+**the `cwd` validation ground truth (P5, corrected by issue #284; implementation: `CWD_RE` + `validateSessionCwd` in `portal/src/sessions.js`)**:
 
-- 形态必须是 `~/projects/<name>`，`<name>` 为**一级目录**（不得含 `/`）——路径穿越就靠这一条拦；
-- `<name>` 为 `.` / `..` / 含控制字符（`\x00-\x1f`、`\x7f`）⇒ `400 validation_failed`（`details.field='project_id'`）；
-- **字符集与长度不限**：下划线、点、中文、空格、超过 63 字符都照收（容器内用户自建目录的自由命名权；
-  真库存量如 `~/projects/demo_app`）。`chat_sessions.cwd` 列**没有任何 CHECK**，服务端不按
-  「DNS label」收紧——P5 起目录名不进 hostname（迁移 `0008`），没有那个约束来源；
-- 目录不存在时服务端 `mkdir`（权限口径同工作区目录；已存在则幂等复用，不重建）。
-- **前端「＋ 新建目录」表单另有一层更严的规则**：`DIR_NAME_RE`（`portal/frontend/src/lib/constants.ts`，
-  `^[a-z0-9](?:[a-z0-9_-]{0,61}[a-z0-9])?$` = 小写字母/数字/下划线/连字符、首尾须为字母数字、≤63）。
-  它**只约束新建**，不影响在目录下拉里选中容器内已有目录（哪怕目录名含其它字符）。
+- the form must be `~/projects/<name>`, with `<name>` being **a first-level directory** (must not contain `/`) —— path traversal is blocked by exactly this rule;
+- `<name>` being `.` / `..` / containing control characters (`\x00-\x1f`, `\x7f`) ⇒ `400 validation_failed` (`details.field='project_id'`);
+- **no restriction on character set or length**: underscores, dots, Chinese, spaces, over 63 characters are all accepted (the free naming right for user-created directories inside the container;
+  real-DB existing names like `~/projects/demo_app`). The `chat_sessions.cwd` column has **no CHECK at all**, and the server does not tighten it by
+  "DNS label" —— since P5 the directory name does not enter the hostname (migration `0008`), so there is no such constraint source;
+- when the directory does not exist the server `mkdir`s it (permission convention same as the workspace directory; if it already exists it is reused idempotently, not recreated).
+- **the frontend "+ new directory" form has another stricter layer of rules**: `DIR_NAME_RE` (`portal/frontend/src/lib/constants.ts`,
+  `^[a-z0-9](?:[a-z0-9_-]{0,61}[a-z0-9])?$` = lowercase letters/digits/underscores/hyphens, must start and end with an alphanumeric, ≤63).
+  it **only constrains new creations**, and does not affect selecting an existing directory inside the container from the directory dropdown (even if the directory name contains other characters).
 
-**`session.compaction`（#451：引擎 `compactionStats` 的读侧观测面，**键缺席而非零**）**
+**`session.compaction` (#451: the read-side observation surface of the engine's `compactionStats`, **the key is absent rather than zero**)**
 
-引擎 `runToolLoop` 的返回值带 `compactionStats`（typedef 在 erix-agent `src/loop/orchestrator.js`），
-**每轮一条**并原样写进 `transcript_rounds.record.compactionStats`；本站此前从未消费它（`runner/worker.js`
-只透传 `termination`/`usage`/`rounds`/`finalText`），于是「压缩到底有没有在工作」只能靠 SQL 猜——真库
-2026-11 实测 82 条带 stats 的轮记录里 TTL 层 `triggered=75` / `tokensSaved=314518`，而两版台账都写着
-「TTL 未触发」（判据用错了：TTL 层**不发** `compaction` 事件，只写 `compactionStats`）。
+the return value of the engine's `runToolLoop` carries `compactionStats` (the typedef is in erix-agent `src/loop/orchestrator.js`),
+**one per round**, written as-is into `transcript_rounds.record.compactionStats`; this site had never consumed it before (`runner/worker.js`
+only passes through `termination`/`usage`/`rounds`/`finalText`), so "is compaction actually working" could only be guessed by SQL —— a real-DB
+2026-11 measurement found that among 82 round records carrying stats the TTL layer had `triggered=75` / `tokensSaved=314518`, while both ledgers wrote
+"TTL not triggered" (the criterion was wrong: the TTL layer **does not emit** `compaction` events, it only writes `compactionStats`).
 
 `GET /api/sessions/:id` 的 `session.compaction`（**零 DDL、读侧聚合**，与 `projectSessionMessages`
 的折叠事实**共用那一次** `transcript_rounds` 扫描 ⇒ 查询次数不变）：
