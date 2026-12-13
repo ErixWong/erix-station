@@ -1876,50 +1876,50 @@ Response `200`:
 > `run_termination` (the run's **terminal-state separator bar**, §4.4a-2). Neither is a row in `run_events`, neither occupies `limit`,
 > and **both appear only on the page their `seq` belongs to**.
 
-#### 4.4a-2 合成项 `run_termination`（issue #236：刷新后终态分隔条仍在）
+#### 4.4a-2 the synthesized item `run_termination` (issue #236: the terminal-state separator bar still there after a refresh)
 
-缺陷：`run_end` **不在**下发白名单（§4.4a 首段，红线：历史回放不得驱动前端运行态状态机）⇒ 终止
-分隔条只在**实时 SSE** 里出现过一次，刷新 / 重开会话后**完全消失**；#217 补的是「打开会话时对**活跃**
-run 对账」，不覆盖终态的历史回放。修法**不碰白名单**：在本**只读**端点里从 `runs` 的终态字段
-（`status` + `termination`）**投影**一条展示项。
+defect: `run_end` is **not** in the delivery whitelist (§4.4a's first paragraph, red line: history replay must not drive the frontend runtime state machine) ⇒ the terminating
+separator bar appeared only once in the **realtime SSE**, and after a refresh / reopening a session it **vanishes completely**; what #217 added is "reconcile **active**
+runs when a session is opened", which does not cover the historical replay of terminal states. The fix **does not touch the whitelist**: in this **read-only** endpoint,
+**project** a display item from the terminal-state fields of `runs` (`status` + `termination`).
 
-**存在性判据（三条同时成立，一条 run 至多一条）**：① 该 run 是**本页的候选**——它出现在本次响应窗口的
-**白名单行**里，**或**本页 seq 窗口 `[本页最小 seq, before)` 内有它的 `run_end` 行（issue #514 补的：
-「`queued` 从未开始就被取消」的 run 只写一行 `run_end`，在白名单行里**零影子**）；
-② `runs.status IN ('finished','failed')`（`queued`/`running`/`cancelling` 一律不合成——「还在跑就标已中止」
-是新造的误导）；③ `termination.reason` 是**非空字符串**（缺 `termination` / 脏载荷 ⇒ 不合成：**绝不拿
-`status` 编一个 reason**）。
+**Existence criterion (three conditions hold together, at most one per run)**: ① the run is **a candidate of this page** —— it appears in this response window's
+**whitelist rows**, **or** there is its `run_end` row within this page's seq window `[smallest seq on this page, before)` (added by issue #514:
+a run "cancelled from `queued` before ever starting" writes only one `run_end` row, casting **zero shadow** among the whitelist rows);
+② `runs.status IN ('finished','failed')` (`queued`/`running`/`cancelling` are never synthesized —— "mark it aborted while it is still running"
+is a newly invented misleading); ③ `termination.reason` is a **non-empty string** (missing `termination` / dirty payload ⇒ not synthesized: **never take
+`status` to make up a reason**).
 
-⚠ ① 的两路**都只用来发现 run id**：白名单行照旧下发，而 `run_end` 行照旧**永不下发**（红线）——
-把 `run_end` 塞进 `HISTORY_EVENT_TYPES` / 前端 `HISTORY_REPLAY_TYPES` 就是把一条运行态语义事件喂给
-回放（它会关停止按钮 / 驱动终态状态机，#217 / #236 定的红线）。
+⚠ The two paths in ① are **both used only to discover the run id**: the whitelist rows are still delivered as usual, and the `run_end` row is still **never delivered** (red line) ——
+putting `run_end` into `HISTORY_EVENT_TYPES` / the frontend `HISTORY_REPLAY_TYPES` is feeding a runtime-semantics event to
+replay (it would close the stop button / drive the terminal-state state machine, the red line set by #217 / #236).
 
-| 字段 | 类型 | 口径 |
+| Field | Type | Convention |
 |---|---|---|
-| `seq` | number | = 该 run 在 `run_events` 里的**最大 `seq`**（`run_end` 行本来就在表里 ⇒ 分隔条天然排在本次 run 内容之后；`MAX(seq)` 是**整 run** 口径，不受 `before` 窗口限制；**不新分配**，不推进 `chat_sessions.last_seq`） |
-| `run_id` | string | 所属 run（前端幂等键 = `termination:<run_id>`） |
-| `type` | string | 固定 `run_termination`（**合成类型，名字故意不叫 `run_end`**：`run_end` 永不进白名单） |
-| `payload.status` | string | `runs.status`（`finished` / `failed`） |
-| `payload.termination` | object | `runs.termination` **原样透传**（`reason` / `detail` / `operation` / `phase` / `sideEffect` / `errorCode`，字符串叶值截 2000）。分级与标签全由前端从它取 |
+| `seq` | number | = the **largest `seq`** of that run in `run_events` (`run_end` rows are already in the table ⇒ the separator bar naturally sorts after this run's content; `MAX(seq)` is an **entire-run** convention, not limited by the `before` window; **never newly allocated**, does not advance `chat_sessions.last_seq`) |
+| `run_id` | string | the run it belongs to (frontend idempotency key = `termination:<run_id>`) |
+| `type` | string | fixed `run_termination` (**synthesized type, deliberately not named `run_end`**: `run_end` never enters the whitelist) |
+| `payload.status` | string | `runs.status` (`finished` / `failed`) |
+| `payload.termination` | object | `runs.termination` **passed through verbatim** (`reason` / `detail` / `operation` / `phase` / `sideEffect` / `errorCode`, string leaf values truncated to 2000). Grading and labels are all taken from it by the frontend |
 
-- **不落库 / 不进 SSE / 不进白名单**：`run_termination` **不进** `HISTORY_EVENT_TYPES`（后端下发白名单），
-  也**不进**前端 `EVENT_TYPES` / `HISTORY_REPLAY_TYPES`——它只在**本端点的响应**里存在（与 §4.4a-1 同一种
-  存在方式）。反方向也钉着：库里即使真有一行 `type='run_termination'` 也**不会**被下发。
-- **呈现分级（前端）**：`aborted`（用户主动停止）⇒ **中性分隔条** + 母语标签；`failed` /
-  `max_rounds_cap` / `persistence_failed` / `final_guard_unverified` ⇒ **红色 `.syserr`**（§5.3 同一张口径表）。
-  实时 `run_end` 与历史合成项**共用同一个取词/分级函数**（`useEventStream#runEndLine`）——否则刷新一次颜色就变。
-- **幂等**：前端用 `renderedIds` 的 `termination:<run_id>` 去重；实时 `run_end` 渲染后立即登记同一个
-  id ⇒ 同一视图里「实时一条 + 历史一条」不会发生；硬刷新后 `renderedIds` 重建 ⇒ 历史项正常渲染。
-- **成本**：与 §4.4a-1 **共用同一条** `runs` 查询（`r.id = ANY(...)` + 终态过滤 + `MAX(seq)` 相关子查询，
-  走既有 `run_events_run_idx`）⇒ 本次窗口没有 run **且页内没有 `run_end` 行**时一条 `runs` 查询都不发，
-  有候选时**也只有那一条**（不重查）。issue #514 新增一条**候选发现**查询（返修后取两列，并按主窗口
-  同一口径多取一行探针）：
+- **not persisted / not in SSE / not in the whitelist**: `run_termination` does **not enter** `HISTORY_EVENT_TYPES` (the whitelist the backend delivers),
+  it also does **not enter** the frontend `EVENT_TYPES` / `HISTORY_REPLAY_TYPES` —— it exists only in **this endpoint's response** (the same kind of
+  existence as §4.4a-1. The reverse direction is pinned too: even if a row `type='run_termination'` really exists in the database it **will not** be delivered.
+- **display grading (frontend)**: `aborted` (the user stopped it on purpose) ⇒ a **neutral separator bar** + a native-language label; `failed` /
+  `max_rounds_cap` / `persistence_failed` / `final_guard_unverified` ⇒ **red `.syserr`** (the same convention table in §5.3).
+  the realtime `run_end` and the synthesized history item **share one wording/grading function** (`useEventStream#runEndLine`) —— otherwise one refresh would change the color.
+- **idempotency**: the frontend deduplicates with `termination:<run_id>` in `renderedIds`; a realtime `run_end` registers the same id immediately after rendering
+  id ⇒ "one realtime item + one history item" cannot happen in the same view; after a hard refresh `renderedIds` is rebuilt ⇒ the history item renders normally.
+- **cost**: **shares the very same** `runs` query with §4.4a-1 (`r.id = ANY(...)` + terminal-state filter + a `MAX(seq)` correlated subquery,
+  going through the existing `run_events_run_idx`) ⇒ when this window has no run **and the page has no `run_end` row**, not a single `runs` query is sent;
+  when there are candidates **that one query is still the only one** (no re-query). issue #514 added a **candidate discovery** query (after the rework it selects two columns, and following the main window's
+  same convention, selects one extra probe row):
 
   ```sql
   SELECT run_id, seq FROM run_events
-   WHERE session_id = $1 AND type = 'run_end' AND seq >= $2   -- 本页最小白名单 seq（空页 ⇒ 0）
-     [AND seq < $3]                                           -- before（游标之下才属于本页）
-   ORDER BY seq DESC LIMIT $4                                 -- $4 = limit + 1（多取一行探针）
+   WHERE session_id = $1 AND type = 'run_end' AND seq >= $2   -- the smallest whitelist seq on this page (an empty page ⇒ 0)
+     [AND seq < $3]                                           -- before (only what lies below the cursor belongs to this page)
+   ORDER BY seq DESC LIMIT $4                                 -- $4 = limit + 1 (one extra probe row)
   ```
 
   每次响应**至多一条**；非空页的窗口被 `[pageLow, before)` 夹住，空页是 `[0, before)` 那一段。
