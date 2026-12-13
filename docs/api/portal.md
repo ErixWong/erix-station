@@ -3437,12 +3437,12 @@ Both carry `actor_id = the current admin` and `target = 'tls_certificate'`. **Th
 
 ---
 
-### 4.14 文件上传（`POST /api/files/upload`，issue #472 片 B）
+### 4.14 File upload (`POST /api/files/upload`, issue #472 slice B)
 
-用户把本地文件放进自己的牢笼目录（`GET /api/files/tree` / `GET /api/file` 的**入向对偶**）。
-能力位本身（谁能传）是片 A 的 `users.file_upload_enabled`，管理台 Edit → Security 里开；本节只写端点。
+The user drops a local file into their own jail directory (the **inbound dual** of `GET /api/files/tree` / `GET /api/file`).
+The capability bit itself (who may upload) is slice A's `users.file_upload_enabled`, switched on under Edit → Security in the admin console; this section only covers the endpoint.
 
-#### 4.14-1 请求
+#### 4.14-1 Request
 
 ```
 POST /api/files/upload?cwd=<项目cwd或%7E>&path=<相对目录，缺省 .>&name=<文件名>[&overwrite=1]
@@ -3452,13 +3452,13 @@ Cookie: <会话 cookie>
 <原始文件字节>
 ```
 
-| 位置 | 参数 | 语义 |
+| Position | Parameter | Semantics |
 |---|---|---|
-| query | `cwd` | 与 `GET /api/files/tree` **同一个值**（`~`、`~/projects/x`…）。缺省 = 牢笼根 |
-| query | `path` | `cwd` 下的相对目录，缺省 `.`。逐段拒 symlink（同 §4.11 的 jail 口径）|
-| query | `name` | **单段**文件名（含 `.` `..` `/` 控制符在内一律 `400 validation_failed` + `details.field='name'`）；上限 **255 字节**（UTF-8 字节数，不是字符数 —— ext4 的 `NAME_MAX` 是字节，按字符算会让中文名在 86 字就 `ENAMETOOLONG`）|
-| query | `overwrite` | **只有字面量 `1`** 算覆盖；缺省/`0`/`true`/其它一律「不覆盖」|
-| body | 原始字节 | ⚠ **不是 multipart**，也不是 JSON/base64：门户要传的就是磁盘上那份字节，multipart 的边界解析、内存缓冲、文件名编码问题全部不要 |
+| query | `cwd` | **the very same value** as `GET /api/files/tree` (`~`, `~/projects/x`…). Default = the jail root |
+| query | `path` | a directory relative to `cwd`, default `.`. Symlinks are rejected segment by segment (the same jail semantics as §4.11) |
+| query | `name` | a **single-segment** file name (anything containing `.`, `..`, `/` or control characters is `400 validation_failed` + `details.field='name'`); the cap is **255 bytes** (a UTF-8 byte count, not a character count —— ext4's `NAME_MAX` is in bytes, and counting characters would have a Chinese name hit `ENAMETOOLONG` at 86 characters) |
+| query | `overwrite` | **only the literal `1`** counts as overwriting; default/`0`/`true`/anything else is "do not overwrite" |
+| body | raw bytes | ⚠ **not multipart**, and not JSON/base64 either: what the portal has to carry is exactly the bytes that sit on disk, so multipart's boundary parsing, memory buffering and file-name encoding problems are all unwanted |
 
 #### 4.14-2 闸门顺序（顺序本身是判据）
 
