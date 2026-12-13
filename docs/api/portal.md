@@ -3641,30 +3641,30 @@ Two details are worth recording on their own:
 
 ---
 
-### 4.16 管理台「关于」：版本三格（`GET /api/admin/version`，issue #586）
+### 4.16 Admin console "About": the three version cells (`GET /api/admin/version`, issue #586)
 
-**要治的是什么**：版本号在本仓存在于五处（`package.json` / 镜像内 `build-info.json` / 运行时读取 /
-`containers.agent_version` / tag+digest），而**界面上一个读面都没有**。代价已经在 2026-11-16 付过一次：
-发 v0.1.69 时宿主工作树停在 0.1.68，`docker compose build station-portal` 烘的就是那份树 ⇒ 真机上
-**FDE 报 0.1.69、portal 报 0.1.68 分裂一小时，没有任何机器判据发现它**（portal 镜像当时没有
-`build-info.json`，`ci.yml` 的 ⑤′ tripwire 只查 FDE 镜像）。
+**What this cures**: the version number lives in five places in this repo (`package.json` / `build-info.json` inside the image /
+the runtime read / `containers.agent_version` / tag+digest), while **the UI had not a single read surface**. The price was paid once already on 2026-11-16:
+v0.1.69 was shipped while the host working tree sat at 0.1.68, so `docker compose build station-portal` baked exactly that tree ⇒ on the real machine
+**the FDE said 0.1.69 and portal said 0.1.68, split for an hour, and no machine judgement noticed it** (the portal image then had no
+`build-info.json`, and the ⑤′ tripwire in `ci.yml` only checked the FDE image).
 
-**口径（不是「选一个信」，是只有一条读法）**：
+**The rule (not "pick one to trust" — there is exactly one way to read them)**:
 
-| 格 | 唯一来源 | 取不到 |
+| Cell | Sole source | When it cannot be read |
 |---|---|---|
-| 服务端（portal 镜像） | portal 镜像内 `/app/build-info.json` 的 `station_version`（`portal/Dockerfile` 末尾烘入） | `unknown` |
-| 平台侧引擎 | 同一份 `build-info.json` 的 `engine_version` | `unknown` |
-| 每台 FDE 的引擎 | `containers.agent_version`（**派生副本**：provision 写入 + 心跳回报，**不是**这个镜像现在的值） | `unknown` |
+| Server side (portal image) | `station_version` inside `/app/build-info.json` in the portal image (baked at the end of `portal/Dockerfile`) | `unknown` |
+| Platform-side engine | `engine_version` from that same `build-info.json` | `unknown` |
+| Per-FDE engine | `containers.agent_version` (a **derived copy**: written by provision plus reported by heartbeat, **not** what this image runs right now) | `unknown` |
 
-三格**不许互抄**；`package.json` 是**构建输入**（dev 源码态的退路，`server.source` 会显式说它是 `package`），
-git tag / 镜像 tag / digest 是「我想要哪份」而不是「跑的是什么」。`ci.yml` 的 portal tripwire 与
-`release.yml` ④ 保证镜像里那四格真烘进去了（口径全文见 `docs/ops/ci-release.md` 与 `runner/Dockerfile:155`）。
+The three cells **must never be copied from one another**; `package.json` is **build input** (the fallback for the dev source-tree state, and `server.source` says out loud that it is `package`),
+while a git tag / image tag / digest says "which build I wanted", not "what is running". The portal tripwire in `ci.yml` and
+`release.yml` ④ guarantee that those four cells really were baked into the image (the full rule text is in `docs/ops/ci-release.md` and `runner/Dockerfile:155`).
 
-**请求**：`GET /api/admin/version`（无参数）。鉴权同其余 `/api/admin/*`（`requireAdmin`：无会话 `401 unauthorized`、
-非 admin `403 forbidden`）；只读 ⇒ 非 GET 不落在本端点（`404 not_found`，**不新增错误码**）。
+**Request**: `GET /api/admin/version` (no parameters). Authentication is the same as for the rest of `/api/admin/*` (`requireAdmin`: no session ⇒ `401 unauthorized`,
+non-admin ⇒ `403 forbidden`); read-only ⇒ a non-GET never lands on this endpoint (`404 not_found`, **no new error code**).
 
-**响应** `200 application/json`：
+**Response** `200 application/json`:
 
 ```json
 {
@@ -3683,82 +3683,82 @@ git tag / 镜像 tag / digest 是「我想要哪份」而不是「跑的是什�
 }
 ```
 
-- **所有版本格都是字符串，缺就是字面量 `unknown`**（永不 `undefined` / 空串 / `0`）：一个看起来合法的
-  假值比空值毒（`runner/lib/build-info.js` 顶部记的 `0.1.0` 事故）。
-- `server.source` ∈ `build-info` | `env` | `package` | `unknown`：这一格到底从哪儿读的。镜像里应当是
-  `build-info`；本地源码态是 `package`（此时 `revision`/`builtAt` 必然是 `unknown`，**那是事实**）。
-  portal 侧在入口**屏蔽** `ERIX_AGENT_VERSION`（那是 provisioner 注入给 FDE 容器的旋钮，
-  `portal/src/provisioner.js:281`），所以这里的引擎号不可能来自环境变量冒充（评审阻断一）。
-- **`provenance.server` / `provenance.platformEngine` 是由 `source` 推导的，不是常量**（复验阻断）：
-  `build-info → "build-info.json"`、`package → "package.json"`、`env → "env"`、认不出 → `"unknown"`。
-  写死 `'build-info.json'` 在**本 PR 之前构建的旧 portal 镜像**上就是说谎——那份镜像里根本没有
-  `build-info.json`，读取退到 `node_modules/erix-agent/package.json`，面板上的引擎号确实是它。
-  ⚠ `source` 是**整次读取共用的**（`readBuildInfo()` 只出一个），所以这两格**必然同源**（同一个文件）；
-  `provenance` 里 `package.json` 那一支就是「这是源码态退路 / 旧镜像，不是镜像构建产物」的显式说法。
-  **有值才谈来源**（第三轮评审 nit）：`platformEngine.version` 是 `unknown` 时 `provenance.platformEngine`
-  也降成 `"unknown"` —— `source` 会因为根 `package.json` 可读而置 `package`，但那份
-  `node_modules/erix-agent/package.json` 可能根本不存在，此时给一个没值的格子标上来源就是冒充。
-  `server` 那格不需要这道闸门（它的值就出自根 `package.json`，`source` 是 `package` 时必然读到了）。
-- `buildInfoPath` = **实际去读的那条路径**（`STATION_BUILD_INFO_PATH` / `ERIX_BUILD_INFO_PATH` /
-  代码入参三个旋钮都能改它，前两个是契约测试的注入点 ⇒ 「路径被改过」必须在界面上可见）。
-  它只证明「读了这条路径」，**证明不了「读到了」**——读到没有看 `provenance`。`/api/health` **不带**这一格
-  （公开端点不泄露部署路径，§5.1 的形状仍是 `station`/`revision`/`builtAt` 三格）。
-- `localBuild` 是**顶层真布尔**（issue #643 B）：`true` = 这份 portal 构建**没身份**（`revision`
-  是 `unknown` ⇒ 镜像里 `build-info.json` 没烘那一格，典型成因是本地 `docker compose build` 没传
-  `STATION_REVISION`），**不能当发布件对账**（拿镜像 tag / digest 去对也对不上）。
-  算法**只在服务端**（`portal/src/version-info.js#isLocalBuild`），判据是 `revision` 而**不是** `builtAt`
-  （后者是另一个 ARG，它单独缺不说明这份构建没身份——拿它当判据会把真发布件报成本地构建）。
-  为什么放顶层而不是塞进 `server`：`server` 那条「每一格都是字符串、缺就是 `unknown`」的不变式
-  止于版本格，布尔旗标不属它（同一层的旗标先例是 `fdesPresent`）。同一句话也进了启动日志
-  （`serve()` 里 `loadConfig()` 之后、`migrate()` 之前喊一条）：`docker logs station-portal
-  | grep local-build`。**发布件两者都静默**——天天喊的告警等于没有告警。
-  `/api/health` **不带**这一格（§5.1 的三格形状是 #586 定稿）。
-- `fdesPresent:false` ⇒ 这一段**读不到**（查 `containers` 抛错），与「服务端说没有 FDE」（`fdesPresent:true`
-  + 空数组）是两件事（#350 同口径）；本端点因此**始终 200**，不把面板打成 500。
-- `snapshot:"provision"` 是**机器可读的口径标注**，前端据此必须渲染「provision 时快照」字样；
-  标注缺失时页面说「口径未给出」，**不许默认当成快照**。
+- **Every version cell is a string, and missing means the literal `unknown`** (never `undefined` / an empty string / `0`): a plausible-looking
+  fake value is more poisonous than an empty one (the `0.1.0` incident recorded at the top of `runner/lib/build-info.js`).
+- `server.source` ∈ `build-info` | `env` | `package` | `unknown`: where this cell was actually read from. Inside an image it should be
+  `build-info`; a local source tree is `package` (then `revision`/`builtAt` are necessarily `unknown` — **that is the truth**).
+  portal **blanks out** `ERIX_AGENT_VERSION` at the entry point (that is the knob the provisioner injects into FDE containers,
+  `portal/src/provisioner.js:281`), so the engine version here can never be an environment-variable impostor (review blocker one).
+- **`provenance.server` / `provenance.platformEngine` are derived from `source`, they are not constants** (re-verification blocker):
+  `build-info → "build-info.json"`, `package → "package.json"`, `env → "env"`, unrecognised → `"unknown"`.
+  Hard-coding `'build-info.json'` would be a lie on **old portal images built before this PR** — that image has no
+  `build-info.json` at all, the read falls back to `node_modules/erix-agent/package.json`, and the engine version on the panel really is it.
+  ⚠ `source` is **shared by the whole read** (`readBuildInfo()` yields exactly one), so these two cells **necessarily share one source** (the same file);
+  the `package.json` branch inside `provenance` is the explicit way of saying "this is the source-tree fallback / an old image, not an image build product".
+  **Only talk about a source once there is a value** (third-round review nit): when `platformEngine.version` is `unknown`, `provenance.platformEngine`
+  also drops to `"unknown"` — `source` would be set to `package` because the root `package.json` is readable, yet that
+  `node_modules/erix-agent/package.json` may not exist at all, and stamping a source on a cell that has no value is an impostor.
+  The `server` cell does not need this gate (its value comes out of the root `package.json`, so when `source` is `package` it was necessarily read).
+- `buildInfoPath` = **the path actually read** (all three knobs can change it: `STATION_BUILD_INFO_PATH` / `ERIX_BUILD_INFO_PATH` /
+  the code argument; the first two are the contract tests' injection points ⇒ "the path was changed" must stay visible in the UI).
+  It only proves "this path was read", it **cannot prove "something was read"** — for that look at `provenance`. `/api/health` **does not carry** this cell
+  (a public endpoint must not leak deployment paths; the §5.1 shape is still the three cells `station`/`revision`/`builtAt`).
+- `localBuild` is a **top-level real boolean** (issue #643 B): `true` = this portal build **has no identity** (`revision`
+  is `unknown` ⇒ `build-info.json` in the image never baked that cell, typically a local `docker compose build` that never passed
+  `STATION_REVISION`), so it **must not be reconciled as a release build** (matching by image tag / digest fails too).
+  The algorithm lives **on the server only** (`portal/src/version-info.js#isLocalBuild`), and the judgement is `revision`, **not** `builtAt`
+  (the latter is a separate ARG, and its absence alone does not make the build identity-less — judging by it would report real release builds as local builds).
+  Why the top level instead of stuffed into `server`: the `server` invariant "every cell is a string, missing is `unknown`"
+  stops at the version cells, and a boolean flag is not part of it (the flag precedent at the same level is `fdesPresent`). The same sentence also went into the start-up log
+  (one line inside `serve()`, after `loadConfig()` and before `migrate()`): `docker logs station-portal
+  | grep local-build`. **A release build is silent on both** — an alarm that shouts every day is the same as no alarm.
+  `/api/health` **does not carry** this cell (the three-cell shape of §5.1 is the final draft of #586).
+- `fdesPresent:false` ⇒ this block **could not be read** (the `containers` query threw), which is a different thing from "the server says there is no FDE" (`fdesPresent:true`
+  + an empty array) (#350 uses the same rule); this endpoint therefore **always returns 200** and never turns the panel into a 500.
+- `snapshot:"provision"` is a **machine-readable rule annotation**, and on it the frontend must render the wording `provision 时快照` — literally "snapshot taken at provision",
+  the string emitted at `portal/frontend/src/i18n/locales/zh-CN.ts:1788`; when the annotation is missing the page says `口径未给出` — "no rule given", and it **must not treat it as a snapshot by default**.
 
-**不做**：不做用户侧（工作台）版本展示——两个引擎数并排给 FDE 看需要解释文案，那会变成第二个会漂的账；
-不改 `containers.agent_version` 的写入链（只加读面），也不做「期望版本 vs 实际版本」的 canary 对账（需另开列）。
+**Not done**: no user-side (workbench) version display — putting two engine numbers side by side for an FDE would need explanatory copy, and that would become a second ledger that can drift;
+the write chain of `containers.agent_version` is not touched (only a read surface was added), and there is no "expected version vs actual version" canary reconciliation (that needs its own column).
 
-> 实现：`portal/src/version-info.js`（三格的唯一读法 + 面板聚合）、`portal/src/build-info.js`
-> （`runner/lib/build-info.js#readBuildInfo()` 的镜像副本，由测试钉同步）、`portal/src/http.js`（端点转发）、
-> 前端 `portal/frontend/src/lib/versionSurface.ts` + `views/AdminAboutView.vue`（`#/admin/about`）。
-> 单测：`portal/test/admin-version-panel.test.js`（后端三段/鉴权/降级）、
-> `portal/test/version-surface.test.js`（**三格来源锁死** + provenance 推导/路径可见 + 镜像与工作流的判据自证）、
-> `portal/test/local-build-surface.test.js`（#643 B：**本地构建自曝**——判别位只认 revision、日志腿、
-> 面板/端点的顶层 `localBuild`、以及 `cli.js` 的接线锁）、
-> `portal/test/health-version.test.js`（§5.1 的 `version` 块）、
-> `portal/frontend/src/views/AdminAboutView.spec.ts`（渲染面与不猜数；含 #643B 的三态渲染与
-> 「前端不许从 revision 自己推」那条反向红线）。
+> Implementation: `portal/src/version-info.js` (the single read path for the three cells plus the panel aggregation), `portal/src/build-info.js`
+> (the image-side copy of `runner/lib/build-info.js#readBuildInfo()`, pinned in sync by a test), `portal/src/http.js` (endpoint forwarding),
+> frontend `portal/frontend/src/lib/versionSurface.ts` + `views/AdminAboutView.vue` (`#/admin/about`).
+> Unit tests: `portal/test/admin-version-panel.test.js` (the three backend segments / authentication / degradation),
+> `portal/test/version-surface.test.js` (**the three sources locked** plus provenance derivation / path visibility plus the self-proof of the image and workflow judgement),
+> `portal/test/local-build-surface.test.js` (#643 B: **local builds self-expose** — the discriminator bit looks only at revision, the log leg,
+> the top-level `localBuild` on the panel/endpoint, and the wiring lock in `cli.js`),
+> `portal/test/health-version.test.js` (the `version` block of §5.1),
+> `portal/frontend/src/views/AdminAboutView.spec.ts` (the rendering surface and no guessing numbers; includes the three-state rendering of #643B and
+> the reverse red line "the frontend must not derive it from revision itself").
 
-**真机 e2e（issue #603）——发版部署后跑一次，它才是「镜像里烘的是哪份」的机器判据**：
-单测钉的是「读法只有一条」，证不了**真机上那份镜像里到底烘了什么**。v0.1.69 那起事故（portal 烘了停在
-0.1.68 的旧工作树，分裂一小时无人发现）只能由「容器内 `/app/build-info.json` ⇄ `/api/health` ⇄
-`/api/admin/version` ⇄「关于」面板」四处**逐格对账**拦住 —— 就是这支脚本。
+**Real-machine e2e (issue #603) — run once after a release deployment; it is the machine judgement for "which build is baked into the image"**:
+The unit tests pin "there is exactly one read path"; they cannot prove **what that image on the real machine actually baked**. The v0.1.69 incident (portal baked
+the old working tree parked at 0.1.68, split for an hour with nobody noticing) can only be stopped by reconciling, cell by cell, the four places
+`/app/build-info.json` inside the container ⇄ `/api/health` ⇄ `/api/admin/version` ⇄ the "About" panel — that is exactly what this script does.
 
 ```bash
-npm run test:integration:version          # API 腿（A1/A2/A3）+ 容器腿（C1 逐格对账）
-E2E_UI=1 npm run test:integration:version # 再加 UI 腿：playwright 真浏览器进 #/admin/about + 截图
+npm run test:integration:version          # API legs (A1/A2/A3) plus the container leg (C1 cell-by-cell reconciliation)
+E2E_UI=1 npm run test:integration:version # adds the UI leg: a real playwright browser into #/admin/about plus a screenshot
 ```
 
-脚本：`portal/integration/version-surface-e2e.mjs`。**验的就是这台机器上活着的那套栈**（与 wp2a/wp3b/
-wp5/wp6 的「起一套隔离栈」相反：新栈必然自洽，拿它验版本没有意义），所以它**不**碰 compose、
-**不**进 CI（同一个理由，见 `docs/ops/ci-release.md` §6）、也**不**被根 `npm test` 收进去。
-三种情况**整腿 skip 并打印原因**（`rc` 仍是 0 —— 既不静默 pass，也不把「没环境」报成产品坏了）：
+Script: `portal/integration/version-surface-e2e.mjs`. **What it verifies is the very stack alive on this machine** (the opposite of the "bring up an isolated stack"
+of wp2a/wp3b/wp5/wp6: a fresh stack is necessarily self-consistent, so verifying versions with it proves nothing), so it does **not** touch compose,
+does **not** go into CI (same reason, see `docs/ops/ci-release.md` §6), and is **not** collected by the root `npm test` either.
+In three situations the **whole leg skips and prints the reason** (`rc` is still 0 — neither a silent pass, nor reporting "no environment" as a broken product):
 
-| 腿 | 需要什么 | 缺了会 skip 的场合 |
+| Leg | What it needs | Situations that skip when something is missing |
 |---|---|---|
-| API（默认跑） | `PORTAL_URL`（缺省 `http://127.0.0.1:${PORTAL_HOST_PORT:-18080}`）连得上；`ADMIN_PASSWORD_FILE`（缺省指向冷层记录的口令文件，见 `~/projects/docs/station-dev-machine.md`，AGENTS.md §4.1）里的 `ADMIN_LOGIN`（缺省 `admin`）能**口令直通** | 栈没起 / 口令已轮换 / 这个账号开了 TOTP 或邮箱码（本脚本只会第一步） |
-| 容器 | `docker` 可用（直连或本机 docker 组包装，见冷层）、`PORTAL_CONTAINER`（缺省 `station-portal`）在跑、镜像里有 `/app/build-info.json` | 没 docker；或镜像是 #586 **之前**烘的（里面根本没那个文件 —— 那正是本节说的 `source=package` 场合） |
-| UI（点名才跑） | `E2E_UI=1` + `PLAYWRIGHT_CONTAINER`（缺省 `erix_station_playwright`）在跑且容器内有 `/app/node_modules/playwright` | 没点名（真浏览器要几十秒），或那个容器不在跑/没装 playwright。UI 腿用**容器里的** playwright，仓库**不**加这个依赖 |
+| API (runs by default) | `PORTAL_URL` (default `http://127.0.0.1:${PORTAL_HOST_PORT:-18080}`) reachable; the `ADMIN_LOGIN` inside `ADMIN_PASSWORD_FILE` (default points at the password file recorded in cold storage, see `~/projects/docs/station-dev-machine.md`, AGENTS.md §4.1) (default `admin`) must **log straight in with the password** | stack not up / password rotated / this account has TOTP or an email code (this script only does the first step) |
+| Container | `docker` usable (directly, or through the local docker-group wrapper recorded in cold storage), `PORTAL_CONTAINER` (default `station-portal`) running, and `/app/build-info.json` present in the image | no docker; or the image was baked **before** #586 (it simply has no such file — which is exactly the `source=package` case this section describes) |
+| UI (only when named) | `E2E_UI=1` plus `PLAYWRIGHT_CONTAINER` (default `erix_station_playwright`) running with `/app/node_modules/playwright` inside it | not named (a real browser takes tens of seconds), or that container is not running / playwright is not installed. The UI leg uses the playwright **inside the container**; the repo does **not** add this dependency |
 
-可改的坐标（同一台机器上验别的栈）：`PORTAL_URL` / `PORTAL_HOST_PORT` / `PORTAL_CONTAINER` /
-`ADMIN_LOGIN` / `ADMIN_PASSWORD_FILE` / `E2E_UI` / `E2E_UI_BASE`（缺省 `https://admin.fde.erix.vip:9443`）/
-`PLAYWRIGHT_CONTAINER` / `E2E_SHOT_HOST`（截图落点，缺省 `/tmp/version-surface-e2e.png`）。
-⚠ 本地 `docker compose build station-portal` 不带 `STATION_REVISION`/`STATION_BUILD_DATE` 时，
-`revision`/`built_at` 就是 `unknown`（上面 compose 注释那条）—— 脚本对此**只提示不报红**（红的是
-`station` 那格，以及四处**逐格不相等**）；发布路径的 unknown 由 `ci.yml` 的 portal tripwire 拦。
+Coordinates you may change (to verify a different stack on the same machine): `PORTAL_URL` / `PORTAL_HOST_PORT` / `PORTAL_CONTAINER` /
+`ADMIN_LOGIN` / `ADMIN_PASSWORD_FILE` / `E2E_UI` / `E2E_UI_BASE` (default `https://admin.fde.erix.vip:9443`) /
+`PLAYWRIGHT_CONTAINER` / `E2E_SHOT_HOST` (where the screenshot lands, default `/tmp/version-surface-e2e.png`).
+⚠ When a local `docker compose build station-portal` omits `STATION_REVISION`/`STATION_BUILD_DATE`, then
+`revision`/`built_at` are `unknown` (that compose comment above) — for this the script **only notes, it does not flag red** (red is
+the `station` cell, plus the four places **not equal cell by cell**); unknowns on the release path are blocked by the portal tripwire in `ci.yml`.
 
 ### 4.17 能力市场（`/api/market/*` 与 `/api/admin/market/*`，issue #595）
 
