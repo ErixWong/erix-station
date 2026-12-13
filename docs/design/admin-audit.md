@@ -1,99 +1,99 @@
-# 管理台审计：覆盖、可查性、原子性（设计稿）
+# Admin-console audit: coverage, queryability, atomicity (design draft)
 
 > English (authoritative) · [简体中文](admin-audit.zh.md)
 
-> 状态：设计稿 v2（2026-12-01，含当日用户裁决；见 §10）。**各片均已落地**：A（PR #989）/A2（llm 类 3）/A3（updateUser 同事务 + changes{from,to}）/A4（PR #995：updateUser + deleteUser 共用末位 admin 的 `pg_advisory_xact_lock` + `last_admin` 护栏）/B（读面）/C（覆盖闸 + `0052` target 索引）/D（登录失败审计 #992）——逐片判据见 §9。
-> 上游：规格 [`fde-platform.md`](fde-platform.md) §7.1（「本地 admin 的每次登录/操作强制审计 + 告警」）、
-> §14（保留 10 年，`:359`）；原理 [`principles.md`](principles.md) 原理二（授权集中才可能审计）。
-> 已有实现：读面 #964（`GET /api/admin/audit` + `AdminAuditView.vue`）、时间区间 #946 ④。
-> 本文补的是那两次**没覆盖到的三件事**：哪些操作还没被写、写下去的东西能不能查、写入失败时账会不会缺。
+> Status: design draft v2 (2026-12-01, includes that day's user decision; see §10). **All slices have landed**: A (PR #989) / A2 (the 3 llm writes) / A3 (updateUser in one transaction + changes{from,to}) / A4 (PR #995: updateUser + deleteUser share the trailing-admin `pg_advisory_xact_lock` + the `last_admin` guard) / B (read side) / C (coverage gate + `0052` target index) / D (login-failure audit #992) — per-slice criteria in §9.
+> Upstream: spec [`fde-platform.md`](fde-platform.md) §7.1 ("every local-admin login/operation is force-audited + alerted"),
+> §14 (10-year retention, `:359`); principle [`principles.md`](principles.md) Principle 2 (auditing is only possible when authorization is centralized).
+> Existing implementation: read side #964 (`GET /api/admin/audit` + `AdminAuditView.vue`), time range #946 ④.
+> This document fills the three things **those two rounds did not cover**: which operations are still not written, whether what is written can be queried, and whether the ledger goes missing when a write fails.
 
 ---
 
-## 1. 现状（2026-12-01 现验，不是记忆）
+## 1. Current state (verified live on 2026-12-01, not from memory)
 
-### 1.1 已有的东西（别重做）
+### 1.1 What already exists (do not rebuild)
 
-| 件 | 落点 |
+| Item | Where it lives |
 |---|---|
-| 表 | `docs/data/schema.sql:473`（`audit_log`，只追加；索引 `:481` ts、`:482` (actor_id, ts)） |
-| 写入口 | `portal/src/auth.js:439` `audit()`（**best-effort，失败会抛，不吞**）；各模块另有同事务写（见 §5） |
-| 读面 | `portal/src/http.js:1976` 路由 → `handleAdminAudit`（`:3017` 起）：keyset `before`、`action` 前缀、`actor`（uuid 或 login）、`from`/`to`、`limit`（默认 50 / 上限 200） |
-| 页面 | `portal/frontend/src/views/AdminAuditView.vue`（挂 `AdminLayout.vue:102` 的 observe 组） |
-| 契约 | `docs/api/portal.md` §4.25（`:4990` 起）、`docs/data/model.md` §1.15（`:372`） |
+| Table | `docs/data/schema.sql:473` (`audit_log`, append-only; index `:481` ts, `:482` (actor_id, ts)) |
+| Write entry | `portal/src/auth.js:439` `audit()` (**best-effort, throws on failure, does not swallow**); each module has its own same-transaction writes (see §5) |
+| Read side | `portal/src/http.js:1976` route → `handleAdminAudit` (from `:3017`): keyset `before`, `action` prefix, `actor` (uuid or login), `from`/`to`, `limit` (default 50 / max 200) |
+| Page | `portal/frontend/src/views/AdminAuditView.vue` (mounted in the observe group of `AdminLayout.vue:102`) |
+| Contract | `docs/api/portal.md` §4.25 (from `:4990`), `docs/data/model.md` §1.15 (`:372`) |
 
-### 1.2 现网实测（`station-db`，只读 SELECT，2026-12-01）
+### 1.2 Measured against production (`station-db`, read-only SELECT, 2026-12-01)
 
-现网 `audit_log` 共 **55 个不同 action**、约 4 千行。分布形状（摘）：
+Production `audit_log` has **55 distinct actions** in total, about 4 thousand rows. Shape of the distribution (excerpt):
 
 - `auth.login_success` 1531 / `auth.forward_auth` 668 / `admin.fde_sessions_listed` 418 / `run.claim` 353 / `run.finish` 335
 - `admin.user_created` 33 / `admin.user_updated` 25 / `admin.platform_prompts_updated` 77 / `llm.config_updated` 31
-- **零行**：`admin.git_host_*`、`admin.llm_provider_*`、`admin.llm_model_*`、`admin.llm_budget_*`、`admin.macro_template_*`
+- **zero rows**: `admin.git_host_*`, `admin.llm_provider_*`, `admin.llm_model_*`, `admin.llm_budget_*`, `admin.macro_template_*`
 
-最后一行就是本文的主证据：**这几类在代码里根本没写**（不是没触发）。
+That last line is the central evidence of this document: **these families are simply not written in the code** (not that they were never triggered).
 
-### 1.3 覆盖矩阵（写侧，按「改了平台/他人状态」逐端点核）
+### 1.3 Coverage matrix (write side, checked endpoint by endpoint against "changed platform / someone else's state")
 
-| 端点 / 数据层函数 | 现状 | 证据 |
+| Endpoint / data-layer function | Current state | Evidence |
 |---|---|---|
-| `POST /api/admin/users`（建用户） | ✅ `admin.user_created` / `admin.user_reactivated` | `admin.js` `writeUserCreatedAudit`；**#986 片 A3 已落地**：`deferAudit` 保留，但 `http.js` 在**同一 client 事务、`COMMIT` 之前**写审计且不再吞错（§5 类 2） |
-| `PATCH /api/admin/users/:id` | ✅ `admin.user_updated` 带 `details.changes{from,to}`（**#986 片 A3 已落地**） | `admin.js` `updateUser`（行锁 + 严格审计**同事务**）：`details = { changes: { <field>: { from, to } } }`，旧 `fields` 键已删（一份事实一个源：`changes` 的键集就是「改了哪些字段」）⇒「谁把开关从关打开」答得出全貌。`before` 取 `FOR UPDATE` 锁内行（#986 片 A4：邮箱/邮件验证码交叉校验也读锁内 `current`）、`after` 取本次真正写库值，口径走 `shared/audit-actions.js` 的 `changes()` |
-| `DELETE /api/admin/users/:id` | ✅ `admin.user_deleted` / `admin.user_offboarding_started` | 现网 8 / 19 行 |
-| `reset-password` / `totp-reset` / `totp-enroll` | ✅ | 现网 5 / 2 / 4 行 |
-| `PUT /api/admin/runtime-settings/:key`、`fde-env-settings/:key` | ✅ 同事务 | `runtime-settings.js:1521` `AUDIT_SQL`、`:1771` |
-| `PUT /api/admin/upload/settings` | ✅ 同事务 | `upload-settings.js:172`、`:392` |
-| `PUT /api/admin/prompts/:slug` | ✅ 同事务（单条 CTE） | `platform-prompts.js:261` |
+| `POST /api/admin/users` (create user) | ✅ `admin.user_created` / `admin.user_reactivated` | `admin.js` `writeUserCreatedAudit`; **#986 slice A3 landed**: `deferAudit` is kept, but `http.js` writes the audit **in the same client transaction, before `COMMIT`** and no longer swallows errors (§5 class 2) |
+| `PATCH /api/admin/users/:id` | ✅ `admin.user_updated` with `details.changes{from,to}` (**#986 slice A3 landed**) | `admin.js` `updateUser` (row lock + strict audit **in one transaction**): `details = { changes: { <field>: { from, to } } }`, the old `fields` key is removed (one source per fact: the key set of `changes` is exactly "which fields changed") ⇒ you can answer "who flipped the switch from off to on" in full. `before` reads the row inside the `FOR UPDATE` lock (#986 slice A4: the email / email-verification-code cross-check also reads `current` inside the lock), `after` takes the value actually written to the database this time, the convention goes through `changes()` in `shared/audit-actions.js` |
+| `DELETE /api/admin/users/:id` | ✅ `admin.user_deleted` / `admin.user_offboarding_started` | 8 / 19 rows in production |
+| `reset-password` / `totp-reset` / `totp-enroll` | ✅ | 5 / 2 / 4 rows in production |
+| `PUT /api/admin/runtime-settings/:key`, `fde-env-settings/:key` | ✅ same transaction | `runtime-settings.js:1521` `AUDIT_SQL`, `:1771` |
+| `PUT /api/admin/upload/settings` | ✅ same transaction | `upload-settings.js:172`, `:392` |
+| `PUT /api/admin/prompts/:slug` | ✅ same transaction (single CTE) | `platform-prompts.js:261` |
 | `PUT /api/admin/mail/settings` | ✅ | `http.js:2380` |
 | `POST /api/admin/mail/test` | ✅ | `admin.mail_test_sent` |
-| 市场：`POST/PUT items`、`publish/retire`、`secrets` | ✅ | `http.js:2618/2637/2669/2691` |
+| Market: `POST/PUT items`, `publish/retire`, `secrets` | ✅ | `http.js:2618/2637/2669/2691` |
 | `PUT/DELETE /api/admin/mcp/credentials/:s/:k` | ✅ | `mcp-credentials.js:144/162` |
 | `PUT/DELETE /api/admin/fdes/:n/git-credential` | ✅ | `git-credential.js:269` |
-| `PUT /api/admin/tls`、`tls/rollback` | ✅ | 现网 `admin.tls_updated` 4 / `admin.tls_rolled_back` 3 |
+| `PUT /api/admin/tls`, `tls/rollback` | ✅ | production `admin.tls_updated` 4 / `admin.tls_rolled_back` 3 |
 | `POST /api/admin/fdes/:n/provision` | ✅ | `provisioner.js:523/1008/1056` |
 | `POST /api/admin/fdes/:n/ports/block` | ✅ | `admin.js:305` `recordFdePortsBlockMovedAudit` |
-| `PUT /api/admin/fdes/:n/llm`（模型白名单） | ✅ `llm.config_updated` | `llm.js:1991` |
-| **`POST/PATCH/DELETE /api/admin/git-hosts`** | ❌ 零审计 | `git-hosts.js:113/137/185` 无任何 audit；`http.js:2314-2340` 也无 |
-| **`POST/PATCH/DELETE /api/admin/llm/providers`** | ❌ 零审计 | `llm.js:417/440/466`；`http.js:2060-2090` |
-| **`POST/PATCH/DELETE /api/admin/llm/models`** | ❌ 零审计 | `llm.js:671/778/912`；`http.js:2084-2122` |
-| **`POST /api/admin/llm/models/:id/block|unblock`** | ❌ 零审计 | `http.js:2124-2131`（**这正是「谁打开了开关」**） |
-| **`PUT /api/admin/fdes/:n/llm/budget`** | ❌ 零审计 | `llm.js:1457` `setFdeBudget` 无 audit；`http.js:2821` |
-| **`POST/PATCH/DELETE /api/admin/macro-templates`** | ❌ 零审计 | `macros.js` 全文无 `audit`；`http.js:1981-2000` |
-| 读他人私域：`fdes/:n/{sessions,files,dirs,ports}` | ✅ `admin.fde_*_listed` / `_read` | `admin.js:281/293` 等 |
-| 读他人私域：`GET /api/admin/llm/key-usage`、`GET /api/admin/mail/settings`、`GET /api/admin/mcp/credentials` | ❌ 不审计 | `admin.js:279` 的注释自己承认「评审已查实现有 admin GET 并未一致落实审计」 |
-| **登录失败（口令错 / TOTP 错 / 邮箱码错 / 账号停用 / 限流打满）** | ✅ 已补（片 D，PR #992） | 当时现验：`http.js:4742` 口令错只 `recordFailure` 限流计数，不写账；全仓只有 `auth.login_malformed_hash` 与 `auth.login_success`，现网 `auth.*` 里**没有**任何 `login_failed` 动作 |
+| `PUT /api/admin/fdes/:n/llm` (model allowlist) | ✅ `llm.config_updated` | `llm.js:1991` |
+| **`POST/PATCH/DELETE /api/admin/git-hosts`** | ❌ zero audit | `git-hosts.js:113/137/185` no audit at all; `http.js:2314-2340` neither |
+| **`POST/PATCH/DELETE /api/admin/llm/providers`** | ❌ zero audit | `llm.js:417/440/466`; `http.js:2060-2090` |
+| **`POST/PATCH/DELETE /api/admin/llm/models`** | ❌ zero audit | `llm.js:671/778/912`; `http.js:2084-2122` |
+| **`POST /api/admin/llm/models/:id/block|unblock`** | ❌ zero audit | `http.js:2124-2131` (**this is exactly "who turned the switch on"**) |
+| **`PUT /api/admin/fdes/:n/llm/budget`** | ❌ zero audit | `llm.js:1457` `setFdeBudget` no audit; `http.js:2821` |
+| **`POST/PATCH/DELETE /api/admin/macro-templates`** | ❌ zero audit | `macros.js` has no `audit` anywhere; `http.js:1981-2000` |
+| Reading someone else's private area: `fdes/:n/{sessions,files,dirs,ports}` | ✅ `admin.fde_*_listed` / `_read` | `admin.js:281/293` etc. |
+| Reading someone else's private area: `GET /api/admin/llm/key-usage`, `GET /api/admin/mail/settings`, `GET /api/admin/mcp/credentials` | ❌ not audited | the comment at `admin.js:279` itself admits that "a review already found that existing admin GET routes do not apply auditing consistently" |
+| **Login failure (wrong password / wrong TOTP / wrong email code / account disabled / rate limit exhausted)** | ✅ added (slice D, PR #992) | verified live at the time: `http.js:4742` on a wrong password only does `recordFailure` rate-limit counting, does not write the ledger; the whole repo has only `auth.login_malformed_hash` and `auth.login_success`, and in production `auth.*` there is **no** `login_failed` action |
 
-**根因**：没有「哪些动作必须被审计」的单一清单，也没有机械闸 ⇒ 新端点靠人记得加。上述 6 类漏掉的端点
-分布在 4 个模块、由不同时期的不同人写，症状一致：**功能能跑，账本没写**。
+**Root cause**: there is no single list of "which actions must be audited" and no mechanical gate ⇒ new endpoints rely on someone remembering to add it. The 6 families of missed endpoints above
+are spread across 4 modules, written by different people at different times, with a consistent symptom: **the feature runs, the ledger is not written**.
 
-**第四类缺口（登录失败无痕）**：成功登录每个分支都写 `auth.login_success`（现网 1531 行），**失败一律不写**
-——口令错只进限流计数（`http.js:4742`），TOTP 错（`:5377`）、邮箱码错（`:5151`）、待定令牌过期（`:5127`）
-都不落账。后果：「有人在爆破某个账号」「某个管理员连续登不进去」这两件最该被看见的事，账本里**一条都没有**。
-用户裁决（2026-12-01）：**admin 的每次登录都要记，包括登录失败**。
+**The fourth gap (login failure leaves no trace)**: every branch of a successful login writes `auth.login_success` (1531 rows in production), but **failures are never written**
+— a wrong password only goes into rate-limit counting (`http.js:4742`), a wrong TOTP (`:5377`), a wrong email code (`:5151`), a pending-token expiry (`:5127`)
+none of them land in the ledger. The consequence: the two things most worth seeing — "someone is brute-forcing an account" and "an admin keeps failing to log in" — have **not a single entry** in the ledger.
+User decision (2026-12-01): **every admin login must be recorded, including login failure**.
 
-**为什么不能拿 LiteLLM 自己的账替代（现验，2026-12-01）**：`litellm` 库里确有 `LiteLLM_AuditLog`
-（列 `changed_by` / `before_value` / `updated_values`，形状正是我们要的），但 **现网实测 0 行**；
-且即使填满也答不了本题：portal 调 LiteLLM 用的是**同一把** `masterKey`（`llm.js:104`），
-`changed_by` 只会是同一个人 ⇒「哪个平台管理员改的」在那一侧**不可得**。
-⇒ LLM provider / model / 预算的改动仍必须写进本站 `audit_log`（§9 片 A2）。
+**Why LiteLLM's own ledger cannot replace this (verified live, 2026-12-01)**: the `litellm` database does have `LiteLLM_AuditLog`
+(columns `changed_by` / `before_value` / `updated_values`, exactly the shape we want), but **measured 0 rows in production**;
+and even if it were filled it cannot answer this question: portal calls LiteLLM with **the same** `masterKey` (`llm.js:104`),
+so `changed_by` will always be the same person ⇒ "which platform admin made the change" is **unavailable** on that side.
+⇒ changes to LLM provider / model / budget must still be written into this site's `audit_log` (§9 slice A2).
 
-**第二类缺口（有账但答不了问题）——#986 片 A3 已落地**：`admin.user_updated` 过去只记字段名不记新旧值（`{fields:[…]}`）。
-审计的用途是回答「谁在什么时候把 X 从 A 改成了 B」，只记「改了 X」等于把最关键的那格留白。
-⇒ 现写侧 `updateUser` 统一带 `details = { changes: { <field>: { from, to } } }`（旧 `fields` 键已删，一份事实一个源：
-`changes` 的键集合就是「改了哪些字段」）。`before` 取更新前读到的当前行（`updateUser` 一次读齐可审计列，不为审计再查库），
-`after` 取本次真正写库值，走 `shared/audit-actions.js` 的 `changes()` 唯一口径。值面纪律不变：
-**布尔 / 枚举 / 短标量（开关、`role`、`status`、`locale`、`email` 等）记真值；口令 / 密钥 / token 只记 `{changed: true}`**。
-本函数当前无可审计的凭据列（`updateUser` 不能改口令）⇒ `sensitive` 为空数组，但**保留参数位**：将来加入凭据类字段必须放进去。
+**The second gap (there is a ledger but it cannot answer the question) — #986 slice A3 landed**: `admin.user_updated` used to record only field names, not the old and new values (`{fields:[…]}`).
+The point of auditing is to answer "who changed X from A to B, and when"; recording only "X changed" leaves the most critical cell blank.
+⇒ the current write side `updateUser` uniformly carries `details = { changes: { <field>: { from, to } } }` (the old `fields` key is removed, one source per fact:
+the key set of `changes` is exactly "which fields changed"). `before` reads the current row read before the update (`updateUser` reads all auditable columns in one pass, not querying the database again just for auditing),
+`after` takes the value actually written this time, going through the single convention `changes()` in `shared/audit-actions.js`. The value-surface discipline is unchanged:
+**booleans / enums / short scalars (switches, `role`, `status`, `locale`, `email`, etc.) record the real value; passwords / secrets / tokens record only `{changed: true}`**.
+This function currently has no auditable credential columns (`updateUser` cannot change a password) ⇒ `sensitive` is an empty array, but **the parameter slot is kept**: if credential-type fields are added later they must be put in.
 
-### 1.4 读面缺口（现验）
+### 1.4 Read-side gaps (verified live)
 
-| # | 现状 | 后果 |
+| # | Current state | Consequence |
 |---|---|---|
-| R1 | `action` 筛选是**客户端**的（`AdminAuditView.vue:11-13` 注释 + `visible` computed，只在已加载 ≤50 行里 `startsWith`） | 想查「谁改过 git host」得先翻页翻到它；后端明明已支持 `action=` 前缀参数却没人发 |
-| R2 | 动作名原样显示 `admin.user_created` | 非实现者读不懂；且没有中英双语 |
-| R3 | 无 `target` 筛选（后端也没有） | 「这个用户被谁动过」查不了——而这正是审计最常问的一句 |
-| R4 | 无 `actor` 输入框（后端支持） | 「这个管理员今天做了什么」查不了 |
-| R5 | 无导出 | 交接 / 合规取证要人肉复制 |
-| R6 | `details` 原样 `<pre>` | 键名含义、值域全靠猜 |
+| R1 | the `action` filter is **client-side** (`AdminAuditView.vue:11-13` comment + `visible` computed, only `startsWith` within the ≤50 rows already loaded) | to find "who changed a git host" you must page until you reach it; the backend already supports the `action=` prefix parameter yet no one sends it |
+| R2 | action names are shown verbatim, e.g. `admin.user_created` | non-implementers cannot read them; and there is no bilingual Chinese/English |
+| R3 | no `target` filter (the backend has none either) | cannot query "who has touched this user" — which is exactly the most common question audit answers |
+| R4 | no `actor` input box (the backend supports it) | cannot query "what did this admin do today" |
+| R5 | no export | handover / compliance evidence requires manual copying |
+| R6 | `details` shown verbatim in `<pre>` | key-name meanings and value ranges are all guesswork |
 
 ---
 
