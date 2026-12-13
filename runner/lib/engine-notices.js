@@ -235,3 +235,24 @@ export function summarizerFailureNotice(input) {
       + ' was applied and the context was NOT compacted (retry the run)',
   };
 }
+
+/**
+ * issue #1128：run **撞轮数硬上限**（`termination.reason === 'max_rounds_cap'`）时的那一行运维账。
+ *
+ * 为什么需要它：撞墙在数据面上只剩 `runs.termination` 一个字段 + 界面一行红字，**轮数**与**预算**
+ * 谁都没记 ⇒「差多少、该不该再给一轮」只能靠人反查 DB，日志里一个字都没有。
+ *
+ * 口径同本文件其它 notice：只陈述事实（reason / 轮数 / 预算），**不给建议**——要不要续跑是宿主策略
+ * （issue #1128 的方案 C/D），不是这条日志的事；也不改终态、不改事件。
+ */
+export function maxRoundsCapNotice(input) {
+  const { termination, rounds, maxRounds } = input ?? {};
+  const term = termination && typeof termination === 'object' ? termination : {};
+  if (term.reason !== 'max_rounds_cap') return null;
+  return {
+    level: 'warn',
+    msg: `run hit the round budget: termination=${token(term.reason)}, rounds=${num(rounds)},`
+      + ` maxRounds=${num(maxRounds)}`
+      + ' — cut at the hard cap, so the final text may be a half-done job',
+  };
+}

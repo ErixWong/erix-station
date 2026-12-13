@@ -42,7 +42,7 @@ import { isReviewOnly, filterReviewExecutors, filterReviewSchemas } from './lib/
 import { replyLocaleSection } from './lib/reply-locale.js'; // issue #1031：账号语言偏好 ⇒ 强制回复语言（纯函数，见该文件）
 import { createNotesTools } from './lib/notes-tools.js';
 import { createFoldNoteSink } from './lib/fold-notes.js';
-import { engineDiagnosticNotice, summarizerFailureNotice } from './lib/engine-notices.js';
+import { engineDiagnosticNotice, summarizerFailureNotice, maxRoundsCapNotice } from './lib/engine-notices.js';
 import { assertCompactContext } from './lib/compact-knobs.js';
 import { makeStore } from './lib/store.js';
 import { planTranscriptSeed, buildEngineSeedOptions } from './lib/transcript-seed.js';
@@ -1175,6 +1175,10 @@ async function startRun(msg) {
     }
   }
 
+  // issue #1128：轮预算**只在这里读一次**——`config.run.maxRounds` 与终局那条撞墙告警必须是同一个值
+  // （两处各调一次 `parseMaxRounds` 就是两本账：env 被人在 run 中途改过时它们会分叉）。
+  // ⚠ 声明在 `try` **外面**：失败路径（下面的 `catch`）也要读它，声明在 try 块内时 catch 看不见它。
+  const maxRoundsBudget = parseMaxRounds(process.env.ERIX_MAX_ROUNDS);
   try {
     const result = await runToolLoop({
       provider,
@@ -1395,7 +1399,7 @@ async function startRun(msg) {
           // maxRounds：env ERIX_MAX_ROUNDS 可调（默认 16；2026-09-24 用户拍板自 8 上调，与上游
           // judge 常规搭配 DEFAULT_REFLECTION_MIN_ROUNDS=16 对齐）。改值 = 改容器 env + 重建容器，
           // 不需重建镜像（provisioner 注入，docs/env.md 登记）。
-          maxRounds: parseMaxRounds(process.env.ERIX_MAX_ROUNDS),
+          maxRounds: maxRoundsBudget,
           // 0.28 新增的值规则（issue #538）：`config.run.stream` 必须是**布尔**，非布尔在两条路
           // 的入口都抛（`1` / `0` / `"yes"` / `null` 全拒）。本站传 true，保持原样。
           stream: true,
@@ -1549,6 +1553,14 @@ async function startRun(msg) {
     //（≤30 字 / `sanitizeTitle` / prompt / `maxTokens: 512` 各一份），#322 把它收回 portal。
     // 字段本身仍留在信封里（旧 portal 拿到空串 ⇒ 走它的降级链；契约形状不变，见 agentd 透传与
     // `docs/api/portal.md` §9.6 的 `title` 兼容面）。
+    // issue #1128：撞轮数上限在 runner 侧原本**一个字都不记**（只有界面一行红字 + DB 里一个 reason），
+    // 于是「撞在第几轮 / 预算是多少」事后无从回答。只记日志，不改终态、不改事件。
+    const capNotice = maxRoundsCapNotice({
+      termination: result.termination, rounds: result.rounds, maxRounds: maxRoundsBudget,
+    });
+    if (capNotice) {
+      sendIpc(process, { type: MSG.LOG, run_id: runId, level: capNotice.level, msg: capNotice.msg });
+    }
     sendIpc(process, {
       type: MSG.RUN_FINISHED,
       run_id: runId,
@@ -1607,6 +1619,12 @@ async function startRun(msg) {
     const summarizerFailure = summarizerFailureNotice({ termination, error });
     if (summarizerFailure) {
       sendIpc(process, { type: MSG.LOG, run_id: runId, level: summarizerFailure.level, msg: summarizerFailure.msg });
+    }
+    // issue #1128：撞轮数上限也可以是**失败终局**（引擎在硬上限处直接判 `max_rounds_cap` 并把
+    // termination 挂在错误上 ⇒ 走这里）。同一个只读函数、同一本账；只记日志，不改终态、不改事件。
+    const capNotice = maxRoundsCapNotice({ termination, rounds, maxRounds: maxRoundsBudget });
+    if (capNotice) {
+      sendIpc(process, { type: MSG.LOG, run_id: runId, level: capNotice.level, msg: capNotice.msg });
     }
     // issue #1074（工单 261204-04 / S3b）：包装码与根因码**都要进 LOG**。上面那条只讲「是不是摘要器
     // 失败」这一类；这条给的是**所有**失败路径的统一运维锚点——只读 LOG 的人要能一眼看到
