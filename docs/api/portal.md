@@ -2714,68 +2714,68 @@ Request: `{ "decision": "approve", "note": "optional note" }` (`decision`: `appr
 Response `200`: the updated Approval; once the runner polls the decision it continues/terminates that tool call.
 Errors: `404 not_found`; `409 already_decided` (already `approved`/`denied`); `409 approval_expired` (the approval has timed out to `expired`, a late decision is rejected, §9.10).
 
-### 4.9 管理台 LLM 模型管理（`/api/admin/llm/*`，#296）
+### 4.9 Admin console LLM model management (`/api/admin/llm/*`, #296)
 
-整条线 **admin-only**（非 admin ⇒ `403 forbidden`，错误体见 §1.1）。本节只覆盖**模型**这条线，
-重点是把「改名」拆成两个字段——其余（供应商增删、用户 LLM 配置、心跳、价目表）行为以代码与测试为准。
+The whole line is **admin-only** (non-admin ⇒ `403 forbidden`; error body in §1.1). This section covers only the **model** line,
+the focus being to split "rename" into two fields —— for the rest (provider add/delete, user LLM config, heartbeat, price list) the code and the tests are the source of truth.
 
-**一个模型有两个名字，不是一回事**（#296 的整件事就来自把它们当成同一个）：
+**One model has two names, and they are not the same thing** (the whole of #296 came from treating them as one):
 
-| 模型对象字段 | 落在网关的哪里 | 语义 |
+| Model object field | Where it lands in the gateway | Semantics |
 |---|---|---|
-| `model_name`（**调用名**） | deployment **顶层** `model_name` | **操作面**：FDE 请求里实际发的那个名字。`fde_llm_bindings.main_model_id` / `main_model_name`（及 embedding/vision 同名列）与 per-FDE 虚拟 key 的白名单里存的**都是它** |
-| `name`（**显示名**） | `model_info.display_name` | 只影响管理台列表与选择器展示；**缺省时等于调用名**（LiteLLM 的缺省行为，`toModel` 原样回读），改它不影响 FDE 发什么 |
+| `model_name` (**call name**) | deployment **top level** `model_name` | **Operation plane**: the name an FDE request actually sends. What `fde_llm_bindings.main_model_id` / `main_model_name` (and the embedding/vision columns of the same names) store, and what the per-FDE virtual key allowlist stores, **is always this one** |
+| `name` (**display name**) | `model_info.display_name` | Affects only the admin console list and selector display; **defaults to the call name** (LiteLLM's default behaviour, `toModel` reads it back verbatim), changing it does not affect what an FDE sends |
 
-`PATCH /api/admin/llm/models/:id` 请求体字段（全部可选，但至少给一个；`model_info.id` 由服务端按
-路径参数回填，客户端塞了也不算）：
+`PATCH /api/admin/llm/models/:id` request-body fields (all optional, but give at least one; `model_info.id` is filled in by the server from the
+path parameter, so whatever the client puts there does not count):
 
-| 字段 | 类型 | 落点 / 校验 |
+| Field | Type | Landing point / validation |
 |---|---|---|
-| `call_name` | string | **调用名** → 顶层 `model_name`（#296 新增）。必须是非空字符串，服务端 `trim` 后写入；trim 后为空 ⇒ `400 validation_failed` + `details.field='call_name'`；与**另一个**模型的调用名重名 ⇒ `409 model_name_conflict`（见 §1.2）。改它 = 改 FDE 手里正在用的名字 ⇒ 管理台**必须先点一次确认**（确认前零 PATCH，§2 末原则：确认框只准挂在按钮上）；成功后门户立刻对账（下一段） |
-| `name` | string | 显示名 → `model_info.display_name`（**既有语义，一字未动**）。改它不触发任何数据面动作 |
-| `model` | string | 上游模型 id → `litellm_params.model`（不可与别的调用名撞，见上） |
-| `type` | `'text'\|'embedding'\|'rerank'\|'vision'` | 非法值 ⇒ `400 validation_failed`（`details.field='type'`） |
-| `tool_calling` | boolean | 支持 function calling |
-| `context_window` | number \| null | **写侧两条校验**（#318 下限 + #325 形态归一，下一段）：不带键 = 不改、`null` = 没配窗口、其它值必须**是正整数且 ≥ 65536**。落点是 `model_info.context_window`，并同步镜像 `model_info.metadata.context_window`（门户读侧两处都读，必须同源） |
-| `max_tokens` | number | legacy 数据面参数 → `litellm_params.max_tokens`；只接受正整数或 `null`（`null` = 删键） |
-| `max_output_tokens` | number \| null | **单次响应的输出预算上限**（#309 切片 1，下一段）。权威位 `model_info.max_output_tokens`，并**同值自动跟随**写 `litellm_params.max_tokens`；**传 `null` 当前清不掉**：门户会按「清空」发请求（`model_info.max_output_tokens: null` + `litellm_params` 不带 `max_tokens`），但真 LiteLLM v1.103.2 对 JSON `null` 是**忽略**语义（实测 200 而值一字未动，issue **#314**；原因：显式 `null` 只对网关那个 `CLEARABLE_LITELLM_PARAMS` 白名单字段生效，`max_tokens` 不在里面）⇒ 门户侧只能**设值**，要清空得走网关。**出路是 #314 的「按当前窗口 1/4 重设」**（管理台编辑弹窗里的一个按钮，把值填成 `floor(窗口/4)`，只填值不提交），而不是「清空」。硬上限 `≤ floor(context_window/4)` ⇒ 超限 `400 validation_failed`。**读侧读到的是生效值**：没手填过时它是 `floor(context_window/4)` 算出来的（切片 1.5，见下；`context_window` 的形态口径见上面 `context_window` 那两行与「第 3 级」那一条，#316/#325） |
-| `input_cost_per_token` / `output_cost_per_token` | number \| null | 显式定价（§8.31）；管理台按 **USD/1M** 输入输出、原值回读 |
+| `call_name` | string | **call name** → top-level `model_name` (new in #296). Must be a non-empty string; the server writes it after `trim`; empty after trim ⇒ `400 validation_failed` + `details.field='call_name'`; a name collision with **another** model's call name ⇒ `409 model_name_conflict` (see §1.2). Changing it = changing the name an FDE is currently using ⇒ the admin console **must click through a confirmation first** (zero PATCH before confirming, §2 closing principle: a confirmation box may only hang on a button); on success the portal reconciles at once (next paragraph) |
+| `name` | string | display name → `model_info.display_name` (**existing semantics, not one word changed**). Changing it triggers no data-plane action |
+| `model` | string | upstream model id → `litellm_params.model` (must not collide with another call name, see above) |
+| `type` | `'text'\|'embedding'\|'rerank'\|'vision'` | illegal value ⇒ `400 validation_failed` (`details.field='type'`) |
+| `tool_calling` | boolean | supports function calling |
+| `context_window` | number \| null | **two write-side checks** (#318 lower bound + #325 shape normalisation, next paragraph): key absent = no change, `null` = no window configured, any other value must **be a positive integer and ≥ 65536**. The landing point is `model_info.context_window`, mirrored in sync into `model_info.metadata.context_window` (the portal read side reads both places, they must stay same-source) |
+| `max_tokens` | number | legacy data-plane parameter → `litellm_params.max_tokens`; accepts only a positive integer or `null` (`null` = delete the key) |
+| `max_output_tokens` | number \| null | **the output budget ceiling of a single response** (#309 slice 1, next paragraph). Authoritative slot `model_info.max_output_tokens`, and **the same value auto-follows** into `litellm_params.max_tokens`; **passing `null` cannot currently clear it**: the portal sends the request as a clear (`model_info.max_output_tokens: null` + `litellm_params` without `max_tokens`), but real LiteLLM v1.103.2 treats JSON `null` as **ignore** semantics (measured: HTTP 200 while the stored value did not move by one character, issue **#314**; reason: an explicit `null` only takes effect for the gateway's `CLEARABLE_LITELLM_PARAMS` allowlist fields, and `max_tokens` is not in it) ⇒ the portal side can only **set a value**; clearing has to go through the gateway. **The way out is #314's "reset to 1/4 of the current window"** (a button in the admin console edit dialog that fills the value as `floor(window / 4)`, filling only, never submitting), not "clear". Hard ceiling `≤ floor(context_window/4)` ⇒ over the ceiling `400 validation_failed`. **The read side returns the effective value**: when it was never filled in by hand it is computed as `floor(context_window/4)` (slice 1.5, below; for the `context_window` shape rules see the two `context_window` rows above and the "level 3" bullet, #316/#325) |
+| `input_cost_per_token` / `output_cost_per_token` | number \| null | explicit pricing (§8.31); the admin console takes input/output in **USD/1M** and reads the raw value back |
 
-**`context_window` 的写侧校验：硬下限 65536（#318）+ 形态归一（#325）**
+**`context_window` write-side validation: hard lower bound 65536 (#318) + shape normalisation (#325)**
 
-两条都在 `portal/src/llm.js` 的 `validateContextWindow()` 一处完成，**零新错误码**（§8.20：一律 `validation_failed`，细分靠 `details.reason`）：
+Both are done in one place, `validateContextWindow()` in `portal/src/llm.js`, with **zero new error codes** (§8.20: always `validation_failed`, the subdivision rides on `details.reason`):
 
-| 校验 | 拒法 | `details` |
+| Check | Rejection | `details` |
 |---|---|---|
-| **形态**：必须是正整数（唯一判据 `positiveIntOrNull()`，#316） | `400 validation_failed` | `{field:'context_window', reason:'not_positive_integer', min:65536, value:<原值>}` |
-| **下限**：`CONTEXT_WINDOW_MIN = 65_536` | `400 validation_failed` | `{field:'context_window', reason:'too_small', min:65536, value:<原值>}` |
+| **shape**: must be a positive integer (the sole judge is `positiveIntOrNull()`, #316) | `400 validation_failed` | `{field:'context_window', reason:'not_positive_integer', min:65536, value:<actual value>}` |
+| **lower bound**: `CONTEXT_WINDOW_MIN = 65_536` | `400 validation_failed` | `{field:'context_window', reason:'too_small', min:65536, value:<actual value>}` |
 
-- **校验次序（写死了，不得互换）**：`context_window` 的**形态** → `context_window` 的**下限** → 「`max_output_tokens ≤ floor(窗口/4)`」。
-  为什么：否则「窗口 1000 + 上限 500」会先报「上限 250、传入 500」，管理员去改预算，而真正的病因（窗口配错了）被藏起来。
-  PATCH 里这两条还排在**任何网关请求之前**（连读目录那一次都不发）⇒ 窗口配错时**网关零请求、零部分写入**（与 `model_name_conflict` 同一个形状）。
-- **两种 `reason` 的文案都是写给管理员看的**（带算式与出路）：`too_small` → 「上下文窗口不能低于 65536（传入 …）。低于此值平台算不出正的压缩预算（`窗口 − 输出上限 − max(2000, 10%×窗口)`），压缩会静默关闭」；
-  `not_positive_integer` → 「上下文窗口必须是正整数（传入 …）」。前端**不翻译也不自己判**，`error.message` 原样透出（§8.31）。
-- **不带键 / `null` 不设下限**（#318 正文第 3 条）：「没配窗口」是另一条既有口径（配预算时报 `max_output_tokens / context_window_missing`）；
-  而**新建表单留空发的是显式 `null`**（下面「新建与编辑不对称」那一条）⇒ 拒 `null` 会把「建一个没配窗口的模型」（典型：embedding 位）在门户里堵死。
-- **下限只管本次提交的值**：存量/带外配出来的小窗口（例：`context_window: 8000`）仍可以只改预算、只改名字，门户不会因为新下限而拒。
-- ⚠ **落库的是归一后的 `number`，不是调用方原字符串**（#325）：网关 `model_info.context_window`、镜像的 `metadata.context_window`、以及双写的
-  `model_info.max_output_tokens` / `litellm_params.max_tokens` 写的都是 `positiveIntOrNull()` 的结果。此前写侧**原样透传**
-  （带外 `PATCH {"model_info":{"context_window":"262144"}}` 真网关就存成字符串 `'262144'`，2026-10-20 dev 实测）
-  ⇒ 数字串会永久留在目录里。⚠ **读侧（列表 DTO / 心跳下行）仍然原样回读存量值**：写侧归一只保证**今后经门户写入的**永远干净，
-  带外写进来的旧形态靠 #316 的读侧归一兜（runner 不受影响），不靠这里。
-- **定性：产品约束，不是引擎安全必需**（与 1/4 上限同一条定性）；实测依据与「为什么是 64k 而不是 32k」见
-  [`../design/fde-platform.md`](../design/fde-platform.md) §11.5。runner 那道上游闸（#309 切片 2b）**不动**：它兜的是带外配置。
+- **Validation order (hard-wired, the two must not be swapped)**: the **shape** of `context_window` → the **lower bound** of `context_window` → "`max_output_tokens ≤ floor(window / 4)`".
+  Why: otherwise "window 1000 + ceiling 500" would first report "ceiling 250, given 500", the admin would go change the budget, and the real cause (a misconfigured window) would stay hidden.
+  In PATCH these two also run **before any gateway request** (not even the one catalog read is sent) ⇒ when the window is misconfigured there are **zero gateway requests and zero partial writes** (the same shape as `model_name_conflict`).
+- **Both `reason` wordings are written for admins to read** (they carry the arithmetic and the way out): `too_small` → "the context window may not be below 65536 (given …). Below this value the platform cannot compute a positive compression budget (`window − output ceiling − max(2000, 10%×window)`), compression would silently switch itself off";
+  `not_positive_integer` → "the context window must be a positive integer (given …)". The front end **neither translates it nor judges it itself**, `error.message` is surfaced verbatim (§8.31).
+- **No key / `null` sets no lower bound** (#318 body item 3): "no window configured" is a separate pre-existing rule (when setting a budget it reports `max_output_tokens / context_window_missing`);
+  and **a left-empty create form sends an explicit `null`** (the "create and edit are asymmetric" bullet below) ⇒ rejecting `null` would block "creating a model with no window configured" (typically: the embedding slot) dead inside the portal.
+- **The lower bound governs only the value submitted this time**: small windows that already exist or were configured out-of-band (example: `context_window: 8000`) can still have just their budget changed or just their name changed, and the portal will not reject them because of the new lower bound.
+- ⚠ **what is stored is the normalised `number`, not the caller's original string** (#325): the gateway's `model_info.context_window`, the mirrored `metadata.context_window`, and the double-written
+  `model_info.max_output_tokens` / `litellm_params.max_tokens` all receive the result of `positiveIntOrNull()`. Previously the write side **passed values through verbatim**
+  (out-of-band, `PATCH {"model_info":{"context_window":"262144"}}` against a real gateway stored it as the string `'262144'`, measured on dev 2026-10-20)
+  ⇒ a numeric string would stay in the catalog permanently. ⚠ **the read side (list DTO / heartbeat downstream) still reads stored values back verbatim**: write-side normalisation only guarantees that **what the portal writes from now on** is always clean,
+  old shapes written in out-of-band are backstopped by #316's read-side normalisation (the runner is unaffected), not by this.
+- **Classification: a product constraint, not an engine-safety necessity** (the same classification as the 1/4 ceiling); the measured basis and "why 64k rather than 32k" are in
+  [`../design/fde-platform.md`](../design/fde-platform.md) §11.5. The runner's upstream gate (#309 slice 2b) **stays untouched**: it backstops out-of-band configuration.
 
-**`max_output_tokens`：单次响应的输出预算上限（#309 切片 1 + 切片 1.5）**
+**`max_output_tokens`: the output budget ceiling of a single response (#309 slice 1 + slice 1.5)**
 
-背景（**主 agent 已在 pin 的 erix-agent 0.20.0 上实跑复现**，不是推论）：引擎侧算预算的公式是
+Background (**the main agent reproduced it by running it** on the pinned erix-agent 0.20.0, this is not an inference): the engine-side budget formula is
 `budgetTokens = contextWindow − maxOutputTokens − max(2000, ⌈10%·contextWindow⌉)`
-（`src/compact/budget.js:23-25`，调用点 `src/loop/orchestrator.js:1141-1148`，**那段没有 try/catch**）。
-所以这个数不是「填多少算多少」的旋钮：**一旦算出 `budgetTokens ≤ 0`，`runToolLoop` 在第 1 轮之前就抱
-`KitError code=invalid_budget`（`retryable=false`，实测文案 `Computed context budget must be positive
-(got -71)`）⇒ 每个 run 启动即死**，而错误现场只指向引擎，不指向门户里那个输入框
-⇒ **门户必须写之前拦**。（另一件容易搞错的事：填了个「合法但荒谬」的绝对值（例：`ctx=262144` 填
-`200000`）不会报错，但预算只剩 35929 ⇒ 几乎每轮都在压缩 —— 1/4 上限拦的就是这一类。）
+(`src/compact/budget.js:23-25`, call site `src/loop/orchestrator.js:1141-1148`, **that block has no try/catch**).
+So this number is not a knob where "whatever you fill in is what you get": **as soon as `budgetTokens ≤ 0` comes out, `runToolLoop` throws, before the first round, a
+`KitError code=invalid_budget` (`retryable=false`, measured message `Computed context budget must be positive
+(got -71)`) ⇒ every run dies at startup**, and the error site points only at the engine, never at that input box in the portal
+⇒ **the portal must intercept before writing**. (Another easy mistake: filling in an "entirely legal but absurd" absolute value (example: with `ctx=262144` filling
+`200000`) raises no error, but only 35929 of budget is left ⇒ almost every round compacts —— the 1/4 ceiling is exactly what blocks this class.)
 
 - **写侧绑死双写**：`model_info.max_output_tokens`（权威位，门户列表与心跳下行读它）与
   `litellm_params.max_tokens`（**调用方没发 `max_tokens` 时由 LiteLLM 注入给上游的那个值** ——
