@@ -301,45 +301,45 @@ Aggregates: `GET /api/log/stat` (`router/api-router.go:313` + `controller/log.go
 
 ---
 
-## 对照选型文档的验证清单（§5.2 三项待实测项的源码层判定）
+## Verification checklist against the selection document (source-level verdicts on the three §5.2 items that must be [measured])
 
-选型文档 §5.2 要求"选择 new-api 之前必须实测"三项。本次为源码级判定（未运行时实测），判定如下：
+Selection document §5.2 requires that these three items be actually tested before choosing new-api. This pass is a source-level verdict (it was not [measured] at runtime); the verdicts are:
 
-| §5.2 待实测项 | 源码层判定 | 依据与结论 |
+| §5.2 item that must be [measured] | Source-level verdict | Basis and conclusion |
 |---|---|---|
-| **① 额度超限的 HTTP 状态码是否 429** | ❌ **不达标（源码层已可定论，无需实测）** | 令牌已耗尽/过期 → `401` + `{"error":{"message":"Invalid token","type":"new_api_error","code":""}}`（`model/token.go:220-251` + `middleware/auth.go:410-421` + `middleware/utils.go:14-32` + `i18n/locales/en.yaml:47`）；本次预扣不足 → `403` `code=pre_consume_token_quota_failed`（`service/billing_session.go:207-211`、`service/quota.go:396-411`）；用户余额/订阅不足 → `403` `code=insufficient_user_quota`（`service/billing_session.go:388-400`、`relaykit/types/error.go:86`）。429 只用于请求次数限流与上游透传，配额路径无 429，且无配置可改（`service/error.go:140-164` 的 `status_code_mapping` 只作用于 handler 内错误）。→ **agent 侧 `rate_limited, retryable` 无法按设计触发**；按选型文档 §6-2 回退规则「任一不达标即回退 LiteLLM」，此项即触发回退条件。 |
-| **② admin API 建/吊销 key 的脚本化可行性** | ⚠️ **可行但不是一等公民**（自动化需要绕过 3 个摩擦点） | 建：`POST /api/token/`（`router/api-router.go:280`），但**响应不含 id/key**（`controller/token.go:355-358`），需 `GET /api/token/search` + `POST /api/token/:id/key`（或 `POST /api/token/batch/keys`，≤100）两段式；吊销：`DELETE /api/token/:id`、批量 `POST /api/token/batch`；鉴权：PAT（`Authorization: Bearer <PAT>`），但 **PAT 不能自举**——`POST /api/user/token` 需要登录会话 + 密码型 `X-Security-Proof`（`controller/access_token.go:24-49`、`middleware/secure_verification.go:39-49`、`docs/authentication.md`「PAT 调用契约」），portal 必须长期持有账号口令；令牌接口全部 user-scoped、无 admin 代建他人令牌（`controller/token.go:333`）；额度还需另调 `POST /api/user/manage` 给用户充值（`service/billing_session.go:388-400`）。→ **可以脚本化，但编排步骤多、依赖口令、且没有"参数即业务概念"的 admin 契约**；对比 LiteLLM `/key/generate`（返回 key、admin 可代建、`budget`/`models`/`alias` 直给）差距明显。 |
-| **③ v1.0 定稿时间 / 接口漂移风险** | ❌ **风险已被证实为现实**（rc 期间接口仍在变，且文档已落后） | 仍无 v1.0.0 正式版：最新 `v1.0.0-rc.37`（2026-09-11），rc 起点 `v1.0.0-rc.1`（2026-04-29），累计 **65 个 rc tag**，最近 6 周发了 **15 个 rc**（rc.23 08-01 → rc.37 09-11，约 2~3 个/周）；HEAD 在 rc.37 之后 **4 天内又有 25 个 commit**。漂移实例：**rc.1 的 `docs/openapi/api.json` 要求 `New-Api-User` 头且以 session cookie 为主鉴权**（`securitySchemes.NewApiUser1.description` = "必须提供"），**HEAD 已改为 PAT、不再要求 `New-Api-User`、并新增 `docs/authentication.md`**（rc.1 中该文件不存在），文档里明写"升级注意事项：旧 session Cookie 不再使用；升级后现有面板登录会失效"——**正是 portal 依赖的那层接口**。此外当前 OpenAPI 文档已落后实现：token/log/data 三组中 7 条在册路由缺失（含必需的 `POST /api/token/{id}/key`、`POST /api/token/batch/keys`），并仍描述 2 条已废弃接口（`controller/log.go:64-77`）；CI 无文档一致性校验。→ **选择 new-api 意味着把接口漂移成本转嫁到我们的 onboarding/offboarding 编排上**，每次升级都要回归这条 5~6 步的鉴权+令牌链路。 |
+| **① is the HTTP status code for quota exceeded 429** | ❌ **does not meet the bar (already conclusive at the source level, no [measured] needed)** | token already exhausted/expired → `401` + `{"error":{"message":"Invalid token","type":"new_api_error","code":""}}` (`model/token.go:220-251` + `middleware/auth.go:410-421` + `middleware/utils.go:14-32` + `i18n/locales/en.yaml:47`); this request's pre-consume shortfall → `403` `code=pre_consume_token_quota_failed` (`service/billing_session.go:207-211`, `service/quota.go:396-411`); user balance/subscription short → `403` `code=insufficient_user_quota` (`service/billing_session.go:388-400`, `relaykit/types/error.go:86`). 429 is used only for request-count rate limiting and upstream pass-through, no quota path carries 429, and no configuration can change that (`status_code_mapping` at `service/error.go:140-164` only acts on errors inside the handler). → **the agent-side `rate_limited, retryable` cannot fire as designed**; per the selection document §6-2 fallback rule "any single item below the bar falls back to LiteLLM", this item alone triggers the fallback condition. |
+| **② scriptability of admin-API key creation / revocation** | ⚠️ **feasible but not a first-class citizen** (automation has to work around 3 friction points) | create: `POST /api/token/` (`router/api-router.go:280`), but **the response carries no id/key** (`controller/token.go:355-358`), so the two-step `GET /api/token/search` + `POST /api/token/:id/key` is required (or `POST /api/token/batch/keys`, ≤100); revoke: `DELETE /api/token/:id`, batch `POST /api/token/batch`; authentication: PAT (`Authorization: Bearer <PAT>`), but **a PAT cannot bootstrap itself** -- `POST /api/user/token` needs a login session plus a password-type `X-Security-Proof` (`controller/access_token.go:24-49`, `middleware/secure_verification.go:39-49`, `docs/authentication.md` section "PAT call contract"), so portal must hold the account password long-term; every token endpoint is user-scoped and there is no admin-side creation for other users (`controller/token.go:333`); quota additionally needs `POST /api/user/manage` to top the user up (`service/billing_session.go:388-400`). → **it can be scripted, but with many orchestration steps, a password dependency, and no admin contract where "the parameters are the business concepts"**; contrasted with LiteLLM `/key/generate` (returns the key, admin may act on behalf of a user, `budget`/`models`/`alias` handed over directly) the gap is obvious. |
+| **③ v1.0 finalisation timing / interface drift risk** | ❌ **the risk is proven to be real** (interfaces still change during the rc period, and the documentation already lags) | still no v1.0.0 release: latest `v1.0.0-rc.37` (2026-09-11), rc starting point `v1.0.0-rc.1` (2026-04-29), **65 rc tags** in total, **15 rc releases** in the last 6 weeks (rc.23 08-01 → rc.37 09-11, roughly 2~3 per week); HEAD has **another 25 commits within 4 days** after rc.37. Drift instances: **at rc.1 `docs/openapi/api.json` required the `New-Api-User` header and used the session cookie as the primary authentication** (`securitySchemes.NewApiUser1.description` = "必须提供", "must be provided"), **at HEAD it has switched to PAT, no longer requires `New-Api-User`, and adds `docs/authentication.md`** (that file does not exist in rc.1), and the documentation states outright "upgrade notes: the old session Cookie is no longer used; after upgrading, existing panel logins will be invalidated" -- **exactly the layer of interfaces portal depends on**. In addition the current OpenAPI documentation already lags the implementation: 7 registered routes are missing across the three groups token/log/data (including the required `POST /api/token/{id}/key`, `POST /api/token/batch/keys`), and 2 deprecated endpoints are still described (`controller/log.go:64-77`); CI has no documentation consistency check. → **choosing new-api means shifting the interface-drift cost onto our own onboarding/offboarding orchestration**, and every upgrade requires regressing this 5~6-step auth+token chain. |
 
-### 汇总判断（供选型文档 §5 参考，本文不代改）
+### Aggregate judgement (input for selection document §5; this document does not amend it on its behalf)
 
-- 三项中 **①（429）与 ③（v1.0 定稿风险）为不达标/已证实风险**，② 为"可行但摩擦大"。
-- 按选型文档 §6-2（建议第 2 条）的规则「任一不达标即回退 LiteLLM」，**源码层证据已经构成回退理由**，无需先做实测；若仍要保留 new-api 作为轻量替代，需要同时接受：(a) agent 侧自定义错误分类，(b) 自建/外置 L7 凭据通道过滤（需求 #5），(c) 每次升级回归鉴权与令牌编排。
+- Of the three items, **① (429) and ③ (v1.0 finalisation risk) are below the bar / proven risks**, while ② is "feasible but with heavy friction".
+- Per the rule in selection document §6-2 (recommendation 2), "any single item below the bar falls back to LiteLLM", **the source-level evidence already constitutes a fallback reason**, and there is no need to first produce [measured] results; if new-api is still kept as the lightweight alternative, all of the following must be accepted at once: (a) custom error classification on the agent side, (b) a self-built / external L7 credential-channel filter (requirement #5), (c) regressing the auth and token orchestration on every upgrade.
 
 ---
 
-## 未确认项与线索（不做无证据推断）
+## Unconfirmed items and leads (no evidence-free [inference])
 
-1. **运行时行为未实测**：分析环境无 Go 工具链（`go` 不存在）、docker daemon 无权限（`permission denied ... /var/run/docker.sock`），因此 401/403 的实际线上表现、以及 Redis 开启/关闭两种拓扑下的一致性未做验证。线索：Redis 与非 Redis 下 `ValidateUserToken` 的判定条件相同（`model/token.go:220-251`，仅状态回写分支不同），预扣路径有降级与补偿逻辑（`model/quota_reserve.go:203-240`）。
-2. **是否存在第三方/环境变量可强制"配额 429"**：未发现。线索：非测试代码中全部 `http.StatusTooManyRequests` 出现点已逐条归类（见 Q2 证据 (4)）；`grep '"429"' setting/ common/ relaykit/` 无命中。
-3. **是否存在"系统 token / 静态管理凭据"旁路**：未发现。线索：`common/init.go:90-230` 环境变量清单与 `docs/authentication.md` 的鉴权模型（JWT / PAT / Refresh Cookie / Security Proof）均无此项。
-4. **插件系统能否充当凭据过滤钩子**：判断为不能。线索：插件路由由 host 协议表驱动、按独占路径注册（`router/task-plugin-protocol-router.go:14-22` + `pkg/jsplugin/routing.go`），未见通用请求前置钩子；如需最终确认需在启用 `TASK_PLUGIN_ENABLED=true` 的环境做一次实测。
-5. **跨版本细节**：本文只针对 commit `69a5002`。若 P3 采纳 new-api，建议钉住 tag 并在升级前重复本报告的 Q1/Q2 检查项（尤其 `POST /api/token/` 的响应体与 `TokenAuth` 的凭据通道列表）。
+1. **Runtime behaviour was not [measured]**: the analysis environment has no Go toolchain (`go` does not exist) and no permission on the docker daemon (`permission denied ... /var/run/docker.sock`), so the real-world behaviour of 401/403, and the consistency between the two topologies with Redis enabled and disabled, were not verified. Lead: with and without Redis, `ValidateUserToken` uses identical conditions (`model/token.go:220-251`, only the status write-back branch differs), and the pre-consume path has degradation and compensation logic (`model/quota_reserve.go:203-240`).
+2. **Whether any third-party setting or environment variable can force "quota exceeded → 429"**: none found. Lead: every occurrence of `http.StatusTooManyRequests` in non-test code has been classified item by item (see Q2 evidence (4)); `grep '"429"' setting/ common/ relaykit/` has no hit.
+3. **Whether a "system token / static admin credential" bypass exists**: none found. Lead: neither the environment-variable inventory at `common/init.go:90-230` nor the authentication model in `docs/authentication.md` (JWT / PAT / Refresh Cookie / Security Proof) contains such an item.
+4. **Whether the plugin system can act as a credential-filtering hook**: judged to be unable. Lead: plugin routes are driven by the host-protocol table and registered per exclusively owned path (`router/task-plugin-protocol-router.go:14-22` + `pkg/jsplugin/routing.go`), and no general request pre-hook was seen; final confirmation would need one [measured] run in an environment with `TASK_PLUGIN_ENABLED=true`.
+5. **Cross-version details**: this document addresses commit `69a5002` only. If P3 adopts new-api, pin the tag and repeat this report's Q1/Q2 check items before upgrading (in particular the response body of `POST /api/token/` and the credential-channel list of `TokenAuth`).
 
-## 附：证据复核指引
+## Appendix: how to re-check the evidence
 
 ```bash
-# 复现本文分析对象
+# reproduce the analysis target of this document
 git clone --depth 50 https://github.com/QuantumNous/new-api.git ~/projects/.research/new-api
 git -C ~/projects/.research/new-api rev-parse HEAD   # 69a50029819a26c53e6babd276d49cfe2f8880ad
 ```
 
-- 令牌路由：`router/api-router.go:271-284`
-- 凭据通道：`middleware/auth.go:361-406`（+ `:288-296` 只读版；WS 子协议入口 `:363-364,482-501`）
-- 401 判定：`model/token.go:220-251`、`middleware/auth.go:410-421`、`i18n/locales/en.yaml:47`
-- 403 判定：`service/billing_session.go:207-211,228-240,388-400`、`service/quota.go:396-411`
-- 429 归属：`middleware/rate-limit.go:135-144`、`middleware/model-rate-limit.go:95,119`
-- 令牌字段：`model/token.go:14-30,338-352`；创建响应：`controller/token.go:278-359`
-- PAT 自举：`controller/access_token.go:24-49`、`middleware/secure_verification.go:39-49`、`docs/authentication.md`
-- 用量接口：`controller/log.go:13-38,79-101,103-128`、`controller/token.go:229-276`、`controller/usedata.go:31-58`
-- 文档漂移：`docs/openapi/api.json`（对比 `router/api-router.go:271-345`）
+- token routes: `router/api-router.go:271-284`
+- credential channels: `middleware/auth.go:361-406` (+ `:288-296` for the read-only variant; the WS subprotocol entry points are `:363-364,482-501`)
+- the 401 decision: `model/token.go:220-251`, `middleware/auth.go:410-421`, `i18n/locales/en.yaml:47`
+- the 403 decision: `service/billing_session.go:207-211,228-240,388-400`, `service/quota.go:396-411`
+- where 429 belongs: `middleware/rate-limit.go:135-144`, `middleware/model-rate-limit.go:95,119`
+- token fields: `model/token.go:14-30,338-352`; the create response: `controller/token.go:278-359`
+- PAT bootstrap: `controller/access_token.go:24-49`, `middleware/secure_verification.go:39-49`, `docs/authentication.md`
+- usage endpoints: `controller/log.go:13-38,79-101,103-128`, `controller/token.go:229-276`, `controller/usedata.go:31-58`
+- documentation drift: `docs/openapi/api.json` (compared against `router/api-router.go:271-345`)
