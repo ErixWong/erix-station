@@ -69,14 +69,14 @@ but **a single record row carries only one**.
 **"Watch" (值守) is not a new entity**: it is exactly "the few boxes the user ticks at the top-right of the session + an expiry time".
 Ticking "完成审查" (run-review) means watch is turned on.
 
-## 3. 事件
+## 3. Events
 
-| # | 事件 | 形状 | 何时触发 |
+| # | Event | Shape | When it triggers |
 |---|---|---|---|
-| **E1** | run 终态 | 边沿 | 终态写入后（`runs.status` + `termination.reason`） |
-| **E5** | 时钟 | 状态 | 评估循环每 60s 求值一次 |
-| E2 | 收工灯 | 状态 | **不再是一条宏**，降级为 §4 的事实之一 |
-| E3 / E4 | 端口对账 / 证书 | 状态 | 挂账 |
+| **E1** | run terminal state | edge | after the terminal state is written (`runs.status` + `termination.reason`) |
+| **E5** | clock | state | the evaluation loop evaluates it every 60s |
+| E2 | end-of-work light | state | **no longer a macro**, demoted to one of the facts in §4 |
+| E3 / E4 | port reconciliation / certificate | state | on the books (deferred) |
 
 ## 4. 事实采集（平台的责任，不下判决）
 
