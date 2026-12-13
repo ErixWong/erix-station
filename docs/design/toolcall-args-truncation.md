@@ -1,18 +1,19 @@
 # qwen3.8-flash-next：tool_calls 参数流被提前截断（args > ~4KB 时）
 
-> **Dated snapshot · Chinese only.** This page records what was observed on 2026-10-24
-> (versions, image digests and test counts are values of that day). It is not current truth —
-> start at [`docs/README.md`](../README.md) (English) instead.
+> **Open observation item · Chinese only — this is the owning page for erix-station#426.** The finding and
+> the reproduction command are what this page owns and what stays current; the evidence (model name, gateway
+> stack, upstream engine fingerprint, byte thresholds, timings) was measured on 2026-10-24 and is a value of
+> that day — re-run the script below before you act on a number here.
 > **归档说明（2026-10-28）**：本文件与 `-repro.py` 原本躺在**仓库外**的 `fde_station/` 顶层，10-24 之后两周无人
 > 问津。现按既有规矩入仓。追踪单：**erix-station#426**（上游网关侧，本站改不了，本单是观察 +
 > 承接）。原始位置：`fde_station/toolcall-truncation-report.md` · `fde_station/toolcall-truncation-repro.py`。
-> 复测：`python3 docs/design/toolcall-args-truncation-2026-10-24-repro.py --shape nested --bytes 6000 --reps 3`。
+> 复测：`python3 docs/design/toolcall-args-truncation-repro.py --shape nested --bytes 6000 --reps 3`。
 
 **报告时间**：2026-10-24 15:00 UTC（本地 23:00）
 **网关**：自建 one-api 网关 `/v1`（主机名见冷层 `~/projects/docs/station-dev-machine.md`；取证事实保留：`nginx/1.29.7 + one-api/new-api`、响应头 `X-Oneapi-Request-Id`）
 **模型**：`qwen3.8-flash-next`
 **上游引擎（据 `system_fingerprint`）**：`vllm-0.30.1rc1.dev558+g0cbac6cd1-pp3-a23a86f6`
-**报告方环境**：客户端 pi 1.20（OpenAI `/v1/chat/completions` 流式），复现脚本见本目录 `toolcall-args-truncation-2026-10-24-repro.py`（纯 stdlib，无依赖）
+**报告方环境**：客户端 pi 1.20（OpenAI `/v1/chat/completions` 流式），复现脚本见本目录 `toolcall-args-truncation-repro.py`（纯 stdlib，无依赖）
 
 ---
 
@@ -189,5 +190,5 @@ data: {"id":"chatcmpl-b04e68c9f765d754",...,"choices":[{"index":0,"delta":{"tool
 
 ## 附：本目录文件
 
-- `toolcall-args-truncation-2026-10-24-repro.py` — 复现脚本（Python 3.8+，仅标准库）。`--shape nested|flat|both`、`--bytes`、`--reps`、`--no-stream`、`--raw`（把失败 SSE 原文写到 `failed.sse`）。
+- `toolcall-args-truncation-repro.py` — 复现脚本（Python 3.8+，仅标准库）。`--shape nested|flat|both`、`--bytes`、`--reps`、`--no-stream`、`--raw`（把失败 SSE 原文写到 `failed.sse`）。
   判据：`PASS = 收到 finish_reason=tool_calls 且 args 长度 ≥ 期望的 90%`。
