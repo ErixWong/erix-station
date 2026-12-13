@@ -1,6 +1,8 @@
-# 去项目化：目录即项目（P5）+ 文件面板（P6）
+# De-projectization: a directory is the project (P5) + the file panel (P6)
 
-> 状态：定稿（2026-09-24，决策者拍板）。上游决策链：D8 修订（cwd 直达项目目录，AGENTS.md §7）
+> English (authoritative) · [简体中文](directory-as-project.zh.md)
+
+> Status:定稿（2026-09-24，决策者拍板）。上游决策链：D8 修订（cwd 直达项目目录，AGENTS.md §7）
 > 的逻辑终点——worktree 拆除后，「项目注册」的存在感只剩一个下拉框，本设计把它也拆掉。
 > 参照系：pi web（session = cwd 的绑定体，项目是推导出的分组视图，零注册）。
 
