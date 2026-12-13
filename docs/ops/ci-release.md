@@ -22,6 +22,8 @@
 | `workflow_dispatch` (ci.yml) | the gates; when `build_images=all`, the three-image build verification is added | same as above |
 | `workflow_dispatch` (release.yml) | `tag` is filled in by hand, running exactly the same release flow as a tag push | same as above |
 
+> ⚠ **A release run triggered by a tag push reports `event: push`, not `event: tag`** ([measured] 261012; the trigger is `on: push: tags: ['v*']` at `.github/workflows/release.yml:11-13`) — filtering the run list by `event=tag` finds nothing.
+
 ### 1.1 CI No Longer Triggers Automatically (261125 user ruling)
 
 **CI runs only on manual `workflow_dispatch`**: ① `node --check` + ② `npm ci` + `npm test`

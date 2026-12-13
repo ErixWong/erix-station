@@ -22,6 +22,8 @@
 | `workflow_dispatch`（ci.yml） | 门禁；`build_images=all` 时追加三镜像构建校验 | 同上 |
 | `workflow_dispatch`（release.yml） | 手填 `tag`，跑与 tag push 完全相同的发布流程 | 同上 |
 
+> ⚠ **由 tag push 触发的发布 run，其 `event` 是 `push`，不是 `tag`**（[measured] 261012；触发器是 `.github/workflows/release.yml:11-13` 的 `on: push: tags: ['v*']`）——按 `event=tag` 去查 run 列表会查不到。
+
 ### 1.1 CI 不再自动触发（261125 用户裁定）
 
 **CI 只在手动 `workflow_dispatch` 跑**：① `node --check` + ② `npm ci` + `npm test`
