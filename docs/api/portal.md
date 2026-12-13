@@ -4968,65 +4968,65 @@ One boundary still has to be said out loud: the registration goes only as far as
 the **semantics** of each macro (when it triggers, how the gates are ordered, how the verdicts are normalised) live in the macro-platform design chapter under `docs/design/` and in
 `portal/shared/macro-kinds.js`; this document does not keep a copy of them (a copy would drift).
 
-#### 4.24.9 会话级订阅读写：`/api/sessions/:id/macro-assignments[/:assignmentId]`
+#### 4.24.9 Session-level subscription read/write: `/api/sessions/:id/macro-assignments[/:assignmentId]`
 
-三条（`GET` / `PUT` / `DELETE .../:assignmentId`）在 `http.js:1668-1689` 匹配，**全部先 `requireSession`**
-再进 `macro-routes.js`；属主闸是 `fetchSession(pool, sessionId, userId)`（`macro-routes.js:126`、`:133`、`:146`）。
+The three (`GET` / `PUT` / `DELETE .../:assignmentId`) are matched at `http.js:1668-1689`, **all of them run `requireSession` first**,
+then enter `macro-routes.js`; the ownership gate is `fetchSession(pool, sessionId, userId)` (`macro-routes.js:126`, `:133`, `:146`).
 
-- **属主闸的真实口径**（`sessions.js:179-204`，四条共用，别只读成「非属主 404」）：路径里的 `:id` 先过
-  `decodeUuid`（`decodeURIComponent` + 转小写，`http.js:1177`），**不校验形状**；形状不是 UUID ⇒ `404 not_found`（`sessions.js:183-185`）；
-  行不存在、`user_id` 与本人不符、或会话 `status !== 'active'`（**已归档也算不存在**）⇒ 同一个 `404 not_found`。
-  本条链上**没有 `403`**，不泄露存在性。
-- **`GET` 响应键名（逐字）**：`{ "items": [ …订阅快照… ] }`，条目与 §4.24.2 的**十一个键**逐字相同
-  （`toAssignmentSnapshot`，`macros.js:233-250`）。与会话面的差异只有两点：① **不按模板 `scope` 过滤**
-  （§4.24.2 只留 `scope='user'`，这里返回该会话的全部订阅）；② `session_id` 有值（就是路径里那个会话）。
-  `ORDER BY created_at, id LIMIT 500`（`macros.js:563-566`）⇒ **无游标、无 `limit` 参数**，超 500 条静默截断。
-- **`GET` 的副作用**与 §4.24.2 同一个函数、同一个**只带 `user_id`** 的谓词（`applyExpiredAssignments`，
-  `macros.js:515-522`，调用点 `macros.js:554`）⇒ 这次读会把**本人全部**到期订阅（含别的会话的）关掉，
-  不止这个会话的。不是纯只读。
-- **`PUT` 请求形状**：JSON 体 `{ templateId, until? }`。⚠ 与 §4.24.3 的两个差异：**没有 `cwd`**
-  （本端点根本不读 `body.cwd`，入库恒 `NULL`，`macro-routes.js:141`），也**没有** §1.5 的 `Content-Type` 闸
-  （只调 `readJsonBody`，`http.js:1676`）⇒ 超限 `413 payload_too_large`、非法 JSON `400 validation_failed`、
-  空体按 `{}`（⇒ `details.field='templateId'`）。
-- **`PUT` 校验顺序**：`templateId` 非空字符串（否则 `400`，`details.field='templateId'`，`macro-routes.js:135-137`）
-  → 模板存在且未软删（`404`，`details.templateId`）→ 模板 `audience='admin'` ⇒ `403 forbidden`（`isAdmin` 恒假，`macros.js:584-586`）
-  → `scope='user'` 的模板从会话入口订不进去 ⇒ `400`，`details.field='sessionId'`（`macros.js:592-595`）
-  → 模板 `enabled=false` ⇒ `409 conflict`（`details.templateId`，`macros.js:596-598`）→ `until` 非法时刻 ⇒ `400`，`details.field='until'` + `details.received`。
-- **`PUT` 响应 / 幂等**：`{ "assignment": { …十一个键…, "reused": true|false } }`，`reused` 的推断口径与 §4.24.3
-  同一条（`macros.js:612`，两台时钟，别当「有没有新行」的可靠信号）。幂等靠唯一订阅键
-  `UNIQUE NULLS NOT DISTINCT (template_id, user_id, session_id, cwd)`；语义是**覆盖**（没给 `until` 就写成 `null`）。
-- **`DELETE .../:assignmentId`**：先过**会话**属主闸，但取消动作只按 `assignmentId` + **本人** `user_id` 判定
-  （`unassignTemplate` 不比较 `session_id`，`macros.js:621-650`）⇒ 拿会话 A 的路径去取消自己在会话 B 的订阅
-  **不会被拒**（路径里的会话只是一道「这个会话是你的」前置闸）。响应两分支与 §4.24.4 逐字相同
-  （有账 `{mode:"disabled", macroRuns, assignment}` / 无账 `{mode:"deleted", macroRuns:0}`，无 `assignment` 键）。
-- **错误码汇总**：`401` / `404` / `400 validation_failed` / `403 forbidden` / `409 conflict`，零新码；
-  顶层未分类异常 ⇒ `500 internal`（§1.2，`http.js:1155`）。`details.assignmentId` 在 `unassignTemplate` 的 404 里带出。
+- **The real wording of the ownership gate** (`sessions.js:179-204`, shared by four endpoints, do not read it as merely "a non-owner gets 404"): the `:id` in the path first passes
+  `decodeUuid` (`decodeURIComponent` + lowercasing, `http.js:1177`), **no shape validation**; a shape that is not a UUID ⇒ `404 not_found` (`sessions.js:183-185`);
+  the row does not exist, `user_id` does not match the caller, or the session has `status !== 'active'` (**an archived one counts as nonexistent too**) ⇒ the same `404 not_found`.
+  There is **no `403`** on this chain, and no existence is leaked.
+- **`GET` response key names (verbatim)**: `{ "items": [ …subscription snapshots… ] }`, each entry being byte-for-byte the **eleven keys** of §4.24.2
+  (`toAssignmentSnapshot`, `macros.js:233-250`). There are only two differences from the session face: ① **no filtering by template `scope`**
+  (§4.24.2 keeps only `scope='user'`, here every subscription of that session is returned); ② `session_id` carries a value (exactly the session from the path).
+  `ORDER BY created_at, id LIMIT 500` (`macros.js:563-566`) ⇒ **no cursor and no `limit` parameter**, beyond 500 rows it truncates silently.
+- **The `GET` side effect** is the same function as §4.24.2's, with the same predicate that **carries only `user_id`** (`applyExpiredAssignments`,
+  `macros.js:515-522`, call site `macros.js:554`) ⇒ this read closes out **all of the caller's** expired subscriptions (those of other sessions included),
+  not just this session's. It is not purely read-only.
+- **`PUT` request shape**: JSON body `{ templateId, until? }`. ⚠ the two differences from §4.24.3: **there is no `cwd`**
+  (this endpoint never reads `body.cwd` at all, the stored value is always `NULL`, `macro-routes.js:141`), and there is also **no** §1.5 `Content-Type` gate
+  (only `readJsonBody` is called, `http.js:1676`) ⇒ over the size limit `413 payload_too_large`, invalid JSON `400 validation_failed`,
+  an empty body treated as `{}` (⇒ `details.field='templateId'`).
+- **`PUT` validation order**: `templateId` is a non-empty string (otherwise `400`, `details.field='templateId'`, `macro-routes.js:135-137`)
+  → the template exists and is not soft-deleted (`404`, `details.templateId`) → the template has `audience='admin'` ⇒ `403 forbidden` (`isAdmin` is always falsy, `macros.js:584-586`)
+  → a template with `scope='user'` cannot be subscribed from the session entry ⇒ `400`, `details.field='sessionId'` (`macros.js:592-595`)
+  → the template has `enabled=false` ⇒ `409 conflict` (`details.templateId`, `macros.js:596-598`) → `until` is not a valid moment ⇒ `400`, `details.field='until'` + `details.received`.
+- **`PUT` response / idempotency**: `{ "assignment": { …eleven keys…, "reused": true|false } }`, and the inference wording behind `reused` is the very one of §4.24.3
+  (`macros.js:612`, two clocks, do not treat it as a reliable signal of "was a new row created"). Idempotency rests on the unique subscription key
+  `UNIQUE NULLS NOT DISTINCT (template_id, user_id, session_id, cwd)`; the semantics are **overwrite** (no `until` given writes it as `null`).
+- **`DELETE .../:assignmentId`**: it first passes the **session** ownership gate, but the cancellation itself is decided only by `assignmentId` + the **caller's own** `user_id`
+  (`unassignTemplate` does not compare `session_id`, `macros.js:621-650`) ⇒ taking session A's path to cancel one's own subscription on session B
+  **is not refused** (the session in the path is just a preliminary "is this session yours" gate). The two response branches are byte-for-byte those of §4.24.4
+  (ledger present `{mode:"disabled", macroRuns, assignment}` / no ledger `{mode:"deleted", macroRuns:0}`, no `assignment` key).
+- **Error-code summary**: `401` / `404` / `400 validation_failed` / `403 forbidden` / `409 conflict`, zero new codes;
+  an unclassified exception at the top level ⇒ `500 internal` (§1.2, `http.js:1155`). `details.assignmentId` is carried out by `unassignTemplate`'s 404.
 
-#### 4.24.10 宏执行账（只读）：`/api/sessions/:id/macro-runs` 与 `/api/macro-runs`
+#### 4.24.10 The macro execution ledger (read-only): `/api/sessions/:id/macro-runs` and `/api/macro-runs`
 
-两条同构（`http.js:1690-1698` 会话级、`http.js:1700-1705` 用户级，#614）。**只有 `GET`**（其余方法走到
-后续分支 ⇒ 最终 `404 not_found`）。鉴权：`requireSession` + 会话级再过 `fetchSession` 属主闸
-（`macro-routes.js:156`）；用户级**不绑会话**，属主 = `macro_assignments.user_id = 当前用户`。
+The two share one shape (`http.js:1690-1698` session-level, `http.js:1700-1705` user-level, #614). **`GET` only** (other methods fall through
+to the later branches ⇒ end up at `404 not_found`). Authentication: `requireSession`, and the session-level one additionally passes the `fetchSession` ownership gate
+(`macro-routes.js:156`); the user-level one **binds no session**, ownership = `macro_assignments.user_id = current user`.
 
-- **query（四个都可选，两条形参完全一致）**：`criterion`（枚举，非法 ⇒ `400 validation_failed`，
-  `details.field='criterion'` + `details.allowed`/`received`）、`verdict`（枚举，同上 `details.field='verdict'`）、
-  `cursor`（上一次 `nextCursor` 原样回传；解不开或形状不合 ⇒ `400`，`details.field='cursor'`，`macros.js:806-819`）、
-  `limit`（非有限数或 `<1` ⇒ `50`；`>100` 截到 `100`；`macro-routes.js:32-40` 再过一道同口径的 `normalizeNotificationsLimit`）。
-  枚举的**唯一真源**是 `portal/shared/macro-kinds.js`：`criterion` 五值 `terminal` / `silent` / `tick` / `mechanical` / `semantic`
-  （`:102`），`verdict` 五值 `pass` / `red` / `no-op-claim` / `needs-human` / `unclassified`（`:112`）——
-  本文不另列一份枚举表，改动只改那个文件。
-- **响应键名（逐字）**：`{ "items": [ … ], "nextCursor": "<opaque>" | null }`。每一项是 `toMacroRunSnapshot`
-  （`macros.js:252-275`）的**列名即键名**十九键：`id`、`assignment_id`、`anchor`、`bucket`、`status`、`criterion`、
-  `verdict`、`verdict_raw`、`reason`、`remediation_text`、`skipped_reason`、`started_at`、`finished_at`、
-  `child_session_id`、`child_run_id`、`depth`、`parent_macro_run_id`、`snapshot_id`、`worktree_path`（缺值给 `null`，不是缺键）。
-- **两条形参同、响应面不同（唯一差异）**：`GET /api/macro-runs` 在出口**再剥三键**
-  `snapshot_id` / `worktree_path` / `verdict_raw`（`macro-routes.js:236-240`）⇒ 用户级那份是**十六键**；
-  会话级**不剥**（这三键交给前端归一层丢）。所以「会话级少三键」是错的，要说反。
-- **排序 / 分页**：`ORDER BY r.started_at DESC, r.id DESC` 的 keyset（行值比较 `(started_at, id) < (…)`），
-  游标 `base64url(JSON({t, i}))`（`macros.js:800-804`）；到底 ⇒ `nextCursor: null`。实现内部多取一行判「还有没有」，那一行不外泄。
-  ⚠ 游标键名是 `nextCursor`，**不是** §1.3 通则的 `next_cursor`（同 §4.24.5 的差异，本单不改代码）。
-- **副作用**：零（一条 `SELECT … JOIN macro_assignments`）。**幂等**天然成立（只读）。
-- **错误码**：`401` / `404`（会话级的非属主、不存在、已归档同一个码）/ `400 validation_failed`；未分类 ⇒ `500 internal`。
+- **query (all four optional, the two shapes take exactly the same formal parameters)**: `criterion` (an enum, invalid ⇒ `400 validation_failed`,
+  `details.field='criterion'` + `details.allowed`/`received`), `verdict` (an enum, same as above with `details.field='verdict'`),
+  `cursor` (the previous `nextCursor` passed back verbatim; unparseable or an ill-fitting shape ⇒ `400`, `details.field='cursor'`, `macros.js:806-819`),
+  `limit` (not a finite number or `<1` ⇒ `50`; `>100` clamped to `100`; `macro-routes.js:32-40` runs one more pass of the same-wording `normalizeNotificationsLimit`).
+  The **single source of truth** of the enums is `portal/shared/macro-kinds.js`: `criterion` has the five values `terminal` / `silent` / `tick` / `mechanical` / `semantic`
+  (`:102`), `verdict` the five values `pass` / `red` / `no-op-claim` / `needs-human` / `unclassified` (`:112`) ——
+  this document lists no second enum table; a change edits only that file.
+- **Response key names (verbatim)**: `{ "items": [ … ], "nextCursor": "<opaque>" | null }`. Each item is what `toMacroRunSnapshot`
+  (`macros.js:252-275`) returns, with **column name = key name**, nineteen keys: `id`, `assignment_id`, `anchor`, `bucket`, `status`, `criterion`,
+  `verdict`, `verdict_raw`, `reason`, `remediation_text`, `skipped_reason`, `started_at`, `finished_at`,
+  `child_session_id`, `child_run_id`, `depth`, `parent_macro_run_id`, `snapshot_id`, `worktree_path` (a missing value yields `null`, it is not a missing key).
+- **Same parameters, different response surface (the only difference)**: `GET /api/macro-runs` **strips three more keys** on the way out,
+  `snapshot_id` / `worktree_path` / `verdict_raw` (`macro-routes.js:236-240`) ⇒ the user-level one is **sixteen keys**;
+  the session level **strips nothing** (those three keys are handed to the front-end's normalisation layer to drop). So "the session level has three keys fewer" is wrong —— it is the other way round.
+- **Sorting / pagination**: a keyset over `ORDER BY r.started_at DESC, r.id DESC` (row-value comparison `(started_at, id) < (…)`),
+  the cursor is `base64url(JSON({t, i}))` (`macros.js:800-804`); at the end ⇒ `nextCursor: null`. The implementation internally fetches one extra row to decide "is there any more", and that row is not leaked.
+  ⚠ the cursor key name is `nextCursor`, **not** the `next_cursor` of §1.3's general rule (the same divergence as §4.24.5, this ticket changes no code).
+- **Side effects**: zero (one `SELECT … JOIN macro_assignments`). **Idempotency** holds by nature (read-only).
+- **Error codes**: `401` / `404` (on the session level, a non-owner, a nonexistent session and an archived one share one code) / `400 validation_failed`; unclassified ⇒ `500 internal`.
 
 #### 4.24.11 管理台模板面：`/api/admin/macro-templates[/:id]`
 
