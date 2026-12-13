@@ -157,6 +157,8 @@ test('file-preview: 记录被测实例版本（哪一版 + 是否 localBuild）'
 /** @type {null | { cookies: Map<string,string>, fdeName: string, projectName: string, projectDir: string, cwd: string, reason: string }} */
 let scaffold = null;
 let scaffoldPromise = null;
+/** 已落地的探针目录（mkdir 成功即登记）：写探针中途失败或 scaffold 没返回时，after 仍能清干净。 */
+let projectDirForCleanup = null;
 
 /** 8 行 TS，逐行给 UI 腿数 `[data-line-number]`；无尾随换行（split('\\n') 恰 8 段）。 */
 const TS_LINES = [
@@ -279,6 +281,9 @@ async function buildScaffold() {
   const projectName = `file-preview-e2e-${crypto.randomBytes(4).toString('hex')}`;
   const projectDir = path.join(USERSPACE_ROOT, fdeName, 'projects', projectName);
   fs.mkdirSync(projectDir, { recursive: true });
+  // 目录一落地就登记：下面任一条 writeFileSync 抛错时，返回的 reason 对象**不带** projectDir，
+  // 收尾钩子就看不到路径 ⇒ 用户空间留残留。登记在这里而不是 return 里，才对得上「先建先记」。
+  projectDirForCleanup = projectDir;
   try {
     fs.writeFileSync(path.join(projectDir, 'probe.ts'), TS_CONTENT, 'utf8');
     fs.writeFileSync(path.join(projectDir, 'probe.png'), PNG_BYTES);
@@ -305,9 +310,10 @@ function ensureScaffold() {
 }
 
 test.after(() => {
-  if (scaffold && scaffold.projectDir) {
+  const dir = (scaffold && scaffold.projectDir) || projectDirForCleanup;
+  if (dir) {
     try {
-      fs.rmSync(scaffold.projectDir, { recursive: true, force: true });
+      fs.rmSync(dir, { recursive: true, force: true });
     } catch {
       /* 清理尽力而为 */
     }
@@ -441,11 +447,12 @@ const CONSOLE_ALLOW = [
   'favicon.ico', // 静态资源 404，与预览无关
   'Download the Vue Devtools',
   'Source map error',
-  // 登录页未认证时的 bootstrap 请求（未登录 GET 受保护接口）会回 401——与预览面无关。
-  'status of 401',
   // 415 是 probe-nul.txt（含 NUL）自发的预期错码：Chromium 会把 4xx 拉取记为一条 console error。
   'status of 415',
 ];
+// 只放「登录完成**之前**」的 401：那是登录页未认证 bootstrap 请求的噪声，与预览面无关。
+// 登录之后出现的 401 **不放行**——那可能是鉴权回归，被消息子串无条件吞掉就变成假绿。
+const CONSOLE_ALLOW_PRE_LOGIN = ['status of 401'];
 
 /** 跑一条 docker（失败抛）。命令按空白切分（本脚本拼的命令无含空格的参数）。 */
 function dockerRun(argsStr, { timeout = 120_000 } = {}) {
@@ -480,6 +487,7 @@ import { chromium } from '__PW_MODULE__';
 import { readFileSync, statSync } from 'node:fs';
 
 const cfg = JSON.parse(readFileSync(process.argv[2], 'utf8'));
+let loginDone = false;
 const r = {
   fatal: null, loginHash: '',
   ts: {}, csv: {}, md: {}, biglog: {}, zip: {}, png: {}, bin: {}, nul: {},
@@ -492,7 +500,10 @@ try {
   const page = await ctx.newPage();
   page.on('request', (req) => r.requests.push({ method: req.method(), url: req.url() }));
   page.on('pageerror', (e) => r.pageErrors.push(String(e && e.message ? e.message : e)));
-  page.on('console', (m) => { if (m.type() === 'error') r.consoleErrors.push(String(m.text ? m.text() : '')); });
+  // 带阶段标记：401 只在登录完成前放行（登录后 401 = 鉴权回归，必须红）。
+  page.on('console', (m) => {
+    if (m.type() === 'error') r.consoleErrors.push({ text: String(m.text ? m.text() : ''), preLogin: !loginDone });
+  });
 
   await page.goto(cfg.base + '/#/login', { waitUntil: 'domcontentloaded', timeout: 30_000 });
   await page.waitForSelector('#loginName', { timeout: 20_000 });
@@ -501,6 +512,7 @@ try {
   await page.click('button[type=submit]');
   await page.waitForFunction(() => !location.hash.includes('/login'), null, { timeout: 20_000 });
   r.loginHash = await page.evaluate(() => location.hash);
+  loginDone = true;
 
   await page.goto(cfg.base + '/#/', { waitUntil: 'domcontentloaded', timeout: 30_000 });
   await page.waitForSelector('#dirSel', { timeout: 20_000 });
@@ -692,7 +704,13 @@ test('UI 腿 · 进工作台逐个点文件的 DOM 判据（行号/token/表格/
       assert.equal(rep.role.narrowModal, 'true', `窄视口面板 aria-modal 应为 true（实得 ${JSON.stringify(rep.role.narrowModal)}）`);
 
       assert.deepEqual(rep.pageErrors, [], `有 pageerror：${(rep.pageErrors || []).slice(0, 3).join(' / ')}`);
-      const badConsole = (rep.consoleErrors || []).filter((msg) => !CONSOLE_ALLOW.some((w) => String(msg).includes(w)));
+      const badConsole = (rep.consoleErrors || []).filter((entry) => {
+        const text = String(entry?.text ?? '');
+        if (CONSOLE_ALLOW.some((w) => text.includes(w))) return false;
+        // 401 只在「登录完成前」放行：登录后的 401 是鉴权回归线索，不许被消息子串吞掉。
+        if (entry?.preLogin === true && CONSOLE_ALLOW_PRE_LOGIN.some((w) => text.includes(w))) return false;
+        return true;
+      });
       assert.deepEqual(badConsole, [], `白名单外 console error：${badConsole.slice(0, 5).map((x) => JSON.stringify(x)).join(' / ')}`);
 
       tryQuiet(() => fs.rmSync(SHOT_HOST, { force: true }));
