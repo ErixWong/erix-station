@@ -903,18 +903,18 @@ P1 delivery complete = all of the following hold simultaneously (for the histori
 
 ---
 
-## 7. 交叉引用
+## 7. Cross-references
 
-| 主题 | 位置 |
+| Topic | Location |
 |---|---|
-| 全局测试/浏览器约定 | [`~/projects/AGENTS.md`](../../../projects/AGENTS.md) §2.2/§2.3/§3.2 |
-| 主规格（分期/不变式） | [`fde-platform.md`](design/fde-platform.md) §15 / §8 |
-| 网络隔离与验收矩阵 | [`topology.md`](design/topology.md) §5.1/§6.1/§7/§8/§10 |
-| 认证与预览 ticket/cookie | [`portal.md`](api/portal.md) §2.5/§2.7/§2.8/§5 |
-| internal 端点 U1–U12 | [`portal.md`](api/portal.md) §9；[`runner-integration.md`](design/runner-integration.md) §4 |
-| 文件物化契约 | [`user-space.md`](design/user-space.md) §4/§5/§6/§7/§8 |
-| 崩溃恢复/幂等（~~/checkpoint~~ 已随 #640 退役） | [`runner-integration.md`](design/runner-integration.md) §6/§7/§9；[`model.md`](data/model.md) §2.8（§1.11/§2.9 是历史口径） |
-| 路由发布/reconciler | [`topology.md`](design/topology.md) §5/§8；[`schema.sql`](data/schema.sql) §9；[`model.md`](data/model.md) §2.5 |
-| P1 部署范围/防火墙/migration | [`deploy-contract.md`](design/deploy-contract.md) §3/§4.4/§7/§8 |
-| 部署变量/运行时参数 | [`env.md`](env.md) §0/§5/§10/§11 |
-| 上游契约测试 | [`runner-integration.md`](design/runner-integration.md) §1.3/§16 |
+| global testing / browser conventions | [`~/projects/AGENTS.md`](../../../projects/AGENTS.md) §2.2/§2.3/§3.2 |
+| main spec (phasing / invariants) | [`fde-platform.md`](design/fde-platform.md) §15 / §8 |
+| network isolation and the acceptance matrix | [`topology.md`](design/topology.md) §5.1/§6.1/§7/§8/§10 |
+| authentication and preview ticket/cookie | [`portal.md`](api/portal.md) §2.5/§2.7/§2.8/§5 |
+| internal endpoints U1–U12 | [`portal.md`](api/portal.md) §9; [`runner-integration.md`](design/runner-integration.md) §4 |
+| file-materialization contract | [`user-space.md`](design/user-space.md) §4/§5/§6/§7/§8 |
+| crash recovery / idempotency (~~/checkpoint~~ retired with #640) | [`runner-integration.md`](design/runner-integration.md) §6/§7/§9; [`model.md`](data/model.md) §2.8 (§1.11/§2.9 are the historical wording) |
+| route publication / reconciler | [`topology.md`](design/topology.md) §5/§8; [`schema.sql`](data/schema.sql) §9; [`model.md`](data/model.md) §2.5 |
+| P1 deployment scope / firewall / migration | [`deploy-contract.md`](design/deploy-contract.md) §3/§4.4/§7/§8 |
+| deployment variables / runtime parameters | [`env.md`](env.md) §0/§5/§10/§11 |
+| upstream contract tests | [`runner-integration.md`](design/runner-integration.md) §1.3/§16 |
