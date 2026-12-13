@@ -102,7 +102,7 @@ Three reasons, none of them "too many files":
 | [`../fde-platform.md`](../fde-platform.md) | **station's main specification**. This directory does not modify it; it only references its facts (container / network / edge / identity / money) |
 | [`../principles.md`](../principles.md) | when a scenario the derivation does not cover arises, it still takes precedence; if this directory conflicts with it, it takes precedence and you file an issue |
 | [`../conversation-state.md`](../conversation-state.md) | the current state of the three layers: session / run / ledger. This platform's "work item" is **not** a session |
-| [`../security-posture-2026-11-05.md`](../security-posture-2026-11-05.md) | the risk list R1–R9 / the plans S1–S6. This platform **must not introduce a new credential-exposure surface** |
+| Cold tier `~/projects/docs/station-dev-machine.md` (the dated security-posture page that used to hold this was retired out of the repository on 2026-12-14) | the risk list R1–R9 / the plans S1–S6. This platform **must not introduce a new credential-exposure surface** |
 | [`../../ops/transcript-ledger-inspection.md`](../../ops/transcript-ledger-inspection.md) | the ledger-shape inspection handbook; the first batch of real use cases of this platform's "mechanical source" |
 | [`../../../AGENTS.md`](../../../AGENTS.md) | the most valuable requirements document: every section of manual ritual is a candidate use case for this platform |
 
