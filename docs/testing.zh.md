@@ -94,3 +94,15 @@ PATH=~/.local/node24/bin:$PATH npm test     # 若测试用到 await using（Node
 > 到默认候选清单（`user-usage-e2e.mjs:89-92`），`readCred()`/`readPassword()` 把空内容读成 `null`（`:230-234`，
 > `llm-usage-e2e.mjs:211-218`，`version-surface-e2e.mjs:163-168`）⇒ 依赖登录的腿按 `probe.reasons` 跳过。
 > **只有两个写操作**（都改 quota）：`llm-usage-e2e.mjs:476`（H2）与 `user-usage-e2e.mjs:535`（H5）—— [measured] 两者在新门禁里都是 `# SKIP`。
+> 其余写入口不会执行：`admin-locale` 的 `PATCH` 与 `psql UPDATE`（`:878` ⇒ `:197`）在 UI 腿里，未具名时提前退出
+> `:668-671`；`prompts-effective` 的负向 `POST` 与写/重置 `PUT`（`:317`、`:327`、`:345`）挂在 A1–A3 上，未具名时
+> `gather()` 在 `:220-271` 记录原因并返回 ⇒ 三者都跳过。**别被日志骗了**：输出里那两行
+> `清理没成功（不影响判据）：docker exec psql: could not connect to server` **不是**真实的 DB 连接，它们是假的 `runPsql`，
+> 由 `:925`/`:931` 两个纯判定用例注入（`boom` 抛的正是这句话）。
+>
+> **所以这条门禁证明的是**：集成脚本里的**纯判定断言**没有过期。**它不证明任何依赖有效凭据的功能腿跑过**
+> （未认证的 H0 与 `/api/health` 仍会跑，那是另一回事）。要验证功能腿必须具名 `E2E_UI=1` / `E2E_HTTP=1`。
+#### 1.2.3 集成（临时栈）
+
+临时栈的起停命令在 §2.2。集成测试由 `node --test` 或独立脚本驱动，但**必须**满足 §2.2 的隔离与清理约定；判定 = 测试进程退出码 0 + 临时资源（容器/网络/数据卷）已清理完毕（§2.2.4）。
+
