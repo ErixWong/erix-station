@@ -282,6 +282,7 @@ export function createStationDelegation(o = {}) {
       ? request.deadlineMs
       : childDeadlineMs;
     const signal = combineSignals([request.signal, parentSignal]);
+    const startedAt = clock();
 
     try {
       const result = await runLoop({
@@ -328,12 +329,19 @@ export function createStationDelegation(o = {}) {
 
       const rawReason = terminationReasonOf(result?.termination);
       const reason = normalizeChildTermination(result?.termination);
-      if (rawReason !== undefined && rawReason !== reason) {
-        // 原始 reason 只进日志：库的 `finishRun` 只搬白名单键，多余的键根本落不了盘（工单更正）。
-        logger('info', 'delegate child finished', {
-          childRunId, reason: rawReason, normalized: reason, state: 'completed',
-        });
-      }
+      // issue #1128：子 run **不进 `runs` 表、不产生 `tool_calls`** ⇒ 它撞轮数上限在数据面上完全
+      // 不可见；而旧写法只在「原始 reason ≠ 归一 reason」时才记一行，`max_rounds_cap` 原样透传
+      // ⇒ 连那一行都没有。所以这里**每次收尾都记**，并带上「撞在第几轮 / 预算多少 / 花了多久」：
+      // 这是回答「子 run 是不是撞墙」的唯一证据来源。撞墙升 warn（运维面要一眼看见）。
+      const capHit = reason === 'max_rounds_cap';
+      logger(capHit ? 'warn' : 'info', 'delegate child finished', {
+        childRunId,
+        reason: rawReason ?? reason,
+        normalized: reason,
+        rounds: Number.isFinite(result?.rounds) ? result.rounds : null,
+        maxRounds: childMaxRounds,
+        elapsedMs: clock() - startedAt,
+      });
       accumulateUsage(result?.usage);
       return {
         text: typeof result?.finalText === 'string' ? result.finalText : '',
