@@ -123,19 +123,19 @@ and re-step the pits it stepped in yesterday —— and that happens to be the m
 
 ---
 
-## 6. 任务型宏的失败必须自己会说话
+## 6. A task-type macro's failure must speak for itself
 
-任务型宏的产物是**一个 run**，而 run 失败只在**那个会话里**显示。
-⇒ **没人打开那个会话，就永远不知道日报从周二起就没发过。** 这是 [02](02-event-model-and-verdict.md) §8 那三种静默死法的第四种。
+A task-type macro's product is **a run**, and a run's failure shows only **inside that session**.
+⇒ **if nobody opens that session, you'll never know the daily report hasn't been sent since Tuesday.** This is a fourth kind, on top of the three silent-death modes in [02](02-event-model-and-verdict.md) §8.
 
-**两条口径**：
+**Two calibers**:
 
-1. **`notify_on_failure: true`** 是任务型宏的默认值。失败 ⇒ 走通知通道（邮件/站内）说清「哪个宏、哪个锚、什么 reason」。
-2. **失败不补跑**。第二天该跑还是跑当天的，**不是把昨天的补上**——否则一次故障会让成本在第二天翻倍，
-   而且「补跑的日报」本身没有价值（它描述的是过去）。正确动作是 **跳过 + 记一笔「因上次失败跳过」+ 通知**。
+1. **`notify_on_failure: true`** is the default value for task-type macros. On failure ⇒ go through the notification channel (email / in-site) to state clearly "which macro, which anchor, what reason".
+2. **no catch-up run on failure**. The next day, still run that day's as usual, **not filling in yesterday's** —— otherwise a single outage makes the cost double on the next day,
+   and a "caught-up daily report" has no value of its own (it describes the past). The correct action is **skip + record one line "skipped due to the previous failure" + notify**.
 
-⚠ 这与站内 `queued_inputs` 的既有口径**相反**，而那个相反是对的：排队的话是**人的意图**（不能丢），
-宏的触发是**时间的意图**（过期就废）。**别把两者混成一个机制。**
+⚠ This is **opposite** to the existing caliber of `queued_inputs` on the site, and that opposition is right: a queued utterance is **a human's intent** (must not be lost),
+a macro's trigger is **time's intent** (expired, it's void). **Don't merge the two into one mechanism.**
 
 ---
 
