@@ -1962,7 +1962,7 @@ replay (it would close the stop button / drive the terminal-state state machine,
   ② the truncation residual of a **non-empty page** (this ticket **owns it and leaves it alone**): when a page holds both whitelist rows and more than `limit` `run_end` rows,
   the discovery query truncates at `limit`, and those older than it land in `[pageLow, minDiscoveredSeq)` —— the next page's window is
   `[0, pageLow)`, which **cannot catch** them ⇒ those few separator bars never surface in this run of pages. The cursor is not moved for that: a non-empty page's cursor belongs
-  whitelist rows, pushing it below `pageLow` would **skip real events** (pinned by the test titled `#514 返修：非空页的游标所有权…`, title emitted verbatim, portal/test/session-events-history.test.js:876).
+  whitelist rows, pushing it below `pageLow` would **skip real events** (pinned by the test case whose Chinese title reads "rework #514: on a non-empty page the cursor still belongs to the whitelist rows", portal/test/session-events-history.test.js:876).
   a real fix would fold discovery into the main-window query (a `UNION ALL` branch carrying only `run_id`), the same follow-up ticket as the one in the cost paragraph above;
   ③ the synthesized item **carries no `usage`** (the `· tokens a+b` suffix of the realtime `run_end` is not rebuilt in history —— same convention as #282 "the runtime numbers
   cannot be recovered after a refresh"; do not fake realtime with historical values).
@@ -1981,10 +1981,10 @@ replay (it would close the stop button / drive the terminal-state state machine,
   all three entry conditions are indispensable: the page is non-empty (an empty page goes through its own `tailCursor`), `hasOlder === false` (while there are older
   whitelist rows the cursor still belongs to the whitelist rows = ①'s ownership is unchanged), and `sessionId != null`.
   ⚠ **the cursor must equal `pageLow` exactly, never smaller**: `pageLow - 1` would **skip** the row hugging the boundary just below the page (a real event or
-  an older terminal row) —— that is exactly the red line pinned by the test `#514 返修：非空页的游标所有权…`, title kept verbatim, portal/test/session-events-history.test.js:876; in the new case
+  an older terminal row) —— that is exactly the red line pinned by the test case whose Chinese title reads "rework #514: on a non-empty page the cursor still belongs to the whitelist rows", portal/test/session-events-history.test.js:876; in the new case
   "that `run_end` right below the page boundary" (seq = `pageLow - 1`) is the load-bearing spot of this red line (the "cursor minus one" mutation turns red on the spot).
   cost: that kind of page fires **one extra `LIMIT 1` probe** per response (selects no columns, does not enter the candidates, does not hit `runs`); the ceiling stays
-  "candidate discovery 1 + probe 1 + `runs` 1", already accounted separately by the case `#514 成本…` —— title kept verbatim, portal/test/session-events-history.test.js:721.
+  "candidate discovery 1 + probe 1 + `runs` 1", already accounted separately by the cost test case whose Chinese title reads "#514 cost: the discovery query fires at most one per response, clamped by the page boundary and LIMIT", portal/test/session-events-history.test.js:721.
   **both existing registrations still stand, this ticket does not touch them**: ② **the truncation residual of a non-empty page** (when a page holds both whitelist rows and more than `limit`
   `run_end` rows, those older than `limit` still land in `[pageLow, minDiscoveredSeq)` uncatchable; this ticket only opened
   the "below the page boundary" side and did not touch the "in-page truncation" side; ③ the synthesized item carries no `usage`; ① it covers only the page where the run really falls
