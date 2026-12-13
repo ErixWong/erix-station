@@ -210,37 +210,37 @@ been onboarded yet: provisioner / git-credential / offboarding). Until then, the
 
 ---
 
-## 6. 覆盖闸（可机械判定，允许）
+## 6. Coverage gate (mechanically decidable, allowed)
 
-`scripts/check-audit-coverage.mjs`，挂进 `npm test`：
+`scripts/check-audit-coverage.mjs`, wired into `npm test`:
 
-1. **路由覆盖**：解析 `portal/src/http.js` 里 `pathname`/`pathname.match` 落在 `/api/admin` 前缀下的
-   `POST|PUT|PATCH|DELETE` 分支，每个分支块内必须出现 `audit(` / `record*Audit(` / `writeUserCreatedAudit(`
-   之一，或一行 `// audit: none — <理由>`。命中 0 ⇒ 失败并打印块首行号。
-2. **动作登记**：见 §3 的防漂测试（同一脚本的第二个检查）。
-3. **不查文本语义**：本闸只查「这一块有没有调用审计函数」「这个名字在不在 registry」——不猜动作名起得好不好。
+1. **Route coverage**: parse the `pathname`/`pathname.match` branches in `portal/src/http.js` under the `/api/admin` prefix for
+   `POST|PUT|PATCH|DELETE`; each branch block must contain one of `audit(` / `record*Audit(` / `writeUserCreatedAudit(`
+   or a line `// audit: none — <reason>`. A zero hit ⇒ fail and print the block's first line number.
+2. **Action registration**: see the anti-drift test in §3 (the second check of the same script).
+3. **Does not check text semantics**: this gate only checks "does this block call an audit function" and "is this name in the registry" — it does not guess whether an action name is well-chosen.
 
-现网 `admin GET` 的一致性问题（§1.3 末三行）由 registry 的 `readAudit: 'required'` 字段 + 同一脚本第三项检查：
-`/api/admin` 下的 GET 分支若被 registry 标为 required 却没写审计 ⇒ 失败；标 `not_required` 必须在 registry 里
-写明理由（字段 `why: string`）。
+The consistency problem of `admin GET` in production (the last three lines of §1.3) is handled by the registry's `readAudit: 'required'` field + a third check of the same script:
+a GET branch under `/api/admin` that the registry marks required but that does not write an audit ⇒ fail; marking `not_required` must state the reason in the registry
+(field `why: string`).
 
-**闸边界（第五轮评审建议，已落地）**：一个块标了 `read-only`（或 `not_required`）但块内 span 含**写方法名信号**（如
-`recordFailure(` 这类以写动词命中的函数调用）**却没有真正的持久写信号**（`INSERT`/`UPDATE`/`DELETE`/`audit(` 等）时，
-闸**不报失败，而是 `⚠` warn 提示人工核对后放行**（退出码仍 0）。原因：管理台有几个 GET 分支会调内存态的
-`recordFailure(`（限流计数）等写形状的方法，它们并不落库⇒ 不是审计洞；硬报错会误伤，静默又会漏真洞，故折中为
-warn：既不阻断绿，又把可疑块顶到人眼前。
+**Gate boundary (fifth-round review suggestion, landed)**: when a block is marked `read-only` (or `not_required`) but its block span contains a **write-method-name signal** (such as
+`recordFailure(`, a function call matched by a write verb) **but no genuine persistent-write signal** (`INSERT`/`UPDATE`/`DELETE`/`audit(`, etc.), the
+gate **does not report failure; instead it emits a `⚠` warn and passes after human review** (exit code still 0). The reason: the admin console has several GET branches that call in-memory
+`recordFailure(` (rate-limit counting) and other write-shaped methods that do not land in the database ⇒ they are not audit holes; a hard error would false-positive, while silence would miss a real hole, so the compromise is a
+warn: it neither blocks green nor hides the suspicious block from human eyes.
 
 ---
 
-## 7. 保留与索引
+## 7. Retention and indexes
 
-- **保留期：永久**（规格 §14 / `model.md:1344`；合规口径「审计至少 10 年」`fde-platform.md:359`）。
-  现网 4 千行、日增 ~10 行量级 ⇒ **本单不引入 reaper**，也不分区。判据：真到需要清理时，先拿
-  `pg_total_relation_size('audit_log')` 与日增斜率说话（不预支）。
-- **索引**（迁移 `0052-audit-indexes.sql`）：`CREATE INDEX audit_log_action_ts_idx ON audit_log (action text_pattern_ops)`
-  —— `action LIKE 'admin.%'` 才走得动（默认 collation 下 `text` 的 btree 对前缀 LIKE 不生效）；
-  `audit_log_target_ts_idx ON audit_log (target text_pattern_ops)` 供 §4.1 的 `target` 筛选用。两条都是**单列**：只服务前缀/等值筛选，**排序不靠本索引**（读面 `ORDER BY a.id DESC`，前缀 range scan 给不出全局 id 序，故不带 `ts DESC` 第二列）。
-- `details` 不加 GIN：现网没人按 details 查，加了就是纯写放大。
+- **Retention: permanent** (spec §14 / `model.md:1344`; the compliance rule "audit for at least 10 years" `fde-platform.md:359`).
+  Production has 4 thousand rows, growing ~10 rows/day ⇒ **this ticket introduces no reaper** and no partitioning. Criterion: when cleanup is truly needed, first let
+  `pg_total_relation_size('audit_log')` and the daily growth slope speak (do not pre-empt).
+- **Indexes** (migration `0052-audit-indexes.sql`): `CREATE INDEX audit_log_action_ts_idx ON audit_log (action text_pattern_ops)`
+  — only then does `action LIKE 'admin.%'` work (under the default collation a btree on `text` does not serve a prefix LIKE);
+  `audit_log_target_ts_idx ON audit_log (target text_pattern_ops)` serves the §4.1 `target` filter. Both are **single-column**: they serve only prefix/equality filters, **sorting does not rely on this index** (the read side uses `ORDER BY a.id DESC`; a prefix range scan cannot produce a global id order, so there is no `ts DESC` second column).
+- `details` gets no GIN index: no one queries by details in production, adding one is pure write amplification.
 
 ---
 
