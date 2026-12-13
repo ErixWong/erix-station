@@ -73,7 +73,7 @@ Reasons for elimination:
 
 ### 5.2 The verdicts on the verification checklist
 
-| The three items that must be [measured] | Source-level verdict |
+| The three items pending [measured] | Source-level verdict |
 |---|---|
 | ① is over-quota 429 | ❌ below the bar (already conclusive from the source, no [measured] needed) |
 | ② scripting the admin API | ⚠️ feasible but with heavy friction (a 5~6 step orchestration + a password dependency + no stable contract) |
