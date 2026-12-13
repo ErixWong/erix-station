@@ -4528,7 +4528,7 @@ Response `200`:
 
 ```json
 { "items": [
-  { "key": "session.ttl_seconds", "label": "会话有效期（秒）", // emitted per request locale as a pair, label 登录会话有效期（秒） and labelEn Login session lifetime, see portal/src/runtime-settings.js:1069; the zh copy above is this doc's own abbreviation of it
+  { "key": "session.ttl_seconds", "label": "会话有效期（秒）", // emitted per request locale as a pair, label 登录会话有效期（秒） and labelEn Login session lifetime, see portal/src/runtime-settings.js:1070; the zh copy above is this doc's own abbreviation of it
     "value": 86400, "source": "db", "applyMode": "hot",
     "updatedAt": "2026-11-19T02:11:04.000Z", "updatedBy": "…" } ] }
 ```
@@ -4556,7 +4556,7 @@ Response `200`:
 as `DB 查询成功、但表里没有这一行` = "the DB query succeeded, but the table has no such row", and it must not reuse the fault branch's text).
   the `reason` values of all other cases stay verbatim (`no_row` / `read_failed` / `read_timeout` / the row exists but its value is unusable);
   both tiers return `200` and neither throws. Gates: `portal/test/runtime-settings.test.js`
-  the two cases at `portal/test/runtime-settings.test.js` line 2868, #709 MED① `DB 读失败…` in full `DB 读失败⇒热读用启动时 DB 快照且 source 如实报 db + 点名 boot snapshot`, and line 2927, #709b LOW① `查询成功 + 无那一行 ⇒ reason 不是读失败 no_row_using_boot_snapshot`.
+  the two cases at `portal/test/runtime-settings.test.js` line 2882, #709 MED① `DB 读失败…` in full `DB 读失败⇒热读用启动时 DB 快照且 source 如实报 db + 点名 boot snapshot`, and line 2941, #709b LOW① `查询成功 + 无那一行 ⇒ reason 不是读失败 no_row_using_boot_snapshot`.
 - `applyMode` has two tiers: `hot` = **the next read already takes effect** (no restart needed); `restart` = restarting `station-portal` is required before it takes effect.
   This tier is a **declaration**, not a promise —— the page renders it as given, do not guess for yourself.
 - `hint` (**an optional key**): a one-line hint meant for the admin, present only if that registry cell registers it; **if it is not registered the key is absent**
