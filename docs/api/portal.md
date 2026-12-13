@@ -3111,95 +3111,95 @@ This endpoint **writes no audit record** (a pure read, called on every entry to 
 
 #### 4.12-3 `PUT /api/admin/mail/settings`
 
-请求体 = DTO 的 `transport` + `smtp`（`hasPassword`/`updatedAt`/`updatedBy` 是**响应侧只读**字段，传了也忽略），
-外加**只写**字段 `password`：
+The request body = the DTO's `transport` + `smtp` (`hasPassword`/`updatedAt`/`updatedBy` are **read-only on the response side**, passing them is ignored),
+plus the **write-only** field `password`:
 
 ```json
 { "transport": "smtp",
   "smtp": { "host": "relay.internal", "port": 25, "secure": false, "user": "svc",
             "from": "noreply@example.com",
             "timeouts": { "connectionMs": 10000, "greetingMs": 10000, "socketMs": 20000 } },
-  "password": "<明文口令，只在请求里出现>" }
+  "password": "<plaintext password, appears only in the request>" }
 ```
 
-**口令三态（`password` 只写不读）**：
+**The three states of the password (`password` is write-only, never read back)**:
 
-| 请求里的 `password` | 语义 |
+| The `password` in the request | Meaning |
 |---|---|
-| **键缺席** | **保持原值**（编辑表单留空 = 不修改，项目既有口径，同 #314 一族）|
-| `null` 或 `""` | **清除**（`smtp_password → NULL`，`hasPassword` 变 `false`）|
-| 非空字符串 | **覆盖**（原样存，不 trim：口令里的空格是内容；上限 8192 字符）|
+| **the key is absent** | **keep the current value** (a blank field in the edit form = do not modify, the project's existing rule, the same family as #314) |
+| `null` or `""` | **clear it** (`smtp_password → NULL`, `hasPassword` flips to `false`) |
+| a non-empty string | **overwrite** (stored as-is, not trimmed: spaces inside a password are content; cap 8192 characters) |
 
-**校验矩阵**（失败一律 `400 validation_failed` + `details.field`；`retryable:false`）：
+**The validation matrix** (a failure is always `400 validation_failed` + `details.field`, with `retryable:false`):
 
-| `details.field` | 何时 |
+| `details.field` | When |
 |---|---|
-| `body` | 请求体不是 JSON 对象 |
-| `transport` | 不是 `'disabled'` / `'smtp'`（含缺席） |
-| `smtp` | 不是对象 |
-| `smtp.host` | `transport='smtp'` 时为空/全空白；或给了非字符串（**类型错一律拦**：否则会在 DB 层变成 500）|
-| `smtp.from` | `transport='smtp'` 时为空；或不匹配邮箱正则 `^[^\s@]+@[^\s@]+\.[^\s@]+$`（**与 `admin.js` 建号同一个正则口径**，单测有源码级判据把两处钉在一起）|
-| `smtp.port` | 非 `1–65535` 的整数（字符串 `"25"` 也拒：JSON 里它就该是数字）|
-| `smtp.secure` | 非布尔 |
-| `smtp.timeouts.connectionMs` / `greetingMs` / `socketMs` | 非 `1–600000` 的正整数 |
-| `password` | 既不是字符串也不是 `null`/`""`；或超过 8192 字符 |
+| `body` | the request body is not a JSON object |
+| `transport` | not `'disabled'` / `'smtp'` (absence included) |
+| `smtp` | not an object |
+| `smtp.host` | empty / all whitespace when `transport='smtp'`; or a non-string was given (**type errors are always rejected**: otherwise it turns into a 500 at the DB layer) |
+| `smtp.from` | empty when `transport='smtp'`; or it does not match the email regex `^[^\s@]+@[^\s@]+\.[^\s@]+$` — **the same regex rule as account creation in `admin.js`**, and a unit test pins the two together with a source-level criterion |
+| `smtp.port` | not an integer in `1–65535` (the string `"25"` is rejected too: in JSON it belongs as a number) |
+| `smtp.secure` | not a boolean |
+| `smtp.timeouts.connectionMs` / `greetingMs` / `socketMs` | not a positive integer in `1–600000` |
+| `password` | neither a string nor `null`/`""`; or longer than 8192 characters |
 
-**`transport='disabled'` 时 `host`/`from` 一律不校验**（允许「先关掉再慢慢配」，也允许关掉时保留半套配置）——
-**这是刻意的宽松**：只有真要发信（`smtp`）时才要求配全。迁移 0026 的
-`CHECK (transport <> 'smtp' OR (smtp_host IS NOT NULL AND smtp_from IS NOT NULL))` 是最后一道兜底。
+**When `transport='disabled'`, `host`/`from` are never validated** (this allows "turn it off first and configure it slowly", and also allows keeping a half-set configuration while it is off) —
+**this looseness is deliberate**: only when mail really has to go out (`smtp`) is a complete setup required. Migration 0026's
+`CHECK (transport <> 'smtp' OR (smtp_host IS NOT NULL AND smtp_from IS NOT NULL))` constraint is the last backstop.
 
-**落库**：单条 `INSERT … ON CONFLICT (id) DO UPDATE`（`id=1`、`updated_at=now()`、`updated_by=当前 admin`）。
-不用「先查再决定 INSERT/UPDATE」：两个管理员同时保存不会撞主键。
+**Persistence**: a single `INSERT … ON CONFLICT (id) DO UPDATE` (`id=1`, `updated_at=now()`, `updated_by=the current admin`).
+No "query first, then decide INSERT/UPDATE": two admins saving at the same moment do not collide on the primary key.
 
-**成功后的三步（顺序固定）**：
+**The three steps after success (fixed order)**:
 
-1. `ctx.mailerProvider.invalidate()` —— 改配置**立刻**生效，不等 60s TTL（否则「配好了却要等一分钟」会被当成配置没生效）；
-2. 审计 `admin.mail_settings_updated`，`details` = `{ changed: [键名…], password_changed: bool, transport }`；
-3. 回 `200` + 与 GET 相同的 DTO。
+1. `ctx.mailerProvider.invalidate()` — a configuration change takes effect **immediately**, without waiting out the 60s TTL (otherwise "configured yet must wait a minute" would be taken as the configuration not having taken effect);
+2. audit `admin.mail_settings_updated`, with `details` = `{ changed: [key names…], password_changed: bool, transport }`;
+3. answer `200` + the same DTO as GET.
 
-`changed` 的键名取值：`transport`、`smtp.host`、`smtp.port`、`smtp.secure`、`smtp.user`、`smtp.from`、
-`smtp.timeouts.connectionMs`、`smtp.timeouts.greetingMs`、`smtp.timeouts.socketMs`、`password`（口令真的变了才出现）。
-它是「相对上一次状态**真落库的变化**」（以 `RETURNING` 回读的行为准，不信输入；无行时基线 = GET 的默认 DTO）。
-什么都没变 ⇒ `changed: []`（仍然是 `200` + 一条审计：幂等保存不是错误）。
+The key names `changed` can take: `transport`, `smtp.host`, `smtp.port`, `smtp.secure`, `smtp.user`, `smtp.from`,
+`smtp.timeouts.connectionMs`, `smtp.timeouts.greetingMs`, `smtp.timeouts.socketMs`, `password` (it appears only once the password really changed).
+It is "the change that **really landed in the DB relative to the previous state**" (judged by what `RETURNING` reads back, not by trusting the input; with no row the baseline = the default DTO of GET).
+Nothing changed ⇒ `changed: []` (still `200` + one audit record: an idempotent save is not an error).
 
 #### 4.12-4 `POST /api/admin/mail/test`
 
-用**已保存的配置**真发一封测试信（不是用请求体里的配置）。
+Sends a real test mail using the **saved configuration** (not the configuration in the request body).
 
 ```json
 { "to": "ops@example.com" }
 ```
 
-成功：`200 { "ok": true, "to": "ops@example.com", "at": "2026-11-05T08:20:11.220Z" }`。
+Success: `200 { "ok": true, "to": "ops@example.com", "at": "2026-11-05T08:20:11.220Z" }`.
 
-正文是「这是测试信 + 发送时间戳 + 无需操作」，**不含验证码**（运维手点的探活信不该带任何凭据）。
+The body is "this is a test mail + the send timestamp + no action needed" and it **contains no verification code** (a probe mail an operator clicks by hand should not carry any credential).
 
-| 情形 | 响应 |
+| Case | Response |
 |---|---|
-| `to` 缺席/空/不是邮箱（同一正则） | `400 validation_failed`，`details.field='to'`（**不发信、不烧配额**）|
-| 超过限流（每管理员 **5 次/小时**，key `mailtest:<adminId>`）| `429 rate_limited` + `Retry-After`（秒）|
-| 通道未启用（无行 / `transport='disabled'` / `MAIL_TRANSPORT=disabled` 急停 / 配置只配了一半）| **`409 mail_not_configured`**（`retryable:false`，message 指出「先去配置 SMTP」；**此时不烧配额**——还没配好就先把额度用光不合理）|
-| 发信失败（超时/拒绝/认证失败） | `502 email_send_failed`（`retryable:true`，`details` **只有** `{reason}` 摘要，**不含口令/正文**）|
+| `to` absent / empty / not an email address (the same regex) | `400 validation_failed`, `details.field='to'` (**no mail is sent and no quota is burned**) |
+| the rate limit is exceeded (per admin **5 attempts/hour**, key `mailtest:<adminId>`) | `429 rate_limited` + `Retry-After` (seconds) |
+| the channel is not enabled (no row / `transport='disabled'` / the `MAIL_TRANSPORT=disabled` emergency stop / the configuration is only half filled in) | **`409 mail_not_configured`** (`retryable:false`, the message tells the admin to configure SMTP in the console first — that wording is a fixed bilingual pair emitted at portal/src/http.js:3717 for zh and :3718 for en; **no quota is burned here** — spending the allowance before anything is configured would be unreasonable) |
+| sending failed (timeout / rejected / authentication failure) | `502 email_send_failed` (`retryable:true`, `details` holds **only** a `{reason}` summary, **no password and no message body**) |
 
-限流器是内存态（单实例，重启清空）：与登录限流同一套 `createRateLimiter`，**每次真会发信的尝试都计一次**
-（含失败的那次——探活失败也是打了一次 relay）；`config.mailTestRateLimit` 可覆盖默认 `5 次 / 1 小时 / 封 1 小时`。
+The rate limiter is in-memory state (single instance, cleared on restart): the very same `createRateLimiter` as the login rate limiter, and **every attempt that really goes on to send mail counts once**
+(including the failed one — a failed probe still hit the relay once); `config.mailTestRateLimit` can override the default of 5 attempts per hour with a 1-hour block.
 
-#### 4.12-5 审计口径
+#### 4.12-5 The audit rule
 
-| action | 触发 | `details` |
+| action | Trigger | `details` |
 |---|---|---|
-| `admin.mail_settings_updated` | PUT 成功 | `{ changed: [键名…], password_changed: bool, transport }` |
-| `admin.mail_test_sent` | 测试发信成功 | `{ to, at }` |
-| `admin.mail_test_failed` | 测试发信失败（502）| `{ to, at, reason }`（`reason` 是底层错误的单行摘要，截断 120 字符）|
+| `admin.mail_settings_updated` | PUT succeeded | `{ changed: [key names…], password_changed: bool, transport }` |
+| `admin.mail_test_sent` | the test send succeeded | `{ to, at }` |
+| `admin.mail_test_failed` | the test send failed (502) | `{ to, at, reason }` — `reason` is a one-line summary of the underlying error, truncated at 120 characters |
 
-三条都带 `actor_id = 当前 admin`、`target = 'mail_settings'`。
+All three carry `actor_id = the current admin` and `target = 'mail_settings'`.
 
-#### 4.12-6 红线：口令只写不读
+#### 4.12-6 Red line: the password is write-only, never read back
 
-- **响应**：只有 `hasPassword` 布尔。DTO 里没有 `password` / `smtp_password` 键。
-- **审计**：只有 `password_changed` 布尔与键名 `'password'`，**没有口令值**。
-- **日志**：本切片不打日志（发信失败由 `mailer.js` 记一条脱敏收件人 + reason，与登录路径同口径）。
-- 单测 `portal/test/admin-mail-settings.test.js` 有两条专门搜口令明文的判据（响应体 + 整条审计 `details` 序列化）。
+- **Responses**: only the `hasPassword` boolean. The DTO has no `password` / `smtp_password` key.
+- **Audit**: only the `password_changed` boolean and the key name `'password'`, **never the password value**.
+- **Logging**: this slice writes no log (a send failure is logged by `mailer.js` with a redacted recipient plus the reason, on the same terms as the login path).
+- The unit test `portal/test/admin-mail-settings.test.js` has two criteria that specifically search for the password in plaintext (the response body + the whole audit `details` serialized).
 
 ---
 
