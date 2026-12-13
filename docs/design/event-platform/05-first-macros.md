@@ -137,9 +137,9 @@ the first version builds the general form first, with the daily report as the **
 
 ---
 
-## 4. 逐条五格
+## 4. The five cells, one macro at a time
 
-### 4.1 M1 `run-terminal-notify`（第一版，最便宜的一条）
+### 4.1 M1 `run-terminal-notify` (first version, the cheapest one)
 
 ```
 宏：run-terminal-notify
@@ -161,13 +161,13 @@ the first version builds the general form first, with the daily report as the **
   notify_on_failure true
 ```
 
-⚠ **`completed` 默认不在 `states` 里。** 每个 run 都通知 = 通知疲劳，用户三天就关掉整个功能。
-「成了」是默认预期，「没成」才需要有人知道。要开完成面是**用户显式勾选**，不是默认值。
+⚠ **`completed` is not in `states` by default.** Notifying every run = notification fatigue; users turn the whole feature off in three days.
+"It succeeded" is the default expectation; only "it did not" needs someone to know. Turning on the completion face is a **user's explicit tick**, not a default value.
 
-⚠ **勾选只能在封闭枚举里选**（`states` 的取值集由平台定），用户不能新增终态。
-理由同 §4.3：新值 = 没人评审过的 state。
+⚠ **Ticking may only choose within a closed enum** (the value set of `states` is defined by the platform); users cannot add new terminal states.
+The reason is the same as §4.3: a new value = a state no one has reviewed.
 
-### 4.2 M7 `scheduled-task`（第一版，时钟的唯一消费者）
+### 4.2 M7 `scheduled-task` (first version, the clock's only consumer)
 
 ```
 宏：scheduled-task
@@ -188,24 +188,24 @@ the first version builds the general form first, with the daily report as the **
   notify_on_failure true
 ```
 
-三条口径：
+Three rules:
 
-1. **`on_state` 是状态不是边沿**：判据是「今天没有 `clock:<date>` 的 tick 且现在已过点」，
-   不是「现在正好 09:00」。否则机器一忙、进程一重启，那一跳就永远消失了（[09](03-macro-model-and-catalog.md) §14.5）。
-2. **`jitter` 不是可选项**：容器级 `capacity=2`，几个用户的定时任务撞在同一分钟就是排队。
-   默认 ±10m，且**同一用户的多条定时任务必须错开**（按宏 id 散列，不是随机）。
-3. **`notify_on_failure` 必须 true**：任务型失败如果只落在一条没人看的会话里，
-   就是 [08](06-execution-and-recovery.md) §6 说的第四种静默死法。
+1. **`on_state` is a state, not an edge**: the criterion is "there is no `clock:<date>` tick today and the time has now passed",
+   not "it is exactly 09:00 now." Otherwise, when the machine is busy or the process restarts, that beat is gone forever ([09](03-macro-model-and-catalog.md) §14.5).
+2. **`jitter` is not optional**: the container-level `capacity=2`; several users' scheduled tasks landing in the same minute means queueing.
+   default ±10m, and **one user's multiple scheduled tasks must be staggered** (hashed by macro id, not random).
+3. **`notify_on_failure` must be true**: if a task-type failure lands only in a session no one is watching,
+   it is the fourth silent way to die that [08](06-execution-and-recovery.md) §6 describes.
 
-⚠ **第一版的 `criteria` 只能是机械的**：产出非空 / 落盘文件存在 / 退出码 0。
-语义判据（「这份日报写得对不对」）需要语义源或人工确认，那是加强版。
-⇒ 第一版**不许**把「run 是 `judge_done`」当判据 —— 那就是 `no-op-claim`（[03](02-event-model-and-verdict.md) §13）。
+⚠ **The first version's `criteria` may only be mechanical**: non-empty output / a persisted file exists / exit code 0.
+Semantic criteria ("is this daily report written correctly") need a semantic source or human confirmation; that is the enhanced version.
+⇒ the first version **must not** treat "the run is `judge_done`" as a criterion —— that is `no-op-claim` ([03](02-event-model-and-verdict.md) §13).
 
-**为什么 M6 挂账而 M7 上**：M6 是「日报」这一个具体任务的完整形态（含 A6 平台落盘 + 邮件摘要），
-M7 是它的通用骨架。第一版先证骨架；日报降级成 M7 的一个**任务模板**，
-等骨架跑通再补 A6 的落盘路径。
+**Why M6 is deferred but M7 ships**: M6 is the complete form of that one concrete task "the daily report" (including A6 platform persistence + email summary),
+M7 is its general skeleton. The first version proves the skeleton first; the daily report is downgraded to one **task template** of M7,
+and only after the skeleton runs through do we add back A6's persistence path.
 
-### 4.3 M8 `run-silence-alert`（第一版，「超时」这一格）
+### 4.3 M8 `run-silence-alert` (first version, the "timeout" cell)
 
 ```
 宏：run-silence-alert
@@ -226,88 +226,88 @@ M7 是它的通用骨架。第一版先证骨架；日报降级成 M7 的一个*
   notify_on_failure true
 ```
 
-#### 为什么阈值是**参数**而不是 state 的一部分
+#### Why the threshold is a **parameter** and not part of the state
 
-`silent_10m` / `silent_30m` 这种写法（本文上一版就是这么写的）**是错的**：
+Writing it as `silent_10m` / `silent_30m` (an earlier version of this document wrote it exactly that way) **is wrong**:
 
-- `state` 必须封闭（[02](02-event-model-and-verdict.md) §2）：用户每填一个新 N 就造出一个**没人评审过**的新 state，
-  且幂等键不可枚举、测试无法穷举
-- 不同人对「多久算卡住」的容忍度差十倍 ⇒ 它是**偏好**，不是世界事实
+- `state` must be closed ([02](02-event-model-and-verdict.md) §2): every N a user fills in creates a new state **no one has reviewed**,
+  and the idempotence key becomes non-enumerable, tests cannot cover it exhaustively
+- different people's tolerance for "how long counts as stuck" differs tenfold ⇒ it is a **preference**, not a fact about the world
 
-⇒ 正确形态：`state = silent`（平台定，一个值）+ `threshold`（宏模板参数）。
-判据：**改它会改变「世界是什么状态」⇒ 平台定；只改变「什么时候叫我」⇒ 宏参数。**
-⚠ 两者都不进用户订阅（[11](06-execution-and-recovery.md) §9）：用户只能开/关。
+⇒ the correct form: `state = silent` (platform-defined, one value) + `threshold` (a macro-template parameter).
+Criterion: **changing it changes "what state the world is in" ⇒ platform-defined; changing only "when to call me" ⇒ macro parameter.**
+⚠ Neither goes into the user subscription ([11](06-execution-and-recovery.md) §9): a user may only turn it on/off.
 
-⚠ **幂等键必须含订阅**：`(订阅, anchor, criterion, bucket)`。若只写 `(macro, anchor, criterion, bucket)`，
-同一 run 上两个不同阈值的订阅会互相吞（先到的那个占住键，后到的永远不发）。
-这也是它与其他宏不同的一点：**状态型 + 参数化阈值的宏，幂等粒度是订阅，不是宏**。
+⚠ **the idempotence key must include the subscription**: `(subscription, anchor, criterion, bucket)`. If you write only `(macro, anchor, criterion, bucket)`,
+two subscriptions with different thresholds on the same run swallow each other (the earlier one holds the key, the later one is never sent).
+This is also one way it differs from other macros: **for a macro that is state-type with a parameterized threshold, the idempotence granularity is the subscription, not the macro**.
 
-#### 先把「超时」拆成两类（这是本节最重要的区分）
+#### First split "timeout" into two kinds (this is the most important distinction in this section)
 
-| 类 | 例子 | 谁负责 | 最终形态 | 有通知吗 |
+| kind | example | who is responsible | end form | notified? |
 |---|---|---|---|---|
-| **A. 失败型超时** | LLM 不回话 / worker 卡死 / 容器死 | 引擎四相超时、agentd watchdog、reaper | **终态** `failed`（或 requeue 后成功） | ✅ **M1 已覆盖**，只是延迟 2–20 分钟 |
-| **B. 静默型卡住** | 工具在跑且没有 `timeout_ms` | **没有人** | **永远不会产生终态** | ❌ 今天只变黄 |
+| **A. failure-type timeout** | LLM not answering / worker stuck / container dead | engine four-phase timeout, agentd watchdog, reaper | **terminal state** `failed` (or success after requeue) | ✅ **already covered by M1**, just delayed 2–20 min |
+| **B. silence-type stall** | a tool is running with no `timeout_ms` | **no one** | **never produces a terminal state** | ❌ today it only turns yellow |
 
-⇒ 用户问的「超时」横跨两类：**A 类已经有（只是慢），B 类完全没有。**
-M8 补的是 B 类；A 类只需要 M1 的 `failed` 话术里带上「超时」这个 `errorCode`。
+⇒ the "timeout" the user asks about spans both kinds: **kind A already exists (just slow), kind B does not exist at all.**
+M8 fills kind B; kind A only needs M1's `failed` wording to carry the `errorCode` "timeout".
 
-⚠ 但 A 类有**一个真空白**：watchdog 重试最多 3 次，最坏 **15–20 分钟**才给第一个终态。
-在这段窗口里用户什么都没收到——所以 M8 也值得在 A 类上做**提前量**（见下面的相位阈值）。
+⚠ But kind A has **one real gap**: the watchdog retries at most 3 times, worst case **15–20 minutes** before the first terminal state.
+In that window the user receives nothing —— so M8 is also worth a **lead time** on kind A (see the phase thresholds below).
 
-#### 站内现在有四套互不覆盖的静默判据，**没有一套会通知用户**
+#### The station currently has four mutually non-covering silence criteria, **none of which notifies the user**
 
-| 判据 | 数据源 | 阈值 | 覆盖 | 覆盖不到 |
+| criterion | data source | threshold | covers | does not cover |
 |---|---|---|---|---|
-| 引擎四相超时 | LLM 请求 | 首字节 240s / 空闲 180s | LLM 不回话 | 工具执行期 |
-| agentd watchdog | IPC `lastIpcAt` | `ERIX_AGENTD_WATCHDOG_MS=300000` | worker 死循环/卡死 | **长工具（有心跳保活）** |
-| reaper 租约 | claim_token 心跳 | 90s + 15s | 容器/agentd 整体死 | 上面两者 |
-| 前端 stall | `run_events` 到达 | 60s | —— | **只是变黄，不发通知** |
+| engine four-phase timeout | LLM request | first byte 240s / idle 180s | LLM not answering | tool execution period |
+| agentd watchdog | IPC `lastIpcAt` | `ERIX_AGENTD_WATCHDOG_MS=300000` | worker infinite loop/stuck | **long tools (kept alive by heartbeat)** |
+| reaper lease | claim_token heartbeat | 90s + 15s | container/agentd overall death | the two above |
+| frontend stall | `run_events` arrival | 60s | —— | **only turns yellow, no notification** |
 
-⇒ 第四行就是用户要的那个东西，而它今天**只存在于视觉**：没盯着屏幕就什么都不知道。
-而「没盯着屏幕」恰好是宏存在的全部理由。
+⇒ the fourth row is exactly the thing the user wants, and today it **exists only visually**: not watching the screen and you know nothing.
+And "not watching the screen" is exactly the whole reason macros exist.
 
-#### 判据必须是「事件序号没前进」，不是「IPC 没动静」
+#### The criterion must be "the event sequence number isn't advancing," not "IPC is quiet"
 
-`shell` 工具执行期每 30s 发一条 `shell_liveness` 心跳（`worker.js:593-603` 明写
-**「宿主内部信号，绝不得走 emitEvent」**）⇒ 长命令期间 **IPC 一直有、`run_events` 一条没有**。
-两种静默量完全不同：
+During `shell` tool execution a `shell_liveness` heartbeat is sent every 30s (`worker.js:593-603` states plainly
+**"a host-internal signal, must never go through emitEvent"**) ⇒ during a long command **IPC is always there, `run_events` not one**.
+The two silence measures are completely different:
 
-- 按 IPC 判 ⇒ 长工具永远不报（watchdog 也不报，它被心跳保活）
-- 按 `run_events` 判 ⇒ 长工具会报，而这正是用户感知到的「没反馈」
+- judged by IPC ⇒ a long tool never reports (the watchdog doesn't either, it's kept alive by the heartbeat)
+- judged by `run_events` ⇒ a long tool does report, and this is exactly the "no feedback" the user perceives
 
-⇒ 判据取 **`max(run_events.ts)`**（表上有 `(run_id, seq)` 索引，按 run 一条聚合查询）。
+⇒ take the criterion as **`max(run_events.ts)`** (the table has a `(run_id, seq)` index, one aggregate query per run).
 
-#### ⚠ 参数要带上界：阈值太大时这条宏会**静默失效**
+#### ⚠ Parameters must carry an upper bound: if the threshold is too large this macro **fails silently**
 
-`ERIX_AGENTD_WATCHDOG_MS` 默认 **5 分钟**。worker 真死时 watchdog 杀掉并 requeue，
-**新 attempt 的事件序号重新前进 ⇒ 静默计时归零**。所以：
+`ERIX_AGENTD_WATCHDOG_MS` defaults to **5 minutes**. When a worker really dies the watchdog kills it and requeues,
+**the new attempt's event sequence resumes advancing ⇒ the silence timer resets to zero**. So:
 
-- `awaiting_llm` 相位阈值 ≥ 5 分钟 ⇒ 「worker 真死」那一类**永远走不到**静默告警（被 watchdog 抢先）
-- `tool_running` 相位没有这个约束：watchdog 被 `shell_liveness` 心跳保活，**本来就不会动手**
+- the `awaiting_llm` phase threshold ≥ 5 minutes ⇒ the "worker really died" kind **never reaches** a silence alert (the watchdog beats it to it)
+- the `tool_running` phase has no such constraint: the watchdog is kept alive by the `shell_liveness` heartbeat, **it wouldn't act anyway**
 
-⇒ 两个相位的**建议上界不同**（不是硬拦，而是订阅卡片上明说）：
+⇒ the two phases have **different suggested upper bounds** (not a hard block, but stated plainly on the subscription card):
 
-| 相位 | 建议区间 | 默认 | 超界的后果 |
+| phase | suggested range | default | consequence of exceeding |
 |---|---|---|---|
-| `awaiting_llm`（等模型） | 1m–4m | **默认关**（启用时用 3m） | 引擎 240s 首字节超时已会报错；≥ 5m 时告警可能永远不响 |
-| `tool_running`（工具在跑） | 1m–2h | **15m** | 无（这档没人管，多大都安全） |
+| `awaiting_llm` (waiting for the model) | 1m–4m | **default off** (3m when enabled) | the engine's 240s first-byte timeout already errors; at ≥ 5m the alert may never ring |
+| `tool_running` (tool running) | 1m–2h | **15m** | none (no one manages this tier, any size is safe) |
 
-⚠ **默认只开 `tool_running`**：`awaiting_llm` 那档已经有引擎超时 + M1 兜底，
-开了只会多一条与 M1 重复的消息（除非你想在引擎超时机制本身坏掉时也能知道）。
+⚠ **only `tool_running` is on by default**: the `awaiting_llm` tier already has the engine timeout + M1 as backstop,
+turning it on only adds a message that duplicates M1 (unless you want to know even when the engine timeout mechanism itself breaks).
 
-#### 通知里必须能一键停
+#### The notification must allow one-click stop
 
-知道卡住了但没辙 = 没通知。`A7 停 run` 已存在（`POST /api/sessions/:id/stop`），通知里直接给链接。
-**但不自动停**：长构建是合法的，自动停会把正常活干掉。
+Knowing it's stuck but being helpless = no notification. `A7 stop run` already exists (`POST /api/sessions/:id/stop`); put the link right in the notification.
+**but never auto-stop**: a long build is legitimate; auto-stopping would kill normal work.
 
-#### 它不是新源
+#### It is not a new source
 
-事实对象跟 E1 **是同一个** `run:<id>`，只是 state 从终态换成非终态。
-⇒ 一个源可以同时有**边沿 state**（终态）和**状态 state**（静默），区别在求值方式，不在源的身份。
-见 [09](03-macro-model-and-catalog.md) §14.7。
+the fact object is **the very same** `run:<id>` as E1, only the state changes from terminal to non-terminal.
+⇒ one source can simultaneously have an **edge state** (terminal) and a **state-type state** (silence); the difference is in the evaluation method, not in the source's identity.
+See [09](03-macro-model-and-catalog.md) §14.7.
 
-### 4.4 M2 `done-but-not-committed`（⏸ 挂账，依赖 E2）
+### 4.4 M2 `done-but-not-committed` (⏸ deferred, depends on E2)
 
 ```
 宏：done-but-not-committed
@@ -322,14 +322,14 @@ M8 补的是 B 类；A 类只需要 M1 的 `failed` 话术里带上「超时」�
   notify_on_failure true
 ```
 
-**`∧` 是同一时刻的两个观测，不是两条宏串联。** E2 不自带时机（[09](03-macro-model-and-catalog.md) §14.2），
-所以实现上是 **E1 到达时顺手取一次 E2 的快照**，不是等 E2 自己触发。这条区别决定了它便宜：
-零新事件、零轮询、零新表。
+**`∧` is two observations at the same instant, not two macros chained.** E2 does not carry its own timing ([09](03-macro-model-and-catalog.md) §14.2),
+so the implementation is **taking one E2 snapshot as a side action when E1 arrives**, not waiting for E2 to trigger itself. This distinction is what makes it cheap:
+zero new events, zero polling, zero new tables.
 
-⚠ **M2 只通知，绝不自动提交。** 自动 commit 会把半成品、`.env`、垃圾文件一起提交，
-而且 D9 定过「写一律走 run，且要人点」。**把它做成自动提交 = 用一个更大的问题换掉一个小问题。**
+⚠ **M2 only notifies, never auto-commits.** An auto-commit would commit half-finished work, `.env`, and junk files all together,
+and D9 has ruled that "writes always go through a run, and a person must click." **Making it an auto-commit = trading a small problem for a bigger one.**
 
-### 4.5 M3 `eod-git-sweep`（⏸ 挂账，依赖 E2 + E5）
+### 4.5 M3 `eod-git-sweep` (⏸ deferred, depends on E2 + E5)
 
 ```
 宏：eod-git-sweep
@@ -345,10 +345,10 @@ M8 补的是 B 类；A 类只需要 M1 的 `failed` 话术里带上「超时」�
   notify_on_failure true
 ```
 
-⚠ **汇总是硬要求，不是优化。** 10 个目录 = 10 封邮件 = 用户当天关掉这个功能。
-一条宏 = 一条消息，多目录在正文里分行。
+⚠ **A summary is a hard requirement, not an optimization.** 10 directories = 10 emails = the user turns this feature off the same day.
+one macro = one message, multiple directories on separate lines in the body.
 
-### 4.6 M4 `port-drift-notify`（⏸ 挂账，依赖 E3）
+### 4.6 M4 `port-drift-notify` (⏸ deferred, depends on E3)
 
 ```
 宏：port-drift-notify
@@ -361,10 +361,10 @@ M8 补的是 B 类；A 类只需要 M1 的 `failed` 话术里带上「超时」�
   budget        max_per_day 5 / 同一 (port, pid) 只发一次
 ```
 
-⚠ **`stale` 故意不发。** 观测新鲜度窗只有 45s（#352），进程一退就 `stale`；
-把它当事件发 = 每天几十条「某个端口没人听了」。它只在**汇总正文**里作为附注出现。
+⚠ **`stale` is deliberately not sent.** The observation freshness window is only 45s (#352); once a process exits it is `stale`;
+sending it as an event = dozens of "some port has no one listening" each day. It appears only as a footnote in the **summary body**.
 
-### 4.7 M5 `port-pool-audit`（⏸ 挂账，依赖 E3 + E5）
+### 4.7 M5 `port-pool-audit` (⏸ deferred, depends on E3 + E5)
 
 ```
 宏：port-pool-audit
@@ -381,10 +381,10 @@ M8 补的是 B 类；A 类只需要 M1 的 `failed` 话术里带上「超时」�
   notify_on_failure true
 ```
 
-**这是唯一「用户点名认可」的任务型宏**（原话：「号池占用这个可以，可以触发审计」）。
-它**零破坏性**：只读两张表 + 写报告，不改分配、不改应用。
+**this is the only task-type macro "explicitly endorsed by the user"** (in their words: "the port-pool occupancy, that one is fine, it can trigger an audit").
+It is **zero-destructive**: it reads two tables + writes a report, changing neither the allocation nor the app.
 
-### 4.8 M6 `daily-report`（⏸ 被 M7 吸收）
+### 4.8 M6 `daily-report` (⏸ absorbed by M7)
 
 ```
 宏：daily-report
@@ -401,26 +401,26 @@ M8 补的是 B 类；A 类只需要 M1 的 `failed` 话术里带上「超时」�
   notify_on_failure true
 ```
 
-⚠ **输出由平台落盘，不是模型写文件**（[08](06-execution-and-recovery.md) §1）：
-模型被 jail 在项目 cwd，它写的文件会把用户的收工灯弄红；平台写 `~/reports/` 不在任何仓库里。
+⚠ **the output is persisted by the platform, not written to a file by the model** ([08](06-execution-and-recovery.md) §1):
+the model is jailed in the project cwd, and a file it writes would turn the user's wrap-up light red; the platform writes `~/reports/`, which is in no repo.
 
-### 4.9 「宏会话」：M7 绕不开的一个概念
+### 4.9 "Macro session": a concept M7 cannot avoid
 
-run 必须挂在 session 上（`runs.session_id NOT NULL`），所以「文件 + 通知」仍然需要一条会话。
-第一版建议：**每个 (用户, 宏) 复用一条宏会话**，`origin = macro:<name>`，标题 `<宏名> · 长期`。
+a run must hang on a session (`runs.session_id NOT NULL`), so "file + notification" still needs a session.
+The first version suggests: **reuse one macro session per (user, macro)**, `origin = macro:<name>`, title `<宏名> · 长期` — kept verbatim, the literal title format emitted by portal/src/macro-scheduled.js:58.
 
-三条理由，第二条是关键的：
+Three reasons; the second is the key one:
 
-1. 每次 tick 开新会话 ⇒ 侧栏被机器人塞满，且**记忆归零**。
-2. **复用会话让跨 tick 记忆自动成立**：notes 是 `sessionId` 作用域
-   （`<home>/sessions/<sessionId>/notes`），同一会话 ⇒ 昨天写的注今天还在。
-   这正好解掉 [08](06-execution-and-recovery.md) §7 那条「跨会话记忆不存在」的硬阻塞。
-3. 会话变长的风险可控：宏会话 1 run/天、几轮/run，30 天约 150 轮，
-   远低于砖化区间；且读侧折叠已修（#351/#352）。
+1. opening a new session each tick ⇒ the sidebar gets jammed with bots, and **memory resets to zero**.
+2. **reusing a session makes cross-tick memory hold automatically**: notes are `sessionId`-scoped
+   (`<home>/sessions/<sessionId>/notes`); same session ⇒ a note written yesterday is still there today.
+   this exactly removes the hard block in [08](06-execution-and-recovery.md) §7 that "cross-session memory does not exist."
+3. the risk of a session growing long is controllable: a macro session does 1 run/day, a few rounds/run, about 150 rounds in 30 days,
+   far below the bricking band; and read-side folding is already fixed (#351/#352).
 
-⚠ **代价如实记**：这是「用一个长会话换记忆」，与 [08](06-execution-and-recovery.md) §3 里
-「长会话有砖化风险」的判断**不冲突但也不免费**。真出问题时的退路是「按周切会话」，
-不是「每次 tick 开新的」。
+⚠ **record the cost honestly**: this is "trading one long session for memory," and with [08](06-execution-and-recovery.md) §3's
+judgment that "long sessions carry a bricking risk" it **does not conflict, but is also not free**. The fallback when it really goes wrong is "cut sessions by week",
+not "open a new one each tick."
 
 ---
 
