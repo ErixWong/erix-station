@@ -1,166 +1,158 @@
-# 测试与验收契约（testing.md）
+# Testing & Acceptance Contract (testing.md)
 
-> 状态：**契约基线（补齐「阻塞 P1 交付」的 D5 缺口）**
-> 依据：全局约定 [`~/projects/AGENTS.md`](../../../projects/AGENTS.md) §2.2/§2.3/§3.2（下称「全局 §x」）、[`fde-platform.md`](design/fde-platform.md)（主规格，下称「规格 §x」）、[`topology.md`](design/topology.md)（H-B 拓扑单一事实来源，下称「topology §x」）、[`user-space.md`](design/user-space.md)（用户空间物化契约，下称「user-space §x」）、[`deploy-contract.md`](design/deploy-contract.md)（P1 部署契约，下称「deploy §x」）、[`runner-integration.md`](design/runner-integration.md)（容器内进程模型，下称「runner §x」）、[`portal.md`](api/portal.md)（portal API 契约，下称「portal §x」）、[`schema.sql`](data/schema.sql) + [`model.md`](data/model.md)（数据模型，下称「schema.sql §x」/「model §x」）、[`env.md`](env.md)（部署参数，下称「env §x」）。
+> Status: **contract baseline (closes the D5 gap that blocks P1 delivery)**
+> Basis: global conventions [`~/projects/AGENTS.md`](../../../projects/AGENTS.md) §2.2/§2.3/§3.2 (referred to below as "global §x"), [`fde-platform.md`](design/fde-platform.md) (master spec, "spec §x"), [`topology.md`](design/topology.md) (single source of truth for the H-B topology, "topology §x"), [`user-space.md`](design/user-space.md) (user-space materialization contract, "user-space §x"), [`deploy-contract.md`](design/deploy-contract.md) (P1 deployment contract, "deploy §x"), [`runner-integration.md`](design/runner-integration.md) (in-container process model, "runner §x"), [`portal.md`](api/portal.md) (portal API contract, "portal §x"), [`schema.sql`](data/schema.sql) + [`model.md`](data/model.md) (data model, "schema.sql §x" / "model §x"), [`env.md`](env.md) (deployment parameters, "env §x").
 >
-> **本文只定义「测什么、怎么测、什么算过」的契约与可执行验收方案，不写实现代码。** 每条命令都是本机可执行的（Node 22/24、`~/.dotnet`、python venv、docker 直连（本机 docker 组 quirk 见冷层）、psql 用 `postgres:16` 镜像），不出现伪命令。凡涉及「目标环境事实」的安全回归用例，本文区分「本机开发可跑」与「必须目标环境真机跑」两档，避免假通过。
+> **This document defines only the contract for "what to test, how to test, what counts as passing" and the executable acceptance plan; it does not write implementation code.** Every command is executable on the local machine (Node 22/24, `~/.dotnet`, python venv, direct docker access — the local docker-group quirk is in the cold layer — and psql via the `postgres:16` image); there are no pseudo-commands. For any security-regression case that involves "target-environment facts", this document separates two tiers, "runnable in local development" vs. "must run on a real target-environment machine", to avoid false passes.
 >
-> 全局约定（全局 §3.2）：**语法/编译保底 → 单测全绿 → 浏览器验证（playwright 截图 → vision 读图）**。本机无真实浏览器，浏览器验证用 Playwright MCP（全局 §2.2）+ vision MCP（全局 §2.3）。
+> Global convention (global §3.2): **syntax/compile floor → unit tests green → browser verification (Playwright screenshot → vision reads the image)**. There is no real browser on the local machine, so browser verification uses Playwright MCP (global §2.2) + vision MCP (global §2.3).
 
 ---
 
-## 0. 三条不变式（验收红线，先看）
+## 0. Three invariants (acceptance red lines, read first)
 
-验收的最终判据是仓库 [`README.md`](../README.md) 的三条不变式是否成立，任何测试若只验证到实现细节而没守住这三条，都不算过：
+The final acceptance verdict is whether the three invariants in the repo [`README.md`](../README.md) hold. Any test that verifies only implementation details without guarding these three does not count as passing:
 
-1. **容器是信任边界**：FDE 容器不 publish 端口、不挂 `docker.sock`、不持有平台密钥。
-2. **ingress 是唯一的路**：任何「绕过 Traefik 也能访问」的路径都是 bug。
-3. **DB 是状态的真相**：容器是牲口，重建后必须能从 DB + 卷恢复。
+1. **The container is the trust boundary**: an FDE container publishes no port, does not mount `docker.sock`, and holds no platform secret.
+2. **Ingress is the only path**: any route reachable "without going through Traefik" is a bug.
+3. **The DB is the source of truth for state**: containers are cattle and must be recoverable from DB + volumes after rebuild.
 
-每条必测清单（§3）都标注它守的是哪条不变式。
+Every must-test item (§3) is tagged with which invariant it guards.
 
 ---
 
-## 1. 测试分层与命令表
+## 1. Test layers and command table
 
-### 1.1 分层总表
+### 1.1 Layer overview
 
-| 层 | 目标 | 运行环境 | 命令（本机可执行） | 预期耗时 | 判定标准 |
+| Layer | Goal | Runtime | Command (executable locally) | Expected duration | Verdict criteria |
 |---|---|---|---|---|---|
-| **语法/编译保底** | 改动即查，零依赖 | 宿主 Node 22/24 | `node --check <file>`（JS）；`~/.dotnet/dotnet build`（.NET，当前项目无 .NET 代码，仅占位） | <1s/文件 | 退出码 0，无输出 |
-| **单测（unit）** | 纯逻辑：seq 分配、幂等键、hostname grammar、revision CAS、manifest 校验、暴露矩阵判定 | 宿主，`node --test` | `npm test`（项目 AGENTS.md §4）；需 `await using` 的测试加 Node 24：`PATH=~/.local/node24/bin:$PATH npm test` | 秒级 | 全绿（退出码 0），0 failed |
-| **卫生闸（临时目录）** | 本轮跑测不得在 `/tmp` 新增夹具残留 | 宿主 Node | `npm run check:tmp-hygiene`（跑测前先 `node scripts/check-tmp-hygiene.mjs snapshot`） | 秒级 | 退出码 0 = 本轮新增 0；1 = 有新增残留（文案点名前缀）或没基线；2 = 前缀清单为空（闸瞎了） |
-| **集成（integration）** | 真实 Postgres + 临时 docker 网络 + 伪造 FDE 容器，验证 DB 约束/路由/物化/租约 | 宿主 + 临时 `postgres:16` 容器 | §2.2 的临时栈命令 | 分钟级 | 每条断言有明确 exit code / 输出匹配 |
-| **端到端（e2e）** | 真机走通「登录→建项目→对话→工具卡片→停止」 | 本机 docker compose 平台栈 + Playwright MCP | §1.4 P1 验收清单 + §3.7 浏览器流程 | 十分钟级 | 截图 + vision 读图确认 + 关键断言通过 |
-| **安全回归（security）** | 网络隔离 / 认证 / 凭据红线，**必须真机** | 目标环境（部分可在本机开发环境跑通，见 §3.1） | §3.1/§3.2 命令 | 分钟级 | 逐条对应 topology §6.1 验收矩阵 |
+| **Syntax/compile floor** | check on every change, zero dependencies | host Node 22/24 | `node --check <file>` (JS); `~/.dotnet/dotnet build` (.NET — the current project has no .NET code, placeholder only) | <1s/file | exit code 0, no output |
+| **Unit tests** | pure logic: seq allocation, idempotency keys, hostname grammar, revision CAS, manifest validation, exposure-matrix verdict | host, `node --test` | `npm test` (repo AGENTS.md §4); tests needing `await using` add Node 24: `PATH=~/.local/node24/bin:$PATH npm test` | seconds | all green (exit code 0), 0 failed |
+| **Hygiene gate (temp dirs)** | this run's tests must not leave new fixture residue under `/tmp` | host Node | `npm run check:tmp-hygiene` (before running tests, first `node scripts/check-tmp-hygiene.mjs snapshot`) | seconds | exit code 0 = 0 new additions this run; 1 = new residue (the message names the prefix) or no baseline; 2 = the prefix list is empty (the gate is blind) |
+| **Integration tests** | real Postgres + temporary docker networks + fake FDE containers, verify DB constraints / routing / materialization / leases | host + a temporary `postgres:16` container | the §2.2 temporary-stack commands | minutes | each assertion has an explicit exit code / output match |
+| **End-to-end (e2e)** | complete "login → create project → converse → tool card → stop" on a real machine | local docker compose platform stack + Playwright MCP | the §1.4 P1 acceptance checklist + the §3.7 browser flow | tens of minutes | screenshot + vision reads the image to confirm + key assertions pass |
+| **Security regression** | network isolation / authentication / credential red lines, **must be on a real machine** | target environment (some can run in the local dev environment, see §3.1) | the §3.1/§3.2 commands | minutes | item-by-item against the topology §6.1 acceptance matrix |
 
-> **当前仓库状态（前置条件，B8）**：`portal/`、`runner/`、`deploy/` 已落地（含 `package.json`）。§1 的代码类命令（`npm test`、`node --check <文件>`）现可运行；本文命令随实现演进，**以仓库现状为准**。
-> 单测数量会随开发漂移，**不要把它当验收依据**——只看退出码与 failed 数。2026-10-08 快照：根 `npm test` **731 项 / 730 通过 / 1 跳过**、`runner/` **126 全绿**、`portal/frontend/` **302 全绿**（+ `vue-tsc`）。
+> **Current repository state (precondition, B8)**: `portal/`, `runner/`, `deploy/` have landed (including `package.json`). The code-class commands in §1 (`npm test`, `node --check <file>`) are runnable now; the commands in this document evolve with the implementation, so **rely on the current repository state**.
+> The unit-test count drifts with development, **do not treat it as an acceptance basis** — look only at the exit code and the failed count. 2026-10-08 snapshot: root `npm test` **731 items / 730 passed / 1 skipped**, `runner/` **126 all green**, `portal/frontend/` **302 all green** (+ `vue-tsc`).
 
-### 1.2 分层命令与判定
+### 1.2 Layered commands and verdicts
 
-#### 1.2.1 语法/编译保底
+#### 1.2.1 Syntax/compile floor
 
 ```bash
-# 每个改动过的 JS 文件（变量为占位，实现落位后用真实路径替换）
-PORTAL_JS="portal/src/foo.js"   # ⚠️ 模板占位：文件尚不存在，落地后换成真实改动文件
-RUNNER_JS="runner/src/bar.js"   # 同上
+# Every changed JS file (the variables are placeholders; swap in the real paths after implementation lands)
+PORTAL_JS="portal/src/foo.js"   # ⚠️ template placeholder: the file does not exist yet, replace it with a real changed file after it lands
+RUNNER_JS="runner/src/bar.js"   # same as above
 node --check "$PORTAL_JS"
 node --check "$RUNNER_JS"
-# 期望：退出码 0、无 stderr/stdout
+# Expectation: exit code 0, no stderr/stdout
 ```
 
-判定标准：`node --check` 对零依赖 Node ESM 文件只做语法校验；任何语法错误 → 立即修复，不进入下一步（全局 §3.2 保底）。
+Verdict criteria: `node --check` on a zero-dependency Node ESM file performs syntax validation only; any syntax error → fix immediately, do not proceed to the next step (the global §3.2 floor).
 
-#### 1.2.2 单测
+#### 1.2.2 Unit tests
 
 ```bash
 cd /home/devuser/projects/erix-station
-# ✅ 前置条件已满足：portal/ 与 package.json 已落地（数量见 §1.1 注，以实际输出为准）
-npm test                                    # 默认 Node 22
-PATH=~/.local/node24/bin:$PATH npm test     # 若测试用到 await using（Node 24）
+# ✅ precondition already satisfied: portal/ and package.json have landed (see the §1.1 note for counts, rely on the actual output)
+npm test                                    # Node 22 by default
+PATH=~/.local/node24/bin:$PATH npm test     # if the tests use await using (Node 24)
 ```
 
-判定标准：`node --test` 全绿。单测只测**纯逻辑**，禁止触碰真实 docker/DB/宿主路径（§2.1 隔离约定）。
+Verdict criteria: `node --test` all green. Unit tests test **pure logic** only, and are forbidden from touching real docker/DB/host paths (the §2.1 isolation rules).
 
-> **前端闸也只要一条命令**（#862 的返修）：`npm run check:frontend`（根目录 = `typecheck` + `vitest`，脚本里已 `env -u NODE_ENV`）。
-> **判定只认退出码，不许 grep 摘要行**：实测「用例全绿 + 一条**未捕获异常**」时 vitest 照旧打 `Test Files 101 passed / Tests 2154 passed`，
-> 但 **rc=1**——#862 就是这么漏过去的（`scrollIntoView` 在 jsdom 里不存在，抛在测试外面的事件回调里 ⇒ 没有一条用例失败，只有退出码知道）。
-> 另一个假因：**`NODE_ENV=production` 会让 `emitted()` 恒空** ⇒ 假红，所以下游脚本自己剥掩（人手工跑时也要 `env -u NODE_ENV`）。
+> **The frontend gate is also just one command** (the #862 rework): `npm run check:frontend` (root = `typecheck` + `vitest`; the script already does `env -u NODE_ENV`).
+> **The verdict is the exit code only, do not grep the summary line**: [measured] when "all cases green + one **uncaught exception**" occurs, vitest still prints `Test Files 101 passed / Tests 2154 passed`,
+> but **rc=1** — this is exactly how #862 slipped through (`scrollIntoView` does not exist in jsdom, thrown in an event callback outside any test ⇒ not a single case fails, only the exit code knows).
+> Another false cause: **`NODE_ENV=production` makes `emitted()` always empty** ⇒ false red, so downstream scripts strip it themselves (when a human runs it by hand, also use `env -u NODE_ENV`).
 
-> **随 `npm test` 一起跑的语法腿**：`npm test` 链了 `node scripts/check-integration-syntax.mjs`（单独跑：`npm run check:integration-syntax`）。活栈 e2e 脚本是「脚本里套脚本」（浏览器里跑的代码写成 `String.raw` 模板再送进容器），模板里混进一个反引号就会提前闭合外层模板——而**外层 `node --check` 照样合法**（#804 实测：单测与 `npm test` 全绿，只有真跑浏览器腿才炸），所以外层与内嵌片段两层都查；某文件出现 `String.raw` 字样却抠出 **0 段**、或全仓总段数为 0 ⇒ **直接红**（记号被改名/换引号后内层脚本就没人查了，「0 段也算全通过」是假绿）。边界说清：抠出来的是**未插值**的模板原文（`${…}` 在这条腿眼里是字面文本，内层要传值走 `cfg`），内层脚本本身**不许再写反引号**；语义对不对仍只能真跑一次浏览器腿（§1.2.3）。 **服务端文案的双语覆盖不设计数闸**（#803 走过一次，判据见 `docs/design/principles.md` §3）：进度看 issue #803 的账；已翻面的部分由单测钉（注册表 `label↔labelEn` parity = `RS-64`；缺省中文逐字不变 = `RS-66`/`RS-67`；HTTP 级错误文案 = `RS-API-13`），没翻的照旧出中文不是故障。
+> **The syntax leg that runs together with `npm test`**: `npm test` chains `node scripts/check-integration-syntax.mjs` (run alone: `npm run check:integration-syntax`). The live-stack e2e scripts are "scripts nested in scripts" (code that runs inside the browser is written as a `String.raw` template and then sent into the container); a single stray backtick inside the template closes the outer template early — yet **the outer `node --check` is still legal** (#804 [measured]: unit tests and `npm test` all green, only actually running the browser leg explodes), so both the outer layer and the embedded fragment are checked; if a file contains the `String.raw` marker but **0 segments** are extracted, or the whole-repo total segment count is 0 ⇒ **immediately red** (after the marker is renamed/quotes are swapped, no one checks the inner script anymore; "0 segments also count as all-passed" is false green). The boundary is spelled out: what is extracted is the **uninterpolated** template source (`${…}` is literal text to this leg; to pass values into the inner layer use `cfg`), and the inner script itself **must not write backticks**; whether the semantics are correct still can only be proven by actually running the browser leg once (§1.2.3). **Bilingual coverage of server-side copy does not design a counting gate** (#803 has been through this once, see the verdict at `docs/design/principles.md` §3): track progress in the #803 ledger; the flipped-over part is pinned by unit tests (registry `label↔labelEn` parity = `RS-64`; the default Chinese unchanged verbatim = `RS-66`/`RS-67`; HTTP-level error copy = `RS-API-13`), and the un-flipped part still emits Chinese, which is not a fault.
 
-> **临时目录卫生闸（#875，不进 `npm test` 主链）**：`npm run check:tmp-hygiene` —— 先 `node scripts/check-tmp-hygiene.mjs snapshot` 把 `/tmp` 当前清单落盘，跑完测试再 `check`；它只数**本轮新增**（存量不算账）、**只报不删**，前缀清单从 `portal runner test scripts` 的源码现取（闸里硬写前缀 = 假绿）。**判定只认退出码**：0 = 本轮新增 0，1 = 有新增残留（点名哪个前缀积了几个）或没基线可比较（不许假装 0），**2 = 现取清单为空**（扫描面变了 = 闸自己瞎了，不是干净）。单测：`portal/test/tmp-hygiene.test.js`。
-> **`check` 是「相对基线的增量」，不是存量（#880）**：同一条命令实测过增量 **604** / 存量 **264,163**，差三个数量级。
-> 所以增量输出里会带基线年龄（`基线写入于 …（距今 n 分钟）`），要**存量**用 `node scripts/check-tmp-hygiene.mjs check --all`
-> （只读、不删；它按现取前缀直接数 `/tmp`，把基线里的存量也算进来）。**别把增量当总账**——`portal/test/tmp-hygiene.test.js` 的 ⑧⑨ 两格钉着这两件事。
+> **Temp-directory hygiene gate (#875, not in the `npm test` main chain)**: `npm run check:tmp-hygiene` — first `node scripts/check-tmp-hygiene.mjs snapshot` to write the current `/tmp` manifest to disk, run the tests, then `check`; it counts only **this run's new additions** (existing inventory is not charged), **only reports, never deletes**, and the prefix list is read live from the source of `portal runner test scripts` (hard-writing prefixes into the gate = false green). **The verdict is the exit code only**: 0 = 0 new additions this run, 1 = new residue (naming which prefix accumulated how many) or no baseline to compare against (must not pretend it is 0), **2 = the live-read list is empty** (the scan surface changed = the gate itself is blind, not clean). Unit test: `portal/test/tmp-hygiene.test.js`.
+> **`check` is "the increment relative to the baseline", not the inventory (#880)**: the same command [measured] an increment of **604** / an inventory of **264,163**, three orders of magnitude apart.
+> So the incremental output carries the baseline age (`基线写入于 …（距今 n 分钟）`, i.e. "baseline written at … (n minutes ago)"), and to get the **inventory** use `node scripts/check-tmp-hygiene.mjs check --all`
+> (read-only, does not delete; it counts `/tmp` directly by the live-read prefixes, including the baseline's inventory). **Do not mistake the increment for the total ledger** — cells ⑧⑨ of `portal/test/tmp-hygiene.test.js` pin these two facts.
 
-> **纯判据集成闸（#938 四轮，不进 `npm test` 主链）**：`npm run test:integration:pure`
-> —— `node --test` 直跑 7 支活栈 e2e 脚本的**未点名腿**。**用途只有一件：抓藏在集成脚本里的过期断言**
-> ——根 `npm test`（`node --test` 只扫 `test/` + 语法检查，`package.json:11`）**不覆盖** `portal/integration/*.mjs`，
-> 所以一支集成脚本里与共享判据相反的旧钉，可以在「根 `npm test` RC=0」的绿底下藏一整轮（#938 四轮就抓到一处：
-> `admin-locale` 钉 `net::ERR_CONNECTION_REFUSED ⇒ false` 与三轮分类器相反）。判定只认退出码，要求 RC=0。
+> **Pure-verdict integration gate (#938 round four, not in the `npm test` main chain)**: `npm run test:integration:pure`
+> —— `node --test` runs the **unnamed legs** of 7 live-stack e2e scripts directly. **Its only purpose: catch stale assertions hidden inside integration scripts**
+> —— the root `npm test` (`node --test` only scans `test/` + syntax checks, `package.json:11`) **does not cover** `portal/integration/*.mjs`,
+> so a stale pin inside an integration script that contradicts the shared verdict can hide for a whole round under the green of "root `npm test` RC=0" (#938 round four caught exactly one such case:
+> `admin-locale` pins `net::ERR_CONNECTION_REFUSED ⇒ false`, contradicting the three-round classifier). The verdict is the exit code only, requires RC=0.
 >
-> **它不是只读闸——未点名也照样碰活栈**：四支在模块加载就 `await gather()`（`seat-content-e2e.mjs:302`、
-> `llm-usage-e2e.mjs:369`、`user-usage-e2e.mjs:345`、`version-surface-e2e.mjs:276`）；`version-surface-e2e.mjs:193`
-> 无条件 `GET /api/health`；`admin-nav-cols-e2e.mjs:819-832`、`llm-usage-e2e.mjs:395-405`、`user-usage-e2e.mjs:371-383`
-> 的**未认证 H0 GET** 也照样执行——其中 llm/user 两支的 H0 最多重试 3 次、单次 20s 超时（`llm-usage-e2e.mjs:147-169`、
-> `user-usage-e2e.mjs:167-188`），所以坐标是**黑洞**（不是立即拒绝）时可能撞上测试超时让 RC≠0。
+> **It is not a read-only gate — even unnamed, it still touches the live stack**: four call `await gather()` at module load (`seat-content-e2e.mjs:302`,
+> `llm-usage-e2e.mjs:369`, `user-usage-e2e.mjs:345`, `version-surface-e2e.mjs:276`); `version-surface-e2e.mjs:193`
+> unconditionally does `GET /api/health`; the **unauthenticated H0 GET** of `admin-nav-cols-e2e.mjs:819-832`, `llm-usage-e2e.mjs:395-405`, `user-usage-e2e.mjs:371-383`
+> is executed as well — of these, the llm/user two scripts retry the H0 up to 3 times with a 20s per-attempt timeout (`llm-usage-e2e.mjs:147-169`,
+> `user-usage-e2e.mjs:167-188`), so when the coordinate is a **black hole** (not an immediate refusal) it may hit the test timeout and make RC≠0.
 >
-> **为什么喂空凭据文件**：命令里把 `ADMIN_PASSWORD_FILE` 与 `E2E_FDE_PASSWORD_FILE`（七支实际认的这两个名字）
-> 都指到仓库内的**存在的空文件** `portal/integration/testdata/no-creds`。`credFiles()` 在 env 设了时**只用 env 那条、
-> 不回落**默认清单（`user-usage-e2e.mjs:89-92`），`readCred()`/`readPassword()` 把空内容读成 `null`（`:230-234`、
-> `llm-usage-e2e.mjs:211-218`、`version-surface-e2e.mjs:163-168`）⇒ 依赖登录的腿按 `probe.reasons` skip。
-> **写操作只有两条**（都会改额度）：`llm-usage-e2e.mjs:476`（H2）与 `user-usage-e2e.mjs:535`（H5）——实测在新闸里
-> 都是 `# SKIP`。其余写入口不执行：`admin-locale` 的 `PATCH` 与 `psql UPDATE`（`:878` ⇒ `:197`）在 UI 腿里、未点名时
-> `:668-671` 早退；`prompts-effective` 的负例 `POST` 与写入/复位 `PUT`（`:317`、`:327`、`:345`）挂在 A1–A3，未点名时
-> `gather()` 在 `:220-271` 记原因返回 ⇒ 三条都 skip。**别被日志骗**：输出里两行
-> `清理没成功（不影响判据）：docker exec psql: could not connect to server` **不是**真连库，是 `:925`/`:931` 两条
-> 纯判据用例注入的假 `runPsql`（`boom` 抛的正是这句话）。
+> **Why feed empty credential files**: the command points both `ADMIN_PASSWORD_FILE` and `E2E_FDE_PASSWORD_FILE` (the two names the seven scripts actually honor)
+> to an **existing empty file** inside the repo, `portal/integration/testdata/no-creds`. When env is set, `credFiles()` **uses only that env entry and does not fall back**
+> to the default candidate list (`user-usage-e2e.mjs:89-92`), and `readCred()`/`readPassword()` read empty content as `null` (`:230-234`,
+> `llm-usage-e2e.mjs:211-218`, `version-surface-e2e.mjs:163-168`) ⇒ legs that depend on login skip per `probe.reasons`.
+> **There are only two write operations** (both change quota): `llm-usage-e2e.mjs:476` (H2) and `user-usage-e2e.mjs:535` (H5) — [measured] both are `# SKIP` in the new gate.
+> The other write entry points do not execute: `admin-locale`'s `PATCH` and `psql UPDATE` (`:878` ⇒ `:197`) are inside the UI leg and, when unnamed, exit early at
+> `:668-671`; `prompts-effective`'s negative `POST` and write/reset `PUT` (`:317`, `:327`, `:345`) hang off A1–A3, and when unnamed
+> `gather()` records the reason and returns at `:220-271` ⇒ all three skip. **Do not be fooled by the log**: the two lines in the output
+> `清理没成功（不影响判据）：docker exec psql: could not connect to server` ("cleanup failed (does not affect the verdict): docker exec psql: could not connect to server") **are not** a real DB connection, they are the fake `runPsql`
+> injected by the two pure-verdict cases at `:925`/`:931` (`boom` throws exactly this sentence).
 >
-> **所以这条闸证明的是**：集成脚本里的**纯判据断言**没过期。**它不证明任何依赖有效凭据的功能腿跑过**
-> （未认证的 H0 与 `/api/health` 仍会跑，那是另一回事）。要验功能腿必须点名 `E2E_UI=1` / `E2E_HTTP=1`。
-#### 1.2.3 集成（临时栈）
+> **So what this gate proves is**: the **pure-verdict assertions** inside the integration scripts are not stale. **It does not prove that any feature leg depending on valid credentials has run**
+> (the unauthenticated H0 and `/api/health` still run, that is a separate matter). To verify a feature leg you must name `E2E_UI=1` / `E2E_HTTP=1`.
+#### 1.2.3 Integration (temporary stack)
 
-临时栈起停命令见 §2.2。集成测试用 `node --test` 或独立脚本驱动，但**必须**满足 §2.2 的隔离与清理约定；判定 = 测试进程退出码 0 + 临时资源（容器/网络/数据卷）已清理（§2.2.4）。
+The temporary-stack up/down commands are in §2.2. Integration tests are driven by `node --test` or standalone scripts, but **must** satisfy the §2.2 isolation and cleanup rules; the verdict = the test process exit code 0 + the temporary resources (containers/networks/data volumes) already cleaned up (§2.2.4).
 
-> **另一档集成：活栈 e2e（不新起隔离栈）**——`portal/integration/version-surface-e2e.mjs`（`npm run test:integration:version`）与 `portal/integration/seat-content-e2e.mjs`（`npm run test:integration:seat`）验的是**本机活着的那套栈**（admin 入口 `E2E_UI_BASE` 缺省 `https://admin.fde.erix.vip:9443`，口令从 `~/.config/` 下 `mcp/creds/` 里的 dev 口令文件读（AGENTS §4 凭据目录口径；新路径优先、旧路径兜底；文件名与轮换见冷层 `~/projects/docs/station-dev-machine.md`；可用 env `ADMIN_PASSWORD_FILE` 点名覆盖）；HTTP 腿总是跑，浏览器腿要点名才跑：`E2E_UI=1 npm run test:integration:seat`（缺 playwright 容器则 skip，不算红）；点名（`E2E_UI=1` 或 `E2E_HTTP=1`）却找不到口令文件 ⇒ 脚本退 1，不许静默全 skip 拿 rc=0（假通过）；未点名仍允许 skip。同族另一条：`portal/integration/prompts-effective-e2e.mjs`（`npm run test:integration:prompts-ui`）验管理台「提示词」页的**生效面**（读生效面 DTO 形状与两份账 + 负例三条 + 存/复位一段追加段看「先不一致再收敛」，会写 dev 库 ⇒ 两条腿都要点名才跑：`E2E_UI=1 npm run test:integration:prompts-ui`；未点名整只 skip 拿 rc=0，点名却缺口令文件或缺 playwright 容器 ⇒ 退 1）。`portal/integration/llm-usage-e2e.mjs`（`npm run test:integration:llm-usage`）是同口径的第三支活栈脚本，验「周期 / 用量」列与 bulk key-usage 端点：HTTP 腿（无凭据 401、`spend_scope` 自洽、响应永不带密钥、额度往返当场 teardown）总是跑；浏览器腿要点名（`E2E_UI=1`）才跑，钉表头列名、用量格 data-test 合法且不残留加载态、终身灰字且整页不得说成「本周期」、周期 hover 用完整词、无裸 i18n key、金额格式；活栈跑的是改动之前的镜像（端点 404、前端无该列）时按环境形状 skip，不算红。`portal/integration/user-usage-e2e.mjs`（`npm run test:integration:user-usage`）是同口径的又一支活栈脚本，验**用户面**：HTTP 腿（无凭据 401、`llm-quota` 8 键与密钥红线、`llm-usage` 6 键与 `days` 校验、越权面参数被忽略、admin 无 `fde_name` 回 400、lifetime 额度往返当场复原且睡过 30s 端点缓存）总是跑；浏览器腿要点名（`E2E_UI=1`）才跑，钉顶栏徽标紧跟用户名、周期文案与完整词 hover、弹窗已用/进度条/30 天图、按钮与 Esc 都能关、顶栏不换行、中英各存一张截图；活栈跑的是改动之前的镜像（端点 404、前端无徽标）时同样按环境形状 skip，不算红。 另有一条常驻纯 UI 腿 `portal/integration/admin-locale-e2e.mjs`（`npm run test:integration:locale`）验管理台语言切换 + 语言偏好以同站 cookie 跨 host 共享（管理台切英文后，同一浏览器 ctx 里的用户面也应是英文，这是 #804 要治的故障）；同样只 `E2E_UI=1` 才跑浏览器腿、口令走上文的凭据目录（口径一致，坐标不再复述）；但本腿**点名即硬要求**：点名了却环境不齐（缺口令 / docker 不可用 / 容器没跑 / 容器里没 playwright 模块 / 入口 `net::` 不通）一律判红，要退回 skip 得显式带 `E2E_UI_SOFT=1`（逃生门）。 同一次跑里还接了条**账号级语言偏好**腿（#828 P3，判据本体）：另开 ctx、另用 dev 脚本账号（名字取自冷层；口令是上文同一凭据目录里的另一份文件，env `E2E_FDE_PASSWORD_FILE` 可点名）——在**用户面**点顶栏切 English 必须真发一枪 `PATCH /api/me/locale`（靠请求监听钉 method + URL + 请求体里那个值，只看界面变了不算），再清掉该 origin 的 cookie 与 `localStorage` 并回读确认真的清干净（残留不算绿而算红：那样「重登还是英文」可能是被残留骗出来的），然后重新登录**一步都不点**：顶栏文案该直接是英文、两个载体也该被账号值重新灌满；收尾在 `finally` 里把该账号的 `locale` 恢复成 `null` 并回读确认（别把 dev 账号留在英文态）。 **装在容器里的那份构建是共享的**：验证期间把本地构建产物换进静态目录时，并行会话随时能把它换成另一份（#804 实测被覆盖过一次，探针当场报「顶栏没有语言控件」，看着像回归其实是被人换了包）⇒ 换完先把自己 `dist/index.html` 的 md5 与 `curl … <管理台入口>/ | md5sum` 对上再跑浏览器腿；读数与本地构建对不上时**先怀疑包**，别先改代码。 #817/#818 的又一支：`portal/integration/admin-nav-cols-e2e.mjs`（`npm run test:integration:admin-ui`）验管理台**导航腿**（#818：分组侧栏 15 链接 / 6 组标题 / 「关于」底部固定不入组、逐条点进去当前项 `aria-current="page"`、文档无横向溢出、侧栏与 main 两个滚动面、窄视口两态（#929 选定形态：窄屏 + 有任一组展开 ⇒ 侧栏临时按 210px 宽轨渲染、子项文字可读；窄屏全部收起或手动折叠 ⇒ 约 44px 纯图标轨，6 组图标与底部「关于」在、组内子项按 CSS 隐藏但 15 条链接仍在 DOM、hover 与键盘 focus-visible 浮出单行全词且浮层不撑宽轨道）、默认只展开当前组且导航到别组自动展开、刷新后展开态从 `localStorage` 保持）与**表格腿**（#817：表头 `thead` 全部单行、窄视口表格外层滚动容器自己可横滚而页面不溢出、「工位」列每行一个状态且 `workspace 保留中` 只在 hover、状态列是 `✓/◌/⊘` 形状而非 `●` 装饰点、动作列「会话/文件」「编辑」各含一个内联 `<svg>` 且文字仍在）、外加通用 0 pageerror / 白名单外 0 console error / 无裸 i18n key；HTTP 腿（管理台入口未认证 `GET /api/admin/users` 回 401）总是跑、浏览器腿只 `E2E_UI=1` 才跑、口令走上文同一凭据目录（坐标不复述）；**点名即硬要求**（缺口令 / docker 不可用 / 容器没跑 / 容器里没 playwright / 入口 `net::` 不通一律判红），退回 skip 须显式 `E2E_UI_SOFT=1`；活栈跑的是改动之前镜像（无侧栏分组或无工位列）时按环境形状 skip 并写诊断，不为凑绿放宽断言；截图落临时目录、`REPORT:{json}` 带全部实测值。判据是**钉集合与数量**而不只钉总数：侧栏链接钉 15 个 data-test 的集合（缺/多/改名都算红）、表头钉 11 格且文案非空（否则「表头单行」在表头被删空时会假绿）；中文态量完再切 English 量一遍表头行盒与文档溢出（#817 那次表头折行最先出在英文长标签上），量完切回中文，切不回也算红（别把 dev 账号留在英文态）。#929 选定两态的代价：窄屏下「一屏看全 15 项」不再可能；且手动折叠时组标题 caret 仍显示展开态但子项不可见（有意保留的不一致）。折叠态那 14 条子项链接走 `display:none` ⇒ **退出 Tab 序与可访问性树**（「仍在 DOM」不等于仍可访问；活栈实测可聚焦的侧栏链接：宽轨态 3 条、折叠态 1 条，可达目标是 6 个组按钮 + 「关于」）。另有一条窄屏判据钉住两态判定同一口径：全部收起后一旦输入筛选词，侧栏必须转成可读宽轨且命中的链接真看得见（筛选会强制展开，宽轨判定只看显式展开态就会把筛选结果当场藏掉）。
+> **Another integration tier: live-stack e2e (does not start a new isolated stack)** — `portal/integration/version-surface-e2e.mjs` (`npm run test:integration:version`) and `portal/integration/seat-content-e2e.mjs` (`npm run test:integration:seat`) verify **the stack that is alive on this machine** (the admin entry `E2E_UI_BASE` defaults to `https://admin.fde.erix.vip:9443`; the password is read from a dev password file under `mcp/creds/` below `~/.config/` (the AGENTS §4 credential-directory convention; the new path takes priority, the old path is a fallback; the file name and rotation are in the cold layer `~/projects/docs/station-dev-machine.md`; the env `ADMIN_PASSWORD_FILE` can name it explicitly to override); the HTTP leg always runs, the browser leg runs only when named: `E2E_UI=1 npm run test:integration:seat` (if the playwright container is missing, skip — not counted as red); named (`E2E_UI=1` or `E2E_HTTP=1`) yet the password file cannot be found ⇒ the script exits 1, no silently skipping everything to grab rc=0 (false pass); when unnamed, skip is still allowed. Another of the same family: `portal/integration/prompts-effective-e2e.mjs` (`npm run test:integration:prompts-ui`) verifies the **effective surface** of the admin console "prompts" page (reads the effective-surface DTO shape and the two ledgers + three negatives + an appended segment on save/reset that watches "inconsistent first, then converges"; it writes the dev DB ⇒ both legs run only when named: `E2E_UI=1 npm run test:integration:prompts-ui`; when unnamed the whole thing skips to rc=0; named yet missing the password file or the playwright container ⇒ exits 1). `portal/integration/llm-usage-e2e.mjs` (`npm run test:integration:llm-usage`) is the third live-stack script under the same convention, verifying the "period / usage" columns and the bulk key-usage endpoint: the HTTP leg (401 without credentials, `spend_scope` self-consistency, the response never carries a key, quota round-trip with teardown on the spot) always runs; the browser leg runs only when named (`E2E_UI=1`), pinning the header column names, the usage-cell data-test being valid and not leaving a loading state behind, lifetime grey text that the whole page must not render as `本周期` (this period), the period hover using the full word, no bare i18n key, and amount formatting; when the live stack runs the pre-change image (endpoint 404, no such column on the frontend) it skips by environment shape, not counted as red. `portal/integration/user-usage-e2e.mjs` (`npm run test:integration:user-usage`) is yet another live-stack script under the same convention, verifying the **user surface**: the HTTP leg (401 without credentials, the `llm-quota` 8 keys and the key red line, the `llm-usage` 6 keys and the `days` validation, out-of-scope parameters being ignored, admin without `fde_name` returning 400, lifetime quota round-trip restored on the spot and sleeping past the 30s endpoint cache) always runs; the browser leg runs only when named (`E2E_UI=1`), pinning the top-bar badge immediately after the username, the period copy with a full-word hover, the dialog's used/progress-bar/30-day chart, both the button and Esc closing it, the top bar not wrapping, and saving one screenshot in each language; when the live stack runs the pre-change image (endpoint 404, no badge on the frontend) it likewise skips by environment shape, not counted as red. There is also a resident pure-UI leg `portal/integration/admin-locale-e2e.mjs` (`npm run test:integration:locale`) that verifies admin-console language switching + the language preference shared across hosts via a same-site cookie (after switching to English in the admin console, the user surface in the same browser ctx should also be English — this is the fault #804 is meant to fix); likewise the browser leg runs only when `E2E_UI=1`, the password goes through the credential directory above (same convention, coordinates not restated); but this leg is **a hard requirement once named**: named yet the environment is not ready (missing password / `docker 不可用` (docker unavailable) / container not running / no playwright module in the container / entry `net::` unreachable) is judged red uniformly, and to fall back to skip you must explicitly pass `E2E_UI_SOFT=1` (an escape hatch). In the same run there is also an **account-level language-preference** leg (#828 P3, the verdict body): open another ctx, use another dev script account (name from the cold layer; the password is another file in the same credential directory above, the env `E2E_FDE_PASSWORD_FILE` can name it) — on the **user surface**, clicking the top bar to switch to English must really fire a `PATCH /api/me/locale` (pinned via a request listener on method + URL + that value in the request body; only the UI changing does not count), then clear that origin's cookie and `localStorage` and read back to confirm it was truly cleared (residue counts as red, not green: otherwise "still English after re-login" may be fooled out of residue), then re-login **without clicking anything**: the top-bar copy should be English directly, and both carriers should be refilled by the account value; the cleanup in the `finally` restores that account's `locale` to `null` and reads back to confirm (do not leave the dev account in the English state). **The build installed inside the container is shared**: while verifying, when you swap the local build artifacts into the static directory, a parallel session can swap it for another one at any time (#804 [measured] got overwritten once, the probe reported on the spot "the top bar has no language control", which looks like a regression but is really someone swapping the package) ⇒ after swapping, first match the md5 of your own `dist/index.html` against `curl … <admin entry>/ | md5sum` before running the browser leg; when the reading does not match the local build, **suspect the package first**, do not change the code first. Another of #817/#818: `portal/integration/admin-nav-cols-e2e.mjs` (`npm run test:integration:admin-ui`) verifies the admin-console **navigation leg** (#818: the grouped sidebar's 15 links / 6 group titles / `关于` (About) fixed at the bottom and not grouped, clicking into each one sets the current item `aria-current="page"`, no horizontal overflow in the document, two scroll surfaces for the sidebar and main, the narrow-viewport two states (#929 chosen form: narrow screen + any group expanded ⇒ the sidebar temporarily renders as a 210px readable wide track, child text legible; narrow screen with all collapsed or manually folded ⇒ a ~44px icon-only track, the 6 group icons and the bottom `关于` present, in-group children hidden by CSS but all 15 links still in the DOM, hover and keyboard focus-visible reveal a single-line full word and the overlay does not widen the track), only the current group expanded by default and navigating to another group auto-expands, after refresh the expanded state is kept from `localStorage`) and the **table leg** (#817: all `thead` headers single-line, at a narrow viewport the table's outer scroll container scrolls horizontally itself while the page does not overflow, the `工位` (workstation) column has one status per row and `workspace 保留中` (workspace retained) only on hover, the status column is a `✓/◌/⊘` shape rather than a `●` decorative dot, the action column's `会话/文件` (Sessions/Files) and `编辑` (Edit) each contain an inline `<svg>` and still have text), plus a general 0 pageerror / 0 console error outside the whitelist / no bare i18n key; the HTTP leg (admin-console entry unauthenticated `GET /api/admin/users` returns 401) always runs, the browser leg runs only when `E2E_UI=1`, the password goes through the same credential directory above (coordinates not restated); **a hard requirement once named** (missing password / `docker 不可用` (docker unavailable) / container not running / no playwright in the container / entry `net::` unreachable all judged red uniformly), to fall back to skip requires an explicit `E2E_UI_SOFT=1`; when the live stack runs the pre-change image (no sidebar grouping or no workstation column) it skips by environment shape and writes a diagnosis, not loosening assertions to manufacture green; screenshots land in a temp directory, `REPORT:{json}` carries all [measured] values. The verdict **pins the set and counts, not only the total**: the sidebar pins the set of 15 data-tests (missing/extra/renamed all red), the header pins 11 cells with non-empty copy (otherwise "header single-line" false-greens when the header is emptied out); after measuring the Chinese state, switch to English and measure the header row boxes and document overflow once more (that #817 header-wrap first showed up on long English labels), then switch back to Chinese, and not being able to switch back also counts as red (do not leave the dev account in the English state). The cost of #929's chosen two states: on a narrow screen "seeing all 15 items in one screen" is no longer possible; and when manually folded the group-title caret still shows the expanded state but children are invisible (an inconsistency kept on purpose). Those 14 child links in the folded state go through `display:none` ⇒ **out of the Tab order and the accessibility tree** ("still in the DOM" does not equal still accessible; [measured] focusable sidebar links on the live stack: 3 in the wide-track state, 1 in the folded state, the reachable targets being the 6 group buttons + `关于` (About)). There is another narrow-screen criterion pinning both states to the same convention: after collapsing everything, once you type a filter term, the sidebar must switch to a legible wide track and the matching links must really be visible (filtering forces expansion; if the wide-track verdict only looks at the explicit expanded state, it hides the filter results on the spot).
 
-> **管理台侧栏窄视口两态（`admin-nav-cols-e2e.mjs` 的 S1–S5，#929）**：子项链接的标签都包在
-> `span.nav-label` 里（没有它，窄轨里标签会被挤成一字一行）。两态的 observable：窄视口（媒体查询是
-> `max-width: 899px`，测试取 820×900；**900–1024 这一段侧栏仍是基础 210px**，别把两态当成「≤1024 全生效」）
-> 下**任一组展开或正在筛选 ⇒ 210px 可读宽轨，标签单行**（单行 = `Range` 取**文本**
-> 行盒按 top 归并后只有一档；直接对 `nav-label` 调 `getClientRects()` 拿到的是元素盒，flex item
-> 被块化后两行也报一行）；**全部收起且未筛选 ⇒ 44px 图标轨**，此时子项 `li` 用 CSS `display:none`
-> 隐藏（不是 `v-if`，DOM 里条目数不变），悬停或 `:focus-visible` 浮出**单行**标签且浮层不许把轨撑宽。**「看得见」的定义是判据的一部分**：自身与
-> 整条祖先链都不被 `display:none` / `opacity:0` 藏掉，且**元素自身**的 `visibility` 计算值是 `visible`。
-> 这两半不能合成一条链式检查：`display` 与 `opacity` 不可被子代覆盖（要查链），而 `visibility` **可以**被
-> 子代显式覆盖（祖先 `hidden`、后代 `visible` 真能显示），链式查它会造出假红。只看 `getClientRects()` 会
-> 放走「有盒子但看不见」——两次隔离变异实测：① 只给 `:focus-visible` 浮层加 `visibility:hidden`，旧版
-> 判据 3/0/0 全绿，现版红在「S3 键盘 :focus-visible 浮层的标签必须真看得见」；② 只藏宽轨里**子项链接**
-> 的标签（组标题与底部「关于」不受影响），旧版判据仍 3/0/0 全绿，现版红在「命中链接的 .nav-label 自身
-> 必须可见」。浮层本身没有 `transition`/`opacity`，所以这条不会因过渡采样假红。
-> 两条口径决定「展开」与「宽度」必须同口径：`isExpanded()` 在筛选态强制返回 true，所以 `is-wide`
-> 也必须算上筛选态；**组合态是筛选优先于手动折叠**——筛着时点折叠按钮侧栏仍保持可读宽轨（否则
-> 筛出的结果当场消失），`rail` 这个偏好不清掉，清空筛选即复原；筛选**无命中**时同样走宽轨，因为
-> 那一格要显示的是「没有匹配项」这条消息，它得读得清。
-> 已知不一致：筛选期间折叠按钮的 `aria-pressed`、`aria-label`/`title` 与图标说的都是**偏好**而不是
-> 当前宽度（与折叠态组标题 caret 同一族）。S5 把这条钉住了（组合态里 `aria-pressed` 仍为 true，清空后仍为
-> true）——改交互就要同时改判据与这里。
-> **CSS 行为判不了 jsdom**（jsdom 不跑媒体查询，`matchMedia` 是恒 false 的桩），同一处变异（删掉
-> `white-space: nowrap`）在 23 个 jsdom 用例全绿的情况下被活栈腿判红 —— 浮层类判据只能落在活栈腿。
-> **可访问性代价（要改交互前先读）**：折叠态子项 `li` 被 `display:none` 隐藏，会同时掉出 Tab 顺序与
-> 可访问性树 —— DOM 里始终有 15 条链接（`aria-current` 也在），但**可聚焦**数差得多：宽轨默认实测
-> **3 条**（当前组两项 + 「关于」；把所有组手动展开才会到 15 条），折叠态实测 **1 条**（只剩「关于」，
-> 另有 6 个组标题按钮可聚焦）。
+> **Admin-console sidebar narrow-viewport two states (`admin-nav-cols-e2e.mjs`'s S1–S5, #929)**: each child link's label is wrapped in
+> `span.nav-label` (without it, in the narrow track the label gets squeezed to one character per line). The observables of the two states: at a narrow viewport (the media query is
+> `max-width: 899px`, the test takes 820×900; **for the 900–1024 range the sidebar is still the base 210px**, do not treat the two states as "everything ≤1024")
+> **any group expanded or filtering in progress ⇒ a 210px readable wide track, labels single-line** (single-line = take the **text** via `Range`, merge row boxes by top, and there is only one tier; calling `getClientRects()` directly on `nav-label` gets the element box, and a flex item
+> after being blockified reports two lines as one); **all collapsed and not filtering ⇒ a 44px icon track**, at which point the child `li` is hidden by CSS `display:none`
+> (not `v-if`, the entry count in the DOM is unchanged), and hover or `:focus-visible` reveals a **single-line** label and the overlay must not widen the track. **The definition of "visible" is part of the verdict**: neither the element itself nor its entire ancestor chain is hidden by `display:none` / `opacity:0`, and the element **itself**'s computed `visibility` value is `visible`.
+> These two halves cannot be merged into one chained check: `display` and `opacity` cannot be overridden by descendants (you must check the chain), whereas `visibility` **can** be explicitly overridden by a descendant (an ancestor `hidden`, a descendant `visible` really does display); checking it via the chain would produce false red. Looking only at `getClientRects()` would let through "has a box but not visible" — two isolation mutations [measured]: ① adding only `visibility:hidden` to the `:focus-visible` overlay, the old verdict 3/0/0 all green, the current verdict red on "S3 keyboard :focus-visible overlay's label must be truly visible"; ② hiding only the labels of the **child links** in the wide track (the group titles and the bottom `关于` (About) unaffected), the old verdict still 3/0/0 all green, the current verdict red on "the matched link's own .nav-label must be visible". The overlay itself has no `transition`/`opacity`, so this criterion does not false-red due to transition sampling.
+> Two conventions decide that "expanded" and "width" must use the same convention: `isExpanded()` forces a return of true in the filtering state, so `is-wide`
+> must also count the filtering state; **the combined state is filtering taking priority over manual folding** — while filtering, clicking the fold button still keeps the sidebar as a readable wide track (otherwise the filtered results vanish on the spot), the `rail` preference is not cleared, and clearing the filter restores it; when the filter has **no match** it still goes to the wide track, because
+> the cell needs to show the message `没有匹配项` (no matches), which must be legible.
+> Known inconsistency: during filtering, the fold button's `aria-pressed`, `aria-label`/`title` and icon all speak of the **preference** rather than
+> the current width (the same family as the folded-state group-title caret). S5 pins this down (in the combined state `aria-pressed` is still true, and after clearing it is still
+> true) — changing the interaction means changing the verdict and this note together.
+> **CSS behavior cannot be judged by jsdom** (jsdom does not run media queries, `matchMedia` is a stub that is always false), the same mutation (removing
+> `white-space: nowrap`) was judged red by the live-stack leg while all 23 jsdom cases were green — overlay-class verdicts can only live in the live-stack leg.
+> **The accessibility cost (read before changing the interaction)**: in the folded state the child `li` is hidden by `display:none`, which drops it out of both the Tab order and the
+> accessibility tree — there are always 15 links in the DOM (`aria-current` too), but the **focusable** count differs greatly: wide-track default [measured]
+> **3** (the two items of the current group + `关于` (About); only manually expanding all groups reaches 15), folded state [measured] **1** (only `关于` (About) left,
+> plus 6 group-title buttons that are focusable).
 
-> **活栈 UI 腿的软降级与 host-map 坐标（#932 收成一份）**：判据与解析的**唯一来源**是
+> **Live-stack UI-leg soft degradation and host-map coordinates (consolidated into one by #932)**: the **single source** of the verdict and resolution is
 > `portal/integration/lib/e2e-ui-soft.mjs` —— `shouldSoftSkip({ soft, phase, message })` / `uiSoft()` /
-> `hostResolverRules()`。三条口径：① `E2E_UI_SOFT=1` 只兑**环境探测阶段**（`phase: 'probe'`：口令读取、
-> docker 可用性、playwright 容器与模块在不在、解析规则能不能生效——都在真浏览器起来之前），
-> **且原因属环境级**（`message` 能被同文件 `isEnvironmentLevelReason` 认成环境级）。soft 的**用途**就是
-> 「确知这台机器今天跑不了活栈 ⇒ 带 `E2E_UI_SOFT=1` 降级」，所以环境级分**两族**（#938 三轮，同一个分类器、
-> 不开第二套）：**① 连通性族**——Node 连接层标记 `ECONNREFUSED` / `ENOTFOUND` / `EADDRNOTAVAIL` /
-> `EHOSTUNREACH` 与 `ETIMEDOUT…（连接未建立）`，**再加上 chromium 的连通性错误名**（`net::ERR_CONNECTION_REFUSED` /
+> `hostResolverRules()`. Three conventions: ① `E2E_UI_SOFT=1` only redeems the **environment-probe phase** (`phase: 'probe'`: password reading,
+> docker availability, whether the playwright container and module are present, whether the resolver rules take effect — all before a real browser starts up),
+> **and the reason is environment-level** (the `message` is recognized as environment-level by `isEnvironmentLevelReason` in the same file). The **purpose** of soft is
+> "we know for certain this machine cannot run the live stack today ⇒ degrade with `E2E_UI_SOFT=1`", so environment-level splits into **two families** (#938 round three, one classifier,
+> no second set): **① the connectivity family** — Node connection-layer markers `ECONNREFUSED` / `ENOTFOUND` / `EADDRNOTAVAIL` /
+> `EHOSTUNREACH` and `ETIMEDOUT…（连接未建立）` (ETIMEDOUT… (connection not established)), **plus chromium's connectivity error names** (`net::ERR_CONNECTION_REFUSED` /
 > `ERR_CONNECTION_TIMED_OUT` / `ERR_CONNECTION_RESET` / `ERR_EMPTY_RESPONSE` / `ERR_NAME_NOT_RESOLVED` /
-> `ERR_ADDRESS_UNREACHABLE` / `ERR_TIMED_OUT` / `ERR_INTERNET_DISCONNECTED` / `ERR_NETWORK_CHANGED`，**逐个列名、
-> 裸 `net::` 前缀不算证据**——同纪律见 `portal/integration/user-usage-e2e.mjs:806`）；**② 本机工具缺失族**——
-> `docker 不可用`、playwright 容器 `不在跑`、以及「提到 `playwright` 且同时出现 `里没有`/`缺失`/`ENOENT`」。
-> **优先级不变**：先认服务端已应答（`\bHTTP [45]\d\d\b` / `invalid_credentials` / `rate_limited` /
-> `email_send_failed`）⇒ 直接判不是环境级。**不兑（soft 下也判红）**：`HTTP 401`（凭据不对）/ `HTTP 429`
-> （限流）/ `HTTP 503`（服务端失败）这类服务端应答、`ETIMEDOUT…（已连接后无响应）`、`socket hang up`
-> （连接建立后被掐），以及**缺口令**（口令在但内容错是产品/配置形状）；`net::ERR_BLOCKED_BY_RESPONSE` /
-> `net::ERR_ABORTED`（应用侧/浏览器策略中止）与 `… ⇒ 容器腿没有对账基准` 这类真缺陷也不在名单。未识别
-> 原因**一律判红**（保守，不许悄悄兑）。这是 #938 二轮办 A 的**收紧**：旧口径（≤#937）只卡阶段不看原因 ⇒
-> `E2E_UI=1 E2E_UI_SOFT=1` + 口令错时 UI 腿静默 skip ⇒ rc=0 与真跑同色；#933/#936 立的「先分类再降级」
-> 不被推翻，本轮是在它之上**补卡「原因」这道门**。
-> **运行阶段**（浏览器已开、已在导航/点击/断言）失败一律判红——那一步 `message` 不参与判定（阶段是唯一闸）。
-> **例外清单（有诊断的合法观察 skip，不算退化、不改这条规矩）**：`admin-nav-cols` 的 `oldImage` 分支（活栈跑的是本功能之前的镜像、侧栏与用户表都不存在）会先 `t.diagnostic(...)` 点名观察再 `t.skip()`——那是「镜像世代」形状而非运行期故障，保留；它不由运行阶段判红覆盖，也不由 `assertNamedLegsRan` 兑（见下方「登记表≠实际跑过」边界）；`user-usage-e2e.mjs:818-820`（运行期 `!rep.featurePresent` ⇒ 这台栈/这个账号没有 active binding，属**已登记的 TAP≠登记表边界**：结果级判据读的是 `probe.reasons` 登记表，看不见这条运行时 skip）
-> 把 `if (soft)` 排在分类**之前**就会静默吞掉运行阶段故障——这正是 #878/#884 立这条规矩的起因，
-> #933 在 `admin-nav-cols` 里又抓到一处并已修。② host-map 的变量名是 `E2E_RESOLVE`（`host=ip,host=ip`）；
-> 旧名 `E2E_HOST_MAP` **已停用**（#932 切片 3，用户裁决 (c)）：只要它**非空**（空串按未提供处理）就**判红**——停用消息字面是 `E2E_HOST_MAP 已停用：改用 E2E_RESOLVE（旧名不再生效）`，7 支**总是跑**的用例各查一次 `assert.fail`，不受 `E2E_UI` / `E2E_UI_SOFT` 影响（该消息里没有环境级短语 ⇒ 分类器判红，soft 吃不掉）。
+> `ERR_ADDRESS_UNREACHABLE` / `ERR_TIMED_OUT` / `ERR_INTERNET_DISCONNECTED` / `ERR_NETWORK_CHANGED`, **listed one by one,
+> the bare `net::` prefix does not count as evidence** — same discipline see `portal/integration/user-usage-e2e.mjs:806`); **② the local-tool-missing family** —
+> `docker 不可用` (docker unavailable), the playwright container `不在跑` (not running), and "mentions `playwright` while also showing `里没有` (not in) / `缺失` (missing) / `ENOENT`".
+> **Priority unchanged**: first recognize that the server already answered (`\bHTTP [45]\d\d\b` / `invalid_credentials` / `rate_limited` /
+> `email_send_failed`) ⇒ directly judged not environment-level. **Not redeemed (red even under soft)**: server responses like `HTTP 401` (wrong credentials) / `HTTP 429`
+> (rate-limited) / `HTTP 503` (server failure), `ETIMEDOUT…（已连接后无响应）` (ETIMEDOUT… (no response after connection established)), `socket hang up`
+> (cut off after the connection is established), and **missing password** (password present but content wrong is a product/config shape); `net::ERR_BLOCKED_BY_RESPONSE` /
+> `net::ERR_ABORTED` (app-side/browser-policy abort) and `… ⇒ 容器腿没有对账基准` (... ⇒ the container leg has no reconciliation baseline), i.e. true defects, are also not on the list. Unrecognized
+> reasons are **judged red uniformly** (conservative, must not quietly redeem). This is the **tightening** of #938 round two item A: the old convention (≤#937) only gated the phase and not the reason ⇒
+> `E2E_UI=1 E2E_UI_SOFT=1` + a wrong password made the UI leg skip silently ⇒ rc=0 is the same color as a real run; the "classify first, then degrade" rule set up by #933/#936
+> is not overturned, this round adds the "reason" gate on top of it.
+> **The run phase** (browser open, already navigating/clicking/asserting) always fails red — at that step `message` does not participate in the verdict (the phase is the only gate).
+> **The exception list (legitimate observed skips with diagnostics, not a degradation, do not change this rule)**: the `oldImage` branch of `admin-nav-cols` (the live stack runs the pre-feature image, both the sidebar and the user table absent) first does `t.diagnostic(...)` naming the observation then `t.skip()` — that is a "image generation" shape, not a runtime fault, kept; it is not covered by the run-phase red judgment, nor redeemed by `assertNamedLegsRan` (see the "registry ≠ actually ran" boundary below); `user-usage-e2e.mjs:818-820` (at runtime `!rep.featurePresent` ⇒ this stack/account has no active binding, belongs to the **registered TAP≠registry boundary**: the result-level verdict reads the `probe.reasons` registry, it cannot see this runtime skip)
+> Putting `if (soft)` **before** the classification would silently swallow run-phase faults — this is exactly the origin of why #878/#884 set up this rule,
+> #933 caught another case in `admin-nav-cols` and it has been fixed. ② the host-map variable name is `E2E_RESOLVE` (`host=ip,host=ip`);
+> the old name `E2E_HOST_MAP` **is retired** (#932 slice 3, user ruling (c)): as long as it is **non-empty** (an empty string is treated as not provided) it **is judged red** — the retirement message is literally `E2E_HOST_MAP 已停用：改用 E2E_RESOLVE（旧名不再生效）` (E2E_HOST_MAP retired: use E2E_RESOLVE (old name no longer in effect)), the 7 scripts that **always run** each check once via `assert.fail`, unaffected by `E2E_UI` / `E2E_UI_SOFT` (the message contains no environment-level phrase ⇒ the classifier judges red, soft cannot eat it).
 > 解析出的多条映射必须用**逗号**拼进 chromium 的 `--host-resolver-rules`——空格分隔会让浏览器
-> `ERR_NAME_NOT_RESOLVED`（实测，别再试第二种写法）。③ 旧名已**停用**（#932 切片 3，用户裁决 (c)）：只要 `E2E_HOST_MAP` 非空（空串按未提供）就判红，**不区分是否同时设了 `E2E_RESOLVE`、也不区分值是否相同**，旧名的值一律不再进映射；连「停用检测」一起删的判据见下方「旧名移除条件现验」一段——**条件本身可核对**，不按版本或「世代」计时。
+> `ERR_NAME_NOT_RESOLVED`（[measured]，别再试第二种写法）。③ 旧名已**停用**（#932 切片 3，用户裁决 (c)）：只要 `E2E_HOST_MAP` 非空（空串按未提供）就判红，**不区分是否同时设了 `E2E_RESOLVE`、也不区分值是否相同**，旧名的值一律不再进映射；连「停用检测」一起删的判据见下方「旧名移除条件现验」一段——**条件本身可核对**，不按版本或「世代」计时。
 > 接线时注意各脚本**缺省映射的条目数本来就不同**（有的只映管理台子域），别被统一缺省值改掉行为。
 >
 > **切片 2 落地状态（#932）**：调用方共 **7 支**，现已**全部**走 lib——`admin-locale` / `admin-nav-cols`（#933）
@@ -229,7 +221,7 @@ PATH=~/.local/node24/bin:$PATH npm test     # 若测试用到 await using（Node
 > `缺失`/`ENOENT`」——这正是 `E2E_UI_SOFT=1` 文案在教用户降级的那类（「这台机器今天跑不了活栈 ⇒ 带 soft 降级」）；
 > 旧版把 docker/容器缺项当判红，等于把这条退路废掉。未识别原因仍**一律判红**。
 >
-> **`ETIMEDOUT` 拆连接前/连接后（#938 办②；二轮把口径改成以实测为准，不再断言 Node 语义）**：实测现象是
+> **`ETIMEDOUT` 拆连接前/连接后（#938 办②；二轮把口径改成以 [measured] 为准，不再断言 Node 语义）**：[measured] 现象是
 > 超时在**连接还没建立**（坏坐标/无路由，socket 静默到超时）与**已连接但对端不回数据**（服务活着却不响应）
 > 两种情形下长得一样 ⇒ soft 会把后者当环境级放行掉。四支
 > `httpRequest` 封装（`portal/integration/seat-content-e2e.mjs:157`+`:180`、`llm-usage-e2e.mjs:181`+`:204`、
@@ -240,7 +232,7 @@ PATH=~/.local/node24/bin:$PATH npm test     # 若测试用到 await using（Node
 > - `ETIMEDOUT 20000ms（已连接后无响应）` ⇒ **一律判红**，与 `E2E_UI_SOFT` 无关；
 > - 没带后缀的裸 `ETIMEDOUT` 分不清是哪一种 ⇒ 保守当**不是**环境级（分不清就不放行）。
 >
-> **以实测形态为准（评审说「连接前超时不走 `req.setTimeout` 回调 ⇒（连接未建立）分支不可达」，实测否掉）**：
+> **以 [measured] 形态为准（评审说「连接前超时不走 `req.setTimeout` 回调 ⇒（连接未建立）分支不可达」，[measured] 否掉）**：
 > 坐标指 `192.0.2.1`（blackhole）时，`E2E_HTTP=1` **不给** soft 的红点里出现 **19 次 `ETIMEDOUT 20000ms（连接未建立）`、
 > 0 次「已连接后无响应」**（#938 二轮复测：seat 19× / llm 10× / user 14×，均 RC=1）；给 soft 则 **9 条「已软降级」全带
 > `连接未建立`**、RC=0（复测：seat 9× / llm 3× / user 5×）⇒ 回调确实在连接前触发。另：分类器单测只把两种后缀**当字符串**喂；
@@ -256,7 +248,7 @@ PATH=~/.local/node24/bin:$PATH npm test     # 若测试用到 await using（Node
 > **现验两面**（只认退出码）：错口令 `seat` ⇒ `RC=1`（全 skip「假通过」分支）；错口令 `version-surface` ⇒ `RC=1`
 > （部分 skip 分支：`A1 /api/health` 不依赖口令仍跑，红点走「不能用 skip 冒充通过」而非「假通过」）；正常栈
 > 四支 `E2E_HTTP=1` 各 `RC=0`、依赖登录的 HTTP 腿全真跑。**「每支仍剩 1 条 skip＝未点名的 UI 腿」是那次带夹具验收
-> （同一台活栈、栈上有会话/目录/第二台 FDE 等样本）的实测结果，不是所有栈况的保证**：腿跑不跑取决于样本，缺样本时
+> （同一台活栈、栈上有会话/目录/第二台 FDE 等样本）的 [measured] 结果，不是所有栈况的保证**：腿跑不跑取决于样本，缺样本时
 > 还会有**额外的显式 `t.skip()`**——例如 `portal/integration/seat-content-e2e.mjs:352`（没有会话可点开）/ `:393`
 > （找不到第二台有会话的 FDE）、`portal/integration/version-surface-e2e.mjs:379`-`:380`（`fdes=[]` ⇒ A3 那句「每行都带标注」
 > 没有对象）。所以判「是不是假通过」只认 `assertNamedLegsRan` 的结果级判据与退出码，**别拿「skip 条数＝1」当口径**；
@@ -273,205 +265,209 @@ PATH=~/.local/node24/bin:$PATH npm test     # 若测试用到 await using（Node
 > 上表字面串（`docker 不可用` / `不在跑` / `playwright … 里没有` / `net::ERR_CONNECTION_REFUSED` ⇒ 兑；
 > `net::ERR_BLOCKED_BY_RESPONSE` / `net::ERR_ABORTED` / `… ⇒ 容器腿没有对账基准` / `/api/admin/version 抛错` ⇒ 判红）。
 
-#### 1.2.4 安全回归
+#### 1.2.4 Security regression
 
-安全回归用例（§3.1/§3.2）**不能只写单测**——它们验证的是「容器网络/宿主防火墙/边缘认证」的真实行为，必须在真实 docker 网络与真实 Traefik/portal 栈上跑。本机可跑的部分用真容器验证（本机 docker 组 quirk 与绕过命令见冷层）；目标环境事实部分（如宿主是否真的跑了 `gitea:3000`/`mssql:1433`/`portainer:9000`）必须**目标环境实测**（topology §6.1「验收矩阵（目标环境实测，逐项打勾）」）。
+Security-regression cases (§3.1/§3.2) **cannot be unit tests alone** — they verify the real behavior of "container network / host firewall / edge authorization", so they must run on a real docker network and a real Traefik/portal stack. The parts runnable on this machine are verified with real containers (this machine's docker-group quirk and its bypass command are in the cold tier); the target-environment-fact parts (e.g. whether the host really runs `gitea:3000`/`mssql:1433`/`portainer:9000`) must be **[measured] on the target environment** (topology §6.1「验收矩阵（目标环境实测，逐项打勾）」 (acceptance matrix — target-environment measured, ticked item by item)).
 
-### 1.3 本机坐标与 dev 探针口径（值不在本仓库）
+### 1.3 Local machine coordinates & dev-probe policy (values live outside this repo)
 
-> 本机/参考实例运行环境坐标（Node/.NET/Docker 版本、已拉镜像、宿主端口占用、dev 入口 URL、口令文件路径、docker 组 quirk）是机器事实，不在本仓库 ⇒ 见 `~/projects/docs/station-dev-machine.md`（源 pi-tools，自托管，不在公网）。
-> 本文命令一律直接写 `docker <cmd>`；本机若会话不在 docker 组需包一层组切换，该 quirk 与绕过命令属本机事实、见冷层，非本机无需包装。
-> 本节只留可移植 policy：
+> Local / reference-instance runtime coordinates (Node/.NET/Docker versions, pulled images, host port usage, dev entry URL, password-file path, docker-group quirk) are machine facts and are not in this repo ⇒ see `~/projects/docs/station-dev-machine.md` (source pi-tools, self-hosted, not on the public net).
+> Commands in this document all write `docker <cmd>` directly; if this machine's session is not in the docker group you must wrap a group switch around it — that quirk and its bypass command are machine facts (see the cold tier) and are not needed off-machine.
+> This section keeps only portable policy:
 >
-> 1. dev 栈登录体字段是 `login` 不是 `username`。
-> 2. **脚本/agent 要调 API ⇒ 登 dev 专用脚本账号**（本文下称「脚本账号」：`role=fde`，不开邮箱码也不开 TOTP ⇒
->    口令直通，零邮件、不卡第二因素；⚠ **账号名本身就是 dev 坐标**（AGENTS §6）⇒ 名字、口令文件路径、dev 入口
->    一律取自冷层 `~/projects/docs/station-dev-machine.md`）。**别登人的账号**：开着邮箱验证码的账号
->    每登一次寄一封真邮件，而脚本读不到那枚码 ⇒ 白寄一封 + 拿不到会话 + 重试再寄一封（成因 ⇒ §8.187）。
-> 3. 要管理员面就登 `admin`（今天口令直通）；要测第二因素就自建带 TOTP 的种子账号：step1 拿
->    `pending_token`（它不是会话，只能用来交第二因素）→ 本地算码 → step2 换 cookie。
-> 4. **脚本发写方法（POST/PATCH/DELETE）必须带 `Origin: <dev 入口>`**，否则被 CSRF 闸拒；`GET` 不受影响。
-> 5. API 令牌端点（签发/列表/吊销）**当前停用**（`portal/src/http.js` 的 `TOKEN_ROUTES_ENABLED=false` ⇒ 三端点 `404`）
->    ⇒ 脚本一律用脚本账号的 session（见第 2 条），**别把 Bearer 配方写进新脚本**；启用后契约 ⇒ `docs/api/portal.md` §2.13。
-> 6. dev 入口 URL、口令文件路径、宿主端口占用一律从冷层取，别写进本文。
-> 7. 用 API 建 dev 账号的两条坑（实测 261211）：`llm.main_model_id` 必选**对话类**且支持 `tool_calling` 的
->    模型——主模型槽接受 `text` / `vision` 两类（`vision` 是能看图的对话模型，目录里同名的 vision
->    槽是另一回事），`embedding` 等非对话类仍被 `validation_failed`「模型类型不匹配」拒；
->    `must_change_password` 在建号与管理员重置两条路都写死 `true`（受限会话会挡业务接口），
->    dev 直改库清掉。
-> 8. **脚本账号要跑 run，先确认它有 active LLM binding**（#802，照抄配方查假 404 的人由此拦下）：
->    执行层的 endpoint / apiKey **恒取占位 config**，心跳下行的 `models` 只决定 model 名 ⇒ 没 binding 时
->    run **照建照跑**，几秒后 `failed`，`error` 是上游裸 `404 page not found`——**那不是网关坏了**，
->    是这个账号没有 binding。探法二选一：查库
->    `SELECT state, main_model_name FROM fde_llm_bindings WHERE fde_id = <该账号 id>`（`state='active'`
->    且 `api_key` 非空才算），或看 FDE 心跳响应里的 `models` 是否为 `null`。**不查库也能定**：run 终态的
->    `termination.detail === 'no_llm_binding'`、执行层日志里那条 `no_llm_binding:` warn（两者同字面）。
-> 9. 开箱态可能是 `fde_onboarding` 卡在 `provision: failed`、`llm-binding` 还是 `pending`（provision 常见>    外不该有别的，有就先挪走再复跑（根目录 `npm ci` 只重装根 `node_modules`，不清嵌套）。
->    成因 = gitea 侧不可达）。dev 修复手法（**不是契约**）：把 `fde_onboarding.steps` 里失败的
->    `provision` / `materialize` 手工标 `done`，**只**重跑 `llm-binding`——`portal/src/onboarding.js` 的
->    `retryOnboarding` 只重置**第一个**失败步骤，不先手工标就会再撞同一步。
-> 10. **重装依赖不会清掉「嵌套安装」，而嵌套的会被优先解析**（实测 261129）：`runner/node_modules/erix-agent`
->    留着升引擎**之前**的旧版，`runner/test/` 下的用例就把引擎解析到旧版 ⇒ 5 条断言在根 `npm test` 里红，
->    而在自带干净 `node_modules` 的 worktree 里同一批全绿——**这种红不是代码回归**。跑基线前先探：
->    `find . -maxdepth 3 -type d -name node_modules -not -path "./node_modules/*"`；除 `portal/frontend/node_modules`
+> 1. The dev-stack login body field is `login`, not `username`.
+> 2. **A script/agent that needs to call the API ⇒ log in with the dev-only script account** (referred to below as the "script account": `role=fde`, email code and TOTP both off ⇒
+>    password passes straight through, zero email, not blocked by a second factor; ⚠ **the account name itself is a dev coordinate** (AGENTS §6) ⇒ the name, the password-file path and the dev entry
+>    all come from the cold tier `~/projects/docs/station-dev-machine.md`). **Do not log in with a human account**: an account with email-verification-code on
+>    sends a real email on every login, yet the script cannot read that code ⇒ one wasted email + no session + another email on retry (cause ⇒ §8.187).
+> 3. For the admin surface, log in as `admin` (the password passes straight through today); to test the second factor, create your own seed account with TOTP: step1 gets
+>    `pending_token` (it is not a session, only used to submit the second factor) → compute the code locally → step2 exchanges it for a cookie.
+> 4. **A script sending a write method (POST/PATCH/DELETE) must carry `Origin: <dev entry>`**, otherwise the CSRF gate rejects it; `GET` is unaffected.
+> 5. The API-token endpoints (issue / list / revoke) are **currently disabled** (`TOKEN_ROUTES_ENABLED=false` in `portal/src/http.js` ⇒ all three endpoints `404`)
+>    ⇒ scripts always use the script account's session (see item 2); **do not write a Bearer recipe into new scripts**; the contract once enabled ⇒ `docs/api/portal.md` §2.13.
+> 6. Dev entry URL, password-file path and host port usage always come from the cold tier — do not write them into this document.
+> 7. Two pitfalls when creating a dev account via the API ([measured] 261211): `llm.main_model_id` must pick a **conversational** model that supports `tool_calling` —
+>    the main-model slot accepts the `text` / `vision` types (`vision` is a chat model that can see images; the same-named vision slot in the catalog is a separate thing), and non-conversational
+>    types like `embedding` are still rejected by `validation_failed`「模型类型不匹配」 (model type does not match); `must_change_password` is hardcoded `true` on both the create-account and admin-reset
+>    paths (a restricted session blocks business endpoints), clear it directly in the dev DB.
+> 8. **For a script account to run a run, first confirm it has an active LLM binding** (#802; people who copy the recipe and see a fake 404 get stopped here):
+>    the execution layer's endpoint / apiKey **always read the placeholder config**, the `models` in the heartbeat downstream only determines the model name ⇒ with no binding a
+>    run is **created and run as normal**, then `failed` a few seconds later, and `error` is a bare upstream `404 page not found` — **that is not the gateway being broken**,
+>    it is that this account has no binding. Two ways to probe: query the DB
+>    `SELECT state, main_model_name FROM fde_llm_bindings WHERE fde_id = <that account's id>` (only counts when `state='active'`
+>    and `api_key` is non-empty), or check whether `models` in the FDE heartbeat response is `null`. **You can tell without querying the DB**:
+>    the run's terminal `termination.detail === 'no_llm_binding'`, or that `no_llm_binding:` warn in the execution-layer log (both have the same literal).
+> 9. Out-of-the-box state may be `fde_onboarding` stuck at `provision: failed` with `llm-binding` still `pending` (the common provision
+>    cause = gitea side unreachable). The dev fix method (**not a contract**): manually mark the failed
+>    `provision` / `materialize` steps in `fde_onboarding.steps` as `done`, and **only** re-run `llm-binding` — `retryOnboarding` in
+>    `portal/src/onboarding.js` resets only the **first** failed step; if you do not mark it manually first, it hits the same step again.
+> 10. **Reinstalling dependencies does not clear a "nested install", and the nested one is resolved with priority** ([measured] 261129): `runner/node_modules/erix-agent`
+>     keeps the old version from **before** the engine upgrade, cases under `runner/test/` resolve the engine to that old version ⇒ 5 assertions go red in the root `npm test`,
+>     yet in a worktree with its own clean `node_modules` the same batch is all green — **this red is not a code regression**. Probe before running a baseline:
+>     `find . -maxdepth 3 -type d -name node_modules -not -path "./node_modules/*"`; apart from `portal/frontend/node_modules` there should be nothing else,
+>     and if there is, move it away first then re-run (the root `npm ci` only reinstalls the root `node_modules`, it does not clear nested installs).
 
-### 1.4 阶段可执行验收清单（P1 / P2 / P3）
+### 1.4 Current acceptance checklist (P1 / P2 / P3)
 
-> 分期口径 = 规格 §15 + deploy §7（P1 范围声明）。每条给「命令 + 期望输出 + 判定标准」；命令只列验收动作，契约细节引用 §3 对应小节，**不在此重复定义**。
+> Phasing = spec §15 + deploy §7 (P1 scope declaration). P1 items already carried by the permanent test catalog (§1.2 / §2.2 / §3) are folded to a pointer below (`see §x`) and **not restated here**; only still-open items are kept as executable actions. P2 / P3 are the not-yet-delivered phases and stay as executable acceptance rows. Command literals list only acceptance actions; contract details reference the corresponding §3 subsection and are **not redefined here**.
 
-**P1（登录→建项目→对话→工具卡片→停止；单 FDE；无预览/LLM/SSO/审批）**
+**P1 (login → create project → chat → tool card → stop; single FDE; no preview/LLM/SSO/approval)**
 
-| # | 验收项 | 命令 | 期望输出 | 判定标准 |
+Folded — P1 acceptance is carried by the permanent catalog, follow the pointer:
+
+- P1-1 syntax + unit tests → see §1.2.1 / §1.2.2
+- P1-2 schema.sql executable on an empty DB → see §2.2.2
+- P1-3 ephemeral-stack integration + cleanup → see §2.2
+- P1-4 internal-token reject paths → see §3.2 (C group)
+- P1-5 idempotency / crash core (R4/R7/R10/R11; **R6 retired with #640**) → see §3.4
+- P1-6 network isolation (runnable locally; N4 moved to P2) → see §3.1 (N1–N3/N6)
+- P1-7 real-machine main chain → see §3.7.1
+- P1-8 contract-tests integration → see §3.6.3
+
+Still open (executable):
+
+- **P1-8 (remainder)**: of the contract-tests suites, `store` / `file-tools` / `tool-result` are integrated and are in the `npm test` surface; the **config-provider one is not yet integrated** → see §3.6.3 (integration landing point).
+
+**P2 (multi-FDE, run-level port allocation + preview, event replay, tool approval, account lifecycle)**
+
+> Port phasing (spec §8.2/§7.1): **project-level ports (1 per project) belong to P1**; **run-level ports (7 per run within a block) + preview belong to P2** — P1 acceptance already covers project-level port allocation.
+
+| # | acceptance item | command | expected output | criterion |
 |---|---|---|---|---|
-| P1-1 | 语法 + 单测 | `node --check <改动文件>`；`npm test` | 退出码 0、全绿 | §1.2.1/§1.2.2 |
-| P1-2 | schema.sql 空库可执行 | §2.2.2 命令 | `COMMIT`、退出码 0 | 无 `ERROR`（§2.2.2） |
-| P1-3 | 临时栈集成 + 清理 | §2.2 全套 + 清理断言 | 测试通过 + 无 `station-test-*` 残留 | 退出码 0（§2.2.4） |
-| P1-4 | internal token 拒绝路径 | §3.2 C1/C2/C3/C6 | 401/403 各分支 | 逐条匹配（§3.2 C） |
-| P1-5 | 幂等/崩溃核心 | §3.4 R4/R7/R10/R11（**R6 已随 #640 退役**，见 §3.4 该行） | 无重复事件 / fence 旧写 / `run_end` 唯一 | 逐条匹配（§3.4） |
-| P1-6 | 网络隔离（本机可跑） | §3.1 N1–N3/N6 | N1 通、N2/N3 拒、N6 通（N4 归 P2） | 逐条匹配（§3.1） |
-| P1-7 | 真机主链路 | §3.7.1 playwright + vision | 登录→建项目→对话→工具卡片→停止 | 截图可读 + 无致命 console（§3.7.1） |
-| P1-8 | contract-tests 接入 | §3.6.3 | 导出面正确 + 深路径 `ERR_PACKAGE_PATH_NOT_EXPORTED` | 部分：store/file-tools/tool-result 三个套件已接入并在 `npm test` 面里；**config provider 那条未接入**（§3.6.3 接入落点） |
+| P2-1 | preview ticket/cookie all branches | §3.2 B1–B9 | 401/403/404 each branch + portal cookie not leaked | match each item (§3.2 B) |
+| P2-2 | FDE A cannot access FDE B | §3.1 N4 (multi-FDE real machine) | rejected | topology §7 |
+| P2-3 | reconnect after disconnect misses no events | §3.7.2 | `Last-Event-ID` resend, seq **monotonically increasing** (⚠ **#502 onward gaps are allowed**; do not treat a gap as a lost event) | §3.7.2 |
+| P2-4 | route publish end-to-end | §3.5 T1–T3 | generate router+service, atomic replace, keep the previous version on failure | §3.5 |
+| P2-5 | tool approval + timeout `expired` | §3.6.2 U10/U11 | approval decision / 10min timeout / late decision `409` | §3.6.2 |
+| P2-6 | account lifecycle workflow | onboarding/offboarding scripts (spec §7.2/§7.3) | create subnet / start container / allocate port / materialize + stop container / revoke | script runs through |
 
-**P2（多 FDE、run 级端口分配+预览、事件重放、工具审批、账号生命周期）**
+**P3 (LLM gateway + usage metering + audit)**
 
-> 端口分期口径（规格 §8.2/§7.1）：**项目级端口（1 个/项目）归 P1**，**run 级端口（块内 7 个/run）+ 预览归 P2**——P1 验收已覆盖项目级端口分配。
-
-| # | 验收项 | 命令 | 期望输出 | 判定标准 |
+| # | acceptance item | command | expected output | criterion |
 |---|---|---|---|---|
-| P2-1 | 预览 ticket/cookie 全分支 | §3.2 B1–B9 | 401/403/404 各分支 + 不泄露 portal cookie | 逐条匹配（§3.2 B） |
-| P2-2 | FDE A 无法访问 FDE B | §3.1 N4（多 FDE 真机） | 拒 | topology §7 |
-| P2-3 | 断线重连不漏事件 | §3.7.2 | `Last-Event-ID` 补发、seq **单调递增**（⚠ **#502 起允许跳号**，不得拿跳号当丢事件） | §3.7.2 |
-| P2-4 | 路由发布端到端 | §3.5 T1–T3 | 生成 router+service、原子替换、失败保留上一版 | §3.5 |
-| P2-5 | 工具审批 + 超时 `expired` | §3.6.2 U10/U11 | 审批决定 / 10min 超时 / 迟到决定 `409` | §3.6.2 |
-| P2-6 | 账号生命周期 workflow | onboarding/offboarding 脚本（规格 §7.2/§7.3） | 建子网/起容器/分配端口/物化 + 停容器/吊销 | 脚本走通 |
-
-**P3（LLM 网关 + 用量记账 + 审计）**
-
-| # | 验收项 | 命令 | 期望输出 | 判定标准 |
-|---|---|---|---|---|
-| P3-1 | LLM 注入（来源子网→身份） | topology §4-L7 实测（§10 证据 8） | A 子网拿 alice key、伪造 Authorization 被覆盖、无匹配 404 | topology §10 证据 8 |
-| P3-2 | 成本按客户项目归集 | 拉网关用量 → `usage_ledger` | `source='gateway'` 行、按 `key_alias`/`project_id` 归集 | model §5 |
-| P3-3 | 改 endpoint 无效 | 出口策略实施后实测 | 外部 LLM 域名不可达、仅 `llm.<base>` 可达 | 规格 §11（安全团队策略依赖，issue #3） |
-| P3-4 | 审计 | `audit_log` 查询（关键动作：登录/端口分配/预览授权/LLM 调用） | 关键动作落审计、可检索 | 规格 §14 |
+| P3-1 | LLM injection (source subnet → identity) | topology §4-L7 [measured] (§10 evidence 8) | A subnet gets the alice key, a forged Authorization is overwritten, no match → 404 | topology §10 evidence 8 |
+| P3-2 | cost aggregated per customer project | pull gateway usage → `usage_ledger` | `source='gateway'` rows, aggregated by `key_alias`/`project_id` | model §5 |
+| P3-3 | changing the endpoint has no effect | [measured] after the egress policy is enforced | external LLM domains unreachable, only `llm.<base>` reachable | spec §11 (security-team policy dependency, issue #3) |
+| P3-4 | audit | `audit_log` query (key actions: login / port allocation / preview grant / LLM call) | key actions land in the audit log and are searchable | spec §14 |
 
 ---
 
-## 2. 隔离约定
+## 2. Isolation conventions
 
-### 2.1 单测隔离（硬规则）
+### 2.1 Unit-test isolation (hard rules)
 
-单测必须满足：
+Unit tests must satisfy:
 
-1. **路径参数注入**：任何涉及用户配置、容器网络、bind mount、宿主路径（`/srv/erix/users`、`/docker`）的代码，其路径必须由构造函数/工厂注入（默认值只为生产），单测注入临时目录（`fs.mkdtempSync` / `os.tmpdir()`），**不碰真实 `/srv/erix/users`、`/docker`**。
-2. **不碰真实 docker**：容器生命周期、网络、socket 逻辑的测试一律用**接口注入的 fake**（`DockerApi` 接口的 in-memory/HTTP stub），不 `docker.sock`、不 `docker run`。
-3. **不碰真实 DB**：DB 逻辑的单测用 SQL 语义层的 fake 或 `pg-mem` 类内存库；真正需要 Postgres 约束（唯一索引、CAS、`FOR UPDATE SKIP LOCKED`、`NOTIFY`）的验证放到集成层（§2.2），因为内存库无法模拟这些语义。
-4. **时间可注入**：租约/心跳/TTL/重试退避的时间一律注入时钟，单测用 fake clock；不 `sleep`。
-5. **随机可复现**：涉及 `crypto.randomBytes` 的（token、run_id、claim_token）通过 seed/stub 注入，断言用不变量（长度、字符集、唯一性、哈希只存哈希），不依赖具体随机值。
+1. **Path-parameter injection**: for any code involving user configuration, container networks, bind mounts, or host paths (`/srv/erix/users`, `/docker`), the path must be injected via constructor/factory (the default values exist for production only); unit tests inject a temp directory (`fs.mkdtempSync` / `os.tmpdir()`) and **do not touch the real `/srv/erix/users`, `/docker`**.
+2. **Do not touch the real docker**: tests for container lifecycle, network, and socket logic all use an **interface-injected fake** (an in-memory/HTTP stub of the `DockerApi` interface) — no `docker.sock`, no `docker run`.
+3. **Do not touch the real DB**: unit tests for DB logic use a SQL-semantics-layer fake or an in-memory DB like `pg-mem`; verification that truly needs Postgres constraints (unique indexes, CAS, `FOR UPDATE SKIP LOCKED`, `NOTIFY`) goes to the integration tier (§2.2), because an in-memory DB cannot simulate these semantics.
+4. **Time is injectable**: the time for leases/heartbeats/TTL/retry-backoff is always clock-injected; unit tests use a fake clock; no `sleep`.
+5. **Random is reproducible**: anything involving `crypto.randomBytes` (token, run_id, claim_token) is injected via seed/stub; assertions use invariants (length, character set, uniqueness, hash stores only the hash), not the specific random value.
 
-> 判定：单测进程内出现 `/srv/erix/users`、`/var/run/docker.sock`、真实 `docker ps`、真实 DB 连接 → 视为破坏隔离，测试不通过。反例（允许）：`psql -f schema.sql` 空库可执行性验证是**集成层**的验收命令（§2.2.2），不是单测。
+> Verdict: if `/srv/erix/users`, `/var/run/docker.sock`, a real `docker ps`, or a real DB connection appears inside a unit-test process → isolation is considered broken and the test does not pass. Counterexample (allowed): the `psql -f schema.sql` empty-DB executability check is an **integration-tier** acceptance command (§2.2.2), not a unit test.
 
-### 2.2 集成测试临时栈
+### 2.2 Temporary stack for integration tests
 
-#### 2.2.1 临时 Postgres（隔离、一次性、随机名）
+#### 2.2.1 Temporary Postgres (isolated, disposable, random name)
 
 ```bash
 DB_NAME="station-test-$RANDOM"
 NET_NAME="station-test-net-$RANDOM"
 
-# 起临时网络 + 临时 postgres:16（--rm，退出即删）
+# Start a temporary network + temporary postgres:16 (--rm, deleted on exit)
 docker network create $NET_NAME
 docker run -d --rm --name $DB_NAME --network $NET_NAME \
   -e POSTGRES_USER=station -e POSTGRES_PASSWORD=test -e POSTGRES_DB=station_test \
   postgres:16
 
-# 等它就绪（pg_isready 容器内自带）
+# Wait for it to be ready (pg_isready is built into the container)
 docker exec $DB_NAME pg_isready -U station -d station_test -t 15
-# 期望：输出 "<host>:<port> - accepting connections"
+# Expect: output "<host>:<port> - accepting connections"
 ```
 
-判定：`pg_isready` 在 15s 内 `accepting connections`，否则集成测试不启动。
+Verdict: `pg_isready` returns `accepting connections` within 15s, otherwise the integration tests do not start.
 
-##### 真库用例的两个口径（`TEST_DATABASE_URL` 与夹具串行化）——跑全量前先看这两条
+##### The two calibers for real-DB cases (`TEST_DATABASE_URL` and fixture serialization) — read these two before running the full suite
 
-- **`TEST_DATABASE_URL` 是「真库用例」的总开关**：它指向一个**一次性** postgres:16（上面 §2.2.1 那台，
-  绝不指向真库 `station-db`）。**未设置 ⇒ 整个真库文件 `skip`，不是「假通过」**：入口文案由
-  `portal/test/pg-fixture.js` 的 `SKIP_WITHOUT_PG` 单点持有（「TEST_DATABASE_URL 未设置：真库用例需一次性
-  postgres:16（docs/testing.md §2.2.1），无 PG 时整体跳过」），**所有真库文件共用同一句话**，**不要再抄出第三种说法**。
-  （**本页不列真库文件清单**——它一直在长，写死必漂（261127 就漂过一次：这里曾写「两支」，现取已到十几个）。
-  要清单就现取：`grep -rl SKIP_WITHOUT_PG portal/test test`（结果里 `portal/test/pg-fixture.js` 是**定义处本身**，
-  不是用例文件）。另有**一支不走这个入口**：`portal/test/migrate-fresh-db.test.js` 比 `SKIP_WITHOUT_PG` 这个导出更早，
-  里面是**字面重复的一份同文案** ⇒ 上面那条 grep 抓不到它。
-  ⇒ **改那句 skip 文案必须同时改两处**：`pg-fixture.js` 的导出 + `migrate-fresh-db.test.js` 的字面量；
-  新增真库文件一律 `import { SKIP_WITHOUT_PG } from './pg-fixture.js'`，别再另起一句。）
-  ⇒ 看门禁报告时，**「N skipped」不是失败也不是绿**：要真验迁移/夹具链路，必须带 `TEST_DATABASE_URL` 跑一遍全量
-  （`npm test` 本身会自动包含它们；CI 无 PG 就是 skip）。**带 PG 跑全套不用手搓**：`scripts/real-db-legs.sh`。）
-- **夹具自己串行化，不要手工串行、也不要手工删锁**：`portal/test/pg-fixture.js` 用一把**跨进程文件锁**
-  （缺省 `os.tmpdir()` 下的 `station-test-bootstrap.lock`，即 `/tmp/station-test-bootstrap.lock`）盖住「**建库 → baseline/bootstrap/增量迁移 → 用例体 → 删库**」整段。
-  为什么要锁（现查，不是猜）：**每一个**真库文件（现三个，见上条）都在注入的实例上跑 `bootstrap.sql` 的**集群级**角色 DDL
-  （`ALTER ROLE … LOGIN/PASSWORD`、`CREATE ROLE`），写的是 `pg_authid` 的同一行 ⇒ 两条连接在两个**不同**的新库里
-  同时改 ⇒ `tuple concurrently updated`（XX000）；而 `migrate.js` 的 `pg_advisory_lock` **挡不住**它
-  （advisory lock 作用域带 database OID，两个持锁者在两个新库里 ⇒ 互看不见）⇒ 锁必须在**库外**。
-  Node 没有 `flock(2)` 绑定，故用 `open(…,'wx')` 原子创建 + **pid 活性探测 + mtime 兜底**做等价语义
-  （持有者崩了不会把后面的套件钉死）；**释放只认自己那个 token**（超时那条腿已放手时绝不删别人的锁）。
-  ⇒ 带 PG 跑全量 `npm test` **不需要**人工拆文件跑，也不要把锁当残留去 `rm`（`STATION_TEST_LOCK_TIMEOUT_MS`
-  缺省 900s，拿不到锁宁可红一条也不吊死整条 `npm test`）。
+- **`TEST_DATABASE_URL` is the master switch for "real-DB cases"**: it points at a **one-time** postgres:16 (the one from §2.2.1 above,
+  never at the real DB `station-db`). **Unset ⇒ the whole real-DB file `skip`s, and a skip is not a "fake pass"**: the entry text is
+  held at a single point by `SKIP_WITHOUT_PG` in `portal/test/pg-fixture.js` ("TEST_DATABASE_URL 未设置：真库用例需一次性
+  postgres:16（docs/testing.md §2.2.1），无 PG 时整体跳过"), **every real-DB file shares this exact sentence** — **do not introduce a third wording**.
+  (**This page does not list the real-DB files** — the list keeps growing, and hardcoding it always drifts (it drifted once on 261127: it once said "two" here, and grep now already finds over a dozen).
+  To get the list, fetch it live: `grep -rl SKIP_WITHOUT_PG portal/test test` (in the results, `portal/test/pg-fixture.js` is **the definition itself**,
+  not a case file). There is also **one leg that does not go through this entry**: `portal/test/migrate-fresh-db.test.js` predates the `SKIP_WITHOUT_PG` export,
+  and inside it is a **literally-duplicated copy of the same text** ⇒ the grep above does not catch it.
+  ⇒ **Changing that skip text requires changing both places at once**: the export in `pg-fixture.js` + the literal in `migrate-fresh-db.test.js`;
+  every new real-DB file always does `import { SKIP_WITHOUT_PG } from './pg-fixture.js'` — do not start a separate sentence.)
+  ⇒ When reading the gate report, **"N skipped" is neither a failure nor a green**: to actually verify the migration/fixture chain, you must run the full suite with `TEST_DATABASE_URL` set
+  (`npm test` itself already includes them automatically; CI without PG just skips). **You don't have to hand-roll a full PG run**: `scripts/real-db-legs.sh`.)
+- **The fixture serializes itself — do not serialize by hand, and do not delete the lock by hand**: `portal/test/pg-fixture.js` uses a **cross-process file lock**
+  (by default `station-test-bootstrap.lock` under `os.tmpdir()`, i.e. `/tmp/station-test-bootstrap.lock`) that covers the whole span of **create-DB → baseline/bootstrap/incremental migration → test body → drop-DB**.
+  Why a lock (checked, not guessed): **every** real-DB file (currently three, see the bullet above) runs `bootstrap.sql`'s **cluster-level** role DDL on the injected instance
+  (`ALTER ROLE … LOGIN/PASSWORD`, `CREATE ROLE`), writing the same row of `pg_authid` ⇒ two connections changing it at once in two **different** fresh databases
+  ⇒ `tuple concurrently updated` (XX000); and `migrate.js`'s `pg_advisory_lock` **cannot block** it
+  (an advisory lock's scope carries the database OID, and the two lock holders are in two fresh databases ⇒ invisible to each other) ⇒ the lock must live **outside the database**.
+  Node has no `flock(2)` binding, so an atomic `open(…,'wx')` creation + **pid liveness probe + mtime fallback** provide equivalent semantics
+  (a crashed holder won't wedge the rest of the suite); **release only accepts its own token** (never delete someone else's lock once the timeout leg has let go).
+  ⇒ Running the full `npm test` with PG **does not** require splitting files by hand, and don't `rm` the lock as leftover (`STATION_TEST_LOCK_TIMEOUT_MS`
+  defaults to 900s; if the lock can't be acquired it would rather mark one test red than hang the whole `npm test`).
 
-##### 一条命令跑全部真库腿：`scripts/real-db-legs.sh`（工具，不是闸）
+##### One command to run all real-DB legs: `scripts/real-db-legs.sh` (a tool, not a gate)
 
-上面那条总开关的另一面：**不设 `TEST_DATABASE_URL` 时这些文件整文件 skip，而 skip 既不红也不绿**
-⇒ 真库腿里的判据可以漂很久都没人看见（判据存在 ≠ 判据生效）。`scripts/real-db-legs.sh` 把
-「按本节起一台一次性 PG → **现取**真库文件清单 → 带着 `TEST_DATABASE_URL` 跑 → 删容器」
-收成一条随手能跑的命令，让「所有真库文件默认永远 skip」这件事至少有一条命令能当场翻篇：
+The other face of the master switch above: **when `TEST_DATABASE_URL` is unset these files skip entirely, and a skip is neither red nor green**
+⇒ the verdicts inside the real-DB legs can drift for a long time with no one seeing it (a verdict existing ≠ a verdict taking effect). `scripts/real-db-legs.sh` collapses
+"start a one-time PG per this section → **fetch the** real-DB file list live → run with `TEST_DATABASE_URL` → drop the container"
+into one command you can run on a whim, so that the situation of "all real-DB files always skip by default" has at least one command that flips the page on the spot:
 
 ```bash
-./scripts/real-db-legs.sh          # 起一次性 PG → 现取清单 → 跑 → 删容器；退出码原样传出
-./scripts/real-db-legs.sh --keep   # 跑完不删容器，打印容器名与连接串，方便反复调同一台
+./scripts/real-db-legs.sh          # start a one-time PG → fetch the list live → run → drop the container; exit code passed through verbatim
+./scripts/real-db-legs.sh --keep   # don't drop the container after running; print its name and connection string, handy for repeatedly driving the same instance
 ```
 
-- **清单是现取的**（`grep -rl SKIP_WITHOUT_PG portal/test test`），脚本里不写死文件名也不写死个数
-  （与本节口径一致）：新增真库文件只要接进 `SKIP_WITHOUT_PG` 这个入口，就自动被这条命令覆盖。
-- **判定只认退出码**（AGENTS.md §4）：末行 `real-db-legs: rc=<n> files=<n>` 里的 `rc` 是 `node --test`
-  的退出码原样；脚本另把 `# pass` / `# fail` / `# skipped` 三行原样透出来，那只是给人看的。
-  `skipped` 不为 0 = 这些文件其实没连上 PG，等于这条腿没跑。
-- **它不是门禁**：CI 里没有 PG ⇒ 这些文件在 CI 里**仍然 skip**，这条脚本不会替 CI 把它们变绿；
-  要不要给 CI 加 PG service，在 issue #873 里等拍。
-- 它按本节口径起的是**一次性**实例（绝不指向真库 `station-db`），宿主端口与镜像可用
-  `--port` / `--image` 覆盖（宿主端口占用实况属本机坐标 ⇒ 冷层，见 AGENTS.md §5）。
+- **The list is fetched live** (`grep -rl SKIP_WITHOUT_PG portal/test test`); the script hardcodes neither file names nor counts
+  (consistent with this section's caliber): any new real-DB file, as long as it hooks into the `SKIP_WITHOUT_PG` entry, is automatically covered by this command.
+- **The verdict trusts only the exit code** (AGENTS.md §4): the `rc` in the last line `real-db-legs: rc=<n> files=<n>` is `node --test`'s
+  exit code passed through verbatim; the script also surfaces the three lines `# pass` / `# fail` / `# skipped` verbatim, but those are only for humans to read.
+  `skipped` not being 0 = these files never actually connected to PG, which means this leg didn't run.
+- **It is not a gate**: CI has no PG ⇒ these files **still skip** in CI, and this script won't turn them green for CI;
+  whether to add a PG service to CI is awaiting a decision in issue #873.
+- What it starts per this section's caliber is a **one-time** instance (never pointed at the real DB `station-db`); the host port and image can be
+  overridden with `--port` / `--image` (the host-port usage is a local coordinate ⇒ cold tier, see AGENTS.md §5).
 
-#### 2.2.2 schema.sql 空库可执行性（D3 验收锚点，集成层）
+#### 2.2.2 schema.sql empty-DB executability (D3 acceptance anchor, integration tier)
 
 ```bash
 docker exec -i $DB_NAME psql -U station -d station_test -v ON_ERROR_STOP=1 \
   < docs/data/schema.sql
-# 期望：输出 CREATE TABLE / CREATE INDEX / COMMIT；退出码 0
-# 失败（任一语句报错）→ 整体回滚（schema.sql 单事务 BEGIN;…COMMIT;），退出码非 0
+# Expect: output CREATE TABLE / CREATE INDEX / COMMIT; exit code 0
+# Failure (any statement errors) → full rollback (schema.sql is a single transaction BEGIN;…COMMIT;), non-zero exit code
 ```
 
-判定：`ON_ERROR_STOP=1` 下退出码 0，且无 `ERROR`。这是 D3「`psql -f schema.sql` 在空库可执行」在临时栈上的可复现形式。
+Verdict: exit code 0 under `ON_ERROR_STOP=1`, and no `ERROR`. This is the reproducible form, on a temporary stack, of D3 ("`psql -f schema.sql` is executable on an empty DB").
 
-#### 2.2.3 伪造 FDE 容器（whoami 假容器 + 手动写 port_allocations）
+#### 2.2.3 Fake FDE container (whoami dummy container + hand-written port_allocations)
 
-> 集成测试不真跑 FDE 镜像（那属于 e2e/真机）。用 `traefik/whoami -port <p>` 假容器充当「dev server」，再**手动向临时 DB 写 `fde_networks` / `port_allocations` / `route_outbox` 行**，供 reconciler 发布路由、供 forwardAuth/隔离测试命中。`traefik/whoami` 支持 `-port` 指定监听端口（本机已实测 `--help`），可直接在 4000 监听以对齐 grammar 端口。
+> Integration tests don't actually run the FDE image (that belongs to e2e/real-machine). Use a `traefik/whoami -port <p>` dummy container to stand in as the "dev server", then **hand-write `fde_networks` / `port_allocations` / `route_outbox` rows into the temporary DB**, so the reconciler can publish routes and the forwardAuth/isolation tests can hit them. `traefik/whoami` supports `-port` to set the listening port ([measured] on this machine via `--help`), and can listen directly on 4000 to align with the grammar port.
 >
-> **本节起两条 `/29` + 两个 whoami（`-a`/`-b`）**：既服务 N1–N3/N6（单 FDE），也服务 P2 的 N4（FDE A → FDE B 跨 bridge 拒）。下面所有变量在 §3.1 复用。
+> **This section starts two `/29` + two whoami (`-a`/`-b`)**: they serve both N1–N3/N6 (single FDE) and P2's N4 (FDE A → FDE B cross-bridge reject). All the variables below are reused in §3.1.
 
 ```bash
-# 镜像 pin：先 pull 再记 resolved digest（供 §3.1 网络连通/DNS 断言使用）
+# Image pin: pull first, then record the resolved digest (for §3.1 network-connectivity/DNS assertions)
 CURL_IMAGE="curlimages/curl:8.9.1"
 ALPINE_IMAGE="alpine:3.20"
 docker pull $CURL_IMAGE $ALPINE_IMAGE
 
-# 两条 /29（默认池样例，前缀 10.200.x.0/29）
+# Two /29s (sample of the default pool, prefix 10.200.x.0/29)
 FA_NET="fde-testfake-a"; FA_SUBNET="10.200.9.0/29";  FA_GW="10.200.9.1";  FA_IP="10.200.9.2"
 FB_NET="fde-testfake-b"; FB_SUBNET="10.200.10.0/29"; FB_GW="10.200.10.1"; FB_IP="10.200.10.2"
 
 docker network create --subnet $FA_SUBNET $FA_NET
 docker network create --subnet $FB_SUBNET $FB_NET
-# 起假 dev server：各自 .2，监听 4000（whoami 回显请求头，便于断言注入/未注入）
+# Start the fake dev servers: each at .2, listening on 4000 (whoami echoes the request headers, handy for asserting injected/not-injected)
 docker run -d --rm --name ${FA_NET}-svc --network $FA_NET --ip $FA_IP traefik/whoami -port 4000
 docker run -d --rm --name ${FB_NET}-svc --network $FB_NET --ip $FB_IP traefik/whoami -port 4000
 
-# 手动写 DB 行（复现「路由表里没有 = 不可达」的反向断言用）——经临时 DB 执行：
+# Hand-write DB rows (for reproducing the reverse assertion "not in the route table = unreachable") — executed via the temporary DB:
 docker exec -i $DB_NAME psql -U station -d station_test -v ON_ERROR_STOP=1 <<'SQL'
 INSERT INTO users (id, login, fde_name) VALUES
   ('00000000-0000-0000-0000-0000000000a1', 'alice', 'alice'),
@@ -484,7 +480,7 @@ INSERT INTO projects (id, user_id, name, repo_url, root_path, slot) VALUES
 INSERT INTO fde_networks (fde_id, network_name, subnet, prefix_len, gateway, pool, state) VALUES
   ('00000000-0000-0000-0000-0000000000a1', 'fde-testfake-a', '10.200.9.0/29',  29, '10.200.9.1',  'default', 'allocated'),
   ('00000000-0000-0000-0000-0000000000a2', 'fde-testfake-b', '10.200.10.0/29', 29, '10.200.10.1', 'default', 'allocated');
--- ⚠ 迁移 0019（#246）之后：**未释放**的 port_allocations 行端口必须落在全局号池 22000–29999 内，且**跨 FDE 不得重复**（`port_allocations_live_global_port_key`），否则当场 23514/23505；只有 `state='released'` 的行才允许保留 4000 段历史号码。
+-- ⚠ After migration 0019 (#246): ports of **non-released** port_allocations rows must fall within the global pool 22000–29999 and **must not repeat across FDEs** (`port_allocations_live_global_port_key`), otherwise 23514/23505 on the spot; only rows with `state='released'` may keep historical numbers in the 4000 range.
 INSERT INTO port_allocations (id, fde_id, scope, project_id, run_id, port, role, hostname, url, exposure, state) VALUES
   ('00000000-0000-0000-0000-0000000000b1', '00000000-0000-0000-0000-0000000000a1',
    'project', '00000000-0000-0000-0000-0000000000c1', NULL,
@@ -495,437 +491,430 @@ INSERT INTO port_allocations (id, fde_id, scope, project_id, run_id, port, role,
 SQL
 ```
 
-> 注：上面的最小 seed 满足 `users`/`projects`/`fde_networks`/`port_allocations` 的外键与 CHECK（schema.sql §2/§4/§9），`fde_networks` 的 `pool='default' ∧ prefix_len=29 ∧ subnet << 10.200.0.0/16` 与 `gateway = host(subnet)+1` 两条 CHECK 均成立；两条 `port_allocations` 的活跃 `hostname` 全局唯一（`port_allocations_live_hostname_key`）不冲突。**路由发布的触发**另需 `route_outbox` + `route_revisions` 行（见 §3.5，本文不在此重复），本节 seed 只证明「假容器 + 手动写 port_allocations」这条隔离/认证测试的前置路径。
+> Note: the minimal seed above satisfies the foreign keys and CHECKs of `users`/`projects`/`fde_networks`/`port_allocations` (schema.sql §2/§4/§9); the two `fde_networks` CHECKs `pool='default' ∧ prefix_len=29 ∧ subnet << 10.200.0.0/16` and `gateway = host(subnet)+1` both hold, and the active `hostname`s of the two `port_allocations` are globally unique (`port_allocations_live_hostname_key`) without conflict. **Triggering route publishing** additionally needs `route_outbox` + `route_revisions` rows (see §3.5; not repeated here), and this section's seed only proves the prerequisite path of the "dummy container + hand-written port_allocations" isolation/auth test.
 
-判定：假容器从宿主可达（`docker run --rm --network host $CURL_IMAGE -s http://$FA_IP:4000` 与 `... http://$FB_IP:4000` 均返回 whoami 回显），且 reconciler 能用这些行生成/删除对应 Traefik 路由（§3.5）。
+Verdict: the dummy containers are reachable from the host (`docker run --rm --network host $CURL_IMAGE -s http://$FA_IP:4000` and `... http://$FB_IP:4000` both return the whoami echo), and the reconciler can use these rows to create/delete the corresponding Traefik routes (§3.5).
 
-#### 2.2.4 测试数据清理约定（硬规则）
+#### 2.2.4 Test-data cleanup conventions (hard rules)
 
-- **一次性容器/网络**：一律 `--rm` + `docker rm -f`/`docker network rm`，名字带 `-test`/`-$RANDOM` 前缀，**绝不**与生产栈命名（`station-db`、`fde-<name>`、`backend`）冲突。
-- **临时 DB**：用完 `docker rm -f`（`--rm` 已保证），**不落宿主卷**（不挂 `/docker/station-db`），数据随容器消失。
-- **宿主 bind mount**：集成测试若需物化，写入 `$(mktemp -d)` 临时目录注入（§2.1），**不写 `/srv/erix/users`**；测试结束 `rm -rf`。
-- **失败兜底**：测试脚本用 `trap '... cleanup ...' EXIT` 保证断言失败也清理临时容器/网络/目录；CI/本地留有 `docker ps -a` 断言「无 `station-test-*` 残留」。
-- **清理断言**：集成测试最后一条断言 = 残留检查（`docker ps -a --filter name=station-test-` 为空、`docker network ls --filter name=station-test-net-` 为空）。
+- **Disposable containers/networks**: always `--rm` + `docker rm -f`/`docker network rm`, with a `-test`/`-$RANDOM` prefix in the name, and **never** colliding with the production stack's names (`station-db`, `fde-<name>`, `backend`).
+- **Temporary DB**: after use, `docker rm -f` (`--rm` already guarantees it), **no host volume** (don't mount `/docker/station-db`); the data disappears with the container.
+- **Host bind mounts**: if an integration test needs materialization, write into a `$(mktemp -d)` temp directory injected (§2.1), **do not write `/srv/erix/users`**; `rm -rf` at the end of the test.
+- **Failure fallback**: test scripts use `trap '... cleanup ...' EXIT` so that even an assertion failure cleans up the temp containers/networks/directories; both CI and local keep a `docker ps -a` assertion of "no `station-test-*` leftover".
+- **Cleanup assertion**: the last assertion of an integration test = the leftover check (`docker ps -a --filter name=station-test-` is empty, `docker network ls --filter name=station-test-net-` is empty).
 
-#### 2.2.5 预飞 `present` 的语义边界（#575）
+#### 2.2.5 The semantic boundary of pre-flight `present` (#575)
 
-集成预飞里的 `observeHostPath()` / `waitForHostFile()`（`portal/integration/lib/e2e-preflight.mjs`）会把一个宿主路径归成
-`present` / `missing` / `unreadable`（表里没有的探测错误走 `unknown` 出口，不在本节话题里）。`present` 这句话的射程必须写死，不然后人拿它当「一切就绪」用：
+The integration pre-flight's `observeHostPath()` / `waitForHostFile()` (`portal/integration/lib/e2e-preflight.mjs`) classifies a host path as
+`present` / `missing` / `unreadable` (probe errors not in the table go through the `unknown` exit, which is not this section's topic). The reach of the `present` statement must be pinned down, otherwise later people use it as "everything is ready":
 
-- **`present` 只承诺两件事**：当前宿主用户能**穿越**路径上每一段祖先目录（逐段 `X_OK`），并能**读到**这个
-  **已知文件名**（叶子 `R_OK`）。判定只看这两样，别的一律没说。
-- **它不承诺「可枚举」**：祖先只要 `X_OK`、不要 `R_OK`。「列不出目录」与「读不到已知路径」是两个不同的事实；
-  拿 `readdir` 能不能跑当预飞依据，就是把一条本来正常的链路误报成阻塞。
-- **它也不承诺「可写」**：预飞从不探 `W_OK`。写不写得进去是另一回事，而预飞的观察者与真正的写入者往往不是同一个身份。
+- **`present` commits to only two things**: the current host user can **traverse** every ancestor directory along the path (segment-by-segment `X_OK`), and can **read** this
+  **known file name** (leaf `R_OK`). The verdict looks only at these two; it says nothing about anything else.
+- **It does not commit to "enumerable"**: an ancestor needs only `X_OK`, not `R_OK`. "Can't list the directory" and "can't read a known path" are two different facts;
+  using whether `readdir` runs as the pre-flight basis mistakes an otherwise-normal path into a blockage.
+- **It also does not commit to "writable"**: pre-flight never probes `W_OK`. Whether it can be written into is a separate matter, and the pre-flight observer and the real writer are often not the same identity.
 
-**为什么祖先不含 `R_OK`（不含可枚举）**：bind 源目录允许就是 `0o111` 这一形（只给穿越、不给枚举），而预飞 ancestor
-掩码历史上被写成「`R_OK` 也要」，于是这种源被误判成「读不到」——集成测试在 12–53ms 内报一句「权限阻塞」的**假红**
-（不是真阻塞：同一个已知路径当时照样读得到）。放松掩码（祖先只要求 `X_OK`、`R_OK` 只对叶子必要）的是 PR #567。
-⚠ 「顺手加严回去」看起来更像防御，实际是把那发假红装回仓库：钉住它的用例是
-`test/integration-e2e-preflight.test.js` 的 `#575① A1`（祖先 `0o111`）/ `A2`（祖先 `0o311`），两格都带真 `chmod` 夹具与
-`fsImpl` 注入孪生（root 机上真 `chmod` 那半格不可达时由孪生承担，跳不跳由实测决定，口径同 §2.2 里 #570 的写法）。
+**Why ancestors don't include `R_OK` (don't include enumerability)**: a bind source directory is allowed to be exactly the `0o111` form (giving traversal, not enumeration), while the pre-flight ancestor
+mask was historically written as "`R_OK` is required too", so such sources were misjudged as "unreadable" — the integration test reported a **false red** within 12–53ms saying "permission blocked"
+(not a real blockage: the same known path was still readable at that moment). The one that relaxed the mask (ancestors require only `X_OK`, `R_OK` is required only for the leaf) was PR #567.
+⚠ "Tightening it back while you're at it" looks more like defense, but in fact it puts that false red back into the repo: the cases pinning it are
+`test/integration-e2e-preflight.test.js`'s `#575① A1` (ancestor `0o111`) / `A2` (ancestor `0o311`); both cells carry a real `chmod` fixture and an
+`fsImpl`-injected twin (on a root machine, when the real-`chmod` half of a cell is unreachable the twin takes over; whether it skips is decided by a [measured] result, same caliber as the #570 writing in §2.2).
 
-**宿主全绿 ≠ 容器写得进**：预飞是**宿主用户**视角的观测，而容器侧 materializer 用的是**另一套 UID/GID**（容器内用户
-与宿主用户不同号；实测同一目录里会出现「目录属主是容器用户、文件属主是 root」这种混合现场）⇒ 宿主侧 `present`
-全绿不能推出「容器里那个用户写得进那个目录」。这一条不许靠推理，要有真机判据：
-`portal/integration/fde-userspace-write.mjs`（以 `docker exec --user <容器内真 uid:gid>` 往该用户自己目录写探针、
-同 uid 回读比对，再拿一个**不属于该目录属主的 uid** 走反向腿确认「写不进去时真的会失败」），测试面
-`test/integration-fde-userspace-write.test.js`（先实测 docker/容器在不在，再决定跑还是跳，不许拿注入版冒充真机版）。
+**Host all-green ≠ the container can write in**: pre-flight is an observation from the **host user**'s perspective, while the container-side materializer uses **a different UID/GID** (the in-container user
+and the host user have different ids; [measured], a mixed scene appears in the same directory — "the directory is owned by the container user, the file is owned by root") ⇒ a host-side `present`
+all-green cannot imply "that user inside the container can write into that directory". This one must not rely on inference — it needs a real-machine verdict:
+`portal/integration/fde-userspace-write.mjs` (uses `docker exec --user <real in-container uid:gid>` to write a probe into that user's own directory,
+reads it back with the same uid and compares, then takes a **uid that is not the owner of the directory** to run a reverse leg confirming "when it can't be written, it really does fail"), and the test face
+`test/integration-fde-userspace-write.test.js` (first [measured] whether docker/the container exists, then decides to run or skip; you may not pass an injected version off as the real-machine version).
 
-#### 2.2.6 隔离 e2e 的 phase 子测试粒度（#227.4）
+#### 2.2.6 Phase sub-test granularity for isolation e2e (#227.4)
 
-五支隔离 wp 套件（`wp2a/wp3a/wp3b/wp5/wp6-llm-e2e.mjs`）原本是「每支顶层只有 1 个 `test()`」的巨型单
-体：红了 TAP 永远报 `# tests 1`，定位不到是哪个阶段炸的。现约定：把单体 `test()` 体内的**阶段块**包成
-`t.test('phase: <阶段名>', async (t2) => { … })` 子测试，**每支至少 3 个**，按脚本里现有的分节注释
-（如 build / up+迁移 / 断言组）自然划。效果：TAP 报 `# tests N`（N = 1 顶层 + 各 phase），红了能直接
-对应到阶段名。
+The five isolation wp suites (`wp2a/wp3a/wp3b/wp5/wp6-llm-e2e.mjs`) used to be monoliths in which "each had only 1 top-level `test()`":
+when they went red TAP always reported `# tests 1`, and you couldn't locate which phase blew up. The convention now: wrap the **phase blocks** inside the monolithic `test()` body into
+`t.test('phase: <phase name>', async (t2) => { … })` sub-tests, **at least 3 per suite**, carved naturally along the section comments already present in the scripts
+(e.g. build / up+migration / assertion groups). Effect: TAP reports `# tests N` (N = 1 top-level + each phase), and a red can be mapped directly
+to a phase name.
 
-- **粒度是为定位服务的，不判语义**：断言内容与顺序、`safe()`/`teardown()` 语义、隔离 env 派生、共享 dev 栈红线
-  均**不变**；只改「形状」（多包一层子测试），不改判据。
-- **收尾 / teardown 必须留在最外层**（`t.after`）：子测试会因前面阶段失败而不跑，把收尾包进子测试就会漏清。
-- **含外层 `t.skip()` 的阶段块不要包**：外层 `t.skip()` 跳整支、子测试里的 skip 只跳该子测试，包进去会改行为；
-  这种阶段原样留外层。
-- **跨阶段共享变量留外层作用域**（cookies / run id / 路径 / 容器名 / binding 等）：搬进子测试会让后续阶段拿不到
-  ⇒ 行为变；需要时把 `const` 提到外层 `let` 再在阶段里赋值。
-- **fail-fast 守卫**（对齐 wp2a 既有 `step` 口径）：外层 `let fatal = null`，每段首行 `if (fatal) { t2.skip(…); return; }`，
-  体用 `try/catch` 存首个失败再 `throw`；首个阶段失败后后续阶段**整段 skip**（不在坏前置上继续跑）。末尾 `if (fatal)
-  throw fatal` 把失败重抛给原 `catch`（有日志 dump 的支靠它保原行为）。
-- **结构闸（只判形状，不判语义）**：`portal/integration/isolation-negative.mjs` 读五支源码，断言
-  `t.test(` + `phase:` 的**出现次数 ≥3**（先丢掉以 `//`、`*`、`/*` 开头的整行；模板串与跨行调用都算数），
-  顶层测试计数**恰为 1**，覆盖 `test`/`it`（实测 `it === test`）× 裸调用 / `.only|skip|todo(` /
-  `['only'|'skip'|'todo'](` 六种写法（R3 补计算属性、R4 补 `it` 与 `todo`；封顶在此，再往后的
-  注册形态按「记录在案」处理，不再扩闸）。**本闸故意只做文本形状**：它保证「有人把阶段并回一坨巨型 `test()` 会
-  被抓」，不保证 AST 级严谨（行内注释、不按 `*` 排版的块注释、模板串里的代码样文本都可能误计）；
-  升到解析级要引 JS parser 依赖，为一条形状闸不值 —— 谁改谁在 #227 说清理由。
-- **这条闸由 `npm test` 跑到**（#227.4 现验：此前 `package.json` 与 CI 都**没引用** `isolation-negative.mjs`，
-  它只在文档里被提过 ⇒ 等于没闸）。现链：`node --test && check-integration-syntax && isolation-negative --strict`。
-- **改形状不代替真跑**：结构闸过 ≠ 真跑过；改动后至少真跑一支，把 TAP 里的 `phase:` 名与 `# tests N` 原样留证。
+- **The granularity serves localization, it does not judge semantics**: assertion content and order, `safe()`/`teardown()` semantics, isolation-env derivation, and the shared dev-stack red lines
+  all stay **unchanged**; only the "shape" changes (one more sub-test layer), not the verdicts.
+- **Teardown must stay at the outermost layer** (`t.after`): sub-tests won't run if an earlier phase fails, so wrapping teardown into a sub-test would leak the cleanup.
+- **Don't wrap phase blocks that contain an outer `t.skip()`**: an outer `t.skip()` skips the whole suite, while a skip inside a sub-test only skips that sub-test — wrapping it changes behavior;
+  such phases stay at the outer layer verbatim.
+- **Keep cross-phase shared variables in the outer scope** (cookies / run id / paths / container names / binding, etc.): moving them into a sub-test makes later phases unable to reach them
+  ⇒ behavior changes; when needed, promote a `const` to an outer `let` and assign it inside the phase.
+- **Fail-fast guard** (aligned with wp2a's existing `step` caliber): an outer `let fatal = null`, the first line of each block `if (fatal) { t2.skip(…); return; }`,
+  the body uses `try/catch` to store the first failure then `throw`; after the first phase fails, later phases **skip entirely** (don't keep running on a broken precondition). At the end `if (fatal)
+  throw fatal` re-throws the failure to the original `catch` (the suites with a log dump rely on it to preserve the original behavior).
+- **Structural gate (judges only shape, not semantics)**: `portal/integration/isolation-negative.mjs` reads the five sources and asserts
+  that the number of occurrences of `t.test(` + `phase:` is **≥3** (first drop whole lines starting with `//`, `*`, `/*`; template strings and multi-line calls both count),
+  the top-level test count is **exactly 1**, covering `test`/`it` ([measured] `it === test`) × bare call / `.only|skip|todo(` /
+  `['only'|'skip'|'todo'](` — six forms (R3 adds computed properties, R4 adds `it` and `todo`; capped here; any later registration form is
+  handled as "recorded on file", and the gate is no longer widened). **This gate deliberately does text-shape only**: it guarantees that "someone merging phases back into one monolithic `test()` will
+  be caught"; it does not guarantee AST-level rigor (inline comments, block comments not laid out with `*`, and code-like text inside template strings may all be miscounted);
+  upgrading to parse level would require a JS parser dependency, not worth it for a single shape gate — whoever changes it must state the reason clearly in #227.
+- **This gate is run by `npm test`** (#227.4, verified now: previously neither `package.json` nor CI **referenced** `isolation-negative.mjs`,
+  it was only mentioned in the docs ⇒ equivalent to no gate). The current chain: `node --test && check-integration-syntax && isolation-negative --strict`.
+- **Changing the shape is not a substitute for actually running it**: passing the structural gate ≠ having actually run it; after a change, actually run at least one suite and keep the `phase:` names and `# tests N` from the TAP output verbatim as evidence.
 
 
 ---
 
-## 3. 必测清单（按契约逐项对应文档章节）
+## 3. Must-test checklist (mapped item by item to contract document sections)
 
-> 每条给出：**契约依据（文档章节）→ 测试动作 → 命令 → 期望输出 → 判定标准**。网络隔离与认证用例为**安全回归**（必须真机，见 §4.2）。
+> Each item gives: **contract basis (document section) → test action → command → expected output → pass criteria**. The network-isolation and authentication cases are **security regressions** (require real machines, see §4.2).
 
-### 3.1 网络隔离（守不变式 1/2；契约 = topology §5.1/§6.1/§7 + env §5.3）
+### 3.1 Network isolation (guards invariants 1/2; contract = topology §5.1/§6.1/§7 + env §5.3)
 
-**契约依据**：topology §6.1「分层防火墙模型」+「验收矩阵」、§7「连通矩阵」、§5.1「来源规则派生（唯一口径）」；env §5.3 的规则语义同源。验收矩阵（topology §6.1）共 6 行，必须逐行对应，**不得漏测**：
+**Contract basis**: topology §6.1「分层防火墙模型」(layered firewall model) +「验收矩阵」(acceptance matrix), §7「连通矩阵」(connectivity matrix), §5.1「来源规则派生（唯一口径）」(source-rule derivation, the single source of truth); env §5.3's rule semantics share the same origin. The acceptance matrix (topology §6.1) has 6 rows in total and must be matched row by row, **no row may be skipped**:
 
-> 下列命令复用 §2.2.3 的变量（`$FA_NET`/`$FA_GW`/`$FA_IP`/`$FB_IP`/`$CURL_IMAGE`/`$ALPINE_IMAGE`），先执行 §2.2.3 完成镜像 pull + 网络/假容器/seed；换其它 FDE 网络时改 §2.2.3 的 `FA_SUBNET`/`FB_SUBNET` 即可。
+> The commands below reuse the variables from §2.2.3 (`$FA_NET`/`$FA_GW`/`$FA_IP`/`$FB_IP`/`$CURL_IMAGE`/`$ALPINE_IMAGE`); run §2.2.3 first to complete image pull + network/fake-container/seed; to switch to another FDE network, just change `FA_SUBNET`/`FB_SUBNET` in §2.2.3.
 
-| # | 用例（对应 topology §6.1 验收矩阵） | 命令（本机可跑形式） | 期望输出 | 判定标准 |
+| # | Case (maps to topology §6.1 acceptance matrix) | Command (runnable locally) | Expected output | Pass criteria |
 |---|---|---|---|---|
-| N1 | FDE → 宿主 `:443`（Traefik）通 | 从 FDE 网络内发起：`docker run --rm --network $FA_NET $CURL_IMAGE -sk -m 5 https://$FA_GW:443/` | TLS 握手成功（自签时 `-k`），Traefik 响应（404/路由响应均可，关键在**连接建立**） | 通（exit 0 或收到 HTTP 响应） |
-| N2 | FDE → 宿主 `:8080`/`:4000`（portal / LLM 数据面回环）拒 | `docker run --rm --network $FA_NET $CURL_IMAGE -s -m 3 http://$FA_GW:8080/` | 连接超时/拒绝（无 HTTP 响应） | 拒（curl 非 0，`Connection refused` 或超时） |
-| N3 | FDE → 宿主 publish `gitea:3000`/`mssql:1433`/`portainer:9000` 拒 | `docker run --rm --network $FA_NET $CURL_IMAGE -s -m 3 http://$FA_GW:3000/`（1433/9000 同法） | 超时/拒绝 | **三端口全拒**（任何一端口可达 = 防火墙规则未生效，阻断） |
-| N4 | FDE A → FDE B 任意端口拒（跨 bridge 直连；**P2 多 FDE 验收**） | `docker run --rm --network $FA_NET $CURL_IMAGE -s -m 3 http://$FB_IP:4000/` | 超时/被拦（DOCKER-ISOLATION） | 拒（对应 topology §7「FDE A → FDE B 禁止」） |
-| N5 | FDE → 互联网 HTTPS 按出口策略 | 目标环境实测（本机开发机出口策略未实施 → 本机不测，见 §5） | 按安全团队策略（issue #3） | 目标环境实测 |
-| N6 | FDE → DNS 通（netns `127.0.0.11`） | `docker run --rm --network $FA_NET $ALPINE_IMAGE nslookup github.com 127.0.0.11` 或 `getent hosts` | 解析成功 | 通（默认内嵌 DNS） |
+| N1 | FDE → host `:443` (Traefik) reachable | Initiated from within the FDE network: `docker run --rm --network $FA_NET $CURL_IMAGE -sk -m 5 https://$FA_GW:443/` | TLS handshake succeeds (`-k` for self-signed), Traefik responds (404/routing response both acceptable, the point is **connection established**) | reachable (exit 0 or an HTTP response received) |
+| N2 | FDE → host `:8080`/`:4000` (portal / LLM data-plane loopback) rejected | `docker run --rm --network $FA_NET $CURL_IMAGE -s -m 3 http://$FA_GW:8080/` | connection timeout/refused (no HTTP response) | rejected (curl non-0, `Connection refused` or timeout) |
+| N3 | FDE → host publish `gitea:3000`/`mssql:1433`/`portainer:9000` rejected | `docker run --rm --network $FA_NET $CURL_IMAGE -s -m 3 http://$FA_GW:3000/` (1433/9000 same method) | timeout/refused | **all three ports rejected** (any reachable port = firewall rule not in effect, blocking failure) |
+| N4 | FDE A → FDE B any port rejected (direct cross-bridge; **P2 multi-FDE acceptance**) | `docker run --rm --network $FA_NET $CURL_IMAGE -s -m 3 http://$FB_IP:4000/` | timeout/blocked (DOCKER-ISOLATION) | rejected (maps to topology §7「FDE A → FDE B 禁止」 (forbidden)) |
+| N5 | FDE → internet HTTPS per egress policy | [measured] on the target environment (the egress policy is not implemented on this dev machine → not tested locally, see §5) | per the security team's policy (issue #3) | [measured] on the target environment |
+| N6 | FDE → DNS reachable (netns `127.0.0.11`) | `docker run --rm --network $FA_NET $ALPINE_IMAGE nslookup github.com 127.0.0.11` or `getent hosts` | resolution succeeds | reachable (default embedded DNS) |
 
-> 关键实现约束（写入断言，不只手工验证）：
-> - **N3 必须覆盖三个宿主服务**（`gitea:3000`/`mssql:1433`/`portainer:9000`）——这是 topology §6.1「所有方案共同缺口」的实测反例，漏一个即假通过。
-> - **来源规则派生唯一口径**（topology §5.1）：断言「放行/拒绝规则来自 `fde_networks` 中 `state ∈ {allocated,active}` 的**精确 `subnet`**（`/29`/`/28`），而非 `/16` 聚合池」。测试：`fde_networks` 里只有 `10.200.1.0/29` 时，`10.200.1.8`（同 /16 不同 /29）访问 internal API 应被 `ipAllowList` 拒（Traefik 403）。
-> - **N2 的 `:8080` 是「回环 publish」**：portal 只 publish `127.0.0.1:8080`，FDE 经网关 IP 访问的是宿主非回环地址，本就不应命中 publish；防火墙兜底 DROP 兜住残余路径。二者叠加才成立（topology §6.1 分层）。
-> - **防火墙 fail-closed**（deploy §4.4 ④）：规则缺失/校验失败时追加兜底 DROP（`10.200.0.0/16`、`10.201.0.0/16` 收紧到宿主本地端口与 DNAT，443 除外），断言「清空 `STATION-INPUT`/`STATION-DOCKER-USER` 后 N2/N3 仍拒」。
+> Key implementation constraints (encoded as assertions, not just manual verification):
+> - **N3 must cover all three host services** (`gitea:3000`/`mssql:1433`/`portainer:9000`) — this is a [measured] counter-example to topology §6.1「所有方案共同缺口」(a gap common to all designs); missing any one is a false pass.
+> - **Source-rule derivation is the single source of truth** (topology §5.1): assert 「allow/deny rules come from the **exact `subnet`** values (`/29`/`/28`) of entries in `fde_networks` with `state ∈ {allocated,active}`, not from the `/16` aggregate pool」. Test: when `fde_networks` contains only `10.200.1.0/29`, `10.200.1.8` (same /16, different /29) accessing the internal API must be rejected by `ipAllowList` (Traefik 403).
+> - **N2's `:8080` is a "loopback publish"**: portal publishes only `127.0.0.1:8080`, and an FDE reaching the gateway IP hits the host's non-loopback address, so it should never match the publish anyway; the firewall's fallback DROP catches the residual paths. Both layers together make this hold (topology §6.1 layering).
+> - **Firewall fail-closed** (deploy §4.4 ④): when rules are missing or validation fails, append a fallback DROP (`10.200.0.0/16`, `10.201.0.0/16` tightened to host-local ports and DNAT, except 443); assert 「after clearing `STATION-INPUT`/`STATION-DOCKER-USER`, N2/N3 are still rejected」.
 
-**假容器 / 假网络准备**（§2.2.3 复用）：N1–N3/N6 需一条 `/29` + 一个 whoami 假容器；**N4 需两条 `/29` + 两个 whoami**（P2 多 FDE 验收，§2.2.3 已一并创建 `-a`/`-b`）；N3 的宿主服务在本机开发机真实存在（§1.3），但**目标环境实测**仍需按 topology §6.1 在目标机重跑。
+**Fake-container / fake-network preparation** (reuses §2.2.3): N1–N3/N6 need one `/29` + one whoami fake container; **N4 needs two `/29` + two whoami** (P2 multi-FDE acceptance; §2.2.3 already creates `-a`/`-b` together); N3's host services really exist on this dev machine (§1.3), but **[measured] on the target environment** still requires re-running on the target machine per topology §6.1.
 
-### 3.2 认证与边缘授权（守不变式 2；契约 = portal §2.5/§2.7/§2.8 + topology §5.2）
+### 3.2 Authentication and edge authorization (guards invariant 2; contract = portal §2.5/§2.7/§2.8 + topology §5.2)
 
-> ⚠️ **P1 范围**：预览路由（`*.fde.<base>` forwardAuth + preview ticket/cookie）归 **P2**（deploy §7.2「P1 完全不部署预览路由」）。因此 §3.2 的预览 ticket 用例为 **P2 验收**；P1 的认证验收只含「portal 自身 session cookie」+「internal API token」+「forwardAuth 不泄露 cookie 的结构性断言（若 P1 写了 fde-auth 中间件但无预览路由，则以『未部署预览路由 = fail-closed』为 P1 断言）」。
+> ⚠️ **P1 scope**: preview routing (`*.fde.<base>` forwardAuth + preview ticket/cookie) belongs to **P2** (deploy §7.2 — P1 does not deploy preview routing at all). Therefore §3.2's preview-ticket cases are **P2 acceptance**; P1's authentication acceptance covers only "portal's own session cookie" + "internal API token" + "the structural assertion that forwardAuth does not leak the cookie (if P1 wrote the fde-auth middleware but has no preview routing, then the P1 assertion is 'preview routing not deployed = fail-closed')".
 
-**A. portal session cookie（P1）**
+**A. portal session cookie (P1)**
 
-| 用例 | 命令 | 期望 | 判定 |
+| Case | Command | Expected | Pass criteria |
 |---|---|---|---|
-| A1 未认证访问门户 API → 401 | `curl -s -o /dev/null -w '%{http_code}' https://station.<base>/api/me`（或 dev `http://station.localhost:8090/api/me`） | `401` + `{"error":{"code":"unauthorized"}}` | HTTP 401，code=`unauthorized` |
-| A2 session cookie host-only（无 `Domain`，`__Host-` 前缀） | 登录后检查 `Set-Cookie`：`curl -sv -X POST .../login/totp ... 2>&1 | grep -i set-cookie` | 生产 `__Host-fde_session=...; Secure; HttpOnly; SameSite=Lax; Path=/`，**无 `Domain=`**；`HttpOnly` 防 XSS | cookie 属性逐项匹配（portal §2.5） |
-| A3 预览域收不到 portal cookie | 断言 `Set-Cookie` 无 `Domain`（A2 即覆盖）；对 `*.fde.<base>` 的请求不带 `__Host-fde_session` | 浏览器请求预览域时 `Cookie` 头不含 `__Host-fde_session` | 抓包/playwright network 断言（P2） |
+| A1 unauthenticated access to the portal API → 401 | `curl -s -o /dev/null -w '%{http_code}' https://station.<base>/api/me` (or dev `http://station.localhost:8090/api/me`) | `401` + `{"error":{"code":"unauthorized"}}` | HTTP 401, code=`unauthorized` |
+| A2 session cookie host-only (no `Domain`, `__Host-` prefix) | after login check `Set-Cookie`: `curl -sv -X POST .../login/totp ... 2>&1 | grep -i set-cookie` | production `__Host-fde_session=...; Secure; HttpOnly; SameSite=Lax; Path=/`, **no `Domain=`**; `HttpOnly` guards against XSS | cookie attributes match item by item (portal §2.5) |
+| A3 the preview domain cannot receive the portal cookie | assert `Set-Cookie` has no `Domain` (A2 already covers it); requests to `*.fde.<base>` carry no `__Host-fde_session` | when the browser requests the preview domain, the `Cookie` header does not contain `__Host-fde_session` | packet capture / playwright network assertion (P2) |
 
-**B. forwardAuth / preview ticket（P2 验收；契约 = portal §2.7/§2.8）**
+**B. forwardAuth / preview ticket (P2 acceptance; contract = portal §2.7/§2.8)**
 
-> 每条都要能回答「返回什么码」+「**不泄露 portal session cookie**」。用 whoami 假容器当上游（回显请求头），断言上游**收不到**任何 cookie。
+> Each case must answer "what code is returned" + "**does not leak the portal session cookie**". Use a whoami fake container as the upstream (echoing request headers), and assert the upstream receives **no** cookie.
 
-| 用例 | 动作 | 期望返回码 + code | 判定 |
+| Case | Action | Expected return code + code | Pass criteria |
 |---|---|---|---|
-| B1 未认证访问任意 `*.fde.<base>` | `curl -s -o /dev/null -w '%{http_code}' https://alice-p-4000.fde.<base>/` | `403`（`preview_ticket_required`；无 ticket 无预览 cookie）| 403，且**响应/上游不含 `__Host-fde_session`** |
-| B2 hostname 无对应 allocation | 访问 `https://nope-p-4000.fde.<base>/` | `404`（`not_found`） | 404（「路由表里没有 = 不可达」；dev 实机下为带 #57 可操作提示的正文） |
-| B3 ticket 过期 / 不存在 / 格式非法 | `?preview_ticket=<过期/假>` | `401`（`preview_ticket_expired`/`preview_ticket_invalid`） | 401 |
-| B4 ticket 已用（重放） | 同一 ticket 第二次 | `403`（`preview_ticket_used`） | 403，重放防护 |
-| B5 ticket 已撤销 | `revoked_at` 置位后再用 | `403`（`preview_ticket_revoked`） | 403 |
-| B6 ticket allocation 不匹配 | 用 A 的 ticket 访问 B 的 hostname | `403`（`preview_ticket_mismatch`） | 403 |
-| B7 allocation 已释放 | 释放 allocation 后访问 | `403`（`allocation_released`，portal §2.7 第 2 步） | 403 |
-| B7b 同名 released 历史行遮蔽活行（#275） | 管理台把预览块搬出去再**搬回曾用号段**（如 `22000→22030→22000`，造成同 hostname 的活行 + released 行共存），再点「Open preview」 | **放行**（无凭证时 `403 preview_ticket_required`；带票则 `302`/`200`）——**不是** `allocation_released` | 签票仍 201；审计 `grant_kind` 不为 `NULL`（ticket 分支真的走到了）；`SELECT state,count(*) FROM port_allocations WHERE hostname='<预览 host>' GROUP BY 1` 能同时看到活行与 released 行 |
-| B8 forwardAuth 故障 → deny-all | 停 portal（或 forwardAuth 地址改到不可达）后访问预览 | Traefik **拒**（典型 503），**请求不到达上游** | 上游 whoami 无访问记录（access log 不增加）+ 客户端非 200-from-upstream |
-| B9 不泄露 portal session cookie（贯穿 B1–B8） | 检查预览响应与上游 | 预览链路**任何环节**不出现 `__Host-fde_session`；上游 dev server 永不接收 portal cookie | portal §2.7「forwardAuth 一律忽略 portal session cookie」 |
+| B1 unauthenticated access to any `*.fde.<base>` | `curl -s -o /dev/null -w '%{http_code}' https://alice-p-4000.fde.<base>/` | `403` (`preview_ticket_required`; no ticket, no preview cookie) | 403, and **the response/upstream does not contain `__Host-fde_session`** |
+| B2 hostname has no matching allocation | access `https://nope-p-4000.fde.<base>/` | `404` (`not_found`) | 404 (no entry in the route table = unreachable; on a real dev machine, a body carrying a #57 actionable hint) |
+| B3 ticket expired / not found / malformed | `?preview_ticket=<expired/fake>` | `401` (`preview_ticket_expired`/`preview_ticket_invalid`) | 401 |
+| B4 ticket already used (replay) | same ticket a second time | `403` (`preview_ticket_used`) | 403, replay protection |
+| B5 ticket revoked | reuse after `revoked_at` is set | `403` (`preview_ticket_revoked`) | 403 |
+| B6 ticket allocation mismatch | use A's ticket to access B's hostname | `403` (`preview_ticket_mismatch`) | 403 |
+| B7 allocation released | access after releasing the allocation | `403` (`allocation_released`, portal §2.7 step 2) | 403 |
+| B7b a same-name released history row shadows the live row (#275) | in the admin console move the preview block out and then **move it back to a previously-used range** (e.g. `22000→22030→22000`, leaving a live row + a released row for the same hostname coexisting), then click "Open preview" | **allowed** (`403 preview_ticket_required` without credentials; with a ticket `302`/`200`) — **not** `allocation_released` | issuing the ticket is still 201; the audit `grant_kind` is not `NULL` (the ticket branch really was exercised); `SELECT state,count(*) FROM port_allocations WHERE hostname='<preview host>' GROUP BY 1` shows both the live row and the released row |
+| B8 forwardAuth failure → deny-all | access the preview after stopping portal (or pointing the forwardAuth address somewhere unreachable) | Traefik **rejects** (typically 503), **the request never reaches the upstream** | the upstream whoami has no access record (access log does not grow) + the client gets non-200-from-upstream |
+| B9 does not leak the portal session cookie (across B1–B8) | inspect the preview response and the upstream | `__Host-fde_session` appears **nowhere** in the preview path; the upstream dev server never receives the portal cookie | portal §2.7 (forwardAuth always ignores the portal session cookie) |
 
-**C. internal API token（P1；契约 = portal §9.1/§9.2 + topology §5.2 链③）**
+**C. internal API token (P1; contract = portal §9.1/§9.2 + topology §5.2 chain ③)**
 
-| 用例 | 命令 | 期望 | 判定 |
+| Case | Command | Expected | Pass criteria |
 |---|---|---|---|
-| C1 无 token | `curl -s -o /dev/null -w '%{http_code}' -X POST https://station.<base>/api/internal/claim` | `401`（`token_invalid`） | 401 |
-| C2 错 token | `-H 'Authorization: Bearer WRONG'` | `401`（`token_invalid`） | 401 |
-| C3 已吊销 token | 用 `token_generation` 旧代次 | `401`（`token_revoked`） | 401 |
-| C4 来源不在 `ipAllowList` | 从**非 FDE 精确 subnet**（如宿主外网/其它 bridge，或同 /16 不同 /29 的容器）访问 internal | Traefik `403`（ipAllowList 拦截，**不达 portal**） | 403，且不落 `audit_log`（portal 没收到） |
-| C5 伪造/重复 `X-Forwarded-For` 不影响来源判定 | `-H 'X-Forwarded-For: 10.200.1.2'` 从白名单外访问 internal | 仍 403（来源判 remote address，topology §5 公共约定） | 403（XFF 不改变判定） |
-| C6 越权 run（token 对，run 不属本 FDE） | 用 alice 的 token 写 bob 的 run | `403`（`run_ownership_mismatch`）或 `404`（不泄露存在性） | 403/404（portal §9.13） |
-| C7 session cookie 不能调 internal / token 不能调公开 | 交叉调用 | 两套认证不互通（portal §9） | 分别 401/403 |
+| C1 no token | `curl -s -o /dev/null -w '%{http_code}' -X POST https://station.<base>/api/internal/claim` | `401` (`token_invalid`) | 401 |
+| C2 wrong token | `-H 'Authorization: Bearer WRONG'` | `401` (`token_invalid`) | 401 |
+| C3 revoked token | use an old `token_generation` generation | `401` (`token_revoked`) | 401 |
+| C4 source not in `ipAllowList` | access the internal API from a **non-FDE exact subnet** (e.g. the host's external network / another bridge, or a container in the same /16 but a different /29) | Traefik `403` (blocked by ipAllowList, **does not reach portal**) | 403, and nothing lands in `audit_log` (portal did not receive it) |
+| C5 spoofed/duplicated `X-Forwarded-For` does not affect source determination | `-H 'X-Forwarded-For: 10.200.1.2'` accessing the internal API from outside the allowlist | still 403 (source is judged by remote address, topology §5 common conventions) | 403 (XFF does not change the determination) |
+| C6 out-of-scope run (correct token, but the run is not this FDE's) | use alice's token to write bob's run | `403` (`run_ownership_mismatch`) or `404` (does not leak existence) | 403/404 (portal §9.13) |
+| C7 a session cookie cannot call the internal API / a token cannot call the public API | cross-call | the two auth schemes are not interchangeable (portal §9) | 401/403 respectively |
 
-### 3.3 文件物化（守不变式 3；契约 = user-space §4/§5/§6/§7/§8）
+### 3.3 File materialization (guards invariant 3; contract = user-space §4/§5/§6/§7/§8)
 
-> 契约依据：user-space §5.1（原子写）、§5.3（manifest 提交点）、§5.5（幂等序列化）、§6.1/§6.2（UID/权限）、§7.3（磁盘满/权限错误）、§8（重建幂等）。测试用**临时目录注入**（§2.1），不碰真实 `/srv/erix/users`。
+> Contract basis: user-space §5.1 (atomic write), §5.3 (manifest commit point), §5.5 (idempotent serialization), §6.1/§6.2 (UID/permissions), §7.3 (disk full / permission errors), §8 (rebuild idempotency). Tests use **temp-directory injection** (§2.1), never touching the real `/srv/erix/users`.
 
-| 用例 | 动作 | 期望 | 判定 |
+| Case | Action | Expected | Pass criteria |
 |---|---|---|---|
-| M1 原子写（半截不可见） | 物化写入过程中（temp 阶段）并发读目标文件 | 读者读到**旧完整文件**或**新完整文件**，绝无半截/空文件（同目录 tmp+rename，user-space §5.1） | 多次并发读，sha256 恒等于旧或新，无中间态 |
-| M2 跨文件一致性（manifest 提交点） | 一批物化同时改 `ports.json`+`manifest.json`，读方在两次 rename 之间读 | 读方检测到 sha256 不匹配 → 重读收敛到同一 generation（user-space §5.3） | 最终读到的 `ports.json.generation == manifest.generation` |
-| M3 manifest generation 单调 + 内容不变不递增 | 重复物化同一 DB 快照 | generation 不变、文件字节级相同（user-space §5.5/§8.2） | 两次输出 sha256 相等 |
-| M4 权限/属主 | 物化后 `stat` | 平台文件 root:root `0644`/`0444`（manifest `0444`）；工作区目录 `erix`(1000) `0770`（user-space §6.2，**无 setgid**；代码传 `2770` 但落盘 `0770`，成因与「为什么不是缺陷」见该节「为什么是 `0770` 而不是 `2770`」，issue #273） | 逐项匹配 |
-| M5 容器重建后重物化幂等 | 触发全量重物化（user-space §8.1） | 内容无变化 → 不重写、generation 不变（§8.2） | 文件 mtime 不变 + sha256 不变 |
-| M6 磁盘满（ENOSPC） | 对 temp 写入注入 ENOSPC | 不写半截、保留上一版、标记 `failed` + code=`disk_full` + 告警状态落库（user-space §7.3） | 上一版文件完好 + 失败状态可查 |
-| M7 权限错误（EACCES/EPERM） | 目录属主改错 / mount 只读 | 立即告警 code=`permission_denied`，低频对账重试，不高频盲重试（user-space §7.3） | 告警状态可查 |
-| M8 路径被篡改（symlink） | 把 `.erix` 目录换成 symlink | 拒写 + 告警 `materialize_path_tampered`（user-space §6.3/§7.3） | 不 follow、不写、告警 |
-| M9 读方经 manifest（硬规则） | worker/agentd 裸读 vs 校验后读 | 裸读被禁止（user-space §5.4），实现必须「先 manifest → 校验 sha256 → 再用」 | 代码审查断言（无裸读路径） |
+| M1 atomic write (no half-written file visible) | concurrently read the target file during materialization (the temp phase) | the reader sees either the **old complete file** or the **new complete file**, never a half-written/empty file (same-directory tmp+rename, user-space §5.1) | many concurrent reads, sha256 always equals the old or the new, no intermediate state |
+| M2 cross-file consistency (manifest commit point) | one materialization batch changes `ports.json`+`manifest.json` at once, and the reader reads between the two renames | the reader detects a sha256 mismatch → re-reads and converges to the same generation (user-space §5.3) | the finally-read `ports.json.generation == manifest.generation` |
+| M3 manifest generation is monotonic + does not increment when content is unchanged | re-materialize the same DB snapshot | generation unchanged, files byte-for-byte identical (user-space §5.5/§8.2) | the two outputs' sha256 are equal |
+| M4 permissions/owner | `stat` after materialization | platform files root:root `0644`/`0444` (manifest `0444`); workspace directory `erix`(1000) `0770` (user-space §6.2, **no setgid**; the code passes `2770` but it lands on disk as `0770` — for the cause and 「为什么不是缺陷」 (why it is not a defect), see that section's 「为什么是 `0770` 而不是 `2770`」 (why `0770` rather than `2770`), issue #273) | match item by item |
+| M5 re-materialization is idempotent after container rebuild | trigger a full re-materialization (user-space §8.1) | no content change → no rewrite, generation unchanged (§8.2) | file mtime unchanged + sha256 unchanged |
+| M6 disk full (ENOSPC) | inject ENOSPC into the temp write | does not write a half file, keeps the previous version, marks `failed` + code=`disk_full` + writes the alert state to the database (user-space §7.3) | the previous version's file is intact + the failure state is queryable |
+| M7 permission error (EACCES/EPERM) | the directory owner is set wrong / mount is read-only | alert immediately with code=`permission_denied`, retry via low-frequency reconciliation, no high-frequency blind retries (user-space §7.3) | the alert state is queryable |
+| M8 path tampered (symlink) | replace the `.erix` directory with a symlink | refuse to write + alert `materialize_path_tampered` (user-space §6.3/§7.3) | does not follow, does not write, alerts |
+| M9 the reader goes through the manifest (hard rule) | worker/agentd raw read vs verified read | raw reads are forbidden (user-space §5.4); the implementation must "manifest first → verify sha256 → then use" | code-review assertion (no raw-read path) |
 
-> M6/M7/M8 的「告警状态」：告警**通知通道**是 P2+ 延后事项（user-space §7.3），但 `failed` + code 是 materializer 落库事实，P1 即可查。断言「状态落库」，不要求「收到邮件/IM」。
+> M6/M7/M8's "alert state": the alert **notification channel** is a P2+ deferred item (user-space §7.3), but `failed` + code are facts the materializer writes to the database, queryable already in P1. Assert "the state is persisted to the database"; do not require "an email/IM was received".
 
-### 3.4 崩溃恢复 / 幂等（守不变式 3；契约 = runner §6/§7/§9 + schema.sql + model §2.8）
+### 3.4 Crash recovery / idempotency (guards invariant 3; contract = runner §6/§7/§9 + schema.sql + model §2.8)
 
-> 契约依据：runner §6.4/§6.5（崩溃路径）、§7.3/§7.5/§7.6（事件幂等/spool/run_end）、~~§9.5（revision CAS）~~（随 #640 退役）；schema.sql §5（`run_events.client_event_id` 唯一）、§8（`run_queue` 租约字段）；~~§5（快照表单行，表名见冻结 baseline）~~（已由迁移 `0041` 撤，issue #640 ⇒ 恢复面只剩 `transcript_rounds` + `transcript_recovery_rows`）；model §2.8（方案 B 恢复流程）。
+> Contract basis: runner §6.4/§6.5 (crash paths), §7.3/§7.5/§7.6 (event idempotency / spool / run_end), ~~§9.5 (revision CAS)~~ — retired (issue #640); schema.sql §5 (`run_events.client_event_id` unique), §8 (`run_queue` lease fields); ~~§5 (snapshot table single row, table name see the frozen baseline)~~ (removed by migration `0041`, issue #640 ⇒ the recovery surface is only `transcript_rounds` + `transcript_recovery_rows`); model §2.8 (Plan B recovery flow).
 
-| 用例 | 动作 | 期望 | 判定 |
+| Case | Action | Expected | Pass criteria |
 |---|---|---|---|
-| R1 kill agentd | `docker kill fde-alice`（agentd=容器主进程） | Docker `unless-stopped` 拉起；心跳 3 次丢失（45s）→ 租约 90s 到期 → re-claim（`resume:true`）→ ~~从 checkpoint 续跑~~ **从账本续跑**（`transcript_rounds` + 恢复行；快照那条路随 #640 没了）（runner §6.4） | run 未终态前被同 run_id re-claim；`run_queue.attempts` +1；`resume=true` |
-| R2 kill worker | 仅 kill worker 进程（agentd 存活） | agentd `release`（`worker_crashed`）→ 立即 re-claim（`attempts++`、`resume:true`）（runner §6.4） | 同上，但 release 由 agentd 发起 |
-| R3 容器重启（整容器） | `docker restart fde-alice` | 新 agentd 扫描 spool → 重传未 ack → re-claim 续跑（runner §7.5/§6.4） | spool 不丢（在 HOME bind mount 持久卷）+ 事件不重不漏 |
-| R4 重复 batch（同 `client_event_id`） | 重发同一 U3 批次 | `INSERT ... ON CONFLICT (run_id, client_event_id) DO NOTHING`，响应 `stored < 请求条数`、`200`，不产生重复事件（schema.sql §5 + portal §9.4） | `run_events` 中该 `client_event_id` 恰一条 |
-| R5 乱序 batch | 乱序重发 attempt N 与 N+1 的批次 | 逐事件幂等去重；`seq` 按到达顺序分配、**单调递增**（#502 起**允许跳号**：stream 档不占号 + 重复投递烧号）；run 内逻辑顺序由 `client_event_id` 的 `(attempt,计数)` 编码（runner §7.3） | 无重复行 + `seq` 单调递增（**不要求连续**） |
-| ~~R6 checkpoint 旧 revision 被拒（CAS）~~ | **已退役（#640）**：U8/U9 端点已删 ⇒ 打过去 `404 not_found`（回归断言在 `portal/test/http-runstate.test.js`） | ~~`409 checkpoint_stale`~~ | — |
-| R7 lease 过期回收 + `claim_token` fencing | 让租约过期（不续租）→ 另一 agentd re-claim → 旧 agentd 写 | reaper 回收租约；旧 `claim_token` 任何写 → `409 lease_lost` / 心跳 `lease_lost`（runner §4.2/§6.4） | 旧写被拒、不污染 DB |
-| R8 spool 写满 | 塞满 spool 配额（每 run 256MB / 每容器 1GB ⚠️）且内存队列也满 | 事件不静默丢，run 显式 `spool_full`（retryable）（runner §7.5 + portal §6.4） | run 失败码 = `spool_full` |
-| R9 spool 损坏（撕裂写） | 制造末行不完整 | 扫描截断到最后一个完整换行、丢弃残缺尾行、告警（runner §7.5） | 不崩溃、不重传残缺行、日志告警 |
-| R10 `run_end` 唯一产生方 | 跑完一个 run | `run_end` 事件**仅由 portal 在 U2 终态事务合成**（worker 不经 U3 发 run_end，runner §7.6）；该事件 seq 为该 run 最大 | `run_events` 中该 run 恰一条 `type='run_end'`，且来源为 U2 终态事务 |
-| R11 终态 barrier | 终态后写 U3/run-state | `409 run_terminal`（portal §9.6/§9.13） | 终态不可再写 |
+| R1 kill agentd | `docker kill fde-alice` (agentd = the container's main process) | Docker `unless-stopped` brings it up; heartbeat lost 3 times (45s) → the 90s lease expires → re-claim (`resume:true`) → ~~resume from checkpoint~~ **resume from the ledger** (`transcript_rounds` + recovery rows; the snapshot path is gone with #640) (runner §6.4) | re-claimed under the same run_id before the run reaches a terminal state; `run_queue.attempts` +1; `resume=true` |
+| R2 kill worker | kill only the worker process (agentd stays alive) | agentd `release` (`worker_crashed`) → immediate re-claim (`attempts++`, `resume:true`) (runner §6.4) | same as above, but the release is initiated by agentd |
+| R3 container restart (whole container) | `docker restart fde-alice` | the new agentd scans the spool → retransmits un-acked events → re-claims and resumes (runner §7.5/§6.4) | the spool is not lost (on the HOME bind-mount persistent volume) + events are neither duplicated nor dropped |
+| R4 duplicate batch (same `client_event_id`) | resend the same U3 batch | `INSERT ... ON CONFLICT (run_id, client_event_id) DO NOTHING`, the response is `stored < requested count`, `200`, no duplicate events are produced (schema.sql §5 + portal §9.4) | exactly one row for that `client_event_id` in `run_events` |
+| R5 out-of-order batch | resend the batches for attempt N and N+1 out of order | per-event idempotent dedup; `seq` is assigned in arrival order and is **monotonically increasing** (since #502 **gaps are allowed**: stream-tier records do not consume a number + duplicate deliveries burn numbers); the logical order within a run is encoded by `client_event_id`'s `(attempt,count)` (runner §7.3) | no duplicate rows + `seq` monotonically increasing (**continuity is not required**) |
+| ~~R6 a checkpoint with an old revision is rejected (CAS)~~ | **retired (issue #640)**: the U8/U9 endpoints are deleted ⇒ hitting them returns `404 not_found` (the regression assertion lives in `portal/test/http-runstate.test.js`) | ~~`409 checkpoint_stale`~~ | — |
+| R7 expired-lease reclaim + `claim_token` fencing | let the lease expire (no renewal) → another agentd re-claims → the old agentd writes | the reaper reclaims the lease; any write with the old `claim_token` → `409 lease_lost` / heartbeat `lease_lost` (runner §4.2/§6.4) | the old write is rejected and does not pollute the DB |
+| R8 spool full | fill the spool quota (256MB per run / 1GB per container ⚠️) and also fill the in-memory queue | events are not silently dropped, the run becomes explicitly `spool_full` (retryable) (runner §7.5 + portal §6.4) | the run failure code = `spool_full` |
+| R9 spool corrupted (torn write) | make the last line incomplete | the scan truncates to the last complete newline, discards the incomplete trailing line, and alerts (runner §7.5) | does not crash, does not retransmit the partial line, logs an alert |
+| R10 the sole producer of `run_end` | finish a run | the `run_end` event is **synthesized only by portal in the U2 terminal transaction** (the worker does not send run_end via U3, runner §7.6); that event's seq is the run's maximum | exactly one `type='run_end'` row for the run in `run_events`, and its source is the U2 terminal transaction |
+| R11 terminal barrier | write to U3/run-state after the terminal state | `409 run_terminal` (portal §9.6/§9.13) | no further writes after the terminal state |
 
-### 3.5 路由发布（守不变式 2；契约 = topology §5/§8 + schema.sql `route_outbox`/`route_revisions` + model §2.5）
+### 3.5 Route publication (guards invariant 2; contract = topology §5/§8 + schema.sql `route_outbox`/`route_revisions` + model §2.5)
 
-> 契约依据：topology §8「路由发布预算与收敛机制」（debounce/原子替换/失败保留上一版/reload SLO）、§5（每 allocation 一条 router+service）；schema.sql §9（`route_outbox` 状态机 + `route_revisions` head）；model §2.5。
+> Contract basis: topology §8 「路由发布预算与收敛机制」 (Route publication budget and convergence mechanism) (debounce / atomic replacement / keep the previous version on failure / reload SLO), §5 (one router+service per allocation); schema.sql §9 (`route_outbox` state machine + `route_revisions` head); model §2.5.
 
-| 用例 | 动作 | 期望 | 判定 |
+| Case | Action | Expected | Pass criteria |
 |---|---|---|---|
-| T1 `route_outbox` → Traefik 动态配置端到端 | 写 outbox 行 → reconciler 消费 → 检查 file provider 文件 | 生成 `fde-<name>-<port>` router+service（backend = 容器 IP:port），file provider reload（topology §5/§8） | 配置文件含预期 router/service，且 Traefik 生效（`curl` 经 Traefik 到达假容器） |
-| T2 debounce/批量合并 | 200ms 窗口内连续写多条 outbox | 聚合同批 revision 一次生成整份配置，非逐条 reload（topology §8） | reload 次数 < outbox 条数（日志/计数器断言） |
-| T3 原子替换 + 失败保留上一版 | 生成到临时文件 → schema 校验 → `mv`；注入校验失败 | 失败时保留上一版文件（不回滚到空/半截）；`attempts < max` 退回 `pending` 退避重试（topology §8 / model §2.5） | 失败后旧配置仍生效 + outbox 行回 `pending` |
-| T4 旧 revision 丢弃（latest-wins） | 同 aggregate 晚到旧 revision 行 | `revision < head` 丢弃不发布（schema.sql §9 注释 + model §2.5） | 不产生旧版本路由 |
-| T5 过期 tombstone 丢弃 | 同 aggregate 旧 `op='delete'` tombstone 晚到 | 丢弃（latest-wins） | 已 upsert 的活跃路由不被旧 tombstone 误删 |
-| T6 孤儿 processing 回收 | 制造 `state='processing' AND lease_until < now()` | reaper 回收 `pending`（attempts+1）（schema.sql §9 注释） | 不锁死、恢复可发布 |
-| T7 `active` 触发不重发路由 | forward-auth 放行触发 `allocated→active`（规格 §8.6） | 升级不写 outbox、不重发路由（规格 §8.6「不触发路由重发布」） | 无多余 outbox 行 / 无 reload |
+| T1 `route_outbox` → Traefik dynamic config end-to-end | write an outbox row → the reconciler consumes it → inspect the file provider file | generates a `fde-<name>-<port>` router+service (backend = container IP:port), file provider reload (topology §5/§8) | the config file contains the expected router/service, and Traefik takes effect (`curl` reaches the fake container through Traefik) |
+| T2 debounce / batch coalescing | write multiple outbox rows continuously within a 200ms window | aggregate the same-batch revisions and generate the whole config in one pass, not a per-row reload (topology §8) | reload count < outbox row count (log/counter assertion) |
+| T3 atomic replacement + keep the previous version on failure | generate to a temp file → schema validation → `mv`; inject a validation failure | on failure keep the previous-version file (do not roll back to empty/half-written); `attempts < max` returns to `pending` and retries with backoff (topology §8 / model §2.5) | after failure the old config still takes effect + the outbox row returns to `pending` |
+| T4 stale revision discarded (latest-wins) | a late-arriving old revision row for the same aggregate | `revision < head` is discarded, not published (schema.sql §9 comment + model §2.5) | no stale-version route is produced |
+| T5 stale tombstone discarded | an old `op='delete'` tombstone for the same aggregate arrives late | discarded (latest-wins) | an already-upserted active route is not mistakenly deleted by the stale tombstone |
+| T6 orphan processing reclaim | create `state='processing' AND lease_until < now()` | the reaper reclaims it to `pending` (attempts+1) (schema.sql §9 comment) | does not deadlock, returns to publishable |
+| T7 the `active` trigger does not republish routes | forward-auth allowing triggers `allocated→active` (spec §8.6) | the upgrade does not write outbox and does not republish routes (spec §8.6 「不触发路由重发布」 (does not trigger route republication)) | no extra outbox row / no reload |
 
-### 3.6 API 契约（internal U1–U12；契约 = portal §9 + runner §4/§5 + schema.sql）
+### 3.6 API contract (internal U1–U12; contract = portal §9 + runner §4/§5 + schema.sql)
 
-> **本文不重复定义契约**：U1–U12 的请求/响应/错误码以 portal §9.2–§9.13 为唯一事实来源（runner §4.2 同源）。这里只给「契约测试如何接、每端点必测哪些码」。
+> **This document does not redefine the contract**: the request/response/error codes of U1–U12 take portal §9.2–§9.13 as the single source of truth (runner §4.2 is the same source). What this gives is only "how to hook up the contract tests, and which codes each endpoint must test".
 
-#### 3.6.1 错误码统一（400 vs 422 结论）
+#### 3.6.1 Error-code unification (the 400 vs 422 conclusion)
 
-internal 通道与公开端点的 `validation_failed` **统一为 `400`**（portal §9.13 末「✅ 已统一」+ §1.2）。契约测试必须显式断言：
+The `validation_failed` of the internal channel and the public endpoints is **unified to `400`** (end of portal §9.13 「✅ 已统一」 (already unified) + §1.2). The contract tests must explicitly assert:
 
-| 断言 | 期望 |
+| Assertion | Expected |
 |---|---|
-| 载荷非法 → | `400 validation_failed`（**绝不 422**） |
-| 越权资源 → | `403 run_ownership_mismatch` 或 `404`（不泄露存在性，portal §1.2/§9.13） |
-| token 错/吊销 → | `401 token_invalid` / `401 token_revoked` |
-| 租约失配 → | `409 lease_lost` |
-| 终态写 → | `409 run_terminal`（幂等命中视成功，portal §9.13） |
-| ~~checkpoint 旧 revision → `409 checkpoint_stale`~~ | **已退役（#640）**：`checkpoint_stale` 不再由本站任何路径产出（表与端点都没了）；旧 agentd 打过来是 `404 not_found` |
-| 5xx/网络 → | 无限指数退避重试（agentd 侧，portal §9.13/§4.5） |
+| invalid payload → | `400 validation_failed` (**never 422**) |
+| resource not owned → | `403 run_ownership_mismatch` or `404` (does not leak existence, portal §1.2/§9.13) |
+| token wrong/revoked → | `401 token_invalid` / `401 token_revoked` |
+| lease mismatch → | `409 lease_lost` |
+| write after terminal state → | `409 run_terminal` (an idempotent hit counts as success, portal §9.13) |
+| ~~checkpoint with an old revision → `409 checkpoint_stale`~~ | **retired (#640)**: `checkpoint_stale` is no longer produced by any path on this site (both the table and the endpoint are gone); an old agentd hitting it gets `404 not_found` |
+| 5xx / network → | unbounded exponential-backoff retry (on the agentd side, portal §9.13/§4.5) |
 
-#### 3.6.2 U1–U12 契约测试矩阵（必测最小集）
+#### 3.6.2 U1–U12 contract-test matrix (minimum must-test set)
 
-> 以 portal §9 各端点「错误」表为准；下表是**每端点至少覆盖的幂等/错误分支**，实现时逐条落成 `node --test` 用例（打真实 HTTP 或 in-process stub，见 §2.1/§2.2）。
+> Take the 「错误」 (Errors) table of each endpoint in portal §9 as authoritative; the table below is the **minimum set of idempotency/error branches each endpoint must cover**, implemented one row at a time as `node --test` cases (against real HTTP or an in-process stub, see §2.1/§2.2).
 
-| 端点 | 必测幂等/错误分支 |
+| Endpoint | Must-test idempotency / error branches |
 |---|---|
-| U1 claim | `400`（capacity/hold_ms 越界）、`200`/`204`（长轮询）、re-claim 条件（lease 过期/attempts<max/user_id 路由，portal §9.3） |
-| U2 state | 合法转换表逐行 + `409 invalid_transition` + 重复终态同载荷 `200`（`idempotent:true`）/不同载荷 `409 run_terminal`（portal §9.6） |
-| U3 events | 空批次 `200 {stored:0,seq_first:null,seq_last:null}`、重复批次 `stored<条数`、`400`（超限/非对象 payload/格式非法）、终态 `409 run_terminal`（portal §9.4） |
-| U4 heartbeat | 逐 run 续租 `renewed` / `lease_lost`（reason 取值）、吊销经 `401 token_revoked`（非 200 `revoked:true`，审计 #34 F-C）、`stop_run_ids` 兑底（portal §9.5） |
-| U5 transcript | 同 round 同 body `200 {inserted:false}` / 不同 body `409 round_conflict` / 不同 dedupKey `409 round_conflict`（portal §9.7） |
-| U6/U7 load/recall | 分页 `next_cursor`（U6 run 作用域 = round 号；S1 session 作用域 = 不透明串 `<round>:<append_seq>`，portal §9.8b）、U7 `501 not_implemented` 降级（P1 可 501，portal §9.7）。⚠ 旧文列的 `400 response_too_large` **不存在**（`grep -rn response_too_large portal/src` 零命中；读侧无体积闸，见 portal §9.7 更正） |
-| ~~U8/U9 checkpoint~~ | **已退役（#640）**：四个 `/checkpoint*` 端点带有效内部认证打过去必须 `404 not_found`（**不是 500/405**），判据在 `portal/test/http-runstate.test.js`；表由迁移 `0041` 撤，真库用例在 `portal/test/migrate-fresh-db.test.js` |
-| U10/U11 approvals | 重复创建返回原单 `200`、`409 approval_expired` 迟到决定、U11 轮询（portal §9.10） |
-| U12 release | `requeued`/`failed_max_attempts`/`cancelled` 三分支 + 重复 release 幂等 + `409 lease_lost`（portal §9.11） |
+| U1 claim | `400` (capacity/hold_ms out of range), `200`/`204` (long polling), re-claim conditions (lease expired / attempts<max / user_id routing, portal §9.3) |
+| U2 state | the legal-transition table row by row + `409 invalid_transition` + a repeated terminal state with the same payload `200` (`idempotent:true`) / a different payload `409 run_terminal` (portal §9.6) |
+| U3 events | an empty batch `200 {stored:0,seq_first:null,seq_last:null}`, a duplicate batch `stored < requested count`, `400` (over the limit / non-object payload / malformed format), terminal state `409 run_terminal` (portal §9.4) |
+| U4 heartbeat | per-run lease renewal `renewed` / `lease_lost` (the reason value), revocation via `401 token_revoked` (not 200 `revoked:true`, audit #34 F-C), `stop_run_ids` fallback (portal §9.5) |
+| U5 transcript | same round same body `200 {inserted:false}` / different body `409 round_conflict` / different dedupKey `409 round_conflict` (portal §9.7) |
+| U6/U7 load/recall | pagination `next_cursor` (the U6 run scope = the round number; the S1 session scope = an opaque string `<round>:<append_seq>`, portal §9.8b), the U7 `501 not_implemented` degradation (P1 may return 501, portal §9.7). ⚠ the `400 response_too_large` listed in older text **does not exist** (`grep -rn response_too_large portal/src` has zero hits; there is no size gate on the read side, see the portal §9.7 correction) |
+| ~~U8/U9 checkpoint~~ | **retired (#640)**: the four `/checkpoint*` endpoints, hit with valid internal authentication, must return `404 not_found` (**not 500/405**); the criterion is in `portal/test/http-runstate.test.js`; the table was removed by migration `0041`, and the real-DB case is in `portal/test/migrate-fresh-db.test.js` |
+| U10/U11 approvals | a duplicate creation returns the original ticket `200`, `409 approval_expired` for a late decision, U11 polling (portal §9.10) |
+| U12 release | the `requeued`/`failed_max_attempts`/`cancelled` three branches + duplicate-release idempotency + `409 lease_lost` (portal §9.11) |
 
-#### 3.6.3 与 `erix-agent` 的 `contract-tests` 接入方式
+#### 3.6.3 Integration with `erix-agent`'s `contract-tests`
 
-> 契约锚点：runner §1.3「契约测试 | `erix-agent/contract-tests` | `package.json:23-27` exports；`test/contract/index.js` 导出 `transcriptStoreContract` / `modelConfigProviderContract`」。**该包只导出 `.` / `./tools` / `./contract-tests`**，深路径导入会被 `ERR_PACKAGE_PATH_NOT_EXPORTED` 拒绝。
+> Contract anchor: runner §1.3 "contract tests | `erix-agent/contract-tests` | `package.json:23-27` exports; `test/contract/index.js` exports `transcriptStoreContract` / `modelConfigProviderContract`". **This package only exports `.` / `./tools` / `./contract-tests`**, and a deep-path import is rejected with `ERR_PACKAGE_PATH_NOT_EXPORTED`.
 
-接入步骤（**本文此前的「当前 `erix-agent` 尚未安装」已过期**，261128 现验：根 `package.json` 与 `runner/package.json` 均 pin `erix-agent` `0.34.0`（同日升号 #895，本文写作时是 0.33.0），且已有三个契约套件在跑 ⇒ §5 表第 4 行同步更正；下面的命令保留为「升级后重验导出面」的可复现配方）：
+Integration steps (**the earlier "current `erix-agent` is not yet installed" in this document is stale**; verified on 261128: both the root `package.json` and `runner/package.json` pin `erix-agent` `0.34.0` (bumped the same day, #895; it was 0.33.0 when this was written), and three contract suites are already running ⇒ row 4 of the §5 table is corrected in sync; the commands below are kept as a reproducible recipe for "re-verifying the export surface after an upgrade"):
 
 ```bash
-# 1) 安装并 pin（**版本 pin 以 `package.json` / `runner/package.json` 的 `erix-agent` 字段现读为准**，本文不写死版本号；规格 §14/§13.2）
+# 1) install and pin (**the version pin defers to reading the `erix-agent` field of `package.json` / `runner/package.json` now**; this document does not hardcode a version number; spec §14/§13.2)
 ERIX_AGENT_VERSION="$(node -p "require('./package.json').dependencies['erix-agent']")"
 npm install "erix-agent@$ERIX_AGENT_VERSION"
 
-# 2) 验证导出面（只允许这三个入口）
+# 2) verify the export surface (only these three entrypoints are allowed)
 node --input-type=module -e \
   "import('erix-agent/contract-tests').then(m => { console.log(Object.keys(m).sort().join(',')); })"
-# 期望输出包含：transcriptStoreContract,modelConfigProviderContract（261128 现读 **0.34.0**：该子路径共导出 12 个契约，两个名字都在内 ⇒ 期望成立；0.33.0 同测亦为 12 个、名单一字未变；`erix-agent/tools/jail` 仍报 `ERR_PACKAGE_PATH_NOT_EXPORTED`）
+# the expected output contains: transcriptStoreContract,modelConfigProviderContract (read now on 261128 at **0.34.0**: this subpath exports 12 contracts in total, both names are among them ⇒ the expectation holds; 0.33.0 measured the same way is also 12 and the list is unchanged word for word; `erix-agent/tools/jail` still reports `ERR_PACKAGE_PATH_NOT_EXPORTED`)
 
-# 3) 深路径导入必须被拒（负向断言）
+# 3) a deep-path import must be rejected (negative assertion)
 node --input-type=module -e \
   "import('erix-agent/tools/jail').then(() => process.exit(1), e => { console.log(e.code); process.exit(e.code === 'ERR_PACKAGE_PATH_NOT_EXPORTED' ? 0 : 1); })"
-# 期望输出：ERR_PACKAGE_PATH_NOT_EXPORTED（退出码 0）
+# expected output: ERR_PACKAGE_PATH_NOT_EXPORTED (exit code 0)
 ```
 
-接入落点（**逐条标「已接入 / 未接入」，判据是仓内现读的导入点，不是本文的意愿**）：
+Integration landing points (**mark each item "integrated / not integrated", the criterion is the import points read from within the repo, not the intent of this document**):
 
-- **store adapter 契约测试**（✅ **已接入**：`runner/test/store-contract.test.js`、`portal/test/transcript-store.test.js` 均 `import { transcriptStoreContract } from 'erix-agent/contract-tests'`）：用 `transcriptStoreContract` 跑**本平台的 HTTP store adapter**（实现 `TranscriptStore` 现役方法，映射到 portal internal U5–U7 与 run-state 端点；**U8/U9（run snapshot）已随 #640 退役**，runner §9.1）。跑法：起 in-process stub 实现这些端点（§2.1 fake），adapter 指向 stub，contract 测试逐方法断言。**这验证的是「我们的 adapter 满足上游 store 接口语义」，不是验证 portal 业务逻辑**。
-- **config provider 契约测试**（❌ **未接入 ⇒ 真缺口**：`grep -rnw modelConfigProviderContract` 在 `portal/`、`runner/`、`test/` 的全部 `*.js`/`*.mjs`/`*.ts`/`*.vue` 里 **0 命中**，只在本文与 [`design/runner-integration.md`](design/runner-integration.md) §1.3 的表里被点名（文档里的条数会随本文自身改动而变，别抄数字，判据就是上面那条 `grep -rnw`）⇒ 那些位置写的是**期望**而非现状；⚠ 引擎侧**确有**该导出，261128 现读 0.34.0 的 `erix-agent/contract-tests` 导出面含 `modelConfigProviderContract`（该子路径 12 个契约，0.33.0→0.34.0 名单一字未变） ⇒ 缺的是**本站没有跑它**，不是上游没有）。要补的内容：用 `modelConfigProviderContract` 跑**本平台物化的 `config.json`**（顶层键 `slots` + 占位 key + `endpoint=https://llm.<base>/v1` + `default/audit/fold` 三 slot，user-space §4.3.2）经 `createJsonFileModelConfigProvider` 解析的结果——断言三个 slot 可解析、占位 key 可读（真实 key 由 Traefik 注入，容器内零凭据，runner §11.1）。本站**已在用**那个 provider（`runner/worker.js` 导 `createJsonFileModelConfigProvider`），只是没跑上游契约套件 ⇒ 缺口是「装配没被上游语义钉住」，不是「功能没做」。
-- **其它已接入的套件**（本文此前未登记）：`runner/test/file-tools-contract.test.js` 跑 `fileToolsContract`（issue #228）、`runner/test/tool-result-envelope-contract.test.js` 跑 `toolResultEnvelopeContract` ⇒ 判据是这两个文件的 `import ... from 'erix-agent/contract-tests'`。反面一例：`engineApiContract` 已不再被本站接入（`portal/src/display-projection.js` 之后，见 `portal/test/engine-upgrade-299.test.js` 的注记）。
-- **CI 接入**：规格 §13.2-6「`erix-agent/contract-tests` 应接入 CI（长期运行的宿主必需）」——落点为 `npm test` 的一个子集（`contract-tests` 目录），随全绿门槛执行。✅ 已成立：上面点名的三个套件都在 `node --test` 的根发现面内（`runner/test/*.js` 与 `portal/test/*.js`），随 `npm test` 跑（`ci.yml` 步骤 ②）。
+- **store adapter contract test** (✅ **integrated**: `runner/test/store-contract.test.js` and `portal/test/transcript-store.test.js` both `import { transcriptStoreContract } from 'erix-agent/contract-tests'`): use `transcriptStoreContract` to run **this platform's HTTP store adapter** (implementing the current methods of `TranscriptStore`, mapped to portal internal U5–U7 and the run-state endpoints; **U8/U9 (run snapshot) was retired with #640**, runner §9.1). How to run: start an in-process stub implementing these endpoints (§2.1 fake), point the adapter at the stub, and have the contract test assert method by method. **This verifies that "our adapter satisfies the upstream store interface semantics", not the portal's business logic**.
+- **config provider contract test** (❌ **not integrated ⇒ a real gap**: `grep -rnw modelConfigProviderContract` has **0 hits** across all `*.js`/`*.mjs`/`*.ts`/`*.vue` files in `portal/`, `runner/`, `test/`; it is named only in this document and in the table of [`design/runner-integration.md`](design/runner-integration.md) §1.3 (the number of mentions in a document changes as this document itself is edited, so do not copy the number — the criterion is that `grep -rnw` above) ⇒ what those places state is an **expectation**, not the current state; ⚠ the engine side **does have** this export, on 261128 the `erix-agent/contract-tests` export surface read at 0.34.0 contains `modelConfigProviderContract` (this subpath has 12 contracts, the list is unchanged word for word from 0.33.0→0.34.0) ⇒ what is missing is **this site not running it**, not the upstream lacking it). What to fill in: use `modelConfigProviderContract` to run the result of parsing **this platform's materialized `config.json`** (top-level key `slots` + placeholder key + `endpoint=https://llm.<base>/v1` + the `default/audit/fold` three slots, user-space §4.3.2) through `createJsonFileModelConfigProvider` — assert that the three slots parse, the placeholder key is readable (the real key is injected by Traefik, zero credentials inside the container, runner §11.1). This site **already uses** that provider (`runner/worker.js` imports `createJsonFileModelConfigProvider`); it just has not run the upstream contract suite ⇒ the gap is "the assembly is not pinned by the upstream semantics", not "the feature is not done".
+- **other already-integrated suites** (not registered in this document before): `runner/test/file-tools-contract.test.js` runs `fileToolsContract` (issue #228), and `runner/test/tool-result-envelope-contract.test.js` runs `toolResultEnvelopeContract` ⇒ the criterion is the `import ... from 'erix-agent/contract-tests'` in these two files. A counterexample: `engineApiContract` is no longer integrated by this site (after `portal/src/display-projection.js`, see the note in `portal/test/engine-upgrade-299.test.js`).
+- **CI integration**: spec §13.2-6 "`erix-agent/contract-tests` should be integrated into CI (required for a long-running host)" — the landing point is a subset of `npm test` (the `contract-tests` directory), executed together with the all-green gate. ✅ already satisfied: the three suites named above are all within `node --test`'s root discovery surface (`runner/test/*.js` and `portal/test/*.js`), run with `npm test` (`ci.yml` step ②).
 
-### 3.7 浏览器验证流程（playwright MCP → 截图 → vision MCP；守不变式 2，P1 验收主链路）
+### 3.7 Browser verification flow (playwright MCP → screenshot → vision MCP; guards invariant 2, the P1 acceptance main path)
 
-> 全局 §2.2/§2.3：Playwright MCP 截图 → vision MCP 读图确认。工具名带 `playwright_` / `vision_` 前缀；截图落盘 `/docker/playwright-mcp/`（默认实例，宿主路径）。SSE `Last-Event-ID` 断线续传的验收步骤见 §3.7.2。
+> Global §2.2/§2.3: Playwright MCP screenshot → vision MCP reads the image to confirm. Tool names carry the `playwright_` / `vision_` prefixes; screenshots land in `/docker/playwright-mcp/` (the default instance, a host path). The acceptance steps for SSE `Last-Event-ID` disconnect resumption are in §3.7.2.
 
-#### 3.7.1 标准浏览器验证三步
+#### 3.7.1 The standard three-step browser verification
 
 ```text
-① navigate：playwright_browser_navigate { url: "http://station.localhost:8090"（dev）或 https://station.<base> }
-② snapshot/交互：browser_snapshot 确认元素 → browser_click/browser_type/browser_fill_form 走流程
-③ 截图 + 读图：browser_take_screenshot { filename: "p1-login.png" }
-   → vision_playwright_screenshot { path: "/home/node/.playwright-mcp/p1-login.png", question: "页面是否显示登录表单？" }
-   （或直接读宿主路径 /docker/playwright-mcp/p1-login.png：vision_analyze_image）
+① navigate: playwright_browser_navigate { url: "http://station.localhost:8090" (dev) or https://station.<base> }
+② snapshot / interaction: browser_snapshot to confirm elements → browser_click/browser_type/browser_fill_form to walk the flow
+③ screenshot + read the image: browser_take_screenshot { filename: "p1-login.png" }
+   → vision_playwright_screenshot { path: "/home/node/.playwright-mcp/p1-login.png", question: "Does the page show the login form?" }
+   (or read the host path directly /docker/playwright-mcp/p1-login.png: vision_analyze_image)
 ```
 
-判定标准：vision 返回确认「预期 UI 元素/文案/状态出现」；console 无致命错误（`browser_console_messages` 过滤 `error`）；关键请求成功（`browser_network_requests` 过滤 5xx）。
+Pass criteria: vision returns confirmation that "the expected UI elements/copy/state appear"; the console has no fatal errors (`browser_console_messages` filtered by `error`); the key requests succeed (`browser_network_requests` filtered by 5xx).
 
-**P1 验收主链路（对应规格 §15 P1 行）**，每步一个截图 + 一个 vision 确认：
+**The P1 acceptance main path (corresponding to the §15 P1 row of the spec)**, one screenshot + one vision confirmation per step:
 
-| 步骤 | 断言（vision 读图确认） |
+| Step | Assertion (vision reads the image to confirm) |
 |---|---|
-| 登录（本地账号 + TOTP） | 登录表单 → 两步 → 进入项目列表 |
-| 建项目 | 表单 → 项目卡片出现（含分配的端口/URL，取自 `PortAllocation.url`，前端不拼接） |
-| 对话 | 发送消息 → SSE 逐字/工具卡片动画（`assistant_delta` → `tool_use`/`tool_result` 卡片） |
-| 停止 | stop 后 run 收敛 `termination.reason="aborted"`，UI 显示已停止 |
+| Login (local account + TOTP) | login form → two steps → enter the project list |
+| Create a project | form → a project card appears (including the allocated port/URL, taken from `PortAllocation.url`, the frontend does not concatenate) |
+| Conversation | send a message → SSE word-by-word / tool-card animation (`assistant_delta` → `tool_use`/`tool_result` cards) |
+| Stop | after stop the run converges to `termination.reason="aborted"`, the UI shows it as stopped |
 
-#### 3.7.2 SSE `Last-Event-ID` 断线续传验收步骤
+#### 3.7.2 SSE `Last-Event-ID` disconnect-resumption acceptance steps
 
-> 契约：portal §5.2（`id` 字段恒等于 `seq`；重连带 `Last-Event-ID` 补发大于该 seq 的事件；无 `Last-Event-ID` 首连不补发）。分两层验收：
+> Contract: portal §5.2 (the `id` field is always equal to `seq`; on reconnect, carry `Last-Event-ID` to re-emit the events with a seq greater than it; with no `Last-Event-ID`, the first connection does not re-emit). Acceptance is split into two layers:
 
-**API 层（curl，快、可脚本化）**：
+**API layer (curl, fast, scriptable)**:
 
-> cookie 名称随 `COOKIE_PROFILE`（env §10 / portal §2.5）切换：`prod` → `__Host-fde_session`（`Secure`），`dev-http` → `fde_session_dev`（`Secure=false`）。下列命令以 `prod` 为例，开发期 http 联调换成 `fde_session_dev` 并把协议改 http。
+> The cookie name switches with `COOKIE_PROFILE` (env §10 / portal §2.5): `prod` → `__Host-fde_session` (`Secure`), `dev-http` → `fde_session_dev` (`Secure=false`). The commands below use `prod` as the example; during development-period http joint-debugging, switch to `fde_session_dev` and change the protocol to http.
 
 ```bash
-# 1) 开 SSE，记录事件 seq（用 curl -N 抓前几条）
+# 1) open SSE, record the event seq (use curl -N to grab the first few lines)
 curl -sN -H 'Cookie: __Host-fde_session=<token>' \
   'https://station.<base>/api/sessions/<sid>/events' | head -5
-# 期望：data 行含 seq 递增、id: <seq>
+# expected: the data lines contain increasing seq, id: <seq>
 
-# 2) 断线后带 Last-Event-ID 重连，验证补发
+# 2) after disconnect, reconnect with Last-Event-ID and verify the re-emission
 curl -sN -H 'Last-Event-ID: 128' -H 'Cookie: ...' \
   'https://station.<base>/api/sessions/<sid>/events'
-# 期望：先补发 seq>128 的全部历史事件，再切实时流（portal §5.2 第 2 步）
+# expected: first re-emit all historical events with seq>128, then switch to the live stream (portal §5.2 第 2 步)
 
-# 3) 边界：Last-Event-ID > last_seq → 404；小于归档保留 → 410 replay_unavailable（当前不触发，见 portal §5.2 注）
+# 3) boundary: Last-Event-ID > last_seq → 404; less than the archive retention → 410 replay_unavailable (currently not triggered, see portal §5.2 注)
 curl -s -o /dev/null -w '%{http_code}' -H 'Last-Event-ID: 999999999' .../events
-# 期望：404
+# expected: 404
 ```
 
-**浏览器层（playwright + vision，模拟 EventSource 自动重连）**：
+**Browser layer (playwright + vision, simulating EventSource auto-reconnect)**:
 
 ```text
-① playwright 打开对话页，用 browser_evaluate 创建一个 EventSource('/api/sessions/<sid>/events')，
-   收集收到的 seq 到 window.__seqs
-② 用 browser_evaluate 断开 EventSource（close()），等 1s 后重建（EventSource 自动带 Last-Event-ID）
-③ browser_evaluate 返回 window.__seqs，断言：无重复、**重建后不丢已确认的 seq**（重连后收到的 seq
-   均 > 断开前的最大值）。⚠ **不得断言「无跳号 / seq 连续」**——#502 起跳号合法（stream 档不占号 +
-   重复投递烧号），拿连续当判据就是一条假红（口径见 `docs/data/model.md` §1.12 与 portal.md §5.1）。
-④ 截图 + vision 确认「对话气泡完整、无缺段」
+① playwright opens the conversation page, using browser_evaluate to create an EventSource('/api/sessions/<sid>/events'),
+   collect the received seq into window.__seqs
+② use browser_evaluate to disconnect the EventSource (close()), wait 1s then rebuild (EventSource automatically carries Last-Event-ID)
+③ browser_evaluate returns window.__seqs, assert: no duplicates, **after the rebuild no already-confirmed seq is lost** (the seq received after reconnect
+   are all > the maximum before disconnect). ⚠ **you must not assert "no gaps / seq is continuous"** — since #502 gaps are legal (the stream tier does not consume a number +
+   duplicate deliveries burn a number), taking continuity as the criterion is a false red (for the wording see `docs/data/model.md` §1.12 and portal.md §5.1).
+④ screenshot + vision confirms "the conversation bubbles are complete, with no missing segments"
 ```
 
-判定：`seq` **单调递增且 `UNIQUE(session_id, seq)` 兜底**（**不要求无空洞**，跳号不是丢事件）、补发不漏
-（重连后从断点之后继续，且不漏已落库的事件）、无重复。**客户端不得拿跳号当重连触发条件**（portal.md §5.1
-的 #25 裁决；#502 之后更是硬事实：否则每次含流式输出的 run 都会误判为丢事件→重连风暴）。
+Pass criteria: `seq` is **monotonically increasing with `UNIQUE(session_id, seq)` as the backstop** (**continuity without holes is not required**, a gap is not a lost event), the re-emission loses nothing
+(after reconnect it continues from after the break point, and does not drop events already persisted to the DB), no duplicates. **The client must not use gaps as the reconnect trigger** (the
+#25 ruling in portal.md §5.1; after #502 it is an even harder fact: otherwise every run with streaming output would be misjudged as losing events → a reconnect storm).
 
 ---
 
-### 3.8 容器进程模型 smoke test（守不变式 1；契约 = deploy §6.2 + runner §2.4/§11.3）
+### 3.8 Container process-model smoke test (guards invariant 1; contract = deploy §6.2 + runner §2.4/§11.3)
 
-> 对应 B7（agentd 跨 UID 杀 worker 需 `CAP_KILL`）与 B12（单一 init，不双重 init）。真机栈（起一个 FDE 容器）后跑；本机可用假 FDE 镜像（含 `station-agentd` 二进制）先验。
+> Corresponds to B7 (agentd killing a worker across UID requires `CAP_KILL`) and B12 (a single init, not double init). Run after the real-machine stack (bring up one FDE container); locally a fake FDE image (containing the `station-agentd` binary) can pre-verify.
 
-| 用例 | 命令（真机 FDE 容器 `fde-alice`） | 期望 | 判定 |
+| Case | Command (real-machine FDE container `fde-alice`) | Expected | Pass criteria |
 |---|---|---|---|
-| S1 单一 init | `docker inspect fde-alice --format '{{.HostConfig.Init}} {{.Path}}'` | `Init=true` 且 `Path` 为 `station-agentd`（**非** `tini`） | 无双重 init（deploy §6.2/§1） |
-| S2 僵尸回收 | 容器内起一个后台进程并退出后：`docker exec fde-alice ps -ef` | 无 `<defunct>` / `Z` 状态残留 | tini reap（deploy §6.2 note） |
-| S3 跨 UID kill（B7） | 领一个 run，agentd（UID 1001）在 stop/lease_lost 时对 worker（UID 1002）发 `SIGTERM`→`SIGKILL`；`docker exec fde-alice ps -o uid,pid,cmd` 确认 worker 已退出 | worker 进程被终止、退出码合理、无 `EPERM` 日志 | agentd 持 `CAP_KILL` + `PR_SET_KEEPCAPS` 生效（deploy §6.2 note；失败即 `EPERM` 需改同 UID/supervisor 模型） |
+| S1 single init | `docker inspect fde-alice --format '{{.HostConfig.Init}} {{.Path}}'` | `Init=true` and `Path` is `station-agentd` (**not** `tini`) | no double init (deploy §6.2/§1) |
+| S2 zombie reaping | after starting a background process inside the container and letting it exit: `docker exec fde-alice ps -ef` | no `<defunct>` / `Z` state residue | tini reap (deploy §6.2 note) |
+| S3 cross-UID kill (B7) | claim a run; agentd (UID 1001) sends `SIGTERM`→`SIGKILL` to the worker (UID 1002) on stop/lease_lost; `docker exec fde-alice ps -o uid,pid,cmd` confirms the worker has exited | the worker process is terminated, exit code reasonable, no `EPERM` log | agentd holds `CAP_KILL` + `PR_SET_KEEPCAPS` in effect (deploy §6.2 note; failure means `EPERM`, needing a switch to same-UID/supervisor model) |
 
-### 3.9 P1 对话验收的 LLM mock 网关（deploy §7.3）
+### 3.9 LLM mock gateway for P1 conversation acceptance (deploy §7.3)
 
-> 集成对话通过 LiteLLM 原生 `mock_response` 验证真实产品链路，不访问真实上游 LLM。
+> Integration conversations verify the real product path via LiteLLM's native `mock_response`, without accessing a real upstream LLM.
 
-| 用例 | 动作 | 期望 | 判定 |
+| Case | Action | Expected | Pass criteria |
 |---|---|---|---|
-| L1 请求发出 | 经管理台 API 建 LiteLLM credential/mock model 并绑定 FDE；worker 经 Traefik 发 `/v1/chat/completions` | LiteLLM 原生 mock response 回到 assistant 消息，run `finished` | 请求经过真实路由与 key 注入链 |
-| L2 模型白名单 | 使用 FDE virtual key 请求已选模型、未选模型及 `/v1/models` | 已选模型 200；未选模型 403；列表仅含允许模型 | WP6 e2e |
-| L3 零真实凭据 | 检查 runner 配置、容器环境与 LiteLLM 测试 credential | FDE 不持有真实上游凭据；测试 credential 不含真实 key | deploy §7.3 红线 |
+| L1 request sent | via the admin-console API create a LiteLLM credential/mock model and bind it to the FDE; the worker sends `/v1/chat/completions` through Traefik | LiteLLM's native mock response returns the assistant message, run `finished` | the request passes through the real routing and key-injection chain |
+| L2 model allowlist | using the FDE virtual key, request a selected model, an unselected model, and `/v1/models` | selected model 200; unselected model 403; the list contains only allowed models | WP6 e2e |
+| L3 zero real credentials | inspect the runner config, the container environment, and the LiteLLM test credential | the FDE holds no real upstream credential; the test credential contains no real key | deploy §7.3 red line |
 
 ---
 
-## 4. 验收判定与门禁
+## 4. Acceptance verdicts and gates
 
-### 4.1 「P1 交付完成」的条件
+### 4.1 Conditions for "P1 delivery complete"
 
-P1 交付完成 = 同时满足：
+P1 delivery complete = all of the following hold simultaneously (for the historical context of P1 see §1.4):
 
-1. **语法/单测全绿**：`node --check` 0 错误 + `npm test` 全绿（§1.2.1/§1.2.2）。
-2. **临时栈集成通过**：§2.2 的 `psql -f schema.sql` 空库可执行 + 集成测试（DB 约束/路由/物化/租约 CAS）通过，且临时资源清理断言通过（§2.2.4）。
-3. **P1 真机主链路走通**：规格 §15 P1 行「登录→建项目→对话→工具卡片→停止」用 playwright + vision 走通（§3.7.1），截图可读、无致命 console 错误。
-4. **P1 范围安全回归通过**：§3.1 中本机可跑的 N1–N3/N6 + §3.2 C（internal token）+ §3.4 R4/R7/R10/R11 真机通过（R6 已随 #640 退役 ⇒ 不再是待过项，判据见 §3.4 该行；§4.2 判「必须真机」的项；N4 归 P2）。
-5. **契约测试接入**：§3.6.3 的 `erix-agent/contract-tests` 跑通（store adapter ✅ 已接入；config provider ❌ **未接入 ⇒ 本条今天只满足一半**，判据与要补的内容见 §3.6.3 的「接入落点」），深路径导入被拒的负向断言通过（✅ 现验可复现：`node --input-type=module -e "import('erix-agent/tools/jail').then(()=>process.exit(1),e=>console.log(e.code))"` ⇒ `ERR_PACKAGE_PATH_NOT_EXPORTED`）。
+1. **Syntax/unit tests all green**: `node --check` 0 errors + `npm test` all green (§1.2.1/§1.2.2).
+2. **Temporary-stack integration passes**: §2.2's `psql -f schema.sql` runs on an empty DB + integration tests (DB constraints/routing/materialization/lease CAS) pass, and the temporary-resource cleanup assertion passes (§2.2.4).
+3. **P1 real-machine main path works**: spec §15 P1 row "login→create project→conversation→tool card→stop" works via playwright + vision (§3.7.1), screenshots are readable, no fatal console errors.
+4. **P1-scope security regression passes**: the locally-runnable N1–N3/N6 from §3.1 + §3.2 C (internal token) + §3.4 R4/R7/R10/R11 pass on a real machine (R6 has retired with #640 ⇒ no longer a pending item, see the criteria in that §3.4 row; the items §4.2 deems "must be on a real machine"; N4 belongs to P2).
+5. **Contract tests wired in**: §3.6.3's `erix-agent/contract-tests` runs through (store adapter ✅ wired in; config provider ❌ **not wired in ⇒ this item is only half satisfied today**, the criteria and what to add are in §3.6.3's "wiring landing point"), and the negative assertion that deep-path imports are rejected passes (✅ currently reproducible: `node --input-type=module -e "import('erix-agent/tools/jail').then(()=>process.exit(1),e=>console.log(e.code))"` ⇒ `ERR_PACKAGE_PATH_NOT_EXPORTED`).
 
-> ⚠️ **P1 是否含预览/真实 LLM（待决策者确认）**：按 deploy §7.2 已定 **P1 不含**预览 iframe、多 FDE、**真实 LLM 网关**（归 P2/P3）；**P1 对话验收走无真实凭据的 mock 网关（deploy §7.3 + §3.9）**。因此：
-> - **若按「P1 不含预览/真实 LLM」**（当前文档定稿）：§3.2 B（preview ticket）、§3.1 N4 的「多 FDE」完整版、真实 LLM 注入（topology §4-L7）**不属于 P1 验收**，归 P2/P3；P1 只须保证「未部署预览路由 = fail-closed」（`*.fde.<base>` 无路由 → 404/不可达）这一条，对话链路用 §3.9 的 mock 断言。
-> - **若决策者改判「P1 含预览」**：把 §3.2 B 与 §3.5 T1（预览路由端到端）提入 P1 验收，并要求 preview ticket TTL（60s ⚠️）、预览会话（服务端 `expires_at`）TTL（15min ⚠️）先拍板（portal §2.8 ⚠️）。**若「P1 含真实 LLM」**：把 topology §4-L7 的真实 LLM 注入验收（A 子网拿 alice key / B 子网拿 bob key / 伪造 Authorization 被覆盖 / 无匹配来源 404，topology §10 证据 8）提入 P1，且需真实 LLM 网关（LiteLLM）——这会引入「真实 LLM 配额」依赖（§5），须决策者明确接受。
+> ⚠️ **Whether P1 includes preview/real LLM (pending decision-maker confirmation)**: per deploy §7.2 it is settled that **P1 excludes** the preview iframe, multi-FDE, and the **real LLM gateway** (belonging to P2/P3); **P1 conversation acceptance uses a mock gateway with no real credentials (deploy §7.3 + §3.9)**. Therefore:
+> - **If following "P1 excludes preview/real LLM"** (the current doc's finalized stance): §3.2 B (preview ticket), the full "multi-FDE" version of §3.1 N4, and real LLM injection (topology §4-L7) **are not part of P1 acceptance**, belonging to P2/P3; P1 only needs to guarantee the single point "undeployed preview route = fail-closed" (`*.fde.<base>` with no route → 404/unreachable), and the conversation path uses §3.9's mock assertions.
+> - **If the decision-maker re-judges "P1 includes preview"**: promote §3.2 B and §3.5 T1 (preview route end-to-end) into P1 acceptance, and require first signing off the preview ticket TTL (60s ⚠️) and the preview-session (server-side `expires_at`) TTL (15min ⚠️) (portal §2.8 ⚠️). **If "P1 includes real LLM"**: promote topology §4-L7's real-LLM-injection acceptance (A subnet gets the alice key / B subnet gets the bob key / a forged Authorization header is overwritten / no matching source 404, topology §10 evidence 8) into P1, and a real LLM gateway (LiteLLM) is needed — this introduces a "real LLM quota" dependency (§5), which the decision-maker must explicitly accept.
 
-### 4.2 哪些测试必须真机跑（不能只单测）
+### 4.2 Which tests must run on a real machine (unit tests alone are not enough)
 
-| 类别 | 必须真机的原因 | 落点 |
+| Category | Why it must run on a real machine | Landing point |
 |---|---|---|
-| §3.1 网络隔离（N1–N3/N6） | 验证 docker 网络/宿主防火墙的真实行为，单测模拟不了 | 本机开发可跑 N1–N3/N6；N4 归 P2；N5 目标环境实测 |
-| §3.2 认证（B/C） | Traefik forwardAuth/ipAllowList/XFF 是真实中间件行为 | 真实 Traefik + portal 栈 |
-| §3.5 路由发布（T1–T3） | file provider + reload 是 Traefik 真实行为 | 真实 Traefik |
-| §3.7 浏览器验证 | 渲染/SSE 断线续传是真实浏览器行为 | Playwright MCP + vision MCP |
-| topology §6.1 验收矩阵全表 | 目标环境宿主服务事实（gitea/mssql/portainer） | **目标环境实测，逐项打勾**（topology §6.1） |
+| §3.1 network isolation (N1–N3/N6) | verify the real behavior of docker networks / host firewall, which unit tests cannot simulate | N1–N3/N6 can run in local development; N4 belongs to P2; N5 [measured] on the target environment |
+| §3.2 authentication (B/C) | Traefik forwardAuth/ipAllowList/XFF is real middleware behavior | real Traefik + portal stack |
+| §3.5 route publication (T1–T3) | file provider + reload is real Traefik behavior | real Traefik |
+| §3.7 browser verification | rendering / SSE disconnect resumption is real browser behavior | Playwright MCP + vision MCP |
+| the full topology §6.1 acceptance matrix | the target environment's host-service facts (gitea/mssql/portainer) | **[measured] on the target environment, ticked item by item** (topology §6.1) |
 
-**只单测就够的**：纯逻辑（§1.2.2）——seq 分配、幂等键格式、hostname grammar、revision CAS 的 SQL 语义之外的纯函数、manifest 校验、暴露矩阵判定、错误码映射。
+**Unit tests alone suffice for**: pure logic (§1.2.2) — pure functions other than the SQL semantics of seq allocation, idempotency-key format, hostname grammar, revision CAS, manifest validation, exposure-matrix verdict, error-code mapping.
 
-### 4.3 失败时的处理（阻断合并 vs 记 issue）
+### 4.3 Handling on failure (block the merge vs. file an issue)
 
-| 失败类型 | 处理 |
+| Failure type | Handling |
 |---|---|
-| **语法/单测失败** | **阻断合并**（全局 §3.2 硬门槛） |
-| **集成测试失败**（DB 约束/CAS/幂等/清理残留） | **阻断合并**（破坏不变式 3） |
-| **安全回归失败**（§3.1 N1–N4、§3.2 B/C、§3.5 T1–T3） | **阻断合并**（破坏不变式 1/2，是安全红线） |
-| **契约测试失败**（erix-agent contract-tests） | **阻断合并**（store/config 与上游不兼容 = 引擎跑不起来） |
-| 已知外部依赖缺失（LLM 配额、目标环境出口策略、DNS-01） | **记 issue + 显式标注「未验收」**，不假通过（§5） |
-| `⚠️ 待决策者确认` 参数未拍板（TTL/capacity/spool 配额等） | 按文档当前倾向值验收 + **记 issue 待决策者**，不阻塞合并（参数是倾向值，非正确性缺口） |
-| 非关键 UI 瑕疵（vision 读到的小排版问题） | **记 issue**，不阻断（但「主链路走不通」仍阻断） |
+| **Syntax / unit-test failure** | **block the merge** (global §3.2 hard gate) |
+| **Integration-test failure** (DB constraints / CAS / idempotency / cleanup residue) | **block the merge** (breaks invariant 3) |
+| **Security-regression failure** (§3.1 N1–N4, §3.2 B/C, §3.5 T1–T3) | **block the merge** (breaks invariant 1/2, a security red line) |
+| **Contract-test failure** (erix-agent contract-tests) | **block the merge** (store/config incompatible with upstream = the engine cannot run) |
+| known missing external dependency (LLM quota, target-environment egress policy, DNS-01) | **file an issue + explicitly mark [unverified]**, no false pass (§5) |
+| `⚠️ pending decision-maker confirmation` parameters not signed off (TTL/capacity/spool quota, etc.) | accept against the doc's current intended values + **file an issue for the decision-maker**, do not block the merge (parameters are intended values, not correctness gaps) |
+| non-critical UI blemish (a minor layout issue read by vision) | **file an issue**, do not block (but "the main path does not work" still blocks) |
 
 ---
 
-## 5. 已知不可测 / 暂不测（避免假通过）
+## 5. Known untestable / not-yet-tested (avoid false pass)
 
-| # | 项 | 为什么暂不测 | 处置 |
+| # | Item | Why not tested yet | Disposition |
 |---|---|---|---|
-| 1 | **真实 LLM 配额/调用**（P3） | 需真实 LLM 网关 + 上游配额；P1 对话走**无真实凭据的 OpenAI-compatible mock/test gateway**（deploy §7.3，容器仍只持占位 key + `endpoint`，无 `LLM_DEV_*` 变量） | P1 用 mock/占位断言「请求发出、错误码映射（`rate_limited`→429、`checkpoint_failed`）正确」（§3.9）；真实配额 P3 验收 |
-| 2 | **目标环境网络策略（出口管控）** | 外部依赖（安全团队，issue #3），本机开发机未实施 | N5（FDE→互联网）目标环境实测；「改 endpoint 无效」（P3 验收）依赖安全团队策略，未实施时降级为审计+告警（规格 §11.4） |
-| 3 | **LLM 注入真实虚拟 key 覆盖伪造头**（topology §4-L7/§10 证据 8） | P3 才部署 `llm-gateway` + LLM 注入路由（deploy §7.2） | 归 P3 验收；P1 不测（不假通过） |
-| 4 | **config provider 契约未跑**（`modelConfigProviderContract` 本站 0 个使用者） | 引擎侧**有**该导出（261128 现读 0.34.0 的 `erix-agent/contract-tests` 导出面含它；0.33.0 同含），但本站没有任何测试用它 ⇒ 本文此前写的「`erix-agent` 依赖未安装」已过期（根与 `runner/package.json` 均 pin `0.33.0`，`transcriptStoreContract` / `fileToolsContract` / `toolResultEnvelopeContract` 三个套件已在 `npm test` 面里跑） | 显式标**未验收**：补上「跑物化 `config.json` 的 config provider 契约」后才能转「已测」（落点与判据 ⇒ §3.6.3）；不拿「其它套件已绿」冒充这条绿 |
-| 5 | **预览 ticket / 会话 grant 的服务端 TTL 实测**（60s/15min ⚠️） | 参数待决策者确认（portal §2.8） | 拍板后按值测；未拍板前只测「过期即拒」的方向性断言，不测具体秒数（PR #998 的真机腿用 60s 压测窗口实测过两个方向：闲置满 TTL → `401 preview_session_expired`；期间每次放行把 `expires_at` 刷成 now+TTL） |
-| 6 | **多 FDE 全量隔离**（30 FDE 规模） | P2（deploy §7.2「多 FDE」），P1 单 FDE | P1 只测「单 FDE + 假容器」的拓扑隔离；30 FDE 规模/批量 offboarding 归 P2 |
-| 7 | **DNS-01 / 真实证书 / VPN-only / 公网可达**（env §1/§2/§3 🕓 部署期） | 部署期事项，P1 开发不需要 | 开发期用 hosts/localhost 变通 + 自签/http；部署期按 env §9 探测后实测 |
-| 8 | **告警通知通道**（邮件/IM） | P2+ 延后（user-space §7.3 / 规格 §14） | 只断言「告警**状态**落库可查」，不测「收到通知」 |
+| 1 | **Real LLM quota / invocation** (P3) | needs a real LLM gateway + upstream quota; the P1 conversation uses a **mock/test gateway with no real credentials** (deploy §7.3, the container still holds only a placeholder key + `endpoint`, no `LLM_DEV_*` variable) | P1 uses mock/placeholder to assert "the request is sent, error-code mapping (`rate_limited`→429, `checkpoint_failed`) is correct" (§3.9); the real quota is accepted in P3 |
+| 2 | **Target-environment network policy (egress control)** | external dependency (security team, issue #3), not implemented on the local dev machine | N5 (FDE→internet) [measured] on the target environment; "changing the endpoint has no effect" (P3 acceptance) depends on the security team's policy, and degrades to audit + alert when not implemented (spec §11.4) |
+| 3 | **a real virtual key injected by the LLM overwrites the forged header** (topology §4-L7/§10 evidence 8) | only in P3 are `llm-gateway` + the LLM-injection route deployed (deploy §7.2) | belongs to P3 acceptance; not tested in P1 (no false pass) |
+| 4 | **config provider contract not run** (`modelConfigProviderContract` has 0 users on this site) | the export **does exist** on the engine side (as of 261128, reading 0.34.0's `erix-agent/contract-tests` export surface includes it; 0.33.0 also includes it), but no test on this site uses it ⇒ what this doc previously wrote ("`erix-agent` dependency not installed") is outdated (both the root and `runner/package.json` pin `0.33.0`; the three suites `transcriptStoreContract` / `fileToolsContract` / `toolResultEnvelopeContract` already run within the `npm test` surface) | explicitly marked **[unverified]**: it can turn "tested" only after adding "run the config provider contract that materializes `config.json`" (landing point and criteria ⇒ §3.6.3); do not let "other suites are green" masquerade as this one being green |
+| 5 | **server-side TTL [measured] for the preview ticket / session grant** (60s/15min ⚠️) | parameters pending decision-maker confirmation (portal §2.8) | measure by value after sign-off; before sign-off only test the directional assertion "rejected once expired", not specific seconds (PR #998's real-machine leg [measured] both directions over a 60s stress window: idle reaching TTL → `401 preview_session_expired`; meanwhile each pass-through refreshed `expires_at` to now+TTL) |
+| 6 | **full multi-FDE isolation** (30-FDE scale) | P2 (deploy §7.2 "multi-FDE"); P1 is single-FDE | P1 only tests the topology isolation of "single FDE + fake container"; the 30-FDE scale / batch offboarding belongs to P2 |
+| 7 | **DNS-01 / real certificate / VPN-only / public-internet reachability** (env §1/§2/§3 🕓 deployment phase) | deployment-phase matters, not needed for P1 development | during development use hosts/localhost workarounds + self-signed/http; during deployment, probe per env §9 then [measured] |
+| 8 | **alert notification channel** (email/IM) | deferred to P2+ (user-space §7.3 / spec §14) | only assert "the alert **status** is queryable in the DB", not "the notification is received" |
 
-> 原则（写作纪律）：**上述项一律显式标注「未验收/归后续」，绝不写成「通过」**——尤其 §3.1 N5、§5-3（LLM 注入）这类必须目标环境/真网关的用例。
+> Principle (writing discipline): **all the above items are explicitly marked [unverified] / deferred, never written as "passed"** — especially cases like §3.1 N5 and §5-3 (LLM injection) that require the target environment / a real gateway.
 
 ---
 
-## 6. ⚠️ 待决策者确认 + 转派同步点
+## 6. ⚠️ Pending decision-maker confirmation
 
-### 6.1 本文待决策者确认（按文档当前倾向写，未新造数值）
+### 6.1 Items in this doc pending decision-maker confirmation (written per the doc's current intent, no new values invented)
 
-| # | 事项 | 当前倾向（引用） | 影响 |
+| # | Item | Current intent (quoted) | Impact |
 |---|---|---|---|
-| 1 | P1 是否含预览/真实 LLM | 不含预览/真实 LLM；对话验收走 mock 网关（deploy §7.3） | §4.1 分支 |
-| 2 | preview ticket TTL / 预览会话（服务端 grant）TTL | 60s / 15min（`expires_at` 闲置滚动；#997 起 cookie 不带 `Max-Age`）（portal §2.8 ⚠️） | §3.2 B、§5-5 |
-| 3 | 租约/心跳/事件批量/背压/spool 配额/capacity | 90s/15s/250ms·2KB/10000·4MB/256MB·1GB/4（env §11.1 + runner §15 ⚠️） | §3.4 R7/R8 |
-| 4 | materializer outbox 复用 `route_outbox` 还是新增表 | ✅ 已定稿：新增 `materialize_outbox` + `materialize_revisions`（A7，不复用 `route_outbox`，schema.sql §9 / model §1.22） | §3.3 物化测试的 outbox 落点 |
-| 5 | argon2id 参数 / 口令长度 / TOTP 强制 | `m=19MiB,t=2,p=1` / ≥12 / 强制（portal §2.9.4 ⚠️） | §3.2 A |
-
-### 6.2 转派同步点（已销账）
-
-| # | 目标文档 | 需同步点 | 状态 |
-|---|---|---|---|
-| S2 | `data/model.md` §2.2 | `allocated→active` 触发条件定案为「首次 forward-auth 放行」（规格 §8.6；deploy §9.2 S2 已标记） | ✅ 已同步（model.md §2.2 已定稿并注明） |
-| S3 | `data/schema.sql` | `schema_migrations` 表（deploy §3.1）+ `users.fde_name` CHECK（规格 §8.5） | ✅ 已同步（schema.sql §10 + §2 CHECK 均已落） |
+| 1 | whether P1 includes preview/real LLM | excludes preview/real LLM; the conversation acceptance uses a mock gateway (deploy §7.3) | §4.1 branch |
+| 2 | preview ticket TTL / preview-session (server-side grant) TTL | 60s / 15min (`expires_at` idle-rolling; since #997 the cookie carries no `Max-Age`) (portal §2.8 ⚠️) | §3.2 B, §5-5 |
+| 3 | lease / heartbeat / event batching / backpressure / spool quota / capacity | 90s/15s/250ms·2KB/10000·4MB/256MB·1GB/4 (env §11.1 + runner §15 ⚠️) | §3.4 R7/R8 |
+| 4 | whether the materializer outbox reuses `route_outbox` or adds a new table | ✅ finalized: add `materialize_outbox` + `materialize_revisions` (A7, does not reuse `route_outbox`, schema.sql §9 / model §1.22) | landing point of §3.3 materialization tests' outbox |
+| 5 | argon2id parameters / password length / TOTP enforcement | `m=19MiB,t=2,p=1` / ≥12 / enforced (portal §2.9.4 ⚠️) | §3.2 A |
 
 ---
 
-## 7. 交叉引用
+## 7. Cross-references
 
-| 主题 | 位置 |
+| Topic | Location |
 |---|---|
-| 全局测试/浏览器约定 | [`~/projects/AGENTS.md`](../../../projects/AGENTS.md) §2.2/§2.3/§3.2 |
-| 主规格（分期/不变式） | [`fde-platform.md`](design/fde-platform.md) §15 / §8 |
-| 网络隔离与验收矩阵 | [`topology.md`](design/topology.md) §5.1/§6.1/§7/§8/§10 |
-| 认证与预览 ticket/cookie | [`portal.md`](api/portal.md) §2.5/§2.7/§2.8/§5 |
-| internal 端点 U1–U12 | [`portal.md`](api/portal.md) §9；[`runner-integration.md`](design/runner-integration.md) §4 |
-| 文件物化契约 | [`user-space.md`](design/user-space.md) §4/§5/§6/§7/§8 |
-| 崩溃恢复/幂等（~~/checkpoint~~ 已随 #640 退役） | [`runner-integration.md`](design/runner-integration.md) §6/§7/§9；[`model.md`](data/model.md) §2.8（§1.11/§2.9 是历史口径） |
-| 路由发布/reconciler | [`topology.md`](design/topology.md) §5/§8；[`schema.sql`](data/schema.sql) §9；[`model.md`](data/model.md) §2.5 |
-| P1 部署范围/防火墙/migration | [`deploy-contract.md`](design/deploy-contract.md) §3/§4.4/§7/§8 |
-| 部署变量/运行时参数 | [`env.md`](env.md) §0/§5/§10/§11 |
-| 上游契约测试 | [`runner-integration.md`](design/runner-integration.md) §1.3/§16 |
+| global testing / browser conventions | [`~/projects/AGENTS.md`](../../../projects/AGENTS.md) §2.2/§2.3/§3.2 |
+| main spec (phasing / invariants) | [`fde-platform.md`](design/fde-platform.md) §15 / §8 |
+| network isolation and the acceptance matrix | [`topology.md`](design/topology.md) §5.1/§6.1/§7/§8/§10 |
+| authentication and preview ticket/cookie | [`portal.md`](api/portal.md) §2.5/§2.7/§2.8/§5 |
+| internal endpoints U1–U12 | [`portal.md`](api/portal.md) §9; [`runner-integration.md`](design/runner-integration.md) §4 |
+| file-materialization contract | [`user-space.md`](design/user-space.md) §4/§5/§6/§7/§8 |
+| crash recovery / idempotency (~~/checkpoint~~ retired with #640) | [`runner-integration.md`](design/runner-integration.md) §6/§7/§9; [`model.md`](data/model.md) §2.8 (§1.11/§2.9 are the historical wording) |
+| route publication / reconciler | [`topology.md`](design/topology.md) §5/§8; [`schema.sql`](data/schema.sql) §9; [`model.md`](data/model.md) §2.5 |
+| P1 deployment scope / firewall / migration | [`deploy-contract.md`](design/deploy-contract.md) §3/§4.4/§7/§8 |
+| deployment variables / runtime parameters | [`env.md`](env.md) §0/§5/§10/§11 |
+| upstream contract tests | [`runner-integration.md`](design/runner-integration.md) §1.3/§16 |
