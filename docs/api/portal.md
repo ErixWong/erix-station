@@ -4296,22 +4296,22 @@ Unit tests: `portal/test/platform-prompts-effective.test.js` (`E1`–`E14` + HTT
 
 ---
 
-### 4.20 管理台系统监控（`GET /api/admin/system/metrics`，issue #650）
+### 4.20 Admin console system monitoring (`GET /api/admin/system/metrics`, issue #650)
 
-**一句话**：宿主 CPU / 内存 / 磁盘 / 容器数的唯一读面——真相本来就在（`htop` / `free` / `df` / `docker ps`），
-但界面上一个读数都没有，症状「FDE 变慢」而平台不知道宿主是不是快满了（与 §4.16 版本三格同形）。
-实现只在 `portal/src/system-metrics.js`（`metricsApiPayload` / `toApiLatest` / `querySeries` / `queryDiskSeries`），
-`http.js` 那一支只做转发；表的口径见 `docs/data/model.md` §1.34–§1.35，运维动作见 `docs/ops/system-metrics.md`。
+**One-liner**: the only read surface for host CPU / memory / disk / container counts —— the truth was always there (`htop` / `free` / `df` / `docker ps`),
+but the UI shows no reading at all: the symptom is "FDE is slow" while the platform does not know whether the host is nearly full (same shape as the three version cells in §4.16).
+The implementation lives only in `portal/src/system-metrics.js` (`metricsApiPayload` / `toApiLatest` / `querySeries` / `queryDiskSeries`);
+`http.js` only forwards; the table semantics are in `docs/data/model.md` §1.34–§1.35, and the ops actions in `docs/ops/system-metrics.md`.
 
-**鉴权**：`requireAdmin`（所有 `/api/admin/*` 在入口统一过，非 admin ⇒ 403，本端点不重复加）。
-**只读、零副作用、零新错误码**——本端点在任何降级分支下都是 `200`（下面四条硬口径）。
+**Auth**: `requireAdmin` (every `/api/admin/*` is gated once at the entry point; non-admin ⇒ 403, this endpoint does not add it again).
+**Read-only, zero side effects, zero new error codes** —— this endpoint returns `200` under every degradation branch (the four hard rules below).
 
-**请求**：`?range=` 五个取值 `1h` / `6h` / `24h` / `7d` / `30d`（缺省 `1h`）。
-**非法取值 ⇒ 回落到 `1h`，不是 400**：这是一个只读观测面，把一个拼错的查询参数变成错误页只会让人多进一次
-后台；回落后**生效的值**回在响应的 `range` 字段里（页面据此渲染选中态，不撒谎）。
-桶宽不是查询参数而是服务端按 `range` 选的（目标 ≤240 个点）：
+**Request**: `?range=` takes five values `1h` / `6h` / `24h` / `7d` / `30d` (default `1h`).
+**An illegal value ⇒ falls back to `1h`, it is not a 400**: this is a read-only observation surface; turning a mistyped query parameter into an error page only makes people enter the back-end once more
+back-end; after the fallback the **effective value** is echoed in the response's `range` field (the page renders the selected state from it, it does not lie).
+The bucket width is not a query parameter but is chosen by the server from `range` (target ≤240 points):
 
-| `range` | 桶宽 | 最多点数 |
+| `range` | bucket width | max points |
 | --- | --- | --- |
 | `1h` | 30s | 120 |
 | `6h` | 300s | 72 |
@@ -4319,12 +4319,12 @@ Unit tests: `portal/test/platform-prompts-effective.test.js` (`E1`–`E14` + HTT
 | `7d` | 3600s | 168 |
 | `30d` | 21600s | 30 |
 
-**响应 `200`**（字段形状的唯一定义处是 `toApiLatest()`，下面是逐字段）：
+**Response `200`** (the single definition of the field shape is `toApiLatest()`, below it is field by field):
 
 ```jsonc
 {
-  "latest": {                                   // 采样器没跑 / 还没第一拍 ⇒ 整个字段是 null（不是 500）
-    "sampled_at": "2026-11-17T08:12:30.000Z",   // 这一拍的采样时刻（ISO，UTC）；卡片可能是 N 秒前的数
+  "latest": {                                   // sampler not running / no first tick yet ⇒ the whole field is null (not 500)
+    "sampled_at": "2026-11-17T08:12:30.000Z",   // the sampling instant of this tick (ISO, UTC); the card may be showing a number N seconds old
     "cpu":  { "usagePct": 12.34, "cores": 16, "load": [1.02, 0.88, 0.71] },
     "mem":  { "totalBytes": 66000000000, "usedBytes": 41000000000, "availableBytes": 25000000000,
               "cachedBytes": 12000000000, "swapUsedBytes": 0, "usedPct": 62.1 },
@@ -4336,95 +4336,95 @@ Unit tests: `portal/test/platform-prompts-effective.test.js` (`E1`–`E14` + HTT
                     "station": 12, "fde": 7, "fdeRunning": 6,
                     "drift": { "db": 7, "docker": 7, "onlyDb": [], "onlyDocker": [], "count": 0 } }
   },
-  "series": { "bucketSeconds": 30,              // 本次生效的桶宽（由 `range` 算出，不是入参回显）
+  "series": { "bucketSeconds": 30,              // the bucket width effective this time (derived from `range`, not an echo of the input)
               "points": [ { "t": "2026-11-17T08:12:00.000Z", "cpuAvg": 11.2, "cpuMax": 33.4,
                             "memUsed": 40900000000, "memAvailable": 25000000000, "memCached": 12000000000,
                             "swapUsed": 0, "load1": 1.024, "containersRunning": 33, "samples": 2 } ],
-              "disks": [ { "device": "/dev/nvme0n1p2",                        // #814：一块盘一条线
+              "disks": [ { "device": "/dev/nvme0n1p2",                        // #814: one line per disk
                            "path": "/",
                            "points": [ { "t": "2026-11-17T08:12:00.000Z", "usedBytes": 1820000000000,
                                          "totalBytes": 1960000000000, "samples": 2 } ] } ],
-              "disksDropped": 0 },                    // 被丢掉的脏磁盘行数（整数，永远有值；与 `disksError` 两件事）
-  "range": "1h",                                // **生效的** range（非法入参已被回落成 `1h`）
-  "retentionDays": 30,                          // 来自 `config.systemMetrics.retentionDays`；拿不到 ⇒ null
-  "seriesError": null,                          // 历史查询失败时是原因字符串，成功时是 null
-  "disksError": null,                           // 磁盘那条序列查询失败的原因串（#814）；成功时 null，与 `seriesError` 各自独立
-  "enabled": true,                              // 采样器到底开没开（`sampler?.enabled === true`；没有采样器 ⇒ false）
-  "capabilities": {                             // #946 3c（**additive**）：能力调用（hub 代打）的进程内计数
-    "hub": { "calls": { "ok": 3, "error": 1 },          // 成功 / 失败两桶（被拒的不算调用）
-             "byErrorClass": { "mcp_call_timeout": 1 },  // 失败按**稳定错误码**分桶（`HUB_ERRORS`）
-             "denied": { "not_installed": 2 } }          // 403 按**拒绝原因**分桶（`DENY_REASONS`）
+              "disksDropped": 0 },                    // number of dirty disk rows dropped (an integer, always valued in both branches; a different matter from `disksError`)
+  "range": "1h",                                // the **effective** range (an illegal input has already been fallen back to `1h`)
+  "retentionDays": 30,                          // from `config.systemMetrics.retentionDays`; unavailable ⇒ null
+  "seriesError": null,                          // a reason string when the history query fails, null on success
+  "disksError": null,                           // the reason string for the failed disk-series query (#814); null on success, independent of `seriesError`
+  "enabled": true,                              // whether the sampler is actually on (`sampler?.enabled === true`; no sampler ⇒ false)
+  "capabilities": {                             // #946 3c (**additive**): in-process counters for capability calls (proxied through hub)
+    "hub": { "calls": { "ok": 3, "error": 1 },          // two buckets, success / failure (rejected ones do not count as calls)
+             "byErrorClass": { "mcp_call_timeout": 1 },  // failures bucketed by **stable error code** (`HUB_ERRORS`)
+             "denied": { "not_installed": 2 } }          // 403 bucketed by **deny reason** (`DENY_REASONS`)
   }
 }
 ```
 
-逐字段口径（四条都有单测钉在 `portal/test/system-metrics.test.js`）：
+The per-field semantics (four of them are pinned by unit tests in `portal/test/system-metrics.test.js`):
 
-- `latest`：**进程内最新一拍**，不是 DB 回读。采样器未启动（`SYSTEM_METRICS_ENABLED=0`）或还没跑到第一拍
-  ⇒ `latest: null`，**不是 500、也不是空对象**（前端的两种空态文案「采样已关闭」/「等待首拍」据此区分；
-  页面本身是 #650 的下一单，本节的响应形状已经钉下）。
-- `latest` 里任何一项拿不到 ⇒ **`null`，绝不是 `0` / 空串**（#586 口径：把「未知」渲染成 0 会把「不知道」
-  说成「很闲」）。`containers` 可以是整个 `null`（docker 不可达）——那是「读不到」而不是「0 台」；
-  `containers.drift` 是「DB 说 N 台 ↔ Docker 实际 M 台」的对账（`onlyDb` / `onlyDocker` 点名到容器）。
-  **FDE 容器只按 `station.managed=true` 标签判定**（`fde` / `fdeRunning` / `fdeNames` 三格同源）：
-  名字前缀 `fde-` **不算**——宿主上另一个项目的容器可能就叫 `otherproj-db`，按前缀算会凭空多出两台
-  「只在 Docker 里」的假告警（261118 真机验收实测）。反过来，一台丢了标签的 FDE 会以 `onlyDb` 的形态
-  出现在对账里，那正是要看见的信号。
-- `latest.disk[]`：**一个文件系统一行**，去重键是 `statfs` 的三元组（`total/used/avail`），不是设备名——
-  容器里 `/` 是 `overlay`、bind 进来的宿主目录报 `/dev/nvme0n1p2`，两者是同一个文件系统（三个数一样）。
-  归并后**设备名/类型取真实块设备那一条**（`overlay` 让位给 `/dev/nvme0n1p2`），`path` 取最短那条。
-  默认 `SYSTEM_METRICS_DISK_PATHS=/` 时设备名会诚实报 `overlay`（容器视图，不是造假）——
-  想看真实设备名就把宿主目录也挂进 portal 并加进 `DISK_PATHS`（`docs/ops/system-metrics.md`）。
-- `latest.disk[]` **之外**另带 `latest.diskUnreadable[]`：配了但 `statfs` 失败的路径也要露面，
-  否则「已监控 N 个文件系统」就成了悄悄少了一行的谎。
-- `series.points[]`：**服务端分桶后的点**，绝不把原始点发给浏览器（30d × 30s = 86,400 行）。
-  `t` 是桶起点（ISO 字符串），`samples` 是这个桶里聚合了几行原始点（只有 1 个点时页面要说清粒度）。
-  分桶结果按 `range` 缓存 5s（`SERIES_CACHE_TTL_MS`），与前端 5s 轮询对齐 ⇒ 10 个人同开这页的 DB 查询量与 1 个人相同。
-- `series.points[]` 里 #814 新增的四列（`memAvailable` / `memCached` / `swapUsed` / `load1`）**同样是桶内平均**
-  （库里早就各存一列：`mem_available_bytes` / `mem_cached_bytes` / `swap_used_bytes` / `load1`，本单只是把读面补齐，
-  **DDL / 采样器 / 写事务一字未改**）；`load1` 保留 3 位。它们与旧四列同一句 SQL、同一个桶宽、同一个 5s 缓存，
-  不是第二条查询。缺值一律 `null`（`swapUsed: 0` 是「真 0」，与「没给」的 `null` 是两件事，不许 `?? 0`）。
-- `series.disks[]`（#814）来自**第二条 SQL**（`seriesDisksSql()`）：主表「一拍一行」、磁盘表「一拍 × 一设备一行」，
-  粒度不同 ⇒ 不 JOIN（JOIN 会把每个桶按设备数放大，`cpuAvg` 与 `samples` 全会错）。分组口径：**按桶 × 设备**
-  （`GROUP BY 1, 2`）在库里分，JS 里只按设备归组；`device` 是分组键也是排序键（按字典序输出，界面 5s 刷新不许看起来
-  像换了盘），`points` 按时间升序；`path` 用 `min(path)` 收成确定值——同一设备的挂载点可能随 env 换，`path` 只是
-  **展示用引用**，不是键也不参与分组（取该设备第一个非空串，整段没名字 ⇒ `null`）。同一窗口、同一桶宽、同一个缓存 Map
-  但**另一个 key**（`#disks` 后缀）⇒ `clearSeriesCache()` 一次清两边，不会出现两张不同时间的图拼在同一屏。
-  `device` 不是非空字符串或桶起点拿不到的行**直接丢掉并计数**，不补 `null` 点、更不补 0。
-  那个计数就落在 **`series.disksDropped`**（整数，两个分支里都永远有值）：它说的是「丢了**几行**」，
-  而顶层 `disksError` 说的是「**整条查询挂了**」——两件事不许混成一个数：磁盘查询挂掉时 `disksDropped`
-  仍是 `0`（那是「没查到」而不是「查到并丢了 0 行」），界面据此才能分清「有 N 行没进图」与「磁盘历史不可用」两句文案。
-- `retentionDays` 只是**回显配置**，让页面能写「保留 30 天」而不必硬编码；清理动作不在这个端点上（挂 reaper 小时槽）。
-- `enabled`（**additive**，#650 前端单补）：采样器到底开没开。只看 `sampler?.enabled === true`——
-  `sampler` 为 `null`（`SYSTEM_METRICS_ENABLED=0` 时 `cli.js serve` 根本不建它）⇒ `false`。
-  为什么需要它而不是让前端从 `latest === null` 反推：那个形状同时兼容「采样已关闭」与「刚重启还没第一拍」
-  两个相反结论（前者要去改 env + 重启，后者只要等 30s），前端分不出来 ⇒ 这句话必须由说得出它的一方说。
+- `latest`: the **newest tick in process**, not a DB read-back. The sampler not started (`SYSTEM_METRICS_ENABLED=0`) or not yet at the first tick
+  ⇒ `latest: null`, **not 500, and not an empty object** either (the frontend's two empty-state copies, "sampling disabled" / "awaiting the first tick", are distinguished from it;
+  the page itself is #650's next ticket, and this section's response shape is already pinned).
+- any item in `latest` that cannot be obtained ⇒ **`null`, never `0` / empty string** (the #586 rule: rendering "unknown" as 0 turns "we don't know" into
+  "idle"). `containers` may be `null` as a whole (docker unreachable) —— that is "cannot be read", not "0 containers";
+  `containers.drift` reconciles "DB says N ↔ Docker actually has M" (`onlyDb` / `onlyDocker` name the containers).
+  **FDE containers are judged only by the `station.managed=true` label** (`fde` / `fdeRunning` / `fdeNames` come from the same source):
+  the name prefix `fde-` does **not** count —— another project's container on the host might be named `otherproj-db`; counting by prefix would conjure two extra
+  false alarms of "only in Docker" (real-machine acceptance [measured]). Conversely, an FDE that lost its label shows up in the `onlyDb` form
+  in the reconciliation, which is exactly the signal one wants to see.
+- `latest.disk[]`: **one row per filesystem**; the dedup key is the `statfs` triple (`total/used/avail`), not the device name ——
+  inside a container `/` is `overlay` and a bind-mounted host directory reports `/dev/nvme0n1p2`, yet they are the same filesystem (the three numbers match).
+  after merging, **the device name/type take the real block-device row** (`overlay` yields to `/dev/nvme0n1p2`), and `path` takes the shortest one.
+  with the default `SYSTEM_METRICS_DISK_PATHS=/` the device name honestly reports `overlay` (the container's view, not fabricated) ——
+  to see the real device name, mount the host directory into portal too and add it to `DISK_PATHS` (`docs/ops/system-metrics.md`).
+- `latest.disk[]` **also carries** `latest.diskUnreadable[]` besides it: configured paths whose `statfs` failed must also appear,
+  otherwise "monitoring N filesystems" becomes a lie quietly missing a row.
+- `series.points[]`: **points bucketed server-side**; raw points are never sent to the browser (30d × 30s = 86,400 rows).
+  `t` is the bucket start (an ISO string), and `samples` is how many raw rows were aggregated into this bucket (when there is only 1 point the page must state the granularity).
+  bucket results are cached 5s per `range` (`SERIES_CACHE_TTL_MS`), aligned with the frontend's 5s polling ⇒ 10 people opening this page issue the same DB query volume as 1 person.
+- the four columns #814 added to `series.points[]` (`memAvailable` / `memCached` / `swapUsed` / `load1`) are **also bucket averages**
+  (the store has long kept a column for each: `mem_available_bytes` / `mem_cached_bytes` / `swap_used_bytes` / `load1`; this ticket only fills in the read surface,
+  **the DDL / sampler / write transaction are unchanged to a character**); `load1` keeps 3 decimals. They share the same SQL, the same bucket width, and the same 5s cache as the old four columns,
+  it is not a second query. Missing values are always `null` (`swapUsed: 0` is a "real 0", a different matter from the `null` of "not given"; do not `?? 0`).
+- `series.disks[]` (#814) comes from **a second SQL** (`seriesDisksSql()`): the main table is "one row per tick", and the disk table is "one row per tick × device",
+  different granularity ⇒ no JOIN (JOIN would scale every bucket by the device count, and `cpuAvg` and `samples` would all be wrong). The grouping rule: **by bucket × device**
+  (`GROUP BY 1, 2`), grouped in the store; in JS it only groups by device; `device` is both the grouping key and the sort key (output in lexicographic order, so the 5s UI refresh must not look as if
+  if the disk had changed), `points` in ascending time order; `path` is collapsed to a deterministic value with `min(path)` —— a device's mount point may change with env, so `path` is only
+  **a display-only reference**, not a key and not part of grouping (it takes the first non-empty string for that device; if the whole segment is nameless ⇒ `null`). Same window, same bucket width, same cache Map
+  but **a different key** (the `#disks` suffix) ⇒ `clearSeriesCache()` clears both at once, so two charts from different times never land on one screen.
+  rows whose `device` is not a non-empty string, or whose bucket start cannot be obtained, are **dropped and counted outright**; no `null` point is padded, let alone a 0.
+  that count lands in **`series.disksDropped`** (an integer, always valued in both branches): it says "how many **rows were dropped**",
+  while the top-level `disksError` says "the **whole query failed**" —— the two must not be merged into one number: when the disk query fails, `disksDropped`
+  is still `0` (that is "nothing was queried", not "queried and 0 rows dropped"), so the UI can tell apart the two copies "N rows did not reach the chart" and "disk history unavailable".
+- `retentionDays` only **echoes the config**, letting the page write "retention 30 days" without hard-coding; the cleanup action is not on this endpoint (it hangs on the reaper's hourly slot).
+- `enabled` (**additive**, added for #650's frontend): whether the sampler is actually on. It looks only at `sampler?.enabled === true` ——
+  when `sampler` is `null` (with `SYSTEM_METRICS_ENABLED=0`, `cli.js serve` does not even build it) ⇒ `false`.
+  why it is needed instead of letting the frontend infer from `latest === null`: that shape is compatible with both "sampling disabled" and "just restarted, no first tick yet"
+  —— two opposite conclusions (the former needs an env change + restart, the latter just a 30s wait); the frontend cannot tell them apart ⇒ this statement must be made by the side that can say it.
 
-- `capabilities`（**additive**，#946 阶段 3c）：能力调用（`POST /api/internal/mcp/hub/call` 那条路径）的
-  **进程内**计数快照（本体在 `portal/src/capability-metrics.js`，本端点只是把它原样递出去）。三点口径：
-  ① **为什么不另开 `/metrics`**：portal 今天没有 Prometheus 面，也不为一个观测需求新开公开面（对外入口只有
-  ingress 那一条路，多一个面就多一份鉴权/脱敏/暴露面的账），而本端点已经过了 `requireAdmin`；也**不引入**
-  prom-client 等新依赖。② **基数与身份**：键只有 `outcome` / 错误码 / 拒绝原因三个闭集，**绝不**含 `slug` /
-  `fde` / `fde_id`（一台新 FDE 多一条序列是基数爆炸，而这两个字段本身就是业务身份）；它们已经由审计在记。
-  ③ **形状恒确定**：没人调过 ⇒ 全 `0` 且 `byErrorClass` / `denied` 是 `{}`（不是 `null`、不是缺键），键序按字典序；
-  它是内存读数（重启归零、零 SQL、零降级分支），所以**没有**自己的 `*Error` 字段。
+- `capabilities` (**additive**, #946 stage 3c): in-process counters for capability calls (the `POST /api/internal/mcp/hub/call` path)
+  an **in-process** counter snapshot (the body lives in `portal/src/capability-metrics.js`; this endpoint only hands it out as-is). Three rules:
+  ① **Why not open a separate `/metrics`**: portal has no Prometheus surface today and will not open a new public surface for one observation need (the only external entry is
+  the one ingress path, and one more surface means one more bill for auth / redaction / exposure), and this endpoint already passes `requireAdmin`; nor does it **introduce**
+  new dependencies such as prom-client. ② **Cardinality and identity**: the keys are only the three closed sets `outcome` / error code / deny reason, and **never** include `slug` /
+  `fde` / `fde_id` (one new FDE means one more series, a cardinality explosion, and those two fields are themselves business identity); they are already recorded by the audit.
+  ③ **the shape is always determined**: if no one has called ⇒ all `0` and `byErrorClass` / `denied` are `{}` (not `null`, not a missing key), keys ordered lexicographically;
+  it is an in-memory reading (reset to zero on restart, zero SQL, zero degradation branch), so it has **no** `*Error` field of its own.
 
-**错误语义（本端点零新错误码，所有降级分支都是 200）**：
+**Error semantics (this endpoint has zero new error codes, every degradation branch is 200)**:
 
-| 情况 | 结果 |
+| Situation | Result |
 | --- | --- |
-| 非 admin（含未登录） | `403`——统一入口拦的，不是本端点发的 |
-| `querySeries` 抛错（DB 挂了 / 表不存在 / 超时） | `200` + `seriesError: "<原因>"`，`series.points` 是**空数组**，而 **`latest` 仍正常有数**——卡片读的是进程内那一拍，这是本端点存在的理由，不是降级补丁 |
-| 磁盘序列那条查询抛错（#814） | `200` + `disksError: "<原因>"` + `series.disks` 是**空数组**，而 **`seriesError` 仍是 `null`、`series.points` 照常是历史点**——两个降级**各自独立**：磁盘那条挂掉绝不能让已经画出数的 CPU/内存图也被标成「历史不可用」（#650 立的口径）。取因口径与 `seriesError` 一致（`err.code` 优先，没 code 才 `message`） |
-| 采样器没跑 / 第一拍未到 | `200` + `latest: null` |
-| `range` 非法（`?range=1w`） | `200` + `range: "1h"` |
+| non-admin (including not logged in) | `403` —— blocked at the unified entry, not emitted by this endpoint |
+| `querySeries` throws (DB down / table missing / timeout) | `200` + `seriesError: "<reason>"`, `series.points` is an **empty array**, while **`latest` still has normal data** —— the card reads the in-process tick; this is the reason this endpoint exists, not a degradation patch |
+| the disk-series query throws (#814) | `200` + `disksError: "<reason>"` + `series.disks` is an **empty array**, while **`seriesError` stays `null` and `series.points` is still the history points** —— the two degradations are **independent**: the disk one failing must never get the already-plotted CPU/memory chart labeled "history unavailable" (the rule set by #650). The cause-extraction rule matches `seriesError` (`err.code` first, `message` only when there is no code) |
+| sampler not running / first tick not arrived | `200` + `latest: null` |
+| `range` illegal (`?range=1w`) | `200` + `range: "1h"` |
 
-`seriesError` 只给**原因字符串**（`err.code` 优先，没 code 才给 `message`）：堆栈与 SQL 片段不出现在管理台响应里。
+`seriesError` gives only a **reason string** (`err.code` first, `message` only when there is no code): stack traces and SQL fragments never appear in the admin-console response.
 
-**两个读数的关系（口径说明，别当成两份真相）**：`latest` 与 `series` 来自**同一个**采样器
-（`cli.js serve` 经 `config.metricsSampler` 递进来，不在 `http.js` 里新建），只是取法不同——
-`latest` 是那一拍的内存副本，`series` 是同一采样器已落库的行在 DB 里分桶后的结果。
-所以两者可以差一个采样周期（卡片刚采了新拍，而分桶结果缓存 5s 且未落库的那拍不在图里），这是预期而不是 bug。
+**The relationship between the two readings (a semantics note, do not treat them as two truths)**: `latest` and `series` come from the **same** sampler
+(`cli.js serve` passes it in via `config.metricsSampler`, not newly built in `http.js`), only the way of fetching differs ——
+`latest` is the in-memory copy of that tick, and `series` is the bucketed-in-DB result of the same sampler's already-persisted rows.
+So the two may differ by one sampling period (the card just sampled a new tick, while the bucket result is cached 5s and the not-yet-persisted tick is not in the chart); this is expected, not a bug.
 
 ---
 
