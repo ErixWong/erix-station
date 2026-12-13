@@ -11,7 +11,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
-import { engineDiagnosticNotice, summarizerFailureNotice } from '../lib/engine-notices.js';
+import { engineDiagnosticNotice, summarizerFailureNotice, maxRoundsCapNotice } from '../lib/engine-notices.js';
 
 const RUNNER_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -295,4 +295,43 @@ test('#442 已退役的 degradeKind 不许在代码里复活（注释可以提�
   assert.ok(!/degradeKind/.test(code),
     '`engine-notices.js` 的可执行代码里不许再读 `degradeKind`（0.30 起引擎不生产它；'
     + '摘要器失败是终局错误，由 `summarizerFailureNotice` 承接）');
+});
+
+// issue #1128：`max_rounds_cap`（撞轮数硬上限）在 runner 侧原本**一个字都不记**：父 run 只剩
+// `runs.termination` + 界面一行红字，子 run 连库里那一行都没有 ⇒「撞在第几轮 / 预算多少」无从回答。
+// 本族测钉两件事：① 纯函数只给这一类终局出一条 warn，且轮数/预算逐字进文案；
+// ② worker.js 的**接线形状**（worker 进程内跑不起来，本仓既有先例是钉源码形状，
+//    同 `model-metadata.test.js`）：两路都接、且轮预算只有一本账。
+test('#1128 撞轮数上限出一条 warn，轮数与预算逐字进文案', () => {
+  const notice = maxRoundsCapNotice({ termination: { reason: 'max_rounds_cap' }, rounds: 16, maxRounds: 24 });
+  assert.ok(notice, '撞墙必须出一条 notice，不能静默');
+  assert.equal(notice.level, 'warn');
+  for (const must of ['rounds=16', 'maxRounds=24', 'max_rounds_cap']) {
+    assert.ok(notice.msg.includes(must), `文案缺逐字片段「${must}」：${notice.msg}`);
+  }
+});
+
+test('#1128 非撞墙终局返回 null（不许把别的终局报成撞墙）', () => {
+  for (const termination of [{ reason: 'end_turn' }, { reason: 'failed' }, undefined, null, 'max_rounds_cap']) {
+    assert.equal(maxRoundsCapNotice({ termination, rounds: 3, maxRounds: 16 }), null,
+      `不该出告警的输入被报成撞墙：${JSON.stringify(termination) ?? String(termination)}`);
+  }
+  // 整个入参缺席（旧调用点形状）也不能抛。
+  assert.equal(maxRoundsCapNotice(), null);
+});
+
+test('#1128 worker.js 接线形状：成功/失败两路都接，且轮预算只有一本账', () => {
+  const src = fs.readFileSync(path.join(RUNNER_DIR, 'worker.js'), 'utf8');
+  const calls = src.match(/maxRoundsCapNotice\(\{/g) ?? [];
+  assert.equal(calls.length, 2,
+    `worker.js 里 maxRoundsCapNotice({ 出现 ${calls.length} 次，应为 2（成功路径 + 失败路径各一处）`);
+  assert.ok(src.includes('maxRounds: maxRoundsBudget,'),
+    'config.run.maxRounds 必须读那唯一一份预算快照，否则告警里的 maxRounds 不是引擎真的预算');
+  // ⚠ 上面那条 `includes` 本身**拦不住**回潮：告警那两处调用也含同样的片段。真正钉住「引擎入参
+  // 读的是快照」的是下面这条——全文件只允许出现一次 `parseMaxRounds(process.env.ERIX_MAX_ROUNDS)`
+  // （声明处）；写回 config 里就是第二次，两本账当场变红。
+  const reads = src.match(/parseMaxRounds\(process\.env\.ERIX_MAX_ROUNDS\)/g) ?? [];
+  assert.equal(reads.length, 1,
+    `\`parseMaxRounds(process.env.ERIX_MAX_ROUNDS)\` 在 worker.js 里出现 ${reads.length} 次，`
+    + '只允许 1 次（那唯一一份 maxRoundsBudget 的声明）；第二处 = 告警与引擎预算可能分叉');
 });

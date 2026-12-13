@@ -578,3 +578,40 @@ test('D15 worker 心跳接线：走 SHELL_LIVENESS.heartbeat（不走 emitEvent�
     '保活必须走 SHELL_LIVENESS heartbeat（走 emitEvent 会多一条用户可见事件）');
   assert.match(worker, /parentSignal: abortController\.signal/, '中止级联：父的 abortController.signal 必须递进去');
 });
+
+// ---------------------------------------------------------------------------
+// issue #1128 —— 子 run 撞轮数硬上限（`max_rounds_cap`）必须在日志里留下证据
+//
+// 子 run **不进 `runs` 表、也不产生 `tool_calls`** ⇒ 它撞墙在数据面上完全不可见；旧写法只在
+// 「原始 reason ≠ 归一 reason」时才记一行，而 `max_rounds_cap` 原样透传 ⇒ 连那一行都没有。
+// 本测钉两面：① 库的映射表（`TERMINATION_TO_STATE.max_rounds_cap === 'failed'`）**不许被改动影响**；
+// ② 那一行日志必须存在、必须是 warn、必须逐字带上「第几轮 / 预算多少 / 花了多久」。
+// ---------------------------------------------------------------------------
+test('#1128 D16 子 run 撞 max_rounds_cap：名册仍落 failed，日志出 warn 并带 rounds/maxRounds/elapsedMs', async () => {
+  // 时钟**必须递进**：定值时钟下 `elapsedMs` 恒为 0，那条断言就是空转（评审指出的空转面）。
+  let ticks = 0;
+  const h = harness({
+    engineResult: { finalText: 'half', termination: { reason: 'max_rounds_cap' }, rounds: 8 },
+    clock: () => (ticks += 1_000),
+  });
+
+  const run = await h.delegation.execute({ action: 'run', task: 't' }, parentContext());
+  const record = readRoster(h.delegation.rosterDir, run.runId);
+
+  // 库的终态映射（`tool.js:67-79`）：`max_rounds_cap → failed`，本改动只加日志，不许改这一格。
+  assert.equal(record.state, 'failed');
+  assert.equal(record.termination, 'max_rounds_cap');
+
+  const logged = h.logs.filter((l) => l.msg === 'delegate child finished');
+  assert.equal(logged.length, 1, '撞墙必须留下一行（旧写法因 raw===normalized 而静默）');
+  assert.equal(logged[0].level, 'warn', '撞墙在运维面要一眼看见（非撞墙仍是 info，见 D3）');
+  const f = logged[0].fields;
+  assert.equal(f.rounds, 8, '「撞在第几轮」必须逐字进日志');
+  assert.equal(f.maxRounds, 8, '「轮预算是多少」必须逐字进日志（harness 未覆盖 ⇒ = DEFAULT_CHILD_MAX_ROUNDS）');
+  assert.equal(f.reason, 'max_rounds_cap');
+  assert.equal(f.normalized, 'max_rounds_cap');
+  assert.ok(Number.isSafeInteger(f.elapsedMs) && f.elapsedMs > 0,
+    `elapsedMs 必须是递进时钟算出的正数：${f.elapsedMs}（定值 0 就说明 startedAt 没在引擎那一发之前取）`);
+  assert.equal(Object.hasOwn(f, 'state'), false,
+    '日志里不许硬写 state=completed（对撞墙是错的；终态归库的映射表判）');
+});
