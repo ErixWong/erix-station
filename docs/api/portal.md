@@ -2196,13 +2196,13 @@ Response `200` (`run.status` = the real state written by this call, no longer a 
 { "run": { "id": "9d3b2f1e-...", "status": "cancelling" } } // running branch
 ```
 
-最终终止结果通过 SSE 的 `run_end` 事件（`termination: { "reason": "aborted" }`，依据：erix-agent v0.3.5 `src/loop.js:712`）与 run 状态收敛体现；前端调本端点后应继续听 SSE，不要轮询。**两条路径的 SSE 差别**：`running` 分支的 `run_end` 由 worker 的 U2 终态合成；`queued` 分支无 worker 参与，portal 已把行写终态（本端点不合成 `run_end` 事件行）——前端的「运行中」靠重取会话详情的 `active_run_id` 摘除。
+The final termination result surfaces through the SSE `run_end` event (`termination: { "reason": "aborted" }`, basis: erix-agent v0.3.5 `src/loop.js:712`) and through the run state converging; after calling this endpoint the frontend should keep listening to SSE, not poll. **The SSE difference between the two paths**: on the `running` branch the `run_end` is synthesised by the worker's U2 terminal write; on the `queued` branch no worker takes part and portal has already written the row's terminal state (this endpoint does not synthesise a `run_end` event row) —— the frontend's `运行中` indicator is lifted by re-fetching the session detail, which drops `active_run_id`; gloss: "running", program-emitted UI labels portal/frontend/src/i18n/locales/zh-CN.ts:1089 and portal/frontend/src/i18n/locales/zh-CN.ts:596.
 
-幂等：重复停止仍 `200`（命中已在 `cancelling` 的行，或本端点已写入的 `termination.detail='cancelled_before_start'` 终态行），**零新增副作用**。
+Idempotent: a repeated stop still returns `200` (it hits a row already in `cancelling`, or the terminal row this endpoint already wrote with `termination.detail='cancelled_before_start'`), with **zero new side effects**.
 
-错误：`404 not_found`；`409 no_active_run`（无进行中 run）。
+Errors: `404 not_found`; `409 no_active_run` (no run in progress).
 
-> ⚠ **未覆盖（#277 下一片）**：`running → cancelling` 后若容器死掉 / worker 再不报终态，`cancelling` 无人收敛（reaper 只看已领起且租约过期的行，认领 SQL 又排除 `cancelling`）。心跳 `stop_run_ids` 只把停止信号送给**还活着的** worker，不是通用兜底。
+> ⚠ **Not covered (next slice of #277)**: after `running → cancelling`, if the container dies / the worker never reports a terminal state again, nothing converges `cancelling` (the reaper only looks at rows already claimed whose lease has expired, and the claim SQL again excludes `cancelling`). The heartbeat `stop_run_ids` only delivers the stop signal to workers that are **still alive**; it is not a general fallback.
 
 ### 4.5a `POST /api/sessions/:id/ai-title`（issue #114：AI 改名）
 
