@@ -202,7 +202,7 @@ docker compose --env-file deploy/.env -f deploy/docker-compose.yml exec station-
 不再匹配时**拒绝启动**（增量文件见 `portal/src/migrate.js:346-348`，冻结的 baseline
 `docs/data/schema.sql` 见 `portal/src/migrate.js:318-322`）。所以改一个已应用的迁移——哪怕一行注释——
 就会在它下次启动时弄坏每个现存数据库（一次只改注释的编辑就正好干过这事；见
-`deploy/migrations/README.md` "baseline 校验和失配了怎么办"，issue #977）。新的 schema 演进永远是
+`deploy/migrations/README.md` "What to do when the baseline checksum mismatches (the recovery path, issue #977)"）。新的 schema 演进永远是
 `deploy/migrations/` 里一个**新**文件。
 
 ## 5. 健康检查

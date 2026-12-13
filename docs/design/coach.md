@@ -1,141 +1,143 @@
-# coach —— 进度教练（会话空闲督促）
+# coach —— progress coach (urging an idle session)
 
-> **状态**：设计稿 v2（已过一轮独立评审，10 处必修已改）。实现未开工。判据见 §13，落地切片见 §14。
-> **定位**：**内置功能**。不是宏（`macro-kinds` 的第 5 个 kind），也不是"扩展/脚本"（本仓库没有、也不引入第三类机制）。
-> 为什么是内置 ⇒ §1；它与 pi 的 `coach` 扩展的对应关系 ⇒ §2。
+> **Language:** English · [简体中文](coach.zh.md)
 
----
-
-## 0. 一句话
-
-会话停下来了（没有活跃 run、没有排队消息），且超过设定时长还没人动它 —— 平台请**一个独立的判定**看一眼"还差什么"，
-判定还有具体未完成项就直接把下一句具体动作投回会话让它接着做；判定已完成 / 卡住 / 连续 6 次仍在催 ⇒ **自动关掉自己**并在面板上说明原因。
-
-**它不是"定时催一下"**：催不催由独立判定决定，不由主 agent 自报（自证那一套在 pi 那边已经付过账，见 §2 末）。
+> **Status**: design draft v2 (went through one independent review, the 10 required fixes applied). Implementation not started yet. The acceptance criteria are in §13, the delivery slices in §14.
+> **Positioning**: **a built-in feature**. Not a macro (the 5th kind of `macro-kinds`), and not an "extension / script" either (this repo has none and will not introduce a third kind of mechanism).
+> Why it is built-in ⇒ §1; its mapping onto pi's `coach` extension ⇒ §2.
 
 ---
 
-## 1. 为什么是内置功能（而不是宏 / 扩展）
+## 0. In one sentence
 
-宏目录是**配置型**的：触发条件取自事件表（`03` §14）的**枚举 `state`**、动作取自 12 个动作（`03` §15）、
-参数只能是数据（§15.2）、**零分支**（§4.1）。coach 三条都不满足：
+The session has come to a halt (no active run, no queued message), and nobody has touched it for longer than the configured duration —— the platform asks **an independent verdict** to take a look at "what is still missing",
+If the verdict still finds concrete unfinished items, it posts the next concrete action straight back into the session so it keeps working; if the verdict is done / stuck / still nagging 6 times in a row ⇒ **it switches itself off** and states the reason on the panel.
 
-| 判据（§1.1 四问） | coach |
+**It is not "a periodic nag"**: whether to nag is decided by the independent verdict, not by the main agent's self-report (that whole self-attestation scheme has already been paid for over on the pi side, see the end of §2).
+
+---
+
+## 1. Why it is a built-in feature (and not a macro / an extension)
+
+The macro catalog is **configuration-shaped**: the trigger condition comes from an **enumerated `state`** of the event table (`03` §14), the actions come from the 12 actions (`03` §15),
+parameters can only be data (§15.2), and there are **zero branches** (§4.1). coach satisfies none of the three:
+
+| The criterion (the four questions of §1.1) | coach |
 |---|---|
-| 触发条件是事件表里能枚举的 `state` 吗 | **不是**：它是"距上次停下 ≥ 生效间隔"这类**连续量 + 退避状态机**，事件表里没有也不该有 |
-| 动作是 12 个动作的组合，且**零分支**吗 | 部分是（投话 / 通知），但"先请判定、再按判定决定投什么"是**分支** |
-| 参数只能是数据、**不含行为**吗 | **不能**：退避倍数、判定提示词、判定用的模型 —— 都不是数据 |
-| 不需要专属状态与专属控件吗 | **需要**：下次检查倒计时、上次判定 + 一句建议、自动关的原因、间隔下拉、"现在检查一次" |
+| Is the trigger condition an enumerable `state` in the event table | **No**: it is of the kind "time since the last halt ≥ the effective interval" —— a **continuous quantity + a backoff state machine**, which the event table neither has nor should have |
+| Are the actions a combination of the 12 actions, with **zero branches** | Partly (posting a message / notifying), but "first ask the verdict, then decide what to post according to the verdict" is **a branch** |
+| Can the parameters only be data, **containing no behavior** | **No**: the backoff multiplier, the verdict prompt, the model the verdict runs on —— none of them are data |
+| Are dedicated state and dedicated controls unneeded | **Needed**: the countdown to the next check, the last verdict + one line of advice, the reason for the auto-shutoff, the interval dropdown, `现在检查一次` — "Check now", the i18n key coach.panel.checkNow at portal/frontend/src/i18n/locales/zh-CN.ts:2484 / en.ts:2506 |
 
-后两问为否、第一问为否 ⇒ **内置**。
+The last two questions answer no and the first question answers no too ⇒ **built-in**.
 
-**被否决的三种形态**（都试过，逐条给理由，避免以后重开）：
+**The three rejected shapes** (all of them were tried, with a reason per item, so this is not reopened later):
 
-| 形态 | 否决理由 |
+| Shape | Reason for rejection |
 |---|---|
-| 第 5 个宏 kind | 要动 `portal/shared/macro-kinds.js` 三处（`KINDS:17` / `KIND_SCOPE:28` / `KIND_SCHEMA:54`）+ 评估分支 + 分派分支 + 防漂测试 + 管理台展示；而模板只能管理员建（路由注册在 `portal/src/http.js:1970-1983`，业务在 `portal/src/macro-routes.js:277` 的 `adminCreateTemplate`），用户开关得靠"自动建模板 + 建订阅"绕过去 —— 把**代码**伪装成**配置** |
-| 通用扩展面（事件总线 + manifest + 注册表） | **为一个负载造通用层**。站内已记过账：`event-platform/01-decision-and-feasibility.md` §6.6 第 1 条「一个负载 = 没有『通用』的证据」，同型错是 D8（预支 worktree 复杂度后整块拆掉）。真出现第二个同形需求时**抄骨架，不抽骨架** |
-| 斜杠命令（pi 的形状） | 本站没有命令面；而且"要靠命令才看得见状态"正是要修的病（§10） |
+| A 5th macro kind | Would have to touch three places in `portal/shared/macro-kinds.js` (`KINDS:17` / `KIND_SCOPE:28` / `KIND_SCHEMA:54`) + an evaluation branch + a dispatch branch + an anti-drift test + the admin-console display; and templates can only be created by admins (the route is registered at `portal/src/http.js:1970-1983`, the business logic is `adminCreateTemplate` at `portal/src/macro-routes.js:277`), so the user-side switch would have to be worked around via "auto-create a template + create a subscription" —— dressing **code** up as **configuration** |
+| A general extension surface (an event bus + a manifest + a registry) | **Building a general layer for one payload.** The bill is already recorded in-repo: `event-platform/01-decision-and-feasibility.md` §6.6 item 1 "one payload = no evidence of 'general'", and the same-shaped mistake is D8 (pre-paying worktree complexity, then tearing the whole block down). When a second same-shaped need really shows up, **copy the skeleton, do not extract the skeleton** |
+| A slash command (pi's shape) | This site has no command surface; and "having to use a command just to see the state" is exactly the disease being fixed (§10) |
 
-> **"灵活"的出口不在平台层**：要自定义逻辑就走宏 A3（起一个 run 跑任意任务），逻辑写在任务文本 / 仓库 skill / 提示词里；
-> 再往里就是 `03` §1 被否掉的"用户可写规则语言"（连带权限模型、成本不可预估三件一起回来）。
+> **The exit for "flexibility" is not at the platform layer**: to customise the logic, take macro A3 (start a run to execute an arbitrary task) and write the logic in the task text / a repo skill / the prompt;
+> any deeper than that is the "user-writable rule language" rejected in `03` §1 (bringing the permission model and unpredictable costs back along with it —— all three at once).
 
-### 1.1 判据（已补进 `03-macro-model-and-catalog.md` §1.1）
+### 1.1 The criterion (already added into `03-macro-model-and-catalog.md` §1.1)
 
-一条新需求该做成**宏**还是**内置功能**，四问全过 ⇒ 宏；任一项不过 ⇒ 内置：
+Whether a new requirement should become a **macro** or **a built-in feature**: pass all four questions ⇒ macro; fail any one ⇒ built-in:
 
-1. 触发条件是事件表里**已枚举**的 `state` 吗？（注意：`silent` 这类 `state` 背后可以是连续量算出来的——
-   连续阈值本身不违规；**违规的是让宏自己去算"现在算不算进入该 state"**）
-2. 动作是 12 个动作的组合，且**零分支**吗？
-3. 参数只能是数据（枚举 / 整数 / 时长 / 路径 / 文本），且**不含行为**（提示词 / 模型 / 策略）吗？
-4. 不需要专属状态与专属控件吗？
+1. Is the trigger condition a `state` that is **already enumerated** in the event table? (Note: behind a `state` like `silent` there can be something computed out of a continuous quantity ——
+   a continuous threshold itself is not a violation; **the violation is letting the macro itself compute "whether we count as having entered this state now"**)
+2. Are the actions a combination of the 12 actions, with **zero branches**?
+3. Can the parameters only be data (enumerations / integers / durations / paths / texts), and **contain no behavior** (prompts / models / policies)?
+4. Are dedicated state and dedicated controls unneeded?
 
 ---
 
-## 2. 与 pi 的 `coach` 扩展的对应关系
+## 2. The correspondence with pi's `coach` extension
 
-pi 的 coach 是**会话运行时的插件**（`session_start` 起 timer、`agent_settled` 记时间、`pi.sendMessage({triggerTurn})` 唤醒会话、
-`pi-subagents` RPC 起判官）。erix-agent **没有对等物**：它是一次 `runToolLoop` 的库，`capabilities.hooks` 的 18 个回调
-全部在 run 内（`docs/host-consumer-contract.md` §capabilities），run 返回后引擎不再持有任何东西 ⇒ 没有 timer、没有会话所有权、
-没有"往空闲会话投一句话"的 API。所以 coach 的五件套在 station 里这样落地：
+pi's coach is **a plugin in the session runtime** (`session_start` starts the timer, `agent_settled` records the time, `pi.sendMessage({triggerTurn})` wakes the session,
+`pi-subagents` RPC starts the judge). erix-agent has **no counterpart**: it is a library for a single `runToolLoop`, and the 18 callbacks of `capabilities.hooks`
+are all inside the run (`docs/host-consumer-contract.md` §capabilities); after the run returns the engine no longer holds anything ⇒ there is no timer, no session ownership,
+no API for "post a single sentence into an idle session". So the 5-piece set of coach is landed in station like this:
 
-| 件 | pi | station |
+| component | pi | station |
 |---|---|---|
-| 定时器 | 会话进程内 `setInterval` | portal 的**第 11 个**常驻循环（`portal/src/cli.js:154-166` 现有 10 项：materializer / onboarding / offboarding / routes / routes-drift / macro-eval / macro-sweep / provisioner / reaper / system-metrics） |
-| 五条件闸 | armed ∧ 空闲 ∧ 无排队 ∧ 无在飞子任务 ∧ 到点 | 一条 SQL + JS 闸（§4）；**"在飞子任务"这条不移植**：delegation 是父 run 内的嵌套 `runToolLoop`（`runner/worker.js:949-1093`），子跑的时候父 run 仍是 `running` |
-| 督促 | `pi.sendMessage({triggerTurn})` | `postMessage`（`portal/src/sessions.js:862`，自带"同会话只能一个活跃 run"的 409，`:911`） |
-| 判官 | 独立子 agent（有工具） | **portal 侧一次 chat 调用**（§5）；容器内只读审查 run 是备选，见 §5.4 |
-| 状态 | `<cwd>/.pi/coach.json` | DB 表 `session_coach`（§3）—— 不变式 3：DB 是真相，容器是牲口 |
-| 会话保命 lease | 注册 pi-web liveness lease | 不需要（station 没有 idle 会话回收） |
+| the timer | `setInterval` inside the session process | portal's **11th** resident loop (`portal/src/cli.js:154-166` currently has 10 items: materializer / onboarding / offboarding / routes / routes-drift / macro-eval / macro-sweep / provisioner / reaper / system-metrics) |
+| the five-condition gate | armed ∧ idle ∧ no queued message ∧ no in-flight subtask ∧ due | one SQL query + a JS gate (§4); **the "in-flight subtask" condition is not ported**: delegation is a nested `runToolLoop` inside the parent run (`runner/worker.js:949-1093`), while the child runs the parent run is still `running` |
+| the nudge | `pi.sendMessage({triggerTurn})` | `postMessage` (`portal/src/sessions.js:862`, which comes with a 409 for "only one active run per session", `:911`) |
+| the judge | an independent sub-agent (with tools) | **one chat call on the portal side** (§5); a read-only review run inside the container is the fallback, see §5.4 |
+| the state | `<cwd>/.pi/coach.json` | the DB table `session_coach` (§3) —— invariant 3: the DB is the truth, the container is expendable |
+| the session-liveness lease | register a pi-web liveness lease | not needed (station has no idle-session reclamation) |
 
-**照抄的三条纪律**：① 判官不是主 agent 自己（自证可以一句话让教练闭嘴）；② 协议行**机械解析**，不做语义猜测；
-③ 判官不持有权力（停不停由宿主读结论后执行）。
+**The three disciplines copied verbatim**: ① the judge is not the main agent itself (self-attestation can shut the coach up with a single sentence); ② the protocol line is **parsed mechanically**, with no semantic guessing;
+③ the judge holds no power (whether to stop is decided by the host after it reads the verdict).
 
-**故意不照抄的一条**：pi 在判官起不来时"降级成一条通用督促"。本站**不降级**——判定失败就当本拍没发生（§5.5），
-因为盲催是纯成本，而 pi 那边没有别的证据来源才必须降级。
+**The one discipline deliberately not copied**: when the judge fails to come up, pi "degrades into a generic nudge". This site **does not degrade** —— a failed verdict is treated as if this tick never happened (§5.5),
+because a blind nudge is pure cost, and pi has to degrade only because it has no other source of evidence.
 
 ---
 
-## 3. 状态模型
+## 3. The state model
 
-新表 `session_coach`（迁移 `0051-session-coach.sql`）。**一行一会话，且只在用户第一次打开开关时创建**
-（没有行 ⇒ 所有读侧按"关"处理）。形状照 `queued_inputs`（`deploy/migrations/0024-queued-inputs.sql:22`）。
+The new table `session_coach` (migration `0051-session-coach.sql`). **One row per session, and it is created only when the user turns the switch on for the first time**
+(no row ⇒ every read side treats it as "off"). The shape follows `queued_inputs` (`deploy/migrations/0024-queued-inputs.sql:22`).
 
-> **为什么"没有行"就是关**：行的存在性只是**存储细节**，真正的状态在 `enabled` / `disabled_reason` / `judging_at` 上。
-> 反过来（每个会话都建一行）要付三笔账：① 存量会话要回填、新会话要建行（多一条写路径）；
-> ② 从没开过的行必须有个 `disabled_reason`，只能新造一个"从没开过"的值，或者写 `user_off`（那是撒谎）；
-> ③ 候选查询要扫全部会话再过滤。**"定时器开着但没动作"和行存在性无关**——
-> 那是 `enabled=true` 且闸门挡下（`waiting` / `due`，§11），是一等状态。
-> 若将来要"默认开"（本单明确不做），才轮到"每会话一行"这套账。
+> **Why "no row" means off**: the existence of a row is only a **storage detail**, the real state is on `enabled` / `disabled_reason` / `judging_at`.
+> The opposite (create a row for every session) would incur three costs: ① existing sessions need backfilling and new sessions need a row created (one more write path);
+> ② a row that was never opened must have a `disabled_reason`, and you can only invent a new value "never opened", or write `user_off` (which would be a lie);
+> ③ the candidate query would scan all sessions and then filter. **"The timer is on but there is no action" has nothing to do with row existence** ——
+> that is `enabled=true` and blocked by the gate (`waiting` / `due`, §11), which is a first-class state.
+> only if we later want "on by default" (this ticket explicitly does not do it) would the "one row per session" costs come into play.
 
 ```sql
 CREATE TABLE session_coach (
   session_id       uuid PRIMARY KEY REFERENCES chat_sessions (id) ON DELETE CASCADE,
   enabled          boolean NOT NULL,
   interval_ms      integer NOT NULL DEFAULT 1200000
-                   CHECK (interval_ms BETWEEN 300000 AND 14400000),   -- 5 分钟 … 4 小时
-  nudge_count      integer NOT NULL DEFAULT 0,                      -- 连续 CONTINUE 计数（退避与升级都用它）
-  fail_count       integer NOT NULL DEFAULT 0,                      -- 连续"判定/投递失败"计数（§5.5）
-  ticked_at        timestamptz,                                     -- 调度水位线：循环最后一次**评估**这个会话（无论结果）
-  checked_at       timestamptz,                                     -- 判定水位线：最后一次**成功判定**
-  nudged_at        timestamptz,                                     -- 最后一次真的投了督促
-  judging_at       timestamptz,                                     -- 单飞租约：正在判定（TTL 5 分钟，§4.4）
-  nudged_day       date,                                            -- 日上限的桶：`(now() AT TIME ZONE 'Asia/Shanghai')::date`
-  nudged_day_count integer NOT NULL DEFAULT 0,                      -- 该会话当日**已投递**次数
+                   CHECK (interval_ms BETWEEN 300000 AND 14400000),   -- 5 minutes … 4 hours
+  nudge_count      integer NOT NULL DEFAULT 0,                      -- consecutive CONTINUE count (both backoff and escalation use it)
+  fail_count       integer NOT NULL DEFAULT 0,                      -- consecutive "verdict/delivery failure" count (§5.5)
+  ticked_at        timestamptz,                                     -- the scheduling watermark: the last time the loop **evaluated** this session (regardless of the outcome)
+  checked_at       timestamptz,                                     -- the verdict watermark: the last **successful verdict**
+  nudged_at        timestamptz,                                     -- the last time a nudge was actually posted
+  judging_at       timestamptz,                                     -- single-flight lease: currently judging (TTL 5 minutes, §4.4)
+  nudged_day       date,                                            -- the daily-cap bucket: `(now() AT TIME ZONE 'Asia/Shanghai')::date`
+  nudged_day_count integer NOT NULL DEFAULT 0,                      -- the number of nudges **already posted** for this session that day
   last_verdict     text CHECK (last_verdict IN ('done','continue','blocked','unclassified')),
-  last_advice      text,                                            -- 判定给的那一句（≤500 字）
-  last_error       text,                                            -- 失败的一句话（面板可见，不许静默）
+  last_advice      text,                                            -- the one sentence the verdict gives (≤500 chars)
+  last_error       text,                                            -- the one sentence about the failure (visible on the panel, no silencing allowed)
   disabled_reason  text CHECK (disabled_reason IN
                      ('user_off','done','blocked','escalated','user_stop','degraded','archived')),
   created_at       timestamptz NOT NULL DEFAULT now(),
   updated_at       timestamptz NOT NULL DEFAULT now(),
-  -- 行只在"开过"之后存在 ⇒ 关着必有原因；开着必无原因。两个方向都能表达，且初始态不可表示。
+  -- rows exist only after "having been opened" ⇒ if off there must be a reason; if on there must be none. Both directions are expressible, and the initial state is inexpressible.
   CHECK ((enabled) = (disabled_reason IS NULL))
 );
 CREATE INDEX session_coach_enabled_idx ON session_coach (enabled) WHERE enabled;
 ```
 
-字段纪律：
+Field discipline:
 
-- **`ticked_at` 与 `checked_at` 是两件事**：前者是"循环最近一次看过它"（**每拍都写**，含被闸门挡下的拍），
-  后者是"最近一次真的判出结果"（只在判定成功后写，`09` §1.1 的顺序红线：先求值成功、再推进水位线）。
-  **健康判定看 `ticked_at`**（`now - ticked_at > 3 × 60s` ⇒ 循环没在跑），**不看 `checked_at`**——
-  否则一个正常等 20 分钟的会话会被误报成"判定挂了"。
-- **间隔闸用的是 `runs.ended_at`，不是任何一个 coach 时间戳**："距上次真的停下多久"是会话的事实。
-- **日上限靠 `nudged_day` / `nudged_day_count` 自己记**：不去数 `runs`——`trigger_kind='synthetic'` 的 run 里
-  既有宏任务、审查 run，也有教练督促，数不出归属；`macro_runs` 那本账只记宏。
-  跨日归零与自增**在一条 UPDATE 里**：`nudged_day_count = CASE WHEN nudged_day = $today THEN nudged_day_count + 1 ELSE 1 END, nudged_day = $today`。
-- **`fail_count` 是"连续失败"**：任何一次成功判定（含 DONE/BLOCKED）归零。
-- 不进 `chat_sessions`：baseline 冻结（`deploy/migrations/README.md:7-9`），且这一行是**可选状态**，不是会话的固有属性。
+- **`ticked_at` and `checked_at` are two different things**: the former is "the last time the loop looked at it" (**written every tick**, including ticks blocked by the gate),
+  the latter is "the last time it really produced a verdict" (written only after a verdict succeeds, `09` §1.1's ordering red line: evaluate successfully first, then advance the watermark).
+  **health is judged by `ticked_at`** (`now - ticked_at > 3 × 60s` ⇒ the loop is not running), **not by `checked_at`** ——
+  otherwise a session normally waiting 20 minutes would be falsely reported as "the verdict is broken".
+- **the interval gate uses `runs.ended_at`, not any coach timestamp**: "how long since it last really stopped" is a fact about the session.
+- **the daily cap is recorded by `nudged_day` / `nudged_day_count` themselves**: rather than counting `runs` —— among the runs with `trigger_kind='synthetic'`
+  there are macro tasks, review runs, and coach nudges alike, so the ownership cannot be counted; the `macro_runs` ledger only records macros.
+  the cross-day reset-to-zero and the increment happen **in a single UPDATE**: `nudged_day_count = CASE WHEN nudged_day = $today THEN nudged_day_count + 1 ELSE 1 END, nudged_day = $today`.
+- **`fail_count` is "consecutive failures"**: any successful verdict (including DONE/BLOCKED) resets it to zero.
+- it does not go into `chat_sessions`: the baseline is frozen (`deploy/migrations/README.md:7-9`), and this row is **optional state**, not an inherent property of the session.
 
 ---
 
-## 4. 循环：一拍做什么
+## 4. The loop: what one tick does
 
-`portal/src/coach.js`，接线在 `portal/src/cli.js`（与 `macro-eval` 同一处），周期 **60s**（复用 `EVAL_INTERVAL_MS`，`portal/shared/macro-kinds.js:129`）。
-启动即跑一拍（进程重启后最该立刻对账），`unref` 定时器，shutdown 里 `stop()`。
+In `portal/src/coach.js`, wired up in `portal/src/cli.js` (the same place as `macro-eval`), period **60s** (reuses `EVAL_INTERVAL_MS`, `portal/shared/macro-kinds.js:129`).
+On startup it runs one tick right away (right after a process restart is exactly when reconciliation matters most), with an `unref` timer, and `stop()` in shutdown.
 
-### 4.1 候选查询（一拍一条 SQL）
+### 4.1 The candidate query (one SQL per tick)
 
 ```sql
 SELECT c.session_id, c.interval_ms, c.nudge_count, c.fail_count, c.nudged_day, c.nudged_day_count,
@@ -163,453 +165,453 @@ SELECT c.session_id, c.interval_ms, c.nudge_count, c.fail_count, c.nudged_day, c
    AND r.ended_at IS NOT NULL                                       -- ⑧
 ```
 
-时间闸（`now - r.ended_at >= effectiveIntervalMs(c)`）在 JS 里算，因为退避依赖 `nudge_count` 与 `fail_count`。
+The time gate (`now - r.ended_at >= effectiveIntervalMs(c)`) is computed in JS, because the backoff depends on `nudge_count` and `fail_count`.
 
-### 4.2 闸门（任一命中 ⇒ 本会话本拍什么都不做，但仍写 `ticked_at`）
+### 4.2 The gate (any one hit ⇒ the session does nothing this tick, but still writes `ticked_at`)
 
-| # | 闸 | 判据 | 命中后 |
+| # | gate | criterion | on hit |
 |---|---|---|---|
-| ① | 会话已归档 | `chat_sessions.status <> 'active'` | **自动关**（`disabled_reason='archived'`）；归档动作本身也顺手关（§6） |
-| ② | 用户已禁用 / 离职中 | `users.status <> 'active'` | 不参与（offboarding 会把 run 打成 `aborted`，别把它当"用户按停止"） |
-| ③ | 非人类会话 | `origin <> 'human'` | 不参与（宏会话 / 审查会话由各自的机制管） |
-| ④ | 容器不可用 | 无 `status<>'removed' ∧ revoked_at IS NULL` 的容器 | 跳过（否则 `postMessage` 必抛 `no_active_container`，白判一次） |
-| ⑤ | 有活跃 run | `runs.status ∈ queued/running/cancelling` | 跳过 |
-| ⑥ | 有排队消息 | `queued_inputs.status ∈ pending/delivering` | 跳过（用户正要说） |
-| ⑦ | 已有判定在飞 | `judging_at` 在 5 分钟租约内 | 跳过（§4.4） |
-| ⑧ | 没跑过 | 没有终态 run（`ended_at IS NULL`） | 跳过（没有可判的证据） |
-| ⑨ | 没到点 | `now - ended_at < 生效间隔` | 跳过 |
-| ⑩ | 日上限 | 会话当日已投 ≥ 20 **或** 该用户当日已投 ≥ 60 | 跳过（**不关**，只停到明天） |
+| ① | session archived | `chat_sessions.status <> 'active'` | **auto-off** (`disabled_reason='archived'`); the archive action itself also closes it in passing (§6) |
+| ② | user disabled / leaving | `users.status <> 'active'` | not eligible (offboarding marks the run as `aborted`; do not treat it as "the user pressed stop") |
+| ③ | non-human session | `origin <> 'human'` | not eligible (macro sessions / review sessions are handled by their own mechanisms) |
+| ④ | container unavailable | no container with `status<>'removed' ∧ revoked_at IS NULL` | skip (otherwise `postMessage` always throws `no_active_container`, a wasted verdict) |
+| ⑤ | active run exists | `runs.status ∈ queued/running/cancelling` | skip |
+| ⑥ | queued message exists | `queued_inputs.status ∈ pending/delivering` | skip (the user is about to speak) |
+| ⑦ | a verdict already in flight | `judging_at` within the 5-minute lease | skip (§4.4) |
+| ⑧ | never ran | no terminal run (`ended_at IS NULL`) | skip (no evidence to judge) |
+| ⑨ | not yet due | `now - ended_at < effectiveIntervalMs` | skip |
+| ⑩ | daily cap | the session has posted ≥ 20 that day **or** that user has posted ≥ 60 that day | skip (**does not turn off**, only pauses until tomorrow) |
 
-**退避**：`effectiveIntervalMs = interval_ms × 2^min(nudge_count, 2)`，封顶 4 倍。
-默认 20 分钟 ⇒ 实际是 **20 → 40 → 80 分钟**（封顶 80）。真没活 / 判定误判时不会每 20 分钟尬聊一次（照 pi 的实测结论）。
+**The backoff**: `effectiveIntervalMs = interval_ms × 2^min(nudge_count, 2)`, capped at 4x.
+Default 20 minutes ⇒ in practice **20 → 40 → 80 minutes** (capped at 80). When there really is no work / the verdict is a false positive, it will not force an awkward chat every 20 minutes (per pi's measured conclusion).
 
-**失败退避**（§5.5）：连续失败时下一次尝试也翻倍（`× 2^min(fail_count, 2)`），避免"绑定坏了就每 60 秒烧一次判定"。
+**Failure backoff** (§5.5): after consecutive failures the next attempt also doubles (`× 2^min(fail_count, 2)`), to avoid "burning a verdict every 60 seconds once the binding is broken".
 
-### 4.3 一拍的处理预算与去重
+### 4.3 One tick's processing budget and dedup
 
-- **tick 自身重入时等同一轮**（照 `macro-eval.js:183` 的 `inflight`：`if (inflight) return inflight` ——
-  不是"丢掉这一拍"，是**不并发**）。
-- **一拍最多处理 5 个会话**（`COACH_MAX_PER_TICK`），按 `ended_at` 升序（等得最久的先判），剩下的下一拍继续。
-  理由：判定是一次真实 LLM 调用，armed 会话多起来时一拍串行 N 次会把 60s 周期撑爆。
-- 单会话判定失败**不影响**同拍其它会话（逐个 try/catch，`last_error` 各自记）。
-- **容器 capacity 是 2**（`runner/agentd.js:60`）：教练起的 run 会与同容器其它 run 争槽位，排队是正常结果、不是失败。
-  一拍 5 个会话 ≠ 同时起 5 个 run：它们各自排队，教练只等"投递成功"，不等 run 结束。
-- **单副本前提**（与 SSE hub、`macro-eval` 同一前提）：一拍只有一个进程在跑。**多副本部署时这一条会变成"两个进程各催一次"**——
-  届时必须先加 `pg_advisory_xact_lock(hashtext('coach:' || session_id))`（或给 `postMessage` 传幂等键），否则不许上多副本。
-  判据写在代码注释里，别只写在文档里。
+- **when the tick itself re-enters, it awaits the same round** (per `macro-eval.js:183`'s `inflight`: `if (inflight) return inflight` ——
+  not "drop this tick", but **no concurrency**).
+- **one tick processes at most 5 sessions** (`COACH_MAX_PER_TICK`), ordered by `ended_at` ascending (the longest-waiting is judged first), the rest continue on the next tick.
+  Reason: the verdict is a real LLM call; when armed sessions pile up, running N of them serially in one tick would blow past the 60s period.
+- a single session's verdict failure **does not affect** the other sessions in the same tick (try/catch per session, `last_error` recorded for each)
+- **container capacity is 2** (`runner/agentd.js:60`): runs the coach starts contend for slots with other runs in the same container; queueing is a normal outcome, not a failure.
+  5 sessions in one tick ≠ starting 5 runs at once: they each queue separately, and the coach only waits for the post to succeed, not for the run to end.
+- **single-replica premise** (the same premise as the SSE hub and `macro-eval`): only one process runs per tick. **Under a multi-replica deployment this turns into "two processes each nudging once"**——
+  by then you must first add `pg_advisory_xact_lock(hashtext('coach:' || session_id))` (or pass an idempotency key to `postMessage`), otherwise multi-replica is not allowed.
+  put the criterion in a code comment, not only in the doc.
 
-### 4.4 单飞租约（自动与手动共用一把锁）
+### 4.4 The single-flight lease (automatic and manual share one lock)
 
-`judging_at` 是一把 **CAS 租约**，自动 tick 与 `POST .../check` **都必须先抢到它**才能调判定：
+`judging_at` is a **CAS lease**; both the automatic tick and `POST .../check` **must acquire it first** before invoking the verdict:
 
 ```sql
 UPDATE session_coach SET judging_at = now()
  WHERE session_id = $1 AND enabled
    AND (judging_at IS NULL OR judging_at < now() - interval '5 minutes')
-RETURNING 1;      -- 空 ⇒ 409 coach_busy（有人正在判）
+RETURNING 1;      -- empty ⇒ 409 coach_busy (someone is already judging)
 ```
 
-抢不到就不判、不投（这一条同时挡住"连点 5 次现在检查"）。**租约不自动释放**：判定结束（成功或失败）时 `judging_at = NULL`，
-进程崩溃留下的租约靠 5 分钟 TTL 自然过期。**投递前必须重查** `enabled` 与 `nudge_count` 未变（用户在判定期间关了开关 ⇒ 丢弃这次结果，不投）。
+If it cannot be acquired, there is no verdict and no post (this also blocks "clicking check-now 5 times in a row"). **The lease is not released automatically**: when the verdict finishes (success or failure), `judging_at = NULL`,
+A lease left behind by a process crash expires naturally via the 5-minute TTL. **Before posting, re-check** that `enabled` and `nudge_count` are unchanged (if the user turned the switch off during the verdict ⇒ discard this result, do not post).
 
 ---
 
-## 5. 判定
+## 5. The verdict
 
-### 5.1 证据包（上限 8 KiB，照 `macro-review.js:43` 的 `MAX_BRIEF_BYTES` 先例）
+### 5.1 The evidence bundle (cap 8 KiB, following the precedent of `MAX_BRIEF_BYTES` at `macro-review.js:43`)
 
-| 证据 | 来源 | 截断 / 取不到时 |
+| evidence | source | truncation / when unavailable |
 |---|---|---|
-| 会话标题 / cwd | `chat_sessions` | 原样；`cwd` 为 null ⇒ 直接记"无 git 证据" |
-| 最近 3 条**用户**轮 | `fetchUserTextTurns`（`portal/src/session-text.js:124`） | 各 500 字（按 §7.2 修正后已排除合成轮） |
-| 最后一条 assistant 正文 | `fetchRunAssistantText`（`:156`） | 4000 字 |
-| 最后 run 的 `termination.reason` / `ended_at` | `runs` | 原样 |
-| git 状态 | `getGitLight`（`portal/src/gitlight.js:377`） | light + 各仓库 dirty/untracked 计数 + `partial` 标记 |
-| 教练自己的历史 | `session_coach` | 今日已投 N 次 + 上次判定与建议（防判官每拍给同一句） |
+| session title / cwd | `chat_sessions` | as-is; `cwd` is null ⇒ record "no git evidence" directly |
+| the last 3 **user** turns | `fetchUserTextTurns` (`portal/src/session-text.js:124`) | 500 chars each (synthetic turns already excluded after the §7.2 fix) |
+| the last assistant body | `fetchRunAssistantText` (`:156`) | 4000 chars |
+| the last run's `termination.reason` / `ended_at` | `runs` | as-is |
+| git status | `getGitLight` (`portal/src/gitlight.js:377`) | light + per-repo dirty/untracked counts + the `partial` flag |
+| the coach's own history | `session_coach` | posted N times today + the last verdict and advice (so the judge does not give the same line every tick) |
 
-⚠ **`getGitLight` 会抛错，不会自己"降级成证据"**：它校验 `cwd`（非法 ⇒ `validation_failed`）、目录缺失 ⇒ `not_found`、
-缺 `userSpaceRoot`/`fdeName` ⇒ `internal`。**必须 try/catch 包住**，四种情形（`cwd` 为 null / 目录不在 / 无仓库 / 无 git 可执行）
-一律在证据包里写"无 git 证据"，并把 `gitlight` 的 `no_repo` / `covered_by_outer_repo` / `grey` / `partial` 原样透传给判官。
-**不许把"没查到"当成"干净"**。
+⚠ **`getGitLight` throws; it does not "downgrade itself into evidence"**: it validates `cwd` (invalid ⇒ `validation_failed`), missing directory ⇒ `not_found`,
+missing `userSpaceRoot`/`fdeName` ⇒ `internal`. **It must be wrapped in try/catch**; the four cases (`cwd` is null / the directory is not there / no repo / no git executable)
+all write "no git evidence" into the evidence bundle, and pass `gitlight`'s `no_repo` / `covered_by_outer_repo` / `grey` / `partial` through to the judge as-is.
+**Do not treat "not found" as "clean"**.
 
-判官用的模型 = 该 FDE 的**活绑定**（`resolveTitleLlmProvider`，`portal/src/title-llm.js:89`；无绑定返回 `null`），不另配模型。
+The model the judge uses = that FDE's **live binding** (`resolveTitleLlmProvider`, `portal/src/title-llm.js:89`; returns `null` when there is no binding); no separate model is configured.
 
-### 5.2 提示词契约（判官提示词是本模块的一部分，不许外置成可配文本）
+### 5.2 The prompt contract (the judge prompt is part of this module; do not externalize it into configurable text)
 
-要点：你是判定器、不干活；**默认判 DONE**（"可以更好 / 建议补测试 / 还能优化"不算活）；判 CONTINUE 必须能说出证据
-（哪个文件 / 哪条命令 / 哪一项）；用户明确要求停或等确认 ⇒ BLOCKED（交给人，不许自己催）；输出格式硬契约：
+Key points: you are a verdict machine, you do not do the work; **default to DONE** ("could be better / suggest adding tests / could still be optimized" are not work); a CONTINUE verdict must be able to name the evidence
+(which file / which command / which item); the user explicitly asks to stop or to wait for confirmation ⇒ BLOCKED (hand it to a human, do not nag on your own); the output format is a hard contract:
 
 ```
-<建议正文，可空，≤120 字>
-<一个空行>
+<advice body, may be empty, ≤120 chars>
+<one blank line>
 COACH_VERDICT: DONE|CONTINUE|BLOCKED
 ```
 
-（最后一行之后不许再写东西。）
+(write nothing after the last line.)
 
-### 5.3 解析（机械，零语义猜测）
+### 5.3 The parsing (mechanical, zero semantic guessing)
 
-照 pi 的 `parseJudgeVerdict`（`coach-core.js:132`）：从后往前找**最后一次**出现的协议行；该行整行严格匹配；
-**紧邻前一行必须是空行**（第 0 行除外）；找不到 ⇒ `null`。建议正文 = 空行之前的全部内容（压空白、截 500 字）。
+Following pi's `parseJudgeVerdict` (`coach-core.js:132`): scan from the back for the **last** occurrence of the protocol line; that whole line must match strictly exactly;
+**the immediately preceding line must be blank** (except line 0); not found ⇒ `null`. The advice body = all content before the blank line (collapse whitespace, truncate to 500 chars).
 
-⚠ 不复用宏审查的"首行判决"（`macro-review.js:32` 的 `VERDICT_LINE_RE`）：那是**首行**、中文词表、四档语义；
-教练要的是**末行 + 三档**。两者形状不同，合并会造出"一套正则两种语义"。
+⚠ Do not reuse the macro review's "first-line verdict" (`VERDICT_LINE_RE` at `macro-review.js:32`): that is **first line**, a Chinese word list, four-tier semantics;
+what the coach wants is **last line + three tiers**. The two shapes differ; merging them would create "one regex, two semantics".
 
-### 5.4 为什么判官在 portal 侧，而不是容器内只读 run
+### 5.4 Why the judge is on the portal side, not a read-only run inside the container
 
-| | portal 侧一次 chat 调用 | 容器内只读审查 run（照 `macro-dispatcher.js:269`） |
+| | one chat call on the portal side | a read-only review run inside the container (following `macro-dispatcher.js:269`) |
 |---|---|---|
-| 成本 | 一次小调用（~2k in / 200 out） | 一个完整 run：容器往返 + 上下文装配 + 最多 N 轮 |
-| 延迟 | 秒级 | 十几秒起，且占容器 capacity 的一个槽（默认 2） |
-| 证据 | 平台自己采集（§5.1）—— 判官只看事实，不自己跑工具 | 判官能自己跑 git / 读文件，证据更全 |
-| 可控性 | 证据包可枚举、可单测（注入假 provider） | 判官行为不可枚举，只能真机验 |
+| cost | one small call (~2k in / 200 out) | a full run: container round-trip + context assembly + up to N rounds |
+| latency | seconds | starts at ten-plus seconds, and takes one slot of the container's capacity (default 2) |
+| evidence | the platform collects it itself (§5.1) —— the judge only sees facts, does not run tools itself | the judge can run git / read files itself, evidence is fuller |
+| controllability | the evidence bundle is enumerable, unit-testable (inject a fake provider) | the judge's behavior is not enumerable, only verifiable on a real machine |
 
-**选 portal 侧**：coach 每 20 分钟一拍，用完整 run 判一次是本末倒置；而"判官能自己跑工具"这条收益在
-`macro-review`（那里判的是"改动是否属实"）才是必要的，教练判的是"还有没有活"。**留一个可注入的 `judge()` 缝**：
-以后要换成审查 run，只换实现，不动循环与状态机。
+**Choose the portal side**: the coach ticks every 20 minutes; using a full run to make one verdict puts the cart before the horse; and the benefit "the judge can run tools itself" is only necessary in
+`macro-review` (there it judges "whether the change is factual"); what the coach judges is "is there still work". **Keep an injectable `judge()` seam**:
+To switch to a review run later, change only the implementation, not the loop or the state machine.
 
-### 5.5 失败处理（不降级、不静默、有界重试）
+### 5.5 Failure handling (no downgrade, no silencing, a bounded retry)
 
-| 失败 | 处置 |
+| failure | disposition |
 |---|---|
-| 无 LLM 绑定（`resolveTitleLlmProvider` 返回 `null`） | `last_error='no_llm_binding'`、`fail_count++`，不投；**连续 2 次 ⇒ 自动关**（`disabled_reason='degraded'`）+ 通知 |
-| 网关不可达 / 超时 / 非 2xx | 同上（`last_error` 记**错误码**，不记上游原文：可能含密钥回显） |
-| 判官输出不合协议（`verdict=null`） | `last_verdict='unclassified'`、`fail_count++`，**不投**（不猜 CONTINUE 去盲催）；连续 2 次 ⇒ 关 + 通知 |
-| 投递时 409 `run_in_progress` | 正常竞态（用户刚发了一条）⇒ 本拍静默跳过，**不计失败**、不投 |
-| 投递时 409 `no_active_container` / 其它投递错误 | `fail_count++` + `last_error`；连续 2 次 ⇒ 关 + 通知（§4.2 ④ 已在候选层挡掉大部分） |
+| no LLM binding (`resolveTitleLlmProvider` returns `null`) | `last_error='no_llm_binding'`, `fail_count++`, do not post; **2 in a row ⇒ auto-off** (`disabled_reason='degraded'`) + notify |
+| gateway unreachable / timeout / non-2xx | same as above (`last_error` records the **error code**, not the upstream raw text: it may contain a key echo) |
+| the judge's output does not fit the protocol (`verdict=null`) | `last_verdict='unclassified'`, `fail_count++`, **do not post** (do not guess CONTINUE and nag blindly); 2 in a row ⇒ off + notify |
+| 409 `run_in_progress` on delivery | a normal race (the user just sent one) ⇒ this tick skips silently, **not counted as a failure**, do not post |
+| 409 `no_active_container` on delivery / other delivery errors | `fail_count++` + `last_error`; 2 in a row ⇒ off + notify (§4.2 ④ already blocks most of it at the candidate layer) |
 
-**失败也要退避**（§4.2）：`fail_count` 让下一次尝试的间隔翻倍（封顶 4×），所以"绑定坏了"不会变成每 60 秒烧一次判定。
-
----
-
-## 5.6 顺序：**先判后说**（与 pi 相反，这是站内的关键差别）
-
-```
-到点 → 判官看证据（一次小 LLM 调用，不投任何消息）→ 判定
-                                                   ├─ DONE / BLOCKED ⇒ 关 + 通知（一个字都不投）
-                                                   └─ CONTINUE ⇒ 才把那一句"下一步"投进会话
-```
-
-- **没有"先发一句、等它回复、再拿回复去判"这一步**。pi 必须先要清单，是因为它停手之后没有别的证据来源；
-  station 的 portal 手里有 transcript 尾、run 终态、git 状态（§5.1）⇒ 判官直接看证据，省掉一整轮 run。
-- 投进去的那一句**就是干活指令**，不是"请列清单"；它那一轮跑完就结束，不产生"回复 → 再判一次"的往返。
-- 判官也**不是容器里的 subagent run**：是 portal 侧一次 chat 调用（§5.4）。容器内只读审查 run 是备选，
-  留了 `judge()` 缝，v1 不用。
+**Failure must also back off** (§4.2): `fail_count` doubles the next attempt's interval (capped at 4×), so "a broken binding" does not turn into burning a verdict every 60 seconds.
 
 ---
 
-## 6. 动作
+## 5.6 Order: **verdict first, then speak** (the opposite of pi, this is the key difference inside the station)
 
-| 判定 / 事件 | 动作 | 账 |
+```
+time is up → the judge reads the evidence (one small LLM call, posts no message) → the verdict
+                                                   ├─ DONE / BLOCKED ⇒ close + notify (not one character posted)
+                                                   └─ CONTINUE ⇒ only then is that one "next step" sentence posted into the session
+```
+
+- **There is no step of "post a sentence first, wait for its reply, then judge with that reply"**. pi must ask for the list first, because once it stops it has no other source of evidence;
+  the station's portal holds the tail of the transcript, the run's terminal state, and the git state (§5.1) ⇒ the judge reads the evidence directly, saving a whole run.
+- the sentence posted in **is the work instruction**, not "please list the tasks"; its round ends when it finishes running, and it produces no "reply → judge again" round-trip.
+- the judge is also **not a subagent run inside the container**: it is one chat call on the portal side (§5.4). A read-only review run inside the container is the fallback,
+  the `judge()` seam is left in place, v1 does not use it.
+
+---
+
+## 6. The actions
+
+| verdict / event | the action | the ledger |
 |---|---|---|
-| `CONTINUE` | `postMessage({ content: 督促文案, triggerKind:'synthetic', synthetic:true })` + 给该 run 的 `run_state` 打 `host_coach: true`（照 `host_max_rounds` / `host_review_only` 的 `\|\|` 合并写法，`portal/src/sessions.js:1073-1087`） | `nudge_count++`、`nudged_at=now`、`nudged_day_count++`（跨日先归零）、`last_advice`、`fail_count=0` |
-| `DONE` | 自动关，`disabled_reason='done'` | 站内通知（`createNotification`，`portal/src/notifications.js:90`） |
-| `BLOCKED` | 自动关，`disabled_reason='blocked'` | 通知 + `last_advice` 里带卡点 |
-| 连续 **6 次** `CONTINUE` | 自动关，`disabled_reason='escalated'` | 通知（"连续 6 次判定都还有活，已停止自动督促"） |
-| **用户按「停止」** | 自动关，`disabled_reason='user_stop'` —— **由 `stopSession` 写**（§6.1） | 通知 |
-| 会话归档 | 自动关，`disabled_reason='archived'` —— 由归档路径写 | 无通知 |
-| 连续 2 次失败 | 自动关，`disabled_reason='degraded'` | 通知（带 `last_error`） |
-| 用户自己关 | `disabled_reason='user_off'` | 无通知 |
+| `CONTINUE` | `postMessage({ content: <the nudge copy>, triggerKind:'synthetic', synthetic:true })` + stamp `host_coach: true` on that run's `run_state` (following the `\|\|` merge style of `host_max_rounds` / `host_review_only`, `portal/src/sessions.js:1073-1087`) | `nudge_count++`, `nudged_at=now`, `nudged_day_count++` (zeroed first when the day rolls over), `last_advice`, `fail_count=0` |
+| `DONE` | auto-close, `disabled_reason='done'` | in-station notification (`createNotification`, `portal/src/notifications.js:90`) |
+| `BLOCKED` | auto-close, `disabled_reason='blocked'` | notification + `last_advice` carries where it is stuck |
+| **6 in a row** `CONTINUE` | auto-close, `disabled_reason='escalated'` | notification ("6 verdicts in a row all still found work, auto-nudging has stopped") |
+| **the user pressed "stop"** | auto-close, `disabled_reason='user_stop'` —— **written by `stopSession`** (§6.1) | notification |
+| the session is archived | auto-close, `disabled_reason='archived'` —— written by the archive path | no notification |
+| 2 failures in a row | auto-close, `disabled_reason='degraded'` | notification (carrying `last_error`) |
+| the user turns it off themselves | `disabled_reason='user_off'` | no notification |
 
-**为什么 DONE / BLOCKED 要"自动关"而不是"继续武装但不投"**：开关是用户能看见的状态，它必须与行为一致。
-自动关 + 通知 + 面板写明原因 = 用户随时知道"它为什么不说话了"。
+**Why DONE / BLOCKED must "auto-close" rather than "stay armed but post nothing"**: the switch is a state the user can see, and it must agree with the behavior.
+Auto-close + notification + the panel spells out the reason = the user always knows "why it stopped talking".
 
-### 6.1 "用户按了停止"必须由动作本身记录，不许从 run 终态反推
+### 6.1 "the user pressed stop" must be recorded by the action itself, and must not be inferred backwards from the run's terminal state
 
-`termination.reason='aborted'` **不足以**判定用户意图：offboarding（`portal/src/offboarding.js:177-185` 把 run 置 `cancelling`
-并写 `cancel_requested_at`）、provisioner 的 `terminateActiveRuns`、lease 丢失，都会让 run 以 `aborted` 收场，
-而 `interrupted_run_id`（`0024-queued-inputs.sql:45`）只能区分"转向"与"非转向"，区分不了"谁按的停止"。
+`termination.reason='aborted'` is **not enough** to decide the user's intent: offboarding (`portal/src/offboarding.js:177-185` sets the run to `cancelling`
+and writes `cancel_requested_at`), the provisioner's `terminateActiveRuns`, and a lost lease all let the run end as `aborted`,
+while `interrupted_run_id` (`0024-queued-inputs.sql:45`) can only tell a "retarget" from a "non-retarget", it cannot tell "who pressed stop".
 
-⇒ **判据改成动作**：`stopSession`（`portal/src/sessions.js:1179`，只由用户面 `POST /api/sessions/:id/stop` 调用）
-在收口事务里顺手把该会话的 coach 关掉（`enabled=false, disabled_reason='user_stop'`，无 coach 行则什么都不做）。
-平台侧的中断（offboarding / 重建 / lease 丢失）**不关教练**——那些情况里"还有活"恰恰是真的，交给判官判。
+⇒ **the criterion becomes the action**: `stopSession` (`portal/src/sessions.js:1179`, called only by the user-facing `POST /api/sessions/:id/stop`)
+switches that session's coach off on the side, inside the closing transaction (`enabled=false, disabled_reason='user_stop'`, and nothing happens if there is no coach row).
+Platform-side interruptions (offboarding / rebuild / lost lease) **do not close the coach** —— in those cases "there is still work" is precisely true, so hand it to the judge to judge.
 
-### 6.2 督促文案（固定，逐字，单测钉整段）
+### 6.2 The nudge copy (fixed, verbatim, pinned as a whole paragraph by a unit test)
 
 ```
 【教练·自动】本会话已空闲 {minutes} 分钟。判定：还有未完成项——{advice}
 请直接推进这一项（改文件 / 跑命令），不要只复述计划。若这一步需要人定，说明卡点并停下。
 ```
 
-`{advice}` 为空时整行退化为 `判定：还有未完成项。`（不留一个空的破折号）。
+When `{advice}` is empty the whole line degrades to `判定：还有未完成项。` —— no empty dash is left behind. The block above is the copy the program actually sends: portal/src/coach.js:89-93 interpolates ${minutes} / ${advice}, and it is pinned as a whole paragraph by a unit test in portal/test/coach-logic.test.js:103 and portal/test/coach-logic.test.js:110.
 
 ---
 
-## 7. 读侧副作用与修正（**评审重点**）
+## 7. Read-side side effects and fixes (**review focus**)
 
-督促是"平台替用户说的话"，它会在四处被读成"用户说的话"。四处都必须处理，否则教练会污染别人的账。
+The nudge is "the platform speaking on the user's behalf", and it is read as "what the user said" in four places. All four places must be handled, or the coach will pollute someone else's ledger.
 
-### 7.1 `users.last_activity_at`（issue #497）
+### 7.1 `users.last_activity_at` (issue #497)
 
-`postMessage` 无条件写它（`portal/src/sessions.js:963-973`），而它的语义是"用户**按下发送那一刻**"
-（全仓只有 `postMessage` 与 `enqueueQueuedInput`（`portal/src/queued-inputs.js:157`）两个写入点）。
+`postMessage` writes it unconditionally (`portal/src/sessions.js:963-973`), while its meaning is "the very moment the user **presses send**"
+(only `postMessage` and `enqueueQueuedInput` (`portal/src/queued-inputs.js:157`) are the two write points in the whole repo).
 
-⇒ **给那条 UPDATE 加守卫**：`triggerKind !== 'synthetic'` 才写。判据：一条 coach 督促后 `last_activity_at` 不变（单测钉死）。
+⇒ **Add a guard to that UPDATE**: write only when `triggerKind !== 'synthetic'`. The criterion: after one coach nudge, `last_activity_at` stays unchanged (pinned by a unit test).
 
-⚠ 这条守卫同时修正一个**现状 bug**：`scheduled-task` 宏起的 run（`macro-scheduled.js:201`）与宏审查 run
-（`macro-dispatcher.js:287-289`）也走 `triggerKind='synthetic'`，今天同样把"平台起的任务"记成了"用户活跃"。
-修的时候给这三条调用方各补一条用例。
+⚠ This guard also fixes a **present bug**: the run started by the `scheduled-task` macro (`macro-scheduled.js:201`) and the macro review run
+(`macro-dispatcher.js:287-289`) also go through `triggerKind='synthetic'`; today they likewise record "tasks started by the platform" as "user active".
+When fixing, add one test case for each of these three callers.
 
-### 7.2 会话标题素材（两处，不是一处）
+### 7.2 Session title material (two places, not one)
 
-- **正文**：自动 / 手工改名读"最近 N 条**用户**轮"（`portal/src/session-title.js:206-209` → `fetchUserTextTurns`）。
-  而 `fetchUserTextTurns`（`portal/src/session-text.js:124-146`）**不走** `userTurnTexts` 那套过滤——它按
-  `role='user' AND cancelled_at IS NULL` 取锚点，合成锚点的正文由投影原样带回 ⇒ 教练督促会被当成用户原话。
-- **计数**：`session-title.js:214-216` 的 `newUserCount` 是 `SELECT count(*) FROM messages WHERE role='user' AND seq > $2`，
-  **没排 synthetic** ⇒ 教练督促会触发一次自动改名。
+- **Body**: automatic / manual renaming reads "the most recent N **user** turns" (`portal/src/session-title.js:206-209` → `fetchUserTextTurns`).
+  yet `fetchUserTextTurns` (`portal/src/session-text.js:124-146`) does **not go through** the `userTurnTexts` filtering —— it takes the anchor by
+  `role='user' AND cancelled_at IS NULL`; a synthetic anchor's body is brought back as-is by the projection ⇒ the coach nudge will be mistaken for the user's own words.
+- **Count**: the `newUserCount` at `session-title.js:214-216` is `SELECT count(*) FROM messages WHERE role='user' AND seq > $2`,
+  **does not exclude synthetic** ⇒ the coach nudge will trigger one automatic rename.
 
-⇒ **在 `fetchUserTextTurns` 里按锚点 `synthetic` 过滤**（锚点行自带该列，零额外查询），并给 `newUserCount` 的 SQL 加
-`AND synthetic = false`。
+⇒ **Filter by the anchor's `synthetic` inside `fetchUserTextTurns`** (the anchor row already carries that column, zero extra queries), and add to `newUserCount`'s SQL
+`AND synthetic = false`.
 
-⚠ **两个"不许动"**：
-- `fetchInputTextByMessageId`（`session-text.js:97-110`）是 **run task 的取文路径**（`internal.js:349`）——
-  教练督促**必须**仍能作为 task 文本交给 agent，**不许**在那里过滤。
-- `macro-review.js:180` 也调 `fetchUserTextTurns`，但它取的是**审查会话**里那条 brief——brief 由 `postMessage` 写，
-  锚点 `synthetic=false` ⇒ 不受影响。**加一条用例钉住"brief 仍取得回来"**，别让过滤把它一起吃掉。
+⚠ **Two "do not touch" cases**:
+- `fetchInputTextByMessageId` (`session-text.js:97-110`) is **the run task's text-fetch path** (`internal.js:349`) ——
+  the coach nudge **must** still be handed to the agent as task text; **do not** filter it there.
+- `macro-review.js:180` also calls `fetchUserTextTurns`, but it fetches the brief in the **review session** —— the brief is written by `postMessage`,
+  the anchor is `synthetic=false` ⇒ unaffected. **Add a test pinning "the brief can still be fetched back"**, so the filter does not swallow it too.
 
-判据：连续 3 条教练督促后，AI 改名取到的上下文仍是用户原话、且没有被额外触发一次改名。
+The criterion: after 3 coach nudges in a row, the context the AI renaming fetches is still the user's own words, and no extra rename is triggered.
 
-### 7.3 合成锚点的呈现
+### 7.3 How the synthetic anchor is rendered
 
-锚点 `synthetic=true` ⇒ 正文取自锚点自身（`session-view.js:810`）、前端渲染成"系统注入"样式
-（`portal/frontend/src/stores/workbench.ts:915-921`，i18n `workbench.systemInjection`）。
-⇒ 用户看到的是"平台替我发了一句"，不是"我说过这句话"。
+The anchor is `synthetic=true` ⇒ its body is taken from the anchor itself (`session-view.js:810`), and the front end renders it as a "system injection" style
+(`portal/frontend/src/stores/workbench.ts:915-921`, i18n `workbench.systemInjection`).
+⇒ what the user sees is "the platform posted a line for me", not "I said this".
 
-> **为什么不用文本前缀（像宏回灌那样 `[系统] `）**：前缀是给人看的，读侧仍会把它当用户文本；`synthetic` 是结构标记，
-> 读侧能机械判。前缀 + 结构标记同时用会变成两套判据。
+> **Why not a text prefix (macro feedback's actual emitted prefix `[系统] `, `portal/src/macro-review.js:29`)**: the prefix is for humans to read, the read side will still treat it as user text; `synthetic` is a structural marker,
+> the read side can judge it mechanically. Using a prefix and a structural marker at once would become two sets of criteria.
 
-### 7.4 会话"消息数"
+### 7.4 The session's "message count"
 
-`listSessions` / `getSession` 的 `message_count` 是 `messages` 表的**全部行数（含 synthetic）**（`portal/src/sessions.js:210,324`），
-这是既有契约。教练督促会把它 +1 —— **这是"总消息数"，不是"用户消息数"**，不要拿它当活跃度指标。
+`message_count` of `listSessions` / `getSession` is **all rows of the `messages` table (including synthetic)** (`portal/src/sessions.js:210,324`),
+this is the existing contract. The coach nudge will add +1 to it —— **this is the "total message count", not the "user message count"**; do not use it as an activity metric.
 
 ---
 
-## 8. API 契约
+## 8. API contract
 
-三个端点，鉴权同 `GET /api/sessions/:id`（非属主 / 不存在 / 已归档一律 404，不泄露存在性）。
+Three endpoints, with the same auth as `GET /api/sessions/:id` (non-owner / nonexistent / archived all get 404, so existence is not leaked).
 
-| 方法 | 路径 | 请求 | 响应 |
+| Method | Path | Request | Response |
 |---|---|---|---|
 | `GET` | `/api/sessions/:id/coach` | — | `{ enabled, interval_ms, state, nudge_count, checked_at, ticked_at, nudged_at, next_check_at, last_verdict, last_advice, last_error, disabled_reason }` |
-| `PUT` | `/api/sessions/:id/coach` | `{ enabled?: boolean, interval_ms?: number }`（只给其一也可） | 同 `GET` |
-| `POST` | `/api/sessions/:id/coach/check` | `{}` | 同 `GET`（判定结果写进 DTO；同步执行，服务端上限 30s，内部判定调用 20s 超时） |
+| `PUT` | `/api/sessions/:id/coach` | `{ enabled?: boolean, interval_ms?: number }` (either one alone is fine) | Same as `GET` |
+| `POST` | `/api/sessions/:id/coach/check` | `{}` | Same as `GET` (the verdict is written into the DTO; executed synchronously, server-side cap 30s, the internal verdict call times out at 20s) |
 
-- 没有 coach 行的会话：`GET` 返回 `{ enabled:false, state:'off', interval_ms:默认值, … }`（不建行）。
-- `PUT enabled:true`（首次）⇒ `INSERT` 行；`PUT enabled:true`（曾关过）⇒ 清 `disabled_reason`、`nudge_count` 归零、
-  **`nudged_day_count` 不清**（否则"关一下再开"就能绕过日上限）；`PUT enabled:false` ⇒ `disabled_reason='user_off'`、`nudge_count` 归零。
-- `state` 是**派生值**（§11），不是列。`next_check_at` = `最后 run 的 ended_at + 生效间隔`（无 run ⇒ `null`）。
-- **`POST .../check` 的闸门**：忽略**时间闸与退避**，但**必须过** §4.2 的 ①②③④⑤⑥⑧（用户/会话/容器/无活跃 run/无排队/有终态 run）
-  **与 ⑦ 单飞租约**，**并且过日上限**（⑩）——人手点的那次也计入 `nudge_count` 与 `nudged_day_count`：
-  否则"多点几次"就绕过退避与两道日上限，刹车全失效。
-- 错误码：复用 `validation_failed`（`interval_ms` 越界）、`run_in_progress`、`not_found`、`llm_not_configured`（409）；
-  **新增三个**：`coach_disabled`（409：未武装）、`coach_no_evidence`（409：还没有任何终态 run）、`coach_busy`（409：单飞租约被占）。
-- **`GET /api/sessions/:id` 的 DTO 加一个 `coach` 键**（与 `PUT` 响应同形）：`run_end` 之后前端本来就会
-  `refreshSession`（`portal/frontend/src/stores/workbench.ts:504`），**因此不需要新增 SSE 事件类型**——
-  SSE 白名单有对账测（`portal/test/event-surface-contract.test.js`），能不加就不加。
-  ⚠ 但 DONE/BLOCKED/escalated/user_stop/degraded 这些**自动关不产生新 run**，所以它们不会触发 `refreshSession`。
-  ⇒ 两档轮询，缺一 chip 就会说谎：
-  - **pill 处于 armed 态时每 60s 拉一次** `GET /api/sessions/:id/coach`（与倒计时的本地时钟同一个 tick；
-    关掉会话即停）。没有这一档，"12m 后"会在自动关之后一直挂在那里。
-  - **面板打开期间每 15s 拉一次**（面板是短命浮层，成本可忽略）；关掉面板即停。
+- For a session with no coach row, `GET` returns `{ enabled:false, state:'off', interval_ms:<default>, … }` (no row is created).
+- `PUT enabled:true` (the first time) ⇒ `INSERT` a row; `PUT enabled:true` (it was turned off before) ⇒ clear `disabled_reason`, reset `nudge_count` to zero,
+  **`nudged_day_count` is not cleared** (otherwise "turn it off and back on" would bypass the daily cap); `PUT enabled:false` ⇒ `disabled_reason='user_off'`, `nudge_count` reset to zero.
+- `state` is a **derived value** (§11), not a column. `next_check_at` = the last run's `ended_at` + the effective interval (no run ⇒ `null`).
+- **The gate on `POST .../check`**: it ignores **the time gate and the backoff**, but **must still pass** ①②③④⑤⑥⑧ of §4.2 (user / session / container / no active run / nothing queued / a terminal run exists)
+  **and ⑦ the single-flight lease**, **and it must pass the daily cap** (⑩) —— the check you click by hand also counts toward `nudge_count` and `nudged_day_count`:
+  otherwise "clicking it a few more times" would bypass the backoff and both daily caps, and every brake would fail.
+- Error codes: reuses `validation_failed` (`interval_ms` out of range), `run_in_progress`, `not_found`, `llm_not_configured` (409);
+  **three new ones**: `coach_disabled` (409: not armed), `coach_no_evidence` (409: there is no terminal run yet), `coach_busy` (409: the single-flight lease is taken).
+- **The DTO of `GET /api/sessions/:id` gains a `coach` key** (same shape as the `PUT` response): after `run_end` the frontend already
+  calls `refreshSession` (`portal/frontend/src/stores/workbench.ts:504`), **so no new SSE event type is needed** ——
+  The SSE allowlist has a reconciliation test (`portal/test/event-surface-contract.test.js`); what need not be added is not added.
+  ⚠ But DONE/BLOCKED/escalated/user_stop/degraded **close automatically without producing a new run**, so they never trigger `refreshSession`.
+  ⇒ two polling tiers; if either one is missing, the chip lies:
+  - **poll every 60s while the pill is in the armed state** `GET /api/sessions/:id/coach` (the same tick as the countdown's local clock;
+    it stops once the session is closed). Without this tier, "in 12m" would keep hanging there after the auto-close.
+  - **poll every 15s while the panel is open** (the panel is a short-lived overlay, its cost is negligible); it stops once the panel closes.
 
 ---
 
-## 9. 谁来通知前端
+## 9. Who notifies the frontend
 
-- 自动关（done / blocked / escalated / user_stop / degraded / archived）**没有 SSE 帧**：用户下一次 `refreshSession`
-  （打开会话 / run 结束 / 手动刷新）或面板轮询时看到新状态。理由：这些事件发生在会话**空闲**时，此时前端可能根本没开着；
-  而"必须让人知道"的诉求由**站内通知**（`MacroBell` 角标）承担——那是用户主动去看的地方。
-- 投了督促 ⇒ 那是一条真消息 ⇒ 走既有 `messages` + `run_end` 通路，前端照常实时出现。
+- Auto-close (done / blocked / escalated / user_stop / degraded / archived) **carries no SSE frame**: the user sees the new state on the next `refreshSession`
+  (opening the session / a run ending / a manual refresh) or on the panel's polling. The reason: these events happen while the session is **idle**, when the frontend may not even be open;
+  and the demand that people "must be told" is carried by the **in-site notification** (the `MacroBell` badge) —— that is where users go look on their own initiative.
+- A nudge was cast ⇒ it is a real message ⇒ it travels the existing `messages` + `run_end` path, and it shows up live in the frontend as usual.
 
 ---
 
 ## 10. UI
 
-### 10.1 顶栏 pill（主入口：开关 + 倒计时）
+### 10.1 The top-bar pill (main entry point: the toggle + the countdown)
 
-落点：**顶栏右簇第一项**（`portal/frontend/src/views/WorkbenchView.vue:483` 的 `flex-1` 之后、市场入口之前），
-与"宏 / 通知铃铛"读作一组：
+Landing spot: **the first item in the top bar's right cluster** (after `portal/frontend/src/views/WorkbenchView.vue:483`'s `flex-1`, before the marketplace entry),
+read as one group with "macros / the notification bell":
 
 ```
-… [教练 ▮ 12m]  市场  [宏 · 1 开]  🔔  [中/EN]  [登出]
-        └ 左半：开关（点一下开/关）   └ 右半：倒计时（点一下开面板）
+… [Coach ▮ 12m]  Marketplace  [Macro · 1 on]  🔔  [ZH/EN]  [Log out]
+        └ left half: the toggle (one click on/off)   └ right half: the countdown (one click opens the panel)
 ```
 
-- **一个 pill，两个点击区，各做一件事**（`07` §3.1「一次点击只做一件事」）：左半是 switch（开/关），右半是倒计时（开面板）。
-- `<md` 只显示左半（开关），倒计时与面板内容都在面板里看——顶栏在窄屏放不下 5 个条目。
-- ⚠ **红线**：顶栏既有单测拿的是 `header > button` 序列（登出必须是最后一颗，见 `WorkbenchView.vue:486-487` 的注释）。
-  `CoachSwitch.vue` 的根节点必须是 `<div>`（里面两颗 button），否则那批用例**假红**。
-- 新组件形状照 `GitLightBadge`（相对定位容器 + 绝对定位面板，点击外部关闭）。
+- **One pill, two click zones, each does one thing** (`07` §3.1 "one click does exactly one thing"): the left half is the switch (on/off), the right half is the countdown (open the panel).
+- At `<md` only the left half (the toggle) shows; the countdown and the panel contents are all read inside the panel — the top bar cannot fit 5 items on a narrow screen.
+- ⚠ **Red line**: the top bar's existing unit tests read the `header > button` sequence (log-out must be the last one; see the comment at `WorkbenchView.vue:486-487`).
+  The root node of `CoachSwitch.vue` must be a `<div>` (holding the two buttons), or that batch of cases is **falsely red**.
+- The new component's shape follows `GitLightBadge` (relative-positioned container + absolutely-positioned panel, click outside to close).
 
-| 态 | pill 文案 | 说明 |
+| state | pill text | description |
 |---|---|---|
-| 关（含从没开过） | `教练 关` | 中性灰，不是告警色 |
-| 开，未到点 | `教练 · 12m 后` | 距下次检查 > 1 分钟显示剩余整分 |
-| 开，已到点（下一拍就判） | `教练 · 即将检查` | ≤ 1 分钟 |
-| 开，判定在飞 | `教练 · 判定中` | `judging_at` 在 5 分钟租约内（**跨请求可见**，所以刷新后也显示它） |
-| 已自动关 | `教练 · 已完成` / `· 卡住了` / `· 你按了停止` / `· 判定不可用` / `· 已归档` | 可一键重开；`title` 里带原因与建议 |
+| off (including never turned on) | `教练 关` | neutral grey, not an alert color |
+| on, not yet due | `教练 · 12m 后` | when the next check is > 1 minute away, show the remaining whole minutes |
+| on, due now (judged on the next tick) | `教练 · 即将检查` | ≤ 1 minute |
+| on, a verdict is in flight | `教练 · 判定中` | `judging_at` is within a 5-minute lease (**visible across requests**, so it still shows after a refresh) |
+| auto-closed | `教练 · 已完成` / `· 卡住了` / `· 你按了停止` / `· 判定不可用` / `· 已归档` | one click to re-open; the `title` carries the reason and the suggestion |
 
-（`判定中` 是**真的** chip 状态：`judging_at` 是落库的租约（§4.4），所以刷新、换标签页、换设备都看得到它。
-进程崩溃留下的租约最多显示 5 分钟，之后按 `due` 处理。）
+(`判定中` is a **real** chip state: `judging_at` is a lease persisted to the DB (§4.4), so it is visible after a refresh, after switching tabs, or on another device.
+a lease left by a crashed process shows for at most 5 minutes, then it is handled as `due`).
 
-### 10.2 面板（点倒计时打开，520px 以内浮层）
+### 10.2 The panel (opens when you click the countdown, an overlay up to 520px wide)
 
 ```
-进度教练                                     [开关]
-空闲超过 20 分钟就请独立判定还差什么；还差就直接接着做，判完自动关。
+Progress coach                                    [Switch]
+When idle exceeds 20 minutes, ask an independent judge what is still missing; if anything is missing, keep going, and auto-close after the verdict.
 ──────────────────────────────────────────
-状态   已武装 · 上次 15:12 判「还有活」· 下次 15:32 · 今天 3 次
-建议   （判定给的那一句，原样；没有就整行不出）
-间隔   [10m ▾ 20m 30m 1h]          [现在检查一次]
+State    armed · last 15:12 judged "still has work" · next 15:32 · 3 times today
+Suggestion (the one sentence the verdict gives, verbatim; if there is none, the whole row is omitted)
+Interval [10m ▾ 20m 30m 1h]          [Check now]
 ```
 
-- **必须有**的四格：状态、上次判定 + 建议、下次检查时刻、开关。少任何一格，用户就只能猜（这正是 pi 斜杠命令的病）。
-- **数据来源只有一个**：`GET /api/sessions/:id/coach`（打开面板即拉一次，之后 15s 一次）。**不做乐观更新**——
-  开关与间隔都以 `PUT` 的**响应体**为准（它来自 `RETURNING`，说的是库里现在的值），本地不自己造状态。
-- **成本**：`今天 3 次 · 1.2k token`。token = 当日 `run_state->>'host_coach' = 'true'` 的那些 run 的 `usage` 之和
-  （判官调用不进账，见 §15.1）；拿不到就整段不出，不写 `0`。
-- 关着的时候：状态格显示"没在跑（已关）"+ 原因，控件只剩开关与间隔 —— **不显示倒计时**（没有倒计时可言）。
+- The four cells that **must be present**: state, last verdict + suggestion, next check time, switch. Miss any one and the user can only guess (this is exactly pi's slash-command ailment).
+- **There is only one data source**: `GET /api/sessions/:id/coach` (fetched once when the panel opens, then once every 15s). **No optimistic updates** —
+  the switch and the interval both follow the `PUT` **response body** (it comes from `RETURNING`, reporting the value currently in the DB); the client never fabricates state.
+- **Cost**: `今天 3 次 · 1.2k token`. token = the sum, over the day's runs with `run_state->>'host_coach' = 'true'`, of their `usage`
+  (the judge's own calls are not billed, see §15.1); if it cannot be obtained, the whole segment is omitted — `0` is not written.
+- When it is off: the state cell shows "not running (off)" + the reason, and the controls leave only the switch and the interval — **no countdown is shown** (there is no countdown to speak of).
 
-### 10.3 用户发送撞上教练 run 时的兜底
+### 10.3 The fallback when a user send collides with a coach run
 
-教练在投递那一刻可能刚好抢在用户前面建了 run ⇒ 用户的 `POST /messages` 会拿到 409 `run_in_progress`，
-而现状是前端直接报错。**改法（通用改进，不是教练专属）**：`store.send()` 收到 409 `run_in_progress` 时
-降级为 `sendQueued('follow_up')`（队列通路本来就存在，`portal/src/queued-inputs.js`），并给一条"已排队"提示。
-判据：教练 run 在飞时用户发送不失败、不丢字，且队列条出现。
+At the moment of delivery the coach may have just created a run ahead of the user ⇒ the user's `POST /messages` gets a 409 `run_in_progress`,
+whereas today the frontend simply throws an error. **The fix (a general improvement, not coach-specific)**: when `store.send()` receives a 409 `run_in_progress`,
+it degrades to `sendQueued('follow_up')` (the queue path already exists, `portal/src/queued-inputs.js`), and shows a "queued" notice.
+Verdict: while a coach run is in flight, a user send neither fails nor loses text, and the queue bar appears.
 
-### 10.4 不做
+### 10.4 Explicitly not done
 
-- 不做独立"扩展面板"（§1 已否决通用扩展面）。
-- 不把教练塞进 `MacroDrawer`（"值守流水"）：那本账是 `macro_runs`，教练不是宏；混进去就是两本账合一。
-- 不做教练历史页：教练的动作就是会话里的合成消息 + 通知，`GET /api/sessions/:id` 已经能看到，不另开一页。
+- **Explicitly not done**: a standalone "extension panel" (the general extension surface was already rejected in §1).
+- **Explicitly not done**: cramming the coach into `MacroDrawer` (the "attended-run stream"): that ledger belongs to `macro_runs`, and the coach is not a macro; mixing them in collapses two ledgers into one.
+- **Explicitly not done**: a coach history page — the coach's actions are just synthetic messages + notifications in the session, already visible via `GET /api/sessions/:id`; no separate page is opened.
 
 ### 10.5 i18n
 
-`zh-CN.ts` / `en.ts` **成对**新增（`portal/frontend/src/i18n/localeParity.spec.ts` 会红）：
-`coach.chip.*`、`coach.panel.*`、`coach.state.*`、`coach.reason.*`、`notification.coach.*`。
-状态词与原因词**用状态词不用告警词**（照 D9 的措辞纪律）：`已完成 / 卡住了 / 你按了停止 / 判定不可用 / 已归档`，
-不用"异常""失败"。
+`zh-CN.ts` / `en.ts` are added **in pairs** (`portal/frontend/src/i18n/localeParity.spec.ts` would go red):
+`coach.chip.*`, `coach.panel.*`, `coach.state.*`, `coach.reason.*`, `notification.coach.*`.
+The state words and reason words **use state words, not alarm words** (following D9's wording discipline): `已完成 / 卡住了 / 你按了停止 / 判定不可用 / 已归档` — program-emitted copy kept verbatim; English: finished / stuck / you stopped it / judging unavailable / archived, see zh-CN.ts:2448-2453 and en.ts:2469-2474,
+never "error" or "failure".
 
 ---
 
-## 11. 状态派生（唯一一处定义，面板与 API 都读它）
+## 11. State derivation (the single place it is defined; both the panel and the API read it)
 
-优先级从上到下，命中即停：
+Priority runs top to bottom; stop at the first match:
 
-| 序 | 条件 | `state` | 面板文案 |
+| Order | Condition | `state` | Panel copy |
 |---|---|---|---|
-| 1 | 无行 / `enabled=false` 且 `disabled_reason='user_off'` | `off` | 没在跑（已关） |
-| 2 | `disabled_reason='done'` | `done` | 已完成，自动关了 |
-| 3 | `disabled_reason='blocked'` | `blocked` | 卡住了，等你定方向 |
-| 4 | `disabled_reason='escalated'` | `escalated` | 连续 6 次都还有活，已停 |
-| 5 | `disabled_reason='user_stop'` | `user_stop` | 你按了停止 |
-| 6 | `disabled_reason='archived'` | `archived` | 会话已归档 |
-| 7 | `disabled_reason='degraded'` | `degraded` | 判定不可用（看 `last_error`） |
-| 8 | `enabled` ∧ `judging_at` 在 5 分钟租约内 | `checking` | 判定中… |
-| 9 | `now - ticked_at > 3 × 60s`（或 `ticked_at IS NULL`） | `degraded` | 循环没在跑（平台故障） |
-| 10 | `enabled` ∧ `next_check_at > now` | `waiting` | 已武装，{n} 分钟后检查 |
-| 11 | `enabled` ∧ `next_check_at <= now` | `due` | 已武装，下一拍就判 |
+| 1 | no row / `enabled=false` and `disabled_reason='user_off'` | `off` | Not running (off) |
+| 2 | `disabled_reason='done'` | `done` | Finished, switched off on its own |
+| 3 | `disabled_reason='blocked'` | `blocked` | Stuck, waiting for you to set the direction |
+| 4 | `disabled_reason='escalated'` | `escalated` | Still had work 6 times in a row, stopped |
+| 5 | `disabled_reason='user_stop'` | `user_stop` | You pressed stop |
+| 6 | `disabled_reason='archived'` | `archived` | The session is archived |
+| 7 | `disabled_reason='degraded'` | `degraded` | The verdict is unavailable (see `last_error`) |
+| 8 | `enabled` ∧ `judging_at` is within the 5 minute lease | `checking` | Judging… |
+| 9 | `now - ticked_at > 3 × 60s` (or `ticked_at IS NULL`) | `degraded` | The loop is not running (platform failure) |
+| 10 | `enabled` ∧ `next_check_at > now` | `waiting` | Armed, checks in {n} minutes |
+| 11 | `enabled` ∧ `next_check_at <= now` | `due` | Armed, the next tick judges |
 
-⚠ **健康位（第 9 行）看 `ticked_at` 的 60s 心跳，不看 `checked_at`**：正常等 20 分钟的会话 `checked_at` 可能很旧，
-但 `ticked_at` 每拍都新（§3 字段纪律）。这一行就是 `09` §2 那张四态表里"水位线陈旧 = 循环没跑"的那一格，
-只是把水位线换成了**每拍都写**的那一个。
-
----
-
-## 12. 成本刹车（六道，缺一不许上线）
-
-1. **默认关**：新建会话不武装（station 会话是人一句句推的，默认开 = 天天被催）。
-2. **间隔下限 5 分钟**，默认 20 分钟。
-3. **退避**：连续 CONTINUE 间隔翻倍（20→40→80，封顶 4×）；**连续失败也退避**（§5.5）。
-4. **会话日上限 20 次** + **用户日上限 60 次**（都按**实际投递**计数，UTC+8），超了停到明天、**不关**。
-5. **DONE / BLOCKED / 连续 6 次 / 用户停止 / 归档 / 连续 2 次失败 ⇒ 自动关**。
-6. **判定失败不投**，且失败有界重试（2 次即关）。
-
-另：判定调用**不进 `usage_ledger`**（与 AI 改名同一条口子，`title-llm.js` 也不记）——这是**已知缺口**（§15.1）；
-要记账得单独开一格，别在教练里顺手改记账口径。
+⚠ **The health slot (row 9) looks at the 60s heartbeat of `ticked_at`, not at `checked_at`**: a session that is normally waiting 20 minutes may have an old `checked_at`,
+but `ticked_at` is fresh on every tick (§3 field discipline). This row is exactly that one cell of the four-state table in `09` §2, "watermark stale = the loop is not running",
+only the watermark has been swapped for the one that is **written on every tick**.
 
 ---
 
-## 13. 判据
+## 12. The cost brakes (six; missing any one of them means it does not ship)
 
-### 13.1 单测（`node --test`，退出码判定）
+1. **Off by default**: a new session is not armed (a station session is pushed along by a person one message at a time; on by default = nagged every day).
+2. **Interval floor 5 minutes**, default 20 minutes.
+3. **Backoff**: consecutive CONTINUE doubles the interval (20→40→80, capped at 4×); **consecutive failures back off too** (§5.5).
+4. **Per-session daily cap 20 times** + **per-user daily cap 60 times** (both counted by **actual delivery**, UTC+8); past the cap it stops until tomorrow and **does not switch off**.
+5. **DONE / BLOCKED / 6 times in a row / user stop / archived / 2 failures in a row ⇒ switch off automatically**.
+6. **A failed verdict is not delivered**, and failures retry within a bound (2 times and it switches off).
 
-| 文件 | 钉什么 |
+Also: the verdict call **does not enter `usage_ledger`** (the same opening as the AI rename, `title-llm.js` is not booked either) —— this is a **known gap** (§15.1);
+to book it you have to open a separate slot; do not change the accounting terms in passing inside the coach.
+
+---
+
+## 13. The criterion
+
+### 13.1 Unit tests (`node --test`, judged by the exit code)
+
+| File | What it pins |
 |---|---|
-| `portal/test/coach-logic.test.js` | **`shouldTick`**：§4.2 的 ①②③⑤⑥⑦⑧⑨⑩ 每条一个"破坏它 ⇒ false"用例（④ 容器在 SQL 里，用假 pool 断言 SQL 文本含该 EXISTS）；**`effectiveIntervalMs`**：`nudge_count=0/1/2/5` ⇒ `1×/2×/4×/4×`；`fail_count=0/1/3` ⇒ `1×/2×/4×`；**`parseCoachVerdict`** 五例：① 正常（`建议\n\nCOACH_VERDICT: CONTINUE` ⇒ `continue` + 建议）；② 缺空行（`建议\nCOACH_VERDICT: DONE` ⇒ `null`）；③ 无协议行 ⇒ `null`；④ 多条取最后一条；⑤ 末行后有框架页脚仍成立；**`nextAction`** 四例：`{verdict:'done'}`⇒`'sleep'`、`{verdict:'blocked'}`⇒`'blocked'`、`{verdict:'continue',nudgeCount:5}`⇒`'nudge'`、`{verdict:'continue',nudgeCount:6}`⇒`'escalate'`；**`formatNudge`**：`{minutes:12, advice:'把 A 文件的 B 函数补完'}` ⇒ **整段逐字**等于 §6.2 模板替换后的文本；`{advice:''}` ⇒ 不含 `——` |
-| `portal/test/coach-loop.test.js` | 假 pool + 假 judge：① 空闲到点 ⇒ 投一条 + `nudge_count=1` + `fail_count=0`；② 有活跃 run ⇒ 不投且 `ticked_at` 前进；③ 有排队 ⇒ 不投；④ 判定 DONE ⇒ 关 + `disabled_reason='done'` + 通知；⑤ BLOCKED ⇒ 关 + 通知；⑥ 判官抛错 ⇒ 不投 + `last_error` + `fail_count=1`；**⑦ 连续 2 次失败 ⇒ 关 + `degraded` + 通知**（失败计数属于循环状态机，不是候选闸）；⑧ 409 `run_in_progress` ⇒ 静默跳过且 `fail_count` 不变；⑨ 会话日上限 / 用户日上限 ⇒ 跳过且不关；⑩ 非 human origin / 用户已禁用 ⇒ 不参与；⑪ 连续 6 次 CONTINUE ⇒ 关 + `escalated`；⑫ 判定期间用户关开关 ⇒ 结果被丢弃、不投；⑬ 单飞租约：第二次判定抢不到 ⇒ 不判 |
-| `portal/test/coach-side-effects.test.js` | ① `triggerKind='synthetic'` 不写 `users.last_activity_at`（scheduled-task / review / coach 三条调用方各一例）；② `fetchUserTextTurns` 排除合成锚点；③ `newUserCount` 的 SQL 排除 synthetic；④ **`fetchInputTextByMessageId` 仍返回督促文本**（run task 不断）；⑤ macro-review 的 brief 仍取得回来；⑥ `synthetic=true` 锚点正文取自锚点自身 |
-| `portal/test/coach-routes.test.js` | `GET/PUT/check` 的鉴权 404、`interval_ms` 越界 400、`coach_disabled` / `coach_no_evidence` / `coach_busy` 三个 409、`state` 派生值与 §11 表**逐行**一致 |
-| `portal/frontend/src/components/CoachSwitch.spec.ts` | 四态 chip 文案（关 / 12m 后 / 即将检查 / 已完成）、面板四格、关着时不显示倒计时、自动关的原因文案、面板打开时 15s 轮询、关掉面板即停 |
+| `portal/test/coach-logic.test.js` | **`shouldTick`**: one "break it ⇒ false" case for each of §4.2's ①②③⑤⑥⑦⑧⑨⑩ (④ the container lives inside the SQL, so assert with a fake pool that the SQL text contains that EXISTS); **`effectiveIntervalMs`**: `nudge_count=0/1/2/5` ⇒ `1×/2×/4×/4×`; `fail_count=0/1/3` ⇒ `1×/2×/4×`; **`parseCoachVerdict`** five cases: ① normal — `建议\n\nCOACH_VERDICT: CONTINUE` ⇒ `continue` + the advice; ② missing blank line — `建议\nCOACH_VERDICT: DONE` ⇒ `null`; ③ no protocol line ⇒ `null`; ④ several protocol lines ⇒ the last one wins; ⑤ it still holds when a framework footer follows the last line; **`nextAction`** four cases: `{verdict:'done'}`⇒`'sleep'`, `{verdict:'blocked'}`⇒`'blocked'`, `{verdict:'continue',nudgeCount:5}`⇒`'nudge'`, `{verdict:'continue',nudgeCount:6}`⇒`'escalate'`; **`formatNudge`**: `{minutes:12, advice:'把 A 文件的 B 函数补完'}` ⇒ **the whole block, verbatim**, equals the §6.2 template after substitution; `{advice:''}` ⇒ does not contain `——`. The Chinese literals `建议` and `把 A 文件的 B 函数补完` are text the assertions really emit, so they stay verbatim; pinned at portal/test/coach-logic.test.js:35-36, portal/test/coach-logic.test.js:40, portal/test/coach-logic.test.js:105-106, and the §6.2 template at portal/src/coach.js:90-91 |
+| `portal/test/coach-loop.test.js` | Fake pool + a fake judge: ① idle and due ⇒ inject one nudge + `nudge_count=1` + `fail_count=0`; ② an active run exists ⇒ nothing is injected and `ticked_at` still moves forward; ③ something is queued ⇒ nothing is injected; ④ the verdict is DONE ⇒ switched off + `disabled_reason='done'` + a notification; ⑤ BLOCKED ⇒ switched off + a notification; ⑥ the judge throws ⇒ nothing is injected + `last_error` + `fail_count=1`; **⑦ 2 failures in a row ⇒ switched off + `degraded` + a notification** (the failure count belongs to the loop's state machine, not to the candidate gate); ⑧ 409 `run_in_progress` ⇒ skipped silently and `fail_count` unchanged; ⑨ the session daily cap / the user daily cap ⇒ skipped without switching off; ⑩ not human origin / the user has disabled it ⇒ does not take part; ⑪ 6 CONTINUE in a row ⇒ switched off + `escalated`; ⑫ the user switches the toggle off while a verdict is in flight ⇒ the result is dropped and nothing is injected; ⑬ the single-flight lease: a second judgment cannot acquire it ⇒ no judgment |
+| `portal/test/coach-side-effects.test.js` | ① `triggerKind='synthetic'` does not write `users.last_activity_at` (one case each for the scheduled-task / review / coach callers); ② `fetchUserTextTurns` excludes synthetic anchors; ③ `newUserCount`'s SQL excludes synthetic; ④ **`fetchInputTextByMessageId` still returns the nudge text** (the run task is not cut off); ⑤ the macro-review brief can still be fetched back; ⑥ the body of a `synthetic=true` anchor is taken from the anchor itself |
+| `portal/test/coach-routes.test.js` | the auth 404 for `GET/PUT/check`, 400 when `interval_ms` is out of range, the three 409s `coach_disabled` / `coach_no_evidence` / `coach_busy`, and the derived `state` values matching the §11 table **row by row** |
+| `portal/frontend/src/components/CoachSwitch.spec.ts` | the four-state chip copy `关 / 12m 后 / 即将检查 / 已完成` — program-emitted copy kept verbatim, pinned at portal/frontend/src/i18n/locales/zh-CN.ts:2430-2434 and portal/frontend/src/i18n/locales/en.ts:2450-2454; the panel's four cells; no countdown while it is off; the copy naming why it auto-closed; the 15s poll while the panel is open; and it stops the moment the panel closes |
 
-### 13.2 门禁（退出码）
+### 13.2 Gates (the exit code)
 
 ```bash
-npm test                       # 根单测全绿
-npm run check:frontend         # typecheck + vitest（单文件用 timeout 240 npm test -- src/xxx.spec.ts）
-npm run check:doc-portable     # 本文件不含任何内网坐标
-npm run check:doc-impl         # 落地时必须同步 api/portal.md（路由）与 data/model.md（迁移）
-npm run check:agents-hotlayer  # 只在改 AGENTS.md 时需要
+npm test                       # the root unit tests are all green
+npm run check:frontend         # typecheck + vitest — for a single file: timeout 240 npm test -- src/xxx.spec.ts
+npm run check:doc-portable     # this file contains no intranet coordinates
+npm run check:doc-impl         # when this lands, api/portal.md (routes) and data/model.md (migrations) must be synced in step
+npm run check:agents-hotlayer  # only needed when AGENTS.md changes
 ```
 
-### 13.3 真机验收（**判定用桩**，不许靠"让模型恰好判 CONTINUE"）
+### 13.3 The real-deployment acceptance run (**stub the verdict**; you must not lean on "let the model happen to judge CONTINUE")
 
-判定器是注入缝：`COACH_JUDGE_STUB=done|continue|blocked|garbage` **且** `ERIX_COACH_ALLOW_STUB=1` 才生效
-（两个都要；显式旗标而不是看 `NODE_ENV`——容器里 `NODE_ENV=production` 恒真，拿它当门等于真机验收用不了桩）。
-生效时面板状态里明写"判定：stub"（不许让人把桩当成真判官）。真机六步全部用桩跑**另加一步真模型 smoke**（不要求特定判定）。
+The judge is an injection seam: `COACH_JUDGE_STUB=done|continue|blocked|garbage` **and** `ERIX_COACH_ALLOW_STUB=1` both have to be set before a stub takes effect
+(both are required; an explicit flag rather than looking at `NODE_ENV` — inside the container `NODE_ENV=production` is always true, so using it as the gate would mean the real-deployment acceptance run could not use a stub at all).
+When it is in effect the panel's state row says in plain words that the verdict came from `stub` (nobody may mistake a stub for the real judge — the stub marker the code actually emits is pinned at portal/src/coach-judge.js:165-166). All six real-run steps run on a stub, **plus one extra real-model smoke step** (no specific verdict is required).
 
-1. 开一个会话 → 点开关 → 面板显示"已武装 · N 分钟后检查"。
-2. `COACH_JUDGE_STUB=continue` → 点「现在检查一次」→ 会话里出现一条**系统注入**样式的督促，`last_activity_at` 没变，
-   该 run 的 `run_state->>'host_coach' = 'true'`。
-3. `COACH_JUDGE_STUB=done` → 点「现在检查一次」→ 开关自动变 `教练 · 已完成` + 铃铛一条通知 + 面板 15s 内自己刷新。
-4. 用户按「停止」→ chip 变 `教练 · 你按了停止`（判据：`disabled_reason='user_stop'`，且**平台侧**中断（重建容器）不会触发它）。
-5. `COACH_JUDGE_STUB=garbage` → 连点两次「现在检查一次」→ 第二次 409 `coach_busy` 或 `degraded`；连续 2 次 ⇒ 自动关 + 通知。
-6. 连续 3 次督促后看自动改名：标题素材仍是用户原话、且没有多触发一次改名（§7.2）。
-7. 关掉开关 → chip 显示 `教练 关`，`GET /api/sessions/:id` 的 `coach.enabled=false`。
-8. 真模型 smoke：`COACH_JUDGE_STUB` 不设 → 点「现在检查一次」→ 不报错、`last_verdict` 是四值之一（**不要求**具体判定）。
+1. Open a session → click the switch → the panel shows `已武装 · N 分钟后检查`.
+2. `COACH_JUDGE_STUB=continue` → click `现在检查一次` → a **system-injected** styled nudge appears in the session, `last_activity_at` has not changed,
+   and that run carries `run_state->>'host_coach' = 'true'`.
+3. `COACH_JUDGE_STUB=done` → click `现在检查一次` → the switch flips itself to `教练 · 已完成` + one bell notification + the panel refreshes on its own within 15s.
+4. The user presses `停止` → the chip becomes `教练 · 你按了停止` (the criterion: `disabled_reason='user_stop'`, and a **platform-side** interruption — rebuilding the container — does not trigger it).
+5. `COACH_JUDGE_STUB=garbage` → click `现在检查一次` twice in a row → the second click gives 409 `coach_busy` or `degraded`; 2 in a row ⇒ auto-off + a notification.
+6. After 3 nudges in a row, check the auto-rename: the title material is still the user's own words, and no extra rename was triggered (§7.2).
+7. Switch the toggle off → the chip shows `教练 关`, and `GET /api/sessions/:id` reports `coach.enabled=false`.
+8. Real-model smoke: leave `COACH_JUDGE_STUB` unset → click `现在检查一次` → nothing errors, and `last_verdict` is one of the four values (a specific verdict is **not required**).
 
 ---
 
-## 14. 落地切片（派工用）
+## 14. The landing slices (for dispatch)
 
-| 片 | 内容 | 完成判据 |
+| Slice | Content | Completion criterion |
 |---|---|---|
-| S1 | 迁移 `0051` + `portal/src/coach.js` 纯逻辑层（`shouldTick` / `effectiveIntervalMs` / `parseCoachVerdict` / `nextAction` / `formatNudge`）+ `coach-logic.test.js` | `node --test portal/test/coach-logic.test.js` rc=0；`docs/data/model.md` 登记新表 |
-| S2 | 循环 + 判定（`judge()` 可注入 + `COACH_JUDGE_STUB`）+ 单飞租约 + 失败退避 + `postMessage` 的 `synthetic` 选项 + `stopSession` 写 `user_stop` + 归档写 `archived` + §7 四处读侧修正 | `coach-loop` / `coach-side-effects` rc=0；`session-view` / `session-text` / `session-title` / `macro-review` 的**既有**用例全绿（读侧是共享路径，改了必须证明没动别人） |
-| S3 | HTTP 三个端点 + `getSession` DTO 的 `coach` 键 + `coach-routes` 测试 + `docs/api/portal.md` | `npm test` rc=0；`check:doc-impl` rc=0 |
-| S4 | `CoachSwitch.vue`（根节点 `<div>`，两颗 button，别动 `header > button` 序列）+ 两档轮询（chip armed 60s / 面板 15s）+ 会话级复位（照 `sessionCompaction` / `sessionFolds` 逐处对齐，不得串会话/串账号残留）+ i18n 成对 + 通知 titleKey + 前端 spec + §10.3 的 409 降级兜底 | `npm run check:frontend` rc=0；切会话后不残留上一个会话的 coach 态 |
-| S5 | 真机验收（§13.3 八步）+ 面板截图过 vision | 八步逐条留痕（issue 评论） |
+| S1 | Migration `0051` + the `portal/src/coach.js` pure-logic layer (`shouldTick` / `effectiveIntervalMs` / `parseCoachVerdict` / `nextAction` / `formatNudge`) + `coach-logic.test.js` | `node --test portal/test/coach-logic.test.js` rc=0; `docs/data/model.md` registers the new table |
+| S2 | Loop + verdict (`judge()` injectable + `COACH_JUDGE_STUB`) + single-flight lease + failure backoff + the `synthetic` option of `postMessage` + `stopSession` writes `user_stop` + archiving writes `archived` + the four read-side fixes in §7 | `coach-loop` / `coach-side-effects` rc=0; the **existing** cases of `session-view` / `session-text` / `session-title` / `macro-review` all green (the read side is a shared path; if you change it you must prove nobody else moved) |
+| S3 | The three HTTP endpoints + the `coach` key of the `getSession` DTO + the `coach-routes` test + `docs/api/portal.md` | `npm test` rc=0; `check:doc-impl` rc=0 |
+| S4 | `CoachSwitch.vue` (root node `<div>`, two buttons, do not touch the `header > button` sequence) + two polling tiers (chip armed 60s / panel 15s) + session-level reset (align at every point the way `sessionCompaction` / `sessionFolds` do; no cross-session / cross-account residue) + i18n in pairs + notification titleKey + the front-end spec + the 409 degrade fallback in §10.3 | `npm run check:frontend` rc=0; after switching sessions no residue of the previous session's coach state |
+| S5 | Real-deployment acceptance (the eight steps of §13.3) + the panel screenshot passes vision | the eight steps each leave a trace (an issue comment) |
 
-S1 → S2 → S3 串行；S4 依赖 S3 的 API 形状，但可与 S3 的测试并行写。
-
----
-
-## 15. 已知缺口（写在这里，不假装没有）
-
-1. **判定调用的 token 不进 `usage_ledger`**（与 AI 改名同一条口子）。要记账是另一单，口径（按 FDE / 按会话）要先定。
-   面板上那个"今天 N 次 · X token"只算**督促 run**，不含判定本身。
-2. **判定是"看证据"而不是"跑证据"**：它不能自己 grep / 读文件。若实测误判率高，第一顺位是补证据包
-   （§5.1 加一条"最后 5 次工具调用名"），第二顺位才是换容器内审查 run（§5.4 已留缝）。
-3. **没有可靠的"人在不在看"信号**：`macro-kinds.js:105` 的 `human_present` 是**声明了但没人算**的跳过原因，
-   而 portal 能拿到的最强信号只有"用户发过消息"（`users.last_activity_at`）与进程内 SSE 连接（多端不可聚合）。
-   ⇒ v1 不做在场判定：用户开着页面但没说话时，教练仍会按间隔催。开关是自选的，这是可接受的代价；要做需先有 presence 面。
-   缓解：§10.3 保证教练**不会让用户发送失败**。
-4. **跨会话不联动**：教练只管一个会话。同项目多会话并行时，两边可能各催各的（D8 修订后项目目录不锁，这是已知取舍）。
-5. **上游能力缺口**（按 `AGENTS.md` §1 提到 erix-agent，不在本站绕）：引擎没有"模型想停时问宿主一次"的钩子
-   （`capabilities.hooks.nextUserTurn` 是**每个轮边界**无条件问，拿不到 `end_turn` 时刻）。有了它，教练就能在同一个 run 内接上，
-   省掉一次容器往返 + 一次上下文装配。
+S1 → S2 → S3 run serially; S4 depends on S3's API shape, but its tests may be written in parallel with S3.
 
 ---
 
-## 16. 与既有决策的关系
+## 15. Known gaps (stated here rather than pretended away)
 
-| 决策 / 文档 | 关系 |
+1. **The verdict call's tokens do not go into `usage_ledger`** (the same gap as the AI rename). Accounting for them is a separate slice, and the basis (per FDE / per session) has to be decided first.
+   The "today N times · X tokens" figure on the panel counts only **nudge runs**, not the verdict itself.
+2. **The verdict "looks at evidence" rather than "runs evidence"**: it cannot grep / read files on its own. If the measured misjudgment rate is high, the first priority is to enrich the evidence pack
+   (add an entry "the last 5 tool-call names" in §5.1); the second priority is only to switch to an in-container review run (a seam is already left for it in §5.4).
+3. **There is no reliable "is a human watching" signal**: the `human_present` at `macro-kinds.js:105` is a skip reason that is **declared but computed by nobody**,
+   and the strongest signals portal can get are only "the user has sent a message" (`users.last_activity_at`) and in-process SSE connections (not aggregable across clients).
+   ⇒ v1 does no presence detection: when the user has the page open but says nothing, the coach will still nudge on the interval. The switch is opt-in, so this is an acceptable cost; to do it you first need a presence surface.
+   The mitigation: §10.3 guarantees the coach **will not let a user's send fail**.
+4. **No cross-session coupling**: the coach manages only one session. When multiple sessions in the same project run in parallel, each may nudge on its own (after the D8 revision the project directory is not locked; this is a known tradeoff).
+5. **Upstream capability gap** (raised to erix-agent per `AGENTS.md` §1, not worked around on this site): the engine has no "ask the host once when the model wants to stop" hook
+   (`capabilities.hooks.nextUserTurn` asks unconditionally at **every turn boundary**, so you cannot get the `end_turn` moment). With it, the coach could carry on within the same run,
+   saving one container round-trip + one context assembly.
+
+---
+
+## 16. How it relates to the existing decisions
+
+| Decision / document | Relation |
 |---|---|
-| `AGENTS.md` §7 D8 修订（不预支复杂度） | 本设计照此：不做通用扩展面，一个负载就写一个内置模块 |
-| `event-platform/01` §6.5（零凭据 / 零容器 / 零身份） | coach 全在 portal 内，不新增凭据、不起容器、不建身份 |
-| `event-platform/03` §1（宏 = 范围缩减） | 不修订。本设计**不改**宏模型，只补一条"该是宏还是内置"的四问判据（§1.1） |
-| `event-platform/09` §2（四态判定表） | **复用**其词汇，不另立状态语言（§11；水位线换成 `ticked_at`） |
-| `event-platform/README` §5 第 7 条（管理员定义的宏 + 用户订阅） | **不修订**：coach 不是宏，是内置功能；"用户不能写规则"这条红线不变 |
-| `design/conversation-state.md`（transcript 是文本真相） | 督促走 `postMessage` 的既有预写路径，不另开写入口 |
-| `AGENTS.md` §7 D9（措辞用状态词不给告警色） | 面板状态词照此（§10.5） |
+| `AGENTS.md` §7 D8 revision (do not prepay for complexity) | this design follows it: no general extension surface, one payload means one built-in module |
+| `event-platform/01` §6.5 (zero credentials / zero containers / zero identity) | coach is entirely inside portal; it adds no credentials, starts no container, creates no identity |
+| `event-platform/03` §1 (macro = scope reduction) | not revised. This design **does not change** the macro model, it only adds the four-question criterion for "should this be a macro or a built-in" (§1.1) |
+| `event-platform/09` §2 (four-state verdict table) | **reuses** its vocabulary, does not set up a separate state language (§11; the watermark is changed to `ticked_at`) |
+| `event-platform/README` §5 item 7 (admin-defined macros + user subscriptions) | **not revised**: coach is not a macro, it is a built-in feature; the red line "users cannot write rules" does not change |
+| `design/conversation-state.md` (the transcript is the text truth) | nudging goes through the existing pre-write path of `postMessage`, no new write entry point is opened |
+| `AGENTS.md` §7 D9 (wording uses state words, gives no warning color) | the panel's state words follow it (§10.5) |

@@ -37,6 +37,8 @@ const WHITELIST = [
   'docs/design/event-platform/README.md',
   'deploy/migrations/README.md',
   'docs/api/portal.md',
+  'docs/design/mcp-integration.md',
+  'docs/design/coach.md',
 ];
 
 function runRepo() {
@@ -150,6 +152,16 @@ const GREEN_FILES = {
     '# English\n\n> **Language:** English · [简体中文](portal.zh.md)\n\nBody.\n',
   'docs/api/portal.zh.md':
     '# 中文\n\n> **语言：** [English](portal.md) · 简体中文\n\n正文。\n',
+  // docs(261213-02)：docs/design/mcp-integration.md 语言对——夹具跟着白名单走。
+  'docs/design/mcp-integration.md':
+    '# English\n\n> **Language:** English · [简体中文](mcp-integration.zh.md)\n\nBody.\n',
+  'docs/design/mcp-integration.zh.md':
+    '# 中文\n\n> **语言：** [English](mcp-integration.md) · 简体中文\n\n正文。\n',
+  // docs(261213-03)：docs/design/coach.md 语言对——夹具跟着白名单走。
+  'docs/design/coach.md':
+    '# English\n\n> **Language:** English · [简体中文](coach.zh.md)\n\nBody.\n',
+  'docs/design/coach.zh.md':
+    '# 中文\n\n> **语言：** [English](coach.md) · 简体中文\n\n正文。\n',
 };
 
 /** @param {{ files?: Record<string, string> }} [spec] */
