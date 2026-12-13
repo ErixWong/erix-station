@@ -2090,18 +2090,18 @@ that call ⇒ the same sentence shows up in two bubbles). Current survey conclus
 and in the real database `transcript_rounds` **not one of the 1423 `tool_result` blocks carries a top-level `text`/`thinking`** (reading from §8.132).
 ⇒ no code change and no test-case pin (pinning a hypothetical shape amounts to writing it into the contract); **the moment upstream starts writing `text` onto result blocks, come back and pin the shape constraint**.
 
-**响应体积与刷新频率**（运维读数，不是新契约）：本端点是「点一下才拉」的懒加载，单次代价上界 =
-选中行上限 2000 行 × 每行若干结果块 × 每块预览 ≤ 401 码点 ⇒ **最坏 ≈ 0.8 MB 普通文本（JSON 转义前）**；
-典型折叠段（几十轮、每轮 1–3 次调用）在十 KB 量级。同一个折叠段反复展开会反复重跑取行 + 配对 + 投影
-（前端未缓存），所以它只适合“展开时拉一次”，不要拿它做轮询源。
+**Response size and refresh frequency** (an operations reading, not a new contract): this endpoint is a "fetch only when you click" lazy load, and the per-call cost ceiling =
+the 2000-row selection ceiling × several result blocks per row × a preview of ≤ 401 code points per block ⇒ **worst case ≈ 0.8 MB of plain text (before JSON escaping)**;
+A typical folded segment (a few dozen rounds, 1–3 calls per round) is in the tens of KB. Re-expanding the same folded segment re-runs row fetching + pairing + projection every time
+(the frontend caches nothing), so it only suits "fetch once on expand"; do not turn it into a polling source.
 
-**口径为什么要改**（#375，背后可见上游 erix-agent#461）：erix-agent 0.25.0 之前 `record.foldedPayload` 是每次折叠从 `from:1` 重发的**全量副本**，所以“只读那一行归档”意外地等于“全部原文”；0.25.0 把它改成**本轮新增的有界差分**（会话级内容去重 + 默认 256 KiB 夹断）⇒ 只读归档只能给出残缺，去重全吸收时甚至是空，而旧口径一律 `404 folded_payload_not_found`、前端文案「原文已不可用（上游未保留折叠前载荷）」——那是假话，原文一直在各自的轮行里。上游契约也已写明：宿主不得把截断/缺失读成数据丢失，`foldedRoundRange` + `navigationRecord` 才是有界指针。
+**Why the contract had to change** (#375, with upstream erix-agent#461 visible behind it): before erix-agent 0.25.0 `record.foldedPayload` was a **full copy** re-sent from `from:1` on every fold, so "read only that row's archive" accidentally amounted to "the whole original text"; 0.25.0 changed it into **a bounded delta of what this round adds** (session-level content de-duplication + a 256 KiB clamp by default) ⇒ reading only the archive yields only fragments, and even nothing at all when de-duplication absorbs everything, while the old contract answered `404 folded_payload_not_found` and the frontend rendered `原文已不可用(上游未保留折叠前载荷)` — gloss: "the original text is no longer available, upstream kept no pre-fold payload", portal/src/sessions.js:624 —— that was a lie, the original text has been sitting in each of its own round rows all along. The upstream contract now also states it plainly: the host must not read truncation / absence as data loss, and `foldedRoundRange` + `navigationRecord` are the bounded pointers.
 
-**`404` 语义收窄**：`folded_payload_not_found` 现在只在「range 与归档**两条路**都拿不出任何正文」时才发（旧口径：那一行归档为空就发）。行顺序按 `round ASC, append_seq ASC`（与账本保序口径一致，#338 教训：不得只在页内取行）。
+**`404` semantics narrowed**: `folded_payload_not_found` is now emitted only when neither the range nor the archive — **both paths** — yields any body (old contract: emitted as soon as that row's archive was empty). Row order follows `round ASC, append_seq ASC` (consistent with the ledger's order-preservation contract, the #338 lesson: never fetch rows only inside one page).
 
-### 4.4c `GET /api/sessions/:id/delegates[/:childRunId]`（delegation P2：子 run 名册与账本）
+### 4.4c `GET /api/sessions/:id/delegates[/:childRunId]` (delegation P2: child-run roster and ledger)
 
-子 run 在界面上**不是会话**（`docs/design/delegation-2026-11-08.md` §1：`runs.session_id NOT NULL` + `runs_one_active_per_session` 两条 DDL 挡死了「子 = 真 run」），所以上下文靠这两个只读端点从**文件**里读。零 DDL、零新事件类型、零新错误码、零审计（与 `GET /api/sessions/:id` 同口径）。
+A child run **is not a session** in the UI (`docs/design/delegation-2026-11-08.md` §1: the two DDL clauses `runs.session_id NOT NULL` + `runs_one_active_per_session` rule out "child = real run"), so the context is read from **files** through these two read-only endpoints. Zero DDL, zero new event types, zero new error codes, zero audit (same contract as `GET /api/sessions/:id`).
 
 数据源是 FDE 家目录里引擎自己写的两份文件（`<userSpaceRoot>/<fde>/home/delegation/`，容器内同一棵树挂在 `/home/erix/delegation/`）：名册 `roster/<parentRunId>/<childRunId>.json`（每父 run 一个目录）、账本 `transcripts/<childRunId>.jsonl`。⚠ **「每 run 一个账本文件」从 erix-agent 0.32.0 起不再是事实**（#499）：子账本用的就是引擎入口导出的 `createFileTranscriptStore`（`runner/lib/delegation.js:229`），而该 store 从 0.32.0（上游 #769）起**每 run 写两个文件**——`<runId>.jsonl`（轮记录，本站读的就是这一份）+ `<runId>.recovery.jsonl`（**恢复行通道**，`src/store/file.js:75` 的 `recoveryRowsPath()`，工具执行 / 部分正文落盘时由引擎 `appendRecoveryRow` 写，fresh start 时 `clearRecoveryRows` 直接删文件）。本站口径不变：**只读 `.jsonl` 那一份**（`portal/src/delegation.js` 的路径构造只拼 `<childRunId>.jsonl`，§4.4c 的 `hasTranscript` / 8 MiB 上限 / 坏行跳过全部只管它），恢复行文件**不认识也不读**（本站 #301 不开 `partialPersistence` ⇒ 今天子 run 写不写它都不影响界面）；但列目录 / 算磁盘空 / 写清理脚本的人要知道它存在，**一个子 run 不再只对应一个文件**。**路径只能由两个 id 拼**：`runId` 必须是 uuid、`childRunId` 必须是 `sub-<uuid>`，两个正则锁死后 `path.resolve` + 前缀断言；调用方传不了任何路径片段（`portal/src/delegation.js`，不复用 `dirs.js#resolveJailedFile`——它的 jail 根是 `projects/<name>`，与本单不是同一棵树）。
 
