@@ -5443,79 +5443,79 @@ All events share this envelope:
 >   - **Not one of them is discarded**.
 
 
-## 6. 错误语义专题
+## 6. Error semantics in depth
 
-### 6.1 LLM 配额耗尽 → `rate_limited`（429）
+### 6.1 LLM quota exhausted → `rate_limited` (429)
 
-链路（规格 §11.4）：LLM 网关 429 → erix 分类 `KitError(rate_limited, retryable)` → 宿主侧**友好提示，且不做会继续烧配额的自动重试**。
+Path (spec §11.4): the LLM gateway returns 429 → erix classifies it as `KitError(rate_limited, retryable)` → the host side shows **a friendly notice, and no automatic retry that would keep burning quota**.
 
-契约表现分两处：
+The contract surface shows up in two places:
 
-| 场景 | 表现 |
+| Scenario | Behaviour |
 |---|---|
-| **run 执行中**配额耗尽 | run 失败：`run_end` 事件带 `error: { "code": "rate_limited", "retryable": true }`，run `status → failed`，`GET /api/runs/:id` 的 `error` 同步可查。前端提示「LLM 配额已用尽，请联系管理员充值或明日再试」，**不自动重试** |
-| **配额已知耗尽时**调 `POST .../messages` | portal 直接 `429 rate_limited` 拒绝（不创建 run），响应带 `Retry-After`（若网关提供了重置时间） |
+| Quota exhausted **while a run is executing** | the run fails: the `run_end` event carries `error: { "code": "rate_limited", "retryable": true }`, the run `status → failed`, and the `error` of `GET /api/runs/:id` is queryable at the same time. The frontend shows "the LLM quota is used up, please ask the administrator to top it up or try again tomorrow", **no automatic retry** |
+| Calling `POST .../messages` **when the quota is already known to be exhausted** | portal rejects it straight away with `429` `rate_limited` (no run is created); the response carries `Retry-After` (if the gateway supplied a reset time) |
 
-portal 自身限流（登录爆破等，§2）也用 `429 rate_limited`，统一 `Retry-After` 语义。
+portal's own rate limiting (login brute-forcing and the like, §2) also uses `429` `rate_limited`, with one unified `Retry-After` semantics.
 
 ### 6.2 `checkpoint_failed`
 
-> ⚠ **状态（erix-agent 0.33.0，issue #530 / 上游 #838）：本码已退役，不再产出。**
-> run snapshot 整体退役（引擎不再读写 `<runId>.snapshot.json`、不再调 `saveRunSnapshot` /
-> `loadLatestRunSnapshot`），抛这个码的两个 `persistence_error.phase` 取值
-> `checkpoint_before_tool` / `checkpoint_after_tool` 一起退役（0.33.0 `src/loop/termination.js`
-> 的注释自己已写明）；`errors.checkpoint` 计数保留但恒为 `0`。本节与下面 §6 表格里那一行
-> **不删**，理由两条：① 0.33 之前写入的 `runs.error_code` 里已经写着它，而重试判定是
-> **读旧账时做的** ⇒ 可重试码集（`RUN_RETRYABLE_ERROR_CODES` / `runner/lib/termination.js`）里
-> 那一项**保留**，摘了会把历史本该重试的 run 改判成不可重试；② 旧 transcript 行被归档
-> 之前，本节仍是读旧 run 时的解释文档。⇒ 新 run 里不会再见它；旧 run 里它仍算可重试。
+> ⚠ **Status (erix-agent 0.33.0, issue #530 / upstream #838): this code is retired and is no longer produced.**
+> the run snapshot is retired wholesale (the engine no longer reads or writes `<runId>.snapshot.json` and no longer calls `saveRunSnapshot` /
+> `loadLatestRunSnapshot`); the two `persistence_error.phase` values that used to throw this code,
+> `checkpoint_before_tool` / `checkpoint_after_tool`, are retired with it (the comment in 0.33.0 `src/loop/termination.js`
+> itself already spells this out); the `errors.checkpoint` counter is kept but is permanently `0`. This subsection and that row in the §6 table below are
+> **not deleted**, for two reasons: ① `runs.error_code` rows written before 0.33 already carry it, and the retry verdict is
+> **made while reading the old ledger** ⇒ the entry in the retryable-code set (`RUN_RETRYABLE_ERROR_CODES` / `runner/lib/termination.js`)
+> is **kept**: removing it would re-judge historical runs that should have been retried as non-retryable; ② until the old transcript rows are archived,
+> this subsection is still the explanatory document for reading old runs. ⇒ new runs never see it again; in old runs it still counts as retryable.
 
-规格 §9.3 fail-closed 语义：checkpoint 必须成对（save + load），工具执行前写 checkpoint 失败 → 引擎抛 `checkpoint_failed`，**任务直接失败**（不是 HTTP 错误）。（0.33.0 起为**历史行为**。）
+Spec §9.3 fail-closed semantics: checkpoints must come in pairs (save + load); writing a checkpoint before the tool executes fails → the engine throws `checkpoint_failed` and **the task fails outright** (not an HTTP error). (From 0.33.0 on this is **historical behaviour**.)
 
-契约表现：
+The contract surface:
 
-- run `status → failed`，`run.error = { "code": "checkpoint_failed", "retryable": true, ... }`；`run_end` 事件带同样 `error`。
-- **宿主 store adapter 必须把 `checkpoint_failed` 识别为可重试并包 retry**（规格 §9.3-2，erix ≤0.3.5 无内建重试，3 次退避见 runner-integration §9.2）；重试耗尽后透传 → run 终态 `failed`。
-- **`checkpoint_failed` 是终态、不自动 re-claim**（A3 定稿，model.md §2.9 / runner-integration R20）：它是引擎在工具执行前/后 checkpoint 写失败时的 fail-closed 判定（**不是**进程崩溃），存储故障持续时 re-claim 只会原地重演，故直接终态 `failed`；终态后不可 resume。
-- **恢复口径（前端提示）**：「任务因平台存储故障中止，已持久化的进度（**账本** transcript/rounds）未丢失，请稍后重新发送」——**重发消息 = 新 run**（`POST /messages` 产生新 run，本期无跨 run resume）；**同 run 的恢复 = re-claim**（仅进程崩溃场景：租约到期后 re-claim 领同一 run，`resume:true`、`attempt > 1`，从最新 checkpoint 续跑，runner-integration §6.4）。
-- ~~⚠️ 待决策者确认~~ **已定稿（D2'）**：存储为纯 DB（Postgres），不采纳「本地 file 优先 + DB 异步复制」装饰器；中心 DB 抖动风险由 adapter 重试包装补偿（runner-integration §9.2），抖动超过重试窗口会使在跑任务 `checkpoint_failed` 失败（§6.2 恢复口径）。
+- the run `status → failed`, `run.error = { "code": "checkpoint_failed", "retryable": true, ... }`; the `run_end` event carries the same `error`.
+- **the host store adapter must recognise `checkpoint_failed` as retryable and wrap it in a retry** (spec §9.3-2, erix ≤0.3.5 has no built-in retry, the 3 backoff attempts are in runner-integration §9.2); once the retries are exhausted it passes through → the run's terminal state is `failed`.
+- **`checkpoint_failed` is terminal and does not auto re-claim** (A3 finalised, model.md §2.9 / runner-integration R20): it is the engine's fail-closed verdict when the checkpoint write before/after tool execution fails (**not** a process crash); while the storage fault persists a re-claim only replays in place, so it goes straight to the terminal state `failed`; after the terminal state it cannot be resumed.
+- **Recovery wording (frontend hint)**: "the task was aborted by a platform storage fault; the progress already persisted (the **ledger** transcript/rounds) was not lost, please resend shortly"——**resending the message = a new run** (`POST /messages` produces a new run, there is no cross-run resume in this phase); **recovery of the same run = re-claim** (only the process-crash case: after the lease expires a re-claim picks up the same run, `resume:true`, `attempt > 1`, continuing from the newest checkpoint, runner-integration §6.4).
+- ~~⚠️ awaiting the decision-maker's confirmation~~ **finalised (D2')**: storage is plain DB (Postgres); the "local file first + asynchronous DB replication" decorator is not adopted; the central-DB jitter risk is compensated by the retry wrapper of the adapter (runner-integration §9.2), and jitter beyond the retry window makes a running task fail with `checkpoint_failed` (§6.2 recovery wording).
 
-### 6.3 容器不可达 → `container_unreachable`（503）
+### 6.3 Container unreachable → `container_unreachable` (503)
 
-平台通道**全出站**（H-B D-5，issue #5）：portal **不主动连接容器**；容器「在线」以 agentd 心跳为证明（15s 心跳，连续 3 次丢失 ≈45s 判 `exited`，runner §4.2）。容器下线/崩溃/网络不通时：
+The platform channel is **entirely outbound** (H-B D-5, issue #5): portal **does not connect to containers on its own initiative**; a container being "online" is evidenced by the agentd heartbeat (15s heartbeat, 3 consecutive losses ≈45s judges it `exited`, runner §4.2). When the container is offline / crashed / network-unreachable:
 
-| 端点 | 表现 |
+| Endpoint | Behaviour |
 |---|---|
-| `POST /api/sessions/:id/messages` | 拉模型为终态（runner §4）：消息落库即 `202`，不依赖容器在线（容器恢复后自行 claim）；仅 push 下发（⚠️ 待决策者确认）时同步依赖可达，失败返回 `503 container_unreachable`（`retryable: true`）且**不产生** message/run 记录 |
-| `POST /api/sessions/:id/stop` | 仍返回 `200`：`cancel_requested_at` 是 DB 标记（规格 §10.3），容器恢复后 runner 轮询到即终止；不因此报错。**#277 补**：`queued`（从未被领起）的停止不等容器——portal 同事务直接收敛 `finished`（`aborted` / `cancelled_before_start`）并出队；`running` 分支的容器死掉对账兜底仍未覆盖（下一片） |
-| `POST /api/projects`（写 `ports.json`） | **不依赖容器网络**：portal 直写宿主 bind mount（H-B D-6，issue #7），不受容器在线影响 |
-| SSE / GET 类 | 不受影响——事件与状态都在 DB（原理三），容器死了历史照样可看 |
+| `POST /api/sessions/:id/messages` | the pull model is the final state (runner §4): the message is `202` as soon as it is persisted, not depending on the container being online (it claims by itself once the container recovers); only the push-down path (⚠️ awaiting the decision-maker's confirmation) depends on reachability synchronously, and on failure returns `503` `container_unreachable` (`retryable: true`) and **does not produce** any message/run record |
+| `POST /api/sessions/:id/stop` | still returns `200`: `cancel_requested_at` is a DB marker (spec §10.3), and once the container recovers the runner polls it up and terminates; nothing errors because of this. **#277 addition**: stopping a `queued` run (never claimed) does not wait for the container——portal converges it directly to `finished` in the same transaction (`aborted` / `cancelled_before_start`) and dequeues it; the reconciliation fallback for a dead container on the `running` branch is still uncovered (next slice) |
+| `POST /api/projects` (writes `ports.json`) | **does not depend on the container network**: portal writes the host bind mount directly (H-B D-6, issue #7), unaffected by whether the container is online |
+| SSE / GET class | unaffected——the events and the state both live in the DB (principle three); with the container dead the history is still viewable |
 
-⚠️ 待决策者确认：任务下发单机可先用 push、拉模型（长轮询领 `run_queue`）为终态（规格 §10.3）。本表第一行按**拉模型（终态）**描述——消息落库即 `202`、不依赖容器在线；仅在实现为 push 下发时 `POST .../messages` 才同步依赖容器可达（上表「仅 push 下发」分支）。契约的响应 schema 不变，仅错误出现条件变化。
+⚠️ awaiting the decision-maker's confirmation: for task dispatch a single machine may use push first, and the pull model (long-polling to claim `run_queue`) is the final state (spec §10.3). The first row of this table is described per the **pull model (final state)**——the message is `202` as soon as it is persisted, not depending on the container being online; only when implemented as push dispatch does `POST .../messages` depend synchronously on container reachability (the "only push dispatch" branch of the table above). The contract's response schema is unchanged; only the conditions under which the error appears change.
 
-### 6.4 run 级错误码汇总（`run.error.code` / `run_end.error.code`）
+### 6.4 run-level error code summary (`run.error.code` / `run_end.error.code`)
 
-| code | retryable | 含义 | 用户提示口径 |
+| code | retryable | Meaning | User-facing prompt wording |
 |---|---|---|---|
-| `rate_limited` | 是（人工/延迟后） | LLM 配额耗尽（§6.1） | 配额用尽，勿自动重试 |
-| `checkpoint_failed` | 是 | checkpoint 写失败，fail-closed 中止，终态（§6.2） | 存储故障，重发产生新 run |
-| `container_exited` | 是 | 容器在 run 进行中退出，且 `attempts >= max_attempts`（耗尽）后由 portal 置终态（否则走租约到期 re-claim，不直接终态，runner §6.4） | 容器异常，平台正在恢复 |
-| `max_attempts_exceeded` | 否 | attempts 耗尽（默认 3，schema.sql `run_queue.max_attempts`），U12 release / reaper 置终态（§9.11）。**#288 起**：由 release 合成时，`run_end` 可 additive 带 `last_reason` / `last_silent_ms`（最后一次 kill 的原因）；**#292 起**：由 reaper 合成时同样 additive 带 `last_reason`（固定 `lease_expired`），但**没有 `last_silent_ms`**（上报者已死，那个数不存在）。本码**逐字不变**，前端仍按本码渲染，不必认识这些新键 | 多次尝试失败，请手动重新提交 |
-| `spool_full` | 是 | 事件 spool 写满且内存队列也满，worker 主动失败（runner §7.5） | 事件通道拥塞，可重发继续 |
-| `cancelled` | 否 | 用户主动停止（此时 `termination.reason` 为 `"aborted"`，`error` 通常为 `null`，本码仅兜底） | — |
-| `internal` | 否 | 未分类引擎/宿主错误 | 联系管理员，附 run_id |
-| `timeout` | 是 | 上游 LLM 请求超时（erix-agent `KitError`，`src/providers/errors.js:1`） | 上游抖动，可重发 |
-| `server` | 是 | 上游 LLM 5xx / 响应体不合法（同上） | 上游故障，可重发 |
-| `disconnect` | 是 | 上游流式连接中断（同上） | 网络中断，可重发 |
-| `aborted` | 否 | 用户主动停止（`termination.reason='aborted'`；worker 在 signal 已 abort 时固定以此码上报） | — |
+| `rate_limited` | yes (after manual intervention / delay) | LLM quota exhausted (§6.1) | quota used up, do not auto-retry |
+| `checkpoint_failed` | yes | checkpoint write failed, fail-closed abort, terminal state (§6.2) | storage fault, resending produces a new run |
+| `container_exited` | yes | the container exited while the run was in progress, and portal sets the terminal state once `attempts >= max_attempts` (used up) (otherwise the lease-expiry re-claim path applies, which does not go straight to a terminal state, runner §6.4) | container abnormal, the platform is recovering |
+| `max_attempts_exceeded` | no | attempts used up (default 3, schema.sql `run_queue.max_attempts`), U12 release / the reaper set the terminal state (§9.11). **#288 onwards**: when synthesised by release, `run_end` may additively carry `last_reason` / `last_silent_ms` (the reason of the last kill); **#292 onwards**: when synthesised by the reaper it likewise additively carries `last_reason` (fixed `lease_expired`), but there is **no `last_silent_ms`** (the reporter is already dead, that number does not exist). This code is **unchanged verbatim**; the frontend still renders by this code and need not know these new keys | several attempts failed, please resubmit manually |
+| `spool_full` | yes | the event spool is full and the in-memory queue is full too, so the worker fails deliberately (runner §7.5) | event channel congested, resending may continue |
+| `cancelled` | no | the user stopped it deliberately (here `termination.reason` is `"aborted"`, `error` is usually `null`; this code is only a fallback) | — |
+| `internal` | no | unclassified engine/host error | contact the administrator, include the run_id |
+| `timeout` | yes | upstream LLM request timeout (erix-agent `KitError`, `src/providers/errors.js:1`) | upstream jitter, resending is fine |
+| `server` | yes | upstream LLM 5xx / invalid response body (same as above) | upstream failure, resending is fine |
+| `disconnect` | yes | the upstream streaming connection was interrupted (same as above) | network interruption, resending is fine |
+| `aborted` | no | the user stopped it deliberately (`termination.reason='aborted'`; when the signal is already aborted the worker always reports with this code) | — |
 
-> **`retryable` 判据（issue #212，与上游对齐）**：worker 的判据 = 上游错误对象显式 `retryable === true` **或** 错误码属上游可重试码集 <!-- DRIFT:run-retryable-error-code:begin -->`retryable ∈ {timeout, rate_limited, server, disconnect, checkpoint_failed}`<!-- DRIFT:run-retryable-error-code:end -->（= 上游 `erix-agent/src/providers/errors.js:1` `RETRYABLE_CODES` + 已文档化为可重试的 `checkpoint_failed`）。此前 worker 是手写半截清单（只认 `checkpoint_failed` / `rate_limited`），`timeout` / `server` / `disconnect` 会被误判为不可重试。码集单一真相常量在 `portal/frontend/src/lib/terminationReasons.ts`（`RUN_RETRYABLE_ERROR_CODES`），runner 侧运行时镜像在 `runner/lib/termination.js`（`RETRYABLE_ERROR_CODES`，FDE 镜像只 COPY `runner/*`），两者与上表由 `portal/test/termination-contract.test.js` 逐项对齐。
+> **The `retryable` criterion (issue #212, aligned with upstream)**: the worker's criterion = the upstream error object explicitly has `retryable === true` **or** the error code belongs to the upstream retryable-code set <!-- DRIFT:run-retryable-error-code:begin -->`retryable ∈ {timeout, rate_limited, server, disconnect, checkpoint_failed}`<!-- DRIFT:run-retryable-error-code:end --> (= upstream `erix-agent/src/providers/errors.js:1` `RETRYABLE_CODES` + `checkpoint_failed`, which is documented as retryable). Previously the worker had a hand-written half list (recognising only `checkpoint_failed` / `rate_limited`), `timeout` / `server` / `disconnect` were misjudged as non-retryable. The single source of truth for the code set is the constant in `portal/frontend/src/lib/terminationReasons.ts` (`RUN_RETRYABLE_ERROR_CODES`); the runner-side runtime mirror is in `runner/lib/termination.js` (`RETRYABLE_ERROR_CODES`, the FDE image only COPYs `runner/*`), and both are aligned item by item with the table above by `portal/test/termination-contract.test.js`.
 
-> **上游裸 404 = 路径错，不是模型错（issue #802，读侧文案）**：`error.code === 'not_found'` 且 `error.message`（去空白后）匹配 `^404\s+page\s+not\s+found\b`（大小写不敏感）时，那句话是 **Go `http.NotFound` 的默认正文**——它证明请求打到了一个**网关根本不服务的路径**（典型成因：绑定的 `base_url` 缺 `/v1` 前缀），**与「模型不存在」无关**；界面把它翻成 `stream.event.runErrorCode.llmEndpointNotFound`（一句可行动的人话，指向 `base_url`）。
+> **A bare upstream 404 = a wrong path, not a wrong model (issue #802, read-side copy)**: when `error.code === 'not_found'` and `error.message` (whitespace stripped) matches `^404\s+page\s+not\s+found\b` (case-insensitive), that sentence is **the default body of Go `http.NotFound`**——it proves the request hit a **path the gateway does not serve at all** (typical cause: the bound `base_url` lacks the `/v1` prefix), and **has nothing to do with "the model does not exist"**; the UI renders it as `stream.event.runErrorCode.llmEndpointNotFound` (one actionable plain sentence pointing at `base_url`).
 >
-> - **为何按 `code` + `message` 双条件而不是只看 `code`**：引擎 `src/providers/errors.js` 把**所有** 404 一律压成 `not_found`（上游正文原样放在 `message`），语义全在正文里。只按 `code` 判，「模型/资源真的不存在」（`model xyz not found`）也会被误标成「路径打错了」，把用户指向错误的排查方向——那比裸 404 更糟。两个条件缺一不可。判据：`portal/frontend/src/lib/terminationReasons.ts` 的 `isGatewayMuxNotFound`（用例：同文件 `terminationReasons.spec.ts`，两条各钉一个方向）。
-> - **这是读侧文案，不改契约也不改引擎**：`error.code` 的值域仍由引擎定义（上表与 §5.3 注的口径一字未动），station 不新增/不改写任何码值，后端与 runner 零改动。映射在 `runErrorText`（返回 `{labelKey, raw}`，`labelKey === null` ⇒ 原话照旧透传，不编翻译、不吞信息），**lib 内不调 `t()`**（本文件被 `portal/test/termination-contract.test.js` 用 node 直读，拖不进 vue-i18n）。
-> - **两个消费面共用一份**：流里的红色 `.syserr` 那一行（`composables/useEventStream.ts` 的 `run_end` 分支）与**桌面通知**（`stores/workbench.ts` 的 `notifyRunEnd` → `workbench.notifyFailed`）都走 `runErrorText`——只改一条面就是「两条面各说各话」（界面是人话、通知是 `404 page not found`）。历史合成项 `run_termination` 只有 `termination.errorCode`、**没有** `error` 信封（拿不到 message），因此它只能按 code 查 `RUN_ERROR_CODE_LABELS`，本条 404 映射在那条路上不适用（那里仍显示 `code=not_found`）。
+> - **Why two conditions on `code` + `message` instead of looking only at `code`**: the engine's `src/providers/errors.js` crushes **all** 404s into `not_found` (the upstream body is placed verbatim in `message`), so the meaning lives entirely in the body. Judging by `code` alone would also mislabel "the model/resource really does not exist" (`model xyz not found`) as "the path was typed wrong", pointing the user at the wrong troubleshooting direction——that is worse than a bare 404. Neither condition may be missing. The criterion: `isGatewayMuxNotFound` in `portal/frontend/src/lib/terminationReasons.ts` (test cases: `terminationReasons.spec.ts` in the same file, two cases each pinning one direction).
+> - **This is read-side copy: it changes neither the contract nor the engine**: the value range of `error.code` is still defined by the engine (the wording of the table above and of the §5.3 note is untouched by a single character), and station adds no code value and rewrites none; the backend and the runner have zero changes. The mapping lives in `runErrorText` (it returns `{labelKey, raw}`; `labelKey === null` ⇒ the original words are passed through as before, no invented translation, no swallowed information), and **no `t()` is called inside the lib** (this file is read directly with node by `portal/test/termination-contract.test.js`, so vue-i18n cannot be dragged into it).
+> - **Both consumer surfaces share one copy**: the red `.syserr` line in the stream (the `run_end` branch of `composables/useEventStream.ts`) and the **desktop notification** (`notifyRunEnd` → `workbench.notifyFailed` in `stores/workbench.ts`) both go through `runErrorText`——changing only one surface gives you "two surfaces talking past each other" (the interface speaks human words, the notification says `404 page not found`). The historical synthesised item `run_termination` has only `termination.errorCode` and **no** `error` envelope (the message is unavailable), so it can only look up `RUN_ERROR_CODE_LABELS` by code, and this 404 mapping does not apply on that path (it still shows `code=not_found` there).
 
 ---
 
