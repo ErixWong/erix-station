@@ -91,46 +91,46 @@ export const KIND_SCHEMA = {
 
 ---
 
-## 2. W2 → W3 的触发意图契约
+## 2. The W2 → W3 trigger-intent contract
 
-评估器（W2）**不执行动作**，只产出意图。执行器（W3/W4）消费它。
+The evaluator (W2) **does not perform actions**, it only produces intents. The executor (W3/W4) consumes it.
 
 ```js
-/** 评估器每轮产出的意图（内存结构，不落库） */
+/** The intent the evaluator produces each round (an in-memory structure, not written to the store) */
 Intent = {
   assignmentId: string,
   templateId:   string,
-  templateKind: string,        // KINDS 之一
-  templateName: string,        // 快照：模板改名后历史仍显示当时名字
-  params:       object,        // 模板参数快照（执行时不再回查模板）
+  templateKind: string,        // one of KINDS
+  templateName: string,        // snapshot: after a template is renamed, history still shows the name it had at the time
+  params:       object,        // snapshot of the template parameters (no lookup back to the template at execution time)
   userId:       string,
-  sessionId:    string | null, // session scope 才有
-  cwd:          string | null, // user scope（定时任务）才有
-  anchor:       string,        // 事实对象：run:<id> / dir:<path> / clock:<date>
-  criterion:    string,        // CRITERION 之一
-  bucket:       string,        // 状态型的分档/日期；M9 上是触发 run id
-  evidence:     object,        // 判据命中时的证据（如 silent_ms、termination.reason）
+  sessionId:    string | null, // only present for session scope
+  cwd:          string | null, // only present for user scope (scheduled tasks)
+  anchor:       string,        // the fact object: run:<id> / dir:<path> / clock:<date>
+  criterion:    string,        // one of CRITERION
+  bucket:       string,        // the bucket/date of a state-type trigger; on M9 it is the triggering run id
+  evidence:     object,        // the evidence at the moment the criterion hits (e.g. silent_ms, termination.reason)
 }
 ```
 
-### 2.1 谁写账（唯一 ledger owner）
+### 2.1 Who writes the ledger (the single ledger owner)
 
-| 阶段 | 谁 | 做什么 |
+| Stage | Who | What it does |
 |---|---|---|
-| 求值命中 | **W2** | 调 `claimMacroRun(intent)` 占位；返回 `null` ⇒ 已处理过，跳过 |
-| 占位成功但决定跳过 | **W2** | `finishMacroRun({status:'skipped', skipped_reason})` |
-| 占位成功后执行 | **W3/W4** | 执行动作 → `finishMacroRun({status:'done'|'failed', verdict, …})` |
+| evaluation hits | **W2** | calls `claimMacroRun(intent)` to claim the slot; returning `null` ⇒ already handled, skip |
+| claimed but decided to skip | **W2** | `finishMacroRun({status:'skipped', skipped_reason})` |
+| claimed, then executed | **W3/W4** | performs the action → `finishMacroRun({status:'done'|'failed', verdict, …})` |
 
-⚠ **`claimMacroRun` 只在 W2 调**。W3/W4 拿到的是「已占位的 `macroRunId`」，
-它们只 `finish`，**不重新 claim** —— 否则两处都 claim 会各写一行。
+⚠ **`claimMacroRun` is called only in W2**. What W3/W4 receive is an "already claimed `macroRunId`";
+they only `finish`, **never claim again** —— otherwise both places claiming would each write a row.
 
-⚠ **跳过也必须落一行**（`status=skipped`），否则界面上「开关开着但没反应」。
+⚠ **A skip must also write a row** (`status=skipped`), otherwise the UI looks like "the switch is on but nothing happens".
 
-### 2.2 `active_run_in_cwd` 的最终裁决
+### 2.2 The final ruling on `active_run_in_cwd`
 
-W2 预检「同 cwd 有无活跃 run」只是**意图层判断**，可能过期。
-**最终裁决必须在 W3/W4 真正创建 run 的那个事务里做**（条件插入 / 行锁，见 `08` §11.1）。
-W2 的预检只用来避免明显的无效执行，不作为正确性保证。
+W2's pre-check for "is there an active run in the same cwd" is only an **intent-layer judgement** and can be stale.
+**The final ruling must happen inside the transaction where W3/W4 actually create the run** (conditional insert / row lock, see `08` §11.1).
+W2's pre-check only avoids obviously wasted executions; it is not a correctness guarantee.
 
 ---
 
