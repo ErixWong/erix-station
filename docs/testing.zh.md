@@ -350,3 +350,72 @@ PATH=~/.local/node24/bin:$PATH npm test     # 若测试用到 await using（Node
 | P3-3 | 改 endpoint 不起作用 | [measured] 出口策略落地之后 | 外部 LLM 域名不可达，只有 `llm.<base>` 可达 | spec §11（安全团队策略依赖，issue #3） |
 | P3-4 | 审计 | `audit_log` 查询（关键动作：登录 / 端口分配 / preview 授予 / LLM 调用） | 关键动作落审计日志且可检索 | spec §14 |
 
+---
+
+## 2. 隔离约定
+
+### 2.1 单元测试隔离（硬规则）
+
+单元测试必须满足：
+
+1. **路径参数注入**：任何涉及用户配置、容器网络、bind mount 或宿主路径（`/srv/erix/users`、`/docker`）的代码，路径必须经构造器/工厂注入（默认值只为生产而存在）；单元测试注入临时目录（`fs.mkdtempSync` / `os.tmpdir()`），**不碰真实的 `/srv/erix/users`、`/docker`**。
+2. **不碰真实 docker**：容器生命周期、网络与 socket 逻辑的测试一律用**接口注入的假货**（`DockerApi` 接口的内存/HTTP 桩）—— 没有 `docker.sock`，没有 `docker run`。
+3. **不碰真实 DB**：DB 逻辑的单元测试用 SQL 语义层的假货或 `pg-mem` 这类内存库；真正需要 Postgres 约束（唯一索引、CAS、`FOR UPDATE SKIP LOCKED`、`NOTIFY`）的验证走集成层（§2.2），因为内存库模拟不了这些语义。
+4. **时间可注入**：lease/心跳/TTL/重试退避的时间一律靠 clock 注入；单元测试用假 clock；不 `sleep`。
+5. **随机可复现**：任何涉及 `crypto.randomBytes` 的东西（token、run_id、claim_token）都经 seed/桩注入；断言用不变量（长度、字符集、唯一性、hash 只存哈希），不用具体随机值。
+
+> 判定：单元测试进程里出现 `/srv/erix/users`、`/var/run/docker.sock`、真实 `docker ps` 或真实 DB 连接 → 隔离算被破，该测试不算通过。反例（允许）：`psql -f schema.sql` 的空库可执行性检查是**集成层**的验收命令（§2.2.2），不是单元测试。
+
+### 2.2 集成测试的临时栈
+
+#### 2.2.1 临时 Postgres（隔离、可弃、随机名）
+
+```bash
+DB_NAME="station-test-$RANDOM"
+NET_NAME="station-test-net-$RANDOM"
+
+# 起一个临时网络 + 临时 postgres:16（--rm，退出即删）
+docker network create $NET_NAME
+docker run -d --rm --name $DB_NAME --network $NET_NAME \
+  -e POSTGRES_USER=station -e POSTGRES_PASSWORD=test -e POSTGRES_DB=station_test \
+  postgres:16
+
+# 等它就绪（pg_isready 是容器自带的）
+docker exec $DB_NAME pg_isready -U station -d station_test -t 15
+# 预期：输出 "<host>:<port> - accepting connections"
+```
+
+判定：`pg_isready` 在 15s 内返回 `accepting connections`，否则集成测试不启动。
+
+##### 真库用例的两条口径（`TEST_DATABASE_URL` 与夹具串行化）—— 跑全量前先读这两条
+
+- **`TEST_DATABASE_URL` 是「真库用例」的总开关**：它指向一个**一次性** postgres:16（上面 §2.2.1 那个），
+  绝不指向真库 `station-db`。**未设置 ⇒ 整个真库文件 `skip`，而 skip 不是「假通过」**：入口文案
+  由 `portal/test/pg-fixture.js` 里的 `SKIP_WITHOUT_PG` 单点持有（"TEST_DATABASE_URL 未设置：真库用例需一次性
+  postgres:16（docs/testing.md §2.2.1），无 PG 时整体跳过"），**每个真库文件都用这同一句** —— **不要引入第三种说法**。
+  （**本页不列真库文件清单** —— 清单一直在长，硬写必漂移（261127 漂过一次：这里曾写「两个」，grep 现在已能查到十几个）。
+  要清单就现取：`grep -rl SKIP_WITHOUT_PG portal/test test`（结果里 `portal/test/pg-fixture.js` 是**定义本身**，
+  不是用例文件）。还有**一条不走这个入口的腿**：`portal/test/migrate-fresh-db.test.js` 早于 `SKIP_WITHOUT_PG` 导出，
+  它内部是**同一段文案的字面复制** ⇒ 上面那条 grep 抓不到它。
+  ⇒ **改那段 skip 文案必须一次改两处**：`pg-fixture.js` 里的导出 + `migrate-fresh-db.test.js` 里的字面串；
+  每个新真库文件一律 `import { SKIP_WITHOUT_PG } from './pg-fixture.js'` —— 别另起一句。）
+  ⇒ 读门禁报告时，**「N skipped」既不是失败也不是绿**：要真验迁移/夹具链路，必须带着 `TEST_DATABASE_URL` 跑全量
+  （`npm test` 自己就已经把它们自动包含进去了；没有 PG 的 CI 只是跳过）。**不必手写一整套 PG 跑法**：`scripts/real-db-legs.sh`。）
+- **夹具自己串行化 —— 不要手工串行化，也不要手工删锁**：`portal/test/pg-fixture.js` 用一个**跨进程文件锁**
+  （默认 `os.tmpdir()` 下的 `station-test-bootstrap.lock`，即 `/tmp/station-test-bootstrap.lock`），覆盖**建库 → 基线/bootstrap/增量迁移 → 测试正文 → 删库** 的整段。
+  为什么要锁（查过的，不是猜的）：**每个**真库文件（当前三个，见上面那条）都会在注入的实例上跑 `bootstrap.sql` 的**集群级**角色 DDL
+  （`ALTER ROLE … LOGIN/PASSWORD`、`CREATE ROLE`），写的是同一行 `pg_authid` ⇒ 两个连接在两个**不同**的新库里同时改它
+  ⇒ `tuple concurrently updated`（XX000）；而 `migrate.js` 的 `pg_advisory_lock` **挡不住**它
+  （advisory lock 的作用域带 database OID，两个持锁者分处两个新库 ⇒ 互相看不见）⇒ 锁必须活在**数据库之外**。
+  Node 没有 `flock(2)` 绑定，于是用原子 `open(…,'wx')` 创建 + **pid 存活探测 + mtime 兜底**提供等效语义
+  （崩掉的持锁者不会把后续套件卡死）；**释放只认自己的令牌**（超时腿放手后绝不删别人的锁）。
+  ⇒ 带 PG 跑全量 `npm test` **不需要**手工按文件拆分，也别把 `rm` 掉锁当收尾（`STATION_TEST_LOCK_TIMEOUT_MS`
+  默认 900s；拿不到锁它宁可把一条测试标红，也不把整个 `npm test` 挂住）。
+
+##### 一条命令跑完所有真库腿：`scripts/real-db-legs.sh`（是工具，不是门禁）
+
+上面那个总开关的另一面：**`TEST_DATABASE_URL` 未设置时这些文件整体 skip，而 skip 既不是红也不是绿**
+⇒ 真库腿里的判据可以长期无人看见地漂移（判据存在 ≠ 判据生效）。`scripts/real-db-legs.sh` 把
+「按本节起一个一次性 PG → **现取**真库文件清单 → 带 `TEST_DATABASE_URL` 跑 → 删容器」
+收成一条随手能跑的命令，好让「真库文件全都默认跳过」这个局面至少有一条命令当场翻页：
+
