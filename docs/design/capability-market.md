@@ -75,43 +75,43 @@ CREATE TABLE fde_capability_installs (
 );
 ```
 
-## 3. 包规范与发布校验（`portal/src/market.js#validateBundle`）
+## 3. Package specification and publish validation (`portal/src/market.js#validateBundle`)
 
-- **布局**：根必须有 `skill.mjs`；可选 `SKILL.md`（详情正文，模型按需 readFile）、`scripts/*`、
-  `references/*`、`assets/*`；**禁止**子目录里再出现 `skill.mjs` 以外的入口声明。
-- **路径安全**：每条 path 必须是相对路径、不含 `..`、不以 `/` 开头、不含 `\`、长度 ≤ 200；
-  文件数 ≤ 50；总字节 ≤ 2 MiB；单文件 ≤ 512 KiB。
-- **静态校验**（全部 400 `validation_failed` + `details.field`）：
-  - `slug` 匹配 `^[a-z0-9][a-z0-9-]{0,63}$`；
-  - 源码里能静态取到 `skill.id`（`/id:\s*['"]([^'"]+)['"]/`）且 **等于 slug**（否则禁用开关按 id 匹配不到）；
-  - `tools[]` 条数 1..12，每条 `name` 唯一且匹配 `^[a-z][a-z0-9_]{1,63}$`，`description` 长度 ≥ 20；
-  - `when_to_use` 长度 8..500。
-- **静态扫描（advisory，不是边界）**：命中下列模式各记一条 warning，`security_score = max(0, 100 - 10×n)`：
+- **Layout**: the root must have `skill.mjs`; optional `SKILL.md` (the detail body, readFile by the model on demand), `scripts/*`,
+  `references/*`, `assets/*`; **forbidden** is any entrypoint declaration other than `skill.mjs` in a subdirectory.
+- **Path safety**: every path must be relative, must not contain `..`, must not start with `/`, must not contain `\`, length ≤ 200;
+  file count ≤ 50; total bytes ≤ 2 MiB; single file ≤ 512 KiB.
+- **Static validation** (all return 400 `validation_failed` + `details.field`):
+  - `slug` matches `^[a-z0-9][a-z0-9-]{0,63}$`;
+  - `skill.id` can be statically extracted from the source (`/id:\s*['"]([^'"]+)['"]/`) and **equals slug** (otherwise the enable/disable switch cannot match by id);
+  - `tools[]` count 1..12, each `name` unique and matching `^[a-z][a-z0-9_]{1,63}$`, `description` length ≥ 20;
+  - `when_to_use` length 8..500.
+- **Static scan (advisory, not a boundary)**: each hit on the following patterns records one warning, `security_score = max(0, 100 - 10×n)`:
   `child_process` / `eval(` / `new Function` / `process.env` / `fetch(` / `https.request` /
-  `rmSync|rm(` / `chmod`。**扫描结果只用于提示与排序，不作为安装闸门**。
-- **脚本自定位**：约定「包内脚本一律用 `import.meta.url` 定位」（loader 不 chdir、不传目录；
-  实测 `runner/skills/github/skill.mjs:121` 的 `cwd: process.cwd()` = 项目目录）。发布页明确写出这条。
+  `rmSync|rm(` / `chmod`. **The scan result is used only for hints and ordering, not as an install gate**.
+- **Script self-location**: the convention is "in-package scripts always locate via `import.meta.url`" (the loader does not chdir, does not pass a directory;
+  [measured] the `cwd: process.cwd()` at `runner/skills/github/skill.mjs:121` = the project directory). The publish page spells this out explicitly.
 
-## 4. 安装 / 卸载 / 启停（`portal/src/market.js`）
+## 4. Install / uninstall / enable-disable (`portal/src/market.js`)
 
-- **安装目录**：`<userSpaceRoot>/<fde>/home/.erix/skills/<slug>/`，属主 `1000:1000`，
-  目录 `0755`、文件 `0644`（worker 跑在 uid 1002 / gid 1000，必须组可读）。
-- **幂等**：已装同版本 ⇒ 200 无副作用；不同版本 ⇒ 清空该目录后重写（**只删 slug 目录，绝不递归删
-  `.erix/skills`**）；先写 `<slug>.tmp-<rand>` 再 `rename` 原子替换。
-- **卸载**：删目录 + 删 installs 行；目录不存在也返回 200（幂等）。
-- **启停**：只改 `installs.enabled`，**不删文件**（重新启用零下载）。
-- **预算闸**（policy，不是 ops 参数，不开 env 旋钮）：单 FDE **启用**技能 ≤ 12 个（`MAX_ENABLED_SKILLS`），
-  超了 409 `capability_budget_exceeded`。理由：每个工具 schema ≈ 200 token/轮（实测 `github_fetch` 730 B），
-  技能是静态铺 schema，装多了每轮都付。
-- **技能落平台只读快照，不再是镜像 bundled**（#946）：镜像已不 `COPY skills`（无 `/opt/erix/skills`）；
-  市场装/卸只重建 `<root>/snapshots/<hash>` 并原子切 `active.json`（旧 `~/.erix/skills` 写侧仅留读兼容，
-  loader 因 worker 传 `skillsDir` 已不读它）。启停不删文件（只改 `enabled`，靠 `excludeSkillIds` 拦装配）。
-- **漂移**：平台不做对账（`skills/` 属 FDE 自管内容，`user-space.md:553`）。用户手改/删了文件，
-  DB 仍记「已装」；页面上给「重新安装」按钮。**不新增对账 reconciler**。
+- **Install directory**: `<userSpaceRoot>/<fde>/home/.erix/skills/<slug>/`, owner `1000:1000`,
+  directories `0755`, files `0644` (the worker runs as uid 1002 / gid 1000, must be group-readable).
+- **Idempotent**: same version already installed ⇒ 200 with no side effects; a different version ⇒ clear that directory then rewrite (**delete only the slug directory, never recursively delete
+  `.erix/skills`**); write `<slug>.tmp-<rand>` first, then `rename` for an atomic replace.
+- **Uninstall**: delete the directory + delete the installs row; returns 200 even if the directory does not exist (idempotent).
+- **Enable/disable**: only change `installs.enabled`, **do not delete files** (re-enable is zero download).
+- **Budget gate** (policy, not an ops parameter, no env knob): a single FDE's **enabled** skills ≤ 12 (`MAX_ENABLED_SKILLS`),
+  exceeding it is 409 `capability_budget_exceeded`. Reason: each tool schema ≈ 200 token/turn ([measured] `github_fetch` 730 B),
+  skills lay the schema statically, so installing too many is paid every turn.
+- **Skills land in the platform read-only snapshot, no longer bundled in the image** (#946): the image no longer `COPY skills` (no `/opt/erix/skills`);
+  market install/uninstall only rebuilds `<root>/snapshots/<hash>` and atomically switches `active.json` (the old `~/.erix/skills` write side keeps read compatibility only,
+  and the loader no longer reads it because the worker passes `skillsDir`). Enable/disable does not delete files (only changes `enabled`, relying on `excludeSkillIds` to block assembly).
+- **Drift**: the platform does not reconcile (`skills/` is FDE self-managed content, `user-space.md:553`). If the user manually edits/deletes files,
+  the DB still records the 「已装」 state ("installed"); the page offers a 「重新安装」 ("reinstall") button. **No new reconciler is added**.
 
-## 5. 物化契约：`~/.erix/capabilities.json`（L3 的真相源）
+## 5. Materialization contract: `~/.erix/capabilities.json` (the source of truth for L3)
 
-materializer 在 `buildFilePlan` 里新增一条（root:root 0644，与 `config.json`/`ports.json` 同列）：
+materializer adds one entry in `buildFilePlan` (root:root 0644, listed alongside `config.json`/`ports.json`):
 
 ```json
 {
@@ -130,27 +130,27 @@ materializer 在 `buildFilePlan` 里新增一条（root:root 0644，与 `config.
 }
 ```
 
-- 来源 = `capability_items` ⨝ `fde_capability_installs`（`state='published'`，按 `slug` 升序）。
-- **渲染必须逐字节确定**（system prompt 是 prompt cache 稳定前缀）：不含时间戳/runId/随机量；
-  无安装 ⇒ `{"version":1,"skills":[]}`（**空数组而不是空文件**，形状恒定）。
-- 秘密扫描用例：`materializer.test.js` 里补一条「capabilities.json 不含 token/密钥形状」。
-- `materialize()` 的入参新增 `capabilities`（由 loop 按 fde 查库填充）；查库失败 ⇒ 用上一次的值或空数组 +
-  `warn`，**绝不让对账因市场表报错而停**。
+- Source = `capability_items` ⨝ `fde_capability_installs` (`state='published'`, ascending by `slug`).
+- **Rendering must be byte-deterministic** (the system prompt is a stable prefix of the prompt cache): no timestamps/runId/random values;
+  no install ⇒ `{"version":1,"skills":[]}` (**an empty array, not an empty file**; the shape is constant).
+- Secret-scan test case: add one to `materializer.test.js` ("capabilities.json contains no token/secret shapes").
+- `materialize()`'s inputs gain `capabilities` (filled by the loop by querying the DB per fde); a failed query ⇒ use the previous value or an empty array +
+  `warn`; **never let reconciliation stop because a market table query errors out**.
 
-## 6. runner 接线
+## 6. runner wiring
 
-1. **`excludeSkillIds`**（上游已有，`erix-agent/src/skills/loader.js:292`，本站没接线）：
-   读 `~/.erix/capabilities.json`，`enabled=false` 的 `id` 传进去。用户自己的技能（不在文件里）不受影响。
-2. **能力索引段**（新 `runner/lib/capability-index.js`，照 `runner/lib/agents-md.js` 的四条口径：
-   只来自原文/字节确定/失败降级/上限）：
-   - 渲染：`## 平台技能（能力市场）` + 每条一行
+1. **`excludeSkillIds`** (already exists upstream, `erix-agent/src/skills/loader.js:292`, not wired on this site):
+   read `~/.erix/capabilities.json` and pass in the `id` of those with `enabled=false`. The user's own skills (not in the file) are unaffected.
+2. **Capability index section** (new `runner/lib/capability-index.js`, following the four rules of `runner/lib/agents-md.js`:
+   only from source / byte-deterministic / degrade on failure / upper bound):
+   - Rendering: `## 平台技能（能力市场）` + one line per entry
      `- <id>（<name>）— <summary>；何时用：<when_to_use>；工具：a,b；说明：<readme>（需要时 readFile）`
-   - 上限 4 KiB，超出截断并写「（还有 N 项未列出）」，**排序固定按 id**。
-   - 空 / 读不到 / JSON 坏 ⇒ 返回空串（system prompt 逐字节等于现状）+ 一条 `MSG.LOG` warn。
-3. **system prompt 修正**：现有那句「**工具面只有这些**：文件工具… shell… note_*」在装了技能后是假的。
-   改为「工具面 = 文件/shell/note_* + 本提示词末尾「平台技能」段列出的技能工具」，并同步
-   `runner/test/system-prompt.test.js` 的防漂移断言。
-4. **审查 run 继续不给技能**（#537）；delegation 子 run 继续不含技能。
+   - Upper bound 4 KiB, truncate on overflow and write 「（还有 N 项未列出）」 ("N more items are not listed"); **ordering fixed by id**.
+   - Empty / unreadable / bad JSON ⇒ return an empty string (the system prompt is byte-identical to the status quo) + one `MSG.LOG` warn.
+3. **System prompt fix**: the current sentence 「**工具面只有这些**：文件工具… shell… note_*」 ("the tool surface is only these": file tools… shell… note_*) is false once skills are installed.
+   Change it to 「工具面 = 文件/shell/note_* + 本提示词末尾「平台技能」段列出的技能工具」 (the tool surface = file/shell/note_* + the skill tools listed in the "platform skills" section at the end of this prompt), and also sync
+   the anti-drift assertion in `runner/test/system-prompt.test.js`.
+4. **Review runs continue to get no skills** (#537); delegation sub-runs continue to exclude skills.
 
 ## 7. API 契约（`docs/api/portal.md` 新增 §4.17）
 
