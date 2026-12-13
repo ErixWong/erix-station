@@ -23,6 +23,7 @@ const WHITELIST = [
   'docs/design/principles.md',
   'docs/ops/ci-release.md',
   'docs/ops/ledger-brick-inspection.md',
+  'docs/ops/db-idle-load.md',
   'docs/env.md',
   'docs/data/model.md',
   'docs/design/runner-integration.md',
