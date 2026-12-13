@@ -2001,31 +2001,31 @@ replay (it would close the stop button / drive the terminal-state state machine,
 
 Errors: `401 unauthorized`; `404 not_found`; `400 validation_failed` (`limit` / `before` are not positive integers).
 
-### 4.4b `GET /api/sessions/:id/folded/:round`（issue #189；口径于 #375 改版）
+### 4.4b `GET /api/sessions/:id/folded/:round` (issue #189; contract revised in #375)
 
-折叠横幅上「查看原文」的只读懒加载端点。鉴权同 `GET /api/sessions/:id`（非属主/不存在一律 `404 not_found`，不泄露存在性）；`:round` 是**折叠行自己的 round**（不是 `foldedRoundRange.to`）。
+The read-only lazy-load endpoint behind the folded banner's `查看原文` — gloss: "view original", the UI string lives in portal/frontend/src/i18n/locales/zh-CN.ts:203. Auth is the same as `GET /api/sessions/:id` (non-owner / non-existent both answer `404 not_found`, existence is not leaked); `:round` is **the folded row's own round** (not `foldedRoundRange.to`).
 
-**200 响应**（`turns` 一律走同一个本仓投影 `projectTranscriptForDisplay`（`portal/src/display-projection.js`，来源见文件头），不另造折叠渲染，#95 红线）：
+**200 response** (`turns` always goes through the same in-repo projection `projectTranscriptForDisplay` (`portal/src/display-projection.js`, provenance in its file header), no second folded renderer is built, #95 red line):
 
 ```json
 { "round": 137, "turns": [ … ], "source": "rebuilt", "truncated": true, "dropped_messages": 317 }
 ```
 
-| 字段 | 口径 |
+| Field | Contract |
 |---|---|
-| `round` | 请求里的折叠行 round，原样回显 |
-| `turns` | 原文投影结果，**形状与 #189 一版完全一致**（新字段只增不改，旧前端无需改） |
-| `source` | `rebuilt` = 按 `foldedRoundRange` 从同会话已有轮行重建；`archive` = 只拿得到那一行的归档（无 range 的存量行 / range 内无正文） |
-| `truncated` | 布尔位（**不塞省略号文本**，截断标记由前端出，先例同 §4.4a-1）。重建行数超 `FOLDED_REBUILD_MAX_ROWS = 2000`（与 U7 recall 同尺）**或**归档被上游夹断 ⇒ `true` |
-| `dropped_messages` | 上游夹断丢掉的条数（取 `record.foldedPayloadMeta.droppedMessages`）；无则 `0` |
+| `round` | the folded-row round from the request, echoed back as-is |
+| `turns` | the projection of the original text, **shape exactly as the #189 first version** (new fields are only added, never changed; the old frontend needs no change) |
+| `source` | `rebuilt` = rebuilt from the same session's existing round rows per `foldedRoundRange`; `archive` = only that row's archive is reachable (legacy rows without a range / no body inside the range) |
+| `truncated` | boolean bit (**no ellipsis text stuffed in**, the frontend renders the truncation marker, same precedent as §4.4a-1). Rebuilt row count exceeds `FOLDED_REBUILD_MAX_ROWS = 2000` (same measure as U7 recall) **or** the archive was clamped upstream ⇒ `true` |
+| `dropped_messages` | how many entries the upstream clamp dropped (read from `record.foldedPayloadMeta.droppedMessages`); `0` when absent |
 
-**`turns[].toolCalls[].resultPreview` 的配对口径（#387）**：重建路（`source:'rebuilt'`）在喂本仓投影**之前**，
-先把本 range 内各行的 `tool_result` 按 `tool_use_id` 挂回带 `tool_use` 的那条记录（`portal/src/sessions.js#attachToolResultsToRecords`，
-**纯读侧**：不改 `rows`、不动账本、不改本仓投影 `projectTranscriptForDisplay`（`portal/src/display-projection.js`，来源见文件头））。于是 `toolCalls[]` 上的
-`resultPreview` / `isError` / `executionStatus` / `durationMs` **与主消息流同一个来源**（预览长度与截断规则全在上游，
-宿主不复制第二把尺，#95 红线）。为什么必须挂：0.23+ 账本一轮是多行（`:msg:<n>:0` = assistant 的 `tool_use`、
-`:msg:<n>:1..k` = 每个 `tool_result` 各一行、载体行 `messages` 为空），而上游的配对**只扫本条记录的 `messages`**
-⇒ 不挂就是真机读到的 `resultPreview` **0/98**（§8.62）。
+**The pairing contract for `turns[].toolCalls[].resultPreview` (#387)**: the rebuild path (`source:'rebuilt'`), **before** feeding the in-repo projection,
+first hangs each row's `tool_result` inside this range back onto the record that carries the `tool_use`, keyed by `tool_use_id` (`portal/src/sessions.js#attachToolResultsToRecords`,
+**Read side only**: does not modify `rows`, does not touch the ledger, does not change the in-repo projection `projectTranscriptForDisplay` (`portal/src/display-projection.js`, provenance in its file header). Hence on `toolCalls[]`
+`resultPreview` / `isError` / `executionStatus` / `durationMs` **come from the same source as the main message stream** (preview length and truncation rules all live upstream,
+the host does not copy a second measuring stick, #95 red line). Why the hang-back is required: on 0.23+ one ledger round spans multiple rows (`:msg:<n>:0` = the assistant's `tool_use`,
+`:msg:<n>:1..k` = one row per `tool_result`, and the carrier row's `messages` is empty), while the upstream pairing **only scans this record's own `messages`**
+⇒ not hanging them back is exactly the `resultPreview` **0/98** observed on a real deployment (§8.62).
 
 **配不上不伪造**：`tool_use_id` 在本 range 内查不到结果（结果行在折叠范围之外 / 只有 `tool_use` 没有 `id`）
 ⇒ 上游**连 `resultPreview` 这个键都不写**（不是空串、不是 `null`）；前端据此「归一后为空就一行不画」。
