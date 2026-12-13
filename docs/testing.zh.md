@@ -306,15 +306,15 @@ PATH=~/.local/node24/bin:$PATH npm test     # 若测试用到 await using（Node
 >     而在自带干净 `node_modules` 的 worktree 里同一批全绿 —— **这个红不是代码回归**。跑基线前先探测：
 >     `find . -maxdepth 3 -type d -name node_modules -not -path "./node_modules/*"`；除 `portal/frontend/node_modules` 外不该有别的，
 >     有就先把它挪走再重跑（根 `npm ci` 只重装根 `node_modules`，不清嵌套安装）。
-> 11. **「人发了几条消息」的计数必须过滤 `role` 与 `synthetic`**（[measured] 261214）：`messages` 同时存两种角色（`role` 在 `docs/data/schema.sql:233` 被约束为
+> 11. **「人发了几条消息」的计数必须过滤 `role` 与 `synthetic`**（实测 261214）：`messages` 同时存两种角色（`role` 在 `docs/data/schema.sql:233` 被约束为
 >     `('user','assistant')`），而平台会替人写 user 角色的行（`synthetic = true`，`docs/data/schema.sql:235`；写入点 `portal/src/sessions.js:1096-1097`），
 >     所以 `count(*) FROM messages` 不等于「人开了几次口」。「一条消息 0 返修」这类验收的写法是 `count(*) … WHERE role = 'user' AND synthetic = false` = 1，
 >     并再看 `runs` 新行（同一条过滤产品自己就在用：`portal/src/session-title.js:216`）。
 >     数总行数是 2026-10-12 夜班演练最初写错的口径，当晚已更正。
-> 12. **容器内发 HTTP 探测要用 `node:http`，不要用 `fetch`**（[measured] 261214，node v22.23.2）：undici 自己管 `Host` 头，
+> 12. **容器内发 HTTP 探测要用 `node:http`，不要用 `fetch`**（实测 261214，node v22.23.2）：undici 自己管 `Host` 头，
 >     `fetch(url, { headers: { Host: 'manual.example:9999' } })` 到场时 `Host` 仍是真实目标（实测：服务端看到 `127.0.0.1:<port>`），
 >     而 `node:http` 写 `headers: { Host: … }` 到场的就是写进去的值。在按 host 路由的边缘前面，一个静默丢掉 `Host` 的探针会
->     **满屏 404**，看起来像路由坏了（[measured] 261014）。
+>     **满屏 404**，看起来像路由坏了（实测 261014）。
 
 ### 1.4 当前验收清单（P1 / P2 / P3）
 
@@ -766,7 +766,7 @@ node --input-type=module -e \
 
 通过判据：vision 返回「预期的 UI 元素/文案/状态出现了」的确认；console 没有致命错误（`browser_console_messages` 按 `error` 过滤）；关键请求成功（`browser_network_requests` 按 5xx 过滤）。
 
-**项目自己的 Playwright 实例不是默认实例——参数名不同**（[measured] 261012；261214 用 `docker ps` 复核容器仍在，MCP 调用当天未复跑）：点击 / 填表用 **`target`**（不是 `ref`），`browser_console_messages` **必给** `level`，`browser_network_requests` **必给** `static`，`browser_take_screenshot` **必给** `scale`（只接受 `css` / `device`）。拿默认实例的参数名去打项目实例（`<project>_playwright`；本机本站那台叫 `erix_station_playwright`）会一路报错。
+**项目自己的 Playwright 实例不是默认实例——参数名不同**（实测 261012；261214 用 `docker ps` 复核容器仍在，MCP 调用当天未复跑）：点击 / 填表用 **`target`**（不是 `ref`），`browser_console_messages` **必给** `level`，`browser_network_requests` **必给** `static`，`browser_take_screenshot` **必给** `scale`（只接受 `css` / `device`）。拿默认实例的参数名去打项目实例（`<project>_playwright`；本机本站那台叫 `erix_station_playwright`）会一路报错。
 
 **P1 验收主链路（对应 spec 的 §15 P1 行）**，每步一张截图 + 一次 vision 确认：
 

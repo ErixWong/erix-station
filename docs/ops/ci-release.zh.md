@@ -22,7 +22,7 @@
 | `workflow_dispatch`（ci.yml） | 门禁；`build_images=all` 时追加三镜像构建校验 | 同上 |
 | `workflow_dispatch`（release.yml） | 手填 `tag`，跑与 tag push 完全相同的发布流程 | 同上 |
 
-> ⚠ **由 tag push 触发的发布 run，其 `event` 是 `push`，不是 `tag`**（[measured] 261012；触发器是 `.github/workflows/release.yml:11-13` 的 `on: push: tags: ['v*']`）——按 `event=tag` 去查 run 列表会查不到。
+> ⚠ **由 tag push 触发的发布 run，其 `event` 是 `push`，不是 `tag`**（实测 261012；触发器是 `.github/workflows/release.yml:11-13` 的 `on: push: tags: ['v*']`）——按 `event=tag` 去查 run 列表会查不到。
 
 ### 1.1 CI 不再自动触发（261125 用户裁定）
 
@@ -203,10 +203,10 @@ docker pull ghcr.io/erixwong/erix-station-fde-proxy:latest   # 能拉过 = 登�
    ```
 6. **核对**：`docker image inspect --format '{{.Id}}' <拉下来的镜像>` == 清单里的 `imageId`；
    `docker inspect -f '{{index .RepoDigests 0}}' <镜像>` 可取形态①用的 repo digest。
- 7. **`docker manifest inspect` 会偶发失败**（[measured] 261014）——权威核对是 `docker pull` + `docker image inspect --format '{{.Id}}'`
+ 7. **`docker manifest inspect` 会偶发失败**（实测 261014）——权威核对是 `docker pull` + `docker image inspect --format '{{.Id}}'`
     去比清单里的 `imageId`，而不是那条命令的退出码。
  8. **部署证据是一次比对，不是健康检查**：清单 `imageId` ↔ `docker inspect -f '{{.Image}}' <容器>` 逐字对。
-    `/healthz` 给 `200` 只证明「有个容器在答」——**旧**容器同样会答 200（[measured] 261014：曾汇报「已部署」，而 `.env` 还 pin 在上一版）。
+    `/healthz` 给 `200` 只证明「有个容器在答」——**旧**容器同样会答 200（实测 261014：曾汇报「已部署」，而 `.env` 还 pin 在上一版）。
 
 ---
 
