@@ -866,7 +866,7 @@ P1 delivery complete = all of the following hold simultaneously (for the histori
 | **Integration-test failure** (DB constraints / CAS / idempotency / cleanup residue) | **block the merge** (breaks invariant 3) |
 | **Security-regression failure** (§3.1 N1–N4, §3.2 B/C, §3.5 T1–T3) | **block the merge** (breaks invariant 1/2, a security red line) |
 | **Contract-test failure** (erix-agent contract-tests) | **block the merge** (store/config incompatible with upstream = the engine cannot run) |
-| known missing external dependency (LLM quota, target-environment egress policy, DNS-01) | **file an issue + explicitly mark "not accepted"**, no false pass (§5) |
+| known missing external dependency (LLM quota, target-environment egress policy, DNS-01) | **file an issue + explicitly mark [unverified]**, no false pass (§5) |
 | `⚠️ pending decision-maker confirmation` parameters not signed off (TTL/capacity/spool quota, etc.) | accept against the doc's current intended values + **file an issue for the decision-maker**, do not block the merge (parameters are intended values, not correctness gaps) |
 | non-critical UI blemish (a minor layout issue read by vision) | **file an issue**, do not block (but "the main path does not work" still blocks) |
 
