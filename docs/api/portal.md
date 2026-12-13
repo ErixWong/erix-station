@@ -2405,17 +2405,17 @@ Errors:
 | 400 | `validation_failed` | invalid request body (e.g. `exposure` not in the enum) |
 | 404 | `not_found` | the allocation does not exist; an already `released` allocation is treated as non-existent |
 
-### 4.7a 预览端口列表与管理员改块（issue #246 交付②）
+### 4.7a Preview port listing and the admin block change (issue #246 delivery ②)
 
-> **为什么要这三条端点**：`GET /api/projects/:id/ports` 随 P5 退役后，**没有任何列端口的 API**，
-> 而签票端点 `POST /api/ports/:id/preview-ticket`（§2.8）吃的是 allocation **UUID** ⇒ 普通 FDE 只能靠人
-> 查库。#240/#241 的浏览器验收因此全部是主 agent 手工 curl 签票。本节的读端点就是那条缺失的路（单 B 面板拿 `id` 用它）。
-> **实现**：`portal/src/http.js`（分派/校验/错误映射/审计）+ `portal/src/portalloc.js`（取数与搬迁事务）；
-> 常量仍只来自 `portal/src/previewpool.js`（池 `22000–29999`、每段 10 个、预算 55）。
+> **Why these three endpoints**: after `GET /api/projects/:id/ports` was retired with P5, **there is no API that lists ports at all**,
+> while the ticket-issuing endpoint `POST /api/ports/:id/preview-ticket` (§2.8) takes an allocation **UUID** ⇒ an ordinary FDE can only rely on a person
+> querying the database. The browser acceptance of #240/#241 was therefore all hand-curled ticket issuing by the main agent. The read endpoints of this section are that missing path (the panel of ticket B uses it to get the `id`).
+> **Implementation**: `portal/src/http.js` (dispatch / validation / error mapping / audit) + `portal/src/portalloc.js` (fetching and the relocation transaction);
+> the constants still come only from `portal/src/previewpool.js` (pool `22000–29999`, 10 per segment, budget 55).
 
-#### 共同 DTO（两个列端点同形同序）
+#### Shared DTO (both listing endpoints have the same shape and the same order)
 
-响应 `200`（信封照既有列表端点 `{ "items": [...] }`，§1.3）：
+Response `200` (the envelope follows the existing list endpoints, `{ "items": [...] }`, §1.3):
 
 ```json
 {
@@ -2442,22 +2442,22 @@ Errors:
 }
 ```
 
-| 字段 | 说明 |
+| Field | Description |
 |---|---|
-| `id` | `port_allocations.id`（UUID）——**签票端点的路径参数**，缺它本端点就没意义 |
-| `port` / `hostname` / `url` | 号池里本 FDE 那个对齐块的成员；`url` 与路由同源生成（规格 §8.1/§8.5），前端只展示/跳转 |
-| `state` | `allocated` \| `active`（首次 forward-auth 放行才升 `active`，规格 §8.6）；**已 `released` 的行不列** |
-| `scope` / `role` / `exposure` | 恒 `fde` / `spare` / `private`（#250 裁决：`private` 是唯一交付档位） |
-| `observed` | 观测层 MVP（迁移 `0022 port_observations`）：容器内该端口**此刻真有进程在听**的旁证——agentd 采样 `/proc`（LISTEN 端口 + pid + cwd + cmdline + git 分支 + 启动时刻）随 U4 heartbeat 捐带，portal 按新鲜度窗口（45s = 心跳 15s ⚠ × 3，同「连丢判死」口径）附进 DTO。**只读观测用于展示，不是管控**（#246「不检查不限制不 reconcile」不变式不动）。⚠ **`null` ≠ 空闲**：旧 agentd 不上报 / 未跑 0022 的部署也是 `null`；前端不得把 `null` 渲染成「没有应用」。同目录 ≥2 个监听（两个分支各占一口）是前端冲突警告的判据。采样失败整块降级（全 `null`），列表照常。**#468 补两句口径**：① 反推不出项目的观测（`cwd` 是 `~`/`/tmp` 这类非项目目录，或跨 uid 读不到 ⇒ `null`）**照常下发**，服务端不裁；② 「未知项目」的分组是**前端展示层**的裁定（`lib/previewPorts.unknownProjectItems`），**DTO 不新增字段**、不新增行类型 |
-| 池外合成行 | 观测到的监听**不在号池里**（如 vite 默认 5173）时，列表额外合成一条**只读行**：`id="observed:<port>"`、`hostname`/`url` = `null`、`state="observed"`、`role="unrouted"`。无地址可开、无票可签（批量签票跳过它），但「这个目录起了服务」对人可见——否则面板会谎报「当前目录没有」。⚠ **#468 D4 放宽**：只排除**平台自己的代码目录**（`/opt/erix` 及其子目录 = agentd/worker 运行时，不是用户的任何项目），其余一律合成——**含 `cwd = null` 的跨 uid 观测与 `~`/`/tmp` 这类反推不出项目的观测**（旧口径「只合成 `~/projects/` 下、其余整条丢弃」会把用户真实的服务凭空抹掉）。Docker 内嵌 DNS `127.0.0.11` 不在这里挡，它在采样侧就被摘掉（#468 D5，`runner/lib/listeners.js` 按 `/proc/net/tcp` 地址段 `0B00007F` 排除） |
+| `id` | `port_allocations.id` (UUID)——**the path parameter of the ticket-issuing endpoint**; without it this endpoint would make no sense |
+| `port` / `hostname` / `url` | members of this FDE's aligned block inside the number pool; `url` is generated from the same source as the route (spec §8.1/§8.5), the frontend only displays / jumps to it |
+| `state` | `allocated` \| `active` (only the first forward-auth release promotes it to `active`, spec §8.6); **rows already `released` are not listed** |
+| `scope` / `role` / `exposure` | always `fde` / `spare` / `private` (#250 ruling: `private` is the only delivered tier) |
+| `observed` | The observation-layer MVP (migration `0022 port_observations`): side evidence that **a process really is listening on that port right now** inside the container——agentd samples `/proc` (LISTEN ports + pid + cwd + cmdline + git branch + start time) and piggybacks it on the U4 heartbeat, and portal attaches it into the DTO according to a freshness window (45s = heartbeat 15s ⚠ × 3, the same rule as "dead after consecutive missed heartbeats"). **Read-only observation is for display, not for control** (the #246 invariant "no checking, no limiting, no reconcile" stays untouched). ⚠ **`null` ≠ idle**: an old agentd that does not report / a deployment that has not run 0022 is also `null`; the frontend must not render `null` as "there is no application". ≥2 listeners in the same directory (two branches each holding one port) is the basis for the frontend's conflict warning. On sampling failure the whole block degrades (all `null`), and the list goes on as usual. **#468 adds two rules**: ① observations whose project cannot be back-inferred (`cwd` is a non-project directory such as `~`/`/tmp`, or it cannot be read across uid ⇒ `null`) are **still delivered as usual**, the server does not prune them; ② the grouping under the frontend's own label `未知项目` (program-sent copy at portal/frontend/src/i18n/locales/zh-CN.ts:788) is a ruling of the **frontend presentation layer** (`lib/previewPorts.unknownProjectItems`), **no new field is added to the DTO**, and no new row type |
+| Synthesized out-of-pool row | When an observed listener is **not in the number pool** (e.g. the vite default 5173), the list synthesizes one extra **read-only row**: `id="observed:<port>"`, `hostname`/`url` = `null`, `state="observed"`, `role="unrouted"`. There is no address to open and no ticket to sign (batch ticket issuing skips it), but "this directory has brought up a service" stays visible to people——otherwise the panel would falsely report "there is nothing in the current directory". ⚠ **#468 D4 loosening**: only **the platform's own code directories** are excluded (`/opt/erix` and its subdirectories = the agentd/worker runtime, not any user's project), everything else is synthesized——**including cross-uid observations with `cwd = null` and observations such as `~`/`/tmp` whose project cannot be back-inferred** (the old rule "synthesize only what is under `~/projects/` and discard the whole rest" would wipe out services the user really runs). The Docker embedded DNS `127.0.0.11` is not blocked here, it is picked off on the sampling side (#468 D5, `runner/lib/listeners.js` excludes it by the `/proc/net/tcp` address segment `0B00007F`) |
 
-**只列活行**（`state <> 'released'`）、**按 `port ASC`**；不游标分页（一块 = 10 行，上限可预期）。
+**Only live rows are listed** (`state <> 'released'`), **ordered by `port ASC`**; no cursor pagination (one block = 10 rows, the ceiling is predictable).
 
 #### `GET /api/me/ports`
 
-任何已登录用户可调用，返回**自己**的活行。未登录 → `401 unauthorized`（既有口径，本端点不自造）。
-**admin 自己通常没有 FDE**（`users.fde_name IS NULL`）⇒ `200 {"items": []}`，**不是 404**。
-本人读自己的资源**不写审计**（forward-auth 已经逐请求留痕，§2.7）。
+Any logged-in user may call it, and it returns **their own** live rows. Not logged in → `401 unauthorized` (the existing rule, this endpoint does not invent its own).
+**An admin usually has no FDE of their own** (`users.fde_name IS NULL`) ⇒ `200 {"items": []}`, **not 404**.
+A person reading their own resources **writes no audit record** (forward-auth already leaves a trace per request, §2.7).
 
 #### `GET /api/admin/fdes/:fdeName/ports`
 
