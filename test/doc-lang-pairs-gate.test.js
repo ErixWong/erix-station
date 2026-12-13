@@ -41,6 +41,7 @@ const WHITELIST = [
   'docs/design/event-platform/04-scenarios.md',
   'docs/design/event-platform/05-first-macros.md',
   'docs/design/event-platform/06-execution-and-recovery.md',
+  'docs/design/event-platform/07-surfaces-and-panel.md',
 ];
 
 function runRepo() {
@@ -174,6 +175,11 @@ const GREEN_FILES = {
     '# English\n\n> **Language:** English · [简体中文](06-execution-and-recovery.zh.md)\n\nBody.\n',
   'docs/design/event-platform/06-execution-and-recovery.zh.md':
     '# 中文\n\n> **语言：** [English](06-execution-and-recovery.md) · 简体中文\n\n正文。\n',
+  // docs(261213-06)：docs/design/event-platform/07-surfaces-and-panel.md 语言对——夹具跟着白名单走。
+  'docs/design/event-platform/07-surfaces-and-panel.md':
+    '# English\n\n> **Language:** English · [简体中文](07-surfaces-and-panel.zh.md)\n\nBody.\n',
+  'docs/design/event-platform/07-surfaces-and-panel.zh.md':
+    '# 中文\n\n> **语言：** [English](07-surfaces-and-panel.md) · 简体中文\n\n正文。\n',
 };
 
 /** @param {{ files?: Record<string, string> }} [spec] */

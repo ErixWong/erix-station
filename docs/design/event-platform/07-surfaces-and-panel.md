@@ -519,9 +519,9 @@ Consecutive skips with the same reason cannot be one row each (quiet hours can p
 
 | `skipped_reason` | plain language | rendering |
 |---|---|---|
-| `budget_exhausted` | 今日额度用完 (sample count 20/20) —— the zh UI label macro.skip.budget at zh-CN.ts:2374 | amber + "view quota" |
-| `quiet_hours` | 静默时段 (22:00–08:00) —— the zh UI label macro.skip.quietHours at zh-CN.ts:2375 | grey |
-| `human_present` | 你刚发了消息，不插话 —— the zh UI label macro.skip.humanPresent at zh-CN.ts:2376 | grey |
+| `budget_exhausted` | `今日额度用完` (sample count 20/20) —— the zh UI label macro.skip.budget at zh-CN.ts:2374 | amber + "view quota" |
+| `quiet_hours` | `静默时段 (22:00–08:00)` —— the zh UI label macro.skip.quietHours at zh-CN.ts:2375 | grey |
+| `human_present` | `你刚发了消息，不插话` —— the zh UI label macro.skip.humanPresent at zh-CN.ts:2376 | grey |
 | `run_in_progress` | a run is running in the session | grey |
 | `deferred` | a run is running in the session, wait until it ends (once it is waited out, it is delivered) | grey |
 | `deferred_timeout` | waiting for a slot exceeded 10 minutes, give up | grey |
@@ -692,7 +692,7 @@ not three events —— otherwise "the action failed" would become an orphan rec
 | deep chains | **collapsed by default** | §14 |
 | monthly amount | **collapsed by default + labelled as an estimate + hidden while the unit price is unset** | §15 |
 
-⚠ **The first draft listed "where does the `user` scope run stream go" as undecided, which conflicts with "session scope only" in [12](07-surfaces-and-panel.md) §3.2.**
+⚠ **The first draft listed "where does the user scope run stream go" as undecided, which conflicts with "session scope only" in [12](07-surfaces-and-panel.md) §3.2.**
 One document says decided and another says still open —— this "two stories" shape is a recurring accident pattern on the site (the deployment side says closed, the code says open).
 It is now unified under **decided**: **the first version's user surface does not show the `user` scope run stream**.
 
