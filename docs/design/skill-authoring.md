@@ -1,68 +1,70 @@
-# 技能包编写指南（skill authoring）
+# Skill authoring guide
 
-> 给**发布技能的人**（管理员）与**写技能代码的人**（含 agent）看。契约来源：
-> [`capability-market.md`](capability-market.md) §3（包规范/校验）、[`mcp-integration.md`](mcp-integration.md) §4（配置槽、红色形状）。
-> 本文只写「怎么写一个能被市场收下、能被模型正确调用」的包；发布/安装的产品面见前两份。
+> **Language:** English · [简体中文](skill-authoring.zh.md)
+
+> For **people who publish skills** (admins) and **people who write skill code** (agents included). Contract sources:
+> [`capability-market.md`](capability-market.md) §3 (package spec / validation), [`mcp-integration.md`](mcp-integration.md) §4 (config slots, red shapes).
+> This doc covers only "how to write a package that the market accepts and the model calls correctly"; the publish / install product surface lives in those two docs.
 
 ---
 
-## 0. 先决定：skill 还是 MCP？
+## 0. Decide first: skill or MCP?
 
-**默认是 skill。** 只有下面任意一条成立，才做成 MCP（上架时必须选一条理由，否则市场拒收）：
+**Default to skill.** Make it MCP only when any one of the conditions below holds (a reason must be chosen at publish time, or the market rejects):
 
-| 理由 | 判据 |
+| Reason | Criterion |
 |---|---|
-| `stateful` | 跨调用/跨 run 要保住东西：连接、会话、PTY、后台任务、游标 |
-| `tool_surface_gt_12` | 工具数 > 12（技能上限 12，且每个工具每轮都付上下文） |
-| `shared_quota` | 要被多个 FDE 共享同一份配额/限流 |
-| `credential_boundary` | 凭据必须留在平台侧、且需要平台侧持有连接 |
+| `stateful` | Must keep something across calls / across runs: connections, sessions, PTY, background tasks, cursors |
+| `tool_surface_gt_12` | Tool count > 12 (the skill cap is 12, and every tool pays context every turn) |
+| `shared_quota` | Several FDEs must share the same quota / rate limit |
+| `credential_boundary` | Credentials must stay on the platform side, and the platform side must hold the connection |
 
-**skill 的边界 = 一次函数调用**。任何要活过这次调用的东西（进程、连接、会话、缓存文件、后台任务）
-都不属于包——`erix-ssh` 就是反面教材：它想当 server，做完就成了 MCP，最后冻成 draft
-（`touwaka/data/skills/erix-ssh/SKILL.md`）。
+**A skill's boundary = one function call.** Anything that has to outlive this call (a process, connection, session, cache file, background task)
+ does not belong in the package - `erix-ssh` is the cautionary tale: it wanted to be a server, ended up as an MCP, and finally froze as a draft
+ (`touwaka/data/skills/erix-ssh/SKILL.md`).
 
 ---
 
-## 1. 包结构
+## 1. Package structure
 
 ```
 <slug>/
-├── skill.mjs            # 必需：唯一入口（声明 tools + 导出同名执行函数）
-├── SKILL.md             # 可选但强烈建议：给模型按需读的说明书
-└── scripts/             # 可选：一组脚本（任意语言，见 §3）
+├── skill.mjs            # required: the single entrypoint (declares tools + exports the same-named executor function)
+├── SKILL.md             # optional but strongly recommended: the manual the model reads on demand
+└── scripts/             # optional: a set of scripts (any language, see §3)
     ├── extract.mjs
     └── ocr.py
-    references/ assets/  # 可选：文档/模板等非执行文件
+    references/ assets/  # optional: non-executable files such as docs / templates
 ```
 
-校验硬约束（发布时机器判，不过就 400）：
+Hard validation constraints (checked by the machine at publish time; a miss returns 400):
 
-| 项 | 规则 | 拒绝码 |
+| Item | Rule | Reject code |
 |---|---|---|
-| 根文件 | **只允许** `skill.mjs` 与 `SKILL.md` | `unexpected_root_file` |
-| 子目录 | 只允许 `scripts/` `references/` `assets/`（可多层） | `unexpected_dir` |
-| 子目录里的 `skill.mjs` | 禁止（不会被任何入口读到） | `entrypoint_in_subdir` |
-| 文件数 / 单文件 / 总量 | ≤ 50 / ≤ 512 KiB / ≤ 2 MiB | `bytes` / `files` |
-| 路径 | 相对、无 `..` 段、无反斜杠、≤200 字符 | `path` |
-| `slug` | `^[a-z0-9][a-z0-9-]{0,63}$`，且**必须等于** `skill.id` | `skill_id_mismatch` |
-| `tools` | 1..12 条；`name` 匹配 `^[a-z][a-z0-9_]{1,63}$` 且唯一；`description` ≥20 字符 | `tools_count` / `tool_name_*` / `tool_description_short` |
-| `when_to_use` | 8..500 字符，**必填**（模型的路由信号） | `when_to_use` |
+| Root files | **only** `skill.mjs` and `SKILL.md` allowed | `unexpected_root_file` |
+| Subdirectories | only `scripts/` `references/` `assets/` allowed (may nest) | `unexpected_dir` |
+| `skill.mjs` in a subdirectory | forbidden (no entrypoint would ever read it) | `entrypoint_in_subdir` |
+| File count / per file / total | ≤ 50 / ≤ 512 KiB / ≤ 2 MiB | `bytes` / `files` |
+| Path | relative, no `..` segment, no backslash, ≤200 chars | `path` |
+| `slug` | `^[a-z0-9][a-z0-9-]{0,63}$`, and **must equal** `skill.id` | `skill_id_mismatch` |
+| `tools` | 1..12 entries; `name` matches `^[a-z][a-z0-9_]{1,63}$` and is unique; `description` ≥20 chars | `tools_count` / `tool_name_*` / `tool_description_short` |
+| `when_to_use` | 8..500 chars, **required** (the model's routing signal) | `when_to_use` |
 
-> 依赖：包里**不要**带 `node_modules`。需要依赖时技能自己在首次运行时装（容器有网），或者把纯 Node 实现
-> 写在 `scripts/` 里（零依赖优先——上游 `bin/mcp.js` 就是手写客户端，不引 SDK）。
+> Dependencies: do **not** ship `node_modules` in the package. When a dependency is needed the skill installs it itself on first run (the container has network), or write a pure-Node implementation
+> into `scripts/` (zero-dependency first - the upstream `bin/mcp.js` is a hand-written client, no SDK).
 
 ---
 
-## 2. `skill.mjs` 契约
+## 2. `skill.mjs` contract
 
 ```js
 export async function getSkillDefinition() {
   return {
-    schema_version: 1,                       // 固定 1
-    skill: { id: 'pdf-tools', entrypoint: 'skill.mjs' },   // id 必须等于 slug
+    schema_version: 1,                       // fixed: 1
+    skill: { id: 'pdf-tools', entrypoint: 'skill.mjs' },   // id must equal the slug
     tools: [{
       name: 'pdf_extract',
-      // ⚠ description 是模型唯一的路由信号：写「做什么 + 什么时候用」，别写「帮助处理 PDF」
+      // ⚠ description is the model's only routing signal: write "what it does + when to use it", not "helps handle PDF"
       description: '抽取 PDF 的文本与表格。当用户要读、转换或检查 PDF 内容时使用。',
       inputSchema: {
         type: 'object',
@@ -73,18 +75,18 @@ export async function getSkillDefinition() {
   };
 }
 
-export async function pdf_extract({ path }) {   // 函数名必须与 tool.name 完全一致
-  return '...';                                  // 返回字符串即可；长结果自己截断
+export async function pdf_extract({ path }) {   // the function name must match tool.name exactly
+  return '...';                                  // returning a string is fine; truncate long results yourself
 }
 ```
 
-三条最容易踩的：
+The three easiest traps:
 
-1. **执行函数必须从 entrypoint 模块导出**。loader 逐个检查 `tools[].name` 是不是 entrypoint 的导出函数，
-   缺一个就**整包被跳过**（`missingExecutors`）。多文件时必须 `export { x } from './scripts/x.mjs'`。
-2. **参数是模型填的**，不是管理员配的。想给管理员/平台配的东西（端点、token）走配置槽（§4），不要塞进
-   `inputSchema` 让模型去猜。
-3. **`inputSchema` 写清楚**：每个属性都要 `description`（模型唯一的用法说明）。枚举用 `enum`。
+1. **The executor functions must be exported from the entrypoint module.** The loader checks, one by one, whether each `tools[].name` is an exported function of the entrypoint;
+   if even one is missing the **entire package is skipped** (`missingExecutors`). With multiple files you must `export { x } from './scripts/x.mjs'`.
+2. **The arguments are filled in by the model**, not configured by the admin. Anything meant for the admin / platform (endpoints, tokens) goes through config slots (§4); don't stuff it into
+   `inputSchema` and let the model guess.
+3. **Write `inputSchema` clearly**: every property needs a `description` (the model's only usage note). Use `enum` for enumerations.
 
 ---
 
