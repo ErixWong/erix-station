@@ -2034,9 +2034,14 @@ test('D1 两头说法：env 旋钮登记进 env.md 与 .env.example，端点与 
   assert.deepEqual(dangling, [], '提示词面板只许指 §4.19，悬空引用：\n'
     + dangling.join('\n'));
 
-  // ⑥ portal.md 必须有「### 4.19 管理台提示词面板」标题。
-  assert.match(apiDoc, /^### 4\.19 管理台提示词面板/m,
-    'docs/api/portal.md 必须有 `### 4.19 管理台提示词面板` 标题');
+  // ⑥ portal.md 必须有 §4.19 那一节的标题。**261213 英文化之后权威标题是英文**
+  // （`X.md` 是英文权威、`X.zh.md` 是逐字中文镜像），所以主钉改钉英文标题，
+  // 并**另加一条**钉中文镜像里那个原标题 —— 断言只增不减（该文件 344 → 345）。
+  assert.match(apiDoc, /^### 4\.19 The admin console's prompts panel/m,
+    'docs/api/portal.md 必须有 `### 4.19 The admin console\'s prompts panel` 标题（英文权威侧）');
+  const apiZhDoc = fs.readFileSync(new URL('../../docs/api/portal.zh.md', import.meta.url), 'utf8');
+  assert.match(apiZhDoc, /^### 4\.19 管理台提示词面板/m,
+    'docs/api/portal.zh.md 必须保留 `### 4.19 管理台提示词面板` 标题（中文镜像侧）');
 
   // 常驻反向自证·①：取 .env.example 的实际内容，只在内存里把一处
   // §4.19 换成 §4.18（标记在上、引用在下），喂同一函数 ⇒ 判红。
