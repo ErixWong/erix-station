@@ -398,19 +398,19 @@ Without it, the reviewer rewording something will trigger a second feed-back —
 
 ---
 
-## 14. 接线点（不造新东西）
+## 14. Wiring points (don't build anything new)
 
-| 需要什么 | 已有 | 缺 |
+| what's needed | already there | missing |
 |---|---|---|
-| 终态事件 | `runs.status` + `termination` | 一个谓词（[10](05-first-macros.md) §4.1） |
-| 起审查 run | `postMessage(triggerKind='synthetic')` | `actor` 标记 |
-| 证据拼装 | `messages` 表 + shell（git） | 一个小函数 |
-| 判决 | [03](02-event-model-and-verdict.md) 的枚举 | 判决落库（一张小表） |
-| 邮件 | `mailer.send({to,subject,text})` | 「通知用」模板路径 |
-| 可见面 | 会话内分隔条 | 一行「宏：审查整改（3 条），已回灌」 |
+| terminal-state event | `runs.status` + `termination` | a predicate ([10](05-first-macros.md) §4.1) |
+| spin up a review run | `postMessage(triggerKind='synthetic')` | the `actor` marker |
+| evidence assembly | the `messages` table + shell (git) | a small function |
+| verdict | [03](02-event-model-and-verdict.md)'s enum | verdict persisted to storage (one small table) |
+| email | `mailer.send({to,subject,text})` | the "for-notification" template path |
+| visible surface | an in-session divider bar | one line "macro: review remediation (3 items), fed back" |
 
-⚠ **可见面不是可选项**：没有它，「审查跑了但没回灌」和「审查根本没跑」在界面上长得一样
-（站内 #331 死光纤的同型失败）。
+⚠ **The visible surface isn't optional**: without it, "the review ran but didn't feed back" and "the review never ran at all" look the same in the interface
+(the same-shaped failure as the site's #331 dead-fiber).
 
 ---
 
