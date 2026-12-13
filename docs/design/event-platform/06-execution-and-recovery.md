@@ -303,55 +303,55 @@ Three reasons:
 
 ---
 
-## 12. 流程 B：失败 → 分诊 → 恢复
+## 12. Flow B: failure → triage → recovery
 
-> 决策者原话：「针对出错的 agent，触发一个 agent 去做分析，并尝试使其恢复工作，
-> 失败了调用邮箱通知用户。」
+> The decision-maker's own words: "for an agent that errored, trigger an agent to do an analysis, and try to get it working again,
+> if it fails, invoke the email box to notify the user."
 
-### 12.1 ⚠ 「出错」不是一个事件，是七种 —— 只有两格半该起 agent
+### 12.1 ⚠ "error" is not one event, it's seven kinds —— only two-and-a-half cells should spin up an agent
 
-| `termination.reason` / `errorCode` | 平台能自己修吗 | 该谁处理 | 起 agent？ |
+| `termination.reason` / `errorCode` | can the platform fix it itself | who should handle it | spin up an agent? |
 |---|---|---|---|
-| `failed` + `retryable`（timeout / rate_limited / server / disconnect） | ✅ 重发 | **平台** | ❌ **白烧钱** |
-| `failed` + `invalid_messages` | ✅ 读侧折叠已修（#351/#352） | **平台** | ❌ |
-| `failed` + 其他（工具/代码错误） | ❌ | **agent 分析** | ✅ |
-| `max_rounds_cap` | 半（要判断还剩什么） | **agent 继续** | ✅ |
-| `guard_unverified` | 半 | **agent 复核** | ✅ |
-| `aborted` | —（用户主动） | 不问 | ❌ |
-| `persistence_failed` | ✅ 平台落盘 | **内置告警** | ❌ |
+| `failed` + `retryable` (timeout / rate_limited / server / disconnect) | ✅ resend | **platform** | ❌ **burns money for nothing** |
+| `failed` + `invalid_messages` | ✅ already fixed by read-side folding (#351/#352) | **platform** | ❌ |
+| `failed` + other (tool/code errors) | ❌ | **agent analysis** | ✅ |
+| `max_rounds_cap` | half (must judge what's left) | **agent continues** | ✅ |
+| `guard_unverified` | half | **agent re-review** | ✅ |
+| `aborted` | — (user-initiated) | don't ask | ❌ |
+| `persistence_failed` | ✅ platform persists to disk | **built-in alert** | ❌ |
 
-⇒ 给一个 `timeout` 起 agent 去「分析」，它花 30 万 token 得出的结论是「建议重试」。
-**这一格必须留在平台侧。**
+⇒ if you spin up an agent to "analyze" a `timeout`, after it spends 300k token the conclusion it reaches is "suggest a retry".
+**This cell must stay on the platform side.**
 
-### 12.2 平台能修的就别起 agent（同 [09](03-macro-model-and-catalog.md) §14.6 的原则）
+### 12.2 Don't spin up an agent for what the platform can fix (same principle as [09](03-macro-model-and-catalog.md) §14.6)
 
-`retryable` 的重发**甚至不该是宏**，它是 `runs` 状态机的一部分。
-⚠ 但现在**没有**这个自动重发 —— 这是**平台的欠账**，不是宏的用例。
-把它做成宏会犯「把平台责任转嫁给用户」的同一个错。
+The resend of `retryable` **shouldn't even be a macro**; it's part of the `runs` state machine.
+⚠ But right now this auto-resend **doesn't exist** —— this is **the platform's debt**, not a macro use case.
+Making it a macro commits the same mistake of "offloading the platform's responsibility onto the user".
 
-### 12.3 起分析 agent 时给它什么
+### 12.3 What to give the analysis agent when it's spun up
 
-| 证据 | 为什么 |
+| evidence | why |
 |---|---|
-| `termination.reason` + `errorCode` + 最后一条错误文本 | 不知道死因就只能瞎猜 |
-| 最后一次 `tool_use` 与它的 `tool_result` | 崩在哪一步 |
-| 原任务 | 要恢复得知道目标 |
-| `git status --porcelain` | 有没有半成品，别覆盖掉 |
+| `termination.reason` + `errorCode` + the last error text | without the cause of death you can only guess blindly |
+| the last `tool_use` and its `tool_result` | which step it crashed on |
+| the original task | to recover you must know the goal |
+| `git status --porcelain` | whether there's a half-finished piece, don't overwrite it |
 
-### 12.4 恢复动作只有两种，都回灌到**原会话**
+### 12.4 There are only two recovery actions, both feed back to the **original session**
 
-- **继续**（`max_rounds_cap` / `guard_unverified`）：回灌「你还有预算，继续完成剩下的」
-- **修**（工具/代码错误）：回灌「上次失败在 X，先修 X 再继续」
+- **continue** (`max_rounds_cap` / `guard_unverified`): feed back "you still have budget, keep finishing the rest"
+- **fix** (tool/code errors): feed back "it failed at X last time, fix X first then continue"
 
-⚠ **这里与流程 A 相反**：审查要**新会话**（独立性），恢复要**原会话**（上下文）。
-判据：**要独立性就换会话，要上下文就留会话。**
+⚠ **Here it is opposite to Flow A**: review wants a **new session** (independence), recovery wants the **original session** (context).
+The criterion: **want independence, switch sessions; want context, stay in the session.**
 
-⚠ `max_rounds_cap` 的「继续」必然是**新 run**（旧 run 的轮数预算已耗尽），
-不能在同 run 上加预算 —— 那会破坏「`max_rounds_cap` 是一个确定的终态」这条契约。
+⚠ The `max_rounds_cap` "continue" must be a **new run** (the old run's round budget is already exhausted),
+you can't add budget on the same run —— that would break the contract that "`max_rounds_cap` is a definite terminal state".
 
-### 12.5 恢复失败的出口：邮件（A4）
+### 12.5 The exit for failed recovery: email (A4)
 
-判决 `needs-human` ⇒ 邮件。正文必须有四件：
+Verdict `needs-human` ⇒ email. The body must contain four things:
 
 ```
 1. 会话链接（点进去就是现场）
@@ -360,8 +360,8 @@ Three reasons:
 4. 还剩什么没做
 ```
 
-⚠ **不给「再试一次」按钮**：见 [08](06-execution-and-recovery.md) §6 ——
-循环型失败不重放，因为时间/意图已经过期，重放只会重复烧钱。
+⚠ **Don't give a "try again" button**: see [08](06-execution-and-recovery.md) §6 ——
+loop-type failure is not replayed, because the time/intent has already expired; replaying only repeats the money burn.
 
 ---
 
