@@ -4854,7 +4854,7 @@ and reading and writing the data is in `portal/src/macros.js` and `portal/src/no
   and valid JSON with `text/plain` still reaches the handler (read straight from `http.js:1633-1641`; the HTTP end-to-end path was not [measured]). The real body constraints are only two:
   body over the size limit ⇒ `413 payload_too_large` (`readJsonBody`'s default cap `64 KiB`, `http.js:70`, `:767`, `:777`, `details.max_bytes`
   carries the cap); the body is not valid JSON ⇒ `400 validation_failed` (`invalid JSON body`, `http.js:790`; **an empty body is treated as `{}`**,
-  `http.js:786`, so it falls into item 1 of the validation order below, `details.field='templateId'`). **This is a divergence between the implementation and §1.5**:
+  `http.js:786` ⇒ it falls into item 1 of the validation order below, `details.field='templateId'`). **This is a divergence between the implementation and §1.5**:
   unifying it onto §1.5 is a decision-face matter; this ticket changes no code and did **not** add `requireJson` to this route in passing.
   The owner is always the session user: **a `userId` in the body takes no part in the decision**.
 - **Validation order and errors (`details` verbatim)**:
@@ -4872,7 +4872,7 @@ and reading and writing the data is in `portal/src/macros.js` and `portal/src/no
   7. `until` was given but is not a valid moment ⇒ `400 validation_failed`, `details.field = 'until'` (`details.received` carries the raw value).
 - **Response key names (verbatim)**: `{ "assignment": { …those eleven keys above…, "reused": true|false } }`.
   `reused` **is not a fact the database hands over, it is an inferred display value**: `reused = res.rowCount === 1 && row.created_at < at` (`macros.js:612`).
-  the first half is **always true and carries no information** —— for a fresh insert and for `ON CONFLICT (template_id, user_id, session_id, cwd) DO UPDATE SET enabled, until, cwd`
+  the first half is **always true and carries no information** —— `rowCount` for a fresh insert and for `ON CONFLICT (template_id, user_id, session_id, cwd) DO UPDATE SET enabled, until, cwd`
   **both branches return 1** (PG's `INSERT … ON CONFLICT DO UPDATE … RETURNING` command tag is `INSERT 0 1` on both branches; this ticket [measured] it with a direct query on PG 16).
   The criterion therefore reduces in practice to "the row's `created_at` is **earlier than** the `at` of this request", and those two moments come from **two clocks**: `created_at` is the DB-side
   `DEFAULT now()` (`deploy/migrations/0035-macro-platform.sql:72`) and `at` is the application-side `toInstant('now', new Date())` (`macros.js:601`)
@@ -5028,70 +5028,70 @@ to the later branches ⇒ end up at `404 not_found`). Authentication: `requireSe
 - **Side effects**: zero (one `SELECT … JOIN macro_assignments`). **Idempotency** holds by nature (read-only).
 - **Error codes**: `401` / `404` (on the session level, a non-owner, a nonexistent session and an archived one share one code) / `400 validation_failed`; unclassified ⇒ `500 internal`.
 
-#### 4.24.11 管理台模板面：`/api/admin/macro-templates[/:id]`
+#### 4.24.11 The admin console's template face: `/api/admin/macro-templates[/:id]`
 
-四条在 `http.js:1939-1957` 匹配，**鉴权是 `handleAdminApi` 入口的统一 `requireAdmin`**（`http.js:1913`）：
-非 `role='admin'` ⇒ **`403 forbidden`**（`http.js:1807-1810`，⚠ 不是 #736 那套 `insufficient_role`，那个只覆盖
-`/api/admin/users/:login/tokens`），未登录 ⇒ `401`。边缘面另有一层：`/api/admin/*` 只能从**管理台入口**打，
-从用户入口得到的是 Traefik 的 `404`（§0.1 末段 #450 口径）。`created_by` 取会话里的管理员 id（`http.js:1945`）。
+The four are matched at `http.js:1939-1957`; **authentication is the one uniform `requireAdmin` at the `handleAdminApi` entry** (`http.js:1913`):
+anyone who is not `role='admin'` ⇒ **`403 forbidden`** (`http.js:1807-1810`, ⚠ not #736's `insufficient_role`, which covers only
+`/api/admin/users/:login/tokens`); not logged in ⇒ `401`. The edge face adds one more layer: `/api/admin/*` can only be hit from the **admin console entry**,
+and from the user entry what you get is Traefik's `404` (the #450 wording at the end of §0.1). `created_by` is taken from the administrator id in the session (`http.js:1945`).
 
-- **`GET`**：query 只读 `includeDeleted`（字符串 `true`/`1` 才算真，`macro-routes.js:43-45`）⇒ 默认**排除软删**。
-  响应 `{ "items": [ … ] }`，每项是模板快照**十一键**（`id`、`kind`、`name`、`params`、`audience`、`scope`、
-  `enabled`、`created_by`、`created_at`、`updated_at`、`deleted_at`，`macros.js:215-230`）**再加一格 `subscriberCount`**
-  （`macro-routes.js:271-274`）。⚠ `subscriberCount` 的口径是**只数 `enabled = true` 的订阅**（`macros.js:540-548`）：
-  「已经取消订阅的人」不计入——停用不影响他们。计数落 `0` 而非 `undefined`（区分「没人订」与「后端没下发」）。
-  `ORDER BY kind, name`，**内部上限 200 且无游标**（`macros.js:302`，`macro-routes.js` 不传 `limit`）⇒ 模板多于 200 会静默截断。
-- **`POST`** 建模板：体 `{ kind, name, params?, audience?, scope, enabled? }`。
-  **返回 `200`**（`http.js:1945`，**不是 `201`**），形状 `{ "template": { …十一键… } }`。校验顺序（`macros.js:323-347`）：
-  ① `kind` ∈ {`run-notify`,`run-silence-alert`,`run-review`,`scheduled-task`}（`macro-kinds.js:17`），否则 `400`，`details.field='kind'`；
-  ② `name` 非空且 **≤ 40 字**（`07` 篇：下拉里看得见的字），否则 `400`，`details.field='name'`；
-  ③ `audience` ∈ {`all`,`admin`}，**缺省 `all`**（给了非法值 ⇒ `400`，`details.field='audience'`）；
-  ④ `scope` ∈ {`session`,`user`} **必填**，且必须等于该 `kind` 的固定配对（`macro-kinds.js:28-33`）——
-  自由组合 ⇒ `400`，`details.field='scope'`；⑤ `params` 走该 `kind` 的 schema **形状**校验并由服务端补齐 `default`
-  （#625：补齐的返回值入库，不是只调一次），非法 ⇒ `400`，`details` 带字段名；⑥ `enabled` 按 `=== true` 归一（缺省真）。
-  唯一约束：无（同名模板可以重复）。
-- **`PATCH /:id`** 改模板：白名单 `{name, params, audience, enabled}`。⚠ **`kind` / `scope` 出现在 body 里就 `400`**
-  （`macro-routes.js:291-295`，`details.field='kind'|'scope'`）——静默丢弃会让前端以为改成了，实际没改。
-  白名单里一个键都没带 ⇒ `400 validation_failed`，`details.patch`（`macros.js:380`）。
-  `params` 按**现有 `kind`** 重新校验（`macros.js:369`）。模板不存在或已软删 ⇒ `404`，`details.templateId`。
-  响应 `{ "template": { …十一键… } }`，`updated_at` 被写成应用侧时刻（`macros.js:381-386`）。
-- **`DELETE /:id`** 删模板（**三分支**，判定与删除同事务 + 行锁 `FOR UPDATE`，`macros.js:448-504`）：
-  响应形状随分支变——① 零引用 ⇒ `{"mode":"deleted","assignmentsRemoved":0,"notifications":0,"macroRuns":0}`；
-  ② 只有订阅、无执行账无通知 ⇒ 物理删 + 级联删订阅 ⇒ `{"mode":"deleted_with_assignments","assignmentsRemoved":<n>,"notifications":0,"macroRuns":0}`；
-  ③ 有 `macro_runs` **或** `notifications` ⇒ **只能软删** ⇒ `{"mode":"soft","assignmentsRemoved":0,"notifications":<n>,"macroRuns":<n>,"template":{…}}`。
-  已软删的再删一次 ⇒ 仍是 `200` 且 `{"mode":"soft","alreadyDeleted":true,…}`（天然幂等）。模板不存在 ⇒ `404`，`details.templateId`。
-  为什么有账就不能物理删：执行账与已发出的通知是**既成事实**，抹掉定义就没人能解释它们。
-  ⚠ 通知引用是**间接**数的（`notifications.macro_run_id → macro_runs.assignment_id → macro_assignments.template_id`，
-  `macros.js:414-425`）：表里没有直连模板列也不等于「零引用」。
+- **`GET`**: the query reads only `includeDeleted` (only the strings `true`/`1` count as true, `macro-routes.js:43-45`) ⇒ by default soft-deleted rows are **excluded**.
+  The response is `{ "items": [ … ] }`, each item being the template snapshot's **eleven keys** (`id`, `kind`, `name`, `params`, `audience`, `scope`,
+  `enabled`, `created_by`, `created_at`, `updated_at`, `deleted_at`, `macros.js:215-230`) **plus one more field, `subscriberCount`**
+  (`macro-routes.js:271-274`). ⚠ the wording of `subscriberCount` is **it counts only subscriptions with `enabled = true`** (`macros.js:540-548`):
+  "people who already unsubscribed" are not counted —— disabling does not affect them. The count lands on `0`, never `undefined` (that distinguishes "nobody subscribed" from "the backend sent nothing").
+  `ORDER BY kind, name`, **an internal cap of 200 with no cursor** (`macros.js:302`, `macro-routes.js` passes no `limit`) ⇒ more than 200 templates are silently truncated.
+- **`POST`** creates a template: body `{ kind, name, params?, audience?, scope, enabled? }`.
+  It **returns `200`** (`http.js:1945`, **not `201`**), shape `{ "template": { …eleven keys… } }`. Validation order (`macros.js:323-347`):
+  ① `kind` ∈ {`run-notify`,`run-silence-alert`,`run-review`,`scheduled-task`} (`macro-kinds.js:17`), otherwise `400`, `details.field='kind'`;
+  ② `name` is non-empty and **≤ 40 characters** (chapter `07`: the text that has to stay visible in the dropdown), otherwise `400`, `details.field='name'`;
+  ③ `audience` ∈ {`all`,`admin`}, **default `all`** (an invalid value given ⇒ `400`, `details.field='audience'`);
+  ④ `scope` ∈ {`session`,`user`} **required**, and it must equal that `kind`'s fixed pairing (`macro-kinds.js:28-33`) ——
+  a free combination ⇒ `400`, `details.field='scope'`; ⑤ `params` goes through that `kind`'s schema **shape** validation, and the server fills in `default`
+  (#625: the value returned after the fill-in is what gets stored, the function is not merely called once), invalid ⇒ `400`, `details` carries the field name; ⑥ `enabled` is normalised by `=== true` (default true).
+  Unique constraint: none (two templates may share a name).
+- **`PATCH /:id`** edits a template: whitelist `{name, params, audience, enabled}`. ⚠ **a `kind` / `scope` appearing in the body is a `400`**
+  (`macro-routes.js:291-295`, `details.field='kind'|'scope'`) —— silently dropping it would make the front-end believe the value was changed when it was not.
+  Not one whitelist key present ⇒ `400 validation_failed`, `details.patch` (`macros.js:380`).
+  `params` is revalidated against the **existing `kind`** (`macros.js:369`). The template does not exist or is already soft-deleted ⇒ `404`, `details.templateId`.
+  The response is `{ "template": { …eleven keys… } }`, and `updated_at` is written as an application-side moment (`macros.js:381-386`).
+- **`DELETE /:id`** deletes a template (**three branches**, the decision and the deletion share one transaction plus the row lock `FOR UPDATE`, `macros.js:448-504`):
+  the response shape varies by branch —— ① zero references ⇒ `{"mode":"deleted","assignmentsRemoved":0,"notifications":0,"macroRuns":0}`;
+  ② only subscriptions, no execution ledger and no notifications ⇒ physical delete plus cascaded deletion of the subscriptions ⇒ `{"mode":"deleted_with_assignments","assignmentsRemoved":<n>,"notifications":0,"macroRuns":0}`;
+  ③ there are `macro_runs` **or** `notifications` ⇒ **only a soft delete is allowed** ⇒ `{"mode":"soft","assignmentsRemoved":0,"notifications":<n>,"macroRuns":<n>,"template":{…}}`.
+  Deleting one that is already soft-deleted ⇒ still `200` with `{"mode":"soft","alreadyDeleted":true,…}` (idempotent by nature). The template does not exist ⇒ `404`, `details.templateId`.
+  Why the presence of a ledger forbids a physical delete: the execution ledger and the notifications already emitted are **accomplished facts**, and once the definition is erased nobody can explain them.
+  ⚠ notification references are counted **indirectly** (`notifications.macro_run_id → macro_runs.assignment_id → macro_assignments.template_id`,
+  `macros.js:414-425`): the table having no direct template column is still not the same as "zero references".
 
-#### 4.24.12 管理台执行账：`/api/admin/macro-runs`、`/summary`、`/:id`
+#### 4.24.12 The admin console's execution ledger: `/api/admin/macro-runs`, `/summary`, `/:id`
 
-三条都 `GET`、都过入口 `requireAdmin`（同 §4.24.11）。匹配顺序是契约的一部分：
-`/macro-runs/summary` 必须排在 `/macro-runs/:id` **之前**（`http.js:1960` vs `:1963`），否则字面量 `summary`
-会被当成 run id 吞掉 ⇒ 变成 `404`。
+All three are `GET` and all pass the entry's `requireAdmin` (same as §4.24.11). The matching order is part of the contract:
+`/macro-runs/summary` has to be registered **before** `/macro-runs/:id` (`http.js:1960` vs `:1963`), otherwise the literal `summary`
+is swallowed as a run id ⇒ it turns into a `404`.
 
-- **共用筛选**（列表与 summary 用**同一份** WHERE，`macro-routes.js:308-325`——summary「跟着筛选变」靠的就是这个，
-  两处各写一遍迟早漂）：`templateId`、`status`（枚举 `pending`/`running`/`done`/`skipped`/`failed`/`superseded`，
-  `macro-kinds.js:90`）、`verdict`（五值，同上）、`userId`、`from` / `to`（ISO 时刻，非法 ⇒ `400`，
-  `details.field='from'|'to'`，`macro-routes.js:48-55`）。非法枚举一律 `400 validation_failed` +
-  `details.field` / `details.allowed` / `details.received`。
-- **`GET /api/admin/macro-runs`**：额外读 `cursor`（同 §4.24.10 的游标编解码）与 `limit`（缺省 `50`、上限 `100`）。
-  响应 `{ "items": [ … ], "nextCursor": "<opaque>" | null }`，`ORDER BY r.started_at DESC, r.id DESC` 的 keyset。
-  每一项是**十二键白名单**（`toAdminRunItem`，`macro-routes.js:339-356`）：`id`、`startedAt`、`templateId`、
-  `templateName`、`userId`、`userName`、`anchor`、`criterion`、`status`、`verdict`、`durationMs`、`usage`。
-  ⚠ 三条硬口径：① **不含 `sessionId` / `childSessionId`**（白名单映射，决策者 2026-11-15）；
-  ② `durationMs` 是**推导值**（`finished_at - started_at`，账上没这列，未完成 ⇒ `null`，负数夹成 `0`）；
-  ③ `usage` **恒 `null`**——`macro_runs` 还没有 token 记账列，用 `0` 冒充「没花钱」是假账。
-  键名是 **camelCase**（与 §4.24.10 的列名形状**不同形**，别把两份 DTO 混着用）。
-- **`GET /api/admin/macro-runs/:id`**：响应 `{ "run": { …同一个十二键… } }`，查无 ⇒ `404 not_found`，
-  `details.runId`（`macro-routes.js:383-393`）。无参数面（`cursor`/`limit` 写了也不读）。
-- **`GET /api/admin/macro-runs/summary`**：响应逐键 `{ "triggered": n, "done": n, "skipped": n, "failed": n,
-  "byVerdict": { "pass": n, "red": n, "no-op-claim": n, "needs-human": n, "unclassified": n }, "usage": null }`。
-  ⚠ **`byVerdict` 的分母是 `done`（有判决的），不是 `triggered`**：每个桶都是 `COUNT(*) FILTER (WHERE verdict = '…')`，
-  `skipped` / `failed` 的 `verdict` 是 `NULL` ⇒ 匹配不进任何桶 ⇒「各桶之和 == `done`」自动成立
-  （`macro-routes.js:403-433`）。把 `unclassified` 桶写成 `verdict IS NULL` 会把 skipped/failed 吸进分母——
-  这是本面最容易被「顺手优化」掉的语义。**无分页、无 `limit`**（一次聚合），`usage` 同样恒 `null`。
-- **副作用**：三条都零（`SELECT` / 一次聚合）。
+- **Shared filters** (the list and the summary use **one and the same** WHERE, `macro-routes.js:308-325` —— that is exactly what makes the summary "follow the filters",
+  and two separately written copies will drift sooner or later): `templateId`, `status` (the enum `pending`/`running`/`done`/`skipped`/`failed`/`superseded`,
+  `macro-kinds.js:90`), `verdict` (five values, as above), `userId`, `from` / `to` (ISO moments, invalid ⇒ `400`,
+  `details.field='from'|'to'`, `macro-routes.js:48-55`). An invalid enum always yields `400 validation_failed` +
+  `details.field` / `details.allowed` / `details.received`.
+- **`GET /api/admin/macro-runs`**: additionally reads `cursor` (the same cursor codec as §4.24.10) and `limit` (default `50`, cap `100`).
+  The response is `{ "items": [ … ], "nextCursor": "<opaque>" | null }`, a keyset over `ORDER BY r.started_at DESC, r.id DESC`.
+  Each item is the **twelve-key whitelist** (`toAdminRunItem`, `macro-routes.js:339-356`): `id`, `startedAt`, `templateId`,
+  `templateName`, `userId`, `userName`, `anchor`, `criterion`, `status`, `verdict`, `durationMs`, `usage`.
+  ⚠ three hard wordings: ① **no `sessionId` / `childSessionId`** (whitelist mapping, the decision-maker 2026-11-15);
+  ② `durationMs` is a **derived value** (`finished_at - started_at`, the ledger has no such column, unfinished ⇒ `null`, a negative is clamped to `0`);
+  ③ `usage` is **always `null`** —— `macro_runs` has no token-accounting column yet, and letting `0` stand in for "cost nothing" is a bookkeeping lie.
+  The key names are **camelCase** (**not the same shape** as §4.24.10's column-name shape; do not mix the two DTOs).
+- **`GET /api/admin/macro-runs/:id`**: the response is `{ "run": { …the same twelve keys… } }`, nothing found ⇒ `404 not_found`,
+  `details.runId` (`macro-routes.js:383-393`). No parameter surface (`cursor`/`limit` are not read even when written).
+- **`GET /api/admin/macro-runs/summary`**: the response key by key `{ "triggered": n, "done": n, "skipped": n, "failed": n,
+  "byVerdict": { "pass": n, "red": n, "no-op-claim": n, "needs-human": n, "unclassified": n }, "usage": null }`.
+  ⚠ **the denominator of `byVerdict` is `done` (those that carry a verdict), not `triggered`**: every bucket is a `COUNT(*) FILTER (WHERE verdict = '…')`,
+  the `verdict` of `skipped` / `failed` is `NULL` ⇒ it matches into no bucket ⇒ "the sum of the buckets == `done`" holds on its own
+  (`macro-routes.js:403-433`). Writing the `unclassified` bucket as `verdict IS NULL` would pull skipped/failed into the denominator ——
+  this is the semantics on this face most easily "optimised away" as a side improvement. **No pagination, no `limit`** (a single aggregation), and `usage` is likewise always `null`.
+- **Side effects**: zero for all three (a `SELECT` / one aggregation).
 
 ### 4.25 管理台审计日志读取（`GET /api/admin/audit`，issue #964）
 
