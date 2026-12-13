@@ -1808,37 +1808,37 @@ Fields (**the same shape as existing event items**, the frontend needs no branch
 | `partial_round` | number | the round number that body belongs to (the `round` in the buffer slot; `0` if the number cannot be obtained) |
 | `partial_truncated` | boolean | **a key added in #513**: `true` if the body slot **itself** had its tail clamped by the buffer cap `textCap = 16,384`. It takes the snapshot's `textTruncated` (see the implementation note below). The read side **recognizes only the literal `true`**: a missing key (the `run_end` rows persisted before #513 could not have had this key) and a dirty value are both treated as "not truncated", not falsely reported with a dirty value |
 
-> **实现注记（#513 审计第 3 条：为什么不用 `snap.truncated`）**：缓冲快照里那个 `truncated`
-> （`run-partial-buffer.js` 的 `truncatedByCap`）是正文与**推理两路共用**的观测位——`reasoning` 累加超上限
-> 同样会置它，而 `reasoning` 既不落库也不进本节投影 ⇒ 拿它写终态就会把「**推理**被截」谎报成「**正文**被截」。
-> 所以缓冲另开了一个**只有正文那一路会置**的 `textTruncated`（`append()` 里两处 `field === 'text'` 分支），
-> `partial_truncated` 写的就是它。⚠ **两处 `truncated` 不是一把尺**：§5.1 那个 SSE 补发快照帧里的
-> `truncated` 仍是两路共用的观测位（它只是给人看「这一轮被夹过」，不落库、不进投影），**别拿它反推**
-> `partial_truncated`，也别把两者合并成一个字段。
+> **Implementation note (#513 audit item 3: why not `snap.truncated`)**: that `truncated` in the buffer snapshot
+> (`truncatedByCap` in `run-partial-buffer.js`) is an observation bit **shared by the body and the reasoning paths** —— `reasoning` accumulating past the cap
+> sets it just the same, and `reasoning` is neither persisted nor enters this section's projection ⇒ writing it into the terminal state would falsely report "**reasoning** truncated" as "**body** truncated".
+> So the buffer opened a separate `textTruncated` **that only the body path sets** (two `field === 'text'` branches inside `append()`),
+> and what `partial_truncated` writes is it. ⚠ **the two `truncated`s are not the same yard**: that `truncated` in §5.1's SSE resend snapshot frame
+> is still the observation bit shared by the two paths (it is only for a person to see "this round was clamped", it is neither persisted nor enters the projection), **do not use it to back-infer**
+> `partial_truncated`, and do not merge the two into one field.
 
-- **上限**：`PARTIAL_PROJECTION_TEXT_CAP = 65536`。#502 之前是 2000，**它咬掉了判据 3**：真库现查单轮
-  `round_end.final_text` 最长 **31,707** 字符 ⇒ 一个输出正常长文的中止 run 会被截掉大半，
-  「刷新后正文逐字完整」当场不成立。65536 是「现查最大值约两倍」向上取整到 2 的幂。
-- **一次查询**：候选 run 确定后，**一条** `run_id = ANY($1) AND type IN ('round_end','run_end')` 的有界查询
-  （走既有 `run_events_run_idx (run_id, seq)`）拿完两处来源。**零 DDL、零新索引**（形态 M 明确不新增
-  也不删除任何索引）。
-- **分页（形态 M 修的第四条审计）**：合成项**只在它 `seq` 所属的那一页出现**——`before` 已经切过它的
-  `seq` 就不给（`buildHistorySynthItems(pool, rows, { before, sessionId, pageLow, limit })`）。它 `seq = MAX(seq)` 不受窗口约束，
-  不加这道闸就是「往上翻一页，同一段正文再重演一遍」。同一条闸同时管 `run_termination`（§4.4a-2），
-  两类合成项共用。
-- **排序 / limit**：合成项参与升序排序（按 `seq`），但**不占 `limit`、不参与 `next_cursor` / `hasOlder` 判定**
-  （那两个仍只由白名单真实事件决定）。
-- **`reasoning_delta` 不参与**（thinking 文本不在本单面上；内存快照里的 `reasoning` 也只给 SSE 帧，不落库）。
-- **前端落点**：`StreamEntry` 的 `kind: 'partial'`（中性助手气泡 + 「已中止 · 部分输出」标签，**不是**红色
-  错误行）；`placeholder` 条目渲染成一行中性提示（`stream.partialOutput.placeholder`，zh/en 成对）。
-  `assistant_delta` 仍然**不得**进下发白名单。
-- **已接受边界：刚停止的那一刻不会立刻出现**。合成项只在 `GET /events/history` 响应里存在，而该响应只在
-  `openSession`（打开会话 / 刷新 / 重进会话）时拉；run 终态后的 `refreshSession` 只重取 `/api/sessions/:id`
-  ⇒ 点「停止」当下界面只有 `run_end` 分隔行，**部分正文要刷新一次才出现**。不是 bug，是落点选择。
-- **已接受边界：单副本**。`partial_text` 是**写侧进程内**累加器算出来的（§5.1），而 `round_end.final_text`
-  是 durable 的 ⇒ 多副本部署时「那半轮」会丢（丢成什么样：正文只剩已完成轮次，**不是**脏数据）。
+- **Cap**: `PARTIAL_PROJECTION_TEXT_CAP = 65536`. Before #502 it was 2000, **and it bit criterion 3**: a live query of the real DB found the longest single-round
+  `round_end.final_text` is **31,707** characters ⇒ an aborted run that normally outputs a long text would be truncated by most of it, and
+  "the body after a refresh is verbatim complete" would not hold on the spot. 65536 is "about twice the live max" rounded up to a power of 2.
+- **One query**: once the candidate runs are determined, **a single** bounded query `run_id = ANY($1) AND type IN ('round_end','run_end')`
+  (using the existing `run_events_run_idx (run_id, seq)`) fetches both sources. **Zero DDL, zero new index** (form M explicitly adds
+  and also deletes no index).
+- **Pagination (the fourth audit form M fixed)**: the synthesized item **appears only on the page its `seq` belongs to** —— if `before` has already cut past its
+  `seq` it is not given (`buildHistorySynthItems(pool, rows, { before, sessionId, pageLow, limit })`). Its `seq = MAX(seq)` is not bound by the window;
+  without this gate it would be "scroll up one page, the same body replays again". The same gate also governs `run_termination` (§4.4a-2),
+  shared by the two kinds of synthesized items.
+- **Sorting / limit**: synthesized items take part in the ascending sort (by `seq`), but **do not occupy `limit`, and do not participate in the `next_cursor` / `hasOlder` determination**
+  (those two are still decided only by the whitelist's real events).
+- **`reasoning_delta` does not participate** (the thinking text is not on this ticket's surface; the `reasoning` in the memory snapshot is also only for SSE frames, not persisted).
+- **Frontend landing point**: `StreamEntry`'s `kind: 'partial'` (a neutral assistant bubble + an "aborted · partial output" label, **not** a red
+  error row); a `placeholder` entry renders as one neutral hint line (`stream.partialOutput.placeholder`, zh/en paired).
+  `assistant_delta` still **must not** enter the delivery whitelist.
+- **Accepted boundary: it does not appear at the very moment of stopping**. The synthesized item exists only in the `GET /events/history` response, and that response is only
+  fetched at `openSession` (opening a session / refresh / re-entering a session); after a run reaches a terminal state `refreshSession` only re-fetches `/api/sessions/:id`
+  ⇒ at the moment of clicking "stop" the interface only has the `run_end` separator row, **the partial body appears only after one refresh**. Not a bug, a landing-point choice.
+- **Accepted boundary: single replica**. `partial_text` is computed by the **write-side in-process** accumulator (§5.1), while `round_end.final_text`
+  is durable ⇒ in a multi-replica deployment "that half-round" is lost (what the loss looks like: the body keeps only the completed rounds, **not** dirty data).
 
-响应里多出来的那一项（与真实事件混在同一 `events` 数组里）：
+The extra item in the response (mixed into the same `events` array as the real events):
 
 ```jsonc
 {
