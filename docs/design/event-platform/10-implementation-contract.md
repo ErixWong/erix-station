@@ -1,33 +1,35 @@
-# 10 · 实现契约（派单前必须钉死的东西）
+# 10 · Implementation contract (what must be nailed down before dispatch)
 
-> 状态：**实现契约，2026-11-16**。来源：工单审计（copilot，只读）指出 6 张实现工单
-> 「单张自洽、组合起来打架」——缺的都是**跨单接口**。
-> 本文把那些接口钉死，工单引用本文而不是各自发挥。
+> **Language:** English · [简体中文](10-implementation-contract.zh.md)
+
+> Status: **implementation contract, 2026-11-16**. Source: the ticket audit (copilot, read-only) found that the six implementation tickets
+> are "each self-consistent, but fighting once combined" — what is missing is, in every case, a **cross-ticket interface**.
+> This document nails those interfaces down; tickets cite this document instead of each improvising its own.
 
 ---
 
-## 0. 为什么单独一份
+## 0. Why a separate document
 
-6 张工单（#524–#529）各自都写得下去，但组合起来有三类缺口：
+All six tickets (#524–#529) are each writable on their own, but put together they leave three kinds of gap:
 
-| 缺口 | 后果 |
+| Gap | Consequence |
 |---|---|
-| **W2 说「只产意图」、W3 说「消费意图」，谁都没定义意图长什么样** | 两单各写一个 |
-| **五组 HTTP API 只有路径，没有请求/响应/错误/cursor 契约** | W5/W6 的 store 无后端可依赖 |
-| **枚举常量没有单一真源** | W1 建 CHECK、W2/W3/W4 各抄一份子集、W5/W6 再抄一份展示映射 |
+| **W2 says it "only produces intents" and W3 says it "consumes intents", yet neither defines what an intent looks like** | each ticket writes its own |
+| **The five HTTP API groups have only paths, no request/response/error/cursor contract** | W5/W6's store has no backend to rely on |
+| **The enumeration constants have no single source of truth** | W1 builds the CHECK, W2/W3/W4 each copy a subset, W5/W6 copy yet another display mapping |
 
-⇒ 本文给这三类各一份契约。**工单里凡涉及这三类的，以本文为准。**
+⇒ This document gives one contract per kind. **Anything in a ticket that touches these three kinds follows this document.**
 
 ---
 
-## 1. 枚举单一真源
+## 1. Single source of truth for the enumerations
 
-**位置**：`portal/shared/macro-kinds.js`（前后端共用，`portal/src/` 与
-`portal/frontend/src/` 都从这里 import）。
+**Location**: `portal/shared/macro-kinds.js` (shared by the backend and the frontend; both `portal/src/` and
+`portal/frontend/src/` import from it).
 
-⚠ 放 `portal/shared/` 而不是 `portal/frontend/src/lib/`：后端不能 import 前端。
-⚠ 若构建链不方便共享，退路是 `portal/src/macro-kinds.js` + 前端在构建时从它生成
-—— **但只有一个真源，不许两边各维护一份**。
+⚠ It goes in `portal/shared/`, not in `portal/frontend/src/lib/`: the backend cannot import the frontend.
+⚠ If the build chain cannot share it conveniently, the fallback is `portal/src/macro-kinds.js` + the frontend generating from it at build time
+—— **but there is exactly one source of truth; the two sides may not each maintain a copy**.
 
 ```js
 export const KINDS = ['run-notify', 'run-silence-alert', 'run-review', 'scheduled-task'];
@@ -43,14 +45,14 @@ export const SKIPPED_REASON = [
 
 export const VERDICT = ['pass', 'red', 'no-op-claim', 'needs-human', 'unclassified'];
 
-/** 每个 kind 的参数 schema（唯一的参数定义处，UI 与执行器都读它） */
+/** The parameter schema of each kind (the only place parameters are defined; the UI and the executors both read it) */
 export const KIND_SCHEMA = {
   'run-notify': {
     scope: 'session',
     fields: {
       states:  { type: 'enum[]', values: [...], default: ['failed','capped','aborted',
                  'persistence_failed','guard_unverified'] },
-      channel: { type: 'enum', values: ['site'], default: 'site' },  // 第一版只有站内
+      channel: { type: 'enum', values: ['site'], default: 'site' },  // the first version ships only the in-site channel
     },
   },
   'run-silence-alert': {
@@ -73,7 +75,7 @@ export const KIND_SCHEMA = {
     scope: 'user',
     fields: {
       at:        { type: 'time', required: true },          // HH:MM UTC+8
-      cwd:       { type: 'path', required: true },          // 订阅时由用户选，不在模板里
+      cwd:       { type: 'path', required: true },          // chosen by the user when subscribing, not in the template
       task:      { type: 'text', required: true, max: 8000 },
       maxRounds: { type: 'int', default: 16, min: 1, max: 100 },
       jitter:    { type: 'duration', default: '10m', min: '0m', max: '30m' },
@@ -82,202 +84,202 @@ export const KIND_SCHEMA = {
 };
 ```
 
-⚠ **`maxRounds` vs `max_rounds` 不许混用**：`scheduled-task` 用 `maxRounds`（它起的是普通 run），
-`run-review` 用 `max_rounds`（审查 run）。两者不同名是**故意的**，因为语义不同（见 `05` §4.2/§4.3）。
+⚠ **`maxRounds` vs `max_rounds` must not be mixed**: `scheduled-task` uses `maxRounds` (it starts an ordinary run),
+`run-review` uses `max_rounds` (the review run). The two not sharing a name is **deliberate**, because the semantics differ (see `05` §4.2/§4.3).
 
-**校验两处都要做**：写入时（API）+ 执行时（评估器/执行器）。UI 只消费同一份 schema 生成表单。
+**Validation must run in both places**: at write time (the API) + at execution time (the evaluator/executor). The UI only consumes the same schema to generate its forms.
 
 ---
 
-## 2. W2 → W3 的触发意图契约
+## 2. The W2 → W3 trigger-intent contract
 
-评估器（W2）**不执行动作**，只产出意图。执行器（W3/W4）消费它。
+The evaluator (W2) **does not perform actions**, it only produces intents. The executor (W3/W4) consumes it.
 
 ```js
-/** 评估器每轮产出的意图（内存结构，不落库） */
+/** The intent the evaluator produces each round (an in-memory structure, not written to the store) */
 Intent = {
   assignmentId: string,
   templateId:   string,
-  templateKind: string,        // KINDS 之一
-  templateName: string,        // 快照：模板改名后历史仍显示当时名字
-  params:       object,        // 模板参数快照（执行时不再回查模板）
+  templateKind: string,        // one of KINDS
+  templateName: string,        // snapshot: after a template is renamed, history still shows the name it had at the time
+  params:       object,        // snapshot of the template parameters (no lookup back to the template at execution time)
   userId:       string,
-  sessionId:    string | null, // session scope 才有
-  cwd:          string | null, // user scope（定时任务）才有
-  anchor:       string,        // 事实对象：run:<id> / dir:<path> / clock:<date>
-  criterion:    string,        // CRITERION 之一
-  bucket:       string,        // 状态型的分档/日期；M9 上是触发 run id
-  evidence:     object,        // 判据命中时的证据（如 silent_ms、termination.reason）
+  sessionId:    string | null, // only present for session scope
+  cwd:          string | null, // only present for user scope (scheduled tasks)
+  anchor:       string,        // the fact object: run:<id> / dir:<path> / clock:<date>
+  criterion:    string,        // one of CRITERION
+  bucket:       string,        // the bucket/date of a state-type trigger; on M9 it is the triggering run id
+  evidence:     object,        // the evidence at the moment the criterion hits (e.g. silent_ms, termination.reason)
 }
 ```
 
-### 2.1 谁写账（唯一 ledger owner）
+### 2.1 Who writes the ledger (the single ledger owner)
 
-| 阶段 | 谁 | 做什么 |
+| Stage | Who | What it does |
 |---|---|---|
-| 求值命中 | **W2** | 调 `claimMacroRun(intent)` 占位；返回 `null` ⇒ 已处理过，跳过 |
-| 占位成功但决定跳过 | **W2** | `finishMacroRun({status:'skipped', skipped_reason})` |
-| 占位成功后执行 | **W3/W4** | 执行动作 → `finishMacroRun({status:'done'|'failed', verdict, …})` |
+| evaluation hits | **W2** | calls `claimMacroRun(intent)` to claim the slot; returning `null` ⇒ already handled, skip |
+| claimed but decided to skip | **W2** | `finishMacroRun({status:'skipped', skipped_reason})` |
+| claimed, then executed | **W3/W4** | performs the action → `finishMacroRun({status:'done'|'failed', verdict, …})` |
 
-⚠ **`claimMacroRun` 只在 W2 调**。W3/W4 拿到的是「已占位的 `macroRunId`」，
-它们只 `finish`，**不重新 claim** —— 否则两处都 claim 会各写一行。
+⚠ **`claimMacroRun` is called only in W2**. What W3/W4 receive is an "already claimed `macroRunId`";
+they only `finish`, **never claim again** —— otherwise both places claiming would each write a row.
 
-⚠ **跳过也必须落一行**（`status=skipped`），否则界面上「开关开着但没反应」。
+⚠ **A skip must also write a row** (`status=skipped`), otherwise the UI looks like "the switch is on but nothing happens".
 
-### 2.2 `active_run_in_cwd` 的最终裁决
+### 2.2 The final ruling on `active_run_in_cwd`
 
-W2 预检「同 cwd 有无活跃 run」只是**意图层判断**，可能过期。
-**最终裁决必须在 W3/W4 真正创建 run 的那个事务里做**（条件插入 / 行锁，见 `08` §11.1）。
-W2 的预检只用来避免明显的无效执行，不作为正确性保证。
+W2's pre-check for "is there an active run in the same cwd" is only an **intent-layer judgement** and can be stale.
+**The final ruling must happen inside the transaction where W3/W4 actually create the run** (conditional insert / row lock, see `08` §11.1).
+W2's pre-check only avoids obviously wasted executions; it is not a correctness guarantee.
 
 ---
 
-## 3. HTTP API 契约
+## 3. HTTP API contract
 
-五组。**全部在 W3 之前补完 server 路由**（W5/W6 的 store 依赖它们）。
-⚠ 用户面端点**不能**放 `/api/admin/*`（#450 白名单）。
+Five groups. **All of them must have their server routes filled in before W3** (W5/W6's store depends on them).
+⚠ User-facing endpoints may **not** be placed under `/api/admin/*` (the #450 allowlist).
 
-### 3.1 通用约定
+### 3.1 Shared conventions
 
-- 错误信封：沿用站内既有形状（`{ error: { code, message, details? } }`），HTTP 状态码语义照 `SessionError`
-- 分页：keyset，`?cursor=<opaque>&limit=<1..100>`，响应 `{ items: [...], nextCursor: string|null }`
-- 属主校验：用户面一律走 `fetchSession(client, sessionId, userId)`，**非属主与不存在都返回 404**
-- 时间：一律 ISO 8601 UTC（`2026-11-16T02:30:00.000Z`），前端负责转本地
+- Error envelope: reuses the shape already used in the product (`{ error: { code, message, details? } }`); the HTTP status-code semantics follow `SessionError`
+- Pagination: keyset, `?cursor=<opaque>&limit=<1..100>`, response `{ items: [...], nextCursor: string|null }`
+- Ownership check: the user surface always goes through `fetchSession(client, sessionId, userId)`; **non-owner and does-not-exist both return 404**
+- Time: always ISO 8601 UTC (`2026-11-16T02:30:00.000Z`); the frontend converts it to local time
 
-### 3.2 用户面
+### 3.2 The user surface
 
-| 方法 | 路径 | 说明 |
+| Method | Path | Description |
 |---|---|---|
-| `GET` | `/api/macro-templates` | 列出 `audience='all'` 且 `enabled=true` 且 `deleted_at IS NULL` 的模板 |
-| `GET` | `/api/sessions/:id/macro-assignments` | 该会话已挂的订阅 |
-| `PUT` | `/api/sessions/:id/macro-assignments` | body `{ templateId, until }` ⇒ 幂等 upsert |
-| `DELETE` | `/api/sessions/:id/macro-assignments/:assignmentId` | 取消 |
-| `GET` | `/api/sessions/:id/macro-runs` | 流水，筛选 `?criterion=&verdict=&limit=&cursor=` |
-| `GET` | `/api/notifications` | 通知列表 `?unreadOnly=true&limit=&cursor=` |
-| `POST` | `/api/notifications/:id/read` | 标记已读 |
-| `GET` | `/api/notifications/unread-count` | 铃铛角标 |
+| `GET` | `/api/macro-templates` | lists the templates with `audience='all'` and `enabled=true` and `deleted_at IS NULL` |
+| `GET` | `/api/sessions/:id/macro-assignments` | the subscriptions currently attached to this session |
+| `PUT` | `/api/sessions/:id/macro-assignments` | body `{ templateId, until }` ⇒ idempotent upsert |
+| `DELETE` | `/api/sessions/:id/macro-assignments/:assignmentId` | unsubscribe |
+| `GET` | `/api/sessions/:id/macro-runs` | the run ledger, filters `?criterion=&verdict=&limit=&cursor=` |
+| `GET` | `/api/notifications` | the notification list `?unreadOnly=true&limit=&cursor=` |
+| `POST` | `/api/notifications/:id/read` | mark as read |
+| `GET` | `/api/notifications/unread-count` | the badge on the bell |
 
-`GET /api/macro-templates` 响应项：
+Response item of `GET /api/macro-templates`:
 ```json
 { "id": "...", "kind": "run-review", "name": "完成审查 · 默认",
   "params": { "review_depth": 1, "on_fail": "reflow", "max_rounds": 8 },
   "scope": "session", "audience": "all" }
 ```
-⚠ **不下发 `created_by` / `enabled` / `deleted_at`** —— 用户不需要，也不该看到运维字段。
+⚠ **`created_by` / `enabled` / `deleted_at` are not sent down** —— users neither need them nor should they see operations fields.
 
-### 3.3 管理台
+### 3.3 The admin console
 
-| 方法 | 路径 | 说明 |
+| Method | Path | Description |
 |---|---|---|
-| `GET` | `/api/admin/macro-templates` | 含停用/软删的，`?includeDeleted=true` |
+| `GET` | `/api/admin/macro-templates` | includes disabled / soft-deleted ones, `?includeDeleted=true` |
 | `POST` | `/api/admin/macro-templates` | body `{ kind, name, params, audience, scope }` |
-| `PATCH` | `/api/admin/macro-templates/:id` | body 只允许 `{ name?, params?, audience?, enabled? }`，**`kind`/`scope` 不可改** |
-| `DELETE` | `/api/admin/macro-templates/:id` | 按 `07` §2.3 的引用判定自动选硬删/软删 |
-| `GET` | `/api/admin/macro-runs` | 全局流水，筛选 `?templateId=&status=&verdict=&userId=&from=&to=&limit=&cursor=` |
-| `GET` | `/api/admin/macro-runs/summary` | 汇总（跟着筛选变） |
+| `PATCH` | `/api/admin/macro-templates/:id` | body allows only `{ name?, params?, audience?, enabled? }`; **`kind`/`scope` cannot be changed** |
+| `DELETE` | `/api/admin/macro-templates/:id` | automatically picks hard delete / soft delete per the reference check in `07` §2.3 |
+| `GET` | `/api/admin/macro-runs` | the global run ledger, filters `?templateId=&status=&verdict=&userId=&from=&to=&limit=&cursor=` |
+| `GET` | `/api/admin/macro-runs/summary` | the aggregate (it moves with the filters) |
 
-`GET /api/admin/macro-runs` 响应项：
+Response item of `GET /api/admin/macro-runs`:
 ```json
 { "id": "...", "startedAt": "...", "templateId": "...", "templateName": "完成审查 · 默认",
   "userId": "...", "userName": "alice", "anchor": "run:9f3a...", "criterion": "semantic",
   "status": "done", "verdict": "red", "durationMs": 252000,
   "usage": { "input": 82000, "output": 3100 } }
 ```
-⚠ **不含 `sessionId`、不含 `childSessionId`** —— 决策者 2026-11-15：管理后台不跟踪特定会话。
-点行展开的详情走 `GET /api/admin/macro-runs/:id`（同样不含 session）。
+⚠ **No `sessionId`, no `childSessionId`** —— decision-maker 2026-11-15: the admin backoffice does not track specific sessions.
+The details opened by clicking a row come from `GET /api/admin/macro-runs/:id` (also without session).
 
-`summary` 响应：
+The `summary` response:
 ```json
 { "triggered": 412, "done": 361, "skipped": 42, "failed": 9,
   "byVerdict": { "pass": 320, "red": 33, "no-op-claim": 4, "needs-human": 4, "unclassified": 8 },
   "usage": { "input": 48200000, "output": 1100000 } }
 ```
-⚠ **分母是 `done`（有判决的）不是 `triggered`**；`skipped` 单列不并入 `done`。
+⚠ **The denominator is `done` (the ones that got a verdict), not `triggered`**; `skipped` is a separate column and is never merged into `done`.
 
-### 3.4 通知的 `severity`
+### 3.4 The `severity` of notifications
 
-`notifications` 表加 `severity text NOT NULL DEFAULT 'info' CHECK (severity IN ('info','error'))`。
+Add `severity text NOT NULL DEFAULT 'info' CHECK (severity IN ('info','error'))` to the `notifications` table.
 
-推导规则（**不由动作类型推导，由收件人 + 结果推导**）：
+Derivation rule (**not derived from the action type, derived from the recipient + the outcome**):
 
-| 条件 | severity |
+| Condition | severity |
 |---|---|
-| 投递成功且收件人含当前用户 | `info` |
-| 投递失败且收件人含当前用户 | `error` |
-| 收件人只有管理员 | **不写 `notifications`**（只进执行历史） |
+| delivery succeeded and the recipients include the current user | `info` |
+| delivery failed and the recipients include the current user | `error` |
+| the recipients are only administrators | **do not write `notifications`** (execution history only) |
 
 ---
 
-## 4. 归属补丁（审计指出的三处无人认领）
+## 4. The ownership patch (the three unclaimed items the audit pointed out)
 
-| # | 缺什么 | 归给谁 |
+| # | What is missing | Who it is assigned to |
 |---|---|---|
-| 1 | `notifications` 表建好后回补 W1 的软删判定 | **W3**（它建表，它负责接上那支 TODO + 补测试） |
-| 2 | `until` 到期的周期扫描 | **W2**（评估循环每轮扫 `until <= now()` ⇒ 停用 + 产一条意图） |
-| 3 | `until` 到期的通知投递 | **W3**（消费 W2 的到期意图） |
-| 4 | `chat_sessions.origin` 迁移 + 写入 | **W1 补迁移**（列）+ **W3 补写入**（建宏会话时写 `origin='macro:<name>'`） |
+| 1 | after the `notifications` table is built, backfill W1's soft-delete check | **W3** (it builds the table, so it owns hooking up that TODO + adding the test) |
+| 2 | the periodic sweep for `until` expiries | **W2** (the evaluation loop scans `until <= now()` every round ⇒ disable + emit one intent) |
+| 3 | the notification delivery for `until` expiries | **W3** (consumes W2's expiry intent) |
+| 4 | the `chat_sessions.origin` migration + the write | **W1 adds the migration** (the column) + **W3 adds the write** (writing `origin='macro:<name>'` when a macro session is created) |
 
-⚠ `origin` 的取值：`human`（默认）/ `macro:<template-name>`。
-侧栏「自动化」分组按 `origin LIKE 'macro:%'` 过滤（`07` §21.4）。
+⚠ The values of `origin`: `human` (default) / `macro:<template-name>`.
+The "automation" group in the sidebar filters with `origin LIKE 'macro:%'` (`07` §21.4).
 
 ---
 
-## 5. 判据命令（统一写法）
+## 5. Criterion commands (one unified form for CI and local alike)
 
-⚠ 站内 `npm test` 是 `node --test`（根目录），前端测试在 `portal/frontend`。
-**写错工作目录会测错或找不到脚本。**
+⚠ In this repo `npm test` is `node --test` (at the repository root); the frontend tests live in `portal/frontend`.
+**Get the working directory wrong and you either test the wrong thing or cannot find the script.**
 
-| 单 | 命令 |
+| Ticket | Command |
 |---|---|
 | W1 | `node --test portal/test/migrations.test.js portal/test/macros.test.js; echo rc=$?` |
 | W2 | `node --test portal/test/macro-eval.test.js; echo rc=$?` |
 | W3 | `node --test portal/test/macro-run.test.js portal/test/notifications.test.js; echo rc=$?` |
 | W4 | `node --test portal/test/macro-review.test.js; echo rc=$?` |
 | W5 | `cd portal/frontend && timeout 240 npm test -- src/components/MacroMenu.spec.ts; echo rc=$?` |
-| W6 | `cd portal/frontend && timeout 240 npm run typecheck; echo rc=$?` 然后 `timeout 240 npm test -- src/views/AdminMacrosView.spec.ts; echo rc=$?` |
+| W6 | `cd portal/frontend && timeout 240 npm run typecheck; echo rc=$?` then `timeout 240 npm test -- src/views/AdminMacrosView.spec.ts; echo rc=$?` |
 
-⚠ `echo rc=$?` 打印的是**前一条命令**的退出码，但整个 shell 最终返回 `echo` 的 0。
-判绿时**读打印出来的 `rc=` 值**，不要只看外层退出码。
+⚠ `echo rc=$?` prints the exit code of **the command right before it**, while the shell as a whole still returns `echo`'s 0.
+When judging green, **read the printed `rc=` value**; do not look only at the outer exit code.
 
-### W4 的 e2e 怎么自动化
+### How to automate W4's e2e
 
-用 `portal/test/pg-fixture.js` 起隔离库 + **注入桩审查 runner**（不真的调模型）：
+Use `portal/test/pg-fixture.js` to bring up an isolated database + **inject a stub review runner** (it does not actually call the model):
 
-1. 造一条 `macro_runs`（`criterion='semantic'`, `status='running'`）
-2. 桩返回 `结论：整改\n有 3 个未跟踪文件`
-3. 断言：原会话的**投影正文**（`session-view.js` 的输出）里含 `[系统]`
-   ⚠ **不要只查 `messages.content`** —— 普通用户消息写空串、正文在 `transcript_rounds`
-4. 桩返回 `随便一段没有首行的话` ⇒ 断言 `verdict='unclassified'` 且**没有**回灌
-5. 让原会话有活跃 run ⇒ 断言 `status='skipped'`、`skipped_reason='deferred'`、**`verdict` 保留原值**
+1. Insert one `macro_runs` row (`criterion='semantic'`, `status='running'`)
+2. The stub returns `结论：整改\n有 3 个未跟踪文件`
+3. Assert that the **projected body** of the original session (the output of `session-view.js`) contains `[系统]`
+   ⚠ **Do not check only `messages.content`** —— ordinary user messages are written as empty strings, the body lives in `transcript_rounds`
+4. The stub returns `some text with no first line` ⇒ assert `verdict='unclassified'` and **no** feed-back
+5. Give the original session an active run ⇒ assert `status='skipped'`, `skipped_reason='deferred'`, and **`verdict` keeps its original value**
 
 ---
 
-## 6. W4 拆分（工作量重估）
+## 6. Splitting W4 (workload re-estimate)
 
-审计判定 W4 超出一次派单的安全范围（文件系统快照 + 执行器隔离 + 异步生命周期三块高风险）。
-拆成两张：
+The audit judged W4 to be beyond the safe scope of a single dispatch (three high-risk blocks: filesystem snapshot + executor isolation + asynchronous lifecycle).
+Split into two tickets:
 
-| 新单 | 内容 | 判据 |
+| New ticket | Content | Criterion |
 |---|---|---|
-| **W4a 只读隔离** | 只读工具装配（不给 `shell` / 不给 `note`，两处装配点同口径） | 单测：给回 `shell` 时只读用例必须红 |
-| **W4b 判决与生命周期** | 事实采集、工作包打包、首行解析、fail closed、回灌、`until` 竞争 | e2e：§5 的五条断言 |
+| **W4a read-only isolation** | read-only tool assembly (no `shell` / no `note`, the same rule at both assembly points) | unit test: when `shell` is handed back, the read-only case must be red |
+| **W4b verdict and lifecycle** | fact collection, work-package packaging, first-line parsing, fail closed, feed-back, the `until` race | e2e: the five assertions of §5 |
 
-⚠ **#690（不做快照）**：原 W4a 的「worktree 建/清 + 脏文件搬运 + 内容级一致性校验 + 预算 + 孤儿清扫」已整体砍掉——审查 run 直接读原会话的**活目录**（`~/projects/<项目名>`，理由见 `08` §5.1），W4b 不再依赖快照产物（`snapshot_id` / worktree 路径）。`macro_runs.worktree_path` / `snapshot_id` 两列保留为历史遗留、不再写入；只读面（`RUN_REVIEW_ONLY` 链路）与快照无关，继续保留。
+⚠ **#690 (no snapshot)**: the old W4a's "worktree create/clean + dirty-file moving + content-level consistency check + budget + orphan sweep" has been cut as a whole —— the review run reads the original session's **live directory** directly (`~/projects/<project-name>`, reason in `08` §5.1), and W4b no longer depends on any snapshot artifact (`snapshot_id` / worktree path). The two columns `macro_runs.worktree_path` / `snapshot_id` are kept as historical leftovers and are never written again; the read-only surface (the `RUN_REVIEW_ONLY` chain) is unrelated to snapshots and stays.
 
 ---
 
-## 7. M7 执行器（审计指出的整块遗漏）
+## 7. The M7 executor (the whole-block omission the audit pointed out)
 
-⚠ **六张单没有任何一张负责「真正起一个 run」**。W2 只产 `tick` 意图，W4 只管审查。
-新增 **W7**：
+⚠ **Not one of the six tickets is responsible for "actually starting a run"**. W2 only produces `tick` intents, W4 only handles review.
+New ticket **W7**:
 
-| 项 | 内容 |
+| Item | Content |
 |---|---|
-| 宏会话 | 每个 `(user, template)` **一条长期会话**（`origin='macro:<name>'`，标题平台写死 `<宏名> · 长期`） |
-| 复用 | 已有就复用（**这正是 notes 跨 tick 累积的来源**，见 `06` §7 末） |
-| 起 run | `postMessage` 进该会话，`trigger_kind='synthetic'` |
-| 参数 | `cwd` / `task` / `maxRounds` 来自意图快照 |
-| 失败 | 不补跑（`06` §8 待拍项 4：**不补**）；失败通知用户 |
-| 结果 | `finishMacroRun({status:'done', verdict})`，产物由平台落盘（`~/reports/…`） |
+| the macro session | each `(user, template)` gets **one long-lived session** (`origin='macro:<name>'`, the title is hard-coded by the platform as `<宏名> · 长期`) |
+| reuse | reuse the existing one (**this is exactly the source of notes accumulating across ticks**, see the end of `06` §7) |
+| starting a run | `postMessage` into that session, `trigger_kind='synthetic'` |
+| parameters | `cwd` / `task` / `maxRounds` come from the intent snapshot |
+| failure | no re-run (the 4th item awaiting a decision in `06` §8: **no re-run**); a failure notifies the user |
+| result | `finishMacroRun({status:'done', verdict})`, the artifacts are written to disk by the platform (`~/reports/…`) |
 
-判据：e2e 两次 tick ⇒ **同一条会话**、两条 run；notes 跨 tick 可见。
+Criterion: an e2e with two ticks ⇒ **the same session**, two runs; notes stay visible across ticks.

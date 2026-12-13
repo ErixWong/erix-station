@@ -1,58 +1,60 @@
-# 08 · 值守与审查（框架定稿草稿）
+# 08 · Watch and Review (framework finalization draft)
 
-> 状态：**草稿，2026-11-15，待评审**。上游 [05](05-first-macros.md)（第一版宏）、
-> [06](06-execution-and-recovery.md)（回灌）、[07](07-surfaces-and-panel.md)（界面）。
-> 本文是这几轮讨论的收口：**一条链、一个判决者、一次回灌**。
-> 结论标注沿用【实测】/【推断】/【未验】。
+> **Language:** English · [简体中文](08-watch-and-review.zh.md)
+
+> Status: **draft, 2026-11-15, pending review**. Upstream: [05](05-first-macros.md) (the first version's macros),
+> [06](06-execution-and-recovery.md) (feeding results back), [07](07-surfaces-and-panel.md) (surfaces).
+> This document closes out those rounds of discussion: **one chain, one verdict-maker, one feed-back**.
+> The conclusion markers follow 【实测】 = [measured] / 【推断】 = [inference] / 【未验】 = [unverified].
 
 ---
 
-## 0. 一句话
+## 0. In one sentence
 
-> **会话停下 → 平台把事实摆到审查 agent 眼前（不下判决）→ agent 判 → 不过就一句话要求整改 →
-> 灌回原会话 → 再判一次 → 再不过转人工。**
+> **The session stops → the platform lays the facts out in front of the review agent (it passes no verdict) → the agent judges → if it does not pass, a single sentence demands rectification →
+> it is fed back into the original session → judged again → if it still does not pass, it goes to a human.**
 >
-> ⚠ 只有 `red` 走「整改 → 回灌」。`needs-human` 直接转人工，**不回灌**（§6.2）。
+> ⚠ Only `red` takes the "rectify → feed back" path. `needs-human` goes straight to a human, **it is not fed back** (§6.2).
 
-**M9 只有一个判决者。** 平台只**采集事实**、不替 agent 下结论；
-（范围仅限 M9：`02`/`05`/`06` 里其他宏的机械判据照旧，见 §1。）
+**M9 has exactly one verdict-maker.** The platform only **collects facts**; it never draws conclusions on the agent's behalf;
+(scope limited to M9: the mechanical criteria of the other macros in `02`/`05`/`06` stay as they are, see §1.)
 
-## 1. 为什么 M9 不设「机械判据层」（范围：只限 M9）
+## 1. Why M9 Has No "Mechanical-Criteria Layer" (scope: M9 only)
 
-> ⚠ **范围限定（2026-11-15 审计后修正）**：本节撤掉的是「**M9 旁边再放一个机械判决者**」，
-> **不是**「整个平台不要机械检查」。`02`/`05`/`06` 里的机械判据（M7 的产出非空、失败分诊表、
-> 变异测试）**保留**。机械检查在本框架里的角色是**可引用事实与硬前置**，不是最终判决。
+> ⚠ **Scope limitation (corrected after the 2026-11-15 audit)**: what this section removes is "**placing another mechanical verdict-maker next to M9**",
+> **not** "the whole platform does away with mechanical checks". The mechanical criteria in `02`/`05`/`06` (M7's non-empty output, the failure triage table,
+> mutation testing) **are kept**. In this framework the role of mechanical checks is **citable facts and hard preconditions**, not the final verdict.
 
-曾经设计过「判据层 ①：机械（`gitlight` reason 直接出整改话，零 token），M9 语义层只在它全绿时才跑」。
-**撤掉了**，三条理由：
+An earlier design had "criteria layer ①: mechanical (the `gitlight` reason emits the rectification wording directly, zero tokens), and the M9 semantic layer only runs when it is all green".
+**It was dropped**, for three reasons:
 
-1. **Goodhart**：`git commit` 一下灯就绿，哪怕内容是垃圾（「一个空 commit 也能让灯绿」是站内既有结论）。
-2. **两个判决者，用户永远信便宜的那个**：机械层零 token 秒级、语义层一个 run 分钟级 ⇒
-   机械层会**替代**语义层，不是漏斗。
-3. **它给的是确定性的假象**：**界面只有 4 种灯色**（`portal/src/gitlight.js:41`
-   `LIGHT_ORDER = ['red','yellow','grey','green']` —— 注意它是**聚合排序键**，不是封闭 enum
-   **【实测：代码行】**），而工作树的状态空间远大于四种。
-   `reason` 也不是封闭枚举 —— 它是「这次采样为什么是这个色」，多仓库/部分扫描下取值会继续增加
-   （`unreadable` / `busy` / `unchecked_partial` / `no_repo` / `covered_by_outer_repo` / …）
-   **【推断：按代码分支推断，未穷举】**。
-   **藏起来的不确定性比显式的不确定性更危险** —— 看到"灯绿了"就不再追问，而问题还在。
+1. **Goodhart**: a single `git commit` turns the light green even if the content is garbage ("even an empty commit can turn the light green" is an existing conclusion in this codebase).
+2. **With two verdict-makers, users always trust the cheaper one**: the mechanical layer costs zero tokens and answers in seconds; the semantic layer takes a full run and minutes ⇒
+   the mechanical layer would **replace** the semantic layer, not act as a funnel.
+3. **What it gives is an illusion of determinism**: **the UI has only 4 light colors** (`portal/src/gitlight.js:41`
+   `LIGHT_ORDER = ['red','yellow','grey','green']` — note this is an **aggregation sort key**, not a closed enum
+   **【实测：代码行】[measured: code line]**), while the working tree's state space is far larger than four states.
+   `reason` is not a closed enum either — it means "why this sample came out this color", and under multi-repo / partial scans its values keep growing
+   (`unreadable` / `busy` / `unchecked_partial` / `no_repo` / `covered_by_outer_repo` / …)
+   **【推断：按代码分支推断，未穷举】[inference: inferred from code branches, not exhaustive]**.
+   **Hidden uncertainty is more dangerous than explicit uncertainty** — you see "the light is green" and stop asking questions, while the problem remains.
 
-⇒ **机械证据 ≠ 机械判据**。平台必须把事实采集得**完整且不可回避**（agent 只读，看不到就是不知道），
-但**不许替 agent 下结论**。
+⇒ **mechanical evidence ≠ mechanical criteria**. The platform must collect facts **completely and unavoidably** (the agent only reads; if it cannot see a fact, it does not know it),
+but **it must not draw conclusions on the agent's behalf**.
 
-⚠ **反例要认**：有些机械检查确实比模型可靠（「某条测试退出码必须为 0」「某文件必须存在」）。
-它们的正确位置是**硬前置**，但**硬前置不是第二个判决者** —— 措辞要精确：
+⚠ **Counterexamples must be acknowledged**: some mechanical checks really are more reliable than the model ("a certain test's exit code must be 0", "a certain file must exist").
+Their correct place is **hard preconditions**, but **a hard precondition is not a second verdict-maker** — the wording must be precise:
 
-| 说法 | 成立吗 |
+| Wording | Does it hold |
 |---|---|
-| 硬前置失败 ⇒ 直接落 `verdict=red`、不进模型 | ✅ 成立，但它是**短路**（一个判决，不是两个） |
-| 硬前置与模型**并列**各自发布判决，再合并 | ❌ 不许，这才是「两个判决者」 |
+| Hard precondition fails ⇒ straight `verdict=red`, the model is never entered | ✅ holds, but it is a **short circuit** (one verdict, not two) |
+| The hard precondition and the model **stand side by side**, each publishing a verdict, then merged | ❌ not allowed — that is exactly "two verdict-makers" |
 
-⇒ 判据：**硬前置失败时模型根本不跑**（短路），所以全程只有一个判决被产生。
-`§6.1` 的「产生者」列要相应写清：`red` 可能由**模型**产生，也可能由**硬前置短路**产生，
-但**同一行记录里只有一个**。
+⇒ The criterion: **when a hard precondition fails, the model does not run at all** (short circuit), so only one verdict is ever produced end to end.
+`§6.1`'s "producer" column must say this accordingly: `red` may be produced by the **model** or by a **hard-precondition short circuit**,
+but **a single record row carries only one**.
 
-## 2. 概念图（五个东西的关系）
+## 2. Concept Map (how the five things relate)
 
 ```
 值守（= 一组 session-scope 订阅 + 一个 until）        ← 不是新概念，是一个组合
@@ -64,189 +66,189 @@
   └─ 定时任务    scheduled-task  任务型（M7）
 ```
 
-**「值守」不是新实体**：它就是「用户在会话右上角勾的那几个 + 一个到期时间」。
-勾了「完成审查」= 开了值守。
+**"Watch" — `值守` — is not a new entity**: it is exactly "the few boxes the user ticks at the top-right of the session + an expiry time".
+Ticking `完成审查` —— the zh UI label macro.kind.runReview at portal/frontend/src/i18n/locales/zh-CN.ts:2388, the run-review macro —— means watch is turned on.
 
-## 3. 事件
+## 3. Events
 
-| # | 事件 | 形状 | 何时触发 |
+| # | Event | Shape | When it triggers |
 |---|---|---|---|
-| **E1** | run 终态 | 边沿 | 终态写入后（`runs.status` + `termination.reason`） |
-| **E5** | 时钟 | 状态 | 评估循环每 60s 求值一次 |
-| E2 | 收工灯 | 状态 | **不再是一条宏**，降级为 §4 的事实之一 |
-| E3 / E4 | 端口对账 / 证书 | 状态 | 挂账 |
+| **E1** | run terminal state | edge | after the terminal state is written (`runs.status` + `termination.reason`) |
+| **E5** | clock | state | the evaluation loop evaluates it every 60s |
+| E2 | end-of-work light | state | **no longer a macro**, demoted to one of the facts in §4 |
+| E3 / E4 | port reconciliation / certificate | state | on the books, deferred |
 
-## 4. 事实采集（平台的责任，不下判决）
+## 4. Fact Collection (the platform's duty; it passes no verdict)
 
-审查启动前，平台把下面这些**摆进工作包**。缺任何一项，agent 就是"不知道"：
+Before a review starts, the platform **puts the following into the work package**. If any item is missing, the agent simply "does not know":
 
-| 事实 | 来源 |
+| Fact | Source |
 |---|---|
-| 原任务 | `messages` 首条 user |
-| 执行者最后的说法 | 最后一条 assistant |
-| `git status --porcelain -uall` | shell（平台侧） |
-| `git log --oneline -5` | 同上 |
-| HEAD / 是否 detached / 是否有远端 | 同上 |
-| `git diff --stat` | 同上 |
-| **原 run 跑过的验证命令与退出码** | 从 transcript 的 `tool_result` 提取 |
-| `termination.reason` / `error_code` / 轮数 / 用量 | `runs` |
+| the original task | the first `user` message in `messages` |
+| the executor's last word | the last assistant message |
+| `git status --porcelain -uall` | shell (platform side) |
+| `git log --oneline -5` | same as above |
+| HEAD / whether detached / whether a remote exists | same as above |
+| `git diff --stat` | same as above |
+| **the verification commands the original run ran, with exit codes** | extracted from the transcript's `tool_result` |
+| `termination.reason` / `error_code` / turn count / usage | `runs` |
 
-⚠ **第 7 行是硬要求**：审查者只读 ⇒ 它跑不了测试 ⇒ 「验证过没有」只能引用原 run 的记录。
-没有这一项，它只能猜。
+⚠ **Row 7 is a hard requirement**: the reviewer is read-only ⇒ it cannot run tests ⇒ "was anything verified" can only cite the original run's record.
+Without this item it can only guess.
 
-### 4.1 还要补三组事实（2026-11-15 审计后补）
+### 4.1 Three more groups of facts to add (added after the 2026-11-15 audit)
 
-**① 审查现场**（回答「审的是哪一份成果」）：审查读的是原会话的**活目录**（见 §5.1），
-没有「冻结副本」概念，所以只描述「审查开始时那一刻的活目录」。
+**① The review scene** (answers "which artifact is being reviewed"): the review reads the original session's **live directory** (see §5.1);
+there is no "frozen snapshot" concept, so we only describe "the live directory at the moment the review started".
 
-| 事实 | 为什么 |
+| Fact | Why |
 |---|---|
-| 审查开始时的 `HEAD`（sha / 分支 / detached） | 说清「审的是哪一刻的仓库状态」 |
-| `git status --porcelain -uall` + `git diff --stat` 摘要 | 工作树当时的改动面；`--stat` 只是统计，**不是可复核的变更清单** |
+| `HEAD` at review start (sha / branch / detached) | states clearly "the repository state of which moment is being reviewed" |
+| `git status --porcelain -uall` + a `git diff --stat` summary | the change surface of the working tree at that moment; `--stat` is only statistics, **not a re-verifiable change list** |
 
-**② 验证与审查的绑定**（回答「那些测试结果还算不算数」）：
+**② Binding verification to the review** (answers "do those test results still count"):
 
-| 事实 | 为什么 |
+| Fact | Why |
 |---|---|
-| 命令原文 + cwd + 退出码 + 结束时间 | 只有退出码不知道跑的是什么 |
-| 具名失败用例（若有） | 「失败 3 个」不如「`not ok 7 - 空态四种`」 |
+| the command verbatim + cwd + exit code + finish time | an exit code alone does not say what was run |
+| named failing cases (if any) | "3 failures" is worse than "`not ok 7 - four empty states`" |
 
-⇒ **只读审查不许声称「测试通过」**。它能说的是：「原 run 跑过这些命令，退出码 Y；
-本次审查未独立复验。」这是两件事，文档必须分开写。
+⇒ **A read-only review must not claim "tests passed"**. What it may say is: "the original run ran these commands, with exit code Y;
+this review did not independently re-verify." These are two things, and the document must keep them apart.
 
-**③ 过滤边界**（回答「审查看到的东西是不是完整的」）：
+**③ The filter boundary** (answers "is what the reviewer sees complete"):
 
-| 事实 | 为什么 |
+| Fact | Why |
 |---|---|
-| 排除了哪些 ignored 文件（清单） | 排除掉构建配置会让 agent 把不完整目录当完整 |
-| 密钥/环境文件如何脱敏 | `.env` 之类既不能给也不能静默丢弃，要记「已脱敏」 |
+| which ignored files were excluded (the list) | excluding build configuration makes the agent mistake an incomplete directory for a complete one |
+| how secrets/env files were redacted | things like `.env` can neither be handed over nor silently dropped; record "redacted" |
 
-⚠ 审计原话：「只读审查无需声称测试通过」—— 这一条比原来那句「验证过没有」准确，已采纳。
+⚠ The audit's own words: "a read-only review need not claim the tests passed" — this is more precise than the original "was anything verified", and has been adopted.
 
-## 5. 审查（唯一的判决者）
+## 5. Review (the only verdict-maker)
 
-| 项 | 做法 |
+| Item | Approach |
 |---|---|
-| 会话 | **新会话**（`trigger_kind='synthetic'`），同容器、**同 cwd（原会话的 `~/projects/<项目名>`）** |
-| 审查对象 | **活目录**（原会话的工作目录，不建快照）——理由见 §5.1 |
-| 只读 | jail root = 活目录、`writable: []`、**不给 `shell`**、**不给 note** |
-| 工具面 | 只有 `readFile` / `searchText` / `tree` |
-| 输出 | 见 §6 |
-| 清理 | 无（不建副本，审查结束没有要回收的东西） |
+| session | a **new session** (`trigger_kind='synthetic'`), same container, **same cwd (the original session's `~/projects/<project-name>`)** |
+| review target | the **live directory** (the original session's working directory, no snapshot is built) — see §5.1 for the reasons |
+| read-only | jail root = the live directory, `writable: []`, **no `shell` given**, **no note given** |
+| tool surface | only `readFile` / `searchText` / `tree` |
+| output | see §6 |
+| cleanup | none (no copy is made, so there is nothing to reclaim when the review ends) |
 
-### 5.1 为什么不做快照（直接读活目录）
+### 5.1 Why no snapshot (reading the live directory directly)
 
-M9 的审查 run 把 cwd 直接指向**原会话的工作目录**（DB 里存的 `~/projects/<项目名>`，
-每个普通 run 都在用这个路径），**不再**为审查单独 `git worktree add` 建冻结副本。
+The M9 review run points its cwd straight at **the original session's working directory** (the `~/projects/<project-name>` stored in the DB,
+the path every ordinary run already uses); it **no longer** does a separate `git worktree add` to build a frozen copy for the review.
 
-判据（口径，不是某次事故的过程）：
+The criteria (a standing position, not the narrative of some one incident):
 
-1. **前提不成立**：「必须 worktree」的唯一硬前提是「同一 cwd 同时有两个 run 在写」。
-   但真实工作流是「开一棵 worktree → 派一个 agent 干 → 干完再来审计」，这期间没人碰同一目录。
-   前提不成立，就没有「通过指哪一刻的工作树说不清」这个问题。
-2. **即便成立也不值这个价**：万一真出现两个 agent 同目录，后果只是「审查读到稍微新一点的
-   状态」——它仍在判断「这活干得好不好」，看到更新的代码不算错判。冻结只换来「稍旧一点的一致视图」，
-   换不来判决的正确性。
-3. **路径问题整个消失**：活目录走的是会话约定 `~/projects/<项目名>`（`validateRunCwd` 认它），
-   不引入「portal 建在别处、runner 看不见、跨容器路径翻译、孤儿清扫」这一整套零件。
-   快照要解决的一致性问题，代价是这些零件；读活目录根本不需要它们。
-4. **搬运是重资产、收益薄**：整树拷贝/worktree 的成本随项目规模与脏文件数增长，
-   还要四道门闸（超时/字节/文件数/磁盘），每多一道多一个失败原因；而这些只买到「稍旧的视图」。
+1. **The premise does not hold**: the only hard premise for "it must be a worktree" is "two runs writing the same cwd at the same time".
+   But the real workflow is "open a worktree → send an agent to do the work → audit it afterwards"; nobody touches the same directory in between.
+   If the premise does not hold, there is no "cannot say which moment's working tree is being pointed at" problem.
+2. **Even if it held, it would not be worth the price**: if two agents really did land in the same directory, the only consequence is
+   "the review reads a slightly newer state" — it is still judging "was this work done well", and seeing newer code is not a misverdict. Freezing only buys
+   "a slightly older consistent view"; it does not buy the correctness of the verdict.
+3. **The path problem disappears entirely**: the live directory follows the session convention `~/projects/<project-name>` (`validateRunCwd` accepts it, portal/src/sessions.js:106),
+   and none of this machinery is introduced: "portal builds it elsewhere, the runner cannot see it, cross-container path translation, orphan sweeping".
+   The consistency problem a snapshot would solve costs exactly that machinery; reading the live directory simply does not need it.
+4. **Copying is a heavy asset with thin returns**: whole-tree copy / worktree cost grows with project size and dirty-file count,
+   plus four gate limits (timeout / bytes / file count / disk), each extra one adding another failure reason; and all of it only buys "a slightly older view".
 
-⇒ **口径**：审查读**活目录**；一致性交给「审查开始时的 HEAD + git status 摘要」（§4.1）去描述，
-而不是靠一份冻结副本来保证。运维若要关掉审查，用 `reviewMode='disabled'`（不再写副本相关列）。
+⇒ **The standing position**: the review reads the **live directory**; consistency is handed to "HEAD at review start + a git status summary" (§4.1) to describe,
+rather than being guaranteed by a frozen copy. To turn the review off, ops uses `reviewMode='disabled'` (no copy-related columns are written anymore).
 
-### 5.2 为什么只读必须「不给 shell」
+### 5.2 Why read-only must mean "no shell given"
 
-`shell` 是 `bash -c <command>`，无命令白名单（`runner/lib/shell-tools.js:84-98,192`）**【实测】**。
-`cwd` 只是起点，`cd ~/projects/foo` 就逃出审查目录 ⇒ jail 管不到它。
+`shell` is `bash -c <command>` with no command allowlist (`runner/lib/shell-tools.js:84-98,192`) **【实测】[measured]**.
+`cwd` is only a starting point; `cd ~/projects/foo` escapes the review directory ⇒ the jail cannot govern it.
 
-⚠ 两道门都要关，且**装配点有两处**：`runner/worker.js:613-615`（registry）与 `:643`（`baseToolSchemas`）
-**【实测】**。只改一处等于没改。
+⚠ Both gates must be closed, and **there are two assembly points**: `runner/worker.js:613-615` (registry) and `:643` (`baseToolSchemas`)
+**【实测】[measured]**. Changing only one is the same as changing none.
 
-### 5.3 审查现场的生命周期（读活目录 ⇒ 没有建/清这一环）
+### 5.3 The lifecycle of the review scene (reading the live directory ⇒ no create/clean step)
 
-读活目录后**没有**「建快照 / 搬运 / 一致性校验 / 清 worktree / 孤儿清扫」这条流水线——
-审查 run 起在活目录上、结束就结束，平台侧不产生需要回收的副本。于是：
+After reading the live directory there is **no** pipeline of "build a snapshot / copy over / consistency check / remove the worktree / sweep orphans" —
+the review run starts on the live directory and ends when it ends; the platform side produces no copy that needs reclaiming. Therefore:
 
-- **没有搬运**：无 `worktree add` / `diff --binary` / `apply` / `rsync` ⇒ 也没有它们各自的失败原因。
-- **没有一致性校验**：不比对「搬运前后指纹」；审查读到的即审查开始时的活目录（前提见 §5.1 判据 1）。
-- **没有孤儿清扫**：`macro_runs.worktree_path` / `snapshot_id` 两列保留（历史数据），但**不再写入**、
-  也没有启动扫描去回收它们。
-- **失败出口收敛**：只剩「审查 run 超时 / LLM 失败 / 工作包构建失败 / 首行非法 / 回灸 409」（§5.4），
-  不再有快照那批 `worktree_add_failed` / `patch_apply_failed` / `disk_low` 等。
+- **No copying**: no `worktree add` / `diff --binary` / `apply` / `rsync` ⇒ and none of their respective failure reasons either.
+- **No consistency check**: no "fingerprint before vs after the copy" comparison; what the review reads is the live directory at review start (the premise is §5.1 criterion 1).
+- **No orphan sweeping**: the two columns `macro_runs.worktree_path` / `snapshot_id` are kept (historical data), but are **no longer written**,
+  and there is no startup scan to reclaim them.
+- **The failure exits converge**: only "review run timeout / LLM failure / work-package build failure / illegal first line / feed-back 409" remain (§5.4),
+  and the snapshot-era batch of `worktree_add_failed` / `patch_apply_failed` / `disk_low` etc. is gone.
 
-只读仍然由 jail + 「不给 shell」保证（§5.2）：审查 agent 只能读、不能改活目录，
-所以「读活目录」不会带来「审查把目录改了」的风险。
+Read-only is still guaranteed by the jail + "no shell given" (§5.2): the review agent can only read and cannot modify the live directory,
+so "reading the live directory" carries no risk of "the review changed the directory".
 
-### 5.4 五种失败出口（每种都要有持久状态）
+### 5.4 Five failure exits (each one needs persistent state)
 
-| 情况 | `state` | `verdict` | 谁被通知 | 回灌吗 |
+| Situation | `state` | `verdict` | Who is notified | Fed back? |
 |---|---|---|---|---|
-| 审查 run 超时（8 轮 / 240s 到点） | `failed` | `unclassified`（未判） | 用户 | ❌ |
-| LLM / API 失败 | `failed` | `unclassified` | 用户 | ❌ |
-| 工作包构建失败（§4.1 事实采集出错） | `failed` | `unclassified` | 用户 | ❌ |
-| 首行格式非法 | `done` | `unclassified` | 用户 + 管理员 | ❌（存原文供人看） |
-| 回灌 409 `run_in_progress` | `skipped` | **保留原判决** | **不通知**（人在场） | ❌，记 `deferred` |
+| review run timeout (8 turns / 240s up) | `failed` | `unclassified` (the zh UI label `未判`, macro.verdict.unclassified at zh-CN.ts:2370) | the user | ❌ |
+| LLM / API failure | `failed` | `unclassified` | the user | ❌ |
+| work-package build failure (the §4.1 fact collection errored out) | `failed` | `unclassified` | the user | ❌ |
+| the first line's format is illegal | `done` | `unclassified` | the user + admins | ❌ (the raw text is stored for humans to read) |
+| feed-back 409 `run_in_progress` | `skipped` | **the original verdict is kept** | **nobody is notified** (a human is present) | ❌, recorded as `deferred` |
 
-⚠ **前四种**（超时 / LLM 失败 / 构建失败 / 首行非法）都**不许伪装成 `red` 或 `needs-human`**
-—— 它们是「没判成」，不是「判成没过」，所以统一落 `unclassified`，界面显示「未判」。
+⚠ The **first four kinds** (timeout / LLM failure / build failure / illegal first line) must all **not masquerade as `red` or `needs-human`**
+— they are "not judged", not "judged and not passed", so they all land on `unclassified`, and the UI shows `未判` — that zh UI label reads, in English, "unjudged".
 
-⚠ **第五种（409）不是失败**：审查**已经判出来了**，只是**送不进去**。
-所以 `verdict` 保留原值、`state=skipped`、`skipped_reason=deferred`。
-把它也归到 `unclassified` 会抹掉一次成功的审查 —— 这是两件事，不能合并。
+⚠ **The fifth kind (409) is not a failure**: the review **has already reached its verdict**, it just **could not be delivered**.
+So `verdict` keeps its original value, `state=skipped`, `skipped_reason=deferred`.
+Folding it into `unclassified` would erase one successful review — these are two things and must not be merged.
 
-### 5.5 `until` 到期时的在途审查
+### 5.5 In-flight reviews when `until` expires
 
-`until` 到期 ⇒ `enabled=false`，但**不强杀已经启动的审查**：
+When `until` expires ⇒ `enabled=false`, but **reviews already started are not force-killed**:
 
-| 时刻 | 行为 |
+| Moment | Behavior |
 |---|---|
-| 到期前已启动的审查 | 允许在 8 轮 / 240s 预算内收尾，结果正常入流水 |
-| 到期后 | **禁止**由它再触发整改 run 或下一轮审查 |
-| 到期通知 | 与"最后一轮结果"分两条，文案要说清"这轮结果之后不会再审" |
-| 用户主动取消值守 | 与自然到期**分开处理**：可中止在途审查，并记 `cancelled_by_user` |
+| reviews started before expiry | allowed to finish within the 8-turn / 240s budget; the result enters the run ledger as usual |
+| after expiry | it is **forbidden** to trigger a rectification run or the next review round from it |
+| the expiry notification | split into two entries with the "last round's result"; the wording must make clear "after this round there will be no more reviews" |
+| the user actively cancels the watch | handled **separately** from natural expiry: an in-flight review may be aborted, recorded as `cancelled_by_user` |
 
-⚠ 没有这一格会出现：到期那一刻在跑的审查回来触发了一次整改，用户以为已经关了。
+⚠ Without this row you get: a review still running at the moment of expiry comes back and triggers one round of rectification, while the user thought everything was already off.
 
-⚠ **同 UID 不等于"文件系统给不了只读"**（我曾这么写，是错的）。准确说法：
-同 UID ⇒ **不能靠属主/传统权限做每会话区分**；只读靠「换根 + 空 writable + 无 shell」。
+⚠ **The same UID does not mean "the file system cannot provide read-only"** (I once wrote it that way; it was wrong). The precise statement:
+same UID ⇒ **per-session separation cannot be done via ownership / traditional permissions**; read-only is achieved by "swapping the root + empty writable + no shell".
 
-## 6. 判决的落库：第一行固定格式
+## 6. Storing the Verdict: the Fixed Format of the First Line
 
-回灌要一句话（自由文本），面板要能显示判决（四档）—— 两者用一个最小约定解决。
+The feed-back needs one sentence (free text), and the panel needs to display the verdict (four grades) — both are solved with one minimal contract.
 
-### 6.1 唯一映射表（全文以此为准）
+### 6.1 The single mapping table (everything in this document follows it)
 
-| 存储枚举（`macro_runs.verdict`） | 模型首行 | 界面词 | 谁产生 |
+| Stored enum (`macro_runs.verdict`) | The model's first line | UI wording | Who produces it |
 |---|---|---|---|
-| `pass` | `结论：通过` | 通过 | 模型 |
-| `red` | `结论：整改` | 整改 | 模型 |
-| `no-op-claim` | `结论：未证实有改动` | 未证实有改动 | 模型 |
-| `needs-human` | `结论：需人工` | 需人工 | 模型 |
-| `unclassified` | —— | 未判 | **平台**（未完成 / 超时 / 首行非法） |
+| `pass` | `结论：通过` | `通过` | the model |
+| `red` | `结论：整改` | `整改` | the model |
+| `no-op-claim` | `结论：未证实有改动` | `未证实有改动` | the model |
+| `needs-human` | `结论：需人工` | `需人工` | the model |
+| `unclassified` | —— | `未判` | **the platform** (incomplete / timeout / illegal first line) |
 
-⚠ **`未判` 是平台状态，不是第五种模型判决**，模型不许输出它。
-旧稿里的「未通过 / 未达成」已按本表全部替换为 `整改`，**不再作为独立存储或解析枚举**。
+⚠ **`未判` is a platform status, not a fifth model verdict**; the model must not output it.
+`未通过` / `未达成` from the old draft have been replaced everywhere by `整改` per this table, and are **no longer independent storage or parsing enums**.
 
-### 6.2 首行契约与 fail closed
+### 6.2 The first-line contract and fail closed
 
 ```
 结论：整改
 有 3 个未跟踪文件没纳入版本管理：a.js, b.ts, c.md
 ```
 
-- 平台只接受**首行完整匹配** `^结论：(通过|整改|未证实有改动|需人工)$`
-- **正文原样回灌**（前面加 `[系统]`），不引入 JSON、不要求 findings 数组
-- **非法输出一律 fail closed**：缺行 / 前置 BOM 或 Markdown / 大小写或空格变化 / 未知值 / 首行被截断
-  ⇒ 存原文、`verdict=unclassified`、界面显示「未判」、**不自动回灌**、转人工并发通知
-- 不许把正文里偶然出现的「结论：通过」当首行
+- The platform only accepts **a full match of the first line** against `^结论：(通过|整改|未证实有改动|需人工)$` — that is `VERDICT_LINE_RE` at portal/src/macro-review.js:32
+- **the body is fed back verbatim** (prefixed with `[系统]`); no JSON is introduced, no findings array is required
+- **illegal output always fails closed**: missing line / leading BOM or Markdown / case or whitespace changes / unknown values / a truncated first line
+  ⇒ store the raw text, `verdict=unclassified`, the UI shows `未判`, **no automatic feed-back**, hand it to a human and send a notification
+- an incidental `结论：通过` appearing inside the body must not be taken as the first line
 
-⚠ **`needs-human` 走人工出口**（通知人），不套用「整改回灌」这个动作 —— 它要求的是人看，不是 AI 再改。
+⚠ **`needs-human` takes the human exit** (it notifies a person); it does not reuse the `整改`-feed-back action — what it asks for is a human looking, not the AI editing again.
 
-⚠ 这是**有意的取舍**：代价是「整改到第几条了」机器不知道，进度只能靠人看。
+⚠ This is an **intentional trade-off**: the price is that no machine knows "which item of the rectification list is done", so progress can only be read by a human.
 
-## 7. 回灌（唯一的环）
+## 7. Feed-back (the only loop)
 
 ```js
 // ⚠ 只在 verdict === 'red' 时执行；needs-human 走人工通知，不走这里
@@ -257,16 +259,16 @@ postMessage({
 })
 ```
 
-| 约束 | 为什么 |
+| Constraint | Why |
 |---|---|
-| 幂等 `(assignment, anchor, 判据)` | 否则换个措辞就再灌一次，无限循环 |
-| `depth ≤ 1` | 两轮「AI 说成了 / AI 说没成」说明判据不清楚 |
-| `409 run_in_progress` ⇒ 记 `deferred`，**不重试** | 人已在场，机器人插话只会更乱 |
-| 正文必须以 `[系统]` 开头 | 模型读到的是一段 `role=user` 文本，它不知道这是系统说的 |
+| idempotence `(assignment, anchor, criterion)` | otherwise a rewording feeds back once more, looping forever |
+| `depth ≤ 1` | two rounds of "the AI says it worked / the AI says it did not" mean the criterion is unclear |
+| `409 run_in_progress` ⇒ record `deferred`, **do not retry** | a human is already present; a bot cutting in only makes it messier |
+| the body must start with `[系统]` | what the model reads is a piece of `role=user` text; it does not know this came from the system |
 
-## 8. 界面
+## 8. The UI
 
-### 8.1 会话右上角：值守（`session` scope）
+### 8.1 Top-right of the session: watch (`session` scope)
 
 ```
 ┌ 会话标题                        [⚙ 值守 ▾]  [⋯] ┐
@@ -280,7 +282,7 @@ postMessage({
 └───────────────────────────────────────────────┘
 ```
 
-### 8.2 界面右上角：我的模板（`user` scope，管理员代配）
+### 8.2 Top-right of the UI: my templates (`user` scope, configured by an admin on the user's behalf)
 
 ```
 ┌                                        [🔔] [模板 ▾] [头像] ┐
@@ -293,11 +295,11 @@ postMessage({
 └─────────────────────────────────────┘
 ```
 
-### 8.3 流水面板（点值守 → **覆盖式**右抽屉 480–520px）
+### 8.3 The run panel (click watch → an **overlay** right drawer, 480–520px)
 
-⚠ **覆盖，不是并排**。形态照 `DelegateChildDrawer.vue:217-225`
-（`fixed inset-0` + 右侧 `absolute inset-y-0 right-0`），消息流被遮罩、关闭后位置不变。
-理由见 [07](07-surfaces-and-panel.md) §11（站内没有「并排常驻面板」的范式）。
+⚠ **Overlay, not side by side**. The shape follows `DelegateChildDrawer.vue:217-225`
+(`fixed inset-0` + a right-side `absolute inset-y-0 right-0`; at the time of this re-check those classes sit at :272/:280): the message stream is masked, and its position is unchanged after closing.
+See [07](07-surfaces-and-panel.md) §11 for the reasons (there is no "persistent side-by-side panel" pattern in this codebase).
 
 ```
 ┌─ 消息流（被遮罩，关闭后位置不变）───────────────┐
@@ -316,9 +318,9 @@ postMessage({
 └────────────────────────────────────────────────┘
 ```
 
-判决显示词以 §6.1 的映射表为**唯一来源**（`通过` / `整改` / `未证实有改动` / `需人工` / `未判`）。
+The verdict display words follow the mapping table in §6.1 as their **single source**: `通过` / `整改` / `未证实有改动` / `需人工` / `未判` —— these are the zh UI labels the platform emits, keys verdict.pass / red / noop / human / unclassified in portal/frontend/src/i18n/locales/zh-CN.ts:2366-2370.
 
-### 8.4 用户回来看到什么
+### 8.4 What the user sees on returning
 
 ```
 值守已结束（11-16 09:00 到期）
@@ -331,24 +333,24 @@ postMessage({
 [看流水]  [再守一天]
 ```
 
-**到期必须通知**，否则用户以为还在守。
+**Expiry must be notified**, otherwise the user thinks the watch is still running.
 
-## 9. 分期：审查进第一版（M9）
+## 9. Phasing: the review enters the first version (M9)
 
-**这是本轮的决策**：审查不再是「后续候选」，进第一版，编号 **M9**。
-连带改动：`05-first-macros.md` 的目录从 3 条变 4 条；`07-surfaces-and-panel.md` 撤掉
-「`run-review` 是后续候选」的标注。
+**This is the decision of this round**: the review is no longer a "later candidate"; it enters the first version, numbered **M9**.
+The knock-on changes: the catalog in `05-first-macros.md` goes from 3 entries to 4; the "later candidate" annotation on `run-review` in `07-surfaces-and-panel.md` is removed.
 
-理由：整个框架的重心在审查上；「自动值守」这个产品价值离开审查就不成立。
+The reason: the centre of gravity of the whole framework is the review; the product value of "automatic watch" does not hold without the review.
 
-## 10. 数据形状（只写形状，不写 DDL）
 
-⚠ **本节是 [07](07-surfaces-and-panel.md) §6 形状的增量**，不是另一份定义。
-`status`（生命周期）/ `criterion`（判据）/ `skipped_reason` 的**完整取值以 `07` 为唯一来源**
-（含 `superseded` / `cancelled_by_user`），本节不重复列。
+## 10. Data Shape (shape only, no DDL)
 
-⚠ **2026-11-16 修正**：初稿把生命周期与判据合成一列 `state` 并放进幂等键 —— 那是错的
-（状态迁移会改变唯一键 ⇒ 幂等失效）。现已拆成 `status` + `criterion`，见 `07` §18。
+⚠ **This section is an increment on the shapes in [07](07-surfaces-and-panel.md) §6**, not another definition.
+The **complete value sets of `status` (the lifecycle) / `criterion` (the criterion) / `skipped_reason` have `07` as their single source**
+(including `superseded` / `cancelled_by_user`); this section does not list them again.
+
+⚠ **Correction 2026-11-16**: the first draft merged the lifecycle and the criterion into one column `state` and put it inside the idempotence key — that was wrong
+(state transitions would change the unique key ⇒ idempotence fails). It is now split into `status` + `criterion`, see `07` §18.
 
 ```
 macro_templates      同 07
@@ -362,44 +364,44 @@ macro_runs           07 的字段 + 下列 M9 专用列：
                        worktree_path · snapshot_id  历史遗留列（#690 起不再写入，审查读活目录）
 ```
 
-**幂等键只有一套**，见 `07` 的 `UNIQUE (assignment_id, anchor, criterion, bucket)`。
-M9 上：`criterion` ∈ `{mechanical, semantic}`、`bucket` = 触发它的 run id。
-**`status` 不进幂等键**（它会变）。**不并存两套约束。**
+**There is exactly one idempotence key**, see `UNIQUE (assignment_id, anchor, criterion, bucket)` in `07`.
+On M9: `criterion` ∈ `{mechanical, semantic}`, and `bucket` = the id of the run that triggered it.
+**`status` is not in the idempotence key** (it changes). **Two sets of constraints never coexist.**
 
-- `until` 到期 ⇒ `enabled=false` + 一条通知。默认**次日 09:00**（存 UTC，显示本地）。
+- `until` expiry ⇒ `enabled=false` + one notification. Default **09:00 the next day** (stored in UTC, displayed locally).
 
-## 11. 风险与防线
+## 11. Risks and Defences
 
-| 风险 | 防线 |
+| Risk | Defence |
 |---|---|
-| 回灌成环 | `depth ≤ 1` + 幂等键 |
-| 审查对象在变 | 读活目录时读到稍新的状态不算错判（§5.1 判据 2）；仍保留「同 cwd 有活跃 run 不启动」的 soft-guard |
-| 用户以为在守、其实没守 | 到期通知 + 面板「上次评估时刻」+ 管理台 `skipped_reason` |
-| 审查者改了用户代码 | jail + `writable: []` + 无 shell（审查只读，见 §5.2） |
-| 成本失控 | 值守有 `until`；单次预算 8 轮 / 240s；同 cwd 有活跃 run 不启动 |
+| the feed-back loops | `depth ≤ 1` + the idempotence key |
+| the review target keeps changing | while reading the live directory, reading a slightly newer state is not a misverdict (§5.1 criterion 2); the soft-guard "do not start while an active run sits on the same cwd" is kept |
+| the user thinks a watch is running when it is not | the expiry notification + the panel's "last evaluation moment" + the admin console's `skipped_reason` |
+| the reviewer changed the user's code | the jail + `writable: []` + no shell (the review is read-only, see §5.2) |
+| runaway cost | the watch has an `until`; one run's budget is 8 turns / 240s; do not start while an active run sits on the same cwd |
 
-### 11.1 「同 cwd 无活跃 run」必须是原子的
+### 11.1 "no active run on the same cwd" must be atomic
 
-⚠ **`capacity=2` 本身不是锁。** 先查"没有活跃 run"、再启动审查，两步之间另一个 run 可以起来。
+⚠ **`capacity=2` by itself is not a lock.** First checking "there is no active run", then starting the review: another run can start between the two steps.
 
-⇒ 判据落在**同一条 SQL 的条件插入/条件更新**里（或 `SELECT … FOR UPDATE` 锁住该 cwd 的登记行），
-不能写成"查一次、然后启动"。查失败/有活跃 run ⇒ 记 `skipped_reason=active_run_in_cwd` 并等下一个事件。
+⇒ The criterion must live in **a conditional insert / conditional update in one and the same SQL statement** (or a `SELECT … FOR UPDATE` that locks the registration row for that cwd);
+it must not be written as "query once, then start". A failed check / an active run ⇒ record `skipped_reason=active_run_in_cwd` and wait for the next event.
 
-⚠ **这把锁必须被所有会写同一 cwd 的 run 启动路径共用** —— 用户发消息、队列 drain、
-M7 定时任务、M9 审查，全部走同一个条件写入。只在 M9 这边加锁 = 没锁。
+⚠ **This lock must be shared by every run-start path that writes the same cwd** —— a user message, the queue drain,
+the M7 scheduled task, the M9 review: all go through the same conditional write. Adding the lock only on the M9 side = no lock at all.
 
-⚠ **人优先不靠 `capacity`**：容器 `capacity=2` 只说明能并行两个，不保证先后。
-人优先必须由**会话级互斥**（同会话单活跃 run）+ 排队规则落实。
+⚠ **Human priority does not rely on `capacity`**: the container's `capacity=2` only says two runs can go in parallel; it guarantees nothing about ordering.
+Human priority must be implemented by **session-level mutual exclusion** (one active run per session) plus queueing rules.
 
-**人优先**（`08` §11 那条）同理：用户发消息时若审查在排队 ⇒ 审查标 `superseded`，
-**不得回灌过期结论**，重新开始时针对新状态重审。
+**Human priority** (the `08` §11 item) follows the same logic: if the user sends a message while a review is queued ⇒ the review is marked `superseded`,
+**an outdated verdict must not be fed back**; on the next start it re-reviews against the new state.
 
-## 12. 待定
+## 12. Undecided
 
-1. 判据清单要不要写成声明式快照（现在靠 §4 的事实 + 原任务，没写成固定清单）。
-2. 同 cwd 多个会话是否共享一次审查（允许各挂各的 ⇒ 3 倍钱；共享 ⇒ 幂等键要含 cwd）。
-3. ~~审查期间用户发消息 ⇒ 人优先~~ → **已定**（§11.1：审查标 `superseded`，不回灌过期结论）。
-4. `until` 默认值是否允许「长期」。
-5. **呈现级别**：`surface` 由 `recipient` 推导（收件人含当前用户 ⇒ 前台可见；只给管理员 ⇒ 静默），
-   失败也按收件人分流。L1 回执落哪：独立 `notifications` 表（干净）vs 复用会话流（零新 UI 但污染对话）。
-6. UI 细节：i18n 键、窄屏规则、通知落点、面板分页筛选、宏会话在侧栏怎么显示、前端测试判据。
+1. Whether the criterion list should be written as a declarative snapshot (today it relies on the facts of §4 + the original task; it is not written as a fixed list).
+2. Whether several sessions on the same cwd share one review (letting each keep its own ⇒ 3× the money; sharing ⇒ the idempotence key must include the cwd).
+3. ~~the user sends a message while the review is running ⇒ human priority~~ → **decided** (§11.1: the review is marked `superseded`; an outdated verdict is not fed back).
+4. Whether the default of `until` may be "indefinitely".
+5. **Presentation level**: `surface` is derived from `recipient` (the recipients include the current user ⇒ visible in the foreground; admins only ⇒ silent),
+   and failures are routed by recipient too. Where the L1 receipt lands: a standalone `notifications` table (clean) vs reusing the session stream (zero new UI but it pollutes the conversation).
+6. UI details: i18n keys, narrow-screen rules, where notifications land, panel pagination and filters, how macro sessions show in the sidebar, front-end test criteria.

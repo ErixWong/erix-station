@@ -39,6 +39,13 @@ const WHITELIST = [
   'docs/api/portal.md',
   'docs/design/mcp-integration.md',
   'docs/design/coach.md',
+  'docs/design/event-platform/04-scenarios.md',
+  'docs/design/event-platform/05-first-macros.md',
+  'docs/design/event-platform/06-execution-and-recovery.md',
+  'docs/design/event-platform/07-surfaces-and-panel.md',
+  'docs/design/event-platform/08-watch-and-review.md',
+  'docs/design/event-platform/09-observability.md',
+  'docs/design/event-platform/10-implementation-contract.md',
   'docs/design/event-platform/01-decision-and-feasibility.md',
   'docs/design/event-platform/02-event-model-and-verdict.md',
   'docs/design/event-platform/03-macro-model-and-catalog.md',
@@ -175,6 +182,41 @@ const GREEN_FILES = {
     '# English\n\n> **Language:** English · [简体中文](coach.zh.md)\n\nBody.\n',
   'docs/design/coach.zh.md':
     '# 中文\n\n> **语言：** [English](coach.md) · 简体中文\n\n正文。\n',
+  // docs(261213-06)：docs/design/event-platform/04-scenarios.md 语言对——夹具跟着白名单走。
+  'docs/design/event-platform/04-scenarios.md':
+    '# English\n\n> **Language:** English · [简体中文](04-scenarios.zh.md)\n\nBody.\n',
+  'docs/design/event-platform/04-scenarios.zh.md':
+    '# 中文\n\n> **语言：** [English](04-scenarios.md) · 简体中文\n\n正文。\n',
+  // docs(261213-06)：docs/design/event-platform/05-first-macros.md 语言对——夹具跟着白名单走。
+  'docs/design/event-platform/05-first-macros.md':
+    '# English\n\n> **Language:** English · [简体中文](05-first-macros.zh.md)\n\nBody.\n',
+  'docs/design/event-platform/05-first-macros.zh.md':
+    '# 中文\n\n> **语言：** [English](05-first-macros.md) · 简体中文\n\n正文。\n',
+  // docs(261213-06)：docs/design/event-platform/06-execution-and-recovery.md 语言对——夹具跟着白名单走。
+  'docs/design/event-platform/06-execution-and-recovery.md':
+    '# English\n\n> **Language:** English · [简体中文](06-execution-and-recovery.zh.md)\n\nBody.\n',
+  'docs/design/event-platform/06-execution-and-recovery.zh.md':
+    '# 中文\n\n> **语言：** [English](06-execution-and-recovery.md) · 简体中文\n\n正文。\n',
+  // docs(261213-06)：docs/design/event-platform/07-surfaces-and-panel.md 语言对——夹具跟着白名单走。
+  'docs/design/event-platform/07-surfaces-and-panel.md':
+    '# English\n\n> **Language:** English · [简体中文](07-surfaces-and-panel.zh.md)\n\nBody.\n',
+  'docs/design/event-platform/07-surfaces-and-panel.zh.md':
+    '# 中文\n\n> **语言：** [English](07-surfaces-and-panel.md) · 简体中文\n\n正文。\n',
+  // docs(261213-06)：docs/design/event-platform/08-watch-and-review.md 语言对——夹具跟着白名单走。
+  'docs/design/event-platform/08-watch-and-review.md':
+    '# English\n\n> **Language:** English · [简体中文](08-watch-and-review.zh.md)\n\nBody.\n',
+  'docs/design/event-platform/08-watch-and-review.zh.md':
+    '# 中文\n\n> **语言：** [English](08-watch-and-review.md) · 简体中文\n\n正文。\n',
+  // docs(261213-06)：docs/design/event-platform/09-observability.md 语言对——夹具跟着白名单走。
+  'docs/design/event-platform/09-observability.md':
+    '# English\n\n> **Language:** English · [简体中文](09-observability.zh.md)\n\nBody.\n',
+  'docs/design/event-platform/09-observability.zh.md':
+    '# 中文\n\n> **语言：** [English](09-observability.md) · 简体中文\n\n正文。\n',
+  // docs(261213-06)：docs/design/event-platform/10-implementation-contract.md 语言对——夹具跟着白名单走。
+  'docs/design/event-platform/10-implementation-contract.md':
+    '# English\n\n> **Language:** English · [简体中文](10-implementation-contract.zh.md)\n\nBody.\n',
+  'docs/design/event-platform/10-implementation-contract.zh.md':
+    '# 中文\n\n> **语言：** [English](10-implementation-contract.md) · 简体中文\n\n正文。\n',
   // docs(261213-05)：docs/design/event-platform/03 语言对——夹具跟着白名单走。
   'docs/design/event-platform/03-macro-model-and-catalog.md':
     '# English\n\n> **Language:** English · [简体中文](03-macro-model-and-catalog.zh.md)\n\nBody.\n',
