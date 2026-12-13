@@ -180,39 +180,39 @@ Error codes: `validation_failed` / `capability_not_found`(404) / `capability_not
 
 ## 8. UI
 
-- **管理台**：新 tab `admin-market`（`AdminMarketView.vue`）：条目表（state/slug/版本/安装数/安全分）+
-  发布/编辑 modal（元数据 + 多文件选择，浏览器侧打包成 bundle）+ 发布/下线按钮 + 扫描结果展示。
-- **工作台**：新路由 `#/market`（`MarketView.vue`）+ 顶栏入口「市场」。卡片列表（name/summary/tags/
-  工具数/安全分/已装态）+ 详情抽屉（when_to_use、SKILL.md 正文、工具清单）+ 安装/卸载/启停按钮。
-- **i18n**：`zh`/`en` 两份同时加（`src/i18n/locales/*`），`localeParity.spec.ts` 会拦漏翻。
-- 文案口径：红/黄/绿不引入；「已安装但未启用」用中性灰字，不用告警色。
+- **Admin console**: new tab `admin-market` (`AdminMarketView.vue`): entry table (state/slug/version/install-count/security-score) +
+  publish/edit modal (metadata + multi-file selection, packaged into a bundle on the browser side) + publish/retire button + scan-result display.
+- **Workbench**: new route `#/market` (`MarketView.vue`) + top-bar entry 「市场」 ("Market"). Card list (name/summary/tags/
+  tool-count/security-score/installed-state) + detail drawer (when_to_use, SKILL.md body, tool listing) + install/uninstall/enable-disable buttons.
+- **i18n**: add both the `zh`/`en` copies at once (`src/i18n/locales/*`); `localeParity.spec.ts` blocks missed translations.
+- Wording policy: red/yellow/green are not introduced; the 「已安装但未启用」 ("installed but not enabled") state uses neutral gray text, not a warning color.
 
-## 9. 不做清单（P0 明确不做，别再顺手加）
+## 9. Explicitly not done (P0 will not do these — don't add them back on the side)
 
-- ~~**MCP 消费者**：runner 侧 MCP 客户端 / 单 `mcp` 网关工具 / `~/.erix/mcp.json` 生成~~ ⇒ **已交付**
-  （#946 阶段 2a–3d，见 [`mcp-integration.md`](mcp-integration.md)）。留在这里只作历史：P0 当时只留 `kind`
-  列、`kind='mcp'` 一律 409。
-- zip/tar 上传、git URL 源、npm 源。
-- 版本回滚 UI（DB 已按版本存，但页面只给「重装当前版本」）。
-- 子进程隔离（技能仍是 in-process dynamic import，ADR-008）。
-- 按 FDE 的可见性/分配（全员可见）。
-- 任何对平台技能快照的手工对账（快照由市场装卸时按全量技能集重建，非增量 reconciler）。
-- 工具预算的**自动**缩容（只做安装期拒绝，不做事后裁剪）。
+- ~~**MCP consumer**: runner-side MCP client / a single `mcp` gateway tool / generating `~/.erix/mcp.json`~~ ⇒ **shipped**
+  (#946 phases 2a–3d, see [`mcp-integration.md`](mcp-integration.md)). Kept here only as history: P0 at the time kept only the `kind`
+  column, and `kind='mcp'` was always 409.
+- zip/tar upload, git URL source, npm source.
+- Version-rollback UI (the DB already stores by version, but the page only offers "reinstall the current version").
+- Subprocess isolation (skills are still in-process dynamic import, ADR-008).
+- Per-FDE visibility/assignment (visible to everyone).
+- Any manual reconciliation of the platform skill snapshot (the snapshot is rebuilt from the full skill set on market install/uninstall, not an incremental reconciler).
+- **Automatic** shrinkage of the tool budget (only install-time rejection, no after-the-fact trimming).
 
-## 10. 验收判据（P0 完成 = 全部成立）
+## 10. Acceptance criteria (P0 done = all of these hold)
 
-单测：
-- `portal/test/market.test.js`：bundle 校验 9 条负例（zip-slip/绝对路径/超大/无 skill.mjs/id≠slug/
-  tools 超限/description 过短/空 bundle/非 utf8）、安装幂等、卸载幂等、预算闸、`kind='mcp'` 拒绝、
-  扫描打分、卸载只删 slug 目录。
-- `portal/test/materializer.test.js`：`capabilities.json` 形状 + 逐字节确定 + 秘密扫描。
-- `runner/test/capability-index.test.js`：渲染逐字节确定 / 空输入空串 / 超限截断 / 坏 JSON 降级。
-- `runner/test/skills-channel.test.js`：新增「`excludeSkillIds` 接线后禁用技能工具不在面」用例。
-- 前端：`AdminMarketView.spec.ts` / `MarketView.spec.ts`（**不用 `w.emitted()`**，断言 DOM 与请求桩）。
+Unit tests:
+- `portal/test/market.test.js`: 9 bundle-validation negative cases (zip-slip/absolute path/oversize/no skill.mjs/id≠slug/
+  tools over limit/description too short/empty bundle/not utf8), install idempotency, uninstall idempotency, budget gate, rejecting `kind='mcp'`,
+  scan scoring, uninstall deletes only the slug directory.
+- `portal/test/materializer.test.js`: `capabilities.json` shape + byte-determinism + secret scan.
+- `runner/test/capability-index.test.js`: rendering byte-deterministic / empty input empty string / over-limit truncation / bad-JSON degradation.
+- `runner/test/skills-channel.test.js`: add a case "after `excludeSkillIds` is wired, a disabled skill's tool is not in the surface".
+- Frontend: `AdminMarketView.spec.ts` / `MarketView.spec.ts` (**do not use `w.emitted()`**; assert the DOM and request stubs).
 
-真机 e2e（主 agent 亲自跑）：
-1. admin 发布一个探针技能（`echo_probe` 工具返回固定 marker）→ 状态 published；
-2. `alice` 在 `#/market` 安装并启用 → 宿主 `users/alice/home/.erix/skills/<slug>/skill.mjs` 存在且属主 1000:1000；
-3. 工作台新建会话，让它「调用 echo_probe」→ transcript 里出现工具调用 + marker 回显（证明 L1+L2+L3）；
-4. 页面上禁用 → 新 run 里该工具不可用（模型报 Unknown tool 或工具面不含它）；
-5. 卸载 → 目录消失，DB 行消失。
+Real-machine e2e (the main agent runs it personally):
+1. admin publishes a probe skill (the `echo_probe` tool returns a fixed marker) → state published;
+2. `alice` installs and enables it at `#/market` → the host `users/alice/home/.erix/skills/<slug>/skill.mjs` exists and is owned by 1000:1000;
+3. create a new session in the workbench and have it "call echo_probe" → the transcript shows the tool call + the marker echoed (proving L1+L2+L3);
+4. disable it on the page → in a new run the tool is unavailable (the model reports Unknown tool or the tool surface does not include it);
+5. uninstall → the directory is gone, the DB row is gone.
