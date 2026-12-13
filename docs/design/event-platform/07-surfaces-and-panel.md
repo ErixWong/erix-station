@@ -226,40 +226,40 @@ otherwise it is the unbounded variant of that `deferred` in [11](06-execution-an
 
 ---
 
-## 5. 可见面（不能省）
+## 5. The visible surface (not optional)
 
-「后台跑」的反面是「用户看不见它在跑」。没有可见面，「跑了但没触发」和「根本没跑」长得一模一样
-—— 站内 #331 死光纤、#371 事件承接面都是这个死法。
+The opposite of "running in the background" is "the user cannot see it running". Without a visible surface, "it ran but never triggered" and "it never ran at all" look exactly alike
+—— in-site #331 dead fibre and #371 event receiving surface both died that way.
 
-### 5.1 会话头部：已启用 N 个
+### 5.1 Session header: N enabled
 
-一行 chip：`⚙ 2 个模板`。点开是列表 + 每个的「上次触发时间 / 上次判决 / 下次预计」。
+One chip line: `⚙ 2 templates`. Opening it gives a list plus, for each, "last triggered at / last verdict / next expected".
 
-### 5.2 每次触发：消息流里一条分隔条
+### 5.2 Every trigger: one separator bar in the message stream
 
 ```
 ──────── 宏：完成审查 · 整改（3 条未竟事宜）→ 已回灌 ────────
 ```
 
-- 复用现有 `.roundsep` 分隔条（[#236]），不新增 UI 结构
-- 判决用词以 [08](08-watch-and-review.md) §6.1 的映射表为**唯一来源**：
-  `通过` / `整改` / `未证实有改动` / `需人工` / `未判`（平台状态）。
-  旧稿里的「未通过」「未达成」已全部替换；若在别处见到，按本表纠正。
-- 点开能看到证据（审查报告、finding 列表）
+- reuses the existing `.roundsep` separator bar ([#236]), no new UI structure is added
+- the verdict wording treats the mapping table in [08](08-watch-and-review.md) §6.1 as its **single source**:
+  `通过` / `整改` / `未证实有改动` / `需人工` / `未判` (platform status) —— these five zh UI labels are what the platform emits: keys verdict.pass / red / noop / human / unclassified in portal/frontend/src/i18n/locales/zh-CN.ts:2366-2370.
+  "not passed" and "not achieved" from the old draft have been replaced everywhere; if you see them elsewhere, correct them to this table.
+- opening it shows the evidence (the review report, the finding list)
 
-### 5.3 「为什么没触发」
+### 5.3 "Why did it not trigger"
 
-模板卡片上必须能回答这四问：
+The template card must be able to answer these four questions:
 
-| 问题 | 数据 |
+| Question | Data |
 |---|---|
-| 它看过吗 | `last_evaluated_at` |
-| 谓词命中了吗 | `last_state` |
-| 命中了为什么没动 | `skipped_reason`（预算 / 静默时段 / 人在场 / `deferred` 超时） |
-| 动了结果如何 | `last_verdict` + 链接 |
+| did it look | `last_evaluated_at` |
+| did the predicate hit | `last_state` |
+| it hit, why nothing happened | `skipped_reason` (budget / quiet period / human present / `deferred` timeout) |
+| it acted, what came of it | `last_verdict` + link |
 
-⚠ **`skipped_reason` 是这一格的全部价值**。站内反复出现的「配置了但没有消费者」
-在界面上表现为「开关是开的、什么都没发生」—— 只有 `skipped_reason` 能把它们分开。
+⚠ **`skipped_reason` is the whole value of this cell**. The recurring in-site case "configured but no consumer"
+shows up in the UI as "the switch is on and nothing happened" —— only `skipped_reason` can tell them apart.
 
 ---
 
