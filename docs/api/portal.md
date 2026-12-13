@@ -5519,22 +5519,22 @@ The platform channel is **entirely outbound** (H-B D-5, issue #5): portal **does
 
 ---
 
-## 7. ⚠️ 待决策者确认汇总（本文出现的全部标注）
+## 7. ⚠️ Awaiting the decision-maker's confirmation, aggregated (every annotation appearing in this document)
 
-| # | 事项 | 当前倾向（principles §4） | 影响 |
+| # | Item | Current lean (principles §4) | Impact |
 |---|---|---|---|
-| 1 | ~~Q7 portal 技术栈~~ ✅ 已定稿：(a) 零依赖 `node:http` + 原生前端（principles §4；WP1 落地） | — | 仅实现注记，**契约形状无关** |
-| 2 | `BASE_DOMAIN`（影响示例 URL 与 cookie 生效 host；**#57 定稿：语义为伞域 `fde.<可注册域>`，现取 `fde.erix.vip`；代码默认兜底 `localhost`（本地起服，不套伞域前缀）**） | env §1 | §0 / §2.5 / fde-platform §8.5 |
-| 3 | P1 认证 = 本地账号 + 强制 TOTP（OIDC 延后 P2；**现状**：未注册 TOTP 的账号口令直通，见 §2.1） | env §4 / Q3 倾向 (a) | §2.1 |
-| 4 | Q5 端口分级 | **已决**（迁移 `0018` 加第三值 `fde`，FDE 主机级号池已上线；`project` 仅存量） | §4.7（历史）、§4.7a（现役，恒 `fde`） |
-| 5 | 任务下发 push→pull 演进 | **拉模型为终态**；push 仅作 P2 优化后置（⚠️ 待决策者确认，不作默认契约） | §6.3（`container_unreachable` 出现条件） |
-| 6 | `run.cost` 记账口径 | 依赖 Q1/Q4 | §4.1（P1 可为 `null`） |
-| 7 | 预览 ticket TTL 秒数 | **60s** | §2.8 |
-| 8 | 预览会话（服务端 grant）TTL（是否滚动续期） | **15min，滚动**（#997：滚动只在服务端 `expires_at`，cookie 不带 `Max-Age`） | §2.7 / §2.8 |
-| 9 | 开发期 cookie 切换方式 | `COOKIE_PROFILE=prod\|dev-http` | §2.5（已落地 env §10） |
-| 10 | argon2id 参数 / 口令长度下限 | `m=19MiB,t=2,p=1` / 长度 ≥ 12 | §2.9.4 |
-| 11 | 本地 admin 数量上限 | 1~2（或收紧为 1） | §2.9.1 |
-| 12 | #234 跨站写请求防线的两个口径（**已定稿**，工单 `feat-261013-01`，口径修正见同分支返修）：① **只比 authority 不比 scheme**（http/https 混合部署期不得误杀，scheme 只用于默认端口归一化）；② **预览 host 的页面里调 portal API 会被拒**（返修后本条才真的成立：预览 host 与 portal 同注册域 ⇒ SFS 是 `same-site`，而 `same-site` **不直接放行**、落到 Origin 比对后拒；旧实现下它会在判据 b 被放行，第 ② 条名存实亡。口径：预览应用本来就不该调 portal API，#212/#263 下读路径早已断，故不是回归）——第 ② 条是**对外可见的语义变化**，已部署的预览应用如有旧调用需告知 | §1.2 / §2.5 / §2.11 |
+| 1 | ~~Q7 portal tech stack~~ ✅ settled: (a) zero-dependency `node:http` + a native frontend (principles §4; landed in WP1) | — | implementation notes only, **irrelevant to any contract shape** |
+| 2 | `BASE_DOMAIN` (affects the example URLs and the host the cookie is valid on; **#57 settled: the semantics are the umbrella domain `fde.<registerable domain>`, currently taken as `fde.erix.vip`; the code's default fallback is `localhost` (starting the server locally, no umbrella-domain prefix)**) | env §1 | §0 / §2.5 / fde-platform §8.5 |
+| 3 | P1 authentication = local accounts + mandatory TOTP (OIDC deferred to P2; **current state**: accounts with no registered TOTP pass straight through on the passphrase, see §2.1) | env §4 / Q3 lean (a) | §2.1 |
+| 4 | Q5 port tiering | **decided** (migration `0018` adds a third value `fde`, the FDE host-level number pool is live; `project` only for existing stock) | §4.7 (historical), §4.7a (in service, always `fde`) |
+| 5 | task dispatch push→pull evolution | **the pull model is the final state**; push is only deferred as a P2 optimisation (⚠️ awaiting the decision-maker's confirmation, not made the default contract) | §6.3 (the conditions under which `container_unreachable` appears) |
+| 6 | the accounting basis of `run.cost` | depends on Q1/Q4 | §4.1 (P1 may be `null`) |
+| 7 | the TTL in seconds of the preview ticket | **60s** | §2.8 |
+| 8 | the TTL of the preview session (server-side grant) (does it renew while rolling) | **15min, rolling** (#997: the rolling happens only on the server-side `expires_at`, the cookie carries no `Max-Age`) | §2.7 / §2.8 |
+| 9 | how the cookie is switched during development | `COOKIE_PROFILE=prod\|dev-http` | §2.5 (already landed in env §10) |
+| 10 | argon2id parameters / passphrase length floor | `m=19MiB,t=2,p=1` / length ≥ 12 | §2.9.4 |
+| 11 | upper bound on the number of local admins | 1~2 (or tightened to 1) | §2.9.1 |
+| 12 | the two criteria of the #234 cross-site write-request defence line (**settled**, work order `feat-261013-01`, the criterion correction is in the rework on that same branch): ① **compare only the authority, not the scheme** (during a mixed http/https deployment nothing may be killed by mistake, the scheme is only used for default-port normalisation); ② **calling the portal API from a page on the preview host is rejected** (only after the rework does this item really hold: the preview host and the portal share one registration domain ⇒ SFS is `same-site`, and `same-site` is **not passed straight through**, it falls to the Origin comparison and is rejected; under the old implementation it would have been passed by criterion b, so item ② existed in name only. The criterion: the preview application should never have called the portal API, and under #212/#263 the read path was already cut, so this is not a regression)——item ② is **a change visible from the outside**, so deployed preview applications that still make the old calls must be told | §1.2 / §2.5 / §2.11 |
 
 ---
 
