@@ -889,24 +889,17 @@ P1 delivery complete = all of the following hold simultaneously (for the histori
 
 ---
 
-## 6. ⚠️ 待决策者确认 + 转派同步点
+## 6. ⚠️ Pending decision-maker confirmation
 
-### 6.1 本文待决策者确认（按文档当前倾向写，未新造数值）
+### 6.1 Items in this doc pending decision-maker confirmation (written per the doc's current intent, no new values invented)
 
-| # | 事项 | 当前倾向（引用） | 影响 |
+| # | Item | Current intent (quoted) | Impact |
 |---|---|---|---|
-| 1 | P1 是否含预览/真实 LLM | 不含预览/真实 LLM；对话验收走 mock 网关（deploy §7.3） | §4.1 分支 |
-| 2 | preview ticket TTL / 预览会话（服务端 grant）TTL | 60s / 15min（`expires_at` 闲置滚动；#997 起 cookie 不带 `Max-Age`）（portal §2.8 ⚠️） | §3.2 B、§5-5 |
-| 3 | 租约/心跳/事件批量/背压/spool 配额/capacity | 90s/15s/250ms·2KB/10000·4MB/256MB·1GB/4（env §11.1 + runner §15 ⚠️） | §3.4 R7/R8 |
-| 4 | materializer outbox 复用 `route_outbox` 还是新增表 | ✅ 已定稿：新增 `materialize_outbox` + `materialize_revisions`（A7，不复用 `route_outbox`，schema.sql §9 / model §1.22） | §3.3 物化测试的 outbox 落点 |
-| 5 | argon2id 参数 / 口令长度 / TOTP 强制 | `m=19MiB,t=2,p=1` / ≥12 / 强制（portal §2.9.4 ⚠️） | §3.2 A |
-
-### 6.2 转派同步点（已销账）
-
-| # | 目标文档 | 需同步点 | 状态 |
-|---|---|---|---|
-| S2 | `data/model.md` §2.2 | `allocated→active` 触发条件定案为「首次 forward-auth 放行」（规格 §8.6；deploy §9.2 S2 已标记） | ✅ 已同步（model.md §2.2 已定稿并注明） |
-| S3 | `data/schema.sql` | `schema_migrations` 表（deploy §3.1）+ `users.fde_name` CHECK（规格 §8.5） | ✅ 已同步（schema.sql §10 + §2 CHECK 均已落） |
+| 1 | whether P1 includes preview/real LLM | excludes preview/real LLM; the conversation acceptance uses a mock gateway (deploy §7.3) | §4.1 branch |
+| 2 | preview ticket TTL / preview-session (server-side grant) TTL | 60s / 15min (`expires_at` idle-rolling; since #997 the cookie carries no `Max-Age`) (portal §2.8 ⚠️) | §3.2 B, §5-5 |
+| 3 | lease / heartbeat / event batching / backpressure / spool quota / capacity | 90s/15s/250ms·2KB/10000·4MB/256MB·1GB/4 (env §11.1 + runner §15 ⚠️) | §3.4 R7/R8 |
+| 4 | whether the materializer outbox reuses `route_outbox` or adds a new table | ✅ finalized: add `materialize_outbox` + `materialize_revisions` (A7, does not reuse `route_outbox`, schema.sql §9 / model §1.22) | landing point of §3.3 materialization tests' outbox |
+| 5 | argon2id parameters / password length / TOTP enforcement | `m=19MiB,t=2,p=1` / ≥12 / enforced (portal §2.9.4 ⚠️) | §3.2 A |
 
 ---
 
