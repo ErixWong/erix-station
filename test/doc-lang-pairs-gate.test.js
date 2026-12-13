@@ -23,6 +23,8 @@ const WHITELIST = [
   'docs/design/principles.md',
   'docs/ops/ci-release.md',
   'docs/ops/ledger-brick-inspection.md',
+  'docs/ops/db-idle-load.md',
+  'docs/ops/system-metrics.md',
   'docs/env.md',
   'docs/data/model.md',
   'docs/design/runner-integration.md',
@@ -91,6 +93,16 @@ const GREEN_FILES = {
     '# English\n\n> **Language:** English · [简体中文](ledger-brick-inspection.zh.md)\n\nBody.\n',
   'docs/ops/ledger-brick-inspection.zh.md':
     '# 中文\n\n> **语言：** [English](ledger-brick-inspection.md) · 简体中文\n\n正文。\n',
+  // docs(261214-03)：docs/ops/db-idle-load.md 语言对——夹具跟着白名单走。
+  'docs/ops/db-idle-load.md':
+    '# English\n\n> **Language:** English · [简体中文](db-idle-load.zh.md)\n\nBody.\n',
+  'docs/ops/db-idle-load.zh.md':
+    '# 中文\n\n> **语言：** [English](db-idle-load.md) · 简体中文\n\n正文。\n',
+  // docs(261214-03)：docs/ops/system-metrics.md 语言对——夹具跟着白名单走。
+  'docs/ops/system-metrics.md':
+    '# English\n\n> **Language:** English · [简体中文](system-metrics.zh.md)\n\nBody.\n',
+  'docs/ops/system-metrics.zh.md':
+    '# 中文\n\n> **语言：** [English](system-metrics.md) · 简体中文\n\n正文。\n',
   // T2-片E-1：docs/env.md 语言对——夹具跟着白名单走。
   'docs/env.md':
     '# English\n\n> **Language:** English · [简体中文](env.zh.md)\n\nBody.\n',
