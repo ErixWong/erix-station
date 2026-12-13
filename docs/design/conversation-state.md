@@ -152,58 +152,58 @@ The projection attribution of user messages must also be deterministic: `<sessio
 - **The write side (contract ①) implementation division of labor has switched to the engine API** (erix-agent 0.15.0 `appendUserTurn`, closes the loop on upstream #97): the pre-write inside the POST transaction is undertaken by the engine for round derivation, dedupKey generation, record form and idempotence discriminator; station only provides a minimal store adapter `portal/src/transcript-store.js` (`load`/`appendRound` reuse the caller's transaction client, the DB column form is column-by-column equivalent to the original hand-rolling era, the "write transcript first, then enqueue" order unchanged). The idempotence main discriminator switched from the DB `ON CONFLICT` to the engine's dedupKey-based load discriminator (sequential replay); `ON CONFLICT` is kept as the last concurrency defense (concurrency on the same key is serialized by the session `FOR UPDATE`, satisfying the engine's precondition of "initiated within the receiving transaction"). **Since 0.17.0 the pre-write goes through a point-query fast path** (the store implements `loadByDedupKey`/`loadMaxRound` in pairs, upstream #157 / station #193): inside the transaction there is no longer a full load — first a point-query by dedupKey, a hit returns the existing record immediately; only on a miss does it take `MAX(round)` to derive the round and then `appendRound`, so the cost no longer grows with the number of session rows.
 - Relationship with upstream ADR-018/0.12–0.14 contract: this contract only concerns the **read/display side**; the write-side multi-turn pattern where portal first commits the session transcript and worker then resumes is in upstream issue #135 (this contract's ① is precisely the convergence of its implementation in station, taken over by `appendUserTurn` since 0.15.0).
 
-### 逐行投影的载体口径与 #339 定性更正（issue #339，2026-10-22，零产品代码）
+### The carrier stance for per-row projection and the #339 characterization correction (issue #339, 2026-10-22, zero product code)
 
-**为什么这里要写一节**：0.23 之后「一轮 = 多行」——载体行 `<key>:engine:round:<n>`（正文已搬进
-`:msg:` 行、`messages` 为空）+ 正文行 `<key>:msg:<n>:<seq>`，崩溃恢复还会多写一行
-`<key>:engine:round:<n>:resume`。而本站 `projectSessionMessages` 是**逐行**喂官方投影的
-（`projectTranscriptForDisplay([record])` 一次一行，因为要把每个 turn 对应回它的 DB 行做 run 归属与键名分段）。
-逐行投影必须先回答一个上游没回答的问题：**这一轮的正文挂在哪个候选行上？** 这就是「载体」口径。
+**Why a section is needed here**: since 0.23 "one turn = multiple rows" — a carrier row `<key>:engine:round:<n>` (whose body has been moved into
+`:msg:` rows, `messages` empty) + body rows `<key>:msg:<n>:<seq>`, and crash recovery also writes an extra row
+`<key>:engine:round:<n>:resume`. And this station's `projectSessionMessages` feeds the official projection **row by row**
+(`projectTranscriptForDisplay([record])` one row at a time, because each turn must be mapped back to its DB row for run attribution and key-name segmentation).
+Per-row projection must first answer a question upstream never answered: **which candidate row does this turn's body hang on?** That is the "carrier" stance.
 
-**载体怎么取**（唯一落点 `portal/src/transcript-fold.js#isRoundCarrier` + `planFold`）：
+**How the carrier is picked** (the single landing point `portal/src/transcript-fold.js#isRoundCarrier` + `planFold`):
 
-- **候选** = key 以 `:round:<n>` 或 `:round:<n>:resume` 结尾的**非消息行**（`<key>:engine:round:<n>`、
-  `<key>:round:<n>`、`<key>:engine:round:<n>:resume`；谓词与上游 `store/message-rows.js` 同构）。
-- **每轮取行序第一个候选**（`group.carrier === -1` 守卫）；其余候选行**原样保留**（不被吞并、不改写）。
-- **行序** = 生产 SELECT 的 `ORDER BY round ASC, append_seq ASC`（与 `docs/api/portal.md` §9.8b S1 同一口径）；
-  `projectSessionMessages` 内部再用 `compareTranscriptRows`（`round` → `created_at`）**稳定**重排，两者一致时
-  「第一个」就是 `append_seq` 序的第一个。⚠ **已知边界（实测）**：`created_at` 与 `append_seq` 相反（时钟回拨）时
-  载体跟着 `created_at` 走——二级键是 `created_at`，`append_seq` **不参与**排序。两种序都已钉在
-  `portal/test/session-view-resume-carrier.test.js`。⚠ 另：`foldTranscriptRows` / `foldLedgerRecords`
-  **自己不排序**（排序是调用方的责任，与上游同形），所以「第一个载体」的口径只在**调用方排完序**之后成立。
-- **这是本站为「逐行投影」引入的选择，不是上游口径**：上游 `foldLedgerMessages` / `foldMessageRows`
-  **根本不认载体**——只按 `seq` 把消息拼回轮行，`round` 是分组键，没有「选哪个轮行」这一步。
-  所以「取第一个载体」不能当引擎读路径的既有语义去引用。
-- **下一片（引擎读路径折叠）会成为 `transcript-fold.js` 的第二个消费者** ⇒ 它必须复用同一份 `planFold`
-  （`foldTranscriptRows` 把 `recordOf` 注入化就是为了这个），**不许各写一份载体规则**。
+- **Candidate** = a **non-message row** whose key ends with `:round:<n>` or `:round:<n>:resume` (`<key>:engine:round:<n>`,
+  `<key>:round:<n>`, `<key>:engine:round:<n>:resume`; the predicate is isomorphic to upstream `store/message-rows.js`).
+- **Each turn takes the first candidate in row order** (the `group.carrier === -1` guard); the remaining candidate rows are **kept as-is** (neither merged away nor rewritten).
+- **Row order** = the production SELECT's `ORDER BY round ASC, append_seq ASC` (the same stance as `docs/api/portal.md` §9.8b S1);
+  inside, `projectSessionMessages` further **stably** re-sorts with `compareTranscriptRows` (`round` → `created_at`); when the two agree,
+  "the first one" is the first in `append_seq` order. ⚠ **known boundary ([measured])**: when `created_at` and `append_seq` disagree (clock rollback)
+  the carrier follows `created_at` — the secondary key is `created_at`, and `append_seq` **does not participate** in sorting. Both orders are already pinned in
+  `portal/test/session-view-resume-carrier.test.js`. ⚠ Also: `foldTranscriptRows` / `foldLedgerRecords`
+  **do not sort themselves** (sorting is the caller's responsibility, isomorphic to upstream), so the "first carrier" stance holds only **after the caller has sorted**.
+- **This is a choice this station introduced for "per-row projection", not the upstream stance**: upstream `foldLedgerMessages` / `foldMessageRows`
+  **do not recognize a carrier at all** — they only stitch messages back into turn rows by `seq`, `round` is a grouping key, and there is no "pick which turn row" step.
+  So "take the first carrier" cannot be cited as existing semantics of the engine's read path.
+- **The next slice (engine read-path folding) will become the second consumer of `transcript-fold.js`** ⇒ it must reuse the same `planFold`
+  (`foldTranscriptRows` making `recordOf` injectable is exactly for this); **no writing a separate carrier rule each**.
 
-**#339 定性更正（原判断有误，保留痕迹）**：§8.38 记的待查事项是「同轮同时存在 `…:engine:round:<n>` 与
-`…:engine:round:<n>:resume` 时，逐行投影可能给同一条 `tool_use` 出两张卡（一张有结果一张没有）」，并附了一句
-「0.22 上同样存在，不是 0.23 引入的回归」。复核后的更正：
+**The #339 characterization correction (the original judgment was wrong, the trace is kept)**: the to-be-investigated item recorded in §8.38 was "when the same round has both `…:engine:round:<n>` and
+`…:engine:round:<n>:resume`, per-row projection may render two cards for the same `tool_use` (one with a result, one without)", with an appended line
+"it also exists on 0.22, not a regression introduced by 0.23". The corrected judgment after re-review:
 
-- **机制成立**：同轮两个候选行**都带同一条 `tool_use`** 时，投影确实出 **2 张卡**（`call_id` 相同、视图 key 也
-  相同）；`:resume` 那条若不带 `tool_result`，就是「一张有结果一张没有」。已按实测钉成哨兵
-  （`portal/test/session-view-resume-carrier.test.js` 第 3/4 条）。
-- **可达性不成立 ⇒ 从「待修缺陷」改判为「已钉住的哨兵」**：① dev 真库对两种载体行做
-  `GROUP BY transcript_key, round HAVING count(*) > 1` ⇒ **0 行**；② 62 个会话的生产投影按 `(round, call_id)`
-  与 `(run_id, round, call_id)` 两种唯一性判据都是 **0 重复卡片**；③ 0.22 的 `src/loop/resume-manager.js`
-  有同轮互斥守卫（同轮不会两种载体并存）；④ 0.23 的 `src/loop/orchestrator.js` 写 `:resume` 行时是
-  `messages: cloneState(resumeEngineText)`，而 `resumeEngineText` 只收方向提示 / 达成 advisory 两种
-  **引擎控制文本**、不含 `tool_use` ⇒ 结构上给不出第二张卡。
-- **原句「0.22 上同样存在」是当时的误判**：0.22 的**读侧后果**（若真有双载体）与 0.23 同形，但**写侧产生不出**
-  这个形状（互斥守卫）。准确说法：**这个形状在 0.22 与 0.23 的写侧都不可达；它在读侧是已知退化面，由夹具哨兵钉住**。
-- **为什么不「顺手修掉」**：同轮多候选行时「只取一个」**已经就是**现有行为（取第一个）；剩下的差异全在
-  「第二个候选行自带正文」这件事上，而那正是写侧不可达的形状。为零可达面加读侧丢弃逻辑，只会引入
-  「静默丢内容」的风险（见下条底线）。
-- **判据纪律**：所有「是否重复」的判据**不许按 `run_id` 分组**——session 作用域行的 `run_id` 恒 **NULL**
-  （迁移 0015，`putSessionRound` 写 `VALUES (NULL, …)`），按它分组不增加任何信息、只可能把同轮的行判成不同组
-  （实测：一个 `run_id` 有值 + 一个 NULL 的同轮双载体，按 `(run_id, round, call_id)` 判「无重复」而 DTO 里确有
-  2 张卡 ⇒ 判据是死的）。硬判据用 `(round, call_id)`。
+- **The mechanism holds**: when the two candidate rows of the same round **both carry the same `tool_use`**, the projection does render **2 cards** (same `call_id`, and the same view key
+  too); if the `:resume` one does not carry `tool_result`, it is "one with a result, one without". Already pinned into a sentinel via [measured]
+  (cases 3/4 in `portal/test/session-view-resume-carrier.test.js`).
+- **Reachability does not hold ⇒ reclassified from "defect to fix" to "a pinned sentinel"**: ① running
+  `GROUP BY transcript_key, round HAVING count(*) > 1` on the two kinds of carrier rows in the dev real DB ⇒ **0 rows**; ② the production projection over 62 sessions, under both uniqueness discriminators `(round, call_id)`
+  and `(run_id, round, call_id)`, has **0 duplicate cards**; ③ 0.22's `src/loop/resume-manager.js`
+  has a same-round mutual-exclusion guard (two carriers never coexist in the same round); ④ when 0.23's `src/loop/orchestrator.js` writes the `:resume` row it is
+  `messages: cloneState(resumeEngineText)`, and `resumeEngineText` only collects two kinds of
+  **engine control text** — the direction hint / the reached advisory — and contains no `tool_use` ⇒ structurally it cannot produce a second card.
+- **The original sentence "it also exists on 0.22" was a misjudgment at the time**: 0.22's **read-side consequence** (if a double carrier really existed) is isomorphic to 0.23, but its **write side cannot produce**
+  this shape (the mutual-exclusion guard). The accurate statement: **this shape is unreachable on the write side of both 0.22 and 0.23; on the read side it is a known degraded surface, pinned by a fixture sentinel**.
+- **Why not "fix it in passing"**: with multiple candidate rows in the same round, "take only one" **already is** the existing behavior (take the first); all the remaining difference lies in
+  "the second candidate row carries its own body", which is exactly the shape the write side cannot reach. Adding read-side discard logic for a zero-reachability surface would only introduce
+  the risk of "silently dropping content" (see the bottom line below).
+- **Discriminator discipline**: no "is-it-duplicate" discriminator **may group by `run_id`** — a session-scoped row's `run_id` is always **NULL**
+  (migration 0015, `putSessionRound` writes `VALUES (NULL, …)`); grouping by it adds no information and can only judge the rows of the same round as different groups
+  ([measured]: a same-round double carrier with one `run_id` having a value + one NULL, judged "no duplicate" by `(run_id, round, call_id)` while the DTO really has
+  2 cards ⇒ the discriminator is dead). Use `(round, call_id)` as the hard discriminator.
 
-**底线：不许静默丢内容**（与上游 `foldMessageRows` 同一语义）：载体**不在场**（分页切在轮中间、崩溃早于轮行
-落盘）时，可折叠的消息行**原样留在数组里**——各自一条记录、`key` 与 `round` 都是它自己的、`partOf` 不合并、
-一个字节不改。**不是**丢掉，也**不是**拼成一条新记录。代价是这一页的投影出不了该轮的工具卡片（正文仍在库里，
-翻到带载体的那一页就能折回来）；这是可接受的降级，「内容丢失」不是。
+**Bottom line: no silently dropping content** (same semantics as upstream `foldMessageRows`): when the carrier is **absent** (pagination cut in the middle of a turn, or a crash before the turn row
+is persisted), the foldable message rows **stay in the array as-is** — each its own record, its `key` and `round` are its own, `partOf` is not merged,
+not one byte changed. **Not** dropped, and **not** stitched into a new record. The cost is that this page's projection cannot produce that turn's tool cards (the body is still in the DB,
+turn to the page that has the carrier and it folds back); this is an acceptable degradation, "content loss" is not.
 
 ### 拆解（四个可独立验收的 PR）
 
