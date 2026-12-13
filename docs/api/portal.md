@@ -5347,32 +5347,32 @@ So the frontend renders the connection state as part of the **outward contract**
 reconnecting is one new connection with `?last_event_id=<local watermark>`, returning to items 1 and 2 above.
 **This ticket changes no live shape** (no new field, no new event): `readyState` already supplies everything needed to discriminate.
 
-### 5.3 事件信封完整类型清单（对应规格 §10.1；LoopEvent 部分与 erix-agent v0.3.5 `src/loop.js:533` 的 LoopEvent union 一一对应，共 8 类）
+### 5.3 Complete event-envelope type list (corresponds to spec §10.1; the LoopEvent part maps one-to-one onto the LoopEvent union at erix-agent v0.3.5 `src/loop.js:533`, 8 kinds in total)
 
-所有事件共享信封：
+All events share this envelope:
 
-| 字段 | 类型 | 说明 |
+| Field | Type | Description |
 |---|---|---|
-| `seq` | number \| null | 宿主落库时分配，session 内**单调递增**（允许跳号，见 §5.1 注记）。**只有 durable 档才有值**：stream 档碎片不落库 ⇒ `seq` 为 **`null`**（帧也不带 `id:`）；portal 合成的状态类事件（如第 17 类 `queue_update`）同样是 `null`。**前端不得把 `null` 当 0**；自造会话级事件不带 `seq` |
-| `ts` | string | ISO 8601 UTC，宿主落库时间 |
+| `seq` | number \| null | Assigned by the host at persistence time, **monotonically increasing** within a session (skipped numbers are allowed, see the §5.1 note). **Only the durable tier has a value**: stream-tier fragments are not persisted ⇒ `seq` is **`null`** (the frame also carries no `id:`); portal-synthesised state-class events (such as the 17th kind `queue_update`) are likewise `null`. **The frontend must not treat `null` as 0**; self-invented session-level events carry no `seq` |
+| `ts` | string | ISO 8601 UTC, the host's persistence time |
 | `session_id` | string | — |
-| `run_id` | string? | 产生该事件的 run；portal 自造的会话级事件（`session_updated`、`ping`）**不带** `run_id` |
-| `type` | string | 见下表 |
+| `run_id` | string? | The run that produced this event; session-level events portal invents itself (`session_updated`, `ping`) **carry no** `run_id` |
+| `type` | string | See the table below |
 
-**类型清单**（前端 `switch` 必须覆盖全部；未知类型一律忽略并记日志，保证上游 additive 扩展向后兼容）：
+**Type list** (the frontend `switch` must cover every one of them; unknown types are always ignored and logged, which keeps upstream additive extensions backward compatible):
 
-| # | `type` | 来源回调 | 类型特有字段 |
+| # | `type` | source callback | type-specific fields |
 |---|---|---|---|
-| 1 | `round_start` | `onEvent`（LoopEvent 透传） | `round: number`（依据：`src/loop.js:1916`） |
-| 2 | `attempt` | 同上 | `round: number`，`attempt: number`（1-based），`maxAttempts: number`（依据：`src/loop.js:1346-1351`） |
-| 3 | `recovering` | 同上 | `round: number`，`attempt: number`，`maxAttempts: number`（provider 重试前发出，依据：`src/loop.js:1447-1452`） |
-| 4 | `recovered` | 同上 | `round: number`，`attempt: number`（重试成功，依据：`src/loop.js:1413`/`1424`） |
-| 5 | `usage` | 同上 | `round: number`，`usage: object`（嵌套 usage 对象，形如 `{input_tokens, output_tokens}`；依据：`src/loop.js:1355`/`1928`/`1960`。宿主若拍平为顶层 `input_tokens`/`output_tokens`，属宿主侧改写，须显式注明）。**#425 起宿主侧 additive 字段 `context_window: number`**：值 = 本 run 下行的模型上下文窗口（与喂给引擎 `modelMetadata.contextWindowTokens` 同一个数，#309），**只在正整数时写键**，未配/脏值 ⇒ **整键缺席**（不写 0）；前端据此出「上下文占用 %」，没有就整段不出。引擎事件本身不带这个字段 ⇒ 不记为上游契约变更 |
-| 6 | `tool_use` | 同上 | `tool_call_id: string`，`name: string`，`input: object` |
-| 7 | `tool_result` | 同上 | `tool_call_id: string`，`name: string`，`result_digest: string`，`duration_ms: number \| null`，`ok: boolean`（**issue #283 → #299**：`duration_ms` 可为 `null`。erix-agent **0.20.0** 起引擎把时长写进 `tool_result.erix.durationMs`，**真执行过的四种返回形态（string / number / `{content,metadata}` / 抛异常）都会给值** ⇒ 本站 #283 那层装配期临时计时闸（`runner/lib/tool-duration.js`）已撤。仍没有值的只剩三种状态：judge 拦截、unsafe 重放被中止、executor 未 settle 就被中止（上游 `TOOL_RESULT_CONTRACT.engine.fields.durationMs`）。runner 映射**只**读 `erix.durationMs`（#303：erix-agent 0.34.0 后旧键 `duration` 已退役，原先「旧记录（一代内）回退顶层 `duration`」那层已于 #303 删除）；缺值一律 `null`，**不伪装成 0**，前端据此不渲染时长） |
-| 8 | `round_end` | 同上 | `round: number` |
-| 9 | `assistant_delta` | `onDelta` | `text: string`（增量文本片段）。**#502：不落库、不占 `seq`**（SSE 帧不带 `id:`），dev 实测平均 2.09 字符/片 |
-| 10 | `reasoning_delta` | `onReasoningDelta` | `text: string`（推理增量片段）。**#502：不落库、不占 `seq`**（前端 P1 本来就不展示推理增量） |
+| 1 | `round_start` | `onEvent` (LoopEvent passed through) | `round: number` (basis: `src/loop.js:1916`) |
+| 2 | `attempt` | same as above | `round: number`, `attempt: number` (1-based), `maxAttempts: number` (basis: `src/loop.js:1346-1351`) |
+| 3 | `recovering` | same as above | `round: number`, `attempt: number`, `maxAttempts: number` (emitted before a provider retry, basis: `src/loop.js:1447-1452`) |
+| 4 | `recovered` | same as above | `round: number`, `attempt: number` (retry succeeded, basis: `src/loop.js:1413`/`1424`) |
+| 5 | `usage` | same as above | `round: number`, `usage: object` (a nested usage object, shaped like `{input_tokens, output_tokens}`; basis: `src/loop.js:1355`/`1928`/`1960`. If the host flattens it into the top-level `input_tokens`/`output_tokens`, that is a host-side rewrite and must be stated explicitly). **From #425 on, an additive host-side field `context_window: number`**: value = the context window of the model used downstream in this run (the very same number fed to the engine as `modelMetadata.contextWindowTokens`, #309), **the key is written only when it is a positive integer**, unconfigured / dirty value ⇒ **the whole key is absent** (0 is not written); the frontend renders "context usage %" from it, and when it is missing the whole block does not appear. The engine event itself does not carry this field ⇒ not recorded as an upstream contract change |
+| 6 | `tool_use` | same as above | `tool_call_id: string`, `name: string`, `input: object` |
+| 7 | `tool_result` | same as above | `tool_call_id: string`, `name: string`, `result_digest: string`, `duration_ms: number \| null`, `ok: boolean` (**issue #283 → #299**: `duration_ms` may be `null`. From erix-agent **0.20.0** the engine writes the duration into `tool_result.erix.durationMs`, and **all four shapes that were genuinely executed (string / number / `{content,metadata}` / thrown exception) do supply a value** ⇒ portal's #283 assembly-time temporary timing gate (`runner/lib/tool-duration.js`) has been withdrawn. Only three states still have no value: intercepted by the judge, unsafe replay aborted, executor aborted before settling (upstream `TOOL_RESULT_CONTRACT.engine.fields.durationMs`). The runner mapping reads **only** `erix.durationMs` (#303: after erix-agent 0.34.0 the old key `duration` was retired; the former layer "old records (one generation back) fall back to the top-level `duration`" was deleted in #303); a missing value is always `null`, **never disguised as 0**, and the frontend does not render a duration on that basis) |
+| 8 | `round_end` | same as above | `round: number` |
+| 9 | `assistant_delta` | `onDelta` | `text: string` (an incremental text fragment). **#502: not persisted, does not occupy a `seq`** (the SSE frame carries no `id:`); dev [measured] average 2.09 characters per chunk |
+| 10 | `reasoning_delta` | `onReasoningDelta` | `text: string` (a reasoning increment fragment). **#502: not persisted, does not occupy a `seq`** (the frontend P1 never displayed reasoning increments anyway) |
 | 11 | `tool_call_delta` | `onToolCall`（参数增量）。**#502：不落库、不占 `seq`**，并已从 §4.4a 下发白名单摘掉（成形后的参数在 `tool_use.input` 里，历史侧本来就该看那条） | `tool_call_id: string`，`name?: string`（仅首帧），`arguments_delta: string`（JSON 文本片段，前端按序拼接得完整入参） |
 | 12 | `judge` | `onJudge` | `kind: "round"\|"intercept"`，`action: "judge_done"\|"nudge"\|"continue"\|"executed"\|"blocked"\|"degraded"`，`decision: {done, confidence, reason, evidence} \| null`，可选 `error: "timeout"\|"error"\|"parse"`，可选 `tool: {id?, name?, input?}`（依据：erix-agent v0.3.5 `src/loop.js:545-552` JudgeEvent typedef；对应 `judge_decisions` 表） |
 | 13 | `run_end` | portal 由 U2 终态**合成**（数据源 = `runToolLoop` 返回值经 U2 终态载荷上报，worker 不再经 U3 发 `run_end`，runner §7.6） | `termination: { reason, detail? }`（**对象**，`reason` 取值集合见 §4.1；`persistence_failed` 另带 `operation`/`phase`/`sideEffect`——runner 自 0.17.0 起原样透传引擎挂在错误上的 termination，见 §5.3 注与 issue #212；**0.18.0 起** `reason === "failed"` 的终局另带引擎 additive 字段 `errorCode`（上游 #176，值域由引擎定义，宿主不解释）），`usage: { input_tokens, output_tokens }`（整 run 汇总），`attempt`（第几次尝试，runner §7.6）；失败时附加 `error: { code, message, retryable }`（见 §6）；**attempts 耗尽那条**（`error.code = max_attempts_exceeded`，§9.11）**issue #288 起 additive 另带** `last_reason: string` / `last_silent_ms: number`（release 上报过 kill 信息时出现，没上报就**没有这两个键**） |
