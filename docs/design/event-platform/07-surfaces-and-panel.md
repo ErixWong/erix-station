@@ -661,81 +661,81 @@ Reasons:
 
 ---
 
-## 18. 数据：复用 `macro_runs`
+## 18. Data: reuse `macro_runs`
 
-[12](07-surfaces-and-panel.md) §7 那张表就是面板的数据源，不需要新表：
+That table in [12](07-surfaces-and-panel.md) §7 is the panel's data source; no new table is needed:
 
-| 面板要的 | `macro_runs` 字段 |
+| what the panel needs | `macro_runs` field |
 |---|---|
 | trigger | `anchor` / `criterion` / `started_at` |
-| action | 动作类型 + `skipped_reason` |
+| action | the action type + `skipped_reason` |
 | result | `verdict` |
-| 链 | `parent_macro_run_id`（新增，指回上一条） |
-| 链接 | `child_session_id` / `child_run_id` |
-| 成本 | 从 `child_run_id` join `runs.usage` |
-| 深度 | `depth` |
+| the chain | `parent_macro_run_id` (new, points back to the previous record) |
+| links | `child_session_id` / `child_run_id` |
+| cost | join `runs.usage` from `child_run_id` |
+| depth | `depth` |
 
-⚠ 一次触发**只写一行**（不是三行）。trigger/action/result 是同一行的三个字段，
-不是三个事件 —— 否则「动作失败」会变成一条孤儿记录。
+⚠ One trigger **writes exactly one row** (not three rows). trigger/action/result are three fields of the same row,
+not three events —— otherwise "the action failed" would become an orphan record.
 
 ---
 
-## 19. 已定与待定
+## 19. Decided and undecided
 
-### 19.1 已定（不再开放）
+### 19.1 Decided (no longer open)
 
-| 事项 | 结论 | 依据 |
+| Item | conclusion | basis |
 |---|---|---|
-| 面板作用域 | **只做会话级** | [12](07-surfaces-and-panel.md) §3.2：第一版用户面只做 `session` scope |
-| `user` scope 流水 | **不在用户面显示** —— 它由管理员代配，结果落在它自己的宏会话里（侧栏可见） | 同上 |
-| 布局形态 | **覆盖式右抽屉 480–520px** | §11（`DelegateChildDrawer.vue:217-225`） |
-| 深层链 | **默认折叠** | §14 |
-| 月度金额 | **默认折叠 + 标估算 + 单价未定则不显示** | §15 |
+| panel scope | **session level only** | [12](07-surfaces-and-panel.md) §3.2: the first version's user surface does only `session` scope |
+| `user` scope run stream | **not shown in the user surface** —— an admin configures it on someone's behalf and the results land in its own macro session (visible in the sidebar) | same as above |
+| layout shape | **overlay right drawer, 480–520px** | §11 (`DelegateChildDrawer.vue:217-225`) |
+| deep chains | **collapsed by default** | §14 |
+| monthly amount | **collapsed by default + labelled as an estimate + hidden while the unit price is unset** | §15 |
 
-⚠ **初稿把「user scope 流水放哪」列为待定，与 [12](07-surfaces-and-panel.md) §3.2 的「只做 session scope」冲突。**
-一个文档说已定、一个说还开着 —— 这种「两头说法」是站内反复出现的事故形状（部署面说关、代码说开）。
-现在统一到「已定」：**第一版用户面不显示 `user` scope 的流水**。
+⚠ **The first draft listed "where does the `user` scope run stream go" as undecided, which conflicts with "session scope only" in [12](07-surfaces-and-panel.md) §3.2.**
+One document says decided and another says still open —— this "two stories" shape is a recurring accident pattern on the site (the deployment side says closed, the code says open).
+It is now unified under **decided**: **the first version's user surface does not show the `user` scope run stream**.
 
-### 19.2 待定
+### 19.2 Undecided
 
-1. **要不要给一个「显示未命中的评估」的调试开关**：默认关，排查时才开。
-2. 面板里的「判决」要不要可点开看证据（审查报告全文）：点开 = 新页面 vs 展开区。
-3. 月汇总的**单价来源**：从 LiteLLM 定价读，还是平台自己配一张价目表。
-4. 抽屉宽度 480 还是 520 —— 需要真机量一次消息流剩余宽度。
+1. **whether to offer a debug switch "show evaluations that did not match"**: off by default, turned on only while troubleshooting.
+2. whether the "verdict" in the panel can be clicked open to see the evidence (the full review report): click open = a new page vs an expandable area.
+3. the **unit price source** of the monthly aggregate: read it from LiteLLM's pricing, or have the platform configure its own price list.
+4. the drawer width, 480 or 520 —— the remaining message-stream width has to be measured once on a real device.
 
 ---
 
-## 20. 独立评审记录（2026-11-08）
+## 20. Independent review record (2026-11-08)
 
-本文初稿由主 agent 写完后，派 copilot（`gpt-6-luna` / `context=default` / `effort=xhigh`，
-`allow=work`，独立 detached worktree）做过一次**只读**的 UI 可用性评审，
-报告落在 `~/worker-reports-261108/copilot-ui-review-macro-panel.md`（68 行）。
+After the main agent finished the first draft of this document, it dispatched copilot (`gpt-6-luna` / `context=default` / `effort=xhigh`,
+`allow=work`, an independent detached worktree) for one **read-only** UI usability review,
+whose report landed at `~/worker-reports-261108/copilot-ui-review-macro-panel.md` (68 lines).
 
-**它的 file:line 引用我抽验了 8 条，全部对得上**（`13` 确实 198 行、`style.css:17/19`
-正是 `.roundsep` / `.roundsep.judge-panel`、`SidebarPanel.vue:401` 是 `max-h-[50vh]`、
-`RunStatusBar.vue:190` 是 `flex flex-wrap`、`GitLightBadge.vue:134-145` 是色点+文字+title/aria-label、
-`StreamPanel.vue:593` 是 `.roundsep`、`WorkbenchView.vue:324-336` 是四段分区、
-`DelegateChildDrawer.vue:217-225` 是覆盖式）⇒ 结论可采信。
+**I spot-checked 8 of its file:line references and every one of them lines up** (`13` really is 198 lines, `style.css:17/19`
+are exactly `.roundsep` / `.roundsep.judge-panel`, `SidebarPanel.vue:401` is `max-h-[50vh]`,
+`RunStatusBar.vue:190` is `flex flex-wrap`, `GitLightBadge.vue:134-145` is the colour dot + text + title/aria-label,
+`StreamPanel.vue:593` is `.roundsep`, `WorkbenchView.vue:324-336` is the four-segment split,
+`DelegateChildDrawer.vue:217-225` is the overlay shape) ⇒ its conclusions can be trusted.
 
-**采纳并已改的（7 处）**：
+**Adopted and already changed (7 places)**:
 
-| # | 初稿 | 改成 | 严重度 |
+| # | first draft | changed to | severity |
 |---|---|---|---|
-| 1 | 线框画成「消息流变窄 + 右栏并排」 | **覆盖式抽屉 480–520px**（照 `DelegateChildDrawer`） | blocker |
-| 2 | 「四级链不做折叠」 | **默认折叠，最多两层 + 「另有 N 步」** | major |
-| 3 | 固定三行 + 附注 | **附注按数据有无显示，不填 0** | minor |
-| 4 | 跳过逐条列 | **同因聚合** + 颜色分级 + `human_present` 不归责 | minor |
-| 5 | 常驻 `≈ ¥x.xx` | **默认折叠 + 标估算 + 单价未定则不显示** | major |
-| 6 | 空态只四种业务态 | **补三种技术态**（加载/失败/无权限）+ 健康告警移出空态区 | major |
-| 7 | `user` scope 流水列为待定 | **已定：不在用户面显示**（与 [12](07-surfaces-and-panel.md) §3.2 统一） | major |
+| 1 | the wireframe drew "the message stream narrows + a right column side by side" | **overlay drawer 480–520px** (following `DelegateChildDrawer`) | blocker |
+| 2 | "four-level chains are not collapsed" | **collapsed by default, at most two levels + "N more steps"** | major |
+| 3 | fixed three lines + annotation | **the annotation is shown by whether the data is there, never filled with 0** | minor |
+| 4 | skips listed one by one | **aggregated by the same reason** + colour tiers + `human_present` assigns no blame | minor |
+| 5 | permanently visible `≈ ¥x.xx` | **collapsed by default + labelled as an estimate + hidden while the unit price is unset** | major |
+| 6 | the empty states were only the four business states | **added three technical states** (loading / failure / no permission) + the health alert moved out of the empty-state area | major |
+| 7 | the `user` scope run stream listed as undecided | **decided: not shown in the user surface** (unified with [12](07-surfaces-and-panel.md) §3.2) | major |
 
-**没采纳的 1 条**：它建议「深度仅在链存在时显示」—— 已采纳（第 3 条的一部分）。
-它另建议「宏记录沿用 `.roundsep` 语义分级、不新造第四种告警色」—— 也已采纳（第 4 条）。
+**The 1 suggestion not adopted**: it suggested "show the depth only when the chain exists" —— that one was adopted (part of item 3).
+It also suggested "macro records inherit the `.roundsep` semantic tiers and do not invent a fourth alert colour" —— also adopted (item 4).
 
-**过程账（值得记）**：第一单同任务跑满 40 分钟被看门狗杀掉，**报告一个字节没落盘**
-—— 因为我把「每条结论必须指回行号」和「交付报告」串行化了。第二单在 prompt 开头加了
-「10 分钟内必须落盘、第 25 分钟不管写到哪立刻落盘」，45 分钟预算内正常完成。
-⇒ **派只读评审类任务，必须把「先落盘骨架」写进纪律，否则取证会吃掉全部预算。**
+**Process account (worth recording)**: the first run of the same task ran the full 40 minutes and was killed by the watchdog, **and not one byte of the report reached disk**
+—— because I had serialised "every conclusion must point back to a line number" with "deliver the report". The second run added at the start of its prompt:
+"must flush to disk within 10 minutes, at minute 25 flush immediately no matter how far it has got", and finished normally within the 45-minute budget.
+⇒ **For dispatched read-only review tasks, "flush the skeleton first" must be written into the discipline, otherwise evidence gathering eats the whole budget.**
 
 ---
 
