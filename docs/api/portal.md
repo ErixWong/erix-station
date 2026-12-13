@@ -6125,7 +6125,7 @@ exactly identical rows and cannot be reconstructed deterministically——the sa
 
 **S1 pagination (`GET /api/internal/transcript/:key`, issue #338)**:
 
-- `?limit=<1..10000，默认 10000>`: truncates **by row** (the unit is **rows**, not rounds——one round of a 0.23 ledger spans several rows:
+- `?limit=<1..10000>`: default 10000; truncates **by row** (the unit is **rows**, not rounds——one round of a 0.23 ledger spans several rows:
   1 carrier `:engine:round:<n>` + 1 assistant `:msg:<n>:0` + 1 `:msg:` per tool call, [measured] about
   2–3.3 rows/round ⇒ one page of 10000 rows ≈ 3000–5000 rounds).
 - `?cursor=<round>:<append_seq>`: an **opaque string**, i.e. the **total-order cut point** of `(round, append_seq)` (do not assemble cursor values yourself,
