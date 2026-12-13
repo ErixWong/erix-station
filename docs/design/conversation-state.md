@@ -1,39 +1,41 @@
-# 会话状态模型：三层生命周期与 session-scoped transcript（issue #77）
+# Session state model: three-layer lifecycle and session-scoped transcript (issue #77)
 
-> 状态：**已实施**（2026-11-10 复核：`chat_sessions` + `transcript_rounds` 在生产库、`appendUserTurn` 在写侧、P1 的 `archiveRunData`/`sweepRunDataDir` 在 `runner/lib/run-data.js`）。**逐阶段状态看 §5 那张表**——那里是唯一真相（P2 已实施、P3 的 PR①②a②b③ 已完成、仅剩 ②c 残留数据收敛）。
-> 依据：`design/principles.md`（不变式 3「DB 是状态真相」、D8「隔离单元 = **项目目录（cwd）**」，原案 worktree 已随 D8 修订作废 ⇒ [`fde-platform.md`](fde-platform.md) 附录 A.1）、
-> `design/runner-integration.md`（erix-agent `runToolLoop`/`TranscriptStore` 锚点）、
-> issue #64（产物回收）/ #69（历史注入，过渡方案）/ #70（已合并的第一版注入）。
-> 参照系：**pi coding agent**（`@earendil-works/pi-coding-agent` docs/sessions.md、
-> session-format.md、compaction.md）——与 erix-agent store 机制同构的生产级实现。
+> **Language:** English · [简体中文](conversation-state.zh.md)
 
-## 1. 问题：三种生命周期被焊在同一个 runId 上
+> Status: **Implemented** (re-checked 2026-11-10: `chat_sessions` + `transcript_rounds` are in the production DB, `appendUserTurn` is on the write side, P1's `archiveRunData`/`sweepRunDataDir` are in `runner/lib/run-data.js`). **Per-phase status lives only in that §5 table** — that table is the single source of truth (P2 implemented, P3's PR①②a②b③ done, only ②c residual-data convergence remains).
+> Basis: `design/principles.md` (invariant 3 "DB is the source of truth for state", D8 "the isolation unit = **the project directory (cwd)**"; the original worktree design was voided by the D8 revision ⇒ [`fde-platform.md`](fde-platform.md) appendix A.1),
+> `design/runner-integration.md` (erix-agent `runToolLoop`/`TranscriptStore` anchors),
+> issue #64 (artifact reclaim) / #69 (history injection, transitional plan) / #70 (the merged first-version injection).
+> Reference frame: **pi coding agent** (`@earendil-works/pi-coding-agent` docs/sessions.md,
+> session-format.md, compaction.md) — a production-grade implementation isomorphic to erix-agent's store mechanism.
 
-协作场景里只有三种状态，但生命周期、消费者、恢复语义完全不同：
+## 1. The problem: three lifecycles welded onto the same runId
 
-| 状态 | 内容 | 生命周期 | 消费者 | 真相位置 |
+The collaboration scenario has only three kinds of state, but their lifecycles, consumers, and recovery semantics are entirely different:
+
+| State | Content | Lifecycle | Consumer | Where the truth lives |
 |---|---|---|---|---|
-| **执行（run）** | 进程、租约、事件流、计费 | 分钟级，牲口，可崩可弃 | portal 运维 / UI 实时流 | DB（runs/run_events/run_queue） |
-| **会话（conversation）** | 消息 + 工具调用 + 推理轨迹 | 与人的协作等长（天~周），单调增长、需压缩 | **模型**（每轮都需要） | ⚠️ 当前分裂（见下） |
-| **工作区（workspace）** | 代码文件、产物 | 最长，跨一切 | 人 + 模型 | 项目目录（cwd；D8 修订前是 worktree）/ git / artifacts（#64） |
+| **Execution (run)** | processes, leases, event stream, billing | minute-scale, disposable (cattle), can crash and be discarded | portal ops / UI live stream | DB (runs/run_events/run_queue) |
+| **Conversation** | messages + tool calls + reasoning trace | as long as the collaboration with a human (days~weeks), monotonically growing, needs compaction | **the model** (needed every turn) | ⚠️ currently split (see below) |
+| **Workspace** | code files, artifacts | longest, spans everything | human + model | the project directory (cwd; before the D8 revision it was a worktree) / git / artifacts (#64) |
 
-现状的病根：**runId 同时是运维单元和 transcript key**，导致会话真相分裂成两半——
+The root cause of the current state: **runId is simultaneously the ops unit and the transcript key**, which splits the conversation truth into two halves —
 
-- `messages` 表：纯文本（UI 渲染用），丢失 tool_use/tool_result 块；
-- 引擎 transcript（轮记录 `transcript_rounds`；~~快照表~~ 已随 issue #640 撤，恢复只靠账本）：字节级但**按 run 分片**，且终态清场时被 purge。
+- `messages` table: plain text (for UI rendering), drops the tool_use/tool_result blocks;
+- the engine transcript (per-turn records `transcript_rounds`; the ~~snapshot table~~ was retired along with issue #640, recovery relies only on the ledger): byte-level but **sharded by run**, and purged during terminal-state cleanup.
 
-模型每轮需要的是字节级上文（「我上一轮写过哪个文件」藏在 write 工具调用里），两半都不是完整答案。#70 的文本注入是过渡方案：方向对（宿主显式供给），数据源错（纯文本 + 手动截断）。
+What the model needs each turn is byte-level context (the fact "which file did I write last turn" is hidden inside the write tool call), and neither half is a complete answer. #70's text injection is a transitional plan: the direction is right (the host supplies it explicitly), the data source is wrong (plain text + manual truncation).
 
-## 2. 参照系：pi 的两个关键决策
+## 2. Reference frame: pi's two key decisions
 
-pi（本地单用户，无远端宿主）的会话模型与 erix-agent store 机制**同构**，但更彻底：
+pi's session model (local single-user, no remote host) is **isomorphic** to erix-agent's store mechanism, but more thorough:
 
-1. **真相 append-only，永不删除**：一个 session = 一个 JSONL 树文件，所有条目（消息/工具/压缩/分支摘要）追加写入，物理上永不删。compaction 是**视图层**——追加 `CompactionEntry`（摘要 + `firstKeptEntryId`），下次发给 LLM 的上下文从「摘要 + 保留段」重建；真相层完整保留。
-2. **用户消息先落树、执行只是消费者**：每条用户消息是往树上追加节点，执行（agent loop）无身份、随时可弃；崩溃恢复 = 重新加载文件。
+1. **The truth is append-only, never deleted**: one session = one JSONL tree file, every entry (message / tool / compaction / branch summary) is appended and, physically, never deleted. compaction is a **view layer** — it appends a `CompactionEntry` (summary + `firstKeptEntryId`); the context sent to the LLM next time is rebuilt from "summary + kept segment"; the truth layer is kept in full.
+2. **User messages land on the tree first, execution is only a consumer**: each user message appends a node to the tree, execution (the agent loop) has no identity and can be discarded at any time; crash recovery = reload the file.
 
-对照结论：erix-agent 的 store（round 0 种子入档 + 每轮 appendRound 累积）**已经是 append-only 累积模型**（`resume-manager.js:245`），缺的不是机制，是 station 的接线方式——transcript key 用了 runId，且终态清场把真相当垃圾删了。
+Contrast conclusion: erix-agent's store (round 0 seed archived + each turn accumulated by appendRound) **is already an append-only accumulation model** (`resume-manager.js:245`); what's missing is not the mechanism but station's wiring — the transcript key uses runId, and terminal-state cleanup deletes the truth like trash.
 
-## 3. 目标态
+## 3. Target state
 
 ```
 用户视角：一个 session = 一段连续对话 + 一个工作区
@@ -49,14 +51,14 @@ pi（本地单用户，无远端宿主）的会话模型与 erix-agent store 机
         worker 领任务时拿到「树 + 新叶子」，崩溃不影响树
 ```
 
-- **run 降级为纯运维单元**：领任务、租约、事件、计费——不承担会话语义
-- **会话真相单源**：engine transcript，key = session，DB 承载，append-only + 归档 TTL
-- **messages 表降级为 UI 投影**（从树投影），不再双写
-- **新用户消息先落树、再派工**：portal 收到消息 → 写 session transcript → 派执行
+- **run is demoted to a pure ops unit**: claiming tasks, leases, events, billing — it carries no conversation semantics
+- **single source of conversation truth**: engine transcript, key = session, carried by the DB, append-only + archive TTL
+- **messages table is demoted to a UI projection** (projected from the tree), no more double-write
+- **a new user message lands on the tree first, then is dispatched**: portal receives the message → writes the session transcript → dispatches execution
 
-### 3a 运行中说的话：先入队，投递时才落树（issue #370）
+### 3a What is said while running: enqueue first, land on the tree only at delivery (issue #370)
 
-目标态此前只规定了「消息怎么进树」，没规定「**任务正在跑时进来的话**什么时候进树」。补齐的口径：
+The target state previously only specified "how messages enter the tree", not "when **a message that arrives while the task is running** enters the tree". The clarified stance:
 
 ```
 运行中进来的话 ──► queued_inputs（DB，模型看不见，UI 显示为「待发送」）
@@ -65,24 +67,24 @@ pi（本地单用户，无远端宿主）的会话模型与 erix-agent store 机
                   postMessage（唯一发送路）──► transcript + messages 锚点 + 新 run
 ```
 
-三条不可让步的点：
+Three non-negotiable points:
 
-- **入队绝不写 `messages` / `transcript_rounds`**。§6 把 `messages` 定成纯锚点行、正文真相在树；而**还没说出口的话**一旦进树，就同时被模型看见并被界面渲染成「已发送」——那是把「排队」实现成了「插话且撒谎」。投递那一刻才走既有写入路径，**入队面零写入第①/②层**。
-- **队列是状态，不是历史**：真相在 `queued_inputs`，快照由会话详情全量给出，SSE 的 `queue_update` 只是通知（不落 `run_events`、不参与回放）。这条区分决定了它为什么能在刷新、换设备、断线重连之后仍然在那里——也正是 pi 内存队列（`Agent.steeringQueue`，其自身注释承认 "dead wrapper (no state) means the queue is gone"）在本架构下不能照抄的原因。**但「投递那一刻」是个分界**：那句话从此刻起**不再是队列内容**，它已经走既有写入路径成了一条普通用户消息（**历史**），所以它的展示落点在**对话流**里（`queue_update` 帧带 `delivered` 就是它，前端据此当场出 user 气泡），**不在队列条里**——队列条只装还没说出口的那几条（issue #799）。
-- **`queue_update.blocked` 是原因码，不是失败；推了它也不消费队列行**（#805）：那行仍是 `pending`，下一次终态还会再来捞，所以界面渲的是「这句本轮没发 + 为什么」，不是「发送失败」。**也不是所有原因都上 UI**：只有 `not_deliverable_at_terminal` / `container_not_running` / `deliver_failed` 会发帧；认领 CAS 被别处终态抢先（`claimed_by_other`）是正常握手、赢的一方自己会推带 `delivered` 的帧，会话已归档 / 没了则没有收件人（`drainAfterRunTerminal` 对非 active 会话直接 `return null`，连码都没有）——两条都是**故意不发**，不是遗漏。逐码口径与理由见 `docs/api/portal.md` §5.3 尾注。
-- **投递由服务端在 run 终态驱动，不由浏览器驱动**。pi/pi-web 用 `agent_end` 回调出队，那是浏览器进程里的回调：关页面 = 那句话蒸发。本站是「容器是牲口、DB 是真相」，出队点必须在 portal 的**终态产出处**（五处，见 `docs/data/model.md` §1.29 与 `portal/test/queued-inputs-wiring.test.js` 的接线断言）——关掉页面，队照样在，也照样会发。
+- **Enqueueing never writes `messages` / `transcript_rounds`**. §6 defines `messages` as pure anchor rows with the body truth living in the tree; and once a **not-yet-spoken message** enters the tree, it is at once seen by the model and rendered by the UI as "sent" — that implements "queued" as "interrupt-and-lie". Only at the moment of delivery does it go through the existing write path; **the enqueue surface writes zero to layer ①/②**.
+- **The queue is state, not history**: the truth lives in `queued_inputs`, the snapshot is given in full by the session detail, and the SSE `queue_update` is only a notification (not written to `run_events`, not part of replay). This distinction is what lets it still be there after a refresh, a device switch, or a reconnect after a drop — and it is exactly why pi's in-memory queue (`Agent.steeringQueue`, whose own comment admits "dead wrapper (no state) means the queue is gone") cannot be copied verbatim under this architecture. **But "the moment of delivery" is a boundary**: from that moment that line is **no longer queue content**; it has already gone through the existing write path and become an ordinary user message (**history**), so its display lands in **the conversation stream** (the `queue_update` frame carrying `delivered` is it, and the front end emits a user bubble on the spot accordingly), **not in the queue bar** — the queue bar holds only those not yet spoken (issue #799).
+- **`queue_update.blocked` is a reason code, not a failure; pushing it does not consume the queue row either** (#805): the row is still `pending`, the next terminal state will come to fetch it again, so the UI renders "this line wasn't sent this turn + why", not "send failed". **And not every reason goes to the UI**: only `not_deliverable_at_terminal` / `container_not_running` / `deliver_failed` emit a frame; a claim CAS preempted by a terminal state elsewhere (`claimed_by_other`) is a normal handshake — the winning side pushes a frame carrying `delivered` itself — and if the session is archived / gone there is no recipient (`drainAfterRunTerminal` returns `null` directly for a non-active session, no code at all) — both are **deliberately not sent**, not omissions. For the per-code stance and reasons see `docs/api/portal.md` §5.3 footnote.
+- **Delivery is driven by the server at run terminal state, not by the browser**. pi/pi-web dequeues via an `agent_end` callback, which is a callback inside the browser process: closing the page = that line evaporates. This station is "containers are cattle, the DB is the truth", so the dequeue point must be at portal's **terminal-state production points** (five of them, see `docs/data/model.md` §1.29 and the wiring assertions in `portal/test/queued-inputs-wiring.test.js`) — close the page, the queue is still there and will still send.
 
-转向（steer）在本模型下**不改变树的形状**：它只是让当前 run 在轮边界停下（runner §6.3-8b），随后那句话作为一条普通用户消息追加到同一棵 session 树上、起一个新 run 续接。会话真相仍然单源，run 仍然只是运维单元。
+Steering (steer) does **not change the tree's shape** under this model: it only makes the current run stop at a turn boundary (runner §6.3-8b); then that line is appended to the same session tree as an ordinary user message, and a new run is started to continue. The conversation truth is still single-sourced, and run is still just an ops unit.
 
-## 4. 引擎现状核对（源码证据，2026-09-24 晚修正）
+## 4. Engine current-state check (source-code evidence, revised evening of 2026-09-24)
 
-- transcript 累积：非 resume 时 initialMessages/initialUserMessage 作为 round 0 种子入档（`resume-manager.js:245`），每轮 appendRound 到同一 key——跨调用累积**已支持**
-- 字节级恢复：`resume: true` 时 `store.load(key)` 全量恢复（含 tool_use/fold/语义状态，`resume-manager.js:68`）
-- **缺口（初判，后被 CLI 推翻）**：resume 路径 `ctx.messages = restoredMessages` 直接覆盖（`resume-manager.js:89`），initialMessages 被静默丢弃——曾据此提 erix-agent#135
-- **CLI 既存答案（bin/cli.js:566-614、bin/repl.js:602-656）**：transcript key = `--session` 会话 ID；每轮 load 查历史，有记录 → 宿主自行 `appendRound` 预写入新 user 消息（round=latestRound，dedupKey 唯一）→ `resume: true`；repl 明确 resume 时不传 initialMessages（`...(resume ? {} : { initialMessages, initialUserMessage })`）。**多轮续跑引擎零改动**，#135 已修正为契约文档化请求
-- 结论：P2 依赖解除，照抄 CLI 模式；崩溃重跑 vs 下一轮的判据 = 记录 dedupKey（建议 `<key>:input:<messageId>`）幂等
+- transcript accumulation: when not resuming, initialMessages/initialUserMessage are archived as the round 0 seed (`resume-manager.js:245`), each turn appendRound appends to the same key — cross-call accumulation **is supported**
+- byte-level recovery: with `resume: true`, `store.load(key)` restores in full (including tool_use/fold/semantic state, `resume-manager.js:68`)
+- **Gap (initial judgment, later overturned by the CLI)**: the resume path `ctx.messages = restoredMessages` overwrites directly (`resume-manager.js:89`), initialMessages is silently dropped — erix-agent#135 was filed on this basis
+- **The CLI's existing answer (bin/cli.js:566-614, bin/repl.js:602-656)**: transcript key = the `--session` session ID; each turn load queries history, if there is a record → the host calls `appendRound` itself to pre-write the new user message (round=latestRound, dedupKey unique) → `resume: true`; repl explicitly does not pass initialMessages when resuming (`...(resume ? {} : { initialMessages, initialUserMessage })`). **Multi-turn continuation needs zero engine changes**, #135 was revised into a request to document the contract (present-day read of the pinned erix-agent: `store.load(runId)` at bin/cli.js:950, `store.load(options.session)` at bin/repl.js:545 and the resume branch at bin/repl.js:906-911 — the `resume-manager.js` anchors in the three lines above are the code positions this doc was written against and have since moved upstream)
+- Conclusion: P2's dependency is released, copy the CLI pattern verbatim; the discriminator between crash-retry and the next turn = the record's dedupKey (suggest `<key>:input:<messageId>`) being idempotent
 
-## 4.1 目标态接线图（station 侧）
+## 4.1 Target-state wiring diagram (station side)
 
 ```
 engine 视角：runToolLoop(key=sessionId, resume=有记录, store)
@@ -92,185 +94,185 @@ engine 视角：runToolLoop(key=sessionId, resume=有记录, store)
 runId：退回纯运维身份（runs 表/事件流/租约/计费），不进 store key
 ```
 
-## 5. 分阶段实施
+## 5. Phased delivery
 
-| Phase | 内容 | 依赖 | 状态 |
+| Phase | Content | Depends on | Status |
 |---|---|---|---|
-| **P0** | 本设计定稿；上游 issue（resume + new user turn）；#77 跟踪 | — | 本文档 |
-| **P1** | #64 R1：产物回收 + **终态清场语义修正**（真相层归档 TTL 替代物理删除，只清视图/临时物；`ERIX_RUN_DATA_TTL_HOURS` 语义扩展为归档而非删除） | — | **已落地**（状态原写「待派工」与实现不符，随 #777 批 C 纠偏）：`runner/lib/run-data.js:246` `archiveRunData`、`:294` `sweepRunDataDir`（带 `archiveTtlHours` 入参）；产物侧捕取在 `runner/lib/artifacts.js`；用例见 `runner/test/run-data.test.js` |
-| **P2** | #81 P2：store key 切 session 维度（**照抄 CLI 预写入+resume 模式，引擎零改动**）：portal 轮记录按 session 索引（表迁移）、worker 变树消费者、新消息预写入（dedupKey 幂等判据） | 无（CLI 已验证模式） | **已实施**（`feat-260924-06-session-transcript`：迁移 0006 + portal S1–S6 端点 + worker 三分支装配；部署顺序：portal 先上、FDE 镜像后上） |
-| **P3** | messages 表降级 UI 投影；#70 文本注入退役（**PR③ 定稿为整链删除，不留兜底**） | P2 稳定（已实施） | **契约已定稿（§6）**；PR①/②a/②b/③ 已完成（读路径投影 → POST 事务落 transcript → 停双写/切数据源 → 退役注入），仅剩 **②c 残留数据收敛** |
+| **P0** | this design finalized; upstream issues (resume + new user turn); tracked by #77 | — | this document |
+| **P1** | #64 R1: artifact reclaim + **terminal-state cleanup semantics fix** (archive TTL on the truth layer replaces physical deletion, clearing only views/temporary artifacts; `ERIX_RUN_DATA_TTL_HOURS` semantics extended from deletion to archiving) | — | **Landed** (the status cell originally read "to be scheduled", inconsistent with the implementation, corrected along with #777 batch C): `runner/lib/run-data.js:247` `archiveRunData`, `:294` `sweepRunDataDir` (with an `archiveTtlHours` argument); artifact-side capture is in `runner/lib/artifacts.js`; cases see `runner/test/run-data.test.js` |
+| **P2** | #81 P2: switch the store key to the session dimension (**copy the CLI pre-write + resume pattern verbatim, zero engine changes**): portal per-turn records indexed by session (table migration), worker becomes a tree consumer, new messages pre-written (dedupKey idempotence discriminator) | none (the CLI has validated the pattern) | **Implemented** (`feat-260924-06-session-transcript`: migration 0006 + portal S1–S6 endpoints + worker three-branch assembly; deployment order: portal first, FDE image after) |
+| **P3** | messages table demoted to a UI projection; #70 text injection retired (**PR③ finalized as whole-chain deletion, no fallback kept**) | P2 stable (implemented) | **contract finalized (§6)**; PR①/②a/②b/③ done (read-path projection → POST transaction writes transcript → stop double-write/switch data source → retire injection), only **②c residual-data convergence** remains |
 
-## 6. P3 实施契约（2026-10-08 定稿）
+## 6. P3 implementation contract (finalized 2026-10-08)
 
-> 决策者拍板（对话记录）：①「一说话就该写入 store」；②「投影不是上下文创建，是同一份数据换个角度」；③「折叠的是上下文，显示的是历史消息」。④ 经 PR① 真机检查后修订：历史会话不删除，增量回填可投影的 transcript 输入行。
-> 上游缺口已提 issue：内网 Gitea issue #95（erix-llm-kit；宿主展示投影契约缺失，含反模式与 helper 请求。主机名见冷层 `~/projects/docs/station-dev-machine.md`）
+> Decider's call (conversation record): ① "as soon as you speak, it should be written to the store"; ② "a projection is not context creation, it is the same data seen from another angle"; ③ "what is compacted is the context, what is displayed is the historical messages". ④ revised after PR① on-device inspection: historical sessions are not deleted, the projectable transcript input rows are backfilled incrementally.
+> The upstream gap has been filed: intranet Gitea issue #95 (erix-llm-kit; the host-side display projection contract is missing, including an anti-pattern and a helper request. The host name is in the cold layer `~/projects/docs/station-dev-machine.md`)
 
-### 契约四条（实现必须遵守）
+### The four contract clauses (the implementation must obey)
 
-| # | 定稿 | 理由/依据 |
+| # | Decision | Rationale / basis |
 |---|---|---|
-| **①** | **portal 在 POST 消息的事务内直写 session transcript**（沿用既有幂等键 `dedupKey = <sessionId>:input:<messageId>`）；**删除 runner 的「预写入」分支** | 现在 portal 先写 `messages` + 入队、runner 领活后才补写 transcript → 中间有窗口（消息已可见、transcript 未落）→ 断层 → 只能靠文本注入兜底。写入时机提前到消息落库那一刻，写入方由 runner 改为 portal（portal 本就是 DB 权威，无需经 S2 writer 租约端点） |
-| **②** | 消息列表**读时从 transcript 派生**（投影）：`id` 按确定性规则生成（刷新前后稳定）、`seq` 沿用现有 `chat_sessions.last_seq` 分配器（与 `run_events` 共用序列）、`attachments`/`run` 归属留在 `messages` **锚点行**；**内容不再双写**、**不引入物化表/缓存**（实测慢再议） | 重叠的只是「文本内容」；`messages` 独占的是 UI 元数据（seq/附件/run 归属），transcript 独占的是协议细节（工具调用、推理、结构化 parts、折叠状态）。让重叠部分单一来源、非重叠部分各留各的 → 结构上不可能再分叉 |
-| **③** | **UI 一律显示 `record` 全量**；`folded`/`foldedPayload` **只作用于模型上下文**（上下文节流），不作为展示内容（PR②b 细化：「record 全量」= 官方投影给的展示字段，`foldedPayload` 按官方规则只展示「摘要 + 范围 + 导航指针」） | 决策者原话「折叠的是上下文，显示的是历史消息」 |
-| **④** | **不保留读时老数据兼容分支**：一次性增量迁移为缺少 transcript 文本证据的历史 user message 补 `:input:<messageId>` 行；**不删除旧会话**，投影代码不读 `messages.content` 兜底 | 真机证据表明删除会丢失仍需展示的数据；迁移只增不改，既保留旧对话，又允许移除投影兜底 |
+| **①** | **portal writes the session transcript directly inside the POST-message transaction** (reusing the existing idempotence key `dedupKey = <sessionId>:input:<messageId>`); **delete runner's "pre-write" branch** | currently portal writes `messages` first + enqueues, and runner backfills the transcript only after picking up work → there is a window in between (message already visible, transcript not yet written) → a fault line → only text injection can serve as a fallback. The write moment is moved earlier to the instant the message lands in the DB, and the writer changes from runner to portal (portal is already the DB authority, no need to go through the S2 writer lease endpoint) |
+| **②** | the message list is **derived from the transcript at read time** (a projection): `id` is generated by a deterministic rule (stable across refresh), `seq` reuses the existing `chat_sessions.last_seq` allocator (shares the sequence with `run_events`), `attachments`/`run` attribution stays in the `messages` **anchor rows**; **content is no longer double-written**, and **no materialized table/cache is introduced** (revisit if [measured] to be slow) | what overlaps is only "text content"; what `messages` owns exclusively is UI metadata (seq/attachments/run attribution), and what the transcript owns exclusively is protocol detail (tool calls, reasoning, structured parts, fold state). Making the overlapping part single-sourced and leaving the non-overlapping parts each to its own → structurally it can no longer fork |
+| **③** | **the UI always displays the full `record`**; `folded`/`foldedPayload` **act only on the model context** (context throttling), not as displayed content (PR②b refines: "full `record`" = the display fields the official projection gives; `foldedPayload` per the official rules shows only "summary + range + navigation pointer") | the decision-maker's original words "what is compacted is the context, what is displayed is the historical messages" |
+| **④** | **keep no read-time legacy-data compatibility branch**: a one-time incremental migration adds `:input:<messageId>` rows for historical user messages that lack transcript text evidence; **old sessions are not deleted**, and the projection code does not read `messages.content` as a fallback | on-device evidence shows that deletion would lose data still needing display; the migration only adds, never changes, both preserving old conversations and allowing the projection fallback to be removed |
 
-用户消息的投影归属也必须确定性：`<sessionId>:input:<messageId>` 按 message ID 精确映射（PR②b 后判据 = 官方投影带出的 `meta.dedupKey`，DB `dedup_key` 列与 record 内字段任一存在即生效），**一旦命中就不再参与文本匹配**；其它 transcript 行（无论是否带 `run_id`）按投影输出顺序遍历其 user 文本（`meta.synthetic` 的注入文本排除在外，引擎注入不得抢认真实用户锚点），与同 session 尚未认领的非合成 user 锚点按 `seq` 升序精确匹配，认领第一个相同文本。按文本分组的锚点队列使用单调游标，避免每条候选反复扫描全部锚点。没有精确匹配就留空；不得因行的 `run_id`、时间/位置顺序或 `messages` 锚点内容推测归属。助手文本仍按 run 归组：显式 `run_id` 行使用该 ID，session-scoped 行沿用 transcript 分段得到的 run（单 run 会话兜底，见 PR②a/#81）。
+The projection attribution of user messages must also be deterministic: `<sessionId>:input:<messageId>` maps exactly by message ID (after PR②b the discriminator = the `meta.dedupKey` brought out by the official projection; it takes effect if either the DB `dedup_key` column or the field inside the record exists), **once it hits, it no longer participates in text matching**; other transcript rows (whether or not they carry `run_id`) traverse their user text in projection-output order (the injected text of `meta.synthetic` is excluded — engine injection must not hijack a real user anchor), and are matched exactly against the not-yet-claimed non-synthetic user anchors of the same session by `seq` ascending, claiming the first identical text. The anchor queue grouped by text uses a monotonic cursor, to avoid each candidate repeatedly scanning all anchors. With no exact match, leave it blank; do not infer attribution from a row's `run_id`, time/position order, or the `messages` anchor content. Assistant text is still grouped by run: an explicit `run_id` row uses that ID, and session-scoped rows use the run derived from transcript segmentation (single-run-session fallback, see PR②a/#81).
 
-### 落点与可替换性
+### Landing points and replaceability
 
-- **投影逻辑收敛到单一模块** `portal/src/session-view.js`，读路径只经它。**读侧已换本仓投影 `portal/src/display-projection.js`（来源见文件头）（#95 闭环）**：
-  「文本 / blocks / reasoning / 折叠」的推导自 PR②b 起由本仓
-  `projectTranscriptForDisplay(records)`（`portal/src/display-projection.js`，来源见文件头）提供，
-  **自研部分只剩锚点元数据映射**。官方投影不承担、仍由 station 承担的三条规则：
-  ① **锚点元数据**（`id`/`seq`/`run_id`/`attachments`/`synthetic`/`created_at` 取自 `messages` 锚点行——引擎没有「消息行」概念）；
-  ② **助手文本的 run 归属**（投影输出不带 `run_id`，而 UI 的助手气泡必须落到某个 run：显式 `run_id` 列 → 该 run、
-  session-scoped 行沿用 transcript 分段、单 run 会话兜底）；
-  ③ **非 `:input:` 行的 user 锚点认领**（引擎轮记录带的是**轮级** dedupKey、没有 messageId，崩溃 run 的用户文本又只存在于
-  后续 run 的历史快照里 → 这类行仍按「内容精确相等」认领；带 `<sessionId>:input:<messageId>` 的行一律用
-  `meta.dedupKey` 精确映射，不再参与内容匹配）。
-  按官方契约，**投影输出形状是稳定契约面**（`role`/`text`/`blocks`/`toolCalls`/`reasoning`/`folded`/`round`/`ts`/`meta`），
-  `RoundRecord` 内部字段不是 → 本模块不再读 `messages`/`response`/`foldedPayload` 的结构；未知 `meta` 键忽略。
-  展示口径的两点细化：`reasoning` 与正文分离（不进 DTO `content`）；折叠轮按官方规则展示
-  「摘要 + 范围 + 导航指针」，`foldedPayload` 原文不进对话流（DTO 是锚点驱动的、没有可承载官方 system 折叠行的锚点，
-  故折叠摘要只在该 run 无自身助手正文时顶上——与契约 ③「显示的是历史消息」一致）。折叠呈现的**结构化数据来源是 `folded.facts`（#816）**（title / 区间 / origin / 工具足迹等，逐子键缺席即不知道），但 `foldedPayload` 原文仍不进对话流。会话级折叠索引 `session.folds[]`（#816 第②步）是常驻条的数据源；它不受消息窗口限制。
-- **对话流 DTO 透传投影展示字段（issue #188）**：`GET /api/sessions/:id` 的助手锚点 DTO 增带本仓投影的
-  `toolCalls`/`reasoning`/`blocks`（**逐字、原名透传**，无则不写该键——不塞 `undefined`/`null` 占位）；
-  宿主独有的 UI 元数据（`id`/`run_id`/`seq`/`attachments`/`synthetic`/`created_at`）语义与命名不变。
-  前端**加载/刷新路径**据此重建工具卡片与推理展示（reasoning 与正文分离、默认收起可展开），与实时/历史事件流
-  **共用同一 `toolCards` Map 按 callId 幂等归并** → 同一调用只渲染一张卡片；实时增量流（SSE）行为不变。
-  erix-agent 0.16.0 起投影提供稳定的视图键 `turn.key` / `toolCalls[].key`（单次投影内唯一、同输入确定性、
-  由输入位置生成；**不是持久 ID、也不是 provider `tool_use.id`**）——上游 #100（`toolCalls[].id` 可选/可重复）
-  由此交付：DTO 逐字透传 `toolCalls[].key` 与 `turnKeys`（run 聚合各轮的 `turn.key`），前端在 provider `id`
-  缺失时用上游 `key`，仅当两者都缺失才回退「锚点消息 id + 投影内块序号」兜底键（宿主不向上游形状注入字段，#95 红线）。
-   **例外（issue #283）已于 #303 退役**：引擎 0.34.0 起 `toolCalls[].durationMs` 由投影自己给出，宿主**不再**
-   在投影之后追加时长（那条按 `(run_id, call_id)` 读自家 `tool_calls` 的 join 已删，再读它会被守卫拦）。
-   宿主只剩一件防御：上游偶发写出非有限数时**剥键**（不落 0），剥键才拷新对象。口径见 `docs/api/portal.md` §4.2
-   与 `docs/data/model.md` §1.13（存量核对）。
-- **写侧（契约①）实现分工已换到引擎 API**（erix-agent 0.15.0 `appendUserTurn`，上游 #97 闭环）：POST 事务内的预写由引擎承担 round 推导、dedupKey 生成、record 形态与幂等判据；station 只提供极小 store 适配器 `portal/src/transcript-store.js`（`load`/`appendRound` 复用调用方事务 client，落库列形态与原手搋时代逐列等价，「先写 transcript 再入队」顺序不变）。幂等主判据从 DB `ON CONFLICT` 换为引擎按 dedupKey 的 load 判据（顺序重放），`ON CONFLICT` 保留作并发最后防线（同 key 并发由 session `FOR UPDATE` 串行化，满足引擎「在接收事务内发起」的前提）。**0.17.0 起预写走点查快路径**（store 成对实现 `loadByDedupKey`/`loadMaxRound`，上游 #157 / station #193）：事务内不再全量 load——先按 dedupKey 点查，命中即返回既有 record；未命中才取 `MAX(round)` 派生 round 后 `appendRound`，成本不再随 session 行数增长。
-- 与上游 ADR-018/0.12–0.14 契约的关系：本契约只涉及**读/展示侧**；写侧由 portal 先提交 session transcript、worker 再 resume 的多轮模式见上游 issue #135（本契约 ① 即其实现在 station 的收敛，0.15.0 后由 `appendUserTurn` 承接）。
+- **Projection logic converges into a single module** `portal/src/session-view.js`, and the read path goes only through it. **The read side has switched to this repo's projection `portal/src/display-projection.js` (source see the file header) (closes the loop on #95)**:
+  the derivation of "text / blocks / reasoning / folding" has been provided since PR②b by this repo's
+  `projectTranscriptForDisplay(records)` (`portal/src/display-projection.js`, source see the file header),
+  **the only in-house part left is the anchor-metadata mapping**. The three rules the official projection does not undertake and station still does:
+  ① **anchor metadata** (`id`/`seq`/`run_id`/`attachments`/`synthetic`/`created_at` taken from the `messages` anchor row — the engine has no concept of a "message row");
+  ② **run attribution of assistant text** (the projection output does not carry `run_id`, yet the UI's assistant bubble must land on some run: an explicit `run_id` column → that run,
+  a session-scoped row uses transcript segmentation, single-run-session fallback);
+  ③ **user-anchor claiming for non `:input:` rows** (what the engine's per-turn record carries is a **turn-level** dedupKey, with no messageId, and the user text of a crashed run exists only in
+  the historical snapshot of later runs → such rows are still claimed by "exact content equality"; rows carrying `<sessionId>:input:<messageId>` uniformly use
+  `meta.dedupKey` for exact mapping and no longer participate in content matching).
+  Per the official contract, **the projection output shape is a stable contract surface** (`role`/`text`/`blocks`/`toolCalls`/`reasoning`/`folded`/`round`/`ts`/`meta`),
+  the `RoundRecord` internal fields are not → this module no longer reads the structure of `messages`/`response`/`foldedPayload`; unknown `meta` keys are ignored.
+  Two refinements to the display stance: `reasoning` is separated from the body (not put into the DTO `content`); a folded turn, per the official rules, displays
+  "summary + range + navigation pointer", and the `foldedPayload` original text does not enter the conversation stream (the DTO is anchor-driven, with no anchor able to carry the official system fold row,
+  so the fold summary only tops up when that run has no assistant body of its own — consistent with contract ③ "what is displayed is the historical messages"). The **structured data source of the fold rendering is `folded.facts` (#816)** (title / interval / origin / tool footprint, etc., a missing sub-key means unknown), but the `foldedPayload` original text still does not enter the conversation stream. The session-level fold index `session.folds[]` (#816 step ②) is the data source for the resident bar; it is not limited by the message window.
+- **The conversation-stream DTO passes through the projection display fields (issue #188)**: the assistant anchor DTO of `GET /api/sessions/:id` additionally carries this repo's projection
+  `toolCalls`/`reasoning`/`blocks` (**verbatim, passed through under the original names**, and if absent the key is not written — no `undefined`/`null` placeholder stuffed in);
+  the host's own UI metadata (`id`/`run_id`/`seq`/`attachments`/`synthetic`/`created_at`) keeps its semantics and naming unchanged.
+  The front end's **load/refresh path** rebuilds tool cards and reasoning display accordingly (reasoning separated from the body, collapsed by default and expandable), and with the live/history event stream
+  **shares the same `toolCards` Map, merging idempotently by callId** → one call renders only one card; the live incremental stream (SSE) behavior is unchanged.
+  since erix-agent 0.16.0 the projection provides stable view keys `turn.key` / `toolCalls[].key` (unique within a single projection, deterministic for the same input,
+  generated from input position; **not a persistent ID, and not a provider `tool_use.id`**) — upstream #100 (`toolCalls[].id` optional/repeatable)
+  is delivered by this: the DTO passes `toolCalls[].key` and `turnKeys` through verbatim (run aggregates each turn's `turn.key`); when the provider `id`
+  is missing the front end uses the upstream `key`, and only when both are missing does it fall back to an "anchor message id + in-projection block index" fallback key (the host does not inject fields into the upstream shape, #95 red line).
+   **The exception (issue #283) was retired at #303**: since engine 0.34.0 `toolCalls[].durationMs` is given by the projection itself, the host **no longer**
+   appends a duration after the projection (that join which read its own `tool_calls` by `(run_id, call_id)` has been deleted, reading it again will be blocked by the guard).
+   The host keeps only one defense: when upstream occasionally writes out a non-finite number it **strips the key** (not storing 0), and only when stripping does it copy a new object. The stance is in `docs/api/portal.md` §4.2
+   and `docs/data/model.md` §1.13 (existing-data reconciliation).
+- **The write side (contract ①) implementation division of labor has switched to the engine API** (erix-agent 0.15.0 `appendUserTurn`, closes the loop on upstream #97): the pre-write inside the POST transaction is undertaken by the engine for round derivation, dedupKey generation, record form and idempotence discriminator; station only provides a minimal store adapter `portal/src/transcript-store.js` (`load`/`appendRound` reuse the caller's transaction client, the DB column form is column-by-column equivalent to the original hand-rolling era, the "write transcript first, then enqueue" order unchanged). The idempotence main discriminator switched from the DB `ON CONFLICT` to the engine's dedupKey-based load discriminator (sequential replay); `ON CONFLICT` is kept as the last concurrency defense (concurrency on the same key is serialized by the session `FOR UPDATE`, satisfying the engine's precondition of "initiated within the receiving transaction"). **Since 0.17.0 the pre-write goes through a point-query fast path** (the store implements `loadByDedupKey`/`loadMaxRound` in pairs, upstream #157 / station #193): inside the transaction there is no longer a full load — first a point-query by dedupKey, a hit returns the existing record immediately; only on a miss does it take `MAX(round)` to derive the round and then `appendRound`, so the cost no longer grows with the number of session rows.
+- Relationship with upstream ADR-018/0.12–0.14 contract: this contract only concerns the **read/display side**; the write-side multi-turn pattern where portal first commits the session transcript and worker then resumes is in upstream issue #135 (this contract's ① is precisely the convergence of its implementation in station, taken over by `appendUserTurn` since 0.15.0).
 
-### 逐行投影的载体口径与 #339 定性更正（issue #339，2026-10-22，零产品代码）
+### The carrier stance for per-row projection and the #339 characterization correction (issue #339, 2026-10-22, zero product code)
 
-**为什么这里要写一节**：0.23 之后「一轮 = 多行」——载体行 `<key>:engine:round:<n>`（正文已搬进
-`:msg:` 行、`messages` 为空）+ 正文行 `<key>:msg:<n>:<seq>`，崩溃恢复还会多写一行
-`<key>:engine:round:<n>:resume`。而本站 `projectSessionMessages` 是**逐行**喂官方投影的
-（`projectTranscriptForDisplay([record])` 一次一行，因为要把每个 turn 对应回它的 DB 行做 run 归属与键名分段）。
-逐行投影必须先回答一个上游没回答的问题：**这一轮的正文挂在哪个候选行上？** 这就是「载体」口径。
+**Why a section is needed here**: since 0.23 "one turn = multiple rows" — a carrier row `<key>:engine:round:<n>` (whose body has been moved into
+`:msg:` rows, `messages` empty) + body rows `<key>:msg:<n>:<seq>`, and crash recovery also writes an extra row
+`<key>:engine:round:<n>:resume`. And this station's `projectSessionMessages` feeds the official projection **row by row**
+(`projectTranscriptForDisplay([record])` one row at a time, because each turn must be mapped back to its DB row for run attribution and key-name segmentation).
+Per-row projection must first answer a question upstream never answered: **which candidate row does this turn's body hang on?** That is the "carrier" stance.
 
-**载体怎么取**（唯一落点 `portal/src/transcript-fold.js#isRoundCarrier` + `planFold`）：
+**How the carrier is picked** (the single landing point `portal/src/transcript-fold.js#isRoundCarrier` + `planFold`):
 
-- **候选** = key 以 `:round:<n>` 或 `:round:<n>:resume` 结尾的**非消息行**（`<key>:engine:round:<n>`、
-  `<key>:round:<n>`、`<key>:engine:round:<n>:resume`；谓词与上游 `store/message-rows.js` 同构）。
-- **每轮取行序第一个候选**（`group.carrier === -1` 守卫）；其余候选行**原样保留**（不被吞并、不改写）。
-- **行序** = 生产 SELECT 的 `ORDER BY round ASC, append_seq ASC`（与 `docs/api/portal.md` §9.8b S1 同一口径）；
-  `projectSessionMessages` 内部再用 `compareTranscriptRows`（`round` → `created_at`）**稳定**重排，两者一致时
-  「第一个」就是 `append_seq` 序的第一个。⚠ **已知边界（实测）**：`created_at` 与 `append_seq` 相反（时钟回拨）时
-  载体跟着 `created_at` 走——二级键是 `created_at`，`append_seq` **不参与**排序。两种序都已钉在
-  `portal/test/session-view-resume-carrier.test.js`。⚠ 另：`foldTranscriptRows` / `foldLedgerRecords`
-  **自己不排序**（排序是调用方的责任，与上游同形），所以「第一个载体」的口径只在**调用方排完序**之后成立。
-- **这是本站为「逐行投影」引入的选择，不是上游口径**：上游 `foldLedgerMessages` / `foldMessageRows`
-  **根本不认载体**——只按 `seq` 把消息拼回轮行，`round` 是分组键，没有「选哪个轮行」这一步。
-  所以「取第一个载体」不能当引擎读路径的既有语义去引用。
-- **下一片（引擎读路径折叠）会成为 `transcript-fold.js` 的第二个消费者** ⇒ 它必须复用同一份 `planFold`
-  （`foldTranscriptRows` 把 `recordOf` 注入化就是为了这个），**不许各写一份载体规则**。
+- **Candidate** = a **non-message row** whose key ends with `:round:<n>` or `:round:<n>:resume` (`<key>:engine:round:<n>`,
+  `<key>:round:<n>`, `<key>:engine:round:<n>:resume`; the predicate is isomorphic to upstream `store/message-rows.js`).
+- **Each turn takes the first candidate in row order** (the `group.carrier === -1` guard); the remaining candidate rows are **kept as-is** (neither merged away nor rewritten).
+- **Row order** = the production SELECT's `ORDER BY round ASC, append_seq ASC` (the same stance as `docs/api/portal.md` §9.8b S1);
+  inside, `projectSessionMessages` further **stably** re-sorts with `compareTranscriptRows` (`round` → `created_at`); when the two agree,
+  "the first one" is the first in `append_seq` order. ⚠ **known boundary ([measured])**: when `created_at` and `append_seq` disagree (clock rollback)
+  the carrier follows `created_at` — the secondary key is `created_at`, and `append_seq` **does not participate** in sorting. Both orders are already pinned in
+  `portal/test/session-view-resume-carrier.test.js`. ⚠ Also: `foldTranscriptRows` / `foldLedgerRecords`
+  **do not sort themselves** (sorting is the caller's responsibility, isomorphic to upstream), so the "first carrier" stance holds only **after the caller has sorted**.
+- **This is a choice this station introduced for "per-row projection", not the upstream stance**: upstream `foldLedgerMessages` / `foldMessageRows`
+  **do not recognize a carrier at all** — they only stitch messages back into turn rows by `seq`, `round` is a grouping key, and there is no "pick which turn row" step.
+  So "take the first carrier" cannot be cited as existing semantics of the engine's read path.
+- **The next slice (engine read-path folding) will become the second consumer of `transcript-fold.js`** ⇒ it must reuse the same `planFold`
+  (`foldTranscriptRows` making `recordOf` injectable is exactly for this); **no writing a separate carrier rule each**.
 
-**#339 定性更正（原判断有误，保留痕迹）**：§8.38 记的待查事项是「同轮同时存在 `…:engine:round:<n>` 与
-`…:engine:round:<n>:resume` 时，逐行投影可能给同一条 `tool_use` 出两张卡（一张有结果一张没有）」，并附了一句
-「0.22 上同样存在，不是 0.23 引入的回归」。复核后的更正：
+**The #339 characterization correction (the original judgment was wrong, the trace is kept)**: the to-be-investigated item recorded in §8.38 was "when the same round has both `…:engine:round:<n>` and
+`…:engine:round:<n>:resume`, per-row projection may render two cards for the same `tool_use` (one with a result, one without)", with an appended line
+"it also exists on 0.22, not a regression introduced by 0.23". The corrected judgment after re-review:
 
-- **机制成立**：同轮两个候选行**都带同一条 `tool_use`** 时，投影确实出 **2 张卡**（`call_id` 相同、视图 key 也
-  相同）；`:resume` 那条若不带 `tool_result`，就是「一张有结果一张没有」。已按实测钉成哨兵
-  （`portal/test/session-view-resume-carrier.test.js` 第 3/4 条）。
-- **可达性不成立 ⇒ 从「待修缺陷」改判为「已钉住的哨兵」**：① dev 真库对两种载体行做
-  `GROUP BY transcript_key, round HAVING count(*) > 1` ⇒ **0 行**；② 62 个会话的生产投影按 `(round, call_id)`
-  与 `(run_id, round, call_id)` 两种唯一性判据都是 **0 重复卡片**；③ 0.22 的 `src/loop/resume-manager.js`
-  有同轮互斥守卫（同轮不会两种载体并存）；④ 0.23 的 `src/loop/orchestrator.js` 写 `:resume` 行时是
-  `messages: cloneState(resumeEngineText)`，而 `resumeEngineText` 只收方向提示 / 达成 advisory 两种
-  **引擎控制文本**、不含 `tool_use` ⇒ 结构上给不出第二张卡。
-- **原句「0.22 上同样存在」是当时的误判**：0.22 的**读侧后果**（若真有双载体）与 0.23 同形，但**写侧产生不出**
-  这个形状（互斥守卫）。准确说法：**这个形状在 0.22 与 0.23 的写侧都不可达；它在读侧是已知退化面，由夹具哨兵钉住**。
-- **为什么不「顺手修掉」**：同轮多候选行时「只取一个」**已经就是**现有行为（取第一个）；剩下的差异全在
-  「第二个候选行自带正文」这件事上，而那正是写侧不可达的形状。为零可达面加读侧丢弃逻辑，只会引入
-  「静默丢内容」的风险（见下条底线）。
-- **判据纪律**：所有「是否重复」的判据**不许按 `run_id` 分组**——session 作用域行的 `run_id` 恒 **NULL**
-  （迁移 0015，`putSessionRound` 写 `VALUES (NULL, …)`），按它分组不增加任何信息、只可能把同轮的行判成不同组
-  （实测：一个 `run_id` 有值 + 一个 NULL 的同轮双载体，按 `(run_id, round, call_id)` 判「无重复」而 DTO 里确有
-  2 张卡 ⇒ 判据是死的）。硬判据用 `(round, call_id)`。
+- **The mechanism holds**: when the two candidate rows of the same round **both carry the same `tool_use`**, the projection does render **2 cards** (same `call_id`, and the same view key
+  too); if the `:resume` one does not carry `tool_result`, it is "one with a result, one without". Already pinned into a sentinel via [measured]
+  (cases 3/4 in `portal/test/session-view-resume-carrier.test.js`).
+- **Reachability does not hold ⇒ reclassified from "defect to fix" to "a pinned sentinel"**: ① running
+  `GROUP BY transcript_key, round HAVING count(*) > 1` on the two kinds of carrier rows in the dev real DB ⇒ **0 rows**; ② the production projection over 62 sessions, under both uniqueness discriminators `(round, call_id)`
+  and `(run_id, round, call_id)`, has **0 duplicate cards**; ③ 0.22's `src/loop/resume-manager.js`
+  has a same-round mutual-exclusion guard (two carriers never coexist in the same round); ④ when 0.23's `src/loop/orchestrator.js` writes the `:resume` row it is
+  `messages: cloneState(resumeEngineText)`, and `resumeEngineText` only collects two kinds of
+  **engine control text** — the direction hint / the reached advisory — and contains no `tool_use` ⇒ structurally it cannot produce a second card.
+- **The original sentence "it also exists on 0.22" was a misjudgment at the time**: 0.22's **read-side consequence** (if a double carrier really existed) is isomorphic to 0.23, but its **write side cannot produce**
+  this shape (the mutual-exclusion guard). The accurate statement: **this shape is unreachable on the write side of both 0.22 and 0.23; on the read side it is a known degraded surface, pinned by a fixture sentinel**.
+- **Why not "fix it in passing"**: with multiple candidate rows in the same round, "take only one" **already is** the existing behavior (take the first); all the remaining difference lies in
+  "the second candidate row carries its own body", which is exactly the shape the write side cannot reach. Adding read-side discard logic for a zero-reachability surface would only introduce
+  the risk of "silently dropping content" (see the bottom line below).
+- **Discriminator discipline**: no "is-it-duplicate" discriminator **may group by `run_id`** — a session-scoped row's `run_id` is always **NULL**
+  (migration 0015, `putSessionRound` writes `VALUES (NULL, …)`); grouping by it adds no information and can only judge the rows of the same round as different groups
+  ([measured]: a same-round double carrier with one `run_id` having a value + one NULL, judged "no duplicate" by `(run_id, round, call_id)` while the DTO really has
+  2 cards ⇒ the discriminator is dead). Use `(round, call_id)` as the hard discriminator.
 
-**底线：不许静默丢内容**（与上游 `foldMessageRows` 同一语义）：载体**不在场**（分页切在轮中间、崩溃早于轮行
-落盘）时，可折叠的消息行**原样留在数组里**——各自一条记录、`key` 与 `round` 都是它自己的、`partOf` 不合并、
-一个字节不改。**不是**丢掉，也**不是**拼成一条新记录。代价是这一页的投影出不了该轮的工具卡片（正文仍在库里，
-翻到带载体的那一页就能折回来）；这是可接受的降级，「内容丢失」不是。
+**Bottom line: no silently dropping content** (same semantics as upstream `foldMessageRows`): when the carrier is **absent** (pagination cut in the middle of a turn, or a crash before the turn row
+is persisted), the foldable message rows **stay in the array as-is** — each its own record, its `key` and `round` are its own, `partOf` is not merged,
+not one byte changed. **Not** dropped, and **not** stitched into a new record. The cost is that this page's projection cannot produce that turn's tool cards (the body is still in the DB,
+turn to the page that has the carrier and it folds back); this is an acceptable degradation, "content loss" is not.
 
-### 拆解（四个可独立验收的 PR）
+### Breakdown (four independently acceptable PRs)
 
-| PR | 内容 | 验收 |
+| PR | Content | Acceptance |
 |---|---|---|
-| **①读路径投影** | 定义投影 DTO 与派生规则（`id`/`seq`/`attachments`/`run` 归属/折叠呈现），`GET /api/sessions/:id` 改走投影；`messages` 仍双写（本 PR 不动写路径，保证可回退）；带**过渡兜底**：当前写路径尚未把用户输入落入 transcript 时，缺少可派生内容的锚点暂回退到自身内容 | 根 `npm test`、前端 `vue-tsc` + vitest、`wp3a`/`wp5` e2e；DTO 字段与语义不变 → **前端零改动** |
-| **②a 先落树再入队（本 PR）** | portal POST 事务内写 session transcript；删 runner 预写入分支；新增 0015 一次性回填历史 user 输入；删除 PR① 投影内容兜底 | 根 `npm test`、前端 typecheck/vitest；真机由主 agent 验证同 session 多轮、崩溃 resume 与 transcript/投影等价性（所有非合成消息内容有 transcript 证据且非空） |
-| **②b 停内容双写与切换数据源** | `messages` 降级为锚点行（停止写 `content`）；终态幂等比较从 `messages.final_text` 换到 transcript；AI 标题首条用户文本改从 transcript 取 | 根 `npm test`、前端两项、`wp3a`/`wp3b`/`wp5` e2e |
-| **②b-读侧（已完成，`feat-261008-11-display-projection`）** | 读侧文本/blocks/reasoning/折叠推导改由本仓投影 `projectTranscriptForDisplay`（`portal/src/display-projection.js`，来源见文件头）提供（#95 闭环），自研只剩锚点元数据映射；删除 PR① 的内容匹配用于 `:input:` 行的分支（改 `meta.dedupKey` 精确映射） | 根 `npm test`（0 失败）、前端 `vue-tsc` + vitest（272 项）；真机全库等价性由主 agent 复验 |
-| **②b-B1 文本读取点改源（已完成，`feat-261008-12b-reread-source`）** | `messages.content` 的 **6 个读取点已改源（B1）**：全部改从 transcript 投影取文本（共享模块 `portal/src/session-text.js`，内部复用 `session-view.js` 的 `projectSessionMessages`/`recordForProjection` 口径，不另写一份投影）——① AI 改名上下文、② 自动标题降级链首条、③ 话题漂移最新一条、④ claim ticket 的 `task`（按 `<sessionId>:input:<messageId>` 单行精确命中，`attachments` 仍取 `messages`）、⑤ issue #69 历史上行（锚点集合/排除/预算截断不变，只有正文改源）、⑥ 终态幂等比较的 `stored.final_text`。**本单不停写内容**（行为保持型）：`messages.content` 照旧写入，仅当投影对该锚点无证据时才 legacy 回退该列（迁移 0015 之前的行；legacy-only，不用于新会话） | 根 `npm test`（0 失败，基线 679 项全绿 + 新增 16 项）、前端 `vue-tsc` + vitest（272 项）；每个读取点至少 1 个「正文来自 transcript」断言，② 另含「输入行取不到时的回退顺序」用例 |
-| **②b-B2 停写内容（已完成，`feat-261008-12d-stop-write`）** | **`messages` 降级为纯锚点行**：仅剩的两个 `messages.content` 写入点（POST 用户行 / 终态 assistant 行）改写空串——用户输入的文本真相已由契约① 的 `appendUserTurn` 落树，终态答复由引擎写 transcript。assistant 行的「有终态文本才建行」前置条件**不变**（它决定要不要产生一条锚点），只是不再携带正文；`content` 列仍是 `text NOT NULL`（**baseline `schema.sql` 冻结、不改 DDL**）。**legacy 兜底保留**（新行 content 为空串 → 投影恒有证据 → 不会触发；兜底只对迁移 0015 之前的老行有意义）。`POST .../messages` 的 202 响应体 `message.content` 改为**回显请求正文**（不再从 `messages` 读回），否则前端 `send()` 渲染的用户气泡会变空。前瞻约束：**`synthetic = true` 的宿主注入行（judge/wrapup）必须仍写正文**（它在 transcript 里没有对应轮次，读侧 `session-view.js` 的 `anchor.synthetic === true` 分支与 `session-text.js` 的 `CASE WHEN synthetic THEN content END` 取的就是锚点自身文本）；当前全库无此类写入点，已用构造用例钉住（`session-text.test.js` / `session-view.test.js`） | 根 `npm test`（0 失败，基线 695 项→698 项）、前端 `vue-tsc` + vitest（272 项）；两个写入点各有「落库 content = 空串」断言，读路径既有投影/DTO 用例全绿；真机 `wp3a`/`wp3b`/`wp5` 由主 agent 复验 |
-| **②c 残留数据收敛（待做）** | 把 0015 之前的残留行补齐到 transcript 证据，再收敛/退役 `session-text.js` 的 legacy 兜底分支（B2 只停写、**不删兜底**：删了老会话就地丢正文） | 根 `npm test`、前端两项、e2e |
-| **③退役文本注入（已完成，`feat-261008-13-retire-history-injection`）** | **整链删除，不是收窄兜底**：claim ticket 的 `run.history` 字段、`tryClaim` 的历史查询与 `HISTORY_DEFAULTS`/`normalizeHistoryBudget`/`truncateHistory`、`session-text.js` 的 `fetchConversationTurns`（原第 ⑤ 个文本读取点）、`portal/src/config.js` 的 `historyMaxMessages`/`historyMaxBytes`（env `STATION_HISTORY_MAX_MESSAGES`/`STATION_HISTORY_MAX_BYTES` 一并下线，见 `docs/env.md`）、`RUN_START.history` 与 `history_count` 日志、`runner/lib/history.js`（`mapHistoryToInitialMessages`）全部退役。**定稿口径：会话上下文唯一来源 = transcript resume；空本子靠 ticket 的 `task`（引擎 round 0 种子）——引擎两个分支都永不传 `initialMessages`**（对齐上游 CLI `repl.js` 的 `...(resume ? {} : { initialUserMessage })`）。保留 `run.task`：空本子路径仍需要它，且它是 notes/标题的输入（`resolveFirstUserContent` 随之只取 `task`）。理由：写侧输入已在 POST 事务内由 `appendUserTurn` 落树（PR②a）、读侧正文真相 = transcript（PR②b），注入已成死重；且它正是 thinking 模型被上游拒的肇因（`reasoning_content must be passed back`，`deploy/migrations/0007` 头部实证） | 根 `npm test`（0 失败，691 项：690 通过 1 跳过；注入用例删除、新增 resume/空本子种子回归）、前端 `vue-tsc` + vitest（272 项）；`wp3b`/`wp5`/`wp6` e2e 与 FDE 镜像重建由主 agent 真机复验 |
+| **① read-path projection** | define the projection DTO and derivation rules (`id`/`seq`/`attachments`/`run` attribution/fold rendering), `GET /api/sessions/:id` goes through the projection; `messages` is still double-written (this PR does not touch the write path, to keep it rollback-able); with a **transition fallback**: when the current write path has not yet landed user input into the transcript, an anchor lacking derivable content temporarily falls back to its own content | root `npm test`, frontend `vue-tsc` + vitest, `wp3a`/`wp5` e2e; DTO fields and semantics unchanged → **zero front-end change** |
+| **②a land on the tree first, then enqueue (this PR)** | portal writes the session transcript inside the POST transaction; delete runner's pre-write branch; add a 0015 one-time backfill of historical user input; delete PR①'s projection content fallback | root `npm test`, frontend typecheck/vitest; on-device the main agent verifies same-session multi-turn, crash resume and transcript/projection equivalence (all non-synthetic messages have transcript evidence and are non-empty) |
+| **②b stop content double-write and switch the data source** | `messages` demoted to anchor rows (stop writing `content`); the terminal-state idempotence comparison switches from `messages.final_text` to the transcript; the AI title's first user text is now taken from the transcript | root `npm test`, the two frontend items, `wp3a`/`wp3b`/`wp5` e2e |
+| **②b-read side (done, `feat-261008-11-display-projection`)** | the read side's text/blocks/reasoning/folding derivation is now provided by this repo's projection `projectTranscriptForDisplay` (`portal/src/display-projection.js`, source see the file header) (closes the loop on #95), in-house only the anchor-metadata mapping remains; delete the branch PR① added for content-matching `:input:` rows (changed to `meta.dedupKey` exact mapping) | root `npm test` (0 failures), frontend `vue-tsc` + vitest (272 items); full-DB on-device equivalence re-verified by the main agent |
+| **②b-B1 change the text read points' source (done, `feat-261008-12b-reread-source`)** | **the 6 read points of `messages.content` have been re-sourced (B1)**: all take text from the transcript projection (shared module `portal/src/session-text.js`, internally reusing `session-view.js`'s `projectSessionMessages`/`recordForProjection` stance, not writing another projection) —— ① AI-rename context, ② auto-title fallback-chain head, ③ topic-drift latest one, ④ the claim ticket's `task` (exact single-row hit by `<sessionId>:input:<messageId>`, `attachments` still from `messages`), ⑤ issue #69 history rows (anchor set/exclusion/budget truncation unchanged, only the body is re-sourced), ⑥ the terminal-state idempotence comparison's `stored.final_text`. **This item does not stop writing content** (behavior-preserving): `messages.content` is still written as before, and only when the projection has no evidence for that anchor does legacy fall back to the column (rows before migration 0015; legacy-only, not used for new sessions) | root `npm test` (0 failures, baseline 679 items all green + 16 new), frontend `vue-tsc` + vitest (272 items); each read point has at least 1 "body from the transcript" assertion, ② additionally contains the "fallback order when the input row is not found" case |
+| **②b-B2 stop writing content (done, `feat-261008-12d-stop-write`)** | **`messages` demoted to pure anchor rows**: the last two `messages.content` write points (POST user row / terminal assistant row) now write an empty string —— the text truth of user input has already been landed on the tree by contract ①'s `appendUserTurn`, and the terminal answer is written to the transcript by the engine. The assistant row's precondition "create a row only if there is terminal text" is **unchanged** (it decides whether to produce an anchor), it just no longer carries the body; the `content` column is still `text NOT NULL` (**baseline `schema.sql` frozen, no DDL change**). **The legacy fallback is kept** (new rows have empty-string content → the projection always has evidence → it won't trigger; the fallback is only meaningful for old rows before migration 0015). The `POST .../messages` 202 response body's `message.content` is changed to **echo the request body** (no longer read back from `messages`), otherwise the user bubble rendered by the frontend `send()` would become empty. Forward constraint: **host-injected rows with `synthetic = true` (judge/wrapup) must still write the body** (they have no corresponding turn in the transcript; the read-side `session-view.js`'s `anchor.synthetic === true` branch and `session-text.js`'s `CASE WHEN synthetic THEN content END` take the anchor's own text); currently the whole DB has no such write point, already pinned with a constructed case (`session-text.test.js` / `session-view.test.js`) | root `npm test` (0 failures, baseline 695 items→698 items), frontend `vue-tsc` + vitest (272 items); each of the two write points has a "DB content = empty string" assertion, the read path's existing projection/DTO cases all green; on-device `wp3a`/`wp3b`/`wp5` re-verified by the main agent |
+| **②c residual-data convergence (to do)** | backfill the residual rows before 0015 to transcript evidence, then converge/retire `session-text.js`'s legacy fallback branch (B2 only stops writing, **does not delete the fallback**: deleting it would lose the body on old sessions on the spot) | root `npm test`, the two frontend items, e2e |
+| **③ retire the text injection (done, `feat-261008-13-retire-history-injection`)** | **whole-chain deletion, not narrowing the fallback**: the claim ticket's `run.history` field, `tryClaim`'s history query and `HISTORY_DEFAULTS`/`normalizeHistoryBudget`/`truncateHistory`, `session-text.js`'s `fetchConversationTurns` (originally the 5th text read point), `portal/src/config.js`'s `historyMaxMessages`/`historyMaxBytes` (env `STATION_HISTORY_MAX_MESSAGES`/`STATION_HISTORY_MAX_BYTES` retired too, see `docs/env.md`), `RUN_START.history` and the `history_count` log, `runner/lib/history.js` (`mapHistoryToInitialMessages`) all retired. **Finalized stance: the sole source of session context = transcript resume; an empty notebook relies on the ticket's `task` (the engine's round 0 seed) —— the engine's two branches never pass `initialMessages`** (aligned with upstream CLI `repl.js`'s `...(resume ? {} : { initialUserMessage })`). `run.task` is kept: the empty-notebook path still needs it, and it is the input to notes/title (`resolveFirstUserContent` accordingly only takes `task`). Reason: the write-side input has already been landed on the tree by `appendUserTurn` inside the POST transaction (PR②a), and the read-side body truth = transcript (PR②b), so the injection has become dead weight; and it is exactly the cause of thinking models being rejected upstream (`reasoning_content must be passed back`, evidenced in the `deploy/migrations/0007` header) | root `npm test` (0 failures, 691 items: 690 pass 1 skip; the injection cases deleted, resume/empty-notebook-seed regressions added), frontend `vue-tsc` + vitest (272 items); `wp3b`/`wp5`/`wp6` e2e and the FDE image rebuild re-verified on-device by the main agent |
 
-> **过渡兜底、回填决策与实测依据**：PR① 过渡兜底曾命中 30 次。真机全库检查发现 64 个会话中仅 2 个有 `:input:<messageId>` 行；抽查会话 `d86dda63-fc52-481c-9994-65ff29cb5eee` 的用户文本在整份 transcript 的 `record::text` 检索为 0 命中。原因是旧 POST 写路径只写 `messages`，未写 transcript。选择迁移 0015 回填而非删除旧会话，以保留历史数据并让旧会话继续渲染；回填只 INSERT、可幂等重放，随后删除投影兜底，缺证据内容留空。
+> **Transition fallback, backfill decision, and [measured] basis**: PR①'s transition fallback once hit 30 times. A full-DB on-device check found only 2 of 64 sessions have a `:input:<messageId>` row; spot-checking session `d86dda63-fc52-481c-9994-65ff29cb5eee`, its user text returns 0 hits when searching `record::text` across the whole transcript. The reason is that the old POST write path only wrote `messages`, not the transcript. We chose migration 0015's backfill rather than deleting old sessions, to preserve historical data and let old sessions keep rendering; the backfill only INSERTs, is idempotently replayable, then the projection fallback is removed, and content lacking evidence is left empty.
 
-### `messages` 列语义（P3 PR②b B2 定稿：`messages` = 纯锚点行）
+### `messages` column semantics (P3 PR②b B2 finalized: `messages` = pure anchor rows)
 
-| 列 | B2 后的语义 |
+| Column | Semantics after B2 |
 |---|---|
-| `seq` / `attachments` / `run_id` / `synthetic` / `created_at` | **`messages` 独占的 UI 元数据**（引擎没有「消息行」概念：seq 由 `chat_sessions.last_seq` 分配、`run_id` 是本平台外键）——永远从这里取 |
-| `content` | **只有两类行有意义**：① `synthetic = true` 的宿主注入行（judge/wrapup，transcript 里无对应轮次，正文只能落在本列）；② **legacy 数据**（迁移 0015 / B2 之前入档、正文仍留在本列的老行，仅由 `session-text.js` 的 legacy 兜底读）。**B2 之后的新行恒为空串**（列是 `text NOT NULL`，故写 `''` 而非 NULL，不改 DDL） |
+| `seq` / `attachments` / `run_id` / `synthetic` / `created_at` | **UI metadata exclusive to `messages`** (the engine has no concept of a "message row": seq is assigned by `chat_sessions.last_seq`, `run_id` is this platform's foreign key) —— always taken from here |
+| `content` | **only two kinds of rows are meaningful**: ① host-injected rows with `synthetic = true` (judge/wrapup, no corresponding turn in the transcript, the body can only land in this column); ② **legacy data** (rows archived before migration 0015 / B2 whose body still stays in this column, read only by `session-text.js`'s legacy fallback). **New rows after B2 are always an empty string** (the column is `text NOT NULL`, so it writes `''` rather than NULL, no DDL change) |
 
-两个写入点（`portal/src/sessions.js` 用户行、`portal/src/internal.js` 终态 assistant 行）均写 `''`；读侧（`session-view.js` 对话流 DTO + `session-text.js` 的 5 个文本读取点——原 6 个中的「claim 历史下行」已随 **PR③** 退役）一律从 transcript 官方投影取文。**读侧不得往 `content` 加新的兜底读**（除上表两类行）；新行的投影无证据时按契约④ 留空。
+The two write points (`portal/src/sessions.js` user row, `portal/src/internal.js` terminal assistant row) both write `''`; the read side (`session-view.js` conversation-stream DTO + `session-text.js`'s 5 text read points —— of the original 6, the "claim history downlink" was retired along with **PR③**) uniformly takes text from the transcript's official projection. **The read side must not add a new fallback read on `content`** (besides the two kinds of rows in the table above); when a new row's projection has no evidence it is left empty per contract ④.
 
-### 已裁决（UI 轮号口径，2026-10-08）
+### Adjudicated (UI round-number stance, 2026-10-08)
 
-**默认不显示每轮轮号**（issue #190 裁决）。核实结论：对话流 DTO **从未带 `round` 字段**、前端也从未渲染轮号（用户看到的横条是 judge/停止提示）；行业（ChatGPT/Claude/Cursor/Cline/pi web）同样不标轮号。
+**By default the per-turn round number is not shown** (adjudicated in issue #190). Verification conclusion: the conversation-stream DTO **never carried a `round` field**, and the frontend never rendered a round number (the horizontal bar users see is the judge/stop hint); the industry (ChatGPT/Claude/Cursor/Cline/pi web) likewise does not label round numbers.
 
-口径澄清：**轮 ≠ 工具调用次数**——轮 = 模型被调用一次（think→act 往返），一轮内可调 0 个或多个工具（真机实测一轮最多 49 个工具调用）。轮是**诊断量**（真机 58 个 run 中 7 个以 `max_rounds_cap` 收尾），不是进度条。
+Stance clarification: **a round ≠ the number of tool calls** —— a round = the model being called once (a think→act round trip), within one round 0 or more tools may be called (on-device [measured]: a single round had at most 49 tool calls). A round is a **diagnostic quantity** (7 of 58 on-device runs ended with `max_rounds_cap`), not a progress bar.
 
-轮号只保留在**有信息量的位置**：① 折叠横幅的**范围**（`已压缩第 r1–r2 轮`，DTO 的 `folded.foldedRoundRange`，#189）；② run 摘要（按需）；③ 调试开关（按需）。「该不该新开会话」的真实需求转 **#197**（消息数 + 已压缩次数 + 提示；已压缩 = 引擎在丢早期细节的真信号）。
+The round number is kept only in **positions with information value**: ① the fold banner's **range** (`已压缩第 r1–r2 轮` — i.e. "compacted rounds r1–r2"; the DTO's `folded.foldedRoundRange`, #189); ② the run summary (on demand); ③ a debug switch (on demand). The real need behind "should we open a new session" is turned into **#197** (message count + compaction count + hint; compaction = the real signal that the engine is dropping early details).
 
-### 已裁决（折叠呈现三件，#816 第③⑥步）
+### Adjudicated (three pieces of fold rendering, #816 steps ③⑥)
 
-数据源是 `session.folds[]`（会话级、**恒在**、不受 `messages` 窗口限制；契约见 `docs/api/portal.md` 的 `session.folds[]` 一节）；
-读侧收窄与派生全收在 `portal/frontend/src/lib/foldIndex.ts`（纯函数 + spec，模板只塞插值）。呈现三件各一句：
+The data source is `session.folds[]` (session-level, **always present**, not limited by the `messages` window; the contract is in the `session.folds[]` section of `docs/api/portal.md`);
+the read-side narrowing and derivation are all gathered in `portal/frontend/src/lib/foldIndex.ts` (pure functions + spec, the template only interpolates). The three rendering pieces, one sentence each:
 
-- **常驻条**：在消息流**上方、滚动容器之外**（所以不随滚动消失），一行 `已折叠 N 轮 · <最新一条的 headline>`，
-  `N` = 最新折叠的 `to`；`folds === []` 时一个字节都不出，点击切换展开面板。
-- **展开面板**：紧贴常驻条下方，逐条列**全部**折叠，一行 = `范围 · headline（与范围不同才给）· 工具足迹（· 摘要被夹断）`。
-- **右侧竖串**：36px、与消息流同一行、**不参与滚动**（容器 `relative` + 节点绝对定位），一个折叠一个点、
-  最新那条实心；hover 出卡（纯 CSS，不跟随鼠标），点节点 = 打开面板并滚到那一行；`<768px` 直接隐藏，不另做抽屉。
+- **Resident bar**: above the message stream, **outside the scroll container** (so it does not disappear with scrolling), one line `已折叠 N 轮 · <headline of the latest one>` (the emitted template is `🗜 已折叠 {rounds} 轮 · {headline}` at portal/frontend/src/i18n/locales/zh-CN.ts:190 — the leading `🗜 ` is part of what ships; gloss: "N rounds folded · <headline of the latest one>"),
+  `N` = the latest fold's `to`; when `folds === []` not one byte is emitted, and clicking toggles the expand panel.
+- **Expand panel**: right below the resident bar, listing **all** folds one by one, one line = `range · headline (given only when different from the range) · 工具足迹 ( · 摘要被夹断)` (the Chinese are the emitted UI tokens `工具足迹…` and `（摘要被夹断）` — the second one ships with full-width parentheses at portal/frontend/src/i18n/locales/zh-CN.ts:199; the English glosses are "tool footprint" / "summated UI tokens "tool footprint" / "summary truncated").
+- **Right-side vertical strip**: 36px, on the same row as the message stream, **not part of scrolling** (container `relative` + nodes absolutely positioned), one fold one dot,
+  the latest one solid; hover shows a card (pure CSS, does not follow the mouse), clicking a node = open the panel and scroll to that row; under `<768px` it is simply hidden, no separate drawer.
 
-三条口径（实现不许简化）：
+Three stances (the implementation must not simplify them):
 
-1. **竖串只画折叠，不画轮点**——轮是诊断量不是进度条（上一节已裁决），把轮点画上去就是把「跑了多少轮」重新当成进度条读。
-2. 节点位置是 `topPct = to / max(lastRound, maxTo) × 100`（钳到 0–100、保留 1 位小数）的**纯数学**，
-   **没有任何 DOM 测量**（不许 `ResizeObserver` / `getBoundingClientRect` / 滚动同步）：竖串与消息流的**高度**之间
-   没有契约关系，量来的高度只会随字体与窗口抖，而 `to / 总轮数` 是后端给的事实。`lastRound` 前端目前只能取
-   `session.compaction.lastRound`（对话流 DTO 从不带 `round`，`round_start` 只在实时与历史回放里可见），
-   拿不到就退化成「最后一条折叠落在 100%」——**这是有意降级，不是 bug**。
-3. **`origin=mechanical` 的折不显示 title**：实测它的 title 就是把范围又念一遍的模板句
-   （`早期第 1–6 轮（共 6 轮）已折叠。工具足迹：…`），摆上常驻条只是把同一个范围念第三遍 ⇒ 一律退回范围。
-   `semantic`（以及 `origin` 缺席的旧数据）用 title，但先剥前导 markdown 标题符号与首尾空白，剥完不足 6 字
-   或只剩 `#`/空白也退回范围（实测样本 `## 阶段` 即属此类，**退回是预期行为**）。
+1. **The vertical strip only draws folds, not round dots** —— a round is a diagnostic quantity, not a progress bar (already adjudicated in the previous section); drawing round dots onto it is again reading "how many rounds ran" as a progress bar.
+2. The node position is the **pure math** `topPct = to / max(lastRound, maxTo) × 100` (clamped to 0–100, 1 decimal kept),
+   **with no DOM measurement at all** (no `ResizeObserver` / `getBoundingClientRect` / scroll sync allowed): between the vertical strip and the message stream's **height** there
+   is no contractual relation, a measured height only jitters with font and window, while `to / total rounds` is a fact the backend gives. `lastRound` the frontend can currently only take from
+   `session.compaction.lastRound` (the conversation-stream DTO never carries `round`, `round_start` is only visible in real-time and history replay),
+   and if it cannot be gotten it degrades to "the last fold lands at 100%" —— **this is an intentional degradation, not a bug**.
+3. **Folds with `origin=mechanical` do not show a title**: [measured] that its title is just a template sentence that reads the range again
+   (`早期第 1–6 轮（共 6 轮）已折叠。工具足迹：…` — the emitted mechanical-fold summary "rounds 1–6 (of 6) folded. tool footprint: …"); putting it on the resident bar only reads the same range a third time ⇒ always fall back to the range.
+   `semantic` (and old data with `origin` absent) uses the title, but first strips leading markdown heading markers and leading/trailing whitespace; if after stripping fewer than 6 characters remain
+   or only `#`/whitespace remains, also fall back to the range (a [measured] sample `## 阶段` — "## phase" — belongs to this kind, **falling back is the expected behavior**).
 
-第④步（点竖串节点跳到消息流里的对应位置）**本步不做**：现在只做到「打开面板并滚到那一行」。
+Step ④ (clicking a vertical-strip node to jump to the corresponding position in the message stream) **is not done in this step**: for now it only goes as far as "open the panel and scroll to that row".
 
-**展开原文的正文 = 主对话同款气泡（#816 第④步b）**：`portal/frontend/src/components/MessageBubble.vue` 是消息气泡
-**唯一**的渲染本体（类名 / 时刻 / markdown 路径都只有一份），**流**与**折叠「查看原文」**共用它 ⇒ 展开原文看到的
-就是主对话那只 `.msg.<role>` 气泡，**不是**「角色标签 + 一段文本块」（旧的 `folded-original-role` 就此退役）。
-理由回到契约 ③：**历史呈现的永远是未折叠原文**，折叠只作用于**模型上下文**，不改变历史呈现——同一份字节
-在两个位置就该长同一张脸。`reasoning` 与工具行仍是纯文本（#389：命令行/独白里 `*` `_` 遍地，不格式化）。
+**The expand-original body = the same bubble as the main conversation (#816 step ④b)**: `portal/frontend/src/components/MessageBubble.vue` is the message bubble's
+**sole** rendering body (class name / timestamp / markdown path each have only one copy), and the **stream** and the fold's "view original" both share it ⇒ what you see on expand-original
+is exactly the main conversation's `.msg.<role>` bubble, **not** "a role label + a text block" (the old `folded-original-role` retires here).
+The reason returns to contract ③: **what history renders is always the un-folded original**; folding only acts on the **model context**, it does not change history rendering —— the same bytes
+in two positions should wear the same face. `reasoning` and the tool line are still plain text (#389: command lines / monologues are littered with `*` `_`, do not format).
 
 ---
 
-## 7. 红线与验收口径
+## 7. Red lines and acceptance stances
 
-- 红线：会话内容只走 IPC 内存、不进日志（对齐 #38 models 纪律）；引擎包改动只经上游 issue，station 不 fork 引擎
-- token 预算：交给引擎 compaction 语义，宿主不再手动截断字节（#70 的截断保留为兜底）
-- 验收（P2 后）：同 session 第 N 轮，模型能引用第 N-1 轮的**工具调用级细节**（如「刚写的 server.js 用了 4008 端口」），而非文本复述；执行崩溃恢复不丢会话；UI 轮号口径**已裁决：默认不显示**（#190，详见 §6 末「已裁决」）
+- Red line: session content only goes through IPC memory, never into logs (aligned with the #38 models discipline); changes to the engine package go only through upstream issues, station does not fork the engine
+- token budget: handed to the engine's compaction semantics, the host no longer manually truncates bytes (#70's truncation is kept as a fallback)
+- Acceptance (after P2): in the same session's Nth round, the model can cite the (N-1)th round's **tool-call-level details** (e.g. "the server.js just written used port 4008"), not a text restatement; execution crash recovery does not lose the session; the UI round-number stance **is adjudicated: not shown by default** (#190, see the "Adjudicated" at the end of §6)
