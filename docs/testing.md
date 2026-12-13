@@ -1,164 +1,156 @@
-# 测试与验收契约（testing.md）
+# Testing & Acceptance Contract (testing.md)
 
-> 状态：**契约基线（补齐「阻塞 P1 交付」的 D5 缺口）**
-> 依据：全局约定 [`~/projects/AGENTS.md`](../../../projects/AGENTS.md) §2.2/§2.3/§3.2（下称「全局 §x」）、[`fde-platform.md`](design/fde-platform.md)（主规格，下称「规格 §x」）、[`topology.md`](design/topology.md)（H-B 拓扑单一事实来源，下称「topology §x」）、[`user-space.md`](design/user-space.md)（用户空间物化契约，下称「user-space §x」）、[`deploy-contract.md`](design/deploy-contract.md)（P1 部署契约，下称「deploy §x」）、[`runner-integration.md`](design/runner-integration.md)（容器内进程模型，下称「runner §x」）、[`portal.md`](api/portal.md)（portal API 契约，下称「portal §x」）、[`schema.sql`](data/schema.sql) + [`model.md`](data/model.md)（数据模型，下称「schema.sql §x」/「model §x」）、[`env.md`](env.md)（部署参数，下称「env §x」）。
+> Status: **contract baseline (closes the D5 gap that blocks P1 delivery)**
+> Basis: global conventions [`~/projects/AGENTS.md`](../../../projects/AGENTS.md) §2.2/§2.3/§3.2 (referred to below as "global §x"), [`fde-platform.md`](design/fde-platform.md) (master spec, "spec §x"), [`topology.md`](design/topology.md) (single source of truth for the H-B topology, "topology §x"), [`user-space.md`](design/user-space.md) (user-space materialization contract, "user-space §x"), [`deploy-contract.md`](design/deploy-contract.md) (P1 deployment contract, "deploy §x"), [`runner-integration.md`](design/runner-integration.md) (in-container process model, "runner §x"), [`portal.md`](api/portal.md) (portal API contract, "portal §x"), [`schema.sql`](data/schema.sql) + [`model.md`](data/model.md) (data model, "schema.sql §x" / "model §x"), [`env.md`](env.md) (deployment parameters, "env §x").
 >
-> **本文只定义「测什么、怎么测、什么算过」的契约与可执行验收方案，不写实现代码。** 每条命令都是本机可执行的（Node 22/24、`~/.dotnet`、python venv、docker 直连（本机 docker 组 quirk 见冷层）、psql 用 `postgres:16` 镜像），不出现伪命令。凡涉及「目标环境事实」的安全回归用例，本文区分「本机开发可跑」与「必须目标环境真机跑」两档，避免假通过。
+> **This document defines only the contract for "what to test, how to test, what counts as passing" and the executable acceptance plan; it does not write implementation code.** Every command is executable on the local machine (Node 22/24, `~/.dotnet`, python venv, direct docker access — the local docker-group quirk is in the cold layer — and psql via the `postgres:16` image); there are no pseudo-commands. For any security-regression case that involves "target-environment facts", this document separates two tiers, "runnable in local development" vs. "must run on a real target-environment machine", to avoid false passes.
 >
-> 全局约定（全局 §3.2）：**语法/编译保底 → 单测全绿 → 浏览器验证（playwright 截图 → vision 读图）**。本机无真实浏览器，浏览器验证用 Playwright MCP（全局 §2.2）+ vision MCP（全局 §2.3）。
+> Global convention (global §3.2): **syntax/compile floor → unit tests green → browser verification (Playwright screenshot → vision reads the image)**. There is no real browser on the local machine, so browser verification uses Playwright MCP (global §2.2) + vision MCP (global §2.3).
 
 ---
 
-## 0. 三条不变式（验收红线，先看）
+## 0. Three invariants (acceptance red lines, read first)
 
-验收的最终判据是仓库 [`README.md`](../README.md) 的三条不变式是否成立，任何测试若只验证到实现细节而没守住这三条，都不算过：
+The final acceptance verdict is whether the three invariants in the repo [`README.md`](../README.md) hold. Any test that verifies only implementation details without guarding these three does not count as passing:
 
-1. **容器是信任边界**：FDE 容器不 publish 端口、不挂 `docker.sock`、不持有平台密钥。
-2. **ingress 是唯一的路**：任何「绕过 Traefik 也能访问」的路径都是 bug。
-3. **DB 是状态的真相**：容器是牲口，重建后必须能从 DB + 卷恢复。
+1. **The container is the trust boundary**: an FDE container publishes no port, does not mount `docker.sock`, and holds no platform secret.
+2. **Ingress is the only path**: any route reachable "without going through Traefik" is a bug.
+3. **The DB is the source of truth for state**: containers are cattle and must be recoverable from DB + volumes after rebuild.
 
-每条必测清单（§3）都标注它守的是哪条不变式。
+Every must-test item (§3) is tagged with which invariant it guards.
 
 ---
 
-## 1. 测试分层与命令表
+## 1. Test layers and command table
 
-### 1.1 分层总表
+### 1.1 Layer overview
 
-| 层 | 目标 | 运行环境 | 命令（本机可执行） | 预期耗时 | 判定标准 |
+| Layer | Goal | Runtime | Command (executable locally) | Expected duration | Verdict criteria |
 |---|---|---|---|---|---|
-| **语法/编译保底** | 改动即查，零依赖 | 宿主 Node 22/24 | `node --check <file>`（JS）；`~/.dotnet/dotnet build`（.NET，当前项目无 .NET 代码，仅占位） | <1s/文件 | 退出码 0，无输出 |
-| **单测（unit）** | 纯逻辑：seq 分配、幂等键、hostname grammar、revision CAS、manifest 校验、暴露矩阵判定 | 宿主，`node --test` | `npm test`（项目 AGENTS.md §4）；需 `await using` 的测试加 Node 24：`PATH=~/.local/node24/bin:$PATH npm test` | 秒级 | 全绿（退出码 0），0 failed |
-| **卫生闸（临时目录）** | 本轮跑测不得在 `/tmp` 新增夹具残留 | 宿主 Node | `npm run check:tmp-hygiene`（跑测前先 `node scripts/check-tmp-hygiene.mjs snapshot`） | 秒级 | 退出码 0 = 本轮新增 0；1 = 有新增残留（文案点名前缀）或没基线；2 = 前缀清单为空（闸瞎了） |
-| **集成（integration）** | 真实 Postgres + 临时 docker 网络 + 伪造 FDE 容器，验证 DB 约束/路由/物化/租约 | 宿主 + 临时 `postgres:16` 容器 | §2.2 的临时栈命令 | 分钟级 | 每条断言有明确 exit code / 输出匹配 |
-| **端到端（e2e）** | 真机走通「登录→建项目→对话→工具卡片→停止」 | 本机 docker compose 平台栈 + Playwright MCP | §1.4 P1 验收清单 + §3.7 浏览器流程 | 十分钟级 | 截图 + vision 读图确认 + 关键断言通过 |
-| **安全回归（security）** | 网络隔离 / 认证 / 凭据红线，**必须真机** | 目标环境（部分可在本机开发环境跑通，见 §3.1） | §3.1/§3.2 命令 | 分钟级 | 逐条对应 topology §6.1 验收矩阵 |
+| **Syntax/compile floor** | check on every change, zero dependencies | host Node 22/24 | `node --check <file>` (JS); `~/.dotnet/dotnet build` (.NET — the current project has no .NET code, placeholder only) | <1s/file | exit code 0, no output |
+| **Unit tests** | pure logic: seq allocation, idempotency keys, hostname grammar, revision CAS, manifest validation, exposure-matrix verdict | host, `node --test` | `npm test` (repo AGENTS.md §4); tests needing `await using` add Node 24: `PATH=~/.local/node24/bin:$PATH npm test` | seconds | all green (exit code 0), 0 failed |
+| **Hygiene gate (temp dirs)** | this run's tests must not leave new fixture residue under `/tmp` | host Node | `npm run check:tmp-hygiene` (before running tests, first `node scripts/check-tmp-hygiene.mjs snapshot`) | seconds | exit code 0 = 0 new additions this run; 1 = new residue (the message names the prefix) or no baseline; 2 = the prefix list is empty (the gate is blind) |
+| **Integration tests** | real Postgres + temporary docker networks + fake FDE containers, verify DB constraints / routing / materialization / leases | host + a temporary `postgres:16` container | the §2.2 temporary-stack commands | minutes | each assertion has an explicit exit code / output match |
+| **End-to-end (e2e)** | complete "login → create project → converse → tool card → stop" on a real machine | local docker compose platform stack + Playwright MCP | the §1.4 P1 acceptance checklist + the §3.7 browser flow | tens of minutes | screenshot + vision reads the image to confirm + key assertions pass |
+| **Security regression** | network isolation / authentication / credential red lines, **must be on a real machine** | target environment (some can run in the local dev environment, see §3.1) | the §3.1/§3.2 commands | minutes | item-by-item against the topology §6.1 acceptance matrix |
 
-> **当前仓库状态（前置条件，B8）**：`portal/`、`runner/`、`deploy/` 已落地（含 `package.json`）。§1 的代码类命令（`npm test`、`node --check <文件>`）现可运行；本文命令随实现演进，**以仓库现状为准**。
-> 单测数量会随开发漂移，**不要把它当验收依据**——只看退出码与 failed 数。2026-10-08 快照：根 `npm test` **731 项 / 730 通过 / 1 跳过**、`runner/` **126 全绿**、`portal/frontend/` **302 全绿**（+ `vue-tsc`）。
+> **Current repository state (precondition, B8)**: `portal/`, `runner/`, `deploy/` have landed (including `package.json`). The code-class commands in §1 (`npm test`, `node --check <file>`) are runnable now; the commands in this document evolve with the implementation, so **rely on the current repository state**.
+> The unit-test count drifts with development, **do not treat it as an acceptance basis** — look only at the exit code and the failed count. 2026-10-08 snapshot: root `npm test` **731 items / 730 passed / 1 skipped**, `runner/` **126 all green**, `portal/frontend/` **302 all green** (+ `vue-tsc`).
 
-### 1.2 分层命令与判定
+### 1.2 Layered commands and verdicts
 
-#### 1.2.1 语法/编译保底
+#### 1.2.1 Syntax/compile floor
 
 ```bash
-# 每个改动过的 JS 文件（变量为占位，实现落位后用真实路径替换）
-PORTAL_JS="portal/src/foo.js"   # ⚠️ 模板占位：文件尚不存在，落地后换成真实改动文件
-RUNNER_JS="runner/src/bar.js"   # 同上
+# Every changed JS file (the variables are placeholders; swap in the real paths after implementation lands)
+PORTAL_JS="portal/src/foo.js"   # ⚠️ template placeholder: the file does not exist yet, replace it with a real changed file after it lands
+RUNNER_JS="runner/src/bar.js"   # same as above
 node --check "$PORTAL_JS"
 node --check "$RUNNER_JS"
-# 期望：退出码 0、无 stderr/stdout
+# Expectation: exit code 0, no stderr/stdout
 ```
 
-判定标准：`node --check` 对零依赖 Node ESM 文件只做语法校验；任何语法错误 → 立即修复，不进入下一步（全局 §3.2 保底）。
+Verdict criteria: `node --check` on a zero-dependency Node ESM file performs syntax validation only; any syntax error → fix immediately, do not proceed to the next step (the global §3.2 floor).
 
-#### 1.2.2 单测
+#### 1.2.2 Unit tests
 
 ```bash
 cd /home/devuser/projects/erix-station
-# ✅ 前置条件已满足：portal/ 与 package.json 已落地（数量见 §1.1 注，以实际输出为准）
-npm test                                    # 默认 Node 22
-PATH=~/.local/node24/bin:$PATH npm test     # 若测试用到 await using（Node 24）
+# ✅ precondition already satisfied: portal/ and package.json have landed (see the §1.1 note for counts, rely on the actual output)
+npm test                                    # Node 22 by default
+PATH=~/.local/node24/bin:$PATH npm test     # if the tests use await using (Node 24)
 ```
 
-判定标准：`node --test` 全绿。单测只测**纯逻辑**，禁止触碰真实 docker/DB/宿主路径（§2.1 隔离约定）。
+Verdict criteria: `node --test` all green. Unit tests test **pure logic** only, and are forbidden from touching real docker/DB/host paths (the §2.1 isolation rules).
 
-> **前端闸也只要一条命令**（#862 的返修）：`npm run check:frontend`（根目录 = `typecheck` + `vitest`，脚本里已 `env -u NODE_ENV`）。
-> **判定只认退出码，不许 grep 摘要行**：实测「用例全绿 + 一条**未捕获异常**」时 vitest 照旧打 `Test Files 101 passed / Tests 2154 passed`，
-> 但 **rc=1**——#862 就是这么漏过去的（`scrollIntoView` 在 jsdom 里不存在，抛在测试外面的事件回调里 ⇒ 没有一条用例失败，只有退出码知道）。
-> 另一个假因：**`NODE_ENV=production` 会让 `emitted()` 恒空** ⇒ 假红，所以下游脚本自己剥掩（人手工跑时也要 `env -u NODE_ENV`）。
+> **The frontend gate is also just one command** (the #862 rework): `npm run check:frontend` (root = `typecheck` + `vitest`; the script already does `env -u NODE_ENV`).
+> **The verdict is the exit code only, do not grep the summary line**: [measured] when "all cases green + one **uncaught exception**" occurs, vitest still prints `Test Files 101 passed / Tests 2154 passed`,
+> but **rc=1** — this is exactly how #862 slipped through (`scrollIntoView` does not exist in jsdom, thrown in an event callback outside any test ⇒ not a single case fails, only the exit code knows).
+> Another false cause: **`NODE_ENV=production` makes `emitted()` always empty** ⇒ false red, so downstream scripts strip it themselves (when a human runs it by hand, also use `env -u NODE_ENV`).
 
-> **随 `npm test` 一起跑的语法腿**：`npm test` 链了 `node scripts/check-integration-syntax.mjs`（单独跑：`npm run check:integration-syntax`）。活栈 e2e 脚本是「脚本里套脚本」（浏览器里跑的代码写成 `String.raw` 模板再送进容器），模板里混进一个反引号就会提前闭合外层模板——而**外层 `node --check` 照样合法**（#804 实测：单测与 `npm test` 全绿，只有真跑浏览器腿才炸），所以外层与内嵌片段两层都查；某文件出现 `String.raw` 字样却抠出 **0 段**、或全仓总段数为 0 ⇒ **直接红**（记号被改名/换引号后内层脚本就没人查了，「0 段也算全通过」是假绿）。边界说清：抠出来的是**未插值**的模板原文（`${…}` 在这条腿眼里是字面文本，内层要传值走 `cfg`），内层脚本本身**不许再写反引号**；语义对不对仍只能真跑一次浏览器腿（§1.2.3）。 **服务端文案的双语覆盖不设计数闸**（#803 走过一次，判据见 `docs/design/principles.md` §3）：进度看 issue #803 的账；已翻面的部分由单测钉（注册表 `label↔labelEn` parity = `RS-64`；缺省中文逐字不变 = `RS-66`/`RS-67`；HTTP 级错误文案 = `RS-API-13`），没翻的照旧出中文不是故障。
+> **The syntax leg that runs together with `npm test`**: `npm test` chains `node scripts/check-integration-syntax.mjs` (run alone: `npm run check:integration-syntax`). The live-stack e2e scripts are "scripts nested in scripts" (code that runs inside the browser is written as a `String.raw` template and then sent into the container); a single stray backtick inside the template closes the outer template early — yet **the outer `node --check` is still legal** (#804 [measured]: unit tests and `npm test` all green, only actually running the browser leg explodes), so both the outer layer and the embedded fragment are checked; if a file contains the `String.raw` marker but **0 segments** are extracted, or the whole-repo total segment count is 0 ⇒ **immediately red** (after the marker is renamed/quotes are swapped, no one checks the inner script anymore; "0 segments also count as all-passed" is false green). The boundary is spelled out: what is extracted is the **uninterpolated** template source (`${…}` is literal text to this leg; to pass values into the inner layer use `cfg`), and the inner script itself **must not write backticks**; whether the semantics are correct still can only be proven by actually running the browser leg once (§1.2.3). **Bilingual coverage of server-side copy does not design a counting gate** (#803 has been through this once, see the verdict at `docs/design/principles.md` §3): track progress in the #803 ledger; the flipped-over part is pinned by unit tests (registry `label↔labelEn` parity = `RS-64`; the default Chinese unchanged verbatim = `RS-66`/`RS-67`; HTTP-level error copy = `RS-API-13`), and the un-flipped part still emits Chinese, which is not a fault.
 
-> **临时目录卫生闸（#875，不进 `npm test` 主链）**：`npm run check:tmp-hygiene` —— 先 `node scripts/check-tmp-hygiene.mjs snapshot` 把 `/tmp` 当前清单落盘，跑完测试再 `check`；它只数**本轮新增**（存量不算账）、**只报不删**，前缀清单从 `portal runner test scripts` 的源码现取（闸里硬写前缀 = 假绿）。**判定只认退出码**：0 = 本轮新增 0，1 = 有新增残留（点名哪个前缀积了几个）或没基线可比较（不许假装 0），**2 = 现取清单为空**（扫描面变了 = 闸自己瞎了，不是干净）。单测：`portal/test/tmp-hygiene.test.js`。
-> **`check` 是「相对基线的增量」，不是存量（#880）**：同一条命令实测过增量 **604** / 存量 **264,163**，差三个数量级。
-> 所以增量输出里会带基线年龄（`基线写入于 …（距今 n 分钟）`），要**存量**用 `node scripts/check-tmp-hygiene.mjs check --all`
-> （只读、不删；它按现取前缀直接数 `/tmp`，把基线里的存量也算进来）。**别把增量当总账**——`portal/test/tmp-hygiene.test.js` 的 ⑧⑨ 两格钉着这两件事。
+> **Temp-directory hygiene gate (#875, not in the `npm test` main chain)**: `npm run check:tmp-hygiene` — first `node scripts/check-tmp-hygiene.mjs snapshot` to write the current `/tmp` manifest to disk, run the tests, then `check`; it counts only **this run's new additions** (existing inventory is not charged), **only reports, never deletes**, and the prefix list is read live from the source of `portal runner test scripts` (hard-writing prefixes into the gate = false green). **The verdict is the exit code only**: 0 = 0 new additions this run, 1 = new residue (naming which prefix accumulated how many) or no baseline to compare against (must not pretend it is 0), **2 = the live-read list is empty** (the scan surface changed = the gate itself is blind, not clean). Unit test: `portal/test/tmp-hygiene.test.js`.
+> **`check` is "the increment relative to the baseline", not the inventory (#880)**: the same command [measured] an increment of **604** / an inventory of **264,163**, three orders of magnitude apart.
+> So the incremental output carries the baseline age (`基线写入于 …（距今 n 分钟）`, i.e. "baseline written at … (n minutes ago)"), and to get the **inventory** use `node scripts/check-tmp-hygiene.mjs check --all`
+> (read-only, does not delete; it counts `/tmp` directly by the live-read prefixes, including the baseline's inventory). **Do not mistake the increment for the total ledger** — cells ⑧⑨ of `portal/test/tmp-hygiene.test.js` pin these two facts.
 
-> **纯判据集成闸（#938 四轮，不进 `npm test` 主链）**：`npm run test:integration:pure`
-> —— `node --test` 直跑 7 支活栈 e2e 脚本的**未点名腿**。**用途只有一件：抓藏在集成脚本里的过期断言**
-> ——根 `npm test`（`node --test` 只扫 `test/` + 语法检查，`package.json:11`）**不覆盖** `portal/integration/*.mjs`，
-> 所以一支集成脚本里与共享判据相反的旧钉，可以在「根 `npm test` RC=0」的绿底下藏一整轮（#938 四轮就抓到一处：
-> `admin-locale` 钉 `net::ERR_CONNECTION_REFUSED ⇒ false` 与三轮分类器相反）。判定只认退出码，要求 RC=0。
+> **Pure-verdict integration gate (#938 round four, not in the `npm test` main chain)**: `npm run test:integration:pure`
+> —— `node --test` runs the **unnamed legs** of 7 live-stack e2e scripts directly. **Its only purpose: catch stale assertions hidden inside integration scripts**
+> —— the root `npm test` (`node --test` only scans `test/` + syntax checks, `package.json:11`) **does not cover** `portal/integration/*.mjs`,
+> so a stale pin inside an integration script that contradicts the shared verdict can hide for a whole round under the green of "root `npm test` RC=0" (#938 round four caught exactly one such case:
+> `admin-locale` pins `net::ERR_CONNECTION_REFUSED ⇒ false`, contradicting the three-round classifier). The verdict is the exit code only, requires RC=0.
 >
-> **它不是只读闸——未点名也照样碰活栈**：四支在模块加载就 `await gather()`（`seat-content-e2e.mjs:302`、
-> `llm-usage-e2e.mjs:369`、`user-usage-e2e.mjs:345`、`version-surface-e2e.mjs:276`）；`version-surface-e2e.mjs:193`
-> 无条件 `GET /api/health`；`admin-nav-cols-e2e.mjs:819-832`、`llm-usage-e2e.mjs:395-405`、`user-usage-e2e.mjs:371-383`
-> 的**未认证 H0 GET** 也照样执行——其中 llm/user 两支的 H0 最多重试 3 次、单次 20s 超时（`llm-usage-e2e.mjs:147-169`、
-> `user-usage-e2e.mjs:167-188`），所以坐标是**黑洞**（不是立即拒绝）时可能撞上测试超时让 RC≠0。
+> **It is not a read-only gate — even unnamed, it still touches the live stack**: four call `await gather()` at module load (`seat-content-e2e.mjs:302`,
+> `llm-usage-e2e.mjs:369`, `user-usage-e2e.mjs:345`, `version-surface-e2e.mjs:276`); `version-surface-e2e.mjs:193`
+> unconditionally does `GET /api/health`; the **unauthenticated H0 GET** of `admin-nav-cols-e2e.mjs:819-832`, `llm-usage-e2e.mjs:395-405`, `user-usage-e2e.mjs:371-383`
+> is executed as well — of these, the llm/user two scripts retry the H0 up to 3 times with a 20s per-attempt timeout (`llm-usage-e2e.mjs:147-169`,
+> `user-usage-e2e.mjs:167-188`), so when the coordinate is a **black hole** (not an immediate refusal) it may hit the test timeout and make RC≠0.
 >
-> **为什么喂空凭据文件**：命令里把 `ADMIN_PASSWORD_FILE` 与 `E2E_FDE_PASSWORD_FILE`（七支实际认的这两个名字）
-> 都指到仓库内的**存在的空文件** `portal/integration/testdata/no-creds`。`credFiles()` 在 env 设了时**只用 env 那条、
-> 不回落**默认清单（`user-usage-e2e.mjs:89-92`），`readCred()`/`readPassword()` 把空内容读成 `null`（`:230-234`、
-> `llm-usage-e2e.mjs:211-218`、`version-surface-e2e.mjs:163-168`）⇒ 依赖登录的腿按 `probe.reasons` skip。
-> **写操作只有两条**（都会改额度）：`llm-usage-e2e.mjs:476`（H2）与 `user-usage-e2e.mjs:535`（H5）——实测在新闸里
-> 都是 `# SKIP`。其余写入口不执行：`admin-locale` 的 `PATCH` 与 `psql UPDATE`（`:878` ⇒ `:197`）在 UI 腿里、未点名时
-> `:668-671` 早退；`prompts-effective` 的负例 `POST` 与写入/复位 `PUT`（`:317`、`:327`、`:345`）挂在 A1–A3，未点名时
-> `gather()` 在 `:220-271` 记原因返回 ⇒ 三条都 skip。**别被日志骗**：输出里两行
-> `清理没成功（不影响判据）：docker exec psql: could not connect to server` **不是**真连库，是 `:925`/`:931` 两条
-> 纯判据用例注入的假 `runPsql`（`boom` 抛的正是这句话）。
+> **Why feed empty credential files**: the command points both `ADMIN_PASSWORD_FILE` and `E2E_FDE_PASSWORD_FILE` (the two names the seven scripts actually honor)
+> to an **existing empty file** inside the repo, `portal/integration/testdata/no-creds`. When env is set, `credFiles()` **uses only that env entry and does not fall back**
+> to the default candidate list (`user-usage-e2e.mjs:89-92`), and `readCred()`/`readPassword()` read empty content as `null` (`:230-234`,
+> `llm-usage-e2e.mjs:211-218`, `version-surface-e2e.mjs:163-168`) ⇒ legs that depend on login skip per `probe.reasons`.
+> **There are only two write operations** (both change quota): `llm-usage-e2e.mjs:476` (H2) and `user-usage-e2e.mjs:535` (H5) — [measured] both are `# SKIP` in the new gate.
+> The other write entry points do not execute: `admin-locale`'s `PATCH` and `psql UPDATE` (`:878` ⇒ `:197`) are inside the UI leg and, when unnamed, exit early at
+> `:668-671`; `prompts-effective`'s negative `POST` and write/reset `PUT` (`:317`, `:327`, `:345`) hang off A1–A3, and when unnamed
+> `gather()` records the reason and returns at `:220-271` ⇒ all three skip. **Do not be fooled by the log**: the two lines in the output
+> `清理没成功（不影响判据）：docker exec psql: could not connect to server` ("cleanup failed (does not affect the verdict): docker exec psql: could not connect to server") **are not** a real DB connection, they are the fake `runPsql`
+> injected by the two pure-verdict cases at `:925`/`:931` (`boom` throws exactly this sentence).
 >
-> **所以这条闸证明的是**：集成脚本里的**纯判据断言**没过期。**它不证明任何依赖有效凭据的功能腿跑过**
-> （未认证的 H0 与 `/api/health` 仍会跑，那是另一回事）。要验功能腿必须点名 `E2E_UI=1` / `E2E_HTTP=1`。
-#### 1.2.3 集成（临时栈）
+> **So what this gate proves is**: the **pure-verdict assertions** inside the integration scripts are not stale. **It does not prove that any feature leg depending on valid credentials has run**
+> (the unauthenticated H0 and `/api/health` still run, that is a separate matter). To verify a feature leg you must name `E2E_UI=1` / `E2E_HTTP=1`.
+#### 1.2.3 Integration (temporary stack)
 
-临时栈起停命令见 §2.2。集成测试用 `node --test` 或独立脚本驱动，但**必须**满足 §2.2 的隔离与清理约定；判定 = 测试进程退出码 0 + 临时资源（容器/网络/数据卷）已清理（§2.2.4）。
+The temporary-stack up/down commands are in §2.2. Integration tests are driven by `node --test` or standalone scripts, but **must** satisfy the §2.2 isolation and cleanup rules; the verdict = the test process exit code 0 + the temporary resources (containers/networks/data volumes) already cleaned up (§2.2.4).
 
-> **另一档集成：活栈 e2e（不新起隔离栈）**——`portal/integration/version-surface-e2e.mjs`（`npm run test:integration:version`）与 `portal/integration/seat-content-e2e.mjs`（`npm run test:integration:seat`）验的是**本机活着的那套栈**（admin 入口 `E2E_UI_BASE` 缺省 `https://admin.fde.erix.vip:9443`，口令从 `~/.config/` 下 `mcp/creds/` 里的 dev 口令文件读（AGENTS §4 凭据目录口径；新路径优先、旧路径兜底；文件名与轮换见冷层 `~/projects/docs/station-dev-machine.md`；可用 env `ADMIN_PASSWORD_FILE` 点名覆盖）；HTTP 腿总是跑，浏览器腿要点名才跑：`E2E_UI=1 npm run test:integration:seat`（缺 playwright 容器则 skip，不算红）；点名（`E2E_UI=1` 或 `E2E_HTTP=1`）却找不到口令文件 ⇒ 脚本退 1，不许静默全 skip 拿 rc=0（假通过）；未点名仍允许 skip。同族另一条：`portal/integration/prompts-effective-e2e.mjs`（`npm run test:integration:prompts-ui`）验管理台「提示词」页的**生效面**（读生效面 DTO 形状与两份账 + 负例三条 + 存/复位一段追加段看「先不一致再收敛」，会写 dev 库 ⇒ 两条腿都要点名才跑：`E2E_UI=1 npm run test:integration:prompts-ui`；未点名整只 skip 拿 rc=0，点名却缺口令文件或缺 playwright 容器 ⇒ 退 1）。`portal/integration/llm-usage-e2e.mjs`（`npm run test:integration:llm-usage`）是同口径的第三支活栈脚本，验「周期 / 用量」列与 bulk key-usage 端点：HTTP 腿（无凭据 401、`spend_scope` 自洽、响应永不带密钥、额度往返当场 teardown）总是跑；浏览器腿要点名（`E2E_UI=1`）才跑，钉表头列名、用量格 data-test 合法且不残留加载态、终身灰字且整页不得说成「本周期」、周期 hover 用完整词、无裸 i18n key、金额格式；活栈跑的是改动之前的镜像（端点 404、前端无该列）时按环境形状 skip，不算红。`portal/integration/user-usage-e2e.mjs`（`npm run test:integration:user-usage`）是同口径的又一支活栈脚本，验**用户面**：HTTP 腿（无凭据 401、`llm-quota` 8 键与密钥红线、`llm-usage` 6 键与 `days` 校验、越权面参数被忽略、admin 无 `fde_name` 回 400、lifetime 额度往返当场复原且睡过 30s 端点缓存）总是跑；浏览器腿要点名（`E2E_UI=1`）才跑，钉顶栏徽标紧跟用户名、周期文案与完整词 hover、弹窗已用/进度条/30 天图、按钮与 Esc 都能关、顶栏不换行、中英各存一张截图；活栈跑的是改动之前的镜像（端点 404、前端无徽标）时同样按环境形状 skip，不算红。 另有一条常驻纯 UI 腿 `portal/integration/admin-locale-e2e.mjs`（`npm run test:integration:locale`）验管理台语言切换 + 语言偏好以同站 cookie 跨 host 共享（管理台切英文后，同一浏览器 ctx 里的用户面也应是英文，这是 #804 要治的故障）；同样只 `E2E_UI=1` 才跑浏览器腿、口令走上文的凭据目录（口径一致，坐标不再复述）；但本腿**点名即硬要求**：点名了却环境不齐（缺口令 / docker 不可用 / 容器没跑 / 容器里没 playwright 模块 / 入口 `net::` 不通）一律判红，要退回 skip 得显式带 `E2E_UI_SOFT=1`（逃生门）。 同一次跑里还接了条**账号级语言偏好**腿（#828 P3，判据本体）：另开 ctx、另用 dev 脚本账号（名字取自冷层；口令是上文同一凭据目录里的另一份文件，env `E2E_FDE_PASSWORD_FILE` 可点名）——在**用户面**点顶栏切 English 必须真发一枪 `PATCH /api/me/locale`（靠请求监听钉 method + URL + 请求体里那个值，只看界面变了不算），再清掉该 origin 的 cookie 与 `localStorage` 并回读确认真的清干净（残留不算绿而算红：那样「重登还是英文」可能是被残留骗出来的），然后重新登录**一步都不点**：顶栏文案该直接是英文、两个载体也该被账号值重新灌满；收尾在 `finally` 里把该账号的 `locale` 恢复成 `null` 并回读确认（别把 dev 账号留在英文态）。 **装在容器里的那份构建是共享的**：验证期间把本地构建产物换进静态目录时，并行会话随时能把它换成另一份（#804 实测被覆盖过一次，探针当场报「顶栏没有语言控件」，看着像回归其实是被人换了包）⇒ 换完先把自己 `dist/index.html` 的 md5 与 `curl … <管理台入口>/ | md5sum` 对上再跑浏览器腿；读数与本地构建对不上时**先怀疑包**，别先改代码。 #817/#818 的又一支：`portal/integration/admin-nav-cols-e2e.mjs`（`npm run test:integration:admin-ui`）验管理台**导航腿**（#818：分组侧栏 15 链接 / 6 组标题 / 「关于」底部固定不入组、逐条点进去当前项 `aria-current="page"`、文档无横向溢出、侧栏与 main 两个滚动面、窄视口两态（#929 选定形态：窄屏 + 有任一组展开 ⇒ 侧栏临时按 210px 宽轨渲染、子项文字可读；窄屏全部收起或手动折叠 ⇒ 约 44px 纯图标轨，6 组图标与底部「关于」在、组内子项按 CSS 隐藏但 15 条链接仍在 DOM、hover 与键盘 focus-visible 浮出单行全词且浮层不撑宽轨道）、默认只展开当前组且导航到别组自动展开、刷新后展开态从 `localStorage` 保持）与**表格腿**（#817：表头 `thead` 全部单行、窄视口表格外层滚动容器自己可横滚而页面不溢出、「工位」列每行一个状态且 `workspace 保留中` 只在 hover、状态列是 `✓/◌/⊘` 形状而非 `●` 装饰点、动作列「会话/文件」「编辑」各含一个内联 `<svg>` 且文字仍在）、外加通用 0 pageerror / 白名单外 0 console error / 无裸 i18n key；HTTP 腿（管理台入口未认证 `GET /api/admin/users` 回 401）总是跑、浏览器腿只 `E2E_UI=1` 才跑、口令走上文同一凭据目录（坐标不复述）；**点名即硬要求**（缺口令 / docker 不可用 / 容器没跑 / 容器里没 playwright / 入口 `net::` 不通一律判红），退回 skip 须显式 `E2E_UI_SOFT=1`；活栈跑的是改动之前镜像（无侧栏分组或无工位列）时按环境形状 skip 并写诊断，不为凑绿放宽断言；截图落临时目录、`REPORT:{json}` 带全部实测值。判据是**钉集合与数量**而不只钉总数：侧栏链接钉 15 个 data-test 的集合（缺/多/改名都算红）、表头钉 11 格且文案非空（否则「表头单行」在表头被删空时会假绿）；中文态量完再切 English 量一遍表头行盒与文档溢出（#817 那次表头折行最先出在英文长标签上），量完切回中文，切不回也算红（别把 dev 账号留在英文态）。#929 选定两态的代价：窄屏下「一屏看全 15 项」不再可能；且手动折叠时组标题 caret 仍显示展开态但子项不可见（有意保留的不一致）。折叠态那 14 条子项链接走 `display:none` ⇒ **退出 Tab 序与可访问性树**（「仍在 DOM」不等于仍可访问；活栈实测可聚焦的侧栏链接：宽轨态 3 条、折叠态 1 条，可达目标是 6 个组按钮 + 「关于」）。另有一条窄屏判据钉住两态判定同一口径：全部收起后一旦输入筛选词，侧栏必须转成可读宽轨且命中的链接真看得见（筛选会强制展开，宽轨判定只看显式展开态就会把筛选结果当场藏掉）。
+> **Another integration tier: live-stack e2e (does not start a new isolated stack)** — `portal/integration/version-surface-e2e.mjs` (`npm run test:integration:version`) and `portal/integration/seat-content-e2e.mjs` (`npm run test:integration:seat`) verify **the stack that is alive on this machine** (the admin entry `E2E_UI_BASE` defaults to `https://admin.fde.erix.vip:9443`; the password is read from a dev password file under `mcp/creds/` below `~/.config/` (the AGENTS §4 credential-directory convention; the new path takes priority, the old path is a fallback; the file name and rotation are in the cold layer `~/projects/docs/station-dev-machine.md`; the env `ADMIN_PASSWORD_FILE` can name it explicitly to override); the HTTP leg always runs, the browser leg runs only when named: `E2E_UI=1 npm run test:integration:seat` (if the playwright container is missing, skip — not counted as red); named (`E2E_UI=1` or `E2E_HTTP=1`) yet the password file cannot be found ⇒ the script exits 1, no silently skipping everything to grab rc=0 (false pass); when unnamed, skip is still allowed. Another of the same family: `portal/integration/prompts-effective-e2e.mjs` (`npm run test:integration:prompts-ui`) verifies the **effective surface** of the admin console "prompts" page (reads the effective-surface DTO shape and the two ledgers + three negatives + an appended segment on save/reset that watches "inconsistent first, then converges"; it writes the dev DB ⇒ both legs run only when named: `E2E_UI=1 npm run test:integration:prompts-ui`; when unnamed the whole thing skips to rc=0; named yet missing the password file or the playwright container ⇒ exits 1). `portal/integration/llm-usage-e2e.mjs` (`npm run test:integration:llm-usage`) is the third live-stack script under the same convention, verifying the "period / usage" columns and the bulk key-usage endpoint: the HTTP leg (401 without credentials, `spend_scope` self-consistency, the response never carries a key, quota round-trip with teardown on the spot) always runs; the browser leg runs only when named (`E2E_UI=1`), pinning the header column names, the usage-cell data-test being valid and not leaving a loading state behind, lifetime grey text that the whole page must not render as `本周期` (this period), the period hover using the full word, no bare i18n key, and amount formatting; when the live stack runs the pre-change image (endpoint 404, no such column on the frontend) it skips by environment shape, not counted as red. `portal/integration/user-usage-e2e.mjs` (`npm run test:integration:user-usage`) is yet another live-stack script under the same convention, verifying the **user surface**: the HTTP leg (401 without credentials, the `llm-quota` 8 keys and the key red line, the `llm-usage` 6 keys and the `days` validation, out-of-scope parameters being ignored, admin without `fde_name` returning 400, lifetime quota round-trip restored on the spot and sleeping past the 30s endpoint cache) always runs; the browser leg runs only when named (`E2E_UI=1`), pinning the top-bar badge immediately after the username, the period copy with a full-word hover, the dialog's used/progress-bar/30-day chart, both the button and Esc closing it, the top bar not wrapping, and saving one screenshot in each language; when the live stack runs the pre-change image (endpoint 404, no badge on the frontend) it likewise skips by environment shape, not counted as red. There is also a resident pure-UI leg `portal/integration/admin-locale-e2e.mjs` (`npm run test:integration:locale`) that verifies admin-console language switching + the language preference shared across hosts via a same-site cookie (after switching to English in the admin console, the user surface in the same browser ctx should also be English — this is the fault #804 is meant to fix); likewise the browser leg runs only when `E2E_UI=1`, the password goes through the credential directory above (same convention, coordinates not restated); but this leg is **a hard requirement once named**: named yet the environment is not ready (missing password / `docker 不可用` (docker unavailable) / container not running / no playwright module in the container / entry `net::` unreachable) is judged red uniformly, and to fall back to skip you must explicitly pass `E2E_UI_SOFT=1` (an escape hatch). In the same run there is also an **account-level language-preference** leg (#828 P3, the verdict body): open another ctx, use another dev script account (name from the cold layer; the password is another file in the same credential directory above, the env `E2E_FDE_PASSWORD_FILE` can name it) — on the **user surface**, clicking the top bar to switch to English must really fire a `PATCH /api/me/locale` (pinned via a request listener on method + URL + that value in the request body; only the UI changing does not count), then clear that origin's cookie and `localStorage` and read back to confirm it was truly cleared (residue counts as red, not green: otherwise "still English after re-login" may be fooled out of residue), then re-login **without clicking anything**: the top-bar copy should be English directly, and both carriers should be refilled by the account value; the cleanup in the `finally` restores that account's `locale` to `null` and reads back to confirm (do not leave the dev account in the English state). **The build installed inside the container is shared**: while verifying, when you swap the local build artifacts into the static directory, a parallel session can swap it for another one at any time (#804 [measured] got overwritten once, the probe reported on the spot "the top bar has no language control", which looks like a regression but is really someone swapping the package) ⇒ after swapping, first match the md5 of your own `dist/index.html` against `curl … <admin entry>/ | md5sum` before running the browser leg; when the reading does not match the local build, **suspect the package first**, do not change the code first. Another of #817/#818: `portal/integration/admin-nav-cols-e2e.mjs` (`npm run test:integration:admin-ui`) verifies the admin-console **navigation leg** (#818: the grouped sidebar's 15 links / 6 group titles / `关于` (About) fixed at the bottom and not grouped, clicking into each one sets the current item `aria-current="page"`, no horizontal overflow in the document, two scroll surfaces for the sidebar and main, the narrow-viewport two states (#929 chosen form: narrow screen + any group expanded ⇒ the sidebar temporarily renders as a 210px readable wide track, child text legible; narrow screen with all collapsed or manually folded ⇒ a ~44px icon-only track, the 6 group icons and the bottom `关于` present, in-group children hidden by CSS but all 15 links still in the DOM, hover and keyboard focus-visible reveal a single-line full word and the overlay does not widen the track), only the current group expanded by default and navigating to another group auto-expands, after refresh the expanded state is kept from `localStorage`) and the **table leg** (#817: all `thead` headers single-line, at a narrow viewport the table's outer scroll container scrolls horizontally itself while the page does not overflow, the `工位` (workstation) column has one status per row and `workspace 保留中` (workspace retained) only on hover, the status column is a `✓/◌/⊘` shape rather than a `●` decorative dot, the action column's `会话/文件` (Sessions/Files) and `编辑` (Edit) each contain an inline `<svg>` and still have text), plus a general 0 pageerror / 0 console error outside the whitelist / no bare i18n key; the HTTP leg (admin-console entry unauthenticated `GET /api/admin/users` returns 401) always runs, the browser leg runs only when `E2E_UI=1`, the password goes through the same credential directory above (coordinates not restated); **a hard requirement once named** (missing password / `docker 不可用` (docker unavailable) / container not running / no playwright in the container / entry `net::` unreachable all judged red uniformly), to fall back to skip requires an explicit `E2E_UI_SOFT=1`; when the live stack runs the pre-change image (no sidebar grouping or no workstation column) it skips by environment shape and writes a diagnosis, not loosening assertions to manufacture green; screenshots land in a temp directory, `REPORT:{json}` carries all [measured] values. The verdict **pins the set and counts, not only the total**: the sidebar pins the set of 15 data-tests (missing/extra/renamed all red), the header pins 11 cells with non-empty copy (otherwise "header single-line" false-greens when the header is emptied out); after measuring the Chinese state, switch to English and measure the header row boxes and document overflow once more (that #817 header-wrap first showed up on long English labels), then switch back to Chinese, and not being able to switch back also counts as red (do not leave the dev account in the English state). The cost of #929's chosen two states: on a narrow screen "seeing all 15 items in one screen" is no longer possible; and when manually folded the group-title caret still shows the expanded state but children are invisible (an inconsistency kept on purpose). Those 14 child links in the folded state go through `display:none` ⇒ **out of the Tab order and the accessibility tree** ("still in the DOM" does not equal still accessible; [measured] focusable sidebar links on the live stack: 3 in the wide-track state, 1 in the folded state, the reachable targets being the 6 group buttons + `关于` (About)). There is another narrow-screen criterion pinning both states to the same convention: after collapsing everything, once you type a filter term, the sidebar must switch to a legible wide track and the matching links must really be visible (filtering forces expansion; if the wide-track verdict only looks at the explicit expanded state, it hides the filter results on the spot).
 
-> **管理台侧栏窄视口两态（`admin-nav-cols-e2e.mjs` 的 S1–S5，#929）**：子项链接的标签都包在
-> `span.nav-label` 里（没有它，窄轨里标签会被挤成一字一行）。两态的 observable：窄视口（媒体查询是
-> `max-width: 899px`，测试取 820×900；**900–1024 这一段侧栏仍是基础 210px**，别把两态当成「≤1024 全生效」）
-> 下**任一组展开或正在筛选 ⇒ 210px 可读宽轨，标签单行**（单行 = `Range` 取**文本**
-> 行盒按 top 归并后只有一档；直接对 `nav-label` 调 `getClientRects()` 拿到的是元素盒，flex item
-> 被块化后两行也报一行）；**全部收起且未筛选 ⇒ 44px 图标轨**，此时子项 `li` 用 CSS `display:none`
-> 隐藏（不是 `v-if`，DOM 里条目数不变），悬停或 `:focus-visible` 浮出**单行**标签且浮层不许把轨撑宽。**「看得见」的定义是判据的一部分**：自身与
-> 整条祖先链都不被 `display:none` / `opacity:0` 藏掉，且**元素自身**的 `visibility` 计算值是 `visible`。
-> 这两半不能合成一条链式检查：`display` 与 `opacity` 不可被子代覆盖（要查链），而 `visibility` **可以**被
-> 子代显式覆盖（祖先 `hidden`、后代 `visible` 真能显示），链式查它会造出假红。只看 `getClientRects()` 会
-> 放走「有盒子但看不见」——两次隔离变异实测：① 只给 `:focus-visible` 浮层加 `visibility:hidden`，旧版
-> 判据 3/0/0 全绿，现版红在「S3 键盘 :focus-visible 浮层的标签必须真看得见」；② 只藏宽轨里**子项链接**
-> 的标签（组标题与底部「关于」不受影响），旧版判据仍 3/0/0 全绿，现版红在「命中链接的 .nav-label 自身
-> 必须可见」。浮层本身没有 `transition`/`opacity`，所以这条不会因过渡采样假红。
-> 两条口径决定「展开」与「宽度」必须同口径：`isExpanded()` 在筛选态强制返回 true，所以 `is-wide`
-> 也必须算上筛选态；**组合态是筛选优先于手动折叠**——筛着时点折叠按钮侧栏仍保持可读宽轨（否则
-> 筛出的结果当场消失），`rail` 这个偏好不清掉，清空筛选即复原；筛选**无命中**时同样走宽轨，因为
-> 那一格要显示的是「没有匹配项」这条消息，它得读得清。
-> 已知不一致：筛选期间折叠按钮的 `aria-pressed`、`aria-label`/`title` 与图标说的都是**偏好**而不是
-> 当前宽度（与折叠态组标题 caret 同一族）。S5 把这条钉住了（组合态里 `aria-pressed` 仍为 true，清空后仍为
-> true）——改交互就要同时改判据与这里。
-> **CSS 行为判不了 jsdom**（jsdom 不跑媒体查询，`matchMedia` 是恒 false 的桩），同一处变异（删掉
-> `white-space: nowrap`）在 23 个 jsdom 用例全绿的情况下被活栈腿判红 —— 浮层类判据只能落在活栈腿。
-> **可访问性代价（要改交互前先读）**：折叠态子项 `li` 被 `display:none` 隐藏，会同时掉出 Tab 顺序与
-> 可访问性树 —— DOM 里始终有 15 条链接（`aria-current` 也在），但**可聚焦**数差得多：宽轨默认实测
-> **3 条**（当前组两项 + 「关于」；把所有组手动展开才会到 15 条），折叠态实测 **1 条**（只剩「关于」，
-> 另有 6 个组标题按钮可聚焦）。
+> **Admin-console sidebar narrow-viewport two states (`admin-nav-cols-e2e.mjs`'s S1–S5, #929)**: each child link's label is wrapped in
+> `span.nav-label` (without it, in the narrow track the label gets squeezed to one character per line). The observables of the two states: at a narrow viewport (the media query is
+> `max-width: 899px`, the test takes 820×900; **for the 900–1024 range the sidebar is still the base 210px**, do not treat the two states as "everything ≤1024")
+> **any group expanded or filtering in progress ⇒ a 210px readable wide track, labels single-line** (single-line = take the **text** via `Range`, merge row boxes by top, and there is only one tier; calling `getClientRects()` directly on `nav-label` gets the element box, and a flex item
+> after being blockified reports two lines as one); **all collapsed and not filtering ⇒ a 44px icon track**, at which point the child `li` is hidden by CSS `display:none`
+> (not `v-if`, the entry count in the DOM is unchanged), and hover or `:focus-visible` reveals a **single-line** label and the overlay must not widen the track. **The definition of "visible" is part of the verdict**: neither the element itself nor its entire ancestor chain is hidden by `display:none` / `opacity:0`, and the element **itself**'s computed `visibility` value is `visible`.
+> These two halves cannot be merged into one chained check: `display` and `opacity` cannot be overridden by descendants (you must check the chain), whereas `visibility` **can** be explicitly overridden by a descendant (an ancestor `hidden`, a descendant `visible` really does display); checking it via the chain would produce false red. Looking only at `getClientRects()` would let through "has a box but not visible" — two isolation mutations [measured]: ① adding only `visibility:hidden` to the `:focus-visible` overlay, the old verdict 3/0/0 all green, the current verdict red on "S3 keyboard :focus-visible overlay's label must be truly visible"; ② hiding only the labels of the **child links** in the wide track (the group titles and the bottom `关于` (About) unaffected), the old verdict still 3/0/0 all green, the current verdict red on "the matched link's own .nav-label must be visible". The overlay itself has no `transition`/`opacity`, so this criterion does not false-red due to transition sampling.
+> Two conventions decide that "expanded" and "width" must use the same convention: `isExpanded()` forces a return of true in the filtering state, so `is-wide`
+> must also count the filtering state; **the combined state is filtering taking priority over manual folding** — while filtering, clicking the fold button still keeps the sidebar as a readable wide track (otherwise the filtered results vanish on the spot), the `rail` preference is not cleared, and clearing the filter restores it; when the filter has **no match** it still goes to the wide track, because
+> the cell needs to show the message `没有匹配项` (no matches), which must be legible.
+> Known inconsistency: during filtering, the fold button's `aria-pressed`, `aria-label`/`title` and icon all speak of the **preference** rather than
+> the current width (the same family as the folded-state group-title caret). S5 pins this down (in the combined state `aria-pressed` is still true, and after clearing it is still
+> true) — changing the interaction means changing the verdict and this note together.
+> **CSS behavior cannot be judged by jsdom** (jsdom does not run media queries, `matchMedia` is a stub that is always false), the same mutation (removing
+> `white-space: nowrap`) was judged red by the live-stack leg while all 23 jsdom cases were green — overlay-class verdicts can only live in the live-stack leg.
+> **The accessibility cost (read before changing the interaction)**: in the folded state the child `li` is hidden by `display:none`, which drops it out of both the Tab order and the
+> accessibility tree — there are always 15 links in the DOM (`aria-current` too), but the **focusable** count differs greatly: wide-track default [measured]
+> **3** (the two items of the current group + `关于` (About); only manually expanding all groups reaches 15), folded state [measured] **1** (only `关于` (About) left,
+> plus 6 group-title buttons that are focusable).
 
-> **活栈 UI 腿的软降级与 host-map 坐标（#932 收成一份）**：判据与解析的**唯一来源**是
+> **Live-stack UI-leg soft degradation and host-map coordinates (consolidated into one by #932)**: the **single source** of the verdict and resolution is
 > `portal/integration/lib/e2e-ui-soft.mjs` —— `shouldSoftSkip({ soft, phase, message })` / `uiSoft()` /
-> `hostResolverRules()`。三条口径：① `E2E_UI_SOFT=1` 只兑**环境探测阶段**（`phase: 'probe'`：口令读取、
-> docker 可用性、playwright 容器与模块在不在、解析规则能不能生效——都在真浏览器起来之前），
-> **且原因属环境级**（`message` 能被同文件 `isEnvironmentLevelReason` 认成环境级）。soft 的**用途**就是
-> 「确知这台机器今天跑不了活栈 ⇒ 带 `E2E_UI_SOFT=1` 降级」，所以环境级分**两族**（#938 三轮，同一个分类器、
-> 不开第二套）：**① 连通性族**——Node 连接层标记 `ECONNREFUSED` / `ENOTFOUND` / `EADDRNOTAVAIL` /
-> `EHOSTUNREACH` 与 `ETIMEDOUT…（连接未建立）`，**再加上 chromium 的连通性错误名**（`net::ERR_CONNECTION_REFUSED` /
+> `hostResolverRules()`. Three conventions: ① `E2E_UI_SOFT=1` only redeems the **environment-probe phase** (`phase: 'probe'`: password reading,
+> docker availability, whether the playwright container and module are present, whether the resolver rules take effect — all before a real browser starts up),
+> **and the reason is environment-level** (the `message` is recognized as environment-level by `isEnvironmentLevelReason` in the same file). The **purpose** of soft is
+> "we know for certain this machine cannot run the live stack today ⇒ degrade with `E2E_UI_SOFT=1`", so environment-level splits into **two families** (#938 round three, one classifier,
+> no second set): **① the connectivity family** — Node connection-layer markers `ECONNREFUSED` / `ENOTFOUND` / `EADDRNOTAVAIL` /
+> `EHOSTUNREACH` and `ETIMEDOUT…（连接未建立）` (ETIMEDOUT… (connection not established)), **plus chromium's connectivity error names** (`net::ERR_CONNECTION_REFUSED` /
 > `ERR_CONNECTION_TIMED_OUT` / `ERR_CONNECTION_RESET` / `ERR_EMPTY_RESPONSE` / `ERR_NAME_NOT_RESOLVED` /
-> `ERR_ADDRESS_UNREACHABLE` / `ERR_TIMED_OUT` / `ERR_INTERNET_DISCONNECTED` / `ERR_NETWORK_CHANGED`，**逐个列名、
-> 裸 `net::` 前缀不算证据**——同纪律见 `portal/integration/user-usage-e2e.mjs:806`）；**② 本机工具缺失族**——
-> `docker 不可用`、playwright 容器 `不在跑`、以及「提到 `playwright` 且同时出现 `里没有`/`缺失`/`ENOENT`」。
-> **优先级不变**：先认服务端已应答（`\bHTTP [45]\d\d\b` / `invalid_credentials` / `rate_limited` /
-> `email_send_failed`）⇒ 直接判不是环境级。**不兑（soft 下也判红）**：`HTTP 401`（凭据不对）/ `HTTP 429`
-> （限流）/ `HTTP 503`（服务端失败）这类服务端应答、`ETIMEDOUT…（已连接后无响应）`、`socket hang up`
-> （连接建立后被掐），以及**缺口令**（口令在但内容错是产品/配置形状）；`net::ERR_BLOCKED_BY_RESPONSE` /
-> `net::ERR_ABORTED`（应用侧/浏览器策略中止）与 `… ⇒ 容器腿没有对账基准` 这类真缺陷也不在名单。未识别
-> 原因**一律判红**（保守，不许悄悄兑）。这是 #938 二轮办 A 的**收紧**：旧口径（≤#937）只卡阶段不看原因 ⇒
-> `E2E_UI=1 E2E_UI_SOFT=1` + 口令错时 UI 腿静默 skip ⇒ rc=0 与真跑同色；#933/#936 立的「先分类再降级」
-> 不被推翻，本轮是在它之上**补卡「原因」这道门**。
-> **运行阶段**（浏览器已开、已在导航/点击/断言）失败一律判红——那一步 `message` 不参与判定（阶段是唯一闸）。
-> **例外清单（有诊断的合法观察 skip，不算退化、不改这条规矩）**：`admin-nav-cols` 的 `oldImage` 分支（活栈跑的是本功能之前的镜像、侧栏与用户表都不存在）会先 `t.diagnostic(...)` 点名观察再 `t.skip()`——那是「镜像世代」形状而非运行期故障，保留；它不由运行阶段判红覆盖，也不由 `assertNamedLegsRan` 兑（见下方「登记表≠实际跑过」边界）；`user-usage-e2e.mjs:818-820`（运行期 `!rep.featurePresent` ⇒ 这台栈/这个账号没有 active binding，属**已登记的 TAP≠登记表边界**：结果级判据读的是 `probe.reasons` 登记表，看不见这条运行时 skip）
-> 把 `if (soft)` 排在分类**之前**就会静默吞掉运行阶段故障——这正是 #878/#884 立这条规矩的起因，
-> #933 在 `admin-nav-cols` 里又抓到一处并已修。② host-map 的变量名是 `E2E_RESOLVE`（`host=ip,host=ip`）；
-> 旧名 `E2E_HOST_MAP` **已停用**（#932 切片 3，用户裁决 (c)）：只要它**非空**（空串按未提供处理）就**判红**——停用消息字面是 `E2E_HOST_MAP 已停用：改用 E2E_RESOLVE（旧名不再生效）`，7 支**总是跑**的用例各查一次 `assert.fail`，不受 `E2E_UI` / `E2E_UI_SOFT` 影响（该消息里没有环境级短语 ⇒ 分类器判红，soft 吃不掉）。
+> `ERR_ADDRESS_UNREACHABLE` / `ERR_TIMED_OUT` / `ERR_INTERNET_DISCONNECTED` / `ERR_NETWORK_CHANGED`, **listed one by one,
+> the bare `net::` prefix does not count as evidence** — same discipline see `portal/integration/user-usage-e2e.mjs:806`); **② the local-tool-missing family** —
+> `docker 不可用` (docker unavailable), the playwright container `不在跑` (not running), and "mentions `playwright` while also showing `里没有` (not in) / `缺失` (missing) / `ENOENT`".
+> **Priority unchanged**: first recognize that the server already answered (`\bHTTP [45]\d\d\b` / `invalid_credentials` / `rate_limited` /
+> `email_send_failed`) ⇒ directly judged not environment-level. **Not redeemed (red even under soft)**: server responses like `HTTP 401` (wrong credentials) / `HTTP 429`
+> (rate-limited) / `HTTP 503` (server failure), `ETIMEDOUT…（已连接后无响应）` (ETIMEDOUT… (no response after connection established)), `socket hang up`
+> (cut off after the connection is established), and **missing password** (password present but content wrong is a product/config shape); `net::ERR_BLOCKED_BY_RESPONSE` /
+> `net::ERR_ABORTED` (app-side/browser-policy abort) and `… ⇒ 容器腿没有对账基准` (... ⇒ the container leg has no reconciliation baseline), i.e. true defects, are also not on the list. Unrecognized
+> reasons are **judged red uniformly** (conservative, must not quietly redeem). This is the **tightening** of #938 round two item A: the old convention (≤#937) only gated the phase and not the reason ⇒
+> `E2E_UI=1 E2E_UI_SOFT=1` + a wrong password made the UI leg skip silently ⇒ rc=0 is the same color as a real run; the "classify first, then degrade" rule set up by #933/#936
+> is not overturned, this round adds the "reason" gate on top of it.
+> **The run phase** (browser open, already navigating/clicking/asserting) always fails red — at that step `message` does not participate in the verdict (the phase is the only gate).
+> **The exception list (legitimate observed skips with diagnostics, not a degradation, do not change this rule)**: the `oldImage` branch of `admin-nav-cols` (the live stack runs the pre-feature image, both the sidebar and the user table absent) first does `t.diagnostic(...)` naming the observation then `t.skip()` — that is a "image generation" shape, not a runtime fault, kept; it is not covered by the run-phase red judgment, nor redeemed by `assertNamedLegsRan` (see the "registry ≠ actually ran" boundary below); `user-usage-e2e.mjs:818-820` (at runtime `!rep.featurePresent` ⇒ this stack/account has no active binding, belongs to the **registered TAP≠registry boundary**: the result-level verdict reads the `probe.reasons` registry, it cannot see this runtime skip)
+> Putting `if (soft)` **before** the classification would silently swallow run-phase faults — this is exactly the origin of why #878/#884 set up this rule,
+> #933 caught another case in `admin-nav-cols` and it has been fixed. ② the host-map variable name is `E2E_RESOLVE` (`host=ip,host=ip`);
+> the old name `E2E_HOST_MAP` **is retired** (#932 slice 3, user ruling (c)): as long as it is **non-empty** (an empty string is treated as not provided) it **is judged red** — the retirement message is literally `E2E_HOST_MAP 已停用：改用 E2E_RESOLVE（旧名不再生效）` (E2E_HOST_MAP retired: use E2E_RESOLVE (old name no longer in effect)), the 7 scripts that **always run** each check once via `assert.fail`, unaffected by `E2E_UI` / `E2E_UI_SOFT` (the message contains no environment-level phrase ⇒ the classifier judges red, soft cannot eat it).
 > 解析出的多条映射必须用**逗号**拼进 chromium 的 `--host-resolver-rules`——空格分隔会让浏览器
 > `ERR_NAME_NOT_RESOLVED`（实测，别再试第二种写法）。③ 旧名已**停用**（#932 切片 3，用户裁决 (c)）：只要 `E2E_HOST_MAP` 非空（空串按未提供）就判红，**不区分是否同时设了 `E2E_RESOLVE`、也不区分值是否相同**，旧名的值一律不再进映射；连「停用检测」一起删的判据见下方「旧名移除条件现验」一段——**条件本身可核对**，不按版本或「世代」计时。
 > 接线时注意各脚本**缺省映射的条目数本来就不同**（有的只映管理台子域），别被统一缺省值改掉行为。
