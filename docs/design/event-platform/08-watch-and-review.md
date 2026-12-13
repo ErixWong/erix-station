@@ -78,52 +78,52 @@ Ticking "完成审查" (run-review) means watch is turned on.
 | E2 | end-of-work light | state | **no longer a macro**, demoted to one of the facts in §4 |
 | E3 / E4 | port reconciliation / certificate | state | on the books (deferred) |
 
-## 4. 事实采集（平台的责任，不下判决）
+## 4. Fact Collection (the platform's duty; it passes no verdict)
 
-审查启动前，平台把下面这些**摆进工作包**。缺任何一项，agent 就是"不知道"：
+Before a review starts, the platform **puts the following into the work package**. If any item is missing, the agent simply "does not know":
 
-| 事实 | 来源 |
+| Fact | Source |
 |---|---|
-| 原任务 | `messages` 首条 user |
-| 执行者最后的说法 | 最后一条 assistant |
-| `git status --porcelain -uall` | shell（平台侧） |
-| `git log --oneline -5` | 同上 |
-| HEAD / 是否 detached / 是否有远端 | 同上 |
-| `git diff --stat` | 同上 |
-| **原 run 跑过的验证命令与退出码** | 从 transcript 的 `tool_result` 提取 |
-| `termination.reason` / `error_code` / 轮数 / 用量 | `runs` |
+| the original task | the first `user` message in `messages` |
+| the executor's last word | the last assistant message |
+| `git status --porcelain -uall` | shell (platform side) |
+| `git log --oneline -5` | same as above |
+| HEAD / whether detached / whether a remote exists | same as above |
+| `git diff --stat` | same as above |
+| **the verification commands the original run ran, with exit codes** | extracted from the transcript's `tool_result` |
+| `termination.reason` / `error_code` / turn count / usage | `runs` |
 
-⚠ **第 7 行是硬要求**：审查者只读 ⇒ 它跑不了测试 ⇒ 「验证过没有」只能引用原 run 的记录。
-没有这一项，它只能猜。
+⚠ **Row 7 is a hard requirement**: the reviewer is read-only ⇒ it cannot run tests ⇒ "was anything verified" can only cite the original run's record.
+Without this item it can only guess.
 
-### 4.1 还要补三组事实（2026-11-15 审计后补）
+### 4.1 Three more groups of facts to add (added after the 2026-11-15 audit)
 
-**① 审查现场**（回答「审的是哪一份成果」）：审查读的是原会话的**活目录**（见 §5.1），
-没有「冻结副本」概念，所以只描述「审查开始时那一刻的活目录」。
+**① The review scene** (answers "which artifact is being reviewed"): the review reads the original session's **live directory** (see §5.1);
+there is no "frozen snapshot" concept, so we only describe "the live directory at the moment the review started".
 
-| 事实 | 为什么 |
+| Fact | Why |
 |---|---|
-| 审查开始时的 `HEAD`（sha / 分支 / detached） | 说清「审的是哪一刻的仓库状态」 |
-| `git status --porcelain -uall` + `git diff --stat` 摘要 | 工作树当时的改动面；`--stat` 只是统计，**不是可复核的变更清单** |
+| `HEAD` at review start (sha / branch / detached) | states clearly "the repository state of which moment is being reviewed" |
+| `git status --porcelain -uall` + a `git diff --stat` summary | the change surface of the working tree at that moment; `--stat` is only statistics, **not a re-verifiable change list** |
 
-**② 验证与审查的绑定**（回答「那些测试结果还算不算数」）：
+**② Binding verification to the review** (answers "do those test results still count"):
 
-| 事实 | 为什么 |
+| Fact | Why |
 |---|---|
-| 命令原文 + cwd + 退出码 + 结束时间 | 只有退出码不知道跑的是什么 |
-| 具名失败用例（若有） | 「失败 3 个」不如「`not ok 7 - 空态四种`」 |
+| the command verbatim + cwd + exit code + finish time | an exit code alone does not say what was run |
+| named failing cases (if any) | "3 failures" is worse than "`not ok 7 - four empty states`" |
 
-⇒ **只读审查不许声称「测试通过」**。它能说的是：「原 run 跑过这些命令，退出码 Y；
-本次审查未独立复验。」这是两件事，文档必须分开写。
+⇒ **A read-only review must not claim "tests passed"**. What it may say is: "the original run ran these commands, with exit code Y;
+this review did not independently re-verify." These are two things, and the document must keep them apart.
 
-**③ 过滤边界**（回答「审查看到的东西是不是完整的」）：
+**③ The filter boundary** (answers "is what the reviewer sees complete"):
 
-| 事实 | 为什么 |
+| Fact | Why |
 |---|---|
-| 排除了哪些 ignored 文件（清单） | 排除掉构建配置会让 agent 把不完整目录当完整 |
-| 密钥/环境文件如何脱敏 | `.env` 之类既不能给也不能静默丢弃，要记「已脱敏」 |
+| which ignored files were excluded (the list) | excluding build configuration makes the agent mistake an incomplete directory for a complete one |
+| how secrets/env files were redacted | things like `.env` can neither be handed over nor silently dropped; record "redacted" |
 
-⚠ 审计原话：「只读审查无需声称测试通过」—— 这一条比原来那句「验证过没有」准确，已采纳。
+⚠ The audit's own words: "a read-only review need not claim the tests passed" — this is more precise than the original "was anything verified", and has been adopted.
 
 ## 5. 审查（唯一的判决者）
 
