@@ -2157,24 +2157,24 @@ Cost and degradation (every item below has a criterion):
 
 **Parameters and errors**
 
-| 情况 | 结果 |
+| Situation | Result |
 |---|---|
-| `runId` 缺席/空串 | `400 validation_failed`，`details.field='runId'` |
-| `runId` 不是 uuid（含 `runId=../../etc`） | `400 validation_failed`，`details.field='runId'`，**零文件读** |
-| `childRunId` 不是 `sub-<uuid>` | `400 validation_failed`，`details.field='childRunId'`，零文件读 |
-| `tail` 非 1..500 的整数（缺省 100） | `400 validation_failed`，`details.field='tail'` |
-| 会话不存在 / 不属本人 / 已归档 | `404 not_found`（`session not found`，与 §4.2 逐字相同） |
-| `runId` 不属于该会话 | `404 not_found`（`delegate not found`，不泄露 run 的存在性） |
-| `childRunId` 不在该 parent 的名册里 | `404 not_found`，`details.reason='not_in_roster'`（**不碰账本文件**） |
-| 账本文件不存在 | `404 not_found`，`details.reason='no_transcript'`（名册在、账本没落 ⇒ 前端给 `starting` / `no_transcript` 空态） |
-| 账本 > 8 MiB | `413 payload_too_large`，`details={size,max_bytes}`（**先 `stat` 再读**，超限一个字节都不进内存） |
+| `runId` absent / empty string | `400 validation_failed`, `details.field='runId'` |
+| `runId` is not a uuid (including `runId=../../etc`) | `400 validation_failed`, `details.field='runId'`, **zero file reads** |
+| `childRunId` is not `sub-<uuid>` | `400 validation_failed`, `details.field='childRunId'`, zero file reads |
+| `tail` is not an integer in 1..500 (default 100) | `400 validation_failed`, `details.field='tail'` |
+| session missing / not owned by the caller / archived | `404 not_found` (`session not found`, verbatim identical to §4.2) |
+| `runId` does not belong to that session | `404 not_found` (`delegate not found`, does not leak the run's existence) |
+| `childRunId` is not in that parent's roster | `404 not_found`, `details.reason='not_in_roster'` (**does not touch the ledger file**) |
+| the ledger file does not exist | `404 not_found`, `details.reason='no_transcript'` (the roster is there, the ledger has not landed ⇒ the frontend shows a `starting` / `no_transcript` empty state) |
+| ledger > 8 MiB | `413 payload_too_large`, `details={size,max_bytes}` (**`stat` first, then read**; past the ceiling not one byte enters memory) |
 
-成本红线：`hasTranscript` 不读内容；名册目录不存在 ⇒ 零账本读；`activity=1` 的额外成本与降级见上（只读活态子、`(路径,size,mtime)` 缓存、8 MiB 降级、一条 join）；账本读取先 `stat` 判 8 MiB 上限（与 `session-partial-output` 的成本口径同族：单文件有上限，超了就 413 并提示）；账本里的坏行/空行（崩溃截断的最后一行是常态）跳过而不是 500。
+Cost red line: `hasTranscript` reads no content; a missing roster directory ⇒ zero ledger reads; the extra cost and degradation of `activity=1` are above (only live children are read, the `(path,size,mtime)` cache, the 8 MiB degradation, one join); a ledger read calls `stat` first against the 8 MiB ceiling (same cost family as `session-partial-output`: one file has a ceiling, past it answer 413 with a hint); bad / empty rows in the ledger (a last row truncated by a crash is the norm) are skipped rather than turned into a 500.
 
-> **红线：`state` 是名册词汇（7 值：`queued` / `running` / `completed` / `failed` / `aborted` / `timeout` / `interrupted`），`termination` 才是引擎 reason。**
-> 引擎的 `TERMINATION_TO_STATE` 把未列出的一切判成 `failed`，而 P1 已把本站当正常收尾的 `no_tool` / `continuation_exhausted` 归一成 `end_turn` ⇒ 这类子在名册里是 `completed`。所以 **UI 分级以 `termination` 为准、过 `portal/frontend/src/lib/terminationReasons.ts`（`RUN_TERMINATION_SYSERR_REASONS`），不要只看 `state`**——只看 `state` 会把 `persistence_failed` / `final_guard_unverified` 这些该红的终态染成绿色。本模块只透传不归一（写侧的词汇封闭性是引擎的不变量，读侧拿它当过滤器只会藏掉真子 run）。
+> **Red line: `state` is roster vocabulary (7 values: `queued` / `running` / `completed` / `failed` / `aborted` / `timeout` / `interrupted`), and only `termination` is an engine reason.**
+> The engine's `TERMINATION_TO_STATE` rules everything it does not list as `failed`, and P1 has already normalised `no_tool` / `continuation_exhausted` —— which this site treats as a normal wrap-up —— into `end_turn` ⇒ such children read as `completed` in the roster. So **the UI's severity grading takes `termination` as the authority and goes through `portal/frontend/src/lib/terminationReasons.ts` (`RUN_TERMINATION_SYSERR_REASONS`); do not look only at `state`** —— looking only at `state` would tint as green the terminal states that should be red, such as `persistence_failed` / `final_guard_unverified`. This module only passes through and never normalises (closedness of the write-side vocabulary is an engine invariant; using it as a filter on the read side would only hide real child runs).
 
-另两条已知边界（不是 bug，设计 §9）：名册与账本无 TTL，会累积（清理是后续期）；子共用父 cwd ⇒ 写并行会互踩，对外只说「上下文隔离 + 读密集并行」。
+Two further known boundaries (not bugs, design §9): the roster and the ledger have no TTL and accumulate (cleanup belongs to a later phase); children share the parent's cwd ⇒ parallel writes trample each other, so externally say only "context isolation + read-heavy parallelism".
 
 ### 4.5 `POST /api/sessions/:id/stop`
 
