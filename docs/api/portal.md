@@ -1142,38 +1142,38 @@ Anything outside the list ⇒ `403` + `password_change_required` of §1.2 (`deta
 
 **Residual risks**: ① the front end has not been delivered ⇒ a user whose passphrase was set on their behalf can currently only change it themselves through the API (§2.6a), and if they forget this step they will think they are locked out; ② the gate covers only `/api/*` and **does not cover** the preview tickets / preview cookies that have already been issued (§2.8) —— a preview cookie that a restricted user already holds keeps working within its TTL, which is consistent with the existing terms "preview is preview, portal is portal", and this ticket does not tighten it.
 
-### 2.12 `GET /api/site`（#450 A2 / feat-261202-01：**按面下发**的对外 URL，**公开、零秘密、两面互不暴露**）
+### 2.12 `GET /api/site` (#450 A2 / feat-261202-01: the outward-facing URL, **delivered per face**: **public, zero secrets, the two faces never expose each other**)
 
-**要治的是什么**：#450 的 A1 把**边缘**隔离做实了（用户入口 `/api/admin/*` ⇒ 404、管理台入口除白名单外的 `/api/*` ⇒ 404，见 [`../deploy/edge-routing.md`](../deploy/edge-routing.md) §2），但**前端还不知道自己在哪个 host 上**：SPA 是同一份、hash 路由不变，两个 host 都把它发下去。于是「在用户 host 上打开 `#/admin/users`」的观感是「页面在、API 全 404」。A2 只做一件事：**让每个 host 只服务一个应用、彼此严格隔离**——本端点按**请求 host** 只下发「这一面」的对外 URL（用户面 `userBaseUrl`、管理台面 `adminBaseUrl`），前端据此判定「我在不在管理台 host」：不在 ⇒ 用户面对 `#/admin*` 直接回 `/`；在 ⇒ 管理台面上把非管理台路径**同 host 路由改道** `/admin/users`。**不再有跨 host 跳转**，两面**互不暴露对方地址**（用户面拿不到管理台 URL 是**设计**，不是降级）。
+**What this is meant to fix**: A1 of #450 made the **edge** isolation real (user entry `/api/admin/*` ⇒ 404, admin entry `/api/*` outside the allowlist ⇒ 404, see [`../deploy/edge-routing.md`](../deploy/edge-routing.md) §2), but **the front end still did not know which host it was on**: the SPA is one and the same build, hash routing stays unchanged, and both hosts hand it out. So "opening `#/admin/users` on the user host" feels like "the page is here, every API is 404". A2 does exactly one thing: **each host serves one application only, and the two are strictly isolated from each other** —— the endpoint hands out, by **request host**, only the outward-facing URL "of this face" (user face `userBaseUrl`, admin face `adminBaseUrl`), and the front end judges from it "am I on the admin host": if not ⇒ the user face sends `#/admin*` straight back to `/`; if yes ⇒ on the admin host non-admin paths are **rerouted on the same host** to `/admin/users`. **There are no cross-host jumps any more**, and **the two faces never expose each other's address** (the user face not getting the admin URL is **by design**, not degradation).
 
-**请求**：`GET /api/site`（无参数、无 body）。
+**Request**: `GET /api/site` (no parameters, no body).
 
-**响应** `200 application/json`——**按面下发，只含一个键**（两面严格隔离、互不暴露对方地址）：
+**Response** `200 application/json` —— **delivered per face, contains exactly one key** (the two faces are strictly isolated and never expose each other's address):
 
-- 用户面（请求 host ≠ `config.adminPublicBaseUrl` 的 host）：
+- User face (request host ≠ the host of `config.adminPublicBaseUrl`):
 
 ```json
 { "userBaseUrl": "http://station.fde.erix.vip:8090" }
 ```
 
-- 管理台面（请求 host = `config.adminPublicBaseUrl` 的 host）：
+- Admin face (request host = the host of `config.adminPublicBaseUrl`):
 
 ```json
 { "adminBaseUrl": "https://admin.fde.erix.vip:9443" }
 ```
 
-判面只看请求 host（`X-Forwarded-Host` 优先、其次 `Host`，取第一个值、剥端口、小写）；判不出 host 的直连与测试桩按**用户面**处理。
+The face is judged by the request host alone (`X-Forwarded-Host` first, then `Host`, take the first value, strip the port, lowercase); a direct connection or a test stub whose host cannot be judged is handled as the **user face**.
 
 | 字段 | 语义 | 来源（**不新增配置项**） |
 |---|---|---|
 | `userBaseUrl` | 用户面（`station.<伞域>`）的对外 base URL，`scheme://host[:port]` | `config.portalPublicBaseUrl`，即 `resolvePublicBaseUrl()` 的产物——**就是今天喂给 agentd 的 `ERIX_STATION_BASE_URL` 那一个**（§9），前端/容器/预览 URL 共用同一口径；**只在用户面下发**，管理台面不出现本键 |
 | `adminBaseUrl` | 管理台（`admin.<伞域>:9443`）的对外 base URL | `config.adminPublicBaseUrl`（A1 的 `resolveAdminPublicBaseUrl`：`https://<adminHost>[:<adminPort>]`，**443 时不带端口**，与 websecure 分支同口径）；**只在管理台面下发**，用户面不出现本键 |
 
-**三条口径（都写进了单测）**：
+**The three rules (all three are pinned in the unit tests)**:
 
-1. **公开**：无 session cookie 也 `200`。登录页在**跳转之前**就要用它（否则「在管理台 host 上不知道自己是管理台」= 死锁），所以它不可能要求会话。同理它也在 #255 受限会话门的放行清单里（§2.11a）：公开端点拿「欠不欠改密」去挡，既不自洽，后果又只是**静默降级**（前端 host 闸 fail-open）。
-2. **零秘密 + 严格隔离**：响应**按面下发、只含一个键**——用户面键集合恰好 `['userBaseUrl']`、管理台面恰好 `['adminBaseUrl']`（`portal/test/http.test.js` 逐字钉住）。**两面互不暴露对方地址**：用户面拿不到 `adminBaseUrl` 是**设计**，不是降级。不回版本号、镜像、host 清单、`ADMIN_IP_ALLOWLIST` 或任何运维面信息——这个端点对匿名访问者可见，多一个字段就是多一条信息泄露面。
-3. **两个入口都可达**：用户入口由 portal 的 catch-all 直接命中；管理台入口由 `routes.js` 的 `admin-auth` 允许面（`/api/auth`、`/api/me`、`/api/site`）命中，并在 `admin-deny-api` 的排除列表里**逐条互补**（deny 优先级 300 > 允许 200，漏一条就是「deny 把允许的那条吃掉」）。`portal/test/routes.test.js` 用**规则求值器**（不是字符串匹配）断言「管理台入口上 `/api/site` 的赢家是 `admin-auth` 而非 `admin-deny-api`」。
+1. **public**: it answers `200` even with no session cookie. The login page needs it **before the redirect** (otherwise "not knowing it is the admin host while sitting on the admin host" = deadlock), so it cannot require a session. For the same reason it is also in the #255 restricted-session gate's allow-through list (§2.11a): blocking a public endpoint on "does this account owe a password change" is not self-consistent, and its only consequence would be **silent degradation** (the front-end host gate is fail-open).
+2. **zero secrets + strict isolation**: the response is **delivered per face and contains exactly one key** —— the user face's key set is exactly `['userBaseUrl']` and the admin face's is exactly `['adminBaseUrl']` (`portal/test/http.test.js` pins this word for word). **The two faces never expose each other's address**: the user face not getting `adminBaseUrl` is **by design**, not degradation. It does not hand back version numbers, images, a host list, `ADMIN_IP_ALLOWLIST` or any operations-plane information —— this endpoint is visible to anonymous visitors, and every extra field is one more information-leak surface.
+3. **reachable on both entries**: the user entry is hit directly by portal's catch-all; the admin entry is hit by the `admin-auth` allow-side of `routes.js` (`/api/auth`, `/api/me`, `/api/site`), and the exclusion list of `admin-deny-api` **complements it item by item** (deny priority 300 > allow 200; missing one entry means "deny swallows the allowed one"). `portal/test/routes.test.js` uses a **rule evaluator** (not string matching) to assert that "on the admin entry the winner for `/api/site` is `admin-auth`, not `admin-deny-api`".
 
 **错误**：非 `GET` ⇒ `405 method_not_allowed`（与 `/healthz` 同口径，**不新增错误码**）。其余情况下本端点不产生业务错误。
 
