@@ -268,18 +268,18 @@ Split into two tickets:
 
 ---
 
-## 7. M7 执行器（审计指出的整块遗漏）
+## 7. The M7 executor (the whole-block omission the audit pointed out)
 
-⚠ **六张单没有任何一张负责「真正起一个 run」**。W2 只产 `tick` 意图，W4 只管审查。
-新增 **W7**：
+⚠ **Not one of the six tickets is responsible for "actually starting a run"**. W2 only produces `tick` intents, W4 only handles review.
+New ticket **W7**:
 
-| 项 | 内容 |
+| Item | Content |
 |---|---|
-| 宏会话 | 每个 `(user, template)` **一条长期会话**（`origin='macro:<name>'`，标题平台写死 `<宏名> · 长期`） |
-| 复用 | 已有就复用（**这正是 notes 跨 tick 累积的来源**，见 `06` §7 末） |
-| 起 run | `postMessage` 进该会话，`trigger_kind='synthetic'` |
-| 参数 | `cwd` / `task` / `maxRounds` 来自意图快照 |
-| 失败 | 不补跑（`06` §8 待拍项 4：**不补**）；失败通知用户 |
-| 结果 | `finishMacroRun({status:'done', verdict})`，产物由平台落盘（`~/reports/…`） |
+| the macro session | each `(user, template)` gets **one long-lived session** (`origin='macro:<name>'`, the title is hard-coded by the platform as `<宏名> · 长期`) |
+| reuse | reuse the existing one (**this is exactly the source of notes accumulating across ticks**, see the end of `06` §7) |
+| starting a run | `postMessage` into that session, `trigger_kind='synthetic'` |
+| parameters | `cwd` / `task` / `maxRounds` come from the intent snapshot |
+| failure | no re-run (the 4th item awaiting a decision in `06` §8: **no re-run**); a failure notifies the user |
+| result | `finishMacroRun({status:'done', verdict})`, the artifacts are written to disk by the platform (`~/reports/…`) |
 
-判据：e2e 两次 tick ⇒ **同一条会话**、两条 run；notes 跨 tick 可见。
+Criterion: an e2e with two ticks ⇒ **the same session**, two runs; notes stay visible across ticks.
