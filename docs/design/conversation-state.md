@@ -1,30 +1,30 @@
-# 会话状态模型：三层生命周期与 session-scoped transcript（issue #77）
+# Session state model: three-layer lifecycle and session-scoped transcript (issue #77)
 
 > **Language:** English · [简体中文](conversation-state.zh.md)
 
-> 状态：**已实施**（2026-11-10 复核：`chat_sessions` + `transcript_rounds` 在生产库、`appendUserTurn` 在写侧、P1 的 `archiveRunData`/`sweepRunDataDir` 在 `runner/lib/run-data.js`）。**逐阶段状态看 §5 那张表**——那里是唯一真相（P2 已实施、P3 的 PR①②a②b③ 已完成、仅剩 ②c 残留数据收敛）。
-> 依据：`design/principles.md`（不变式 3「DB 是状态真相」、D8「隔离单元 = **项目目录（cwd）**」，原案 worktree 已随 D8 修订作废 ⇒ [`fde-platform.md`](fde-platform.md) 附录 A.1）、
-> `design/runner-integration.md`（erix-agent `runToolLoop`/`TranscriptStore` 锚点）、
-> issue #64（产物回收）/ #69（历史注入，过渡方案）/ #70（已合并的第一版注入）。
-> 参照系：**pi coding agent**（`@earendil-works/pi-coding-agent` docs/sessions.md、
-> session-format.md、compaction.md）——与 erix-agent store 机制同构的生产级实现。
+> Status: **Implemented** (re-checked 2026-11-10: `chat_sessions` + `transcript_rounds` are in the production DB, `appendUserTurn` is on the write side, P1's `archiveRunData`/`sweepRunDataDir` are in `runner/lib/run-data.js`). **Per-phase status lives only in that §5 table** — that table is the single source of truth (P2 implemented, P3's PR①②a②b③ done, only ②c residual-data convergence remains).
+> Basis: `design/principles.md` (invariant 3 "DB is the source of truth for state", D8 "the isolation unit = **the project directory (cwd)**"; the original worktree design was voided by the D8 revision ⇒ [`fde-platform.md`](fde-platform.md) appendix A.1),
+> `design/runner-integration.md` (erix-agent `runToolLoop`/`TranscriptStore` anchors),
+> issue #64 (artifact reclaim) / #69 (history injection, transitional plan) / #70 (the merged first-version injection).
+> Reference frame: **pi coding agent** (`@earendil-works/pi-coding-agent` docs/sessions.md,
+> session-format.md, compaction.md) — a production-grade implementation isomorphic to erix-agent's store mechanism.
 
-## 1. 问题：三种生命周期被焊在同一个 runId 上
+## 1. The problem: three lifecycles welded onto the same runId
 
-协作场景里只有三种状态，但生命周期、消费者、恢复语义完全不同：
+The collaboration scenario has only three kinds of state, but their lifecycles, consumers, and recovery semantics are entirely different:
 
-| 状态 | 内容 | 生命周期 | 消费者 | 真相位置 |
+| State | Content | Lifecycle | Consumer | Where the truth lives |
 |---|---|---|---|---|
-| **执行（run）** | 进程、租约、事件流、计费 | 分钟级，牲口，可崩可弃 | portal 运维 / UI 实时流 | DB（runs/run_events/run_queue） |
-| **会话（conversation）** | 消息 + 工具调用 + 推理轨迹 | 与人的协作等长（天~周），单调增长、需压缩 | **模型**（每轮都需要） | ⚠️ 当前分裂（见下） |
-| **工作区（workspace）** | 代码文件、产物 | 最长，跨一切 | 人 + 模型 | 项目目录（cwd；D8 修订前是 worktree）/ git / artifacts（#64） |
+| **Execution (run)** | processes, leases, event stream, billing | minute-scale, disposable (cattle), can crash and be discarded | portal ops / UI live stream | DB (runs/run_events/run_queue) |
+| **Conversation** | messages + tool calls + reasoning trace | as long as the collaboration with a human (days~weeks), monotonically growing, needs compaction | **the model** (needed every turn) | ⚠️ currently split (see below) |
+| **Workspace** | code files, artifacts | longest, spans everything | human + model | the project directory (cwd; before the D8 revision it was a worktree) / git / artifacts (#64) |
 
-现状的病根：**runId 同时是运维单元和 transcript key**，导致会话真相分裂成两半——
+The root cause of the current state: **runId is simultaneously the ops unit and the transcript key**, which splits the conversation truth into two halves —
 
-- `messages` 表：纯文本（UI 渲染用），丢失 tool_use/tool_result 块；
-- 引擎 transcript（轮记录 `transcript_rounds`；~~快照表~~ 已随 issue #640 撤，恢复只靠账本）：字节级但**按 run 分片**，且终态清场时被 purge。
+- `messages` table: plain text (for UI rendering), drops the tool_use/tool_result blocks;
+- the engine transcript (per-turn records `transcript_rounds`; the ~~snapshot table~~ was retired along with issue #640, recovery relies only on the ledger): byte-level but **sharded by run**, and purged during terminal-state cleanup.
 
-模型每轮需要的是字节级上文（「我上一轮写过哪个文件」藏在 write 工具调用里），两半都不是完整答案。#70 的文本注入是过渡方案：方向对（宿主显式供给），数据源错（纯文本 + 手动截断）。
+What the model needs each turn is byte-level context (the fact "which file did I write last turn" is hidden inside the write tool call), and neither half is a complete answer. #70's text injection is a transitional plan: the direction is right (the host supplies it explicitly), the data source is wrong (plain text + manual truncation).
 
 ## 2. 参照系：pi 的两个关键决策
 
