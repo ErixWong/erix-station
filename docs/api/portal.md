@@ -4032,40 +4032,40 @@ Errors expose only the **error code** (no `message`: the tail of the upstream st
   What really lands in the container is only two materialised artefacts: `~/.erix/mcp.json` (`{version, servers[]}`, **no values**) and
   the `mcp` section of `~/.erix/capabilities.json` (which holds only `name/description/exposure/tool_count`).
 
-### 4.19 管理台提示词面板（`/api/admin/prompts`，issue #596 片 A）
+### 4.19 The admin console's prompts panel (`/api/admin/prompts`, issue #596 slice A)
 
-**一句话**：平台对 agent 说的三句话（`~/AGENTS.md` 的**补充约定**、`~/AGENTS.md` 的**整段覆写**、
-**会话标题的 system**）从「改 `portal/src/materializer.js` + 重建 station-portal 镜像」变成
-「管理台改一行 ⇒ 下一次 run / 下一次改名生效」。真相在 `platform_prompts`（迁移 `0043`，单行表）。
-契约（为什么这么设计）见 `docs/design/admin-prompts-panel-2026-11-16.md` §2–§8；本节是 API 口径。
+**In one line**: the three things the platform says to the agent (the **addendum convention** of `~/AGENTS.md`, the
+**full-section override** of `~/AGENTS.md`, and **the system prompt of the conversation title**) change from "edit `portal/src/materializer.js` and rebuild the station-portal image" into
+"an administrator edits one line in the console ⇒ it takes effect on the next run / the next rename". The truth lives in `platform_prompts` (migration `0043`, a single-row table).
+The contract (why it is designed this way) is §2–§8 of `docs/design/admin-prompts-panel-2026-11-16.md`; this section is the API wording.
 
-**`""` 就是「跟随内置」**（三列同语义，DB 里不出现 `NULL`）：读侧因此**不需要**区分「没配」与
-「配了空」，`isDefault` 判据只有一条（`text === ''`）。整段覆写取空串 = **不要覆写** —— 没有
-「覆写成一份空文档」这种配置（标识行由代码追加，文件永远不为空）。
+**`""` means "follow the built-in"** (the same semantics in all three columns, no `NULL` ever appears in the DB): the read side therefore does **not need** to tell "not configured" from
+`"configured as empty", `isDefault` has exactly one criterion (`text === ''`). An empty full-section override = **do not override** —— there is no
+configuration called "override with an empty document" (the identity line is appended by code, so the file is never empty).
 
-**生效时机是这块的全部价值**，三条各不相同，页面必须逐条显示：
+**The effective timing is the whole value of this block**, the three differ from each other, and the page must show them one by one:
 
-| 块 | DB 列 | 落点 | 生效时机 |
+| Block | DB column | Where it lands | Effective when |
 |---|---|---|---|
-| 平台补充约定 | `agents_md_addendum` | `~/AGENTS.md` 末尾「平台补充约定」那一节 | 保存 ⇒ 入队重物化 ⇒ **该工位下一次 run** |
-| 平台约定整段覆写 | `agents_md_override` | 替换 `renderHomeAgentsMd()` 的正文主体（标识行仍由代码追加）| 同上 |
-| 会话标题提示词 | `title_prompt` | `title-llm.js` 发请求时的 system | 保存 ⇒ **下一次改名**（手工「AI 改名」与自动改名同一条解析路径）|
+| The platform addendum convention | `agents_md_addendum` | the addendum section at the end of `~/AGENTS.md`, its heading `平台补充约定` is program-sent at `portal/src/materializer.js:444` (en variant at `:457`) | save ⇒ re-materialisation enqueued ⇒ **that workstation's next run** |
+| Full-section override of the platform convention | `agents_md_override` | replaces the body of `renderHomeAgentsMd()` (the identity line is still appended by code)| same as above |
+| Conversation-title prompt | `title_prompt` | the system used when `title-llm.js` sends the request | save ⇒ **the next rename** (manual "AI rename" and automatic rename share one parsing path)|
 
-与 §4.15 同口径**不缓存**：物化与改名每次现读那一行 ⇒ 保存即生效，写侧也不需要 `invalidate()`
-（没东西可失效）。表不存在 / 读失败 / 读超时 ⇒ **回落内置**（`reason` 见下），**永不 500**：
-配置面坏了不能让物化与改名挂掉。
+Same wording as §4.15: **no cache** —— materialisation and renaming read that row fresh every time ⇒ saving takes effect at once, and the write side needs no `invalidate()` either
+(there is nothing to invalidate). A missing table / a failed read / a read timeout ⇒ **fall back to the built-in** (`reason` below), **never a 500**:
+a broken configuration surface must not take materialisation and renaming down with it.
 
 #### 4.19-1 `GET /api/admin/prompts`
 
-`200`（**表不存在 / DB 读失败 / 读超时也是 200**）：
+`200` (**the table is missing / the DB read fails / the read times out —— still 200**):
 
 ```jsonc
 {
   "addendum":    { "text": "", "isDefault": true, "maxBytes": 8192, "bytes": 0 },
   "agentsMd":    { "override": "", "isOverridden": false, "isDefault": true,
-                   "templateBytes": 9021, "effectiveBytes": 9021, "effectiveText": "# FDE 工位约定\n…",
+                   "templateBytes": 9021, "effectiveBytes": 9021, "effectiveText": "# FDE 工位约定\n…",   // the built-in template's first line, program-sent at portal/src/materializer.js:256; the en variant `# FDE Seat Conventions` is at :367
                    "maxBytes": 16384, "renderedLimitBytes": 16384 },
-  "titlePrompt": { "text": "", "isDefault": true, "defaultText": "<内置 TITLE_SYSTEM_PROMPT>",
+  "titlePrompt": { "text": "", "isDefault": true, "defaultText": "<the built-in TITLE_SYSTEM_PROMPT>",
                    "maxBytes": 2000, "bytes": 0 },
   "readonly":    [ { "key": "runnerSystemPrompt" }, { "key": "childSystemPrompt" },
                    { "key": "toolDescriptions" }, { "key": "engineNotices" } ],
@@ -4073,42 +4073,42 @@ Errors expose only the **error code** (no `message`: the tail of the upstream st
 }
 ```
 
-⚠ 例子里的 `no_row` 是「表不存在 / 一行都没有」那一档。已部署库上更常见的形态是「行在、但没人
-存过」（迁移 0043 种的那一行）：那一档 `reason` 是 `null`，而 `updatedAt` / `updatedBy` **仍按
-「从未保存过」报 `null`/`null`**。理由：种行走 `INSERT … ON CONFLICT DO NOTHING`，而
-`updated_at` 是 `timestamptz NOT NULL DEFAULT now()` ⇒ 全新库上那一列**有值**（迁移跑过的那一刻），
-`updated_by` 才是 NULL。只看 `updated_at` 就等于让界面宣称一个管理员从没做过的「最后保存」，
-所以「从未保存」的定义定在**没有写者**上（判据 `P14`；不在迁移里动 `updated_at`，那会牵动已部署库）。
+⚠ The `no_row` in the example is the "table missing / not a single row" tier. On a deployed database the commoner shape is "the row is there, but nobody
+has saved it" (the row seeded by migration 0043): in that tier `reason` is `null`, while `updatedAt` / `updatedBy` **still report
+the "never saved" reading of `null`/`null`**. The reason: seeding goes through `INSERT … ON CONFLICT DO NOTHING`, and
+`updated_at` is `timestamptz NOT NULL DEFAULT now()` ⇒ on a brand-new database that column **has a value** (the moment the migration ran),
+`updated_by` is the NULL. Looking only at `updated_at` would let the interface claim a "last save" that no administrator ever did,
+so the definition of "never saved" hangs on **there being no writer** (criterion `P14`; the migration does not touch `updated_at`, that would disturb deployed databases).
 
-⚠ 例子里的 `9021` 只是「今天这一份内置模板按 `example` 渲染出来的字节数」，**不是契约值** ——
-模板一改它就变（内置模板的真相在 `materializer.js`，红线是它全文零端口数字、零伞域字面量）。
+⚠ The `9021` in the example is only "the byte size of today's built-in template rendered as `example`", **not a contract value** ——
+one template edit changes it (the built-in template's truth lives in `materializer.js`, whose red line is zero port numbers and zero umbrella-domain literals in the whole file).
 
 
-| 键 | 语义 |
+| Key | Semantics |
 |---|---|
-| `addendum.text` / `agentsMd.override` / `titlePrompt.text` | DB 里的当前值（`""` = 跟随内置）。读侧**不做长度校验**：手工 `UPDATE` 进来的超长值**照用**（换成内置会让管理台显示的和实际生效的对不上）|
-| `*.isDefault` | 该格是否在跟随内置（`= (text === '')`）—— 「来源」不许靠 UI 猜 |
-| `agentsMd.isOverridden` | `override !== ''`。页面要显式标「已偏离内置模板」并给「恢复内置」按钮 |
-| `agentsMd.templateBytes` / `effectiveBytes` | 都是**按固定示例工位名 `example` 渲染的整份文件字节数**：默认态下逐数相同，覆写/追加后的差值就是净变化。⚠ 这是**预览**口径；**写侧闸不是这个名**，见 §4.19-3 |
-| `agentsMd.effectiveText` | 同一份「现在生效的全文」，用固定示例名 `example` 渲染 ⇒ **零时间戳、零 run id**（页面要能对比文本、测试要能断言；这份文本会进模型请求的 system 位，动态量会让 prompt 缓存整条失效）|
-| `*.maxBytes` | 该格的**写侧**上限（8192 / 16384 / 2000）。DB 里没有 CHECK，这里才是闸 |
-| `agentsMd.renderedLimitBytes` | 注入侧对**整份** `~/AGENTS.md` 的上限（= `runner/lib/agents-md.js` 的 `AGENTS_MD_MAX_FILE_BYTES`，跨包对账由判据 `P9` 钉住，不许手抄）|
-| `titlePrompt.defaultText` | 内置 `TITLE_SYSTEM_PROMPT` 全文（`""` 时实际发出去的就是它）|
-| `readonly[]` | 第一期**不开放在线覆写**的那 4 条，**只给 `key`**：portal 镜像不含 `runner/`（`portal/Dockerfile` 只 `COPY portal/ portal/`），运行时读不到 ⇒ 显示全文就是撒谎。中文说明在前端 i18n（zh + en）|
-| `updatedAt` / `updatedBy` | 最后一次保存的时间与操作人；「从未保存过」（= `updated_by IS NULL`，即**没有写者**，而不是「没有那一行」）⇒ 两个字段一起 `null`；见上面那条注记与判据 `P14` |
+| `addendum.text` / `agentsMd.override` / `titlePrompt.text` | the current value in the DB (`""` = follow the built-in). The read side **does no length check**: an over-long value brought in by a hand-written `UPDATE` **is used as is** (swapping it for the built-in would make the console show something different from what actually takes effect)|
+| `*.isDefault` | whether that cell is following the built-in (`= (text === '')`) —— the "source" must not be guessed by the UI |
+| `agentsMd.isOverridden` | `override !== ''`. The page must mark "deviates from the built-in template" explicitly and offer a "restore the built-in" button |
+| `agentsMd.templateBytes` / `effectiveBytes` | both are **the byte size of the whole file rendered with the fixed example workstation name `example`**: in the default state the two numbers are identical, after an override / addendum the difference is the net change. ⚠ This is the **preview** wording; **the write-side gate does not use that name**, see §4.19-3 |
+| `agentsMd.effectiveText` | that same "full text in effect now", rendered with the fixed example name `example` ⇒ **zero timestamps, zero run ids** (the page must be able to diff the text and tests must be able to assert it; this text goes into the system slot of the model request, and dynamic values would invalidate the whole prompt cache)|
+| `*.maxBytes` | that cell's **write-side** ceiling (8192 / 16384 / 2000). There is no CHECK in the DB, this is the gate |
+| `agentsMd.renderedLimitBytes` | the injection side's ceiling on the **whole** `~/AGENTS.md` (= `AGENTS_MD_MAX_FILE_BYTES` in `runner/lib/agents-md.js`, the cross-package reconciliation is pinned by criterion `P9`, no hand copying) |
+| `titlePrompt.defaultText` | the full built-in `TITLE_SYSTEM_PROMPT` (when `""`, this is what is actually sent out)|
+| `readonly[]` | those 4 entries whose **online override is not opened in the first phase**, **only `key` is given**: the portal image does not contain `runner/` (`portal/Dockerfile` only does `COPY portal/ portal/`), so they are unreadable at runtime ⇒ showing the full text would be a lie. The human-facing wording lives in the frontend i18n (zh + en)|
+| `updatedAt` / `updatedBy` | the time and the operator of the last save; "never saved" (= `updated_by IS NULL`, i.e. **there is no writer**, not "there is no such row") ⇒ both fields are `null` together; see the note above and criterion `P14` |
 
-⚠ **上面那两个字节数不是「存得进去」的承诺**（评审 F2，判据 `P13`）：
-`templateBytes` / `effectiveBytes` / `effectiveText` 都按**固定示例工位名**
-`example`（7 字符）渲染，而**写侧闸按最长合法工位名**算那份标识行的预算
-（从 `FDE_NAME_RE` 导出的 `FDE_NAME_MAX_LEN`，现算不抄数字；理由与
-字节级后果见 §4.19-3）。⇒ 同一份文本，页面完全可以显示「离
-`renderLimitBytes` 还有几百字节」而保存仍然吃 `400`
-（`details.rendered_bytes` 超过 `details.render_limit_bytes`）。
-**所以前端不许拿这两个预览数自己预判「到上限就禁用保存」**：以 `PUT`
-返回的 `details` 为准（那才是最坏情况那一份），并把这条 400 当成
-「工位名里有长名」的正常结果解释给人看，而不是一句
-「页面数字没到啊」。
-| `reason` | `null`（DB 生效）/ `no_row`（未配置）/ `read_failed`（表缺失或 DB 抛错）/ `read_timeout`（查询发出去但 `PLATFORM_PROMPTS_READ_TIMEOUT_MS` 内没回）。三种回落**两两可区分**：把「DB 卡住」说成「管理台还没配过」会让值班去配一个值，而真故障在连接上 |
+⚠ **Those two byte numbers above are no promise that "it will fit"** (review F2, criterion `P13`):
+`templateBytes` / `effectiveBytes` / `effectiveText` are all rendered with the **fixed example workstation name**
+`example` (7 characters), while **the write-side gate computes that identity line's budget from the longest legal workstation name**
+(the `FDE_NAME_MAX_LEN` derived from `FDE_NAME_RE`, computed rather than copying the number; the reason and
+the byte-level consequences are in §4.19-3). ⇒ with the very same text the page can perfectly well show "still several hundred bytes below
+`renderLimitBytes`" while the save still gets a `400`
+(`details.rendered_bytes` above `details.render_limit_bytes`).
+**so the frontend must not use those two preview numbers to pre-judge "disable save at the ceiling"**: take the `details`
+returned by `PUT` as the authority (that is the worst-case copy), and explain this 400 to people as
+the normal consequence of "there is a long name among the workstation names", not as one line of
+"the page number had not reached it though".
+| `reason` | `null` (the DB is in effect) / `no_row` (not configured) / `read_failed` (the table is missing or the DB threw) / `read_timeout` (the query went out but nothing came back within `PLATFORM_PROMPTS_READ_TIMEOUT_MS`). The three fallbacks are **pairwise distinguishable**: calling "the DB is stuck" "the console has not been configured yet" sends the on-call person off to configure a value while the real fault is in the connection |
 
 #### 4.19-2 `PUT /api/admin/prompts/{addendum,agents-md,title-prompt}`
 
@@ -4116,183 +4116,183 @@ Errors expose only the **error code** (no `message`: the tail of the upstream st
 PUT /api/admin/prompts/addendum
 Content-Type: application/json
 
-{"text": "- 收工前必须跑 npm run smoke。"}
+{"text": "- Always run npm run smoke before wrapping up."}
 ```
 
-| HTTP | 体 | 何时 |
+| HTTP | Body | When |
 |---|---|---|
-| `200` | **完整 GET DTO**（出自 `RETURNING` ⇒ 回的是落库那份，不回显输入）+ `materializeEnqueued: <条数>` | 保存成功 |
-| `400` | `validation_failed` + `details={field:'text', max_bytes}` | `text` 不是字符串 / 键缺席 / `null` / 越界 ⇒ **不落库** |
-| `400` | `validation_failed` + `details={field:'body'}` | 请求体不是 JSON 对象（`"just a string"`、`42`、`[]`）|
-| `400` | `validation_failed` + `details={field:'text', max_bytes, rendered_bytes, render_limit_bytes}` | **渲染超限**：写下去之后整份 `~/AGENTS.md` > `render_limit_bytes` ⇒ **一条写语句都不发** |
-| `403` | `forbidden` | 非管理员 |
-| `405` | `method_not_allowed` | `PUT` 之外的方法 |
-| `429` | `rate_limited` + `Retry-After` 头（`retryable:true`） | **保存过于频繁**（#664）：按「操作者 + 端点」限流，超阈值 ⇒ **一条写语句都不发** |
-| `500` | `internal` | 写了却没审计（有人把审计从那条语句里拆出去了）／数据库拒了这条语句（约束、表缺失、连接断）——后者的 message 是**静态串**，原因只进 portal 日志（不打 SQL 与参数值）⇒ 表名/列名/约束名不出现在响应里（判据 `P15`）|
+| `200` | **the full GET DTO** (from `RETURNING` ⇒ what comes back is the stored copy, the input is not echoed) + `materializeEnqueued: <count>` | the save succeeded |
+| `400` | `validation_failed` + `details={field:'text', max_bytes}` | `text` is not a string / the key is absent / `null` / out of bounds ⇒ **nothing is persisted** |
+| `400` | `validation_failed` + `details={field:'body'}` | the request body is not a JSON object (`"just a string"`, `42`, `[]`)|
+| `400` | `validation_failed` + `details={field:'text', max_bytes, rendered_bytes, render_limit_bytes}` | **rendering over the limit**: after the write, the whole `~/AGENTS.md` > `render_limit_bytes` ⇒ **not one write statement is issued** |
+| `403` | `forbidden` | not an administrator |
+| `405` | `method_not_allowed` | any method other than `PUT` |
+| `429` | `rate_limited` + a `Retry-After` header (`retryable:true`) | **saving too often** (#664): rate limited per "operator + endpoint", past the threshold ⇒ **not one write statement is issued** |
+| `500` | `internal` | it wrote but there is no audit row (someone split the audit out of that statement) / the database refused the statement (a constraint, a missing table, a broken connection)—— the latter's message is a **static string**, the reason only goes into the portal log (no SQL and no parameter values are printed) ⇒ no table name / column name / constraint name appears in the response (criterion `P15`)|
 
-⚠ **不新增错误码**：这一节的全部失败都是既有的 `validation_failed` / `forbidden` /
-`method_not_allowed` / `internal` / `rate_limited`（`details.field` 负责说清是哪一格）。
+⚠ **No new error code**: every failure in this section is one of the existing `validation_failed` / `forbidden` /
+`method_not_allowed` / `internal` / `rate_limited` (`details.field` is what says which cell).
 
-**限流（#664）**：三条 `PUT` 各挂一个 `createRateLimiter`（口径照登录 / `mailtest` / `tls*`）；
-只读的那条 `GET /api/admin/prompts` **不限流**。限的是**成功保存**（`createRateLimiter` 只有
-`recordFailure` 一个计数入口）——越界 / 形状错的 `400` 没有扇出，**不计入、不烧配额**。
-键 = `platformPrompt:<端点 slug>:<操作者 id>` ⇒ **三个端点各自独立计数**，不同管理员互不影响。
+**Rate limiting (#664)**: each of the three `PUT` routes carries its own `createRateLimiter` (the wording follows login / `mailtest` / `tls*`);
+the read-only `GET /api/admin/prompts` **is not rate limited**. What is limited is **successful saves** (`createRateLimiter` has only
+`recordFailure` as its counting entry) —— an out-of-bounds or wrongly shaped `400` has no fan-out, so it is **not counted and burns no quota**.
+Key = `platformPrompt:<endpoint slug>:<operator id>` ⇒ **the three endpoints count independently**, different administrators do not affect each other.
 
-超阈的响应形状（与登录 / `mailtest` 同一个 429 信封）：
+The shape of the over-threshold response (the same 429 envelope as login / `mailtest`):
 
 ```json
-{ "error": { "code": "rate_limited", "message": "提示词保存过于频繁，请稍后再试", "retryable": true } }
+{ "error": { "code": "rate_limited", "message": "Prompt saves are too frequent, please try again later", "retryable": true } }
 ```
 
-配 `Retry-After: <秒>` 响应头。阈值默认 **30 次成功保存 / (操作者 + 端点) / 60 分钟窗口**，
-触顶封禁 60 分钟（`blockMs`）；`config.platformPromptsRateLimit.{maxFailures,windowMs,blockMs,maxEntries}`
-可覆盖（非 env 旋钮，同 `mailTestRateLimit` / `tlsUploadRateLimit` 那档：只在代码里给默认，未接 env）。
-阈值的依据（写进 `http.js` 注释）：一次保存给**全部启用中的工位**（谓词
-`fde_name IS NOT NULL AND status IN ('active','awaiting_credential')`）各入队一条物化 + 一行审计，
-消费侧 latest-wins 只合并「真重写」不合并入队写放大，故在源头钳；30 留 ≥3× 人手编辑余量，
-且与既有登录类限流同量级（login 5 / mailTest 5 / tlsUpload 10 / tlsInspect 120 之间）。
+With a `Retry-After: <seconds>` response header. The default threshold is **30 successful saves / (operator + endpoint) / a 60-minute window**,
+hitting it blocks for 60 minutes (`blockMs`); `config.platformPromptsRateLimit.{maxFailures,windowMs,blockMs,maxEntries}`
+can override it (not an env knob, the same tier as `mailTestRateLimit` / `tlsUploadRateLimit`: defaults only in code, not wired to env).
+The basis of the threshold (written into the `http.js` comments): one save enqueues for **every enabled workstation** (the predicate
+): one materialisation row plus one audit row each,
+the consumer's latest-wins merges only "real rewrites", not the write amplification of enqueuing, so it is clamped at the source; 30 leaves ≥3× of headroom for hand editing,
+and it is in the same order of magnitude as the existing login-class limiters (between login 5 / mailTest 5 / tlsUpload 10 / tlsInspect 120).
 
-#### 4.19-3 渲染规则与那条硬闸（为什么「保存成功」还不够）
+#### 4.19-3 The rendering rules and that hard gate (why "saved successfully" is not enough)
 
 ```
-正文主体 = override !== '' ? override : 内置模板正文
-追加段   = addendum !== '' ? 节标题与引言（平台写）+ 管理员正文（逐字节照搬） : ''
-标识行   = （FDE 标识：<fdeName>）      ← 两种模式下都由**代码**追加，永远是最后一行、不可编辑
+body          = override !== '' ? override : the built-in template body
+addendum      = addendum !== '' ? the section heading and its preamble (written by the platform) + the administrator's text (copied byte for byte) : ''
+identity line = (FDE identity: <fdeName>)      ← in both modes it is appended by **code**, always the last line, never editable
 ```
 
-追加段的**节标题与引言由平台撰写**（措辞是契约 §5 定稿的：与上面那 8 条硬约束冲突时**以上面为准**）；
-管理员正文**逐字节照搬，不加工不改写**。内置模板本身受既有红线约束（零端口数字、零伞域字面量），
-`portal/test/materializer.test.js` 对**默认渲染**的断言一条都没改（「不传新入参时输出逐字节等于
-本单之前 ⇒ 物化幂等，sha 不变 ⇒ 不重写文件」这两个说法由该文件那 8 条 `renderHomeAgentsMd：…`
-既有断言加上本单的 `P1` 承担；**这里不写 `M` 字头的那个号** —— 它在本仓已被
-`materializer.test.js:750` 占用，见本节末尾那条注记）。
+The addendum's **section heading and preamble are written by the platform** (the wording is the one finalised in contract §5: where it conflicts with the 8 hard constraints above, **the ones above win**);
+the administrator's text is **copied byte for byte, neither processed nor rewritten**. The built-in template itself is bound by the existing red lines (zero port numbers, zero umbrella-domain literals),
+not one assertion of `portal/test/materializer.test.js` about the **default rendering** was changed ("when no new argument is passed the output is byte-for-byte equal to
+what it was before this ticket ⇒ materialisation is idempotent, the sha does not change ⇒ the file is not rewritten"; these two claims are carried by that file's 8
+existing assertions named `renderHomeAgentsMd: …` plus this ticket's `P1`; **the number starting with `M` is not written here** —— in this repository it is already
+taken by `materializer.test.js:750`, see the note at the end of this section).
 
-**渲染闸是必须的，不是锦上添花**：注入侧（`runner/lib/agents-md.js`）对整份文件有 16 KiB 上限，
-超了**静默截断**只留 marker。没有这道闸，管理员写完 8 KiB 追加段会看到「保存成功」而什么都不发生，
-直到某天发现约定被切了一半。闸在**两处**（不是冗余）：
+**The rendering gate is mandatory, not a nicety**: the injection side (`runner/lib/agents-md.js`) has a 16 KiB ceiling on the whole file,
+past it it **silently truncates** and keeps only the marker. Without this gate an administrator who finishes writing an 8 KiB addendum would see "saved successfully" while nothing happens,
+until one day they find the convention cut in half. The gate sits in **two places** (not redundancy):
 
-| 位置 | 拦什么 | 形态 |
+| Place | What it stops | Shape |
 |---|---|---|
-| JS 预闸（写**之前**）| 常态超限 | 现读那一行拿到对面那一列的当前值 ⇒ 算出渲染后字节数 ⇒ 超了直接 400，**一条写语句都不发**（判据 `P6`）|
-| SQL 闸（同一条语句里）| 并发窗口（预闸读完之后别人改了对面那一列）| `INSERT … SELECT … WHERE rendered_bytes <= $7` ⇒ 超限就喂给 INSERT 0 行，**一格没写、审计零行**，JS 侧据 `written = 0` 报同一个 400 |
+| the JS pre-gate (before the **write**)| the ordinary over-the-limit | reads that row now to get the current value of the opposite column ⇒ computes the rendered byte size ⇒ past it, a straight 400, **not one write statement is issued** (criterion `P6`)|
+| the SQL gate (inside the same statement)| the concurrency window (after the pre-gate read, somebody changed the opposite column)| `INSERT … SELECT … WHERE rendered_bytes <= $7` ⇒ past the limit the INSERT is fed 0 rows, **no cell written, zero audit rows**, the JS side reports the same 400 from `written = 0` |
 
-两条闸报出的 `details` 逐字同形（常量由 JS 当参数送进 SQL，SQL 里不抄数字；这条口径最早来自
-§4.15-4 的 `$5/$6`——#698b 后那一单的区间判定已收敛到 JS 一处，但「常量只有一处、由参数送进去」没变）。而「SQL 里那段算术 ≡ 真渲染」这件事**分两段钉，两段各管一半**，别混着夸：
+the `details` the two gates report are byte-for-byte the same shape (constants are carried into SQL by JS as parameters, SQL copies no numbers; this wording goes back earliest to
+`$5/$6` in §4.15-4 —— after #698b that ticket's range judgement has converged into one place in JS, but "one place for the constants, carried in as parameters" has not changed. And the claim "that arithmetic in SQL ≡ the real rendering" is **pinned in two parts, each covering half**, do not blur them:
 
-- **JS 侧**「预算算式 ≡ `renderHomeAgentsMd` 的真实字节」由 `P6b`
-  （`portal/test/platform-prompts.test.js`）逐组钉住。那条判据自己在注释里写明：SQL 里 `gate`
-  那段算术（`octet_length` / `convert_to`）在单测里**没有**执行过 —— 假池从不执行 SQL。
-- **SQL 侧**那段字节算术由 `P6b-db`（`portal/integration/platform-prompts-db.mjs`）钉：它在真
-  PostgreSQL 上把 `SAVE_SQL` 真跑一遍，逐组对账 `gate.rendered_bytes` 与 JS 的算子，并钉超限那档
-  `written = 0`、审计零行、一格没写。
-- **SQL 侧的「形状」**（常驻，在 `npm test` 里）由 `P6c`（`portal/test/platform-prompts.test.js`）钉：
-  它不执行 SQL，只对 `SAVE_SQL` 的文本做**片段级**断言 —— `rendered_bytes` 必须显式含**两份列字节项**
-  （`agents_md_addendum` 与 `agents_md_override` 各自的 `octet_length(…)`）加同一份常量预算
-  （`$4`/`$5`/`$6`），且 SQL 里不许出现硬编码的字节常量；失败信息逐条点名（少了哪一列 / 哪一份常量）。
-  常驻反向自证：把「只算一列」与「一列都不算」两种退化式喂进同一个检查函数，各自判红并点名缺的那一列。
-  **它挡的是退化式，不是值**：写法对而算错（比如把某列按字符数而非字节数算）仍然只有 `P6b-db` 会红。
+- on the **JS side**, "the budget formula ≡ the real bytes of `renderHomeAgentsMd`" is pinned
+(`portal/test/platform-prompts.test.js`), group by group. That criterion itself states in its comments: that arithmetic of
+(`octet_length` / `convert_to`) in SQL is **never** executed in the unit tests —— the fake pool never executes SQL.
+- on the **SQL side** that byte arithmetic is pinned by `P6b-db` (`portal/integration/platform-prompts-db.mjs`): it really runs
+  `SAVE_SQL` once against a real PostgreSQL, reconciling `gate.rendered_bytes` with the JS operators group by group, and it pins the over-limit tier's
+  `written = 0`, zero audit rows, no cell written.
+the **SQL side's "shape"** (resident, inside `npm test`) is pinned by `P6c` (`portal/test/platform-prompts.test.js`):
+  it executes no SQL, it only makes **fragment-level** assertions on the text of `SAVE_SQL` —— `rendered_bytes` must explicitly contain **both per-column byte terms**
+  (the `octet_length(…)` of `agents_md_addendum` and of `agents_md_override` each) plus the same constant budget
+  (`$4`/`$5`/`$6`), and no hard-coded byte constant may appear in the SQL; the failure message names each item (which column is missing / which constant).
+  a resident reverse self-proof: both degenerate forms, "count one column only" and "count no column at all", are fed into the same check function, each judged red and naming the column it lacks.
+  **what it stops is degenerate forms, not values**: right shape but wrong arithmetic (say a column counted in characters rather than bytes) still turns only `P6b-db` red.
 
-⚠ **限制（必须知道）**：`P6b-db` **不在 `npm test` 里** —— `npm test` 是裸 `node --test`，而
-`portal/integration/` 下的文件叫 `*.mjs`，不匹配它的测试文件名规则；CI 也没有 PostgreSQL 步骤。
-跑它得自己起一个专用临时库：`TEST_DATABASE_URL=… npm run test:integration:prompts`。
-后果：SQL 侧那段算术被改坏（比如 `$5::bigint + octet_length(nxt.addendum)` 退化成只算一列）在
-默认流水线上**测不出来** —— 拦下超限的是 JS 预闸（判据 `P6` / `P13` 都只跑假池，假池不执行 SQL），
-`npm test` 照样全绿，只有 `P6b-db` 会红而它不在这条流水线上。（评审 R8 之后补一句：这一类
-「**退化式**」现在由常驻的 `P6c` 在 `npm test` 里拦住；上面那句限制对「形状对而值不对」仍然成立。）
+⚠ **Limitation (must be known)**: `P6b-db` is **not in `npm test`** —— `npm test` is a bare `node --test`, and
+the files under `portal/integration/` are named `*.mjs`, which does not match its test-file naming rule; CI has no PostgreSQL step either.
+running it needs a dedicated throwaway database of one's own: `TEST_DATABASE_URL=… npm run test:integration:prompts`.
+the consequence: arithmetic broken in that SQL-side expression (say `$5::bigint + octet_length(nxt.addendum)` degenerating to one column only) is
+**undetectable on the default pipeline** —— what stops the over-limit case is the JS pre-gate (criteria `P6` / `P13` both run only the fake pool, and the fake pool executes no SQL),
+`npm test` stays all green, only `P6b-db` would go red and it is not on this pipeline. (One sentence added after review R8: this class of
+"**degenerate forms**" is now stopped inside `npm test` by the resident `P6c`; the limitation above still holds for "right shape but wrong value".)
 
-⚠ **闸里的标识行按最坏情况算，不按示例名算**（评审 F2）：标识行是 `（FDE 标识：<fdeName>）`，而保存时
-不知道这份文件会渲染给哪些工位（全部启用中的都要重物化），所以预算取**最长合法工位名**：
-长度从 `projects.js` 的 `FDE_NAME_RE` 单一真相导出（`FDE_NAME_MAX_LEN`，现算不抄 `63`；那个字符集
-只有 ASCII `[a-z0-9-]` ⇒ 字符数 ≡ 字节数）。拿 `example`（7 字符）卡 16 KiB 会放进一批「今天没超、
-下一个长名工位一渲染就超」的输入，而超那一档的后果正是上面那句**静默截断** —— 写侧闸存在的理由
-就是它，不能自己留一个 56 字节的洞。
-**两份名字各自服务一件事**：写侧闸用最长合法名（`materializer.js#agentsMdGateRenderBudget`），
-DTO 的 `effectiveText` / `templateBytes` 仍用 `example`（那是给人看的预览，要短要好看）。
-判据：`P13`（造一组「示例名装得下、最坏名装不下」的输入 ⇒ 必须 400 且一格不写，并钉 SQL 送参里
-那份标识行字节就是最坏情况那一份）。
+⚠ **The identity line inside the gate is computed from the worst case, not from the example name** (review F2): the identity line is `(FDE identity: <fdeName>)` (`portal/src/materializer.js:467`, whose zh variant uses full-width brackets), and at save time
+one does not know which workstations this file will be rendered for (all enabled ones must be re-materialised), so the budget takes **the longest legal workstation name**:
+its length comes from the single truth `FDE_NAME_RE` in `projects.js` (`FDE_NAME_MAX_LEN`, computed rather than copying `63`; that character set
+is ASCII only `[a-z0-9-]` ⇒ characters ≡ bytes). Gating 16 KiB with `example` (7 characters) would let in a batch of inputs that "today do not exceed,
+but the next long-named workstation exceeds as soon as it renders", and the consequence of that tier is exactly the **silent truncation** above —— the very reason
+the write-side gate exists; it must not leave a 56-byte hole in itself.
+**The two names each serve one purpose**: the write-side gate uses the longest legal name (`materializer.js#agentsMdGateRenderBudget`),
+while the DTO's `effectiveText` / `templateBytes` still use `example` (that is a preview for humans, it should be short and pleasant).
+Criterion: `P13` (build a group of inputs that the example name fits but the worst-case name does not ⇒ it must be a 400 with no cell written, and pin that the identity line's
+bytes sent in the SQL parameters are exactly the worst-case copy).
 
-#### 4.19-4 `materializeEnqueued` 与生效时机
+#### 4.19-4 `materializeEnqueued` and the effective timing
 
-保存成功之后给**全部启用中的 FDE**（`status IN ('active','awaiting_credential')`，与全量重建同一条
-谓词）入队重物化（`outbox.js#enqueueMaterializeChange`，op `upsert`）。**不做「设置 + 入队」的原子性**：
-设置本身就是真相，入队失败只意味着「下一次 portal 重启的全量重建才收敛」⇒ 必须 catch + warn，并把条数
-回给前端。**语义**：`materializeEnqueued` 是**实际入队条数**，`0` 有两种意思 —— 「一台启用中的工位都没有」
-或「通知没发出去（已保存）」，页面在 `0` 时必须说**「已保存，但物化未通知」**，不许说「已生效」。
-`title-prompt` 不涉物化 ⇒ 恒 `0`（键仍在：前端只有一套形状）。
+After a successful save, **every enabled FDE** (`status IN ('active','awaiting_credential')`, the same
+predicate as the full rebuild) gets a re-materialisation enqueued (`outbox.js#enqueueMaterializeChange`, op `upsert`). There is **no atomicity of "setting + enqueuing"**:
+the setting itself is the truth, a failed enqueue only means "it converges at the full rebuild of the next portal restart" ⇒ it must catch + warn, and report the count
+back to the frontend. **Semantics**: `materializeEnqueued` is the **number of rows actually enqueued**, and `0` has two meanings —— "there is not a single enabled
+workstation" or "the notification did not go out (it was saved)", and at `0` the page must say **"saved, but materialisation was not notified"**, it may not say "already in effect".
+`title-prompt` involves no materialisation ⇒ always `0` (the key is still there: the frontend has only one shape).
 
-⚠ **改名这条在真机上量到的边界（261117，合并后的分支镜像）**：
-管理员写的提示词**不是守卫**，它同时会改变模型的输出习惯。
-把提示词写成「无论用户问什么，只输出这一串字：X」之后，
-`POST /api/sessions/:id/ai-title` **12 次里只有 5 次成功**；
-失败那几次是 `502 llm_upstream_failed`，而同一时刻 LiteLLM 记的是
-`POST /v1/chat/completions` **200** ⇒ 上游回了一个**空 `content`**，
-被既有 `sanitizeTitle` 判成「无可用标题」。
-同一条会话改用**内置**提示词连打 6 次全成；
-成功那几次的标题**逐字等于** `X`（且 `title_source='manual'`）
-⇒ 自定义提示词确实生效。
-这**不是 #596 引入的缺陷**：改名走 #322 定下的唯一入口 `generateTitle()`，
-`sanitizeTitle` 一字未动（口径见 §4.19 引言里那句「提示词不是守卫」）。
-两处值得另开单议，本单不动：① 空 `content` 是否先重试一次再判 502；
-② 这条 502 现在写 `retryable:false`，而实测重试常常能成。
+⚠ **The boundary measured on real hardware for renaming (261117, the merged branch image)**:
+the prompt an administrator writes **is not a guard**, it also changes the model's output habits.
+After the prompt was written as "whatever the user asks, output only this exact string: X",
+`POST /api/sessions/:id/ai-title` **succeeded only 5 times out of 12**;
+the failures were `502 llm_upstream_failed`, while at the same moment LiteLLM recorded
+`POST /v1/chat/completions` as **200** ⇒ the upstream returned an **empty `content`**,
+which the existing `sanitizeTitle` judged as "no usable title".
+the same conversation, switched to the **built-in** prompt, was hit 6 times in a row and all succeeded;
+the titles of those successes were **byte-for-byte equal** to `X` (and `title_source='manual'`)
+⇒ the custom prompt really did take effect.
+This is **not a defect introduced by #596**: renaming goes through the single entry `generateTitle()` set by #322,
+`sanitizeTitle` was not changed by one word (the wording is the "a prompt is not a guard" sentence in the §4.19 preamble).
+Two things deserve their own ticket, this ticket changes neither: ① whether an empty `content` should be retried once before judging a 502;
+② this 502 currently writes `retryable:false`, while in measurement a retry often succeeds.
 
-⚠ **审计与保存在同一条 SQL 语句里**（照 §4.15-4 的手法，`platform-prompts.js` 的 `SAVE_SQL`：
-`WITH snap(FOR UPDATE) → nxt → gate → upd → aud`）：`action='admin.platform_prompts_updated'`、
-`target='platform_prompts'`、`details={field, text_bytes, text_sha256, previous_bytes, previous_sha256}`
-—— 审计**只存摘要不存正文**（正文在配置行里，审计只证「谁在什么时候把它换成哪一份」，
-16 KiB × 2 塞进 jsonb 不值）。调用方（`http.js`）**不得**再补一笔 `auth.audit`：那会同时退回
-「设置已生效而审计一行没有」与「并发保存把 `previous_*` 记成自己进来之前」两个窗口，并多写一条审计行。
+⚠ **The audit and the save live in the same SQL statement** (following the §4.15-4 technique, `SAVE_SQL` in `platform-prompts.js`:
+`WITH snap(FOR UPDATE) → nxt → gate → upd → aud`): `action='admin.platform_prompts_updated'`,
+`target='platform_prompts'`, `details={field, text_bytes, text_sha256, previous_bytes, previous_sha256}`
+—— the audit **stores only digests, never the text** (the text is in the configuration row, the audit only proves "who replaced it with which copy and when",
+stuffing 16 KiB × 2 into jsonb is not worth it). The caller (`http.js`) **must not** add another `auth.audit`: that would reopen at once
+both the "the setting is in effect while there is no audit row" window and the "a concurrent save records `previous_*` as its own state before it entered" window, and it writes one extra audit row.
 
-> 实现：`portal/src/platform-prompts.js`（读侧 + 写侧 + 两道渲染闸 + 读超时 + 保存与审计的同一条 CTE +
-> 入队通知）、`portal/src/materializer.js`（`renderHomeAgentsMd({fdeName, addendum, override})` +
-> 渲染预算 + 物化时现读）、`portal/src/http.js`（四个端点）、`portal/src/title-llm.js` +
-> `sessions.js` + `session-title.js`（改名链路吃 DB 生效值；**提示词不是守卫**，落库前照旧 `sanitizeTitle`）、
-> `deploy/migrations/0043-platform-prompts.sql`。
-> ⚠ `materializer.js` ⇄ `platform-prompts.js` 是**双向引用**：两边都只在**函数体里**用对面的导出，
-> 谁在模块顶层读一次对面的绑定就在求值期 TDZ（判据 `P11` 起两个子进程两种顺序各加载一次钉住）。
-> 单测：`portal/test/platform-prompts.test.js`（格子 `P1`–`P15` 及其变体 + `T1`/`T1b` + `D1`）、
-> `portal/test/materializer.test.js`（「默认渲染逐字节不变」由该文件 8 条 `renderHomeAgentsMd：…`
-> 既有断言承担，本分支对它们零改动；**这里不用 `M` 字头的判据号** —— 它在本仓已被
-> `materializer.test.js:750`（用户自建 `AGENTS.md`/`.gitignore` 在 stale 清理后存活）占用）、
-> `portal/test/migrations.test.js`（0043 那一段 + 「`NNNN` 编号全局唯一」那条闸）。
+> Implementation: `portal/src/platform-prompts.js` (the read side + the write side + two rendering gates + the read timeout + the same CTE for save and audit +
+> the enqueue notification), `portal/src/materializer.js` (`renderHomeAgentsMd({fdeName, addendum, override})` +
+> the rendering budget + reading it fresh at materialisation time), `portal/src/http.js` (the four endpoints), `portal/src/title-llm.js` +
+> `sessions.js` + `session-title.js` (the renaming chain takes the value in effect in the DB; **a prompt is not a guard**, `sanitizeTitle` still runs before persisting),
+> `deploy/migrations/0043-platform-prompts.sql`.
+> ⚠ `materializer.js` ⇄ `platform-prompts.js` are a **two-way reference**: both sides use the other's exports only **inside function bodies**,
+> whoever reads the other's binding once at module top level hits a TDZ at evaluation time (criterion `P11` starts two child processes and loads once in each order to pin it).
+> Unit tests: `portal/test/platform-prompts.test.js` (the cells `P1`–`P15` and their variants + `T1`/`T1b` + `D1`),
+> `portal/test/materializer.test.js` ("the default rendering is byte-for-byte unchanged" is carried by that file's 8 existing `renderHomeAgentsMd: …`
+> assertions, this branch changes none of them; **the criterion number starting with `M` is not used here** —— in this repository it is already
+> taken by `materializer.test.js:750` (a user's own `AGENTS.md`/`.gitignore` surviving the stale clean-up),
+> `portal/test/migrations.test.js` (the 0043 segment + the gate that `NNNN` numbers are globally unique).
 
-#### 4.19-5 按工位取「实际生效的那一份」（`GET /api/admin/prompts/effective-agents-md`，issue #801）
+#### 4.19-5 Fetching "the copy actually in effect" per workstation (`GET /api/admin/prompts/effective-agents-md`, issue #801)
 
-上面 §4.19-1 的 DTO 回答的是「**库里存着什么**」（三格都是空串 = 跟随内置）；本节回答「**模型现在被说了什么**」。
-两者是不同的账：管理台原来把写侧的 `"" = 跟随内置` 当成了打开页面看到的第一眼，而用户要的恰恰是实际发出去那一份。
+The DTO of §4.19-1 above answers "**what is stored in the database**" (all three cells are empty strings = follow the built-in); this section answers "**what is the model being told right now**".
+The two are different accounts: the console used to treat the write side's `"" = follow the built-in` as the first thing one sees when the page opens, while exactly the other thing —— the copy actually sent out —— is what users want.
 
-**两份账都给，只给一份就换个方向撒谎**：
+**Give both accounts, giving only one lies in the other direction**:
 
-- `disk` = 盘上那份 `<用户空间根>/<fde_name>/home/AGENTS.md`——**实际被注入进 run 的就是它**（`runner/lib/agents-md.js` 在 run 启动时直读该文件）。
-  这份由本服务（materializer）写到用户空间，portal 已只读挂载整棵用户空间根（compose 的 `:ro` bind mount）⇒ 不需要 `docker exec`。
-- `expected` = 按 DB 那两个输入 + 内置模板、**用真工位名**渲染出来该有那份（复用 §4.19-1 的 `resolveEffectiveAgentsMd`，不是 `example` 那份预览）。
+- `disk` = the copy on disk at `<user-space root>/<fde_name>/home/AGENTS.md`——**that is what is really injected into the run** (`runner/lib/agents-md.js` reads that file directly at run start).
+  this copy is written into user space by this service (the materialiser), and portal already mounts the whole user-space root read-only (a `:ro` bind mount in compose) ⇒ no `docker exec` needed.
+- `expected` = what the file should be when rendered from those two DB inputs plus the built-in template, **with the real workstation name** (reusing `resolveEffectiveAgentsMd` from §4.19-1, not the `example` preview).
 
-只给 `disk` ⇒ 保存了但物化通知没成功时（要等 portal 重启的全量重建才收敛，见 §4.19-4），用户以为改动没生效；
-只给 `expected` ⇒ 用户以为已经生效了，而下一次 run 吃的还是旧那份。
+Giving only `disk` ⇒ when it was saved but the materialisation notification did not succeed (it converges only at the full rebuild after a portal restart, see §4.19-4), the user thinks the change did not take effect;
+giving only `expected` ⇒ the user thinks it is already in effect, while the next run still eats the old copy.
 
-**`matches` 三态不许塌成两态**：`true` = 一致 / `false` = 盘上那份还没跟上 / `null` = **比对不了**（原因在 `disk.state` 与 `disk.truncated` 里）。
-拿 `false` 冒充「不一致」会把「新工位还没物化」说成「物化坏了」，拿 `true` 冒充更糟。前端 `effectiveVerdictOf` 把 `null` 与 `false` 分开渲染。
+**The three states of `matches` must not collapse into two**: `true` = identical / `false` = the disk copy has not caught up / `null` = **cannot be compared** (the reason is in `disk.state` and `disk.truncated`).
+letting `false` stand in for "mismatch" turns "the new workstation is not materialised yet" into "materialisation is broken", and letting `true` stand in is worse. The frontend's `effectiveVerdictOf` renders `null` and `false` apart.
 
-**`disk.state` 四值封闭**（白名单，页面按值出文案，不猜）：
+**`disk.state` is closed over four values** (a whitelist, the page renders wording per value and does not guess):
 
-| 值 | 含义 |
+| Value | Meaning |
 |---|---|
-| `ok` | 读到普通文件（`text`/`bytes`/`sha256`/`mtime` 给全） |
-| `missing` | 文件或某一跳目录不存在（新工位、或用户空间被手工清过 ⇒ 「还没物化」那一档） |
-| `not_a_file` | 不是普通文件（symlink / 目录 ⇒ materializer 写的是普通文件，别的形状不当「生效全文」） |
-| `read_failed` | 读元数据或正文时失败（真相包括「这份文件今天读不到」） |
+| `ok` | a regular file was read (`text`/`bytes`/`sha256`/`mtime` all given) |
+| `missing` | the file or some hop of its directories does not exist (a new workstation, or user space cleaned by hand ⇒ the "not materialised yet" tier) |
+| `not_a_file` | not a regular file (symlink / directory ⇒ the materialiser writes a regular file, no other shape counts as "the text in effect") |
+| `read_failed` | reading the metadata or the text failed (the truth includes "today this file cannot be read") |
 
-**读上限 64 KiB（`EFFECTIVE_DISK_READ_MAX_BYTES`）**：超过只给前 64 KiB，`truncated=true`，且**不再承诺** `sha256`/`matches`（都置 `null`）——`disk.bytes` 仍是**真实大小**。
+**The read ceiling is 64 KiB (`EFFECTIVE_DISK_READ_MAX_BYTES`)**: past it only the first 64 KiB are given, `truncated=true`, and `sha256`/`matches` are **no longer promised** (both set to `null`)——`disk.bytes` is still the **real size**.
 
-**路径牢笼三条**：① `fde_name` 必过 `FDE_NAME_RE`⇒ 天然单段，`..` 进不来；② 解析后再钉一次 containment（相对根不得越界）；③ 只当普通文件读（symlink/目录 ⇒ `not_a_file`）。
-其中②是**两道**：拼出来的路径先过**词法** containment，打开前再对 `<用户空间根>` 与 `<用户空间根>/<fde>/home` 各取一次 realpath 判**同一套三条**（宿主机上那两级目录归工位用户可写，`home` 这一跳本身可以是 symlink，只判词法会把用户空间之外的文件当成「盘上真那份」）；③的末端另加 `O_NOFOLLOW`（`lstat` 与 `open` 之间末端被换成 symlink ⇒ `ELOOP` ⇒ 同样 `not_a_file`）；**残余**：realpath 与 `open` 之间「`home` 那一跳被换掉」的 check-then-open 竞态没有堵——堵它要把整条读路径改成逐级 `openat(dirfd)`（每级目录按 fd 打开、不再按名字解析），为一个「工位挪走自己的 `home` 又瞬间换回」的窗口换掉整个打开实现，不划算。
-用户查找**不限 status**（停用/保留期工位的盘上那份仍是可读对象，口径同 #727）。
+**Three path cage rules**: ① `fde_name` must pass `FDE_NAME_RE`⇒ it is naturally a single segment, `..` cannot get in; ② after resolving, containment is pinned once more (a relative path must not escape the root); ③ it is read only as a regular file (symlink/directory ⇒ `not_a_file`).
+of these ② is **two layers**: the assembled path first passes **lexical** containment, and before opening, realpath is taken once for `<user-space root>` and once for `<user-space root>/<fde>/home` and judged against **the same three rules** (on the host those two directory levels are writable by the workstation user, the `home` hop itself can be a symlink, and judging only lexical containment would treat a file outside user space as "the real one on disk"); the tail of ③ additionally gets `O_NOFOLLOW` (the tail swapped for a symlink between `lstat` and `open` ⇒ `ELOOP` ⇒ `not_a_file` just the same); **residual**: the check-then-open race where "the `home` hop is swapped" between realpath and `open` is not closed —— closing it would mean rewriting the whole read path into step-by-step `openat(dirfd)` (open every directory level by fd, no more resolution by name), and swapping out the entire open implementation for a window of "the workstation moves its own `home` away and swaps it back an instant later" is not worth it.
+the user lookup is **not limited by status** (the disk copy of a disabled or retention-period workstation is still a readable object, same wording as #727).
 
-**零写零审计**：整条路径只有两条 `SELECT`（取用户 + 取 `platform_prompts`）；页每次挂载都发，审计不承重（`GET /api/admin/prompts` 本来也不审计）。
-**零新错误码**：只用既有的——`404 not_found`（工位不存在，`details.field='fde_name'`）/ `400 validation_failed`（`fde` 缺失/非法，`details.field='fde'`，且**一条 SQL 都不发**）/ `405 method_not_allowed`（非 GET）；
-没配用户空间根是 `500 internal`（配置问题照旧上报，不当「盘上没有」）。
+**Zero writes, zero audit**: the whole path has only two `SELECT`s (fetch the user + fetch `platform_prompts`); the page sends it on every mount, and the audit carries no weight (`GET /api/admin/prompts` audits nothing either).
+**Zero new error codes**: only the existing ones —— `404 not_found` (the workstation does not exist, `details.field='fde_name'`) / `400 validation_failed` (`fde` missing or illegal, `details.field='fde'`, and **not one SQL statement is issued**) / `405 method_not_allowed` (not GET);
+an unconfigured user-space root is `500 internal` (a configuration problem is still reported as before, not treated as "nothing on disk").
 
-⚠ **§4.19-1 的 `example` 预览与本节的真工位渲染是两件事**：§4.19-1 的 `templateBytes`/`effectiveText` 用固定示例名 `example` 渲染（为了可对比、零动态量），本节用真工位名 ⇒ 同一份 DB 输入，两处字节可以不同（标识行随真名变长）。
-单测：`portal/test/platform-prompts-effective.test.js`（`E1`–`E14` + HTTP `H1`–`H4`）。
+⚠ **The `example` preview of §4.19-1 and this section's real-workstation rendering are two different things**: §4.19-1's `templateBytes`/`effectiveText` render with the fixed example name `example` (so things are comparable with zero dynamic values), this section uses the real workstation name ⇒ with the same DB input the two byte counts may differ (the identity line grows with the real name).
+Unit tests: `portal/test/platform-prompts-effective.test.js` (`E1`–`E14` + HTTP `H1`–`H4`).
 
 ---
 
