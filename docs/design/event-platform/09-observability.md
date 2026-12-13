@@ -2,18 +2,18 @@
 
 > **Language:** English · [简体中文](09-observability.zh.md)
 
-> 状态：可研（2026-11-15）。上游 [05](05-first-macros.md) 第一版宏、[07](07-surfaces-and-panel.md) 三个面、
-> [08](08-watch-and-review.md) 判决契约。
-> 本文只回答一件事：**每次触发有没有发生、结果是什么、为什么没发生 —— 在哪里看。**
-> 结论标注沿用【实测】/【推断】/【未验】。
+> Status: feasibility study, 2026-11-15. Upstream: [05](05-first-macros.md) the first version's macros, [07](07-surfaces-and-panel.md) the three surfaces,
+> [08](08-watch-and-review.md) the verdict contract.
+> This document answers exactly one thing: **did each firing actually happen, what was the result, and why did it not happen —— where do you look.**
+> The conclusion markers follow 【实测】 = [measured] / 【推断】 = [inference] / 【未验】 = [unverified].
 
 ---
 
-## 0. 为什么这块要先落地
+## 0. Why this has to land first
 
-前面所有机制（事件、判据、回灌、审查读**活目录**）都建立在「能看见发生了什么」之上。（v0.1.x 这一格写的是 worktree：#690 擕掉快照/冻结副本后审查直接读原会话的活目录 ⇒ [08](08-watch-and-review.md) §5.1）
-**没有可观测性，整套东西不可验证** —— 站内反复出现的「配置了但没有消费者」正是这一格的缺失
-（#331 死光纤、#371 事件承接面）【实测：既有事故】。
+Every mechanism above (events, criteria, feed-back, the review reading the **live directory**) rests on being able to see what happened. (In v0.1.x this cell reads worktree: after #690 dropped the snapshot / frozen copy, the review reads the original session's live directory directly ⇒ [08](08-watch-and-review.md) §5.1)
+**Without observability the whole thing cannot be verified** —— the "configured but there is no consumer" pattern that keeps recurring on this station is exactly this cell being missing
+(#331 the dead fibre link, #371 the event hand-off surface) **【实测：既有事故】[measured: incidents that already happened here]**.
 
 ## 1. 「执行了没有」是三个不同的问题
 
