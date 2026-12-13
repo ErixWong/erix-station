@@ -3301,7 +3301,7 @@ No request parameters. Pure read, **writes no audit** (called every time the adm
 | # | Input | `inspect` (read-only) | `PUT` (install) |
 |---|---|---|---|
 | C1 | leaf + intermediate (bundle, correct order) | 200, **no warning**, `cert` = leaf | 200 written to disk (**verbatim bytes**, no reordering, no trimming) |
-| C2 | leaf + intermediate + root | 200, **no warning** (measured: sending one extra root is harmless) | 200 |
+| C2 | leaf + intermediate + root | 200, **no warning** ([measured] sending one extra root is harmless) | 200 |
 | C3 | leaf only and **not self-signed** | 200 + `chain_looks_leaf_only` | **200** (a warning does not reject) + audit `details.chainWarnings` |
 | C4 | leaf only and **self-signed** | 200, no warning (a self-signed chain is exactly 1 layer) | 200 |
 | C5 | **order reversed** (the paired segment is not the first) | **400 `tls_cert_order_invalid`** | **400 same code** |
@@ -3398,7 +3398,7 @@ No request body (`{}` is fine). Does **one real TLS handshake** against the admi
   | fingerprint mismatch | `mismatch` + `reason:'fingerprint_mismatch'` (**current semantics unchanged**, only one extra reason field) |
   | fingerprint matches, chain depth ≥ 2 | `live` |
   | fingerprint matches, chain depth < 2, **self-signed** (`subjectCN === issuerCN`) | `live` (a self-signed chain is exactly 1 layer) |
-  | fingerprint matches, chain depth < 2, **not self-signed** | `mismatch` + `reason:'chain_incomplete'` + `chainDepth` (the server only sent 1 ⇒ the client may get `unable to verify the first certificate`, measured) |
+  | fingerprint matches, chain depth < 2, **not self-signed** | `mismatch` + `reason:'chain_incomplete'` + `chainDepth` (the server only sent 1 ⇒ the client may get `unable to verify the first certificate`  , [measured]) |
   The two optional keys **absent = unknown** (do not write 0, do not write an empty string). **Never throws**: a probe failure is always `unreachable`;
 - No certificate on disk ⇒ `live.status='unreachable'` + `error='no_certificate'` (there is no baseline to compare against);
 - per admin **30 times/hour** (key `tlsverify:<adminId>`); **writes no audit** (a probe is not a change);
@@ -3622,7 +3622,7 @@ Two details are worth recording on their own:
   and `ROLLBACK` on error. The two windows to be closed are unchanged (re-audit item 2): a concurrent save recording `previous_*` as the number **from before it came in**,
   and a failed audit `INSERT` ⇒ the setting has taken effect while the audit has not a single row.
   **Why it is no longer a single statement**: inside a statement that contains a data-modifying CTE, `FOR UPDATE` **cannot see the very row the statement is about to change**
-  (measured on postgres:16 ⇒ the old value is always empty ⇒ the save always answers 500 while the value has already landed); dropping it means no row lock ⇒ both concurrent saves'
+  ([measured] on postgres:16 ⇒ the old value is always empty ⇒ the save always answers 500 while the value has already landed); dropping it means no row lock ⇒ both concurrent saves'
   `previous_*` point at the pre-concurrency value (the audit chain breaks). **Atomicity is guaranteed by the transaction**, no longer by "one statement".
   Callers **must not** add their own `auth.audit` afterwards (that would restore both windows and write one row too many). The criterion: `upload-settings.test.js`
   US-18/19/20/21 (shape and atomicity) + the concurrency-chain cell of `upload-settings-real-db.test.js` (row locking and visibility
@@ -4233,7 +4233,7 @@ the titles of those successes were **byte-for-byte equal** to `X` (and `title_so
 This is **not a defect introduced by #596**: renaming goes through the single entry `generateTitle()` set by #322,
 `sanitizeTitle` was not changed by one word (the wording is the "a prompt is not a guard" sentence in the §4.19 preamble).
 Two things deserve their own ticket, this ticket changes neither: ① whether an empty `content` should be retried once before judging a 502;
-② this 502 currently writes `retryable:false`, while in measurement a retry often succeeds.
+② this 502 currently writes `retryable:false`, while [measured] a retry often succeeds.
 
 ⚠ **The audit and the save live in the same SQL statement** (following the §4.15-4 technique, `SAVE_SQL` in `platform-prompts.js`:
 `WITH snap(FOR UPDATE) → nxt → gate → upd → aud`): `action='admin.platform_prompts_updated'`,
