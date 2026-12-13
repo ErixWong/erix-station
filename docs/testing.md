@@ -664,19 +664,19 @@ to a phase name.
 | R10 the sole producer of `run_end` | finish a run | the `run_end` event is **synthesized only by portal in the U2 terminal transaction** (the worker does not send run_end via U3, runner §7.6); that event's seq is the run's maximum | exactly one `type='run_end'` row for the run in `run_events`, and its source is the U2 terminal transaction |
 | R11 terminal barrier | write to U3/run-state after the terminal state | `409 run_terminal` (portal §9.6/§9.13) | no further writes after the terminal state |
 
-### 3.5 路由发布（守不变式 2；契约 = topology §5/§8 + schema.sql `route_outbox`/`route_revisions` + model §2.5）
+### 3.5 Route publication (guards invariant 2; contract = topology §5/§8 + schema.sql `route_outbox`/`route_revisions` + model §2.5)
 
-> 契约依据：topology §8「路由发布预算与收敛机制」（debounce/原子替换/失败保留上一版/reload SLO）、§5（每 allocation 一条 router+service）；schema.sql §9（`route_outbox` 状态机 + `route_revisions` head）；model §2.5。
+> Contract basis: topology §8 「路由发布预算与收敛机制」 (Route publication budget and convergence mechanism) (debounce / atomic replacement / keep the previous version on failure / reload SLO), §5 (one router+service per allocation); schema.sql §9 (`route_outbox` state machine + `route_revisions` head); model §2.5.
 
-| 用例 | 动作 | 期望 | 判定 |
+| Case | Action | Expected | Pass criteria |
 |---|---|---|---|
-| T1 `route_outbox` → Traefik 动态配置端到端 | 写 outbox 行 → reconciler 消费 → 检查 file provider 文件 | 生成 `fde-<name>-<port>` router+service（backend = 容器 IP:port），file provider reload（topology §5/§8） | 配置文件含预期 router/service，且 Traefik 生效（`curl` 经 Traefik 到达假容器） |
-| T2 debounce/批量合并 | 200ms 窗口内连续写多条 outbox | 聚合同批 revision 一次生成整份配置，非逐条 reload（topology §8） | reload 次数 < outbox 条数（日志/计数器断言） |
-| T3 原子替换 + 失败保留上一版 | 生成到临时文件 → schema 校验 → `mv`；注入校验失败 | 失败时保留上一版文件（不回滚到空/半截）；`attempts < max` 退回 `pending` 退避重试（topology §8 / model §2.5） | 失败后旧配置仍生效 + outbox 行回 `pending` |
-| T4 旧 revision 丢弃（latest-wins） | 同 aggregate 晚到旧 revision 行 | `revision < head` 丢弃不发布（schema.sql §9 注释 + model §2.5） | 不产生旧版本路由 |
-| T5 过期 tombstone 丢弃 | 同 aggregate 旧 `op='delete'` tombstone 晚到 | 丢弃（latest-wins） | 已 upsert 的活跃路由不被旧 tombstone 误删 |
-| T6 孤儿 processing 回收 | 制造 `state='processing' AND lease_until < now()` | reaper 回收 `pending`（attempts+1）（schema.sql §9 注释） | 不锁死、恢复可发布 |
-| T7 `active` 触发不重发路由 | forward-auth 放行触发 `allocated→active`（规格 §8.6） | 升级不写 outbox、不重发路由（规格 §8.6「不触发路由重发布」） | 无多余 outbox 行 / 无 reload |
+| T1 `route_outbox` → Traefik dynamic config end-to-end | write an outbox row → the reconciler consumes it → inspect the file provider file | generates a `fde-<name>-<port>` router+service (backend = container IP:port), file provider reload (topology §5/§8) | the config file contains the expected router/service, and Traefik takes effect (`curl` reaches the fake container through Traefik) |
+| T2 debounce / batch coalescing | write multiple outbox rows continuously within a 200ms window | aggregate the same-batch revisions and generate the whole config in one pass, not a per-row reload (topology §8) | reload count < outbox row count (log/counter assertion) |
+| T3 atomic replacement + keep the previous version on failure | generate to a temp file → schema validation → `mv`; inject a validation failure | on failure keep the previous-version file (do not roll back to empty/half-written); `attempts < max` returns to `pending` and retries with backoff (topology §8 / model §2.5) | after failure the old config still takes effect + the outbox row returns to `pending` |
+| T4 stale revision discarded (latest-wins) | a late-arriving old revision row for the same aggregate | `revision < head` is discarded, not published (schema.sql §9 comment + model §2.5) | no stale-version route is produced |
+| T5 stale tombstone discarded | an old `op='delete'` tombstone for the same aggregate arrives late | discarded (latest-wins) | an already-upserted active route is not mistakenly deleted by the stale tombstone |
+| T6 orphan processing reclaim | create `state='processing' AND lease_until < now()` | the reaper reclaims it to `pending` (attempts+1) (schema.sql §9 comment) | does not deadlock, returns to publishable |
+| T7 the `active` trigger does not republish routes | forward-auth allowing triggers `allocated→active` (spec §8.6) | the upgrade does not write outbox and does not republish routes (spec §8.6 「不触发路由重发布」 (does not trigger route republication)) | no extra outbox row / no reload |
 
 ### 3.6 API 契约（internal U1–U12；契约 = portal §9 + runner §4/§5 + schema.sql）
 
