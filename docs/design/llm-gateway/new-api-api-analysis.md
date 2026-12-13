@@ -127,15 +127,15 @@ c.JSON(http.StatusOK, gin.H{"success": true, "message": ""})   // controller/tok
 
 ---
 
-## Q2 额度超限时返回的 HTTP 状态码
+## Q2 the HTTP status code returned when quota is exceeded
 
-**结论：❌ 不是 429。** 配额相关的拒绝只出现在两处：**401**（令牌已耗尽/过期/禁用，在鉴权中间件拦截）与 **403**（本次预扣额度不足 / 用户钱包或订阅不足，在计费预扣阶段拒绝）。429 仅用于请求次数限流与上游状态码透传。这直接违反选型文档 §1 需求 #3，也影响 agent 侧 `rate_limited, retryable` 分类。
+**Verdict: ❌ not 429.** Quota-related refusals appear in exactly two places: **401** (token exhausted/expired/disabled, intercepted in the auth middleware) and **403** (this request's pre-consume shortfall / the user wallet or subscription is short, refused at the billing pre-consume stage). 429 is used only for request-count rate limiting and upstream status-code pass-through. This directly violates selection-document §1 requirement #3, and it also affects the agent-side `rate_limited, retryable` classification.
 
-### 证据
+### Evidence
 
-**(1) 令牌额度已耗尽 / 已过期 → 401 Unauthorized（且文案与"key 无效"完全相同）**
+**(1) Token quota exhausted / expired → 401 Unauthorized (and the copy is identical to "key invalid")**
 
-`model/token.go:220-251` `ValidateUserToken`：
+`model/token.go:220-251` `ValidateUserToken`:
 
 ```go
 if token.Status == common.TokenStatusExhausted ||
@@ -147,7 +147,7 @@ if token.ExpiredTime != -1 && token.ExpiredTime < common.GetTimestamp() { ...; r
 if !token.UnlimitedQuota && token.RemainQuota <= 0 { ...; return token, ErrTokenInvalid }
 ```
 
-`middleware/auth.go:410-421` `TokenAuth`：
+`middleware/auth.go:410-421` `TokenAuth`:
 
 ```go
 } else {
@@ -156,19 +156,19 @@ if !token.UnlimitedQuota && token.RemainQuota <= 0 { ...; return token, ErrToken
 }
 ```
 
-响应体（`middleware/utils.go:14-32` `abortWithOpenAiMessage`）：
+Response body (`middleware/utils.go:14-32` `abortWithOpenAiMessage`):
 
 ```json
 {"error":{"message":"Invalid token (request id: ...)","type":"new_api_error","code":""}}
 ```
 
-文案来源 `i18n/locales/en.yaml:47` `token.invalid: "Invalid token"` —— **与"key 不存在/被吊销/拼错"完全同一状态码、同一 `code`（空）、同一 message**。仓库里 `token.exhausted` / `token.expired` 两个 i18n key（`i18n/keys.go:56-57`）**没有任何调用点，是死键**（全仓 grep 仅有定义），说明实现上并不打算区分。
+The copy comes from `i18n/locales/en.yaml:47` `token.invalid: "Invalid token"` -- **exactly the same status code, the same `code` (empty) and the same message as "key does not exist / was revoked / was typed wrong"**. The two i18n keys `token.exhausted` / `token.expired` in the repo (`i18n/keys.go:56-57`) **have no call site at all and are dead keys** (a repo-wide grep finds only the definitions), which shows the implementation does not intend to tell them apart.
 
-补充：令牌预扣/结算并不把 `status` 改成 exhausted（`model/token.go:408-434` `DecreaseTokenQuota` 只改 `remain_quota`/`used_quota`），落到 0 或负数后，**下一次请求走 (1) → 401**。
+Addendum: token pre-consume/settlement never sets `status` to exhausted (`model/token.go:408-434` `DecreaseTokenQuota` only changes `remain_quota`/`used_quota`); once the balance lands on 0 or a negative number, **the next request goes through (1) → 401**.
 
-**(2) 剩余额度不足以本次预扣 → 403 Forbidden，`code=pre_consume_token_quota_failed`**
+**(2) Remaining quota is not enough for this request's pre-consume → 403 Forbidden, `code=pre_consume_token_quota_failed`**
 
-链路：`controller/relay.go:128` `relay.PrepareRequestBilling` → `relay/request_billing.go:64` `service.PreConsumeBilling` → `service/billing.go:37` `NewBillingSession` → `service/billing_session.go:207-211`：
+Chain: `controller/relay.go:128` `relay.PrepareRequestBilling` → `relay/request_billing.go:64` `service.PreConsumeBilling` → `service/billing.go:37` `NewBillingSession` → `service/billing_session.go:207-211`:
 
 ```go
 if err := PreConsumeTokenQuota(s.relayInfo, effectiveQuota); err != nil {
@@ -177,44 +177,44 @@ if err := PreConsumeTokenQuota(s.relayInfo, effectiveQuota); err != nil {
 }
 ```
 
-错误原文来自 `service/quota.go:396-411` `PreConsumeTokenQuota`：`"token quota is not enough, token remain quota: %s, need quota: %s"`（原子预扣失败，`model.TryReserveTokenQuota`）。响应由 `controller/relay.go:104-106` 输出：
+The original error text comes from `service/quota.go:396-411` `PreConsumeTokenQuota`: `"token quota is not enough, token remain quota: %s, need quota: %s"` (the atomic pre-reserve failed, `model.TryReserveTokenQuota`). The response is emitted by `controller/relay.go:104-106`:
 
 ```json
 {"error":{"message":"token quota is not enough, ... (request id: ...)","type":"new_api_error","param":"","code":"pre_consume_token_quota_failed"}}
 ```
 
-（`relaykit/types/error.go:180-203` `ToOpenAIError` 的 default 分支给出 `type:"new_api_error"`，`code` 取自 `errorCode`；`relaykit/types/error.go:299-315` 构造该错误。）
+(`relaykit/types/error.go:180-203` `ToOpenAIError`: the default branch yields `type:"new_api_error"` and `code` is taken from `errorCode`; `relaykit/types/error.go:299-315` constructs this error.)
 
-**(3) 用户钱包 / 订阅额度不足 → 403，`code=insufficient_user_quota`**
+**(3) User wallet / subscription quota is short → 403, `code=insufficient_user_quota`**
 
-`service/billing_session.go:228-240`（预扣资金失败）与 `:388-400`（`NewBillingSession` 钱包前置检查，**先于**令牌预扣执行），错误码定义 `relaykit/types/error.go:86`。
+`service/billing_session.go:228-240` (pre-consume funding failed) and `:388-400` (the `NewBillingSession` wallet precondition, executed **before** the token pre-consume); the error code is defined at `relaykit/types/error.go:86`.
 
-**(4) 429 的真实归属**
+**(4) Where 429 actually belongs**
 
-全仓非测试代码中 `http.StatusTooManyRequests` 的出现点：
+Every occurrence of `http.StatusTooManyRequests` in the repo's non-test code:
 
-| 位置 | 语义 |
+| Location | Semantics |
 |---|---|
-| `middleware/rate-limit.go:135-144`（+ `:109-133` 各 `*RateLimit`） | IP / 用户维度的接口调用频次限流（含 `CriticalRateLimit`，带 `Retry-After`） |
-| `middleware/model-rate-limit.go:95,119,144,153` | 用户的**模型请求次数**限制（成功数 / 总数，窗口内计数） |
-| `middleware/email-verification-rate-limit.go:39,50`、`middleware/task_artifact_access.go:238`、`controller/plugin_protocol.go:214`、`controller/responses_websocket.go:110`、`service/auth_session.go:451` | 邮件/任务/会话签发等其它限流 |
-| `controller/relay.go:324`（Midjourney 分组饱和 code=30）、`controller/video_proxy.go:305`、`service/task_polling.go:713` | 上游 429 的语义映射/透传 |
+| `middleware/rate-limit.go:135-144` (+ the various `*RateLimit` at `:109-133`) | interface call-frequency rate limiting per IP / user (includes `CriticalRateLimit`, carries `Retry-After`) |
+| `middleware/model-rate-limit.go:95,119,144,153` | a user's **model request count** limit (success count / total count, counted inside a window) |
+| `middleware/email-verification-rate-limit.go:39,50`, `middleware/task_artifact_access.go:238`, `controller/plugin_protocol.go:214`, `controller/responses_websocket.go:110`, `service/auth_session.go:451` | other rate limits such as e-mail / task / session issuance |
+| `controller/relay.go:324` (Midjourney group saturation code=30), `controller/video_proxy.go:305`, `service/task_polling.go:713` | semantic mapping / pass-through of an upstream 429 |
 
-**没有任何配额路径使用 429**；`setting/` 与环境变量中也没有"配额超限返回码"这类开关（全仓 `grep '"429"' setting/ common/ relaykit/` 无命中）。
+**No quota path uses 429 at all**; neither `setting/` nor the environment variables offer a switch like "status code returned when quota is exceeded" (a repo-wide `grep '"429"' setting/ common/ relaykit/` has no hit).
 
-**(5) 渠道级 `status_code_mapping` 也救不了**
+**(5) Channel-level `status_code_mapping` does not rescue it either**
 
-`service/error.go:140-164` `ResetStatusCode` 可以把状态码映射成别的值（例如 429），但它只在 relay handler 内部、针对**上游/转发失败**调用（`relay/compatible_handler.go:166`、`relay/claude_handler.go:143` 等）。配额错误在 `PrepareRequestBilling` 阶段就返回（`controller/relay.go:128-130`），**早于** handler，不经 `ResetStatusCode`；鉴权 401 更是中间件直接 `Abort`。
+`service/error.go:140-164` `ResetStatusCode` can map a status code to another value (for example 429), but it is only called inside the relay handler and only for **upstream/forwarding failures** (`relay/compatible_handler.go:166`, `relay/claude_handler.go:143`, etc.). Quota errors already return at the `PrepareRequestBilling` stage (`controller/relay.go:128-130`), **earlier** than the handler, so they never go through `ResetStatusCode`; and the auth 401 is a direct `Abort` in the middleware.
 
-**(6) 附带坑：信任额度旁路（会让"越界"延后一次请求才暴露）**
+**(6) A trap that comes with it: the trust-quota bypass (it delays the "overrun" by one request before it surfaces)**
 
-`common/quota.go:3-5` `GetTrustQuota()` 硬编码返回 `10 * QuotaPerUnit`（**无环境变量开关**）；`service/billing_session.go:316-340` `shouldTrust`：当令牌剩余额度与用户余额都大于该阈值时，**完全跳过预扣**（`effectiveQuota = 0`），请求照常发出，结算阶段 `DecreaseTokenQuota`/`DecreaseUserQuota` 不做钳制（`service/quota.go` `PostConsumeQuota` 路径，余额可为负）。结果：大额令牌超限时**当次请求不会报错**，而是把余额扣成负数，**下一次**请求才因 `RemainQuota <= 0` 拿到 401。
+`common/quota.go:3-5` `GetTrustQuota()` hard-codes `10 * QuotaPerUnit` (**no environment-variable switch**); `service/billing_session.go:316-340` `shouldTrust`: when both the token's remaining quota and the user's balance are above that threshold, the pre-consume is **skipped entirely** (`effectiveQuota = 0`), the request goes out as usual, and at settlement `DecreaseTokenQuota`/`DecreaseUserQuota` do not clamp (the `service/quota.go` `PostConsumeQuota` path, the balance may go negative). Consequence: when a large-quota token overshoots, **the request in flight does not fail** -- the balance is instead driven negative, and only the **next** request gets 401 because `RemainQuota <= 0`.
 
-### 对本场景的含义（需求 #3）
+### What this means for our scenario (requirement #3)
 
-- agent 侧基于 429 的 `rate_limited, retryable` 分类**不会被触发**；配额耗尽会被 agent 当作「凭据错误」（401 + "Invalid token"）。
-- 更危险的是语义混淆：**401 无法区分"key 被吊销/不存在"与"配额耗尽"**，403 无法区分"模型白名单拒绝/分组不许可"（`middleware/distributor.go:87-118` 也是 403）与"额度不足"（只能靠 `error.code` 字符串区分：`insufficient_user_quota` / `pre_consume_token_quota_failed`）。
-- 若坚持 new-api，必须在 agent 侧显式改写错误分类规则（把「401 + `Invalid token`」与「403 + 上述两个 code」都归入"配额/凭据终止，不重试"），并且要接受"自动重试不会触发限流退避"这一与需求 #3 意图相反的行为；另一种做法是在网关前再加一层状态码改写组件——这会新增一个安全链路组件，与 §1 需求 #6 的"轻量"取向冲突。
+- The agent-side 429-based `rate_limited, retryable` classification **is never triggered**; quota exhaustion is taken by the agent as a "credential error" (401 + "Invalid token").
+- More dangerous is the semantic confusion: **401 cannot tell "key revoked/does not exist" apart from "quota exhausted"**, and 403 cannot tell "model allowlist refusal / group not permitted" (`middleware/distributor.go:87-118` is also 403) apart from "quota too low" (only the `error.code` string separates them: `insufficient_user_quota` / `pre_consume_token_quota_failed`).
+- If new-api is kept anyway, the error-classification rules on the agent side must be rewritten explicitly (put both "401 + `Invalid token`" and "403 + the two codes above" into "quota/credential terminal, do not retry"), and you must accept that auto-retry never triggers rate-limit backoff -- the opposite of requirement #3's intent; the other option is to add yet another status-code rewriting component in front of the gateway, which adds a component to the security path and conflicts with the "lightweight" orientation of §1 requirement #6.
 
 ---
 
