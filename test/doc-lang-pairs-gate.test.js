@@ -58,6 +58,7 @@ const WHITELIST = [
   'docs/design/capability-market.md',
   'docs/design/skill-authoring.md',
   'docs/design/llm-gateway/new-api-api-analysis.md',
+  'docs/design/directory-as-project.md',
 
 ];
 
@@ -277,6 +278,11 @@ const GREEN_FILES = {
     '# English\n\n> **Language:** English · [简体中文](new-api-api-analysis.zh.md)\n\nBody.\n',
   'docs/design/llm-gateway/new-api-api-analysis.zh.md':
     '# 中文\n\n> **语言：** [English](new-api-api-analysis.md) · 简体中文\n\n正文。\n',
+  // docs(261214-08)：docs/design/directory-as-project.md 语言对——夹具跟着白名单走。
+  'docs/design/directory-as-project.md':
+    '# English\n\n> **Language:** English · [简体中文](directory-as-project.zh.md)\n\nBody.\n',
+  'docs/design/directory-as-project.zh.md':
+    '# 中文\n\n> **语言：** [English](directory-as-project.md) · 简体中文\n\n正文。\n',
 
 };
 
