@@ -1,4 +1,4 @@
-# 09 · 可观测性：怎么回答「执行了没有、结果如何」
+# 09 · Observability: how to answer "did it run, and what was the result"
 
 > **Language:** English · [简体中文](09-observability.zh.md)
 
@@ -177,7 +177,7 @@ A new tab "Execution history", alongside "Templates":
 
 | Filter | Values | Why it must exist |
 |---|---|---|
-| template | `All` —— the emitted option label is macro.filter.allTemplates `全部模板` at portal/frontend/src/i18n/locales/zh-CN.ts:2345 | pin down which template has the problem |
+| template | the "All" option —— the emitted label is macro.filter.allTemplates `全部模板` at portal/frontend/src/i18n/locales/zh-CN.ts:2345 | pin down which template has the problem |
 | **status** | `done` / `failed` / `skipped` / `running` | **they must stay separate** —— "skipped" and "failed" are two different things |
 | **verdict** | `通过` / `整改` / `未证实有改动` / `需人工` / `未判` —— the five zh labels the platform emits: keys verdict.pass / red / noop / human / unclassified at portal/frontend/src/i18n/locales/zh-CN.ts:2366-2370; the en labels read Pass / Rework / Change unproven / Needs a human / Unjudged | quality at a glance |
 | time | last 24h / 7 days / 30 days / custom | default 7 days (the table grows without bound) |
