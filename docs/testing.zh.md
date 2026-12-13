@@ -419,3 +419,38 @@ docker exec $DB_NAME pg_isready -U station -d station_test -t 15
 「按本节起一个一次性 PG → **现取**真库文件清单 → 带 `TEST_DATABASE_URL` 跑 → 删容器」
 收成一条随手能跑的命令，好让「真库文件全都默认跳过」这个局面至少有一条命令当场翻页：
 
+```bash
+./scripts/real-db-legs.sh          # 起一次性 PG → 现取清单 → 跑 → 删容器；退出码原样透传
+./scripts/real-db-legs.sh --keep   # 跑完不删容器；打出它的名字与连接串，方便反复驱动同一个实例
+```
+
+- **清单是现取的**（`grep -rl SKIP_WITHOUT_PG portal/test test`）：脚本既不硬写文件名也不硬写条数
+  （与本节口径一致）：任何新真库文件，只要挂上 `SKIP_WITHOUT_PG` 入口，就自动被这条命令覆盖。
+- **判定只认退出码**（AGENTS.md §4）：最后一行 `real-db-legs: rc=<n> files=<n>` 里的 `rc` 是 `node --test` 的
+  退出码原样透传；脚本也会把 `# pass` / `# fail` / `# skipped` 三行原样透出来，但那只是给人看的。
+  `skipped` 不为 0 = 这些文件根本没连上过 PG，意味着这一腿没跑成。
+- **它不是门禁**：CI 里没有 PG ⇒ 这些文件在 CI 里**照样 skip**，这个脚本不会替 CI 把它们变绿；
+  要不要给 CI 加 PG service 在 issue #873 里等决策。
+- 它按本节口径起的是一个**一次性**实例（绝不指向真库 `station-db`）；宿主端口与镜像可以用
+  `--port` / `--image` 覆盖（宿主端口占用是本地坐标 ⇒ 冷层，见 AGENTS.md §5）。
+
+#### 2.2.2 schema.sql 空库可执行性（D3 验收锚，集成层）
+
+```bash
+docker exec -i $DB_NAME psql -U station -d station_test -v ON_ERROR_STOP=1 \
+  < docs/data/schema.sql
+# 预期：输出 CREATE TABLE / CREATE INDEX / COMMIT；退出码 0
+# 失败（任一语句报错）→ 整体回滚（schema.sql 是单个事务 BEGIN;…COMMIT;），非零退出码
+```
+
+判定：在 `ON_ERROR_STOP=1` 下退出码 0，且没有 `ERROR`。这就是 D3（「`psql -f schema.sql` 在空库上可执行」）在临时栈上的可复现形态。
+
+#### 2.2.3 伪造 FDE 容器（whoami 假货容器 + 手写 port_allocations）
+
+> 集成测试不真的跑 FDE 镜像（那属于 e2e/真机）。用一个 `traefik/whoami -port <p>` 假货容器顶替「dev server」，然后**把手写的 `fde_networks` / `port_allocations` / `route_outbox` 行写进临时库**，好让 reconciler 能发布路由、让 forwardAuth/隔离测试能打到它们。`traefik/whoami` 支持用 `-port` 设监听端口（[measured] 本机经 `--help`），可以直接监听 4000 以对齐语法端口。
+>
+> **本节起两个 `/29` + 两个 whoami（`-a`/`-b`）**：它们同时服务 N1–N3/N6（单 FDE）与 P2 的 N4（FDE A → FDE B 跨桥拒绝）。下面所有变量都在 §3.1 里复用。
+
+```bash
+# 镜像钉法：先 pull，再记下解析出的 digest（供 §3.1 网络连通性/DNS 断言）
+CURL_IMAGE="curlimages/curl:8.9.1"
