@@ -105,7 +105,9 @@ export function describeField(details: unknown, field?: unknown): string {
   // issue #1031：`text` 来自服务端 `error.details.field` ⇒ 只认自有属性（见 `lib/ownValue.ts#ownValue`）。
   // 旧写法 `FIELD_KEYS['constructor']` 拿到继承来的函数（真值）⇒ 走 `known` 那一支，把函数拼进 i18n 键。
   // 语义不变：认不出来 ⇒ 空串 ⇒ 仍走 `field.other` 把原词逐字带出去。
-  const known = ownValue(FIELD_KEYS, text, '');
+  // 显式 `<string>`：`FIELD_KEYS` 是 `Readonly<Record<string, string>>`，不写的话 TS 会拿兜底那个字面量
+  // 把 `T` 推成 `""` ⇒ `string` 赋不进 `Record<string, "">`，vue-tsc 报 TS2345（不是改坏语义，只是推断口径）。
+  const known = ownValue<string>(FIELD_KEYS, text, '');
   return known ? tGlobal(`forcePassword.errors.field.${known}`) : tGlobal('forcePassword.errors.field.other', { field: text });
 }
 
