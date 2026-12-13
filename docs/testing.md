@@ -698,19 +698,19 @@ The `validation_failed` of the internal channel and the public endpoints is **un
 
 #### 3.6.2 U1–U12 contract-test matrix (minimum must-test set)
 
-> 以 portal §9 各端点「错误」表为准；下表是**每端点至少覆盖的幂等/错误分支**，实现时逐条落成 `node --test` 用例（打真实 HTTP 或 in-process stub，见 §2.1/§2.2）。
+> Take the 「错误」 (Errors) table of each endpoint in portal §9 as authoritative; the table below is the **minimum set of idempotency/error branches each endpoint must cover**, implemented one row at a time as `node --test` cases (against real HTTP or an in-process stub, see §2.1/§2.2).
 
-| 端点 | 必测幂等/错误分支 |
+| Endpoint | Must-test idempotency / error branches |
 |---|---|
-| U1 claim | `400`（capacity/hold_ms 越界）、`200`/`204`（长轮询）、re-claim 条件（lease 过期/attempts<max/user_id 路由，portal §9.3） |
-| U2 state | 合法转换表逐行 + `409 invalid_transition` + 重复终态同载荷 `200`（`idempotent:true`）/不同载荷 `409 run_terminal`（portal §9.6） |
-| U3 events | 空批次 `200 {stored:0,seq_first:null,seq_last:null}`、重复批次 `stored<条数`、`400`（超限/非对象 payload/格式非法）、终态 `409 run_terminal`（portal §9.4） |
-| U4 heartbeat | 逐 run 续租 `renewed` / `lease_lost`（reason 取值）、吊销经 `401 token_revoked`（非 200 `revoked:true`，审计 #34 F-C）、`stop_run_ids` 兑底（portal §9.5） |
-| U5 transcript | 同 round 同 body `200 {inserted:false}` / 不同 body `409 round_conflict` / 不同 dedupKey `409 round_conflict`（portal §9.7） |
-| U6/U7 load/recall | 分页 `next_cursor`（U6 run 作用域 = round 号；S1 session 作用域 = 不透明串 `<round>:<append_seq>`，portal §9.8b）、U7 `501 not_implemented` 降级（P1 可 501，portal §9.7）。⚠ 旧文列的 `400 response_too_large` **不存在**（`grep -rn response_too_large portal/src` 零命中；读侧无体积闸，见 portal §9.7 更正） |
-| ~~U8/U9 checkpoint~~ | **已退役（#640）**：四个 `/checkpoint*` 端点带有效内部认证打过去必须 `404 not_found`（**不是 500/405**），判据在 `portal/test/http-runstate.test.js`；表由迁移 `0041` 撤，真库用例在 `portal/test/migrate-fresh-db.test.js` |
-| U10/U11 approvals | 重复创建返回原单 `200`、`409 approval_expired` 迟到决定、U11 轮询（portal §9.10） |
-| U12 release | `requeued`/`failed_max_attempts`/`cancelled` 三分支 + 重复 release 幂等 + `409 lease_lost`（portal §9.11） |
+| U1 claim | `400` (capacity/hold_ms out of range), `200`/`204` (long polling), re-claim conditions (lease expired / attempts<max / user_id routing, portal §9.3) |
+| U2 state | the legal-transition table row by row + `409 invalid_transition` + a repeated terminal state with the same payload `200` (`idempotent:true`) / a different payload `409 run_terminal` (portal §9.6) |
+| U3 events | an empty batch `200 {stored:0,seq_first:null,seq_last:null}`, a duplicate batch `stored < requested count`, `400` (over the limit / non-object payload / malformed format), terminal state `409 run_terminal` (portal §9.4) |
+| U4 heartbeat | per-run lease renewal `renewed` / `lease_lost` (the reason value), revocation via `401 token_revoked` (not 200 `revoked:true`, audit #34 F-C), `stop_run_ids` fallback (portal §9.5) |
+| U5 transcript | same round same body `200 {inserted:false}` / different body `409 round_conflict` / different dedupKey `409 round_conflict` (portal §9.7) |
+| U6/U7 load/recall | pagination `next_cursor` (the U6 run scope = the round number; the S1 session scope = an opaque string `<round>:<append_seq>`, portal §9.8b), the U7 `501 not_implemented` degradation (P1 may return 501, portal §9.7). ⚠ the `400 response_too_large` listed in older text **does not exist** (`grep -rn response_too_large portal/src` has zero hits; there is no size gate on the read side, see the portal §9.7 correction) |
+| ~~U8/U9 checkpoint~~ | **retired (#640)**: the four `/checkpoint*` endpoints, hit with valid internal authentication, must return `404 not_found` (**not 500/405**); the criterion is in `portal/test/http-runstate.test.js`; the table was removed by migration `0041`, and the real-DB case is in `portal/test/migrate-fresh-db.test.js` |
+| U10/U11 approvals | a duplicate creation returns the original ticket `200`, `409 approval_expired` for a late decision, U11 polling (portal §9.10) |
+| U12 release | the `requeued`/`failed_max_attempts`/`cancelled` three branches + duplicate-release idempotency + `409 lease_lost` (portal §9.11) |
 
 #### 3.6.3 与 `erix-agent` 的 `contract-tests` 接入方式
 
