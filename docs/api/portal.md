@@ -2178,12 +2178,12 @@ Two further known boundaries (not bugs, design §9): the roster and the ledger h
 
 ### 4.5 `POST /api/sessions/:id/stop`
 
-停止当前 run。`AbortController` 跨不了进程（规格 §10.3）——portal 写 DB `cancel_requested_at` 标记 + 状态推进，按当前 `runs.status` 走**两条路径**（**#277** 定稿；实现：`sessions.js stopSession`，同事务内两步**条件更新（CAS）**，禁止先查后改）：
+Stop the current run. `AbortController` cannot cross processes (spec §10.3) —— portal writes the DB `cancel_requested_at` flag plus a state advance, and takes **two paths** depending on the current `runs.status` (finalised in **#277**; implementation: `sessions.js stopSession`, two **conditional updates (CAS)** inside one transaction, read-then-write is forbidden):
 
-| 当前状态 | 结果 | 为什么 |
+| Current state | Result | Why |
 |---|---|---|
-| `queued`（从未被 worker 领起） | **直接进终态** `finished`，`termination = {"reason":"aborted","detail":"cancelled_before_start"}`，写 `ended_at`，并**同事务从 `run_queue` 摘掉**（queue → `cancelled` + 清 `claim_token/owner_container_id/lease_until/claimed_at`，口径同 §9.11 release / reaper A2） | 没有任何执行体会去报它的终态：`cancelling` 被认领 SQL 排除（§9.3/A2）、终态又只能由 worker 经 U2 写、也不在 reaper 候选集（`q.status='claimed'` 且租约过期）——旧实现在此也写 `cancelling`，导致该 run 永久卡住、会话 `active_run_id` 恒非空 ⇒ UI 恒「运行中」+ 新消息恒 409 `run_in_progress` |
-| `running` | → `cancelling`（**不等终态**） | 已执行过、正在等 worker 报终态：worker abort 后经 U2 收敛 `finished`（`termination.reason='aborted'`）或 `failed` |
+| `queued` (never picked up by a worker) | **goes straight to a terminal state** `finished`, `termination = {"reason":"aborted","detail":"cancelled_before_start"}`, writes `ended_at`, and is **detached from `run_queue` in the same transaction** (queue → `cancelled` + clears `claim_token/owner_container_id/lease_until/claimed_at`, same rules as §9.11 release / reaper A2) | no executor is going to report this run's terminal state: `cancelling` is excluded by the claim SQL (§9.3/A2), terminal states can only be written by a worker via U2, and the row is not in the reaper candidate set either (`q.status='claimed'` and the lease expired) —— the old implementation also wrote `cancelling` here, which left that run stuck forever with the session's `active_run_id` always non-empty ⇒ the UI stayed `运行中` forever + new messages always 409 `run_in_progress`. `运行中` is a program-emitted UI string — gloss: "running" — `runStatus.running` at portal/frontend/src/i18n/locales/zh-CN.ts:596, session-list variant at portal/frontend/src/i18n/locales/zh-CN.ts:1089 |
+| `running` | → `cancelling` (**does not wait for the terminal state**) | already executed, waiting for the worker to report the terminal state: after the worker aborts it converges via U2 to `finished` (`termination.reason='aborted'`) or `failed` |
 
 请求体：无。**`Content-Type` 也不再强制**（issue #236 第 2 条）：无 body 且未带该头 ⇒ 直接按空体处理；
 带 body 时仍必须是 `application/json`（逐格口径见 §1.5）。⚠ 前端仍发 `body:'{}'`（带 json 头），
