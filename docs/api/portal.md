@@ -5930,119 +5930,119 @@ Response `200` (portal terminal transaction: runs set to terminal + `run_queue �
 
 Errors: `400 validation_failed` (the terminal payload is missing `termination`/`usage`/`rounds` etc.); `401 token_invalid / token_revoked`; `403 run_ownership_mismatch`; `404 run_not_found`; `409 lease_lost`; `409 invalid_transition` (illegal state transition; `cancelling → running` excepted, see above); `409 run_terminal` (a write to a terminal run / a different-payload duplicate terminal); `429 rate_limited`; 5xx unbounded backoff retry (§9.13).
 
-### 9.7 transcript rounds（U5/U6/U7）
+### 9.7 transcript rounds (U5/U6/U7)
 
-store adapter 契约（runner §9.1）的落库端点；`transcript_rounds.record` 存上游 RoundRecord 全量原样，`messages` / `folded` / `folded_payload` 为派生/加速列（schema.sql）。U5 写要求 `X-Claim-Token` 有效 + run 非终态；U6/U7 读要求 `X-Claim-Token` 有效（终态 run 仍可读，见下）。
+The persistence endpoints of the store adapter contract (runner §9.1); `transcript_rounds.record` stores the full upstream RoundRecord verbatim, and `messages` / `folded` / `folded_payload` are derived/acceleration columns (schema.sql). U5 writes require a valid `X-Claim-Token` + a non-terminal run; U6/U7 reads require a valid `X-Claim-Token` (a terminal run is still readable, see below).
 
-#### `PUT /api/internal/runs/:id/transcript/rounds/:round`（U5：appendRound）
+#### `PUT /api/internal/runs/:id/transcript/rounds/:round` (U5: appendRound)
 
-请求体为 RoundRecord（完整 JSON schema；`record` 列原样全量存储，上游 additive 新字段透传不丢）：
+The request body is a RoundRecord (full JSON schema; the `record` column is stored in full verbatim, upstream additive new fields are passed through without loss):
 
 ```json
 {
   "dedupKey": "9d3b2f1e-...:r3",
   "folded": false,
   "messages": [
-    { "role": "user", "content": "把登录按钮改成品牌色" },
-    { "role": "assistant", "content": "好的……" }
+    { "role": "user", "content": "Change the login button to the brand color" },
+    { "role": "assistant", "content": "OK……" }
   ],
   "foldedPayload": null
 }
 ```
 
-| 字段 | 类型/边界 | 说明 |
+| Field | Type / bound | Description |
 |---|---|---|
-| `dedupKey` | string，必填，非空，≤ 256 字符 | 本轮唯一键（上游 recordKey）；与 `(run_id, round)` 双保险的幂等键 |
-| `folded` | boolean，默认 `false` | fold 只影响视图，档案完整（runner §9.3） |
-| `messages` | array（可空），元素 `{role, content, ...}` | 该轮 canonical 消息数组；`role` ∈ `user`/`assistant`（judge 注入为 user role 合成消息） |
-| `foldedPayload` | object \| `null` | `folded: true` 时必填；fold 后的展示载荷 |
+| `dedupKey` | string, required, non-empty, ≤ 256 chars | this round's unique key (upstream recordKey); the idempotency key double-insured with `(run_id, round)` |
+| `folded` | boolean, defaults to `false` | fold only affects the view, the archive stays complete (runner §9.3) |
+| `messages` | array (nullable), elements `{role, content, ...}` | this round's canonical messages array; `role` ∈ `user`/`assistant` (judge injection is a synthetic message with user role) |
+| `foldedPayload` | object \| `null` | required when `folded: true`; the display payload after fold |
 
-**大小限制**：单轮请求体 ≤ **1MB** ⚠️，越界 → `400 validation_failed`。该上限在 store 适配器的 `appendRound`（`transcript-store.js`，常量来自叶子模块 `transcript-limits.js`）处执行，**两条写入路径（宿主预写与 agent 回传）都过它**；`internal.js` 的 400 是传输层更早的一次拦截（超限记录另在宿主预写侧被 `sessions.js` 转成 `400 validation_failed`，`details={field:'content', max_bytes}`，不会升格成 500）。
+**Size limit**: a single-round request body ≤ **1MB** ⚠️, out of range → `400 validation_failed`. This cap is enforced at the store adapter's `appendRound` (`transcript-store.js`, the constant comes from the leaf module `transcript-limits.js`), **both write paths (host pre-write and agent callback) go through it**; the 400 in `internal.js` is an earlier interception at the transport layer (an over-limit record is separately turned into `400 validation_failed` by `sessions.js` on the host pre-write side, `details={field:'content', max_bytes}`, and is not escalated to 500).
 
-响应 `200`：
+Response `200`:
 
 ```json
 { "inserted": true }
 ```
 
-**幂等与冲突（payload 指纹）**：portal 落库用 `UNIQUE` 约束 + `dedupKey` 双保险；撞键时 portal 比较**入参与已存 `record` 的稳定指纹**（`sha256:<24 hex>`）：
+**Idempotency and conflict (payload fingerprint)**: portal's persistence uses the `UNIQUE` constraint + `dedupKey` double insurance; on a key collision portal compares **a stable fingerprint of the incoming input and the stored `record`** (`sha256:<24 hex>`):
 
-指纹口径（#333，与 erix-agent `src/store/transcript-dedup.js` 逐字对齐）：**只剔顶层**四个易变/身份键
-`dedupKey` / `roundKey` / `round` / `ts`，其余字段（**含嵌套层的 `ts`** 与宿主自有未知字段）都算 payload；
-顶层键顺序不影响指纹，数组顺序影响。本站实现 `portal/src/transcript-payload.js` 与上游真件按文件路径
-**逐字对拍**（`portal/test/transcript-payload.test.js`）——上游改算法即红，不是口头承诺。
+The fingerprint convention (#333, byte-aligned with erix-agent `src/store/transcript-dedup.js`): **strip only the top level**'s four volatile/identity keys
+`dedupKey` / `roundKey` / `round` / `ts`, all other fields (**including the nested-layer `ts`** and the host's own unknown fields) count as payload;
+top-level key order does not affect the fingerprint, array order does. This site's implementation `portal/src/transcript-payload.js` and the upstream real thing, by file path,
+**byte-for-byte compared** (`portal/test/transcript-payload.test.js`)——upstream changing the algorithm goes red, not a verbal promise.
 
-| 情形 | 响应 |
+| Case | Response |
 |---|---|
-| 新 round（无冲突） | `200 {inserted: true}` |
-| 同 key + **同 payload**（只漂顶层 `ts`/`round`） | `200 {inserted: false}`（幂等命中；既有行**一字不覆盖**） |
-| 同 key + **不同 payload** | `409 round_conflict`（`details` = `existingFingerprint` / `incomingFingerprint` / `differingFields`，最多 8 项；新 body 被拒，既有行不变） |
-| 同 round + **不同 `dedupKey`**（仅 U5 run 作用域） | `409 round_conflict`（该 round 已存在，无论 body 是否相同） |
+| new round (no conflict) | `200 {inserted: true}` |
+| same key + **same payload** (only the top-level `ts`/`round` drift) | `200 {inserted: false}` (idempotency hit; the existing row is **not overwritten by a single character**) |
+| same key + **different payload** | `409 round_conflict` (`details` = `existingFingerprint` / `incomingFingerprint` / `differingFields`, at most 8 items; the new body is rejected, the existing row unchanged) |
+| same round + **different `dedupKey`** (U5 run scope only) | `409 round_conflict` (that round already exists, regardless of whether the body is the same) |
 
-⚠ **剔除顶层 `ts`/`round` 是 0.22 的硬需求**（#333）：引擎新增的控制行/事实行每次写都带 `ts: new Date()`
-（`…:engine:round:<n>:control:<slot>` / `:fold:<fp>` / `:ttl:<fp>`），session 作用域下 `round` 也会漂（宿主取
-`MAX(round)+1`）⇒ 旧判据把顶层墙钟也算进哈希 ⇒ resume 重放**伪报 409** ⇒ 引擎按持久化失败处理（终局
-`persistence_failed`）。真冲突（换正文 / 数组换序）仍 `409 round_conflict`，**零新错误码**。
+⚠ **stripping the top-level `ts`/`round` is a hard requirement of 0.22** (#333): the control rows / fact rows newly added by the engine carry `ts: new Date()`
+(`…:engine:round:<n>:control:<slot>` / `:fold:<fp>` / `:ttl:<fp>`), and under session scope `round` also drifts (the host takes
+`MAX(round)+1`) ⇒ the old criterion also folded the top-level wall clock into the hash ⇒ resume replay **falsely reports 409** ⇒ the engine treats it as a persistence failure (terminal
+`persistence_failed`). A real conflict (changed body text / reordered array) is still `409 round_conflict`, **zero new error code**.
 
-引擎补充行（0.22 新增，同一对写入口）：`…:control:judge-nudge` / `:extend` / `:guard-revise` /
-`:forced-final`（治理注入）与 `:fold:<fp>` / `:ttl:<fp>`（事实行，`messages` 为空）。它们与轮记录同表同规则；
-**对话正文不展示控制文本**（`meta.source === 'judge-control'`，见 §4.4a 注）。
+Engine supplementary rows (added in 0.22, the same pair of write endpoints): `…:control:judge-nudge` / `:extend` / `:guard-revise` /
+`:forced-final` (governance injection) and `:fold:<fp>` / `:ttl:<fp>` (fact rows, `messages` empty). They share the same table and rules as round records;
+**the conversation body text does not display control text** (`meta.source === 'judge-control'`, see the §4.4a note).
 
-fold 语义（runner §9.3）：`folded` 行与原始行共享同一键空间——fold 后原轮走 `UPDATE`（`folded=true` + `folded_payload`），**不插新行**，档案完整不删。fold 更新同样按上述冲突规则（同 payload → 幂等，不同 payload → `409 round_conflict`）。
+fold semantics (runner §9.3): a `folded` row shares the same key space as the original row——after fold the original round goes through `UPDATE` (`folded=true` + `folded_payload`), **inserting no new row**, the archive stays complete and is not deleted. A fold update follows the same conflict rules above (same payload → idempotent, different payload → `409 round_conflict`).
 
-#### `GET /api/internal/runs/:id/transcript`（U6：load）
+#### `GET /api/internal/runs/:id/transcript` (U6: load)
 
-query（均可选）：`?limit=<1..10000，默认 10000 ⚠️>`、`?cursor=<round>`（返回 `round > cursor` 的记录）。
+query (all optional): `?limit=<1..10000, default 10000 ⚠️>`, `?cursor=<round>` (returns records with `round > cursor`).
 
-> **游标口径（#338）**：本端点（run 作用域 legacy）的游标仍是**单个 round 号**，**故意不改**——它的行空间由
-> `UNIQUE (run_id, round)` 约束（迁移 0006 保留至今）⇒ 一轮恒一行 ⇒ 「页边界切在一轮肚子里」在结构上不存在；
-> 且 0.23+ 引擎只走 session 端点（§9.8b），本端点仅**版本错配**可达。session 端点的游标已换成
-> `(round, append_seq)` 真 keyset（见 §9.8b S1）。
+> **Cursor convention (#338)**: this endpoint's (run-scope legacy) cursor is still a **single round number**, **deliberately unchanged**——its row space is
+> constrained by `UNIQUE (run_id, round)` (migration 0006 kept to this day) ⇒ a round is always one row ⇒ "the page boundary cutting inside a round's belly" does not exist structurally;
+> and the 0.23+ engine only goes through the session endpoint (§9.8b), so this endpoint is reachable only on a **version mismatch**. The session endpoint's cursor has been switched to
+> a real `(round, append_seq)` keyset (see §9.8b S1).
 
-响应 `200`：
+Response `200`:
 
 ```json
-{ "records": [ { "round": 0, "dedupKey": "...", "folded": false, "messages": [ ... ], "foldedPayload": null, "...": "record 列全量原样" } ], "next_cursor": 99 }
+{ "records": [ { "round": 0, "dedupKey": "...", "folded": false, "messages": [ ... ], "foldedPayload": null, "...": "record column stored verbatim in full" } ], "next_cursor": 99 }
 ```
 
-| 字段 | 说明 |
+| Field | Description |
 |---|---|
-| `records` | 按 `round` **升序**，`record` 列原样返回（每项含 `round`） |
-| `next_cursor` | 本页最后一条的 `round`；无更多记录时为 `null` |
+| `records` | ascending by `round`, the `record` column returned verbatim (each item contains `round`) |
+| `next_cursor` | the `round` of the last row on this page; `null` when there are no more records |
 
-**分页/大小约束**：`limit` 限定单响应**行数**（默认 10000 ⚠️）；上游 `load(runId)` 语义 = 不带 query 拉全量（行数超出 `limit` 时由 adapter 用 `cursor` 循环拉取，`next_cursor` 为 `null` 即到底）。
+**Pagination/size constraint**: `limit` bounds the **row count** of a single response (default 10000 ⚠️); the upstream `load(runId)` semantics = pull the full set without a query (when the row count exceeds `limit`, the adapter loops with `cursor`, and `next_cursor` = `null` means the end).
 
-> ⚠ **读侧没有体积闸（2026-10-22 更正）**：本节旧文写着「portal 对单响应序列化体设 8MB 上限，单条 record 超限 → `400 response_too_large`」——
-> `grep -rn response_too_large portal/src` **零命中**，该错误码与那道闸**不存在**（体积闸只在**写**侧：
-> `INTERNAL_ROUND_LIMIT = 1.5MB`，`portal/src/http.js` 的 `PUT …/rounds/:round`；超限是 `413 payload_too_large`）。
-> 读侧的实际上限是**行数** `limit`（≤10000），单条 record 再大也照发（`record` 列写入时已被 1.5MB 卡住）。
+> ⚠ **there is no size gate on the read side (corrected 2026-10-22)**: this section's old text said "portal caps a single response's serialized body at 8MB, one record over the limit → `400 response_too_large`"——
+> `grep -rn response_too_large portal/src` **zero hits**, that error code and that gate **do not exist** (the size gate is only on the **write** side:
+> `INTERNAL_ROUND_LIMIT = 1.5MB`, on `portal/src/http.js`'s `PUT …/rounds/:round`; over the limit is `413 payload_too_large`).
+> the read side's real limit is the **row count** `limit` (≤10000), a single record is sent however large (`record` column is already capped at 1.5MB on write).
 
-**404/终态/lease 语义**：run 不存在 → `404 run_not_found`；不属本容器 → `403 run_ownership_mismatch`；`X-Claim-Token` 失配 → `409 lease_lost`；**终态 run 仍可读**（transcript 是 resume/审计源，不可变但不拒绝读）→ `200`。
+**404/terminal/lease semantics**: run does not exist → `404 run_not_found`; not owned by this container → `403 run_ownership_mismatch`; `X-Claim-Token` mismatch → `409 lease_lost`; **a terminal run is still readable** (transcript is the resume/audit source, immutable but reads are not refused) → `200`.
 
-#### `GET /api/internal/runs/:id/transcript/recall`（U7：recall）
+#### `GET /api/internal/runs/:id/transcript/recall` (U7: recall)
 
-query：`from_round`（含，默认 0）/ `to_round`（含，默认最大）/ `pattern`（必填）。
+query: `from_round` (inclusive, default 0) / `to_round` (inclusive, default max) / `pattern` (required).
 
-| 字段 | 语义 |
+| Field | Semantics |
 |---|---|
-| `pattern` | string，必填，非空，≤ 256 字符。**子串匹配**（大小写敏感），作用域 = 搜索范围内每轮的 `messages[*].content` 与 `folded_payload` 文本（折叠原文同属档案，runner §9.1） |
-| `from_round` / `to_round` | 搜索范围 `[from_round, to_round]`（含两端），默认全范围；`from_round > to_round` → `400 validation_failed` |
+| `pattern` | string, required, non-empty, ≤ 256 chars. **Substring match** (case-sensitive), scope = each round's `messages[*].content` and `folded_payload` text within the search range (the folded original also belongs to the archive, runner §9.1) |
+| `from_round` / `to_round` | search range `[from_round, to_round]` (both ends inclusive), default the full range; `from_round > to_round` → `400 validation_failed` |
 
-响应 `200`：
+Response `200`:
 
 ```json
-{ "text": "……命中的档案原文（含 folded_payload，折叠原文同属档案）……", "truncated": false, "matched_rounds": 3 }
+{ "text": "……the matched archive original text (includes folded_payload, the folded original also belongs to the archive)……", "truncated": false, "matched_rounds": 3 }
 ```
 
-| 字段 | 说明 |
+| Field | Description |
 |---|---|
-| `text` | 命中轮次的原文拼接（按 round 升序） |
-| `truncated` | `true` = 因上限/超时截断（未穷尽匹配） |
-| `matched_rounds` | 命中的轮次数 |
+| `text` | the matched rounds' original text concatenated (ascending by round) |
+| `truncated` | `true` = truncated due to limit/timeout (matching not exhausted) |
+| `matched_rounds` | the number of matched rounds |
 
-**上限与超时**：扫描上限 **2000 轮** / 结果文本上限 **1MB** / 扫描超时 **200ms** ⚠️（先到者触发）→ 返回已命中部分并置 `truncated: true`。只读；lease/404/终态语义同 U6。
+**Limits and timeout**: scan limit **2000 rounds** / result text limit **1MB** / scan timeout **200ms** ⚠️ (whichever comes first triggers) → returns the already-matched part and sets `truncated: true`. Read-only; lease/404/terminal semantics same as U6.
 
-> ⚠️ **P1 可暂未实现本端点**：此时返回 `501`，错误码 `not_implemented`（`retryable: false`）。**worker 降级行为**：adapter 把 `501 not_implemented` 映射为 recall 工具「不可用」，引擎本轮**不带 recall 能力继续**（judge 可能记 `degraded`，§5.3 类型 12）——**不因 recall 缺失中断 run**；契约形状保留，后续分期补齐。
+> ⚠️ **in P1 this endpoint may be temporarily unimplemented**: then it returns `501`, error code `not_implemented` (`retryable: false`). **worker degradation behavior**: the adapter maps `501 not_implemented` to the recall tool being "unavailable", and the engine continues this round **without recall capability** (judge may record `degraded`, §5.3 type 12)——**a run is not interrupted because recall is missing**; the contract shape is retained and filled in later in phases.
 
 ### 9.8 checkpoint（U8/U9）——**已退役**（issue #640）
 
