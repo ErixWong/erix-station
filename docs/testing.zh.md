@@ -287,9 +287,9 @@ PATH=~/.local/node24/bin:$PATH npm test     # 若测试用到 await using（Node
 >    ⇒ 脚本一律用脚本账号的会话（见第 2 条）；**别往新脚本里写 Bearer 配方**；契约一旦开启 ⇒ `docs/api/portal.md` §2.13。
 > 6. dev 入口 URL、口令文件路径与宿主端口占用一律来自冷层 —— 不要写进本文。
 > 7. 用 API 建 dev 账号的两个坑（[measured] 261211）：`llm.main_model_id` 必须挑一个支持 `tool_calling` 的**对话**模型 ——
->    主模型槽接受 `text` / `vision` 类型（`vision` 是能看图的 chat 模型，与目录里同名的 vision 槽是两码事），而 `embedding`
->    这类非对话类型仍会被 `validation_failed`「模型类型不匹配」拒掉；`must_change_password` 在建号与管理员重置两条
->    路径上都被硬编码成 `true`（受限会话会挡住业务端点），在 dev 库里直接清掉。
+>    主模型槽接受 `text` / `vision` 类型（`vision` 是能看图的 chat 模型，与目录里同名的 vision 槽是两码事），而
+>    `embedding` 这类非对话类型仍会被 `validation_failed`「模型类型不匹配」拒掉；`must_change_password` 在建号与管理员重置两条路径上都被硬编码成 `true`
+>    （受限会话会挡住业务端点），在 dev 库里直接清掉。
 > 8. **脚本账号要跑 run，先确认它有生效的 LLM 绑定**（#802；照抄配方却被假 404 拦住的人会卡在这里）：
 >    执行层的 endpoint / apiKey **永远读占位配置**，心跳里那个 `models` 只决定模型名 ⇒ 没有绑定时 run 会**照常创建并跑起来**，
 >    几秒后 `failed`，`error` 是一条光秃秃的上游 `404 page not found` —— **那不是网关坏了**，
