@@ -76,15 +76,15 @@ Three non-negotiable points:
 
 Steering (steer) does **not change the tree's shape** under this model: it only makes the current run stop at a turn boundary (runner §6.3-8b); then that line is appended to the same session tree as an ordinary user message, and a new run is started to continue. The conversation truth is still single-sourced, and run is still just an ops unit.
 
-## 4. 引擎现状核对（源码证据，2026-09-24 晚修正）
+## 4. Engine current-state check (source-code evidence, revised evening of 2026-09-24)
 
-- transcript 累积：非 resume 时 initialMessages/initialUserMessage 作为 round 0 种子入档（`resume-manager.js:245`），每轮 appendRound 到同一 key——跨调用累积**已支持**
-- 字节级恢复：`resume: true` 时 `store.load(key)` 全量恢复（含 tool_use/fold/语义状态，`resume-manager.js:68`）
-- **缺口（初判，后被 CLI 推翻）**：resume 路径 `ctx.messages = restoredMessages` 直接覆盖（`resume-manager.js:89`），initialMessages 被静默丢弃——曾据此提 erix-agent#135
-- **CLI 既存答案（bin/cli.js:566-614、bin/repl.js:602-656）**：transcript key = `--session` 会话 ID；每轮 load 查历史，有记录 → 宿主自行 `appendRound` 预写入新 user 消息（round=latestRound，dedupKey 唯一）→ `resume: true`；repl 明确 resume 时不传 initialMessages（`...(resume ? {} : { initialMessages, initialUserMessage })`）。**多轮续跑引擎零改动**，#135 已修正为契约文档化请求
-- 结论：P2 依赖解除，照抄 CLI 模式；崩溃重跑 vs 下一轮的判据 = 记录 dedupKey（建议 `<key>:input:<messageId>`）幂等
+- transcript accumulation: when not resuming, initialMessages/initialUserMessage are archived as the round 0 seed (`resume-manager.js:245`), each turn appendRound appends to the same key — cross-call accumulation **is supported**
+- byte-level recovery: with `resume: true`, `store.load(key)` restores in full (including tool_use/fold/semantic state, `resume-manager.js:68`)
+- **Gap (initial judgment, later overturned by the CLI)**: the resume path `ctx.messages = restoredMessages` overwrites directly (`resume-manager.js:89`), initialMessages is silently dropped — erix-agent#135 was filed on this basis
+- **The CLI's existing answer (bin/cli.js:566-614, bin/repl.js:602-656)**: transcript key = the `--session` session ID; each turn load queries history, if there is a record → the host calls `appendRound` itself to pre-write the new user message (round=latestRound, dedupKey unique) → `resume: true`; repl explicitly does not pass initialMessages when resuming (`...(resume ? {} : { initialMessages, initialUserMessage })`). **Multi-turn continuation needs zero engine changes**, #135 was revised into a request to document the contract
+- Conclusion: P2's dependency is released, copy the CLI pattern verbatim; the discriminator between crash-retry and the next turn = the record's dedupKey (suggest `<key>:input:<messageId>`) being idempotent
 
-## 4.1 目标态接线图（station 侧）
+## 4.1 Target-state wiring diagram (station side)
 
 ```
 engine 视角：runToolLoop(key=sessionId, resume=有记录, store)
@@ -94,19 +94,19 @@ engine 视角：runToolLoop(key=sessionId, resume=有记录, store)
 runId：退回纯运维身份（runs 表/事件流/租约/计费），不进 store key
 ```
 
-## 5. 分阶段实施
+## 5. Phased delivery
 
-| Phase | 内容 | 依赖 | 状态 |
+| Phase | Content | Depends on | Status |
 |---|---|---|---|
-| **P0** | 本设计定稿；上游 issue（resume + new user turn）；#77 跟踪 | — | 本文档 |
-| **P1** | #64 R1：产物回收 + **终态清场语义修正**（真相层归档 TTL 替代物理删除，只清视图/临时物；`ERIX_RUN_DATA_TTL_HOURS` 语义扩展为归档而非删除） | — | **已落地**（状态原写「待派工」与实现不符，随 #777 批 C 纠偏）：`runner/lib/run-data.js:246` `archiveRunData`、`:294` `sweepRunDataDir`（带 `archiveTtlHours` 入参）；产物侧捕取在 `runner/lib/artifacts.js`；用例见 `runner/test/run-data.test.js` |
-| **P2** | #81 P2：store key 切 session 维度（**照抄 CLI 预写入+resume 模式，引擎零改动**）：portal 轮记录按 session 索引（表迁移）、worker 变树消费者、新消息预写入（dedupKey 幂等判据） | 无（CLI 已验证模式） | **已实施**（`feat-260924-06-session-transcript`：迁移 0006 + portal S1–S6 端点 + worker 三分支装配；部署顺序：portal 先上、FDE 镜像后上） |
-| **P3** | messages 表降级 UI 投影；#70 文本注入退役（**PR③ 定稿为整链删除，不留兜底**） | P2 稳定（已实施） | **契约已定稿（§6）**；PR①/②a/②b/③ 已完成（读路径投影 → POST 事务落 transcript → 停双写/切数据源 → 退役注入），仅剩 **②c 残留数据收敛** |
+| **P0** | this design finalized; upstream issues (resume + new user turn); tracked by #77 | — | this document |
+| **P1** | #64 R1: artifact reclaim + **terminal-state cleanup semantics fix** (archive TTL on the truth layer replaces physical deletion, clearing only views/temporary artifacts; `ERIX_RUN_DATA_TTL_HOURS` semantics extended from deletion to archiving) | — | **Landed** (the status cell originally read "to be scheduled", inconsistent with the implementation, corrected along with #777 batch C): `runner/lib/run-data.js:246` `archiveRunData`, `:294` `sweepRunDataDir` (with an `archiveTtlHours` argument); artifact-side capture is in `runner/lib/artifacts.js`; cases see `runner/test/run-data.test.js` |
+| **P2** | #81 P2: switch the store key to the session dimension (**copy the CLI pre-write + resume pattern verbatim, zero engine changes**): portal per-turn records indexed by session (table migration), worker becomes a tree consumer, new messages pre-written (dedupKey idempotence discriminator) | none (the CLI has validated the pattern) | **Implemented** (`feat-260924-06-session-transcript`: migration 0006 + portal S1–S6 endpoints + worker three-branch assembly; deployment order: portal first, FDE image after) |
+| **P3** | messages table demoted to a UI projection; #70 text injection retired (**PR③ finalized as whole-chain deletion, no fallback kept**) | P2 stable (implemented) | **contract finalized (§6)**; PR①/②a/②b/③ done (read-path projection → POST transaction writes transcript → stop double-write/switch data source → retire injection), only **②c residual-data convergence** remains |
 
-## 6. P3 实施契约（2026-10-08 定稿）
+## 6. P3 implementation contract (finalized 2026-10-08)
 
-> 决策者拍板（对话记录）：①「一说话就该写入 store」；②「投影不是上下文创建，是同一份数据换个角度」；③「折叠的是上下文，显示的是历史消息」。④ 经 PR① 真机检查后修订：历史会话不删除，增量回填可投影的 transcript 输入行。
-> 上游缺口已提 issue：内网 Gitea issue #95（erix-llm-kit；宿主展示投影契约缺失，含反模式与 helper 请求。主机名见冷层 `~/projects/docs/station-dev-machine.md`）
+> Decider's call (conversation record): ① "as soon as you speak, it should be written to the store"; ② "a projection is not context creation, it is the same data seen from another angle"; ③ "what is compacted is the context, what is displayed is the historical messages". ④ revised after PR① on-device inspection: historical sessions are not deleted, the projectable transcript input rows are backfilled incrementally.
+> The upstream gap has been filed: intranet Gitea issue #95 (erix-llm-kit; the host-side display projection contract is missing, including an anti-pattern and a helper request. The host name is in the cold layer `~/projects/docs/station-dev-machine.md`)
 
 ### 契约四条（实现必须遵守）
 
