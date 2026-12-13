@@ -408,7 +408,7 @@ P2  本平台           工作项 · 角色 · 契约 · 判据 · 源适配器
 源①  npm dist-tags.latest              机械 · 免费 · 一分钟一次
        state: unchanged | new-version
 源②  「这次升级对本仓会红几格」          语义 · 一次 run · 必须带 evidence
-       state: trivial | breaking | blocked-by-上游未发版   // ← 封闭枚举
+       state: trivial | breaking | blocked-by-upstream   // ← 封闭枚举
        evidence: 读了哪两个包目录 diff、哪几条判据翻红、npm pack 的 shasum
 动作   trivial → 起一个升 pin 的 run
        breaking → 通知人并附证据
