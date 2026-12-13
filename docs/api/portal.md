@@ -4846,43 +4846,43 @@ and reading and writing the data is in `portal/src/macros.js` and `portal/src/no
   `effective_enabled: false` still appear in `items[]`; "disabled" is not "gone".
   So it is not purely read-only, and repeated calls converge (the second call usually touches 0 rows).
 
-#### 4.24.3 订阅 / 改期：`/api/macro-assignments`（写）
+#### 4.24.3 Subscribe / reschedule: `/api/macro-assignments` (write)
 
-- **请求形状**：JSON 体 `{ templateId, cwd, until? }`。⚠ **§1.5 的 `Content-Type` 契约在这条上不成立**：这条路由只调了
-  `readJsonBody`，**没有**调 §1.5 那道统一闸 `requireJson`（`http.js:1633-1641` 里只有 `readJsonBody(req)`；对照 `requireJson`
-  的定义 `http.js:736` 与它其余的调用点，例如 `http.js:1395`）⇒ 非 `application/json` 的 `Content-Type` **不会**被拒，
-  `text/plain` 的合法 JSON 照样进 handler（按 `http.js:1633-1641` 现读，HTTP 端到端未实测）。真实的体约束只有两条：
-  体积超限 ⇒ `413 payload_too_large`（`readJsonBody` 的缺省上限 `64 KiB`，`http.js:70`、`:767`、`:777`，`details.max_bytes`
-  给上限），体不是合法 JSON ⇒ `400 validation_failed`（`invalid JSON body`，`http.js:790`；**空体按 `{}` 处理**
-  `http.js:786` ⇒ 落到下面校验顺序第 1 条的 `details.field='templateId'`）。**这是实现与 §1.5 的偏差**：要统一到 §1.5
-  是决策面的事，本单不改代码，也**没有**顺手给这条补 `requireJson`。
-  属主一律会话用户：**body 里给 `userId` 不参与判定**。
-- **校验顺序与错误（逐字 `details`）**：
-  1. `templateId` 必须是非空字符串 ⇒ 否则 `400 validation_failed`，`details.field = 'templateId'`。
-  2. `cwd` 必填且去空白后非空 ⇒ 否则 `400 validation_failed`，`details.field = 'cwd'`；
-     有值则复用会话面同一份校验（`validateSessionCwd`）：只收 `~/projects/<name>` **一级目录**，
-     拒 `.` / `..` / 控制字符 / 绝对路径 / 多级目录 ⇒ `400 validation_failed`，
-     ⚠ 此时 `details.field` 是 **`'project_id'`**（复用了会话面的文案与字段名，与本 body 的键名 `cwd` **不一致**——按 `code` 分支，别按 `details.field` 猜）。
-     服务端把值归一化成 `~/projects/<name>` 后才入库。
-  3. 模板查不到（含软删的）⇒ `404 not_found`，`details.templateId`。
-  4. 模板 `audience = 'admin'` ⇒ `403 forbidden`，`details.templateId`（本面调用时 `isAdmin` 恒为假 ⇒ 普通用户订不到管理向模板）。
-  5. 模板 `scope = 'session'` ⇒ `400 validation_failed`，`details.field = 'sessionId'`（本端点恒传 `session_id = null`，
-     所以会话向模板从这里订不进去，这是设计而非缺陷）。
-  6. 模板 `enabled = false` ⇒ `409 conflict`，`details.templateId`。
-  7. `until` 给了但不是合法时刻 ⇒ `400 validation_failed`，`details.field = 'until'`（`details.received` 带原值）。
-- **响应键名（逐字）**：`{ "assignment": { …上面那十一个键…, "reused": true|false } }`。
-  `reused` **不是数据库给的事实，是推断出来的展示值**：`reused = res.rowCount === 1 && row.created_at < at`（`macros.js:612`）。
-  前半**恒真、不携带信息**——`rowCount` 对新插入与 `ON CONFLICT (template_id, user_id, session_id, cwd) DO UPDATE SET enabled, until, cwd`
-  **两条支都返回 1**（PG 的 `INSERT … ON CONFLICT DO UPDATE … RETURNING` 命令标签两支都是 `INSERT 0 1`；本单在 PG 16 上直查实测）。
-  于是判据实际只剩「行上的 `created_at` **早于**本次请求的 `at`」，而这两个时刻来自**两台时钟**：`created_at` 是 DB 侧
-  `DEFAULT now()`（`deploy/migrations/0035-macro-platform.sql:72`），`at` 是应用侧 `toInstant('now', new Date())`（`macros.js:601`）
-  ⇒ **时钟偏差两个方向都可能误标**：DB 慢于应用 ⇒ 刚插入的新行被标 `reused: true`；DB 快于应用且两次请求贴得够近 ⇒
-  真复用被标成 `false`。别拿它当「这一次到底有没有新行」的可靠信号。
-- **幂等**：**是**（靠唯一订阅键 `UNIQUE NULLS NOT DISTINCT (template_id, user_id, session_id, cwd)`）。⚠ 语义是「覆盖」不是「不变」：
-  本次没给 `until` 就会把它写成 `null`，给了就改期。
-- **副作用**：`macro_assignments` 一行 INSERT 或 UPDATE；写完再跑一次本人范围的到期关账。
-- **未覆盖**：`templateId` 只判「非空字符串」，**没有 UUID 形状校验**，串直接进 uuid 列。非 UUID 的串实际落 `500 internal`
-  还是 `404 not_found` 本单**未实测**，不写死。
+- **Request shape**: JSON body `{ templateId, cwd, until? }`. ⚠ **§1.5's `Content-Type` contract does not hold on this one**: this route only calls
+  `readJsonBody` and does **not** call §1.5's unified gate `requireJson` (`http.js:1633-1641` contains only `readJsonBody(req)`; compare `requireJson`'s
+  definition at `http.js:736` and its other call sites, for instance `http.js:1395`) ⇒ a `Content-Type` that is not `application/json` is **not** rejected,
+  and valid JSON with `text/plain` still reaches the handler (read straight from `http.js:1633-1641`; the HTTP end-to-end path was not [measured]). The real body constraints are only two:
+  body over the size limit ⇒ `413 payload_too_large` (`readJsonBody`'s default cap `64 KiB`, `http.js:70`, `:767`, `:777`, `details.max_bytes`
+  carries the cap); the body is not valid JSON ⇒ `400 validation_failed` (`invalid JSON body`, `http.js:790`; **an empty body is treated as `{}`**,
+  `http.js:786`, so it falls into item 1 of the validation order below, `details.field='templateId'`). **This is a divergence between the implementation and §1.5**:
+  unifying it onto §1.5 is a decision-face matter; this ticket changes no code and did **not** add `requireJson` to this route in passing.
+  The owner is always the session user: **a `userId` in the body takes no part in the decision**.
+- **Validation order and errors (`details` verbatim)**:
+  1. `templateId` must be a non-empty string ⇒ otherwise `400 validation_failed`, `details.field = 'templateId'`.
+  2. `cwd` is required and non-empty after trimming whitespace ⇒ otherwise `400 validation_failed`, `details.field = 'cwd'`;
+     when it has a value the very same validation of the session face is reused (`validateSessionCwd`): only `~/projects/<name>` **one-level directories** are accepted,
+     `.` / `..` / control characters / absolute paths / multi-level directories are rejected ⇒ `400 validation_failed`,
+     ⚠ in that case `details.field` is **`'project_id'`** (the session face's wording and field name were reused, so it **does not match** this body's key `cwd` —— branch on `code`, do not guess from `details.field`).
+     The server normalises the value into `~/projects/<name>` before it goes into the table.
+  3. the template is not found (soft-deleted ones included) ⇒ `404 not_found`, `details.templateId`.
+  4. the template has `audience = 'admin'` ⇒ `403 forbidden`, `details.templateId` (when this face calls it `isAdmin` is always falsy ⇒ an ordinary user cannot subscribe to an admin-facing template).
+  5. the template has `scope = 'session'` ⇒ `400 validation_failed`, `details.field = 'sessionId'` (this endpoint always passes `session_id = null`,
+     so a session-facing template cannot be subscribed from here; that is design, not a defect).
+  6. the template has `enabled = false` ⇒ `409 conflict`, `details.templateId`.
+  7. `until` was given but is not a valid moment ⇒ `400 validation_failed`, `details.field = 'until'` (`details.received` carries the raw value).
+- **Response key names (verbatim)**: `{ "assignment": { …those eleven keys above…, "reused": true|false } }`.
+  `reused` **is not a fact the database hands over, it is an inferred display value**: `reused = res.rowCount === 1 && row.created_at < at` (`macros.js:612`).
+  the first half is **always true and carries no information** —— for a fresh insert and for `ON CONFLICT (template_id, user_id, session_id, cwd) DO UPDATE SET enabled, until, cwd`
+  **both branches return 1** (PG's `INSERT … ON CONFLICT DO UPDATE … RETURNING` command tag is `INSERT 0 1` on both branches; this ticket [measured] it with a direct query on PG 16).
+  The criterion therefore reduces in practice to "the row's `created_at` is **earlier than** the `at` of this request", and those two moments come from **two clocks**: `created_at` is the DB-side
+  `DEFAULT now()` (`deploy/migrations/0035-macro-platform.sql:72`) and `at` is the application-side `toInstant('now', new Date())` (`macros.js:601`)
+  ⇒ **clock skew can mislabel in either direction**: the DB slower than the application ⇒ a freshly inserted new row is labelled `reused: true`; the DB faster than the application and two requests close enough ⇒
+  a genuine reuse is labelled `false`. Do not treat it as a reliable signal of "whether this call actually created a new row".
+- **Idempotent**: **yes** (by way of the unique subscription key `UNIQUE NULLS NOT DISTINCT (template_id, user_id, session_id, cwd)`). ⚠ the semantics are "overwrite", not "stay unchanged":
+  if this request gives no `until` it is written as `null`; if it gives one, the deadline moves.
+- **Side effects**: one INSERT or UPDATE row on `macro_assignments`; after writing, one more own-scope expiry close-out runs.
+- **Not covered**: `templateId` is only checked as "non-empty string"; there is **no UUID shape validation** and the string goes straight into the uuid column. Whether a non-UUID string actually lands at `500 internal`
+  or at `404 not_found` was **not [measured]** in this ticket, so nothing is hard-coded.
 
 #### 4.24.4 取消订阅：`/api/macro-assignments/:id`
 
