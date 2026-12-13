@@ -1842,26 +1842,26 @@ The extra item in the response (mixed into the same `events` array as the real e
 
 ```jsonc
 {
-  "seq": 168,               // = 该 run 在窗口行里的 MAX(seq)，不新分配
+  "seq": 168,               // = the run's MAX(seq) among the window rows, not newly allocated
   "run_id": "9d3b2f1e-...",
-  "type": "partial_output", // 合成项：不落库、不进 SSE
+  "type": "partial_output", // synthesized item: not persisted, not into SSE
   "payload": {
-    "text": "已经生成出来的正文",       // 已完成轮次的 round_end.final_text + run_end.partial_text
-    "chunks": 3,                       // 拼进来的**已完成轮次数**（形态 M 口径）
+    "text": "已经生成出来的正文",       // the completed rounds' round_end.final_text + run_end.partial_text
+    "chunks": 3,                       // the **number of completed rounds** concatenated in (form-M convention)
     "truncated": false,
     "source": "round_end+run_end"
   }
 }
 ```
 
-一个字都没留住时（占位项，`#278` 底线）：
+When not a single character is kept (a placeholder item, the `#278` bottom line):
 
 ```jsonc
 { "seq": 168, "run_id": "9d3b2f1e-...", "type": "partial_output",
   "payload": { "text": "", "chunks": 0, "truncated": false, "placeholder": true, "source": "none" } }
 ```
 
-响应 `200`：
+Response `200`:
 
 ```json
 {
@@ -1872,9 +1872,9 @@ The extra item in the response (mixed into the same `events` array as the real e
 }
 ```
 
-> `events` 里可能多出两类**响应期合成项**：`partial_output`（中止 / 失败 run 的部分正文，§4.4a-1）与
-> `run_termination`（run 的**终态分隔条**，§4.4a-2）。两者都不是 `run_events` 的行，也不占 `limit`，
-> 并且**都只在它 `seq` 所属的那一页出现**。
+> `events` may additionally contain two kinds of **response-time synthesized items**: `partial_output` (the partial body of an aborted / failed run, §4.4a-1) and
+> `run_termination` (the run's **terminal-state separator bar**, §4.4a-2). Neither is a row in `run_events`, neither occupies `limit`,
+> and **both appear only on the page their `seq` belongs to**.
 
 #### 4.4a-2 合成项 `run_termination`（issue #236：刷新后终态分隔条仍在）
 
