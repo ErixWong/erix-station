@@ -1231,36 +1231,36 @@ with the email verification code turned on sends a real email at every password 
 - `POST /api/auth/logout` with a Bearer ⇒ `400 logout_not_applicable_for_tokens` (a token can only be revoked); the program-sent copy is at portal/src/http.js:1486.
 - The CSRF/Origin gate does not change its logic: a Bearer request carries no cookie ⇒ it does not form a CSRF surface (a curl without an Origin is let through as before).
 
-**端点**（均走 `requireSession`，目标用户按 `login` 解析）：
+**Endpoints** (all go through `requireSession`, the target user is resolved by `login`):
 
-#### 2.13.1 `POST /api/admin/users/:login/tokens`（签发）
-- 体 `{name, scopes?}`：`name` 必填、trim 后 1..40 字符（否则 `400 validation_failed`）；
-  `scopes` 缺席或 `[]` 合法，非空 ⇒ `400 scopes_unsupported`。
-- 非 admin ⇒ `403 insufficient_role`；目标用户不存在 ⇒ `404`。
-- **同账号名字唯一**（`UNIQUE (user_id, name)`，且吊销**不删行**所以同名也不释放）
-  ⇒ 撞名 ⇒ `409 token_name_taken`（不冒 500）。
-- 限流：单独一个计数器（键 `auth-token-mint:user:<id>`，默认 10/小时，只在**真签发成功**时计数，
-  撞名 409 / 校验失败不烧配额）；越界 ⇒ `429 rate_limited` + `Retry-After`。
-  旋钮在 `config.authTokenMintRateLimit`（env `AUTH_TOKEN_MINT_RATE_LIMIT_MAX` /
-  `_WINDOW_MS` / `_BLOCK_MS`，条目上限沿用共用的 `RATE_LIMIT_MAX_ENTRIES`）。
-- 成功 ⇒ `201 {id, name, scopes: [], created_at, token: "<明文，仅此一次>"}`。
-- 审计 `auth.token_created`，`details` 只 `{token_id, name, user}`（**不含 hash/明文**）。
+#### 2.13.1 `POST /api/admin/users/:login/tokens` (mint)
+- Body `{name, scopes?}`: `name` is required, 1..40 characters after trimming (otherwise `400 validation_failed`);
+  `scopes` absent or `[]` is legal, non-empty ⇒ `400 scopes_unsupported`.
+- Not admin ⇒ `403 insufficient_role`; the target user does not exist ⇒ `404`.
+- **The name is unique within one account** (`UNIQUE (user_id, name)`, and revoking **does not delete the row**, so a duplicated name is never released)
+  ⇒ a name clash ⇒ `409 token_name_taken` (it does not bubble up as a 500); the program-sent copy is at portal/src/http.js:2062.
+- Rate limiting: its own counter (key `auth-token-mint:user:<id>`, 10/hour by default, counted only when the mint **really succeeds**,
+  a 409 name clash / a validation failure does not burn quota); over the limit ⇒ `429 rate_limited` + `Retry-After`.
+  the knob is in `config.authTokenMintRateLimit` (env `AUTH_TOKEN_MINT_RATE_LIMIT_MAX` /
+  `_WINDOW_MS` / `_BLOCK_MS`, the entry cap reuses the shared `RATE_LIMIT_MAX_ENTRIES`).
+- Success ⇒ `201 {id, name, scopes: [], created_at, token: "<plaintext, shown once>"}`.
+- Audit `auth.token_created`, `details` is only `{token_id, name, user}` (**no hash / no plaintext**); the action name is emitted at portal/src/http.js:2067.
 
-#### 2.13.2 `GET /api/admin/users/:login/tokens`（列表）
-- ⇒ `200 {tokens:[{id, name, scopes, created_at, last_used_at, revoked_at}]}`（**不返 hash**；
-  含已吊销，按创建时间升序）。**不审计**。
+#### 2.13.2 `GET /api/admin/users/:login/tokens` (list)
+- ⇒ `200 {tokens:[{id, name, scopes, created_at, last_used_at, revoked_at}]}` (**no hash is returned**;
+  revoked ones are included, ascending by creation time). **No audit**.
 
-#### 2.13.3 `DELETE /api/admin/users/:login/tokens/:id`（吊销）
-- 幂等：重复吊销返 `200 {status: "revoked", already_revoked: <bool>}`（第二次 `true`）。
-- 按 user 维度过滤：跨账号/查无该账号下这个令牌 ⇒ `404`（防横向吊销）。
-- 真吊销时审计 `auth.token_revoked`，`details` 同 2.13.1。
+#### 2.13.3 `DELETE /api/admin/users/:login/tokens/:id` (revoke)
+- Idempotent: a repeated revoke returns `200 {status: "revoked", already_revoked: <bool>}` (the second time `true`).
+- Filtered by user: across accounts / no such token found under that account ⇒ `404` (guards against lateral revoking).
+- On a real revoke it audits `auth.token_revoked`, `details` is the same as in 2.13.1; the action name is emitted at portal/src/http.js:2094.
 
-**实现**：业务在 `portal/src/api-tokens.js`（`mintToken` / `findActiveByToken` /
-`findApiTokenUser` / `touchToken` / `listTokens` / `revokeToken`）；认证缝在 `http.js`
-的 `resolveSession` / `requireSession`；端点在 `http.js` `handleUserApiTokens`。
-**不加迁移**（`api_tokens` 在 baseline DDL 里）。测试：`portal/test/api-tokens.test.js`
-（假库 15 格）+ `portal/test/api-tokens-db.test.js`（**真库腿 6 格**：`AND t.revoked_at IS NULL` /
-`last_used_at` 窗 / `ON CONFLICT` / 折出的 user 列面——假库按 SQL 文本裁决，这些它抓不到）。
+**Implementation**: the business logic is in `portal/src/api-tokens.js` (`mintToken` / `findActiveByToken` /
+`findApiTokenUser` / `touchToken` / `listTokens` / `revokeToken`); the authentication seam is in `http.js`'s
+`resolveSession` / `requireSession`; the endpoints are in `http.js`'s `handleUserApiTokens`.
+**No migration is added** (`api_tokens` is in the baseline DDL). Tests: `portal/test/api-tokens.test.js`
+(15 items on the fake pool) + `portal/test/api-tokens-db.test.js` (**6 real-database legs**: `AND t.revoked_at IS NULL` /
+`last_used_at` window / `ON CONFLICT` / the unfolded user column surface —— the fake pool adjudicates by SQL text, so these are beyond its reach).
 
 **最小用法（脚本/agent）**：
 

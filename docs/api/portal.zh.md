@@ -1238,13 +1238,13 @@ station-portal user enable  --login <login>
   `scopes` 缺席或 `[]` 合法，非空 ⇒ `400 scopes_unsupported`。
 - 非 admin ⇒ `403 insufficient_role`；目标用户不存在 ⇒ `404`。
 - **同账号名字唯一**（`UNIQUE (user_id, name)`，且吊销**不删行**所以同名也不释放）
-  ⇒ 撞名 ⇒ `409 token_name_taken`（不冒 500）。
+  ⇒ 撞名 ⇒ `409 token_name_taken`（不冒 500；程序真发原文 portal/src/http.js:2062）。
 - 限流：单独一个计数器（键 `auth-token-mint:user:<id>`，默认 10/小时，只在**真签发成功**时计数，
   撞名 409 / 校验失败不烧配额）；越界 ⇒ `429 rate_limited` + `Retry-After`。
   旋钮在 `config.authTokenMintRateLimit`（env `AUTH_TOKEN_MINT_RATE_LIMIT_MAX` /
   `_WINDOW_MS` / `_BLOCK_MS`，条目上限沿用共用的 `RATE_LIMIT_MAX_ENTRIES`）。
 - 成功 ⇒ `201 {id, name, scopes: [], created_at, token: "<明文，仅此一次>"}`。
-- 审计 `auth.token_created`，`details` 只 `{token_id, name, user}`（**不含 hash/明文**）。
+- 审计 `auth.token_created`，`details` 只 `{token_id, name, user}`（**不含 hash/明文**；审计动作原文 portal/src/http.js:2067）。
 
 #### 2.13.2 `GET /api/admin/users/:login/tokens`（列表）
 - ⇒ `200 {tokens:[{id, name, scopes, created_at, last_used_at, revoked_at}]}`（**不返 hash**；
@@ -1253,7 +1253,7 @@ station-portal user enable  --login <login>
 #### 2.13.3 `DELETE /api/admin/users/:login/tokens/:id`（吊销）
 - 幂等：重复吊销返 `200 {status: "revoked", already_revoked: <bool>}`（第二次 `true`）。
 - 按 user 维度过滤：跨账号/查无该账号下这个令牌 ⇒ `404`（防横向吊销）。
-- 真吊销时审计 `auth.token_revoked`，`details` 同 2.13.1。
+- 真吊销时审计 `auth.token_revoked`，`details` 同 2.13.1（审计动作原文 portal/src/http.js:2094）。
 
 **实现**：业务在 `portal/src/api-tokens.js`（`mintToken` / `findActiveByToken` /
 `findApiTokenUser` / `touchToken` / `listTokens` / `revokeToken`）；认证缝在 `http.js`
