@@ -54,7 +54,7 @@ Their correct place is **hard preconditions**, but **a hard precondition is not 
 `§6.1`'s "producer" column must say this accordingly: `red` may be produced by the **model** or by a **hard-precondition short circuit**,
 but **a single record row carries only one**.
 
-## 2. 概念图（五个东西的关系）
+## 2. Concept Map (how the five things relate)
 
 ```
 值守（= 一组 session-scope 订阅 + 一个 until）        ← 不是新概念，是一个组合
@@ -66,8 +66,8 @@ but **a single record row carries only one**.
   └─ 定时任务    scheduled-task  任务型（M7）
 ```
 
-**「值守」不是新实体**：它就是「用户在会话右上角勾的那几个 + 一个到期时间」。
-勾了「完成审查」= 开了值守。
+**"Watch" (值守) is not a new entity**: it is exactly "the few boxes the user ticks at the top-right of the session + an expiry time".
+Ticking "完成审查" (run-review) means watch is turned on.
 
 ## 3. 事件
 
