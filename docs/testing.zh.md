@@ -587,3 +587,30 @@ SQL
 
 **假货容器 / 假货网络的准备**（复用 §2.2.3）：N1–N3/N6 需要一个 `/29` + 一个 whoami 假货容器；**N4 需要两个 `/29` + 两个 whoami**（P2 多 FDE 验收；§2.2.3 已经把 `-a`/`-b` 一起建好了）；N3 的宿主服务在这台 dev 机上真实存在（§1.3），但**在目标环境 [measured]** 仍要按 topology §6.1 在目标机器上重跑。
 
+### 3.2 鉴权与边缘授权（守住不变式 2；契约 = portal §2.5/§2.7/§2.8 + topology §5.2）
+
+> ⚠️ **P1 范围**：preview 路由（`*.fde.<base>` forwardAuth + preview ticket/cookie）属于 **P2**（deploy §7.2 —— P1 完全不部署 preview 路由）。所以 §3.2 的 preview-ticket 用例是 **P2 验收**；P1 的鉴权验收只覆盖「portal 自己的会话 cookie」+「内部 API token」+「forwardAuth 不漏 cookie 的结构断言（如果 P1 写了 fde-auth 中间件却没有 preview 路由，那 P1 的断言就是『未部署 preview 路由 = fail-closed』）」。
+
+**A. portal 会话 cookie（P1）**
+
+| 用例 | 命令 | 预期 | 通过判据 |
+|---|---|---|---|
+| A1 未鉴权访问 portal API → 401 | `curl -s -o /dev/null -w '%{http_code}' https://station.<base>/api/me`（或 dev `http://station.localhost:8090/api/me`） | `401` + `{"error":{"code":"unauthorized"}}` | HTTP 401，code=`unauthorized` |
+| A2 会话 cookie 仅宿主（无 `Domain`、`__Host-` 前缀） | 登录后检查 `Set-Cookie`：`curl -sv -X POST .../login/totp ... 2>&1 | grep -i set-cookie` | 生产 `__Host-fde_session=...; Secure; HttpOnly; SameSite=Lax; Path=/`，**没有 `Domain=`**；`HttpOnly` 防 XSS | cookie 属性逐项匹配（portal §2.5） |
+| A3 preview 域名收不到 portal cookie | 断言 `Set-Cookie` 里没有 `Domain`（A2 已覆盖它）；对 `*.fde.<base>` 的请求不带 `__Host-fde_session` | 浏览器请求 preview 域名时，`Cookie` 头里不含 `__Host-fde_session` | 抓包 / playwright 网络断言（P2） |
+
+**B. forwardAuth / preview ticket（P2 验收；契约 = portal §2.7/§2.8）**
+
+> 每条用例都要回答「返回什么码」+「**会不会漏出 portal 会话 cookie**」。用 whoami 假货容器当上游（回显请求头），并断言上游收到**没有** cookie。
+
+| 用例 | 动作 | 预期返回码 + code | 通过判据 |
+|---|---|---|---|
+| B1 未鉴权访问任意 `*.fde.<base>` | `curl -s -o /dev/null -w '%{http_code}' https://alice-p-4000.fde.<base>/` | `403`（`preview_ticket_required`；没有 ticket，也没有 preview cookie） | 403，且**响应/上游里不含 `__Host-fde_session`** |
+| B2 hostname 没有匹配的分配 | 访问 `https://nope-p-4000.fde.<base>/` | `404`（`not_found`） | 404（路由表里没有条目 = 不可达；在真 dev 机上，是一条带 #57 可操作提示的 body） |
+| B3 ticket 过期 / 找不到 / 格式错 | `?preview_ticket=<expired/fake>` | `401`（`preview_ticket_expired`/`preview_ticket_invalid`） | 401 |
+| B4 ticket 已用过（重放） | 同一张 ticket 第二次 | `403`（`preview_ticket_used`） | 403，重放保护 |
+| B5 ticket 被吊销 | 置上 `revoked_at` 后再用 | `403`（`preview_ticket_revoked`） | 403 |
+| B6 ticket 与分配不匹配 | 拿 A 的 ticket 访问 B 的 hostname | `403`（`preview_ticket_mismatch`） | 403 |
+| B7 分配已释放 | 释放分配之后再访问 | `403`（`allocation_released`，portal §2.7 step 2） | 403 |
+| B7b 同名已释放历史行盖住生效行（#275） | 在管理台把 preview 块移走、再**移回用过的区间**（例如 `22000→22030→22000`，让同一 hostname 的生效行与已释放行并存），然后点「打开 preview」 | **允许**（无凭据时 `403 preview_ticket_required`；带 ticket 时 `302`/`200`）—— **不是** `allocation_released` | 签发 ticket 仍是 201；审计的 `grant_kind` 不为 `NULL`（ticket 分支真的被走过）；`SELECT state,count(*) FROM port_allocations WHERE hostname='<preview host>' GROUP BY 1` 同时显示生效行与已释放行 |
+| B8 forwardAuth 失败 → 全拒 | 停掉 portal（或把 forwardAuth 地址指到不通的地方）后访问 preview | Traefik **拒绝**（典型是 503），**请求没打到上游** | 上游 whoami 没有访问记录（access log 不涨）+ 客户端拿到的不是来自上游的 200 |
