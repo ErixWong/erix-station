@@ -1,5 +1,7 @@
 # 管理台审计：覆盖、可查性、原子性（设计稿）
 
+> English (authoritative) · [简体中文](admin-audit.zh.md)
+
 > 状态：设计稿 v2（2026-12-01，含当日用户裁决；见 §10）。**各片均已落地**：A（PR #989）/A2（llm 类 3）/A3（updateUser 同事务 + changes{from,to}）/A4（PR #995：updateUser + deleteUser 共用末位 admin 的 `pg_advisory_xact_lock` + `last_admin` 护栏）/B（读面）/C（覆盖闸 + `0052` target 索引）/D（登录失败审计 #992）——逐片判据见 §9。
 > 上游：规格 [`fde-platform.md`](fde-platform.md) §7.1（「本地 admin 的每次登录/操作强制审计 + 告警」）、
 > §14（保留 10 年，`:359`）；原理 [`principles.md`](principles.md) 原理二（授权集中才可能审计）。
