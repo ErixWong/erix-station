@@ -459,38 +459,38 @@ a macro that **doesn't fire** and a macro that is **broken** look identical in t
 
 ---
 
-## 7. 成本口径（必须能在管理台看见）
+## 7. Cost caliber (must be visible in the admin console)
 
-| 类型 | 每条宏的月成本 |
+| type | monthly cost per macro |
 |---|---|
-| 通知型（M1 / M8） | **0 token** |
-| 任务型（M7） | 一次 run；实测单 run 输入 **148k–390k token**（[08](06-execution-and-recovery.md) §4） |
+| notification-type (M1 / M8) | **0 token** |
+| task-type (M7) | one run; [measured] single-run input **148k–390k token** ([08](06-execution-and-recovery.md) §4) |
 
-- 1 用户 × 1 条定时任务 = 1 run/天 ≈ 30 run/月 ≈ **4.5M–12M token/月**
-- 20 用户 ⇒ **90M–235M token/月**
+- 1 user × 1 scheduled task = 1 run/day ≈ 30 runs/month ≈ **4.5M–12M tokens/month**
+- 20 users ⇒ **90M–235M tokens/month**
 
-⇒ 宏定义里必须能算出这个数，管理台必须显示它。**否则没人知道自己开了什么。**
+⇒ the macro definition must be able to compute this number, and the admin console must display it. **Otherwise no one knows what they have turned on.**
 
 ---
 
-## 8. 验收：宏引擎自己怎么算「成了」
+## 8. Acceptance: how the macro engine itself counts "done"
 
-| 动作类型 | 「成了」的判据 |
+| action type | the criterion for "done" |
 |---|---|
-| 通知型（A1/A4/A5/A6） | 投递成功（`mailer.send` ok / 站内通知落库）。**空 `criteria` 是正常的** |
-| 任务型（A3） | 走 [03](02-event-model-and-verdict.md) 的判决枚举，**不看 run 的 `termination`** |
+| notification-type (A1/A4/A5/A6) | delivery succeeded (`mailer.send` ok / in-site notification persisted). **An empty `criteria` is normal** |
+| task-type (A3) | goes through [03](02-event-model-and-verdict.md)'s verdict enum, **not looking at the run's `termination`** |
 
-⚠ **`run finished` ≠ 「宏成功」。** M5/M6 的 `criteria` 不过 ⇒ 判决是 `red` 或 `no-op-claim`，
-**即使 run 是 `judge_done`**。这正是 [03](02-event-model-and-verdict.md) 存在的理由：执行者的自报不是判决。
+⚠ **`run finished` ≠ "the macro succeeded".** M5/M6's `criteria` failing ⇒ the verdict is `red` or `no-op-claim`,
+**even if the run is `judge_done`**. This is exactly why [03](02-event-model-and-verdict.md) exists: the executor's self-report is not a verdict.
 
 ---
 
-## 9. 待定（要决策者拍，别自己定）
+## 9. Undecided (the decision-maker must rule, don't decide it yourself)
 
-1. ~~M1 的 `completed` 面默认关~~ → **已定**（[07](07-surfaces-and-panel.md) §21.6）。
-2. ~~M8 的默认值与上下界~~ → **已定**（§21.6：`threshold=15m`、只开 `tool_running`）。
-3. ~~A5 站内通知的 UI 落点~~ → **已定**（§21.3：独立 `notifications` 表 + 顶栏铃铛）。
-4. ~~M7 的时间点与 `jitter`~~ → **已定**（§21.6：`at` 必填、`jitter` ±10m）。
-5. ~~宏会话在侧栏怎么呈现~~ → **已定**（§21.4：单独分组「自动化」，默认折叠）。
-6. ~~第一版是否就这三条~~ → **已定：四条（M1 / M8 / M9 / M7）**，见 §3。
-   M9（审查）于 2026-11-15 升入第一版，只剩 `run-recover` 留后续。
+1. ~~M1's `completed` face is off by default~~ → **decided** ([07](07-surfaces-and-panel.md) §21.6).
+2. ~~M8's default value and upper/lower bounds~~ → **decided** (§21.6: `threshold=15m`, only `tool_running` on).
+3. ~~the UI landing spot for A5 in-site notification~~ → **decided** (§21.3: a standalone `notifications` table + a top-bar bell).
+4. ~~M7's time point and `jitter`~~ → **decided** (§21.6: `at` required, `jitter` ±10m).
+5. ~~how macro sessions appear in the sidebar~~ → **decided** (§21.4: a separate "Automation" group, collapsed by default).
+6. ~~whether the first version is just these three~~ → **decided: four (M1 / M8 / M9 / M7)**, see §3.
+   M9 (review) was promoted into the first version on 2026-11-15; only `run-recover` is left for later.
