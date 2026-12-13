@@ -818,15 +818,15 @@ Pass criteria: `seq` is **monotonically increasing with `UNIQUE(session_id, seq)
 | S2 zombie reaping | after starting a background process inside the container and letting it exit: `docker exec fde-alice ps -ef` | no `<defunct>` / `Z` state residue | tini reap (deploy §6.2 note) |
 | S3 cross-UID kill (B7) | claim a run; agentd (UID 1001) sends `SIGTERM`→`SIGKILL` to the worker (UID 1002) on stop/lease_lost; `docker exec fde-alice ps -o uid,pid,cmd` confirms the worker has exited | the worker process is terminated, exit code reasonable, no `EPERM` log | agentd holds `CAP_KILL` + `PR_SET_KEEPCAPS` in effect (deploy §6.2 note; failure means `EPERM`, needing a switch to same-UID/supervisor model) |
 
-### 3.9 P1 对话验收的 LLM mock 网关（deploy §7.3）
+### 3.9 LLM mock gateway for P1 conversation acceptance (deploy §7.3)
 
-> 集成对话通过 LiteLLM 原生 `mock_response` 验证真实产品链路，不访问真实上游 LLM。
+> Integration conversations verify the real product path via LiteLLM's native `mock_response`, without accessing a real upstream LLM.
 
-| 用例 | 动作 | 期望 | 判定 |
+| Case | Action | Expected | Pass criteria |
 |---|---|---|---|
-| L1 请求发出 | 经管理台 API 建 LiteLLM credential/mock model 并绑定 FDE；worker 经 Traefik 发 `/v1/chat/completions` | LiteLLM 原生 mock response 回到 assistant 消息，run `finished` | 请求经过真实路由与 key 注入链 |
-| L2 模型白名单 | 使用 FDE virtual key 请求已选模型、未选模型及 `/v1/models` | 已选模型 200；未选模型 403；列表仅含允许模型 | WP6 e2e |
-| L3 零真实凭据 | 检查 runner 配置、容器环境与 LiteLLM 测试 credential | FDE 不持有真实上游凭据；测试 credential 不含真实 key | deploy §7.3 红线 |
+| L1 request sent | via the admin-console API create a LiteLLM credential/mock model and bind it to the FDE; the worker sends `/v1/chat/completions` through Traefik | LiteLLM's native mock response returns the assistant message, run `finished` | the request passes through the real routing and key-injection chain |
+| L2 model allowlist | using the FDE virtual key, request a selected model, an unselected model, and `/v1/models` | selected model 200; unselected model 403; the list contains only allowed models | WP6 e2e |
+| L3 zero real credentials | inspect the runner config, the container environment, and the LiteLLM test credential | the FDE holds no real upstream credential; the test credential contains no real key | deploy §7.3 red line |
 
 ---
 
