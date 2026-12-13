@@ -219,59 +219,59 @@ The difference between review and recovery lies **only in where the criteria com
 
 ---
 
-## 11. 流程 A：完成 → 审查 → 回灌
+## 11. Flow A: done → review → feed back
 
-> 决策者原话：「针对已经完成的 agent，调用一个 agent 去做 check 和 review，就结果，
-> 如果发现未竟事宜，或者 bug，漏洞啥的，怎么把消息灌回去。」
+> The decision-maker's own words: "for an agent that has already finished, invoke an agent to do a check and a review, on the result,
+> if unfinished items, or bugs or flaws are found, how to feed the message back."
 
-### 11.1 审查者必须是**另一个会话**（这条不能省）
+### 11.1 The reviewer must be **another session** (this can't be skipped)
 
-[03](02-event-model-and-verdict.md) §14 的硬口径：判据必须**独立于执行者**。同会话 = 同一份上下文 =
-继承执行者已经建立的假设（“我已经改好了”），那不叫审查，叫自审。
+The hard caliber of [03](02-event-model-and-verdict.md) §14: the criteria must be **independent of the executor**. Same session = the same context =
+inherits the assumption the executor already set ("I've already fixed it"); that isn't review, it's self-review.
 
-⇒ 新会话，`trigger_kind='synthetic'`，`runs.actor='macro:review'`，cwd 与原会话相同。
+⇒ a new session, `trigger_kind='synthetic'`, `runs.actor='macro:review'`, cwd the same as the original session.
 
-⚠ 代价如实记：新会话看不到原 transcript ⇒ 必须由**平台拼装证据**（§11.2）。这是可接受的成本，
-因为「看得见原 transcript」正是独立性被破坏的原因。
+⚠ Record the cost honestly: a new session can't see the original transcript ⇒ the evidence **must be assembled by the platform** (§11.2). This is an acceptable cost,
+because "being able to see the original transcript" is exactly the reason independence gets broken.
 
-### 11.2 审查者看什么：平台拼装，不让它自己去翻
+### 11.2 What the reviewer sees: the platform assembles it, don't let it go rummaging itself
 
-| 证据 | 从哪来 | 不给会怎样 |
+| evidence | where it comes from | what happens if not given |
 |---|---|---|
-| 原任务 | `messages` 首条 user | 它不知道要审什么，只能泛泛点评 |
-| 最终答复 | 最后一条 assistant | 只审代码、不审「声称」⇒ 漏掉 no-op-claim |
-| `git status --porcelain -uall` | shell | 漏掉「说成了但没提交」 |
-| `git log --oneline -5` | shell | 不知道 agent 自己提交过没有 |
-| `git diff --stat` 或 `git show --stat HEAD` | shell | 不知道改了哪些文件 |
-| 验证命令与退出码 | 从 transcript 的 `tool_result` 里抠 | 不知道它到底跑没跑测试 |
+| the original task | first user in `messages` | it doesn't know what to review, can only comment vaguely |
+| the final answer | last assistant | reviews only code, not the "claim" ⇒ misses no-op-claim |
+| `git status --porcelain -uall` | shell | misses "said done but didn't commit" |
+| `git log --oneline -5` | shell | doesn't know whether the agent committed on its own |
+| `git diff --stat` or `git show --stat HEAD` | shell | doesn't know which files were changed |
+| verification commands and exit codes | dug out of the transcript's `tool_result` | doesn't know whether it actually ran the tests |
 
-⚠ **不给 diff 全文**（可能几 MB）。给 `--stat` + 路径清单，让它自己按路径 `git diff <path>` 挑着看。
-这是「平台拼装证据」的边界：**给坐标，不给全文**。
+⚠ **Don't give the full diff** (it could be several MB). Give `--stat` + a list of paths, and let it `git diff <path>` selectively by path.
+This is the boundary of "the platform assembles the evidence": **give coordinates, not full text**.
 
-### 11.3 审查的判据（三条机械可查，不是「你觉得对吗」）
+### 11.3 The review's criteria (three mechanically checkable, not "do you think it's right")
 
-1. **声称做的事有没有对应改动/证据** —— 防 `no-op-claim`（[03](02-event-model-and-verdict.md) §13）
-2. **改动有没有被 git 兜住** —— 防「说成了没提交」（D9 的真实事故形状）
-3. **有没有跑过验证，退出码是什么** —— 防「我改了但没测」
+1. **whether the things it claims to have done have corresponding changes/evidence** —— guards against `no-op-claim` ([03](02-event-model-and-verdict.md) §13)
+2. **whether the changes are backed by git** —— guards against "said done but didn't commit" (the real incident shape of D9)
+3. **whether verification was run, and what the exit code was** —— guards against "I changed it but didn't test"
 
-⇒ 判决只能落在 `{pass, red, no-op-claim, needs-human}` 里，**不许输出自由文本结论**。
-`needs-human` 的典型：改动涉及密钥/权限/删除，审查者不该自己判。
+⇒ the verdict can only land inside `{pass, red, no-op-claim, needs-human}`, **no free-text conclusion allowed**.
+Typical `needs-human`: the changes involve secrets/permissions/deletions, the reviewer shouldn't decide on its own.
 
-### 11.4 怎么把消息灌回去（用户问的核心）
+### 11.4 How to feed the message back (the core the user asked about)
 
-站内有**三条**投递通道，终态之后只有一条是对的：
+The site has **three** delivery channels, and after the terminal state only one is right:
 
-| 通道 | 语义 | 终态后用它对吗 |
+| channel | semantics | is it right to use after the terminal state |
 |---|---|---|
-| `postMessage` | 新建一个 run | ✅ **对** |
-| `queued_inputs`（`follow_up`） | 排给「当前 run 之后」 | ⚠️ 终态时队列刚被 drain，时序靠不住 |
-| `steer` | 打断**正在跑**的 run | ❌ 没有活跃 run |
+| `postMessage` | create a new run | ✅ **right** |
+| `queued_inputs` (`follow_up`) | queued for "after the current run" | ⚠️ at the terminal state the queue was just drained, timing is unreliable |
+| `steer` | interrupts a run **that is running** | ❌ no active run |
 
-⇒ `postMessage(pool, { userId, sessionId: 原会话, content, triggerKind: 'synthetic' })`
-（`portal/src/sessions.js:532`；`trigger_kind` 的 CHECK 里已经有 `synthetic`，
-至今零写入者 —— 它就是为这件事留的，**零迁移**）
+⇒ `postMessage(pool, { userId, sessionId: the original session, content, triggerKind: 'synthetic' })`
+(`portal/src/sessions.js:532`; `trigger_kind`'s CHECK already has `synthetic`,
+with zero writers to this day —— it was reserved exactly for this, **zero migration**)
 
-**灌回去的不是审查报告全文，是一条带判据的指令：**
+**What's fed back is not the full review report, but an instruction carrying the criteria:**
 
 ```
 上一轮你声称完成了，但审查发现 3 条未竟事宜：
@@ -280,13 +280,13 @@ The difference between review and recovery lies **only in where the criteria com
 请逐条处理；不要重做已完成的部分；处理完请说明每条怎么核实的。
 ```
 
-为什么不是全文：审查者的推理灌进执行者上下文 ⇒ 执行者会替审查者辩护（"它可能没理解"），
-而且上下文暴涨（一次审查报告可能几万 token）。
+Why not the full text: the reviewer's reasoning poured into the executor's context ⇒ the executor will defend on the reviewer's behalf ("it may not have understood"),
+and the context balloons (one review report can be tens of thousands of tokens).
 
-⚠ **`postMessage` 会 409 `run_in_progress`**（用户刚好发了新消息）。处理 = 记一笔 `deferred`，**不重试**。
-理由：人已经在场，机器人插话只会更乱；重试还会和人的消息抢容器里那 2 个槽。
+⚠ **`postMessage` will hit 409 `run_in_progress`** (the user happened to send a new message). Handle = record one `deferred`, **no retry**.
+Reason: the human is already on the scene; the bot interjecting only makes it messier; and a retry would compete with the human's message for the container's 2 slots.
 
-### 11.5 回灌几次：**一次**
+### 11.5 How many times to feed back: **once**
 
 ```
 depth 0：执行 → 审查 → 通过            ⇒ 结束
@@ -294,12 +294,12 @@ depth 1：执行 → 审查 → 不通过 ⇒ 回灌
          → 执行 → 审查 → 不通过        ⇒ 停，转人工（邮件）
 ```
 
-三条理由：
+Three reasons:
 
-1. **两轮「AI 说成了 / AI 说没成」说明判据本身不清楚**，第三轮不会更清楚
-2. **成本**：每次审查 = 一次 run（实测单 run 输入 148k–390k token，
-   见 [08](06-execution-and-recovery.md) §4）⇒ 一次回灌 ≈ 2 次额外 run
-3. **[03](02-event-model-and-verdict.md) 的「验收带宽」**：AI 自循环把审查量放大，人反而更看不清
+1. **two rounds of "AI says done / AI says not done" mean the criteria themselves are unclear**, a third round won't be clearer
+2. **cost**: each review = one run ([measured] single-run input 148k–390k token,
+   see [08](06-execution-and-recovery.md) §4) ⇒ one feed-back ≈ 2 extra runs
+3. **[03](02-event-model-and-verdict.md)'s "acceptance bandwidth"**: AI self-looping amplifies the review volume, and the human actually sees less clearly
 
 ---
 
