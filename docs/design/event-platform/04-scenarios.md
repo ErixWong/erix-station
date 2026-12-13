@@ -1,60 +1,60 @@
-# 04 · 场景压测：六个典型宏，逐个搭
+# 04 · Scenario stress test: six typical macros, built one by one
 
 > **Language:** English · [简体中文](04-scenarios.zh.md)
 
-> 状态：可研（2026-11-07）。做法：拿真实场景去**压**宏的五格（[06](03-macro-model-and-catalog.md) §3），
-> 压出裂的地方比压不裂的地方值钱——§8 汇总了六处，其中三处是 [06](03-macro-model-and-catalog.md) 写窄了。
+> Status: feasibility (2026-11-07). Method: take real scenarios and **press** the macro's five cells ([06](03-macro-model-and-catalog.md) §3),
+> and what cracks is worth more than what does not —— §8 summarises six cracks, three of which [06](03-macro-model-and-catalog.md) wrote too narrowly.
 
 ---
 
-## 1. 读法
+## 1. How to read this
 
-每个场景填同一张表：`anchor_type` / `on_state` / `action` / `criteria` / `budget`。
-填不满的那一格，就是设计缺口。**不要为了让表好看去编一个值。**
+Every scenario fills in the same table: `anchor_type` / `on_state` / `action` / `criteria` / `budget`.
+The cell you cannot fill is the design gap. **Do not invent a value just to make the table look good.**
 
 ---
 
-## 2. 场景一：session 完成 → 自动发邮件给用户（用户提的例子）
+## 2. Scenario 1: session completed → automatically mail the user (the example the user raised)
 
-| 格 | 值 |
+| Cell | Value |
 |---|---|
-| `anchor_type` | **会话**（不是目录——见 §8.C） |
-| `on_state` | `session.completed`（**派生值**，见下） |
-| `action` | **通知型**：走 mail channel 发一封信（不起 run） |
-| `criteria` | **零**（不需要验收——它只是通知，不是干活） |
-| `budget` | 每会话每日 N 封 + **免打扰时段**（见 §8.D） |
+| `anchor_type` | **session** (not directory —— see §8.C) |
+| `on_state` | `session.completed` (**derived value**, see below) |
+| `action` | **notification type**: send one letter through the mail channel (no run started) |
+| `criteria` | **zero** (no acceptance needed —— it only notifies, it does not do work) |
+| `budget` | N letters per session per day + a **quiet period** (see §8.D) |
 
-**「完成」不是一个 state，是一个判断。** DB 里没有「完成」这一列，只有
-`runs.status='finished'` + `termination.reason` 十个值。所以源必须**派生**：
+**"Completed" is not a state, it is a judgement.** The DB has no "completed" column, only
+`runs.status='finished'` + `termination.reason` with ten values. So the source must **derive** it:
 
 ```
 session.completed  :=  status='finished'  AND  reason IN ('judge_done','end_turn')
-session.failed     :=  status='failed'    （含 persistence_failed / final_guard_unverified）
+session.failed     :=  status='failed'    (including persistence_failed / final_guard_unverified)
 session.capped     :=  reason='max_rounds_cap'
-session.aborted    :=  reason='aborted'     ← 用户自己按的停止，不是失败
+session.aborted    :=  reason='aborted'     ← the user's own stop button, not a failure
 ```
 
-⚠ **派生规则必须写进源的定义并版本化，不能藏在宏里。** 否则「完成」会有两个定义：
-邮件宏认为 `end_turn` 算完成，日报宏认为只有 `judge_done` 算——**同一个词两套语义**，
-而这正是站内反复踩的那类坑（同一件事两种可见性 / 两个观测面）。
+⚠ **The derivation rule must be written into the source's definition and versioned, it cannot hide inside the macro.** Otherwise "completed" gets two definitions:
+the mail macro counts `end_turn` as completed, the daily-report macro counts only `judge_done` —— **one word, two semantics**,
+and that is exactly the kind of pit this station keeps stepping into (one thing, two visibilities / two observation surfaces).
 
-**为什么它是很好的第二个宏**：
+**Why it is a very good second macro**:
 
-- 判据零、成本零（不起 run、不烧 token）；
-- 价值直接（人不在电脑前）；
-- 但它**同时暴露了三处设计缺口**（§8.A / C / D）。
+- zero criteria, zero cost (no run started, no token burned);
+- direct value (the person is not in front of the computer);
+- but it **exposes three design gaps at once** (§8.A / C / D).
 
-**一个必须先答的问题**：`object_key` 是会话还是 run？
-- 若是**会话**：同一个会话里第二次 run 完成 ⇒ 幂等键 `(session, completed)` 与第一次相同 ⇒ **第二封信被吞掉**。
-- 所以 `object_key` 必须是 **`run:<id>`**，`state=completed`。⇒ **每封信 = 每个 run 一封**。
+**One question that must be answered first**: is `object_key` the session or the run?
+- If it is the **session**: the second run finishing in the same session ⇒ the idempotence key `(session, completed)` equals the first one ⇒ **the second letter is swallowed**.
+- So `object_key` must be **`run:<id>`**, `state=completed`. ⇒ **one letter per run**.
 
-这就是 §8.B：**`object_key` 的粒度决定幂等语义，选错就漏发或重发。**
+This is §8.B: **the granularity of `object_key` decides the idempotence semantics; pick wrong and you either drop sends or repeat them.**
 
 ---
 
 ## 3. 场景二（**反例**）：session 砖了 → 巡检 / 提醒 —— 这个**不是宏**
 
-| 格 | 值 |
+| Cell | Value |
 |---|---|
 | `anchor_type` | ~~会话~~ |
 | `on_state` | ~~`session.bricked`~~ |
@@ -80,7 +80,7 @@ session.aborted    :=  reason='aborted'     ← 用户自己按的停止，不�
 
 已设计，见 [06](03-macro-model-and-catalog.md) §12。摘要：
 
-| 格 | 值 |
+| Cell | Value |
 |---|---|
 | `anchor_type` | 目录 |
 | `on_state` | `gitlight: uncommitted`（🔴）或 `unpushed`（🟡） |
@@ -95,7 +95,7 @@ session.aborted    :=  reason='aborted'     ← 用户自己按的停止，不�
 
 ## 5. 场景四：上游发版 → 考据 → 派活
 
-| 格 | 值 |
+| Cell | Value |
 |---|---|
 | `anchor_type` | **仓库**（`erixwong/erix-agent`，以及本站 pin） |
 | `on_state` | `npm: new-version` → 再经语义源细分成 `trivial` / `breaking` / `blocked-by-upstream` |
@@ -114,7 +114,7 @@ session.aborted    :=  reason='aborted'     ← 用户自己按的停止，不�
 
 ## 6. 场景五：每天 9 点 → 昨天的日报
 
-| 格 | 值 |
+| Cell | Value |
 |---|---|
 | `anchor_type` | **用户**（覆盖其所有目录）——第五种锚类型，见 §8.C |
 | `on_state` | `clock: 09:00`（时钟源，**边沿**触发：一天一次） |
@@ -136,7 +136,7 @@ session.aborted    :=  reason='aborted'     ← 用户自己按的停止，不�
 
 ## 7. 场景六：预览端口起了但应用回 502
 
-| 格 | 值 |
+| Cell | Value |
 |---|---|
 | `anchor_type` | **端口**（或目录） |
 | `on_state` | `preview: listening-but-unhealthy` |
