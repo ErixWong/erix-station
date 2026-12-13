@@ -4597,59 +4597,59 @@ Response `200`:
   审计失败 ⇒ **设置一起回滚** ⇒ 「生效了但审计没写」在结构上不可表示。所以**调用方不要再补
   `auth.audit`**（会重复记账）。
 
-#### 生效时机（这一节的全部价值）
+#### When it takes effect (the entire value of this section)
 
-`session.ttl_seconds` 是 `hot`：登录建会话 / 会话续期时**现读**（不是启动期快照），所以
-**下一次登录或续期就用新值**，不需要重启。为了让每次请求不都打一次 DB，读侧带 **5 秒 TTL 缓存**，
-且**写路径（PUT）成功即失效**——所以「PUT 完 → 下一次登录」是立即生效的，不用等 5 秒。
+`session.ttl_seconds` is `hot`: it is **read live** when login creates a session / when a session is renewed (not a start-up snapshot), so
+**the next login or renewal already uses the new value**, with no restart needed. So that not every request hits the DB, the read side carries a **5-second TTL cache**,
+and it is **invalidated as soon as the write path (PUT) succeeds** —— so "PUT finishes → next login" takes effect immediately, without waiting 5 seconds.
 
-边界（如实写）：**多副本**部署下，其它副本最多 5 秒后才看到新值（缓存是按进程的，写失效只作用于处理
-这次 PUT 的那个进程）。要更强一致性得加跨进程失效通道，不在本片范围。
+The boundary (stated honestly): under a **multi-replica** deployment, the other replicas see the new value at the latest 5 seconds later (the cache is per-process, and write invalidation only reaches the process
+that handled this PUT). Stronger consistency would need a cross-process invalidation channel, which is not in this slice.
 
-`workspace.retention_days` 也是 `hot`（#677 P3 第一批）：`startOffboardingLoop` **每一拍现读**，
-并把读到的数当显式参数递给两个消费者——`runOffboardingOnce`（写 `workspace_purge_after` 截止期）与
-`sweepOffboardedWorkspaces`（`=== 0 ⇒ 这一拍不清理`）。所以「管理台把 30 改成 0」下一拍就不再删目录，
-「把 0 改成 14」下一拍开始按 14 天清；**不需要重建容器**（这就是本批存在的全部理由）。
-两条口径要说清：① **不是每拍一条 SQL** —— 同一台 5s 缓存 + 同池在飞合并，拍频基准 5s / 空闲退避到 30s
-⇒ 最坏与拍频同量级的一条整表 SELECT（这张表只有几行）；② 读侧**永不抛** ⇒ 配置面坏了不会把销号循环
-停摆，只是退回用 env/默认那一档（默认 `0` = 不删，安全侧）。
-⚠ `0` 在 sweep 里判的是**传进来的那个数**，不是启动期快照（`config.workspaceRetentionDays` 只做缺省值）。
+`workspace.retention_days` is also `hot` (#677 P3 batch one): `startOffboardingLoop` **reads it live on every tick**,
+and hands the number it read to the two consumers as an explicit parameter —— `runOffboardingOnce` (writes the `workspace_purge_after` deadline) and
+`sweepOffboardedWorkspaces` (`=== 0 ⇒ this tick cleans nothing`). So "the admin console changes 30 to 0" means no directory is deleted from the next tick on,
+"changing 0 to 14" starts cleaning at 14 days from the next tick; **no container needs rebuilding** (that is the entire reason this batch exists).
+Two rules must be spelled out: ① **this is not one SQL per tick** —— the same 5s cache + in-flight coalescing on the same pool, a tick cadence of 5s / idle backoff up to 30s
+⇒ at worst one whole-table SELECT at the order of the tick cadence (this table holds only a few rows); ② the read side **never throws** ⇒ a broken config surface cannot stall the offboarding loop,
+it only falls back to the env/default tier (default `0` = delete nothing, the safe side).
+⚠ In sweep, `0` is judged against **the number passed in**, not against the start-up snapshot (`config.workspaceRetentionDays` only serves as the fallback default).
 
-`preview.ticket_ttl_seconds` 也是 `hot`（#677 P3 第二批）：单据 `POST /api/ports/:id/preview-ticket`
-与批量 `POST /api/me/ports/batch-tickets` **每次签票现读**，新 TTL 下一张票就换。**不写进票**：
-票里只存「过期时刻」不存「用了多长 TTL」，改 TTL 既不会让已签出的票提前死，也不会把它续长——
-**已发出的票只改长度、不改寿命**（与 session 那一格同一条口径，原因在上一子段）。
+`preview.ticket_ttl_seconds` is also `hot` (#677 P3 batch two): the single `POST /api/ports/:id/preview-ticket`
+and the batch `POST /api/me/ports/batch-tickets` **read it live on every ticket issued**, so the very next ticket uses the new TTL. **It is not written into the ticket**:
+the ticket stores only "the instant it expires", not "how long a TTL was used", so changing the TTL neither kills an already-issued ticket early nor extends it ——
+**an already-issued ticket only changes length, not lifetime** (the same rule as the session cell; the reason is in the sub-paragraph just above).
 
-两条签票路径共用同一个旋钮（#709 补；#709b 按 `portal/src/http.js` 修正端点名 / 函数名 / 失败行为）：
-单据 `handlePreviewTicket` 与批量 `handleBatchPreviewTickets` 各自调一次
-`runtime-settings.js` 的 `readPreviewTicketTtlSeconds()`，把读到的数当**显式入参** `ticketTtlSeconds`
-递给 `preview.js#issuePreviewTicket`（本模块不自己读库）。批量**整批共用那一次读取**（`http.js` 在
-循环外读一次，循环里每张票与审计都复用同一个值 ⇒ 一批一张票一个时长，不因逐张重读而中途变脸）。
-批量格响应里的 `items[].expires_at` 与**落库的 `preview_grants.expires_at`** 同源于这一次读取：
-库内那一行由 `preview.js` 用**同一个 `now` + 同一个 TTL** 算，响应那一个由 `http.js` 用同一组数算
-⇒ 两边逐字相等；单据响应只有 `expires_in`（同一个秒数），**没有** `expires_at`。
+Both issuing paths share one knob (added in #709; #709b corrected the endpoint name / function names / failure behaviour against `portal/src/http.js`):
+The single `handlePreviewTicket` and the batch `handleBatchPreviewTickets` each call
+`readPreviewTicketTtlSeconds()` once, and hand the number read as the **explicit argument** `ticketTtlSeconds`
+to `preview.js#issuePreviewTicket` (this module never reads the DB itself). The batch **shares that single read for the whole batch** (`http.js` reads
+it once outside the loop, and every ticket and audit row inside the loop reuses the same value ⇒ one batch, one ticket, one duration, no mid-batch change of face from re-reading per ticket).
+The `items[].expires_at` in the batch response and **the persisted `preview_grants.expires_at`** both come from that one read:
+the row in the DB is computed by `preview.js` from **the same `now` + the same TTL**, and the one in the response by `http.js` from the same pair of numbers
+⇒ the two are equal character-for-character; the single response carries only `expires_in` (the same number of seconds) and **no** `expires_at`.
 
-⚠ **读不到不返回 `503`**（#709b 修正：旧稿写的 `previewTicketTtlSecondsNow()` / `issuePreviewTickets` /
-`SettingUnavailableError` ⇒ `503` 在源码里都不存在）。热读**永不抛**（`createHotReader` 里那一支
-`read_unavailable` 只在本模块内部被接住），回落阶梯是 **DB 有效值 > env（过 registry 闸）>
-registry 默认 `60`**，并留**一次热读最多一条**点名 warn（`hotReadWarnMerger`）⇒ 票照签，
-只是按回落那一档的寿命算（宁可签一张按回落寿命的票，也不把预览面板锁死；口径同上面两格热读）。
+⚠ **A failed read does not return `503`** (#709b correction: what the old draft wrote, `previewTicketTtlSecondsNow()` / `issuePreviewTickets` /
+`SettingUnavailableError` ⇒ `503` —— none of those names exist in the source). A hot read **never throws** (the branch inside
+`read_unavailable` inside `createHotReader` is caught only inside this module), so the fallback ladder is **the effective DB value > env (through the registry gate) >
+the registry default `60`**, and at most **one warn per hot read** names it (`hotReadWarnMerger`) ⇒ the ticket is still issued,
+only its lifetime is computed from the fallback tier (better to issue a ticket on the fallback lifetime than to lock the preview panel; same rule as the two hot reads above).
 
-另两条同一条路径上的口径（#701 返修补写）：
+Two more rules sitting on that same path (added by the #701 rework):
 
-- **同一波并发冷读只发一条 SQL**。这条读挂在续期热路径上，而缓存刚失效/刚过期那一刻的读是**并发**的：
-  没有合并时，冷缓存的 4 路并发 = 4 条 SQL，DB 慢时每路各自可能等满读超时（默认 1500ms）。
-  现在同一 pool 内已有读在飞就**复用那一趟**（槽按 pool 身份分；那趟**落定必清槽，失败也清**，
-  写路径失效也清）。所以「最多 5 秒一次」是上界，而**同一波并发不会把它放大成 N 条往返**。
-- 共享那一趟的调用方拿到的超时 = **发起方**那一趟的 `RUNTIME_SETTINGS_READ_TIMEOUT_MS`（同进程同默认，
-  所以不是第二份旋钮）。
+- **One wave of concurrent cold reads issues exactly one SQL.** This read hangs on the renewal hot path, and the reads at the moment the cache was just invalidated / just expired are **concurrent**:
+  without coalescing, 4 concurrent readers on a cold cache = 4 SQL statements, and while the DB is slow each of them may wait out the full read timeout (default 1500ms).
+  today, if a read is already in flight on the same pool it **reuses that one trip** (slots are keyed by pool identity; that trip **always clears its slot once it settles, failure included**,
+  and write-path invalidation clears it too). So "at most once per 5 seconds" is an upper bound, and **a concurrent wave cannot amplify it into N round trips**.
+- A caller sharing that trip gets the timeout of the **initiating** trip, `RUNTIME_SETTINGS_READ_TIMEOUT_MS` (same process, same default,
+  so it is not a second knob).
 
-`session.auto_title_min_new` 也是 `hot`（#677 P3 第三批）：`session-title.js#evaluateAutoTitle()` 在
-**每次评估标题时现读**（`readAutoTitleMinNew()`，在防抖判据之前），所以「管理台把 3 改成 10」⇒
-**下一轮评估就用 10**，不用重建容器。同样不是「每次评估一条 SQL」：同池 5s 缓存 + 在飞合并；同样
-**永不抛**，回落阶梯 **DB 有效值 > env（过 registry 闸）> registry 默认 `3`**，并留一次热读最多一条
-点名 warn。⚠ 生效时机只到「下一轮评估」这一层：它不管已落库的旧标题（旧标题等下一次刷新被覆盖），
-也不是总开关（关掉自动改名是 `ERIX_SESSION_AUTO_TITLE=0`，见上面「上界 `100`」那一段）。
+`session.auto_title_min_new` is also `hot` (#677 P3 batch three): `session-title.js#evaluateAutoTitle()`
+reads it live **on every title evaluation** (`readAutoTitleMinNew()`, before the debounce gate), so "the admin console changes 3 to 10" ⇒
+**the next evaluation round uses 10**, no container rebuild needed. Again this is not "one SQL per evaluation": same-pool 5s cache + in-flight coalescing; again it
+**never throws**, the fallback ladder is **effective DB value > env (through the registry gate) > registry default `3`**, with at most one
+naming warn per hot read. ⚠ The timing of effect reaches only as far as "the next evaluation round": it does not touch titles already persisted (those wait to be overwritten by the next refresh),
+nor is it a master switch (turning automatic renaming off is `ERIX_SESSION_AUTO_TITLE=0`, see the "upper bound `100`" passage above).
 
 #### `workspace.retention_days = 0` 的语义：关掉的是「清理动作」，不是「已排的期限」
 
