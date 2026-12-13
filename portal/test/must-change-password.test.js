@@ -1038,55 +1038,398 @@ test('#255⑤ portal.md：新端点、新错误码、登录新字段、§2.11a �
   };
 
   // §0.1 端点清单
-  const toc = section('### 0.1 端点清单', '## 1. 通用约定');
+  const toc = section('### 0.1 The endpoint inventory', '## 1. General conventions');
   assert.match(toc, /POST \/api\/me\/password/, '新端点必须进端点表');
 
   // §1.2 错误码表
-  const codes = section('### 1.2 通用错误码', '### 1.3 分页');
+  const codes = section('### 1.2 The general error codes', '### 1.3 Pagination');
   assert.match(codes, /403 \| `password_change_required`/, '错误码表必须有这一行（前端只按 code 分支）');
-  assert.match(codes, /受限会话被拦/);
+  assert.match(codes, /the restricted session is blocked/);
+
+  // 中文钉（只增不删）：镜像 portal.zh.md 仍保留中文标题与中文原语，防有人误把中文文档一起改掉。
+  {
+    const zhDoc = fs.readFileSync(path.join(HERE, '../../docs/api/portal.zh.md'), 'utf8');
+    assert.ok(zhDoc.includes('### 1.2 通用错误码'), 'portal.zh.md 的 §1.2 标题必须仍是中文');
+    assert.match(zhDoc, /受限会话被拦/, 'portal.zh.md 的受限会话原语必须仍是中文');
+  }
 
   // §2.2 / §2.3 登录响应新字段（两个发会话的分支都要写）
   const login = section('### 2.2 `POST /api/auth/login`', '### 2.4 `POST /api/auth/logout`');
   assert.match(login, /"password_change_required"/, '§2.2 的直通响应示例要带这一位');
-  assert.match(login, /`password_change_required`（#255/, '§2.2 要有这一位的字段说明行');
-  assert.match(login, /totp_required.*不带|本响应\*\*不带\*\* `password_change_required`/s, '要写明中间响应不带这一位');
+  // M-7：§2.2 的字段说明行已英文化 ⇒ 锚点换成英文字面（ASCII 括号 + 空格 + 工单号），中文原语挪进下面的镜像钉。
+  assert.match(login, /`password_change_required` \(#255, ticket `feat-261013-03`, purely additive\)/, '§2.2 要有这一位的字段说明行（英文原语）');
+  assert.match(login, /the `totp_required` intermediate response and all failure responses \(401\) \*\*do not carry it at all\*\*/, '§2.2 的字段表必须明写英文的「都不带」（M-7：防 §2.3 译完后这条否定整段消失）');
+  assert.match(login, /is a \*\*restricted session\*\*/, '§2.2 的字段表要留下「受限会话」的英文原语（M-7）');
+  assert.match(login, /a person who has no session yet cannot be called restricted/, '要写明中间响应不带这一位的理由（英文原语，M-10：§2.3c 英文化后不再蹭旧 §2.3c 的中文「不带」）');
+
+  // M-6c：§2.2 的示例区已英文化，钉英文原语，防有人把「中间响应不带这一位」的否定断言整段删掉（只增不删）。
+  assert.match(login, /does \*\*not carry\*\* `password_change_required`/, '§2.2 的 totp_required 中间响应必须明写英文的「不带」');
+  assert.match(login, /likewise does \*\*not carry\*\* `password_change_required`/, '§2.2 的 email_code_required 响应也要明写「不带」');
+  assert.match(login, /at `totp_required` the user is not logged in yet/, '中间响应不带的理由（尚未登录）要留在英文文档里');
+
+  // 中文钉（只增不删）：镜像 portal.zh.md 仍保留中文原语，防有人误把中文文档一起改掉。
+  {
+    const zhDoc = fs.readFileSync(path.join(HERE, '../../docs/api/portal.zh.md'), 'utf8');
+    assert.ok(zhDoc.includes('### 2.2 `POST /api/auth/login`'), 'portal.zh.md 的 §2.2 标题必须仍是原样');
+    assert.match(zhDoc, /本响应\*\*不带\*\* `password_change_required`/, 'portal.zh.md 的中间响应「不带」原语必须仍是中文');
+    assert.ok(zhDoc.includes('`password_change_required`（#255，工单 `feat-261013-03`，纯 additive）'), 'portal.zh.md 的 §2.2 字段说明行必须仍是中文原语（M-7）');
+    assert.match(zhDoc, /\*\*都不带\*\*——还没会话的人谈不上受限/, 'portal.zh.md 的字段表「都不带」原语必须仍是中文（M-7）');
+  }
+
+  // M-8a/b：§2.3 与 §2.3a 的发会话段已英文化 ⇒ 锚点换英文字面，中文原语挪进下面的镜像钉（条数只增不减）。
+  assert.match(login, /\*\*step two is where this branch really issues the session\*\*/, '§2.3 必须留下「第二步才是真正发会话的地方」的英文原语（M-8：防受限旗标的理由被译丢）');
+  assert.match(login, /the restricted flag must be carried out here/, '§2.3 要写明受限旗标必须在这里带出去（M-8）');
+  assert.match(login, /could only find out that it owes a password change by "the first request returning 403"/, '§2.3 的「只能靠第一个请求返 403 才发现」那条否定要留在英文文档里（M-8）');
+  assert.match(login, /\*\*does not change because this field was added\*\*/, '§2.3 的 user 键集不因增字段而变（M-8 英文原语）');
+  assert.match(login, /`password_change_required` \(#255\) \*\*must appear and is always a boolean\*\*/, '§2.3a 的 200 响应必须明写「必须出现且恒为布尔」（M-8 英文原语）');
+  assert.match(login, /## 2\.3a|### 2\.3a `POST \/api\/auth\/login\/email-code` \(issue #449/, '§2.3a 标题的英文括号必须仍在（M-8 标题已英文化）');
+  {
+    const zhDoc = fs.readFileSync(path.join(HERE, '../../docs/api/portal.zh.md'), 'utf8');
+    assert.match(zhDoc, /\*\*第二步才是本分支真正发会话的地方\*\*/, 'portal.zh.md 的 §2.3「第二步才是真正发会话的地方」原语必须仍是中文（M-8）');
+    assert.match(zhDoc, /\*\*不因这次增字段而变\*\*/, 'portal.zh.md 的 §2.3 user 键集原语必须仍是中文（M-8）');
+    assert.match(zhDoc, /`password_change_required`（#255）\*\*必须出现且恒为布尔\*\*/, 'portal.zh.md 的 §2.3a「必须出现且恒为布尔」原语必须仍是中文（M-8）');
+    assert.ok(zhDoc.includes('### 2.3a `POST /api/auth/login/email-code`（issue #449：邮箱验证码第二步）'), 'portal.zh.md 的 §2.3a 标题必须仍是中文原语（M-8）');
+  }
+
+  // M-9：§2.3a 末尾的 SMTP 来源 / fail-open / 认证版本号 / §2.3b resend 已英文化 ⇒ 锚点换英文字面，中文原语挪进下面的镜像钉（条数只增不减）。
+  assert.ok(login.includes('an internal email relay and the passphrase is not high-value'), '§2.3a 的 SMTP 块必须留下「目标是内网 email relay、口令非高价值」的英文因果（M-9）');
+  assert.ok(login.includes('if it is later switched to a public SMTP, an encrypted column is added then'), '§2.3a 的 SMTP 块「若将来换成公网 SMTP 再上加密」条件句必须是英文且仍是条件句（M-9）');
+  assert.ok(login.includes('Never fail-closed to "nobody can log in"'), '§2.3a 的 fail-open 块必须留下「绝不 fail-closed 到所有人登不进」的英文原语（M-9：防 fail-open 被误写成 fail-closed）');
+  assert.ok(login.includes('#1082 → #1087 review rework'), '认证版本号块的 issue 链 #1082 → #1087 与 review rework 性质必须留在英文文档（M-9）');
+  assert.ok(login.includes('the 60s cooldown does not apply'), '§2.3b 必须留下「零码行 = 首次发信、不套 60s 冷却」的英文原语（M-9）');
+  assert.ok(login.includes('### 2.3b `POST /api/auth/login/email-code/resend` (issue #449'), '§2.3b 标题的英文括号与端点路径必须仍在（M-9 标题已英文化）');
+  {
+    const zhDoc = fs.readFileSync(path.join(HERE, '../../docs/api/portal.zh.md'), 'utf8');
+    assert.ok(zhDoc.includes('目标是内网 email relay'), 'portal.zh.md 的 SMTP 块「内网 email relay」原语必须仍是中文（M-9）');
+    assert.ok(zhDoc.includes('若将来换成公网 SMTP 再上加密列'), 'portal.zh.md 的 SMTP 块条件句必须仍是中文（M-9）');
+    assert.ok(zhDoc.includes('绝不 fail-closed 到「所有人登不进」'), 'portal.zh.md 的 fail-open 块原语必须仍是中文（M-9）');
+    assert.ok(zhDoc.includes('#1082 → #1087 返修'), 'portal.zh.md 的认证版本号块 issue 链与「返修」必须仍是中文（M-9）');
+    assert.ok(zhDoc.includes('不套 60s 冷却'), 'portal.zh.md 的 §2.3b「不套 60s 冷却」原语必须仍是中文（M-9）');
+  }
+
+  // M-10：§2.3c 自助重设口令已英文化 ⇒ 锚点换英文字面（两条否定 / 日期化用户决策 / 三条合取 / 三道闸 / 程序真发消息），中文原语挪进下面的镜像钉（条数只增不减）。
+  assert.ok(login.includes('needs neither the old passphrase nor a session'), '§2.3c 开头两条否定（不需要旧口令、也不需要会话）必须都在英文原语里（M-10 #1）');
+  assert.ok(login.includes('user decision 2026-12-12, accepted'), '§2.3c「没有邮箱的账号怎么办」的日期与「用户决策 / 接受」性质必须是英文且仍是该性质（M-10 #2）');
+  assert.ok(login.includes('cannot self-reset'), '§2.3c 无邮箱账号「无法自助重设」的后果必须留在英文原语里（M-10 #2）');
+  assert.ok(login.includes('all three must hold at the same time'), '§2.3c 防枚举「三条必须同时成立」的合取必须是英文原语（M-10 #3）');
+  assert.ok(login.includes('missing any one still leaves it probeable'), '§2.3c「缺一件就仍可探测」必须留在英文原语里，不许弱化成「通常能防住」（M-10 #3）');
+  assert.ok(login.includes('all of them are new gates'), '§2.3c 限流「全部是新闸」必须是英文原语（M-10 #4）');
+  assert.ok(login.includes('it does not reuse the login\'s `emailSendLimiter`'), '§2.3c「不复用登录的 emailSendLimiter」必须是英文原语（M-10 #4）');
+  assert.ok(login.includes('weld the quotas of two features together'), '§2.3c「复用等于把两个功能的配额焊在一起」的理由必须留在英文原语里（M-10 #4）');
+  assert.ok(login.includes('this is the password-reset code, not the login code'), '§2.3c 邮件正文「这是重设口令的验证码，不是登录验证码」的英文注解必须留在跨度外（M-10 #5）');
+  assert.ok(login.includes('portal/src/http.js:6003'), '§2.3c 401 程序真发中文消息必须带 file:line 锚 portal/src/http.js:6003（M-10 #5）');
+  assert.ok(login.includes('portal/src/mail-templates.js:28'), '§2.3c 邮件正文「不是登录验证码」程序真发必须带 file:line 锚 portal/src/mail-templates.js:28（M-10 #5）');
+  assert.match(login, /`401 password_reset_code_invalid`/, '§2.3c verify 错误表的 401 code 必须逐字在（M-10 #6）');
+  {
+    const zhDoc = fs.readFileSync(path.join(HERE, '../../docs/api/portal.zh.md'), 'utf8');
+    assert.ok(zhDoc.includes('不需要旧口令、也不需要会话'), 'portal.zh.md 的 §2.3c 两条否定原语必须仍是中文（M-10）');
+    assert.ok(zhDoc.includes('用户决策 2026-12-12，接受'), 'portal.zh.md 的 §2.3c 日期化用户决策原语必须仍是中文（M-10）');
+    assert.ok(zhDoc.includes('无法自助重设'), 'portal.zh.md 的 §2.3c「无法自助重设」原语必须仍是中文（M-10）');
+    assert.ok(zhDoc.includes('三条必须同时成立'), 'portal.zh.md 的 §2.3c 防枚举三条合取原语必须仍是中文（M-10）');
+    assert.ok(zhDoc.includes('缺一件就仍可探测'), 'portal.zh.md 的 §2.3c「缺一件就仍可探测」原语必须仍是中文（M-10）');
+    assert.ok(zhDoc.includes('三道闸，全部是新闸'), 'portal.zh.md 的 §2.3c「三道闸，全部是新闸」原语必须仍是中文（M-10）');
+    assert.ok(zhDoc.includes('焊在一起'), 'portal.zh.md 的 §2.3c「焊在一起」理由原语必须仍是中文（M-10）');
+    assert.ok(zhDoc.includes('不是登录验证码'), 'portal.zh.md 的 §2.3c 邮件「不是登录验证码」原语必须仍是中文（M-10）');
+    assert.ok(zhDoc.includes('验证码无效或已过期'), 'portal.zh.md 的 §2.3c 401 程序真发中文原语必须仍是中文（M-10）');
+  }
 
   // §2.6 /api/me 增列
   const me = section('### 2.6 `GET /api/me`', '### 2.6a ');
   assert.match(me, /"must_change_password"/);
-  assert.match(me, /`must_change_password`（#255/);
+  assert.match(me, /`must_change_password` \(#255, purely additive\)/, '§2.6 的字段行必须带英文的 (#255, purely additive)（M-11：旧的全角括号钉改指英文原语，中文钉在下面镜像里补）');
+  assert.match(me, /Whether the current session is \*\*restricted\*\*/, '§2.6 必须写明当前会话是否受限（英文原语，M-11）');
+  assert.match(me, /same source and same value as `password_change_required` in the §2\.2 login response/, '§2.6 与 §2.2 同源同值的互指不许改号（M-11）');
+  assert.match(me, /single data source for rebuilding the change-passphrase screen after an SPA refresh/, '§2.6「SPA 刷新后重建改密屏的唯一数据源」必须留在英文原语里（M-11）');
+  assert.match(me, /the frontend sees nothing but a wall of 403s/, '§2.6「挡住它，前端只看见一片 403」的后果必须留在英文原语里（M-11）');
+  assert.match(me, /one and the same constructor/, '§2.6 四条 user DTO 路径共用同一构造函数的约定必须留在英文原语里（M-11）');
+  assert.match(me, /\*\*do not re-fetch `\/api\/me`\*\*/, '§2.6「不重拉 /api/me」的原因必须留在英文原语里（M-11）');
+  assert.match(me, /\(\*\*session state\*\*, not user state\)/, '§2.6 must_change_password 是会话态、不属用户态的定性必须留在英文原语里（M-11）');
+  {
+    const zhDoc = fs.readFileSync(path.join(HERE, '../../docs/api/portal.zh.md'), 'utf8');
+    assert.ok(zhDoc.includes('`must_change_password`（#255，纯 additive）'), 'portal.zh.md 的 §2.6 全角括号标注必须仍是中文（M-11）');
+    assert.ok(zhDoc.includes('SPA 刷新后重建改密屏的唯一数据源'), 'portal.zh.md 的 §2.6「唯一数据源」原语必须仍是中文（M-11）');
+    assert.ok(zhDoc.includes('当前会话是否**受限**'), 'portal.zh.md 的 §2.6「受限」原语必须仍是中文（M-11）');
+    assert.ok(zhDoc.includes('不属用户态'), 'portal.zh.md 的 §2.6「不属用户态」原语必须仍是中文（M-11）');
+  }
+
+  // M-11：§2.4 登出与 §2.5 cookie 属性表已英文化 ⇒ 锚点/期望换成写下的英文原语，中文原语挪进镜像钉（条数只增不减）。
+  const logout = section('### 2.4 `POST /api/auth/logout`', '### 2.5 Session cookie attributes');
+  assert.match(logout, /\*\*the row is not deleted\*\*/, '§2.4「不删行」必须留在英文原语里，不许被写成删行（M-11）');
+  assert.match(logout, /`401 unauthorized`/, '§2.4 未登录调用的 `401 unauthorized` 必须逐字在（M-11）');
+  assert.match(logout, /`401 preview_session_invalid`/, '§2.4 登出后旧预览 cookie 打 forwardAuth 的 401 code 必须逐字在（M-11）');
+  assert.match(logout, /only `active` is revoked/, '§2.4「只撤 active」的限定必须留在英文原语里（M-11）');
+  assert.match(logout, /`used` is a historical fact/, '§2.4「used 是历史事实不动」必须留在英文原语里（M-11）');
+  assert.match(logout, /it does not implicate by `user_id`/, '§2.4 多设备按血缘命中、不按 user_id 连坐必须留在英文原语里（M-11）');
+  assert.match(logout, /\*\*not\*\* an absolute lifetime/, '§2.4 闲置上限不是绝对寿命必须留在英文原语里，不许弱化（M-11）');
+  assert.match(logout, /migration `0025`, no backfill/, '§2.4 发布窗口 0025 不回填必须留在英文原语里（M-11）');
+
+  const cookieAttrs = section('### 2.5 Session cookie attributes', '### 2.6 `GET /api/me`');
+  assert.ok(cookieAttrs.includes('| Name | `__Host-fde_session` |'), '§2.5 名称行必须保住「属性名列 + cookie 字面值」形状（M-11）');
+  assert.ok(cookieAttrs.includes('| `Domain` | **not set** (host-only) |'), '§2.5 Domain 不设（host-only）的取值必须留在英文原语里（M-11）');
+  assert.ok(cookieAttrs.includes('| `Path` | `/` |'), '§2.5 Path 取值必须逐字是 /（M-11）');
+  assert.ok(cookieAttrs.includes('| `HttpOnly` | yes |'), '§2.5 HttpOnly 取值必须是 yes（M-11）');
+  assert.ok(cookieAttrs.includes('| `Secure` | yes |'), '§2.5 Secure 取值必须是 yes（M-11）');
+  assert.ok(cookieAttrs.includes('| `SameSite` | `Lax` |'), '§2.5 SameSite 取值必须逐字是 Lax（M-11）');
+  assert.ok(cookieAttrs.includes('| `Max-Age` | 7 days, rolling refresh'), '§2.5 Max-Age 7 天滚动续签必须留在英文原语里（M-11）');
+  assert.match(cookieAttrs, /`Lax` is not this site's only cross-site defense line/, '§2.5「Lax 不是本站唯一的跨站防线」的注必须留在英文原语里（M-11）');
+  assert.match(cookieAttrs, /judge by the registrable domain/, '§2.5 注 2「SameSite 与 Sec-Fetch-Site 判的都是注册域」必须留在英文原语里（M-11）');
+  assert.match(cookieAttrs, /must not let it through directly because of `same-site`/, '§2.5 判据 b 不得因 same-site 直接放行必须留在英文原语里（M-11）');
+  assert.match(cookieAttrs, /the old `cookie\.sub` in the terms of is retired/, '§2.5 旧 cookie.sub 口径作废必须留在英文原语里（M-11）');
+  assert.match(cookieAttrs, /`fde_session_dev` \(drops the `__Host-` prefix\)/, '§2.5 dev-http 行必须保住去前缀名称与方向（M-11）');
+  assert.match(cookieAttrs, /forbidden from entering deployment configuration/, '§2.5 dev-http 仅限本机联调、禁止进部署配置必须留在英文原语里（M-11）');
+  {
+    const zhDoc = fs.readFileSync(path.join(HERE, '../../docs/api/portal.zh.md'), 'utf8');
+    assert.ok(zhDoc.includes('**不删行**'), 'portal.zh.md 的 §2.4「不删行」原语必须仍是中文（M-11）');
+    assert.ok(zhDoc.includes('不按 `user_id` 连坐'), 'portal.zh.md 的 §2.4「不按 user_id 连坐」原语必须仍是中文（M-11）');
+    assert.ok(zhDoc.includes('这是闲置上限**不是**绝对寿命'), 'portal.zh.md 的 §2.4 闲置上限原语必须仍是中文（M-11）');
+    assert.ok(zhDoc.includes('**不设**（host-only）'), 'portal.zh.md 的 §2.5 Domain 原语必须仍是中文（M-11）');
+    assert.ok(zhDoc.includes('不是本站唯一的跨站防线'), 'portal.zh.md 的 §2.5 跨站防线原语必须仍是中文（M-11）');
+    assert.ok(zhDoc.includes('判的都是注册域'), 'portal.zh.md 的 §2.5 注册域原语必须仍是中文（M-11）');
+    assert.ok(zhDoc.includes('旧 `cookie.sub` 口径作废'), 'portal.zh.md 的 §2.5 cookie.sub 作废原语必须仍是中文（M-11）');
+    assert.ok(zhDoc.includes('仅限本机联调、禁止进入部署配置'), 'portal.zh.md 的 §2.5 dev-http 限制原语必须仍是中文（M-11）');
+  }
+
+  // M-12a：§2.6b 语言偏好端点已英文化 ⇒ 锚点改钉英文原语（取值逐字、归一化链的两个箭头、cookie 优先级链、
+  // 「不在放行清单内」这条否定），中文原语挪进下面的镜像钉（只增不删）。
+  const localeSec = section('### 2.6b `PATCH /api/me/locale`', '### 2.6a `POST /api/me/password`');
+  assert.match(localeSec, /`PATCH \/api\/me\/locale`/, '§2.6b 的 method 与 path 必须原样');
+  assert.match(localeSec, /#828 P1/, '§2.6b 的 issue 号与 P1 标记必须原样');
+  assert.match(localeSec, /`'zh-CN'` \\\| `'en'` \\\| `null`/, '§2.6b 的三个取值必须逐字（含表内转义竖线）');
+  assert.match(localeSec, /account-level language preference/, '§2.6b 要写「账号级语言偏好」的英文原语');
+  assert.match(localeSec, /clear the account-level memory = follow the browser/, 'null = 清掉账号级记忆 = 跟随浏览器，方向不许反');
+  assert.match(localeSec, /`en-US`\/`en-GB`→`en`, `zh`\/`zh-Hans`\/`zh_CN`→`zh-CN`/, '写侧归一化映射的两条箭头方向不许反');
+  assert.match(localeSec, /No third "auto" sentinel/, '「不引入第三个自动哨兵」这条否定必须留在英文文档里');
+  assert.match(localeSec, /cookie → `Accept-Language` → `zh-CN`/, '浏览器读侧优先级链的顺序不许改（§0.1 读侧不变）');
+  assert.match(localeSec, /`\/api\/internal\/\*`, #853/, '内部通道是这一约定的例外，#853 要留着');
+  assert.match(localeSec, /\*\*not\*\* in §2\.11a's restricted-session allowlist/, '§2.6b 不在受限会话放行清单内（英文原语）');
+  assert.match(localeSec, /`db\.js#normalizeUserLocale`/, '写侧白名单归一的出处必须留在文档里');
+  {
+    const zhDoc = fs.readFileSync(path.join(HERE, '../../docs/api/portal.zh.md'), 'utf8');
+    assert.ok(zhDoc.includes('### 2.6b `PATCH /api/me/locale`（#828 P1：本人改账号级语言偏好）'), 'portal.zh.md 的 §2.6b 标题必须仍是中文原语（M-12a）');
+    assert.ok(zhDoc.includes('清掉账号级记忆 = 跟随浏览器'), 'portal.zh.md 的 null 语义原语必须仍是中文（M-12a）');
+    assert.ok(zhDoc.includes('不引入第三个「自动」哨兵'), 'portal.zh.md 的「不引入第三个自动哨兵」必须仍是中文（M-12a）');
+    assert.ok(zhDoc.includes('本端点**不在** §2.11a 受限会话放行清单内'), 'portal.zh.md 的「不在放行清单内」必须仍是中文（M-12a）');
+    assert.ok(zhDoc.includes('库是「跨设备的真相」'), 'portal.zh.md 的库/cookie 分工原语必须仍是中文（M-12a）');
+  }
 
   // §2.6a 自助改密端点：请求/响应/错误码/会话语义（http.js 的注释直接引用这一节，锚点必须在）
   const ep = section('### 2.6a `POST /api/me/password`', '### 2.7 `GET /api/forward-auth`');
   assert.match(ep, /current_password/);
+  // M-12b：§2.6a 的请求侧已英文化 ⇒ 锚点改钉英文原语（三个字段名逐字、可选性、两条错误分支的 HTTP+code、
+  // 「没带 ⇒ 行为一字不差」这条不回归承诺），中文原语挪进下面的镜像钉（只增不删）。
+  assert.match(ep, /self-service passphrase change/, '§2.6a 标题要留下「本人自助改密」的英文原语（M-12b）');
+  assert.match(ep, /the way out of the restricted session/, '§2.6a 是受限会话的出口，这条不许丢（M-12b）');
+  assert.match(ep, /does \*\*not require\*\* being in the restricted state first/, '不要求先处于受限状态（英文原语，M-12b）');
+  assert.match(ep, /\| `current_password` \| yes \|/, 'current_password 的必填要写出来（M-12b）');
+  assert.match(ep, /wrong ⇒ `401 invalid_credentials` \(no new code is invented/, '旧口令错的 HTTP+code 与「不新造码」理由逐字（M-12b）');
+  assert.match(ep, /non-compliant or identical to the current one ⇒ `400 validation_failed` \+ `details\.field='new_password'`/, '新口令不合规/与旧相同的 HTTP+code+details.field 逐字（M-12b）');
+  assert.match(ep, /`confirm_password` \(#255 wrap-up, purely additive\)/, 'confirm_password 的 #255 与 purely additive 标注要留着（M-12b）');
+  assert.match(ep, /\*\*no\*\* \| \*\*Client-side consistency check\*\*/, 'confirm_password 非必填 + 只做客户端一致性校验（英文原语，M-12b）');
+  assert.match(ep, /if it is sent it must equal `new_password`/, '带了就必须等于 new_password（英文原语，M-12b）');
+  assert.match(ep, /`400 validation_failed` \+ `details\.field='confirm_password'`/, 'confirm 不一致的 HTTP+code+details.field 逐字（M-12b）');
+  assert.match(ep, /not sent ⇒ the behavior is identical to before, word for word/, '没带 ⇒ 行为与以前一字不差的不回归承诺（M-12b）');
+  assert.match(ep, /frontend ①\/②/, '与前端 ①/② 的协调段要留着，符号不 ASCII 化（M-12b）');
+  assert.match(ep, /the normal path never sees this 400/, '正常路径看不到这个 400（英文原语，M-12b）');
+  assert.match(ep, /forcePasswordErrors\.ts/, '映射表与用例的出处要留在文档里（M-12b）');
+  {
+    const zhDoc = fs.readFileSync(path.join(HERE, '../../docs/api/portal.zh.md'), 'utf8');
+    assert.ok(zhDoc.includes('### 2.6a `POST /api/me/password`（#255：本人自助改密，受限会话的出口）'), 'portal.zh.md 的 §2.6a 标题必须仍是中文原语（M-12b）');
+    assert.ok(zhDoc.includes('受限会话（§2.11a）的唯一出口；但**不要求**先处于受限状态'), 'portal.zh.md 的「唯一出口/不要求先受限」必须仍是中文（M-12b）');
+    assert.ok(zhDoc.includes('管理员代设的那一枚'), 'portal.zh.md 的请求示例中文原语必须仍在（M-12b）');
+    assert.ok(zhDoc.includes('本人自己选的（可省）'), 'portal.zh.md 的 confirm_password 示例「可省」必须仍是中文（M-12b）');
+    assert.ok(zhDoc.includes('`confirm_password`（#255 收尾，纯 additive）'), 'portal.zh.md 的全角括号标注必须仍是中文（M-12b）');
+    assert.ok(zhDoc.includes('客户端一致性校验'), 'portal.zh.md 的「客户端一致性校验」必须仍是中文（M-12b）');
+    assert.ok(zhDoc.includes('带了就必须等于 `new_password`'), 'portal.zh.md 的「带了就必须等于」必须仍是中文（M-12b）');
+    assert.ok(zhDoc.includes('与前端 ①/② 的协调口径'), 'portal.zh.md 的「与前端 ①/② 的协调口径」必须仍是中文（M-12b）');
+  }
   assert.match(ep, /confirm_password/, '§2.6a 要把可选的 confirm_password 写清（服务端已校，契约不能接着漏）');
   assert.match(ep, /sessions_revoked/);
   assert.match(ep, /invalid_credentials/);
-  assert.match(ep, /保留当前会话/);
-  assert.match(ep, /全量吊销/);
+  // M-12c：§2.6a 的会话与副作用侧已英文化 ⇒ 两条旧中文钉（保留当前会话 / 全量吊销）改钉英文原语，
+  // 它们的中文原语现在由下面镜像块的同名钉覆盖（只增不删）。
+  assert.match(ep, /hard-coded `false`: finishing the change clears `users\.must_change_password` ⇒ the restricted gate is \*\*lifted on the spot\*\*/, '清 must_change_password 的时机与后果：改完即清、门当场解除（英文原语，M-12c）');
+  assert.match(ep, /\(no re-login needed\)/, '无需重新登录（英文原语，M-12c）');
+  assert.match(ep, /\*\*keeps the current session\*\* \(`id <> the current session` is hard-coded in the SQL\)/, '本人改密保留当前会话 + SQL 写死 id <> 当前会话（覆盖旧中文钉「保留当前会话」，M-12c）');
+  assert.match(ep, /revokes only the user's \*\*other\*\* active sessions/, '只吊销其它活跃会话（英文原语，M-12c）');
+  assert.match(ep, /\(admin, §12\)\| → `true` \| \*\*revokes everything\*\*/, '管理员重置置 true 且全量吊销（覆盖旧中文钉「全量吊销」，M-12c）');
+  assert.match(ep, /bump `auth_epoch` \(which also invalidates the unconsumed `login_pending`\)/, '必须 bump auth_epoch 并连带作废未消费的 login_pending（英文原语，M-12c）');
+  assert.match(ep, /refresh the current session row's `auth_epoch` to the new value/, '当前会话行跟着刷到新 epoch（英文原语，M-12c）');
+  assert.match(ep, /completes atomically \*\*in one transaction\*\* \(since #1087/, '五件事同事务原子完成，#1087 的来历要留着（英文原语，M-12c）');
+  assert.match(ep, /\*\*the current session is re-signed under the new epoch\*\*" \(the token does not change/, '当前会话随新 epoch 重签、token 不变（英文原语，M-12c）');
+  assert.match(ep, /the second gate, "the authentication version number" at the end of §2\.3a/, '互指 §2.3a「认证版本号」第二道闸的 § 号不许改（M-12c）');
+  assert.match(ep, /\| 401 \| `unauthorized` \| not logged in \/ the session is invalid \|/, '错误表 401 unauthorized 行逐字（M-12c）');
+  assert.match(ep, /\| 401 \| `invalid_credentials` \| `current_password` is wrong \(the same code as a login failure/, '错误表 401 invalid_credentials 行与同一个码的理由逐字（M-12c）');
+  assert.match(ep, /\| 400 \| `validation_failed` \| the new passphrase is missing \/ empty \/ over the upper limit, or \*\*identical to the current passphrase\*\*/, '错误表 400 行：上限、与旧相同两类场景逐字（M-12c）');
+  assert.match(ep, /when the old-passphrase check \*\*fails it is always `401`\*\*/, '顺序：旧口令校验失败一律 401（英文原语，M-12c）');
+  assert.match(ep, /the consistency check is reported only \*\*after\*\* the old-passphrase check has passed/, '一致性校验只在旧口令校验之后（方向不许反，M-12c）');
+  assert.match(ep, /\| 405 \| `method_not_allowed` \| not `POST`\. This endpoint is in §2\.11a's allowlist \*\*without a method restriction\*\*/, '405 行与「不限方法以免被门改写成 403」的理由（M-12c）');
+  assert.match(ep, /\| 429 \| `rate_limited` \| the current passphrase is guessed wrong repeatedly \(reuses the login rate limiter, key prefix `password:`, the `login:` namespace stays unpolluted/, '429 行、限流器复用与 key 前缀命名空间逐字（M-12c）');
+  assert.match(ep, /\| 503 \| `kdf_busy` \| the scrypt concurrency gate is full \(one request runs scrypt twice/, '503 行与「一次请求跑两次 scrypt」逐字（M-12c）');
+  assert.match(ep, /carries `Retry-After`/, '429/503 带 Retry-After（字段名不动，M-12c）');
+  assert.match(ep, /shape validation runs \*\*before\*\* the rate limiter and scrypt/, '形状校验在限流与 scrypt 之前（顺序不许反，M-12c）');
+  assert.match(ep, /\*\*no minimum length\*\*, this ticket does not introduce one/, '沿用 §2.9.4：无最小长度，本单不引入（M-12c）');
+  assert.match(ep, /audit_log\.action='user\.password_changed'/, '审计动作名逐字（M-12c）');
+  assert.match(ep, /`details` = `\{login, self_service: true, sessions_revoked\}`/, '审计 details 三个键逐字（M-12c）');
+  assert.match(ep, /\*\*the plaintext passphrase and the hash never enter the database\*\*/, '口令明文与哈希绝不入库（英文原语，M-12c）');
+  assert.match(ep, /the failure path does not write this row/, '失败路径不写审计（英文原语，M-12c）');
+  {
+    const zhDoc = fs.readFileSync(path.join(HERE, '../../docs/api/portal.zh.md'), 'utf8');
+    assert.ok(zhDoc.includes('受限门**当场解除**（无需重新登录）'), 'portal.zh.md 的「当场解除」必须仍是中文（M-12c）');
+    assert.ok(zhDoc.includes('**保留当前会话**（SQL 里写死 `id <> 当前会话`）'), 'portal.zh.md 的旧中文钉原语「保留当前会话」现在由这条镜像钉覆盖（M-12c）');
+    assert.ok(zhDoc.includes('**全量吊销**——管理员知道旧口令'), 'portal.zh.md 的旧中文钉原语「全量吊销」现在由这条镜像钉覆盖（M-12c）');
+    assert.ok(zhDoc.includes('连带作废未消费的 `login_pending`'), 'portal.zh.md 的「连带作废未消费」必须仍是中文（M-12c）');
+    assert.ok(zhDoc.includes('在**一个事务**里原子完成'), 'portal.zh.md 的「一个事务里原子完成」必须仍是中文（M-12c）');
+    assert.ok(zhDoc.includes('上表「保留当前会话、只吊销其它会话」'), 'portal.zh.md 的上表回指原语必须仍是中文（M-12c）');
+    assert.ok(zhDoc.includes('旧口令校验**失败时一律 `401`**'), 'portal.zh.md 的顺序原语必须仍是中文（M-12c）');
+    assert.ok(zhDoc.includes('**口令明文与哈希绝不入库**'), 'portal.zh.md 的「绝不入库」必须仍是中文（M-12c）');
+    assert.ok(zhDoc.includes('审计恰一条'), 'portal.zh.md 的「审计恰一条」必须仍是中文（M-12c）');
+    assert.ok(zhDoc.includes('scrypt 并发闸满'), 'portal.zh.md 的 503 原语必须仍是中文（M-12c）');
+  }
 
-  // §2.7 forward-auth 不受门管辖的理由必须留在它自己那一节
+  // §2.7 forward-auth 不受门管辖的理由必须留在它自己那一节（M-13 起本节已英文化：改钉英文原语，中文镜像另钉）
   const fa = section('### 2.7 `GET /api/forward-auth`', '### 2.8 ');
-  assert.match(fa, /不受 #255 受限会话门管辖/);
-  assert.match(fa, /整片预览挂/);
+  assert.match(fa, /not a browser API/); // 抬头性质句：Traefik 回调，非浏览器 API
+  assert.match(fa, /Not governed by the #255 restricted-session gate/);
+  assert.match(fa, /the whole preview area goes down/);
+  assert.match(fa, /does not query `login_sessions`/);
+  // 信任边界：客户端自报头必须被 Traefik 覆盖、不得信任；X-Forwarded-Host 以真实 Host 覆盖
+  assert.match(fa, /client self-reported values must not be trusted/);
+  assert.match(fa, /Traefik overrides it with the real `Host`/);
+  // 放行/拒绝：放行带 X-Auth-User，拒绝状态码 401/403 不互换；fail-closed 具体表现 = Traefik 侧 deny-all
+  assert.match(fa, /`X-Auth-User: <fde_name>`/);
+  assert.match(fa, /`401` \| ticket invalid/);
+  assert.match(fa, /`403` \| no credential \(`preview_ticket_required`\)/);
+  assert.match(fa, /deny-all on the Traefik side/);
+  assert.match(fa, /reject by default, never allow through/);
+  // 中文镜像（portal.zh.md §2.7 原语仍在，承接被换下的旧中文钉 不受 #255…/整片预览挂 → 现由 zhFa 覆盖）
+  {
+    const zhDoc = fs.readFileSync(path.join(HERE, '../../docs/api/portal.zh.md'), 'utf8');
+    const zhFaStart = zhDoc.indexOf('### 2.7 `GET /api/forward-auth`');
+    const zhFa = zhDoc.slice(zhFaStart, zhDoc.indexOf('### 2.8 ', zhFaStart));
+    assert.match(zhFa, /不受 #255 受限会话门管辖/);
+    assert.match(zhFa, /整片预览挂/);
+    assert.match(zhFa, /不查 `login_sessions`/);
+    assert.match(zhFa, /不得信任客户端自报/);
+    assert.match(zhFa, /默认拒绝，绝不放行/);
+  }
 
   // §2.11a：门本体 + 放行清单**逐条**对齐代码常量（少写一条就是文档漂移）
-  const gate = section('### 2.11a 受限会话门', '## 3. 项目（Projects）');
+  // （M-16c/d/e 起本节已英文化 ⇒ 锚点换成英文抬头，被换下的中文原语全部挪进下面的镜像块，断言条数只增不减）
+  const gate = section('### 2.11a The restricted-session gate', '## 3. Projects');
   assert.match(gate, /403/);
   assert.match(gate, /RESTRICTED_SESSION_ALLOWLIST/);
   for (const entry of RESTRICTED_SESSION_ALLOWLIST) {
     const shown = entry.prefix ? `${entry.path}*` : entry.path;
     assert.ok(gate.includes(shown), `§2.11a 的清单表少了 ${entry.method} ${shown}`);
   }
-  assert.match(gate, /新旧两条都覆盖/, '新旧登录路径的 307 顺序契约要写进文档');
-  assert.match(gate, /不写审计/, '「门不写审计」是刻意决定，理由要在文档里');
+  // M-16f：原中文钉「新旧两条都覆盖」「不写审计」改钉英文里真正写的原语（镜像侧另钉中文，见下方 zhGate 块）。
+  assert.match(gate, /both the old entry and the new one are covered/, '新旧登录路径的 307 顺序契约要写进英文文档（M-16f 改钉英文原语）');
+  assert.match(gate, /No audit row is written/, '「门不写审计」是刻意决定，理由要在英文文档里（M-16f 改钉英文原语）');
+  // M-16f 新增：本节的安全面原语一条都不许在翻译中消失（只增不减）。
+  assert.match(gate, /`users\.must_change_password = true` ⇒ that session is \*\*restricted\*\*/, '进受限态的条件要留在英文文档里（M-16f）');
+  assert.match(gate, /it does not change the identity, does not revoke the session and does not affect the preview/, '受限只改可达面、不吊销会话、不影响预览要留在英文文档里（M-16f）');
+  assert.match(gate, /right after the #234 CSRF gate and before dispatching to any handler/, '本门挂在 #234 之后、handler 之前要留在英文文档里（M-16f）');
+  assert.match(gate, /\*\*The two gates do not share an exemption table\*\*/, '两道门不共用豁免表要留在英文文档里（M-16f）');
+  assert.match(gate, /the \*\*only way out\*\* of the restricted state \(§2\.6a\)/, '出口只有 §2.6a 一条要留在英文文档里（M-16f）');
+  assert.match(gate, /`details = \{action:"change_password", endpoint:"POST \/api\/me\/password"\}`/, '清单之外的 403 的 details 字面量要逐字留在英文文档里（M-16f）');
+  assert.match(gate, /so it \*\*does not\*\* turn any existing 401 into a 403/, '本门不把既有 401 改成 403 这条否定要留在英文文档里（M-16f）');
+  assert.match(gate, /is an \*\*exact match\*\* rather than a prefix/, '`/api/me` 精确匹配而非前缀要留在英文文档里（M-16f）');
+  assert.match(gate, /\*\*`admin` is blocked too\*\*/, 'admin 也被挡这条边界要留在英文文档里（M-16f）');
+  assert.match(gate, /the whole chain still does \*\*one\*\* `login_sessions` lookup per request, not two/, '每请求只查一次 login_sessions 的成本口径要留在英文文档里（M-16f）');
+  assert.match(gate, /`每请求恰查一次 login_sessions`/, '程序真发的用例名原语必须逐字留在英文文档里（M-16f）');
+  assert.match(gate, /Traefik treats it only as an authentication failure/, 'forward-auth 被挡会让整片预览平面一起挂的雷要留在英文文档里（M-16f）');
+  assert.match(gate, /the only way out inside this ticket is a `curl`\/API call\*\*/, '本单不含前端时唯一出口是 curl/API 要留在英文文档里（M-16f）');
+  {
+    // 中文镜像（portal.zh.md §2.11a 的中文原语仍在：被换下的中文钉只能落在镜像侧）。
+    const zhDoc = fs.readFileSync(path.join(HERE, '../../docs/api/portal.zh.md'), 'utf8');
+    const zhGateStart = zhDoc.indexOf('### 2.11a 受限会话门');
+    assert.notEqual(zhGateStart, -1, 'portal.zh.md 的 §2.11a 中文抬头必须还在（被换下的中文原语只能落在镜像侧）');
+    const zhGate = zhDoc.slice(zhGateStart, zhDoc.indexOf('### 2.12 ', zhGateStart));
+    assert.match(zhGate, /新旧两条都覆盖/, 'portal.zh.md 的「新旧两条都覆盖」必须仍是中文（M-16f）');
+    assert.match(zhGate, /不写审计/, 'portal.zh.md 的「不写审计」必须仍是中文（M-16f）');
+    assert.match(zhGate, /唯一出口/, 'portal.zh.md 的「唯一出口」必须仍是中文（M-16f）');
+    assert.match(zhGate, /精确匹配/, 'portal.zh.md 的「精确匹配」必须仍是中文（M-16f）');
+    assert.match(zhGate, /本单最大的雷/, 'portal.zh.md 的「本单最大的雷」必须仍是中文（M-16f）');
+    assert.match(zhGate, /\*\*不会\*\*把任何既有 401 变成 403/, 'portal.zh.md 的「不把既有 401 变成 403」必须仍是中文（M-16f）');
+    assert.match(zhGate, /每请求恰查一次 login_sessions/, 'portal.zh.md 的用例名原语必须仍是中文（M-16f）');
+  }
+
+  {
+    // M-20：§3 抬头英文化后，被换下的中文锚 `## 3. 项目（Projects）` 只能落在镜像侧（断言只增不减）。
+    const zhDoc = fs.readFileSync(path.join(HERE, '../../docs/api/portal.zh.md'), 'utf8');
+    assert.ok(zhDoc.includes('## 3. 项目（Projects）'), 'portal.zh.md 的 §3 中文抬头必须仍是中文（M-20 §3 英文化后，被换下的中文锚只能在镜像侧）');
+  }
+
+  // §2.12 `GET /api/site`：公开、零秘密、按面下发（M-17 起本节已英文化：改钉英文原语，中文镜像另钉）。
+  const site = section('### 2.12 `GET /api/site`', '### 2.13 ');
+  assert.match(site, /\*\*delivered per face\*\*/, '§2.12 抬头的「按面下发」必须逐个译出、不许并掉（M-17）');
+  assert.match(site, /\*\*public, zero secrets, the two faces never expose each other\*\*/, '§2.12 抬头的公开 / 零秘密 / 两面互不暴露三个定性要逐条在英文抬头里（M-17）');
+  assert.match(site, /\*\*public\*\*: it answers `200` even with no session cookie/, '公开 = 无会话也 200，不许写成需要登录（M-17）');
+  assert.match(site, /it is also in the #255 restricted-session gate's allow-through list \(§2\.11a\)/, '§2.12 ↔ §2.11a 的互指与「公开端点不该被门挡」的理由不许改（M-17）');
+  assert.match(site, /\*\*zero secrets \+ strict isolation\*\*/, '零秘密 + 严格隔离要留在英文文档里（M-17）');
+  assert.match(site, /\*\*The two faces never expose each other's address\*\*/, '两面互不暴露对方地址要留在英文文档里（M-17）');
+  assert.match(site, /the user face's key set is exactly `\['userBaseUrl'\]` and the admin face's is exactly `\['adminBaseUrl'\]`/, '每面恰一键的键集合要逐字留在英文文档里（M-17）');
+  assert.match(site, /is \*\*by design\*\*, not degradation/, '用户面拿不到管理台地址是设计、不是降级（方向不许反）（M-17）');
+  assert.match(site, /does not hand back version numbers, images, a host list, `ADMIN_IP_ALLOWLIST`/, '零秘密的具体清单不许扩大成「不返回任何信息」（M-17）');
+  assert.match(site, /`config\.portalPublicBaseUrl`, i\.e\. what `resolvePublicBaseUrl\(\)` produces/, 'userBaseUrl 的取值来源要逐字留在英文文档里（M-17）');
+  assert.match(site, /`ERIX_STATION_BASE_URL`/, 'userBaseUrl 与喂给 agentd 的 env 同源这条要留（M-17）');
+  assert.match(site, /`config\.adminPublicBaseUrl` \(A1's `resolveAdminPublicBaseUrl`/, 'adminBaseUrl 的取值来源要逐字留在英文文档里（M-17）');
+  assert.match(site, /\*\*only delivered on the user face\*\*/, 'userBaseUrl 只在用户面下发要留（M-17）');
+  assert.match(site, /\*\*only delivered on the admin face\*\*/, 'adminBaseUrl 只在管理台面下发要留（M-17）');
+  assert.match(site, /non-`GET` ⇒ `405 method_not_allowed`/, '非 GET ⇒ 405 的口径要留（M-17）');
+  assert.match(site, /\*\*no new error code\*\*/, '不新增错误码这条要留（M-17）');
+  assert.match(site, /`请求方法不被允许` at portal\/src\/http\.js:135/, '程序真发的 405 中文原文 + file:line 锚要留在英文文档里（M-17）');
+  assert.match(site, /\*\*fail-open, no reroute, no redirect\*\*/, '客户端拿不到时 fail-open、不改道不跳转要留（M-17）');
+  assert.match(site, /\*\*accepts only positive evidence\*\*/, '用户面只认正面证据要留（M-17）');
+  assert.match(site, /\*\*the default must still be `zh-CN`\*\*/, '缺省必须还是 zh-CN 的既有契约要留（M-17）');
+  assert.match(site, /`分派失败：未知的模板类型`/, '程序真发的界面中文原语必须按代码发出的标点逐字留在英文文档里（M-17；评审 cp-2612131916-z9bm9r 抓到英文侧把全角冒号写成 ASCII，那样 grep 不回字面串）');
+  {
+    // 把这条钉从「文本相等」升级成「与代码发出值相等」：直接读 i18n 里的 dispatchUnknownKind。
+    const locale = fs.readFileSync(path.join(HERE, '../../portal/frontend/src/i18n/locales/zh-CN.ts'), 'utf8');
+    const emitted = locale.match(/dispatchUnknownKind:\s*'([^']+)'/);
+    assert.ok(emitted, 'zh-CN.ts 里必须有 dispatchUnknownKind 的中文值（这条钉的前提）');
+    assert.ok(site.includes('`' + emitted[1] + '`'), '英文文档引用的这条界面中文必须与代码发出的字面串逐字相同（含全角标点）');
+  }
+  assert.match(site, /`服务器内部错误`, the literal at portal\/src\/http\.js:1258/, '程序真发的兜底中文原文 + file:line 锚要留在英文文档里（M-17）');
+  assert.match(site, /Dispatch failed: unknown template kind\./, '程序真发的 en 界面串要逐字留在英文文档里（M-17）');
+  assert.match(site, /\*\*never cuts in on the browser path\*\*/, '账号值绝不在浏览器路径插队（#828 P2b 不许被 #845 回退）要留（M-17）');
+  assert.match(site, /\*\*does not look at request headers\*\*/, '内部通道不看请求头、取属主 users.locale（#845）要留（M-17）');
+  {
+    // 中文镜像（portal.zh.md §2.12 的中文原语仍在：被换下的中文钉只能落在镜像侧）。
+    const zhDoc = fs.readFileSync(path.join(HERE, '../../docs/api/portal.zh.md'), 'utf8');
+    const zhSiteStart = zhDoc.indexOf('### 2.12 ');
+    assert.notEqual(zhSiteStart, -1, 'portal.zh.md 的 §2.12 中文抬头必须还在（被换下的中文原语只能落在镜像侧）');
+    const zhSite = zhDoc.slice(zhSiteStart, zhDoc.indexOf('### 2.13 ', zhSiteStart));
+    assert.match(zhSite, /\*\*按面下发\*\*/, 'portal.zh.md 的「按面下发」必须仍是中文（M-17）');
+    assert.match(zhSite, /\*\*公开、零秘密、两面互不暴露\*\*/, 'portal.zh.md 的三个定性必须仍是中文（M-17）');
+    assert.match(zhSite, /无 session cookie 也 `200`/, 'portal.zh.md 的「无 cookie 也 200」必须仍是中文（M-17）');
+    assert.match(zhSite, /\*\*不新增错误码\*\*/, 'portal.zh.md 的「不新增错误码」必须仍是中文（M-17）');
+    assert.match(zhSite, /只在用户面下发/, 'portal.zh.md 的「只在用户面下发」必须仍是中文（M-17）');
+    assert.match(zhSite, /只在管理台面下发/, 'portal.zh.md 的「只在管理台面下发」必须仍是中文（M-17）');
+    assert.match(zhSite, /缺省必须还是/, 'portal.zh.md 的「缺省必须还是 zh-CN」必须仍是中文（M-17）');
+    assert.match(zhSite, /绝不在浏览器路径上插队/, 'portal.zh.md 的「绝不在浏览器路径上插队」必须仍是中文（M-17）');
+    assert.match(zhSite, /「服务器内部错误」/, 'portal.zh.md 的兜底中文原文必须仍是中文（M-17）');
+    assert.match(zhSite, /「分派失败：未知的模板类型」/, 'portal.zh.md 的界面中文原语必须仍是中文（M-17）');
+  }
 
   // §2.9.4 策略表：从「规格愿望」改成「已实现口径」，并保住 bootstrap 不对称这条决策
-  const policy = section('#### 2.9.4 密码 / TOTP 策略', '### 2.10 授权矩阵（P1）');
-  assert.match(policy, /首登强制改密（#255/);
+  // （M-15c 起本节已英文化：改钉英文原语，中文镜像另钉）
+  const policy = section('#### 2.9.4 Password / TOTP policy', '### 2.10 The authorization matrix (P1)');
+  assert.match(policy, /Forced password change on first login \(#255/);
   assert.match(policy, /0021/);
-  assert.match(policy, /bootstrap-admin` 故意不置/);
+  assert.match(policy, /bootstrap-admin` deliberately does not set it/);
+  // 只有两条代设路径会置 true（新建 + 同名 disabled 重新激活两条分支都置），存量行吃 DEFAULT false ⇒ 升级不锁死
+  assert.match(policy, /\*\*both branches set it\*\*: creating new and reactivating a disabled row of the same login/);
+  assert.match(policy, /Existing rows are not backfilled \(they take `DEFAULT false`\)/);
+  {
+    const zhDoc = fs.readFileSync(path.join(HERE, '../../docs/api/portal.zh.md'), 'utf8');
+    const zhPolicyStart = zhDoc.indexOf('#### 2.9.4 密码 / TOTP 策略');
+    assert.notEqual(zhPolicyStart, -1, 'portal.zh.md 的 §2.9.4 中文抬头必须还在（被换下的中文原语只能落在镜像侧）');
+    const zhPolicy = zhDoc.slice(zhPolicyStart, zhDoc.indexOf('### 2.10 授权矩阵（P1）', zhPolicyStart));
+    assert.match(zhPolicy, /首登强制改密（#255/);
+    assert.match(zhPolicy, /0021/);
+    assert.match(zhPolicy, /bootstrap-admin` 故意不置/);
+  }
 });
 
 // ---------------------------------------------------------------------------
