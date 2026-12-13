@@ -42,8 +42,11 @@ const PAIR_WHITELIST = [
   'docs/assets/admin-console/README.md',
   'docs/design/event-platform/README.md',
   'deploy/migrations/README.md',
+  'docs/api/portal.md',
   'docs/design/mcp-integration.md',
   'docs/design/coach.md',
+  'docs/design/event-platform/01-decision-and-feasibility.md',
+  'docs/design/event-platform/02-event-model-and-verdict.md',
   'docs/design/event-platform/03-macro-model-and-catalog.md',
 ];
 

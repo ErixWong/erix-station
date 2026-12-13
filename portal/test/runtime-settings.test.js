@@ -2424,19 +2424,33 @@ test('RS-30 文档契约在场：§4.21 那一小节 + env 那一行 + 它点名
   // ⚠ check:doc-lang-pairs 只证「两份成对且顶部互指」，不证正文对齐；正文对齐靠下面这两条字面锁 + 人读。
   const envZhDoc = fs.readFileSync(new URL('../../docs/env.zh.md', import.meta.url), 'utf8');
   const offFile = fs.readFileSync(new URL('./offboarding.test.js', import.meta.url), 'utf8');
+  // 261213-01：docs/api/portal.md 已转英文权威、逐字中文镜像在 docs/api/portal.zh.md。
+  // 上面那段切片的主钉改钉英文正文，这里**另加**一条中文镜像钉（断言只增不减）。
+  const apiZhDoc = fs.readFileSync(new URL('../../docs/api/portal.zh.md', import.meta.url), 'utf8');
+  const sectionZh = apiZhDoc.slice(
+    apiZhDoc.indexOf('的语义：关掉的是「清理动作」'),
+    apiZhDoc.indexOf('#### 与 §4.15 / §4.19 的关系'),
+  );
+  assert.ok(sectionZh.length > 200, '§4.21 中文镜像那一小节被删了或改标题了（镜像侧切片是空的）');
+  assert.match(sectionZh, /A 方向/, '中文镜像的 A 方向必须在');
+  assert.match(sectionZh, /B 方向/, '中文镜像的 B 方向必须在');
+  assert.match(sectionZh, /不重新等 N 天|不重新等 7 天/, '中文镜像那句「不重新等」必须在');
+  assert.match(sectionZh, /刻意不对称/, '中文镜像的「刻意不对称」必须在');
 
   // ① §4.21 里那一小节在，且两个方向都写到了（只写一个方向 = 契约还是半个）。
   const section = apiDoc.slice(
-    apiDoc.indexOf('的语义：关掉的是「清理动作」'),
-    apiDoc.indexOf('#### 与 §4.15 / §4.19 的关系'),
+    apiDoc.indexOf('The semantics of `workspace.retention_days = 0`'),
+    apiDoc.indexOf('#### The relationship to §4.15 / §4.19'),
   );
   assert.ok(section.length > 200, '§4.21 里那一小节被删了或挪走了（切片切出来是空的）');
-  assert.match(section, /A 方向/, 'A 方向（0 期间完成离职 ⇒ 不补期限）必须在契约里');
-  assert.match(section, /B 方向/, 'B 方向（已过期 ⇒ 改回正数下一拍兑现）必须在契约里');
-  assert.match(section, /不重新等 N 天|不重新等 7 天/, 'B 方向那句「不重新等」是不许被改形的口径');
-  assert.match(section, /刻意不对称/, '不对称是刻意的 —— 这句没了，下一个人就会「顺手补齐」另一半');
+  assert.match(section, /Direction A/, 'A 方向（0 期间完成离职 ⇒ 不补期限）必须在契约里');
+  assert.match(section, /Direction B/, 'B 方向（已过期 ⇒ 改回正数下一拍兑现）必须在契约里');
+  assert.match(section, /without waiting N days again|waiting 7 days again/, 'B 方向那句「不重新等」是不许被改形的口径');
+  assert.match(section, /deliberately asymmetric/, '不对称是刻意的 —— 这句没了，下一个人就会「顺手补齐」另一半');
   assert.match(section, /#677 P3⑤[\s\S]*#677 P3⑥/, '契约必须点名判据（否则它是条无法执行的口头口径）');
 
+  assert.ok(/turning cleanup off is not cancelling already-scheduled deletions/i.test(section),
+    '§4.21 英文正文那一节必须给出同一件事的英文口径（与 registry hint / env 行同源）');
   // ② 契约点名的那三条判据真的存在（红法：改名/删掉判据 ⇒ 这里红，而不是文档空指）。
   for (const name of ['#677 P3⑤', '#677 P3⑥', '#677 P3⑦']) {
     assert.ok(offFile.includes(name), `契约点名的判据在 offboarding.test.js 里找不到：${name}`);
@@ -2451,7 +2465,7 @@ test('RS-30 文档契约在场：§4.21 那一小节 + env 那一行 + 它点名
   assert.match(envDoc, /§4\.21/, 'env 那一行要给出契约的落点（否则它只是第二份没有出处的口径）');
   assert.ok(
     WORKSPACE_RETENTION_HINT.includes('不会取消已排定的删除')
-      && envZhDoc.includes('取消已排定的删除') && section.includes('取消已排定的删除'),
+      && envZhDoc.includes('取消已排定的删除') && sectionZh.includes('取消已排定的删除'),
     'hint / env 镜像行 / §4.21 三处必须说同一件事（关键词漂开 = 有人在偷偷改其中一处的口径）',
   );
 });
@@ -3346,7 +3360,7 @@ test('RS-47 真库那一腿（第四格）：写 8 ⇒ 热读 8、不等 5 秒�
 test('RS-48 §4.21 的旋钮表与 registry 键集合逐格一致（表头列数也一致；M-1 删行 ⇒ 这一格红）',
   () => {
     const apiDoc = fs.readFileSync(new URL('../../docs/api/portal.md', import.meta.url), 'utf8');
-    const start = apiDoc.indexOf('### 4.21 管理台运行时设置');
+    const start = apiDoc.indexOf('### 4.21 Admin console runtime settings');
     assert.ok(start >= 0, '§4.21 那一节被删了或改标题了（判据切不到片）');
     const end = apiDoc.indexOf('#### `GET /api/admin/runtime-settings`', start);
     assert.ok(end > start, '§4.21 的 GET 小节标题被改名 ⇒ 切片切到整篇文档');
@@ -3388,7 +3402,7 @@ test('RS-48 §4.21 的旋钮表与 registry 键集合逐格一致（表头列数
     const atRow = dataRows.find((c) => c[0].replace(/`/g, '') === AUTO_TITLE_MIN_NEW_KEY);
     const atText = atRow.join(' ');
     assert.match(atText, /1\.\.100/, '第四格那一行必须写出值域 `1..100`（与 RS-40 钉的同一区间）');
-    assert.match(atText, /默认 `?3`?/, '第四格那一行必须写出默认 3（三处同源）');
+    assert.match(atText, /default `?3`?/, '第四格那一行必须写出默认 3（三处同源）');
     assert.match(atText, /evaluateAutoTitle/, '第四格那一行必须写出生效点（谁在什么时候读它）');
   });
 
@@ -3761,7 +3775,7 @@ test('RS-56 真库那一腿（第五格）：写 7200 ⇒ 热读 7200、不等 5
 
 test('RS-57 §4.21 第五格那一行多钉一层：值域 / 默认 / 生效点都写出来', () => {
   const apiDoc = fs.readFileSync(new URL('../../docs/api/portal.md', import.meta.url), 'utf8');
-  const start = apiDoc.indexOf('### 4.21 管理台运行时设置');
+  const start = apiDoc.indexOf('### 4.21 Admin console runtime settings');
   assert.ok(start >= 0, '§4.21 那一节被删了或改标题了（判据切不到片）');
   const sliceEnd = apiDoc.indexOf('#### `GET /api/admin/runtime-settings`', start);
   const region = apiDoc.slice(start, sliceEnd);
@@ -3771,7 +3785,7 @@ test('RS-57 §4.21 第五格那一行多钉一层：值域 / 默认 / 生效点�
   assert.ok(row, '§4.21 的旋钮表里没有 preview.session_ttl_seconds 那一行');
   const text = row.join(' ');
   assert.match(text, /60\.\.86400/, '第五格那一行必须写出值域 `60..86400`（与 RS-49 同一区间）');
-  assert.match(text, /默认 `?900`?/, '第五格那一行必须写出默认 900（三处同源）');
+  assert.match(text, /default `?900`?/, '第五格那一行必须写出默认 900（三处同源）');
   assert.match(text, /handleForwardAuth|Set-Cookie|preview\.js/,
     '第五格那一行必须写出生效点（谁在什么时候读它）');
 });
@@ -4012,7 +4026,7 @@ test('RS-52 三格都登记了写路径失效（HOT_READ_INVALIDATORS 少一行 
 test('RS-53 §4.21 的三行必须写出默认 / 值域 / 生效点（本批的文档契约，删行或含糊其辞 ⇒ 红）',
   () => {
     const apiDoc = fs.readFileSync(new URL('../../docs/api/portal.md', import.meta.url), 'utf8');
-    const start = apiDoc.indexOf('### 4.21 管理台运行时设置');
+    const start = apiDoc.indexOf('### 4.21 Admin console runtime settings');
     const end = apiDoc.indexOf('#### `GET /api/admin/runtime-settings`', start);
     assert.ok(start >= 0 && end > start, '§4.21 切片切不到（标题被改了？）');
     const rows = apiDoc.slice(start, end).split('\n').filter((l) => l.startsWith('|'));
@@ -4025,17 +4039,17 @@ test('RS-53 §4.21 的三行必须写出默认 / 值域 / 生效点（本批的�
     };
     const onb = rowOf(ONBOARDING_IDLE_BACKOFF_MS_KEY);
     assert.match(onb, /1\.\.60000/, '开户那行必须写值域 1..60000（与 RS-49 同一区间）');
-    assert.match(onb, /默认 `?30000`?/, '开户那行必须写默认 30000');
-    assert.match(onb, /每一拍|每一 拍/, '开户那行必须写生效点：每一拍决定 sleep 之前现读');
+    assert.match(onb, /default `?30000`?/, '开户那行必须写默认 30000');
+    assert.match(onb, /every tick/, '开户那行必须写生效点：每一拍决定 sleep 之前现读');
     const off = rowOf(OFFBOARDING_IDLE_BACKOFF_MS_KEY);
     assert.match(off, /1\.\.60000/);
-    assert.match(off, /默认 `?30000`?/);
-    assert.match(off, /每一拍/);
+    assert.match(off, /default `?30000`?/);
+    assert.match(off, /every tick/);
     const prov = rowOf(PROVISIONER_IDLE_BACKOFF_MS_KEY);
     assert.match(prov, /1\.\.15000/, '对账那行必须写 1..15000（上界是业务上限，不是 60000）');
-    assert.match(prov, /默认 `?15000`?/);
-    assert.match(prov, /业务上限|业务承诺/, '对账那行必须说明上界是业务上限（不是算术溢出）');
-    assert.match(prov, /每一拍/);
+    assert.match(prov, /default `?15000`?/);
+    assert.match(prov, /business ceiling|business promise/, '对账那行必须说明上界是业务上限（不是算术溢出）');
+    assert.match(prov, /every tick/);
   });
 
 // ---------------------------------------------------------------------------
@@ -4149,7 +4163,7 @@ test('RS-61 Tier 2A 四格都登记了写路径失效（少一行 ⇒ 这一格�
 
 test('RS-62 Tier 2A §4.21 四行必须写出 envVar / 默认 / 值域 / 生效点', () => {
   const apiDoc = fs.readFileSync(new URL('../../docs/api/portal.md', import.meta.url), 'utf8');
-  const start = apiDoc.indexOf('### 4.21 管理台运行时设置');
+  const start = apiDoc.indexOf('### 4.21 Admin console runtime settings');
   const end = apiDoc.indexOf('#### `GET /api/admin/runtime-settings`', start);
   const rows = apiDoc.slice(start, end).split('\n').filter((l) => l.startsWith('|')).slice(2);
   for (const k of AUTH_KNOBS) {
@@ -4157,9 +4171,9 @@ test('RS-62 Tier 2A §4.21 四行必须写出 envVar / 默认 / 值域 / 生效�
     assert.ok(row, `§4.21 缺 ${k.key} 那一行`);
     assert.ok(row.includes(k.env), `${k.key} 行必须写 envVar`);
     assert.ok(row.includes('`hot`'), `${k.key} 行必须写 applyMode=hot`);
-    assert.ok(new RegExp('默认 `?' + k.def + '`?').test(row), `${k.key} 行必须写默认`);
+    assert.ok(new RegExp('default `?' + k.def + '`?').test(row), `${k.key} 行必须写默认`);
     assert.ok(new RegExp(k.min + '\\.\\.\\.?' + k.max).test(row), `${k.key} 行必须写值域`);
-    assert.ok(/现读/.test(row), `${k.key} 行必须写生效点（现读）`);
+    assert.ok(/read live/.test(row), `${k.key} 行必须写生效点（现读）`);
   }
 });
 
@@ -4488,7 +4502,7 @@ test('RS-73 管理台 DTO：delegate 三格都在、applyMode 是 restart、hint
 
 test('RS-74 §4.21 的 delegate 三行必须写出 envVar / 默认 / 值域 / restart / 只影响新建容器', () => {
   const apiDoc = fs.readFileSync(new URL('../../docs/api/portal.md', import.meta.url), 'utf8');
-  const start = apiDoc.indexOf('### 4.21 管理台运行时设置');
+  const start = apiDoc.indexOf('### 4.21 Admin console runtime settings');
   const end = apiDoc.indexOf('#### `GET /api/admin/runtime-settings`', start);
   assert.ok(start >= 0 && end > start, '§4.21 切片切不到（标题被改了？）');
   const rows = apiDoc.slice(start, end).split('\n').filter((l) => l.startsWith('|')).slice(2);
@@ -4498,9 +4512,9 @@ test('RS-74 §4.21 的 delegate 三行必须写出 envVar / 默认 / 值域 / re
     assert.ok(row.includes(k.env), `${k.key} 那一行必须写 envVar（env 兜底位的名）`);
     assert.ok(row.includes('`restart`'), `${k.key} 那一行必须写 applyMode=restart`);
     assert.ok(!/\bhot\b/.test(row), `${k.key} 那一行不许出现 hot（会被读成「保存即生效」）`);
-    assert.ok(new RegExp('默认 `?' + k.def + '`?').test(row), `${k.key} 那一行必须写默认 ${k.def}`);
+    assert.ok(new RegExp('default `?' + k.def + '`?').test(row), `${k.key} 那一行必须写默认 ${k.def}`);
     assert.ok(row.includes(`${k.min}..${k.max}`), `${k.key} 那一行必须写值域 ${k.min}..${k.max}`);
-    assert.match(row, /新建的? ?FDE 容器|重建/, `${k.key} 那一行必须写生效点：只影响新建的 FDE 容器`);
+    assert.match(row, /newly created FDE container|recreat/, `${k.key} 那一行必须写生效点：只影响新建的 FDE 容器`);
   }
 });
 
@@ -4573,3 +4587,27 @@ test('RS-75 applyRuntimeOverrides 把 delegate.* 写进覆盖后的 config（可
     assert.equal(strippedOverlay.delegate, undefined,
       '抹掉 configPath 后这三格不再进覆盖层（当前 registry 带着它 ⇒ ①②③ 才成立）');
   });
+
+// 261213-01 迁移钉（**迁移**不是删钉）：§4.21 的英文正文是权威，中文逐字镜像在
+// docs/api/portal.zh.md。RS-30/48/53/57/62/74 的主钉已换成英文原语，这里另加一条中文
+// 镜像钉，把那批被搬走的中文关键词原样钉住 ⇒ 本文件断言数只增不减。
+test('RS-79 §4.21 中文镜像钉：被英文化迁走的标题与关键词仍在 docs/api/portal.zh.md 逐字存在', () => {
+  const zh = fs.readFileSync(new URL('../../docs/api/portal.zh.md', import.meta.url), 'utf8');
+  const start = zh.indexOf('### 4.21 管理台运行时设置');
+  assert.ok(start >= 0, '中文镜像的 §4.21 标题被改了 ⇒ 镜像不再是逐字中文');
+  const end = zh.indexOf('#### `GET /api/admin/runtime-settings`', start);
+  assert.ok(end > start, '中文镜像的 GET 小节标题被改 ⇒ 切片切到整篇文档');
+  const region = zh.slice(start, end);
+  assert.match(region, /默认 `900`/, '镜像第五格的默认 900 必须在');
+  assert.match(region, /默认 `30000`/, '镜像退避三格的默认 30000 必须在');
+  assert.match(region, /默认 `15000`/, '镜像对账格的默认 15000 必须在');
+  assert.match(region, /默认 `3`/, '镜像自动改名格的默认 3 必须在');
+  assert.match(region, /每一拍/, '镜像的「每一拍」生效点措辞必须在');
+  assert.match(region, /现读/, '镜像的「现读」措辞必须在');
+  assert.match(region, /新建的 FDE 容器|重建/, '镜像 delegate 行的「新建的 FDE 容器 / 重建」必须在');
+  assert.match(zh, /#### 生效时机（这一节的全部价值）/, '镜像的生效时机小节标题必须在');
+  assert.match(zh, /的语义：关掉的是「清理动作」/, '镜像的 retention_days = 0 小节标题必须在');
+  assert.match(zh, /#### 与 §4\.15 \/ §4\.19 的关系/, '镜像的 §4.15/§4.19 小节标题必须在');
+  assert.match(zh, /刻意不对称[\s\S]*A 方向[\s\S]*B 方向/, '镜像的 A/B 方向与刻意不对称必须在');
+  assert.match(zh, /取消已排定的删除/, '镜像 retention 那句关键词必须在');
+});
