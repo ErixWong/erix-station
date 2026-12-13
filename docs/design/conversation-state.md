@@ -237,42 +237,42 @@ Stance clarification: **a round ≠ the number of tool calls** —— a round = 
 
 The round number is kept only in **positions with information value**: ① the fold banner's **range** (`已压缩第 r1–r2 轮` — i.e. "compacted rounds r1–r2"; the DTO's `folded.foldedRoundRange`, #189); ② the run summary (on demand); ③ a debug switch (on demand). The real need behind "should we open a new session" is turned into **#197** (message count + compaction count + hint; compaction = the real signal that the engine is dropping early details).
 
-### 已裁决（折叠呈现三件，#816 第③⑥步）
+### Adjudicated (three pieces of fold rendering, #816 steps ③⑥)
 
-数据源是 `session.folds[]`（会话级、**恒在**、不受 `messages` 窗口限制；契约见 `docs/api/portal.md` 的 `session.folds[]` 一节）；
-读侧收窄与派生全收在 `portal/frontend/src/lib/foldIndex.ts`（纯函数 + spec，模板只塞插值）。呈现三件各一句：
+The data source is `session.folds[]` (session-level, **always present**, not limited by the `messages` window; the contract is in the `session.folds[]` section of `docs/api/portal.md`);
+the read-side narrowing and derivation are all gathered in `portal/frontend/src/lib/foldIndex.ts` (pure functions + spec, the template only interpolates). The three rendering pieces, one sentence each:
 
-- **常驻条**：在消息流**上方、滚动容器之外**（所以不随滚动消失），一行 `已折叠 N 轮 · <最新一条的 headline>`，
-  `N` = 最新折叠的 `to`；`folds === []` 时一个字节都不出，点击切换展开面板。
-- **展开面板**：紧贴常驻条下方，逐条列**全部**折叠，一行 = `范围 · headline（与范围不同才给）· 工具足迹（· 摘要被夹断）`。
-- **右侧竖串**：36px、与消息流同一行、**不参与滚动**（容器 `relative` + 节点绝对定位），一个折叠一个点、
-  最新那条实心；hover 出卡（纯 CSS，不跟随鼠标），点节点 = 打开面板并滚到那一行；`<768px` 直接隐藏，不另做抽屉。
+- **Resident bar**: above the message stream, **outside the scroll container** (so it does not disappear with scrolling), one line `已折叠 N 轮 · <headline of the latest one>` (i.e. "N rounds folded · <headline of the latest one>"),
+  `N` = the latest fold's `to`; when `folds === []` not one byte is emitted, and clicking toggles the expand panel.
+- **Expand panel**: right below the resident bar, listing **all** folds one by one, one line = `range · headline (given only when different from the range) · 工具足迹 ( · 摘要被夹断)` (the Chinese are the emitted UI tokens "tool footprint" / "summary truncated").
+- **Right-side vertical strip**: 36px, on the same row as the message stream, **not part of scrolling** (container `relative` + nodes absolutely positioned), one fold one dot,
+  the latest one solid; hover shows a card (pure CSS, does not follow the mouse), clicking a node = open the panel and scroll to that row; under `<768px` it is simply hidden, no separate drawer.
 
-三条口径（实现不许简化）：
+Three stances (the implementation must not simplify them):
 
-1. **竖串只画折叠，不画轮点**——轮是诊断量不是进度条（上一节已裁决），把轮点画上去就是把「跑了多少轮」重新当成进度条读。
-2. 节点位置是 `topPct = to / max(lastRound, maxTo) × 100`（钳到 0–100、保留 1 位小数）的**纯数学**，
-   **没有任何 DOM 测量**（不许 `ResizeObserver` / `getBoundingClientRect` / 滚动同步）：竖串与消息流的**高度**之间
-   没有契约关系，量来的高度只会随字体与窗口抖，而 `to / 总轮数` 是后端给的事实。`lastRound` 前端目前只能取
-   `session.compaction.lastRound`（对话流 DTO 从不带 `round`，`round_start` 只在实时与历史回放里可见），
-   拿不到就退化成「最后一条折叠落在 100%」——**这是有意降级，不是 bug**。
-3. **`origin=mechanical` 的折不显示 title**：实测它的 title 就是把范围又念一遍的模板句
-   （`早期第 1–6 轮（共 6 轮）已折叠。工具足迹：…`），摆上常驻条只是把同一个范围念第三遍 ⇒ 一律退回范围。
-   `semantic`（以及 `origin` 缺席的旧数据）用 title，但先剥前导 markdown 标题符号与首尾空白，剥完不足 6 字
-   或只剩 `#`/空白也退回范围（实测样本 `## 阶段` 即属此类，**退回是预期行为**）。
+1. **The vertical strip only draws folds, not round dots** —— a round is a diagnostic quantity, not a progress bar (already adjudicated in the previous section); drawing round dots onto it is again reading "how many rounds ran" as a progress bar.
+2. The node position is the **pure math** `topPct = to / max(lastRound, maxTo) × 100` (clamped to 0–100, 1 decimal kept),
+   **with no DOM measurement at all** (no `ResizeObserver` / `getBoundingClientRect` / scroll sync allowed): between the vertical strip and the message stream's **height** there
+   is no contractual relation, a measured height only jitters with font and window, while `to / total rounds` is a fact the backend gives. `lastRound` the frontend can currently only take from
+   `session.compaction.lastRound` (the conversation-stream DTO never carries `round`, `round_start` is only visible in real-time and history replay),
+   and if it cannot be gotten it degrades to "the last fold lands at 100%" —— **this is an intentional degradation, not a bug**.
+3. **Folds with `origin=mechanical` do not show a title**: [measured] that its title is just a template sentence that reads the range again
+   (`早期第 1–6 轮（共 6 轮）已折叠。工具足迹：…` — the emitted mechanical-fold summary "rounds 1–6 (of 6) folded. tool footprint: …"); putting it on the resident bar only reads the same range a third time ⇒ always fall back to the range.
+   `semantic` (and old data with `origin` absent) uses the title, but first strips leading markdown heading markers and leading/trailing whitespace; if after stripping fewer than 6 characters remain
+   or only `#`/whitespace remains, also fall back to the range (a [measured] sample `## 阶段` — "## phase" — belongs to this kind, **falling back is the expected behavior**).
 
-第④步（点竖串节点跳到消息流里的对应位置）**本步不做**：现在只做到「打开面板并滚到那一行」。
+Step ④ (clicking a vertical-strip node to jump to the corresponding position in the message stream) **is not done in this step**: for now it only goes as far as "open the panel and scroll to that row".
 
-**展开原文的正文 = 主对话同款气泡（#816 第④步b）**：`portal/frontend/src/components/MessageBubble.vue` 是消息气泡
-**唯一**的渲染本体（类名 / 时刻 / markdown 路径都只有一份），**流**与**折叠「查看原文」**共用它 ⇒ 展开原文看到的
-就是主对话那只 `.msg.<role>` 气泡，**不是**「角色标签 + 一段文本块」（旧的 `folded-original-role` 就此退役）。
-理由回到契约 ③：**历史呈现的永远是未折叠原文**，折叠只作用于**模型上下文**，不改变历史呈现——同一份字节
-在两个位置就该长同一张脸。`reasoning` 与工具行仍是纯文本（#389：命令行/独白里 `*` `_` 遍地，不格式化）。
+**The expand-original body = the same bubble as the main conversation (#816 step ④b)**: `portal/frontend/src/components/MessageBubble.vue` is the message bubble's
+**sole** rendering body (class name / timestamp / markdown path each have only one copy), and the **stream** and the fold's "view original" both share it ⇒ what you see on expand-original
+is exactly the main conversation's `.msg.<role>` bubble, **not** "a role label + a text block" (the old `folded-original-role` retires here).
+The reason returns to contract ③: **what history renders is always the un-folded original**; folding only acts on the **model context**, it does not change history rendering —— the same bytes
+in two positions should wear the same face. `reasoning` and the tool line are still plain text (#389: command lines / monologues are littered with `*` `_`, do not format).
 
 ---
 
-## 7. 红线与验收口径
+## 7. Red lines and acceptance stances
 
-- 红线：会话内容只走 IPC 内存、不进日志（对齐 #38 models 纪律）；引擎包改动只经上游 issue，station 不 fork 引擎
-- token 预算：交给引擎 compaction 语义，宿主不再手动截断字节（#70 的截断保留为兜底）
-- 验收（P2 后）：同 session 第 N 轮，模型能引用第 N-1 轮的**工具调用级细节**（如「刚写的 server.js 用了 4008 端口」），而非文本复述；执行崩溃恢复不丢会话；UI 轮号口径**已裁决：默认不显示**（#190，详见 §6 末「已裁决」）
+- Red line: session content only goes through IPC memory, never into logs (aligned with the #38 models discipline); changes to the engine package go only through upstream issues, station does not fork the engine
+- token budget: handed to the engine's compaction semantics, the host no longer manually truncates bytes (#70's truncation is kept as a fallback)
+- Acceptance (after P2): in the same session's Nth round, the model can cite the (N-1)th round's **tool-call-level details** (e.g. "the server.js just written used port 4008"), not a text restatement; execution crash recovery does not lose the session; the UI round-number stance **is adjudicated: not shown by default** (#190, see the "Adjudicated" at the end of §6)
