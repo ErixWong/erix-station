@@ -63,28 +63,28 @@ Per-table deltas over a 30s window (same window, `seq`/`idx` = number of seq_sca
 | `port_observations` | 20 | 0 | 0 | the wholesale listeners replacement of the agentd heartbeat |
 | `fde_onboarding` / `fde_offboarding` | 6 / 6 | 12 / 0 | 0 | the idle claims of the two queue loops |
 
-## 3. 归因：每拍语句数 × 拍频（不是估的，语句数是数出来的）
+## 3. Attribution: statements per tick × tick frequency (not an estimate — the statement counts were counted)
 
-「每拍几条语句」用**假 pool** 跑一次真实函数计数（`runRoutesOnce` / `reconcileOnce` / `reapExpiredRuns` …），
-拍频是代码常量；两者相乘再与 §2 的表扫增量对量级：
+"How many statements per tick" was counted by running the real functions once with a **fake pool** (`runRoutesOnce` / `reconcileOnce` / `reapExpiredRuns` …),
+and the tick frequency is a code constant; multiply the two and compare the order of magnitude with the table-scan deltas in §2:
 
-| 循环 | 语句/拍（空闲时，实测） | 改前拍频 | 改前 ≈语句/秒 | **本单之后** | 之后 ≈语句/秒 |
+| Loop | statements/tick (when idle, [measured]) | tick frequency before | before ≈ statements/s | **after this ticket** | after ≈ statements/s |
 |---|---|---|---|---|---|
-| provisioner | **32**（6 个 FDE 稳态；1 个 FDE 是 7 ⇒ 每 FDE 5 条 + 每拍两次 `readFdeDesired`） | 1/5s | **6.4** | 空闲退避到 15s | **2.1** |
-| onboarding | **3**（`BEGIN` + `SELECT … FOR UPDATE SKIP LOCKED` + `COMMIT`） | 1/5s | 0.6 | 空闲退避到 30s | 0.1 |
-| offboarding | **3**（同上，另有 1h 一次的工作区清理） | 1/5s | 0.6 | 空闲退避到 30s | 0.1 |
-| reaper | **1**（`SELECT … FROM run_queue JOIN runs WHERE lease 过期`；0 个到期就是 1 条） | 1/15s | 0.07 | **不退避**（定时语义） | 0.07 |
-| drift monitor | 读一份期望态 + 三份盘上文件 | 1/60s | ≪0.1 | **不退避**（定时语义） | 同左 |
-| routes（#506） | **4** | 1/2s | 2.0 | 本单没动 | 2.0 |
-| materializer（#506） | **4** | 1/2s | 2.0 | 本单没动 | 2.0 |
+| provisioner | **32** (steady state with 6 FDEs; with 1 FDE it is 7 ⇒ 5 statements per FDE + two `readFdeDesired` per tick) | 1/5s | **6.4** | idle backoff to 15s | **2.1** |
+| onboarding | **3** (`BEGIN` + `SELECT … FOR UPDATE SKIP LOCKED` + `COMMIT`) | 1/5s | 0.6 | idle backoff to 30s | 0.1 |
+| offboarding | **3** (same as above, plus a workspace sweep once per hour) | 1/5s | 0.6 | idle backoff to 30s | 0.1 |
+| reaper | **1** (`SELECT … FROM run_queue JOIN runs WHERE lease expired`; with 0 expired leases it is still 1 statement) | 1/15s | 0.07 | **does not back off** (timed semantics) | 0.07 |
+| drift monitor | reads one desired state + three files on disk | 1/60s | ≪0.1 | **does not back off** (timed semantics) | same as the left |
+| routes (#506) | **4** | 1/2s | 2.0 | untouched by this ticket | 2.0 |
+| materializer (#506) | **4** | 1/2s | 2.0 | untouched by this ticket | 2.0 |
 
-**结论 1（本单的份额）**：三个被退避的循环合计 7.6 → 2.3 语句/秒，省掉约 **5 条语句/秒**，
-与实测里 `containers` / `users` / `fde_networks` 三张表的份额一致（交叉验证成立）。
+**Conclusion 1 (this ticket's share)**: the three backed-off loops go from 7.6 → 2.3 statements/second in total, saving about **5 statements/second**,
+which matches the [measured] shares of the three tables `containers` / `users` / `fde_networks` (the cross-validation holds).
 
-**结论 2（判据 1 的 <3/秒 本单达不到，这不是漏做）**：本单没动、也不许动的 #506 那两个 outbox 循环
-空闲地板就是 **2s × 4 条语句 × 2 个循环 = 4 条语句/秒**，已经单独高于 3/秒；再叠上 §4 那部分 HTTP 侧份额。
-要真的 <3/秒，必须**抬 `ROUTE_IDLE_BACKOFF_MAX_MS` / `MATERIALIZE_IDLE_BACKOFF_MAX_MS`（默认 2000）**
-或把 outbox 改成事件驱动（`LISTEN/NOTIFY`）——那是 #506 的口径变更，需要单独拍板，不该由 #520 顺带做掉。
+**Conclusion 2 (criterion 1's <3/s is unreachable in this ticket, and that is not an omission)**: the two #506 outbox loops, which this ticket
+neither touched nor may touch, have an idle floor of **2s × 4 statements × 2 loops = 4 statements/second** — already above 3/s on their own;
+then the HTTP-side share from §4 is added on top. To really get below 3/s you must **raise
+`ROUTE_IDLE_BACKOFF_MAX_MS` / `MATERIALIZE_IDLE_BACKOFF_MAX_MS` (default 2000)** or make the outbox event-driven (`LISTEN/NOTIFY`) — that is a change of #506's criteria, needs a separate decision, and should not be slipped in as a side effect of #520.
 
 ## 4. `chat_sessions` 0.9/秒 的归因（工单要求现查）
 
