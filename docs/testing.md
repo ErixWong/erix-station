@@ -434,16 +434,16 @@ into one command you can run on a whim, so that the situation of "all real-DB fi
 - What it starts per this section's caliber is a **one-time** instance (never pointed at the real DB `station-db`); the host port and image can be
   overridden with `--port` / `--image` (the host-port usage is a local coordinate ⇒ cold tier, see AGENTS.md §5).
 
-#### 2.2.2 schema.sql 空库可执行性（D3 验收锚点，集成层）
+#### 2.2.2 schema.sql empty-DB executability (D3 acceptance anchor, integration tier)
 
 ```bash
 docker exec -i $DB_NAME psql -U station -d station_test -v ON_ERROR_STOP=1 \
   < docs/data/schema.sql
-# 期望：输出 CREATE TABLE / CREATE INDEX / COMMIT；退出码 0
-# 失败（任一语句报错）→ 整体回滚（schema.sql 单事务 BEGIN;…COMMIT;），退出码非 0
+# Expect: output CREATE TABLE / CREATE INDEX / COMMIT; exit code 0
+# Failure (any statement errors) → full rollback (schema.sql is a single transaction BEGIN;…COMMIT;), non-zero exit code
 ```
 
-判定：`ON_ERROR_STOP=1` 下退出码 0，且无 `ERROR`。这是 D3「`psql -f schema.sql` 在空库可执行」在临时栈上的可复现形式。
+Verdict: exit code 0 under `ON_ERROR_STOP=1`, and no `ERROR`. This is the reproducible form, on a temporary stack, of D3 ("`psql -f schema.sql` is executable on an empty DB").
 
 #### 2.2.3 伪造 FDE 容器（whoami 假容器 + 手动写 port_allocations）
 
