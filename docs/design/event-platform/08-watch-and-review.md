@@ -5,7 +5,7 @@
 > Status: **draft, 2026-11-15, pending review**. Upstream: [05](05-first-macros.md) (the first version's macros),
 > [06](06-execution-and-recovery.md) (feeding results back), [07](07-surfaces-and-panel.md) (surfaces).
 > This document closes out those rounds of discussion: **one chain, one verdict-maker, one feed-back**.
-> The conclusion markers follow 【实测】([measured]) / 【推断】([inference]) / 【未验】([unverified]).
+> The conclusion markers follow 【实测】 = [measured] / 【推断】 = [inference] / 【未验】 = [unverified].
 
 ---
 
@@ -66,8 +66,8 @@ but **a single record row carries only one**.
   └─ 定时任务    scheduled-task  任务型（M7）
 ```
 
-**"Watch" (值守) is not a new entity**: it is exactly "the few boxes the user ticks at the top-right of the session + an expiry time".
-Ticking "完成审查" (run-review) means watch is turned on.
+**"Watch" — `值守` — is not a new entity**: it is exactly "the few boxes the user ticks at the top-right of the session + an expiry time".
+Ticking `完成审查` —— the zh UI label macro.kind.runReview at portal/frontend/src/i18n/locales/zh-CN.ts:2388, the run-review macro —— means watch is turned on.
 
 ## 3. Events
 
@@ -76,7 +76,7 @@ Ticking "完成审查" (run-review) means watch is turned on.
 | **E1** | run terminal state | edge | after the terminal state is written (`runs.status` + `termination.reason`) |
 | **E5** | clock | state | the evaluation loop evaluates it every 60s |
 | E2 | end-of-work light | state | **no longer a macro**, demoted to one of the facts in §4 |
-| E3 / E4 | port reconciliation / certificate | state | on the books (deferred) |
+| E3 / E4 | port reconciliation / certificate | state | on the books, deferred |
 
 ## 4. Fact Collection (the platform's duty; it passes no verdict)
 
@@ -192,7 +192,7 @@ so "reading the live directory" carries no risk of "the review changed the direc
 | feed-back 409 `run_in_progress` | `skipped` | **the original verdict is kept** | **nobody is notified** (a human is present) | ❌, recorded as `deferred` |
 
 ⚠ The **first four kinds** (timeout / LLM failure / build failure / illegal first line) must all **not masquerade as `red` or `needs-human`**
-— they are "not judged", not "judged and not passed", so they all land on `unclassified`, and the UI shows `未判` (the zh UI label above: unjudged).
+— they are "not judged", not "judged and not passed", so they all land on `unclassified`, and the UI shows `未判` — that zh UI label reads, in English, "unjudged".
 
 ⚠ **The fifth kind (409) is not a failure**: the review **has already reached its verdict**, it just **could not be delivered**.
 So `verdict` keeps its original value, `state=skipped`, `skipped_reason=deferred`.
@@ -238,7 +238,7 @@ The feed-back needs one sentence (free text), and the panel needs to display the
 有 3 个未跟踪文件没纳入版本管理：a.js, b.ts, c.md
 ```
 
-- The platform only accepts **a full match of the first line** against `^结论：(通过|整改|未证实有改动|需人工)$` (VERDICT_LINE_RE, portal/src/macro-review.js:32)
+- The platform only accepts **a full match of the first line** against `^结论：(通过|整改|未证实有改动|需人工)$` — that is `VERDICT_LINE_RE` at portal/src/macro-review.js:32
 - **the body is fed back verbatim** (prefixed with `[系统]`); no JSON is introduced, no findings array is required
 - **illegal output always fails closed**: missing line / leading BOM or Markdown / case or whitespace changes / unknown values / a truncated first line
   ⇒ store the raw text, `verdict=unclassified`, the UI shows `未判`, **no automatic feed-back**, hand it to a human and send a notification
@@ -266,9 +266,9 @@ postMessage({
 | `409 run_in_progress` ⇒ record `deferred`, **do not retry** | a human is already present; a bot cutting in only makes it messier |
 | the body must start with `[系统]` | what the model reads is a piece of `role=user` text; it does not know this came from the system |
 
-## 8. 界面
+## 8. The UI
 
-### 8.1 会话右上角：值守（`session` scope）
+### 8.1 Top-right of the session: watch (`session` scope)
 
 ```
 ┌ 会话标题                        [⚙ 值守 ▾]  [⋯] ┐
@@ -282,7 +282,7 @@ postMessage({
 └───────────────────────────────────────────────┘
 ```
 
-### 8.2 界面右上角：我的模板（`user` scope，管理员代配）
+### 8.2 Top-right of the UI: my templates (`user` scope, configured by an admin on the user's behalf)
 
 ```
 ┌                                        [🔔] [模板 ▾] [头像] ┐
@@ -295,11 +295,11 @@ postMessage({
 └─────────────────────────────────────┘
 ```
 
-### 8.3 流水面板（点值守 → **覆盖式**右抽屉 480–520px）
+### 8.3 The run panel (click watch → an **overlay** right drawer, 480–520px)
 
-⚠ **覆盖，不是并排**。形态照 `DelegateChildDrawer.vue:217-225`
-（`fixed inset-0` + 右侧 `absolute inset-y-0 right-0`），消息流被遮罩、关闭后位置不变。
-理由见 [07](07-surfaces-and-panel.md) §11（站内没有「并排常驻面板」的范式）。
+⚠ **Overlay, not side by side**. The shape follows `DelegateChildDrawer.vue:217-225`
+(`fixed inset-0` + a right-side `absolute inset-y-0 right-0`; at the time of this re-check those classes sit at :272/:280): the message stream is masked, and its position is unchanged after closing.
+See [07](07-surfaces-and-panel.md) §11 for the reasons (there is no "persistent side-by-side panel" pattern in this codebase).
 
 ```
 ┌─ 消息流（被遮罩，关闭后位置不变）───────────────┐
@@ -318,9 +318,9 @@ postMessage({
 └────────────────────────────────────────────────┘
 ```
 
-判决显示词以 §6.1 的映射表为**唯一来源**（`通过` / `整改` / `未证实有改动` / `需人工` / `未判`）。
+The verdict display words follow the mapping table in §6.1 as their **single source**: `通过` / `整改` / `未证实有改动` / `需人工` / `未判` —— these are the zh UI labels the platform emits, keys verdict.pass / red / noop / human / unclassified in portal/frontend/src/i18n/locales/zh-CN.ts:2366-2370.
 
-### 8.4 用户回来看到什么
+### 8.4 What the user sees on returning
 
 ```
 值守已结束（11-16 09:00 到期）
@@ -333,24 +333,24 @@ postMessage({
 [看流水]  [再守一天]
 ```
 
-**到期必须通知**，否则用户以为还在守。
+**Expiry must be notified**, otherwise the user thinks the watch is still running.
 
-## 9. 分期：审查进第一版（M9）
+## 9. Phasing: the review enters the first version (M9)
 
-**这是本轮的决策**：审查不再是「后续候选」，进第一版，编号 **M9**。
-连带改动：`05-first-macros.md` 的目录从 3 条变 4 条；`07-surfaces-and-panel.md` 撤掉
-「`run-review` 是后续候选」的标注。
+**This is the decision of this round**: the review is no longer a "later candidate"; it enters the first version, numbered **M9**.
+The knock-on changes: the catalog in `05-first-macros.md` goes from 3 entries to 4; the "later candidate" annotation on `run-review` in `07-surfaces-and-panel.md` is removed.
 
-理由：整个框架的重心在审查上；「自动值守」这个产品价值离开审查就不成立。
+The reason: the centre of gravity of the whole framework is the review; the product value of "automatic watch" does not hold without the review.
 
-## 10. 数据形状（只写形状，不写 DDL）
 
-⚠ **本节是 [07](07-surfaces-and-panel.md) §6 形状的增量**，不是另一份定义。
-`status`（生命周期）/ `criterion`（判据）/ `skipped_reason` 的**完整取值以 `07` 为唯一来源**
-（含 `superseded` / `cancelled_by_user`），本节不重复列。
+## 10. Data Shape (shape only, no DDL)
 
-⚠ **2026-11-16 修正**：初稿把生命周期与判据合成一列 `state` 并放进幂等键 —— 那是错的
-（状态迁移会改变唯一键 ⇒ 幂等失效）。现已拆成 `status` + `criterion`，见 `07` §18。
+⚠ **This section is an increment on the shapes in [07](07-surfaces-and-panel.md) §6**, not another definition.
+The **complete value sets of `status` (the lifecycle) / `criterion` (the criterion) / `skipped_reason` have `07` as their single source**
+(including `superseded` / `cancelled_by_user`); this section does not list them again.
+
+⚠ **Correction 2026-11-16**: the first draft merged the lifecycle and the criterion into one column `state` and put it inside the idempotence key — that was wrong
+(state transitions would change the unique key ⇒ idempotence fails). It is now split into `status` + `criterion`, see `07` §18.
 
 ```
 macro_templates      同 07
@@ -364,44 +364,44 @@ macro_runs           07 的字段 + 下列 M9 专用列：
                        worktree_path · snapshot_id  历史遗留列（#690 起不再写入，审查读活目录）
 ```
 
-**幂等键只有一套**，见 `07` 的 `UNIQUE (assignment_id, anchor, criterion, bucket)`。
-M9 上：`criterion` ∈ `{mechanical, semantic}`、`bucket` = 触发它的 run id。
-**`status` 不进幂等键**（它会变）。**不并存两套约束。**
+**There is exactly one idempotence key**, see `UNIQUE (assignment_id, anchor, criterion, bucket)` in `07`.
+On M9: `criterion` ∈ `{mechanical, semantic}`, and `bucket` = the id of the run that triggered it.
+**`status` is not in the idempotence key** (it changes). **Two sets of constraints never coexist.**
 
-- `until` 到期 ⇒ `enabled=false` + 一条通知。默认**次日 09:00**（存 UTC，显示本地）。
+- `until` expiry ⇒ `enabled=false` + one notification. Default **09:00 the next day** (stored in UTC, displayed locally).
 
-## 11. 风险与防线
+## 11. Risks and Defences
 
-| 风险 | 防线 |
+| Risk | Defence |
 |---|---|
-| 回灌成环 | `depth ≤ 1` + 幂等键 |
-| 审查对象在变 | 读活目录时读到稍新的状态不算错判（§5.1 判据 2）；仍保留「同 cwd 有活跃 run 不启动」的 soft-guard |
-| 用户以为在守、其实没守 | 到期通知 + 面板「上次评估时刻」+ 管理台 `skipped_reason` |
-| 审查者改了用户代码 | jail + `writable: []` + 无 shell（审查只读，见 §5.2） |
-| 成本失控 | 值守有 `until`；单次预算 8 轮 / 240s；同 cwd 有活跃 run 不启动 |
+| the feed-back loops | `depth ≤ 1` + the idempotence key |
+| the review target keeps changing | while reading the live directory, reading a slightly newer state is not a misverdict (§5.1 criterion 2); the soft-guard "do not start while an active run sits on the same cwd" is kept |
+| the user thinks a watch is running when it is not | the expiry notification + the panel's "last evaluation moment" + the admin console's `skipped_reason` |
+| the reviewer changed the user's code | the jail + `writable: []` + no shell (the review is read-only, see §5.2) |
+| runaway cost | the watch has an `until`; one run's budget is 8 turns / 240s; do not start while an active run sits on the same cwd |
 
-### 11.1 「同 cwd 无活跃 run」必须是原子的
+### 11.1 "no active run on the same cwd" must be atomic
 
-⚠ **`capacity=2` 本身不是锁。** 先查"没有活跃 run"、再启动审查，两步之间另一个 run 可以起来。
+⚠ **`capacity=2` by itself is not a lock.** First checking "there is no active run", then starting the review: another run can start between the two steps.
 
-⇒ 判据落在**同一条 SQL 的条件插入/条件更新**里（或 `SELECT … FOR UPDATE` 锁住该 cwd 的登记行），
-不能写成"查一次、然后启动"。查失败/有活跃 run ⇒ 记 `skipped_reason=active_run_in_cwd` 并等下一个事件。
+⇒ The criterion must live in **a conditional insert / conditional update in one and the same SQL statement** (or a `SELECT … FOR UPDATE` that locks the registration row for that cwd);
+it must not be written as "query once, then start". A failed check / an active run ⇒ record `skipped_reason=active_run_in_cwd` and wait for the next event.
 
-⚠ **这把锁必须被所有会写同一 cwd 的 run 启动路径共用** —— 用户发消息、队列 drain、
-M7 定时任务、M9 审查，全部走同一个条件写入。只在 M9 这边加锁 = 没锁。
+⚠ **This lock must be shared by every run-start path that writes the same cwd** —— a user message, the queue drain,
+the M7 scheduled task, the M9 review: all go through the same conditional write. Adding the lock only on the M9 side = no lock at all.
 
-⚠ **人优先不靠 `capacity`**：容器 `capacity=2` 只说明能并行两个，不保证先后。
-人优先必须由**会话级互斥**（同会话单活跃 run）+ 排队规则落实。
+⚠ **Human priority does not rely on `capacity`**: the container's `capacity=2` only says two runs can go in parallel; it guarantees nothing about ordering.
+Human priority must be implemented by **session-level mutual exclusion** (one active run per session) plus queueing rules.
 
-**人优先**（`08` §11 那条）同理：用户发消息时若审查在排队 ⇒ 审查标 `superseded`，
-**不得回灌过期结论**，重新开始时针对新状态重审。
+**Human priority** (the `08` §11 item) follows the same logic: if the user sends a message while a review is queued ⇒ the review is marked `superseded`,
+**an outdated verdict must not be fed back**; on the next start it re-reviews against the new state.
 
-## 12. 待定
+## 12. Undecided
 
-1. 判据清单要不要写成声明式快照（现在靠 §4 的事实 + 原任务，没写成固定清单）。
-2. 同 cwd 多个会话是否共享一次审查（允许各挂各的 ⇒ 3 倍钱；共享 ⇒ 幂等键要含 cwd）。
-3. ~~审查期间用户发消息 ⇒ 人优先~~ → **已定**（§11.1：审查标 `superseded`，不回灌过期结论）。
-4. `until` 默认值是否允许「长期」。
-5. **呈现级别**：`surface` 由 `recipient` 推导（收件人含当前用户 ⇒ 前台可见；只给管理员 ⇒ 静默），
-   失败也按收件人分流。L1 回执落哪：独立 `notifications` 表（干净）vs 复用会话流（零新 UI 但污染对话）。
-6. UI 细节：i18n 键、窄屏规则、通知落点、面板分页筛选、宏会话在侧栏怎么显示、前端测试判据。
+1. Whether the criterion list should be written as a declarative snapshot (today it relies on the facts of §4 + the original task; it is not written as a fixed list).
+2. Whether several sessions on the same cwd share one review (letting each keep its own ⇒ 3× the money; sharing ⇒ the idempotence key must include the cwd).
+3. ~~the user sends a message while the review is running ⇒ human priority~~ → **decided** (§11.1: the review is marked `superseded`; an outdated verdict is not fed back).
+4. Whether the default of `until` may be "indefinitely".
+5. **Presentation level**: `surface` is derived from `recipient` (the recipients include the current user ⇒ visible in the foreground; admins only ⇒ silent),
+   and failures are routed by recipient too. Where the L1 receipt lands: a standalone `notifications` table (clean) vs reusing the session stream (zero new UI but it pollutes the conversation).
+6. UI details: i18n keys, narrow-screen rules, where notifications land, panel pagination and filters, how macro sessions show in the sidebar, front-end test criteria.
