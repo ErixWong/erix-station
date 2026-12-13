@@ -265,17 +265,17 @@ This is the only field this document needs to add to the data shape —— witho
 | export | ❌ explicitly not done (it would bypass the permission surface) |
 | retention | same as `audit_log`: nothing deleted, but only the last 7 days are queried by default |
 
-## 8. 汇总口径
+## 8. How the summary is counted
 
 ```
 近 7 天：触发 412 · 完成 361 · 跳过 42 · 失败 9
          通过 320 (88.6%) · 整改 33 · 未判 8 · ↑48.2M
 ```
 
-⚠ **「跳过 42」必须单列**，不能并进「完成」。
-跳过率高说明参数配错了（比如静默时段设太宽），而它看起来像「一切正常」。
+⚠ **"Skipped 42" has to stay on its own line**, it must not be merged into "completed".
+A high skip rate means the parameters are misconfigured (for instance a quiet period set too wide), yet it looks like "everything is fine".
 
-⚠ **百分比的分母是「完成」不是「触发」** —— 被跳过的没有判决，不该进分母。
+⚠ **The percentage's denominator is "completed", not "fired"** —— the skipped ones have no verdict and must not enter the denominator.
 
 ## 9. 实现落点
 
