@@ -125,94 +125,94 @@ this review did not independently re-verify." These are two things, and the docu
 
 ⚠ The audit's own words: "a read-only review need not claim the tests passed" — this is more precise than the original "was anything verified", and has been adopted.
 
-## 5. 审查（唯一的判决者）
+## 5. Review (the only verdict-maker)
 
-| 项 | 做法 |
+| Item | Approach |
 |---|---|
-| 会话 | **新会话**（`trigger_kind='synthetic'`），同容器、**同 cwd（原会话的 `~/projects/<项目名>`）** |
-| 审查对象 | **活目录**（原会话的工作目录，不建快照）——理由见 §5.1 |
-| 只读 | jail root = 活目录、`writable: []`、**不给 `shell`**、**不给 note** |
-| 工具面 | 只有 `readFile` / `searchText` / `tree` |
-| 输出 | 见 §6 |
-| 清理 | 无（不建副本，审查结束没有要回收的东西） |
+| session | a **new session** (`trigger_kind='synthetic'`), same container, **same cwd (the original session's `~/projects/<project-name>`)** |
+| review target | the **live directory** (the original session's working directory, no snapshot is built) — see §5.1 for the reasons |
+| read-only | jail root = the live directory, `writable: []`, **no `shell` given**, **no note given** |
+| tool surface | only `readFile` / `searchText` / `tree` |
+| output | see §6 |
+| cleanup | none (no copy is made, so there is nothing to reclaim when the review ends) |
 
-### 5.1 为什么不做快照（直接读活目录）
+### 5.1 Why no snapshot (reading the live directory directly)
 
-M9 的审查 run 把 cwd 直接指向**原会话的工作目录**（DB 里存的 `~/projects/<项目名>`，
-每个普通 run 都在用这个路径），**不再**为审查单独 `git worktree add` 建冻结副本。
+The M9 review run points its cwd straight at **the original session's working directory** (the `~/projects/<project-name>` stored in the DB,
+the path every ordinary run already uses); it **no longer** does a separate `git worktree add` to build a frozen copy for the review.
 
-判据（口径，不是某次事故的过程）：
+The criteria (a standing position, not the narrative of some one incident):
 
-1. **前提不成立**：「必须 worktree」的唯一硬前提是「同一 cwd 同时有两个 run 在写」。
-   但真实工作流是「开一棵 worktree → 派一个 agent 干 → 干完再来审计」，这期间没人碰同一目录。
-   前提不成立，就没有「通过指哪一刻的工作树说不清」这个问题。
-2. **即便成立也不值这个价**：万一真出现两个 agent 同目录，后果只是「审查读到稍微新一点的
-   状态」——它仍在判断「这活干得好不好」，看到更新的代码不算错判。冻结只换来「稍旧一点的一致视图」，
-   换不来判决的正确性。
-3. **路径问题整个消失**：活目录走的是会话约定 `~/projects/<项目名>`（`validateRunCwd` 认它），
-   不引入「portal 建在别处、runner 看不见、跨容器路径翻译、孤儿清扫」这一整套零件。
-   快照要解决的一致性问题，代价是这些零件；读活目录根本不需要它们。
-4. **搬运是重资产、收益薄**：整树拷贝/worktree 的成本随项目规模与脏文件数增长，
-   还要四道门闸（超时/字节/文件数/磁盘），每多一道多一个失败原因；而这些只买到「稍旧的视图」。
+1. **The premise does not hold**: the only hard premise for "it must be a worktree" is "two runs writing the same cwd at the same time".
+   But the real workflow is "open a worktree → send an agent to do the work → audit it afterwards"; nobody touches the same directory in between.
+   If the premise does not hold, there is no "cannot say which moment's working tree is being pointed at" problem.
+2. **Even if it held, it would not be worth the price**: if two agents really did land in the same directory, the only consequence is
+   "the review reads a slightly newer state" — it is still judging "was this work done well", and seeing newer code is not a misverdict. Freezing only buys
+   "a slightly older consistent view"; it does not buy the correctness of the verdict.
+3. **The path problem disappears entirely**: the live directory follows the session convention `~/projects/<project-name>` (`validateRunCwd` accepts it, `portal/src/sessions.js:106`),
+   and none of this machinery is introduced: "portal builds it elsewhere, the runner cannot see it, cross-container path translation, orphan sweeping".
+   The consistency problem a snapshot would solve costs exactly that machinery; reading the live directory simply does not need it.
+4. **Copying is a heavy asset with thin returns**: whole-tree copy / worktree cost grows with project size and dirty-file count,
+   plus four gate limits (timeout / bytes / file count / disk), each extra one adding another failure reason; and all of it only buys "a slightly older view".
 
-⇒ **口径**：审查读**活目录**；一致性交给「审查开始时的 HEAD + git status 摘要」（§4.1）去描述，
-而不是靠一份冻结副本来保证。运维若要关掉审查，用 `reviewMode='disabled'`（不再写副本相关列）。
+⇒ **The standing position**: the review reads the **live directory**; consistency is handed to "HEAD at review start + a git status summary" (§4.1) to describe,
+rather than being guaranteed by a frozen copy. To turn the review off, ops uses `reviewMode='disabled'` (no copy-related columns are written anymore).
 
-### 5.2 为什么只读必须「不给 shell」
+### 5.2 Why read-only must mean "no shell given"
 
-`shell` 是 `bash -c <command>`，无命令白名单（`runner/lib/shell-tools.js:84-98,192`）**【实测】**。
-`cwd` 只是起点，`cd ~/projects/foo` 就逃出审查目录 ⇒ jail 管不到它。
+`shell` is `bash -c <command>` with no command allowlist (`runner/lib/shell-tools.js:84-98,192`) **【实测】[measured]**.
+`cwd` is only a starting point; `cd ~/projects/foo` escapes the review directory ⇒ the jail cannot govern it.
 
-⚠ 两道门都要关，且**装配点有两处**：`runner/worker.js:613-615`（registry）与 `:643`（`baseToolSchemas`）
-**【实测】**。只改一处等于没改。
+⚠ Both gates must be closed, and **there are two assembly points**: `runner/worker.js:613-615` (registry) and `:643` (`baseToolSchemas`)
+**【实测】[measured]**. Changing only one is the same as changing none.
 
-### 5.3 审查现场的生命周期（读活目录 ⇒ 没有建/清这一环）
+### 5.3 The lifecycle of the review scene (reading the live directory ⇒ no create/clean step)
 
-读活目录后**没有**「建快照 / 搬运 / 一致性校验 / 清 worktree / 孤儿清扫」这条流水线——
-审查 run 起在活目录上、结束就结束，平台侧不产生需要回收的副本。于是：
+After reading the live directory there is **no** pipeline of "build a snapshot / copy over / consistency check / remove the worktree / sweep orphans" —
+the review run starts on the live directory and ends when it ends; the platform side produces no copy that needs reclaiming. Therefore:
 
-- **没有搬运**：无 `worktree add` / `diff --binary` / `apply` / `rsync` ⇒ 也没有它们各自的失败原因。
-- **没有一致性校验**：不比对「搬运前后指纹」；审查读到的即审查开始时的活目录（前提见 §5.1 判据 1）。
-- **没有孤儿清扫**：`macro_runs.worktree_path` / `snapshot_id` 两列保留（历史数据），但**不再写入**、
-  也没有启动扫描去回收它们。
-- **失败出口收敛**：只剩「审查 run 超时 / LLM 失败 / 工作包构建失败 / 首行非法 / 回灸 409」（§5.4），
-  不再有快照那批 `worktree_add_failed` / `patch_apply_failed` / `disk_low` 等。
+- **No copying**: no `worktree add` / `diff --binary` / `apply` / `rsync` ⇒ and none of their respective failure reasons either.
+- **No consistency check**: no "fingerprint before vs after the copy" comparison; what the review reads is the live directory at review start (the premise is §5.1 criterion 1).
+- **No orphan sweeping**: the two columns `macro_runs.worktree_path` / `snapshot_id` are kept (historical data), but are **no longer written**,
+  and there is no startup scan to reclaim them.
+- **The failure exits converge**: only "review run timeout / LLM failure / work-package build failure / illegal first line / feed-back 409" remain (§5.4),
+  and the snapshot-era batch of `worktree_add_failed` / `patch_apply_failed` / `disk_low` etc. is gone.
 
-只读仍然由 jail + 「不给 shell」保证（§5.2）：审查 agent 只能读、不能改活目录，
-所以「读活目录」不会带来「审查把目录改了」的风险。
+Read-only is still guaranteed by the jail + "no shell given" (§5.2): the review agent can only read and cannot modify the live directory,
+so "reading the live directory" carries no risk of "the review changed the directory".
 
-### 5.4 五种失败出口（每种都要有持久状态）
+### 5.4 Five failure exits (each one needs persistent state)
 
-| 情况 | `state` | `verdict` | 谁被通知 | 回灌吗 |
+| Situation | `state` | `verdict` | Who is notified | Fed back? |
 |---|---|---|---|---|
-| 审查 run 超时（8 轮 / 240s 到点） | `failed` | `unclassified`（未判） | 用户 | ❌ |
-| LLM / API 失败 | `failed` | `unclassified` | 用户 | ❌ |
-| 工作包构建失败（§4.1 事实采集出错） | `failed` | `unclassified` | 用户 | ❌ |
-| 首行格式非法 | `done` | `unclassified` | 用户 + 管理员 | ❌（存原文供人看） |
-| 回灌 409 `run_in_progress` | `skipped` | **保留原判决** | **不通知**（人在场） | ❌，记 `deferred` |
+| review run timeout (8 turns / 240s up) | `failed` | `unclassified` (the zh UI label `未判`, macro.verdict.unclassified at zh-CN.ts:2370) | the user | ❌ |
+| LLM / API failure | `failed` | `unclassified` | the user | ❌ |
+| work-package build failure (the §4.1 fact collection errored out) | `failed` | `unclassified` | the user | ❌ |
+| the first line's format is illegal | `done` | `unclassified` | the user + admins | ❌ (the raw text is stored for humans to read) |
+| feed-back 409 `run_in_progress` | `skipped` | **the original verdict is kept** | **nobody is notified** (a human is present) | ❌, recorded as `deferred` |
 
-⚠ **前四种**（超时 / LLM 失败 / 构建失败 / 首行非法）都**不许伪装成 `red` 或 `needs-human`**
-—— 它们是「没判成」，不是「判成没过」，所以统一落 `unclassified`，界面显示「未判」。
+⚠ The **first four kinds** (timeout / LLM failure / build failure / illegal first line) must all **not masquerade as `red` or `needs-human`**
+— they are "not judged", not "judged and not passed", so they all land on `unclassified`, and the UI shows `未判` (the zh UI label above: unjudged).
 
-⚠ **第五种（409）不是失败**：审查**已经判出来了**，只是**送不进去**。
-所以 `verdict` 保留原值、`state=skipped`、`skipped_reason=deferred`。
-把它也归到 `unclassified` 会抹掉一次成功的审查 —— 这是两件事，不能合并。
+⚠ **The fifth kind (409) is not a failure**: the review **has already reached its verdict**, it just **could not be delivered**.
+So `verdict` keeps its original value, `state=skipped`, `skipped_reason=deferred`.
+Folding it into `unclassified` would erase one successful review — these are two things and must not be merged.
 
-### 5.5 `until` 到期时的在途审查
+### 5.5 In-flight reviews when `until` expires
 
-`until` 到期 ⇒ `enabled=false`，但**不强杀已经启动的审查**：
+When `until` expires ⇒ `enabled=false`, but **reviews already started are not force-killed**:
 
-| 时刻 | 行为 |
+| Moment | Behavior |
 |---|---|
-| 到期前已启动的审查 | 允许在 8 轮 / 240s 预算内收尾，结果正常入流水 |
-| 到期后 | **禁止**由它再触发整改 run 或下一轮审查 |
-| 到期通知 | 与"最后一轮结果"分两条，文案要说清"这轮结果之后不会再审" |
-| 用户主动取消值守 | 与自然到期**分开处理**：可中止在途审查，并记 `cancelled_by_user` |
+| reviews started before expiry | allowed to finish within the 8-turn / 240s budget; the result enters the run ledger as usual |
+| after expiry | it is **forbidden** to trigger a rectification run or the next review round from it |
+| the expiry notification | split into two entries with the "last round's result"; the wording must make clear "after this round there will be no more reviews" |
+| the user actively cancels the watch | handled **separately** from natural expiry: an in-flight review may be aborted, recorded as `cancelled_by_user` |
 
-⚠ 没有这一格会出现：到期那一刻在跑的审查回来触发了一次整改，用户以为已经关了。
+⚠ Without this row you get: a review still running at the moment of expiry comes back and triggers one round of rectification, while the user thought everything was already off.
 
-⚠ **同 UID 不等于"文件系统给不了只读"**（我曾这么写，是错的）。准确说法：
-同 UID ⇒ **不能靠属主/传统权限做每会话区分**；只读靠「换根 + 空 writable + 无 shell」。
+⚠ **The same UID does not mean "the file system cannot provide read-only"** (I once wrote it that way; it was wrong). The precise statement:
+same UID ⇒ **per-session separation cannot be done via ownership / traditional permissions**; read-only is achieved by "swapping the root + empty writable + no shell".
 
 ## 6. 判决的落库：第一行固定格式
 
