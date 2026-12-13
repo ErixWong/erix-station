@@ -61,8 +61,6 @@ const DENY_INFRA = [
 // 新增 EXEMPT 必须是同类历史账，且写明理由。
 const EXEMPT = new Set([
   'docs/ops/handoff-2026-10-15.md',
-  'docs/ops/deployment-2026-10-10.md',
-  'docs/ops/drill-2026-10-11.md',
 ]);
 
 // #897 窄判据（只管可机械判定的事实，不审文本语义）：宿主凭据坐标只许住在 `portal/integration/lib/dev-creds.mjs`。

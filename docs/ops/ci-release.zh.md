@@ -4,8 +4,7 @@
 
 > 面向：主 agent / 运维。覆盖 `.github/workflows/ci.yml`（质量门禁 + 镜像构建校验）与
 > `.github/workflows/release.yml`（tag → GHCR 三镜像 + digest 清单）。
-> 不替代：`docs/design/deploy-contract.md`（应该是什么样）、`docs/env.md`（参数口径）、
-> `docs/ops/deployment-2026-10-10.md`（实际部署成了什么样）。
+> 不替代：`docs/design/deploy-contract.md`（应该是什么样）、`docs/env.md`（参数口径）。
 >
 > 三条硬口径：**① 只用 `ubuntu-latest` 单一运行器（禁止 matrix）；② 镜像名全小写；
 > ③ 推送关 provenance/sbom，digest 要能和部署机 `docker image inspect .Id` 对上。**

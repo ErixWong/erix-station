@@ -4,8 +4,7 @@
 
 > Audience: main agent / ops. Covers `.github/workflows/ci.yml` (quality gates + image build verification) and
 > `.github/workflows/release.yml` (tag → three GHCR images + digest manifest).
-> Does not replace: `docs/design/deploy-contract.md` (what it should be), `docs/env.md` (parameter semantics),
-> `docs/ops/deployment-2026-10-10.md` (what the actual deployment became).
+> Does not replace: `docs/design/deploy-contract.md` (what it should be), `docs/env.md` (parameter semantics).
 >
 > Three hard rules: **① use only the single `ubuntu-latest` runner (matrix is forbidden); ② image names are all lowercase;
 > ③ disable provenance/sbom when pushing, so the digest can be matched against the deploy host's `docker image inspect .Id`.**

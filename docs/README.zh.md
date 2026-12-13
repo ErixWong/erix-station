@@ -84,7 +84,6 @@
 | [`data/model.zh.md`](data/model.zh.md) | **[`data/model.md`](data/model.md) 的中文镜像** —— 同一文档的语言切换对（英文文件是权威版，本文为逐字中文镜像） | ✅ |
 | [`testing.md`](testing.md) | **测试与验收契约（D5）**：测试分层与命令表、隔离约定（路径注入/临时栈/伪造 FDE 容器）、必测清单（网络隔离/认证/文件物化/崩溃恢复/路由发布/API 契约/浏览器验证）、验收判定与门禁、已知不可测项 | ✅ |
 | [`testing.zh.md`](testing.zh.md) | **[`testing.md`](testing.md) 的中文镜像** —— 同一文档的语言切换对（英文文件是权威版，本文为逐字中文镜像） | ✅ |
-| [`ops/deployment-2026-10-10.md`](ops/deployment-2026-10-10.md) | **实际部署成了什么样**（与 `design/deploy-contract.md` 的「应该是什么样」对照）：服务/镜像/端口/凭据与已接受偏差 | 📌 某日快照（2026-10-10 首部署，v0.1.0/v0.1.1）：镜像/端口/凭据那些值已过期。发布与 digest 口径看 [`ops/ci-release.md`](ops/ci-release.md) |
 | [`deploy/edge-routing.zh.md`](deploy/edge-routing.zh.md) | **[`deploy/edge-routing.md`](deploy/edge-routing.md) 的中文镜像** —— 同一文档的语言切换对（英文文件是权威版，本文为逐字中文镜像） | ✅ |
 | [`deploy/edge-routing.md`](deploy/edge-routing.md) | **边缘入口与路由（#450）**：两个 host（用户面 `station.<伞域>` / 管理台 `admin.<伞域>`）× 两个入口（`web` / `adminsecure:9443`）的能力矩阵、双向 deny 的语义与实现（`ipAllowList` 恒拒 + 404 + `noop@internal`）、`ADMIN_IP_ALLOWLIST` 的来源收紧、`dynamic/tls.yml` 证书装载面（两文件齐才生成、fingerprint 注释当 reload 把手）与「首次证书人工落盘」的鸡生蛋、`${VAR}` 在静态配置里不插值的实测 | ✅ |
 | [`deploy/new-site-bringup.zh.md`](deploy/new-site-bringup.zh.md) | **[`deploy/new-site-bringup.md`](deploy/new-site-bringup.md) 的中文镜像** —— 同一文档的语言切换对（英文文件是权威版，本文为 §0–§10 逐条覆盖：每条事实、每个 `file:line`、每条命令、验收清单每一行都有对应表述） | ✅ |
@@ -101,7 +100,6 @@
 | [`ops/ledger-brick-inspection.zh.md`](ops/ledger-brick-inspection.zh.md) | **上一行英文方法页的中文镜像**（#1029 交付的语言对：两份互相点名，顶部切换行由 `npm run check:doc-lang-pairs` 守） | ✅ |
 | [`ops/handoff-2026-11-30.md`](ops/handoff-2026-11-30.md) | **最新交接单——写作于 2026-11-30，§7 补记至 2026-12-02（仅中文）**：未决清单按「卡在谁」分组、活栈镜像可能落后于 main 的现验与重建要点、两条流程教训（共享树被切分支 / PR 提前合并）、冷层指针。接班先读这份 |
 | [`ops/handoff-2026-10-15.md`](ops/handoff-2026-10-15.md) | **交接单（v0.1.13 已上线，接班入口）**：状态一页表（三镜像 digest / 7 台 FDE 已重建 / 基线 1177·286·546）、待办顺序（#301 需拍板 `partialPersistence`、#300 停止后半截正文、#303 定时闹钟、#296 改名误导面）、本班三条纪律、现场留痕 | 📌 某日快照（2026-10-15 那一班，v0.1.13–v0.1.15）；**接班入口已不是它**（现入口 = 本文 + 仓库根 [`../AGENTS.md`](../AGENTS.md)） |
-| [`ops/drill-2026-10-11.md`](ops/drill-2026-10-11.md) | **平台演练记录（#235/#240/#241/#242/#246/#249/#250/#252 的汇流）**：开户→登录→平台自己的 agent 写前后端分离应用→预览域名跑通的全链路与断点定性；CORS 预检误诊链、号池与改块口径的三次认知纠正、可复制操作手册、踩坑清单、issue 台账 | ✅ |
 | [`design/skill-snapshot.md`](design/skill-snapshot.md) | **平台技能快照与回滚**（#946 阶段 1–3）：技能从「镜像里 bundled + 用户空间可写」改为**平台持有的只读快照挂载**（宿主 `platform/skills` → 容器 `/run/erix/skills`，ro）+ 内容哈希指针，只允许平台审核发布的技能；本文讲落点与版本，市场契约看 [`design/capability-market.md`](design/capability-market.md) | ✅ |
 | [`../deploy/litellm/README.md`](../deploy/litellm/README.md) | LiteLLM 网关部署说明（#117）：模型目录与上游凭据的唯一事实源（`store_model_in_db: true`）、`--profile litellm` 才起、portal 的 LLM 腿经它路由、admin API 薄代理、镜像 pin（上游 release + digest）、建库与初始化步骤 | ✅ |
 | [`../portal/README.md`](../portal/README.md) | portal 服务自述：零框架 `node:http` 的目录结构（`src/config.js` / `db.js` / `migrate.js` / `auth.js` / `http.js` / `cli.js`）、Vue SPA 产物注入 `static/app/` 的静态映射、前端构建与 `typecheck` / 单测命令 | ✅ |
