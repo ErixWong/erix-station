@@ -587,20 +587,20 @@ S1 → S2 → S3 run serially; S4 depends on S3's API shape, but its tests may b
 
 ---
 
-## 15. 已知缺口（写在这里，不假装没有）
+## 15. Known gaps (stated here rather than pretended away)
 
-1. **判定调用的 token 不进 `usage_ledger`**（与 AI 改名同一条口子）。要记账是另一单，口径（按 FDE / 按会话）要先定。
-   面板上那个"今天 N 次 · X token"只算**督促 run**，不含判定本身。
-2. **判定是"看证据"而不是"跑证据"**：它不能自己 grep / 读文件。若实测误判率高，第一顺位是补证据包
-   （§5.1 加一条"最后 5 次工具调用名"），第二顺位才是换容器内审查 run（§5.4 已留缝）。
-3. **没有可靠的"人在不在看"信号**：`macro-kinds.js:105` 的 `human_present` 是**声明了但没人算**的跳过原因，
-   而 portal 能拿到的最强信号只有"用户发过消息"（`users.last_activity_at`）与进程内 SSE 连接（多端不可聚合）。
-   ⇒ v1 不做在场判定：用户开着页面但没说话时，教练仍会按间隔催。开关是自选的，这是可接受的代价；要做需先有 presence 面。
-   缓解：§10.3 保证教练**不会让用户发送失败**。
-4. **跨会话不联动**：教练只管一个会话。同项目多会话并行时，两边可能各催各的（D8 修订后项目目录不锁，这是已知取舍）。
-5. **上游能力缺口**（按 `AGENTS.md` §1 提到 erix-agent，不在本站绕）：引擎没有"模型想停时问宿主一次"的钩子
-   （`capabilities.hooks.nextUserTurn` 是**每个轮边界**无条件问，拿不到 `end_turn` 时刻）。有了它，教练就能在同一个 run 内接上，
-   省掉一次容器往返 + 一次上下文装配。
+1. **The verdict call's tokens do not go into `usage_ledger`** (the same gap as the AI rename). Accounting for them is a separate slice, and the basis (per FDE / per session) has to be decided first.
+   The "today N times · X tokens" figure on the panel counts only **nudge runs**, not the verdict itself.
+2. **The verdict "looks at evidence" rather than "runs evidence"**: it cannot grep / read files on its own. If the measured misjudgment rate is high, the first priority is to enrich the evidence pack
+   (add an entry "the last 5 tool-call names" in §5.1); the second priority is only to switch to an in-container review run (a seam is already left for it in §5.4).
+3. **There is no reliable "is a human watching" signal**: the `human_present` at `macro-kinds.js:105` is a skip reason that is **declared but computed by nobody**,
+   and the strongest signals portal can get are only "the user has sent a message" (`users.last_activity_at`) and in-process SSE connections (not aggregable across clients).
+   ⇒ v1 does no presence detection: when the user has the page open but says nothing, the coach will still nudge on the interval. The switch is opt-in, so this is an acceptable cost; to do it you first need a presence surface.
+   The mitigation: §10.3 guarantees the coach **will not let a user's send fail**.
+4. **No cross-session coupling**: the coach manages only one session. When multiple sessions in the same project run in parallel, each may nudge on its own (after the D8 revision the project directory is not locked; this is a known tradeoff).
+5. **Upstream capability gap** (raised to erix-agent per `AGENTS.md` §1, not worked around on this site): the engine has no "ask the host once when the model wants to stop" hook
+   (`capabilities.hooks.nextUserTurn` asks unconditionally at **every turn boundary**, so you cannot get the `end_turn` moment). With it, the coach could carry on within the same run,
+   saving one container round-trip + one context assembly.
 
 ---
 
