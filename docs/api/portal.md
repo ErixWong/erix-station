@@ -3022,36 +3022,36 @@ The two endpoints of this subsection are **a different thing** from §4.10's `bu
   an `llm_binding` change item in the outbox (route delivery depends on it). **If the transaction fails and a key was already freshly minted ⇒ the new key is deleted first, then the error is rethrown** (no orphan left behind).
 - **A full `api_key` never appears in a response** (the virtual key plaintext exists only during the one step that mints it; once it leaves the interface it has gone through `maskKey`).
 
-### 4.11 文件预览五通道（issue #366 / #795）
+### 4.11 The five file-preview channels (issue #366 / #795)
 
-> 规格：issue #366（通道骨架）+ #795（Office/压缩包改前端渲染）；实现：`portal/src/dirs.js`
-> （`resolveJailedFile`/`openFileStream`）、`portal/src/previewmiss.js`、
-> `portal/frontend/src/lib/previewRoute.ts` 与 `portal/frontend/src/components/`（Office*/ZipListing）。
+> Spec: issue #366 (the channel skeleton) + #795 (Office / archives moved to front-end rendering); implementation: `portal/src/dirs.js`
+> (`resolveJailedFile`/`openFileStream`), `portal/src/previewmiss.js`,
+> `portal/frontend/src/lib/previewRoute.ts` and `portal/frontend/src/components/` (Office*/ZipListing).
 
-前端按扩展名把每个文件路由到五个通道之一（`previewChannel()`，前后端扩展名单互相钉死）：
+The front end routes every file to one of five channels by extension (`previewChannel()`; the front-end and back-end extension lists are pinned against each other):
 
-| 通道 | 格式 | 链路 |
+| Channel | Formats | Link |
 |---|---|---|
-| `native-json` | 文本/md/小图片 | `GET /api/file`（缺省 json，§P6 老行为一字不变） |
-| `native-stream` | pdf/音视频/大图 | `GET /api/file?mode=stream`（Range/206，`<object>`/`<video>`/`<audio>`） |
-| `native-office` | docx/xlsx/xls/pptx | 前端渲染库直接画（docx-preview / SheetJS / pptx-preview），**字节走 `GET /api/file?mode=stream`**；>20MB 或渲染失败 ⇒ 降级下载 |
-| `native-zip` | zip | 前端 jszip 只列目录（不解压、不单项下载），字节同上 |
-| `other` | 未知 | 只给下载（`?mode=download`） |
+| `native-json` | text / md / small images | `GET /api/file` (defaults to json; §P6's old behaviour, word for word unchanged) |
+| `native-stream` | pdf / audio-video / large images | `GET /api/file?mode=stream` (Range/206, `<object>`/`<video>`/`<audio>`) |
+| `native-office` | docx/xlsx/xls/pptx | a front-end rendering library draws it directly (docx-preview / SheetJS / pptx-preview), and **the bytes go through `GET /api/file?mode=stream`**; >20MB or a failed render ⇒ degrade to download |
+| `native-zip` | zip | the front-end jszip only lists the directory (no extraction, no per-entry download), bytes as above |
+| `other` | unknown | download only (`?mode=download`) |
 
-**`GET /api/file` 的 `mode` 参数**：`json`（缺省，旧行为）/ `stream` / `download`。stream 通道：
-单 Range → `206`（`Accept-Ranges: bytes`；不可满足 → `416`；多 Range/非法头当无 Range 降级整身 `200`）；
-MIME 白名单（位图/pdf/mp4/webm/mov/mp3/wav/ogg/m4a），**白名单外一律 `application/octet-stream`
-且强制 `attachment`**，`text/html` 永不直出（同源 XSS 红线）；上限 512MB（`413`），不读进内存。
-所有流式响应都带 `X-Content-Type-Options: nosniff`（防浏览器把 octet-stream 嗅探成可执行文档）。
-**`.svg` 等活动内容一律降级为 `application/octet-stream` + `attachment`（不内联，issue #771）**：
-SVG 内嵌 `<script>`/`onload`，以 `image/svg+xml` 内联直出时脚本在 portal 源里执行，和 `text/html`
-是同一条红线。JSON 通道的 `.svg` 不变（`kind: 'image'` 的 data URL，前端 `<img>` 里的 SVG 不执行脚本）。
-JSON 通道的 415/413 同时写 `preview_miss_stats` 埋点（见下）。
+**The `mode` parameter of `GET /api/file`**: `json` (the default, the old behaviour) / `stream` / `download`. On the stream channel
+a single Range → `206` (`Accept-Ranges: bytes`; unsatisfiable → `416`; multiple Ranges or a malformed header count as no Range and degrade to a whole-body `200`);
+a MIME whitelist (bitmaps / pdf / mp4 / webm / mov / mp3 / wav / ogg / m4a), and **anything outside the whitelist is `application/octet-stream`
+with `attachment` forced**, `text/html` is never served inline (the same-origin XSS red line); the cap is 512MB (`413`), and nothing is read into memory.
+Every streaming response carries `X-Content-Type-Options: nosniff` (so a browser cannot sniff octet-stream into an executable document).
+**Active content such as `.svg` is always downgraded to `application/octet-stream` + `attachment` (never inline, issue #771)**:
+SVG embeds `<script>`/`onload`, and when it is served inline as `image/svg+xml` those scripts execute inside the portal's own origin, which is
+the very same red line as `text/html`. The `.svg` behaviour of the JSON channel is unchanged (a data URL of `kind: 'image'`; an SVG inside the front end's `<img>` does not run scripts).
+The JSON channel's 415/413 also write a `preview_miss_stats` telemetry row (see below).
 
-**`GET /api/admin/preview-misses?days=14`**（管理员）→ `{ days, items: [{day, kind, ext, hits, last_seen_at}] }`。
-埋点表 `preview_miss_stats`（迁移 0023）按 日×`kind|ext` UPSERT 聚合，kind ∈ `unsupported`/`too_large`，
-ext 来自 `path` 末段（无扩展名记 `(none)`，路径不入库）；写失败只 `warn` 不拖预览。
-用途：看真实需求面再决定要不要把某格式提进原生白名单。
+**`GET /api/admin/preview-misses?days=14`** (admin) → `{ days, items: [{day, kind, ext, hits, last_seen_at}] }`.
+The telemetry table `preview_miss_stats` (migration 0023) UPSERT-aggregates by day × `kind|ext`, with kind ∈ `unsupported`/`too_large`,
+and ext taken from the last segment of `path` (no extension is recorded as `(none)`, and the path itself is never stored); a failed write only `warn`s and never drags the preview down.
+Purpose: look at the real demand surface before deciding whether some format deserves promotion into the native whitelist.
 
 ### 4.12 管理台邮件通道配置（`/api/admin/mail/*`，#449）
 
