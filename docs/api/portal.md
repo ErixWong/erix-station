@@ -6044,27 +6044,27 @@ Response `200`:
 
 > ⚠️ **in P1 this endpoint may be temporarily unimplemented**: then it returns `501`, error code `not_implemented` (`retryable: false`). **worker degradation behavior**: the adapter maps `501 not_implemented` to the recall tool being "unavailable", and the engine continues this round **without recall capability** (judge may record `degraded`, §5.3 type 12)——**a run is not interrupted because recall is missing**; the contract shape is retained and filled in later in phases.
 
-### 9.8 checkpoint（U8/U9）——**已退役**（issue #640）
+### 9.8 checkpoint (U8/U9)——**retired** (issue #640)
 
-> **这四个端点不存在了**：`PUT/GET /api/internal/runs/:id/checkpoint{,/latest}`（U8/U9）与
-> `PUT/GET /api/internal/transcript/:key/checkpoint{,/latest}`（S3/S5 编号见 §9.8b 的表）。
-> 带**有效**内部认证打过去得到的是 `404 not_found`（不是 405、不是 500）——判据：
-> `portal/test/http-runstate.test.js` 的「#640 退役回归」那条用例。
+> **These four endpoints no longer exist**: `PUT/GET /api/internal/runs/:id/checkpoint{,/latest}` (U8/U9) and
+> `PUT/GET /api/internal/transcript/:key/checkpoint{,/latest}` (S3/S5; their numbering is in the §9.8b table).
+> Hitting them with **valid** internal auth yields `404 not_found` (not 405, not 500)——the evidence is
+> the case in `portal/test/http-runstate.test.js` whose title begins with `#640 退役回归`——retirement regression, at line 226.
 
-**为什么删**：erix-agent 0.33.0（上游 #838 S2，本站 #530）把 run snapshot 整个退役，引擎不再调
-`saveRunSnapshot` / `loadLatestRunSnapshot`（0.33.0 源码现查零命中），恢复只靠账本
-（`transcript_rounds` + `transcript_recovery_rows`）。本站随即拆掉整条竖切：runner 侧两个 store 方法与
-agentd 的四条转发、portal 侧四个路由与四个存储函数、以及承载它的快照表（迁移
-`0041-retire-run-checkpoints.sql` `DROP TABLE`）。真库现查：17 行 / 565,248 B、
-`max(updated_at)` = 2026-11-11（0.33 上线后零写入）、FK 是 child 端且零视图/触发器依赖。
+**Why they were removed**: erix-agent 0.33.0 (upstream #838 S2, this site #530) retired the run snapshot entirely, so the engine no longer calls
+`saveRunSnapshot` / `loadLatestRunSnapshot` (zero hits when grepping the 0.33.0 source); recovery relies only on the ledger
+(`transcript_rounds` + `transcript_recovery_rows`). This site then tore out the whole vertical slice: the two runner-side store methods and
+the four agentd forwards, the four portal-side routes and four storage functions, plus the snapshot table backing it (migration
+`0041-retire-run-checkpoints.sql` `DROP TABLE`). Live-DB check: 17 rows / 565,248 B,
+`max(updated_at)` = 2026-11-11 (zero writes since 0.33 went live), the FK is on the child side with zero view/trigger dependencies.
 
-**编号与历史口径**：U8/U9/S3/S4 的号**不回收**；本节以下旧内容（revision CAS、`checkpoint_stale`、
-`204` 语义、0034 的终态读空注记）作为历史保留在 git 历史里，**不再是活契约**。
+**Numbering and historical wording**: the U8/U9/S3/S4 numbers are **not reused**; the older content below this section (revision CAS, `checkpoint_stale`,
+`204` semantics, the 0034 note about terminal runs reading empty) is kept in git history as history and **is no longer a live contract**.
 
-**仍成立的同名物**（别一起删掉）：错误码 `checkpoint_failed` 仍是**可重试码值域**里的历史值
-（旧档案的重试判定要读它，`runner/lib/termination.js` 写明理由）；`persistence_error.phase` 的
-`checkpoint_before_tool` / `checkpoint_after_tool` 仍要能在旧事件/旧终态里显示；
-事件流里的 `checkpoint` 事件类型、run-state 里恒为 0 的 `deterministic.errors.checkpoint` 与这张表无关。
+**Same-named things that still stand** (do not delete them along with the endpoints): the error code `checkpoint_failed` is still a historical value
+inside the **retryable code domain** (retry decisions for old archives must read it; `runner/lib/termination.js` states the reason); the
+`checkpoint_before_tool` / `checkpoint_after_tool` phases must still be displayable in old events and old terminal states;
+the `checkpoint` event type in the event stream, and the always-0 `deterministic.errors.checkpoint` in run state, are unrelated to this table.
 
 ### 9.8a runstate（saveRunState / loadRunState，0.9.0 八方法契约，issue #43）
 
