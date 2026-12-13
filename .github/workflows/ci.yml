@@ -11,6 +11,10 @@
 # 261125 再裁定：**连 PR 触发也去掉**——单人仓库里同一套命令本地跑只要 20 秒，
 # 没必要每次 push 都占一轮 runner 分钟。门禁靠提交前本地 `npm test`，CI 只在你要的时候跑。
 #
+# 261214：文档形状闸（`check:doc-map` / `check:doc-lang-pairs` / 新增的 `check:doc-dates`）都挂在
+#   `npm test` 链尾 ⇒ 下面的腿②（`npm test`）自动覆盖它们，不另开一条腿（REQUIRED_LEGS 只管「必须真跑的
+#   真库腿」，文档闸不该进去——它没有 TEST_DATABASE_URL 也该绿）。单独跑：`npm run check:doc-dates`。
+#
 # 改成本地手动的：
 #   真数据库测试：npm run check:ci-legs（需 TEST_DATABASE_URL，见 docs/testing.md §2.2.1）
 #   前端        ：npm run check:frontend（= typecheck + vitest，判定只认退出码）
