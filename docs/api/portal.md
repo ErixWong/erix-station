@@ -1315,33 +1315,33 @@ User-facing "my own usage". **Directly delegates** to `getFdeBudgetUsage` (no lo
 
 ---
 
-### 2.16 本人 Git 凭据三件套：`/api/me/git-credential`（#777 A4 补登记）
+### 2.16 The self Git-credential trio: `/api/me/git-credential` (#777 A4 retroactive registration)
 
-这是 §10（**管理员**面 `PUT|GET|DELETE /api/admin/fdes/:fdeName/git-credential`）的**自服务对应面**：
-只有两个差异——**人从会话取**、**方法集不同**。实现：`http.js:1415-1453` + `portal/src/git-credential.js`。
+This is the **self-service counterpart** of §10 (the **admin** side `PUT|GET|DELETE /api/admin/fdes/:fdeName/git-credential`):
+There are only two differences —— **the person is taken from the session** and **the method set differs**. Implementation: `http.js:1415-1453` + `portal/src/git-credential.js`.
 
-- **谁能调**：`requireSession`（任何已登录用户，**没有角色门**——admin 走同一条码路）。`fde_name` **一律取
-  `session.user.fde_name`**，不接受任何路径/query/body 里的名字 ⇒ **结构上看不了别人的凭据**（与 §2.14/§2.15 同一口径）。
-  账号没分配 `fde_name` ⇒ `400 fde_name_required`（`http.js:1417-1420`，不是 403：「不是权限不够，是这个账号没有可写的地方」）。
-  其余方法 ⇒ `405 method_not_allowed`（`http.js:1452`）。
-- **`GET` 响应（逐字）**：`{ "items": [ { host, protocol, username, token } ] }`——`token` **永远是掩码**，
-  形态是 `****` + 后 4 位（不足 4 字 ⇒ 整个 `****`，`git-credential.js:263-265`）；**响应里不存在明文密钥这一回事**。
-  来源是**两份文件**（平台那份优先，遗留 home 那份只读展示；同 host 两处都有时取平台那份，因为那才是实际生效的）；
-  **`username` 或 `token` 缺任一就不列这一行**（`git-credential.js:512-539`）。
-- **`PUT` 请求**：走 §1.5 的 `Content-Type` 闸（这条**有** `requireJson`）+ 体 `{ host, username, token, protocol? }`。
-  校验全部 `400 validation_failed`，`details.field` 逐字是 `host` / `username` / `token` / `protocol`
-  （`git-credential.js:35-58`、`:338-353`）：`host` 必为合法 DNS 主机名且 ≤253（带 `://`、路径、端口以外的东西都拒），
-  `username` 非空且 ≤255 不含控制字符，`token` 非空且 ≤**4096**，`protocol` 只 `http`/`https`（可缺）。
-  ⚠ **`host` 不必先在 `git_hosts` 注册**：查不到就用 `https`（`git-credential.js:355-370`），本站**不拦**。
-  成功 `200 {host, username, configured: true}`——**三个字段里没有 `token`**（不回显，也不回掩码）。
-- **`DELETE` 请求与管理员面的关键差异**：本面是 **JSON body `{host}`**（`requireJson` + `readJsonBody`，
-  `http.js:1442-1450`），而 §10 的管理员面是 **`?host=<host>` 查询参数**。两个面形状不同，抄错就是 `400`。
-  成功 `200 {host, deleted: true|false}`——平台文件里本来就没这个 host ⇒ `deleted:false` 且**仍 `200`**
-  （天然幂等，不是 404）。副作用：重写平台文件 + 清遗留 home 文件的同 host 行 + 抹对应的 `git-cli` 配置。
-- **副作用与审计**：写目标 = 平台独占的 `platform/git/credentials`（mode `0644`，容器内 ro 挂载，
-  `git-credential.js:18-19`）；`PUT` 另写 `audit_log`（`admin.git_credential_set`）、`DELETE` 写
-  `admin.git_credential_deleted`——**details 只有 `fde_name` / `host` / `deleted`，从结构上不可能泄 token**。
-  `PUT` **不碰**遗留 home 文件（旧代次容器只认它，清了会当场断认）。
+- **Who can call**: `requireSession` (any logged-in user, **no role gate** —— admin goes through the same code path). `fde_name` is **always taken from
+  `session.user.fde_name`**, and no name in any path/query/body is accepted ⇒ **structurally you cannot see someone else's credential** (same convention as §2.14/§2.15).
+  If the account has no `fde_name` assigned ⇒ `400 fde_name_required` (`http.js:1417-1420`, not 403: "it is not a lack of permission, it is that this account has nowhere writable").
+  Other methods ⇒ `405 method_not_allowed` (`http.js:1452`).
+- **`GET` response (verbatim)**: `{ "items": [ { host, protocol, username, token } ] }` —— `token` is **always masked**,
+  the form is `****` + the last 4 characters (fewer than 4 chars ⇒ the whole `****`, `git-credential.js:263-265`); **there is no such thing as a plaintext secret in the response**.
+  the source is **two files** (the platform one takes priority, the legacy home one is shown read-only; when the same host exists in both, the platform one is used because it is the one actually in effect);
+  **if either `username` or `token` is missing, the row is not listed** (`git-credential.js:512-539`).
+- **`PUT` request**: goes through the §1.5 `Content-Type` gate (this one **has** `requireJson`) + body `{ host, username, token, protocol? }`.
+  all validation is `400 validation_failed`, and `details.field` is verbatim `host` / `username` / `token` / `protocol`
+  (`git-credential.js:35-58`, `:338-353`): `host` must be a valid DNS hostname and ≤253 (anything with `://`, a path, or a port is rejected),
+  `username` is non-empty and ≤255 with no control characters, `token` is non-empty and ≤**4096**, `protocol` is only `http`/`https` (optional).
+  ⚠ **`host` need not be pre-registered in `git_hosts`**: if not found, use `https` (`git-credential.js:355-370`); this site **does not block it**.
+  success `200 {host, username, configured: true}` —— **none of the three fields contains `token`** (no echo, not even masked).
+- **The key difference between the `DELETE` request and the admin side**: this side uses a **JSON body `{host}`** (`requireJson` + `readJsonBody`,
+  `http.js:1442-1450`), whereas the admin side of §10 uses the **`?host=<host>` query parameter**. The two sides have different shapes; copying the wrong one yields `400`.
+  success `200 {host, deleted: true|false}` —— if the platform file never had this host ⇒ `deleted:false` and **still `200`**
+  (naturally idempotent, not 404). Side effects: rewrite the platform file + clear the same-host lines from the legacy home file + wipe the corresponding `git-cli` config.
+- **Side effects and audit**: the write target = the platform-exclusive `platform/git/credentials` (mode `0644`, mounted ro inside the container,
+  `git-credential.js:18-19`); `PUT` additionally writes `audit_log` (`admin.git_credential_set`), and `DELETE` writes
+  `admin.git_credential_deleted` —— **details contains only `fde_name` / `host` / `deleted`, so leaking the token is structurally impossible**.
+  `PUT` **does not touch** the legacy home file (old-generation containers only recognize it; clearing it would break authentication on the spot).
 
 ### 2.17 `GET /api/health`（就绪探针，#777 A4 补登记）
 
