@@ -1166,8 +1166,8 @@ station-portal user enable  --login <login>
 
 | 字段 | 语义 | 来源（**不新增配置项**） |
 |---|---|---|
-| `userBaseUrl` | 用户面（`station.<伞域>`）的对外 base URL，`scheme://host[:port]` | `config.portalPublicBaseUrl`，即 `resolvePublicBaseUrl()` 的产物——**就是今天喂给 agentd 的 `ERIX_STATION_BASE_URL` 那一个**（§9），前端/容器/预览 URL 共用同一口径；**只在用户面下发**，管理台面不出现本键 |
-| `adminBaseUrl` | 管理台（`admin.<伞域>:9443`）的对外 base URL | `config.adminPublicBaseUrl`（A1 的 `resolveAdminPublicBaseUrl`：`https://<adminHost>[:<adminPort>]`，**443 时不带端口**，与 websecure 分支同口径）；**只在管理台面下发**，用户面不出现本键 |
+| `userBaseUrl` | 用户面（`station.<伞域>`）的对外 base URL，`scheme://host[:port]` | `config.portalPublicBaseUrl`，即 `resolvePublicBaseUrl()` 的产物——**就是今天喂给 agentd 的 `ERIX_STATION_BASE_URL` 那一个**（§9），前端/容器/预览 URL 共用同一口径；**只在用户面下发**，管理台面不出现本键（值原样发自 portal/src/http.js:1459） |
+| `adminBaseUrl` | 管理台（`admin.<伞域>:9443`）的对外 base URL | `config.adminPublicBaseUrl`（A1 的 `resolveAdminPublicBaseUrl`：`https://<adminHost>[:<adminPort>]`，**443 时不带端口**，与 websecure 分支同口径）；**只在管理台面下发**，用户面不出现本键（值原样发自 portal/src/http.js:1453） |
 
 **三条口径（都写进了单测）**：
 
