@@ -2238,22 +2238,22 @@ Called on demand (when the user presses the button) **once** against an OpenAI-c
   "the title is the first message" does not mean the wiring is broken; the two are told apart by the logs (a warn = wiring/gateway, no log = the threshold was not hit).
 - **Key discipline**: the LiteLLM virtual key goes only into the `Authorization` header, and **never into logs / error messages / responses** (a key echoed back by the upstream is redacted as well).
 
-请求体：无（空 JSON `{}`）。
+Request body: none (empty JSON `{}`).
 
-响应 `200`：
+Response `200`:
 
 ```json
 { "session": { "id": "s_1", "title": "登录页白屏修复", "title_source": "manual", "...": "..." } }
 ```
 
-错误：
+Errors:
 
-| HTTP | code | 场景 |
+| HTTP | code | scenario |
 |---|---|---|
-| 404 | `not_found` | session 不存在 / 不属本人 / 已归档（同 §4.2 PATCH） |
-| 409 | `llm_not_configured` | **只看会话属主 FDE 的 active binding**（#802 现验纠偏）：不存在 `state='active' AND gateway='litellm' AND api_key 非空 AND main_model_id IS NOT NULL` 的行 ⇒ 在**建 run 之前**就拒（判据自 issue #905 起住在 `llm.js` 的 `assertFdeLlmReady`，由**写 `runs` 的唯一出口** `sessions.js` 的 `postMessage` 在开业务事务之前调用 ⇒ 人发消息 / 宏任务 run / 只读审查 run **三条路一并拦**；单测 `portal/test/message-precheck.test.js` 与 `portal/test/llm-precheck-chokepoint.test.js`）。⚠ 旧措辞「**且无启用的 text provider+model**」是已退役 Station provider 目录的遗留（现源码**没有**目录回退，本节正文 `:2112` 早就是 binding-only），别再照旧措辞理解 |
-| 409 | `no_user_messages` | 会话还没有用户消息（无可用上下文） |
-| 502 | `llm_upstream_failed` | 上游超时 / 非 2xx / 响应无可用标题。`details` 给结构化原因（`{reason: 'timeout', timeoutMs}` / `{reason: 'network'}` / `{reason: 'upstream_status', status}`），**只放状态码与耗时上限，绝不含 key**（#255 起沿用的 `details` 附加结构，见 §2 错误体） |
+| 404 | `not_found` | session does not exist / is not owned by the caller / already archived (same as §4.2 PATCH) |
+| 409 | `llm_not_configured` | **looks only at the session owner FDE's active binding** (#802 live-verification correction): no row satisfying `state='active' AND gateway='litellm' AND api_key 非空 AND main_model_id IS NOT NULL` exists —— `非空` = non-empty, the author's shorthand inside the SQL-shaped span —— so it is rejected **before the run is created** (since issue #905 the criterion lives in `assertFdeLlmReady` of `llm.js`, called by `postMessage` of `sessions.js` —— **the sole exit that writes `runs`** —— before the business transaction opens ⇒ a human message / a macro-task run / a read-only review run, **all three paths are blocked together**; unit tests `portal/test/message-precheck.test.js` and `portal/test/llm-precheck-chokepoint.test.js`). ⚠ The old wording "**and no enabled text provider+model**" is a leftover of the retired Station provider catalogue (the current source has **no** catalogue fallback; the body of this section at `:2112` has long been binding-only), so do not read it the old way again |
+| 409 | `no_user_messages` | the session has no user message yet (no usable context) |
+| 502 | `llm_upstream_failed` | upstream timeout / non-2xx / the response carries no usable title. `details` gives a structured reason (`{reason: 'timeout', timeoutMs}` / `{reason: 'network'}` / `{reason: 'upstream_status', status}`), and **carries only the status code and the time limit, never the key** (the `details` add-on structure in use since #255, see the error body in §2) |
 
 ### 4.5b `GET /api/sessions/:id/coach`（coach S3，工单 `feat-261130-17`：读进度教练态）
 
