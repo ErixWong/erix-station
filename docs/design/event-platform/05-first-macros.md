@@ -424,38 +424,38 @@ not "open a new one each tick."
 
 ---
 
-## 5. 故意不做的组合（比做了什么更重要）
+## 5. Combinations explicitly not done (more important than what was done)
 
-| 组合 | 为什么不做 |
+| combination | why not done |
 |---|---|
-| E1 + A3（run 完再起一个 run） | **回环入口**。要做必须带深度上限 + 血统，第一版不开这个口子 |
-| E3 + A7（差集 ⇒ 停 run） | 平台自愈，不是宏（[09](03-macro-model-and-catalog.md) §14.6） |
-| E5 + A1（定时往用户会话投一句话） | 污染用户会话；定时要么起 run，要么只通知 |
-| **E2 + A3（灯红 ⇒ 自动让 AI 提交）** | **破坏性**：会把半成品/密钥/垃圾一起提交。D9 明确「写走 run 且要人点」 |
-| E1 + A8（失败 ⇒ 重建容器） | 平台自愈 |
-| E4 + 任何 | 挂账（[09](03-macro-model-and-catalog.md) §14.4） |
+| E1 + A3 (start another run after a run finishes) | **loop entry**. Doing it must carry a depth cap + lineage; the first version does not open this door |
+| E3 + A7 (the set difference ⇒ stop a run) | platform self-healing, not a macro ([09](03-macro-model-and-catalog.md) §14.6) |
+| E5 + A1 (schedule posting a line into the user's session) | pollutes the user session; a schedule either starts a run or only notifies |
+| **E2 + A3 (light red ⇒ auto-have the AI commit)** | **destructive**: it would commit half-finished work/secrets/junk all together. D9 is explicit that "writes go through a run and a person must click" |
+| E1 + A8 (failure ⇒ rebuild the container) | platform self-healing |
+| E4 + anything | deferred ([09](03-macro-model-and-catalog.md) §14.4) |
 
 ---
 
-## 6. 第一版真正要新写的（**四小格**）
+## 6. What the first version really has to write new (**four small cells**)
 
-| # | 要新写什么 | 量级 |
+| # | what to write new | scale |
 |---|---|---|
-| 1 | **评估循环**：每 N 秒求值一次所有 `level` 谓词（静默 + 定时） | 小 |
-| 2 | **宏表 + 执行器 + 幂等**：键 = `(macro, anchor, criterion, bucket)` | 中 |
-| 3 | **通知落地**：A5 需要一个 UI 落点；A4 需要一条「通知用」邮件模板路径 | 中 |
-| 4 | **可见面**：「今天为什么没触发」 | 小但**最容易被砍、最不能砍** |
+| 1 | **evaluation loop**: evaluate all `level` predicates every N seconds (silence + schedule) | small |
+| 2 | **macro table + executor + idempotence**: key = `(macro, anchor, criterion, bucket)` | medium |
+| 3 | **notification delivery**: A5 needs a UI landing spot; A4 needs a "for-notification" email template path | medium |
+| 4 | **visible surface**: "why didn't it fire today" | small but **the easiest to cut, the one that must not be cut** |
 
-**E1 零新建**：`runs.status` + `termination.reason` 已经在库里，只差一个读它的谓词。
-（原第 2 格「E3 差集计算」随 E3 一起挂账。）
+**E1 is zero new build**: `runs.status` + `termination.reason` are already in the DB, all that's missing is one predicate to read them.
+(the original cell 2 "E3 set-difference computation" is deferred along with E3.)
 
-**E5 也几乎零新建**：所谓「时钟源」就是评估循环上的一个谓词——
-「今天没有 `clock:<date>` 的触发记录 且 现在 ≥ HH:MM」。它不需要 cron 表、不需要定时器，
-只需要第 2 格那张幂等表。**静默告警用的是同一个循环。**
-⇒ 第一版的真实形状是「**一条边沿源 + 一个评估循环**」，而不是「两个源」。
+**E5 is also almost zero new build**: the so-called "clock source" is just one predicate on the evaluation loop ——
+"there is no `clock:<date>` trigger record today and now ≥ HH:MM". It needs no cron table, no timer,
+only the idempotence table of cell 2. **The silence alert uses the same loop.**
+⇒ the real shape of the first version is "**one edge source + one evaluation loop**", not "two sources".
 
-第 4 格的理由：站内历史上「配置了但没有消费者」的静默失败反复发生（#331 死光纤、#371 事件承接面）。
-一个**不触发**的宏和一个**坏了**的宏，在界面上长得一模一样 ⇒ 没有这一格，前面三格都不可信。
+The reason for cell 4: silently-failed "configured but with no consumer" has recurred in the station's history (#331 dead fiber, #371 event landing surface).
+a macro that **doesn't fire** and a macro that is **broken** look identical in the interface ⇒ without this cell, the three cells before it are all untrustworthy.
 
 ---
 
