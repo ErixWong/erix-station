@@ -6066,27 +6066,27 @@ inside the **retryable code domain** (retry decisions for old archives must read
 `checkpoint_before_tool` / `checkpoint_after_tool` phases must still be displayable in old events and old terminal states;
 the `checkpoint` event type in the event stream, and the always-0 `deterministic.errors.checkpoint` in run state, are unrelated to this table.
 
-### 9.8a runstate（saveRunState / loadRunState，0.9.0 八方法契约，issue #43）
+### 9.8a runstate (saveRunState / loadRunState, the 0.9.0 eight-method contract, issue #43)
 
-0.6.0 起引擎 `TranscriptStore` 契约要求 8 方法（run 前 fail-closed 校验，缺即 TypeError，host-upgrade-guide §2）；`saveRunState`/`loadRunState` 持久化/恢复引擎确定性 run state（resume 依赖），落 `runs.run_state jsonb`（schema.sql；不变式 3「DB 是状态真相」）。
+Since 0.6.0 the engine `TranscriptStore` contract requires 8 methods (fail-closed validation before the run starts; a missing one raises TypeError, host-upgrade-guide §2); `saveRunState`/`loadRunState` persist/restore the engine's deterministic run state (resume depends on it) into `runs.run_state jsonb` (schema.sql; invariant 3 "the DB is the source of truth for state").
 
-#### `PUT /api/internal/runs/:id/runstate`（saveRunState / markRunState 终态标记）
+#### `PUT /api/internal/runs/:id/runstate` (saveRunState / markRunState terminal marker)
 
-请求两种形态（合并写语义，`run_state = COALESCE(run_state,'{}') || patch`，并并入 `runId`）：
+The request has two shapes (merge-write semantics, `run_state = COALESCE(run_state,'{}') || patch`, with `runId` folded in):
 
 ```json
 { "run_state": { "stateVersion": 3, "deterministic": { "rounds": 2 }, "semantic": { "text": "…", "version": 1 } } }
 { "state": "succeeded" }
 ```
 
-- `{run_state}`：引擎 saveRunState 全量合并（deterministic + semantic）。
-- `{state}`：**引擎终态标记**（succeeded / unverified_error / guard_error / failed / aborted，0.9.0 `termination.js finish()`）——只合并 `state` 字段，**不触碰 `runs.status`**（宿主终态唯一权威仍是 §9.6 U2，runner §6.3-9）。
+- `{run_state}`: the engine's saveRunState full merge (deterministic + semantic).
+- `{state}`: **the engine's terminal marker** (succeeded / unverified_error / guard_error / failed / aborted, 0.9.0 `termination.js finish()`)——merges the `state` field only and **does not touch `runs.status`** (the sole authority over the host-side terminal state remains §9.6 U2, runner §6.3-9).
 
-响应 `200 {ok:true}`。错误：`400 validation_failed`（run_state 非对象 / 两种形态都缺）；`401/403/404` 同其余 run 作用域写端点；`409 lease_lost`；`409 run_terminal`（终态 barrier，写不再接受）；`429`；5xx 退避重试（§9.13）。
+Response `200 {ok:true}`. Errors: `400 validation_failed` (run_state is not an object / both shapes missing); `401/403/404` same as the other run-scoped write endpoints; `409 lease_lost`; `409 run_terminal` (terminal barrier, writes are no longer accepted); `429`; 5xx with backoff retry (§9.13).
 
-#### `GET /api/internal/runs/:id/runstate`（loadRunState）
+#### `GET /api/internal/runs/:id/runstate` (loadRunState)
 
-响应 `200 { "run_state": { ... } }`；从未写入 → `204`（adapter 返回 `undefined`，resume 按「无状态」正常继续）。**终态 run 仍可读**（~~读语义同 U9~~；U9 已随 #640 退役）。错误：`401/403/404`；非终态时 `409 lease_lost`；`429`；5xx 退避重试（§9.13）。
+Response `200 { "run_state": { ... } }`; never written → `204` (the adapter returns `undefined`, and resume continues normally as "no state"). **A terminal run is still readable** (~~read semantics same as U9~~; U9 was retired along with #640). Errors: `401/403/404`; `409 lease_lost` while non-terminal; `429`; 5xx with backoff retry (§9.13).
 
 ### 9.8b session transcript（S1–S6，issue #81 P2）
 
