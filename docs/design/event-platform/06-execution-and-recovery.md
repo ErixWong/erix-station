@@ -38,33 +38,33 @@ The check-in scenario must pick the latter: **independent failure visibility mat
 
 ---
 
-## 2. 「自动开新 session」：可以，但要一起做三件事
+## 2. "Open a new session automatically": yes, but do three things together
 
-`POST /api/sessions` 是普通 API，**没有「只能人建」的闸**。所以技术上成立。
-但只做这一半，一个月后这个功能会被关掉——三件事必须同时做：
+`POST /api/sessions` is an ordinary API with **no "humans-only creation" gate**. So it's technically feasible.
+But doing only this half, a month later the feature will get switched off —— the three things must be done at once:
 
-### 2.1 来源标记（`chat_sessions` 现在**没有**这一列）
+### 2.1 Origin marker (`chat_sessions` currently has **no** such column)
 
-**实测**：`chat_sessions` 的列是 `id / user_id / project_id / title / model / status / last_seq / created_at / updated_at`
-——**没有任何 origin/source 标记**。⇒ 机器人建的会话和人的会话在侧栏里**长得一模一样**。
+**[measured]**: the columns of `chat_sessions` are `id / user_id / project_id / title / model / status / last_seq / created_at / updated_at`
+—— **no origin/source marker of any kind**. ⇒ a bot-created session and a human's session **look exactly alike** in the sidebar.
 
-每天 1 个 = 一个月 30 个「AI 的日记本」混在你的项目会话里。这不是审美问题：
-用户会找不到自己的会话，然后关掉这个功能。
+1 a day = 30 "AI diaries" a month mixed into your project sessions. This isn't an aesthetic problem:
+users won't be able to find their own sessions, and then will turn this feature off.
 
-⇒ 必须加 `origin`（`human` / `macro:<name>`），侧栏**默认折叠**自动会话。
+⇒ you must add `origin` (`human` / `macro:<name>`), and the sidebar **collapses** automated sessions **by default**.
 
-### 2.2 确定性标题（不能靠 AI 起名）
+### 2.2 Deterministic titles (can't rely on AI to name them)
 
-AI 自动改名**默认是关的**（#114 的代码默认 + compose 默认 0）。新建会话的标题因此走降级链：
-**首条用户消息截断**。而宏投的首条消息是**模板文本** ⇒ **所有日报会话标题一模一样**，翻历史时无法区分。
+AI auto-renaming is **off by default** (the #114 code default + the compose default of 0). A new session's title therefore follows the fallback chain:
+**truncate the first user message**. And the first message a macro posts is **template text** ⇒ **every daily-report session title is identical**, indistinguishable when flipping through history.
 
-⇒ 宏生成的会话，标题由**平台写死**：`<宏名> · <日期>`（如 `每日日报 · 2026-11-08`），不参与自动改名。
+⇒ for sessions a macro generates, the title is **hardcoded by the platform**: `<macro name> · <date>` (e.g. `Daily report · 2026-11-08`), and it does not take part in auto-renaming.
 
-### 2.3 错峰（槽位很少是硬的）
+### 2.3 Staggering (few slots is a hard constraint)
 
-agentd 每个 FDE 串行。五条宏都在 09:00:00 触发 ⇒ 第 5 条可能 10:30 才跑，而「9 点的日报 10:30 到」已经失去意义。
+agentd runs each FDE serially. If five macros all fire at 09:00:00 ⇒ the 5th may not run until 10:30, and "a 9 o'clock report arriving at 10:30" has already lost its meaning.
 
-⇒ clock 源必须带 **jitter**（`09:00 ± N 分钟`），且**同一锚的多条宏之间要错开**。
+⇒ the clock source must carry **jitter** (`09:00 ± N minutes`), and **macros on the same anchor must be staggered from one another**.
 
 ---
 
