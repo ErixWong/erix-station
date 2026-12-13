@@ -8,6 +8,7 @@
 // ⚠ 枚举一律 import `@shared/macro-kinds`（契约 `10` 篇 §1 的单一真源）。
 // 本文件**不许**出现枚举字面量数组——防漂移：portal/test/macro-kinds-single-source.test.js。
 import { EVAL_INTERVAL_MS, SKIPPED_REASON, STALE_INTERVAL_MULTIPLE, STATUS, VERDICT } from '@shared/macro-kinds';
+import { ownValue } from './ownValue';
 
 /**
  * 水位线新鲜阈值（`09` 篇 §1.1：`now - last_evaluated_at > 3 × 评估间隔` 即陈旧）。
@@ -223,7 +224,10 @@ const VERDICT_KEY: Record<string, string> = {
  * 正是给「后端加了新判决而前端还没对译」准备的）。
  */
 export function verdictMessageKey(verdict: string | null | undefined): string {
-  const key = verdict ? VERDICT_KEY[verdict] : undefined;
+  // `verdict` 是服务端原文 ⇒ 只认自有属性（见 `lib/ownValue.ts#ownValue`）：旧写法
+  // `VERDICT_KEY['constructor']` 是继承来的函数（不是 `undefined`）⇒ 拼出
+  // `macro.verdict.function Object() …`。兜底形状原样不变：认不出 ⇒ `unclassified`。
+  const key = verdict ? ownValue<string | undefined>(VERDICT_KEY, verdict, undefined) : undefined;
   return `macro.verdict.${key ?? 'unclassified'}`;
 }
 
@@ -264,7 +268,10 @@ const DISPATCH_REASON_KEY: Record<string, string> = {
 };
 
 export function runReasonMessageKey(reason: string | null | undefined): string | null {
-  return reason ? DISPATCH_REASON_KEY[reason] ?? null : null;
+  // `reason` 是服务端原文 ⇒ 只认自有属性；**未知名返回 `null`**（旧写法 `?? null` 在
+  // `DISPATCH_REASON_KEY['constructor']` 上失效，会把继承来的函数当 i18n 键交给渲染侧）。
+  // `null` 的口径原样保留：调用方原样显示机器码，不吞、不渲染成空。
+  return reason ? ownValue<string | null>(DISPATCH_REASON_KEY, reason, null) : null;
 }
 
 /** `kind` → i18n 后缀（`macro.kind.*`）。 */
@@ -284,7 +291,8 @@ export function kindMessageKey(kind: string | null | undefined): string {
  * 未知 kind 退回 `unknown` 而不是返原枚举（否则原始枚举会直接出现在用户屏幕上，`09` §3.2）。
  */
 export function kindSuffixOf(kind: string | null | undefined): string {
-  const key = kind ? KIND_KEY[kind] : undefined;
+  // `kind` 是服务端原文 ⇒ 只认自有属性；认不出照旧退 `unknown`（不把原始枚举上屏）。
+  const key = kind ? ownValue<string | undefined>(KIND_KEY, kind, undefined) : undefined;
   return key ?? 'unknown';
 }
 
