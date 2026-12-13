@@ -1,523 +1,525 @@
-# 01 · 定位与可研：它是什么、做多少、怎么证明
+# 01 · Positioning and feasibility: what it is, how much of it we build, how to prove it
 
-> 状态：可研（2026-11-07）。**【实测】** / **【推断】** 逐条标注。
+> **Language:** English · [简体中文](01-decision-and-feasibility.zh.md)
+
+> Status: feasibility study (2026-11-07). Every claim is labelled **[measured]** / **[inference]**.
 
 ---
 
-## 1. 单位决定产品
+## 1. The unit decides the product
 
-| 平台 | 价值单位 | 交付的东西 |
+| Platform | Unit of value | What it delivers |
 |---|---|---|
-| n8n | **一次触发** | 一条流程 |
-| Dify | **一个应用 / 一次对话** | 一个给别人用的能力 |
-| Airflow / Temporal | **一次编排** | 一条可重跑的作业图 |
-| **本平台** | **一条被带证据关闭的工作项** | **一个结果** |
+| n8n | **one trigger** | one workflow |
+| Dify | **one app / one conversation** | a capability other people use |
+| Airflow / Temporal | **one orchestration** | a rerunnable job graph |
+| **This platform** | **one work item closed with evidence** | **an outcome** |
 
-这个区别不是修辞，它决定产品形状：**n8n/Dify 的用户是「给别人造东西的人」，我们的用户是「给自己找人干活的人」。**
+This difference is not rhetoric, it decides the shape of the product: **the users of n8n/Dify are people who build things for other people; our users are people who find someone to do the work for them.**
 
-## 2. 护城河不在「能编排」，在「能执行判据」
+## 2. The moat is not "being able to orchestrate", it is "being able to execute a criterion"
 
-n8n 的一个节点是**一次 API 调用**。本平台的一个动作是：
+A node in n8n is **one API call**. An action on this platform is:
 
-- **跑一遍测试，只认退出码 + 点名到用例名的 `not ok N`**
-- **逐字读 `git diff` 的 `+` 行，不许读 commit message**
-- **改一行它声称承重的代码，测试必须红**（变异探针）
-- **声明的字面值必须在本次工具返回里逐字找得到**
+- **run the tests, trusting only the exit code + the `not ok N` naming the case**
+- **read the `+` lines of `git diff` verbatim, reading the commit message is not allowed**
+- **change one line of the code it claims is load-bearing, the tests must go red** (mutation probe)
+- **a declared literal must be findable verbatim inside this tool return**
 
-**这四件事在 n8n / Dify 里表达不出来——不是难，是缺主语。** 它们需要一个有 shell、有 repo、
-有测试框架、有历史的**真机器**。而那正好是 station 已有的三件套合成品：
-**牢笼（L0）+ 账本（L1）+ 判决（本平台）**。
+**These four things cannot be expressed in n8n / Dify — not hard, but the subject is missing.** They need a real machine with a shell,
+a repo, a test framework and history. And that is exactly the composite of the three things station already has:
+**the cage (L0) + the ledger (L1) + the verdict (this platform)**.
 
-由此得到三条它们结构上做不到的事：
+From this follow three things they cannot do structurally:
 
-| | n8n | Dify | 本平台 |
+| | n8n | Dify | This platform |
 |---|---|---|---|
-| 活在哪跑 | 共享进程 | 共享进程 | **租户自己的容器 + jail + 独立 `/29`** |
-| 有无真文件系统 | ✗ | ✗ | ✓（真目录、真 git、真测试框架） |
-| 过程记录 | 执行日志 | 消息历史 | **transcript 账本**（折叠/压缩/终止语义，站内磨了六轮） |
-| 钱 | 按执行/席位 | 按 token/席位 | **per-租户虚拟 key 在边缘注入 + 按工作项归账** |
-| 正确性判据 | 「节点没报错」 | 「模型返回了」 | **「活落地了吗」** |
+| where the work runs | shared process | shared process | **the tenant's own container + jail + its own `/29`** |
+| a real file system | ✗ | ✗ | ✓ (a real directory, real git, a real test framework) |
+| the process record | execution log | message history | **the transcript ledger** (folding / compaction / termination semantics, honed over six rounds in-house) |
+| money | per execution / seat | per token / seat | **the per-tenant virtual key injected at the edge + attributed to the work item** |
+| the correctness criterion | "the node raised no error" | "the model returned" | **did the work land?** |
 
-## 3. 它们比我们强的地方（诚实版）
+## 3. Where they are stronger than us (the honest version)
 
-| | 它们赢 | 我们输 |
+| | they win | we lose |
 |---|---|---|
-| 集成广度 | n8n 几百个 connector | 只有 Gitea / git / npm / LLM 网关 |
-| 上手时间 | Dify 20 分钟出一个能用的 bot | 要容器 + FDE + digest pin |
-| 确定性 | n8n 确定、可复现、便宜 | 随机、贵（一个 run 的钱） |
-| 非技术用户 | 都能用 | 只有工程师能用 |
+| integration breadth | n8n's hundreds of connectors | only Gitea / git / npm / the LLM gateway |
+| time to get started | Dify: a usable bot in 20 minutes | needs a container + FDE + digest pin |
+| determinism | n8n is deterministic, reproducible, cheap | random, expensive (the money of one run) |
+| non-technical users | both can serve them | engineers only |
 
-⇒ **该用 n8n 的场景就别用本平台**：连一堆 SaaS、定时拉数据写表、发通知、审批流——这些已有便宜且确定的解。
-本平台只该出现在**「需要一个真机器 + 一个有历史的目录 + 一条能跑测试的判据」**的地方。
+⇒ **where n8n is the right tool, do not use this platform**: hooking up a pile of SaaS, pulling data into a table on a schedule, sending notifications, approval flows — these already have a cheap and deterministic solution.
+This platform should only show up where **a real machine + a directory with history + a criterion that can run tests** are needed.
 
-## 4. 真正危险的邻居
+## 4. The truly dangerous neighbours
 
-不是 n8n/Dify，是这两类：
+Not n8n/Dify, but these two kinds:
 
-1. **自主编码 agent + issue 队列**（Devin 类）。我们的差异：自托管（代码不出内网）、多租户牢笼、
-   账本与判决纪律、自己的 LLM 网关（成本可归因）。
-2. **平台团队用 Temporal + k8s job 自建「AI 运维」**。我们的差异：**他们得先花半年造牢笼和账本，我们已经造完了。**
+1. **An autonomous coding agent + an issue queue** (the Devin kind). Our difference: self-hosted (code never leaves the intranet), multi-tenant cages,
+   ledger and verdict discipline, our own LLM gateway (the cost is attributable).
+2. **A platform team building its own "AI operations" out of Temporal + k8s jobs**. Our difference: **they first have to spend half a year building the cage and the ledger, we have already built them.**
 
-⇒ 对外定位应是「**自托管、多租户、可判据的 AI 员工运行时**」——前一句是功能，后一句是唯一能赢的位置。
+⇒ The outward positioning should be "**a self-hosted, multi-tenant, criteria-checkable AI-employee runtime**" — the first half is a feature, the second is the only position where we can win.
 
-## 5. 两条会让我们「变成它们」的路
+## 5. Two roads that would turn us into them
 
-| 诱惑 | 会变成 | 防线 |
+| Temptation | What it would become | The defence line |
 |---|---|---|
-| **可视化编排器**（拖节点、连线、条件分支） | n8n | 规则只有四格：**状态迁移 → 动作 → 锚 → 预算**，无表达式、无编辑器。一旦有编辑器，就要跟 n8n 比 connector 数量——那一局必输 |
-| **Prompt 管理 / 模型目录 / RAG 产品化** | Dify | LLM 管理只为「**给员工发预算并归账**」服务。判据：*这个功能是让用户造东西给别人用，还是让用户给自己找人干活？* |
+| **a visual orchestrator** (drag nodes, draw wires, conditional branches) | n8n | A rule has only four cells: **state transition → action → anchor → budget**, no expressions, no editor. Once there is an editor, you have to compete with n8n on connector count — that game is lost for certain |
+| **Prompt management / model catalog / RAG productised** | Dify | LLM management serves only **"handing an employee a budget and attributing the cost"**. The criterion: *does this feature let users build things for other people to use, or get someone to do work for themselves?* |
 
-⚠ 第二条要盯住：station 现有的 LLM tab 已经是 Dify 的种子。
+⚠ The second one needs watching: station's existing LLM tab is already the seed of Dify.
 
 ---
 
-## 6. 与 erix-station 的关系
+## 6. The relationship to erix-station
 
-### 6.1 结论
+### 6.1 Conclusion
 
-> **station 是执行平面（让它能安全地跑起来），本平台是决策平面（让它值得跑、跑完算不算数）。**
-> 不是父子，不是 v1/v2，而是**同一栈的上下两层，各自独立发布，接缝由测试钉住**。
+> **station is the execution plane (it makes the work safe to run), this platform is the decision plane (it makes running worth it, and decides whether a finished run counts).**
+> Not parent and child, not v1/v2, but **the two layers of one stack, each released independently, with the seam pinned by tests**.
 
-### 6.2 代码称重（为什么说它「已经是下半身」）**【实测】**
+### 6.2 Weighing the code (why it is "already the lower half") **[measured]**
 
-`portal/src` 共 25048 行，按职能：
+`portal/src` is 25048 lines in total, by responsibility:
 
-| 职能 | 行数 | 是 FDE 专属吗 |
+| Responsibility | Lines | Is it FDE-specific |
 |---|---|---|
-| 执行底座（provisioner / ipam / routes / tls / materializer / portalloc / preview / onboarding / offboarding） | 6120 | **不是**，任何 agent 平台都要 |
-| 传输层（http / internal） | 6550 | 不是 |
-| 身份与钱（auth / llm / llm-gateway / llm-chat） | 2519 | 不是 |
-| 工作追踪（sessions / session-view / gitlight / queued-inputs / dirs） | 2955 | **一部分是** |
-| 其余（cli / idempotency / ratelimit / mail / git-mint 等） | ~6900 | 不是 |
+| execution substrate (provisioner / ipam / routes / tls / materializer / portalloc / preview / onboarding / offboarding) | 6120 | **no**, every agent platform needs it |
+| transport layer (http / internal) | 6550 | no |
+| identity and money (auth / llm / llm-gateway / llm-chat) | 2519 | no |
+| work tracking (sessions / session-view / gitlight / queued-inputs / dirs) | 2955 | **partly yes** |
+| the rest (cli / idempotency / ratelimit / mail / git-mint etc.) | ~6900 | no |
 
-⇒ 只有 12% 有「FDE 开发工位」的味道，其中真正专属的又只是一小块（`cwd = ~/projects/<project>` 这条锚、
-`gitlight` 的判据、预览端口）。
+⇒ Only 12% smells of an "FDE development station", and the truly specific part of that is only a small patch (the anchor `cwd = ~/projects/<project>`,
+the `gitlight` criterion, the preview port).
 
-### 6.3 但「agent + 容器」不是一个东西 **【实测】**
+### 6.3 But "agent + container" is not one thing **[measured]**
 
-`portal/src/internal.js` 的导出面 = 容器↔portal 的运行时契约，共 **52 个**，逐条归类：
+The export surface of `portal/src/internal.js` = the container↔portal runtime contract, **52** in total, classified item by item:
 
-| 类别 | 数量 | 例 |
+| Category | Count | Examples |
 |---|---|---|
-| **真·通用运行时** | **25** | `authenticateContainer` `claimRun` `releaseUndeliveredClaim` `releaseRun` `heartbeat` `reapExpiredRuns` `startReaperLoop` `setRunState` `broadcastStopRequest` `broadcastSteerRequest` `broadcastRevoke` `registerSseClient` … |
-| **引擎形状** | **23** | `putRound` `getTranscript` `recallTranscript` `putCheckpoint` `getLatestCheckpoint` `putSessionRound` `getSessionTranscript` `saveRunState` `loadRunState` `canonicalHash` `validateEventPayload` … |
-| **产品形状** | **4** | `assembleTicket` `createApproval` `getApproval` `drainQueueAfterRun` |
+| **genuinely general runtime** | **25** | `authenticateContainer` `claimRun` `releaseUndeliveredClaim` `releaseRun` `heartbeat` `reapExpiredRuns` `startReaperLoop` `setRunState` `broadcastStopRequest` `broadcastSteerRequest` `broadcastRevoke` `registerSseClient` … |
+| **engine shape** | **23** | `putRound` `getTranscript` `recallTranscript` `putCheckpoint` `getLatestCheckpoint` `putSessionRound` `getSessionTranscript` `saveRunState` `loadRunState` `canonicalHash` `validateEventPayload` … |
+| **product shape** | **4** | `assembleTicket` `createApproval` `getApproval` `drainQueueAfterRun` |
 
-关键事实：**那 23 个不是「通用存储」，它们是 erix-agent 自己的形状**——其中 15 个
-（9 个 transcript：`putRound` / `getTranscript` / `recallTranscript` / `putCheckpoint` / `getLatestCheckpoint`
-及 4 个 session 变体；6 个 run-state）**逐字就是 `TranscriptStore` 的接口**，用 HTTP 搬过去；
-另 8 个（`canonicalHash` / `validateEventPayload` / `postEvents` / `sanitizeListeners` 等）是引擎的事件/快照/校验形状。
+The key fact: **those 23 are not "general storage", they are the shape of erix-agent itself** — of which 15
+(9 transcript: `putRound` / `getTranscript` / `recallTranscript` / `putCheckpoint` / `getLatestCheckpoint`
+and 4 session variants; 6 run-state) are **verbatim the interface of `TranscriptStore`**, moved over HTTP;
+the other 8 (`canonicalHash` / `validateEventPayload` / `postEvents` / `sanitizeListeners` etc.) are the engine's event / snapshot / validation shapes.
 
-⇒ 把「agent」抽进底座，底座就**认识 erix-agent** 了。那它就不是底座，是「erix-agent 托管平台」——
-名字没错，但**不能叫基础设施**，因为基础设施的第一性质是不认识它的负载。
+⇒ Lift "agent" into the substrate and the substrate **knows about erix-agent**. Then it is no longer a substrate, it is an "erix-agent hosting platform" —
+the name is not wrong, but **it cannot be called infrastructure**, because infrastructure's first property is not knowing its workload.
 
-### 6.4 真正的分层：两张产品，三层
+### 6.4 The real layering: two products, three layers
 
 ```
-L0  runtime kernel   租户 · 牢笼(jail) · 网络/入口 · 租约/认领/心跳/回收 · 能力注入(虚拟 key)
-                      —— 不认识任何引擎，只知道「有个 workload 在领活、续租、要能力」
+L0  runtime kernel   tenant · cage (jail) · network / ingress · lease / claim / heartbeat / reap · capability injection (virtual key)
+                      —— knows no engine, only that "some workload is claiming work, renewing a lease, asking for a capability"
 L1  agent runtime    runs · transcript · termination · queue · run_state
-                      —— 故意耦合 erix-agent（就一个引擎，这是决定，不是缺陷）
-P1  erix-station     开发工位：projects · dirs · cwd 锚 · git 灯 · 预览端口
-P2  本平台           工作项 · 角色 · 契约 · 判据 · 源适配器
+                      —— deliberately coupled to erix-agent (there is one engine, that is a decision, not a defect)
+P1  erix-station     development station: projects · dirs · cwd anchor · git light · preview port
+P2  this platform    work item · role · contract · criterion · source adapter
 ```
 
-**L1 为什么不并进 L0**：L0 的契约能用一个**非 agent 负载**验证；L1 不能——它天生是「一个 LLM 工具的账本」。
-并成一层等于宣布「底座只能跑 agent」，那句话一旦写进文档，将来想跑爬虫/构建器就得改底座。
+**Why L1 is not merged into L0**: the contract of L0 can be validated by a **non-agent workload**; L1 cannot — by nature it is "the ledger of one LLM tool".
+Merging them into one layer amounts to declaring "the substrate can only run agents", and once that sentence is written into the documentation, wanting to run a crawler or a builder later means changing the substrate.
 
-**L1 为什么不并进 P1/P2**：两个产品都要 `runs` 和 `transcript`，复制一份就是第二个真相源。
+**Why L1 is not merged into P1/P2**: both products need `runs` and `transcript`, and copying one is a second source of truth.
 
-### 6.5 本平台的三条硬不变量
+### 6.5 The three hard invariants of this platform
 
-1. **零凭据**：不持 git token、不持 LLM key、不直连外部 API。需要凭据的探测走容器内探针。
-2. **零容器**：不起容器、不碰 docker socket。要执行 ⇒ 调 station 的 API。
-3. **零身份**：不建自己的登录。人就是 station 的人。
+1. **Zero credentials**: holds no git token and no LLM key, never connects to an external API directly. Probes that need credentials go through an in-container probe.
+2. **Zero containers**: starts no container, never touches the docker socket. To execute ⇒ call the station API.
+3. **Zero identity**: builds no login of its own. The people are station's people.
 
-> **这条最容易被破**：一旦它长出自己的登录页，你就有两套身份、两套权限、两套「这个人能看到什么」。
+> **This is the invariant most easily broken**: once it grows its own login page, you have two identity systems, two permission systems, two answers to "what can this person see".
 
-依赖方向因此是单向的：**本平台 → station，永不反向。** station 里一旦出现「员工」「工作项」「判据」这些词，接缝就没了。
+The dependency direction is therefore one-way: **this platform → station, never the reverse.** The moment the words "employee", "work item" or "criterion" appear inside station, the seam is gone.
 
-### 6.6 现在不抽取底座，理由与许可证
+### 6.6 Not extracting the substrate now: the reasons and the licence
 
-**不抽的三条理由（都有站内先例）**：
+**The three reasons for not extracting (each has an in-house precedent)**:
 
-1. **一个负载 = 没有「通用」的证据。** 两个产品今天跑的是同一个引擎 ⇒ L0 的「通用接口」从没被第二种负载验证过。
-   这是 D8（预支 worktree 复杂度后整块拆掉）、#247、§8.85（故意不传三个引擎新叶子）的同型错。
-2. **抽取的成本不在文件，在契约。** `internal.js` 里通用与引擎形状**交织在同一个导出列表里**；
-   `/api/internal/*` **没有任何版本标记**（本轮 grep 零命中）。⇒ 现在拆开，契约破了不会响，只会静默出错。
-3. **发布税会变三倍。** 今天一次发版：六文件 bump → main CI → tag → 拉三镜像（GHCR 实测时好时坏，
-   fde 镜像 422MB 单层 0 B/s 是常态）→ pin 三行 → `docker rm -f` 五台重建。三个产物 = 三套版本、三套 digest pin。
+1. **One workload = no evidence of "general".** Both products run on the same engine today ⇒ the "general interface" of L0 has never been validated by a second kind of workload.
+   This is the same kind of mistake as D8 (front-loading worktree complexity, then removing the whole block), #247, §8.85 (deliberately not passing the three new engine leaves).
+2. **The cost of extraction is not in the files, it is in the contract.** In `internal.js` the general shapes and the engine shapes are **interwoven in the same export list**;
+   `/api/internal/*` **carries no version marker at all** (zero grep hits this round). ⇒ Split it now and a broken contract would not ring, it would only fail silently.
+3. **The release tax would triple.** Today one release: bump six files → main CI → tag → pull three images (GHCR was measured as hit-or-miss,
+   the fde image at 422MB with a single layer at 0 B/s is the norm) → pin three lines → `docker rm -f` on five machines to rebuild. Three artefacts = three version lines, three digest pins.
 
-**抽取的许可证（可证伪）**：
+**The licence for extracting (falsifiable)**:
 
-> **L0 的成立不靠第二个产品，靠第一个「非 agent 负载」。**
+> **L0 stands not on a second product, but on the first non-agent workload.**
 
-最可能是**外部源的探针容器**（轮询 Gitea / `ls-remote` / npm `dist-tags`，拿凭据，**完全不调 LLM**）：
+The most likely one is **the probe container of an external source** (polling Gitea / `ls-remote` / npm `dist-tags`, holding credentials, **never calling an LLM at all**):
 
-| | agent 容器 | 探针容器 |
+| | agent container | probe container |
 |---|---|---|
-| 领活 | 领一个 run，跑工具循环 | 领一个观测任务，跑一次 HTTP |
-| 心跳 | 续租 + 捐带 listeners | 续租 + 捐带观测结果 |
-| 能力 | LLM 虚拟 key | 只读 git token |
-| 存储 | 要 `TranscriptStore`（L1） | **什么都不要** |
+| claiming work | claims a run, runs the tool loop | claims an observation task, makes one HTTP call |
+| heartbeat | renews the lease + carries listeners along | renews the lease + carries observation results along |
+| capability | the LLM virtual key | a read-only git token |
+| storage | needs `TranscriptStore` (L1) | **needs nothing** |
 
-⇒ 探针容器能只靠 L0 跑起来的那天，L0 才被证明是 L0。在那之前它只是「L1 的一部分被提前命名了」。
+⇒ The day a probe container can run on L0 alone is the day L0 is proven to be L0. Until then it is only "a part of L1 that got named early".
 
-### 6.7 现在寄宿在 station 下是对的
+### 6.7 Being hosted under station is the right call for now
 
-**不抽，但可以「命名」**。零成本、可回退的两件事：
+**Do not extract, but you can name it**. Two things that cost nothing and are reversible:
 
-1. 把 L0/L1/P1/P2 这个拓扑写进文档（本目录就是），消除「谁是父项目」这个反复出现的混乱。
-2. 一条机器可查的归属判据：`claimRun`/`heartbeat`/`reapExpiredRuns` 属 L0，`putRound`/`getSessionTranscript` 属 L1。
-   **注意这条判据只能先按函数判、不能按文件判**——这就是「接缝穿在文件中间」的代价，先承认它。
+1. Write the L0/L1/P1/P2 topology into the documentation (this directory is exactly that), removing the recurring confusion over "which one is the parent project".
+2. A machine-checkable ownership criterion: `claimRun`/`heartbeat`/`reapExpiredRuns` belong to L0, `putRound`/`getSessionTranscript` belong to L1.
+   **Note that this criterion can only be judged per function, not per file** — that is the price of "the seam running through the middle of a file", admit it up front.
 
 ---
 
-## 7. 两版：分裂轴是「事件源与作用对象的边界」
+## 7. Two editions: the split axis is "the boundary between event source and the object acted upon"
 
-### 7.1 三段式为什么错
+### 7.1 Why the three-tier split is wrong
 
-「简版 / 企业版 / 加强版」这种切法通常按功能切，中间那档永远是「加强版减功能」——
-**由减法定义的产品没有存在理由**。两档就够。
+A cut like "lite / enterprise / enhanced" usually splits by feature, and the middle tier is forever "the enhanced edition minus features" —
+**a product defined by subtraction has no reason to exist**. Two tiers are enough.
 
-### 7.2 分裂轴
+### 7.2 The split axis
 
-| | **简化版** | **威力加强版** |
+| | **the simplified edition** | **the powerful enhanced edition** |
 |---|---|---|
-| 事件 | **系统内**（自己的库/账本/容器/证书/端口/心跳） | 系统内 + **系统外**（git 远端、issue、npm、webhook） |
-| 动作 | **系统内**资源（会话、run、notes、容器、文件、路由、key） | 同上 + 写外部系统（评论/留痕） |
-| 语义源 | ❌ 不需要（内部事实都是机械可判的） | ✅ |
-| 凭据 | **零** | 有（在容器侧） |
-| 多租户 | 单实例、我们自己 | 有 |
-| 一句话 | **把平台自己的运维仪式自动化** | 把这件事变成产品 |
+| events | **inside the system** (its own database / ledger / containers / certificates / ports / heartbeats) | inside the system + **outside the system** (git remotes, issues, npm, webhooks) |
+| actions | resources **inside the system** (sessions, runs, notes, containers, files, routes, keys) | the same + writing into external systems (comments / leaving a trace) |
+| semantic source | ❌ not needed (internal facts are all mechanically decidable) | ✅ |
+| credentials | **zero** | yes (on the container side) |
+| multi-tenancy | a single instance, us ourselves | yes |
+| in one sentence | **automate the platform's own operations ritual** | turn this into a product |
 
-这个切法比我最初想的「谁提供执行」（调用方 CI vs 我们牢笼）好在三点：
+This cut is better than what I first thought of, "who provides the execution" (the caller's CI vs our cage), in three ways:
 
-1. **它可判。** 「外部」有硬边界（要不要凭据、要不要出网、要不要验签）；「谁提供执行」是软的。
-2. **它一次砍掉最贵的三块**：外部凭据、外部轮询/webhook、语义源。
-3. **它让第一版的客户就是平台自己**——唯一一种「不需要市场验证也能验证」的自证。
+1. **It is decidable.** "Outside" has hard boundaries (does it need credentials, does it need egress, does it need signature verification); "who provides the execution" is soft.
+2. **It cuts the three most expensive blocks at once**: external credentials, external polling / webhooks, the semantic source.
+3. **It makes the platform itself the customer of the first edition** — the only kind of self-proof that does not need market validation.
 
-⚠ **代价要认**：简化版不再有对外分发价值（没有 npm 包 / Action 给别人用）。它的价值只剩
-「把自己从八千行仪式里赎出来」——而这恰好是最实的价值，只是它不是生意。
-**这一点对「只做可研不做开发」的决定反而是支持的**：可研阶段不需要分发。
-
----
-
-## 8. 价值判断：客户数 = 1，值不值得做
-
-**按市场算：不值得。按你自己的时间算：非常值得。两件事不该混着说。**
-
-- 按市场：一个用户、无第二客户、无集成广度、无确定性 ⇒ 任何评估都会说「这是个内部工具」。
-- 按时间：你正在手做的那些事——**上游发版考据、部署核对、台账维护、砖化巡检、worker 报告复算、
-  变异性取证**——全是「重复 + 需要判断 + 每次都要翻八千行文档」的形状，而那正是**唯一一种
-  自动化收益大于成本的形状**。
-
-第一版的成功判据不该是「有多少员工」，而是：
-
-> **这周有没有哪一次，是「到点它来找我，并附上证据」，而不是「我记得要去看」。**
-
-这个判据可证伪，第一次就能达成，而且**它也是 n8n 给不了的东西**：n8n 能告诉你「有新版了」，
-不能告诉你「这次升级会红几格、证据在哪」。
-
+⚠ **The price has to be admitted**: the simplified edition no longer has outward distribution value (no npm package / Action for others to use). All that is left of its value is
+"buying itself out of eight thousand lines of ritual" — and that happens to be the most solid value there is, it is just not a business.
+**This actually supports the decision "feasibility study only, no development"**: the feasibility stage needs no distribution.
 
 ---
 
-**第 2 部分 · Scope：简化版 / 加强版各包含什么**
+## 8. Value judgement: number of customers = 1, is it worth doing
+
+**By the market: not worth it. By your own time: very much worth it. The two must not be stated as one.**
+
+- By the market: one user, no second customer, no integration breadth, no determinism ⇒ any assessment would say "this is an internal tool".
+- By time: the things you are doing by hand right now — **upstream release archaeology, deployment reconciliation, ledger upkeep, bricked-session inspection, recomputing a worker's report,
+  mutation forensics** — all of them have the shape "repetitive + needs judgement + every time you have to dig through eight thousand lines of documentation", and that is exactly **the only shape
+  in which the automation gain outweighs the cost**.
+
+The success criterion of the first edition should not be "how many employees", but:
+
+> **Was there this week a single occasion when it came to me on schedule, with evidence attached, instead of "I remember I should go and look".**
+
+This criterion is falsifiable, it can be met on the very first try, and **it is also something n8n cannot give you**: n8n can tell you "a new version exists",
+it cannot tell you "how many cells this upgrade will turn red, and where the evidence is".
+
 
 ---
 
-> 状态：可研（2026-11-07）。
-> 分裂轴 = **事件源与作用对象的边界**（系统内 / 系统外），不是「功能多少」。
-> 本文件只划边界，不排期、不定 DDL。
+**Part 2 · Scope: what the simplified edition and the enhanced edition each contain**
 
 ---
 
-## 9. 两版逐层对表
+> Status: feasibility study (2026-11-07).
+> The split axis = **the boundary between event source and the object acted upon** (inside the system / outside the system), not "how many features".
+> This file only draws the boundary, it schedules nothing and sets no DDL.
 
-| 层 | **简化版**（内部事件 → 内部资源） | **威力加强版** |
+---
+
+## 9. The two editions compared layer by layer
+
+| Layer | **the simplified edition** (internal events → internal resources) | **the powerful enhanced edition** |
 |---|---|---|
-| **判决层**（[03](02-event-model-and-verdict.md)） | ✅ **全部**（这就是它存在的理由） | ✅ 同一份实现 |
-| 证据形状 / 封闭枚举 | ✅ 全部 | ✅ 同一份 |
-| 源适配器 | ✅ 3~5 个**机械源**（git 灯、测试退出码、文件存在、账本事实） | ✅ 全量（机械 + 语义 + 人类） |
-| **语义源** | ❌ **不做** | ✅ |
-| 工作项（`subject`） | ❌ 用现成的锚（会话 / 目录 / 分支），不建新表 | ✅ 自己的账本 |
-| 角色 / 员工定义 | ❌ 一个规则就是一个角色，写死在配置里 | ✅ 可实例化 |
-| 工具面裁剪 | ❌ 不拥有工具 | ✅ |
-| 多租户牢笼（L0） | ❌ 用 station 现成的 | ✅ |
-| 身份 / 钱 / 入口 | ❌ 用 station 现成的 | ✅ |
-| 账本（transcript / 折叠 / 终止） | ❌ 用 station 现成的（L1） | ✅ |
+| **the verdict layer** ([03](02-event-model-and-verdict.md)) | ✅ **all of it** (this is its reason for existing) | ✅ the same implementation |
+| evidence shape / closed enumeration | ✅ all | ✅ the same one |
+| source adapters | ✅ 3~5 **mechanical sources** (the git light, the test exit code, file existence, ledger facts) | ✅ the full set (mechanical + semantic + human) |
+| **the semantic source** | ❌ **not done** | ✅ |
+| the work item (`subject`) | ❌ use the ready-made anchors (session / directory / branch), create no new table | ✅ its own ledger |
+| role / employee definition | ❌ one rule is one role, hard-coded in the configuration | ✅ instantiable |
+| tool-surface trimming | ❌ does not own tools | ✅ |
+| the multi-tenant cage (L0) | ❌ use station's existing one | ✅ |
+| identity / money / ingress | ❌ use station's existing ones | ✅ |
+| the ledger (transcript / folding / termination) | ❌ use station's existing one (L1) | ✅ |
 | dashboard | ❌ | ✅ |
-| DB | ❌（最多一份本地 JSON / 复用 station 库） | ✅ |
+| DB | ❌ (at most one local JSON / reuse the station database) | ✅ |
 
-**关键一格：简化版没有语义源。** 这不是砍功能，是硬约束——
-语义源 = 一个 run = 一次模型调用 = 需要 jail、需要钱、需要账本。三件都没有的时候，
-**「能机械判的绝不允许调用模型」这条原则自动成立**，而这恰好是简化版最该有的纪律。
+**The key cell: the simplified edition has no semantic source.** This is not cutting a feature, it is a hard constraint —
+a semantic source = one run = one model call = needs a jail, needs money, needs a ledger. When none of the three exists,
+**the principle "whatever can be decided mechanically must never call a model" holds automatically**, and that is exactly the discipline the simplified edition should have most.
 
 ---
 
-## 10. 简化版的事件面：五个，四个已有
+## 10. The event face of the simplified edition: five, four already exist
 
-**判据（[09](03-macro-model-and-catalog.md) §14.1）：有没有一个人，在不知道这件事的情况下会做错决定。**
+**The criterion ([09](03-macro-model-and-catalog.md) §14.1): is there a person who, without knowing this, would make a wrong decision.**
 
-| # | 事件 | 出处 | 今天的状态 | 不知道会做错什么 |
+| # | Event | Where it comes from | Its state today | What goes wrong by not knowing |
 |---|---|---|---|---|
-| E1 | run 终态（10 种 reason） | `runs.termination` | **已有**，只上了颜色 | 以为还在跑 / 以为成了 |
-| E2 | 收工灯（7 个 reason） | `gitlight.js` + `GET /api/git-light` | **已有**，**只上色，没有执行者** | 以为收工了，其实没提交 |
-| E3 | 端口对账（分配 vs 实际在听） | `port_allocations` × `port_observations` | **已有两张表**，差集没人算 | 以为预览能用，实际打不开 |
-| E4 | 服务证书（6 个可用 state，**四个静默**） | `tls-cert.js` + `verifyLiveCertificate` | **已有**，只上色 | 见 [09](03-macro-model-and-catalog.md) §14.4 |
-| E5 | 时钟 | —— | **需新建**（很小） | 以为检查过了 |
+| E1 | run terminal state (10 kinds of reason) | `runs.termination` | **already there**, only given a colour | thinking it is still running / thinking it succeeded |
+| E2 | the done-light (7 reasons) | `gitlight.js` + `GET /api/git-light` | **already there**, **only coloured, no executor** | thinking the work is signed off when nothing was committed |
+| E3 | port reconciliation (allocated vs actually listening) | `port_allocations` × `port_observations` | **both tables exist**, nobody computes the difference set | thinking the preview is usable when it will not open |
+| E4 | service certificates (6 usable states, **four of them silent**) | `tls-cert.js` + `verifyLiveCertificate` | **already there**, only coloured | see [09](03-macro-model-and-catalog.md) §14.4 |
+| E5 | the clock | —— | **needs building** (very small) | thinking it has been checked |
 
-> 结论修正：**「十个源零新建」是虚的。** 那个数字之所以好看，是因为它把平台的 bug（砖化/租约/镜像漂移）
-> 和统计数字（预览 415/413 分布）都算成了「事件源」。**从「系统里有什么」出发列表，一定会这样。**
+> Conclusion corrected: **“ten sources, zero new builds” was hollow.** The number looked good because it counted the platform's bugs (bricking / leases / image drift)
+> and the statistics (the 415/413 preview distribution) as “event sources” too. **Listing from “what is in the system” always ends up like this.**
 
-**⚠ 「在清单上」不等于「第一版要做」**：事件清单是「平台能观测什么」，宏目录是「第一版配哪些」。
-**E4 留在清单，第一版不配宏**（真过期没意义、动作只有通知、agent 换不了证、与本版场景无关联）。
+**⚠ “Being on the list” is not “the first edition builds it”**: the event list is what the platform can observe, the macro catalog is what the first edition provisions.
+**E4 stays on the list, the first edition provisions no macro for it** (a real expiry is meaningless, the only action is a notification, the agent cannot change the certificate, no link to this edition's scenarios).
 
-**第一版只配 E1 + E5**（决策者 2026-11-08：「我只需要 session 运行的消息（尤其是结束消息），时钟」）
-⇒ E2 / E3 / E4 全部挂账。但注意 E1 的覆盖面比“终态”宽：它还包含**非终态的静默**
-（`run.silent` + 宏模板参数 `threshold`，见 [09](03-macro-model-and-catalog.md) §14.7/§14.8）——「出错」走终态，「超时/卡住」走静默，
-两者合起来才是「run 的消息」的完整面（[10](05-first-macros.md) §4.3）。
+**The first edition provisions only E1 + E5** (the decision-maker, 2026-11-08: "all I need is the messages of a running session (above all the finish message), and the clock")
+⇒ E2 / E3 / E4 are all put on the tab. But note that E1's coverage is wider than “terminal state”: it also includes **non-terminal silence**
+(`run.silent` + the macro template parameter `threshold`, see [09](03-macro-model-and-catalog.md) §14.7/§14.8) —— “an error” goes through the terminal state, “a timeout / a stuck run” goes through silence,
+together they are the complete face of “the messages of a run” ([10](05-first-macros.md) §4.3).
 
-**E4 为什么算事件（我一度降级，又收回）**：理由不是「证书过期」，是**它的失效大多是静默的**——
-`chain_incomplete` 的活标本就是 #462：页面报 `live ✓`，客户端严格校验 **error 21**。
-「所有信号都说好，只有严格校验说不好」正是这个平台存在的理由。
-而真正**不静默**的那个（`expired`，浏览器硬告警）反而是七个里最不需要宏的。
+**Why E4 counts as an event (I downgraded it once, then took it back)**: the reason is not “the certificate expires”, it is **that most of its failures are silent** ——
+The living specimen of `chain_incomplete` is exactly #462: the page reports `live ✓`, while strict client-side validation says **error 21**.
+“All the signals say it is fine, only the strict validation says it is not” is precisely this platform's reason for existing.
+And the one that truly is **not silent** (`expired`, a hard browser warning) is, of the seven, the one that needs a macro least.
 
-### 10.1 不进事件表的两类
+### 10.1 The two kinds that do not enter the event table
 
-| 类 | 项 | 去处 |
+| Kind | Item | Where it goes |
 |---|---|---|
-| **平台自己的故障** | 账本形状、队列卡 `delivering`、租约/停滞/重排耗尽、镜像漂移、证书 `not_reloaded`（盘上对、线上旧） | **内置告警**（不可配置、不可关闭）+ 运维手册 |
-| **现在不做** | 预览缺件统计（产品该支持什么格式，不是状态）、上游发版（一次性仪式 + 需要语义源）、应用不健康（当前全是 dev 环境，会变误报机） | 延后 |
+| **the platform's own faults** | the ledger shape, the queue stuck in `delivering`, lease / stall / reorder exhaustion, image drift, certificate `not_reloaded` (right on disk, stale in production) | **built-in alerts** (not configurable, cannot be switched off) + the operations handbook |
+| **not now** | preview missing-piece statistics (what formats the product should support, not a state), upstream releases (a one-off ritual + needs a semantic source), unhealthy applications (everything is a dev environment today, it would become a false-positive machine) | deferred |
 
-## 11. 简化版的资源面：全部已存在
+## 11. The resource face of the simplified edition: everything already exists
 
-| 动作 | 出处 | 关键性质 |
+| Action | Where it comes from | Key property |
 |---|---|---|
-| 往会话投一句话 / 起 run | `postMessage` + `drainQueuedInputs` | CAS 认领 `pending→delivering` + **过期重认领** + 容器存活闸门 + 阻塞原因 |
-| 转向 / 停止 | `steer_arm` + `onRound` abort | 本轮跑完再停；不新增 run 状态 |
-| 写 note | notes 六方法 | **已实测「agent 写的注回到模型输入」** |
-| 起 / 停 / 重建容器 | `provisioner.js` | 已有 409 幂等、adopt 分支 |
-| 写文件（jail 内） | 文件工具（5 个） | 边界谓词「相与」不是替换 |
-| 改路由 / 换证书 | `routes.js` / `tls-cert.js` | 已带审计、已带回滚 |
-| 只发通知 | mail（#457）+ 审计日志 | channel 已存在 |
+| post a sentence into a session / start a run | `postMessage` + `drainQueuedInputs` | CAS claim `pending→delivering` + **re-claim after expiry** + container-liveness gate + the blocking reason |
+| steer / stop | `steer_arm` + `onRound` abort | stop only after the current round finishes; adds no new run state |
+| write a note | the six notes methods | **measured: “a note written by the agent goes back into the model input”** |
+| start / stop / rebuild a container | `provisioner.js` | 409 idempotence and the adopt branch already exist |
+| write a file (inside the jail) | the file tools (5) | the boundary predicate is an intersection, not a replacement |
+| change routes / swap certificates | `routes.js` / `tls-cert.js` | already carries auditing and rollback |
+| notification only | mail (#457) + the audit log | the channel already exists |
 
-⚠ **一条必须避开的坑**（读代码读出来的）**：定时/规则触发不能直接复用 `follow_up` 的投递判定。**
-`drainQueuedInputs` 的判定表写着「`failed` / `persistence_failed` / `max_rounds_cap` ⇒ **不投，留在队列**」
-（别把排队的话烧在一个坏 run 上——这是对的）。但规则继承这条就会得到：
-**一次失败 ⇒ 后续所有唤醒堆在队列里出不来**，而人不在跟前，你永远不会知道日报从周二起就没发过。
-⇒ 规则触发要么走独立的 kind 并自带「不投也要记账 + 过期作废」，要么根本不入队、直接 `postMessage`。
+⚠ **A pit that must be avoided** (read out of the code)**: a scheduled / rule trigger must not directly reuse the delivery decision of `follow_up`.**
+The decision table of `drainQueuedInputs` says “`failed` / `persistence_failed` / `max_rounds_cap` ⇒ **do not deliver, stay in the queue**”
+(do not burn queued words on a bad run — that part is right). But if a rule inherits it, you get:
+**one failure ⇒ every later wake-up piles up in the queue and cannot get out**, and the person is not around, so you never learn that the daily report has not been sent since Tuesday.
+⇒ A rule trigger either takes an independent kind and carries its own “account it even when not delivered + void on expiry”, or it never enters the queue at all and goes straight to `postMessage`.
 
-## 12. 简化版真正要新写的：引擎侧四格 + 源侧两格
+## 12. What the simplified edition really has to write anew: four engine-side cells + two source-side cells
 
-**引擎侧（本节四格）** —— 与「配哪几条宏」无关，做不做宏都要有：
+**The engine side (the four cells of this section)** —— independent of “which macros to provision”; needed whether or not macros are built:
 
-| # | 要写什么 | 为什么绕不开 |
+| # | What to write | Why it cannot be avoided |
 |---|---|---|
-| 1 | **规则表**（四格 + 作用域 + 预算） | 没有它就没有平台，只有一堆散落的 cron |
-| 2 | **谓词求值 + 边沿/状态区分** | 照 `reapExpiredRuns` 的三条分支抄，别新造 |
-| 3 | **血统**（`trigger_kind` 进谓词 + 深度上限） | 没有它就是秒级无限循环（[02](02-event-model-and-verdict.md) §7） |
-| 4 | **可见性面**（上次评估 / 真假 / 动作结果 / 花费） | 没有它就分不清「没触发」和「不该触发」（[02](02-event-model-and-verdict.md) §8） |
+| 1 | **the rule table** (four cells + scope + budget) | without it there is no platform, only a heap of scattered cron |
+| 2 | **predicate evaluation + edge / state distinction** | copy the three branches of `reapExpiredRuns`, do not invent new ones |
+| 3 | **lineage** (`trigger_kind` into the predicate + a depth ceiling) | without it you get a second-scale infinite loop ([02](02-event-model-and-verdict.md) §7) |
+| 4 | **the visibility face** (last evaluation / true or false / the action result / the spend) | without it you cannot tell “it did not fire” from “it should not fire” ([02](02-event-model-and-verdict.md) §8) |
 
-**其余全部复用。** 这四格里，第 3、4 格是「不做就会死」，不是「以后补」。
+**Everything else is reused.** Of these four cells, cells 3 and 4 are “die if you skip them”, not “fill in later”.
 
-**源侧两格（只随第一版宏目录出现）**：E5 时钟源（状态型「今天还没 tick 且已过点」，不需要 cron 表）
-与 E3 差集计算（`port_allocations` × `port_observations`，纯读）。它们不属于引擎，只属于那两个源。
-⇒ 逐条宏与完整新建面见 [10-first-macros.md](05-first-macros.md) §6。
+**The two source-side cells (they appear only together with the first edition's macro catalog)**: the E5 clock source (a state of the form “no tick today and the time has passed”, no cron table needed)
+and the E3 difference-set computation (`port_allocations` × `port_observations`, pure read). They do not belong to the engine, they belong only to those two sources.
+⇒ For the individual macros and the whole new-build surface see [10-first-macros.md](05-first-macros.md) §6.
 
-## 13. 加强版多出来的
+## 13. What the enhanced edition adds
 
-| 多出来 | 为什么简化版没有 |
+| What is added | Why the simplified edition lacks it |
 |---|---|
-| **外部源**（Gitea API / `ls-remote` / npm `dist-tags` / webhook） | 要凭据 + 要出网 + 要验签 + 要幂等 |
-| **语义源**（agent 探测） | 要 jail + 钱 + 账本 |
-| **工作项账本**（`subject` 进模型） | 简化版用现成的锚就够 |
-| **角色 / 员工定义 + 工具面裁剪** | 简化版一个规则就是一个角色 |
-| **多租户** | 简化版就我们自己一个实例 |
-| **dashboard** | 简化版靠日志 + 一次 SQL |
+| **external sources** (Gitea API / `ls-remote` / npm `dist-tags` / webhook) | needs credentials + needs egress + needs signature verification + needs idempotence |
+| **the semantic source** (agent probing) | needs a jail + money + a ledger |
+| **the work-item ledger** (`subject` into the model) | the simplified edition gets by with the ready-made anchors |
+| **role / employee definition + tool-surface trimming** | in the simplified edition one rule is one role |
+| **multi-tenancy** | the simplified edition is just our own single instance |
+| **dashboard** | the simplified edition gets by with logs + one SQL query |
 
-⚠ **`subject`（工作项锚）是加强版里唯一要动会话模型的一格，也是最值的一格**：
-它把「外部对象 ↔ 谁在干 ↔ 花了多少」变成一等公民。
+⚠ **`subject` (the work-item anchor) is the only cell in the enhanced edition that has to touch the session model, and also the one worth the most**:
+It turns "an external object ↔ who is doing it ↔ how much it cost" into a first-class citizen.
 
-⚠ **它的债要一起认**：一个活跃仓库一天十几次 push 灌进同一个 `subject`，就是**长会话砖化的另一个入口**。
-站内修过六轮账本形状缺陷（分页切轮 → 链式 `partOf` → 未结清 `tool_use` → `:resume` 裸重放 →
-归档线性膨胀 → 取错折叠行），**别主动往里灌**。所以锚必须配去抖与合并。
+⚠ **Its debt must be admitted together**: a dozen pushes a day from one active repository pouring into the same `subject` is **another entrance to long-session bricking**.
+In-house we have fixed six rounds of ledger-shape defects (pagination splitting rounds → chained `partOf` → unsettled `tool_use` → bare `:resume` replay →
+linear growth of the archive → picking the wrong folded row), **do not pour into it deliberately**. So an anchor must come with debouncing and merging.
 
-## 14. 简化版砍掉的是外部的麻烦，不是系统的麻烦
+## 14. What the simplified edition cuts is external trouble, not the system's own trouble
 
-这一点必须写在 scope 里，否则会有人以为「简化 = 简单」：
+This has to be written into the scope, otherwise someone will assume "simplified = simple":
 
-| 麻烦 | 简化版砍掉了吗 |
+| Trouble | Did the simplified edition cut it |
 |---|---|
-| 外部凭据 / 出网 / 验签 | ✅ 砍掉了 |
-| 语义源的抖动与幻觉 | ✅ 砍掉了（不做语义源） |
-| **回环** | ❌ **更危险**（周期秒级、同一张表、因果不可见） |
-| **静默不触发** | ❌ 一个没少，而且内部事件面更密 ⇒ 更容易选错观测面 |
-| **事件快于执行** | ❌ 一个没少（十个会话同时终态就会堆） |
-| **成本失控** | ❌ 反而更容易（外部客户会催，内部事件不会） |
-| **「有用」无法自证** | ❌ 只能靠「被赎出多少小时」 |
+| external credentials / egress / signature verification | ✅ cut |
+| the jitter and hallucination of the semantic source | ✅ cut (there is no semantic source) |
+| **loops** | ❌ **more dangerous** (second-scale period, the same table, causality invisible) |
+| **silence that never fires** | ❌ not one fewer, and the internal event face is denser ⇒ it is easier to pick the wrong observation face |
+| **events faster than execution** | ❌ not one fewer (ten sessions hitting terminal state at once will pile up) |
+| **runaway cost** | ❌ if anything easier (external customers push, internal events do not) |
+| **"it is useful" cannot prove itself** | ❌ can only rest on "how many hours were bought back" |
 
-⇒ 五个硬问题的分析在 [05-feasibility.md](01-decision-and-feasibility.md) §17。**它们就是可研的正题。**
+⇒ The analysis of the five hard questions is in [05-feasibility.md](01-decision-and-feasibility.md) §17. **They are the very subject of the feasibility study.**
 
-
----
-
-**第 3 部分 · 可研：要证什么、怎么证、什么情况判「不值得做」**
 
 ---
 
-> 状态：可研（2026-11-07）。**本文件是可研的交付物本体——不是代码，是五条可证伪的判断。**
-> 前四篇（[01](01-decision-and-feasibility.md)–[04](01-decision-and-feasibility.md)）是结论与模型，本篇是「凭什么信它」。
+**Part 3 · Feasibility: what has to be proven, how to prove it, and under what conditions it is judged "not worth doing"**
 
 ---
 
-## 15. 可研的交付物不是代码
+> Status: feasibility study (2026-11-07). **This file is the body of the feasibility deliverable — not code, but five falsifiable judgements.**
+> The first four parts ([01](01-decision-and-feasibility.md)–[04](01-decision-and-feasibility.md)) are the conclusions and the model; this part is "on what grounds you should believe them".
 
-因为 `erix-station` 要做大升级，本项目的正确产出是**一组能用现有代码/数据回答的问题**，
-而不是一个原型。理由：原型会腐烂，问题不会；而这些问题每一个的取证成本都在一小时以内。
+---
 
-## 16. 五条待证命题
+## 15. The feasibility deliverable is not code
 
-| # | 命题 | 怎么证（便宜） | 判据（什么算证成） |
+Because `erix-station` is heading for a big upgrade, the right output of this project is **a set of questions that the existing code / data can answer**,
+not a prototype. The reason: prototypes rot, questions do not; and the forensic cost of every one of these questions is under an hour.
+
+## 16. The five propositions to be proven
+
+| # | Proposition | How to prove it (cheaply) | The criterion (what counts as proven) |
 |---|---|---|---|
-| **1** | **内部事件面足够表达「值得自动化的仪式」** | 把 `AGENTS.md` 里所有人工仪式逐条翻译成「事件 + 谓词 + 动作 + 锚 + 预算」 | 能翻译的比例 ≥ 多数；**翻不出来的那些本身就是「这平台做不到什么」的清单**（比任何架构图都有用） |
-| **2** | **最贵的那几条仪式真的能被自动执行** | 挑**一条**，人工跑一次，把它的判据写成配置文件 | 判据能只用「命令 + 退出码 + 坐标比对」表达，不需要模型参与判断 |
-| **3** | **回环与成本可控** | 数「一次 run 终态会命中几条规则」，乘 run 成本，算最坏一天 | 最坏值在你愿意付的钱之内；且深度上限能真的掐住 |
-| **4** | **判据能被执行而不只是被描述** | 取一条现有判据（如「跑测试只认退出码」），检查它的输入面 | 只需「一条命令 + 一个退出码 + 一份声明清单」；**需要服务端上下文/跨会话记忆才能表达的，就不是判据，是判断** |
-| **5** | **「被赎出多少小时」可度量** | 设计一个能记账的地方：每条规则命中几次、花了多少、人是否因此少做一步 | 能回答「上周这套东西替我做了什么」；答不出来就等于没做 |
+| **1** | **the internal event face is rich enough to express "rituals worth automating"** | translate every manual ritual in `AGENTS.md`, one by one, into "event + predicate + action + anchor + budget" | the share that translates is ≥ a majority; **the ones that do not translate are themselves the list of "what this platform cannot do"** (more useful than any architecture diagram) |
+| **2** | **the most expensive rituals really can be executed automatically** | pick **one**, run it by hand once, write its criterion into a configuration file | the criterion can be expressed with only "a command + an exit code + a coordinate comparison", no model needed to take part in the judgement |
+| **3** | **loops and cost are controllable** | count "how many rules one run's terminal state hits", multiply by the run cost, compute the worst day | the worst value is within the money you are willing to pay, and the depth ceiling really chokes it |
+| **4** | **the criterion can be executed, not merely described** | take one existing criterion (say "run the tests and trust only the exit code"), inspect its input surface | it needs only "one command + one exit code + one declaration list"; **whatever needs server-side context / cross-session memory to be expressed is not a criterion, it is a judgement** |
+| **5** | **"how many hours were bought back" is measurable** | design a place that keeps accounts: how often each rule fires, how much it spends, whether the person therefore does one step less | you can answer "what did this thing do for me last week"; failing to answer means it was not done |
 
-### 16.1 命题 1 的做法（最有价值的一条）
+### 16.1 How proposition 1 is done (the most valuable one)
 
-不要写文档，**做一张表**：`AGENTS.md` 的每一节 → 它现在靠什么触发 → 它要什么判据 → 它落在哪个锚。
+Do not write documentation, **make one table**: every section of `AGENTS.md` → what triggers it today → what criterion it needs → which anchor it lands on.
 
-副产品会非常有价值：
+The by-products will be extremely valuable:
 
-- **翻不出来的那些节** = 「这平台做不到什么」的诚实清单（比如「判断这个设计对不对」翻不出来，
-  因为它没有判据——那是 `needs-human`）。
-- **翻出来但判据依赖模型的那些** = 语义源的候选清单（同时也是成本清单）。
-- **翻出来但今天没有任何事件源的** = 要新造源的最小集合（我预期这个集合很小，因为
-  [04](01-decision-and-feasibility.md) §10 那十个源已经覆盖了大部分）。
+- **the sections that do not translate** = an honest list of "what this platform cannot do" (for instance "deciding whether this design is right" does not translate,
+  because it has no criterion — that is `needs-human`).
+- **those that translate but whose criteria depend on a model** = the candidate list for the semantic source (and at the same time the cost list).
+- **those that translate but have no event source today** = the minimal set of sources that must be newly built (I expect this set to be small, because
+  the ten sources in [04](01-decision-and-feasibility.md) §10 already cover most of it).
 
-### 16.2 第一个垂直切片：上游发版 → 该不该升 → 派活
+### 16.2 The first vertical slice: upstream releases → should we upgrade → dispatch work
 
-**不用「名人去世 → 写悼文」**——那是极好的演示，但**演示不能证伪**。这个切片能：
+**Not "a famous person dies → write an obituary"** — that would be a superb demo, but **a demo cannot be falsified**. This slice can:
 
 ```
-源①  npm dist-tags.latest              机械 · 免费 · 一分钟一次
+src①  npm dist-tags.latest              mechanical · free · once a minute
        state: unchanged | new-version
-源②  「这次升级对本仓会红几格」          语义 · 一次 run · 必须带 evidence
-       state: trivial | breaking | blocked-by-上游未发版   ← 封闭枚举
-       evidence: 读了哪两个包目录 diff、哪几条判据翻红、npm pack 的 shasum
-动作   trivial → 起一个升 pin 的 run
-       breaking → 通知人并附证据
-       blocked → 静默退避
+src②  "how many cells this upgrade turns red in this repo"          semantic · one run · must carry evidence
+       state: trivial | breaking | blocked-by-upstream-not-released   ← a closed enumeration
+       evidence: which two package-directory diffs were read, which criteria turned red, the shasum from npm pack
+action   trivial → start a run that bumps the pin
+       breaking → notify the person with the evidence attached
+       blocked → back off silently
 ```
 
-它同时验证：机械源产事件、语义源产**带证据的判断**、`state` 枚举挡住模型自由发挥、
-三档动作各走不同通道、退避与幂等都有真实对象。
+It validates at the same time: the mechanical source produces events, the semantic source produces **judgements with evidence**, the `state` enumeration blocks the model from improvising,
+the three action tiers each take a different channel, and back-off and idempotence both have real objects.
 
-**而且它立刻有用**——站内为「上游发版了没 / 能不能升 / 升了会怎样」写过至少三篇长考据
-（§8.60 / §8.86 / §8.90），其中 §8.86 那次甚至抓到**上游文档说删了 16 个导出、npm 上实际一个没删**，
-得自己 `npm pack` 对 `dist.shasum` 才敢下结论。**这就是「不信文档、要证据」的标本**，
-也是这个切片存在的理由。
-
----
-
-## 17. 五个硬问题（简化版一个都没躲开）
-
-### 17.1 回环（内部版更危险）
-
-规则起 run → run 终态 → 触发规则。**周期是秒级、在同一张表里、因果链看不见。**
-外部版至少还隔着分钟级的外部系统，内部版没有这层缓冲。
-
-站内已有血统位：`runs.trigger_kind` 的 `'synthetic'` **运行时零使用**（迁移预留、一直空着，
-本轮全仓 grep 只在 `0024-queued-inputs.sql` 的 CHECK 里出现）。
-**它必须进谓词，不能只落库好看。** 另加 `causal_id` 深度上限兜住「没想到的回环」。
-
-### 17.2 静默不触发（三种形态，本站最高频死法）
-
-| 形态 | 实例 |
-|---|---|
-| 库里存着，读不出来 | #371-A |
-| 配了，没人读 | #331（下发但零读取 = 死光纤） |
-| **判据落在错误的观测面上** | §8.87（两次把「0 条 `compaction` 事件」当「TTL 层没工作」，而 TTL 层**根本不发那个事件**；真相在 `compactionStats`，75 次触发省 31.4 万 token） |
-
-第三种最危险，因为它**看起来有数据**。那次错误的代价不是返工，是**差点建议撤掉一个正在省 31 万 token 的配置**。
-
-### 17.3 事件比执行快
-
-容器级 `capacity=2`（`runner/agentd.js:56`）+ **每会话单活跃 run**，而事件不会因为你忙就少来。十个会话同时终态就会堆。
-⚠ 两个限制不是一回事：`capacity` 是**容器**同时能跑几个 run，`每会话单活跃 run` 是**会话**级约束。
-⇒ 源侧退避 + 总线侧背压 + 规则侧丢弃陈旧（[02](02-event-model-and-verdict.md) §10）。
-
-### 17.4 规则即平台代码
-
-简化版的规则是我们自己写的（省掉了权限模型，这是巨大优势），代价是
-**规则的每次修改都等于改平台** ⇒ 需要和代码同等的审查纪律：变异测试、判据随 run 快照、判据落在具名用例上。
-
-### 17.5 「有用」无法自证
-
-外部版有采用率，内部版只能靠「被赎出多少小时」。这需要一个**可判的**度量（命题 5），
-否则做完之后无法回答「这套东西值不值」——而那是最容易变成「做完就没人再提」的死法。
+**And it is useful right away** — in-house, at least three long investigations were written about "has upstream released / can we upgrade / what happens if we do"
+(§8.60 / §8.86 / §8.90), and the §8.86 one even caught that **the upstream documentation said 16 exports were deleted, while on npm not a single one was**,
+one had to run `npm pack` oneself and compare `dist.shasum` before daring to conclude. **This is the specimen of "do not trust the documentation, demand evidence”**,
+and it is also this slice's reason for existing.
 
 ---
 
-## 18. 已知边界与不做清单
+## 17. The five hard questions (the simplified edition dodges not one of them)
 
-### 18.1 本平台明确不做
+### 17.1 Loops (the internal edition is more dangerous)
 
-| 不做 | 理由 |
+A rule starts a run → the run reaches its terminal state → triggers a rule. **The period is second-scale, inside one and the same table, and the causal chain is invisible.**
+The external edition at least has minute-scale external systems in between; the internal edition has no such buffer.
+
+The lineage slot already exists in-house: `'synthetic'` of `runs.trigger_kind` is **used zero times at runtime** (reserved by the migration, always empty,
+this round a repository-wide grep found it only in the CHECK of `0024-queued-inputs.sql`).
+**It must enter the predicate, it cannot merely look good in the database.** Plus a `causal_id` depth ceiling to catch "loops you did not think of".
+
+### 17.2 Silence that never fires (three shapes, the highest-frequency death on this site)
+
+| Shape | Example |
 |---|---|
-| 消息中间件 / 内存总线 | 站内总线已经是 DB；再引入一个 = 第二个真相源，违反「DB 是状态真相」 |
-| 可视化编排器 / 表达式 / DAG | 那是变成 n8n 的唯一路径（[01](01-decision-and-feasibility.md) §5） |
-| 公网 webhook 入口（第一版） | 现网用户面仍是明文 HTTP；投递入口是拓扑级的事。先轮询 + 容器侧探测，零暴露 |
-| 语义源（简化版） | 要 jail + 钱 + 账本，三件都没有 |
-| 平台写外部系统（第一版） | 边界是「**谁的渠道**」，不是「出了容器没有」：发邮件 / 站内通知走平台自己的渠道（`mail_settings` / `users.email` 已有）⇒ **可以做**；在 GitHub/Gitea 上评论留痕是写**别人的**系统且会暴露平台身份 ⇒ 仍延后，要单独裁决 |
-| 自己的一套身份 | 一旦有第二个登录页，就有两套权限、两套「这个人能看到什么」 |
-| 抽 L0 底座 | 许可证是「第一个非 agent 负载」（[01](01-decision-and-feasibility.md) §6.6），不是「产品分开了」 |
+| stored in the database, cannot be read out | #371-A |
+| configured, but nobody reads it | #331 (dispatched but zero reads = a dead fibre) |
+| **the criterion lands on the wrong observation face** | §8.87 (twice taking "0 `compaction` events" as "the TTL layer is not working", while the TTL layer **does not emit that event at all**; the truth is in `compactionStats`, 75 triggers saved 314k tokens) |
 
-### 18.2 已知的、必须先解的空缺
+The third is the most dangerous, because it **looks as if it has data**. The price of that mistake was not rework, it was **nearly recommending to drop a configuration that was saving 310k tokens**.
 
-1. **跨会话的机器档案放哪**：notes 作用域是 `sessionId`，而「issue / 分支 / 名人」这些对象跨会话。
-   **它是 agent-as-source 的硬前置**，不是细节。
-2. **`/api/internal/*` 零版本标记**：三产物之前必须先有它，否则契约破了不会响，只会静默出错。
-3. **station 没有给「平台级消费者」的事件出口**：SSE 绑 session 且要登录 cookie。今天只能轮询 `runs` 表。
-   正解是照抄站内已有的 `route_outbox` / `materialize_outbox` 那套 **outbox 表**（已有两处同型先例）。
-4. **`runs.actor` 与 `runs.trigger_kind` 必须分开**：前者是执行者，后者是发起者，一个 `user_send` 的 run
-   完全可以由某个员工执行。合成一列则「员工干的、人发起的活」永远分不出来。
+### 17.3 Events are faster than execution
 
-### 18.3 一条硬边界：能力而非密钥
+container-level `capacity=2` (`runner/agentd.js:56`) + **one active run per session**, and events do not come less often because you are busy. Ten sessions hitting terminal state at once will pile up.
+⚠ The two limits are not the same thing: `capacity` is how many runs a **container** can run at once, `one active run per session` is a **session**-level constraint.
+⇒ source-side back-off + bus-side backpressure + rule-side dropping of stale events ([02](02-event-model-and-verdict.md) §10).
 
-station 今天**容器里不放平台密钥**（git 凭据是只读 bind、LLM 是边缘注入的 per-FDE 虚拟 key）。
-这个设计在通用平台上反而更强——**员工拿到的是一个被裁剪的能力，不是一个秘密**。
-⇒ 通用化时**不许退化成「往容器里塞 token」**。
+### 17.4 A rule is platform code
+
+The rules of the simplified edition are written by us ourselves (the permission model is saved, which is a huge advantage); the price is
+**every modification of a rule equals changing the platform** ⇒ it needs review discipline equal to code: mutation testing, the criterion snapshotted with the run, the criterion landing on a named test case.
+
+### 17.5 "Useful" cannot prove itself
+
+The external edition has an adoption rate; the internal edition can only rest on "how many hours were bought back". This needs a **decidable** metric (proposition 5),
+otherwise once it is done you cannot answer "is this thing worth it" — and that is the death most easily becoming "finished, and nobody ever mentions it again".
 
 ---
 
-## 19. 结论标准（提前写好，免得事后找理由）
+## 18. Known boundaries and the list of what is not done
 
-可研结束时按这三档判：
+### 18.1 What this platform explicitly does not do
 
-| 判定 | 触发条件 |
+| Not done | The reason |
 |---|---|
-| **值得做（按简化版）** | 命题 1 能翻译出**多数**仪式；命题 2 至少一条判据能纯机械表达；命题 3 的最坏日成本可接受；命题 5 能给出一个可读的周报 |
-| **缩小范围** | 命题 1 只能翻译出少数、且集中在**同一族**（例如全是「部署核对」类）⇒ 那就只做那一族，别做平台 |
-| **不值得做** | 命题 2 失败（判据都需要模型判断）**或**命题 3 最坏成本不可接受 **或** 命题 5 无法度量 |
+| message middleware / an in-memory bus | the in-house bus is already the DB; introducing another one = a second source of truth, violating “the DB is the truth of state” |
+| a visual orchestrator / expressions / a DAG | that is the only path to becoming n8n ([01](01-decision-and-feasibility.md) §5) |
+| a public webhook ingress (the first edition) | the live user face is still plain HTTP; the delivery entry point is a topology-level matter. Poll first + container-side probing, zero exposure |
+| the semantic source (the simplified edition) | needs jail + money + ledger, none of the three exists |
+| the platform writing external systems (the first edition) | the boundary is “**whose channel is it**”, not “did it leave the container”: sending mail / in-site notifications goes through the platform's own channel (`mail_settings` / `users.email` already exist) ⇒ **can be done**; commenting / leaving a trace on GitHub/Gitea writes into **someone else's** system and exposes the platform identity ⇒ still deferred, needs a separate ruling |
+| a set of identity of its own | once there is a second login page, there are two permission systems and two “what can this person see” |
+| extracting the L0 substrate | the licence is “the first non-agent workload” ([01](01-decision-and-feasibility.md) §6.6), not “the products have been separated” |
 
-⚠ **一条反直觉的顺序**：命题 5（可度量）比命题 2（能执行）更该先做。
-因为「做完发现没法证明它有用」是这类内部工具最常见的死法，而它的成本只是**设计一个记账位置**。
+### 18.2 Known gaps that must be resolved first
+
+1. **Where the cross-session machine profile goes**: the scope of notes is `sessionId`, while objects like “issue / branch / famous person” cross sessions.
+   **It is a hard prerequisite of agent-as-source**, not a detail.
+2. **`/api/internal/*` has zero version markers**: it must exist before splitting into three artefacts, otherwise a broken contract will not ring, it will only fail silently.
+3. **station has no event outlet for a “platform-level consumer”**: SSE is bound to a session and needs a login cookie. Today one can only poll the `runs` table.
+   The right answer is to copy the **outbox table** pattern already used in-house by `route_outbox` / `materialize_outbox` (two precedents of the same shape already exist).
+4. **`runs.actor` and `runs.trigger_kind` must be kept apart**: the former is the executor, the latter the initiator; a run of `user_send`
+   can perfectly well be executed by some employee. Merging them into one column means “work done by an employee, work initiated by a person” can never be told apart.
+
+### 18.3 One hard boundary: capability, not a secret
+
+Today station **puts no platform secret inside the container** (git credentials are a read-only bind, the LLM is a per-FDE virtual key injected at the edge).
+On a general platform this design is actually stronger — **what an employee gets is a trimmed capability, not a secret**.
+⇒ When generalising, **it must not decay into “stuffing a token into the container”**.
 
 ---
 
-## 20. 本次可研的自我边界
+## 19. Conclusion criteria (written in advance, so we cannot rationalise afterwards)
 
-按站内纪律（「结论分档、二手不等于事实」），本目录全部结论的来源分三档：
+At the end of the feasibility study, judge by these three tiers:
 
-| 档 | 内容 |
+| Verdict | Trigger condition |
 |---|---|
-| **【实测】**（本轮在仓库/真机上查证） | `internal.js` 导出面 52 个 = 25 通用 / 23 引擎形状 / 4 产品；`portal/src` 按职能行数（6120 / 6550 / 2519 / 2955 / 约 6900）；`trigger_kind` 四个值与 `synthetic` 运行时零使用；`/api/internal/*` 无版本标记；`docs/data/schema.sql` 是 sha256 冻结 baseline + 单一迁移流；`port_observations` 通道五件性质；`reapExpiredRuns` 三条分支与 `killed_by` 保守取 `crash`；`queued-inputs` 的 CAS / 过期重认领 / 五处终态调用 / `not_deliverable_at_terminal`；`worker.js` 工具面是恒定扁平全集；#363 三层 skill 通道；§8.87 的 `compactionStats` 与 31.4 万 token；#391 的空集合恒真 |
-| **【推断】**（按原理推导，未验证） | 「判决是护城河」；两版分裂轴选「事件源边界」优于「谁提供执行」；「一个非 agent 负载」作为 L0 的许可证；「加员工的边际收益在验收带宽处归零」；第一个垂直切片选「上游发版」 |
-| **【未验】**（本目录明确没做的） | 没有跑任何原型；没有测过任何一条规则的真实命中率与成本；没有验证过「用配置文件表达判据」的可行性（命题 2 未做）；没有验证「跨会话档案」的任何设计；没有评估过 dashboard 的具体形态 |
+| **worth doing (as the simplified edition)** | proposition 1 translates **most** rituals; proposition 2 has at least one criterion expressible purely mechanically; proposition 3's worst-day cost is acceptable; proposition 5 can produce a readable weekly report |
+| **narrow the scope** | proposition 1 translates only a few, and they cluster in **the same family** (say they are all “deployment reconciliation”) ⇒ then build only that family, not the platform |
+| **not worth doing** | proposition 2 fails (every criterion needs a model to judge) **or** proposition 3's worst-case cost is unacceptable **or** proposition 5 cannot be measured |
 
-⇒ **本目录的定位是「一组想清楚的问题 + 一份可执行的取证计划」，不是「一个已验证的结论」。**
-任何一条【推断】在被【实测】替代之前，都不该被当成设计依据写进代码。
+⚠ **A counter-intuitive order**: proposition 5 (measurability) should be done before proposition 2 (executability).
+Because “finishing it and finding you cannot prove it is useful” is the most common death of this kind of internal tool, and its cost is only **designing one place that keeps accounts**.
+
+---
+
+## 20. The self-boundary of this feasibility study
+
+By the in-house discipline (“conclusions are tiered, second-hand is not fact”), the sources of all conclusions in this directory fall into three tiers:
+
+| Tier | Content |
+|---|---|
+| **[measured]** (verified this round on the repo / real machines) | the export surface of `internal.js` is 52 = 25 general / 23 engine shape / 4 product; the line counts of `portal/src` by responsibility (6120 / 6550 / 2519 / 2955 / about 6900); the four values of `trigger_kind` and `synthetic` being used zero times at runtime; `/api/internal/*` has no version marker; `docs/data/schema.sql` is a sha256-frozen baseline + a single migration stream; the five properties of the `port_observations` channel; the three branches of `reapExpiredRuns` and `killed_by` conservatively taking `crash`; the CAS / re-claim after expiry / five terminal-state call sites / `not_deliverable_at_terminal` of `queued-inputs`; the tool surface of `worker.js` is a constant flat full set; the three-layer skill channel of #363; `compactionStats` and the 314k tokens of §8.87; the empty-set tautology of #391 |
+| **[inference]** (derived from principles, not verified) | “the verdict is the moat”; choosing “the event-source boundary” over “who provides the execution” as the split axis of the two editions; “one non-agent workload” as the licence for L0; “the marginal gain of adding employees drops to zero at the acceptance bandwidth”; choosing “upstream releases” as the first vertical slice |
+| **[unverified]** (what this directory explicitly did not do) | no prototype was run; no rule's real hit rate or cost was measured; the feasibility of “expressing a criterion in a configuration file” was not verified (proposition 2 not done); no design of “cross-session profiles” was verified; the concrete shape of the dashboard was never assessed |
+
+⇒ **The positioning of this directory is “a set of questions thought through + an executable forensic plan”, not “a verified conclusion”.**
+Before a single [inference] is replaced by [measured], it should not be written into code as a design basis.
