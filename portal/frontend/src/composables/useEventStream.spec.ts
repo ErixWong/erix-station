@@ -2226,3 +2226,72 @@ describe('useEventStream 连接态（issue #867：开流失败不再默默无声
     expect(s.deltaText.value).toBe('a');
   });
 });
+
+// ── issue #1031（前端 ownValue 收敛）────────────────────────────────────────
+// `termination.reason` / `killed_by` 都是**外部字符串**，查表必须只认自有属性。旧写法 `MAP[key]`
+// 在 `Object.prototype` 上那几个名字（`constructor` / `toString` / `__proto__`）面前返回**继承来的
+// 函数**（真值）⇒ `if (key)` 永真，并把一个函数当 i18n 键塞给 `t()`。
+// 下面逐字钉「未知 ⇒ 走既有兜底分支」——退回旧写法就红（函数渗进文案 ⇒ 逐字串对不上）。
+describe('#1031 外部字符串查表：`constructor` 这类原型名必须走兜底（不许把函数塞给 t()）', () => {
+  it('历史回放 run_termination：reason=`constructor` ⇒ 只有 reason 原文，不追加标签', () => {
+    // 反证（这就是旧写法的坑）：查表拿到的是继承来的函数，不是 undefined。
+    expect(typeof ({} as Record<string, unknown>)['constructor']).toBe('function');
+    const s = useEventStream(makeHooks());
+    const entry = s.historyRunEndEntry({
+      seq: 11, run_id: 'run-ctor', type: 'run_termination',
+      payload: { termination: { reason: 'constructor' } },
+    });
+    expect(entry, '非空 reason 必须出终态行（不能因为查不到标签就不渲染）').not.toBeNull();
+    // 逐字：`stream.event.runEnd` = `run 结束：{reason}{usage}`，未知名 ⇒ 无标签、无 code 片段。
+    expect(entry!.text).toBe('run 结束：constructor');
+    expect(entry!.text).not.toMatch(/function|\[object|stream\.event| — /);
+  });
+
+  it('历史回放 run_termination：reason=`__proto__` / `valueOf` 同样只有原文（命中的是原型不是表）', () => {
+    const s = useEventStream(makeHooks());
+    for (const reason of ['__proto__', 'valueOf', 'hasOwnProperty']) {
+      const entry = s.historyRunEndEntry({
+        seq: 12, run_id: 'run-proto', type: 'run_termination',
+        payload: { termination: { reason } },
+      });
+      expect(entry!.text, reason).toBe(`run 结束：${reason}`);
+    }
+  });
+
+  it('已知 reason 仍走标签（正向对照：修复没把合法的自有键一起吞掉）', () => {
+    const s = useEventStream(makeHooks());
+    const entry = s.historyRunEndEntry({
+      seq: 13, run_id: 'run-known', type: 'run_termination',
+      payload: { termination: { reason: 'stall' } },
+    });
+    expect(entry!.text).toContain('stall — ');
+    expect(entry!.text).not.toBe('run 结束：stall');
+  });
+
+  it('attempt_killed：killed_by=`constructor` ⇒ 退到 reason 原文；reason 也缺 ⇒ 「原因未知」', () => {
+    const hooks = makeHooks();
+    const s = useEventStream(hooks);
+    s.connect('sess-1');
+    // 逐字（`stream.event.attemptKilled` = `第 {attempt}/{max} 次尝试被终止（{cause}），已重排等待重试{silent}`）
+    lastES().emit('attempt_killed', {
+      seq: 61, run_id: 'run-1', attempt: 1, max_attempts: 3, reason: 'weird_halt', killed_by: 'constructor',
+    });
+    expect(hooks.onSep).toHaveBeenLastCalledWith('第 1/3 次尝试被终止（weird_halt），已重排等待重试');
+
+    lastES().emit('attempt_killed', { seq: 62, run_id: 'run-1', attempt: 2, max_attempts: 3, killed_by: 'toString' });
+    expect(hooks.onSep).toHaveBeenLastCalledWith('第 2/3 次尝试被终止（原因未知），已重排等待重试');
+
+    for (const call of hooks.onSep.mock.calls) {
+      const line = String(call[0]);
+      expect(line).not.toMatch(/function|\[object Function\]|stream\.event/);
+    }
+  });
+
+  it('attempt_killed 正向对照：合法 killed_by 仍走标签（watchdog / crash 没被吞）', () => {
+    const hooks = makeHooks();
+    const s = useEventStream(hooks);
+    s.connect('sess-1');
+    lastES().emit('attempt_killed', { seq: 63, attempt: 1, max_attempts: 2, reason: 'r', killed_by: 'crash' });
+    expect(hooks.onSep).toHaveBeenLastCalledWith('第 1/2 次尝试被终止（worker 非预期退出），已重排等待重试');
+  });
+});

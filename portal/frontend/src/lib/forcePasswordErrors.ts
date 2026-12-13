@@ -12,6 +12,7 @@
 
 import { i18n } from '../i18n';
 import { toDisplayText } from '../api';
+import { hasOwnKey, ownValue } from './ownValue';
 
 /** 映射表需要的最小错误形状（`ApiError` 与 store 里的 `ChangePasswordError` 都满足）。 */
 export interface ChangePasswordErrorLike {
@@ -101,7 +102,10 @@ export function describeField(details: unknown, field?: unknown): string {
   const text = toDisplayText(raw).trim();
   // 没有 field（或 details 本身是 null/非对象）：给一个明说的占位，别渲染成空引号。
   if (!text) return tGlobal('forcePassword.errors.field.missing');
-  const known = FIELD_KEYS[text];
+  // issue #1031：`text` 来自服务端 `error.details.field` ⇒ 只认自有属性（见 `lib/ownValue.ts#ownValue`）。
+  // 旧写法 `FIELD_KEYS['constructor']` 拿到继承来的函数（真值）⇒ 走 `known` 那一支，把函数拼进 i18n 键。
+  // 语义不变：认不出来 ⇒ 空串 ⇒ 仍走 `field.other` 把原词逐字带出去。
+  const known = ownValue(FIELD_KEYS, text, '');
   return known ? tGlobal(`forcePassword.errors.field.${known}`) : tGlobal('forcePassword.errors.field.other', { field: text });
 }
 
@@ -113,9 +117,14 @@ export function resolveErrorCode(err: ChangePasswordErrorLike): ResolvedErrorCop
   const status = Number.isFinite(err.status) ? err.status : 0;
 
   let key: string;
-  if (code && ERROR_CODE_KEYS[code]) {
+  // issue #1031：`code` 是后端响应里的**外部字符串** ⇒ 分支用成员判定 `hasOwnKey`（两者不可互换的分工
+  // 见 `lib/ownValue.ts#hasOwnKey`）：旧写法 `ERROR_CODE_KEYS['constructor']` 是继承来的函数（真值）
+  // ⇒ 未知码被当成命中，再把函数拼进 `forcePassword.errors.${key}` 的键位。
+  // 判定过了再取值：那时已确认是自有属性，不会再命中原型。未知且带码 ⇒ 仍走 `unknown_code`（把码原样带出）。
+  if (code && hasOwnKey(ERROR_CODE_KEYS, code)) {
     key = ERROR_CODE_KEYS[code];
   } else if (!code && STATUS_KEYS[status]) {
+    // 不包 ownValue：`status` 是数字，字符串化后只会是数字，拼不出 `constructor` 这类原型名。
     key = STATUS_KEYS[status];
   } else {
     key = 'unknown_code';

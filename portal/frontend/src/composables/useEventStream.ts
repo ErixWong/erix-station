@@ -19,6 +19,7 @@ import { i18n } from '../i18n';
 import { PERSISTENCE_TERMINATION_REASON, RUN_END_LABEL_REASONS, RUN_ERROR_CODE_LABELS, RUN_FAIL_REASONS, RUN_TERMINATION_SYSERR_REASONS, runErrorText } from '../lib/terminationReasons';
 import { getToolResultSummary, formatDuration, isSpecialExecutionStatus } from '../lib/toolSummary';
 import { eventRoundToken, runSegment, toolCardKey, UNKNOWN_ROUND_TOKEN } from '../lib/toolCardKey';
+import { ownValue } from '../lib/ownValue';
 
 // 用户可见状态行/错误行文案（issue #101 P2）：非组件上下文（composable 无 setup 实例）→ i18n.global.t。
 // 取词即快照：状态行在事件到达时生成，切语言后旧行不回溯翻译（可接受）。
@@ -316,7 +317,11 @@ function runEndReasonText(reason: string, termination?: RunTermination | null): 
   // 其余有标签用标签，形状与 #212 一致：`<reason> — <标签>`（reason 原文保留作技术前缀，
   // 与 `errorCode` 同一种「技术细节留在行上」的口径；未知 reason 就只有 reason 本身）。
   let text = reason === 'end_turn' ? t('stream.event.runEndNormal') : reason;
-  const labelKey = RUN_END_REASON_LABEL_KEYS[reason];
+  // issue #1031：`reason` 是引擎透传的**外部字符串** ⇒ 查表只认自有属性（见 `lib/ownValue.ts#ownValue`）。
+  // 旧写法 `RUN_END_REASON_LABEL_KEYS[reason]` 在 `reason === 'constructor'` 时命中 `Object.prototype`
+  // 上继承来的**函数**（真值）⇒ 下面 `if (labelKey)` 永真，并把一个函数当 i18n 键塞给 `t()`。
+  // 语义不变：未知名 ⇒ 空串 ⇒ 仍走「只有 reason 原文、不追加标签」这条既有兜底分支（§5.3 向后兼容）。
+  const labelKey = ownValue(RUN_END_REASON_LABEL_KEYS, reason, '');
   if (labelKey) text += t('stream.event.dash', { value: t(labelKey) });
   if (reason === PERSISTENCE_TERMINATION_REASON && termination?.phase) {
     text += ` · ${t('stream.event.runEndPersistence', {
@@ -411,7 +416,10 @@ const ATTEMPT_KILLED_CAUSE_KEYS: Record<string, string> = {
 };
 
 function attemptKilledCauseText(killedBy: unknown, reason: unknown): string {
-  const key = typeof killedBy === 'string' ? ATTEMPT_KILLED_CAUSE_KEYS[killedBy] : undefined;
+  // issue #1031：`killed_by` 是宿主合成但**仍会进网**的外部字符串 ⇒ 只认自有属性
+  // （见 `lib/ownValue.ts#ownValue`）：旧写法在 `killedBy === 'constructor'` 时拿到继承来的函数（真值）
+  // ⇒ `if (key) return t(key)` 把函数当键用。未知名 ⇒ 空串 ⇒ 仍走「退到 release `reason` 原文」这条兜底。
+  const key = typeof killedBy === 'string' ? ownValue(ATTEMPT_KILLED_CAUSE_KEYS, killedBy, '') : '';
   if (key) return t(key);
   return typeof reason === 'string' && reason !== '' ? reason : t('stream.event.attemptKilledUnknown');
 }

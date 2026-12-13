@@ -223,3 +223,38 @@ describe('issue #727 判据⑤：消息与事件的只读渲染', () => {
     wrapper.unmount();
   });
 });
+
+// issue #1031（前端 ownValue 收敛）：终态条的 `termination.reason` 是落库后重放的**外部字符串**。
+// 旧写法 `REASON_LABEL_KEYS[reason]` 在 `Object.prototype` 的名字（`constructor` / `valueOf`）上
+// 返回继承来的函数（真值）⇒ `if (labelKey)` 永真，并把函数当 i18n 键 ⇒ 条上出现 `[Function …]` /
+// 键名回显。逐字钉「未知 ⇒ 只有 reason 原文」（与工作台同口径）。
+describe('#1031 终态条查表：`constructor` 这类原型名必须只显 reason 原文', () => {
+  it('reason=`constructor` / `valueOf` ⇒ 条上是 reason 原文，没有标签、没有函数残渣', async () => {
+    const { wrapper } = mountTranscript([], [
+      { seq: 1, run_id: 'r1', type: 'run_termination', payload: { status: 'failed', termination: { reason: 'constructor' } } },
+      { seq: 2, run_id: 'r2', type: 'run_termination', payload: { status: 'failed', termination: { reason: 'valueOf' } } },
+    ]);
+    await flushPromises();
+    const bars = wrapper.findAll('[data-test="run-termination"]');
+    expect(bars).toHaveLength(2);
+    expect(bars[0]!.text()).toBe('constructor');
+    expect(bars[1]!.text()).toBe('valueOf');
+    for (const bar of bars) {
+      expect(bar.text()).not.toMatch(/function|\[object|stream\.event| — /);
+      // 这两个名字不在红色集内 ⇒ 中性（同 `RUN_TERMINATION_SYSERR_REASONS` 口径）
+      expect(bar.attributes('data-syserr')).toBe('0');
+    }
+    wrapper.unmount();
+  });
+
+  it('正向对照：合法 reason（`failed`）仍带中文标签，修复没把自有键一起吞掉', async () => {
+    const { wrapper } = mountTranscript([], [
+      { seq: 1, run_id: 'r1', type: 'run_termination', payload: { status: 'failed', termination: { reason: 'failed' } } },
+    ]);
+    await flushPromises();
+    const bar = wrapper.get('[data-test="run-termination"]');
+    expect(bar.text()).toContain('failed — ');
+    expect(bar.classes()).toContain('syserr');
+    wrapper.unmount();
+  });
+});
