@@ -52,63 +52,63 @@ This is §8.B: **the granularity of `object_key` decides the idempotence semanti
 
 ---
 
-## 3. 场景二（**反例**）：session 砖了 → 巡检 / 提醒 —— 这个**不是宏**
+## 3. Scenario 2 (**counter-example**): a session bricks → inspection / reminder —— this **is not a macro**
 
 | Cell | Value |
 |---|---|
-| `anchor_type` | ~~会话~~ |
+| `anchor_type` | ~~session~~ |
 | `on_state` | ~~`session.bricked`~~ |
-| `action` | ~~起一个 run 跑巡检 SQL 修数据~~ |
-| `criteria` | ① 下一次发消息不再报 `invalid_messages`；② 修数据的 `UPDATE` 行数 = 1（不是 0——站内踩过「`UPDATE 0` 看起来像幂等其实啥也没写」）；③ 备份表 `jsonb_array_length` 前后对得上 |
-| `budget` | ~~每会话每日 1 次~~ |
+| `action` | ~~start a run that runs inspection SQL and fixes the data~~ |
+| `criteria` | ① the next message send no longer reports `invalid_messages`; ② the fixing `UPDATE` affects 1 row (not 0 —— this station has stepped on "`UPDATE 0` looks like idempotence but wrote nothing at all"); ③ the backup table's `jsonb_array_length` matches before and after |
+| `budget` | ~~once per session per day~~ |
 
-**这一格我最初写成了宏，是错的。** 判据只有一句：**这件事平台能不能自己修好？**
+**I first wrote this cell as a macro, and that was wrong.** The test is one sentence: **can the platform fix this thing itself?**
 
-- **能。** 会话砖化是**平台自己的缺陷**（账本形状那一族，站内修过六轮），不是世界的事实。
-- 把它做成宏 = 让用户配一个规则去盯平台的 bug ⇒ **把平台的责任转嫁给用户**。
+- **Yes.** A bricked session is **the platform's own defect** (the ledger-shape family, repaired six rounds on this station), not a fact about the world.
+- Making it a macro = asking the user to configure a rule that watches the platform's bug ⇒ **it offloads the platform's responsibility onto the user**.
 
-**第二条独立判据指向同一结论**：修账本是**破坏性**动作（`UPDATE` 历史行），而宏模型刻意不给这种能力
-（[06](03-macro-model-and-catalog.md) §4）。**需要「破坏性 + 人工确认」才能做的事，不是宏，是工单。**
+**A second independent test points to the same conclusion**: repairing the ledger is a **destructive** action (`UPDATE` on historical rows), and the macro model deliberately does not grant that capability
+([06](03-macro-model-and-catalog.md) §4). **Anything that needs "destructive + human confirmation" is not a macro, it is a work order.**
 
-⇒ 它的正确形态是 **平台内置告警 + 运维手册**（`docs/ops/transcript-ledger-inspection.md`）：
-不可配置、不可关闭、不需要用户配判据、不走宏引擎。详见 [09](03-macro-model-and-catalog.md) §14.2。
+⇒ Its correct form is **a built-in platform alert + an ops manual** (`docs/ops/transcript-ledger-inspection.md`):
+not configurable, not switchable off, needs no user-supplied criteria, does not go through the macro engine. See [09](03-macro-model-and-catalog.md) §14.2.
 
-⚠ **这个反例的价值比它作为正例大得多**：它给出了一条能反复用的判据，
-而「事件表」如果收进平台故障，**它就会变成 bug 列表**——而 bug 列表是无限的。
+⚠ **This counter-example is worth far more than it would have been as a positive example**: it yields a test you can reuse,
+and if the "event table" takes in platform faults, **it turns into a bug list** —— and a bug list is endless.
 
-## 4. 场景三：收工提醒（git 灯红/黄）
+## 4. Scenario 3: end-of-day reminder (git light red/yellow)
 
-已设计，见 [06](03-macro-model-and-catalog.md) §12。摘要：
+Already designed, see [06](03-macro-model-and-catalog.md) §12. Summary:
 
 | Cell | Value |
 |---|---|
-| `anchor_type` | 目录 |
-| `on_state` | `gitlight: uncommitted`（🔴）或 `unpushed`（🟡） |
-| `action` | 通知型：投一句话到该目录最近活跃会话 |
-| `criteria` | `git status --porcelain -uall` 为空 ∧（有远端时）`HEAD == refs/remotes/<r>/<br>` |
-| `budget` | 每目录每日 1 次 |
+| `anchor_type` | directory |
+| `on_state` | `gitlight: uncommitted` (🔴) or `unpushed` (🟡) |
+| `action` | notification type: deliver one line to that directory's most recently active session |
+| `criteria` | `git status --porcelain -uall` is empty ∧ (when there is a remote) `HEAD == refs/remotes/<r>/<br>` |
+| `budget` | once per directory per day |
 
-**它的独特价值：验全链而不烧钱。** 源 → 影子表 → 谓词 → 边沿/状态 → 动作 → 血统 → 可见性，
-七段全走一遍，成本 ≈ 0。
+**Its unique value: it validates the whole chain without burning money.** source → shadow table → predicate → edge/state → action → lineage → visibility,
+all seven segments traversed once, cost ≈ 0.
 
 ---
 
-## 5. 场景四：上游发版 → 考据 → 派活
+## 5. Scenario 4: upstream release → investigation → dispatching work
 
 | Cell | Value |
 |---|---|
-| `anchor_type` | **仓库**（`erixwong/erix-agent`，以及本站 pin） |
-| `on_state` | `npm: new-version` → 再经语义源细分成 `trivial` / `breaking` / `blocked-by-upstream` |
-| `action` | `trivial` → 任务型起升 pin 的 run；`breaking` → 通知人并附证据；`blocked` → 静默退避 |
-| `criteria` | ① 引擎版本线闸 3 处同步；② 随包契约套件零放宽（红了要么改代码要么记理由）；③ `termination.reason` 全集逐项在册；④ 根/runner/前端三套基线给出数字且**判绿看退出码** |
-| `budget` | 每仓库每日 1 次（真发版不会一天三次） |
+| `anchor_type` | **repository** (`erixwong/erix-agent`, and this station's pin) |
+| `on_state` | `npm: new-version` → then subdivided by a semantic source into `trivial` / `breaking` / `blocked-by-upstream` |
+| `action` | `trivial` → task type, start a run that bumps the pin; `breaking` → notify a person with evidence attached; `blocked` → silent backoff |
+| `criteria` | ① the engine version-line gate stays in sync at 3 places; ② the bundled contract suite has zero relaxations (if it goes red, either fix the code or record the reason); ③ the full set of `termination.reason` is on record item by item; ④ the root/runner/frontend three baselines give numbers and **green is judged by the exit code** |
+| `budget` | once per repository per day (a real release does not happen three times a day) |
 
-**它是唯一需要两个源串联的场景**：机械源（`dist-tags.latest`）产事件，
-语义源（一个 run）产**带证据的判断**（读了哪两个包目录的 diff、哪几条判据翻红、`npm pack` 的 `shasum`）。
+**It is the only scenario that needs two sources chained**: the mechanical source (`dist-tags.latest`) produces events,
+the semantic source (a run) produces **a judgement with evidence** (which two package directories' diff was read, which criteria went red, the `shasum` of `npm pack`).
 
-**⚠ 一条真实教训要写进判据**：上游文档说删了 16 个导出，而 npm 上实际一个没删（§8.86）。
-⇒ **判据不许读 CHANGELOG，只许读包真件**（`npm pack` + `dist.shasum` 对账 + 解包 `grep` 导出面）。
-这就是「证据必须可复核」在宏里的具体形态。
+**⚠ A real lesson must be written into the criteria**: the upstream docs said 16 exports were deleted, while on npm not a single one was (§8.86).
+⇒ **The criteria must not read the CHANGELOG, only the package's real artefacts** (`npm pack` + `dist.shasum` reconciliation + unpack and `grep` the export surface).
+This is what "evidence must be re-checkable" looks like concretely inside a macro.
 
 ---
 
