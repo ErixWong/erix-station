@@ -366,7 +366,7 @@ Unit tests must satisfy:
 
 > Verdict: if `/srv/erix/users`, `/var/run/docker.sock`, a real `docker ps`, or a real DB connection appears inside a unit-test process → isolation is considered broken and the test does not pass. Counterexample (allowed): the `psql -f schema.sql` empty-DB executability check is an **integration-tier** acceptance command (§2.2.2), not a unit test.
 
-### 2.2 集成测试临时栈
+### 2.2 Temporary stack for integration tests
 
 #### 2.2.1 Temporary Postgres (isolated, disposable, random name)
 
