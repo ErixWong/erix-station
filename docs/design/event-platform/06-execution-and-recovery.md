@@ -414,12 +414,12 @@ Without it, the reviewer rewording something will trigger a second feed-back —
 
 ---
 
-## 15. 待定（要决策者拍）
+## 15. Undecided (the decision-maker must call it)
 
-1. **审查者的工具面**：只读（`readFile` / `searchText` / `tree` + 只读 shell）还是全量？
-   只读更安全，但它就没法跑测试来验证「测试真的过了」。
-2. **审查者能不能顺手改代码**：能 ⇒ 就没有「回灌」这一步（但独立性也没了）；不能 ⇒ 现在的设计。
-3. **审查 run 在侧栏怎么显示**：出现一个叫「审查」的会话会不会让用户困惑？
-   还是挂在原会话下面（像 delegate 抽屉那样）？
-4. **邮件正文给不给 diff 摘要**：给 ⇒ 人不用点开就知道；不给 ⇒ 正文短、必须点进去。
-5. **`actor` 放哪**：`runs` 新列（要迁移），还是先塞进 `run_events` 的 payload（零迁移但不可索引）。
+1. **the reviewer's tool surface**: read-only (`readFile` / `searchText` / `tree` + read-only shell) or full?
+   read-only is safer, but then it can't run tests to verify "the tests really passed".
+2. **whether the reviewer can change the code along the way**: yes ⇒ then there's no "feed back" step (but independence is gone too); no ⇒ the current design.
+3. **how the review run shows in the sidebar**: would a session named "review" confuse users?
+   or hang it under the original session (like the delegate drawer)?
+4. **whether the email body gives a diff summary**: give it ⇒ the human knows without clicking open; don't ⇒ the body is short and you must click in.
+5. **where `actor` goes**: a new column in `runs` (needs a migration), or first stuff it into the `run_events` payload (zero migration but not indexable).
