@@ -641,3 +641,32 @@ SQL
 | M5 容器重建后重物化幂等 | 触发一次全量重物化（user-space §8.1） | 内容不变 → 不重写，generation 不变（§8.2） | 文件 mtime 不变 + sha256 不变 |
 | M6 磁盘满（ENOSPC） | 在临时写入里注入 ENOSPC | 不写半截文件、保留上一版、标 `failed` + code=`disk_full` + 把告警状态写进数据库（user-space §7.3） | 上一版文件完好 + 失败状态可查 |
 | M7 权限错误（EACCES/EPERM） | 目录属主设错 / 挂载只读 | 立刻告警 code=`permission_denied`，靠低频对账重试，不做高频盲重试（user-space §7.3） | 告警状态可查 |
+| M8 路径被篡改（symlink） | 把 `.erix` 目录换成一个 symlink | 拒写 + 告警 `materialize_path_tampered`（user-space §6.3/§7.3） | 不跟随、不写入、有告警 |
+| M9 读取方必须走 manifest（硬规则） | worker/agentd 裸读 vs 校验读 | 禁止裸读（user-space §5.4）；实现必须「先 manifest → 校验 sha256 → 再使用」 | 代码评审断言（没有裸读路径） |
+
+> M6/M7/M8 的「告警状态」：告警**通知渠道**是 P2+ 的延后项（user-space §7.3），但 `failed` + code 是物化器写进数据库的事实，P1 就可查。断言「状态落库了」；不要求「收到了邮件/IM」。
+
+### 3.4 崩溃恢复 / 幂等（守住不变式 3；契约 = runner §6/§7/§9 + schema.sql + model §2.8）
+
+> 契约依据：runner §6.4/§6.5（崩溃路径）、§7.3/§7.5/§7.6（事件幂等 / spool / run_end）、~~§9.5（revision CAS）~~ —— 已退役（issue #640）；schema.sql §5（`run_events.client_event_id` 唯一）、§8（`run_queue` lease 字段）；~~§5（快照表单行，表名见冻结基线）~~（被迁移 `0041` 删除，issue #640 ⇒ 恢复面只剩 `transcript_rounds` + `transcript_recovery_rows`）；model §2.8（Plan B 恢复流程）。
+
+| 用例 | 动作 | 预期 | 通过判据 |
+|---|---|---|---|
+| R1 kill agentd | `docker kill fde-alice`（agentd = 容器主进程） | Docker `unless-stopped` 把它拉起来；心跳丢 3 次（45s）→ 90s lease 过期 → 重新认领（`resume:true`）→ ~~从检查点恢复~~ **从账本恢复**（`transcript_rounds` + recovery rows；快照路径随 #640 一起没了）（runner §6.4） | run 未达终态前，在同一个 run_id 下被重新认领；`run_queue.attempts` +1；`resume=true` |
+| R2 kill worker | 只杀 worker 进程（agentd 还活着） | agentd `release`（`worker_crashed`）→ 立即重新认领（`attempts++`、`resume:true`）（runner §6.4） | 同上，但 release 由 agentd 发起 |
+| R3 容器重启（整容器） | `docker restart fde-alice` | 新 agentd 扫描 spool → 重传未 ack 的事件 → 重新认领并续跑（runner §7.5/§6.4） | spool 不丢（在 HOME bind-mount 的持久卷上）+ 事件既不重复也不丢 |
+| R4 重复批次（同一 `client_event_id`） | 重发同一个 U3 批次 | `INSERT ... ON CONFLICT (run_id, client_event_id) DO NOTHING`，响应是 `stored < requested count`、`200`，不产生重复事件（schema.sql §5 + portal §9.4） | `run_events` 里那条 `client_event_id` 恰好一行 |
+| R5 乱序批次 | 把 attempt N 与 N+1 的批次乱序重发 | 逐事件幂等去重；`seq` 按到达顺序赋值且**单调递增**（自 #502 起**允许空洞**：流层记录不占号 + 重复投递会烧号）；run 内的逻辑顺序由 `client_event_id` 的 `(attempt,count)` 编码（runner §7.3） | 没有重复行 + `seq` 单调递增（**不要求连续**） |
+| ~~R6 旧 revision 的检查点被拒（CAS）~~ | **已退役（issue #640）**：U8/U9 端点被删 ⇒ 打它们返回 `404 not_found`（回归断言在 `portal/test/http-runstate.test.js`） | ~~`409 checkpoint_stale`~~ | — |
+| R7 过期 lease 回收 + `claim_token` 围栏 | 让 lease 过期（不续期）→ 另一个 agentd 重新认领 → 旧 agentd 来写 | reaper 回收 lease；带旧 `claim_token` 的任何写入 → `409 lease_lost` / 心跳 `lease_lost`（runner §4.2/§6.4） | 旧写入被拒且不污染 DB |
+| R8 spool 满 | 把 spool 配额填满（每 run 256MB / 每容器 1GB ⚠️）并把内存队列也填满 | 事件不被静默丢弃，run 显式变成 `spool_full`（可重试）（runner §7.5 + portal §6.4） | run 的失败 code = `spool_full` |
+| R9 spool 损坏（撕裂写） | 把最后一行弄成不完整 | 扫描截断到最后一个完整换行，丢掉不完整的尾行并告警（runner §7.5） | 不崩、不重传半截行、记一条告警 |
+| R10 `run_end` 的唯一生产者 | 跑完一个 run | `run_end` 事件**只由 portal 在 U2 终态事务里合成**（worker 不经 U3 发 run_end，runner §7.6）；该事件的 seq 是该 run 的最大值 | 该 run 在 `run_events` 里恰好一条 `type='run_end'` 行，且其来源是 U2 终态事务 |
+| R11 终态屏障 | 终态之后再写 U3/run-state | `409 run_terminal`（portal §9.6/§9.13） | 终态之后不再有任何写入 |
+
+### 3.5 路由发布（守住不变式 2；契约 = topology §5/§8 + schema.sql `route_outbox`/`route_revisions` + model §2.5）
+
+> 契约依据：topology §8「路由发布预算与收敛机制」（debounce / 原子替换 / 失败保留上一版 / reload SLO），§5（每条分配一个 router+service）；schema.sql §9（`route_outbox` 状态机 + `route_revisions` head）；model §2.5。
+
+| 用例 | 动作 | 预期 | 通过判据 |
+|---|---|---|---|
