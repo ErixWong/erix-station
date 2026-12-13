@@ -54,6 +54,7 @@ const WHITELIST = [
   'docs/design/event-platform/02-event-model-and-verdict.md',
   'docs/design/event-platform/03-macro-model-and-catalog.md',
   'docs/testing.md',
+  'docs/ops/transcript-ledger-inspection.md',
 ];
 
 function runRepo() {
@@ -252,6 +253,11 @@ const GREEN_FILES = {
     '# English\n\n> **Language:** English · [简体中文](testing.zh.md)\n\nBody.\n',
   'docs/testing.zh.md':
     '# 中文\n\n> **语言：** [English](testing.md) · 简体中文\n\n正文。\n',
+  // docs(261214-02)：docs/ops/transcript-ledger-inspection.md 语言对——夹具跟着白名单走。
+  'docs/ops/transcript-ledger-inspection.md':
+    '# English\n\n> **Language:** English · [简体中文](transcript-ledger-inspection.zh.md)\n\nBody.\n',
+  'docs/ops/transcript-ledger-inspection.zh.md':
+    '# 中文\n\n> **语言：** [English](transcript-ledger-inspection.md) · 简体中文\n\n正文。\n',
 };
 
 /** @param {{ files?: Record<string, string> }} [spec] */

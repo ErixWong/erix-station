@@ -1,31 +1,33 @@
-# 会话账本巡检与修数据口径（`transcript_rounds`）
+# Session-ledger inspection and the data-repair rules (`transcript_rounds`)
 
-> **Dated snapshot · Chinese only.** This page records what was observed on 2026-10-24, with dated addenda through 2026-11-13
+> **Language:** English · [简体中文](transcript-ledger-inspection.zh.md)
+
+> **Dated snapshot.** This page records what was observed on 2026-10-24, with dated addenda through 2026-11-13
 > (versions, image digests and test counts are values of those days). It is not current truth —
-> start at [`docs/README.md`](../README.md) (English) instead.
-> The still-usable method and criteria are summarized in English in [`docs/ops/ledger-brick-inspection.md`](ledger-brick-inspection.md).
+> start at [`docs/README.md`](../README.md) instead.
+> The still-usable method and criteria are summarized in [`docs/ops/ledger-brick-inspection.md`](ledger-brick-inspection.md).
 
-> **⚠ 版本绑定的快照 + 活口径混排**：本文锚在 erix-agent **0.23.x** 的写侧形状（现 pin 现查 `package.json`，早已不是 0.23.x）；
-> 「站内投影已解链、引擎 resume 仍需修数据」那类**当时结论属历史快照**，不保证仍成立。
-> **仍然可用的是方法与判据**：链式 `partOf` 的只读巡检 SQL（期望 0）、递归解链到链头的可重放幂等 UPDATE、备份/演练/回滚与复验顺序。
-> 会话与 transcript 的**现状口径**看 [`../design/conversation-state.md`](../design/conversation-state.md)（逐阶段状态只在它那一张表里）。
+> **⚠ A version-bound snapshot interleaved with living criteria**: this text is anchored to the write-side shape of erix-agent **0.23.x** (read the current pin live from `package.json`; it has not been 0.23.x for a long time);
+> the verdicts of the kind "the in-site projection has been un-chained, the engine's resume still needs the data repaired" **belong to the historical snapshot** and are not guaranteed to still hold.
+> **What is still usable is the method and the criteria**: the read-only inspection SQL for chained `partOf` (expected 0), the replayable idempotent UPDATE that unwinds a chain to its head recursively, and the backup / rehearsal / rollback and re-verification order.
+> For the **current state of sessions and transcripts** read [`../design/conversation-state.md`](../design/conversation-state.md) (the per-stage state lives only in that one table of that page).
 
-> 适用版本：erix-agent **0.23.x**（「一条消息一落盘」写侧）。归属：erix-station **#341** / 上游 **erix-agent #415**。
-> §6 是第三种形状（**写侧** 1 MiB 溢出，#371 / #375 / erix-agent #460），与前两类的判据完全不同：**量字节**，不是查形状。
-> 本文只讲**读**（巡检 SQL）与**修数据**（可重放的 UPDATE）口径；**本文不含任何在本次交付里执行过的 SQL**。
+> Applies to erix-agent **0.23.x** (the "one message, one row written" write side). Ownership: erix-station **#341** / upstream **erix-agent #415**.
+> §6 is the third shape (the **write-side** 1 MiB overflow, #371 / #375 / erix-agent #460); its criteria are completely different from the first two kinds: **measure bytes**, do not inspect shapes.
+> This text covers only the rules for **reading** (inspection SQL) and for **repairing data** (a replayable UPDATE); **this text contains no SQL that was executed during this delivery**.
 
 ---
 
-## 0. 为什么会有这篇
+## 0. Why this page exists
 
-0.23.0 起，一轮的正文不再写在轮记录上，而是**一条消息一成型就落一行** `kind: "message"`
-（`dedupKey = <key>:msg:<round>:<seq>`，`seq` 轮内从 0 递增）。一轮里的多个 `tool_result` 本该是
-**同一条** user 消息的多个 content block，现在各写一行，靠 `partOf` 指认「我是哪条逻辑消息的分片」。
+From 0.23.0 on, a turn's text is no longer written on the turn record; instead **one row lands as soon as one message takes shape**, `kind: "message"`
+(`dedupKey = <key>:msg:<round>:<seq>`, `seq` counting up from 0 inside the turn). The several `tool_result`s of one turn should be
+several content blocks of **one and the same** user message; now each writes its own row and uses `partOf` to state "which logical message I am a piece of".
 
-写侧（`erix-agent/src/loop/orchestrator.js`）落分片时是**覆盖式**的：
+The write side (`erix-agent/src/loop/orchestrator.js`) appends the pieces in **overwrite** style:
 
 ```js
-// 每落一片就覆盖一次 ⇒ 第 3 个并行工具调用起，partOf 指向的是**前一片分片行**
+// every piece appended overwrites once more ⇒ from the 3rd parallel tool call on, partOf points at **the previous piece row**
 const persistedRowKey = await appendMessageRowToTranscript(
   { role: "user", content: [toolResult] },
   round,
@@ -34,33 +36,33 @@ const persistedRowKey = await appendMessageRowToTranscript(
 if (persistedRowKey !== undefined) toolResultRowKey = persistedRowKey;
 ```
 
-于是账本里出现**链式** `partOf`：`msg:1:3 → msg:1:2 → msg:1:1`（而不是都指 `msg:1:1`）。
+So the ledger ends up with a **chained** `partOf`: `msg:1:3 → msg:1:2 → msg:1:1` (instead of all of them pointing at `msg:1:1`).
 
-**后果分两面**：
+**The consequences cut two ways**:
 
-| 面 | 现状 |
+| Side | Current state |
 |---|---|
-| 站内展示投影（`portal/src/session-view.js#projectSessionMessages`） | **自 #341 起已解链**（`portal/src/transcript-fold.js#planFold` 让分片行也登记自己的 key）⇒ 折叠回 1 条聚合 `tool_result`，与 0.22 形状一致 |
-| **引擎 resume**（`foldLedgerMessages` + `validateMessages`） | **仍会坏**：上游 `foldMessageRows` / `foldLedgerMessages` 只认「一跳」，链上第 2 片起查不到目标 ⇒ 一条聚合 `tool_result` 被劈成多条 user 消息 ⇒ `invalid_messages`，会话永久卡死。⚠ **「本站修不了，只能修数据」2026-10-24 作废**：本站 `transcript-fold.js` 是上游读侧的**超集**（链式也解），差的只是把它接到**引擎面向的** `store.load()` ⇒ **#351 已实现**（`runner/lib/store.js#load` + `runner/lib/transcript-fold.js`）：接上后两类在引擎侧一起免疫、存量读侧自愈 |
+| the in-site display projection (`portal/src/session-view.js#projectSessionMessages`) | **un-chained since #341** (`portal/src/transcript-fold.js#planFold` lets a piece row register its own key as well) ⇒ folds back into 1 aggregated `tool_result`, the same shape as 0.22 |
+| **the engine's resume** (`foldLedgerMessages` + `validateMessages`) | **still breaks**: upstream `foldMessageRows` / `foldLedgerMessages` only understand **one hop**, so from the 2nd piece of a chain on the target is not found ⇒ one aggregated `tool_result` is split into several user messages ⇒ `invalid_messages`, the session is stuck permanently. ⚠ **"this site cannot fix it, only the data can be repaired" was voided on 2026-10-24**: this site's `transcript-fold.js` is a **superset** of the upstream read side (it unwinds chains too); the only thing missing was wiring it into the **engine-facing** `store.load()` ⇒ **#351 has implemented it** (`runner/lib/store.js#load` + `runner/lib/transcript-fold.js`): once wired, both kinds become immune on the engine side at once, and existing rows heal on the read side |
 
-> **⚠ 口径更正（2026-10-24，#351）**：旧版那句「引擎 resume 侧本站修不了，只能修数据（等上游 #415）」**作废**。
-> 同一份链式 `partOf` 夹具实测：上游 `foldMessageRows` **FAIL**（`tool_result ids do not match…`，user 消息被劈成 2 条）、
-> 本站 `transcript-fold` **OK**（1 条）⇒ 本站那份折叠是上游读侧的**超集**。引擎 resume 读的是 `store.load()`，
-> 而本站 `runner/lib/store.js` 直通 portal 原始行 ⇒ **引擎从来没经过任何折叠**。
-> 契约依据：`host-consumer-contract.md:2405-2409`（`foldMessageRows` 由内置 store 的 `load()` 调用）与 `:2442`（宿主读账本必须经 `load()`）；
-> `src/loop/resume-manager.js:239-241` 的 `seq` 播种本就为**折叠后的** `load()` 输出设计。
-> 修法已落在 #351（`runner/lib/store.js#load` 接折叠）；§2 的修数据自此降级为兜底、已砖会话读侧自愈。上游同题 [#458](https://github.com/ErixWong/erix-agent/issues/458)。
+> **⚠ Rule correction (2026-10-24, #351)**: the old sentence "the engine's resume side cannot be fixed here, only the data can be repaired (waiting for upstream #415)" **is voided**.
+> On the same chained `partOf` fixture, [measured]: upstream `foldMessageRows` **FAIL** (`tool_result ids do not match…`, the user message split into 2),
+> this site's `transcript-fold` **OK** (1 message) ⇒ this site's fold is a **superset** of the upstream read side. The engine's resume reads through `store.load()`,
+> and this site's `runner/lib/store.js` passes the portal's raw rows straight through ⇒ **the engine never went through any folding**.
+> Contract basis: `host-consumer-contract.md:2405-2409` (`foldMessageRows` is called by the built-in store's `load()`) and `:2442` (a host must read the ledger through `load()`);
+> the `seq` seeding in `src/loop/resume-manager.js:239-241` was already designed for the output of a **post-fold** `load()`.
+> The fix landed in #351 (`runner/lib/store.js#load` wires the fold); the data repair of §2 is since then a fallback, and already-bricked sessions heal on the read side. The upstream twin issue is [#458](https://github.com/ErixWong/erix-agent/issues/458).
 
-> ⚠ 另一个已实测的边界（别拿它当「没坏」的证据）：站内投影对链式 `partOf` **不显症状** ——
-> 上游 `src/display/projection.js#toolResultsOf(messages)` 扫整条 record 的全部 messages 并按
-> `tool_use_id` 建 Map，被劈出去那条 user 消息里的 `tool_result` 照样配得上对。所以**「页面看起来正常」
-> 不代表账本没链**；判断只能靠下面的巡检 SQL。
+> ⚠ Another boundary that is [measured] (do not take it as evidence of "not broken"): the in-site projection shows **no symptom** for a chained `partOf` ——
+> upstream `src/display/projection.js#toolResultsOf(messages)` scans every message of the whole record and builds a Map by
+> `tool_use_id`, so the `tool_result` inside that split-off user message still pairs up. So **"the page looks normal"
+> does not mean the ledger is un-chained**; the judgement can only rest on the inspection SQL below.
 
 ---
 
-## 1. 巡检（只读）
+## 1. Inspection (read-only)
 
-### 1.1 计数：有多少行「`partOf` 指向的行本身也带 `partOf`」
+### 1.1 Count: how many rows have "the row their `partOf` points at also carries `partOf`"
 
 ```sql
 SELECT count(*) AS chained_partof_rows
@@ -72,11 +74,11 @@ SELECT count(*) AS chained_partof_rows
                  AND b.record ? 'partOf');
 ```
 
-**期望值：`0`。**
-`> 0` ⇒ 这些会话在**引擎侧 resume 会坏**（`invalid_messages`）。站内投影自 #341 起能解链（刷新后正文/工具
-卡片都正常），但**引擎 resume 仍需修数据**（§2）。
+**Expected value: `0`.**
+`> 0` ⇒ these sessions **break in the engine-side resume** (`invalid_messages`). The in-site projection has been able to unwind chains since #341 (after a refresh the text and the tool
+lines all look normal), but **the engine's resume still needs the data repaired** (§2).
 
-### 1.2 定位：是哪些会话、哪些轮
+### 1.2 Locate: which sessions, which turns
 
 ```sql
 SELECT a.transcript_key,
@@ -94,7 +96,7 @@ SELECT a.transcript_key,
  ORDER BY a.transcript_key, a.round, a.append_seq;
 ```
 
-按会话汇总（给「影响面」用；`transcript_key` 就是 session id 的文本形态，见迁移 `0015`）：
+Aggregated per session (for the "blast radius"; `transcript_key` is the text form of the session id, see migration `0015`):
 
 ```sql
 SELECT a.transcript_key,
@@ -112,19 +114,19 @@ SELECT a.transcript_key,
  ORDER BY chained_rows DESC;
 ```
 
-要人话（会话标题 / 归属 FDE）就再 join 一次（`transcript_key` 是 text，`chat_sessions.id` 是 uuid）：
+For human-readable output (session title / owning FDE) join once more (`transcript_key` is text, `chat_sessions.id` is uuid):
 
 ```sql
 SELECT s.id AS session_id, s.title, s.user_id, agg.chained_rows, agg.first_round, agg.last_round
-  FROM (/* 上面那条按会话汇总 */) agg
+  FROM (/* the per-session aggregation above */) agg
   LEFT JOIN chat_sessions s ON s.id::text = agg.transcript_key
  ORDER BY agg.chained_rows DESC;
 ```
 
-### 1.3 单轮形状自检（修完复验 / 抽样看「一条聚合消息」）
+### 1.3 Single-turn shape self-check (re-verify after a repair / sample what "one aggregated message" looks like)
 
 ```sql
--- 该轮的分片行有几条、它们的 partOf 指向谁（修好后应当全部指向**同一条**首片的 dedupKey）
+-- how many piece rows this turn has and what their partOf points at (after a repair they should all point at the **same** first piece's dedupKey)
 SELECT a.round,
        a.record->>'dedupKey' AS dedup_key,
        a.record->>'partOf'   AS part_of
@@ -136,36 +138,36 @@ SELECT a.round,
 
 ---
 
-## 2. 修数据口径（递归解链到链头）
+## 2. The data-repair rules (recursively unwind each chain to its head)
 
-> **2026-10-24 定位**：本节是**兜底手段**（只治链式 `partOf` 一类）。#351 的折叠接线已落地 ⇒ 新会话不再需要修数据、
-> 已砖会话读侧自愈；在那之前它仍是引擎侧唯一可用的修法。今天真机那次修数据见 §5。
+> **Positioning (2026-10-24)**: this section is a **fallback measure** (it only treats the chained `partOf` kind). The fold wiring of #351 has landed ⇒ new sessions no longer need a data repair,
+> and already-bricked sessions heal on the read side; before that this was the only repair usable on the engine side. See §5 for the data repair run on the real machine today.
 
-**要改的只有一件事**：把每个**分片行**的 `record.partOf` 改成**链头**的 `dedupKey`
-（= 该轮那条「自己不带 `partOf`」的首片行）。改完链就退化成「一跳」，上游 `foldMessageRows` /
-`foldLedgerMessages` 立刻能折回一条聚合消息。**不新增行、不删行、不动 `messages` 派生列、零 DDL。**
+**There is only one thing to change**: set every **piece row**'s `record.partOf` to the `dedupKey` of the **chain head**
+(= that turn's first piece row, the one that carries no `partOf` of its own). Once changed, the chain degrades to "one hop", and upstream `foldMessageRows` /
+`foldLedgerMessages` can fold it back into a single aggregated message immediately. **No row added, no row deleted, the `messages` derived column untouched, zero DDL.**
 
-### 2.0 先做这三件事（顺序不能变）
+### 2.0 Do these three things first (the order cannot change)
 
-1. **备份**（就地快照；只快照带 `partOf` 的行，够回滚）：
+1. **Backup** (an in-place snapshot; snapshot only the rows carrying `partOf`, which is enough to roll back):
    ```sql
    CREATE TABLE transcript_rounds_partof_backup_20261023 AS
    SELECT id, transcript_key, round, record
      FROM transcript_rounds
     WHERE record ? 'partOf';
    ```
-2. **在临时库演练一遍**（`createdb station_rehearsal` → `psql -f docs/data/schema.sql` + `deploy/migrations/*`
-   或直接从备份库 `pg_dump | pg_restore` 一份），确认 §2.1 的 `SELECT` 与 §2.2 的 `UPDATE` 行数一致、
-   第二遍 `UPDATE` 影响 **0 行**。
-3. **先看 diff 再动手**：§2.1 是同一份逻辑的只读版本，输出就是「哪一行从哪个 key 改成哪个 key」。
+2. **Rehearse it once on a scratch database** (`createdb station_rehearsal` → `psql -f docs/data/schema.sql` + `deploy/migrations/*`
+   or `pg_dump | pg_restore` a copy straight from the backup database), and confirm that the `SELECT` of §2.1 and the `UPDATE` of §2.2 agree on the row count and that a
+   second `UPDATE` affects **0 rows**.
+3. **Read the diff before touching anything**: §2.1 is the read-only version of the same logic, and its output is exactly "which row changes from which key to which key".
 
-> 本文**不在本次交付里对任何真库执行 SQL**（dev 库由主 agent 管）。
+> This text **executes no SQL against any real database as part of this delivery** (the dev database is managed by the main agent).
 
-### 2.1 预演（只读）：解链后的目标值
+### 2.1 Rehearsal (read-only): the target values after unwinding
 
 ```sql
 WITH RECURSIVE hop AS (
-  -- 起点：每个带 partOf 的分片行
+  -- start: every piece row that carries partOf
   SELECT a.id            AS start_id,
          a.transcript_key,
          a.record->>'partOf' AS target_key,
@@ -173,7 +175,7 @@ WITH RECURSIVE hop AS (
     FROM transcript_rounds a
    WHERE a.record ? 'partOf'
   UNION ALL
-  -- 一跳一跳往下走：目标行自己还带 partOf ⇒ 继续追它的 partOf
+  -- walk down one hop at a time: if the target row itself still carries partOf ⇒ keep following its partOf
   SELECT hop.start_id,
          hop.transcript_key,
          b.record->>'partOf',
@@ -183,12 +185,12 @@ WITH RECURSIVE hop AS (
       ON b.transcript_key = hop.transcript_key
      AND b.record->>'dedupKey' = hop.target_key
    WHERE b.record ? 'partOf'
-     AND hop.depth < 32          -- 防环（真链最长 = 该轮并行工具数，32 足够）
+     AND hop.depth < 32          -- loop guard (the longest real chain = the number of parallel tools in that turn, 32 is plenty)
 ),
 resolved AS (
   SELECT DISTINCT ON (start_id)
          start_id,
-         target_key AS head_key,   -- 最后一跳的 target = 链头（自己不带 partOf 的那条）的 dedupKey
+         target_key AS head_key,   -- the last hop's target = the dedupKey of the chain head (the row that carries no partOf itself)
          depth
     FROM hop
    ORDER BY start_id, depth DESC
@@ -205,10 +207,10 @@ SELECT t.transcript_key,
  ORDER BY t.transcript_key, t.round, t.append_seq;
 ```
 
-**幂等自证**：已经指向链头的行，最后一跳的 `target_key` 就是它当前的 `partOf` ⇒ 被
-`IS DISTINCT FROM` 过滤掉，不出现在结果里（重放 = 0 行）。
+**Idempotence, self-proving**: for a row that already points at the chain head, the last hop's `target_key` is exactly its current `partOf` ⇒ it gets
+`IS DISTINCT FROM`-filtered out and never shows up in the result (a replay = 0 rows).
 
-### 2.2 修数据（可重放、幂等）
+### 2.2 Repair the data (replayable, idempotent)
 
 ```sql
 WITH RECURSIVE hop AS (
@@ -236,26 +238,26 @@ UPDATE transcript_rounds t
    AND t.record->>'partOf' IS DISTINCT FROM r.head_key;
 ```
 
-要点：
+Key points:
 
-- **只改 `record.partOf`**（`jsonb_set` 单键），record 里其他字段与 `messages` / `folded` / `folded_payload`
-  派生列一个字节不动。
-- **幂等**：第二遍跑 `UPDATE 0`。**不会**把已经正确的行改坏，也不依赖跑几次。
-- **悬空 `partOf`**（目标行不在命中集里，比如分页切在轮中间）**不会被动**：`hop` 只有深度 1 那一跳，
-  `head_key` 就是它原来的 `partOf` ⇒ 被 `IS DISTINCT FROM` 排除。
-- **`record->>'dedupKey'` 与 `dedup_key` 列等价**（写侧派生：`dedup_key = record.dedupKey ?? record.roundKey`，
-  迁移 `0006` 的部分唯一索引 `(transcript_key, dedup_key)` 保证同 key 单行）。巡检 SQL 沿用
-  `record->>'dedupKey'`（与 §1 一致，也是引擎 `foldMessageRows` 的判据口径）。
+- **Only `record.partOf` changes** (a single-key `jsonb_set`); every other field inside record and the
+  `messages` / `folded` / `folded_payload` derived columns do not move by a single byte.
+- **Idempotent**: the second run reports `UPDATE 0`. It **cannot** break rows that are already correct, and it does not depend on how many times it runs.
+- A **dangling `partOf`** (its target row is not in the hit set, e.g. a page boundary cut in the middle of a turn) **is left alone**: `hop` has only its depth-1 hop,
+  so `head_key` is its original `partOf` ⇒ excluded by `IS DISTINCT FROM`.
+- **`record->>'dedupKey'` is equivalent to the `dedup_key` column** (write-side derivation: `dedup_key = record.dedupKey ?? record.roundKey`;
+  the partial unique index `(transcript_key, dedup_key)` of migration `0006` guarantees a single row per key). The inspection SQL keeps
+  `record->>'dedupKey'` (consistent with §1, and it is also the criterion the engine's `foldMessageRows` uses).
 
-### 2.3 复验
+### 2.3 Re-verification
 
-1. 重跑 §1.1 ⇒ **必须是 `0`**。
-2. 重跑 §2.2 ⇒ **`UPDATE 0`**（幂等自证）。
-3. 抽查 §1.3：某一轮的所有分片行 `part_of` 全部等于同一条首片的 `dedupKey`。
-4. 真机：挑一个修过的会话发一条消息（触发 resume 读上下文）⇒ 不再 `invalid_messages`。
-   **已经因 `invalid_messages` 失败的 run 需要重发**（修数据只修账本，不会自动重跑）。
+1. Re-run §1.1 ⇒ **it must be `0`**.
+2. Re-run §2.2 ⇒ **`UPDATE 0`** (the idempotence self-proof).
+3. Spot-check §1.3: for some turn, every piece row's `part_of` equals the `dedupKey` of one and the same first piece.
+4. On a real machine: send one message in a repaired session (which triggers resume reading the context) ⇒ no more `invalid_messages`.
+   **A run that already failed with `invalid_messages` must be sent again** (the data repair fixes only the ledger; it does not re-run anything on its own).
 
-### 2.4 回滚
+### 2.4 Rollback
 
 ```sql
 UPDATE transcript_rounds t
@@ -264,38 +266,38 @@ UPDATE transcript_rounds t
  WHERE t.id = b.id;
 ```
 
-⚠ 回滚是**整条 record 覆盖**，只有在备份之后这些行没被别的东西写过时才安全（演练库上无所谓，真库上
-先确认 `created_at`/`append_seq` 没长出新行）。回滚完把备份表 `DROP TABLE` 掉，别留着当第二真相源。
+⚠ The rollback **overwrites the whole record**, and it is only safe if nothing else has written those rows since the backup (on a rehearsal database it does not matter; on a real database
+first confirm that no new rows have grown past `created_at`/`append_seq`). Once the rollback is done, `DROP TABLE` the backup table — do not keep it around as a second source of truth.
 
 ---
 
-## 3. 别做的事
+## 3. Things not to do
 
-- **不要**在巡检阶段跑任何写语句（本文 §1 全是只读）。
-- **不要**新增迁移文件或改 `docs/data/schema.sql`：这次修数据是**运维动作**，不是 schema 变更（零 DDL）。
-- **不要**顺手「重写整条 record」或「把分片行合并成一行」：那会破坏 `dedup_key` 幂等与 `append_seq` 保序，
-  而 `partOf` 改指链头已经足够让读侧折回一条聚合消息。
-- **不要**把「页面看起来正常」当作账本没问题的证据（§0 的边界说明）。
+- **Do not** run any write statement during the inspection stage (§1 of this text is entirely read-only).
+- **Do not** add a migration file or change `docs/data/schema.sql`: this data repair is an **operations action**, not a schema change (zero DDL).
+- **Do not** casually "rewrite the whole record" or "merge the piece rows into one row": that breaks the idempotence of `dedup_key` and the order that `append_seq` preserves,
+  while re-pointing `partOf` at the chain head is already enough for the read side to fold back into one aggregated message.
+- **Do not** treat "the page looks normal" as evidence that the ledger is fine (the boundary note in §0).
 
 ---
 
-## 4. 与代码侧的关系（谁负责什么）
+## 4. The relation to the code side (who owns what)
 
-| 环节 | 责任方 | 状态 |
+| Step | Owner | Status |
 |---|---|---|
-| 写侧把 `partOf` 写成链 | erix-agent（`orchestrator.js`） | 0.23.x 现状 |
-| 读侧折叠只认一跳 | erix-agent（`store/message-rows.js#foldMessageRows` / `#foldLedgerMessages`） | 上游 **#415** 未修 |
-| 站内展示投影解链 | erix-station（`portal/src/transcript-fold.js#planFold`，**临时闸**） | **#341 已交付**；上游落地并升 pin 后撤闸（源码级哨兵会变红提示） |
-| **引擎 resume 面解链** | erix-station（同一份折叠接在 `runner/lib/store.js#load`，agentd 游标聚合之后） | **#351 已交付**：两类砖化形状在引擎侧一起免疫，存量会话读侧自愈（无需修数据） |
-| 引擎 resume 的账本修数据 | 运维（本文 §2） | 每次升级/巡检后按 §1 判、按 §2 修 |
+| the write side writes `partOf` as a chain | erix-agent (`orchestrator.js`) | the 0.23.x status quo |
+| the read-side fold only understands one hop | erix-agent (`store/message-rows.js#foldMessageRows` / `#foldLedgerMessages`) | upstream **#415**, not fixed |
+| the in-site display projection unwinds chains | erix-station (`portal/src/transcript-fold.js#planFold`, a **temporary gate**) | **#341 delivered**; the gate comes off once upstream lands and the pin is raised (the source-level sentinel turns red to remind you) |
+| **unwinding chains on the engine's resume surface** | erix-station (the same fold wired into `runner/lib/store.js#load`, after the agentd cursor aggregation) | **#351 delivered**: both bricked shapes are immune on the engine side at once, and existing sessions heal on the read side (no data repair needed) |
+| ledger data repair for the engine's resume | operations (§2 of this text) | after every upgrade / inspection, judge by §1 and repair by §2 |
 
 ---
 
-## 5. 第二种砖化形状：`:input:` 行插队（2026-10-24 真机记录，#351）
+## 5. The second bricking shape: a `:input:` row jumps the queue (real-machine record of 2026-10-24, #351)
 
-**§1 的巡检 SQL 测不到这一类**（当天全库链式 `partOf` = **0 行**，手册判「干净」的会话照样砖了 4 个 run）。
+**The inspection SQL of §1 cannot see this kind** (that day, chained `partOf` across the whole database = **0 rows**, yet sessions the handbook judged "clean" still bricked 4 runs).
 
-真因不是链：被**手动停止**那一轮的 `tool_result` 要到**下一次 run resume** 才补落盘，而宿主 `:input:` 行是发消息**当场**写的（#162 顺序红线）⇒ 同一轮内 `append_seq` 顺序反了，`tool_use` 与它的结果之间夹了一条 user text：
+The real cause is not a chain: the `tool_result` of a turn that was **stopped manually** only lands on disk during the **next run resume**, while the host's `:input:` row is written **on the spot** when the message is sent (#162, an ordering red line) ⇒ inside the same turn the `append_seq` order is reversed, with one user text wedged between the `tool_use` and its result:
 
 ```text
 1122  msg:28:0                assistant + tool_use#…964e9a6c
@@ -304,12 +306,12 @@ UPDATE transcript_rounds t
 1125  engine:round:28:resume  崩溃轮载体行（messages: []）
 ```
 
-上游 `host-consumer-contract.md:2432-2437` **逐字**描述的就是这个形状，并说它「由折叠消化」——前提是宿主 `load()` 做了折叠（§0 更正）。
+Upstream `host-consumer-contract.md:2432-2437` describes exactly this shape **verbatim** and says it is "digested by the fold" —— on the precondition that the host's `load()` performs the folding (the §0 correction).
 
-### 5.1 新增巡检项（与 §1.1 并列，两条都要跑）
+### 5.1 A new inspection item (alongside §1.1; both have to be run)
 
 ```sql
--- 被同轮引擎消息行「超车」的 :input: 行 = 会砖化的插队；期望 0 行
+-- :input: rows overtaken by an engine message row of the same turn = a queue-jump that bricks; expected 0 rows
 SELECT t.transcript_key, t.round, t.dedup_key, t.append_seq
   FROM transcript_rounds t
  WHERE t.dedup_key LIKE '%:input:%'
@@ -318,15 +320,15 @@ SELECT t.transcript_key, t.round, t.dedup_key, t.append_seq
                   AND y.record ? 'seq' AND y.append_seq > t.append_seq);
 ```
 
-> **两条谓词是一套，必须一起跑**（§1.1 查链、§5.1 查插队）——它们是同一类后果的两种形状。
-> 清掉一种，另一种就会在下一次 resume 显形：2026-10-24 实测，`index 56`（插队）用 §5.2 清掉后同会话
-> **成功跑了一轮**（rounds 37–43；其间 3 个并行工具调用又被上游写成链），**8 分钟**后下一次 resume 报
-> `index 81`（链，只有 §2.2 能清）。⇒ **修一条 ≠ 这个会话干净**，修完必须两条谓词都归 0。
-> 想一次性免疫两类：把折叠接到引擎面向的 `store.load()`（#351）；根治在上游 #415（别再写链）。
+> **The two predicates are one set and must be run together** (§1.1 checks chains, §5.1 checks queue-jumps) —— they are two shapes of the same class of consequence.
+> Clear one and the other surfaces at the next resume: [measured] on 2026-10-24 — after `index 56` (the queue-jump) was cleared with §5.2, the same session
+> **ran a turn successfully** (rounds 37–43; meanwhile 3 parallel tool calls were again written into a chain by upstream), and **8 minutes** later the next resume reported
+> `index 81` (a chain, only §2.2 can clear it). ⇒ **repairing one ≠ this session is clean**; after a repair both predicates must come back to 0.
+> To become immune to both kinds at once: wire the fold into the engine-facing `store.load()` (#351); the root fix is upstream #415 (stop writing chains).
 
-### 5.2 修数据（只动排序键；`record` 逐字节不变、零增删行、零 DDL、幂等）
+### 5.2 Repair the data (moves only the ordering key; `record` byte-for-byte unchanged, zero rows added or removed, zero DDL, idempotent)
 
-`append_seq` 走 `nextval` ⇒ 后续新行仍排在被改行之后（**不要**手填一个中间值，会撞既有行）。
+`append_seq` comes from `nextval` ⇒ rows appended later still sort after the changed row (**do not** hand-fill an intermediate value, it will collide with existing rows).
 
 ```sql
 BEGIN;
@@ -351,44 +353,44 @@ UPDATE transcript_rounds t SET append_seq = nextval('transcript_rounds_append_se
 COMMIT;
 ```
 
-### 5.3 当天取证与复验（手法值得复用：**把真账本行喂进引擎自己的折叠/校验**）
+### 5.3 The day's forensics and re-verification (a technique worth reusing: **feed real ledger rows into the engine's own fold/validation**)
 
-| 步骤 | 结果 |
+| Step | Result |
 |---|---|
-| 修前：真 124 行按生产读序（`round, append_seq`）喂 `foldLedgerMessages` + `validateMessages` | **FAIL `index 56`**，与界面文案逐字一致 |
-| 同一批行先过上游 `foldMessageRows` | **OK**（76 条逻辑消息，124 行 → 44 行）⇒ **同一账本装进上游内置 store 不砖** = 「宿主侧修、不等上游」的定案依据 |
-| 修后：dev 库 14 个账本会话逐个跑 | **0 失败** |
-| 谓词复验 | **0 行**（幂等自证）；被改的行恰 1 行（`1123 → 1159`） |
+| before the repair: the real 124 rows fed to `foldLedgerMessages` + `validateMessages` in production read order (`round, append_seq`) | **FAIL `index 56`**, word-for-word identical to the UI copy |
+| the same batch of rows run through upstream `foldMessageRows` first | **OK** (76 logical messages, 124 rows → 44 rows) ⇒ **the same ledger does not brick when loaded into upstream's built-in store** = the decisive evidence for "fix it on the host side, do not wait for upstream" |
+| after the repair: each of the 14 ledger sessions in the dev database, run one by one | **0 failures** |
+| predicate re-verification | **0 rows** (the idempotence self-proof); exactly 1 row changed (`1123 → 1159`) |
 
-- 回滚（比 §2.4 的整条 record 覆盖更窄，只回滚排序键）：
+- Rollback (narrower than the whole-record overwrite of §2.4: it rolls back only the ordering key):
   `UPDATE transcript_rounds t SET append_seq = b.append_seq FROM transcript_rounds_input_seq_bak_20261024 b WHERE t.id = b.id;`
-- ⚠ 修数据**不会**重跑已失败的 run（当天 4 次 `failed` 需用户重发一次消息）。
-- ⚠ 失败的每次发消息都在账本里留下一条**没被回答的 `:input:` 行**（当天 3 条），下一次 resume 会把它们一起喂给模型——既有口径，不是新缺陷。
+- ⚠ The data repair does **not** re-run an already failed run (that day's 4 `failed` runs need the user to send a message once more).
+- ⚠ Every failed message send leaves one **un-answered `:input:` row** in the ledger (3 of them that day), and the next resume feeds them all to the model together —— existing behaviour, not a new defect.
 
 ---
 
-## 6. 第三种砖化形状：**写侧**单轮记录超 1 MiB（2026-10-24 真机，#371 / #375 / erix-agent #460）
+## 6. The third bricking shape: a **write-side** single-turn record over 1 MiB (real machine 2026-10-24, #371 / #375 / erix-agent #460)
 
-前两类（§1 链式 `partOf`、§5 `:input:` 插队）都是**读侧**砖：账本装得下，但引擎 `load()` 出来的序列
-过不了 `validate_messages` ⇒ `invalid_messages`。这一类完全不同，发生在**写**上：
+The first two kinds (§1 chained `partOf`, §5 `:input:` queue-jump) are both **read-side** brickage: the ledger holds them, but the sequence that comes out of the engine's `load()`
+does not pass `validate_messages` ⇒ `invalid_messages`. This kind is completely different: it happens on the **write**:
 
-- 症状：run 以 **`persistence_failed`** 终局（界面红色分隔条），`termination.detail` / 事件里是
-  portal 的那句 **`round 请求体超过 1MB 上限`**（#371-B 之后文案改成报真值 `… 超过 <N> 字节上限`）。
-- 机制：erix-agent 0.23.x 的滑动窗口每次折叠把 `from:1` 起的**全部被折叠消息**重新塞进那一条轮记录的
-  `record.foldedPayload`（`src/compact/sliding-window.js`），体积随会话长度**线性增长**，
-  而 `POST /internal/sessions/:id/transcript` 的单条记录有 **1 MiB** 闸（`portal.md` §9.7；HTTP 层放行
-  1.5 MB，是 §9.7 的校验先撞到）。**400 不在 runner 的重试集合里** ⇒ 一次都不重试，直接终止。
-- ⚠ **§1/§5 的两条巡检都判不出这一类**：链式 `partOf` 0 行、`:input:` 插队 0 行，会话照样砖。
-  必须量**字节**。
+- Symptom: the run ends as **`persistence_failed`** (a red separator bar in the UI), and `termination.detail` / the events carry
+  portal's line **`round 请求体超过 1MB 上限`** ("the round request body exceeds the 1 MB limit"; after #371-B the wording reports the real value: `… 超过 <N> 字节上限`, "… exceeds the <N> byte limit").
+- Mechanism: erix-agent 0.23.x's sliding window re-stuffs **all folded messages** from `from:1` on into that one turn record's
+  `record.foldedPayload` (`src/compact/sliding-window.js`), so the size grows **linearly** with session length,
+  while a single record of `POST /internal/sessions/:id/transcript` has a **1 MiB** gate (`portal.md` §9.7; the HTTP layer passes
+  1.5 MB, it is §9.7's validation that hits first). **400 is not in the runner's retry set** ⇒ it is never retried, the run terminates directly.
+- ⚠ **Neither of the two inspections of §1/§5 detects this kind**: chained `partOf` 0 rows, `:input:` queue-jumps 0 rows, the session bricks anyway.
+  You must measure **bytes**.
 
-### 6.1 巡检项（只读；判据是字节，不是字符）
+### 6.1 Inspection item (read-only; the criterion is bytes, not characters)
 
-> ⚠ **必须用 `octet_length()`，不能用 `length()`**：`length()` 数的是**字符**，CJK 一字 3 字节，
-> 真机上系统性低估约 20%（同一批折叠记录：`length` 判「还有余量」，`octet_length` 已越界）。
-> 这是本手册第三条「量错单位就看不见」的坑，与前两条的「测错维度」同族。
+> ⚠ **You must use `octet_length()`, not `length()`**: `length()` counts **characters**, and one CJK character is 3 bytes,
+> so on a real machine it under-estimates systematically by about 20% (the same batch of folded records: `length` judged "still has headroom", `octet_length` was already over the line).
+> This is the handbook's third "measure the wrong unit and you see nothing" trap, of the same family as the first two kinds' "measured the wrong dimension".
 
 ```sql
--- 单个会话的折叠记录体积走势（阈值 1 MiB = 1048576 字节；只看 folded 行）
+-- size trend of one session's folded records (threshold 1 MiB = 1048576 bytes; folded rows only)
 SELECT round,
        octet_length(record::text)        AS record_bytes,
        octet_length(COALESCE(folded_payload::text, '')) AS folded_payload_bytes
@@ -397,21 +399,21 @@ WHERE transcript_key = '<session-id>' AND folded
 ORDER BY round;
 ```
 
-判据与真机标本（会话 `9e0c8a17-13c6-41d2-b637-ddc28665ce52`，2026-10-24）：
+The criterion and the real-machine specimen (session `9e0c8a17-13c6-41d2-b637-ddc28665ce52`, 2026-10-24):
 
-| 折叠轮 | `record` 字节 | 说明 |
+| Folded round | `record` bytes | Note |
 |---|---|---|
-| 100 | 569 518 | 已过一半 |
+| 100 | 569 518 | already past the halfway mark |
 | 121 | 742 771 | |
-| 137 | 960 703 | 距 1 MiB 只剩 8 % |
-| 162 | ≈1 130 000 | **越界** ⇒ 该轮 `400` ⇒ run `persistence_failed` |
+| 137 | 960 703 | only 8 % left until 1 MiB |
+| 162 | ≈1 130 000 | **over the line** ⇒ that turn `400` ⇒ run `persistence_failed` |
 
-同一会话汇总：`record` 列 6 105 745 B + `folded_payload` 列 2 214 280 B = **8 320 025 B**，其中
-**3 行折叠记录占 53 %**（单行最大 1 900 981 B —— 双列各存一份：`record` 存整条记录，`folded_payload`
-又单列存一遍，见 #371-C）。
+The same session summed up: the `record` column 6 105 745 B + the `folded_payload` column 2 214 280 B = **8 320 025 B**, of which
+**3 folded records take 53 %** (largest single row 1 900 981 B —— both columns each keep a copy: `record` stores the whole record and `folded_payload`
+stores it a second time in its own column, see #371-C).
 
 ```sql
--- 谁下一个撞闸（按最大折叠记录字节排序；>800 KB 就该盯）
+-- who hits the gate next (sorted by the largest folded-record bytes; >800 KB is worth watching)
 SELECT transcript_key, count(*) AS rounds,
        max(octet_length(record::text)) AS max_record_bytes,
        sum(octet_length(record::text) + octet_length(COALESCE(folded_payload::text,''))) AS total_bytes
@@ -419,33 +421,33 @@ FROM transcript_rounds
 GROUP BY transcript_key ORDER BY max_record_bytes DESC LIMIT 10;
 ```
 
-### 6.2 为什么不能「把闸调大」了事（算术要一起看）
+### 6.2 Why you cannot just "raise the gate" and be done (the arithmetic has to be read together)
 
-单条折叠记录的峰值 = 归档 + 非归档部分 + `messages`：
-`256 KiB`（erix-agent #461 的默认 `ERIX_FOLD_ARCHIVE_MAX_BYTES`）+ ≈`20 KiB`（真机稳定值，#460 标本）
-+ ≈`565 KiB`（满预算 `messages`：203 161 估算 token × 实测 2.78 B/估算 token）≈ **840 KiB < 1 MiB**。
-⇒ 契约值 1 MiB **够用**，前提是上游那份归档上限也生效。两个数是**配套的**：改
-`portal/src/transcript-limits.js` 的 `MAX_ROUND_BYTES` 就得同时把上游归档上限调小，否则正常折叠也会天天碰闸（这条算术钉在
-`portal/test/internal-round-size-cap.test.js`，`docs/api/portal.md` §9.7；它原先可由 env 覆盖，但那个 env 从未接进
-compose、是假旋钮，已随 issue #677 删除——调小就改上面那个常量）。
+The peak of a single folded record = archive + the non-archived part + `messages`:
+`256 KiB` (the default `ERIX_FOLD_ARCHIVE_MAX_BYTES` of erix-agent #461) + ≈`20 KiB` (a stable real-machine value, the #460 specimen)
++ ≈`565 KiB` (a full-budget `messages`: 203 161 estimated tokens × [measured] 2.78 B per estimated token) ≈ **840 KiB < 1 MiB**.
+⇒ the contract value of 1 MiB **is enough**, on the precondition that that upstream archive cap is in force too. The two numbers **come as a pair**: changing
+`MAX_ROUND_BYTES` in `portal/src/transcript-limits.js` means lowering the upstream archive cap at the same time, otherwise even normal folding hits the gate every day (this arithmetic is pinned in
+`portal/test/internal-round-size-cap.test.js`, `docs/api/portal.md` §9.7; it used to be overridable via env, but that env was never wired into
+compose and was a fake knob, removed with issue #677 —— to lower it, change that constant above).
 
-### 6.3 与修数据的关系：这一类**不修数据**
+### 6.3 The relation to the data repair: this kind **does not repair data**
 
-- 上游 erix-agent **#461**（0.25.0，`src/compact/fold-archive.js`）已把归档改成「本轮新增的有界差分 +
-  会话级 sha256 去重 + 256 KiB 夹断」⇒ 写侧不再线性增长。升 pin 即根治，**不需要 UPDATE**。
-- 本站配套：#375（「查看原文」不再依赖那条归档，改按 `foldedRoundRange` 从轮行重建）、
-  #371-A（落盘失败要看得见）、#371-B（闸可调，便于真机复现）。
-- 存量已砖会话（如 `9e0c8a17…`）**在升 pin 之前依旧写不进新折叠**——不要试图用「删掉折叠行」救它：
-  折叠行是别处重建原文的指针来源（#375 靠它），删了才是真丢数据。
+- Upstream erix-agent **#461** (0.25.0, `src/compact/fold-archive.js`) has turned the archive into "a bounded diff of what this turn adds +
+  session-level sha256 de-duplication + a 256 KiB clamp" ⇒ the write side no longer grows linearly. Raising the pin is the root fix, **no UPDATE needed**.
+- This site's companions: #375 ("view the original text" no longer depends on that archive, it rebuilds from the turn rows via `foldedRoundRange`),
+  #371-A (a failed write to disk has to be visible), #371-B (the gate is adjustable, which makes real-machine reproduction easy).
+- Existing bricked sessions (such as `9e0c8a17…`) **still cannot write a new fold until the pin is raised** —— do not try to save them by "deleting the folded rows":
+  the folded rows are the source of the pointers that rebuild the original text elsewhere (#375 relies on them), and deleting them is what really loses data.
 
 ---
 
-## 7. 第四种砖化形状：**`:resume` 载体裸重放「已在别的轮结清的 `tool_use`」**（2026-10-27 真机，v0.1.43 上发现并修数据）
+## 7. The fourth bricking shape: **a `:resume` carrier replays, bare, a `tool_use` already settled in another round** (real machine 2026-10-27, found and repaired on v0.1.43)
 
-前三类里，§1/§5 是读侧形状问题（#351 之后由折叠在 `store.load()` 兜住），§6 是写侧体积问题（升 pin 根治）。
-这一类**折叠救不了**：账本里有一条 assistant 消息带着一个 `tool_use`，而它的 `tool_result` **在同轮的任何行里都不存在**
-——结果在**早先的另一轮**里就结清过了。引擎 `validate_messages` 要求 `assistant.tool_use` 后面**紧跟** user `tool_result`，
-所以这条裸发的 turn 直接把序列卡死。
+Of the first three kinds, §1/§5 are read-side shape problems (since #351 the fold catches them inside `store.load()`), and §6 is a write-side size problem (root-fixed by raising the pin).
+On this one **the fold cannot help**: the ledger contains an assistant message carrying one `tool_use`, while its `tool_result` **exists in no row of that round**
+—— the result was already settled in **an earlier, different round**. The engine's `validate_messages` requires that a user `tool_result` **immediately follows** every `assistant.tool_use`,
+so this bare-replayed turn jams the sequence outright.
 
 ```text
 1ead0b1a… 的 round 25 `:engine:round:25:resume`（修前，3 条消息）
@@ -456,16 +458,16 @@ compose、是假旋钮，已随 issue #677 删除——调小就改上面那个�
 ⇒ Invalid message at index 36: assistant tool_use has no immediately following user tool_result
 ```
 
-- ⚠ **按 id 查孤儿查不出来**：`tool_use` 17 个 / `tool_result` 16 个，但「有 use 无 result」= **0**——
-  因为那个 id 在**别的轮**有结果。⇒ 判据必须**带轮**，只看 id 集合会得出「账本干净」的假结论（我第一次就跑成这样）。
-- ⚠ **0.23+ 的正常形状本身就是「use 与 result 分行」**（`:msg:N:0` 装 assistant、`:msg:N:1..k` 装结果），
-  所以「同一条记录里没有对应结果」在 0.23+ 上**是常态**：按记录判会得到 9 个会话 / 几十行误报。
-  **必须按 `(transcript_key, round)` 判**。
+- ⚠ **Searching for orphans by id does not find it**: `tool_use` 17 / `tool_result` 16, yet "has use, no result" = **0** ——
+  because that id does have a result, in **another round**. ⇒ the criterion must **carry the round**; looking only at the id sets gives the false conclusion "the ledger is clean" (my first pass did exactly that).
+- ⚠ **The normal shape of 0.23+ already splits use and result across rows** (`:msg:N:0` carries the assistant, `:msg:N:1..k` carry the results),
+  so "no matching result inside the same record" **is the norm** on 0.23+: judging per record returns 9 sessions / dozens of false positives.
+  **You must judge by `(transcript_key, round)`**.
 
-### 7.1 巡检项（只读）
+### 7.1 Inspection item (read-only)
 
 ```sql
--- 结果不在同轮任何行里、却在别的轮结清过的 tool_use = 这一类；期望 0 行
+-- a tool_use whose result is in no row of the same round yet was settled in another round = this kind; expected 0 rows
 WITH blocks AS (
   SELECT t.transcript_key, t.round, t.dedup_key, b
     FROM transcript_rounds t
@@ -480,45 +482,45 @@ SELECT u.transcript_key, u.round, u.dedup_key, left(u.id, 20) AS stale_tool_use
  ORDER BY u.transcript_key, u.round;
 ```
 
-两个 `EXISTS` 缺一个就废：去掉第一个 ⇒ 0.23+ 的正常分行形状全进来了；去掉第二个 ⇒ 变成「结果从未落账本」（那是另一类，见 §7.4）。
+Both `EXISTS` are load-bearing, and dropping either one ruins it: remove the first ⇒ every normal split-row shape of 0.23+ floods in; remove the second ⇒ it becomes "the result never landed in the ledger at all" (that is a different kind, see §7.4).
 
-### 7.2 现状与定性（这台部署 2026-10-27 实测）
+### 7.2 Current state and qualification ([measured] on this deployment on 2026-10-27)
 
-| 会话 | 位置 | 载体写入时间 | 当时在跑的引擎 | 修前状态 |
+| Session | Location | Carrier written at | Engine running at the time | State before the repair |
 |---|---|---|---|---|
-| `1ead0b1a…` | `:engine:round:25:resume` | 2026-10-15 07:59 | 0.18.x 时代 | `failed / invalid_messages`（10-23 起连吃 4 次，**10-27 在 v0.1.43 上仍红**） |
-| `3dcab38b…` | `:engine:round:56:resume` | 2026-10-08 12:17 | 0.14/0.16 时代 | 未引爆（10-08 之后没人再发消息） |
+| `1ead0b1a…` | `:engine:round:25:resume` | 2026-10-15 07:59 | the 0.18.x era | `failed / invalid_messages` (4 hits in a row since 10-23, **still red on v0.1.43 on 10-27**) |
+| `3dcab38b…` | `:engine:round:56:resume` | 2026-10-08 12:17 | the 0.14/0.16 era | never detonated (nobody sent another message after 10-08) |
 
-⇒ **是历史化石，不是现行写侧还在产的形状**：同一天在 v0.1.43（引擎 0.26.0）上现跑「起长命令 → 点停止 → 再发一条」，
-新会话 `3fe993c7…` 的 `:engine:round:1:resume` **不带 `messages`**（只有 `:msg:1:*` 分片行），
-且第二条消息 `finished / judge_done`——写侧这个形状在新引擎上产不出来。
-⚠ 但**别拿 0.23/0.26 的源码去推断老数据**：`:resume` 载体的内容口径跨版本变过（§8.40 那条「0.22/0.23 只写引擎控制文本」的判断，对 10-08/10-15 那两条老行就不成立）。**判据以本手册这条 SQL 为准。**
+⇒ **it is a historical fossil, not a shape the current write side still produces**: the same day, running "start a long command → press stop → send another one" live on v0.1.43 (engine 0.26.0),
+the new session `3fe993c7…`'s `:engine:round:1:resume` **carries no `messages`** (only the `:msg:1:*` piece rows),
+and the second message is `finished / judge_done` —— the write side cannot produce this shape on the new engine.
+⚠ But **do not infer old data from the 0.23/0.26 source code ([inference])**: the content convention of `:resume` carriers changed across versions (the judgement in §8.40 that "0.22/0.23 write only engine control text" does not hold for those two old rows of 10-08/10-15). **The criterion is this SQL of this handbook.**
 
-### 7.3 修数据（删陈旧 assistant turn；`append_seq` 不动、零增删行、零 DDL、幂等）
+### 7.3 Repair the data (delete the stale assistant turn; `append_seq` untouched, zero rows added or removed, zero DDL, idempotent)
 
-规则（保守，混合情况不动手）：**只删**「`role=assistant` 且它的 `tool_use` **全部**已在别的轮结清」的整条消息。
-一条 assistant 消息若同时含陈旧与未陈旧的 `tool_use`，本规则**不删它**，留人工看（本机两例都不含混合）。
+The rule (conservative, hands off mixed cases): **delete only** the whole message where `role=assistant` and **all** of its `tool_use` are already settled in another round.
+If one assistant message contains both stale and non-stale `tool_use`, this rule **does not delete it**, leaving it for a human (neither of the two cases on this machine was mixed).
 
-先算后写（本地跑，用引擎自己的校验器做前后判据；`<repo>` = 仓库根，需已 `npm ci`）：
+Compute first, write second (run it locally, using the engine's own validator as the before/after criterion; `<repo>` = the repository root, `npm ci` must already have run):
 
 ```js
-// node ./repair.mjs  —— 读导出的行，按上面的规则重算 messages，并用引擎 validateMessages 判前后
-// 前置：psql 导出（record 用 ::text，-A -t 不转义；COPY 会转义，别用）
+// node ./repair.mjs  —— reads the exported rows, recomputes messages by the rule above, and judges before/after with the engine's validateMessages
+// prerequisite: the psql export (record as ::text, -A -t does not escape; COPY does escape, do not use it)
 //   psql -At -F $'\x1f' -c "SELECT transcript_key, round::text, dedup_key, append_seq::text, record::text
 //                            FROM transcript_rounds WHERE transcript_key='<sid>' ORDER BY round, append_seq"
-const { validateMessages } = await import('erix-agent/src/messages/rounds.js');   // 深路径不在 exports 面里 ⇒ 用绝对路径 import
+const { validateMessages } = await import('erix-agent/src/messages/rounds.js');   // the deep path is not on the exports surface ⇒ import it by absolute path
 const { foldLedgerRecords } = await import('<repo>/runner/lib/transcript-fold.js');
 const usesOf    = (m) => (Array.isArray(m?.content) ? m.content : []).filter((b) => b?.type === 'tool_use').map((b) => b.id);
 const resultsOf = (m) => (Array.isArray(m?.content) ? m.content : []).filter((b) => b?.type === 'tool_result').map((b) => b.tool_use_id);
-// settledByRound: Map<round, Set<id>>；settledAnywhere: 全部结果 id 的并集
-// 逐行：if (!/:resume$/.test(dedup_key)) 跳过；
+// settledByRound: Map<round, Set<id>>; settledAnywhere: the union of all result ids
+// per row: if (!/:resume$/.test(dedup_key)) skip;
 //   keep = messages.filter(m => !(m.role === 'assistant' && usesOf(m).length
 //            && usesOf(m).every((id) => settledAnywhere.has(id) && !settledByRound.get(round).has(id))))
-// 前判：validateMessages(foldLedgerRecords(原 records).flatMap(r => r.messages ?? []))  ⇒ 应 FAIL（文案与界面逐字同）
-// 后判：同一条调用换成交改后的 records                                        ⇒ 必须 PASS，否则别写库
+// before-judgement: validateMessages(foldLedgerRecords(the original records).flatMap(r => r.messages ?? []))  ⇒ should FAIL (the wording is verbatim identical to the UI)
+// after-judgement: the same call, with the records about to be written                                        ⇒ must PASS, otherwise do not write to the database
 ```
 
-写库（备份 + 幂等；`record <> 新值` 是幂等守卫，第二遍 `UPDATE 0`）：
+Write to the database (backup + idempotent; `record <> 新值`, i.e. record differs from the new value, is the idempotence guard, the second pass gives `UPDATE 0`):
 
 ```sql
 BEGIN;
@@ -534,41 +536,41 @@ UPDATE transcript_rounds SET record = '<新 record>::jsonb'
 COMMIT;
 ```
 
-⚠ **`UPDATE 0` 有两种成因**：真幂等，或者 **WHERE 根本没匹配上**（本站第一次落库就是这个——脚本里字段名打错，
-`dedup_key = 'undefined'` 两遍都 `UPDATE 0`，看着像幂等证明其实是空操作）。⇒ **首跑必须看到 `UPDATE 1`**，
-并用 `INSERT` 行数与备份表的 `jsonb_array_length(record_before/after)` 双向对一次。
+⚠ **`UPDATE 0` has two possible causes**: genuine idempotence, or **the WHERE clause matched nothing at all** (this site's first write to the database was exactly that —— a field name mistyped in the script,
+`dedup_key = 'undefined'`, both passes reported `UPDATE 0`, which looks like an idempotence proof but is really a no-op). ⇒ **the first run must show `UPDATE 1`**,
+and cross-check once in both directions between the `INSERT` row count and the backup table's `jsonb_array_length(record_before/after)`.
 
-### 7.4 当天取证与复验（每一步都是亲手跑的）
+### 7.4 The day's forensics and re-verification (every step was run by hand)
 
-| 步骤 | 结果 |
+| Step | Result |
 |---|---|
-| §1 链式 `partOf` 巡检 | **0 行**（这台机器没有那一类） |
-| §5.1 `:input:` 插队巡检 | 2 行（`ec8a77b3…` round 6/7）——但两条 run 都正常，见下方「代码已兜住」 |
-| §6.1 单条记录 > 1 MiB | **0 行** |
-| §7.1 本类巡检（改判据前） | 按**记录**判 = 9 会话 / 几十行（误报，见 §7 顶部） |
-| §7.1 本类巡检（按**轮**判） | 6 行 / 2 会话（`1ead0b1a…` r25、`3dcab38b…` r56）——全在 `:resume` 载体里 |
-| 引擎校验器前后判 | `1ead0b1a`：FAIL `index 36` → 删 1 条 → **PASS**；`3dcab38b`：FAIL `index 73` → 删 5 条 → **PASS** |
-| 落库 | `INSERT 0 1 / UPDATE 1` ×2；备份表 3→2 与 7→2 条消息；重放第二遍 `UPDATE 0` ×2 |
-| §7.1 复跑 | **0 行** |
-| 真机复活 | 两个会话各发一条消息 ⇒ `finished / judge_done`（`1ead0b1a…` 是 10-23 起连砖 4 次的那个标本） |
-| 回滚 | `UPDATE transcript_rounds SET record = b.record_before FROM transcript_rounds_shape4_bak_20261027 b WHERE b.dedup_key = transcript_rounds.dedup_key`（本次未用） |
+| the §1 chained `partOf` inspection | **0 rows** (this machine has none of that kind) |
+| the §5.1 `:input:` queue-jump inspection | 2 rows (`ec8a77b3…` round 6/7) —— but both runs behaved, see "the code already catches it" below |
+| §6.1 a single record > 1 MiB | **0 rows** |
+| the §7.1 inspection of this kind (before the criterion was fixed) | judged per **record** = 9 sessions / dozens of rows (false positives, see the top of §7) |
+| the §7.1 inspection of this kind (judged per **round**) | 6 rows / 2 sessions (`1ead0b1a…` r25, `3dcab38b…` r56) —— all inside `:resume` carriers |
+| the engine validator, before and after | `1ead0b1a`: FAIL `index 36` → delete 1 → **PASS**; `3dcab38b`: FAIL `index 73` → delete 5 → **PASS** |
+| written to the database | `INSERT 0 1 / UPDATE 1` ×2; the backup table went 3→2 and 7→2 messages; replaying the second pass gave `UPDATE 0` ×2 |
+| §7.1 re-run | **0 rows** |
+| revived on the real machine | one message sent in each of the two sessions ⇒ `finished / judge_done` (`1ead0b1a…` is the specimen that had bricked 4 times in a row since 10-23) |
+| rollback | `UPDATE transcript_rounds SET record = b.record_before FROM transcript_rounds_shape4_bak_20261027 b WHERE b.dedup_key = transcript_rounds.dedup_key` (not used in this run) |
 
-> **现状（2026-11-13，issue #503 / 迁移 `0032`）——只补现状，上面那段过程叙事一字未改**：
-> 本节的备份夹具 `transcript_rounds_shape4_bak_20261027` **已由 `deploy/migrations/0032-drop-retired-tables.sql` 撤除**
-> （同批撤掉 0010 改名留下的 `llm_providers_retired` / `llm_models_retired`）。⇒ 上面那条**回滚 SQL 在已应用 0032 的库上会直接 `42P01`**：
-> 要回滚就得先把表导回来——按迁移头注释的要求取那份**撤前 `pg_dump`**（落在各部署的部署记录里）`psql -1 -f` 回去再跑。
-> 两个附带事实：这张表**不在任何迁移文件里**（手工建的），所以**全新库里本来就没有它**（⇒ `0032` 里那句 `DROP TABLE` 必须带 `IF EXISTS`）；
-> 而真正的修数据结论不依赖它（§7.1 复跑 0 行 + 真机复活已成立），探不到表 ≠ 没修过。
+> **Current state (2026-11-13, issue #503 / migration `0032`) —— only the current state is added here, the process narrative above is not changed by a single character**:
+> the backup fixture of this section, `transcript_rounds_shape4_bak_20261027`, **has been dropped by `deploy/migrations/0032-drop-retired-tables.sql`**
+> (the `llm_providers_retired` / `llm_models_retired` left behind by the 0010 rename were dropped in the same batch). ⇒ that **rollback SQL above now hits `42P01` straight away on a database where 0032 has been applied**:
+> to roll back you must first bring the table back —— take that **pre-drop `pg_dump`** as the migration's header comment requires (filed in each deployment's deployment record) and `psql -1 -f` it back in, then run it.
+> Two incidental facts: this table is **not in any migration file** (it was created by hand), so **a brand-new database never had it** (⇒ that `DROP TABLE` in `0032` must carry `IF EXISTS`);
+> and the actual data-repair conclusion does not depend on it (the §7.1 re-run gave 0 rows + the real-machine revival already holds) —— not finding the table ≠ it was never repaired.
 
-### 7.5 「代码已兜住」与「必须修数据」的边界（别修多，也别修少）
+### 7.5 The boundary between "the code already catches it" and "the data must be repaired" (do not repair too much, and not too little)
 
-- **§5 的 `:input:` 插队：现在有代码兜底，巡检计数 > 0 不等于会话坏**。2026-10-27 在 v0.1.43 上现跑
-  「起 `sleep 120` → 点停止 → 再发一条」，新会话留下 1 条插队行（全库计数 2→3），而第二条消息
-  `finished / judge_done`（修复前这个动作会把会话永久砖掉，#351）。⇒ §5.2 的修数据在 #351 之后是**兜底/清账**，
-  不是「计数不为 0 就得动手」的硬前置。
-- **本类（§7）代码兜不住**：折叠只能把分行拼回，**造不出**缺失的那条 `tool_result`。要么按 §7.3 删陈旧 turn，
-  要么（不推荐）给它补一条合成 `tool_result`——后者是把「不知道」写成「有结果」，与 #283/#282 那条
-  「不许把未知伪装成已知」的口径相反。
-- **另一种「结果从未落账本」**：本类判据的第二个 `EXISTS` 为假（哪个轮都没有结果）时，是「停止时结果行没写、
-  而 resume 也没补记」——先确认它不是 §7（跑一次判据即可分辨），再谈怎么修（删该 turn 同样成立，但要意识到
-  删的是**唯一一次**工具调用的记录）。
+- **The §5 `:input:` queue-jump: there is code catching it now, and an inspection count > 0 does not mean the session is broken**. On 2026-10-27, run live on v0.1.43:
+  "start `sleep 120` → press stop → send another one", the new session left 1 queue-jump row behind (the whole-database count went 2→3), and the second message was
+  `finished / judge_done` (before the fix this very action bricked the session permanently, #351). ⇒ after #351 the §5.2 data repair is a **fallback / clean-up**,
+  not a hard precondition of "act whenever the count is not 0".
+- **This kind (§7) is not caught by code**: the fold can only rejoin split rows, it **cannot fabricate** the missing `tool_result`. Either delete the stale turn per §7.3,
+  or (not recommended) append a synthetic `tool_result` for it —— the latter writes "unknown" as "there is a result", which is the opposite of the #283/#282 rule
+  "do not disguise the unknown as the known".
+- **The other kind, "the result never landed in the ledger"**: when the second `EXISTS` of this kind's criterion is false (no round has the result), what happened is "the result row was not written on stop,
+  and resume never appended it either" —— first confirm that it is not §7 (running the criterion once tells them apart), then discuss how to repair (deleting that turn holds equally well, but be aware that
+  what gets deleted is the record of the **only** tool call).
