@@ -544,7 +544,7 @@ async function startRun(msg) {
   const { task, cwd } = msg;
   const modelConfigPath = msg.config?.model_config_path || '/home/erix/.erix/config.json';
 
-  // issue #451：**AGENTS.md 链注入**（设计稿 docs/design/agents-md-layering-2026-11-05.md）。
+  // issue #451：**AGENTS.md 链注入**（契约 docs/design/runner-integration.md §6.3 第 2b 条）。
   // 让模型不必自己 `cat`（真机 86% 的 run 压根没读，读了的 4/5 还自带 head -N 截断）。
   // ⚠ **必须在 startRun 里采集**：同一个 worker 进程会被 agentd 复用给下一个 run（`RUN_START` 再次进来，
   //   同上面 `steerArmed` 那条老账）⇒ 提到模块顶层 = 第二个 run 沿用第一个 run 的内容（或启动时的空快照）。
@@ -1034,7 +1034,7 @@ async function startRun(msg) {
   // issue delegation P1（2026-11-08）：**默认关**的 `delegate` 工具（子 run = 同进程嵌套的第二个
   // `runToolLoop`，不是本站 `runs` 表的一行——`runs.session_id NOT NULL` +
   // `runs_one_active_per_session` 把「子 = 真 run」坦死，见
-  // `docs/design/delegation-2026-11-08.md` §1）。四个 env 的解析与钳位在 `lib/config.js`，
+  // `docs/design/runner-integration.md` §18.1）。四个 env 的解析与钳位在 `lib/config.js`，
   // 子 run 本体在 `lib/delegation.js`。
   // 三件不可移动的事实：① **装配在 `runToolLoop` 之前**（子的 provider / 工具实例 / jail 全部复用
   // 父的，重建就多一个可能与父漂移的边界）；② **工具面追加 `definition`**（关 ⇒ `tools` 与今天

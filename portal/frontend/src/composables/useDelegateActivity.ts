@@ -1,4 +1,4 @@
-// 子 run（delegation）**活动面板**的数据层（issue #592 / 设计 `docs/design/delegation-activity-2026-11-16.md` §4.1 阶段 0 + §4.2）。
+// 子 run（delegation）**活动面板**的数据层（issue #592 / 契约 `docs/api/portal.md` §4.4c，含读侧端点与前端消费口径；宿主侧 `docs/design/runner-integration.md` §18）。
 //
 // 它只回答一个问题：**当前这个 run 派出去的几个子 run，现在活着几个、各自跑了多久**。
 // 零后端改动：消费的端点 `GET /api/sessions/:id/delegates?runId=` 早在 delegation P2 就交付了，

@@ -3,7 +3,7 @@
 // 隔离口径（AGENTS.md §4）：**不碰真实 `$HOME`**——所有用例用 `fs.mkdtempSync(os.tmpdir())` 造树，
 // 或注入一个 fs 门面（EACCES 那一格必须注入，真实环境里造不出「读不动」）。
 //
-// 判据来源：docs/design/agents-md-layering-2026-11-05.md §6.1（13 格）+ 工单 §3.3（源码级锁 2 条）。
+// 判据来源：docs/design/runner-integration.md §6.3 第 2b 条（13 格判据已落在本文件）+ 工单 §3.3（源码级锁 2 条）。
 // 每条用例的注释写清「这条红了意味着什么」，避免下一个人把锁当成可选项删掉。
 import test from 'node:test';
 import assert from 'node:assert/strict';

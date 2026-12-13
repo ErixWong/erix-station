@@ -1,5 +1,5 @@
 // 管理台「提示词」面板的**读侧 + 写侧**（issue #596 片 A）。
-// 契约：`docs/design/admin-prompts-panel-2026-11-16.md`（§3 读侧 / §4 写侧 / §5 渲染 / §6 API / §8 判据）；
+// 契约：`docs/api/portal.md` §4.19（-1 读侧 / -2 写侧 / -3 渲染 / API / 判据已落在 `portal/test/platform-prompts.test.js`）；
 // API 文档：`docs/api/portal.md` §4.19。表：迁移 `0043-platform-prompts.sql`（单行表，`''` = 跟随内置）。
 //
 // 一句话：平台对 agent 说的三句话（`~/AGENTS.md` 的补充约定、`~/AGENTS.md` 的整段覆写、会话标题的

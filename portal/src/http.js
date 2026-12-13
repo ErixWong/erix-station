@@ -1746,7 +1746,7 @@ async function routeApi(req, res, ctx, url) {
     const foldedMatch = pathname.match(/^\/api\/sessions\/([^/]+)\/folded\/(\d+)$/);
     return handleSessionFoldedPayload(req, res, ctx, decodeUuid(foldedMatch[1]), Number(foldedMatch[2]));
   }
-  // 子 run（delegation）两个只读端点（docs/api/portal.md §4.4c、docs/design/delegation-2026-11-08.md §5）。
+  // 子 run（delegation）两个只读端点（docs/api/portal.md §4.4c、宿主侧 docs/design/runner-integration.md §18）。
   // 鉴权同 GET /api/sessions/:id（属主校验在 delegation.js 的 fetchSession 里，404 不泄露存在性）。
   // 显式排在 `/events` 之前：路径不冲突，排序只为表达「只读快照」与「SSE 实时」是两条通路。
   // ⚠ `runId` 是**必填** query 参数（名册按父 run 分片 ⇒ 没有父身份就不知道该读哪个目录）；

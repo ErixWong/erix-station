@@ -2101,7 +2101,7 @@ WHERE 仍是 `round BETWEEN from AND to`，范围外的结果行不会被搬进�
 
 ### 4.4c `GET /api/sessions/:id/delegates[/:childRunId]`（delegation P2：子 run 名册与账本）
 
-子 run 在界面上**不是会话**（`docs/design/delegation-2026-11-08.md` §1：`runs.session_id NOT NULL` + `runs_one_active_per_session` 两条 DDL 挡死了「子 = 真 run」），所以上下文靠这两个只读端点从**文件**里读。零 DDL、零新事件类型、零新错误码、零审计（与 `GET /api/sessions/:id` 同口径）。
+子 run 在界面上**不是会话**（`docs/design/runner-integration.md` §18.1：`runs.session_id NOT NULL` + `runs_one_active_per_session` 两条 DDL 挡死了「子 = 真 run」），所以上下文靠这两个只读端点从**文件**里读。零 DDL、零新事件类型、零新错误码、零审计（与 `GET /api/sessions/:id` 同口径）。
 
 数据源是 FDE 家目录里引擎自己写的两份文件（`<userSpaceRoot>/<fde>/home/delegation/`，容器内同一棵树挂在 `/home/erix/delegation/`）：名册 `roster/<parentRunId>/<childRunId>.json`（每父 run 一个目录）、账本 `transcripts/<childRunId>.jsonl`。⚠ **「每 run 一个账本文件」从 erix-agent 0.32.0 起不再是事实**（#499）：子账本用的就是引擎入口导出的 `createFileTranscriptStore`（`runner/lib/delegation.js:229`），而该 store 从 0.32.0（上游 #769）起**每 run 写两个文件**——`<runId>.jsonl`（轮记录，本站读的就是这一份）+ `<runId>.recovery.jsonl`（**恢复行通道**，`src/store/file.js:75` 的 `recoveryRowsPath()`，工具执行 / 部分正文落盘时由引擎 `appendRecoveryRow` 写，fresh start 时 `clearRecoveryRows` 直接删文件）。本站口径不变：**只读 `.jsonl` 那一份**（`portal/src/delegation.js` 的路径构造只拼 `<childRunId>.jsonl`，§4.4c 的 `hasTranscript` / 8 MiB 上限 / 坏行跳过全部只管它），恢复行文件**不认识也不读**（本站 #301 不开 `partialPersistence` ⇒ 今天子 run 写不写它都不影响界面）；但列目录 / 算磁盘空 / 写清理脚本的人要知道它存在，**一个子 run 不再只对应一个文件**。**路径只能由两个 id 拼**：`runId` 必须是 uuid、`childRunId` 必须是 `sub-<uuid>`，两个正则锁死后 `path.resolve` + 前缀断言；调用方传不了任何路径片段（`portal/src/delegation.js`，不复用 `dirs.js#resolveJailedFile`——它的 jail 根是 `projects/<name>`，与本单不是同一棵树）。
 

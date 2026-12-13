@@ -1,4 +1,4 @@
-// 子 run（delegation）读侧（设计 `docs/design/delegation-2026-11-08.md` §5、工单 `P2-WORKORDER.md`）。
+// 子 run（delegation）读侧（契约 `docs/api/portal.md` §4.4c、宿主侧 `docs/design/runner-integration.md` §18、工单 `P2-WORKORDER.md`）。
 // **只读**：本模块一个写盘动作都没有。
 //
 // 数据源是 **FDE 家目录里的两份文件**，不是 DB（设计 §1：子 run 不是本站 `runs` 表的一行——
@@ -69,7 +69,7 @@ export const ROSTER_STATES = Object.freeze([
 
 /**
  * `#593`：**活态**名册 state —— 只有这两个 state 的子才允许读它的账本（设计
- * `delegation-activity-2026-11-16.md` §4.1 纪律 1）。与前端 `portal/frontend/src/lib/delegate.ts#DELEGATE_LIVE_STATES`
+ * `docs/api/portal.md` §4.4c 纪律 1）。与前端 `portal/frontend/src/lib/delegate.ts#DELEGATE_LIVE_STATES`
  * 逐值同尺（那边是 TS，本模块是 Node 侧，两边各存一份由判据 `J2`/前端的对拍钉住）。
  * ⚠ **在 7 值之外的 state 一律按非活态**（不读盘）：词汇表封闭性是写侧（引擎）的不变量，读侧只拿它
  * 决定「要不要多花一次磁盘读」，不拿它过滤条目（`B11` 钉住「未知 state 照原样下发」）。代价：引擎

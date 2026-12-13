@@ -1,7 +1,7 @@
 // issue delegation P1（2026-11-08）——`delegate` 工具的宿主装配（子 run = **同进程嵌套的第二个
 // `runToolLoop`**，不是本站 `runs` 表的一行）。
 //
-// 依据：`docs/design/delegation-2026-11-08.md` §2（引擎事实清单，已逐条验证，本文件不重新推导）
+// 依据：`docs/design/runner-integration.md` §18.2（引擎事实清单，已逐条验证，本文件不重新推导）
 // 与 `P1-WORKORDER.md` §2。库侧边界（`erix-agent` 0.32.0 `src/tools/delegation/tool.js`）：
 //   ⚠ 版本号从 0.31.0 追到 0.32.0（#499 升级片）时**边界本身重跑过对账**：对两份 `npm pack` 解包
 //   （`/tmp/ea31/package` / `/tmp/ea32/package`）跑 `diff -u …/src/tools/delegation/tool.js` **无任何输出**
