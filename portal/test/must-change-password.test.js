@@ -1354,6 +1354,51 @@ test('#255⑤ portal.md：新端点、新错误码、登录新字段、§2.11a �
     assert.match(zhGate, /每请求恰查一次 login_sessions/, 'portal.zh.md 的用例名原语必须仍是中文（M-16f）');
   }
 
+  // §2.12 `GET /api/site`：公开、零秘密、按面下发（M-17 起本节已英文化：改钉英文原语，中文镜像另钉）。
+  const site = section('### 2.12 `GET /api/site`', '### 2.13 ');
+  assert.match(site, /\*\*delivered per face\*\*/, '§2.12 抬头的「按面下发」必须逐个译出、不许并掉（M-17）');
+  assert.match(site, /\*\*public, zero secrets, the two faces never expose each other\*\*/, '§2.12 抬头的公开 / 零秘密 / 两面互不暴露三个定性要逐条在英文抬头里（M-17）');
+  assert.match(site, /\*\*public\*\*: it answers `200` even with no session cookie/, '公开 = 无会话也 200，不许写成需要登录（M-17）');
+  assert.match(site, /it is also in the #255 restricted-session gate's allow-through list \(§2\.11a\)/, '§2.12 ↔ §2.11a 的互指与「公开端点不该被门挡」的理由不许改（M-17）');
+  assert.match(site, /\*\*zero secrets \+ strict isolation\*\*/, '零秘密 + 严格隔离要留在英文文档里（M-17）');
+  assert.match(site, /\*\*The two faces never expose each other's address\*\*/, '两面互不暴露对方地址要留在英文文档里（M-17）');
+  assert.match(site, /the user face's key set is exactly `\['userBaseUrl'\]` and the admin face's is exactly `\['adminBaseUrl'\]`/, '每面恰一键的键集合要逐字留在英文文档里（M-17）');
+  assert.match(site, /is \*\*by design\*\*, not degradation/, '用户面拿不到管理台地址是设计、不是降级（方向不许反）（M-17）');
+  assert.match(site, /does not hand back version numbers, images, a host list, `ADMIN_IP_ALLOWLIST`/, '零秘密的具体清单不许扩大成「不返回任何信息」（M-17）');
+  assert.match(site, /`config\.portalPublicBaseUrl`, i\.e\. what `resolvePublicBaseUrl\(\)` produces/, 'userBaseUrl 的取值来源要逐字留在英文文档里（M-17）');
+  assert.match(site, /`ERIX_STATION_BASE_URL`/, 'userBaseUrl 与喂给 agentd 的 env 同源这条要留（M-17）');
+  assert.match(site, /`config\.adminPublicBaseUrl` \(A1's `resolveAdminPublicBaseUrl`/, 'adminBaseUrl 的取值来源要逐字留在英文文档里（M-17）');
+  assert.match(site, /\*\*only delivered on the user face\*\*/, 'userBaseUrl 只在用户面下发要留（M-17）');
+  assert.match(site, /\*\*only delivered on the admin face\*\*/, 'adminBaseUrl 只在管理台面下发要留（M-17）');
+  assert.match(site, /non-`GET` ⇒ `405 method_not_allowed`/, '非 GET ⇒ 405 的口径要留（M-17）');
+  assert.match(site, /\*\*no new error code\*\*/, '不新增错误码这条要留（M-17）');
+  assert.match(site, /`请求方法不被允许` at portal\/src\/http\.js:135/, '程序真发的 405 中文原文 + file:line 锚要留在英文文档里（M-17）');
+  assert.match(site, /\*\*fail-open, no reroute, no redirect\*\*/, '客户端拿不到时 fail-open、不改道不跳转要留（M-17）');
+  assert.match(site, /\*\*accepts only positive evidence\*\*/, '用户面只认正面证据要留（M-17）');
+  assert.match(site, /\*\*the default must still be `zh-CN`\*\*/, '缺省必须还是 zh-CN 的既有契约要留（M-17）');
+  assert.match(site, /`分派失败: 未知的模板类型`/, '程序真发的界面中文原语必须逐字留在英文文档里（M-17）');
+  assert.match(site, /`服务器内部错误`, the literal at portal\/src\/http\.js:1258/, '程序真发的兜底中文原文 + file:line 锚要留在英文文档里（M-17）');
+  assert.match(site, /Dispatch failed: unknown template kind\./, '程序真发的 en 界面串要逐字留在英文文档里（M-17）');
+  assert.match(site, /\*\*never cuts in on the browser path\*\*/, '账号值绝不在浏览器路径插队（#828 P2b 不许被 #845 回退）要留（M-17）');
+  assert.match(site, /\*\*does not look at request headers\*\*/, '内部通道不看请求头、取属主 users.locale（#845）要留（M-17）');
+  {
+    // 中文镜像（portal.zh.md §2.12 的中文原语仍在：被换下的中文钉只能落在镜像侧）。
+    const zhDoc = fs.readFileSync(path.join(HERE, '../../docs/api/portal.zh.md'), 'utf8');
+    const zhSiteStart = zhDoc.indexOf('### 2.12 ');
+    assert.notEqual(zhSiteStart, -1, 'portal.zh.md 的 §2.12 中文抬头必须还在（被换下的中文原语只能落在镜像侧）');
+    const zhSite = zhDoc.slice(zhSiteStart, zhDoc.indexOf('### 2.13 ', zhSiteStart));
+    assert.match(zhSite, /\*\*按面下发\*\*/, 'portal.zh.md 的「按面下发」必须仍是中文（M-17）');
+    assert.match(zhSite, /\*\*公开、零秘密、两面互不暴露\*\*/, 'portal.zh.md 的三个定性必须仍是中文（M-17）');
+    assert.match(zhSite, /无 session cookie 也 `200`/, 'portal.zh.md 的「无 cookie 也 200」必须仍是中文（M-17）');
+    assert.match(zhSite, /\*\*不新增错误码\*\*/, 'portal.zh.md 的「不新增错误码」必须仍是中文（M-17）');
+    assert.match(zhSite, /只在用户面下发/, 'portal.zh.md 的「只在用户面下发」必须仍是中文（M-17）');
+    assert.match(zhSite, /只在管理台面下发/, 'portal.zh.md 的「只在管理台面下发」必须仍是中文（M-17）');
+    assert.match(zhSite, /缺省必须还是/, 'portal.zh.md 的「缺省必须还是 zh-CN」必须仍是中文（M-17）');
+    assert.match(zhSite, /绝不在浏览器路径上插队/, 'portal.zh.md 的「绝不在浏览器路径上插队」必须仍是中文（M-17）');
+    assert.match(zhSite, /「服务器内部错误」/, 'portal.zh.md 的兜底中文原文必须仍是中文（M-17）');
+    assert.match(zhSite, /「分派失败：未知的模板类型」/, 'portal.zh.md 的界面中文原语必须仍是中文（M-17）');
+  }
+
   // §2.9.4 策略表：从「规格愿望」改成「已实现口径」，并保住 bootstrap 不对称这条决策
   // （M-15c 起本节已英文化：改钉英文原语，中文镜像另钉）
   const policy = section('#### 2.9.4 Password / TOTP policy', '### 2.10 The authorization matrix (P1)');
