@@ -474,68 +474,68 @@ writing `depth 0` on a single record with no chain is just noise.
 
 ---
 
-## 13. 什么该显示，什么不该（这一节决定面板是工具还是噪音）
+## 13. What to show and what not to (this section decides whether the panel is a tool or noise)
 
-| 情况 | 显示吗 | 为什么 |
+| Situation | shown? | why |
 |---|---|---|
-| 谓词**没命中**（run 是 `judge_done` 但模板只盯 `failed`） | ❌ **不显示** | 每个 run 每条模板都有一条，纯噪音 |
-| 谓词命中 + 动作执行成功 | ✅ | 主体 |
-| 谓词命中 + **被跳过**（预算 / 静默时段 / 人在场 / `409`） | ✅ **必须** | 否则「开关是开的但没反应」 |
-| 动作执行**失败** | ✅ 红色 | |
-| 评估本身出错（读不到数据） | ✅ | 否则就是静默失败 |
+| the predicate **did not match** (the run is `judge_done` but the template only watches `failed`) | ❌ **not shown** | otherwise every run would have one row per template, pure noise |
+| predicate matched + the action executed successfully | ✅ | the bulk |
+| predicate matched + **skipped** (budget / quiet hours / a human is present / `409`) | ✅ **mandatory** | otherwise "the switch is on but nothing happened" |
+| the action **failed** | ✅ red | |
+| the evaluation itself errored (the data cannot be read) | ✅ | otherwise it is a silent failure |
 
-**「被跳过」是这一格的核心价值。** 站内反复出现的「配置了但没有消费者」
-在界面上表现为「开关是开的、什么都没发生」—— 只有 `skipped_reason` 能把它们分开。
+**"skipped" is the core value of this table.** The problem that keeps recurring on the site, "configured but with no consumer",
+shows up in the UI as "the switch is on and nothing happened" —— only `skipped_reason` can tell the two apart.
 
-### 13.1 呈现分级：颜色不承重，文字才是判据
+### 13.1 Rendering tiers: colour does not carry weight, the text is the criterion
 
-| 状态 | 颜色 | 文字 | 参考 |
+| Status | colour | text | reference |
 |---|---|---|---|
-| 成功 | **中性** | `已完成` | `.roundsep`（`style.css:17`） |
-| 跳过 | **灰色** | `已跳过 · 静默时段` | 同上，更淡 |
-| 失败 | **红** | `失败 · <原因>` | `.syserr`（`style.css:16`） |
-| 额度风险 | **琥珀** | `额度用完 · 查看额度` | 借 `judge-panel` 的琥珀色（`style.css:19`）**但不借它的面板形态** |
+| success | **neutral** | `已完成` —— the zh UI label, emitted through macro.status.done at portal/frontend/src/i18n/locales/zh-CN.ts:2358 | `.roundsep` (`style.css:17`) |
+| skipped | **grey** | `已跳过 · 静默时段` —— the zh UI labels macro.status.skipped at zh-CN.ts:2359 and macro.skip.quietHours at zh-CN.ts:2375, joined by the panel | same as above, lighter |
+| failed | **red** | `失败 · <原因>` —— the first part is the zh UI label macro.status.failed at zh-CN.ts:2360; the angle-bracket part is the author's placeholder for the reason | `.syserr` (`style.css:16`) |
+| quota risk | **amber** | `额度用完 · 查看额度` —— the first part echoes the zh UI label macro.skip.budget at zh-CN.ts:2374; the second is the author's proposed link text | borrows the amber of `judge-panel` (`style.css:19`) **but not its panel shape** |
 
-⚠ **颜色必须伴随文字标签**，且完整口径同时进 `title` 与 `aria-label` ——
-照 `GitLightBadge.vue:134-145` 的现成做法（那行注释写着「颜色不承重：点只是复述，语义在文字里」）。
+⚠ **Colour must always come with a text label**, and the full wording goes into both `title` and `aria-label` ——
+follow the ready-made practice at `GitLightBadge.vue:134-145` (the comment on that line says: colour carries no weight, the dot only restates it, the meaning lives in the text).
 
-⚠ **不要把所有宏状态涂成告警色**：`StreamPanel.vue:593` 把普通 `.roundsep`、
-黄色 `judge-panel`、红色 `.syserr` 分开渲染，宏记录沿用这套语义区分，不要新造第四种告警色。
+⚠ **Do not paint every macro status in alert colour**: `StreamPanel.vue:593` renders the plain `.roundsep`,
+the yellow `judge-panel` and the red `.syserr` separately; macro records inherit this semantic distinction, do not invent a fourth alert colour.
 
-### 13.2 跳过要**聚合**，不要逐条占位
+### 13.2 Skips must be **aggregated**, not one row per occurrence
 
-连续同因跳过不能一条一行（静默时段一晚上能攒十几条）：
+Consecutive skips with the same reason cannot be one row each (quiet hours can pile up a dozen entries in a single night):
 
 ```
 11:40 · run 7c21 · judge_done              已跳过
 静默时段 · 最近 5 次同原因                    [›]
 ```
 
-- 主列表只留**一条**汇总行，展开才看每次的时刻
-- **不同原因不合并**（`静默时段 ×3` 与 `额度用完 ×2` 是两件事）
-- **`human_present` 写中性事实**（`你刚发了消息，不插话`），**不归责用户**
+- the main list keeps only **one** summary row; you see each individual time only after expanding
+- **different reasons are never merged** (`静默时段 ×3` and `额度用完 ×2` are two separate things; the count suffix is the author's sample, the zh wording is the emitted labels macro.skip.quietHours at zh-CN.ts:2375 and macro.skip.budget at zh-CN.ts:2374)
+- **`human_present` states a neutral fact** (`你刚发了消息，不插话`, the zh UI label macro.skip.humanPresent at zh-CN.ts:2376), **it does not blame the user**
 
-### 13.3 `skipped_reason` 的人话对照（不在 UI 暴露原始枚举）
+### 13.3 Plain-language mapping of `skipped_reason` (the raw enum is not exposed in the UI)
 
-| `skipped_reason` | 人话 | 呈现 |
+| `skipped_reason` | plain language | rendering |
 |---|---|---|
-| `budget_exhausted` | 今日额度用完（20/20） | 琥珀 + 「查看额度」 |
-| `quiet_hours` | 静默时段（22:00–08:00） | 灰 |
-| `human_present` | 你刚发了消息，不插话 | 灰 |
-| `run_in_progress` | 会话里有 run 在跑 | 灰 |
-| `deferred` | 会话里有 run 在跑，等它结束再说（等到了就送） | 灰 |
-| `deferred_timeout` | 等排位超过 10 分钟，放弃 | 灰 |
+| `budget_exhausted` | 今日额度用完 (sample count 20/20) —— the zh UI label macro.skip.budget at zh-CN.ts:2374 | amber + "view quota" |
+| `quiet_hours` | 静默时段 (22:00–08:00) —— the zh UI label macro.skip.quietHours at zh-CN.ts:2375 | grey |
+| `human_present` | 你刚发了消息，不插话 —— the zh UI label macro.skip.humanPresent at zh-CN.ts:2376 | grey |
+| `run_in_progress` | a run is running in the session | grey |
+| `deferred` | a run is running in the session, wait until it ends (once it is waited out, it is delivered) | grey |
+| `deferred_timeout` | waiting for a slot exceeded 10 minutes, give up | grey |
 
-### 13.4 「它看过吗」单独一格
+### 13.4 "has it looked?" gets its own slot
 
-谓词没命中的评估**不进流水**，但用户仍然需要知道「这个模板是活的」。所以抽屉顶部
-（配置区）每条模板后面跟一行：
+An evaluation whose predicate did not match **does not enter the run stream**, yet the user still needs to know that "this template is alive". So at the top of the drawer
+(the configuration area) every template is followed by one line:
 
 ```
 完成审查 · 默认   已启用   上次评估 12:03:11   命中 3 次 / 跳过 1 次
 ```
 
-**「上次评估」是活的证据**。没有它，一个坏掉的评估循环和一个「从来没命中过」的模板长得一样。
+**"last evaluated" is the evidence that it is alive.** Without it, a broken evaluation loop and a template that "has never matched" look exactly alike.
 
 ---
 
