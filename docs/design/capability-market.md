@@ -152,31 +152,31 @@ materializer adds one entry in `buildFilePlan` (root:root 0644, listed alongside
    the anti-drift assertion in `runner/test/system-prompt.test.js`.
 4. **Review runs continue to get no skills** (#537); delegation sub-runs continue to exclude skills.
 
-## 7. API 契约（`docs/api/portal.md` 新增 §4.17）
+## 7. API contract (`docs/api/portal.md` adds §4.17)
 
-管理面（`/api/admin/market/*`，管理台入口专属）：
+Admin plane (`/api/admin/market/*`, admin-console entry only):
 
-| 方法 | 路径 | 说明 |
+| Method | Path | Description |
 |---|---|---|
-| GET | `/api/admin/market/items?state=` | 列表（含 draft/retired），带 `installs` 计数 |
-| POST | `/api/admin/market/items` | 发布新条目：`{slug,name,summary,when_to_use,version,author?,tags?,license?,description_md?,bundle}` |
-| PUT | `/api/admin/market/items/:id` | 改元数据 / 发新版本（`bundle` 可选） |
-| POST | `/api/admin/market/items/:id/publish` / `/retire` | 状态迁移 |
-| GET | `/api/admin/market/items/:id` | 详情（含文件清单与扫描结果，**不回包内容**） |
+| GET | `/api/admin/market/items?state=` | list (includes draft/retired), with an `installs` count |
+| POST | `/api/admin/market/items` | publish a new entry: `{slug,name,summary,when_to_use,version,author?,tags?,license?,description_md?,bundle}` |
+| PUT | `/api/admin/market/items/:id` | edit metadata / publish a new version (`bundle` optional) |
+| POST | `/api/admin/market/items/:id/publish` / `/retire` | state transition |
+| GET | `/api/admin/market/items/:id` | detail (includes the file listing and scan results, **does not return the package content**) |
 
-用户面（`/api/market/*`，用户入口）：
+User plane (`/api/market/*`, user entry):
 
-| 方法 | 路径 | 说明 |
+| Method | Path | Description |
 |---|---|---|
-| GET | `/api/market/items` | 只回 `published`；每条带 `installed`/`enabled`/`version` |
-| GET | `/api/market/items/:slug` | 详情（含 `SKILL.md` 正文） |
-| POST | `/api/market/items/:slug/install` | 安装（`{enabled?:true}`） |
-| POST | `/api/market/items/:slug/uninstall` | 卸载 |
+| GET | `/api/market/items` | returns only `published`; each carries `installed`/`enabled`/`version` |
+| GET | `/api/market/items/:slug` | detail (includes the `SKILL.md` body) |
+| POST | `/api/market/items/:slug/install` | install (`{enabled?:true}`) |
+| POST | `/api/market/items/:slug/uninstall` | uninstall |
 | POST | `/api/market/items/:slug/enabled` | `{enabled:boolean}` |
 
-错误码：`validation_failed` / `capability_not_found`(404) / `capability_not_published`(409) /
-`capability_budget_exceeded`(409) / `capability_kind_unsupported`(409，P0 的 `kind='mcp'`) /
-`capability_install_failed`(500，落盘失败，带 `details.reason`)。
+Error codes: `validation_failed` / `capability_not_found`(404) / `capability_not_published`(409) /
+`capability_budget_exceeded`(409) / `capability_kind_unsupported`(409, P0's `kind='mcp'`) /
+`capability_install_failed`(500, disk-write failed, with `details.reason`).
 
 ## 8. UI
 
