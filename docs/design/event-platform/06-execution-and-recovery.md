@@ -139,7 +139,7 @@ a macro's trigger is **time's intent** (expired, it's void). **Don't merge the t
 
 ---
 
-## 7. 所以打卡型宏的最小形状
+## 7. So the minimal shape of a check-in macro
 
 ```
 anchor_type      用户（或目录）
@@ -150,16 +150,16 @@ budget           每锚每日 1 次 + jitter ±N 分钟
 notify_on_failure  true（默认）
 ```
 
-**已定（2026-11-08，与 [05](05-first-macros.md) §4.2 的 M7 一致）**：第一版用**宏会话复用**，
-即每个 `(用户, 宏)` 一条长期会话（`origin=macro:<name>`，标题平台写死），
-产物**由平台落盘** + 发一条通知。
+**Decided (2026-11-08, consistent with M7 in [05](05-first-macros.md) §4.2)**: the first version uses **macro-session reuse**,
+that is, one long-term session per `(user, macro)` (`origin=macro:<name>`, title hardcoded by the platform),
+the product is **persisted to disk by the platform** + one notification is sent.
 
-⚠ **初稿在这里写的是「第一版先做产出文件 + 通知，会话留到第二步」，与 05 的 M7 冲突。**
-现在统一到 05：**会话是要的（run 必须挂在 session 上），但它是「宏会话」，不是给用户对话的会话**。
-「文件 + 通知」仍然是**交付形态**（用户看的是文件与通知，不是那条会话），两者不矛盾。
+⚠ **The first draft here said "the first version does the output file + notification first, and defers the session to a second step", which conflicts with M7 in 05.**
+Now it is unified with 05: **the session is wanted (a run must hang off a session), but it's a "macro session", not a session for the user to converse in**.
+"file + notification" is still the **delivery form** (what the user sees is the file and the notification, not that session); the two don't contradict.
 
-**宏会话复用还顺手解掉了一个硬阻塞**：notes 是 `sessionId` 作用域 ⇒ 同一会话 ⇒ 昨天的注今天还在，
-「跨会话记忆不存在」这条（§3）对宏会话不成立。代价是会变长，靠 #351/#352 的读侧折叠兜。
+**macro-session reuse also incidentally clears one hard blocker**: notes are `sessionId`-scoped ⇒ same session ⇒ yesterday's note is still there today,
+so the claim "cross-session memory doesn't exist" (§3) doesn't hold for macro sessions. The cost is that it grows long, held by the read-side folding of #351/#352.
 
 ---
 
