@@ -860,3 +860,61 @@ P1 交付完成 = 下面每条同时成立（P1 的历史脉络见 §1.4）：
 
 ### 4.3 失败时的处理（拦下合并 vs. 开 issue）
 
+| 失败类型 | 处理 |
+|---|---|
+| **语法 / 单元测试失败** | **拦下合并**（全局 §3.2 硬门禁） |
+| **集成测试失败**（DB 约束 / CAS / 幂等 / 清理残留） | **拦下合并**（破坏不变式 3） |
+| **安全回归失败**（§3.1 N1–N4，§3.2 B/C，§3.5 T1–T3） | **拦下合并**（破坏不变式 1/2，安全红线） |
+| **契约测试失败**（erix-agent contract-tests） | **拦下合并**（store/config 与上游不兼容 = 引擎跑不起来） |
+| 已知的外部依赖缺失（LLM 配额、目标环境出口策略、DNS-01） | **开 issue + 显式标 [unverified]**，不做假通过（§5） |
+| `⚠️ 待决策者确认` 的参数未签核（TTL/容量/spool 配额 等） | 按文档当前意向值接受 + **开 issue 给决策者**，不拦合并（参数是意向值，不是正确性缺口） |
+| 非关键 UI 瑕疵（vision 读出的一处布局小问题） | **开 issue**，不拦（但「主链路跑不通」仍然拦） |
+
+---
+
+## 5. 已知不可测 / 尚未测（避免假通过）
+
+| # | 事项 | 为什么还没测 | 处置 |
+|---|---|---|---|
+| 1 | **真实 LLM 配额 / 调用**（P3） | 需要真实 LLM 网关 + 上游配额；P1 对话用的是**无真实凭据的 mock/测试网关**（deploy §7.3，容器里仍只有占位键 + `endpoint`，没有 `LLM_DEV_*` 变量） | P1 用 mock/占位来断言「请求发出去了、错误码映射（`rate_limited`→429、`checkpoint_failed`）正确」（§3.9）；真实配额在 P3 接受 |
+| 2 | **目标环境网络策略（出口管控）** | 外部依赖（安全团队，issue #3），本地 dev 机没实现 | N5（FDE→internet）[measured] 在目标环境；「改 endpoint 不起作用」（P3 验收）依赖安全团队的策略，未实现时降级为审计 + 告警（spec §11.4） |
+| 3 | **由 LLM 注入的真实虚拟 key 会覆盖伪造的头**（topology §4-L7/§10 证据 8） | 只有到 P3 才部署 `llm-gateway` + LLM 注入路由（deploy §7.2） | 属于 P3 验收；P1 不测（不做假通过） |
+| 4 | **config provider 契约没跑**（`modelConfigProviderContract` 在本机 0 个使用方） | 引擎侧**确实有**这个导出（截至 261128，现读 0.34.0 的 `erix-agent/contract-tests` 导出面含它；0.33.0 也含它），但本机没有任何测试用到它 ⇒ 本文此前写的（「`erix-agent` 依赖未安装」）已过期（根与 `runner/package.json` 都钉 `0.33.0`；`transcriptStoreContract` / `fileToolsContract` / `toolResultEnvelopeContract` 三套已在 `npm test` 面内跑） | 显式标 **[unverified]**：补上「跑物化 `config.json` 的 config provider 契约」之后才能算「测过」（落点与判据 ⇒ §3.6.3）；不要让「别的套件是绿的」冒充这一条是绿的 |
+| 5 | **preview ticket / session grant 的服务端 TTL [measured]**（60s/15min ⚠️） | 参数待决策者确认（portal §2.8） | 签核后按值实测；签核前只测「过期即被拒」这个方向性断言，不测具体秒数（PR #998 的真机腿在 60s 压力窗口上 [measured] 了两个方向：闲置到 TTL → `401 preview_session_expired`；期间每次放行都会把 `expires_at` 刷成 now+TTL） |
+| 6 | **完整的多 FDE 隔离**（30-FDE 规模） | P2（deploy §7.2「multi-FDE」）；P1 是单 FDE | P1 只测「单 FDE + 假货容器」的拓扑隔离；30-FDE 规模 / 批量下线属于 P2 |
+| 7 | **DNS-01 / 真实证书 / VPN-only / 公网可达**（env §1/§2/§3 🕓 部署期） | 部署期事项，P1 开发不需要 | 开发期用 hosts/localhost 变通 + 自签/http；部署期按 env §9 逐项探测再 [measured] |
+| 8 | **告警通知渠道**（邮件/IM） | 延后到 P2+（user-space §7.3 / spec §14） | 只断言「告警**状态**在库里可查」，不断言「收到了通知」 |
+
+> 原则（写作纪律）：**上面所有条目都显式标 [unverified] / 延后，绝不写成「已通过」** —— 尤其是 §3.1 N5 与 §5-3（LLM 注入）这类需要目标环境 / 真实网关的用例。
+
+---
+
+## 6. ⚠️ 待决策者确认
+
+### 6.1 本文待决策者确认的条目（按文档当前意向写，不发明新值）
+
+| # | 事项 | 当前意向（引用） | 影响 |
+|---|---|---|---|
+| 1 | P1 是否包含 preview/真实 LLM | 排除 preview/真实 LLM；对话验收用 mock 网关（deploy §7.3） | §4.1 分支 |
+| 2 | preview ticket TTL / preview 会话（服务端 grant）TTL | 60s / 15min（`expires_at` 闲置滚动；自 #997 起 cookie 不带 `Max-Age`）（portal §2.8 ⚠️） | §3.2 B，§5-5 |
+| 3 | lease / 心跳 / 事件批 / 背压 / spool 配额 / 容量 | 90s/15s/250ms·2KB/10000·4MB/256MB·1GB/4（env §11.1 + runner §15 ⚠️） | §3.4 R7/R8 |
+| 4 | 物化器 outbox 是复用 `route_outbox` 还是新增表 | ✅ 已定稿：新增 `materialize_outbox` + `materialize_revisions`（A7，不复用 `route_outbox`，schema.sql §9 / model §1.22） | §3.3 物化测试 outbox 的落点 |
+| 5 | argon2id 参数 / 密码长度 / TOTP 强制 | `m=19MiB,t=2,p=1` / ≥12 / 强制（portal §2.9.4 ⚠️） | §3.2 A |
+
+---
+
+## 7. 交叉引用
+
+| 主题 | 位置 |
+|---|---|
+| 全局测试 / 浏览器约定 | [`~/projects/AGENTS.md`](../../../projects/AGENTS.md) §2.2/§2.3/§3.2 |
+| 总规格（分期 / 不变式） | [`fde-platform.md`](design/fde-platform.md) §15 / §8 |
+| 网络隔离与验收矩阵 | [`topology.md`](design/topology.md) §5.1/§6.1/§7/§8/§10 |
+| 鉴权与 preview ticket/cookie | [`portal.md`](api/portal.md) §2.5/§2.7/§2.8/§5 |
+| 内部端点 U1–U12 | [`portal.md`](api/portal.md) §9；[`runner-integration.md`](design/runner-integration.md) §4 |
+| 文件物化契约 | [`user-space.md`](design/user-space.md) §4/§5/§6/§7/§8 |
+| 崩溃恢复 / 幂等（~~/checkpoint~~ 已随 #640 退役） | [`runner-integration.md`](design/runner-integration.md) §6/§7/§9；[`model.md`](data/model.md) §2.8（§1.11/§2.9 是历史文案） |
+| 路由发布 / reconciler | [`topology.md`](design/topology.md) §5/§8；[`schema.sql`](data/schema.sql) §9；[`model.md`](data/model.md) §2.5 |
+| P1 部署范围 / 防火墙 / 迁移 | [`deploy-contract.md`](design/deploy-contract.md) §3/§4.4/§7/§8 |
+| 部署变量 / 运行时参数 | [`env.md`](env.md) §0/§5/§10/§11 |
+| 上游契约测试 | [`runner-integration.md`](design/runner-integration.md) §1.3/§16 |
