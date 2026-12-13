@@ -2317,24 +2317,24 @@ Errors:
 | 400 | `validation_failed` | `enabled` is not a boolean / `interval_ms` is not an integer or out of bounds / both fields absent (`details.field` points at the field) |
 | 404 | `not_found` | session does not exist / is not owned by the caller / already archived |
 
-### 4.5d `POST /api/sessions/:id/coach/check`（coach S3：立即检查）
+### 4.5d `POST /api/sessions/:id/coach/check` (coach S3: check immediately)
 
-对该会话**立即**跑一次教练判定（同步执行，服务端上限 30s，内部判定调用 20s），响应 `{ "coach": <CoachDTO> }`。属主鉴权同 §4.5b（`404 not_found`）。
+Runs one coach verdict for the session **immediately** (executed synchronously, server-side ceiling 30s, the internal verdict call 20s); the response is `{ "coach": <CoachDTO> }`. Owner authorization is the same as §4.5b (`404 not_found`).
 
-- 忽略**时间闸与退避**（`now - ended_at >= effectiveIntervalMs` 这一条），其余闸门（用户/会话/容器/无活跃 run/无排队/有终态 run/单飞租约/日上限）**全保留**；这次投递**也计数**。与自动 tick 共用同一套判定/动作代码。
+- It ignores the **time gate and the backoff** (the clause `now - ended_at >= effectiveIntervalMs`); all the other gates (user/session/container/no active run/no queued run/a terminal run exists/single-flight lease/daily ceiling) are **kept in full**; this delivery **counts as well**. It shares the same verdict/action code with the automatic tick.
 
-请求体：无（空 JSON `{}`）。
+Request body: none (empty JSON `{}`).
 
-响应 `200`：`{ "coach": <CoachDTO> }`。
+Response `200`: `{ "coach": <CoachDTO> }`.
 
-错误：
+Errors:
 
-| HTTP | code | 场景 |
+| HTTP | code | scenario |
 |---|---|---|
-| 404 | `not_found` | session 不存在 / 不属本人 / 已归档 |
-| 409 | `coach_disabled` | 无 coach 行或 `enabled=false`（未武装） |
-| 409 | `coach_no_evidence` | 会话没有任何终态 run（无判定依据） |
-| 409 | `coach_busy` | 单飞租约在飞（`judging_at` 落在 5 分钟租约窗口内） |
+| 404 | `not_found` | session does not exist / is not owned by the caller / already archived |
+| 409 | `coach_disabled` | no coach row or `enabled=false` (not armed) |
+| 409 | `coach_no_evidence` | the session has no terminal run at all (no basis for a verdict) |
+| 409 | `coach_busy` | the single-flight lease is in flight (`judging_at` falls inside the 5-minute lease window) |
 
 ### 4.6 `GET /api/runs/:id`
 
