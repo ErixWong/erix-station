@@ -1206,30 +1206,30 @@ Long-lived runners, scripts and agents that need to call the portal API could pr
 with the email verification code turned on sends a real email at every password step and never gets a session. The `api_tokens` table has long existed (the DDL
 `docs/data/schema.sql:128`) but the code contains zero INSERT —— this section fills exactly that gap, it is not a new invention.
 
-**设计口径（已拍板）**：
-- **签发权**：只有 admin 能签（代 FDE）；本期**不做**自助签发。
-- **不设过期**：表里没有 `expires_at`（本期不加列），靠吊销。
-- **`scopes` 本期只支持空数组**：请求体给了非空 `scopes` ⇒ `400 scopes_unsupported`（不留死列）。
-- **明文** = `st_` + base64url(32 字节随机)（约 45 字符）；库里只存 `sha256(明文)` 的 hex
-  （与会话 `token_hash` 同口径，`portal/src/auth.js`）；明文**只在签发响应里出现一次**。
-- **令牌 id 是 uuid**（baseline 既定，与全局 §3.4「字符串前缀主键」口径不一致，因该表早于该约定）；
-  **无 `created_by` 列**（「谁签的」只记在审计里）。
+**The design terms (already decided)**:
+- **Minting right**: only admin can mint (on behalf of an FDE); this iteration does **not** do self-service minting.
+- **No expiry**: the table has no `expires_at` (no new column this iteration); it relies on revocation.
+- **`scopes` only supports the empty array this iteration**: a request body that gives a non-empty `scopes` ⇒ `400 scopes_unsupported` (no dead column left behind). The program-sent copy is `本期 scopes 只支持空数组` at portal/src/http.js:2045.
+- **Plaintext** = `st_` + base64url(32 random bytes) (about 45 characters; the prefix literal `st_` is at portal/src/api-tokens.js:12); the database stores only the hex of `sha256(plaintext)`
+  (in the same terms as the session's `token_hash`, `portal/src/auth.js`); the plaintext **appears only once, in the mint response**.
+- **The token id is a uuid** (already set by the baseline, inconsistent with the global §3.4 "string-prefixed primary key" terms, because that table predates that convention);
+  **no `created_by` column** ("who minted it" is recorded only in the audit).
 
-**认证缝**（`Authorization: Bearer <明文>`）：
-- 只认 `Bearer` 一种 scheme，其他 ⇒ `401 unsupported_scheme`。
-- **cookie 与 Bearer 同时出现 ⇒ `400 ambiguous_credential`**（不猜客户端想哪个）。
-- **优先级只有一条**：cookie 与 Bearer **同现即拒**（上条 `ambiguous_credential`）。因此只存在两种形状：
-  只带 cookie ⇒ 走既有会话路径，**不发** `X-Auth-Method`；只带 `Authorization: Bearer` ⇒ 查令牌，
-  命中则回 `X-Auth-Method: api_token`（cookie 命中不发该头）。**不要把“cookie 优先”读成“两个都发拿 cookie”**——
-  那是 400，不是优先级。
-- token 认证的会话对象与 cookie 会话**同一个形状**（下游 handler 一行不改），仅多挂
-  `viaToken: true` 供审计/日志区分；`session.id` 为 `null`（无 `login_sessions` 行）。
-- **受限会话门语义不变**：`must_change_password=true` 的账号拿 token 同样只开受限集合。
-- **`last_used_at` 节流**：只在 `last_used_at IS NULL OR last_used_at < now() - interval '5 minutes'`
-  时用**一条条件 UPDATE** 写（不先读再写）。
-- **token 请求一律不发 `Set-Cookie`**（含会话续期那几处）。
-- `POST /api/auth/logout` 带 Bearer ⇒ `400 logout_not_applicable_for_tokens`（令牌只能被吊销）。
-- CSRF/Origin 闸不改逻辑：Bearer 请求不带 cookie ⇒ 不构成 CSRF 面（无 Origin 的 curl 照旧放行）。
+**The authentication seam** (`Authorization: Bearer <plaintext>`):
+- Only the `Bearer` scheme is accepted, anything else ⇒ `401 unsupported_scheme`. The program-sent copy is `Authorization 只支持 Bearer scheme` at portal/src/http.js:6385.
+- **cookie and Bearer appearing at the same time ⇒ `400 ambiguous_credential`** (it does not guess which one the client wants); the program-sent copy is at portal/src/http.js:6375.
+- **There is exactly one priority rule**: cookie and Bearer **are refused as soon as they co-occur** (the `ambiguous_credential` above). Therefore only two shapes exist:
+  cookie only ⇒ take the existing session path, **no** `X-Auth-Method` is sent; `Authorization: Bearer` only ⇒ look the token up,
+  a hit answers `X-Auth-Method: api_token` (a cookie hit does not send that header). **Do not read "cookie wins" as "send both and get the cookie"** ——
+  that is a 400, not a priority.
+- The session object produced by token authentication has **the same shape** as a cookie session (downstream handlers are not changed by a single line); it only hangs on
+  `viaToken: true` so the audit / logs can tell them apart; `session.id` is `null` (there is no `login_sessions` row).
+- **The restricted-session gate keeps its meaning**: an account with `must_change_password=true` that uses a token likewise opens only the restricted set.
+- **`last_used_at` throttling**: only when `last_used_at IS NULL OR last_used_at < now() - interval '5 minutes'`
+  it is written with **one conditional UPDATE** (no read-then-write).
+- **token requests never send `Set-Cookie`** (including the places that renew a session).
+- `POST /api/auth/logout` with a Bearer ⇒ `400 logout_not_applicable_for_tokens` (a token can only be revoked); the program-sent copy is at portal/src/http.js:1486.
+- The CSRF/Origin gate does not change its logic: a Bearer request carries no cookie ⇒ it does not form a CSRF surface (a curl without an Origin is let through as before).
 
 **端点**（均走 `requireSession`，目标用户按 `login` 解析）：
 
