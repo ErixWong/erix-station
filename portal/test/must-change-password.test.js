@@ -1315,7 +1315,7 @@ test('#255⑤ portal.md：新端点、新错误码、登录新字段、§2.11a �
 
   // §2.11a：门本体 + 放行清单**逐条**对齐代码常量（少写一条就是文档漂移）
   // （M-16c/d/e 起本节已英文化 ⇒ 锚点换成英文抬头，被换下的中文原语全部挪进下面的镜像块，断言条数只增不减）
-  const gate = section('### 2.11a The restricted-session gate', '## 3. 项目（Projects）');
+  const gate = section('### 2.11a The restricted-session gate', '## 3. Projects');
   assert.match(gate, /403/);
   assert.match(gate, /RESTRICTED_SESSION_ALLOWLIST/);
   for (const entry of RESTRICTED_SESSION_ALLOWLIST) {
@@ -1352,6 +1352,12 @@ test('#255⑤ portal.md：新端点、新错误码、登录新字段、§2.11a �
     assert.match(zhGate, /本单最大的雷/, 'portal.zh.md 的「本单最大的雷」必须仍是中文（M-16f）');
     assert.match(zhGate, /\*\*不会\*\*把任何既有 401 变成 403/, 'portal.zh.md 的「不把既有 401 变成 403」必须仍是中文（M-16f）');
     assert.match(zhGate, /每请求恰查一次 login_sessions/, 'portal.zh.md 的用例名原语必须仍是中文（M-16f）');
+  }
+
+  {
+    // M-20：§3 抬头英文化后，被换下的中文锚 `## 3. 项目（Projects）` 只能落在镜像侧（断言只增不减）。
+    const zhDoc = fs.readFileSync(path.join(HERE, '../../docs/api/portal.zh.md'), 'utf8');
+    assert.ok(zhDoc.includes('## 3. 项目（Projects）'), 'portal.zh.md 的 §3 中文抬头必须仍是中文（M-20 §3 英文化后，被换下的中文锚只能在镜像侧）');
   }
 
   // §2.12 `GET /api/site`：公开、零秘密、按面下发（M-17 起本节已英文化：改钉英文原语，中文镜像另钉）。
