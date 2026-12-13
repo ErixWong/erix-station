@@ -4929,44 +4929,44 @@ and reading and writing the data is in `portal/src/macros.js` and `portal/src/no
 - **Registration order (affects availability, is not a contract)**: `/api/notifications/unread-count` is registered before `…/:id/read`
   (the comment in `http.js` spells out that the static segment of the same namespace has to be registered first).
 
-#### 4.24.6 未读数：`/api/notifications/unread-count`
+#### 4.24.6 Unread count: `/api/notifications/unread-count`
 
-- **请求形状**：**无参数**（给了任何 query 都不读）。
-- **响应键名（逐字）**：`{ "count": <整数> }` —— 只有一个键。谓词是 `read_at IS NULL`，
-  与「标记已读」用的是**同一个谓词**（一致性靠同源，不另算一套）。
-- **错误码**：`401 unauthorized`（这条链上**唯一主动返回**的业务错误）；未分类异常 ⇒ `500 internal`（§1.2，`http.js:1155`，
-  不新造码）。
-- **副作用**：零（`COUNT(*)`）。
-- **前端事实**：读不到时前端**保留上一个数字**（宁旧不错），所以角标滞后不代表后端没数。
+- **Request shape**: **no parameters** (whatever query is given is not read).
+- **Response key names (verbatim)**: `{ "count": <integer> }` —— there is only this one key. The predicate is `read_at IS NULL`,
+  and it is **the very same predicate** that "mark as read" uses (consistency rests on the shared source, nothing is recomputed separately).
+- **Error codes**: `401 unauthorized` (the **only** business error this chain returns deliberately); an unclassified exception ⇒ `500 internal` (§1.2, `http.js:1155`,
+  no new code invented).
+- **Side effects**: zero (`COUNT(*)`).
+- **Front-end fact**: when the read does not come off, the front-end **keeps the previous number** (stale rather than wrong), so a lagging badge does not mean the backend has no count.
 
-#### 4.24.7 标记已读：`/api/notifications/:id/read`
+#### 4.24.7 Mark as read: `/api/notifications/:id/read`
 
-- **谁能调**：本人。`:id` 是通知 id —— **32 位 hex 短串，不是 UUID**；路径参数只做 `decodeURIComponent` + 转小写，
-  **不校验形状**（`http.js:1653`）。⇒ 「随便一个串都不会 400、只会 404」**只对能解码的串成立**：`id` 列是
-  `VARCHAR(32)`（`deploy/migrations/0037-notifications-and-origin.sql:26`）而不是 `uuid`，所以任意可解码的串（含超长串、
-  非 hex 串）只是在 SQL 里比不中 ⇒ 走到「查无此人」的 `404`（本单在 PG 16 上直查确认这类比较**不报错**）；
-  但**无效百分号转义**（如 `%zz`）会让 `decodeURIComponent` 抛 `URIError`（本单 node 实测）⇒ 顶层 **`500 internal`**
-  （`http.js:1155`；抛错这一半已实测，HTTP 端到端未实测）——这种请求**拿不到 404，也拿不到 400**。
-  uuid 列那两面（§4.24.4 的 `:id`、§4.24.3 body 里的 `templateId`）还多一类落点：形状非法的 UUID 串进 `uuid` 列
-  比较 ⇒ PG `22P02` ⇒ 按 `http.js:1155` 推成 `500`（端到端未实测），逐条见 §4.24.4。
-- **请求形状**：**不读请求体**（这条不经过 §1.5 那道 `Content-Type` 闸，带什么 body 都不影响结果；
-  前端发的是 `body: '{}'`）。也**没有** `Idempotency-Key` 台账（§1.4：台账唯一写入方仍是发消息）。
-- **响应键名（逐字）**：`{ "notification": { …与 §4.24.5 的条目同形… } }`。
-- **幂等**：**是，且是天然幂等**（不靠台账）——已读过的再点一次返回**既有的** `read_at`，
-  不刷新时刻、不报错（「已读」是事件不是时长）。
-- **错误码**：`404 not_found`（`details.notificationId`；不存在与非属主同一个码）；`401 unauthorized`。
-- **副作用**：首次 ⇒ `UPDATE notifications SET read_at = <应用侧写的时刻>`（DDL 侧无 `DEFAULT CURRENT_TIMESTAMP`，时刻由应用带）；
-  二次 ⇒ 该 `UPDATE` 命中 0 行、改做一次 `SELECT` 回读，**不再写**。
-- **前端事实**：角标数字由前端本地减一（响应里没有 count），所以并发的另一处已读不会立刻反映到角标，下一次拉 `unread-count` 才收敛。
+- **Who may call**: the owner. `:id` is the notification id —— **a 32-character hex short string, not a UUID**; the path parameter only gets `decodeURIComponent` + lowercasing,
+  **no shape validation** (`http.js:1653`). ⇒ "any string gets no 400, only a 404" **holds only for strings that can be decoded**: the `id` column is
+  `VARCHAR(32)` (`deploy/migrations/0037-notifications-and-origin.sql:26`) and not `uuid`, so any decodable string (an over-long string,
+  a non-hex string included) merely fails to match in SQL ⇒ it reaches the "no such row" `404` (this ticket confirmed by a direct query on PG 16 that this kind of comparison **does not raise**);
+  but an **invalid percent escape** (e.g. `%zz`) makes `decodeURIComponent` throw a `URIError` (this ticket [measured] it with node) ⇒ the top level gives **`500 internal`**
+  (`http.js:1155`; the throwing half is [measured], the HTTP end-to-end path is not [measured]) —— such a request **gets neither 404 nor 400**.
+  The two faces with a uuid column (§4.24.4's `:id`, the `templateId` in §4.24.3's body) have one more landing point: an ill-shaped UUID string entering a `uuid` column
+  comparison ⇒ PG `22P02` ⇒ inferred as `500` via `http.js:1155` (end-to-end not [measured]); item by item in §4.24.4.
+- **Request shape**: **the request body is not read** (this one does not pass through §1.5's `Content-Type` gate, and whatever body is sent changes no result;
+  the front-end sends `body: '{}'`). There is also **no** `Idempotency-Key` ledger (§1.4: the ledger's only writer is still sending messages).
+- **Response key names (verbatim)**: `{ "notification": { …same shape as an item of §4.24.5… } }`.
+- **Idempotent**: **yes, and idempotent by nature** (no ledger involved) —— clicking one that is already read returns the **existing** `read_at`,
+  the moment is not refreshed and nothing is raised ("read" is an event, not a duration).
+- **Error codes**: `404 not_found` (`details.notificationId`; a nonexistent row and a non-owner get the same code); `401 unauthorized`.
+- **Side effects**: first time ⇒ `UPDATE notifications SET read_at = <the moment written by the application side>` (there is no `DEFAULT CURRENT_TIMESTAMP` on the DDL side, the moment is carried by the application);
+  second time ⇒ that `UPDATE` matches 0 rows and a single `SELECT` read-back is done instead, **no further write**.
+- **Front-end fact**: the badge number is decremented locally by the front-end (the response carries no count), so a read happening concurrently elsewhere is not reflected in the badge at once; it converges on the next `unread-count` pull.
 
-#### 4.24.8 本面已登记端点的穷尽口径（诚实边界）
+#### 4.24.8 The exhaustive account of the endpoints registered on this face (an honest boundary)
 
-宏 / 通知面的端点**现已全部在册**：用户面七条（§4.24.1–§4.24.7）、会话级订阅读写三条与执行账两条
-（§4.24.9–§4.24.10，#526 / #614）、管理台模板四条与流水三条（§4.24.11–§4.24.12，#613）。本单（#777 A1）
-把后十二条补完并把豁免表里对应的十二行删掉。
-仍要说清一句边界：登记只到**端点契约形状**（方法 / 鉴权 / 参数 / 响应键 / 错误码 / 副作用），
-各宏的**语义**（何时触发、门禁怎么排、判决怎么归一）在 `docs/design/` 的宏平台设计篇与
-`portal/shared/macro-kinds.js`，本文不复制一份（复制就会漂）。
+The macro / notification endpoints are **all on the register now**: the seven of the user face (§4.24.1–§4.24.7), the three session-level subscription reads/writes and the two execution-ledger ones
+(§4.24.9–§4.24.10, #526 / #614), the four admin-console template ones and the three ledger-flow ones (§4.24.11–§4.24.12, #613). This ticket (#777 A1)
+completed those last twelve and deleted the twelve matching rows from the exemption table.
+One boundary still has to be said out loud: the registration goes only as far as **the endpoint contract shape** (method / authentication / parameters / response keys / error codes / side effects);
+the **semantics** of each macro (when it triggers, how the gates are ordered, how the verdicts are normalised) live in the macro-platform design chapter under `docs/design/` and in
+`portal/shared/macro-kinds.js`; this document does not keep a copy of them (a copy would drift).
 
 #### 4.24.9 会话级订阅读写：`/api/sessions/:id/macro-assignments[/:assignmentId]`
 
