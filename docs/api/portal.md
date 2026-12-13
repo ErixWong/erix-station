@@ -6155,85 +6155,85 @@ and the `STATION_HISTORY_MAX_*` env are all deleted; non-resume passes only `ini
 `...(resume ? {} : { initialUserMessage })`). Deployment order:
 **portal deploys first (the S endpoints are purely additive and old runners notice nothing), the FDE image (runner/agentd/worker) deploys afterwards**.
 
-### 9.8c 终态标记通道与账本恢复行（#500 / #43；#777 A3 补登记）
+### 9.8c terminal-marker channel and ledger recovery rows (#500 / #43; #777 A3 supplementary registration)
 
-本节五条（下表）**只有 session 与 run 两种作用域的内部面**，鉴权与其余 U/S 端点同构：每请求
-`Authorization: Bearer <per-container token>`（§9.1）+ session 属主闸（`fetchSession`）+ writer run fencing
-（`?run_id=` 必带、writer run 必须属于该 session、且 `X-Claim-Token` 与当前活租约相等）。
-**它们不是同源接口**：容器↔portal 的内部通道，走 Traefik 的 `ipAllowList`（§9.1 行），浏览器拿不到那个 token。
+The five endpoints of this section (table below) **exist only on the internal face, in the session and run scopes**; auth is isomorphic to the other U/S endpoints: every request
+`Authorization: Bearer <per-container token>` (§9.1) + the session ownership gate (`fetchSession`) + writer run fencing
+(the `?run_id=` is required, the writer run must belong to that session, and `X-Claim-Token` must equal the current live lease).
+**They are not same-origin interfaces**: the container↔portal internal channel goes through Traefik's `ipAllowList` (the §9.1 row), and the browser cannot get that token.
 
-| 端点 | 响应 | 幂等 / 只读 |
+| Endpoint | Response | Idempotent / read-only |
 |---|---|---|
-| `GET /api/internal/runs/:id/runstate/status` | `200 {status:{…}}` 或 `204`（无体）| 只读 |
-| `GET /api/internal/transcript/:key/runstate/status` | 同上 | 只读 |
-| `GET /api/internal/transcript/:key/recovery-rows` | `200 {rows:[…]}`；**空 = `{rows:[]}`，永不 `204`** | 只读 |
-| `PUT /api/internal/transcript/:key/recovery-rows` | `200 {added:true\|false}` | 幂等（同 `dedupKey` 同 payload ⇒ `false`）|
-| `DELETE /api/internal/transcript/:key/recovery-rows` | `200 {cleared:true\|false}` | 天然幂等 |
+| `GET /api/internal/runs/:id/runstate/status` | `200 {status:{…}}` or `204` (no body)| read-only |
+| `GET /api/internal/transcript/:key/runstate/status` | same as above | read-only |
+| `GET /api/internal/transcript/:key/recovery-rows` | `200 {rows:[…]}`; **empty = `{rows:[]}`, never `204`** | read-only |
+| `PUT /api/internal/transcript/:key/recovery-rows` | `200 {added:true\|false}` | idempotent (same `dedupKey` + same payload ⇒ `false`)|
+| `DELETE /api/internal/transcript/:key/recovery-rows` | `200 {cleared:true\|false}` | naturally idempotent |
 
-#### 终态标记通道：`/api/internal/runs/:id/runstate/status` 与 `/api/internal/transcript/:key/runstate/status`
+#### The terminal-marker channel: `/api/internal/runs/:id/runstate/status` and `/api/internal/transcript/:key/runstate/status`
 
-这是 §9.8a / §9.8b 两个 `…/runstate` 写端点的**只读对应面**（引擎 `loadRunStateStatus`）。
+This is the **read-only counterpart** of the two `…/runstate` write endpoints in §9.8a / §9.8b (engine `loadRunStateStatus`).
 
-- **读的是独立列，不是 blob**：run 作用域读 `runs.run_state_status`，session 作用域读
-  `chat_sessions.engine_run_state_status`（列 = 迁移 `0014-run-state-status.sql`）。列有值时它**就是响应**，
-  本站不重写、不补充：`200 { "status": <那一列的原文> }`——所以 `status` 里有什么由写侧决定
-  （§9.8a 写的 `{status, runId, ts}`，`http.js` 不加工）。
-- **旧形态回退（兼容面，不是第二个真相源）**：状态列为 `NULL` 时才去看旧 `run_state` / `engine_run_state` 里的
-  `state` 字符串，回 `200 {status:{status:"<那个串>"}}`；两者都没 ⇒ **`204` 无体**（不是 `200 null`）。
-  实现：`internal.js:1933-1951`（回退与抛错都在这一处，两条共用）。
-- **形状不合是 `500`，不是 `204`**：有状态列但它不是带非空 `status` 字符串的对象，或旧 blob 不合法 ⇒
-  `500 run_state_status_corrupt`（`internal.js:1933-1951`）。区别是故意的：「没终态」与「账坏了」必须分开。
-- **`X-Claim-Token` 只在非终态时校**（与 §9.8a 的 `GET …/runstate` 同口径）：`loadRunStateStatus` 先判
-  `isTerminal`，非终态才 `assertClaimToken`（session 那条：`internal.js:2009-2010`；run 那条：`internal.js:2206-2207`）
-  ⇒ **终态后仍可读**（这是它与下面三条恢复行端点的**关键差异**）。
-- **session 那条额外要求 `?run_id=<writer runId>`**：与 §9.8b 整个分支共用一道闸（缺失 ⇒ `400 validation_failed`，
-  `details.field='run_id'`，`http.js:6040-6044`）；writer run 不属于该 session ⇒ `400 transcript_key_mismatch`。
+- **What it reads is a standalone column, not the blob**: the run scope reads `runs.run_state_status`, the session scope reads
+  `chat_sessions.engine_run_state_status` (column = migration `0014-run-state-status.sql`). When the column has a value it **is the response**,
+  this site neither rewrites nor supplements it: `200 { "status": <the column's raw text> }`——so what `status` contains is decided by the write side
+  (what §9.8a writes is `{status, runId, ts}`; `http.js` does not process it).
+- **Legacy-shape fallback (a compatibility surface, not a second source of truth)**: only when the status column is `NULL`
+  does it look at the `state` strings inside the old `run_state` / `engine_run_state`, and returns `200 {status:{status:"<那个串>"}}`; if neither has one ⇒ **`204` with no body** (not `200 null`).
+  Implementation: `internal.js:1933-1951` (both the fallback and the throw live here, shared by the two endpoints).
+- **A malformed shape is `500`, not `204`**: there is a status column but it is not an object carrying a non-empty `status` string, or the legacy blob is invalid ⇒
+  `500 run_state_status_corrupt` (`internal.js:1933-1951`). The distinction is deliberate: "no terminal state" and "the ledger is corrupt" must stay separate.
+- **`X-Claim-Token` is only checked while non-terminal** (same wording as §9.8a's `GET …/runstate`): `loadRunStateStatus` first evaluates
+  `isTerminal` and only calls `assertClaimToken` when non-terminal (the session one: `internal.js:2009-2010`; the run one: `internal.js:2206-2207`)
+  ⇒ **still readable after the terminal state** (this is its **key difference** from the three recovery-row endpoints below).
+- **the session one additionally requires `?run_id=<writer runId>`**: it shares one gate with the whole §9.8b branch (missing ⇒ `400 validation_failed`,
+  `details.field='run_id'`, `http.js:6040-6044`); a writer run that does not belong to that session ⇒ `400 transcript_key_mismatch`.
 
-#### 账本恢复行三件套：`/api/internal/transcript/:key/recovery-rows`（issue #500）
+#### The ledger recovery-row trio: `/api/internal/transcript/:key/recovery-rows` (issue #500)
 
-引擎 0.33.0 的三个可选方法（`listRecoveryRows` / `appendRecoveryRow` / `clearRecoveryRows`）的 portal 面；
-表 = `transcript_recovery_rows`（迁移 `0038-transcript-recovery-rows.sql`，**新表而非给 `transcript_rounds` 加列**，
-原因写在那份迁移的文件头：恢复行**不进** `load()` / `loadRawRows()`）。⚠ **只有 session 作用域**：
-本站**没有** run 作用域的 `/runs/:id/recovery-rows`（引擎的 `runId` 在这里就是 transcript key = sessionId）。
+the portal face of engine 0.33.0's three optional methods (`listRecoveryRows` / `appendRecoveryRow` / `clearRecoveryRows`);
+table = `transcript_recovery_rows` (migration `0038-transcript-recovery-rows.sql`, **a new table rather than new columns on `transcript_rounds`**,
+the reason is written in that migration's file header: recovery rows do **not enter** `load()` / `loadRawRows()`. ⚠ **session scope only**:
+this site has **no** run-scoped `/runs/:id/recovery-rows` (the engine's `runId` here is the transcript key = sessionId).
 
-- **鉴权三层与其余 S 端点逐字一致，但**不享**终态豁免**：三个方法都是无条件 `assertClaimToken`
-   （`internal.js:2094`、`:2106`、`:2135`，对照 `:2010` / `:2207` 的条件式写法）⇒ **run 终态后，凡是走到租约校验的请求三者都 `409 lease_lost`**，连 `GET` 也一样。
-   ⚠ **别读成「终态后一律 409」**：租约校验**不是函数第一步**——`PUT` 先跑 `assertRecoveryRowBody(body)`（`:2101`）**才** `assertClaimToken`（`:2106`），**无效 body 先到 `400`**；HTTP 层的 JSON 解析与体积闸更靠前。（终态确实会让租约失效：正常终态事务同时更新 `runs` 并清掉 queue 的 `claim_token` / `lease_until`，见 `internal.js:1116-1123`。）这与上面的
-  `runstate/status`（终态可读）**不同**，也是本站故意保留的差异：恢复行只在「跑着/要续跑」时才有意义。
-- **`GET` 永不 `204`**：空集是 `200 {"rows":[]}`。行序是 **`append_seq` 升序**（持久化追加序，**不是时间**；
-  `transcript-store.js:386-395`），返回的是 `record` **本体**（表上的 `round` 列**不合成进去**）。
-  为何不返 `204`：契约里「空」（合法降级）与「读坏了」（非数组 ⇒ `recovery_rows_unreadable` 终局）是两个结局，
-  `204` 会被解析成 `null` 而把两者抹平。
-- **`PUT` 的幂等与冲突**：幂等键 `PRIMARY KEY (transcript_key, dedup_key)`（迁移 0038:63）；payload 指纹与轮记录
-  **同一把尺**（顶层剔除 `dedupKey`/`roundKey`/`round`/`ts`）⇒ 同键同 payload ⇒ `{"added":false}`（不新增、不覆盖），
-  同键**异** payload ⇒ `409 recovery_row_conflict` + `details {dedupKey, existingFingerprint, incomingFingerprint, differingFields}`，
-  **既不覆盖也不静默丢**（`internal.js:2101-2129`）。本站**只把这一种**失败扮成 409：其他失败一律原样上抛成 5xx
-  （agentd 对读方法只有限重试，`RECOVERY_ROWS_MAX_RETRIES`）。
-- **`PUT` 的请求体约束（两道闸，顺序有坑）**：先过 §1.5 的 `Content-Type` 闸（这条**有** `requireJson`），
-  再过 HTTP 层体积闸 **640 KiB**（`http.js:5893`，超限 ⇒ `413 payload_too_large`（`readJsonBody`））；之后是端点自己的 record 闸
-  （`internal.js:2060-2090` 的 `assertRecoveryRowBody`）：`kind` 必为 `"recovery"` / `dedupKey` 非空且 ≤**255** 字
-  （与迁移 0038:53 的 `CHECK (length(dedup_key) <= 255)` 同一个数）/ `round` 非负安全整数 / record 本体 ≤**512 KiB**
-  （`internal.js:2050`）——**两个数不同源不是笔误**：512 KiB 是「带一份 `partial-text`」的业务上限，640 KiB 是信封上限。
-  ⚠ **一个未钉住的落点**：`recoveryEvent = "tool-executed"` 的形状守卫在**存储层**（`transcript-store.js:296-302` 的 `recoveryRowWriteProblem`），
-  它抛的是**素 `Error`**，不是 `InternalError` ⇒ 按 `http.js:1155` 的顶层映射会落 **`500 internal`** 而不是 `400`
-  （本节只现读源码、未跑端到端，所以标为**未实测**；要它稳定返 400 得改实现，不是改文档）。
-- **`DELETE`**：`{"cleared":true}` = 至少删了一行，`false` = 本来就没有（**两者都是成功**）；引擎在 **fresh start、
-  第一轮写之前**调它。它**只打恢复行表**，不碰 `transcript_rounds`（`transcript-store.js:400-402` 把「全站 `DELETE FROM transcript_rounds` 零命中」当成折叠重建可证无损的前提，这条 DELETE 一个字节都不碰那张表）。
-- **与 #341 / #367 的 `partOf` 链式行无关**（工单点名要查的一条）：恢复行**永不载正文**（`messages` 恒空，
-  迁移 0038 文件头），因此结构上不可能带分片行；而 `partOf` **链**（不是「一跳」）的解链只存在于**账本读侧**
-  `portal/src/transcript-fold.js:36-45`（上游 erix-agent #415 未修、本站先解链）。⇒ **这五条端点的读写两侧都不需解链**，
-  不要为了「照贴 #341」而往恢复行上拼折叠口径。
-- **错误码（除 `recovery_row_conflict` 是 #500 自带的新码，其余全是 §9.13 的既有码）**：`401 token_invalid` /
-  `401 token_revoked`（`authenticateContainer`，`internal.js:206`、`:219-221`）/ `400 validation_failed`（含
-  `?run_id=` 缺失与 transcript key 空或 >128 字，`details.field='key'`，`internal.js:1786-1788`）/
-  `404 session_not_found` / `403 session_ownership_mismatch`（`internal.js:1792-1795`）/ `404 run_not_found` /
-  `403 run_ownership_mismatch`（`internal.js:254-257`）/ `400 transcript_key_mismatch`（writer run 不属于该 session，
-  `internal.js:1802-1806`）/ `409 lease_lost` / `413 payload_too_large`（仅 `PUT`）。
-  ⚠ 内部面的属主闸是 `internal.js` **自己那份** `fetchSession` / `fetchRun`，**不是**用户面的
-  `sessions.js#fetchSession`：两套的落点不同，别把 §4.24.9 那套「形状非法也回 404」的口径搬过来。
-  本面**不做 UUID 形状预检**（`decodeUuid` 只解码 + 转小写），所以**形状非法的 id 串**会直接进 `uuid` 列比较
-  ⇒ PG `22P02` ⇒ 按 `http.js:1155` 落 **`500 internal`**，**不是 404**（PG 侧的 `22P02` 是既有实测结论，
-  见 §4.24.4；端到端这一半本单**未实测**）。
+- **The three auth layers match the other S endpoints verbatim, but there is **no** terminal-state exemption**: all three methods call `assertClaimToken` unconditionally
+   (`internal.js:2094`, `:2106`, `:2135`, contrasted with the conditional form at `:2010` / `:2207`) ⇒ **after the run reaches its terminal state, any of the three that reaches the lease check returns `409 lease_lost`**, `GET` included.
+   ⚠ **do not read it as "always 409 after the terminal state"**: the lease check is **not the first statement of the function**——`PUT` first runs `assertRecoveryRowBody(body)` at `:2101`, and **only then** `assertClaimToken` at `:2106`, so an **invalid body reaches `400` first**; the HTTP layer's JSON parsing and size gate come even earlier. A terminal state does invalidate the lease——the normal terminal transaction updates `runs` and clears the queue's `claim_token` / `lease_until` at the same time, see `internal.js:1116-1123`. This differs from the
+  `runstate/status` (readable after the terminal state), and it is a difference this site keeps on purpose: recovery rows only matter while something is "running / about to resume".
+- **`GET` never returns `204`**: the empty set is `200 {"rows":[]}`. Row order is **`append_seq` ascending** (the persisted append order, **not time**;
+  `transcript-store.js:386-395`), and what comes back is the `record` **itself** (the table's `round` column is **not merged into it**).
+  why not return `204`: in the contract, "empty" (a legitimate degradation) and "the read is broken" (not an array ⇒ `recovery_rows_unreadable` is terminal) are two different outcomes,
+  `204` would be parsed into `null` and flatten the two together.
+- **`PUT` idempotency and conflicts**: the idempotency key is `PRIMARY KEY (transcript_key, dedup_key)` (migration 0038:63); the payload fingerprint and the round record use
+  **the same ruler** (the top level drops `dedupKey`/`roundKey`/`round`/`ts`) ⇒ same key + same payload ⇒ `{"added":false}` (no new row, no overwrite),
+  the same key with a **different** payload ⇒ `409 recovery_row_conflict` + `details {dedupKey, existingFingerprint, incomingFingerprint, differingFields}`,
+  **neither overwrites nor silently drops** (`internal.js:2101-2129`). This site **dresses up only this one** failure kind as 409: every other failure is rethrown as-is into 5xx
+  (agentd does only bounded retries for the read methods, `RECOVERY_ROWS_MAX_RETRIES`).
+- **`PUT` request-body constraints (two gates, and the order has a trap)**: first the §1.5 `Content-Type` gate (this route **does** have `requireJson`),
+  then the HTTP-layer size gate of **640 KiB** (`http.js:5893`, over the limit ⇒ `413 payload_too_large` (`readJsonBody`)); then the endpoint's own record gate
+  (`assertRecoveryRowBody` at `internal.js:2060-2090`): `kind` must be `"recovery"` / `dedupKey` non-empty and ≤**255** characters
+  (the same number as `CHECK (length(dedup_key) <= 255)` in migration 0038:53) / `round` a non-negative safe integer / the record itself ≤**512 KiB**
+  (`internal.js:2050`)——**the two numbers coming from different sources is not a typo**: 512 KiB is the business ceiling for "carrying one `partial-text`", 640 KiB is the envelope ceiling.
+  ⚠ **one unpinned landing point**: the shape guard for `recoveryEvent = "tool-executed"` sits in the **storage layer** (`recoveryRowWriteProblem` at `transcript-store.js:296-302`),
+  it throws a **plain `Error`**, not an `InternalError` ⇒ per the top-level mapping at `http.js:1155` it lands on **`500 internal`**, not `400`
+  (this section only reads the source live and runs no end-to-end test, so it is marked **[unverified]**; making it reliably return 400 means changing the implementation, not the document).
+- **`DELETE`**: `{"cleared":true}` = at least one row was deleted, `false` = there was nothing there (**both are success**); the engine calls it **on a fresh start,
+  before the first round is written**. It **only hits the recovery-row table** and never touches `transcript_rounds` (`transcript-store.js:400-402` treats "zero hits for `DELETE FROM transcript_rounds` site-wide" as the premise that a fold rebuild is provably lossless; this DELETE does not touch a single byte of that table).
+- **Unrelated to the `partOf` chained rows of #341 / #367** (the item the ticket names explicitly): recovery rows **never carry body text** (`messages` is always empty,
+  the file header of migration 0038), so structurally they cannot carry shard rows; and unlinking a `partOf` **chain** (not "one hop") exists only on the **ledger read side**
+  `portal/src/transcript-fold.js:36-45` (upstream erix-agent #415 is unfixed, this site unlinks first). ⇒ **neither the read nor the write side of these five endpoints needs unlinking**,
+  do not bolt fold wording onto recovery rows just to "stay aligned with #341".
+- **Error codes (apart from `recovery_row_conflict`, a new code #500 brings itself, every other one is an existing §9.13 code)**: `401 token_invalid` /
+  `401 token_revoked` (`authenticateContainer`, `internal.js:206`, `:219-221`) / `400 validation_failed` (including
+  a missing `?run_id=` and a transcript key that is empty or >128 characters, `details.field='key'`, `internal.js:1786-1788`) /
+  `404 session_not_found` / `403 session_ownership_mismatch` (`internal.js:1792-1795`) / `404 run_not_found` /
+  `403 run_ownership_mismatch` (`internal.js:254-257`) / `400 transcript_key_mismatch` (the writer run does not belong to that session,
+  `internal.js:1802-1806`) / `409 lease_lost` / `413 payload_too_large` (`PUT` only).
+  ⚠ the ownership gate on the internal face is `internal.js`'s **own** copy of `fetchSession` / `fetchRun`, **not** the user-facing
+  `sessions.js#fetchSession`: the two sets land differently, do not carry §4.24.9's wording of "an illegal shape also returns 404" over here.
+  this face **does no UUID shape pre-check** (`decodeUuid` only decodes + lowercases), so an **id string with an illegal shape** goes straight into the `uuid` column comparison
+  ⇒ PG `22P02` ⇒ per `http.js:1155` it lands on **`500 internal`**, **not 404** (the PG-side `22P02` is an existing [measured] conclusion,
+  see §4.24.4; the end-to-end half is **[unverified]** in this ticket).
 
 ### 9.9 usage 上报
 
