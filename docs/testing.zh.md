@@ -267,3 +267,31 @@ PATH=~/.local/node24/bin:$PATH npm test     # 若测试用到 await using（Node
 
 #### 1.2.4 Security regression
 
+安全回归用例（§3.1/§3.2）**不能只有单元测试** —— 它们验证的是「容器网络 / 宿主防火墙 / 边缘授权」的真实行为，所以必须跑在真实 docker 网络与真实 Traefik/portal 栈上。本机可跑的部分用真实容器验证（本机的 docker-group 怪癖与绕过命令在冷层）；目标环境事实类部分（例如宿主上到底有没有跑 `gitea:3000`/`mssql:1433`/`portainer:9000`）必须**在目标环境上 [measured]**（topology §6.1「验收矩阵（目标环境实测，逐项打勾）」）。
+
+### 1.3 本机坐标与 dev 探测约定（取值不在本仓）
+
+> 本机 / 参照实例的运行时坐标（Node/.NET/Docker 版本、已拉镜像、宿主端口占用、dev 入口 URL、口令文件路径、docker-group 怪癖）是机器事实，不在本仓 ⇒ 见 `~/projects/docs/station-dev-machine.md`（源 pi-tools，自托管，不在公网）。
+> 本文的命令都直接写 `docker <cmd>`；如果本机会话不在 docker 组，就得自己包一层切组 —— 那个怪癖与其绕过命令是机器事实（见冷层），出了这台机器就用不上。
+> 本节只保留可移植的约定：
+>
+> 1. dev 栈登录体的字段是 `login`，不是 `username`。
+> 2. **要调 API 的脚本/agent ⇒ 用 dev 专用的脚本账号登录**（下文简称「脚本账号」：`role=fde`，邮件验证码与 TOTP 都关 ⇒
+>    密码直通、零邮件、不会被二次因子挡住；⚠ **账号名本身是 dev 坐标**（AGENTS §6）⇒ 名字、口令文件路径与 dev 入口
+>    都来自冷层 `~/projects/docs/station-dev-machine.md`）。**不要拿人的账号登录**：开了邮件验证码的账号
+>    每次登录都会发一封真邮件，而脚本读不到那个码 ⇒ 白封邮件 + 没有会话 + 重试再发一封（起因 ⇒ §8.187）。
+> 3. 管理面用 `admin` 登录（密码今天是直通的）；要测二次因子，就用 TOTP 自建一个 seed 账号：step1 拿到
+>    `pending_token`（它不是会话，只用来提交二次因子）→ 本地算出码 → step2 换 cookie。
+> 4. **脚本发写方法（POST/PATCH/DELETE）必须带 `Origin: <dev entry>`**，否则 CSRF 闸会拒；`GET` 不受影响。
+> 5. API-token 端点（签发 / 列举 / 吊销）**当前是关的**（`portal/src/http.js` 里 `TOKEN_ROUTES_ENABLED=false` ⇒ 三个端点全 `404`）
+>    ⇒ 脚本一律用脚本账号的会话（见第 2 条）；**别往新脚本里写 Bearer 配方**；契约一旦开启 ⇒ `docs/api/portal.md` §2.13。
+> 6. dev 入口 URL、口令文件路径与宿主端口占用一律来自冷层 —— 不要写进本文。
+> 7. 用 API 建 dev 账号的两个坑（[measured] 261211）：`llm.main_model_id` 必须挑一个支持 `tool_calling` 的**对话**模型 ——
+>    主模型槽接受 `text` / `vision` 类型（`vision` 是能看图的 chat 模型，与目录里同名的 vision 槽是两码事），而 `embedding`
+>    这类非对话类型仍会被 `validation_failed`「模型类型不匹配」拒掉；`must_change_password` 在建号与管理员重置两条
+>    路径上都被硬编码成 `true`（受限会话会挡住业务端点），在 dev 库里直接清掉。
+> 8. **脚本账号要跑 run，先确认它有生效的 LLM 绑定**（#802；照抄配方却被假 404 拦住的人会卡在这里）：
+>    执行层的 endpoint / apiKey **永远读占位配置**，心跳里那个 `models` 只决定模型名 ⇒ 没有绑定时 run 会**照常创建并跑起来**，
+>    几秒后 `failed`，`error` 是一条光秃秃的上游 `404 page not found` —— **那不是网关坏了**，
+>    而是这个账号没有绑定。两种探法：查库
+>    `SELECT state, main_model_name FROM fde_llm_bindings WHERE fde_id = <该账号的 id>`（只有 `state='active'` 才算数
