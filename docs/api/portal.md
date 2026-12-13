@@ -6365,18 +6365,18 @@ Response `200` (returns an object):
 
 Errors: `400 validation_failed` (`reason` missing / too long); `401 token_invalid / token_revoked`; `403 run_ownership_mismatch`; `404 run_not_found`; `409 lease_lost`; `409 run_terminal` (the run is already terminal, release is meaningless); `429 rate_limited`; 5xx with unlimited backoff retry (§9.13).
 
-### 9.12 `GET /api/internal/stream`（SSE 下行通道）
+### 9.12 `GET /api/internal/stream` (the SSE downlink channel)
 
-常连；断线指数退避重连（1s→2s→5s→10s→30s 封顶）。事件类型表（runner §4.3）：
+Kept connected permanently; on a drop it reconnects with exponential backoff (1s→2s→5s→10s→30s capped). Event type table (runner §4.3):
 
-| `event:` | 字段 | 语义 | agentd 动作 |
+| `event:` | Fields | Semantics | agentd action |
 |---|---|---|---|
-| `run_assigned` | `{run_id, queue_id}` | **唤醒 hint**：有新任务可领；**不携带权威载荷**（载荷以 claim 响应为准） | 若当前 claim 处于 hold 间隙则立即发起 claim |
-| `approval_decision` | `{approval_id, run_id, decision, note, decided_at}` | 审批结果**快通道** | resolve 对应 worker 的 await（§9.10） |
-| `stop_request` | `{run_id, reason}` | portal 已写 `cancel_requested_at`（§4.5），要求终止 | IPC `abort` → worker；若无此 run（已结束）忽略 |
-| `steer_request` | `{run_id}` | **用户要求转向**（issue #370，§4.3a）：portal 已把那句话写进 `queued_inputs` 并给该 run 打了 `cancel_requested_at`（**`status` 仍是 `running`**） | IPC `steer_arm` → worker **装标记**（**不是 abort！**）。worker 在 erix-agent 的 `onRound`（本轮 transcript 已落库、下一次 provider 调用之前）里自己 `abort()` ⇒ 正在执行的工具调用**会跑完**。找不到该 run（已结束/不在本容器）就忽略：队列不因此丢失，终态出队会把它投成新 run |
-| `revoke` | `{reason}` | token 吊销 / 容器停用 | 停领新任务；在跑 run 继续到终态后退出 |
-| `ping` | `{ts}` | 15s 保活 | 更新「下行健康」标记；连续丢失触发重连 |
+| `run_assigned` | `{run_id, queue_id}` | **a wake-up hint**: there is a new task available to claim; **carries no authoritative payload** (the claim response is the authoritative payload) | if the current claim sits in a hold gap, issue a claim immediately |
+| `approval_decision` | `{approval_id, run_id, decision, note, decided_at}` | the approval result's **fast lane** | resolve the await of the corresponding worker (§9.10) |
+| `stop_request` | `{run_id, reason}` | portal has already written `cancel_requested_at` (§4.5), termination is required | IPC `abort` → worker; if this run is absent (already ended), ignore |
+| `steer_request` | `{run_id}` | **the user asks to steer** (issue #370, §4.3a): portal has already written that utterance into `queued_inputs` and stamped this run with `cancel_requested_at` (**`status` is still `running`**) | IPC `steer_arm` → the worker **installs the marker** (**not abort!**). Inside erix-agent's `onRound` (this round's transcript already persisted, before the next provider call), the worker calls `abort()` itself ⇒ the tool call in flight **runs to completion**. If the run is not found (already ended / not in this container), ignore it: the queue is not lost because of this, and terminal-state dequeue will deliver it as a new run |
+| `revoke` | `{reason}` | token revoked / container decommissioned | stop claiming new tasks; runs in flight continue to their terminal state, then exit |
+| `ping` | `{ts}` | 15s keep-alive | update the "downlink health" marker; consecutive misses trigger a reconnect |
 
 ### 9.13 错误码与重试策略（internal 通道）
 
