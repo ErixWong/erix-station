@@ -528,34 +528,34 @@ all-green cannot imply "that user inside the container can write into that direc
 reads it back with the same uid and compares, then takes a **uid that is not the owner of the directory** to run a reverse leg confirming "when it can't be written, it really does fail"), and the test face
 `test/integration-fde-userspace-write.test.js` (first measures whether docker/the container exists, then decides to run or skip; you may not pass an injected version off as the real-machine version).
 
-#### 2.2.6 隔离 e2e 的 phase 子测试粒度（#227.4）
+#### 2.2.6 Phase sub-test granularity for isolation e2e (#227.4)
 
-五支隔离 wp 套件（`wp2a/wp3a/wp3b/wp5/wp6-llm-e2e.mjs`）原本是「每支顶层只有 1 个 `test()`」的巨型单
-体：红了 TAP 永远报 `# tests 1`，定位不到是哪个阶段炸的。现约定：把单体 `test()` 体内的**阶段块**包成
-`t.test('phase: <阶段名>', async (t2) => { … })` 子测试，**每支至少 3 个**，按脚本里现有的分节注释
-（如 build / up+迁移 / 断言组）自然划。效果：TAP 报 `# tests N`（N = 1 顶层 + 各 phase），红了能直接
-对应到阶段名。
+The five isolation wp suites (`wp2a/wp3a/wp3b/wp5/wp6-llm-e2e.mjs`) used to be monoliths in which "each had only 1 top-level `test()`":
+when they went red TAP always reported `# tests 1`, and you couldn't locate which phase blew up. The convention now: wrap the **phase blocks** inside the monolithic `test()` body into
+`t.test('phase: <phase name>', async (t2) => { … })` sub-tests, **at least 3 per suite**, carved naturally along the section comments already present in the scripts
+(e.g. build / up+migration / assertion groups). Effect: TAP reports `# tests N` (N = 1 top-level + each phase), and a red can be mapped directly
+to a phase name.
 
-- **粒度是为定位服务的，不判语义**：断言内容与顺序、`safe()`/`teardown()` 语义、隔离 env 派生、共享 dev 栈红线
-  均**不变**；只改「形状」（多包一层子测试），不改判据。
-- **收尾 / teardown 必须留在最外层**（`t.after`）：子测试会因前面阶段失败而不跑，把收尾包进子测试就会漏清。
-- **含外层 `t.skip()` 的阶段块不要包**：外层 `t.skip()` 跳整支、子测试里的 skip 只跳该子测试，包进去会改行为；
-  这种阶段原样留外层。
-- **跨阶段共享变量留外层作用域**（cookies / run id / 路径 / 容器名 / binding 等）：搬进子测试会让后续阶段拿不到
-  ⇒ 行为变；需要时把 `const` 提到外层 `let` 再在阶段里赋值。
-- **fail-fast 守卫**（对齐 wp2a 既有 `step` 口径）：外层 `let fatal = null`，每段首行 `if (fatal) { t2.skip(…); return; }`，
-  体用 `try/catch` 存首个失败再 `throw`；首个阶段失败后后续阶段**整段 skip**（不在坏前置上继续跑）。末尾 `if (fatal)
-  throw fatal` 把失败重抛给原 `catch`（有日志 dump 的支靠它保原行为）。
-- **结构闸（只判形状，不判语义）**：`portal/integration/isolation-negative.mjs` 读五支源码，断言
-  `t.test(` + `phase:` 的**出现次数 ≥3**（先丢掉以 `//`、`*`、`/*` 开头的整行；模板串与跨行调用都算数），
-  顶层测试计数**恰为 1**，覆盖 `test`/`it`（实测 `it === test`）× 裸调用 / `.only|skip|todo(` /
-  `['only'|'skip'|'todo'](` 六种写法（R3 补计算属性、R4 补 `it` 与 `todo`；封顶在此，再往后的
-  注册形态按「记录在案」处理，不再扩闸）。**本闸故意只做文本形状**：它保证「有人把阶段并回一坨巨型 `test()` 会
-  被抓」，不保证 AST 级严谨（行内注释、不按 `*` 排版的块注释、模板串里的代码样文本都可能误计）；
-  升到解析级要引 JS parser 依赖，为一条形状闸不值 —— 谁改谁在 #227 说清理由。
-- **这条闸由 `npm test` 跑到**（#227.4 现验：此前 `package.json` 与 CI 都**没引用** `isolation-negative.mjs`，
-  它只在文档里被提过 ⇒ 等于没闸）。现链：`node --test && check-integration-syntax && isolation-negative --strict`。
-- **改形状不代替真跑**：结构闸过 ≠ 真跑过；改动后至少真跑一支，把 TAP 里的 `phase:` 名与 `# tests N` 原样留证。
+- **The granularity serves localization, it does not judge semantics**: assertion content and order, `safe()`/`teardown()` semantics, isolation-env derivation, and the shared dev-stack red lines
+  all stay **unchanged**; only the "shape" changes (one more sub-test layer), not the verdicts.
+- **Teardown must stay at the outermost layer** (`t.after`): sub-tests won't run if an earlier phase fails, so wrapping teardown into a sub-test would leak the cleanup.
+- **Don't wrap phase blocks that contain an outer `t.skip()`**: an outer `t.skip()` skips the whole suite, while a skip inside a sub-test only skips that sub-test — wrapping it changes behavior;
+  such phases stay at the outer layer verbatim.
+- **Keep cross-phase shared variables in the outer scope** (cookies / run id / paths / container names / binding, etc.): moving them into a sub-test makes later phases unable to reach them
+  ⇒ behavior changes; when needed, promote a `const` to an outer `let` and assign it inside the phase.
+- **Fail-fast guard** (aligned with wp2a's existing `step` caliber): an outer `let fatal = null`, the first line of each block `if (fatal) { t2.skip(…); return; }`,
+  the body uses `try/catch` to store the first failure then `throw`; after the first phase fails, later phases **skip entirely** (don't keep running on a broken precondition). At the end `if (fatal)
+  throw fatal` re-throws the failure to the original `catch` (the suites with a log dump rely on it to preserve the original behavior).
+- **Structural gate (judges only shape, not semantics)**: `portal/integration/isolation-negative.mjs` reads the five sources and asserts
+  that the number of occurrences of `t.test(` + `phase:` is **≥3** (first drop whole lines starting with `//`, `*`, `/*`; template strings and multi-line calls both count),
+  the top-level test count is **exactly 1**, covering `test`/`it` (measured `it === test`) × bare call / `.only|skip|todo(` /
+  `['only'|'skip'|'todo'](` — six forms (R3 adds computed properties, R4 adds `it` and `todo`; capped here; any later registration form is
+  handled as "recorded on file", and the gate is no longer widened). **This gate deliberately does text-shape only**: it guarantees that "someone merging phases back into one monolithic `test()` will
+  be caught"; it does not guarantee AST-level rigor (inline comments, block comments not laid out with `*`, and code-like text inside template strings may all be miscounted);
+  upgrading to parse level would require a JS parser dependency, not worth it for a single shape gate — whoever changes it must state the reason clearly in #227.
+- **This gate is run by `npm test`** (#227.4, verified now: previously neither `package.json` nor CI **referenced** `isolation-negative.mjs`,
+  it was only mentioned in the docs ⇒ equivalent to no gate). The current chain: `node --test && check-integration-syntax && isolation-negative --strict`.
+- **Changing the shape is not a substitute for actually running it**: passing the structural gate ≠ having actually run it; after a change, actually run at least one suite and keep the `phase:` names and `# tests N` from the TAP output verbatim as evidence.
 
 
 ---
