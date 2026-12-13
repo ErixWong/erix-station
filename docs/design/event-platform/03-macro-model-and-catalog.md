@@ -50,181 +50,181 @@ the macro owns it ⇒ it is no longer a macro.
 ([01](01-decision-and-feasibility.md) §6.6 item 1: D8 prepaying worktree complexity then dismantling the whole block is the same-shaped mistake).
 **No general extension surface**: if a second same-shaped requirement really appears, copy the skeleton (migration + loop + ledger + one panel row), do not abstract the skeleton.
 
-先例：[`../coach.md`](../coach.md) §1（进度教练四问全否 ⇒ 内置）。
+Precedent: [`../coach.md`](../coach.md) §1 (the progress coach fails all four questions ⇒ built-in).
 
 ---
 
-## 2. 三面分离：定义 / 执行 / 呈现
+## 2. Three-surface separation: definition / execution / presentation
 
-「在管理台实现简版」这个提法里有三件不同的事，它们落点不同：
+The phrasing "implement a lite version in the admin console" contains three different things, and they land in different places:
 
-| 面 | 是什么 | 落点 | 为什么 |
+| Surface | What it is | Where it lands | Why |
 |---|---|---|---|
-| **定义面** | 宏目录、参数、预算、全局开关 | **管理台**（`admin.<域>:9443`） | 这是运维决策，不是用户决策 |
-| **执行面** | 事件求值、边沿判定、投递、血统 | **portal 后端**（不属于任何 UI） | 它是后端循环，不该依赖有人打开页面 |
-| **呈现面** | 用户看到「这个目录被哪些宏盯着」「这个会话被唤醒过几次」「证据」 | **工作台**（session 相关） | 证据落在会话账本里，用户在那儿看 |
+| **Definition surface** | the macro catalog, parameters, budgets, global switches | **admin console** (`admin.<domain>:9443`) | this is an ops decision, not a user decision |
+| **Execution surface** | event evaluation, edge detection, delivery, lineage | **portal backend** (belongs to no UI) | it is a backend loop, it should not depend on someone having a page open |
+| **Presentation surface** | what users see: "which macros watch this catalog", "how many times this session was woken", "evidence" | **workbench** (session-related) | evidence lands in the session ledger, that is where users look |
 
-### 2.1 一条硬边界（#450 之后就是物理的）
+### 2.1 One hard boundary (after #450 it is physical)
 
-管理台入口的边缘白名单**只放** `①SPA ②/api/admin ③/api/auth + /api/me`，其余 `/api/*` 一律 deny。
-⇒ **任何「用户侧」的动作（订阅、查看自己的宏、看证据）都不能做成 `/api/admin/*`**，
-否则用户为了开关一个宏得开两个 host —— 这是可用性灾难，不是洁癖。
+The edge allowlist of the admin console entry **admits only** `①SPA ②/api/admin ③/api/auth + /api/me`; every other `/api/*` is denied.
+⇒ **no "user-side" action (subscribing, viewing one's own macros, seeing evidence) may be built as `/api/admin/*`**,
+otherwise a user must open two hosts just to toggle one macro on or off —— that is an availability disaster, not fastidiousness.
 
-⇒ 正确的切法：**宏的定义与预算是 admin API；宏的订阅与证据是用户面 API。**
-同一个宏在两个 UI 里各出现一半，**这是设计要接受的分裂，不是 bug**。
+⇒ The correct cut: **a macro's definition and budget are admin API; a macro's subscription and evidence are user-facing API.**
+The same macro shows up half in each of the two UIs —— **this is a split the design must accept, not a bug**.
 
 ---
 
-## 3. 宏是什么（五格）
+## 3. What a macro is (five cells)
 
 ```
 macro:
-  anchor_type   目录 | 仓库 | 端口 | 服务 | 会话 | 用户   ← 它盯着什么（见 §4.2 三层）
-  on_state      (source, object_key, state) 的枚举值  ← 什么时候动（封闭，允许派生）
-  action        投一句话 / 起一个 run / 只记一笔 / 发通知  ← 做什么
-  criteria      判据清单（声明式，随宏版本快照）    ← 怎么算数
-  budget        每锚每日 N 次 + 免打扰时段 + 单 run maxRounds  ← 花多少钱
+  anchor_type   catalog | repo | port | service | session | user   ← what it watches (see §4.2 three layers)
+  on_state      the enum value of (source, object_key, state)  ← when it fires (closed, derivation allowed)
+  action        deliver a sentence / start a run / just record an entry / send a notification  ← what it does
+  criteria      criteria checklist (declarative, snapshotted with the macro version)    ← what counts as done
+  budget        N times per anchor per day + quiet hours + per-run maxRounds  ← how much it costs
 ```
 
-**没有第六格。没有表达式、没有条件分支、没有子宏调用、没有编排。**
+**There is no sixth cell. No expressions, no conditional branches, no sub-macro calls, no orchestration.**
 
-### 3.1 与 n8n template 的根本区别
+### 3.1 The fundamental difference from an n8n template
 
-| | n8n template | 本平台的宏 |
+| | n8n template | this platform's macro |
 |---|---|---|
-| 复用什么 | **流程**（节点连线） | **判据**（什么算干完了） |
-| 用了之后 | 流程跑完了 | 你接受了一套验收标准 |
-| 失败了谁告诉你 | 节点报错 | 判决是 `red` / `no-op-claim` |
-| 有没有「看起来成功」 | 有（返回 200 就算成功） | **没有**（`no-op-claim` 单独一档） |
+| what it reuses | **flow** (node wiring) | **criteria** (what counts as done) |
+| after using it | the flow finished running | you accepted a set of acceptance criteria |
+| who tells you on failure | a node errors out | the verdict is `red` / `no-op-claim` |
+| is there "looks successful" | yes (returning 200 counts as success) | **no** (`no-op-claim` is its own tier) |
 
-> **n8n 有几千个模板，全是流程。流程模板不告诉你它到底有没有用。
-> 我们的宏把判据一起打包 —— 所以「用这个宏」= 「接受这套验收标准」。**
+> **n8n has thousands of templates, all of them flows. A flow template does not tell you whether it actually helps.
+> Our macros bundle the criteria along —— so "use this macro" = "accept this set of acceptance criteria".**
 
-这是唯一一处我们比 n8n 强、而且它结构上学不来的地方（它没有可执行判据的土壤）。
+This is the one place where we are better than n8n, and structurally it cannot copy it (it has no soil for executable criteria).
 
 ---
 
-## 4. 三个必须接受的代价
+## 4. Three costs you must accept
 
-### 4.1 分支判断必须前移到源的 `state` 枚举
+### 4.1 Branch decisions must move upstream into the source's `state` enum
 
-宏内部零分支，所以「如果 A 就 X，否则 Y」必须变成 **两个宏 + 一个更细的 `state` 枚举**：
+Zero branches inside a macro, so "if A then X, otherwise Y" must become **two macros + one finer `state` enum**:
 
 ```
-源产出 state: trivial | breaking | blocked-by-upstream
-宏① on_state=trivial   → 起一个升 pin 的 run
-宏② on_state=breaking  → 通知人并附证据
-宏③ on_state=blocked   → 静默退避（不通知）
+source emits state: trivial | breaking | blocked-by-upstream
+macro① on_state=trivial   → start a run that bumps the pin
+macro② on_state=breaking  → notify a person with evidence attached
+macro③ on_state=blocked   → silent backoff (no notification)
 ```
 
-**这不是妥协，这是收益**：它强迫「这个判断到底是什么」变成**有名字、可测试、可计数**的东西。
-反例就是站内 §8.87 那次事故——「TTL 层有没有工作」这个判断没有枚举，我就读错了观测面。
+**This is not a compromise, this is a payoff**: it forces "what exactly is this judgment" to become something **named, testable, countable**.
+The counterexample is the on-site incident in §8.87 —— the judgment "is the TTL layer working" had no enum, and I misread the observation surface.
 
-⚠ **对源的硬要求**：源的 `state` 必须足够细，细到「一个 state 对应一个动作」。
-如果做不到，说明**这个判断还没想清楚**，不是「宏不够灵活」。
+⚠ **Hard requirement on sources**: a source's `state` must be fine-grained enough that "one state maps to one action".
+If it cannot, that means **the judgment has not been thought through yet**, not that "macros are not flexible enough".
 
-### 4.2 锚 ≠ 投递目标（这条解决了「事件和 session 相关」的直觉）
+### 4.2 anchor ≠ delivery target (this resolves the intuition that "events are session-related")
 
-用户的直觉对一半：**证据、通知、用户看的地方都在会话里**——这是对的。
-但**订阅不能绑会话**，三条理由：
+The user's intuition is half right: **evidence, notifications, and where users look are all inside sessions** —— that part is correct.
+But **a subscription cannot be bound to a session**, three reasons:
 
-1. **会话有生命周期**。用户今天开新会话，昨天订阅的宏就失效了。
-2. **同一目录会有 N 个会话**。绑会话就要重复订阅 N 次。
-3. **事件是目录/仓库的属性**（git 灯、端口、证书），不是会话的属性。
+1. **Sessions have a lifecycle.** The user opens a new session today, and yesterday's macro subscriptions die with it.
+2. **One catalog will have N sessions.** Binding to sessions means subscribing N times over.
+3. **Events are properties of catalogs/repos** (git light, port, certificate), not properties of sessions.
 
-⇒ **订阅锚 = 作用域；事实对象 = 那个具体的东西；投递目标 = 某个会话。三层分开。**
+⇒ **subscription anchor = scope; fact object = that specific thing; delivery target = some session. Three separate layers.**
 
-| 层 | 是什么 | 例 |
+| Layer | What it is | Example |
 |---|---|---|
-| **订阅作用域** | 我允许这个宏盯我哪些东西 | 我的所有目录 / 某个目录 / 我的所有会话 / 我的账号 |
-| **事实对象** | 具体那个东西 | `dir:~/projects/x` / `run:<uuid>` / `port:22000` / `service:tls` |
-| **投递目标** | 通知落在哪个会话 | 该作用域下最近活跃的会话 / 新建 |
+| **subscription scope** | which of my things this macro is allowed to watch | all my catalogs / one catalog / all my sessions / my account |
+| **fact object** | the specific thing | `dir:~/projects/x` / `run:<uuid>` / `port:22000` / `service:tls` |
+| **delivery target** | which session the notification lands in | the most recently active session under that scope / create new |
 
-⚠ **「会话」不是事实对象，但它是合法的作用域**（这两句不能混）：
+⚠ **A "session" is not a fact object, but it is a legitimate scope** (do not conflate these two statements):
 
-- **作用域**可以是会话：「这个会话的 run 结束时通知我」——筛的是 run，会话只是筛选边界
-- **事实对象**永远不是会话：没有任何事件的 `object_key` 是 `session:<uuid>`
-  （砖化是平台缺陷，不是事件，见 [09](03-macro-model-and-catalog.md) §14.1）
-- **投递目标**常常是会话：「通知落在哪」
+- A **scope** can be a session: "notify me when a run of this session ends" —— what gets filtered is runs, the session is only the filtering boundary
+- A **fact object** is never a session: no event's `object_key` is ever `session:<uuid>`
+  (bricking is a platform defect, not an event, see [09](03-macro-model-and-catalog.md) §14.1)
+- A **delivery target** is often a session: "where the notification lands"
 
-⚠ **「订阅绑目录/仓库」也不成立**（会话有生命周期、同目录多会话），所以第一版虽然从会话下拉订阅，
-但**订阅存的是 `(用户, 会话, 宏)`，不是把宏写进会话的配置里**——会话没了，订阅跟着失效，这是有意的。
+⚠ **"Subscription binds to a catalog/repo" does not hold either** (sessions have lifecycles, one catalog has many sessions), so although the first version subscribes from the session dropdown,
+**what is stored is `(user, session, macro)`, not the macro written into the session's configuration** —— when the session is gone, the subscription lapses with it; this is intentional.
 
-### 4.3 宏不组合
+### 4.3 Macros do not compose
 
-一旦允许「A 完再 B」，就回到 DAG，然后回到可视化编排器（[01](01-decision-and-feasibility.md) §5）。
+Once "do B after A" is allowed, you are back to a DAG, and then back to a visual orchestrator ([01](01-decision-and-feasibility.md) §5).
 
-**替代品是黑板**：宏之间不互相调用，只通过**锚的状态**互相看见。
-`A 干完 → 锚的 state 变了 → B 的 on_state 命中`。这不需要任何组合语法。
-
----
-
-## 5. 关键一刀：宏的「是什么」在代码里，「开不开 / 参数多少」在 DB
-
-这是让整个模型落地的最小形状：
-
-| | 存哪 | 谁能改 | 为什么 |
-|---|---|---|---|
-| **宏的内容**（锚类型 / on_state / action / criteria / 默认预算） | **代码**（一份常量表） | 只有发版 | 判据要能被**变异测试**、被审查、被 diff。放进 DB 编辑就等于把判据变成数据，而数据不能被测试 |
-| **启用状态 / 参数 / 预算覆盖** | **DB** | 管理员（管理台） | 调参不该发版 |
-
-⇒ 管理台 UI 因此极小：**一个列表 + 每行几个参数框 + 一个开关**。**没有编辑器。**
-
-### 5.1 ⚠ 「参数」分两类，不能混（否则 state 会退化成用户输入）
-
-| 类 | 例子 | 谁定 | 为什么 |
-|---|---|---|---|
-| **源的 `state` 枚举** | `silent` / `completed` / `expiring_7d` | **平台**（封闭） | 它回答「世界处于什么状态」，且是幂等键的一部分 |
-| **宏参数**（不是 state） | `threshold` / `phases` / `quiet_hours` / `max_per_day` | **宏模板**（第一版用户不可改） | 它只回答「什么时候值得叫我」 |
-| **订阅** | 开 / 关 + 作用域 | 用户 | 不给参数，否则运维无法审计「这个宏到底在干什么」 |
-
-**判据：改它会改变「世界是什么状态」⇒ 平台定；只改变「什么时候叫我」⇒ 宏参数。**
-
-⚠ **反例**：把阈值写进 state（`silent_10m` / `silent_30m`）——
-每填一个新值就造出一个**没人评审过**的新 state，幂等键不可枚举、测试无法穷举。
-⇒ 正确形态：`state = silent`（一个值）+ `threshold`（参数）。详见 [09](03-macro-model-and-catalog.md) §14.8。
-
-⚠ **参数化阈值的宏，幂等粒度是订阅不是宏**：键 = `(订阅, anchor, criterion, bucket)`。
-若只写 `(macro, anchor, criterion, bucket)`，同一对象上两个不同阈值的订阅会互相吞（先到的占住键，后到的永不发）。
-
-⚠ 这条同时解决了「宏会腐烂」的一半：宏改版 = 发版，所以它跟着代码一起过 CI、过变异测试、过 review。
-DB 里的宏定义会静默腐烂（站内 #331「配了没人读」正是这一族）。
+**The substitute is a blackboard**: macros never call each other; they only see each other through **the anchor's state**.
+`A finishes → the anchor's state changed → B's on_state matches`. This needs no composition syntax.
 
 ---
 
-## 6. 三方分离：定义权 / 订阅权 / 预算权
+## 5. The critical cut: a macro's "what it is" lives in code, "on/off / parameter values" live in the DB
 
-| 权力 | 谁 | 后果 |
+This is the minimal shape that lands the whole model:
+
+| | Where it is stored | Who can change it | Why |
+|---|---|---|---|
+| **the macro's content** (anchor type / on_state / action / criteria / default budget) | **code** (one constant table) | only a release | criteria must be **mutation-tested**, reviewed, diffed. Editing them in the DB turns criteria into data, and data cannot be tested |
+| **enabled state / parameters / budget overrides** | **DB** | admin (admin console) | tuning parameters should not require a release |
+
+⇒ The admin console UI is therefore tiny: **one list + a few parameter boxes per row + one switch**. **There is no editor.**
+
+### 5.1 ⚠ "Parameters" come in two kinds that must not be mixed (otherwise state degrades into user input)
+
+| Kind | Example | Who decides | Why |
+|---|---|---|---|
+| **source's `state` enum** | `silent` / `completed` / `expiring_7d` | **the platform** (closed) | it answers "what state is the world in", and it is part of the idempotency key |
+| **macro parameter** (not a state) | `threshold` / `phases` / `quiet_hours` / `max_per_day` | **the macro template** (users cannot change it in v1) | it only answers "when is it worth waking me" |
+| **subscription** | on / off + scope | user | no parameters are given, otherwise ops cannot audit "what this macro actually does" |
+
+**Criterion: changing it changes "what state the world is in" ⇒ the platform decides; it only changes "when to wake me" ⇒ macro parameter.**
+
+⚠ **Counterexample**: baking the threshold into the state (`silent_10m` / `silent_30m`) ——
+every new value filled in creates a **never-reviewed** new state; the idempotency keys become unenumerable and tests cannot exhaust them.
+⇒ Correct shape: `state = silent` (one value) + `threshold` (a parameter). See [09](03-macro-model-and-catalog.md) §14.8.
+
+⚠ **For macros with parameterized thresholds, the idempotency granularity is the subscription, not the macro**: key = `(subscription, anchor, criterion, bucket)`.
+Writing only `(macro, anchor, criterion, bucket)` lets two subscriptions with different thresholds on the same object swallow each other (the first arrival occupies the key, the later one never fires).
+
+⚠ This also settles half of "macros rot": revising a macro = a release, so it passes CI, mutation testing, and review together with the code.
+Macro definitions in the DB rot silently (on-site #331 "configured but nobody reads it" is exactly this family).
+
+---
+
+## 6. Three-way separation: definition right / subscription right / budget right
+
+| Power | Who | Consequence |
 |---|---|---|
-| **定义** | 管理员（改代码 + 发版） | 用户不能写规则 ⇒ 没有规则语言 ⇒ 没有权限模型 |
-| **订阅** | 用户（在自己的目录上开/关） | 用户自己决定「这个目录要不要被盯着」 |
-| **预算** | 管理员（宏自带日限额，可覆盖） | **全公司开满的最坏成本可算** |
+| **definition** | admin (change code + release) | users cannot write rules ⇒ no rule language ⇒ no permission model |
+| **subscription** | user (turn it on/off on their own catalogs) | users decide for themselves "whether this catalog should be watched" |
+| **budget** | admin (each macro ships with a daily cap, overridable) | **the worst-case cost of the whole company turning everything on is computable** |
 
-**超额行为必须是确定的**：超过日限额 ⇒ **静默退避 + 记一笔「因预算跳过」**，不排队、不补发。
-理由：补发会让成本在第二天翻倍，而「因为没钱所以没提醒你」这件事**必须可见**（否则就是 [02](02-event-model-and-verdict.md) §8 的静默死法）。
+**The over-quota behavior must be deterministic**: exceeding the daily cap ⇒ **silent backoff + one entry "skipped for budget"**; no queueing, no late resend.
+Reason: resending doubles the cost the next day, and "we did not warn you because there was no budget" **must be visible** (otherwise it is the silent death in [02](02-event-model-and-verdict.md) §8).
 
-⚠ **`budget` 不只管次数，还管时段**：通知型宏必须有 `quiet_hours`（默认 22:00–08:00，UTC+8），
-否则凌晨三点一封「session 完成」的邮件会让人关掉整个功能。窗口内**积压到窗口外合并发一封**
-（不是丢弃，也不是逐条补发）——「因为你睡觉所以没告诉你」同样必须可见。
+⚠ **`budget` governs not only counts but also hours**: notification-type macros must have `quiet_hours` (default 22:00–08:00, UTC+8),
+otherwise a "session completed" email at three in the morning will make people switch off the whole feature. Inside the window, **queue up and merge into one delivery outside the window**
+(not dropping, and not resending one by one) —— "because you were asleep we did not tell you" must be equally visible.
 
-⚠ **一个真实的错配**：用户开满 10 个宏，管理员预算只够 2 个。⇒ 宏列表上必须**同时显示**「这个宏一天最多花多少」
-和「你已经开了几个」，否则用户以为自己在用，实际全被预算挡掉。
+⚠ **A real mismatch**: a user turns on all 10 macros, the admin's budget only covers 2. ⇒ the macro list must **show together** "the most this macro can spend per day"
+and "how many you have already turned on", otherwise users think they are using them while in fact all are blocked by the budget.
 
 ---
 
-## 7. 投递目标：通知型 vs 任务型
+## 7. Delivery targets: notification-type vs task-type
 
-宏声明自己是哪一种，决定通知落在哪：
+A macro declares which kind it is, and that decides where the notification lands:
 
-| 类型 | 动作 | 投递目标 | 成本 |
+| Type | Action | Delivery target | Cost |
 |---|---|---|---|
-| **通知型** | 往会话投一句话（不起 run） | **该锚下最近活跃的会话** | 0 |
-| **任务型** | 起一个 run | **新建会话**（除非宏显式指定） | 一个 run |
+| **notification-type** | deliver one sentence into a session (no run started) | **the most recently active session under that anchor** | 0 |
+| **task-type** | start a run | **a newly created session** (unless the macro explicitly specifies one) | one run |
 
-**为什么任务型默认新建会话**：长会话反复被机器人插话会让账本形状变复杂（站内为账本形状修过六轮），
-而且「这是宏起的活」和「这是我刚才在聊的活」混在一个会话里，用户分不清。
+**Why task-type defaults to a new session**: a long session repeatedly interrupted by the bot complicates the ledger shape (on-site spent six rounds fixing ledger shape),
+and "work started by a macro" and "work I was just chatting about" mixed into one session leaves users unable to tell them apart.
 
-**为什么通知型投最近活跃会话**：用户正在那儿工作，弹在眼前才有用。新建会话会让「提醒」变成「又开一个窗口」。
+**Why notification-type goes to the most recently active session**: the user is working right there; popping up in front of them is what makes it useful. A new session would turn "a reminder" into "yet another window".
 
 ---
 
