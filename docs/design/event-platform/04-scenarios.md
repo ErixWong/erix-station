@@ -154,83 +154,83 @@ that day never gets a `tick` ⇒ the daily report is **silently missing**. ⇒ T
 
 ---
 
-## 8. 六个场景（含一个反例）压出七处
+## 8. Six scenarios (one of them a counter-example) press out seven places
 
-### 8.A 「完成 / 失败」不是 state，是**派生值**
+### 8.A "completed / failed" is not a state, it is a **derived value**
 
-DB 里只有 `status` + `termination.reason`（10 个值）+ `errorCode`。语义层（「这算完成吗」）
-必须由**源**显式派生并版本化。
+The DB only has `status` + `termination.reason` (10 values) + `errorCode`. The semantic layer ("does this count as completed")
+must be derived explicitly by the **source** and versioned.
 
-⇒ 补进 [02](02-event-model-and-verdict.md) §2：**`state` 允许是派生值，但派生规则属于源的定义，不属于宏。**
+⇒ Added into [02](02-event-model-and-verdict.md) §2: **`state` is allowed to be a derived value, but the derivation rule belongs to the source's definition, not to the macro.**
 
-### 8.B `object_key` 的粒度决定幂等语义
+### 8.B the granularity of `object_key` decides the idempotence semantics
 
-| 选错 | 后果 |
+| Wrong pick | Consequence |
 |---|---|
-| `object_key = session`（「会话完成」） | 同会话第二次 run 完成时幂等键相同 ⇒ **第二封信被吞** |
-| `object_key = run:<id>` | 每个 run 一封 ✅ |
+| `object_key = session` ("session completed") | when the second run in the same session completes the idempotence key is identical ⇒ **the second letter is swallowed** |
+| `object_key = run:<id>` | one letter per run ✅ |
 
-⇒ 补进 [02](02-event-model-and-verdict.md) §9：**幂等键的 `object_key` 必须取「一次性的那个对象」，不是「持久的那个容器」。**
+⇒ Added into [02](02-event-model-and-verdict.md) §9: **the idempotence key's `object_key` must be "the one-shot object", not "the persistent container".**
 
-### 8.C 「会话」不是事实对象，是**作用域**与**投递目标**
+### 8.C a "session" is not a fact object, it is a **scope** and a **delivery target**
 
-我原先写「锚类型要加**会话**」（理由是砖化是会话的属性）。**那个理由随着 §3 的反例一起没了**——
-砖化不是事件，所以**没有任何事件的事实对象是会话**。
+I originally wrote "the anchor types must add **session**" (the reason being that being bricked is an attribute of the session). **That reason vanished together with §3's counter-example** ——
+Being bricked is not an event, so **no event has a session as its fact object**.
 
-正确的三层：
+The correct three layers:
 
-| 层 | 是什么 | 例 |
+| Layer | What it is | Example |
 |---|---|---|
-| **作用域**（订阅） | 我允许这个宏盯我哪些东西 | 我的所有目录 / 某个目录 / **我的所有会话** / 我的账号 |
-| **事实对象** | 具体那个东西 | `run:<id>` / `dir:…` / `repo:…` / `port:<n>` / `service:tls` / `clock:<date>` |
-| **投递目标** | 通知落在哪 | 该作用域下最近活跃的会话 / 新建会话 / 邮件 |
+| **scope** (subscription) | which of my things this macro is allowed to watch | all my directories / one directory / **all my sessions** / my account |
+| **fact object** | that specific thing | `run:<id>` / `dir:…` / `repo:…` / `port:<n>` / `service:tls` / `clock:<date>` |
+| **delivery target** | where the notification lands | the most recently active session under that scope / a new session / mail |
 
-⇒ 用户那句「事件和 session 相关」在**投递**这一层成立，在**事实**这一层不成立。
-`run` 终态的投递目标通常是「发起它的那个会话」——**投递相关，不等于事实相关。**
+⇒ The user's line "events are related to sessions" holds at the **delivery** layer and does not hold at the **fact** layer.
+The delivery target of a `run`'s terminal state is usually "the session that launched it" —— **delivery-related is not the same as fact-related.**
 
-### 8.C ′. 新增一条判据：**平台能不能自己修好**（这是本文最值钱的一条）
+### 8.C ′. a new criterion: **can the platform fix it itself** (this is the most valuable line in this document)
 
-| 能自己修 | ⇒ | **不是事件**，是平台健康面（[09](03-macro-model-and-catalog.md) §14.2） |
+| Can fix it itself | ⇒ | **not an event**, it is the platform's health surface ([09](03-macro-model-and-catalog.md) §14.2) |
 |---|---|---|
-| 不能（要人决定 / 外部事实 / 用户的工作状态） | ⇒ | **是事件** |
+| Cannot (needs a human decision / external facts / the user's working state) | ⇒ | **is an event** |
 
-它一刀切掉了四项：会话砖化、队列卡 `delivering`、租约耗尽、镜像漂移。
-**没有这条判据，事件表会变成 bug 列表**——每发现一个 bug 就多一个「事件源」。
+It cuts away four items in one stroke: a bricked session, a queue stuck at `delivering`, exhausted leases, image drift.
+**Without this criterion the event table becomes a bug list** —— every bug found adds one more "event source".
 
-### 8.D 通知型宏必须有时段，不只是次数
+### 8.D notification macros must have a time window, not just a count
 
-`budget` 只有「每日 N 次」不够：凌晨 3 点给你发一封「session 完成」的邮件，你会关掉整个功能。
-⇒ `budget` 拆成 **`max_per_day` + `quiet_hours`（默认 22:00–08:00，UTC+8）**。
+A `budget` of only "N times per day" is not enough: if a "session completed" mail reaches you at 3 a.m., you will switch the whole feature off.
+⇒ `budget` splits into **`max_per_day` + `quiet_hours` (default 22:00–08:00, UTC+8)**.
 
-而 `quiet_hours` 内的行为必须确定：**积压到窗口外合并发一封**（不是丢弃，不是逐条补发）。
-「因为你睡觉所以没告诉你」和「因为没钱所以没告诉你」一样，**必须可见**。
+And the behaviour inside `quiet_hours` must be deterministic: **hold them and merge into one letter sent outside the window** (not dropped, not resent one by one).
+"You were not told because you were asleep" is the same kind of thing as "you were not told because there was no money" —— **it must be visible**.
 
-### 8.E 发邮件不算「写外部系统」，写 GitHub 评论才算
+### 8.E sending mail is not "writing to an external system"; writing a GitHub comment is
 
-[05](01-decision-and-feasibility.md) §18.1 把「平台写外部系统」整块延后了。这个场景把它切清楚了：
+[05](01-decision-and-feasibility.md) §18.1 deferred "the platform writes to external systems" as one whole block. This scenario cuts it cleanly:
 
-| 动作 | 性质 | 结论 |
+| Action | Nature | Conclusion |
 |---|---|---|
-| 发邮件 / 站内通知 | **平台自己的渠道**（`mail_settings` 已有、`users.email` 已有） | **不算外部写，可以做** |
-| 在 GitHub/Gitea 上评论留痕 | 写**别人的**系统，且会暴露平台身份 | 仍延后，要单独裁决 |
+| send mail / on-station notification | **the platform's own channel** (`mail_settings` already exists, `users.email` already exists) | **not external writing, allowed** |
+| leaving a comment on GitHub/Gitea as a trace | writing into **someone else's** system, and it exposes the platform's identity | still deferred, needs a separate ruling |
 
-⇒ 补进 [05](01-decision-and-feasibility.md) §18.1：**边界是「谁的渠道」，不是「出了容器没有」。**
+⇒ Added into [05](01-decision-and-feasibility.md) §18.1: **the boundary is "whose channel is it", not "did it leave the container".**
 
-### 8.F 宏没有消灭复杂度，它把复杂度**搬进了源**
+### 8.F macros did not eliminate complexity, they **moved complexity into the sources**
 
-场景五的「这周没有提交」、场景四的「这次升级会不会红几格」——这些判断**宏表达不了**，
-必须由源算完，以 `state` 枚举的形式交出来。
+Scenario 5's "no commits this week", scenario 4's "will this upgrade turn several cells red" —— these judgements **cannot be expressed by a macro**,
+they must be computed by the source and handed over as a `state` enumeration.
 
 ```
-用户自建规则：复杂度分散在 N 个用户写的规则里（N 大、不可测、不可审查）
-宏模型：      复杂度集中在 M 个源里（M << N、可测、可审查、可版本化）
+User-written rules:  complexity spread over N rules written by users (large N, untestable, unauditable)
+Macro model:     complexity concentrated in M sources (M << N, testable, auditable, versionable)
 ```
 
-**这才是宏模型的真正论证**，不是「用户省事」。⇒ 补进 [06](03-macro-model-and-catalog.md) §1：
-**宏是一次复杂度的集中，不是一次复杂度的消除。**
+**This is the real argument for the macro model**, not "the user is spared the hassle". ⇒ Added into [06](03-macro-model-and-catalog.md) §1:
+**A macro is one concentration of complexity, not one elimination of complexity.**
 
-⚠ **代价要一起认**：源会变成平台里最重的代码。**每个源都必须有「它的 state 枚举是什么意思」的文档与判据**，
-否则它就是一个黑箱，而黑箱里的判断没人能验——那就回到了「模型说了算」。
+⚠ **The price must be admitted together**: the sources become the heaviest code in the platform. **Every source must have documentation and criteria for "what its state enumeration means"**,
+otherwise it is a black box, and nobody can verify the judgement inside a black box —— that is back to "the model decides".
 
 ---
 
