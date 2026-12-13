@@ -614,3 +614,30 @@ SQL
 | B7 分配已释放 | 释放分配之后再访问 | `403`（`allocation_released`，portal §2.7 step 2） | 403 |
 | B7b 同名已释放历史行盖住生效行（#275） | 在管理台把 preview 块移走、再**移回用过的区间**（例如 `22000→22030→22000`，让同一 hostname 的生效行与已释放行并存），然后点「打开 preview」 | **允许**（无凭据时 `403 preview_ticket_required`；带 ticket 时 `302`/`200`）—— **不是** `allocation_released` | 签发 ticket 仍是 201；审计的 `grant_kind` 不为 `NULL`（ticket 分支真的被走过）；`SELECT state,count(*) FROM port_allocations WHERE hostname='<preview host>' GROUP BY 1` 同时显示生效行与已释放行 |
 | B8 forwardAuth 失败 → 全拒 | 停掉 portal（或把 forwardAuth 地址指到不通的地方）后访问 preview | Traefik **拒绝**（典型是 503），**请求没打到上游** | 上游 whoami 没有访问记录（access log 不涨）+ 客户端拿到的不是来自上游的 200 |
+| B9 不漏 portal 会话 cookie（贯穿 B1–B8） | 检查 preview 响应与上游 | preview 路径上**任何地方**都不出现 `__Host-fde_session`；上游 dev server 从来收不到 portal cookie | portal §2.7（forwardAuth 永远忽略 portal 会话 cookie） |
+
+**C. 内部 API token（P1；契约 = portal §9.1/§9.2 + topology §5.2 链路 ③）**
+
+| 用例 | 命令 | 预期 | 通过判据 |
+|---|---|---|---|
+| C1 没有 token | `curl -s -o /dev/null -w '%{http_code}' -X POST https://station.<base>/api/internal/claim` | `401`（`token_invalid`） | 401 |
+| C2 token 不对 | `-H 'Authorization: Bearer WRONG'` | `401`（`token_invalid`） | 401 |
+| C3 token 被吊销 | 用旧的 `token_generation` 那一代 | `401`（`token_revoked`） | 401 |
+| C4 来源不在 `ipAllowList` | 从**非 FDE 精确子网**访问内部 API（例如宿主的外部网络 / 另一个 bridge，或同一 /16 但不同 /29 里的容器） | Traefik `403`（被 ipAllowList 拦，**到不了 portal**） | 403，且 `audit_log` 里什么都没落（portal 没收到它） |
+| C5 伪造/重复的 `X-Forwarded-For` 不影响来源判定 | 从白名单外 `-H 'X-Forwarded-For: 10.200.1.2'` 访问内部 API | 仍是 403（来源按 remote address 判，topology §5 通用约定） | 403（XFF 改变不了判定） |
+| C6 越界 run（token 对，但 run 不属于这个 FDE） | 拿 alice 的 token 写 bob 的 run | `403`（`run_ownership_mismatch`）或 `404`（不泄露存在性） | 403/404（portal §9.13） |
+| C7 会话 cookie 调不动内部 API / token 调不动公开 API | 交叉调用 | 两套鉴权方案不可互换（portal §9） | 各自 401/403 |
+
+### 3.3 文件物化（守住不变式 3；契约 = user-space §4/§5/§6/§7/§8）
+
+> 契约依据：user-space §5.1（原子写）、§5.3（manifest 提交点）、§5.5（幂等序列化）、§6.1/§6.2（UID/权限）、§7.3（磁盘满 / 权限错误）、§8（重建幂等）。测试用**临时目录注入**（§2.1），绝不碰真实的 `/srv/erix/users`。
+
+| 用例 | 动作 | 预期 | 通过判据 |
+|---|---|---|---|
+| M1 原子写（看不到半截文件） | 物化期间并发读目标文件（临时段） | 读者要么看到**旧的完整文件**，要么看到**新的完整文件**，绝不会看到半截/空文件（同目录 tmp+rename，user-space §5.1） | 多次并发读，sha256 恒等于旧的或新的，没有中间态 |
+| M2 跨文件一致性（manifest 提交点） | 一次物化批次同时改 `ports.json`+`manifest.json`，读者在两次 rename 之间读 | 读者发现 sha256 不匹配 → 重读并收敛到同一代（user-space §5.3） | 最终读到的 `ports.json.generation == manifest.generation` |
+| M3 manifest generation 单调 + 内容不变就不自增 | 对同一份 DB 快照重物化 | generation 不变，文件逐字节相同（user-space §5.5/§8.2） | 两次输出的 sha256 相等 |
+| M4 权限/属主 | 物化后 `stat` | 平台文件 root:root `0644`/`0444`（manifest `0444`）；workspace 目录 `erix`(1000) `0770`（user-space §6.2，**无 setgid**；代码传 `2770` 但落盘是 `0770` —— 成因与「为什么不是缺陷」见该节「为什么是 `0770` 而不是 `2770`」，issue #273） | 逐项匹配 |
+| M5 容器重建后重物化幂等 | 触发一次全量重物化（user-space §8.1） | 内容不变 → 不重写，generation 不变（§8.2） | 文件 mtime 不变 + sha256 不变 |
+| M6 磁盘满（ENOSPC） | 在临时写入里注入 ENOSPC | 不写半截文件、保留上一版、标 `failed` + code=`disk_full` + 把告警状态写进数据库（user-space §7.3） | 上一版文件完好 + 失败状态可查 |
+| M7 权限错误（EACCES/EPERM） | 目录属主设错 / 挂载只读 | 立刻告警 code=`permission_denied`，靠低频对账重试，不做高频盲重试（user-space §7.3） | 告警状态可查 |
