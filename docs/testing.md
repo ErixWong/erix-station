@@ -269,43 +269,43 @@ The temporary-stack up/down commands are in §2.2. Integration tests are driven 
 
 安全回归用例（§3.1/§3.2）**不能只写单测**——它们验证的是「容器网络/宿主防火墙/边缘认证」的真实行为，必须在真实 docker 网络与真实 Traefik/portal 栈上跑。本机可跑的部分用真容器验证（本机 docker 组 quirk 与绕过命令见冷层）；目标环境事实部分（如宿主是否真的跑了 `gitea:3000`/`mssql:1433`/`portainer:9000`）必须**目标环境实测**（topology §6.1「验收矩阵（目标环境实测，逐项打勾）」）。
 
-### 1.3 本机坐标与 dev 探针口径（值不在本仓库）
+### 1.3 Local machine coordinates & dev-probe policy (values live outside this repo)
 
-> 本机/参考实例运行环境坐标（Node/.NET/Docker 版本、已拉镜像、宿主端口占用、dev 入口 URL、口令文件路径、docker 组 quirk）是机器事实，不在本仓库 ⇒ 见 `~/projects/docs/station-dev-machine.md`（源 pi-tools，自托管，不在公网）。
-> 本文命令一律直接写 `docker <cmd>`；本机若会话不在 docker 组需包一层组切换，该 quirk 与绕过命令属本机事实、见冷层，非本机无需包装。
-> 本节只留可移植 policy：
+> Local / reference-instance runtime coordinates (Node/.NET/Docker versions, pulled images, host port usage, dev entry URL, password-file path, docker-group quirk) are machine facts and are not in this repo ⇒ see `~/projects/docs/station-dev-machine.md` (source pi-tools, self-hosted, not on the public net).
+> Commands in this document all write `docker <cmd>` directly; if this machine's session is not in the docker group you must wrap a group switch around it — that quirk and its bypass command are machine facts (see the cold tier) and are not needed off-machine.
+> This section keeps only portable policy:
 >
-> 1. dev 栈登录体字段是 `login` 不是 `username`。
-> 2. **脚本/agent 要调 API ⇒ 登 dev 专用脚本账号**（本文下称「脚本账号」：`role=fde`，不开邮箱码也不开 TOTP ⇒
->    口令直通，零邮件、不卡第二因素；⚠ **账号名本身就是 dev 坐标**（AGENTS §6）⇒ 名字、口令文件路径、dev 入口
->    一律取自冷层 `~/projects/docs/station-dev-machine.md`）。**别登人的账号**：开着邮箱验证码的账号
->    每登一次寄一封真邮件，而脚本读不到那枚码 ⇒ 白寄一封 + 拿不到会话 + 重试再寄一封（成因 ⇒ §8.187）。
-> 3. 要管理员面就登 `admin`（今天口令直通）；要测第二因素就自建带 TOTP 的种子账号：step1 拿
->    `pending_token`（它不是会话，只能用来交第二因素）→ 本地算码 → step2 换 cookie。
-> 4. **脚本发写方法（POST/PATCH/DELETE）必须带 `Origin: <dev 入口>`**，否则被 CSRF 闸拒；`GET` 不受影响。
-> 5. API 令牌端点（签发/列表/吊销）**当前停用**（`portal/src/http.js` 的 `TOKEN_ROUTES_ENABLED=false` ⇒ 三端点 `404`）
->    ⇒ 脚本一律用脚本账号的 session（见第 2 条），**别把 Bearer 配方写进新脚本**；启用后契约 ⇒ `docs/api/portal.md` §2.13。
-> 6. dev 入口 URL、口令文件路径、宿主端口占用一律从冷层取，别写进本文。
-> 7. 用 API 建 dev 账号的两条坑（实测 261211）：`llm.main_model_id` 必选**对话类**且支持 `tool_calling` 的
->    模型——主模型槽接受 `text` / `vision` 两类（`vision` 是能看图的对话模型，目录里同名的 vision
->    槽是另一回事），`embedding` 等非对话类仍被 `validation_failed`「模型类型不匹配」拒；
->    `must_change_password` 在建号与管理员重置两条路都写死 `true`（受限会话会挡业务接口），
->    dev 直改库清掉。
-> 8. **脚本账号要跑 run，先确认它有 active LLM binding**（#802，照抄配方查假 404 的人由此拦下）：
->    执行层的 endpoint / apiKey **恒取占位 config**，心跳下行的 `models` 只决定 model 名 ⇒ 没 binding 时
->    run **照建照跑**，几秒后 `failed`，`error` 是上游裸 `404 page not found`——**那不是网关坏了**，
->    是这个账号没有 binding。探法二选一：查库
->    `SELECT state, main_model_name FROM fde_llm_bindings WHERE fde_id = <该账号 id>`（`state='active'`
->    且 `api_key` 非空才算），或看 FDE 心跳响应里的 `models` 是否为 `null`。**不查库也能定**：run 终态的
->    `termination.detail === 'no_llm_binding'`、执行层日志里那条 `no_llm_binding:` warn（两者同字面）。
-> 9. 开箱态可能是 `fde_onboarding` 卡在 `provision: failed`、`llm-binding` 还是 `pending`（provision 常见>    外不该有别的，有就先挪走再复跑（根目录 `npm ci` 只重装根 `node_modules`，不清嵌套）。
->    成因 = gitea 侧不可达）。dev 修复手法（**不是契约**）：把 `fde_onboarding.steps` 里失败的
->    `provision` / `materialize` 手工标 `done`，**只**重跑 `llm-binding`——`portal/src/onboarding.js` 的
->    `retryOnboarding` 只重置**第一个**失败步骤，不先手工标就会再撞同一步。
-> 10. **重装依赖不会清掉「嵌套安装」，而嵌套的会被优先解析**（实测 261129）：`runner/node_modules/erix-agent`
->    留着升引擎**之前**的旧版，`runner/test/` 下的用例就把引擎解析到旧版 ⇒ 5 条断言在根 `npm test` 里红，
->    而在自带干净 `node_modules` 的 worktree 里同一批全绿——**这种红不是代码回归**。跑基线前先探：
->    `find . -maxdepth 3 -type d -name node_modules -not -path "./node_modules/*"`；除 `portal/frontend/node_modules`
+> 1. The dev-stack login body field is `login`, not `username`.
+> 2. **A script/agent that needs to call the API ⇒ log in with the dev-only script account** (referred to below as the "script account": `role=fde`, email code and TOTP both off ⇒
+>    password passes straight through, zero email, not blocked by a second factor; ⚠ **the account name itself is a dev coordinate** (AGENTS §6) ⇒ the name, the password-file path and the dev entry
+>    all come from the cold tier `~/projects/docs/station-dev-machine.md`). **Do not log in with a human account**: an account with email-verification-code on
+>    sends a real email on every login, yet the script cannot read that code ⇒ one wasted email + no session + another email on retry (cause ⇒ §8.187).
+> 3. For the admin surface, log in as `admin` (the password passes straight through today); to test the second factor, create your own seed account with TOTP: step1 gets
+>    `pending_token` (it is not a session, only used to submit the second factor) → compute the code locally → step2 exchanges it for a cookie.
+> 4. **A script sending a write method (POST/PATCH/DELETE) must carry `Origin: <dev entry>`**, otherwise the CSRF gate rejects it; `GET` is unaffected.
+> 5. The API-token endpoints (issue / list / revoke) are **currently disabled** (`TOKEN_ROUTES_ENABLED=false` in `portal/src/http.js` ⇒ all three endpoints `404`)
+>    ⇒ scripts always use the script account's session (see item 2); **do not write a Bearer recipe into new scripts**; the contract once enabled ⇒ `docs/api/portal.md` §2.13.
+> 6. Dev entry URL, password-file path and host port usage always come from the cold tier — do not write them into this document.
+> 7. Two pitfalls when creating a dev account via the API ([measured] 261211): `llm.main_model_id` must pick a **conversational** model that supports `tool_calling` —
+>    the main-model slot accepts the `text` / `vision` types (`vision` is a chat model that can see images; the same-named vision slot in the catalog is a separate thing), and non-conversational
+>    types like `embedding` are still rejected by `validation_failed`「模型类型不匹配」 (model type does not match); `must_change_password` is hardcoded `true` on both the create-account and admin-reset
+>    paths (a restricted session blocks business endpoints), clear it directly in the dev DB.
+> 8. **For a script account to run a run, first confirm it has an active LLM binding** (#802; people who copy the recipe and see a fake 404 get stopped here):
+>    the execution layer's endpoint / apiKey **always read the placeholder config**, the `models` in the heartbeat downstream only determines the model name ⇒ with no binding a
+>    run is **created and run as normal**, then `failed` a few seconds later, and `error` is a bare upstream `404 page not found` — **that is not the gateway being broken**,
+>    it is that this account has no binding. Two ways to probe: query the DB
+>    `SELECT state, main_model_name FROM fde_llm_bindings WHERE fde_id = <that account's id>` (only counts when `state='active'`
+>    and `api_key` is non-empty), or check whether `models` in the FDE heartbeat response is `null`. **You can tell without querying the DB**:
+>    the run's terminal `termination.detail === 'no_llm_binding'`, or that `no_llm_binding:` warn in the execution-layer log (both have the same literal).
+> 9. Out-of-the-box state may be `fde_onboarding` stuck at `provision: failed` with `llm-binding` still `pending` (the common provision
+>    cause = gitea side unreachable). The dev fix method (**not a contract**): manually mark the failed
+>    `provision` / `materialize` steps in `fde_onboarding.steps` as `done`, and **only** re-run `llm-binding` — `retryOnboarding` in
+>    `portal/src/onboarding.js` resets only the **first** failed step; if you do not mark it manually first, it hits the same step again.
+> 10. **Reinstalling dependencies does not clear a "nested install", and the nested one is resolved with priority** ([measured] 261129): `runner/node_modules/erix-agent`
+>     keeps the old version from **before** the engine upgrade, cases under `runner/test/` resolve the engine to that old version ⇒ 5 assertions go red in the root `npm test`,
+>     yet in a worktree with its own clean `node_modules` the same batch is all green — **this red is not a code regression**. Probe before running a baseline:
+>     `find . -maxdepth 3 -type d -name node_modules -not -path "./node_modules/*"`; apart from `portal/frontend/node_modules` there should be nothing else,
+>     and if there is, move it away first then re-run (the root `npm ci` only reinstalls the root `node_modules`, it does not clear nested installs).
 
 ### 1.4 阶段可执行验收清单（P1 / P2 / P3）
 
