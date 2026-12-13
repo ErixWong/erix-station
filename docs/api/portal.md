@@ -3053,15 +3053,15 @@ The telemetry table `preview_miss_stats` (migration 0023) UPSERT-aggregates by d
 and ext taken from the last segment of `path` (no extension is recorded as `(none)`, and the path itself is never stored); a failed write only `warn`s and never drags the preview down.
 Purpose: look at the real demand surface before deciding whether some format deserves promotion into the native whitelist.
 
-### 4.12 管理台邮件通道配置（`/api/admin/mail/*`，#449）
+### 4.12 Admin console mail-channel configuration (`/api/admin/mail/*`, #449)
 
-> 规格：issue #449（管理台切片；决策者 2026-11-04/05：**SMTP 参数存 DB**，不进 env）。
-> 实现：`portal/src/mail-settings.js`（校验 + 单条 upsert）、`portal/src/mail-provider.js`（读侧：60s 缓存 + 急停硬闸）、
-> `portal/src/http.js`（分派 / 缓存失效 / 审计）。表结构见 `docs/data/model.md` §1.31（迁移 0026）。
-> 三个端点全部过 `requireAdmin`：非 admin ⇒ `403 forbidden`，未登录 ⇒ `401 unauthorized`。
-> **这张表是登录第二因素「邮箱验证码」（§2.3a/§2.3b）的唯一真相**：管理台配好 `transport='smtp'` 且 `MAIL_TRANSPORT` 未设成 `disabled`，邮件通道才生效。
+> Spec: issue #449 (the admin-console slice; decision-maker 2026-11-04/05: **SMTP parameters are stored in the DB**, not in env).
+> Implementation: `portal/src/mail-settings.js` (validation + a single-row upsert), `portal/src/mail-provider.js` (read side: a 60s cache + an emergency-stop hard gate),
+> `portal/src/http.js` (dispatch / cache invalidation / audit). The table layout is in `docs/data/model.md` \xc2\xa71.31 (migration 0026).
+> All three endpoints go through `requireAdmin`: non-admin ⇒ `403 forbidden`, not logged in ⇒ `401 unauthorized`.
+> **This table is the single source of truth for the login second factor "email verification code" (§2.3a/§2.3b)**: the mail channel only takes effect once the admin console has `transport='smtp'` and `MAIL_TRANSPORT` is not set to `disabled`.
 
-#### 4.12-1 配置 DTO（GET 与 PUT 同一个形状）
+#### 4.12-1 The configuration DTO (GET and PUT share one shape)
 
 ```json
 {
@@ -3076,25 +3076,25 @@ Purpose: look at the real demand surface before deciding whether some format des
   },
   "hasPassword": true,
   "updatedAt": "2026-11-05T08:12:31.004Z",
-  "updatedBy": "3f2c…（admin 的 users.id，uuid）"
+  "updatedBy": "3f2c… (the users.id of the admin, uuid)"
 }
 ```
 
-| 字段 | 类型 | 说明 |
+| Field | Type | Notes |
 |---|---|---|
-| `transport` | `'disabled'` \| `'smtp'` | 唯一决定「发不发信」的应用层开关（`disabled` = 不发） |
-| `smtp.host` / `smtp.from` | string | relay 地址与发件人；`transport='smtp'` 时两者都必填 |
-| `smtp.port` | int 1–65535 | 缺省 `587` |
-| `smtp.secure` | boolean | `true` = implicit TLS（465 形态），`false` = STARTTLS；缺省 `true` |
-| `smtp.user` | string | **可空**（内网 relay 常按来源 IP 放行、不需要认证） |
-| `smtp.timeouts.*` | 正整数（ms，≤ 600000） | 缺省 `10000 / 10000 / 20000`，直接映射 nodemailer 三档超时 |
-| `hasPassword` | boolean | **只有布尔**：`smtp_password` 是非空字符串时为 `true`。**任何响应都不返回口令明文** |
-| `updatedAt` | string\|null | 最后修改时刻（无行时 `null`） |
-| `updatedBy` | string\|null | 最后修改的 admin `users.id`（无行时 `null`；不建 FK，删用户不拦配置行） |
+| `transport` | `'disabled'` \| `'smtp'` | the application-layer switch that alone decides whether mail goes out (`disabled` = do not send) |
+| `smtp.host` / `smtp.from` | string | the relay address and the sender; both are required when `transport='smtp'` |
+| `smtp.port` | int 1–65535 | defaults to `587` |
+| `smtp.secure` | boolean | `true` = implicit TLS (the 465 shape), `false` = STARTTLS; defaults to `true` |
+| `smtp.user` | string | **may be empty** (an intranet relay commonly admits traffic by source IP and needs no authentication) |
+| `smtp.timeouts.*` | positive integer (ms, ≤ 600000) | defaults to `10000 / 10000 / 20000`, mapped straight onto nodemailer's three timeout tiers |
+| `hasPassword` | boolean | **only a boolean**: `true` when `smtp_password` is a non-empty string. **No response ever returns the password in plaintext** |
+| `updatedAt` | string\|null | the moment it last changed (`null` when there is no row) |
+| `updatedBy` | string\|null | the `users.id` of the admin who last changed it (`null` when there is no row; no FK is created, so deleting a user does not block the config row) |
 
 #### 4.12-2 `GET /api/admin/mail/settings`
 
-无请求参数。**无 `mail_settings` 行时回 `200` + 默认 DTO，不是 404**——「未配置」是正常态（本单上线时的默认形态）：
+No request parameters. **When there is no `mail_settings` row it answers `200` + the default DTO, not 404** — "not configured" is a normal state (the default shape at the release of this issue):
 
 ```json
 {
@@ -3107,7 +3107,7 @@ Purpose: look at the real demand surface before deciding whether some format des
 }
 ```
 
-本端点**不写审计**（纯读、每次进管理页都会调）。
+This endpoint **writes no audit record** (a pure read, called on every entry to the admin page).
 
 #### 4.12-3 `PUT /api/admin/mail/settings`
 
