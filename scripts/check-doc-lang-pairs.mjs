@@ -45,6 +45,8 @@ const PAIR_WHITELIST = [
   'docs/api/portal.md',
   'docs/design/mcp-integration.md',
   'docs/design/coach.md',
+  'docs/design/event-platform/01-decision-and-feasibility.md',
+  'docs/design/event-platform/02-event-model-and-verdict.md',
 ];
 
 /** `X.md` → 同目录的 `X.zh.md` */

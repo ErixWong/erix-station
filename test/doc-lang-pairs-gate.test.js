@@ -39,6 +39,8 @@ const WHITELIST = [
   'docs/api/portal.md',
   'docs/design/mcp-integration.md',
   'docs/design/coach.md',
+  'docs/design/event-platform/01-decision-and-feasibility.md',
+  'docs/design/event-platform/02-event-model-and-verdict.md',
 ];
 
 function runRepo() {
@@ -158,6 +160,16 @@ const GREEN_FILES = {
   'docs/design/mcp-integration.zh.md':
     '# 中文\n\n> **语言：** [English](mcp-integration.md) · 简体中文\n\n正文。\n',
   // docs(261213-03)：docs/design/coach.md 语言对——夹具跟着白名单走。
+  // docs(261213-04)：docs/design/event-platform/01-decision-and-feasibility.md 语言对——夹具跟着白名单走。
+  'docs/design/event-platform/01-decision-and-feasibility.md':
+    '# English\n\n> **Language:** English · [简体中文](01-decision-and-feasibility.zh.md)\n\nBody.\n',
+  'docs/design/event-platform/01-decision-and-feasibility.zh.md':
+    '# 中文\n\n> **语言：** [English](01-decision-and-feasibility.md) · 简体中文\n\n正文。\n',
+  // docs(261213-04)：docs/design/event-platform/02-event-model-and-verdict.md 语言对——夹具跟着白名单走。
+  'docs/design/event-platform/02-event-model-and-verdict.md':
+    '# English\n\n> **Language:** English · [简体中文](02-event-model-and-verdict.zh.md)\n\nBody.\n',
+  'docs/design/event-platform/02-event-model-and-verdict.zh.md':
+    '# 中文\n\n> **语言：** [English](02-event-model-and-verdict.md) · 简体中文\n\n正文。\n',
   'docs/design/coach.md':
     '# English\n\n> **Language:** English · [简体中文](coach.zh.md)\n\nBody.\n',
   'docs/design/coach.zh.md':
