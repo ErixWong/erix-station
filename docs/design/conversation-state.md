@@ -1,5 +1,7 @@
 # 会话状态模型：三层生命周期与 session-scoped transcript（issue #77）
 
+> **Language:** English · [简体中文](conversation-state.zh.md)
+
 > 状态：**已实施**（2026-11-10 复核：`chat_sessions` + `transcript_rounds` 在生产库、`appendUserTurn` 在写侧、P1 的 `archiveRunData`/`sweepRunDataDir` 在 `runner/lib/run-data.js`）。**逐阶段状态看 §5 那张表**——那里是唯一真相（P2 已实施、P3 的 PR①②a②b③ 已完成、仅剩 ②c 残留数据收敛）。
 > 依据：`design/principles.md`（不变式 3「DB 是状态真相」、D8「隔离单元 = **项目目录（cwd）**」，原案 worktree 已随 D8 修订作废 ⇒ [`fde-platform.md`](fde-platform.md) 附录 A.1）、
 > `design/runner-integration.md`（erix-agent `runToolLoop`/`TranscriptStore` 锚点）、
