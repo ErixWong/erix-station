@@ -2182,18 +2182,18 @@ Stop the current run. `AbortController` cannot cross processes (spec §10.3) —
 
 | Current state | Result | Why |
 |---|---|---|
-| `queued` (never picked up by a worker) | **goes straight to a terminal state** `finished`, `termination = {"reason":"aborted","detail":"cancelled_before_start"}`, writes `ended_at`, and is **detached from `run_queue` in the same transaction** (queue → `cancelled` + clears `claim_token/owner_container_id/lease_until/claimed_at`, same rules as §9.11 release / reaper A2) | no executor is going to report this run's terminal state: `cancelling` is excluded by the claim SQL (§9.3/A2), terminal states can only be written by a worker via U2, and the row is not in the reaper candidate set either (`q.status='claimed'` and the lease expired) —— the old implementation also wrote `cancelling` here, which left that run stuck forever with the session's `active_run_id` always non-empty ⇒ the UI stayed `运行中` forever + new messages always 409 `run_in_progress`. `运行中` is a program-emitted UI string — gloss: "running" — `runStatus.running` at portal/frontend/src/i18n/locales/zh-CN.ts:596, session-list variant at portal/frontend/src/i18n/locales/zh-CN.ts:1089 |
+| `queued` (never picked up by a worker) | **goes straight to a terminal state** `finished`, `termination = {"reason":"aborted","detail":"cancelled_before_start"}`, writes `ended_at`, and is **detached from `run_queue` in the same transaction** (queue → `cancelled` + clears `claim_token/owner_container_id/lease_until/claimed_at`, same rules as §9.11 release / reaper A2) | no executor is going to report this run's terminal state: `cancelling` is excluded by the claim SQL (§9.3/A2), terminal states can only be written by a worker via U2, and the row is not in the reaper candidate set either (`q.status='claimed'` and the lease expired) —— the old implementation also wrote `cancelling` here, which left that run stuck forever with the session's `active_run_id` always non-empty ⇒ the UI stayed `运行中` forever + new messages always 409 `run_in_progress`. The string `运行中` is a program-emitted UI label — gloss: "running" — portal/frontend/src/i18n/locales/zh-CN.ts:596, session-list variant portal/frontend/src/i18n/locales/zh-CN.ts:1089 |
 | `running` | → `cancelling` (**does not wait for the terminal state**) | already executed, waiting for the worker to report the terminal state: after the worker aborts it converges via U2 to `finished` (`termination.reason='aborted'`) or `failed` |
 
-请求体：无。**`Content-Type` 也不再强制**（issue #236 第 2 条）：无 body 且未带该头 ⇒ 直接按空体处理；
-带 body 时仍必须是 `application/json`（逐格口径见 §1.5）。⚠ 前端仍发 `body:'{}'`（带 json 头），
-这里放宽的是**手工客户端**那一侧：`curl -X POST .../stop` 不再 400。
+Request body: none. **`Content-Type` is no longer enforced either** (issue #236 item 2): no body and the header absent ⇒ treated as an empty body;
+with a body it must still be `application/json` (per-cell rules in §1.5). ⚠ The frontend still sends `body:'{}'` (with a json header),
+what is relaxed here is the **manual client** side: `curl -X POST .../stop` no longer returns 400.
 
-响应 `200`（`run.status` = 本次写入的真实状态，不再是写死的 `cancelling`）：
+Response `200` (`run.status` = the real state written by this call, no longer a hardcoded `cancelling`):
 
 ```json
-{ "run": { "id": "9d3b2f1e-...", "status": "finished" } }   // queued 分支
-{ "run": { "id": "9d3b2f1e-...", "status": "cancelling" } } // running 分支
+{ "run": { "id": "9d3b2f1e-...", "status": "finished" } }   // queued branch
+{ "run": { "id": "9d3b2f1e-...", "status": "cancelling" } } // running branch
 ```
 
 最终终止结果通过 SSE 的 `run_end` 事件（`termination: { "reason": "aborted" }`，依据：erix-agent v0.3.5 `src/loop.js:712`）与 run 状态收敛体现；前端调本端点后应继续听 SSE，不要轮询。**两条路径的 SSE 差别**：`running` 分支的 `run_end` 由 worker 的 U2 终态合成；`queued` 分支无 worker 参与，portal 已把行写终态（本端点不合成 `run_end` 事件行）——前端的「运行中」靠重取会话详情的 `active_run_id` 摘除。
