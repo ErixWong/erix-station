@@ -1589,3 +1589,66 @@ test('#247⑧ admin 没有 FDE ⇒ 201 空列表（同 GET /api/me/ports 口径�
 // mixed content 直接拦掉，顶层导航也掉进「不安全」页。而两个入口共用一个 `PUBLIC_BASE_URL`，
 // 所以只能按请求推导。
 // ---------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------
+// 防漂移（docs(261213-01) M-14）：§2.8 已英文化 ⇒ 本节原语改钉英文，中文原句另钉镜像。
+// 本节是预览授权的另一半：ticket 的一次性消费语义、预览 cookie 的属性与会话性（#997）、
+// 「只撤 active、`used` 是历史事实」的 #252 口径——任何一条被改写或软化都必须在这里变红。
+// ---------------------------------------------------------------------------
+
+test('§2.8 英文原语：一次性 ticket 的消费语义 + 预览 cookie 的 #997 会话性 + #252 只撤 active', () => {
+  const doc = fs.readFileSync(new URL('../../docs/api/portal.md', import.meta.url), 'utf8');
+  const start = doc.indexOf('### 2.8 ');
+  assert.ok(start > 0, '§2.8 必须还在 portal.md 里');
+  const sec = doc.slice(start, doc.indexOf('### 2.9 ', start));
+  // 端点面：签发小节抬头 + ticket 是一次性的 + TTL 的数与「待确认」的标记
+  assert.match(sec, /#### Issuance \(`POST \/api\/ports\/:id\/preview-ticket`\)/);
+  assert.ok(sec.includes('a one-time, short-TTL opaque token; usable exactly once, and only via `?preview_ticket=`'),
+    'ticket 的一次性定性必须留在英文原语里');
+  assert.ok(sec.includes('**60s ⚠️ awaiting the decision-maker\'s confirmation**'), 'TTL 的数与待确认标记不得被改掉');
+  // 消费语义：同事务消费 + 安全重放 + 只有派生 session 已失效才 403
+  assert.ok(sec.includes('One-time (crash-safe)'), 'crash-safe 的一次性标题不得丢');
+  assert.ok(sec.includes('**the same ticket replays safely**'), '重放判定（安全重放）不得被反转');
+  assert.ok(sec.includes('`403 preview_ticket_used`'), '重放终态的码不得被换');
+  // 撤销表现：active→revoked 即失效 + 登出血缘是必选 + used/expired/revoked 一律不动
+  assert.ok(sec.includes('`state=\'active\' → \'revoked\'`'), '撤销的状态迁移必须逐字');
+  assert.ok(sec.includes('the unused tickets issued by this session are revoked along the `login_session_id` lineage (#429, mandatory not optional, see §2.4)'),
+    '登出按血缘撤销 = 必选（#429），不得软化成可选');
+  assert.ok(sec.includes('`used`/`expired`/`revoked` are **never touched**'), '与释放联动时不得动非 active');
+  assert.ok(sec.includes('**The ticket plaintext is not stored**'), '只存哈希的定性不得丢');
+  // 一 host 一票：跨 host 不通用
+  assert.ok(sec.includes('**Each preview host issues its own ticket**'), '逐 host 签票的口径不得丢');
+  assert.ok(sec.includes('**will not** let `…-p-22001.…` pass credential-free'), 'host-only 的「不会免凭证通过」不得被弱化');
+  // 预览 cookie：属性名逐字 + 无 Max-Age/Expires（#997）+ 闲置而非绝对上限
+  assert.ok(sec.includes('`Secure`/`HttpOnly`/`SameSite=Lax`/`Path=/`, **no `Domain` set (host-only on the current preview host)**'),
+    'cookie 属性名与 host-only 必须逐字');
+  assert.ok(sec.includes('**no `Max-Age`/`Expires`** (a session cookie, #997'), '#997：会话 cookie 的定性不得丢');
+  assert.ok(sec.includes('the semantics are **idle**'), '闲置上限不得被写成绝对寿命');
+  assert.ok(sec.includes('| Absolute ceiling | **none**'), '绝对上限=没有（#998 的取舍）不得被改');
+  assert.ok(sec.includes('**neither the preview cookie nor the portal session cookie ever reaches the preview upstream**'),
+    '两枚 cookie 绝不到达上游不得被弱化');
+  // #252：只撤 active、`used` 是历史事实、撤 0 行也算成功
+  assert.ok(sec.includes('#### Revoke-grant terms (`state → revoked`, issue #252)'), '撤 grant 口径小节抬头必须带 issue 号');
+  assert.ok(sec.includes('-- only revoke active'), 'SQL 注释的「只撤 active」不得丢');
+  assert.ok(sec.includes('**only `state=\'active\'`**'), '被撤状态集合必须只有 active');
+  assert.ok(sec.includes('a consumed ticket is **a historical fact**'), '`used` 是历史事实不得被篡改');
+  assert.ok(sec.includes('revoking **0 rows also counts as success**'), '幂等（撤 0 行也算成功）不得丢');
+});
+
+test('§2.8 中文镜像原语（portal.zh.md）：被换下的中文原句必须仍在镜像侧', () => {
+  const zh = fs.readFileSync(new URL('../../docs/api/portal.zh.md', import.meta.url), 'utf8');
+  const start = zh.indexOf('### 2.8 ');
+  assert.ok(start > 0, '§2.8 必须还在 portal.zh.md 里');
+  const sec = zh.slice(start, zh.indexOf('### 2.9 ', start));
+  assert.ok(sec.includes('#### 签发（`POST /api/ports/:id/preview-ticket`）'), '镜像的签发抬头仍是中文');
+  assert.ok(sec.includes('一次性、短 TTL 的不透明 token；只可经 `?preview_ticket=` 使用一次'), '镜像的一次性原句仍在');
+  assert.ok(sec.includes('**60s ⚠️ 待决策者确认**'), '镜像的 TTL 原句仍在');
+  assert.ok(sec.includes('同一 ticket 安全重放'), '镜像的重放原句仍在');
+  assert.ok(sec.includes('不设 `Domain`（host-only 于当前预览 host）'), '镜像的 host-only 原句仍在');
+  assert.ok(sec.includes('**不带 `Max-Age`/`Expires`**'), '镜像的会话 cookie 原句仍在');
+  assert.ok(sec.includes('语义是**闲置**满 TTL 才失效'), '镜像的闲置原句仍在');
+  assert.ok(sec.includes('| 绝对上限 | **没有**'), '镜像的绝对上限原句仍在');
+  assert.ok(sec.includes('每条预览 host 各自签票'), '镜像的逐 host 签票原句仍在');
+  assert.ok(sec.includes('#### 撤 grant 的口径（`state → revoked`，issue #252）'), '镜像的撤 grant 口径抬头仍在');
+  assert.ok(sec.includes('-- 只撤 active'), '镜像 SQL 注释的只撤 active 仍在');
+});

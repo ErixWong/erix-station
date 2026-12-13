@@ -42,6 +42,7 @@ const PAIR_WHITELIST = [
   'docs/assets/admin-console/README.md',
   'docs/design/event-platform/README.md',
   'deploy/migrations/README.md',
+  'docs/api/portal.md',
   'docs/design/mcp-integration.md',
   'docs/design/coach.md',
   'docs/design/event-platform/04-scenarios.md',
@@ -51,6 +52,9 @@ const PAIR_WHITELIST = [
   'docs/design/event-platform/08-watch-and-review.md',
   'docs/design/event-platform/09-observability.md',
   'docs/design/event-platform/10-implementation-contract.md',
+  'docs/design/event-platform/01-decision-and-feasibility.md',
+  'docs/design/event-platform/02-event-model-and-verdict.md',
+  'docs/design/event-platform/03-macro-model-and-catalog.md',
 ];
 
 /** `X.md` → 同目录的 `X.zh.md` */
