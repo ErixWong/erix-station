@@ -580,44 +580,44 @@ Otherwise the user sees `整改`, the zh verdict label at zh-CN.ts:2367, and doe
 
 ---
 
-## 15. 成本：逐条真实，汇总只给估算
+## 15. Cost: per entry real, the aggregate only an estimate
 
-「后台跑」的反面是「账单在你不知道的时候涨」。但**逐条与汇总是两种精度**，不能混：
+The flip side of "running in the background" is "the bill grows while you are not looking". But **per entry and aggregate are two different precisions**; they must not be mixed:
 
-| 层 | 显示什么 | 精度 |
+| Layer | what it shows | precision |
 |---|---|---|
-| 每条记录 | `↑82k ↓3.1k · 4m12s` | **实测**（`runs.usage`） |
-| 抽屉底部 | `本会话 12 次触发 · ↑1.2M ↓38k` | **实测** |
-| 抽屉底部（折叠） | `≈ ¥x.xx（估算）` | **估算**，默认收起 |
+| each record | `↑82k ↓3.1k · 4m12s` | **measured** (`runs.usage`) |
+| bottom of the drawer | `12 triggers in this session · ↑1.2M ↓38k` | **measured** |
+| bottom of the drawer (collapsed) | `≈ ¥x.xx (estimated)` | **estimated**, collapsed by default |
 
-⚠ **三条不能越过的线**（初稿写了「≈ ¥x.xx」常驻，是过度设计）：
+⚠ **Three lines that must not be crossed** (the first draft kept "≈ ¥x.xx" permanently visible, which was over-design):
 
-1. **没有确认的单价就不显示金额** —— 单价来自 LiteLLM 的定价配置，可能没填（[#164] 那类「未设定价」）。
-   没填就只给 token，不给钱。
-2. **汇总范围必须先声明**（按会话 / 按模板 / 按人），否则同一个数字有两种读法。
-   范围未定 ⇒ 只显示「本会话」。
-3. **估算必须带「≈」和「估算」两个字**，且**默认折叠** —— 常驻金额会变成账单警报，
-   而它本身并不精确。
+1. **no confirmed unit price, no money shown** —— the unit price comes from LiteLLM's pricing configuration and may be unset (the "price not set" kind of [#164]).
+   If it is unset, give tokens only, never money.
+2. **the aggregation scope must be declared first** (per session / per template / per person), otherwise the same number has two readings.
+   Scope undecided ⇒ show only "this session".
+3. **an estimate must carry both the "≈" and the word "estimate"**, and **be collapsed by default** —— a permanently visible amount turns into a billing alarm,
+   while it is not precise in the first place.
 
-⚠ 用量缺失写「未知」，**不补 0**（同 §12 附注行口径）。
+⚠ Missing usage is written as "unknown", **never padded with 0** (same rule as the annotation row in §12).
 
-这条是 [10](05-first-macros.md) §7「月成本必须可见」的落地形态：
-**可见 ≠ 精确**。先保证能看到量级，再谈钱。
+This is the concrete form of [10](05-first-macros.md) §7 "the monthly cost must be visible":
+**visible ≠ precise**. First make sure the order of magnitude can be seen, then talk about money.
 
 ---
 
-## 16. 刷新策略
+## 16. Refresh strategy
 
-| 时机 | 动作 |
+| Moment | action |
 |---|---|
-| 打开抽屉 | 拉一次 |
-| 有**未完成**的记录（`finished_at IS NULL`） | 每 2s 轮询 |
-| 全部完成 | **停轮询** |
-| 消息流收到 `run_end` | 拉一次（新记录可能刚生成） |
-| 手动 ↻ | 拉一次 |
+| the drawer opens | fetch once |
+| there is an **unfinished** record (`finished_at IS NULL`) | poll every 2s |
+| everything finished | **stop polling** |
+| the message stream receives `run_end` | fetch once (a new record may have just been created) |
+| manual ↻ | fetch once |
 
-同 `#8.103` 的 delegate 抽屉形状：单飞、可见性门控、终态即停。
-**不做常驻轮询** —— 面板关着的时候一个请求都不该发。
+The same delegate-drawer shape as `#8.103`: single flight, visibility gating, stop at the terminal state.
+**No permanent polling** —— while the panel is closed it should not send a single request.
 
 ---
 
