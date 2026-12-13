@@ -2710,7 +2710,7 @@ Paginated list, returning only the approval items of the caller's own runs. Resp
 
 #### `POST /api/approvals/:id`
 
-Request: `{ "decision": "approve", "note": "可选备注" }` (`decision`: `approve` \| `deny`).
+Request: `{ "decision": "approve", "note": "optional note" }` (`decision`: `approve` \| `deny`).
 Response `200`: the updated Approval; once the runner polls the decision it continues/terminates that tool call.
 Errors: `404 not_found`; `409 already_decided` (already `approved`/`denied`); `409 approval_expired` (the approval has timed out to `expired`, a late decision is rejected, §9.10).
 
