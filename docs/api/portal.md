@@ -2046,28 +2046,28 @@ so "round A uses `x` and gets A, round B uses `x` and gets B" is a legal shape. 
 4. every same-id result has already been consumed by other calls ⇒ still reuse that one nearest row (a replay row has only that single result to hang; not hanging it degrades into a missing key);
 5. not one at all ⇒ back to the "no pairing, no fabrication" rule above.
 
-**每个结果块最多被一个调用消费**（按块引用记）：同 id 的两条调用各自拿自己那份「返回了什么」，不共用同一条结果。
+**Each result block is consumed by at most one call** (tracked by block reference): two calls sharing an id each take their own "what was returned", they never share one result.
 
-位置是账本真实先后（`seq` 按「记录 → 消息 → 块」单调发号，记录顺序就是 SQL 的 `ORDER BY round ASC, append_seq ASC`）。
-⚠ **不是「取第一条」**：那只是把错的方向反过来（round B 会显示 A）——正确性来自**位置**而不是插入顺序。
-同 id 出现多份时**可观测**：`rebuildFoldedRange` 走 `log.warn` 打一条（条数 + 一个示例 id），
-**零新事件类型、零 DDL、零响应字段**（响应形状是契约，本端点不为此加键）。
+Position is the ledger's real order (`seq` is issued monotonically over "record → message → block", and record order is exactly the SQL's `ORDER BY round ASC, append_seq ASC`).
+⚠ **not "take the first one"**: that only reverses the wrong direction (round B would display A) —— correctness comes from **position**, not from insertion order.
+When the same id appears in several copies it stays **observable**: `rebuildFoldedRange` emits one `log.warn` line (the count + one example id),
+**zero new event types, zero DDL, zero response fields** (the response shape is a contract; this endpoint adds no key for this).
 
-**响应体积的上界是「每条预览」，不是「每次响应」**（PR #541 LOW #2，只登记算术，本单不做响应级封顶）：
-上游 `truncated()` 的预览上界是 `MAX_RESULT_PREVIEW = 400` **UTF-16 代码单元** + 一个省略号 = 401
-（**订正**：本段先前写的是「码点」，错的——`truncated()` 用 `text.length` 判长、`text.slice(0, maxChars)` 截断，
-单位是**代码单元**；`projection.js:31` 定义三个上界 120 / 400 / 1200 走同一个 `truncated()`），而那是**单条**
-`resultPreview` 的尺。本端点只封顶**行数**（`FOLDED_REBUILD_MAX_ROWS = 2000`）而**不封顶每行的块数**，
-所以最坏算术是：`2000 行 × 每行 1 个结果块 × 401 个代码单元 ≈ 802,000 个 UTF-16 代码单元 ≈ 0.8 MB` 普通文本
-（**JSON 转义前**；一个结果的 `content` 是数组时每个带 `text` 的子块都会拼进同一句预览，所以「每行块数」
-真的是唯一没被封顶的那一项）。前端要画加载态/上限提示请按这条算，不要把 400 当成整个响应的上限。
+**The ceiling on response size is "per preview", not "per response"** (PR #541 LOW #2, only the arithmetic is registered; this ticket adds no response-level cap):
+upstream `truncated()`'s preview ceiling is `MAX_RESULT_PREVIEW = 400` **UTF-16 code units** + one ellipsis = 401
+(**correction**: this paragraph earlier said "code points", which was wrong —— `truncated()` measures length with `text.length` and cuts with `text.slice(0, maxChars)`,
+the unit is **code units**; `projection.js:31` defines the three ceilings 120 / 400 / 1200 and all of them go through the same `truncated()`), and that is the ruler for a **single**
+`resultPreview`. This endpoint caps only the **row count** (`FOLDED_REBUILD_MAX_ROWS = 2000`) and **does not cap the number of blocks per row**,
+so the worst-case arithmetic is: `2000 rows × 1 result block per row × 401 code units ≈ 802,000 UTF-16 code units ≈ 0.8 MB` of plain text
+(**before JSON escaping**; when one result's `content` is an array, every sub-block carrying a `text` is concatenated into that one preview sentence, so "blocks per row"
+really is the only item left uncapped). When the frontend draws a loading state / a ceiling hint, compute with this line of arithmetic; do not treat 400 as the ceiling of the whole response.
 
-**已接受边界（PR #541 第三方复审后的两条残差 + 一条口径订正；当时那条 PR 均不修、代码零改动）**
+**Accepted boundaries (two residuals + one contract correction after the PR #541 third-party re-review; that PR fixed neither and changed zero lines of code)**
 
-- **边界可以切开代理对**（上游，**erix-agent#854**）。因为单位是代码单元而不是码点，
-  切点落在 emoji 上会留下**孤立高/低代理**。实测（本机等价口径，逐字可跑）：
-  `'a'.repeat(399) + '💥tail'` ⇒ `length=405`（单元）/ `404`（码点），`slice(0, 400)` 后末尾是
-  `"a\ud83d"`，`/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/` 命中 ⇒ **乱码风险是真的**。
+- **The cut may split a surrogate pair** (upstream, **erix-agent#854**). Because the unit is code units rather than code points,
+  a cut landing on an emoji leaves an **orphan high/low surrogate**. Measured on an equivalent local setup, the snippets run verbatim:
+  `'a'.repeat(399) + '💥tail'` ⇒ `length=405` units / `404` code points, and after `slice(0, 400)` the tail is
+  `"a\ud83d"`, and `/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/` matches ⇒ **the mojibake risk is real**.
   宿主**不在 portal 侧二次修复**（那是把引擎的口径复制一份，必然漂）；**量级结论不变**，变的只是边界形状。
 - **`provider id` 被复用时预览会张冠李戴**（本仓，**issue #562**）：只看 `tool_use_id` + 位置的配对
   在位置序 `call(OLD) < call(NEW) < res(NEW) < res(OLD)` 下会让两个调用的 `resultPreview` **都是新调用那份**，
