@@ -1922,31 +1922,31 @@ replay (it would close the stop button / drive the terminal-state state machine,
    ORDER BY seq DESC LIMIT $4                                 -- $4 = limit + 1 (one extra probe row)
   ```
 
-  每次响应**至多一条**；非空页的窗口被 `[pageLow, before)` 夹住，空页是 `[0, before)` 那一段。
-  **准确的算术（二次审计 LOW-1 + 一次性真库自证，别再被读成「扫过的行数 = 1」）**：
-  - 未缓存时一次 history 响应最坏 **6 条查询** = handler 5 条（① 会话归属 `chat_sessions`、② 主窗口
-    `run_events`、③ 本条候选发现、④ `runs` 批量投影、⑤ `partial_output` 的正文投影）+ 会话鉴权 1 条。
-    #514 之前是 5 条，本单**多出的就是 ③ 这一条**；③ 的候选 id 并进 ④（不为它另打一条 `runs`）。
-  - `LIMIT` 封的是**返回条数**，不是**排序 / 过滤前的行数**。③ 在执行计划里有**两条访问路径**，
-    planner 按统计选（现查读数见下），两条都带残余过滤 `type = 'run_end'`：
-    | 路径 | 什么时候被选中 | 扫的量 |
+  **at most one** per response; the window of a non-empty page is clamped by `[pageLow, before)`, an empty page is the segment `[0, before)`.
+  **the exact arithmetic (second audit LOW-1 + a one-off run against a real database as self-evidence, so it is not misread as "rows scanned = 1")**:
+  - without caching, one history response costs at worst **6 queries** = 5 from the handler (① session ownership `chat_sessions`, ② the main window
+    `run_events`, ③ this candidate-discovery query, ④ the batched `runs` projection, ⑤ the body projection of `partial_output`) + 1 for session authentication.
+    before #514 it was 5 queries, and **the extra one this ticket adds is exactly ③**; ③'s candidate ids are folded into ④ (no separate `runs` query for them).
+  - what `LIMIT` caps is the **number of rows returned**, not the **rows before sorting / filtering**. In the plan, ③ has **two access paths**,
+    the planner chooses by statistics (the measured readings are below); both carry the residual filter `type = 'run_end'`:
+    | Path | When it gets picked | What it scans |
     |---|---|---|
-    | `run_events_session_id_seq_key`（`UNIQUE (session_id, seq)`）**反向扫** | `run_end` 相对 `limit` 较密、或页窗口很窄 | 本页窗口内的**事件行数**（取满 `LIMIT` 即停 ⇒ 扫描量 ≥ 返回条数） |
-    | `run_events_run_end_key`（部分唯一 `WHERE type='run_end'`）+ **Top-N 排序** | `run_end` 稀疏（部分索引命中面远小于会话总行数） | 全库/该会话的 **`run_end` 行数**（与主窗口的 seq 窗口**无关**），随后 `Sort Method: top-N heapsort` 取前 `limit + 1` |
-  - ⇒ 两侧各说对一半：**既有文档**那句「走 `UNIQUE (session_id, seq)` 倒序扫」只是其中一条路；审计
-    LOW-1 那句「`run_events_run_end_key` 在 `run_id` 上帮不上这条查询」也只是另一条——**它在稀疏时
-    恰恰是 planner 选中的那条**（它同时保证「每 run 至多一行 ⇒ 候选数有界」）。别把任一句当承诺。
-  - **真库读数**（2026-11-16，一次性容器 `postgres:16` / 16.15，形状照 `docs/data/schema.sql:355-372`
-    现建，**不是** dev 库、**不是** migrations 全量 ⇒ 它证明的是「计划长这样、这两条路真的会出现」，
-    不是「dev 库此刻就走这条」）：全库 255,005 行、目标会话 55,005 行、目标会话 `run_end` 4 条时，
+    | `run_events_session_id_seq_key` (`UNIQUE (session_id, seq)`) **scanned backwards** | `run_end` is fairly dense relative to `limit`, or the page window is very narrow | the **event-row count inside this page's window** (it stops once `LIMIT` is filled ⇒ scan volume ≥ rows returned) |
+    | `run_events_run_end_key` (partial unique `WHERE type='run_end'`) + **Top-N sort** | `run_end` is sparse (the partial index covers far fewer rows than the session's total row count) | the **`run_end` row count** of the whole database / of that session (**unrelated** to the main window's seq window), then `Sort Method: top-N heapsort` takes the first `limit + 1` |
+  - ⇒ each side is half right: the **existing doc** sentence "scans backwards over `UNIQUE (session_id, seq)`" is only one of the paths; the audit's
+    LOW-1 sentence "`run_events_run_end_key` on `run_id` cannot help this query" is only the other one —— **when `run_end` is sparse it is
+    exactly the path the planner picks** (it simultaneously guarantees "at most one row per run ⇒ the candidate count is bounded"). Treat neither sentence as a promise.
+  - **real-database readings** (2026-11-16, a one-off container `postgres:16` / 16.15, built from the shape at `docs/data/schema.sql:355-372`
+    **not** the dev database and **not** the full set of migrations ⇒ what it proves is "the plan looks like this and both paths really occur",
+    not "the dev database takes this path right now"): 255,005 rows in the whole database, 55,005 rows in the target session, 4 `run_end` rows in that session,
     `… AND seq >= 0 ORDER BY seq DESC LIMIT 3` ⇒ `Bitmap Index Scan on run_events_run_end_key`
-    + `top-N`（`Execution Time: 0.03 ms`）；把该会话 `run_end` 灌到 5,004 条、`LIMIT 501` ⇒
-    `Sort Method: top-N heapsort Memory: 95kB`、`rows=5004 → 501`、`Execution Time: 2.6 ms`；
-    同一时刻再跑 `LIMIT 3` ⇒ 计划**改走** `Index Scan Backward using run_events_session_id_seq_key`
-    + `Filter: (type = 'run_end')`。**结论与代码无关、只与文档有关**：这条查询的成本上界是
-    「该会话的 `run_end` 行数」或「页窗口内的事件行数」取较小者，两者都不受 `LIMIT` 约束。
-  - 把 ③ 并进 ② 的 `UNION ALL` 一条路（省掉这一条、并顺手消掉下面残余 ②）需要 fake 能解析 UNION，
-    本单不做，登记为后续单。
+    + `top-N` (`Execution Time: 0.03 ms`); after filling that session with 5,004 `run_end` rows and using `LIMIT 501` ⇒
+    `Sort Method: top-N heapsort Memory: 95kB`, `rows=5004 → 501`, `Execution Time: 2.6 ms`;
+    running `LIMIT 3` at the same moment ⇒ the plan **switches to** `Index Scan Backward using run_events_session_id_seq_key`
+    + `Filter: (type = 'run_end')`. **The conclusion is about the doc, not about the code**: the cost upper bound of this query is
+    the smaller of "the `run_end` row count of that session" and "the event-row count inside the page window", and neither is bounded by `LIMIT`.
+  - folding ③ into ② as a single `UNION ALL` path (dropping this query and, in passing, eliminating residual ② below) needs a fake that can parse UNION;
+    this ticket does not do it, and it is registered as a follow-up ticket.
 - **尾巴页（游标之下零白名单行）的窗口与重叠**（#514 返修，二次审计第 3 条）：那种页的候选发现窗口是
   **`[0, before)`**——不是某个「有界尾巴」。于是两次独立请求（`before` 分别取两个不同的值）在同一段尾巴上
   **重叠是游标分页的本性**，本单不消除它；消除重复渲染的是**游标 + 前端幂等键**：
