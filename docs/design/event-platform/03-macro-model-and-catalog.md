@@ -343,234 +343,234 @@ Every cell must answer "does it exist today", otherwise it is design out of thin
 
 Sharper than both "is there a state" and "can the platform fix it itself". Run everything through it:
 
-| # | 事件 | 事实对象 | `state` 枚举（封闭） | 幂等键 | 现在有吗 | 不知道会做错什么 |
+| # | Event | Fact object | `state` enum (closed) | Idempotency key | Is it there now | Wrong decisions if unaware |
 |---|---|---|---|---|---|---|
-| E1 | **run 终态 + 静默** | `run:<id>` | 边沿：`completed` / `failed` / `capped` / `aborted` / `persistence_failed` / `guard_unverified`；状态：`silent`（阈值是宏模板参数，不是 state，§14.8） | `run:<id>`+state | **已有** | 以为还在跑、或以为成了、或以为它还活着 |
-| E2 | **收工灯** | `dir:<path>` | `uncommitted` / `unpushed` / `never_fetched` / `no_remote` / `no_commits` / `synced` / `grey` | `dir:<path>`+state | **已有** | 以为收工了，其实没提交/没推 |
-| E3 | **端口对账** | `port:<n>` | `assigned_not_listening` / `listening_not_assigned` / `duplicate_in_dir` / `stale` | `port:<n>@<pid>` | **已有**（两张表合成，§14.3） | 以为预览能用，实际打不开 |
-| E4 | **服务证书** | `service:tls` | `expiring_30d` / `expiring_7d` / `expiring_1d` / `not_yet_valid` / `host_not_covered` / `chain_incomplete`（+ `expired` 仅作客观表示，见 §14.4） | `service:tls`+state | **已有**（§14.4） | 见 §14.4 的静默度表 |
-| E5 | **时钟** | `clock:<date>` | `tick`（状态型：今天还没 tick 且已过点） | `clock:<date>` | **需新建**（很小） | 以为检查过了 |
+| E1 | **run terminal state + silence** | `run:<id>` | edge: `completed` / `failed` / `capped` / `aborted` / `persistence_failed` / `guard_unverified`; state: `silent` (the threshold is a macro-template parameter, not a state, §14.8) | `run:<id>`+state | **there** | thinking it is still running, or thinking it succeeded, or thinking it is still alive |
+| E2 | **end-of-work light** | `dir:<path>` | `uncommitted` / `unpushed` / `never_fetched` / `no_remote` / `no_commits` / `synced` / `grey` | `dir:<path>`+state | **there** | thinking work is done when in fact nothing was committed/pushed |
+| E3 | **port reconciliation** | `port:<n>` | `assigned_not_listening` / `listening_not_assigned` / `duplicate_in_dir` / `stale` | `port:<n>@<pid>` | **there** (merged from two tables, §14.3) | thinking the preview works when it actually will not open |
+| E4 | **service certificates** | `service:tls` | `expiring_30d` / `expiring_7d` / `expiring_1d` / `not_yet_valid` / `host_not_covered` / `chain_incomplete` (+ `expired` only as an objective depiction, see §14.4) | `service:tls`+state | **there** (§14.4) | see the silence-degree table in §14.4 |
+| E5 | **clock** | `clock:<date>` | `tick` (state-type: today has not ticked yet and the scheduled time has passed) | `clock:<date>` | **needs building** (very small) | thinking the check already happened |
 
-**五个事件，四个已有。**
+**Five events, four already there.**
 
-⚠ **「事件清单」≠「第一版宏目录」**：前者是「平台能观测什么」（5 个），后者是「第一版配哪些宏」。
-**E4 在清单上，但第一版不配宏**（理由见 §14.4 末）。别把「留在清单上」读成「要做」。
+⚠ **The "event list" ≠ "the v1 macro catalog"**: the former is "what the platform can observe" (5 of them), the latter is "which macros v1 ships".
+**E4 is on the list, but v1 ships no macro for it** (reason at the end of §14.4). Do not read "kept on the list" as "it will be built".
 
-### 14.2 E1 与 E2 的区别（最容易混的一对）
+### 14.2 E1 vs E2 (the easiest pair to confuse)
 
-一句话：**E1 管「对不对」，E2 管「丢没丢」。** 两者正交。
+One sentence: **E1 governs "did it go right", E2 governs "was anything lost".** The two are orthogonal.
 
-| | **E1 run 终态** | **E2 收工灯** |
+| | **E1 run terminal state** | **E2 end-of-work light** |
 |---|---|---|
-| 事实对象 | `run:<id>`（一次执行） | `dir:<path>`（一个目录） |
-| 数据源 | `runs.status` + `termination.reason` | `git status --porcelain -uall` + 读 ref 比 sha |
-| 时间性质 | **边沿**：那一刻发生一次，此后不再变 | **状态**：随时在变（改一个文件就红） |
-| 回答什么 | 这次活**干成了吗**（judge 判过？被停？超轮？） | 这个目录的活**被 git 兜住了吗** |
-| 覆盖谁干的活 | 只覆盖 **agent** 的改动 | 覆盖 **所有人**的改动（含你自己手改的） |
-| 自带时机吗 | ✅ 自己告诉你「结束了」 | ❌ **需要采样时机**（见下） |
+| fact object | `run:<id>` (one execution) | `dir:<path>` (one directory) |
+| data source | `runs.status` + `termination.reason` | `git status --porcelain -uall` + read refs, compare shas |
+| time nature | **edge**: it happens once at that instant and never changes after | **state**: it changes at any time (edit one file and it goes red) |
+| what it answers | was this job **actually done** (judged by the judge? stopped? round cap?) | is this directory's work **backstopped by git** |
+| whose work it covers | covers only the **agent**'s changes | covers **everyone**'s changes (including your own hand edits) |
+| carries its own timing? | ✅ it tells you itself "I ended" | ❌ **needs a sampling moment** (see below) |
 
-**关键：`run` 结束 ≠ 灯变红。** 三种情况都不红：agent 只读没改、agent 改了自己 commit 了、agent 改了你已经推了。
-反过来，**灯红也不说明刚跑过 run**——可能是你昨天手改的文件。
+**Key: `run` ending ≠ the light going red.** None of three situations turn it red: the agent only read without changing; the agent changed things and committed by itself; the agent changed things and you had already pushed.
+Conversely, **a red light does not imply a run just ran** —— it may be files you edited by hand yesterday.
 
-#### 为什么两个都不能砍
+#### Why neither can be cut
 
-| 只留 E1 | 只留 E2 |
+| Keep only E1 | Keep only E2 |
 |---|---|
-| 永远不知道「活有没有被兜住」。**这正是 #359 D9 立项的理由**：真机实测 agent 说「完成了」而文件没提交 | 不知道「这次活干对了没有」。灯绿只说明「没有未提交的改动」——**一个空 commit 也能让灯绿** |
+| never know "whether the work was backstopped". **This is exactly the reason #359 D9 was green-lit**: real-machine measurement showed the agent saying "done" while the file was not committed | never know "whether this job went right". A green light only means "no uncommitted changes" —— **an empty commit can also make the light green** |
 
-#### 最有价值的是**联合**，不是任一个
+#### The most valuable thing is the **combination**, not either one alone
 
 ```
-E1 命中 judge_done（看起来成功） + E2 命中 uncommitted（灯红）
-  ⇒ 「agent 说成了，但活没兜住」
+E1 hits judge_done (looks successful) + E2 hits uncommitted (light red)
+  ⇒ "the agent said done, but the work was not backstopped"
 ```
 
-这是站内真实发生过的失败形状，也是单看任一事件都看不出来的。
+This is a failure shape that really happened on-site, and one that neither event shows on its own.
 
-#### 时机问题（这条决定 E2 怎么用）
+#### The timing problem (this decides how E2 is used)
 
-E1 **自带时机**（run 结束那一刻）。E2 **不自带**——「灯红」在 run 结束后一小时、一天后依然成立，
-它不是「刚才发生了什么」，是「现在是什么状态」。所以 E2 有两种用法：
+E1 **carries its own timing** (the instant the run ends). E2 **does not** —— "the light is red" still holds one hour after the run ended, or a day later;
+it is not "what just happened", it is "what state things are in now". So E2 has two usages:
 
-| 用法 | 时机从哪来 | 适合 |
+| Usage | Where the timing comes from | Suits |
 |---|---|---|
-| **A. 挂在 run 终态之后** | 复用 E1 的时机（run 结束顺手看一眼灯） | 「agent 说完成 → 我核一下有没有真提交」 |
-| **B. 定时检查** | 需要 E5（时钟） | 「每天 18:00 看所有目录」= 真正的**收工提醒** |
+| **A. attach after the run terminal state** | reuse E1's timing (take a look at the light when the run ends) | "the agent says done → I verify whether it really committed" |
+| **B. scheduled check** | needs E5 (clock) | "look at all catalogs every day at 18:00" = the real **end-of-work reminder** |
 
-⚠ 用法 B 意味着 **E2 单独不能成宏**，它得配 E5。这也是为什么 E5（时钟）不是可有可无的第五个——
-**它是所有「状态型事件」的时机来源**。
+⚠ Usage B means **E2 alone cannot form a macro**; it has to pair with E5. This is also why E5 (clock) is not a dispensable fifth one ——
+**it is the timing source for all "state-type events"**.
 
-### 14.3 E3 端口对账 = 两张表合成的一条事件（不是两个）
+### 14.3 E3 port reconciliation = one event merged from two tables (not two)
 
-| 输入 | 回答什么 | 出处 |
+| Input | What it answers | Source |
 |---|---|---|
-| `port_allocations`（号池） | 平台**分配**了哪一段 | `previewpool.js` / #256 端点 |
-| `port_observations`（观测） | 容器里**实际**在听什么 | `port_observations`（#352，45s 新鲜度窗） |
+| `port_allocations` (the port pool) | which range the platform **allocated** | `previewpool.js` / #256 endpoints |
+| `port_observations` (observations) | what is **actually** listening in the container | `port_observations` (#352, 45s freshness window) |
 
-**有价值的是两者的差**，不是任何一张表。`assigned_not_listening` 就是「分给你 22000，你听 3000」
-——这正是 #352 已经算出来的「同一目录同时开在两个端口，多半是两个版本并存」。
+**What is valuable is the difference between the two**, not either table alone. `assigned_not_listening` is exactly "you were handed 22000, but you listen on 3000"
+—— which is the same finding #352 already computes: "the same directory open on two ports at once most likely means two versions coexisting".
 
-⇒ 同一条事件的两个输入，分开列会让人以为要做两个功能。
+⇒ two inputs of the same event; listing them apart makes people think two features are needed.
 
-### 14.4 E4 服务证书：一个对象，**七个 state**，其中四个是静默的
+### 14.4 E4 service certificates: one object, **seven states**, four of which are silent
 
-我一度把证书降级成「一条 cron 就够」，理由是「只有一张、运维自己盯」。
-**那个理由建立在「证书失效是可见的」这个错误前提上。**
+I once demoted certificates to "a cron is enough", reasoning "there is only one, and ops can watch it themselves".
+**That reasoning rested on the false premise that "an expired certificate is visible".**
 
-真实状态面（`tls-cert.js` 的服务端机器码 + `verifyLiveCertificate` 的握手结论 + 前端算的到期分档）：
+The real state surface (`tls-cert.js`'s server-side machine codes + `verifyLiveCertificate`'s handshake verdict + the expiry buckets computed by the frontend):
 
-| state | 判据 | **静默度** | 谁被叫醒 | 能不能做成宏 |
+| state | criterion | **silence degree** | who gets woken | can it be a macro |
 |---|---|---|---|---|
-| `expired` | `notAfter <= now` | **低**（浏览器硬告警，所有人立刻发现） | 管理员 | ✅ 但价值最低 |
-| `expiring_1d/7d/30d` | 剩 1–29 天，**分三档** | **高**（还有 29 天，没人看） | 管理员 | ✅ **提前量才有意义**——过期后补签发要等时间 |
-| `not_yet_valid` | `notBefore > now` | 高 | 管理员 | ✅ |
-| `host_not_covered` | `coverage.covered=false` | **极高**（装了但不管用） | 管理员 | ✅ |
-| `chain_incomplete` | verify `mismatch` + `reason:'chain_incomplete'` | **极高**（#462 活标本：页面报 live ✓，客户端严格校验 **error 21**） | 管理员 | ✅ |
-| `not_reloaded` | verify `mismatch` + `reason:'fingerprint_mismatch'` | **极高**（换了文件但 Traefik 没 reload，§8.94 踩过） | **平台** | ❌ 平台能自己修（重写 `tls.yml`）⇒ 内置告警 |
-| `unverifiable` | verify `unreachable` | — | 没人 | ❌ 不知道 ≠ 坏 |
+| `expired` | `notAfter <= now` | **low** (hard browser warning, everyone notices immediately) | admin | ✅ but the lowest value |
+| `expiring_1d/7d/30d` | 1–29 days left, **three buckets** | **high** (29 days left, nobody looks) | admin | ✅ **only lead time means anything** —— re-issuing after expiry takes time |
+| `not_yet_valid` | `notBefore > now` | high | admin | ✅ |
+| `host_not_covered` | `coverage.covered=false` | **extremely high** (installed but not in effect) | admin | ✅ |
+| `chain_incomplete` | verify `mismatch` + `reason:'chain_incomplete'` | **extremely high** (#462 as a living specimen: the page reports live ✓, the client's strict validation gives **error 21**) | admin | ✅ |
+| `not_reloaded` | verify `mismatch` + `reason:'fingerprint_mismatch'` | **extremely high** (file replaced but Traefik did not reload, stepped on it in §8.94) | **the platform** | ❌ the platform can fix it itself (rewrite `tls.yml`) ⇒ built-in alert |
+| `unverifiable` | verify `unreachable` | — | nobody | ❌ not knowing ≠ broken |
 
-**所以「证书过期」是事件，但它是这七个里最不静默的那个。** 真正需要框架的是
-`chain_incomplete` / `host_not_covered` / `not_yet_valid` —— **所有信号都说好，只有严格校验说不好**。
+**So "certificate expiry" is an event, but it is the least silent of the seven.** What actually needs the framework is
+`chain_incomplete` / `host_not_covered` / `not_yet_valid` —— **every signal says fine, only strict validation says not**.
 
-**动作只能是「通知」，不能是「换证」**：换证需要人给新证书（A10 的 `certPem`/`keyPem` 从哪来？）。
-⇒ 证书宏只能是**纯通知型**：零 run、零成本、零破坏性。
+**The action can only be "notify", never "replace the certificate"**: replacing needs a human to supply the new certificate (where would A10's `certPem`/`keyPem` come from?).
+⇒ the certificate macro can only be **purely notification-type**: zero runs, zero cost, zero destruction.
 
-**处置（决策 2026-11-07）：留在事件清单，第一版不配宏。** 四条理由：
+**Disposition (decision 2026-11-07): keep it on the event list, ship no macro for it in v1.** Four reasons:
 
-1. **真过期就没意义了** —— `expired` 只是「已经坏了」的客观表示，**它不该是任何宏的 `on_state`**。
-   有用的只有提前量（`expiring_30d/7d/1d`），而提前量就是个定时提醒。
-2. **动作只有通知，没有判断** ⇒ 一条 cron + 一封邮件就能做完，**不需要宏框架**。
-3. **触发一个 agent 来处理没必要**：agent 换不了证（拿不到新私钥），它能做的只是「再检查一遍」，
-   而检查这件事本身已经是 `verifyLiveCertificate` 的职责。
-4. 它与第一版的具体场景（收工 / 完成 / 端口 / 日报）**没有关联**。
+1. **Once it really expires, it is already meaningless** —— `expired` is only the objective depiction of "already broken"; **it must not be any macro's `on_state`**.
+   The only useful thing is lead time (`expiring_30d/7d/1d`), and lead time is just a scheduled reminder.
+2. **The action is only notification, no judgment** ⇒ one cron + one email would do it; **the macro framework is not needed**.
+3. **Waking an agent to handle it is unnecessary**: the agent cannot replace the certificate (it cannot get the new private key); all it can do is "check again",
+   and that checking itself is already `verifyLiveCertificate`'s job.
+4. It has **no connection** to v1's concrete scenarios (end-of-day / completion / ports / daily reports).
 
-⚠ 但记一条备用价值：**它是五个源里唯一「判据全在、零新建代码、连静默度都算好」的**。
-将来要验「宏引擎管道通不通」（事件→判据→动作→可见），拿它当靶子最便宜——
-不需要造数据、不需要等 run、不会误伤任何人的项目。**别把这条当排期，当工具箱。**
+⚠ But record one standby value: **it is the only one of the five sources where "the criteria are all there, zero new code, and even the silence degrees are already computed"**.
+When you later want to verify "is the macro engine pipeline through" (event → criteria → action → visibility), it is the cheapest target ——
+no fabricated data, no waiting for runs, and it cannot hurt anyone's project by mistake. **Do not read this as a schedule slot; read it as a tool in the box.**
 
-### 14.5 ⚠ 状态型事件必须**分档**，档位就是幂等键的一部分
+### 14.5 ⚠ State-type events must come **in buckets**, and the bucket is part of the idempotency key
 
-`expiring` 是**状态**不是边沿：剩 29 天、28 天、27 天都是「快过期」。
-如果幂等键只有 `service:tls@expiring`，后果是二选一：
+`expiring` is a **state**, not an edge: 29 days left, 28 days left, 27 days left are all "about to expire".
+If the idempotency key were only `service:tls@expiring`, the consequence is a choice of two evils:
 
-- 一天发一次（把 `(source, object_key, state)` 当边沿用，实际是状态）→ 用户三天后关掉整个功能
-- 只发一次（幂等键生效）→ 之后再也不提醒，直到过期
+- send once a day (treat `(source, object_key, state)` as an edge when it is actually a state) → the user switches the whole feature off after three days
+- send exactly once (the idempotency key works) → then no more reminders until it expires
 
-⇒ **状态型事件必须切档**（`expiring_30d` / `expiring_7d` / `expiring_1d`），每档各发一次。
-同一条规则适用于所有状态型源：收工灯（本来就是离散态）、端口对账（离散态）、时钟（按日期分桶）。
+⇒ **State-type events must be bucketed** (`expiring_30d` / `expiring_7d` / `expiring_1d`); each bucket fires once.
+The same rule applies to every state-type source: the end-of-work light (already discrete states), port reconciliation (discrete states), clock (bucketed by date).
 
-### 14.6 不进事件表的两类
+### 14.6 Two kinds that do not enter the event table
 
-**① 平台自己的故障 —— 内置告警，不可配置、不可关闭**
+**① The platform's own failures —— built-in alerts, not configurable, not dismissible**
 
-| 事项 | 该由谁处理 |
+| Item | Who should handle it |
 |---|---|
-| 会话砖化（`invalid_messages`） | **平台**：读侧折叠已修（#351/#352）；存量按巡检手册修数据（要备份 + 人批） |
-| 排队输入卡 `delivering` | **平台**：`CLAIM_STALE_MS` 重新认领语义已存在（#370） |
-| 租约过期 / 重排耗尽 | **平台**：reaper 已在做，`attempt_killed` 已可见（#288/#292） |
-| 容器镜像漂移 | **平台**：`reconcile` 的职责 |
-| 证书 `not_reloaded`（盘上对、线上旧） | **平台**：重写 `tls.yml` 即修（§14.4） |
+| session bricking (`invalid_messages`) | **platform**: the read-side fold is fixed (#351/#352); stock rows are repaired per the inspection handbook (backup + human approval) |
+| queued input stuck at `delivering` | **platform**: `CLAIM_STALE_MS` re-claim semantics already exist (#370) |
+| lease expiry / reschedule exhausted | **platform**: the reaper already does this, `attempt_killed` is already visible (#288/#292) |
+| container image drift | **platform**: `reconcile`'s job |
+| certificate `not_reloaded` (right on disk, stale in production) | **platform**: rewrite `tls.yml` and it is fixed (§14.4) |
 
-**把平台该自己修的事做成事件，就是把平台的责任转嫁给用户。** 而且事件表会变成 bug 列表（无限长）。
+**Making an event out of something the platform should fix itself means shifting the platform's responsibility onto users.** And the event table turns into a bug list (infinitely long).
 
-**② 现在不做**
+**② Not doing it now**
 
-| 事项 | 为什么 |
+| Item | Why |
 |---|---|
-| **预览缺件**（`preview_miss_stats`：哪些扩展名撞 415/413） | 它是**统计**不是状态，回答「产品该支持什么格式」，**没有人会因为不知道它而做错决定**（点不开用户自己会看见）。管理台已有一页 |
-| **上游发版** | 一次性仪式、不重复；且需要语义源（简化版明确不做） |
-| **应用不健康**（listening 但回 5xx） | 当前项目里的应用**全是开发环境**；dev server 每次保存都重启 ⇒ 会变成误报机 |
+| **preview missing pieces** (`preview_miss_stats`: which extensions hit 415/413) | it is a **statistic**, not a state; it answers "what formats should the product support", and **nobody would make a wrong decision for lack of it** (if it cannot open, users see that themselves). The admin console already has a page for it |
+| **upstream release** | a one-off ceremony, does not repeat; and it needs a semantic source (explicitly not done in the simplified version) |
+| **app unhealthy** (listening but returning 5xx) | the apps in the current projects are **all development environments**; a dev server restarts on every save ⇒ it would become a false-positive machine |
 
-⚠ **教训（值得单独记）**：我第一版列了 12 个事件，其中**九个是从代码里搜出来的**
-（`gitlight.js` / `tls-cert.js` / `port_observations` / `preview_miss_stats` / `previewpool.js` …）。
-**从「系统里有什么」出发列表，一定会混进平台故障和统计数字。** 正确顺序是反过来：
-先问「谁需要被叫醒」，再去代码里找能不能算出来。
+⚠ **A lesson (worth recording on its own)**: my first version listed 12 events, **nine of which were dug out of the code**
+(`gitlight.js` / `tls-cert.js` / `port_observations` / `preview_miss_stats` / `previewpool.js` …).
+**A list started from "what exists in the system" will always let platform failures and statistic numbers sneak in.** The right order is the reverse:
+first ask "who needs to be woken up", then go look whether the code can compute it.
 
-### 14.7 同一个源可以同时有「边沿 state」和「状态 state」
+### 14.7 One source can have both "edge states" and "level states"
 
-E1 上面只列了终态（边沿）。但「run 卡住不说话」也是 `run:<id>` 的一个 state，它不是终态：
+E1 above lists only terminal states (edges). But "run stuck and not talking" is also a state of `run:<id>`, and it is not terminal:
 
-| state | 类型 | 判据 | 谁在等 |
+| state | kind | criterion | who is waiting |
 |---|---|---|---|
-| `completed` / `failed` / `capped` / `aborted` … | **边沿** | `runs.status` 写入那一刻 | 想知道「结束了吗」 |
-| `silent` | **状态** | `now - max(run_events.ts) > 阈值` | 想知道「还活着吗」 |
+| `completed` / `failed` / `capped` / `aborted` … | **edge** | the moment `runs.status` is written | whoever wants to know "has it ended" |
+| `silent` | **level** | `now - max(run_events.ts) > threshold` | whoever wants to know "is it still alive" |
 
-区别**不在源，在求值方式**：
+The difference is **not in the source, it is in the evaluation mode**:
 
-- **边沿**：源写入时触发一次，此后幂等键不再命中
-- **状态**：由评估循环定期求值，进状态 / 出状态各算一次
+- **edge**: fires once when the source writes; the idempotency key never matches again afterwards
+- **level**: evaluated periodically by the evaluation loop, counted once on entering and once on leaving the state
 
-⚠ **混在一起的唯一代价**：宏的 `on_state` 必须知道自己在等哪一类。
-⇒ 宏定义里 `on_state` 旁边要标 `edge` / `level`（见 [10](05-first-macros.md) §3）。
+⚠ **The only cost of mixing them**: a macro's `on_state` must know which class it is waiting on.
+⇒ in the macro definition, `on_state` must be annotated with `edge` / `level` next to it (see [10](05-first-macros.md) §3).
 
-⚠ **通用规律：状态型宏的阈值必须小于「会改变该状态的上游机制」的阈值。**
-否则上游抢先处理 → 状态复位 → 宏永不触发。实例：静默告警必须 < `ERIX_AGENTD_WATCHDOG_MS`（300s），
-否则 worker 真死那一类全被 watchdog 吃掉（[10](05-first-macros.md) §4.3）。
+⚠ **General law: a level-type macro's threshold must be smaller than the threshold of the upstream mechanism that changes that state.**
+Otherwise the upstream acts first → the state resets → the macro never fires. Example: the silence alert must be < `ERIX_AGENTD_WATCHDOG_MS` (300s),
+otherwise the truly-dead-worker category is all eaten by the watchdog ([10](05-first-macros.md) §4.3).
 
-⚠ **“静默”用哪个时钟量很重要**：IPC 与 `run_events` 是两个不同的量。
-`shell` 工具执行期每 30s 发 `shell_liveness` 心跳（`worker.js:593-603` 明写「绝不得走 emitEvent」）
-⇒ 长命令期间 **IPC 一直有、`run_events` 一条没有**。用户感知的「没反馈」是后者。
+⚠ **Which clock you measure "silence" with matters a lot**: IPC and `run_events` are two different measures.
+While a `shell` tool runs, a `shell_liveness` heartbeat is sent every 30s (`worker.js:593-603` states outright that it must never go through emitEvent)
+⇒ during long commands **IPC keeps flowing while `run_events` gets not a single row**. What users perceive as "no feedback" is the latter.
 
-### 14.8 源的**档位**与订阅的**阈值**是两件事（别混）
+### 14.8 A source's **buckets** and a subscription's **thresholds** are two things (do not mix them)
 
-两者都是「分档」，但一个属于源、一个属于订阅：
+Both are "bucketing", but one belongs to the source and the other to the subscription:
 
-| | 源的**档位** | 规则的**阈值** |
+| | the source's **buckets** | the rule's **thresholds** |
 |---|---|---|
-| 例子 | 证书 `expiring_30d` / `7d` / `1d` | 静默告警的 `threshold: 15m` |
-| 谁定 | **平台**（写进 state 枚举） | **宏模板**（管理员定，第一版用户不可改） |
-| 为什么 | 它是**世界事实的分界**（30 天到期是客观的） | 它是**规则参数**（多久算卡住因场景而异） |
-| 幂等粒度 | `(anchor, criterion, bucket)` | `(订阅, anchor, criterion, bucket)` |
-| 后果 | 三档 ⇒ 三次提醒 | 一个订阅 ⇒ 一次提醒 |
+| example | certificates `expiring_30d` / `7d` / `1d` | the silence alert's `threshold: 15m` |
+| who decides | **the platform** (written into the state enum) | **the macro template** (set by admins, users cannot change it in v1) |
+| why | it is **a boundary of world facts** (expiring in 30 days is objective) | it is **a rule parameter** (how long counts as stuck varies by scenario) |
+| idempotency granularity | `(anchor, criterion, bucket)` | `(subscription, anchor, criterion, bucket)` |
+| consequence | three buckets ⇒ three reminders | one subscription ⇒ one reminder |
 
 **判据：改它会改变「世界是什么状态」⇒ 平台定；只改变「什么时候叫我」⇒ 宏参数。**
 
-⚠ **反例（必须避免）**：把阈值写进 state（`silent_10m` / `silent_30m`）——
-每填一个新 N 就造出一个没人评审过的新 state，幂等键不可枚举、测试无法穷举。
-⇒ 正确形态是 `state = silent`（一个值）+ `threshold`（参数）。
+⚠ **Counterexample (must be avoided)**: baking the threshold into the state (`silent_10m` / `silent_30m`) ——
+every new N filled in creates a new state that **nobody has reviewed**; the idempotency keys become unenumerable and tests cannot exhaust them.
+⇒ The correct shape is `state = silent` (one value) + `threshold` (a parameter).
 
 ---
 
-## 15. 动作表（平台能做什么）
+## 15. The action table (what the platform can do)
 
-> ⚠ 本节 12 个动作**都是「做事」**，不是「修自己」。修自己的动作（重建容器 / 改证书 / 改 LLM 绑定）
-> 之所以在表里，是因为它们对**运维宏**合法（E3 证书到期 → A10 换证），不是因为它们是平台自愈手段。
+> ⚠ All 12 actions in this section **are about "doing things"**, not "fixing themselves". The self-fixing actions (rebuild the container / change the certificate / change the LLM binding)
+> are in the table because they are legal for **ops macros** (E3 certificate expiring → A10 replace the certificate), not because they are platform self-healing means.
 
-| # | 动作 | 类型 | 参数 | 现在有吗 |
+| # | Action | Type | Parameters | Is it there now |
 |---|---|---|---|---|
-| A1 | **投一句话到会话** | 通知 | `session`（锚解析）/ `text`（模板）/ `role`（默认 `user`） | **已有**（`postMessage`） |
-| A2 | **新建会话** | 通知 | `cwd` / `title`(≤200) / `model`(≤100) / `origin` | **半有**（`createSession` 有前三个，**无 `origin`**） |
-| A3 | **起一个 run** | 任务 | `cwd` / `task`（模板）/ `maxRounds` / `session`（新建或复用） | **已有**（= A2 + A1 + 队列） |
-| A4 | **发邮件** | 通知 | `to`（**枚举**，见 §15.2）/ `subject` / `text`（纯文本） | **半有**（`mailer.send({to,subject,text})` 有，只用于验证码，缺「通知用」路径与模板） |
-| A5 | **站内通知** | 通知 | `user` / `title` / `body` / `link` | **需新建**（小，但需要一个 UI 落点） |
-| A6 | **平台落盘** | 通知 | `path`（模板，限 `~/reports/…`）/ `content`（= run 的 `final_text`） | **需新建**（小；平台不受 jail 限制，见 [08](06-execution-and-recovery.md) §1） |
-| A7 | **停 run** | 控制 | `run` / `reason` | **已有** |
-| A8 | **重建容器** | 运维 | `fde` / `image`(digest) | **已有**（`provisioner`） |
-| A9 | **签预览票** | 运维 | `allocation` / `ttl` | **已有**（`/api/me/ports/batch-tickets`） |
-| A10 | **改证书** | 运维 | `certPem` / `keyPem` / `confirmDomains` | **已有**（`PUT /api/admin/tls`） |
-| A11 | **改 LLM 绑定/白名单** | 运维 | `fde` / `models[]` / `budget` | **已有**（`/key/update`） |
-| A12 | **写档案（note）** | 通知 | `scope`（**今天只有 `sessionId`**）/ `key` / `text` | **半有**（缺 `user` / `dir` scope） |
+| A1 | **deliver one sentence into a session** | notification | `session` (anchor resolution) / `text` (template) / `role` (default `user`) | **there** (`postMessage`) |
+| A2 | **create a new session** | notification | `cwd` / `title`(≤200) / `model`(≤100) / `origin` | **half there** (`createSession` has the first three, **no `origin`**) |
+| A3 | **start a run** | task | `cwd` / `task` (template) / `maxRounds` / `session` (new or reused) | **there** (= A2 + A1 + queue) |
+| A4 | **send an email** | notification | `to` (**enum**, see §15.2) / `subject` / `text` (plain text) | **half there** (`mailer.send({to,subject,text})` exists, used only for verification codes; missing the "notification" path and templates) |
+| A5 | **in-site notification** | notification | `user` / `title` / `body` / `link` | **needs building** (small, but needs a UI landing spot) |
+| A6 | **platform writes a file** | notification | `path` (template, restricted to `~/reports/…`) / `content` (= the run's `final_text`) | **needs building** (small; the platform is not bound by the jail, see [08](06-execution-and-recovery.md) §1) |
+| A7 | **stop a run** | control | `run` / `reason` | **there** |
+| A8 | **rebuild the container** | ops | `fde` / `image`(digest) | **there** (`provisioner`) |
+| A9 | **issue preview tickets** | ops | `allocation` / `ttl` | **there** (`/api/me/ports/batch-tickets`) |
+| A10 | **replace the certificate** | ops | `certPem` / `keyPem` / `confirmDomains` | **there** (`PUT /api/admin/tls`) |
+| A11 | **change LLM binding/allowlist** | ops | `fde` / `models[]` / `budget` | **there** (`/key/update`) |
+| A12 | **write a profile entry (note)** | notification | `scope` (**today only `sessionId`**) / `key` / `text` | **half there** (missing `user` / `dir` scopes) |
 
-### 15.1 三个「类型」的含义
+### 15.1 What the three "types" mean
 
-| 类型 | 起 run 吗 | 成本 | 失败要不要通知 |
+| Type | starts a run? | cost | must failure be announced |
 |---|---|---|---|
-| **通知** | ❌ | ≈0 | 失败静默可接受（它本身不产生价值，只是搬运） |
-| **任务** | ✅ | 一个 run | **必须通知**（[08](06-execution-and-recovery.md) §6） |
-| **控制/运维** | ❌ | ≈0 | **必须通知**（它改的是系统状态） |
+| **notification** | ❌ | ≈0 | silent failure is acceptable (it produces no value itself, it only carries messages) |
+| **task** | ✅ | one run | **must notify** ([08](06-execution-and-recovery.md) §6) |
+| **control/ops** | ❌ | ≈0 | **must notify** (what it changes is system state) |
 
-⚠ 这不是分类癖：**「任务型失败必须自己会说话」是 [08](06-execution-and-recovery.md) §6 那第四种静默死法的唯一防线**。
+⚠ This is not a classification fetish: **"a failed task-type action must speak for itself" is the only defense against the fourth silent-death mode in [08](06-execution-and-recovery.md) §6**.
 
-### 15.2 参数只许六种类型（这是「不需要规则语言」的代价）
+### 15.2 Parameters may only use six types (this is the price of "no rule language")
 
-| 类型 | 约束 | 例 |
+| Type | Constraint | Example |
 |---|---|---|
-| `enum` | 封闭取值 | `to` / `model` / `role` |
-| `path` | 必须落在 jail 或 userspace 白名单内，且**不允许 `..`** | `cwd` / `path` |
-| `int` | 带上下界 | `maxRounds`(1–100) / `ttl`(≤600) |
-| `duration` | `Ns`/`Nm`/`Nh`，有上限 | `quiet_hours` / `jitter` |
-| `text` | 长度上限 + **只能引用白名单变量**（§15.3） | `text` / `subject` / `title` |
-| `email` | **只能从枚举里选**，不接受自由填写 | `to` |
+| `enum` | closed values | `to` / `model` / `role` |
+| `path` | must land inside the jail or the userspace allowlist, and **`..` is not allowed** | `cwd` / `path` |
+| `int` | with bounds | `maxRounds`(1–100) / `ttl`(≤600) |
+| `duration` | `Ns`/`Nm`/`Nh`, capped | `quiet_hours` / `jitter` |
+| `text` | length cap + **may only reference allowlisted variables** (§15.3) | `text` / `subject` / `title` |
+| `email` | **selectable from an enum only**, free-form input not accepted | `to` |
 
 ### 15.3 模板变量白名单（**这是唯一的小语言，必须极小**）
 
