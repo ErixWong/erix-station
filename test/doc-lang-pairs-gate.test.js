@@ -39,6 +39,7 @@ const WHITELIST = [
   'docs/api/portal.md',
   'docs/design/mcp-integration.md',
   'docs/design/coach.md',
+  'docs/design/admin-audit.md',
   'docs/design/conversation-state.md',
   'docs/design/event-platform/04-scenarios.md',
   'docs/design/event-platform/05-first-macros.md',
@@ -223,6 +224,11 @@ const GREEN_FILES = {
     '# English\n\n> **Language:** English · [简体中文](03-macro-model-and-catalog.zh.md)\n\nBody.\n',
   'docs/design/event-platform/03-macro-model-and-catalog.zh.md':
     '# 中文\n\n> **语言：** [English](03-macro-model-and-catalog.md) · 简体中文\n\n正文。\n',
+  // docs(261213-08)：docs/design/admin-audit.md 语言对——切换行与互指
+  'docs/design/admin-audit.md':
+        '# English\n\n> **Language:** English · [简体中文](admin-audit.zh.md)\n\nBody.\n',
+  'docs/design/admin-audit.zh.md':
+        '# 中文\n\n> **语言：** [English](admin-audit.md) · 简体中文\n\n正文。\n',
   // docs(261213-07)：docs/design/conversation-state.md 语言对——切换行与互指
   'docs/design/conversation-state.md':
         '# English\n\n> **Language:** English · [简体中文](conversation-state.zh.md)\n\nBody.\n',
