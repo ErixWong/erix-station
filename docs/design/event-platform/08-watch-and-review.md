@@ -149,7 +149,7 @@ The criteria (a standing position, not the narrative of some one incident):
 2. **Even if it held, it would not be worth the price**: if two agents really did land in the same directory, the only consequence is
    "the review reads a slightly newer state" — it is still judging "was this work done well", and seeing newer code is not a misverdict. Freezing only buys
    "a slightly older consistent view"; it does not buy the correctness of the verdict.
-3. **The path problem disappears entirely**: the live directory follows the session convention `~/projects/<project-name>` (`validateRunCwd` accepts it, `portal/src/sessions.js:106`),
+3. **The path problem disappears entirely**: the live directory follows the session convention `~/projects/<project-name>` (`validateRunCwd` accepts it, portal/src/sessions.js:106),
    and none of this machinery is introduced: "portal builds it elsewhere, the runner cannot see it, cross-container path translation, orphan sweeping".
    The consistency problem a snapshot would solve costs exactly that machinery; reading the live directory simply does not need it.
 4. **Copying is a heavy asset with thin returns**: whole-tree copy / worktree cost grows with project size and dirty-file count,
