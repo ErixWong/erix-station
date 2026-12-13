@@ -55,7 +55,9 @@ const WHITELIST = [
   'docs/design/event-platform/03-macro-model-and-catalog.md',
   'docs/testing.md',
   'docs/ops/transcript-ledger-inspection.md',
+  'docs/design/capability-market.md',
   'docs/design/skill-authoring.md',
+
 ];
 
 function runRepo() {
@@ -259,11 +261,17 @@ const GREEN_FILES = {
     '# English\n\n> **Language:** English · [简体中文](transcript-ledger-inspection.zh.md)\n\nBody.\n',
   'docs/ops/transcript-ledger-inspection.zh.md':
     '# 中文\n\n> **语言：** [English](transcript-ledger-inspection.md) · 简体中文\n\n正文。\n',
+  // docs(261214-04)：docs/design/capability-market.md 语言对——夹具跟着白名单走。
+  'docs/design/capability-market.md':
+    '# English\n\n> **Language:** English · [简体中文](capability-market.zh.md)\n\nBody.\n',
+  'docs/design/capability-market.zh.md':
+    '# 中文\n\n> **语言：** [English](capability-market.md) · 简体中文\n\n正文。\n',
   // docs(261214-05)：docs/design/skill-authoring.md 语言对——夹具跟着白名单走。
   'docs/design/skill-authoring.md':
     '# English\n\n> **Language:** English · [简体中文](skill-authoring.zh.md)\n\nBody.\n',
   'docs/design/skill-authoring.zh.md':
     '# 中文\n\n> **语言：** [English](skill-authoring.md) · 简体中文\n\n正文。\n',
+
 };
 
 /** @param {{ files?: Record<string, string> }} [spec] */
