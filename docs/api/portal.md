@@ -2068,27 +2068,27 @@ really is the only item left uncapped). When the frontend draws a loading state 
   a cut landing on an emoji leaves an **orphan high/low surrogate**. Measured on an equivalent local setup, the snippets run verbatim:
   `'a'.repeat(399) + '💥tail'` ⇒ `length=405` units / `404` code points, and after `slice(0, 400)` the tail is
   `"a\ud83d"`, and `/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/` matches ⇒ **the mojibake risk is real**.
-  宿主**不在 portal 侧二次修复**（那是把引擎的口径复制一份，必然漂）；**量级结论不变**，变的只是边界形状。
-- **`provider id` 被复用时预览会张冠李戴**（本仓，**issue #562**）：只看 `tool_use_id` + 位置的配对
-  在位置序 `call(OLD) < call(NEW) < res(NEW) < res(OLD)` 下会让两个调用的 `resultPreview` **都是新调用那份**，
-  旧调用那份真结果界面上哪儿都没有。现行口径见上面「配对尺」：**先按 `erix.toolCallKey` 精确配、
-  键缺席才退回就近，且一条结果最多被一个调用消费**。
-  **残差仍在**：普通执行路径的结果块不带身份键 ⇒ 两侧键不齐时只能退回就近，位置乱序仍会拿错那一份。
-  可观测项照旧：同 id 多份结果会 `log.warn`（文案现读为「`N 个 tool_use_id 在 range … 内有多份结果，已按「就近优先」取一条`」），
-  **零新事件类型、零响应字段**。上游 `tool-fact.js` 明写 provider id 不能当跨轮调用身份
-  ⇒ 「同 id 两条调用」是**允许的语义**，不是脏数据。
-- **两路口径本来就不同**（口径订正）：实时卡片走 `tool_result.result_digest`（worker 侧截 500 个代码单元、
-  **无省略号**），刷新后的折叠原文行走 `resultPreview`（引擎截 400 **加**省略号 = 401）。主 agent 派单简报里
-  「两路文本逐字一致」那句**是错的**（第三方审计纠正的是简报，不是产品），产品行为如上，无需改。
+  the host **does not repair it a second time on the portal side** (that would copy the engine's contract once more and is bound to drift); the **order-of-magnitude conclusion is unchanged**, only the shape of the boundary changed.
+- **When a `provider id` is reused the previews get mislabelled** (this repo, **issue #562**): pairing that looks only at `tool_use_id` + position
+  under the position order `call(OLD) < call(NEW) < res(NEW) < res(OLD)` makes **both** calls' `resultPreview` **be the new call's copy**,
+  and the old call's real result shows up nowhere in the UI. The current contract is the pairing rule above: **pair exactly by `erix.toolCallKey` first,
+  fall back to nearest only when that key is absent, and one result is consumed by at most one call**.
+  **The residual remains**: result blocks on the ordinary execution path carry no identity key ⇒ when the two sides' keys are not both present only the nearest fallback is possible, and a scrambled position still grabs the wrong copy.
+  The observability item is unchanged: several results under one id still emit a `log.warn`, whose text reads today as `N 个 tool_use_id 在 range … 内有多份结果, 已按"就近优先"取一条` — gloss: "N tool_use_ids have several results inside range ..., nearest-priority picked one" (portal/src/sessions.js:883-884),
+  **zero new event types, zero response fields**. Upstream `tool-fact.js` states plainly that a provider id must not be used as a cross-round call identity
+  ⇒ "two calls under one id" is **permitted semantics**, not dirty data.
+- **The two paths were never on the same contract** (contract correction): the live card uses `tool_result.result_digest` (clamped to 500 code units on the worker side,
+  **no ellipsis**), while the folded original rows after a refresh use `resultPreview` (the engine clamps to 400 **plus** an ellipsis = 401). The dispatch brief the main agent handed out
+  said "the two paths' texts match verbatim" —— that sentence **was wrong** (the third-party audit corrected the brief, not the product); the product behaves as above and needs no change.
 
-**已知形状风险（未造出生产者，PR #541 LOW #3，不改代码只登记）**：上游 `textOf()`
-（`display/projection.js:84-89`，消费点 `:365-368`）选块的条件是「`type === 'text'` **或** 块上有字符串
-`.text` / `.thinking`」——它**不看 `type` 白名单**，而块的 `type` 是可扩展的。于是一条同时带 `type:'tool_result'`
-与顶层 `.text` 的「结果块」会**既出预览又出一个可见 user 轮**（而重建路还会把它同时留在自己的行与挂给调用的
-那条合成行里 ⇒ 同一句话出两个气泡）。现查结论：**没有真实生产者**——上游唯一的构造入口
-`buildToolResultFact`（`src/tool-fact.js:292-312`）只写 `type`/`tool_use_id`/`content`/`is_error`/`erix`/`metadata`，
-而真库 `transcript_rounds` 里 **1423 个 `tool_result` 块中没有一条带顶层 `text`/`thinking`**（§8.132 读数）。
-⇒ 不改代码、不钉用例（钉一个假想形状等于把它写成契约）；**上游一旦开始往结果块上写 `text`，就要回来钉形状约束**。
+**Known shape risk (no producer has been built for it, PR #541 LOW #3, registered only, no code change)**: upstream `textOf()`
+(`display/projection.js:84-89`, consumed at `:365-368`) picks a block on the condition "`type === 'text'` **or** the block carries a string
+`.text` / `.thinking`" —— it **does not consult any `type` whitelist**, and a block's `type` is extensible. So a single block carrying both `type:'tool_result'`
+and a top-level `.text` would **emit both a preview and a visible user turn** (and the rebuild path would additionally keep it in both its own row and the synthetic row hung on
+that call ⇒ the same sentence shows up in two bubbles). Current survey conclusion: **there is no real producer** —— upstream's only construction entry point
+`buildToolResultFact` (`src/tool-fact.js:292-312`) writes only `type`/`tool_use_id`/`content`/`is_error`/`erix`/`metadata`,
+and in the real database `transcript_rounds` **not one of the 1423 `tool_result` blocks carries a top-level `text`/`thinking`** (reading from §8.132).
+⇒ no code change and no test-case pin (pinning a hypothetical shape amounts to writing it into the contract); **the moment upstream starts writing `text` onto result blocks, come back and pin the shape constraint**.
 
 **响应体积与刷新频率**（运维读数，不是新契约）：本端点是「点一下才拉」的懒加载，单次代价上界 =
 选中行上限 2000 行 × 每行若干结果块 × 每块预览 ≤ 401 码点 ⇒ **最坏 ≈ 0.8 MB 普通文本（JSON 转义前）**；
