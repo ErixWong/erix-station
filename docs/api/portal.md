@@ -2575,28 +2575,28 @@ COMMIT
 `details={fde_name, from_block_start, to_block_start, released_allocations, inserted_allocations, revoked_grants}`;
 `changed:false` (an idempotent no-op) writes **no audit** per row ③ of the table above; `400/409` write none.
 
-#### `POST /api/me/ports/batch-tickets` —— 一键放行整组（issue #247）
+#### `POST /api/me/ports/batch-tickets` —— release a whole group in one click (issue #247)
 
-> **为什么要它**：预览票是 **host 级**的（一张票只绑一条 allocation / 一个 host，§2.8），而一个 FDE 拿到的是
-> **一整段** `PREVIEW_PORT_COUNT`（默认 10）个 host ⇒ 前后端分离的应用（前端 22000 + 后端 22001）
-> 要逐个点「打开预览」，真机实测「跳 host 要点 2 次」。本端点把「一次点击 = 签 N 张票」变成**一次请求**，
-> 前端一次点击开 N 个标签页。**票的语义一个字没变**（仍然一次性、host 级、逐张落 `preview_grants`；
-> 有效期是**默认 60 秒**、**可在管理台改**（`preview.ticket_ttl_seconds`，区间 `1..3600`，§4.21），
-> 改完**下一张签出的票**才用新值——已发出的票不改寿命）。
+> **Why it exists**: preview tickets are **host-scoped** (one ticket binds exactly one allocation / one host, §2.8), and what an FDE gets is
+> **a whole segment** of `PREVIEW_PORT_COUNT` (default 10) hosts ⇒ for a front-end/back-end separated application (frontend 22000 + backend 22001)
+> you had to press "open preview" one by one, and real-machine testing measured "jumping hosts takes 2 clicks". This endpoint turns "one click = sign N tickets" into **a single request**,
+> the frontend opens N tabs with one click. **The ticket semantics did not change by one word** (still one-time, host-scoped, each ticket lands in `preview_grants` row by row;
+> the validity is **60 seconds by default** and **changeable in the admin console** (`preview.ticket_ttl_seconds`, range `1..3600`, §4.21),
+> and only **the next ticket issued** uses the new value —— tickets already issued keep their lifetime).
 
-请求体（可选字段）：
+Request body (optional fields):
 
 ```json
 { "allocation_ids": ["7b0a1f2e-…", "8c1b2a3f-…"] }
 ```
 
-- 不给 `allocation_ids`（或给 `null`）⇒ **本 FDE 全部活行**（`state <> 'released'`，含 P5 前的
-  `scope='project'` 遗留行），按 `port ASC` —— 这就是「一键放行整组」。
-- 给了 ⇒ 只签这些行，**响应顺序 = 请求顺序**（前端按序开标签页）；重复的 id 是 `400`（同一行签两张票只会浪费一张）。
-- 上限 = **`PREVIEW_PORT_COUNT`**（`portal/src/previewpool.js`，与号池块大小同源 = 10，**不写死数字**）。
-  隐含集合（不给 `allocation_ids`）同样受这个上限约束：活行超上限（历史遗留形态）⇒ `400`，请显式分批传 id。
+- Not passing `allocation_ids` (or passing `null`) ⇒ **all live rows of this FDE** (`state <> 'released'`, including the pre-P5
+  `scope='project'` legacy rows), ordered by `port ASC` —— that is exactly "release a whole group in one click".
+- Given ⇒ only those rows get tickets, **response order = request order** (the frontend opens the tabs in that order); a duplicated id is `400` (signing two tickets for the same row only wastes one).
+- The cap = **`PREVIEW_PORT_COUNT`** (`portal/src/previewpool.js`, the same source as the number-pool block size = 10, **no hardcoded number**).
+  The implicit set (no `allocation_ids` given) is bound by that same cap: live rows above the cap (a historical leftover shape) ⇒ `400`, please pass the ids explicitly in batches.
 
-响应 `201`（信封照既有列表端点 `{items:[...]}`，§1.3）：
+Response `201` (the envelope follows the existing list endpoints, `{items:[...]}`, §1.3):
 
 ```json
 {
