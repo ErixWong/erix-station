@@ -1,5 +1,7 @@
 # 08 · 值守与审查（框架定稿草稿）
 
+> **Language:** English · [简体中文](08-watch-and-review.zh.md)
+
 > 状态：**草稿，2026-11-15，待评审**。上游 [05](05-first-macros.md)（第一版宏）、
 > [06](06-execution-and-recovery.md)（回灌）、[07](07-surfaces-and-panel.md)（界面）。
 > 本文是这几轮讨论的收口：**一条链、一个判决者、一次回灌**。
