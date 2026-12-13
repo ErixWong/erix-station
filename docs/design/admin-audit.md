@@ -272,11 +272,11 @@ warn: it neither blocks green nor hides the suspicious block from human eyes.
 
 ---
 
-## 10. 决策记录（2026-12-01 用户裁决，已定）
+## 10. Decision record (2026-12-01 user rulings, settled)
 
-1. **审计范围 = 变更 + 读他人私域内容**。用户原话：「只记录变更 + 读了他人私域内容」。
-   ⇒ 聚合列表读**不记**（§2）；§5 类 3 的远端网关类仍要记（它是变更，不是「LLM 调用日志」），
-   写失败按 best-effort + error 日志（fail-closed 会造出「报错与事实相反」，见 §5）。
-2. **不做外发告警**（用户原话：「告警没必要吧」）。§8 已改；片 D 换成登录失败审计。
-3. **登录成功与失败都要记**（用户原话：「记录一下 admin 啥时候登录的是有必要的，包括登录失败」）。
-   现状：成功已记（1531 行），**失败一条都没有** ⇒ 新片 D（§9）。
+1. **Audit scope = changes + reading someone else's private content**. The user's own words: "only record changes + read someone else's private content".
+   ⇒ aggregate list reads are **not recorded** (§2); the remote-gateway class of §5 class 3 still must be recorded (it is a change, not an "LLM call log"),
+   and its write failures go best-effort + error log (fail-closed would produce "an error that contradicts the fact", see §5).
+2. **Explicitly not done: outbound alerting** (the user's own words: "alerting isn't needed, is it?"). §8 has been updated; slice D became the login-failure audit.
+3. **Both login success and login failure must be recorded** (the user's own words: "recording when admin logs in is necessary, including failed logins").
+   Current state: success is already recorded (line 1531), **there is not a single failure row** ⇒ new slice D (§9).
