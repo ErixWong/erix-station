@@ -5612,25 +5612,25 @@ Three key points:
 
 > usage **gets no endpoint of its own**: it is reported with the U2 terminal payload (§9.9).
 
-### 9.3 `POST /api/internal/claim`（U1：领任务，长轮询）
+### 9.3 `POST /api/internal/claim` (U1: claim a task, long polling)
 
-请求：
+Request:
 
 ```json
 { "capacity": 2, "hold_ms": 30000 }
 ```
 
-| 字段 | 类型/边界 | 说明 |
+| Field | Type / bound | Description |
 |---|---|---|
-| `capacity` | integer，`1 ≤ capacity ≤ 64`，可省略（默认 1） | agentd 当前可再接收的 run 数（单容器并发上限默认 4 ⚠️，runner §13）。**咨询性**：portal 仅据此做防超发记账，**不因 `capacity` 改变响应条数**；越界 → `400 validation_failed` |
-| `hold_ms` | integer，`1 ≤ hold_ms ≤ 30000`，必填 | 长轮询挂起时长（**上限 30s ⚠️**，runner §4.2）；越界/非整数 → `400 validation_failed` |
+| `capacity` | integer, `1 ≤ capacity ≤ 64`, optional (default 1) | the number of runs agentd can currently accept again (single-container concurrency cap defaults to 4 ⚠️, runner §13). **Advisory**: portal uses it only for over-issuance bookkeeping, and **does not change the number of responses because of `capacity`**; out of range → `400 validation_failed` |
+| `hold_ms` | integer, `1 ≤ hold_ms ≤ 30000`, required | long-poll hold duration (**cap 30s ⚠️**, runner §4.2); out of range / non-integer → `400 validation_failed` |
 
-**响应形状（union，写死）**：本端点仅两种结果，`capacity` 不改变形状——
+**Response shape (union, hard-coded)**: this endpoint yields only two outcomes; `capacity` does not change the shape——
 
-- `200`：领到 **一条** 任务（单 ticket 对象，扁平结构如下）。**每次至多派发 1 条**；「一次派发多条」的数组形式（`{ "tickets": [...] }`）是 P2 兼容扩展，本期不启用。
-- `204`：hold 超时仍无任务（无响应体）；agentd 立即发起下一次 claim。
+- `200`: claimed **one** task (a single ticket object, flat structure below). **At most 1 dispatched per call**; the array form for "dispatching several at once" (`{ "tickets": [...] }`) is a P2 compatibility extension, not enabled this phase.
+- `204`: the hold timed out with no task (no response body); agentd immediately starts the next claim.
 
-响应 `200`（领到任务，返回 ticket）：
+Response `200` (a task claimed, returns a ticket):
 
 ```json
 {
@@ -5642,7 +5642,7 @@ Three key points:
     "session_id": "s_3kd9",
     "attempt": 1,
     "project": { "name": "proj1", "root_path": "~/projects/proj1" },
-    "task": "把登录按钮改成品牌色",
+    "task": "Change the login button to the brand color",
     "message_id": "m_552",
     "model": "claude-sonnet",
     "resume": false,
@@ -5651,29 +5651,29 @@ Three key points:
 }
 ```
 
-| 字段 | 说明 |
+| Field | Description |
 |---|---|
-| `claim_token` | 本次认领的凭证；后续该 run 的写/读端点经 `X-Claim-Token` 头携带（§9.1）。re-claim 后旧 token 失效 |
-| `lease_expires_at` | 租约到期时刻（lease 90s ⚠️）；对应 `run_queue.lease_until` 列（schema.sql） |
-| `run.attempt` | **本次 claim 后的 `run_queue.attempts`**（1-based）。worker 用它生成 `client_event_id` 的 attempt 前缀（§9.4）与审计；`resume = attempt > 1`（runner §4.2/§16.2-R16） |
-| `run.task` | 本轮用户输入，worker 必须显式传给引擎（runner §6.3） |
-| `run.model` | 本次 run 的数据面模型名 = 认领 user 的 active FDE 绑定 `main_model_name`（issue #1081：与会话 DTO `model` **同一份读时派生**，不再读 `chat_sessions.model`）；无 active 绑定 ⇒ `null` |
-| `run.resume` | `true` = re-claim 场景（`attempt > 1`），引擎从 checkpoint 恢复（runner §6.3-5） |
-| `run.history` | **已删除（P3 PR③，issue #69 下行退役）**：claim ticket 不再下发历史文本，worker 也永不传引擎 `initialMessages`——会话上下文唯一来源 = transcript（§9.8）；`run.task` 保留（空本子由引擎 round 0 种子入档，亦是 notes/标题的输入） |
+| `claim_token` | the credential for this claim; later write/read endpoints for this run carry it via the `X-Claim-Token` header (§9.1). After a re-claim the old token becomes invalid |
+| `lease_expires_at` | the lease expiry moment (lease 90s ⚠️); corresponds to the `run_queue.lease_until` column (schema.sql) |
+| `run.attempt` | **`run_queue.attempts` after this claim** (1-based). The worker uses it to generate the `client_event_id` attempt prefix (§9.4) and for auditing; `resume = attempt > 1` (runner §4.2/§16.2-R16) |
+| `run.task` | this round's user input; the worker must pass it explicitly to the engine (runner §6.3) |
+| `run.model` | the data-plane model name for this run = the `main_model_name` of the claiming user's active FDE binding (issue #1081: **the same read-time derivation as** the session DTO `model`, no longer reads `chat_sessions.model`); no active binding ⇒ `null` |
+| `run.resume` | `true` = re-claim scenario (`attempt > 1`), the engine resumes from the checkpoint (runner §6.3-5) |
+| `run.history` | **removed (P3 PR③, issue #69: downstream retired)**: the claim ticket no longer delivers history text, and the worker never passes the engine `initialMessages`——the sole source of session context = transcript (§9.8); `run.task` is kept (an empty sub-session is seeded into the archive by the engine's round 0, and is also the input for notes/title) |
 
-派单与挂起语义（runner §4.2）：
+Dispatch and suspension semantics (runner §4.2):
 
-- 有可领行：`SELECT ... FOR UPDATE SKIP LOCKED` → `status='claimed'`、`claimed_at=now`、`lease_until=now+90s`、`attempts++`、写 `owner_container_id`/`claim_token`，发 ticket。
-- 无可领行：挂起连接（**不持有事务/锁**）；portal 在 `POST /messages` 入队后 `NOTIFY run_queue`（或单节点进程内事件）唤醒挂起的 claim 再查一次；到 `hold_ms` 仍无 → `204`。
-- SSE `run_assigned` 只是**唤醒 hint**，不携带权威载荷——hint 到达时任务可能已被其他 capacity 领走，载荷以 claim 响应为准（§9.12）。
+- There is a claimable row: `SELECT ... FOR UPDATE SKIP LOCKED` → `status='claimed'`, `claimed_at=now`, `lease_until=now+90s`, `attempts++`, write `owner_container_id`/`claim_token`, emit a ticket.
+- No claimable row: hold the connection (**no transaction/lock held**); after `POST /messages` enqueues, portal `NOTIFY run_queue` (or an in-process event on a single node) to wake the suspended claim and re-check once; still none at `hold_ms` → `204`.
+- SSE `run_assigned` is only a **wake-up hint**, carrying no authoritative payload——when the hint arrives the task may already have been claimed by another capacity; the payload is authoritative from the claim response (§9.12).
 
-**领取资格（归属过滤，user_id 路由，issue #8）**：portal 按「认领容器的 `user_id`（由 token 解出）== run 归属 `user_id`（run → session → user 推导）」判定领取资格，**不以 `run_queue.container_id`（容器实例）过滤**——容器重建后新容器（同 user）天然可领取入队时派给旧容器的队列行；`container_id` 仅作入队目标快照、`owner_container_id` 记当前持有者（schema.sql §8 / model.md §1.16）。**终态 run（`finished`/`failed`；`cancelling` 中间态亦不可领，schema.sql §4）永不进入认领结果**。
+**Claim eligibility (ownership filter, user_id routing, issue #8)**: portal judges claim eligibility by "the claiming container's `user_id` (decoded from the token) == the run's owning `user_id` (derived via run → session → user)", and **does not filter by `run_queue.container_id` (the container instance)**——after a container is rebuilt, the new container (same user) can naturally claim the queue rows that were dispatched to the old container at enqueue time; `container_id` is only an enqueue-target snapshot, `owner_container_id` records the current holder (schema.sql §8 / model.md §1.16). **A terminal-state run (`finished`/`failed`; the `cancelling` intermediate state is also unclaimable, schema.sql §4) never enters the claim result**.
 
-**重领条件（re-claim）**：满足下面**全部**条件的队列行才可被认领（含首次）：① `status='pending'`，或 `status='claimed' AND lease_until < now()`（租约到期）；② `attempts < max_attempts`（未达崩溃循环上限）；③ `run → session → user == 认领 user_id`。`attempts >= max_attempts` 的过期 claimed 行由 reaper 直接终态（§9.11/§6.4），不再进入 claim。
+**Re-claim conditions (re-claim)**: a queue row can be claimed (including the first time) only if it satisfies **all** of the following: ① `status='pending'`, or `status='claimed' AND lease_until < now()` (lease expired); ② `attempts < max_attempts` (crash-loop cap not reached); ③ `run → session → user == the claiming user_id`. Expired claimed rows with `attempts >= max_attempts` are taken directly to terminal by the reaper (§9.11/§6.4) and no longer enter claim.
 
-> ⚠️ 命名对齐：API 载荷字段名 `lease_expires_at` 与 schema 列 `run_queue.lease_until` **一一对应**（同一时刻）；runner §4.2 已统一以 schema 列名 `lease_until` 描述 DB 写，仅 API 载荷保留 `lease_expires_at`（列名差异见 runner §16.2-R5，✅ 已落地）。
+> ⚠️ Naming alignment: the API payload field name `lease_expires_at` and the schema column `run_queue.lease_until` **correspond one-to-one** (the same moment); runner §4.2 has unified describing DB writes with the schema column name `lease_until`, and only the API payload keeps `lease_expires_at` (see runner §16.2-R5 for the column-name difference, ✅ landed).
 
-错误：`400 validation_failed`（`capacity`/`hold_ms` 越界）；`401 token_invalid / token_revoked`；`429 rate_limited`；5xx 无限退避重试（§9.13）。
+Errors: `400 validation_failed` (`capacity`/`hold_ms` out of range); `401 token_invalid / token_revoked`; `429 rate_limited`; 5xx unbounded backoff retry (§9.13).
 
 ### 9.4 `POST /api/internal/runs/:id/events`（U3：事件批量上报）
 
