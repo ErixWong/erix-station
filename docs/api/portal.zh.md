@@ -1512,6 +1512,8 @@ curl -sk --resolve admin.fde.erix.vip:9443:127.0.0.1 -H 'Authorization: Bearer s
 | `cost` | 记账口径依赖 Q1/Q4 ⚠️ 待决策者确认；P1 可为 `null` |
 | `model` | **issue #1088**：`runs.model` = **claim 时刻**属主 active FDE 绑定的主模型名快照（写入见 `model.md` §1.7）——答「**这次** run 用了哪个（claim 时刻）」，**不是** runner 回报的真值（runner 不回报；差异**不是硬上限**——连续成功心跳时约一个心跳周期，心跳失败时 agentd 不刷新缓存 ⇒ 更久，启动超时还会 fail-open 用占位模型名）。无绑定 / 脏绑定 / 迁移 0057 之前的历史行 ⇒ `null`（不是空串）。⚠ 与**会话** DTO 的 `model` 区分：会话那个是 **#1081 的读时派生值**（答「下一个 run 会用哪个」），**不随 `chat_sessions.model` 列被 0057 删除而消失**——列删了不等于 DTO 的 model 没了 |
 
+> ⚠ **上面的 JSON 示例里有 `rounds`，但它今天并不返回** [实测]：`handleGetRun`（`portal/src/http.js:5207`）只 SELECT `id / session_id / status / termination / usage / error / cancel_requested_at / queued_at / started_at / ended_at / model`（`:5213-5214`），响应体也只拼这几个键（`:5222-5231`）——没有 `rounds`，尽管那一列存在（`docs/data/schema.sql:204` `CREATE TABLE runs`、`:213 rounds`）且另一条读路径确实会选它（`portal/src/internal.js:260`，claim 载荷）。所以这是**读侧契约缺口**，不是迁移需求。本条保留自 2026-10-20 对 judge 分析件的独立复审件（一份带日期的文档，已删除）；那份复审同时更正了当初立项的理由：token 展示从不依赖 `rounds`——`usage` 本就在这份载荷上（`:5224`）[实测]。
+
 ### 4.2 会话 CRUD
 
 | 端点 | 请求 | 响应 |

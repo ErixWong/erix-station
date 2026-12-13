@@ -22,6 +22,8 @@
 | `workflow_dispatch` (ci.yml) | the gates; when `build_images=all`, the three-image build verification is added | same as above |
 | `workflow_dispatch` (release.yml) | `tag` is filled in by hand, running exactly the same release flow as a tag push | same as above |
 
+> ⚠ **A release run triggered by a tag push reports `event: push`, not `event: tag`** ([measured] 261012; the trigger is `on: push: tags: ['v*']` at `.github/workflows/release.yml:11-13`) — filtering the run list by `event=tag` finds nothing.
+
 ### 1.1 CI No Longer Triggers Automatically (261125 user ruling)
 
 **CI runs only on manual `workflow_dispatch`**: ① `node --check` + ② `npm ci` + `npm test`
@@ -310,6 +312,11 @@ Credentials land in `~/.docker/config.json`; after rotating the PAT you must log
    ```
 6. **Verify**: `docker image inspect --format '{{.Id}}' <the image that was pulled>` == the `imageId` in the list;
     `docker inspect -f '{{index .RepoDigests 0}}' <image>` retrieves the repo digest used by shape ①.
+ 7. **`docker manifest inspect` fails intermittently** ([measured] 261014) — the authoritative cross-check is `docker pull` plus
+    `docker image inspect --format '{{.Id}}'` against the `imageId` in the list, not that command's exit code.
+ 8. **The deployment evidence is a comparison, not a health check**: the manifest `imageId` ↔ `docker inspect -f '{{.Image}}' <container>` verbatim.
+    A `200` from `/healthz` only proves *some* container answers — an **old** container answers it too ([measured] 261014: a report of "already
+    deployed" while `.env` was still pinned to the previous version).
 
 ---
 
