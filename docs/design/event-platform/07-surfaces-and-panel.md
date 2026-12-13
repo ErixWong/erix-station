@@ -401,9 +401,9 @@ Two separate things: **the dropdown changes the configuration, the panel reads t
 
 ---
 
-## 11. 位置与形态：**覆盖式**抽屉，不是并排
+## 11. Position and shape: an **overlay** drawer, not side-by-side
 
-从会话头部的「自动化」chip 打开，形态**照抄** `DelegateChildDrawer.vue` 的现有实现：
+Opened from the "Automations" chip in the session header; the shape **copies verbatim** the existing implementation of `DelegateChildDrawer.vue`:
 
 ```
 DelegateChildDrawer.vue:217   <div class="fixed inset-0 z-50">
@@ -411,22 +411,22 @@ DelegateChildDrawer.vue:218     <div class="absolute inset-0 bg-black/40" @click
 DelegateChildDrawer.vue:225     class="absolute inset-y-0 right-0 w-full max-w-xl"
 ```
 
-⇒ 它是**全屏遮罩 + 右侧覆盖面板**（`max-w-xl` = 576px），**不是**「消息流变窄 + 右栏并排」。
+⇒ It is **a full-screen scrim + a right-side covering panel** (`max-w-xl` = 576px), **not** "the message stream narrows + a right column side by side".
 
-**本面板取 480–520px**（比 delegate 窄一档：宏流水没有子 run 的完整对话那么宽的需求）。
+**This panel takes 480–520px** (one notch narrower than delegate: the macro run stream has no need to be as wide as a sub-run's full conversation).
 
-⚠ **这一条是本文初稿的 blocker（已改）**：初稿写「形状照 delegate 抽屉」，却画了一个
-「左消息流 + 右面板」并排的线框 —— 两者布局后果完全不同（并排 ⇒ 消息流变窄；覆盖 ⇒ 消息流不变但被遮住）。
-**承诺必须只有一个。**
+⚠ **This item was a blocker in the first draft of this document (since changed)**: the draft wrote "the shape follows the delegate drawer", yet drew a
+"left message stream + right panel" side-by-side wireframe —— the two have completely different layout consequences (side by side ⇒ the message stream narrows; overlay ⇒ the message stream stays put but is covered).
+**There must be only one promise.**
 
-为什么用覆盖而不是并排：
+Why overlay rather than side-by-side:
 
-- **已有先例**：delegate 抽屉、`ModalShell` 都是遮罩层，站内没有「并排常驻面板」的范式
-- **没有证据证明「消息流与流水需同时可读」**：用户 90% 的时间在消息流里，
-  看流水时是「暂停读消息去查一件事」，不是「一边读一边查」
-- 并排会再拆一次已有工作区（`WorkbenchView.vue:324-336` 已经是「流 → 状态条 → 队列条 → 输入框」四段）
-- 侧栏底部堆叠区（`SidebarPanel.vue:401`）只有 `max-h-[50vh]` 一个滚动区，
-  且已被「监听段 + 目录树」占满 ⇒ **主入口不能放那里**
+- **There is precedent**: the delegate drawer and `ModalShell` are both scrim layers; the site has no "persistent side-by-side panel" paradigm
+- **Nothing proves that "the message stream and the run stream must be readable at the same time"**: users spend 90% of their time in the message stream,
+  and when they read the run stream they are "pausing the message stream to check one thing", not "reading and checking at once"
+- side-by-side would split the existing workbench all over again (`WorkbenchView.vue:324-336` is already four segments: "stream → status bar → queue bar → input box")
+- The stacked area at the bottom of the sidebar (`SidebarPanel.vue:401`) has a single scroll region, `max-h-[50vh]`,
+  and it is already filled by "the watch segment + the directory tree" ⇒ **the main entry cannot go there**
 
 ```
 ┌─ 消息流（被遮罩，关闭后位置不变）───────────────┐
