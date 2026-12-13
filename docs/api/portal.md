@@ -2294,28 +2294,28 @@ Errors:
 
 ### 4.5c `PUT /api/sessions/:id/coach` (coach S3: the switch and the interval)
 
-写 coach 配置，响应 `{ "coach": <CoachDTO> }`（来自 `RETURNING`）。属主鉴权同 §4.5b（`404 not_found`）。
+Writes the coach configuration; the response is `{ "coach": <CoachDTO> }` (from `RETURNING`). Owner authorization is the same as §4.5b (`404 not_found`).
 
-请求体（`enabled` / `interval_ms` 均可选，但**不得两者皆缺**）：
+Request body (`enabled` / `interval_ms` are both optional, but **both must not be absent**):
 
-- `enabled`：出现则必须是布尔。
-- `interval_ms`：出现则必须是整数且 `300000 ≤ x ≤ 14400000`。
-- 二者皆缺 ⇒ `400 validation_failed`。
+- `enabled`: if present it must be a boolean.
+- `interval_ms`: if present it must be an integer and `300000 ≤ x ≤ 14400000`.
+- both absent ⇒ `400 validation_failed`.
 
-语义：
+Semantics:
 
-- `enabled:true` 首次 ⇒ 建行并武装（`disabled_reason=NULL`）；曾关过 ⇒ `enabled=true, disabled_reason=NULL, nudge_count=0`（**不清 `nudged_day_count`**，否则关一下再开就绕过日上限）。
-- `enabled:false` ⇒ `enabled=false, disabled_reason='user_off', nudge_count=0`。
-- `interval_ms` 单写只改这一列。
+- `enabled:true` for the first time ⇒ the row is created and armed (`disabled_reason=NULL`); if it had been turned off before ⇒ `enabled=true, disabled_reason=NULL, nudge_count=0` (**`nudged_day_count` is NOT cleared**, otherwise switching off and on again would bypass the daily ceiling).
+- `enabled:false` ⇒ `enabled=false, disabled_reason='user_off', nudge_count=0`.
+- Writing `interval_ms` alone changes only that column.
 
-响应 `200`：`{ "coach": <CoachDTO> }`。
+Response `200`: `{ "coach": <CoachDTO> }`.
 
-错误：
+Errors:
 
-| HTTP | code | 场景 |
+| HTTP | code | scenario |
 |---|---|---|
-| 400 | `validation_failed` | `enabled` 非布尔 / `interval_ms` 非整数或越界 / 两字段皆缺（`details.field` 指出字段） |
-| 404 | `not_found` | session 不存在 / 不属本人 / 已归档 |
+| 400 | `validation_failed` | `enabled` is not a boolean / `interval_ms` is not an integer or out of bounds / both fields absent (`details.field` points at the field) |
+| 404 | `not_found` | session does not exist / is not owned by the caller / already archived |
 
 ### 4.5d `POST /api/sessions/:id/coach/check`（coach S3：立即检查）
 
