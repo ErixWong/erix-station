@@ -1,5 +1,7 @@
 # 05 · 第一版宏目录（决策：只做 E1 + E5；E2/E3/E4 挂账）
 
+> **Language:** English · [简体中文](05-first-macros.zh.md)
+
 > 状态：可研（2026-11-08）。上游：[09](03-macro-model-and-catalog.md) 的词汇表、[06](03-macro-model-and-catalog.md) 的五格、
 > [08](06-execution-and-recovery.md) 的会话口径。本文只回答一件事：**第一版配哪几条宏、每条填什么。**
 
