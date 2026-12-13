@@ -68,32 +68,32 @@ agentd runs each FDE serially. If five macros all fire at 09:00:00 ⇒ the 5th m
 
 ---
 
-## 3. 硬阻塞：「打卡」需要跨会话记忆，而 notes 作用域是 sessionId
+## 3. Hard blocker: "check-in" needs cross-session memory, but the notes scope is sessionId
 
-### 3.1 事实
+### 3.1 The facts
 
-**实测**（`runner/worker.js:537-557`）：notes 目录 = `<home>/sessions/<sessionId>/notes`，
-`scopeRef = sessionId`。⇒ **同一会话跨 run 可见，跨会话一行也看不到。**
+**[measured]** (`runner/worker.js:537-557`): the notes directory = `<home>/sessions/<sessionId>/notes`,
+`scopeRef = sessionId`. ⇒ **visible across runs within one session, but not one line is visible across sessions.**
 
-### 3.2 于是两难
+### 3.2 Hence the dilemma
 
-| 选 | 后果 |
+| Choice | consequence |
 |---|---|
-| **每天新建会话** | 昨天的 notes 看不见 ⇒ **员工每天失忆**（它不记得昨天做了什么、试过什么、踩了什么坑） |
-| **每天复用同一会话** | notes 可见 ⇒ 但长会话**砖化**风险（站内为账本形状修过六轮：分页切轮 / 链式 `partOf` / 未结清 `tool_use` / `:resume` 裸重放 / 归档膨胀 / 取错折叠行） |
+| **create a new session each day** | yesterday's notes are invisible ⇒ **the employee has amnesia every day** (it doesn't remember what it did yesterday, what it tried, or what pits it stepped in) |
+| **reuse the same session each day** | notes are visible ⇒ but there's a long-session **brick** risk (the site fixed the ledger shape over six rounds: paging split-round / chained `partOf` / unsettled `tool_use` / `:resume` raw replay / archive bloat / picking the wrong folded line) |
 
-### 3.3 结论：这是 [05](01-decision-and-feasibility.md) §18.2 那条缺口的**具体化**，不是细节
+### 3.3 Conclusion: this is the **concretization** of that gap in [05](01-decision-and-feasibility.md) §18.2, not a detail
 
-> **「跨会话的机器档案放哪」是打卡模式的地基。**
+> **Where the cross-session machine dossier goes is the foundation of the check-in mode.**
 
-方向很明确：**档案的锚要从 `sessionId` 抬到「目录」或「用户」**——
-因为打卡员工盯的是**目录**（这个项目的状态），不是**某次对话**。
-notes 的 key 已经是可排序的形态（`fold-20261026T021530Z-r57-s1`），把它从会话目录搬到
-`<home>/projects/<dir>/.erix-notes/` 或一个 DB 表，是**作用域参数**的改动，不是重写。
+The direction is clear: **the dossier's anchor must be lifted from `sessionId` up to "directory" or "user"** ——
+because what the check-in employee watches is the **directory** (the state of this project), not **some one conversation**.
+the notes key is already in a sortable shape (`fold-20261026T021530Z-r57-s1`); moving it from the session directory to
+`<home>/projects/<dir>/.erix-notes/` or a DB table is a change of the **scope parameter**, not a rewrite.
 
-⚠ **但不能简单搬**：notes 目前有「写者=读者」的假设（同一个 run 写的注，下一个 run 读）。
-跨会话后会出现**多个 run 同时写同一份档案** ⇒ 需要并发/覆盖语义（谁赢？追加还是替换？）。
-这条没想清楚之前，别动。
+⚠ **but it can't just be moved plainly**: notes currently assume "writer = reader" (the note one run writes is read by the next run).
+Across sessions you'll get **multiple runs writing the same dossier at once** ⇒ you need concurrency/overwrite semantics (who wins? append or replace?).
+Until this is thought through, don't touch it.
 
 ---
 
