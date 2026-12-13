@@ -5538,15 +5538,15 @@ The platform channel is **entirely outbound** (H-B D-5, issue #5): portal **does
 
 ---
 
-## 8. 前端 mock 指引（验收锚点）
+## 8. Frontend mock guidance (acceptance anchors)
 
-前端只依据本文开发时：
+When the frontend develops on this document alone:
 
-1. 所有响应按本文 schema 生成 mock；错误分支按 §1.2 / §6 的 `code` 表逐一覆盖（至少：`unauthorized` / `not_found` / `run_in_progress` / `rate_limited` / `container_unreachable` / `checkpoint_failed` 经 run 详情）。
-2. SSE mock：按 §5.3 清单逐类型发事件，`id` 递增；模拟断线后带 `Last-Event-ID` 重连，验证补发不漏（P2 验收的前端半边）。
-3. `messages.synthetic: true` 的消息必须有独立视觉标记（规格 §9.2 红线）。
-4. 预览 URL 一律取 `PortAllocation.url` 字段，禁止拼接域名（规格 §8.1 同源原则）。
-5. **能力位字段的 mock 基线（#472 片 A）**：mock `GET /api/me` 与两个登录端点的 `user` 时，**四处形状必须一致**（同一个构造点，见 §2.6 的「四条 user DTO 路径键集一致」）；`file_upload_enabled` 要能造出**三种**响应：`true` / `false` / **缺键**（三态 UI 与片 B 的按钮显隐判据都靠这三格，只 mock 两态就验不到「未知」那一格）。
+1. generate mocks for all responses per the schema of this document; the error branches are covered one by one per the `code` tables of §1.2 / §6 (at least: `unauthorized` / `not_found` / `run_in_progress` / `rate_limited` / `container_unreachable` / `checkpoint_failed` via the run details).
+2. SSE mock: send events type by type per the §5.3 list, with `id` increasing; after a simulated drop, reconnect carrying `Last-Event-ID` and verify that no catch-up emission is missed (the frontend half of the P2 acceptance).
+3. a message with `messages.synthetic: true` must have its own visual marker (spec §9.2 red line).
+4. a preview URL is always taken from the `PortAllocation.url` field; stitching the domain together is forbidden (spec §8.1 same-origin principle).
+5. **The mock baseline of the capability-bit fields (#472 slice A)**: when mocking the `user` of `GET /api/me` and of the two login endpoints, **the four shapes must be identical** (one single construction point, see "The four user DTO paths have identical key sets" in §2.6); `file_upload_enabled` must be able to produce **three** responses: `true` / `false` / **the key absent** (both the three-state UI and the button show/hide criterion of slice B lean on these three cells; mocking only two states never exercises the "unknown" cell).
 
 ---
 
