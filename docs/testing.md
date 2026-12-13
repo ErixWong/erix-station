@@ -712,34 +712,34 @@ The `validation_failed` of the internal channel and the public endpoints is **un
 | U10/U11 approvals | a duplicate creation returns the original ticket `200`, `409 approval_expired` for a late decision, U11 polling (portal §9.10) |
 | U12 release | the `requeued`/`failed_max_attempts`/`cancelled` three branches + duplicate-release idempotency + `409 lease_lost` (portal §9.11) |
 
-#### 3.6.3 与 `erix-agent` 的 `contract-tests` 接入方式
+#### 3.6.3 Integration with `erix-agent`'s `contract-tests`
 
-> 契约锚点：runner §1.3「契约测试 | `erix-agent/contract-tests` | `package.json:23-27` exports；`test/contract/index.js` 导出 `transcriptStoreContract` / `modelConfigProviderContract`」。**该包只导出 `.` / `./tools` / `./contract-tests`**，深路径导入会被 `ERR_PACKAGE_PATH_NOT_EXPORTED` 拒绝。
+> Contract anchor: runner §1.3 "contract tests | `erix-agent/contract-tests` | `package.json:23-27` exports; `test/contract/index.js` exports `transcriptStoreContract` / `modelConfigProviderContract`". **This package only exports `.` / `./tools` / `./contract-tests`**, and a deep-path import is rejected with `ERR_PACKAGE_PATH_NOT_EXPORTED`.
 
-接入步骤（**本文此前的「当前 `erix-agent` 尚未安装」已过期**，261128 现验：根 `package.json` 与 `runner/package.json` 均 pin `erix-agent` `0.34.0`（同日升号 #895，本文写作时是 0.33.0），且已有三个契约套件在跑 ⇒ §5 表第 4 行同步更正；下面的命令保留为「升级后重验导出面」的可复现配方）：
+Integration steps (**the earlier "current `erix-agent` is not yet installed" in this document is stale**; verified on 261128: both the root `package.json` and `runner/package.json` pin `erix-agent` `0.34.0` (bumped the same day, #895; it was 0.33.0 when this was written), and three contract suites are already running ⇒ row 4 of the §5 table is corrected in sync; the commands below are kept as a reproducible recipe for "re-verifying the export surface after an upgrade"):
 
 ```bash
-# 1) 安装并 pin（**版本 pin 以 `package.json` / `runner/package.json` 的 `erix-agent` 字段现读为准**，本文不写死版本号；规格 §14/§13.2）
+# 1) install and pin (**the version pin defers to reading the `erix-agent` field of `package.json` / `runner/package.json` now**; this document does not hardcode a version number; spec §14/§13.2)
 ERIX_AGENT_VERSION="$(node -p "require('./package.json').dependencies['erix-agent']")"
 npm install "erix-agent@$ERIX_AGENT_VERSION"
 
-# 2) 验证导出面（只允许这三个入口）
+# 2) verify the export surface (only these three entrypoints are allowed)
 node --input-type=module -e \
   "import('erix-agent/contract-tests').then(m => { console.log(Object.keys(m).sort().join(',')); })"
-# 期望输出包含：transcriptStoreContract,modelConfigProviderContract（261128 现读 **0.34.0**：该子路径共导出 12 个契约，两个名字都在内 ⇒ 期望成立；0.33.0 同测亦为 12 个、名单一字未变；`erix-agent/tools/jail` 仍报 `ERR_PACKAGE_PATH_NOT_EXPORTED`）
+# the expected output contains: transcriptStoreContract,modelConfigProviderContract (read now on 261128 at **0.34.0**: this subpath exports 12 contracts in total, both names are among them ⇒ the expectation holds; 0.33.0 measured the same way is also 12 and the list is unchanged word for word; `erix-agent/tools/jail` still reports `ERR_PACKAGE_PATH_NOT_EXPORTED`)
 
-# 3) 深路径导入必须被拒（负向断言）
+# 3) a deep-path import must be rejected (negative assertion)
 node --input-type=module -e \
   "import('erix-agent/tools/jail').then(() => process.exit(1), e => { console.log(e.code); process.exit(e.code === 'ERR_PACKAGE_PATH_NOT_EXPORTED' ? 0 : 1); })"
-# 期望输出：ERR_PACKAGE_PATH_NOT_EXPORTED（退出码 0）
+# expected output: ERR_PACKAGE_PATH_NOT_EXPORTED (exit code 0)
 ```
 
-接入落点（**逐条标「已接入 / 未接入」，判据是仓内现读的导入点，不是本文的意愿**）：
+Integration landing points (**mark each item "integrated / not integrated", the criterion is the import points read from within the repo, not the intent of this document**):
 
-- **store adapter 契约测试**（✅ **已接入**：`runner/test/store-contract.test.js`、`portal/test/transcript-store.test.js` 均 `import { transcriptStoreContract } from 'erix-agent/contract-tests'`）：用 `transcriptStoreContract` 跑**本平台的 HTTP store adapter**（实现 `TranscriptStore` 现役方法，映射到 portal internal U5–U7 与 run-state 端点；**U8/U9（run snapshot）已随 #640 退役**，runner §9.1）。跑法：起 in-process stub 实现这些端点（§2.1 fake），adapter 指向 stub，contract 测试逐方法断言。**这验证的是「我们的 adapter 满足上游 store 接口语义」，不是验证 portal 业务逻辑**。
-- **config provider 契约测试**（❌ **未接入 ⇒ 真缺口**：`grep -rnw modelConfigProviderContract` 在 `portal/`、`runner/`、`test/` 的全部 `*.js`/`*.mjs`/`*.ts`/`*.vue` 里 **0 命中**，只在本文与 [`design/runner-integration.md`](design/runner-integration.md) §1.3 的表里被点名（文档里的条数会随本文自身改动而变，别抄数字，判据就是上面那条 `grep -rnw`）⇒ 那些位置写的是**期望**而非现状；⚠ 引擎侧**确有**该导出，261128 现读 0.34.0 的 `erix-agent/contract-tests` 导出面含 `modelConfigProviderContract`（该子路径 12 个契约，0.33.0→0.34.0 名单一字未变） ⇒ 缺的是**本站没有跑它**，不是上游没有）。要补的内容：用 `modelConfigProviderContract` 跑**本平台物化的 `config.json`**（顶层键 `slots` + 占位 key + `endpoint=https://llm.<base>/v1` + `default/audit/fold` 三 slot，user-space §4.3.2）经 `createJsonFileModelConfigProvider` 解析的结果——断言三个 slot 可解析、占位 key 可读（真实 key 由 Traefik 注入，容器内零凭据，runner §11.1）。本站**已在用**那个 provider（`runner/worker.js` 导 `createJsonFileModelConfigProvider`），只是没跑上游契约套件 ⇒ 缺口是「装配没被上游语义钉住」，不是「功能没做」。
-- **其它已接入的套件**（本文此前未登记）：`runner/test/file-tools-contract.test.js` 跑 `fileToolsContract`（issue #228）、`runner/test/tool-result-envelope-contract.test.js` 跑 `toolResultEnvelopeContract` ⇒ 判据是这两个文件的 `import ... from 'erix-agent/contract-tests'`。反面一例：`engineApiContract` 已不再被本站接入（`portal/src/display-projection.js` 之后，见 `portal/test/engine-upgrade-299.test.js` 的注记）。
-- **CI 接入**：规格 §13.2-6「`erix-agent/contract-tests` 应接入 CI（长期运行的宿主必需）」——落点为 `npm test` 的一个子集（`contract-tests` 目录），随全绿门槛执行。✅ 已成立：上面点名的三个套件都在 `node --test` 的根发现面内（`runner/test/*.js` 与 `portal/test/*.js`），随 `npm test` 跑（`ci.yml` 步骤 ②）。
+- **store adapter contract test** (✅ **integrated**: `runner/test/store-contract.test.js` and `portal/test/transcript-store.test.js` both `import { transcriptStoreContract } from 'erix-agent/contract-tests'`): use `transcriptStoreContract` to run **this platform's HTTP store adapter** (implementing the current methods of `TranscriptStore`, mapped to portal internal U5–U7 and the run-state endpoints; **U8/U9 (run snapshot) was retired with #640**, runner §9.1). How to run: start an in-process stub implementing these endpoints (§2.1 fake), point the adapter at the stub, and have the contract test assert method by method. **This verifies that "our adapter satisfies the upstream store interface semantics", not the portal's business logic**.
+- **config provider contract test** (❌ **not integrated ⇒ a real gap**: `grep -rnw modelConfigProviderContract` has **0 hits** across all `*.js`/`*.mjs`/`*.ts`/`*.vue` files in `portal/`, `runner/`, `test/`; it is named only in this document and in the table of [`design/runner-integration.md`](design/runner-integration.md) §1.3 (the number of mentions in a document changes as this document itself is edited, so do not copy the number — the criterion is that `grep -rnw` above) ⇒ what those places state is an **expectation**, not the current state; ⚠ the engine side **does have** this export, on 261128 the `erix-agent/contract-tests` export surface read at 0.34.0 contains `modelConfigProviderContract` (this subpath has 12 contracts, the list is unchanged word for word from 0.33.0→0.34.0) ⇒ what is missing is **this site not running it**, not the upstream lacking it). What to fill in: use `modelConfigProviderContract` to run the result of parsing **this platform's materialized `config.json`** (top-level key `slots` + placeholder key + `endpoint=https://llm.<base>/v1` + the `default/audit/fold` three slots, user-space §4.3.2) through `createJsonFileModelConfigProvider` — assert that the three slots parse, the placeholder key is readable (the real key is injected by Traefik, zero credentials inside the container, runner §11.1). This site **already uses** that provider (`runner/worker.js` imports `createJsonFileModelConfigProvider`); it just has not run the upstream contract suite ⇒ the gap is "the assembly is not pinned by the upstream semantics", not "the feature is not done".
+- **other already-integrated suites** (not registered in this document before): `runner/test/file-tools-contract.test.js` runs `fileToolsContract` (issue #228), and `runner/test/tool-result-envelope-contract.test.js` runs `toolResultEnvelopeContract` ⇒ the criterion is the `import ... from 'erix-agent/contract-tests'` in these two files. A counterexample: `engineApiContract` is no longer integrated by this site (after `portal/src/display-projection.js`, see the note in `portal/test/engine-upgrade-299.test.js`).
+- **CI integration**: spec §13.2-6 "`erix-agent/contract-tests` should be integrated into CI (required for a long-running host)" — the landing point is a subset of `npm test` (the `contract-tests` directory), executed together with the all-green gate. ✅ already satisfied: the three suites named above are all within `node --test`'s root discovery surface (`runner/test/*.js` and `portal/test/*.js`), run with `npm test` (`ci.yml` step ②).
 
 ### 3.7 浏览器验证流程（playwright MCP → 截图 → vision MCP；守不变式 2，P1 验收主链路）
 
