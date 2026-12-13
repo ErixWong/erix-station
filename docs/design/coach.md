@@ -555,21 +555,21 @@ npm run check:doc-impl         # when this lands, api/portal.md (routes) and dat
 npm run check:agents-hotlayer  # only needed when AGENTS.md changes
 ```
 
-### 13.3 真机验收（**判定用桩**，不许靠"让模型恰好判 CONTINUE"）
+### 13.3 The real-deployment acceptance run (**stub the verdict**; you must not lean on "let the model happen to judge CONTINUE")
 
-判定器是注入缝：`COACH_JUDGE_STUB=done|continue|blocked|garbage` **且** `ERIX_COACH_ALLOW_STUB=1` 才生效
-（两个都要；显式旗标而不是看 `NODE_ENV`——容器里 `NODE_ENV=production` 恒真，拿它当门等于真机验收用不了桩）。
-生效时面板状态里明写"判定：stub"（不许让人把桩当成真判官）。真机六步全部用桩跑**另加一步真模型 smoke**（不要求特定判定）。
+The judge is an injection seam: `COACH_JUDGE_STUB=done|continue|blocked|garbage` **and** `ERIX_COACH_ALLOW_STUB=1` both have to be set before a stub takes effect
+(both are required; an explicit flag rather than looking at `NODE_ENV` — inside the container `NODE_ENV=production` is always true, so using it as the gate would mean the real-deployment acceptance run could not use a stub at all).
+When it is in effect the panel's state row says in plain words that the verdict came from `stub` (nobody may mistake a stub for the real judge — the stub marker the code actually emits is pinned at portal/src/coach-judge.js:165-166). All six real-run steps run on a stub, **plus one extra real-model smoke step** (no specific verdict is required).
 
-1. 开一个会话 → 点开关 → 面板显示"已武装 · N 分钟后检查"。
-2. `COACH_JUDGE_STUB=continue` → 点「现在检查一次」→ 会话里出现一条**系统注入**样式的督促，`last_activity_at` 没变，
-   该 run 的 `run_state->>'host_coach' = 'true'`。
-3. `COACH_JUDGE_STUB=done` → 点「现在检查一次」→ 开关自动变 `教练 · 已完成` + 铃铛一条通知 + 面板 15s 内自己刷新。
-4. 用户按「停止」→ chip 变 `教练 · 你按了停止`（判据：`disabled_reason='user_stop'`，且**平台侧**中断（重建容器）不会触发它）。
-5. `COACH_JUDGE_STUB=garbage` → 连点两次「现在检查一次」→ 第二次 409 `coach_busy` 或 `degraded`；连续 2 次 ⇒ 自动关 + 通知。
-6. 连续 3 次督促后看自动改名：标题素材仍是用户原话、且没有多触发一次改名（§7.2）。
-7. 关掉开关 → chip 显示 `教练 关`，`GET /api/sessions/:id` 的 `coach.enabled=false`。
-8. 真模型 smoke：`COACH_JUDGE_STUB` 不设 → 点「现在检查一次」→ 不报错、`last_verdict` 是四值之一（**不要求**具体判定）。
+1. Open a session → click the switch → the panel shows `已武装 · N 分钟后检查`.
+2. `COACH_JUDGE_STUB=continue` → click `现在检查一次` → a **system-injected** styled nudge appears in the session, `last_activity_at` has not changed,
+   and that run carries `run_state->>'host_coach' = 'true'`.
+3. `COACH_JUDGE_STUB=done` → click `现在检查一次` → the switch flips itself to `教练 · 已完成` + one bell notification + the panel refreshes on its own within 15s.
+4. The user presses `停止` → the chip becomes `教练 · 你按了停止` (the criterion: `disabled_reason='user_stop'`, and a **platform-side** interruption — rebuilding the container — does not trigger it).
+5. `COACH_JUDGE_STUB=garbage` → click `现在检查一次` twice in a row → the second click gives 409 `coach_busy` or `degraded`; 2 in a row ⇒ auto-off + a notification.
+6. After 3 nudges in a row, check the auto-rename: the title material is still the user's own words, and no extra rename was triggered (§7.2).
+7. Switch the toggle off → the chip shows `教练 关`, and `GET /api/sessions/:id` reports `coach.enabled=false`.
+8. Real-model smoke: leave `COACH_JUDGE_STUB` unset → click `现在检查一次` → nothing errors, and `last_verdict` is one of the four values (a specific verdict is **not required**).
 
 ---
 
