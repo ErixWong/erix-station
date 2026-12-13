@@ -1,44 +1,44 @@
-# 能力市场（技能市场）契约 — P0
+# Capability market (skill market) contract — P0
 
 > **Language:** English · [简体中文](capability-market.zh.md)
 
-> 定位：**平台把「技能包」物化成按 FDE 授权的只读快照（`platform/skills` → 容器 `/run/erix/skills`，ro），
-> 并把「模型怎么知道有这个东西」变成宿主侧确定性注入**。管理台负责发布/下线，工作台负责浏览/安装/启用。
-> ⚠ **#946 起落点已改**：技能不再铺在 `~/.erix/skills/`，而是平台持有的内容哈希快照（旧目录仅留读兼容、
-> loader 已不再看见）——快照/指针/回滚见 `skill-snapshot-2026-11-29.md`。
-> ⚠ **MCP 消费者已交付**（#946 阶段 2a–3d，`2026-11-30`）：`kind='mcp'` 不再 409，run 内 stdio / 远端
-> HTTP / **平台侧共享 hub（形态③）** 三种都能装能跑；协议契约、平台凭据文件、授权判据、指标口径见
-> [`mcp-integration.md`](mcp-integration.md) 开头那节「现状」。本页只讲「包」与市场通用契约。
+> Positioning: **the platform materializes a "skill package" into a per-FDE-authorized read-only snapshot (`platform/skills` → in the container `/run/erix/skills`, ro),
+> and turns "how the model knows this thing exists" into a deterministic host-side injection**. The admin console owns publish/retire; the workbench owns browse/install/enable.
+> ⚠ **Since #946 the landing point has changed**: skills are no longer laid down in `~/.erix/skills/`, but in a platform-held content-hash snapshot (the old directory keeps read compatibility only,
+> and the loader no longer sees it) — for snapshots / pointers / rollback see `skill-snapshot-2026-11-29.md`.
+> ⚠ **The MCP consumer has shipped** (#946 phases 2a–3d, `2026-11-30`): `kind='mcp'` is no longer 409; in-run stdio / remote
+> HTTP / **platform-side shared hub (form ③)** — all three can be installed and run; the protocol contract, the platform credential file, the authorization criteria, and the metric definitions are in
+> [`mcp-integration.md`](mcp-integration.md), in its opening "current status" (「现状」) section. This page covers only the "package" concept and the general market contract.
 >
-> 三层机制分开看（设计讨论 2026-11-16）：
-> - **L1 落盘面**：包目录 + 脚本 + 依赖 ⇒ 平台一次性写入，属主 `erix`(1000):1000
-> - **L2 工具面**：`buildSkillTools` 把每个技能的 `tools[]` 全额铺进模型 schema（**每轮都发**）
-> - **L3 上下文面**：今天只有 tool `description`；本设计新增宿主注入的「平台技能」段
+> Look at the three mechanism layers separately (design discussion 2026-11-16):
+> - **L1 landing plane**: package directory + scripts + dependencies ⇒ written once by the platform, owner `erix`(1000):1000
+> - **L2 tool plane**: `buildSkillTools` lays every skill's `tools[]` in full into the model schema (**sent every turn**)
+> - **L3 context plane**: today there is only the tool `description`; this design adds a host-injected "platform skills" (「平台技能」) section
 
-## 1. 三条硬约束（先读）
+## 1. Three hard constraints (read first)
 
-1. **平台不执行技能代码**。portal **绝不** `import()` 技能模块做校验——那是把不可信代码放进 portal
-   进程。校验只做静态（文件名/大小/源码正则/manifest 声明），**真正的运行时校验由 loader 在 FDE 里做**
-   （loader 的 `errors` 只让该技能被跳过，不打死 run）。
-2. **平台不新增依赖**。包传输用 **JSON bundle**（`{files:[{path, content_base64}]}`），不用 zip：
-   Node 没有内置解压，为 P0 引 `adm-zip`/`yauzl` 不划算；zip 支持归 P1。
-3. **`~/.erix` 里新增任何物化文件，必须先把它钉进秘密扫描用例**（`docs/design/user-space.md` §4.1.2）。
-   ⇒ 新增 `~/.erix/capabilities.json` 必须同时给 `portal/test/materializer.test.js` 补一条「无秘密」用例。
+1. **The platform does not execute skill code**. portal **never** `import()`s a skill module for validation — that would put untrusted code into the
+   portal process. Validation is static only (file names / sizes / source regexes / manifest declarations); **the real runtime validation is done by the loader inside the FDE**
+   (the loader's `errors` only cause that skill to be skipped, they do not kill the run).
+2. **The platform adds no new dependencies**. Package transfer uses a **JSON bundle** (`{files:[{path, content_base64}]}`), not zip:
+   Node has no built-in decompression, and pulling in `adm-zip`/`yauzl` for P0 is not worth it; zip support belongs to P1.
+3. **Any materialized file newly added under `~/.erix` must first be pinned into a secret-scan test case** (`docs/design/user-space.md` §4.1.2).
+   ⇒ adding `~/.erix/capabilities.json` must, at the same time, add a "no secrets" case to `portal/test/materializer.test.js`.
 
-## 2. 数据模型（迁移 `deploy/migrations/0039-capability-market.sql`）
+## 2. Data model (migration `deploy/migrations/0039-capability-market.sql`)
 
-沿用本仓现状：**uuid 主键**（不是全局 §3.4 的字符串 ID——本仓 DDL 全是 uuid，跟随仓库事实）、
-snake_case、`timestamptz`。
+Following this repo's status quo: **uuid primary key** (not the global §3.4 string ID — this repo's DDL is all uuid, following the repo's fact),
+snake_case, `timestamptz`.
 
 ```sql
 CREATE TABLE capability_items (
   id                uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   kind              text NOT NULL DEFAULT 'skill' CHECK (kind IN ('skill','mcp')),
-  slug              text NOT NULL UNIQUE,           -- 目录名 = slug（唯一、^[a-z0-9][a-z0-9-]{0,63}$）
+  slug              text NOT NULL UNIQUE,           -- directory name = slug (unique, ^[a-z0-9][a-z0-9-]{0,63}$)
   name              text NOT NULL,
-  summary           text NOT NULL,                  -- 一句话（列表卡片）
-  when_to_use       text NOT NULL,                  -- 「何时用」——L3 的路由信号，必填
-  description_md    text NOT NULL DEFAULT '',       -- 详情页正文（可空）
+  summary           text NOT NULL,                  -- one sentence (list card)
+  when_to_use       text NOT NULL,                  -- "when to use" — the L3 routing signal, required
+  description_md    text NOT NULL DEFAULT '',       -- detail-page body (may be empty)
   version           text NOT NULL,
   author            text,
   tags              text[] NOT NULL DEFAULT '{}',
@@ -54,11 +54,11 @@ CREATE TABLE capability_items (
   updated_at        timestamptz NOT NULL DEFAULT now()
 );
 
--- 包内容：按 (item, version) 存，**不可变**（改版 = 新增行 + items.version 前移）
+-- package content: stored by (item, version), **immutable** (a revision = a new row + items.version advanced forward)
 CREATE TABLE capability_files (
   item_id  uuid NOT NULL REFERENCES capability_items (id) ON DELETE CASCADE,
   version  text NOT NULL,
-  path     text NOT NULL,        -- 相对路径，已校验（无绝对路径/无 .. /无符号链接）
+  path     text NOT NULL,        -- relative path, validated (no absolute path / no .. / no symlink)
   content  bytea NOT NULL,
   bytes    int  NOT NULL,
   PRIMARY KEY (item_id, version, path)
