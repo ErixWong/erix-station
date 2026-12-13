@@ -1,40 +1,40 @@
-# 06 · 执行与回灌：打卡、审查、失败恢复
+# 06 · Execution and Feedback: Check-in, Review, Failure Recovery
 
 > **Language:** English · [简体中文](06-execution-and-recovery.zh.md)
 
-> 状态：可研（2026-11-07）。来源：一个具体问题——**「每天打卡自动跑 subagent 可以吗？自动开新 session 呢？」**
-> 答案分三段：`subagent` 不需要；新会话可以但要一起做三件事；**而「打卡」本身暴露了一个硬阻塞**。
+> Status: feasibility (2026-11-07). Source: one concrete question —— **"can the daily check-in run a subagent automatically? what about opening a new session automatically?"**
+> The answer comes in three parts: `subagent` is not needed; a new session is fine but three things must be done together; **and "check-in" itself exposes a hard blocker**.
 
 ---
 
-## 1. 「跑 subagent」：不需要，而且现在也做不到
+## 1. "Run a subagent": not needed, and it can't be done right now either
 
-### 1.1 现在做不到（是决定，不是缺陷）
+### 1.1 It can't be done right now (a decision, not a defect)
 
-station **故意没接** delegation 面：`createDelegateTool` / `config.run.parentRunId` / 五个端口
-（`runChild` / `notifyParent` / `transcriptPathFor` / `cwdFor` / `isProcessAlive`）一律不接。理由三条：
+station **deliberately left out** the delegation surface: `createDelegateTool` / `config.run.parentRunId` / the five ports
+(`runChild` / `notifyParent` / `transcriptPathFor` / `cwdFor` / `isProcessAlive`) are all left unwired. Three reasons:
 
-1. runner 没有「启动子 run」的原语——**一个 run = 一个 worker 子进程，由 agentd fork**。
-2. 名册目录 `~/.erix/delegation/` 是**共享**的；不接 `isProcessAlive` 就没有陈旧记录清理，别的进程能改写你那条。
-3. 容器级 `capacity=2` 让并行收益很小（而且同一 cwd 并发写会互相踩）。
+1. the runner has no primitive for "launching a child run" —— **one run = one worker subprocess, forked by agentd**.
+2. the roster directory `~/.erix/delegation/` is **shared**; without wiring `isProcessAlive` there is no cleanup of stale records, and another process can overwrite your entry.
+3. container-level `capacity=2` makes the payoff from parallelism small (and concurrent writes in the same cwd step on each other).
 
-### 1.2 但「打卡派活」不需要它
+### 1.2 But "dispatching work at check-in" doesn't need it
 
-**一个 run 内部就能串行干多件事**（工具循环）。subagent 的真实价值只有两个：
+**you can do many things serially inside a single run** (the tool loop). The real value of a subagent is only twofold:
 
-| subagent 的价值 | 在 station 里成立吗 |
+| subagent's value | does it hold in station |
 |---|---|
-| **并行**（同时查三个仓库） | ❌ 容器只有 2 个槽，并行只是换个地方排队 |
-| **上下文隔离**（子任务不污染主上下文） | ⚠ 有价值，但折叠（`fold-llm`）已经承担了大半 |
+| **parallelism** (query three repos at once) | ❌ the container has only 2 slots, so parallelism is just queuing somewhere else |
+| **context isolation** (subtasks don't pollute the main context) | ⚠ valuable, but folding (`fold-llm`) already carries most of it |
 
-⇒ **要「每天干三件事」，有两条路，选第二条：**
+⇒ **to "do three things every day" there are two paths; pick the second:**
 
-| 路 | 形态 | 成败可见性 | 计费 |
+| Path | shape | success/failure visibility | billing |
 |---|---|---|---|
-| 一条宏起一个 run 干三件事 | 模型自己拆 | 三件事一起成/一起败 | 一个 run 的账 |
-| **三条宏各起一个 run** | 三个独立 run | **各自独立** | **各自独立** |
+| one macro starts one run to do three things | the model splits it itself | all three succeed/fail together | the bill of one run |
+| **three macros each start a run** | three independent runs | **each independent** | **each independent** |
 
-打卡场景必须选后者：**独立失败可见性比省一个 run 的钱重要得多。**
+The check-in scenario must pick the latter: **independent failure visibility matters far more than saving the cost of one run.**
 
 ---
 
