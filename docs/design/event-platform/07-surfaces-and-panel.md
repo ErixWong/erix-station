@@ -386,18 +386,18 @@ the release cost is "one PR", not "an architecture change".
 
 ---
 
-## 10. 单位必须是「一次触发」，不是「一条配置」
+## 10. The unit must be "one trigger", not "one configuration"
 
-| 视角 | 一行是什么 | 能回答 | 不能回答 |
+| Perspective | what one row is | what it can answer | what it cannot answer |
 |---|---|---|---|
-| **配置列表** | 一条已启用的模板 | 开了没有、参数是什么 | 它到底跑过没有 |
-| **触发流水** | 一次 trigger → action → result | 什么时候为什么动了、动了什么、结果如何 | 现在开了哪些 |
+| **Configuration list** | one enabled template | whether it is switched on, what the parameters are | whether it ever actually ran |
+| **Trigger stream** | one trigger → action → result | when it moved and why, what it touched, what the result was | which ones are enabled right now |
 
-用户要的是**第二种**。第一种只能证明"我点了开关"，第二种才能证明"系统真的在替我干活"
-—— 而后者才是这个平台的全部价值（[README](README.md) §14 第 8 条：「把我自己从八千行仪式里赎出多少小时」）。
+What the user wants is **the second one**. The first can only prove "I flipped a switch"; only the second can prove "the system really is working on my behalf"
+—— and the latter is the entire value of this platform ([README](README.md) §14 item 8: "how many hours it buys me back out of eight thousand lines of ritual").
 
-⚠ **配置入口仍然要有**（[12](07-surfaces-and-panel.md) §3 的下拉），但它只是入口，不是证据。
-两个东西分开：**下拉改配置，面板看流水。**
+⚠ **The configuration entry still has to exist** (the dropdown in [12](07-surfaces-and-panel.md) §3), but it is only an entry, not evidence.
+Two separate things: **the dropdown changes the configuration, the panel reads the run stream.**
 
 ---
 
