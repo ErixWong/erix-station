@@ -1,23 +1,23 @@
-# 08 · 值守与审查（框架定稿草稿）
+# 08 · Watch and Review (framework finalization draft)
 
 > **Language:** English · [简体中文](08-watch-and-review.zh.md)
 
-> 状态：**草稿，2026-11-15，待评审**。上游 [05](05-first-macros.md)（第一版宏）、
-> [06](06-execution-and-recovery.md)（回灌）、[07](07-surfaces-and-panel.md)（界面）。
-> 本文是这几轮讨论的收口：**一条链、一个判决者、一次回灌**。
-> 结论标注沿用【实测】/【推断】/【未验】。
+> Status: **draft, 2026-11-15, pending review**. Upstream: [05](05-first-macros.md) (the first version's macros),
+> [06](06-execution-and-recovery.md) (feeding results back), [07](07-surfaces-and-panel.md) (surfaces).
+> This document closes out those rounds of discussion: **one chain, one verdict-maker, one feed-back**.
+> The conclusion markers follow 【实测】([measured]) / 【推断】([inference]) / 【未验】([unverified]).
 
 ---
 
-## 0. 一句话
+## 0. In one sentence
 
-> **会话停下 → 平台把事实摆到审查 agent 眼前（不下判决）→ agent 判 → 不过就一句话要求整改 →
-> 灌回原会话 → 再判一次 → 再不过转人工。**
+> **The session stops → the platform lays the facts out in front of the review agent (it passes no verdict) → the agent judges → if it does not pass, a single sentence demands rectification →
+> it is fed back into the original session → judged again → if it still does not pass, it goes to a human.**
 >
-> ⚠ 只有 `red` 走「整改 → 回灌」。`needs-human` 直接转人工，**不回灌**（§6.2）。
+> ⚠ Only `red` takes the "rectify → feed back" path. `needs-human` goes straight to a human, **it is not fed back** (§6.2).
 
-**M9 只有一个判决者。** 平台只**采集事实**、不替 agent 下结论；
-（范围仅限 M9：`02`/`05`/`06` 里其他宏的机械判据照旧，见 §1。）
+**M9 has exactly one verdict-maker.** The platform only **collects facts**; it never draws conclusions on the agent's behalf;
+(scope limited to M9: the mechanical criteria of the other macros in `02`/`05`/`06` stay as they are, see §1.)
 
 ## 1. 为什么 M9 不设「机械判据层」（范围：只限 M9）
 
