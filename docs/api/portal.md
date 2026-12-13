@@ -2255,26 +2255,26 @@ Errors:
 | 409 | `no_user_messages` | the session has no user message yet (no usable context) |
 | 502 | `llm_upstream_failed` | upstream timeout / non-2xx / the response carries no usable title. `details` gives a structured reason (`{reason: 'timeout', timeoutMs}` / `{reason: 'network'}` / `{reason: 'upstream_status', status}`), and **carries only the status code and the time limit, never the key** (the `details` add-on structure in use since #255, see the error body in §2) |
 
-### 4.5b `GET /api/sessions/:id/coach`（coach S3，工单 `feat-261130-17`：读进度教练态）
+### 4.5b `GET /api/sessions/:id/coach` (coach S3, ticket `feat-261130-17`: read the progress-coach state)
 
-读该会话的 coach 态，包成 `{ "coach": <CoachDTO> }`。属主鉴权同 §4.2 `PATCH` / §4.5a（非属主 / 不存在 / 已归档 → `404 not_found`，不泄露存在性）。
+Reads the coach state of the session, wrapped as `{ "coach": <CoachDTO> }`. Owner authorization is the same as §4.2 `PATCH` / §4.5a (not the owner / does not exist / already archived → `404 not_found`, existence is not leaked).
 
-**CoachDTO**（`GET` / `PUT` / `POST /check` 三处同一形状）：
+**CoachDTO** (one and the same shape in all three places: `GET` / `PUT` / `POST /check`):
 
-| 键 | 类型 | 含义 |
+| Key | Type | Meaning |
 |---|---|---|
-| `enabled` | boolean | 是否武装（有行且 `enabled` 为真） |
-| `interval_ms` | number | 检查间隔（毫秒） |
-| `state` | string | `off`/`done`/`blocked`/`escalated`/`user_stop`/`archived`/`degraded`/`checking`/`waiting`/`due` 之一。**是派生值**：由 `deriveCoachState` 现算，非落库列 |
-| `nudge_count` | number | 本轮已提醒次数 |
-| `checked_at` | string\|null | 最近一次判定完成时刻（ISO） |
-| `ticked_at` | string\|null | 最近一次 tick 时刻 |
-| `nudged_at` | string\|null | 最近一次投递 nudge 的时刻 |
-| `next_check_at` | string\|null | 下一次到点时刻 = 最后终态 run 的 `ended_at` + `effectiveIntervalMs`（无终态 run ⇒ `null`） |
-| `last_verdict` | string\|null | `done`/`continue`/`blocked`/`unclassified` 或 `null` |
-| `last_advice` | string\|null | 上次建议正文 |
-| `last_error` | string\|null | 上次判定/投递错误 |
-| `disabled_reason` | string\|null | `user_off`/`done`/`blocked`/`escalated`/`user_stop`/`degraded`/`archived` 或 `null` |
+| `enabled` | boolean | whether it is armed (a row exists and `enabled` is truthy) |
+| `interval_ms` | number | check interval (milliseconds) |
+| `state` | string | one of `off`/`done`/`blocked`/`escalated`/`user_stop`/`archived`/`degraded`/`checking`/`waiting`/`due`. **It is a derived value**: computed on the spot by `deriveCoachState`, not a stored column |
+| `nudge_count` | number | how many reminders this round has already sent |
+| `checked_at` | string\|null | time the last verdict finished (ISO) |
+| `ticked_at` | string\|null | time of the most recent tick |
+| `nudged_at` | string\|null | time the most recent nudge was delivered |
+| `next_check_at` | string\|null | next due time = the `ended_at` of the latest terminal run + `effectiveIntervalMs` (no terminal run ⇒ `null`) |
+| `last_verdict` | string\|null | `done`/`continue`/`blocked`/`unclassified` or `null` |
+| `last_advice` | string\|null | the text of the last piece of advice |
+| `last_error` | string\|null | the last verdict/delivery error |
+| `disabled_reason` | string\|null | `user_off`/`done`/`blocked`/`escalated`/`user_stop`/`degraded`/`archived` or `null` |
 
 > **没有 coach 行 = 关**：返回 `{ enabled:false, interval_ms:1200000, state:'off', nudge_count:0, 其余 null }`，**不建行**（读不产生副作用）。
 
