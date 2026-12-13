@@ -495,38 +495,38 @@ SQL
 
 Verdict: the dummy containers are reachable from the host (`docker run --rm --network host $CURL_IMAGE -s http://$FA_IP:4000` and `... http://$FB_IP:4000` both return the whoami echo), and the reconciler can use these rows to create/delete the corresponding Traefik routes (§3.5).
 
-#### 2.2.4 测试数据清理约定（硬规则）
+#### 2.2.4 Test-data cleanup conventions (hard rules)
 
-- **一次性容器/网络**：一律 `--rm` + `docker rm -f`/`docker network rm`，名字带 `-test`/`-$RANDOM` 前缀，**绝不**与生产栈命名（`station-db`、`fde-<name>`、`backend`）冲突。
-- **临时 DB**：用完 `docker rm -f`（`--rm` 已保证），**不落宿主卷**（不挂 `/docker/station-db`），数据随容器消失。
-- **宿主 bind mount**：集成测试若需物化，写入 `$(mktemp -d)` 临时目录注入（§2.1），**不写 `/srv/erix/users`**；测试结束 `rm -rf`。
-- **失败兜底**：测试脚本用 `trap '... cleanup ...' EXIT` 保证断言失败也清理临时容器/网络/目录；CI/本地留有 `docker ps -a` 断言「无 `station-test-*` 残留」。
-- **清理断言**：集成测试最后一条断言 = 残留检查（`docker ps -a --filter name=station-test-` 为空、`docker network ls --filter name=station-test-net-` 为空）。
+- **Disposable containers/networks**: always `--rm` + `docker rm -f`/`docker network rm`, with a `-test`/`-$RANDOM` prefix in the name, and **never** colliding with the production stack's names (`station-db`, `fde-<name>`, `backend`).
+- **Temporary DB**: after use, `docker rm -f` (`--rm` already guarantees it), **no host volume** (don't mount `/docker/station-db`); the data disappears with the container.
+- **Host bind mounts**: if an integration test needs materialization, write into a `$(mktemp -d)` temp directory injected (§2.1), **do not write `/srv/erix/users`**; `rm -rf` at the end of the test.
+- **Failure fallback**: test scripts use `trap '... cleanup ...' EXIT` so that even an assertion failure cleans up the temp containers/networks/directories; both CI and local keep a `docker ps -a` assertion of "no `station-test-*` leftover".
+- **Cleanup assertion**: the last assertion of an integration test = the leftover check (`docker ps -a --filter name=station-test-` is empty, `docker network ls --filter name=station-test-net-` is empty).
 
-#### 2.2.5 预飞 `present` 的语义边界（#575）
+#### 2.2.5 The semantic boundary of pre-flight `present` (#575)
 
-集成预飞里的 `observeHostPath()` / `waitForHostFile()`（`portal/integration/lib/e2e-preflight.mjs`）会把一个宿主路径归成
-`present` / `missing` / `unreadable`（表里没有的探测错误走 `unknown` 出口，不在本节话题里）。`present` 这句话的射程必须写死，不然后人拿它当「一切就绪」用：
+The integration pre-flight's `observeHostPath()` / `waitForHostFile()` (`portal/integration/lib/e2e-preflight.mjs`) classifies a host path as
+`present` / `missing` / `unreadable` (probe errors not in the table go through the `unknown` exit, which is not this section's topic). The reach of the `present` statement must be pinned down, otherwise later people use it as "everything is ready":
 
-- **`present` 只承诺两件事**：当前宿主用户能**穿越**路径上每一段祖先目录（逐段 `X_OK`），并能**读到**这个
-  **已知文件名**（叶子 `R_OK`）。判定只看这两样，别的一律没说。
-- **它不承诺「可枚举」**：祖先只要 `X_OK`、不要 `R_OK`。「列不出目录」与「读不到已知路径」是两个不同的事实；
-  拿 `readdir` 能不能跑当预飞依据，就是把一条本来正常的链路误报成阻塞。
-- **它也不承诺「可写」**：预飞从不探 `W_OK`。写不写得进去是另一回事，而预飞的观察者与真正的写入者往往不是同一个身份。
+- **`present` commits to only two things**: the current host user can **traverse** every ancestor directory along the path (segment-by-segment `X_OK`), and can **read** this
+  **known file name** (leaf `R_OK`). The verdict looks only at these two; it says nothing about anything else.
+- **It does not commit to "enumerable"**: an ancestor needs only `X_OK`, not `R_OK`. "Can't list the directory" and "can't read a known path" are two different facts;
+  using whether `readdir` runs as the pre-flight basis mistakes an otherwise-normal path into a blockage.
+- **It also does not commit to "writable"**: pre-flight never probes `W_OK`. Whether it can be written into is a separate matter, and the pre-flight observer and the real writer are often not the same identity.
 
-**为什么祖先不含 `R_OK`（不含可枚举）**：bind 源目录允许就是 `0o111` 这一形（只给穿越、不给枚举），而预飞 ancestor
-掩码历史上被写成「`R_OK` 也要」，于是这种源被误判成「读不到」——集成测试在 12–53ms 内报一句「权限阻塞」的**假红**
-（不是真阻塞：同一个已知路径当时照样读得到）。放松掩码（祖先只要求 `X_OK`、`R_OK` 只对叶子必要）的是 PR #567。
-⚠ 「顺手加严回去」看起来更像防御，实际是把那发假红装回仓库：钉住它的用例是
-`test/integration-e2e-preflight.test.js` 的 `#575① A1`（祖先 `0o111`）/ `A2`（祖先 `0o311`），两格都带真 `chmod` 夹具与
-`fsImpl` 注入孪生（root 机上真 `chmod` 那半格不可达时由孪生承担，跳不跳由实测决定，口径同 §2.2 里 #570 的写法）。
+**Why ancestors don't include `R_OK` (don't include enumerability)**: a bind source directory is allowed to be exactly the `0o111` form (giving traversal, not enumeration), while the pre-flight ancestor
+mask was historically written as "`R_OK` is required too", so such sources were misjudged as "unreadable" — the integration test reported a **false red** within 12–53ms saying "permission blocked"
+(not a real blockage: the same known path was still readable at that moment). The one that relaxed the mask (ancestors require only `X_OK`, `R_OK` is required only for the leaf) was PR #567.
+⚠ "Tightening it back while you're at it" looks more like defense, but in fact it puts that false red back into the repo: the cases pinning it are
+`test/integration-e2e-preflight.test.js`'s `#575① A1` (ancestor `0o111`) / `A2` (ancestor `0o311`); both cells carry a real `chmod` fixture and an
+`fsImpl`-injected twin (on a root machine, when the real-`chmod` half of a cell is unreachable the twin takes over; whether it skips is decided by measurement, same caliber as the #570 writing in §2.2).
 
-**宿主全绿 ≠ 容器写得进**：预飞是**宿主用户**视角的观测，而容器侧 materializer 用的是**另一套 UID/GID**（容器内用户
-与宿主用户不同号；实测同一目录里会出现「目录属主是容器用户、文件属主是 root」这种混合现场）⇒ 宿主侧 `present`
-全绿不能推出「容器里那个用户写得进那个目录」。这一条不许靠推理，要有真机判据：
-`portal/integration/fde-userspace-write.mjs`（以 `docker exec --user <容器内真 uid:gid>` 往该用户自己目录写探针、
-同 uid 回读比对，再拿一个**不属于该目录属主的 uid** 走反向腿确认「写不进去时真的会失败」），测试面
-`test/integration-fde-userspace-write.test.js`（先实测 docker/容器在不在，再决定跑还是跳，不许拿注入版冒充真机版）。
+**Host all-green ≠ the container can write in**: pre-flight is an observation from the **host user**'s perspective, while the container-side materializer uses **a different UID/GID** (the in-container user
+and the host user have different ids; measured, a mixed scene appears in the same directory — "the directory is owned by the container user, the file is owned by root") ⇒ a host-side `present`
+all-green cannot imply "that user inside the container can write into that directory". This one must not rely on inference — it needs a real-machine verdict:
+`portal/integration/fde-userspace-write.mjs` (uses `docker exec --user <real in-container uid:gid>` to write a probe into that user's own directory,
+reads it back with the same uid and compares, then takes a **uid that is not the owner of the directory** to run a reverse leg confirming "when it can't be written, it really does fail"), and the test face
+`test/integration-fde-userspace-write.test.js` (first measures whether docker/the container exists, then decides to run or skip; you may not pass an injected version off as the real-machine version).
 
 #### 2.2.6 隔离 e2e 的 phase 子测试粒度（#227.4）
 
