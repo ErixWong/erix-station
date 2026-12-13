@@ -1262,26 +1262,26 @@ with the email verification code turned on sends a real email at every password 
 (15 items on the fake pool) + `portal/test/api-tokens-db.test.js` (**6 real-database legs**: `AND t.revoked_at IS NULL` /
 `last_used_at` window / `ON CONFLICT` / the unfolded user column surface —— the fake pool adjudicates by SQL text, so these are beyond its reach).
 
-**最小用法（脚本/agent）**：
+**Minimal usage (scripts / agents)**:
 
 ```sh
-PW=$(cat "$STATION_DEV_PASSWORD_FILE")  # 变量取值见冷层 `~/projects/docs/station-dev-machine.md`
-# 1) 管理员登一次拿会话（admin 口令直通，不发邮件）
+PW=$(cat "$STATION_DEV_PASSWORD_FILE")  # where the variable comes from: cold layer `~/projects/docs/station-dev-machine.md`
+# 1) the admin logs in once to get a session (the admin password goes straight through, no email sent)
 curl -sk --resolve admin.fde.erix.vip:9443:127.0.0.1 -c /tmp/adm.jar -X POST \
   https://admin.fde.erix.vip:9443/api/auth/login -H 'Content-Type: application/json' \
   -H "Origin: https://admin.fde.erix.vip:9443" -d "{\"login\":\"admin\",\"password\":\"$PW\"}"
-# 2) 代目标 FDE 签一枚（明文只响应一次，自己存好）
+# 2) mint one token on behalf of the target FDE (the plaintext is answered only once, store it yourself)
 curl -sk --resolve admin.fde.erix.vip:9443:127.0.0.1 -b /tmp/adm.jar -X POST \
   https://admin.fde.erix.vip:9443/api/admin/users/alice/tokens \
   -H 'Content-Type: application/json' -H "Origin: https://admin.fde.erix.vip:9443" \
   -d '{"name":"ci-probe"}'      # ⇒ {id, name, scopes:[], created_at, token:"st_…"}
-# 3) 用令牌调 API（不登录、不带 cookie、不发邮件）
+# 3) call the API with the token (no login, no cookie, no email sent)
 curl -sk --resolve admin.fde.erix.vip:9443:127.0.0.1 -H 'Authorization: Bearer st_…' \
   https://admin.fde.erix.vip:9443/api/me   # ⇒ 200 + X-Auth-Method: api_token
 ```
 
-> 令牌存哪：本机约定进凭据目录（600，不入库不提交，路径见冷层 `~/projects/docs/station-dev-machine.md`）。丢了只能重签——
-> 库里只存 sha256，**没人能再看到它**（列表也不返 hash）。
+> Where to keep the token: the local convention puts it in the credentials directory (600, never in the database, never committed; the path is in the cold layer `~/projects/docs/station-dev-machine.md`). If it is lost, re-minting is the only way ——
+> the database stores only sha256, **nobody can ever see it again** (the list does not return a hash either).
 
 ### 2.14 `GET /api/me/llm-quota`（#808：普通 FDE 读自己的周期额度）
 
