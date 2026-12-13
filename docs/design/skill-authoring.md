@@ -90,101 +90,101 @@ The three easiest traps:
 
 ---
 
-## 3. 一组脚本（多文件 / 外部脚本）
+## 3. A set of scripts (multi-file / external scripts)
 
-**① 多文件模块（推荐）**
+**① Multi-file modules (recommended)**
 
 ```js
-// skill.mjs —— 只做声明 + 转出
+// skill.mjs - declarations and re-exports only
 export { pdf_extract } from './scripts/extract.mjs';
 export { pdf_render } from './scripts/render.mjs';
-export async function getSkillDefinition() { /* …声明两个 tool… */ }
+export async function getSkillDefinition() { /* …declare two tools… */ }
 ```
 
-**② 外部脚本（python / bash / node 都行）**
+**② External scripts (python / bash / node all work)**
 
 ```js
 import { spawn } from 'node:child_process';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const HERE = path.dirname(fileURLToPath(import.meta.url));   // ⚠ 唯一正确的自定位方式
+const HERE = path.dirname(fileURLToPath(import.meta.url));   // ⚠ the only correct way to self-locate
 
 export async function ocr({ image }) {
   const script = path.join(HERE, 'scripts', 'ocr.py');
-  const out = await run('python3', [script, image]);          // 显式解释器：落盘没有可执行位
+  const out = await run('python3', [script, image]);          // explicit interpreter: on-disk files have no exec bit
   return out.stdout;
 }
 ```
 
-**⚠ 三条硬事实**：
+**⚠ Three hard facts**:
 
-- **必须用 `import.meta.url` 定位包内文件**。loader 不 chdir、不把技能目录传给你；`process.cwd()` 是
-  **用户的项目目录**（`deploy/platform-skills/github/skill.mjs:121` 就是这个形状）。
-- **落盘文件是 0644，没有可执行位** ⇒ 不能 `./scripts/x.sh`，要 `bash scripts/x.sh` / `python3 …` / `node …`。
-- 子进程要自己设 `timeout` 并在超时后 `kill`：技能是 **in-process**，没有 per-tool 超时，hang 住会挂整个 run。
+- **Locate files inside the package with `import.meta.url`.** The loader neither chdirs nor hands you the skill directory; `process.cwd()` is
+  **the user's project directory** (`deploy/platform-skills/github/skill.mjs:121` is exactly this shape).
+- **On-disk files are 0644 with no exec bit** ⇒ you cannot do `./scripts/x.sh`; use `bash scripts/x.sh` / `python3 …` / `node …`.
+- Spawned processes must set their own `timeout` and `kill` on timeout: skills are **in-process**, there is no per-tool timeout, and a hang takes down the whole run.
 
 ---
 
-## 4. 配置槽与密钥（P1 起可用）
+## 4. Config slots and secrets (available from P1)
 
-需要「平台配的端点/凭据」时，**不要**让用户在页面上填，也**不要**写死在包里：
+When you need "platform-configured endpoints / credentials", do **not** let the user fill them on a page, and do **not** hardcode them in the package:
 
-1. 发布时声明槽位（管理员填值，加密存平台）：
+1. Declare the slots at publish time (the admin fills in the values, stored encrypted on the platform):
 
-| 字段 | 规则 |
+| Field | Rule |
 |---|---|
-| `name` | `^[A-Z][A-Z0-9_]{0,63}$`（这就是注入名） |
-| `kind` | `config`（URL 这类）\| `secret`（token 这类） |
-| `inject` | skill 用 `context`；`secret` **不许**用 `context`（会交给技能代码） |
-| `required` | 缺了就不许启用 |
-| `description` | 给运维看的「这是什么」 |
+| `name` | `^[A-Z][A-Z0-9_]{0,63}$` (this is the injection name) |
+| `kind` | `config` (URLs and such) \| `secret` (tokens and such) |
+| `inject` | skills use `context`; a `secret` must **not** use `context` (it would be handed to the skill code) |
+| `required` | if missing, enabling is not allowed |
+| `description` | "what this is", for the operators to read |
 
-2. 运行期从 **`context` 的第二参**取，**不要读 `process.env`**：
+2. At runtime read it from the **second argument `context`**, and **do not read `process.env`**:
 
 ```js
 export async function web_search(input, context) {
-  const base = context?.secrets?.SEARXNG_URL ?? 'http://localhost:8080';   // 缺省值自留兜底
-  const key  = context?.secrets?.SEARXNG_KEY;                              // 可能 undefined
+  const base = context?.secrets?.SEARXNG_URL ?? 'http://localhost:8080';   // keep a default as fallback
+  const key  = context?.secrets?.SEARXNG_KEY;                              // may be undefined
   // …
 }
 ```
 
-为什么不让改 `process.env`：技能是 in-process `import()`，改 env 会**污染整个 worker**（同一 run 的其他工具
-都看得见），还会被 delegation 子 run 继承，且 run 之间清不干净。
+Why you may not mutate `process.env`: skills run via in-process `import()`, so changing env **pollutes the whole worker** (the other tools in the same run
+all see it), it would also be inherited by delegation sub-runs, and it cannot be cleaned between runs.
 
-**保留名黑名单**（不允许做槽位名，防「参数把安全关键变量顶掉」）：`PATH` `HOME` `NODE_OPTIONS`
+**Reserved-name blocklist** (not allowed as slot names, to stop "an argument shadowing a security-critical variable"): `PATH` `HOME` `NODE_OPTIONS`
 `LD_PRELOAD` `LD_LIBRARY_PATH` `PYTHONPATH` `HTTP(S)_PROXY` `NO_PROXY` `NODE_EXTRA_CA_CERTS`
-`SSL_CERT_FILE` 以及 `ERIX_*` / `STATION_*` / `SKILL_*` / `MCP_*`。
+`SSL_CERT_FILE`, as well as `ERIX_*` / `STATION_*` / `SKILL_*` / `MCP_*`.
 
 ---
 
-## 5. 禁止形状（发布时硬拒：`capability_package_shape`）
+## 5. Forbidden shapes (hard-rejected at publish: `capability_package_shape`)
 
-| 形状 | 为什么 |
+| Shape | Why |
 |---|---|
-| `detached: true` | 自建常驻进程 ⇒ 孤儿、无生命周期管理 |
-| 模块级 `setInterval(` / `setTimeout(` | 顶层长驻 ⇒ run 结束仍在跑 |
-| `listen(` / `createServer(` | 监听端口 ⇒ 绕过 ingress，且没人回收 |
-| `node-pty` / `pty.spawn` | PTY 会话属于形态②③ |
-| 写包外持久目录（`~/.erix/`、`/var/`、`/srv/` 出现在写调用参数里） | 状态该由平台持有 |
-| 声明常驻（`is_resident` / `resident: true`） | 见 `mcp-integration.md` §2 的形态表 |
+| `detached: true` | spawns a resident process yourself ⇒ orphans, no lifecycle management |
+| module-level `setInterval(` / `setTimeout(` | top-level residents ⇒ still running after the run ends |
+| `listen(` / `createServer(` | listens on a port ⇒ bypasses ingress, and nothing reaps it |
+| `node-pty` / `pty.spawn` | a PTY session belongs to form ②③ |
+| writing to a persistent dir outside the package (`~/.erix/`, `/var/`, `/srv/` appear in a write-call argument) | state should be held by the platform |
+| declares residency (`is_resident` / `resident: true`) | see the form table in `mcp-integration.md` §2 |
 
-需要以上任何一条 ⇒ 这个能力应该做成 **MCP**（并选一条准入理由）。
+Need any of the above ⇒ this capability should be made an **MCP** (and pick one admission reason).
 
 ---
 
-## 6. 执行环境事实（写代码前必须知道）
+## 6. Execution-environment facts (must-know before writing code)
 
-| 事实 | 含义 |
+| Fact | Implication |
 |---|---|
-| 技能在 **worker 进程内** `import()` 执行 | 没有沙箱；一个未捕获的进程级崩溃会打死这次 run |
-| **一 run 一 worker 进程** | 模块级变量只在本次 run 内有效；跨 run 必然丢 |
-| 执行身份 `erix-worker`(1002):`erix`(1000) | 家目录可读、项目目录可写；不要指望 root |
-| `cwd` = 用户的项目目录 | 相对路径写文件会落进用户项目，**要落中间文件请用 `/tmp/`** |
-| 没有 per-tool 超时 | 自己给子进程设 timeout；同步长循环会卡住整轮 |
-| 每个工具 schema **每轮都发**（≈200 token） | 工具越少越好；30 个动作请合成 1 个工具 + `action` 参数 |
-| 审查 run（review-only）与 delegation 子 run **不装技能** | 别把关键能力做成「只有技能有」 |
+| skills run via `import()` **inside the worker process** | no sandbox; one uncaught process-level crash kills this run |
+| **one worker process per run** | module-level variables are valid only within this run; they are necessarily lost across runs |
+| runs as `erix-worker`(1002):`erix`(1000) | home readable, project dir writable; do not count on root |
+| `cwd` = the user's project directory | relative-path writes land in the user's project; **use `/tmp/` for intermediate files** |
+| no per-tool timeout | set a timeout on your own subprocesses; a long synchronous loop stalls the whole turn |
+| every tool's schema is **sent every turn** (≈200 tokens) | fewer tools is better; merge 30 actions into 1 tool + an `action` argument |
+| review runs (review-only) and delegation sub-runs **load no skills** | do not make a critical capability "skill-only" |
 
 ---
 
