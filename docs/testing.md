@@ -1,5 +1,7 @@
 # Testing & Acceptance Contract (testing.md)
 
+> **Language:** English · [简体中文](testing.zh.md)
+
 > Status: **contract baseline (closes the D5 gap that blocks P1 delivery)**
 > Basis: global conventions [`~/projects/AGENTS.md`](../../../projects/AGENTS.md) §2.2/§2.3/§3.2 (referred to below as "global §x"), [`fde-platform.md`](design/fde-platform.md) (master spec, "spec §x"), [`topology.md`](design/topology.md) (single source of truth for the H-B topology, "topology §x"), [`user-space.md`](design/user-space.md) (user-space materialization contract, "user-space §x"), [`deploy-contract.md`](design/deploy-contract.md) (P1 deployment contract, "deploy §x"), [`runner-integration.md`](design/runner-integration.md) (in-container process model, "runner §x"), [`portal.md`](api/portal.md) (portal API contract, "portal §x"), [`schema.sql`](data/schema.sql) + [`model.md`](data/model.md) (data model, "schema.sql §x" / "model §x"), [`env.md`](env.md) (deployment parameters, "env §x").
 >
