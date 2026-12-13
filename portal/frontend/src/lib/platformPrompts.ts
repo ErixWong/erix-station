@@ -1,8 +1,8 @@
 // 管理台「提示词」页（issue #596 片 B）的纯逻辑：DTO 归一化 + 请求体构造 + 400 字段映射
 // + 「保存后物化到底通知了没有」的判据 + 只读清单。
 //
-// 契约：`docs/api/portal.md` §4.19（端点与 DTO）、`docs/design/admin-prompts-panel-2026-11-16.md`
-// §1（哪些可改）/ §6（DTO）/ §7（前端要求）。
+// 契约：`docs/api/portal.md` §4.19（端点与 DTO）、§4.19-1（哪些可改 / DTO 字段）、
+// §4.19-5（前端要求）。早期带日期设计稿已消化进那些节并删除。
 // ⚠ **DTO 的真相在后端实现里**（`portal/src/platform-prompts.js` 的 `toPlatformPromptsDto`），
 //   键集由后端判据 `portal/test/platform-prompts.test.js` 的 `P8c` 逐键钉住。本文照那份写，
 //   **不照设计文档猜**（设计文档 §6 的例子少了 `reason` 这个 additive 键，且 `templateBytes`

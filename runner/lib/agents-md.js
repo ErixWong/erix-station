@@ -1,7 +1,7 @@
 // AGENTS.md 链的宿主侧采集与渲染（issue #451，工单 feat-261105-01）。
 //
 // 为什么要有这个模块：平台约定（materializer 物化的 `~/AGENTS.md`，9 KB / 67 行）与项目约定今天**只靠
-// 模型自觉去 `cat`**。真机 14 天实测（docs/design/agents-md-layering-2026-11-05.md §1.2）：35 个 run 里
+// 模型自觉去 `cat`**。真机 14 天实测（契约见 docs/design/runner-integration.md §6.3 第 2b 条，实测记录在 docs/design/user-space.md）：35 个 run 里
 // 只有 5 个跑过含 `AGENTS.md` 的命令（14%，其中 4 个还是验收探针），读过的 5 个里 4 个自带
 // `head -50/60/80` 截断（「收工即提交」在 53–54 行，`head -50` 正好切掉）。**「下发了 ≠ 读了」在统计上
 // 就是常态。** 改法不是再加一条提示词，而是把「告知面」从「让模型自己去读」改成「宿主在 run 启动时注入

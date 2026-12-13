@@ -1,4 +1,4 @@
-// 子 run（delegation）**活动面板**的数据层（issue #592 / 设计 `docs/design/delegation-activity-2026-11-16.md` §4.1 阶段 0 + §4.2）。
+// 子 run（delegation）**活动面板**的数据层（issue #592 / 契约 `docs/api/portal.md` §4.4c，含读侧端点与前端消费口径；宿主侧 `docs/design/runner-integration.md` §18）。
 //
 // 它只回答一个问题：**当前这个 run 派出去的几个子 run，现在活着几个、各自跑了多久**。
 // 零后端改动：消费的端点 `GET /api/sessions/:id/delegates?runId=` 早在 delegation P2 就交付了，
@@ -325,7 +325,7 @@ export function useDelegateActivity(options: UseDelegateActivityOptions) {
   }
 
   async function poll(): Promise<void> {
-    if (inFlight) return; // 纪律 1：单飞（上一发没落定就一个都不多发）
+    if (inFlight) return; // §4.4c 轮询口径：单飞（上一发没落定就一个都不多发）
     const sessionId = options.sessionId();
     const runId = parentRunId.value;
     if (typeof sessionId !== 'string' || sessionId === '' || runId === '') return;
@@ -362,7 +362,7 @@ export function useDelegateActivity(options: UseDelegateActivityOptions) {
   function start(): void {
     nowMs.value = nowFn();
     if (pollTimer === null) {
-      // 纪律 1 的结构前提：**固定间隔** + `inFlight` 守卫（链式 setTimeout 会让「单飞」无法证伪）。
+      // §4.4c 轮询口径的结构前提：**固定间隔** + `inFlight` 守卫（链式 setTimeout 会让「单飞」无法证伪）。
       pollTimer = setInterval(() => void poll(), pollMs);
     }
     if (clockTimer === null) {

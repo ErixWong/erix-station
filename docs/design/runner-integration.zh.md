@@ -408,7 +408,11 @@ internal 端点错误信封沿用 portal.md §1.1；下表为本通道特有 cod
    - **已知副作用（均核过行号，不顺手修）**：wrap-up 归一化 judge 的请求**继承**宿主 `maxTokens`（`orchestrator.js:3115`）⇒ 其输出上限从「provider 默认」变成本站那个数（**变严**）；round judge / 扩轮 judge **不受影响**（`:2319` 固定 1024）；`fold-llm` 压缩 summarizer 也继承（`:1175`）——本站仍**不**显式选 `context.strategy`，超预算时引擎用 `createSlidingWindowStrategy()` 兜底（`:2503`）。
    - **⚠ 运维坑**：与 5b 同型——改动全在 **worker 进程**里 ⇒ **必须重建 FDE 镜像并 `docker rm -f` 掉全部 `fde-*` 容器**才生效（`ensureFdeContainer` 不检镜像漂移）。
 2. **task**：`run_start.task`（本轮用户输入）显式传入（§1.3 硬注意-1）。
-2b. **system prompt 与 AGENTS.md 链注入**（issue #451，设计稿 `docs/design/agents-md-layering-2026-11-05.md`）：`config.input.system = SYSTEM_PROMPT + agentsMdSection`。`agentsMdSection` 由 `runner/lib/agents-md.js` 在 **`startRun` 内部**（cwd 已知之后）采集一次：祖先链 `$HOME` → `$HOME/projects` → `cwd` 的 `AGENTS.md`（由外到内，平台节 `scope=platform` 不可被下层覆盖）+ `cwd` 下一层子目录的**索引**（只列路径，≤5 条）。边界：只读 `$HOME` 及其子孙（`realpath` 越界 = symlink 逃逸 ⇒ 跳过）；只注入**文件原文**（不解析/不改写）；单文件 16 KiB / 全链 48 KiB，超限从**内层**开始截（平台节完整）；任何读取失败降级为跳过 + note，**绝不让 run 失败**；渲染禁时间戳/run id/generation（system 是 prompt 缓存的稳定前缀），无约定文件时注入段为空串（`system` 逐字节等于原值）。记账走现成 IPC `MSG.LOG`（info，文件数/字节/截断），**不新增事件类型**；本单**不改 jail 读写边界**（当时 #259 仍独立——它已于 261116 落地，只动读侧，见上面第 3 条与）。判据：`runner/test/agents-md.test.js` + `runner/test/system-prompt.test.js` 的两条接线锁。⚠ 运维坑与 5b 同型：逻辑全在 worker 进程里 ⇒ 改动要重建 FDE 镜像并 `docker rm -f` 让 reconcile 重建。
+2b. **system prompt 与 AGENTS.md 链注入**（issue #451；2026-11-05 那份带日期设计稿已消化进本条并删除）：`config.input.system = SYSTEM_PROMPT + agentsMdSection`。`agentsMdSection` 由 `runner/lib/agents-md.js` 在 **`startRun` 内部**（cwd 已知之后）采集一次：祖先链 `$HOME` → `$HOME/projects` → `cwd` 的 `AGENTS.md`（由外到内，平台节 `scope=platform` 不可被下层覆盖）+ `cwd` 下一层子目录的**索引**（只列路径，≤5 条）。边界：只读 `$HOME` 及其子孙（`realpath` 越界 = symlink 逃逸 ⇒ 跳过）——**一个例外**：`cwd` 不在 `home` 之下（理论上不该发生）⇒ 链只有 `cwd/AGENTS.md` 一项且 `scope=project`，并记一条 note（该 note 随注入段的「采集记账」小节上浮，不额外发日志）；越界检查此时以该目录为基准（`chain[0].dir`，退回 `cwd`）——否则那份项目文件按定义就是「越界」，永远读不到（`runner/lib/agents-md.js:225-226, 286, 289-291`；越界检查本身在 `runner/lib/agents-md.js:317`，而 `runner/test/agents-md.test.js:384-395` 钉的是 resulting 链与那条 note）；只注入**文件原文**（不解析/不改写）；两个上限是**两种不同的机制**：单文件 16 KiB ⇒ 只截那一份并追加 marker，逐字发射为 `[已截断：原 N 字节，仅注入前 M 字节；看全文：cat <path>]`，N 是原文件真实字节数、M 是实际注入的字节数，命令可直接照抄，模型据此自己去取全文而不是猜一个 `head -N`；切在 UTF-8 字符边界上，不产生半个字符（`runner/lib/agents-md.js:96-100, 371-380`；`runner/test/agents-md.test.js:148-162`、`:246`）。全链 48 KiB ⇒ **内层**那些条目**整份**不注入、逐份挤掉（`blocks.pop()`，每份各记一条点名被挤掉者是谁的 note）——**不是**把内层截一半——平台节保持完整（`runner/lib/agents-md.js:392-398`；`runner/test/agents-md.test.js:259-274`）。只有「单份就超全链上限」时才转而把那一份自己截断并另记 marker；该情形默认常量下不可达（16 KiB < 48 KiB），只能由单测的 `limits` 触发（`runner/lib/agents-md.js:399-408`）；任何读取失败降级为跳过 + note，**绝不让 run 失败**；**参数形态不对也照样降级而不抛**——`cwd` 不可用（非字符串 / 空串）⇒ 链为空、什么都不注入（`blocks: []`、`totalBytes: 0`、`subdirHints: []`）并记一条 note（`runner/lib/agents-md.js:224, 275-282`；`runner/test/agents-md.test.js:448-468`）；`home` 不可用 ⇒ 只按 `cwd` 采集，那一节是 `scope=project`、既没有平台节也没有跨项目节，同样记一条 note（`runner/lib/agents-md.js:225-226, 287-288`；`runner/test/agents-md.test.js:470-481` 钉降级，`runner/test/agents-md.test.js:490-493` 钉 resulting `scope = project`）；[measured] 在这层降级存在之前，`collectAgentsMd({})` / `{cwd}` / `{home}` 全都抛 `The "paths[0]" argument must be of type string`（`runner/test/agents-md.test.js:431-432`），而这次采集在 `startRun` 里、`runToolLoop` **之前**，那个抛等于让 worker 进程死 → requeue → attempts exhausted，而根因只是一个参数形态不对；渲染禁时间戳/run id/generation（system 是 prompt 缓存的稳定前缀），无约定文件时注入段为空串（`system` 逐字节等于原值）。记账走现成 IPC `MSG.LOG`（info，文件数/字节/截断），**不新增事件类型**；本单**不改 jail 读写边界**（当时 #259 仍独立——它已于 261116 落地，只动读侧，见下面第 3 条）。去重按**内容哈希、不按路径**：键是对文本只做三种规范化之后取 sha256（剔前导 BOM、`\r\n` → `\n`、裁首尾空白），而存下来的 `blocks[].text` 仍是文件原文、一个字节都不改（`runner/lib/agents-md.js:192`）。少了这层规范化，两份只差一个 BOM 或行尾风格的文件会把同一段规则注两遍、而 `notes` 仍为空——代价只体现在 token 上，从不出现在告警里。判据：`runner/test/agents-md.test.js` + `runner/test/system-prompt.test.js` 的两条接线锁。⚠ 运维坑与 5b 同型：逻辑全在 worker 进程里 ⇒ 改动要重建 FDE 镜像并 `docker rm -f` 让 reconcile 重建。
+   - **为什么是宿主注入（方案对比）**：「在 system prompt 里写一句、让模型自己去读」是被**实测**判掉的，不是凭口味——86% 的 run 压根没读，读了的多数还拿 `head -N` 截断（证据在 `docs/design/user-space.md` 的 AGENTS.md 读取实测一节；真正要紧的那条「收工即提交」在第 53-54 行，正好被 `head -50` 切掉）。「只注入索引」保留的正是同一个失败模式，所以它只作为选定方案的**一个子集**存活（子目录索引 + 那句提示）。选的是：run 启动时读链、把正文放进 `system`——确定性、零额外轮次、**不会被折叠掉**、不动 jail。这单真正反转的判断是「下发了 ⇒ 读了」：现在是「注入了 ⇒ 读了」。
+   - **成本（诚实口径）**：平台节 ≈ 9 018 B = **4 081 tok**，现网唯一一份项目节 ≈ 911 B = **423 tok**（引擎自己的估算器）⇒ **每轮 ≈ +4.5 k tok**，把 `system` 从 2 938 tok 抬到 ≈ 7.4 k（约 2.5×）。对门户最小的合法上下文窗口（65 536 ⇒ 预算 ≈ 42.6 k）而言约占**预算的 10%**；在生产 512 k 窗口下可忽略。provider 实际计费通常低于名义估算 [unverified]，而且**注入后 `cacheRead` 如何变化未测** [unverified]——`system` 仍是缓存稳定前缀（`markStablePrefix`），run 内逐字节不变、文件不变时跳 run 也稳定，这正是禁时间戳的原因。真实的净增只落在今天什么都没读的那些 run 上。
+   - **安全口径到底是什么**：注入**不新增**可读面——这些文件本就在用户自己的容器里、agent 本来就能 `cat`（shell 不设 jail，见 `runner/lib/shell-tools.js` 头注）；注入是把「能读」变成「一定读」。**真正被抬高的是权威级**：进了 `system` 的内容比工具结果更有分量，而 clone 来的仓库自带的 `AGENTS.md` 属**第三方内容**，即提示注入载体。缓解就是本条已有的那几条：平台节不可被覆盖、冲突以它为准，每一块都标了来源路径让模型能分辨是谁在说话。只认文件名 `AGENTS.md`（不扫内容、不递归乱找），`maskedPaths` 与注入无关（不经过文件工具）。
+   - **明确不做**：不注入 `~/.erix/ports.json`（动态清单，体积小、按需读——另开一片：同源但不同风险）；不支持 `CLAUDE.md` / `.cursorrules` / `README` 别名（每个别名都是真相源的另一个入口，收益不明）；不递归扫全项目找 AGENTS.md（成本无界——只做祖先链 + 一层子目录索引）；不改 jail 读写边界；不新增事件类型、不新增错误码、零 DDL（`docs/data/schema.sql` 与 `deploy/migrations/` 未动）。**也不做 env 开关**——这是策略不是运维参数（与 runner system prompt 同一口径）：要关就回滚这一个接线点（`runner/worker.js:547-561`）。
 3. **tools / executeTool**：`createJail`（jail 根 = `run_start.cwd`，即项目目录；本站自己的宿主边界，ADR-009。**issue #259 起读边界 = 项目根 ∪ 只读例外** `platformReadExceptions()` = `$HOME/AGENTS.md` 与 `$HOME/.erix`，**可写边界不变**（`writable: [cwd]`）——例外只进 `assertReadable`，`resolve` / `resolveForWrite` 的严格语义逐字保留；`..` / symlink 在 realpath 后才判前缀，所以例外不能借它走出清单；**例外根自己也走同一个归属判据**（261116 返工，审计 LOW-1：条目 realpath 后必须仍在声明它的目录之内，否则丢弃形同不存在 + `warn` 点名两个路径，**但不许因此让 jail 构造失败**；家目录内的合法重排仍可读）；`maskedPaths` 在例外内继续生效）+ `createStationFileTools`（**issue #228 起**：对 `createFileTools` 做薄装配；⚠ **erix-agent 0.35.0 起那个工厂来自本站收编件 `runner/lib/vendor/erix-file-tools-0.34.0.js`**（v0.34.0 逐字），谓词入参不变 ⇒ 本段口径逐字不变，原因与代价见 **§1.4**；工具面 = **`readFile` / `searchText` / `tree` / `edit` / `writeFile` 五个**，不暴露弃用别名 `rg` / `grep`；边界谓词 = 调用方谓词 ∧ ¬遮蔽（`maskedPaths`，只挡读）∧ jail 谓词，**相与不是替换**——#259 的例外只放宽 jail 那一项，既不能翻调用方谓词也不能让遮蔽失效）+ `createShellTools` + `createNotesTools` + `createToolRegistry`（file + shell + note 三组工具，PR #74 / issue #72）；`executeTool` 外包一层审批钩子（§10）与工具事件上报。code-server 清退（issue #71）后，容器内「跑命令」职能由 **shell 工具**承接（issue #72，PR #74）。
    - **工具文案的边界口径 = 项目目录（`run_start.cwd`），不说 worktree**（issue #887）：`shell` 的 `description`、`cwd` 参数说明与三条校验报错都是**模型可见的行为边界指令**，D8 修订（附录 A.1）后隔离单元就是项目目录，文案再说 worktree 等于让模型守一条不存在的路。**`createShellTools({ worktreeRoot })` 的参数名保持不动**（值一直是项目目录；改名动调用方，属契约面）。字面期望钉在 `runner/test/shell-tools.test.js`（`#887` 那格）。
    - **文件工具语义口径**：`readFile` **有界读**（单次默认 ≤ 262144 字节，行窗口流式；`ERIX_FILE_READ_MAX_BYTES` 可覆盖，本站**不注入**）、`searchText` 的 `mode` **必填**（`literal` / `regex`，无默认不猜）且默认跳过 `node_modules` / `dist` / `build` / `target` / `vendor` 与点目录（排除账在结果尾部 marker + `metadata.searchSkipped`）、`edit` 只做逐字节精确匹配（第二个写工具，写边界与 `writeFile` 同一个 jail `allowWrite`）；**`tree` 的根标签由本站在装配层归一成 `./`**（`''` / `'.'` / `'./'` 含尾斜杠变体 / 缺省 / `null`，以及解析后就是根的写法；上游只给 `path === "."` 这一种 `./`，其余给工作目录 basename，而真机上模型会把该标签拷回去当下一次 `path` 并 ENOENT——#228 真机验收踩到，#64 语义靠本收口保住；只改根标签，条目与 marker 不动；**上游侧已提单（erix-agent #215），修好后本收口可撤**）；越界 / 非可写 / 遮蔽路径返回 `错误：…被宿主边界拒绝：…` **文本结果**而非抛异常。`judge.writeToolNames` **不显式传**（0.18.0 默认 `["writeFile","edit"]` 已与本站工具面一致）。
@@ -1021,6 +1025,83 @@ jail 根 ≠ cwd」的调用方兜底的附加闸，不是安全边界；见 §6
 **不许当 bug 修的那三条**（`masked-paths.test.js` 里各带一条变异自证）：① 项目根的 `.env` 用 `readFile`
 拿不到，且错误点名被拒路径（jail 层直接抛 `JailError path_masked`）；② 同目录普通文件照读（防「把
 遮蔽改成默认拒绝」）；③ `shell` 里 `cat .env` **仍能读到全文**——红了就说明有人试图去「兼容」shell。
+
+---
+
+## 18. delegation（子 run，`delegate` 工具）
+
+> 来源：2026-11-08 那份带日期设计稿（v0.1.57 于 2026-11-09 落地并真机验收），已消化进本节并删除（2026-12-13）。那张单剩下的内容住在哪：**读侧**（两个端点、`activity` 投影、成本红线、前端消费口径）在 **portal.md §4.4c**；四个 env 开关在 **env.md**；住在**这里**的是宿主侧——子为什么长成这样、引擎强制宿主做什么、字节落在哪、哪几条边界不许当 bug 修。
+
+### 18.1 为什么子 run 不是本站的真 run
+
+两条 DDL 硬约束直接挡死 [measured]：
+
+- `docs/data/schema.sql:206` —— `runs.session_id` 是 `NOT NULL REFERENCES chat_sessions (id)`；
+- `docs/data/schema.sql:223-224` —— `runs_one_active_per_session UNIQUE (session_id) WHERE status IN ('queued','running','cancelling')` ⇒ 父在跑时，同会话塞不进第二个活跃 run：子当场撞那条唯一索引。
+
+附带一条：`notes` 的单写者不变量**恰恰依赖那条索引**（`runner/worker.js:779`），所以「子 = 真 run」也不是白捿。
+⇒ 子 run 是**引擎语义**的子 run（一条名册记录 + 一个租约 + 一份账本文件），不是本站 `runs` 表的一行。portal.md 里每一句「子不拥有会话」的理由就在这里。
+
+### 18.2 引擎交给宿主的契约事实（对着现装 erix-agent 重验）
+
+| 事实 | 坐标（今日重读） | 强制宿主做什么 |
+|---|---|---|
+| `createDelegateTool` 必需 `runChild` **与** `rosterDir` | `src/tools/delegation/tool.js:206-219` | 缺任一个就 `TypeError`；库不 fork、不 spawn、不 import `child_process` |
+| `runChild` 收到 `{task, cwd?, parentRunId?, runId, model?, deadlineMs?, signal}` | `tool.js:160` | 执行的一切都由宿主决定 |
+| `parentRunId` 取自 `context.runId`，模型不可填 | `tool.js:330` | 本站 `config.run.runId` 填的是 **transcriptKey（= sessionId）**（`runner/worker.js:638`，那个坑写在 `:982`）⇒ `runChild` 里**必须用真 runId 覆盖**，否则名册把会话记成父 |
+| `termination` 只认**字符串**；给对象一律 `failed` | `tool.js:96-97` | `runChild` 必须返回 `result.termination?.reason`，不许给对象 |
+| `TERMINATION_TO_STATE` 把表外的一切判成 `failed` | `tool.js:67` | `no_tool` / `continuation_exhausted`（本站当正常收尾）必须显式归一，否则读起来就是失败 |
+| `owned` Map 只在**后台**分支登记 | `tool.js:455`、`:548` | 前台子的 `cancel` 恒 `not_owned` ⇒ 中止只能走宿主串的 signal |
+| `controller = new AbortController()` 是全新的，不接外层 | `tool.js:420` | 同上一条后果：宿主自己把父的与库的 signal 串起来（`runner/lib/delegation.js:155`） |
+| `deadlineMs` 是**时长**（`deadlineAt = now + deadlineMs`） | `tool.js:405` | 引擎的 `config.timing.deadlineMs` 是**绝对时刻** ⇒ 宿主必须换算（`Date.now() + budget`）；直接透传时长 = 默默没有截止时间 |
+| 不给 `isProcessAlive` 谓词时，看着还活的记录进 `unverified`、一字不动 | `roster.js:300-302`（语义）、`capacity.js:142`（`DEFAULT_LEASE_MAX_AGE_MS = 30 * 60_000`） | 宿主注入谓词（EPERM=活，ESRCH=死，其它错误码算活）；否则死槽要等 30 分钟兜底 |
+| `removeRecord` 已 `@deprecated` | `roster.js:287` | 归档与清理是宿主的责任——而至今没人写（§18.5） |
+| `transcriptPath` 辅助函数**未导出** | [measured] 深引 `erix-agent/src/tools/delegation/tool.js` 报 `ERR_PACKAGE_PATH_NOT_EXPORTED` | 宿主自己拼 `<dir>/<runId>.jsonl`；`sub-<uuid>` 过 `safeRunId` 恒等 |
+| 名册的 `tail` 面在本站不可用 | [measured] `tailChildTranscript` 在 `erix-agent` 根与 `erix-agent/tools` **两个**导出面都是 `undefined`；`tail.js:47-49` 限额 8/20 行、300/1000 字符 | 门户自己读那份 JSONL（portal.md §4.4c）——账本是本站文件，不是引擎 tail 的问题 |
+| `DELEGATE_DEFINITION` 会随每个请求的 `tools` 一起发 | [measured] 至今 2065 字节（对 `erix-agent/tools` 做 `JSON.stringify`） | 无论这轮会不会派子，每个 run 的每次请求都带这份成本 |
+| 子工具面**不得**含 `delegate`（v1 不递归），且子权限 ≤ 父 | 在 `runner/lib/delegation.js` 里显式装配 | 子工具面是**造出来的**，不是「父工具面减一个」：文件工具的 schema + `shell`，不含 `delegate`、不含 `note_*`、不含 skills 工具 |
+
+最后那一条的三个后果值得写明：
+
+- **子不给 `note_*`，是刻意的**：父与子共用同一个笔记作用域（`sessionId`），而「单写者」那条不变量（`runs_one_active_per_session`）**管不到同一进程里嵌套的两个 loop** ⇒ 给子 notes 工具就是并发写同一批文件。子只做「读 + 分析 + 返回文本」。
+- 子有**自己那段短的 system prompt**（`CHILD_SYSTEM_PROMPT`，`runner/lib/delegation.js:63`，用在 `:295`），不复用父的：父那段讲 `delegate` 用法、说 AGENTS.md 已注入、讲预览端口规则，对子全是噪音，还会诱导它去调自己并没有的工具。
+- 交给子的文件工具与父是**同一个对象引用** ⇒ jail 边界不为每个子重建一遍。
+
+usage 与保活：子的 usage 逐字段加进父的 `RUN_FINISHED.usage`（累加器在 `runner/lib/delegation.js:244`/`:269`，由 `takeChildUsage()` 在 `:384` 取走并清零），且**不为子另发一行 ledger**——多一行会被 `usage_ledger` 的 `UNIQUE(run_id, source)` + `ON CONFLICT DO NOTHING` 静默吞掉（model.md §1.14），那正是「以为记了」的形状。子的 `onEvent` 只刷保活（`SHELL_LIVENESS` 且 `phase:'heartbeat'`，不需要 pgid、agentd 零改动），**不转发**子的事件；子的默认预算 240 000 ms（`runner/lib/delegation.js:40`），刻意低于 300 s 的 agentd 看门狗，子的轮数预算默认 8。
+
+### 18.3 字节落在哪，以及为什么这样切
+
+```
+<home>/delegation/                            # 容器内 <home> = /home/erix
+├── roster/<parentRunId>/<childRunId>.json    # 引擎写：每父 run 一个名册目录
+├── leases/slot-<i>.lock                      # 引擎写：每 FDE 共享 = 全局子配额
+└── transcripts/<childRunId>.jsonl            # 引擎文件 store 写：每子一份账本
+```
+
+- `roster` 按**父 run** 分片 ⇒ 模型的 `list` 只看见自己的子，A run 看不见 B run 的子。
+- `leases` 按 **FDE** 共享 ⇒ 两个父 run 真共享一个配额池（跨进程能成立靠的是 `link(2)`）。
+- `transcripts` 扁平按子 runId ⇒ `transcriptPathFor` 就是一个 `join`。
+- **全部放在 `delegation/` 下而不是 `runs/<runId>/`**：`cleanupRunData` 只清 `runs/<runId>`，而名册与账本必须比父 run 活得久（UI 要事后回看）。这个选择的代价是一个 TTL 清理器——至今没写（§18.5）。
+- 门户侧对应的宿主路径是 `<userSpaceRoot>/<fde>/home/delegation/…`；挂载表单一真值在 `shared/jail-mounts.js`（`portal/src/provisioner.js:313-315`，issue #676）。
+
+### 18.4 宿主装配规则（worker + agentd）
+
+- 工具在 `runner/worker.js:1046` 注册（`isDelegateEnabled`）：**默认开**——未设即开，显式 `ERIX_DELEGATE_ENABLED=0` 才不注册，而且不注册时工具面与委派之前逐字节相同（2026-11-09 决策者翻向；哨兵是一条测试格：「未设」这一支改回关就必红）。
+- `delegate` 在 `executeTool` 里走**独立分支**（`runner/worker.js:986`），刻意**不**塞进 `registry.executors`——registry 会先按自己的 schema 校验，而形状不对。传进来的 `options.context` 必须原样传：父的身份全靠它。
+- **三个目录由 agentd 预建，绝不由正在跑的 worker 自建** [measured：`runner/agentd.js:1671-1683`]：agentd 是 UID 1001、worker 是 1002（`runner/Dockerfile:35-36`），1001 建的 `755` 目录 1002 写不进，而 `umask 0002`（`runner/entrypoint.sh:13`）只对**此后新建**的文件生效，救不了已存在目录的属主。失败**只 warn、不 requeue**（delegation 是加分项，与 notes 同一降级口径），并把建好的路径以 `delegation_dir` 下行（`runner/agentd.js:1721`）——路径只有一个真相源，这也是测试能注入临时目录的原因。
+
+### 18.5 已知边界——不许当 bug 修
+
+- 子 run 在界面上**不是会话**：刷新后要从工具卡上的 `runId` 重新拉，没有「最近会话」那个入口。
+- `cancel` 对前台子无效（引擎事实）⇒ 中止只走 signal，界面不提供「停下某个子」的按钮。
+- 名册与账本**无 TTL**，会累积；清理器未写（§18.3）。
+- 子**默认**共用父 cwd，但给了就用给的：`cwdFor = (requested) => path.resolve(requested ?? parentCwd ?? process.cwd())`，其结果成为子的 `cwd`（`runner/lib/delegation.js:263, 280, 302`）——P1 不做子独立 cwd 校验。**可写边界仍是父的**：子的 file/shell 执行走**父的 executeTool** ⇒ 同一个 `registry` ⇒ **同一个沙箱**（`runner/worker.js:1086-1088`，jail 建在 `runner/worker.js:751`），所以子给了越界 cwd 会在工具层被 jail 拒——属预期，不是缺陷。后果：同在父 cwd 里的子 ⇒ **写并行会互踩**；对外只说「上下文隔离 + 读密集并行」，不多说一分。
+- 子的 notes 作用域 = 父的 `sessionId`，且子刻意不给 notes 工具（§18.2）——这是**刻意**，不是疏忽。
+- 子沿用父的折叠策略，因此一个被折叠的子会多付一发摘要调用。
+
+### 18.6 明确不做
+
+`notifyParent` 投递（只打一行日志）、子自己的 cwd、递归 `delegate`、跨进程 cancel、把 `tail` 接给模型、名册与账本的 TTL 归档、跨 FDE 的全局在飞统计（那要迁移）、名册进 DB 建表（`removeRecord` 一走，归档本就是宿主的责任）、子的停止按钮、子 run 作为历史会话出现。
 
 ---
 
