@@ -670,3 +670,31 @@ SQL
 
 | 用例 | 动作 | 预期 | 通过判据 |
 |---|---|---|---|
+| T1 `route_outbox` → Traefik 动态配置端到端 | 写一条 outbox 行 → reconciler 消费它 → 检查 file provider 文件 | 生成一个 `fde-<name>-<port>` router+service（backend = 容器 IP:端口），file provider reload（topology §5/§8） | 配置文件里含有预期的 router/service，且 Traefik 生效（`curl` 经 Traefik 打到假货容器） |
+| T2 debounce / 批次合并 | 在 200ms 窗口内连续写多条 outbox 行 | 同批 revisions 聚合起来一次生成整份配置，而不是逐行 reload（topology §8） | reload 次数 < outbox 行数（日志/计数器断言） |
+| T3 原子替换 + 失败保留上一版 | 生成到临时文件 → schema 校验 → `mv`；注入一次校验失败 | 失败时保留上一版文件（不回退成空/半截）；`attempts < max` 回到 `pending` 并带退避重试（topology §8 / model §2.5） | 失败后旧配置仍然生效 + outbox 行回到 `pending` |
+| T4 过期 revision 被丢弃（latest-wins） | 同一聚合迟到的旧 revision 行 | `revision < head` 被丢弃、不发布（schema.sql §9 注释 + model §2.5） | 不会产生过期版本的路由 |
+| T5 过期 tombstone 被丢弃 | 同一聚合的旧 `op='delete'` tombstone 迟到 | 被丢弃（latest-wins） | 已经 upsert 的生效路由不会被过期 tombstone 误删 |
+| T6 孤儿 processing 被回收 | 造一条 `state='processing' AND lease_until < now()` | reaper 把它回收到 `pending`（attempts+1）（schema.sql §9 注释） | 不会死锁，回到可发布 |
+| T7 `active` 触发器不重发布路由 | forward-auth 放行触发 `allocated→active`（spec §8.6） | 这次升级不写 outbox、也不重发布路由（spec §8.6「不触发路由重发布」） | 没有多余的 outbox 行 / 没有 reload |
+
+### 3.6 API 契约（内部 U1–U12；契约 = portal §9 + runner §4/§5 + schema.sql）
+
+> **本文不重新定义契约**：U1–U12 的请求/响应/错误码以 portal §9.2–§9.13 为唯一事实来源（runner §4.2 同源）。这里给的只是「契约测试怎么接线，以及每个端点必须测哪些码」。
+
+#### 3.6.1 错误码统一（400 vs 422 的结论）
+
+内部通道与公开端点的 `validation_failed` **统一为 `400`**（portal §9.13「✅ 已统一」+ §1.2 收尾）。契约测试必须显式断言：
+
+| 断言 | 预期 |
+|---|---|
+| payload 非法 → | `400 validation_failed`（**绝不用 422**） |
+| 资源不属于自己 → | `403 run_ownership_mismatch` 或 `404`（不泄露存在性，portal §1.2/§9.13） |
+| token 不对/被吊销 → | `401 token_invalid` / `401 token_revoked` |
+| lease 不匹配 → | `409 lease_lost` |
+| 终态之后写入 → | `409 run_terminal`（幂等命中算成功，portal §9.13） |
+| ~~旧 revision 的检查点 → `409 checkpoint_stale`~~ | **已退役（#640）**：`checkpoint_stale` 在本机任何路径都不再产生（表与端点都没了）；旧 agentd 打它会拿到 `404 not_found` |
+| 5xx / 网络 → | 不设上限的指数退避重试（在 agentd 侧，portal §9.13/§4.5） |
+
+#### 3.6.2 U1–U12 契约测试矩阵（最小必测集）
+
