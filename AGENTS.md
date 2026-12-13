@@ -43,6 +43,9 @@ docs/       # docs map docs/README.md + design/ + api/ + data/ + ops/ + deploy/ 
   whether text is right is pinned by **unit tests asserting concrete literal expectations** + a real-machine leg rendering + a human reading. Cases and rejected options ⇒ `docs/design/principles.md` §3 (#803).
 - **Doc discipline**: when the spec doesn't cover something, derive from principles; if it doesn't conflict with the spec, write it into the docs;
   **if it conflicts, raise an issue — do not change the design unilaterally**
+- **No dates in `docs/`**: no date in a doc file name, no date in a doc title. Ask first **"is this temporary or permanent?"** —
+  **temporary** ⇒ its place is the **issue and issue replies** (or the PR body), it does **not** land in `docs/`; **permanent** ⇒ strip the date and merge it into the matching topic page.
+  **New docs are therefore always named without a date** (user ruling 2026-12-14, bookkeeping issue #1024; the rejected alternative ⇒ `docs/design/principles.md` §3)
 
 ## 4. Development Commands
 
@@ -109,7 +112,7 @@ docs/       # docs map docs/README.md + design/ + api/ + data/ + ops/ + deploy/ 
 - **Evidence and rationale state the shape, not the value**: acceptance bookkeeping writes "sent to the email bound to that account and received", **not** the email address /
   hostname / absolute path / port; a comment writes "the stock has ones with underscores", **not** the real directory name / container name / entry address.
   **Evidence paragraphs are the concentration camp of identity and coordinates.**
-- **Handoff notes (`docs/ops/handoff-*.md`) are written in English** — title and date format unchanged; existing handoffs are not backfilled, they keep the dated-snapshot banner (#1029).
+- **Handoff notes do not land in `docs/`** — they are temporary by nature, so they live in the **issue (or the PR body)**, not in the doc library; whatever in a handoff is worth keeping permanently goes into the living doc for that topic, without a date. Existing `docs/ops/handoff-*.md` pages are not backfilled by this rule — removing them is `docs(261214-11)` (user ruling 2026-12-14, #1024).
 
 ### 6.1 Code PR Review Requirements (the main agent must finish these personally before merging; doc PRs are not required)
 
