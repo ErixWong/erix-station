@@ -2661,22 +2661,22 @@ Once they are exhausted the same code is thrown, and the message points the fall
 
 > **the frontend is already wired up —— #246 delivery ② ticket B**; the #247 batch endpoint is wired up too: the preview-port panel in the workbench's left sidebar has an "Open all previews" entry, one click = sign + open N tabs (**no second confirmation** —— tickets expire after 60 seconds by default, the validity can be changed in the admin console to `1..3600` and takes effect on the next ticket issued); when the popup gets blocked the panel falls back to a list of clickable links that carry the ticket. Batch ticket issuing **likewise happens only on click**: mounting / collapsing / refreshing sign nothing.
 
-### 4.8 工具审批（Approvals）
+### 4.8 Tool Approvals
 
-> ⚠ **实现状态（#242 端点全量自检，2026-10-11 实测）**：**用户面审批 API 未实现**。
-> 存在的是 **internal 面**（`POST /api/internal/runs/:id/approvals` 创建、`GET /api/internal/approvals/:id` 轮询，见 §9）；
-> `GET /api/approvals` 与 `POST /api/approvals/:id` 在 `http.js` 用户面分派里**无分支**，真机均返回 `404 not_found`，
-> 且工作台 SPA（`portal/frontend/src`）零 `approv` 引用 ⇒ **当前根本不会产生「待审批项」**：引擎 `erix-agent 0.18.0`
-> 全文无审批钩子（`grep -rni approval src/` → 0 命中），工具循环不会问宿主；runner 侧只有**接收侧**（`pendingApproval` + `APPROVAL_DECISION`），
-> **无发送方**，`agentd.js:871` 的 `APPROVAL_REQUEST` 分支直接回 `denied` 并注明「P1 留空」（`agentd.js:14`）。
-> 工具审批在 `docs/design/fde-platform.md` 路线表里曾列为 P2，**现已裁决不交付**（#249 closed；理由与「什么条件下重新考虑」见 `docs/design/principles.md` §3）。
-> 本节的 Approval 对象与「迟到决定 `409 approval_expired`」**不再是对外承诺的活契约**，只作两个用途：
-> ① **internal 面（§9 U10/U11）与 `approvals` 表保留**作协议留档，将来真要重做不必重新设计；② 解释为何用户面这两行返回 `404`。
-> 若将来重开：缺的第一块仍是**上游引擎的「暂停等宿主裁决」钩子**，不是页面按钮；工具风险面见 `runner-integration.md` §17。
+> ⚠ **Implementation status (#242 full-endpoint self-check, measured 2026-10-11): the user-facing approval API is not implemented.**
+> What exists is the **internal surface** (`POST /api/internal/runs/:id/approvals` to create, `GET /api/internal/approvals/:id` to poll; see §9);
+> `GET /api/approvals` and `POST /api/approvals/:id` have **no branch** in `http.js`'s user-facing dispatch; on real machines both return `404 not_found`,
+> and the workbench SPA (`portal/frontend/src`) has zero `approv` references ⇒ **no "pending approval" item is ever produced today**: the engine `erix-agent 0.18.0`
+> has no approval hook anywhere (`grep -rni approval src/` → 0 hits); the tool loop never asks the host; on the runner side there is only the **receiving side** (`pendingApproval` + `APPROVAL_DECISION`),
+> **there is no sender**; the `APPROVAL_REQUEST` branch at `agentd.js:871` replies `denied` outright and is annotated "left empty for P1" (`agentd.js:14`).
+> Tool approvals were once listed as P2 in the `docs/design/fde-platform.md` roadmap; **they are now ruled out of delivery** (#249 closed; the rationale and "under what conditions to reconsider" are in `docs/design/principles.md` §3).
+> This section's Approval object and the "late decision `409 approval_expired`" are **no longer a live contract promised externally**, and serve only two purposes:
+> ① the **internal surface (§9 U10/U11) and the `approvals` table are kept** as protocol documentation, so a future rebuild need not redesign from scratch; ② to explain why the two user-facing rows return `404`.
+> If it is ever reopened: the first missing piece is still the **upstream engine's "pause and await the host's ruling" hook**, not a page button; the tool-risk surface is in `runner-integration.md` §17.
 
-judge/工具拦截产生的待审批项（规格 §9.1 `approvals` / `tool_calls`）。
+Pending approval items produced by the judge / tool interception (spec §9.1 `approvals` / `tool_calls`).
 
-#### Approval 对象
+#### The Approval object
 
 ```json
 {
@@ -2697,22 +2697,22 @@ judge/工具拦截产生的待审批项（规格 §9.1 `approvals` / `tool_calls
 }
 ```
 
-| 字段 | 说明 |
+| Field | Description |
 |---|---|
-| `tool_call.input_digest` | 工具入参的展示摘要（完整入参可能很大；详情经 `GET /api/runs/:id` 关联查询） |
+| `tool_call.input_digest` | Display summary of the tool's input arguments (full arguments can be large; details via `GET /api/runs/:id`) |
 | `status` | `pending` \| `approved` \| `denied` |
 
-> `tool_call.id` / 审批请求里的 `tool_call_id` 是**外部 `call_id`**（事件流 `tool_use`/`tool_result` 的 `tool_call_id`，字符串），**不是** `tool_calls.id` 内部主键（后者为 uuid、不外露）。canonical 规则见 model.md §1.19。⚠️ 审批契约由 issue #10 定稿确认，若改判为 UUID 则以 #10 为准。
+> `tool_call.id` / the `tool_call_id` in an approval request is the **external `call_id`** (the event stream's `tool_use`/`tool_result` `tool_call_id`, a string), **not** the `tool_calls.id` internal primary key (the latter is a uuid and is not exposed). The canonical rule is in model.md §1.19. ⚠️ The approval contract was finalized by issue #10; if it is later re-ruled as UUID, #10 governs.
 
 #### `GET /api/approvals?status=pending`
 
-分页列表，只返回本人 run 的审批项。响应 `200 {items, next_cursor}`。
+Paginated list, returning only the approval items of the caller's own runs. Response `200 {items, next_cursor}`.
 
 #### `POST /api/approvals/:id`
 
-请求：`{ "decision": "approve", "note": "可选备注" }`（`decision`: `approve` \| `deny`）。
-响应 `200`：更新后的 Approval；runner 轮询到决定后继续/终止该工具调用。
-错误：`404 not_found`；`409 already_decided`（已 `approved`/`denied`）；`409 approval_expired`（审批已超时 `expired`，迟到决定被拒，§9.10）。
+Request: `{ "decision": "approve", "note": "可选备注" }` (`decision`: `approve` \| `deny`).
+Response `200`: the updated Approval; once the runner polls the decision it continues/terminates that tool call.
+Errors: `404 not_found`; `409 already_decided` (already `approved`/`denied`); `409 approval_expired` (the approval has timed out to `expired`, a late decision is rejected, §9.10).
 
 ### 4.9 管理台 LLM 模型管理（`/api/admin/llm/*`，#296）
 
