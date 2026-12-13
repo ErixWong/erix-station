@@ -265,9 +265,9 @@ The temporary-stack up/down commands are in §2.2. Integration tests are driven 
 > 上表字面串（`docker 不可用` / `不在跑` / `playwright … 里没有` / `net::ERR_CONNECTION_REFUSED` ⇒ 兑；
 > `net::ERR_BLOCKED_BY_RESPONSE` / `net::ERR_ABORTED` / `… ⇒ 容器腿没有对账基准` / `/api/admin/version 抛错` ⇒ 判红）。
 
-#### 1.2.4 安全回归
+#### 1.2.4 Security regression
 
-安全回归用例（§3.1/§3.2）**不能只写单测**——它们验证的是「容器网络/宿主防火墙/边缘认证」的真实行为，必须在真实 docker 网络与真实 Traefik/portal 栈上跑。本机可跑的部分用真容器验证（本机 docker 组 quirk 与绕过命令见冷层）；目标环境事实部分（如宿主是否真的跑了 `gitea:3000`/`mssql:1433`/`portainer:9000`）必须**目标环境实测**（topology §6.1「验收矩阵（目标环境实测，逐项打勾）」）。
+Security-regression cases (§3.1/§3.2) **cannot be unit tests alone** — they verify the real behavior of "container network / host firewall / edge authorization", so they must run on a real docker network and a real Traefik/portal stack. The parts runnable on this machine are verified with real containers (this machine's docker-group quirk and its bypass command are in the cold tier); the target-environment-fact parts (e.g. whether the host really runs `gitea:3000`/`mssql:1433`/`portainer:9000`) must be **measured on the target environment** (topology §6.1「验收矩阵（目标环境实测，逐项打勾）」 (acceptance matrix — target-environment measured, ticked item by item)).
 
 ### 1.3 Local machine coordinates & dev-probe policy (values live outside this repo)
 
