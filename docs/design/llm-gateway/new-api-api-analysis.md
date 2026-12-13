@@ -21,109 +21,109 @@
 
 ---
 
-## Q1 令牌（key）生命周期的程序化 admin API
+## Q1 the programmatic admin API for the token (key) lifecycle
 
-**结论：⚠️ 有完整的 REST CRUD，能被 portal 全自动调用，但与 LiteLLM 的「一等公民 admin API」相比存在三处结构性摩擦；OpenAPI 文档已落后于实现。**
+**Verdict: ⚠️ there is a complete REST CRUD that portal can drive fully automatically, but compared with LiteLLM's "first-class admin API" it has three structural friction points; the OpenAPI documentation already lags behind the implementation.**
 
-### 证据
+### Evidence
 
-**(1) 令牌 CRUD 路由齐全，鉴权是 `UserAuth`（非管理员）**
+**(1) Token CRUD routes are complete, and the guard is `UserAuth` (not an admin)**
 
-`router/api-router.go:271-284`：
+`router/api-router.go:271-284`:
 
 ```go
 tokenRoute := apiRouter.Group("/token")
 tokenRoute.Use(middleware.UserAuth())
 tokenRoute.Use(middleware.TokenOperationAudit())
-    tokenRoute.GET("/", controller.GetAllTokens)          // 列表（key 打码）
+    tokenRoute.GET("/", controller.GetAllTokens)          // list (key masked)
     tokenRoute.GET("/search", ..., controller.SearchTokens)
     tokenRoute.GET("/:id", controller.GetToken)
-    tokenRoute.POST("/:id/key", ..., controller.GetTokenKey)   // 取明文 key
-    tokenRoute.POST("/", controller.AddToken)             // 创建
-    tokenRoute.PUT("/", controller.UpdateToken)           // 整体更新；?status_only=true 仅改状态
+    tokenRoute.POST("/:id/key", ..., controller.GetTokenKey)   // fetch the plaintext key
+    tokenRoute.POST("/", controller.AddToken)             // create
+    tokenRoute.PUT("/", controller.UpdateToken)           // full update; ?status_only=true changes only the status
     tokenRoute.DELETE("/:id", controller.DeleteToken)
     tokenRoute.POST("/batch", controller.DeleteTokenBatch)
-    tokenRoute.POST("/batch/keys", ..., controller.GetTokenKeysBatch)  // 批量取明文 key（≤100）
+    tokenRoute.POST("/batch/keys", ..., controller.GetTokenKeysBatch)  // batch fetch of plaintext keys (≤100)
 ```
 
-创建/更新/删除/批量删除/查询/取 key 全部具备程序化接口；所有令牌写操作经 `middleware.TokenOperationAudit()` 留审计（`middleware/audit.go:210-256`，动作 `token.create/token.update/token.delete/token.key_view`）。
+Create / update / delete / batch delete / query / fetch-key all have programmatic endpoints; every token write passes through `middleware.TokenOperationAudit()` and is audited (`middleware/audit.go:210-256`, actions `token.create/token.update/token.delete/token.key_view`).
 
-**(2) 管理端鉴权方式：`Authorization` 头 + JWT 或 PAT（无 session cookie、无 system token）**
+**(2) How the admin side authenticates: `Authorization` header + JWT or PAT (no session cookie, no system token)**
 
-`middleware/auth.go:158-187` `classifyDashboardCredential`：**只读 `Authorization` 头**，先按内部 JWT（`service.ParseDashboardAccessToken`）解析，失败再按 PAT（`model.ValidateAccessToken`，即 `users.access_token` 字段）解析；`middleware/auth.go:189-200` `authorizationToken` 允许 `Bearer <x>` 或**裸露** `<x>`。
+`middleware/auth.go:158-187` `classifyDashboardCredential`: **reads only the `Authorization` header**, first parsing it as an internal JWT (`service.ParseDashboardAccessToken`) and, if that fails, as a PAT (`model.ValidateAccessToken`, i.e. the `users.access_token` field); `middleware/auth.go:189-200` `authorizationToken` accepts `Bearer <x>` or a **bare** `<x>`.
 
-- `docs/authentication.md`「PAT 调用契约」："`User.AccessToken`（面板 PAT）继续支持 `Authorization: Bearer <pat>`，也兼容原有的单值 `Authorization: <pat>`。`New-Api-User` 不再参与鉴权"。
-- `docs/openapi/api.json` `components.securitySchemes`：`AccessToken1` = "面板短期 JWT 或 User.AccessToken PAT；不再要求 New-Api-User"；`SessionAuth1`（cookie `session`）标注"已废弃：Gin session 不再用于面板鉴权"；`NewApiUser1` 标注"已废弃且不再参与鉴权"。
-- **不存在** system/admin token 之类的旁路：`common/init.go:90-230` 的环境变量清单中没有此类凭据。
+- `docs/authentication.md`, section "PAT call contract": "`User.AccessToken` (the panel PAT) continues to be supported via `Authorization: Bearer <pat>`, and the original single-value `Authorization: <pat>` stays compatible. `New-Api-User` no longer participates in authentication".
+- `docs/openapi/api.json` `components.securitySchemes`: `AccessToken1` = "panel short-lived JWT or User.AccessToken PAT; New-Api-User is no longer required"; `SessionAuth1` (cookie `session`) is annotated "deprecated: Gin session is no longer used for panel authentication"; `NewApiUser1` is annotated "deprecated and no longer part of authentication".
+- There is **no** bypass of the system/admin-token kind: the environment-variable inventory at `common/init.go:90-230` lists no such credential.
 
-**(3) 但 PAT 无法自举（关键摩擦点）**
+**(3) But a PAT cannot bootstrap itself (the key friction point)**
 
-`controller/access_token.go:24-49` `GenerateAccessToken`（`GET|POST /api/user/token`）第一行即：
+`controller/access_token.go:24-49` `GenerateAccessToken` (`GET|POST /api/user/token`) starts on its very first line with:
 
 ```go
 if middleware.RequireSecurityProof(c, service.VerificationOperation{Scope: service.VerificationScopeAccessTokenGenerate}) == nil {
-    return   // 安全验证不通过（PAT 调用者必然不通过）——RequireSecurityProof 已写出 403 SECURITY_PROOF_INVALID
+    return   // the security proof check failed (a PAT caller necessarily fails it) - RequireSecurityProof has already written out 403 SECURITY_PROOF_INVALID
 }
 ```
 
-`middleware/secure_verification.go:39-49` 中 `RequireSecurityProof` 先要 `GetSessionAuthIdentity`（必须有 SID/版本，`middleware/auth.go:131-146` 注释明确"PAT-authenticated requests intentionally fail this check"），再校验 `X-Security-Proof`。`docs/authentication.md` 亦明文："PAT 不是浏览器登录会话……也不能签发绑定具体登录会话的 Security Proof"。
+`middleware/secure_verification.go:39-49`: inside `RequireSecurityProof` the first requirement is `GetSessionAuthIdentity` (an SID/version is mandatory; the comment at `middleware/auth.go:131-146` states outright "PAT-authenticated requests intentionally fail this check"), and only then is `X-Security-Proof` validated. `docs/authentication.md` spells it out the same way: "a PAT is not a browser login session ... and it cannot issue a Security Proof bound to a concrete login session".
 
-→ **portal 不能"用已有 PAT 换一个新 PAT"**，必须先建立真实登录会话。可用路径（全部为 HTTP，无人工 UI 步骤）：
+→ **portal cannot "trade an existing PAT for a new PAT"**, it must establish a real login session first. The usable path (all HTTP, no manual UI step):
 
-1. `POST /api/user/login`（用户名+密码；若开启 Turnstile/2FA 则需相应处理）→ 返回 15 分钟 JWT `access_token` + refresh cookie（`docs/authentication.md`「浏览器接口」）。
-2. `POST /api/verify`，body `{"method":"password","scope":"access_token.generate","password":"..."}`（`controller/secure_verification.go:137-155`；`service/security_verification.go:404-438`，无 2FA/Passkey 的用户允许 `password` 作为验证方式，见 `service/security_verification.go:195-205`）→ 返回 `proof_token`。
-3. `POST /api/user/token`，带 `Authorization: Bearer <JWT>` + `X-Security-Proof: <proof_token>` → 返回 PAT（长度 29~32 随机串）。
+1. `POST /api/user/login` (username + password; if Turnstile/2FA is enabled the corresponding handling is required) → returns a 15-minute JWT `access_token` + a refresh cookie (`docs/authentication.md`, section "browser endpoints").
+2. `POST /api/verify`, body `{"method":"password","scope":"access_token.generate","password":"..."}` (`controller/secure_verification.go:137-155`; `service/security_verification.go:404-438`, users without 2FA/Passkey are allowed to use `password` as the verification method, see `service/security_verification.go:195-205`) → returns `proof_token`.
+3. `POST /api/user/token`, carrying `Authorization: Bearer <JWT>` + `X-Security-Proof: <proof_token>` → returns the PAT (a random string of length 29~32).
 
-即：**需要长期保存一个账号口令（或长期保存 PAT 并在吊销后重新执行上述流程）**；`POST /api/user/token` 另受 `UserCriticalRateLimit("access-token")` 约束（默认 20 次/20 分钟，按用户，`middleware/rate-limit.go:181-190` + `common/init.go:131-133`）。
+That is: **you must keep an account password long-term (or keep the PAT long-term and re-run the flow above after it gets revoked)**; `POST /api/user/token` is additionally bound by `UserCriticalRateLimit("access-token")` (by default 20 requests/20 minutes, per user, `middleware/rate-limit.go:181-190` + `common/init.go:131-133`).
 
-**(4) 创建接口不返回 id / key → 必须两段式**
+**(4) The create endpoint returns neither id nor key → the two-step dance is mandatory**
 
-`controller/token.go:278-359` `AddToken`：服务端自行 `common.GenerateKey()` 生成 48 位随机串（`common/utils.go:231-257`，字符集 `0-9a-zA-Z`，**不含 `sk-` 前缀、不含 `-`**），最终响应只有：
+`controller/token.go:278-359` `AddToken`: the server generates a 48-character random string itself with `common.GenerateKey()` (`common/utils.go:231-257`, character set `0-9a-zA-Z`, **no `sk-` prefix, no `-`**), and the final response is only:
 
 ```go
 c.JSON(http.StatusOK, gin.H{"success": true, "message": ""})   // controller/token.go:355-358
 ```
 
-→ 拿到 key 需要：`GET /api/token/search?keyword=<name>`（或 `GET /api/token/`）取回 `id`（`controller/token.go:144-158`，返回打码 key + id），再 `POST /api/token/:id/key`（`controller/token.go:188-206`，返回 `{"key":"<48位明文>"}`，客户端需自行加 `sk-` 前缀，见 `web/src/features/keys/components/api-keys-provider.tsx:125-140`）。批量可 `POST /api/token/batch/keys`，body `{"ids":[...]}`，上限 100（`controller/token.go:532-535`）。注意 `POST /api/token/:id/key` 挂的是 `CriticalRateLimit()`（**按 IP** 20 次/20 分钟，`router/api-router.go:279` + `middleware/rate-limit.go:174-179`）——逐个取 key 会被限流，portal 应走 batch 接口。
+→ to obtain the key you need: `GET /api/token/search?keyword=<name>` (or `GET /api/token/`) to fetch the `id` (`controller/token.go:144-158`, returns the masked key + id), then `POST /api/token/:id/key` (`controller/token.go:188-206`, returns `{"key":"<48-char plaintext>"}`, the client has to prepend the `sk-` prefix itself, see `web/src/features/keys/components/api-keys-provider.tsx:125-140`). For batches: `POST /api/token/batch/keys`, body `{"ids":[...]}`, upper limit 100 (`controller/token.go:532-535`). Note that `POST /api/token/:id/key` is guarded by `CriticalRateLimit()` (**per IP**, 20 requests/20 minutes, `router/api-router.go:279` + `middleware/rate-limit.go:174-179`) -- fetching keys one at a time gets rate-limited, so portal should use the batch endpoint.
 
-**(5) 请求/响应字段（额度 / 模型限制 / 过期 / 分组 / 别名）**
+**(5) Request/response fields (quota / model limits / expiry / group / alias)**
 
-`model/token.go:14-30`（`Token` 结构，请求与响应共用同一 schema，`controller/token.go:34-38`）：
+`model/token.go:14-30` (the `Token` struct; request and response share the same schema, `controller/token.go:34-38`):
 
-| 字段 | 含义与来源 |
+| Field | Meaning and source |
 |---|---|
-| `name` | 别名（本场景的 `alice@client-x`）。≤50 字符（`controller/token.go:286-289`）；**无唯一约束**（`model/token.go:17` 仅 `index`）——唯一性需 portal 自建命名约定 |
-| `remain_quota` / `unlimited_quota` | 额度与"不计额"。`remain_quota` 有上下界校验（`maxTokenQuota()`，`controller/token.go:45-53`） |
-| `expired_time` | Unix 秒，`-1` = 永不过期（`model/token.go:21`）；已过期令牌无法被重新启用（`controller/token.go:419-427`） |
-| `model_limits_enabled` + `model_limits` | 模型白名单。**格式是逗号分隔字符串，不是 JSON**（`model/token.go:338-343` `strings.Split(token.ModelLimits, ",")`）；前端即按 `,` 切分（`web/src/features/keys/components/api-keys-cells.tsx:145-146`）。命中白名单外模型由 `middleware/distributor.go:87-96` 返回 403 |
-| `group` | 令牌分组，需属于该用户可用分组，否则 403（`middleware/auth.go:455-472`） |
-| `allow_ips` | 令牌级 IP/CIDR 白名单（换行/逗号分隔，`model/token.go:84-104`），不在列表返回 403（`middleware/auth.go:433-435`） |
-| `status` | 1/2/3/4 = enabled/disabled/expired/exhausted（`common/constants.go:242-245`） |
+| `name` | alias (here: `alice@client-x`). ≤50 characters (`controller/token.go:286-289`); **no uniqueness constraint** (`model/token.go:17` has `index` only) -- uniqueness requires a naming convention that portal enforces itself |
+| `remain_quota` / `unlimited_quota` | quota and "not counting quota". `remain_quota` has lower/upper bound checks (`maxTokenQuota()`, `controller/token.go:45-53`) |
+| `expired_time` | Unix seconds, `-1` = never expires (`model/token.go:21`); an already expired token cannot be re-enabled (`controller/token.go:419-427`) |
+| `model_limits_enabled` + `model_limits` | model allowlist. **The format is a comma-separated string, not JSON** (`model/token.go:338-343` `strings.Split(token.ModelLimits, ",")`); the frontend splits on `,` accordingly (`web/src/features/keys/components/api-keys-cells.tsx:145-146`). A model outside the allowlist is answered with 403 by `middleware/distributor.go:87-96` |
+| `group` | token group; it must be one of the groups available to that user, otherwise 403 (`middleware/auth.go:455-472`) |
+| `allow_ips` | token-level IP/CIDR allowlist (newline/comma separated, `model/token.go:84-104`); an address off the list returns 403 (`middleware/auth.go:433-435`) |
+| `status` | 1/2/3/4 = enabled/disabled/expired/exhausted (`common/constants.go:242-245`) |
 
-**(6) 令牌归属：全部 user-scoped，没有"admin 代建他人令牌"的接口**
+**(6) Token ownership: everything is user-scoped, there is no "admin creates a token on someone else's behalf" endpoint**
 
-`controller/token.go:333`：`UserId: c.GetInt("id")` —— 只能给自己建令牌；`/api/token/*` 整体挂 `middleware.UserAuth()`（普通用户即可）。管理员侧只有用户管理与加额度：`POST /api/user/`（建用户，可指定初始密码，`controller/user.go:969-1024`）、`PUT /api/user/`（改用户密码，`controller/user.go:647-715`）、`POST /api/user/manage`（`{"action":"add_quota","id":N,"mode":"add","value":X}`，`router/api-router.go:157` + `controller/user_quota.go:14-47`）。
+`controller/token.go:333`: `UserId: c.GetInt("id")` -- you can only create tokens for yourself; `/api/token/*` as a whole is guarded by `middleware.UserAuth()` (an ordinary user is enough). The admin side offers only user management and quota top-ups: `POST /api/user/` (create a user, an initial password may be specified, `controller/user.go:969-1024`), `PUT /api/user/` (change a user's password, `controller/user.go:647-715`), `POST /api/user/manage` (`{"action":"add_quota","id":N,"mode":"add","value":X}`, `router/api-router.go:157` + `controller/user_quota.go:14-47`).
 
-→ 落地形态二选一：(a) 所有 FDE key 挂同一技术账号、用 `name` 承载 `alice@client-x` 别名（最简单，但失去用户级额度/用量分层）；(b) 每 FDE 一个用户 + 各自的 PAT（需要为每个用户执行一次「登录 + password proof + 领 PAT」，且受 `USER_SESSION_ACTIVE_LIMIT=50` / `USER_SESSION_ISSUANCE_LIMIT=100/24h` 约束，见 `docs/authentication.md`）。
+→ the landing shape is one of two: (a) every FDE key hangs off one technical account and `name` carries the `alice@client-x` alias (simplest, but you lose per-user quota/usage tiering); (b) one user per FDE + their own PAT (you have to run "login + password proof + fetch PAT" once per user, and it is bound by `USER_SESSION_ACTIVE_LIMIT=50` / `USER_SESSION_ISSUANCE_LIMIT=100/24h`, see `docs/authentication.md`).
 
-**(7) 钱包额度是 relay 的硬前置**
+**(7) Wallet quota is a hard precondition of relay**
 
-`service/billing_session.go:388-400`：`userQuota <= 0` → 403 `insufficient_user_quota`；`userQuota - preConsumedQuota < 0` 同样 403。**只给令牌额度、不给用户钱包充值是不够的**，onboarding 必须同时调 `/api/user/manage` 加额度。
+`service/billing_session.go:388-400`: `userQuota <= 0` → 403 `insufficient_user_quota`; `userQuota - preConsumedQuota < 0` gives 403 as well. **Handing out token quota without topping up the user wallet is not enough** -- onboarding must call `/api/user/manage` to add quota at the same time.
 
-**(8) 文档漂移（"一等公民"成色不足）**
+**(8) Documentation drift (the "first-class citizen" claim falls short)**
 
-`docs/openapi/api.json`（标题「后台管理接口」）虽存在且定义了 `AccessToken1` 安全方案，但**与实际路由不同步**。以 token/log/data 三组实测比对（脚本比对我人工解析的路由表）：
+`docs/openapi/api.json` (title "backend admin API") does exist and defines the `AccessToken1` security scheme, but it is **not in sync with the actual routes**. The comparison below is [measured] over the three groups token/log/data (a script diffed them against the route table I parsed by hand):
 
-- 路由存在、文档缺失：`GET /api/token/auto-groups`、`POST /api/token/{id}/key`、`POST /api/token/batch/keys`、`GET /api/data/users`、`GET /api/data/flow`、`GET /api/data/flow/self`、`GET /api/log/channel_affinity_usage_cache`（共 7 条，其中取 key 的那条正是自动化必需）；
-- 文档仍在描述、实现已废弃：`GET /api/log/search`、`GET /api/log/self/search`（`controller/log.go:64-77` 直接返回 `{"success":false,"message":"该接口已废弃"}`）；
-- 请求/响应 schema 粒度粗：`POST /api/token/` 只有"200 成功"、无响应 schema（`docs/openapi/api.json` → `paths["/api/token/"].post.responses`），无法从文档得知"创建不返回 key"这一关键事实。
-- CI 未校验文档：`.github/workflows/` 只做 go vet/build/test 与前端构建，无 OpenAPI 一致性检查。
+- route exists, documentation missing: `GET /api/token/auto-groups`, `POST /api/token/{id}/key`, `POST /api/token/batch/keys`, `GET /api/data/users`, `GET /api/data/flow`, `GET /api/data/flow/self`, `GET /api/log/channel_affinity_usage_cache` (7 entries in total, and the fetch-key one is exactly what automation needs);
+- documentation still describes it, implementation already deprecated: `GET /api/log/search`, `GET /api/log/self/search` (`controller/log.go:64-77` returns `{"success":false,"message":"该接口已废弃"}` -- "this interface is deprecated" -- straight away);
+- request/response schema granularity is coarse: `POST /api/token/` has only "200 success" and no response schema (`docs/openapi/api.json` → `paths["/api/token/"].post.responses`), so the crucial fact "creation returns no key" cannot be learned from the documentation.
+- CI does not validate the documentation: `.github/workflows/` runs go vet/build/test plus the frontend build only, with no OpenAPI consistency check.
 
-### 对本场景的含义（需求 #2）
+### What this means for our scenario (requirement #2)
 
-- **可行性：可以全自动**，但 portal 需要编排「登录 → 取 security proof → 领 PAT → 建令牌 → search 取 id → 取 key」这条 5~6 步链路，并长期持有一个账号口令作为自举凭据（口令轮换会打断自动化）。
-- **不建议**把 `fde_llm_bindings` 的 key 生命周期完全交给 new-api 的 user 层：用户层模型（user → token）与本场景层级（FDE / 客户项目）不同构，且跨用户建 key 没有 admin 接口。推荐"单技术账号 + `name` 承载别名 + portal 侧维护 `token_id ↔ binding` 映射表"。
-- 与选型文档判断一致：**存在 API，但以 Web UI 为中心**（前端 `web/src/features/keys/api.ts` 才是接口的事实文档），接口虽在 rc 期间已明显收敛（见 Q1 证据 (2)），仍不应视为稳定契约。
+- **Feasibility: fully automatable**, but portal has to orchestrate the 5~6-step chain "login → fetch security proof → fetch PAT → create token → search for the id → fetch the key", and hold an account password long-term as the bootstrap credential (password rotation interrupts the automation).
+- **Not recommended**: handing the key lifecycle of `fde_llm_bindings` entirely to new-api's user layer -- the user-layer model (user → token) is not isomorphic to this scenario's hierarchy (FDE / client project), and there is no admin endpoint for creating a key across users. Recommended: "one technical account + `name` carries the alias + portal maintains the `token_id ↔ binding` mapping table".
+- Consistent with the judgement in the selection document: **an API exists but it is Web-UI-centric** (the frontend `web/src/features/keys/api.ts` is the de facto documentation of the endpoints); the endpoints have clearly settled down during the rc period (see Q1 evidence (2)), yet they must still not be treated as a stable contract.
 
 ---
 
