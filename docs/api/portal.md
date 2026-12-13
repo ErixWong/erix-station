@@ -3859,178 +3859,178 @@ content must be canonical base64 and decode to valid UTF-8; the `id` literal sta
 2 MiB of raw text encodes to roughly 2.75 MiB, while the default `maxBodyBytes` is only 64 KiB — keeping the default would make 413 fire before any validation,
 and the caller would get "body too large" instead of "what is wrong with your bundle" (§4.15 records the other half of this same trap).
 
-### 4.18 MCP 通道（`kind='mcp'` 条目、配置槽、内部下发，issue #608）
+### 4.18 The MCP channel (`kind='mcp'` entries, config slots, internal delivery, issue #608)
 
-契约正文在 `docs/design/mcp-integration.md`（v2）；本节只记**端点面与错误码**。
-与 §4.17 的关系：MCP 与 skill 共用同一张 `capability_items`（`kind` 分家）与同一套
-`/api/market/*` 用户面端点，**差异只在三处**：发布体没有 `bundle`、多了 `transport/command/url`、
-多了「配置槽」（凭据）这条独立通道。
+The contract body lives in `docs/design/mcp-integration.md` (v2); this section records only the **endpoint surface and the error codes**.
+Relation to §4.17: MCP and skill share the same `capability_items` table (split by `kind`) and the same
+set of `/api/market/*` user-facing endpoints; **the differences are only in three places**: the publish body has no `bundle`, it gains `transport/command/url`,
+and it gains one independent channel of its own, the "config slots" (credentials).
 
-#### 4.18-1 发布 / 编辑 `kind='mcp'`
+#### 4.18-1 Publish / edit `kind='mcp'`
 
-`POST /api/admin/market/items` 与 `PUT /api/admin/market/items/:id` 的请求体多出这些字段
-（`kind:"mcp"` 时**没有** `bundle`）：
+The bodies of `POST /api/admin/market/items` and `PUT /api/admin/market/items/:id` carry these extra fields
+(when `kind:"mcp"` there is **no** `bundle`):
 
 ```jsonc
 { "kind": "mcp", "slug": "erix-search", "name": "…", "summary": "…",
   "when_to_use": "…", "version": "1.0.0",
   "transport": "stdio" | "http",
-  "command": "node", "args": ["server.mjs"],        // transport=stdio 必填 command
-  "url": "https://…/mcp",                            // transport=http 必填 url（只允许 http/https）
+  "command": "node", "args": ["server.mjs"],        // transport=stdio requires command
+  "url": "https://…/mcp",                            // transport=http requires url (only http/https allowed)
   "reason": "stateful|tool_surface_gt_12|shared_quota|credential_boundary",
-  "exposure": "direct" | "deferred" | "hidden",      // 缺省 deferred
-  "lifecycle": "run" | "run-keep-alive",             // P1 两者行为相同，为 P2 预留
+  "exposure": "direct" | "deferred" | "hidden",      // defaults to deferred
+  "lifecycle": "run" | "run-keep-alive",             // in P1 both behave the same, reserved for P2
   "timeout_ms": 30000,
   "slots": [ { "name": "ERIX_SEARCH_TOKEN", "kind": "secret" | "config",
                "inject": "env" | "header", "required": true, "description": "…" } ] }
 ```
 
-校验要点（实现只在 `portal/src/market.js` 的 `validateMcpFields`，判据 `portal/test/market-mcp.test.js`）：
+Validation points (implemented only in `validateMcpFields` inside `portal/src/market.js`, judged by `portal/test/market-mcp.test.js`):
 
-- `transport` 三选一里的两个（`sse` 等一律 400）；`stdio` 必须给 `command` 且**不含空格**
-  （`command` 是 argv[0]，不是 shell 串）；`http` 必须给 `url` 且 scheme ∈ {http,https}；两者互斥。
-- `reason` 缺或不在四选一 ⇒ **`capability_reason_required`**（专属码，前端据此高亮那个下拉）。
-- `resident` 接受 `false`（缺省）/`'platform'`；`'container'` 与其它值 ⇒ `capability_kind_unsupported`
-  （形态② 未交付；形态③ 已交付，见 `design/mcp-integration.md` §2 与文首「现状」）。
-- `resident='platform'` **只支持 `transport='stdio'`**（平台 hub 没有 HTTP 实现）：同时给两者 ⇒ `409 capability_kind_unsupported`，
-  `details.field='transport'`；部分更新只改其中一侧也拒（按合并后的 manifest 判，issue #981 ①）。
-- `slots` 上限 16 条；`name` 匹配 `^[A-Z][A-Z0-9_]{0,63}$` 且**不许撞保留名**
-  （`PATH`/`HOME`/`ERIX_*`/`MCP_*`/`NODE_*` 等，两侧都判）；`kind:'secret'` 只能 `inject:'env'` 或 `'header'`
-  （`context` 一律不许：那是模型可见的上下文，秘密进那里等于写进提示词）；`stdio` 只能 `env`、`http` 才能 `header`；重名 ⇒ `capability_slot_invalid`。
-- 发布闸门（`POST …/publish`）：skill 要「当前版本有包」，**MCP 要「配置完整」**（`command` 或 `url`），
-  否则 `409 capability_not_published`，`details.reason` = `mcp_config_incomplete`。
+- `transport`: two of the three (anything else such as `sse` is a flat 400); `stdio` must give `command` and it must **contain no space**
+  (`command` is argv[0], not a shell string); `http` must give `url` and its scheme must be ∈ {http,https}; the two are mutually exclusive.
+- `reason` missing or not one of the four ⇒ **`capability_reason_required`** (a dedicated code, the frontend highlights that dropdown because of it).
+- `resident` accepts `false` (the default) / `'platform'`; `'container'` and every other value ⇒ `capability_kind_unsupported`
+  (form ② is not delivered; form ③ is delivered, see §2 of `design/mcp-integration.md` and the "current state" block at the head of that document).
+- `resident='platform'` **supports only `transport='stdio'`** (the platform hub has no HTTP implementation): giving both at once ⇒ `409 capability_kind_unsupported`,
+  `details.field='transport'`; a partial update that changes only one of the two is rejected too (judged on the merged manifest, issue #981 ①).
+- `slots` is capped at 16 entries; `name` must match `^[A-Z][A-Z0-9_]{0,63}$` and **must not hit a reserved name**
+  (`PATH`/`HOME`/`ERIX_*`/`MCP_*`/`NODE_*` and the like, checked on both sides); `kind:'secret'` may only `inject:'env'` or `'header'`
+  (`context` is never allowed: that is model-visible context, and a secret there is the same as writing it into the prompt); `stdio` may only use `env`, only `http` may use `header`; duplicate names ⇒ `capability_slot_invalid`.
+- The publish gate (`POST …/publish`): a skill needs "the current version has a bundle", **MCP needs "the config complete"** — `command` or `url`,
+  otherwise `409 capability_not_published` with `details.reason` = `mcp_config_incomplete`.
 
-#### 4.18-2 配置槽（凭据）：**只写不读**
+#### 4.18-2 Config slots (credentials): **write-only**
 
-| 端点 | 方法 | 说明 |
+| Endpoint | Method | Notes |
 | --- | --- | --- |
-| `/api/admin/market/items/:id/secrets` | `GET` | 槽位元数据（**响应里没有任何字段承载值**，连长度都没有） |
-| `/api/admin/market/items/:id/secrets` | `PUT` | 写/删值（`null` = 删除）⇒ 200 回新的槽位元数据 |
+| `/api/admin/market/items/:id/secrets` | `GET` | slot metadata (**no field in the response carries a value**, not even a length) |
+| `/api/admin/market/items/:id/secrets` | `PUT` | write / delete values (`null` = delete) ⇒ 200 returning the new slot metadata |
 
 ```jsonc
-// GET 的响应
+// the GET response
 { "item": { "id": "…", "slug": "erix-search", "slots": [
   { "name": "ERIX_SEARCH_TOKEN", "kind": "secret", "inject": "env", "required": true,
     "description": "…", "scope": "global", "fde_id": null,
     "updated_at": "…", "updated_by": "…", "has_value": true } ] } }
-// PUT 的请求体
-{ "scope": "global" | "fde", "fde_id": "<uuid，scope=fde 时必填>",
-  "values": { "ERIX_SEARCH_TOKEN": "明文", "OTHER": null } }
+// the PUT request body
+{ "scope": "global" | "fde", "fde_id": "<uuid, required when scope=fde>",
+  "values": { "ERIX_SEARCH_TOKEN": "a plaintext value", "OTHER": null } }
 ```
 
-- **存储是明文**（`capability_param_values.value_plain`，迁移 `0042`）：v2 的 AES-256-GCM 方案已撤销，
-  理由见 `docs/design/mcp-integration.md` §3.1——简言之「portal 与 DB 同机 ⇒ 加密只挡 DB 单点泄漏，
-  不挡主机沦陷，而代价是多一个必须保管的变量 + 换 key 要重填」。
-- 空串**不允许**（与「未设置」语义分不开）⇒ `400 capability_slot_invalid`；删除请传 `null`。
-  单值上限 1024 字符（凭据不该更长，超了几乎必然是贴错东西）。
-- 解析优先级：**fde 覆盖 global**；解不开的值按「没设置」处理（fail-closed 进 `missing`）。
-- 审计：`admin.capability_secrets_updated`，`details` 只有 `{scope, fde_id, names[], changed}`，**无值**。
+- **Storage is plaintext** (`capability_param_values.value_plain`, migration `0042`): the v2 AES-256-GCM scheme was withdrawn,
+  the reasons are in §3.1 of `docs/design/mcp-integration.md`——in short "portal and the DB share one machine ⇒ encryption only blocks a single-point DB leak,
+  it does not block a compromised host, and the price is one more variable to guard + refilling everything after a key change".
+- The empty string is **not allowed** (its meaning cannot be split from "not set") ⇒ `400 capability_slot_invalid`; to delete, pass `null`.
+  A single value is capped at 1024 characters (a credential should not be longer, and past that it is almost certainly the wrong thing pasted in).
+- Resolution precedence: **fde overrides global**; a value that cannot be resolved counts as "not set" (fail-closed into `missing`).
+- Audit: `admin.capability_secrets_updated`, `details` holds only `{scope, fde_id, names[], changed}`, **no value**.
 
-#### 4.18-2b 平台常驻凭据管理面（`/api/admin/mcp/credentials/*`，issue #946 阶段 3a）
+#### 4.18-2b The platform-resident credential admin surface (`/api/admin/mcp/credentials/*`, issue #946 stage 3a)
 
-形态③（`resident='platform'`）的凭据**不进库**，只存平台凭据文件 `<credsDir>/<slug>.<slot>`（`0600`）；
-`credsDir` 取 env `MCP_CREDS_DIR`，缺省 `<用户主目录>/.config/mcp/creds`（与 hub `resolveCredsDir` 同源）。
-本面只让管理员看「声明了哪些槽 / 是否已配」、写值、删值——**永不回读值**（GET 只回 `set` 布尔，写/删回包也不含值）。
-**鉴权**：`/api/admin/*` 走 `requireAdmin`（非 admin ⇒ 403）。`slug`/`slot` 必须匹配 `^[A-Za-z0-9._-]{1,64}$`
-且不为 `.`/`..`（防路径穿越）⇒ 否则 `400 validation_failed`，且在任何写盘前拒（零磁盘副作用）。
+Credentials of form ③ (`resident='platform'`) **do not enter the database**, they live only in platform credential files `<credsDir>/<slug>.<slot>` (`0600`);
+`credsDir` comes from the env `MCP_CREDS_DIR`, default `<the user's home directory>/.config/mcp/creds` (the same source as the hub's `resolveCredsDir`).
+This surface lets an admin see only "which slots are declared / whether they are configured", write values and delete values——**the value is never read back** (GET returns only the `set` boolean, and the write/delete reply carries no value either).
+**Authentication**: `/api/admin/*` goes through `requireAdmin` (non-admin ⇒ 403). `slug`/`slot` must match `^[A-Za-z0-9._-]{1,64}$`
+and must not be `.`/`..` (path traversal guard) ⇒ otherwise `400 validation_failed`, rejected before any write to disk (zero disk side effects).
 
-| 端点 | 方法 | 说明 |
+| Endpoint | Method | Notes |
 | --- | --- | --- |
-| `/api/admin/mcp/credentials` | `GET` | `{"items":[{"slug","slots":[{"name","required","set"}]}]}`；范围 = `kind='mcp'` 且 `manifest.resident='platform'` 的已发布条目。**只回 set 布尔，永不回读值** |
-| `/api/admin/mcp/credentials/:slug/:slot` | `PUT` | body `{"value": "<1..4096 字符>"}` ⇒ 写 `<credsDir>/<slug>.<slot>`（`0600`，先临时文件后 `rename`，目录缺省建 `0700`）⇒ `200 {"ok":true,"set":true}`，**不含值** |
-| `/api/admin/mcp/credentials/:slug/:slot` | `DELETE` | 删文件（不存在也算成功）⇒ `200 {"ok":true,"set":false}` |
+| `/api/admin/mcp/credentials` | `GET` | `{"items":[{"slug","slots":[{"name","required","set"}]}]}`; scope = published entries with `kind='mcp'` and `manifest.resident='platform'`. **Returns only the `set` boolean, never reads the value back** |
+| `/api/admin/mcp/credentials/:slug/:slot` | `PUT` | body `{"value": "<1..4096 characters>"}` ⇒ writes `<credsDir>/<slug>.<slot>` (`0600`, a temp file first then `rename`, the directory is created `0700` by default) ⇒ `200 {"ok":true,"set":true}`, **no value** |
+| `/api/admin/mcp/credentials/:slug/:slot` | `DELETE` | delete the file (a missing file still counts as success) ⇒ `200 {"ok":true,"set":false}` |
 
-> **轮换/撤销会立即失效常驻进程**（issue #981 ②/⑦）：PUT/DELETE 成功后平台 hub 会整组回收该 `slug` 的子进程，
-> 下一次调用用新凭据（或新 manifest）起新进程；正在跑的那一次调用会以 `mcp_unreachable` 失败。
-> 条目 manifest 更新（`PUT /api/admin/market/items/:id`）同样触发失效。
-> **失效失败只记 warn**（凭据/条目已写成功，不把 200 变 500）：失效是「安全方向」的收尾，不能把已写成功的请求回成失败；降级事实留给管理面 health 看。
+> **Rotation / revocation invalidates the resident processes at once** (issue #981 ②/⑦): after a successful PUT/DELETE the platform hub reaps the whole group of child processes of that `slug`,
+> the next call starts a new process with the new credentials (or a new manifest); the call already in flight fails with `mcp_unreachable`.
+> An entry manifest update (`PUT /api/admin/market/items/:id`) triggers the same invalidation.
+> **A failed invalidation only logs a warn** (the credential / entry was already written successfully, 200 is not turned into 500): invalidation is the "safe direction" wrap-up, a request whose write succeeded must not be answered as a failure; the degraded fact is left for the admin surface's health to report.
 
-- 审计：写 `admin.mcp_credential_rotated` / 删 `admin.mcp_credential_revoked`，`target: capability:<slug>`，
-  `details` 只有 `{slot, set}`，**绝不含值**（连长度都不记）。
-- 值长度 `1..4096`；空串/非字符串/超长 ⇒ `400 validation_failed`（`details.field=value`）。
+- Audit: a write logs `admin.mcp_credential_rotated` / a delete `admin.mcp_credential_revoked`, `target: capability:<slug>`,
+  `details` holds only `{slot, set}`, it **never carries the value** (not even the length is recorded).
+- Value length `1..4096`; empty string / non-string / too long ⇒ `400 validation_failed` (`details.field=value`).
 
-#### 4.18-3 内部通道（只给 agentd，worker 拿不到）
+#### 4.18-3 The internal channel (agentd only, the worker cannot reach it)
 
-| 端点 | 方法 | 说明 |
+| Endpoint | Method | Notes |
 | --- | --- | --- |
-| `/api/internal/mcp/servers` | `GET` | 本容器所属 FDE 的已解析 MCP 配置（**含明文槽值**，`no-store`） |
-| `/api/internal/mcp/tools-cache` | `POST` | 回填 `manifest.tools_cache`（`list` 之后由 runner 上报） |
-| `POST /api/internal/mcp/hub/call` | #946 形态③ hub | 平台代打一次 stdio MCP 工具调用（凭据**不下发**，见下） |
+| `/api/internal/mcp/servers` | `GET` | the resolved MCP config of the FDE this container belongs to (**plaintext slot values included**, `no-store`) |
+| `/api/internal/mcp/tools-cache` | `POST` | backfills `manifest.tools_cache` (reported by the runner after `list`) |
+| `POST /api/internal/mcp/hub/call` | #946 form ③ hub | the platform makes one stdio MCP tool call on the container's behalf (credentials are **not delivered**, see below) |
 
 ```jsonc
 // GET /api/internal/mcp/servers
 { "servers": [ { "name": "erix-search", "slug": "erix-search", "transport": "stdio",
                  "command": "node", "args": ["server.mjs"], "url": null,
                  "exposure": "deferred", "lifecycle": "run", "timeout_ms": 30000,
-                 "slots": [ … ], "values": { "ERIX_SEARCH_TOKEN": "明文" } } ],
+                 "slots": [ … ], "values": { "ERIX_SEARCH_TOKEN": "a plaintext value" } } ],
   "missing": [ { "slug": "other", "names": ["TOKEN"] } ] }
 // POST /api/internal/mcp/tools-cache
 { "slug": "erix-search",
   "tools": [ { "name": "search", "description": "…", "inputSchema": { … } } ] }
 ```
 
-`tools_cache` 的用途有两个：`deferred` 档让模型先「按需检索」到工具名再调网关；管理台/用户面显示
-「这个 server 有几个工具、分别叫什么」。它是**缓存**（可被下一次 `list` 覆盖），不是真相源。
+`tools_cache` has two uses: on the `deferred` tier the model first "retrieves on demand" to learn the tool names and only then calls the gateway; the admin console / user-facing page shows
+"how many tools this server has and what each one is called". It is a **cache** (the next `list` may overwrite it), not a source of truth.
 
-> **issue #981 ⑤（`recordToolsCache` 的并发语义）**：`manifest` 里新增单调计数器 `tools_cache_gen`
-> （由 `to_jsonb(int)` 写入 ⇒ 存的是 **JSON 数字**，读时靠 `manifest->>'tools_cache_gen'` 取成文本；缺省视为
-> `0`）。该表达式对脏值安全：非 1..9 位十进制（手改/历史污染）一律当 `0`（+1 ⇒ `1`），不让 `::int` 在库侧
-> 抛 22P02/22003 把回填变成 500。hub 惰性回填在 `listTools` **之前**读代号，写时带脏值安全的 CAS 谓词
-> `WHERE CASE WHEN … ~ '^[0-9]{1,9}$' THEN … ELSE '0' END = $expected` 且 SET 里 +1；代号已变 ⇒ 放弃写
-> （`{written:false, reason:'stale'}`，不抛），避免旧结果覆盖新结果（先提交的赢）。
-> ⚠ **`reason:'stale'` 只出现在回填（带代号、走 CAS）路径**。本端点（runner 主动上报）**不传代号**，
-> 走**无条件写但仍 +1**（让后续回填的 CAS 正确失效），因此**永远不会返 `stale`**；条目不存在仍是 `notFound`（404）。
-> 响应体新增 `written`（仅回填落空时附 `reason`）；旧调用方只用 `slug`/`tools` 时不受影响（additive）。
+> **issue #981 ⑤ (the concurrency semantics of `recordToolsCache`)**: `manifest` gains a monotonic counter `tools_cache_gen`
+> (written by `to_jsonb(int)` ⇒ what is stored is a **JSON number**, read back as text through `manifest->>'tools_cache_gen'`; a missing value counts as
+> `0`). The expression is dirty-value safe: anything that is not 1..9 decimal digits (hand edits / historical pollution) counts as `0` (+1 ⇒ `1`), so `::int` cannot
+> throw 22P02/22003 on the database side and turn the backfill into a 500. The hub's lazy backfill reads the generation **before** `listTools`, and writes with a dirty-value-safe CAS predicate
+> `WHERE CASE WHEN … ~ '^[0-9]{1,9}$' THEN … ELSE '0' END = $expected` and a +1 inside SET; the generation has changed ⇒ the write is abandoned
+> (`{written:false, reason:'stale'}`, no throw), so an older result cannot overwrite a newer one (the first to commit wins).
+> ⚠ **`reason:'stale'` appears only on the backfill path (with a generation, going through CAS)**. This endpoint (the runner reports on its own initiative) **passes no generation**,
+> it takes the **unconditional write that still does +1** (so that later backfills' CAS invalidates correctly), therefore it **never returns `stale`**; a missing entry is still `notFound` (404).
+> The response body gains `written` (`reason` is attached only when the backfill misses); old callers that only use `slug`/`tools` are unaffected (additive).
 
-- 鉴权：per-container token（`X-Station-Token`，与其它 `/api/internal/*` 同一条中间件）；
-  **FDE 身份只从 token 推出**，不接受 query/body 指定 ⇒ 拿不到别人的槽值。
-- 槽值解析失败（缺 key / 解密失败 / 条目被停用）**不让 run 死**：降级成「这台 FDE 一个 MCP 都没有」
-  + `warn` 日志，run 正常继续（症状是工具消失，而不是 run 500）。
-- 审计：`internal.mcp_servers_resolved`，`details` 只有 `{servers[], slots[](名字), missing[]}`。
+- Authentication: the per-container token (`X-Station-Token`, the same middleware as the other `/api/internal/*` endpoints);
+  **the FDE identity is derived only from the token**, a query/body never specifies it ⇒ you cannot reach somebody else's slot values.
+- Slot resolution failure (missing key / decryption failure / entry disabled) **does not kill the run**: it degrades to "this FDE has no MCP at all"
+  + a `warn` log, and the run continues normally (the symptom is tools disappearing, not the run 500ing).
+- Audit: `internal.mcp_servers_resolved`, `details` holds only `{servers[], slots[] (names), missing[]}`.
 
-##### `POST /api/internal/mcp/hub/call`（#946 阶段 2a，形态③ hub）
+##### `POST /api/internal/mcp/hub/call` (#946 stage 2a, form ③ hub)
 
-上表前两个端点是「把配置（含明值）交给容器」；本端点是相反的形状：**值不出平台**，
-容器只把「调哪个 server 的哪个工具、参数是什么」交给平台，平台自己拿着凭据去调。
-设计契约见 `docs/design/mcp-integration.md` §14（调用面 / 授权判据 / 凭据载体 / 审计事件）。
+The first two endpoints of the table above hand the configuration (plaintext values included) to the container; this endpoint has the opposite shape: **the values never leave the platform**,
+the container hands over only "which server's which tool to call with what arguments", and the platform itself calls out holding the credentials.
+The design contract is §14 of `docs/design/mcp-integration.md` (the call surface / the authorisation criteria / the credential carrier / the audit events).
 
-请求体（入参只有三样）：
+Request body (the input has only three parts):
 
 ```jsonc
 { "slug": "erix-search", "tool": "search", "args": { "q": "…" } }
 ```
 
-响应：成功 `200 { "ok": true, "result": <MCP tools/call 的 result 原样> }`；
-失败 `4xx/5xx { "ok": false, "error": { "code": "…" } }`。
-错误只外递**错误码**（不带 `message`：上游 stderr 尾巴可能夹带东西）；两个响应都 `no-store`。
+Response: success `200 { "ok": true, "result": <the MCP tools/call result verbatim> }`;
+failure `4xx/5xx { "ok": false, "error": { "code": "…" } }`.
+Errors expose only the **error code** (no `message`: the tail of the upstream stderr may carry something); both responses are `no-store`.
 
-| 情况 | 状态 | `error.code` |
+| Situation | Status | `error.code` |
 | --- | --- | --- |
-| 未安装 / `enabled=false` / 条目非 `published` / `kind≠mcp` / 容器身份缺 `fde_name` | `403` | `capability_policy_denied`（附 `reason`） |
-| `slug` 非法 / `tool` 缺失 | `400` | `validation_failed`（HttpError 信封，不是 `ok:false` 形状） |
-| 上游挂了 / 必填凭据缺 / 坏响应 | `502` | `mcp_unreachable` / `mcp_credential_missing` / `mcp_bad_response` |
-| 单帧超过 32 MiB（server 不吐换行）⇒ 进程被回收 | `502` | `mcp_frame_too_large` |
-| 上游超时 | `504` | `mcp_call_timeout` |
-| 崩溃重启退避窗口内 | `429` | `mcp_backoff` |
-| hub 已关闭 | `503` | `mcp_hub_closed` |
+| not installed / `enabled=false` / entry not `published` / `kind≠mcp` / the container identity lacks `fde_name` | `403` | `capability_policy_denied` (with a `reason`) |
+| `slug` invalid / `tool` missing | `400` | `validation_failed` (the HttpError envelope, not the `ok:false` shape) |
+| upstream down / required credential missing / bad response | `502` | `mcp_unreachable` / `mcp_credential_missing` / `mcp_bad_response` |
+| a single frame exceeds 32 MiB (the server never emits a newline) ⇒ the process is reaped | `502` | `mcp_frame_too_large` |
+| upstream timeout | `504` | `mcp_call_timeout` |
+| inside the crash-restart backoff window | `429` | `mcp_backoff` |
+| the hub is closed | `503` | `mcp_hub_closed` |
 
-- **拒绝 ⇒ 零上游请求**：判据不过就直接返回，既不 spawn 子进程也不发一帧（单测用假 server 的
-  调用计数与 hub 的 spy 计数两路分别钉住）。
-- 审计：拒 ⇒ `capability_policy_denied`（`details` 只有 `{fde, slug, tool, reason}`）；
-  走到上游 ⇒ `internal.mcp_hub_call`（`details` 只有 `{fde, slug, tool, outcome, durationMs[, code]}`）。
-  **两条都不记 `args`、不记结果正文、不记凭据值**。
-- 鉴权与同段其它端点一致（per-container Bearer token）；FDE 身份**只从 token 推出**。
+- **Refusal ⇒ zero upstream requests**: if the criteria do not pass it returns at once, spawning no child process and sending not one frame (the unit test pins this
+  two ways, by the fake server's call counter and by the hub's spy counter).
+- Audit: refusal ⇒ `capability_policy_denied` (`details` holds only `{fde, slug, tool, reason}`);
+  reaching the upstream ⇒ `internal.mcp_hub_call` (`details` holds only `{fde, slug, tool, outcome, durationMs[, code]}`).
+  **neither one records `args`, the result body, or a credential value**.
+- Authentication matches the other endpoints in this block (a per-container Bearer token); the FDE identity is **derived only from the token**.
 
-#### 4.18-4 用户面的差异（相对 §4.17）
+#### 4.18-4 Differences on the user-facing surface (relative to §4.17)
 
-- `GET /api/market/items` / `GET /api/market/items/:slug` 的每项多带
-  `kind`、`exposure`、`reason`、`transport`、`secrets_ready`（bool；该条目**所有必填槽**在本 FDE 都有值）。
-- **启用闸**：`POST /api/market/items/:slug/enabled` 对 MCP 条目先解析槽位，缺必填 ⇒
-  `409 capability_secret_missing`，`details.missing = ["NAME", …]`。这条闸**每次 `enabled:true` 都查**
-  （不只在状态迁移时查）——槽值可能在启用后被删掉或 key 轮换后解不开，此时「再点一次启用」必须同样拦住。
-- **安装不落盘**：MCP 的 `install` 只写 `fde_capability_installs`，响应 `disk:"none"`（没有包可写）。
-  真正落到容器里的只有两处物化产物：`~/.erix/mcp.json`（`{version, servers[]}`，**不含值**）与
-  `~/.erix/capabilities.json` 的 `mcp` 段（只放 `name/description/exposure/tool_count`）。
+- Each item of `GET /api/market/items` / `GET /api/market/items/:slug` additionally carries
+  `kind`, `exposure`, `reason`, `transport`, `secrets_ready` (bool; **every required slot** of that entry has a value on this FDE).
+- **The enable gate**: `POST /api/market/items/:slug/enabled` resolves the slots first for an MCP entry, and a missing required one ⇒
+  `409 capability_secret_missing` with `details.missing = ["NAME", …]`. This gate is checked **on every `enabled:true`**
+  (not only on a state transition)——a slot value may be deleted after enabling, or become unresolvable after a key rotation, and then "clicking enable again" must be blocked just the same.
+- **Installation touches no disk**: `install` for MCP writes only `fde_capability_installs`, the response says `disk:"none"` (there is no bundle to write).
+  What really lands in the container is only two materialised artefacts: `~/.erix/mcp.json` (`{version, servers[]}`, **no values**) and
+  the `mcp` section of `~/.erix/capabilities.json` (which holds only `name/description/exposure/tool_count`).
 
 ### 4.19 管理台提示词面板（`/api/admin/prompts`，issue #596 片 A）
 
