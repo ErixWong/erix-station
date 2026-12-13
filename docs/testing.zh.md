@@ -129,3 +129,28 @@ PATH=~/.local/node24/bin:$PATH npm test     # 若测试用到 await using（Node
 > **活栈 UI 腿的软降级与 host-map 坐标（#932 合并为一）**：判定与解析的**唯一来源**是
 > `portal/integration/lib/e2e-ui-soft.mjs` —— `shouldSoftSkip({ soft, phase, message })` / `uiSoft()` /
 > `hostResolverRules()`。三条约定：① `E2E_UI_SOFT=1` 只赎回**环境探测阶段**（`phase: 'probe'`：读密码、
+> docker 可用性、playwright 容器与模块在不在、解析器规则是否生效 —— 全都在真实浏览器启动之前），
+> **且原因是环境级的**（`message` 被同文件的 `isEnvironmentLevelReason` 认成环境级）。soft 的**目的**是
+> 「确实知道这台机器今天跑不了活栈 ⇒ 用 `E2E_UI_SOFT=1` 降级」，所以环境级分成**两族**（#938 第三轮，一个分类器，
+> 没有第二套）：**① 连通性族** —— Node 连接层标记 `ECONNREFUSED` / `ENOTFOUND` / `EADDRNOTAVAIL` /
+> `EHOSTUNREACH` 与 `ETIMEDOUT…（连接未建立）`，**外加 chromium 的连通性错误名**（`net::ERR_CONNECTION_REFUSED` /
+> `ERR_CONNECTION_TIMED_OUT` / `ERR_CONNECTION_RESET` / `ERR_EMPTY_RESPONSE` / `ERR_NAME_NOT_RESOLVED` /
+> `ERR_ADDRESS_UNREACHABLE` / `ERR_TIMED_OUT` / `ERR_INTERNET_DISCONNECTED` / `ERR_NETWORK_CHANGED`，**逐个列出，
+> 光 `net::` 前缀不算证据** —— 同一纪律见 `portal/integration/user-usage-e2e.mjs:806`）；**② 本地工具缺失族** ——
+> `docker 不可用`、playwright 容器`不在跑`，以及「提到 `playwright` 且同时出现`里没有` / `缺失` / `ENOENT`」。
+> **优先级不变**：先认「服务端已经答过话」（`\bHTTP [45]\d\d\b` / `invalid_credentials` / `rate_limited` /
+> `email_send_failed`）⇒ 直接判为非环境级。**不赎回（soft 下也判红）**：`HTTP 401`（凭据不对）/ `HTTP 429`
+> （被限流）/ `HTTP 503`（服务端故障）这类服务端应答、`ETIMEDOUT…（已连接后无响应）`、`socket hang up`
+> （连接建立后被切断），以及**缺密码**（密码在场但内容不对属产品/配置形状）；`net::ERR_BLOCKED_BY_RESPONSE` /
+> `net::ERR_ABORTED`（应用侧/浏览器策略中止）与 `… ⇒ 容器腿没有对账基准` 这类真缺陷也不在名单上。未被识别的
+> 原因**一律判红**（保守，不许悄悄赎回）。这是对 #938 第二轮 A 项的**收紧**：旧约定（≤#937）只 gate 阶段不 gate 原因 ⇒
+> `E2E_UI=1 E2E_UI_SOFT=1` + 一个错密码就让 UI 腿静默跳过 ⇒ rc=0 与真跑同色；#933/#936 立起来的「先分类、再降级」
+> 不被推翻，本轮是在它上面再加一道「原因」闸。
+> **run 阶段**（浏览器已开、已在导航/点击/断言）永远失败判红 —— 那一步 `message` 不参与判定（阶段是唯一的闸）。
+> **例外清单（带诊断的合法可观察跳过，不是降级，别改这条规矩）**：`admin-nav-cols` 的 `oldImage` 分支（活栈跑的是改动前的镜像，侧栏与用户表都不在）先 `t.diagnostic(...)` 点名观察、再 `t.skip()` —— 那是「镜像代际」形状，不是运行时故障，保留；它既不被 run 阶段的红判覆盖，也不被 `assertNamedLegsRan` 赎回（见下面「注册表 ≠ 真跑过」的边界）；`user-usage-e2e.mjs:818-820`（运行时 `!rep.featurePresent` ⇒ 这套栈/这个账号没有生效绑定，属于**已登记的 TAP≠注册表边界**：结果级判定读 `probe.reasons` 注册表，看不见这个运行时跳过）
+> 把 `if (soft)` 放在分类**之前**会静默吞掉 run 阶段的故障 —— 这正是 #878/#884 立这条规矩的由来，
+> #933 在 `admin-nav-cols` 里又抓到一例并已修。② host-map 的变量名是 `E2E_RESOLVE`（`host=ip,host=ip`）；
+> 旧名 `E2E_HOST_MAP` **已停用**（#932 切片 3，用户裁决 (c)）：只要它**非空**（空串按未提供）就**判红** —— 停用消息逐字是 `E2E_HOST_MAP 已停用：改用 E2E_RESOLVE（旧名不再生效）`，**总是跑**的 7 个脚本各用 `assert.fail` 检查一次，不受 `E2E_UI` / `E2E_UI_SOFT` 影响（消息里不含环境级词组 ⇒ 分类器判红，soft 吃不掉它）。
+> 解析出的多条映射必须用**逗号**拼进 chromium 的 `--host-resolver-rules`——空格分隔会让浏览器
+> `ERR_NAME_NOT_RESOLVED`（[measured]，别再试第二种写法）。③ 旧名已**停用**（#932 切片 3，用户裁决 (c)）：只要 `E2E_HOST_MAP` 非空（空串按未提供）就判红，**不区分是否同时设了 `E2E_RESOLVE`、也不区分值是否相同**，旧名的值一律不再进映射；连「停用检测」一起删的判据见下方「旧名移除条件现验」一段——**条件本身可核对**，不按版本或「世代」计时。
+> 接线时注意各脚本**缺省映射的条目数本来就不同**（有的只映管理台子域），别被统一缺省值改掉行为。
