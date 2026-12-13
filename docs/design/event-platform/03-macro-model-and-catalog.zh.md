@@ -629,8 +629,8 @@ E1 上面只列了终态（边沿）。但「run 卡住不说话」也是 `run:<
   on_state      E1: run.completed
   action        A4 // 发邮件
     to          enum: 当前用户           ← 不是自由邮箱
-    subject     text: // "[{{anchor}}] 任务完成 · {{date}}"
-    text        text: // "{{evidence}}\n\n查看：{{url}}"
+    subject     text: "[{{anchor}}] 任务完成 · {{date}}"
+    text        text: "{{evidence}}\n\n查看：{{url}}"
   criteria      // （空 —— 通知型不需要）
   budget        max_per_day 20 / quiet_hours 22:00-08:00
   notify_on_failure  true
@@ -641,7 +641,7 @@ E1 上面只列了终态（边沿）。但「run 卡住不说话」也是 `run:<
   action        A3 // 起一个 run
     session     // 新建（title = "{{date}} 每日检查"，origin = macro:daily-check）
     cwd         path: ~/projects/<项目>   ← 由订阅时选，不是模板变量
-    task        text: // 固定任务描述（模板）
+    task        text: 固定任务描述（模板）
     maxRounds   int: 16
   criteria      // 见 [07](04-scenarios.md) §6 判据②③
   budget        max_per_day 1 / jitter ±10m

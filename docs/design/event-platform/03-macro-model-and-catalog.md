@@ -629,8 +629,8 @@ macro: task done → send email
   on_state      E1: run.completed
   action        A4 // send an email
     to          enum: current user         ← not a free email address
-    subject     text: // "[{{anchor}}] task done · {{date}}"
-    text        text: // "{{evidence}}\n\nsee: {{url}}"
+    subject     text: "[{{anchor}}] task done · {{date}}"
+    text        text: "{{evidence}}\n\nsee: {{url}}"
   criteria      // (empty —— notification-type needs none)
   budget        max_per_day 20 / quiet_hours 22:00-08:00
   notify_on_failure  true
@@ -641,7 +641,7 @@ macro: daily check-in → open a new session to run the job
   action        A3 // start a run
     session     // new (title = "{{date}} daily check", origin = macro:daily-check)
     cwd         path: ~/projects/<project>   ← chosen at subscribe time, not a template variable
-    task        text: // fixed task description (template)
+    task        text: fixed task description (template)
     maxRounds   int: 16
   criteria      // see [07](04-scenarios.md) §6 criteria ②③
   budget        max_per_day 1 / jitter ±10m
