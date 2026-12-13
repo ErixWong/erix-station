@@ -454,3 +454,77 @@ docker exec -i $DB_NAME psql -U station -d station_test -v ON_ERROR_STOP=1 \
 ```bash
 # 镜像钉法：先 pull，再记下解析出的 digest（供 §3.1 网络连通性/DNS 断言）
 CURL_IMAGE="curlimages/curl:8.9.1"
+ALPINE_IMAGE="alpine:3.20"
+docker pull $CURL_IMAGE $ALPINE_IMAGE
+
+# 两个 /29（默认池的样例，前缀 10.200.x.0/29）
+FA_NET="fde-testfake-a"; FA_SUBNET="10.200.9.0/29";  FA_GW="10.200.9.1";  FA_IP="10.200.9.2"
+FB_NET="fde-testfake-b"; FB_SUBNET="10.200.10.0/29"; FB_GW="10.200.10.1"; FB_IP="10.200.10.2"
+
+docker network create --subnet $FA_SUBNET $FA_NET
+docker network create --subnet $FB_SUBNET $FB_NET
+# 起假货 dev server：各自在 .2，监听 4000（whoami 会回显请求头，便于断言注入了/没注入）
+docker run -d --rm --name ${FA_NET}-svc --network $FA_NET --ip $FA_IP traefik/whoami -port 4000
+docker run -d --rm --name ${FB_NET}-svc --network $FB_NET --ip $FB_IP traefik/whoami -port 4000
+
+# 手写 DB 行（用于复现反向断言「不在路由表里 = 不可达」）—— 经临时库执行：
+docker exec -i $DB_NAME psql -U station -d station_test -v ON_ERROR_STOP=1 <<'SQL'
+INSERT INTO users (id, login, fde_name) VALUES
+  ('00000000-0000-0000-0000-0000000000a1', 'alice', 'alice'),
+  ('00000000-0000-0000-0000-0000000000a2', 'bob',   'bob');
+INSERT INTO projects (id, user_id, name, repo_url, root_path, slot) VALUES
+  ('00000000-0000-0000-0000-0000000000c1', '00000000-0000-0000-0000-0000000000a1',
+   'proj1', 'https://git.example/alice/proj1.git', '~/projects/proj1', 2),
+  ('00000000-0000-0000-0000-0000000000c2', '00000000-0000-0000-0000-0000000000a2',
+   'proj1', 'https://git.example/bob/proj1.git',   '~/projects/proj1', 2);
+INSERT INTO fde_networks (fde_id, network_name, subnet, prefix_len, gateway, pool, state) VALUES
+  ('00000000-0000-0000-0000-0000000000a1', 'fde-testfake-a', '10.200.9.0/29',  29, '10.200.9.1',  'default', 'allocated'),
+  ('00000000-0000-0000-0000-0000000000a2', 'fde-testfake-b', '10.200.10.0/29', 29, '10.200.10.1', 'default', 'allocated');
+-- ⚠ After migration 0019 (#246): ports of **non-released** port_allocations rows must fall within the global pool 22000–29999 and **must not repeat across FDEs** (`port_allocations_live_global_port_key`), otherwise 23514/23505 on the spot; only rows with `state='released'` may keep historical numbers in the 4000 range.
+INSERT INTO port_allocations (id, fde_id, scope, project_id, run_id, port, role, hostname, url, exposure, state) VALUES
+  ('00000000-0000-0000-0000-0000000000b1', '00000000-0000-0000-0000-0000000000a1',
+   'project', '00000000-0000-0000-0000-0000000000c1', NULL,
+   22000, 'frontend', 'alice-p-22000.fde.test', 'https://alice-p-22000.fde.test', 'private', 'allocated'),
+  ('00000000-0000-0000-0000-0000000000b2', '00000000-0000-0000-0000-0000000000a2',
+   'project', '00000000-0000-0000-0000-0000000000c2', NULL,
+   22010, 'frontend', 'bob-p-22010.fde.test',   'https://bob-p-22010.fde.test',   'private', 'allocated');
+SQL
+```
+
+> 注：上面这份最小 seed 满足 `users`/`projects`/`fde_networks`/`port_allocations` 的外键与 CHECK（schema.sql §2/§4/§9）；两个 `fde_networks` 的 CHECK `pool='default' ∧ prefix_len=29 ∧ subnet << 10.200.0.0/16` 与 `gateway = host(subnet)+1` 都成立，且两条 `port_allocations` 的生效 `hostname` 全局唯一（`port_allocations_live_hostname_key`），不冲突。**触发路由发布**还需要 `route_outbox` + `route_revisions` 行（见 §3.5；此处不复述），而本节的 seed 只证明「假货容器 + 手写 port_allocations」这条隔离/鉴权测试的前置通路。
+
+判定：假货容器从宿主可达（`docker run --rm --network host $CURL_IMAGE -s http://$FA_IP:4000` 与 `... http://$FB_IP:4000` 都返回 whoami 的回显），且 reconciler 能用这些行创建/删除对应的 Traefik 路由（§3.5）。
+
+#### 2.2.4 测试数据清理约定（硬规则）
+
+- **一次性容器/网络**：一律 `--rm` + `docker rm -f`/`docker network rm`，名字里带 `-test`/`-$RANDOM` 前缀，且**绝不**与生产栈的名字（`station-db`、`fde-<name>`、`backend`）相撞。
+- **临时 DB**：用完 `docker rm -f`（`--rm` 已保证），**不带宿主卷**（不挂 `/docker/station-db`）；数据随容器一起消失。
+- **宿主 bind mount**：集成测试若需要物化，写进注入的 `$(mktemp -d)` 临时目录（§2.1），**不要写 `/srv/erix/users`**；测试末尾 `rm -rf`。
+- **失败兜底**：测试脚本用 `trap '... cleanup ...' EXIT`，即使断言失败也能清掉临时容器/网络/目录；CI 与本地都保留「没有 `station-test-*` 残留」的 `docker ps -a` 断言。
+- **清理断言**：集成测试的最后一条断言 = 残留检查（`docker ps -a --filter name=station-test-` 为空，`docker network ls --filter name=station-test-net-` 为空）。
+
+#### 2.2.5 预检 `present` 的语义边界（#575）
+
+集成预检的 `observeHostPath()` / `waitForHostFile()`（`portal/integration/lib/e2e-preflight.mjs`）把宿主路径分类成
+`present` / `missing` / `unreadable`（探测错误里不在表里的走 `unknown` 出口，不是本节的话题）。`present` 这句话的射程必须钉住，否则后人会把它当成「一切都已就绪」：
+
+- **`present` 只承诺两件事**：当前宿主用户能**穿越**路径上每一层祖先目录（逐段 `X_OK`），且能**读**这个
+  **已知的文件名**（叶子 `R_OK`）。判定只看这两件；它对别的事什么都不说。
+- **它不承诺「可枚举」**：祖先只需要 `X_OK`，不需要 `R_OK`。「列不出目录」与「读不到一个已知路径」是两回事；
+  把 `readdir` 通不通当成预检依据，会把一条本来正常的路径误判成阻塞。
+- **也不承诺「可写」**：预检从不探测 `W_OK`。能不能写进去是另一件事，而且预检的观察者与真正写入者往往不是同一个身份。
+
+**为什么祖先不含 `R_OK`（不含可枚举性）**：bind 来源目录允许恰好是 `0o111` 这种形态（给穿越、不给枚举），而预检的祖先
+掩码历史上写成「`R_OK` 也必须有」，于是这类来源被误判成「不可读」—— 集成测试在 12–53ms 内报出一条**假红**说「权限被挡」
+（不是真被挡：同一个已知路径在当时仍可读）。把掩码放宽（祖先只要 `X_OK`，只有叶子才要 `R_OK`）的是 PR #567。
+⚠ 「顺手再收紧回去」看着更像防御，其实是把那条假红放回仓库：钉住它的用例是
+`test/integration-e2e-preflight.test.js` 的 `#575① A1`（祖先 `0o111`）/ `A2`（祖先 `0o311`）；两格都带真实 `chmod` 夹具与一个
+`fsImpl` 注入的双胞胎（在 root 机器上，当某格里真实 `chmod` 那一半不可达时由双胞胎接手；跳不跳由 [measured] 结果决定，与 §2.2 里 #570 的写法同口径）。
+
+**宿主全绿 ≠ 容器写得进**：预检是**宿主用户**视角的观察，而容器侧的物化器用的是**另一个 UID/GID**（容器内用户
+与宿主用户 id 不同；[measured]，同一目录里就出现过混合场景 —— 「目录属容器用户、文件属 root」）⇒ 宿主侧 `present`
+全绿推不出「容器里那个用户写得进那个目录」。这一条不许靠推断 —— 它需要真机判定：
+`portal/integration/fde-userspace-write.mjs`（用 `docker exec --user <真容器内 uid:gid>` 在那个用户自己的目录里写一个探针，
+再用同一 uid 读回并比对，然后取一个**不是目录属主的 uid** 跑反向腿，确认「写不进时真的会失败」），以及测试面
+`test/integration-fde-userspace-write.test.js`（先 [measured] docker/容器在不在，再决定跑或跳过；不许拿注入版冒充真机版）。
+
