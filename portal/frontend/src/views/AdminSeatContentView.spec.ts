@@ -859,3 +859,157 @@ describe('issue #727 补充：会话目录二级菜单 + 运行态 + 刷新（�
     }
   });
 });
+
+// ─────────────────────────────────────────────────────────────────────
+// PR #1113 评审应修 A（最严重的一条）：文件树的记账表按**路径**索引，而路径里含
+// **服务端返回的目录名**（`constructor` / `toString` / `__proto__` 都是合法目录名）。
+// 旧写法用 `Record`：`obj['constructor']` 命中的是 `Object.prototype` 上继承来的**函数**（真值）⇒
+//   · `if (expanded['constructor'])` 永真 ⇒ 第一次点击被当成「收起」，目录永远展不开；
+//   · `childMap['constructor'] === undefined` 永假 ⇒ 一个请求都不发，子层永远加载不出来；
+//   · `dirLoading['constructor']` 永真 ⇒ 节点永远转圈；
+//   · `v-if="truncated['constructor']"` 永真 ⇒ 明明没截断却冒出「加载更多」。
+// 改 `Map`（只有自有键）后四个都落回「没这一项」。正向对照（合法名 `repo-a`）修前修后都绿。
+describe('PR #1113 应修A：路径是任意目录名，记账表只能是 Map（不能是 Record）', () => {
+  const TREE_CONSTRUCTOR_ROOT = {
+    entries: [{ name: 'constructor', type: 'dir' }], truncated: false, next_after: null,
+  };
+  const TREE_CONSTRUCTOR_CHILD = {
+    entries: [{ name: 'ok.txt', type: 'file' }], truncated: false, next_after: null,
+  };
+
+  /** 根层只有一个名叫 `constructor` 的目录；它的那一层回一个文件。 */
+  function protoNameHandler(url: string): Response | undefined {
+    if (url.startsWith('/api/admin/fdes/alpha-fde/sessions?')) return jsonResponse(200, SESSIONS_PAGE_1);
+    if (url.startsWith('/api/admin/fdes/alpha-fde/files/tree')) {
+      return url.includes('path=constructor')
+        ? jsonResponse(200, TREE_CONSTRUCTOR_CHILD)
+        : jsonResponse(200, TREE_CONSTRUCTOR_ROOT);
+    }
+    return undefined;
+  }
+
+  const NODE_CONSTRUCTOR = '[data-test="tree-node"][data-node-path="constructor"]';
+  const NODE_CONSTRUCTOR_CHILD = '[data-test="tree-node"][data-node-path="constructor/ok.txt"]';
+
+  /** 会话的 `cwd` 指向 `~/projects/constructor`：`revealSessionDir` 会直接把 `expanded[name]` 写成 true。 */
+  const DETAIL_IN_CONSTRUCTOR = (() => {
+    const detail = JSON.parse(JSON.stringify(SESSION_DETAIL));
+    detail.session.cwd = '~/projects/constructor';
+    return detail;
+  })();
+
+  function sessionInConstructorHandler(url: string): Response | undefined {
+    if (url.startsWith('/api/admin/fdes/alpha-fde/sessions/s-1/events/history')) {
+      return jsonResponse(200, { events: [], next_cursor: null });
+    }
+    if (url.startsWith('/api/admin/fdes/alpha-fde/sessions/s-1')) return jsonResponse(200, DETAIL_IN_CONSTRUCTOR);
+    return protoNameHandler(url);
+  }
+
+  it('A-1：目录名叫 `constructor` ⇒ 节点不转圈（`dirLoading` 不认继承键）', async () => {
+    const { wrapper } = await mountSeat(protoNameHandler, '/admin/seat-content');
+    try {
+      await selectFde(wrapper);
+      // 逐字：旧写法这里多出转圈的「…」——`dirLoading['constructor']` 是继承来的函数（真值）。
+      expect(wrapper.get(NODE_CONSTRUCTOR).text()).toBe('📁constructor');
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it('A-2：`constructor` 目录在**展开态**且 truncated=false ⇒ 不冒「加载更多」（`truncated` 不认继承键）', async () => {
+    // 走会话那条路展开（旧写法点不开这个目录）；先断言确实是 📂，
+    // 否则「没有按钮」会因为「根本没展开」而变成恒真的废话。
+    const { wrapper } = await mountSeat(sessionInConstructorHandler, '/admin/seat-content');
+    try {
+      await selectFde(wrapper);
+      await wrapper.get('[data-test="session-row"]').trigger('click');
+      await flushPromises();
+      // 前提：目录确实已展开（📂），否则「没有按钮」会因为「根本没展开」而变成恒真的废话。
+      // 只看图标、不管后面那个转圈字符：转圈是 A-1 的料，不要遮住本例要抓的那一条。
+      expect(wrapper.get(NODE_CONSTRUCTOR).text().startsWith('📂'), '前提：目录已展开').toBe(true);
+      expect(wrapper.find('[data-test="tree-load-more"]').exists(), 'truncated=false 的目录不该有「加载更多」').toBe(false);
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it('A-3：点 `constructor` ⇒ 真的为这层发请求、图标翻 📂、子项渲染（`expanded` + `childMap`）', async () => {
+    const { wrapper, fetchMock } = await mountSeat(protoNameHandler, '/admin/seat-content');
+    try {
+      await selectFde(wrapper);
+      expect(wrapper.find(NODE_CONSTRUCTOR_CHILD).exists()).toBe(false);
+
+      await wrapper.get(NODE_CONSTRUCTOR).trigger('click');
+      await flushPromises();
+
+      // 展开判断走对支 ⇒ 真的为这一层发了请求（`.` 一次 + `constructor` 一次）。
+      const paths = callsTo(fetchMock, '/api/admin/fdes/alpha-fde/files/tree')
+        .map(([url]) => new URL(String(url), 'http://x').searchParams.get('path'));
+      expect(paths).toEqual(['.', 'constructor']);
+      // 展开后的图标翻转（响应式仍成立：`.set()` 触发了重渲染）+ 子项真渲染出来了。
+      expect(wrapper.get(NODE_CONSTRUCTOR).text()).toBe('📂constructor');
+      expect(wrapper.get(NODE_CONSTRUCTOR_CHILD).text()).toContain('ok.txt');
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it('A-4：点会话 ⇒ 自动展开名叫 `constructor` 的一级目录（revealSessionDir 同一条路径）', async () => {
+    const { wrapper } = await mountSeat(sessionInConstructorHandler, '/admin/seat-content');
+    try {
+      await selectFde(wrapper);
+      await wrapper.get('[data-test="session-row"]').trigger('click');
+      await flushPromises();
+      expect(wrapper.get(NODE_CONSTRUCTOR).attributes('data-highlight')).toBe('1');
+      // 「展开得是真的展开」：子项已取回（旧写法 `childMap['constructor']` 是函数 ⇒ 这层根本不请求）。
+      expect(wrapper.find(NODE_CONSTRUCTOR_CHILD).exists()).toBe(true);
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it('A-5 正向对照：合法目录名 `repo-a` 点开再点收（修复前后都必须绿，证明没把自有键一起吞掉）', async () => {
+    const { wrapper } = await mountSeat((url) => {
+      if (url.startsWith('/api/admin/fdes/alpha-fde/sessions?')) return jsonResponse(200, SESSIONS_PAGE_1);
+      if (url.startsWith('/api/admin/fdes/alpha-fde/files/tree')) {
+        return url.includes('path=repo-a') ? jsonResponse(200, TREE_REPO_A) : jsonResponse(200, TREE_ROOT_PAGE_1);
+      }
+      return undefined;
+    }, '/admin/seat-content');
+    try {
+      await selectFde(wrapper);
+      expect(wrapper.get('[data-test="tree-node"][data-node-path="repo-a"]').text()).toBe('📁repo-a');
+      await wrapper.get('[data-test="tree-node"][data-node-path="repo-a"]').trigger('click');
+      await flushPromises();
+      expect(wrapper.get('[data-test="tree-node"][data-node-path="repo-a"]').text()).toBe('📂repo-a');
+      expect(wrapper.find('[data-test="tree-node"][data-node-path="repo-a/README.md"]').exists()).toBe(true);
+      await wrapper.get('[data-test="tree-node"][data-node-path="repo-a"]').trigger('click');
+      await flushPromises();
+      expect(wrapper.get('[data-test="tree-node"][data-node-path="repo-a"]').text()).toBe('📁repo-a');
+      expect(wrapper.find('[data-test="tree-node"][data-node-path="repo-a/README.md"]').exists()).toBe(false);
+    } finally {
+      wrapper.unmount();
+    }
+  });
+
+  it('A-6 正向对照：根层截断 ⇒ 根级「加载更多」仍出现，点了就带 `after` 续页（Map 的 truncated/nextAfter 仍响应）', async () => {
+    const { wrapper, fetchMock } = await mountSeat((url) => {
+      if (url.startsWith('/api/admin/fdes/alpha-fde/sessions?')) return jsonResponse(200, SESSIONS_PAGE_1);
+      if (url.startsWith('/api/admin/fdes/alpha-fde/files/tree')) {
+        return url.includes('after=') ? jsonResponse(200, TREE_ROOT_PAGE_2) : jsonResponse(200, TREE_ROOT_PAGE_1);
+      }
+      return undefined;
+    }, '/admin/seat-content');
+    try {
+      await selectFde(wrapper);
+      await wrapper.get('[data-test="tree-load-more"]').trigger('click');
+      await flushPromises();
+      const trees = callsTo(fetchMock, '/api/admin/fdes/alpha-fde/files/tree');
+      expect(new URL(String(trees[1]![0]), 'http://x').searchParams.get('after')).toBe('f:notes.md');
+      expect(wrapper.find('[data-test="tree-load-more"]').exists()).toBe(false);
+    } finally {
+      wrapper.unmount();
+    }
+  });
+});

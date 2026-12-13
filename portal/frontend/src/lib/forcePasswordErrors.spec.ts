@@ -233,3 +233,47 @@ describe('#261014 B2 llm_model_not_found：进表、双语成对、脏值不退�
     setLocale('zh-CN');
   });
 });
+
+// ── issue #1031（前端 ownValue 收敛）────────────────────────────────────────
+// `error.code` 与 `error.details.field` 都来自**服务端**，前端表认不认得它们不由前端决定。
+// 旧写法 `ERROR_CODE_KEYS[code]` / `FIELD_KEYS[text]` 在 `Object.prototype` 的名字（`constructor` /
+// `toString` / `__proto__`）上返回继承来的**函数**（真值）⇒ 未知码/未知字段被当成「命中」，
+// 再把函数拼进 `forcePassword.errors.${key}` 的键位。逐字钉「未知 ⇒ 走兜底」。
+describe('#1031 服务端字符串查表：`constructor` 必须走兜底（不许把函数当键/当字段）', () => {
+  it('反证：`ERROR_CODE_KEYS[\'constructor\']` 真的是继承来的函数（这就是坑本身）', () => {
+    expect(typeof (ERROR_CODE_KEYS as Record<string, unknown>)['constructor']).toBe('function');
+  });
+
+  it('code=`constructor` ⇒ key 是 unknown_code 并原样带出码（不被当成命中）', () => {
+    expect(resolveErrorCode({ status: 400, code: 'constructor' })).toEqual({
+      key: 'unknown_code',
+      params: { status: 400, code: 'constructor' },
+      relogin: false,
+    });
+  });
+
+  it('code=`constructor` 的整句文案逐字：HTTP 与码都原样带出，且不出现函数残渣', () => {
+    const text = describeError({ status: 400, code: 'constructor', message: 'boom' });
+    expect(text).toBe(
+      '未收录的错误（HTTP 400，错误码 constructor）：请重试一次，仍然失败就把上面这行状态码与错误码原样交给管理员。'
+      + ' 服务端说明：boom（错误码 constructor）',
+    );
+    for (const locale of ['zh-CN', 'en'] as const) {
+      setLocale(locale);
+      expect(describeError({ status: 400, code: 'toString', message: 'boom' }))
+        .not.toMatch(/function|\[object Function\]|forcePassword\.errors/);
+    }
+    setLocale('zh-CN');
+  });
+
+  it('field=`constructor` / `__proto__` ⇒ 走 field.other，把原词逐字带出去', () => {
+    expect(describeField({ field: 'constructor' })).toBe('constructor（未收录的字段名）');
+    expect(describeField({ field: '__proto__' })).toBe('__proto__（未收录的字段名）');
+    expect(describeField({ field: 'hasOwnProperty' })).not.toMatch(/function|\[object|forcePassword\.errors/);
+  });
+
+  it('正向对照：合法 code / field 仍走各自的键（修复没把自有键一起吞掉）', () => {
+    expect(resolveErrorCode({ status: 401, code: 'invalid_credentials' }).key).toBe('invalid_credentials');
+    expect(describeField({ field: 'new_password' })).toBe('新口令');
+  });
+});

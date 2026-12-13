@@ -58,11 +58,16 @@ const dirs = ref<SeatDir[]>([]);
 const dirFilter = ref('');
 
 // ── 左栏下：文件树（状态按路径记账，全树共享一份）──
-const childMap = ref<Record<string, SeatTreeEntry[]>>({});
-const expanded = ref<Record<string, boolean>>({});
-const dirLoading = ref<Record<string, boolean>>({});
-const truncated = ref<Record<string, boolean>>({});
-const nextAfter = ref<Record<string, string | null>>({});
+// 键是**路径**——由服务端返回的目录名拼出来的任意字符串（`constructor` / `toString` / `__proto__`
+// 都是合法目录名）。用 `Record` 时 `obj['constructor']` 会命中 `Object.prototype` 上继承来的**函数**
+// （真值）⇒ 展开判断走错支、`!== undefined` 永真（目录永远加载不出来）、`v-if` 装成「有」。
+// `Map` 只有自有键，正是这里要的语义；`ref(new Map())` 的 `.value` 是 reactive 代理，
+// `.get/.set/.has/.delete` 照样纳入响应式追踪（展开/加载仍工作，判据见 spec「目录名叫 constructor」用例）。
+const childMap = ref(new Map<string, SeatTreeEntry[]>());
+const expanded = ref(new Map<string, boolean>());
+const dirLoading = ref(new Map<string, boolean>());
+const truncated = ref(new Map<string, boolean>());
+const nextAfter = ref(new Map<string, string | null>());
 const treeError = ref('');
 /** 点会话后要展开并高亮的一级目录名（`cwd = ~/projects/<name>` 里的 `<name>`）。 */
 const highlightName = ref<string | null>(null);
@@ -144,23 +149,23 @@ async function reloadSessions(append = false): Promise<void> {
 
 async function loadDir(path: string, append = false): Promise<void> {
   if (!selectedFde.value) return;
-  dirLoading.value = { ...dirLoading.value, [path]: true };
+  dirLoading.value.set(path, true);
   treeError.value = '';
   try {
     const page = await store.loadTree(selectedFde.value, {
       path,
-      after: append ? nextAfter.value[path] ?? undefined : undefined,
+      after: append ? nextAfter.value.get(path) ?? undefined : undefined,
     });
     const entries = page.entries ?? [];
-    const previous = append ? childMap.value[path] ?? [] : [];
-    childMap.value = { ...childMap.value, [path]: [...previous, ...entries] };
-    truncated.value = { ...truncated.value, [path]: page.truncated === true };
+    const previous = append ? childMap.value.get(path) ?? [] : [];
+    childMap.value.set(path, [...previous, ...entries]);
+    truncated.value.set(path, page.truncated === true);
     // `truncated=false` 时后端给 `null`：清掉游标，「加载更多」按钮随之消失。
-    nextAfter.value = { ...nextAfter.value, [path]: page.next_after ?? null };
+    nextAfter.value.set(path, page.next_after ?? null);
   } catch (e) {
     treeError.value = e instanceof Error ? e.message : String(e);
   } finally {
-    dirLoading.value = { ...dirLoading.value, [path]: false };
+    dirLoading.value.set(path, false);
   }
 }
 
@@ -168,12 +173,12 @@ function toggleDir(path: string): void {
   // 一级目录（节点名不含 `/`）：无论展开还是收起，都把它当「选目录」——
   // 会话面板的目录下拉随之切到该目录并重取列表（folder → session 二级联动）。
   if (!path.includes('/')) applyDirFilter(`${PROJECTS_DIR}/${path}`);
-  if (expanded.value[path]) {
-    expanded.value = { ...expanded.value, [path]: false };
+  if (expanded.value.get(path)) {
+    expanded.value.set(path, false);
     return;
   }
-  expanded.value = { ...expanded.value, [path]: true };
-  if (childMap.value[path] === undefined) void loadDir(path);
+  expanded.value.set(path, true);
+  if (!childMap.value.has(path)) void loadDir(path);
 }
 
 /**
@@ -212,10 +217,10 @@ async function revealSessionDir(cwd: string | null | undefined): Promise<void> {
   const name = dirNameOfCwd(cwd);
   highlightName.value = name;
   if (name == null) return;
-  if (childMap.value[TREE_ROOT] === undefined) await loadDir(TREE_ROOT);
-  expanded.value = { ...expanded.value, [name]: true };
+  if (!childMap.value.has(TREE_ROOT)) await loadDir(TREE_ROOT);
+  expanded.value.set(name, true);
   // 「展开」得是真的展开：这一层的子项也要取回来（仍只到一级，不往里递归）。
-  if (childMap.value[name] === undefined) await loadDir(name);
+  if (!childMap.value.has(name)) await loadDir(name);
 }
 
 async function selectSession(id: string): Promise<void> {
@@ -272,11 +277,11 @@ function onFdeChange(): void {
   sessionsError.value = '';
   dirs.value = [];
   dirFilter.value = '';
-  childMap.value = {};
-  expanded.value = {};
-  dirLoading.value = {};
-  truncated.value = {};
-  nextAfter.value = {};
+  childMap.value = new Map();
+  expanded.value = new Map();
+  dirLoading.value = new Map();
+  truncated.value = new Map();
+  nextAfter.value = new Map();
   treeError.value = '';
   highlightName.value = null;
   selectedSession.value = null;
@@ -594,7 +599,7 @@ watch(includeArchived, () => {
               class="px-2 py-2 text-xs text-black/45"
             >{{ t('admin.seatContent.empty.hint') }}</p>
             <AdminSeatTreeNode
-              v-for="entry in childMap[TREE_ROOT] ?? []"
+              v-for="entry in childMap.get(TREE_ROOT) ?? []"
               :key="entry.name"
               :entry="entry"
               :path="TREE_ROOT"
@@ -610,7 +615,7 @@ watch(includeArchived, () => {
               :selected-file="selectedFilePath"
             />
             <button
-              v-if="truncated[TREE_ROOT]"
+              v-if="truncated.get(TREE_ROOT)"
               type="button"
               data-test="tree-load-more"
               class="block px-2 py-1 text-left text-xs underline"

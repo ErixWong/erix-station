@@ -309,3 +309,47 @@ describe('delegate 卡：spinner 只属于「仍是当前活跃 run」的 run（
     expect(ended).toBe(stateHtml('run-1')); // 两种世界逐字相同 ⇒ 拒单展示没被活跃判定改写到
   });
 });
+
+// ---------------------------------------------------------------------------
+// PR #1113 评审 nit：`DELEGATE_KEYS.some((key) => key in direct)` 走的是**原型链**。
+// `asRecord` 接受任意非数组对象 ⇒ 只在**原型上**带 `runId` / `state` 的对象（原型式 DTO、
+// `Object.create(shape)`、类实例）会被误判成「本次 delegate 的结果」，而
+// `delegateResultFromObject` 取的是 `obj.runId` ⇒ 继承来的值被当成这次调用的结果上屏，
+// 卡片于是拿着一个从未出现在结果里的 runId 渲染「查看子 run」按钮。
+// 改法：成员判定用 `lib/ownValue.ts#hasOwnKey`（`Object.hasOwn`）——判「认不认得」，不取值。
+// ---------------------------------------------------------------------------
+
+describe('PR #1113 nit：对象路径「是不是 delegate 结果」只认自有键', () => {
+  it('nit1：字段只挂在原型上 ⇒ null（旧写法当成结果，还把继承的 runId/state 当本次结果）', () => {
+    const inherited = Object.create({ ok: true, runId: 'r-inherited', state: 'completed' });
+    // 前提（防恒真）：这个对象一个自有的 delegate 字段都没有。
+    expect(Object.hasOwn(inherited, 'runId')).toBe(false);
+    expect(Object.hasOwn(inherited, 'ok')).toBe(false);
+    expect(parseDelegateResult(inherited)).toBe(null);
+
+    // 只有一个继承的 `state` 也算误判（旧写法 `some` 命中一项就通过）。
+    const protoDto = Object.create({ state: 'running' });
+    (protoDto as Record<string, unknown>).note = '只是一个普通对象';
+    expect(parseDelegateResult(protoDto)).toBe(null);
+  });
+
+  it('nit1 正向对照：自有字段的对象照旧解析、拒单信封照旧有效、无字段照旧 null', () => {
+    expect(parseDelegateResult({ ok: true, runId: 'r-own', state: 'completed', action: 'dispatch' }))
+      .toEqual({ ok: true, runId: 'r-own', state: 'completed', termination: '', action: 'dispatch' });
+    // 拒单信封 `{ ok:false, reason }` 没有 runId/state，但 `ok` 是自有的 ⇒ 有效结果（口径不变）。
+    expect(parseDelegateResult({ ok: false, reason: 'capacity_full' })).toMatchObject({ ok: false });
+    expect(parseDelegateResult({ note: 'x' })).toBe(null);
+    expect(parseDelegateResult({})).toBe(null);
+    expect(parseDelegateResult(Object.create(null))).toBe(null);
+  });
+
+  it('nit1 正向对照：字符串三条路（完整 JSON / 包裹 / 截断前缀）完全不受影响', () => {
+    expect(parseDelegateResult('{"ok":true,"runId":"r-json","state":"completed"}'))
+      .toMatchObject({ ok: true, runId: 'r-json', state: 'completed' });
+    expect(parseDelegateResult('✓ {"ok":true,"runId":"r-wrap","state":"completed"} (1.2s)'))
+      .toMatchObject({ runId: 'r-wrap' });
+    expect(parseDelegateResult('{"ok":true,"runId":"sub-trunc","state":"run'))
+      .toMatchObject({ runId: 'sub-trunc' });
+    expect(parseDelegateResult('not json at all')).toBeNull();
+  });
+});
