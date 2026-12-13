@@ -234,30 +234,30 @@ otherwise it is a black box, and nobody can verify the judgement inside a black 
 
 ---
 
-## 9. 六个场景 → 复杂度落在哪
+## 9. Six scenarios → where the complexity lands
 
-| 场景 | 新增源 | 新增动作 | 新增判据 | 需要新能力吗 |
+| Scenario | New source | New action | New criteria | New capability needed? |
 |---|---|---|---|---|
-| ① 完成 → 邮件 | 派生 `run.completed` | **mail 通知**（已有 channel，缺「通知用」路径） | 零 | **需要**：通知模板 + 免打扰 |
-| ~~② 砖了 → 巡检~~ | ~~派生 `session.bricked`~~ | — | — | **不是宏**（§3 反例）：平台自己修 + 内置告警 |
-| ③ 收工提醒 | `gitlight`（已有） | 投递（已有） | 现成（`gitlight.js`） | 无 |
-| ④ 上游发版 | npm `dist-tags`（新） | 起 run + 通知 | 现成（三套基线 + 版本线闸） | 无 |
-| ⑤ 每天日报 | `clock`（新，很小） | 起 run | 新写（但有现成纪律可抄） | 无 |
-| ⑥ 端口不健康 | **容器内探针**（照 `collectListeners`） | 通知 | 一条 `curl` | 无 |
+| ① completed → mail | derive `run.completed` | **mail notification** (the channel exists, the "for notification" path is missing) | zero | **needed**: notification template + quiet hours |
+| ~~② bricked → inspection~~ | ~~derive `session.bricked`~~ | — | — | **not a macro** (§3 counter-example): the platform fixes it itself + a built-in alert |
+| ③ end-of-day reminder | `gitlight` (already exists) | delivery (already exists) | ready-made (`gitlight.js`) | none |
+| ④ upstream release | npm `dist-tags` (new) | start a run + notify | ready-made (three baselines + the version-line gate) | none |
+| ⑤ daily report | `clock` (new, very small) | start a run | newly written (but there is ready-made discipline to copy) | none |
+| ⑥ unhealthy port | **in-container probe** (copying `collectListeners`) | notify | one `curl` | none |
 
-**结论：六个场景里只有 ① 和 ② 需要真正的新能力，其余全是「已有零件的接线」。**
+**Conclusion: of the six scenarios only ① and ② need a genuinely new capability, the rest is all "wiring existing parts together".**
 
 ---
 
-## 10. 建议的落地顺序
+## 10. Suggested landing order
 
-| 序 | 宏 | 验什么 | 成本 |
+| Order | Macro | What it validates | Cost |
 |---|---|---|---|
-| 1 | **收工提醒** | 全链路（源→影子表→谓词→投递→血统→可见性），不烧钱 | ≈0 |
-| 2 | **完成 → 邮件** | 通知通道 + 免打扰 + 派生 state 的版本化 | ≈0 |
-| 3 | **每天日报** | 时钟源 + 补触发（状态型而非边沿型） | 1 run/天/人 |
-| 4 | **上游发版** | 语义源 + 预算 + 证据纪律 | 1 run/次发版 |
-| 5 | **端口不健康** | 容器内探针（为将来的 L0 探针负载打样） | ≈0 |
-| ~~6~~ | ~~砖了 → 巡检~~ | — | **已移出宏范围**（§3）：它是平台缺陷，走内置告警 + 运维手册 |
+| 1 | **end-of-day reminder** | the whole chain (source → shadow table → predicate → delivery → lineage → visibility), no money burned | ≈0 |
+| 2 | **completed → mail** | the notification channel + quiet hours + versioning of the derived state | ≈0 |
+| 3 | **daily report** | clock source + catch-up triggering (state type, not edge type) | 1 run/day/person |
+| 4 | **upstream release** | semantic source + budget + evidence discipline | 1 run per release |
+| 5 | **unhealthy port** | in-container probe (a prototype for a future L0 probe load) | ≈0 |
+| ~~6~~ | ~~bricked → inspection~~ | — | **moved out of the macro scope** (§3): it is a platform defect, it goes through a built-in alert + the ops manual |
 
-⚠ 原第 6 个「砖了 → 巡检」**已移出宏范围**（§3）：修账本是破坏性动作，宏模型刻意不给这个能力。
+⚠ The original sixth item, "bricked → inspection", **has been moved out of the macro scope** (§3): repairing the ledger is a destructive action, and the macro model deliberately does not grant this capability.
