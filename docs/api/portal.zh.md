@@ -1216,7 +1216,7 @@ station-portal user enable  --login <login>
   **无 `created_by` 列**（「谁签的」只记在审计里）。
 
 **认证缝**（`Authorization: Bearer <明文>`）：
-- 只认 `Bearer` 一种 scheme，其他 ⇒ `401 unsupported_scheme`（程序真发原文 portal/src/http.js:6385）。
+- 只认 `Bearer` 一种 scheme，其他 ⇒ `401 unsupported_scheme`（程序真发原文 `Authorization 只支持 Bearer scheme` portal/src/http.js:6385）。
 - **cookie 与 Bearer 同时出现 ⇒ `400 ambiguous_credential`**（不猜客户端想哪个；程序真发原文 portal/src/http.js:6375）。
 - **优先级只有一条**：cookie 与 Bearer **同现即拒**（上条 `ambiguous_credential`）。因此只存在两种形状：
   只带 cookie ⇒ 走既有会话路径，**不发** `X-Auth-Method`；只带 `Authorization: Bearer` ⇒ 查令牌，
