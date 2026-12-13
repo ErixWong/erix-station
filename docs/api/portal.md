@@ -2851,125 +2851,125 @@ So this number is not a knob where "whatever you fill in is what you get": **as 
   asymmetry spelled out on one screen: create = the field is not written, edit = the field is omitted); ③ the word "clear" no longer appears in the forms (no illusion about what cannot be done).
   zero server-side change (the reset is only a front-end filling action).
 
-**别名对照表：同一个东西在六层里有六个名字（#309 切片 1.5；runner 那一行是 #317 补的）**
+**Alias cross-reference table: one thing with six names across six layers (#309 slice 1.5; the runner row was added by #317)**
 
-这个概念穿过 LiteLLM 、门户、erix-agent 三个命名空间，**名字不一致但指的是同一件事**——历史上
-#296（两个名字）与 #309（一个数被当两个）都是这类坑。对照表如下，**本项目自己的一侧（门户 DTO /
-表单 / 心跳下行）一律叫 `max_output_tokens`**，不许出现第二个拼写（`maxOut`、`outputLimit`、
-`outputBudget` 都算发散）：
+This concept crosses three namespaces, LiteLLM, the portal and erix-agent, **the names disagree but they denote the same thing** —— historically
+#296 (two names) and #309 (one number taken as two) are both traps of this kind. The table follows; **this project's own side (portal DTO /
+form / heartbeat downstream) is always called `max_output_tokens`**, and no second spelling may appear (`maxOut`, `outputLimit`,
+`outputBudget` all count as divergence):
 
-| 层 | 名字 | 谁定义 |
+| Layer | Name | Who defines it |
 |---|---|---|
-| LiteLLM 权威位 | `model_info.max_output_tokens` | LiteLLM |
-| LiteLLM 请求参数 | `litellm_params.max_tokens` | LiteLLM |
-| 门户 DTO / 表单 / 心跳下行 | `max_output_tokens` | 本项目 |
-| **runner 心跳解析与钳制（#317 补的一行）** | 心跳 snake_case 两键 `context_window` / `max_output_tokens` → **正整数归一**（`positiveIntOrNull`，#316）→ `floor(ctx/4)` 钳制（`resolveModelMetadata`）→ 上游闸抛则**整对不传** | 本项目 |
-| erix-agent 算压缩预算用 | `runToolLoop({modelMetadata:{contextWindowTokens, maxOutputTokens}})` | 上游 |
-| erix-agent 发给模型用 | `runToolLoop({maxTokens})` → 请求体 `max_tokens` | 上游 |
+| LiteLLM authoritative slot | `model_info.max_output_tokens` | LiteLLM |
+| LiteLLM request parameter | `litellm_params.max_tokens` | LiteLLM |
+| portal DTO / form / heartbeat downstream | `max_output_tokens` | this project |
+| **runner heartbeat parsing and clamping (the row added by #317)** | the two heartbeat snake_case keys `context_window` / `max_output_tokens` → **positive-integer normalisation** (`positiveIntOrNull`, #316) → `floor(ctx/4)` clamping (`resolveModelMetadata`) → if the upstream gate throws, **the whole pair is not sent** | this project |
+| what erix-agent uses to compute the compaction budget | `runToolLoop({modelMetadata:{contextWindowTokens, maxOutputTokens}})` | upstream |
+| what erix-agent sends to the model | `runToolLoop({maxTokens})` → request body `max_tokens` | upstream |
 
-**`modelMetadata.maxOutputTokens`（算预算）与 `maxTokens`（真的发给模型）是上游的两个不同参数，
-别当同一个**：前者只参与 `budgetTokens` 计算（缺它就等于压缩关了），后者真的进请求体。
-本项目 **#309 切片 2** 会把门户算出的**同一个数**同时喂给这两处（心跳只下行一份，runner 接线时
-一分二）——本节写的是「门户侧只有一列数字」，不是「上游只有一个参数」。
+**`modelMetadata.maxOutputTokens` (budget arithmetic) and `maxTokens` (what really goes to the model) are two distinct upstream parameters,
+do not treat them as one**: the former only participates in the `budgetTokens` computation (missing it equals compaction being off), the latter really enters the request body.
+This project's **#309 slice 2** will feed **the same number** computed by the portal into both places at once (the heartbeat carries a single copy, split in two when the runner is wired
+up) —— what this section writes down is "the portal side has only one number column", not "upstream has only one parameter".
 
-名字之外的两个容易漏的点：① 门户的**心跳下行**用 `max_output_tokens`（与 DTO 同名同值，
-§9.5）；② 写侧的 `litellm_params.max_tokens` 自切片 2 起退化为「非平台调用方（FDE 自己 curl、
-网关 UI 试跑）」的兜底——**保留它的理由是这个，不是「引擎读它」**。
+Two points beyond the names that are easy to miss: ① the portal's **heartbeat downstream** uses `max_output_tokens` (same name and same value as the DTO,
+§9.5); ② since slice 2 the write-side `litellm_params.max_tokens` has degraded into a backstop for "callers outside the platform (an FDE curling it itself,
+a trial run in the gateway UI)" —— **that is the reason it is kept, not "the engine reads it"**.
 
-**带 `call_name` 且调用名真的变了 ⇒ 网关改名成功后门户立刻做一次对账**（#296，判据与 §8.25 心跳完全同一条）：
+**With `call_name` present and the call name genuinely changed ⇒ the portal runs one reconciliation immediately after the gateway rename succeeds** (#296, the judge is exactly the same one as the §8.25 heartbeat):
 
 
 ```
 SELECT fde_id FROM fde_llm_bindings
  WHERE main_model_id = $1 OR embedding_model_id = $1 OR vision_model_id = $1   -- $1 = model_info.id
-   → 逐个绑定走 getFdeLlmHeartbeatModels（**复用**心跳那条，不另写第二份并集逻辑）
-     → per-FDE 虚拟 key 白名单写成**新旧名并集**（先扩名字空间）
-     → 再回写 *_model_name = 新调用名（*_model_id 不变 ⇒ LiteLLM 不重建、在途不断）
+   → for each binding run getFdeLlmHeartbeatModels (**reuse** that heartbeat path, do not write a second copy of the union logic)
+     → the per-FDE virtual key allowlist is written as the **union of the old and new names** (widen the name space first)
+     → then write back *_model_name = the new call name (*_model_id stays unchanged ⇒ LiteLLM does not rebuild, in-flight traffic is not cut)
 ```
 
-- N 个受影响 FDE 合计**只打一次** `GET /model/info`：改名前那份 60s TTL 映射必须绕开（拿旧映射会判成
-  「没漂移」⇒ 空对账，管理员改了名 FDE 仍 403）。
-- **只传 `ctx.llmGateway` 单例**：那份 TTL 缓存挂在 LlmClient 实例上、按 client 身份分槽，
-  路由里另 `new LlmClient(...)` 等于换一份缓存（§8.25 缓存身份陷阱，单测用注入 gateway 盯不住）。
-- 真机实测（dev 网关 v1.103.2）：改名时 LiteLLM 自己把 key 的 `models` 重写成「只有新名」
-  ⇒ **这个并集是必须的那一手**，不是可选优化。
-- 对账失败/网关不可达 ⇒ 只 `warn`（`[llm] model rename reconcile ...`）：**不改回 `model_name`**。
-  改名已在网关落定，把 PATCH 拖成 500 只会诱导管理员重试第二次改名；不自动回滚的理由同 §8.25。
-- 「门户内改名不是漂移源」这句话从此要打个补丁：**改名会把引用它的 FDE 变成漂移**（`*_model_name`
-  暂时指向旧名），立即对账就是为了让这个窗口尽量短——就地注释见代码。
+- The N affected FDEs together issue **exactly one** `GET /model/info`: the 60s TTL mapping taken before the rename must be bypassed (with the stale mapping it would conclude
+  "no drift" ⇒ an empty reconciliation, and after the admin renamed, the FDE still gets 403).
+- **Only the `ctx.llmGateway` singleton is passed down**: that TTL cache hangs off the LlmClient instance and is slotted by client identity,
+  so doing another `new LlmClient(...)` inside a route amounts to swapping in a different cache (the §8.25 cache-identity trap, a unit test that injects a gateway cannot see it).
+- Measured on a real instance (dev gateway v1.103.2): during a rename LiteLLM itself rewrites the key's `models` to "only the new name"
+  ⇒ **this union is the mandatory move**, not an optional optimisation.
+- Reconciliation failure / gateway unreachable ⇒ only a `warn` (`[llm] model rename reconcile ...`): **`model_name` is not reverted**.
+  the rename has already landed in the gateway, and dragging the PATCH into a 500 would only tempt the admin to retry a second rename; the reason for no automatic rollback is the same as §8.25.
+- The sentence "renaming inside the portal is not a drift source" needs a patch from here on: **a rename turns the FDEs that reference it into drift** (`*_model_name`
+  temporarily pointing at the old name), and reconciling immediately is exactly what keeps that window as short as possible —— the in-place comment is in the code.
 
-#### 4.9-1 供应商写面、模型目录与封禁/启停（`/api/admin/llm/providers*`、`/api/admin/llm/models*`）
+#### 4.9-1 Provider write surface, the model catalog, and block/unblock (`/api/admin/llm/providers*`, `/api/admin/llm/models*)`
 
-> **编号说明**（免得被读成「上面应该有 4.9-2…4.9-5」）：`§4.9` 此前**没有任何 `4.9-N` 子号**（现验 `git show origin/main:docs/api/portal.md | grep -c '4\.9-[0-9]'` ⇒ **0**），本号是本批新登记的**第一个**子号，从 1 起。（#777 A2 补登记）
+> **Numbering note** (so nobody reads it as "there should be a 4.9-2…4.9-5 above"): `§4.9` previously had **no `4.9-N` sub-numbers at all** (verified now: `git show origin/main:docs/api/portal.md | grep -c '4\.9-[0-9]'` ⇒ **0**), and this is the **first** sub-number registered by this batch, starting at 1. (retro-registered by #777 A2)
 
-本节**只写本站侧的契约 + 转发了上游哪个动作**。三条口径先说死（不然本节就会被读成「LiteLLM 的字段就是本站契约」）：
+This section **documents only this site's own contract + which upstream action it forwards**. The three rulings are settled up front (otherwise this section gets read as "LiteLLM's fields are this site's contract"):
 
-- **模型目录的唯一真相源是 LiteLLM 的库**，本站**不落库**：`GET /api/admin/llm/models` 就是上游 `GET /model/info` 的
-  投影（`llm-gateway.js:155` → `llm.listModels` `llm.js:290-293`）。供应商（credential）同理，上游是 `GET/POST /credentials`
-  与 `PATCH|DELETE /credentials/{name}`（`llm-gateway.js:141`、`:161-164`）——**一个供应商 = 一条 credential**（1:1）。
-- **启停语义只有一个：模型的 `block` / `unblock`**。credential **没有**启停：`PATCH` body 里带 `enabled` 会被**当场拒**
-  （`llm.js:412-419`，文案「LiteLLM credential 不支持启停；请删除 credential 或管理其模型」，`details.field='enabled'`）。
-  读侧的 `enabled` 也不是本站的列，而是从上游封禁位**推出来的**：`enabled = !(model_info.blocked === true)`（`llm.js:138-140`、`:258`）。
-- **改 FDE 可用模型范（白名单）不走本节**：那是 per-FDE 虚拟 key 的白名单，口径是「`/key/update` 扩名单，
-  **不重铸 key**」（§4.9 末段的 #289/#296 对账链）。本节的写面只动 credential / deployment，**不碰 key**。
+- **The single source of truth for the model catalog is LiteLLM's database**, and this site **persists nothing**: `GET /api/admin/llm/models` is simply the
+  projection of upstream `GET /model/info` (`llm-gateway.js:155` → `llm.listModels` `llm.js:290-293`). Providers (credentials) are the same, upstream is `GET/POST /credentials`
+  and `PATCH|DELETE /credentials/{name}` (`llm-gateway.js:141`, `:161-164`) —— **one provider = one credential** (1:1).
+- **There is exactly one enable/disable semantic: the model's `block` / `unblock`**. A credential has **no** enable/disable: an `enabled` in the `PATCH` body is **rejected on the spot**
+  (`llm.js:412-419`, message "LiteLLM credential does not support enable/disable; delete the credential or manage its models", `details.field='enabled'`).
+  The read-side `enabled` is not our column either, it is **derived** from the upstream block flag: `enabled = !(model_info.blocked === true)` (`llm.js:138-140`, `:258`).
+- **Changing which models an FDE may use (the allowlist) does not go through this section**: that is the per-FDE virtual key's allowlist, whose rule is "extend the allowlist via `/key/update`,
+  **no key re-minting** (the #289/#296 reconciliation chain at the end of §4.9). This section's write surface touches only credential / deployment, **never a key**.
 
-| 方法 + 路径 | 本站侧请求 | 本站侧成功响应 | 转发的上游动作 |
+| Method + path | This site's request | This site's success response | The upstream action forwarded |
 |---|---|---|---|
-| `POST /api/admin/llm/providers` | `{ credential_name \| name（必填）, base_url?, api_key?, credential_info?, credential_values? }`（走 §1.5 的 `requireJson`）| **`201`** `{ provider }` | `POST /credentials`（body：`credential_name` / `credential_info` / `credential_values`）|
-| `PATCH /api/admin/llm/providers/:id` | `{ base_url?, credential_info?, credential_values? }`；⚠ **`enabled` 任何值 ⇒ `400`**；其余键被忽略 | `200` `{ provider }` | `GET /credentials`（仅「只改了 `base_url`」时先取现状）+ `PATCH /credentials/{name}` |
-| `DELETE /api/admin/llm/providers/:id` | 无 body | **`204` 无响应体** | `DELETE /credentials/{name}` |
-| `GET /api/admin/llm/models` | **无参数**（给了也不读）、**无分页** | `200 { items: [模型对象] }` | `GET /model/info` |
-| `POST /api/admin/llm/models/:id/block` | **不读 body** | `200 { model_id, enabled: false }` | `POST /model/block`（body `{model_id}`）|
-| `POST /api/admin/llm/models/:id/unblock` | **不读 body** | `200 { model_id, enabled: true }` | `POST /model/unblock`（body `{model_id}`）|
+| `POST /api/admin/llm/providers` | `{ credential_name \| name (required), base_url?, api_key?, credential_info?, credential_values? }` (via `requireJson` in §1.5)| **`201`** `{ provider }` | `POST /credentials` (body: `credential_name` / `credential_info` / `credential_values`)|
+| `PATCH /api/admin/llm/providers/:id` | `{ base_url?, credential_info?, credential_values? }`; ⚠ **any value of `enabled` ⇒ `400`**; the remaining keys are ignored | `200` `{ provider }` | `GET /credentials` (fetches the current state first only when "only `base_url` was changed") + `PATCH /credentials/{name}` |
+| `DELETE /api/admin/llm/providers/:id` | no body | **`204` no response body** | `DELETE /credentials/{name}` |
+| `GET /api/admin/llm/models` | **no parameters** (not read even if given), **no pagination** | `200 { items: [model object] }` | `GET /model/info` |
+| `POST /api/admin/llm/models/:id/block` | **body not read** | `200 { model_id, enabled: false }` | `POST /model/block` (body `{model_id}`)|
+| `POST /api/admin/llm/models/:id/unblock` | **body not read** | `200 { model_id, enabled: true }` | `POST /model/unblock` (body `{model_id}`)|
 
-**路径参数的身份（容易误读）**：`:id` 在供应商两条上是 **credential 名**（不是 UUID），在模型三条上是上游的
-`model_info.id`（`llm.js:142-144`）。两者都只过 `decodeURIComponent`（`http.js:2027`、`:2059`、`:2084`），
-**不校形状**；查不到时本站**不兜**（只有「只改 `base_url`」那一支会先查一次现状并给 `404`，`llm.js:421-426`），
-其余全部原样交给上游，由上游的错误经 `LlmGatewayError` 映射成 `llm_gateway_error` 且**状态码原样透传**
-（`http.js:1092-1094`，所以上游回 401/403/404/5xx 就是那个数，不是恒 5xx）。
+**The identity of the path parameters (easy to misread)**: on the two provider routes `:id` is the **credential name** (not a UUID), on the three model routes it is upstream's
+`model_info.id` (`llm.js:142-144`). Both only pass through `decodeURIComponent` (`http.js:2027`, `:2059`, `:2084`),
+**no shape validation**; when nothing is found this site **does not backstop** (only the "change only `base_url`" branch queries the current state first and yields `404`, `llm.js:421-426`),
+everything else is handed to upstream verbatim, and upstream's error is mapped by `LlmGatewayError` into `llm_gateway_error` with **the status code passed through unchanged**
+(`http.js:1092-1094`, so when upstream replies 401/403/404/5xx you get that very number, not always 5xx).
 
-**`provider` 对象的键（逐字，`toProvider`，`llm.js:265-278`）七键**：`id`（= credential 名）、`name`
-（`credential_info.display_name ?? credential_info.name ?? 名`）、`base_url`（`credential_values.api_base ??
-.base_url ?? ''`）、`api_format`、`credential_info`、`credential_values`、`models`。⚠ 三件事：
+**The keys of the `provider` object (verbatim, `toProvider`, `llm.js:265-278`), seven of them**: `id` (= the credential name), `name`
+(`credential_info.display_name ?? credential_info.name ?? the name`), `base_url` (`credential_values.api_base ??
+.base_url ?? ''`), `api_format`, `credential_info`, `credential_values`, `models`. ⚠ three things:
 
-1. **`api_format` 是本站写死的字面量 `'openai'`**（`llm.js:273`），**不是从上游读的**——它只是 DTO 形状的一部分，
-   不得当成「本站支持多种 API 格式」的契约（历史上它是本地表 `llm_providers.api_format` 的残留形状，该表已退役，见
-   [`../data/model.md`](../data/model.md) 的退役标注）。
-2. **写面的 `models` 恒为 `[]`**（`toProviderMutationResult` 传的就是空数组，`llm.js:280-288`）：POST/PATCH 的响应**不**
-   顺带返回模型列表，前端改完必须重拉一次 GET。只有 `GET /api/admin/llm/providers` 会给真列表（§0.1 已登记那条）。
-3. **`credential_info` / `credential_values` 是上游对象的脱敏透传**：只对键名形如 `api_key`/`master_key` 的字符串做
-   `maskKey`（`sk-...<后 4 位>`，短于 8 字符 ⇒ `***`；`llm.js:45-48`、`:98-105`），**其余键原样回显**。⇒ 上游改了这两个
-   字典里的键名，响应也会跟着变；前端**不得依赖其内部键集**（除本站明确读的 `api_base` / `api_key`）。
-   响应**永不回显密钥明文**。
+1. **`api_format` is a literal `'openai'` hard-coded by this site** (`llm.js:273`), **it is not read from upstream** —— it is merely part of the DTO shape,
+   it must not be taken as a contract that "this site supports several API formats" (historically it was the leftover shape of the local table `llm_providers.api_format`, that table is retired, see
+   the retirement note in [`../data/model.md`](../data/model.md)).
+2. **on the write surface `models` is always `[]`** (`toProviderMutationResult` passes exactly an empty array, `llm.js:280-288`): the POST/PATCH responses do **not**
+   return the model list on the side, so after a change the front end must re-pull a GET. Only `GET /api/admin/llm/providers` yields a real list (the entry already registered in §0.1).
+3. **`credential_info` / `credential_values` are masked pass-throughs of the upstream objects**: only strings whose key name looks like `api_key`/`master_key` go through
+   `maskKey` (`sk-...<last 4>`, shorter than 8 characters ⇒ `***`; `llm.js:45-48`, `:98-105`), **the remaining keys are echoed verbatim**. ⇒ if upstream renames the keys in those two
+   dicts, the response changes along with them; the front end **must not depend on their internal key set** (except `api_base` / `api_key`, which this site explicitly reads).
+   The response **never echoes the plaintext secret**.
 
-**`POST` 的字段归一（`createProvider`，`llm.js:389-410`）**：名字取 `credential_name ?? name`，trim 后为空 ⇒
-`400 validation_failed` + `details.field='name'`（**`details.field` 是 `name`，不是 `credential_name`**）。没给 `credential_info` 时本站**代填**
-`{ credential_name: <trim 后的名>, description: <input.description ?? 名> }`；`base_url` / `api_key` **不是独立列**，而是分别写进
-`credential_values.api_base` / `credential_values.api_key`（只在这两个键 `!== undefined` 时写，所以传 `null` 会真的把 `null` 发给上游）。
+**Field normalisation on `POST` (`createProvider`, `llm.js:389-410`)**: the name is taken as `credential_name ?? name`, and empty after trim ⇒
+`400 validation_failed` + `details.field='name'` (**`details.field` is `name`, not `credential_name`**). When `credential_info` is not given, this site **fills it in for you**
+`{ credential_name: <the trimmed name>, description: <input.description ?? the name> }`; `base_url` / `api_key` **are not separate columns**, they are written respectively into
+`credential_values.api_base` / `credential_values.api_key` (written only when those two keys are `!== undefined`, so passing `null` really does send `null` upstream).
 
-**`PATCH` 的两步语义与一个陷阱（`updateProvider`，`llm.js:412-436`）**：只给 `base_url`（没给 `credential_values`）时，本站先
-`GET /credentials` 找到同名 credential（**找不到 ⇒ `404 not_found`**，`llm.js:423-424`），再只发 `{ api_base }`；给了 `credential_values`
-则**不预查**（不存在的 credential 会拿到上游的错，不是本站的 404）。⚠ 陷阱：发往上游的 body 里 `credential_info` **永远存**
-（没给就是 `{}`，`llm.js:427-430`）——那是**本站的形状**，不是 LiteLLM 要求空字典。
+**The two-step semantics of `PATCH` and one trap (`updateProvider`, `llm.js:412-436`)**: when only `base_url` is given (`credential_values` not given), this site first
+`GET /credentials` to find the credential of that name (**not found ⇒ `404 not_found`**, `llm.js:423-424`), then sends only `{ api_base }`; when `credential_values` is given
+it **does not pre-query** (a credential that does not exist gets upstream's error, not our 404). ⚠ The trap: in the body sent to upstream `credential_info` is **always present**
+(when not given it is `{}`, `llm.js:427-430`) —— that is **this site's shape**, not a LiteLLM requirement for an empty dictionary.
 
-**`DELETE` 的连带面与幂等**：本站**不预查**「还有没有模型挂在它下面」，也不查 `fde_llm_bindings` 引用；上游删 credential
-会连带改变模型目录（`llm.js:438-443` 的注释与缓存失效就是为此）。重复删第二次**不是本站幂等**：本站不兜「已删」，
-第 N 次的结果完全等上游回答（因此「删不存在的 ⇒ `204`」这说法**本站侧不成立**，不得写进前端）。
+**The collateral surface and idempotence of `DELETE`**: this site **does not pre-check** "are there still models hanging under it", and does not check `fde_llm_bindings` references either; upstream deleting a credential
+changes the model catalog along with it (the comment and the cache invalidation at `llm.js:438-443` exist for exactly that reason). A repeated second delete **is not idempotent on our side**: we do not backstop "already deleted",
+the N-th attempt simply waits for upstream's answer (therefore the claim "deleting something nonexistent ⇒ `204`" **does not hold on our side** and must not be written into the front end).
 
-**模型对象的键（逐字，`toModel`，`llm.js:233-263`）十七键**：`id`、`provider_id`、`model_id`、`model_name`、`name`、`type`、
-`tool_calling`、`context_window`、`max_tokens`、`max_output_tokens`、`enabled`、`input_cost_per_token`、`output_cost_per_token`、
-`pricing_configured`、`pricing_source`、`litellm_params`、`model_info`。本节**只订形状来源**，不重写语义：两个名字（`model_name` 调用名
-vs `name` 显示名）见上方 #296 那一段，`context_window` / `max_output_tokens` 的写侧校验见上面两节，价目口径见 §8.31。
-⚠ **`model_id` 是 `id` 的重复别名**（同一个 `modelId(model)` 产物），不是另一个字段；`litellm_params` / `model_info` 同样是
-**上游字典的脱敏透传**（前端不得当本站契约读，除本站明确用的 `model_info.blocked` / `context_window` / `max_output_tokens` 等）。
-⚠ **`type` 是推导值**（`modelType`，`llm.js:119-129`）：先看上游 `model_info.type` / `model_type` / `metadata.type` / `metadata.model_type`
-是否在**七值名单** `text` / `embedding` / `vision` / `rerank` / `audio-tts` / `audio-stt` / `image-gen`（`llm.js:10`）里，否则按
-`mode` 推（`embedding` / `image_generation` / `rerank`），**都不中 ⇒ `text`**。⚠ **读侧七值 ≠ 写侧四值**：本节上面的
-`PATCH` 表只接受 `text` / `embedding` / `rerank` / `vision`，`audio-tts` / `audio-stt` / `image-gen` **写不进去**（只能从上游读出来）。
+**The keys of the model object (verbatim, `toModel`, `llm.js:233-263`), seventeen of them**: `id`, `provider_id`, `model_id`, `model_name`, `name`, `type`,
+`tool_calling`, `context_window`, `max_tokens`, `max_output_tokens`, `enabled`, `input_cost_per_token`, `output_cost_per_token`,
+`pricing_configured`, `pricing_source`, `litellm_params`, `model_info`. This section **only fixes where the shape comes from**, it does not rewrite semantics: the two names (the `model_name` call name
+vs the `name` display name) are in the #296 passage above, the write-side checks of `context_window` / `max_output_tokens` in the two sections above, and the price-list rules in §8.31.
+⚠ **`model_id` is a duplicate alias of `id`** (the very same `modelId(model)` product), not another field; `litellm_params` / `model_info` are likewise
+**masked pass-throughs of the upstream dictionaries** (the front end must not read them as our contract, apart from what this site explicitly uses such as `model_info.blocked` / `context_window` / `max_output_tokens`).
+⚠ **`type` is a derived value** (`modelType`, `llm.js:119-129`): first look at whether upstream's `model_info.type` / `model_type` / `metadata.type` / `metadata.model_type`
+are in the **seven-value list** `text` / `embedding` / `vision` / `rerank` / `audio-tts` / `audio-stt` / `image-gen` (`llm.js:10`), otherwise infer from
+`mode` (`embedding` / `image_generation` / `rerank`), **none match ⇒ `text`**. ⚠ **the read side's seven values ≠ the write side's four**: above in this section, the
+`PATCH` table accepts only `text` / `embedding` / `rerank` / `vision`; `audio-tts` / `audio-stt` / `image-gen` **cannot be written** (they can only be read out of upstream).
 
-**封禁两条的响应不是事实、是推导**：`{ model_id, enabled }` 里 `model_id` 是**路径参数原样回显**，`enabled` 是按动作算的常量
-（`block` ⇒ `false`、`unblock` ⇒ `true`，`http.js:2087`）——**本站不读回目录、也不写库、不写审计**。要确认封禁真的生效，
-只能再拉一次 `GET /api/admin/llm/models` 看 `enabled`（或 `model_info.blocked`）。
+**The responses of the two block routes are not facts, they are derived**: in `{ model_id, enabled }` the `model_id` is **the path parameter echoed verbatim**, and `enabled` is a constant computed from the action
+(`block` ⇒ `false`, `unblock` ⇒ `true`, `http.js:2087`) —— **this site does not read the catalog back, writes nothing to the database and writes no audit row**. To confirm the block really took effect,
+you can only pull `GET /api/admin/llm/models` once more and look at `enabled` (or `model_info.blocked`).
 
 ### 4.10 管理台 FDE 周期额度与用量（`/api/admin/fdes/:fde/llm/budget` · `/usage`，#719）
 
