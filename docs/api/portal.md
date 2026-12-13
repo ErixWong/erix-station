@@ -5295,9 +5295,9 @@ and the full `/actions` projection with zero audit); the two interleaving cases 
 - The response is advised to carry `retry: 3000`, guiding the browser's disconnect-reconnect interval.
 - **The `resync` control frame** (a host-side frame, **not part of** the §5.3 event-type list, carries no `seq`/`id`): when the server-side buffer before resending overflows (cap 1000 entries), portal no longer silently drops events —— it writes `event: resync` + `data: {"reason":"buffer_overflow"}` to that connection and then `res.end()`s. This frame carries **no** `last_seq`: the reconnect cursor is maintained by the client with its own local watermark (the largest `seq` it has received, including the skips caused by the allocator shared by `messages` and `run_events`), and the largest seq inside the server's buffer does not make a reliable cursor (things can be missed within the resend/write-back window). The client should immediately `close()` and reconnect with `?last_event_id=<locally known highest seq>`, letting the resend path converge (§5.2). This is the client's only active reconnect trigger (the ignore-unknown-types principle still applies to other extension types outside §5.3).
 
-每条事件的 wire 格式（**两档两个形状**，#502）：
+The wire format of every event (**two tiers, two shapes**, #502):
 
-**durable 档（落库、占 `seq`）**——带 `id:`，`id` 恒等于 envelope 的 `seq`，这是 `Last-Event-ID` 的依据：
+**durable tier (persisted, occupies a `seq`)** —— carries `id:`, and `id` always equals the envelope's `seq`; this is what `Last-Event-ID` is based on:
 
 ```
 id: 129
@@ -5306,8 +5306,8 @@ data: {"seq":129,"ts":"2026-09-12T09:00:02.130Z","session_id":"s_3kd9","run_id":
 
 ```
 
-**stream 档（不落库、不占 `seq`）**——**不带 `id:` 行**，envelope 里的 `seq` 是 **`null`**（键在、值为 null，
-不是 0，也不是「没这个键」——现查 `internal.js#writeSessionEvent` 直接序列化 `ev.seq`）：
+**stream tier (not persisted, does not occupy a `seq`)** —— **carries no `id:` line**, and the `seq` in the envelope is **`null`** (the key is present, the value is null,
+not 0, and not "there is no such key" —— checked live: `internal.js#writeSessionEvent` serializes `ev.seq` directly):
 
 ```
 event: assistant_delta
@@ -5315,37 +5315,37 @@ data: {"seq":null,"ts":"2026-09-12T09:00:02.130Z","session_id":"s_3kd9","run_id"
 
 ```
 
-为什么不写 `id:`（#502）：`assistant_delta` / `reasoning_delta` / `tool_call_delta` 三类碎片只转发不入库
-⇒ 它们根本没有 `seq` 坐标系；给上 `id:` 就等于把浏览器 `Last-Event-ID` 推到一个不存在的 seq 上，
-下次重连从错误游标补发（钉在 `portal/test/internal-delta-not-persisted.test.js` 判据 ④）。
-同样不带 `id:` 的还有补发快照帧 `partial_output`（§5.1 注记）与宿主控制帧 `resync`（见下）。
-**前端判据**：不得假定「帧都有可用的 `seq`」（`null` 不是 0），也不得拿「有没有 `id:`」当错误信号；
-只有带 `id:` 的帧参与 `Last-Event-ID` 游标（§5.2）。
+Why no `id:` is written (#502): the three fragment kinds `assistant_delta` / `reasoning_delta` / `tool_call_delta` are only forwarded, never persisted
+⇒ they have no `seq` coordinate system at all; giving them an `id:` would push the browser's `Last-Event-ID` onto a seq that does not exist,
+and the next reconnect would resend from a wrong cursor (pinned by criterion ④ in `portal/test/internal-delta-not-persisted.test.js`).
+Also carrying no `id:` are the resend snapshot frame `partial_output` (the §5.1 note) and the host control frame `resync` (see below).
+**Frontend criterion**: it must not assume "every frame has a usable `seq`" (`null` is not 0), and must not treat "whether there is an `id:`" as an error signal;
+only frames carrying `id:` take part in the `Last-Event-ID` cursor (§5.2).
 
-### 5.2 `Last-Event-ID` 断线续传语义
+### 5.2 `Last-Event-ID` disconnect-resume semantics
 
-1. 客户端（浏览器 `EventSource` 自动）重连时带 `Last-Event-ID: <seq>` 头。
-2. portal 从 DB 补发该 session 中 **`seq` 大于该值**的全部历史事件（重放 SQL 里带着
-   `type <> 'partial_output'`——形态 M 之后新代码不再产生这种行，这句是**防御性保留**，
-   防的是迁移还没跑、库里残留旧行的窗口），**然后**按 run 追加未完稿快照帧（`event: partial_output`，
-   见 §5.1 那条注记：**只读进程内累加器**、每个「有正文且未终态」的 run 一帧、`source:'memory'` +
-   `roundSeq`、**不带 `id:`**、**不与 `Last-Event-ID` 比较**），再切到实时流。
-3. 无 `Last-Event-ID`（首次连接）：**不补发历史**，只推连接之后的新事件——历史消息/状态由 `GET /api/sessions/:id`（含 `last_seq` 与消息列表）获取；前端如需从某点重放，可显式带 `Last-Event-ID` 或查询参数 `?last_event_id=<seq>`（两者等价，查询参数供非 `EventSource` 客户端使用）。
-4. `Last-Event-ID` 大于当前 `last_seq`（如 session 已删）→ `404 not_found`；小于最小保留 seq（事件归档后）→ `410 Gone` + `{"error":{"code":"replay_unavailable", ...}}`，前端应回退到 `GET /api/sessions/:id` 全量拉取。
+1. When the client (the browser's `EventSource` automatically) reconnects it carries a `Last-Event-ID: <seq>` header.
+2. portal resends from the DB every historical event of that session whose **`seq` is greater than that value** (the replay SQL carries
+   `type <> 'partial_output'` —— after form M new code no longer produces such rows, this clause is a **defensive retention**,
+   guarding against the window where the migration has not run yet and old rows linger in the database), **then** appends per-run unfinalised snapshot frames (`event: partial_output`,
+   see that note in §5.1: **reads only the in-process accumulator**, one frame per run that "has text and is not terminal", `source:'memory'` +
+   `roundSeq`, **carries no `id:`**, **is not compared against `Last-Event-ID`**), and then switches to the live stream.
+3. No `Last-Event-ID` (first connection): **no history is resent**, only events after the connection is established —— historical messages/state come from `GET /api/sessions/:id` (which includes `last_seq` and the message list); if the frontend needs to replay from some point it may explicitly carry `Last-Event-ID` or the query parameter `?last_event_id=<seq>` (the two are equivalent; the query parameter exists for non-`EventSource` clients).
+4. `Last-Event-ID` greater than the current `last_seq` (e.g. the session was deleted) → `404 not_found`; smaller than the minimum retained seq (after event archival) → `410 Gone` + `{"error":{"code":"replay_unavailable", ...}}`, and the frontend should fall back to a full fetch of `GET /api/sessions/:id`.
 
-> ⚠️ 与归档策略的对应（model.md §4，决策者 2026-09，issue #3 评论）：**事件冷存导出暂不实施（P1/P2 不删除事件）**，因此 `410 replay_unavailable` **保留定义但当前不会触发**；前端仍应实现该回退分支以兼容将来启用归档。
+> ⚠️ Correspondence with the archival policy (model.md §4, decision-maker 2026-09, issue #3 comment): **cold export of events is not implemented for now (P1/P2 do not delete events)**, so `410 replay_unavailable` **keeps its definition but currently cannot fire**; the frontend should still implement that fallback branch to stay compatible with archival being enabled later.
 
-> 也可用该端点做**事件重放**（P2 验收「断线重连不漏事件」即依赖本节语义）。
+> The same endpoint can also be used for **event replay** (the P2 acceptance "reconnect after a disconnect loses no events" depends on the semantics of this section).
 
-**连接态是界面事实，不只是传输细节（issue #867）**：本端点在**响应头之前**就能失败
-（鉴权失败、会话不存在、`Last-Event-ID` 非法 400 / 越界 404），这类回包是**非 2xx 的 JSON 错误**。
-按 SSE 规范，浏览器遇到非 2xx **直接判死这条流且不再重试**（`EventSource.readyState` → `CLOSED`），
-而那个时刻历史正文已经渲染完了 ⇒ 界面看着完全正常、却再也收不到新消息。
-所以前端把连接态当**对外契约**渲染（`connected` / `reconnecting` / `disconnected`，单一来源
-`portal/frontend/src/composables/useEventStream.ts`）：`readyState === CLOSED` 以外的错误算「还在重试」
-（沿用本端点下发的 `retry:` 间隔，不自建退避），`CLOSED` 算「已断开」并给手动重连入口——
-重连就是一条带 `?last_event_id=<本地水位>` 的新连接，回到上面第 1、2 条语义。
-**本单不改任何线上形状**（无新字段、无新事件）：判别需要的信息 `readyState` 已经给全了。
+**Connection state is an interface fact, not merely a transport detail (issue #867)**: this endpoint can fail **before the response headers**
+(auth failure, session does not exist, `Last-Event-ID` invalid 400 / out of range 404), and such replies are **non-2xx JSON errors**.
+Per the SSE specification the browser treats a non-2xx answer as **killing this stream for good and retrying never** (`EventSource.readyState` → `CLOSED`),
+and by that moment the historical text has already been rendered ⇒ the UI looks perfectly normal yet never receives a new message again.
+So the frontend renders the connection state as part of the **outward contract** (`connected` / `reconnecting` / `disconnected`, single source
+`portal/frontend/src/composables/useEventStream.ts`): an error other than `readyState === CLOSED` counts as "still retrying"
+(reusing the `retry:` interval this endpoint sends down, no self-built backoff), while `CLOSED` counts as "disconnected" and offers a manual reconnect entry ——
+reconnecting is one new connection with `?last_event_id=<local watermark>`, returning to items 1 and 2 above.
+**This ticket changes no live shape** (no new field, no new event): `readyState` already supplies everything needed to discriminate.
 
 ### 5.3 事件信封完整类型清单（对应规格 §10.1；LoopEvent 部分与 erix-agent v0.3.5 `src/loop.js:533` 的 LoopEvent union 一一对应，共 8 类）
 
