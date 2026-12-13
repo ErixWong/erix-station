@@ -29,7 +29,7 @@
 
 ```
 session.completed  :=  status='finished'  AND  reason IN ('judge_done','end_turn')
-session.failed     :=  status='failed'    （含 persistence_failed / final_guard_unverified）
+session.failed     :=  status='failed'    // （含 persistence_failed / final_guard_unverified）
 session.capped     :=  reason='max_rounds_cap'
 session.aborted    :=  reason='aborted'     ← 用户自己按的停止，不是失败
 ```

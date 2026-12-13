@@ -29,7 +29,7 @@ The cell you cannot fill is the design gap. **Do not invent a value just to make
 
 ```
 session.completed  :=  status='finished'  AND  reason IN ('judge_done','end_turn')
-session.failed     :=  status='failed'    (including persistence_failed / final_guard_unverified)
+session.failed     :=  status='failed'    // (including persistence_failed / final_guard_unverified)
 session.capped     :=  reason='max_rounds_cap'
 session.aborted    :=  reason='aborted'     ← the user's own stop button, not a failure
 ```
