@@ -218,42 +218,42 @@ Every occurrence of `http.StatusTooManyRequests` in the repo's non-test code:
 
 ---
 
-## Q3 凭据接受通道（能否收紧到只接受 `Authorization`）
+## Q3 credential acceptance channels (can it be narrowed to accept only `Authorization`)
 
-**结论：❌ 不能。** 网关硬编码了至少 6 类凭据通道（7 种取值写法），全部在 `middleware/auth.go` 的 `TokenAuth` 内，`setting/`、环境变量、插件系统都没有可用于关闭它们的开关。选型文档 §1 需求 #5 在 new-api 侧**无法满足**。
+**Verdict: ❌ it cannot.** The gateway hard-codes at least 6 kinds of credential channel (7 ways of supplying a value), all of them inside `TokenAuth` in `middleware/auth.go`, and `setting/`, the environment variables and the plugin system offer no switch that could turn them off. Selection-document §1 requirement #5 **cannot be satisfied** on the new-api side.
 
-### 证据
+### Evidence
 
-`middleware/auth.go:361-406` `TokenAuth`（relay 全部路由的第一道鉴权，见 `router/relay-router.go:21-23` 与 `:71-74`）：
+`middleware/auth.go:361-406` `TokenAuth` (the first authentication gate of every relay route, see `router/relay-router.go:21-23` and `:71-74`):
 
-| # | 通道 | 位置 | 生效条件 |
+| # | Channel | Location | When it applies |
 |---|---|---|---|
-| 1 | `Authorization: Bearer <key>` | `middleware/auth.go:387-391` | 通用 |
-| 2 | `Authorization: <key>`（**无 Bearer 前缀也接受**） | `middleware/auth.go:389-391` + `:400-404`（只有匹配到 `Bearer `/`bearer ` 才剥前缀，否则整串当 key） | 通用 |
-| 3 | `Sec-WebSocket-Protocol: openai-insecure-api-key.<key>` | `middleware/auth.go:363-364` → `:482-501` | 通用（`TokenAuth` 第一行就把该子协议写进 `Authorization`） |
-| 4 | `x-api-key: <key>` | `middleware/auth.go:365-371` | 路径含 `/v1/messages` 或 `/v1/models` |
-| 5 | query `?key=<key>` | `middleware/auth.go:372-379` | 路径为 `/v1/models`、`/v1beta/models*`、`/v1beta/openai/models`、`/v1/models/*` |
-| 6 | `x-goog-api-key: <key>` | `middleware/auth.go:381-385` | 同 5 |
-| 7 | `mj-api-secret: <key>`（`Authorization` 为空或等于字面量 `midjourney-proxy` 时回退） | `middleware/auth.go:392-399` | 通用 |
+| 1 | `Authorization: Bearer <key>` | `middleware/auth.go:387-391` | always |
+| 2 | `Authorization: <key>` (**accepted with no Bearer prefix**) | `middleware/auth.go:389-391` + `:400-404` (the prefix is stripped only when it matches `Bearer `/`bearer `, otherwise the whole string is taken as the key) | always |
+| 3 | `Sec-WebSocket-Protocol: openai-insecure-api-key.<key>` | `middleware/auth.go:363-364` → `:482-501` | always (`TokenAuth` writes that subprotocol into `Authorization` on its very first line) |
+| 4 | `x-api-key: <key>` | `middleware/auth.go:365-371` | the path contains `/v1/messages` or `/v1/models` |
+| 5 | query `?key=<key>` | `middleware/auth.go:372-379` | the path is `/v1/models`, `/v1beta/models*`, `/v1beta/openai/models`, `/v1/models/*` |
+| 6 | `x-goog-api-key: <key>` | `middleware/auth.go:381-385` | same as 5 |
+| 7 | `mj-api-secret: <key>` (fallback when `Authorization` is empty or equal to the literal `midjourney-proxy`) | `middleware/auth.go:392-399` | always |
 
-这些通道还被用于**协议判定**，进一步固化：`router/relay-router.go:27-30` 根据 `x-api-key`+`anthropic-version`、`x-goog-api-key`、query `key` 决定 `/v1/models` 返回 Anthropic / Gemini / OpenAI 三种不同响应格式。
+These channels are also used for **protocol determination**, which cements them further: `router/relay-router.go:27-30` decides whether `/v1/models` answers in the Anthropic / Gemini / OpenAI response format from `x-api-key`+`anthropic-version`, `x-goog-api-key` and the query `key`.
 
-**没有开关**：
+**There is no switch**:
 
-- `setting/` 全部子目录中不存在凭据来源相关选项（令牌相关配置只有 `MaxUserTokens`，`setting/operation_setting/token_setting.go`）；
-- `common/init.go:90-230` 的环境变量全量清单中无相关项；
-- 插件系统**不能**作为救济：JS 插件只注册固定的 host 协议路由（`router/task-plugin-protocol-router.go:14-22`，`openai_responses.create` / `openai_video.create` 等），是"独占路径"的扩展点，不是通用请求前置钩子；`middleware/task_plugin.go` 仅在已匹配插件路由时参与。
+- no `setting/` subdirectory contains any credential-source option (the only token-related setting is `MaxUserTokens`, `setting/operation_setting/token_setting.go`);
+- the complete environment-variable inventory at `common/init.go:90-230` has no related entry;
+- the plugin system **cannot** serve as relief: JS plugins only register fixed host-protocol routes (`router/task-plugin-protocol-router.go:14-22`, `openai_responses.create` / `openai_video.create`, etc.), which are extension points for "exclusively owned paths", not a general request pre-hook; `middleware/task_plugin.go` only participates once a plugin route has already matched.
 
-**额外的收紧缺口（本场景应视为风险面）**：
+**Extra narrowing gaps (in this scenario they must be read as risk surface)**:
 
-- `middleware/auth.go:288-296` `TokenAuthReadOnly`（`/api/usage/token/`、`/api/log/token`）只要 `Authorization` 非空即可，且**不校验令牌状态、过期与额度**（注释第 284-287 行明确说明），仅拒绝 `status == disabled`；
-- `middleware/auth.go:397-403` 查表用的是 `parts[0]`：`Authorization: <合法key>-anything` 会被截断到首个 `-` 之前的片段再查表（该机制本意是 `<key>-<channelId>` 指定渠道，仅管理员生效，见 `middleware/auth.go:506,536-552`），因此凭据匹配并不要求整串精确一致。
+- `middleware/auth.go:288-296` `TokenAuthReadOnly` (`/api/usage/token/`, `/api/log/token`) is satisfied by any non-empty `Authorization` and **does not check the token's status, expiry or quota** (the comment on lines 284-287 says so explicitly); it only rejects `status == disabled`;
+- `middleware/auth.go:397-403` looks the credential up using `parts[0]`: `Authorization: <valid-key>-anything` is truncated to the fragment before the first `-` before the lookup (the mechanism was meant for `<key>-<channelId>` channel pinning, admin-only, see `middleware/auth.go:506,536-552`), so credential matching does not require the whole string to match exactly.
 
-### 对本场景的含义（需求 #5）
+### What this means for our scenario (requirement #5)
 
-- 无法让网关"显式拒绝其它凭据通道"。要满足 topology §4-L7，只能在 Traefik（或新增的侧车/插件）侧做「删除/拒绝 `x-api-key`、`x-goog-api-key`、`mj-api-secret`、`Sec-WebSocket-Protocol` 子协议，并拒绝带 `?key=` 的请求」这类前置策略；Traefik 标准中间件可做请求头删除，但**没有原生能力拒绝特定 query 参数**（需要插件/自定义中间件）。
-- 若只做"删除非 Authorization 头"而不拒绝，攻击面并未完全关闭：容器内进程仍可通过 query `key` 或 WS 子协议出示凭据。→ 结论是：**选 new-api 会把需求 #5 的强制点从网关外移到我们自己的 L7 组件，并引入一个新的自研过滤层**（与选型文档"#5 是所有候选都不能开箱满足"的判断方向一致；本文只对 new-api 下结论，不对其它候选的可收紧程度做判断）。
-- 另需注意：即便只走 `Authorization`，new-api 也接受**无 Bearer 前缀**的裸值，必要时在 Traefik 侧一并做格式校验（`^Bearer ` 前缀强制）。
+- There is no way to make the gateway "explicitly reject the other credential channels". To satisfy topology §4-L7 the only option is a pre-policy on the Traefik side (or a new sidecar/plugin): "delete/reject `x-api-key`, `x-goog-api-key`, `mj-api-secret`, the `Sec-WebSocket-Protocol` subprotocol, and reject requests carrying `?key=`"; standard Traefik middleware can delete request headers, but it has **no native ability to reject a particular query parameter** (a plugin/custom middleware is needed).
+- If you only "delete the non-Authorization headers" without rejecting, the attack surface is not fully closed: processes inside the container can still present credentials via the query `key` or the WS subprotocol. → the conclusion is: **choosing new-api moves the enforcement point of requirement #5 out of the gateway into our own L7 component and introduces a new in-house filtering layer** (direction consistent with the selection document's judgement that "#5 is not met out of the box by any candidate"; this document draws conclusions about new-api only and does not judge how narrow the other candidates can be made).
+- Also note: even when only `Authorization` is used, new-api still accepts a bare value **without the Bearer prefix**, so where necessary Traefik should also enforce the format (`^Bearer ` prefix enforced).
 
 ---
 
