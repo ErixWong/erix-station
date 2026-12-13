@@ -523,7 +523,7 @@ Both are "bucketing", but one belongs to the source and the other to the subscri
 | idempotency granularity | `(anchor, criterion, bucket)` | `(subscription, anchor, criterion, bucket)` |
 | consequence | three buckets ⇒ three reminders | one subscription ⇒ one reminder |
 
-**判据：改它会改变「世界是什么状态」⇒ 平台定；只改变「什么时候叫我」⇒ 宏参数。**
+**Criterion: changing it changes "what state the world is in" ⇒ the platform decides; it only changes "when to wake me" ⇒ macro parameter.**
 
 ⚠ **Counterexample (must be avoided)**: baking the threshold into the state (`silent_10m` / `silent_30m`) ——
 every new N filled in creates a new state that **nobody has reviewed**; the idempotency keys become unenumerable and tests cannot exhaust them.
@@ -572,7 +572,7 @@ every new N filled in creates a new state that **nobody has reviewed**; the idem
 | `text` | length cap + **may only reference allowlisted variables** (§15.3) | `text` / `subject` / `title` |
 | `email` | **selectable from an enum only**, free-form input not accepted | `to` |
 
-### 15.3 模板变量白名单（**这是唯一的小语言，必须极小**）
+### 15.3 Template variable allowlist (**this is the only little language; it must stay tiny**)
 
 ```
 {{anchor}}     锚的可读名（目录名 / 仓库名 / 端口号 / 会话标题）
