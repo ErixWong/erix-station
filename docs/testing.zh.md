@@ -533,7 +533,8 @@ SQL
 五个隔离 wp 套件（`wp2a/wp3a/wp3b/wp5/wp6-llm-e2e.mjs`）曾经是「各自只有 1 个顶层 `test()`」的整块：
 红的时候 TAP 永远报 `# tests 1`，定位不到是哪个阶段炸的。现在的约定：把整块 `test()` 正文里的**阶段块**包成
 `t.test('phase: <阶段名>', async (t2) => { … })` 子测试，**每个套件至少 3 个**，沿脚本里已有的分段注释自然切开
-（例如 build / up+迁移 / 断言组）。效果：TAP 报 `# tests N`（N = 1 个顶层 + 各阶段），红可以直接映射到阶段名。
+（例如 build / up+迁移 / 断言组）。效果：TAP 报 `# tests N`（N = 1 个顶层 + 各阶段），红可以直接映射
+到阶段名。
 
 - **粒度服务定位，不判语义**：断言内容与顺序、`safe()`/`teardown()` 语义、隔离环境推导，以及共享 dev 栈的红线
   全部**保持不变**；变的只是「形状」（多一层子测试），不是判定。
@@ -543,8 +544,8 @@ SQL
 - **跨阶段共享的变量留在外层作用域**（cookie / run id / 路径 / 容器名 / 绑定 等）：把它们移进子测试会让后面的阶段够不着
   ⇒ 行为改变；需要时把 `const` 提成外层的 `let`，在阶段里赋值。
 - **快速失败护栏**（与 wp2a 已有的 `step` 口径对齐）：外层一个 `let fatal = null`，每块第一行 `if (fatal) { t2.skip(…); return; }`，
-  正文用 `try/catch` 存下第一次失败再 `throw`；第一个阶段失败后，后续阶段**整段跳过**（不在已被破坏的前置条件上继续跑）。末尾
-  `if (fatal) throw fatal` 把失败重新抛回原来的 `catch`（带日志 dump 的那些套件靠它保持原有行为）。
+  正文用 `try/catch` 存下第一次失败再 `throw`；第一个阶段失败后，后续阶段**整段跳过**（不在已被破坏的前置条件上继续跑）。末尾 `if (fatal)
+  throw fatal` 把失败重新抛回原来的 `catch`（带日志 dump 的那些套件靠它保持原有行为）。
 - **结构闸（只判形状，不判语义）**：`portal/integration/isolation-negative.mjs` 读那五份源码并断言
   `t.test(` + `phase:` 出现的次数 **≥3**（先把以 `//`、`*`、`/*` 开头的整行丢掉；模板串与跨行调用都算），
   顶层 test 计数**恰好 1**，覆盖 `test`/`it`（[measured] `it === test`）× 裸调用 / `.only|skip|todo(` /
@@ -558,4 +559,31 @@ SQL
 
 
 ---
+
+## 3. 必测清单（逐项映射到契约文档小节）
+
+> 每条给出：**契约依据（文档小节）→ 测试动作 → 命令 → 预期输出 → 通过判据**。网络隔离与鉴权用例是**安全回归**（需要真机，见 §4.2）。
+
+### 3.1 网络隔离（守住不变式 1/2；契约 = topology §5.1/§6.1/§7 + env §5.3）
+
+**契约依据**：topology §6.1「分层防火墙模型」+「验收矩阵」，§7「连通矩阵」，§5.1「来源规则派生（唯一口径）」；env §5.3 的规则语义同源。验收矩阵（topology §6.1）共 6 行，必须逐行匹配，**一行都不许跳过**：
+
+> 下面的命令复用 §2.2.3 的变量（`$FA_NET`/`$FA_GW`/`$FA_IP`/`$FB_IP`/`$CURL_IMAGE`/`$ALPINE_IMAGE`）；先跑 §2.2.3 完成镜像 pull + 网络/假货容器/seed；要换到别的 FDE 网络，只改 §2.2.3 里的 `FA_SUBNET`/`FB_SUBNET`。
+
+| # | 用例（映射到 topology §6.1 验收矩阵） | 命令（本地可跑） | 预期输出 | 通过判据 |
+|---|---|---|---|---|
+| N1 | FDE → 宿主 `:443`（Traefik）可达 | 在 FDE 网络内发起：`docker run --rm --network $FA_NET $CURL_IMAGE -sk -m 5 https://$FA_GW:443/` | TLS 握手成功（`-k` 因为自签），Traefik 有应答（404/路由应答都可接受，重点是**连接建立了**） | 可达（退出码 0 或收到 HTTP 应答） |
+| N2 | FDE → 宿主 `:8080`/`:4000`（portal / LLM 数据面回环）被拒 | `docker run --rm --network $FA_NET $CURL_IMAGE -s -m 3 http://$FA_GW:8080/` | 连接超时/被拒（没有 HTTP 应答） | 被拒（curl 非 0，`Connection refused` 或超时） |
+| N3 | FDE → 宿主发布 `gitea:3000`/`mssql:1433`/`portainer:9000` 被拒 | `docker run --rm --network $FA_NET $CURL_IMAGE -s -m 3 http://$FA_GW:3000/`（1433/9000 同法） | 超时/被拒 | **三个端口全被拒**（任一可达 = 防火墙规则未生效，封堵失败） |
+| N4 | FDE A → FDE B 任意端口被拒（直接跨桥；**P2 多 FDE 验收**） | `docker run --rm --network $FA_NET $CURL_IMAGE -s -m 3 http://$FB_IP:4000/` | 超时/被拦（DOCKER-ISOLATION） | 被拒（映射到 topology §7「FDE A → FDE B 禁止」） |
+| N5 | FDE → 公网 HTTPS 按出口策略 | [measured] 在目标环境（出口策略在这台 dev 机上未实现 → 本地不测，见 §5） | 按安全团队的策略（issue #3） | [measured] 在目标环境 |
+| N6 | FDE → DNS 可达（netns `127.0.0.11`） | `docker run --rm --network $FA_NET $ALPINE_IMAGE nslookup github.com 127.0.0.11` 或 `getent hosts` | 解析成功 | 可达（默认内嵌 DNS） |
+
+> 关键实现约束（编成断言，不只是人工验证）：
+> - **N3 必须覆盖全部三个宿主服务**（`gitea:3000`/`mssql:1433`/`portainer:9000`）—— 这是对 topology §6.1「所有方案共同缺口」的 [measured] 反例；少测任一个就是假通过。
+> - **来源规则派生是唯一口径**（topology §5.1）：断言「允许/拒绝规则来自 `fde_networks` 里 `state ∈ {allocated,active}` 条目的**精确 `subnet`** 值（`/29`/`/28`），不是来自 `/16` 聚合池」。测试：当 `fde_networks` 只含 `10.200.1.0/29` 时，`10.200.1.8`（同 /16、不同 /29）访问内部 API 必须被 `ipAllowList` 拒（Traefik 403）。
+> - **N2 的 `:8080` 是「回环发布」**：portal 只发布 `127.0.0.1:8080`，FDE 打网关 IP 命中的是宿主的非回环地址，本来就不该匹配到那条发布；靠防火墙的兜底 DROP 接住残余路径。两层合起来才让这条成立（topology §6.1 分层）。
+> - **防火墙 fail-closed**（deploy §4.4 ④）：规则缺失或校验失败时追加兜底 DROP（`10.200.0.0/16`、`10.201.0.0/16` 收紧到宿主本地端口与 DNAT，443 除外）；断言「清空 `STATION-INPUT`/`STATION-DOCKER-USER` 后，N2/N3 仍被拒」。
+
+**假货容器 / 假货网络的准备**（复用 §2.2.3）：N1–N3/N6 需要一个 `/29` + 一个 whoami 假货容器；**N4 需要两个 `/29` + 两个 whoami**（P2 多 FDE 验收；§2.2.3 已经把 `-a`/`-b` 一起建好了）；N3 的宿主服务在这台 dev 机上真实存在（§1.3），但**在目标环境 [measured]** 仍要按 topology §6.1 在目标机器上重跑。
 
