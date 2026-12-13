@@ -1,5 +1,7 @@
 # 09 · 可观测性：怎么回答「执行了没有、结果如何」
 
+> **Language:** English · [简体中文](09-observability.zh.md)
+
 > 状态：可研（2026-11-15）。上游 [05](05-first-macros.md) 第一版宏、[07](07-surfaces-and-panel.md) 三个面、
 > [08](08-watch-and-review.md) 判决契约。
 > 本文只回答一件事：**每次触发有没有发生、结果是什么、为什么没发生 —— 在哪里看。**
