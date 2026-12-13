@@ -1,4 +1,4 @@
-# new-api API source-level analysis (selection-support material · checking the [unverified] items)
+# new-api API source-level analysis (selection-support material · verifying the items left pending)
 
 > **Language:** English · [简体中文](new-api-api-analysis.zh.md)
 
