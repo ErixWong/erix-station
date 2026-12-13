@@ -575,35 +575,35 @@ every new N filled in creates a new state that **nobody has reviewed**; the idem
 ### 15.3 Template variable allowlist (**this is the only little language; it must stay tiny**)
 
 ```
-{{anchor}}     锚的可读名（目录名 / 仓库名 / 端口号 / 会话标题）
-{{state}}      本次命中的 state 字面值
-{{evidence}}   证据摘要（源给的，纯文本，≤500 字）
-{{date}}       本地日期（UTC+8，YYYY-MM-DD）
-{{run_id}}     触发本次动作的 run（任务型才有）
-{{url}}        可点的落点（预览地址 / 管理台链接）
+{{anchor}}     // anchor's readable name (catalog name / repo name / port number / session title)
+{{state}}      // the literal value of the state that just matched
+{{evidence}}   // evidence summary (given by the source, plain text, ≤500 chars)
+{{date}}       // local date (UTC+8, YYYY-MM-DD)
+{{run_id}}     // the run that triggered this action (task-type only)
+{{url}}        // a clickable landing spot (preview URL / admin console link)
 ```
 
-**没有条件、没有循环、没有函数、没有算术。** 认不出的变量 ⇒ **渲染失败 + 记一笔**，
-不许原样输出 `{{xxx}}`（那会把内部变量名漏给用户）。
+**No conditions, no loops, no functions, no arithmetic.** An unrecognized variable ⇒ **render failure + one recorded entry**;
+never output `{{xxx}}` verbatim (that would leak internal variable names to users).
 
-⚠ **收件人必须是枚举**（`当前用户` / `管理员` / `自定义白名单`），**不许自由填邮箱**。
-否则「一个宏」= 「一台发信机」，而这个系统里任何能写规则的人都能用。
+⚠ **The recipient must be an enum** (`当前用户` / `管理员` / `自定义白名单` —— current user / admin / custom allowlist); **freely typed email addresses are not allowed**.
+Otherwise "one macro" = "one mail-sending machine", and anyone in this system who can write a rule could use it.
 
 ---
 
-## 16. 三个必须一起定的边界
+## 16. Three boundaries that must be decided together
 
-| # | 边界 | 为什么 |
+| # | Boundary | Why |
 |---|---|---|
-| 1 | **动作必须可逆或可解释** | `A8` 重建容器会**打断正在跑的 run**；`A10` 改证书能把自己锁在门外（[#462](04-scenarios.md)）。⇒ 这类动作要 `destructive: true` + 默认不启用 |
-| 2 | **动作不许写外部系统**（[05](01-decision-and-feasibility.md) §18.1） | 边界是「谁的渠道」：`A4`/`A5`/`A6` 走平台自己的渠道 ⇒ 可以；在 GitHub 评论 ⇒ 不行 |
-| 3 | **`criteria` 不能为空就宣布成功** | 通知型动作（A1/A4/A5/A6）**本来就没有判据**，那是正常的；但**任务型（A3）必须有判据**，否则「跑完了」= 「成了」，那就是 `no-op-claim` |
+| 1 | **actions must be reversible or explainable** | `A8` rebuilding a container **interrupts the run in flight**; `A10` changing the certificate can lock yourself out ([#462](04-scenarios.md)). ⇒ such actions need `destructive: true` + disabled by default |
+| 2 | **actions may not write to external systems** ([05](01-decision-and-feasibility.md) §18.1) | the boundary is "whose channel is it": `A4`/`A5`/`A6` go through the platform's own channels ⇒ fine; commenting on GitHub ⇒ not allowed |
+| 3 | **`criteria` may not be empty while declaring success** | notification-type actions (A1/A4/A5/A6) **have no criteria to begin with**, and that is fine; but **task-type (A3) must have criteria**, otherwise "ran to the end" = "succeeded", and that is `no-op-claim` |
 
 ---
 
-## 17. 覆盖度自查：5 个事件 × 12 个动作
+## 17. Coverage self-check: 5 events × 12 actions
 
-| 事实对象 | 能用的事件 | 能用的动作 |
+| Fact object | Events usable | Actions usable |
 |---|---|---|
 | `run` | E1 | A1 A4 A5 A6 A7 |
 | `dir` | E2 E3 | A1 A3 A4 A5 A6 A12 |
@@ -611,39 +611,39 @@ every new N filled in creates a new state that **nobody has reviewed**; the idem
 | `service:tls` | E4 | A4 A5 |
 | `clock` | E5 | A3 A4 A5 A6 |
 
-**≈20 个合法组合**（其中 E4 那一行是**清单上合法、第一版不配**，见 §14.4 末）。 这是「不需要规则语言」最硬的证据——20 个组合，
-每一个都能写成一条具名宏、被单独测试、被变异验证。一门表达式语言在这种规模上只会增加不透明度。
+**≈20 legal combinations** (the E4 row is **legal on the list but not shipped in v1**, see the end of §14.4). This is the hardest evidence for "no rule language needed" —— 20 combinations,
+each one can be written as a named macro, tested on its own, and mutation-verified. An expression language at this scale would only add opacity.
 
-⚠ **注意「会话」不在这一列**：它**不是事实对象**，是**作用域**（我允许这个宏盯我哪些东西）
-与**投递目标**（通知落在哪）。事实是 `run` / `dir` / `port` / `service:tls` / `clock`。
+⚠ **Note that "session" is not in this column**: it is **not a fact object**, it is a **scope** (which of my things I allow this macro to watch)
+and a **delivery target** (where notifications land). The facts are `run` / `dir` / `port` / `service:tls` / `clock`.
 
 ---
 
-## 18. 所以「参数怎么设」的完整答案
+## 18. So the full answer to "how do parameters get set"
 
-以用户举的两个例子收尾：
+Close with the two examples the user gave:
 
 ```
-宏：任务完成 → 发邮件
-  anchor_type   用户（作用域 = 我的所有会话）
+macro: task done → send email
+  anchor_type   // user (scope = all my sessions)
   on_state      E1: run.completed
-  action        A4 发邮件
-    to          enum: 当前用户           ← 不是自由邮箱
-    subject     text: "[{{anchor}}] 任务完成 · {{date}}"
-    text        text: "{{evidence}}\n\n查看：{{url}}"
-  criteria      （空 —— 通知型不需要）
+  action        A4 // send an email
+    to          enum: current user         ← not a free email address
+    subject     text: // "[{{anchor}}] task done · {{date}}"
+    text        text: // "{{evidence}}\n\nsee: {{url}}"
+  criteria      // (empty —— notification-type needs none)
   budget        max_per_day 20 / quiet_hours 22:00-08:00
   notify_on_failure  true
 
-宏：每天打卡 → 开新会话跑活
-  anchor_type   用户
+macro: daily check-in → open a new session to run the job
+  anchor_type   // user
   on_state      E5: clock.tick
-  action        A3 起一个 run
-    session     新建（title = "{{date}} 每日检查"，origin = macro:daily-check）
-    cwd         path: ~/projects/<项目>   ← 由订阅时选，不是模板变量
-    task        text: 固定任务描述（模板）
+  action        A3 // start a run
+    session     // new (title = "{{date}} daily check", origin = macro:daily-check)
+    cwd         path: ~/projects/<project>   ← chosen at subscribe time, not a template variable
+    task        text: // fixed task description (template)
     maxRounds   int: 16
-  criteria      见 [07](04-scenarios.md) §6 判据②③
+  criteria      // see [07](04-scenarios.md) §6 criteria ②③
   budget        max_per_day 1 / jitter ±10m
   notify_on_failure  true
 ```

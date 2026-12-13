@@ -575,12 +575,12 @@ E1 上面只列了终态（边沿）。但「run 卡住不说话」也是 `run:<
 ### 15.3 模板变量白名单（**这是唯一的小语言，必须极小**）
 
 ```
-{{anchor}}     锚的可读名（目录名 / 仓库名 / 端口号 / 会话标题）
-{{state}}      本次命中的 state 字面值
-{{evidence}}   证据摘要（源给的，纯文本，≤500 字）
-{{date}}       本地日期（UTC+8，YYYY-MM-DD）
-{{run_id}}     触发本次动作的 run（任务型才有）
-{{url}}        可点的落点（预览地址 / 管理台链接）
+{{anchor}}     // 锚的可读名（目录名 / 仓库名 / 端口号 / 会话标题）
+{{state}}      // 本次命中的 state 字面值
+{{evidence}}   // 证据摘要（源给的，纯文本，≤500 字）
+{{date}}       // 本地日期（UTC+8，YYYY-MM-DD）
+{{run_id}}     // 触发本次动作的 run（任务型才有）
+{{url}}        // 可点的落点（预览地址 / 管理台链接）
 ```
 
 **没有条件、没有循环、没有函数、没有算术。** 认不出的变量 ⇒ **渲染失败 + 记一笔**，
@@ -625,25 +625,25 @@ E1 上面只列了终态（边沿）。但「run 卡住不说话」也是 `run:<
 
 ```
 宏：任务完成 → 发邮件
-  anchor_type   用户（作用域 = 我的所有会话）
+  anchor_type   // 用户（作用域 = 我的所有会话）
   on_state      E1: run.completed
-  action        A4 发邮件
+  action        A4 // 发邮件
     to          enum: 当前用户           ← 不是自由邮箱
-    subject     text: "[{{anchor}}] 任务完成 · {{date}}"
-    text        text: "{{evidence}}\n\n查看：{{url}}"
-  criteria      （空 —— 通知型不需要）
+    subject     text: // "[{{anchor}}] 任务完成 · {{date}}"
+    text        text: // "{{evidence}}\n\n查看：{{url}}"
+  criteria      // （空 —— 通知型不需要）
   budget        max_per_day 20 / quiet_hours 22:00-08:00
   notify_on_failure  true
 
 宏：每天打卡 → 开新会话跑活
-  anchor_type   用户
+  anchor_type   // 用户
   on_state      E5: clock.tick
-  action        A3 起一个 run
-    session     新建（title = "{{date}} 每日检查"，origin = macro:daily-check）
+  action        A3 // 起一个 run
+    session     // 新建（title = "{{date}} 每日检查"，origin = macro:daily-check）
     cwd         path: ~/projects/<项目>   ← 由订阅时选，不是模板变量
-    task        text: 固定任务描述（模板）
+    task        text: // 固定任务描述（模板）
     maxRounds   int: 16
-  criteria      见 [07](04-scenarios.md) §6 判据②③
+  criteria      // 见 [07](04-scenarios.md) §6 判据②③
   budget        max_per_day 1 / jitter ±10m
   notify_on_failure  true
 ```
