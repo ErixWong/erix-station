@@ -5857,43 +5857,43 @@ After an out-of-band rename on the LiteLLM side (an admin changes `model_name` i
 - **The TTL cache slots by client-object identity** (a single-slot cache inside the `llm.js` module, `ttlMs` defaults to 60s) ⇒ the wiring **must** pass the `ctx.llmGateway` singleton from serve startup; constructing a client on the spot with `createLlmGatewayClient(...)` on the heartbeat path makes the identity comparison always unequal ⇒ **each heartbeat fires one extra `GET /model/info`**. This constraint is pinned by the end-to-end case in `portal/test/llm-reconcile.test.js` (a two-hop heartbeat asserts `listModels` is called only once).
 - **This slice adds no new error code**: `llm_model_not_found` belongs to slice B2, not yet registered in the § error-code table, do not grep by it.
 
-### 9.6 `PUT /api/internal/runs/:id/state`（U2：run 状态收敛）
+### 9.6 `PUT /api/internal/runs/:id/state` (U2: run state convergence)
 
-同一端点覆盖 store `markRunState`（非终态）与 run 终态收敛（runner §4.2 / §9.1）。**所有转换都要求 `X-Claim-Token` 匹配当前有效租约**（不匹配 → `409 lease_lost`；**唯一例外**：`cancelling` 期间的 `{state:"running"}` 幂等 ack 不校验租约，见下「停止期间的 `running` 写入」）；转换用**条件更新（CAS）**实现——`UPDATE runs SET ... WHERE id=$1 AND status = <期望当前状态>`，0 行受影响即按非法转换处理。
+The same endpoint covers the store `markRunState` (non-terminal) and run terminal convergence (runner §4.2 / §9.1). **All transitions require `X-Claim-Token` to match the currently valid lease** (mismatch → `409 lease_lost`; **the only exception**: the idempotent ack of `{state:"running"}` during `cancelling` does not check the lease, see "running writes during stopping" below); transitions are implemented via **conditional update (CAS)**——`UPDATE runs SET ... WHERE id=$1 AND status = <expected current status>`, 0 rows affected is treated as an illegal transition.
 
-**合法状态转换表（U2 可执行的转换）**：
+**Legal state transition table (transitions U2 can perform)**:
 
-| 当前 `runs.status` | 目标状态 | 载荷要求 | 结果 |
+| Current `runs.status` | Target state | Payload requirement | Result |
 |---|---|---|---|
-| `queued` | `running` | `{state: "running"}` | `200`（写 `started_at`，若尚未写） |
-| `queued` | `finished` / `failed` | 终态载荷（见下） | `200`（终态事务）——**#277 新增边**：认领后来得及写 `running` 就结束的 worker 路径；同一条边也是 portal `stopSession` 的「未开始就被取消」转换（那条**不经 U2**、不要求租约，见 §4.5） |
-| `running` | `running` | `{state: "running"}` | `200`（幂等重放，无变化） |
-| `running` | `finished` | 终态载荷（见下） | `200`（终态事务） |
-| `running` | `failed` | 终态载荷（见下） | `200`（终态事务） |
-| `cancelling` | `running` | `{state: "running"}` | `200` **幂等 ack**（**不改 `runs.status`**、不校验租约，见下） |
-| `cancelling` | `finished` | 终态载荷（`termination.reason` 通常为 `aborted`） | `200`（终态事务） |
-| `cancelling` | `failed` | 终态载荷 | `200`（终态事务） |
+| `queued` | `running` | `{state: "running"}` | `200` (writes `started_at`, if not yet written) |
+| `queued` | `finished` / `failed` | terminal payload (see below) | `200` (terminal transaction)——**edge added by #277**: the worker path that finishes before it can write `running` after claiming; the same edge is also portal `stopSession`'s "cancelled before it started" transition (that one **does not go through U2** and does not require a lease, see §4.5) |
+| `running` | `running` | `{state: "running"}` | `200` (idempotent replay, no change) |
+| `running` | `finished` | terminal payload (see below) | `200` (terminal transaction) |
+| `running` | `failed` | terminal payload (see below) | `200` (terminal transaction) |
+| `cancelling` | `running` | `{state: "running"}` | `200` **idempotent ack** (**does not change `runs.status`**, no lease check, see below) |
+| `cancelling` | `finished` | terminal payload (`termination.reason` is usually `aborted`) | `200` (terminal transaction) |
+| `cancelling` | `failed` | terminal payload | `200` (terminal transaction) |
 
-**`cancelling` 的口径（#277 收紧）**：「**已执行过（被 worker 领起过）、正在等 worker 报终态**」。从未执行的 run（`queued`）被停止**不进 `cancelling`**，而是由 portal 直接收敛终态（§4.5）——因为 `cancelling` 的三个属性（不可被认领、终态只能由 worker 写、不在 reaper 候选集）对没有 worker 的 run 全是死路。
+**The `cancelling` convention (tightened by #277)**: "**has been executed (picked up by a worker), now waiting for the worker to report a terminal state**". A never-executed run (`queued`) that is stopped **does not enter `cancelling`**; instead portal converges it to terminal directly (§4.5)——because `cancelling`'s three properties (cannot be claimed, terminal can only be written by a worker, not in the reaper candidate set) are all dead ends for a run with no worker.
 
-**非法转换 → `409 invalid_transition`**（details 附 `{from, to}`）：`running/queued → queued`（回退）；`queued → cancelling`（未开始不得进「等 worker 报终态」态，#277）；`cancelling → running`（停止后不得回 running；**例外：该情形返回幂等 ack，不归 `invalid_transition`，见下**）。**终态 run 的任何写（非终态/终态）统一走 `409 run_terminal`，不归 `invalid_transition`**（见下「重复终态」）。
+**Illegal transition → `409 invalid_transition`** (details carries `{from, to}`): `running/queued → queued` (regression); `queued → cancelling` (not-started must not enter the "waiting for worker to report terminal" state, #277); `cancelling → running` (must not return to running after stopping; **exception: this case returns an idempotent ack and is not classified as `invalid_transition`, see below**). **Any write to a terminal run (non-terminal/terminal) uniformly goes to `409 run_terminal`, not `invalid_transition`** (see "duplicate terminal" below).
 
-**停止期间的 `running` 写入（issue #220）**：用户 `POST /sessions/:id/stop` 先把 `runs.status` 置 `cancelling`，而停止信号抵达 worker 有延迟；引擎那次**正常**的 `markRunState('running')` 落盘不得被拒（否则会被引擎渲染成 `reason=persistence_failed` 的落盘失败，掩盖真正的取消）。口径：
+**`running` writes during stopping (issue #220)**: a user's `POST /sessions/:id/stop` first sets `runs.status` to `cancelling`, and there is a delay before the stop signal reaches the worker; that **normal** `markRunState('running')` persistence from the engine must not be rejected (otherwise it would be rendered by the engine as a persistence failure with `reason=persistence_failed`, masking the real cancellation). The convention:
 
-- `cancelling` + `{state:"running"}` → `200 {"state": "cancelling", "idempotent": true}`（**不伪造成 `running`**）；
-- **`runs.status` 保持 `cancelling`**（§9.6/A2：停止后不回 running；`started_at` 不再前移），`run_queue` 行零改动、不合成 `run_events`——该分支**不改任何仓库状态**；
-- **不校验 `X-Claim-Token`**：本分支**零写入**，没有需要 fence 的写（旧 agentd 重放只会得到同一个 ack）；反而若断言租约，就把一个无副作用的 ack 绑上了与它无关的租约竞态——停止/收敛路径会在**任意时刻**清空 `run_queue.claim_token`（#220 取证：停止后 0ms 租约仍在，终态收敛之后才为 NULL），写入稍晚一步就只是把 `409 invalid_transition` 换成 `409 lease_lost`；
-- 终态之后的 `{state:"running"}` 写入语义**不变**（仍 `409 run_terminal`）；`queued` + `{state:"running"}` 仍走 CAS（租约失效 → `409 lease_lost`）。
+- `cancelling` + `{state:"running"}` → `200 {"state": "cancelling", "idempotent": true}` (**does not fake it into `running`**);
+- **`runs.status` stays `cancelling`** (§9.6/A2: no return to running after stopping; `started_at` does not advance further), the `run_queue` row is unchanged and no `run_events` are synthesized——this branch **changes no repository state**;
+- **does not check `X-Claim-Token`**: this branch has **zero writes**, there is no write that needs fencing (an old agentd replay only gets the same ack); on the contrary, if the lease were asserted, it would bind a side-effect-free ack to a lease race unrelated to it——the stop/convergence path clears `run_queue.claim_token` at **any moment** (#220 forensics: 0ms after stopping the lease is still there, only after terminal convergence does it become NULL), a write one step later would merely turn `409 invalid_transition` into `409 lease_lost`;
+- the `{state:"running"}` write semantics after terminal are **unchanged** (still `409 run_terminal`); `queued` + `{state:"running"}` still goes through CAS (lease invalid → `409 lease_lost`).
 
-**非终态（markRunState）**——请求：
+**Non-terminal (markRunState)**——request:
 
 ```json
 { "state": "running" }
 ```
 
-响应 `200`。幂等：重复 `{state:"running"}` 在 `queued`/`running` 下均为 `200`（覆盖写/无变化）；`cancelling` 下的 `{state:"running"}` 见上「停止期间的 `running` 写入」（`200` ack，状态不回退）。
+Response `200`. Idempotent: a repeated `{state:"running"}` under `queued`/`running` is `200` in both cases (overwrite-write/no change); the `{state:"running"}` under `cancelling` is described by "running writes during stopping" above (`200` ack, state does not regress).
 
-**终态收敛**——请求：
+**Terminal convergence**——request:
 
 ```json
 {
@@ -5901,34 +5901,34 @@ After an out-of-band rename on the LiteLLM side (an admin changes `model_name` i
   "termination": { "reason": "end_turn" },
   "usage": { "input_tokens": 15230, "output_tokens": 2104 },
   "rounds": 3,
-  "final_text": "已完成：登录按钮已改为品牌色……",
+  "final_text": "Done: the login button was changed to the brand color……",
   "error": null
 }
 ```
 
-| 字段 | 说明 |
+| Field | Description |
 |---|---|
-| `state` | `finished` \| `failed`（终态值） |
-| `termination` | 引擎 `runToolLoop` 返回值透传，对象 `{reason, detail?}`，`reason` 取值集合见 §4.1 |
-| `usage` | 整 run 用量汇总；portal 同事务写 `runs.usage` + `usage_ledger`（`source='erix'`，一 run 一条，`UNIQUE(run_id, source)`）——见 §9.9 |
-| `rounds` / `final_text` | 轮数与 assistant 最终文本；portal 同事务回写 `messages` assistant 行 |
-| `error` | 失败时 `{code, message, retryable}`（run 级错误码见 §6.4）；成功为 `null` |
-| `title`（**#322 起摄入退役**） | 旧容器（v0.1.18 及以前）随终态仍会带一个真标题 ⇒ U2 **照旧接受不报错**（非字符串仍 400 `validation_failed`，那是 #88 以来的既有契约，不是新增码），但**值不再进任何生成链**：不截断入库、不当降级链第一级、不参与终态幂等比对。v0.1.19 起的 worker **恒发空串**。标题改由 portal 在 run 终态后自己生成（§4.5a）。 |
+| `state` | `finished` \| `failed` (terminal values) |
+| `termination` | pass-through of the engine `runToolLoop` return value, an object `{reason, detail?}`; the `reason` value set is in §4.1 |
+| `usage` | the whole-run usage summary; portal writes `runs.usage` + `usage_ledger` in the same transaction (`source='erix'`, one row per run, `UNIQUE(run_id, source)`)——see §9.9 |
+| `rounds` / `final_text` | the round count and the assistant's final text; portal writes back the `messages` assistant row in the same transaction |
+| `error` | on failure `{code, message, retryable}` (run-level error codes in §6.4); on success `null` |
+| `title` (**ingestion retired since #322**) | an old container (v0.1.18 and earlier) still sends a real title with the terminal state ⇒ U2 **still accepts it without error** (a non-string is still 400 `validation_failed`, that is the existing contract since #88, not a new code), but **the value no longer enters any generation chain**: not truncated into storage, not the first level of the fallback chain, not part of the terminal idempotency comparison. Workers from v0.1.19 onward **always send an empty string**. The title is now generated by portal itself after the run reaches terminal (§4.5a). |
 
-响应 `200`（portal 终态事务：runs 置终态 + `run_queue → done/cancelled` + messages 回写 + usage_ledger，runner §6.1）。
+Response `200` (portal terminal transaction: runs set to terminal + `run_queue → done/cancelled` + messages write-back + usage_ledger, runner §6.1).
 
-**重复终态语义（同载荷 vs 不同载荷）**：portal 以 `(termination, usage, rounds, final_text, error)` 的**规范化 JSON 哈希**判定是否同载荷。
+**Duplicate terminal semantics (same payload vs different payload)**: portal decides whether the payload is the same by the **canonicalized JSON hash** of `(termination, usage, rounds, final_text, error)`.
 
-| 情形 | 响应 | 语义 |
+| Case | Response | Semantics |
 |---|---|---|
-| 首次终态（`running`/`cancelling` → 终态） | `200` | 落库、不可再变 |
-| 重复提交，**同载荷** | `200`（返回首次存储结果，可带 `"idempotent": true`） | 幂等命中，无变化 |
-| 重复提交，**不同载荷** | `409 run_terminal`（details 附首次存储结果） | 终态不可变，新载荷**被拒、不落库** |
-| 非终态写（`{state:"running"}`）落在终态 run | `409 run_terminal` | 终态不可回退 |
+| first terminal (`running`/`cancelling` → terminal) | `200` | persisted, cannot change again |
+| resubmit, **same payload** | `200` (returns the first stored result, may carry `"idempotent": true`) | idempotency hit, no change |
+| resubmit, **different payload** | `409 run_terminal` (details carries the first stored result) | terminal is immutable, the new payload is **rejected, not persisted** |
+| a non-terminal write (`{state:"running"}`) landing on a terminal run | `409 run_terminal` | terminal cannot regress |
 
-> **顺序约束（runner §7.4/§7.6）**：终态收敛**必须在该 run 全部事件批被 `200` 确认后才发送**；portal 在终态事务内**合成** `run_end` 事件（worker 不再经 U3 发 `run_end`，runner §7.6），payload 带 `attempt`。终态 barrier：此后 U3/U5/U8/U10 及 state 写一律 `409 run_terminal`（读端点 U6/U7/U9/U11 不受限；runner-integration §7.6 同口径）。
+> **Ordering constraint (runner §7.4/§7.6)**: terminal convergence **must be sent only after all event batches for that run have been acknowledged with `200`**; portal **synthesizes** the `run_end` event inside the terminal transaction (the worker no longer sends `run_end` via U3, runner §7.6), the payload carries `attempt`. Terminal barrier: afterward U3/U5/U8/U10 and state writes are all `409 run_terminal` (read endpoints U6/U7/U9/U11 are unrestricted; runner-integration §7.6 uses the same convention).
 
-错误：`400 validation_failed`（终态载荷缺 `termination`/`usage`/`rounds` 等）；`401 token_invalid / token_revoked`；`403 run_ownership_mismatch`；`404 run_not_found`；`409 lease_lost`；`409 invalid_transition`（非法状态转换；`cancelling → running` 除外，见上）；`409 run_terminal`（终态 run 的写/不同载荷重复终态）；`429 rate_limited`；5xx 无限退避重试（§9.13）。
+Errors: `400 validation_failed` (the terminal payload is missing `termination`/`usage`/`rounds` etc.); `401 token_invalid / token_revoked`; `403 run_ownership_mismatch`; `404 run_not_found`; `409 lease_lost`; `409 invalid_transition` (illegal state transition; `cancelling → running` excepted, see above); `409 run_terminal` (a write to a terminal run / a different-payload duplicate terminal); `429 rate_limited`; 5xx unbounded backoff retry (§9.13).
 
 ### 9.7 transcript rounds（U5/U6/U7）
 
