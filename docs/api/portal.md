@@ -2027,24 +2027,24 @@ the host does not copy a second measuring stick, #95 red line). Why the hang-bac
 `:msg:<n>:1..k` = one row per `tool_result`, and the carrier row's `messages` is empty), while the upstream pairing **only scans this record's own `messages`**
 ⇒ not hanging them back is exactly the `resultPreview` **0/98** observed on a real deployment (§8.62).
 
-**配不上不伪造**：`tool_use_id` 在本 range 内查不到结果（结果行在折叠范围之外 / 只有 `tool_use` 没有 `id`）
-⇒ 上游**连 `resultPreview` 这个键都不写**（不是空串、不是 `null`）；前端据此「归一后为空就一行不画」。
-同一条记录内已结清的调用**就近取本记录那份**结果，不被别处的同 `tool_use_id` 改写（崩溃恢复后
-`:round:<n>` 与 `:round:<n>:resume` 双载体是真形状，§8.38 末）。**取行范围不因配对而放宽**：
-WHERE 仍是 `round BETWEEN from AND to`，范围外的结果行不会被搬进原文。
+**No pairing, no fabrication**: when `tool_use_id` finds no result inside this range (the result row sits outside the folded range / there is a `tool_use` but no `id`)
+⇒ upstream **does not even write the `resultPreview` key** (not an empty string, not `null`); the frontend relies on that and "draws not a single line once normalization yields empty".
+A call already settled inside the same record **takes this record's own copy** of the result, and is not rewritten by some other same `tool_use_id` (after crash recovery
+`:round:<n>` and `:round:<n>:resume` dual carriers are a real shape, end of §8.38). **The row-fetch range is not widened because of pairing**:
+the WHERE is still `round BETWEEN from AND to`; result rows outside the range are never moved into the original text.
 
-**同一个 `tool_use_id` 在 range 内有多份结果 ⇒ 先按调用身份键（`erix.toolCallKey`）精确配，键缺席才取「就近」**；
-既不取最后一条也不取第一条（PR #541 第三方审计 MED + issue #562，§8.132）。`tool_use_id` 是 **provider 给的 id**，上游明写它**不保证在一个 run 内唯一**
-（`erix-agent/src/tool-fact.js:209-210`：「**跳轮不在这里继承**：provider id 不保证 run 内唯一（issue #284）」），
-所以「round A 用 `x` 得 A、round B 用 `x` 得 B」是合法形状。配对尺（**先看调用身份，身份缺席才看位置**，#562）：
+**One `tool_use_id` having multiple results inside the range ⇒ pair first by the call identity key (`erix.toolCallKey`) exactly, and only fall back to "nearest" when that key is absent**;
+neither the last one nor the first one (PR #541 third-party audit MED + issue #562, §8.132). `tool_use_id` is **an id handed out by the provider**, and upstream states plainly that it **is not guaranteed to be unique within one run**
+(`erix-agent/src/tool-fact.js:209-210`: "**cross-round inheritance is not picked up here**: a provider id is not guaranteed to be unique within a run (issue #284)"),
+so "round A uses `x` and gets A, round B uses `x` and gets B" is a legal shape. The pairing rule (**call identity first, position only when the identity is absent**, #562):
 
-1. **键精确配**：调用块带非空 `erix.toolCallKey`（引擎的耐久身份键，`tool-fact.js:269` `ensureToolCallKeyOnBlock`）
-   ⇒ 只认同 `tool_use_id` 下**该键相等**、且**尚未被别的调用消费**的那条结果（结果块只在「中断重放」那条路上
-   才带这个键：`erix-llm-kit/src/loop/orchestrator.js:5511`、`:5539`；普通执行路径的结果块上**没有**）；
-2. 键缺席 / 键没配上 ⇒ 取该 `tool_use` **之后最近**的一条**未被消费**的同 id 结果（正常形状：结果行紧贴自己的调用行）；
-3. 之后一条都没有 ⇒ 回退取**之前最近**的一条未被消费的（resume 复放：`:round:<n>:resume` 行重发旧调用，结果落在前面）；
-4. 同 id 的结果已全部被别的调用消费 ⇒ 仍按就近复用那一条（复放行只有那一份结果可挂，不挂就退化成缺键）；
-5. 一条都没有 ⇒ 回到上面的「缺键不伪造」。
+1. **Exact key pairing**: the call block carries a non-empty `erix.toolCallKey` (the engine's durable identity key, `tool-fact.js:269` `ensureToolCallKeyOnBlock`)
+   ⇒ it accepts only the result under that same `tool_use_id` whose **key is equal** and that is **not yet consumed by another call** (a result block carries this key only on the interrupted-replay
+   path: `erix-llm-kit/src/loop/orchestrator.js:5511`, `:5539`; on the ordinary execution path the result block has **none**);
+2. key absent / the key paired with nothing ⇒ take the **nearest** **unconsumed** same-id result **after** that `tool_use` (normal shape: the result row sits right behind its own call row);
+3. not a single one after it ⇒ fall back to the **nearest unconsumed one before** it (resume replay: the `:round:<n>:resume` row re-sends the old calls, so the results land earlier);
+4. every same-id result has already been consumed by other calls ⇒ still reuse that one nearest row (a replay row has only that single result to hang; not hanging it degrades into a missing key);
+5. not one at all ⇒ back to the "no pairing, no fabrication" rule above.
 
 **每个结果块最多被一个调用消费**（按块引用记）：同 id 的两条调用各自拿自己那份「返回了什么」，不共用同一条结果。
 
