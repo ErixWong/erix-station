@@ -445,29 +445,29 @@ docker exec -i $DB_NAME psql -U station -d station_test -v ON_ERROR_STOP=1 \
 
 Verdict: exit code 0 under `ON_ERROR_STOP=1`, and no `ERROR`. This is the reproducible form, on a temporary stack, of D3 ("`psql -f schema.sql` is executable on an empty DB").
 
-#### 2.2.3 伪造 FDE 容器（whoami 假容器 + 手动写 port_allocations）
+#### 2.2.3 Fake FDE container (whoami dummy container + hand-written port_allocations)
 
-> 集成测试不真跑 FDE 镜像（那属于 e2e/真机）。用 `traefik/whoami -port <p>` 假容器充当「dev server」，再**手动向临时 DB 写 `fde_networks` / `port_allocations` / `route_outbox` 行**，供 reconciler 发布路由、供 forwardAuth/隔离测试命中。`traefik/whoami` 支持 `-port` 指定监听端口（本机已实测 `--help`），可直接在 4000 监听以对齐 grammar 端口。
+> Integration tests don't actually run the FDE image (that belongs to e2e/real-machine). Use a `traefik/whoami -port <p>` dummy container to stand in as the "dev server", then **hand-write `fde_networks` / `port_allocations` / `route_outbox` rows into the temporary DB**, so the reconciler can publish routes and the forwardAuth/isolation tests can hit them. `traefik/whoami` supports `-port` to set the listening port (measured on this machine via `--help`), and can listen directly on 4000 to align with the grammar port.
 >
-> **本节起两条 `/29` + 两个 whoami（`-a`/`-b`）**：既服务 N1–N3/N6（单 FDE），也服务 P2 的 N4（FDE A → FDE B 跨 bridge 拒）。下面所有变量在 §3.1 复用。
+> **This section starts two `/29` + two whoami (`-a`/`-b`)**: they serve both N1–N3/N6 (single FDE) and P2's N4 (FDE A → FDE B cross-bridge reject). All the variables below are reused in §3.1.
 
 ```bash
-# 镜像 pin：先 pull 再记 resolved digest（供 §3.1 网络连通/DNS 断言使用）
+# Image pin: pull first, then record the resolved digest (for §3.1 network-connectivity/DNS assertions)
 CURL_IMAGE="curlimages/curl:8.9.1"
 ALPINE_IMAGE="alpine:3.20"
 docker pull $CURL_IMAGE $ALPINE_IMAGE
 
-# 两条 /29（默认池样例，前缀 10.200.x.0/29）
+# Two /29s (sample of the default pool, prefix 10.200.x.0/29)
 FA_NET="fde-testfake-a"; FA_SUBNET="10.200.9.0/29";  FA_GW="10.200.9.1";  FA_IP="10.200.9.2"
 FB_NET="fde-testfake-b"; FB_SUBNET="10.200.10.0/29"; FB_GW="10.200.10.1"; FB_IP="10.200.10.2"
 
 docker network create --subnet $FA_SUBNET $FA_NET
 docker network create --subnet $FB_SUBNET $FB_NET
-# 起假 dev server：各自 .2，监听 4000（whoami 回显请求头，便于断言注入/未注入）
+# Start the fake dev servers: each at .2, listening on 4000 (whoami echoes the request headers, handy for asserting injected/not-injected)
 docker run -d --rm --name ${FA_NET}-svc --network $FA_NET --ip $FA_IP traefik/whoami -port 4000
 docker run -d --rm --name ${FB_NET}-svc --network $FB_NET --ip $FB_IP traefik/whoami -port 4000
 
-# 手动写 DB 行（复现「路由表里没有 = 不可达」的反向断言用）——经临时 DB 执行：
+# Hand-write DB rows (for reproducing the reverse assertion "not in the route table = unreachable") — executed via the temporary DB:
 docker exec -i $DB_NAME psql -U station -d station_test -v ON_ERROR_STOP=1 <<'SQL'
 INSERT INTO users (id, login, fde_name) VALUES
   ('00000000-0000-0000-0000-0000000000a1', 'alice', 'alice'),
@@ -480,7 +480,7 @@ INSERT INTO projects (id, user_id, name, repo_url, root_path, slot) VALUES
 INSERT INTO fde_networks (fde_id, network_name, subnet, prefix_len, gateway, pool, state) VALUES
   ('00000000-0000-0000-0000-0000000000a1', 'fde-testfake-a', '10.200.9.0/29',  29, '10.200.9.1',  'default', 'allocated'),
   ('00000000-0000-0000-0000-0000000000a2', 'fde-testfake-b', '10.200.10.0/29', 29, '10.200.10.1', 'default', 'allocated');
--- ⚠ 迁移 0019（#246）之后：**未释放**的 port_allocations 行端口必须落在全局号池 22000–29999 内，且**跨 FDE 不得重复**（`port_allocations_live_global_port_key`），否则当场 23514/23505；只有 `state='released'` 的行才允许保留 4000 段历史号码。
+-- ⚠ After migration 0019 (#246): ports of **non-released** port_allocations rows must fall within the global pool 22000–29999 and **must not repeat across FDEs** (`port_allocations_live_global_port_key`), otherwise 23514/23505 on the spot; only rows with `state='released'` may keep historical numbers in the 4000 range.
 INSERT INTO port_allocations (id, fde_id, scope, project_id, run_id, port, role, hostname, url, exposure, state) VALUES
   ('00000000-0000-0000-0000-0000000000b1', '00000000-0000-0000-0000-0000000000a1',
    'project', '00000000-0000-0000-0000-0000000000c1', NULL,
@@ -491,9 +491,9 @@ INSERT INTO port_allocations (id, fde_id, scope, project_id, run_id, port, role,
 SQL
 ```
 
-> 注：上面的最小 seed 满足 `users`/`projects`/`fde_networks`/`port_allocations` 的外键与 CHECK（schema.sql §2/§4/§9），`fde_networks` 的 `pool='default' ∧ prefix_len=29 ∧ subnet << 10.200.0.0/16` 与 `gateway = host(subnet)+1` 两条 CHECK 均成立；两条 `port_allocations` 的活跃 `hostname` 全局唯一（`port_allocations_live_hostname_key`）不冲突。**路由发布的触发**另需 `route_outbox` + `route_revisions` 行（见 §3.5，本文不在此重复），本节 seed 只证明「假容器 + 手动写 port_allocations」这条隔离/认证测试的前置路径。
+> Note: the minimal seed above satisfies the foreign keys and CHECKs of `users`/`projects`/`fde_networks`/`port_allocations` (schema.sql §2/§4/§9); the two `fde_networks` CHECKs `pool='default' ∧ prefix_len=29 ∧ subnet << 10.200.0.0/16` and `gateway = host(subnet)+1` both hold, and the active `hostname`s of the two `port_allocations` are globally unique (`port_allocations_live_hostname_key`) without conflict. **Triggering route publishing** additionally needs `route_outbox` + `route_revisions` rows (see §3.5; not repeated here), and this section's seed only proves the prerequisite path of the "dummy container + hand-written port_allocations" isolation/auth test.
 
-判定：假容器从宿主可达（`docker run --rm --network host $CURL_IMAGE -s http://$FA_IP:4000` 与 `... http://$FB_IP:4000` 均返回 whoami 回显），且 reconciler 能用这些行生成/删除对应 Traefik 路由（§3.5）。
+Verdict: the dummy containers are reachable from the host (`docker run --rm --network host $CURL_IMAGE -s http://$FA_IP:4000` and `... http://$FB_IP:4000` both return the whoami echo), and the reconciler can use these rows to create/delete the corresponding Traefik routes (§3.5).
 
 #### 2.2.4 测试数据清理约定（硬规则）
 
