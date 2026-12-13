@@ -181,88 +181,88 @@ compare the committer identity ( `fde_git_accounts` holds every FDE's git accoun
 count generations along the `causal_id` chain, and past N generations cut it directly and record an entry. **This is the only mechanism that can catch a "loop you did not think of"** ——
 because the ones you cannot think of are exactly the ones that will happen.
 
-## 8. 可见性不是锦上添花，是判据的一部分
+## 8. Visibility is not a nice-to-have, it is part of the criteria
 
-**站内最高频的死法就是「静默不触发」，三种形态**：
+**the most frequent way in-house dies is "silent non-trigger", in three forms**:
 
-| 形态 | 实例 |
+| form | instance |
 |---|---|
-| 库里存着，读不出来 | #371-A（写侧不过白名单，读侧白名单把它丢了） |
-| 配了，没人读 | #331（`ERIX_SESSION_AUTO_TITLE` 下发但 runner 零读取 = 死光纤） |
-| **判据落在错误的观测面上** | §8.87：我两次把「0 条 `compaction` 事件」当成「TTL 层没工作」，而 TTL 层**根本不发那个事件**；真相在 `compactionStats` 里（75 次触发、省 31.4 万 token） |
+| stored in the database but unreadable | #371-A (the write side does not pass the whitelist, the read-side whitelist drops it) |
+| configured, but nobody reads it | #331 (`ERIX_SESSION_AUTO_TITLE` is delivered but runner reads it zero times = a dead fiber) |
+| **the criteria land on the wrong observation surface** | §8.87: twice I mistook "0 `compaction` events" for "the TTL layer not working", while the TTL layer **does not emit that event at all**; the truth was in `compactionStats` (75 triggers, saved 314K tokens) |
 
-第三种最危险，因为它**看起来有数据**。那次错误的代价不是返工，是**差点建议撤掉一个正在省 31 万 token 的配置**。
+The third is the most dangerous, because it **looks like it has data**. The cost of that mistake was not rework, it was **almost recommending to remove a configuration that was saving 310K tokens**.
 
-⇒ **每个规则必须能回答四问**：上次何时被评估 / 谓词真了还是假了 / 命中后动作结果如何 / 花了多少。
-**这四个答案不是 dashboard 的需求，是「这条规则存在」的前提。**
+⇒ **every rule must be able to answer four questions**: when was it last evaluated / did the predicate turn true or false / what did the action do after a hit / how much did it cost.
+**These four answers are not a dashboard requirement, they are the precondition of "this rule existing".**
 
-> **撤一个东西之前，先证明它在自己的落点上确实没工作。**
-> **「引擎有这个层」≠「它在事件面可见」。每个事实都有自己的出口，猜出口就会得出反向结论。**
+> **Before removing a thing, first prove that it really is not working at its own landing point.**
+> **"The engine has this layer" ≠ "it is visible on the event surface". Every fact has its own exit; guessing the exit yields a reversed conclusion.**
 
-## 9. 幂等：键落在状态上，不落在载荷上
+## 9. Idempotence: the key lands on the state, not on the payload
 
-- **幂等键 = `(source, object_key, state)`**，**不是载荷哈希**。
-- 语义源的输出**会抖**：同一个事实，两次搜索会给你不同措辞、不同证据条数、不同置信度。
-  按载荷哈希判变化 ⇒ 每次都算新事件 ⇒ 那位名人被悼念一百次。
+- **the idempotence key = `(source, object_key, state)`**, **not a payload hash**.
+- the output of a semantic source **jitters**: for the same fact, two searches give you different wording, different evidence counts, different confidence.
+  judging change by payload hash ⇒ every time counts as a new event ⇒ that celebrity gets mourned a hundred times.
 
-> **`state` 当幂等键，`payload/evidence` 只当审计留痕。**
+> **`state` is the idempotence key; `payload/evidence` are only an audit trail.**
 
-⚠ **`object_key` 的粒度决定幂等语义**，选错就是漏发或重发：
+⚠ **the granularity of `object_key` decides the idempotence semantics**; getting it wrong means a missed send or a duplicate send:
 
-| 想通知的事 | 错的 `object_key` | 后果 | 对的 |
+| what you want to notify | the wrong `object_key` | consequence | the right one |
 |---|---|---|---|
-| 会话完成 | `session:<id>` | 同会话第二次 run 完成 ⇒ 键相同 ⇒ **第二封信被吞** | `run:<id>` |
-| 仓库有新提交 | `repo:owner/name` | 新旧 sha 状态相同 ⇒ 新提交不算新事件 | `repo@<sha>` |
+| a session completes | `session:<id>` | the second run of the same session completes ⇒ same key ⇒ **the second letter is swallowed** | `run:<id>` |
+| a repo has a new commit | `repo:owner/name` | old and new sha have the same state ⇒ a new commit does not count as a new event | `repo@<sha>` |
 
-⇒ 口径：**取「一次性的那个对象」，不是「持久的那个容器」。** 详见 [07](04-scenarios.md) §8.B。
+⇒ the rule: **take "the one-shot object", not "the persistent container".** See [07](04-scenarios.md) §8.B.
 
-- 站内现成件照抄：`client_event_id` + `ON CONFLICT DO NOTHING`（#277/#288/#292 那族），
-  以及 `executeWithIdempotency` 那条被测试抓出来的教训：**台账里存的必须是响应体形状，不是业务结果**。
+- copy in-house's ready-made pieces: `client_event_id` + `ON CONFLICT DO NOTHING` (the #277/#288/#292 family),
+  and the lesson `executeWithIdempotency` got surfaced by tests: **what is stored in the ledger must be the response-body shape, not the business result**.
 
-## 10. 背压与退避
+## 10. Backpressure and backoff
 
-**事件比执行快。** station 是容器级 `capacity=2` + **每会话单活跃 run**，而外部事件不会因为你忙就少来。
+**events are faster than execution.** station is container-level `capacity=2` + **one active run per session**, and external events do not come less just because you are busy.
 
-- **源侧退避**：没变化就拉长间隔。这是源的固有策略，不是配置。
-- **总线侧背压**：队列深了就不拉（机械源）/ 不派探测（语义源）。
-- **规则侧丢弃陈旧**：「这个 sha 已经落后 5 个了，别投了，只投最新的」——
-  **事件的可变性决定它该不该丢**。
-- **覆盖（supersede）**：新 push 来了而旧 audit 还在跑 ⇒ 正确动作**既不是取消也不是排队，是转向**。
-  站内 `steer` 原语（`onRound` 里 abort，本轮跑完再停、把新信息接进上下文）正好是这件事 **【实测】**。
+- **source-side backoff**: no change → lengthen the interval. This is the source's inherent policy, not configuration.
+- **bus-side backpressure**: queue too deep → do not pull (mechanical source) / do not dispatch a probe (semantic source).
+- **rule-side discard of stale**: "this sha is already 5 behind, stop feeding it, feed only the latest" ——
+  **an event's mutability decides whether it should be dropped**.
+- **supersede**: a new push arrives while the old audit is still running ⇒ the correct action is **neither cancel nor queue, but steer**.
+  in-house the `steer` primitive (abort inside `onRound`, finish this round then stop, fold the new information into the context) is exactly this **[measured]**.
 
-## 11. 明确不做
+## 11. Explicitly not doing
 
-| 不做 | 理由 |
+| not doing | reason |
 |---|---|
-| **消息中间件 / 内存总线** | 站内总线已经是 DB（`run_events` / `queued_inputs` / 轮询表）。再引入一个 = 第二个真相源，违反「DB 是状态真相」，并把「重启后谁恢复」这个已解决的问题重新打开 |
-| **可视化编排器 / 表达式 / DAG** | 见 §6.1 与 [01](01-decision-and-feasibility.md) §5：那是变成 n8n 的唯一路径 |
-| **公网 webhook 入口（第一版）** | 现网用户面仍是明文 HTTP；投递入口是拓扑级的事，不是写个 handler 的事。先轮询 + 容器侧探测，零暴露 |
-| **语义源（简化版）** | 语义源 = 一个 run = 需要 jail + 钱 + 账本，简化版三件都没有 ⇒ 而「能机械判的绝不允许调用模型」自动成立 |
+| **message middleware / in-memory bus** | in-house's bus is already the DB (`run_events` / `queued_inputs` / polling tables). Introducing another one = a second source of truth, violating "the DB is the source of truth for state", and reopening the solved question of "who recovers after a restart" |
+| **visual orchestrator / expressions / DAG** | see §6.1 and [01](01-decision-and-feasibility.md) §5: that is the only path to becoming n8n |
+| **public webhook ingress (first version)** | the live user surface is still plain HTTP; the delivery ingress is a topology-level matter, not a matter of writing a handler. Poll first + container-side probing, zero exposure |
+| **semantic source (the simplified edition)** | a semantic source = a run = needs jail + money + a ledger, and the simplified edition has none of the three ⇒ and "whatever can be judged mechanically is never allowed to call the model" holds automatically |
 
 
 ---
 
-**第 2 部分 · 判决：什么算「干完了」**
+**Part 2 · The verdict: what counts as "done"**
 
 ---
 
-> 状态：可研（2026-11-07）。
-> **这是本目录最重要的一篇。** 前两篇（[01](01-decision-and-feasibility.md) / [02](02-event-model-and-verdict.md)）都是管道，管道可以换；
-> 这一篇是产品本体。
+> Status: feasibility study (2026-11-07).
+> **this is the most important piece in this directory.** The first two ([01](01-decision-and-feasibility.md) / [02](02-event-model-and-verdict.md)) are plumbing, and plumbing can be swapped;
+> this piece is the product itself.
 
 ---
 
-## 12. 为什么重心是判决，不是消息流转
+## 12. Why the centre of gravity is the verdict, not message flow
 
-上一轮分析里我把「总线」当主体，那是错的。三条理由：
+In the last round of analysis I took the "bus" as the subject; that was wrong. Three reasons:
 
-1. **总线是便宜的、可替换的。** 一张表 + 一个 tick + 几个适配器，谁都能写。它不是护城河。
-2. **判决是昂贵的、不可替换的。** 站内为它付了八轮学费（见 §15、§16），那些学费换来的是
-   「什么样的验收是假的」这一套判断力，而**这套判断力无法从任何框架里买到**。
-3. **员工平台的瓶颈是验收带宽，不是员工数量。** 见 §17。
+1. **the bus is cheap and replaceable.** One table + one tick + a few adapters, anyone can write it. It is not a moat.
+2. **the verdict is expensive and irreplaceable.** in-house paid eight rounds of tuition for it (see §15, §16), and what that tuition bought is
+   the judgement of "what kind of acceptance is fake", and **this judgement cannot be bought from any framework**.
+3. **the bottleneck of an employee platform is acceptance bandwidth, not the number of employees.** See §17.
 
-> **没有汇报线的 agent 是工具，有汇报线才是员工。**
-> 工具自己说完成；员工被外部判完成。
+> **an agent without a reporting line is a tool; only with a reporting line is it an employee.**
+> a tool says it is done by itself; an employee is judged done by the outside.
 
 ## 13. 判决必须是封闭枚举
 
