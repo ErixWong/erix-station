@@ -21,6 +21,7 @@
 // 尾类而不写内联 style（本站没有 pi-web 的 CSS 变量层，只有 `style.css` 的 `--color-brand`）。
 
 import { RUN_TERMINATION_SYSERR_REASONS } from './terminationReasons';
+import { hasOwnKey } from './ownValue';
 
 /** 名册 `state` 的封闭 7 值（引擎 `roster.js#ROSTER_STATES`，portal 读侧同源）。 */
 export const DELEGATE_ROSTER_STATES = [
@@ -251,7 +252,11 @@ function delegateResultFromPrefix(text: string): DelegateResult | null {
 export function parseDelegateResult(raw: unknown): DelegateResult | null {
   try {
     const direct = asRecord(raw);
-    if (direct) return DELEGATE_KEYS.some((key) => key in direct) ? delegateResultFromObject(direct) : null;
+    // 「这个对象到底是不是 delegate 的结果」是**成员判定** ⇒ `hasOwnKey`（见 `lib/ownValue.ts#hasOwnKey`）。
+    // 旧写法 `key in direct` 走**原型链**，而 `asRecord` 接受任意非数组对象 ⇒ 只在**原型上**带
+    // `runId` / `state` 的对象（原型式 DTO、类实例、`Object.create(shape)`）会被误判成 delegate 结果，
+    // 而且 `delegateResultFromObject` 取的是 `obj.runId` —— 继承值会被当成**本次调用**的结果端上屏。
+    if (direct) return DELEGATE_KEYS.some((key) => hasOwnKey(direct, key)) ? delegateResultFromObject(direct) : null;
     if (typeof raw !== 'string' || raw === '') return null;
 
     const candidates = [raw];

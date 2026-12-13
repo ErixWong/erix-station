@@ -1,84 +1,86 @@
-# 09 · 可观测性：怎么回答「执行了没有、结果如何」
+# 09 · Observability: how to answer "did it run, and what was the result"
 
-> 状态：可研（2026-11-15）。上游 [05](05-first-macros.md) 第一版宏、[07](07-surfaces-and-panel.md) 三个面、
-> [08](08-watch-and-review.md) 判决契约。
-> 本文只回答一件事：**每次触发有没有发生、结果是什么、为什么没发生 —— 在哪里看。**
-> 结论标注沿用【实测】/【推断】/【未验】。
+> **Language:** English · [简体中文](09-observability.zh.md)
+
+> Status: feasibility study, 2026-11-15. Upstream: [05](05-first-macros.md) the first version's macros, [07](07-surfaces-and-panel.md) the three surfaces,
+> [08](08-watch-and-review.md) the verdict contract.
+> This document answers exactly one thing: **did each firing actually happen, what was the result, and why did it not happen —— where do you look.**
+> The conclusion markers follow 【实测】 = [measured] / 【推断】 = [inference] / 【未验】 = [unverified].
 
 ---
 
-## 0. 为什么这块要先落地
+## 0. Why this has to land first
 
-前面所有机制（事件、判据、回灌、审查读**活目录**）都建立在「能看见发生了什么」之上。（v0.1.x 这一格写的是 worktree：#690 擕掉快照/冻结副本后审查直接读原会话的活目录 ⇒ [08](08-watch-and-review.md) §5.1）
-**没有可观测性，整套东西不可验证** —— 站内反复出现的「配置了但没有消费者」正是这一格的缺失
-（#331 死光纤、#371 事件承接面）【实测：既有事故】。
+Every mechanism above (events, criteria, feed-back, the review reading the **live directory**) rests on being able to see what happened. (In v0.1.x this cell reads worktree: after #690 dropped the snapshot / frozen copy, the review reads the original session's live directory directly ⇒ [08](08-watch-and-review.md) §5.1)
+**Without observability the whole thing cannot be verified** —— the "configured but there is no consumer" pattern that keeps recurring on this station is exactly this cell being missing
+(#331 the dead fibre link, #371 the event hand-off surface) **【实测：既有事故】[measured: incidents that already happened here]**.
 
-## 1. 「执行了没有」是三个不同的问题
+## 1. "Did it run?" is three different questions
 
-这是最容易做错的一格。混成一个状态，就再也查不清。
+This is the cell most easily got wrong. Merge them into one status and it can never be untangled again.
 
-| # | 问题 | 看哪 | 数据 |
+| # | Question | Where to look | Data |
 |---|---|---|---|
-| ① | **平台有没有看过？** | 订阅卡片的**评估水位线** | `macro_assignments.last_evaluated_at` |
-| ② | **看过了，命中了吗？** | 流水列表（命中才有行） | `macro_runs` 是否存在 |
-| ③ | **命中了，做成了吗？** | 流水那一行的状态 + 判决 | `status` / `verdict` / `reason` |
+| ① | **Did the platform even look?** | the subscription card's **evaluation watermark** | `macro_assignments.last_evaluated_at` |
+| ② | **It looked —— did it match?** | the ledger list (a row exists only on a match) | whether `macro_runs` has a row |
+| ③ | **It matched —— did it succeed?** | that ledger row's status + verdict | `status` / `verdict` / `reason` |
 
-⚠ **关键：未命中不建记录。** 否则「每个 run × 每条模板」都有一行，纯噪音。
-所以「有没有看过」**不能靠记录证明，只能靠水位线**。这两件必须配对设计，少一个就答不了。
+⚠ **Key point: no match writes no record.** Otherwise every "run × template" would have a row —— pure noise.
+So "did it look" **cannot be proven by records, only by the watermark**. These two must be designed as a pair; drop either one and the question cannot be answered.
 
-### 1.1 水位线的写入语义（2026-11-15 补，审计 blocker）
+### 1.1 The watermark's write semantics (added 2026-11-15, an audit blocker)
 
-⚠ **顺序决定它能不能作为证据**：必须**先求值成功、再推进水位线**。
-反过来（先写水位线再求值）会让「求值抛异常」的订阅显示健康 —— 那正好把要抓的东西藏起来。
+⚠ **The order decides whether it can serve as evidence**: the evaluation must succeed first, then the watermark advances.
+The reverse (write the watermark first, then evaluate) makes a subscription whose evaluation threw an exception look healthy —— which hides exactly the thing this is supposed to catch.
 
-| 时机 | 动作 |
+| When | Action |
 |---|---|
-| 求值**成功**（无论命中与否） | `UPDATE … SET last_evaluated_at = now()` |
-| 求值**抛异常** / 该条被跳过未求值 | **不写**（保持陈旧 ⇒ 暴露为「循环有问题」） |
-| 首次订阅 | `last_evaluated_at = NULL`（界面显示「尚未评估」） |
+| evaluation **succeeded** (matched or not) | `UPDATE … SET last_evaluated_at = now()` |
+| evaluation **threw** / this subscription was skipped without being evaluated | **no write** (stays stale ⇒ surfaces as "the loop is broken") |
+| first subscription | `last_evaluated_at = NULL` (the UI shows "not evaluated yet") |
 
-**新鲜阈值**：`now() - last_evaluated_at > 3 × 评估间隔`（默认间隔 60s ⇒ **180s**）即判陈旧。
-留 3 倍余量是因为单轮求值可能慢（要查 git、查 run 状态）。
+**Staleness threshold**: `now() - last_evaluated_at > 3 × evaluation interval` (default interval 60s ⇒ **180s**) counts as stale.
+The 3× headroom is there because a single evaluation round can be slow (it queries git and run state).
 
-**写入负载**：每轮 N 条订阅各一次 UPDATE。N = 活跃订阅数（第一版按 20 用户 × 3 条 ≈ 60）。
-⇒ 60 次 UPDATE / 60s = **1 次/秒**，【推断】可接受；但**不批量写**，因为要逐条记录
-「哪条成功了」（批量写会把失败的也推进）。
+**Write load**: every round writes one UPDATE per subscription. N = the number of active subscriptions (the first version assumes 20 users × 3 ≈ 60).
+⇒ 60 UPDATEs / 60s = **1 per second**, **【推断】[inference]** acceptable; but **no batched write**, because each subscription must record
+"which one succeeded" (a batched write would advance the failed ones as well).
 
-⚠ 若将来 N 上到几千，改成「只写成功的那些 + 失败的不动」仍然成立，但需要评估 UPDATE 频率。
-现在不预先优化。
+⚠ If N ever reaches the thousands, switching to "write only the successful ones, leave the failed ones alone" still holds, but the UPDATE frequency needs to be assessed.
+No premature optimisation now.
 
-## 2. 四态判定表（核心）
+## 2. The four-state decision table (the core)
 
-拿到一条订阅，看三个数就能定位到唯一一格：
+Given one subscription, three values are enough to locate a single cell:
 
-| 水位线 | 流水有行？ | `status` | 结论 | 该查什么 |
+| Watermark | Row in the ledger? | `status` | Conclusion | What to check |
 |---|---|---|---|---|
-| 有，且新鲜 | ❌ | — | **没命中**（正常） | 判据是否太严 |
-| 有，且新鲜 | ✅ | `pending` | **已登记，等槽位** | 排队中，正常 |
-| 有，且新鲜 | ✅ | `running` | **正在执行** | 超预算仍未终态 ⇒ 见下 |
-| 有，且新鲜 | ✅ | `skipped` | **命中但被跳过** | `skipped_reason` |
-| 有，且新鲜 | ✅ | `done` / `failed` | **执行完了** | `verdict` |
-| 有，且新鲜 | ✅ | `superseded` | **被人优先挤掉** | 会针对新快照重审 |
-| **没有 / 陈旧** | — | — | **评估循环没跑**（平台故障） | portal 进程 |
+| present, and fresh | ❌ | — | **no match** (normal) | whether the criteria are too strict |
+| present, and fresh | ✅ | `pending` | **registered, waiting for a slot** | queued, normal |
+| present, and fresh | ✅ | `running` | **executing right now** | past its budget and still not terminal ⇒ see below |
+| present, and fresh | ✅ | `skipped` | **matched but skipped** | `skipped_reason` |
+| present, and fresh | ✅ | `done` / `failed` | **execution finished** | `verdict` |
+| present, and fresh | ✅ | `superseded` | **pushed aside by something given priority** | it will be re-reviewed against the new snapshot |
+| **absent / stale** | — | — | **the evaluation loop did not run** (platform failure) | the portal process |
 
-⚠ **`running` 卡死的收敛规则**（审计指出的漏格）：`running` 且
-`now - started_at > 2 × 单次预算`（8 轮 / 240s ⇒ **480s**）⇒ 界面标「疑似卡死」，
-**不是**自动改状态（平台不改事实），而是触发一条内置告警。
+⚠ **The convergence rule for a wedged `running`** (a missing cell an audit pointed out): `running` and
+`now - started_at > 2 × per-run budget` (8 turns / 240s ⇒ **480s**) ⇒ the UI labels it "suspected wedged",
+it does **not** change the state by itself (the platform does not rewrite facts); it raises one built-in alert.
 
-⚠ 这一格**与水位线陈旧是两回事**：水位线陈旧 = 循环不转了；`running` 卡死 = 循环转着但那次执行没回来。
+⚠ This cell is **a different matter from a stale watermark**: a stale watermark = the loop stopped turning; a wedged `running` = the loop is turning but that one execution never came back.
 
-⚠ **水位线陈旧 + 有历史行**：两个信号并列显示，不互相覆盖 ——
-历史行告诉你「过去跑过什么」，水位线告诉你「现在还在不在转」。
+⚠ **A stale watermark + historical rows present**: the two signals are displayed side by side and never overwrite each other ——
+the historical rows tell you "what ran in the past", the watermark tells you "is it still turning now".
 
-**最后一行是唯一需要报警的**，前四行都是正常语义。
+**The last row is the only one that needs an alert**; the first four are all normal semantics.
 
-⚠ **没有记录 ≠ 没执行。** 把「没命中」和「循环死了」都显示成「无记录」，
-就是把平台故障伪装成正常静默 —— 这是站内踩过的坑。
+⚠ **No record ≠ not executed.** Displaying both "no match" and "the loop is dead" as "no records"
+is dressing a platform failure up as ordinary quiet —— a pit this station has fallen into.
 
-## 3. 用户面：会话内值守面板
+## 3. The user surface: the in-session watch drawer
 
-从会话右上角 `⚙ 值守` 打开，**覆盖式右抽屉 480–520px**
-（形态照 `DelegateChildDrawer.vue:217-225`，不是并排，见 [07](07-surfaces-and-panel.md) §11）。
+Opened from the `⚙ Watch` entry at the top-right of a session: **an overlay right drawer, 480–520px wide**
+(the shape follows `DelegateChildDrawer.vue:217-225`, not side by side; see [07](07-surfaces-and-panel.md) §11).
 
 ```
 ┌─ 消息流（被遮罩）────────────────┬ 值守 ─────────────────────────┐
@@ -101,7 +103,7 @@
 └──────────────────────────────────┴───────────────────────────────┘
 ```
 
-### 3.1 抽屉顶部：订阅卡片（回答「它活着吗」）
+### 3.1 The top of the drawer: the subscription card (answering "is it alive?")
 
 ```
 ┌ 值守 ──────────────────────────────────────┐
@@ -113,37 +115,37 @@
 └────────────────────────────────────────────┘
 ```
 
-**「上次评估 14:03:12」是用户能看到的唯一平台健康信号。**
-没有它，用户分不清「没触发」和「坏了」。
+**The "last evaluated 14:03:12" line is the only platform-health signal a user can see.**
+Without it, a user cannot tell "it never fired" apart from "it is broken".
 
-### 3.2 用户的筛选只有两个
+### 3.2 The user gets exactly two filters
 
-| 筛选 | 为什么 |
+| Filter | Why |
 |---|---|
-| 模板 | 「我只想看审查的」 |
-| 判决 | 「我只想看没通过的」 |
+| template | "I only want to see the review ones" |
+| verdict | "I only want to see the ones that did not pass" |
 
-⚠ **用户看不到**：`skipped_reason` 的原始枚举（显示成人话）、`snapshot_id`、
-`worktree_path`、`reason` 的原始错误码 —— 那些是管理员诊断面。
+⚠ **Invisible to users**: the raw `skipped_reason` enum (shown to them in human words), `snapshot_id`,
+the raw error codes in `reason`, `worktree_path` —— those belong to the admin's diagnostic surface.
 
-### 3.3 用户看到的 `skipped_reason` 人话对照
+### 3.3 The human-wording mapping of `skipped_reason` that users see
 
-| 内部值 | 用户看到 |
+| Internal value | What the user sees |
 |---|---|
-| `budget_exhausted` | 今日额度用完（20/20）· 琥珀 +「查看额度」 |
-| `quiet_hours` | 静默时段（22:00–08:00） |
-| `human_present` | 你刚发了消息，不插话 |
-| `run_in_progress` | 会话里有 run 在跑 |
-| `deferred` | 会话里有 run 在跑，等它结束再送 |
-| `deferred_timeout` | 等排位超过 10 分钟，放弃 |
-| `active_run_in_cwd` | 同一目录有 run 在跑 |
-| `cancelled_by_user` | 你取消了值守 |
+| `budget_exhausted` | `今日额度用完` (sample count 20/20) · amber + "view quota" —— the zh UI label macro.skip.budget at portal/frontend/src/i18n/locales/zh-CN.ts:2374 |
+| `quiet_hours` | `静默时段（22:00–08:00）` —— the zh UI label macro.skip.quietHours at portal/frontend/src/i18n/locales/zh-CN.ts:2375 |
+| `human_present` | `你刚发了消息，不插话` —— the zh UI label macro.skip.humanPresent at portal/frontend/src/i18n/locales/zh-CN.ts:2376 |
+| `run_in_progress` | `会话里有 run 在跑` —— the zh UI label macro.skip.runInProgress at portal/frontend/src/i18n/locales/zh-CN.ts:2377 |
+| `deferred` | `会话里有 run 在跑，等它结束再送` —— the zh UI label macro.skip.deferred at portal/frontend/src/i18n/locales/zh-CN.ts:2378 |
+| `deferred_timeout` | `等排位超过 10 分钟，放弃` —— the zh UI label macro.skip.deferredTimeout at portal/frontend/src/i18n/locales/zh-CN.ts:2379 |
+| `active_run_in_cwd` | `同一目录有 run 在跑` —— the zh UI label macro.skip.activeRunInCwd at portal/frontend/src/i18n/locales/zh-CN.ts:2380 |
+| `cancelled_by_user` | `你取消了值守` —— the zh UI label macro.skip.cancelledByUser at portal/frontend/src/i18n/locales/zh-CN.ts:2381 |
 
-⚠ `human_present` **写中性事实，不归责用户**（不写「因为你在说话」）。
+⚠ `human_present` **states a neutral fact and never blames the user** (it does not say "because you were talking").
 
-## 4. 管理台：List + Filter Panel
+## 4. The admin console: List + Filter Panel
 
-新 tab「执行历史」，与「模板」并列：
+A new tab "Execution history", alongside "Templates":
 
 ```
 用户 / 模型 / 仓库 / 发信 / 证书 / 号池 / 模板 / 执行历史
@@ -171,23 +173,23 @@
 └────────────────────────────────────────────────────────────────────┘
 ```
 
-### 4.1 筛选器五个，全部落在索引列上
+### 4.1 Five filters, all of them landing on indexed columns
 
-| 筛选 | 取值 | 为什么必须有 |
+| Filter | Values | Why it must exist |
 |---|---|---|
-| 模板 | `全部` + 每个模板 | 定位是哪个模板的问题 |
-| **状态** | `done` / `failed` / `skipped` / `running` | **必须分开** —— 「跳过」和「失败」是两回事 |
-| **判决** | `通过` / `整改` / `未证实有改动` / `需人工` / `未判` | 质量一眼看 |
-| 时间 | 近 24h / 7 天 / 30 天 / 自定义 | 默认 7 天（表无限增长） |
-| 用户 | 全部 + 用户名列表 | 定位到人（**不到会话**） |
+| template | the "All" option —— the emitted label is macro.filter.allTemplates `全部模板` at portal/frontend/src/i18n/locales/zh-CN.ts:2345 | pin down which template has the problem |
+| **status** | `done` / `failed` / `skipped` / `running` | **they must stay separate** —— "skipped" and "failed" are two different things |
+| **verdict** | `通过` / `整改` / `未证实有改动` / `需人工` / `未判` —— the five zh labels the platform emits: keys verdict.pass / red / noop / human / unclassified at portal/frontend/src/i18n/locales/zh-CN.ts:2366-2370; the en labels read Pass / Rework / Change unproven / Needs a human / Unjudged | quality at a glance |
+| time | last 24h / 7 days / 30 days / custom | default 7 days (the table grows without bound) |
+| user | everyone + the list of user names | pin down the person, **not the session** |
 
-⚠ **筛选后的汇总要跟着变** —— 否则「通过 320 (88.6%)」和筛出来的 3 行对不上，
-用户会以为坏了。
+⚠ **The summary has to follow the filter** —— otherwise "Pass 320 (88.6%)" would not line up with the 3 rows the filter returned,
+and the user would assume something is broken.
 
-⚠ **没有 session 列、没有「点进会话」的链接**（决策者 2026-11-15：不允许管理后台跟踪特定会话，
-那是 FDE 用户自己的事）。点行展开的是**事实**，不是会话。
+⚠ **No session column, no "open the session" link** (decision-maker, 2026-11-15: the admin back office may not track
+a specific session, that is the FDE user's own business). Expanding a row reveals **facts**, not the session.
 
-### 4.2 详情：事实 + 时间线
+### 4.2 Details: facts + timeline
 
 ```
 ┌ run 4b02 · 完成审查 · 默认 ────────────────────────────┐
@@ -207,33 +209,33 @@
 └───────────────────────────────────────────────────────┘
 ```
 
-**「时间线」是诊断的关键** —— 光有最终状态无法判断卡在哪一步。
+**The "timeline" is the key to diagnosis** —— with only the final state you cannot tell which step wedged.
 
-### 4.3 为什么管理员需要这个页
+### 4.3 Why the admin needs this page
 
-| 场景 | 没有它会怎样 |
+| Scenario | What happens without it |
 |---|---|
-| 模板建完没人用 | 不知道是没触发、还是触发了全被跳过 |
-| 某模板一直 `unclassified` | 用户抱怨「审查没用」，管理员查不到根因 |
-| 成本突然涨了 | 只能看总账，不知道是哪个模板 |
-| 要停用一个模板 | 不知道影响面（多少次、多少人） |
-| **`audience=admin` 的模板自己跑的结果** | 号池审计跑完了，管理员没地方看结论 |
+| a template is built and nobody uses it | you cannot tell whether nothing ever fired, or everything fired and every one was skipped |
+| one template keeps coming back `unclassified` | users complain "the review is useless", the admin cannot find the root cause |
+| cost suddenly rises | you can only see the grand total, not which template caused it |
+| you want to disable a template | you cannot see the blast radius (how many runs, how many people) |
+| **the results of a template with `audience=admin` running on its own** | the pool audit ran to completion and the admin has nowhere to read its conclusion |
 
-最后一行是「管理员也要运行模板」的直接后果：**admin-scope 模板不回灌到任何用户会话，
-只有管理台能看它的结果**。
+The last row is the direct consequence of "admins run templates too": **an admin-scope template feeds back into no user session,
+only the admin console can show its result**.
 
-## 5. 两边差异（一张表）
+## 5. The difference between the two sides (one table)
 
-| | 管理台 | 用户 |
+| | Admin console | User |
 |---|---|---|
-| 范围 | 全部用户 | 只有自己的会话 |
-| 筛选 | 模板 / 状态 / 判决 / 时间 / **用户** | 模板 / 判决 |
-| 列 | 时间 / 模板 / **用户** / 触发 / 状态 / 判决 | 时间 / 触发 / 判决 / 动作 |
-| 详情 | 快照 id / `reason` / 时间线 / 成本 | 判决 + 整改正文 + 成本 |
-| 会话链接 | ❌ | ✅（就是本会话） |
-| 分页 | keyset + 加载更多 | 最近 20 条，滚动加载 |
+| scope | every user | only their own sessions |
+| filters | template / status / verdict / time / **user** | template / verdict |
+| columns | time / template / **user** / trigger / status / verdict | time / trigger / verdict / action |
+| details | snapshot id / `reason` / timeline / cost | the verdict + the rework body + cost |
+| session link | ❌ | ✅ (it is this very session) |
+| paging | keyset + load more | the latest 20 rows, scroll to load |
 
-## 6. 数据来源（不新建表）
+## 6. Where the data comes from (no new table)
 
 ```
 macro_runs  已有：assignment_id · anchor · criterion · bucket · status
@@ -245,52 +247,52 @@ macro_runs  已有：assignment_id · anchor · criterion · bucket · status
   LEFT JOIN runs (child_run_id) → usage（token / 轮数）
 ```
 
-**一个查询、三表 JOIN**（不是「一个 JOIN」），不需要事件总线、不需要物化视图。
-⚠ 模板用 `LEFT JOIN`：软删的模板也要能显示出名字（[07](07-surfaces-and-panel.md) §2.3 末）。
-⚠ 硬删只发生在「没有任何 `macro_runs` / `notifications` 指着它」时 —— 所以 `LEFT JOIN` 只为软删兜底，不会因为硬删丢历史。
+**One query, a three-table JOIN** (not "one JOIN"); no event bus, no materialised view.
+⚠ The templates side uses `LEFT JOIN`: a soft-deleted template must still be able to show its name (end of [07](07-surfaces-and-panel.md) §2.3).
+⚠ A hard delete only happens when "nothing in `macro_runs` / `notifications` points at it" —— so `LEFT JOIN` only backstops soft deletes; a hard delete cannot lose history.
 
-⚠ **新增一列**：`macro_assignments.last_evaluated_at`（§1 的水位线）。
-这是本文唯一需要加到数据形状里的字段 —— 没有它，问题 ① 无法回答。
+⚠ **One new column**: `macro_assignments.last_evaluated_at` (the watermark from §1).
+This is the only field this document needs to add to the data shape —— without it, question ① cannot be answered.
 
-## 7. 分页与保留
+## 7. Paging and retention
 
-⚠ 执行历史**会无限增长**，不能只画「最近若干条」。
+⚠ The execution history **grows without bound**, so you cannot just draw "the most recent few".
 
-| 项 | 第一版做法 |
+| Item | First-version approach |
 |---|---|
-| 分页 | keyset（`WHERE (started_at, id) < (?, ?)`），照 `listSessions` 的现成形状 |
-| 筛选索引 | `(template_id, started_at)` / `(status, started_at)` / `(user_id, started_at)` |
-| 导出 | ❌ 不做（会绕开权限面） |
-| 保留 | 同 `audit_log` 不删，但默认只查近 7 天 |
+| paging | keyset `WHERE (started_at, id) < (?, ?)`, following the existing shape of `listSessions` |
+| filter indexes | `(template_id, started_at)` / `(status, started_at)` / `(user_id, started_at)` |
+| export | ❌ explicitly not done (it would bypass the permission surface) |
+| retention | same as `audit_log`: nothing deleted, but only the last 7 days are queried by default |
 
-## 8. 汇总口径
+## 8. How the summary is counted
 
 ```
 近 7 天：触发 412 · 完成 361 · 跳过 42 · 失败 9
          通过 320 (88.6%) · 整改 33 · 未判 8 · ↑48.2M
 ```
 
-⚠ **「跳过 42」必须单列**，不能并进「完成」。
-跳过率高说明参数配错了（比如静默时段设太宽），而它看起来像「一切正常」。
+⚠ **"Skipped 42" has to stay on its own line**, it must not be merged into "completed".
+A high skip rate means the parameters are misconfigured (for instance a quiet period set too wide), yet it looks like "everything is fine".
 
-⚠ **百分比的分母是「完成」不是「触发」** —— 被跳过的没有判决，不该进分母。
+⚠ **The percentage's denominator is "completed", not "fired"** —— the skipped ones have no verdict and must not enter the denominator.
 
-## 9. 实现落点
+## 9. Where the implementation lands
 
-| 件 | 位置 | 行数量级 |
+| Piece | Location | Order of magnitude in lines |
 |---|---|---|
-| `AdminMacroRunsView.vue` | 管理台新 tab | ~380 |
-| `MacroDrawer.vue` | 工作台（用户面板） | ~320 |
-| `MacroRunFilter.vue` | 共用筛选条（`props.scope: 'admin' \| 'user'`） | ~90 |
-| `GET /api/admin/macro-runs` | 管理台 | 5 个筛选 + keyset |
-| `GET /api/sessions/:id/macro-runs` | 用户 | 2 个筛选 + keyset |
+| `AdminMacroRunsView.vue` | the admin console's new tab | ~380 |
+| `MacroDrawer.vue` | the workbench (the user's panel) | ~320 |
+| `MacroRunFilter.vue` | the shared filter bar, `props.scope: 'admin' \| 'user'` | ~90 |
+| `GET /api/admin/macro-runs` | the admin console | 5 filters + keyset |
+| `GET /api/sessions/:id/macro-runs` | the user | 2 filters + keyset |
 
-⚠ **共用一个筛选组件、两个 API** —— 不要做「一个 API 带 `scope` 参数」，
-那会让权限判断散在查询条件里。
+⚠ **One shared filter component, two APIs** —— do not build "one API carrying a `scope` parameter",
+that would scatter the permission decision across the query conditions.
 
-## 10. 待定
+## 10. Undecided
 
-1. 管理台的「用户」列显示全名还是脱敏（`e***c`）。本文倾向全名 —— 核心是「不能看用户聊什么」，
-   而「谁的模板失败了」是运维必需信息且不含内容。
-2. 用户面板是否给一个「显示未命中的评估」的调试开关（默认关）。
-3. 时间线的粒度：只记关键节点（本文）还是全量事件。
+1. Whether the admin console's "user" column shows the full name or a masked form (`e***c`). This document leans toward the full name —— the core rule is "you may not see what the user talks about",
+   and "whose template failed" is operationally necessary information that carries no content.
+2. Whether the user panel gets a debug switch for "show the evaluations that did not match" (off by default).
+3. The timeline's granularity: record only the key nodes (this document) or every event.

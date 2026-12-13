@@ -19,6 +19,7 @@
 import { computed, onMounted, onUnmounted, ref } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { useAdminStore } from '../stores/admin';
+import { hasOwnKey, ownValue } from '../lib/ownValue';
 import {
   certificateDomains,
   expiryState,
@@ -63,7 +64,10 @@ const FIELD_KEYS: Readonly<Record<string, TlsFieldKey>> = {
 };
 const fieldError = computed<TlsFieldKey | null>(() => (admin.tlsSaveField === null
   ? null
-  : FIELD_KEYS[admin.tlsSaveField] ?? null));
+  // `tlsSaveField` 是服务端 `error.details.field` 原文 ⇒ 只认自有属性（见 `lib/ownValue.ts#ownValue`）。
+  // 旧写法 `FIELD_KEYS['constructor']` 拿到继承来的函数（真值）⇒ `fieldError` 非 null ⇒
+  // `generalSaveError` 被压成 null：服务端那条整表错误一个字都不显示，同时也没任何框被标红。
+  : ownValue<TlsFieldKey | null>(FIELD_KEYS, admin.tlsSaveField, null)));
 /** 整表错误：只有服务端没说清是哪一格时才单独渲染（认不出字段名就不猜）。 */
 const generalSaveError = computed(() => (fieldError.value === null ? admin.tlsSaveErr : null));
 
@@ -187,8 +191,17 @@ const WARNING_KEYS: Readonly<Record<string, string>> = {
   chain_order_suspect: 'admin.tls.warnChainOrderSuspect',
   chain_broken: 'admin.tls.warnChainBroken',
 };
+/**
+ * 页面上要渲染的警告（`{ code, key }`）。
+ *
+ * `code` 是服务端原文 ⇒ 成员判定用 `hasOwnKey`（见 `lib/ownValue.ts#hasOwnKey`）：
+ * 旧写法 `WARNING_KEYS[code] !== undefined` 对 `constructor` / `toString` 永真（继承来的函数），
+ * 于是那个函数被一路传给下面的 `t()`。未知名照旧被**过滤掉**（与改前一致，不走「未知警告」兜底）；
+ * 过滤与渲染共用这一份安全结果（不再一处过滤、一处拿原表重查）。
+ */
 const warnings = computed(() => (inspect.value?.warnings ?? [])
-  .filter((code) => WARNING_KEYS[code] !== undefined));
+  .filter((code) => hasOwnKey(WARNING_KEYS, code))
+  .map((code) => ({ code, key: ownValue<string>(WARNING_KEYS, code, '') })));
 
 onMounted(() => {
   // 唯一触发点（进管理台不请求，切到本 tab 才恰好 1 次）。store 的 action 自己 catch ⇒ 不会产生未捕获拒绝。
@@ -442,8 +455,8 @@ onUnmounted(() => {
         </p>
 
         <ul v-if="warnings.length > 0" data-test="tls-warnings" class="grid gap-1">
-          <li v-for="code in warnings" :key="code" data-test="tls-warning" class="text-xs text-amber-800">
-            {{ t(WARNING_KEYS[code]) }}
+          <li v-for="item in warnings" :key="item.code" data-test="tls-warning" class="text-xs text-amber-800">
+            {{ t(item.key) }}
           </li>
         </ul>
 

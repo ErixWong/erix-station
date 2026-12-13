@@ -13,14 +13,17 @@ const CLS_NODE_ROW = 'flex w-full items-center gap-1 rounded px-1 py-[1px] text-
 const CLS_NODE_TYPO = 'text-[12px] leading-[1.5] hover:bg-black/5';
 const CLS_NODE_ON = 'bg-brand/10 font-semibold text-brand';
 
+// 状态表是 `Map`（不是 `Record`）：键是**路径**，由服务端返回的目录名拼出来，`constructor` /
+// `toString` 都是合法目录名——`Record` 会读到 `Object.prototype` 上继承来的函数（真值）。
+// 判据见 `views/AdminSeatContentView.spec.ts` 的「目录名叫 `constructor`」用例。
 const props = defineProps<{
   entry: SeatTreeEntry;
   path: string; // 父路径（'' = 根层，实际根传 '.'）
   depth: number;
-  childMap: Record<string, SeatTreeEntry[]>;
-  expanded: Record<string, boolean>;
-  loading: Record<string, boolean>;
-  truncated: Record<string, boolean>;
+  childMap: Map<string, SeatTreeEntry[]>;
+  expanded: Map<string, boolean>;
+  loading: Map<string, boolean>;
+  truncated: Map<string, boolean>;
   highlight: string | null;
   toggleDir: (key: string) => void;
   fileClick: (key: string) => void;
@@ -35,7 +38,7 @@ const nodeKey = computed(() => (props.path === '.' || props.path === ''
   ? props.entry.name
   : `${props.path}/${props.entry.name}`));
 const isDir = computed(() => props.entry.type === 'dir');
-const open = computed(() => props.expanded[nodeKey.value] === true);
+const open = computed(() => props.expanded.get(nodeKey.value) === true);
 const isHighlight = computed(() => props.highlight === nodeKey.value);
 const isSelectedFile = computed(() => props.selectedFile === nodeKey.value);
 
@@ -58,17 +61,17 @@ function onClick(): void {
     >
       <span class="shrink-0 text-[11px]">{{ isDir ? (open ? '📂' : '📁') : '📄' }}</span>
       <span class="truncate">{{ props.entry.name }}</span>
-      <span v-if="props.loading[nodeKey]" class="text-[11px] text-black/50">…</span>
+      <span v-if="props.loading.get(nodeKey)" class="text-[11px] text-black/50">…</span>
     </button>
 
     <div v-if="isDir && open">
       <p
-        v-if="!props.loading[nodeKey] && !(props.childMap[nodeKey]?.length)"
+        v-if="!props.loading.get(nodeKey) && !(props.childMap.get(nodeKey)?.length)"
         class="text-[11px] text-black/50"
         :style="{ paddingLeft: `${18 + props.depth * 14}px` }"
       >{{ t('admin.seatContent.files.empty') }}</p>
       <AdminSeatTreeNode
-        v-for="child in props.childMap[nodeKey] ?? []"
+        v-for="child in props.childMap.get(nodeKey) ?? []"
         :key="`${nodeKey}/${child.name}`"
         :entry="child"
         :path="nodeKey"
@@ -85,7 +88,7 @@ function onClick(): void {
       />
       <!-- 该层被截断：用 `next_after` 复合游标续这一层（游标原样回传，不拆解） -->
       <button
-        v-if="props.truncated[nodeKey]"
+        v-if="props.truncated.get(nodeKey)"
         type="button"
         data-test="tree-load-more"
         :data-node-path="nodeKey"

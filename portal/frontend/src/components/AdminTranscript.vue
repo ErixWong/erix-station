@@ -17,6 +17,7 @@ import {
   RUN_END_LABEL_REASONS,
   RUN_TERMINATION_SYSERR_REASONS,
 } from '../lib/terminationReasons';
+import { ownValue } from '../lib/ownValue';
 import { useAdminSeatContentStore } from '../stores/adminSeatContent';
 import type { SeatHistoryEvent, SeatMessage, SeatSessionDetail } from '../stores/adminSeatContent';
 
@@ -215,7 +216,10 @@ function terminationInfo(payload: Record<string, unknown>): { text: string; syse
   const termination = (payload.termination ?? {}) as Record<string, unknown>;
   const reason = typeof termination.reason === 'string' ? termination.reason : '';
   let text = reason === 'end_turn' ? t('stream.event.runEndNormal') : reason;
-  const labelKey = REASON_LABEL_KEYS[reason];
+  // issue #1031：`termination.reason` 是落库后重放的**外部字符串** ⇒ 查表只认自有属性
+  // （见 `lib/ownValue.ts#ownValue`）：旧写法在 `reason === 'constructor'` 时命中继承来的函数（真值）
+  // ⇒ `if (labelKey)` 永真并把函数当 i18n 键。未知名 ⇒ 空串 ⇒ 仍只显 reason 原文（与工作台同口径）。
+  const labelKey = ownValue(REASON_LABEL_KEYS, reason, '');
   if (labelKey) text = `${text} — ${t(labelKey)}`;
   if (reason === PERSISTENCE_TERMINATION_REASON && typeof termination.phase === 'string') {
     text += ` · phase=${termination.phase}`;
