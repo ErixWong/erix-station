@@ -2461,26 +2461,26 @@ A person reading their own resources **writes no audit record** (forward-auth al
 
 #### `GET /api/admin/fdes/:fdeName/ports`
 
-`requireAdmin`（同其它 `/api/admin/*`，非 admin → `403 forbidden`）。错误码：
+`requireAdmin` (same as the other `/api/admin/*` endpoints, a non-admin → `403 forbidden`). Error codes:
 
-| HTTP | code | 场景 |
+| HTTP | code | Scenario |
 |---|---|---|
-| 400 | `validation_failed` | `:fdeName` 不符合 `FDE_NAME_RE`（`details.field='fde_name'`，同 `git-credential`/`provision` 端点） |
-| 404 | `not_found` | **未知 `fdeName`**（复用 admin 面现有码，不新造）。停用中的 FDE 仍算「已知」⇒ 回 `200 {"items": []}`（offboarding 只停用不删号，它的行全已 `released`） |
+| 400 | `validation_failed` | `:fdeName` does not match `FDE_NAME_RE` (`details.field='fde_name'`, same as the `git-credential`/`provision` endpoints) |
+| 404 | `not_found` | **unknown `fdeName`** (reuses the code the admin side already has, nothing new is invented). A deactivated FDE still counts as "known" ⇒ it returns `200 {"items": []}` (offboarding only deactivates and never deletes the account, so all of its rows are already `released`) |
 
-**审计口径**：读他人资源**必须显式写一行** `audit_log`（不假定框架已自动写——评审已查实现有 admin GET 未一致落实审计）：
-`action='admin.fde_ports_listed'`、`actor_id=` 管理员用户 id、`target=` 被读的 FDE 名、
-`details={fde_name, item_count}`。**恰好一行**（多写也算噪声）；`400/403/404` **不写**审计。
+**Audit rule**: reading someone else's resources **must explicitly write one row** into `audit_log` (do not assume the framework already wrote one — the review checked, and the existing admin GET endpoints do not apply auditing consistently):
+`action='admin.fde_ports_listed'`, `actor_id=` the admin's own user id, `target=` the FDE name that was read,
+`details={fde_name, item_count}`. **Exactly one row** (writing more also counts as noise); `400/403/404` **write no** audit record.
 
-#### `GET /api/admin/preview-ports/usage` —— 号池占用总览（issue #256 交付①）
+#### `GET /api/admin/preview-ports/usage` —— number-pool occupancy overview (issue #256 delivery ①)
 
-`requireAdmin`（同其它 `/api/admin/*`，非 admin → `403 forbidden`，**零新错误码**）。**只读**：
-一条 `SELECT` 取全局活行端口 + 所属 `fde_name`（`LEFT JOIN users`），不写库、不入队 outbox/revision、不开事务。
+`requireAdmin` (same as the other `/api/admin/*` endpoints, a non-admin → `403 forbidden`, **zero new error codes**). **Read-only**:
+One `SELECT` fetches the ports of the global live rows plus their owning `fde_name` (`LEFT JOIN users`); no DB write, nothing enqueued into outbox/revision, no transaction opened.
 
-存在的理由：改块（上一条端点）原本只能填一个数字试错，撞 `409 preview_port_block_taken` 才知道那段被占。
-本端点把「哪几段被占、哪几段整段空闲」一次算清楚 ⇒ 管理员**先选空闲段**再改块。
+Why it exists: changing the block (the endpoint just above) could originally only guess by typing one number and retrying, and you only learned that segment was taken after hitting `409 preview_port_block_taken`.
+This endpoint works out in one pass which segments are taken and which are free end to end ⇒ the admin **picks a free segment first** and only then changes the block.
 
-下面是 `GET /api/admin/preview-ports/usage?limit=3` 的响应（示例里每个数字都互相能推出来，见紧随其后的算术）：
+Below is the response of `GET /api/admin/preview-ports/usage?limit=3` (every number in the example can be derived from the others, see the arithmetic right after it):
 
 ```json
 {
@@ -2495,10 +2495,10 @@ A person reading their own resources **writes no audit record** (forward-auth al
 }
 ```
 
-示例自洽（逐字段可推）：`occupied_blocks.length` = 3 = `partial` 2（22010 占 3 个、22050 占 1 个）+ `occupied` 1（22000 占满 10 个）；
-`free` = `total_blocks` 800 − 3 = 797；三类之和 797 + 2 + 1 = 800 = `total_blocks`；
-`limit=3` ⇒ `items.length` = 3 且是**升序的前 3 个**空闲段（22000/22010 被占 ⇒ 从 22020 起；22050 被占 ⇒ 跳过它），
-`has_more=true` 因为还有 797 − 3 = 794 段没列出来。
+The example is self-consistent (derivable field by field): `occupied_blocks.length` = 3 = `partial` 2 (22010 has 3 taken, 22050 has 1) + `occupied` 1 (22000 has all 10 taken);
+`free` = `total_blocks` 800 − 3 = 797; the three categories sum to 797 + 2 + 1 = 800 = `total_blocks`;
+`limit=3` ⇒ `items.length` = 3 and they are the **first 3 free segments in ascending order** (22000/22010 are taken ⇒ start at 22020; 22050 is taken ⇒ skip it),
+`has_more=true` because 797 − 3 = 794 segments are still not listed.
 
 | 字段 | 口径 |
 |---|---|
