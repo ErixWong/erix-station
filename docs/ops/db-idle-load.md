@@ -1,65 +1,67 @@
-# 空闲 DB 负载：测量方法与现测基线（#506 / #520）
+# Idle DB load: the measurement method and the current measured baseline (#506 / #520)
 
-> **这一页只回答两个问题**：①「平台静置时数据库到底被谁打」怎么**量**；②现在量到的数是多少。
-> 判据口径在 GitHub issue #506 / #520，本文不重复。
+> **Language:** English · [简体中文](db-idle-load.zh.md)
 
-## 1. 测量方法（可复现，只读）
+> **This page answers exactly two questions**: ① how to **measure** "who is actually hitting the database while the platform
+> idles"; ② what the numbers measured right now are. The acceptance-criteria wording lives in GitHub issues #506 / #520; this page does not repeat it.
+
+## 1. The measurement method (reproducible, read-only)
 
 ```bash
-# psql 在 DB 容器里，宿主机没装：只能进容器（共享 dev 栈，一律只读，不重启不重建任何容器）
+# psql lives inside the DB container and is not installed on the host: you can only go into the container (shared dev stack, read-only throughout, never restart or recreate any container)
 docker exec station-db psql -U station -d station -At -F'|' -c \
   'SELECT COALESCE(SUM(xact_commit),0), COALESCE(SUM(xact_rollback),0) FROM pg_stat_database'
 ```
 
-- **取哪个字段**：`pg_stat_database.xact_commit`（全库求和）。它是**计数器**，必须取**两次的差 ÷ 窗口秒数**，
-  不能直接读绝对值（绝对值是 postmaster 以来的累计，上次重启点未知）。
-- **窗口长度**：30s 起。10s 以下的窗口里 `xact_commit` 差值只有百来个，抖动能把结论翻掉。
-- **前置条件**：无浏览器、无在跑的 run。⚠ 但 `station-db` 是**共享 dev 库**——当时挂在栈上的
-  FDE 容器仍在发 internal API 心跳与长轮询 claim，这部分**不算噪声、也停不掉**（停 = 重启容器 = 影响别的 session），
-  所以本文所有读数都是「**平台静置**」而不是「库完全空转」。
-- **配套看每表扫描**：`pg_stat_user_tables` 的 `seq_scan` / `idx_scan` / `n_tup_ins+upd+del`，同样取差值。
-  只有事务数会骗人：一条 `UPDATE ... FROM users JOIN fde_networks` 是 1 个事务、3 次表扫。
+- **Which field to read**: `pg_stat_database.xact_commit` (summed over all databases). It is a **counter**, so you must take
+  **the difference of two samples ÷ the window in seconds** and cannot read the absolute value directly (it accumulates since postmaster start, and the last restart point is unknown).
+- **Window length**: 30s and up. In windows under 10s the `xact_commit` difference is only about a hundred, and jitter can flip the conclusion.
+- **Preconditions**: no browser, no run in progress. ⚠ But `station-db` is the **shared dev database** — the FDE containers
+  that were attached to the stack at the time kept sending internal API heartbeats and long-polling claim, and that part
+  **is not counted as noise and cannot be stopped either** (stopping = restarting a container = affecting other sessions), so every reading in this page is "**platform idle**", not "the database is completely spinning empty".
+- **Also read the per-table scans**: `seq_scan` / `idx_scan` / `n_tup_ins+upd+del` from `pg_stat_user_tables`, again as differences.
+  Transaction counts alone lie: one `UPDATE ... FROM users JOIN fde_networks` is 1 transaction and 3 table scans.
 
-### 1.1 试过但**不可用**的办法（别再来一遍）
+### 1.1 Approaches that were tried and are **unusable** (do not run them again)
 
-| 办法 | 结果 |
+| Approach | Result |
 |---|---|
-| `pg_stat_activity` 客户端轮询采样 | 100 次采样 / 20s 只抓到 **2** 条在飞语句 |
-| **服务端** `DO` 块内 `pg_stat_get_activity` / `pg_stat_activity` 采样（4ms × 7500 次；0.5ms × 40000 次） | **0 命中**。这些语句短于亚毫秒，采样抓不到 ⇒ 想按语句文本归因，只能装 `pg_stat_statements`（要改 `shared_preload_libraries` = 重启 DB，本单不允许） |
+| `pg_stat_activity` client-side polling samples | 100 samples / 20s caught only **2** in-flight statements |
+| **server-side** sampling with `pg_stat_get_activity` / `pg_stat_activity` inside a `DO` block (4ms × 7500 rounds; 0.5ms × 40000 rounds) | **0 hits**. These statements are shorter than a millisecond, so sampling never catches them ⇒ to attribute by statement text you can only install `pg_stat_statements` (needs changing `shared_preload_libraries` = restart the DB, not allowed in this ticket) |
 
-所以**归因 = 「每拍语句数（单测里用假 pool 数出来）」×「拍/秒（现测节拍）」，再用每表扫描增量交叉验证**；
-不是靠抓语句。上面两条采样读数是 2026-11-16 现测。
+So **attribution = "statements per tick (counted with a fake pool in a unit test)" × "ticks/second (the cadence measured live)", cross-validated
+against the per-table scan deltas**; it does not come from catching statements. The two sampling readings above were measured live on 2026-11-16.
 
-## 2. 现测基线（#520 改前，2026-11-16 01:19–01:40，dev 真库）
+## 2. Current measured baseline (before the #520 change, 2026-11-16 01:19–01:40, real dev database)
 
-同法三次独立窗口：
+Three independent windows with the same method:
 
-| 窗口 | `xact_commit` 速率 |
+| Window | `xact_commit` rate |
 |---|---|
-| 30.29s | **11.23 /秒** |
-| 30.29s | **12.02 /秒** |
-| 32.28s | **11.74 /秒** |
+| 30.29s | **11.23 /s** |
+| 30.29s | **12.02 /s** |
+| 32.28s | **11.74 /s** |
 
-对照 issue 里 #506 改完的读数 13.2 /秒（2026-11-15 00:2x）——**同一量级，本单起点按 ~12 /秒 算**。
+Compared with the post-#506 reading in the issue, 13.2 /s (2026-11-15 00:2x) — **same order of magnitude, so this ticket takes ~12 /s as its starting point**.
 
-上面那三个都是 30s 窗口。后来补了一个 **300.28s 的长窗口**（02:40–02:45，静置）：**11.34 事务/秒**，
-与三个短窗口完全一致 ⇒ 本单拿的基线不是偶然窗口。**但要注意**：`station-portal` 容器里是**旧代码**，
-那 11.34 是「**本单改前**」的数，**不是**本单改完的读数（拿它当改后读数就是谎）。
+The three above are all 30s windows. A **long window of 300.28s** was added afterwards (02:40–02:45, idle): **11.34 transactions/second**,
+exactly consistent with the three short windows ⇒ the baseline this ticket uses is not an accidental window. **But note**: the `station-portal`
+container was running **old code**, so that 11.34 is a "**before this ticket**" number and **not** the reading after this ticket's change (passing it off as the after-reading would be a lie).
 
-每表 30s 窗口增量（同一窗口，`seq`/`idx` = seq_scan / idx_scan 次数，`writes` = ins+upd+del 速率）：
+Per-table deltas over a 30s window (same window, `seq`/`idx` = number of seq_scan / idx_scan, `writes` = ins+upd+del rate):
 
-| 表 | seq | idx | writes/秒 | 归属（§3） |
+| Table | seq | idx | writes/s | Attribution (§3) |
 |---|---|---|---|---|
-| `containers` | **107** | 0 | **1.32** | provisioner（对账每 FDE 两条无条件 UPDATE） |
-| `users` | 34 | **99** | 0 | provisioner `readFdeDesired` + agentd 心跳 |
-| `fde_networks` | 45 | 18 | 0 | provisioner（锁内重读 + 期望态 JOIN） |
-| `fde_llm_bindings` | 11 | 3 | 0 | agentd 心跳（`getFdeLlmHeartbeatModels`） |
-| `materialize_revisions` / `materialize_outbox` | 15 / 30 | 60 / 33 | 0 | materializer（#506 已退避，2s 上限） |
-| `route_outbox` / `route_revisions` | 0 / 15 | 63 / 0 | 0 | routes（#506 已退避，2s 上限） |
-| `run_queue` / `runs` | 0 | 44 / 54 | 0 | agentd 长轮询 claim（reaper 只占 2/拍·15s，见 §3） |
-| `chat_sessions` | 0 | **26** | 0 | **不是这 7 个循环**（§4） |
-| `port_observations` | 20 | 0 | 0 | agentd 心跳的 listeners 整批替换 |
-| `fde_onboarding` / `fde_offboarding` | 6 / 6 | 12 / 0 | 0 | 两个队列循环的空闲认领 |
+| `containers` | **107** | 0 | **1.32** | provisioner (reconcile issues two unconditional UPDATEs per FDE) |
+| `users` | 34 | **99** | 0 | provisioner `readFdeDesired` + agentd heartbeat |
+| `fde_networks` | 45 | 18 | 0 | provisioner (re-read inside the lock + desired-state JOIN) |
+| `fde_llm_bindings` | 11 | 3 | 0 | agentd heartbeat (`getFdeLlmHeartbeatModels`) |
+| `materialize_revisions` / `materialize_outbox` | 15 / 30 | 60 / 33 | 0 | materializer (already backed off in #506, 2s ceiling) |
+| `route_outbox` / `route_revisions` | 0 / 15 | 63 / 0 | 0 | routes (already backed off in #506, 2s ceiling) |
+| `run_queue` / `runs` | 0 | 44 / 54 | 0 | agentd long-polling claim (the reaper only accounts for 2/tick·15s, see §3) |
+| `chat_sessions` | 0 | **26** | 0 | **not one of these 7 loops** (§4) |
+| `port_observations` | 20 | 0 | 0 | the wholesale listeners replacement of the agentd heartbeat |
+| `fde_onboarding` / `fde_offboarding` | 6 / 6 | 12 / 0 | 0 | the idle claims of the two queue loops |
 
 ## 3. 归因：每拍语句数 × 拍频（不是估的，语句数是数出来的）
 
