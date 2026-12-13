@@ -307,44 +307,48 @@ The temporary-stack up/down commands are in §2.2. Integration tests are driven 
 >     `find . -maxdepth 3 -type d -name node_modules -not -path "./node_modules/*"`; apart from `portal/frontend/node_modules` there should be nothing else,
 >     and if there is, move it away first then re-run (the root `npm ci` only reinstalls the root `node_modules`, it does not clear nested installs).
 
-### 1.4 阶段可执行验收清单（P1 / P2 / P3）
+### 1.4 Current acceptance checklist (P1 / P2 / P3)
 
-> 分期口径 = 规格 §15 + deploy §7（P1 范围声明）。每条给「命令 + 期望输出 + 判定标准」；命令只列验收动作，契约细节引用 §3 对应小节，**不在此重复定义**。
+> Phasing = spec §15 + deploy §7 (P1 scope declaration). P1 items already carried by the permanent test catalog (§1.2 / §2.2 / §3) are folded to a pointer below (`see §x`) and **not restated here**; only still-open items are kept as executable actions. P2 / P3 are the not-yet-delivered phases and stay as executable acceptance rows. Command literals list only acceptance actions; contract details reference the corresponding §3 subsection and are **not redefined here**.
 
-**P1（登录→建项目→对话→工具卡片→停止；单 FDE；无预览/LLM/SSO/审批）**
+**P1 (login → create project → chat → tool card → stop; single FDE; no preview/LLM/SSO/approval)**
 
-| # | 验收项 | 命令 | 期望输出 | 判定标准 |
+Folded — P1 acceptance is carried by the permanent catalog, follow the pointer:
+
+- P1-1 syntax + unit tests → see §1.2.1 / §1.2.2
+- P1-2 schema.sql executable on an empty DB → see §2.2.2
+- P1-3 ephemeral-stack integration + cleanup → see §2.2
+- P1-4 internal-token reject paths → see §3.2 (C group)
+- P1-5 idempotency / crash core (R4/R7/R10/R11; **R6 retired with #640**) → see §3.4
+- P1-6 network isolation (runnable locally; N4 moved to P2) → see §3.1 (N1–N3/N6)
+- P1-7 real-machine main chain → see §3.7.1
+- P1-8 contract-tests integration → see §3.6.3
+
+Still open (executable):
+
+- **P1-8 (remainder)**: of the contract-tests suites, `store` / `file-tools` / `tool-result` are integrated and are in the `npm test` surface; the **config-provider one is not yet integrated** → see §3.6.3 (integration landing point).
+
+**P2 (multi-FDE, run-level port allocation + preview, event replay, tool approval, account lifecycle)**
+
+> Port phasing (spec §8.2/§7.1): **project-level ports (1 per project) belong to P1**; **run-level ports (7 per run within a block) + preview belong to P2** — P1 acceptance already covers project-level port allocation.
+
+| # | acceptance item | command | expected output | criterion |
 |---|---|---|---|---|
-| P1-1 | 语法 + 单测 | `node --check <改动文件>`；`npm test` | 退出码 0、全绿 | §1.2.1/§1.2.2 |
-| P1-2 | schema.sql 空库可执行 | §2.2.2 命令 | `COMMIT`、退出码 0 | 无 `ERROR`（§2.2.2） |
-| P1-3 | 临时栈集成 + 清理 | §2.2 全套 + 清理断言 | 测试通过 + 无 `station-test-*` 残留 | 退出码 0（§2.2.4） |
-| P1-4 | internal token 拒绝路径 | §3.2 C1/C2/C3/C6 | 401/403 各分支 | 逐条匹配（§3.2 C） |
-| P1-5 | 幂等/崩溃核心 | §3.4 R4/R7/R10/R11（**R6 已随 #640 退役**，见 §3.4 该行） | 无重复事件 / fence 旧写 / `run_end` 唯一 | 逐条匹配（§3.4） |
-| P1-6 | 网络隔离（本机可跑） | §3.1 N1–N3/N6 | N1 通、N2/N3 拒、N6 通（N4 归 P2） | 逐条匹配（§3.1） |
-| P1-7 | 真机主链路 | §3.7.1 playwright + vision | 登录→建项目→对话→工具卡片→停止 | 截图可读 + 无致命 console（§3.7.1） |
-| P1-8 | contract-tests 接入 | §3.6.3 | 导出面正确 + 深路径 `ERR_PACKAGE_PATH_NOT_EXPORTED` | 部分：store/file-tools/tool-result 三个套件已接入并在 `npm test` 面里；**config provider 那条未接入**（§3.6.3 接入落点） |
+| P2-1 | preview ticket/cookie all branches | §3.2 B1–B9 | 401/403/404 each branch + portal cookie not leaked | match each item (§3.2 B) |
+| P2-2 | FDE A cannot access FDE B | §3.1 N4 (multi-FDE real machine) | rejected | topology §7 |
+| P2-3 | reconnect after disconnect misses no events | §3.7.2 | `Last-Event-ID` resend, seq **monotonically increasing** (⚠ **#502 onward gaps are allowed**; do not treat a gap as a lost event) | §3.7.2 |
+| P2-4 | route publish end-to-end | §3.5 T1–T3 | generate router+service, atomic replace, keep the previous version on failure | §3.5 |
+| P2-5 | tool approval + timeout `expired` | §3.6.2 U10/U11 | approval decision / 10min timeout / late decision `409` | §3.6.2 |
+| P2-6 | account lifecycle workflow | onboarding/offboarding scripts (spec §7.2/§7.3) | create subnet / start container / allocate port / materialize + stop container / revoke | script runs through |
 
-**P2（多 FDE、run 级端口分配+预览、事件重放、工具审批、账号生命周期）**
+**P3 (LLM gateway + usage metering + audit)**
 
-> 端口分期口径（规格 §8.2/§7.1）：**项目级端口（1 个/项目）归 P1**，**run 级端口（块内 7 个/run）+ 预览归 P2**——P1 验收已覆盖项目级端口分配。
-
-| # | 验收项 | 命令 | 期望输出 | 判定标准 |
+| # | acceptance item | command | expected output | criterion |
 |---|---|---|---|---|
-| P2-1 | 预览 ticket/cookie 全分支 | §3.2 B1–B9 | 401/403/404 各分支 + 不泄露 portal cookie | 逐条匹配（§3.2 B） |
-| P2-2 | FDE A 无法访问 FDE B | §3.1 N4（多 FDE 真机） | 拒 | topology §7 |
-| P2-3 | 断线重连不漏事件 | §3.7.2 | `Last-Event-ID` 补发、seq **单调递增**（⚠ **#502 起允许跳号**，不得拿跳号当丢事件） | §3.7.2 |
-| P2-4 | 路由发布端到端 | §3.5 T1–T3 | 生成 router+service、原子替换、失败保留上一版 | §3.5 |
-| P2-5 | 工具审批 + 超时 `expired` | §3.6.2 U10/U11 | 审批决定 / 10min 超时 / 迟到决定 `409` | §3.6.2 |
-| P2-6 | 账号生命周期 workflow | onboarding/offboarding 脚本（规格 §7.2/§7.3） | 建子网/起容器/分配端口/物化 + 停容器/吊销 | 脚本走通 |
-
-**P3（LLM 网关 + 用量记账 + 审计）**
-
-| # | 验收项 | 命令 | 期望输出 | 判定标准 |
-|---|---|---|---|---|
-| P3-1 | LLM 注入（来源子网→身份） | topology §4-L7 实测（§10 证据 8） | A 子网拿 alice key、伪造 Authorization 被覆盖、无匹配 404 | topology §10 证据 8 |
-| P3-2 | 成本按客户项目归集 | 拉网关用量 → `usage_ledger` | `source='gateway'` 行、按 `key_alias`/`project_id` 归集 | model §5 |
-| P3-3 | 改 endpoint 无效 | 出口策略实施后实测 | 外部 LLM 域名不可达、仅 `llm.<base>` 可达 | 规格 §11（安全团队策略依赖，issue #3） |
-| P3-4 | 审计 | `audit_log` 查询（关键动作：登录/端口分配/预览授权/LLM 调用） | 关键动作落审计、可检索 | 规格 §14 |
+| P3-1 | LLM injection (source subnet → identity) | topology §4-L7 [measured] (§10 evidence 8) | A subnet gets the alice key, a forged Authorization is overwritten, no match → 404 | topology §10 evidence 8 |
+| P3-2 | cost aggregated per customer project | pull gateway usage → `usage_ledger` | `source='gateway'` rows, aggregated by `key_alias`/`project_id` | model §5 |
+| P3-3 | changing the endpoint has no effect | [measured] after the egress policy is enforced | external LLM domains unreachable, only `llm.<base>` reachable | spec §11 (security-team policy dependency, issue #3) |
+| P3-4 | audit | `audit_log` query (key actions: login / port allocation / preview grant / LLM call) | key actions land in the audit log and are searchable | spec §14 |
 
 ---
 
