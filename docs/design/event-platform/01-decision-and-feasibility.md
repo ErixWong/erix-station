@@ -408,7 +408,7 @@ The by-products will be extremely valuable:
 src①  npm dist-tags.latest              mechanical · free · once a minute
        state: unchanged | new-version
 src②  "how many cells this upgrade turns red in this repo"          semantic · one run · must carry evidence
-       state: trivial | breaking | blocked-by-upstream-not-released   ← a closed enumeration
+       state: trivial | breaking | blocked-by-upstream   ← a closed enumeration
        evidence: which two package-directory diffs were read, which criteria turned red, the shasum from npm pack
 action   trivial → start a run that bumps the pin
        breaking → notify the person with the evidence attached
