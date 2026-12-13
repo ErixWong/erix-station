@@ -153,35 +153,35 @@
 | Audit | `GET /api/admin/audit` | **read-only pagination of the audit log** (#964 + #986 slice B, §4.25/§4.25a: keyset `?before=&action=&actor=&target=&from=&to=&limit=&format=csv`; `action`/`target` are prefix matches, `limit` defaults to 50 with a cap of 200, invalid values fall back to the default; `format=csv` exports the current filter (cap 10000, over the cap carries `X-Audit-Truncated: 1`, formula injection guarded, the export records `admin.audit_exported`); admin) |
 | Audit | `GET /api/admin/audit/actions` | **read-only projection of the audit-action registry** (#986 slice B, §4.25a: returns the full `AUDIT_ACTIONS` as `[{action,labelKey,severity,fields}]`; read-only, **zero audit**; admin) |
 
-> LLM 管理这条线**其余**端点（`GET/PUT /api/admin/fdes/:name/llm`、
-> `POST /api/admin/fdes/:name/llm/heartbeat`、`GET /api/admin/llm/model-catalog`、
-> `GET /api/admin/llm/usage`）此前同样不在索引里。
-> ⚠ **#777 实测**：后三条在 `portal/src/` 与 `portal/frontend/src` 各 **0 命中**
-> （`route()` 无对应分支 ⇒ 落 **404**）。
-> 那句「行为以 `portal/src/llm.js` 为准」对这三条**不实**（`llm.js` 内也无它们的路由）。
-> **真实存在**的是 `GET/PUT /api/admin/fdes/:fde/llm` 与
-> `GET /api/admin/fdes/:fde/llm/usage`（后者见 `route()` 里匹配
-> `/api/admin/fdes/<id>/llm/usage` 的正则分支）——**这两条不是 404，不得一起标成停用**。
-> 改名这条线的契约仍见 §4.9；登记这几行是为了「端点索引与文档自洽」（§7.13）。
-> 另：`POST /api/admin/llm/providers`、`PATCH|DELETE /api/admin/llm/providers/:id`、
-> `GET /api/admin/llm/models` 与 `POST /api/admin/llm/models/:id/block|unblock`
-> （`http.js:2014-2023`、`:2025-2040`、`:2052`、`:2082-2088`）**已实现且现已在册**：契约见 §4.9-1（#777 A2 补登记）。
-> 心跳对账的口径仍见；登记这几行是为了「端点索引与文档自洽」（§7.13）。
+> The **remaining** endpoints on the LLM administration line (`GET/PUT /api/admin/fdes/:name/llm`,
+> `POST /api/admin/fdes/:name/llm/heartbeat`, `GET /api/admin/llm/model-catalog`,
+> `GET /api/admin/llm/usage`) were likewise absent from the index before.
+> ⚠ **#777 measured**: the last three get **0 hits** each in `portal/src/` and `portal/frontend/src`
+> (`route()` has no matching branch ⇒ they land on **404**).
+> That statement "the behaviour follows `portal/src/llm.js`" is **not true** for these three (`llm.js` holds no route of theirs either).
+> What **actually exists** is `GET/PUT /api/admin/fdes/:fde/llm` and
+> `GET /api/admin/fdes/:fde/llm/usage` (for the latter, see the branch in `route()` whose regex matches
+> `/api/admin/fdes/<id>/llm/usage`) —— **these two are not 404 and must not be marked disabled along with them**.
+> The contract of the rename line is still §4.9; these rows are registered so that "the endpoint index agrees with the document" (§7.13).
+> Also: `POST /api/admin/llm/providers`, `PATCH|DELETE /api/admin/llm/providers/:id`,
+> `GET /api/admin/llm/models` and `POST /api/admin/llm/models/:id/block|unblock`
+> (`http.js:2014-2023`, `:2025-2040`, `:2052`, `:2082-2088`) **are implemented and are now on the register**: the contract is §4.9-1 (#777 A2 added the registration).
+> The terms of heartbeat reconciliation are still to be seen there; these rows are registered so that "the endpoint index agrees with the document" (§7.13).
 
-> 所有端点（除 `/api/forward-auth` 与登录两端点外）要求有效 session cookie，否则 `401 unauthorized`。
+> Every endpoint (except `/api/forward-auth` and the two login endpoints) requires a valid session cookie, otherwise `401 unauthorized`.
 >
-> ⚠ **受限会话（#255，工单 `feat-261013-03`）**：`users.must_change_password = true`（口令由管理员代设/重置，还没经过本人之手）的会话，在改密前**只能**碰 §2.11a 的放行清单，其余本表端点一律 `403 password_change_required`（§1.2）。上表不因此改动：受限是「会话的状态」，不是端点的新属性。
+> ⚠ **Restricted session (#255, ticket `feat-261013-03`)**: a session with `users.must_change_password = true` (the passphrase was set/reset by an admin on someone's behalf and has never passed through the person's own hands) may **only** touch the allow list of §2.11a before changing the password; every other endpoint of this table yields `403 password_change_required` (§1.2). The table above is not changed by this: being restricted is "a state of the session", not a new property of the endpoint.
 >
-> 容器 → portal 的内部端点（`/api/internal/*`）见 §9（经 Traefik：`https://station.<base>/api/internal/*` + 来源 ipAllowList，H-B 定稿 D-5），不属上表。
+> The container → portal internal endpoints (`/api/internal/*`) are in §9 (via Traefik: `https://station.<base>/api/internal/*` + source ipAllowList, H-B final D-5); they are not part of the table above.
 
-> ⚠ **`/api/admin/*` 在边缘就不可达（#450，工单 `feat-261105-01`）**：上表里所有 `管理` 端点**只能从管理台入口**
-> （`https://admin.<伞域>:9443`，`ADMIN_PUBLIC_HOST` / `TRAEFIK_ADMIN_PORT`）访问。从用户入口
-> （`station.<伞域>`，80/8090）打 `/api/admin/*` 得到的是**边缘返回的 `404`**（Traefik 的隔离 deny 路由，
-> 优先级高于 portal 路由）——**不是 portal 的 `403 forbidden` / `404 not_found`**，也不会产生任何到 portal 的请求。
-> 因此：① 看到 `403 forbidden` 说明请求已经到了 portal（即走的是管理台入口）；② 看到 `404` 且响应体是
-> `Not Found`（无 JSON 错误信封）说明被边缘挡了。管理台 host 上除 `/api/admin/*`、`/api/auth/*`、`/api/me`、
-> `/api/site`（§2.12）之外的 `/api/*`（如 `/api/sessions`）同样在边缘返回 `404`。矩阵与实现见
-> [`../deploy/edge-routing.md`](../deploy/edge-routing.md) §2/§3。
+> ⚠ **`/api/admin/*` is already unreachable at the edge (#450, ticket `feat-261105-01`)**: every endpoint of the table above whose category is Admin is reachable **only from the admin console entry**
+> (`https://admin.<umbrella domain>:9443`, `ADMIN_PUBLIC_HOST` / `TRAEFIK_ADMIN_PORT`). From the user entry
+> (`station.<umbrella domain>`, 80/8090), hitting `/api/admin/*` gets an **`404` returned by the edge** (Traefik's isolation deny route,
+> its priority being above the portal routes) —— **not portal's `403 forbidden` / `404 not_found`**, and no request to portal is produced at all.
+> Therefore: ① seeing `403 forbidden` means the request did reach portal (i.e. it came in through the admin console entry); ② seeing `404` whose response body is
+> `Not Found` (no JSON error envelope) means the edge blocked it. On the admin console host, apart from `/api/admin/*`, `/api/auth/*`, `/api/me`,
+> `/api/site` (§2.12), other `/api/*` (such as `/api/sessions`) likewise get `404` back from the edge. The matrix and the implementation are in
+> [`../deploy/edge-routing.md`](../deploy/edge-routing.md) §2/§3.
 
 ---
 
