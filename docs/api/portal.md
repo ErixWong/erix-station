@@ -4576,7 +4576,7 @@ Response `200`:
   写侧四类校验错（未登记的 key、值不是 JSON 标量两档、值不是有限数）与「审计没写进去」那条 500 都算。
 - **审计记录本身没有「文案」**：它是结构化四元组（`actor_id` / `action` / `target` 形如
   `runtime_setting:<key>` / `details` 为 `{ key, value, previous_value }`）写进 `audit_log`，**不含自由文本**，
-  因此不存在「审计文案恒中文」这回事。今天也**没有读它的路由**（界面上取不到，给人查库排障用）；
+  So there is no such thing as "the audit copy is always Chinese". Today there is also **no route that reads it back** (the UI cannot fetch it; it exists for someone querying the DB to debug);
   将来要显示，该翻的是**渲染层**（前端 i18n），不是这条记录。
 - `400 validation_failed`，`details.field` 三档：`key`（未登记；`details.known` 列可用 key）、
   `value`（形状/区间不过）、`body`（体不是对象）。
