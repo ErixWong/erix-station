@@ -53,3 +53,44 @@ node --check "$RUNNER_JS"
 ```
 
 判定标准：`node --check` 对零依赖的 Node ESM 文件只做语法校验；任何语法错误 → 立即修，不带入下一步（全局 §3.2 的底线）。
+
+#### 1.2.2 单元测试
+
+```bash
+cd /home/devuser/projects/erix-station
+# ✅ 前置条件已满足：portal/ 与 package.json 已落地（条数见 §1.1 注，以实际输出为准）
+npm test                                    # 默认用 Node 22
+PATH=~/.local/node24/bin:$PATH npm test     # 若测试用到 await using（Node 24）
+```
+
+判定标准：`node --test` 全绿。单元测试只测**纯逻辑**，禁止触碰真实 docker/DB/宿主路径（§2.1 隔离约定）。
+
+> **前端门禁也只有一条命令**（#862 返工）：`npm run check:frontend`（根 = `typecheck` + `vitest`；脚本内部已经做了 `env -u NODE_ENV`）。
+> **判定只看退出码，不要去 grep 汇总行**：[measured] 当「所有用例全绿 + 一个**未捕获异常**」同时发生时，vitest 仍然打印 `Test Files 101 passed / Tests 2154 passed`，
+> 但 **rc=1** —— #862 正是这样漏掉的（jsdom 里没有 `scrollIntoView`，在任何测试之外的事件回调里抛出 ⇒ 一个用例都没失败，只有退出码知道）。
+> 另一个假因：**`NODE_ENV=production` 会让 `emitted()` 永远为空** ⇒ 假红，所以下游脚本自己把它剥掉（人手工跑时也用 `env -u NODE_ENV`）。
+
+> **与 `npm test` 一起跑的语法腿**：`npm test` 串了 `node scripts/check-integration-syntax.mjs`（单独跑：`npm run check:integration-syntax`）。活栈 e2e 脚本是「脚本里套脚本」（在浏览器里跑的代码写成 `String.raw` 模板，再送进容器）；模板里多出一个反引号就会提前闭合外层模板 —— 但**外层 `node --check` 依然合法**（#804 [measured]：单元测试与 `npm test` 全绿，只有真的跑浏览器腿才炸），所以外层与被嵌的片段都要查；若某文件含 `String.raw` 标记却**抽出 0 段**，或全仓总段数为 0 ⇒ **立即红**（标记被改名/换了引号之后就再没人检查内层脚本；「0 段也算全过」是假绿）。边界写明：抽出的是**未插值**的模板源码（对这条腿而言 `${…}` 是字面文本；要往内层传值用 `cfg`），且内层脚本自己**不许写反引号**；语义是否正确仍只能靠真跑一次浏览器腿来证明（§1.2.3）。**服务端文案的双语覆盖不设计数门禁**（#803 已经历过一次，结论见 `docs/design/principles.md` §3）：进度在 #803 台账里跟踪；已翻过去的部分由单元测试钉住（注册表 `label↔labelEn` 对齐 = `RS-64`；默认中文逐字不变 = `RS-66`/`RS-67`；HTTP 层错误文案 = `RS-API-13`），没翻的部分仍然吐中文，这不算故障。
+
+> **临时目录卫生门禁（#875，不在 `npm test` 主链里）**：`npm run check:tmp-hygiene` —— 先 `node scripts/check-tmp-hygiene.mjs snapshot` 把当前 `/tmp` 清单落盘，跑测试，再 `check`；它只统计**本次新增**（既有存量不记账），**只报告、从不删除**，前缀清单从 `portal runner test scripts` 的源码现读（把前缀硬写进门禁 = 假绿）。**判定只看退出码**：0 = 本次 0 新增，1 = 有新残留（点名哪个前缀攒了多少）或没有可比对的基线（不许假装它是 0），**2 = 现读清单为空**（扫描面变了 = 门禁自己失明，不是干净）。单元测试：`portal/test/tmp-hygiene.test.js`。
+> **`check` 是「相对基线的增量」，不是存量（#880）**：同一条命令 [measured] 增量 **604** / 存量 **264,163**，差三个数量级。
+> 所以增量输出带着基线年龄（`基线写入于 …（距今 n 分钟）`），要取**存量**用 `node scripts/check-tmp-hygiene.mjs check --all`
+> （只读，不删除；它按现读前缀直接统计 `/tmp`，含基线里的存量）。**别把增量当成总账** —— `portal/test/tmp-hygiene.test.js` 的 ⑧⑨ 格把这两件事钉住。
+
+> **纯判定集成门禁（#938 第四轮，不在 `npm test` 主链里）**：`npm run test:integration:pure`
+> —— `node --test` 直接跑 7 个活栈 e2e 脚本的**未具名腿**。**它唯一的目的：抓集成脚本里藏着的过期断言**
+> —— 根 `npm test`（`node --test` 只扫 `test/` + 语法检查，`package.json:11`）**不覆盖** `portal/integration/*.mjs`，
+> 所以集成脚本里某个与共享判定矛盾的过期钉住项，可以在「根 `npm test` RC=0」的绿光下藏一整轮（#938 第四轮正好抓到一例：
+> `admin-locale` 把 `net::ERR_CONNECTION_REFUSED ⇒ false` 钉死，与三轮分类器矛盾）。判定只看退出码，要求 RC=0。
+>
+> **它不是只读门禁 —— 即使未具名，它仍会碰活栈**：四个在模块加载时 `await gather()`（`seat-content-e2e.mjs:302`，
+> `llm-usage-e2e.mjs:369`，`user-usage-e2e.mjs:345`，`version-surface-e2e.mjs:276`）；`version-surface-e2e.mjs:193`
+> 无条件做一次 `GET /api/health`；`admin-nav-cols-e2e.mjs:819-832`、`llm-usage-e2e.mjs:395-405`、`user-usage-e2e.mjs:371-383` 的**未认证 H0 GET**
+> 也会执行 —— 其中 llm/user 两个脚本把 H0 重试最多 3 次、每次超时 20s（`llm-usage-e2e.mjs:147-169`，
+> `user-usage-e2e.mjs:167-188`），所以当坐标是**黑洞**（不是立刻拒绝）时可能撞上测试超时导致 RC≠0。
+>
+> **为什么要喂空凭据文件**：命令把 `ADMIN_PASSWORD_FILE` 与 `E2E_FDE_PASSWORD_FILE`（七个脚本真正认的两个名字）都指向
+> 仓库内一个**已存在的空文件** `portal/integration/testdata/no-creds`。env 设置时 `credFiles()` **只用该 env 项，不回退**
+> 到默认候选清单（`user-usage-e2e.mjs:89-92`），`readCred()`/`readPassword()` 把空内容读成 `null`（`:230-234`，
+> `llm-usage-e2e.mjs:211-218`，`version-surface-e2e.mjs:163-168`）⇒ 依赖登录的腿按 `probe.reasons` 跳过。
+> **只有两个写操作**（都改 quota）：`llm-usage-e2e.mjs:476`（H2）与 `user-usage-e2e.mjs:535`（H5）—— [measured] 两者在新门禁里都是 `# SKIP`。
