@@ -198,7 +198,7 @@ but **the first version writes all parameters into the macro template**, and the
 
 ---
 
-## 10. 两条流程其实是同一条
+## 10. The two flows are really one flow
 
 ```
 E1 run 终态
@@ -208,14 +208,14 @@ E1 run 终态
    → 动作：回灌（新 run） / 通知（站内、邮件） / 什么都不做
 ```
 
-审查与恢复的差别**只在判据从哪来**：
+The difference between review and recovery lies **only in where the criteria come from**:
 
-| | 完成 → 审查 | 失败 → 恢复 |
+| | done → review | failure → recovery |
 |---|---|---|
-| 判据是什么 | 「成果对不对」（需要语义判断） | 「还能不能救」（先机械分诊） |
-| 谁判 | 一个**新会话**里的审查 agent | 机械表（§12.1），只有救不了才起 agent |
-| 回灌到哪 | **原会话**（执行者接着改） | **原会话**（要上下文） |
-| 出口 | 通过 ⇒ 结束；不过 ⇒ 回灌一次；再不过 ⇒ 人 | 救回来 ⇒ 结束；救不了 ⇒ 邮件 |
+| what the criteria are | "is the result right" (needs semantic judgment) | "can it still be saved" (mechanical triage first) |
+| who judges | a review agent in a **new session** | a mechanical table (§12.1), only spin up an agent when it can't be saved |
+| where to feed back | **the original session** (the executor keeps editing) | **the original session** (needs the context) |
+| exit | pass ⇒ end; not pass ⇒ feed back once; fail again ⇒ human | rescued ⇒ end; can't be rescued ⇒ email |
 
 ---
 
