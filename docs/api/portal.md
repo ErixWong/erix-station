@@ -5250,37 +5250,37 @@ and the full `/actions` projection with zero audit); the two interleaving cases 
   >   · **Current rule (fixed by #545, ticket fix-261127-18, ruling = "rather omit than falsify": do not write a tail, rather than mark a tail)**:
   >     the buffer itself **remembers "which runs were evicted while active"** (the bounded `tailOnlyRuns` set in `run-partial-buffer.js`,
   >     capped at `maxEntries`, overflow drops the oldest by insertion order; `drop()` / `markTerminal()` / `clear()` remove that runId ——
-  >     已终结的 run 不该长期攥着记账），新建槽时（`observe()` **与** `stage().observe()` 共用的那个入口，
-  >     真实写路径走的是 `stage()`）给它打上 **`tailOnly: true`**；快照 `view()` additive 地暴露它
-  >     （没被逐出过的槽照旧给 `false`，不新增「键缺席」那种第二语义），而
-  >     **`runEndPartialKeys()` 见到 `snap.tailOnly === true` 就返回空对象** ⇒ `partial_text` /
-  >     `partial_round` / `partial_truncated` **一个都不写** ⇒ 终态 `run_end` 的 payload 逐字回到
-  >     「无正文」那条既有路径 ⇒ 界面走 §4.4a-1 判据 3 的**中性占位**（「那段没了」）。
-  >     选它而不选「写一个 `partial_incomplete: true`」的理由：后者要改动前端（还要先处理「`roundSeq`
-  >     为 `null` 时整帧丢弃」），而**少一段是「一时看不到」，假一段是「看到了错的」**。
-  >     两条通道现在都不会把半截当全文：终态不写正文，补发帧的 `roundSeq` 仍是 `null`（被前端闸②丢弃）。
-  >     ⚠ **尾巴不是永久刑**：被逐出后该 run 又跑到了**下一轮**（观测到新的 `round_start`）⇒ 那一轮的开头我们
-  >     确实拿到了 ⇒ `tailOnly` 解除，终态照旧写键（过度收紧 = 白白少一段）。
-  >     ⚠ 本单**不改逐出策略**（`observe()` / `stage().commit()` 里的 `while (entries.size >= maxEntries) evictOne();`
-  >     在「一条都逐不掉」时是死循环，实测 `rc=124`）⇒ 逐出仍会发生、`evictedActive` 仍会跳，只是被逐出的那段
-  >     正文**不再冒充整段**。判据：`portal/test/healthz-partial-buffer.test.js` 的 `#545 …` 三条用例
-  >     （尾巴不落库 / 未被逐出的 run 三键照旧 / `roundSeq === null` 的尾巴不许被当成可补发的整段）。
-  > 今天**没踩到**，但要说准：**这是部署现状，不是代码保证**。逐出活跃 run 需要**同时 >32 个活跃 run**，而活跃并发 = Σ(每个 agentd 的 capacity)——缺省 **2/agentd**（`runner/agentd.js:15-17`，`ERIX_AGENTD_CAPACITY` 可调），portal 侧**没有**全局上限，认领是 `FOR UPDATE SKIP LOCKED` **逐行放行**（`portal/src/internal.js:257-280`，**不是全局串行**）。261116 现网读数：6 个 `fde-*` 容器 ⇒ 并发上界约 12；此刻库里 `status in ('running','queued')` 的 run = **0**（另有 1 条 `cancelling`）——**这是某一刻的快照，会随负载变**，别当常量引用。**FDE 数 × 2 越过 32（约 17 台）就会开始逐活跃 run**，那时 `evictedActive` 会跳（见下面的可观测面）。
-  > **可观测面（裁决的 ② 轻量版）**：逐出活跃 run 会计 `stats().evictedActive` 并打一条 `log.warn`（这两半
-  > 本单之前就有），本单补的是第三半：**`GET /healthz` / `/api/health` 的 200 响应多带一块
-  > `partialBuffer: { entries, maxEntries, evictedActive }`**（`portal/src/http.js#partialBufferHealth`）——
-  > 三个整数，**不放 run id、不放 sessionId、不放正文片段**（健康端点的响应会被人整段贴进工单与日志）。
-  > `status` 语义一字未动、**503 分支形状不变**、不新增端点与鉴权面；容器健康检查判的是**进程退出码**
-  >（`cli.js#healthcheck` 只看 `res.ok`，实测容器健康日志里的 Output 就是一行 `ok`，body 根本不进判据）
-  > ⇒ 往 200 里加字段对它结构性安全。portal 至今**没有** `/metrics`（现查 `grep -rn metrics portal/src` = 0 命中）
-  > ⇒ 这块读数是它唯一的对外数字；**没有做成事件**也是裁决的一部分：不新增宿主诊断事件（那要动 SSE 白名单 +
-  > 前端 + `event-surface-contract.test.js`），也**不**借用 `persistence_capability_degraded` —— 那个类型是
-  > **引擎发射**的（§5.3 第 20 类，`orchestrator.js`），portal 拿它说自己的事 = **谎报发射方**。
-  > **与 #502「明确接受的损失」的边界（两条不许互相豁免）**：#502 那条覆盖的是「**portal 重启 ∧ 无终态正文**」
-  >（进程没了 ⇒ 内存全清）；本条是「**同副本内、被自己的上限逐掉**」。同理，上面那条**「单副本前提」也不兼任
-  > 本条的豁免**：那条说「跨副本不可见」，本条说「同副本内被逐」，两个成因不同。
-  > **裁决 ①（把缓冲容量与 portal 级 active-run 硬上限绑定 ⇒ 结构上排除逐出）本单不做**：portal 今天没有
-  > active-run 硬上限（认领是 `FOR UPDATE SKIP LOCKED` 一条条来，并发只受 runner 数量与会话租约约束），
+  >     a run that has already terminated should not keep holding the accounting), and when a new slot is created (the entry point shared by `observe()` **and** `stage().observe()`,
+  >     the real write path goes through `stage()`) it is flagged with **`tailOnly: true`**; the snapshot `view()` exposes it additively
+  >     (a slot that was never evicted still yields `false` as before, no second semantics of the "key absent" kind is added), and
+  >     **`runEndPartialKeys()` returns an empty object as soon as it sees `snap.tailOnly === true`** ⇒ `partial_text` /
+  >     `partial_round` / `partial_truncated` **none of them is written** ⇒ the payload of the terminal `run_end` goes back verbatim to
+  >     the existing "no text" path ⇒ the UI uses the **neutral placeholder** of §4.4a-1 criterion 3 ("that stretch is gone").
+  >     Why this was chosen over "write a `partial_incomplete: true`": the latter would require changing the frontend (and first handling "the whole frame is discarded
+  >     when `roundSeq` is `null`"), whereas **a missing segment is "not visible for a moment" while a false one is "seeing something wrong"**.
+  >     Both channels now refuse to treat a fragment as the full text: the terminal state writes no text, and the resend frame's `roundSeq` is still `null` (dropped by frontend gate ②).
+  >     ⚠ **A tail is not a life sentence**: if the evicted run later reaches **the next round** (a new `round_start` is observed) ⇒ the beginning of that round
+  >     really was captured ⇒ `tailOnly` is lifted and the terminal state writes the keys as before (over-tightening = a segment lost for nothing).
+  >     ⚠ This ticket **does not change the eviction policy** (the `while (entries.size >= maxEntries) evictOne();` in `observe()` / `stage().commit()`
+  >     spins forever when "not a single entry can be evicted", [measured] `rc=124`) ⇒ eviction still happens and `evictedActive` still jumps, only the evicted stretch
+  >     of text **no longer impersonates the whole segment**. Criteria: the three `#545 …` cases in `portal/test/healthz-partial-buffer.test.js`
+  >     (the tail is not persisted / an unevicted run still writes all three keys / a tail with `roundSeq === null` must not be treated as a resendable whole segment).
+  > **Not hit today**, but it must be stated precisely: **this is the current deployment state, not a code guarantee**. Evicting an active run requires **more than 32 active runs at once**, and active concurrency = Σ(the capacity of each agentd) —— default **2/agentd** (`runner/agentd.js:15-17`, adjustable via `ERIX_AGENTD_CAPACITY`); on the portal side there is **no** global cap, and claiming is `FOR UPDATE SKIP LOCKED` **releasing row by row** (`portal/src/internal.js:257-280`, **not global serialisation**). Live reading on 261116: 6 `fde-*` containers ⇒ concurrency ceiling about 12; at that moment runs with `status in ('running','queued')` in the database = **0** (plus 1 row in `cancelling`) —— **this is a snapshot of one moment and it changes with load**, do not cite it as a constant. **Once FDE count × 2 crosses 32 (about 17 machines) active runs start getting evicted**, and then `evictedActive` will jump (see the observability surface below).
+  > **Observability surface (the ② lightweight version of the ruling)**: evicting an active run increments `stats().evictedActive` and logs one `log.warn` (these two halves
+  > existed before this ticket); what this ticket adds is the third half: **the 200 response of `GET /healthz` / `/api/health` carries one extra block
+  > `partialBuffer: { entries, maxEntries, evictedActive }`** (`partialBufferHealth` in `portal/src/http.js`) ——
+  > three integers, **no run id, no sessionId, no text fragment** (the health endpoint's response gets pasted whole into tickets and logs).
+  > The `status` semantics are untouched and **the 503 branch keeps its shape**, no new endpoint or auth surface; the container health check judges the **process exit code**
+  >  (`cli.js#healthcheck` only looks at `res.ok`; [measured] the container health log's Output is a single line `ok`, the body never enters the criterion at all)
+  > ⇒ adding fields to the 200 is structurally safe for it. portal still has **no** `/metrics` (checked live: `grep -rn metrics portal/src` = 0 hits)
+  > ⇒ this block is its only outward-facing number; **not making it an event** is also part of the ruling: no new host diagnostic event (that would touch the SSE whitelist +
+  > the frontend + `event-surface-contract.test.js`), and **no** borrowing of `persistence_capability_degraded` either —— that type is
+  > **emitted by the engine** (the 20th type in §5.3, `orchestrator.js`); portal using it to talk about itself = **falsely reporting the emitter**.
+  > **The boundary with #502's "explicitly accepted loss" (the two must not exempt each other)**: the #502 item covers "**portal restarts ∧ no terminal-state text**"
+  >  (the process is gone ⇒ memory is fully cleared); this item is "**within the same replica, evicted by its own cap**". Likewise, the **"single-replica premise" above does not double as
+  > an exemption for this item either**: that one says "invisible across replicas", this one says "evicted within the same replica", and the two causes differ.
+  > **Ruling ① (bind the buffer capacity to a portal-level hard active-run cap ⇒ structurally exclude eviction) is not done in this ticket**: portal today has no
+  > hard active-run cap (claiming is `FOR UPDATE SKIP LOCKED` one row at a time, concurrency is bounded only by the number of runners and the session lease),
   > 现造一个的爆炸半径超出一个缓冲修复 ⇒ 留后续单，不在本单预支。⚠ 后续修它时注意两条实测：(a) `observe()`
   > 与 `stage().commit()` 里的 `while (entries.size >= maxEntries) evictOne()` 在「一条都逐不掉」时是**死循环**
   >（把 `evictOne` 改成「全是活跃就直接 return」的变异实测 `rc=124` 挂死，不是变绿）⇒ 不能只在那里 `return`；
