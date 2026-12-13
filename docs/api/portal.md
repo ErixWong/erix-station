@@ -2243,7 +2243,7 @@ Request body: none (empty JSON `{}`).
 Response `200`:
 
 ```json
-{ "session": { "id": "s_1", "title": "登录页白屏修复", "title_source": "manual", "...": "..." } }
+{ "session": { "id": "s_1", "title": "Login-page blank-screen fix", "title_source": "manual", "...": "..." } }
 ```
 
 Errors:
