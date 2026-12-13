@@ -64,6 +64,8 @@ const PAIR_WHITELIST = [
   'docs/design/capability-market.md',
   'docs/design/skill-authoring.md',
   'docs/design/llm-gateway/new-api-api-analysis.md',
+  'docs/design/directory-as-project.md',
+  'docs/design/llm-gateway/llm-gateway-selection.md',
 
 ];
 
