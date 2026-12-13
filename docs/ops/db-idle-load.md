@@ -114,46 +114,46 @@ but the statement "it is not those 7 loops" was obtained by **statement-by-state
 → If this has to be closed later: install `pg_stat_statements` in a scratch database (or give the claim candidate statement an `application_name` prefix),
 then re-measure with the method in §1.
 
-## 5. 部署后复测口径（判据 1 用它判）
+## 5. The re-measurement procedure after deployment (criterion 1 is judged with it)
 
 ```bash
-# 1) 部署带 #520 的镜像（别在 dev 共享栈上直接判：那里的 portal 跑的是旧代码）
-# 2) 静置 ≥ 90s（让三个循环爬到退避上限：30s/30s/15s 的最长的那个）
-# 3) 跑 §1 的 SQL，30s 窗口
-# 4) 想做对照（旧固定节拍 vs 退避）：先看 §6 —— 旋钮不登进 compose 就配不动
+# 1) Deploy the image that carries #520 (do not judge directly on the shared dev stack: the portal there runs old code)
+# 2) Let it idle for ≥ 90s (so the three loops climb to their backoff ceilings: the longest of 30s/30s/15s)
+# 3) Run the SQL from §1 over a 30s window
+# 4) For a comparison (old fixed cadence vs backoff): read §6 first — a knob that is not registered in compose cannot be set
 ```
 
-期望值与本单的算术一致，**不要期望 <3/秒**：
+The expected values agree with this ticket's arithmetic, **do not expect <3/s**:
 
-| 指标 | #506 后（本文基线） | #520 部署后期望 | 判据 1 的 <3/秒 |
+| Metric | after #506 (the baseline in this page) | expected after the #520 deployment | criterion 1's <3/s |
 |---|---|---|---|
-| `containers` seq 扫 | 3.5/秒 | **≈ 0.2/秒**（15s 一拍 × 14 次/拍 ⇒ 每拍开销没变，拍少了） | — |
-| `fde_onboarding` / `fde_offboarding` 扫 | 0.59 / 0.20/秒 | **≈ 0.10 / 0.10/秒** | — |
-| `xact_commit` | 11.2–12.0/秒 | **≈ 6–7/秒** | **不达标**（地板见 §3 结论 2） |
+| `containers` seq scans | 3.5/s | **≈ 0.2/s** (one tick per 15s × 14 per tick ⇒ the cost per tick is unchanged, there are simply fewer ticks) | — |
+| `fde_onboarding` / `fde_offboarding` scans | 0.59 / 0.20/s | **≈ 0.10 / 0.10/s** | — |
+| `xact_commit` | 11.2–12.0/s | **≈ 6–7/s** | **not met** (the floor is in §3 Conclusion 2) |
 
-## 6. 三根旋钮「登记才生效」（PR #552 审计 LOW-1 / LOW-2 的返工）
+## 6. The three knobs only take effect "once registered" (rework from the PR #552 audit LOW-1 / LOW-2)
 
-`deploy/docker-compose.yml` 里 `station-portal` 的 `environment` 是**显式列表、无 `env_file`**（该文件
-`FILE_UPLOAD_MAX_BYTES` 那条注释自己就写着这个行为）。⇒ 任何新旋钮只要没写进那张列表，运维在
-`deploy/.env` 里写它**完全不生效、也不报错**（症状长得像「配了没用」/「运维不会配」）。
-#520 的三根一开始就漏了这个形状（LOW-1），现已登记：
+The `environment` of `station-portal` in `deploy/docker-compose.yml` is **an explicit list with no `env_file`** (the comment on
+`FILE_UPLOAD_MAX_BYTES` in that very file spells out this behaviour). ⇒ Any new knob that is not written into that list is **completely
+ineffective when ops write it in `deploy/.env`, and it never complains either** (the symptom looks like "configuring it does nothing" / "ops cannot configure it").
+The three #520 knobs missed this shape at first (LOW-1); they are now registered:
 
-| 旋钮 | 代码缺省 | compose 插值缺省 | 生效面 |
+| Knob | code default | compose interpolation default | effective surface |
 |---|---|---|---|
-| `ONBOARDING_IDLE_BACKOFF_MAX_MS` | 30000 | `${ONBOARDING_IDLE_BACKOFF_MAX_MS:-30000}` | 可配到共享上限 `MAX_BACKOFF_MS_SAFE=60000` |
-| `OFFBOARDING_IDLE_BACKOFF_MAX_MS` | 30000 | `${OFFBOARDING_IDLE_BACKOFF_MAX_MS:-30000}` | 同上 |
-| `PROVISIONER_IDLE_BACKOFF_MAX_MS` | **15000（硬上限）** | `${PROVISIONER_IDLE_BACKOFF_MAX_MS:-15000}` | 写 >15000 ⇒ **钳到 15000** + warn 点名旋钮（LOW-2）|
+| `ONBOARDING_IDLE_BACKOFF_MAX_MS` | 30000 | `${ONBOARDING_IDLE_BACKOFF_MAX_MS:-30000}` | configurable up to the shared ceiling `MAX_BACKOFF_MS_SAFE=60000` |
+| `OFFBOARDING_IDLE_BACKOFF_MAX_MS` | 30000 | `${OFFBOARDING_IDLE_BACKOFF_MAX_MS:-30000}` | same as above |
+| `PROVISIONER_IDLE_BACKOFF_MAX_MS` | **15000 (hard ceiling)** | `${PROVISIONER_IDLE_BACKOFF_MAX_MS:-15000}` | writing >15000 ⇒ **clamped to 15000** + a warn naming the knob (LOW-2) |
 
-三腿一致性（compose 插值缺省 == 代码缺省常量 == **循环真正生效的封顶值**）由
-`portal/test/deploy-env-idle-backoff.test.js` 机器钉住（先例：#472 / #270 / #450）。值口径：只认严格正整数，
-`1e4` / `10000abc` / 负数 ⇒ warn 并回落缺省（不静默采用）。**逃生口**：三根都配 `5000` ⇒ 回到 #520 之前的
-固定 5s 节拍（现在配得动了）。
+The three-leg consistency (compose interpolation default == the code default constant == **the ceiling the loop really applies**) is pinned
+machine-side by `portal/test/deploy-env-idle-backoff.test.js` (precedents: #472 / #270 / #450). Value rules: only strict positive integers are accepted,
+`1e4` / `10000abc` / negative ⇒ warn and fall back to the default (never adopted silently). **The escape hatch**: set all three knobs to `5000` ⇒
+back to the fixed 5s cadence from before #520 (now that can actually be configured).
 
-⚠ **同一族病的已知遗留（#520 没动，跨单）**：#506 的
+⚠ **Known leftovers of the same disease (#520 did not touch them, across tickets)**: the #506 knobs
 `ROUTE_IDLE_BACKOFF_MAX_MS` / `ROUTE_ORPHAN_RECOVERY_INTERVAL_MS` /
-`MATERIALIZE_IDLE_BACKOFF_MAX_MS` / `MATERIALIZE_ORPHAN_RECOVERY_INTERVAL_MS` **至今不在** compose 的
-`station-portal.environment` 里（四条 `grep -c` 全 0）⇒ 在任何标准部署上它们同样是空气。
-修法与本节同形：四行插值 + 把它们加进同一条三腿判据。
+`MATERIALIZE_IDLE_BACKOFF_MAX_MS` / `MATERIALIZE_ORPHAN_RECOVERY_INTERVAL_MS` are **still not** in the compose file's
+`station-portal.environment` (four `grep -c` checks all return 0) ⇒ on any standard deployment they are equally air.
+The fix has the same shape as this section: four interpolation lines + adding them to the same three-leg criterion.
 
 ## 7. offboarding 的 1h 工作区清理：阈值不变，**节拍会晚**（LOW-3 的准口径）
 
