@@ -174,39 +174,39 @@ for the frontend to build the dropdown and column rendering. **Read-only, zero a
 
 ---
 
-## 5. 原子性：三类写侧，三种口径（**待拍板 ①**）
+## 5. Atomicity: three write-side classes, three conventions (**pending decision ①**)
 
-现状（**#986 片 A3：建、改已同事务；A4 四轮评审：删也已同事务**）：配置类（类 1）已同事务；users 的**建**（`http.js` 建用户 handler 在同一 client 上调 `writeUserCreatedAudit` 后再 `COMMIT`，A3 已落地）与**改**（`admin.js` `updateUser` 自开 client：`BEGIN` → `SELECT … FOR UPDATE` 行锁 → UPDATE → 严格审计 `writeAuditOrThrow` → `COMMIT`，任一步失败 `ROLLBACK`；**本轮落地**）已同事务；users 的**删**（`deleteUser`）业务写（含 `enqueueOffboarding`）本就在一个 client 事务里；**A4 四轮评审已把两笔审计也移进同一事务、`COMMIT` 之前**（offboarding 分支写 `admin.user_offboarding_started`、非 offboarding 分支写 `admin.user_disabled`，各分支内各自用 `writeAuditOrThrow`）——审计失败即整笔 `ROLLBACK`，用户仍是 active（下表写明）。网关类（类 3）是「后置写 + retry + `log.error`」。
+Current state (**#986 slice A3: create and update are already in one transaction; A4 four-round review: delete is also in one transaction now**): the configuration class (class 1) is already in one transaction; users' **create** (the create-user handler in `http.js` calls `writeUserCreatedAudit` on the same client and then `COMMIT`, A3 landed) and **update** (`admin.js` `updateUser` opens its own client: `BEGIN` → `SELECT … FOR UPDATE` row lock → UPDATE → strict audit `writeAuditOrThrow` → `COMMIT`, any step failing `ROLLBACK`s; **landed this round**) are already in one transaction; users' **delete** (`deleteUser`) business write (including `enqueueOffboarding`) was already within one client transaction; **A4 four-round review has moved both audits into the same transaction, before `COMMIT`** (the offboarding branch writes `admin.user_offboarding_started`, the non-offboarding branch writes `admin.user_disabled`, each branch using `writeAuditOrThrow` on its own) — an audit failure rolls the whole thing back with `ROLLBACK`, the user stays active (spelled out in the table below). The gateway class (class 3) is "post-write + retry + `log.error`".
 
-| 类 | 成员 | 口径 |
+| Class | Members | Convention |
 |---|---|---|
-| **类 1 本地单行配置（已同事务，保持）** | upload_settings / platform_prompts / runtime_settings | `BEGIN` → 行锁 → upsert → 审计 → `COMMIT`；审计行数 ≠ 1 ⇒ `ROLLBACK` + 500。**调用方不得再补一笔** |
-| **类 2 本地 DB 写** | git_hosts / macro_templates / users 的建、改（删见下行） | 审计与业务写进**同一个 client 事务**。**建**（**#986 A3 已落地**）：`admin.createUser` 的 `deferAudit` 保留（建用户跨多表且要拿 `previousTokenRef`），`http.js` 建用户 handler 在同一 client 上调 `writeUserCreatedAudit`（签名改 `db`＝pool 或 client、去 `.catch` 不再吞错）后再 `COMMIT`，审计失败即 `ROLLBACK`。**改**（**本轮落地**）：`updateUser` 自开 client，`BEGIN` → `SELECT … FOR UPDATE`（行锁，并发 PATCH 串行、`from` 不再过期）→ UPDATE → `writeAuditOrThrow`（严格写、不吞错）→ `COMMIT`，任一步失败 `ROLLBACK` 并抛；`admin.user_last_admin_confirmed` 同事务同严格。 |
-| **类 2′ 删用户（业务与审计同事务，A4 四轮评审已收档）** | `deleteUser`（`DELETE /api/admin/users/:id`） | 业务写与审计**同在**一个 client 事务：`BEGIN` → `SELECT … FOR UPDATE`（行锁）+ 末位 admin 的 `pg_advisory_xact_lock` → `enqueueOffboarding(client)`（`fde_offboarding` 行随本次 `COMMIT` 提交）→ 禁用/撤会话/撤 token/撤 grant → **在各自分支内用 `writeAuditOrThrow` 写审计（offboarding 分支只写 `admin.user_offboarding_started`、非 offboarding 分支只写 `admin.user_disabled`）→ `COMMIT`**。任一步（含审计 INSERT）失败即 `ROLLBACK` 并抛 ⇒ 用户仍是 active，不再「已禁用而账缺」（旧写法是 `COMMIT` 后 `recordAdminAudit` 吞错，**本轮已改**）。真库实证见 `audit-user-writes-real-db.test.js`：`ALTER TABLE audit_log ADD CONSTRAINT … CHECK (action <> 'admin.user_disabled')` 让审计必失败 ⇒ `deleteUser` 抛错且 `status` 仍是 `active`。 |
-| **类 3 远端网关（无法同事务）** | llm providers / models / block-unblock / budget | 远端已成 → 本地审计一条。**失败 retry 1 次，仍失败记 `log.error('audit_write_failed', {action, target})` 并继续返回成功**（远端已生效，回滚不了）。这是**唯一**允许「已生效而账可能缺」的类别，且必须留 error 级日志，不再 `.catch(() => {})` 静默 |
+| **Class 1 local single-row config (already in one transaction, keep)** | upload_settings / platform_prompts / runtime_settings | `BEGIN` → row lock → upsert → audit → `COMMIT`; audit row count ≠ 1 ⇒ `ROLLBACK` + 500. **The caller must not add another write** |
+| **Class 2 local DB writes** | git_hosts / macro_templates / users create, update (see the next row for delete) | audit and business write go into **the same client transaction**. **Create** (**#986 A3 landed**): `admin.createUser`'s `deferAudit` is kept (creating a user spans multiple tables and needs `previousTokenRef`), the `http.js` create-user handler calls `writeUserCreatedAudit` on the same client (signature changed to `db` = pool or client, drop `.catch` so it no longer swallows errors) and then `COMMIT`; an audit failure triggers `ROLLBACK`. **Update** (**landed this round**): `updateUser` opens its own client, `BEGIN` → `SELECT … FOR UPDATE` (row lock, concurrent PATCHes serialize, `from` no longer goes stale) → UPDATE → `writeAuditOrThrow` (strict write, no swallowing) → `COMMIT`, any step failing `ROLLBACK`s and throws; `admin.user_last_admin_confirmed` is same-transaction and equally strict. |
+| **Class 2′ delete user (business and audit in one transaction, A4 four-round review archived)** | `deleteUser` (`DELETE /api/admin/users/:id`) | business write and audit are **in the same** client transaction: `BEGIN` → `SELECT … FOR UPDATE` (row lock) + the trailing admin's `pg_advisory_xact_lock` → `enqueueOffboarding(client)` (the `fde_offboarding` row commits with this `COMMIT`) → disable / revoke sessions / revoke tokens / revoke grants → **write the audit within each branch using `writeAuditOrThrow` (the offboarding branch writes only `admin.user_offboarding_started`, the non-offboarding branch writes only `admin.user_disabled`) → `COMMIT`**. Any step failing (including the audit INSERT) triggers `ROLLBACK` and throws ⇒ the user is still active, no more "disabled while the ledger is missing" (the old way was `recordAdminAudit` after `COMMIT` swallowing errors, **changed this round**). Real-database proof in `audit-user-writes-real-db.test.js`: `ALTER TABLE audit_log ADD CONSTRAINT … CHECK (action <> 'admin.user_disabled')` makes the audit inevitably fail ⇒ `deleteUser` throws and `status` stays `active`. |
+| **Class 3 remote gateway (cannot be same-transaction)** | llm providers / models / block-unblock / budget | remote succeeded → one local audit row. **On failure retry once; if it still fails, log `log.error('audit_write_failed', {action, target})` and still return success** (the remote has already taken effect, it cannot be rolled back). This is the **only** class allowed to have "taken effect while the ledger may be missing", and it must keep an error-level log, no more silent `.catch(() => {})` |
 
-**为什么类 3 不 fail-closed**：网关侧改动已经生效，回 500 会让管理员以为没改成、反复重试（provider 名唯一约束会撞）。
-把「账可能缺」变成**可观测**（error 日志 + §6 的覆盖闸 + 现网零行的定期对账）比假装原子更诚实。
+**Why class 3 is not fail-closed**: the gateway-side change has already taken effect; returning 500 would make the admin think it did not change and retry repeatedly (the provider-name unique constraint would collide).
+Making "the ledger may be missing" **observable** (an error log + the §6 coverage gate + a periodic reconciliation against the zero-rows-in-production fact) is more honest than pretending atomicity.
 
-**为什么类 2 必须同事务（#986 片 A3 已修）**：旧实现里 `admin.user_created` 在 COMMIT **之后**才写，`writeUserCreatedAudit`
-自己还 `.catch(() => {})`——**建号成功而账缺**，正是 #698 在 settings 上已经修掉、用户类当时漏的那个病。
-现：审计移进 `COMMIT` 前、去吞错 ⇒ 审计 INSERT 失败连带用户 INSERT 一起 `ROLLBACK`，用户不存在。
-真库实证见 `portal/test/audit-user-writes-real-db.test.js`（用 `ALTER TABLE audit_log ADD CONSTRAINT … CHECK` 让审计必失败）。
+**Why class 2 must be same-transaction (#986 slice A3 already fixed it)**: in the old implementation `admin.user_created` was written only **after** COMMIT, and `writeUserCreatedAudit`
+itself had a `.catch(() => {})` — **account created while the ledger is missing**, exactly the disease #698 had already fixed on settings but that the user class missed at the time.
+Now: the audit is moved before `COMMIT`, the swallowing removed ⇒ an audit INSERT failure rolls back the user INSERT together via `ROLLBACK`, the user does not exist.
+Real-database proof in `portal/test/audit-user-writes-real-db.test.js` (using `ALTER TABLE audit_log ADD CONSTRAINT … CHECK` to make the audit inevitably fail).
 
-**为什么改用户也必须同事务（本轮修）**：旧 `updateUser` **根本不在事务里**——SELECT、UPDATE、审计全是各自独立的 `pool.query`，
-中间无 `BEGIN`/`COMMIT`，审计又走 `recordAdminAudit` 的 `.catch(() => {})` ⇒ **改成功而账缺**；且并发 PATCH 下 SELECT 与 UPDATE
-之间被人改过会使 `changes` 的 `from` 过期（甚至 `from === to` 把真实变化滤成不记）。本文档与 `http.js` 的 marker 曾声称「用户建
-改删现也同事务」——对**改**而言当时是假的。现：`updateUser` 自开 `client`，`BEGIN` → `SELECT … FOR UPDATE`（行锁串行）→ UPDATE
-→ `writeAuditOrThrow`（严格写、不吞错）→ `COMMIT`，失败 `ROLLBACK` 并抛。真库实证：`audit-user-writes-real-db.test.js` 里让
-`admin.user_updated` 的审计 INSERT 必失败 ⇒ `updateUser` 抛错且 `mail_otp_enabled` 仍是旧值（真库上「改」确实随 `ROLLBACK` 回滚）。
+**Why updating a user must also be same-transaction (fixed this round)**: the old `updateUser` was **not in a transaction at all** — SELECT, UPDATE, and the audit were each an independent `pool.query`,
+with no `BEGIN`/`COMMIT` in between, and the audit went through `recordAdminAudit`'s `.catch(() => {})` ⇒ **change succeeded while the ledger is missing**; and under concurrent PATCH, if someone changed it between SELECT and UPDATE
+the `from` in `changes` would go stale (even `from === to` would filter a real change into nothing recorded). This document and the marker in `http.js` once claimed "user create/
+update/delete are also same-transaction now" — for **update** that was false at the time. Now: `updateUser` opens its own `client`, `BEGIN` → `SELECT … FOR UPDATE` (row-lock serialization) → UPDATE
+→ `writeAuditOrThrow` (strict write, no swallowing) → `COMMIT`, on failure `ROLLBACK` and throw. Real-database proof: in `audit-user-writes-real-db.test.js` making
+the audit INSERT of `admin.user_updated` inevitably fail ⇒ `updateUser` throws and `mail_otp_enabled` stays at its old value (on a real database "update" really does roll back with `ROLLBACK`).
 
-**末位 active admin 不变量与 advisory lock 的覆盖范围（A4 四轮评审现状声明，非本单修）**：`updateUser`（降级/停用）与
-`deleteUser`（停用）共用同一把全局事务级 `pg_advisory_xact_lock`（`admin.js` 的 `LAST_ADMIN_LOCK_KEY=74452313`），串行「会让
- active admin 集合变小」的写，配合锁内 count 的 `last_admin` 护栏，保证「至少留一名 active admin」不被这两条管理台路径
-并发清零。**但这把锁目前只覆盖这两条路径**：`provisioner.js`（自动开通/对齐写 `users.status`/`role`）、`git-credential.js`
-（重置凭据可能停用/降级目标）、`offboarding.js`（下线流水将用户置非 active）这三条自动路径同样能把用户移出 active admin
-集合，却**尚未取这把锁**——跨路径仍可并发把集合清零。本单只记录该缺口、不接这三条入锁；**接入由 issue #1001 承接**（谁还没
-接入：provisioner / git-credential / offboarding）。在此之前，「全平台都守住了末位 admin」这句话并不成立。
+**The last-active-admin invariant and the advisory lock's coverage (A4 four-round review status statement, not fixed by this ticket)**: `updateUser` (demote/disable) and
+`deleteUser` (disable) share the same global transaction-level `pg_advisory_xact_lock` (`LAST_ADMIN_LOCK_KEY=74452313` in `admin.js`), serializing writes "that would make the
+active admin set smaller", combined with the in-lock count `last_admin` guardrail, to guarantee "keep at least one active admin" is not zeroed out concurrently by these two admin-console paths.
+**But this lock currently covers only these two paths**: `provisioner.js` (auto-provision/reconcile writes `users.status`/`role`), `git-credential.js`
+(resetting a credential may disable/demote the target), `offboarding.js` (the offboarding flow sets the user non-active) — these three automatic paths can equally move a user out of the active admin
+set, yet **do not yet take this lock** — across paths the set can still be zeroed out concurrently. This ticket only records the gap and does not wire these three into the lock; **onboarding is carried by issue #1001** (who has not
+been onboarded yet: provisioner / git-credential / offboarding). Until then, the sentence "the whole platform upholds the last admin" does not hold.
 
 ---
 
