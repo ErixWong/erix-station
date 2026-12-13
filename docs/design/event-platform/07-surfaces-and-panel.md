@@ -288,7 +288,7 @@ Reason: those are either the destructive combinations of [10](05-first-macros.md
 
 ---
 
-## 7. 数据形状（只写形状，不写 DDL）
+## 7. Data shape (shape only, no DDL)
 
 ```
 macro_templates
@@ -323,23 +323,23 @@ macro_assignments   id · template_id · user_id · session_id(nullable) · cwd(
                     until(nullable) · enabled · last_evaluated_at
 ```
 
-⚠ `macro_runs` 的 `UNIQUE` 是**幂等的唯一执行点**。没有它，
-状态型模板会每分钟发一次，回灌型模板会无限循环。
+⚠ The `UNIQUE` on `macro_runs` is **the single enforcement point of idempotency**. Without it,
+state-style templates would fire once a minute and feed-back templates would loop forever.
 
-### ⚠ `status` 与 `criterion` 必须是两列（2026-11-16 修，审计 blocker）
+### ⚠ `status` and `criterion` must be two separate columns (fixed 2026-11-16, audit blocker)
 
-初稿把两者合成一列 `state`，并用它做幂等键 —— **那是错的**：
+The first draft merged them into a single column `state` and used that as the idempotency key —— **that was wrong**:
 
-| | 用途 | 会变吗 |
+| | Purpose | Does it change |
 |---|---|---|
-| `status` | 生命周期（pending → running → done） | **会变** |
-| `criterion` | 哪条判据产生的这次触发 | 不变 |
+| `status` | lifecycle (pending → running → done) | **it changes** |
+| `criterion` | which criterion produced this trigger | it does not |
 
-把 `status` 放进唯一键 ⇒ 一条记录从 `pending` 走到 `done` 之后唯一键就变了
-⇒ **同一触发可以被再次 claim，幂等直接失效**。
+Putting `status` inside the unique key ⇒ once a row walks from `pending` to `done` the unique key has changed
+⇒ **the same trigger can be claimed again and idempotency fails outright**.
 
-⇒ 幂等键 = `(assignment_id, anchor, criterion, bucket)`，**不含 `status`**。
-`bucket` 的含义：状态型事件的分档/日期桶；M9 上是触发它的 run id。
+⇒ the idempotency key = `(assignment_id, anchor, criterion, bucket)`, **it does not contain `status`**.
+What `bucket` means: the bucket / date bucket of a state-style event; on M9 it is the id of the run that triggered it.
 
 ---
 
