@@ -5550,33 +5550,33 @@ When the frontend develops on this document alone:
 
 ---
 
-## 9. 内部端点（internal）：容器 → portal
+## 9. Internal endpoints (internal): container → portal
 
-> **实现状态（WP3a，2026-09）**：本节 U1–U12 + `GET /stream` 已由 `portal/src/internal.js` 实现（纯 DB 逻辑）+ `portal/src/http.js` 路由（Bearer token 鉴权 + `X-Claim-Token` 租约校验），并经 `portal/integration/wp3a-e2e.mjs` 真机实测（claim/状态机/事件 seq/re-claim/并发 claim/SSE 下行/mock 网关注入链）。**U13（run 终态产物上传，issue #64 R1）已随 `portal/src/artifacts.js` 实现**：body = tar.gz 字节流 + `X-Sha-256`，终态后租约已释放故**不校验 X-Claim-Token**（鉴权 = per-container token + run 属主校验），大小上限 `ERIX_ARTIFACT_MAX_BYTES`（默认 20MB），落盘 `ERIX_ARTIFACTS_ROOT/<runId>.tar.gz` + 写 `artifacts` 表（`manifest` jsonb，迁移 0005）。与契约的两处实现口径：① U7 recall 已实现为最小子串扫描（不返回 501）；② 读端点（U6/U7/U11；~~U9~~ 已随 #640 退役）在 **run 终态后放宽租约校验**（终态仍可读，与 §9.7/§9.8「终态 run 仍可读」一致）——非终态 run 仍严格校验 `X-Claim-Token`。U5 的 fold 更新（同 dedupKey、`folded` false→true）视为合法 UPDATE（runner §9.3）。
+> **Implementation status (WP3a, 2026-09)**: the U1–U12 of this section + `GET /stream` are implemented by `portal/src/internal.js` (pure DB logic) + the `portal/src/http.js` routes (Bearer token authentication + `X-Claim-Token` lease validation), and were measured on a real machine by `portal/integration/wp3a-e2e.mjs` (claim/state machine/event seq/re-claim/concurrent claim/SSE downstream/mock gateway injection chain). **U13 (run terminal-state artifact upload, issue #64 R1) is implemented alongside `portal/src/artifacts.js`**: body = the tar.gz byte stream + `X-Sha-256`, and because the lease is already released after the terminal state **X-Claim-Token is not validated** (authentication = per-container token + ownership check of the run), the size cap is `ERIX_ARTIFACT_MAX_BYTES` (default 20MB), it lands as `ERIX_ARTIFACTS_ROOT/<runId>.tar.gz` + writes the `artifacts` table (`manifest` jsonb, migration 0005). Two implementation rulings against the contract: ① U7 recall is implemented as a minimal substring scan (it does not return 501); ② the read endpoints (U6/U7/U11; ~~U9~~ retired with #640) **relax the lease validation after the run reaches its terminal state** (the terminal state stays readable, consistent with §9.7/§9.8 "a terminal run is still readable")——a non-terminal run still validates `X-Claim-Token` strictly. The fold update of U5 (same dedupKey, `folded` false→true) counts as a legitimate UPDATE (runner §9.3).
 
-> 本节的唯一事实来源是 [`../design/runner-integration.md`](../design/runner-integration.md)（下称「runner §x」）§4（portal ↔ agentd 协议）、§7（事件批量与 seq）、§9（store adapter 契约）、§11（凭据模型）；配套数据表见 [`../data/schema.sql`](../data/schema.sql)（`run_events.client_event_id`、`run_queue` 租约字段、`transcript_rounds.record`）与[规格](../design/fde-platform.md) §10.3。端点编号 U1–U12 与 runner §4.2 一一对应。
+> The single source of truth of this section is [`../design/runner-integration.md`](../design/runner-integration.md) (below: "runner §x") §4 (the portal ↔ agentd protocol), §7 (event batching and seq), §9 (the store adapter contract), §11 (the credential model); the companion data tables are in [`../data/schema.sql`](../data/schema.sql) (`run_events.client_event_id`, the `run_queue` lease fields, `transcript_rounds.record`) and the [spec](../design/fde-platform.md) §10.3. The endpoint numbers U1–U12 map one-to-one onto runner §4.2.
 >
-> ⚠ **编号空洞是有原因的（issue #640）**：run snapshot 那一族（U8/U9 与 session 侧对应端点）自
-> erix-agent 0.33.0 起引擎不再调用 ⇒ 四个端点已删、表由迁移 `0041` 撤掉，**编号不回收**（U8/U9/S3/S4
-> 这些号在历史 PR 与旧 runner 日志里还要被引用）。旧 agentd 若仍打这些路径，拿到的是 `404 not_found`。
+> ⚠ **The numbering hole has a reason (issue #640)**: the run snapshot family (U8/U9 and the matching session-side endpoints) is
+> no longer called by the engine since erix-agent 0.33.0 ⇒ the four endpoints were deleted and the tables were dropped by migration `0041`, **the numbers are not recycled** (U8/U9/S3/S4
+> these numbers are still cited in historical PRs and old runner logs). An old agentd that still hits those paths gets `404 not_found`.
 
-三条要点：
+Three key points:
 
-- **经 Traefik 暴露给容器（H-B D-5，issue #5）**：本节端点经 `https://station.<base>/api/internal/*` 可达——容器内把 `station.<base>` 解析到本 FDE 的 bridge 网关 IP（`--add-host`），Traefik(host:443) 以 `ipAllowList`（由 `fde_networks` 精确派生，每 `subnet` 一条 `/29` 或 `/28`，topology.md §5.1）限源后回环到 portal `127.0.0.1:8080`（topology.md §4-L3/§5）。portal 对 `/api/internal` 前缀不做 forwardAuth（鉴权靠 per-container token，审计由端点自身写 `audit_log` 关键动作）。调用方只有 FDE 容器内的 `station-agentd`（runner §4.1）。
-- **认证**：每个请求 `Authorization: Bearer <per-container token>`。完整生命周期（schema.sql `containers` / model.md §1.4）：portal 在建容器或轮换时**生成原文**，原文**仅用于注入容器 env `ERIX_STATION_TOKEN`**、**仅 agentd 持有**（fork worker 时从 env 剔除，runner §3）；DB **只存哈希**（`runner_token_hash`）+ 代次（`token_generation`），并记录吊销/轮换时刻（`revoked_at` / `rotated_at`）——portal **永不从 DB 取回原文**。轮换（新代次 `token_generation + 1`）或吊销（`revoked_at` 置位 / `state` 停用）后，旧 token 立即失效（校验时按代次比对哈希，失配 → `401 token_revoked`）。portal 由 token 解出 `container_id` / `user_id`，后续所有 `:id` 资源校验归属该容器——**token 只能操作本 FDE 的资源，越权一律 404/403**（与 §1.2 同口径：不泄露存在性）。
-- **背景**：容器**不直连 DB**——所有平台状态写入（事件 / transcript / checkpoint / 用量 / 审批 / 状态收敛）都经本节端点由 portal 落库，Postgres 的业务写方只有 portal（决策者 2026-09，issue #3 评论，D1'/D2'）。本设计取代原「容器写 DB + portal 推容器 :3000」方案（runner §11.2：容器零监听、零入站）。
+- **Exposed to the container through Traefik (H-B D-5, issue #5)**: the endpoints of this section are reachable at `https://station.<base>/api/internal/*`——inside the container `station.<base>` resolves to the bridge gateway IP of this FDE (`--add-host`), and Traefik (host:443), after restricting the source by `ipAllowList` (derived exactly from `fde_networks`, one `/29` or `/28` per `subnet`, topology.md §5.1), loops back to portal `127.0.0.1:8080` (topology.md §4-L3/§5). portal does no forwardAuth for the `/api/internal` prefix (authentication relies on the per-container token, and the audit is written by the endpoints themselves into `audit_log` for the key actions). The only caller is `station-agentd` inside the FDE container (runner §4.1).
+- **Authentication**: every request carries `Authorization: Bearer <per-container token>`. The full lifecycle (schema.sql `containers` / model.md §1.4): portal **generates the plaintext** when it creates a container or rotates it, the plaintext is **used only to inject the container env `ERIX_STATION_TOKEN`** and **is held only by agentd** (removed from the env when forking the worker, runner §3); the DB **stores only the hash** (`runner_token_hash`) + the generation (`token_generation`), and records the revocation/rotation moments (`revoked_at` / `rotated_at`)——portal **never fetches the plaintext back from the DB**. After a rotation (new generation `token_generation + 1`) or a revocation (`revoked_at` set / `state` disabled), the old token is invalid immediately (validation compares the hash by generation, mismatch → `401 token_revoked`). portal derives `container_id` / `user_id` from the token, and every later `:id` resource is checked as belonging to that container——**a token can only operate the resources of its own FDE, and any overreach is uniformly 404/403** (the same wording as §1.2: no leakage of existence).
+- **Background**: the container **does not connect to the DB directly**——every platform-state write (events / transcript / checkpoint / usage / approval / state convergence) goes through the endpoints of this section and is persisted by portal, and the only business writer to Postgres is portal (the decision-maker 2026-09, the issue #3 comment, D1'/D2'). This design replaces the original "the container writes the DB + portal pushes to the container's :3000" scheme (runner §11.2: the container has zero listeners and zero inbound).
 
-**与公开端点章节的关系**：§0.1 清单的公开端点面向**浏览器 + session cookie**（§2.5）；本节 internal 端点面向**容器 + per-container token**——两套认证不互通，session cookie 不能调 internal 端点，per-container token 也不能调公开端点。
+**Relationship to the public-endpoint chapters**: the public endpoints of the §0.1 list face **the browser + the session cookie** (§2.5); the internal endpoints of this section face **the container + the per-container token**——the two authentication schemes do not interoperate, a session cookie cannot call an internal endpoint, and a per-container token cannot call a public endpoint either.
 
-### 9.1 总览
+### 9.1 Overview
 
-| 项 | 取值 |
+| Item | Value |
 |---|---|
-| Base URL | `https://station.<base>/api/internal`（容器内 `--add-host station.<base>:<本 FDE 网关 IP>`，经 Traefik host:443，H-B D-5） |
-| 认证头 | `Authorization: Bearer <per-container token>`（每请求） |
-| 租约凭证头 | `X-Claim-Token: <claim_token>`——claim 之后的 run 级端点（U2/U3/U5–U12，含读端点 U6/U7；**U9 已退役，#640**）携带；portal 校验「该 run 当前有效租约 = 此 token」，不匹配 → `409 lease_lost`（防 re-claim 后旧 agentd 双写，runner §4.2/§6.4） |
-| 长驻连接 | `GET .../stream`（SSE 下行，§9.12）+ 循环 `POST .../claim`（长轮询，§9.3）；其余为短请求 |
-| 语义基调 | **at-least-once + 幂等**：所有写端点携带客户端幂等键，portal 端 DB 唯一约束兜底；agentd 对所有 5xx/网络错误无限指数退避重试（§9.13） |
+| Base URL | `https://station.<base>/api/internal` (inside the container `--add-host station.<base>:<this FDE gateway IP>`, through Traefik host:443, H-B D-5) |
+| Authentication header | `Authorization: Bearer <per-container token>` (every request) |
+| Lease credential header | `X-Claim-Token: <claim_token>`——carried by the run-level endpoints after claim (U2/U3/U5–U12, including the read endpoints U6/U7; **U9 is retired, #640**); portal validates that "the current valid lease of that run = this token", and a mismatch → `409 lease_lost` (prevents an old agentd from double-writing after a re-claim, runner §4.2/§6.4) |
+| Long-lived connections | `GET .../stream` (SSE downstream, §9.12) + a looping `POST .../claim` (long polling, §9.3); the rest are short requests |
+| Semantic keynote | **at-least-once + idempotent**: every write endpoint carries a client idempotency key, with a DB unique constraint on the portal side as the backstop; agentd retries every 5xx/network error with unbounded exponential backoff (§9.13) |
 
 ### 9.2 端点清单
 
