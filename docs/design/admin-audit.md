@@ -22,7 +22,7 @@
 | Page | `portal/frontend/src/views/AdminAuditView.vue` (mounted in the observe group of `AdminLayout.vue:102`) |
 | Contract | `docs/api/portal.md` §4.25 (from `:4990`), `docs/data/model.md` §1.15 (`:372`) |
 
-### 1.2 Measured against production (`station-db`, read-only SELECT, 2026-12-01)
+### 1.2 [measured] on the live deployment (`station-db`, read-only SELECT, 2026-12-01)
 
 Production `audit_log` has **55 distinct actions** in total, about 4 thousand rows. Shape of the distribution (excerpt):
 
@@ -71,7 +71,7 @@ none of them land in the ledger. The consequence: the two things most worth seei
 User decision (2026-12-01): **every admin login must be recorded, including login failure**.
 
 **Why LiteLLM's own ledger cannot replace this (verified live, 2026-12-01)**: the `litellm` database does have `LiteLLM_AuditLog`
-(columns `changed_by` / `before_value` / `updated_values`, exactly the shape we want), but **measured 0 rows in production**;
+(columns `changed_by` / `before_value` / `updated_values`, exactly the shape we want), but **[measured]** 0 rows on the live deployment;
 and even if it were filled it cannot answer this question: portal calls LiteLLM with **the same** `masterKey` (`llm.js:104`),
 so `changed_by` will always be the same person ⇒ "which platform admin made the change" is **unavailable** on that side.
 ⇒ changes to LLM provider / model / budget must still be written into this site's `audit_log` (§9 slice A2).
