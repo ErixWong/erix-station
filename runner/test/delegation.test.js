@@ -588,9 +588,11 @@ test('D15 worker 心跳接线：走 SHELL_LIVENESS.heartbeat（不走 emitEvent�
 // ② 那一行日志必须存在、必须是 warn、必须逐字带上「第几轮 / 预算多少 / 花了多久」。
 // ---------------------------------------------------------------------------
 test('#1128 D16 子 run 撞 max_rounds_cap：名册仍落 failed，日志出 warn 并带 rounds/maxRounds/elapsedMs', async () => {
+  // 时钟**必须递进**：定值时钟下 `elapsedMs` 恒为 0，那条断言就是空转（评审指出的空转面）。
+  let ticks = 0;
   const h = harness({
     engineResult: { finalText: 'half', termination: { reason: 'max_rounds_cap' }, rounds: 8 },
-    clock: () => 1_000,
+    clock: () => (ticks += 1_000),
   });
 
   const run = await h.delegation.execute({ action: 'run', task: 't' }, parentContext());
@@ -608,7 +610,8 @@ test('#1128 D16 子 run 撞 max_rounds_cap：名册仍落 failed，日志出 war
   assert.equal(f.maxRounds, 8, '「轮预算是多少」必须逐字进日志（harness 未覆盖 ⇒ = DEFAULT_CHILD_MAX_ROUNDS）');
   assert.equal(f.reason, 'max_rounds_cap');
   assert.equal(f.normalized, 'max_rounds_cap');
-  assert.ok(Number.isFinite(f.elapsedMs), `elapsedMs 必须是有限数：${f.elapsedMs}`);
+  assert.ok(Number.isSafeInteger(f.elapsedMs) && f.elapsedMs > 0,
+    `elapsedMs 必须是递进时钟算出的正数：${f.elapsedMs}（定值 0 就说明 startedAt 没在引擎那一发之前取）`);
   assert.equal(Object.hasOwn(f, 'state'), false,
     '日志里不许硬写 state=completed（对撞墙是错的；终态归库的映射表判）');
 });

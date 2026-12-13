@@ -327,6 +327,11 @@ test('#1128 worker.js 接线形状：成功/失败两路都接，且轮预算只
     `worker.js 里 maxRoundsCapNotice({ 出现 ${calls.length} 次，应为 2（成功路径 + 失败路径各一处）`);
   assert.ok(src.includes('maxRounds: maxRoundsBudget,'),
     'config.run.maxRounds 必须读那唯一一份预算快照，否则告警里的 maxRounds 不是引擎真的预算');
-  assert.ok(!src.includes('maxRounds: parseMaxRounds(process.env.ERIX_MAX_ROUNDS),'),
-    'worker.js 又出现第二处 parseMaxRounds ⇒ 两本账回潮（run 中途 env 变时告警与引擎预算会分叉）');
+  // ⚠ 上面那条 `includes` 本身**拦不住**回潮：告警那两处调用也含同样的片段。真正钉住「引擎入参
+  // 读的是快照」的是下面这条——全文件只允许出现一次 `parseMaxRounds(process.env.ERIX_MAX_ROUNDS)`
+  // （声明处）；写回 config 里就是第二次，两本账当场变红。
+  const reads = src.match(/parseMaxRounds\(process\.env\.ERIX_MAX_ROUNDS\)/g) ?? [];
+  assert.equal(reads.length, 1,
+    `\`parseMaxRounds(process.env.ERIX_MAX_ROUNDS)\` 在 worker.js 里出现 ${reads.length} 次，`
+    + '只允许 1 次（那唯一一份 maxRoundsBudget 的声明）；第二处 = 告警与引擎预算可能分叉');
 });

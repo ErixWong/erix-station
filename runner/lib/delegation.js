@@ -338,7 +338,7 @@ export function createStationDelegation(o = {}) {
         childRunId,
         reason: rawReason ?? reason,
         normalized: reason,
-        rounds: Number.isFinite(result?.rounds) ? result.rounds : null,
+        rounds: Number.isSafeInteger(result?.rounds) ? result.rounds : null,
         maxRounds: childMaxRounds,
         elapsedMs: clock() - startedAt,
       });
