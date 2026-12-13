@@ -1299,19 +1299,19 @@ User-facing "my own quota". **Same-source projection as the admin side §4.10**:
 > **Why gateway errors are not swallowed**: `getSelfQuota` only converts the `LlmError(code='not_found')` thrown by the underlying `getFdeBudget` into `no_binding`; `LlmGatewayError` / other exceptions are **thrown up as-is**. Implementation: `getSelfQuota` / `createQuotaCache` in `portal/src/llm.js`; behavior is authoritative in `portal/test/llm-quota-self.test.js`.
 > **The `model` field (#1092: show the current main model even with no session)**: `quota.model` = the currently configured main-model name, **the same source of truth** as the `model` in the session-detail DTO —— `fde_llm_bindings.main_model_name` (`config.main.name` from `getFdeLlmConfig`), merely **riding along on quota** (zero new requests) so the top-bar "current model" badge can render even with **no session at all** (the top bar is a global location; "current model" is FDE-level info, independent of any session). **But the refresh timing differs from the session DTO**: this field goes through the **30s in-process cache** of `ctx.selfQuotaCache` (the "Cache" row in the table above), whereas the session DTO refreshes immediately with `openSession` / `refreshSession` (run terminal state)——so the frontend badge prefers the **session value** (`store.sessionModel || quota.model`) and only falls back to this field when there is no session. **(The staleness window introduced by session-value preference: if the binding is changed while a session is idle, the session value may keep showing the old name until the next session-detail refresh (`openSession` / run-terminal `refreshSession`); at that point quota's polling updates do not override the session value——this is deliberate (within a session the display follows the value that session read), not a defect.** With `reason: "no_binding"` (no active binding) `quota` as a whole is `null`, so **naturally there is no `model`** (`getFdeBudget` throws `not_found` before hitting the gateway keyInfo, so it cannot be obtained at all); when an old backend does not carry the key the frontend treats it as `undefined` ⇒ **do not display, do not fill in with an empty string / placeholder**.
 
-### 2.15 `GET /api/me/llm-usage?days=30`（#808：普通 FDE 读自己的近 N 天用量）
+### 2.15 `GET /api/me/llm-usage?days=30` (#808: ordinary FDE reads their own usage over the last N days)
 
-用户面「我自己的用量」。**直接委托** `getFdeBudgetUsage`（不复制逻辑），投影与上限与管理侧 §4.10 usage 逐字一致。人同样**只取 `session.user.fde_name`**，无参数面。
+User-facing "my own usage". **Directly delegates** to `getFdeBudgetUsage` (no logic duplication); the projection and caps are verbatim-identical to the admin side §4.10 usage. The person is likewise taken **only from `session.user.fde_name`**, no parameter surface.
 
-| 项 | 口径 |
+| Item | Convention |
 |---|---|
-| 方法 + 路径 | `GET /api/me/llm-usage?days=30`（非 GET ⇒ `405 method_not_allowed`）|
-| 参数 `days` | 缺省 30；**只要出现 `days`（含空串 `?days=`）就必须是 1–90 的整数**，否则 `400 validation_failed` + `details.field='days'`（逐字对齐管理侧 `/api/admin/fdes/:fde/llm/usage`）|
-| 鉴权 | `requireSession`（未认证 ⇒ `401`）；普通 FDE 与 admin 都只能读**自己**|
-| 成功 `200` | `{ days: [{ date, spend, prompt_tokens, completion_tokens, total_tokens, api_requests }], totals: { spend, total_tokens } }`（日期区间按本地 UTC+8 算，向 LiteLLM 传 `timezone=480`；形状逐字同 §4.10 usage）|
-| 错误 | `401`；`400 validation_failed`（`details.field='days'`：非整数 / <1 / >90）；`400 fde_name_required`；`405`；`404 not_found`（无 active 绑定）；`5xx` `LlmGatewayError` |
+| Method + path | `GET /api/me/llm-usage?days=30` (non-GET ⇒ `405 method_not_allowed`) |
+| Parameter `days` | default 30; **whenever `days` appears (including the empty `?days=`) it must be an integer 1–90**, otherwise `400 validation_failed` + `details.field='days'` (verbatim-aligned with the admin side `/api/admin/fdes/:fde/llm/usage`) |
+| Auth | `requireSession` (unauthenticated ⇒ `401`); ordinary FDE and admin can both only read **themselves** |
+| Success `200` | `{ days: [{ date, spend, prompt_tokens, completion_tokens, total_tokens, api_requests }], totals: { spend, total_tokens } }` (the date range is computed in local UTC+8, passing `timezone=480` to LiteLLM; shape verbatim-identical to §4.10 usage) |
+| Errors | `401`; `400 validation_failed` (`details.field='days'`: non-integer / <1 / >90); `400 fde_name_required`; `405`; `404 not_found` (no active binding); `5xx` `LlmGatewayError` |
 
-> 本端点**不走 30s 缓存**（只 `llm-quota` 缓存）：日聚合比额度读重，但用量变化不敏感于 30s，且默认只给一个固定窗口（30 天），无需再加缓存层。实现见 `portal/src/llm.js` 的 `getSelfUsage`。
+> This endpoint **does not use the 30s cache** (only `llm-quota` caches): the daily aggregation is heavier than the quota read, but usage changes are not sensitive to 30s, and by default only a fixed window (30 days) is given, so no extra cache layer is needed. Implementation: `getSelfUsage` in `portal/src/llm.js`.
 
 ---
 
