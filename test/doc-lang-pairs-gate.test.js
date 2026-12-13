@@ -44,6 +44,7 @@ const WHITELIST = [
   'docs/design/event-platform/07-surfaces-and-panel.md',
   'docs/design/event-platform/08-watch-and-review.md',
   'docs/design/event-platform/09-observability.md',
+  'docs/design/event-platform/10-implementation-contract.md',
 ];
 
 function runRepo() {
@@ -192,6 +193,11 @@ const GREEN_FILES = {
     '# English\n\n> **Language:** English · [简体中文](09-observability.zh.md)\n\nBody.\n',
   'docs/design/event-platform/09-observability.zh.md':
     '# 中文\n\n> **语言：** [English](09-observability.md) · 简体中文\n\n正文。\n',
+  // docs(261213-06)：docs/design/event-platform/10-implementation-contract.md 语言对——夹具跟着白名单走。
+  'docs/design/event-platform/10-implementation-contract.md':
+    '# English\n\n> **Language:** English · [简体中文](10-implementation-contract.zh.md)\n\nBody.\n',
+  'docs/design/event-platform/10-implementation-contract.zh.md':
+    '# 中文\n\n> **语言：** [English](10-implementation-contract.md) · 简体中文\n\n正文。\n',
 };
 
 /** @param {{ files?: Record<string, string> }} [spec] */
