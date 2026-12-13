@@ -3533,20 +3533,20 @@ an upload that succeeds but that the user/agent cannot write to afterwards is a 
 
 ---
 
-### 4.15 管理台上传上限（`/api/admin/upload/settings`，issue #485 片 A）
+### 4.15 Admin console upload cap (`/api/admin/upload/settings`, issue #485 slice A)
 
-**一句话**：单文件上限从「启动期 env + 重建容器」变成「管理台一个数字，**下一次上传就生效**」。
-真相在 `upload_settings`（迁移 `0036`，单行表）；`FILE_UPLOAD_MAX_BYTES` 降级成兜底值（`docs/env.md` §10.1）。
+**In one sentence**: the single-file cap went from "an env var at startup + rebuild the container" to "one number in the admin console, **effective on the next upload**".
+The truth lives in `upload_settings` (migration `0036`, a single-row table); `FILE_UPLOAD_MAX_BYTES` has been demoted to a fallback value (`docs/env.md` §10.1).
 
-**为何不缓存**（与 §4.12 的 `mail_settings` 刻意不同）：登录是热路径，所以 `mail-provider` 带 60s TTL；
-上传不是。一次上传多一次单行主键 `SELECT`（按 `id = 1` 取一行）换掉「改完要等一分钟」——加缓存只是把
-「必须重启」换成「必须等 60s」，判据并没有被满足（因此写侧也不需要 `invalidate()`：没东西可失效）。
-⚠ 这条论证**不带毫秒数**：本仓没量过这条查询的耗时，写死数字就是一句代码证明不了的声称。取舍也不依赖它——要判断的是「一次额外的单行查询」换「下一次上传就
-生效」值不值，不是「几毫秒够不够快」。日后真要为它做容量测算，先测（同一条上传路径、真 PG、报上现场条件）再谈缓存。
+**Why no cache** (deliberately different from §4.12's `mail_settings`): login is a hot path, so `mail-provider` carries a 60s TTL;
+an upload is not. One extra single-row primary-key `SELECT` per upload (fetching the one row with `id = 1`) in exchange for getting rid of "wait a minute after saving" —— adding a cache would merely
+swap "must restart" for "must wait 60s", and the criterion still would not be met (which is also why the write side needs no `invalidate()`: there is nothing to invalidate).
+⚠ this argument **carries no millisecond figure**: this repository has never measured that query's duration, and a hard-coded number would be a claim the code cannot prove. The trade-off does not depend on it either —— what has to be judged is whether "one extra single-row query" in exchange for "effective on the next
+upload" is worth it, not whether "a few milliseconds are fast enough". If anyone ever really does capacity planning for it, measure first (the same upload path, real PG, report the on-site conditions) before talking about a cache.
 
 #### 4.15-1 `GET /api/admin/upload/settings`
 
-`200`（**表不存在 / DB 读失败也是 200** —— 配置面坏了不该让管理台这一页白屏）：
+`200` (**a missing table / a failed DB read is also a 200** —— a broken configuration side must not leave this admin page blank):
 
 ```json
 {
@@ -3559,18 +3559,18 @@ an upload that succeeds but that the user/agent cannot write to afterwards is a 
   "defaultMaxFileBytes": 33554432,
   "limits": { "minBytes": 1048576, "maxBytes": 1073741824 },
   "updatedAt": "2026-11-16T02:00:00.000Z",
-  "updatedBy": "<uuid 或 null>"
+  "updatedBy": "<uuid or null>"
 }
 ```
 
-| 字段 | 语义 |
+| Field | Semantics |
 |---|---|
-| `maxFileBytes` | **当前生效值**（= 下一次上传用的那个数），不是「上次保存回显的那个数」|
-| `source` | 来源：`db` / `env` / `default` —— 「现在到底听谁的」不许靠猜，UI 必须显示 |
-| `reason` | `source ≠ db` 的原因：`null`（DB 生效）/ `no_row`（未配置）/ `invalid_db_value`（有行但值不可用）/ `read_failed`（表缺失或 DB 抛错）/ `read_timeout`（查询发出去但 `UPLOAD_SETTINGS_READ_TIMEOUT_MS` 内没回；行为与 `read_failed` 同：回落、不 500、不挡上传）|
-| `dbMaxFileBytes` | DB 里那个**可用**值（不可用 / 无行 ⇒ `null`）|
-| `envMaxFileBytes` / `envIsExplicit` | env 那一档的值，以及「env 里是否真的显式写了 `FILE_UPLOAD_MAX_BYTES`」（给了但非法 ⇒ `false`）|
-| `limits` | 写侧允许的区间（UI 可拿它做前置提示，但**服务端才是闸**）|
+| `maxFileBytes` | the **currently effective value** (= the number the next upload will use), not "the number the last save echoed back" |
+| `source` | where it comes from: `db` / `env` / `default` —— "whose call wins right now" must not be left to guessing, the UI has to display it |
+| `reason` | why `source ≠ db`: `null` (DB in effect) / `no_row` (nothing configured) / `invalid_db_value` (a row exists but its value is unusable) / `read_failed` (table missing or the DB threw) / `read_timeout` (the query went out but nothing came back within `UPLOAD_SETTINGS_READ_TIMEOUT_MS`; the behaviour is the same as `read_failed`: fall back, no 500, do not block the upload) |
+| `dbMaxFileBytes` | the **usable** value sitting in the DB (unusable / no row ⇒ `null`) |
+| `envMaxFileBytes` / `envIsExplicit` | the value of the env tier, and whether `FILE_UPLOAD_MAX_BYTES` was really written explicitly in env (given but invalid ⇒ `false`) |
+| `limits` | the range the write side accepts (the UI may use it for an up-front hint, but **the server is the gate**) |
 
 #### 4.15-2 `PUT /api/admin/upload/settings`
 
@@ -3581,63 +3581,63 @@ Content-Type: application/json
 {"maxFileBytes": 1048576}
 ```
 
-| HTTP | 体 | 何时 |
+| HTTP | Body | When |
 |---|---|---|
-| `200` | 同上 DTO（来自 `RETURNING` ⇒ `maxFileBytes` 就是落库后的生效值）| 保存成功 |
-| `400` | `validation_failed` + `details={field:'maxFileBytes', min_bytes, max_bytes}` | 不是 JSON number（`'1048576'`、`''`、`'1e7'` 全算）、非整数、越界、键缺席；`details.field='body'` = 体不是对象。**不落库** |
-| `403` | `forbidden` | 非管理员 |
-| `405` | `method_not_allowed` | `GET`/`PUT` 之外 |
+| `200` | the same DTO as above (it comes from `RETURNING` ⇒ `maxFileBytes` is exactly the effective value once the row has landed) | saved successfully |
+| `400` | `validation_failed` + `details={field:'maxFileBytes', min_bytes, max_bytes}` | not a JSON number (`'1048576'`, `''`, `'1e7'` all count), not an integer, out of range, the key absent; `details.field='body'` = the body is not an object. **Not persisted** |
+| `403` | `forbidden` | not an administrator |
+| `405` | `method_not_allowed` | anything other than `GET`/`PUT` |
 
-**只接受 JSON number**：HTML `number` input 清空给的是 `''`，而 `Number('') === 0` —— 不拦就是把「没填」
-存成一个 0 字节上限。区间内才落库，所「把上限设成一个根本用不到的数」会当场红，而不是静默落库。
+**Only a JSON number is accepted**: clearing an HTML `number` input yields `''`, and `Number('') === 0` —— not blocking that would take "nothing was
+filled in" and store a cap of 0 bytes. Only values inside the range reach the table, so "setting the cap to a number that can never be used" goes red on the spot instead of landing silently.
 
-#### 4.15-3 优先级与回落（有意的分层，不是「漏了 CHECK」）
+#### 4.15-3 Precedence and fallback (deliberate layering, not "a missing CHECK")
 
-| 位置 | 管什么 | 形态 |
+| Layer | What it governs | Shape |
 |---|---|---|
-| DB（迁移 `0036`）| 物理荒谬 | `CHECK (max_file_bytes > 0)` + `CHECK (id = 1)`（单行是 DB 事实）+ `bigint`（`int` 只到 2 GiB）|
-| JS 写侧（§4.15-2）| 产品区间 1 MiB–1 GiB | 400 `validation_failed`，**当场红** |
-| JS 读侧（§4.14 的 `POST /api/files/upload`）| 任何不可用的行 | **回落 env → 默认** + 一条点名 `upload_settings.max_file_bytes` 与 `FILE_UPLOAD_MAX_BYTES` 的 warn；**永不 500** |
-| JS 读侧的**超时**（复 audit 活一）| 「查询发出去而**不返回**」 | `catch` 抓不到这种情况（不抛错就永远进不了 catch），所以读取外面套 `UPLOAD_SETTINGS_READ_TIMEOUT_MS`（默认 1500ms）：到点 = 读不到 ⇒ 同上回落、`reason=read_timeout`、**只留 debug 不刷 warn**、**上传照常**。没有这一层，「读侧永不抛」是假的——一次卡住的 DB 会把每次上传挂住 |
+| DB (migration `0036`) | physical absurdities | `CHECK (max_file_bytes > 0)` + `CHECK (id = 1)` (the single row is a DB fact) + `bigint` (`int` only reaches 2 GiB) |
+| the JS write side (§4.15-2) | the product range 1 MiB–1 GiB | 400 `validation_failed`, **red on the spot** |
+| the JS read side (§4.14's `POST /api/files/upload`) | any row that is unusable | **fall back to env → default** + one warn naming `upload_settings.max_file_bytes` and `FILE_UPLOAD_MAX_BYTES`; **never a 500** |
+| the JS read side's **timeout** (re-audit item 1) | "the query goes out and **never returns**" | `catch` cannot catch this case (if nothing throws, you never enter catch), so the read is wrapped in `UPLOAD_SETTINGS_READ_TIMEOUT_MS` (default 1500ms): deadline hit = could not read ⇒ the same fallback as above, `reason=read_timeout`, **debug only, no warn spam**, **uploads carry on**. Without this layer, "the read side never throws" is a lie —— one stuck DB would hang every upload |
 
-两个细节值得单独记：
-- **产品区间故意没写进 DB CHECK**。否则「手工把 `max_file_bytes` 改成一个非法值 ⇒ 上传回落而不是 500」
-  这条判据在真机上根本进不去（`UPDATE` 会被 CHECK 拒），只剩单测能测；而且日后改天花板就从
-  「改一个常量」变成「追加一次 DDL」。闸的静态锺点见 `portal/test/migrations.test.js` 的 0035 那一段。
-- **`bigint` 在 node-pg 里回的是字符串**（int8 不自动转 number），所以读侧统一 `::text` + 只认 `/^[0-9]+$/`
-  且必须落在区间内。这里**不许** `Number()` / `parseInt()` 吞下去：`parseInt('1e4') === 1`。
-  于是 `'1e7'` / `' 100 '` / `'0'` / 超安全整数 / 区间外 ⇒ 全部回落（带 warn）；而 JSON number `1e7`（= 10000000）
-  在写侧是合法的（它精确可表示）。这是有意的：**写侧严、读侧呧但从不猜**。
+Two details are worth recording on their own:
+- **The product range was deliberately left out of the DB CHECK**. Otherwise "manually set `max_file_bytes` to an invalid value ⇒ uploads fall back rather than 500"
+  cannot be entered on real hardware at all (the `UPDATE` would be refused by the CHECK), and only unit tests could test it; moreover changing the ceiling later would go from
+  "edit one constant" to "append one more DDL". The static anchor of the gate is the 0035 block in `portal/test/migrations.test.js`.
+- **`bigint` comes back as a string in node-pg** (int8 is not converted to number automatically), so the read side uniformly goes `::text` + only accepts `/^[0-9]+$/`
+  and the value must land inside the range. `Number()` / `parseInt()` are **not allowed** to swallow it here: `parseInt('1e4') === 1`.
+  so `'1e7'` / `' 100 '` / `'0'` / beyond the safe integer range / outside the range ⇒ all fall back (with a warn); whereas the JSON number `1e7` (= 10000000)
+  is legal on the write side (it is exactly representable). This is deliberate: **strict on the write side, lenient on the read side, but never guessing**.
 
-#### 4.15-4 运维口径
+#### 4.15-4 Operations semantics
 
-- 改完**不需要**重启 portal、不需要重建镜像、不需要动 `runner/` 与 FDE 容器。判据是「同一个进程内，
-  保存后下一次上传就按新值走」（`portal/test/upload-settings.test.js` 的 US-8），不是「重启后正确」。
-- `deploy/docker-compose.yml` 那行 `FILE_UPLOAD_MAX_BYTES: ${FILE_UPLOAD_MAX_BYTES:-33554432}` **仍然要留**
-  （portal 服务没有 `env_file`）。但它的角色变了：它设的是**兜底值**，不再是「改了就生效」的旋钮。
-- 审计：每次保存写一条 `admin.upload_settings_updated`（`target='upload_settings'`，
-  `details={max_file_bytes, previous_max_bytes, previous_source}`）—— 只记新值看不出「谁把谁改下来的」。
-- ⚠ **保存在一个显式事务里**（#698 返修后的口径，取代早先的「与保存在同一条 SQL 语句里」）：
-  `upload-settings.js` 的 `BEGIN` → `SELECT … FOR UPDATE`（单独一条）→ upsert → 审计 → `COMMIT`，
-  出错 `ROLLBACK`。要收掉的两个窗口没变（复 audit 活二）：并发保存把 `previous_*` 记成**自己进来之前**
-  的数；审计 `INSERT` 失败 ⇒ 设置已生效而审计一行没有。
-  **为什么不再是单语句**：一条含 data-modifying CTE 的语句里 `FOR UPDATE` **看不见本语句要改的那一行**
-  （postgres:16 实测 ⇒ 旧值恒空 ⇒ 保存恒 500 而值已落库）；去掉它就没有行锁 ⇒ 并发两条保存的
-  `previous_*` 都指向并发前的值（审计链断）。**原子性由事务保证**，不再由「一条语句」保证。
-  调用方**不得**再补一笔 `auth.audit`（会退回两个窗口并多写一条）。判据：`upload-settings.test.js`
-  US-18/19/20/21（形状与原子性）+ `upload-settings-real-db.test.js` 的并发链那一格（行锁与可见性
-  只有真库能判；fake 按 SQL 文本裁决，在它上面测并发会拿到假绿）。
-- 旧值派生**只有 JS 一处**（`parseDbMaxFileBytes`）：SQL 不再自带一份区间 CASE，审计里写的 `previous_*`
-  与接口返回的 `previous` 是同一次计算的结果 ⇒ 两边不可能漂（US-20 由构造成立）。
-  副作用：首写（无旧行）时审计记的是**当时真正在用的兜底值**（`previous_source=env|default`）而不是
-  `null`——「改动前生效的上限是多少」才是审计要回答的问题；区间外的旧值同档（记兜底值，不记库里那个）。
-- 上限仍是**单文件**，不是总量。**片 B（每 FDE 目录总量上限）不在本节**：那是 ext4 project quota，
-  判据是「容器里 `dd` 也要失败」。上传前 `du` 一遍目录当闸门是**假闸门**（拦住人、放过 agent），本单明确没做。
+- After changing it you do **not** need to restart portal, rebuild the image, or touch `runner/` and the FDE containers. The criterion is "within the same process,
+  the next upload after saving already follows the new value" (`portal/test/upload-settings.test.js` US-8), not "correct after a restart".
+- the line `FILE_UPLOAD_MAX_BYTES: ${FILE_UPLOAD_MAX_BYTES:-33554432}` in `deploy/docker-compose.yml` **still has to stay**
+  (the portal service has no `env_file`). But its role has changed: what it sets is the **fallback value**, no longer the knob where "change it and it takes effect".
+- Audit: every save writes one `admin.upload_settings_updated` (`target='upload_settings'`,
+  `details={max_file_bytes, previous_max_bytes, previous_source}`) —— recording only the new value cannot show "who changed what down from what".
+- ⚠ **the save runs inside an explicit transaction** (the semantics after the #698 rework, superseding the earlier "in the same SQL statement as the save"):
+  `BEGIN` → `SELECT … FOR UPDATE` (a statement of its own) → upsert → audit → `COMMIT` in `upload-settings.js`,
+  and `ROLLBACK` on error. The two windows to be closed are unchanged (re-audit item 2): a concurrent save recording `previous_*` as the number **from before it came in**,
+  and a failed audit `INSERT` ⇒ the setting has taken effect while the audit has not a single row.
+  **Why it is no longer a single statement**: inside a statement that contains a data-modifying CTE, `FOR UPDATE` **cannot see the very row the statement is about to change**
+  (measured on postgres:16 ⇒ the old value is always empty ⇒ the save always answers 500 while the value has already landed); dropping it means no row lock ⇒ both concurrent saves'
+  `previous_*` point at the pre-concurrency value (the audit chain breaks). **Atomicity is guaranteed by the transaction**, no longer by "one statement".
+  Callers **must not** add their own `auth.audit` afterwards (that would restore both windows and write one row too many). The criterion: `upload-settings.test.js`
+  US-18/19/20/21 (shape and atomicity) + the concurrency-chain cell of `upload-settings-real-db.test.js` (row locking and visibility
+  can only be judged by a real database; the fake rules on SQL text, and testing concurrency on it yields a false green).
+- The old-value derivation exists in **exactly one place, JS** (`parseDbMaxFileBytes`): SQL no longer carries its own range CASE, so the `previous_*` written into the audit
+  and the `previous` the endpoint returns are the result of one and the same computation ⇒ the two sides cannot drift (US-20 holds by construction).
+  Side effect: on the first write (no previous row) the audit records the **fallback value actually in use at that moment** (`previous_source=env|default`) rather than
+  `null` —— "what was the effective cap before the change" is the question the audit has to answer; an old value outside the range gets the same treatment (record the fallback value, not the one in the table).
+- The cap is still **per single file**, not a total. **Slice B (the per-FDE directory total quota) is not in this section**: that is ext4 project quota,
+  and its criterion is "`dd` inside the container has to fail too". Running `du` over the directory before an upload as the gate is a **fake gate** (it stops people and lets agents through), and this ticket explicitly did not do it.
 
-> 实现：`portal/src/upload-settings.js`（读侧 + 写侧 + 优先级 + 读超时 + 保存事务与审计）、`portal/src/http.js`（两个端点、
-> 上传端点的现读接入）、`portal/src/config.js`（`fileUploadMaxBytesSource`）、
-> `deploy/migrations/0036-upload-settings.sql`。
-> 单测：`portal/test/upload-settings.test.js`、`portal/test/migrations.test.js`（0036 那一段）。
+> Implementation: `portal/src/upload-settings.js` (the read side + the write side + precedence + the read timeout + the save transaction and the audit), `portal/src/http.js` (the two endpoints,
+> and the read-on-arrival hookup in the upload endpoint), `portal/src/config.js` (`fileUploadMaxBytesSource`),
+> `deploy/migrations/0036-upload-settings.sql`.
+> Unit tests: `portal/test/upload-settings.test.js`, `portal/test/migrations.test.js` (the 0036 block).
 
 ---
 
