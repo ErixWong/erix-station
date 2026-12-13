@@ -1,5 +1,7 @@
 # 04 · 场景压测：六个典型宏，逐个搭
 
+> **Language:** English · [简体中文](04-scenarios.zh.md)
+
 > 状态：可研（2026-11-07）。做法：拿真实场景去**压**宏的五格（[06](03-macro-model-and-catalog.md) §3），
 > 压出裂的地方比压不裂的地方值钱——§8 汇总了六处，其中三处是 [06](03-macro-model-and-catalog.md) 写窄了。
 
