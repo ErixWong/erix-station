@@ -86,33 +86,33 @@ neither touched nor may touch, have an idle floor of **2s × 4 statements × 2 l
 then the HTTP-side share from §4 is added on top. To really get below 3/s you must **raise
 `ROUTE_IDLE_BACKOFF_MAX_MS` / `MATERIALIZE_IDLE_BACKOFF_MAX_MS` (default 2000)** or make the outbox event-driven (`LISTEN/NOTIFY`) — that is a change of #506's criteria, needs a separate decision, and should not be slipped in as a side effect of #520.
 
-## 4. `chat_sessions` 0.9/秒 的归因（工单要求现查）
+## 4. Attribution of the `chat_sessions` 0.9/s (the ticket asked to check this live)
 
-**结论：不是 `cli.js` 起的这 7 个循环里的任何一个。** 排除方式是把 7 个循环的**空闲路径 SQL 逐条点名**：
+**Conclusion: it is not any of the 7 loops started by `cli.js`.** The exclusion works by naming the **idle-path SQL of all 7 loops, statement by statement**:
 
-| 循环 | 空闲一拍实际跑的语句 | 碰 `chat_sessions` 吗 |
+| Loop | statements actually run by one idle tick | does it touch `chat_sessions`? |
 |---|---|---|
-| provisioner | `readFdeDesired`（`users`/`fde_networks`/`containers`）+ 每 FDE 锁内重读 `fde_networks` + 两条 `containers` UPDATE | ❌（本模块唯一的 `chat_sessions` 出现在 `deprovisionFde` 的两个事务里，不在对账路径） |
-| onboarding / offboarding | `fde_onboarding` / `fde_offboarding` 的认领 SELECT + UPDATE | ❌（`offboarding.js` 里那条 `UPDATE runs … FROM chat_sessions` 在 `disable-user` 步骤里，只有**真在销号**时才跑） |
-| reaper | `run_queue JOIN runs`（§3 实测 1 条） | ❌（合成 `run_end` 才碰会话，那要有到期租约） |
-| routes / materializer | `*_outbox` 认领 + `*_revisions` | ❌ |
-| drift monitor | `readRouteDesiredState` + 三份文件 | ❌ |
+| provisioner | `readFdeDesired` (`users`/`fde_networks`/`containers`) + the re-read of `fde_networks` inside the lock per FDE + two `containers` UPDATE | ❌ (the only `chat_sessions` in this module appears inside the two transactions of `deprovisionFde`, not on the reconcile path) |
+| onboarding / offboarding | the claim SELECT + UPDATE of `fde_onboarding` / `fde_offboarding` | ❌ (that `UPDATE runs … FROM chat_sessions` in `offboarding.js` sits in the `disable-user` step and only runs when an account is **actually being offboarded**) |
+| reaper | `run_queue JOIN runs` (§3 [measured]: 1 statement) | ❌ (only the synthesised `run_end` touches sessions, and that needs an expired lease) |
+| routes / materializer | the claim of `*_outbox` + `*_revisions` | ❌ |
+| drift monitor | `readRouteDesiredState` + three files | ❌ |
 
-剩下的候选只有 **internal/HTTP 侧**，按节拍能对上号的两个：
+The only remaining candidates are on the **internal/HTTP side**; the two that match the cadence are:
 
-1. **agentd 长轮询 `claim`**（`runner/agentd.js` 的 `holdMs = 30000`）：`claimRun` 在等待前后各跑一次
-   `tryClaim`，那条候选语句的 `FROM run_queue q2 JOIN runs r JOIN chat_sessions s WHERE s.user_id = $3`
-   就是 `chat_sessions` 的 idx 扫——挂在栈上的每个 FDE 容器贡献 2 次 / 30s，同时也解释了
-   `run_queue` 44 与 `runs` 54 这两项（reaper 自己每拍只有 1 条）。
-2. **agentd 心跳**（`ERIX_HEARTBEAT_MS` 默认 15000）：每次心跳 1 条 `containers` UPDATE +
-   `getFdeLlmHeartbeatModels`（`fde_llm_bindings`）+ listeners 整批替换（`port_observations`
-   `SELECT`+`DELETE`）。这与实测的 `fde_llm_bindings` 0.46/秒、`port_observations` 0.66/秒 对得上。
+1. **agentd long-polling `claim`** (`holdMs = 30000` in `runner/agentd.js`): `claimRun` runs `tryClaim` once before and once after the wait,
+   and that candidate statement's `FROM run_queue q2 JOIN runs r JOIN chat_sessions s WHERE s.user_id = $3` is exactly the idx scan on
+   `chat_sessions` — every FDE container attached to the stack contributes 2 times / 30s, which also explains
+   `run_queue` 44 and `runs` 54 (the reaper itself has only 1 statement per tick).
+2. **the agentd heartbeat** (`ERIX_HEARTBEAT_MS` default 15000): every heartbeat is 1 `containers` UPDATE +
+   `getFdeLlmHeartbeatModels` (`fde_llm_bindings`) + the wholesale listeners replacement (`port_observations`
+   `SELECT`+`DELETE`). This lines up with the [measured] `fde_llm_bindings` 0.46/s and `port_observations` 0.66/s.
 
-**没做到的那一步**：把「0.86/秒」精确拆到 1 还是 2。本机没有可用的语句级计数（§1.1），
-Traefik 访问日志与 portal 请求日志都不打，所以拿不到决定性读数——**这一格按「未精确拆分」交付**，
-但「不是那 7 个循环」这一条是**逐条 SQL 排除**得出的，不是猜。
-→ 后续若要收口：scratch 库装 `pg_stat_statements`（或给 claim 候选语句加一条 `application_name` 前缀），
-再按 §1 的方法复测。
+**The step that was not done**: splitting "0.86/s" exactly between 1 and 2. This machine has no usable statement-level counting (§1.1),
+neither the Traefik access log nor the portal request log is enabled, so no decisive reading is available — **this cell is delivered as "not split precisely"**,
+but the statement "it is not those 7 loops" was obtained by **statement-by-statement SQL exclusion**, not by guessing.
+→ If this has to be closed later: install `pg_stat_statements` in a scratch database (or give the claim candidate statement an `application_name` prefix),
+then re-measure with the method in §1.
 
 ## 5. 部署后复测口径（判据 1 用它判）
 
