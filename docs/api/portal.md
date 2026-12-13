@@ -5119,7 +5119,7 @@ pinned by source-level assertions in `portal/test/audit-view-964.test.js`.
 On §4.25's read surface this is **additions only, no changes** (existing parameter semantics are untouched, word for word):
 
 - **`target`** (new): **prefix** matching, under **the same escaping rule** as `action` —— `
-  %` and `_` are escaped first and then `%` is appended; the SQL text only writes `a.target LIKE $n ESCAPE '\\'` (`%`/`_` are only parameter values,
+  %` and `_` are escaped first and then `%` is appended; in SQL only `a.target LIKE $n ESCAPE '\\'` is written (`%`/`_` are only parameter values,
   never concatenated into the SQL text). Read surface: **empty values are ignored** (no 400); **any non-empty value is taken as a prefix, with no format validation** (there is no
   concept of an "invalid `target`": any non-empty string is a valid prefix, and if nothing matches an empty set is returned).
   **Indexes**: the live deployment only has `audit_log_ts_idx` and `audit_log_actor_idx` (`docs/data/schema.sql:481-482`);
