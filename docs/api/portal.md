@@ -2276,23 +2276,23 @@ Reads the coach state of the session, wrapped as `{ "coach": <CoachDTO> }`. Owne
 | `last_error` | string\|null | the last verdict/delivery error |
 | `disabled_reason` | string\|null | `user_off`/`done`/`blocked`/`escalated`/`user_stop`/`degraded`/`archived` or `null` |
 
-> **没有 coach 行 = 关**：返回 `{ enabled:false, interval_ms:1200000, state:'off', nudge_count:0, 其余 null }`，**不建行**（读不产生副作用）。
+> **No coach row = off**: returns `{ enabled:false, interval_ms:1200000, state:'off', nudge_count:0, 其余 null }` —— the `其余` inside that span means "the rest"; **no row is created** (a read produces no side effect).
 
-请求：无。
+Request: none.
 
-响应 `200`：
+Response `200`:
 
 ```json
 { "coach": { "enabled": false, "interval_ms": 1200000, "state": "off", "nudge_count": 0, "checked_at": null, "ticked_at": null, "nudged_at": null, "next_check_at": null, "last_verdict": null, "last_advice": null, "last_error": null, "disabled_reason": null } }
 ```
 
-错误：
+Errors:
 
-| HTTP | code | 场景 |
+| HTTP | code | scenario |
 |---|---|---|
-| 404 | `not_found` | session 不存在 / 不属本人 / 已归档 |
+| 404 | `not_found` | session does not exist / is not owned by the caller / already archived |
 
-### 4.5c `PUT /api/sessions/:id/coach`（coach S3：开关与间隔）
+### 4.5c `PUT /api/sessions/:id/coach` (coach S3: the switch and the interval)
 
 写 coach 配置，响应 `{ "coach": <CoachDTO> }`（来自 `RETURNING`）。属主鉴权同 §4.5b（`404 not_found`）。
 
