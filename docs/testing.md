@@ -872,20 +872,20 @@ P1 delivery complete = all of the following hold simultaneously (for the histori
 
 ---
 
-## 5. 已知不可测 / 暂不测（避免假通过）
+## 5. Known untestable / not-yet-tested (avoid false pass)
 
-| # | 项 | 为什么暂不测 | 处置 |
+| # | Item | Why not tested yet | Disposition |
 |---|---|---|---|
-| 1 | **真实 LLM 配额/调用**（P3） | 需真实 LLM 网关 + 上游配额；P1 对话走**无真实凭据的 OpenAI-compatible mock/test gateway**（deploy §7.3，容器仍只持占位 key + `endpoint`，无 `LLM_DEV_*` 变量） | P1 用 mock/占位断言「请求发出、错误码映射（`rate_limited`→429、`checkpoint_failed`）正确」（§3.9）；真实配额 P3 验收 |
-| 2 | **目标环境网络策略（出口管控）** | 外部依赖（安全团队，issue #3），本机开发机未实施 | N5（FDE→互联网）目标环境实测；「改 endpoint 无效」（P3 验收）依赖安全团队策略，未实施时降级为审计+告警（规格 §11.4） |
-| 3 | **LLM 注入真实虚拟 key 覆盖伪造头**（topology §4-L7/§10 证据 8） | P3 才部署 `llm-gateway` + LLM 注入路由（deploy §7.2） | 归 P3 验收；P1 不测（不假通过） |
-| 4 | **config provider 契约未跑**（`modelConfigProviderContract` 本站 0 个使用者） | 引擎侧**有**该导出（261128 现读 0.34.0 的 `erix-agent/contract-tests` 导出面含它；0.33.0 同含），但本站没有任何测试用它 ⇒ 本文此前写的「`erix-agent` 依赖未安装」已过期（根与 `runner/package.json` 均 pin `0.33.0`，`transcriptStoreContract` / `fileToolsContract` / `toolResultEnvelopeContract` 三个套件已在 `npm test` 面里跑） | 显式标**未验收**：补上「跑物化 `config.json` 的 config provider 契约」后才能转「已测」（落点与判据 ⇒ §3.6.3）；不拿「其它套件已绿」冒充这条绿 |
-| 5 | **预览 ticket / 会话 grant 的服务端 TTL 实测**（60s/15min ⚠️） | 参数待决策者确认（portal §2.8） | 拍板后按值测；未拍板前只测「过期即拒」的方向性断言，不测具体秒数（PR #998 的真机腿用 60s 压测窗口实测过两个方向：闲置满 TTL → `401 preview_session_expired`；期间每次放行把 `expires_at` 刷成 now+TTL） |
-| 6 | **多 FDE 全量隔离**（30 FDE 规模） | P2（deploy §7.2「多 FDE」），P1 单 FDE | P1 只测「单 FDE + 假容器」的拓扑隔离；30 FDE 规模/批量 offboarding 归 P2 |
-| 7 | **DNS-01 / 真实证书 / VPN-only / 公网可达**（env §1/§2/§3 🕓 部署期） | 部署期事项，P1 开发不需要 | 开发期用 hosts/localhost 变通 + 自签/http；部署期按 env §9 探测后实测 |
-| 8 | **告警通知通道**（邮件/IM） | P2+ 延后（user-space §7.3 / 规格 §14） | 只断言「告警**状态**落库可查」，不测「收到通知」 |
+| 1 | **Real LLM quota / invocation** (P3) | needs a real LLM gateway + upstream quota; the P1 conversation uses a **mock/test gateway with no real credentials** (deploy §7.3, the container still holds only a placeholder key + `endpoint`, no `LLM_DEV_*` variable) | P1 uses mock/placeholder to assert "the request is sent, error-code mapping (`rate_limited`→429, `checkpoint_failed`) is correct" (§3.9); the real quota is accepted in P3 |
+| 2 | **Target-environment network policy (egress control)** | external dependency (security team, issue #3), not implemented on the local dev machine | N5 (FDE→internet) measured on the target environment; "changing the endpoint has no effect" (P3 acceptance) depends on the security team's policy, and degrades to audit + alert when not implemented (spec §11.4) |
+| 3 | **a real virtual key injected by the LLM overwrites the forged header** (topology §4-L7/§10 evidence 8) | only in P3 are `llm-gateway` + the LLM-injection route deployed (deploy §7.2) | belongs to P3 acceptance; not tested in P1 (no false pass) |
+| 4 | **config provider contract not run** (`modelConfigProviderContract` has 0 users on this site) | the export **does exist** on the engine side (as of 261128, reading 0.34.0's `erix-agent/contract-tests` export surface includes it; 0.33.0 also includes it), but no test on this site uses it ⇒ what this doc previously wrote ("`erix-agent` dependency not installed") is outdated (both the root and `runner/package.json` pin `0.33.0`; the three suites `transcriptStoreContract` / `fileToolsContract` / `toolResultEnvelopeContract` already run within the `npm test` surface) | explicitly marked **not accepted**: it can turn "tested" only after adding "run the config provider contract that materializes `config.json`" (landing point and criteria ⇒ §3.6.3); do not let "other suites are green" masquerade as this one being green |
+| 5 | **server-side TTL measurement for the preview ticket / session grant** (60s/15min ⚠️) | parameters pending decision-maker confirmation (portal §2.8) | measure by value after sign-off; before sign-off only test the directional assertion "rejected once expired", not specific seconds (PR #998's real-machine leg measured both directions over a 60s stress window: idle reaching TTL → `401 preview_session_expired`; meanwhile each pass-through refreshed `expires_at` to now+TTL) |
+| 6 | **full multi-FDE isolation** (30-FDE scale) | P2 (deploy §7.2 "multi-FDE"); P1 is single-FDE | P1 only tests the topology isolation of "single FDE + fake container"; the 30-FDE scale / batch offboarding belongs to P2 |
+| 7 | **DNS-01 / real certificate / VPN-only / public-internet reachability** (env §1/§2/§3 🕓 deployment phase) | deployment-phase matters, not needed for P1 development | during development use hosts/localhost workarounds + self-signed/http; during deployment, probe per env §9 then measure |
+| 8 | **alert notification channel** (email/IM) | deferred to P2+ (user-space §7.3 / spec §14) | only assert "the alert **status** is queryable in the DB", not "the notification is received" |
 
-> 原则（写作纪律）：**上述项一律显式标注「未验收/归后续」，绝不写成「通过」**——尤其 §3.1 N5、§5-3（LLM 注入）这类必须目标环境/真网关的用例。
+> Principle (writing discipline): **all the above items are explicitly marked "not accepted / deferred", never written as "passed"** — especially cases like §3.1 N5 and §5-3 (LLM injection) that require the target environment / a real gateway.
 
 ---
 
