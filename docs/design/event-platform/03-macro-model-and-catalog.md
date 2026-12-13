@@ -376,7 +376,7 @@ Conversely, **a red light does not imply a run just ran** —— it may be files
 
 | Keep only E1 | Keep only E2 |
 |---|---|
-| never know "whether the work was backstopped". **This is exactly the reason #359 D9 was green-lit**: real-machine measurement showed the agent saying "done" while the file was not committed | never know "whether this job went right". A green light only means "no uncommitted changes" —— **an empty commit can also make the light green** |
+| never know "whether the work was backstopped". **This is exactly the reason #359 D9 was green-lit**: **[measured]** on real hardware the agent said "done" while the file was not committed | never know "whether this job went right". A green light only means "no uncommitted changes" —— **an empty commit can also make the light green** |
 
 #### The most valuable thing is the **combination**, not either one alone
 
