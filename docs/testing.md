@@ -846,29 +846,29 @@ P1 delivery complete = all of the following hold simultaneously (for the histori
 > - **If following "P1 excludes preview/real LLM"** (the current doc's finalized stance): §3.2 B (preview ticket), the full "multi-FDE" version of §3.1 N4, and real LLM injection (topology §4-L7) **are not part of P1 acceptance**, belonging to P2/P3; P1 only needs to guarantee the single point "undeployed preview route = fail-closed" (`*.fde.<base>` with no route → 404/unreachable), and the conversation path uses §3.9's mock assertions.
 > - **If the decision-maker re-judges "P1 includes preview"**: promote §3.2 B and §3.5 T1 (preview route end-to-end) into P1 acceptance, and require first signing off the preview ticket TTL (60s ⚠️) and the preview-session (server-side `expires_at`) TTL (15min ⚠️) (portal §2.8 ⚠️). **If "P1 includes real LLM"**: promote topology §4-L7's real-LLM-injection acceptance (A subnet gets the alice key / B subnet gets the bob key / a forged Authorization header is overwritten / no matching source 404, topology §10 evidence 8) into P1, and a real LLM gateway (LiteLLM) is needed — this introduces a "real LLM quota" dependency (§5), which the decision-maker must explicitly accept.
 
-### 4.2 哪些测试必须真机跑（不能只单测）
+### 4.2 Which tests must run on a real machine (unit tests alone are not enough)
 
-| 类别 | 必须真机的原因 | 落点 |
+| Category | Why it must run on a real machine | Landing point |
 |---|---|---|
-| §3.1 网络隔离（N1–N3/N6） | 验证 docker 网络/宿主防火墙的真实行为，单测模拟不了 | 本机开发可跑 N1–N3/N6；N4 归 P2；N5 目标环境实测 |
-| §3.2 认证（B/C） | Traefik forwardAuth/ipAllowList/XFF 是真实中间件行为 | 真实 Traefik + portal 栈 |
-| §3.5 路由发布（T1–T3） | file provider + reload 是 Traefik 真实行为 | 真实 Traefik |
-| §3.7 浏览器验证 | 渲染/SSE 断线续传是真实浏览器行为 | Playwright MCP + vision MCP |
-| topology §6.1 验收矩阵全表 | 目标环境宿主服务事实（gitea/mssql/portainer） | **目标环境实测，逐项打勾**（topology §6.1） |
+| §3.1 network isolation (N1–N3/N6) | verify the real behavior of docker networks / host firewall, which unit tests cannot simulate | N1–N3/N6 can run in local development; N4 belongs to P2; N5 measured on the target environment |
+| §3.2 authentication (B/C) | Traefik forwardAuth/ipAllowList/XFF is real middleware behavior | real Traefik + portal stack |
+| §3.5 route publication (T1–T3) | file provider + reload is real Traefik behavior | real Traefik |
+| §3.7 browser verification | rendering / SSE disconnect resumption is real browser behavior | Playwright MCP + vision MCP |
+| the full topology §6.1 acceptance matrix | the target environment's host-service facts (gitea/mssql/portainer) | **measured on the target environment, ticked item by item** (topology §6.1) |
 
-**只单测就够的**：纯逻辑（§1.2.2）——seq 分配、幂等键格式、hostname grammar、revision CAS 的 SQL 语义之外的纯函数、manifest 校验、暴露矩阵判定、错误码映射。
+**Unit tests alone suffice for**: pure logic (§1.2.2) — pure functions other than the SQL semantics of seq allocation, idempotency-key format, hostname grammar, revision CAS, manifest validation, exposure-matrix verdict, error-code mapping.
 
-### 4.3 失败时的处理（阻断合并 vs 记 issue）
+### 4.3 Handling on failure (block the merge vs. file an issue)
 
-| 失败类型 | 处理 |
+| Failure type | Handling |
 |---|---|
-| **语法/单测失败** | **阻断合并**（全局 §3.2 硬门槛） |
-| **集成测试失败**（DB 约束/CAS/幂等/清理残留） | **阻断合并**（破坏不变式 3） |
-| **安全回归失败**（§3.1 N1–N4、§3.2 B/C、§3.5 T1–T3） | **阻断合并**（破坏不变式 1/2，是安全红线） |
-| **契约测试失败**（erix-agent contract-tests） | **阻断合并**（store/config 与上游不兼容 = 引擎跑不起来） |
-| 已知外部依赖缺失（LLM 配额、目标环境出口策略、DNS-01） | **记 issue + 显式标注「未验收」**，不假通过（§5） |
-| `⚠️ 待决策者确认` 参数未拍板（TTL/capacity/spool 配额等） | 按文档当前倾向值验收 + **记 issue 待决策者**，不阻塞合并（参数是倾向值，非正确性缺口） |
-| 非关键 UI 瑕疵（vision 读到的小排版问题） | **记 issue**，不阻断（但「主链路走不通」仍阻断） |
+| **Syntax / unit-test failure** | **block the merge** (global §3.2 hard gate) |
+| **Integration-test failure** (DB constraints / CAS / idempotency / cleanup residue) | **block the merge** (breaks invariant 3) |
+| **Security-regression failure** (§3.1 N1–N4, §3.2 B/C, §3.5 T1–T3) | **block the merge** (breaks invariant 1/2, a security red line) |
+| **Contract-test failure** (erix-agent contract-tests) | **block the merge** (store/config incompatible with upstream = the engine cannot run) |
+| known missing external dependency (LLM quota, target-environment egress policy, DNS-01) | **file an issue + explicitly mark "not accepted"**, no false pass (§5) |
+| `⚠️ pending decision-maker confirmation` parameters not signed off (TTL/capacity/spool quota, etc.) | accept against the doc's current intended values + **file an issue for the decision-maker**, do not block the merge (parameters are intended values, not correctness gaps) |
+| non-critical UI blemish (a minor layout issue read by vision) | **file an issue**, do not block (but "the main path does not work" still blocks) |
 
 ---
 
