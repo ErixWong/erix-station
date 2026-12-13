@@ -1350,11 +1350,11 @@ The same handler as `/healthz` (`http.js:1218-1237`): non-`GET` ⇒ `405 method_
 not ready ⇒ `503` + the standard error envelope `migration_failed`. **No authentication needed** (it sits before route dispatch), and the health check only looks at `res.ok`,
 and does not parse the body. When none of the three `version` fields can be read they are all `unknown` (#586); this endpoint does **not** report the engine version (that is in §4.16).
 
-## 3. 项目（Projects）
+## 3. Projects
 
-项目 = FDE 容器内的一个工作目录 `~/projects/<project>`（若关联仓库则可作为仓库目录；规格 §2 术语）。所有项目端点只返回/操作**当前登录用户**的项目。
+A project = a working directory inside the FDE container, `~/projects/<project>` (if a repo is associated it can serve as the repo directory; spec §2 terminology). All project endpoints only return / operate on the **currently logged-in user's** projects.
 
-### 3.1 Project 对象
+### 3.1 The Project object
 
 ```json
 {
@@ -1368,68 +1368,68 @@ and does not parse the body. When none of the three `version` fields can be read
 }
 ```
 
-| 字段 | 说明 |
+| Field | Description |
 |---|---|
-| `name` | 用户内唯一；`PROJECT_NAME_RE` 限定 `[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?`（同 schema.sql CHECK，不允许尾随 `-`）。**该规则只服务这张已退役、只读的 `projects` 表**：P5 起 hostname 不含项目名（迁移 `0008-deprojectize.sql`），目录名也不再由它约束——目录名在服务端的唯一硬边界是「`~/projects/` 一级目录 + 无路径穿越」（见 §4.2 `POST /api/sessions` 的 cwd 校验真值） |
-| `repo_url` | 可选仓库地址，**仅作记录/展示元数据**；不填时为 `null`。平台不 clone、不物化该目录；Git 凭据可由 FDE 自行配置，或由 admin 通过凭据端点投放（规格 §7.2/§12.2，user-space.md §4.1.1） |
-| `slot` | 项目端口块序号（**P5 之前的旧机制**，当年决定 `4000 + slot*8` 起始端口；现在端口分配与它无关，见规格 §8.2） |
-| `template` | 项目模板（onboarding 第 5 步生成 AGENTS.md 等，规格 §7.2） |
+| `name` | unique within a user; `PROJECT_NAME_RE` restricts to `[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?` (same as the schema.sql CHECK, no trailing `-` allowed). **This rule only serves this retired, read-only `projects` table**: since P5 the hostname does not contain the project name (migration `0008-deprojectize.sql`), and the directory name is no longer constrained by it either —— the sole hard boundary on the directory name on the server side is "`~/projects/` first-level directory + no path traversal" (see the cwd-validation ground truth of `POST /api/sessions` in §4.2) |
+| `repo_url` | optional repository address, **only as record / display metadata**; `null` when unset. The platform does not clone it and does not materialize the directory; Git credentials may be configured by the FDE themselves or delivered by an admin via the credential endpoint (spec §7.2/§12.2, user-space.md §4.1.1) |
+| `slot` | project port-block index (the **old mechanism before P5**, which once determined the starting port of `4000 + slot*8`; port allocation is now unrelated to it, see spec §8.2) |
+| `template` | project template (onboarding step 5 generates AGENTS.md etc., spec §7.2) |
 
-> 项目目录 = 容器内 `/home/<FDE_CONTAINER_USER>/projects/<name>`；当前容器用户为 `erix`。
+> The project directory = `/home/<FDE_CONTAINER_USER>/projects/<name>` inside the container; the current container user is `erix`.
 
 ### 3.2 `GET /api/projects`
 
-分页列表（§1.3）。响应 `200`：`{ "items": [Project...], "next_cursor": null }`。
+Paginated list (§1.3). Response `200`: `{ "items": [Project...], "next_cursor": null }`.
 
-### 3.3 `POST /api/projects` —— 已退役（issue #242）
+### 3.3 `POST /api/projects` —— retired (issue #242)
 
-> **状态：`410 Gone`，`code='project_api_retired'`**（实现：`portal/src/http.js` 的 `routeApi`，
-> P5「去项目化」按 [`directory-as-project.md`](../design/directory-as-project.md) 定稿执行）。
-> 本节保留正文只作**退役说明与迁移指引**，不是可调用契约。
+> **Status: `410 Gone`, `code='project_api_retired'`** (implementation: `routeApi` in `portal/src/http.js`,
+> P5 "de-projectization" executed per the finalized [`directory-as-project.md`](../design/directory-as-project.md).
+> The body kept in this section serves only as **a retirement note and migration guide**, not a callable contract.
 
-**退役原因**：项目注册制要解决的三件事（会话归属、run cwd、脚手架）都已由**目录本身**承担——
-`projects` 表在应用层**没有任何写入口**（`projects.js` 的 `createProject/renameProject/deleteProject`
-已整体删除），`port_allocations.project_id` 也已被迁移 `0008-deprojectize.sql` DROP，
-「项目 → 端口」这层锚点随之消失。
+**Why retired**: all three things the project-registration system was meant to solve (session ownership, run cwd, scaffolding) are now carried by **the directory itself**——
+the `projects` table has **no write entry point at the application layer** (`createProject/renameProject/deleteProject` in `projects.js`
+were deleted wholesale), and `port_allocations.project_id` has also been DROPped by migration `0008-deprojectize.sql`,
+the "project → port" anchor layer disappeared with it.
 
-**替代做法（目录即项目）**：
+**The replacement (directory-as-project)**:
 
-| 退役端点 | 现在的做法 |
+| Retired endpoint | The current approach |
 |---|---|
-| `POST /api/projects`（建项目 + 同事务分配项目级端口） | **不建项目**：`POST /api/sessions` 传 `project_id`（= 目录名，语义是 cwd），服务端按 `~/projects/<name>` 解析并 `mkdir` 目录；会话与 run 直接在该目录工作（D8 修订：隔离单元 = 项目目录）。**端口也不在这里分配**——预览域名已由平台在开户时预建**一整段**（`scope='fde'`；#246 起端口取自全局号池 `22000–29999` 里最小的未占用对齐块，默认 10 个一段，规格 §7.2 第 3 步 / §8.2），容器内从 `~/.erix/ports.json` 取（清单是唯一真相） |
-| `GET /api/projects` | 仍然可调用，但属**留档只读**：只读 `projects` 表历史行，`deleted_at IS NULL` 过滤后**正常返回空 `items`**（新库/新用户本就无行）——这是预期行为，不是故障 |
-| `PATCH` / `DELETE /api/projects/:id` | 一并 `410`：改名/删除项目由 FDE 在容器内对目录自行处置（`git`/`mv`/`rm`），平台不再介入 |
-| `GET /api/projects/:id/ports` | `410`（§4.7）：FDE 级 `~/.erix/ports.json` 是唯一端口视图 |
+| `POST /api/projects` (create a project + allocate a project-level port in the same transaction) | **no project is created**: pass `project_id` to `POST /api/sessions` (= the directory name, semantically the cwd); the server resolves it as `~/projects/<name>` and `mkdir`s the directory; the session and run work directly in that directory (D8 revision: isolation unit = the project directory). **Ports are not allocated here either** —— the preview domains are pre-created by the platform at account opening as **a whole segment** (`scope='fde'`; since #246 ports are taken from the smallest unoccupied aligned block in the global pool `22000–29999`, default 10 per segment, spec §7.2 step 3 / §8.2), and inside the container are read from `~/.erix/ports.json` (the manifest is the single source of truth) |
+| `GET /api/projects` | still callable, but is **archive read-only**: reads only the historical rows of the `projects` table and, after the `deleted_at IS NULL` filter, **returns an empty `items` normally** (a new DB / new user has no rows to begin with) —— this is expected behavior, not a fault |
+| `PATCH` / `DELETE /api/projects/:id` | also `410`: renaming / deleting a project is handled by the FDE on the directory themselves inside the container (`git`/`mv`/`rm`); the platform no longer intervenes |
+| `GET /api/projects/:id/ports` | `410` (§4.7): the FDE-level `~/.erix/ports.json` is the only port view |
 
-错误响应：
+Error responses:
 
-| HTTP | code | 场景 |
+| HTTP | code | Scenario |
 |---|---|---|
-| 410 | `project_api_retired` | 调用任何项目**写**端点（`POST` / `PATCH` / `DELETE`），或项目维度端口列表端点 |
+| 410 | `project_api_retired` | calling any project **write** endpoint (`POST` / `PATCH` / `DELETE`), or the project-dimension port-list endpoint |
 
-> 原文（P5 之前）：请求 `{name, repo_url?, template?}` → `201` 返回 Project + 本次分配的 `ports[]`，
-> 错误含 `400 validation_failed` / `409 name_conflict` / `409 port_quota_exceeded`。
-> 其中 `port_quota_exceeded` 已随「一次性预分配一整段」的裁决删除（§1.2 / 规格 §8.2），
-> `name_conflict` 与 `validation_failed` 随整个写端点一起退役。
+> Original (before P5): request `{name, repo_url?, template?}` → `201` returns Project + the `ports[]` allocated this time,
+> errors included `400 validation_failed` / `409 name_conflict` / `409 port_quota_exceeded`.
+> of which `port_quota_exceeded` was removed along with the "pre-allocate a whole segment at once" decision (§1.2 / spec §8.2),
+> `name_conflict` and `validation_failed` retired together with the whole write endpoint.
 
 ### 3.4 `GET /api/projects/:id`
 
-响应 `200`：`{ "project": {...}, "ports": [] }`。**留档只读**：`port_allocations.project_id` 已被迁移 0008 DROP，项目维度端口不可推导 ⇒ `ports` 恒为空数组（`http.js` 的 F10 口径）；实时分配见 FDE 级 `~/.erix/ports.json`（规格 §8.2，退役说明见 §3.3）。
+Response `200`: `{ "project": {...}, "ports": [] }`. **Archive read-only**: `port_allocations.project_id` was DROPped by migration 0008, project-dimension ports cannot be derived ⇒ `ports` is always an empty array (the F10 convention in `http.js`); for live allocation see the FDE-level `~/.erix/ports.json` (spec §8.2, retirement note in §3.3).
 
 ### 3.5 `PATCH /api/projects/:id`
 
-> ⚠ **已退役（P5 去项目化）**：实现对该方法返回 `410 project_api_retired`（`portal/src/http.js`）；以下正文是 P5 之前的历史契约，只作历史参考，不得当现行契约
+> ⚠ **retired (P5 de-projectization)**: the implementation returns `410 project_api_retired` for this method (`portal/src/http.js`); the body below is the pre-P5 historical contract, for historical reference only, not to be treated as the current contract
 
-请求（全部可选）：`{ "name": "proj2" }`。
-响应 **`410`**（现行，`project_api_retired`）；~~`200`~~：更新后的 Project（P5 前历史）。
-错误：`409 name_conflict`；**改名不重生成**已有 allocation 的 `hostname`/`url`——hostname 里的 `<project-name>` 是**分配时的项目名快照**，改名只更新 `projects.name`（容器内目录名）与**后续新建** run/端口的 hostname，旧 hostname 保持可访问（书签不破，规格 §8.5 不可变性）。改名不写 route outbox（无 hostname/url 变化）；`ports.json` 与 Traefik 路由的更新时机 = **只有新建/释放 allocation** 才触发（规格 §8.1，DB 为真相）。
+Request (all optional): `{ "name": "proj2" }`.
+Response **`410`** (current, `project_api_retired`); ~~`200`~~: the updated Project (pre-P5 history).
+Errors: `409 name_conflict`; **renaming does not regenerate** the `hostname`/`url` of existing allocations —— the `<project-name>` in the hostname is **a snapshot of the project name at allocation time**; renaming only updates `projects.name` (the directory name in the container) and the hostname of run/endpoint **created afterwards**, while old hostnames stay reachable (bookmarks do not break, spec §8.5 immutability). Renaming does not write the route outbox (no hostname/url change); the update timing of `ports.json` and Traefik routes = **only creating/releasing an allocation** triggers it (spec §8.1, DB is the source of truth).
 
 ### 3.6 `DELETE /api/projects/:id`
 
-> ⚠ **已退役（P5 去项目化）**：实现对该方法返回 `410 project_api_retired`（`portal/src/http.js`）；以下正文是 P5 之前的历史契约，只作历史参考，不得当现行契约
+> ⚠ **retired (P5 de-projectization)**: the implementation returns `410 project_api_retired` for this method (`portal/src/http.js`); the body below is the pre-P5 historical contract, for historical reference only, not to be treated as the current contract
 
-响应 **`410`**（现行，`project_api_retired`）；~~`204`~~（P5 前历史）。删除 = 回收该项目全部端口（`state → released`）+ 写 route outbox tombstone（同一 DB 事务，规格 §8.2）+ 项目归档；Traefik 路由由 file provider **异步、幂等**发布删除（「路由表里没有 = 不可达」）。
-错误：`409 active_runs` —— 项目下有进行中的 run，须先停止。
+Response **`410`** (current, `project_api_retired`); ~~`204`~~ (pre-P5 history). Deletion = reclaim all ports of the project (`state → released`) + write a route-outbox tombstone (same DB transaction, spec §8.2) + archive the project; Traefik routes are deleted by the file provider **asynchronously, idempotently** ("absent from the route table = unreachable").
+Errors: `409 active_runs` —— there is a run in progress under the project, which must be stopped first.
 
 ---
 
