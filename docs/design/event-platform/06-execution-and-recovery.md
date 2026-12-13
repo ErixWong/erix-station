@@ -113,13 +113,13 @@ and re-step the pits it stepped in yesterday —— and that happens to be the m
 
 ---
 
-## 5. 新增的三格（补进 [06](03-macro-model-and-catalog.md) §3 的五格）
+## 5. Three new cells (added into the five cells of [06](03-macro-model-and-catalog.md) §3)
 
-| 格 | 值 | 为什么 |
+| cell | value | why |
 |---|---|---|
-| `session_origin` | `human` / `macro:<name>` | 侧栏默认折叠自动会话，否则一个月后功能被关掉 |
-| `session_title` | 平台写死 `<宏名> · <日期>` | AI 改名默认关，模板首条消息会导致标题全同 |
-| `notify_on_failure` | `true` / `false` | **任务型宏的失败必须自己会说话**，见 §6 |
+| `session_origin` | `human` / `macro:<name>` | the sidebar collapses automated sessions by default, otherwise the feature gets switched off after a month |
+| `session_title` | hardcoded by the platform as `<macro name> · <date>` | AI renaming is off by default, and the template's first message would make all titles identical |
+| `notify_on_failure` | `true` / `false` | **a task-type macro's failure must speak for itself**; see §6 |
 
 ---
 
