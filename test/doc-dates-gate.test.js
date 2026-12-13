@@ -129,3 +129,13 @@ test('夹具：例外指向的文件不在清单命中面里 ⇒ 只提示销号
   assert.equal(r.rc, 0, `陈旧例外不该判红：\n${r.out}`);
   assert.match(r.out, /NOTE exempt-stale: docs\/ops\/gone-2026-01-02\.md/);
 });
+
+test('夹具红例 3：日期藏在父目录（文件名与 H1 都干净）也必须红', (t) => {
+  const dir = makeFixture({
+    files: { 'docs/2026-12-14/handoff.md': '# Handover\n\nbody\n' },
+  });
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const r = runCapture(dir);
+  assert.equal(r.rc, 1, `目录名带日期被放过了：\n${r.out}`);
+  assert.match(r.out, /RED dated-form: docs\/2026-12-14\/handoff\.md 目录:2026-12-14 命中「2026-12-14」/);
+});

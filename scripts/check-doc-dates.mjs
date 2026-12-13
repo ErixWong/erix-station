@@ -86,11 +86,18 @@ function main() {
     try {
       text = readFileSync(path.join(ROOT, rel), 'utf8');
     } catch {
-      continue; // tracked 但读不到（少见）：本闸不判红，缺文件由 check-doc-lang-pairs / check-doc-map 点名
+      // tracked 但读不到：不猜它干净。缺文件本身另有闸管，这里只堵「读失败被当成没命中」这个洞。
+      reds.push(`RED unreadable: ${rel} —— tracked 文件读不出来，无法证明它不带日期`);
+      continue;
     }
     /** @type {{where:string, hit:{match:string,shape:string}}[]} */
     const found = [];
     for (const hit of hits(path.posix.basename(rel))) found.push({ where: '文件名', hit });
+    // 目录名也查：日期藏在父目录（`docs/2026-12-14/handoff.md`）同样是「文档库里有带日期页」。
+    const dirs = path.posix.dirname(rel).split('/').filter((seg) => seg && seg !== '.');
+    for (const seg of dirs) {
+      for (const hit of hits(seg)) found.push({ where: `目录:${seg}`, hit });
+    }
     const h1 = h1Line(text);
     if (h1 > 0) {
       const title = text.split('\n')[h1 - 1];

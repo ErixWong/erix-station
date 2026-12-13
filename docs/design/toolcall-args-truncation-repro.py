@@ -3,9 +3,9 @@
 最小复现：llm-gateway.internal 上 qwen3.8-flash-next 的 tool_call 参数流被上游提前掐断。
 
 用法:
-  python3 repro_toolcall_truncation.py                 # 跑内置矩阵
-  python3 repro_toolcall_truncation.py --shape nested --bytes 6000 --reps 5
-  python3 repro_toolcall_truncation.py --raw           # 存一份失败 SSE 原文
+  python3 toolcall-args-truncation-repro.py                 # 跑内置矩阵
+  python3 toolcall-args-truncation-repro.py --shape nested --bytes 6000 --reps 5
+  python3 toolcall-args-truncation-repro.py --raw           # 存一份失败 SSE 原文
 
 判据（PASS/FAIL）:
   PASS = 收到 finish_reason=tool_calls 且 args 长度 >= 期望长度的 90%

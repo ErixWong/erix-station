@@ -280,7 +280,7 @@ Portainer 与本平台的关系（平台规范固定，不随环境变化）：P
 | `PLATFORM_DB_USER` / `PLATFORM_DB_PASSWORD` | 迁移身份（DDL/表 owner）；口令存 **600 权限 `deploy/.env`**（§6），⚠️ 必须改 | `station_platform` / — |
 | `PORTAL_DB_USER` / `PORTAL_DB_PASSWORD` | 运行时身份（最小 DML GRANT）；口令存 **600 权限 `deploy/.env`**（§6），⚠️ 必须改 | `station_portal` / — |
 | `MIGRATE_ON_START` | 是否由 portal 在**监听端口前**自动应用增量迁移（`deploy/migrations/*.sql`，身份 `station_platform`）；compose 显式置 **`1`**——P1 单实例平台自动迁移安全，避免「部署后忘跑迁移 → 表缺失」（deploy-contract §3.1） | `1`（单实例）；⚠️ **多实例部署必须置 `0` 并外部跑一次 `node portal/src/cli.js migrate`**（并发 DDL/发布风险不上启动路径） |
-| `PORTAL_IMAGE` | 平台规范固定（规格 §14）；自构建（build context `portal/`） | `erix-station/portal:<git-sha>`（不可变 tag；部署时再 `docker inspect --format '{{.Id}}'` 记 digest） |
+| `PORTAL_IMAGE` | —— 真正承载它的 compose 变量名是 `STATION_PORTAL_IMAGE`（`deploy/docker-compose.yml:135`）；`PORTAL_IMAGE` 是规格 §14 的逻辑名 平台规范固定（规格 §14）；自构建（build context `portal/`） | `erix-station/portal:<git-sha>`（不可变 tag；部署时再 `docker inspect --format '{{.Id}}'` 记 digest） |
 | `POSTGRES_IMAGE` | 平台规范固定（规格 §14）；官方镜像（compose 变量名 `POSTGRES_IMAGE`） | `postgres:16.15`；生产必须 pin 到 `postgres:16.<patch>` **再 pin digest**（⚠️ 具体值部署时由 §9 产出后填） |
 | `TRAEFIK_IMAGE` | 平台规范固定（规格 §14）；官方镜像 | `traefik:v3`；生产必须 pin 到 `traefik:v3.<minor>.<patch>` **再 pin digest**（⚠️ 同上；P1 开发可临时 `traefik:v3` 并记录 resolved digest） |
 | `STATION_DOCKER_PROXY_IMAGE` | 平台规范固定（deploy-contract §5.1）；自构建（build context `deploy/fde-proxy/`）；**compose 无缺省值：缺值即拒 `${VAR:?}`（#643）**，值只从 `deploy/.env` 来 | `erix-station/fde-proxy:<git-sha>`（自研 admission proxy；tecnativa/docker-socket-proxy 方案已废弃）；本地构建写 `:local`，部署 pin 见（issue #27） |
