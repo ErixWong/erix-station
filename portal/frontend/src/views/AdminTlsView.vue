@@ -19,6 +19,7 @@
 import { computed, onMounted, onUnmounted, ref } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { useAdminStore } from '../stores/admin';
+import { ownValue } from '../lib/ownValue';
 import {
   certificateDomains,
   expiryState,
@@ -63,7 +64,10 @@ const FIELD_KEYS: Readonly<Record<string, TlsFieldKey>> = {
 };
 const fieldError = computed<TlsFieldKey | null>(() => (admin.tlsSaveField === null
   ? null
-  : FIELD_KEYS[admin.tlsSaveField] ?? null));
+  // `tlsSaveField` 是服务端 `error.details.field` 原文 ⇒ 只认自有属性（见 `lib/ownValue.ts#ownValue`）。
+  // 旧写法 `FIELD_KEYS['constructor']` 拿到继承来的函数（真值）⇒ `fieldError` 非 null ⇒
+  // `generalSaveError` 被压成 null：服务端那条整表错误一个字都不显示，同时也没任何框被标红。
+  : ownValue<TlsFieldKey | null>(FIELD_KEYS, admin.tlsSaveField, null)));
 /** 整表错误：只有服务端没说清是哪一格时才单独渲染（认不出字段名就不猜）。 */
 const generalSaveError = computed(() => (fieldError.value === null ? admin.tlsSaveErr : null));
 
