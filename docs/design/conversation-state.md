@@ -220,22 +220,22 @@ turn to the page that has the carrier and it folds back); this is an acceptable 
 
 > **Transition fallback, backfill decision, and [measured] basis**: PR①'s transition fallback once hit 30 times. A full-DB on-device check found only 2 of 64 sessions have a `:input:<messageId>` row; spot-checking session `d86dda63-fc52-481c-9994-65ff29cb5eee`, its user text returns 0 hits when searching `record::text` across the whole transcript. The reason is that the old POST write path only wrote `messages`, not the transcript. We chose migration 0015's backfill rather than deleting old sessions, to preserve historical data and let old sessions keep rendering; the backfill only INSERTs, is idempotently replayable, then the projection fallback is removed, and content lacking evidence is left empty.
 
-### `messages` 列语义（P3 PR②b B2 定稿：`messages` = 纯锚点行）
+### `messages` column semantics (P3 PR②b B2 finalized: `messages` = pure anchor rows)
 
-| 列 | B2 后的语义 |
+| Column | Semantics after B2 |
 |---|---|
-| `seq` / `attachments` / `run_id` / `synthetic` / `created_at` | **`messages` 独占的 UI 元数据**（引擎没有「消息行」概念：seq 由 `chat_sessions.last_seq` 分配、`run_id` 是本平台外键）——永远从这里取 |
-| `content` | **只有两类行有意义**：① `synthetic = true` 的宿主注入行（judge/wrapup，transcript 里无对应轮次，正文只能落在本列）；② **legacy 数据**（迁移 0015 / B2 之前入档、正文仍留在本列的老行，仅由 `session-text.js` 的 legacy 兜底读）。**B2 之后的新行恒为空串**（列是 `text NOT NULL`，故写 `''` 而非 NULL，不改 DDL） |
+| `seq` / `attachments` / `run_id` / `synthetic` / `created_at` | **UI metadata exclusive to `messages`** (the engine has no concept of a "message row": seq is assigned by `chat_sessions.last_seq`, `run_id` is this platform's foreign key) —— always taken from here |
+| `content` | **only two kinds of rows are meaningful**: ① host-injected rows with `synthetic = true` (judge/wrapup, no corresponding turn in the transcript, the body can only land in this column); ② **legacy data** (rows archived before migration 0015 / B2 whose body still stays in this column, read only by `session-text.js`'s legacy fallback). **New rows after B2 are always an empty string** (the column is `text NOT NULL`, so it writes `''` rather than NULL, no DDL change) |
 
-两个写入点（`portal/src/sessions.js` 用户行、`portal/src/internal.js` 终态 assistant 行）均写 `''`；读侧（`session-view.js` 对话流 DTO + `session-text.js` 的 5 个文本读取点——原 6 个中的「claim 历史下行」已随 **PR③** 退役）一律从 transcript 官方投影取文。**读侧不得往 `content` 加新的兜底读**（除上表两类行）；新行的投影无证据时按契约④ 留空。
+The two write points (`portal/src/sessions.js` user row, `portal/src/internal.js` terminal assistant row) both write `''`; the read side (`session-view.js` conversation-stream DTO + `session-text.js`'s 5 text read points —— of the original 6, the "claim history downlink" was retired along with **PR③**) uniformly takes text from the transcript's official projection. **The read side must not add a new fallback read on `content`** (besides the two kinds of rows in the table above); when a new row's projection has no evidence it is left empty per contract ④.
 
-### 已裁决（UI 轮号口径，2026-10-08）
+### Adjudicated (UI round-number stance, 2026-10-08)
 
-**默认不显示每轮轮号**（issue #190 裁决）。核实结论：对话流 DTO **从未带 `round` 字段**、前端也从未渲染轮号（用户看到的横条是 judge/停止提示）；行业（ChatGPT/Claude/Cursor/Cline/pi web）同样不标轮号。
+**By default the per-turn round number is not shown** (adjudicated in issue #190). Verification conclusion: the conversation-stream DTO **never carried a `round` field**, and the frontend never rendered a round number (the horizontal bar users see is the judge/stop hint); the industry (ChatGPT/Claude/Cursor/Cline/pi web) likewise does not label round numbers.
 
-口径澄清：**轮 ≠ 工具调用次数**——轮 = 模型被调用一次（think→act 往返），一轮内可调 0 个或多个工具（真机实测一轮最多 49 个工具调用）。轮是**诊断量**（真机 58 个 run 中 7 个以 `max_rounds_cap` 收尾），不是进度条。
+Stance clarification: **a round ≠ the number of tool calls** —— a round = the model being called once (a think→act round trip), within one round 0 or more tools may be called (on-device [measured]: a single round had at most 49 tool calls). A round is a **diagnostic quantity** (7 of 58 on-device runs ended with `max_rounds_cap`), not a progress bar.
 
-轮号只保留在**有信息量的位置**：① 折叠横幅的**范围**（`已压缩第 r1–r2 轮`，DTO 的 `folded.foldedRoundRange`，#189）；② run 摘要（按需）；③ 调试开关（按需）。「该不该新开会话」的真实需求转 **#197**（消息数 + 已压缩次数 + 提示；已压缩 = 引擎在丢早期细节的真信号）。
+The round number is kept only in **positions with information value**: ① the fold banner's **range** (`已压缩第 r1–r2 轮` — i.e. "compacted rounds r1–r2"; the DTO's `folded.foldedRoundRange`, #189); ② the run summary (on demand); ③ a debug switch (on demand). The real need behind "should we open a new session" is turned into **#197** (message count + compaction count + hint; compaction = the real signal that the engine is dropping early details).
 
 ### 已裁决（折叠呈现三件，#816 第③⑥步）
 
