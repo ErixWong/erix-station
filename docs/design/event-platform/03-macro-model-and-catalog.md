@@ -228,120 +228,120 @@ and "work started by a macro" and "work I was just chatting about" mixed into on
 
 ---
 
-## 8. 宏的版本与判据快照
+## 8. Macro versions and criteria snapshots
 
-宏的身份是 `macro:<name>@<version>`。改判据 = 升版本，不原地改。
+A macro's identity is `macro:<name>@<version>`. Changing criteria = bumping the version, never editing in place.
 
-理由（[03](02-event-model-and-verdict.md) §17）：**判据必须随 run 存快照**，否则改完判据之后，历史 run 会变成
-「按今天的标准看它失败了」——你在**重写历史**。
+Reason ([03](02-event-model-and-verdict.md) §17): **criteria must be snapshotted with the run**; otherwise, after a criteria change, past runs would
+start to "fail by today's standard" —— you would be **rewriting history**.
 
-⇒ 订阅存的是 `macro:<name>`（跟随最新版），但**已跑的 run 记的是当时那个 `@<version>` 的判据全文**。
+⇒ A subscription stores `macro:<name>` (follows the latest version), but **a run that already ran records the full criteria text of the `@<version>` of its time**.
 
 ---
 
-## 9. 简化版因此缩到多小
+## 9. How small the simplified version shrinks because of this
 
-对照 [04](01-decision-and-feasibility.md) §12 那四小格：
+Against the four small cells in [04](01-decision-and-feasibility.md) §12:
 
-| 原四小格 | 宏模型之后 |
+| The original four cells | after the macro model |
 |---|---|
-| ① 规则表（四格 + 作用域 + 预算） | **拆成两件更小的**：宏目录（代码常量）+ 订阅表（`(user, anchor, macro, params, enabled)`） |
-| ② 谓词求值 + 边沿/状态区分 | **只剩**「`state` 枚举比对 + 边沿/状态区分」，**没有表达式求值** |
-| ③ 血统 | **不变**（`trigger_kind` 进谓词 + 深度上限） |
-| ④ 可见性面 | **不变**（且多一格：`因预算跳过`） |
+| ① rule table (four cells + scope + budget) | **split into two smaller things**: the macro catalog (a code constant) + the subscription table (`(user, anchor, macro, params, enabled)`) |
+| ② predicate evaluation + edge/state distinction | **only** "`state` enum comparison + edge/state distinction" **remains**; **no expression evaluation** |
+| ③ lineage | **unchanged** (`trigger_kind` into the predicate + depth cap) |
+| ④ visibility surface | **unchanged** (and one more cell: `skipped for budget`) |
 
-⚠ **诚实的一句**：宏砍掉的是「**用户可写的规则语言**」和「**权限模型**」，**不是执行机制**。
-求值、边沿、血统、可见性一样都不能少（[04](01-decision-and-feasibility.md) §14 同一条纪律）。
-把「宏」理解成「所以实现变简单了」是错的；它变简单的是**要设计的东西**，不是**要跑的东西**。
+⚠ **One honest sentence**: what macros cut is the "**user-writable rule language**" and the "**permission model**", **not the execution mechanism**.
+Evaluation, edge, lineage, visibility —— not one of them can be missing ([04](01-decision-and-feasibility.md) §14, same discipline).
+Reading "macro" as "so the implementation became simpler" is wrong; what it simplifies is **what must be designed**, not **what must run**.
 
 ---
 
-## 10. 宏目录的初稿已经写好了
+## 10. The first draft of the macro catalog is already written
 
-**`AGENTS.md` 的每一节都是一条宏的草稿。** 那不是文档，那是需求。
+**Every section of `AGENTS.md` is a macro draft.** That is not documentation, that is requirements.
 
-而且它自动分两类，锚不同：
+And it splits into two classes automatically, with different anchors:
 
-| 类 | 例 | 锚 | 执行者 |
+| Class | Example | Anchor | Executor |
 |---|---|---|---|
-| **用户宏** | 收工检查（git 灯红/黄）、依赖更新、日报 | 目录 / 用户 | 该 FDE 自己的容器 |
-| **运维宏** | 部署后 digest 核对、证书到期、号池占用、版本漂移 | 仓库 / 服务 / 端口 | 一个指定的 FDE（或运维自己的） |
+| **user macros** | end-of-day check (git light red/yellow), dependency updates, daily reports | catalog / user | that FDE's own container |
+| **ops macros** | post-deploy digest check, certificate expiry, account-pool occupancy, version drift | repo / service / port | one designated FDE (or ops' own) |
 
-⚠ **没有「无锚宏」**。运维宏看起来最像「平台自己干的事」，但它仍然锚在某个具体对象上，
-执行仍然落在某个具体 FDE 里 —— 否则没人跑它、没人付 token（[02](02-event-model-and-verdict.md) §6.2 的同一条）。
+⚠ **There is no "anchorless macro".** Ops macros look most like "things the platform just does itself", but each is still anchored to a concrete object,
+and execution still lands inside one concrete FDE —— otherwise nobody runs it and nobody pays the tokens (same rule as [02](02-event-model-and-verdict.md) §6.2).
 
 ---
 
-## 11. 三条风险（宏模型特有的）
+## 11. Three risks (specific to the macro model)
 
-| 风险 | 形态 | 防线 |
+| Risk | Shape | Defense |
 |---|---|---|
-| **宏会腐烂** | 写了一次、判据过时、没人再验 | 宏在代码里 ⇒ 跟着 CI 跑；判据必须钉在具名用例上（[03](02-event-model-and-verdict.md) §16）；宏的命中率上可见性面 |
-| **宏目录会变成「功能列表」** | 20 个宏之后要求组合、要求条件、要求编辑器 | §4.3 不组合 + §4.1 分支前移到枚举。**这两条一破就回到 n8n** |
-| **用户开满但预算不够** | 界面显示「已启用」而实际全被挡 | §6 的错配提醒 + `因预算跳过` 必须可见 |
+| **macros rot** | written once, criteria go stale, nobody re-validates them | macros live in code ⇒ they ride CI; criteria must be pinned to named cases ([03](02-event-model-and-verdict.md) §16); macro hit rate goes on the visibility surface |
+| **the macro catalog turns into a "feature list"** | after 20 macros, people demand composition, conditions, an editor | §4.3 no-composition + §4.1 branches moved forward into the enum. **Break these two and you are back to n8n** |
+| **users turn everything on but the budget cannot cover it** | the UI shows "enabled" while in fact everything is blocked | the §6 mismatch warning + `skipped for budget` must be visible |
 
 ---
 
-## 12. 第一个该设计的宏：收工提醒（git 灯）
+## 12. The first macro worth designing: end-of-work reminder (git light)
 
-> ⚠ **本节是被取代的旧提案，保留作决策过程记录。**
-> 决策者 2026-11-08 定了**第一版只做 E1 + E5**（见 [05](05-first-macros.md) §2），
-> 收工提醒（E2）**挂账**。不要按本节去做首步。
+> ⚠ **This section is a superseded old proposal, kept as a record of the decision process.**
+> On 2026-11-08 the decision-maker settled on **v1 doing only E1 + E5** (see [05](05-first-macros.md) §2);
+> the end-of-work reminder (E2) is **deferred, kept on the books**. Do not build the first step from this section.
 
-选它而不是「上游发版」，因为它验的是**链路**而不是**钱**：
+It is chosen over "upstream release" because what it validates is **the pipeline**, not **the money**:
 
-| 格 | 值 |
+| Cell | Value |
 |---|---|
-| `anchor_type` | 目录 |
-| `on_state` | `gitlight: uncommitted`（🔴）或 `unpushed`（🟡） |
-| `action` | 通知型：往该目录最近活跃会话投一句话（附仓库名 + 灯色 + 「让 AI 收尾」的提示） |
-| `criteria` | `git status --porcelain -uall` 为空 ∧ 有远端时 `HEAD == refs/remotes/<r>/<br>`（**就是 `gitlight.js` 现有判据，零新增**） |
-| `budget` | 每目录每日 1 次 |
+| `anchor_type` | catalog |
+| `on_state` | `gitlight: uncommitted` (🔴) or `unpushed` (🟡) |
+| `action` | notification-type: deliver one sentence into the catalog's most recently active session (attaching repo name + light color + a hint to "let the AI wrap up") |
+| `criteria` | `git status --porcelain -uall` is empty ∧ when there is a remote, `HEAD == refs/remotes/<r>/<br>` (**exactly `gitlight.js`'s existing criteria, zero additions**) |
+| `budget` | 1 time per catalog per day |
 
-四条理由：
+Four reasons:
 
-1. **判据现成**（`gitlight.js` 已实现红/黄/绿/⚪ 三态判定与全部坑：`-uall` 不能退化成 `-uno`、`--no-optional-locks` 必须在子命令之前、worktree 的 refs 在 `commondir`）。
-2. **成本几乎零**：通知型，不起 run；大部分时候不触发。
-3. **它补的是一个已经被决策者认下的洞**：D9 明确写了「告知面先行，灯后上」，灯已经上了（#359 P0a/P0b），
-   而**「收工即提交」至今只有告知面，没有任何执行者**。
-4. **它验全链**：源（gitlight）→ 影子表（目录状态）→ 谓词（红/黄）→ 边沿/状态 → 动作（投递）→ 血统（`trigger_kind`）→ 可见性（命中了几次、为什么没触发）。
+1. **The criteria already exist** (`gitlight.js` already implements the red/yellow/green/⚪ tri-state judgment and all the traps: `-uall` must not degrade to `-uno`, `--no-optional-locks` must come before the subcommand, a worktree's refs live in `commondir`).
+2. **Cost is nearly zero**: notification-type, starts no run; most of the time it does not fire.
+3. **It plugs a hole the decision-maker has already acknowledged**: D9 explicitly wrote "notification surface first, the light comes later"; the light is already up (#359 P0a/P0b),
+   but **"commit when finishing work" still only has a notification surface to this day, with no executor at all**.
+4. **It validates the whole chain**: source (gitlight) → shadow table (catalog state) → predicate (red/yellow) → edge/state → action (delivery) → lineage (`trigger_kind`) → visibility (how many hits, why it did not fire).
 
-第二个再上「上游发版」（任务型 + 语义源 + 真花钱），验的是 run 侧与预算侧。
+The second one, "upstream release" (task-type + semantic source + real money), comes next, validating the run side and the budget side.
 
 ---
 
-## 13. 还没定的
+## 13. Still undecided
 
-| # | 问题 | 我的倾向 |
+| # | Question | My leaning |
 |---|---|---|
-| 1 | 订阅的**作用域**是目录还是账号 | **目录 / 账号**（§4.2 三层）。会话只是投递目标，不是事实对象 |
-| 2 | 宏内容放代码还是放 DB | **代码**（§5）。代价：加宏必须发版 |
-| 3 | 超额是静默退避还是排队 | **静默退避 + 可见记账**（§6）；另加 `quiet_hours` |
-| 4 | 第一个宏选「收工提醒」还是「上游发版」 | **收工提醒**（§12）——验链路不烧钱 |
-| 5 | **通知型宏的免打扰默认时段** | 22:00–08:00（UTC+8），窗口内积压后**合并发一封** |
-| 6 | **破坏性宏（会改数据的）怎么开关** | 默认不启用 + 每次执行前挂人工确认（[07](04-scenarios.md) §3） |
+| 1 | is the subscription's **scope** a catalog or an account | **catalog / account** (§4.2 three layers). A session is only a delivery target, not a fact object |
+| 2 | macro content in code or in the DB | **code** (§5). Price: adding a macro must ship a release |
+| 3 | over quota: silent backoff or queueing | **silent backoff + visible accounting** (§6); plus `quiet_hours` |
+| 4 | first macro: "end-of-work reminder" or "upstream release" | **end-of-work reminder** (§12) —— validates the pipeline without burning money |
+| 5 | **default quiet hours for notification-type macros** | 22:00–08:00 (UTC+8); inside the window items queue and then **merge into one delivery** |
+| 6 | **how destructive macros (ones that change data) are switched** | disabled by default + human confirmation attached before every execution ([07](04-scenarios.md) §3) |
 
 
 ---
 
-**第 2 部分 · 能力清单：我们能提供哪些事件、哪些动作、参数怎么设**
+**Part 2 · Capability catalog: which events we can offer, which actions, and how parameters get set**
 
 ---
 
-> 状态：可研（2026-11-07）。这是宏的**词汇表**——[06](03-macro-model-and-catalog.md) 说宏是五格，本文把其中三格
-> （`anchor_type` / `on_state` / `action` + 参数）填成一张**封闭清单**。
-> 判据格（`criteria`）不在本文，见 [03](02-event-model-and-verdict.md)。
+> Status: feasibility (2026-11-07). This is the macro's **vocabulary** —— [06](03-macro-model-and-catalog.md) says a macro has five cells; this document fills three of them
+> (`anchor_type` / `on_state` / `action` + parameters) into a **closed list**.
+> The criteria cell (`criteria`) is not in this document; see [03](02-event-model-and-verdict.md).
 
-**读法**：「现在有吗」列分三档——**已有**（直接接线）/ **半有**（有零件缺一层）/ **需新建**。
-每格都要能回答「它今天存在吗」，否则就是凭空设计。
+**How to read**: the "is it there now" column has three tiers —— **there** (wire it directly) / **half there** (parts exist, one layer missing) / **needs building**.
+Every cell must answer "does it exist today", otherwise it is design out of thin air.
 
 ---
 
-## 14. 事件表（**五个**）
+## 14. Event tables (**five**)
 
-### 14.1 判据：有没有一个人，在不知道这件事的情况下会**做错决定**
+### 14.1 The criterion: would some person, unaware of this, **make a wrong decision**
 
-比「有没有状态」和「平台能不能自己修」都更准。拿它过一遍：
+Sharper than both "is there a state" and "can the platform fix it itself". Run everything through it:
 
 | # | 事件 | 事实对象 | `state` 枚举（封闭） | 幂等键 | 现在有吗 | 不知道会做错什么 |
 |---|---|---|---|---|---|---|
