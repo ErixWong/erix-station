@@ -188,62 +188,62 @@ Need any of the above ⇒ this capability should be made an **MCP** (and pick on
 
 ---
 
-## 7. `SKILL.md` 怎么写
+## 7. How to write `SKILL.md`
 
-模型只在需要时才 `readFile` 它（路径由平台在提示词索引段里给出），所以：
+The model only `readFile`s it when needed (the path is given by the platform in the prompt's index section), so:
 
-- **frontmatter**：`name`（= slug）、`description`（一句话，写「做什么 + 何时用」）。
-- 正文写**怎么用、边界、坑**：输入从哪来、输出长什么样、失败怎么判、不要做什么。
-- 不要把整份 API 文档抄进来（按需读也要付 token）；不要写「本技能很强大」这类话。
-- 与工具 `description` 的分工：**description 决定「要不要调」，SKILL.md 决定「怎么调」**。
+- **frontmatter**: `name` (= the slug), `description` (one line, "what it does + when to use it").
+- In the body write **how to use it, its boundaries, and its pitfalls**: where the input comes from, what the output looks like, how failure is judged, and what not to do.
+- Don't copy the whole API doc in (even on-demand reading pays tokens); don't write things like "this skill is very powerful".
+- Division of labor with the tool `description`: **the description decides "whether to call it", SKILL.md decides "how to call it".**
 
 ---
 
-## 8. 发布前自测（5 分钟）
+## 8. Pre-publish self-test (5 minutes)
 
-在 FDE 容器里（或任何装了 `erix-agent` 的目录）：
+Inside the FDE container (or any directory with `erix-agent` installed):
 
 ```bash
-# 1) 结构自检：入口能加载、tools 合法
+# 1) structure self-check: the entrypoint loads, the tools are valid
 node -e "import('./skill.mjs').then(async m=>{
   const d = await m.getSkillDefinition();
   console.log(d.schema_version, d.skill, d.tools.map(t=>t.name));
   for (const t of d.tools) if (typeof m[t.name] !== 'function') throw new Error('缺执行函数: '+t.name);
 })"
 
-# 2) 真跑一次执行体（用真实参数，别用假数据糊过去）
+# 2) actually run the executor once (use real arguments, don't fake it with dummy data)
 node -e "import('./skill.mjs').then(m=>m.pdf_extract({path:'/tmp/sample.pdf'})).then(r=>console.log(r.slice(0,200)))"
 
-# 3) 让 loader 真的装配一次（生产路径：#946 后技能走平台快照，传 skillsDir 只认那一个目录）
-#   把 <pkg-parent> 换成你技能包的父目录（里面一个 slug 一个目录，等同快照里的 <hash>/ 层）
+# 3) let the loader actually assemble once (production path: after #946 skills come from the platform snapshot, passing skillsDir honors only that one directory)
+#   replace <pkg-parent> with the parent directory of your skill packages (one slug per directory inside, matching the <hash>/ layer in the snapshot)
 node -e "import('erix-agent/tools').then(async m=>{
   const b = await m.buildSkillTools({home:process.env.HOME, cwd:process.cwd(), skillsDir:'<pkg-parent>', builtinNames:[]});
   console.log('tools:', b.tools.map(t=>t.name), 'errors:', b.errors);
 })"
 ```
 
-发布 checklist：
+Publish checklist:
 
-- [ ] `skill.id` == slug（目录名）
-- [ ] 每个 tool 的 `description` 写了「何时用」，≥20 字符
-- [ ] 每个 `inputSchema` 的属性都有 `description`
-- [ ] 脚本用 `import.meta.url` 定位；子进程设了 timeout
-- [ ] 没有 §5 的禁止形状
-- [ ] `when_to_use` 写清「什么情况下该用」而不是「这是什么」
-- [ ] 本地真跑过一次执行体，不是只看它 import 成功
-
----
-
-## 9. 版本与升级
-
-- 包内容按 `(条目, 版本)` **不可变**存库；改版 = 新版本行 + `items.version` 前移。
-- 已装旧版本的 FDE **不会自动升级**：用户点「重装」才落新版（平台不对账磁盘，见 `capability-market.md` §4）。
-- 卸载只删 `<slug>/` 目录；DB 里的包留档，所以重装不需要重新上传。
+- [ ] `skill.id` == the slug (directory name)
+- [ ] every tool's `description` states "when to use it", ≥20 chars
+- [ ] every `inputSchema` property has a `description`
+- [ ] scripts locate files with `import.meta.url`; subprocesses set a timeout
+- [ ] none of §5's forbidden shapes
+- [ ] `when_to_use` states "when it should be used", not "what this is"
+- [ ] you actually ran the executor locally once, not just saw it import successfully
 
 ---
 
-## 10. 反例清单（评审时最常被打回的三种）
+## 9. Versioning and upgrades
 
-1. **把 server 塞进 skill**：自己起常驻进程、自己存会话文件、自己维护连接池 ⇒ 应该做 MCP（`erix-ssh`）。
-2. **工具爆炸**：把一个 API 的 20 个端点做成 20 个工具 ⇒ 合成 1 个工具 + `action`/`resource` 参数。
-3. **description 写「帮助处理 X」**：模型不知道何时该调 ⇒ 写「当用户要 A、B、C 时使用」。
+- Package content is stored in the database **immutably**, keyed by `(条目, 版本)` (entry, version); a revision = a new version row + advancing `items.version`.
+- An FDE that has an older version installed **is not upgraded automatically**: the new version lands only when the user clicks "reinstall" (the platform does not reconcile against disk, see `capability-market.md` §4).
+- Uninstall only deletes the `<slug>/` directory; the package stays archived in the DB, so reinstalling needs no re-upload.
+
+---
+
+## 10. Anti-pattern list (the three most often rejected in review)
+
+1. **Cramming a server into a skill**: starting a resident process yourself, storing session files yourself, maintaining a connection pool yourself ⇒ it should be an MCP (`erix-ssh`).
+2. **Tool explosion**: turning one API's 20 endpoints into 20 tools ⇒ merge into 1 tool + `action`/`resource` arguments.
+3. **writing "helps handle X" in the description**: the model doesn't know when to call it ⇒ write "use when the user wants A, B, or C".
