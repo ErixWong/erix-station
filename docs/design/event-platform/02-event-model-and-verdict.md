@@ -264,157 +264,157 @@ In the last round of analysis I took the "bus" as the subject; that was wrong. T
 > **an agent without a reporting line is a tool; only with a reporting line is it an employee.**
 > a tool says it is done by itself; an employee is judged done by the outside.
 
-## 13. 判决必须是封闭枚举
+## 13. The verdict must be a closed enumeration
 
 ```
-pass         判据全部通过，且证据可复核
-red          判据有失败项（附失败项清单 + 坐标）
-no-op-claim  执行者声称完成，但没有任何可复核的变化（最危险的一档）
-needs-human  判据本身无法判定（需要人裁决）
+pass         // all criteria pass, and the evidence is re-checkable
+red          // some criterion fails (attach the failed-item list + coordinates)
+no-op-claim  // the executor claims completion, but there is no re-checkable change at all (the most dangerous tier)
+needs-human  // the criterion itself cannot decide (a human must adjudicate)
 ```
 
-**为什么必须封闭**（这是全套设计里第二重要的一格，第一是 [02](02-event-model-and-verdict.md) §2 的 `state`）：
+**Why it must be closed** (this is the second most important cell of the whole design, the first is the `state` in [02](02-event-model-and-verdict.md) §2):
 
-- 一旦允许自由文本，你就无法聚合、无法告警、无法回答「上周有多少条是 `no-op-claim`」。
-- 更重要的是：**自由文本的判决等于没有判决**。它把「谁来判」这个问题又推回给人，
-  而人的带宽正是瓶颈（§17）。
+- once free text is allowed, you cannot aggregate, cannot alert, cannot answer "how many were `no-op-claim` last week".
+- more importantly: **a free-text verdict equals no verdict**. It pushes the question "who judges" back to humans,
+  and human bandwidth is exactly the bottleneck (§17).
 
-⚠ **`no-op-claim` 必须单独一档，不能并进 `red`。** 它的语义是「它说它改了，但没有任何东西变」——
-这是**最值钱的一档**，因为它是模型幻觉最典型的形态，而站内已经有一个血淋淋的标本：
+⚠ **`no-op-claim` must be its own tier, it cannot be merged into `red`.** Its meaning is "it says it changed something, but nothing changed" ——
+this is **the most valuable tier**, because it is the most typical shape of model hallucination, and in-house already has a blood-soaked specimen:
 
-> `requireDeliverable` 判的是「本次 run 用写工具**声明过**的每个路径都还在盘上」。
-> 模型什么都不声明时**空集合恒真** ⇒ **一次工具都没调也能判 verified**（issue #391）。
+> `requireDeliverable` judges that "every path this run **declared** with a write tool is still on disk".
+> when the model declares nothing, **the empty set is always true** ⇒ **even with not a single tool call it can judge verified** (issue #391).
 >
-> 而 `deliverablePaths` 判的是「**我要求**你交付的路径在不在盘上」——它不读模型说了什么，只读外部声明的清单。
+> whereas `deliverablePaths` judges "whether the paths **I required** you to deliver are on disk" —— it does not read what the model said, it only reads the externally declared list.
 
-## 14. 证据的形状
+## 14. The shape of evidence
 
-**一条判决必须携带能回到原始事实的坐标**，否则平台有权当它 `unknown`。允许的坐标形态：
+**A verdict must carry a coordinate that leads back to the original fact**, or the platform is entitled to treat it as `unknown`. The allowed coordinate forms:
 
-| 形态 | 例 |
+| form | example |
 |---|---|
-| 提交/引用 | `sha=3ae9129`、`refs/heads/main@abc123` |
-| 位置 | `runner/lib/agents-md.js:223`、`docs/design/runner-integration.md §17.1`（原本写的是 `docs/ops/x.md §17`——没替换的占位符，该文档从未落地；261127 现验换成真实坐标，issue #777） |
-| 执行 | `run id`、`exit code`、`not ok 7 - <用例名>` |
-| 外部 | 完整 URL（含 commit/comment id，不是「那个页面」） |
+| commit / reference | `sha=3ae9129`, `refs/heads/main@abc123` |
+| location | `runner/lib/agents-md.js:223`, `docs/design/runner-integration.md §17.1` (what was written there was `docs/ops/x.md §17` —— an unreplaced placeholder, that document never landed; on 261127 it was re-verified and replaced with a real coordinate, issue #777) |
+| execution | `run id`, `exit code`, `not ok 7 - <case name>` |
+| external | a full URL (with the commit/comment id, not "that page") |
 
-三条**站内已经成文**的纪律，直接搬过来当证据规则：
+Three disciplines **already written down in-house**, brought over directly as evidence rules:
 
-1. **取证边界先行**：交付物第一格固定 `## 取证边界`，列出实际打开了哪些路径、哪些打不开；
-   打不开就报 `BLOCKED: <路径>` 并停，**不许自行降级取证**。缺这一格 = 按未取证处理，结论不得采信。
-2. **消费前抽验**：带 `file:line` 的结论，随机抽 3–5 条 `grep` 实跑对账再采信。
-3. **二手不等于事实**：上下文摘要、旧笔记、别人的报告、issue 里的评论**都是自然语言改写过的二手事实**——
-   改写会造出原物没有的东西。凡要基于这样一条前提做动作，**先在当前对象上现验一次**；验不过就当它不存在。
+1. **Forensics boundary first**: the first cell of a deliverable is fixed as `## 取证边界`, listing which paths were actually opened and which could not be opened;
+   if it cannot be opened, report `BLOCKED: <path>` and stop; **you are not allowed to downgrade the forensics yourself**. Missing this cell = treat as un-forensicked, the conclusion must not be trusted.
+2. **Spot-check before consuming**: for conclusions with a `file:line`, randomly spot-check 3–5 of them with a live `grep` before trusting them.
+3. **Second-hand is not a fact**: context summaries, old notes, other people's reports, comments in issues **are all second-hand facts rewritten in natural language** ——
+   a rewrite creates things the original does not have. Whenever an action is based on such a premise, **first re-verify once on the current object**; if it fails, treat it as nonexistent.
 
-## 15. 判据的来源必须独立于执行者
+## 15. The source of the criteria must be independent of the executor
 
-这是「工具 vs 员工」的分界线，也是唯一不能妥协的一条：
+This is the dividing line between "tool vs employee", and the one line that cannot be compromised:
 
-| | 判据来源 | 能不能被模型操纵 |
+| | source of the criteria | can it be manipulated by the model |
 |---|---|---|
-| 工具 | 模型自己的声明 | **能**（空集合恒真） |
-| 员工 | **外部声明的清单 + 可复核证据** | 不能 |
+| tool | the model's own declaration | **yes** (the empty set is always true) |
+| employee | **an externally declared list + re-checkable evidence** | no |
 
-**推论**：判据必须是**声明式的、随工作项一起产生的**，而不是「执行者跑完之后自己写的总结」。
-最省的形式是一份配置文件（`verdict.yaml` 之类），里面只写「要检查什么」，不写「怎么检查」。
+**Corollary**: the criteria must be **declarative and produced together with the work item**, not "a summary the executor writes after it finishes running".
+The cheapest form is a configuration file (something like `verdict.yaml`) that only writes "what to check", not "how to check".
 
-## 16. 变异是判据的判据
+## 16. Mutation is the criterion of the criteria
 
-一条判据本身也可能是假的——它可能永远绿。站内对此的答案不是「多加断言」，而是**变异**：
+A criterion itself may also be fake —— it may stay green forever. in-house's answer to this is not "add more assertions", but **mutation**:
 
-> **改一行它声称承重的代码，测试必须红。没红要么是覆盖真有缺口，要么是变异根本没改变行为。**
+> **change one line of the code it claims is load-bearing, and the test must go red. If it does not go red, either the coverage truly has a gap, or the mutation did not change behavior at all.**
 
-而这两者必须区分，站内为此踩过两次：
+and these two must be distinguished; in-house stumbled over this twice:
 
-- **「变异没红」的两种成因**：覆盖缺口 / 变异是空操作（锚点没命中、写了同样的值）。⇒ 先证明变异真的改变了文件（`git diff --numstat` 非空），再谈红绿。
-- **「变异红了」也要证明红来自你以为的那处改动**：有一次变异把文件改出语法错误 ⇒ `pass 0`，看着像红，
-  其实是文件根本没跑起来。⇒ 红了要证明红在具名用例上。
+- **the two causes of "mutation did not go red"**: a coverage gap / the mutation is a no-op (the anchor did not hit, the same value was written). ⇒ first prove that the mutation really changed the file (`git diff --numstat` is non-empty), then talk about red or green.
+- **"mutation went red" must also prove the red comes from the change you think it does**: once a mutation introduced a syntax error into the file ⇒ `pass 0`, which looks like red,
+  but in fact the file never ran at all. ⇒ when it goes red, prove the red is on a named test case.
 
-⇒ **判决层的三条自检**（这三条在站内都是被事故逼出来的）：
+⇒ **Three self-checks for the verdict layer** (all three were forced by incidents in-house):
 
-1. 判据在**故意破坏**时必须变红（否则它是装饰）。
-2. 破坏动作必须**先自证非空操作**。
-3. 变红必须**点名到具体判据**，不是「整体失败」。
+1. a criterion must go red when **deliberately broken** (otherwise it is decoration).
+2. the breaking action must **first self-prove it is not a no-op**.
+3. going red must **name the specific criterion**, not "the whole thing failed".
 
-**这一层不能由模型来做。** 让模型跑变异、然后让它自己判「红了没」，等于让它给自己判卷。
-变异必须是**机械执行 + 机械比对退出码**，模型只允许在「为什么红了」这一层发言。
+**This layer cannot be done by the model.** Letting the model run mutations and then judge "did it go red" itself is letting it grade its own paper.
+mutation must be **mechanical execution + mechanical comparison of exit codes**; the model is only allowed to speak on the layer of "why it went red".
 
-## 17. 判据要随工作项存快照
+## 17. Store a snapshot of the criteria with the work item
 
-**不能只留一个指向当前定义的引用。** 否则改了判据之后，历史 run 会变成「按今天的标准看它失败了」——
-你在**重写历史**。站内同族事故：§8.40 那次把「待修缺陷」改判成「已钉住的哨兵」、
-§8.86 那次「上游文档说删了 16 个导出、npm 上实际一个没删」——两次都是「同一件事的两个时点说法不同」。
+**You cannot keep only a reference to the current definition.** Otherwise, after the criteria change, historical runs become "by today's standard it failed" ——
+you are **rewriting history**. in-house's same-family incidents: §8.40, when a "defect to be fixed" was re-judged as "a pinned sentinel",
+§8.86, when "the upstream doc said 16 exports were deleted, but on npm not a single one was" —— both were "the same thing described differently at two points in time".
 
-⇒ 每个 run 落库时，把**当时生效的判据文本 + 版本**一起快照。
+⇒ whenever a run is stored, snapshot **the criteria text in effect at the time + its version** together.
 
-## 18. 两版必须完全一致的五件
+## 18. The five things both editions must agree on exactly
 
-如果这五件在简化版与加强版之间漂了，你就有了两个产品而不是一个产品的两档：
+If these five drift between the simplified edition and the enhanced edition, you have two products instead of two tiers of one product:
 
-1. **判据的定义格式**（声明式，不是代码）
-2. **判决的封闭枚举**（§13 那四个值）
-3. **证据的形状**（§14 那四类坐标）
-4. **源适配器的接口**（`cost` 是源契约字段）
-5. **幂等键形状**（`(source, object_key, state)`）
+1. **the definition format of the criteria** (declarative, not code)
+2. **the closed enumeration of the verdict** (those four values in §13)
+3. **the shape of evidence** (those four kinds of coordinates in §14)
+4. **the interface of a source adapter** (`cost` is a field of the source contract)
+5. **the shape of the idempotence key** (`(source, object_key, state)`)
 
-**实现方式**：共享核心做成**零依赖纯函数 + 两份镜像逐字节对拍**。站内模板：
-`terminationReasons.ts`（零 import、前端/vitest/node 三端共用）、`transcript-fold.js`
-（portal 与 runner 两份，`SHARED-FOLD-CORE` 区间由测试逐字节钉住）。
+**Implementation**: make the shared core **a zero-dependency pure function + two mirror copies compared byte for byte**. in-house templates:
+`terminationReasons.ts` (zero imports, shared by the frontend/vitest/node three sides), `transcript-fold.js`
+(two copies, portal and runner, the `SHARED-FOLD-CORE` region is pinned byte-for-byte by tests).
 
-> **加强版可以多，但不能改这五件。** 一改就是分家。
+> **The enhanced edition may add more, but it cannot change these five.** Change one and it splits into two families.
 
-## 19. 语义源的三条铁律
+## 19. The three iron laws of the semantic source
 
-语义源（agent 探测）是唯一一处「模型说了算」，所以它有三条硬约束：
+the semantic source (agent probing) is the one place where "the model has the final say", so it has three hard constraints:
 
-1. **输出是封闭枚举，不是自由文本**（[02](02-event-model-and-verdict.md) §2）。
-2. **状态迁移要「连续 K 次一致」**。机械源不需要确认（sha 不会骗你）；语义源需要——
-   **至少两次独立观测都说是，才认定迁移**。写悼文这种事假阳性极贵（活人看到自己的讣告），值得多花一次探测的钱。
-3. **不可逆动作必须要求证据可复核**（§14）。发出去就撤不回来的动作，不接受「我认为」。
+1. **the output is a closed enumeration, not free text** ([02](02-event-model-and-verdict.md) §2).
+2. **a state transition must be "consistent for K consecutive times"**. A mechanical source needs no confirmation (sha will not lie); a semantic source does ——
+   **only when at least two independent observations both say yes is the transition accepted**. For something like writing an obituary, a false positive is extremely expensive (a living person seeing their own obituary), worth paying for one more probe.
+3. **an irreversible action must require re-checkable evidence** (§14). An action that cannot be taken back once sent does not accept "I think".
 
-### 19.1 正确用法：把模糊问题结晶成便宜的机械事实
+### 19.1 The right usage: crystallize a fuzzy question into a cheap mechanical fact
 
-> **语义探测应该是「一次性判定 + 落地成一个机械事实」那一步，而不是循环里常驻的传感器。**
+> **a semantic probe should be the step of "a one-shot judgement + landing as a mechanical fact", not a sensor resident in the loop.**
 
-「他去世了吗」搜一次、判定、写进 `celebrity_status.died_at`，之后**这个判断就退化成一个免费的机械源**
-（查一列）。真正需要模型的只有「结晶」那一下。
+"did he pass away" is searched once, judged, written into `celebrity_status.died_at`, and afterward **this judgement degrades into a free mechanical source**
+(a query of one column). Only that moment of "crystallizing" really needs the model.
 
-⇒ 按正确用法，**每个对象一生用一次模型**。这也顺手回答了「agent 作为源会不会很贵」：
-贵的是把它当常驻传感器用，不贵的是把它当一次性判定器用。
+⇒ used correctly, **each object uses the model once in its lifetime**. This also answers in passing "is an agent-as-source going to be expensive":
+what is expensive is using it as a resident sensor; what is not expensive is using it as a one-shot decider.
 
-### 19.2 出口用现成的：notes
+### 19.2 Use a ready-made exit: notes
 
-agent 之间的结构化信道不需要新造——站内 notes 已经建好并且验过：
+a structured channel between agents does not need to be newly built —— in-house's notes is already built and verified:
 
-- 有 key（幂等坐标，可排时间线的形态）
-- 有 `write/read/list/complete/revoke/purge` 六方法，工厂在创建时 fail-closed 校验
-- **已实测**「agent 写的注会经 semantic 段回到模型输入」（§8.67 E 片；顺带抓到探针不能取正文第二句、
-  只能取小抄行——这是「一个 agent 的判断进另一个 agent 的输入」这条链的实测边界）
+- has a key (an idempotence coordinate, a form that can arrange a timeline)
+- has the six methods `write/read/list/complete/revoke/purge`, and the factory validates fail-closed at creation
+- **already measured**: "a note written by an agent returns to the model input through the semantic section" (§8.67 clip E; along the way it caught that the probe cannot take the second sentence of the body,
+  only the crib line —— this is the measured boundary of the chain "one agent's judgement entering another agent's input")
 
-⚠ **一个必须一起解的空缺**：notes 作用域是 `sessionId`，而「名人 / issue / 分支」这些对象**跨会话**。
-⇒ 「跨会话的机器档案放哪」不是可以以后再说的细节，**它是 agent-as-source 的硬前置**。
+⚠ **A gap that must be solved together**: the scope of notes is `sessionId`, while objects like "celebrity / issue / branch" **span sessions**.
+⇒ "where to put a cross-session machine file" is not a detail to be spoken of later; **it is a hard precondition of agent-as-source**.
 
-⚠ **出口是「写一个结构」，不是「说一句人话」。** 判定要读它落的东西，**不要解析它的终稿文本**。
-（站内同族纪律：收尾产物一律直接写文件，不许用 glob 猜名字。）
+⚠ **the exit is "write a structure", not "say a sentence of human words".** The verdict reads what it lands, **do not parse its final text**.
+(in-house's same-family discipline: closing artifacts are always written directly to a file, you may not use glob to guess the name.)
 
-## 20. 验收带宽：加员工的边际收益在你自己身上归零
+## 20. Acceptance bandwidth: the marginal gain of adding employees zeroes out on you yourself
 
-技术事实是容器级 `capacity=2` + **每会话单活跃 run**。组织学事实是同一件事：
+the technical fact is container-level `capacity=2` + **one active run per session**. The organizational fact is the same thing:
 
-> **如果每个员工的产出都要人验收，那么 8 个员工 = 你从「干活的人」变成「8 个员工的经理」，
-> 而经理是串行的。**
+> **if every employee's output must be accepted by a person, then 8 employees = you turn from "the one who does the work" into "the manager of 8 employees",
+> and a manager is serial.**
 
-⇒ **加员工的边际收益，在你自己的验收带宽处归零。**
+⇒ **the marginal gain of adding employees zeroes out at your own acceptance bandwidth.**
 
-这不是可延后的细节，它决定整套平台成立与否——因为**「验收」是六件套里唯一不能靠加机器扩容的一格**。
+this is not a detail that can be deferred; it decides whether the whole platform holds —— because **"acceptance" is the one cell in the six-piece set that cannot be scaled by adding machines**.
 
-所以 [02](02-event-model-and-verdict.md) 与本文那些看起来「锦上添花」的东西，其实是地基：
+so [02](02-event-model-and-verdict.md) and the things in this document that look like "icing on the cake" are actually the foundation:
 
-| 机制 | 它真正的作用 |
+| mechanism | its real role |
 |---|---|
-| `deliverablePaths`（外部声明清单） | 把验收从「读一遍」降成「跑一条判据」 |
-| 变异探针 | 让「看起来没问题」这种结论拿不到钱 |
-| 判决封闭枚举 | 让人只需要处理 `needs-human` 那一档 |
-| 证据可复核 | 让人抽验而不是全验 |
+| `deliverablePaths` (an externally declared list) | turn acceptance from "read it once" into "run one criterion" |
+| the mutation probe | keep a "looks fine" conclusion from getting paid |
+| the closed verdict enumeration | let a human handle only the `needs-human` tier |
+| re-checkable evidence | let a human spot-check instead of fully checking |
 
-**这四件合起来是同一个动作：把人的位置往上移一层。** 不做这个，员工越多越慢。
+**These four together are the same action: move the human's position up one layer.** Without it, the more employees the slower.
