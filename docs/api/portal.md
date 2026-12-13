@@ -6179,7 +6179,7 @@ This is the **read-only counterpart** of the two `…/runstate` write endpoints 
   this site neither rewrites nor supplements it: `200 { "status": <the column's raw text> }`——so what `status` contains is decided by the write side
   (what §9.8a writes is `{status, runId, ts}`; `http.js` does not process it).
 - **Legacy-shape fallback (a compatibility surface, not a second source of truth)**: only when the status column is `NULL`
-  does it look at the `state` strings inside the old `run_state` / `engine_run_state`, and returns `200 {status:{status:"<那个串>"}}`; if neither has one ⇒ **`204` with no body** (not `200 null`).
+  does it look at the `state` strings inside the old `run_state` / `engine_run_state`, and returns `200 {status:{status:"<that string>"}}`; if neither has one ⇒ **`204` with no body** (not `200 null`).
   Implementation: `internal.js:1933-1951` (both the fallback and the throw live here, shared by the two endpoints).
 - **A malformed shape is `500`, not `204`**: there is a status column but it is not an object carrying a non-empty `status` string, or the legacy blob is invalid ⇒
   `500 run_state_status_corrupt` (`internal.js:1933-1951`). The distinction is deliberate: "no terminal state" and "the ledger is corrupt" must stay separate.
@@ -6235,15 +6235,15 @@ this site has **no** run-scoped `/runs/:id/recovery-rows` (the engine's `runId` 
   ⇒ PG `22P02` ⇒ per `http.js:1155` it lands on **`500 internal`**, **not 404** (the PG-side `22P02` is an existing [measured] conclusion,
   see §4.24.4; the end-to-end half is **[unverified]** in this ticket).
 
-### 9.9 usage 上报
+### 9.9 usage reporting
 
-**不单设端点**（runner §4.2）：run 用量随 §9.6 终态载荷（`usage`）上报，portal 同事务写 `runs.usage` + `usage_ledger`（`source='erix'`，一 run 一条，`UNIQUE(run_id, source)`，model.md §1.14）。网关侧用量由 portal 定期从 LLM 网关拉取落 `usage_ledger`（`source='gateway'`，规格 §11.4），不经过容器。
+**No dedicated endpoint** (runner §4.2): run usage is reported along with the §9.6 terminal payload (`usage`), and portal writes `runs.usage` + `usage_ledger` in the same transaction (`source='erix'`, one row per run, `UNIQUE(run_id, source)`, model.md §1.14). Gateway-side usage is pulled periodically by portal from the LLM gateway into `usage_ledger` (`source='gateway'`, spec §11.4), never passing through the container.
 
-### 9.10 审批（U10/U11）
+### 9.10 approval (U10/U11)
 
-#### `POST /api/internal/runs/:id/approvals`（U10：创建审批单）
+#### `POST /api/internal/runs/:id/approvals` (U10: create an approval ticket)
 
-请求：
+Request:
 
 ```json
 {
@@ -6254,30 +6254,30 @@ this site has **no** run-scoped `/runs/:id/recovery-rows` (the engine's `runId` 
 }
 ```
 
-响应 `201`：
+Response `201`:
 
 ```json
 { "approval_id": "ap_77" }
 ```
 
-**`tool_calls` 行由谁何时创建（issue #10）**：`tool_calls` 行**不由 U10 创建**，而是由 portal 在 **U3 事件上报**时对 `type:"tool_use"` 事件**幂等 upsert**——`INSERT ... ON CONFLICT (run_id, call_id) DO NOTHING`（后续 `tool_result`/`tool_call_delta` 按 `call_id` 更新 `result_digest`/`duration_ms`/`judged` 等派生字段）。因此 U10 建审批单时 `tool_calls` 行必然已存在，`approvals` 的复合外键 `(run_id, tool_call_id) REFERENCES tool_calls (run_id, call_id)` 得以满足。
+**Who creates the `tool_calls` rows and when——issue #10**: the `tool_calls` rows are **not created by U10**; portal creates them with an **idempotent upsert** during **U3 event reporting** for `type:"tool_use"` events——`INSERT ... ON CONFLICT (run_id, call_id) DO NOTHING`. Later `tool_result`/`tool_call_delta` update the derived fields `result_digest`/`duration_ms`/`judged` etc. by `call_id`. Therefore, when U10 creates an approval ticket the `tool_calls` row necessarily already exists, which satisfies the composite foreign key of `approvals`, `(run_id, tool_call_id) REFERENCES tool_calls (run_id, call_id)`.
 
-幂等：**一个工具调用至多一单**（`approvals` `UNIQUE(run_id, tool_call_id)`，schema.sql）；同 `tool_call_id` 重复创建 → portal 返回原单 `200 { "approval_id": "ap_77" }`（agentd 重启 re-claim + resume 后再次执行到同一工具的场景，runner §10.2）。
+Idempotency: **at most one ticket per tool call** (`approvals` `UNIQUE(run_id, tool_call_id)`, schema.sql); creating again with the same `tool_call_id` → portal returns the original ticket `200 { "approval_id": "ap_77" }` (the scenario where agentd re-claims after a restart + resume and reaches the same tool again, runner §10.2).
 
-`tool_call_id` 为**外部 `call_id`**（事件流 `tool_use`/`tool_result` 的 `tool_call_id`，字符串如 `tc_301`），**不是** `tool_calls.id` 内部主键（uuid、不外露）；canonical 规则见 model.md §1.19。⚠️ 若 #10 改判 `tool_call_id` 为 UUID，则以 #10 为准并同步 `approvals` / `tool_outputs` / `tool_calls`（schema.sql / model.md §1.19）。
+`tool_call_id` is the **external `call_id`** (the `tool_call_id` of the `tool_use`/`tool_result` events in the event stream, a string such as `tc_301`), **not** the internal primary key `tool_calls.id` (uuid, never exposed); the canonical rule is in model.md §1.19. ⚠️ If #10 reclassifies `tool_call_id` as a UUID, then #10 prevails and `approvals` / `tool_outputs` / `tool_calls` are updated in step (schema.sql / model.md §1.19).
 
-错误：`400 validation_failed`（缺 `tool_call_id`/`name` 或 `tool_call_id` 无对应 `tool_calls` 行）；`401 token_invalid / token_revoked`；`403 run_ownership_mismatch`；`404 run_not_found`；`409 lease_lost`；`409 run_terminal`（终态 run 不再接受审批单）；`429 rate_limited`；5xx 无限退避重试（§9.13）。
+Errors: `400 validation_failed` (missing `tool_call_id`/`name`, or no `tool_calls` row corresponding to that `tool_call_id`); `401 token_invalid / token_revoked`; `403 run_ownership_mismatch`; `404 run_not_found`; `409 lease_lost`; `409 run_terminal` (a terminal run no longer accepts approval tickets); `429 rate_limited`; 5xx with unlimited backoff retry (§9.13).
 
-#### `GET /api/internal/approvals/:id`（U11：结果轮询兜底）
+#### `GET /api/internal/approvals/:id` (U11: result polling fallback)
 
-响应 `200`：
+Response `200`:
 
 ```json
 {
   "status": "approved",
   "decided_by": "u_alice",
   "decided_at": "2026-09-12T09:06:00.000Z",
-  "note": "可选备注"
+  "note": "optional remark"
 }
 ```
 
@@ -6288,19 +6288,19 @@ this site has **no** run-scoped `/runs/:id/recovery-rows` (the engine's `runId` 
 }
 ```
 
-| 字段 | 说明 |
+| Field | Description |
 |---|---|
-| `status` | `pending` \| `approved` \| `denied` \| `expired`。`pending`/`expired` 时 `decided_by`/`decided_at`/`note` 缺省；`expired` 时附 `expired_at` |
-| `decided_by` / `decided_at` / `note` | 仅 `approved`/`denied` 时返回 |
-| `expired_at` | 仅 `expired` 时返回（portal 打 `expired` 的时刻） |
+| `status` | `pending` \| `approved` \| `denied` \| `expired`. When `pending`/`expired`, `decided_by`/`decided_at`/`note` are omitted; when `expired`, `expired_at` is attached |
+| `decided_by` / `decided_at` / `note` | returned only for `approved`/`denied` |
+| `expired_at` | returned only for `expired` (the moment portal stamps `expired`) |
 
-取决定与挂起语义（runner §10.1/§10.2）：
+Getting the decision and the suspension semantics (runner §10.1/§10.2):
 
-- **双通道**：SSE `approval_decision` 为主（实时，§9.12）；worker 挂起期间 agentd 每 **5s** ⚠️ 轮询本端点兜底（SSE 断线时审批不卡死）。先到者生效。
-- **超时语义（issue #10，已按 topology.md §4-L6 结论写死）**：挂起 **10 分钟** ⚠️ 无决定 → **portal 的审批 reaper 把 `pending → expired`**（写 `expired_at`，修 #10 的「审批单停在 pending 导致审计失真」）；worker 侧同步本地超时按 **denied** 继续。两端收敛：worker 不等 portal 打标（本地 10min 先到者按 denied 处理），portal 的 `expired` 是**权威审计态**（「超时未决」）。
-- **迟到决定处理（`expired` 后的决定）**：FDE 在审批单已 `expired` 后再点决定（公开 `POST /api/approvals/:id`，§4.8）→ **`409 approval_expired`**（决定**不被接受、不改状态**），portal 写审计（`approval.decision_late`）；U11 轮询到 `expired` 时 agentd 按 denied 收敛（run 早已继续，§10.2「run 已终态后 FDE 才点审批」同构）。
-- **拒绝语义**：denied 时 worker **不抛错**——把「该工具调用被 FDE 拒绝」作为 tool_result 文本返回引擎，由模型决定改道或收尾，避免一次拒绝炸掉整个 run。
-- 挂起期间心跳照常续租，run 不会被 re-claim。
+- **Dual channels**: SSE `approval_decision` is the primary one (real-time, §9.12); while the worker is suspended, agentd polls this endpoint every **5s** ⚠️ as a fallback (so an approval does not deadlock when the SSE link drops). Whichever arrives first takes effect.
+- **Timeout semantics (issue #10, written down as settled per the topology.md §4-L6 conclusion)**: **10 minutes** ⚠️ suspended with no decision → **portal's approval reaper moves `pending → expired`** (writes `expired_at`, fixing #10's "the ticket sits in pending so the audit record is distorted"); the worker side applies a matching local timeout and continues as **denied**. Both ends converge: the worker does not wait for portal to stamp it (locally, whichever comes first within 10min is handled as denied), and portal's `expired` is the **authoritative audit state** ("timed out undecided").
+- **Late-decision handling (a decision made after `expired`)**: the FDE clicks a decision after the approval ticket has already `expired` (public `POST /api/approvals/:id`, §4.8) → **`409 approval_expired`** (the decision is **not accepted and does not change the state**), and portal writes the audit record (`approval.decision_late`); when U11 polls and sees `expired`, agentd converges as denied (the run has long since continued, isomorphic to §10.2's "the FDE clicks approval only after the run is terminal").
+- **Denial semantics**: on denied the worker **does not throw**——it returns "this tool call was denied by the FDE" to the engine as tool_result text, and the model decides whether to change course or wrap up, so that one denial does not blow up the whole run.
+- during suspension the heartbeat keeps renewing the lease as usual, and the run is not re-claimed.
 
 ### 9.11 `POST /api/internal/runs/:id/release`（U12：主动放弃已领任务）
 
