@@ -1,5 +1,7 @@
 # 平台技能快照与回滚（issue #946 阶段1–3）
 
+> **语言：** [English](skill-snapshot.md) · 简体中文
+
 > **Living reference · Chinese only.** The model, the user ruling and the migration rules on this page are current — this is the owning page for platform skill snapshots and rollback (#946). What is dated: versions, image digests, container/counts and the "what was verified that day" statements — those are values of the day they were measured (the first landing was measured on 2026-11-29; re-verify a number before you act on it). The packaging surface is described in [`capability-market.md`](capability-market.md).
 
 > 定位：把「技能」从**镜像里的一份 + 用户空间可写**改成**平台持有、按 FDE 授权物化的只读快照**。
