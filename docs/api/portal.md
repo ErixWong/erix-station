@@ -3445,11 +3445,11 @@ The capability bit itself (who may upload) is slice A's `users.file_upload_enabl
 #### 4.14-1 Request
 
 ```
-POST /api/files/upload?cwd=<项目cwd或%7E>&path=<相对目录，缺省 .>&name=<文件名>[&overwrite=1]
+POST /api/files/upload?cwd=<project cwd or %7E>&path=<relative directory, default .>&name=<file name>[&overwrite=1]
 Content-Type: application/octet-stream
-Cookie: <会话 cookie>
+Cookie: <session cookie>
 
-<原始文件字节>
+<raw file bytes>
 ```
 
 | Position | Parameter | Semantics |
@@ -3488,48 +3488,48 @@ Why each of the three holds on its own:
    the `lstat` check is only the early-exit fast path (it saves a tens-of-MiB transfer), it is **not** the safety basis.
    Only `overwrite=1` takes the atomic `rename` replacement. When the target is a symlink it is **400 regardless of overwrite**
    (`rename` replaces the link itself ⇒ the overwrite semantics cannot hold the jail). The overwrite branch has one more user-triggerable boundary: if the target
-   is **swapped for a directory** during the transfer, `rename` throws `EISDIR`/`ENOTEMPTY`, and the server maps that into `409 file_exists`
+   is **swapped for a directory** during the transfer ⇒ `rename` throws `EISDIR`/`ENOTEMPTY`, and the server maps that into `409 file_exists`
    (`details.reason='target_is_dir'`) instead of letting it turn into a 500.
 
-#### 4.14-3 落盘属主与模式（不是可选项）
+#### 4.14-3 On-disk owner and mode (not optional)
 
-portal 容器以 **root** 写用户空间（`docs/design/user-space.md` §6.1），所以**必须**同时 chown 到
-`ctx.config.fdeUid` **和** `fdeGid`（`0660`）：只 chown uid 会留下 `gid=0`（root 组），
-容器内的 agent（uid=1000，主组=1000）就**改不动自己工位里刚传上来的文件** ——
-上传成功但用户/agent 后续写不进去，是比报错更难查的那种坏。口径与 §6.2 一致（组写位靠属组 + umask，不靠 setgid）。
+The portal container writes the user space as **root** (`docs/design/user-space.md` §6.1), so it **must** chown to both
+`ctx.config.fdeUid` **and** `fdeGid` (`0660`): chowning only the uid leaves `gid=0` (the root group),
+and the agent inside the container (uid=1000, primary group=1000) then **cannot modify the file it just uploaded into its own workstation** ——
+an upload that succeeds but that the user/agent cannot write to afterwards is a harder-to-debug kind of breakage than an error. The semantics match §6.2 (the group write bit comes from the owning group + umask, not from setgid).
 
-#### 4.14-4 响应
+#### 4.14-4 Responses
 
-| HTTP | 体 | 何时 |
+| HTTP | Body | When |
 |---|---|---|
-| `201` | `{path, bytes, overwritten: false}` | 新建成功 |
-| `200` | `{path, bytes, overwritten: true}` | `overwrite=1` 且提交掉了旧内容 |
-| `400` | `validation_failed` / `upload_interrupted` | 名字或 path 形态非法 / 目标（在**进 body 前**那一刻）是一个目录或是 symlink / 传输中断（可重试）。⚠ 目录这一格是**快速路径**的语义：如果是传输期间才变成目录，那是上面那行 409 |
-| `403` | `upload_disabled` | 能力位不为 `true`（**未收 body**）|
-| `404` | `not_found` | `cwd`/`path` 指向的目录不存在 |
-| `409` | `file_exists` | 目标已存在且没带 `overwrite=1`（快速路径或提交点竞态，同一个码）；**或** `overwrite=1` 而目标在传输期间变成了目录（`details.reason='target_is_dir'`）|
-| `413` | `file_too_large` | 超过**当前生效上限**，`details = {max_bytes, bytes, limit_source}`。⚠ `max_bytes` 是**生效值**（管理台改完它就是 DB 值，不是 env 值）；`limit_source` ∈ `db`/`env`/`default`，让值班直接知道该去改哪一边（#485 片 A，§4.15）|
+| `201` | `{path, bytes, overwritten: false}` | created successfully |
+| `200` | `{path, bytes, overwritten: true}` | `overwrite=1` and the commit replaced the old content |
+| `400` | `validation_failed` / `upload_interrupted` | the name or path shape is invalid / the target is a directory or a symlink (at the moment **before the body is entered**) / the transfer was interrupted (retryable). ⚠ the directory cell carries the **fast path** semantics: if it turned into a directory only during the transfer, that is the 409 row above |
+| `403` | `upload_disabled` | the capability bit is not `true` (**body not received**) |
+| `404` | `not_found` | the directory `cwd`/`path` points at does not exist |
+| `409` | `file_exists` | the target already exists and the request carried no `overwrite=1` (fast path or commit-point race, the same code); **or** `overwrite=1` and the target turned into a directory during the transfer (`details.reason='target_is_dir'`) |
+| `413` | `file_too_large` | above the **currently effective cap**, `details = {max_bytes, bytes, limit_source}`. ⚠ `max_bytes` is the **effective value** (once the admin console has changed it, it is the DB value, not the env value); `limit_source` ∈ `db`/`env`/`default`, so whoever is on call knows straight away which side to change (#485 slice A, §4.15) |
 
-`path` 是**相对牢笼根**的路径（与 `GET /api/files/tree`、预览端点同口径），不是绝对路径。
-**任何失败路径都不留 `.tmp` 残骸**（超限、断流、提交失败都先 unlink temp）。
+`path` is a path **relative to the jail root** (the same semantics as `GET /api/files/tree` and the preview endpoints), not an absolute path.
+**No failure path leaves `.tmp` leftovers behind** (overshoot, broken stream and failed commit all unlink temp first).
 
-#### 4.14-5 前端契约（三态 + 409）
+#### 4.14-5 Frontend contract (three states + 409)
 
-- 按钮渲染条件：`auth.user?.file_upload_enabled === true`。**不是 `!== false`**：缺键的含义是
-  「这个 DTO 没告诉我」（旧服务端/旧会话形状），此时给一个点了必 403 的按钮比不给更坏。
-- 409 ⇒ `window.confirm` 问「要不要覆盖」，**确认之前零请求**；确认了才**只对这一个文件**重发
-  `overwrite=1`（批量里其余文件各自判自己的 409）。选「不覆盖」= 静默跳过，不算失败。
-- 上传必须走 `api()`（`portal/frontend/src/api.ts`）而不是裸 `fetch`：裸 fetch 丢掉 `ApiError.code`、
-  #255 受限会话跳转与 `details`，前端会把 403/413/409 全糊成「请求失败」。
-- 成功后 `emit('files-changed')` ⇒ `WorkbenchView` 重判收工灯（新文件未跟踪 ⇒ 灯该变红，D9
-  「红是进度不是警报」）。不重判 = 灯在骗人。
+- Button rendering condition: `auth.user?.file_upload_enabled === true`. **Not `!== false`**: a missing key means
+  "this DTO did not tell me" (an older server / older session shape), and in that case handing out a button that must 403 when clicked is worse than handing out none.
+- 409 ⇒ `window.confirm` asks "overwrite?", with **zero requests before the confirmation**; only once it is confirmed does it resend
+  `overwrite=1` **for this one file only** (the other files in a batch each judge their own 409). Choosing "do not overwrite" = silently skip, it does not count as a failure.
+- Uploads must go through `api()` (`portal/frontend/src/api.ts`), not a bare `fetch`: a bare fetch drops `ApiError.code`,
+  the #255 restricted-session redirect and `details`, and the frontend would smear 403/413/409 all into "request failed".
+- After success `emit('files-changed')` ⇒ `WorkbenchView` re-judges the wrap-up light (a new untracked file ⇒ the light should turn red, D9
+  "red is progress, not an alarm"). Not re-judging = the light is lying.
 
-> 实现：`portal/src/http.js`（handler 与闸门）、`portal/src/dirs.js`（`receiveUpload`）、
-> `portal/src/fsutil.js`（`writeTempFileFromStream` / `commitTempFileNoClobber`）、
-> `portal/src/upload-settings.js`（上限的取数优先级，#485 片 A）。
-> 单测：`portal/test/file-upload.test.js`（单元：jail/名字/属主/no-clobber/残骸）、
-> `portal/test/http-upload.test.js`（HTTP 级：零读取判据、线上 DTO、上限、断流、受限会话门）、
-> `portal/test/upload-settings.test.js`（#485 片 A：来源优先级与「改完立即生效」）。
+> Implementation: `portal/src/http.js` (the handler and the gates), `portal/src/dirs.js` (`receiveUpload`),
+> `portal/src/fsutil.js` (`writeTempFileFromStream` / `commitTempFileNoClobber`),
+> `portal/src/upload-settings.js` (the precedence for fetching the cap, #485 slice A).
+> Unit tests: `portal/test/file-upload.test.js` (unit: jail/name/owner/no-clobber/leftovers),
+> `portal/test/http-upload.test.js` (HTTP level: the zero-read criterion, the wire DTO, the cap, broken streams, the restricted-session gate),
+> `portal/test/upload-settings.test.js` (#485 slice A: source precedence and "takes effect immediately after saving").
 
 ---
 
