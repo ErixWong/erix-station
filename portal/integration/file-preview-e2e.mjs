@@ -17,6 +17,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
+import { execFileSync } from 'node:child_process';
 import http from 'node:http';
 import https from 'node:https';
 import fs from 'node:fs';
@@ -25,15 +26,19 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { credsFileCandidates, defaultScriptLogin } from './lib/dev-creds.mjs';
 import { shouldSoftSkip, uiSoft, assertNamedLegsRan, hostResolverRules } from './lib/e2e-ui-soft.mjs';
+import { PORTAL_USERSPACE_CONTAINER_ROOT } from './lib/e2e-preflight.mjs';
 
 // ---- 坐标（活栈实例；缺省值形态与既有活栈脚本一致） ----
 const PORTAL_URL = (process.env.PORTAL_URL
   || `http://127.0.0.1:${process.env.PORTAL_HOST_PORT || '18080'}`).replace(/\/$/, '');
 // portal 直读宿主机上「用户空间根」的同路径 bind mount（宿主写 = 容器读）。可用 env 覆盖。
-const USERSPACE_ROOT = process.env.E2E_USERSPACE_ROOT || '/srv/erix/users';
+// portal 容器内的 userspace 根（bind mount 右值）——单一来源，不自己拄字面量（#495 ②）。
+const USERSPACE_ROOT = process.env.E2E_USERSPACE_ROOT || PORTAL_USERSPACE_CONTAINER_ROOT;
 const LOGIN = process.env.E2E_FDE_LOGIN || defaultScriptLogin();
 const UI_SOFT = uiSoft();
 const PW_CONTAINER = process.env.PLAYWRIGHT_CONTAINER || 'erix_station_playwright';
+// 容器内的 playwright 入口（不往仓库加 @playwright/test；playwright 只活在容器里）。形态同既有腿。
+const PW_MODULE = '/app/node_modules/playwright/index.mjs';
 
 // ---- 凭据：口令文件候选（env 优先，否则 credsFileCandidates('script') 兜底）；口令绝不打印 ----
 const PASSWORD_FILE_CANDIDATES = (process.env.E2E_FDE_PASSWORD_FILE
@@ -181,6 +186,68 @@ const NUL_CONTENT = 'before\u0000after\nsecond line\n';
 // 超过预览上限（2MB+）：应判 413。上限见 FILE_PREVIEW_MAX_BYTES = 2 * 1024 * 1024。
 const BIG_SIZE = 2 * 1024 * 1024 + 4096;
 
+// ---- UI 腿探针内容 ----
+// CSV：表头 4 列，第 2 格是带逗号的引号字段（应被解析成**一格**，故 th=4 且该格含「商品,甲」）。
+const CSV_CONTENT = 'id,"商品,甲",qty,note\n1,"widget",2,ok\n';
+// Markdown：5 行（切源码态时 [data-line-number] 应=行数）。
+const MD_LINES = ['# 预览探针', '', '第一段文字。', '', '第二段文字。'];
+const MD_CONTENT = MD_LINES.join('\n');
+// 大日志：6000 行 > MAX_RENDER_LINES(5000) ⇒ 不逐行建 DOM（[data-line-number]=0）并给退化提示。
+const LOG_LINES = 6000;
+const LOG_CONTENT = Array.from({ length: LOG_LINES }, (_, i) => `log line ${i + 1}`).join('\n');
+// 清单外二进制：走 other 通道，不发 /api/file。
+const BIN_BYTES = Buffer.from([0x00, 0x01, 0x02, 0x03, 0xff]);
+
+// 纯 JS 造一个「存储法（store，无压缩）」zip，无需外部依赖：JSZip.loadAsync 能解析其中央目录。
+const CRC_TABLE = (() => {
+  const t = new Int32Array(256);
+  for (let n = 0; n < 256; n += 1) {
+    let c = n;
+    for (let k = 0; k < 8; k += 1) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    t[n] = c;
+  }
+  return t;
+})();
+function crc32(buf) {
+  let c = 0xffffffff;
+  for (const b of buf) c = CRC_TABLE[(c ^ b) & 0xff] ^ (c >>> 8);
+  return (c ^ 0xffffffff) >>> 0;
+}
+/** @param {{name:string,data:Buffer}[]} entries */
+function buildZipStore(entries) {
+  let offset = 0;
+  const locals = [];
+  const centrals = [];
+  for (const e of entries) {
+    const nameBuf = Buffer.from(e.name, 'utf8');
+    const crc = crc32(e.data);
+    const lh = Buffer.alloc(30);
+    lh.writeUInt32LE(0x04034b50, 0); lh.writeUInt16LE(20, 4); lh.writeUInt16LE(0, 6); lh.writeUInt16LE(0, 8);
+    lh.writeUInt16LE(0, 10); lh.writeUInt16LE(0, 12); lh.writeUInt32LE(crc, 14); lh.writeUInt32LE(e.data.length, 18);
+    lh.writeUInt32LE(e.data.length, 22); lh.writeUInt16LE(nameBuf.length, 26); lh.writeUInt16LE(0, 28);
+    const rec = Buffer.concat([lh, nameBuf, e.data]);
+    locals.push(rec); offset += rec.length;
+    const ch = Buffer.alloc(46);
+    ch.writeUInt32LE(0x02014b50, 0); ch.writeUInt16LE(20, 4); ch.writeUInt16LE(20, 6); ch.writeUInt16LE(0, 8);
+    ch.writeUInt16LE(0, 10); ch.writeUInt16LE(0, 12); ch.writeUInt16LE(0, 14); ch.writeUInt32LE(crc, 16);
+    ch.writeUInt32LE(e.data.length, 20); ch.writeUInt32LE(e.data.length, 24); ch.writeUInt16LE(nameBuf.length, 28);
+    ch.writeUInt16LE(0, 30); ch.writeUInt16LE(0, 32); ch.writeUInt16LE(0, 34); ch.writeUInt16LE(0, 36);
+    ch.writeUInt32LE(0, 38); ch.writeUInt32LE(offset - rec.length, 42);
+    centrals.push(Buffer.concat([ch, nameBuf]));
+  }
+  const cd = Buffer.concat(centrals);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0); eocd.writeUInt16LE(0, 4); eocd.writeUInt16LE(0, 6);
+  eocd.writeUInt16LE(entries.length, 8); eocd.writeUInt16LE(entries.length, 10);
+  eocd.writeUInt32LE(cd.length, 12); eocd.writeUInt32LE(offset, 16); eocd.writeUInt16LE(0, 20);
+  return Buffer.concat([...locals, cd, eocd]);
+}
+const ZIP_BYTES = buildZipStore([
+  { name: 'a.txt', data: Buffer.from('alpha\n', 'utf8') },
+  { name: 'b.txt', data: Buffer.from('beta\n', 'utf8') },
+  { name: 'dir/c.txt', data: Buffer.from('gamma\n', 'utf8') },
+]);
+
 async function buildScaffold() {
   const cred = readScriptPassword();
   if (cred.password === null) return { reason: cred.reason };
@@ -219,6 +286,12 @@ async function buildScaffold() {
     fs.writeFileSync(path.join(projectDir, 'probe-nul.txt'), NUL_CONTENT, 'utf8');
     fs.writeFileSync(path.join(projectDir, 'probe-big.txt'), Buffer.alloc(BIG_SIZE, 0x61)); // 'a' * (2MB+4KB)
     fs.mkdirSync(path.join(projectDir, '.git'), { recursive: true }); // 目录级 .git，触发预览 .git 牢笼
+    // ---- UI 腿探针 ----
+    fs.writeFileSync(path.join(projectDir, 'probe.csv'), CSV_CONTENT, 'utf8');
+    fs.writeFileSync(path.join(projectDir, 'probe.md'), MD_CONTENT, 'utf8');
+    fs.writeFileSync(path.join(projectDir, 'probe-big.log'), LOG_CONTENT, 'utf8');
+    fs.writeFileSync(path.join(projectDir, 'probe.bin'), BIN_BYTES);
+    fs.writeFileSync(path.join(projectDir, 'probe.zip'), ZIP_BYTES);
   } catch (error) {
     return { reason: `写探针失败：${String(error?.message || error).split('\n')[0]}` };
   }
@@ -353,4 +426,302 @@ test('HTTP 腿 · cwd 只给目录名（非 ~/projects/<name> 形态）→ 400 v
   const res = await apiGet(fileUrl(s.projectName, 'probe.ts', 'json'), s.cookies);
   assert.equal(res.status, 400, `cwd 形态非法应 400，实得 ${res.status}`);
   assert.equal(errorJsonCode(res.json), 'validation_failed', '错误码应为 validation_failed');
+});
+
+// ============================ UI 腿（仅 E2E_UI=1 且 playwright 容器在跑） ============================
+// 口径沿用既有腿：未点名整只 skip；点名了却缺口令/容器/入口不通 ⇒ 先分类再决定降级还是判红
+// （点名即硬要求，退回 skip 要 E2E_UI_SOFT=1 且原因是环境级）。**不许**把「打不开/没渲染」当 skip。
+
+const UI_ENABLED = process.env.E2E_UI === '1';
+// 截图落宿主临时目录，不提交（SHOT_KEEP=1 保留供人工复核）。
+const SHOT_HOST = path.join(os.tmpdir(), `file-preview-e2e-${process.pid}-${crypto.randomBytes(4).toString('hex')}.png`);
+const SHOT_CONTAINER = `/tmp/file-preview-e2e-${process.pid}.png`;
+// console error 白名单（良性噪声）：只放确实与本预览面无关或**就是本测试故意制造**的条目。
+const CONSOLE_ALLOW = [
+  'favicon.ico', // 静态资源 404，与预览无关
+  'Download the Vue Devtools',
+  'Source map error',
+  // 登录页未认证时的 bootstrap 请求（未登录 GET 受保护接口）会回 401——与预览面无关。
+  'status of 401',
+  // 415 是 probe-nul.txt（含 NUL）自发的预期错码：Chromium 会把 4xx 拉取记为一条 console error。
+  'status of 415',
+];
+
+/** 跑一条 docker（失败抛）。命令按空白切分（本脚本拼的命令无含空格的参数）。 */
+function dockerRun(argsStr, { timeout = 120_000 } = {}) {
+  return execFileSync('docker', argsStr.split(/\s+/).filter(Boolean), { encoding: 'utf8', timeout, maxBuffer: 64 << 20 });
+}
+function tryQuiet(fn) { try { fn(); } catch { /* 尽力而为 */ } }
+
+function dockerAvailable() {
+  try { dockerRun('version --format {{.Server.Version}}', { timeout: 15_000 }); return true; } catch { return false; }
+}
+function containerRunning(name) {
+  try { return String(dockerRun(`inspect -f {{.State.Running}} ${name}`, { timeout: 15_000 })).trim() === 'true'; }
+  catch { return false; }
+}
+
+let uiAvail; // 缓存
+function uiAvailability() {
+  if (uiAvail !== undefined) return uiAvail;
+  if (!dockerAvailable()) { uiAvail = 'docker 不可用'; return uiAvail; }
+  if (!containerRunning(PW_CONTAINER)) { uiAvail = `playwright 容器 ${PW_CONTAINER} 没在跑`; return uiAvail; }
+  try { dockerRun(`exec ${PW_CONTAINER} test -f ${PW_MODULE}`, { timeout: 20_000 }); }
+  catch { uiAvail = `playwright 在容器 ${PW_CONTAINER} 里没有（缺 ${PW_MODULE}）`; return uiAvail; }
+  uiAvail = null; return uiAvail;
+}
+
+/**
+ * 跑在 playwright 容器里的采集脚本（自包含，仓库不加 playwright 依赖）。只收事实打 `REPORT:<json>`，断言在外面。
+ * 配置走 argv[2] 临时文件（口令不进命令行）。容器是 host 网络 ⇒ base 直用 127.0.0.1，无需 host-resolver。
+ */
+const CONTAINER_SCRIPT = String.raw`
+import { chromium } from '__PW_MODULE__';
+import { readFileSync, statSync } from 'node:fs';
+
+const cfg = JSON.parse(readFileSync(process.argv[2], 'utf8'));
+const r = {
+  fatal: null, loginHash: '',
+  ts: {}, csv: {}, md: {}, biglog: {}, zip: {}, png: {}, bin: {}, nul: {},
+  role: {}, requests: [], pageErrors: [], consoleErrors: [], shotBytes: 0,
+};
+let browser = null;
+try {
+  browser = await chromium.launch({ channel: 'chromium', args: ['--no-sandbox'] });
+  const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 }, locale: 'zh-CN' });
+  const page = await ctx.newPage();
+  page.on('request', (req) => r.requests.push({ method: req.method(), url: req.url() }));
+  page.on('pageerror', (e) => r.pageErrors.push(String(e && e.message ? e.message : e)));
+  page.on('console', (m) => { if (m.type() === 'error') r.consoleErrors.push(String(m.text ? m.text() : '')); });
+
+  await page.goto(cfg.base + '/#/login', { waitUntil: 'domcontentloaded', timeout: 30_000 });
+  await page.waitForSelector('#loginName', { timeout: 20_000 });
+  await page.fill('#loginName', cfg.login);
+  await page.fill('#loginPass', cfg.password);
+  await page.click('button[type=submit]');
+  await page.waitForFunction(() => !location.hash.includes('/login'), null, { timeout: 20_000 });
+  r.loginHash = await page.evaluate(() => location.hash);
+
+  await page.goto(cfg.base + '/#/', { waitUntil: 'domcontentloaded', timeout: 30_000 });
+  await page.waitForSelector('#dirSel', { timeout: 20_000 });
+  await page.selectOption('#dirSel', cfg.cwd);
+  // 目录树标题默认折叠（▸），必须先点开才会渲染节点。
+  await page.getByRole('button', { name: /Directory tree|目录树/i }).first().click();
+  // 等树里出现该项目的文件节点（根层直接是项目内容）。
+  await page.waitForFunction(
+    (n) => [...document.querySelectorAll('button')].some((b) => b.textContent && b.textContent.includes('📄' + n)),
+    'probe.ts', { timeout: 20_000 },
+  );
+
+  const panel = () => page.locator('[role="region"], [role="dialog"]').last();
+  async function openFile(name) {
+    const btn = page.locator('button').filter({ hasText: '📄' + name }).first();
+    await btn.click();
+    // 等面板出现且不在 loading（有内容或错误）。
+    await page.waitForFunction(() => {
+      const p = document.querySelector('[role="region"]') || document.querySelector('[role="dialog"]');
+      return !!p;
+    }, null, { timeout: 20_000 });
+    await page.waitForTimeout(600);
+    return panel();
+  }
+
+  // probe.ts：行号数=8，有语法 token。
+  let p = await openFile('probe.ts');
+  r.ts.lineNumbers = await page.locator('[data-line-number]').count();
+  r.ts.tokens = await p.locator('.token').count();
+
+  // probe.csv：4 个 th，无源码视图，表头第 2 格含「商品,甲」。
+  p = await openFile('probe.csv');
+  r.csv.th = await p.locator('th').count();
+  r.csv.sourcePre = await p.locator('pre.file-source-pre').count();
+  r.csv.th2 = (await p.locator('th').nth(1).innerText().catch(() => '')).trim();
+
+  // probe.md：默认渲染 .md 无源码 pre；切源码有行号，再切回 .md。
+  p = await openFile('probe.md');
+  r.md.defaultMd = await p.locator('.md').count();
+  r.md.defaultSrcPre = await p.locator('pre.file-source-pre').count();
+  await p.locator('[aria-pressed]').first().click();
+  await page.waitForFunction(() => {
+    const q = document.querySelector('[role="region"]') || document.querySelector('[role="dialog"]');
+    return !!q && !!q.querySelector('pre.file-source-pre');
+  }, null, { timeout: 15_000 }).catch(() => {});
+  r.md.srcPre = await p.locator('pre.file-source-pre').count();
+  r.md.srcLineNumbers = await p.locator('[data-line-number]').count();
+  await p.locator('[aria-pressed]').first().click();
+  await page.waitForTimeout(400);
+  r.md.afterToggleMd = await p.locator('.md').count();
+
+  // probe-big.log（6000 行）：不逐行建 DOM，有退化提示。
+  p = await openFile('probe-big.log');
+  r.biglog.lineNumbers = await p.locator('[data-line-number]').count();
+  r.biglog.degraded = await p.locator('.file-source-degraded').count();
+
+  // probe.zip：只列目录的表格，表头 >= 3。
+  p = await openFile('probe.zip');
+  await page.waitForFunction(() => {
+    const q = document.querySelector('[role="region"]') || document.querySelector('[role="dialog"]');
+    return !!q && !!q.querySelector('table');
+  }, null, { timeout: 15_000 }).catch(() => {});
+  r.zip.table = await p.locator('table').count();
+  r.zip.th = await p.locator('th').count();
+
+  // probe.png：data: 图一张。
+  p = await openFile('probe.png');
+  r.png.imgData = await p.locator('img[src^="data:"]').count();
+
+  // probe.bin：清单外不发 /api/file；正文含「不支持」。
+  const beforeBin = r.requests.filter((x) => /\/api\/file/.test(x.url) && /probe\.bin/.test(x.url)).length;
+  p = await openFile('probe.bin');
+  await page.waitForTimeout(600);
+  r.bin.apiFileReq = r.requests.filter((x) => /\/api\/file/.test(x.url) && /probe\.bin/.test(x.url)).length - beforeBin;
+  r.bin.text = (await p.innerText().catch(() => ''));
+
+  // probe-nul.txt：415 错误面有 role=alert。
+  p = await openFile('probe-nul.txt');
+  r.nul.roleAlert = await p.locator('[role="alert"]').count();
+
+  // 面板语义：宽视口 region 且无 aria-modal；窄视口 dialog 且 aria-modal=true。
+  p = await openFile('probe.ts');
+  r.role.wide = await panel().getAttribute('role');
+  r.role.wideModal = await panel().getAttribute('aria-modal');
+  await page.setViewportSize({ width: 800, height: 700 });
+  await page.waitForTimeout(400);
+  r.role.narrow = await panel().getAttribute('role');
+  r.role.narrowModal = await panel().getAttribute('aria-modal');
+
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.screenshot({ path: cfg.shotPath, fullPage: false });
+  try { r.shotBytes = statSync(cfg.shotPath).size; } catch { r.shotBytes = 0; }
+} catch (err) {
+  r.fatal = String(err && err.message ? err.message : err).split('\n')[0].slice(0, 300);
+} finally {
+  if (browser) { try { await browser.close(); } catch { /* 收台失败不算判据 */ } }
+}
+process.stdout.write('\nREPORT:' + JSON.stringify(r) + '\n');
+process.exit(0);
+`;
+
+test('UI 腿 · 进工作台逐个点文件的 DOM 判据（行号/token/表格/退化/zip/图/other/alert + region↔dialog）',
+  { skip: !UI_ENABLED, timeout: 420_000 },
+  async (t) => {
+    if (!UI_ENABLED) {
+      t.diagnostic('浏览器腿要点名才跑（E2E_UI=1）。点名后缺口令/容器/入口不通：先分类，仅环境级且 E2E_UI_SOFT=1 才降级，否则判红。');
+      t.skip();
+      return;
+    }
+    const avail = uiAvailability();
+    if (avail) {
+      if (shouldSoftSkip({ soft: UI_SOFT, phase: 'probe', message: avail })) {
+        t.diagnostic(`E2E_UI_SOFT=1 ⇒ 按环境形状 skip：${avail}`);
+        t.skip();
+        return;
+      }
+      assert.fail(`E2E_UI=1 点名要跑，但环境不齐：${avail}。点名却静默 skip 会让 rc=0 与真跑同色（假通过）⇒ 判失败。`);
+    }
+    const cred = readScriptPassword();
+    if (cred.password === null) {
+      t.diagnostic(`UI 腿缺口令文件（试过 ${PASSWORD_FILE_HINT}）⇒ skip（口令属凭据面，与产品渲染无关）`);
+      t.skip();
+      return;
+    }
+    // 复用脚手架：它登录并把探针写到 ~/projects 下，UI 腿拿它的 cwd。容器另在页面里表单登录。
+    const s = await ensureScaffold();
+    if (s && s.hardFail) assert.fail(`登录硬失败（不该 skip）：${s.reason}`);
+    if (!s || s.reason) {
+      if (shouldSoftSkip({ soft: UI_SOFT, phase: 'probe', message: s && s.reason })) { t.diagnostic(`软降级：${s && s.reason}`); t.skip(); return; }
+      assert.fail(`UI 腿脚手架未就绪：${s && s.reason}`);
+    }
+
+    const uid = `${process.pid}-${Date.now()}`;
+    const scriptHost = path.join(os.tmpdir(), `file-preview-e2e-${uid}.mjs`);
+    const cfgHost = path.join(os.tmpdir(), `file-preview-e2e-${uid}.json`);
+    const scriptIn = `/tmp/file-preview-e2e-${uid}.mjs`;
+    const cfgIn = `/tmp/file-preview-e2e-${uid}.json`;
+    fs.writeFileSync(scriptHost, CONTAINER_SCRIPT.replace('__PW_MODULE__', PW_MODULE), { mode: 0o600 });
+    fs.writeFileSync(cfgHost, JSON.stringify({ base: PORTAL_URL, login: LOGIN, password: cred.password, cwd: s.cwd, shotPath: SHOT_CONTAINER }), { mode: 0o600 });
+
+    try {
+      dockerRun(`cp ${scriptHost} ${PW_CONTAINER}:${scriptIn}`, { timeout: 60_000 });
+      dockerRun(`cp ${cfgHost} ${PW_CONTAINER}:${cfgIn}`, { timeout: 60_000 });
+      const out = dockerRun(`exec ${PW_CONTAINER} node ${scriptIn} ${cfgIn}`, { timeout: 300_000 });
+      const m = out.match(/REPORT:(\{.*\})/);
+      assert.ok(m, `容器里的采集脚本没交出 REPORT（tail=${out.slice(-400)}）`);
+      const rep = JSON.parse(m[1]);
+
+      if (rep.fatal) {
+        const entryUnreachable = /net::|ECONNREFUSED|ETIMEDOUT|ENOTFOUND|getaddrinfo|handshake/i.test(String(rep.fatal));
+        if (entryUnreachable && shouldSoftSkip({ soft: UI_SOFT, phase: 'run', message: rep.fatal })) {
+          t.diagnostic(`E2E_UI_SOFT=1 ⇒ 按环境形状 skip（run 阶段本不降级）：${rep.fatal}`);
+          t.skip();
+          return;
+        }
+        assert.fail(`E2E_UI=1 点名要跑：容器里连入口 ${PORTAL_URL} 都没跑通（run 阶段 fatal 一律判红）：${rep.fatal}`);
+      }
+      assert.match(String(rep.loginHash || ''), /#\/(?!login)/, `登录后没离开 /login，hash=${JSON.stringify(rep.loginHash)}`);
+
+      assert.equal(rep.ts.lineNumbers, 8, `probe.ts 行号数应为 8（实得 ${rep.ts.lineNumbers}）`);
+      assert.ok(rep.ts.tokens > 0, `probe.ts 应有语法 token（实得 ${rep.ts.tokens}）`);
+
+      assert.equal(rep.csv.th, 4, `probe.csv 表头 th 应为 4（实得 ${rep.csv.th}）`);
+      assert.equal(rep.csv.sourcePre, 0, `probe.csv 不该出现源码 pre（走表格不走源码，实得 ${rep.csv.sourcePre}）`);
+      assert.ok(String(rep.csv.th2 || '').includes('商品,甲'), `probe.csv 表头第 2 格应含「商品,甲」（实得 ${JSON.stringify(rep.csv.th2)}）`);
+
+      assert.ok(rep.md.defaultMd > 0, `probe.md 默认应有 .md 渲染容器（实得 ${rep.md.defaultMd}）`);
+      assert.equal(rep.md.defaultSrcPre, 0, `probe.md 默认不该有源码 pre（实得 ${rep.md.defaultSrcPre}）`);
+      assert.ok(rep.md.srcPre > 0, `切源码态后应有 pre.file-source-pre（实得 ${rep.md.srcPre}）`);
+      assert.equal(rep.md.srcLineNumbers, MD_LINES.length, `probe.md 源码态行号数应为 ${MD_LINES.length}（实得 ${rep.md.srcLineNumbers}）`);
+      assert.ok(rep.md.afterToggleMd > 0, `再切回应有 .md 渲染容器（实得 ${rep.md.afterToggleMd}）`);
+
+      assert.equal(rep.biglog.lineNumbers, 0, `probe-big.log 应不逐行建 DOM，[data-line-number]=0（实得 ${rep.biglog.lineNumbers}）`);
+      assert.ok(rep.biglog.degraded > 0, `probe-big.log 应有退化提示 .file-source-degraded（实得 ${rep.biglog.degraded}）`);
+
+      assert.ok(rep.zip.table > 0, `probe.zip 应有 <table>（实得 ${rep.zip.table}）`);
+      assert.ok(rep.zip.th >= 3, `probe.zip 表头应 >= 3 列（实得 ${rep.zip.th}）`);
+
+      assert.equal(rep.png.imgData, 1, `probe.png 应有 1 张 data: 图（实得 ${rep.png.imgData}）`);
+
+      assert.equal(rep.bin.apiFileReq, 0, `probe.bin 清单外不应发 /api/file 请求（实得 ${rep.bin.apiFileReq}）`);
+      assert.ok(/不支持|cannot be previewed|not on the preview/i.test(String(rep.bin.text || '')), `probe.bin 正文应是「不支持预览」面（实得 ${JSON.stringify(String(rep.bin.text || '').slice(0, 80))}）`);
+
+      assert.ok(rep.nul.roleAlert > 0, `probe-nul.txt 应有 role=alert（415 错误面，实得 ${rep.nul.roleAlert}）`);
+
+      assert.equal(rep.role.wide, 'region', `宽视口面板 role 应为 region（实得 ${rep.role.wide}）`);
+      assert.equal(rep.role.wideModal, null, `宽视口面板不应有 aria-modal（实得 ${JSON.stringify(rep.role.wideModal)}）`);
+      assert.equal(rep.role.narrow, 'dialog', `窄视口面板 role 应为 dialog（实得 ${rep.role.narrow}）`);
+      assert.equal(rep.role.narrowModal, 'true', `窄视口面板 aria-modal 应为 true（实得 ${JSON.stringify(rep.role.narrowModal)}）`);
+
+      assert.deepEqual(rep.pageErrors, [], `有 pageerror：${(rep.pageErrors || []).slice(0, 3).join(' / ')}`);
+      const badConsole = (rep.consoleErrors || []).filter((msg) => !CONSOLE_ALLOW.some((w) => String(msg).includes(w)));
+      assert.deepEqual(badConsole, [], `白名单外 console error：${badConsole.slice(0, 5).map((x) => JSON.stringify(x)).join(' / ')}`);
+
+      tryQuiet(() => fs.rmSync(SHOT_HOST, { force: true }));
+      dockerRun(`cp ${PW_CONTAINER}:${SHOT_CONTAINER} ${SHOT_HOST}`, { timeout: 60_000 });
+      const bytes = fs.statSync(SHOT_HOST).size;
+      assert.ok(bytes > 1024, `截图只有 ${bytes} 字节（${SHOT_HOST}）`);
+      t.diagnostic(`截图：${SHOT_HOST}（${bytes} 字节）；ts行号=${rep.ts.lineNumbers} token=${rep.ts.tokens}；csv th=${rep.csv.th}；md 源码行=${rep.md.srcLineNumbers}；big.log 行号=${rep.biglog.lineNumbers} 退化=${rep.biglog.degraded}；zip th=${rep.zip.th}；png=${rep.png.imgData} bin请求=${rep.bin.apiFileReq}；nul alert=${rep.nul.roleAlert}；role ${rep.role.wide}/${rep.role.narrow}`);
+    } finally {
+      tryQuiet(() => dockerRun(`exec ${PW_CONTAINER} rm -f ${scriptIn} ${cfgIn} ${SHOT_CONTAINER}`, { timeout: 30_000 }));
+      tryQuiet(() => fs.rmSync(scriptHost, { force: true }));
+      tryQuiet(() => fs.rmSync(cfgHost, { force: true }));
+      if (process.env.SHOT_KEEP !== '1') tryQuiet(() => fs.rmSync(SHOT_HOST, { force: true }));
+    }
+  });
+
+// ---- 哨兵：禁止「点名了却整腿静默 skip」的假通过（形态同 seat-content-e2e） ----
+const E2E_REQUESTED = UI_ENABLED || process.env.E2E_HTTP === '1';
+test('哨兵：点名要跑时口令文件必须存在（禁止静默全 skip）', { timeout: 10_000 }, (t) => {
+  if (!E2E_REQUESTED) { t.diagnostic('未点名 ⇒ 允许 skip（本地没有 dev 栈也能跑 npm test）'); return; }
+  if (readScriptPassword().password === null) {
+    assert.fail(`点名要跑却没找到口令文件（试过 ${PASSWORD_FILE_HINT}）：全腿静默 skip 会让 rc=0 与真跑同色（假通过）⇒ 判失败。`);
+  }
+});
+
+test('哨兵 UI（总是跑）：点名 E2E_UI 却因环境缺项静默 skip ⇒ 判红（先分类再降级）', { timeout: 10_000 }, (t) => {
+  if (!UI_ENABLED) { t.diagnostic('未点名 E2E_UI ⇒ 允许 UI 腿 skip'); return; }
+  const avail = uiAvailability();
+  const legs = [{ name: 'UI · 文件预览工作台', skipped: !!avail, reason: avail || '' }];
+  const res = assertNamedLegsRan({ requested: UI_ENABLED, phase: 'ui', legs, soft: UI_SOFT });
+  for (const d of res.downgraded) t.diagnostic(`已软降级（E2E_UI_SOFT=1 且环境级）：${d.name} ← ${d.reason}`);
+  if (!res.ok) assert.fail(res.message);
 });
