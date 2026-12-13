@@ -117,55 +117,55 @@ The criterion in one sentence: **whether any other row points at it.** Three pla
 
 ---
 
-## 3. 用户面：会话头部一个下拉
+## 3. User surface: one dropdown in the session header
 
-### 3.1 位置：chip 与下拉**职责分开**
+### 3.1 Position: the chip and the dropdown have **separate duties**
 
-**会话头部**（标题右边），不是输入框旁边。理由：
+**The session header** (right of the title), not beside the input box. Reasons:
 
-- 输入框旁边是「发消息」的语义区，模板是「这个会话的长期设置」，放一起会让人以为发一次就生效一次
-- 会话头部已经有标题、模型、git 灯这些「会话级设置」，同族
+- Beside the input box is the "send a message" semantic area; a template is "a long-term setting of this session"; putting them together makes people think one send triggers one run
+- The session header already carries title, model and the git light, i.e. "session-level settings"; same family
 
-⚠ **一次点击只能做一件事**（初稿没写清，会把两个功能叠在同一个 chip 上）：
+⚠ **One click may do exactly one thing** (the first draft did not state this; it would stack two functions on the same chip):
 
-| 元素 | 点击后 |
+| Element | After the click |
 |---|---|
-| `自动化 · 2 启用` chip | 打开**流水抽屉**（[13](07-surfaces-and-panel.md)） |
-| 抽屉内的 `[配置 ▾]` | 打开**模板下拉**（assign / 取消） |
-| 抽屉内每条的 `[›]` | 展开该条详情 |
+| `Automations · 2 enabled` chip | opens the **run drawer** ([13](07-surfaces-and-panel.md)) |
+| `[Config ▾]` inside the drawer | opens the **template dropdown** (assign / unassign) |
+| the `[›]` of each row inside the drawer | expands that row's detail |
 
-**为什么 chip 不直接开下拉**：流水才是用户想验证的东西（“它到底跑了没有”）；
-配置是低频动作，放进抽屉里作为二级入口就够。
+**Why the chip does not open the dropdown directly**: the run stream is what the user wants to verify ("did it actually run");
+configuring is a low-frequency action; a second-level entry inside the drawer is enough.
 
-⚠ **入口不放左栏底部**：`SidebarPanel.vue:401` 的底部栈只有 `max-h-[50vh]` 一个滚动区，
-且已被「监听段 + 目录树」占满，再塞一个入口会挤掉工作区导航。
+⚠ **The entry does not go at the bottom of the left column**: the bottom stack at `SidebarPanel.vue:401` has exactly one scroll area, `max-h-[50vh]`,
+and it is already filled by the watch section + the directory tree; squeezing in one more entry would push out the workspace navigation.
 
-### 3.2 ⚠ 只列**会话级**模板
+### 3.2 ⚠ List **session-level** templates only
 
-| scope | 例子 | 在哪 assign |
+| scope | Example | Where it gets assigned |
 |---|---|---|
-| `session` | 终态通知、静默告警、**完成审查**（第一版）；失败恢复（后续候选） | **会话右上角「值守」** |
-| `user` | 每日 9 点定时任务（第一版，管理员代配） | **不在会话里** —— 它是用户级设置 |
+| `session` | terminal-state notification, silence alert, **completion review** (first version); failure recovery (later candidate) | **the "watch" control at the top-right of the session** |
+| `user` | the daily 9 o'clock scheduled task (first version, an admin configures it on the user's behalf) | **not inside a session** —— it is a user-level setting |
 
-⚠ **分期（2026-11-15 定）**：[05](05-first-macros.md) 第一版是 **M1 / M8 / M9 / M7 四条**，
-其中 **M9 = 完成审查**已从「后续候选」升入第一版（见 [08](08-watch-and-review.md) §9）；
-**只剩 `run-recover`（失败恢复）是后续候选**。
+⚠ **Phasing (decided 2026-11-15)**: the first version in [05](05-first-macros.md) is **the four M1 / M8 / M9 / M7**,
+and **M9 = completion review** has been promoted from "later candidate" into the first version (see [08](08-watch-and-review.md) §9);
+**only `run-recover` (failure recovery) is left as a later candidate**.
 
-⚠ **分期必须显式写出来**（评审 blocker）：本节前面的模板类型与下拉示例把多条 kind 列在一起，
-容易被读成「第一版都有」。现按上表分开标：**审查进第一版，恢复留后续**。
+⚠ **The phasing has to be written out explicitly** (review blocker): the template kinds and the dropdown examples earlier in this section list several kinds side by side,
+so it is easy to read as "the first version has them all". They are now marked separately per the table above: **review is in the first version, recovery stays later**.
 
-「assign 到当前会话」这句话天然只对 `session` scope 成立。定时任务不属于任何会话
-（[08](06-execution-and-recovery.md)：它起自己的宏会话）。
+The sentence "assign it to the current session" only ever holds for `session` scope. A scheduled task belongs to no session
+([08](06-execution-and-recovery.md): it starts its own macro session).
 
-⇒ **已定（2026-11-08，经独立评审后从“建议”升级为结论）**：
-**用户面只做 `session` scope 的下拉；`user` scope 的由管理员在管理台直接指定给某个用户。**
-这样用户面就真的是「一个下拉」，不需要第二个设置页。
+⇒ **Decided (2026-11-08, upgraded from a "suggestion" to a conclusion after independent review)**:
+**the user surface only offers the `session` scope dropdown; `user` scope entries are assigned by an admin, in the admin console, directly to a given user.**
+That way the user surface really is "one dropdown", and no second settings page is needed.
 
-⚠ **`user` scope 的流水不在用户面显示**（[13](07-surfaces-and-panel.md) §19.1）。
-它自己起宏会话，结果在侧栏会话列表里可见 —— 不需要第二个流水面板。
-初稿在 [13](07-surfaces-and-panel.md) §19 把这条列为“待定”，与本节的“已定”冲突，已统一。
+⚠ **`user` scope runs are not shown in the user surface** ([13](07-surfaces-and-panel.md) §19.1).
+It starts its own macro session and its results are visible in the sidebar session list —— no second run panel is needed.
+The first draft listed this as "undecided" in [13](07-surfaces-and-panel.md) §19, which clashed with this section's "decided"; they are now unified.
 
-### 3.3 交互：选中即生效，不插消息流
+### 3.3 Interaction: selecting takes effect immediately, nothing is inserted into the message stream
 
 ```
 ┌ 完成审查 ▾ ┐
@@ -175,16 +175,16 @@ The criterion in one sentence: **whether any other row points at it.** Three pla
 └──────────────────────────────────────────────────────┘
 ```
 
-- 打勾即写库、即生效，**没有「保存」按钮**
-- **不往消息流里插任何东西** —— 消息流是「发生过什么」，配置变更不是
-- 已启用的模板在会话头部显示成一个 chip，点开可以取消
+- Ticking writes to the DB and takes effect at once, **there is no "save" button**
+- **nothing at all is inserted into the message stream** —— the message stream is "what happened"; a configuration change is not
+- an enabled template shows up in the session header as one chip; opening it lets you cancel it
 
-⚠ **为什么不做成「发一条消息就触发一次」**：那会把宏降级成 prompt 模板，
-而它真正要的是「这个会话之后每次 run 结束都跑一遍」。两者的生命周期差一个数量级。
+⚠ **Why not "send one message, trigger one run"**: that would downgrade the macro into a prompt template,
+while what it actually wants is "run once after every future run of this session". The two lifecycles differ by an order of magnitude.
 
-### 3.4 取消
+### 3.4 Cancelling
 
-点 chip 上的 ×，或在下拉里取消勾选。已触发的历史**不回滚**（它们已经发生了）。
+Click the × on the chip, or untick it in the dropdown. History that already triggered **is not rolled back** (it already happened).
 
 ---
 
