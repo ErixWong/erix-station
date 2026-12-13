@@ -214,41 +214,41 @@ When `until` expires ⇒ `enabled=false`, but **reviews already started are not 
 ⚠ **The same UID does not mean "the file system cannot provide read-only"** (I once wrote it that way; it was wrong). The precise statement:
 same UID ⇒ **per-session separation cannot be done via ownership / traditional permissions**; read-only is achieved by "swapping the root + empty writable + no shell".
 
-## 6. 判决的落库：第一行固定格式
+## 6. Storing the Verdict: the Fixed Format of the First Line
 
-回灌要一句话（自由文本），面板要能显示判决（四档）—— 两者用一个最小约定解决。
+The feed-back needs one sentence (free text), and the panel needs to display the verdict (four grades) — both are solved with one minimal contract.
 
-### 6.1 唯一映射表（全文以此为准）
+### 6.1 The single mapping table (everything in this document follows it)
 
-| 存储枚举（`macro_runs.verdict`） | 模型首行 | 界面词 | 谁产生 |
+| Stored enum (`macro_runs.verdict`) | The model's first line | UI wording | Who produces it |
 |---|---|---|---|
-| `pass` | `结论：通过` | 通过 | 模型 |
-| `red` | `结论：整改` | 整改 | 模型 |
-| `no-op-claim` | `结论：未证实有改动` | 未证实有改动 | 模型 |
-| `needs-human` | `结论：需人工` | 需人工 | 模型 |
-| `unclassified` | —— | 未判 | **平台**（未完成 / 超时 / 首行非法） |
+| `pass` | `结论：通过` | `通过` | the model |
+| `red` | `结论：整改` | `整改` | the model |
+| `no-op-claim` | `结论：未证实有改动` | `未证实有改动` | the model |
+| `needs-human` | `结论：需人工` | `需人工` | the model |
+| `unclassified` | —— | `未判` | **the platform** (incomplete / timeout / illegal first line) |
 
-⚠ **`未判` 是平台状态，不是第五种模型判决**，模型不许输出它。
-旧稿里的「未通过 / 未达成」已按本表全部替换为 `整改`，**不再作为独立存储或解析枚举**。
+⚠ **`未判` is a platform status, not a fifth model verdict**; the model must not output it.
+`未通过` / `未达成` from the old draft have been replaced everywhere by `整改` per this table, and are **no longer independent storage or parsing enums**.
 
-### 6.2 首行契约与 fail closed
+### 6.2 The first-line contract and fail closed
 
 ```
 结论：整改
 有 3 个未跟踪文件没纳入版本管理：a.js, b.ts, c.md
 ```
 
-- 平台只接受**首行完整匹配** `^结论：(通过|整改|未证实有改动|需人工)$`
-- **正文原样回灌**（前面加 `[系统]`），不引入 JSON、不要求 findings 数组
-- **非法输出一律 fail closed**：缺行 / 前置 BOM 或 Markdown / 大小写或空格变化 / 未知值 / 首行被截断
-  ⇒ 存原文、`verdict=unclassified`、界面显示「未判」、**不自动回灌**、转人工并发通知
-- 不许把正文里偶然出现的「结论：通过」当首行
+- The platform only accepts **a full match of the first line** against `^结论：(通过|整改|未证实有改动|需人工)$` (VERDICT_LINE_RE, portal/src/macro-review.js:32)
+- **the body is fed back verbatim** (prefixed with `[系统]`); no JSON is introduced, no findings array is required
+- **illegal output always fails closed**: missing line / leading BOM or Markdown / case or whitespace changes / unknown values / a truncated first line
+  ⇒ store the raw text, `verdict=unclassified`, the UI shows `未判`, **no automatic feed-back**, hand it to a human and send a notification
+- an incidental `结论：通过` appearing inside the body must not be taken as the first line
 
-⚠ **`needs-human` 走人工出口**（通知人），不套用「整改回灌」这个动作 —— 它要求的是人看，不是 AI 再改。
+⚠ **`needs-human` takes the human exit** (it notifies a person); it does not reuse the `整改`-feed-back action — what it asks for is a human looking, not the AI editing again.
 
-⚠ 这是**有意的取舍**：代价是「整改到第几条了」机器不知道，进度只能靠人看。
+⚠ This is an **intentional trade-off**: the price is that no machine knows "which item of the rectification list is done", so progress can only be read by a human.
 
-## 7. 回灌（唯一的环）
+## 7. Feed-back (the only loop)
 
 ```js
 // ⚠ 只在 verdict === 'red' 时执行；needs-human 走人工通知，不走这里
@@ -259,12 +259,12 @@ postMessage({
 })
 ```
 
-| 约束 | 为什么 |
+| Constraint | Why |
 |---|---|
-| 幂等 `(assignment, anchor, 判据)` | 否则换个措辞就再灌一次，无限循环 |
-| `depth ≤ 1` | 两轮「AI 说成了 / AI 说没成」说明判据不清楚 |
-| `409 run_in_progress` ⇒ 记 `deferred`，**不重试** | 人已在场，机器人插话只会更乱 |
-| 正文必须以 `[系统]` 开头 | 模型读到的是一段 `role=user` 文本，它不知道这是系统说的 |
+| idempotence `(assignment, anchor, criterion)` | otherwise a rewording feeds back once more, looping forever |
+| `depth ≤ 1` | two rounds of "the AI says it worked / the AI says it did not" mean the criterion is unclear |
+| `409 run_in_progress` ⇒ record `deferred`, **do not retry** | a human is already present; a bot cutting in only makes it messier |
+| the body must start with `[系统]` | what the model reads is a piece of `role=user` text; it does not know this came from the system |
 
 ## 8. 界面
 
