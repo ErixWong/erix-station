@@ -49,33 +49,33 @@ The 3× headroom is there because a single evaluation round can be slow (it quer
 ⚠ If N ever reaches the thousands, switching to "write only the successful ones, leave the failed ones alone" still holds, but the UPDATE frequency needs to be assessed.
 No premature optimisation now.
 
-## 2. 四态判定表（核心）
+## 2. The four-state decision table (the core)
 
-拿到一条订阅，看三个数就能定位到唯一一格：
+Given one subscription, three values are enough to locate a single cell:
 
-| 水位线 | 流水有行？ | `status` | 结论 | 该查什么 |
+| Watermark | Row in the ledger? | `status` | Conclusion | What to check |
 |---|---|---|---|---|
-| 有，且新鲜 | ❌ | — | **没命中**（正常） | 判据是否太严 |
-| 有，且新鲜 | ✅ | `pending` | **已登记，等槽位** | 排队中，正常 |
-| 有，且新鲜 | ✅ | `running` | **正在执行** | 超预算仍未终态 ⇒ 见下 |
-| 有，且新鲜 | ✅ | `skipped` | **命中但被跳过** | `skipped_reason` |
-| 有，且新鲜 | ✅ | `done` / `failed` | **执行完了** | `verdict` |
-| 有，且新鲜 | ✅ | `superseded` | **被人优先挤掉** | 会针对新快照重审 |
-| **没有 / 陈旧** | — | — | **评估循环没跑**（平台故障） | portal 进程 |
+| present, and fresh | ❌ | — | **no match** (normal) | whether the criteria are too strict |
+| present, and fresh | ✅ | `pending` | **registered, waiting for a slot** | queued, normal |
+| present, and fresh | ✅ | `running` | **executing right now** | past its budget and still not terminal ⇒ see below |
+| present, and fresh | ✅ | `skipped` | **matched but skipped** | `skipped_reason` |
+| present, and fresh | ✅ | `done` / `failed` | **execution finished** | `verdict` |
+| present, and fresh | ✅ | `superseded` | **pushed aside by something given priority** | it will be re-reviewed against the new snapshot |
+| **absent / stale** | — | — | **the evaluation loop did not run** (platform failure) | the portal process |
 
-⚠ **`running` 卡死的收敛规则**（审计指出的漏格）：`running` 且
-`now - started_at > 2 × 单次预算`（8 轮 / 240s ⇒ **480s**）⇒ 界面标「疑似卡死」，
-**不是**自动改状态（平台不改事实），而是触发一条内置告警。
+⚠ **The convergence rule for a wedged `running`** (a missing cell an audit pointed out): `running` and
+`now - started_at > 2 × per-run budget` (8 turns / 240s ⇒ **480s**) ⇒ the UI labels it "suspected wedged",
+it does **not** change the state by itself (the platform does not rewrite facts); it raises one built-in alert.
 
-⚠ 这一格**与水位线陈旧是两回事**：水位线陈旧 = 循环不转了；`running` 卡死 = 循环转着但那次执行没回来。
+⚠ This cell is **a different matter from a stale watermark**: a stale watermark = the loop stopped turning; a wedged `running` = the loop is turning but that one execution never came back.
 
-⚠ **水位线陈旧 + 有历史行**：两个信号并列显示，不互相覆盖 ——
-历史行告诉你「过去跑过什么」，水位线告诉你「现在还在不在转」。
+⚠ **A stale watermark + historical rows present**: the two signals are displayed side by side and never overwrite each other ——
+the historical rows tell you "what ran in the past", the watermark tells you "is it still turning now".
 
-**最后一行是唯一需要报警的**，前四行都是正常语义。
+**The last row is the only one that needs an alert**; the first four are all normal semantics.
 
-⚠ **没有记录 ≠ 没执行。** 把「没命中」和「循环死了」都显示成「无记录」，
-就是把平台故障伪装成正常静默 —— 这是站内踩过的坑。
+⚠ **No record ≠ not executed.** Displaying both "no match" and "the loop is dead" as "no records"
+is dressing a platform failure up as ordinary quiet —— a pit this station has fallen into.
 
 ## 3. 用户面：会话内值守面板
 
