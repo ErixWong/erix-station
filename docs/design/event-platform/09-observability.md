@@ -15,39 +15,39 @@ Every mechanism above (events, criteria, feed-back, the review reading the **liv
 **Without observability the whole thing cannot be verified** —— the "configured but there is no consumer" pattern that keeps recurring on this station is exactly this cell being missing
 (#331 the dead fibre link, #371 the event hand-off surface) **【实测：既有事故】[measured: incidents that already happened here]**.
 
-## 1. 「执行了没有」是三个不同的问题
+## 1. "Did it run?" is three different questions
 
-这是最容易做错的一格。混成一个状态，就再也查不清。
+This is the cell most easily got wrong. Merge them into one status and it can never be untangled again.
 
-| # | 问题 | 看哪 | 数据 |
+| # | Question | Where to look | Data |
 |---|---|---|---|
-| ① | **平台有没有看过？** | 订阅卡片的**评估水位线** | `macro_assignments.last_evaluated_at` |
-| ② | **看过了，命中了吗？** | 流水列表（命中才有行） | `macro_runs` 是否存在 |
-| ③ | **命中了，做成了吗？** | 流水那一行的状态 + 判决 | `status` / `verdict` / `reason` |
+| ① | **Did the platform even look?** | the subscription card's **evaluation watermark** | `macro_assignments.last_evaluated_at` |
+| ② | **It looked —— did it match?** | the ledger list (a row exists only on a match) | whether `macro_runs` has a row |
+| ③ | **It matched —— did it succeed?** | that ledger row's status + verdict | `status` / `verdict` / `reason` |
 
-⚠ **关键：未命中不建记录。** 否则「每个 run × 每条模板」都有一行，纯噪音。
-所以「有没有看过」**不能靠记录证明，只能靠水位线**。这两件必须配对设计，少一个就答不了。
+⚠ **Key point: no match writes no record.** Otherwise every "run × template" would have a row —— pure noise.
+So "did it look" **cannot be proven by records, only by the watermark**. These two must be designed as a pair; drop either one and the question cannot be answered.
 
-### 1.1 水位线的写入语义（2026-11-15 补，审计 blocker）
+### 1.1 The watermark's write semantics (added 2026-11-15, an audit blocker)
 
-⚠ **顺序决定它能不能作为证据**：必须**先求值成功、再推进水位线**。
-反过来（先写水位线再求值）会让「求值抛异常」的订阅显示健康 —— 那正好把要抓的东西藏起来。
+⚠ **The order decides whether it can serve as evidence**: the evaluation must succeed first, then the watermark advances.
+The reverse (write the watermark first, then evaluate) makes a subscription whose evaluation threw an exception look healthy —— which hides exactly the thing this is supposed to catch.
 
-| 时机 | 动作 |
+| When | Action |
 |---|---|
-| 求值**成功**（无论命中与否） | `UPDATE … SET last_evaluated_at = now()` |
-| 求值**抛异常** / 该条被跳过未求值 | **不写**（保持陈旧 ⇒ 暴露为「循环有问题」） |
-| 首次订阅 | `last_evaluated_at = NULL`（界面显示「尚未评估」） |
+| evaluation **succeeded** (matched or not) | `UPDATE … SET last_evaluated_at = now()` |
+| evaluation **threw** / this subscription was skipped without being evaluated | **no write** (stays stale ⇒ surfaces as "the loop is broken") |
+| first subscription | `last_evaluated_at = NULL` (the UI shows "not evaluated yet") |
 
-**新鲜阈值**：`now() - last_evaluated_at > 3 × 评估间隔`（默认间隔 60s ⇒ **180s**）即判陈旧。
-留 3 倍余量是因为单轮求值可能慢（要查 git、查 run 状态）。
+**Staleness threshold**: `now() - last_evaluated_at > 3 × evaluation interval` (default interval 60s ⇒ **180s**) counts as stale.
+The 3× headroom is there because a single evaluation round can be slow (it queries git and run state).
 
-**写入负载**：每轮 N 条订阅各一次 UPDATE。N = 活跃订阅数（第一版按 20 用户 × 3 条 ≈ 60）。
-⇒ 60 次 UPDATE / 60s = **1 次/秒**，【推断】可接受；但**不批量写**，因为要逐条记录
-「哪条成功了」（批量写会把失败的也推进）。
+**Write load**: every round writes one UPDATE per subscription. N = the number of active subscriptions (the first version assumes 20 users × 3 ≈ 60).
+⇒ 60 UPDATEs / 60s = **1 per second**, **【推断】[inference]** acceptable; but **no batched write**, because each subscription must record
+"which one succeeded" (a batched write would advance the failed ones as well).
 
-⚠ 若将来 N 上到几千，改成「只写成功的那些 + 失败的不动」仍然成立，但需要评估 UPDATE 频率。
-现在不预先优化。
+⚠ If N ever reaches the thousands, switching to "write only the successful ones, leave the failed ones alone" still holds, but the UPDATE frequency needs to be assessed.
+No premature optimisation now.
 
 ## 2. 四态判定表（核心）
 
