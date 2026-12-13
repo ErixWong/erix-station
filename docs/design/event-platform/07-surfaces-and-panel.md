@@ -263,28 +263,28 @@ shows up in the UI as "the switch is on and nothing happened" —— only `skipp
 
 ---
 
-## 6. 权限与 API 落点
+## 6. Permissions and where the API lands
 
-### 6.1 端点（受 #450 边缘白名单约束）
+### 6.1 Endpoints (bound by the #450 edge allowlist)
 
-| 端点 | 谁 | 落在哪个 host |
+| Endpoint | Who | Which host it lands on |
 |---|---|---|
-| `GET/POST/PATCH /api/admin/macro-templates` | 管理员 | `admin.<域>:9443` |
-| `GET /api/macro-templates` | 用户（按 `audience` 过滤） | 用户面 |
-| `GET/PUT /api/sessions/:id/macro-assignments` | 会话属主 | 用户面 |
+| `GET/POST/PATCH /api/admin/macro-templates` | admin | `admin.<domain>:9443` |
+| `GET /api/macro-templates` | user (filtered by `audience`) | user surface |
+| `GET/PUT /api/sessions/:id/macro-assignments` | the session's owner | user surface |
 
-⚠ **用户面的端点不能放 `/api/admin/*`**：管理台入口只白名单 `①SPA ②/api/admin ③/api/auth + /api/me`，
-而用户入口**deny** `/api/admin/*`。把用户操作塞进 admin 路径 = 让用户去第二个 host 点开关。
+⚠ **User-surface endpoints must not live under `/api/admin/*`**: the admin entry allowlists only `①SPA ②/api/admin ③/api/auth + /api/me`,
+while the user entry **deny**s `/api/admin/*`. Stuffing user operations into an admin path = sending the user to a second host to flip a switch.
 
-### 6.2 属主校验
+### 6.2 Owner check
 
-`macro-assignments` 的读写必须走 `fetchSession(client, sessionId, userId)`
-—— 站内既有口径：不存在与不属于你**返回同一个 404**（不泄露存在性）。
+Reads and writes of `macro-assignments` must go through `fetchSession(client, sessionId, userId)`
+—— the existing in-site convention: "does not exist" and "not yours" **return the same 404** (existence is not leaked).
 
-### 6.3 第一版不做破坏性模板
+### 6.3 The first version ships no destructive template
 
-模板动作只允许「通知 / 起 run / 回灌」三类。**没有**「自动提交」「重建容器」「改证书」。
-理由：那些要么是 [10](05-first-macros.md) §5 的破坏性组合，要么是平台自愈。
+Template actions are limited to three kinds: "notify / start a run / feed back". There is **no** "auto-commit", "rebuild the container" or "swap the certificate".
+Reason: those are either the destructive combinations of [10](05-first-macros.md) §5, or platform self-healing.
 
 ---
 
