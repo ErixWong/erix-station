@@ -5131,29 +5131,29 @@ On §4.25's read surface this is **additions only, no changes** (existing parame
   - `Content-Type: text/csv; charset=utf-8`; `Content-Disposition: attachment; filename="audit-<YYYYMMDD-HHmmss>.csv"`
     (the time is taken in **UTC+8**).
   - **Columns fixed**: `id,ts,actor,action,target,details` (row separator CRLF); `details` is `JSON.stringify`-ed first and then escaped per **RFC4180**
-    转义（含 `,` `"` CR LF ⇒ 双引号包裹、内部 `"` 双写）。
-  - **防 CSV 公式注入**：单元格**跳过前导空白/控制字符**后，首个非空白字符 ∈ `=` `+` `-` `@` ⇒ 前置 `'` 抑制
-    （导出的都是**别人**的行，不能赌其中没有以这些字符开头的 target/actor）。为什么要跳过前导空白：
-    `" =1+1"` 首字符是空格，只看首字符就不会加 `'`，而 Excel / Google Sheets / LibreOffice 导入时会
-    **忽略前导空白**再判公式 ⇒ 照样被执行。纯空白/纯控制字符单元格不算公式（不被误伤）；`" -2"` 这类
-    **刻意误伤**——宁可多一个引号，不可漏一个公式。
-  - **导出本身写一条审计** `admin.audit_exported`（`actor_id`=导出者，`details = { rows, truncated, filter:
-    { action, actor, target, from, to } }`）——导出是「把别人的私域操作记录带走」，要记账；best-effort，
-    审计写失败**不会**把已生成的下载变成 500。`filter` 记的是**实际生效**的筛选（与 SQL 的 `WHERE` 一一对应）：
-    空值与非法 `from`/`to` 一律 `null`（没参与过滤就不记，不能把无效输入记成「筛过」），生效的那端记
-    规范化后的 ISO；`actor`/`target` 入账前去控制字符 `[\u0000-\u001f\u007f]` 并截 256（口径同
-    `portal/src/login-audit.js` 的 `auditLogin`；**只影响记账文本**，参与 SQL 的仍是原值）。
-- **`GET /api/admin/audit/actions`**（新增）：返回 registry（`portal/shared/audit-actions.js` 的 `AUDIT_ACTIONS`）
-  全部动作的只读投影 `[{ action, labelKey, severity, fields }]`（响应根就是数组），供前端做动作下拉与
-  `details` 列的 `fields` 渲染。**只读、零审计**（每次挂载都发，同 `prompts/effective-agents-md` 口径）；
-  鉴权同其余 `/api/admin/*`（非管理员 `403`，无会话 `401`）。前端用 `labelKey` 做动作名翻译，
-  映射里没有的动作（历史行 / 新动作）回落显示原动作名，不报错、不吞行。
+    escaping (containing `,` `"` CR LF ⇒ wrapped in double quotes, inner `"` doubled).
+  - **CSV formula-injection prevention**: after a cell **skips leading whitespace / control characters**, if its first non-whitespace character ∈ `=` `+` `-` `@` ⇒ a leading `'` is prepended to suppress it
+    (everything exported is **other people's** rows; you cannot bet that none of their target/actor starts with one of these characters). Why leading whitespace must be skipped:
+    the first character of `" =1+1"` is a space, so looking only at the first character would not add `'`, yet Excel / Google Sheets / LibreOffice
+    **ignore leading whitespace** on import before judging whether it is a formula ⇒ it gets executed anyway. A cell of pure whitespace / pure control characters does not count as a formula (it is not falsely hit); `" -2"` is
+    **deliberately over-cautious** —— better one extra quote than one missed formula.
+  - **The export itself writes one audit entry** `admin.audit_exported` (`actor_id` = the exporter, `details = { rows, truncated, filter:
+    { action, actor, target, from, to } }`) —— exporting means "carrying away other people's private-domain operation records", so it must be booked; best-effort,
+    a failed audit write **does not** turn an already-generated download into a 500. `filter` records the filters that **actually took effect** (one-to-one with the SQL `WHERE`):
+    empty values and invalid `from`/`to` are always `null` (if they did not take part in filtering they are not recorded; invalid input must not be booked as "having filtered"), and the end that did take effect
+    is recorded as normalised ISO; `actor`/`target` have the control characters `[\u0000-\u001f\u007f]` stripped and are truncated to 256 before booking (same rule as
+    `auditLogin` in `portal/src/login-audit.js`; **this only affects the booked text**, the values that go into SQL are still the originals).
+- **`GET /api/admin/audit/actions`** (new): returns the read-only projection of every action in the registry (`AUDIT_ACTIONS` in
+  `portal/shared/audit-actions.js`) as `[{ action, labelKey, severity, fields }]` (the response root is the array itself), for the frontend's action dropdown and
+  the `fields` rendering of the `details` column. **Read-only, zero audit** (fired on every mount, same rule as `prompts/effective-agents-md`);
+  authorization is the same as the rest of `/api/admin/*` (non-admin `403`, no session `401`). The frontend uses `labelKey` to translate action names,
+  and actions missing from the map (historical rows / new actions) fall back to showing the original action name; no error, no row swallowed.
 
-口径与测试：`portal/test/audit-view-964.test.js`（⑧ 组：target 前缀/转义、CSV 响应头/列/防公式注入（含**前导空白**
-绕过与纯空白不误伤）/RFC4180（用**引号感知**解析验往返，不按 CRLF 拆行）/截断（10001 行截断 + **恰好 10000 行**
-不截断的边界）/导出记账（`filter` 只记生效值、非法 `from` ⇒ `null`、actor/target 去控制字符并截 256）、
-`/actions` 全量投影与零审计）；前端 debounce 窗口内作废旧请求/旧游标的两条交错用例见
-`portal/frontend/src/views/AdminAuditView.spec.ts`。
+Rules and tests: `portal/test/audit-view-964.test.js` (group ⑧: target prefix / escaping, CSV response headers / columns / formula-injection prevention (incl. the **leading-whitespace**
+bypass and pure-whitespace non-false-positives) / RFC4180 (round-trip verified with a **quote-aware** parser, not split on CRLF) / truncation (10001 rows truncated + the boundary of **exactly 10000 rows**
+not being truncated) / export booking (`filter` records only effective values, invalid `from` ⇒ `null`, actor/target control characters stripped and truncated to 256),
+and the full `/actions` projection with zero audit); the two interleaving cases that discard stale requests / stale cursors inside the frontend's debounce window are in
+`portal/frontend/src/views/AdminAuditView.spec.ts`.
 
 ## 5. SSE 事件流（`GET /api/sessions/:id/events`）
 
