@@ -352,40 +352,40 @@ Still open (executable):
 
 ---
 
-## 2. 隔离约定
+## 2. Isolation conventions
 
-### 2.1 单测隔离（硬规则）
+### 2.1 Unit-test isolation (hard rules)
 
-单测必须满足：
+Unit tests must satisfy:
 
-1. **路径参数注入**：任何涉及用户配置、容器网络、bind mount、宿主路径（`/srv/erix/users`、`/docker`）的代码，其路径必须由构造函数/工厂注入（默认值只为生产），单测注入临时目录（`fs.mkdtempSync` / `os.tmpdir()`），**不碰真实 `/srv/erix/users`、`/docker`**。
-2. **不碰真实 docker**：容器生命周期、网络、socket 逻辑的测试一律用**接口注入的 fake**（`DockerApi` 接口的 in-memory/HTTP stub），不 `docker.sock`、不 `docker run`。
-3. **不碰真实 DB**：DB 逻辑的单测用 SQL 语义层的 fake 或 `pg-mem` 类内存库；真正需要 Postgres 约束（唯一索引、CAS、`FOR UPDATE SKIP LOCKED`、`NOTIFY`）的验证放到集成层（§2.2），因为内存库无法模拟这些语义。
-4. **时间可注入**：租约/心跳/TTL/重试退避的时间一律注入时钟，单测用 fake clock；不 `sleep`。
-5. **随机可复现**：涉及 `crypto.randomBytes` 的（token、run_id、claim_token）通过 seed/stub 注入，断言用不变量（长度、字符集、唯一性、哈希只存哈希），不依赖具体随机值。
+1. **Path-parameter injection**: for any code involving user configuration, container networks, bind mounts, or host paths (`/srv/erix/users`, `/docker`), the path must be injected via constructor/factory (the default values exist for production only); unit tests inject a temp directory (`fs.mkdtempSync` / `os.tmpdir()`) and **do not touch the real `/srv/erix/users`, `/docker`**.
+2. **Do not touch the real docker**: tests for container lifecycle, network, and socket logic all use an **interface-injected fake** (an in-memory/HTTP stub of the `DockerApi` interface) — no `docker.sock`, no `docker run`.
+3. **Do not touch the real DB**: unit tests for DB logic use a SQL-semantics-layer fake or an in-memory DB like `pg-mem`; verification that truly needs Postgres constraints (unique indexes, CAS, `FOR UPDATE SKIP LOCKED`, `NOTIFY`) goes to the integration tier (§2.2), because an in-memory DB cannot simulate these semantics.
+4. **Time is injectable**: the time for leases/heartbeats/TTL/retry-backoff is always clock-injected; unit tests use a fake clock; no `sleep`.
+5. **Random is reproducible**: anything involving `crypto.randomBytes` (token, run_id, claim_token) is injected via seed/stub; assertions use invariants (length, character set, uniqueness, hash stores only the hash), not the specific random value.
 
-> 判定：单测进程内出现 `/srv/erix/users`、`/var/run/docker.sock`、真实 `docker ps`、真实 DB 连接 → 视为破坏隔离，测试不通过。反例（允许）：`psql -f schema.sql` 空库可执行性验证是**集成层**的验收命令（§2.2.2），不是单测。
+> Verdict: if `/srv/erix/users`, `/var/run/docker.sock`, a real `docker ps`, or a real DB connection appears inside a unit-test process → isolation is considered broken and the test does not pass. Counterexample (allowed): the `psql -f schema.sql` empty-DB executability check is an **integration-tier** acceptance command (§2.2.2), not a unit test.
 
 ### 2.2 集成测试临时栈
 
-#### 2.2.1 临时 Postgres（隔离、一次性、随机名）
+#### 2.2.1 Temporary Postgres (isolated, disposable, random name)
 
 ```bash
 DB_NAME="station-test-$RANDOM"
 NET_NAME="station-test-net-$RANDOM"
 
-# 起临时网络 + 临时 postgres:16（--rm，退出即删）
+# Start a temporary network + temporary postgres:16 (--rm, deleted on exit)
 docker network create $NET_NAME
 docker run -d --rm --name $DB_NAME --network $NET_NAME \
   -e POSTGRES_USER=station -e POSTGRES_PASSWORD=test -e POSTGRES_DB=station_test \
   postgres:16
 
-# 等它就绪（pg_isready 容器内自带）
+# Wait for it to be ready (pg_isready is built into the container)
 docker exec $DB_NAME pg_isready -U station -d station_test -t 15
-# 期望：输出 "<host>:<port> - accepting connections"
+# Expect: output "<host>:<port> - accepting connections"
 ```
 
-判定：`pg_isready` 在 15s 内 `accepting connections`，否则集成测试不启动。
+Verdict: `pg_isready` returns `accepting connections` within 15s, otherwise the integration tests do not start.
 
 ##### 真库用例的两个口径（`TEST_DATABASE_URL` 与夹具串行化）——跑全量前先看这两条
 
