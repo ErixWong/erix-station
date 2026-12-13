@@ -154,3 +154,27 @@ PATH=~/.local/node24/bin:$PATH npm test     # 若测试用到 await using（Node
 > 解析出的多条映射必须用**逗号**拼进 chromium 的 `--host-resolver-rules`——空格分隔会让浏览器
 > `ERR_NAME_NOT_RESOLVED`（[measured]，别再试第二种写法）。③ 旧名已**停用**（#932 切片 3，用户裁决 (c)）：只要 `E2E_HOST_MAP` 非空（空串按未提供）就判红，**不区分是否同时设了 `E2E_RESOLVE`、也不区分值是否相同**，旧名的值一律不再进映射；连「停用检测」一起删的判据见下方「旧名移除条件现验」一段——**条件本身可核对**，不按版本或「世代」计时。
 > 接线时注意各脚本**缺省映射的条目数本来就不同**（有的只映管理台子域），别被统一缺省值改掉行为。
+>
+> **切片 2 落地状态（#932）**：调用方共 **7 支**，现已**全部**走 lib——`admin-locale` / `admin-nav-cols`（#933）
+> 与 `seat-content` / `prompts-effective` / `llm-usage` / `user-usage` / `version-surface`（本切片；`admin-locale`
+> 的自解析在本切片收尾时才迁入 lib，**此句在此前是假的、现与代码同步**）。⚠ **调用方式并不全同**：
+> `admin-nav-cols`（连 env 参都省略、走 lib 默认的 `process.env`）与 `version-surface` **不传** `fallback`（前者有自己的
+> 默认来源、后者此前没有自有规则，二者都吃 lib 内那两条 host 的缺省串）；其余 **5 支**（`admin-locale` / `seat-content` /
+> `prompts-effective` / `llm-usage` / `user-usage`）各把**自己的原缺省串**作 `hostResolverRules(env, { fallback })` 第二参传入。三点补充：
+> ① `fallback` 只在 `E2E_RESOLVE` **未非空提供**时取代 lib 内的缺省串（切片 3 起旧名一律不参与取值，与 `fallback` 无关）；`E2E_RESOLVE` 被**非空提供**
+> ⇒ `fallback` 不参与（实现里**空串按未提供处理**，见 lib 里 `hasResolve`/`hasLegacy` 的判定；单测钉着这几件事）。
+> ② 这 7 支现在各有一条**总是跑**的诊断腿（`{ timeout: 60_000 }`，函数体第一件事先报本次生效的映射、随后做旧名停用检查：非空 ⇒ 判红），所以旧名
+> 提示**与是否点名 `E2E_UI` 无关**都看得见（放进 UI 腿会被那条腿的早退吞掉）。③ UI 腿改成「**先分类再
+> 降级**」后，运行阶段的 `net::` 不再算环境形状——现验：把坐标指到真不通的 `192.0.2.1`，`version-surface`
+> 判红 `# fail 1 / # skipped 0`、RC=1（旧写法在这里会 skip 并拿 RC=0，就是 #878/#884 那个假通过）。⚠ 拿
+> `127.0.0.2` 当坏坐标**不成立**：Traefik 绑 `0.0.0.0` 且按 SNI 路由，它照样能命中。
+>
+> **旧名移除条件现验（#932 切片 3 已落地）**：本切片已删掉「旧名生效」——lib 的 `hostResolverRules` 不再让 `E2E_HOST_MAP`
+> 参与取值，只保留**停用检测**这一处 `env.E2E_HOST_MAP` 读取（非空即 `retired` 判红，七支**总是跑**的用例据此 `assert.fail`）。判据**不是**
+> 「裸 `grep -rn E2E_HOST_MAP portal/ scripts/ docs/` 只剩一行」——裸 grep 会命中注释、单测里的 `{ E2E_HOST_MAP: ... }` 字面量与本文，多行属正常。
+> 真正的判据走 `grep -rn "env\.E2E_HOST_MAP" portal/ scripts/`（单测里的旧名是 `{ E2E_HOST_MAP: ... }` 字面量、不以 `env.` 前缀出现，故不被
+> 命中）：**现在还命中 lib 的检测读取一处**（`const legacy = env.E2E_HOST_MAP`，行号随文件漂移、不钉死）⇒「7 支全改完」与「调用点之外无人可执行
+> 解析」两半都已成立，本切片把「旧名生效」也一并收成了判红。将来若要**连停用检测一起删**（彻底不认旧名），判据就是这条 grep **命中为零**
+> ⇒ 按 §1.2.2 的规矩，在同一个变更里删掉 lib 的停用检测、`HOST_MAP_RETIRED_MESSAGE`、七支**总是跑**用例里的 `assert.fail(HOST_MAP_RETIRED)`
+> 与相应单测——**不是**删 `{ fallback }` 这个 API（调用方靠它保留各自原缺省语义），**不按版本或世代计时**。
+
