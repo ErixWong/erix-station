@@ -741,70 +741,70 @@ Integration landing points (**mark each item "integrated / not integrated", the 
 - **other already-integrated suites** (not registered in this document before): `runner/test/file-tools-contract.test.js` runs `fileToolsContract` (issue #228), and `runner/test/tool-result-envelope-contract.test.js` runs `toolResultEnvelopeContract` ⇒ the criterion is the `import ... from 'erix-agent/contract-tests'` in these two files. A counterexample: `engineApiContract` is no longer integrated by this site (after `portal/src/display-projection.js`, see the note in `portal/test/engine-upgrade-299.test.js`).
 - **CI integration**: spec §13.2-6 "`erix-agent/contract-tests` should be integrated into CI (required for a long-running host)" — the landing point is a subset of `npm test` (the `contract-tests` directory), executed together with the all-green gate. ✅ already satisfied: the three suites named above are all within `node --test`'s root discovery surface (`runner/test/*.js` and `portal/test/*.js`), run with `npm test` (`ci.yml` step ②).
 
-### 3.7 浏览器验证流程（playwright MCP → 截图 → vision MCP；守不变式 2，P1 验收主链路）
+### 3.7 Browser verification flow (playwright MCP → screenshot → vision MCP; guards invariant 2, the P1 acceptance main path)
 
-> 全局 §2.2/§2.3：Playwright MCP 截图 → vision MCP 读图确认。工具名带 `playwright_` / `vision_` 前缀；截图落盘 `/docker/playwright-mcp/`（默认实例，宿主路径）。SSE `Last-Event-ID` 断线续传的验收步骤见 §3.7.2。
+> Global §2.2/§2.3: Playwright MCP screenshot → vision MCP reads the image to confirm. Tool names carry the `playwright_` / `vision_` prefixes; screenshots land in `/docker/playwright-mcp/` (the default instance, a host path). The acceptance steps for SSE `Last-Event-ID` disconnect resumption are in §3.7.2.
 
-#### 3.7.1 标准浏览器验证三步
+#### 3.7.1 The standard three-step browser verification
 
 ```text
-① navigate：playwright_browser_navigate { url: "http://station.localhost:8090"（dev）或 https://station.<base> }
-② snapshot/交互：browser_snapshot 确认元素 → browser_click/browser_type/browser_fill_form 走流程
-③ 截图 + 读图：browser_take_screenshot { filename: "p1-login.png" }
-   → vision_playwright_screenshot { path: "/home/node/.playwright-mcp/p1-login.png", question: "页面是否显示登录表单？" }
-   （或直接读宿主路径 /docker/playwright-mcp/p1-login.png：vision_analyze_image）
+① navigate: playwright_browser_navigate { url: "http://station.localhost:8090" (dev) or https://station.<base> }
+② snapshot / interaction: browser_snapshot to confirm elements → browser_click/browser_type/browser_fill_form to walk the flow
+③ screenshot + read the image: browser_take_screenshot { filename: "p1-login.png" }
+   → vision_playwright_screenshot { path: "/home/node/.playwright-mcp/p1-login.png", question: "Does the page show the login form?" }
+   (or read the host path directly /docker/playwright-mcp/p1-login.png: vision_analyze_image)
 ```
 
-判定标准：vision 返回确认「预期 UI 元素/文案/状态出现」；console 无致命错误（`browser_console_messages` 过滤 `error`）；关键请求成功（`browser_network_requests` 过滤 5xx）。
+Pass criteria: vision returns confirmation that "the expected UI elements/copy/state appear"; the console has no fatal errors (`browser_console_messages` filtered by `error`); the key requests succeed (`browser_network_requests` filtered by 5xx).
 
-**P1 验收主链路（对应规格 §15 P1 行）**，每步一个截图 + 一个 vision 确认：
+**The P1 acceptance main path (corresponding to the §15 P1 row of the spec)**, one screenshot + one vision confirmation per step:
 
-| 步骤 | 断言（vision 读图确认） |
+| Step | Assertion (vision reads the image to confirm) |
 |---|---|
-| 登录（本地账号 + TOTP） | 登录表单 → 两步 → 进入项目列表 |
-| 建项目 | 表单 → 项目卡片出现（含分配的端口/URL，取自 `PortAllocation.url`，前端不拼接） |
-| 对话 | 发送消息 → SSE 逐字/工具卡片动画（`assistant_delta` → `tool_use`/`tool_result` 卡片） |
-| 停止 | stop 后 run 收敛 `termination.reason="aborted"`，UI 显示已停止 |
+| Login (local account + TOTP) | login form → two steps → enter the project list |
+| Create a project | form → a project card appears (including the allocated port/URL, taken from `PortAllocation.url`, the frontend does not concatenate) |
+| Conversation | send a message → SSE word-by-word / tool-card animation (`assistant_delta` → `tool_use`/`tool_result` cards) |
+| Stop | after stop the run converges to `termination.reason="aborted"`, the UI shows it as stopped |
 
-#### 3.7.2 SSE `Last-Event-ID` 断线续传验收步骤
+#### 3.7.2 SSE `Last-Event-ID` disconnect-resumption acceptance steps
 
-> 契约：portal §5.2（`id` 字段恒等于 `seq`；重连带 `Last-Event-ID` 补发大于该 seq 的事件；无 `Last-Event-ID` 首连不补发）。分两层验收：
+> Contract: portal §5.2 (the `id` field is always equal to `seq`; on reconnect, carry `Last-Event-ID` to re-emit the events with a seq greater than it; with no `Last-Event-ID`, the first connection does not re-emit). Acceptance is split into two layers:
 
-**API 层（curl，快、可脚本化）**：
+**API layer (curl, fast, scriptable)**:
 
-> cookie 名称随 `COOKIE_PROFILE`（env §10 / portal §2.5）切换：`prod` → `__Host-fde_session`（`Secure`），`dev-http` → `fde_session_dev`（`Secure=false`）。下列命令以 `prod` 为例，开发期 http 联调换成 `fde_session_dev` 并把协议改 http。
+> The cookie name switches with `COOKIE_PROFILE` (env §10 / portal §2.5): `prod` → `__Host-fde_session` (`Secure`), `dev-http` → `fde_session_dev` (`Secure=false`). The commands below use `prod` as the example; during development-period http joint-debugging, switch to `fde_session_dev` and change the protocol to http.
 
 ```bash
-# 1) 开 SSE，记录事件 seq（用 curl -N 抓前几条）
+# 1) open SSE, record the event seq (use curl -N to grab the first few lines)
 curl -sN -H 'Cookie: __Host-fde_session=<token>' \
   'https://station.<base>/api/sessions/<sid>/events' | head -5
-# 期望：data 行含 seq 递增、id: <seq>
+# expected: the data lines contain increasing seq, id: <seq>
 
-# 2) 断线后带 Last-Event-ID 重连，验证补发
+# 2) after disconnect, reconnect with Last-Event-ID and verify the re-emission
 curl -sN -H 'Last-Event-ID: 128' -H 'Cookie: ...' \
   'https://station.<base>/api/sessions/<sid>/events'
-# 期望：先补发 seq>128 的全部历史事件，再切实时流（portal §5.2 第 2 步）
+# expected: first re-emit all historical events with seq>128, then switch to the live stream (portal §5.2 第 2 步)
 
-# 3) 边界：Last-Event-ID > last_seq → 404；小于归档保留 → 410 replay_unavailable（当前不触发，见 portal §5.2 注）
+# 3) boundary: Last-Event-ID > last_seq → 404; less than the archive retention → 410 replay_unavailable (currently not triggered, see portal §5.2 注)
 curl -s -o /dev/null -w '%{http_code}' -H 'Last-Event-ID: 999999999' .../events
-# 期望：404
+# expected: 404
 ```
 
-**浏览器层（playwright + vision，模拟 EventSource 自动重连）**：
+**Browser layer (playwright + vision, simulating EventSource auto-reconnect)**:
 
 ```text
-① playwright 打开对话页，用 browser_evaluate 创建一个 EventSource('/api/sessions/<sid>/events')，
-   收集收到的 seq 到 window.__seqs
-② 用 browser_evaluate 断开 EventSource（close()），等 1s 后重建（EventSource 自动带 Last-Event-ID）
-③ browser_evaluate 返回 window.__seqs，断言：无重复、**重建后不丢已确认的 seq**（重连后收到的 seq
-   均 > 断开前的最大值）。⚠ **不得断言「无跳号 / seq 连续」**——#502 起跳号合法（stream 档不占号 +
-   重复投递烧号），拿连续当判据就是一条假红（口径见 `docs/data/model.md` §1.12 与 portal.md §5.1）。
-④ 截图 + vision 确认「对话气泡完整、无缺段」
+① playwright opens the conversation page, using browser_evaluate to create an EventSource('/api/sessions/<sid>/events'),
+   collect the received seq into window.__seqs
+② use browser_evaluate to disconnect the EventSource (close()), wait 1s then rebuild (EventSource automatically carries Last-Event-ID)
+③ browser_evaluate returns window.__seqs, assert: no duplicates, **after the rebuild no already-confirmed seq is lost** (the seq received after reconnect
+   are all > the maximum before disconnect). ⚠ **you must not assert "no gaps / seq is continuous"** — since #502 gaps are legal (the stream tier does not consume a number +
+   duplicate deliveries burn a number), taking continuity as the criterion is a false red (for the wording see `docs/data/model.md` §1.12 and portal.md §5.1).
+④ screenshot + vision confirms "the conversation bubbles are complete, with no missing segments"
 ```
 
-判定：`seq` **单调递增且 `UNIQUE(session_id, seq)` 兜底**（**不要求无空洞**，跳号不是丢事件）、补发不漏
-（重连后从断点之后继续，且不漏已落库的事件）、无重复。**客户端不得拿跳号当重连触发条件**（portal.md §5.1
-的 #25 裁决；#502 之后更是硬事实：否则每次含流式输出的 run 都会误判为丢事件→重连风暴）。
+Pass criteria: `seq` is **monotonically increasing with `UNIQUE(session_id, seq)` as the backstop** (**continuity without holes is not required**, a gap is not a lost event), the re-emission loses nothing
+(after reconnect it continues from after the break point, and does not drop events already persisted to the DB), no duplicates. **The client must not use gaps as the reconnect trigger** (the
+#25 ruling in portal.md §5.1; after #502 it is an even harder fact: otherwise every run with streaming output would be misjudged as losing events → a reconnect storm).
 
 ---
 
