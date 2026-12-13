@@ -1947,59 +1947,59 @@ replay (it would close the stop button / drive the terminal-state state machine,
     the smaller of "the `run_end` row count of that session" and "the event-row count inside the page window", and neither is bounded by `LIMIT`.
   - folding ③ into ② as a single `UNION ALL` path (dropping this query and, in passing, eliminating residual ② below) needs a fake that can parse UNION;
     this ticket does not do it, and it is registered as a follow-up ticket.
-- **尾巴页（游标之下零白名单行）的窗口与重叠**（#514 返修，二次审计第 3 条）：那种页的候选发现窗口是
-  **`[0, before)`**——不是某个「有界尾巴」。于是两次独立请求（`before` 分别取两个不同的值）在同一段尾巴上
-  **重叠是游标分页的本性**，本单不消除它；消除重复渲染的是**游标 + 前端幂等键**：
-  - 游标取**已发现行里最小的 `seq`**，下一页窗口是 `[0, 那个 seq)` ⇒ 与本页窗口**严格不重叠**，
-    且逐页严格递减 ⇒ 整条翻页链**不重不漏**（用例：三页翻完 6 条 `run_end`，合起来不多不少不重复）。
-  - 即便重叠真发生（客户端重试 / 同一 `before` 重放），前端也只画一根条：`addRunTermination` 的
-    **幂等键 = `termination:<run_id>`**（现读坐标 `portal/frontend/src/stores/workbench.ts:574-598`，
-    `id` 在 `579`、去重在 `581-583`；同一个键还被实时 `run_end` 渲染后经 `markRunTerminationRendered`
-    登记，见 `#600`）⇒ 同一视图里重复到达的同一 run 分隔条**当场被丢**，不会画两根。
-    `partial_output` 同理，键是 `partial:<run_id>`（同文件 `#addPartialOutput`）。
-- **已接受边界**：① 只覆盖「该 run 真落在本次响应窗口里」的那一页（同 §4.4a-1 的窗口口径）；
-  候选发现的候选数上界 = `limit`（极端会话「一整页都是被取消的 run」时，一页最多带出 `limit` 条分隔条）；
-  ② **非空页**的截断残差（本单**认下来不动**）：当一页里既有白名单行、又有超过 `limit` 条 `run_end` 行时，
-  发现查询按 `limit` 截断，而比它更老的那几条落在 `[pageLow, minDiscoveredSeq)` 之间——下一页窗口是
-  `[0, pageLow)`，**接不住**它们 ⇒ 这几条分隔条在这一串页里露面不了。不为它挪游标：非空页的游标属于
-  白名单行，压到 `pageLow` 之下会**跳过真实事件**（用例钉着：`#514 返修：非空页的游标所有权…`）。
-  真要修就把发现并进主窗口查询（`UNION ALL` 一个只带 `run_id` 的分支），与上面成本段那条同一个后续单；
-  ③ 合成项**不带 `usage`**（实时 `run_end` 的 `· tokens a+b` 后缀在历史里不重建——与 #282「刷新后运行态数字
-  拿不回来」同一口径，不拿历史值假装实时）。
-- **已修 ④（issue #561）：第三种形状 —— 非空页里「没有更老的白名单行」⇒ 翻页链提前收敛**（**② 盖不住它**）。
-  机制（现读坐标，逐条对得上）：`http.js:4150` 取 `pageLow` = 本页最小白名单 seq；
-  `http.js:4289` 发现查询带 `AND seq >= $2`（`$2 = pageLow`）⇒ 比 `pageLow` **更老**的 `run_end` 不参与发现；
-  `http.js:4158` `whitelistCursor` 要 `hasOlder` 才给，而这一页之下**已无更老的白名单行** ⇒ null；
-  `http.js:4171` `tailCursor` 只在 `rows.length === 0 && truncated` 才给 ⇒ 非空页恒 null；
-  ⇒ 旧口径 `next_cursor: whitelistCursor ?? tailCursor`（原 `http.js:2933`）让**游标就地变 null，尾巴页根本没被走到**。
-  与 ② 的区别（这条决定它是不是已知项）：这里发现行**远少于 `limit`**（复现里只有 1 条、`limit=1`，
-  **没发生截断**），断点纯由游标提前置 null 造成。
-  **现口径（本单已修）**：那种页先打一条**页界之下的存在性探针**（`http.js#hasTerminalRunBelow`，
-  `SELECT 1 FROM run_events WHERE … type = 'run_end' AND seq < pageLow AND run_id IS NOT NULL LIMIT 1`）：
-  页界之下**有**终态行 ⇒ `next_cursor = pageLow`（`http.js:4181` 的 `belowCursor`，汇流在 `4187` 的
-  `whitelistCursor ?? tailCursor ?? belowCursor`）；**没有** ⇒ 照旧 `null`，不多发一次空页请求。
-  三个入口条件缺一不可：本页非空（空页走它自己的 `tailCursor`）、`hasOlder === false`（还有更老
-  白名单行时游标仍归白名单行 = ① 的所有权不变）、`sessionId != null`。
-  ⚠ **游标必须恰好等于 `pageLow`，绝不许更小**：`pageLow - 1` 会把紧贴页界之下那一行（真实事件或
-  更老的终态行）**跳过**——那正是 `#514 返修：非空页的游标所有权…` 钉住的红线；新用例里
-  「紧贴页界之下的那条 `run_end`」（seq = `pageLow - 1`）就是这条红线的承重位（变异「游标减一」当场红）。
-  成本：那种页每次响应**多一条 `LIMIT 1` 探针**（不取列、不进候选、不打 `runs`）；上限仍是
-  「候选发现 1 + 探针 1 + `runs` 1」，已由 `#514 成本…` 那条用例分开记帐。
-  **两条既有登记仍然存在、本单不动**：② **非空页的截断残差**（一页里既有白名单行又有超过 `limit` 条
-  `run_end` 时，比 `limit` 更老的那几条仍落在 `[pageLow, minDiscoveredSeq)` 接不住；本单只开了
-  「页界**之下**」那一侧，没有动「页内截断」那一侧）；③ 合成项不带 `usage`；① 只覆盖该 run 真落在
-  本次响应窗口里的那一页（含**会话尾巴页**那串的窗口口径，包 §4.4a-2 成本段）。
+- **window and overlap on a tail page (zero whitelist rows below the cursor)** (#514 rework, second audit item 3): that kind of page uses the candidate-discovery window
+  **`[0, before)`** —— not some "bounded tail". So two independent requests (taking two different `before` values) overlapping on the same tail segment:
+  **overlap is the nature of cursor pagination**; this ticket does not eliminate it; what eliminates the duplicate rendering is **the cursor + the frontend idempotency key**:
+  - the cursor takes the **smallest `seq` among the discovered rows**, so the next page's window is `[0, that seq)` ⇒ it **never overlaps** this page's window,
+    and it strictly decreases page by page ⇒ the whole paging chain is **free of duplicates and of gaps** (test case: paging through 3 pages turns up all 6 `run_end` rows, together neither more nor fewer nor duplicated).
+  - even when the overlap does happen (a client retry / a replay of the same `before`), the frontend still draws a single bar: `addRunTermination`'s
+    **idempotency key = `termination:<run_id>`** (coordinates read today at `portal/frontend/src/stores/workbench.ts:574-598`,
+    `id` at `579`, the dedup at `581-583`; the same key is also registered after a realtime `run_end` renders, via `markRunTerminationRendered`
+    registration, see `#600`) ⇒ a duplicate arrival of the same run's separator bar in the same view **is dropped on the spot**, so no second bar is drawn.
+    `partial_output` works the same way, its key is `partial:<run_id>` (`#addPartialOutput` in the same file).
+- **accepted boundaries**: ① it covers only the page on which that run really falls inside this response's window (same window convention as §4.4a-1);
+  the candidate count of candidate discovery is bounded by `limit` (for an extreme session where "a whole page is cancelled runs", one page carries at most `limit` separator bars);
+  ② the truncation residual of a **non-empty page** (this ticket **owns it and leaves it alone**): when a page holds both whitelist rows and more than `limit` `run_end` rows,
+  the discovery query truncates at `limit`, and those older than it land in `[pageLow, minDiscoveredSeq)` —— the next page's window is
+  `[0, pageLow)`, which **cannot catch** them ⇒ those few separator bars never surface in this run of pages. The cursor is not moved for that: a non-empty page's cursor belongs
+  whitelist rows, pushing it below `pageLow` would **skip real events** (pinned by the test titled `#514 返修：非空页的游标所有权…`, title emitted verbatim, portal/test/session-events-history.test.js:876).
+  a real fix would fold discovery into the main-window query (a `UNION ALL` branch carrying only `run_id`), the same follow-up ticket as the one in the cost paragraph above;
+  ③ the synthesized item **carries no `usage`** (the `· tokens a+b` suffix of the realtime `run_end` is not rebuilt in history —— same convention as #282 "the runtime numbers
+  cannot be recovered after a refresh"; do not fake realtime with historical values).
+- **fixed ④ (issue #561): a third shape —— a non-empty page with "no older whitelist row" ⇒ the paging chain converges early** (**② does not cover it**).
+  mechanism (coordinates read today, each line matches): `http.js:4150` takes `pageLow` = the smallest whitelist seq on this page;
+  `http.js:4289` the discovery query carries `AND seq >= $2` (`$2 = pageLow`) ⇒ `run_end` rows **older** than `pageLow` take no part in discovery;
+  `http.js:4158` `whitelistCursor` is emitted only when `hasOlder`, and below this page there are **no older whitelist rows** ⇒ null;
+  `http.js:4171` `tailCursor` is emitted only when `rows.length === 0 && truncated` ⇒ on a non-empty page it is always null;
+  ⇒ the old convention `next_cursor: whitelistCursor ?? tailCursor` (formerly `http.js:2933`) made **the cursor turn null right there, and the tail page was never reached at all**.
+  the difference from ② (this is what decides whether it counts as a known item): here the discovered rows are **far fewer than `limit`** (the reproduction had only 1 row, `limit=1`,
+  **no truncation happened**), the break is caused purely by the cursor going null early.
+  **current convention (fixed by this ticket)**: that kind of page first fires one **existence probe below the page boundary** (`http.js#hasTerminalRunBelow`,
+  `SELECT 1 FROM run_events WHERE … type = 'run_end' AND seq < pageLow AND run_id IS NOT NULL LIMIT 1`):
+  there **is** a terminal row below the page boundary ⇒ `next_cursor = pageLow` (the `belowCursor` at `http.js:4181`, merged at `4187` into
+  `whitelistCursor ?? tailCursor ?? belowCursor`); **there is none** ⇒ `null` as before, without spending one extra empty-page request.
+  all three entry conditions are indispensable: the page is non-empty (an empty page goes through its own `tailCursor`), `hasOlder === false` (while there are older
+  whitelist rows the cursor still belongs to the whitelist rows = ①'s ownership is unchanged), and `sessionId != null`.
+  ⚠ **the cursor must equal `pageLow` exactly, never smaller**: `pageLow - 1` would **skip** the row hugging the boundary just below the page (a real event or
+  an older terminal row) —— that is exactly the red line pinned by the test `#514 返修：非空页的游标所有权…`, title kept verbatim, portal/test/session-events-history.test.js:876; in the new case
+  "that `run_end` right below the page boundary" (seq = `pageLow - 1`) is the load-bearing spot of this red line (the "cursor minus one" mutation turns red on the spot).
+  cost: that kind of page fires **one extra `LIMIT 1` probe** per response (selects no columns, does not enter the candidates, does not hit `runs`); the ceiling stays
+  "candidate discovery 1 + probe 1 + `runs` 1", already accounted separately by the case `#514 成本…` —— title kept verbatim, portal/test/session-events-history.test.js:721.
+  **both existing registrations still stand, this ticket does not touch them**: ② **the truncation residual of a non-empty page** (when a page holds both whitelist rows and more than `limit`
+  `run_end` rows, those older than `limit` still land in `[pageLow, minDiscoveredSeq)` uncatchable; this ticket only opened
+  the "below the page boundary" side and did not touch the "in-page truncation" side; ③ the synthesized item carries no `usage`; ① it covers only the page where the run really falls
+  inside this response's window (including the window convention of the **session tail pages** chain, covered by the §4.4a-2 cost paragraph).
 
 ```jsonc
 {
-  "seq": 168,                 // = 该 run 的最大 run_events.seq
+  "seq": 168,                 // = the largest run_events.seq of that run
   "run_id": "9d3b2f1e-...",
-  "type": "run_termination", // 合成项：不落库、不进 SSE
+  "type": "run_termination", // synthesized item: not persisted, not in SSE
   "payload": { "status": "finished", "termination": { "reason": "aborted", "detail": "stopped by user" } }
 }
 ```
 
-错误：`401 unauthorized`；`404 not_found`；`400 validation_failed`（`limit` / `before` 非正整数）。
+Errors: `401 unauthorized`; `404 not_found`; `400 validation_failed` (`limit` / `before` are not positive integers).
 
 ### 4.4b `GET /api/sessions/:id/folded/:round`（issue #189；口径于 #375 改版）
 
