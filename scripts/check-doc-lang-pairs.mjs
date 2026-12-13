@@ -61,6 +61,7 @@ const PAIR_WHITELIST = [
   'docs/design/event-platform/03-macro-model-and-catalog.md',
   'docs/testing.md',
   'docs/ops/transcript-ledger-inspection.md',
+  'docs/design/skill-authoring.md',
 ];
 
 /** `X.md` → 同目录的 `X.zh.md` */
