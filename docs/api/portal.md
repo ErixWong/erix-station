@@ -2204,24 +2204,24 @@ Errors: `404 not_found`; `409 no_active_run` (no run in progress).
 
 > ⚠ **Not covered (next slice of #277)**: after `running → cancelling`, if the container dies / the worker never reports a terminal state again, nothing converges `cancelling` (the reaper only looks at rows already claimed whose lease has expired, and the claim SQL again excludes `cancelling`). The heartbeat `stop_run_ids` only delivers the stop signal to workers that are **still alive**; it is not a general fallback.
 
-### 4.5a `POST /api/sessions/:id/ai-title`（issue #114：AI 改名）
+### 4.5a `POST /api/sessions/:id/ai-title` (issue #114: AI-powered rename)
 
-按需（用户点按钮）调**一次** OpenAI 兼容 `chat/completions`，为会话生成 ≤30 字标题。属主鉴权同 §4.2 `PATCH`（非属主/不存在/已归档 → `404 not_found`）。
+Called on demand (when the user presses the button) **once** against an OpenAI-compatible `chat/completions`, to generate a title of ≤30 characters for the session. Owner authorization is the same as §4.2 `PATCH` (not the owner / does not exist / already archived → `404 not_found`).
 
-- **上下文**：该会话最早的 3 条 `user` 消息，各折叠空白并截断 200 字符；要求模型只输出标题本身。
-- **provider 解析**：仅使用会话属主 FDE 的 active LiteLLM binding；Station 存储槽位 `model_info.id`，请求体使用配套 LiteLLM `model_name`。不回退已退役的 Station provider/model 目录；没有有效 binding → `409 llm_not_configured`。
-- **调用**：`POST <llmGatewayUrl>[/v1]/chat/completions`（`llmGatewayUrl` 已含 `/v1` 则不重复拼接），使用 per-FDE virtual key，超时 15s。
-  工单 261020-04（#315 追加）起，这条请求由 **`portal/src/llm-chat.js`** 代发（portal 侧**对话调用面**的唯一出口：
-  URL 拼接 / `max_tokens` 必发 / 超时 / 错误映射 / key 只进 `Authorization` 头都在那里）；`sessions.js` 只做会话业务。
-  `llm.js` 仍是**网关管理面**，不发对话请求。⇒ 本端点的 HTTP 面（状态码 / `error.code` / 文案）与收口前一致。
-- **请求体固定带 `max_tokens: 512`（#315）**：不发时 LiteLLM 会注入该 deployment 的 `litellm_params.max_tokens`
-  （#309 切片 1 起 = 模型级「单次输出预算上限」，现网 32768），那是给整个模型设的预算、不是给一行标题设的；
-  `context_window` 被配得很小时（管理员笔误）上游会按「prompt + 预留 32768」判超限 ⇒ **这条请求被拒**，症状是
-  「点了 AI 改名没反应」（不是 run 失败）。**#322 起这个数只有一个落点**：`portal/src/title-llm.js`
-  的 `TITLE_LLM_MAX_TOKENS`，它等于 `llm-chat.js` 的缺省值 `LLM_CHAT_DEFAULT_MAX_TOKENS`（512）——
-  不再是「两条路径各自写一遍、靠跨文件读源码的锁提醒对面」。`portal/test/session-ai-title.test.js` 因此改钉
-  两个方向：值仍是 512（#315 的结论不变）+ **`runner/lib/session-title.js` 必须不存在**（存在 = 重复复活）。
-- **落库**：响应经 `sanitizeTitle` 清洗（去引号/取首行/截 30 字）后写 `title` + `title_source='manual'` + `updated_at`；推一条 `session_updated`（同 #88/#107，不落 `run_events`）。
+- **Context**: the session's earliest 3 `user` messages, each with whitespace collapsed and truncated to 200 characters; the model is required to output the title itself only.
+- **Provider resolution**: uses only the session owner FDE's active LiteLLM binding; Station stores the slot `model_info.id`, while the request body uses the matching LiteLLM `model_name`. There is no fallback to the retired Station provider/model catalogue; no valid binding → `409 llm_not_configured`.
+- **Invocation**: `POST <llmGatewayUrl>[/v1]/chat/completions` (if `llmGatewayUrl` already contains `/v1` it is not appended again), using a per-FDE virtual key, timeout 15s.
+  Since ticket 261020-04 (#315 addition), this request is sent on its behalf by **`portal/src/llm-chat.js`** (the sole exit for the **chat-call surface** on the portal side:
+  URL assembly / `max_tokens` always sent / timeout / error mapping / key only into the `Authorization` header all live there); `sessions.js` only does session business.
+  `llm.js` remains the **gateway management surface** and sends no chat requests. ⇒ The HTTP surface of this endpoint (status codes / `error.code` / wording) is the same as before the consolidation.
+- **The request body always carries `max_tokens: 512` (#315)**: when it is not sent, LiteLLM injects that deployment's `litellm_params.max_tokens`
+  (#309 slice 1 onward = a model-level "single-output budget ceiling", currently 32768 in production), which is a budget set for the whole model, not for one line of title;
+  when `context_window` is configured very small (an administrator typo) the upstream judges the limit as exceeded by "prompt + 32768 reserved" ⇒ **this request is rejected**, and the symptom is
+  "pressed AI rename and nothing happened" (not a run failure). **Since #322 this number has exactly one home**: `portal/src/title-llm.js`'s
+  `TITLE_LLM_MAX_TOKENS`, which equals the default of `llm-chat.js`, `LLM_CHAT_DEFAULT_MAX_TOKENS` (512) ——
+  no longer "two paths each writing it once, with a lock that reads the other file's source to warn the counterpart". `portal/test/session-ai-title.test.js` was therefore re-pinned
+  in two directions: the value is still 512 (#315's conclusion unchanged) + **`runner/lib/session-title.js` must not exist** (existing = the duplication revived).
+- **Persistence**: the response is sanitised through `sanitizeTitle` (strip quotes / take the first line / truncate to 30 characters), then `title` + `title_source='manual'` + `updated_at` are written; one `session_updated` is pushed (same as #88/#107, not stored in `run_events`).
 - **「例外」已消失（#322，2026-10-20）**：本端点过去被记成「portal 不持 LLM 客户端」这条原则的**例外**（用户拍板于
   2026-10-01，#114，仅限本端点）。两件事让它不再是例外：① **那条原则的出处本来就是我记错的**（#88 原文是「只动 portal +
   前端展示；runner/agentd 零改动（标题是 portal 会话元数据，不是引擎事务）」，方向相反）；② **#322 把标题统一到 portal 侧**
