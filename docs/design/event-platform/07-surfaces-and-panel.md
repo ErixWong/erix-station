@@ -1,5 +1,7 @@
 # 07 · 界面：管理台 / 用户面 / 后台执行 / 流水面板
 
+> **Language:** English · [简体中文](07-surfaces-and-panel.zh.md)
+
 > 状态：可研（2026-11-08，2026-11-15 更新分期）。上游：[03](03-macro-model-and-catalog.md) 宏五格、
 > [05](05-first-macros.md) 第一版**四条**、[06](06-execution-and-recovery.md) 回灌。
 > 决策者口径（2026-11-08）：「admin console 里的模板定义」「用户界面只需要给个下拉菜单，
