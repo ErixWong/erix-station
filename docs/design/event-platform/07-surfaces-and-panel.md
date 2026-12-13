@@ -365,24 +365,24 @@ the release cost is "one PR", not "an architecture change".
 
 ---
 
-## 9. 待定
+## 9. Undecided
 
-1. **§8 的分叉**：A（代码常量）还是 B（可编辑）。
-2. 会话头下拉的位置与形态：chip + 下拉，还是塞进现有的某个菜单。
-3. `user` scope 的定时任务，第一版到底给不给用户自助 assign（本文建议不给，管理员代配）。
-4. ~~模板实例能不能被删除~~ → **已定**（§2.3 末：有 `macro_runs` 只能软删）。
-5. 审查者起的会话在侧栏怎么显示（[11](06-execution-and-recovery.md) §15 同一问题）。
+1. **The fork in §8**: A (code constants) or B (editable data).
+2. The position and shape of the session-header dropdown: chip + dropdown, or tucked into some existing menu.
+3. Whether the first version lets users self-assign `user` scope scheduled tasks (this document suggests not, an admin configures it for them).
+4. ~~Can a template instance be deleted~~ → **decided** (end of §2.3: with `macro_runs` present, soft delete only).
+5. How a session started by the reviewer is displayed in the sidebar (the same question as [11](06-execution-and-recovery.md) §15).
 
-
----
-
-**第 2 部分 · 宏面板：trigger → action → result 一条线**
 
 ---
 
-> 状态：可研（2026-11-08）。上游：[12](07-surfaces-and-panel.md) 三个面、[11](06-execution-and-recovery.md) 回灌、
-> [03](02-event-model-and-verdict.md) 判决枚举。
-> 决策者口径（2026-11-08）：「用户端需要一个 panel，显示 trigger 及 action 和 result」。
+**Part 2 · The macro panel: one line through trigger → action → result**
+
+---
+
+> Status: feasibility (2026-11-08). Upstream: [12](07-surfaces-and-panel.md) the three surfaces, [11](06-execution-and-recovery.md) feeding results back,
+> [03](02-event-model-and-verdict.md) the verdict enum.
+> The decision-maker's own words (2026-11-08): "the user side needs a panel that shows the trigger and the action and the result".
 
 ---
 
