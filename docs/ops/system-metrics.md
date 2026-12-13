@@ -89,68 +89,68 @@ One response carries two readings that come from **the same sampler** but are ta
   "bucket × device" (one line per disk, the same window and the same bucket width), while those `latest.diskUnreadable[]` paths **are not written to the database**,
   so they **never appear in the chart** — they only show up in that one card slot (drawing a disk whose byte counts cannot be read into the history chart would only add a fake line pinned to the bottom).
 
-## 5. 加一块盘要改哪里（两步，**同一次改动**）
+## 5. What has to change to add a disk (two steps, **in the same change**)
 
-### 磁盘那一行到底报的是谁
+### Who the disk row actually reports
 
-- **一个文件系统 = 一行**（去重键是 `statfs` 的 `total/used/avail` 三个数），不是「一个设备 = 一行」：
-  容器里 `/` 是 `overlay`，而 bind 进来的宿主目录报 `/dev/nvme0n1p2` —— 它们是**同一个文件系统**
-  （三个数一模一样），按设备名去重会出两行同数的盘。
-- **设备名/类型优先取真实块设备那一条**，`path` 取最短那条。所以默认只配 `/` 时，面板会诚实地写
-  `overlay` / `overlay`（这是容器视图，不是数据缺失）；一旦把宿主目录也挂进来并加进
-  `SYSTEM_METRICS_DISK_PATHS`，同一行会**自动升级**成 `/dev/nvme0n1p2` + `ext4`。
-- 想要真实设备名 ⇒ 按下面 §5 加一条宿主目录挂载（这也是唯一手段：容器看不到宿主挂载表）。
+- **One file system = one row** (the dedup key is the three numbers `statfs` returns: `total/used/avail`), not "one device = one row":
+  inside the container `/` is `overlay`, while a bind-mounted host directory reports `/dev/nvme0n1p2` — those are **the same file system**
+  (all three numbers identical), and deduplicating by device name would produce two disk rows carrying the same numbers.
+- **The device name / type are taken preferentially from the real block-device entry**, and `path` takes the shortest one. So with only `/` configured by default, the panel honestly writes
+  `overlay` / `overlay` (that is the container's view, not missing data); once the host directory is also mounted in and added to
+  `SYSTEM_METRICS_DISK_PATHS`, that very row **upgrades itself** to `/dev/nvme0n1p2` + `ext4`.
+- Want the real device name ⇒ add a host-directory mount as in §5 below (and that is the only means: the container cannot see the host's mount table).
 
-### 容器那一行怎么数 FDE
+### How the container row counts FDEs
 
-**只按 `station.managed=true` 标签**判定，名字前缀 `fde-` 不算数。真机反例：宿主上另一个项目的容器叫
-`otherproj-db`，按前缀算会显示「DB 6 台 ↔ Docker 8 台」并点名一台根本不存在于台账的容器。
-反过来说，一台丢了标签的 FDE 会以「只在 DB 里」的形态出现 —— 那正是要看见的信号。
+**Judged only by the `station.managed=true` label**; the name prefix `fde-` does not count. A real-machine counterexample: another project's container on the host is called
+`otherproj-db`, and counting by prefix would display `DB 6 台 ↔ Docker 8 台` (the emitted zh drift line, whose English label reads "Reconcile: DB {db} ↔ Docker {docker}") and name a container that does not exist in the ledger at all.
+Conversely, an FDE that lost its label appears in the form `只在 DB 里` (the emitted zh label; the English label reads "only in DB: {names}") — which is exactly the signal you want to see.
 
-容器看不见宿主的挂载表，能 `statfs` 的只有「容器内真实存在的路径」。所以加盘永远是**两处一起改**：
+The container cannot see the host's mount table, so the only paths it can `statfs` are "paths that really exist inside the container". Hence adding a disk always means **changing both places together**:
 
 ```yaml
 # deploy/docker-compose.yml → station-portal
     volumes:
-      # ① 把宿主目录只读挂进 portal 容器（ro 是硬要求：采样只读，不许给写权限）
+      # ① mount the host directory into the portal container read-only (ro is a hard requirement: sampling only reads, no write permission is granted)
       - /srv/data:/srv/data:ro
     environment:
-      # ② 同一次改动里把容器内路径加进列表
+      # ② in that same change, add the in-container path to the list
       SYSTEM_METRICS_DISK_PATHS: "/,/srv/data"
 ```
 
-然后重建 portal 容器。漏掉任何一步的症状不同，都好认：
+Then recreate the portal container. Missing either step produces a different symptom, and both are easy to recognise:
 
-| 只做了 | 症状 |
+| Only did | Symptom |
 |---|---|
-| 只有 ①（挂了但没进 env） | 面板里没有这一行——它压根没被测 |
-| 只有 ②（进了 env 但没挂） | `latest.diskUnreadable[]` 里出现它（`reason` 一般是 `ENOENT`），曲线里没有它 |
+| only ① (mounted but not in env) | the panel has no such row — it was never measured at all |
+| only ② (in env but not mounted) | it shows up in `latest.diskUnreadable[]` (the `reason` is usually `ENOENT`), and the chart has no line for it |
 
-同一块盘上 bind 了多个路径时**只会出一行**（按设备去重，`path` 取最短那个）：这是刻意的——
-同一个文件系统的 `statfs` 结果完全相同，按路径当键会出现「三行一模一样的 937G」。
+When several paths on the same disk are bind-mounted, **only one row appears** (deduplicated by device, `path` takes the shortest one): that is deliberate —
+the `statfs` result of one and the same file system is identical, and keying by path would give you "three rows of an identical 937G".
 
-## 6. 边界（这页不许被读成什么）
+## 6. Boundaries (what this page must not be read as)
 
-- **未挂进 portal 容器的盘不会自动出现**。加盘是运维动作（§5），不是自动发现。
-- 面板只声明「**已监控 N 个文件系统**」，**不声称「宿主全部磁盘」**。N 的权威来源是 `latest.disk[]` 的行数
-  （已按设备去重后的文件系统个数），而不是 env 里写了多少条：配了但测不到的那些在
-  `latest.diskUnreadable[]` 里露面，不计进 N。
-- 只存**原始点**，没有小时汇总层：30 天以外的历史在保留期之外，查不到就是查不到（要更长得改
-  `SYSTEM_METRICS_RETENTION_DAYS`，见 §7 的复评判据）。
-- 采样只读，零新挂载、零安全面改动：Docker 侧只用已在白名单里的 `/containers/json`；
-  `stats`（1.02s/个）与 `/system/df`（15s）**不碰**——它们会把一拍的成本从毫秒级抬到秒级。
-- 迁移 `0044` 已应用；`docs/data/schema.sql` 是冻结件（baseline 不回写增量）。
+- **A disk that is not mounted into the portal container never shows up by itself**. Adding a disk is an ops action (§5), not automatic discovery.
+- The panel only declares `已监控 N 个文件系统` (the emitted zh label; the English label reads "{count} file system(s) monitored (deduplicated by device: one physical disk = one row)"), and **does not claim "all disks on the host"**. The authoritative source of N is the number of rows in `latest.disk[]`
+  (the number of file systems after deduplication by device), not how many entries env lists: the ones that are configured yet unmeasurable show up in
+  `latest.diskUnreadable[]` and are not counted into N.
+- Only **raw points** are stored, there is no hourly rollup layer: history beyond 30 days lies outside the retention window, and what cannot be queried simply cannot be queried (anything longer means changing
+  `SYSTEM_METRICS_RETENTION_DAYS`, see the re-evaluation criteria in §7).
+- Sampling is read-only: zero new mounts, zero security-surface changes; the Docker side only uses `/containers/json`, which is already on the whitelist;
+  `stats` (1.02s per container) and `/system/df` (15s) are **not touched** — they would lift the cost of one tick from milliseconds to seconds.
+- Migration `0044` has been applied; `docs/data/schema.sql` is a frozen artifact (the baseline is not written back with increments).
 
-## 7. 为什么不用 Prometheus / Grafana（以及什么时候再谈）
+## 7. Why not Prometheus / Grafana (and when to talk about it again)
 
-本期要的是「管理台里有一页能看见宿主忙不忙」，代价上限是「零新容器、零新挂载、零新端口、零新安全面」。
-Prometheus + Grafana 的方案要新增采集器与两个常驻服务、要开一条查询面、要在 Docker 白名单外开新读法，
-而它要解决的问题（长期历史、多机聚合、告警路由）今天一个都不存在：单机、30 天足够、告警仍走平台自己的通知链。
+What this iteration wanted is "one page in the admin console where you can see whether the host is busy", with a cost ceiling of "zero new containers, zero new mounts, zero new ports, zero new security surface".
+A Prometheus + Grafana solution would add a collector and two resident services, open a query surface, and open new read methods outside the Docker whitelist,
+while the problems it solves (long-term history, multi-host aggregation, alert routing) do not exist today at all: one host, 30 days is enough, and alerts still ride the platform's own notification chain.
 
-**复评判据（命中任一条就来谈，没命中就别提前换）**：
+**Re-evaluation criteria (if any one is hit, come and talk; if none is hit, do not switch early)**:
 
-1. **需要 > 30 天的历史**（例如要回答「上个月哪天开始变慢」）——本方案是固定保留期的滚动窗口，
-   把 `SYSTEM_METRICS_RETENTION_DAYS` 拉到 365 只是缓解，代价是 12 倍的行数与全表扫式查询；
-2. **需要多机聚合**（一个平台管多台宿主）——本方案的读数与宿主是 1:1 绑死的（进程内采样器 + 单库），
-   没有 host 维度，跨机对比只能靠人开两个页面；
-3. **需要告警**（阈值、静默、升级、值班路由）——本方案只有读数，没有任何判定与推送。
+1. **You need history of > 30 days** (for instance to answer "on which day last month did it start getting slow") — this design is a rolling window with a fixed retention period,
+   pulling `SYSTEM_METRICS_RETENTION_DAYS` up to 365 only relieves it, at the cost of 12× the rows and full-table-scan style queries;
+2. **You need multi-host aggregation** (one platform managing several hosts) — this design's readings are bound 1:1 to a host (an in-process sampler + a single database),
+   there is no host dimension, and comparing across hosts means a person opening two pages;
+3. **You need alerting** (thresholds, silences, escalation, on-call routing) — this design has readings only, with no judgement and no push at all.
