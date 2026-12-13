@@ -1,24 +1,24 @@
-# 10 · 实现契约（派单前必须钉死的东西）
+# 10 · Implementation contract (what must be nailed down before dispatch)
 
 > **Language:** English · [简体中文](10-implementation-contract.zh.md)
 
-> 状态：**实现契约，2026-11-16**。来源：工单审计（copilot，只读）指出 6 张实现工单
-> 「单张自洽、组合起来打架」——缺的都是**跨单接口**。
-> 本文把那些接口钉死，工单引用本文而不是各自发挥。
+> Status: **implementation contract, 2026-11-16**. Source: the ticket audit (copilot, read-only) found that the six implementation tickets
+> are "each self-consistent, but fighting once combined" — what is missing is, in every case, a **cross-ticket interface**.
+> This document nails those interfaces down; tickets cite this document instead of each improvising its own.
 
 ---
 
-## 0. 为什么单独一份
+## 0. Why a separate document
 
-6 张工单（#524–#529）各自都写得下去，但组合起来有三类缺口：
+All six tickets (#524–#529) are each writable on their own, but put together they leave three kinds of gap:
 
-| 缺口 | 后果 |
+| Gap | Consequence |
 |---|---|
-| **W2 说「只产意图」、W3 说「消费意图」，谁都没定义意图长什么样** | 两单各写一个 |
-| **五组 HTTP API 只有路径，没有请求/响应/错误/cursor 契约** | W5/W6 的 store 无后端可依赖 |
-| **枚举常量没有单一真源** | W1 建 CHECK、W2/W3/W4 各抄一份子集、W5/W6 再抄一份展示映射 |
+| **W2 says it "only produces intents" and W3 says it "consumes intents", yet neither defines what an intent looks like** | each ticket writes its own |
+| **The five HTTP API groups have only paths, no request/response/error/cursor contract** | W5/W6's store has no backend to rely on |
+| **The enumeration constants have no single source of truth** | W1 builds the CHECK, W2/W3/W4 each copy a subset, W5/W6 copy yet another display mapping |
 
-⇒ 本文给这三类各一份契约。**工单里凡涉及这三类的，以本文为准。**
+⇒ This document gives one contract per kind. **Anything in a ticket that touches these three kinds follows this document.**
 
 ---
 
