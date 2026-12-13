@@ -163,14 +163,14 @@ so the claim "cross-session memory doesn't exist" (§3) doesn't hold for macro s
 
 ---
 
-## 8. 待拍
+## 8. Pending decisions
 
-| # | 问题 | 结论 |
+| # | question | conclusion |
 |---|---|---|
-| 1 | 打卡产物先「文件 + 通知」还是直接「开会话」 | **已定：宏会话复用 + 平台落盘 + 通知**（§7 末，与 [05](05-first-macros.md) §4.2 对齐） |
-| 2 | 跨会话档案的锚是目录还是用户 | **用户**（日报跨多个项目）；项目档案是另一件事，更晚 |
-| 3 | 是否给 `chat_sessions` 加 `origin` | **加**（§2.1）——不加就等于放弃侧栏可用性 |
-| 4 | 任务型宏失败是否补跑 | **不补**（§6）——与 `queued_inputs` 的口径有意相反 |
+| 1 | does the check-in product do "file + notification" first, or go straight to "open a session" | **Decided: macro-session reuse + platform persists to disk + notification** (end of §7, aligned with [05](05-first-macros.md) §4.2) |
+| 2 | is the cross-session dossier's anchor the directory or the user | **the user** (a daily report spans multiple projects); the project dossier is a separate matter, later |
+| 3 | whether to add `origin` to `chat_sessions` | **add it** (§2.1) —— not adding it amounts to giving up sidebar usability |
+| 4 | does a task-type macro catch up after a failure | **no catch-up** (§6) —— deliberately opposite to the `queued_inputs` caliber |
 
 
 ---
