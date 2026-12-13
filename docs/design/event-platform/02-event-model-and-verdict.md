@@ -92,10 +92,10 @@ Four properties you can copy outright: **probing runs in the container / a broke
 the shape of the shadow table (illustrative, not DDL):
 
 ```
-external_sources   credential reference + cursor + pull interval
+external_sources   // credential reference + cursor + pull interval
 external_facts     (source, object_key, state, first_seen_at, last_seen_at,
                     state_checked_at, payload_sha, causal_id)
-                   unique key = (source, object_key, state)
+                   // unique key = (source, object_key, state)
 ```
 
 ⚠ **`first_seen_at` is written by us**, `payload_sha` is only an audit trail —— see §9.
@@ -118,10 +118,10 @@ in-house already has the **perfect template for a level trigger = `reapExpiredRu
 ## 6. A rule has only four cells
 
 ```
-① state transition   object_key's state changes from A to B (or enters B and stays for N minutes)
-② action       inject a sentence / start a run / write to the file / send a notification only / record an entry only
-③ anchor       lands on which cwd / which session / which subject
-④ budget       per-rule daily cap + single-run maxRounds + global concurrency gate
+①  // state transition   object_key's state changes from A to B (or enters B and stays for N minutes)
+②  // action       inject a sentence / start a run / write to the file / send a notification only / record an entry only
+③  // anchor       lands on which cwd / which session / which subject
+④  // budget       per-rule daily cap + single-run maxRounds + global concurrency gate
 ```
 
 **There is no fifth cell. No expressions, no conditional branches, no loops, no visual editor.**

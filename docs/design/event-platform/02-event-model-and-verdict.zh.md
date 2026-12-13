@@ -92,10 +92,10 @@ portalloc.js:381         新鲜度窗在【读侧】过滤（「窗口内的行�
 影子表的形状（示意，不是 DDL）：
 
 ```
-external_sources   凭据引用 + 游标 + 拉取间隔
+external_sources   // 凭据引用 + 游标 + 拉取间隔
 external_facts     (source, object_key, state, first_seen_at, last_seen_at,
                     state_checked_at, payload_sha, causal_id)
-                   唯一键 = (source, object_key, state)
+                   // 唯一键 = (source, object_key, state)
 ```
 
 ⚠ **`first_seen_at` 由我们写**，`payload_sha` 只当审计留痕——见 §9。
@@ -118,10 +118,10 @@ external_facts     (source, object_key, state, first_seen_at, last_seen_at,
 ## 6. 规则只有四格
 
 ```
-① 状态迁移   object_key 的 state 从 A 变成 B（或进入 B 且持续 N 分钟）
-② 动作       注入一句话 / 起一个 run / 写档案 / 只发通知 / 只记一笔
-③ 锚         落在哪个 cwd / 哪个会话 / 哪个 subject
-④ 预算       per-rule 日限额 + 单 run maxRounds + 全局并发闸
+①  // 状态迁移   object_key 的 state 从 A 变成 B（或进入 B 且持续 N 分钟）
+②  // 动作       注入一句话 / 起一个 run / 写档案 / 只发通知 / 只记一笔
+③  // 锚         落在哪个 cwd / 哪个会话 / 哪个 subject
+④  // 预算       per-rule 日限额 + 单 run maxRounds + 全局并发闸
 ```
 
 **没有第五格。没有表达式，没有条件分支，没有循环，没有可视化编辑器。**
