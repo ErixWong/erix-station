@@ -3000,27 +3000,27 @@ Zero new codes in the error mapping (§8.20): quota validation reuses `LlmError(
 
 > **User-side projection from the same source (#808)**: an ordinary FDE reads **their own** quota/usage through `GET /api/me/llm-quota` (§2.14) and `GET /api/me/llm-usage?days=30` (§2.15) — **the very same `projectQuota` projection and the very same `getFdeBudgetUsage` daily aggregate**, except that the person is taken from `session.user.fde_name` and there is no parameter surface. The admin side of this section can read **any** `:fde` (admin-only), while the user side can only read itself; the two agree verbatim on field shapes and on the `spend_scope`/`null` terms.
 
-#### 4.10-1 FDE 的 LLM 绑定读写：`GET|PUT /api/admin/fdes/:fde/llm`（#777 A4 补登记）
+#### 4.10-1 Reading and writing an FDE's LLM binding: `GET|PUT /api/admin/fdes/:fde/llm` (#777 A4 back-registration)
 
-本节两条与 §4.10 的 `budget` / `usage` 是**不同的东西**：那两条读的是「花多少钱」，本两条读写的是
-「这个 FDE 用哪个供应商、哪三个模型位」。入口同 §4.10：`requireAdmin` + `validateFdeName`（非法语法 ⇒ `400`
-`validation_failed`，`details.field='fde_name'`）；实现 `http.js:2647-2680` + `llm.js:901-926`、`:1323-1329`、`:1734-1953`。
+The two endpoints of this subsection are **a different thing** from §4.10's `budget` / `usage`: those two read "how much money was spent", while these two read and write
+"which provider this FDE uses and which three model slots". The entry is the same as §4.10: `requireAdmin` + `validateFdeName` (illegal syntax ⇒ `400`
+`validation_failed`, `details.field='fde_name'`); the implementation is `http.js:2647-2680` + `llm.js:901-926`, `:1323-1329`, `:1734-1953`.
 
-| 方法 + 路径 | 请求 | 成功响应 | 错误 |
+| Method + path | Request | Success response | Errors |
 |---|---|---|---|
-| `GET /api/admin/fdes/:fde/llm` | —（无参数）| `200 { config, active_run }`。**无绑定也 `200`**且 `config:null`。`config` 十二键：`provider_id`、`provider_name`（= `provider_id` 的**别名**，同一个值）、`gateway`、`gateway_user_id`、`key_id`、`key_alias`、`api_key`（**已掩码**：`sk-...` + 后 4 位，`maskKey`）、`budget_usd`、`budget_period`、`main`/`embedding`/`vision`（模型位：`{model_id, name, type}` 或 `null`）。`active_run` = 该 FDE 有 `queued`/`running`/`cancelling` 的 run | `404 not_found`（**表里没有该 `fde_name` 的 active 用户**，`llm.js:1325`；注意它**不是**「没有绑定」——没绑定是 `200`）；`502 llm_gateway_error`（绑定行存在但数据面模型名丢了 ⇒ `slot()` 当场抛，`llm.js:892-897`）|
-| `PUT /api/admin/fdes/:fde/llm` | 走 §1.5 的 `Content-Type` 闸；体 `{ provider_id, main_model_id, embedding_model_id?, vision_model_id?, api_key?, force? }` | `200 { config }`——⚠ 这里的 `config` **只有九键**（`provider_id`、`provider_name`、`gateway`、`key_id`、`key_alias`、`api_key`（掩码）、`main`、`embedding`、`vision`），**不带 `gateway_user_id` / `budget_usd` / `budget_period`** ⇒ **GET 与 PUT 的 `config` 不同形**，前端改完要重拉 GET，不得拿 PUT 的响应去覆盖列表行 | `400 validation_failed`（`details.field='provider_id'` / `'main_model_id'` 缺失；**`details.field='api_key'`**：只要 `api_key` 不是 `undefined`/`null`/`""` 就被拒——上游密钥必须住在 LiteLLM credential 里，**不得按 FDE 提交**）；`404 not_found`（用户不存在或非 active）；`409 active_run_conflict`（当前绑定 active、本次不是同绑定、没带 `force=true`，且该 FDE 有活跃 run）；`llm_gateway_error`（**状态码原样透传**，模型选择要读网关目录）|
+| `GET /api/admin/fdes/:fde/llm` | — (no parameters) | `200 { config, active_run }`. **A missing binding still returns `200`** with `config:null`. `config` has twelve keys: `provider_id`, `provider_name` (an **alias** of `provider_id`, the same value), `gateway`, `gateway_user_id`, `key_id`, `key_alias`, `api_key` (**masked**: `sk-...` + the last 4 characters, `maskKey`), `budget_usd`, `budget_period`, `main`/`embedding`/`vision` (model slots: `{model_id, name, type}` or `null`). `active_run` = a run of that FDE that is `queued`/`running`/`cancelling` | `404 not_found` (**the table has no active user with that `fde_name`**, `llm.js:1325`; note this is **not** "there is no binding" — no binding is a `200`); `502 llm_gateway_error` (the binding row exists but the data-plane model name is lost ⇒ `slot()` throws on the spot, `llm.js:892-897`) |
+| `PUT /api/admin/fdes/:fde/llm` | goes through §1.5's `Content-Type` gate; body `{ provider_id, main_model_id, embedding_model_id?, vision_model_id?, api_key?, force? }` | `200 { config }` — ⚠ the `config` here has **only nine keys** (`provider_id`, `provider_name`, `gateway`, `key_id`, `key_alias`, `api_key` masked, `main`, `embedding`, `vision`) and carries **no** `gateway_user_id` / `budget_usd` / `budget_period` ⇒ **the `config` of GET and of PUT are not same-shaped**, so after a change the front end must re-fetch GET and must not overwrite the list row with PUT's response | `400 validation_failed` (`details.field='provider_id'` / `'main_model_id'` missing; **`details.field='api_key'`**: `api_key` is rejected whenever it is not `undefined`/`null`/`""` — the upstream key has to live in the LiteLLM credential and **must not be submitted per FDE**); `404 not_found` (the user does not exist or is not active); `409 active_run_conflict` (the current binding is active, this is not the same binding, `force=true` was not sent, and the FDE has an active run); `llm_gateway_error` (**the status code is passed through as-is**, model selection reads the gateway's catalog) |
 
-- **幂等与「改白名单不重铸 key」**：PUT 先比「同绑定」（`provider_id` + 三个模型位的 id **与**数据面名全等，且现绑定
-  active）——同绑定 ⇒ **短路**：零网关写、零审计、零重铸，直接回掩码后的 config（重复点保存不会把 key 换掉）。
-  不同绑定但现有 key 可用 ⇒ 走 **`/key/update` 只改白名单**（`generation` 不 +1、`rotated_at` 不动，
-  `llm.js:1826-1848`）；只有「无可用 key / key 在网关已丢」才**重铸**（`generation + 1` + `rotated_at`）。
-  重铸时旧 key 会在提交后被 `deleteKey` 掉。**额度不自己换算**：重存已有 key 时把 DB 里的额度一并下发
-  （无额度 ⇒ 显式 `max_budget:null, budget_duration:null`）——这是 §4.10 不重算口径的另一半。
-- **副作用**：事务内 `pg_advisory_xact_lock('llm-binding:<fde_name>')` + `fde_llm_bindings` upsert +
-  `audit_log`（`llm.config_updated`，details 里带 `virtual_key_action ∈ allowlist_updated|rotated|created`）+
-  outbox 的 `llm_binding` 变更项（路由下发靠它）。**事务失败且已新铸 key ⇒ 先删新 key 再上抛**（不留孤儿）。
-- **响应永不出现完整 `api_key`**（虚拟 key 明文只在生成那一步存在过，出接口就过 `maskKey`）。
+- **Idempotency and "changing the allowlist does not reissue the key"**: PUT first compares "same binding" (`provider_id` + the ids of the three model slots **and** the data-plane names all equal, and the current
+  binding is active) — same binding ⇒ **short-circuit**: zero gateway writes, zero audit, zero reissue, and it returns the masked config directly (clicking save twice does not swap the key out).
+  A different binding but the existing key still usable ⇒ it takes **`/key/update`, which changes only the allowlist** (`generation` is not bumped, `rotated_at` stays put,
+  `llm.js:1826-1848`); only "no usable key / the key is already gone from the gateway" causes a **reissue** (`generation + 1` + `rotated_at`).
+  On a reissue the old key is `deleteKey`'d after the commit. **The quota is never converted by itself**: re-saving an existing key ships the quota stored in the DB along with it
+  (no quota ⇒ an explicit `max_budget:null, budget_duration:null`) — that is the other half of §4.10's no-recompute rule.
+- **Side effects**: inside the transaction, `pg_advisory_xact_lock('llm-binding:<fde_name>')` + a `fde_llm_bindings` upsert +
+  `audit_log` (`llm.config_updated`, whose details carry `virtual_key_action ∈ allowlist_updated|rotated|created`) +
+  an `llm_binding` change item in the outbox (route delivery depends on it). **If the transaction fails and a key was already freshly minted ⇒ the new key is deleted first, then the error is rethrown** (no orphan left behind).
+- **A full `api_key` never appears in a response** (the virtual key plaintext exists only during the one step that mints it; once it leaves the interface it has gone through `maskKey`).
 
 ### 4.11 文件预览五通道（issue #366 / #795）
 
