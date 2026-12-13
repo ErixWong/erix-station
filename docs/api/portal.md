@@ -4522,9 +4522,9 @@ being `NULL`) must always generate one" the pair turns ambiguous ⇒ `0` is judg
 this registry's `defaultValue`, `sessionAutoTitleMinNew` in `config.js` (`intEnv` falls back to 3),
 and `AUTO_TITLE_DEFAULT_MIN_NEW` in `session-title.js`.
 
-#### `GET /api/admin/runtime-settings`（管理员）
+#### `GET /api/admin/runtime-settings` (admin)
 
-响应 `200`：
+Response `200`:
 
 ```json
 { "items": [
@@ -4533,30 +4533,30 @@ and `AUTO_TITLE_DEFAULT_MIN_NEW` in `session-title.js`.
     "updatedAt": "2026-11-19T02:11:04.000Z", "updatedBy": "…" } ] }
 ```
 
-- `source` 三档，**如实标注这一档从哪来**：`db`（库里那行）/ `env`（环境变量）/ `default`（内置默认）。
-  页面必须显示它——只显示值的话，运维不知道「我改的这个数到底听不听」。
-- ⚠ **env 那一档也要过写侧那套闸**（`parse`/`validate`，与 DB 值调用的是同一个函数；#701 返修）：
-  `session.ttl_seconds` 的 env 值必须是**整数且落在 `60..2592000`**，`workspace.retention_days` 的
-  必须是**整数且落在 `0..3650`**，`session.auto_title_min_new` 的必须是**整数且落在 `1..100`**。
+- `source` has three tiers and **states truthfully where this tier came from**: `db` (the row in the DB) / `env` (an environment variable) / `default` (the built-in default).
+  The page must show it —— showing only the value leaves operators not knowing "whether the number I changed is the one being obeyed".
+- ⚠ **The env tier must also pass the write side's gate** (the very same `parse`/`validate` functions a DB value goes through; #701 rework):
+  the env value of `session.ttl_seconds` must be **an integer inside `60..2592000`**, that of `workspace.retention_days`
+  must be **an integer inside `0..3650`**, and that of `session.auto_title_min_new` must be **an integer inside `1..100`**.
   `30` / `2592001` / `60.5` / `abc` / `1e3` / `4000` / `1e2` / `101`
-  这一类过不了闸的值 ⇒ **视为「env 没给」**⇒ 回落内置默认、`source` 如实报 `default`（不是 `env`），
-  并留一条**点名 key + env 名 + 坏值 + 被拒理由**的 warn；读侧仍不抛。
-  为什么：`loadConfig` 的通用 `intEnv` 走 `Number()` 语义（上面那四个收了三个），只靠它就会出现
-  「DB 写同样的值被 400 拒、env 写却静默生效」的两套真相；闸落在 registry 驱动的这一层
-  （启动覆盖层 / 热读 / 本节这个 GET 共用同一个裁决器），通用 `intEnv` 不改（它服务别的旋钮）。
-- **表不存在 / 读失败也回 `200`**（回落 env/默认，或回落**启动时的 DB 快照** —— 就是下一条那两档
-  `reason`；`source` 一律如实）。理由与 §4.15 同口径：运维故障不该把管理台锁死；写侧才是严格闸。
-- ⚠ **启动快照那一档的 `reason` 要分两档（#709 MED① + #709b LOW①）**：启动时从 DB 覆盖进来的
-  那一格（config 上带 `<path>Source='db'`）在读不到行时手里那个数仍是**启动时的 DB 快照**
-  ⇒ `source` 如实报 `db`，而 `reason` 按「为什么读不到」分叉（故障与没配不许共用一个理由）：
-  · `db_read_failed_using_boot_snapshot` —— 查询抛错 / 超时 / 没有 pool（故障族）= **真读不到**
-    ⇒ 运维该去看 DB（warn：「读不到 DB 行（read_failed…）⇒ 暂用启动时的 DB 快照」）；
-  · `no_row_using_boot_snapshot` —— **查询成功、只是表里没有这一行**（正常：还没人配过）
-    = **不是读失败** ⇒ 运维要去管理台改值而不是查连接（warn 单独一条，点名「查询成功、但表里
-    没有这一行」，不许顶着故障那条文案）。
-  其余情形的 `reason` 逐字不变（`no_row` / `read_failed` / `read_timeout` / 行在但值不可用）；
-  两档都是 `200`、都不抛。判据 `portal/test/runtime-settings.test.js`
-  「#709 MED① DB 读失败…」与「#709b LOW① 查询成功 + 无那一行」两格。
+  values of that kind that cannot pass the gate ⇒ **treated as "env gave nothing"** ⇒ fall back to the built-in default and `source` truthfully reports `default` (not `env`),
+  plus a warn **naming the key + the env name + the bad value + the rejection reason**; the read side still never throws.
+  Why: the generic `intEnv` in `loadConfig` follows `Number()` semantics (of the four values above it accepts three), and relying on it alone would produce
+  two truths, "the same value gets rejected with 400 when written to the DB but silently takes effect when written to env"; the gate sits in the registry-driven layer
+  (the start-up override layer / the hot read / this very GET share one arbiter), and the generic `intEnv` is not changed (it serves other knobs).
+- **A missing table / a failed read also returns `200`** (falling back to env/default, or falling back to the **DB snapshot taken at start-up** —— the two
+`reason` tiers of the next bullet); `source` is truthful in every case. The reasoning follows §4.15's wording: an operational failure must not lock the admin console; only the write side is a strict gate.
+- ⚠ **The `reason` of the boot-snapshot tier must fork into two (#709 MED① + #709b LOW①)**: a cell that was overridden from the DB at start-up
+  (carries `<path>Source='db'` on the config) still holds the **DB snapshot from start-up** as the number in hand when the row cannot be read
+  ⇒ `source` truthfully reports `db`, while `reason` forks on "why it could not be read" (a fault and an unconfigured state must not share one reason):
+  · `db_read_failed_using_boot_snapshot` —— the query throws / times out / there is no pool (the fault family) = **genuinely unreadable**
+    ⇒ operators should go look at the DB (the warn in `portal/src/runtime-settings.js:2820` reads `⇒ 暂用启动时的 DB 快照` = "using the start-up DB snapshot for now", and names the failed read);
+  · `no_row_using_boot_snapshot` —— **the query succeeded, the table simply has no such row** (normal: nobody has configured it yet)
+    = **not a read failure** ⇒ operators should change the value in the admin console instead of checking the connection (a separate warn at `portal/src/runtime-settings.js:2823` naming `DB 查询成功、但表里
+没有这一行` = "the query succeeded, but the table has no such row", and it must not reuse the fault branch's text).
+  the `reason` values of all other cases stay verbatim (`no_row` / `read_failed` / `read_timeout` / the row exists but its value is unusable);
+  both tiers return `200` and neither throws. Gates: `portal/test/runtime-settings.test.js`
+  the two cases `#709 MED① DB 读失败⇒热读用启动时 DB 快照且 source 如实报 db + 点名 boot snapshot` (`portal/test/runtime-settings.test.js:2868`) and `#709b LOW① 查询成功 + 无那一行 ⇒ reason 不是读失败（no_row_using_boot_snapshot）` (`:2927`).
 - `applyMode` 两档：`hot` = **下一次读就生效**（不需要重启）；`restart` = 需重启 `station-portal` 才生效。
   这一档是**声明**，不是承诺——页面照它显示，别自己猜。
 - `hint`（**可选键**）：给管理员看的一行提示，registry 那一格登记了才带；**没登记就不有这个键**
