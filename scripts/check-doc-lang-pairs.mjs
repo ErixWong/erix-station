@@ -30,6 +30,7 @@ const PAIR_WHITELIST = [
   'docs/ops/ci-release.md',
   'docs/ops/ledger-brick-inspection.md',
   'docs/ops/db-idle-load.md',
+  'docs/ops/system-metrics.md',
   'docs/env.md',
   'docs/data/model.md',
   'docs/design/runner-integration.md',
