@@ -295,3 +295,31 @@ PATH=~/.local/node24/bin:$PATH npm test     # 若测试用到 await using（Node
 >    几秒后 `failed`，`error` 是一条光秃秃的上游 `404 page not found` —— **那不是网关坏了**，
 >    而是这个账号没有绑定。两种探法：查库
 >    `SELECT state, main_model_name FROM fde_llm_bindings WHERE fde_id = <该账号的 id>`（只有 `state='active'` 才算数
+>    且 `api_key` 非空），或者看 FDE 心跳响应里的 `models` 是不是 `null`。**不查库也能判**：
+>    run 终态的 `termination.detail === 'no_llm_binding'`，或执行层日志里那条 `no_llm_binding:` warn（两者是同一个字面串）。
+> 9. 开箱状态可能是 `fde_onboarding` 卡在 `provision: failed`，而 `llm-binding` 仍是 `pending`（常见的 provision
+>    起因 = gitea 侧不可达）。dev 的修法（**不是契约**）：手工把失败的
+>    `provision` / `materialize` 步骤在 `fde_onboarding.steps` 里标成 `done`，且**只**重跑 `llm-binding` —— `retryOnboarding`
+>    在 `portal/src/onboarding.js` 里只重置**第一个**失败步骤；不先手工标，它就会再撞同一步。
+> 10. **重装依赖不会清掉「嵌套安装」，而嵌套的那份会被优先解析**（[measured] 261129）：`runner/node_modules/erix-agent`
+>     留着引擎升级**之前**的旧版本，`runner/test/` 下的用例会把引擎解析到那个旧版 ⇒ 根 `npm test` 里 5 条断言判红，
+>     而在自带干净 `node_modules` 的 worktree 里同一批全绿 —— **这个红不是代码回归**。跑基线前先探测：
+>     `find . -maxdepth 3 -type d -name node_modules -not -path "./node_modules/*"`；除 `portal/frontend/node_modules` 外不该有别的，
+>     有就先把它挪走再重跑（根 `npm ci` 只重装根 `node_modules`，不清嵌套安装）。
+
+### 1.4 当前验收清单（P1 / P2 / P3）
+
+> 分期 = spec §15 + deploy §7（P1 范围声明）。P1 里已被常驻测试目录（§1.2 / §2.2 / §3）承担的项目，下面折成指针（`see §x`）并**在此不复述**；只把仍未关闭的项目留成可执行动作。P2 / P3 是尚未交付的阶段，保留为可执行的验收行。命令字面只列验收动作；契约细节引对应的 §3 小节，**不在此重新定义**。
+
+**P1（登录 → 建项目 → 对话 → 工具卡片 → 停止；单 FDE；无 preview/LLM/SSO/approval）**
+
+已折叠 —— P1 验收由常驻目录承担，按指针走：
+
+- P1-1 语法 + 单元测试 → 见 §1.2.1 / §1.2.2
+- P1-2 schema.sql 在空库上可执行 → 见 §2.2.2
+- P1-3 临时栈集成 + 清理 → 见 §2.2
+- P1-4 internal-token 拒绝路径 → 见 §3.2（C 组）
+- P1-5 幂等 / 崩溃核心（R4/R7/R10/R11；**R6 随 #640 退役**）→ 见 §3.4
+- P1-6 网络隔离（本地可跑；N4 移到 P2）→ 见 §3.1（N1–N3/N6）
+- P1-7 真机主链路 → 见 §3.7.1
+- P1-8 contract-tests 集成 → 见 §3.6.3
