@@ -343,25 +343,25 @@ What `bucket` means: the bucket / date bucket of a state-style event; on M9 it i
 
 ---
 
-## 8. 一个必须先定的分叉：模板是代码还是数据
+## 8. A fork that must be settled first: is a template code or data
 
-这是本节唯一需要决策者拍的东西，两种都自洽，但代价完全不同。
+This is the only thing in this section that needs a ruling from the decision-maker; both variants are self-consistent, but their costs are completely different.
 
-| | **A. 模板类型 = 代码常量**（本文默认） | **B. 模板 = 管理台可编辑数据** |
+| | **A. template kinds = code constants** (this document's default) | **B. templates = data editable in the admin console** |
 |---|---|---|
-| 管理员能做 | 选 kind + 填参数 + 起名 | 从零定义锚/状态/动作/判据 |
-| 判据能不能被测试 | ✅ 变异测试、review、diff | ❌ 数据不能被测试 |
-| 会不会腐烂 | 不会（跟着代码过 CI） | 会（#331 那一族） |
-| 灵活性 | 四种骨架 × 参数 | 无限 |
-| 风险 | 想做的事骨架里没有 ⇒ 要发版 | 管理员造出一个没人能审计的东西 |
+| What the admin can do | pick a kind + fill parameters + name it | define anchor / state / action / criterion from scratch |
+| Can the criterion be tested | ✅ mutation testing, review, diff | ❌ data cannot be tested |
+| Will it rot | no, it passes CI together with the code | yes, the #331 family |
+| Flexibility | four skeletons × parameters | unlimited |
+| Risk | the thing you want is not in any skeleton ⇒ you have to ship a release | the admin produces something nobody can audit |
 
-**我的建议是 A**，理由不是保守：`run-review` 的判据（三条机械可查）和 `run-recover` 的分诊表
-都是**已经踩过坑的结论**（[11](06-execution-and-recovery.md)），把它们变成可编辑数据
-等于把踩坑记录变成可覆盖的配置。
+**My recommendation is A**, and the reason is not conservatism: the `run-review` criteria (three mechanically checkable ones) and the `run-recover` triage table
+are both **conclusions bought by actually falling into the hole** ([11](06-execution-and-recovery.md)); turning them into editable data
+means turning the record of those stumbles into configuration that can be overwritten.
 
-⚠ 但 A 有一个真实代价：**管理员想要的骨架如果不存在，只能等发版**。
-缓解办法：kind 的注册表写成一个数组，加一种 kind 是加一个文件 + 一条用例，
-发版成本是「一个 PR」，不是「一次架构变更」。
+⚠ But A has one real cost: **if the skeleton an admin wants does not exist, all they can do is wait for a release**.
+Mitigation: keep the kind registry as an array, so adding a kind means one file + one test case,
+the release cost is "one PR", not "an architecture change".
 
 ---
 
