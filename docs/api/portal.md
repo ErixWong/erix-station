@@ -4884,50 +4884,50 @@ and reading and writing the data is in `portal/src/macros.js` and `portal/src/no
 - **Not covered**: `templateId` is only checked as "non-empty string"; there is **no UUID shape validation** and the string goes straight into the uuid column. Whether a non-UUID string actually lands at `500 internal`
   or at `404 not_found` was **not [measured]** in this ticket, so nothing is hard-coded.
 
-#### 4.24.4 取消订阅：`/api/macro-assignments/:id`
+#### 4.24.4 Unsubscribe: `/api/macro-assignments/:id`
 
-- **谁能调**：本人（`userId` 与订阅行不符就当作不存在）。`:id` 是订阅行 id；路径参数只经 `decodeUuid`
-  = `decodeURIComponent` + 转小写（UUID 大小写等价，故大写也认）。
-- **请求形状**：无 body，**且不读 JSON 体**（这条不经过 §1.5 那道 `Content-Type` 闸）。
-- **响应键名（逐字，两个分支形状不同）**：
-  - 该订阅**有**执行账（`macro_runs` 里有条目）⇒ `{ "mode": "disabled", "macroRuns": <条数>, "assignment": { …十一个键… } }`；
-  - 该订阅**没有**执行账 ⇒ `{ "mode": "deleted", "macroRuns": 0 }` —— **没有 `assignment` 键**。
-  历史不被「不想再跑了」顺手抹掉，所以有账时只停用不删行。
-- **错误码**：`404 not_found`（`details.assignmentId`；非属主与不存在同一个码）；`401 unauthorized`。
-  ⚠ 但「随便一个串都会走到 404」**不成立**：`:id` 只经 `decodeUuid` = `decodeURIComponent` + 转小写，**不校验形状**
-  （`http.js:1169-1171`），三条不同的落点：
-  ① **形状是合法 UUID**、但不存在或不是你的 ⇒ 同一个 `404 not_found`；
-  ② 形状**不是**合法 UUID 的串（如 `not-a-uuid`）原样进 SQL 与 `uuid` 列比较（`macros.js:625`）⇒ PG 报
-  `22P02 invalid_text_representation`（`invalid input syntax for type uuid`，本单在 PG 16 上对 `macro_assignments.id`
-  直查实测）⇒ 它不是任何已映射的错误类 ⇒ 顶层落 **`500 internal`**（`http.js:1155`），**不是 404**
-  （PG 侧的 `22P02` 已实测；「落到 HTTP 500」按 `http.js:1155` 现读推断，端到端未实测）；
-  ③ 路径里带**无效百分号转义**（如 `%zz`）⇒ `decodeURIComponent` 自己抛 `URIError`（本单用 node 实测），而 `URIError`
-  不在顶层任何映射分支里 ⇒ 同样落 **`500 internal`**（HTTP 端到端未实测）。
-- **幂等**：分分支——停用支重复调用仍 `200` 且 `mode: "disabled"`；物理删支第二次拿到 `404`（行已经没了）。
-- **副作用**：事务内 `SELECT … FOR UPDATE`，然后 `UPDATE … enabled = false` **或** `DELETE`。整笔在一个事务里（失败回滚）。
+- **Who may call**: the owner (a `userId` that does not match the subscription row is treated as nonexistent). `:id` is the subscription row's id; the path parameter only goes through `decodeUuid`
+  = `decodeURIComponent` + lowercasing (a UUID is case-equivalent, so uppercase is accepted too).
+- **Request shape**: no body, **and the JSON body is not read** (this one does not pass through §1.5's `Content-Type` gate).
+- **Response key names (verbatim, the two branches have different shapes)**:
+  - the subscription **has** an execution ledger (there are entries in `macro_runs`) ⇒ `{ "mode": "disabled", "macroRuns": <count>, "assignment": { …eleven keys… } }`;
+  - the subscription has **no** execution ledger ⇒ `{ "mode": "deleted", "macroRuns": 0 }` —— **there is no `assignment` key**.
+  History is not wiped as a side effect of "I do not want it to run any more", so when there is a ledger the row is only disabled, never deleted.
+- **Error codes**: `404 not_found` (`details.assignmentId`; a non-owner and a nonexistent row get the same code); `401 unauthorized`.
+  ⚠ but "any old string ends up at 404" **does not hold**: `:id` only goes through `decodeUuid` = `decodeURIComponent` + lowercasing, its **shape is not validated**
+  (`http.js:1169-1171`), with three different landing points:
+  ① the **shape is a valid UUID** but the row does not exist or is not yours ⇒ the same `404 not_found`;
+  ② a string whose shape is **not** a valid UUID (e.g. `not-a-uuid`) goes into SQL unchanged and is compared against the `uuid` column (`macros.js:625`) ⇒ PG reports
+  `22P02 invalid_text_representation` (`invalid input syntax for type uuid`; this ticket [measured] it with a direct query on PG 16 against `macro_assignments.id`
+  direct query) ⇒ it is not any mapped error class ⇒ the top level lands at **`500 internal`** (`http.js:1155`), **not 404**
+  (the PG-side `22P02` is [measured]; "lands at HTTP 500" is inferred from reading `http.js:1155`, the end-to-end path is not [measured]);
+  ③ the path contains an **invalid percent escape** (e.g. `%zz`) ⇒ `decodeURIComponent` itself throws a `URIError` (this ticket [measured] it with node), and `URIError`
+  is in none of the top-level mapping branches ⇒ it likewise lands at **`500 internal`** (the HTTP end-to-end path is not [measured]).
+- **Idempotent**: branch by branch —— on the disable branch a repeated call still returns `200` with `mode: "disabled"`; on the physical-delete branch the second call gets a `404` (the row is already gone).
+- **Side effects**: `SELECT … FOR UPDATE` inside a transaction, then `UPDATE … enabled = false` **or** `DELETE`. The whole thing sits in one transaction (rolled back on failure).
 
-#### 4.24.5 通知列表：`/api/notifications`
+#### 4.24.5 Notification list: `/api/notifications`
 
-- **请求形状（query，三个都可选）**：
-  - `unreadOnly` —— 只有字符串 `true` 或 `1` 算真，**其余一律假**（含 `TRUE` / `yes`）；真时只扫未读。
-  - `limit` —— 非有限数或 `< 1` ⇒ 缺省 `50`；`> 100` 向下取整并截到 `100`。
-  - `cursor` —— 上一次响应里的 `nextCursor` 原样回传。
-- **响应键名（逐字）**：`{ "items": [ … ], "nextCursor": "<opaque>" | null }`。每一项：
-  `id`、`severity`、`title`、`body`、`read_at`（未读为 `null`）、`created_at`；
-  **可选出现**的 `title_key` / `title_params`（§4.23：**没有值时连键都不出现**，不给 `null` 壳）。
-  `severity` 取值 `info` / `error`（写侧由「收件人 × 成败」推导，不由动作类型推导）。
-- **排序 / 分页**：`ORDER BY created_at DESC, id DESC` 的 keyset（行值比较 `(created_at, id) < (…)`），
-  游标是 `base64url(JSON({t, i}))`；到底 ⇒ `nextCursor` 为 `null`。实现内部多取一行判「还有没有」，那一行不外泄。
-- **错误码**：`401 unauthorized`；游标非法 ⇒ `400 validation_failed`，但 **`details.field` 有两个值**（本单直接调
-  `decodeNotificationCursor` 跑了七种输入，逐个实测）：
-  - `details.field = 'cursor'` —— `cursor` 解不出 JSON（`notifications.js:65-68`）、或 `i` 缺席 / 非字符串、或 `t` **缺席 / 是 `null`**
-    （`toInstant` 对 `null`/`undefined` 返回 `null` 而不抛，`macros.js:193` ⇒ 落回 `notifications.js:70-72`）；
-  - `details.field = 'cursor.t'` —— `t` **给了却不是合法时刻**（如 `"nonsense"`）⇒ `toInstant('cursor.t', …)` 当场抛
-    （`macros.js:192-197`），另带 `details.received`（原值）。
-  按 `details.field` 分支的调用方要准备这两个值；未分类异常 ⇒ `500 internal`（§1.2，`http.js:1155`）。
-- **副作用**：零（一条 `SELECT`）。
-- **注册顺序（影响可用性，不是契约）**：`/api/notifications/unread-count` 排在 `…/:id/read` 之前注册
-  （`http.js` 里那条注释写明了同名空间的静态段要先注册）。
+- **Request shape (query, all three optional)**:
+  - `unreadOnly` —— only the strings `true` or `1` count as true, **everything else is false** (`TRUE` / `yes` included); when true, only unread rows are scanned.
+  - `limit` —— not a finite number or `< 1` ⇒ default `50`; `> 100` is floored and then clamped to `100`.
+  - `cursor` —— the `nextCursor` of the previous response, passed back verbatim.
+- **Response key names (verbatim)**: `{ "items": [ … ], "nextCursor": "<opaque>" | null }`. Each item:
+  `id`, `severity`, `title`, `body`, `read_at` (`null` while unread), `created_at`;
+  `title_key` / `title_params`, which **may appear** (§4.23: **with no value the key itself does not appear**, no `null` shell is handed out).
+  `severity` takes the values `info` / `error` (the write side derives it from "recipient × success-or-failure", not from the action type).
+- **Sorting / pagination**: a keyset over `ORDER BY created_at DESC, id DESC` (row-value comparison `(created_at, id) < (…)`),
+  the cursor is `base64url(JSON({t, i}))`; at the end ⇒ `nextCursor` is `null`. The implementation internally fetches one extra row to decide "is there any more", and that row is not leaked.
+- **Error codes**: `401 unauthorized`; an invalid cursor ⇒ `400 validation_failed`, but **`details.field` has two values** (this ticket called
+  `decodeNotificationCursor` directly with seven kinds of input, each one [measured]):
+  - `details.field = 'cursor'` —— the `cursor` yields no JSON (`notifications.js:65-68`), or `i` is absent / not a string, or `t` is **absent / is `null`**
+    (`toInstant` returns `null` for `null`/`undefined` instead of throwing, `macros.js:193` ⇒ it falls back to `notifications.js:70-72`);
+  - `details.field = 'cursor.t'` —— `t` **was given but is not a valid moment** (e.g. `"nonsense"`) ⇒ `toInstant('cursor.t', …)` throws on the spot
+    (`macros.js:192-197`), and it additionally carries `details.received` (the raw value).
+  A caller that branches on `details.field` has to be prepared for both values; an unclassified exception ⇒ `500 internal` (§1.2, `http.js:1155`).
+- **Side effects**: zero (one `SELECT`).
+- **Registration order (affects availability, is not a contract)**: `/api/notifications/unread-count` is registered before `…/:id/read`
+  (the comment in `http.js` spells out that the static segment of the same namespace has to be registered first).
 
 #### 4.24.6 未读数：`/api/notifications/unread-count`
 
