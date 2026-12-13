@@ -387,52 +387,52 @@ docker exec $DB_NAME pg_isready -U station -d station_test -t 15
 
 Verdict: `pg_isready` returns `accepting connections` within 15s, otherwise the integration tests do not start.
 
-##### 真库用例的两个口径（`TEST_DATABASE_URL` 与夹具串行化）——跑全量前先看这两条
+##### The two calibers for real-DB cases (`TEST_DATABASE_URL` and fixture serialization) — read these two before running the full suite
 
-- **`TEST_DATABASE_URL` 是「真库用例」的总开关**：它指向一个**一次性** postgres:16（上面 §2.2.1 那台，
-  绝不指向真库 `station-db`）。**未设置 ⇒ 整个真库文件 `skip`，不是「假通过」**：入口文案由
-  `portal/test/pg-fixture.js` 的 `SKIP_WITHOUT_PG` 单点持有（「TEST_DATABASE_URL 未设置：真库用例需一次性
-  postgres:16（docs/testing.md §2.2.1），无 PG 时整体跳过」），**所有真库文件共用同一句话**，**不要再抄出第三种说法**。
-  （**本页不列真库文件清单**——它一直在长，写死必漂（261127 就漂过一次：这里曾写「两支」，现取已到十几个）。
-  要清单就现取：`grep -rl SKIP_WITHOUT_PG portal/test test`（结果里 `portal/test/pg-fixture.js` 是**定义处本身**，
-  不是用例文件）。另有**一支不走这个入口**：`portal/test/migrate-fresh-db.test.js` 比 `SKIP_WITHOUT_PG` 这个导出更早，
-  里面是**字面重复的一份同文案** ⇒ 上面那条 grep 抓不到它。
-  ⇒ **改那句 skip 文案必须同时改两处**：`pg-fixture.js` 的导出 + `migrate-fresh-db.test.js` 的字面量；
-  新增真库文件一律 `import { SKIP_WITHOUT_PG } from './pg-fixture.js'`，别再另起一句。）
-  ⇒ 看门禁报告时，**「N skipped」不是失败也不是绿**：要真验迁移/夹具链路，必须带 `TEST_DATABASE_URL` 跑一遍全量
-  （`npm test` 本身会自动包含它们；CI 无 PG 就是 skip）。**带 PG 跑全套不用手搓**：`scripts/real-db-legs.sh`。）
-- **夹具自己串行化，不要手工串行、也不要手工删锁**：`portal/test/pg-fixture.js` 用一把**跨进程文件锁**
-  （缺省 `os.tmpdir()` 下的 `station-test-bootstrap.lock`，即 `/tmp/station-test-bootstrap.lock`）盖住「**建库 → baseline/bootstrap/增量迁移 → 用例体 → 删库**」整段。
-  为什么要锁（现查，不是猜）：**每一个**真库文件（现三个，见上条）都在注入的实例上跑 `bootstrap.sql` 的**集群级**角色 DDL
-  （`ALTER ROLE … LOGIN/PASSWORD`、`CREATE ROLE`），写的是 `pg_authid` 的同一行 ⇒ 两条连接在两个**不同**的新库里
-  同时改 ⇒ `tuple concurrently updated`（XX000）；而 `migrate.js` 的 `pg_advisory_lock` **挡不住**它
-  （advisory lock 作用域带 database OID，两个持锁者在两个新库里 ⇒ 互看不见）⇒ 锁必须在**库外**。
-  Node 没有 `flock(2)` 绑定，故用 `open(…,'wx')` 原子创建 + **pid 活性探测 + mtime 兜底**做等价语义
-  （持有者崩了不会把后面的套件钉死）；**释放只认自己那个 token**（超时那条腿已放手时绝不删别人的锁）。
-  ⇒ 带 PG 跑全量 `npm test` **不需要**人工拆文件跑，也不要把锁当残留去 `rm`（`STATION_TEST_LOCK_TIMEOUT_MS`
-  缺省 900s，拿不到锁宁可红一条也不吊死整条 `npm test`）。
+- **`TEST_DATABASE_URL` is the master switch for "real-DB cases"**: it points at a **one-time** postgres:16 (the one from §2.2.1 above,
+  never at the real DB `station-db`). **Unset ⇒ the whole real-DB file `skip`s, and a skip is not a "fake pass"**: the entry text is
+  held at a single point by `SKIP_WITHOUT_PG` in `portal/test/pg-fixture.js` ("TEST_DATABASE_URL 未设置：真库用例需一次性
+  postgres:16（docs/testing.md §2.2.1），无 PG 时整体跳过"), **every real-DB file shares this exact sentence** — **do not introduce a third wording**.
+  (**This page does not list the real-DB files** — the list keeps growing, and hardcoding it always drifts (it drifted once on 261127: it once said "two" here, and grep now already finds over a dozen).
+  To get the list, fetch it live: `grep -rl SKIP_WITHOUT_PG portal/test test` (in the results, `portal/test/pg-fixture.js` is **the definition itself**,
+  not a case file). There is also **one leg that does not go through this entry**: `portal/test/migrate-fresh-db.test.js` predates the `SKIP_WITHOUT_PG` export,
+  and inside it is a **literally-duplicated copy of the same text** ⇒ the grep above does not catch it.
+  ⇒ **Changing that skip text requires changing both places at once**: the export in `pg-fixture.js` + the literal in `migrate-fresh-db.test.js`;
+  every new real-DB file always does `import { SKIP_WITHOUT_PG } from './pg-fixture.js'` — do not start a separate sentence.)
+  ⇒ When reading the gate report, **"N skipped" is neither a failure nor a green**: to actually verify the migration/fixture chain, you must run the full suite with `TEST_DATABASE_URL` set
+  (`npm test` itself already includes them automatically; CI without PG just skips). **You don't have to hand-roll a full PG run**: `scripts/real-db-legs.sh`.)
+- **The fixture serializes itself — do not serialize by hand, and do not delete the lock by hand**: `portal/test/pg-fixture.js` uses a **cross-process file lock**
+  (by default `station-test-bootstrap.lock` under `os.tmpdir()`, i.e. `/tmp/station-test-bootstrap.lock`) that covers the whole span of **create-DB → baseline/bootstrap/incremental migration → test body → drop-DB**.
+  Why a lock (checked, not guessed): **every** real-DB file (currently three, see the bullet above) runs `bootstrap.sql`'s **cluster-level** role DDL on the injected instance
+  (`ALTER ROLE … LOGIN/PASSWORD`, `CREATE ROLE`), writing the same row of `pg_authid` ⇒ two connections changing it at once in two **different** fresh databases
+  ⇒ `tuple concurrently updated` (XX000); and `migrate.js`'s `pg_advisory_lock` **cannot block** it
+  (an advisory lock's scope carries the database OID, and the two lock holders are in two fresh databases ⇒ invisible to each other) ⇒ the lock must live **outside the database**.
+  Node has no `flock(2)` binding, so an atomic `open(…,'wx')` creation + **pid liveness probe + mtime fallback** provide equivalent semantics
+  (a crashed holder won't wedge the rest of the suite); **release only accepts its own token** (never delete someone else's lock once the timeout leg has let go).
+  ⇒ Running the full `npm test` with PG **does not** require splitting files by hand, and don't `rm` the lock as leftover (`STATION_TEST_LOCK_TIMEOUT_MS`
+  defaults to 900s; if the lock can't be acquired it would rather mark one test red than hang the whole `npm test`).
 
-##### 一条命令跑全部真库腿：`scripts/real-db-legs.sh`（工具，不是闸）
+##### One command to run all real-DB legs: `scripts/real-db-legs.sh` (a tool, not a gate)
 
-上面那条总开关的另一面：**不设 `TEST_DATABASE_URL` 时这些文件整文件 skip，而 skip 既不红也不绿**
-⇒ 真库腿里的判据可以漂很久都没人看见（判据存在 ≠ 判据生效）。`scripts/real-db-legs.sh` 把
-「按本节起一台一次性 PG → **现取**真库文件清单 → 带着 `TEST_DATABASE_URL` 跑 → 删容器」
-收成一条随手能跑的命令，让「所有真库文件默认永远 skip」这件事至少有一条命令能当场翻篇：
+The other face of the master switch above: **when `TEST_DATABASE_URL` is unset these files skip entirely, and a skip is neither red nor green**
+⇒ the verdicts inside the real-DB legs can drift for a long time with no one seeing it (a verdict existing ≠ a verdict taking effect). `scripts/real-db-legs.sh` collapses
+"start a one-time PG per this section → **fetch the** real-DB file list live → run with `TEST_DATABASE_URL` → drop the container"
+into one command you can run on a whim, so that the situation of "all real-DB files always skip by default" has at least one command that flips the page on the spot:
 
 ```bash
-./scripts/real-db-legs.sh          # 起一次性 PG → 现取清单 → 跑 → 删容器；退出码原样传出
-./scripts/real-db-legs.sh --keep   # 跑完不删容器，打印容器名与连接串，方便反复调同一台
+./scripts/real-db-legs.sh          # start a one-time PG → fetch the list live → run → drop the container; exit code passed through verbatim
+./scripts/real-db-legs.sh --keep   # don't drop the container after running; print its name and connection string, handy for repeatedly driving the same instance
 ```
 
-- **清单是现取的**（`grep -rl SKIP_WITHOUT_PG portal/test test`），脚本里不写死文件名也不写死个数
-  （与本节口径一致）：新增真库文件只要接进 `SKIP_WITHOUT_PG` 这个入口，就自动被这条命令覆盖。
-- **判定只认退出码**（AGENTS.md §4）：末行 `real-db-legs: rc=<n> files=<n>` 里的 `rc` 是 `node --test`
-  的退出码原样；脚本另把 `# pass` / `# fail` / `# skipped` 三行原样透出来，那只是给人看的。
-  `skipped` 不为 0 = 这些文件其实没连上 PG，等于这条腿没跑。
-- **它不是门禁**：CI 里没有 PG ⇒ 这些文件在 CI 里**仍然 skip**，这条脚本不会替 CI 把它们变绿；
-  要不要给 CI 加 PG service，在 issue #873 里等拍。
-- 它按本节口径起的是**一次性**实例（绝不指向真库 `station-db`），宿主端口与镜像可用
-  `--port` / `--image` 覆盖（宿主端口占用实况属本机坐标 ⇒ 冷层，见 AGENTS.md §5）。
+- **The list is fetched live** (`grep -rl SKIP_WITHOUT_PG portal/test test`); the script hardcodes neither file names nor counts
+  (consistent with this section's caliber): any new real-DB file, as long as it hooks into the `SKIP_WITHOUT_PG` entry, is automatically covered by this command.
+- **The verdict trusts only the exit code** (AGENTS.md §4): the `rc` in the last line `real-db-legs: rc=<n> files=<n>` is `node --test`'s
+  exit code passed through verbatim; the script also surfaces the three lines `# pass` / `# fail` / `# skipped` verbatim, but those are only for humans to read.
+  `skipped` not being 0 = these files never actually connected to PG, which means this leg didn't run.
+- **It is not a gate**: CI has no PG ⇒ these files **still skip** in CI, and this script won't turn them green for CI;
+  whether to add a PG service to CI is awaiting a decision in issue #873.
+- What it starts per this section's caliber is a **one-time** instance (never pointed at the real DB `station-db`); the host port and image can be
+  overridden with `--port` / `--image` (the host-port usage is a local coordinate ⇒ cold tier, see AGENTS.md §5).
 
 #### 2.2.2 schema.sql 空库可执行性（D3 验收锚点，集成层）
 
