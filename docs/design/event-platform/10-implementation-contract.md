@@ -210,17 +210,17 @@ Derivation rule (**not derived from the action type, derived from the recipient 
 
 ---
 
-## 4. 归属补丁（审计指出的三处无人认领）
+## 4. The ownership patch (the three unclaimed items the audit pointed out)
 
-| # | 缺什么 | 归给谁 |
+| # | What is missing | Who it is assigned to |
 |---|---|---|
-| 1 | `notifications` 表建好后回补 W1 的软删判定 | **W3**（它建表，它负责接上那支 TODO + 补测试） |
-| 2 | `until` 到期的周期扫描 | **W2**（评估循环每轮扫 `until <= now()` ⇒ 停用 + 产一条意图） |
-| 3 | `until` 到期的通知投递 | **W3**（消费 W2 的到期意图） |
-| 4 | `chat_sessions.origin` 迁移 + 写入 | **W1 补迁移**（列）+ **W3 补写入**（建宏会话时写 `origin='macro:<name>'`） |
+| 1 | after the `notifications` table is built, backfill W1's soft-delete check | **W3** (it builds the table, so it owns hooking up that TODO + adding the test) |
+| 2 | the periodic sweep for `until` expiries | **W2** (the evaluation loop scans `until <= now()` every round ⇒ disable + emit one intent) |
+| 3 | the notification delivery for `until` expiries | **W3** (consumes W2's expiry intent) |
+| 4 | the `chat_sessions.origin` migration + the write | **W1 adds the migration** (the column) + **W3 adds the write** (writing `origin='macro:<name>'` when a macro session is created) |
 
-⚠ `origin` 的取值：`human`（默认）/ `macro:<template-name>`。
-侧栏「自动化」分组按 `origin LIKE 'macro:%'` 过滤（`07` §21.4）。
+⚠ The values of `origin`: `human` (default) / `macro:<template-name>`.
+The "automation" group in the sidebar filters with `origin LIKE 'macro:%'` (`07` §21.4).
 
 ---
 
