@@ -17,7 +17,7 @@ import { OBSERVATION_FRESHNESS_SECONDS } from './portalloc.js';
 // 写侧渲染闸要按「最长合法工位名」算标识行（评审 F2）：长度只有 `FDE_NAME_RE` 一份真相，
 // 它在 `projects.js`（与本文件无循环引用：那边只 import `previewpool.js`）⇒ 这里只拿长度，不拿正则。
 import { FDE_NAME_MAX_LEN } from './projects.js';
-// issue #596 片 A：`~/AGENTS.md` 的追加段 / 覆写段来自 `platform_prompts`。
+// issue #596 片 A：`~/AGENTS.md` 的覆写段来自 `platform_prompts`。
 // ⚠ 这是一对**双向引用**（`platform-prompts.js` 要从本文件拿渲染器与渲染预算）。两边都**只在函数体里**
 //   用对面导出的东西（模块求值期不读）⇒ ESM 循环引用安全；把它改成顶层常量就会碰到 TDZ。
 import { resolveEffectiveAgentsMd } from './platform-prompts.js';
@@ -539,7 +539,7 @@ export function agentsMdTemplateWorstTokens() {
 /**
  * 「本次保存后会被注入的那段正文」的 token 数（写侧 token 闸的算的就是这个数）。
  *
- * 注入正文（261214-21 起）= `override || 内置模板`——**追加段与标识行都不进 prompt**，所以它们
+ * 注入正文（261214-21 起）= `override || 内置模板`——**标识行不进 prompt**，所以它
  * 不进这道闸：
  *   - `override` 非空 ⇒ `estimateTokens(override)`（覆写文自己就是注入正文，与语言无关）；
  *   - `override` 为空 ⇒ 内置模板按**最坏情况**（中 / 英取大，见 `agentsMdTemplateWorstTokens`）。

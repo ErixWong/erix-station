@@ -50,9 +50,11 @@ import {
   OVERRIDE_MAX_BYTES, TITLE_PROMPT_MAX_BYTES, AGENTS_MD_INJECT_MAX_TOKENS,
   AUDIT_ACTION, AUDIT_TARGET, DEFAULT_READ_TIMEOUT_MS, PROMPT_FIELDS,
   READONLY_PROMPT_KEYS, READ_TIMEOUT_ENV_VAR, SAVE_SQL,
+  COACH_JUDGE_PROMPT_MAX_BYTES, readCoachJudgePrompt,
   getPlatformPrompts, readTimeoutMs, resolveEffectiveAgentsMd, resolveEffectiveTitlePrompt,
   resolveFromRow, updatePlatformPrompts,
 } from '../src/platform-prompts.js';
+import { JUDGE_SYSTEM_PROMPT } from '../src/coach-judge.js';
 
 const sha = (text) => crypto.createHash('sha256').update(Buffer.from(String(text), 'utf8')).digest('hex');
 const bytes = (text) => Buffer.byteLength(String(text ?? ''), 'utf8');
@@ -129,6 +131,7 @@ class PromptsFakePool {
     return {
       agents_md_override: this.row?.agents_md_override ?? '',
       title_prompt: this.row?.title_prompt ?? '',
+      coach_judge_prompt: this.row?.coach_judge_prompt ?? '',
     };
   }
 
@@ -197,7 +200,7 @@ class PromptsFakePool {
     // `FROM gate LEFT JOIN upd ON TRUE` ⇒ 永远一行；被拒时 `upd` 那一半是 NULL。
     const upd = allowed
       ? { ...next, updated_at: this.row.updated_at, updated_by: this.row.updated_by ?? null }
-      : { agents_md_override: null, title_prompt: null, updated_at: null, updated_by: null };
+      : { agents_md_override: null, title_prompt: null, coach_judge_prompt: null, updated_at: null, updated_by: null };
     return {
       rows: [{
         written,
@@ -285,7 +288,7 @@ function makeArrivalBarrier(n, { timeoutMs = 2_000 } = {}) {
   };
 }
 
-const PROMPT_FIELDS_FOR_FAKE = ['agents_md_override', 'title_prompt'];
+const PROMPT_FIELDS_FOR_FAKE = ['agents_md_override', 'title_prompt', 'coach_judge_prompt'];
 
 const ACTOR = 'a1111111-1111-4111-8111-111111111111';
 // ---------------------------------------------------------------------------
@@ -844,12 +847,14 @@ test('P9 各自守各自面：portal 的注入上限是 token，runner 的是字
   assert.equal(OVERRIDE_MAX_BYTES, 16 * 1024, '常量还在（老引用不炸），但字段表已不再用它当闸');
   assert.equal(PROMPT_FIELDS.agentsMd.maxBytes, null, '覆写格的字节上限退役：只有 token 闸');
   assert.equal(TITLE_PROMPT_MAX_BYTES, 2000);
+  assert.equal(COACH_JUDGE_PROMPT_MAX_BYTES, 4000, '教练判官 system 写侧上限 = 4000');
   // 字段表与契约 §4 那张表逐格对齐（加格子必须同时登记上限与是否入队）
   assert.deepEqual(
     Object.entries(PROMPT_FIELDS).map(([k, v]) => [k, v.column, v.maxBytes, v.materialize]),
     [
       ['agentsMd', 'agents_md_override', null, true],
       ['titlePrompt', 'title_prompt', 2000, false],
+      ['coachJudgePrompt', 'coach_judge_prompt', 4000, false],
     ],
   );
 });
@@ -1222,7 +1227,7 @@ test('P8c HTTP：GET DTO 是契约 §6 那一套键；PUT 200 = 保存后的完�
     const get = await readResp(await call(s, { path: '/api/admin/prompts' }));
     assert.equal(get.status, 200);
     assert.deepEqual(Object.keys(get.json).sort(), [
-      'agentsMd', 'readonly', 'reason', 'titlePrompt', 'updatedAt', 'updatedBy',
+      'agentsMd', 'coachJudgePrompt', 'readonly', 'reason', 'titlePrompt', 'updatedAt', 'updatedBy',
     ], 'GET DTO 的键集（多一个键就得让前端切片 B 一起知道）');
     assert.deepEqual(Object.keys(get.json.agentsMd).sort(), [
       // 工单 261214-21：`body` = 会被注入的那份正文；`defaultBody` = 代码里的内置正文。
@@ -1916,4 +1921,125 @@ test1008b('#1008-M3 toPlatformPromptsDto(locale=en) ⇒ 内置那份是英文', 
   assert1008.ok(en.agentsMd.effectiveText.startsWith('# FDE Seat Conventions'));
   assert1008.ok(zh.agentsMd.effectiveText.startsWith('# FDE 工位约定'));
   assert1008.ok(zh.titlePrompt.defaultText.includes('不超过 30 个字符'));
+});
+
+// ---------------------------------------------------------------------------
+// issue #1162：教练判官 system 提示词（第四格 `coachJudgePrompt` / 列 `coach_judge_prompt`）
+// ---------------------------------------------------------------------------
+
+const COACH_CELL_KEYS = ['bytes', 'defaultText', 'isDefault', 'maxBytes', 'text'];
+
+test('#1162 CJ1 读侧默认（DB 空串）⇒ DTO coachJudgePrompt 跟随内置：defaultText 逐字节等于 JUDGE_SYSTEM_PROMPT、isDefault', async () => {
+  const pool = new PromptsFakePool({
+    row: { agents_md_addendum: '', agents_md_override: '', title_prompt: '', coach_judge_prompt: '' },
+  });
+  const dto = await getPlatformPrompts({ pool, log: console });
+  assert.deepEqual(Object.keys(dto.coachJudgePrompt).sort(), COACH_CELL_KEYS, '第四格键形同 titlePrompt');
+  assert.equal(dto.coachJudgePrompt.text, '');
+  assert.equal(dto.coachJudgePrompt.isDefault, true, "DB `''` ⇒ 跟随内置");
+  assert.equal(dto.coachJudgePrompt.defaultText, JUDGE_SYSTEM_PROMPT, '内置默认 = 代码里那份逐字');
+  assert.equal(dto.coachJudgePrompt.maxBytes, COACH_JUDGE_PROMPT_MAX_BYTES);
+  assert.equal(dto.coachJudgePrompt.bytes, 0);
+});
+
+test('#1162 CJ2 readCoachJudgePrompt：DB 非空⇒用 DB；空串⇒内置；无行/读失败/读超时三态可区分；永不抛', async () => {
+  const log = captureLog().log;
+  // DB 非空 ⇒ 用 DB 值
+  const dbPool = new PromptsFakePool({
+    row: { agents_md_addendum: '', agents_md_override: '', title_prompt: '', coach_judge_prompt: 'CUSTOM 判官' },
+  });
+  assert.deepEqual(await readCoachJudgePrompt({ pool: dbPool, log }),
+    { text: 'CUSTOM 判官', source: 'db', reason: null });
+  // `''` ⇒ 内置（正常态，reason null）
+  const emptyPool = new PromptsFakePool({
+    row: { agents_md_addendum: '', agents_md_override: '', title_prompt: '', coach_judge_prompt: '' },
+  });
+  assert.deepEqual(await readCoachJudgePrompt({ pool: emptyPool, log }),
+    { text: JUDGE_SYSTEM_PROMPT, source: 'builtin', reason: null });
+  // 无行（空表）⇒ no_row
+  assert.deepEqual(await readCoachJudgePrompt({ pool: new PromptsFakePool(), log }),
+    { text: JUDGE_SYSTEM_PROMPT, source: 'builtin', reason: 'no_row' });
+  // 读招错 ⇒ read_failed（永不抛）
+  assert.deepEqual(await readCoachJudgePrompt({ pool: new PromptsFakePool({ failSelect: true }), log }),
+    { text: JUDGE_SYSTEM_PROMPT, source: 'builtin', reason: 'read_failed' });
+  // 读不返回 ⇒ read_timeout（小超时）
+  assert.deepEqual(await readCoachJudgePrompt({ pool: new PromptsFakePool({ hangSelect: true }), timeoutMs: 5, log }),
+    { text: JUDGE_SYSTEM_PROMPT, source: 'builtin', reason: 'read_timeout' });
+  // 无 pool ⇒ read_failed，不抛
+  assert.equal((await readCoachJudgePrompt({ log })).reason, 'read_failed');
+});
+
+test('#1162 CJ3 resolveFromRow 带出 coachJudgePrompt：有行取列、无行回空串', () => {
+  assert.equal(resolveFromRow({ coach_judge_prompt: 'X' }).coachJudgePrompt, 'X');
+  assert.equal(resolveFromRow(null, {}).coachJudgePrompt, '');
+  // 非字符串（schema 漂）⇒ 当跟随内置（''），不猜不抛
+  assert.equal(resolveFromRow({ coach_judge_prompt: null }).coachJudgePrompt, '');
+});
+
+test('#1162 CJ4 保存 coachJudgePrompt：写库+审计同一条语句、不涉物化（materializeEnqueued 0）、响应携新值', async () => {
+  const pool = new PromptsFakePool();
+  const saved = await updatePlatformPrompts({ pool, field: 'coachJudgePrompt', text: '只看测试与 git。', actorId: ACTOR });
+  // 写侧只发一条语句（写与审计同句），无物化扇出
+  const saves = pool.statements.filter((r) => /INSERT INTO platform_prompts/.test(r.sql));
+  assert.equal(saves.length, 1, '保存 = 恰好一条 upsert');
+  assert.match(saves[0].sql, /INSERT INTO audit_log/, '写与审计是同一条语句');
+  assert.equal(pool.audit.length, 1);
+  assert.equal(pool.audit[0].action, AUDIT_ACTION);
+  assert.equal(pool.audit[0].target, AUDIT_TARGET);
+  assert.equal(pool.audit[0].actor_id, ACTOR);
+  const [audit] = saveAudit(pool);
+  assert.equal(audit.field, 'coach_judge_prompt', '审计记的是列名（与写侧白名单同口径）');
+  assert.equal(audit.previous_bytes, 0, '首存旧值 = 空（跟随内置）');
+  assert.equal(audit.text_bytes, bytes('只看测试与 git。'));
+  assert.equal(saved.prompts.coachJudgePrompt.text, '只看测试与 git。');
+  assert.equal(saved.prompts.coachJudgePrompt.isDefault, false);
+  assert.equal(saved.prompts.coachJudgePrompt.bytes, bytes('只看测试与 git。'));
+  assert.equal(saved.materializeEnqueued, 0, '判官不涉物化 ⇒ 恒 0（照 titlePrompt 路径）');
+  // 读回来仍是新值
+  const again = await getPlatformPrompts({ pool, log: console });
+  assert.equal(again.coachJudgePrompt.text, '只看测试与 git。');
+  assert.equal(again.coachJudgePrompt.isDefault, false);
+});
+
+test('#1162 CJ5 保存回空串 ⇒ 回到内置（isDefault 重新为 true、defaultText 逐字等于内置）', async () => {
+  const pool = new PromptsFakePool();
+  await updatePlatformPrompts({ pool, field: 'coachJudgePrompt', text: '一次试验', actorId: ACTOR });
+  const back = await updatePlatformPrompts({ pool, field: 'coachJudgePrompt', text: '', actorId: ACTOR });
+  assert.equal(back.prompts.coachJudgePrompt.isDefault, true);
+  assert.equal(back.prompts.coachJudgePrompt.text, '');
+  assert.equal(back.prompts.coachJudgePrompt.defaultText, JUDGE_SYSTEM_PROMPT);
+  // 旧值快照：第二次保存的 previous_* = 第一次的值「一次试验」
+  const audits = saveAudit(pool);
+  assert.equal(audits.length, 2);
+  assert.equal(audits[1].previous_bytes, bytes('一次试验'));
+  assert.equal(audits[1].previous_sha256, sha('一次试验'));
+});
+
+test('#1162 CJ6 写侧上限 4000：逐字节卡线，非字符串 / 缺字段 ⇒ 400 validation_failed 且不落库', async () => {
+  const pool = new PromptsFakePool();
+  const ok = await updatePlatformPrompts({
+    pool, field: 'coachJudgePrompt', text: 'z'.repeat(COACH_JUDGE_PROMPT_MAX_BYTES), actorId: ACTOR,
+  });
+  assert.equal(ok.prompts.coachJudgePrompt.bytes, COACH_JUDGE_PROMPT_MAX_BYTES, '4000 字节恰好合法');
+  for (const value of ['z'.repeat(COACH_JUDGE_PROMPT_MAX_BYTES + 1), undefined, null, 123, {}, ['a']]) {
+    const p = new PromptsFakePool();
+    let err = null;
+    try {
+      await updatePlatformPrompts({ pool: p, field: 'coachJudgePrompt', text: value, actorId: ACTOR });
+    } catch (e) { err = e; }
+    assert.ok(err, `必须 400：${String(value)}`);
+    assert.equal(err.code, 'validation_failed');
+    assert.equal(err.details.field, 'text');
+    assert.equal(p.statements.length, 0, '拒于写侧 ⇒ 一条语句都不发');
+  }
+});
+
+test('#1162 CJ7 未知字段报错文案含四格（coachJudgePrompt 已开放）', async () => {
+  const pool = new PromptsFakePool();
+  let err = null;
+  try {
+    await updatePlatformPrompts({ pool, field: 'nope', text: '', actorId: ACTOR });
+  } catch (e) { err = e; }
+  assert.ok(err && err.code === 'validation_failed');
+  assert.match(String(err.message), /coachJudgePrompt/);
 });

@@ -4,8 +4,8 @@
 // 这一页存在的理由只有一条：**平台对 agent 说的话不该要重建容器**。所以判据不在"能不能编辑"，而在：
 //   ① 每卡显示**当前来源**（DB 覆写 / 跟随内置）、**字节数与上限**、**生效时机** —— 少了任何一条，
 //      管理员都不知道自己在改什么、什么时候能看见。
-//   ② 三条生效时机**各不相同**（追加段与整段覆写 = 下一次 run；标题提示词 = 下一次改名），
-//      所以这里刻意写三句不同的话，不共用一句"保存后生效"。
+//   ② 生效时机**各不相同**（整段覆写 = 下一次 run；标题提示词 = 下一次改名；教练判官 = 下一次判定），
+//      所以这里刻意写不同的话，不共用一句"保存后生效"。
 //   ③ 保存后**用响应 DTO 回填**（它出自 `RETURNING` ⇒ 是真落库的那一份，不是回显输入）。
 //   ④ `materializeEnqueued === 0` 必须**显式**出现「已保存，但物化未通知」——静默就是把
 //      "改了但工位还没吃到"藏起来（§4.19-4）。
@@ -69,6 +69,18 @@ const cards = computed(() => {
       hintKey: 'admin.prompts.titlePromptHint',
       timingKey: 'admin.prompts.timingTitlePrompt',
     },
+    {
+      // #1162：教练判官的 system 提示词（第四格）——形状同 `titlePrompt`，不涉物化；输出契约不在这一格。
+      field: 'coachJudgePrompt' as const,
+      text: p.coachJudgePrompt.text,
+      isDefault: p.coachJudgePrompt.isDefault,
+      bytes: p.coachJudgePrompt.bytes ?? utf8ByteLength(p.coachJudgePrompt.text),
+      maxBytes: p.coachJudgePrompt.maxBytes,
+      titleKey: 'admin.prompts.cardCoachJudge',
+      labelKey: 'admin.prompts.coachJudgeLabel',
+      hintKey: 'admin.prompts.coachJudgeHint',
+      timingKey: 'admin.prompts.timingCoachJudge',
+    },
   ];
 });
 
@@ -76,7 +88,7 @@ const cards = computed(() => {
 /** 本页只有两格可编辑：平台提示词正文 + 改名提示词。 */
 type EditablePromptField = PromptFieldKey;
 
-const drafts = ref<Record<EditablePromptField, string>>({ agentsMd: '', titlePrompt: '' });
+const drafts = ref<Record<EditablePromptField, string>>({ agentsMd: '', titlePrompt: '', coachJudgePrompt: '' });
 
 function fillFrom(next: PlatformPrompts | null) {
   if (next === null) return;
@@ -85,6 +97,7 @@ function fillFrom(next: PlatformPrompts | null) {
     // 回填的是**注入正文**（`body`），不是「覆写字段」——这样「页面显示的」与「模型收到的」是同一份。
     agentsMd: next.agentsMd.body,
     titlePrompt: next.titlePrompt.text,
+    coachJudgePrompt: next.coachJudgePrompt.text,
   };
 }
 
@@ -119,7 +132,8 @@ const anyDraftDirty = computed(() => {
   const p = prompts.value;
   if (p === null) return false;
   return draftDirtyOf(drafts.value.agentsMd, p.agentsMd.body)
-    || draftDirtyOf(drafts.value.titlePrompt, p.titlePrompt.text);
+    || draftDirtyOf(drafts.value.titlePrompt, p.titlePrompt.text)
+    || draftDirtyOf(drafts.value.coachJudgePrompt, p.coachJudgePrompt.text);
 });
 /** 「重新读取」成功那一刻的本地时间（null ⇒ 不渲染那一行）。 */
 const reloadedAtText = computed(() => {
@@ -130,6 +144,8 @@ const reloadedAtText = computed(() => {
 });
 /** 会话标题提示词：展开内置全文（只印字节数不够，跟随内置时实际发的就是它）。 */
 const showTitleDefault = ref(false);
+/** #1162：教练判官 system 提示词的内置全文展开开关。 */
+const showCoachJudgeDefault = ref(false);
 
 // ── 整段覆写卡：生效全文（只读 + 复制）────────────────────────────────────
 const showEffective = ref(false);
@@ -225,6 +241,7 @@ function saveDisabled(field: EditablePromptField): boolean {
 
 function saveOf(field: EditablePromptField): (text: string) => Promise<string | null> {
   if (field === 'agentsMd') return admin.saveAgentsMdPrompt;
+  if (field === 'coachJudgePrompt') return admin.saveCoachJudgePrompt;
   return admin.saveTitlePrompt;
 }
 
@@ -249,7 +266,9 @@ async function onRestoreBuiltin(field: EditablePromptField) {
   if (admin.promptSaving) return;
   const err = field === 'titlePrompt'
     ? await admin.saveTitlePrompt('')
-    : await admin.saveAgentsMdPrompt('');
+    : field === 'coachJudgePrompt'
+      ? await admin.saveCoachJudgePrompt('')
+      : await admin.saveAgentsMdPrompt('');
   if (err === null) fillFrom(prompts.value);
 }
 
@@ -382,7 +401,7 @@ onMounted(async () => {
         </p>
         <!-- 这一行是 token 口径的免责声明：DTO 里那几个数是按引擎估算器算的预览值（示例名渲染 ⇒ 可对比），
              而真正的写侧 token 闸只算注入正文（`override || 内置模板` 的最坏情况，中 / 英取大）；
-             追加段与标识行都不进 prompt ⇒ 不进闸（#1153）。不写清就会让人以为页面没顶到上限就存得进去。 -->
+             标识行不进 prompt ⇒ 不进闸（#1153）。不写清就会让人以为页面没顶到上限就存得进去。 -->
         <p data-test="agents-md-render-budget-note" class="text-xs text-black/40">
           {{ t('admin.prompts.renderBudgetNote') }}
         </p>
@@ -446,6 +465,29 @@ onMounted(async () => {
           data-test="title-default-text"
           class="max-h-64 overflow-auto rounded-md border border-black/10 bg-black/[0.02] p-2 font-mono text-[11px] whitespace-pre-wrap"
         >{{ prompts.titlePrompt.defaultText }}</pre>
+      </template>
+
+      <!-- #1162：教练判官那一卡给内置默认的字节数 + 展开全文（同标题那一卡的形状；输出契约不在这里）。 -->
+      <p
+        v-if="card.field === 'coachJudgePrompt' && prompts"
+        data-test="coach-judge-prompt-default"
+        class="text-xs text-black/50"
+      >{{ t('admin.prompts.coachJudgeDefaultBytes', {
+        bytes: formatBytes(utf8ByteLength(prompts.coachJudgePrompt.defaultText)) ?? '?',
+      }) }}</p>
+
+      <template v-if="card.field === 'coachJudgePrompt' && prompts">
+        <button
+          type="button"
+          data-test="toggle-coach-judge-default"
+          class="rounded-md border border-black/20 px-2 py-1 text-xs"
+          @click="showCoachJudgeDefault = !showCoachJudgeDefault"
+        >{{ showCoachJudgeDefault ? t('admin.prompts.coachJudgeDefaultHide') : t('admin.prompts.coachJudgeDefaultView') }}</button>
+        <pre
+          v-if="showCoachJudgeDefault"
+          data-test="coach-judge-default-text"
+          class="max-h-64 overflow-auto rounded-md border border-black/10 bg-black/[0.02] p-2 font-mono text-[11px] whitespace-pre-wrap"
+        >{{ prompts.coachJudgePrompt.defaultText }}</pre>
       </template>
 
       <div class="mt-1 flex items-center gap-2">

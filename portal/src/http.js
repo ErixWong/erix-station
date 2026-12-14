@@ -2766,7 +2766,7 @@ async function handleAdminApi(req, res, ctx, url) {
     }
     throw methodNotAllowed();
   }
-  const adminPromptMatch = pathname.match(/^\/api\/admin\/prompts\/(agents-md|title-prompt)$/);
+  const adminPromptMatch = pathname.match(/^\/api\/admin\/prompts\/(agents-md|title-prompt|coach-judge-prompt)$/);
   if (adminPromptMatch) {
     if (req.method !== 'PUT') throw methodNotAllowed();
     // #664：保存一次会给**全部启用中的 FDE** 各扇出一条物化（见 `platformPromptsLimiter` 上方注释），
@@ -2785,6 +2785,7 @@ async function handleAdminApi(req, res, ctx, url) {
     // 路由 slug → 写侧字段名（唯一一处映射；形状与上限的闸全在 `platform-prompts.js`）。
     const field = {
       'agents-md': 'agentsMd', 'title-prompt': 'titlePrompt',
+      'coach-judge-prompt': 'coachJudgePrompt',
     }[slug];
     requireJson(req);
     const body = await readJsonBody(req);

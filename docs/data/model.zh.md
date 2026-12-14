@@ -1014,9 +1014,9 @@ TOTP 是 opt-in（`users.totp_secret` 为空即跳过第二因素），而现网
 
 **谁写谁读**：写 = `portal/src/secrets.js` / `market.js`；读 = 注入装配时按 `(item_id, name, scope)` 取值。
 
-### 1.46 `platform_prompts` — 平台文案 / 提示词覆写（单行表）（issue #596，migration 0043）
+### 1.46 `platform_prompts` — 平台文案 / 提示词覆写（单行表）（issue #596，migration 0043；#1162 加 `coach_judge_prompt`，migration 0059）
 
-**用途**：管理员覆写三处平台文本（AGENTS.md 补充节、AGENTS.md 覆写主体、标题生成提示词）。
+**用途**：管理员覆写四处平台文本（AGENTS.md 补充节、AGENTS.md 覆写主体、标题生成提示词、进度教练判官的 system 提示词）。
 
 **列定义**：
 
@@ -1026,12 +1026,13 @@ TOTP 是 opt-in（`users.totp_secret` 为空即跳过第二因素），而现网
 | `agents_md_addendum` | `text` | `NOT NULL DEFAULT ''` | 已退役（261214-31）：不再读写，列保留（不做迁移）|
 | `agents_md_override` | `text` | `NOT NULL DEFAULT ''` | 整段替换内置模板正文主体；`''` = 用内置 |
 | `title_prompt` | `text` | `NOT NULL DEFAULT ''` | 会话标题生成的 system 提示词；`''` = 用内置默认 |
+| `coach_judge_prompt` | `text` | `NOT NULL DEFAULT ''` | 进度教练判官的 system 提示词（#1162，migration 0059）；`''` = 用内置默认；上限只在写侧（4000）不进 CHECK；末行输出契约（COACH_VERDICT）不在本表，固定在代码 |
 | `updated_at` | `timestamptz` | `NOT NULL DEFAULT now()` | 改时刻 |
 | `updated_by` | `uuid` | 可空 | 改动人 |
 
-**值域 / 状态机**：三个文本列空串 = 回落到内置；无状态机。
+**值域 / 状态机**：四个文本列空串 = 回落到内置；无状态机。
 
-**谁写谁读**：写 = `portal/src/http.js`（管理台改）；读 = `portal/src/session-title.js`（标题）+ `portal/src/materializer.js`（生成 `AGENTS.md`）。
+**谁写谁读**：写 = `portal/src/http.js`（管理台改）；读 = `portal/src/session-title.js`（标题）+ `portal/src/materializer.js`（生成 `AGENTS.md`）+ `portal/src/coach-loop.js`（判官，经 `portal/src/platform-prompts.js` 的 `readCoachJudgePrompt`）。
 
 ### 1.47 `runtime_settings` — 运行时旋钮的 DB 真相（issue #677，migration 0046）
 

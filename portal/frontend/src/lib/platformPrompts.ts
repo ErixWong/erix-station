@@ -24,17 +24,18 @@
 //      不去读服务端的 `isDefault`：读侧的判据本来就是它，读两份真相迟早分叉。
 import type { ApiError } from '../api';
 
-/** `GET /api/admin/prompts`（也是三个 `PUT` 响应里 DTO 那一份的路径前缀）。 */
+/** `GET /api/admin/prompts`（也是四个 `PUT` 响应里 DTO 那一份的路径前缀）。 */
 export const PLATFORM_PROMPTS_PATH = '/api/admin/prompts';
 
 /** 三块的字段名（DTO 键名 = 写侧字段名，与后端 `PROMPT_FIELDS` 同名单）。 */
-export const PROMPT_FIELD_KEYS = ['agentsMd', 'titlePrompt'] as const;
+export const PROMPT_FIELD_KEYS = ['agentsMd', 'titlePrompt', 'coachJudgePrompt'] as const;
 export type PromptFieldKey = (typeof PROMPT_FIELD_KEYS)[number];
 
 /** 路由 slug（唯一一处字段名 → URL 的映射；后端 `http.js` 用的是同一组 slug）。 */
 const PROMPT_SLUGS: Record<PromptFieldKey, string> = {
   agentsMd: 'agents-md',
   titlePrompt: 'title-prompt',
+  coachJudgePrompt: 'coach-judge-prompt',
 };
 
 /** `agentsMd` 参与物化，`titlePrompt` 不涉（§4.19-4）。 */
@@ -100,10 +101,18 @@ export interface TitlePromptBlock extends PromptBlock {
   defaultText: string;
 }
 
+/**
+ * #1162：教练判官 system 提示词那一块——形状与 `titlePrompt` 逐字相同（text/isDefault/maxBytes/bytes/defaultText），
+ * 所以直接复用 `TitlePromptBlock` 的形状（别名只为读代码时说清「这是判官那一格」）。同样不涉物化。
+ */
+export type CoachJudgePromptBlock = TitlePromptBlock;
+
 /** 归一化后的整页状态（GET DTO + PUT 响应多出来的 `materializeEnqueued`）。 */
 export interface PlatformPrompts {
   agentsMd: AgentsMdBlock;
   titlePrompt: TitlePromptBlock;
+  /** #1162：教练判官的 system 提示词（`''` = 跟随内置；输出契约不在这一格）。 */
+  coachJudgePrompt: CoachJudgePromptBlock;
   /** 后端给的只读 key，**按后端顺序**、只留认识的（未登记的进 `unknownReadonly`）。 */
   readonly: ReadonlyPromptKey[];
   /** `readonly[]` 里前端没有说明文案的 key（不猜它是什么，只按原文列出来）。 */
@@ -226,6 +235,7 @@ export function normalizePlatformPrompts(raw: unknown): PlatformPrompts {
   return {
     agentsMd: normalizeAgentsMd(src.agentsMd),
     titlePrompt: normalizeTitlePrompt(src.titlePrompt),
+    coachJudgePrompt: normalizeTitlePrompt(src.coachJudgePrompt),
     readonly: known,
     unknownReadonly: readonlyAll.filter((key) => !known.includes(key as ReadonlyPromptKey)),
     updatedAt: typeof src.updatedAt === 'string' && src.updatedAt !== '' ? src.updatedAt : null,
@@ -278,7 +288,7 @@ export function promptValidationFieldOf(
  * | 值 | 含义 | 页面 |
  * |---|---|---|
  * | `> 0` | 已通知 N 台启用中的工位重物化 | 「已通知 {count} 台 ⇒ 各自下一次 run 生效」 |
- * | `0`（追加段 / 整段覆写） | 一台启用中的工位都没有，**或通知没发出去** | 「已保存，但物化未通知（portal 重启后全量重建收敛）」 |
+ * | `0`（整段覆写 / 教练判官） | 一台启用中的工位都没有，**或通知没发出去** | 「已保存，但物化未通知（portal 重启后全量重建收敛）」 |
  * | `0`（标题提示词） | **本来就不涉物化**（恒 0） | 「已保存 ⇒ 下一次改名生效」——说「物化未通知」是撒谎 |
  * | `null` | 服务端没给这个键（旧后端 / 形状漂了） | 「已保存，但物化通知条数未给出」——不许当「已通知」 |
  */

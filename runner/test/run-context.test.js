@@ -56,6 +56,32 @@ test('cwd 不可用（缺失 / 非字符串 / 相对路径）⇒ 空串（system
   assert.equal(renderRunContextSection(null), '');
 });
 
+test('含换行 / 控制字符的 cwd ⇒ 空串（不许把路径行拆开注入额外提示行）', () => {
+  for (const cwd of [
+    '/home/erix/projects/a\nb', '/home/erix/projects/a\rb', '/home/erix/projects/a\u2028b',
+    '/home/erix/projects/a\u2029b', '/home/erix/projects/a\u0000b', '/home/erix/projects/a\u0085b',
+    '/home/erix/projects/a\u009fb',
+  ]) {
+    assert.equal(renderRunContextSection({ cwd, home: HOME }), '',
+      `cwd=${JSON.stringify(cwd)} 必须降级成空串`);
+  }
+  // cwd 本身干净、但 realpath 指向名字里带换行的目录 ⇒ 同样降级（只看入参不够）。
+  const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'erix-runctx-ctl-')));
+  try {
+    const dirtyDir = path.join(base, 'proj\nx');
+    fs.mkdirSync(dirtyDir);
+    const link = path.join(base, 'clean-link');
+    fs.symlinkSync(dirtyDir, link);
+    assert.equal(renderRunContextSection({ cwd: link, home: HOME }), '',
+      'realpath 带换行时也必须降级成空串');
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+  // 含控制字符的 home 只被忽略（退回绝对路径写法），不连累整段。
+  const section = renderRunContextSection({ cwd: CWD, home: '/home/erix\nX' });
+  assert.ok(section.includes(`工作目录 = \`${CWD}\``), `脏 home 必须退化成绝对路径：${section}`);
+});
+
 test('symlink 项目目录走 realpath（与 shell 的 realpath 根同口径），不显示成另一个 `~` 路径', () => {
   const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'erix-runctx-')));
   try {

@@ -1014,9 +1014,9 @@ Other constraints: `FOREIGN KEY (item_id, name) REFERENCES capability_params(ite
 
 **Who writes, who reads**: write = `portal/src/secrets.js` / `market.js`; read = the value is fetched by `(item_id, name, scope)` while injections are assembled.
 
-### 1.46 `platform_prompts` — platform copy / prompt overrides (single-row table) (issue #596, migration 0043)
+### 1.46 `platform_prompts` — platform copy / prompt overrides (single-row table) (issue #596, migration 0043; #1162 adds `coach_judge_prompt`, migration 0059)
 
-**Purpose**: an administrator overrides two pieces of platform text (the AGENTS.md overriding body, the title-generation prompt).
+**Purpose**: an administrator overrides three pieces of platform text (the AGENTS.md overriding body, the title-generation prompt, the progress-coach judge's system prompt).
 
 **Column definitions**:
 
@@ -1026,12 +1026,13 @@ Other constraints: `FOREIGN KEY (item_id, name) REFERENCES capability_params(ite
 | `agents_md_addendum` | `text` | `NOT NULL DEFAULT ''` | retired (261214-31): no longer read or written; the column stays (no migration) |
 | `agents_md_override` | `text` | `NOT NULL DEFAULT ''` | replaces the built-in template's body wholesale; `''` = use the built-in |
 | `title_prompt` | `text` | `NOT NULL DEFAULT ''` | the system prompt for session title generation; `''` = use the built-in default |
+| `coach_judge_prompt` | `text` | `NOT NULL DEFAULT ''` | the system prompt for the progress-coach judge (#1162, migration 0059); `''` = use the built-in default; the limit (4000) lives only on the write side, not in a CHECK; the trailing output contract (COACH_VERDICT) is not in this table, it is fixed in code |
 | `updated_at` | `timestamptz` | `NOT NULL DEFAULT now()` | when it was updated |
 | `updated_by` | `uuid` | nullable | who changed it |
 
-**Value domain / state machine**: an empty string in the three text columns = fall back to the built-in; no state machine.
+**Value domain / state machine**: an empty string in the four text columns = fall back to the built-in; no state machine.
 
-**Who writes, who reads**: write = `portal/src/http.js` (changed from the admin console); read = `portal/src/session-title.js` (the title) + `portal/src/materializer.js` (generating `AGENTS.md`).
+**Who writes, who reads**: write = `portal/src/http.js` (changed from the admin console); read = `portal/src/session-title.js` (the title) + `portal/src/materializer.js` (generating `AGENTS.md`) + `portal/src/coach-loop.js` (the judge, via `readCoachJudgePrompt` in `portal/src/platform-prompts.js`).
 
 ### 1.47 `runtime_settings` — the DB source of truth for runtime knobs (issue #677, migration 0046)
 

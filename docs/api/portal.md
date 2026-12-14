@@ -74,9 +74,10 @@
 | Admin | `GET /api/admin/upload/settings` | **Single-file upload limit: read** (#485 slice A, §4.15). It returns the **currently effective value** + the **source** (`db`/`env`/`default`) + the allowed range; when the table does not exist / the read fails it still returns `200` (not 500)|
 | Admin | `GET /api/admin/version` | **the three version fields (the "About" panel)** (#586, §4.16). read-only: server side / platform-side engine / each FDE, the three sections each mark their source; no new error codes |
 | Admin | `PUT /api/admin/upload/settings` | **Single-file upload limit: write** (#485 slice A, §4.15). `{maxFileBytes}` must be a JSON integer between `1 MiB` and `1 GiB`, otherwise `400 validation_failed` and **nothing is persisted**; **the next upload takes effect** (no cache ⇒ no restart needed, and nothing needs to be invalidated)|
-| Admin | `GET /api/admin/prompts` | **Platform prompts: read** (#596 slice A, §4.19). The current value of the two blocks (the `~/AGENTS.md` full-section override / conversation-title system) + the effective full text + the byte budget + the read-only manifest; **when the table does not exist / the read fails it still returns `200`** (falls back to the built-in prompt, not 500)|
+| Admin | `GET /api/admin/prompts` | **Platform prompts: read** (#596 slice A, §4.19). The current value of the three blocks (the `~/AGENTS.md` full-section override / conversation-title system / coach-judge system) + the effective full text + the byte budget + the read-only manifest; **when the table does not exist / the read fails it still returns `200`** (falls back to the built-in prompt, not 500)|
 | Admin | `PUT /api/admin/prompts/agents-md` | **Platform convention full-section override: write** (#596 slice A, §4.19). `{text}` (`""` = restore the built-in template) ≤ 16384 bytes + the same rendering gate; effective timing same as above |
 | Admin | `PUT /api/admin/prompts/title-prompt` | **Conversation title prompt: write** (#596 slice A, §4.19). `{text}` (`""` = use the built-in default) ≤ 2000 bytes; **no materialization involved** (`materializeEnqueued` is always `0`) ⇒ **takes effect on the next rename** |
+| Admin | `PUT /api/admin/prompts/coach-judge-prompt` | **Coach judge prompt: write** (#1162, §4.19). `{text}` (`""` = use the built-in `JUDGE_SYSTEM_PROMPT`) ≤ 4000 bytes; **no materialization involved** (`materializeEnqueued` is always `0`) ⇒ **takes effect on the next judgement**; only the judge's system text is opened, the trailing output contract (`COACH_VERDICT`) is not |
 | Admin | `GET /api/admin/tls` | **Certificate current state: read** (#456, §4.13). The on-disk certificate metadata + the coverage determination + the most recent verified-against-a-real-deployment result (**read-only cache, does not connect actively**) + whether a rollback backup exists. No certificate ⇒ `200` + `configured:false` |
 | Admin | `PUT /api/admin/tls` | **Certificate upload/update** (#456, §4.13). Validation (PEM/key-pairing/not-expired/covers adminHost/confirmDomains) → back up the previous generation → write to disk (key 0600) → rewrite `tls.yml` (triggers reload) → the ledger → the audit log. 10 times per hour per admin |
 | Admin | `POST /api/admin/tls/inspect` | **Parse but do not persist** (#456 M2, §4.13-3a): `{certPem,keyPem?}` → certificate metadata + a `keyMatches` tri-state + the coverage determination + `warnings`. **zero side effects** (no disk/DB/audit writes, does not touch `tlsLive`, does not burn the upload quota); 120 times per hour per admin |
@@ -4054,21 +4055,21 @@ Errors expose only the **error code** (no `message`: the tail of the upstream st
 
 ### 4.19 The admin console's prompts panel (`/api/admin/prompts`, issue #596 slice A)
 
-**In one line**: the two things the platform says to the agent (the **full-section override** of `~/AGENTS.md`
-and **the system prompt of the conversation title**) change from "edit `portal/src/materializer.js` and rebuild the station-portal image" into
-"an administrator edits one line in the console ⇒ it takes effect on the next run / the next rename". The truth lives in `platform_prompts` (migration `0043`, a single-row table).
+**In one line**: the three pieces of text the platform hands to a model (the **full-section override** of `~/AGENTS.md`,
+**the system prompt of the conversation title**, and **the progress-coach judge's system prompt**) change from "edit `portal/src/materializer.js` and rebuild the station-portal image" into
+"an administrator edits one line in the console ⇒ it takes effect on the next run / the next rename / the next judgement". The truth lives in `platform_prompts` (migrations `0043` + `0059`, a single-row table).
 The contract — including why it is designed this way — is this section: §4.19-1 (read side), §4.19-2 (write side), §4.19-3 (rendering and the byte gate), §4.19-4 (effective timing), §4.19-5 ("the copy actually in effect"). The dated design note this block came out of (issue #596 slice A, 2026-11-16) has been digested into those sections and deleted.
 
-**`""` means "follow the built-in"** (the same semantics in both columns, no `NULL` ever appears in the DB): the read side therefore does **not need** to tell "not configured" from
+**`""` means "follow the built-in"** (the same semantics in all three columns, no `NULL` ever appears in the DB): the read side therefore does **not need** to tell "not configured" from
 `"configured as empty", `isDefault` has exactly one criterion (`text === ''`). An empty full-section override = **do not override** —— there is no
 configuration called "override with an empty document" (the identity line is appended by code, so the file is never empty). **The database carries no length CHECK on purpose** — the layering is the one migration 0036 established: physical absurdity is the DB's job to stop, while the product's acceptable range is policy that the **write side** enforces (§4.19-2). `updated_by` is a uuid **with no foreign key**, deliberately (migration `0043`: an administrator's row being deactivated or deleted must not take the configuration with it).
 
-**The effective timing is the whole value of this block**, the two differ from each other, and the page must show them one by one:
 
 | Block | DB column | Where it lands | Effective when |
 |---|---|---|---|
 | Full-section override of the platform convention | `agents_md_override` | replaces the body of `renderHomeAgentsMd()` (the identity line is still appended by code)| same as above |
 | Conversation-title prompt | `title_prompt` | the system used when `title-llm.js` sends the request | save ⇒ **the next rename** (manual "AI rename" and automatic rename share one parsing path)|
+| Coach judge prompt | `coach_judge_prompt` | the `system` message `coach-judge.js#judgeOnce` sends to the judge | save ⇒ **the next judgement** (read fresh every tick, falls back to the built-in when unreadable) |
 
 Same wording as §4.15: **no cache** —— materialisation and renaming read that row fresh every time ⇒ saving takes effect at once, and the write side needs no `invalidate()` either
 (there is nothing to invalidate). A missing table / a failed read / a read timeout ⇒ **fall back to the built-in** (`reason` below), **never a 500**:
@@ -4090,6 +4091,8 @@ a broken configuration surface must not take materialisation and renaming down w
                    "maxBytes": 16384, "bodyTokens": 4180, "templateTokens": 4180, "renderedLimitTokens": 16384 },
   "titlePrompt": { "text": "", "isDefault": true, "defaultText": "<the built-in TITLE_SYSTEM_PROMPT>",
                    "maxBytes": 2000, "bytes": 0 },
+  "coachJudgePrompt": { "text": "", "isDefault": true, "defaultText": "<the built-in JUDGE_SYSTEM_PROMPT>",
+                        "maxBytes": 4000, "bytes": 0 },
   "readonly":    [ { "key": "runnerSystemPrompt" }, { "key": "childSystemPrompt" },
                    { "key": "toolDescriptions" }, { "key": "engineNotices" } ],
   "updatedAt": null, "updatedBy": null, "reason": "no_row"
@@ -4116,11 +4119,12 @@ one template edit changes it (the built-in template's truth lives in `materializ
 | `agentsMd.isOverridden` | `override !== ''`. The page must mark "deviates from the built-in template" explicitly and offer a "restore the built-in" button |
 | `agentsMd.templateBytes` / `effectiveBytes` | both are **the byte size of the whole file rendered with the fixed example workstation name `example`**: in the default state the two numbers are identical, after an override the difference is the net change. ⚠ This is the **preview** wording; **the write-side gate does not use that name**, see §4.19-3 |
 | `agentsMd.effectiveText` | that same "full text in effect now", rendered with the fixed example name `example` ⇒ **zero timestamps, zero run ids** (the page must be able to diff the text and tests must be able to assert it; this text goes into the system slot of the model request, and dynamic values would invalidate the whole prompt cache)|
-| `*.maxBytes` | that cell's **write-side** byte ceiling (`null` for the override: the only limit is the token gate; 2000 for the title prompt). There is no CHECK in the DB, this is the gate |
+| `*.maxBytes` | that cell's **write-side** byte ceiling (`null` for the override: the only limit is the token gate; 2000 for the title prompt; 4000 for the coach-judge prompt). There is no CHECK in the DB, this is the gate |
 | `agentsMd.bodyTokens` | **the token count of the body actually injected right now** (`override || built-in template`), estimated with the **engine's own** `estimateTokens` from `erix-agent` (CJK 1.5 tok/char, non-CJK 3.5 char/tok, ×1.15, ceil). The console shows this number against `renderedLimitTokens` (#1153) |
 | `agentsMd.templateTokens` | the **worst-case** token count of the built-in template (the larger of the zh / en bodies, zh ≈ 4180 > en ≈ 3019) — what the write-side gate charges when `override` is empty (single source of truth: `agentsMdTemplateWorstTokens()` in `portal/src/materializer.js`) |
 | `agentsMd.renderedLimitTokens` | the write-side ceiling on the **injected body** in **tokens** = `16384`. ⚠ **No longer equal** to `AGENTS_MD_MAX_FILE_BYTES` in `runner/lib/agents-md.js` (that one is the **byte** ceiling on the on-disk project `AGENTS.md`, unchanged here) — the two 16384 are a numeric coincidence with different units; criterion `P9` now checks they guard **separate planes**, no cross-package equality |
 | `titlePrompt.defaultText` | the full built-in `TITLE_SYSTEM_PROMPT` (when `""`, this is what is actually sent out)|
+| `coachJudgePrompt.text` / `isDefault` / `defaultText` | the judge system's DB value (`""` = follow the built-in `JUDGE_SYSTEM_PROMPT`) / whether that cell follows the built-in / the full built-in `JUDGE_SYSTEM_PROMPT` (**only the system is opened, NOT the trailing `COACH_VERDICT` output contract**, #1162)|
 | `readonly[]` | those 4 entries whose **online override is not opened in the first phase**, **only `key` is given**: the portal image does not contain `runner/` (`portal/Dockerfile` only does `COPY portal/ portal/`), so they are unreadable at runtime ⇒ showing the full text would be a lie. The human-facing wording lives in the frontend i18n (zh + en)|
 | `updatedAt` / `updatedBy` | the time and the operator of the last save; "never saved" (= `updated_by IS NULL`, i.e. **there is no writer**, not "there is no such row") ⇒ both fields are `null` together; see the note above and criterion `P14` |
 
@@ -4134,7 +4138,7 @@ workstation name `example` — they are for display only and are **not** the gat
 `PUT` (`rendered_tokens` / `render_limit_tokens`) as the authority.
 | `reason` | `null` (the DB is in effect) / `no_row` (not configured) / `read_failed` (the table is missing or the DB threw) / `read_timeout` (the query went out but nothing came back within `PLATFORM_PROMPTS_READ_TIMEOUT_MS`). The three fallbacks are **pairwise distinguishable**: calling "the DB is stuck" "the console has not been configured yet" sends the on-call person off to configure a value while the real fault is in the connection |
 
-#### 4.19-2 `PUT /api/admin/prompts/{agents-md,title-prompt}`
+#### 4.19-2 `PUT /api/admin/prompts/{agents-md,title-prompt,coach-judge-prompt}`
 
 ```
 PUT /api/admin/prompts/agents-md
@@ -4157,10 +4161,10 @@ Content-Type: application/json
 ⚠ **No new error code**: every failure in this section is one of the existing `validation_failed` / `forbidden` /
 `method_not_allowed` / `internal` / `rate_limited` (`details.field` is what says which cell).
 
-**Rate limiting (#664)**: each of the two `PUT` routes carries its own `createRateLimiter` (the wording follows login / `mailtest` / `tls*`);
+**Rate limiting (#664)**: each of the three `PUT` routes carries its own `createRateLimiter` (the wording follows login / `mailtest` / `tls*`);
 the read-only `GET /api/admin/prompts` **is not rate limited**. What is limited is **successful saves** (`createRateLimiter` has only
 `recordFailure` as its counting entry) —— an out-of-bounds or wrongly shaped `400` has no fan-out, so it is **not counted and burns no quota**.
-Key = `platformPrompt:<endpoint slug>:<operator id>` ⇒ **the two endpoints count independently**, different administrators do not affect each other.
+Key = `platformPrompt:<endpoint slug>:<operator id>` ⇒ **the three endpoints count independently**, different administrators do not affect each other.
 
 The shape of the over-threshold response (the same 429 envelope as login / `mailtest`):
 
@@ -4241,7 +4245,7 @@ predicate as the full rebuild) gets a re-materialisation enqueued (`outbox.js#en
 the setting itself is the truth, a failed enqueue only means "it converges at the full rebuild of the next portal restart" ⇒ it must catch + warn, and report the count
 back to the frontend. **Semantics**: `materializeEnqueued` is the **number of rows actually enqueued**, and `0` has two meanings —— "there is not a single enabled
 workstation" or "the notification did not go out (it was saved)", and at `0` the page must say **"saved, but materialisation was not notified"**, it may not say "already in effect".
-`title-prompt` involves no materialisation ⇒ always `0` (the key is still there: the frontend has only one shape).
+`title-prompt` involves no materialisation ⇒ always `0` (the key is still there: the frontend has only one shape). `coach-judge-prompt` likewise involves no materialisation ⇒ always `0`, and it takes effect on the **next judgement** (the judge reads `readCoachJudgePrompt` fresh every tick, falls back to the built-in when unreadable, and waits for no run and notifies no materialisation).
 
 ⚠ **The boundary measured on real hardware for renaming (261117, the merged branch image)**:
 the prompt an administrator writes **is not a guard**, it also changes the model's output habits.
@@ -4267,9 +4271,9 @@ both the "the setting is in effect while there is no audit row" window and the "
 
 > Implementation: `portal/src/platform-prompts.js` (the read side + the write side + two rendering gates + the read timeout + the same CTE for save and audit +
 > the enqueue notification), `portal/src/materializer.js` (`renderHomeAgentsMd({fdeName, override})` +
-> the rendering budget + reading it fresh at materialisation time), `portal/src/http.js` (the three endpoints), `portal/src/title-llm.js` +
+> the rendering budget + reading it fresh at materialisation time), `portal/src/http.js` (the four endpoints), `portal/src/title-llm.js` +
 > `sessions.js` + `session-title.js` (the renaming chain takes the value in effect in the DB; **a prompt is not a guard**, `sanitizeTitle` still runs before persisting),
-> `deploy/migrations/0043-platform-prompts.sql`.
+> `deploy/migrations/0043-platform-prompts.sql`, `portal/src/coach-judge.js` + `portal/src/coach-loop.js` (the judge chain consumes the DB-effective value via `readCoachJudgePrompt`; **only the system is opened, the trailing `COACH_VERDICT` output contract is fixed in code**), `deploy/migrations/0059-coach-judge-prompt.sql`.
 > ⚠ `materializer.js` ⇄ `platform-prompts.js` are a **two-way reference**: both sides use the other's exports only **inside function bodies**,
 > whoever reads the other's binding once at module top level hits a TDZ at evaluation time (criterion `P11` starts two child processes and loads once in each order to pin it).
 > Unit tests: `portal/test/platform-prompts.test.js` (the cells `P1`–`P15` and their variants + `T1`/`T1b` + `D1`),

@@ -26,7 +26,7 @@
 //   5. **产品上限不在 DB CHECK，在这里**（分层见 0040 头注释）。两条闸：字段自身上限（字节）+
 //      **本次注入正文**（`override || 内置模板`）≤ `AGENTS_MD_INJECT_MAX_TOKENS`（**token**，261214-26）。
 //      第二条是必须的：注入正文过长会把 system prompt 撑爆——不拦就是「管理员写了一大段，直到某天
-//      发现它被切了一半」。token 闸按**最坏情况**（中 / 英模板取大）算，追加段与标识行不进闸。
+//      发现它被切了一半」。token 闸按**最坏情况**（中 / 英模板取大）算，标识行不进闸。
 //   6. **`AGENTS_MD_INJECT_MAX_TOKENS` 与 runner 的字节上限各自守各自的面**：本常量管注入正文的
 //      **token** 上限（引擎 `estimateTokens`），`runner/lib/agents-md.js` 的 `AGENTS_MD_MAX_FILE_BYTES`
 //      管盘上项目 `AGENTS.md` 的**字节**截断（261214-26 起两者不要求相等，判据 `P9` 从「跨包相等」
@@ -52,13 +52,17 @@ import {
 } from './materializer.js';
 import { enqueueMaterializeChange } from './outbox.js';
 import { TITLE_SYSTEM_PROMPT, titleSystemPromptFor } from './title-llm.js';
+// 教练判官内置 system 提示词 = 管理台第四格的可覆写内置默认。coach-judge.js 只 import
+// `./llm-chat.js` 与 `./coach.js`（两者都不 import 本模块）⇒ 无新循环；本模块**只在函数体里**
+// 读 `JUDGE_SYSTEM_PROMPT`（不在顶层求值期读，照 EXAMPLE_FDE_NAME 那条 TDZ 纪律）。
+import { JUDGE_SYSTEM_PROMPT } from './coach-judge.js';
 import { normalizeUserLocale } from './db.js';
 import { FDE_NAME_RE } from './projects.js';
 
 /**
  * 注入侧对「本次会被注入的那段正文」的 **token** 上限（issue #1153，261214-26）。
  *
- * 闸算的是「本次保存后会被注入的那段正文」= `override || 内置模板` 的 token 数（**追加段与标识行都不
+ * 闸算的是「本次保存后会被注入的那段正文」= `override || 内置模板` 的 token 数（**标识行不
  * 进 prompt ⇒ 不进这道闸**），用**引擎同一个**估算器 `estimateTokens`（见 `materializer.js`）。
  *
  * ⚠ 与 `runner/lib/agents-md.js` 的 `AGENTS_MD_MAX_FILE_BYTES`（= 16 KiB，**字节**）**已不是同一件事**：
@@ -73,6 +77,14 @@ export const OVERRIDE_MAX_BYTES = 16 * 1024;
 
 /** 标题提示词（`title_prompt`）的写侧上限：2000 字节（它是 system 提示，超这个数就该改代码不是改文案）。 */
 export const TITLE_PROMPT_MAX_BYTES = 2000;
+
+/**
+ * 教练判官 system 提示词（`coach_judge_prompt`）的写侧上限：4000 字节。
+ * 判官的语义判据 + 输出格式说明（不含被解析器固定的末行契约）实际用量约 1 KB，4000 字节留足余量；
+ * 它是 system 提示而非文档，超这个数就该改 `coach-judge.js` 的代码而不是往一格文案里堆——与
+ * `TITLE_PROMPT_MAX_BYTES` 同口径：上限只在写侧，DB 不写 CHECK（同迁移 0043 的分层）。
+ */
+export const COACH_JUDGE_PROMPT_MAX_BYTES = 4000;
 
 /**
  * 读超时默认值与旋钮名（`docs/env.md` §10.1 已登记）。
@@ -112,6 +124,10 @@ export const PROMPT_FIELDS = {
   },
   titlePrompt: {
     key: 'titlePrompt', column: 'title_prompt', maxBytes: TITLE_PROMPT_MAX_BYTES,
+    renders: false, materialize: false,
+  },
+  coachJudgePrompt: {
+    key: 'coachJudgePrompt', column: 'coach_judge_prompt', maxBytes: COACH_JUDGE_PROMPT_MAX_BYTES,
     renders: false, materialize: false,
   },
 };
@@ -194,7 +210,7 @@ function withReadTimeout(queryPromise, timeoutMs) {
     .finally(() => { if (timer) clearTimeout(timer); });
 }
 
-const SELECT_SQL = 'SELECT agents_md_override, title_prompt, updated_at, updated_by'
+const SELECT_SQL = 'SELECT agents_md_override, title_prompt, coach_judge_prompt, updated_at, updated_by'
   + ' FROM platform_prompts WHERE id = 1';
 
 /**
@@ -221,7 +237,7 @@ const ACTIVE_FDE_SQL = `SELECT id FROM users
  * `$6` 审计 action `$7` 审计 target。导出来是给真库集成脚本直接跑一遍那条语句（`P6b` 的 SQL 那半边）。
  */
 export const SAVE_SQL = `WITH snap AS (
-   SELECT agents_md_override, title_prompt
+   SELECT agents_md_override, title_prompt, coach_judge_prompt
      FROM platform_prompts
     WHERE id = 1
       FOR UPDATE
@@ -230,7 +246,10 @@ export const SAVE_SQL = `WITH snap AS (
                ELSE COALESCE(s.agents_md_override, '') END AS override,
           CASE WHEN $1 = 'title_prompt' THEN $2::text
                ELSE COALESCE(s.title_prompt, '') END AS title_prompt,
+          CASE WHEN $1 = 'coach_judge_prompt' THEN $2::text
+               ELSE COALESCE(s.coach_judge_prompt, '') END AS coach_judge_prompt,
           CASE WHEN $1 = 'agents_md_override' THEN COALESCE(s.agents_md_override, '')
+               WHEN $1 = 'coach_judge_prompt' THEN COALESCE(s.coach_judge_prompt, '')
                ELSE COALESCE(s.title_prompt, '') END AS prev_text
      FROM (SELECT 1 AS one) AS d LEFT JOIN snap AS s ON TRUE
    ), gate AS (
@@ -238,16 +257,17 @@ export const SAVE_SQL = `WITH snap AS (
            $4::bigint AS rendered_tokens
       FROM nxt
   ), upd AS (
-    INSERT INTO platform_prompts (id, agents_md_override, title_prompt, updated_at, updated_by)
-    SELECT 1, override, title_prompt, now(), $3::uuid
+    INSERT INTO platform_prompts (id, agents_md_override, title_prompt, coach_judge_prompt, updated_at, updated_by)
+    SELECT 1, override, title_prompt, coach_judge_prompt, now(), $3::uuid
       FROM gate
      WHERE gate.rendered_tokens <= $5::bigint
    ON CONFLICT (id) DO UPDATE
       SET agents_md_override = EXCLUDED.agents_md_override,
           title_prompt       = EXCLUDED.title_prompt,
+          coach_judge_prompt = EXCLUDED.coach_judge_prompt,
           updated_at         = now(),
           updated_by         = EXCLUDED.updated_by
-   RETURNING agents_md_override, title_prompt, updated_at, updated_by
+   RETURNING agents_md_override, title_prompt, coach_judge_prompt, updated_at, updated_by
  ), aud AS (
    INSERT INTO audit_log (actor_id, action, target, details)
    SELECT $3::uuid, $6::text, $7::text, jsonb_build_object(
@@ -263,7 +283,7 @@ SELECT (SELECT count(*) FROM upd)::int AS written,
        gate.rendered_tokens::int AS rendered_tokens,
        (SELECT count(*) FROM aud)::int AS audit_rows,
        gate.prev_text,
-       upd.agents_md_override, upd.title_prompt,
+       upd.agents_md_override, upd.title_prompt, upd.coach_judge_prompt,
        upd.updated_at, upd.updated_by
   FROM gate LEFT JOIN upd ON TRUE`;
 
@@ -283,6 +303,7 @@ export function resolveFromRow(row, { readError = null, timedOut = false } = {})
     return {
       override: text(row.agents_md_override),
       titlePrompt: text(row.title_prompt),
+      coachJudgePrompt: text(row.coach_judge_prompt),
       source: 'db',
       reason: null,
     };
@@ -290,7 +311,7 @@ export function resolveFromRow(row, { readError = null, timedOut = false } = {})
   // 超时排在 `no_row` 前面：到点没回时 `row` 也是 `null`，报 `no_row` 就是把「DB 卡住」说成
   // 「管理台还没配过」（运维会去配一个值，而真故障在连接上）。
   const reason = timedOut ? 'read_timeout' : readError ? 'read_failed' : 'no_row';
-  return { override: '', titlePrompt: '', source: 'builtin', reason };
+  return { override: '', titlePrompt: '', coachJudgePrompt: '', source: 'builtin', reason };
 }
 
 /**
@@ -388,6 +409,43 @@ async function ownerLocaleOfFde(pool, fdeName, { log, timeoutMs } = {}) {
 }
 
 /**
+ * 教练 loop 用：读**生效的**判官 system 提示词。永不抛，优先级 DB > 内置。
+ *
+ * - DB 里是非空文本 ⇒ 用 DB 值（`source: 'db'`）。
+ * - DB 里是 `''`（管理员选「跟随内置」）⇒ 回落 `JUDGE_SYSTEM_PROMPT`，`reason: null`（正常态，不是故障）。
+ * - 读超时 / 抛错 / 无行 ⇒ 回落内置并分别标 `reason: 'read_timeout' | 'read_failed' | 'no_row'`，
+ *   让调用方能区分「DB 卡住」与「没配过」（同 `resolveFromRow` 的 `reason` 口径）。
+ *
+ * ⚠ 只影响 system 提示词；末行输出契约由 `coach-judge.js` 固定，不从这里取（改这段不会改解析）。
+ * 超时旋钮 / 回落策略与 `readTitlePrompt` 同一条（`readTimeoutMs` / `withReadTimeout`）。
+ */
+export async function readCoachJudgePrompt({ pool, log = console, timeoutMs = readTimeoutMs({ log }) } = {}) {
+  if (!pool || typeof pool.query !== 'function') {
+    return { text: JUDGE_SYSTEM_PROMPT, source: 'builtin', reason: 'read_failed' };
+  }
+  let result;
+  try {
+    result = await withReadTimeout(pool.query(SELECT_SQL), timeoutMs);
+  } catch (err) {
+    log?.debug?.(`[platform-prompts] 读教练判官提示词失败 ⇒ 回落内置（${err?.code ?? err?.message ?? err}）`);
+    return { text: JUDGE_SYSTEM_PROMPT, source: 'builtin', reason: 'read_failed' };
+  }
+  if (result === READ_TIMEOUT) {
+    log?.debug?.(`[platform-prompts] 读教练判官提示词超过 ${timeoutMs}ms 未返回 ⇒ 回落内置`);
+    return { text: JUDGE_SYSTEM_PROMPT, source: 'builtin', reason: 'read_timeout' };
+  }
+  const row = result?.rows?.[0];
+  if (!row) {
+    return { text: JUDGE_SYSTEM_PROMPT, source: 'builtin', reason: 'no_row' };
+  }
+  // `NOT NULL DEFAULT ''` ⇒ NULL 只可能是 schema 漂了，当「跟随内置」处理，不猜也不抛。
+  const raw = row.coach_judge_prompt;
+  const text = typeof raw === 'string' ? raw : '';
+  if (text === '') return { text: JUDGE_SYSTEM_PROMPT, source: 'builtin', reason: null };
+  return { text, source: 'db', reason: null };
+}
+
+/**
  * materializer 用：该工位这一份 `~/AGENTS.md` 的**生效文本**与它的两个输入。
  * 返回 `override` 是给 `buildFilePlan()` 传的（渲染本身由 `materializer.js` 做，
  * 它才是模板的真相源；`text` 是同一份渲染的结果，给 DTO / 单测 / 排障看）。
@@ -404,11 +462,10 @@ export async function resolveEffectiveAgentsMd({
     ...resolved,
     fdeName,
     locale: effectiveLocale,
-    // 工单 261214-21（用户 2026-12-14 拍板）：**注入的就是正文本身**——不加追加段、不加标识行。
+    // 工单 261214-21（用户 2026-12-14 拍板）：**注入的就是正文本身**——不加标识行。
     // 理由：管理台那个框要「所见即所注入」（用户原话：把当前 system prompt 丢进 textarea 让人编辑），
-    // 而追加段 / 标识行都是「文件时代」的产物：标识行说「本文件由平台生成、改动会被对账覆盖」——
-    // 平台已不再物化这个文件，这句话现在是假的；追加段则被 `users.locale` 必选后的
-    // `replyLocaleSection()` 取代（它才是回复语言的唯一开关）。
+    // 而标识行是「文件时代」的产物：它说「本文件由平台生成、改动会被对账覆盖」——
+    // 平台已不再物化这个文件，这句话现在是假的（追加段在 261214-31 已退役）。
     // `text` 保留（老字段，若干单测/排障还在读），但它**不再进 prompt**。
     body: resolved.override !== ''
       ? String(resolved.override)
@@ -484,6 +541,15 @@ export function toPlatformPromptsDto({ resolved, row = null, locale = 'zh-CN' })
       maxBytes: TITLE_PROMPT_MAX_BYTES,
       bytes: utf8Bytes(resolved.titlePrompt),
     },
+    // 教练判官：默认值是代码里的 `JUDGE_SYSTEM_PROMPT`（不随界面语言变，判官输出语言另说），
+    // 不涉物化 ⇒ 没有 agentsMd 那样的 token 闸字段；`materializeEnqueued` 恒 0（见 writeUpdateResult）。
+    coachJudgePrompt: {
+      text: resolved.coachJudgePrompt,
+      isDefault: resolved.coachJudgePrompt === '',
+      defaultText: JUDGE_SYSTEM_PROMPT,
+      maxBytes: COACH_JUDGE_PROMPT_MAX_BYTES,
+      bytes: utf8Bytes(resolved.coachJudgePrompt),
+    },
     readonly: READONLY_PROMPT_KEYS.map((key) => ({ key })),
     // ⚙ 「从未保存过」的定义是**没有写者**（`updated_by IS NULL`），不是「表里没有那一行」：
     //   0040 会 `INSERT … ON CONFLICT DO NOTHING` 种下 `id = 1`，而那一行的 `updated_at` 吃的是
@@ -525,7 +591,7 @@ export function assertJsonObjectBody(body) {
 /** 校验：字段名 + `text` 必须是**字符串**（`''` 合法 = 清空 / 跟随内置）+ 自身字节上限。 */
 function cleanTextField(fieldKey, body) {
   const spec = PROMPT_FIELDS[fieldKey];
-  if (!spec) fail('field', `未知字段：${String(fieldKey)}（只支持 agentsMd / titlePrompt）`, undefined, `unknown field: ${String(fieldKey)} (only agentsMd / titlePrompt are supported)`);
+  if (!spec) fail('field', `未知字段：${String(fieldKey)}（只支持 agentsMd / titlePrompt / coachJudgePrompt）`, undefined, `unknown field: ${String(fieldKey)} (only agentsMd / titlePrompt / coachJudgePrompt are supported)`);
   assertJsonObjectBody(body);
   const value = body.text;
   if (value === undefined || value === null) {
@@ -558,7 +624,7 @@ function renderLimitDetails(spec, renderedTokens) {
  * **一条写语句都不发**（fake pool 里 `INSERT INTO platform_prompts` 计数为 0）。
  *
  * 口径（261214-26 token 化 + 261214-30 评审返修）：
- *   * 注入正文 = `override || 内置模板`（追加段 / 标识行都不进 prompt）⇒ **只有写 `agents_md_override`
+ *   * 注入正文 = `override || 内置模板`（标识行不进 prompt）⇒ **只有写 `agents_md_override`
  *     这一格会改变注入正文**。写别的字段闸值恒 0（正文不变；那一格的旧值早在它自己被写时过了闸）。
  *   * 闸值是**本次要写进去的那个值本身**算出来的（`agentsMdGateRenderTokens(value)`，纯函数、不读库）
  *     ⇒ **没有 TOCTOU**：值就是要落库的值，不存在「预读的旧值 ≠ 锁行时的值」那一档
@@ -605,7 +671,7 @@ export async function enqueueMaterializeForAllFdes({ pool, log = console } = {})
 }
 
 /**
- * `PUT /api/admin/prompts/{agents-md,title-prompt}` 的写侧。
+ * `PUT /api/admin/prompts/{agents-md,title-prompt,coach-judge-prompt}` 的写侧。
  *
  * @param {object} opts `{ pool, field, text, actorId, log }`（`field` = DTO 键名）
  * @returns {Promise<{prompts:object, materializeEnqueued:number, renderedBytes:number}>}
@@ -617,10 +683,10 @@ export async function updatePlatformPrompts({ pool, field, text, actorId = null,
   locale = 'zh-CN',
 } = {}) {
   const spec = PROMPT_FIELDS[field];
-  if (!spec) fail('field', `未知字段：${String(field)}（只支持 agentsMd / titlePrompt）`, undefined, `unknown field: ${String(field)} (only agentsMd / titlePrompt are supported)`);
+  if (!spec) fail('field', `未知字段：${String(field)}（只支持 agentsMd / titlePrompt / coachJudgePrompt）`, undefined, `unknown field: ${String(field)} (only agentsMd / titlePrompt / coachJudgePrompt are supported)`);
   const value = cleanTextField(field, { text });
   // ★ 写侧 token 闸按**最坏情况**算：注入正文 = `override || 内置模板`，模板取中 / 英 token 更大的一份
-  //   （见 `agentsMdGateRenderTokens`）；追加段与标识行都不进 prompt ⇒ 不进这道闸（261214-26）。
+  //   （见 `agentsMdGateRenderTokens`）；标识行不进 prompt ⇒ 不进这道闸（261214-26）。
   //   DTO 的 `effectiveText`/`templateBytes` 仍是字节预览（契约 §6），与这道 token 闸是两件事。
   // 闸一（JS 预闸，**写之前**）：只有写覆写那一格会改变注入正文（纯函数、不读库 ⇒ 无 TOCTOU）。
   let gateTokens = 0;
@@ -629,7 +695,7 @@ export async function updatePlatformPrompts({ pool, field, text, actorId = null,
     if (gateTokens > AGENTS_MD_INJECT_MAX_TOKENS) {
       fail('text',
         `注入正文超过 token 上限 ${AGENTS_MD_INJECT_MAX_TOKENS} tokens（本次 ${gateTokens} tokens）`
-        + '——注入正文 = 覆写文或内置模板（按最坏情况中 / 英取大），追加段与标识行不进 prompt、不进这道闸'
+        + '——注入正文 = 覆写文或内置模板（按最坏情况中 / 英取大），标识行不进 prompt、不进这道闸'
         + '（已拒，**未写库**）',
         renderLimitDetails(spec, gateTokens),
         `the injected prompt body exceeds the ${AGENTS_MD_INJECT_MAX_TOKENS} token limit (this attempt: ${gateTokens} tokens)`
@@ -665,7 +731,7 @@ export async function updatePlatformPrompts({ pool, field, text, actorId = null,
     // （喂给 INSERT 的 SELECT 出 0 行），审计也是 0 行。报的错误与预闸逐字同形。
     fail('text',
       `注入正文超过 token 上限 ${AGENTS_MD_INJECT_MAX_TOKENS} tokens（本次 ${renderedTokens} tokens）`
-      + '——注入正文 = 覆写文或内置模板（按最坏情况中 / 英取大），追加段与标识行不进 prompt、不进这道闸',
+      + '——注入正文 = 覆写文或内置模板（按最坏情况中 / 英取大），标识行不进 prompt、不进这道闸',
       renderLimitDetails(spec, renderedTokens),
       `the injected prompt body exceeds the ${AGENTS_MD_INJECT_MAX_TOKENS} token limit (this attempt: ${renderedTokens} tokens)`
       + ' — the injected body is the override or the built-in template (worst case across zh / en);'
@@ -678,6 +744,7 @@ export async function updatePlatformPrompts({ pool, field, text, actorId = null,
   const resolved = resolveFromRow({
     agents_md_override: row.agents_md_override,
     title_prompt: row.title_prompt,
+    coach_judge_prompt: row.coach_judge_prompt,
   }, {});
   const dto = toResponseDto(toPlatformPromptsDto({  resolved, row, locale }));
   // `title-prompt` 不涉物化 ⇒ 不入队（`materializeEnqueued` 恒 0，键仍在：前端只有一套形状）。
