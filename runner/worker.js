@@ -48,6 +48,7 @@ import { createShellTools } from './lib/shell-tools.js';
 // 故能被 portal 侧测试跨目录 import 同一份口径）。#690：只读面与快照是两件事，快照删了、这里留。
 import { isReviewOnly, filterReviewExecutors, filterReviewSchemas } from './lib/review-tools.js';
 import { replyLocaleSection } from './lib/reply-locale.js'; // issue #1031：账号语言偏好 ⇒ 强制回复语言（纯函数，见该文件）
+import { engineLocaleKnobs } from './lib/engine-locale-knobs.js'; // issue #1177 ②：同一份 locale ⇒ 引擎的两个语言叶子（纯函数，见该文件）
 import { renderRunContextSection } from './lib/run-context.js'; // 决策者 2026-12-14：把「本次 run 在哪个 folder」写进 system
 import { foldMinTokensFor, TOOL_RESULT_TTL_ROUNDS } from './lib/fold-knobs.js'; // 261214-29：折叠旋钮按上下文窗口比例算（主 run 与子 run 同源）
 import { createNotesTools } from './lib/notes-tools.js';
@@ -157,6 +158,11 @@ const SYSTEM_PROMPT = `你是运行在 FDE 工作台容器中的编码 agent，�
 // 生成逻辑抽在 lib/reply-locale.js（纯函数，可单测）；这里只把 env 喂进来。
 const RUN_LOCALE = process.env.RUN_LOCALE;
 const localeSection = replyLocaleSection(RUN_LOCALE);
+// issue #1177 第二片：同一个 `RUN_LOCALE` 还喂**引擎自己写出的文字**的两个语言叶子 ——
+// `config.run.controlTextLanguage`（引擎注入的控制文案）与 `config.run.reflection.judgeOutputLanguage`
+// （评审判官建议正文的语言）。没设 locale / 脏值 ⇒ `{}` ⇒ 下面两处展开什么都不加，`config` 与改动前
+// **逐字节相同**（生成逻辑在 lib/engine-locale-knobs.js，纯函数可单测；那里也记了两个叶子为何取值不同）。
+const LOCALE_KNOBS = engineLocaleKnobs(RUN_LOCALE);
 
 // issue #608 §6.1：等 agentd 代取配置的上限。为什么必需：`ipcRequest` 本身无超时，
 // agentd 一旦卡住，worker 就永远停在「还没开始跑」——而那比「本次 run 没 MCP」严重得多。
@@ -1670,6 +1676,10 @@ async function startRun(msg) {
           // 5 个文件工具挂起时同样不重放（写文件是幂等的，少跑一次比多跑一次安全，模型可自行重试）。
           // 口径钉在 runner/test/replay-policy.test.js。
           replayPolicy: 'per-tool-declaration',
+          // issue #1177 ②：引擎控制文案的语言（`config.run.controlTextLanguage`，值域 `"auto"|"zh"|"en"`，
+          //   非法值构造函数直接 `TypeError`：`orchestrator.js:2349-2350`）。三元展开 ⇒ 没设 locale 时
+          //   **键根本不存在**（不是 `controlTextLanguage: undefined`，那样会多出一个「显式给了个空值」的假相）。
+          ...(LOCALE_KNOBS.controlTextLanguage !== undefined ? { controlTextLanguage: LOCALE_KNOBS.controlTextLanguage } : {}),
           // 8) reflection 显式传（§6.3-8）。judge（扩轮）已开：用户 2026-09-22 拍板，
           // 推翻「P1 mock 关 judge」决策（issue #43）——每轮 end_turn 走 round judge 评估，
           // nearLimit 时可 extend 扩轮；judgeIntercept 默认开（工具透明审计）。judge 输出非法
@@ -1682,7 +1692,12 @@ async function startRun(msg) {
           // 取数面已在 `portal/src/session-view.js` 里排掉（界面上不显示，也不当用户原话去起标题）。
           // 0.28 起三个**数据**成员住在这里（`config.run.reflection.*`）；两个被引擎**调用**的成员
           // （`onReflection` / `judge.provider`）才属 `capabilities`——本站两个都不传。
-          reflection: { enabled: true, roundJudge: true, judgeDoneAdvisory: true },
+          // issue #1177 ②：`judgeOutputLanguage` 被**逐字**写进判官提示词的语言要求（「必须使用 <value> 书写」），
+          //   所以给可读语言名（`English` / `中文`），同上一条：没设 locale ⇒ 键不存在，反射层行为逐字节不变。
+          reflection: {
+            enabled: true, roundJudge: true, judgeDoneAdvisory: true,
+            ...(LOCALE_KNOBS.judgeOutputLanguage !== undefined ? { judgeOutputLanguage: LOCALE_KNOBS.judgeOutputLanguage } : {}),
+          },
         },
       },
       // 6) 回调：全桥接到 IPC event（§6.3-6）。

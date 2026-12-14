@@ -361,9 +361,12 @@ async function loadResolved({ pool, log, timeoutMs } = {}) {
 // 这条读取在**每次改名、每次物化**的路径上，一个没设语言的库不该把日志刷满（口径同读超时）。
 // 故这两个函数**永不抛**，也不区分「无行」与「查失败」——两者落到的都是中文，分开没有可动作的差别。
 //
-// 模块内部工具，**不导出**：调用方只有本文件的三个解析入口（`resolveEffectiveTitlePrompt` /
-// `resolveEffectiveAgentsMd`）与 `toPlatformPromptsDto` 的 locale 入参；
-// 导出去会让 `http.js` 自己拼「先查语言再渲染」的两步，而这两步的顺序只该有一份。
+// 模块内部工具，**只有一个例外导出**：`ownerLocaleOfUser` 被 `coach-loop.js` 的默认 judge 直接 import
+//   （issue #1177 ②：教练判官的**建议正文语言**也按会话属主的 `users.locale`）——那是「先查语言再渲染」
+//   的另一个消费点，但 SQL 与归一只能有一份真相，所以导出读函数而**不是**复制一份 SQL。
+//   `ownerLocaleOfFde` 仍不导出：它的调用方只有本文件的解析入口（`resolveEffectiveTitlePrompt` /
+//   `resolveEffectiveAgentsMd`）与 `toPlatformPromptsDto` 的 locale 入参；
+//   把“按 fde 名查”也导出去，会让 `http.js` 自己拼「先查语言再渲染」的两步，而这两步的顺序只该有一份。
 // ---------------------------------------------------------------------------
 
 const USER_LOCALE_BY_ID_SQL = 'SELECT locale FROM users WHERE id = $1';
@@ -396,8 +399,13 @@ async function readOwnerLocale(pool, sql, arg, { log = console, timeoutMs = read
   return localeOfRow(result?.rows);
 }
 
-/** 属主语言：读不到 / 无行 / 脏值 ⇒ null（调用方落回 zh-CN）。永不抛。 */
-async function ownerLocaleOfUser(pool, userId, { log, timeoutMs } = {}) {
+/**
+ * 属主语言：读不到 / 无行 / 脏值 ⇒ null（调用方落回 zh-CN）。**永不抛**。
+ *
+ * 已导出（issue #1177 ②）：`coach-loop.js` 的默认 judge 用它拿会话属主语言 ⇒ 判官建议正文的语言。
+ * “永不抛”是它被接进判定路径的前提：语言只是文案开关，读失败不该打死一次判定。
+ */
+export async function ownerLocaleOfUser(pool, userId, { log, timeoutMs } = {}) {
   if (userId == null || userId === '') return null;      // 没传属主 ⇒ 不查库（既有调用点零额外查询）
   return readOwnerLocale(pool, USER_LOCALE_BY_ID_SQL, userId, { log, timeoutMs });
 }
