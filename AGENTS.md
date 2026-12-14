@@ -112,7 +112,7 @@ docs/       # docs map docs/README.md + design/ + api/ + data/ + ops/ + deploy/ 
 - **Evidence and rationale state the shape, not the value**: acceptance bookkeeping writes "sent to the email bound to that account and received", **not** the email address /
   hostname / absolute path / port; a comment writes "the stock has ones with underscores", **not** the real directory name / container name / entry address.
   **Evidence paragraphs are the concentration camp of identity and coordinates.**
-- **Handoff notes do not land in `docs/`** — they are temporary by nature, so they live in the **issue (or the PR body)**, not in the doc library; whatever in a handoff is worth keeping permanently goes into the living doc for that topic, without a date. user ruling 2026-12-14, #1024; the existing dated handoff pages are gone (user ruling 2026-12-14, #1024).
+- **Handoff notes do not land in `docs/`** — they are temporary by nature, so they live in the **issue (or the PR body)**, not in the doc library; whatever in a handoff is worth keeping permanently goes into the living doc for that topic, without a date (user ruling 2026-12-14, #1024; the dated handoff pages that used to sit in `docs/ops/` are gone).
 
 ### 6.1 Code PR Review Requirements (the main agent must finish these personally before merging; doc PRs are not required)
 
