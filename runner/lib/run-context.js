@@ -43,6 +43,9 @@ function realpathOr(value) {
   }
 }
 
+/** 控制字符（含换行 / U+2028 / U+2029）：路径里出现它们就能把提示词的行结构打断。 */
+const CONTROL_CHARS_RE = /[\u0000-\u001f\u007f\u2028\u2029]/;
+
 /** 代码跨度安全：路径里带反引号就改用双引号包（不修改路径本身）。 */
 function quote(p) {
   return p.includes('`') ? `"${p}"` : `\`${p}\``;
@@ -61,8 +64,11 @@ export function renderRunContextSection(options) {
   // 只认绝对路径：相对写法会被 `path.resolve` 悄悄按 **worker 自己的 cwd** 解析，给出一个与本次 run
   // 无关的目录（比不给更坏）。agentd 下发的 RUN_START.cwd 恒为绝对路径，这一支是防线不是常态。
   if (typeof cwd !== 'string' || cwd.trim() === '' || !path.isAbsolute(cwd)) return '';
+  // 含控制字符的 cwd 整段降级：换行 / 行分隔符能把路径行拆开、往提示词里注入额外行。
+  if (CONTROL_CHARS_RE.test(cwd)) return '';
   const abs = realpathOr(path.resolve(cwd));
   const homeAbs = typeof home === 'string' && home.trim() !== '' && path.isAbsolute(home)
+    && !CONTROL_CHARS_RE.test(home)
     ? realpathOr(home)
     : '';
   // `~` 写法只在**确实在家目录之下**时给：越界时硬拼一个 `~/…` 会把模型指到一个不存在的位置。
