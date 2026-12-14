@@ -547,12 +547,17 @@ function docsFirstSection(prompt) {
 test("system prompt tells the agent to look at the project docs before acting", () => {
   const prompt = extractSystemPrompt(fs.readFileSync(path.join(RUNNER_DIR, "worker.js"), "utf8"));
   const section = docsFirstSection(prompt);
-  assert.match(section, /docs\//);
+  // 第 1 条本身：接到任务先用文件工具读项目文档（不能只靠第 4 条里出现的 `docs/` 蒙过）
+  assert.match(section, /接到任务[^\n]{0,40}用文件工具[^\n]{0,40}文档/, '必须先读项目文档这条行为要点要在第 1 条里站着');
   assert.match(section, /四格/);
-  assert.match(section, /这一轮不要开工|先跟用户把方案聊清楚/);
+  // 两条硬约束分开钉：缺格先聊方案 与 这一轮不要开工，缺任何一条都该红
+  assert.match(section, /先跟用户把方案聊清楚/);
+  assert.match(section, /这一轮不要开工/);
   assert.match(section, /最多问\s*\d+\s*个问题|最多\s*\d+\s*个/);
   assert.match(section, /候选|选/);
   assert.match(section, /写进项目文档|写回|写进[^\n]{0,8}docs/);
   assert.match(section, /不许自评/);
   assert.match(section, /文档跟事实不符时先说|哪一页哪一句、跟什么不符/);
+  // 与「交付规则」第 6 条（回复语言跟随用户）不得冲突：本节不许规定某个固定句式
+  assert.doesNotMatch(section, /直接说「/, '本节不许把某个中文固定句式写成必答（否则英文任务无法同时满足语言规则）');
 });
