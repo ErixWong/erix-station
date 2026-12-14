@@ -40,6 +40,10 @@ import { claimMacroRun } from './macros.js';
 // issue #1031：账号语言设定（`users.locale`）⇒ 下行到 ticket 供 worker 强制回复语言。
 // `locale.js` 零依赖（不 import 任何 portal/src 模块），不成环。
 import { normalizeLocale } from './locale.js';
+// issue #261214-21：平台提示词（`platform_prompts` 一行 → 渲染正文）随 claim ticket 下行。
+// 必须复用 portal 那**一份**渲染入口（它内部才是 `materializer.js#renderHomeAgentsMd`），
+// 在 runner 侧另抄一份模板就是长出第二个会过期的真相源。
+import { resolveEffectiveAgentsMd } from './platform-prompts.js';
 
 const LEASE_SECONDS = 90; // ⚠️ runner §4.2（待决策者确认）
 const REAPER_INTERVAL_MS = 15000; // run 租约 reaper 扫描间隔（lease 90s 的 1/6，schema.sql §8 注释）
@@ -156,6 +160,7 @@ export function validateTransition(from, to) {
  *  run.cwd）。 */
 export function assembleTicket({
   queueId, claimToken, leaseUntil, run, project, message, attempts, gitIdentity, baseDomain,
+  agentsMd,
 }) {
   const gitName = typeof gitIdentity?.display_name === 'string' && gitIdentity.display_name.length > 0
     ? gitIdentity.display_name
@@ -198,6 +203,11 @@ export function assembleTicket({
       resume: attempts > 1,
       attachments: Array.isArray(message?.attachments) ? message.attachments : [],
       ...(gitName || gitEmail ? { git_identity: { name: gitName, email: gitEmail } } : {}),
+      // issue #261214-21：**平台提示词正文**（DB 一份 → run 启动注入）。值是 portal 侧渲染好的整份正文，
+      // worker 直接当系统提示词的「平台约定」段逐字用，不再去读 `~/AGENTS.md` 那份文件。
+      // 与 `locale` / `git_identity` 同一手法：渲染不出来（读库失败 / 没有工位名）⇒ **整个键不出现**，
+      // 既有 ticket 形状逐字节不变，旧 agentd 也照常工作。
+      ...(typeof agentsMd === 'string' && agentsMd !== '' ? { agents_md: agentsMd } : {}),
     },
   };
 }
@@ -393,10 +403,34 @@ async function tryClaim(pool, { container, user, capacity, now = new Date(), bas
   // 事务内落树），注入成为死重；thinking 模型还会因 `reasoning_content must be passed back` 被上游拒
   // （deploy/migrations/0007 头部实证）。会话上下文唯一来源 = transcript resume。
 
+  // issue #261214-21：平台提示词在 **run 启动时**注入。渲染走 portal 唯一那份入口
+  // （`platform-prompts.js#resolveEffectiveAgentsMd` ⇒ `materializer.js#renderHomeAgentsMd`），
+  // 与「盘上那份文件」用的是同一个函数、同一份 DB 输入 ⇒ 两边不可能漂。
+  // 语言取容器属主的 `users.locale`（`authenticateContainer` 已顺带 JOIN 取出 ⇒ 零额外查询），
+  // 归一后传进去；脏值 ⇒ `undefined` ⇒ 由 `resolveEffectiveAgentsMd` 自己按工位属主查（今天的行为）。
+  // 代价：每次 claim 多一条 `SELECT ... FROM platform_prompts`（claim 是「每个 run 一次」，不是每轮）。
+  // 纪律：**绝不因为渲染不出来而阻断 claim**——抛出去 ⇒ ticket 发不出去 ⇒ run 卡在队列里。
+  let agentsMd = null;
+  try {
+    const seatName = typeof container?.fde_name === 'string' ? container.fde_name : '';
+    if (seatName === '') {
+      // 没有工位名就渲染不出标识行（会落示例名 `example`），宁可不注入也不给一份署名错的正文。
+      log?.warn?.('[internal] no fde_name on container, claim ticket ships without agents_md');
+    } else {
+      const eff = await resolveEffectiveAgentsMd({
+        pool, fdeName: seatName, locale: normalizeLocale(user?.locale) ?? undefined, log,
+      });
+      if (typeof eff?.text === 'string' && eff.text !== '') agentsMd = eff.text;
+    }
+  } catch (err) {
+    log?.warn?.(`[internal] platform prompt render failed, claim ticket ships without agents_md: ${String(err?.message ?? err)}`);
+  }
+
   return assembleTicket({
     queueId: row.queue_id,
     claimToken: row.claim_token,
     leaseUntil: row.lease_until,
+    agentsMd,
     run: { id: runRow.id, session_id: runRow.session_id, model: runRow[SESSION_BOUND_MODEL_COLUMN] ?? null, cwd: runRow.cwd ?? null,
       max_rounds: runRow.max_rounds ?? null, review_only: runRow.review_only === true ? true : null },
     project,
