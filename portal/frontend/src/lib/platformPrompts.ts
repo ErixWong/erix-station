@@ -75,6 +75,11 @@ export interface PromptBlock {
 /** 整段覆写那一块（`agentsMd`）：除文本外还要能显示「整份文件多大、上限多大、生效全文」。 */
 export interface AgentsMdBlock {
   override: string;
+  /** 工单 261214-21：**本次注入的那份正文**（有覆写就是覆写，否则内置按语言选）。
+   *  管理台那个框显示/编辑的就是它——「所见即所注入」。 */
+  body: string;
+  /** 内置默认正文（「填入默认值」按钮用）。 */
+  defaultBody: string;
   /** `= (override !== '')`，前端派生。页面据此显示「已偏离内置模板」。 */
   isOverridden: boolean;
   isDefault: boolean;
@@ -187,6 +192,8 @@ function normalizeAgentsMd(raw: unknown): AgentsMdBlock {
   const override = textOf(src.override);
   return {
     override,
+    body: textOf(src.body) !== '' ? textOf(src.body) : override,
+    defaultBody: textOf(src.defaultBody),
     isOverridden: override !== '',
     isDefault: override === '',
     templateBytes: safeIntOrNull(src.templateBytes),

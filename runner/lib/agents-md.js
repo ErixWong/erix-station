@@ -459,6 +459,29 @@ const SCOPE_LABEL = {
  * 抬头由**宿主**生成（不写进 `~/AGENTS.md` 正文）：正文归 materializer，抬头归 runner，两边不互相引用，
  * 避免第二份会漂的真相。返回值自带前导 `\n\n`（worker 侧是 `SYSTEM_PROMPT + agentsMdSection`）。
  */
+/**
+ * 工单 261214-21：**平台提示词**段的渲染（来源 = DB 一份、经 `RUN_START.agents_md` 注入）。
+ *
+ * 为什么单独一个函数而不是复用 `renderAgentsMdSection`：那一份是「AGENTS.md 文件链」的形状
+ * （每份文件一个 `### N. path` 标题 + 越界/截断记账），而平台提示词**只有一段正文**、没有文件、
+ * 没有链、没有截断口径。混用会把「这是文件」的语义漏给模型，模型就会去 `readFile ~/AGENTS.md`
+ * ——那个文件已经不再物化了。
+ *
+ * 口径：
+ *  - 正文**逐字**进 prompt（不 trim、不转义、不改写）；
+ *  - 空/非字符串 ⇒ 返回空串（旧 portal 不注入 ⇒ 逐字节等于改动前的 system）；
+ *  - 标题里明说「已在上下文里，不要去读文件」——这是本单要消掉的那个坑。
+ * @param {unknown} text `RUN_START.agents_md`（DB 渲染好的平台提示词正文）
+ * @returns {string} 以 `\n\n` 起头的段（可直接拼在 system 末尾），或空串
+ */
+export function renderPlatformPromptSection(text) {
+  if (typeof text !== 'string' || text.trim() === '') return '';
+  return `\n\n## 平台约定（平台提示词，随本次 run 注入）\n\n`
+    + '> 这一段就是平台约定正文，**已经在你的上下文里**：不要去 `readFile` 任何 `AGENTS.md` 去核对它'
+    + '（平台不再往家目录物化这个文件），也不要尝试修改它（平台所有，改动会在下一次 run 被覆盖）。\n\n'
+    + text;
+}
+
 export function renderAgentsMdSection({ blocks, notes = [], subdirHints = [] } = {}) {
   if (!Array.isArray(blocks) || blocks.length === 0) return '';
   const lines = [];

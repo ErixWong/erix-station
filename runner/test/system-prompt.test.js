@@ -270,8 +270,12 @@ test('SYSTEM_PROMPT 明确告知「平台约定已随本次 run 注入」，并�
     '「能读」这个断言必须与「家目录 / 只读例外」同句出现（正向锚整句意，不是只钉一个工具名）');
   assert.ok(linesMentioning(section, '~/.erix/ports.json').some((line) => /readFile/.test(line)),
     'ports.json 的读取手段不得在改版时丢掉（它是动态清单，不注入）——#259 起必须是 readFile');
-  assert.ok(linesMentioning(section, '~/AGENTS.md').some((line) => /readFile/.test(line)),
-    '复核手段不得丢：模型要确认注入的约定文件是否被改过，现在 readFile 就能读到');
+  // 工单 261214-21（用户 2026-12-14 拍板）：平台约定**不再物化成 `~/AGENTS.md`**——它随 run 启动
+  // 直接注入本提示词，盘上没有那份文件可读。所以这里钉的是**反向**：不许再让模型去 readFile 它
+  // （那是「教模型去读一个不存在的文件」），但平台约定确实已注入这句话必须留着。
+  assert.ok(!linesMentioning(section, '~/AGENTS.md').some((line) => /readFile/.test(line)),
+    '不得再让模型 readFile ~/AGENTS.md（平台已不再物化那个文件）');
+  assert.ok(section.includes('平台约定已随本次 run 注入'), '平台约定已注入这句话必须在场');
 });
 
 // ---------------------------------------------------------------------------

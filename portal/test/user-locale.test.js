@@ -31,10 +31,11 @@ afterEach(() => {
 
 // ---- normalizeUserLocale：归一化表的逐字钉（白名单在应用侧，DB 不锁）----
 test('normalizeUserLocale 归一化表逐字符合契约', () => {
-  // 清空：null / 空串 → null
-  assert.deepEqual(normalizeUserLocale(null), { ok: true, value: null });
-  assert.deepEqual(normalizeUserLocale(''), { ok: true, value: null });
-  assert.deepEqual(normalizeUserLocale('   '), { ok: true, value: null });
+  // 工单 261214-21（用户 2026-12-14 拍板）：**取消「跟随浏览器」**——null / 空串 / 空白一律拒。
+  // 旧契约把它们归一成 `null`（= 清空 = 跟随浏览器），而 run 里没有浏览器 ⇒ agent 侧等于没有语言指令。
+  for (const cleared of [null, '', '   ']) {
+    assert.deepEqual(normalizeUserLocale(cleared), { ok: false }, `${JSON.stringify(cleared)} 必须被拒（不再有「跟随浏览器」档）`);
+  }
   // 英文族（含地区/书写体后缀、大小写、下划线）→ en
   for (const v of ['en', 'EN', ' en ', 'en-US', 'en-GB', 'en_gb', 'en-us']) {
     assert.deepEqual(normalizeUserLocale(v), { ok: true, value: 'en' }, `${v} → en`);
@@ -198,7 +199,7 @@ async function makeUser(s, { login: name, role = 'fde', locale = undefined }) {
 }
 
 // ---- PATCH /api/me/locale 与 GET /api/me ----
-test('PATCH /api/me/locale：写 en → GET /api/me 回 en；写 null → 回 null', async () => {
+test('PATCH /api/me/locale：写 en → GET /api/me 回 en；写 null → 400（不再支持清空）', async () => {
   const s = await startServer({ users: [] });
   try {
     const { password } = await makeUser(s, { login: 'alice', locale: null });
@@ -218,14 +219,17 @@ test('PATCH /api/me/locale：写 en → GET /api/me 回 en；写 null → 回 nu
     me = await (await fetch(`${s.base}/api/me`, { headers: { cookie } })).json();
     assert.equal(me.user.locale, 'en');
 
+    // 工单 261214-21：`null`（= 旧的「跟随浏览器」）现在是 400，且**不改库**（仍是上一步写的 en）。
     r = await fetch(`${s.base}/api/me/locale`, {
       method: 'PATCH', headers: { cookie, 'Content-Type': 'application/json' },
       body: JSON.stringify({ locale: null }),
     });
-    assert.equal(r.status, 200);
-    assert.deepEqual(await r.json(), { locale: null });
+    assert.equal(r.status, 400, 'null 必须被拒（必须选一个语言）');
+    const errNull = await r.json();
+    assert.equal(errNull.error.code, 'validation_failed');
+    assert.equal(errNull.error.details.field, 'locale');
     me = await (await fetch(`${s.base}/api/me`, { headers: { cookie } })).json();
-    assert.equal(me.user.locale, null);
+    assert.equal(me.user.locale, 'en', '被拒的请求不许改动已有值');
   } finally { await s.close(); }
 });
 
@@ -234,7 +238,7 @@ test('PATCH /api/me/locale：归一化 en-US→en、zh_CN→zh-CN、""→null', 
   try {
     const { password } = await makeUser(s, { login: 'bob', locale: null });
     const { cookie } = await login(s, 'bob', password);
-    for (const [sent, expected] of [['en-US', 'en'], ['zh_CN', 'zh-CN'], ['zh-Hans', 'zh-CN'], ['', null]]) {
+    for (const [sent, expected] of [['en-US', 'en'], ['zh_CN', 'zh-CN'], ['zh-Hans', 'zh-CN']]) {
       const r = await fetch(`${s.base}/api/me/locale`, {
         method: 'PATCH', headers: { cookie, 'Content-Type': 'application/json' },
         body: JSON.stringify({ locale: sent }),
@@ -242,6 +246,12 @@ test('PATCH /api/me/locale：归一化 en-US→en、zh_CN→zh-CN、""→null', 
       assert.equal(r.status, 200, `${JSON.stringify(sent)} 应 200`);
       assert.deepEqual(await r.json(), { locale: expected }, `${JSON.stringify(sent)} → ${expected}`);
     }
+    // 工单 261214-21：空串过去是「清空」，现在与 null 同罪（400）。
+    const empty = await fetch(`${s.base}/api/me/locale`, {
+      method: 'PATCH', headers: { cookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ locale: '' }),
+    });
+    assert.equal(empty.status, 400, '空串必须被拒（不再有「清空」语义）');
   } finally { await s.close(); }
 });
 
@@ -276,7 +286,7 @@ test('PATCH /api/me/locale：错误体走 #803 双语（locale=en 时错误消�
     const err = (await r.json()).error;
     assert.equal(err.code, 'validation_failed');
     assert.equal(err.details.field, 'locale');
-    assert.equal(err.message, "locale must be 'zh-CN', 'en', or null", '英文文案');
+    assert.equal(err.message, "locale must be 'zh-CN' or 'en'", '英文文案（工单 261214-21：不再有 null 这一档）');
   } finally { await s.close(); }
 });
 
@@ -334,19 +344,19 @@ test('管理台 PATCH /api/admin/users/:id：locale 生效、审计留一条且�
     assert.equal(payload.user.locale, 'zh-CN');
     assert.equal(s.pool.users.find((u) => u.id === TGT_ID).locale, 'zh-CN');
 
-    // 清除：值应写「跟随浏览器」而不是字符串 "null"
+    // 工单 261214-21（用户 2026-12-14 拍板）：**「跟随浏览器」这一档取消**——`null` 现在是 400，
+    // 且**不改库、不写审计**（被拒的请求不能留下一条「改过」的账）。
     r = await fetch(`${s.base}/api/admin/users/${TGT_ID}`, { method: 'PATCH', headers: H, body: JSON.stringify({ locale: null }) });
     payload = await r.json();
-    assert.equal(r.status, 200);
-    assert.equal(payload.user.locale, null);
+    assert.equal(r.status, 400, 'null 必须被拒（必须选一个语言）');
+    assert.equal(payload.error.code, 'validation_failed');
+    assert.equal(payload.error.details.field, 'locale');
+    assert.equal(s.pool.users.find((u) => u.id === TGT_ID).locale, 'zh-CN', '被拒的请求不许改动已有值');
 
     const audits = s.pool.audit.filter((a) => a.action === 'admin.user_locale_updated');
-    assert.equal(audits.length, 2, '两次 locale 改动各留一条审计');
+    assert.equal(audits.length, 1, '只有那一次成功的改动留审计（被拒的 null 不记）');
     const first = JSON.parse(audits[0].details);
     assert.equal(first.locale, 'zh-CN');
-    const second = JSON.parse(audits[1].details);
-    assert.equal(second.locale, '跟随浏览器');
-    assert.notEqual(JSON.stringify(second.locale), 'null', '清除值不得记成字符串 "null"');
   } finally { await s.close(); }
 });
 

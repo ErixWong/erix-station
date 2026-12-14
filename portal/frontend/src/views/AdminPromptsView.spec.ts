@@ -46,6 +46,7 @@ function dto(over: Record<string, unknown> = {}): Record<string, unknown> {
     addendum: { text: '', isDefault: true, maxBytes: 8192, bytes: 0 },
     agentsMd: {
       override: '', isOverridden: false, isDefault: true,
+      body: 'BUILTIN-AGENTS-MD-BODY', defaultBody: 'BUILTIN-AGENTS-MD-BODY',
       templateBytes: 9231, effectiveBytes: 9231,
       effectiveText: 'EFFECTIVE-AGENTS-MD-FULL-TEXT',
       maxBytes: 16384, renderedLimitBytes: 16384,
@@ -67,6 +68,7 @@ function overriddenDto(over: Record<string, unknown> = {}) {
   return dto({
     agentsMd: {
       override: '- 收工前跑 smoke。', isOverridden: true, isDefault: false,
+      body: '- 收工前跑 smoke。', defaultBody: 'BUILTIN-AGENTS-MD-BODY',
       templateBytes: 9231, effectiveBytes: 9260,
       effectiveText: 'EFFECTIVE-AGENTS-MD-FULL-TEXT',
       maxBytes: 16384, renderedLimitBytes: 16384,
@@ -113,6 +115,8 @@ function savedDto(path: string, text: string): Record<string, unknown> {
     return dto({
       agentsMd: {
         override: text, isOverridden: text !== '', isDefault: text === '',
+        body: text === '' ? 'BUILTIN-AGENTS-MD-BODY' : text,
+        defaultBody: 'BUILTIN-AGENTS-MD-BODY',
         templateBytes: 9231, effectiveBytes: 9231,
         effectiveText: 'EFFECTIVE-AGENTS-MD-FULL-TEXT',
         maxBytes: 16384, renderedLimitBytes: 16384,
@@ -221,8 +225,10 @@ describe('F1 挂载只发 1 次 GET', () => {
     expect(gets(calls)[0].url).toBe(GET_PATH);
     expect(puts(calls)).toHaveLength(0);
     // 「三块都在跟随内置」+ 每卡的字节数与上限（少一条这一页就没价值）
-    expect(text(w, 'source-addendum')).toContain('跟随内置');
-    expect(text(w, 'bytes-addendum')).toContain('8 KiB');
+    expect(text(w, 'source-agentsMd')).toContain('跟随内置');
+    // 工单 261214-21：框里是注入正文（fixture 的 `BUILTIN-AGENTS-MD-BODY` = 22 B），不是空串。
+    expect(text(w, 'bytes-agentsMd')).toContain('22 B');
+    expect(exists(w, 'input-addendum')).toBe(false);
     expect(text(w, 'bytes-titlePrompt')).toContain('1.95 KiB');
     expect(text(w, 'agents-md-render-budget')).toContain('16 KiB');
     // 预算口径必须说清：DTO 那个数用示例名 `example` 渲染，而写侧闸按最长合法工位名算
@@ -246,7 +252,7 @@ describe('F1 挂载只发 1 次 GET', () => {
       : undefined));
     const w = await mountView();
     expect(exists(w, 'prompts-load-error')).toBe(true);
-    expect(exists(w, 'card-addendum')).toBe(false);
+    expect(exists(w, 'card-agentsMd')).toBe(false);
   });
 
   it('`reason` 三种回落各一句话，后端新增的 reason 不许塌成「没配过」', async () => {
@@ -267,16 +273,21 @@ describe('F1 挂载只发 1 次 GET', () => {
 describe('F2 保存后显示响应 DTO 的值，不是输入值', () => {
   it('输入「我敲的」，服务端回的是「落库的」⇒ 文本框变成后者', async () => {
     stubDefault(dto(), () => jsonResponse(200, dto({
-      addendum: { text: '落库的（RETURNING 那份）', isDefault: false, maxBytes: 8192, bytes: 30 },
+      agentsMd: {
+        override: '落库的（RETURNING 那份）', body: '落库的（RETURNING 那份）',
+        defaultBody: 'BUILTIN-AGENTS-MD-BODY',
+        isOverridden: true, isDefault: false, templateBytes: 9231, effectiveBytes: 9260,
+        effectiveText: 'EFFECTIVE-AGENTS-MD-FULL-TEXT', maxBytes: 16384, renderedLimitBytes: 16384,
+      },
       materializeEnqueued: 2,
     })));
     const w = await mountView();
-    await setDraft(w, 'addendum', '我敲的');
-    await click(w, 'save-addendum');
+    await setDraft(w, 'agentsMd', '我敲的');
+    await click(w, 'save-agentsMd');
 
-    expect(textareaEl(w, 'addendum').value).toBe('落库的（RETURNING 那份）');
-    expect(text(w, 'source-addendum')).toContain('DB 覆写');
-    expect(exists(w, 'saved-addendum')).toBe(true);
+    expect(textareaEl(w, 'agentsMd').value).toBe('落库的（RETURNING 那份）');
+    expect(text(w, 'source-agentsMd')).toContain('DB 覆写');
+    expect(exists(w, 'saved-agentsMd')).toBe(true);
   });
 
   it('保存失败时草稿保持用户写的内容（不许把他刚写的清空）', async () => {
@@ -284,11 +295,11 @@ describe('F2 保存后显示响应 DTO 的值，不是输入值', () => {
       field: 'text', max_bytes: 8192,
     }));
     const w = await mountView();
-    await setDraft(w, 'addendum', '一段越界的话');
-    await click(w, 'save-addendum');
+    await setDraft(w, 'agentsMd', '一段越界的话');
+    await click(w, 'save-agentsMd');
 
-    expect(textareaEl(w, 'addendum').value).toBe('一段越界的话');
-    expect(exists(w, 'saved-addendum')).toBe(false);
+    expect(textareaEl(w, 'agentsMd').value).toBe('一段越界的话');
+    expect(exists(w, 'saved-agentsMd')).toBe(false);
   });
 
   it('请求体只有一个 `text`（字符串，原样不 trim）', async () => {
@@ -337,7 +348,7 @@ describe('F3 覆写态与默认态文案不同 + 恢复内置', () => {
     expect(JSON.stringify(puts(calls)[0].body)).toBe('{"text":""}');
     // 恢复之后页面回到默认态（响应 DTO 就是新的真相）
     expect(exists(w, 'agents-md-follows')).toBe(true);
-    expect(textareaEl(w, 'agentsMd').value).toBe('');
+    expect(textareaEl(w, 'agentsMd').value).toBe('BUILTIN-AGENTS-MD-BODY');
   });
 
   it('「查看当前生效全文」默认收起，展开后是只读的 `effectiveText` 且可复制', async () => {
@@ -362,40 +373,52 @@ describe('F3 覆写态与默认态文案不同 + 恢复内置', () => {
 describe('F4 materializeEnqueued=0 的警告不许静默', () => {
   it('保存追加段回 0 ⇒ 出现「已保存，但物化未通知（portal 重启后全量重建收敛）」', async () => {
     stubDefault(dto(), () => jsonResponse(200, dto({
-      addendum: { text: '- 收工前跑 smoke。', isDefault: false, maxBytes: 8192, bytes: 24 },
+      agentsMd: {
+        override: '- 收工前跑 smoke。', body: '- 收工前跑 smoke。', defaultBody: 'BUILTIN-AGENTS-MD-BODY',
+        isOverridden: true, isDefault: false, templateBytes: 9231, effectiveBytes: 9260,
+        effectiveText: 'EFFECTIVE-AGENTS-MD-FULL-TEXT', maxBytes: 16384, renderedLimitBytes: 16384,
+      },
       materializeEnqueued: 0,
     })));
     const w = await mountView();
-    await setDraft(w, 'addendum', '- 收工前跑 smoke。');
-    await click(w, 'save-addendum');
+    await setDraft(w, 'agentsMd', '- 收工前跑 smoke。');
+    await click(w, 'save-agentsMd');
 
-    expect(text(w, 'materialize-addendum')).toContain('已保存，但物化未通知');
-    expect(text(w, 'materialize-addendum')).toContain('portal 重启后全量重建收敛');
-    expect(text(w, 'materialize-addendum')).not.toContain('已生效');
+    expect(text(w, 'materialize-agentsMd')).toContain('已保存，但物化未通知');
+    expect(text(w, 'materialize-agentsMd')).toContain('portal 重启后全量重建收敛');
+    expect(text(w, 'materialize-agentsMd')).not.toContain('已生效');
   });
 
   it('同一个保存回 2 ⇒ 那句不出现，改成「已通知 2 台」', async () => {
     stubDefault(dto(), () => jsonResponse(200, dto({
-      addendum: { text: '- 收工前跑 smoke。', isDefault: false, maxBytes: 8192, bytes: 24 },
+      agentsMd: {
+        override: '- 收工前跑 smoke。', body: '- 收工前跑 smoke。', defaultBody: 'BUILTIN-AGENTS-MD-BODY',
+        isOverridden: true, isDefault: false, templateBytes: 9231, effectiveBytes: 9260,
+        effectiveText: 'EFFECTIVE-AGENTS-MD-FULL-TEXT', maxBytes: 16384, renderedLimitBytes: 16384,
+      },
       materializeEnqueued: 2,
     })));
     const w = await mountView();
-    await setDraft(w, 'addendum', '- 收工前跑 smoke。');
-    await click(w, 'save-addendum');
+    await setDraft(w, 'agentsMd', '- 收工前跑 smoke。');
+    await click(w, 'save-agentsMd');
 
-    expect(exists(w, 'materialize-addendum')).toBe(true);
-    expect(text(w, 'materialize-addendum')).not.toContain('物化未通知');
-    expect(text(w, 'materialize-addendum')).toContain('已通知 2 个');
+    expect(exists(w, 'materialize-agentsMd')).toBe(true);
+    expect(text(w, 'materialize-agentsMd')).not.toContain('物化未通知');
+    expect(text(w, 'materialize-agentsMd')).toContain('已通知 2 个');
   });
 
   it('响应没带那个键 ⇒ 按「未通知」处理，不许说成已生效', async () => {
     stubDefault(dto(), () => jsonResponse(200, dto({
-      addendum: { text: 'x', isDefault: false, maxBytes: 8192, bytes: 1 },
+      agentsMd: {
+        override: 'x', body: 'x', defaultBody: 'BUILTIN-AGENTS-MD-BODY',
+        isOverridden: true, isDefault: false, templateBytes: 9231, effectiveBytes: 9260,
+        effectiveText: 'EFFECTIVE-AGENTS-MD-FULL-TEXT', maxBytes: 16384, renderedLimitBytes: 16384,
+      },
     })));
     const w = await mountView();
-    await setDraft(w, 'addendum', 'x');
-    await click(w, 'save-addendum');
-    expect(text(w, 'materialize-addendum')).toContain('没回 materializeEnqueued');
+    await setDraft(w, 'agentsMd', 'x');
+    await click(w, 'save-agentsMd');
+    expect(text(w, 'materialize-agentsMd')).toContain('没回 materializeEnqueued');
   });
 
   it('标题提示词的 `materializeEnqueued=0` 不说「物化未通知」（它本来就不涉物化）', async () => {
@@ -421,16 +444,16 @@ describe('F5 400 按 details.field 标红对应的框', () => {
       field: 'text', max_bytes: 8192, rendered_bytes: 20000, render_limit_bytes: 16384,
     }));
     const w = await mountView();
-    await setDraft(w, 'addendum', 'x'.repeat(9000));
-    await click(w, 'save-addendum');
+    // 工单 261214-21：这一格的上限是 16384（追加段那一卡没了）⇒ 越界样本要按它算。
+    await setDraft(w, 'agentsMd', 'x'.repeat(20000));
+    await click(w, 'save-agentsMd');
 
-    expect(textareaEl(w, 'addendum').getAttribute('aria-invalid')).toBe('true');
-    expect(textareaEl(w, 'agentsMd').getAttribute('aria-invalid')).not.toBe('true');
+    expect(textareaEl(w, 'agentsMd').getAttribute('aria-invalid')).toBe('true');
     expect(textareaEl(w, 'titlePrompt').getAttribute('aria-invalid')).not.toBe('true');
-    expect(text(w, 'field-error-addendum')).toContain('注入上限');
-    expect(useAdminStore().promptSaveField).toBe('addendum');
+    expect(text(w, 'field-error-agentsMd')).toContain('注入上限');
+    expect(useAdminStore().promptSaveField).toBe('agentsMd');
     // 越界的提前提示也在（不拦截：请求真的发出去了）
-    expect(exists(w, 'over-limit-addendum')).toBe(true);
+    expect(exists(w, 'over-limit-agentsMd')).toBe(true);
   });
 
   it('存整段覆写时的 400 标的是覆写那个框（`details.field` 不点卡片名 ⇒ 由发送方定）', async () => {
@@ -442,7 +465,6 @@ describe('F5 400 按 details.field 标红对应的框', () => {
     await click(w, 'save-agentsMd');
 
     expect(textareaEl(w, 'agentsMd').getAttribute('aria-invalid')).toBe('true');
-    expect(textareaEl(w, 'addendum').getAttribute('aria-invalid')).not.toBe('true');
   });
 
   it('认不出的 details.field ⇒ 不猜是哪个框（退化成整页一条错误）', async () => {
@@ -450,11 +472,11 @@ describe('F5 400 按 details.field 标红对应的框', () => {
       field: 'something_else',
     }));
     const w = await mountView();
-    await setDraft(w, 'addendum', 'x');
-    await click(w, 'save-addendum');
+    await setDraft(w, 'agentsMd', 'x');
+    await click(w, 'save-agentsMd');
 
     expect(useAdminStore().promptSaveField).toBeNull();
-    for (const field of ['addendum', 'agentsMd', 'titlePrompt']) {
+    for (const field of ['agentsMd', 'titlePrompt']) {
       expect(textareaEl(w, field).getAttribute('aria-invalid')).not.toBe('true');
     }
     expect(useAdminStore().promptSaveErr).toContain('请求体必须是对象');
@@ -463,8 +485,8 @@ describe('F5 400 按 details.field 标红对应的框', () => {
   it('500 不指字段（只有 400 才映射到框）', async () => {
     stubDefault(dto(), () => errorResponse(500, 'internal', '保存成功但审计写了 0 行'));
     const w = await mountView();
-    await setDraft(w, 'addendum', 'x');
-    await click(w, 'save-addendum');
+    await setDraft(w, 'agentsMd', 'x');
+    await click(w, 'save-agentsMd');
     expect(useAdminStore().promptSaveField).toBeNull();
     expect(useAdminStore().promptSaveErr).toContain('审计写了 0 行');
   });
@@ -527,41 +549,29 @@ describe('F6 只读卡：4 个 key 全渲染，且页面不含任何提示词全
   });
 });
 
-describe('F7 三条生效时机各不相同', () => {
-  it('三张卡各自的时机文案两两不同，各自点到自己的落点', async () => {
+describe('F7 生效时机各不相同', () => {
+  it('两张卡各自的时机文案不同，各自点到自己的落点', async () => {
     stubDefault(dto());
     const w = await mountView();
 
-    const addendum = text(w, 'timing-addendum');
-    const agentsMd = text(w, 'timing-agentsMd');
+    // 工单 261214-21：追加段那一卡已删 ⇒ 只剩「平台提示词」（下一次 run 注入）与「标题提示词」。
+    const prompt = text(w, 'timing-agentsMd');
     const title = text(w, 'timing-titlePrompt');
-    expect(addendum).not.toBe(agentsMd);
-    expect(addendum).not.toBe(title);
-    expect(agentsMd).not.toBe(title);
-
-    // 追加段：下一次 run
-    expect(addendum).toContain('下一次 run');
-    expect(addendum).not.toContain('改名');
-    // 整段覆写：也是下一次 run，但要说清「入队失败要等全量重建」这条与追加段不同的后果
-    expect(agentsMd).toContain('下一次 run');
-    expect(agentsMd).toContain('全量重建');
-    // 标题提示词：下一次改名，且不涉物化
+    expect(prompt).not.toBe(title);
+    expect(prompt).toContain('下一次 run');
+    expect(prompt).not.toContain('改名');
     expect(title).toContain('下一次改名');
     expect(title).not.toContain('下一次 run');
   });
 
-  it('英文 locale 下三条同样各不相同（双语都真的写了）', async () => {
+  it('英文 locale 下两张同样各不相同（双语都真的写了）', async () => {
     setLocale('en');
     stubDefault(dto());
     const w = await mountView();
-    const three = [
-      text(w, 'timing-addendum'),
-      text(w, 'timing-agentsMd'),
-      text(w, 'timing-titlePrompt'),
-    ];
-    expect(new Set(three).size).toBe(3);
-    expect(three[2]).toContain('next rename');
-    expect(text(w, 'source-addendum')).toContain('built-in');
+    const two = [text(w, 'timing-agentsMd'), text(w, 'timing-titlePrompt')];
+    expect(new Set(two).size).toBe(2);
+    expect(two[1]).toContain('next rename');
+    expect(text(w, 'source-agentsMd')).toContain('built-in');
   });
 });
 
@@ -617,12 +627,12 @@ describe('英文 locale 的同一页（双语都真的写了）', () => {
       materializeEnqueued: 0,
     })));
     const w = await mountView();
-    await setDraft(w, 'addendum', 'x');
-    await click(w, 'save-addendum');
+    await setDraft(w, 'agentsMd', 'x');
+    await click(w, 'save-agentsMd');
 
-    expect(text(w, 'materialize-addendum')).toContain('materialization was not notified');
+    expect(text(w, 'materialize-agentsMd')).toContain('materialization was not notified');
     expect(text(w, 'readonly-no-fulltext')).toContain('does not show their text');
-    expect(text(w, 'source-addendum')).not.toMatch(/[一-鿿]/);
+    expect(text(w, 'source-agentsMd')).not.toMatch(/[一-鿿]/);
   });
 });
 
@@ -635,7 +645,7 @@ describe('英文 locale 的同一页（双语都真的写了）', () => {
 // ⚠ 只钉被点名的那几行：`readonly-*` 条目里的 `fde-*` 是真 glob 写法，不是 markdown。
 describe('markdown 星号不许进界面：三张卡的 timing-* 与 readonly-no-fulltext（#596）', () => {
   const MARKER_TARGETS = [
-    'timing-addendum', 'timing-agentsMd', 'timing-titlePrompt',
+    'timing-agentsMd', 'timing-agentsMd', 'timing-titlePrompt',
     // 后两条是工单里一并点名的残留：整段覆写卡的预算免责那句（zh 侧原本写着 `**最长合法工位名**`）
     'readonly-no-fulltext', 'agents-md-render-budget-note',
   ];
@@ -660,7 +670,7 @@ describe('markdown 星号不许进界面：三张卡的 timing-* 与 readonly-no
 
 // ── issue #801：生效面主视图（F8–F13）───────────────────────────────────────────
 describe('F8 生效卡在最前面且默认拉一次', () => {
-  it('挂载发出 users GET + 一条带 ?fde= 的生效面 GET；card-effective 在 card-addendum 之前', async () => {
+  it('挂载发出 users GET + 一条带 ?fde= 的生效面 GET；card-effective 在 card-agentsMd 之前', async () => {
     const calls = stubDefault(dto());
     const w = await mountView();
     expect(gets(calls).some((c) => c.url === USERS_PATH)).toBe(true);
@@ -669,7 +679,7 @@ describe('F8 生效卡在最前面且默认拉一次', () => {
     expect(eff?.url).toContain('fde=alice');
     const html = w.html();
     expect(html).toContain('card-effective');
-    expect(html.indexOf('card-effective')).toBeLessThan(html.indexOf('card-addendum'));
+    expect(html.indexOf('card-effective')).toBeLessThan(html.indexOf('card-agentsMd'));
   });
 });
 
@@ -723,7 +733,7 @@ describe('F12 重新读取有反馈且吃草稿有言', () => {
     const calls = stubDefault(dto());
     const w = await mountView();
     expect(text(w, 'prompts-reload-label')).toBe('重新读取');
-    await setDraft(w, 'addendum', '未存的草稿');
+    await setDraft(w, 'agentsMd', '未存的草稿');
     expect(text(w, 'prompts-reload-label')).toBe('放弃草稿并重新读取');
 
     const before = gets(calls).filter((c) => c.url === GET_PATH).length;
@@ -731,8 +741,8 @@ describe('F12 重新读取有反馈且吃草稿有言', () => {
     await flushPromises();
     expect(exists(w, 'prompts-reloaded-at')).toBe(true);
     expect(gets(calls).filter((c) => c.url === GET_PATH).length).toBe(before + 1);
-    // 草稿回到落库那份（dto.addendum.text = ''），按钮也退回普通文案
-    expect((w.get('[data-test="input-addendum"]').element as HTMLTextAreaElement).value).toBe('');
+    // 草稿回到落库那份（fixture 的 body = 内置正文），按钮也退回普通文案
+    expect((w.get('[data-test="input-agentsMd"]').element as HTMLTextAreaElement).value).toBe('BUILTIN-AGENTS-MD-BODY');
     expect(text(w, 'prompts-reload-label')).toBe('重新读取');
   });
 });
@@ -761,6 +771,6 @@ describe('F14 生效面不得把配置行说成覆写', () => {
     expect(note).not.toContain('DB 覆写');
     expect(note).toContain('输入取自配置行');
     // 两句话必须能同时成立：编辑卡那一行（判据 text===''）仍说「跟随内置」，与生效面不矛盾。
-    expect(text(w, 'source-addendum')).toContain('跟随内置');
+    expect(text(w, 'source-agentsMd')).toContain('跟随内置');
   });
 });

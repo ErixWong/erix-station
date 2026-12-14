@@ -1456,8 +1456,8 @@ describe('AdminView · FDE 用户', () => {
     const patch = callsTo(fetchFn, 'PATCH', '/api/admin/users/u1')[0];
     expect(JSON.parse(String(patch[1]?.body))).toEqual({
       display_name: 'Alice Updated', email: 'alice@example.test', role: 'fde', fde_name: 'alpha-renamed',
-      // #828：profile 保存现在连带发默认语言；该用户没设过 ⇒ `null`（跟随浏览器）。
-      locale: null,
+      // 工单 261214-21：「跟随浏览器」这一档已取消 ⇒ 没设过（旧数据 null）按平台默认 zh-CN 提交。
+      locale: 'zh-CN',
     });
     expect(profileForm.text()).toContain('资料已更新');
 

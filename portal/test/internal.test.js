@@ -187,7 +187,11 @@ test('P3 PR③：claimRun 不再取历史（ticket 无 history、无历史扫描
   assert.equal(Object.hasOwn(ticket.run, 'history'), false);
   assert.ok(!seen.some((sql) => sql.includes("role IN ('user', 'assistant')")),
     '历史下行的锚点扫描 SQL 不再发出（会话上下文唯一来源 = transcript resume）');
-  assert.equal(warns.length, 0, '历史取数已从 claim 链路移除，不应再有相关 warn');
+  // #261214-21 后本行不能写成 `warns.length === 0`：claim 链路新增了一段平台提示词渲染，
+  // 而本用例的假 container 没有 `fde_name` ⇒ 会多一条「不注入 agents_md」的 warn。
+  // 本条锁的是「历史取数不得回来」，按新形状只筛历史相关的 warn（不是放宽：换成「允许任意 warn」才算放宽）。
+  const historyWarns = warns.filter((w) => /histor/i.test(w));
+  assert.deepEqual(historyWarns, [], '历史取数已从 claim 链路移除，不应再有相关 warn');
 });
 
 test('canonicalJson/canonicalHash：键序无关的稳定规范化', () => {

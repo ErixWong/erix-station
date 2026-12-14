@@ -46,6 +46,8 @@ import {
   agentsMdRenderedBytes,
   agentsMdGateRenderBudget,
   AGENTS_MD_EXAMPLE_FDE_NAME,
+  AGENTS_MD_TEMPLATE_BODY,
+  AGENTS_MD_TEMPLATE_BODY_EN,
 } from './materializer.js';
 import { enqueueMaterializeChange } from './outbox.js';
 import { TITLE_SYSTEM_PROMPT, titleSystemPromptFor } from './title-llm.js';
@@ -415,6 +417,15 @@ export async function resolveEffectiveAgentsMd({
     ...resolved,
     fdeName,
     locale: effectiveLocale,
+    // 工单 261214-21（用户 2026-12-14 拍板）：**注入的就是正文本身**——不加追加段、不加标识行。
+    // 理由：管理台那个框要「所见即所注入」（用户原话：把当前 system prompt 丢进 textarea 让人编辑），
+    // 而追加段 / 标识行都是「文件时代」的产物：标识行说「本文件由平台生成、改动会被对账覆盖」——
+    // 平台已不再物化这个文件，这句话现在是假的；追加段则被 `users.locale` 必选后的
+    // `replyLocaleSection()` 取代（它才是回复语言的唯一开关）。
+    // `text` 保留（老字段，若干单测/排障还在读），但它**不再进 prompt**。
+    body: resolved.override !== ''
+      ? String(resolved.override)
+      : (effectiveLocale === 'en' ? AGENTS_MD_TEMPLATE_BODY_EN : AGENTS_MD_TEMPLATE_BODY),
     text: renderHomeAgentsMd({
       fdeName,
       addendum: resolved.addendum,
@@ -466,6 +477,14 @@ export function toPlatformPromptsDto({ resolved, row = null, locale = 'zh-CN' })
     },
     agentsMd: {
       override: resolved.override,
+      // 工单 261214-21：管理台那个框要「所见即所注入」——
+      //   `body` = 本次注入的正文（有覆写就是覆写，否则内置按语言选）；
+      //   `defaultBody` = 内置默认正文（「填入默认值」按钮用；与 body 相同 ⇒ 当前就是默认）。
+      // 追加段 `addendum` 仍在 DTO 里（老调用点/单测还在读），但它**不再进 prompt**，管理台也不再给框。
+      body: resolved.override !== ''
+        ? String(resolved.override)
+        : (locale === 'en' ? AGENTS_MD_TEMPLATE_BODY_EN : AGENTS_MD_TEMPLATE_BODY),
+      defaultBody: locale === 'en' ? AGENTS_MD_TEMPLATE_BODY_EN : AGENTS_MD_TEMPLATE_BODY,
       isOverridden: resolved.override !== '',
       isDefault: resolved.override === '',
       // 两者都是「按固定示例名渲染的整份文件字节数」：默认态下逐数相同，覆写/追加后差值就是净变化。
