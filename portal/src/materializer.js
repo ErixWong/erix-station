@@ -238,7 +238,6 @@ export function renderMcpJson(servers) {
 //
 // 三段式（契约 docs/api/portal.md §4.19-3）：
 //   正文主体 = override ≠ '' ? override : 内置模板正文        ← 覆写模式换掉的就是这一段
-//   追加段   = addendum ≠ '' ? 节标题与引言（平台写）+ 管理员正文（逐字节照搬） : ''
 //   标识行   = `（FDE 标识：<fdeName>）`                      ← 两种模式下都由**代码**追加，永远最后一行
 //
 // ⚠ **不传新入参时输出逐字节等于今天**（判据 `M1`）：`AGENTS_MD_TEMPLATE_BODY` 就是原来那个数组的
@@ -441,37 +440,6 @@ export const AGENTS_MD_TEMPLATE_BODY_EN = [
   "- There is **no ssh client in the container**; don't plan an SSH fallback; `codeload.github.com` is usually unaffected by this resolution problem.",
 ].join('\n');
 
-/**
- * 追加段的节标题与引言（**由平台撰写**，管理员正文由代码逐字节接在后面）。
- * 措辞是契约定稿的（§5），要改先改契约。
- *
- * 末尾那**两个**空数组项就是「引言与正文之间恰好一个空行」这件事本身：`join('\n')` 之后
- * 串以 `…第 N 条」。\n\n` 收尾（`docs/api/portal.md` §4.19-3 的样例在引言
- * 与 `<逐字照搬的管理员正文>` 之间画的就是一个空行）。少一项就紧贴（评审 R5 抓的现场：真机宿主
- * 文件里正文直接贴在引言下面），多一项就成两个空行 ⇒ 判据 `P3` 两头都钉：恰好一个，多一个也红。
- */
-export const AGENTS_MD_ADDENDUM_HEADER = [
-  '## 平台补充约定（由平台管理员撰写）',
-  '',
-  '> 本节是对上面平台约定的**补充**。与上面的硬约束（预览链路那 8 条）冲突时，**以上面为准**；',
-  '> 除非本节明确写出「覆盖上面第 N 条」。',
-  '',
-  '',
-].join('\n');
-
-/**
- * `AGENTS_MD_ADDENDUM_HEADER` 的**英文版**（issue #1008 方案 A）。结构与中文版**逐项同形**：
- * 6 个数组项、末尾**两个**空项（= 引言与管理员正文之间恰好一个空行，判据 `P3` 的同一口径）。
- */
-export const AGENTS_MD_ADDENDUM_HEADER_EN = [
-  "## Platform addendum (written by the platform administrator)",
-  "",
-  "> This section **supplements** the platform conventions above; where it conflicts with the hard constraints above (the 8 preview-access items), **the above wins**;",
-  "> unless this section explicitly says \"overrides item N above\".",
-  "",
-  "",
-].join('\n');
-
 /** 标识行：两种模式下都由代码追加，永远是文件最后一行（不可被管理员编辑）。 */
 export function agentsMdIdentityLine(fdeName, locale = 'zh-CN') {
   return locale === 'en' ? `(FDE identity: ${fdeName})` : `（FDE 标识：${fdeName}）`;
@@ -480,19 +448,17 @@ export function agentsMdIdentityLine(fdeName, locale = 'zh-CN') {
 /**
  * 渲染整份 `~/AGENTS.md`。
  *
- * @param {object} [opts] `{ fdeName, addendum = '', override = '' }`
- *   `addendum` / `override` 来自 `platform_prompts`（`portal/src/platform-prompts.js` 的读侧）；
+ * @param {object} [opts] `{ fdeName, override = '' }`
+ *   `override` 来自 `platform_prompts`（`portal/src/platform-prompts.js` 的读侧）；
  *   **缺省 `''` ⇒ 逐字节等于本单之前的输出**（判据 `M1`）。
+ * 261214-31：追加段（addendum）退役 —— 它早已不进注入正文，这里一并删掉。
  */
-export function renderHomeAgentsMd({ fdeName, addendum = '', override = '', locale = 'zh-CN' } = {}) {
+export function renderHomeAgentsMd({ fdeName, override = '', locale = 'zh-CN' } = {}) {
   const en = locale === 'en';
   const body = override !== ''
     ? String(override)
     : (en ? AGENTS_MD_TEMPLATE_BODY_EN : AGENTS_MD_TEMPLATE_BODY);
-  const addBlock = addendum === ''
-    ? ''
-    : `${AGENTS_MD_SECTION_SEPARATOR}${en ? AGENTS_MD_ADDENDUM_HEADER_EN : AGENTS_MD_ADDENDUM_HEADER}${String(addendum)}`;
-  return `${body}${addBlock}${AGENTS_MD_SECTION_SEPARATOR}${agentsMdIdentityLine(fdeName, locale)}\n`;
+  return `${body}${AGENTS_MD_SECTION_SEPARATOR}${agentsMdIdentityLine(fdeName, locale)}\n`;
 }
 
 /**
@@ -525,13 +491,6 @@ export function agentsMdRenderBudget({ fdeName = AGENTS_MD_EXAMPLE_FDE_NAME } = 
       Buffer.byteLength(AGENTS_MD_TEMPLATE_BODY),
       Buffer.byteLength(AGENTS_MD_TEMPLATE_BODY_EN)
     ),
-    // 追加段里除管理员正文本身之外的一切：前面的分隔 + 节标题与引言。
-    // #1008：节标题也分语言（英文那份 291 B > 中文 242 B）⇒ 同样按最坏情况取大。
-    // 少了这一格，「中文装得下、英文节标题把那 49 B 顶过 16 KiB」的输入会被放过（= D2 的洞）。
-    addendumOverheadBytes: sepBytes + Math.max(
-      Buffer.byteLength(AGENTS_MD_ADDENDUM_HEADER),
-      Buffer.byteLength(AGENTS_MD_ADDENDUM_HEADER_EN),
-    ),
     // 尾部：分隔 + 标识行 + 文件末尾那个换行。
     identityTailBytes: sepBytes
       + Math.max(
@@ -559,13 +518,10 @@ export function agentsMdGateRenderBudget() {
 
 /** 按预算常量算「渲染后的整份文件字节数」（与 `renderHomeAgentsMd` 同口径，P6b 钉等价性）。 */
 export function agentsMdRenderedBytes(
-  budget, { addendum = '', override = '' } = {},
+  budget, { override = '' } = {},
 ) {
   const bodyBytes = override === '' ? budget.templateBytes : Buffer.byteLength(String(override));
-  const addBytes = addendum === ''
-    ? 0
-    : budget.addendumOverheadBytes + Buffer.byteLength(String(addendum));
-  return bodyBytes + addBytes + budget.identityTailBytes;
+  return bodyBytes + budget.identityTailBytes;
 }
 
 /**

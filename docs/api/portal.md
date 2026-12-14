@@ -74,8 +74,7 @@
 | Admin | `GET /api/admin/upload/settings` | **Single-file upload limit: read** (#485 slice A, §4.15). It returns the **currently effective value** + the **source** (`db`/`env`/`default`) + the allowed range; when the table does not exist / the read fails it still returns `200` (not 500)|
 | Admin | `GET /api/admin/version` | **the three version fields (the "About" panel)** (#586, §4.16). read-only: server side / platform-side engine / each FDE, the three sections each mark their source; no new error codes |
 | Admin | `PUT /api/admin/upload/settings` | **Single-file upload limit: write** (#485 slice A, §4.15). `{maxFileBytes}` must be a JSON integer between `1 MiB` and `1 GiB`, otherwise `400 validation_failed` and **nothing is persisted**; **the next upload takes effect** (no cache ⇒ no restart needed, and nothing needs to be invalidated)|
-| Admin | `GET /api/admin/prompts` | **Platform prompts: read** (#596 slice A, §4.19). The current value of the three blocks (the `~/AGENTS.md` addendum / full-section override / conversation-title system) + the effective full text + the byte budget + the read-only manifest; **when the table does not exist / the read fails it still returns `200`** (falls back to the built-in prompt, not 500)|
-| Admin | `PUT /api/admin/prompts/addendum` | **Platform addendum convention: write** (#596 slice A, §4.19). `{text}` (`""` = clear that section) ≤ 8192 bytes, and **the entire rendered `~/AGENTS.md`** must be ≤ 16384 bytes, otherwise `400 validation_failed` and **not a single write statement is issued**; on success returns the full GET DTO + `materializeEnqueued` ⇒ **takes effect on that workstation's next run** |
+| Admin | `GET /api/admin/prompts` | **Platform prompts: read** (#596 slice A, §4.19). The current value of the two blocks (the `~/AGENTS.md` full-section override / conversation-title system) + the effective full text + the byte budget + the read-only manifest; **when the table does not exist / the read fails it still returns `200`** (falls back to the built-in prompt, not 500)|
 | Admin | `PUT /api/admin/prompts/agents-md` | **Platform convention full-section override: write** (#596 slice A, §4.19). `{text}` (`""` = restore the built-in template) ≤ 16384 bytes + the same rendering gate; effective timing same as above |
 | Admin | `PUT /api/admin/prompts/title-prompt` | **Conversation title prompt: write** (#596 slice A, §4.19). `{text}` (`""` = use the built-in default) ≤ 2000 bytes; **no materialization involved** (`materializeEnqueued` is always `0`) ⇒ **takes effect on the next rename** |
 | Admin | `GET /api/admin/tls` | **Certificate current state: read** (#456, §4.13). The on-disk certificate metadata + the coverage determination + the most recent verified-against-a-real-deployment result (**read-only cache, does not connect actively**) + whether a rollback backup exists. No certificate ⇒ `200` + `configured:false` |
@@ -4055,7 +4054,7 @@ Errors expose only the **error code** (no `message`: the tail of the upstream st
 
 ### 4.19 The admin console's prompts panel (`/api/admin/prompts`, issue #596 slice A)
 
-**In one line**: the three things the platform says to the agent (the **addendum convention** of `~/AGENTS.md`, the
+**In one line**: the two things the platform says to the agent (the **full-section override** of `~/AGENTS.md`, the
 **full-section override** of `~/AGENTS.md`, and **the system prompt of the conversation title**) change from "edit `portal/src/materializer.js` and rebuild the station-portal image" into
 "an administrator edits one line in the console ⇒ it takes effect on the next run / the next rename". The truth lives in `platform_prompts` (migration `0043`, a single-row table).
 The contract — including why it is designed this way — is this section: §4.19-1 (read side), §4.19-2 (write side), §4.19-3 (rendering and the byte gate), §4.19-4 (effective timing), §4.19-5 ("the copy actually in effect"). The dated design note this block came out of (issue #596 slice A, 2026-11-16) has been digested into those sections and deleted.
@@ -4068,7 +4067,6 @@ configuration called "override with an empty document" (the identity line is app
 
 | Block | DB column | Where it lands | Effective when |
 |---|---|---|---|
-| The platform addendum convention | `agents_md_addendum` | the addendum section at the end of `~/AGENTS.md`, its heading `平台补充约定` is program-sent at portal/src/materializer.js:444 and its en variant at :457 | save ⇒ re-materialisation enqueued ⇒ **that workstation's next run** |
 | Full-section override of the platform convention | `agents_md_override` | replaces the body of `renderHomeAgentsMd()` (the identity line is still appended by code)| same as above |
 | Conversation-title prompt | `title_prompt` | the system used when `title-llm.js` sends the request | save ⇒ **the next rename** (manual "AI rename" and automatic rename share one parsing path)|
 
@@ -4082,12 +4080,11 @@ a broken configuration surface must not take materialisation and renaming down w
 
 ```jsonc
 {
-  "addendum":    { "text": "", "isDefault": true, "maxBytes": 8192, "bytes": 0 },
   "agentsMd":    { "override": "", "isOverridden": false, "isDefault": true,
                    // body = what actually gets injected into the system prompt at run start (the admin console
                    // shows and edits exactly this); defaultBody = the built-in body in code (the "fill default"
                    // button). #261214-21: the platform no longer materializes ~/AGENTS.md, so the injected text is
-                   // the body alone — no identity line, no addendum.
+                   // the body alone — no identity line.
                    "body": "# FDE 工位约定\n…", "defaultBody": "# FDE 工位约定\n…",
                    "templateBytes": 9021, "effectiveBytes": 9021, "effectiveText": "# FDE 工位约定\n…",   // the built-in template's first line, program-sent at portal/src/materializer.js:256; the en variant "# FDE Seat Conventions" is at :367
                    "maxBytes": 16384, "bodyTokens": 4180, "templateTokens": 4180, "renderedLimitTokens": 16384 },
@@ -4114,12 +4111,12 @@ one template edit changes it (the built-in template's truth lives in `materializ
 
 | Key | Semantics |
 |---|---|
-| `addendum.text` / `agentsMd.override` / `titlePrompt.text` | the current value in the DB (`""` = follow the built-in). The read side **does no length check**: an over-long value brought in by a hand-written `UPDATE` **is used as is** (swapping it for the built-in would make the console show something different from what actually takes effect)|
+| `agentsMd.override` / `titlePrompt.text` | the current value in the DB (`""` = follow the built-in). The read side **does no length check**: an over-long value brought in by a hand-written `UPDATE` **is used as is** (swapping it for the built-in would make the console show something different from what actually takes effect)|
 | `*.isDefault` | whether that cell is following the built-in (`= (text === '')`) —— the "source" must not be guessed by the UI |
 | `agentsMd.isOverridden` | `override !== ''`. The page must mark "deviates from the built-in template" explicitly and offer a "restore the built-in" button |
-| `agentsMd.templateBytes` / `effectiveBytes` | both are **the byte size of the whole file rendered with the fixed example workstation name `example`**: in the default state the two numbers are identical, after an override / addendum the difference is the net change. ⚠ This is the **preview** wording; **the write-side gate does not use that name**, see §4.19-3 |
+| `agentsMd.templateBytes` / `effectiveBytes` | both are **the byte size of the whole file rendered with the fixed example workstation name `example`**: in the default state the two numbers are identical, after an override the difference is the net change. ⚠ This is the **preview** wording; **the write-side gate does not use that name**, see §4.19-3 |
 | `agentsMd.effectiveText` | that same "full text in effect now", rendered with the fixed example name `example` ⇒ **zero timestamps, zero run ids** (the page must be able to diff the text and tests must be able to assert it; this text goes into the system slot of the model request, and dynamic values would invalidate the whole prompt cache)|
-| `*.maxBytes` | that cell's **write-side** ceiling (8192 / 16384 / 2000). There is no CHECK in the DB, this is the gate |
+| `*.maxBytes` | that cell's **write-side** byte ceiling (`null` for the override: the only limit is the token gate; 2000 for the title prompt). There is no CHECK in the DB, this is the gate |
 | `agentsMd.bodyTokens` | **the token count of the body actually injected right now** (`override || built-in template`), estimated with the **engine's own** `estimateTokens` from `erix-agent` (CJK 1.5 tok/char, non-CJK 3.5 char/tok, ×1.15, ceil). The console shows this number against `renderedLimitTokens` (#1153) |
 | `agentsMd.templateTokens` | the **worst-case** token count of the built-in template (the larger of the zh / en bodies, zh ≈ 4180 > en ≈ 3019) — what the write-side gate charges when `override` is empty (single source of truth: `agentsMdTemplateWorstTokens()` in `portal/src/materializer.js`) |
 | `agentsMd.renderedLimitTokens` | the write-side ceiling on the **injected body** in **tokens** = `16384`. ⚠ **No longer equal** to `AGENTS_MD_MAX_FILE_BYTES` in `runner/lib/agents-md.js` (that one is the **byte** ceiling on the on-disk project `AGENTS.md`, unchanged here) — the two 16384 are a numeric coincidence with different units; criterion `P9` now checks they guard **separate planes**, no cross-package equality |
@@ -4130,17 +4127,17 @@ one template edit changes it (the built-in template's truth lives in `materializ
 ⚠ **The write-side limit is counted in TOKENS, not bytes** (261214-26 / #1153): `renderedLimitTokens = 16384`,
 counted with the engine's own estimator (`estimateTokens` from `erix-agent`) on the **injected body** =
 `override || built-in template` (the built-in template is taken as the **larger** of the zh / en copies — the
-worst case, since each seat's template language follows its owner). The addendum and the identity line do **not**
+worst case, since each seat's template language follows its owner). The identity line does **not**
 enter the injected prompt and are **not** counted by this gate.
 `templateBytes` / `effectiveBytes` / `effectiveText` remain a byte preview rendered with the fixed example
 workstation name `example` — they are for display only and are **not** the gate. Take the `details` returned by
 `PUT` (`rendered_tokens` / `render_limit_tokens`) as the authority.
 | `reason` | `null` (the DB is in effect) / `no_row` (not configured) / `read_failed` (the table is missing or the DB threw) / `read_timeout` (the query went out but nothing came back within `PLATFORM_PROMPTS_READ_TIMEOUT_MS`). The three fallbacks are **pairwise distinguishable**: calling "the DB is stuck" "the console has not been configured yet" sends the on-call person off to configure a value while the real fault is in the connection |
 
-#### 4.19-2 `PUT /api/admin/prompts/{addendum,agents-md,title-prompt}`
+#### 4.19-2 `PUT /api/admin/prompts/{agents-md,title-prompt}`
 
 ```
-PUT /api/admin/prompts/addendum
+PUT /api/admin/prompts/agents-md
 Content-Type: application/json
 
 {"text": "- Always run npm run smoke before wrapping up."}
@@ -4160,10 +4157,10 @@ Content-Type: application/json
 ⚠ **No new error code**: every failure in this section is one of the existing `validation_failed` / `forbidden` /
 `method_not_allowed` / `internal` / `rate_limited` (`details.field` is what says which cell).
 
-**Rate limiting (#664)**: each of the three `PUT` routes carries its own `createRateLimiter` (the wording follows login / `mailtest` / `tls*`);
+**Rate limiting (#664)**: each of the two `PUT` routes carries its own `createRateLimiter` (the wording follows login / `mailtest` / `tls*`);
 the read-only `GET /api/admin/prompts` **is not rate limited**. What is limited is **successful saves** (`createRateLimiter` has only
 `recordFailure` as its counting entry) —— an out-of-bounds or wrongly shaped `400` has no fan-out, so it is **not counted and burns no quota**.
-Key = `platformPrompt:<endpoint slug>:<operator id>` ⇒ **the three endpoints count independently**, different administrators do not affect each other.
+Key = `platformPrompt:<endpoint slug>:<operator id>` ⇒ **the two endpoints count independently**, different administrators do not affect each other.
 
 The shape of the over-threshold response (the same 429 envelope as login / `mailtest`):
 
@@ -4183,11 +4180,10 @@ and it is in the same order of magnitude as the existing login-class limiters (b
 
 ```
 body          = override !== '' ? override : the built-in template body
-addendum      = addendum !== '' ? the section heading and its preamble (written by the platform) + the administrator's text (copied byte for byte) : ''
 identity line = (FDE identity: <fdeName>)      ← in both modes it is appended by **code**, always the last line, never editable
 ```
 
-The addendum's **section heading and preamble are written by the platform** (the wording is the one finalised in contract §5: where it conflicts with the 8 hard constraints above, **the ones above win**);
+(261214-31: the addendum `agents_md_addendum` is retired — it was already out of the injected body, and the console card and write route are removed; the DB column stays untouched.)
 the administrator's text is **copied byte for byte, neither processed nor rewritten**. The built-in template itself is bound by the existing red lines (zero port numbers, zero umbrella-domain literals),
 not one assertion of `portal/test/materializer.test.js` about the **default rendering** was changed ("when no new argument is passed the output is byte-for-byte equal to
 what it was before this ticket ⇒ materialisation is idempotent, the sha does not change ⇒ the file is not rewritten"; these two claims are carried by that file's 8 existing `renderHomeAgentsMd`: …
@@ -4196,7 +4192,7 @@ taken by `materializer.test.js:750`, see the note at the end of this section).
 
 **The token gate is mandatory, not a nicety**: the injected body goes into every run's system prompt; past the
 ceiling it would blow the model's context budget. (261214-26: the limit is now 16384 **tokens**, not 16 KiB bytes,
-and the unit is the injected body only — the addendum / identity line are no longer injected at all.)
+and the unit is the injected body only — the identity line is no longer injected at all.)
 The gate sits in **two places** (not redundancy):
 
 | Place | What it stops | Shape |
@@ -4221,19 +4217,19 @@ the **SQL side's "shape"** (resident, inside `npm test`) is pinned by `P6c` (`po
 ⚠ **Limitation (must be known)**: `P6b-db` is **not in `npm test`** —— `npm test` is a bare `node --test`, and
 the files under `portal/integration/` are named `*.mjs`, which does not match its test-file naming rule; CI has no PostgreSQL step either.
 running it needs a dedicated throwaway database of one's own: `TEST_DATABASE_URL=… npm run test:integration:prompts`.
-the consequence: arithmetic broken in that SQL-side expression (say `$5::bigint + octet_length(nxt.addendum)` degenerating to one column only) is
+the consequence: arithmetic broken in that SQL-side expression (say `$4::bigint AS rendered_tokens` replaced by a hard-coded number) is
 **undetectable on the default pipeline** —— what stops the over-limit case is the JS pre-gate (criteria `P6` / `P13` both run only the fake pool, and the fake pool executes no SQL),
 `npm test` stays all green, only `P6b-db` would go red and it is not on this pipeline. (One sentence added after review R8: this class of
 "**degenerate forms**" is now stopped inside `npm test` by the resident `P6c`; the limitation above still holds for "right shape but wrong value".)
 
-⚠ **The identity line and the addendum are out of the gate** (261214-26): since 261214-21 the platform prompt is
+⚠ **The identity line is out of the gate** (261214-26): since 261214-21 the platform prompt is
 delivered through the claim ticket as a system-prompt injection, not as a `~/AGENTS.md` file, so neither the
-identity line nor the addendum section is injected any more ⇒ neither is counted by the token gate. The gate is
+identity line is injected any more ⇒ it is not counted by the token gate. The gate is
 `estimateTokens(override || template)` with the template taken as the **larger** of the zh / en copies.
 
 **The built-in default texts are bilingual (issue #1008, option A)** [measured]:
 
-- `AGENTS_MD_TEMPLATE_BODY`, `AGENTS_MD_ADDENDUM_HEADER` and `TITLE_SYSTEM_PROMPT` each have an English twin (`AGENTS_MD_TEMPLATE_BODY_EN` at `portal/src/materializer.js:366`, `AGENTS_MD_ADDENDUM_HEADER_EN` at `:456`, `TITLE_SYSTEM_PROMPT_EN` at `portal/src/title-llm.js:58`); the Chinese originals are **not moved by one byte**. The administrator's override / addendum is **copied byte for byte** — language takes no part in any processing of it (when `override !== ''` the locale is not even consulted).
+- `AGENTS_MD_TEMPLATE_BODY` and `TITLE_SYSTEM_PROMPT` each have an English twin (`AGENTS_MD_TEMPLATE_BODY_EN` in `portal/src/materializer.js`, `TITLE_SYSTEM_PROMPT_EN` in `portal/src/title-llm.js`); the Chinese originals are **not moved by one byte**. The administrator's override is **copied byte for byte** — language takes no part in any processing of it (when `override !== ''` the locale is not even consulted).
 - **How the language is chosen**: the `~/AGENTS.md` copy follows the **workstation owner's** `users.locale` (looked up by `fde_name`, `portal/src/platform-prompts.js:360`); the conversation-title system prompt follows the **session owner's** `users.locale` (`title-llm.js#titleSystemPromptFor`, `portal/src/title-llm.js:71`). Every value passes through `normalizeUserLocale()`, and **`null` / a dirty value / no row / a failed read ⇒ `zh-CN`** (= the byte-for-byte behaviour before that ticket, which is why its existing criteria did not have to move). The admin console DTO and the HTTP response render the **built-in default text** by the **request language** (`resolveRequestLocale(req)`) — the two questions are different and stay separate.
 - **The write-side token gate takes the worst case across the two languages**: at save time nobody knows which language a seat's template will render in, so the gate counts `estimateTokens` of the **larger** of the two built-in templates (`agentsMdTemplateWorstTokens()`, `portal/src/materializer.js`).
 - The English body's self-discipline: **the item count corresponds one-to-one with the Chinese** — and it does **not** reach for raising `AGENTS_MD_INJECT_MAX_TOKENS` to get past the write-side gate.
@@ -4270,8 +4266,8 @@ stuffing 16 KiB × 2 into jsonb is not worth it). The caller (`http.js`) **must 
 both the "the setting is in effect while there is no audit row" window and the "a concurrent save records `previous_*` as its own state before it entered" window, and it writes one extra audit row.
 
 > Implementation: `portal/src/platform-prompts.js` (the read side + the write side + two rendering gates + the read timeout + the same CTE for save and audit +
-> the enqueue notification), `portal/src/materializer.js` (`renderHomeAgentsMd({fdeName, addendum, override})` +
-> the rendering budget + reading it fresh at materialisation time), `portal/src/http.js` (the four endpoints), `portal/src/title-llm.js` +
+> the enqueue notification), `portal/src/materializer.js` (`renderHomeAgentsMd({fdeName, override})` +
+> the rendering budget + reading it fresh at materialisation time), `portal/src/http.js` (the three endpoints), `portal/src/title-llm.js` +
 > `sessions.js` + `session-title.js` (the renaming chain takes the value in effect in the DB; **a prompt is not a guard**, `sanitizeTitle` still runs before persisting),
 > `deploy/migrations/0043-platform-prompts.sql`.
 > ⚠ `materializer.js` ⇄ `platform-prompts.js` are a **two-way reference**: both sides use the other's exports only **inside function bodies**,

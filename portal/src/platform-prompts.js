@@ -67,9 +67,6 @@ import { FDE_NAME_RE } from './projects.js';
  */
 export const AGENTS_MD_INJECT_MAX_TOKENS = 16 * 1024;
 
-/** 追加段（`agents_md_addendum`）的写侧上限：8 KiB。`''` = 清空 = 不追加那一节。 */
-export const ADDENDUM_MAX_BYTES = 8192;
-
 /** 整段覆写（`agents_md_override`）的字节上限**已退役**（261214-30）：唯一上限是 token 闸
  *  `AGENTS_MD_INJECT_MAX_TOKENS`。常量保留只为老引用不炸（新代码别再读它）。 */
 export const OVERRIDE_MAX_BYTES = 16 * 1024;
@@ -107,10 +104,6 @@ export const AUDIT_TARGET = 'platform_prompts';
  * `key` 是 DTO / 路由用的 camelCase 名，`column` 是 DB 列名（也进审计的 `details.field`）。
  */
 export const PROMPT_FIELDS = {
-  addendum: {
-    key: 'addendum', column: 'agents_md_addendum', maxBytes: ADDENDUM_MAX_BYTES,
-    renders: true, materialize: true,
-  },
   agentsMd: {
     // 261214-30（评审 MINOR③）：覆写那一格的**唯一**上限是 token 闸（16384 tokens）；字节上限退役
     // （页面上只显示 token，后端再藏一道 16 KiB 字节闸 = 「显示没超却保存 400」的坑）。
@@ -201,7 +194,7 @@ function withReadTimeout(queryPromise, timeoutMs) {
     .finally(() => { if (timer) clearTimeout(timer); });
 }
 
-const SELECT_SQL = 'SELECT agents_md_addendum, agents_md_override, title_prompt, updated_at, updated_by'
+const SELECT_SQL = 'SELECT agents_md_override, title_prompt, updated_at, updated_by'
   + ' FROM platform_prompts WHERE id = 1';
 
 /**
@@ -235,19 +228,16 @@ const ACTIVE_FDE_SQL = `SELECT id FROM users
  *   工位名算，不是按示例名。导出来是给真库集成脚本直接跑一遍那段算术（`P6b` 的 SQL 那半边）。
  */
 export const SAVE_SQL = `WITH snap AS (
-   SELECT agents_md_addendum, agents_md_override, title_prompt
+   SELECT agents_md_override, title_prompt
      FROM platform_prompts
     WHERE id = 1
       FOR UPDATE
  ), nxt AS (
-   SELECT CASE WHEN $1 = 'agents_md_addendum' THEN $2::text
-               ELSE COALESCE(s.agents_md_addendum, '') END AS addendum,
-          CASE WHEN $1 = 'agents_md_override' THEN $2::text
+   SELECT CASE WHEN $1 = 'agents_md_override' THEN $2::text
                ELSE COALESCE(s.agents_md_override, '') END AS override,
           CASE WHEN $1 = 'title_prompt' THEN $2::text
                ELSE COALESCE(s.title_prompt, '') END AS title_prompt,
-          CASE WHEN $1 = 'agents_md_addendum' THEN COALESCE(s.agents_md_addendum, '')
-               WHEN $1 = 'agents_md_override' THEN COALESCE(s.agents_md_override, '')
+          CASE WHEN $1 = 'agents_md_override' THEN COALESCE(s.agents_md_override, '')
                ELSE COALESCE(s.title_prompt, '') END AS prev_text
      FROM (SELECT 1 AS one) AS d LEFT JOIN snap AS s ON TRUE
    ), gate AS (
@@ -255,17 +245,16 @@ export const SAVE_SQL = `WITH snap AS (
            $4::bigint AS rendered_tokens
       FROM nxt
   ), upd AS (
-    INSERT INTO platform_prompts (id, agents_md_addendum, agents_md_override, title_prompt, updated_at, updated_by)
-    SELECT 1, addendum, override, title_prompt, now(), $3::uuid
+    INSERT INTO platform_prompts (id, agents_md_override, title_prompt, updated_at, updated_by)
+    SELECT 1, override, title_prompt, now(), $3::uuid
       FROM gate
      WHERE gate.rendered_tokens <= $5::bigint
    ON CONFLICT (id) DO UPDATE
-      SET agents_md_addendum = EXCLUDED.agents_md_addendum,
-          agents_md_override = EXCLUDED.agents_md_override,
+      SET agents_md_override = EXCLUDED.agents_md_override,
           title_prompt       = EXCLUDED.title_prompt,
           updated_at         = now(),
           updated_by         = EXCLUDED.updated_by
-   RETURNING agents_md_addendum, agents_md_override, title_prompt, updated_at, updated_by
+   RETURNING agents_md_override, title_prompt, updated_at, updated_by
  ), aud AS (
    INSERT INTO audit_log (actor_id, action, target, details)
    SELECT $3::uuid, $6::text, $7::text, jsonb_build_object(
@@ -281,7 +270,7 @@ SELECT (SELECT count(*) FROM upd)::int AS written,
        gate.rendered_tokens::int AS rendered_tokens,
        (SELECT count(*) FROM aud)::int AS audit_rows,
        gate.prev_text,
-       upd.agents_md_addendum, upd.agents_md_override, upd.title_prompt,
+       upd.agents_md_override, upd.title_prompt,
        upd.updated_at, upd.updated_by
   FROM gate LEFT JOIN upd ON TRUE`;
 
@@ -292,14 +281,13 @@ SELECT (SELECT count(*) FROM upd)::int AS written,
  * 「手工 `UPDATE` 进来的超长值」必须**照常工作**（契约 §2），超长那一档的后果（注入侧截断）由
  * 写侧闸与文档负责，不是读侧偷偷把值换成内置 —— 那会让管理台显示的和实际生效的对不上。
  *
- * @returns {{addendum:string, override:string, titlePrompt:string, source:'db'|'builtin', reason:string|null}}
+ * @returns {{override:string, titlePrompt:string, source:'db'|'builtin', reason:string|null}}
  */
 export function resolveFromRow(row, { readError = null, timedOut = false } = {}) {
   if (row && !readError && !timedOut) {
     // `NOT NULL DEFAULT ''` ⇒ NULL 只可能是 schema 漂了；当「跟随内置」处理，不猜也不抛。
     const text = (v) => (typeof v === 'string' ? v : '');
     return {
-      addendum: text(row.agents_md_addendum),
       override: text(row.agents_md_override),
       titlePrompt: text(row.title_prompt),
       source: 'db',
@@ -309,7 +297,7 @@ export function resolveFromRow(row, { readError = null, timedOut = false } = {})
   // 超时排在 `no_row` 前面：到点没回时 `row` 也是 `null`，报 `no_row` 就是把「DB 卡住」说成
   // 「管理台还没配过」（运维会去配一个值，而真故障在连接上）。
   const reason = timedOut ? 'read_timeout' : readError ? 'read_failed' : 'no_row';
-  return { addendum: '', override: '', titlePrompt: '', source: 'builtin', reason };
+  return { override: '', titlePrompt: '', source: 'builtin', reason };
 }
 
 /**
@@ -408,7 +396,7 @@ async function ownerLocaleOfFde(pool, fdeName, { log, timeoutMs } = {}) {
 
 /**
  * materializer 用：该工位这一份 `~/AGENTS.md` 的**生效文本**与它的两个输入。
- * 返回 `addendum` / `override` 是给 `buildFilePlan()` 传的（渲染本身由 `materializer.js` 做，
+ * 返回 `override` 是给 `buildFilePlan()` 传的（渲染本身由 `materializer.js` 做，
  * 它才是模板的真相源；`text` 是同一份渲染的结果，给 DTO / 单测 / 排障看）。
  */
 export async function resolveEffectiveAgentsMd({
@@ -434,7 +422,6 @@ export async function resolveEffectiveAgentsMd({
       : (effectiveLocale === 'en' ? AGENTS_MD_TEMPLATE_BODY_EN : AGENTS_MD_TEMPLATE_BODY),
     text: renderHomeAgentsMd({
       fdeName,
-      addendum: resolved.addendum,
       override: resolved.override,
       locale: effectiveLocale,
     }),
@@ -468,7 +455,7 @@ export async function resolveEffectiveTitlePrompt({ pool, userId, log, timeoutMs
 export function toPlatformPromptsDto({ resolved, row = null, locale = 'zh-CN' }) {
   // 下面几份文本/字节是**给人看的预览** ⇒ 用示例名 `example`（契约 §6）；与写侧 token 闸是两件事。
   const effectiveText = renderHomeAgentsMd({
-    fdeName: AGENTS_MD_EXAMPLE_FDE_NAME, addendum: resolved.addendum, override: resolved.override, locale,
+    fdeName: AGENTS_MD_EXAMPLE_FDE_NAME, override: resolved.override, locale,
   });
   const templateText = renderHomeAgentsMd({ fdeName: AGENTS_MD_EXAMPLE_FDE_NAME, locale });
   // 本次注入的那段正文（= 管理台框里的内容）：有覆写就是覆写，否则内置按语言选。token 展示用它。
@@ -476,18 +463,11 @@ export function toPlatformPromptsDto({ resolved, row = null, locale = 'zh-CN' })
     ? String(resolved.override)
     : (locale === 'en' ? AGENTS_MD_TEMPLATE_BODY_EN : AGENTS_MD_TEMPLATE_BODY);
   return {
-    addendum: {
-      text: resolved.addendum,
-      isDefault: resolved.addendum === '',
-      maxBytes: ADDENDUM_MAX_BYTES,
-      bytes: utf8Bytes(resolved.addendum),
-    },
     agentsMd: {
       override: resolved.override,
       // 工单 261214-21：管理台那个框要「所见即所注入」——
       //   `body` = 本次注入的正文（有覆写就是覆写，否则内置按语言选）；
       //   `defaultBody` = 内置默认正文（「填入默认值」按钮用；与 body 相同 ⇒ 当前就是默认）。
-      // 追加段 `addendum` 仍在 DTO 里（老调用点/单测还在读），但它**不再进 prompt**，管理台也不再给框。
       body: agentsMdBody,
       defaultBody: locale === 'en' ? AGENTS_MD_TEMPLATE_BODY_EN : AGENTS_MD_TEMPLATE_BODY,
       isOverridden: resolved.override !== '',
@@ -552,7 +532,7 @@ export function assertJsonObjectBody(body) {
 /** 校验：字段名 + `text` 必须是**字符串**（`''` 合法 = 清空 / 跟随内置）+ 自身字节上限。 */
 function cleanTextField(fieldKey, body) {
   const spec = PROMPT_FIELDS[fieldKey];
-  if (!spec) fail('field', `未知字段：${String(fieldKey)}（只支持 addendum / agentsMd / titlePrompt）`, undefined, `unknown field: ${String(fieldKey)} (only addendum / agentsMd / titlePrompt are supported)`);
+  if (!spec) fail('field', `未知字段：${String(fieldKey)}（只支持 agentsMd / titlePrompt）`, undefined, `unknown field: ${String(fieldKey)} (only agentsMd / titlePrompt are supported)`);
   assertJsonObjectBody(body);
   const value = body.text;
   if (value === undefined || value === null) {
@@ -632,7 +612,7 @@ export async function enqueueMaterializeForAllFdes({ pool, log = console } = {})
 }
 
 /**
- * `PUT /api/admin/prompts/{addendum,agents-md,title-prompt}` 的写侧。
+ * `PUT /api/admin/prompts/{agents-md,title-prompt}` 的写侧。
  *
  * @param {object} opts `{ pool, field, text, actorId, log }`（`field` = DTO 键名）
  * @returns {Promise<{prompts:object, materializeEnqueued:number, renderedBytes:number}>}
@@ -644,7 +624,7 @@ export async function updatePlatformPrompts({ pool, field, text, actorId = null,
   locale = 'zh-CN',
 } = {}) {
   const spec = PROMPT_FIELDS[field];
-  if (!spec) fail('field', `未知字段：${String(field)}（只支持 addendum / agentsMd / titlePrompt）`, undefined, `unknown field: ${String(field)} (only addendum / agentsMd / titlePrompt are supported)`);
+  if (!spec) fail('field', `未知字段：${String(field)}（只支持 agentsMd / titlePrompt）`, undefined, `unknown field: ${String(field)} (only agentsMd / titlePrompt are supported)`);
   const value = cleanTextField(field, { text });
   // ★ 写侧 token 闸按**最坏情况**算：注入正文 = `override || 内置模板`，模板取中 / 英 token 更大的一份
   //   （见 `agentsMdGateRenderTokens`）；追加段与标识行都不进 prompt ⇒ 不进这道闸（261214-26）。
@@ -661,7 +641,7 @@ export async function updatePlatformPrompts({ pool, field, text, actorId = null,
         renderLimitDetails(spec, gateTokens),
         `the injected prompt body exceeds the ${AGENTS_MD_INJECT_MAX_TOKENS} token limit (this attempt: ${gateTokens} tokens)`
         + ' — the injected body is the override or the built-in template (worst case across zh / en);'
-        + ' the addendum and the identity line are not injected and not counted here (rejected, **not written to the DB**)');
+        + ' the identity line is not injected and not counted here (rejected, **not written to the DB**)');
     }
   }
   let row;
@@ -696,14 +676,13 @@ export async function updatePlatformPrompts({ pool, field, text, actorId = null,
       renderLimitDetails(spec, renderedTokens),
       `the injected prompt body exceeds the ${AGENTS_MD_INJECT_MAX_TOKENS} token limit (this attempt: ${renderedTokens} tokens)`
       + ' — the injected body is the override or the built-in template (worst case across zh / en);'
-      + ' the addendum and the identity line are not injected and not counted here');
+      + ' the identity line is not injected and not counted here');
   }
   if (Number(row?.audit_rows) !== 1) {
     // 理论上到不了：`aud` 与 `upd` 在同一条语句里同生共死。留着是因为它正是这条语句存在的理由。
     throw new PlatformPromptsError('internal', `保存成功但审计写了 ${row?.audit_rows ?? 0} 行`, { httpStatus: 500, en: `the save succeeded but the audit wrote ${row?.audit_rows ?? 0} rows` });
   }
   const resolved = resolveFromRow({
-    agents_md_addendum: row.agents_md_addendum,
     agents_md_override: row.agents_md_override,
     title_prompt: row.title_prompt,
   }, {});

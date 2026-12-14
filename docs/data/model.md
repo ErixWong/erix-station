@@ -1016,14 +1016,14 @@ Other constraints: `FOREIGN KEY (item_id, name) REFERENCES capability_params(ite
 
 ### 1.46 `platform_prompts` — platform copy / prompt overrides (single-row table) (issue #596, migration 0043)
 
-**Purpose**: an administrator overrides three pieces of platform text (the AGENTS.md addendum, the AGENTS.md overriding body, the title-generation prompt).
+**Purpose**: an administrator overrides two pieces of platform text (the AGENTS.md overriding body, the title-generation prompt).
 
 **Column definitions**:
 
 | Column | Type | Constraint | Notes |
 |---|---|---|---|
 | `id` | `int` | `PRIMARY KEY DEFAULT 1 CHECK (id = 1)` | the single-row table sentinel |
-| `agents_md_addendum` | `text` | `NOT NULL DEFAULT ''` | the body appended to the end of `~/AGENTS.md`; `''` = do not add that section |
+| `agents_md_addendum` | `text` | `NOT NULL DEFAULT ''` | retired (261214-31): no longer read or written; the column stays (no migration) |
 | `agents_md_override` | `text` | `NOT NULL DEFAULT ''` | replaces the built-in template's body wholesale; `''` = use the built-in |
 | `title_prompt` | `text` | `NOT NULL DEFAULT ''` | the system prompt for session title generation; `''` = use the built-in default |
 | `updated_at` | `timestamptz` | `NOT NULL DEFAULT now()` | when it was updated |

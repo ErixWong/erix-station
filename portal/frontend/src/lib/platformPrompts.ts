@@ -28,18 +28,17 @@ import type { ApiError } from '../api';
 export const PLATFORM_PROMPTS_PATH = '/api/admin/prompts';
 
 /** 三块的字段名（DTO 键名 = 写侧字段名，与后端 `PROMPT_FIELDS` 同名单）。 */
-export const PROMPT_FIELD_KEYS = ['addendum', 'agentsMd', 'titlePrompt'] as const;
+export const PROMPT_FIELD_KEYS = ['agentsMd', 'titlePrompt'] as const;
 export type PromptFieldKey = (typeof PROMPT_FIELD_KEYS)[number];
 
 /** 路由 slug（唯一一处字段名 → URL 的映射；后端 `http.js` 用的是同一组 slug）。 */
 const PROMPT_SLUGS: Record<PromptFieldKey, string> = {
-  addendum: 'addendum',
   agentsMd: 'agents-md',
   titlePrompt: 'title-prompt',
 };
 
-/** `addendum` / `agentsMd` 参与物化，`titlePrompt` 不涉（§4.19-4）。 */
-const MATERIALIZING_FIELDS: readonly PromptFieldKey[] = ['addendum', 'agentsMd'];
+/** `agentsMd` 参与物化，`titlePrompt` 不涉（§4.19-4）。 */
+const MATERIALIZING_FIELDS: readonly PromptFieldKey[] = ['agentsMd'];
 
 /** 只读清单（第一期不开放在线覆写的那 4 条，§1/§6）。后端只给 `key`，说明文案在前端 i18n。 */
 export const READONLY_PROMPT_KEYS = [
@@ -60,7 +59,7 @@ export const PROMPT_FALLBACK_REASONS = ['no_row', 'read_failed', 'read_timeout']
 export type PromptKnownReason = (typeof PROMPT_FALLBACK_REASONS)[number];
 export type PromptFallbackReason = PromptKnownReason | 'unknown';
 
-/** 一块可编辑文本的当前状态（`addendum` / `titlePrompt` 同形）。 */
+/** 一块可编辑文本的当前状态（两格同形）。 */
 export interface PromptBlock {
   /** DB 里的当前值（`''` = 跟随内置）。服务端没给这一格 ⇒ `''`（并显示成「跟随内置」）。 */
   text: string;
@@ -103,7 +102,6 @@ export interface TitlePromptBlock extends PromptBlock {
 
 /** 归一化后的整页状态（GET DTO + PUT 响应多出来的 `materializeEnqueued`）。 */
 export interface PlatformPrompts {
-  addendum: PromptBlock;
   agentsMd: AgentsMdBlock;
   titlePrompt: TitlePromptBlock;
   /** 后端给的只读 key，**按后端顺序**、只留认识的（未登记的进 `unknownReadonly`）。 */
@@ -179,7 +177,7 @@ function readonlyKeysOf(value: unknown): string[] {
   return keys;
 }
 
-function normalizeAddendum(raw: unknown): PromptBlock {
+function normalizePromptBlock(raw: unknown): PromptBlock {
   const src = asRecord(raw) ?? {};
   const text = textOf(src.text);
   return {
@@ -211,7 +209,7 @@ function normalizeAgentsMd(raw: unknown): AgentsMdBlock {
 }
 
 function normalizeTitlePrompt(raw: unknown): TitlePromptBlock {
-  const base = normalizeAddendum(raw);
+  const base = normalizePromptBlock(raw);
   return { ...base, defaultText: textOf(asRecord(raw)?.defaultText) };
 }
 
@@ -226,7 +224,6 @@ export function normalizePlatformPrompts(raw: unknown): PlatformPrompts {
     (key): key is ReadonlyPromptKey => (READONLY_PROMPT_KEYS as readonly string[]).includes(key),
   );
   return {
-    addendum: normalizeAddendum(src.addendum),
     agentsMd: normalizeAgentsMd(src.agentsMd),
     titlePrompt: normalizeTitlePrompt(src.titlePrompt),
     readonly: known,

@@ -73,8 +73,8 @@ const cards = computed(() => {
 });
 
 /** 文本框的一手值（DOM 永远是字符串）；换算与判据全在 lib（纯函数，见 `lib/platformPrompts.ts`）。 */
-/** 本页只有两格可编辑：平台提示词正文 + 改名提示词（`addendum` 是文件时代的遗留，页面不再给框）。 */
-type EditablePromptField = Exclude<PromptFieldKey, 'addendum'>;
+/** 本页只有两格可编辑：平台提示词正文 + 改名提示词。 */
+type EditablePromptField = PromptFieldKey;
 
 const drafts = ref<Record<EditablePromptField, string>>({ agentsMd: '', titlePrompt: '' });
 

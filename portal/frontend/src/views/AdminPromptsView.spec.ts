@@ -22,7 +22,6 @@ import { READONLY_PROMPT_KEYS } from '../lib/platformPrompts';
 
 const GET_PATH = '/api/admin/prompts';
 const PUT_PATHS = {
-  addendum: '/api/admin/prompts/addendum',
   agentsMd: '/api/admin/prompts/agents-md',
   titlePrompt: '/api/admin/prompts/title-prompt',
 } as const;
@@ -40,7 +39,6 @@ const RUNNER_TEXTS = [
 /** 后端 `P8c` 钉住的 GET DTO（默认态：三块全跟随内置）。全文位都是可识别的哨兵。 */
 function dto(over: Record<string, unknown> = {}): Record<string, unknown> {
   return {
-    addendum: { text: '', isDefault: true, maxBytes: 8192, bytes: 0 },
     agentsMd: {
       override: '', isOverridden: false, isDefault: true,
       body: 'BUILTIN-AGENTS-MD-BODY', defaultBody: 'BUILTIN-AGENTS-MD-BODY',
@@ -131,7 +129,6 @@ function savedDto(path: string, text: string): Record<string, unknown> {
     });
   }
   return dto({
-    addendum: { text, isDefault: text === '', maxBytes: 8192, bytes: text.length },
     materializeEnqueued: 2,
   });
 }
@@ -198,7 +195,7 @@ describe('F1 挂载只发 1 次 GET', () => {
     // #1153：agentsMd 那一卡现在按 token 显示（fixture bodyTokens=512）：当前正文 tokens vs 上限 tokens。
     expect(text(w, 'bytes-agentsMd')).toContain('512 tokens');
     expect(text(w, 'bytes-agentsMd')).toContain('16384 tokens');
-    expect(exists(w, 'input-addendum')).toBe(false);
+    expect(exists(w, 'input-agentsMd')).toBe(true);
     expect(text(w, 'bytes-titlePrompt')).toContain('1.95 KiB');
     expect(text(w, 'agents-md-render-budget')).toContain('16384 tokens');
     // 预算口径必须说清：DTO 那个数用示例名 `example` 渲染，而写侧闸按最长合法工位名算
@@ -566,17 +563,16 @@ describe('F7 生效时机各不相同', () => {
   });
 });
 
-describe('store 层：三个 save action 与「连长度都算不出」那道闸', () => {
-  it('addendum / agentsMd / titlePrompt 各打自己的 URL（slug 只在 lib 一处）', async () => {
+describe('store 层：save action 与「连长度都算不出」那道闸', () => {
+  it('agentsMd / titlePrompt 各打自己的 URL（slug 只在 lib 一处）', async () => {
     const calls = stubDefault(dto());
     await mountView();
     const store = useAdminStore();
 
-    await store.saveAddendumPrompt('a');
     await store.saveAgentsMdPrompt('b');
     await store.saveTitlePrompt('c');
     expect(puts(calls).map((call) => call.url)).toEqual([
-      PUT_PATHS.addendum, PUT_PATHS.agentsMd, PUT_PATHS.titlePrompt,
+      PUT_PATHS.agentsMd, PUT_PATHS.titlePrompt,
     ]);
   });
 
@@ -585,24 +581,29 @@ describe('store 层：三个 save action 与「连长度都算不出」那道闸
     await mountView();
     const store = useAdminStore();
 
-    const err = await store.saveAddendumPrompt(undefined);
+    const err = await store.saveAgentsMdPrompt(undefined);
     expect(err).toContain('连长度都算不出');
     expect(puts(calls)).toHaveLength(0);
     expect(gets(calls).filter((c) => c.url === GET_PATH)).toHaveLength(1);
-    expect(store.promptSaveField).toBe('addendum');
+    expect(store.promptSaveField).toBe('agentsMd');
     expect(store.promptSavedField).toBeNull();
   });
 
   it('成功后状态里是响应 DTO（含 materializeEnqueued），`promptNotice` 是语义结论', async () => {
     stubDefault(dto(), () => jsonResponse(200, dto({
-      addendum: { text: '落库的', isDefault: false, maxBytes: 8192, bytes: 9 },
+      agentsMd: {
+        override: '落库的', isOverridden: true, isDefault: false,
+        body: '落库的', defaultBody: 'BUILTIN-AGENTS-MD-BODY',
+        templateBytes: 9231, effectiveBytes: 9231,
+        effectiveText: '落库的', maxBytes: null, renderedLimitTokens: 16384, bodyTokens: 9, templateTokens: 4180,
+      },
       materializeEnqueued: 0,
     })));
     await mountView();
     const store = useAdminStore();
 
     await store.saveAgentsMdPrompt('x');
-    expect(store.platformPrompts?.addendum.text).toBe('落库的');
+    expect(store.platformPrompts?.agentsMd.override).toBe('落库的');
     expect(store.platformPrompts?.materializeEnqueued).toBe(0);
     expect(store.promptNotice).toBe('not_enqueued');
     expect(store.promptSavedField).toBe('agentsMd');
@@ -614,7 +615,6 @@ describe('英文 locale 的同一页（双语都真的写了）', () => {
   it('物化未通知那句、只读卡那句都是英文', async () => {
     setLocale('en');
     stubDefault(dto(), () => jsonResponse(200, dto({
-      addendum: { text: 'x', isDefault: false, maxBytes: 8192, bytes: 1 },
       materializeEnqueued: 0,
     })));
     const w = await mountView();

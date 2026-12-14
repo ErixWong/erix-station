@@ -74,8 +74,7 @@
 | 管理 | `GET /api/admin/upload/settings` | **单文件上传上限：读**（#485 片 A，§4.15）。回的是**当前生效值** + **来源**（`db`/`env`/`default`）+ 允许区间；表不存在/读失败也回 `200`（不是 500）|
 | 管理 | `GET /api/admin/version` | **版本三格（「关于」面板）**（#586，§4.16）。只读：服务端 / 平台侧引擎 / 每台 FDE，三段各自标来源；不新增错误码 |
 | 管理 | `PUT /api/admin/upload/settings` | **单文件上传上限：写**（#485 片 A，§4.15）。`{maxFileBytes}` 必须是 `1 MiB`–`1 GiB` 的 JSON 整数，否则 `400 validation_failed` 且**不落库**；**下一次上传就生效**（无缓存 ⇒ 不需重启，也不需失效任何东西）|
-| 管理 | `GET /api/admin/prompts` | **平台提示词：读**（#596 片 A，§4.19）。三块（`~/AGENTS.md` 追加段 / 整段覆写 / 会话标题 system）的当前值 + 生效全文 + 字节预算 + 只读清单；**表不存在 / 读失败也回 `200`**（回落内置提示词，不是 500）|
-| 管理 | `PUT /api/admin/prompts/addendum` | **平台补充约定：写**（#596 片 A，§4.19）。`{text}`（`""` = 清空那一节）≤ 8192 字节，且**渲染后的整份 `~/AGENTS.md`** 必须 ≤ 16384 字节，否则 `400 validation_failed` 且**一条写语句都不发**；成功回完整 GET DTO + `materializeEnqueued` ⇒ **该工位下一次 run 生效** |
+| 管理 | `GET /api/admin/prompts` | **平台提示词：读**（#596 片 A，§4.19）。两块（`~/AGENTS.md` 整段覆写 / 会话标题 system）的当前值 + 生效全文 + 字节预算 + 只读清单；**表不存在 / 读失败也回 `200`**（回落内置提示词，不是 500）|
 | 管理 | `PUT /api/admin/prompts/agents-md` | **平台约定整段覆写：写**（#596 片 A，§4.19）。`{text}`（`""` = 恢复内置模板）≤ 16384 字节 + 同一条渲染闸；生效时机同上 |
 | 管理 | `PUT /api/admin/prompts/title-prompt` | **会话标题提示词：写**（#596 片 A，§4.19）。`{text}`（`""` = 用内置默认）≤ 2000 字节；**不涉物化**（`materializeEnqueued` 恒 `0`）⇒ **下一次改名就生效** |
 | 管理 | `GET /api/admin/tls` | **证书现状：读**（#456，§4.13）。盘上证书元数据 + 覆盖判定 + 最近一次真机校验结果（**只读缓存，不主动连接**）+ 有无可回滚备份。无证书 ⇒ `200` + `configured:false` |
@@ -4055,8 +4054,7 @@ markdown 渲染器，`null` 会渲染成字面量 "null"）。`slug` 形状不�
 
 ### 4.19 管理台提示词面板（`/api/admin/prompts`，issue #596 片 A）
 
-**一句话**：平台对 agent 说的三句话（`~/AGENTS.md` 的**补充约定**、`~/AGENTS.md` 的**整段覆写**、
-**会话标题的 system**）从「改 `portal/src/materializer.js` + 重建 station-portal 镜像」变成
+**一句话**：平台对 agent 说的两句话（`~/AGENTS.md` 的**整段覆写**、**会话标题的 system**）从「改 `portal/src/materializer.js` + 重建 station-portal 镜像」变成
 「管理台改一行 ⇒ 下一次 run / 下一次改名生效」。真相在 `platform_prompts`（迁移 `0043`，单行表）。
 契约（含为什么这么设计）就是本节：§4.19-1（读侧）、§4.19-2（写侧）、§4.19-3（渲染与字节闸）、§4.19-4（生效时机）、§4.19-5（「真正生效的那份文本」）。这块当初出自的那份带日期设计稿（issue #596 A 片，2026-11-16）已消化进上述各节并删除。
 
@@ -4068,7 +4066,6 @@ markdown 渲染器，`null` 会渲染成字面量 "null"）。`slug` 形状不�
 
 | 块 | DB 列 | 落点 | 生效时机 |
 |---|---|---|---|
-| 平台补充约定 | `agents_md_addendum` | `~/AGENTS.md` 末尾「平台补充约定」那一节 | 保存 ⇒ 入队重物化 ⇒ **该工位下一次 run** |
 | 平台约定整段覆写 | `agents_md_override` | 替换 `renderHomeAgentsMd()` 的正文主体（标识行仍由代码追加）| 同上 |
 | 会话标题提示词 | `title_prompt` | `title-llm.js` 发请求时的 system | 保存 ⇒ **下一次改名**（手工「AI 改名」与自动改名同一条解析路径）|
 
@@ -4082,7 +4079,6 @@ markdown 渲染器，`null` 会渲染成字面量 "null"）。`slug` 形状不�
 
 ```jsonc
 {
-  "addendum":    { "text": "", "isDefault": true, "maxBytes": 8192, "bytes": 0 },
   "agentsMd":    { "override": "", "isOverridden": false, "isDefault": true,
                    "templateBytes": 9021, "effectiveBytes": 9021, "effectiveText": "# FDE 工位约定\n…",
                    "maxBytes": 16384, "bodyTokens": 4180, "templateTokens": 4180, "renderedLimitTokens": 16384 },
@@ -4109,12 +4105,12 @@ markdown 渲染器，`null` 会渲染成字面量 "null"）。`slug` 形状不�
 
 | 键 | 语义 |
 |---|---|
-| `addendum.text` / `agentsMd.override` / `titlePrompt.text` | DB 里的当前值（`""` = 跟随内置）。读侧**不做长度校验**：手工 `UPDATE` 进来的超长值**照用**（换成内置会让管理台显示的和实际生效的对不上）|
+| `agentsMd.override` / `titlePrompt.text` | DB 里的当前值（`""` = 跟随内置）。读侧**不做长度校验**：手工 `UPDATE` 进来的超长值**照用**（换成内置会让管理台显示的和实际生效的对不上）|
 | `*.isDefault` | 该格是否在跟随内置（`= (text === '')`）—— 「来源」不许靠 UI 猜 |
 | `agentsMd.isOverridden` | `override !== ''`。页面要显式标「已偏离内置模板」并给「恢复内置」按钮 |
-| `agentsMd.templateBytes` / `effectiveBytes` | 都是**按固定示例工位名 `example` 渲染的整份文件字节数**：默认态下逐数相同，覆写/追加后的差值就是净变化。⚠ 这是**预览**口径；**写侧闸不是这个名**，见 §4.19-3 |
+| `agentsMd.templateBytes` / `effectiveBytes` | 都是**按固定示例工位名 `example` 渲染的整份文件字节数**：默认态下逐数相同，覆写后的差值就是净变化。⚠ 这是**预览**口径；**写侧闸不是这个名**，见 §4.19-3 |
 | `agentsMd.effectiveText` | 同一份「现在生效的全文」，用固定示例名 `example` 渲染 ⇒ **零时间戳、零 run id**（页面要能对比文本、测试要能断言；这份文本会进模型请求的 system 位，动态量会让 prompt 缓存整条失效）|
-| `*.maxBytes` | 该格的**写侧**上限（8192 / 16384 / 2000）。DB 里没有 CHECK，这里才是闸 |
+| `*.maxBytes` | 该格的**写侧**字节上限（覆写格为 `null`：唯一上限是 token 闸；标题提示词 2000）。DB 里没有 CHECK，这里才是闸 |
 | `agentsMd.bodyTokens` | **当前真正会被注入那段正文**（`override || 内置模板`）的 **token** 数，用 `erix-agent` 里**引擎自己那份** `estimateTokens` 估（中文 1.5 tok/字、非中文 3.5 字/tok、×1.15、向上取整）。管理台把这个数对着 `renderedLimitTokens` 显示（#1153） |
 | `agentsMd.templateTokens` | 内置模板的**最坏情况 token 数**（中 / 英取大，中 ≈ 4180 > 英 ≈ 3019）—— `override` 为空时写侧闸就按它计（唯一真相：`portal/src/materializer.js` 的 `agentsMdTemplateWorstTokens()`） |
 | `agentsMd.renderedLimitTokens` | 写侧对**注入正文**的 **token** 上限 = `16384`。⚠ **不再等于** `runner/lib/agents-md.js` 里的 `AGENTS_MD_MAX_FILE_BYTES`（那仍是盘上工程 `AGENTS.md` 的**字节**上限，本单不动）——两个 16384 只是数字巧合、量纲不同；判据 `P9` 现在检查它们各自守**不同的面**，不再做跨包等值 |
@@ -4124,16 +4120,16 @@ markdown 渲染器，`null` 会渲染成字面量 "null"）。`slug` 形状不�
 
 ⚠ **写侧上限按 token 算，不是字节**（261214-26 / #1153）：`renderedLimitTokens = 16384`，用引擎同一个估算器
 （`erix-agent` 的 `estimateTokens`）数**注入正文** = `override || 内置模板`（内置模板取中/英里**更大**的那份——
-每个工位的模板语言跟它的属主）。追加段与标识行**不进**注入正文，也不进这道闸。
+每个工位的模板语言跟它的属主）。标识行**不进**注入正文，也不进这道闸。
 `templateBytes` / `effectiveBytes` / `effectiveText` 仍是按固定示例工位名 `example` 渲染的字节预览，**只供展示、
 不是闸**；以 `PUT` 返回的 `details`（`rendered_tokens` / `render_limit_tokens`）为准。
 
 | `reason` | `null`（DB 生效）/ `no_row`（未配置）/ `read_failed`（表缺失或 DB 抛错）/ `read_timeout`（查询发出去但 `PLATFORM_PROMPTS_READ_TIMEOUT_MS` 内没回）。三种回落**两两可区分**：把「DB 卡住」说成「管理台还没配过」会让值班去配一个值，而真故障在连接上 |
 
-#### 4.19-2 `PUT /api/admin/prompts/{addendum,agents-md,title-prompt}`
+#### 4.19-2 `PUT /api/admin/prompts/{agents-md,title-prompt}`
 
 ```
-PUT /api/admin/prompts/addendum
+PUT /api/admin/prompts/agents-md
 Content-Type: application/json
 
 {"text": "- 收工前必须跑 npm run smoke。"}
@@ -4153,10 +4149,10 @@ Content-Type: application/json
 ⚠ **不新增错误码**：这一节的全部失败都是既有的 `validation_failed` / `forbidden` /
 `method_not_allowed` / `internal` / `rate_limited`（`details.field` 负责说清是哪一格）。
 
-**限流（#664）**：三条 `PUT` 各挂一个 `createRateLimiter`（口径照登录 / `mailtest` / `tls*`）；
+**限流（#664）**：两条 `PUT` 各挂一个 `createRateLimiter`（口径照登录 / `mailtest` / `tls*`）；
 只读的那条 `GET /api/admin/prompts` **不限流**。限的是**成功保存**（`createRateLimiter` 只有
 `recordFailure` 一个计数入口）——越界 / 形状错的 `400` 没有扇出，**不计入、不烧配额**。
-键 = `platformPrompt:<端点 slug>:<操作者 id>` ⇒ **三个端点各自独立计数**，不同管理员互不影响。
+键 = `platformPrompt:<端点 slug>:<操作者 id>` ⇒ **两个端点各自独立计数**，不同管理员互不影响。
 
 超阈的响应形状（与登录 / `mailtest` 同一个 429 信封）：
 
@@ -4176,19 +4172,18 @@ Content-Type: application/json
 
 ```
 正文主体 = override !== '' ? override : 内置模板正文
-追加段   = addendum !== '' ? 节标题与引言（平台写）+ 管理员正文（逐字节照搬） : ''
 标识行   = （FDE 标识：<fdeName>）      ← 两种模式下都由**代码**追加，永远是最后一行、不可编辑
 ```
 
-追加段的**节标题与引言由平台撰写**（措辞是契约 §5 定稿的：与上面那 8 条硬约束冲突时**以上面为准**）；
-管理员正文**逐字节照搬，不加工不改写**。内置模板本身受既有红线约束（零端口数字、零伞域字面量），
+（261214-31：追加段 `agents_md_addendum` 已退役 —— 它早已不进注入正文，管理台与写侧端点一并删除；DB 列保留不动。）
+内置模板本身受既有红线约束（零端口数字、零伞域字面量），
 `portal/test/materializer.test.js` 对**默认渲染**的断言一条都没改（「不传新入参时输出逐字节等于
 本单之前 ⇒ 物化幂等，sha 不变 ⇒ 不重写文件」这两个说法由该文件那 8 条 `renderHomeAgentsMd：…`
 既有断言加上本单的 `P1` 承担；**这里不写 `M` 字头的那个号** —— 它在本仓已被
 `materializer.test.js:750` 占用，见本节末尾那条注记）。
 
 **token 闸是必须的，不是锦上添花**：注入正文会进每条 run 的 system prompt，超了会撑爆模型上下文预算。
-（261214-26：上限现在是 16384 **tokens** 不是 16 KiB 字节；单位是**注入正文**本身 —— 追加段 / 标识行已经不再注入。）
+（261214-26：上限现在是 16384 **tokens** 不是 16 KiB 字节；单位是**注入正文**本身 —— 标识行已经不再注入。）
 闸在**两处**（不是冗余）：
 
 | 位置 | 拦什么 | 形态 |
@@ -4207,7 +4202,7 @@ Content-Type: application/json
 ⚠ **限制（必须知道）**：`P6b-db` **不在 `npm test` 里** —— `npm test` 是裸 `node --test`，而
 `portal/integration/` 下的文件叫 `*.mjs`，不匹配它的测试文件名规则；CI 也没有 PostgreSQL 步骤。
 跑它得自己起一个专用临时库：`TEST_DATABASE_URL=… npm run test:integration:prompts`。
-后果：SQL 侧那段算术被改坏（比如 `$5::bigint + octet_length(nxt.addendum)` 退化成只算一列）在
+后果：SQL 侧那段算术被改坏（比如把 `$4::bigint AS rendered_tokens` 换成写死的数字）在
 默认流水线上**测不出来** —— 拦下超限的是 JS 预闸（判据 `P6` / `P13` 都只跑假池，假池不执行 SQL），
 `npm test` 照样全绿，只有 `P6b-db` 会红而它不在这条流水线上。（评审 R8 之后补一句：这一类
 「**退化式**」现在由常驻的 `P6c` 在 `npm test` 里拦住；上面那句限制对「形状对而值不对」仍然成立。）
@@ -4225,9 +4220,9 @@ DTO 的 `effectiveText` / `templateBytes` 仍用 `example`（那是给人看的�
 
 **内置默认文本是双语的（issue #1008，方案 A）** [measured]：
 
-- `AGENTS_MD_TEMPLATE_BODY`、`AGENTS_MD_ADDENDUM_HEADER`、`TITLE_SYSTEM_PROMPT` 各有一份英文件（`AGENTS_MD_TEMPLATE_BODY_EN` 在 `portal/src/materializer.js:366`、`AGENTS_MD_ADDENDUM_HEADER_EN` 在 `:456`、`TITLE_SYSTEM_PROMPT_EN` 在 `portal/src/title-llm.js:58`），中文原件**一个字节都不动**。管理员的 override / addendum **逐字节照搬** —— 语言不参与对它的任何加工（`override !== ''` 时连 locale 都不查）。
+- `AGENTS_MD_TEMPLATE_BODY`、`TITLE_SYSTEM_PROMPT` 各有一份英文件（`AGENTS_MD_TEMPLATE_BODY_EN` 在 `portal/src/materializer.js`、`TITLE_SYSTEM_PROMPT_EN` 在 `portal/src/title-llm.js`），中文原件**一个字节都不动**。管理员的 override **逐字节照搬** —— 语言不参与对它的任何加工（`override !== ''` 时连 locale 都不查）。
 - **语言怎么选**：`~/AGENTS.md` 那一份跟**工位属主**的 `users.locale`（按 `fde_name` 查，`portal/src/platform-prompts.js:360`）；会话标题的 system prompt 跟**会话属主**的 `users.locale`（`title-llm.js#titleSystemPromptFor`，`portal/src/title-llm.js:71`）。取值一律过 `normalizeUserLocale()`，**`null` / 脏值 / 查不到 / 读失败 ⇒ `zh-CN`**（= 那张单之前的逐字节行为，这也是它既有判据一条都不用改的原因）。管理台 DTO 与 HTTP 响应里的**内置默认文本**按**请求语言**渲染（`resolveRequestLocale(req)`）—— 两个问题不同，也保持分开。
-- **写侧字节闸取两种语言的更坏那份**：保存时不知道这份文本日后会渲染成哪种语言，所以 `agentsMdGateRenderBudget()`（`portal/src/materializer.js:546`）的 `templateBytes` 取两份模板正文的**较大**值（`:514`），追加段节头开销 `addendumOverheadBytes` 同理（`:521`），标识行取两者的**更长**那份（同一个 `fdeName`，按字节取 max）。
+- **写侧字节闸取两种语言的更坏那份**：保存时不知道这份文本日后会渲染成哪种语言，所以 `agentsMdGateRenderBudget()`（`portal/src/materializer.js:546`）的 `templateBytes` 取两份模板正文的**较大**值，标识行取两者的**更长**那份（同一个 `fdeName`，按字节取 max）。
 - 英文正文的自律：**条数与中文一一对应、字节数不超过中文** —— 而且**不靠抬高** `AGENTS_MD_INJECT_MAX_BYTES` 去绕过写侧闸。
 
 #### 4.19-4 `materializeEnqueued` 与生效时机
@@ -4262,8 +4257,8 @@ DTO 的 `effectiveText` / `templateBytes` 仍用 `example`（那是给人看的�
 「设置已生效而审计一行没有」与「并发保存把 `previous_*` 记成自己进来之前」两个窗口，并多写一条审计行。
 
 > 实现：`portal/src/platform-prompts.js`（读侧 + 写侧 + 两道渲染闸 + 读超时 + 保存与审计的同一条 CTE +
-> 入队通知）、`portal/src/materializer.js`（`renderHomeAgentsMd({fdeName, addendum, override})` +
-> 渲染预算 + 物化时现读）、`portal/src/http.js`（四个端点）、`portal/src/title-llm.js` +
+> 入队通知）、`portal/src/materializer.js`（`renderHomeAgentsMd({fdeName, override})` +
+> 渲染预算 + 物化时现读）、`portal/src/http.js`（三个端点）、`portal/src/title-llm.js` +
 > `sessions.js` + `session-title.js`（改名链路吃 DB 生效值；**提示词不是守卫**，落库前照旧 `sanitizeTitle`）、
 > `deploy/migrations/0043-platform-prompts.sql`。
 > ⚠ `materializer.js` ⇄ `platform-prompts.js` 是**双向引用**：两边都只在**函数体里**用对面的导出，

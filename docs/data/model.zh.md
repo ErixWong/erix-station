@@ -1023,7 +1023,7 @@ TOTP 是 opt-in（`users.totp_secret` 为空即跳过第二因素），而现网
 | 列 | 类型 | 约束 | 说明 |
 |---|---|---|---|
 | `id` | `int` | `PRIMARY KEY DEFAULT 1 CHECK (id = 1)` | 单行表哨兵 |
-| `agents_md_addendum` | `text` | `NOT NULL DEFAULT ''` | 追加到 `~/AGENTS.md` 末尾的正文；`''` = 不加该节 |
+| `agents_md_addendum` | `text` | `NOT NULL DEFAULT ''` | 已退役（261214-31）：不再读写，列保留（不做迁移）|
 | `agents_md_override` | `text` | `NOT NULL DEFAULT ''` | 整段替换内置模板正文主体；`''` = 用内置 |
 | `title_prompt` | `text` | `NOT NULL DEFAULT ''` | 会话标题生成的 system 提示词；`''` = 用内置默认 |
 | `updated_at` | `timestamptz` | `NOT NULL DEFAULT now()` | 改时刻 |
