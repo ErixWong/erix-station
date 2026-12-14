@@ -68,7 +68,9 @@ class CoachTestPool extends FakePool {
     // enabled 首次开启 / 重新武装（enabled=true）：复位 nudge_count，保留 nudged_day_count
     if (s.includes('INSERT INTO session_coach') && s.includes('disabled_reason = NULL')) {
       const interval = params[1] ?? this.coachRow?.interval_ms ?? 1200000;
-      this.coachRow = { ...(this.coachRow ?? mkCoach()), enabled: true, disabled_reason: null, nudge_count: 0, interval_ms: interval };
+      this.lastEnableSql = s;
+      // 镜像实现：enabled=true 时连心跳一起归到现在（issue #1157，PUT 的响应体不再报 degraded）
+      this.coachRow = { ...(this.coachRow ?? mkCoach()), enabled: true, disabled_reason: null, nudge_count: 0, interval_ms: interval, ticked_at: new Date() };
       return { rows: [this.coachRow], rowCount: 1 };
     }
     // enabled=false：关并 user_off，复位 nudge_count
@@ -219,6 +221,29 @@ test('PUT enabled:true ⇒ 开启且 disabled_reason=null；再开复位 nudge_c
     assert.equal(coach.enabled, true);
     assert.equal(coach.nudge_count, 0);
     assert.equal(pool.coachRow.nudged_day_count, 2, '重新开启不清 nudged_day_count');
+  } finally { await app.close(); }
+});
+
+// —— 测试 3b：issue #1157 —— 重新武装一条停了很久的旧行：PUT 响应体必须是 waiting，不能是 degraded ——
+// （旧行的 created_at 很老、ticked_at 停在关闭前 ⇒ 不改心跳的话，用户刚点开开关就报「判定不可用」）
+test('PUT enabled:true 重开旧行 ⇒ 心跳归到现在，响应 state=waiting 而非 degraded', async () => {
+  const old = new Date(Date.now() - 86_400_000);
+  const pool = new CoachTestPool({
+    coachRow: mkCoach({
+      enabled: false, disabled_reason: 'user_off', created_at: old, ticked_at: old,
+      last_run_ended_at: old,
+    }),
+  });
+  const app = await start(pool);
+  try {
+    const res = await fetch(`${app.base}/api/sessions/${SESSION}/coach`, {
+      method: 'PUT', headers: { ...app.headers, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ enabled: true }),
+    });
+    assert.equal(res.status, 200);
+    const { coach } = await res.json();
+    assert.ok(String(pool.lastEnableSql).includes('ticked_at = now()'), '开启的写语句必须把 ticked_at 归到现在');
+    assert.equal(coach.state, 'waiting', '刚点开开关不许报 degraded');
   } finally { await app.close(); }
 });
 
