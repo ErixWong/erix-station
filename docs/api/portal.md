@@ -4090,7 +4090,7 @@ a broken configuration surface must not take materialisation and renaming down w
                    // the body alone — no identity line, no addendum.
                    "body": "# FDE 工位约定\n…", "defaultBody": "# FDE 工位约定\n…",
                    "templateBytes": 9021, "effectiveBytes": 9021, "effectiveText": "# FDE 工位约定\n…",   // the built-in template's first line, program-sent at portal/src/materializer.js:256; the en variant "# FDE Seat Conventions" is at :367
-                   "maxBytes": 16384, "renderedLimitBytes": 16384 },
+                   "maxBytes": 16384, "bodyTokens": 4180, "templateTokens": 4180, "renderedLimitTokens": 16384 },
   "titlePrompt": { "text": "", "isDefault": true, "defaultText": "<the built-in TITLE_SYSTEM_PROMPT>",
                    "maxBytes": 2000, "bytes": 0 },
   "readonly":    [ { "key": "runnerSystemPrompt" }, { "key": "childSystemPrompt" },
@@ -4120,7 +4120,9 @@ one template edit changes it (the built-in template's truth lives in `materializ
 | `agentsMd.templateBytes` / `effectiveBytes` | both are **the byte size of the whole file rendered with the fixed example workstation name `example`**: in the default state the two numbers are identical, after an override / addendum the difference is the net change. ⚠ This is the **preview** wording; **the write-side gate does not use that name**, see §4.19-3 |
 | `agentsMd.effectiveText` | that same "full text in effect now", rendered with the fixed example name `example` ⇒ **zero timestamps, zero run ids** (the page must be able to diff the text and tests must be able to assert it; this text goes into the system slot of the model request, and dynamic values would invalidate the whole prompt cache)|
 | `*.maxBytes` | that cell's **write-side** ceiling (8192 / 16384 / 2000). There is no CHECK in the DB, this is the gate |
-| `agentsMd.renderedLimitBytes` | the injection side's ceiling on the **whole** `~/AGENTS.md` (= `AGENTS_MD_MAX_FILE_BYTES` in `runner/lib/agents-md.js`, the cross-package reconciliation is pinned by criterion `P9`, no hand copying) |
+| `agentsMd.bodyTokens` | **the token count of the body actually injected right now** (`override || built-in template`), estimated with the **engine's own** `estimateTokens` from `erix-agent` (CJK 1.5 tok/char, non-CJK 3.5 char/tok, ×1.15, ceil). The console shows this number against `renderedLimitTokens` (#1153) |
+| `agentsMd.templateTokens` | the **worst-case** token count of the built-in template (the larger of the zh / en bodies, zh ≈ 4180 > en ≈ 3019) — what the write-side gate charges when `override` is empty (single source of truth: `agentsMdTemplateWorstTokens()` in `portal/src/materializer.js`) |
+| `agentsMd.renderedLimitTokens` | the write-side ceiling on the **injected body** in **tokens** = `16384`. ⚠ **No longer equal** to `AGENTS_MD_MAX_FILE_BYTES` in `runner/lib/agents-md.js` (that one is the **byte** ceiling on the on-disk project `AGENTS.md`, unchanged here) — the two 16384 are a numeric coincidence with different units; criterion `P9` now checks they guard **separate planes**, no cross-package equality |
 | `titlePrompt.defaultText` | the full built-in `TITLE_SYSTEM_PROMPT` (when `""`, this is what is actually sent out)|
 | `readonly[]` | those 4 entries whose **online override is not opened in the first phase**, **only `key` is given**: the portal image does not contain `runner/` (`portal/Dockerfile` only does `COPY portal/ portal/`), so they are unreadable at runtime ⇒ showing the full text would be a lie. The human-facing wording lives in the frontend i18n (zh + en)|
 | `updatedAt` / `updatedBy` | the time and the operator of the last save; "never saved" (= `updated_by IS NULL`, i.e. **there is no writer**, not "there is no such row") ⇒ both fields are `null` together; see the note above and criterion `P14` |
