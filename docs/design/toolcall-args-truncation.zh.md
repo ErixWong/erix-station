@@ -1,5 +1,7 @@
 # qwen3.8-flash-next：tool_calls 参数流被提前截断（args > ~4KB 时）
 
+> **语言：** [English](toolcall-args-truncation.md) · 简体中文
+
 > **Open observation item · Chinese only — this is the owning page for erix-station#426.** The finding and
 > the reproduction command are what this page owns and what stays current; the evidence (model name, gateway
 > stack, upstream engine fingerprint, byte thresholds, timings) was measured on 2026-10-24 and is a value of
