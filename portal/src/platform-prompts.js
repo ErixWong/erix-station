@@ -70,7 +70,8 @@ export const AGENTS_MD_INJECT_MAX_TOKENS = 16 * 1024;
 /** 追加段（`agents_md_addendum`）的写侧上限：8 KiB。`''` = 清空 = 不追加那一节。 */
 export const ADDENDUM_MAX_BYTES = 8192;
 
-/** 整段覆写（`agents_md_override`）的写侧上限：16 KiB（与注入上限同数 ⇒ 覆写文自己先装得下）。 */
+/** 整段覆写（`agents_md_override`）的字节上限**已退役**（261214-30）：唯一上限是 token 闸
+ *  `AGENTS_MD_INJECT_MAX_TOKENS`。常量保留只为老引用不炸（新代码别再读它）。 */
 export const OVERRIDE_MAX_BYTES = 16 * 1024;
 
 /** 标题提示词（`title_prompt`）的写侧上限：2000 字节（它是 system 提示，超这个数就该改代码不是改文案）。 */
@@ -111,7 +112,9 @@ export const PROMPT_FIELDS = {
     renders: true, materialize: true,
   },
   agentsMd: {
-    key: 'agentsMd', column: 'agents_md_override', maxBytes: OVERRIDE_MAX_BYTES,
+    // 261214-30（评审 MINOR③）：覆写那一格的**唯一**上限是 token 闸（16384 tokens）；字节上限退役
+    // （页面上只显示 token，后端再藏一道 16 KiB 字节闸 = 「显示没超却保存 400」的坑）。
+    key: 'agentsMd', column: 'agents_md_override', maxBytes: null,
     renders: true, materialize: true,
   },
   titlePrompt: {
@@ -493,9 +496,11 @@ export function toPlatformPromptsDto({ resolved, row = null, locale = 'zh-CN' })
       templateBytes: utf8Bytes(templateText),
       effectiveBytes: utf8Bytes(effectiveText),
       effectiveText,
-      maxBytes: OVERRIDE_MAX_BYTES,
+      maxBytes: null, // 261214-30：上限走 token 闸（见 PROMPT_FIELDS 注）
       // token 口径（261214-26）：当前注入正文 tokens / 最坏情况内置模板 tokens / 上限 tokens。
-      bodyTokens: agentsMdBodyInjectTokens(agentsMdBody),
+      // 261214-30（评审 MINOR④）：覆写为空时**按中/英模板取大**（与写侧闸同口径）——不同工位的
+      // 属主语言不同，只按管理台请求语言算的那个数不是「该工位实际注入的」。
+      bodyTokens: agentsMdGateRenderTokens(resolved.override),
       templateTokens: agentsMdTemplateWorstTokens(),
       renderedLimitTokens: AGENTS_MD_INJECT_MAX_TOKENS,
     },
@@ -557,7 +562,7 @@ function cleanTextField(fieldKey, body) {
     fail('text', 'text 必须是字符串（不接受数字 / 对象 / null）', { max_bytes: spec.maxBytes }, 'text must be a string (numbers / objects / null are not accepted)');
   }
   const bytes = utf8Bytes(value);
-  if (bytes > spec.maxBytes) {
+  if (spec.maxBytes !== null && bytes > spec.maxBytes) {
     fail('text', `text 超过上限 ${spec.maxBytes} 字节（本次 ${bytes}）`, { max_bytes: spec.maxBytes }, `text exceeds the limit of ${spec.maxBytes} bytes (this attempt: ${bytes})`);
   }
   return value;
@@ -565,7 +570,7 @@ function cleanTextField(fieldKey, body) {
 
 /**
  * 渲染超限那一档的 `details`（**只有一处**拼这个形状：JS 预闸与 SQL 闸共用 ⇒ 两条路报出的错逐字同形）。
- * 契约 §6：`details = {field, max_bytes}`，渲染超限再带 `{rendered_bytes, render_limit_bytes}`。
+ * 契约 §6：`details = {field, max_bytes}`，token 超限再带 `{rendered_tokens, render_limit_tokens}`。
  */
 function renderLimitDetails(spec, renderedTokens) {
   return {
@@ -576,25 +581,22 @@ function renderLimitDetails(spec, renderedTokens) {
 }
 
 /**
- * 落库**之前**的渲染硬闸（判据 `P6`）：先算「这一笔写下去之后整份 `~/AGENTS.md` 到底多大」，
- * 超限就当场 400，**一条写语句都不发**（fake pool 里 `INSERT INTO platform_prompts` 计数为 0）。
+ * 落库**之前**的 token 闸（判据 `P6`）：算「这一笔写下去之后**注入正文**有多大」，超限当场 400，
+ * **一条写语句都不发**（fake pool 里 `INSERT INTO platform_prompts` 计数为 0）。
  *
- * 为什么 JS 里再来一次（SQL 里那道 `WHERE rendered_bytes <= $7` 已经拦得住）：
- *   * 语义上「拒了就是没写」——只靠 SQL 闸时客户端已经发了一条写语句（虽然 0 行），
- *     「超限不落库」这件事就变成要看事务脸色；JS 预闸把它变成**根本没动过库**。
- *   * 报错要能给出 `rendered_bytes` 这个**确定值**：预闸拿的是「本次新值 + 对面那一列的当前值」，
- *     与 `materializer` 真渲染逐字节同口径（判据 `P6b`）。
- *   * SQL 那道**仍然是真相**：预闸的读与写是两条语句，中间别人可以改对面那一列（TOCTOU），
- *     那时仍是 SQL 闸把住（返回 `written = 0` ⇒ 同一个 400）。⇒ 两道闸不是冗余，一道图「没动过库」，
- *     一道图「并发下也不越线」。
- * 读不到（表不存在 / 无行 / 超时）⇒ 两列都当 `''`，不拦也不抛 ⇒ 交给 SQL 闸与后面的保存流程。
+ * 口径（261214-26 token 化 + 261214-30 评审返修）：
+ *   * 注入正文 = `override || 内置模板`（追加段 / 标识行都不进 prompt）⇒ **只有写 `agents_md_override`
+ *     这一格会改变注入正文**。写别的字段闸值恒 0（正文不变；那一格的旧值早在它自己被写时过了闸）。
+ *   * 闸值是**本次要写进去的那个值本身**算出来的（`agentsMdGateRenderTokens(value)`，纯函数、不读库）
+ *     ⇒ **没有 TOCTOU**：值就是要落库的值，不存在「预读的旧值 ≠ 锁行时的值」那一档
+ *     （评审 MAJOR①：上一版先 `SELECT` 读对面那一列再算，而 SQL 只比较传进去的数 ⇒ 锁行前被别人改
+ *     那一列时 SQL 闸形同虚设；改成只算本次写入值之后，这条缝不存在了）。
+ *   * SQL 里那道 `WHERE rendered_tokens <= $5` 仍在（同一条语句里写设置 + 审计 + 闸，P8 的形状不变）：
+ *     它拦的是「JS 预闸之后传参被改」这种不可能的形状，留着是纵深。
  */
-async function gateTokensIfSaved({ pool, spec, value, log }) {
-  const { row } = await readRow({ pool, log });
-  const text = (v) => (typeof v === 'string' ? v : '');
-  // 注入正文 = `override || 内置模板`：只有覆写列进闸（追加段不进 prompt ⇒ 不影响 token）。
-  const override = spec.column === 'agents_md_override' ? value : text(row?.agents_md_override);
-  return agentsMdGateRenderTokens(override);
+function gateTokensForWrite({ spec, value }) {
+  if (spec.column !== 'agents_md_override') return 0;
+  return agentsMdGateRenderTokens(typeof value === 'string' ? value : '');
 }
 
 /**
@@ -647,10 +649,10 @@ export async function updatePlatformPrompts({ pool, field, text, actorId = null,
   // ★ 写侧 token 闸按**最坏情况**算：注入正文 = `override || 内置模板`，模板取中 / 英 token 更大的一份
   //   （见 `agentsMdGateRenderTokens`）；追加段与标识行都不进 prompt ⇒ 不进这道闸（261214-26）。
   //   DTO 的 `effectiveText`/`templateBytes` 仍是字节预览（契约 §6），与这道 token 闸是两件事。
-  // 闸一（JS 预闸，**写之前**）：只有参与渲染的两格需要（`title_prompt` 不进注入正文 ⇒ 不多一次读）。
+  // 闸一（JS 预闸，**写之前**）：只有写覆写那一格会改变注入正文（纯函数、不读库 ⇒ 无 TOCTOU）。
   let gateTokens = 0;
-  if (spec.renders) {
-    gateTokens = await gateTokensIfSaved({ pool, spec, value, log });
+  if (spec.column === 'agents_md_override') {
+    gateTokens = gateTokensForWrite({ spec, value });
     if (gateTokens > AGENTS_MD_INJECT_MAX_TOKENS) {
       fail('text',
         `注入正文超过 token 上限 ${AGENTS_MD_INJECT_MAX_TOKENS} tokens（本次 ${gateTokens} tokens）`
@@ -686,7 +688,7 @@ export async function updatePlatformPrompts({ pool, field, text, actorId = null,
   }
   const renderedTokens = Number(row?.rendered_tokens ?? 0);
   if (Number(row?.written) !== 1) {
-    // 闸二（SQL 闸）：预闸之后、写入之前对面那一列被人改了（TOCTOU）⇒ 那条语句**一格没写**
+    // 闸二（SQL 闸）：`WHERE rendered_tokens <= $5` 没过 ⇒ 那条语句**一格没写**
     // （喂给 INSERT 的 SELECT 出 0 行），审计也是 0 行。报的错误与预闸逐字同形。
     fail('text',
       `注入正文超过 token 上限 ${AGENTS_MD_INJECT_MAX_TOKENS} tokens（本次 ${renderedTokens} tokens）`

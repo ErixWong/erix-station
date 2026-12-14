@@ -368,7 +368,7 @@ export const AGENTS_MD_TEMPLATE_BODY = [
  *     「第 N 条」交叉引用指向同一编号（zh 的第 12 条 = 本文第 12 条）；
  *   * **字节数 ≤ 中文正文**：写侧字节闸取两种语言的最大值（见 `agentsMdRenderBudget`），英文更长
  *     等于把平台内置部分撑大、挤压管理员正文的空间 ⇒ 这里自律到不超过中文，
- *     **不靠抬高 `AGENTS_MD_INJECT_MAX_BYTES`** 绕过写侧闸。
+ *     **不靠抬高 `AGENTS_MD_INJECT_MAX_TOKENS`** 绕过写侧闸。
  */
 export const AGENTS_MD_TEMPLATE_BODY_EN = [
   "# FDE Seat Conventions",

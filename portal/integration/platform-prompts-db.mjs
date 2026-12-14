@@ -220,10 +220,9 @@ async function releaseQuietly(client) {
 
 /** `SAVE_SQL` 的参数（7 个）：token 闸的 token 数由 JS 算好当 `$4` 传入，`$5` 是 token 上限（#1153）。 */
 function gateParams(column, text) {
-  // 写 override 列 ⇒ 注入正文就是这段新文本；写别的列 ⇒ 看当前 override（这里不读行，
-  // 并发腿里的 override 都是空/短值 ⇒ 用空 override 的模板最坏情况即可，且都在线内）。
-  const override = column === 'agents_md_override' ? text : '';
-  return [column, text, ACTOR, agentsMdGateRenderTokens(override),
+  // 261214-30（评审 MAJOR①）：闸值只由本次写入值算 —— 写 override ⇒ tokens(新文本)；写别的列 ⇒ 0（正文不变）。
+  const toks = column === 'agents_md_override' ? agentsMdGateRenderTokens(text) : 0;
+  return [column, text, ACTOR, toks,
     AGENTS_MD_INJECT_MAX_TOKENS, AUDIT_ACTION, AUDIT_TARGET];
 }
 

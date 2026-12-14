@@ -183,7 +183,7 @@ describe('promptValidationFieldOf：`details.field` 不点卡片名，所以「�
 
   it('渲染超限的 400（details 带四个键）同样指到那张卡', () => {
     expect(promptValidationFieldOf(
-      err(400, { field: 'text', max_bytes: 8192, rendered_bytes: 20000, render_limit_bytes: 16384 }),
+      err(400, { field: 'text', max_bytes: 8192, rendered_tokens: 20000, render_limit_tokens: 16384 }),
       'addendum',
     )).toBe('addendum');
   });
