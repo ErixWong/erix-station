@@ -147,7 +147,7 @@
 //     `RETRYABLE_CODES` 仍 = `timeout`/`rate_limited`/`server`/`disconnect` ⇒ 本族零变化。
 //     ⇒ **0.36.0 复核：本版只动 `compact/` 两件，reason 全集与 `RETRYABLE_CODES` 未变**；
 //     同样**只追版本号、不放宽任何断言**。
-//   · 0.36.0 → **0.38.0**（工单 feat-261214-15）抬号时的复核现场（对照面 = `npm pack` 解包的
+//   · 0.36.0 → **0.38.0**（工单 feat-261214-16）抬号时的复核现场（对照面 = `npm pack` 解包的
 //     `/tmp/ea36/package` 与 `/tmp/ea38/package`，两份都是 npm 发布包，不是工作树）：
 //     ① `diff -u <0.36>/src/loop/termination.js <0.38>/src/loop/termination.js` = **纯追加**两处
 //        （`DETAIL_KEYS_FOR_RUN_STATE` 白名单 + `failureFactsForRunState()`，0.37 的 #1081 落盘事实），
