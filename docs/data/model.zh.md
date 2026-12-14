@@ -68,7 +68,7 @@ DDL 全局约定（schema.sql 头部亦有注）：
 | `last_activity_at` | 该用户**最近一次亲口说话**的时刻 = 按下发送那一刻（迁移 `0031`，`timestamptz`，issue #497 方案 A3）。**可空且无默认值**：新开户与从未说过话的账号就是 `NULL`（不能拿 `now()` 充当活动）。**写入点只有两处**（不新增第三处）：`sessions.js#postMessage`（本站唯一发送路，直发与队列投递都走它）与 `queued-inputs.js#enqueueQueuedInput`（运行中按回车那一刻就是活动）。**不算**活动：agent 跑动（run 生命周期与终态）、页面刷新/重开、会话改名与归档、预览访问、程序化 token（`api_tokens`）、以及**登录本身** ⇒ 它**允许比 `last_login_at` 旧**（登录了但一句话没说）：两条独立时间线，**不得**在登录路径顺手补写。一次性回填只动 `last_activity_at IS NULL` 的行（取 `messages` 里 `role='user' AND synthetic=false` 的 `MAX(created_at)`，join `chat_sessions` 拿 `user_id`）；回填后仍无用户消息的账号保持 `NULL`，不拿 `last_login_at`/`created_at` 冒充。**不建索引**（只作返回列，不参与过滤/排序，口径同 `last_login_at`）。**重新开户（同名 `disabled` 行再激活）不清本列**——与上一行 `file_upload_enabled` 的显式清零**相反**：权限清零是因为权限不继承任期，而这一列是**事实**，事实不需要被抹掉（那段历史真的发生过）。消费方：管理台 user DTO（`admin.js#safeUser` / `listUsers`，portal.md §12；`GET /api/me` 与两个登录端点的 §2.6 DTO **不带**本列）与管理台用户列表第 8 格（主行=最后活动、副行小字=`登录于 …`，空值渲染成「从未活动」而不是「今天」） |
 | `must_change_password` | boolean `NOT NULL DEFAULT false`（迁移 `0021`，issue #614）：true ⇒ 受限会话（`RESTRICTED_SESSION_ALLOWLIST`），只允许改密码等极少数路由；`POST /api/me/password` 改密成功后清回 false。**新建用户与管理员重置密码会置 true**，强制本人首次登录改密；`bootstrap-admin` 不置（吃默认 false） |
 | `totp_login_enabled` | boolean `NOT NULL DEFAULT true`（迁移 `0030`，issue #500）：per-user 登录是否启用 TOTP 第二步。与 `totp_enabled`（=已绑密钥）**分开**——「已绑定」≠「登录要用」，关掉登录**不清 `totp_secret`**（重新开启即恢复） |
-| `internet_access_enabled` | boolean `NOT NULL DEFAULT true`（迁移 `0059`，issue #1163）：按用户的「外网访问」开关。`true` = 允许该用户访问外网（= **今天的现状**），`false` = 只允许内网——**执行已落地**：portal reconciler 生成 `rules.v4`，宿主 `deploy/firewall/` 的 systemd 单元按该用户 FDE 子网应用（前提是宿主已装该单元，见 `deploy/firewall/README.md`）；把用户翻成受限即立即断开其既有出站连接。**默认 `true` ⇒ 零行为变化、零回填**（存量行靠 DEFAULT 得到 `true`，迁移 `0059` 不写 `UPDATE`）。谁能改：只有 `PATCH /api/admin/users/:id`；`createUser` **不接受**该入参（新建吃默认值），且**重新开户（同名 `disabled` 行重新激活）显式置回 `true`**——权限不跨任期继承，这一位回到默认值（与 `file_upload_enabled` 的显式清零同一理由，只因默认值是 `true` 而方向相反）。消费方：管理台用户 DTO（`admin.js#safeUser`，portal.md §2.6 / §12），以及 portal reconciler 据这一位生成的宿主防火墙规则 |
+| `internet_access_enabled` | boolean `NOT NULL DEFAULT true`（迁移 `0060`，issue #1163）：按用户的「外网访问」开关。`true` = 允许该用户访问外网（= **今天的现状**），`false` = 只允许内网——**执行已落地**：portal reconciler 生成 `rules.v4`，宿主 `deploy/firewall/` 的 systemd 单元按该用户 FDE 子网应用（前提是宿主已装该单元，见 `deploy/firewall/README.md`）；把用户翻成受限即立即断开其既有出站连接。**默认 `true` ⇒ 零行为变化、零回填**（存量行靠 DEFAULT 得到 `true`，迁移 `0060` 不写 `UPDATE`）。谁能改：只有 `PATCH /api/admin/users/:id`；`createUser` **不接受**该入参（新建吃默认值），且**重新开户（同名 `disabled` 行重新激活）显式置回 `true`**——权限不跨任期继承，这一位回到默认值（与 `file_upload_enabled` 的显式清零同一理由，只因默认值是 `true` 而方向相反）。消费方：管理台用户 DTO（`admin.js#safeUser`，portal.md §2.6 / §12），以及 portal reconciler 据这一位生成的宿主防火墙规则 |
 | `locale` | per-user 账号级语言偏好（迁移 `0048`，`VARCHAR(8)`，**可空**，issue #828 P1）。`NULL` = 「没设过」= **跟随浏览器**（不是第三个哨兵值；「显式选了中文」与「没设过」由此区分）；非空只收 `zh-CN` / `en` 两档。**值域不写 DB CHECK**（同 `0036`/`0046` 分层：写进 CHECK，「DB 值非法 ⇒ 回落浏览器」那条判据在真机上就进不去），归一化交写侧白名单 `db.js#normalizeUserLocale`（`en-US`/`en-GB`→`en`、`zh`/`zh-Hans`/`zh_CN`→`zh-CN`、空串/`null`→`null`）。优先级（前后端同序）：账号值 > cookie > localStorage > 浏览器语言 > `zh-CN`。谁能改：本人 `PATCH /api/me/locale` 或管理员 `PATCH /api/admin/users/:id`（`createUser` 不接受该入参，开户一律 `NULL`）。**服务端不查库定语言**（库是跨设备真相、cookie 是每请求载体，登录后由前端把前者灌进后者）。消费方：登录响应与 `GET /api/me` 的 user DTO 带 `locale`（可能 `null`，P2 前端据此落 cookie；portal.md §2.6） |
 | `auth_epoch` | bigint `NOT NULL DEFAULT 0`（迁移 `0055` + `0056`，issue #1082 / #1087）：per-user 的**认证版本号**。**所有**改口令路径都在「换 `password_hash` 的同一个事务」里 bump 它（`auth_epoch = auth_epoch + 1`）**并作废该用户全部未消费的 `login_pending`** —— 三条路径：`passwordReset.completePasswordReset`（§2.3c 自助重设）、`admin.resetUserPassword`（§12 管理员重置）、`admin.changeOwnPassword`（§2.6a 本人改密），共用入口是 `auth.bumpAuthEpoch(client, userId)`。#1087 之前只有自助重设会 bump ⇒ 被盗账号被管理员重设后，攻击者手上那枚已建 pending、未完成二因素的半程登录照样能换出会话。版本号在**凭据验证那一刻**取得：口令步从 `authenticate` 同一行读回，二因素步经 `login_pending.auth_epoch` 携带、由 `consumePendingToken` 原样带回；`createSession` 以 `INSERT … SELECT … WHERE u.auth_epoch = $n` 条件插入，同时把该值写进 `login_sessions.auth_epoch`。凭据验证之后的任一时刻被 bump（三步 `校验 / 消费 / 建会话` **不共事务**，所以重设那条 `UPDATE login_pending SET used_at WHERE used_at IS NULL` 既命中不到已消费的 pending，也碰不到尚未创建的）⇒ INSERT 命中 0 行 ⇒ `createSession` 返回 `null` ⇒ 登录路径 401 且**不发会话 cookie**，而不是用一纸过期的凭据证明铸出会话。读取会话也被卡（`findSessionUser` 比 `s.auth_epoch = u.auth_epoch`）：这挡的是**写偏斜**——READ COMMITTED 下那条 INSERT 的快照可能取在重设提交**之前**（看到旧值 ⇒ 插得进去），而重设的 `UPDATE login_sessions … WHERE revoked_at IS NULL` 又看不见这笔未提交的行 ⇒ 会话活得比重设还久；读取时的比对把它变成 401。读取时那道**不替代**插入时那条（第一道挡正常竞态，第二道挡偏斜）。选型上**不用行锁**（行锁会把锁放到登录热路径上、把同账号的并发登录串起来）。`0` = 从未重设（存量行的 DEFAULT，存量账号不受影响） |
 
@@ -1015,24 +1015,25 @@ TOTP 是 opt-in（`users.totp_secret` 为空即跳过第二因素），而现网
 
 **谁写谁读**：写 = `portal/src/secrets.js` / `market.js`；读 = 注入装配时按 `(item_id, name, scope)` 取值。
 
-### 1.46 `platform_prompts` — 平台文案 / 提示词覆写（单行表）（issue #596，migration 0043）
+### 1.46 `platform_prompts` — 平台文案 / 提示词覆写（单行表）（issue #596，migration 0043；#1162 加 `coach_judge_prompt`，migration 0059）
 
-**用途**：管理员覆写三处平台文本（AGENTS.md 补充节、AGENTS.md 覆写主体、标题生成提示词）。
+**用途**：管理员覆写四处平台文本（AGENTS.md 补充节、AGENTS.md 覆写主体、标题生成提示词、进度教练判官的 system 提示词）。
 
 **列定义**：
 
 | 列 | 类型 | 约束 | 说明 |
 |---|---|---|---|
 | `id` | `int` | `PRIMARY KEY DEFAULT 1 CHECK (id = 1)` | 单行表哨兵 |
-| `agents_md_addendum` | `text` | `NOT NULL DEFAULT ''` | 追加到 `~/AGENTS.md` 末尾的正文；`''` = 不加该节 |
+| `agents_md_addendum` | `text` | `NOT NULL DEFAULT ''` | 已退役（261214-31）：不再读写，列保留（不做迁移）|
 | `agents_md_override` | `text` | `NOT NULL DEFAULT ''` | 整段替换内置模板正文主体；`''` = 用内置 |
 | `title_prompt` | `text` | `NOT NULL DEFAULT ''` | 会话标题生成的 system 提示词；`''` = 用内置默认 |
+| `coach_judge_prompt` | `text` | `NOT NULL DEFAULT ''` | 进度教练判官的 system 提示词（#1162，migration 0059）；`''` = 用内置默认；上限只在写侧（4000）不进 CHECK；末行输出契约（COACH_VERDICT）不在本表，固定在代码 |
 | `updated_at` | `timestamptz` | `NOT NULL DEFAULT now()` | 改时刻 |
 | `updated_by` | `uuid` | 可空 | 改动人 |
 
-**值域 / 状态机**：三个文本列空串 = 回落到内置；无状态机。
+**值域 / 状态机**：四个文本列空串 = 回落到内置；无状态机。
 
-**谁写谁读**：写 = `portal/src/http.js`（管理台改）；读 = `portal/src/session-title.js`（标题）+ `portal/src/materializer.js`（生成 `AGENTS.md`）。
+**谁写谁读**：写 = `portal/src/http.js`（管理台改）；读 = `portal/src/session-title.js`（标题）+ `portal/src/materializer.js`（生成 `AGENTS.md`）+ `portal/src/coach-loop.js`（判官，经 `portal/src/platform-prompts.js` 的 `readCoachJudgePrompt`）。
 
 ### 1.47 `runtime_settings` — 运行时旋钮的 DB 真相（issue #677，migration 0046）
 

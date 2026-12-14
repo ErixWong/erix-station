@@ -153,7 +153,7 @@ class AdminPool extends FakePool {
           id: user.id, login: user.login, display_name: user.display_name ?? null,
           email: user.email ?? null, mail_otp_enabled: user.mail_otp_enabled ?? false,
           file_upload_enabled: user.file_upload_enabled ?? false, totp_login_enabled: user.totp_login_enabled ?? false,
-          // issue #1163（迁移 0059）：SELECT 里写了这一列才回（同 `file_upload_enabled` 口径）；
+          // issue #1163（迁移 0060）：SELECT 里写了这一列才回（同 `file_upload_enabled` 口径）；
           // 真库该列的 DEFAULT 是 **true** ⇒ fake 的诚实兼平值是 true，不是 false。
           ...(sql.includes('internet_access_enabled') ? { internet_access_enabled: user.internet_access_enabled ?? true } : {}),
           role: user.role ?? null, fde_name: user.fde_name ?? null, status: user.status ?? 'active', locale: user.locale ?? null,
@@ -211,7 +211,7 @@ class AdminPool extends FakePool {
         // #472 片 A：重激活的上传开关**同样按 SQL 文本落**（SQL 里没写 `file_upload_enabled = false`
         // 就保持原值——即「没写零就会继承旧权限」这个缺陷在 fake 里是真的能重现的，不是被兼平了）。
         ...(new RegExp(`file_upload_enabled\\s*=\\s*false\\b`).test(sql) ? { file_upload_enabled: false } : {}),
-        // issue #1163（迁移 0059）：「外网访问」**同样按 SQL 文本落**：写了 `internet_access_enabled = true`
+        // issue #1163（迁移 0060）：「外网访问」**同样按 SQL 文本落**：写了 `internet_access_enabled = true`
         // 才置回；没写就继承旧值 ⇒「权限跨任期继承」这个缺陷在 fake 里能真重现，不是被兼平了。
         ...(new RegExp('internet_access_enabled\\s*=\\s*true\\b').test(sql) ? { internet_access_enabled: true } : {}),
       });
@@ -446,7 +446,7 @@ class AdminPool extends FakePool {
         // #255：旗标按 SQL 说的做——INSERT 的列清单里有这一列且 VALUES 对应位是 true 才置；
         // 删掉列 ⇒ false（与真库 DEFAULT 一致），fake 不自己另写一套判定。
         must_change_password: insertSetsMustChange(sql),
-        // issue #1163（迁移 0059）：INSERT 的列清单里没有 `internet_access_enabled` ⇒ 吃库默认值 **true**。
+        // issue #1163（迁移 0060）：INSERT 的列清单里没有 `internet_access_enabled` ⇒ 吃库默认值 **true**。
         // 不写死 true：列一旦被人写进 INSERT 就按参数位取，否则「默认 true」会被 fake 掩盖。
         internet_access_enabled: (() => {
           const cols = /INSERT INTO users \(([^)]*)\)/i.exec(sql)?.[1] ?? '';
@@ -508,7 +508,7 @@ class AdminPool extends FakePool {
         workspace_purge_after: this.offboardings.find((entry) => entry.fde_id === u.id)?.workspace_purge_after ?? null,
         // #472：SELECT 里写了 `users.file_upload_enabled` 才回这一列。
         ...(listHasFileUpload ? { file_upload_enabled: u.file_upload_enabled === true } : {}),
-        // issue #1163：SELECT 里写了 `users.internet_access_enabled` 才回这一列；默认 true（迁移 0059 的 DEFAULT）。
+        // issue #1163：SELECT 里写了 `users.internet_access_enabled` 才回这一列；默认 true（迁移 0060 的 DEFAULT）。
         ...(listHasInternetAccess ? { internet_access_enabled: (u.internet_access_enabled ?? true) === true } : {}),
       }));
       return { rows };
@@ -1814,7 +1814,7 @@ test('#472 开户（POST /api/admin/users）不接受 file_upload_enabled：新�
 });
 
 // ---------------------------------------------------------------------------
-// 2026-12-14（issue #1163，Milestone A）：per-user「外网访问」`users.internet_access_enabled`（迁移 0059）。
+// 2026-12-14（issue #1163，Milestone A）：per-user「外网访问」`users.internet_access_enabled`（迁移 0060）。
 // 口径：默认 true（= 今天的现状）；只有 PATCH 能改；非布尔当场 400 并点名 field；
 // 开户不吃该入参（新建吃 DEFAULT true）；重新开户显式置回 true（权限不跨任期继承）。
 // ---------------------------------------------------------------------------
@@ -1824,7 +1824,7 @@ test('#1163 管理台 PATCH internet_access_enabled ⇒ 200 且 DTO/库里一致
     method: 'PATCH', headers: { cookie, 'content-type': 'application/json' }, body: JSON.stringify(body),
   });
   try {
-    // 存量行（库里没写这一列）⇒ DTO 报 true：迁移 0059 的 DEFAULT true，零回填零行为变化。
+    // 存量行（库里没写这一列）⇒ DTO 报 true：迁移 0060 的 DEFAULT true，零回填零行为变化。
     const list0 = await (await fetch(`${base}/api/admin/users`, { headers: { cookie } })).json();
     assert.equal(list0.items.find((u) => u.id === FDE_USER.id).internet_access_enabled, true,
       '列表 DTO 必须带这一键且为 true（SELECT 漏列 ⇒ 这里是 false，不是缺键）');

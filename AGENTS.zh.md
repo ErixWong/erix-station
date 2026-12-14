@@ -102,6 +102,7 @@ docs/       # 文档地图 docs/README.md + design/ + api/ + data/ + ops/ + depl
 - 提交信息：conventional commits + 中文摘要；**不提交任何密钥**，凭据走环境变量 / 凭据文件
 - **CI 与发布**（`.github/workflows/ci.yml`、`release.yml`）：门禁口径、分钟预算语义、digest pin、
   `--provenance=false` 的理由、e2e 为何不进 CI、**发布前置的版本对齐要现验**，一律 ⇒ `docs/ops/ci-release.md`
+- **「把新版本打进容器」= 走发版，不是本地 `docker build`**：打 tag 推 GitHub → `release.yml` 出镜像 → digest 更新 `deploy/.env`（`docs/ops/ci-release.md` §2）
 - **不写逐单台账**：一单做了什么、怎么验的，写进 **issue 与 PR 正文**（GitHub 是唯一真相源）；
   以后还要遵守的判据写进本页（**须用户拍板**）；环境 / 参数 / 坐标事实写进 `docs/` 对应页。
   **禁止新建逐单叙事文件**，也禁止把逐单叙事写进本页（本页每次 agent run 全额注入）。

@@ -74,10 +74,10 @@
 | Admin | `GET /api/admin/upload/settings` | **Single-file upload limit: read** (#485 slice A, §4.15). It returns the **currently effective value** + the **source** (`db`/`env`/`default`) + the allowed range; when the table does not exist / the read fails it still returns `200` (not 500)|
 | Admin | `GET /api/admin/version` | **the three version fields (the "About" panel)** (#586, §4.16). read-only: server side / platform-side engine / each FDE, the three sections each mark their source; no new error codes |
 | Admin | `PUT /api/admin/upload/settings` | **Single-file upload limit: write** (#485 slice A, §4.15). `{maxFileBytes}` must be a JSON integer between `1 MiB` and `1 GiB`, otherwise `400 validation_failed` and **nothing is persisted**; **the next upload takes effect** (no cache ⇒ no restart needed, and nothing needs to be invalidated)|
-| Admin | `GET /api/admin/prompts` | **Platform prompts: read** (#596 slice A, §4.19). The current value of the three blocks (the `~/AGENTS.md` addendum / full-section override / conversation-title system) + the effective full text + the byte budget + the read-only manifest; **when the table does not exist / the read fails it still returns `200`** (falls back to the built-in prompt, not 500)|
-| Admin | `PUT /api/admin/prompts/addendum` | **Platform addendum convention: write** (#596 slice A, §4.19). `{text}` (`""` = clear that section) ≤ 8192 bytes, and **the entire rendered `~/AGENTS.md`** must be ≤ 16384 bytes, otherwise `400 validation_failed` and **not a single write statement is issued**; on success returns the full GET DTO + `materializeEnqueued` ⇒ **takes effect on that workstation's next run** |
+| Admin | `GET /api/admin/prompts` | **Platform prompts: read** (#596 slice A, §4.19). The current value of the three blocks (the `~/AGENTS.md` full-section override / conversation-title system / coach-judge system) + the effective full text + the byte budget + the read-only manifest; **when the table does not exist / the read fails it still returns `200`** (falls back to the built-in prompt, not 500)|
 | Admin | `PUT /api/admin/prompts/agents-md` | **Platform convention full-section override: write** (#596 slice A, §4.19). `{text}` (`""` = restore the built-in template) ≤ 16384 bytes + the same rendering gate; effective timing same as above |
 | Admin | `PUT /api/admin/prompts/title-prompt` | **Conversation title prompt: write** (#596 slice A, §4.19). `{text}` (`""` = use the built-in default) ≤ 2000 bytes; **no materialization involved** (`materializeEnqueued` is always `0`) ⇒ **takes effect on the next rename** |
+| Admin | `PUT /api/admin/prompts/coach-judge-prompt` | **Coach judge prompt: write** (#1162, §4.19). `{text}` (`""` = use the built-in `JUDGE_SYSTEM_PROMPT`) ≤ 4000 bytes; **no materialization involved** (`materializeEnqueued` is always `0`) ⇒ **takes effect on the next judgement**; only the judge's system text is opened, the trailing output contract (`COACH_VERDICT`) is not |
 | Admin | `GET /api/admin/tls` | **Certificate current state: read** (#456, §4.13). The on-disk certificate metadata + the coverage determination + the most recent verified-against-a-real-deployment result (**read-only cache, does not connect actively**) + whether a rollback backup exists. No certificate ⇒ `200` + `configured:false` |
 | Admin | `PUT /api/admin/tls` | **Certificate upload/update** (#456, §4.13). Validation (PEM/key-pairing/not-expired/covers adminHost/confirmDomains) → back up the previous generation → write to disk (key 0600) → rewrite `tls.yml` (triggers reload) → the ledger → the audit log. 10 times per hour per admin |
 | Admin | `POST /api/admin/tls/inspect` | **Parse but do not persist** (#456 M2, §4.13-3a): `{certPem,keyPem?}` → certificate metadata + a `keyMatches` tri-state + the coverage determination + `warnings`. **zero side effects** (no disk/DB/audit writes, does not touch `tlsLive`, does not burn the upload quota); 120 times per hour per admin |
@@ -743,7 +743,7 @@ Response `200`:
 | `auth_source` | `local` \| `oidc` (P1 is always `local`) |
 | `must_change_password` (#255, purely additive) | Whether the current session is **restricted** (same source and same value as `password_change_required` in the §2.2 login response, only the carrier differs). This endpoint is in §2.11a's allowlist, so it is **the single data source for rebuilding the change-passphrase screen after an SPA refresh** —— block it, and the frontend sees nothing but a wall of 403s without knowing where to send the user |
 | `file_upload_enabled` (#472 slice A, purely additive) | Whether this user may use the upload endpoints (`users.file_upload_enabled`, migration `0029`, `NOT NULL DEFAULT false`; **the upload endpoints themselves are slice B**, which lands in §4.14 then). The server side always hands out a **boolean** (shapes such as `'f'` / `NULL` in the database collapse to `false` too), and the frontend criterion is uniformly `=== true`. **It lives only inside this user DTO**, not at the top level of the login response (that top-level slot is `mail_otp_enabled`, an input to the host decision)|
-| `internet_access_enabled` (#1163 Milestone A, purely additive) | Whether this user may reach the external network (`users.internet_access_enabled`, migration `0059`, `NOT NULL DEFAULT true`; **enforcement is implemented**: the portal reconciler renders `rules.v4` and the host `deploy/firewall/` systemd unit applies it on this user's FDE subnet, provided the host has installed that unit (see `deploy/firewall/README.md`)). `true` = internet allowed (= **today's behaviour**), `false` = intranet only. The server side always hands out a **boolean** (`'f'` / `NULL` / a missing column all collapse to `false`) and consumers judge with `=== true`. **Only `PATCH /api/admin/users/:id` can change it** (non-boolean ⇒ `400 validation_failed` + `details.field='internet_access_enabled'`); `POST /api/admin/users` does not accept it, and re-opening a disabled account sets it back to `true`|
+| `internet_access_enabled` (#1163 Milestone A, purely additive) | Whether this user may reach the external network (`users.internet_access_enabled`, migration `0060`, `NOT NULL DEFAULT true`; **enforcement is implemented**: the portal reconciler renders `rules.v4` and the host `deploy/firewall/` systemd unit applies it on this user's FDE subnet, provided the host has installed that unit (see `deploy/firewall/README.md`)). `true` = internet allowed (= **today's behaviour**), `false` = intranet only. The server side always hands out a **boolean** (`'f'` / `NULL` / a missing column all collapse to `false`) and consumers judge with `=== true`. **Only `PATCH /api/admin/users/:id` can change it** (non-boolean ⇒ `400 validation_failed` + `details.field='internet_access_enabled'`); `POST /api/admin/users` does not accept it, and re-opening a disabled account sets it back to `true`|
 | `locale` (#828 P1, purely additive) | that user's **account-level language preference** (`users.locale`, migration `0048`, `VARCHAR(8)`, **nullable**). `null` = never set = **follow the browser** (not a third sentinel value); when non-empty only `zh-CN` / `en` are accepted. **Both the login response and `GET /api/me` carry this bit** (the four user DTO paths share `toSessionUser`, see the paragraph below); after login the frontend writes cookie + `localStorage` as soon as it gets a non-`null` value (no re-selection needed at the next login). On the **browser path** the server side does not use it to decide the language (still cookie → `Accept-Language` → `zh-CN`); the **exception** is the internal channel (`/api/internal/*`, #853): there is no cookie jar there and the runner sends no language header either, so the language is taken from the container owner's `users.locale`|
 
 **The four user DTO paths have identical key sets (#472 slice A, not a coincidence but a convention)**: `POST /api/auth/login` (passphrase pass-through), `POST /api/auth/login/totp`, the second step of the email code, and this endpoint; the `user` objects handed out by the four places are produced by **one and the same constructor** (`toSessionUser` in `portal/src/auth.js`). Reason: the SPA's `login()` / `submitEmailCode()` store **the `user` from the login response** straight into the store and **do not re-fetch `/api/me`** ⇒ adding fields only to this endpoint would leave the new key absent during "that whole just-logged-in session" (the button does not appear until a full page reload). The only extra key that is allowed is this endpoint's `must_change_password` (**session state**, not user state), consumed by §2.11a's restricted-session gate.
@@ -4056,22 +4056,21 @@ Errors expose only the **error code** (no `message`: the tail of the upstream st
 
 ### 4.19 The admin console's prompts panel (`/api/admin/prompts`, issue #596 slice A)
 
-**In one line**: the three things the platform says to the agent (the **addendum convention** of `~/AGENTS.md`, the
-**full-section override** of `~/AGENTS.md`, and **the system prompt of the conversation title**) change from "edit `portal/src/materializer.js` and rebuild the station-portal image" into
-"an administrator edits one line in the console ⇒ it takes effect on the next run / the next rename". The truth lives in `platform_prompts` (migration `0043`, a single-row table).
+**In one line**: the three pieces of text the platform hands to a model (the **full-section override** of `~/AGENTS.md`,
+**the system prompt of the conversation title**, and **the progress-coach judge's system prompt**) change from "edit `portal/src/materializer.js` and rebuild the station-portal image" into
+"an administrator edits one line in the console ⇒ it takes effect on the next run / the next rename / the next judgement". The truth lives in `platform_prompts` (migrations `0043` + `0059`, a single-row table).
 The contract — including why it is designed this way — is this section: §4.19-1 (read side), §4.19-2 (write side), §4.19-3 (rendering and the byte gate), §4.19-4 (effective timing), §4.19-5 ("the copy actually in effect"). The dated design note this block came out of (issue #596 slice A, 2026-11-16) has been digested into those sections and deleted.
 
 **`""` means "follow the built-in"** (the same semantics in all three columns, no `NULL` ever appears in the DB): the read side therefore does **not need** to tell "not configured" from
 `"configured as empty", `isDefault` has exactly one criterion (`text === ''`). An empty full-section override = **do not override** —— there is no
 configuration called "override with an empty document" (the identity line is appended by code, so the file is never empty). **The database carries no length CHECK on purpose** — the layering is the one migration 0036 established: physical absurdity is the DB's job to stop, while the product's acceptable range is policy that the **write side** enforces (§4.19-2). `updated_by` is a uuid **with no foreign key**, deliberately (migration `0043`: an administrator's row being deactivated or deleted must not take the configuration with it).
 
-**The effective timing is the whole value of this block**, the three differ from each other, and the page must show them one by one:
 
 | Block | DB column | Where it lands | Effective when |
 |---|---|---|---|
-| The platform addendum convention | `agents_md_addendum` | the addendum section at the end of `~/AGENTS.md`, its heading `平台补充约定` is program-sent at portal/src/materializer.js:444 and its en variant at :457 | save ⇒ re-materialisation enqueued ⇒ **that workstation's next run** |
 | Full-section override of the platform convention | `agents_md_override` | replaces the body of `renderHomeAgentsMd()` (the identity line is still appended by code)| same as above |
 | Conversation-title prompt | `title_prompt` | the system used when `title-llm.js` sends the request | save ⇒ **the next rename** (manual "AI rename" and automatic rename share one parsing path)|
+| Coach judge prompt | `coach_judge_prompt` | the `system` message `coach-judge.js#judgeOnce` sends to the judge | save ⇒ **the next judgement** (read fresh every tick, falls back to the built-in when unreadable) |
 
 Same wording as §4.15: **no cache** —— materialisation and renaming read that row fresh every time ⇒ saving takes effect at once, and the write side needs no `invalidate()` either
 (there is nothing to invalidate). A missing table / a failed read / a read timeout ⇒ **fall back to the built-in** (`reason` below), **never a 500**:
@@ -4083,17 +4082,18 @@ a broken configuration surface must not take materialisation and renaming down w
 
 ```jsonc
 {
-  "addendum":    { "text": "", "isDefault": true, "maxBytes": 8192, "bytes": 0 },
   "agentsMd":    { "override": "", "isOverridden": false, "isDefault": true,
                    // body = what actually gets injected into the system prompt at run start (the admin console
                    // shows and edits exactly this); defaultBody = the built-in body in code (the "fill default"
                    // button). #261214-21: the platform no longer materializes ~/AGENTS.md, so the injected text is
-                   // the body alone — no identity line, no addendum.
+                   // the body alone — no identity line.
                    "body": "# FDE 工位约定\n…", "defaultBody": "# FDE 工位约定\n…",
                    "templateBytes": 9021, "effectiveBytes": 9021, "effectiveText": "# FDE 工位约定\n…",   // the built-in template's first line, program-sent at portal/src/materializer.js:256; the en variant "# FDE Seat Conventions" is at :367
                    "maxBytes": 16384, "bodyTokens": 4180, "templateTokens": 4180, "renderedLimitTokens": 16384 },
   "titlePrompt": { "text": "", "isDefault": true, "defaultText": "<the built-in TITLE_SYSTEM_PROMPT>",
                    "maxBytes": 2000, "bytes": 0 },
+  "coachJudgePrompt": { "text": "", "isDefault": true, "defaultText": "<the built-in JUDGE_SYSTEM_PROMPT>",
+                        "maxBytes": 4000, "bytes": 0 },
   "readonly":    [ { "key": "runnerSystemPrompt" }, { "key": "childSystemPrompt" },
                    { "key": "toolDescriptions" }, { "key": "engineNotices" } ],
   "updatedAt": null, "updatedBy": null, "reason": "no_row"
@@ -4115,33 +4115,34 @@ one template edit changes it (the built-in template's truth lives in `materializ
 
 | Key | Semantics |
 |---|---|
-| `addendum.text` / `agentsMd.override` / `titlePrompt.text` | the current value in the DB (`""` = follow the built-in). The read side **does no length check**: an over-long value brought in by a hand-written `UPDATE` **is used as is** (swapping it for the built-in would make the console show something different from what actually takes effect)|
+| `agentsMd.override` / `titlePrompt.text` | the current value in the DB (`""` = follow the built-in). The read side **does no length check**: an over-long value brought in by a hand-written `UPDATE` **is used as is** (swapping it for the built-in would make the console show something different from what actually takes effect)|
 | `*.isDefault` | whether that cell is following the built-in (`= (text === '')`) —— the "source" must not be guessed by the UI |
 | `agentsMd.isOverridden` | `override !== ''`. The page must mark "deviates from the built-in template" explicitly and offer a "restore the built-in" button |
-| `agentsMd.templateBytes` / `effectiveBytes` | both are **the byte size of the whole file rendered with the fixed example workstation name `example`**: in the default state the two numbers are identical, after an override / addendum the difference is the net change. ⚠ This is the **preview** wording; **the write-side gate does not use that name**, see §4.19-3 |
+| `agentsMd.templateBytes` / `effectiveBytes` | both are **the byte size of the whole file rendered with the fixed example workstation name `example`**: in the default state the two numbers are identical, after an override the difference is the net change. ⚠ This is the **preview** wording; **the write-side gate does not use that name**, see §4.19-3 |
 | `agentsMd.effectiveText` | that same "full text in effect now", rendered with the fixed example name `example` ⇒ **zero timestamps, zero run ids** (the page must be able to diff the text and tests must be able to assert it; this text goes into the system slot of the model request, and dynamic values would invalidate the whole prompt cache)|
-| `*.maxBytes` | that cell's **write-side** ceiling (8192 / 16384 / 2000). There is no CHECK in the DB, this is the gate |
+| `*.maxBytes` | that cell's **write-side** byte ceiling (`null` for the override: the only limit is the token gate; 2000 for the title prompt; 4000 for the coach-judge prompt). There is no CHECK in the DB, this is the gate |
 | `agentsMd.bodyTokens` | **the token count of the body actually injected right now** (`override || built-in template`), estimated with the **engine's own** `estimateTokens` from `erix-agent` (CJK 1.5 tok/char, non-CJK 3.5 char/tok, ×1.15, ceil). The console shows this number against `renderedLimitTokens` (#1153) |
 | `agentsMd.templateTokens` | the **worst-case** token count of the built-in template (the larger of the zh / en bodies, zh ≈ 4180 > en ≈ 3019) — what the write-side gate charges when `override` is empty (single source of truth: `agentsMdTemplateWorstTokens()` in `portal/src/materializer.js`) |
 | `agentsMd.renderedLimitTokens` | the write-side ceiling on the **injected body** in **tokens** = `16384`. ⚠ **No longer equal** to `AGENTS_MD_MAX_FILE_BYTES` in `runner/lib/agents-md.js` (that one is the **byte** ceiling on the on-disk project `AGENTS.md`, unchanged here) — the two 16384 are a numeric coincidence with different units; criterion `P9` now checks they guard **separate planes**, no cross-package equality |
 | `titlePrompt.defaultText` | the full built-in `TITLE_SYSTEM_PROMPT` (when `""`, this is what is actually sent out)|
+| `coachJudgePrompt.text` / `isDefault` / `defaultText` | the judge system's DB value (`""` = follow the built-in `JUDGE_SYSTEM_PROMPT`) / whether that cell follows the built-in / the full built-in `JUDGE_SYSTEM_PROMPT` (**only the system is opened, NOT the trailing `COACH_VERDICT` output contract**, #1162)|
 | `readonly[]` | those 4 entries whose **online override is not opened in the first phase**, **only `key` is given**: the portal image does not contain `runner/` (`portal/Dockerfile` only does `COPY portal/ portal/`), so they are unreadable at runtime ⇒ showing the full text would be a lie. The human-facing wording lives in the frontend i18n (zh + en)|
 | `updatedAt` / `updatedBy` | the time and the operator of the last save; "never saved" (= `updated_by IS NULL`, i.e. **there is no writer**, not "there is no such row") ⇒ both fields are `null` together; see the note above and criterion `P14` |
 
 ⚠ **The write-side limit is counted in TOKENS, not bytes** (261214-26 / #1153): `renderedLimitTokens = 16384`,
 counted with the engine's own estimator (`estimateTokens` from `erix-agent`) on the **injected body** =
 `override || built-in template` (the built-in template is taken as the **larger** of the zh / en copies — the
-worst case, since each seat's template language follows its owner). The addendum and the identity line do **not**
+worst case, since each seat's template language follows its owner). The identity line does **not**
 enter the injected prompt and are **not** counted by this gate.
 `templateBytes` / `effectiveBytes` / `effectiveText` remain a byte preview rendered with the fixed example
 workstation name `example` — they are for display only and are **not** the gate. Take the `details` returned by
 `PUT` (`rendered_tokens` / `render_limit_tokens`) as the authority.
 | `reason` | `null` (the DB is in effect) / `no_row` (not configured) / `read_failed` (the table is missing or the DB threw) / `read_timeout` (the query went out but nothing came back within `PLATFORM_PROMPTS_READ_TIMEOUT_MS`). The three fallbacks are **pairwise distinguishable**: calling "the DB is stuck" "the console has not been configured yet" sends the on-call person off to configure a value while the real fault is in the connection |
 
-#### 4.19-2 `PUT /api/admin/prompts/{addendum,agents-md,title-prompt}`
+#### 4.19-2 `PUT /api/admin/prompts/{agents-md,title-prompt,coach-judge-prompt}`
 
 ```
-PUT /api/admin/prompts/addendum
+PUT /api/admin/prompts/agents-md
 Content-Type: application/json
 
 {"text": "- Always run npm run smoke before wrapping up."}
@@ -4184,11 +4185,10 @@ and it is in the same order of magnitude as the existing login-class limiters (b
 
 ```
 body          = override !== '' ? override : the built-in template body
-addendum      = addendum !== '' ? the section heading and its preamble (written by the platform) + the administrator's text (copied byte for byte) : ''
 identity line = (FDE identity: <fdeName>)      ← in both modes it is appended by **code**, always the last line, never editable
 ```
 
-The addendum's **section heading and preamble are written by the platform** (the wording is the one finalised in contract §5: where it conflicts with the 8 hard constraints above, **the ones above win**);
+(261214-31: the addendum `agents_md_addendum` is retired — it was already out of the injected body, and the console card and write route are removed; the DB column stays untouched.)
 the administrator's text is **copied byte for byte, neither processed nor rewritten**. The built-in template itself is bound by the existing red lines (zero port numbers, zero umbrella-domain literals),
 not one assertion of `portal/test/materializer.test.js` about the **default rendering** was changed ("when no new argument is passed the output is byte-for-byte equal to
 what it was before this ticket ⇒ materialisation is idempotent, the sha does not change ⇒ the file is not rewritten"; these two claims are carried by that file's 8 existing `renderHomeAgentsMd`: …
@@ -4197,7 +4197,7 @@ taken by `materializer.test.js:750`, see the note at the end of this section).
 
 **The token gate is mandatory, not a nicety**: the injected body goes into every run's system prompt; past the
 ceiling it would blow the model's context budget. (261214-26: the limit is now 16384 **tokens**, not 16 KiB bytes,
-and the unit is the injected body only — the addendum / identity line are no longer injected at all.)
+and the unit is the injected body only — the identity line is no longer injected at all.)
 The gate sits in **two places** (not redundancy):
 
 | Place | What it stops | Shape |
@@ -4222,19 +4222,19 @@ the **SQL side's "shape"** (resident, inside `npm test`) is pinned by `P6c` (`po
 ⚠ **Limitation (must be known)**: `P6b-db` is **not in `npm test`** —— `npm test` is a bare `node --test`, and
 the files under `portal/integration/` are named `*.mjs`, which does not match its test-file naming rule; CI has no PostgreSQL step either.
 running it needs a dedicated throwaway database of one's own: `TEST_DATABASE_URL=… npm run test:integration:prompts`.
-the consequence: arithmetic broken in that SQL-side expression (say `$5::bigint + octet_length(nxt.addendum)` degenerating to one column only) is
+the consequence: arithmetic broken in that SQL-side expression (say `$4::bigint AS rendered_tokens` replaced by a hard-coded number) is
 **undetectable on the default pipeline** —— what stops the over-limit case is the JS pre-gate (criteria `P6` / `P13` both run only the fake pool, and the fake pool executes no SQL),
 `npm test` stays all green, only `P6b-db` would go red and it is not on this pipeline. (One sentence added after review R8: this class of
 "**degenerate forms**" is now stopped inside `npm test` by the resident `P6c`; the limitation above still holds for "right shape but wrong value".)
 
-⚠ **The identity line and the addendum are out of the gate** (261214-26): since 261214-21 the platform prompt is
+⚠ **The identity line is out of the gate** (261214-26): since 261214-21 the platform prompt is
 delivered through the claim ticket as a system-prompt injection, not as a `~/AGENTS.md` file, so neither the
-identity line nor the addendum section is injected any more ⇒ neither is counted by the token gate. The gate is
+identity line is injected any more ⇒ it is not counted by the token gate. The gate is
 `estimateTokens(override || template)` with the template taken as the **larger** of the zh / en copies.
 
 **The built-in default texts are bilingual (issue #1008, option A)** [measured]:
 
-- `AGENTS_MD_TEMPLATE_BODY`, `AGENTS_MD_ADDENDUM_HEADER` and `TITLE_SYSTEM_PROMPT` each have an English twin (`AGENTS_MD_TEMPLATE_BODY_EN` at `portal/src/materializer.js:366`, `AGENTS_MD_ADDENDUM_HEADER_EN` at `:456`, `TITLE_SYSTEM_PROMPT_EN` at `portal/src/title-llm.js:58`); the Chinese originals are **not moved by one byte**. The administrator's override / addendum is **copied byte for byte** — language takes no part in any processing of it (when `override !== ''` the locale is not even consulted).
+- `AGENTS_MD_TEMPLATE_BODY` and `TITLE_SYSTEM_PROMPT` each have an English twin (`AGENTS_MD_TEMPLATE_BODY_EN` in `portal/src/materializer.js`, `TITLE_SYSTEM_PROMPT_EN` in `portal/src/title-llm.js`); the Chinese originals are **not moved by one byte**. The administrator's override is **copied byte for byte** — language takes no part in any processing of it (when `override !== ''` the locale is not even consulted).
 - **How the language is chosen**: the `~/AGENTS.md` copy follows the **workstation owner's** `users.locale` (looked up by `fde_name`, `portal/src/platform-prompts.js:360`); the conversation-title system prompt follows the **session owner's** `users.locale` (`title-llm.js#titleSystemPromptFor`, `portal/src/title-llm.js:71`). Every value passes through `normalizeUserLocale()`, and **`null` / a dirty value / no row / a failed read ⇒ `zh-CN`** (= the byte-for-byte behaviour before that ticket, which is why its existing criteria did not have to move). The admin console DTO and the HTTP response render the **built-in default text** by the **request language** (`resolveRequestLocale(req)`) — the two questions are different and stay separate.
 - **The write-side token gate takes the worst case across the two languages**: at save time nobody knows which language a seat's template will render in, so the gate counts `estimateTokens` of the **larger** of the two built-in templates (`agentsMdTemplateWorstTokens()`, `portal/src/materializer.js`).
 - The English body's self-discipline: **the item count corresponds one-to-one with the Chinese** — and it does **not** reach for raising `AGENTS_MD_INJECT_MAX_TOKENS` to get past the write-side gate.
@@ -4246,7 +4246,7 @@ predicate as the full rebuild) gets a re-materialisation enqueued (`outbox.js#en
 the setting itself is the truth, a failed enqueue only means "it converges at the full rebuild of the next portal restart" ⇒ it must catch + warn, and report the count
 back to the frontend. **Semantics**: `materializeEnqueued` is the **number of rows actually enqueued**, and `0` has two meanings —— "there is not a single enabled
 workstation" or "the notification did not go out (it was saved)", and at `0` the page must say **"saved, but materialisation was not notified"**, it may not say "already in effect".
-`title-prompt` involves no materialisation ⇒ always `0` (the key is still there: the frontend has only one shape).
+`title-prompt` involves no materialisation ⇒ always `0` (the key is still there: the frontend has only one shape). `coach-judge-prompt` likewise involves no materialisation ⇒ always `0`, and it takes effect on the **next judgement** (the judge reads `readCoachJudgePrompt` fresh every tick, falls back to the built-in when unreadable, and waits for no run and notifies no materialisation).
 
 ⚠ **The boundary measured on real hardware for renaming (261117, the merged branch image)**:
 the prompt an administrator writes **is not a guard**, it also changes the model's output habits.
@@ -4271,10 +4271,10 @@ stuffing 16 KiB × 2 into jsonb is not worth it). The caller (`http.js`) **must 
 both the "the setting is in effect while there is no audit row" window and the "a concurrent save records `previous_*` as its own state before it entered" window, and it writes one extra audit row.
 
 > Implementation: `portal/src/platform-prompts.js` (the read side + the write side + two rendering gates + the read timeout + the same CTE for save and audit +
-> the enqueue notification), `portal/src/materializer.js` (`renderHomeAgentsMd({fdeName, addendum, override})` +
+> the enqueue notification), `portal/src/materializer.js` (`renderHomeAgentsMd({fdeName, override})` +
 > the rendering budget + reading it fresh at materialisation time), `portal/src/http.js` (the four endpoints), `portal/src/title-llm.js` +
 > `sessions.js` + `session-title.js` (the renaming chain takes the value in effect in the DB; **a prompt is not a guard**, `sanitizeTitle` still runs before persisting),
-> `deploy/migrations/0043-platform-prompts.sql`.
+> `deploy/migrations/0043-platform-prompts.sql`, `portal/src/coach-judge.js` + `portal/src/coach-loop.js` (the judge chain consumes the DB-effective value via `readCoachJudgePrompt`; **only the system is opened, the trailing `COACH_VERDICT` output contract is fixed in code**), `deploy/migrations/0059-coach-judge-prompt.sql`.
 > ⚠ `materializer.js` ⇄ `platform-prompts.js` are a **two-way reference**: both sides use the other's exports only **inside function bodies**,
 > whoever reads the other's binding once at module top level hits a TDZ at evaluation time (criterion `P11` starts two child processes and loads once in each order to pin it).
 > Unit tests: `portal/test/platform-prompts.test.js` (the cells `P1`–`P15` and their variants + `T1`/`T1b` + `D1`),
@@ -4673,7 +4673,7 @@ says exactly this —— it is **copy meant for humans**, and this section stays
 #### The relationship to §4.15 / §4.19
 
 The three are the same kind of thing (platform configuration where "changing one line does not mean rebuilding an image"); they differ only in **storage shape** and **timing of effect**:
-§4.15's upload cap is a single-row table read live on every upload; §4.19's prompts are one row of three columns read live on every materialisation; this section's
+§4.15's upload cap is a single-row table read live on every upload; §4.19's prompts are one row of two columns read live on every materialisation; this section's
 `runtime_settings` is key-value (P3 keeps adding knobs batch after batch, and extra columns would mean a DDL change per batch, hence key-value).
 
 #### Scoped endpoints for the FDE env knobs (`GET/PUT /api/admin/fde-env-settings`)
@@ -6516,7 +6516,7 @@ Reactivation starts a new provisioning pass for the retained identity, including
 
 ### `PATCH /api/admin/users/:id`
 
-Accepts one or more of `display_name` (trimmed; blank falls back to `login`), `email` (may be changed and may be cleared; `null` / empty string = clear it), `mail_otp_enabled` (boolean; before it is turned on the account must already have an email address and the mail channel must be usable), `file_upload_enabled` (boolean, #472 slice A), `internet_access_enabled` (boolean, #1163 Milestone A: `users.internet_access_enabled`, migration `0059`, default `true` — a non-boolean ⇒ `400 validation_failed` + `details.field='internet_access_enabled'`, and it is **only** changeable here, see the paragraph below), `locale` (#828 P1: `'zh-CN'` / `'en'` / `null`, where `null` = clear = follow the browser; normalized through the same write-side allowlist, `db.js#normalizeUserLocale`, an invalid value ⇒ `400 validation_failed` + `details.field='locale'`. When `locale` actually changed, the audit writes one extra row `admin.user_locale_updated` whose value is the human-readable name (`null` is recorded as "follow the browser", never as the string `"null"`)), `role` (`fde` or `admin`), `fde_name` (valid FDE DNS label or `null`), and `status` (`active` or `disabled`). `login` is immutable. Empty updates, unknown fields, invalid values, or an invalid UUID return `400 validation_failed`; duplicate `fde_name` returns `409 fde_name_conflict`; a missing user returns `404 not_found`. Disabling sets `disabled_at` and atomically revokes every unrevoked login session; re-enabling clears `disabled_at`. One more **control bit** was added (it is not an updatable column): `confirm_last_admin` (#648, see the paragraph below).
+Accepts one or more of `display_name` (trimmed; blank falls back to `login`), `email` (may be changed and may be cleared; `null` / empty string = clear it), `mail_otp_enabled` (boolean; before it is turned on the account must already have an email address and the mail channel must be usable), `file_upload_enabled` (boolean, #472 slice A), `internet_access_enabled` (boolean, #1163 Milestone A: `users.internet_access_enabled`, migration `0060`, default `true` — a non-boolean ⇒ `400 validation_failed` + `details.field='internet_access_enabled'`, and it is **only** changeable here, see the paragraph below), `locale` (#828 P1: `'zh-CN'` / `'en'` / `null`, where `null` = clear = follow the browser; normalized through the same write-side allowlist, `db.js#normalizeUserLocale`, an invalid value ⇒ `400 validation_failed` + `details.field='locale'`. When `locale` actually changed, the audit writes one extra row `admin.user_locale_updated` whose value is the human-readable name (`null` is recorded as "follow the browser", never as the string `"null"`)), `role` (`fde` or `admin`), `fde_name` (valid FDE DNS label or `null`), and `status` (`active` or `disabled`). `login` is immutable. Empty updates, unknown fields, invalid values, or an invalid UUID return `400 validation_failed`; duplicate `fde_name` returns `409 fde_name_conflict`; a missing user returns `404 not_found`. Disabling sets `disabled_at` and atomically revokes every unrevoked login session; re-enabling clears `disabled_at`. One more **control bit** was added (it is not an updatable column): `confirm_last_admin` (#648, see the paragraph below).
 
 **The seat name cannot be changed (#648 A)**: if this PATCH really means to change `fde_name` (`updates.fde_name` differs from the current value) and that user's seat is already **materialized** (a `containers` row or an `fde_networks` row exists) ⇒ `409 fde_name_immutable` + `details.field='fde_name'`, and **not a single cell is persisted**. Reason: `fde_name` is the identity of a physical seat——the redundant `containers.fde_name` column, `containers.container_name = fde-<name>`, `fde_networks.network_name = fde-<name>`, the home directory `userSpaceRoot/<fde_name>` and the docker container / network themselves are all pinned to the old name; an honest cascade would have to change docker plus the filesystem (runner/deploy territory), which this endpoint does not cross ⇒ **the rename is refused (a new seat must be created)**. The predicate shares the same SQL statement as the UPDATE (`UPDATE ... WHERE ... NOT EXISTS containers / fde_networks`), so concurrent requests cannot both get a rename through. When the seat is **not materialized** (no container and no network, e.g. not yet provisioned) the name is not bound to any physical resource yet ⇒ the change is allowed and the `fde_name_conflict` duplicate-check path is unchanged (the duplicate check runs ahead of this guardrail, so renaming onto someone else's name still reports `fde_name_conflict` first).
 
@@ -6530,7 +6530,7 @@ Accepts one or more of `display_name` (trimmed; blank falls back to `login`), `e
 
 **`file_upload_enabled` (#472 slice A, issue #472)**: a non-boolean (`'true'` / `1` / `null`) ⇒ `400 validation_failed` + `details.field: "file_upload_enabled"`. It **can only be turned on here**: `POST /api/admin/users` (account creation) **does not accept** this input and always creates `false` (creation is the batch/scripted path, and every optional parameter added is one more path for "a script typos and opens uploads to everyone"). ⚠ **Re-opening the account = re-granting authorization**: when a disabled row with the same name is re-opened (the UPDATE branch of §12 `POST /api/admin/users`), this column is **explicitly zeroed** and does not inherit the previous term's permission (otherwise "uploads were once on → disabled → re-opened" would silently keep write-to-disk ability). In the server-issued user DTO this key is always a boolean; for a **missing key** (older backend / unreadable) the admin console shows `未知` "unknown" and disables saving, rather than collapsing it into `已关闭` "closed"; the tri-state wording is emitted at portal/frontend/src/i18n/locales/zh-CN.ts:2006.
 
-**`internet_access_enabled` (#1163 Milestone A, issue #1163)**: a per-user "internet access" switch = `users.internet_access_enabled` (migration `0059`, `boolean NOT NULL DEFAULT true`). `true` = this user may reach the external network (= **today's behaviour**); `false` = intranet only, **enforced on that user's FDE subnet by the platform host firewall**: the portal reconciler renders `rules.v4` and the host `deploy/firewall/` systemd unit applies it (provided the host has installed that unit; see `deploy/firewall/README.md`); flipping a user to restricted drops their existing outbound connections immediately. A non-boolean (`'true'` / `1` / `null`) ⇒ `400 validation_failed` + `details.field: "internet_access_enabled"`. It **can only be changed here**: `POST /api/admin/users` (account creation) **does not accept** this input and new accounts take the DEFAULT `true` (same stance as `file_upload_enabled` — creation is the batch/scripted path). ⚠ **Re-opening the account = back to the default**: when a `disabled` row with the same name is re-opened (the UPDATE branch of §12 `POST /api/admin/users`), this column is **explicitly set back to `true`** — permissions do not carry over across terms (same reasoning as the explicit zeroing of `file_upload_enabled`; only the direction differs, because this default is `true`). In the server-issued user DTO the key is always a boolean; the admin console renders it with `=== true` (two-state: a missing key reads as "unchecked" = intranet only, the conservative safe-on-error reading; unlike `file_upload_enabled`, whose missing key has to stay visibly "unknown" because its live 403 gate distinguishes "unknown" from "closed").
+**`internet_access_enabled` (#1163 Milestone A, issue #1163)**: a per-user "internet access" switch = `users.internet_access_enabled` (migration `0060`, `boolean NOT NULL DEFAULT true`). `true` = this user may reach the external network (= **today's behaviour**); `false` = intranet only, **enforced on that user's FDE subnet by the platform host firewall**: the portal reconciler renders `rules.v4` and the host `deploy/firewall/` systemd unit applies it (provided the host has installed that unit; see `deploy/firewall/README.md`); flipping a user to restricted drops their existing outbound connections immediately. A non-boolean (`'true'` / `1` / `null`) ⇒ `400 validation_failed` + `details.field: "internet_access_enabled"`. It **can only be changed here**: `POST /api/admin/users` (account creation) **does not accept** this input and new accounts take the DEFAULT `true` (same stance as `file_upload_enabled` — creation is the batch/scripted path). ⚠ **Re-opening the account = back to the default**: when a `disabled` row with the same name is re-opened (the UPDATE branch of §12 `POST /api/admin/users`), this column is **explicitly set back to `true`** — permissions do not carry over across terms (same reasoning as the explicit zeroing of `file_upload_enabled`; only the direction differs, because this default is `true`). In the server-issued user DTO the key is always a boolean; the admin console renders it with `=== true` (two-state: a missing key reads as "unchecked" = intranet only, the conservative safe-on-error reading; unlike `file_upload_enabled`, whose missing key has to stay visibly "unknown" because its live 403 gate distinguishes "unknown" from "closed").
 
 ### `DELETE /api/admin/users/:id`
 

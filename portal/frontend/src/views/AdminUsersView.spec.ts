@@ -921,7 +921,7 @@ describe('AdminUsersView 开户主模型接受 vision（mount + fetch 桩，fix-
   });
 });
 
-// ── issue #1163（Milestone A）：按用户「外网访问」开关（迁移 0059）─────
+// ── issue #1163（Milestone A）：按用户「外网访问」开关（迁移 0060）─────
 // 钉三件事：① 勾选框按 DTO 渲染（true ⇒ 已勾、false ⇒ 未勾），文案不是键名；
 // ② 保存只发**一个** PATCH，载荷恰好 `{ internet_access_enabled: <boolean> }`（不夹带别的字段）；
 // ③ 成功后有反馈文案，且勾选框跟服务端回读对齐（不是只改本地）。

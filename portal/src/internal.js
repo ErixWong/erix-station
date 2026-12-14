@@ -420,7 +420,7 @@ async function tryClaim(pool, { container, user, capacity, now = new Date(), bas
       const eff = await resolveEffectiveAgentsMd({
         pool, fdeName: seatName, locale: normalizeLocale(user?.locale) ?? undefined, log,
       });
-      // 注入的是**正文**（`body`），不是整份「文件」（`text` 含标识行与追加段，那是文件时代的口径）。
+      // 注入的是**正文**（`body`），不是整份「文件」（`text` 含标识行，那是文件时代的口径）。
       if (typeof eff?.body === 'string' && eff.body.trim() !== '') agentsMd = eff.body;
     }
   } catch (err) {

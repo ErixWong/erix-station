@@ -34,7 +34,7 @@ import crypto from 'node:crypto';
 
 import { createPool } from '../src/db.js';
 import {
-  SAVE_SQL, updatePlatformPrompts, AGENTS_MD_INJECT_MAX_TOKENS, ADDENDUM_MAX_BYTES,
+  SAVE_SQL, updatePlatformPrompts, AGENTS_MD_INJECT_MAX_TOKENS,
   AUDIT_ACTION, AUDIT_TARGET,
 } from '../src/platform-prompts.js';
 import {
@@ -141,6 +141,7 @@ async function freshSchema() {
   agents_md_addendum text NOT NULL DEFAULT '',
   agents_md_override text NOT NULL DEFAULT '',
   title_prompt       text NOT NULL DEFAULT '',
+  coach_judge_prompt text NOT NULL DEFAULT '',
   updated_at         timestamptz NOT NULL DEFAULT now(),
   updated_by         uuid
 )`);
@@ -238,7 +239,7 @@ async function saveOnce(column, text) {
 }
 
 const readRow = async () => (await pool.query(
-  `SELECT agents_md_addendum, agents_md_override, title_prompt, updated_by
+  `SELECT agents_md_addendum, agents_md_override, title_prompt, coach_judge_prompt, updated_by
      FROM ${SCHEMA}.platform_prompts WHERE id = 1`,
 )).rows[0];
 
@@ -341,17 +342,17 @@ test('P6b-db：SQL 回传的 rendered_tokens ≡ JS 传入的注入正文 token 
     // #1153：token 算不了在 SQL 里 ⇒ 不再比「SQL 字节算术 ≡ JS 字节」。SQL 只把 JS 传来的 token 数
     // （$4）与上限（$5）比较。这里逐组钉：SQL 回传的 rendered_tokens 必须逐字等于 JS 传进去的那个数。
     const cases = [
-      { override: '', addendum: '', fits: true },
-      { override: '短正文覆写', addendum: '', fits: true },
-      { override: 'x'.repeat(20000), addendum: '', fits: true },
-      { override: '中文与 emoji 🚀 混排的 token 数', addendum: '', fits: true },
-      { override: 'y'.repeat(70000), addendum: '', fits: false },
+      { override: '', fits: true },
+      { override: '短正文覆写', fits: true },
+      { override: 'x'.repeat(20000), fits: true },
+      { override: '中文与 emoji 🚀 混排的 token 数', fits: true },
+      { override: 'y'.repeat(70000), fits: false },
     ];
     let fits = 0;
     for (const c of cases) {
       await pool.query(
-        `UPDATE ${SCHEMA}.platform_prompts SET agents_md_addendum = $1, agents_md_override = $2`,
-        [c.addendum, c.override]);
+        `UPDATE ${SCHEMA}.platform_prompts SET agents_md_override = $1`,
+        [c.override]);
       const toks = agentsMdGateRenderTokens(c.override);
       if (c.override === '') assert.equal(toks, worst, '空覆写 ⇒ 闸值 = 模板最坏情况');
       else assert.equal(toks, estimateTokens(c.override), '覆写 ⇒ 闸值 = 这段文本的 token 数');
@@ -387,13 +388,13 @@ test('P8-db：走 updatePlatformPrompts 保存一次 ⇒ 设置一行更新、au
     const client = await schemaClient();
     try {
       const saved = await updatePlatformPrompts({
-        pool: client, field: 'addendum', text: '收工前跑 npm test。', actorId: ACTOR,
+        pool: client, field: 'agentsMd', text: '# 收工前跑 npm test。', actorId: ACTOR,
       });
       assert.ok(saved.renderedTokens > 0, '本次注入正文的 token 数出自 SQL 回传（不是 JS 猜的）');
-      assert.equal(saved.prompts.addendum.text, '收工前跑 npm test。', '响应出自 RETURNING（库里那份）');
+      assert.equal(saved.prompts.agentsMd.override, '# 收工前跑 npm test。', '响应出自 RETURNING（库里那份）');
       assert.equal(saved.materializeEnqueued, FDE_IDS.length, '两台启用中的工位 ⇒ 真库里也入队两条');
       const row = await readRow();
-      assert.equal(row.agents_md_addendum, '收工前跑 npm test。');
+      assert.equal(row.agents_md_override, '# 收工前跑 npm test。');
       assert.equal(row.updated_by, ACTOR);
       const audits = await auditRows();
       assert.equal(audits.length, 1, '每次保存恰好一条审计（不多写、不漏写）');
@@ -410,6 +411,47 @@ test('P8-db：走 updatePlatformPrompts 保存一次 ⇒ 设置一行更新、au
       assert.deepEqual(out.rows.map((r) => r.state), ['pending', 'pending'],
         'state=pending（循环可消费）');
       assert.deepEqual(out.rows.map((r) => r.payload), [{}, {}], 'payload 空对象（latest-wins，不带正文）');
+    } finally {
+      await client.release();
+    }
+  });
+
+// ---------------------------------------------------------------------------
+// 2b) #1162：第四格 `coach_judge_prompt` 在真库上走一遍（`SAVE_SQL` 的 snap / nxt / RETURNING 新分支）
+// ---------------------------------------------------------------------------
+
+test('CJ-db：coach_judge_prompt 保存 / 回读 / 审计（field=coach_judge_prompt，previous_* 是紧邻前值）、不涉物化',
+  async () => {
+    await freshSchema();
+    const client = await schemaClient();
+    try {
+      const first = await updatePlatformPrompts({
+        pool: client, field: 'coachJudgePrompt', text: '只看测试与 git。', actorId: ACTOR,
+      });
+      assert.equal(first.prompts.coachJudgePrompt.text, '只看测试与 git。', '响应出自 RETURNING（库里那份）');
+      assert.equal(first.prompts.coachJudgePrompt.isDefault, false);
+      assert.equal(first.materializeEnqueued, 0, '判官不涉物化 ⇒ 真库里也不入队');
+      assert.equal((await readRow()).coach_judge_prompt, '只看测试与 git。', '真库里落的是新列');
+      // 其它三格没被整行覆盖刷掉
+      const row = await readRow();
+      assert.equal(row.agents_md_addendum, '');
+      assert.equal(row.agents_md_override, '');
+      assert.equal(row.title_prompt, '');
+
+      const second = await updatePlatformPrompts({
+        pool: client, field: 'coachJudgePrompt', text: '', actorId: ACTOR,
+      });
+      assert.equal(second.prompts.coachJudgePrompt.isDefault, true, '回空串 ⇒ 跟随内置');
+      assert.equal((await readRow()).coach_judge_prompt, '');
+
+      const audits = await auditRows();
+      assert.equal(audits.length, 2, '两次保存两条审计');
+      assert.equal(audits[0].details.field, 'coach_judge_prompt', '审计记列名');
+      assert.equal(audits[0].details.previous_sha256, sha(''), '首存旧值 = 空（跟随内置）');
+      assert.equal(audits[0].details.text_sha256, sha('只看测试与 git。'));
+      assert.equal(audits[1].details.previous_sha256, sha('只看测试与 git。'), '第二次的旧值是紧邻前值');
+      const out = await pool.query(`SELECT count(*)::int AS n FROM ${SCHEMA}.materialize_outbox`);
+      assert.equal(out.rows[0].n, 0, '不涉物化 ⇒ 一条 outbox 都没有');
     } finally {
       await client.release();
     }
@@ -443,13 +485,13 @@ test('P12b-db：跨字段真并发 ⇒ 两格都在，先写那一格没被整�
   await freshSchema();
   const { rowB, sawWait } = await interleavedSave({
     label: 'P12b-db（跨字段交错）',
-    firstColumn: 'agents_md_addendum', firstText: 'A：平台补充约定',
+    firstColumn: 'title_prompt', firstText: 'A：平台补充约定',
     secondColumn: 'agents_md_override', secondText: 'B：整段覆写文',
   });
   assert.ok(sawWait, 'B 没卡在锁上 ⇒ 「锁挡住了别人」这件事没被观察到（同 `P12a-db`）');
   assert.equal(Number(rowB.written), 1);
   const row = await readRow();
-  assert.equal(row.agents_md_addendum, 'A：平台补充约定', '★ 后一条不得把别人那一格刷掉');
+  assert.equal(row.title_prompt, 'A：平台补充约定', '★ 后一条不得把别人那一格刷掉');
   assert.equal(row.agents_md_override, 'B：整段覆写文');
   assert.equal((await auditRows()).length, 2);
 });
@@ -471,9 +513,9 @@ test('P12c-db：两条 Promise.all 直接赛跑（同一格 / 两格各一组）
       '★ 后落笔那条的 previous_* 必须是前一条的指纹（并发下审计仍然可信）');
 
     await freshSchema();
-    await Promise.all([saveOnce('agents_md_addendum', '甲段'), saveOnce('title_prompt', '乙提示')]);
+    await Promise.all([saveOnce('agents_md_override', '甲段'), saveOnce('title_prompt', '乙提示')]);
     const both = await readRow();
-    assert.equal(both.agents_md_addendum, '甲段', '跨字段：两格都必须在');
+    assert.equal(both.agents_md_override, '甲段', '跨字段：两格都必须在');
     assert.equal(both.title_prompt, '乙提示');
     assert.equal((await auditRows()).length, 2);
   });
@@ -488,7 +530,7 @@ test('P12d-db：删掉种行后同样的交错真的丢更新 ⇒ 上面那些�
   // 与 `P12b-db` **逐字同参**（同一套持法、同一个交错），差别只在「表里没有那一行」。
   const { rowB, sawWait } = await interleavedSave({
     label: 'P12d-db（无种行的交错）',
-    firstColumn: 'agents_md_addendum', firstText: 'A：本该活下来',
+    firstColumn: 'title_prompt', firstText: 'A：本该活下来',
     secondColumn: 'agents_md_override', secondText: 'B：整段覆写',
   });
   // ★ 前提：交错真的发生了。无种行时 B 等的不是我们那把行锁（空表里无行可锁）而是唯一索引的
@@ -500,7 +542,7 @@ test('P12d-db：删掉种行后同样的交错真的丢更新 ⇒ 上面那些�
   assert.equal(Number(rowB.written), 1, '两条都"成功"了 —— 丢更新最难受的形状就是没人报错');
   assert.equal(rowB.prev_text, '', 'B 的旧值是空串：它压根没看见 A');
   const row = await readRow();
-  assert.equal(row.agents_md_addendum, '', '★ A 那一格被刷回空 = 丢更新（评审 F1 说的那个洞，真库里存在）');
+  assert.equal(row.title_prompt, '', '★ A 那一格被刷回空 = 丢更新（评审 F1 说的那个洞，真库里存在）');
   assert.equal(row.agents_md_override, 'B：整段覆写');
   const audits = await auditRows();
   assert.equal(audits.length, 2, '审计两条都在，其中一条在撒谎');

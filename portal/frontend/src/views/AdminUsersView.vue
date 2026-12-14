@@ -49,7 +49,7 @@ const editForm = reactive({
   // 不是 false。未知 ⇒ 勾选框与保存都禁用并显示「未知」（评审 blocker 3：把缺键折叠成 false
   // 会让管理员看到「已关闭」这个**服务端未曾证实的事实**，并在一次保存里替用户改掉它）。
   file_upload_enabled: null as boolean | null,
-  // issue #1163（Milestone A，迁移 0059）：per-user「外网访问」开关。**两态**（不是 file_upload 那种三态）：
+  // issue #1163（Milestone A，迁移 0060）：per-user「外网访问」开关。**两态**（不是 file_upload 那种三态）：
   // 后端 `safeUser` 的每个生产点都已补上这一列 ⇒ 恒带键，缺键只可能是旧后端/部分响应；`=== true` 把缺键
   // 读成「未勾」（保守读法）。这一位现已有执行方：portal reconciler 据它生成 rules.v4、宿主 `deploy/firewall/`
   // 的 systemd 单元按该用户 FDE 子网应用（前提宿主已装该单元）——不象 file_upload
@@ -579,7 +579,7 @@ async function saveFileUpload() {
   }
 }
 
-// 2026-12-14（issue #1163，Milestone A）：per-user「外网访问」开关（迁移 0059）。与上一块对称：
+// 2026-12-14（issue #1163，Milestone A）：per-user「外网访问」开关（迁移 0060）。与上一块对称：
 // 单独保存、单独反馈。载荷只带这一个字段（同 A-9 口径：夹带别的字段会把另一格的未保存编辑静默提交）。
 // 值写进库并经 DTO 回显；执行已落地：portal reconciler 据它生成 rules.v4，宿主 `deploy/firewall/` 的 systemd 单元按该用户 FDE 子网应用（前提宿主已装该单元，见 deploy/firewall/README.md）。
 async function saveInternetAccess() {
@@ -1682,7 +1682,7 @@ onBeforeUnmount(() => {
           </div>
         </section>
 
-        <!-- 2026-12-14（issue #1163，Milestone A）：per-user「外网访问」开关（迁移 0059）。
+        <!-- 2026-12-14（issue #1163，Milestone A）：per-user「外网访问」开关（迁移 0060）。
              勾上 = 允许访问外网（默认，= 今天的现状）；取消 = 只允许内网，由平台宿主防火墙按该用户的
              FDE 子网执行（portal reconciler 生成 rules.v4 + 宿主 deploy/firewall/ 应用，需宿主已装该单元）。
              本块负责把这一位写进账号并经 DTO 回显。两态：缺键读成

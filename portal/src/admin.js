@@ -90,7 +90,7 @@ const safeUser = (row) => ({
   // ⚠ 代价是「SELECT 漏列 ⇒ DTO 说 false」，所以五个 safeUser 生产点的列清单都必须带上这一列
   //    （portal/test/user-totp-login-enabled.test.js 的 T-3 逐个钉）。
   totp_login_enabled: row.totp_login_enabled === true,
-  // issue #1163（Milestone A，迁移 0059）：per-user「外网访问」开关。`true` = 允许访问外网（= 今天的现状），
+  // issue #1163（Milestone A，迁移 0060）：per-user「外网访问」开关。`true` = 允许访问外网（= 今天的现状），
   // `false` = 只允许内网——执行已落地：portal reconciler 据这一位生成 rules.v4，宿主 `deploy/firewall/` 的 systemd
   // 单元按该用户 FDE 子网应用（前提宿主已装该单元）。消费方还有管理台 DTO。默认 true ⇒ 上线零行为变化。
   // 判据同 `file_upload_enabled` / `totp_login_enabled`：**必须 `=== true`，不是 `Boolean()`**
@@ -496,7 +496,7 @@ export async function createUser(pool, { actorId = null, login, display_name, pa
   // 新建分支不需要（INSERT 不带该列 ⇒ 吃 `DEFAULT false`），且 `createUser` **不接受** `file_upload_enabled`
   // 入参：开户是批量/脚本路径，多一个可选参数就多一条「脚本写错把上传开给所有人」的路。
   //
-  // issue #1163（迁移 0059）：「外网访问」同一形状、默认值相反：重激活分支**显式 `internet_access_enabled = true`**。
+  // issue #1163（迁移 0060）：「外网访问」同一形状、默认值相反：重激活分支**显式 `internet_access_enabled = true`**。
   // 理由与上面完全同构——权限不跨任期继承，重新开户 = 回到默认值；而这一位的默认值是 `true`，所以这里是
   // 「置回 true」而不是「清零」。新建分支不写这一列 ⇒ 吃 `DEFAULT true`，且 `createUser` 同样**不接受**
   // `internet_access_enabled` 入参：只有 `PATCH /api/admin/users/:id` 能改。
@@ -641,7 +641,7 @@ export async function updateUser(pool, userId, updates, { actorId = null } = {})
   if (Object.hasOwn(updates, 'totp_login_enabled') && typeof updates.totp_login_enabled !== 'boolean') {
     throw new AdminError('validation_failed', 'totp_login_enabled 必须是布尔值', { en: 'totp_login_enabled must be a boolean', details: { field: 'totp_login_enabled' } });
   }
-  // issue #1163（迁移 0059）：「外网访问」开关同样是布尔（照上面 `file_upload_enabled` 的形状）。
+  // issue #1163（迁移 0060）：「外网访问」开关同样是布尔（照上面 `file_upload_enabled` 的形状）。
   // `'true'` / `1` / `null` 都是「看起来像布尔但不是」，放进 PG 的 boolean 列会在驱动层报 22P02（人不话），
   // 这里当场 400 并点名 field。**没有**交叉防护：这一位今天不拦任何东西（执行在后续里程碑）。
   if (Object.hasOwn(updates, 'internet_access_enabled') && typeof updates.internet_access_enabled !== 'boolean') {

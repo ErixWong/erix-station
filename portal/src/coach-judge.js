@@ -19,7 +19,8 @@ import { parseCoachVerdict } from './coach.js';
 /** 证据包总长上限（8 KB，照 `macro-review.js:43` 的 `MAX_BRIEF_BYTES` 先例）。 */
 export const COACH_MAX_BRIEF_BYTES = 8 * 1024;
 
-// 判官提示词是**本模块的一部分**，不许外置成可配文本（设计稿 §5.2）。
+// 判官的 system 提示词可由管理台覆写（readCoachJudgePrompt，`''` = 跟随下面这份内置默认）；
+// 但末行输出契约（OUTPUT_CONTRACT / parseCoachVerdict）固定在本文件，不随这段可配文字变（设计稿 §5.2）。
 // ⚠ 下面四句是单测钉子串（工单 §3.1，逐字）：改动这四句的任何一字都会让 coach-loop.test.js 变红。
 export const JUDGE_SYSTEM_PROMPT = [
   '你是判定器，不干活，只判定。',
@@ -180,12 +181,14 @@ function stubResult(stub) {
  * @param {object} [p.env=process.env] 桩来源（测试注入）
  * @returns {Promise<{verdict:string|null, advice:string, raw:string, error:string|null}>}
  */
-export async function judgeOnce({ provider, evidence, fetchImpl = fetch, timeoutMs = 20_000, log = console, env = process.env } = {}) {
+export async function judgeOnce({ provider, evidence, fetchImpl = fetch, timeoutMs = 20_000, log = console, env = process.env, systemPrompt = JUDGE_SYSTEM_PROMPT } = {}) {
   const stub = resolveJudgeStub(env);
   if (stub) return stubResult(stub);
 
+  // `systemPrompt` 可由调用方（管理台覆写）注入，缺省用内置默认；无论传什么，末行输出契约
+  // 由 `parseCoachVerdict` + `OUTPUT_CONTRACT` 固定，不受这段文字影响。
   const messages = [
-    { role: 'system', content: JUDGE_SYSTEM_PROMPT },
+    { role: 'system', content: systemPrompt },
     { role: 'user', content: buildJudgePrompt(evidence) },
   ];
   try {

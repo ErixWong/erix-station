@@ -1,4 +1,4 @@
--- 0059-users-internet-access.sql —— 按用户的「外网访问」开关（issue #1163，Milestone A）
+-- 0060-users-internet-access.sql —— 按用户的「外网访问」开关（issue #1163，Milestone A）
 --
 -- 语义：`internet_access_enabled = true` ⇒ 允许该用户访问外网（= 今天的现状，谁都不拦）；
 --       `false` ⇒ 只允许内网——执行已落地：portal reconciler 据这一位生成 rules.v4，宿主 `deploy/firewall/`

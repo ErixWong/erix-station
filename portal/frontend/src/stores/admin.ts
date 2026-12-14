@@ -174,7 +174,7 @@ export interface AdminUser {
    */
   file_upload_enabled?: boolean;
   /**
-   * issue #1163（Milestone A，迁移 0059）：per-user「外网访问」开关。`true` = 允许访问外网
+   * issue #1163（Milestone A，迁移 0060）：per-user「外网访问」开关。`true` = 允许访问外网
    * （= 今天的现状，也是库里的 DEFAULT），`false` = 只允许内网（由宿主防火墙按该用户 FDE 子网执行：portal reconciler 生成 rules.v4 + deploy/firewall/ 应用，需宿主已装该单元）。
    * 消费方一律 `=== true`（同 `file_upload_enabled`）；只有 `PATCH /api/admin/users/:id` 能改。
    */
@@ -1144,10 +1144,11 @@ export const useAdminStore = defineStore('admin', {
       }
     },
 
+
     /**
-     * issue #596 片 B：三个 `PUT /api/admin/prompts/{addendum,agents-md,title-prompt}`（§4.19-2）。
+     * issue #596 片 B：`PUT /api/admin/prompts/{agents-md,title-prompt,coach-judge-prompt}`（§4.19-2）。
      *
-     * 三个入口只决定 `field`（路径 slug 的映射在 lib，别处不抄字面量），其余同一套：
+     * 四个入口只决定 `field`（路径 slug 的映射在 lib，别处不抄字面量），其余同一套：
      *   · 成功 ⇒ **用响应 DTO 回填**（它出自 `RETURNING` ⇒ 是真落库的那一份，不是回显输入）；
      *   · 同时收下 `materializeEnqueued` 并折成语义结论 `promptNotice`（`0` / 缺键都是要显式
      *     说出口的事：「已保存，但物化未通知」，不许静默，§4.19-4）；
@@ -1191,11 +1192,6 @@ export const useAdminStore = defineStore('admin', {
       }
     },
 
-    /** `PUT /api/admin/prompts/addendum`：`''` = 清空「平台补充约定」那一节。 */
-    saveAddendumPrompt(text: unknown): Promise<string | null> {
-      return this.savePromptText('addendum', text);
-    },
-
     /** `PUT /api/admin/prompts/agents-md`：`''` = **恢复内置模板**（「恢复内置」按钮就是它）。 */
     saveAgentsMdPrompt(text: unknown): Promise<string | null> {
       return this.savePromptText('agentsMd', text);
@@ -1204,6 +1200,11 @@ export const useAdminStore = defineStore('admin', {
     /** `PUT /api/admin/prompts/title-prompt`：`''` = 用内置 `TITLE_SYSTEM_PROMPT`（不涉物化）。 */
     saveTitlePrompt(text: unknown): Promise<string | null> {
       return this.savePromptText('titlePrompt', text);
+    },
+
+    /** `PUT /api/admin/prompts/coach-judge-prompt`（#1162）：`''` = 用内置 `JUDGE_SYSTEM_PROMPT`（不涉物化；下一轮判定生效）。 */
+    saveCoachJudgePrompt(text: unknown): Promise<string | null> {
+      return this.savePromptText('coachJudgePrompt', text);
     },
 
     /**
