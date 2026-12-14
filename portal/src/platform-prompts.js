@@ -614,6 +614,55 @@ export async function resolveEffectiveTitlePrompt({ pool, userId, log, timeoutMs
 }
 
 /**
+ * 引擎提示词读侧（工单 261215-01 / issue #1177 片 B）：读 `platform_prompts` 那 7 列，渲染 `{{language}}`，
+ * 收成要下发给 runner 的形状。**复用** `readRow` + `resolveFromRow`（不复制 SQL，口径与三个既有入口同源）。
+ *
+ * 形状（**只含非空键**）：
+ *   `{ judge?: {system?,intro?,instruction?,direction?,appendix?}, summarizer?: {system?,promptGuide?} }`
+ * 两组都空 ⇒ `{}`；读失败 / 没有那一行 ⇒ `{}` 并 `log.warn`（**永不抛**——调用方是 claim，抛出去会把 claim 打死）。
+ *
+ * `{{language}}` 逐字节不变是安全前提（见 `language-token.js`）：没写过占位符的现有覆写经过这层与今天一模一样。
+ *
+ * @param {{pool:object, locale?:unknown, log?:object}} opts `locale` 交给 `renderLanguageToken` 三档处理
+ * @returns {Promise<object>} 下发形状；空 ⇒ `{}`
+ */
+export async function resolveEnginePrompts({ pool, locale, log = console } = {}) {
+  try {
+    const { row, error, timedOut } = await readRow({ pool, log });
+    if (!row) {
+      log?.warn?.(
+        '[platform-prompts] 引擎提示词读不到（表不存在 / 读失败 / 超时 / 无行）⇒ ticket 不带 engine_prompts：'
+        + `${error ?? (timedOut ? 'read_timeout' : 'no_row')}`,
+      );
+      return {};
+    }
+    const resolved = resolveFromRow(row, {});
+    const put = (target, key, value) => {
+      // `NOT NULL DEFAULT ''` ⇒ 未配置是空串；只收非空键，空串一律不进下发对象。
+      if (typeof value === 'string' && value !== '') target[key] = renderLanguageToken(value, locale);
+    };
+    const judge = {};
+    put(judge, 'system', resolved.engineJudgePromptSystem);
+    put(judge, 'intro', resolved.engineJudgePromptIntro);
+    put(judge, 'instruction', resolved.engineJudgePromptInstruction);
+    put(judge, 'direction', resolved.engineJudgePromptDirection);
+    put(judge, 'appendix', resolved.engineJudgePromptAppendix);
+    const summarizer = {};
+    put(summarizer, 'system', resolved.summarizerPromptSystem);
+    put(summarizer, 'promptGuide', resolved.summarizerPromptGuide);
+    const out = {};
+    if (Object.keys(judge).length > 0) out.judge = judge;
+    if (Object.keys(summarizer).length > 0) out.summarizer = summarizer;
+    return out;
+  } catch (err) {
+    log?.warn?.(
+      `[platform-prompts] 引擎提示词读侧抛错 ⇒ ticket 不带 engine_prompts：${String(err?.message ?? err)}`,
+    );
+    return {};
+  }
+}
+
+/**
  * 引擎 judge / 摘要器提示词每一格的 DTO 单元（工单 261215-01 / issue #1177 片 A）。
  * 形状与 `titlePrompt` 那格逐键一致（`{text,isDefault,defaultText,maxBytes,bytes}`），差别只在
  * `defaultText: null`：这 7 格的内置文本真身在 erix-agent 依赖里，portal 不复制一份进 DTO（否则依赖

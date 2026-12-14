@@ -942,6 +942,18 @@ async function startRun(msg) {
   //   而只读装配不含 writeFile/edit/shell ⇒ 无任何工具能触发写 ⇒ `writable: [cwd]` 与 `[]` 对 agent
   //   的**可观测写面相同（皆空）**。这是有意取舍（详见交付报告偏差说明）。
   const reviewOnly = isReviewOnly();
+  // issue #1177 片 B：引擎提示词经 `ticket.run.engine_prompts` → `RUN_START.engine_prompts` 下行。
+  // 用**解构取值**而非点号直取（同上面 agents_md 那一处：`runner/test/agents-md.test.js` 的源码锁按
+  // 事件常量点号形态做零命中）。派生两个只在**非空纯对象**时才非 undefined 的量：
+  //   · engineJudgePrompt       → `config.run.reflection.judgePrompt`（非空才写该键）
+  //   · engineSummarizerPrompt  → `config.folding.context.summarizerPrompt`（非空才写该键）
+  // 旧 portal / 未配置 ⇒ engine_prompts 缺 ⇒ 两量都是 undefined ⇒ 两键都不出现 ⇒ config 逐字节等于今天。
+  const { engine_prompts: enginePromptsIn } = msg ?? {};
+  const nonEmptyPlainObj = (v) => v !== null && typeof v === 'object' && !Array.isArray(v)
+    && (Object.getPrototypeOf(v) === Object.prototype || Object.getPrototypeOf(v) === null)
+    && Object.keys(v).length > 0;
+  const engineJudgePrompt = enginePromptsIn && nonEmptyPlainObj(enginePromptsIn.judge) ? enginePromptsIn.judge : undefined;
+  const engineSummarizerPrompt = enginePromptsIn && nonEmptyPlainObj(enginePromptsIn.summarizer) ? enginePromptsIn.summarizer : undefined;
   const jail = createJail({ root: cwd, writable: [cwd], maskedPaths: STATION_MASKED_PATHS, readExceptions: platformReadExceptions() });
   const fileTools = createStationFileTools({ jail, cwd, maskedPaths: STATION_MASKED_PATHS });
   // 一次性 info 记账（与 #451 的 AGENTS.md 注入记账同形态，走现成 MSG.LOG、**不新增事件类型**）：
@@ -1590,6 +1602,14 @@ async function startRun(msg) {
               //   ⚠ 上面那条 `recallTimeoutMs` **保留不动**：它是一条死线（不给 ⇒ 引擎不注入该键
               //     ⇒ 走「每次子调用不带超时」，那是真缺口），不是本段要撤的那类可调旋钮。
             } : {}),
+            // issue #1177 片 B：折叠摘要器提示词覆盖（`{system?,promptGuide?}`）。与上面 recall 分支
+            //   同一个守卫纪律：用 `typeof … !== 'undefined'`——这段块被 compact-knobs.test.js K1/K7 与
+            //   fold-strategy.test.js B1/B2 用 `new Function('assertCompactContext', …)` 求值，那个作用域里没有
+            //   `engineSummarizerPrompt`，裸引用会 ReferenceError；`typeof` 在未声明时不抛 ⇒ 测试路径短路取 `{}`
+            //   ⇒ context 键集逐字节不变（B1/B2 的三键 deepEqual 不破）。真 worker：有值⇒进键，无值⇒不进。
+            ...(typeof engineSummarizerPrompt !== 'undefined' && engineSummarizerPrompt
+              ? { summarizerPrompt: engineSummarizerPrompt }
+              : {}),
           }),
           /* #392:context-strategy:end */
           // ── issue #440：工具结果折叠的两个旋钮（A/B 的开关）─────────────────────────────────
@@ -1697,6 +1717,10 @@ async function startRun(msg) {
           reflection: {
             enabled: true, roundJudge: true, judgeDoneAdvisory: true,
             ...(LOCALE_KNOBS.judgeOutputLanguage !== undefined ? { judgeOutputLanguage: LOCALE_KNOBS.judgeOutputLanguage } : {}),
+            // issue #1177 片 B：引擎 judge 提示词 5 段（`{system?,intro?,instruction?,direction?,appendix?}`）。
+            //   只有非空对象（engineJudgePrompt 来自 runStart.engine_prompts.judge）才写这个键；无值 ⇒ 键不出现
+            //   ⇒ 判官提示词逐字节等于今天（引擎内置）。reflection 块从不被 new Function 求值 ⇒ 裸引用安全。
+            ...(engineJudgePrompt ? { judgePrompt: engineJudgePrompt } : {}),
           },
         },
       },
