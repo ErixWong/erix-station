@@ -132,6 +132,9 @@
 → ⑥ 换了 FDE 镜像还要重建 FDE 容器（见下面第 5 条）
 ```
 
+⚠️ **部署路径只有这条发布流程——本地构建的 FDE 镜像不是部署产物**：不许用 `docker build runner/` 顶替
+②–④。本地构建只用于 e2e / 构建校验；它的 tag 不是 `deploy/.env` pin 的东西。
+
 ⚠️ **若本次发布包含 `deploy/litellm/config.yaml` 的改动**（`litellm_settings` 之类）：`up -d` **不会**重启
 `station-litellm`（它是 bind mount，文件内容变了容器不会自己重建/重启）⇒ 必须显式
 `docker compose --profile litellm restart station-litellm`，否则配置**不生效且没有任何报错**。
