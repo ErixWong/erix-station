@@ -350,7 +350,7 @@ test('#451 接线锁①：collectAgentsMd( 恰好 1 次，且采集/渲染/拼�
   const hits = src.match(/collectAgentsMd\(/g) ?? [];
   assert.equal(hits.length, 1, `采集点必须唯一（实际 ${hits.length} 处）：两处采集 = 两份真相，后写者静默胜`);
   const { startRunAt, endAt } = startRunBodyRange(src);
-  for (const needle of ['collectAgentsMd(', 'renderAgentsMdSection(', 'system: SYSTEM_PROMPT + agentsMdSection']) {
+  for (const needle of ['collectAgentsMd(', 'renderAgentsMdSection(', 'renderRunContextSection(', 'system: SYSTEM_PROMPT + runContextSection']) {
     const at = src.indexOf(needle);
     assert.notEqual(at, -1, `worker.js 必须仍有「${needle}」`);
     assert.ok(at > startRunAt && at < endAt,
@@ -365,18 +365,21 @@ test('#451 接线锁①：collectAgentsMd( 恰好 1 次，且采集/渲染/拼�
     '采集必须在 `const { task, cwd } = msg;` **之后**：抢在解构之前就不可能拿到本 run 的 cwd');
 });
 
-test('#451 接线锁②：config.input.system 是 SYSTEM_PROMPT + agentsMdSection（不是裸 SYSTEM_PROMPT）', () => {
+test('#451 接线锁②：config.input.system 是 SYSTEM_PROMPT + runContextSection + agentsMdSection（不是裸 SYSTEM_PROMPT）', () => {
   const src = fs.readFileSync(path.join(RUNNER_DIR, 'worker.js'), 'utf8');
   // #595：拼装形状从两段变三段（`capabilitySection` 为空时逐字节等于两段版 ⇒ 空容器零影响）。
   // #1031：再拼一段 localeSection（账号语言），必须是拼接式的末项；正则锁到 + localeSection, 结尾同时锁住内容与顺序。
-  assert.match(src, /system: SYSTEM_PROMPT \+ agentsMdSection \+ capabilitySection \+ localeSection,/,
-    '注入点必须同时拼上约定文件段与平台技能段；漏掉任一段等于那条功能整条死掉，而且不会有任何报错');
-  assert.equal((src.match(/system: SYSTEM_PROMPT(?! \+ agentsMdSection \+ capabilitySection)/g) ?? []).length, 0,
+  // 决策者 2026-12-14：`runContextSection`（本次 run 的位置）紧跟 SYSTEM_PROMPT——它讲「你在哪个目录」，
+  // 必须排在按项目/按工位变化的内容之前，同一项目的每条 run 才共用同一段缓存前缀。
+  assert.match(src, /system: SYSTEM_PROMPT \+ runContextSection \+ agentsMdSection \+ capabilitySection \+ localeSection,/,
+    '注入点必须同时拼上位置段、约定文件段与平台技能段；漏掉任一段等于那条功能整条死掉，而且不会有任何报错');
+  assert.equal((src.match(/system: SYSTEM_PROMPT(?! \+ runContextSection \+ agentsMdSection \+ capabilitySection)/g) ?? []).length, 0,
     '不得有任何「裸 SYSTEM_PROMPT」的 system 拼装点（设计稿 §6.2 W1）：第二处会让人以为注入生效了');
   assert.equal((src.match(/renderAgentsMdSection\(/g) ?? []).length, 1, '渲染调用点必须唯一（W1）');
+  assert.equal((src.match(/renderRunContextSection\(/g) ?? []).length, 1, '位置段的渲染调用点必须唯一（两处 = 两份位置声明）');
   // M3：拼接口不得漂到函数外（`agentsMdSection` 是 startRun 的局部变量，搬出去直接 ReferenceError）。
   const { startRunAt, endAt } = startRunBodyRange(src);
-  const systemAt = src.indexOf('system: SYSTEM_PROMPT + agentsMdSection + capabilitySection');
+  const systemAt = src.indexOf('system: SYSTEM_PROMPT + runContextSection + agentsMdSection + capabilitySection');
   assert.ok(systemAt > startRunAt && systemAt < endAt,
     `拼装点必须在 startRun 函数体内（实际 index=${systemAt}，体内区间=[${startRunAt}, ${endAt}]）`);
 });
