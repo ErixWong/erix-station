@@ -4085,7 +4085,7 @@ markdown 渲染器，`null` 会渲染成字面量 "null"）。`slug` 形状不�
   "addendum":    { "text": "", "isDefault": true, "maxBytes": 8192, "bytes": 0 },
   "agentsMd":    { "override": "", "isOverridden": false, "isDefault": true,
                    "templateBytes": 9021, "effectiveBytes": 9021, "effectiveText": "# FDE 工位约定\n…",
-                   "maxBytes": 16384, "renderedLimitBytes": 16384 },
+                   "maxBytes": 16384, "bodyTokens": 4180, "templateTokens": 4180, "renderedLimitTokens": 16384 },
   "titlePrompt": { "text": "", "isDefault": true, "defaultText": "<内置 TITLE_SYSTEM_PROMPT>",
                    "maxBytes": 2000, "bytes": 0 },
   "readonly":    [ { "key": "runnerSystemPrompt" }, { "key": "childSystemPrompt" },
@@ -4115,7 +4115,9 @@ markdown 渲染器，`null` 会渲染成字面量 "null"）。`slug` 形状不�
 | `agentsMd.templateBytes` / `effectiveBytes` | 都是**按固定示例工位名 `example` 渲染的整份文件字节数**：默认态下逐数相同，覆写/追加后的差值就是净变化。⚠ 这是**预览**口径；**写侧闸不是这个名**，见 §4.19-3 |
 | `agentsMd.effectiveText` | 同一份「现在生效的全文」，用固定示例名 `example` 渲染 ⇒ **零时间戳、零 run id**（页面要能对比文本、测试要能断言；这份文本会进模型请求的 system 位，动态量会让 prompt 缓存整条失效）|
 | `*.maxBytes` | 该格的**写侧**上限（8192 / 16384 / 2000）。DB 里没有 CHECK，这里才是闸 |
-| `agentsMd.renderedLimitBytes` | 注入侧对**整份** `~/AGENTS.md` 的上限（= `runner/lib/agents-md.js` 的 `AGENTS_MD_MAX_FILE_BYTES`，跨包对账由判据 `P9` 钉住，不许手抄）|
+| `agentsMd.bodyTokens` | **当前真正会被注入那段正文**（`override || 内置模板`）的 **token** 数，用 `erix-agent` 里**引擎自己那份** `estimateTokens` 估（中文 1.5 tok/字、非中文 3.5 字/tok、×1.15、向上取整）。管理台把这个数对着 `renderedLimitTokens` 显示（#1153） |
+| `agentsMd.templateTokens` | 内置模板的**最坏情况 token 数**（中 / 英取大，中 ≈ 4180 > 英 ≈ 3019）—— `override` 为空时写侧闸就按它计（唯一真相：`portal/src/materializer.js` 的 `agentsMdTemplateWorstTokens()`） |
+| `agentsMd.renderedLimitTokens` | 写侧对**注入正文**的 **token** 上限 = `16384`。⚠ **不再等于** `runner/lib/agents-md.js` 里的 `AGENTS_MD_MAX_FILE_BYTES`（那仍是盘上工程 `AGENTS.md` 的**字节**上限，本单不动）——两个 16384 只是数字巧合、量纲不同；判据 `P9` 现在检查它们各自守**不同的面**，不再做跨包等值 |
 | `titlePrompt.defaultText` | 内置 `TITLE_SYSTEM_PROMPT` 全文（`""` 时实际发出去的就是它）|
 | `readonly[]` | 第一期**不开放在线覆写**的那 4 条，**只给 `key`**：portal 镜像不含 `runner/`（`portal/Dockerfile` 只 `COPY portal/ portal/`），运行时读不到 ⇒ 显示全文就是撒谎。中文说明在前端 i18n（zh + en）|
 | `updatedAt` / `updatedBy` | 最后一次保存的时间与操作人；「从未保存过」（= `updated_by IS NULL`，即**没有写者**，而不是「没有那一行」）⇒ 两个字段一起 `null`；见上面那条注记与判据 `P14` |

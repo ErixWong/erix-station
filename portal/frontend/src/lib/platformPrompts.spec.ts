@@ -30,7 +30,7 @@ const DTO = {
   agentsMd: {
     override: '', isOverridden: false, isDefault: true,
     templateBytes: 9231, effectiveBytes: 9231, effectiveText: '# FDE 工位约定\n（FDE 标识：example）\n',
-    maxBytes: 16384, renderedLimitBytes: 16384,
+    maxBytes: 16384, bodyTokens: 512, templateTokens: 4180, renderedLimitTokens: 16384,
   },
   titlePrompt: { text: '', isDefault: true, defaultText: '给这段对话起个标题', maxBytes: 2000, bytes: 0 },
   readonly: [{ key: 'runnerSystemPrompt' }, { key: 'childSystemPrompt' },
@@ -66,6 +66,10 @@ describe('normalizePlatformPrompts：显式白名单 + 永不抛', () => {
     expect(got.addendum).toEqual({ text: '', isDefault: true, maxBytes: 8192, bytes: 0 });
     expect(got.agentsMd.isOverridden).toBe(false);
     expect(got.agentsMd.templateBytes).toBe(9231);
+    // #1153：token 口径三件套必须被归一化（不是字节口径那个 renderedLimitBytes 了）。
+    expect(got.agentsMd.bodyTokens).toBe(512);
+    expect(got.agentsMd.templateTokens).toBe(4180);
+    expect(got.agentsMd.renderedLimitTokens).toBe(16384);
     expect(got.titlePrompt.defaultText).toBe('给这段对话起个标题');
     expect(got.readonly).toEqual([...READONLY_PROMPT_KEYS]);
     expect(got.unknownReadonly).toEqual([]);
