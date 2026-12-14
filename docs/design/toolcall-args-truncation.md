@@ -1,46 +1,46 @@
-# qwen3.8-flash-next：tool_calls 参数流被提前截断（args > ~4KB 时）
+# qwen3.8-flash-next: the tool_calls argument stream is truncated early (when args > ~4KB)
 
 > **Language:** English · [简体中文](toolcall-args-truncation.zh.md)
 
-> **Open observation item · Chinese only — this is the owning page for erix-station#426.** The finding and
+> **Open observation item · English (authoritative) — this is the owning page for erix-station#426.** The finding and
 > the reproduction command are what this page owns and what stays current; the evidence (model name, gateway
 > stack, upstream engine fingerprint, byte thresholds, timings) was measured on 2026-10-24 and is a value of
 > that day — re-run the script below before you act on a number here.
-> **归档说明（2026-10-28）**：本文件与 `-repro.py` 原本躺在**仓库外**的 `fde_station/` 顶层，10-24 之后两周无人
-> 问津。现按既有规矩入仓。追踪单：**erix-station#426**（上游网关侧，本站改不了，本单是观察 +
-> 承接）。原始位置：`fde_station/toolcall-truncation-report.md` · `fde_station/toolcall-truncation-repro.py`。
-> 复测：`python3 docs/design/toolcall-args-truncation-repro.py --shape nested --bytes 6000 --reps 3`。
+> **Archive note (2026-10-28)**: this file and `-repro.py` originally lay in the `fde_station/` top level, **outside the repo**,
+> untouched for two weeks after 10-24. They are now checked in under the existing rules. Tracking ticket: **erix-station#426**
+> (upstream gateway side, not changeable from this site; this ticket is an observation + a hand-off). Original location: `fde_station/toolcall-truncation-report.md` · `fde_station/toolcall-truncation-repro.py`.
+> Re-test: `python3 docs/design/toolcall-args-truncation-repro.py --shape nested --bytes 6000 --reps 3`.
 
-**报告时间**：2026-10-24 15:00 UTC（本地 23:00）
-**网关**：自建 one-api 网关 `/v1`（主机名见冷层 `~/projects/docs/station-dev-machine.md`；取证事实保留：`nginx/1.29.7 + one-api/new-api`、响应头 `X-Oneapi-Request-Id`）
-**模型**：`qwen3.8-flash-next`
-**上游引擎（据 `system_fingerprint`）**：`vllm-0.30.1rc1.dev558+g0cbac6cd1-pp3-a23a86f6`
-**报告方环境**：客户端 pi 1.20（OpenAI `/v1/chat/completions` 流式），复现脚本见本目录 `toolcall-args-truncation-repro.py`（纯 stdlib，无依赖）
-
----
-
-## 1. 一句话结论
-
-**同一条 SSE 流里，reasoning 分片正常吐完，`tool_calls` 参数刚开始流（只吐出前 10–31 个字符）就断了：没有 `finish_reason`、没有 `[DONE]`、没有 usage 分片。**HTTP 状态仍是 200。客户端只能判定为流被截断（Node/undici 报 `terminated`）。触发条件是 **工具入参 schema 为「数组套对象」的嵌套形状、且参数字符串较长（≳4KB）**；同样长度的内容换成扁平 schema 则完全正常。
+**Report time**: 2026-10-24 15:00 UTC (local 23:00)
+**Gateway**: a self-hosted one-api gateway `/v1` (the hostname is in the cold layer `~/projects/docs/station-dev-machine.md`; forensics facts preserved: `nginx/1.29.7 + one-api/new-api`, response header `X-Oneapi-Request-Id`)
+**Model**: `qwen3.8-flash-next`
+**Upstream engine (per `system_fingerprint`)**: `vllm-0.30.1rc1.dev558+g0cbac6cd1-pp3-a23a86f6`
+**Reporter environment**: client pi 1.20 (OpenAI `/v1/chat/completions` streaming); the reproduction script is `toolcall-args-truncation-repro.py` in this directory (pure stdlib, no dependencies)
 
 ---
 
-## 2. 业务影响
+## 1. One-sentence conclusion
 
-我们一个长会话（连续写代码）里，**只要模型要调用 `edit` 工具（`{path, edits:[{oldText,newText}]}`，newText 是新代码块）就 100% 死在这一处**，客户端重试 3 次也全死在同一处，表现为"这个会话完全无法改文件"。
+**In the same SSE stream, the reasoning chunks stream out completely, and the `tool_calls` arguments break right as they start streaming (only the first 10–31 characters come out): no `finish_reason`, no `[DONE]`, no usage chunk.** The HTTP status is still 200. The client can only judge it as a truncated stream (Node/undici reports `terminated`). The trigger is **a tool-argument schema of the "array-of-objects" nested shape with a long argument string (≳4KB)**; the same-length content with a flat schema is completely normal.
 
-同一会话内 `bash`（扁平 `{command,timeout}`）、`read`、`grep` 全部正常 → 会话上下文、token 数、客户端都没问题。
+---
 
-统计（我们本地 1.2 万+ 次工具调用，按工具分类的失败率）：
+## 2. Business impact
 
-| 工具 | 参数形状 | 成功 | 失败(流截断/连接错误) |
+In one of our long sessions (writing code continuously), **every time the model wants to call the `edit` tool (`{path, edits:[{oldText,newText}]}`, newText being a new code block), it dies 100% at this point**, and 3 client retries all die at the same point, showing up as "this session cannot edit files at all".
+
+Within the same session, `bash` (flat `{command,timeout}`), `read`, and `grep` are all normal → the session context, the token count, and the client are all fine.
+
+Statistics (over 12k tool calls locally, failure rate by tool):
+
+| tool | arg shape | success | failure (stream truncation / connection error) |
 |---|---|---|---|
-| `bash` | 扁平 `{command}` | 3672 | 2 |
-| `read` | 扁平 `{path}` | 267 | 0 |
-| **`edit`** | **嵌套 `{edits:[{oldText,newText}]}`** | **391** | **41** |
-| `write` | 扁平 `{path, content}` | 115 | 2 |
+| `bash` | flat `{command}` | 3672 | 2 |
+| `read` | flat `{path}` | 267 | 0 |
+| **`edit`** | **nested `{edits:[{oldText,newText}]}`** | **391** | **41** |
+| `write` | flat `{path, content}` | 115 | 2 |
 
-失败在时间上从 10-24 12:00 UTC 之后急剧增多（同一小时其他会话还出现 4 次 `Connection error.` 与 `500 {"code":"http_request_failed","message":"请求上游地址失败"}`）。同一天 06:00–08:00 UTC 期间，**同一个 edit 工具、参数量 37 KB 都能正常完成** → 说明这是近期回归/退化，不是我们客户端 schema 一直不兼容。
+Failures spiked sharply in time after 10-24 12:00 UTC (in the same hour, other sessions also hit 4 occurrences of `Connection error.` and `500 {"code":"http_request_failed","message":"请求上游地址失败"}` — the gateway's own Chinese "upstream-address request failed" message). On the same day during 06:00–08:00 UTC, **the same edit tool with a 37 KB payload completed normally** → this indicates a recent regression/degradation, not that our client schema was always incompatible.
 
 ---
 
