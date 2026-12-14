@@ -659,7 +659,7 @@ test('P4 保存整段覆写 ⇒ 正文主体换掉、标识行仍在、内置那
   assert.ok(eff.text.startsWith(myDoc), '覆写文就是文件开头（主体被换掉）');
   assert.equal(eff.text.includes('## 预览访问：外部浏览器要用这个应用，必须满足这 8 条'), false,
     '覆写模式**不保留**内置正文主体（契约 §5：那 8 条由管理员自己写）');
-  assert.equal(eff.text.includes('## 目录约定'), false, '同上：内置模板的每一节都不该残留');
+  assert.equal(eff.text.includes('## 应用约定'), false, '同上：内置模板的每一节都不该残留');
   assert.equal(eff.text.replace(/\n+$/, '').split('\n').pop(), '（FDE 标识：alice）',
     '标识行仍由代码追加 ⇒ 覆写模式也永远最后一行');
 });

@@ -1,5 +1,5 @@
 // @vitest-environment node
-// 「＋ 新建目录」目录名规则（issue #284）：前端 DIR_NAME_RE 与后端 validateSessionCwd 的口径对齐。
+// 「＋ 新建应用」目录名规则（issue #284）：前端 DIR_NAME_RE 与后端 validateSessionCwd 的口径对齐。
 //
 // 环境选 node（不是默认 jsdom）：本文件只用纯数据（正则 / 文案 / 源码文本），需要 node:fs 读后端源码；
 // jsdom 环境下 vite 会把 node 内建模块 externalize 成浏览器桩（实测报 `No such built-in module: node:`）。

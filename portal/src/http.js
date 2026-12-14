@@ -1665,7 +1665,7 @@ async function routeApi(req, res, ctx, url) {
   // ---- 项目与端口（portal.md §3；P5：写路径退役，projects 表留档只读） ----
   if (pathname === '/api/projects') {
     // P5 去项目化：项目注册已退役（目录即项目）。写端点 410 明示退役；GET 保留（归档只读）。
-    if (req.method === 'POST') throw new HttpError(410, 'project_api_retired', '项目注册已退役（P5 目录即项目）：目录经 POST /api/sessions 的 project_id（cwd）自动创建', { en: 'Project registration is retired (P5: the directory is the project); directories are created automatically via project_id (cwd) on POST /api/sessions' });
+    if (req.method === 'POST') throw new HttpError(410, 'project_api_retired', '项目注册已退役（P5 应用即项目）：应用经 POST /api/sessions 的 project_id（cwd）自动创建', { en: 'Project registration is retired (P5: the application is the project); applications are created automatically via project_id (cwd) on POST /api/sessions' });
     if (req.method === 'GET') return handleListProjects(req, res, ctx);
   }
   const projectMatch = pathname.match(/^\/api\/projects\/([^/]+)$/);
@@ -1673,7 +1673,7 @@ async function routeApi(req, res, ctx, url) {
     const projectId = decodeURIComponent(projectMatch[1]);
     if (req.method === 'GET') return handleGetProject(req, res, ctx, projectId);
     if (req.method === 'PATCH' || req.method === 'DELETE') {
-      throw new HttpError(410, 'project_api_retired', '项目 CRUD 已退役（P5 目录即项目，projects 表留档只读）', { en: 'Project CRUD is retired (P5: the directory is the project; the projects table is a read-only archive)' });
+      throw new HttpError(410, 'project_api_retired', '项目 CRUD 已退役（P5 应用即项目，projects 表留档只读）', { en: 'Project CRUD is retired (P5: the application is the project; the projects table is a read-only archive)' });
     }
   }
   // F10：端口列表（portal.md §4.7）。P5：port_allocations 去项目化后项目维度端口不可推导，退役。

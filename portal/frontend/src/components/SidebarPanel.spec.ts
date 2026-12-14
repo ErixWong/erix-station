@@ -2,9 +2,9 @@
 //   ① 固定头（shrink-0：DirSelect + ＋新会话按钮，不随列表滚动）
 //   ② 会话列表段（flex-1 min-h-0 overflow-y-auto，独立内部滚动；空态文案在此段内）
 //   ③ 底部堆叠区（issue #308：data-test="sidebar-bottom-stack"，max-h-[50vh] overflow-y-auto 是**唯一**
-//      的底部滚动层，内含「预览端口段（默认折叠）+ 目录树面板（默认折叠、恒在末位）」，两段各自折叠）
+//      的底部滚动层，内含「预览端口段（默认折叠）+ 文件树面板（默认折叠、恒在末位）」，两段各自折叠）
 // 定位一律走稳定钩子（sidebar-aside / sidebar-session-list / sidebar-bottom-stack），不靠「根下第 N 子」。
-// 另覆盖：空态文案（「先创建目录」/「暂无会话」）、会话点击 emit 语义保持。
+// 另覆盖：空态文案（「先创建应用」/「暂无会话」）、会话点击 emit 语义保持。
 // issue #332：这里原有「平台管理员提示 + 进入管理台链接」的空态分支已随**入口拦截**拆除（`admin && !fde_name` 的人被路由守卫送去 /admin，走不到工作台）；本文件里的 admin 夹具因此换成第 ② 类人（admin **且**有 fde_name）——他才是能站上工作台的管理员。
 // store 状态直填、fetch 桩掉（不碰真实后端）；路由用 memory-history 的真实 router（router-link 渲染需要）。
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -126,7 +126,7 @@ describe('SidebarPanel · 三段布局（issue #92）', () => {
     expect(kids[1]).toBe(list);
     expect(kids[2]).toBe(stack);
     expect(tree.classList).toContain('mt-3'); // DirectoryTree 根自带上分隔线边距（确认末子是树面板）
-    expect(tree.textContent).toContain('目录树');
+    expect(tree.textContent).toContain('文件树');
   });
 
   it('固定头 shrink-0：含目录下拉（DirSelect）与「＋ 新会话」按钮', async () => {
@@ -153,18 +153,18 @@ describe('SidebarPanel · 三段布局（issue #92）', () => {
     expect(list.textContent).toContain('s2');
   });
 
-  it('空态文案随列表段：「先创建目录」/「暂无会话」都在滚动段内', async () => {
-    // 无目录普通用户：「先创建目录」
+  it('空态文案随列表段：「先创建应用」/「暂无会话」都在滚动段内', async () => {
+    // 无目录普通用户：「先创建应用」
     const w1 = await mountPanel({ noDir: true });
     const { list: l1, head: h1 } = paneEls(w1);
-    expect(l1.textContent).toContain('先创建目录');
-    expect(h1.textContent).not.toContain('先创建目录');
+    expect(l1.textContent).toContain('先创建应用');
+    expect(h1.textContent).not.toContain('先创建应用');
 
     // issue #332：原本这里还钉「无目录的平台管理员 ⇒ 管理台提示 + 进入管理台链接」。
     // 入口拦截后他到不了工作台 ⇒ 分支与文案一起删；这里改钉「有工位的人（含第 ② 类人 admin）只看到建目录引导」。
     const w2 = await mountPanel({ noDir: true, adminUser: true });
     const { list: l2 } = paneEls(w2);
-    expect(l2.textContent).toContain('先创建目录');
+    expect(l2.textContent).toContain('先创建应用');
     expect(l2.textContent).not.toContain('请到管理台');
     expect(Array.from(l2.querySelectorAll('a'))).toHaveLength(0);
 
@@ -189,7 +189,7 @@ describe('SidebarPanel · 三段布局（issue #92）', () => {
     expect(paneEls(wrapper).list.querySelectorAll('[data-session-row]').length).toBe(0);
   });
 
-  it('目录树面板在底部栈末位：末子元素 + shrink-0（透传合并到 DirectoryTree 根元素）', async () => {
+  it('文件树面板在底部栈末位：末子元素 + shrink-0（透传合并到 DirectoryTree 根元素）', async () => {
     const wrapper = await mountPanel({
       dirs: [{ name: 'a', cwd: '~/projects/a', running_count: 0, queued_count: 0 }],
       sessions: Array.from({ length: 15 }, (_, i) => ({ id: String(i), title: `s${i}` })), // 15 条也不改变结构
@@ -289,7 +289,7 @@ describe('SidebarPanel · 左栏视觉收敛（issue #112）', () => {
     expect(meta.textContent).toBe(store.sessMeta(store.sessions[0]));
   });
 
-  it('空态文案 11px（「暂无会话」/「先创建目录」/平台管理员提示）', async () => {
+  it('空态文案 11px（「暂无会话」/「先创建应用」/平台管理员提示）', async () => {
     const w1 = await mountPanel({ dirs: DIR });
     const p = paneEls(w1).list.querySelector('p')!;
     expect(p.textContent).toBe('暂无会话');
@@ -297,13 +297,13 @@ describe('SidebarPanel · 左栏视觉收敛（issue #112）', () => {
 
     const w2 = await mountPanel({ noDir: true });
     const p2 = paneEls(w2).list.querySelector('p')!;
-    expect(p2.textContent).toBe('先创建目录');
+    expect(p2.textContent).toBe('先创建应用');
     expect(p2.classList).toContain('text-[11px]');
 
     // issue #332：第 ② 类人（admin 且有工位）的空态与普通 FDE 同一条文案，字号同 11px。
     const w3 = await mountPanel({ noDir: true, adminUser: true });
     const p3 = paneEls(w3).list.querySelector('p')!;
-    expect(p3.textContent).toBe('先创建目录');
+    expect(p3.textContent).toBe('先创建应用');
     expect(p3.classList).toContain('text-[11px]');
   });
 
@@ -334,7 +334,7 @@ describe('SidebarPanel · 左栏视觉收敛（issue #112）', () => {
     expect(ctrl('button[aria-label="浏览会话"]').classList).toContain('h-8');
     expect(ctrl('select').classList).toContain('h-8');
     expect(ctrl('select').classList).toContain('text-[12px]');
-    expect(ctrl('button[title="刷新目录列表与目录树"]').classList).toContain('h-8');
+    expect(ctrl('button[title="刷新应用列表与文件树"]').classList).toContain('h-8');
     expect(head.querySelector('[data-test="admin-console-link"]')).toBeNull();
     expect(ctrl('label[for="dirSel"]').classList).toContain('text-[11px]');
   });
@@ -380,20 +380,20 @@ describe('SidebarPanel · issue #94 会话浏览入口', () => {
 describe('SidebarPanel · i18n（issue #101 P2）', () => {
   const DIR: DirInfo[] = [{ name: 'a', cwd: '~/projects/a', running_count: 0, queued_count: 0 }];
 
-  it('zh-CN 基线：＋ 新会话 / 暂无会话 / 浏览会话入口 / 新建目录 modal 文案', async () => {
+  it('zh-CN 基线：＋ 新会话 / 暂无会话 / 浏览会话入口 / 新建应用 modal 文案', async () => {
     const wrapper = await mountPanel({ dirs: DIR, sessions: [] });
     expect(wrapper.text()).toContain('＋ 新会话');
     expect(wrapper.text()).toContain('暂无会话');
     expect(wrapper.get('button[aria-label="浏览会话"]').attributes('title')).toBe('浏览会话（Ctrl/⌘+K）');
 
-    await wrapper.get('select').setValue('__new__'); // 末项「＋ 新建目录」→ modal（不再内联表单）
+    await wrapper.get('select').setValue('__new__'); // 末项「＋ 新建应用」→ modal（不再内联表单）
     await flushPromises();
     expect(wrapper.find('[role="dialog"]').exists()).toBe(true);
-    expect(wrapper.text()).toContain('新建目录'); // modal 标题
+    expect(wrapper.text()).toContain('新建应用'); // modal 标题
     // issue #284：label 补上「下划线」并写全首尾/长度规则（旧文案只说连字符，与后端口径不符）
     expect(wrapper.get('label[for="newDirName"]').text())
-      .toBe('目录名（小写字母、数字、下划线、连字符；不能以连字符或下划线开头/结尾；最长 63 字符）');
-    expect(wrapper.get('#newDirName').attributes('placeholder')).toBe('例如 my-project');
+      .toBe('应用名（小写字母、数字、下划线、连字符；不能以连字符或下划线开头/结尾；最长 63 字符）');
+    expect(wrapper.get('#newDirName').attributes('placeholder')).toBe('例如 my-app');
     expect(wrapper.findAll('form button').map((b) => b.text())).toEqual(['创建', '取消']);
   });
 
@@ -414,15 +414,15 @@ describe('SidebarPanel · i18n（issue #101 P2）', () => {
     expect(wrapper.text()).toContain('No sessions');
     expect(wrapper.get('button[aria-label="Browse sessions"]').attributes('title'))
       .toBe('Browse sessions (Ctrl/⌘+K)');
-    expect(wrapper.get('label[for="dirSel"]').text()).toBe('Directory');
-    expect(wrapper.get('select').find('option[value="__new__"]').text()).toBe('＋ New directory');
+    expect(wrapper.get('label[for="dirSel"]').text()).toBe('Application');
+    expect(wrapper.get('select').find('option[value="__new__"]').text()).toBe('＋ New application');
 
     await wrapper.get('select').setValue('__new__');
     await flushPromises();
     expect(wrapper.find('[role="dialog"]').exists()).toBe(true);
-    expect(wrapper.text()).toContain('New directory'); // modal 标题
+    expect(wrapper.text()).toContain('New application'); // modal 标题
     expect(wrapper.get('label[for="newDirName"]').text())
-      .toBe('Directory name (lowercase letters, digits, underscores, hyphens; must not start or end with a hyphen or underscore; max 63 characters)');
+      .toBe('Application name (lowercase letters, digits, underscores, hyphens; must not start or end with a hyphen or underscore; max 63 characters)');
     expect(wrapper.findAll('form button').map((b) => b.text())).toEqual(['Create', 'Cancel']);
   });
 
@@ -432,7 +432,7 @@ describe('SidebarPanel · i18n（issue #101 P2）', () => {
     const wrapper = await mountPanel({ noDir: true, adminUser: true });
     setLocale('en');
     await flushPromises();
-    expect(wrapper.text()).toContain('Create a directory first');
+    expect(wrapper.text()).toContain('Create an application first');
     expect(wrapper.text()).not.toContain('Platform admin');
     expect(wrapper.text()).not.toContain('Go to admin console');
     expect(wrapper.find('[data-test="admin-console-link"]').exists()).toBe(false);
@@ -847,11 +847,11 @@ describe('SidebarPanel · 会话消息数（issue #197）', () => {
 });
 
 // ---------------------------------------------------------------------------
-// issue #308（预览端口段搬进左栏底部，与目录树**各自独立**折叠）+ #468 追加 A（端口池面板退役）。
+// issue #308（预览端口段搬进左栏底部，与文件树**各自独立**折叠）+ #468 追加 A（端口池面板退役）。
 // 本套件钉四件事：
 //   ① 三个几何钩子存在且位置正确（sidebar-aside / sidebar-session-list / sidebar-bottom-stack）；
-//   ② 默认折叠态（进程监听段与目录树都收起、面板不占位、树不请求、但端口列表**照样拉一次**）；
-//   ③ 进程监听折叠条与目录树互不影响（不共用总开关）；
+//   ② 默认折叠态（进程监听段与文件树都收起、面板不占位、树不请求、但端口列表**照样拉一次**）；
+//   ③ 进程监听折叠条与文件树互不影响（不共用总开关）；
 //   ④ 几何/滚动预算：底部栈是唯一的底部滚动层，hostname 溢出不撑破 163px 宽（截断 + title 可达）。
 //   另钉作用域（§3.4）：切目录不重发 GET /api/me/ports、列表不清空（端口跟工位走，不跟 cwd 走）。
 // ⚠ #468 追加 A 改写点（原「双面板各自折叠」→ 只剩一个折叠条）：**断言一条没删**，只是把
@@ -944,7 +944,7 @@ describe('SidebarPanel · 端口区块与底部堆叠区（issue #308 + #468 追
     expect(wrapper.findAll('[data-test="process-watch-toggle"]')).toHaveLength(1);
   });
 
-  it('默认折叠：进程监听段与目录树都收起；面板不占位；但端口列表照样拉一次（折叠也拉）', async () => {
+  it('默认折叠：进程监听段与文件树都收起；面板不占位；但端口列表照样拉一次（折叠也拉）', async () => {
     const calls = stubRoutes();
     const wrapper = await mountPanel({ dirs: DIR });
     await tick();
@@ -953,7 +953,7 @@ describe('SidebarPanel · 端口区块与底部堆叠区（issue #308 + #468 追
     expect(toggleOf(wrapper).attributes('aria-expanded')).toBe('false');
     expect((procDisclosure(wrapper).element as HTMLElement).style.display).toBe('none');
 
-    // 目录树：折叠标记 ▸ + 树根层不请求（折叠不等于已加载）
+    // 文件树：折叠标记 ▸ + 树根层不请求（折叠不等于已加载）
     const { tree } = paneEls(wrapper);
     expect(tree.textContent).toContain('▸');
     expect(calls.filter((c) => c.url.startsWith('/api/files/tree'))).toHaveLength(0);
@@ -1053,13 +1053,13 @@ describe('SidebarPanel · 端口区块与底部堆叠区（issue #308 + #468 追
     expect(wrapper.get('[data-test="preview-ports-error"]').text()).toContain('db_unavailable');
   });
 
-  it('进程监听折叠条与目录树互不影响（不共用总开关）：展开端口不动树，收起端口不影响已展开的树', async () => {
+  it('进程监听折叠条与文件树互不影响（不共用总开关）：展开端口不动树，收起端口不影响已展开的树', async () => {
     const calls = stubRoutes();
     const wrapper = await mountPanel({ dirs: DIR });
     await tick();
     const { tree } = paneEls(wrapper);
     const treeToggle = Array.from(tree.querySelectorAll('button'))
-      .find((b) => b.textContent?.includes('目录树'))!;
+      .find((b) => b.textContent?.includes('文件树'))!;
 
     // 展开端口段：树仍然收起（▸），且没触发树的请求
     await toggleOf(wrapper).trigger('click');
@@ -1068,7 +1068,7 @@ describe('SidebarPanel · 端口区块与底部堆叠区（issue #308 + #468 追
     expect(treeToggle.textContent).toContain('▸');
     expect(calls.filter((c) => c.url.startsWith('/api/files/tree'))).toHaveLength(0);
 
-    // 展开目录树：端口段仍展开（两个独立状态，不是二选一）
+    // 展开文件树：端口段仍展开（两个独立状态，不是二选一）
     treeToggle.dispatchEvent(new MouseEvent('click', { bubbles: true }));
     await tick();
     expect(treeToggle.textContent).toContain('▾');
@@ -1097,7 +1097,7 @@ describe('SidebarPanel · 端口区块与底部堆叠区（issue #308 + #468 追
       .filter((el) => el.classList.contains('overflow-y-auto') || el.classList.contains('overflow-auto')
         || el.classList.contains('overflow-scroll'));
     expect(scrollersInStack.map((el) => el.getAttribute('data-test') ?? el.className)).toEqual([]);
-    // 面板本体（list 形态）与目录树都不自带滚动/限高
+    // 面板本体（list 形态）与文件树都不自带滚动/限高
     const body = wrapper.get('[data-test="preview-ports-panel-body"]').element as HTMLElement;
     for (const el of [body, body.querySelector('[data-test="preview-ports-list"]') as HTMLElement, paneEls(wrapper).tree]) {
       expect(el.classList.contains('overflow-y-auto')).toBe(false);
@@ -1232,7 +1232,7 @@ describe('SidebarPanel · 端口区块与底部堆叠区（issue #308 + #468 追
       expect(after).toContain('22001');
       expect(after).not.toContain('22000');
       expect(after).not.toContain('5173'); // a 的子目录口也不再沾光
-      // 当前目录徽章确实跟着搬（原来挂在 a 组，现在挂 b 组）
+      // 当前应用徽章确实跟着搬（原来挂在 a 组，现在挂 b 组）
       const headers = wrapper.findAll('#process-watch-disclosure [data-test="preview-port-group-header"]');
       expect(headers[0].text()).toContain('b');
       expect(headers[0].find('[data-test="preview-port-group-current"]').exists()).toBe(true);
@@ -1274,7 +1274,7 @@ describe('SidebarPanel · 端口区块与底部堆叠区（issue #308 + #468 追
 describe('SidebarPanel · files-changed 透传（issue #472）', () => {
   const DIR_A: DirInfo[] = [{ name: 'a', cwd: '~/projects/a', running_count: 0, queued_count: 0 }];
 
-  it('目录树 emit files-changed ⇒ 侧栏原样向上 emit，且自己不发 /api/git-light', async () => {
+  it('文件树 emit files-changed ⇒ 侧栏原样向上 emit，且自己不发 /api/git-light', async () => {
     const wrapper = await mountPanelInHost({ dirs: DIR_A });
     await flushPromises();
     expect(wrapper.get('[data-test="host-files-changed-count"]').text()).toBe('0');

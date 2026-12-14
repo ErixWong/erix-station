@@ -1,5 +1,5 @@
 // DirSelect 单测（issue #84 P5.4）：目录下拉数据源（store.dirs）、●N 运行态徽标
-//（N=running+queued，0 不显）、末项「＋ 新建目录」、切换 selectDir。
+//（N=running+queued，0 不显）、末项「＋ 新建应用」、切换 selectDir。
 // store 状态直填、fetch 桩掉（不碰真实后端）。事件消费侧（new-dir/refresh）在 SidebarPanel.spec 覆盖。
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { mount } from '@vue/test-utils';
@@ -26,13 +26,13 @@ function setup(dirs: { name: string; cwd: string; running_count: number; queued_
 }
 
 describe('DirSelect（目录下拉）', () => {
-  it('选项 = 目录名 + ●N 徽标（N=running+queued；0 不显示徽标）+ 末项「＋ 新建目录」', () => {
+  it('选项 = 目录名 + ●N 徽标（N=running+queued；0 不显示徽标）+ 末项「＋ 新建应用」', () => {
     const { wrapper } = setup([
       { name: 'llm-smoke', cwd: '~/projects/llm-smoke', running_count: 1, queued_count: 1 },
       { name: 'idle', cwd: '~/projects/idle', running_count: 0, queued_count: 0 },
     ]);
     const options = wrapper.findAll('option');
-    expect(options.map((o) => o.text())).toEqual(['llm-smoke ●2', 'idle', '＋ 新建目录']);
+    expect(options.map((o) => o.text())).toEqual(['llm-smoke ●2', 'idle', '＋ 新建应用']);
     expect(options[0].attributes('value')).toBe('~/projects/llm-smoke');
   });
 
@@ -47,7 +47,7 @@ describe('DirSelect（目录下拉）', () => {
     expect(called).toBe(true);
   });
 
-  it('选中「＋ 新建目录」→ 下拉弹回当前选中，不产生 cwd 切换', async () => {
+  it('选中「＋ 新建应用」→ 下拉弹回当前选中，不产生 cwd 切换', async () => {
     const { store, wrapper } = setup([
       { name: 'a', cwd: '~/projects/a', running_count: 0, queued_count: 0 },
     ]);
@@ -57,13 +57,13 @@ describe('DirSelect（目录下拉）', () => {
     expect(select.element.value).toBe('~/projects/a'); // 弹回
   });
 
-  it('无目录：显示「（无目录）」占位选项，且「＋ 新建目录」仍可选', async () => {
+  it('无目录：显示「（无应用）」占位选项，且「＋ 新建应用」仍可选', async () => {
     const { wrapper } = setup([]);
     await wrapper.vm.$nextTick();
-    expect(wrapper.findAll('option')[0]?.text()).toBe('（无目录）');
+    expect(wrapper.findAll('option')[0]?.text()).toBe('（无应用）');
     // issue #332：这里原先还钉「平台管理员 ⇒ 该选项 disabled」。入口拦截后没有工位的平台管理员
     // 进不到工作台，`store.newDirDisabled` 已拆除 ⇒ 这里改钉「选项恒可用」，防它被顺手加回来。
-    const opt = wrapper.findAll('option').find((o) => o.text() === '＋ 新建目录');
+    const opt = wrapper.findAll('option').find((o) => o.text() === '＋ 新建应用');
     expect(opt?.attributes('disabled')).toBeUndefined();
   });
 
@@ -74,7 +74,7 @@ describe('DirSelect（目录下拉）', () => {
     expect(select.classes()).toContain('h-8');
     expect(select.classes()).toContain('rounded-[7px]');
     expect(select.classes()).toContain('text-[12px]');
-    const refresh = wrapper.get('button[title="刷新目录列表与目录树"]');
+    const refresh = wrapper.get('button[title="刷新应用列表与文件树"]');
     expect(refresh.classes()).toContain('h-8');
     expect(refresh.classes()).toContain('rounded-[7px]');
     expect(refresh.classes()).toContain('text-[12px]');

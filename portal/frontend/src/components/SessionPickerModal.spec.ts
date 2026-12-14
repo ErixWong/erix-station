@@ -152,12 +152,12 @@ describe('SessionPickerModal（issue #94 评审裁决瘦身版）', () => {
     wrapper.unmount();
   });
 
-  it('范围 segmented 恒可改：切「全部目录」后请求不再带 cwd', async () => {
+  it('范围 segmented 恒可改：切「全部应用」后请求不再带 cwd', async () => {
     const fetchMock = vi.mocked(fetch);
     const wrapper = mountModal({ scope: 'cwd' });
     await tick();
     expect(new URL(String(fetchMock.mock.calls[0][0]), 'http://x').searchParams.get('cwd')).toBe('~/projects/demo');
-    await wrapper.findAll('button').find((b) => b.text() === '全部目录')!.trigger('click');
+    await wrapper.findAll('button').find((b) => b.text() === '全部应用')!.trigger('click');
     await tick();
     const last = new URL(String(fetchMock.mock.calls[fetchMock.mock.calls.length - 1][0]), 'http://x');
     expect(last.searchParams.get('cwd')).toBeNull();
@@ -254,8 +254,8 @@ describe('SessionPickerModal · i18n（issue #101 P2）', () => {
     const dialog = wrapper.get('[role="dialog"]');
     expect(dialog.attributes('aria-label')).toBe('浏览会话');
     expect(wrapper.get('[role="group"]').attributes('aria-label')).toBe('会话范围');
-    expect(wrapper.text()).toContain('当前目录：demo');
-    expect(wrapper.text()).toContain('全部目录');
+    expect(wrapper.text()).toContain('当前应用：demo');
+    expect(wrapper.text()).toContain('全部应用');
     expect(wrapper.get('ul[role="listbox"]').attributes('aria-label')).toBe('会话列表');
     expect(wrapper.text()).toContain('该范围暂无会话');
     expect(wrapper.find('button[aria-label="关闭"]').exists()).toBe(true);
@@ -291,8 +291,8 @@ describe('SessionPickerModal · i18n（issue #101 P2）', () => {
 
     expect(wrapper.get('[role="dialog"]').attributes('aria-label')).toBe('Browse sessions');
     expect(wrapper.get('[role="group"]').attributes('aria-label')).toBe('Session scope');
-    expect(wrapper.text()).toContain('Current directory: demo');
-    expect(wrapper.text()).toContain('All directories');
+    expect(wrapper.text()).toContain('Current application: demo');
+    expect(wrapper.text()).toContain('All applications');
     expect(wrapper.get('ul[role="listbox"]').attributes('aria-label')).toBe('Session list');
     expect(wrapper.text()).toContain('Untitled session');
     expect(wrapper.text()).toContain('● Running');
