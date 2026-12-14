@@ -2154,7 +2154,7 @@ async function handleAdminApi(req, res, ctx, url) {
   }
 
   // ---- #986 片 B：审计动作 registry 的只读投影（供前端下拉 + 列渲染）。----
-  // 只读、**零审计**（每次挂载都发，同 prompts/effective-agents-md 口径）；直接由 AUDIT_ACTIONS 投影，不另拄一份清单。
+  // 只读、**零审计**（每次挂载都发，同 GET /api/admin/prompts 口径）；直接由 AUDIT_ACTIONS 投影，不另拄一份清单。
   if (pathname === '/api/admin/audit/actions' && req.method === 'GET') {
     return handleAdminAuditActions(req, res);
   }
@@ -2765,18 +2765,6 @@ async function handleAdminApi(req, res, ctx, url) {
       }));
     }
     throw methodNotAllowed();
-  }
-  // 管理台提示词页的**生效面**（issue #801，契约 portal.md §4.19-5）：按工位给「盘上那份」+
-  // 「按 DB 该有那份」两份账，让页面能回答「模型现在被说了什么」而不是「库里存着什么」。
-  // **只读：零写、零审计**（页每次挂载都发；`GET /api/admin/prompts` 本来也不审计）。
-  if (pathname === '/api/admin/prompts/effective-agents-md') {
-    if (req.method !== 'GET') throw methodNotAllowed();
-    return sendJson(res, 200, await platformPrompts.getEffectiveAgentsMd({
-      pool: ctx.pool,
-      userSpaceRoot: ctx.config.userSpaceRoot,
-      fdeName: url.searchParams.get('fde'),
-      log: ctx.log,
-    }));
   }
   const adminPromptMatch = pathname.match(/^\/api\/admin\/prompts\/(addendum|agents-md|title-prompt)$/);
   if (adminPromptMatch) {

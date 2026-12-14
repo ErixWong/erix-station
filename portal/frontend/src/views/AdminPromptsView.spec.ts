@@ -26,9 +26,6 @@ const PUT_PATHS = {
   agentsMd: '/api/admin/prompts/agents-md',
   titlePrompt: '/api/admin/prompts/title-prompt',
 } as const;
-// issue #801：视图挂载后还会发两条 GET（用户列表取工位下拉 + 生效面）。
-const USERS_PATH = '/api/admin/users';
-const EFFECTIVE_PATH = '/api/admin/prompts/effective-agents-md';
 
 /**
  * 只读那 4 条**真实的开头**（取自 `runner/`）。它们一个字节都不该出现在页面上：
@@ -139,42 +136,14 @@ function savedDto(path: string, text: string): Record<string, unknown> {
   });
 }
 
-/** 生效面 DTO（两份账）。默认盘上一致；逐格可用 `over` 改。 */
-function effectiveDto(over: Record<string, unknown> = {}): Record<string, unknown> {
-  return {
-    fdeName: 'alice',
-    disk: { state: 'ok', bytes: 120, mtime: '2026-01-01T08:00:00.000Z', text: 'DISK-FULL-TEXT', sha256: 'aa', truncated: false },
-    expected: { bytes: 120, sha256: 'aa', text: 'EXPECTED-FULL-TEXT' },
-    matches: true,
-    source: 'builtin',
-    reason: null,
-    db: { addendumBytes: 0, overrideBytes: 0 },
-    renderLimitBytes: 16384,
-    ...over,
-  };
-}
-
-/** 用户列表（`{ items }`）：默认一个带 `fde_name` 的工位，使下拉非空。 */
-function usersDto(items: unknown[] = [
-  { id: 'u1', login: 'alice', display_name: 'Alice', role: 'fde', fde_name: 'alice', status: 'active' },
-]): Record<string, unknown> {
-  return { items };
-}
-
 /** 默认桩：GET 回 `get`；PUT 回 `put(call)`（缺省 = 原样落库 + 通知 2 台）。 */
 function stubDefault(
   get: unknown,
   put?: (call: RecordedCall) => Response,
-  opts: { users?: Record<string, unknown>; effective?: Record<string, unknown> | null } = {},
 ): RecordedCall[] {
   const putPaths: readonly string[] = Object.values(PUT_PATHS);
-  const eff = opts.effective === null ? null : (opts.effective ?? effectiveDto());
   return stubFetch((call) => {
     if (call.url === GET_PATH && call.method === 'GET') return jsonResponse(200, get);
-    if (call.url === USERS_PATH && call.method === 'GET') return jsonResponse(200, opts.users ?? usersDto());
-    if (call.url.startsWith(EFFECTIVE_PATH) && call.method === 'GET') {
-      return eff === null ? errorResponse(500, 'internal', 'effective down') : jsonResponse(200, eff);
-    }
     if (call.method === 'PUT' && putPaths.includes(call.url)) {
       const text = (call.body as { text: string }).text;
       return put ? put(call) : jsonResponse(200, savedDto(call.url, text));
@@ -320,7 +289,8 @@ describe('F3 覆写态与默认态文案不同 + 恢复内置', () => {
     const w = await mountView();
     expect(text(w, 'agents-md-follows')).toContain('跟随内置模板');
     expect(exists(w, 'agents-md-deviated')).toBe(false);
-    expect(exists(w, 'restore-builtin')).toBe(false);
+    expect(exists(w, 'restore-agentsMd')).toBe(false);
+    expect(exists(w, 'restore-titlePrompt')).toBe(false);
   });
 
   it('覆写态：「已偏离内置模板」+ 恢复内置按钮，且两态文案不是一句', async () => {
@@ -329,7 +299,9 @@ describe('F3 覆写态与默认态文案不同 + 恢复内置', () => {
     expect(text(w, 'agents-md-deviated')).toContain('已偏离内置模板');
     expect(exists(w, 'agents-md-follows')).toBe(false);
     expect(text(w, 'source-agentsMd')).toContain('DB 覆写');
-    expect(exists(w, 'restore-builtin')).toBe(true);
+    expect(exists(w, 'restore-agentsMd')).toBe(true);
+    // 标题提示词这时仍是内置 ⇒ 它的恢复按钮不出现（按钮按 `isDefault` 逐卡出）。
+    expect(exists(w, 'restore-titlePrompt')).toBe(false);
   });
 
   it('点「恢复内置」发的 body 恰好是 {"text":""}（不是另一个端点、不带别的键）', async () => {
@@ -341,7 +313,7 @@ describe('F3 覆写态与默认态文案不同 + 恢复内置', () => {
       return undefined;
     });
     const w = await mountView();
-    await click(w, 'restore-builtin');
+    await click(w, 'restore-agentsMd');
 
     expect(puts(calls)).toHaveLength(1);
     expect(puts(calls)[0].url).toBe(PUT_PATHS.agentsMd);
@@ -349,6 +321,24 @@ describe('F3 覆写态与默认态文案不同 + 恢复内置', () => {
     // 恢复之后页面回到默认态（响应 DTO 就是新的真相）
     expect(exists(w, 'agents-md-follows')).toBe(true);
     expect(textareaEl(w, 'agentsMd').value).toBe('BUILTIN-AGENTS-MD-BODY');
+  });
+
+  it('标题提示词被改过 ⇒ 它自己也有「恢复内置」，点了发的就是 {"text":""}', async () => {
+    const calls = stubFetch((call) => {
+      if (call.url === GET_PATH && call.method === 'GET') {
+        return jsonResponse(200, dto({
+          titlePrompt: { text: 'CUSTOM-TITLE', isDefault: false, maxBytes: 2000, bytes: 12, defaultText: 'TITLE-SYSTEM-PROMPT-FULL-TEXT' },
+        }));
+      }
+      if (call.url === PUT_PATHS.titlePrompt && call.method === 'PUT') return jsonResponse(200, dto());
+      return undefined;
+    });
+    const w = await mountView();
+    expect(exists(w, 'restore-titlePrompt')).toBe(true);
+    await click(w, 'restore-titlePrompt');
+    expect(puts(calls)).toHaveLength(1);
+    expect(puts(calls)[0].url).toBe(PUT_PATHS.titlePrompt);
+    expect(JSON.stringify(puts(calls)[0].body)).toBe('{"text":""}');
   });
 
   it('「查看当前生效全文」默认收起，展开后是只读的 `effectiveText` 且可复制', async () => {
@@ -669,54 +659,6 @@ describe('markdown 星号不许进界面：三张卡的 timing-* 与 readonly-no
 });
 
 // ── issue #801：生效面主视图（F8–F13）───────────────────────────────────────────
-describe('F8 生效卡在最前面且默认拉一次', () => {
-  it('挂载发出 users GET + 一条带 ?fde= 的生效面 GET；card-effective 在 card-agentsMd 之前', async () => {
-    const calls = stubDefault(dto());
-    const w = await mountView();
-    expect(gets(calls).some((c) => c.url === USERS_PATH)).toBe(true);
-    const eff = gets(calls).find((c) => c.url.startsWith(EFFECTIVE_PATH));
-    expect(eff, '必须发一条生效面 GET').toBeDefined();
-    expect(eff?.url).toContain('fde=alice');
-    const html = w.html();
-    expect(html).toContain('card-effective');
-    expect(html.indexOf('card-effective')).toBeLessThan(html.indexOf('card-agentsMd'));
-  });
-});
-
-describe('F9 三态文案不塌', () => {
-  it('matches true/false/null ⇒ 三种不同结论，null 走「比对不了」而非「没跟上」', async () => {
-    // 三次挂载必须各自一套 pinia（否则 store.effectiveAgentsMd 会被后一次覆盖）。
-    const mountWith = async (matches: unknown, disk: Record<string, unknown>) => {
-      setActivePinia(createPinia());
-      stubDefault(dto(), undefined, { effective: effectiveDto({ matches, disk }) });
-      return mountView();
-    };
-    const okW = await mountWith(true, { state: 'ok', bytes: 10, mtime: null, text: 'D', sha256: 'x', truncated: false });
-    const okText = text(okW, 'effective-verdict');
-    const staleW = await mountWith(false, { state: 'ok', bytes: 9, mtime: null, text: 'D', sha256: 'y', truncated: false });
-    const staleText = text(staleW, 'effective-verdict');
-    const unW = await mountWith(null, { state: 'missing', bytes: null, mtime: null, text: null, sha256: null, truncated: false });
-    const unText = text(unW, 'effective-verdict');
-
-    expect(new Set([okText, staleText, unText]).size).toBe(3);
-    expect(unText).toContain('比对不了');
-    expect(unText).not.toContain('没跟上');
-    expect(staleText).toContain('没跟上');
-  });
-});
-
-describe('F10 全文来自生效面', () => {
-  it('展开后 disk-text / expected-text = 桩给的两份（不是示例名预览口径）', async () => {
-    stubDefault(dto(), undefined, { effective: effectiveDto() });
-    const w = await mountView();
-    await click(w, 'toggle-disk-text');
-    await click(w, 'toggle-expected-text');
-    await flushPromises();
-    expect(text(w, 'disk-text')).toContain('DISK-FULL-TEXT');
-    expect(text(w, 'expected-text')).toContain('EXPECTED-FULL-TEXT');
-  });
-});
-
 describe('F11 内置标题全文给出来', () => {
   it('点 toggle-title-default ⇒ title-default-text 出现且等于 defaultText', async () => {
     stubDefault(dto());
@@ -756,21 +698,5 @@ describe('F13 只读卡仍然没有 4 条全文', () => {
     for (const snippet of RUNNER_TEXTS) {
       expect(html, `页面不该出现只读全文片段：${snippet}`).not.toContain(snippet);
     }
-  });
-});
-
-describe('F14 生效面不得把配置行说成覆写', () => {
-  it('生效面 source=db 但三格全空 ⇒ effective-db-note 不说「DB 覆写」，同一页编辑卡仍「跟随内置」', async () => {
-    // 生效面读到配置行（source:'db'）但三个值都是空；盘上与该有那份一致。
-    stubDefault(dto(), undefined, {
-      effective: effectiveDto({ source: 'db', db: { addendumBytes: 0, overrideBytes: 0 }, matches: true }),
-    });
-    const w = await mountView();
-    const note = text(w, 'effective-db-note');
-    // 「覆写」当状态词不许出现在生效面来源那一句（新键说的是「输入取自配置行」，不是「DB 覆写」）。
-    expect(note).not.toContain('DB 覆写');
-    expect(note).toContain('输入取自配置行');
-    // 两句话必须能同时成立：编辑卡那一行（判据 text===''）仍说「跟随内置」，与生效面不矛盾。
-    expect(text(w, 'source-agentsMd')).toContain('跟随内置');
   });
 });

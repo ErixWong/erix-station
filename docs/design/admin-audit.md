@@ -156,7 +156,7 @@ one entry per action:
 | `format=csv` (new) | export the current filtered result (cap `AUDIT_EXPORT_MAX = 10000` rows; over the cap it is **truncated and signaled in the response header `X-Audit-Truncated: 1`**, not silent). The export itself writes one `admin.audit_exported` (`details = {filter, rows, truncated}`) |
 
 `GET /api/admin/audit/actions` (new): returns **all** actions in the registry `[{action, labelKey, severity, fields}]`,
-for the frontend to build the dropdown and column rendering. **Read-only, zero audit** (sent on every mount, same convention as `prompts/effective-agents-md`).
+for the frontend to build the dropdown and column rendering. **Read-only, zero audit** (sent on every mount, same convention as `GET /api/admin/prompts`).
 
 ### 4.2 Frontend `AdminAuditView.vue`
 

@@ -110,7 +110,7 @@ node portal/integration/isolation-negative.mjs --strict
 `test:integration:wp6`、`test:integration:version`、`test:integration:seat`、
 `test:integration:llm-usage`、`test:integration:user-usage`、`test:integration:locale`、
 `test:integration:login-case`、`test:integration:admin-ui`、`test:integration:db`、
-`test:integration:prompts`、`test:integration:prompts-ui`。哪几条要数据库、哪几条要整套栈：
+`test:integration:prompts`。哪几条要数据库、哪几条要整套栈：
 见 [`docs/ops/ci-release.md`](docs/ops/ci-release.md) 与 [`docs/testing.md`](docs/testing.md)。
 
 **compose 有三个没有默认值的必填变量** —— `deploy/docker-compose.yml` 里写的是 `${VAR:?}`，
