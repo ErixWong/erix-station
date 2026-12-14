@@ -261,6 +261,9 @@ export const AGENTS_MD_TEMPLATE_BODY = [
     '',
     `- 一个应用 = \`~/projects/<project>\`（本容器用户 ${FDE_CONTAINER_USER}）——目录即应用，无注册`,
     '- 一个 run 直接在应用目录 `~/projects/<project>` 工作，交付物留在应用目录内',
+    // 决策者 2026-12-14：范围约束住这里（平台约定的单一真相），不抄进 runner 的 SYSTEM_PROMPT ——
+    // 同 #258：规则抄第二份就是第二个会过期的真相。runner 只负责说「你在哪个目录」（`lib/run-context.js`）。
+    '- `~/projects/` 下别的目录是别的应用：**除非用户在本次任务里明确要求，否则不要去读其他 folder**；确实需要参考时说清要读哪一处、为什么，也不要留下改动',
     '- **端口一律从 `~/.erix/ports.json` 取**，不要自己挑；dev server 绑 `0.0.0.0`',
     // 端口呈现优化·防止层第 1 条（观测 MVP 同期的规范层）：同一项目新旧两个 dev server 各占一口
     // 是真机实证过的迷局（用户面对两个长得一样的预览地址分不清哪个是活的）。平台只观测展示不代删，
@@ -372,6 +375,9 @@ export const AGENTS_MD_TEMPLATE_BODY_EN = [
   "",
   `- One application = \`~/projects/<project>\` (container user ${FDE_CONTAINER_USER}) — the directory is the application, no registry`,
   "- A run works directly in the application directory `~/projects/<project>`; deliverables stay inside it",
+  // Same ruling (2026-12-14): the scope rule lives here (single truth for platform conventions), never
+  // duplicated into the runner SYSTEM_PROMPT — the runner only states which directory this run is in.
+  "- Other dirs in `~/projects/` are other apps: **unless the user asks, don't read other folders**; to peek, say which path and why, leave no changes",
   "- **Always take ports from `~/.erix/ports.json`** — never pick your own; bind the dev server to `0.0.0.0`",
   "- **Check the old process before reusing a port**: if a manifest number is held by an earlier dev server of yours (an old instance in the same directory/repo), stop it first and **restart on the same number**; don't take a new one — two ports on one project and the user can't tell which preview URL is live (the port panel shows both listeners; zombies only add confusion)",
   "- Preview domains are **issued as a whole block** when the seat opens (10 by default, each with its real `url`): **the `~/.erix/ports.json` manifest is the only truth** — never guess a port, never ask for more; if it runs out, reuse entries",

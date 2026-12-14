@@ -48,6 +48,7 @@ import { createShellTools } from './lib/shell-tools.js';
 // 故能被 portal 侧测试跨目录 import 同一份口径）。#690：只读面与快照是两件事，快照删了、这里留。
 import { isReviewOnly, filterReviewExecutors, filterReviewSchemas } from './lib/review-tools.js';
 import { replyLocaleSection } from './lib/reply-locale.js'; // issue #1031：账号语言偏好 ⇒ 强制回复语言（纯函数，见该文件）
+import { renderRunContextSection } from './lib/run-context.js'; // 决策者 2026-12-14：把「本次 run 在哪个 folder」写进 system
 import { createNotesTools } from './lib/notes-tools.js';
 import { createFoldNoteSink } from './lib/fold-notes.js';
 import { engineDiagnosticNotice, summarizerFailureNotice, maxRoundsCapNotice } from './lib/engine-notices.js';
@@ -140,6 +141,7 @@ const SYSTEM_PROMPT = `你是运行在 FDE 工作台容器中的编码 agent，�
 4. 若任务只是问答或解释、不产生交付物，直接回答即可，无需写文件。
 5. 交付前尽量用 shell 工具运行验证命令（构建/测试/lint），跑通再交付；命令在容器内执行，不要改动项目目录之外的状态。
 6. 始终使用用户消息所用的语言进行回复与会话摘要；用户消息是英文就用英文，中文就用中文。
+7. 需要当前时间或日期（写文档/提交/报告里的日期、算 cron、对账日志时间戳）时，用 shell 跑 \`date\` 现查（ISO 格式用 \`date -Is\`）：注入的上下文里**没有任何时间量**，凭记忆推出来的日期一定是错的；时区以 \`date\` 的输出为准（别假定是 UTC+8）。
 
 过程播报（用户看不见你的内部动作，只看得见你写的字）：
 1. 收到任务后**先回一句**再动手：要开工就用一两句说清你理解到的目标与第一步要查什么；要先谈方案（见上）就把问题列出来。这句话之后的工具调用不会有人知道你在干什么——只有正文会显示给用户。
@@ -761,6 +763,17 @@ async function startRun(msg) {
         + ` notes=${agentsMd.notes.length}${noteSummary}`,
     });
   }
+
+  // 决策者 2026-12-14 口头指令：把「本次 run 在哪个 folder 工作」写进 system。
+  // 为什么需要：`SYSTEM_PROMPT` 里只有**形状**（`~/projects/<project>` 这个占位符逐字进提示词、
+  // 从不替换）⇒ 模型不知道自己的真实目录名，只能靠 `pwd` / `ls ~/projects` 去探，那一步正是
+  // 「一开新目录就跑到别的目录里去读」的来源（口径与四条纪律见 `lib/run-context.js` 头注）。
+  // ⚠ 这里**只讲路径**，不写「不翻别的 folder」那条规则：它住在平台约定里（materializer 的
+  // 目录约定节，单一真相）—— 同一句抄两份就是两份会漂的真相（#258）。
+  // 不需要 try/catch：该函数是全函数（入参脏 ⇒ 返回 `''`，system 逐字节等于没这一段）。
+  // ⚠ 别在这里写「cwd 在一个会话内固定」：会话 cwd 可以被 postMessage 改绑（sessions.js #627）⇒
+  // 改绑那一次 prompt 前缀会重算（一次性代价，之后又稳定）。
+  const runContextSection = renderRunContextSection({ cwd, home: process.env.HOME || '/home/erix' });
 
   // issue #595 §6：能力市场的两面注入。**一次采集、两处消费**：
   //   L3 → `capabilitySection`（只列启用的，拼到提示词末尾）；
@@ -1457,8 +1470,10 @@ async function startRun(msg) {
         input: {
           // issue #451：AGENTS.md 链已由宿主注入（`agentsMdSection` 为空时**逐字节等于**原 SYSTEM_PROMPT）。
           // issue #595：末尾再拼一段「平台技能」（`capabilitySection` 为空时同上，逐字节不变）。
+          // 决策者 2026-12-14：`runContextSection` 紧跟 SYSTEM_PROMPT——它讲的是「你在哪个目录」，
+          // 排在其余按工位变化的内容之前；同目录下逐字节相同（cwd 改绑那一次会重算前缀，见上）。
           // 防漂移锁：runner/test/system-prompt.test.js 数本行的拼装形状（裸常量 = 注入整条死掉且不报错）。
-          system: SYSTEM_PROMPT + agentsMdSection + capabilitySection + localeSection,
+          system: SYSTEM_PROMPT + runContextSection + agentsMdSection + capabilitySection + localeSection,
           wrapup: false,
           ...buildEngineSeedOptions({ resume: transcriptPlan.resume === true, task }),
         },

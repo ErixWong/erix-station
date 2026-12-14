@@ -1114,3 +1114,23 @@ test('#1008-M2 英文正文的关键禁令与范围限定逐条在场（丢了�
   // 容器用户名必须是插值来的（手抄就会在常量改掉之后漂移）
   assert.ok(en.includes(`(container user ${M1008.FDE_CONTAINER_USER})`), '容器用户名必须走 FDE_CONTAINER_USER 插值');
 });
+
+// 决策者 2026-12-14：范围约束（「除非用户明确要求，否则不读其他 folder」）的**单一真相**住这里，
+// 不抄进 runner 的 SYSTEM_PROMPT（同 #258：规则抄第二份 = 第二个会过期的真相；runner 只讲「你在哪」）。
+// 按字面钉住，改文案就得改测试。
+test('目录约定节含「不读其他 folder」规则（中英各一条），且与 runner 侧位置段分工不重叠', () => {
+  const zh = M1008.AGENTS_MD_TEMPLATE_BODY;
+  const en = M1008.AGENTS_MD_TEMPLATE_BODY_EN;
+  assert.ok(
+    zh.includes('- `~/projects/` 下别的目录是别的应用：**除非用户在本次任务里明确要求，否则不要去读其他 folder**；确实需要参考时说清要读哪一处、为什么，也不要留下改动'),
+    '中文目录约定必须含这条规则（字面被改就要同步改这条判据）',
+  );
+  assert.ok(
+    en.includes("- Other dirs in `~/projects/` are other apps: **unless the user asks, don't read other folders**; to peek, say which path and why, leave no changes"),
+    '英文目录约定必须含同一条规则（与中文一一对应）',
+  );
+  // 位置段（runner 侧）不得再抄一遍规则：两份 = 两份会漂的真相。
+  const runnerSrc = fs.readFileSync(new URL('../../runner/lib/run-context.js', import.meta.url), 'utf8');
+  assert.ok(!/folder|别的项目/.test(runnerSrc.replace(/\/\/.*$/gm, '')),
+    'runner 的位置段（代码行）不得出现规则措辞——规则住平台约定');
+});

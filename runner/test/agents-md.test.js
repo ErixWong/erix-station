@@ -525,12 +525,12 @@ test('接线锁③：采集与渲染都在 startRun **函数体内**、且落在
   const range = startRunBodyRange(src);
   const collectAt = src.indexOf('collectAgentsMd(');
   const renderAt = src.indexOf('renderAgentsMdSection(');
-  const systemAt = src.indexOf('system: SYSTEM_PROMPT + agentsMdSection');
+  const systemAt = src.indexOf('system: SYSTEM_PROMPT + runContextSection + agentsMdSection');
   assert.notEqual(collectAt, -1, '必须仍有采集调用');
   assert.notEqual(renderAt, -1, '必须仍有渲染调用');
   inStartRunBody('collectAgentsMd(', collectAt, range);
   inStartRunBody('renderAgentsMdSection(', renderAt, range);
-  inStartRunBody('system: SYSTEM_PROMPT + agentsMdSection', systemAt, range);
+  inStartRunBody('system: SYSTEM_PROMPT + runContextSection + agentsMdSection', systemAt, range);
   // 语义锁（M3）：采集用的是本 run 的 cwd ⇒ 必须在解构 msg 之后
   const msgAt = src.indexOf('const { task, cwd } = msg;');
   assert.notEqual(msgAt, -1, 'startRun 必须仍从 msg 解构 `{ task, cwd }`：采集的 cwd 就来自这里');
