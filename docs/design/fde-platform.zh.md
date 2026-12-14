@@ -712,7 +712,10 @@ hostname := <fde> "-p-" <portLabel> "." <BASE_DOMAIN>   -- #57：<BASE_DOMAIN> �
 - 单价单位是 **USD / token**（不是每 1M）。管理台 UI 以「USD / 1M tokens」呈现，提交前换算为每 token（÷1e6）。
 - 自定义模型必须**显式**声明单价，写在 **`litellm_params.input_cost_per_token` / `litellm_params.output_cost_per_token`**。
 - ⚠️ **不要写在 `model_info`**：v1.103.2 在 `/model/new` 与 `/model/{id}/update` 上用 `without_server_derived_pricing()` 剥离 `model_info` 里的定价字段（`model_info` 是服务端派生/展示数据）；真正生效的是 `litellm_params`，`Deployment.__init__` 再把它镜像进 `model_info`。`GET /model/info` 的 `model_info.pricing_overrides` 列出该 deployment 显式覆盖的定价字段，可用来区分「显式定价」与「价目表自动命中」。
-- 清空定价：`PATCH /model/{id}/update` 的 `litellm_params` 带显式 `null`（`NULL_CLEARABLE_LITELLM_PARAMS` 会把该字段从 `litellm_params` 与 `model_info` 两处移除）；字段缺省则保持原值。
+- 清空定价：`PATCH /model/{id}/update` 的 `litellm_params` 带显式 `null`（`NULL_CLEARABLE_LITELLM_PARAMS` 会把该字段从 `litellm_params` 与 `model_info` 两处移除）；字段缺省则保持原值。管理台的「清空定价」勾选是**四个单价一起发 `null`**，不会留下半套定价。
+- **cache 单价是另外两个字段，而且必须配（#1174）**：`litellm_params.cache_read_input_token_cost`（cache read）与 `litellm_params.cache_creation_input_token_cost`（cache write / 缓存写入）。落点与 input/output 完全一样——**只写 `litellm_params`**，服务端镜像进 `model_info`、并出现在 `model_info.pricing_overrides`，显式 `null` 可清。两者同样接受 `0`，`0` 是真实配置值（不给 cache write 加价的模型就填 0）。
+  - ⚠️ **缺 cache 单价既不「免费」也不「未知」**：只要有**任一**显式定价在场（custom pricing），v1.103.2 就不再为该 deployment 查内置价目表，cache read/creation token 会按 **input 全价**计费——dev 网关用 cache read/creation token 实测过，这正是本 issue 要收掉的「用量静默算错钱」。对读侧的后果：**`model_info` 里看得见的 cache 值可能只是价目表的展示值，并不是实际计费值** ⇒ 门户必须逐字段报出处（`pricing_sources`：`override` / `cost_map` / `fallback_input` / `none`），不能把「有个数」当成「配好了」。
+  - 给管理员的常见倍率：cache write = input × **1.25**（Claude 5 分钟 TTL 与 OpenAI prompt caching）、= input × **2**（Claude 1 小时 TTL）、不给 cache write 加价的模型填 **0**；cache read 用该模型自己的缓存读取折扣（通常是 input 的一个小数比例）。
 - **`max_output_tokens` 与 `litellm_params.max_tokens` 绑死同值（#309 切片 1）**：门户把「单次响应输出预算上限」写在 `model_info.max_output_tokens`（`model_info` 自带的真字段），并同值写 `litellm_params.max_tokens`（真正生效的那一侧）；清空走同一对（`model_info` 显式 `null` + `litellm_params` 不带键）。写之前必过 **`≤ floor(context_window / 4)`** 硬上限（**产品约束**，决策者 #309 定稿：管理员能心算 + 给输入留窗口空间）。⚠ 不要把它写成「引擎安全必需」：引擎只在**预算非正**时抛 `invalid_budget`（`ctx=262144` 填 `200000` 预算仍为正、能跑），而带外配置根本不经过这道写侧校验 ⇒ 致命面由 runner 侧那道上游闸兜（切片 2b）。契约与理由见 [`../api/portal.md`](../api/portal.md) §4.9）。
   - **读侧是生效值的四级回退（#309 切片 1.5；形态口径 #316 收紧）**：`model_info.max_output_tokens ?? litellm_params.max_tokens ?? floor(正整数 context_window / 4) ?? null` —— 都没配就按窗口的 1/4 假定（窗口不可得才算不出；**数字串/整值浮点先归一成正整数，真小数算不可得**，与 runner 同一条 `positiveIntOrNull()`），于是**缺元数据不再等于关压缩**：门户总会算出一个生效值并随心跳下行，引擎的压缩开关默认是开的。而这个回退值**恰好等于手填上限**（同为 `floor(ctx/4)`）⇒ 平台自己造不出被自己校验拒的值。不区分「配置值 vs 假定值」（决策者定稿），门户 DTO / 表单 / 心跳下行就一列 `max_output_tokens`；各层名字对照见 portal.md §4.9。（本切片只改门户写/读/心跳下行；runner 接线是切片 2，入口归一是 #316。）
 
@@ -747,9 +750,13 @@ runner 那道上游闸（#309 切片 2b）——**带外配置根本不经过门
 
 - 管理台 `GET /api/admin/llm/models`（及 providers 内嵌的 models）为每个模型带：
   - `pricing_configured: boolean` —— **input/output 两项都有**才为 `true`（LiteLLM 需要两项才能完整计价；只填一半仍视为未配置）。
-  - `pricing_source: 'override' | 'cost_map' | 'none'` —— 显式定价 / 命中 LiteLLM 内置价目表 / 无。
+  - `pricing_source: 'override' | 'cost_map' | 'none'` —— 显式定价 / 命中 LiteLLM 内置价目表 / 无（#164 的粗三态，逐字保留）。
   - `input_cost_per_token`、`output_cost_per_token` —— 生效值（每 token）。
-- 前端 LLM tab 对 `pricing_configured=false` 的模型显式展示「未设定价」徽标（不静默展示 0），新增/编辑表单也给出「留空 → 该模型用量金额将记 0」的提示。编辑表单只回填**显式**定价，不回填价目表自动命中的值（避免把当日价目表冻结成覆盖值）。
+  - `cache_read_input_token_cost`、`cache_creation_input_token_cost`（#1174）—— 两个 cache 价的生效值（每 token）。**生效值 ≠ 已配置**：custom pricing 在场时没设的 cache 字段会解析成 input 价。
+  - `pricing_sources`（#1174）—— 四键出处对象，每个单价一项，取值 `override` | `cost_map` | `fallback_input` | `none`；`fallback_input` 的意思是「这里真会按 input 价收钱，而没人配过」。
+  - `cache_pricing_configured: boolean`（#1174）—— **两个** cache 价都是 `override` 或 `cost_map` 才为 `true`；`fallback_input` **不算**。
+  - `available: boolean`（#1174）—— **可用 = 启用 且 四价齐全**（`!blocked && pricing_configured && cache_pricing_configured`）。四价不全时模型仍可当草稿保存（cache-only 也算这一类）但**不可绑定**：门户的 `validateSlotModel()` 在管理员开户与 FDE 自助改配两条入口都回 `400 validation_failed` + `details.field=<槽位>`，槽位下拉不再列出它，模型列表打徽标。**存量**绑定照旧可跑（不能因为记账缺口掐掉正在干的 FDE），只告警；下次保存或改绑才会被拒。
+- 前端 LLM tab 对 `pricing_configured=false` 的模型显式展示「未设定价」徽标，对 `cache_pricing_configured=false` 的展示「定价不全」徽标（都不静默展示 0），新增/编辑表单四个单价都按 USD/1M 输入并提示「四价齐全该模型才可用」。编辑表单**只在该字段自己的 `pricing_sources` 项是 `override` 时**才回填该字段 —— 回填价目表值或兜底值等于把当日价目表冻结成覆盖值。
 - 网关侧：未定价模型 `spend` 记 `0`（LiteLLM 会 WARNING 提示缺 `input_cost_per_token/output_cost_per_token`）；若开启 `block_requests_for_models_without_pricing`，未定价模型的请求会被**直接拒绝**而非记 0。
 
 **spend 与 `max_budget` / 429**

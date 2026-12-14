@@ -2761,7 +2761,8 @@ path parameter, so whatever the client puts there does not count):
 | `context_window` | number \| null | **two write-side checks** (#318 lower bound + #325 shape normalisation, next paragraph): key absent = no change, `null` = no window configured, any other value must **be a positive integer and ≥ 65536**. The landing point is `model_info.context_window`, mirrored in sync into `model_info.metadata.context_window` (the portal read side reads both places, they must stay same-source) |
 | `max_tokens` | number | legacy data-plane parameter → `litellm_params.max_tokens`; accepts only a positive integer or `null` (`null` = delete the key) |
 | `max_output_tokens` | number \| null | **the output budget ceiling of a single response** (#309 slice 1, next paragraph). Authoritative slot `model_info.max_output_tokens`, and **the same value auto-follows** into `litellm_params.max_tokens`; **passing `null` cannot currently clear it**: the portal sends the request as a clear (`model_info.max_output_tokens: null` + `litellm_params` without `max_tokens`), but real LiteLLM v1.103.2 treats JSON `null` as **ignore** semantics ([measured]: HTTP 200 while the stored value did not move by one character, issue **#314**; reason: an explicit `null` only takes effect for the gateway's `CLEARABLE_LITELLM_PARAMS` allowlist fields, and `max_tokens` is not in it) ⇒ the portal side can only **set a value**; clearing has to go through the gateway. **The way out is #314's "reset to 1/4 of the current window"** (a button in the admin console edit dialog that fills the value as `floor(window / 4)`, filling only, never submitting), not "clear". Hard ceiling `≤ floor(context_window/4)` ⇒ over the ceiling `400 validation_failed`. **The read side returns the effective value**: when it was never filled in by hand it is computed as `floor(context_window/4)` (slice 1.5, below; for the `context_window` shape rules see the two `context_window` rows above and the "level 3" bullet, #316/#325) |
-| `input_cost_per_token` / `output_cost_per_token` | number \| null | explicit pricing (§8.31); the admin console takes input/output in **USD/1M** and reads the raw value back |
+| `input_cost_per_token` / `output_cost_per_token` | number \| null | explicit pricing ([`../design/fde-platform.md`](../design/fde-platform.md) §11.5); the admin console takes input/output in **USD/1M** and reads the raw value back |
+| `cache_read_input_token_cost` / `cache_creation_input_token_cost` | number \| null | **explicit cache rates (#1174)**, same three-state rule as the row above: key absent = unchanged, explicit `null` = cleared, a finite non-negative number = written into **`litellm_params` only** (never `model_info`). The console takes them in **USD/1M** too and `0` is a valid rate (models without a cache-write surcharge). A missing cache rate is **not neutral**: with custom pricing in effect LiteLLM v1.103.2 bills cache read/creation tokens at the **full input rate**, so a model without all four rates reads back `available=false` and cannot be bound ([`../design/fde-platform.md`](../design/fde-platform.md) §11.5)
 
 **`context_window` write-side validation: hard lower bound 65536 (#318) + shape normalisation (#325)**
 
@@ -2776,7 +2777,7 @@ Both are done in one place, `validateContextWindow()` in `portal/src/llm.js`, wi
   Why: otherwise "window 1000 + ceiling 500" would first report "ceiling 250, given 500", the admin would go change the budget, and the real cause (a misconfigured window) would stay hidden.
   In PATCH these two also run **before any gateway request** (not even the one catalog read is sent) ⇒ when the window is misconfigured there are **zero gateway requests and zero partial writes** (the same shape as `model_name_conflict`).
 - **Both `reason` wordings are written for admins to read** (they carry the arithmetic and the way out): `too_small` → "the context window may not be below 65536 (given …). Below this value the platform cannot compute a positive compression budget (`window − output ceiling − max(2000, 10%×window)`), compression would silently switch itself off";
-  `not_positive_integer` → "the context window must be a positive integer (given …)". The front end **neither translates it nor judges it itself**, `error.message` is surfaced verbatim (§8.31).
+  `not_positive_integer` → "the context window must be a positive integer (given …)". The front end **neither translates it nor judges it itself**, `error.message` is surfaced verbatim ([`../design/fde-platform.md`](../design/fde-platform.md) §11.5).
 - **No key / `null` sets no lower bound** (#318 body item 3): "no window configured" is a separate pre-existing rule (when setting a budget it reports `max_output_tokens / context_window_missing`);
   and **a left-empty create form sends an explicit `null`** (the "create and edit are asymmetric" bullet below) ⇒ rejecting `null` would block "creating a model with no window configured" (typically: the embedding slot) dead inside the portal.
 - **The lower bound governs only the value submitted this time**: small windows that already exist or were configured out-of-band (example: `context_window: 8000`) can still have just their budget changed or just their name changed, and the portal will not reject them because of the new lower bound.
@@ -2978,10 +2979,28 @@ it **does not pre-query** (a credential that does not exist gets upstream's erro
 changes the model catalog along with it (the comment and the cache invalidation at `llm.js:438-443` exist for exactly that reason). A repeated second delete **is not idempotent on our side**: we do not backstop "already deleted",
 the N-th attempt simply waits for upstream's answer (therefore the claim "deleting something nonexistent ⇒ `204`" **does not hold on our side** and must not be written into the front end).
 
-**The keys of the model object (verbatim, `toModel`, `llm.js:233-263`), seventeen of them**: `id`, `provider_id`, `model_id`, `model_name`, `name`, `type`,
-`tool_calling`, `context_window`, `max_tokens`, `max_output_tokens`, `enabled`, `input_cost_per_token`, `output_cost_per_token`,
-`pricing_configured`, `pricing_source`, `litellm_params`, `model_info`. This section **only fixes where the shape comes from**, it does not rewrite semantics: the two names (the `model_name` call name
-vs the `name` display name) are in the #296 passage above, the write-side checks of `context_window` / `max_output_tokens` in the two sections above, and the price-list rules in §8.31.
+**The keys of the model object (verbatim, `toModel`, `llm.js:308-342`), twenty-two of them**: `id`, `provider_id`, `model_id`, `model_name`, `name`, `type`,
+`tool_calling`, `context_window`, `max_tokens`, `max_output_tokens`, `enabled`, `available`, `input_cost_per_token`, `output_cost_per_token`,
+`cache_read_input_token_cost`, `cache_creation_input_token_cost`, `pricing_configured`, `cache_pricing_configured`, `pricing_source`, `pricing_sources`,
+`litellm_params`, `model_info`. This section **only fixes where the shape comes from**, it does not rewrite semantics: the two names (the `model_name` call name
+vs the `name` display name) are in the #296 passage above, the write-side checks of `context_window` / `max_output_tokens` in the two sections above, and the pricing rules
+(including the cache rates and the availability gate) in [`../design/fde-platform.md`](../design/fde-platform.md) §11.5.
+
+**The pricing fields and the availability gate (#1174)**. The four rates are **effective values** per token (`null` when nothing resolves); a `0` is a real configured value.
+`pricing_sources` is a four-key object (`input_cost_per_token` / `output_cost_per_token` / `cache_read_input_token_cost` / `cache_creation_input_token_cost`) naming where each
+effective value actually comes from:
+
+| Value | Meaning |
+|---|---|
+| `override` | written explicitly into `litellm_params` (or listed by the server in `model_info.pricing_overrides`) |
+| `cost_map` | no custom pricing in effect, and the built-in LiteLLM cost map holds that field (the `model_info` value) |
+| `fallback_input` | **LiteLLM actually bills this at the effective input rate**: custom pricing is in effect (any explicit rate) while that cache field was never set, or the cost-map row has no cache row. The number displayed is what gets charged, but nobody configured it |
+| `none` | not even the input rate is available |
+
+- `pricing_configured` keeps its #164 meaning (input **and** output both available); `pricing_source` keeps the coarse three-state (`override` / `cost_map` / `none`).
+- `cache_pricing_configured` is `true` only when **both** cache rates are `override` or `cost_map` — `fallback_input` does **not** count, because "billed at the input rate" is silently wrong money, not configured money.
+- `available = !model_info.blocked && pricing_configured && cache_pricing_configured` — **all four rates or the model is unusable**. A model with incomplete pricing can still be created and saved (a draft; cache-only counts as one too), but `validateSlotModel()` rejects it for every slot with `400 validation_failed` + `details.field=<slot>` (`llm.js:1909-1912`, reached by both the admin onboarding path and the FDE self-service change), the admin console drops it from the slot dropdowns and badges it, while **existing** bindings keep running and only warn (the next save / re-bind is what gets rejected).
+- ⚠ **The prefill rule the front end depends on**: a field is prefilled in the edit dialog **only when its own `pricing_sources[field]` is `override`** — prefilling a `cost_map` or `fallback_input` value would freeze today's cost map into an explicit override.
 ⚠ **`model_id` is a duplicate alias of `id`** (the very same `modelId(model)` product), not another field; `litellm_params` / `model_info` are likewise
 **masked pass-throughs of the upstream dictionaries** (the front end must not read them as our contract, apart from what this site explicitly uses such as `model_info.blocked` / `context_window` / `max_output_tokens`).
 ⚠ **`type` is a derived value** (`modelType`, `llm.js:119-129`): first look at whether upstream's `model_info.type` / `model_type` / `metadata.type` / `metadata.model_type`

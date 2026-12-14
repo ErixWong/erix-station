@@ -2761,7 +2761,8 @@ judge/工具拦截产生的待审批项（规格 §9.1 `approvals` / `tool_calls
 | `context_window` | number \| null | **写侧两条校验**（#318 下限 + #325 形态归一，下一段）：不带键 = 不改、`null` = 没配窗口、其它值必须**是正整数且 ≥ 65536**。落点是 `model_info.context_window`，并同步镜像 `model_info.metadata.context_window`（门户读侧两处都读，必须同源） |
 | `max_tokens` | number | legacy 数据面参数 → `litellm_params.max_tokens`；只接受正整数或 `null`（`null` = 删键） |
 | `max_output_tokens` | number \| null | **单次响应的输出预算上限**（#309 切片 1，下一段）。权威位 `model_info.max_output_tokens`，并**同值自动跟随**写 `litellm_params.max_tokens`；**传 `null` 当前清不掉**：门户会按「清空」发请求（`model_info.max_output_tokens: null` + `litellm_params` 不带 `max_tokens`），但真 LiteLLM v1.103.2 对 JSON `null` 是**忽略**语义（实测 200 而值一字未动，issue **#314**；原因：显式 `null` 只对网关那个 `CLEARABLE_LITELLM_PARAMS` 白名单字段生效，`max_tokens` 不在里面）⇒ 门户侧只能**设值**，要清空得走网关。**出路是 #314 的「按当前窗口 1/4 重设」**（管理台编辑弹窗里的一个按钮，把值填成 `floor(窗口/4)`，只填值不提交），而不是「清空」。硬上限 `≤ floor(context_window/4)` ⇒ 超限 `400 validation_failed`。**读侧读到的是生效值**：没手填过时它是 `floor(context_window/4)` 算出来的（切片 1.5，见下；`context_window` 的形态口径见上面 `context_window` 那两行与「第 3 级」那一条，#316/#325） |
-| `input_cost_per_token` / `output_cost_per_token` | number \| null | 显式定价（§8.31）；管理台按 **USD/1M** 输入输出、原值回读 |
+| `input_cost_per_token` / `output_cost_per_token` | number \| null | 显式定价（[`../design/fde-platform.md`](../design/fde-platform.md) §11.5）；管理台按 **USD/1M** 输入输出、原值回读 |
+| `cache_read_input_token_cost` / `cache_creation_input_token_cost` | number \| null | **显式 cache 单价（#1174）**，三态口径与上一行完全相同：不带键 = 不改、显式 `null` = 清空、有限非负数 = **只写进 `litellm_params`**（绝不写 `model_info`）。管理台同样按 **USD/1M** 输入，`0` 是合法单价（没有 cache write 加价的模型就填 0）。缺 cache 单价**不是中性的**：custom pricing 生效时 LiteLLM v1.103.2 会把 cache read/creation token 按 **input 全价**计费 ⇒ 四价不全的模型读回是 `available=false`，不可绑定（[`../design/fde-platform.md`](../design/fde-platform.md) §11.5）
 
 **`context_window` 的写侧校验：硬下限 65536（#318）+ 形态归一（#325）**
 
@@ -2776,7 +2777,7 @@ judge/工具拦截产生的待审批项（规格 §9.1 `approvals` / `tool_calls
   为什么：否则「窗口 1000 + 上限 500」会先报「上限 250、传入 500」，管理员去改预算，而真正的病因（窗口配错了）被藏起来。
   PATCH 里这两条还排在**任何网关请求之前**（连读目录那一次都不发）⇒ 窗口配错时**网关零请求、零部分写入**（与 `model_name_conflict` 同一个形状）。
 - **两种 `reason` 的文案都是写给管理员看的**（带算式与出路）：`too_small` → 「上下文窗口不能低于 65536（传入 …）。低于此值平台算不出正的压缩预算（`窗口 − 输出上限 − max(2000, 10%×窗口)`），压缩会静默关闭」；
-  `not_positive_integer` → 「上下文窗口必须是正整数（传入 …）」。前端**不翻译也不自己判**，`error.message` 原样透出（§8.31）。
+  `not_positive_integer` → 「上下文窗口必须是正整数（传入 …）」。前端**不翻译也不自己判**，`error.message` 原样透出（[`../design/fde-platform.md`](../design/fde-platform.md) §11.5）。
 - **不带键 / `null` 不设下限**（#318 正文第 3 条）：「没配窗口」是另一条既有口径（配预算时报 `max_output_tokens / context_window_missing`）；
   而**新建表单留空发的是显式 `null`**（下面「新建与编辑不对称」那一条）⇒ 拒 `null` 会把「建一个没配窗口的模型」（典型：embedding 位）在门户里堵死。
 - **下限只管本次提交的值**：存量/带外配出来的小窗口（例：`context_window: 8000`）仍可以只改预算、只改名字，门户不会因为新下限而拒。
@@ -2978,10 +2979,27 @@ SELECT fde_id FROM fde_llm_bindings
 会连带改变模型目录（`llm.js:438-443` 的注释与缓存失效就是为此）。重复删第二次**不是本站幂等**：本站不兜「已删」，
 第 N 次的结果完全等上游回答（因此「删不存在的 ⇒ `204`」这说法**本站侧不成立**，不得写进前端）。
 
-**模型对象的键（逐字，`toModel`，`llm.js:233-263`）十七键**：`id`、`provider_id`、`model_id`、`model_name`、`name`、`type`、
-`tool_calling`、`context_window`、`max_tokens`、`max_output_tokens`、`enabled`、`input_cost_per_token`、`output_cost_per_token`、
-`pricing_configured`、`pricing_source`、`litellm_params`、`model_info`。本节**只订形状来源**，不重写语义：两个名字（`model_name` 调用名
-vs `name` 显示名）见上方 #296 那一段，`context_window` / `max_output_tokens` 的写侧校验见上面两节，价目口径见 §8.31。
+**模型对象的键（逐字，`toModel`，`llm.js:308-342`）二十二键**：`id`、`provider_id`、`model_id`、`model_name`、`name`、`type`、
+`tool_calling`、`context_window`、`max_tokens`、`max_output_tokens`、`enabled`、`available`、`input_cost_per_token`、`output_cost_per_token`、
+`cache_read_input_token_cost`、`cache_creation_input_token_cost`、`pricing_configured`、`cache_pricing_configured`、`pricing_source`、`pricing_sources`、
+`litellm_params`、`model_info`。本节**只订形状来源**，不重写语义：两个名字（`model_name` 调用名
+vs `name` 显示名）见上方 #296 那一段，`context_window` / `max_output_tokens` 的写侧校验见上面两节，定价口径（含 cache 单价与可用性闸）见 [`../design/fde-platform.md`](../design/fde-platform.md) §11.5。
+
+**定价字段与可用性闸（#1174）**。四个单价都是**每 token 的生效值**（什么都推不出时为 `null`）；`0` 是真实配置值。
+`pricing_sources` 是四键对象（`input_cost_per_token` / `output_cost_per_token` / `cache_read_input_token_cost` / `cache_creation_input_token_cost`），
+逐字段说明那个生效值**究竟从哪来**：
+
+| 取值 | 含义 |
+|---|---|
+| `override` | 显式写在 `litellm_params`（或被服务端的 `model_info.pricing_overrides` 列出来） |
+| `cost_map` | 没有 custom pricing 生效，且 LiteLLM 内置价目表里有这一项（`model_info` 里的那个值） |
+| `fallback_input` | **LiteLLM 实际按 input 生效价计费**：custom pricing 已生效（任一显式价）而该 cache 字段从没设过，或价目表命中的那一行没有 cache 值。界面显示的就是真会被收的数，但没人配过它 |
+| `none` | 连 input 也不可得 |
+
+- `pricing_configured` 保持 #164 的语义（input **且** output 都可得）；`pricing_source` 保持粗三态（`override` / `cost_map` / `none`）。
+- `cache_pricing_configured` 仅当**两个** cache 价都是 `override` 或 `cost_map` 才为 `true` —— `fallback_input` **不算**，因为「按 input 全价计费」是静默算错钱，不是已配置。
+- `available = !model_info.blocked && pricing_configured && cache_pricing_configured` —— **四价齐全才可用**。定价不全的模型仍可创建、保存（草稿态；cache-only 也算这一类），但 `validateSlotModel()` 对每个槽位都拒：`400 validation_failed` + `details.field=<槽位>`（`llm.js:1909-1912`，管理员开户与 FDE 自助改配两条入口都经过它），管理台把它从槽位下拉里去掉并打徽标；而**存量**绑定照旧可跑，只告警（下次保存配置/改绑才会被拒）。
+- ⚠ **前端依赖的回填口径**：编辑弹窗里某字段**只有在它自己的 `pricing_sources[field]` 是 `override` 时**才回填 —— 回填 `cost_map` 或 `fallback_input` 的值等于把当日价目表冻结成显式覆盖值。
 ⚠ **`model_id` 是 `id` 的重复别名**（同一个 `modelId(model)` 产物），不是另一个字段；`litellm_params` / `model_info` 同样是
 **上游字典的脱敏透传**（前端不得当本站契约读，除本站明确用的 `model_info.blocked` / `context_window` / `max_output_tokens` 等）。
 ⚠ **`type` 是推导值**（`modelType`，`llm.js:119-129`）：先看上游 `model_info.type` / `model_type` / `metadata.type` / `metadata.model_type`
