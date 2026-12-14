@@ -1443,7 +1443,7 @@ export const zhCN = {
       deviated: '已偏离内置模板：现在发出去的是你写的这份正文主体。',
       followsTemplate: '跟随内置模板：没有覆写，发出去的就是代码里那一份。',
       renderBudget: '注入正文：渲染 {effective} / 上限 {limit}（内置正文渲染出来是 {template}）',
-      renderBudgetNote: '这个数是按固定示例工位名 example 渲染的预览值（零时间戳 ⇒ 可对比）；保存时的渲染闸按最长合法工位名算 ⇒ 真名字更长时，注入正文可能比这里显示的略大。',
+      renderBudgetNote: '这个数用固定示例工位名 example 渲染、按引擎同一个估算器估出（零时间戳 ⇒ 可对比）；真正的注入正文 token 闸只算 override 或内置模板（中 / 英取大的最坏情况），追加段与标识行都不进 prompt ⇒ 不进闸（#1153）。',
       viewEffective: '查看当前生效全文',
       hideEffective: '收起生效全文',
       copy: '复制',

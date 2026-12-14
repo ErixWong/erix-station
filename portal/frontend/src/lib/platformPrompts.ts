@@ -88,8 +88,12 @@ export interface AgentsMdBlock {
   /** 按固定示例工位名渲染的整份 `~/AGENTS.md`（零时间戳 ⇒ 可对比）。没给 ⇒ `''`。 */
   effectiveText: string;
   maxBytes: number | null;
-  /** 注入侧对**整份**文件的字节上限（= `runner/lib/agents-md.js` 的常量）。 */
-  renderedLimitBytes: number | null;
+  /** 当前注入正文（`override || 内置模板`）的 **token** 数（引擎同一个估算器算出，#1153）。 */
+  bodyTokens: number | null;
+  /** 内置模板的**最坏情况 token 数**（中 / 英取大）。 */
+  templateTokens: number | null;
+  /** 写侧对注入正文的 **token** 上限（= `AGENTS_MD_INJECT_MAX_TOKENS`，16384）。 */
+  renderedLimitTokens: number | null;
 }
 
 /** 标题提示词那一块：多一个内置默认全文（它是 portal 侧的真相，可以显示）。 */
@@ -200,7 +204,9 @@ function normalizeAgentsMd(raw: unknown): AgentsMdBlock {
     effectiveBytes: safeIntOrNull(src.effectiveBytes),
     effectiveText: textOf(src.effectiveText),
     maxBytes: safeIntOrNull(src.maxBytes),
-    renderedLimitBytes: safeIntOrNull(src.renderedLimitBytes),
+    bodyTokens: safeIntOrNull(src.bodyTokens),
+    templateTokens: safeIntOrNull(src.templateTokens),
+    renderedLimitTokens: safeIntOrNull(src.renderedLimitTokens),
   };
 }
 
@@ -302,6 +308,52 @@ export function shortUuid(value: string | null): string | null {
 
 /** 字节显示：单一真相在 `lib/uploadSettings.formatBytes`（不许抄第二份换算）。 */
 export { formatBytes } from './uploadSettings';
+
+/**
+ * Token 显示（#1153）：直接 `N tokens`，**不加千分位分隔符**（与字节的 `formatBytes` 不同口径）。
+ * `null` ⇒ `null`（让页面回落到 i18n 的「未知」文案）。
+ */
+export function formatTokens(n: number | null | undefined): string | null {
+  return typeof n === 'number' && Number.isFinite(n) ? `${Math.trunc(n)} tokens` : null;
+}
+
+// 页面上的**草稿 token 预览**用这个估算器（#1153）：与引擎 `erix-agent` 的 `estimateTokens`
+// 同一算法（CJK 1.5 tok/char、非 CJK 3.5 char/tok、×1.15、向上取整），但前端不引后端依赖。
+// 这只是「提前提示」（不是闸），真正的闸在后端用引擎那一份；两者算法一致⇒页面提示不会谎报。
+const CJK_RANGES: Array<[number, number]> = [
+  [0x3400, 0x4dbf], [0x4e00, 0x9fff], [0x20000, 0x2a6df], [0x2a700, 0x2b73f],
+  [0x2b740, 0x2b81f], [0x2b820, 0x2ceaf], [0x2ceb0, 0x2ebef], [0x30000, 0x3134f],
+];
+const CJK_FLOOR = Math.min(...CJK_RANGES.map((r) => r[0]));
+
+function isCjkCodePoint(cp: number): boolean {
+  for (const [start, end] of CJK_RANGES) {
+    if (cp >= start && cp <= end) return true;
+  }
+  return false;
+}
+
+/** 与引擎同口径的 token 估算（页面草稿预览专用；非权威，后端才是闸）。 */
+export function estimateTokens(text: string | null | undefined): number {
+  const value = typeof text === 'string' ? text : String(text ?? '');
+  let cjk = 0;
+  let other = 0;
+  for (let index = 0; index < value.length; index += 1) {
+    const codeUnit = value.charCodeAt(index);
+    if (codeUnit < CJK_FLOOR) { other += 1; continue; }
+    let codePoint = codeUnit;
+    if (codeUnit >= 0xd800 && codeUnit <= 0xdbff && index + 1 < value.length) {
+      const trail = value.charCodeAt(index + 1);
+      if (trail >= 0xdc00 && trail <= 0xdfff) {
+        codePoint = 0x10000 + ((codeUnit - 0xd800) * 0x400) + (trail - 0xdc00);
+        index += 1;
+      }
+    }
+    if (isCjkCodePoint(codePoint)) cjk += 1;
+    else other += 1;
+  }
+  return Math.ceil((cjk * 1.5 + other / 3.5) * 1.15);
+}
 
 /** 草稿是否偏离落库那份（「重新读取」要不要说「会丢弃未保存的草稿」）。 */
 export function draftDirtyOf(draft: string, stored: string): boolean {

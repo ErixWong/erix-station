@@ -34,12 +34,14 @@ import crypto from 'node:crypto';
 
 import { createPool } from '../src/db.js';
 import {
-  SAVE_SQL, updatePlatformPrompts, AGENTS_MD_INJECT_MAX_BYTES, ADDENDUM_MAX_BYTES,
+  SAVE_SQL, updatePlatformPrompts, AGENTS_MD_INJECT_MAX_TOKENS, ADDENDUM_MAX_BYTES,
   AUDIT_ACTION, AUDIT_TARGET,
 } from '../src/platform-prompts.js';
 import {
-  agentsMdGateRenderBudget, agentsMdRenderedBytes, agentsMdGateFdeName, AGENTS_MD_SECTION_SEPARATOR,
+  agentsMdGateRenderTokens, agentsMdTemplateWorstTokens,
 } from '../src/materializer.js';
+// 写侧 token 闸用引擎同一个估算器（#1153）：真库集成里拿它对账 SQL 回传的 rendered_tokens。
+import { estimateTokens } from 'erix-agent';
 
 const DATABASE_URL = process.env.TEST_DATABASE_URL;
 if (!DATABASE_URL) {
@@ -216,11 +218,12 @@ async function releaseQuietly(client) {
   } catch { /* 池已经关了 */ }
 }
 
-/** `SAVE_SQL` 的参数：`$4/$5/$6` 必须是**最坏情况**那份预算（评审 F2）。 */
+/** `SAVE_SQL` 的参数（7 个）：token 闸的 token 数由 JS 算好当 `$4` 传入，`$5` 是 token 上限（#1153）。 */
 function gateParams(column, text) {
-  const b = agentsMdGateRenderBudget();
-  return [column, text, ACTOR, b.templateBytes, b.addendumOverheadBytes, b.identityTailBytes,
-    AGENTS_MD_INJECT_MAX_BYTES, AUDIT_ACTION, AUDIT_TARGET];
+  // 261214-30（评审 MAJOR①）：闸值只由本次写入值算 —— 写 override ⇒ tokens(新文本)；写别的列 ⇒ 0（正文不变）。
+  const toks = column === 'agents_md_override' ? agentsMdGateRenderTokens(text) : 0;
+  return [column, text, ACTOR, toks,
+    AGENTS_MD_INJECT_MAX_TOKENS, AUDIT_ACTION, AUDIT_TARGET];
 }
 
 /** 自己拿一条连接跑一次保存（并发用例要的就是"两条各自一条连接"）。 */
@@ -327,55 +330,50 @@ test('P0-db：TEST_DATABASE_URL 连得上、能看见自己的 backend 与 pg_st
   });
 
 // ---------------------------------------------------------------------------
-// 1) SQL 侧那段渲染算术在真库里逐组对账（判据 `P6b` 的 SQL 那半边）+ 超限一格不写
+// 1) SQL 回传的 rendered_tokens ≡ JS 传入的注入正文 token 数；超限那档 SQL 闸自己拦（真库）
 // ---------------------------------------------------------------------------
 
-test('P6b-db：gate 那段算术在真 PG 上与 agentsMdRenderedBytes 逐组同数；超限那档 written=0、审计 0 行、一格没写',
+test('P6b-db：SQL 回传的 rendered_tokens ≡ JS 传入的注入正文 token 数；超限那档 written=0、审计 0、一格没写',
   async () => {
     await freshSchema();
-    const budget = agentsMdGateRenderBudget();
-    // 先钉送参那份标识行确实是最坏情况那份（否则这一腿是在拿预览口径验闸）。
-    assert.equal(budget.identityTailBytes,
-      bytes(AGENTS_MD_SECTION_SEPARATOR) + bytes(`（FDE 标识：${agentsMdGateFdeName()}）`) + 1,
-      '$6 必须等于「分隔 + 最长合法工位名的标识行 + 末尾换行」');
-
+    const worst = agentsMdTemplateWorstTokens();
+    assert.equal(agentsMdGateRenderTokens(''), worst, 'override 空 ⇒ 闸值 = 模板最坏情况 token 数');
+    // #1153：token 算不了在 SQL 里 ⇒ 不再比「SQL 字节算术 ≡ JS 字节」。SQL 只把 JS 传来的 token 数
+    // （$4）与上限（$5）比较。这里逐组钉：SQL 回传的 rendered_tokens 必须逐字等于 JS 传进去的那个数。
     const cases = [
-      ['', ''],
-      ['短', ''],
-      ['x'.repeat(8000), ''],
-      ['', '# 覆写'],
-      ['', 'O'.repeat(1000)],
-      ['追加', '覆写'],
-      ['\n\n', '\n'],
-      ['中文与 emoji 🚀 的字节数不是字符数', ''],
-      ['x'.repeat(ADDENDUM_MAX_BYTES), ''],
+      { override: '', addendum: '', fits: true },
+      { override: '短正文覆写', addendum: '', fits: true },
+      { override: 'x'.repeat(20000), addendum: '', fits: true },
+      { override: '中文与 emoji 🚀 混排的 token 数', addendum: '', fits: true },
+      { override: 'y'.repeat(70000), addendum: '', fits: false },
     ];
-    let fits = 0;            // 写成功的那几档（下面逐组数出来的，不在末尾再算一遍）
-    for (const [addendum, override] of cases) {
-      // 先把库里那一格摆成这一组的样子，再跑一次「写入同样的值」的保存 ⇒ 期望值就是这一组本身。
+    let fits = 0;
+    for (const c of cases) {
       await pool.query(
         `UPDATE ${SCHEMA}.platform_prompts SET agents_md_addendum = $1, agents_md_override = $2`,
-        [addendum, override]);
-      const column = override === '' ? 'agents_md_addendum' : 'agents_md_override';
-      const text = override === '' ? addendum : override;
-      const got = await saveOnce(column, text);
-      const expect = agentsMdRenderedBytes(budget, { addendum, override });
-      const label = `addendum=${bytes(addendum)}B override=${bytes(override)}B`;
-      assert.equal(Number(got.rendered_bytes), expect, `${label}：PG 算出来的必须与 JS 同数`);
-      if (expect <= AGENTS_MD_INJECT_MAX_BYTES) {
+        [c.addendum, c.override]);
+      const toks = agentsMdGateRenderTokens(c.override);
+      if (c.override === '') assert.equal(toks, worst, '空覆写 ⇒ 闸值 = 模板最坏情况');
+      else assert.equal(toks, estimateTokens(c.override), '覆写 ⇒ 闸值 = 这段文本的 token 数');
+      const got = (await pool.query(SAVE_SQL, [
+        'agents_md_override', c.override, ACTOR, toks, AGENTS_MD_INJECT_MAX_TOKENS, AUDIT_ACTION, AUDIT_TARGET,
+      ])).rows[0];
+      const label = `override=${c.override.length}c`;
+      assert.equal(Number(got.rendered_tokens), toks,
+        `${label}：SQL 回传的 rendered_tokens 必须 ≡ JS 传入的 token 数`);
+      if (c.fits) {
         fits += 1;
+        assert.ok(toks <= AGENTS_MD_INJECT_MAX_TOKENS, `${label}：线内前提`);
         assert.equal(Number(got.written), 1, `${label}：线内必须写`);
-        assert.equal(Number(got.audit_rows), 1, `${label}：写了就必须有恰好一条审计`);
+        assert.equal(Number(got.audit_rows), 1, `${label}：写了就必须恰好一条审计`);
       } else {
-        // ★ 超限这一档：靠 SQL 闸自己拦（这里没有 JS 预闸，也没有回滚兜着）。
+        assert.ok(toks > AGENTS_MD_INJECT_MAX_TOKENS, `${label}：超限前提`);
         assert.equal(Number(got.written), 0, `${label}：超限 ⇒ 喂给 INSERT 的 SELECT 出 0 行`);
-        assert.equal(Number(got.audit_rows), 0, `${label}：超限 ⇒ 审计也是 0 行（同生共死）`);
+        assert.equal(Number(got.audit_rows), 0, `${label}：超限 ⇒ 审计也 0 行（同生共死）`);
         const row = await readRow();
-        assert.equal(row.agents_md_addendum, addendum, `${label}：一格没写（追加段仍是原值）`);
-        assert.equal(row.agents_md_override, override, `${label}：一格没写（覆写仍是原值）`);
+        assert.equal(row.agents_md_override, c.override, `${label}：一格没写（覆写仍是原值）`);
       }
     }
-    // 整段跑完：审计条数 = 写成功的那几档条数（超限的一档都不该在里面）。
     assert.equal((await auditRows()).length, fits, '审计只由写成功的那些笔产生');
   });
 
@@ -391,7 +389,7 @@ test('P8-db：走 updatePlatformPrompts 保存一次 ⇒ 设置一行更新、au
       const saved = await updatePlatformPrompts({
         pool: client, field: 'addendum', text: '收工前跑 npm test。', actorId: ACTOR,
       });
-      assert.ok(saved.renderedBytes > 0, '渲染后的字节数出自 SQL（不是 JS 猜的）');
+      assert.ok(saved.renderedTokens > 0, '本次注入正文的 token 数出自 SQL 回传（不是 JS 猜的）');
       assert.equal(saved.prompts.addendum.text, '收工前跑 npm test。', '响应出自 RETURNING（库里那份）');
       assert.equal(saved.materializeEnqueued, FDE_IDS.length, '两台启用中的工位 ⇒ 真库里也入队两条');
       const row = await readRow();

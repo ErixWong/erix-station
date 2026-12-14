@@ -18,6 +18,8 @@ import { useI18n } from 'vue-i18n';
 import { useAdminStore } from '../stores/admin';
 import {
   formatBytes,
+  formatTokens,
+  estimateTokens,
   shortUuid,
   utf8ByteLength,
   draftDirtyOf,
@@ -189,17 +191,29 @@ function materializeText(field: EditablePromptField): string | null {
   }
 }
 
-/** 越界的**提前提示**（不是拦截）：草稿字节数超过该格上限。上限没给就什么都不说。 */
+/** 越界的**提前提示**（不是拦截）：agentsMd 按草稿 token 数对上限，其余按字节。上限没给就什么都不说。 */
 function overLimitText(field: EditablePromptField): string | null {
+  const draft = drafts.value[field] ?? '';
+  if (field === 'agentsMd') {
+    const maxTokens = prompts.value?.agentsMd.renderedLimitTokens ?? null;
+    if (maxTokens === null) return null;
+    const tokens = estimateTokens(draft);
+    return tokens > maxTokens
+      ? t('admin.prompts.overLimit', { bytes: formatTokens(tokens) ?? String(tokens), max: formatTokens(maxTokens) ?? String(maxTokens) })
+      : null;
+  }
   const card = cards.value.find((item) => item.field === field);
   const max = card?.maxBytes ?? null;
   if (max === null) return null;
-  const draft = drafts.value[field] ?? '';
   const bytes = utf8ByteLength(draft);
   return bytes > max ? t('admin.prompts.overLimit', { bytes, max }) : null;
 }
 
 function draftBytesText(field: EditablePromptField): string {
+  if (field === 'agentsMd') {
+    const tokens = estimateTokens(drafts.value[field] ?? '');
+    return t('admin.prompts.draftBytes', { bytes: formatTokens(tokens) ?? String(tokens) });
+  }
   return t('admin.prompts.draftBytes', { bytes: utf8ByteLength(drafts.value[field] ?? '') });
 }
 
@@ -304,10 +318,18 @@ onMounted(async () => {
         <span v-if="!card.isDefault" class="ml-1 text-black/40">{{ t('admin.prompts.sourceDbNote') }}</span>
       </p>
       <p :data-test="`bytes-${card.field}`" class="text-xs text-black/60">
-        {{ t('admin.prompts.bytesOf', {
-          bytes: formatBytes(card.bytes) ?? card.bytes,
-          max: formatBytes(card.maxBytes) ?? t('admin.prompts.unknown'),
-        }) }}
+        <template v-if="card.field === 'agentsMd' && prompts">
+          {{ t('admin.prompts.bytesOf', {
+            bytes: formatTokens(prompts.agentsMd.bodyTokens) ?? t('admin.prompts.unknown'),
+            max: formatTokens(prompts.agentsMd.renderedLimitTokens) ?? t('admin.prompts.unknown'),
+          }) }}
+        </template>
+        <template v-else>
+          {{ t('admin.prompts.bytesOf', {
+            bytes: formatBytes(card.bytes) ?? card.bytes,
+            max: formatBytes(card.maxBytes) ?? t('admin.prompts.unknown'),
+          }) }}
+        </template>
       </p>
       <p :data-test="`timing-${card.field}`" class="text-xs text-emerald-800">{{ t(card.timingKey) }}</p>
 
@@ -353,14 +375,14 @@ onMounted(async () => {
         </p>
         <p data-test="agents-md-render-budget" class="text-xs text-black/50">
           {{ t('admin.prompts.renderBudget', {
-            effective: formatBytes(prompts.agentsMd.effectiveBytes) ?? '?',
-            limit: formatBytes(prompts.agentsMd.renderedLimitBytes) ?? '?',
-            template: formatBytes(prompts.agentsMd.templateBytes) ?? '?',
+            effective: formatTokens(prompts.agentsMd.bodyTokens) ?? '?',
+            limit: formatTokens(prompts.agentsMd.renderedLimitTokens) ?? '?',
+            template: formatTokens(prompts.agentsMd.templateTokens) ?? '?',
           }) }}
         </p>
-        <!-- 这一行是预算口径的免责声明：DTO 里那个数用示例名 `example` 渲染（为了可对比、零动态量），
-             而写侧的渲染闸按**最长合法工位名**算（契约 §4.19-3 评审 F2）⇒ 不写清就会让人以为
-             「页面没顶到上限就存得进去」。 -->
+        <!-- 这一行是 token 口径的免责声明：DTO 里那几个数是按引擎估算器算的预览值（示例名渲染 ⇒ 可对比），
+             而真正的写侧 token 闸只算注入正文（`override || 内置模板` 的最坏情况，中 / 英取大）；
+             追加段与标识行都不进 prompt ⇒ 不进闸（#1153）。不写清就会让人以为页面没顶到上限就存得进去。 -->
         <p data-test="agents-md-render-budget-note" class="text-xs text-black/40">
           {{ t('admin.prompts.renderBudgetNote') }}
         </p>

@@ -4090,7 +4090,7 @@ a broken configuration surface must not take materialisation and renaming down w
                    // the body alone — no identity line, no addendum.
                    "body": "# FDE 工位约定\n…", "defaultBody": "# FDE 工位约定\n…",
                    "templateBytes": 9021, "effectiveBytes": 9021, "effectiveText": "# FDE 工位约定\n…",   // the built-in template's first line, program-sent at portal/src/materializer.js:256; the en variant "# FDE Seat Conventions" is at :367
-                   "maxBytes": 16384, "renderedLimitBytes": 16384 },
+                   "maxBytes": 16384, "bodyTokens": 4180, "templateTokens": 4180, "renderedLimitTokens": 16384 },
   "titlePrompt": { "text": "", "isDefault": true, "defaultText": "<the built-in TITLE_SYSTEM_PROMPT>",
                    "maxBytes": 2000, "bytes": 0 },
   "readonly":    [ { "key": "runnerSystemPrompt" }, { "key": "childSystemPrompt" },
@@ -4120,22 +4120,21 @@ one template edit changes it (the built-in template's truth lives in `materializ
 | `agentsMd.templateBytes` / `effectiveBytes` | both are **the byte size of the whole file rendered with the fixed example workstation name `example`**: in the default state the two numbers are identical, after an override / addendum the difference is the net change. ⚠ This is the **preview** wording; **the write-side gate does not use that name**, see §4.19-3 |
 | `agentsMd.effectiveText` | that same "full text in effect now", rendered with the fixed example name `example` ⇒ **zero timestamps, zero run ids** (the page must be able to diff the text and tests must be able to assert it; this text goes into the system slot of the model request, and dynamic values would invalidate the whole prompt cache)|
 | `*.maxBytes` | that cell's **write-side** ceiling (8192 / 16384 / 2000). There is no CHECK in the DB, this is the gate |
-| `agentsMd.renderedLimitBytes` | the injection side's ceiling on the **whole** `~/AGENTS.md` (= `AGENTS_MD_MAX_FILE_BYTES` in `runner/lib/agents-md.js`, the cross-package reconciliation is pinned by criterion `P9`, no hand copying) |
+| `agentsMd.bodyTokens` | **the token count of the body actually injected right now** (`override || built-in template`), estimated with the **engine's own** `estimateTokens` from `erix-agent` (CJK 1.5 tok/char, non-CJK 3.5 char/tok, ×1.15, ceil). The console shows this number against `renderedLimitTokens` (#1153) |
+| `agentsMd.templateTokens` | the **worst-case** token count of the built-in template (the larger of the zh / en bodies, zh ≈ 4180 > en ≈ 3019) — what the write-side gate charges when `override` is empty (single source of truth: `agentsMdTemplateWorstTokens()` in `portal/src/materializer.js`) |
+| `agentsMd.renderedLimitTokens` | the write-side ceiling on the **injected body** in **tokens** = `16384`. ⚠ **No longer equal** to `AGENTS_MD_MAX_FILE_BYTES` in `runner/lib/agents-md.js` (that one is the **byte** ceiling on the on-disk project `AGENTS.md`, unchanged here) — the two 16384 are a numeric coincidence with different units; criterion `P9` now checks they guard **separate planes**, no cross-package equality |
 | `titlePrompt.defaultText` | the full built-in `TITLE_SYSTEM_PROMPT` (when `""`, this is what is actually sent out)|
 | `readonly[]` | those 4 entries whose **online override is not opened in the first phase**, **only `key` is given**: the portal image does not contain `runner/` (`portal/Dockerfile` only does `COPY portal/ portal/`), so they are unreadable at runtime ⇒ showing the full text would be a lie. The human-facing wording lives in the frontend i18n (zh + en)|
 | `updatedAt` / `updatedBy` | the time and the operator of the last save; "never saved" (= `updated_by IS NULL`, i.e. **there is no writer**, not "there is no such row") ⇒ both fields are `null` together; see the note above and criterion `P14` |
 
-⚠ **Those two byte numbers above are no promise that "it will fit"** (review F2, criterion `P13`):
-`templateBytes` / `effectiveBytes` / `effectiveText` are all rendered with the **fixed example workstation name**
-`example` (7 characters), while **the write-side gate computes that identity line's budget from the longest legal workstation name**
-(the `FDE_NAME_MAX_LEN` derived from `FDE_NAME_RE`, computed rather than copying the number; the reason and
-the byte-level consequences are in §4.19-3). ⇒ with the very same text the page can perfectly well show "still several hundred bytes below
-`renderLimitBytes`" while the save still gets a `400`
-(`details.rendered_bytes` above `details.render_limit_bytes`).
-**so the frontend must not use those two preview numbers to pre-judge "disable save at the ceiling"**: take the `details`
-returned by `PUT` as the authority (that is the worst-case copy), and explain this 400 to people as
-the normal consequence of "there is a long name among the workstation names", not as one line of
-"the page number had not reached it though".
+⚠ **The write-side limit is counted in TOKENS, not bytes** (261214-26 / #1153): `renderedLimitTokens = 16384`,
+counted with the engine's own estimator (`estimateTokens` from `erix-agent`) on the **injected body** =
+`override || built-in template` (the built-in template is taken as the **larger** of the zh / en copies — the
+worst case, since each seat's template language follows its owner). The addendum and the identity line do **not**
+enter the injected prompt and are **not** counted by this gate.
+`templateBytes` / `effectiveBytes` / `effectiveText` remain a byte preview rendered with the fixed example
+workstation name `example` — they are for display only and are **not** the gate. Take the `details` returned by
+`PUT` (`rendered_tokens` / `render_limit_tokens`) as the authority.
 | `reason` | `null` (the DB is in effect) / `no_row` (not configured) / `read_failed` (the table is missing or the DB threw) / `read_timeout` (the query went out but nothing came back within `PLATFORM_PROMPTS_READ_TIMEOUT_MS`). The three fallbacks are **pairwise distinguishable**: calling "the DB is stuck" "the console has not been configured yet" sends the on-call person off to configure a value while the real fault is in the connection |
 
 #### 4.19-2 `PUT /api/admin/prompts/{addendum,agents-md,title-prompt}`
@@ -4152,7 +4151,7 @@ Content-Type: application/json
 | `200` | **the full GET DTO** (from `RETURNING` ⇒ what comes back is the stored copy, the input is not echoed) + `materializeEnqueued: <count>` | the save succeeded |
 | `400` | `validation_failed` + `details={field:'text', max_bytes}` | `text` is not a string / the key is absent / `null` / out of bounds ⇒ **nothing is persisted** |
 | `400` | `validation_failed` + `details={field:'body'}` | the request body is not a JSON object (`"just a string"`, `42`, `[]`)|
-| `400` | `validation_failed` + `details={field:'text', max_bytes, rendered_bytes, render_limit_bytes}` | **rendering over the limit**: after the write, the whole `~/AGENTS.md` > `render_limit_bytes` ⇒ **not one write statement is issued** |
+| `400` | `validation_failed` + `details={field:'text', max_bytes, rendered_tokens, render_limit_tokens}` | **injected body over the token limit**: `override || template` > `render_limit_tokens` (16384 tokens) ⇒ **not one write statement is issued** |
 | `403` | `forbidden` | not an administrator |
 | `405` | `method_not_allowed` | any method other than `PUT` |
 | `429` | `rate_limited` + a `Retry-After` header (`retryable:true`) | **saving too often** (#664): rate limited per "operator + endpoint", past the threshold ⇒ **not one write statement is issued** |
@@ -4195,14 +4194,15 @@ what it was before this ticket ⇒ materialisation is idempotent, the sha does n
 assertions plus this ticket's `P1`; **the number starting with `M` is not written here** —— in this repository it is already
 taken by `materializer.test.js:750`, see the note at the end of this section).
 
-**The rendering gate is mandatory, not a nicety**: the injection side (`runner/lib/agents-md.js`) has a 16 KiB ceiling on the whole file,
-past it it **silently truncates** and keeps only the marker. Without this gate an administrator who finishes writing an 8 KiB addendum would see "saved successfully" while nothing happens,
-until one day they find the convention cut in half. The gate sits in **two places** (not redundancy):
+**The token gate is mandatory, not a nicety**: the injected body goes into every run's system prompt; past the
+ceiling it would blow the model's context budget. (261214-26: the limit is now 16384 **tokens**, not 16 KiB bytes,
+and the unit is the injected body only — the addendum / identity line are no longer injected at all.)
+The gate sits in **two places** (not redundancy):
 
 | Place | What it stops | Shape |
 |---|---|---|
-| the JS pre-gate (before the **write**)| the ordinary over-the-limit | reads that row now to get the current value of the opposite column ⇒ computes the rendered byte size ⇒ past it, a straight 400, **not one write statement is issued** (criterion `P6`)|
-| the SQL gate (inside the same statement)| the concurrency window (after the pre-gate read, somebody changed the opposite column)| `INSERT … SELECT … WHERE rendered_bytes <= $7` ⇒ past the limit the INSERT is fed 0 rows, **no cell written, zero audit rows**, the JS side reports the same 400 from `written = 0` |
+| the JS pre-gate (before the **write**)| the ordinary over-the-limit | computes `estimateTokens` of the **value being written** (only writing `agents_md_override` changes the injected body; writing the other fields ⇒ gate value 0, no DB read ⇒ **no TOCTOU**) ⇒ past the limit a straight 400, **not one write statement is issued** (criterion `P6`)|
+| the SQL gate (inside the same statement)| defence in depth | `INSERT … SELECT … WHERE rendered_tokens <= $5` (the token count is carried in as a parameter — SQL cannot count tokens) ⇒ past the limit the INSERT is fed 0 rows, **no cell written, zero audit rows**, the JS side reports the same 400 from `written = 0` |
 
 the `details` the two gates report are byte-for-byte the same shape (constants are carried into SQL by JS as parameters, SQL copies no numbers; this wording goes back earliest to
 `$5/$6` in §4.15-4 —— after #698b that ticket's range judgement has converged into one place in JS, but "one place for the constants, carried in as parameters" has not changed. And the claim "that arithmetic in SQL ≡ the real rendering" is **pinned in two parts, each covering half**, do not blur them:
@@ -4210,15 +4210,13 @@ the `details` the two gates report are byte-for-byte the same shape (constants a
 - on the **JS side**, "the budget formula ≡ the real bytes of `renderHomeAgentsMd`" is pinned by `P6b`
 (`portal/test/platform-prompts.test.js`), group by group. That criterion itself states in its comments: that arithmetic of
 (`octet_length` / `convert_to`) in SQL is **never** executed in the unit tests —— the fake pool never executes SQL.
-- on the **SQL side** that byte arithmetic is pinned by `P6b-db` (`portal/integration/platform-prompts-db.mjs`): it really runs
-  `SAVE_SQL` once against a real PostgreSQL, reconciling `gate.rendered_bytes` with the JS operators group by group, and it pins the over-limit tier's
-  `written = 0`, zero audit rows, no cell written.
+- on the **SQL side** `P6b-db` (`portal/integration/platform-prompts-db.mjs`) really runs `SAVE_SQL` once against a real
+  PostgreSQL: it pins the over-limit tier's `written = 0`, zero audit rows, no cell written, and the token parameter's
+  pass-through.
 the **SQL side's "shape"** (resident, inside `npm test`) is pinned by `P6c` (`portal/test/platform-prompts.test.js`):
-  it executes no SQL, it only makes **fragment-level** assertions on the text of `SAVE_SQL` —— `rendered_bytes` must explicitly contain **both per-column byte terms**
-  (the `octet_length(…)` of `agents_md_addendum` and of `agents_md_override` each) plus the same constant budget
-  (`$4`/`$5`/`$6`), and no hard-coded byte constant may appear in the SQL; the failure message names each item (which column is missing / which constant).
-  a resident reverse self-proof: both degenerate forms, "count one column only" and "count no column at all", are fed into the same check function, each judged red and naming the column it lacks.
-  **what it stops is degenerate forms, not values**: right shape but wrong arithmetic (say a column counted in characters rather than bytes) still turns only `P6b-db` red.
+  it makes **fragment-level** assertions on the text of `SAVE_SQL` —— no `octet_length` byte arithmetic may come back
+  into `gate`, the comparison must use the passed token parameter (`$4` vs `$5`), and the failure message names each item.
+  a resident reverse self-proof feeds degenerate forms back in and requires each to be judged red.
 
 ⚠ **Limitation (must be known)**: `P6b-db` is **not in `npm test`** —— `npm test` is a bare `node --test`, and
 the files under `portal/integration/` are named `*.mjs`, which does not match its test-file naming rule; CI has no PostgreSQL step either.
@@ -4228,23 +4226,17 @@ the consequence: arithmetic broken in that SQL-side expression (say `$5::bigint 
 `npm test` stays all green, only `P6b-db` would go red and it is not on this pipeline. (One sentence added after review R8: this class of
 "**degenerate forms**" is now stopped inside `npm test` by the resident `P6c`; the limitation above still holds for "right shape but wrong value".)
 
-⚠ **The identity line inside the gate is computed from the worst case, not from the example name** — review F2: the identity line is `(FDE identity: <fdeName>)`, emitted exactly like that for the en locale at portal/src/materializer.js:467, while the zh locale emits the full-width `（FDE 标识：<fdeName>）`; and at save time
-one does not know which workstations this file will be rendered for (all enabled ones must be re-materialised), so the budget takes **the longest legal workstation name**:
-its length comes from the single truth `FDE_NAME_RE` in `projects.js` (`FDE_NAME_MAX_LEN`, computed rather than copying `63`; that character set
-is ASCII only `[a-z0-9-]` ⇒ characters ≡ bytes). Gating 16 KiB with `example` (7 characters) would let in a batch of inputs that "today do not exceed,
-but the next long-named workstation exceeds as soon as it renders", and the consequence of that tier is exactly the **silent truncation** above —— the very reason
-the write-side gate exists; it must not leave a 56-byte hole in itself.
-**The two names each serve one purpose**: the write-side gate uses the longest legal name (`materializer.js#agentsMdGateRenderBudget`),
-while the DTO's `effectiveText` / `templateBytes` still use `example` (that is a preview for humans, it should be short and pleasant).
-Criterion: `P13` (build a group of inputs that the example name fits but the worst-case name does not ⇒ it must be a 400 with no cell written, and pin that the identity line's
-bytes sent in the SQL parameters are exactly the worst-case copy).
+⚠ **The identity line and the addendum are out of the gate** (261214-26): since 261214-21 the platform prompt is
+delivered through the claim ticket as a system-prompt injection, not as a `~/AGENTS.md` file, so neither the
+identity line nor the addendum section is injected any more ⇒ neither is counted by the token gate. The gate is
+`estimateTokens(override || template)` with the template taken as the **larger** of the zh / en copies.
 
 **The built-in default texts are bilingual (issue #1008, option A)** [measured]:
 
 - `AGENTS_MD_TEMPLATE_BODY`, `AGENTS_MD_ADDENDUM_HEADER` and `TITLE_SYSTEM_PROMPT` each have an English twin (`AGENTS_MD_TEMPLATE_BODY_EN` at `portal/src/materializer.js:366`, `AGENTS_MD_ADDENDUM_HEADER_EN` at `:456`, `TITLE_SYSTEM_PROMPT_EN` at `portal/src/title-llm.js:58`); the Chinese originals are **not moved by one byte**. The administrator's override / addendum is **copied byte for byte** — language takes no part in any processing of it (when `override !== ''` the locale is not even consulted).
 - **How the language is chosen**: the `~/AGENTS.md` copy follows the **workstation owner's** `users.locale` (looked up by `fde_name`, `portal/src/platform-prompts.js:360`); the conversation-title system prompt follows the **session owner's** `users.locale` (`title-llm.js#titleSystemPromptFor`, `portal/src/title-llm.js:71`). Every value passes through `normalizeUserLocale()`, and **`null` / a dirty value / no row / a failed read ⇒ `zh-CN`** (= the byte-for-byte behaviour before that ticket, which is why its existing criteria did not have to move). The admin console DTO and the HTTP response render the **built-in default text** by the **request language** (`resolveRequestLocale(req)`) — the two questions are different and stay separate.
-- **The write-side byte gate takes the worst case across the two languages**: at save time nobody knows which language this text will later render into, so `agentsMdGateRenderBudget()` (`portal/src/materializer.js:546`) takes `templateBytes` as the **larger** of the two template bodies (`:514`), the addendum section overhead `addendumOverheadBytes` the same way (`:521`), and the identity line the **longer** of the two (for one `fdeName`, max by bytes).
-- The English body's self-discipline: **the item count corresponds one-to-one with the Chinese and the byte count does not exceed it** — and it does **not** reach for raising `AGENTS_MD_INJECT_MAX_BYTES` to get past the write-side gate.
+- **The write-side token gate takes the worst case across the two languages**: at save time nobody knows which language a seat's template will render in, so the gate counts `estimateTokens` of the **larger** of the two built-in templates (`agentsMdTemplateWorstTokens()`, `portal/src/materializer.js`).
+- The English body's self-discipline: **the item count corresponds one-to-one with the Chinese** — and it does **not** reach for raising `AGENTS_MD_INJECT_MAX_TOKENS` to get past the write-side gate.
 
 #### 4.19-4 `materializeEnqueued` and the effective timing
 

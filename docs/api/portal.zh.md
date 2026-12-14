@@ -4085,7 +4085,7 @@ markdown 渲染器，`null` 会渲染成字面量 "null"）。`slug` 形状不�
   "addendum":    { "text": "", "isDefault": true, "maxBytes": 8192, "bytes": 0 },
   "agentsMd":    { "override": "", "isOverridden": false, "isDefault": true,
                    "templateBytes": 9021, "effectiveBytes": 9021, "effectiveText": "# FDE 工位约定\n…",
-                   "maxBytes": 16384, "renderedLimitBytes": 16384 },
+                   "maxBytes": 16384, "bodyTokens": 4180, "templateTokens": 4180, "renderedLimitTokens": 16384 },
   "titlePrompt": { "text": "", "isDefault": true, "defaultText": "<内置 TITLE_SYSTEM_PROMPT>",
                    "maxBytes": 2000, "bytes": 0 },
   "readonly":    [ { "key": "runnerSystemPrompt" }, { "key": "childSystemPrompt" },
@@ -4115,22 +4115,19 @@ markdown 渲染器，`null` 会渲染成字面量 "null"）。`slug` 形状不�
 | `agentsMd.templateBytes` / `effectiveBytes` | 都是**按固定示例工位名 `example` 渲染的整份文件字节数**：默认态下逐数相同，覆写/追加后的差值就是净变化。⚠ 这是**预览**口径；**写侧闸不是这个名**，见 §4.19-3 |
 | `agentsMd.effectiveText` | 同一份「现在生效的全文」，用固定示例名 `example` 渲染 ⇒ **零时间戳、零 run id**（页面要能对比文本、测试要能断言；这份文本会进模型请求的 system 位，动态量会让 prompt 缓存整条失效）|
 | `*.maxBytes` | 该格的**写侧**上限（8192 / 16384 / 2000）。DB 里没有 CHECK，这里才是闸 |
-| `agentsMd.renderedLimitBytes` | 注入侧对**整份** `~/AGENTS.md` 的上限（= `runner/lib/agents-md.js` 的 `AGENTS_MD_MAX_FILE_BYTES`，跨包对账由判据 `P9` 钉住，不许手抄）|
+| `agentsMd.bodyTokens` | **当前真正会被注入那段正文**（`override || 内置模板`）的 **token** 数，用 `erix-agent` 里**引擎自己那份** `estimateTokens` 估（中文 1.5 tok/字、非中文 3.5 字/tok、×1.15、向上取整）。管理台把这个数对着 `renderedLimitTokens` 显示（#1153） |
+| `agentsMd.templateTokens` | 内置模板的**最坏情况 token 数**（中 / 英取大，中 ≈ 4180 > 英 ≈ 3019）—— `override` 为空时写侧闸就按它计（唯一真相：`portal/src/materializer.js` 的 `agentsMdTemplateWorstTokens()`） |
+| `agentsMd.renderedLimitTokens` | 写侧对**注入正文**的 **token** 上限 = `16384`。⚠ **不再等于** `runner/lib/agents-md.js` 里的 `AGENTS_MD_MAX_FILE_BYTES`（那仍是盘上工程 `AGENTS.md` 的**字节**上限，本单不动）——两个 16384 只是数字巧合、量纲不同；判据 `P9` 现在检查它们各自守**不同的面**，不再做跨包等值 |
 | `titlePrompt.defaultText` | 内置 `TITLE_SYSTEM_PROMPT` 全文（`""` 时实际发出去的就是它）|
 | `readonly[]` | 第一期**不开放在线覆写**的那 4 条，**只给 `key`**：portal 镜像不含 `runner/`（`portal/Dockerfile` 只 `COPY portal/ portal/`），运行时读不到 ⇒ 显示全文就是撒谎。中文说明在前端 i18n（zh + en）|
 | `updatedAt` / `updatedBy` | 最后一次保存的时间与操作人；「从未保存过」（= `updated_by IS NULL`，即**没有写者**，而不是「没有那一行」）⇒ 两个字段一起 `null`；见上面那条注记与判据 `P14` |
 
-⚠ **上面那两个字节数不是「存得进去」的承诺**（评审 F2，判据 `P13`）：
-`templateBytes` / `effectiveBytes` / `effectiveText` 都按**固定示例工位名**
-`example`（7 字符）渲染，而**写侧闸按最长合法工位名**算那份标识行的预算
-（从 `FDE_NAME_RE` 导出的 `FDE_NAME_MAX_LEN`，现算不抄数字；理由与
-字节级后果见 §4.19-3）。⇒ 同一份文本，页面完全可以显示「离
-`renderLimitBytes` 还有几百字节」而保存仍然吃 `400`
-（`details.rendered_bytes` 超过 `details.render_limit_bytes`）。
-**所以前端不许拿这两个预览数自己预判「到上限就禁用保存」**：以 `PUT`
-返回的 `details` 为准（那才是最坏情况那一份），并把这条 400 当成
-「工位名里有长名」的正常结果解释给人看，而不是一句
-「页面数字没到啊」。
+⚠ **写侧上限按 token 算，不是字节**（261214-26 / #1153）：`renderedLimitTokens = 16384`，用引擎同一个估算器
+（`erix-agent` 的 `estimateTokens`）数**注入正文** = `override || 内置模板`（内置模板取中/英里**更大**的那份——
+每个工位的模板语言跟它的属主）。追加段与标识行**不进**注入正文，也不进这道闸。
+`templateBytes` / `effectiveBytes` / `effectiveText` 仍是按固定示例工位名 `example` 渲染的字节预览，**只供展示、
+不是闸**；以 `PUT` 返回的 `details`（`rendered_tokens` / `render_limit_tokens`）为准。
+
 | `reason` | `null`（DB 生效）/ `no_row`（未配置）/ `read_failed`（表缺失或 DB 抛错）/ `read_timeout`（查询发出去但 `PLATFORM_PROMPTS_READ_TIMEOUT_MS` 内没回）。三种回落**两两可区分**：把「DB 卡住」说成「管理台还没配过」会让值班去配一个值，而真故障在连接上 |
 
 #### 4.19-2 `PUT /api/admin/prompts/{addendum,agents-md,title-prompt}`
@@ -4147,7 +4144,7 @@ Content-Type: application/json
 | `200` | **完整 GET DTO**（出自 `RETURNING` ⇒ 回的是落库那份，不回显输入）+ `materializeEnqueued: <条数>` | 保存成功 |
 | `400` | `validation_failed` + `details={field:'text', max_bytes}` | `text` 不是字符串 / 键缺席 / `null` / 越界 ⇒ **不落库** |
 | `400` | `validation_failed` + `details={field:'body'}` | 请求体不是 JSON 对象（`"just a string"`、`42`、`[]`）|
-| `400` | `validation_failed` + `details={field:'text', max_bytes, rendered_bytes, render_limit_bytes}` | **渲染超限**：写下去之后整份 `~/AGENTS.md` > `render_limit_bytes` ⇒ **一条写语句都不发** |
+| `400` | `validation_failed` + `details={field:'text', max_bytes, rendered_tokens, render_limit_tokens}` | **注入正文超 token 上限**：`override || 模板` > `render_limit_tokens`（16384 tokens）⇒ **一条写语句都不发** |
 | `403` | `forbidden` | 非管理员 |
 | `405` | `method_not_allowed` | `PUT` 之外的方法 |
 | `429` | `rate_limited` + `Retry-After` 头（`retryable:true`） | **保存过于频繁**（#664）：按「操作者 + 端点」限流，超阈值 ⇒ **一条写语句都不发** |
@@ -4190,30 +4187,22 @@ Content-Type: application/json
 既有断言加上本单的 `P1` 承担；**这里不写 `M` 字头的那个号** —— 它在本仓已被
 `materializer.test.js:750` 占用，见本节末尾那条注记）。
 
-**渲染闸是必须的，不是锦上添花**：注入侧（`runner/lib/agents-md.js`）对整份文件有 16 KiB 上限，
-超了**静默截断**只留 marker。没有这道闸，管理员写完 8 KiB 追加段会看到「保存成功」而什么都不发生，
-直到某天发现约定被切了一半。闸在**两处**（不是冗余）：
+**token 闸是必须的，不是锦上添花**：注入正文会进每条 run 的 system prompt，超了会撑爆模型上下文预算。
+（261214-26：上限现在是 16384 **tokens** 不是 16 KiB 字节；单位是**注入正文**本身 —— 追加段 / 标识行已经不再注入。）
+闸在**两处**（不是冗余）：
 
 | 位置 | 拦什么 | 形态 |
 |---|---|---|
-| JS 预闸（写**之前**）| 常态超限 | 现读那一行拿到对面那一列的当前值 ⇒ 算出渲染后字节数 ⇒ 超了直接 400，**一条写语句都不发**（判据 `P6`）|
-| SQL 闸（同一条语句里）| 并发窗口（预闸读完之后别人改了对面那一列）| `INSERT … SELECT … WHERE rendered_bytes <= $7` ⇒ 超限就喂给 INSERT 0 行，**一格没写、审计零行**，JS 侧据 `written = 0` 报同一个 400 |
+| JS 预闸（写**之前**）| 常态超限 | 算**本次要写的值**的 `estimateTokens`（只有写 `agents_md_override` 会改变注入正文；写别的字段 ⇒ 闸值 0，不读库 ⇒ **没有 TOCTOU**）⇒ 超了直接 400，**一条写语句都不发**（判据 `P6`）|
+| SQL 闸（同一条语句里）| 纵深 | `INSERT … SELECT … WHERE rendered_tokens <= $5`（token 数由 JS 算好当参数送进去——SQL 算不了 token）⇒ 超限就喂给 INSERT 0 行，**一格没写、审计零行**，JS 侧据 `written = 0` 报同一个 400 |
 
-两条闸报出的 `details` 逐字同形（常量由 JS 当参数送进 SQL，SQL 里不抄数字；这条口径最早来自
-§4.15-4 的 `$5/$6`——#698b 后那一单的区间判定已收敛到 JS 一处，但「常量只有一处、由参数送进去」没变）。而「SQL 里那段算术 ≡ 真渲染」这件事**分两段钉，两段各管一半**，别混着夸：
+两条闸报出的 `details` 逐字同形（常量由 JS 当参数送进 SQL，SQL 里不抄数字）。
 
-- **JS 侧**「预算算式 ≡ `renderHomeAgentsMd` 的真实字节」由 `P6b`
-  （`portal/test/platform-prompts.test.js`）逐组钉住。那条判据自己在注释里写明：SQL 里 `gate`
-  那段算术（`octet_length` / `convert_to`）在单测里**没有**执行过 —— 假池从不执行 SQL。
-- **SQL 侧**那段字节算术由 `P6b-db`（`portal/integration/platform-prompts-db.mjs`）钉：它在真
-  PostgreSQL 上把 `SAVE_SQL` 真跑一遍，逐组对账 `gate.rendered_bytes` 与 JS 的算子，并钉超限那档
-  `written = 0`、审计零行、一格没写。
+- **SQL 侧**：`P6b-db`（`portal/integration/platform-prompts-db.mjs`）在真 PostgreSQL 上把 `SAVE_SQL` 跑一遍，
+  钉超限那档 `written = 0`、审计零行、一格没写，以及 token 参数的透传。
 - **SQL 侧的「形状」**（常驻，在 `npm test` 里）由 `P6c`（`portal/test/platform-prompts.test.js`）钉：
-  它不执行 SQL，只对 `SAVE_SQL` 的文本做**片段级**断言 —— `rendered_bytes` 必须显式含**两份列字节项**
-  （`agents_md_addendum` 与 `agents_md_override` 各自的 `octet_length(…)`）加同一份常量预算
-  （`$4`/`$5`/`$6`），且 SQL 里不许出现硬编码的字节常量；失败信息逐条点名（少了哪一列 / 哪一份常量）。
-  常驻反向自证：把「只算一列」与「一列都不算」两种退化式喂进同一个检查函数，各自判红并点名缺的那一列。
-  **它挡的是退化式，不是值**：写法对而算错（比如把某列按字符数而非字节数算）仍然只有 `P6b-db` 会红。
+  对 `SAVE_SQL` 的文本做片段级断言 —— `gate` 里不许再出现 `octet_length` 字节算术，比较必须走传入的 token 参数
+  （`$4` 对 `$5`），失败信息逐条点名；常驻反向自证把退化式喂回去，各自判红。
 
 ⚠ **限制（必须知道）**：`P6b-db` **不在 `npm test` 里** —— `npm test` 是裸 `node --test`，而
 `portal/integration/` 下的文件叫 `*.mjs`，不匹配它的测试文件名规则；CI 也没有 PostgreSQL 步骤。

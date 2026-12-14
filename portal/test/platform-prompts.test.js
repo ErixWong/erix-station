@@ -31,11 +31,17 @@ import {
   agentsMdRenderedBytes,
   agentsMdGateRenderBudget,
   agentsMdGateFdeName,
+  agentsMdGateRenderTokens,
+  agentsMdTemplateWorstTokens,
+  agentsMdBodyInjectTokens,
   AGENTS_MD_EXAMPLE_FDE_NAME,
   AGENTS_MD_ADDENDUM_HEADER,
   AGENTS_MD_ADDENDUM_HEADER_EN,
   AGENTS_MD_TEMPLATE_BODY,
+  AGENTS_MD_TEMPLATE_BODY_EN,
 } from '../src/materializer.js';
+// 写侧 token 闸用引擎同一个估算器（issue #1153，261214-26）；测试直接拿它对账闸算子。
+import { estimateTokens } from 'erix-agent';
 // `P13`：写侧闸的最坏情况标识行必须从 `FDE_NAME_RE` 这条单一真相导出（不是手抄的 63）。
 import { FDE_NAME_MAX_LEN, FDE_NAME_RE } from '../src/projects.js';
 // 判据 `P9` 的跨包对账：portal 的注入上限必须等于 runner 注入侧的那个常量。
@@ -43,7 +49,7 @@ import { FDE_NAME_MAX_LEN, FDE_NAME_RE } from '../src/projects.js';
 //   运行期引它 = portal 起不来（先例：`runner/test/system-prompt.test.js` import `portal/src/previewpool.js`）。
 import { AGENTS_MD_MAX_FILE_BYTES } from '../../runner/lib/agents-md.js';
 import {
-  ADDENDUM_MAX_BYTES, OVERRIDE_MAX_BYTES, TITLE_PROMPT_MAX_BYTES, AGENTS_MD_INJECT_MAX_BYTES,
+  ADDENDUM_MAX_BYTES, OVERRIDE_MAX_BYTES, TITLE_PROMPT_MAX_BYTES, AGENTS_MD_INJECT_MAX_TOKENS,
   AUDIT_ACTION, AUDIT_TARGET, DEFAULT_READ_TIMEOUT_MS, PROMPT_FIELDS,
   READONLY_PROMPT_KEYS, READ_TIMEOUT_ENV_VAR, SAVE_SQL,
   getPlatformPrompts, readTimeoutMs, resolveEffectiveAgentsMd, resolveEffectiveTitlePrompt,
@@ -143,27 +149,28 @@ class PromptsFakePool {
     // 形状闸：这四条是「保存 = 一条语句 + 并发下旧值是紧邻前值」的全部依靠，删一条就该红。
     if (!/\bFOR UPDATE\b/.test(s)) throw new Error('fake：snap 必须 `FOR UPDATE`（否则 previous_* 仍是隔条旧值）');
     if (!/ON CONFLICT \(id\) DO UPDATE/.test(s)) throw new Error('fake：写入必须是单条 upsert');
-    if (!/WHERE rendered_bytes <= \$7::bigint/.test(s)) {
-      throw new Error('fake：渲染闸必须挂在喂给 INSERT 的 WHERE 上（超限 ⇒ 一格不写，而不是写完再拒）');
+    if (!/WHERE gate\.rendered_tokens <= \$5::bigint/.test(s)) {
+      throw new Error('fake：token 闸必须挂在喂给 INSERT 的 WHERE 上（超限 ⇒ 一格不写，而不是写完再拒）');
     }
     if (!/INSERT INTO audit_log/.test(s)) throw new Error('fake：审计必须与 upsert 同一条语句');
-    if (params.length !== 9) throw new Error(`fake：保存语句应带 9 个参数，实际 ${params.length}`);
-    const [column, text, actorId, tplBytes, addOverhead, idTail, limit, action, target] = params;
+    if (params.length !== 7) throw new Error(`fake：保存语句应带 7 个参数，实际 ${params.length}`);
+    const [column, text, actorId, renderedTokens, limit, action, target] = params;
     if (!PROMPT_FIELDS_FOR_FAKE.includes(column)) throw new Error(`fake：未知列名 ${column}`);
     if (typeof text !== 'string') throw new Error('fake：text 是 NOT NULL 列，不能是 undefined/null/数字');
-    if (Number(tplBytes) <= 0 || Number(addOverhead) <= 0 || Number(idTail) <= 0) {
-      throw new Error('fake：渲染预算三个常量必须是正整数（从 materializer 现算，不许抄）');
+    if (!Number.isFinite(Number(renderedTokens)) || Number(renderedTokens) < 0) {
+      throw new Error('fake：注入正文 token 数必须是 JS 算好的非负数（不渲染的格传 0）');
+    }
+    if (!Number.isInteger(Number(limit)) || Number(limit) <= 0) {
+      throw new Error('fake：token 上限必须是正整数常量（从 JS 常量传，不许拄数字）');
     }
     // prev 快照（无行 ⇒ `COALESCE(...,'')`，与 SQL 里的 LEFT JOIN + COALESCE 同形）。
     // ★ 读 `this.row` 这一刻**就是** SQL 里 `snap` 取快照那一刻 ⇒ `P12` 的并发建模就是把这一刻接出去
     //   （`prevOverride`），剩下的算术逐字走同一段。
     const prev = prevOverride ?? this.snapshotForSave();
     const next = { ...prev, [column]: text };
-    // SQL 里 `gate` 那段算术的等价实现（`octet_length` ≡ UTF-8 字节数）。
-    const rendered = column === 'title_prompt' ? 0
-      : (next.agents_md_override !== '' ? bytes(next.agents_md_override) : Number(tplBytes))
-        + (next.agents_md_addendum !== '' ? Number(addOverhead) + bytes(next.agents_md_addendum) : 0)
-        + Number(idTail);
+    // SQL 里 `gate` 那段比较的等价实现：token 数由 JS 算好后传进来（$4），SQL 只与上限（$5）比较，
+    // 不在 SQL 里做字节算术。⇒ 假池直接拿传进来的 token 数与上限比（就是 SQL 看到的那一对）。
+    const rendered = Number(renderedTokens);
     const allowed = rendered <= Number(limit);
     if (allowed && this.failAudit) throw new Error('fake：audit_log 写入失败（注入）');
     if (this.failSaveWith) throw this.failSaveWith;   // 驱动层报错（relation/constraint 字样在原文里）
@@ -197,7 +204,7 @@ class PromptsFakePool {
     return {
       rows: [{
         written,
-        rendered_bytes: rendered,
+        rendered_tokens: rendered,
         audit_rows: allowed ? 1 : 0,
         prev_text: prev[column],
         ...upd,
@@ -682,109 +689,70 @@ test('P5 覆写设成 "" ⇒ 回到内置（逐字节等于 P1 的默认渲染�
   );
 });
 
-test('P6 渲染超限（8 KiB 追加段 + 内置模板 > 16 KiB）⇒ 400 且**不落库**（读回还是旧值）', async () => {
+test('P6 注入正文 token 超限 ⇒ 400 且**不落库**（JS 预闸一条写语句都不发）', async () => {
+  // 261214-30（评审 MAJOR①）：闸值只由**本次要写入的值**算（不预读库 ⇒ 没有 TOCTOU）。
+  // 注入正文 = `override || 内置模板` ⇒ 只有写覆写那一格会改变注入正文、才进这道闸。
+  // 英文 1 token ≈ 3.5 字符 ⇒ 70000 个 'y' ≈ 20000 tokens > 16384。
+  const OVER = 'y'.repeat(70000);
+  assert.ok(agentsMdGateRenderTokens(OVER) > AGENTS_MD_INJECT_MAX_TOKENS,
+    '前提：这份覆写正文的注入 token 数确实超上限');
   const pool = new PromptsFakePool({
-    row: { agents_md_addendum: '旧约定', agents_md_override: '', title_prompt: '', updated_at: null, updated_by: null },
+    row: { agents_md_addendum: '', agents_md_override: '', title_prompt: '', updated_at: null, updated_by: null },
   });
-  // 字段自身上限（8192）**装得下**这条文本 ⇒ 拦住它的只能是渲染闸。
-  // 闸按**最坏情况**算（评审 F2）⇒ 期望值也得拿同一份预算算，不然是拿预览在验闸。
-  const budget = agentsMdGateRenderBudget();
-  assert.equal(bytes(FULL_ADDENDUM), ADDENDUM_MAX_BYTES, '靶子正好 8192 字节，字段闸不拦');
-  assert.ok(
-    agentsMdRenderedBytes(budget, { addendum: FULL_ADDENDUM, override: '' }) > AGENTS_MD_INJECT_MAX_BYTES,
-    '前提：这条追加段与内置模板合起来确实超过注入上限',
-  );
-
   let err = null;
   try {
-    await updatePlatformPrompts({ pool, field: 'addendum', text: FULL_ADDENDUM, actorId: ACTOR });
+    await updatePlatformPrompts({ pool, field: 'agentsMd', text: OVER, actorId: ACTOR });
   } catch (caught) {
     err = caught;
   }
-  assert.ok(err, '必须当场 400，而不是"保存成功但注入侧静默截断"');
+  assert.ok(err, '必须当场 400，而不是"保存成功但注入正文超 token"');
   assert.equal(err.code, 'validation_failed', '不新增错误码');
   assert.equal(err.httpStatus, 400);
   assert.deepEqual(err.details, {
     field: 'text',
-    max_bytes: ADDENDUM_MAX_BYTES,
-    rendered_bytes: agentsMdRenderedBytes(budget, { addendum: FULL_ADDENDUM, override: '' }),
-    render_limit_bytes: AGENTS_MD_INJECT_MAX_BYTES,
-  }, 'details 必须把「哪一格、上限多少、渲染后多大、渲染上限多少」一次说全');
-
-  const dto = await getPlatformPrompts({ pool });
-  assert.equal(dto.addendum.text, '旧约定', '**不落库**：读回还是旧值');
-  assert.equal(pool.row.agents_md_addendum, '旧约定', 'DB 里也没动（渲染闸在写**之前**，连写语句都没发）');
-  assert.equal(pool.audit.length, 0, '被拒的保存不写审计（审计与写入同一条语句 ⇒ 天然同生共死）');
-  // ★ 判据本体：「一条 UPDATE 都不发」——拦它的是**写前的 JS 预闸**，不是「写了 0 行的那条 SQL」。
-  //   只数**写**语句：预闸为了拿「对面那一列的当前值」会读一次 `platform_prompts`（`SELECT`），那是读不是写。
+    max_bytes: null,
+    rendered_tokens: agentsMdGateRenderTokens(OVER),
+    render_limit_tokens: AGENTS_MD_INJECT_MAX_TOKENS,
+  }, 'details 必须把「哪一格、本次 token、token 上限」一次说全');
+  assert.equal(pool.row.agents_md_override, '', '**不落库**：DB 里没动（token 闸在写**之前**，连写语句都没发）');
+  assert.equal(pool.audit.length, 0, '被拒的保存不写审计');
   const writes = pool.statements.filter((r) => /INSERT INTO platform_prompts|INSERT INTO audit_log/.test(r.sql));
   assert.deepEqual(writes.map((r) => r.sql.slice(0, 40)), [], `超限必须一条写语句都不发，实际 ${writes.length} 条`);
 
-  // 反向对照：同一格换一个装得下的值 ⇒ 必须 200（证明上面那条红是**渲染闸**造成的，不是"这格永远写不进"）
-  const ok = await updatePlatformPrompts({ pool, field: 'addendum', text: 'x'.repeat(6000), actorId: ACTOR });
-  assert.ok(
-    agentsMdRenderedBytes(budget, { addendum: 'x'.repeat(6000), override: '' }) <= AGENTS_MD_INJECT_MAX_BYTES,
-    '6000 字节这一档确实在线内',
-  );
-  assert.equal(ok.prompts.addendum.text, 'x'.repeat(6000));
-
-  // 覆写那一格也吃同一条闸（覆写文 + 已有追加段 + 标识行合计）
-  const pool2 = new PromptsFakePool({ row: { agents_md_addendum: 'x'.repeat(4000), agents_md_override: '', title_prompt: '' } });
-  // ⚠ 用 `assert.rejects` 而不是 `assert.throws`：`updatePlatformPrompts` 是 **async** 函数，
-  //   它「抛」的是 rejection，同步的 `assert.throws` 抓不到 ⇒ 旧写法把这条判据写成了恒红 +
-  //   一条 unhandledRejection（测试自己的 bug，不是实现没拦）。
-  await assert.rejects(
-    () => updatePlatformPrompts({ pool: pool2, field: 'agentsMd', text: 'O'.repeat(OVERRIDE_MAX_BYTES), actorId: ACTOR }),
-    (e) => e.code === 'validation_failed' && e.details.render_limit_bytes === AGENTS_MD_INJECT_MAX_BYTES
-      && e.details.field === 'text' && e.details.max_bytes === OVERRIDE_MAX_BYTES,
-    '16 KiB 覆写文 + 4 KiB 追加段 ⇒ 必然超 ⇒ 必须拒',
-  );
-  assert.equal(pool2.row.agents_md_override, '', '覆写那一格同样不落库');
-  assert.equal(pool2.audit.length, 0, '同上：被拒的保存不写审计');
+  // 反向：另一格（addendum）不改注入正文 ⇒ 即使库里现存的覆写超长，也不该拦它（闸只看本次写入值）。
+  const poolAdd = new PromptsFakePool({
+    row: { agents_md_addendum: '', agents_md_override: OVER, title_prompt: '' },
+  });
+  const ok = await updatePlatformPrompts({ pool: poolAdd, field: 'addendum', text: 'x'.repeat(100), actorId: ACTOR });
+  assert.equal(ok.prompts.addendum.text, 'x'.repeat(100), '写 addendum 不改注入正文 ⇒ 不拦');
 });
+// #1153（token 口径）：写侧闸按**两门语言模板的最坏情况**算。只取中文那一份就会留一个
+// 「中文那份模板 token 小、英文那份大」的洞（实测 zh≈4180 > en≈3019 ⇒ 这里是取大取到中文）。
+// 旧版靠「中文装得下、英文节标题顶过 16 KiB」验「取大」；token 闸只看 `override || 模板`，
+// 追加段 / 节标题 / 标识行都不进 prompt ⇒ 本格子改成钉「override 空 ⇒ 闸用两份模板取大那份」。
+test('P6c 最坏情况模板：override 空 ⇒ 闸按中 / 英模板取大（不是只取小那份）', async () => {
+  const worst = agentsMdTemplateWorstTokens();
+  const zh = estimateTokens(AGENTS_MD_TEMPLATE_BODY);
+  const en = estimateTokens(AGENTS_MD_TEMPLATE_BODY_EN);
+  assert.equal(worst, Math.max(zh, en), '最坏情况 = 两份模板取大');
+  assert.ok(zh !== en, '两份模板 token 数不同 ⇒ 取大不是恒等（本用例才有意义）');
+  assert.equal(agentsMdGateRenderTokens(''), worst, 'override 空 ⇒ 闸用模板最坏情况那份');
+  assert.ok(worst <= AGENTS_MD_INJECT_MAX_TOKENS, '模板 token ≪ 上限 ⇒ 默认态永远存得进');
 
-// #1008 方案 A（D2）：写侧闸按**两门语言的最坏情况**算。只取中文那份模板/节标题/标识行就会留一个
-// 「中文装得下、英文节标题把那 49 字节顶过 16 KiB」的洞。本格子就是堵洞的证据：中文真渲染在线内、
-// 最坏情况在线外 ⇒ 必须拒（而中文渲染在线内这一半由本用例自己的前提断言钉住，不是靠常量推算）。
-test('P6c 最坏情况超限：中文预算装得下、逐项取大装不下 ⇒ 仍然 400', async () => {
-  const budget = agentsMdGateRenderBudget();
-  const fdeName = agentsMdGateFdeName();
-  const base = bytes(renderHomeAgentsMd({ fdeName }));
-  // 节标题与分隔的净开销：用 1 字节追加段现算（不在测试里手抄 244 / 291 这类常量）。
-  const overheadZh = bytes(renderHomeAgentsMd({ fdeName, addendum: 'x' })) - base - 1;
-  // 「只按中文算」的那份预算（= 本单之前的口径）：模板用中文、节标题用中文。
-  const zhOnly = {
-    ...budget,
-    templateBytes: bytes(AGENTS_MD_TEMPLATE_BODY),
-    addendumOverheadBytes: 2 + bytes(AGENTS_MD_ADDENDUM_HEADER),
-  };
-  // 往下退 20 字节（< 两项取大的净差 61B）：让**只按中文算**的那份预算装得下，逐项取大装不下。
-  const L = AGENTS_MD_INJECT_MAX_BYTES - base - overheadZh - 20;
-  assert.ok(L > 0 && L <= ADDENDUM_MAX_BYTES, `靶子长度 ${L} 必须落在追加段字段上限内`);
-  const text = 'x'.repeat(L);
-
-  assert.equal(
-    bytes(renderHomeAgentsMd({ fdeName, addendum: text })),
-    AGENTS_MD_INJECT_MAX_BYTES - 20,
-    '前提：**中文**那份装得下（差 20 字节到上限）',
-  );
-  assert.ok(
-    agentsMdRenderedBytes(zhOnly, { addendum: text, override: '' }) <= AGENTS_MD_INJECT_MAX_BYTES,
-    '前提：只按中文算的那份预算**装得下**（否则本用例证明不了「取大」这一项在拦人）',
-  );
-  assert.ok(
-    agentsMdRenderedBytes(budget, { addendum: text, override: '' }) > AGENTS_MD_INJECT_MAX_BYTES,
-    '前提：逐项取大已经超了（英文节标题比中文长，这 49 字节就是本用例要堵的洞）',
-  );
-
+  // 走一次真写：写覆写格、值为空串（= 恢复内置）⇒ 注入正文 = 模板 ⇒ $4 = 模板最坏情况那份（zh，不是 en）。
+  // 261214-30（评审 MAJOR①）：闸值只由**本次写入的值**算（不预读库）⇒ 写 addendum 时闸值恒 0（正文不变）。
   const pool = new PromptsFakePool({ row: { agents_md_addendum: '', agents_md_override: '', title_prompt: '' } });
-  await assert.rejects(
-    () => updatePlatformPrompts({ pool, field: 'addendum', text, actorId: ACTOR }),
-    (e) => e.code === 'validation_failed' && e.details.render_limit_bytes === AGENTS_MD_INJECT_MAX_BYTES,
-    '最坏情况超限必须拒（否则英文属主的工位会被注入侧静默截断）',
-  );
-  assert.equal(pool.row.agents_md_addendum, '', '不落库');
-  assert.equal(pool.audit.length, 0, '被拒的保存不写审计');
+  const save = await updatePlatformPrompts({ pool, field: 'agentsMd', text: '', actorId: ACTOR });
+  assert.equal(save.prompts.agentsMd.isDefault, true);
+  const st = pool.statements.find((r) => /INSERT INTO platform_prompts/.test(r.sql));
+  assert.ok(st, '这条要真走到 SQL');
+  assert.equal(st.params[3], worst, '$4 送进 SQL 的 token 数 = 模板最坏情况那份（取大）');
+  assert.equal(st.params[4], AGENTS_MD_INJECT_MAX_TOKENS, '$5 token 上限');
+  // 写 addendum 不改注入正文 ⇒ 闸值 0
+  const addPool = new PromptsFakePool({ row: { agents_md_addendum: '', agents_md_override: '', title_prompt: '' } });
+  await updatePlatformPrompts({ pool: addPool, field: 'addendum', text: 'x'.repeat(1000), actorId: ACTOR });
+  const addSt = addPool.statements.find((r) => /INSERT INTO platform_prompts/.test(r.sql));
+  assert.equal(addSt.params[3], 0, '写 addendum 不改注入正文 ⇒ 闸值 0（不预读库）');
 });
 
 test('P6b 等价性：SQL 侧那条渲染算术与 renderHomeAgentsMd 的真实字节逐组同数', () => {
@@ -844,141 +812,76 @@ test('P6b 等价性：SQL 侧那条渲染算术与 renderHomeAgentsMd 的真实�
  * 两边分工：这里挡住「改坏而默认流水线上没人报警」，那边挡住「写法对但值不对」。
  */
 
-/** `SAVE_SQL` 里 `gate` 那段 `rendered_bytes` 的算式文本（取不到 ⇒ 所有片段全算缺）。 */
-function renderedBytesArithmeticOf(sql) {
-  const gateAt = sql.search(/\bgate\s+AS\s*\(/i);
-  const aliasAt = sql.search(/\bAS\s+rendered_bytes\b/i);
-  if (gateAt < 0 || aliasAt < 0 || aliasAt < gateAt) return '';
-  return sql.slice(gateAt, aliasAt);
+/** `SAVE_SQL` 里 `gate` 那段 `rendered_tokens` 的文本（取不到 ⇒ 不变式全算缺）。 */
+function gateRenderTokensArithmeticOf(sql) {
+  const start = sql.search(/\bgate\s+AS\s*\(/i);
+  const aliasAt = sql.search(/\bAS\s+rendered_tokens\b/i);
+  if (start < 0 || aliasAt <= start) return '';
+  // 切片**包含**别名结尾（`AS rendered_tokens`），否则 `$4::bigint AS rendered_tokens` 整段进不来。
+  const m = /\bAS\s+rendered_tokens\b/i.exec(sql.slice(aliasAt, aliasAt + 64));
+  const aliasEnd = aliasAt + (m ? m[0].length : 'rendered_tokens'.length);
+  return sql.slice(start, aliasEnd);
 }
 
-/**
- * 算式里必须看得见的片段（**逐条点名**：失败信息里就是「少了哪一列 / 哪一份常量」）。
- * `column` 非空 = 该片段代表那一列自己的字节项（退化式必须被点到名）。
- */
-const RENDERED_BYTES_FRAGMENTS = [
-  {
-    name: 'agents_md_addendum 那一列自己的字节项（octet_length(… agents_md_addendum …)）',
-    column: 'agents_md_addendum',
-    re: /octet_length\(\s*(?:convert_to\(\s*)?(?:nxt\.)?addendum\b/i,
-  },
-  {
-    name: 'agents_md_override 那一列自己的字节项（octet_length(… agents_md_override …)）',
-    column: 'agents_md_override',
-    re: /octet_length\(\s*(?:convert_to\(\s*)?(?:nxt\.)?override\b/i,
-  },
-  { name: '常量 $4::bigint = 内置模板字节（agentsMdRenderBudget().templateBytes）', re: /\$4::bigint/ },
-  { name: '常量 $5::bigint = 追加段开销（addendumOverheadBytes：节标题+引言+分隔）', re: /\$5::bigint/ },
-  { name: '常量 $6::bigint = 标识行尾部（identityTailBytes，最坏情况名那一份）', re: /\$6::bigint/ },
+// #1153 token 闸：SQL 不再算字节，只把 JS 传来的 token 数与上限比。四条形状不变式（任一条破 ⇒ 闸漏 /
+// 单位漂）。`renderedBytesShapeGaps` 的 token 后继：逐条报缺哪一条。
+const INJECT_TOKENS_GATE_INVS = [
+  { name: 'token 值由 SQL 参数 `$4::bigint` 带入', re: /\$4::bigint\s+AS\s+rendered_tokens/i },
+  { name: 'SQL 的 gate 切片里**没有** `octet_length`（不再做字节算术）', no: /octet_length/i },
+  { name: 'SQL 的 gate 切片里**没有** `+` 算术（不再拼接开销常量）', no: /\+/ },
 ];
 
-/** 算式里缺的片段名（干净 ⇒ 空数组）；算式本身找不到时返回一条「找不到」加上全部片段名。 */
-function renderedBytesShapeGaps(sql) {
-  const expr = renderedBytesArithmeticOf(sql);
+/** 逐条判定一段 SQL 的 token 闸缺哪些不变式（返回**有序**缺失项名；全齐 ⇒ 空数组）。 */
+function injectTokensGateGaps(sql) {
+  const expr = gateRenderTokensArithmeticOf(sql);
   if (expr === '') {
-    return ['找不到 `gate` CTE 里那段 `AS rendered_bytes` 算式 ⇒ 逐条无法判定，当作全缺：'
-      + RENDERED_BYTES_FRAGMENTS.map((f) => f.name).join('；')];
+    return ['找不到 `gate` CTE 里那段 `AS rendered_tokens` ⇒ 无法判定，当作全缺：'
+      + INJECT_TOKENS_GATE_INVS.map((f) => f.name).join('；')];
   }
-  const missing = RENDERED_BYTES_FRAGMENTS.filter((f) => !f.re.test(expr)).map((f) => f.name);
-  if (!/rendered_bytes\s*<=\s*\$7::bigint/i.test(sql)) {
-    missing.push('比较式 `WHERE rendered_bytes <= $7::bigint`（闸得真的拦得住 INSERT）');
+  const missing = INJECT_TOKENS_GATE_INVS.filter((f) => (f.re ? !f.re.test(expr) : f.no.test(expr))).map((f) => f.name);
+  if (!/gate\.rendered_tokens\s*<=\s*\$5::bigint/i.test(sql)) {
+    missing.push('比较式 `WHERE gate.rendered_tokens <= $5::bigint`（闸得真的拦得住 INSERT）');
   }
   return missing;
 }
 
-test('P6c SQL 侧渲染闸的形状闸：rendered_bytes 必须显式算**两列各自的字节** + 同一份常量预算（评审 R8）', () => {
-  // 事实链（验收员实证）：假池不执行 SQL ⇒ SQL 那半边漂移在默认流水线上「改坏了照样绿」。
-  // 所以这里不跑 SQL，只钉文本形状；真算式对账归 `P6b-db`（不在 `npm test`/CI，见本节上面的注释）。
-  const gaps = renderedBytesShapeGaps(SAVE_SQL);
-  assert.deepEqual(gaps, [], `SAVE_SQL 里那段渲染算术缺了这些东西（逐条点名）：\n${gaps.join('\n')}`);
+test('P6c SQL 侧 token 闸的形状闸：`$4` 带 token 数、gate 无字节算术、与 `$5` 比较（#1153）', () => {
+  const gaps = injectTokensGateGaps(SAVE_SQL);
+  assert.deepEqual(gaps, [], `真实 SQL 的 token 闸缺不变式：${gaps.join('；') || '（无）'}`);
 
-  // 常驻反向自证·①「只算一列」：拿验收员实测的那个退化式（就是上面那段历史现场）喂同一个函数
-  // ⇒ 必须判红，且**点名缺的是追加段那一列**（不是泛泛的「少了 octet_length」）。
-  const onlyOverride = SAVE_SQL.replace('$5::bigint + octet_length(nxt.addendum)', '$5::bigint');
-  assert.notEqual(onlyOverride, SAVE_SQL, '反向自证失效：退化式没换上（字符串对不上了，先修这里）');
-  const gapsOne = renderedBytesShapeGaps(onlyOverride);
-  assert.deepEqual(gapsOne, [RENDERED_BYTES_FRAGMENTS[0].name],
-    `只算 override 一列时必须恰好点名「少了 agents_md_addendum 那一列」，实得：${JSON.stringify(gapsOne)}`);
-
-  // 常驻反向自证·②「一列都不算」：两列的字节项全拿掉 ⇒ 两条点名都在（不许只报一条）。
-  const noColumns = onlyOverride
-    .replace('octet_length(nxt.override)', '0::bigint')
-    .replace('octet_length(nxt.addendum)', '0::bigint');
-  assert.notEqual(noColumns, onlyOverride, '反向自证失效：override 那一列没拆掉');
-  assert.ok(!/octet_length\(\s*nxt\.(addendum|override)/.test(noColumns), '退化式里确实一列都没算了');
-  const gapsNone = renderedBytesShapeGaps(noColumns);
-  assert.ok(gapsNone.includes(RENDERED_BYTES_FRAGMENTS[0].name)
-    && gapsNone.includes(RENDERED_BYTES_FRAGMENTS[1].name),
-    `一列都不算时两列都要被点名，实得：${JSON.stringify(gapsNone)}`);
-
-  // 常驻反向自证·③常量预算不能被拄成硬数字：拿掉 $5 ⇒ 必须点名「追加段开销」那一份常量。
-  const noOverhead = SAVE_SQL.replace('THEN $5::bigint +', 'THEN');
-  assert.notEqual(noOverhead, SAVE_SQL, '反向自证失效：$5 没拆掉');
-  assert.ok(renderedBytesShapeGaps(noOverhead).includes(RENDERED_BYTES_FRAGMENTS[3].name),
-    '少了 $5（追加段开销）时必须点名那一份常量');
-
-  // 送参那一腿也要钉住：SQL 里**不拄字节数字**（常量只有 JS 一处 ⇒ 改了预算，SQL 自动跟着走）。
-  // 口径同 §4.15-4 的 `$5/$6`；退化式（把 `$5::bigint` 拄成 `244::bigint`）必红。
-  const literals = [...SAVE_SQL.matchAll(/\b\d{3,}\b/g)].map((m) => m[0]);
-  assert.deepEqual(literals, [],
-    `SAVE_SQL 里不许出现硬编码的字节常量（实得 ${JSON.stringify(literals)}）`);
-  // 反向自证：把 `$5::bigint` 拄成今天那个数（244）⇒ 必须点名「少了常量 $5」那一份。
-  const hardcoded = SAVE_SQL.replace('$5::bigint', '244::bigint');
-  assert.notEqual(hardcoded, SAVE_SQL, '反向自证失效：$5 没换上（字符串对不上了，先修这里）');
-  assert.ok(renderedBytesShapeGaps(hardcoded).includes(RENDERED_BYTES_FRAGMENTS[3].name),
-    '把常量拄成硬数字时必须点名「少了 $5 追加段开销」那一份');
+  // 反向对照：只取 SQL 片段，逐条注入坏形状 ⇒ 形状闸逐条报缺（证明它真在盯每条，不是恒绿）。
+  const noParam = SAVE_SQL.replace(/\$4::bigint\s+AS\s+rendered_tokens/, '0::bigint AS rendered_tokens');
+  assert.ok(injectTokensGateGaps(noParam).includes(INJECT_TOKENS_GATE_INVS[0].name),
+    '把 token 值换成硬编码 0 ⇒ 应报「没有 $4」');
+  const withOctet = SAVE_SQL.replace(/\$4::bigint\s+AS\s+rendered_tokens/, "octet_length(nxt.override)::bigint AS rendered_tokens");
+  assert.ok(injectTokensGateGaps(withOctet).includes(INJECT_TOKENS_GATE_INVS[1].name),
+    'gate 里塞回字节算术 octet_length ⇒ 应报缺');
+  const withPlus = SAVE_SQL.replace(/\$4::bigint\s+AS\s+rendered_tokens/, '$4::bigint + 0::bigint AS rendered_tokens');
+  assert.ok(injectTokensGateGaps(withPlus).includes(INJECT_TOKENS_GATE_INVS[2].name),
+    'gate 里塞回 `+` 算术 ⇒ 应报缺');
+  const noCompare = SAVE_SQL.replace(/gate\.rendered_tokens <= \$5::bigint/, 'gate.rendered_tokens <= 99999999::bigint');
+  assert.ok(injectTokensGateGaps(noCompare).some((n) => n.includes('$5::bigint')),
+    '比较上限被硬编码（不走 $5 常量）⇒ 应报缺');
 });
 
-test('P13 闸按最坏情况标识行而非示例名（评审 F2）：示例名装得下、最坏名装不下 ⇒ 400 且一格不写', async () => {
-  const gate = agentsMdGateRenderBudget();
-  const example = agentsMdRenderBudget({ fdeName: AGENTS_MD_EXAMPLE_FDE_NAME });
-  assert.ok(gate.identityTailBytes > example.identityTailBytes,
-    '前提：最坏情况那份标识行确实更长（否则本节是拿同一份预算自己对自己，恒真）');
+test('P13 闸只看注入正文、不看标识行 / 工位名（#1153）：override 空 ⇒ token = 模板最坏情况', async () => {
+  // 旧口径按「最长合法工位名」的标识行字节卡上限；token 闸只算 `override || 模板`，
+  // 标识行不进 prompt ⇒ 与工位名无关。这里钉：override 空 ⇒ 闸值恒 = 模板最坏情况，与标识行无关。
+  const worst = agentsMdTemplateWorstTokens();
+  assert.equal(agentsMdGateRenderTokens(''), worst, 'override 空 ⇒ 闸值 = 模板最坏情况 token 数');
+  assert.ok(worst <= AGENTS_MD_INJECT_MAX_TOKENS, 'worst 远小于 16384 ⇒ 默认态存得进');
 
-  // 靶子：一条「按示例名正好装得下、按最坏情况名装不下」的追加段（差值就是两条标识行的字节差）。
-  const fitsExample = AGENTS_MD_INJECT_MAX_BYTES - example.templateBytes
-    - example.addendumOverheadBytes - example.identityTailBytes;
-  const addendum = 'x'.repeat(fitsExample);
-  assert.equal(bytes(addendum), fitsExample);
-  assert.ok(bytes(addendum) <= ADDENDUM_MAX_BYTES, '它没超字段自身上限 ⇒ 拦住它的只能是渲染闸');
-  assert.equal(agentsMdRenderedBytes(example, { addendum, override: '' }), AGENTS_MD_INJECT_MAX_BYTES,
-    '示例名那一档：正好装得下（拿它当预算就是评审说的那个洞）');
-  const worst = agentsMdRenderedBytes(gate, { addendum, override: '' });
-  assert.ok(worst > AGENTS_MD_INJECT_MAX_BYTES, '最坏情况那一档：装不下 ⇒ 必须拒');
-
+  // 走真写：拿真 SQL、真参数（save.params）钉住送进 SQL 的是**最坏情况**那份。
+  // 261214-30：闸只看写入值 ⇒ 用覆写格写空串（恢复内置 = 模板）来验。
   const pool = new PromptsFakePool({ row: { agents_md_addendum: '', agents_md_override: '', title_prompt: '' } });
-  await assert.rejects(
-    () => updatePlatformPrompts({ pool, field: 'addendum', text: addendum, actorId: ACTOR }),
-    (e) => e.code === 'validation_failed'
-      && e.details.field === 'text'
-      && e.details.rendered_bytes === worst
-      && e.details.render_limit_bytes === AGENTS_MD_INJECT_MAX_BYTES,
-    '按示例名会 200，按最坏情况必须 400（且 details 报的是最坏情况那个数）',
-  );
-  assert.equal(pool.row.agents_md_addendum, '', '**一格不写**（拒在写之前）');
-  assert.equal(pool.audit.length, 0, '被拒的保存不写审计');
-  assert.deepEqual(pool.statements.filter((r) => /INSERT INTO/.test(r.sql)), [], '一条写语句都没发');
-
-  // ★ SQL 送参里那份标识行字节 = 最坏情况那份（不是示例名那份）。取一次**成功**的保存看参数。
-  const ok = new PromptsFakePool({ row: { agents_md_addendum: '', agents_md_override: '', title_prompt: '' } });
-  await updatePlatformPrompts({ pool: ok, field: 'addendum', text: 'x'.repeat(1000), actorId: ACTOR });
-  const save = ok.statements.find((r) => /INSERT INTO platform_prompts/.test(r.sql));
-  assert.ok(save, '这条要真走到 SQL（否则下面三条参数断言都是恒真）');
-  assert.equal(save.params[5], gate.identityTailBytes, '$6 标识行尾部必须是**最坏情况**那一份');
-  assert.notEqual(save.params[5], example.identityTailBytes,
-    '不得是示例名那一份（差 = 最长合法工位名比 `example` 长出来的字节）');
-  assert.equal(save.params[3], gate.templateBytes, '$4 模板字节与 $6 来自同一份预算');
-  assert.equal(save.params[6], AGENTS_MD_INJECT_MAX_BYTES, '$7 渲染上限仍是注入上限');
-
-  // 标识行的长度来自 `FDE_NAME_RE` 这条单一真相，不是手拄的 63。
-  assert.equal(agentsMdGateFdeName().length, FDE_NAME_MAX_LEN, '最坏情况名 = 最长合法工位名');
-  assert.ok(FDE_NAME_RE.test(agentsMdGateFdeName()), '那个名字本身必须是合法工位名（否则是在拿非法输入当上界）');
-  assert.ok(!FDE_NAME_RE.test(`a`.repeat(FDE_NAME_MAX_LEN + 1)), '再长一个字符就不合法 ⇒ 这一档真的是上界');
-  assert.equal(
-    gate.identityTailBytes - example.identityTailBytes,
-    bytes(agentsMdGateFdeName()) - bytes(AGENTS_MD_EXAMPLE_FDE_NAME),
-    '两份预算只差标识行里的工位名字节（其余常量逐字相同）',
-  );
+  await updatePlatformPrompts({ pool, field: 'agentsMd', text: '', actorId: ACTOR });
+  const save = pool.statements.find((r) => /INSERT INTO platform_prompts/.test(r.sql));
+  assert.ok(save, '这条要真走到 SQL');
+  assert.equal(save.params.length, 7, 'SAVE_SQL 只带 7 参（标识行 / 模板字节那几份常量已退役）');
+  assert.equal(save.params[3], worst, '$4 = 模板最坏情况 token 数（中 / 英取大）');
+  assert.equal(save.params[4], AGENTS_MD_INJECT_MAX_TOKENS, '$5 = token 上限');
+  // 闸不再按示例名 vs 最长工位名分两份预算：标识行字节不再进闸。
+  assert.doesNotMatch(save.sql, /octet_length\(\s*nxt\./, 'gate 不再用 octet_length(nxt.*) 算字节');
 });
 
 test('P7 非字符串 / 缺字段 / 空 body ⇒ 400 validation_failed + details.field，且一格都不写', async () => {
@@ -1032,12 +935,20 @@ test('P7 非字符串 / 缺字段 / 空 body ⇒ 400 validation_failed + details
   assert.equal(ok.prompts.titlePrompt.isDefault, false, '正好 2000 字节是合法值');
 });
 
-test('P9 跨包对账：portal 的注入上限 == runner/lib/agents-md.js 的 AGENTS_MD_MAX_FILE_BYTES', () => {
-  // 手抄一次 = 埋下一份必然过期的真相（注入侧超限是**静默截断**，两边不同数没人会立刻发现）。
-  assert.equal(AGENTS_MD_INJECT_MAX_BYTES, AGENTS_MD_MAX_FILE_BYTES,
-    '写侧的渲染上限必须就是注入侧的读取上限（对面改了这里必须红）');
-  assert.equal(AGENTS_MD_INJECT_MAX_BYTES, 16 * 1024);
-  assert.equal(OVERRIDE_MAX_BYTES, AGENTS_MD_INJECT_MAX_BYTES, '覆写文自己先要装得下注入上限');
+test('P9 各自守各自面：portal 的注入上限是 token，runner 的是字节，不再要求两常量相等（#1153）', () => {
+  // 261214-26：portal 的写侧上限从「字节」改成「token」（引擎 estimateTokens）。
+  // 它与 runner/lib/agents-md.js 的 AGENTS_MD_MAX_FILE_BYTES（盘上项目 AGENTS.md 的**字节**截断，
+  // 本次不动）已不是同一件事 ⇒ 两者各自守各自的面，不再要求相等。
+  assert.equal(AGENTS_MD_INJECT_MAX_TOKENS, 16 * 1024,
+    'portal 注入正文的 token 上限钉在 16384 tokens');
+  assert.equal(AGENTS_MD_MAX_FILE_BYTES, 16 * 1024,
+    'runner 对盘上 AGENTS.md 的字节上限仍是 16 KiB（字节，本次不动）');
+  // 两个 16384 只是数值巧合、单位不同（token ≠ 字节）⇒ 不能再拿一个去推另一个。
+  assert.ok(estimateTokens(AGENTS_MD_TEMPLATE_BODY) !== AGENTS_MD_MAX_FILE_BYTES,
+    '模板的 token 数（≪ 16384）与 runner 的字节上限数量级不同 ⇒ 证实两者不是一回事');
+  // 261214-30（评审 MINOR③）：覆写那一格的字节上限退役（唯一上限是 token 闸）⇒ 字段表里 maxBytes=null。
+  assert.equal(OVERRIDE_MAX_BYTES, 16 * 1024, '常量还在（老引用不炸），但字段表已不再用它当闸');
+  assert.equal(PROMPT_FIELDS.agentsMd.maxBytes, null, '覆写格的字节上限退役：只有 token 闸');
   assert.equal(ADDENDUM_MAX_BYTES, 8192);
   assert.equal(TITLE_PROMPT_MAX_BYTES, 2000);
   // 字段表与契约 §4 那张表逐格对齐（加格子必须同时登记上限与是否入队）
@@ -1045,7 +956,7 @@ test('P9 跨包对账：portal 的注入上限 == runner/lib/agents-md.js 的 AG
     Object.entries(PROMPT_FIELDS).map(([k, v]) => [k, v.column, v.maxBytes, v.materialize]),
     [
       ['addendum', 'agents_md_addendum', 8192, true],
-      ['agentsMd', 'agents_md_override', 16384, true],
+      ['agentsMd', 'agents_md_override', null, true],
       ['titlePrompt', 'title_prompt', 2000, false],
     ],
   );
@@ -1109,8 +1020,8 @@ test('P8 保存：写 platform_prompts 与审计在同一次 pool.query 里（�
   const savedAdd = await updatePlatformPrompts({ pool: addPool, field: 'addendum', text: '新约定', actorId: ACTOR });
   assertSameStatement(addPool);
   assert.deepEqual(countOf(addPool), {
-    saves: 1, audits: 1, preReads: 1, fdeList: 1, revisions: 2, outbox: 2, total: 7, auditRows: 1,
-  }, '预读 1（拿覆写列的当前值）+ 写 1 + 列 FDE 1 + 每台 2×2 入队 ⇒ 总共 7 条（口径逐条定死）');
+    saves: 1, audits: 1, preReads: 0, fdeList: 1, revisions: 2, outbox: 2, total: 6, auditRows: 1,
+  }, '261214-30：预读退役（闸只看本次写入值）⇒ 写 1 + 列 FDE 1 + 每台 2×2 入队 = 6 条');
   assert.equal(savedAdd.materializeEnqueued, 2);
 
   // —— 路径③：`agents_md_override`（同一条路径，0 台启用中的工位 ⇒ 入队那四条不该存在）——
@@ -1118,7 +1029,7 @@ test('P8 保存：写 platform_prompts 与审计在同一次 pool.query 里（�
   const savedOvr = await updatePlatformPrompts({ pool: ovrPool, field: 'agentsMd', text: '# 整段覆写', actorId: ACTOR });
   assertSameStatement(ovrPool);
   assert.deepEqual(countOf(ovrPool), {
-    saves: 1, audits: 1, preReads: 1, fdeList: 1, revisions: 0, outbox: 0, total: 3, auditRows: 1,
+    saves: 1, audits: 1, preReads: 0, fdeList: 1, revisions: 0, outbox: 0, total: 2, auditRows: 1,
   }, '没有启用中的工位时不得凭空多出几条入队语句（列 FDE 那一条仍要在：它是“为什么是 0”的证据）');
   assert.equal(savedOvr.materializeEnqueued, 0);
 });
@@ -1423,17 +1334,23 @@ test('P8c HTTP：GET DTO 是契约 §6 那一套键；PUT 200 = 保存后的完�
     ], 'GET DTO 的键集（多一个键就得让前端切片 B 一起知道）');
     assert.deepEqual(Object.keys(get.json.addendum).sort(), ['bytes', 'isDefault', 'maxBytes', 'text']);
     assert.deepEqual(Object.keys(get.json.agentsMd).sort(), [
-      // 工单 261214-21：`body` = 会被注入的那份正文（管理台那个框显示/编辑的就是它）；
-      // `defaultBody` = 代码里的内置正文（「填入默认值」按钮用）。
-      'body', 'defaultBody',
-      'effectiveBytes', 'effectiveText', 'isDefault', 'isOverridden', 'maxBytes', 'override', 'renderedLimitBytes', 'templateBytes',
+      // 工单 261214-21：`body` = 会被注入的那份正文；`defaultBody` = 代码里的内置正文。
+      // #1153：`bodyTokens` / `templateTokens` / `renderedLimitTokens` 是 token 口径的展示与上限。
+      'body', 'bodyTokens', 'defaultBody',
+      'effectiveBytes', 'effectiveText', 'isDefault', 'isOverridden', 'maxBytes', 'override',
+      'renderedLimitTokens', 'templateBytes', 'templateTokens',
     ]);
     assert.deepEqual(Object.keys(get.json.titlePrompt).sort(), ['bytes', 'defaultText', 'isDefault', 'maxBytes', 'text']);
     assert.deepEqual(get.json.readonly, [
       { key: 'runnerSystemPrompt' }, { key: 'childSystemPrompt' },
       { key: 'toolDescriptions' }, { key: 'engineNotices' },
     ]);
-    assert.equal(get.json.agentsMd.renderedLimitBytes, AGENTS_MD_INJECT_MAX_BYTES);
+    assert.equal(get.json.agentsMd.renderedLimitTokens, AGENTS_MD_INJECT_MAX_TOKENS);
+    assert.equal(get.json.agentsMd.templateTokens, agentsMdTemplateWorstTokens(),
+      'templateTokens = 中 / 英模板取大的那份 token 数');
+    assert.equal(get.json.agentsMd.bodyTokens, agentsMdBodyInjectTokens(get.json.agentsMd.body),
+      'bodyTokens = 当前注入正文的 token 数（引擎同一个估算器）');
+    assert.ok(get.json.agentsMd.bodyTokens > 0, '默认态注入正文（模板）token > 0');
     assert.equal(get.json.agentsMd.templateBytes, get.json.agentsMd.effectiveBytes, '默认态：两者就是同一份文件');
     assert.equal(get.json.agentsMd.effectiveText, renderHomeAgentsMd({ fdeName: 'example' }),
       'effectiveText 用固定示例名 example 渲染 ⇒ 可对比、可断言');
@@ -1452,14 +1369,16 @@ test('P8c HTTP：GET DTO 是契约 §6 那一套键；PUT 200 = 保存后的完�
     assert.equal(put.json.updatedAt, '2026-11-16T09:00:00.000Z');
     assert.equal(s.pool.audit.length, 1, 'http.js 不得再补一笔 auth.audit ⇒ 审计恰好 1 条');
 
-    // 越界（渲染超限）在 HTTP 层同样 400 + 四个 details 键
+    // 越界（token 超限）在 HTTP 层同样 400：写覆写格、正文 token 超上限（261214-30：闸只看本次写入值）。
     const over = await readResp(await call(s, {
-      path: '/api/admin/prompts/addendum', method: 'PUT', body: { text: FULL_ADDENDUM },
+      path: '/api/admin/prompts/agents-md', method: 'PUT', body: { text: 'y'.repeat(60000) },
     }));
     assert.equal(over.status, 400);
     assert.equal(over.json.error.code, 'validation_failed');
-    assert.equal(over.json.error.details.render_limit_bytes, AGENTS_MD_INJECT_MAX_BYTES);
-    assert.equal(s.pool.prompts.row.agents_md_addendum, '- 收工前跑 smoke。', '超限不落库');
+    assert.equal(over.json.error.details.render_limit_tokens, AGENTS_MD_INJECT_MAX_TOKENS);
+    assert.ok(over.json.error.details.rendered_tokens > AGENTS_MD_INJECT_MAX_TOKENS,
+      'details.rendered_tokens 是本次注入正文的 token 数（> 上限）');
+    assert.equal(s.pool.prompts.row.agents_md_override, '', '超限不落库');
 
     // 鉴权与路由：非管理员 403、方法不对 405（零新错误码）
     const forbidden = await readResp(await call(s, { path: '/api/admin/prompts', login: 'alice' }));
