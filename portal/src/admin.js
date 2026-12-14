@@ -91,8 +91,8 @@ const safeUser = (row) => ({
   //    （portal/test/user-totp-login-enabled.test.js 的 T-3 逐个钉）。
   totp_login_enabled: row.totp_login_enabled === true,
   // issue #1163（Milestone A，迁移 0059）：per-user「外网访问」开关。`true` = 允许访问外网（= 今天的现状），
-  // `false` = 只允许内网——**本里程碑不执行它**（由后续里程碑的宿主防火墙按该用户 FDE 子网落地），
-  // 消费方今天只有管理台 DTO。默认 true ⇒ 上线零行为变化。
+  // `false` = 只允许内网——执行已落地：portal reconciler 据这一位生成 rules.v4，宿主 `deploy/firewall/` 的 systemd
+  // 单元按该用户 FDE 子网应用（前提宿主已装该单元）。消费方还有管理台 DTO。默认 true ⇒ 上线零行为变化。
   // 判据同 `file_upload_enabled` / `totp_login_enabled`：**必须 `=== true`，不是 `Boolean()`**
   //（`Boolean('f') === true`，fake/旧驱动会给 `'f'` / `0` / `undefined` 这些形状）。
   // ⚠ 同一代价：「SELECT 漏列 ⇒ DTO 说 false」⇒ 所有 safeUser 生产点的列清单都必须带上这一列。

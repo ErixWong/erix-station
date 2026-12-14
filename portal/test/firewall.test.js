@@ -63,7 +63,7 @@ test('render：混合 allowed/restricted（含 /28 与 /29）逐行钉住顺序'
     '-A STATION-INPUT -s 10.200.0.8/29 -j DROP',
     '-A STATION-INPUT -s 10.201.0.16/28 -p tcp --dport 443 -j ACCEPT',
     '-A STATION-INPUT -s 10.201.0.16/28 -j DROP',
-    '-A STATION-DOCKER-USER -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT',
+    // DOCKER-USER：先每个 FDE 的 DNAT DROP，再仅 restricted 的 egress 规则，全局 ESTABLISHED accept 放最后。
     '-A STATION-DOCKER-USER -s 10.200.0.8/29 -m conntrack --ctstate DNAT -j DROP',
     '-A STATION-DOCKER-USER -s 10.201.0.16/28 -m conntrack --ctstate DNAT -j DROP',
     // 仅 restricted（10.201.0.16/28）追加：RETURN 先于 pool DROP / intranet ACCEPT / 最终 DROP。
@@ -73,6 +73,7 @@ test('render：混合 allowed/restricted（含 /28 与 /29）逐行钉住顺序'
     '-A STATION-DOCKER-USER -s 10.201.0.16/28 -d 10.201.0.0/16 -j DROP',
     '-A STATION-DOCKER-USER -s 10.201.0.16/28 -d 192.168.10.0/24 -j ACCEPT',
     '-A STATION-DOCKER-USER -s 10.201.0.16/28 -j DROP',
+    '-A STATION-DOCKER-USER -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT',
     'COMMIT',
   ].join('\n') + '\n';
   assert.equal(text, expected);
@@ -90,10 +91,13 @@ test('render：allowed 用户无 egress 规则、DNAT DROP 在最前、pool DROP
   const poolDrop = idx((l) => l.includes('-d 10.200.0.0/16') && l.includes('-j DROP'));
   const intranetAccept = idx((l) => l.includes('-d 172.16.0.0/12') && l.includes('-j ACCEPT'));
   const finalDrop = idx((l) => l === '-A STATION-DOCKER-USER -s 10.200.0.8/29 -j DROP');
+  // 全局 ESTABLISHED accept（只看 DOCKER-USER 那条，INPUT 也有同字面量）。
+  const established = idx((l) => l === '-A STATION-DOCKER-USER -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT');
   assert.ok(dnat >= 0 && retBr > dnat, 'DNAT DROP 必须在 RETURN 之前');
   assert.ok(poolDrop > retBr, 'RETURN 必须在 pool DROP 之前');
   assert.ok(intranetAccept > poolDrop, 'pool DROP 必须在 intranet ACCEPT 之前');
   assert.ok(finalDrop > intranetAccept, '最终 DROP 兜底在最后');
+  assert.ok(established > finalDrop, '全局 ESTABLISHED accept 必须在 restricted 的最终 -s <cidr> DROP 之后（翻受限即断既有连接）');
 });
 
 test('render：intranet 空数组 ⇒ restricted 只有 DNAT + RETURN + pool DROP + 最终 DROP（无 ACCEPT）', () => {

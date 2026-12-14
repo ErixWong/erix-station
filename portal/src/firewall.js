@@ -4,11 +4,12 @@
 // iptables-restore 片段（两个 own chain：STATION-INPUT / STATION-DOCKER-USER），原子写到
 // `config.firewallRulesDir/config.firewallRulesFile`（默认 /etc/traefik/firewall/rules.v4，mode 0600）。
 //
-// 边界（与 Milestone C 的分工）：
+// 边界（与宿主侧执行方的分工，执行侧已落地在 `deploy/firewall/`）：
 //   · 本模块**只生成 own chain 的定义与规则**，**不**输出 INPUT/DOCKER-USER 的跳转行——
-//     跳转（宿主流入 + Docker 转发）由 Milestone C 的宿主 apply 脚本「删旧插新」负责，
+//     跳转（宿主流入 + Docker 转发）由宿主 apply 脚本 `deploy/firewall/station-firewall-apply`「删旧插新」负责，
 //     这样 portal 侧写盘不碰宿主既有链，apply 脚本只管把这两个 own chain 挂进去。
-//   · 本模块**不**执行 iptables、不装 systemd unit（那是 Milestone C）。写盘只在内容变化时发生，
+//   · 本模块**不**执行 iptables、不装 systemd unit（执行在宿主侧 `deploy/firewall/`：apply 脚本 + systemd 单元，
+//     安装见其 README）。写盘只在内容变化时发生，
 //     内容不变每拍 `utimes` 触发宿主 path unit 重放。
 //
 // fail-closed：DB 行里的 subnet 若 `parseCidr` 失败、或不落在 `config.ipamPools` 的两段之内
@@ -71,9 +72,13 @@ export function renderFirewallRules({ fdes, intranetCidrs = [], ipamPools }) {
   }
 
   // STATION-DOCKER-USER：FDE 转发面。顺序关键（见模块头注释与 deploy-contract §4.4）。
-  // 1) 回包放行；2) 每个 FDE 的 DNAT→宿主端口 DROP（allowed/restricted 都有）；
-  // 3) 仅 restricted：先 RETURN 内网桥（避开 DOCKER-ISOLATION），再 pool DROP，再 intranet ACCEPT，最后兜底 DROP。
-  lines.push('-A STATION-DOCKER-USER -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT');
+  // 1) 每个 FDE 的 DNAT→宿主端口 DROP（allowed/restricted 都有，本身也压过 ESTABLISHED）；
+  // 2) 仅 restricted：先 RETURN 内网桥（避开 DOCKER-ISOLATION），再 pool DROP，再 intranet ACCEPT，最后兜底 `-s <cidr>` DROP；
+  // 3) 全局 ESTABLISHED,RELATED ACCEPT 放最后。
+  // 为什么 ESTABLISHED accept 在 restricted 规则之后：restricted 的 `-s <cidr>` 规则排在其前 ⇒
+  //   管理员把用户翻成受限后，既有出站连接立即被兜底 DROP（无需 conntrack 清理）；而回包 dst=FDE
+  //   不匹配 `-s <FDE>` ⇒ 仍命中末尾的 ESTABLISHED accept 被放行。RETURN 让跨桥流量落回 Docker 规则
+  //   （DOCKER-ISOLATION 仍生效）。STATION-INPUT 保持 ESTABLISHED accept 在前（deploy-contract §4.4 既定形状）。
   for (const e of entries) {
     lines.push(`-A STATION-DOCKER-USER -s ${e.cidr} -m conntrack --ctstate DNAT -j DROP`);
   }
@@ -89,10 +94,12 @@ export function renderFirewallRules({ fdes, intranetCidrs = [], ipamPools }) {
     for (const intranet of intranets) {
       lines.push(`-A STATION-DOCKER-USER -s ${e.cidr} -d ${intranet} -j ACCEPT`);
     }
-    // 最终 DROP 兜底。
+    // 最终 DROP 兜底（在全局 ESTABLISHED accept 之前 ⇒ 翻成受限即断既有出站连接）。
     lines.push(`-A STATION-DOCKER-USER -s ${e.cidr} -j DROP`);
   }
 
+  // 全局回包放行：放在 restricted 规则之后（理由见上方注释）。
+  lines.push('-A STATION-DOCKER-USER -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT');
   lines.push('COMMIT');
   return `${lines.join('\n')}\n`;
 }

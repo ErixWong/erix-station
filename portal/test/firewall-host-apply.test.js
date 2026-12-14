@@ -93,6 +93,15 @@ test('apply 脚本：标记字面量 station-fw、两个池的兜底 DROP、dry-
   assert.match(src, /-s "\$pool" -j DROP/, '兜底：池段 → 宿主其它本地端口 DROP');
   assert.match(src, /-s "\$pool" -m conntrack --ctstate DNAT -j DROP/, '兜底：池段的 DNAT/发布路径 DROP');
   assert.match(src, /-m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT/, '兜底也要先放行回包，否则连 443 都断');
+  // 修复 1（MAJOR）：兜底必须覆盖 FDE 池的一般转发出站——DOCKER-USER 里对每个池加一条
+  // `-s "$pool" -j DROP`（不是 DNAT），且位置必须在 DOCKER-USER 的 ESTABLISHED accept 之前；
+  // 否则普通 FDE→互联网（非 DNAT）匹配不到 DROP ⇒ fail-closed 不成立。按源码行号比较，变异可红。
+  const generalDropDu = src.indexOf('iptables -A "$CHAIN_DOCKER_USER" -s "$pool" -j DROP');
+  const establishedDu = src.indexOf('iptables -A "$CHAIN_DOCKER_USER" -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT');
+  assert.ok(generalDropDu >= 0, '兜底：CHAIN_DOCKER_USER 必须有面向池段的一般转发出站 DROP（-s "$pool" -j DROP）');
+  assert.ok(establishedDu >= 0, '兜底：CHAIN_DOCKER_USER 必须有 ESTABLISHED,RELATED ACCEPT 放行回包');
+  assert.ok(generalDropDu < establishedDu,
+    '兜底：CHAIN_DOCKER_USER 的一般 DROP 必须在 ESTABLISHED accept 之前（否则普通出站在 accept 处被放行）');
 });
 
 test('apply 脚本：规则文件路径口径、FIREWALL_ENABLED 开关、缺依赖退出码 2', () => {

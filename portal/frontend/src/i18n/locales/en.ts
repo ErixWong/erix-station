@@ -2002,9 +2002,9 @@ export const en = {
     saveFileUpload: 'Save file upload setting',
     // issue #1163 (Milestone A): per-user "internet access" switch (migration 0059, default true = today's behaviour).
     internetAccessSection: 'Internet access',
-    internetAccessHint: 'Controls whether this user\'s workspace can reach the external network. Checked = internet access allowed; unchecked = intranet only. The default is allowed, which matches today\'s behaviour; when off, the platform host firewall enforces it on this user\'s subnet (a later milestone).',
+    internetAccessHint: 'Controls whether this user\'s workspace can reach the external network. Checked = internet access allowed; unchecked = intranet only. The default is allowed, which matches today\'s behaviour; when off, the platform host firewall enforces it on this user\'s FDE subnet (requires the host to have installed the station-firewall unit).',
     internetAccessEnabledLabel: 'Allow internet access',
-    internetAccessEnabledHint: 'When off this user may only reach the intranet (enforced by the platform host firewall on that user\'s FDE subnet). Re-creating a disabled account resets this to the default "allowed" — permissions do not carry over across terms.',
+    internetAccessEnabledHint: 'When off this user may only reach the intranet (enforced by the platform host firewall on that user\'s FDE subnet, requires the host to have installed the station-firewall unit). Re-creating a disabled account resets this to the default "allowed" — permissions do not carry over across terms.',
     internetAccessSaved: 'Internet access setting saved.',
     saveInternetAccess: 'Save internet access setting',
       sectionTitle: 'FDE users',

@@ -175,7 +175,7 @@ export interface AdminUser {
   file_upload_enabled?: boolean;
   /**
    * issue #1163（Milestone A，迁移 0059）：per-user「外网访问」开关。`true` = 允许访问外网
-   * （= 今天的现状，也是库里的 DEFAULT），`false` = 只允许内网（由后续里程碑的宿主防火墙执行）。
+   * （= 今天的现状，也是库里的 DEFAULT），`false` = 只允许内网（由宿主防火墙按该用户 FDE 子网执行：portal reconciler 生成 rules.v4 + deploy/firewall/ 应用，需宿主已装该单元）。
    * 消费方一律 `=== true`（同 `file_upload_enabled`）；只有 `PATCH /api/admin/users/:id` 能改。
    */
   internet_access_enabled?: boolean;

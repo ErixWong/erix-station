@@ -232,16 +232,16 @@
 -s <FDE CIDR> -j DROP                           # 其它宿主本地端口
 ```
 
-自有链 `STATION-DOCKER-USER`（转发/publish 收紧，被 DOCKER-USER 以 `-j STATION-DOCKER-USER` 引入）：
+自有链 `STATION-DOCKER-USER`（转发/publish 收紧，被 DOCKER-USER 以 `-j STATION-DOCKER-USER` 引入）。reconciler 按此顺序输出（顺序是关键）：**先**每个 FDE 一条 `-s <FDE CIDR> … DNAT -j DROP`（allowed + restricted 都有，它本身也压过 ESTABLISHED），**再**受限用户的 egress 规则（见下方按用户外网权限条），**最后**才是全局 `ESTABLISHED,RELATED ACCEPT`。全局 ACCEPT 放最后 ⇒ 受限用户的最终 `-s <FDE CIDR> -j DROP` 排在其前 ⇒ 管理员把用户翻成受限后，已建立的出站连接立即被 DROP（不需 conntrack 清理）；回包（dst=FDE）不匹配 `-s <FDE>` ⇒ 仍由末尾的 ACCEPT 放行。（`STATION-INPUT` 保持 ACCEPT 在前，这是 §4.4 既定形状，不动。）
 
 ```
--m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+-m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT   # 回包放行，放在**最后**（见下）
 -s <FDE CIDR> -m conntrack --ctstate DNAT -j DROP
 ```
 
 - **派生关系（topology §5.1 唯一口径）**：`<FDE CIDR>` 对 `fde_networks` 中 `state ∈ {allocated, active}` 的**每一行**取其精确 `subnet`（`/29` 或 `/28`）生成一条 `-s <CIDR>`。**禁止把 `/16` 聚合池写进放行范围**（池范围 ≠ 放行范围）。
 - **不影响非 FDE 流量与容器出网**：两条自有链默认 `RETURN`（非 FDE 流量直接落回 INPUT/DOCKER-USER 既有规则，不误伤宿主其它服务）；容器出网 MASQUERADE 在 nat 表 POSTROUTING、容器 DNS 在 netns `127.0.0.11`、跨 bridge 转发由 `DOCKER-ISOLATION`——三者都**不经过**这两条链，天然不受影响（topology §6.1）。
-- **按用户外网权限（issue #1163）**：对**受限用户**（`users.internet_access_enabled = false`），reconciler 在 DNAT DROP 之后追加几条 `STATION-DOCKER-USER` 规则，顺序如下（顺序是关键）：
+- **按用户外网权限（issue #1163）**：对**受限用户**（`users.internet_access_enabled = false`），reconciler 在**所有** FDE 的 DNAT DROP 之后、全局 `ESTABLISHED,RELATED ACCEPT`（在最后）**之前**生成他们的 `STATION-DOCKER-USER` 规则，顺序如下（顺序是关键）：
 
 ```
 -A STATION-DOCKER-USER -s <FDE CIDR> -o br-+     -j RETURN   # 先放行内网桥，避开 DOCKER-ISOLATION
@@ -252,7 +252,7 @@
 -A STATION-DOCKER-USER -s <FDE CIDR> -j DROP                             # 最终兜底
 ```
 
-  `-o br-+` / `-o docker0` 的 RETURN 在 pool DROP / intranet ACCEPT **之前**（否则内网 CIDR 若含 `10/8` 会绕过 DOCKER-ISOLATION 让受限用户可达其它 FDE 桥 / 后端网络）；pool DROP 在 intranet ACCEPT 之前（pool range ≠ allow range）；最终 DROP 兜底。`internet_access_enabled = true` 的用户**不生成** egress 规则（照旧走 Docker NAT）。`FIREWALL_INTRANET_CIDRS` 留空时受限用户只剩 RETURN + pool DROP + 最终 DROP（无转发目标）。
+  `-o br-+` / `-o docker0` 的 RETURN 在 pool DROP / intranet ACCEPT **之前**（否则内网 CIDR 若含 `10/8` 会绕过 DOCKER-ISOLATION 让受限用户可达其它 FDE 桥 / 后端网络）；pool DROP 在 intranet ACCEPT 之前（pool range ≠ allow range）；最终 `-s <FDE CIDR> -j DROP` 兜底，且因为全局 `ESTABLISHED,RELATED ACCEPT` 在所有受限规则**之后**才输出，它一被翻成受限就断掉已建立的出站连接（回包仍由那条末尾 ACCEPT 放行）。`internet_access_enabled = true` 的用户**不生成** egress 规则（照旧走 Docker NAT）。`FIREWALL_INTRANET_CIDRS` 留空时受限用户只剩 RETURN + pool DROP + 最终 DROP（无转发目标）。
 - **写盘纪律（issue #1163）**：reconciler 一拍把生成的文本与盘上现有文件比对，**只在字节不同时才重写**（字节相同的一拍只对文件 `utimes`——足够触发宿主 path unit 重放，但不重新 fsync）；path unit 本来就在每次 touch 时重放。校验 fail-closed：`fde_networks` 里某行 subnet 若 `parseCidr` 失败、或不落在 `ipamPools` 内 ⇒ 抛错、**不写盘**（保留 last-known-good 文件）。
 
 **③ 幂等**：规则由 reconciler 从 `fde_networks` **全量纯函数生成**（同 DB 快照 → 字节级相同）。应用时：① 两条自有链先 `iptables -F STATION-INPUT` / `-F STATION-DOCKER-USER` 再按派生结果重建（这两条链是本平台独占，flush 安全）；② 两条 jump 规则（`-A INPUT -j STATION-INPUT`、`-A DOCKER-USER -j STATION-DOCKER-USER`）带 `-m comment --comment "station-fw"` 标记、**先删后插**，不重复堆积。**不 flush INPUT/DOCKER-USER 本体**（避免误删宿主/Docker 既有规则）。
@@ -260,7 +260,7 @@
 **④ fail-closed**：
 
 - 规则生成后先 **dry-run 校验**（逐条 `iptables -C` 或 `iptables-restore --test` 到临时链），全部通过才提交；提交失败**保留上一版已生效规则 + 告警，绝不清空成放行态**。
-- **兜底 DROP**：当规则缺失 / 校验失败 / 应用不完整时，应用脚本**追加一条紧急 catch-all DROP**——对 FDE 两池 `10.200.0.0/16` 与 `10.201.0.0/16`（443 除外）整体收紧到宿主本地端口与 DNAT 路径——**宁可过度收紧**（连 released/未分配段一起挡），**绝不回到放行态**。此兜底 DROP 与「池范围 ≠ 放行范围」不冲突：那条只约束**放行**规则，不约束**兜底拒绝**（方向相反）。
+- **兜底 DROP**：当规则缺失 / 校验失败 / 应用不完整时，应用脚本**追加一条紧急 catch-all DROP**——对 FDE 两池 `10.200.0.0/16` 与 `10.201.0.0/16`（443 除外）整体收紧到宿主本地端口，并在 `STATION-DOCKER-USER` 上阻断它们的**全部**转发出站（一条一般 `-s <pool> -j DROP`，内网也断，使普通非 DNAT 的互联网流量不会从 ESTABLISHED ACCEPT 溜过去）——**宁可过度收紧**（连 released/未分配段一起挡），**绝不回到放行态**。此兜底 DROP 与「池范围 ≠ 放行范围」不冲突：那条只约束**放行**规则，不约束**兜底拒绝**（方向相反）。
 - `FIREWALL_ENABLED=0` 仅限无其它宿主服务的隔离开发机（env §10）。
 
 **⑤ docker 重启 / 宿主重启恢复**：
@@ -280,7 +280,7 @@
 
 - **生成侧（portal）**：`renderFirewallRules` 是 `fde_networks` 的全量纯函数（同一快照字节恒等）；每拍**只在字节不同时重写**，相同则只 `utimes` 文件——正是这一点让宿主 path unit **每拍**（30s）重放而不重复 fsync。校验 fail-closed：subnet 无法 parse 或落在池外 ⇒ 抛错、保留 last-known-good 文件。
 - **安装步骤不在这里重写**：它在 `deploy/firewall/README.md`（+ `README.zh.md`）——脚本装成 `755`、单元进 `/etc/systemd/system/`、`systemctl daemon-reload`、`systemctl enable --now station-firewall.path`、docker drop-in，以及手工验收命令（`iptables -S STATION-INPUT` / `iptables -S STATION-DOCKER-USER`、`iptables -S INPUT | head`、`iptables-restore --test`）。
-- **兜底 DROP 的形状（④，按实现口径）**：规则文件缺失/读不到/为空，或 dry-run / 提交失败时，脚本清空两个 own chain 后改写——`STATION-INPUT`：`ESTABLISHED,RELATED ACCEPT`，再对两个池（`10.200.0.0/16`、`10.201.0.0/16`）各写 `-p tcp --dport 443 ACCEPT` 与 `-j DROP`；`STATION-DOCKER-USER`：`ESTABLISHED,RELATED ACCEPT`，再对两个池各写一条 `-m conntrack --ctstate DNAT -j DROP`。两种路径下跳转都会重挂。退出码：`0` 已应用（或被 `FIREWALL_ENABLED=0` 关掉）· `1` 走了兜底 DROP · `2` `iptables` / `iptables-restore` 缺失。
+- **兜底 DROP 的形状（④，按实现口径）**：规则文件缺失/读不到/为空，或 dry-run / 提交失败时，脚本清空两个 own chain 后改写——`STATION-INPUT`：`ESTABLISHED,RELATED ACCEPT`，再对两个池（`10.200.0.0/16`、`10.201.0.0/16`）各写 `-p tcp --dport 443 ACCEPT` 与 `-j DROP`；`STATION-DOCKER-USER`：对两个池各写一条 `-m conntrack --ctstate DNAT -j DROP` **和**一条一般 `-s <pool> -j DROP`（两者都在 `ESTABLISHED,RELATED ACCEPT` **之前**，所以 FDE 池的普通非 DNAT 转发出站也被阻断——回包 dst 是容器、不匹配 `-s <pool>`，故仍由末尾的 ACCEPT 放行）。两种路径下跳转都会重挂。退出码：`0` 已应用（或被 `FIREWALL_ENABLED=0` 关掉）· `1` 走了兜底 DROP · `2` `iptables` / `iptables-restore` 缺失。
 - **代码不做的事**：没有安装器——单元需运维在每台宿主上装一次（没装之前 portal 写的规则无人应用）；脚本也从不执行 `iptables -F` 于 `INPUT` / `FORWARD` / `DOCKER-USER`，并从不改链默认策略。
 
 ---

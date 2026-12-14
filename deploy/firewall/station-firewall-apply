@@ -11,7 +11,8 @@
 #
 # 幂等：同一份规则文件重复执行得到同一套规则（own chain 先清后写、跳转先删后插）。
 # fail-closed：规则文件缺失/读不到/为空、dry-run 失败、提交失败 ⇒ 写入「兜底 DROP」
-#   （把两个 FDE 池整体收紧，443 例外），并以非零码退出——宁可过度收紧，绝不回到放行态。
+#   （把两个 FDE 池整体收紧：INPUT 面 443 例外，DOCKER-USER 面阻断池的全部转发出站（一般 DROP 在
+#   ESTABLISHED accept 之前，内网也断），并以非零码退出——宁可过度收紧，绝不回到放行态。
 #
 # 安装位置：/usr/local/bin/station-firewall-apply（mode 755，root 执行）。
 # 触发：systemd path unit（rules.v4 被改）+ docker.service drop-in 的 ExecStartPost
@@ -94,8 +95,13 @@ ensure_own_chains() {
 # —— 兜底 DROP（fail-closed）：规则文件缺失/校验失败/应用失败时写的最小收紧规则 ——
 # 形状（deploy-contract.md §4.4 ④）：两个 own chain 各自清空后写入——
 #   STATION-INPUT：放行回包；对两个池各一组「443 ACCEPT + 其余 DROP」（池整体收紧到宿主本地端口）。
-#   STATION-DOCKER-USER：放行回包；对两个池各一条 DNAT DROP（池整体收紧到发布/DNAT 路径）。
-# 兜底用的是**池段**（比期望态宽），这是「拒」的覆盖范围，与「pool range ≠ allow range」不冲突。
+#   STATION-DOCKER-USER：对两个池各一条 DNAT DROP + 一条**一般转发出站 DROP**（`-s <pool> -j DROP`），
+#     再把回包放行（ESTABLISHED,RELATED ACCEPT）放在这些 DROP **之后**。
+# 为什么 DOCKER-USER 的一般 DROP 必须在 ESTABLISHED accept 之前：普通 FDE→互联网流量不是 DNAT ⇒
+#   只有 DNAT DROP 时它匹配不到 DROP、从用户链返回 Docker 转发链后仍可能出网，fail-closed 不成立。
+#   回包 dst 是容器、不匹配 `-s <pool>` ⇒ 仍由后面的 ESTABLISHED accept 放行；宿主本地 443
+#   （Traefik/LLM/agentd→portal internal API）走 INPUT、DNS 不受影响。兜底会阻断 FDE 池的**全部
+#   转发出站**（内网也断——故意过度收紧）。兜底用的是**池段**（比期望态宽），这是「拒」的覆盖范围。
 apply_fallback_drop() {
   local reason="$1"
   warn "fallback DROP engaged: $reason"
@@ -103,13 +109,16 @@ apply_fallback_drop() {
   iptables -F "$CHAIN_INPUT"
   iptables -F "$CHAIN_DOCKER_USER"
   iptables -A "$CHAIN_INPUT" -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
-  iptables -A "$CHAIN_DOCKER_USER" -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
   local pool
   for pool in "$POOL_DEFAULT" "$POOL_LARGE"; do
     iptables -A "$CHAIN_INPUT" -s "$pool" -p tcp --dport 443 -j ACCEPT
     iptables -A "$CHAIN_INPUT" -s "$pool" -j DROP
+    # 一般转发出站 DROP：必须排在下面的 DOCKER-USER ESTABLISHED accept 之前（否则普通出网站回放行态）。
     iptables -A "$CHAIN_DOCKER_USER" -s "$pool" -m conntrack --ctstate DNAT -j DROP
+    iptables -A "$CHAIN_DOCKER_USER" -s "$pool" -j DROP
   done
+  # DOCKER-USER 回包放行放最后：回包 dst 是容器、不匹配 -s <pool>，故仍由这条 accept 放行。
+  iptables -A "$CHAIN_DOCKER_USER" -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
   install_jumps
 }
 

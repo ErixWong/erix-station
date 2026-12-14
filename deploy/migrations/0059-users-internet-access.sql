@@ -1,8 +1,9 @@
 -- 0059-users-internet-access.sql —— 按用户的「外网访问」开关（issue #1163，Milestone A）
 --
 -- 语义：`internet_access_enabled = true` ⇒ 允许该用户访问外网（= 今天的现状，谁都不拦）；
---       `false` ⇒ 只允许内网——**本里程碑不执行它**，由后续里程碑由宿主防火墙按该用户的
---       FDE 子网落地。本单只把这一位存进库、经管理 API 可改、管理台可勾选。
+--       `false` ⇒ 只允许内网——执行已落地：portal reconciler 据这一位生成 rules.v4，宿主 `deploy/firewall/`
+--       的 systemd 单元按该用户 FDE 子网应用（前提宿主已装该单元，见 deploy/firewall/README.md）；翻成受限即断既有出站连接。
+--       本迁移只把这一位存进库、经管理 API 可改、管理台可勾选。
 --
 -- 为什么默认 **true**（而不是 false）：
 --   ① 零行为变化——`true` 就是今天的行为（现在根本没有外网拦截），上线后没有任何账号被新拦下；
