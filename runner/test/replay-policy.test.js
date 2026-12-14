@@ -74,7 +74,6 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createRequire } from 'node:module';
 import { runToolLoop } from 'erix-agent';
 import { createShellTools } from '../lib/shell-tools.js';
 import { createStationFileTools } from '../lib/file-tools.js';
@@ -473,22 +472,19 @@ test('#288：shell 的工具定义必须**显式**声明 replay:"unsafe"（顶�
   assert.ok(['safe', 'unsafe'].includes(schema.replay));
 });
 
-test('#288 刻意保守：上游 createFileTools 未标注 replay ⇒ 5 个文件工具挂起时同样不重放（不是漏配）', async () => {
-  const upstreamRequire = createRequire(import.meta.url);
-  const pkgRoot = path.dirname(path.dirname(upstreamRequire.resolve('erix-agent')));
-  // erix-agent 0.29.0 在 `src/tools/` 下新增了**子目录** `delegation/`（派生工具面，本站不接）：
-  // 旧的 `readdirSync` 平铺读法会对目录调 `readFileSync` ⇒ EISDIR。改成**递归**收集 `.js`，
-  // 判据强度不变（仍是「上游工具源码里一个 `replay:` 标注都没有」），且覆盖面比原来更大。
-  const collectToolSources = (dir) => fs.readdirSync(dir, { withFileTypes: true })
-    .flatMap((entry) => {
-      const full = path.join(dir, entry.name);
-      if (entry.isDirectory()) return collectToolSources(full);
-      return entry.name.endsWith('.js') ? [fs.readFileSync(full, 'utf8')] : [];
-    });
-  const upstreamSrc = collectToolSources(path.join(pkgRoot, 'src', 'tools')).join('\n');
-  assert.match(upstreamSrc, /createFileTools|file-tools/i, '上游文件工具源码要读得到（包结构变了就更新本读点）');
+test('#288 刻意保守：本站跑的文件工具未标注 replay ⇒ 5 个文件工具挂起时同样不重放（不是漏配）', async () => {
+  // 工单 feat-261214-15：0.38.0 上本格变红——但**不是因为文件工具变了**。旧读点扫的是整个
+  // `node_modules/erix-agent/src/tools/**`（一个代理：当时文件工具就住在那里），而 0.38 在该目录下
+  // 新增了 `scene-tools.js`，它的第 60 行逐字写着 `replay: "safe"`（那是 deferred 装载工具的声明，
+  // **不是文件工具**）。判据名写的就是「文件工具未标注 replay」，所以扫面改成**本站真的在跑的那份**
+  // 文件工具实现：自 261204-02（V 方案）起是 `runner/lib/vendor/erix-file-tools-0.34.0.js`
+  // （上游 0.34.0 逐字 + 两行 import 适配，见该文件 provenance 头）。强度不变：往那份里加一个
+  // `replay:` 标注仍然当场红。
+  const vendoredFileTools = path.join(RUNNER_DIR, 'lib', 'vendor', 'erix-file-tools-0.34.0.js');
+  const upstreamSrc = fs.readFileSync(vendoredFileTools, 'utf8');
+  assert.match(upstreamSrc, /createFileTools/, '收编的文件工具源码要读得到（路径变了就更新本读点）');
   assert.doesNotMatch(upstreamSrc, /\breplay\s*:/,
-    '上游文件工具源码里没有任何 replay 标注。若将来上游标了 safe，'
+    '本站跑的文件工具源码里没有任何 replay 标注。若将来给它标了 safe，'
     + '本断言变红 = 该重新评估「文件工具挂起时到底要不要重放」');
 
   const schemas = fileSchemas();
