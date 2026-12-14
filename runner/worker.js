@@ -519,6 +519,31 @@ export function buildRecallAssembly({ reviewOnly, foldSlot, readLedgerRows }) {
 }
 
 /**
+ * 工单 261214-17（**真机回归 0.1.86**）：把 `buildSkillTools({perSkillScenes:true})` 产出的场景
+ * 改名成 `skill:<id>`，同时把**执行**重新接回去。
+ *
+ * 为什么不能只 `createScene({id, tools: s.definitions})`（0.1.86 的真机崩点，已复现）：
+ * 引擎的 `createScene` 把传入的 tools 拆成两份——`definitions`（**只留 schema**，`execute` 被剥掉）
+ * 与内部的按名分发表。所以拿一个**已建好的场景**的 `definitions` 再喂一次 `createScene`，
+ * 每条工具都缺 `execute` ⇒ `createScene` 当场 `TypeError` ⇒ worker 起不来 ⇒ `worker_crashed`。
+ * 本机的 fixture 一直是自己造带 `execute` 的工具，所以判据没抓到（评审 nit 说的正是这个盲区）。
+ * 修法：逐条把 `execute` 桥回原场景的 `executeTool`（它内部已绑到该技能自己的 registry
+ * ⇒ 输入校验口径不变）。判据 K9 用**真** `createScene` 产物（definitions 无 execute）钉它。
+ * @param {any[]} scenes `buildSkillTools({perSkillScenes:true}).scenes`
+ * @returns {any[]} 改名后的场景（id = `skill:<原 id>`）
+ */
+export function buildSkillScenes(scenes = []) {
+  return scenes.map((s) => createScene({
+    id: `skill:${s.id}`,
+    summary: s.summary,
+    tools: s.definitions.map((d) => ({
+      ...d,
+      execute: (input, context) => s.executeTool(d.name, input, context),
+    })),
+  }));
+}
+
+/**
  * 工单 261214-17（评审 PR #1139 的 **blocker**）：每轮 `tools` 回调里、场景面之外还要补的那一拨。
  *
  * 为什么必须单独立一个纯函数并导出：`sceneSurface.tools()` **不包含 `scene_tools` 自己**（装载器不属于
@@ -1006,14 +1031,7 @@ async function startRun(msg) {
       msg: `skills unavailable, run continues without them: ${String(err?.message ?? err)}`,
     });
   }
-  const skillScenes = skillTools.scenes.map((s) => createScene({
-    // **id 加命名空间前缀**（评审 PR #1139 的 should-fix）：技能 id 与 MCP server 名共用一个
-    // store，撞名会让整条 run 的装配抛错。`tools` 直接复用引擎已绑好 `execute` 的 `definitions`
-    // （`buildSkillTools` 内部已把每条工具绑到该技能自己的 registry ⇒ 输入校验口径不变）。
-    id: `skill:${s.id}`,
-    summary: s.summary,
-    tools: s.definitions,
-  }));
+  const skillScenes = buildSkillScenes(skillTools.scenes);
   const skillToolNames = new Set(skillScenes.flatMap((s) => s.definitions.map((d) => d.name)));
   // 装载后的执行路由：工具名 → 它所属的技能场景（`scene.executeTool` 内部已绑到该技能自己的
   // registry ⇒ 输入校验口径与今天逐字一致）。
