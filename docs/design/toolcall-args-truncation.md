@@ -1,48 +1,50 @@
-# qwen3.8-flash-next：tool_calls 参数流被提前截断（args > ~4KB 时）
+# qwen3.8-flash-next: the tool_calls argument stream is truncated early (when args > ~4KB)
 
-> **Open observation item · Chinese only — this is the owning page for erix-station#426.** The finding and
+> **Language:** English · [简体中文](toolcall-args-truncation.zh.md)
+
+> **Open observation item · English (authoritative) — this is the owning page for erix-station#426.** The finding and
 > the reproduction command are what this page owns and what stays current; the evidence (model name, gateway
 > stack, upstream engine fingerprint, byte thresholds, timings) was measured on 2026-10-24 and is a value of
 > that day — re-run the script below before you act on a number here.
-> **归档说明（2026-10-28）**：本文件与 `-repro.py` 原本躺在**仓库外**的 `fde_station/` 顶层，10-24 之后两周无人
-> 问津。现按既有规矩入仓。追踪单：**erix-station#426**（上游网关侧，本站改不了，本单是观察 +
-> 承接）。原始位置：`fde_station/toolcall-truncation-report.md` · `fde_station/toolcall-truncation-repro.py`。
-> 复测：`python3 docs/design/toolcall-args-truncation-repro.py --shape nested --bytes 6000 --reps 3`。
+> **Archive note (2026-10-28)**: this file and `-repro.py` originally lay in the `fde_station/` top level, **outside the repo**,
+> untouched for two weeks after 10-24. They are now checked in under the existing rules. Tracking ticket: **erix-station#426**
+> (upstream gateway side, not changeable from this site; this ticket is an observation + a hand-off). Original location: `fde_station/toolcall-truncation-report.md` · `fde_station/toolcall-truncation-repro.py`.
+> Re-test: `python3 docs/design/toolcall-args-truncation-repro.py --shape nested --bytes 6000 --reps 3`.
 
-**报告时间**：2026-10-24 15:00 UTC（本地 23:00）
-**网关**：自建 one-api 网关 `/v1`（主机名见冷层 `~/projects/docs/station-dev-machine.md`；取证事实保留：`nginx/1.29.7 + one-api/new-api`、响应头 `X-Oneapi-Request-Id`）
-**模型**：`qwen3.8-flash-next`
-**上游引擎（据 `system_fingerprint`）**：`vllm-0.30.1rc1.dev558+g0cbac6cd1-pp3-a23a86f6`
-**报告方环境**：客户端 pi 1.20（OpenAI `/v1/chat/completions` 流式），复现脚本见本目录 `toolcall-args-truncation-repro.py`（纯 stdlib，无依赖）
-
----
-
-## 1. 一句话结论
-
-**同一条 SSE 流里，reasoning 分片正常吐完，`tool_calls` 参数刚开始流（只吐出前 10–31 个字符）就断了：没有 `finish_reason`、没有 `[DONE]`、没有 usage 分片。**HTTP 状态仍是 200。客户端只能判定为流被截断（Node/undici 报 `terminated`）。触发条件是 **工具入参 schema 为「数组套对象」的嵌套形状、且参数字符串较长（≳4KB）**；同样长度的内容换成扁平 schema 则完全正常。
+**Report time**: 2026-10-24 15:00 UTC (local 23:00)
+**Gateway**: a self-hosted one-api gateway `/v1` (the hostname is in the cold layer `~/projects/docs/station-dev-machine.md`; forensics facts preserved: `nginx/1.29.7 + one-api/new-api`, response header `X-Oneapi-Request-Id`)
+**Model**: `qwen3.8-flash-next`
+**Upstream engine (per `system_fingerprint`)**: `vllm-0.30.1rc1.dev558+g0cbac6cd1-pp3-a23a86f6`
+**Reporter environment**: client pi 1.20 (OpenAI `/v1/chat/completions` streaming); the reproduction script is `toolcall-args-truncation-repro.py` in this directory (pure stdlib, no dependencies)
 
 ---
 
-## 2. 业务影响
+## 1. One-sentence conclusion
 
-我们一个长会话（连续写代码）里，**只要模型要调用 `edit` 工具（`{path, edits:[{oldText,newText}]}`，newText 是新代码块）就 100% 死在这一处**，客户端重试 3 次也全死在同一处，表现为"这个会话完全无法改文件"。
+**In the same SSE stream, the reasoning chunks stream out completely, and the `tool_calls` arguments break right as they start streaming (only the first 10–31 characters come out): no `finish_reason`, no `[DONE]`, no usage chunk.** The HTTP status is still 200. The client can only judge it as a truncated stream (Node/undici reports `terminated`). The trigger is **a tool-argument schema of the "array-of-objects" nested shape with a long argument string (≳4KB)**; the same-length content with a flat schema is completely normal.
 
-同一会话内 `bash`（扁平 `{command,timeout}`）、`read`、`grep` 全部正常 → 会话上下文、token 数、客户端都没问题。
+---
 
-统计（我们本地 1.2 万+ 次工具调用，按工具分类的失败率）：
+## 2. Business impact
 
-| 工具 | 参数形状 | 成功 | 失败(流截断/连接错误) |
+In one of our long sessions (writing code continuously), **every time the model wants to call the `edit` tool (`{path, edits:[{oldText,newText}]}`, newText being a new code block), it dies 100% at this point**, and 3 client retries all die at the same point, showing up as "this session cannot edit files at all".
+
+Within the same session, `bash` (flat `{command,timeout}`), `read`, and `grep` are all normal → the session context, the token count, and the client are all fine.
+
+Statistics (over 12k tool calls locally, failure rate by tool):
+
+| tool | arg shape | success | failure (stream truncation / connection error) |
 |---|---|---|---|
-| `bash` | 扁平 `{command}` | 3672 | 2 |
-| `read` | 扁平 `{path}` | 267 | 0 |
-| **`edit`** | **嵌套 `{edits:[{oldText,newText}]}`** | **391** | **41** |
-| `write` | 扁平 `{path, content}` | 115 | 2 |
+| `bash` | flat `{command}` | 3672 | 2 |
+| `read` | flat `{path}` | 267 | 0 |
+| **`edit`** | **nested `{edits:[{oldText,newText}]}`** | **391** | **41** |
+| `write` | flat `{path, content}` | 115 | 2 |
 
-失败在时间上从 10-24 12:00 UTC 之后急剧增多（同一小时其他会话还出现 4 次 `Connection error.` 与 `500 {"code":"http_request_failed","message":"请求上游地址失败"}`）。同一天 06:00–08:00 UTC 期间，**同一个 edit 工具、参数量 37 KB 都能正常完成** → 说明这是近期回归/退化，不是我们客户端 schema 一直不兼容。
+Failures spiked sharply in time after 10-24 12:00 UTC (in the same hour, other sessions also hit 4 occurrences of `Connection error.` and `500 {"code":"http_request_failed","message":"请求上游地址失败"}` — the gateway's own Chinese "upstream-address request failed" message). On the same day during 06:00–08:00 UTC, **the same edit tool with a 37 KB payload completed normally** → this indicates a recent regression/degradation, not that our client schema was always incompatible.
 
 ---
 
-## 3. 最小复现（直接可跑）
+## 3. Minimal reproduction (runs directly)
 
 ```bash
 export RELAY_KEY=sk-xxxx
@@ -50,7 +52,7 @@ python3 toolcall-truncation-repro.py --shape nested --bytes 6000 --reps 3   # FA
 python3 toolcall-truncation-repro.py --shape flat   --bytes 20000 --reps 3  # PASS
 ```
 
-请求体（关键部分，`tool_choice` 用 `required` 以保证必定走工具调用路径）：
+Request body (the key parts, `tool_choice` set to `required` to guarantee the tool-call path is taken):
 
 ```json
 {
@@ -77,11 +79,11 @@ python3 toolcall-truncation-repro.py --shape flat   --bytes 20000 --reps 3  # PA
       }
     }
   }],
-  "messages": [{"role": "user", "content": "Call the edit tool with path /tmp/x.js and ONE edit whose newText is exactly the text below verbatim:\n```\n<约 6 KB 的文本>\n```"}]
+  "messages": [{"role": "user", "content": "Call the edit tool with path /tmp/x.js and ONE edit whose newText is exactly the text below verbatim:\n```\n<about 6 KB of text>\n```"}]
 }
 ```
 
-### 失败时流的最後几帧（原文，注意 `arguments` 刚开头就没了）
+### The last few frames of a failing stream (verbatim; note `arguments` dies right at the start)
 
 ```
 data: {"id":"chatcmpl-b04e68c9f765d754",...,"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"/x"}}]},"logprobs":null,"finish_reason":null,"token_ids":null}]}
@@ -90,105 +92,105 @@ data: {"id":"chatcmpl-b04e68c9f765d754",...,"choices":[{"index":0,"delta":{"tool
 
 data: {"id":"chatcmpl-b04e68c9f765d754",...,"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":", \"edits\": "}}]},"logprobs":null,"finish_reason":null,"token_ids":null}]}
 
-<此处连接被关闭：没有 finish_reason=tool_calls、没有 data: [DONE]、没有 usage 帧>
+<the connection is closed here: no finish_reason=tool_calls, no data: [DONE], no usage frame>
 ```
 
-**注意断点位置**：正好停在 `{"path": "/tmp/x.js", "edits": ` 之后，也就是**即将开始吐嵌套数组第一个元素**的位置。
+**Note the break point**: it stops exactly after `{"path": "/tmp/x.js", "edits": `, i.e. **right where it is about to start emitting the first element of the nested array**.
 
-### 用于定位的失败请求 ID（都是同一 payload，`X-Oneapi-Request-Id`）
+### Failing request IDs used for localization (all the same payload, `X-Oneapi-Request-Id`)
 
-| 时间 (UTC) | X-Oneapi-Request-Id | 结果 |
+| time (UTC) | X-Oneapi-Request-Id | result |
 |---|---|---|
-| 10-24 14:42:20 | `20261024224219915077284uCIIKgMe` | 流在 args 第 31 字符处断 |
-| 10-24 14:57:25 | `20261024225725974201641lF1mAISo` | 同上（args=31，29–41s） |
+| 10-24 14:42:20 | `20261024224219915077284uCIIKgMe` | stream breaks at the 31st character of args |
+| 10-24 14:57:25 | `20261024225725974201641lF1mAISo` | same as above (args=31, 29–41s) |
 
 ---
 
-## 4. 控制变量实验（各 3 次）
+## 4. Controlled-variable experiments (3 runs each)
 
-模型 / prompt / max_tokens / tools 数量全部相同，只改**一个**变量。
+Model / prompt / max_tokens / tool count all identical, changing only **one** variable.
 
-### 4.1 参数长度（嵌套 schema，其余不变）
+### 4.1 Argument length (nested schema, everything else unchanged)
 
-| newText 大小 | 通过 | 观察 |
+| newText size | pass | observation |
 |---|---|---|
-| 0.9 KB | 3/3 | 正常 |
-| 1.9 KB | 3/3 | 正常 |
-| 2.8 KB | 2/3 | 开始偶发 |
+| 0.9 KB | 3/3 | normal |
+| 1.9 KB | 3/3 | normal |
+| 2.8 KB | 2/3 | starts to fail intermittently |
 | 3.8 KB | 1/3 | |
-| 4.5 KB | **0/5** | 全部 args 停在 10–31 字符 |
+| 4.5 KB | **0/5** | all args stop at 10–31 characters |
 | 5.8 KB | **0/3** | |
 | 9.9 KB | **0/3** | |
 
-### 4.2 schema 形状（同一段 5.8 KB 文本，只改 schema）
+### 4.2 Schema shape (the same 5.8 KB text, only the schema changed)
 
-| schema | 结果 |
+| schema | result |
 |---|---|
-| 嵌套 `edits:[{oldText,newText}]` | **1/3 通过** |
-| 扁平 `{path, content}`（同长度内容） | **3/3 通过** |
-| 扁平 `{path, content}`，**20 KB** | **3/3 通过**（77/115/62 s，完整 `finish_reason=tool_calls` + usage） |
-| 扁平 `{command}`，**40 KB** | **3/3 通过**（111 s） |
+| nested `edits:[{oldText,newText}]` | **1/3 pass** |
+| flat `{path, content}` (same-length content) | **3/3 pass** |
+| flat `{path, content}`, **20 KB** | **3/3 pass** (77/115/62 s, full `finish_reason=tool_calls` + usage) |
+| flat `{command}`, **40 KB** | **3/3 pass** (111 s) |
 
-→ **不是总输出长度、不是 SSE 分片大小、不是超时**：40 KB 的扁平参数（生成 111 秒）都能过；6 KB 的嵌套参数 15 秒就断。
+→ **not the total output length, not the SSE chunk size, not a timeout**: a 40 KB flat argument (111 s to generate) passes; a 6 KB nested argument breaks at 15 s.
 
-### 4.3 拆成多个数组元素也没用
+### 4.3 Splitting into multiple array elements does not help either
 
-同样 5.8 KB，切成 `edits[0..3]` 4 个元素（每段 1.4 KB）：**0/3 通过** → 决定因素是**嵌套 args 的总长度**，不是单个字段长度。
+The same 5.8 KB, cut into 4 `edits[0..3]` elements (1.4 KB each): **0/3 pass** → the deciding factor is **the total length of the nested args**, not the length of any single field.
 
-### 4.4 其它变量（嵌套 + 5.8 KB，均**失败**，即与这些因素无关）
+### 4.4 Other variables (nested + 5.8 KB, all **fail**, i.e. unrelated to these factors)
 
-- `reasoning_effort: "none"`（完全关掉思考）→ 仍失败
-- 把内容压成单行、去掉所有 `\n` → 仍失败
-- 5800 个字符纯 `x`（无结构无换行）→ 仍失败
-- 提示词从 1.3k token 加大到 25k token → 只让阈值略微变差（小参数仍 2/3 通过），**不是**主因
+- `reasoning_effort: "none"` (thinking fully off) → still fails
+- Compressing the content to a single line, removing all `\n` → still fails
+- 5800 characters of plain `x` (no structure, no newlines) → still fails
+- Growing the prompt from 1.3k to 25k tokens → only slightly worsens the threshold (small arguments still 2/3 pass), **not** the main cause
 
-### 4.5 非流式
+### 4.5 Non-streaming
 
-同一请求 `"stream": false` → 12–13 s 后 **`RemoteDisconnected`（连接被关，没有任何响应体）**；网关侧偶发直接返回
-`500 {"code":"http_request_failed","message":"请求上游地址失败","type":"system_error"}`。
+The same request with `"stream": false` → after 12–13 s **`RemoteDisconnected` (the connection is closed, no response body at all)**; on the gateway side it sometimes returns directly
+`500 {"code":"http_request_failed","message":"请求上游地址失败","type":"system_error"}` (the gateway's own Chinese "upstream-address request failed" message).
 
-### 4.6 同网关、同 schema，换模型
+### 4.6 Same gateway, same schema, swap the model
 
-| 模型 | 嵌套 schema + 5.8 KB args |
+| model | nested schema + 5.8 KB args |
 |---|---|
 | `qwen3.8-flash-next` | **0/3** |
-| `kimi-for-coding` | **3/3 通过**（28–35 s，完整 args + usage） |
-| `deepseek-flash` | 请求报错（该 key 无权/不可用，未纳入结论） |
+| `kimi-for-coding` | **3/3 pass** (28–35 s, full args + usage) |
+| `deepseek-flash` | request errors (that key has no permission / is unavailable, not included in the conclusion) |
 
 ---
 
-## 5. 归因：是网关还是 vLLM？
+## 5. Attribution: gateway or vLLM?
 
-**目前证据只能推到"网关之后的那条 `qwen3.8-flash-next` serving 通道"，但三条独立证据都指向 vLLM 侧的 tool-call 解析/流式路径，网关大概率只是受害者：**
+**Current evidence reaches only as far as "the `qwen3.8-flash-next` serving channel behind the gateway"; but three independent pieces of evidence all point to vLLM's tool-call parsing / streaming path, and the gateway is most likely just a victim:**
 
-1. **断点是结构化的，不是字节/时间相关的。** 每次断都停在 `"edits": ` 之后、嵌套数组第一个元素开始之前。反向代理按缓冲/超时截断不会恰好对齐 JSON 结构边界；vLLM 的 tool-call parser（`tool_call_parser`，hermes/qwen 之类）**开始解析数组元素**的位置正是这个点。
-2. **同样长度/同样时长的扁平参数 40 KB、111 s 都能完整通过同一条网关连接** → 排除 nginx/one-api 的缓冲、`proxy_read_timeout`、SSE 分片大小这类通用限制。
-3. **同网关换模型（kimi-for-coding）同 schema 同长度 3/3 通过** → 排除网关到客户端的链路、排除 schema 本身不被支持。
-4. 非流式下是 **`RemoteDisconnected` / 上游 500 `http_request_failed`「请求上游地址失败」**——这是网关连不上/被上游掐断的表现，方向是 **网关 → vLLM**，与"vLLM 处理该请求时 worker/请求级异常退出"一致。
-5. 间歇性"偶发能过"（4 KB 档 1/3、2/3）与**多实例/多 worker 路由**一致：某些实例（或某版本实例）有此问题。
+1. **The break point is structural, not byte- or time-related.** Every break stops after `"edits": `, before the first element of the nested array begins. A reverse proxy truncating on buffer/timeout would not align exactly with a JSON structural boundary; the position where vLLM's tool-call parser (`tool_call_parser`, hermes/qwen and the like) **starts parsing the array elements** is exactly this point.
+2. **Flat arguments of the same length / duration — 40 KB, 111 s — pass completely through the same gateway connection** → this rules out generic limits such as nginx/one-api buffering, `proxy_read_timeout`, and SSE chunk size.
+3. **Same gateway, swap the model (kimi-for-coding), same schema and length, 3/3 pass** → this rules out the gateway-to-client link and rules out the schema itself being unsupported.
+4. In non-streaming mode it is **`RemoteDisconnected` / an upstream 500 `http_request_failed` 「请求上游地址失败」** (the upstream gateway's own Chinese message) — this is the gateway failing to connect / being cut off by the upstream; the direction is **gateway → vLLM**, consistent with "a worker/request exits abnormally while vLLM is handling the request".
+5. The intermittent "occasionally passes" (1/3, 2/3 at the 4 KB tier) is consistent with **multi-instance / multi-worker routing**: certain instances (or instances of certain versions) have this problem.
 
-**残留不确定性**（我们看不到服务端，无法排除）：网关对这条通道单独配了缓冲或超时；或网关↔该上游之间的中间层（LB/侧车）问题。
+**Residual uncertainty** (we cannot see the server side, cannot rule it out): the gateway has a buffer or timeout configured specifically for this channel; or a problem in a middle layer (LB / sidecar) between the gateway and that upstream.
 
-### 请上游帮忙做的三个判定实验（任一即可定死）
+### Three decisive experiments we ask upstream to run (any one pins it down)
 
-1. **直连 vLLM 绕过网关**跑 `toolcall-truncation-repro.py --shape nested --bytes 6000`：
-   `RELAY_BASE=http://<vllm-host>:<port>/v1`。若同样断 → **vLLM 侧确认**；若完整返回 → 回头查该通道的网关/LB 配置。
-2. **查 vLLM 侧日志**（第 3 节两个请求 ID 对应时刻，UTC 14:42:20 与 14:57:25）：请重点看 tool-call / structured-output 解析是否抛异常、请求是否被 retracted、worker 是否重启/OOM。
-3. **临时关掉 tool-call 解析**（去掉 `--tool-call-parser`，或换 `--enable-auto-tool-choice` 之外的解析器）再跑同一请求：若不再截断，即为解析器问题，可直接定位到版本 `0.30.1rc1.dev558+g0cbac6cd1`（并请与上一个可用 build 对比——我们 10-24 06:00–08:00 UTC 之前用同一 payload 37 KB 都能跑通，说明是这之间的回归）。
-
----
-
-## 6. 我们这边的临时规避（不需要上游改动）
-
-1. 让模型把大改动拆成多次小 `edit`：**单次调用 args ≤ ~2 KB**（实测 3/3 稳定）。
-2. 整文件重写改用 `write`（扁平 `{path, content}`）：20–40 KB 实测可用。
-3. 应急可临时切到 `kimi-for-coding`（该场景 3/3 通过，延迟约 2 倍）。
-
-（注：客户端重试对这个故障**无用**——同一 payload 是确定性的，重试只是重复烧 token。）
+1. **Connect to vLLM directly, bypassing the gateway**, run `toolcall-truncation-repro.py --shape nested --bytes 6000`:
+   `RELAY_BASE=http://<vllm-host>:<port>/v1`. If it breaks the same way → **confirmed on the vLLM side**; if it returns completely → go back and check the gateway/LB config for this channel.
+2. **Check the vLLM-side logs** (at the moments of the two request IDs in §3, UTC 14:42:20 and 14:57:25): please focus on whether tool-call / structured-output parsing throws, whether requests are retracted, and whether workers restart / OOM.
+3. **Temporarily disable tool-call parsing** (drop `--tool-call-parser`, or switch to a parser other than under `--enable-auto-tool-choice`) and rerun the same request: if it no longer truncates, it is a parser problem, directly localized to version `0.30.1rc1.dev558+g0cbac6cd1` (and please compare with the last working build — before 10-24 06:00–08:00 UTC we ran the same payload at 37 KB through fine, indicating a regression introduced in between).
 
 ---
 
-## 附：本目录文件
+## 6. Our temporary workarounds (no upstream change needed)
 
-- `toolcall-args-truncation-repro.py` — 复现脚本（Python 3.8+，仅标准库）。`--shape nested|flat|both`、`--bytes`、`--reps`、`--no-stream`、`--raw`（把失败 SSE 原文写到 `failed.sse`）。
-  判据：`PASS = 收到 finish_reason=tool_calls 且 args 长度 ≥ 期望的 90%`。
+1. Have the model split large changes into multiple small `edit`s: **args ≤ ~2 KB per call** ([measured] 3/3 stable).
+2. Switch whole-file rewrites to `write` (flat `{path, content}`): 20–40 KB [measured] usable.
+3. For emergencies, temporarily switch to `kimi-for-coding` (3/3 pass in this scenario, ~2× latency).
+
+(Note: client retries are **useless** for this fault — the same payload is deterministic, so retrying only burns tokens again.)
+
+---
+
+## Appendix: files in this directory
+
+- `toolcall-args-truncation-repro.py` — the reproduction script (Python 3.8+, standard library only). `--shape nested|flat|both`, `--bytes`, `--reps`, `--no-stream`, `--raw` (writes the failing SSE verbatim to `failed.sse`).
+  Criterion: `PASS = received finish_reason=tool_calls and the args length ≥ 90% of the expected`.

@@ -1,119 +1,111 @@
-# 平台技能快照与回滚（issue #946 阶段1–3）
+# Platform Skill Snapshots and Rollback (issue #946 phases 1–3)
 
-> **Living reference · Chinese only.** The model, the user ruling and the migration rules on this page are current — this is the owning page for platform skill snapshots and rollback (#946). What is dated: versions, image digests, container/counts and the "what was verified that day" statements — those are values of the day they were measured (the first landing was measured on 2026-11-29; re-verify a number before you act on it). The packaging surface is described in [`capability-market.md`](capability-market.md).
+> **Language:** English · [简体中文](skill-snapshot.zh.md)
 
-> 定位：把「技能」从**镜像里的一份 + 用户空间可写**改成**平台持有、按 FDE 授权物化的只读快照**。
-> 用户裁决：**只允许平台审核发布的技能**——关掉 `~/.erix/skills` 与项目 `<cwd>/.erix/skills` 两条
-> 用户可写通道。本文是该模型的单一说明；`capability-market.md` 讲市场契约，本文讲**落点与版本**。
+> **Living reference · English (authoritative).** The model, the user ruling and the migration rules on this page are current — this is the owning page for platform skill snapshots and rollback (#946). What is dated: versions, image digests, container/counts and the "what was verified that day" statements — those are values of the day they were measured (the first landing was measured on 2026-11-29; re-verify a number before you act on it). The packaging surface is described in [`capability-market.md`](capability-market.md).
 
-## 1. 为什么改（旧模型的三宗问题）
+> Positioning: change "skills" from **a copy baked into the image + writable in user space** to **a read-only snapshot held by the platform, materialized per FDE authorization**.
+> User ruling: **only skills reviewed and published by the platform are allowed** — closing the two user-writable channels `~/.erix/skills` and the project's `<cwd>/.erix/skills`.
+> This document is the single statement of that model; `capability-market.md` covers the market contract, this one covers **the landing point and the versioning**.
 
-旧模型（#363）：技能 `COPY` 进 FDE 镜像的 `/opt/erix/skills`（bundled 通道），worker 只传 `bundledDir`。
-- **用户能塞自己的技能**：loader 原生优先级 `project > ~/.erix/skills > bundled`，把同名技能丢进
-  `~/.erix/skills` 即秒级覆盖镜像版——这是「免重建镜像的迭代通道」，但也是**平台管不到的旁路**。
-- **技能版本 = 镜像版本**：改一个技能要重建整个 FDE 镜像（dotnet 分层，分钟级），无法细粒度回滚。
-- **平台审核形同虚设**：只要用户空间可写，"平台审核发布"这条约束就不成立。
+## 1. Why change (the three sins of the old model)
 
-## 2. 新模型：只读快照挂载 + 内容哈希指针
+Old model (#363): skills were `COPY`-d into the FDE image's `/opt/erix/skills` (the bundled channel), and the worker passed only `bundledDir`.
+- **Users could slip in their own skills**: the loader's native precedence `project > ~/.erix/skills > bundled` — dropping a same-named skill into `~/.erix/skills` overrode the image version in seconds. This was an "iteration channel that needs no image rebuild," but also **a side path the platform cannot govern**.
+- **Skill version = image version**: changing one skill meant rebuilding the whole FDE image (dotnet layering, on the order of minutes), with no fine-grained rollback.
+- **Platform review was a formality**: as long as user space was writable, the constraint "reviewed and published by the platform" did not hold.
 
-### 2.1 挂载（jail 单一真值）
+## 2. The new model: read-only snapshot mount + content-hash pointer
 
-新增一条**语义独立于用户空间**的平台 ro 挂载（照 `platform/git` 的样子）：
+### 2.1 The mount (the single source of truth in the jail)
 
-```
-宿主 <userSpaceRoot>/<fde>/platform/skills   →   容器 /run/erix/skills   （ro）
-```
-
-- 定义在 `portal/shared/jail-mounts.js` 的 `JAIL_MOUNTS`（key=`skills`，`runCwdAllowed:false`，`readOnly:true`）。
-- provisioner 的 `ensureUserSpaceMountDirs` 为每个 FDE 建宿主目录（root:root 0755，portal 独占写，FDE 只读穿越）。
-- `deploy/fde-proxy/server.js` 的字段级 allowlist 显式放行这条 ro bind（deny-by-default 下不列它 create 会被拒）。
-  源的判据是**全等**而不是后缀（评审 #947④）：必须等于 `<fdeRootHost>/platform/skills`（`path.resolve` 后逐字相等）。
-  旧的 `src.endsWith('/platform/skills')` 会让**同一 FDE 内**任何以该后缀结尾的路径（`<fde>/projects/x/platform/skills`、
-  `<fde>/home/.../platform/skills`）蒙混过关，把只读快照挂载点指到 FDE 自己写得动的目录。
-
-### 2.2 快照与指针（`skill-snapshot.js`）
-
-挂载根下**不是**平铺技能，而是「内容哈希快照 + active 指针」（否则没法回滚）：
+Add a platform ro mount whose **semantics are independent of user space** (modeled after `platform/git`):
 
 ```
-<root>/active.json                ← {"active":"<hash>"}（原子切：tmp + rename）
-<root>/snapshots/<hash>/…         ← 内容哈希命名的不可变快照（一份 hash = 一份全量技能集）
-<root>/snapshots/<hash>/<slug>/…  ← 快照内每个技能一个 slug 目录（loader 扫的就是这一层）
+host <userSpaceRoot>/<fde>/platform/skills   →   container /run/erix/skills   (ro)
 ```
 
-- 权威模块：`portal/shared/skill-snapshot.js`（portal 写侧：`computeBundleHash` / `writeSnapshotBundle` / `activateSnapshot` / `deactivateSnapshot` / `readActiveHash` / `activeSnapshotDir`）。
-  读侧 `readActiveHash` **只接受 64 位小写 hex**（`/^[0-9a-f]{64}$/`）：`active.json` 是盘上普通文件，
-  里面是什么就被原样拼进 `skillsDir`，一个 `../../../../home/erix/.erix/skills` 就能把刚关掉的用户/项目
-  通道又打开（评审 #947①）；形状不对一律当「没有 active」⇒ worker 拿占位路径、仍是零技能。
-- 只读镜像：`runner/lib/skill-snapshot.js`（runner 读侧；跨镜像构建上下文不通，逐字镜像 + 测试钉同步，沿用 #586 `build-info.js` 先例）。
-- `writeSnapshotBundle`：tmp 目录 + rename 原子就位；同 hash 已存在 ⇒ 幂等不重写。
-- `activateSnapshot`：只认已存在的快照目录；tmp + rename 原子切 `active.json`。
+- Defined in `JAIL_MOUNTS` in `portal/shared/jail-mounts.js` (key=`skills`, `runCwdAllowed:false`, `readOnly:true`).
+- The provisioner's `ensureUserSpaceMountDirs` creates the host directory for each FDE (root:root 0755, portal writes exclusively, FDE traverses read-only).
+- The field-level allowlist in `deploy/fde-proxy/server.js` explicitly permits this ro bind (under deny-by-default, a create is rejected if it is not listed).
+  The criterion for the source is **exact equality**, not a suffix (review #947④): it must equal `<fdeRootHost>/platform/skills` (byte-for-byte equal after `path.resolve`).
+  The old `src.endsWith('/platform/skills')` let **any path within the same FDE** ending in that suffix (`<fde>/projects/x/platform/skills`,
+  `<fde>/home/.../platform/skills`) slip through, pointing the read-only snapshot mount at a directory the FDE itself can write.
 
-### 2.3 worker 关通道（`runner/worker.js`）
+### 2.2 Snapshot and pointer (`skill-snapshot.js`)
 
-loader 语义：`skillsDir` **一旦被传就只认那一个目录**（忽略 home / project / bundled）。所以 worker：
+Under the mount root there are **not** flat skills, but "a content-hash snapshot + an active pointer" (otherwise there is no way to roll back):
 
-- 传 `skillsDir = <挂载根>/snapshots/<active>`（`platformSkillsDir()` 从 `active.json` 解析），
-- **不传 `bundledDir`**。
+```
+<root>/active.json                ← {"active":"<hash>"} (atomic swap: tmp + rename)
+<root>/snapshots/<hash>/…         ← an immutable snapshot named by content hash (one hash = one full skill set)
+<root>/snapshots/<hash>/<slug>/…  ← within the snapshot, one slug directory per skill (this is the layer the loader scans)
+```
 
-于是 `~/.erix/skills` 与 `<cwd>/.erix/skills` 两条用户通道**关闭**（C1 判据）。没有 active 快照时
-`platformSkillsDir()` 返回一个**不存在的路径** ⇒ loader 扫到零技能、通道仍是关的（绝不能传 `undefined`，
-否则 loader 回默认三目录、通道又开）。`STATION_SKILLS_DIR` 语义从「镜像内置目录」改为「平台技能挂载根」
-（默认容器 `/run/erix/skills`）。
+- Authoritative module: `portal/shared/skill-snapshot.js` (the portal write side: `computeBundleHash` / `writeSnapshotBundle` / `activateSnapshot` / `deactivateSnapshot` / `readActiveHash` / `activeSnapshotDir`).
+  The read side `readActiveHash` **accepts only 64 lowercase hex characters** (`/^[0-9a-f]{64}$/`): `active.json` is an ordinary file on disk,
+  and whatever is inside it is concatenated straight into `skillsDir`, so a single `../../../../home/erix/.erix/skills` would reopen the user/project
+  channel we just closed (review #947①); any wrong shape is treated uniformly as "no active" ⇒ the worker gets a placeholder path and there are still zero skills.
+- Read-only mirror: `runner/lib/skill-snapshot.js` (the runner read side; the build context does not span images, so it is a verbatim mirror + tests pin the sync, following the #586 `build-info.js` precedent).
+- `writeSnapshotBundle`: a tmp directory + rename, placed atomically; if the same hash already exists ⇒ idempotent, no rewrite.
+- `activateSnapshot`: accepts only an existing snapshot directory; tmp + rename switches `active.json` atomically.
 
-## 3. 市场改向（`portal/src/market.js`）
+### 2.3 The worker closes the channels (`runner/worker.js`)
 
-- `materializeSkillsSnapshotForFde`：把某 FDE 当前**已启用**的技能（`inst.enabled = true`）从库里读出来，拼 `<slug>/`
-  前缀成一份 bundle，`writeSnapshotBundle` + `activateSnapshot`。**按整个技能集重建一份快照**，不是按单技能写目录。
-- **快照 = 已启用集合**（评审 #947②）：停用的技能**根本不入快照**。旧口径是「全量已装（含停用）都进去，
-  靠 `capabilities.json` 的 `enabled` → worker `excludeSkillIds` 拦装配」，但那是 **fail-open**：
-  `runner/lib/capability-index.js` 在清单缺失/坏形时只会产生**空排除表**，停用技能照样能被装配。
-  不在盘上 ⇒ 这条 fail-open 面消失；`excludeSkillIds` **保留作第二层**（盖「已停用但快照尚未重建」那个窗口）。
-- `installCapability` / `uninstallCapability`：先落账（DB 是唯一真相），事务提交后**重建快照**；
-  同集 ⇒ 同哈希 ⇒ 幂等；集变 ⇒ 新哈希就位 + active 切过去，**旧快照保留 ⇒ 可回滚**。
-- 重建失败 ⇒ **fail-closed**（评审 #947③）：`deactivateSnapshot` 删掉 `active.json` 指针 ⇒ 该 FDE 这一轮是
-  「零技能」，下一次任何变更追平。旧行为是只 `log.warn` 留着旧指针 ⇒ 刚卸载的技能仍在旧 active 快照里、
-  照样可调（越权且静默）。零技能响亮地失败，比越权静默错好。
-- **并发：per-FDE advisory lock**（评审 #947⑤）：物化的「查库 → 写快照 → 切指针」整段包在一个事务里，
-  开头 `SELECT pg_advisory_xact_lock(hashtext('skills-snapshot:' || fdeId))`（写法沿用 `portal/src/sessions.js`
-  的 `llm-binding:` 先例，key 带前缀以免共用 hashtext 空间相顶）。`activateSnapshot` 是无条件覆盖写，
-  不锁就会「A 查库 → B 查库 → B 切 → A 切」⇒ 先起跑的旧集合把新指针盖回去（静默的「装了但看不见」）。
-  锁随 COMMIT/ROLLBACK 释放；提交前失败 ⇒ 指针未切（残留的 `<hash>/` 目录是无害孤儿，同 hash 幂等不 rename）。
-- 启停只改库一行（`enabled`），**不动快照**（重新启用不必重下：内容在库里，下一次重建自然从库取）；
-  停用项在该 FDE 下一次快照重建前仍靠 `capabilities.json` 的 `enabled` → worker 的 `excludeSkillIds`
-  拦装配（纵深防御，第二层）。
-- 旧的 `~/.erix/skills/<slug>/` 写侧函数（`writeSkillDir` / `skillsRootDir`）仅留**读兼容**，
-  但 loader 因 `skillsDir` 已覆盖而**不再看见它**——**旧装的东西现在不可见**（阶段1–3 的已知后果，见 §5）。
+Loader semantics: `skillsDir` **once passed, only that one directory is honored** (home / project / bundled are ignored). So the worker:
 
-## 4. 版本切换与回滚（C3）
+- passes `skillsDir = <mountRoot>/snapshots/<active>` (`platformSkillsDir()` resolves it from `active.json`),
+- **does not pass `bundledDir`**.
 
-切一个 FDE 的技能版本 = 把 `active.json` 指向另一个已存在的 `<hash>` 目录：
+The two user channels `~/.erix/skills` and `<cwd>/.erix/skills` are thus **closed** (the C1 criterion). When there is no active snapshot,
+`platformSkillsDir()` returns a **nonexistent path** ⇒ the loader scans zero skills and the channels are still closed (never pass `undefined`,
+otherwise the loader falls back to the default three directories and the channels reopen). The semantics of `STATION_SKILLS_DIR` change from "a directory baked into the image" to "the platform skills mount root"
+(default container path `/run/erix/skills`).
+
+## 3. Redirecting the market (`portal/src/market.js`)
+
+- `materializeSkillsSnapshotForFde`: reads a given FDE's currently **enabled** skills (`inst.enabled = true`) out of the database, prefixes each with `<slug>/` into one bundle, then `writeSnapshotBundle` + `activateSnapshot`. **It rebuilds one snapshot from the whole skill set**, not by writing a directory per single skill.
+- **Snapshot = the enabled set** (review #947②): a disabled skill **does not enter the snapshot at all**. The old criterion was "everything installed (including disabled) goes in, relying on `capabilities.json`'s `enabled` → the worker's `excludeSkillIds` to block assembly," but that was **fail-open**: `runner/lib/capability-index.js` produces only an **empty exclusion list** when the manifest is missing or malformed, so a disabled skill could still be assembled.
+  Not on disk ⇒ this fail-open surface disappears; `excludeSkillIds` **is kept as a second layer** (covering the window of "already disabled but the snapshot not yet rebuilt").
+- `installCapability` / `uninstallCapability`: write the ledger first (the DB is the single source of truth), and **rebuild the snapshot** after the transaction commits; same set ⇒ same hash ⇒ idempotent; a changed set ⇒ the new hash is placed + active switches to it, **the old snapshot is kept ⇒ rollback is possible**.
+- Rebuild failure ⇒ **fail-closed** (review #947③): `deactivateSnapshot` deletes the `active.json` pointer ⇒ this FDE is "zero skills" for this round, and any later change catches up. The old behavior was only `log.warn` and kept the old pointer ⇒ the just-uninstalled skill was still in the old active snapshot, still callable (over-privileged and silent). Failing loudly with zero skills is better than a silent over-privilege error.
+- **Concurrency: a per-FDE advisory lock** (review #947⑤): the whole materialization span "query the DB → write the snapshot → switch the pointer" is wrapped in one transaction,
+  opening with `SELECT pg_advisory_xact_lock(hashtext('skills-snapshot:' || fdeId))` (the pattern follows the `llm-binding:` precedent in `portal/src/sessions.js`; the key carries a prefix so as not to collide within the shared hashtext space). `activateSnapshot` is an unconditional overwrite;
+  without the lock it becomes "A queries → B queries → B switches → A switches" ⇒ the earlier-starting old set overwrites the new pointer back (a silent "installed but invisible").
+  The lock is released on COMMIT/ROLLBACK; a failure before commit ⇒ the pointer was not switched (the leftover `<hash>/` directory is a harmless orphan, and the same hash is idempotent, no rename).
+- Enable/disable changes only one row in the DB (`enabled`), **touching no snapshot** (re-enabling needs no re-download: the content is in the DB, and the next rebuild naturally pulls it from the DB);
+  a disabled item is still blocked from assembly via `capabilities.json`'s `enabled` → the worker's `excludeSkillIds` until that FDE's next snapshot rebuild (defense in depth, the second layer).
+- The old `~/.erix/skills/<slug>/` write-side functions (`writeSkillDir` / `skillsRootDir`) remain only for **read compatibility**,
+  but the loader **no longer sees them** because `skillsDir` already overrides ⇒ **what was installed the old way is now invisible** (a known consequence of phases 1–3, see §5).
+
+## 4. Version switching and rollback (C3)
+
+Switching an FDE's skill version = pointing `active.json` at another existing `<hash>` directory:
 
 ```
 node scripts/seed-platform-skills.mjs --src <dir> --root <userSpaceRoot>/<fde>/platform/skills [--no-activate]
 ```
 
-- 种子里的 `--no-activate` 只灌新快照不切；随后手工改 `active.json` 或再跑一次不带 `--no-activate` 即切。
-- 因为 bind 的是 `<root>`（整目录），**指针在盘上**，`active.json` 一改 ⇒ **下一次 run 生效、容器不用重建**
-  （`docker inspect` 的 `State.StartedAt` 不变）。这是回滚的核心：新旧快照同在 `<root>/snapshots/` 下，
-  切 `active.json` 即可来回。
+- In the seed, `--no-activate` only loads a new snapshot without switching; afterward, edit `active.json` by hand or run it once more without `--no-activate` to switch.
+- Because what is bound is `<root>` (the whole directory), **the pointer is on disk**: once `active.json` changes ⇒ **it takes effect on the next run, no container rebuild needed**
+  (`State.StartedAt` from `docker inspect` is unchanged). This is the core of rollback: the old and new snapshots both sit under `<root>/snapshots/`,
+  and switching `active.json` goes back and forth.
 
-## 5. 已知后果与运维注意
+## 5. Known consequences and operational notes
 
-- **现有容器需要重建一次才挂上新 bind**：docker 的 bind mount **只在创建容器时生效**
-  （`portal/src/provisioner.js` 的 create body）。已存在的 FDE 容器没有 `/run/erix/skills` 这条挂载 ⇒
-  worker 读不到快照 ⇒ 零技能。要拿到技能必须**重建一次容器**（reconcile/recreate）。这不是 #946 要自动解决的，
-  但升级时**必须**排一次全量重建。
-- **旧 `~/.erix/skills` 内容不再被装配**：老 FDE 里此前用户自装 / 市场旧装的 `~/.erix/skills/<slug>` 现在
-  被 loader 忽略（`skillsDir` 覆盖）。要让某技能重新可见，须经市场重新安装（→ 物化进平台快照）。
-- 镜像不再有 `/opt/erix/skills`（#946 删了 `COPY skills ./skills`）；初始平台技能作为种子放在
-  `deploy/platform-skills/`（目前 `github`），由 `scripts/seed-platform-skills.mjs` 灌成快照。
+- **Existing containers need one rebuild before they get the new bind**: a docker bind mount **takes effect only when the container is created**
+  (the create body in `portal/src/provisioner.js`). An already-existing FDE container has no `/run/erix/skills` mount ⇒
+  the worker cannot read the snapshot ⇒ zero skills. To get skills you **must rebuild the container once** (reconcile/recreate). This is not something #946 automates,
+  but an upgrade **must** schedule one full rebuild.
+- **The old `~/.erix/skills` content is no longer assembled**: in an old FDE, a `~/.erix/skills/<slug>` that the user installed themselves or the market installed the old way is now
+  ignored by the loader (`skillsDir` overrides). To make a skill visible again, it must be reinstalled through the market (→ materialized into the platform snapshot).
+- The image no longer has `/opt/erix/skills` (#946 removed `COPY skills ./skills`); the initial platform skills sit as a seed in
+  `deploy/platform-skills/` (currently `github`), loaded into a snapshot by `scripts/seed-platform-skills.mjs`.
 
-## 6. 判据映射
+## 6. Criterion mapping
 
-- **C1**（用户/项目通道关闭）：`runner/test/skills-channel.test.js`「用户/项目通道关闭」+「反证」两格
-  （单元级）；真机版从 run 的工具清单/日志断言。
-- **C2**（平台快照里的技能可见）：`skill-snapshot.test.js` 装配 + `skills-channel.test.js` github 种子。
-- **C3**（切 active 下次 run 生效、容器不重建）：`skill-snapshot.test.js`「切 active ⇒ activeSnapshotDir 跟变」
-  + 真机 `docker inspect` `State.StartedAt` 不变。
-- **C4**（变异自证）：去掉 worker 的 `skillsDir` 行 ⇒ `skills-channel.test.js`「源契约」格红 + 真机 C1 红。
+- **C1** (the user/project channels are closed): `runner/test/skills-channel.test.js`, the two cases 「用户/项目通道关闭」 + 「反证」 (the verbatim Chinese test names: "user/project channels closed" + "counter-evidence", unit level); the on-machine version asserts from the run's tool inventory / logs.
+- **C2** (skills in the platform snapshot are visible): `portal/test/skill-snapshot.test.js` assembly + the `skills-channel.test.js` github seed (verbatim Chinese test name 「github 种子」).
+- **C3** (switching active takes effect on the next run, container not rebuilt): `portal/test/skill-snapshot.test.js` 「切 active ⇒ activeSnapshotDir 跟变」 (a citation of the test "switch active.json ⇒ activeSnapshotDir follows", verbatim Chinese)
+  + the on-machine `docker inspect` `State.StartedAt` unchanged.
+- **C4** (mutation self-proof): remove the worker's `skillsDir` line ⇒ the 「源契约」 case (verbatim Chinese test name, "source contract") in `skills-channel.test.js` goes red + the on-machine C1 goes red.
