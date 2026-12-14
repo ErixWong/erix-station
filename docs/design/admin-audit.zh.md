@@ -156,7 +156,7 @@
 | `format=csv`（新增） | 导出当前筛选结果（上限 `AUDIT_EXPORT_MAX = 10000` 行；超限**截断并在响应头 `X-Audit-Truncated: 1` 告知**，不静默）。导出本身写一条 `admin.audit_exported`（`details = {filter, rows, truncated}`） |
 
 `GET /api/admin/audit/actions`（新增）：返回 registry 里**全部**动作 `[{action, labelKey, severity, fields}]`，
-供前端做下拉与列渲染。**只读、零审计**（每次挂载都发，同 `prompts/effective-agents-md` 口径）。
+供前端做下拉与列渲染。**只读、零审计**（每次挂载都发，同 `GET /api/admin/prompts` 口径）。
 
 ### 4.2 前端 `AdminAuditView.vue`
 

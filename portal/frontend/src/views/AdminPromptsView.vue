@@ -20,9 +20,7 @@ import {
   formatBytes,
   shortUuid,
   utf8ByteLength,
-  effectiveVerdictOf,
   draftDirtyOf,
-  type EffectiveAgentsMd,
   type PlatformPrompts,
   type PromptFieldKey,
   type ReadonlyPromptKey,
@@ -73,13 +71,15 @@ const cards = computed(() => {
 });
 
 /** 文本框的一手值（DOM 永远是字符串）；换算与判据全在 lib（纯函数，见 `lib/platformPrompts.ts`）。 */
-const drafts = ref<Record<PromptFieldKey, string>>({ addendum: '', agentsMd: '', titlePrompt: '' });
+/** 本页只有两格可编辑：平台提示词正文 + 改名提示词（`addendum` 是文件时代的遗留，页面不再给框）。 */
+type EditablePromptField = Exclude<PromptFieldKey, 'addendum'>;
+
+const drafts = ref<Record<EditablePromptField, string>>({ agentsMd: '', titlePrompt: '' });
 
 function fillFrom(next: PlatformPrompts | null) {
   if (next === null) return;
   // 回填的是**落库那份**（GET 或 PUT 响应），于是"我以为写进去的"与"实际生效的"永不分离。
   drafts.value = {
-    addendum: next.addendum.text,
     // 回填的是**注入正文**（`body`），不是「覆写字段」——这样「页面显示的」与「模型收到的」是同一份。
     agentsMd: next.agentsMd.body,
     titlePrompt: next.titlePrompt.text,
@@ -113,87 +113,10 @@ const updatedAtText = computed(() => {
 /** `updatedBy` 只有 uuid、没有显示名 ⇒ 短 uuid 或「—」，**不许空着**（空着像"没人改过"）。 */
 const updatedByText = computed(() => shortUuid(prompts.value?.updatedBy ?? null) ?? t('admin.prompts.never'));
 
-// ── 当前生效的 ~/AGENTS.md（issue #801：这页要回答「模型现在被说了什么」）────────────
-/** 工位下拉：管理台用户列表里带 `fde_name` 的那些（与「工位内容」页同源同口径）。 */
-const fdeOptions = computed(() => admin.users
-  .filter((u) => typeof u.fde_name === 'string' && u.fde_name !== '')
-  .map((u) => ({ fde_name: u.fde_name as string, login: u.login })));
-const selectedFde = ref('');
-const effective = computed<EffectiveAgentsMd | null>(() => admin.effectiveAgentsMd);
-const effectiveVerdict = computed(() => effectiveVerdictOf(effective.value));
-const showDiskText = ref(false);
-const showExpectedText = ref(false);
-
-async function onFdeChange() {
-  await admin.loadEffectiveAgentsMd(selectedFde.value);
-}
-
-/** 两份文案（盘上那份 / 该有那份）都从生效面取，**不**回落到示例名预览。 */
-const diskText = computed(() => effective.value?.disk.text ?? '');
-const expectedText = computed(() => effective.value?.expected.text ?? '');
-
-/** `unavailable` 那一档的具体原因（state 与 truncated 各一句，**不许**把 null 说成 stale 那句）。 */
-const effectiveUnavailableReason = computed(() => {
-  const it = effective.value;
-  if (it === null) return t('admin.prompts.effective.unavailableReadFailed');
-  if (it.disk.truncated) return t('admin.prompts.effective.unavailableTruncated');
-  switch (it.disk.state) {
-    case 'missing': return t('admin.prompts.effective.unavailableMissing');
-    case 'not_a_file': return t('admin.prompts.effective.unavailableNotAFile');
-    default: return t('admin.prompts.effective.unavailableReadFailed');
-  }
-});
-
-/** 结论那一行：三态各一句（null 走「比对不了」那句，**不**塌成「没跟上」）。 */
-const effectiveVerdictText = computed(() => {
-  switch (effectiveVerdict.value) {
-    case 'ok': return t('admin.prompts.effective.verdictOk');
-    case 'stale': return t('admin.prompts.effective.verdictStale');
-    default: return t('admin.prompts.effective.verdictUnavailable', { reason: effectiveUnavailableReason.value });
-  }
-});
-
-function bytesOrNull(v: number | null): string {
-  return v === null || v === undefined ? t('admin.prompts.unknown') : (formatBytes(v) ?? String(v));
-}
-const effectiveDiskBytesText = computed(
-  () => t('admin.prompts.effective.diskBytes', { bytes: bytesOrNull(effective.value?.disk.bytes ?? null) }),
-);
-const effectiveExpectedBytesText = computed(
-  () => t('admin.prompts.effective.expectedBytes', { bytes: bytesOrNull(effective.value?.expected.bytes ?? null) }),
-);
-const effectiveMtimeText = computed(() => {
-  const raw = effective.value?.disk.mtime ?? null;
-  if (raw === null) return t('admin.prompts.effective.mtimeNever');
-  const at = new Date(raw);
-  return Number.isNaN(at.getTime()) ? t('admin.prompts.effective.mtimeNever') : at.toLocaleString();
-});
-const effectiveDbNoteText = computed(() => {
-  const it = effective.value;
-  return t('admin.prompts.effective.dbNote', {
-    addendum: it?.db.addendumBytes ?? '?', override: it?.db.overrideBytes ?? '?',
-  });
-});
-const effectiveSourceText = computed(() => t('admin.prompts.effective.sourceNote', {
-  source: effective.value?.source === 'db' ? t('admin.prompts.effective.sourceDb') : t('admin.prompts.effective.sourceBuiltin'),
-}));
-/** `reason \u2260 null` 时复用已有 reason 语义另起一句（生效面自己那份 reason）。 */
-const effectiveReasonText = computed(() => {
-  switch (effective.value?.reason) {
-    case 'no_row': return t('admin.prompts.reasonNoRow');
-    case 'read_failed': return t('admin.prompts.reasonReadFailed');
-    case 'read_timeout': return t('admin.prompts.reasonReadTimeout');
-    case 'unknown': return t('admin.prompts.reasonUnknown');
-    default: return null;
-  }
-});
-
-/** 任一草稿偏离落库那份 ⇒ 「重新读取」按钮要说「放弃草稿」（判据在 lib 的 draftDirtyOf）。 */
 const anyDraftDirty = computed(() => {
   const p = prompts.value;
   if (p === null) return false;
-  return draftDirtyOf(drafts.value.addendum, p.addendum.text)
-    || draftDirtyOf(drafts.value.agentsMd, p.agentsMd.body)
+  return draftDirtyOf(drafts.value.agentsMd, p.agentsMd.body)
     || draftDirtyOf(drafts.value.titlePrompt, p.titlePrompt.text);
 });
 /** 「重新读取」成功那一刻的本地时间（null ⇒ 不渲染那一行）。 */
@@ -245,7 +168,7 @@ const READONLY_KEYS: Record<ReadonlyPromptKey, { where: string; cost: string }> 
 };
 
 // ── 保存 ─────────────────────────────────────────────────────────────────────
-function fieldErrorOf(field: PromptFieldKey): string | null {
+function fieldErrorOf(field: EditablePromptField): string | null {
   return admin.promptSaveField === field ? admin.promptSaveErr : null;
 }
 
@@ -255,7 +178,7 @@ function fieldErrorOf(field: PromptFieldKey): string | null {
  * 两处各算一遍就是两本账。`titlePrompt` 不涉物化（响应里那个 0 是恒 0）⇒ 这一行**不出现**，
  * 否则就是说假话。
  */
-function materializeText(field: PromptFieldKey): string | null {
+function materializeText(field: EditablePromptField): string | null {
   if (admin.promptSavedField !== field) return null;
   const count = prompts.value?.materializeEnqueued ?? null;
   switch (admin.promptNotice) {
@@ -267,7 +190,7 @@ function materializeText(field: PromptFieldKey): string | null {
 }
 
 /** 越界的**提前提示**（不是拦截）：草稿字节数超过该格上限。上限没给就什么都不说。 */
-function overLimitText(field: PromptFieldKey): string | null {
+function overLimitText(field: EditablePromptField): string | null {
   const card = cards.value.find((item) => item.field === field);
   const max = card?.maxBytes ?? null;
   if (max === null) return null;
@@ -276,23 +199,22 @@ function overLimitText(field: PromptFieldKey): string | null {
   return bytes > max ? t('admin.prompts.overLimit', { bytes, max }) : null;
 }
 
-function draftBytesText(field: PromptFieldKey): string {
+function draftBytesText(field: EditablePromptField): string {
   return t('admin.prompts.draftBytes', { bytes: utf8ByteLength(drafts.value[field] ?? '') });
 }
 
 /** 保存按钮的唯一禁用条件：正在保存 / 还没加载过 / 草稿连长度都算不出。 */
-function saveDisabled(field: PromptFieldKey): boolean {
+function saveDisabled(field: EditablePromptField): boolean {
   const draft = drafts.value[field];
   return admin.promptSaving || !loaded.value || typeof draft !== 'string';
 }
 
-function saveOf(field: PromptFieldKey): (text: string) => Promise<string | null> {
-  if (field === 'addendum') return admin.saveAddendumPrompt;
+function saveOf(field: EditablePromptField): (text: string) => Promise<string | null> {
   if (field === 'agentsMd') return admin.saveAgentsMdPrompt;
   return admin.saveTitlePrompt;
 }
 
-async function onSave(field: PromptFieldKey) {
+async function onSave(field: EditablePromptField) {
   const draft = drafts.value[field];
   if (saveDisabled(field)) return;
   const err = await saveOf(field)(draft);
@@ -308,10 +230,12 @@ function onFillDefault() {
   drafts.value.agentsMd = def;
 }
 
-/** 「恢复内置」：就是往整段覆写那一格写空串（`{"text":""}`），不是另一个端点。 */
-async function onRestoreBuiltin() {
+/** 「恢复内置」：就是往那一格写空串（`{"text":""}` = 跟随内置），不是另一个端点。 */
+async function onRestoreBuiltin(field: EditablePromptField) {
   if (admin.promptSaving) return;
-  const err = await admin.saveAgentsMdPrompt('');
+  const err = field === 'titlePrompt'
+    ? await admin.saveTitlePrompt('')
+    : await admin.saveAgentsMdPrompt('');
   if (err === null) fillFrom(prompts.value);
 }
 
@@ -323,11 +247,6 @@ async function onReload() {
 onMounted(async () => {
   await admin.loadPlatformPrompts();
   fillFrom(prompts.value);
-  await admin.loadUsers();
-  if (fdeOptions.value.length > 0) {
-    selectedFde.value = fdeOptions.value[0].fde_name;
-    await admin.loadEffectiveAgentsMd(selectedFde.value);
-  }
 });
 </script>
 
@@ -359,42 +278,13 @@ onMounted(async () => {
       <p v-if="reasonText" data-test="prompts-reason" class="text-amber-700">{{ reasonText }}</p>
     </dl>
 
-    <!-- 当前生效的那一份（issue #801）：主视图——回答「模型现在被说了什么」。 -->
-    <div data-test="card-effective" class="grid gap-2 rounded-md border border-black/10 bg-black/[0.02] p-3">
-      <h3 class="text-sm font-medium">{{ t('admin.prompts.effective.title') }}</h3>
-      <p class="max-w-prose text-xs text-black/55">{{ t('admin.prompts.effective.intro') }}</p>
-      <label class="flex flex-col gap-1 text-xs text-black/55">
-        {{ t('admin.prompts.effective.selectFde') }}
-        <select
-          v-model="selectedFde"
-          data-test="effective-fde-select"
-          class="rounded-md border border-black/20 px-2 py-1 text-sm"
-          @change="onFdeChange"
-        >
-          <option v-for="opt in fdeOptions" :key="opt.fde_name" :value="opt.fde_name">
-            {{ opt.fde_name }}（{{ opt.login }}）
-          </option>
-        </select>
-      </label>
-      <p v-if="admin.effectiveAgentsMdLoading" data-test="effective-loading" class="text-xs text-black/50">{{ t('admin.prompts.effective.loading') }}</p>
-      <p v-else-if="fdeOptions.length === 0" data-test="effective-no-fde" class="text-xs text-black/45">{{ t('admin.prompts.effective.noFde') }}</p>
-      <p v-if="admin.effectiveAgentsMdErr" data-test="effective-err" class="syserr text-xs" role="alert">{{ admin.effectiveAgentsMdErr }}</p>
-      <p v-if="effective !== null" data-test="effective-verdict" class="text-xs">{{ effectiveVerdictText }}</p>
-      <p v-if="effective !== null" data-test="effective-bytes" class="text-xs text-black/60">{{ effectiveDiskBytesText }} · {{ effectiveExpectedBytesText }}</p>
-      <p v-if="effective !== null" data-test="effective-mtime" class="text-xs text-black/45">{{ effectiveMtimeText }}</p>
-      <div v-if="effective !== null" class="flex flex-wrap items-center gap-2">
-        <button type="button" data-test="toggle-disk-text" class="rounded-md border border-black/20 px-2 py-1 text-xs" @click="showDiskText = !showDiskText">
-          {{ showDiskText ? t('admin.prompts.effective.hideDisk') : t('admin.prompts.effective.viewDisk') }}
-        </button>
-        <button type="button" data-test="toggle-expected-text" class="rounded-md border border-black/20 px-2 py-1 text-xs" @click="showExpectedText = !showExpectedText">
-          {{ showExpectedText ? t('admin.prompts.effective.hideExpected') : t('admin.prompts.effective.viewExpected') }}
-        </button>
-      </div>
-      <pre v-if="effective !== null && showDiskText" data-test="disk-text" class="max-h-64 overflow-auto rounded-md border border-black/10 bg-black/[0.02] p-2 font-mono text-[11px] whitespace-pre-wrap">{{ diskText }}</pre>
-      <pre v-if="effective !== null && showExpectedText" data-test="expected-text" class="max-h-64 overflow-auto rounded-md border border-black/10 bg-black/[0.02] p-2 font-mono text-[11px] whitespace-pre-wrap">{{ expectedText }}</pre>
-      <p v-if="effective !== null" data-test="effective-db-note" class="text-xs text-black/55">{{ effectiveDbNoteText }} · {{ effectiveSourceText }}</p>
-      <p v-if="effectiveReasonText !== null" data-test="effective-reason" class="text-xs text-amber-700">{{ effectiveReasonText }}</p>
-    </div>
+    <!-- 261214-25：这一行替掉原来的「生效面」卡（issue #801）。那张卡比的是**盘上**的那份文件，
+         而 261214-21 起平台提示词改由 claim ticket 随每次 run 下发、不再物化 ⇒ 盘上那份永远不存在，
+         卡上只剩「比对不了」，还要管理员先选一个工位。这里改成一句静态说明：交付面就是上面那个框。 -->
+    <p data-test="prompts-delivery-note" class="max-w-prose text-xs text-black/55">
+      {{ t('admin.prompts.deliveryNote') }}
+    </p>
+
 
     <!-- ① / ② / ③ 三张可编辑卡 -->
     <div
@@ -496,14 +386,7 @@ onMounted(async () => {
             :disabled="admin.promptSaving"
             @click="onFillDefault"
           >{{ t('admin.prompts.fillDefault') }}</button>
-          <button
-            v-if="prompts.agentsMd.isOverridden"
-            data-test="restore-builtin"
-            type="button"
-            class="rounded-md border border-black/20 px-2 py-1 text-xs"
-            :disabled="admin.promptSaving"
-            @click="onRestoreBuiltin"
-          >{{ t('admin.prompts.restoreBuiltin') }}</button>
+
         </div>
         <p v-if="copied === 'ok'" data-test="copy-ok" class="text-xs text-emerald-700">
           {{ t('admin.prompts.copied') }}
@@ -511,7 +394,7 @@ onMounted(async () => {
         <p v-else-if="copied === 'failed'" data-test="copy-failed" class="text-xs text-amber-700">
           {{ t('admin.prompts.copyFailed') }}
         </p>
-        <!-- 只读全文（默认收起）。这是 portal 自己渲染的 `~/AGENTS.md`，**不是**只读那 4 条。 -->
+        <!-- 只读全文（默认收起）。这是 portal 渲染出的平台提示词正文，**不是**只读那 4 条。 -->
         <pre
           v-if="showEffective"
           data-test="effective-text"
@@ -544,6 +427,15 @@ onMounted(async () => {
       </template>
 
       <div class="mt-1 flex items-center gap-2">
+        <!-- 「恢复内置」：两卡都有（清空那一格 = 跟随内置），不是另一个端点。 -->
+        <button
+          :data-test="`restore-${card.field}`"
+          v-if="!card.isDefault"
+          type="button"
+          class="rounded-md border border-black/20 px-2 py-1 text-xs"
+          :disabled="admin.promptSaving"
+          @click="onRestoreBuiltin(card.field)"
+        >{{ t('admin.prompts.restoreBuiltin') }}</button>
         <button
           :data-test="`save-${card.field}`"
           type="button"

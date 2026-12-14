@@ -78,7 +78,6 @@
 | Admin | `PUT /api/admin/prompts/addendum` | **Platform addendum convention: write** (#596 slice A, §4.19). `{text}` (`""` = clear that section) ≤ 8192 bytes, and **the entire rendered `~/AGENTS.md`** must be ≤ 16384 bytes, otherwise `400 validation_failed` and **not a single write statement is issued**; on success returns the full GET DTO + `materializeEnqueued` ⇒ **takes effect on that workstation's next run** |
 | Admin | `PUT /api/admin/prompts/agents-md` | **Platform convention full-section override: write** (#596 slice A, §4.19). `{text}` (`""` = restore the built-in template) ≤ 16384 bytes + the same rendering gate; effective timing same as above |
 | Admin | `PUT /api/admin/prompts/title-prompt` | **Conversation title prompt: write** (#596 slice A, §4.19). `{text}` (`""` = use the built-in default) ≤ 2000 bytes; **no materialization involved** (`materializeEnqueued` is always `0`) ⇒ **takes effect on the next rename** |
-| Admin | `GET /api/admin/prompts/effective-agents-md` | **Fetch "the actually effective one" per workstation: read** (#801, §4.19-5). `?fde=<workstation name>` ⇒ gives both "the one on disk" and "the one the DB says should be there", two ledgers + a `matches` tri-state; **zero writes, zero audit**, workstation not found `404`, invalid parameter `400` |
 | Admin | `GET /api/admin/tls` | **Certificate current state: read** (#456, §4.13). The on-disk certificate metadata + the coverage determination + the most recent verified-against-a-real-deployment result (**read-only cache, does not connect actively**) + whether a rollback backup exists. No certificate ⇒ `200` + `configured:false` |
 | Admin | `PUT /api/admin/tls` | **Certificate upload/update** (#456, §4.13). Validation (PEM/key-pairing/not-expired/covers adminHost/confirmDomains) → back up the previous generation → write to disk (key 0600) → rewrite `tls.yml` (triggers reload) → the ledger → the audit log. 10 times per hour per admin |
 | Admin | `POST /api/admin/tls/inspect` | **Parse but do not persist** (#456 M2, §4.13-3a): `{certPem,keyPem?}` → certificate metadata + a `keyMatches` tri-state + the coverage determination + `warnings`. **zero side effects** (no disk/DB/audit writes, does not touch `tlsLive`, does not burn the upload quota); 120 times per hour per admin |
@@ -4291,51 +4290,6 @@ both the "the setting is in effect while there is no audit row" window and the "
 > taken by `materializer.test.js:750` (a user's own `AGENTS.md`/`.gitignore` surviving the stale clean-up),
 > `portal/test/migrations.test.js` (the 0043 segment + the gate that `NNNN` numbers are globally unique).
 
-#### 4.19-5 Fetching "the copy actually in effect" per workstation (`GET /api/admin/prompts/effective-agents-md`, issue #801)
-
-The DTO of §4.19-1 above answers "**what is stored in the database**" (all three cells are empty strings = follow the built-in); this section answers "**what is the model being told right now**".
-The two are different accounts: the console used to treat the write side's `"" = follow the built-in` as the first thing one sees when the page opens, while exactly the other thing —— the copy actually sent out —— is what users want.
-
-**Give both accounts, giving only one lies in the other direction**:
-
-- `disk` = the copy on disk at `<user-space root>/<fde_name>/home/AGENTS.md`——**that is what is really injected into the run** (`runner/lib/agents-md.js` reads that file directly at run start).
-  this copy is written into user space by this service (the materialiser), and portal already mounts the whole user-space root read-only (a `:ro` bind mount in compose) ⇒ no `docker exec` needed.
-- `expected` = what the file should be when rendered from those two DB inputs plus the built-in template, **with the real workstation name** (reusing `resolveEffectiveAgentsMd` from §4.19-1, not the `example` preview).
-
-Giving only `disk` ⇒ when it was saved but the materialisation notification did not succeed (it converges only at the full rebuild after a portal restart, see §4.19-4), the user thinks the change did not take effect;
-giving only `expected` ⇒ the user thinks it is already in effect, while the next run still eats the old copy.
-
-**The three states of `matches` must not collapse into two**: `true` = identical / `false` = the disk copy has not caught up / `null` = **cannot be compared** (the reason is in `disk.state` and `disk.truncated`).
-letting `false` stand in for "mismatch" turns "the new workstation is not materialised yet" into "materialisation is broken", and letting `true` stand in is worse. The frontend's `effectiveVerdictOf` renders `null` and `false` apart.
-
-**`disk.state` is closed over four values** (a whitelist, the page renders wording per value and does not guess):
-
-| Value | Meaning |
-|---|---|
-| `ok` | a regular file was read (`text`/`bytes`/`sha256`/`mtime` all given) |
-| `missing` | the file or some hop of its directories does not exist (a new workstation, or user space cleaned by hand ⇒ the "not materialised yet" tier) |
-| `not_a_file` | not a regular file (symlink / directory ⇒ the materialiser writes a regular file, no other shape counts as "the text in effect") |
-| `read_failed` | reading the metadata or the text failed (the truth includes "today this file cannot be read") |
-
-**The read ceiling is 64 KiB (`EFFECTIVE_DISK_READ_MAX_BYTES`)**: past it only the first 64 KiB are given, `truncated=true`, and `sha256`/`matches` are **no longer promised** (both set to `null`)——`disk.bytes` is still the **real size**.
-
-**Three path cage rules**: ① `fde_name` must pass `FDE_NAME_RE`⇒ it is naturally a single segment, `..` cannot get in; ② after resolving, containment is pinned once more (a relative path must not escape the root); ③ it is read only as a regular file (symlink/directory ⇒ `not_a_file`).
-of these ② is **two layers**: the assembled path first passes **lexical** containment, and before opening, realpath is taken once for `<user-space root>` and once for `<user-space root>/<fde>/home` and judged against **the same three rules** (on the host those two directory levels are writable by the workstation user, the `home` hop itself can be a symlink, and judging only lexical containment would treat a file outside user space as "the real one on disk"); the tail of ③ additionally gets `O_NOFOLLOW` (the tail swapped for a symlink between `lstat` and `open` ⇒ `ELOOP` ⇒ `not_a_file` just the same); **residual**: the check-then-open race where "the `home` hop is swapped" between realpath and `open` is not closed —— closing it would mean rewriting the whole read path into step-by-step `openat(dirfd)` (open every directory level by fd, no more resolution by name), and swapping out the entire open implementation for a window of "the workstation moves its own `home` away and swaps it back an instant later" is not worth it.
-the user lookup is **not limited by status** (the disk copy of a disabled or retention-period workstation is still a readable object, same wording as #727).
-
-**Zero writes, zero audit**: the whole path has only two `SELECT`s (fetch the user + fetch `platform_prompts`); the page sends it on every mount, and the audit carries no weight (`GET /api/admin/prompts` audits nothing either).
-**Zero new error codes**: only the existing ones —— `404 not_found` (the workstation does not exist, `details.field='fde_name'`) / `400 validation_failed` (`fde` missing or illegal, `details.field='fde'`, and **not one SQL statement is issued**) / `405 method_not_allowed` (not GET);
-an unconfigured user-space root is `500 internal` (a configuration problem is still reported as before, not treated as "nothing on disk").
-
-⚠ **The `example` preview of §4.19-1 and this section's real-workstation rendering are two different things**: §4.19-1's `templateBytes`/`effectiveText` render with the fixed example name `example` (so things are comparable with zero dynamic values), this section uses the real workstation name ⇒ with the same DB input the two byte counts may differ (the identity line grows with the real name).
-Unit tests: `portal/test/platform-prompts-effective.test.js` (`E1`–`E14` + HTTP `H1`–`H4`).
-
-**Wording red lines on this card (issue #801)**: the effective face is **progress, not an alarm** — `stale` is worded as a state and gets no warning background, and "not overridden" must never be worded as "not configured" (the first says *following the built-in*, the second claims *there is nothing at all*). "Reload" answers back (`prompts-reloaded-at` [measured] `portal/frontend/src/views/AdminPromptsView.vue:600`) and, while a draft exists, says outright that reloading discards it.
-
-**Explicitly not done — the other half of "the copy actually sent out"**: the per-run / per-session injection replay (*which* copy one given run ate, through which session). It stays deferred because it needs a **coordinate** before "this run" means anything: a session or a directory (`sessions.cwd`) has to be picked first. Whoever wants that half files a separate ticket and **names the coordinate source** (a session id, or `sessions.cwd`) — "the page can select it" is not a source.
-
----
-
 ### 4.20 Admin console system monitoring (`GET /api/admin/system/metrics`, issue #650)
 
 **One-liner**: the only read surface for host CPU / memory / disk / container counts —— the truth was always there (`htop` / `free` / `df` / `docker ps`),
@@ -5185,7 +5139,7 @@ On §4.25's read surface this is **additions only, no changes** (existing parame
     `auditLogin` in `portal/src/login-audit.js`; **this only affects the booked text**, the values that go into SQL are still the originals).
 - **`GET /api/admin/audit/actions`** (new): returns the read-only projection of every action in the registry (`AUDIT_ACTIONS` in
   `portal/shared/audit-actions.js`) as `[{ action, labelKey, severity, fields }]` (the response root is the array itself), for the frontend's action dropdown and
-  the `fields` rendering of the `details` column. **Read-only, zero audit** (fired on every mount, same rule as `prompts/effective-agents-md`);
+  the `fields` rendering of the `details` column. **Read-only, zero audit** (fired on every mount, same rule as `GET /api/admin/prompts`);
   authorization is the same as the rest of `/api/admin/*` (non-admin `403`, no session `401`). The frontend uses `labelKey` to translate action names,
   and actions missing from the map (historical rows / new actions) fall back to showing the original action name; no error, no row swallowed.
 
