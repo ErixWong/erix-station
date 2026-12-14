@@ -115,8 +115,8 @@ const CASES = [
     name: '退役端点：POST /api/projects（项目注册已退役）',
     withCookie: true,
     req: (base, cookie) => ({ method: 'POST', p: '/api/projects', cookie, body: {} }),
-    zh: '项目注册已退役（P5 目录即项目）：目录经 POST /api/sessions 的 project_id（cwd）自动创建',
-    en: 'Project registration is retired (P5: the directory is the project); directories are created automatically via project_id (cwd) on POST /api/sessions',
+    zh: '项目注册已退役（P5 应用即项目）：应用经 POST /api/sessions 的 project_id（cwd）自动创建',
+    en: 'Project registration is retired (P5: the application is the project); applications are created automatically via project_id (cwd) on POST /api/sessions',
   },
   {
     name: '路径参数形状：用户 id 必须是 UUID',

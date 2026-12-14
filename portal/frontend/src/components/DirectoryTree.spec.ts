@@ -58,7 +58,7 @@ function mockTreeFetch(failPaths: string[] = []) {
 
 /** 面板展开 + 等根层加载完成。 */
 async function openPanel(wrapper: ReturnType<typeof mount>) {
-  await wrapper.get('button').trigger('click'); // ▸ 目录树
+  await wrapper.get('button').trigger('click'); // ▸ 文件树
   await vi.waitFor(() => {
     expect(wrapper.text()).toContain('src');
   });
@@ -76,15 +76,15 @@ beforeEach(() => {
   setLocale('zh-CN');
 });
 
-describe('DirectoryTree（目录树面板）', () => {
+describe('DirectoryTree（文件树面板）', () => {
   it('默认收起：零请求；展开后只拉根层单层（path 参数为空串）', async () => {
     mockTreeFetch();
     const wrapper = mountTree({ cwd: '~/projects/demo' });
-    expect(wrapper.text()).toContain('▸ 目录树');
+    expect(wrapper.text()).toContain('▸ 文件树');
     expect(vi.mocked(fetch)).not.toHaveBeenCalled(); // 懒：收起时不发请求
 
     await openPanel(wrapper);
-    expect(wrapper.text()).toContain('▾ 目录树');
+    expect(wrapper.text()).toContain('▾ 文件树');
     expect(wrapper.text()).toContain('src');
     expect(wrapper.text()).toContain('README.md');
     // 图标区分：目录 📁 / 文件 📄
@@ -175,7 +175,7 @@ describe('DirectoryTree（目录树面板）', () => {
     await openPanel(wrapper);
     const [src] = rowBtns(wrapper);
     await src.trigger('click');
-    await vi.waitFor(() => expect(wrapper.text()).toContain('目录树加载失败'));
+    await vi.waitFor(() => expect(wrapper.text()).toContain('文件树加载失败'));
     expect(wrapper.text()).toContain('boom');
     expect(wrapper.text()).not.toContain('index.ts'); // 展开态已回滚
   });
@@ -191,13 +191,13 @@ describe('DirectoryTree（目录树面板）', () => {
     mockTreeFetch();
     const wrapper = mountTree({ cwd: null });
     await wrapper.get('button').trigger('click');
-    expect(wrapper.text()).toContain('先选择目录');
+    expect(wrapper.text()).toContain('先选择应用');
     expect(vi.mocked(fetch)).not.toHaveBeenCalled();
   });
 });
 
 // ---------------------------------------------------------------------------
-// issue #112：目录树字号收敛（标题 11px/600/0.05em，行 12px，空态 11px）——懒展开交互不变
+// issue #112：文件树字号收敛（标题 11px/600/0.05em，行 12px，空态 11px）——懒展开交互不变
 // ---------------------------------------------------------------------------
 describe('DirectoryTree · 字号收敛（issue #112）', () => {
   it('面板标题 = 小节标题规格（11px/600/0.05em）；行内 12px；空目录文案 11px', async () => {
@@ -226,36 +226,36 @@ describe('DirectoryTree · 字号收敛（issue #112）', () => {
 });
 
 // ---------------------------------------------------------------------------
-// issue #101 P2：目录树用户可见文案走 i18n（zh-CN 基线逐字不变，切 en 即时生效）
+// issue #101 P2：文件树用户可见文案走 i18n（zh-CN 基线逐字不变，切 en 即时生效）
 // ---------------------------------------------------------------------------
 describe('DirectoryTree · i18n（issue #101 P2）', () => {
   it('zh-CN 基线：面板标题 / 未选目录 / 空目录 / 加载失败文案', async () => {
     const noCwd = mountTree({ cwd: null });
     await noCwd.get('button').trigger('click'); // 面板默认收起：展开后才渲染空态
-    expect(noCwd.text()).toContain('先选择目录');
+    expect(noCwd.text()).toContain('先选择应用');
 
     // 空目录：根层零条目（stub 恒返回空 entries）
     vi.stubGlobal('fetch', vi.fn(async () => jsonResponse(200, { entries: [] })));
     const empty = mountTree({ cwd: '~/projects/empty' });
     await empty.get('button').trigger('click');
     await vi.waitFor(() => expect(empty.text()).toContain('（空目录）'));
-    expect(empty.text()).toContain('▾ 目录树');
+    expect(empty.text()).toContain('▾ 文件树');
 
     mockTreeFetch(['']);
     const failed = mountTree({ cwd: '~/projects/demo' });
     await failed.get('button').trigger('click');
-    await vi.waitFor(() => expect(failed.text()).toContain('目录树加载失败'));
+    await vi.waitFor(() => expect(failed.text()).toContain('文件树加载失败'));
     expect(failed.text()).toContain('boom');
   });
 
   it('切 English：标题 / 未选目录 / 空目录 / 加载失败文案即时变英文', async () => {
     const noCwd = mountTree({ cwd: null });
     await noCwd.get('button').trigger('click');
-    expect(noCwd.text()).toContain('先选择目录');
+    expect(noCwd.text()).toContain('先选择应用');
     setLocale('en');
     await flushPromises();
-    expect(noCwd.text()).toContain('Directory tree');
-    expect(noCwd.text()).toContain('Select a directory first');
+    expect(noCwd.text()).toContain('File tree');
+    expect(noCwd.text()).toContain('Select an application first');
 
     vi.stubGlobal('fetch', vi.fn(async () => jsonResponse(200, { entries: [] })));
     const empty = mountTree({ cwd: '~/projects/empty' });
@@ -265,7 +265,7 @@ describe('DirectoryTree · i18n（issue #101 P2）', () => {
     mockTreeFetch(['']);
     const failed = mountTree({ cwd: '~/projects/demo' });
     await failed.get('button').trigger('click');
-    await vi.waitFor(() => expect(failed.text()).toContain('Failed to load the directory tree: boom'));
+    await vi.waitFor(() => expect(failed.text()).toContain('Failed to load the file tree: boom'));
   });
 });
 
@@ -453,15 +453,15 @@ describe('DirectoryTree · 上传（issue #472）', () => {
 });
 
 // ---------------------------------------------------------------------------
-// issue #1143：目录树面板标题行自己的 ↻ 刷新入口（复用 reload()：清缓存 + 折叠已展开目录 + 重载根层）。
+// issue #1143：文件树面板标题行自己的 ↻ 刷新入口（复用 reload()：清缓存 + 折叠已展开目录 + 重载根层）。
 describe('DirectoryTree 标题行刷新按钮（issue #1143）', () => {
-  it('按钮存在：文本 ↻，title 与 aria-label = i18n 文案（zh 刷新目录树）', () => {
+  it('按钮存在：文本 ↻，title 与 aria-label = i18n 文案（zh 刷新文件树）', () => {
     mockTreeFetch();
     const wrapper = mountTree({ cwd: '~/projects/demo' });
     const btn = wrapper.get('[data-test="tree-reload"]');
     expect(btn.text()).toBe('↻');
-    expect(btn.attributes('title')).toBe('刷新目录树');
-    expect(btn.attributes('aria-label')).toBe('刷新目录树');
+    expect(btn.attributes('title')).toBe('刷新文件树');
+    expect(btn.attributes('aria-label')).toBe('刷新文件树');
   });
 
   it('cwd=null ⇒ 刷新按钮 disabled（与上传按钮同口径）', () => {

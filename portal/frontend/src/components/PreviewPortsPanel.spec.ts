@@ -374,7 +374,7 @@ describe('观测层注解（observed）', () => {
     expect(warn).not.toContain('~/projects/other'); // 单实例目录不进警告
   });
 
-  it('分组模式 ⇒ 按项目根分组：当前目录组排最前挂「当前目录」徽章，其余目录各成一组，池内未用收进「空闲」组', () => {
+  it('分组模式 ⇒ 按项目根分组：当前应用组排最前挂「当前应用」徽章，其余目录各成一组，池内未用收进「空闲」组', () => {
     wrapper = mountPanel({
       items: [
         portItem('a', 22000, { observed: null }),
@@ -386,7 +386,7 @@ describe('观测层注解（observed）', () => {
       groupByProject: true,
     });
     const headers = wrapper.findAll('[data-test="preview-port-group-header"]').map((h) => h.text());
-    expect(headers).toEqual(['shop当前目录', 'other', '空闲（1）']);
+    expect(headers).toEqual(['shop当前应用', 'other', '空闲（1）']);
     expect(wrapper.find('[data-test="preview-port-group-current"]').exists()).toBe(true);
     const rows = wrapper.findAll('[data-test="preview-port-row"]');
     expect(rows.map((r) => r.get('[data-test="preview-port-value"]').text())).toEqual(['22002', '22001', '22000']);
@@ -395,7 +395,7 @@ describe('观测层注解（observed）', () => {
     expect(rows[0].get('[data-test="preview-port-observed"]').text()).not.toContain('~/projects/shop');
   });
 
-  it('当前目录无在用端口 ⇒ 不挂「当前目录」徽章、不谎报；空闲组照旧（池内未用 ≠ 无地址）', () => {
+  it('当前应用无在用端口 ⇒ 不挂「当前应用」徽章、不谎报；空闲组照旧（池内未用 ≠ 无地址）', () => {
     wrapper = mountPanel({
       items: [portItem('a', 22000, { observed: null }), portItem('b', 22001, { observed: OBS_OTHER })],
       currentCwd: '~/projects/shop',
@@ -428,7 +428,7 @@ describe('观测层注解（observed）', () => {
     expect(wrapper.findAll('[data-test="preview-port-observed-here"]')).toHaveLength(0);
   });
 
-  it('子目录归并：observed 在 ~/projects/shop/frontend 的行归进 shop 组并挂「当前目录」徽章', () => {
+  it('子目录归并：observed 在 ~/projects/shop/frontend 的行归进 shop 组并挂「当前应用」徽章', () => {
     wrapper = mountPanel({
       items: [portItem('a', 22000, { observed: { ...OBS_SHOP, cwd: '~/projects/shop/frontend' } })],
       currentCwd: '~/projects/shop',
@@ -466,7 +466,7 @@ describe('观测层注解（observed）', () => {
     // 池外合成行仍然归它，且仍然没有按钮、只有说明句（不出现「未知状态」徽章）。
     wrapper = mountPanel({ items: all, currentCwd: '~/projects/shop', variant: 'list', groupByProject: true });
     const headers = wrapper.findAll('[data-test="preview-port-group-header"]').map((h) => h.text());
-    expect(headers).toEqual(['shop当前目录', 'other']);
+    expect(headers).toEqual(['shop当前应用', 'other']);
     const unrouted = wrapper.get('[data-test="preview-port-unrouted"]');
     expect(unrouted.text()).toContain('端口');
     expect(wrapper.text()).not.toContain('未知状态');
@@ -529,7 +529,7 @@ describe('#468 · 未知项目组与不可读细节', () => {
       groupByProject: true,
     });
     expect(wrapper.findAll('[data-test="preview-port-group-header"]').map((h) => h.text()))
-      .toEqual(['shop当前目录', 'other', '未知项目（2）', '空闲（1）']);
+      .toEqual(['shop当前应用', 'other', '未知项目（2）', '空闲（1）']);
     // 行序（组内 port ASC）：shop 22000/22005 → other 22001 → 未知 8099/22002 → 空闲 22003
     expect(wrapper.findAll('[data-test="preview-port-value"]').map((v) => v.text()))
       .toEqual(['22000', '22005', '22001', '8099', '22002', '22003']);

@@ -298,7 +298,7 @@ describe('工作台 · 预览端口区块', () => {
 
 // ---------------------------------------------------------------------------
 // issue #308：区块从「顶栏与 main 之间的全宽横条」搬进左侧栏底部（aside 内的底部堆叠区），
-// 与目录树各自折叠。本套件钉搬迁的**结构事实**（工单 §五.6 的可判形式）与那条不得破坏的标记契约。
+// 与文件树各自折叠。本套件钉搬迁的**结构事实**（工单 §五.6 的可判形式）与那条不得破坏的标记契约。
 // ---------------------------------------------------------------------------
 describe('工作台 · 预览端口段已搬进左栏（issue #308）', () => {
   it('折叠条在 aside 的底部栈里；header 之后直接是 main（横条确已消失）；标记仍唯一', async () => {
@@ -311,7 +311,7 @@ describe('工作台 · 预览端口段已搬进左栏（issue #308）', () => {
       expect(wrapper.find('[data-test="process-watch-toggle"]').exists()).toBe(true);
       expect(document.querySelectorAll('[data-test="process-watch-toggle"]')).toHaveLength(1);
       expect(document.querySelectorAll('[data-test="preview-ports-toggle"]')).toHaveLength(0);
-      // ② 位置：在 aside 内的底部堆叠区里（与目录树同栈）
+      // ② 位置：在 aside 内的底部堆叠区里（与文件树同栈）
       expect(bar.element.closest('aside')).not.toBeNull();
       expect(bar.element.closest('[data-test="sidebar-bottom-stack"]')).not.toBeNull();
       // ③ 结构判据：header 的下一个兄弟就是 main ⇒ 顶栏与消息流之间不再有端口区块

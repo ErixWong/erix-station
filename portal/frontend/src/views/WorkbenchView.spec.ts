@@ -172,7 +172,7 @@ describe('WorkbenchView 顶栏 · i18n（issue #101 P2）', () => {
     expect(wrapper.find('[role="separator"]').attributes('aria-label')).toBe('Resize sidebar');
     // 嵌套子组件（SidebarPanel/DirSelect）同样响应（全局 locale 向子树传播）
     expect(wrapper.text()).toContain('＋ New session');
-    expect(wrapper.text()).toContain('＋ New directory');
+    expect(wrapper.text()).toContain('＋ New application');
     // 持久化 + <html lang> 同步
     expect(localStorage.getItem('locale')).toBe('en');
     expect(document.documentElement.lang).toBe('en');
@@ -432,7 +432,7 @@ describe('顶栏收工灯接线（#359 P0b）', () => {
     (fetch as unknown as ReturnType<typeof vi.fn>).mock.calls.map((c) => String(c[0]))
       .filter((u) => u.startsWith('/api/git-light'));
 
-  it('选了目录 ⇒ 顶栏出现灯，且打的是 /api/git-light?cwd=<当前目录>', async () => {
+  it('选了目录 ⇒ 顶栏出现灯，且打的是 /api/git-light?cwd=<当前应用>', async () => {
     const wrapper = await mountWorkbench();
     expect(wrapper.find('[data-test="git-light"]').exists()).toBe(true);
     expect(lightCalls()).toEqual(['/api/git-light?cwd=' + encodeURIComponent('~/projects/demo')]);

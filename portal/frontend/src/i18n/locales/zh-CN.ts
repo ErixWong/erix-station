@@ -29,8 +29,8 @@ export const zhCN = {
     runningBadge: '● 运行中',
     // 空态/占位
     emptyDir: '（空目录）',
-    noDir: '（无目录）',
-    createFirstDir: '先创建目录',
+    noDir: '（无应用）',
+    createFirstDir: '先创建应用',
     logout: '登出',
     // issue #332：`platformAdminHint` / `goToAdmin` 两句已删——无工位的平台管理员被路由守卫
     // 直接送进管理台，上两句在工作台上永久不可达（不留「以防万一」的死文案）。en.ts 同步删。
@@ -249,12 +249,12 @@ export const zhCN = {
   },
   // 侧栏（components/SidebarPanel.vue / DirSelect.vue）
   sidebar: {
-    dirLabel: '目录',
-    newDirOption: '＋ 新建目录',
-    refreshTitle: '刷新目录列表与目录树',
-    newDirTitle: '新建目录',
-    newDirLabel: '目录名（小写字母、数字、下划线、连字符；不能以连字符或下划线开头/结尾；最长 63 字符）',
-    newDirPlaceholder: '例如 my-project',
+    dirLabel: '应用',
+    newDirOption: '＋ 新建应用',
+    refreshTitle: '刷新应用列表与文件树',
+    newDirTitle: '新建应用',
+    newDirLabel: '应用名（小写字母、数字、下划线、连字符；不能以连字符或下划线开头/结尾；最长 63 字符）',
+    newDirPlaceholder: '例如 my-app',
     newSession: '＋ 新会话',
     browse: '浏览会话',
     browseTitle: '浏览会话（Ctrl/⌘+K）',
@@ -280,14 +280,14 @@ export const zhCN = {
   },
   // 目录树面板（components/DirectoryTree.vue）
   tree: {
-    title: '目录树',
-    selectDirFirst: '先选择目录',
-    reloadHint: '刷新目录树',
+    title: '文件树',
+    selectDirFirst: '先选择应用',
+    reloadHint: '刷新文件树',
     // issue #472：上传（`POST /api/files/upload`）。文案覆盖工单要求的八项：按钮 / 上传中 / 成功 /
     // 失败 / 覆盖确认 / upload_disabled / 超限 / 断流。
     upload: {
       button: '上传',
-      hint: '上传文件到当前目录（需管理员为该账号开启「文件上传」）',
+      hint: '上传文件到当前应用（需管理员为该账号开启「文件上传」）',
       busy: '上传中…',
       success: '已上传 {count} 个文件',
       allSkipped: '未上传（{count} 个已存在的文件都选了不覆盖）',
@@ -295,7 +295,7 @@ export const zhCN = {
       errDisabled: '这个账号没有上传权限：请让管理员在管理台的用户编辑里开启「文件上传」。',
       errTooLarge: '文件超过单文件大小上限（FILE_UPLOAD_MAX_BYTES）。',
       errInterrupted: '上传中断了（网络或页面被切走），重试即可。',
-      errNoDir: '目标目录不存在了：先 ↻ 刷新目录树。',
+      errNoDir: '目标应用不存在了：先 ↻ 刷新文件树。',
       errGeneric: '上传失败（HTTP {status}）。',
     },
   },
@@ -686,10 +686,10 @@ export const zhCN = {
   picker: {
     title: '浏览会话',
     scopeLabel: '会话范围',
-    currentDir: '当前目录：{name}',
-    currentDirTitle: '当前目录：{cwd}',
-    noDirSelected: '未选择目录',
-    allDirs: '全部目录',
+    currentDir: '当前应用：{name}',
+    currentDirTitle: '当前应用：{cwd}',
+    noDirSelected: '未选择应用',
+    allDirs: '全部应用',
     listLabel: '会话列表',
     empty: '该范围暂无会话',
     staleListKept: '（旧列表已保留）',
@@ -789,7 +789,7 @@ export const zhCN = {
     unknownGroup: '未知项目（{count}）',
     // #468：未知项目组里每行前面那个黄色叹号的完整口径（鼠标悬停 / 读屏用）
     unknownMarkTitle: '这个进程不属于当前项目',
-    currentBadge: '当前目录',
+    currentBadge: '当前应用',
     colPort: '端口',
     colHostname: '预览域名',
     colState: '状态',
@@ -1079,13 +1079,13 @@ export const zhCN = {
       },
       sessions: {
         title: '会话',
-        searchPlaceholder: '搜索标题或目录',
+        searchPlaceholder: '搜索标题或应用',
         includeArchived: '含已归档',
         empty: '这个工位还没有会话。',
         loadMore: '加载更多会话',
         untitled: '（无标题）',
-        dirLabel: '目录',
-        dirAll: '全部目录',
+        dirLabel: '应用',
+        dirAll: '全部应用',
         refresh: '刷新',
         running: '运行中',
         runningCount: '{count} 运行',
@@ -1098,7 +1098,7 @@ export const zhCN = {
         rootHint: '根目录 = 该工位的 ~/projects',
       },
       meta: {
-        cwd: '目录',
+        cwd: '应用',
         model: '模型',
         status: '状态',
         createdAt: '创建',
@@ -2253,14 +2253,14 @@ export const zhCN = {
     workspaceLoadFailed: '工作台初始化失败：{message}（可刷新重试；持续失败请联系管理员）',
     createSessionFailed: '建会话失败：{message}',
     stopFailed: '停止失败：{message}',
-    dirNameInvalid: '目录名只能用小写字母、数字、下划线、连字符；不能以连字符或下划线开头/结尾；最长 63 字符。容器里已存在的目录（哪怕含其它字符）可直接在目录下拉里选中使用。',
+    dirNameInvalid: '应用名只能用小写字母、数字、下划线、连字符；不能以连字符或下划线开头/结尾；最长 63 字符。容器里已存在的应用（哪怕含其它字符）可直接在应用下拉里选中使用。',
     sendFailed: '发送失败：{message}',
     // issue #41：LLM 未绑定预检 409 → 友好指引（fde 角色可能无 /admin 权限 → 措辞兜底「联系管理员」）
     sendFailedLlmNotConfigured: '发送失败：该 FDE 未配置 LLM 上游，请到管理台 /admin 配置（无权限请联系管理员）',
     // 拼在 sendFailed 之后的可选后缀（zh 全角括号、en 前置空格 + 半角括号）
     sendFailedLlmModelNotFound: '发送失败：本 FDE 绑定的模型在 LLM 网关里已不存在（槽位 {slot}，模型 {model}）：请到管理台 /admin 重新选择模型后再发一次（无权限请联系管理员）',
     runInProgress: '（已有进行中任务）',
-    treeLoadFailed: '目录树加载失败：{message}',
+    treeLoadFailed: '文件树加载失败：{message}',
     // issue #107：侧栏内联重命名——空串本地拦截 / 提交失败回退旧标题时的轻提示
     renameEmpty: '会话名称不能为空',
     renameFailed: '重命名失败：{message}',
@@ -2285,7 +2285,7 @@ export const zhCN = {
     loading: '检查中…',
     partialBadge: '未查完',
     panelAria: '收工灯详情',
-    noRepos: '这个目录里没找到 git 仓库。',
+    noRepos: '这个应用里没找到 git 仓库。',
     label: { red: '未落地', yellow: '未推送', green: '已收工', grey: '未检查' },
     reason: {
       uncommitted: '有改动还没提交',
@@ -2297,7 +2297,7 @@ export const zhCN = {
       never_fetched: '有远端但从没 fetch 过，无法确认是否已推送',
       detached: '游离 HEAD（不在任何分支上）',
       synced: '已提交，且与你已知的远端一致',
-      no_repo: '这个目录还不是 git 仓库（工作没有任何保护）',
+      no_repo: '这个应用还不是 git 仓库（工作没有任何保护）',
       covered_by_outer_repo: '没找到独立仓库（外层另有仓库时以工作树为准）',
       empty: '目录是空的',
       unchecked_partial: '还没检查完',
@@ -2305,7 +2305,7 @@ export const zhCN = {
       busy: '有仓库正忙（git 索引被占用）',
       unreadable: '有仓库读不动',
       git_unavailable: '服务端没有 git，判不了未提交与未跟踪',
-      shell: '根目录只是外壳，真正的仓库在它里面',
+      shell: '应用根目录只是外壳，真正的仓库在它里面',
       unknown: '说不清（服务端给了不认识的状态）',
     },
     tip: {
@@ -2318,7 +2318,7 @@ export const zhCN = {
       checkedAgo: '检查于 {ago} 前。',
     },
     row: {
-      shellNote: '外壳目录：真正的仓库在它里面。',
+      shellNote: '外壳：真正的仓库在它里面。',
       counts: '{tracked} 处改动 / {untracked} 个未跟踪文件。',
       truncated: '改动条目过多，只数了前 50 条。',
     },
@@ -2329,10 +2329,10 @@ export const zhCN = {
       finishHint: '只是把话填进输入框，不替你发送（发送就是一次运行）。',
     },
     prefill: {
-      thisDir: '这个目录',
+      thisDir: '这个应用',
       moreSuffix: '（另有 {count} 个未列出）',
-      finish: '【收工】请把这些仓库的改动收进 git：{repos}{more}。要求：未跟踪的文件也一并 git add（别漏）；一个目录里有多个仓库就逐个仓库分别提交（父目录的仓库不包含子目录的仓库）；有远端就 push，没远端或没配 upstream 的先问我，别替我猜远端。',
-      ask: '【收工检查】这个目录的收工灯报「{state}：{reason}」（目录 {cwd}）。请逐个仓库讲清楚：哪些工作还没被 git 保护、后果是什么、收工要一步步做什么（提交 / 推送 / 配远端）。',
+      finish: '【收工】请把这些仓库的改动收进 git：{repos}{more}。要求：未跟踪的文件也一并 git add（别漏）；一个应用里有多个仓库就逐个仓库分别提交（父目录的仓库不包含子目录的仓库）；有远端就 push，没远端或没配 upstream 的先问我，别替我猜远端。',
+      ask: '【收工检查】这个应用的收工灯报「{state}：{reason}」（应用 {cwd}）。请逐个仓库讲清楚：哪些工作还没被 git 保护、后果是什么、收工要一步步做什么（提交 / 推送 / 配远端）。',
     },
   },
   // issue #528（事件平台 W5）用户面文案。键名按 `07` §21.1 定下的表（键名一旦定就不再改，
@@ -2379,7 +2379,7 @@ export const zhCN = {
       runInProgress: '会话里有 run 在跑',
       deferred: '会话里有 run 在跑，等它结束再送',
       deferredTimeout: '等排位超过 10 分钟，放弃',
-      activeRunInCwd: '同一目录有 run 在跑',
+      activeRunInCwd: '同一应用有 run 在跑',
       cancelledByUser: '你取消了值守',
       unknown: '被门禁挡下（原因未知）',
       aggregate: '最近 {count} 次同原因',
@@ -2412,7 +2412,7 @@ export const zhCN = {
       onFail: '不过怎么办',
       maxRounds: '最多几轮',
       at: '时刻',
-      cwd: '目录',
+      cwd: '应用',
       task: '任务描述',
     },
     // `07` §17.2 的业务空态（技术态另走 `loading` / `loadFailed`）。

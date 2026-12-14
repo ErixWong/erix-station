@@ -88,7 +88,7 @@ describe('workbench store（P5 目录即项目）', () => {
     const store = useWorkbenchStore();
     await store.initWorkspace();
     expect(store.noDir).toBe(true);
-    expect(store.inputPlaceholder).toBe('先创建目录');
+    expect(store.inputPlaceholder).toBe('先创建应用');
     expect(store.sessions).toEqual([]);
 
     mockFetch(dirsAwareHandler({ '~/projects/demo': [{ id: 's1', title: 't', cwd: '~/projects/demo' }] }));
@@ -150,7 +150,7 @@ describe('workbench store（P5 目录即项目）', () => {
     await store.initWorkspace();
 
     const bad = await store.createDir('Bad_Name');
-    expect(bad.error).toContain('目录名只能用');
+    expect(bad.error).toContain('应用名只能用');
     expect(lastSessionPostBody).toBeNull(); // 未发请求
 
     const ok = await store.createDir('my-app');
@@ -178,7 +178,7 @@ describe('workbench store（P5 目录即项目）', () => {
     lastSessionPostBody = null;
     for (const name of ['_cmms', 'cmms_']) {
       const bad = await store.createDir(name);
-      expect(bad.error).toContain('目录名只能用');
+      expect(bad.error).toContain('应用名只能用');
       expect(lastSessionPostBody, `${name} 不应发请求`).toBeNull();
     }
   });
@@ -245,7 +245,7 @@ describe('workbench store（P5 目录即项目）', () => {
     expect(store.dirCwd).toBe('~/projects/demo');
     expect(store.sessions.map((s) => s.id)).toEqual(['in-list']);
 
-    // 列表内深链：直开（当前目录列表命中）
+    // 列表内深链：直开（当前应用列表命中）
     await store.resolveRouteSession('in-list');
     expect(store.sessionId).toBe('in-list');
 
@@ -832,12 +832,12 @@ describe('workbench store · i18n（issue #101 P2）', () => {
     expect(store.inputPlaceholder).toBe('输入任务，Enter 发送（Shift+Enter 换行）');
 
     store.noDir = true;
-    expect(store.inputPlaceholder).toBe('先创建目录');
+    expect(store.inputPlaceholder).toBe('先创建应用');
     // issue #332：原先紧跟一行 `store.isPlatformAdmin = true` 把占位符改成「请到管理台…」——
     // 入口拦截后这类人进不到工作台，store 已没有 isPlatformAdmin 这个态（占位符恒为两态）。
 
     const bad = await store.createDir('Bad_Name');
-    expect(bad.error).toBe('目录名只能用小写字母、数字、下划线、连字符；不能以连字符或下划线开头/结尾；最长 63 字符。容器里已存在的目录（哪怕含其它字符）可直接在目录下拉里选中使用。');
+    expect(bad.error).toBe('应用名只能用小写字母、数字、下划线、连字符；不能以连字符或下划线开头/结尾；最长 63 字符。容器里已存在的应用（哪怕含其它字符）可直接在应用下拉里选中使用。');
 
     store.renderedIds = new Set();
     store.addMessage({ id: 'm1', role: 'assistant', content: '内容', synthetic: true });
@@ -853,11 +853,11 @@ describe('workbench store · i18n（issue #101 P2）', () => {
     expect(store.inputPlaceholder).toBe('Type a task, Enter to send (Shift+Enter for a newline)');
 
     store.noDir = true;
-    expect(store.inputPlaceholder).toBe('Create a directory first');
+    expect(store.inputPlaceholder).toBe('Create an application first');
     // issue #332：平台管理员占位符那三行已随入口拦截拆除（同上，zh 侧同口径）。
 
     const bad = await store.createDir('Bad_Name');
-    expect(bad.error).toContain('Directory names may only use lowercase letters, digits, underscores and hyphens');
+    expect(bad.error).toContain('Application names may only use lowercase letters, digits, underscores and hyphens');
 
     store.renderedIds = new Set();
     store.addMessage({ id: 'm1', role: 'assistant', content: 'body', synthetic: true });
@@ -1458,7 +1458,7 @@ describe('issue #189：折叠段 folded 字段与原文懒加载', () => {
   });
 
   // #1081 评审补漏：`sessionId.value = null` 有四处（selectDir / createDir 的目录切换 / resetSessionView /
-  // resetForUserSwitch），模型名必须**逐处**跟着清——createDir 那一处最初被漏掉（新建目录后旧会话的
+  // resetForUserSwitch），模型名必须**逐处**跟着清——createDir 那一处最初被漏掉（新建应用后旧会话的
   // 绑定名会留在顶标上）。这里钉 createDir 路径。
   it('#1081 sessionModel：createDir 的目录切换也清空（四处复位点逐处对齐）', async () => {
     mockFetch((url, init) => {
@@ -1481,7 +1481,7 @@ describe('issue #189：折叠段 folded 字段与原文懒加载', () => {
       ([u, init]) => String(u).startsWith('/api/sessions') && (init as RequestInit | undefined)?.method === 'POST',
     );
     expect(posted, 'createDir 期间必须真的发过一次 POST /api/sessions').toBe(true);
-    expect(store.sessionModel, '新建目录切走后不得残留上一个会话的绑定名').toBeNull();
+    expect(store.sessionModel, '新建应用切走后不得残留上一个会话的绑定名').toBeNull();
   });
 
   // #816 第③步：折叠索引的 store 接线（与上面 #451 同一形状，但**空态不同**：无折叠是 `[]` 而不是 null）。
@@ -2802,7 +2802,7 @@ describe('#431 迟到写回的三条守卫（createDir / recallQueue / stop）',
   });
 
   it('同一个人切目录（selectDir 会撞 ctxSeq）**不得**把新建成功的目录吞掉（评审实测的回归）', async () => {
-    // 守卫比的是**用户代次**（scopeSeq），不是 ctxSeq：否则「点新建目录 → 在途中 ↻ / 切目录 →
+    // 守卫比的是**用户代次**（scopeSeq），不是 ctxSeq：否则「点新建应用 → 在途中 ↻ / 切目录 →
     // 回包落地」会变成「服务端目录建了、modal 既不报错也不跳转、界面无声消失」。
     const { release } = deferOnce((url, init) => init?.method === 'POST' && url.startsWith('/api/sessions'));
     const store = useWorkbenchStore();

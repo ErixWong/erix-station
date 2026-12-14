@@ -201,7 +201,7 @@ describe('issue #727 判据①：进 tab 才发请求，未选 FDE 不发工位�
     }
   });
 
-  it('判据①：选中 FDE 才发该工位的会话列表与根目录树（各恰好 1 次，路径是 `.`）', async () => {
+  it('判据①：选中 FDE 才发该工位的会话列表与根文件树（各恰好 1 次，路径是 `.`）', async () => {
     const { wrapper, fetchMock } = await mountSeat((url) => {
       if (url.startsWith('/api/admin/fdes/alpha-fde/sessions')) {
         return jsonResponse(200, SESSIONS_PAGE_1);
@@ -710,7 +710,7 @@ describe('issue #727 补充：会话目录二级菜单 + 运行态 + 刷新（�
     return new URL(String(last[0]), 'http://x').searchParams.get('cwd');
   }
 
-  it('目录二级菜单①：目录下拉存在且首项是「全部目录」；选目录后会话请求带 cwd=~/projects/<name>', async () => {
+  it('目录二级菜单①：目录下拉存在且首项是「全部应用」；选目录后会话请求带 cwd=~/projects/<name>', async () => {
     const { wrapper, fetchMock } = await mountSeat(dirHandler, '/admin/seat-content');
     try {
       await selectFde(wrapper);
@@ -718,7 +718,7 @@ describe('issue #727 补充：会话目录二级菜单 + 运行态 + 刷新（�
       const options = select.findAll('option');
       expect(options.length).toBeGreaterThanOrEqual(2);
       expect(options[0]!.attributes('value')).toBe('');
-      expect(options[0]!.text()).toContain('全部目录');
+      expect(options[0]!.text()).toContain('全部应用');
       // 计数：repo-a 有 2 运行 / 1 排队 ⇒ 标签里出现；repo-b 两者为 0 ⇒ 只有目录名。
       const labels = options.map((o) => o.text());
       expect(labels.join(' ')).toContain('2 运行');

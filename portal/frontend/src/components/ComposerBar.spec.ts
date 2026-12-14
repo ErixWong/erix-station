@@ -46,7 +46,7 @@ describe('ComposerBar · i18n（issue #101 P2）', () => {
     const { store, wrapper } = setup();
     store.noDir = true;
     await flushPromises();
-    expect(wrapper.get('textarea').attributes('placeholder')).toBe('先创建目录');
+    expect(wrapper.get('textarea').attributes('placeholder')).toBe('先创建应用');
     expect(wrapper.get('textarea').attributes('disabled')).toBeDefined();
   });
 
@@ -120,7 +120,7 @@ describe('ComposerBar · i18n（issue #101 P2）', () => {
     await flushPromises();
     setLocale('en');
     await flushPromises();
-    expect(wrapper.get('textarea').attributes('placeholder')).toBe('Create a directory first');
+    expect(wrapper.get('textarea').attributes('placeholder')).toBe('Create an application first');
   });
 });
 
