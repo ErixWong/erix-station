@@ -106,7 +106,7 @@ describe('termination reason 单一常量（issue #212）', () => {
     // ⚠ 为什么必须**重核**而不是只改字面量：这个常量唯一的用途就是逼人重读一遍 reason 全集——
     // 只改字面量等于把 tripwire 拆了：它会一直绿，哪怕上游哪天多产一个 reason，前端就会拿**没有
     // 文案的 reason** 上屏（#236 那条「任何 reason 都不许裸英文上屏」的红线随之破）。
-    expect(ENGINE_VERSION_FOR_TERMINATION_REASONS).toBe('0.38.1'); // 工单 chore-261214-34：0.38.1 追号（已重核 reason 全集与 RETRYABLE_CODES；0.38.1 在**本族**只动 judge：现验 termination.js reason 仍是九值、orchestrator.d.ts typedef 同九值同序、errors.js RETRYABLE_CODES 仍四码且 src/providers 整目录 diff rc=0）
+    expect(ENGINE_VERSION_FOR_TERMINATION_REASONS).toBe('0.38.2'); // 工单 261215-01：0.38.2 追号（已重核 reason 全集与 RETRYABLE_CODES；0.38.2 是加法版：新旋钮 judgePrompt / summarizerPrompt / controlTextLanguage + 控制文案改跟任务简报语言 + l0.js 修复，全都不在本族上：现验装着的 0.38.2 上 termination.js reason 仍是九值、orchestrator.d.ts typedef（JSDoc :355 / TS :610）同九值同序、persistence_failed 仍在 orchestrator.js:397/:1711、errors.js RETRYABLE_CODES 仍四码且 src/providers 整目录 diff rc=0）
     for (const legacy of LEGACY_TERMINATION_REASONS) expect(TERMINATION_REASON_SET.has(legacy)).toBe(false);
   });
 

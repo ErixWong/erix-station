@@ -115,7 +115,19 @@ const REPO_ROOT = path.join(RUNNER_DIR, '..');
 //   `loop/judge-runner.js` / `loop/orchestrator.js` / `reflection/judge.{js,d.ts}` 四个文件（judge 自由文本
 //   输出语言跟随任务目标 + 可选 `config.run.reflection.judgeOutputLanguage` 叶子），不在超时相上
 //   ⇒ 超时相语义零变化，下面断言一字未改，只追版本号。
-const ENGINE_VERSION_PINNED = '0.38.1';
+// · **0.38.1 → 0.38.2**（工单 261215-01）：本 worktree 现跑——对照面 = `npm pack erix-agent@0.38.1`
+//   解包的 `/tmp/ea381/package` 与**装着的** `node_modules/erix-agent`（0.38.2，即本文件深路径加载的那一份）。
+//   `diff -rq /tmp/ea381/package/src/providers <装着的 0.38.2>/src/providers` **rc=0、整目录无输出**
+//   （`diff -q` 单点 `errors.js` 亦 rc=0）⇒ 本文件深路径加载的 `payload.js` / `timeout.js` 与 `errors.js`
+//   **逐字节相同**，四相超时语义（`firstByte` / `streamIdle` / `streamTotal` / `request`）、legacy 120s 总闸
+//   与 `RETRYABLE_CODES` 四码一字未动（下面 ② 那两条断言在装着的 0.38.2 上实跑仍绿：helper 四相 ⇒
+//   `explicitPhase=true` 且 `legacyTimeoutMs=undefined`；空参 ⇒ `explicitPhase=false` /
+//   `legacyTimeoutMs=120_000` / `streamTotal=300_000`）；`diff -rq` 两版整个 `src/` 点到 15 个文件 differ
+//   + 2 个新增（`loop/control-text.{js,d.ts}`）—— 0.38.2 是**加法版**（`run.reflection.judgePrompt` /
+//   `folding.context.summarizerPrompt` / `run.controlTextLanguage` 三处新旋钮 + 引擎注入的控制文案改跟
+//   任务简报语言 + `reflection/l0.js` 同时剥离中/英预算提示后缀的修复），没一个在 `src/providers/` 上
+//   ⇒ 超时相语义零变化，下面断言一字未改，只追版本号。
+const ENGINE_VERSION_PINNED = '0.38.2';
 
 // 决策者定稿的四相默认值（工单 /tmp/TICKET-261.md）——本文件里**唯一**的期望值来源是 helper，
 // 数值本身在 ① 里逐键钉一次，改数值必须同时改 docs/env.md §10.4（⑤ 会盯）。
