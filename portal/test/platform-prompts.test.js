@@ -50,7 +50,8 @@ import {
   OVERRIDE_MAX_BYTES, TITLE_PROMPT_MAX_BYTES, AGENTS_MD_INJECT_MAX_TOKENS,
   AUDIT_ACTION, AUDIT_TARGET, DEFAULT_READ_TIMEOUT_MS, PROMPT_FIELDS,
   READONLY_PROMPT_KEYS, READ_TIMEOUT_ENV_VAR, SAVE_SQL,
-  COACH_JUDGE_PROMPT_MAX_BYTES, readCoachJudgePrompt,
+  COACH_JUDGE_PROMPT_MAX_BYTES, ENGINE_PROMPT_FIELD_MAX_BYTES, readCoachJudgePrompt,
+  toPlatformPromptsDto,
   getPlatformPrompts, readTimeoutMs, resolveEffectiveAgentsMd, resolveEffectiveTitlePrompt,
   resolveFromRow, updatePlatformPrompts,
 } from '../src/platform-prompts.js';
@@ -132,6 +133,13 @@ class PromptsFakePool {
       agents_md_override: this.row?.agents_md_override ?? '',
       title_prompt: this.row?.title_prompt ?? '',
       coach_judge_prompt: this.row?.coach_judge_prompt ?? '',
+      engine_judge_prompt_system: this.row?.engine_judge_prompt_system ?? '',
+      engine_judge_prompt_intro: this.row?.engine_judge_prompt_intro ?? '',
+      engine_judge_prompt_instruction: this.row?.engine_judge_prompt_instruction ?? '',
+      engine_judge_prompt_direction: this.row?.engine_judge_prompt_direction ?? '',
+      engine_judge_prompt_appendix: this.row?.engine_judge_prompt_appendix ?? '',
+      summarizer_prompt_system: this.row?.summarizer_prompt_system ?? '',
+      summarizer_prompt_guide: this.row?.summarizer_prompt_guide ?? '',
     };
   }
 
@@ -288,7 +296,13 @@ function makeArrivalBarrier(n, { timeoutMs = 2_000 } = {}) {
   };
 }
 
-const PROMPT_FIELDS_FOR_FAKE = ['agents_md_override', 'title_prompt', 'coach_judge_prompt'];
+const PROMPT_FIELDS_FOR_FAKE = [
+  'agents_md_override', 'title_prompt', 'coach_judge_prompt',
+  // 工单 261215-01（issue #1177 片 A）：引擎 judge 5 段 + 摘要器 2 段（与真库 SAVE_SQL 的列集同形）。
+  'engine_judge_prompt_system', 'engine_judge_prompt_intro', 'engine_judge_prompt_instruction',
+  'engine_judge_prompt_direction', 'engine_judge_prompt_appendix',
+  'summarizer_prompt_system', 'summarizer_prompt_guide',
+];
 
 const ACTOR = 'a1111111-1111-4111-8111-111111111111';
 // ---------------------------------------------------------------------------
@@ -477,9 +491,12 @@ test('#1008P16c 管理员覆写（title_prompt 非空）⇒ 无论属主语言�
     assert.equal(title.isDefault, false);
     assert.equal(title.text, OVERRIDE, '管理员写的是什么就是什么，语言不参与任何加工');
   }
+  // 工单 261215-01（issue #1177 片 A）：契约变化——覆写分支现在**也**读属主语言（才能替换覆写正文里的
+  //   `{{language}}` 占位符）。这条 `SELECT locale` 现在**会**发出；本例的覆写正文里没有占位符 ⇒ 读了也
+  //   不改文本（`text` 仍逐字节等于 OVERRIDE，见上面那条断言）。见 platform-prompts.js 内注释。
   assert.ok(
-    !pool.statements.some((st) => st.sql.startsWith('SELECT locale FROM users')),
-    '既然不用内置，就不该为语言去查库（语言只在 isDefault 时才读）',
+    pool.statements.some((st) => st.sql.startsWith('SELECT locale FROM users')),
+    '覆写分支现在也读属主语言（为 `{{language}}` 服务）⇒ 这条 SELECT 应发出',
   );
 });
 
@@ -855,6 +872,13 @@ test('P9 各自守各自面：portal 的注入上限是 token，runner 的是字
       ['agentsMd', 'agents_md_override', null, true],
       ['titlePrompt', 'title_prompt', 2000, false],
       ['coachJudgePrompt', 'coach_judge_prompt', 4000, false],
+      ['engineJudgePromptSystem', 'engine_judge_prompt_system', 2000, false],
+      ['engineJudgePromptIntro', 'engine_judge_prompt_intro', 2000, false],
+      ['engineJudgePromptInstruction', 'engine_judge_prompt_instruction', 2000, false],
+      ['engineJudgePromptDirection', 'engine_judge_prompt_direction', 2000, false],
+      ['engineJudgePromptAppendix', 'engine_judge_prompt_appendix', 2000, false],
+      ['summarizerPromptSystem', 'summarizer_prompt_system', 2000, false],
+      ['summarizerPromptGuide', 'summarizer_prompt_guide', 2000, false],
     ],
   );
 });
@@ -1227,7 +1251,9 @@ test('P8c HTTP：GET DTO 是契约 §6 那一套键；PUT 200 = 保存后的完�
     const get = await readResp(await call(s, { path: '/api/admin/prompts' }));
     assert.equal(get.status, 200);
     assert.deepEqual(Object.keys(get.json).sort(), [
-      'agentsMd', 'coachJudgePrompt', 'readonly', 'reason', 'titlePrompt', 'updatedAt', 'updatedBy',
+      // 工单 261215-01（issue #1177 片 A）：新增两个分组对象 engineJudgePrompt / summarizerPrompt。
+      'agentsMd', 'coachJudgePrompt', 'engineJudgePrompt', 'readonly', 'reason', 'summarizerPrompt',
+      'titlePrompt', 'updatedAt', 'updatedBy',
     ], 'GET DTO 的键集（多一个键就得让前端切片 B 一起知道）');
     assert.deepEqual(Object.keys(get.json.agentsMd).sort(), [
       // 工单 261214-21：`body` = 会被注入的那份正文；`defaultBody` = 代码里的内置正文。
@@ -2042,4 +2068,164 @@ test('#1162 CJ7 未知字段报错文案含四格（coachJudgePrompt 已开放�
   } catch (e) { err = e; }
   assert.ok(err && err.code === 'validation_failed');
   assert.match(String(err.message), /coachJudgePrompt/);
+});
+
+// ===========================================================================
+// 工单 261215-01（issue #1177 片 A）：引擎 judge 5 段 + 摘要器 2 段进管理台（迁移 0061）
+//   + 7 个单字段写端点 + `{{language}}` 在标题/教练渲染点的替换。DTO 每格形状与 titlePrompt 一致，
+//   但 defaultText 恒 null（内置文本在 erix-agent，portal 不复制第二份真相）。
+// ===========================================================================
+
+const ENGINE_CELL_KEYS = ['bytes', 'defaultText', 'isDefault', 'maxBytes', 'text'];
+// field（DTO/写侧字段名）→ column（DB 列）→ slug（HTTP 路由段）→ [分组对象, 组内键]。
+const ENGINE_PROMPT_DEFS = [
+  { field: 'engineJudgePromptSystem', column: 'engine_judge_prompt_system', slug: 'engine-judge-system', group: 'engineJudgePrompt', cell: 'system' },
+  { field: 'engineJudgePromptIntro', column: 'engine_judge_prompt_intro', slug: 'engine-judge-intro', group: 'engineJudgePrompt', cell: 'intro' },
+  { field: 'engineJudgePromptInstruction', column: 'engine_judge_prompt_instruction', slug: 'engine-judge-instruction', group: 'engineJudgePrompt', cell: 'instruction' },
+  { field: 'engineJudgePromptDirection', column: 'engine_judge_prompt_direction', slug: 'engine-judge-direction', group: 'engineJudgePrompt', cell: 'direction' },
+  { field: 'engineJudgePromptAppendix', column: 'engine_judge_prompt_appendix', slug: 'engine-judge-appendix', group: 'engineJudgePrompt', cell: 'appendix' },
+  { field: 'summarizerPromptSystem', column: 'summarizer_prompt_system', slug: 'summarizer-system', group: 'summarizerPrompt', cell: 'system' },
+  { field: 'summarizerPromptGuide', column: 'summarizer_prompt_guide', slug: 'summarizer-prompt-guide', group: 'summarizerPrompt', cell: 'promptGuide' },
+];
+
+test('#261215-01E1 常量 + PROMPT_FIELDS：七格各 maxBytes=2000、renders:false、materialize:false（不进 AGENTS.md、不入队）', () => {
+  assert.equal(ENGINE_PROMPT_FIELD_MAX_BYTES, 2000, '引擎/摘要器每格写侧上限 = 2000');
+  for (const d of ENGINE_PROMPT_DEFS) {
+    const spec = PROMPT_FIELDS[d.field];
+    assert.ok(spec, `PROMPT_FIELDS 必须登记 ${d.field}`);
+    assert.equal(spec.column, d.column, `${d.field} 的列名`);
+    assert.equal(spec.maxBytes, ENGINE_PROMPT_FIELD_MAX_BYTES);
+    assert.equal(spec.renders, false, `${d.field} 不进渲染（无 token 闸）`);
+    assert.equal(spec.materialize, false, `${d.field} 不物化 ⇒ materializeEnqueued 恒 0`);
+  }
+});
+
+test('#261215-01E2 DTO：默认态 engineJudgePrompt 五格 + summarizerPrompt 两格（defaultText 恒 null、isDefault 真、bytes 0）', async () => {
+  const dto = await getPlatformPrompts({ pool: new PromptsFakePool() });
+  assert.deepEqual(Object.keys(dto.engineJudgePrompt).sort(),
+    ['appendix', 'direction', 'instruction', 'intro', 'system']);
+  assert.deepEqual(Object.keys(dto.summarizerPrompt).sort(), ['promptGuide', 'system']);
+  for (const d of ENGINE_PROMPT_DEFS) {
+    const cell = dto[d.group][d.cell];
+    assert.deepEqual(Object.keys(cell).sort(), ENGINE_CELL_KEYS, `${d.group}.${d.cell} 形状与 titlePrompt 逐键一致`);
+    assert.equal(cell.text, '');
+    assert.equal(cell.isDefault, true, "'' = 跟随内置");
+    assert.equal(cell.defaultText, null, '内置文本在 erix-agent，portal 不复制一份（DTO 里恒 null）');
+    assert.equal(cell.maxBytes, 2000);
+    assert.equal(cell.bytes, 0);
+  }
+});
+
+test('#261215-01E3 DTO：写入态每格 text 回显、isDefault 假、bytes = utf8 字节；defaultText 仍 null', async () => {
+  const row = { agents_md_override: '', title_prompt: '', coach_judge_prompt: '' };
+  for (const d of ENGINE_PROMPT_DEFS) row[d.column] = `值-${d.column}`;
+  const dto = await getPlatformPrompts({ pool: new PromptsFakePool({ row }) });
+  for (const d of ENGINE_PROMPT_DEFS) {
+    const cell = dto[d.group][d.cell];
+    assert.equal(cell.text, `值-${d.column}`);
+    assert.equal(cell.isDefault, false);
+    assert.equal(cell.defaultText, null);
+    assert.equal(cell.bytes, Buffer.byteLength(`值-${d.column}`, 'utf8'));
+  }
+});
+
+test('#261215-01E4 写侧：七字段各超 2000 字节 ⇒ 400 validation_failed（details.field=text、max_bytes=2000、零语句）；正好 2000 过', async () => {
+  for (const d of ENGINE_PROMPT_DEFS) {
+    const pool = new PromptsFakePool();
+    let err = null;
+    try {
+      await updatePlatformPrompts({ pool, field: d.field, text: 'x'.repeat(2001), actorId: ACTOR });
+    } catch (e) { err = e; }
+    assert.ok(err, `${d.field} 超 2000 必须被拒`);
+    assert.equal(err.code, 'validation_failed');
+    assert.equal(err.details.field, 'text', '超限的 details.field 与 title/coach 同形');
+    assert.equal(err.details.max_bytes, 2000);
+    assert.equal(pool.statements.length, 0, '超限是 JS 预闸，一条 SQL 都不该发（不落库）');
+
+    const okPool = new PromptsFakePool();
+    const ok = await updatePlatformPrompts({ pool: okPool, field: d.field, text: 'z'.repeat(2000), actorId: ACTOR });
+    assert.equal(ok.prompts[d.group][d.cell].isDefault, false, '正好 2000 字节是合法值');
+  }
+});
+
+test('#261215-01E5 保存后回读 = 写入值；写回空串 ⇒ isDefault 真（跟随内置）', async () => {
+  for (const d of ENGINE_PROMPT_DEFS) {
+    const pool = new PromptsFakePool();
+    await updatePlatformPrompts({ pool, field: d.field, text: `存-${d.slug}`, actorId: ACTOR });
+    const back = await getPlatformPrompts({ pool });
+    assert.equal(back[d.group][d.cell].text, `存-${d.slug}`, '回读等于写入值');
+    assert.equal(back[d.group][d.cell].isDefault, false);
+    // 写回空串 = 跟随内置。
+    await updatePlatformPrompts({ pool, field: d.field, text: '', actorId: ACTOR });
+    const cleared = await getPlatformPrompts({ pool });
+    assert.equal(cleared[d.group][d.cell].text, '');
+    assert.equal(cleared[d.group][d.cell].isDefault, true);
+  }
+});
+
+test('#261215-01E6 审计一条（沿用 P8 形状）：七字段共用同一条 FOR UPDATE→写→审计语句，且新列已并进 SAVE_SQL', async () => {
+  // 源码级：七列必须都出现在那条唯一的 SAVE_SQL 里（新格没另开第二条写路径）。
+  for (const d of ENGINE_PROMPT_DEFS) {
+    assert.ok(SAVE_SQL.includes(d.column), `SAVE_SQL 必须处理 ${d.column}`);
+  }
+  for (const st of ['FOR UPDATE', 'ON CONFLICT (id) DO UPDATE', 'INSERT INTO platform_prompts', 'INSERT INTO audit_log']) {
+    assert.ok(SAVE_SQL.includes(st), `SAVE_SQL 仍是那条「预读 FOR UPDATE→写→审计」的单条语句：缺 ${st}`);
+  }
+  // 运行级：保存一个新格 ⇒ 恰好一条语句、恰好一条审计，字段名进审计 details.field。
+  const pool = new PromptsFakePool();
+  await updatePlatformPrompts({ pool, field: 'engineJudgePromptSystem', text: '引擎判官', actorId: ACTOR });
+  const saves = pool.statements.filter((s) => s.sql.includes('INSERT INTO platform_prompts'));
+  assert.equal(saves.length, 1, '保存只发一条语句（不新开第二条写路径）');
+  assert.equal(pool.audit.length, 1, '一条保存 = 一条审计');
+  assert.deepEqual(JSON.parse(pool.audit[0].details).field, 'engine_judge_prompt_system');
+  assert.equal(pool.audit[0].action, AUDIT_ACTION);
+});
+
+test('#261215-01E7 标题渲染点：覆写正文里的 {{language}} 按属主语言替换（en/zh-CN/脏值与 NULL ⇒ 三档）', async () => {
+  const makePool = () => new PromptsFakePool({
+    users: localeUsers(),
+    row: { agents_md_override: '', title_prompt: 'Reply in {{language}} please.', coach_judge_prompt: '' },
+  });
+  const en = await resolveEffectiveTitlePrompt({ pool: makePool(), userId: OWNER_EN, log: console });
+  assert.equal(en.isDefault, false);
+  assert.equal(en.text, 'Reply in English please.');
+  const zh = await resolveEffectiveTitlePrompt({ pool: makePool(), userId: OWNER_ZH, log: console });
+  assert.equal(zh.text, 'Reply in 中文 please.');
+  // 脏值与 NULL 都被读侧归一成 null ⇒ 第三档「跟随用户消息的语言」。
+  for (const uid of [OWNER_DIRTY, OWNER_NULL]) {
+    const t = await resolveEffectiveTitlePrompt({ pool: makePool(), userId: uid, log: console });
+    assert.equal(t.text, 'Reply in 跟随用户消息的语言 please.', `userId=${uid} ⇒ 第三档`);
+  }
+});
+
+test('#261215-01E8 HTTP：七个新端点各 400（超 2000）/ 200（写入后 GET 回显），全部不涉物化', async () => {
+  const s = await startAdmin();
+  try {
+    for (const d of ENGINE_PROMPT_DEFS) {
+      const over = await readResp(await call(s, {
+        path: `/api/admin/prompts/${d.slug}`, method: 'PUT', body: { text: 'x'.repeat(2001) },
+      }));
+      assert.equal(over.status, 400, `${d.slug} 超 2000 必须 400；实际 ${over.status} ${over.text}`);
+      assert.equal(over.json.error.code, 'validation_failed', '不新增错误码（契约 §6）');
+      assert.equal(over.json.error.details.field, 'text');
+      assert.equal(over.json.error.details.max_bytes, 2000);
+    }
+    for (const d of ENGINE_PROMPT_DEFS) {
+      const put = await readResp(await call(s, {
+        path: `/api/admin/prompts/${d.slug}`, method: 'PUT', body: { text: `端点值-${d.slug}` },
+      }));
+      assert.equal(put.status, 200, `${d.slug} 合法保存应 200；实际 ${put.status} ${put.text}`);
+      assert.equal(put.json.materializeEnqueued, 0, '不涉物化 ⇒ 恒 0（与 title/coach 同口径）');
+    }
+    const get = await readResp(await call(s, { path: '/api/admin/prompts' }));
+    assert.equal(get.status, 200);
+    for (const d of ENGINE_PROMPT_DEFS) {
+      const cell = get.json[d.group][d.cell];
+      assert.equal(cell.text, `端点值-${d.slug}`, `GET 回显 slug=${d.slug} 写入值（证明 slug→DTO 字段映射对）`);
+      assert.equal(cell.isDefault, false);
+      assert.equal(cell.defaultText, null);
+    }
+  } finally {
+    await s.close();
+  }
 });

@@ -58,6 +58,9 @@ import { TITLE_SYSTEM_PROMPT, titleSystemPromptFor } from './title-llm.js';
 import { JUDGE_SYSTEM_PROMPT } from './coach-judge.js';
 import { normalizeUserLocale } from './db.js';
 import { FDE_NAME_RE } from './projects.js';
+// `{{language}}` 占位符渲染（issue #1177 片 A）：零依赖、不 import 本模块 ⇒ 无新循环；
+// 在 `resolveEffectiveTitlePrompt` 的返回点上用它把覆写/内置文本里的占位符按属主语言替换。
+import { renderLanguageToken } from './language-token.js';
 
 /**
  * 注入侧对「本次会被注入的那段正文」的 **token** 上限（issue #1153，261214-26）。
@@ -85,6 +88,13 @@ export const TITLE_PROMPT_MAX_BYTES = 2000;
  * `TITLE_PROMPT_MAX_BYTES` 同口径：上限只在写侧，DB 不写 CHECK（同迁移 0043 的分层）。
  */
 export const COACH_JUDGE_PROMPT_MAX_BYTES = 4000;
+
+/**
+ * 引擎 judge 5 段与摘要器 2 段（`engine_judge_prompt_*` / `summarizer_prompt_*`，迁移 0061）每格的
+ * 写侧上限：每格 2000 字节。它们都是 system 提示（与 `TITLE_PROMPT_MAX_BYTES` 同口径：上限只在
+ * 写侧，DB 不写 CHECK，同迁移 0043/0059/0061 的分层）。七格共用这一个常量 ⇒ 改天花板只改一处。
+ */
+export const ENGINE_PROMPT_FIELD_MAX_BYTES = 2000;
 
 /**
  * 读超时默认值与旋钮名（`docs/env.md` §10.1 已登记）。
@@ -128,6 +138,37 @@ export const PROMPT_FIELDS = {
   },
   coachJudgePrompt: {
     key: 'coachJudgePrompt', column: 'coach_judge_prompt', maxBytes: COACH_JUDGE_PROMPT_MAX_BYTES,
+    renders: false, materialize: false,
+  },
+  // 工单 261215-01（issue #1177 片 A）：引擎 judge 5 段 + 摘要器 2 段（迁移 0061）。全是
+  // `renders:false, materialize:false`（不进 `~/AGENTS.md` ⇒ 不预读、不入队、`materializeEnqueued` 恒 0），
+  // 每格上限 `ENGINE_PROMPT_FIELD_MAX_BYTES`；`''` = 跟随 erix-agent 内置（内置文本 portal **不复制一份**）。
+  engineJudgePromptSystem: {
+    key: 'engineJudgePromptSystem', column: 'engine_judge_prompt_system', maxBytes: ENGINE_PROMPT_FIELD_MAX_BYTES,
+    renders: false, materialize: false,
+  },
+  engineJudgePromptIntro: {
+    key: 'engineJudgePromptIntro', column: 'engine_judge_prompt_intro', maxBytes: ENGINE_PROMPT_FIELD_MAX_BYTES,
+    renders: false, materialize: false,
+  },
+  engineJudgePromptInstruction: {
+    key: 'engineJudgePromptInstruction', column: 'engine_judge_prompt_instruction', maxBytes: ENGINE_PROMPT_FIELD_MAX_BYTES,
+    renders: false, materialize: false,
+  },
+  engineJudgePromptDirection: {
+    key: 'engineJudgePromptDirection', column: 'engine_judge_prompt_direction', maxBytes: ENGINE_PROMPT_FIELD_MAX_BYTES,
+    renders: false, materialize: false,
+  },
+  engineJudgePromptAppendix: {
+    key: 'engineJudgePromptAppendix', column: 'engine_judge_prompt_appendix', maxBytes: ENGINE_PROMPT_FIELD_MAX_BYTES,
+    renders: false, materialize: false,
+  },
+  summarizerPromptSystem: {
+    key: 'summarizerPromptSystem', column: 'summarizer_prompt_system', maxBytes: ENGINE_PROMPT_FIELD_MAX_BYTES,
+    renders: false, materialize: false,
+  },
+  summarizerPromptGuide: {
+    key: 'summarizerPromptGuide', column: 'summarizer_prompt_guide', maxBytes: ENGINE_PROMPT_FIELD_MAX_BYTES,
     renders: false, materialize: false,
   },
 };
@@ -210,7 +251,10 @@ function withReadTimeout(queryPromise, timeoutMs) {
     .finally(() => { if (timer) clearTimeout(timer); });
 }
 
-const SELECT_SQL = 'SELECT agents_md_override, title_prompt, coach_judge_prompt, updated_at, updated_by'
+const SELECT_SQL = 'SELECT agents_md_override, title_prompt, coach_judge_prompt,'
+  + ' engine_judge_prompt_system, engine_judge_prompt_intro, engine_judge_prompt_instruction,'
+  + ' engine_judge_prompt_direction, engine_judge_prompt_appendix,'
+  + ' summarizer_prompt_system, summarizer_prompt_guide, updated_at, updated_by'
   + ' FROM platform_prompts WHERE id = 1';
 
 /**
@@ -237,7 +281,10 @@ const ACTIVE_FDE_SQL = `SELECT id FROM users
  * `$6` 审计 action `$7` 审计 target。导出来是给真库集成脚本直接跑一遍那条语句（`P6b` 的 SQL 那半边）。
  */
 export const SAVE_SQL = `WITH snap AS (
-   SELECT agents_md_override, title_prompt, coach_judge_prompt
+   SELECT agents_md_override, title_prompt, coach_judge_prompt,
+          engine_judge_prompt_system, engine_judge_prompt_intro, engine_judge_prompt_instruction,
+          engine_judge_prompt_direction, engine_judge_prompt_appendix,
+          summarizer_prompt_system, summarizer_prompt_guide
      FROM platform_prompts
     WHERE id = 1
       FOR UPDATE
@@ -248,26 +295,65 @@ export const SAVE_SQL = `WITH snap AS (
                ELSE COALESCE(s.title_prompt, '') END AS title_prompt,
           CASE WHEN $1 = 'coach_judge_prompt' THEN $2::text
                ELSE COALESCE(s.coach_judge_prompt, '') END AS coach_judge_prompt,
-          CASE WHEN $1 = 'agents_md_override' THEN COALESCE(s.agents_md_override, '')
-               WHEN $1 = 'coach_judge_prompt' THEN COALESCE(s.coach_judge_prompt, '')
-               ELSE COALESCE(s.title_prompt, '') END AS prev_text
+          CASE WHEN $1 = 'engine_judge_prompt_system' THEN $2::text
+               ELSE COALESCE(s.engine_judge_prompt_system, '') END AS engine_judge_prompt_system,
+          CASE WHEN $1 = 'engine_judge_prompt_intro' THEN $2::text
+               ELSE COALESCE(s.engine_judge_prompt_intro, '') END AS engine_judge_prompt_intro,
+          CASE WHEN $1 = 'engine_judge_prompt_instruction' THEN $2::text
+               ELSE COALESCE(s.engine_judge_prompt_instruction, '') END AS engine_judge_prompt_instruction,
+          CASE WHEN $1 = 'engine_judge_prompt_direction' THEN $2::text
+               ELSE COALESCE(s.engine_judge_prompt_direction, '') END AS engine_judge_prompt_direction,
+          CASE WHEN $1 = 'engine_judge_prompt_appendix' THEN $2::text
+               ELSE COALESCE(s.engine_judge_prompt_appendix, '') END AS engine_judge_prompt_appendix,
+          CASE WHEN $1 = 'summarizer_prompt_system' THEN $2::text
+               ELSE COALESCE(s.summarizer_prompt_system, '') END AS summarizer_prompt_system,
+          CASE WHEN $1 = 'summarizer_prompt_guide' THEN $2::text
+               ELSE COALESCE(s.summarizer_prompt_guide, '') END AS summarizer_prompt_guide,
+          CASE $1
+               WHEN 'agents_md_override' THEN COALESCE(s.agents_md_override, '')
+               WHEN 'title_prompt' THEN COALESCE(s.title_prompt, '')
+               WHEN 'coach_judge_prompt' THEN COALESCE(s.coach_judge_prompt, '')
+               WHEN 'engine_judge_prompt_system' THEN COALESCE(s.engine_judge_prompt_system, '')
+               WHEN 'engine_judge_prompt_intro' THEN COALESCE(s.engine_judge_prompt_intro, '')
+               WHEN 'engine_judge_prompt_instruction' THEN COALESCE(s.engine_judge_prompt_instruction, '')
+               WHEN 'engine_judge_prompt_direction' THEN COALESCE(s.engine_judge_prompt_direction, '')
+               WHEN 'engine_judge_prompt_appendix' THEN COALESCE(s.engine_judge_prompt_appendix, '')
+               WHEN 'summarizer_prompt_system' THEN COALESCE(s.summarizer_prompt_system, '')
+               WHEN 'summarizer_prompt_guide' THEN COALESCE(s.summarizer_prompt_guide, '')
+               ELSE '' END AS prev_text
      FROM (SELECT 1 AS one) AS d LEFT JOIN snap AS s ON TRUE
    ), gate AS (
     SELECT nxt.*,
            $4::bigint AS rendered_tokens
       FROM nxt
   ), upd AS (
-    INSERT INTO platform_prompts (id, agents_md_override, title_prompt, coach_judge_prompt, updated_at, updated_by)
-    SELECT 1, override, title_prompt, coach_judge_prompt, now(), $3::uuid
+    INSERT INTO platform_prompts (id, agents_md_override, title_prompt, coach_judge_prompt,
+          engine_judge_prompt_system, engine_judge_prompt_intro, engine_judge_prompt_instruction,
+          engine_judge_prompt_direction, engine_judge_prompt_appendix,
+          summarizer_prompt_system, summarizer_prompt_guide, updated_at, updated_by)
+    SELECT 1, override, title_prompt, coach_judge_prompt,
+          engine_judge_prompt_system, engine_judge_prompt_intro, engine_judge_prompt_instruction,
+          engine_judge_prompt_direction, engine_judge_prompt_appendix,
+          summarizer_prompt_system, summarizer_prompt_guide, now(), $3::uuid
       FROM gate
      WHERE gate.rendered_tokens <= $5::bigint
    ON CONFLICT (id) DO UPDATE
       SET agents_md_override = EXCLUDED.agents_md_override,
           title_prompt       = EXCLUDED.title_prompt,
           coach_judge_prompt = EXCLUDED.coach_judge_prompt,
+          engine_judge_prompt_system      = EXCLUDED.engine_judge_prompt_system,
+          engine_judge_prompt_intro       = EXCLUDED.engine_judge_prompt_intro,
+          engine_judge_prompt_instruction = EXCLUDED.engine_judge_prompt_instruction,
+          engine_judge_prompt_direction   = EXCLUDED.engine_judge_prompt_direction,
+          engine_judge_prompt_appendix    = EXCLUDED.engine_judge_prompt_appendix,
+          summarizer_prompt_system        = EXCLUDED.summarizer_prompt_system,
+          summarizer_prompt_guide         = EXCLUDED.summarizer_prompt_guide,
           updated_at         = now(),
           updated_by         = EXCLUDED.updated_by
-   RETURNING agents_md_override, title_prompt, coach_judge_prompt, updated_at, updated_by
+   RETURNING agents_md_override, title_prompt, coach_judge_prompt,
+             engine_judge_prompt_system, engine_judge_prompt_intro, engine_judge_prompt_instruction,
+             engine_judge_prompt_direction, engine_judge_prompt_appendix,
+             summarizer_prompt_system, summarizer_prompt_guide, updated_at, updated_by
  ), aud AS (
    INSERT INTO audit_log (actor_id, action, target, details)
    SELECT $3::uuid, $6::text, $7::text, jsonb_build_object(
@@ -284,6 +370,9 @@ SELECT (SELECT count(*) FROM upd)::int AS written,
        (SELECT count(*) FROM aud)::int AS audit_rows,
        gate.prev_text,
        upd.agents_md_override, upd.title_prompt, upd.coach_judge_prompt,
+       upd.engine_judge_prompt_system, upd.engine_judge_prompt_intro, upd.engine_judge_prompt_instruction,
+       upd.engine_judge_prompt_direction, upd.engine_judge_prompt_appendix,
+       upd.summarizer_prompt_system, upd.summarizer_prompt_guide,
        upd.updated_at, upd.updated_by
   FROM gate LEFT JOIN upd ON TRUE`;
 
@@ -304,6 +393,13 @@ export function resolveFromRow(row, { readError = null, timedOut = false } = {})
       override: text(row.agents_md_override),
       titlePrompt: text(row.title_prompt),
       coachJudgePrompt: text(row.coach_judge_prompt),
+      engineJudgePromptSystem: text(row.engine_judge_prompt_system),
+      engineJudgePromptIntro: text(row.engine_judge_prompt_intro),
+      engineJudgePromptInstruction: text(row.engine_judge_prompt_instruction),
+      engineJudgePromptDirection: text(row.engine_judge_prompt_direction),
+      engineJudgePromptAppendix: text(row.engine_judge_prompt_appendix),
+      summarizerPromptSystem: text(row.summarizer_prompt_system),
+      summarizerPromptGuide: text(row.summarizer_prompt_guide),
       source: 'db',
       reason: null,
     };
@@ -311,7 +407,10 @@ export function resolveFromRow(row, { readError = null, timedOut = false } = {})
   // 超时排在 `no_row` 前面：到点没回时 `row` 也是 `null`，报 `no_row` 就是把「DB 卡住」说成
   // 「管理台还没配过」（运维会去配一个值，而真故障在连接上）。
   const reason = timedOut ? 'read_timeout' : readError ? 'read_failed' : 'no_row';
-  return { override: '', titlePrompt: '', coachJudgePrompt: '', source: 'builtin', reason };
+  return { override: '', titlePrompt: '', coachJudgePrompt: '',
+    engineJudgePromptSystem: '', engineJudgePromptIntro: '', engineJudgePromptInstruction: '',
+    engineJudgePromptDirection: '', engineJudgePromptAppendix: '',
+    summarizerPromptSystem: '', summarizerPromptGuide: '', source: 'builtin', reason };
 }
 
 /**
@@ -499,13 +598,35 @@ export async function resolveEffectiveAgentsMd({
 export async function resolveEffectiveTitlePrompt({ pool, userId, log, timeoutMs } = {}) {
   const { resolved } = await loadResolved({ pool, log, timeoutMs });
   const isDefault = resolved.titlePrompt === '';
-  // 只在要用内置时才去读语言：管理员覆写了就不看语言，那条 SELECT 也不发。
-  const locale = isDefault ? await ownerLocaleOfUser(pool, userId, { log, timeoutMs }) : null;
+  // 工单 261215-01（issue #1177 片 A）：**两个分支都要读属主语言**——非默认（覆写）分支现在也要 locale
+  //   才能把覆写正文里的 `{{language}}` 占位符替换成管理员想要的那句话。代价 = 覆写情形也多发一条
+  //   `SELECT locale`（可接受：改名是「每次起跑一次」而非每轮，且 `ownerLocaleOfUser` 永不抛）。
+  //   不传 `userId` ⇒ `ownerLocaleOfUser` 短路返回 null、一条都不发（向后兼容路径零额外语句，判据 #1008P16d）。
+  const locale = await ownerLocaleOfUser(pool, userId, { log, timeoutMs });
   return {
     source: resolved.source,
     reason: resolved.reason,
     isDefault,
-    text: isDefault ? titleSystemPromptFor(locale) : resolved.titlePrompt,
+    // 返回的 text 一律经 `renderLanguageToken`：不含占位符 ⇒ 逐字节不变（既有覆写/内置零影响）；
+    //   内置文本本身没有 `{{language}}` ⇒ 默认分支替换是 no-op，只覆写分支真正用到。
+    text: renderLanguageToken(isDefault ? titleSystemPromptFor(locale) : resolved.titlePrompt, locale),
+  };
+}
+
+/**
+ * 引擎 judge / 摘要器提示词每一格的 DTO 单元（工单 261215-01 / issue #1177 片 A）。
+ * 形状与 `titlePrompt` 那格逐键一致（`{text,isDefault,defaultText,maxBytes,bytes}`），差别只在
+ * `defaultText: null`：这 7 格的内置文本真身在 erix-agent 依赖里，portal 不复制一份进 DTO（否则依赖
+ * 一升级就漂 ⇒ 第二份真相）。`isDefault` 与 `bytes` 的口径与 `titlePrompt` 完全相同（`''` ⇒ 跟随内置、
+ * 字节数是**管理员写入**的字节数）。
+ */
+function enginePromptCell(text) {
+  return {
+    text,
+    isDefault: text === '',
+    defaultText: null,
+    maxBytes: ENGINE_PROMPT_FIELD_MAX_BYTES,
+    bytes: utf8Bytes(text),
   };
 }
 
@@ -558,6 +679,20 @@ export function toPlatformPromptsDto({ resolved, row = null, locale = 'zh-CN' })
       maxBytes: COACH_JUDGE_PROMPT_MAX_BYTES,
       bytes: utf8Bytes(resolved.coachJudgePrompt),
     },
+    // 工单 261215-01（issue #1177 片 A）：引擎 judge 5 段 + 摘要器 2 段（迁移 0061），**分组对象**。
+    //   每格形状与 titlePrompt 同（{text,isDefault,defaultText,maxBytes,bytes}），但 `defaultText: null`——
+    //   引擎内置文本的真身在 erix-agent，portal **不复制一份**（避免第二份真相，见迁移 0061 注释）。
+    engineJudgePrompt: {
+      system: enginePromptCell(resolved.engineJudgePromptSystem),
+      intro: enginePromptCell(resolved.engineJudgePromptIntro),
+      instruction: enginePromptCell(resolved.engineJudgePromptInstruction),
+      direction: enginePromptCell(resolved.engineJudgePromptDirection),
+      appendix: enginePromptCell(resolved.engineJudgePromptAppendix),
+    },
+    summarizerPrompt: {
+      system: enginePromptCell(resolved.summarizerPromptSystem),
+      promptGuide: enginePromptCell(resolved.summarizerPromptGuide),
+    },
     readonly: READONLY_PROMPT_KEYS.map((key) => ({ key })),
     // ⚙ 「从未保存过」的定义是**没有写者**（`updated_by IS NULL`），不是「表里没有那一行」：
     //   0040 会 `INSERT … ON CONFLICT DO NOTHING` 种下 `id = 1`，而那一行的 `updated_at` 吃的是
@@ -599,7 +734,7 @@ export function assertJsonObjectBody(body) {
 /** 校验：字段名 + `text` 必须是**字符串**（`''` 合法 = 清空 / 跟随内置）+ 自身字节上限。 */
 function cleanTextField(fieldKey, body) {
   const spec = PROMPT_FIELDS[fieldKey];
-  if (!spec) fail('field', `未知字段：${String(fieldKey)}（只支持 agentsMd / titlePrompt / coachJudgePrompt）`, undefined, `unknown field: ${String(fieldKey)} (only agentsMd / titlePrompt / coachJudgePrompt are supported)`);
+  if (!spec) fail('field', `未知字段：${String(fieldKey)}（只支持 ${Object.keys(PROMPT_FIELDS).join(' / ')}）`, undefined, `unknown field: ${String(fieldKey)} (only ${Object.keys(PROMPT_FIELDS).join(' / ')} are supported)`);
   assertJsonObjectBody(body);
   const value = body.text;
   if (value === undefined || value === null) {
@@ -749,11 +884,7 @@ export async function updatePlatformPrompts({ pool, field, text, actorId = null,
     // 理论上到不了：`aud` 与 `upd` 在同一条语句里同生共死。留着是因为它正是这条语句存在的理由。
     throw new PlatformPromptsError('internal', `保存成功但审计写了 ${row?.audit_rows ?? 0} 行`, { httpStatus: 500, en: `the save succeeded but the audit wrote ${row?.audit_rows ?? 0} rows` });
   }
-  const resolved = resolveFromRow({
-    agents_md_override: row.agents_md_override,
-    title_prompt: row.title_prompt,
-    coach_judge_prompt: row.coach_judge_prompt,
-  }, {});
+  const resolved = resolveFromRow(row, {});
   const dto = toResponseDto(toPlatformPromptsDto({  resolved, row, locale }));
   // `title-prompt` 不涉物化 ⇒ 不入队（`materializeEnqueued` 恒 0，键仍在：前端只有一套形状）。
   const materializeEnqueued = spec.materialize

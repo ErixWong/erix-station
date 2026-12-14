@@ -24,6 +24,9 @@ import { buildEvidencePack, judgeOnce } from './coach-judge.js';
 // issue #1177 ②：建议正文的语言段（纯函数，零依赖）。与下面两个读取同属「用户语言只有一份真相」
 // 的一个消费点：locale 从 `users.locale` 现查，脏值/没设 ⇒ `''` ⇒ system 与改动前逐字节相同。
 import { coachJudgeLocaleSection } from './coach-locale.js';
+// issue #1177 片 A：`{{language}}` 占位符（纯函数、零依赖）。先把它在 system 提示词里替换完，
+// 再拼语言段（顺序不能反，见下面 `judge` 里的注释）。
+import { renderLanguageToken } from './language-token.js';
 // 管理台可配的判官 system 提示词（读失败回落内置）。platform-prompts 不 import coach-loop ⇒ 无循环；
 // 本模块只在默认 judge 函数体里用（同下面的注入纪律）。
 // `ownerLocaleOfUser`：按会话属主现查 `users.locale`（归一与读失败口径共用那个模块，**不复制 SQL**）。
@@ -207,7 +210,7 @@ export function makeDefaultDeps(pool, cfg, log, now) {
       //   覆盖力的，拼在前面会被覆写正文里的中文措辞压掉。null/脏值 ⇒ `''` ⇒ 这里逐字节等于今天。
       return judgeOnce({
         provider, evidence, log,
-        systemPrompt: systemPrompt + coachJudgeLocaleSection(userLocale),
+        systemPrompt: renderLanguageToken(systemPrompt, userLocale) + coachJudgeLocaleSection(userLocale),
         timeoutMs: cfg.coachJudgeTimeoutMs ?? 20_000,
       });
     },

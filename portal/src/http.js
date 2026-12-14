@@ -2766,7 +2766,10 @@ async function handleAdminApi(req, res, ctx, url) {
     }
     throw methodNotAllowed();
   }
-  const adminPromptMatch = pathname.match(/^\/api\/admin\/prompts\/(agents-md|title-prompt|coach-judge-prompt)$/);
+  // 工单 261215-01（issue #1177 片 A）：路由段扩到 10 条（原 3 条旁并列引擎 judge 5 段 + 摘要器 2 段）。
+  // 形状与 title/coach 同：请求体 `{text}`、`''` = 跟随内置、超 `ENGINE_PROMPT_FIELD_MAX_BYTES` ⇒ 400
+  // `validation_failed`、不涉物化 ⇒ `materializeEnqueued` 恒 `0`。字段名/上限的唯一闸在 `platform-prompts.js`。
+  const adminPromptMatch = pathname.match(/^\/api\/admin\/prompts\/(agents-md|title-prompt|coach-judge-prompt|engine-judge-system|engine-judge-intro|engine-judge-instruction|engine-judge-direction|engine-judge-appendix|summarizer-system|summarizer-prompt-guide)$/);
   if (adminPromptMatch) {
     if (req.method !== 'PUT') throw methodNotAllowed();
     // #664：保存一次会给**全部启用中的 FDE** 各扇出一条物化（见 `platformPromptsLimiter` 上方注释），
@@ -2786,6 +2789,14 @@ async function handleAdminApi(req, res, ctx, url) {
     const field = {
       'agents-md': 'agentsMd', 'title-prompt': 'titlePrompt',
       'coach-judge-prompt': 'coachJudgePrompt',
+      // 工单 261215-01（issue #1177 片 A）：引擎 judge 5 段 + 摘要器 2 段，slug → `PROMPT_FIELDS` 字段名。
+      'engine-judge-system': 'engineJudgePromptSystem',
+      'engine-judge-intro': 'engineJudgePromptIntro',
+      'engine-judge-instruction': 'engineJudgePromptInstruction',
+      'engine-judge-direction': 'engineJudgePromptDirection',
+      'engine-judge-appendix': 'engineJudgePromptAppendix',
+      'summarizer-system': 'summarizerPromptSystem',
+      'summarizer-prompt-guide': 'summarizerPromptGuide',
     }[slug];
     requireJson(req);
     const body = await readJsonBody(req);

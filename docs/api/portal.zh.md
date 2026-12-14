@@ -78,6 +78,13 @@
 | 管理 | `PUT /api/admin/prompts/agents-md` | **平台约定整段覆写：写**（#596 片 A，§4.19）。`{text}`（`""` = 恢复内置模板）≤ 16384 字节 + 同一条渲染闸；生效时机同上 |
 | 管理 | `PUT /api/admin/prompts/title-prompt` | **会话标题提示词：写**（#596 片 A，§4.19）。`{text}`（`""` = 用内置默认）≤ 2000 字节；**不涉物化**（`materializeEnqueued` 恒 `0`）⇒ **下一次改名就生效** |
 | 管理 | `PUT /api/admin/prompts/coach-judge-prompt` | **教练判官提示词：写**（#1162，§4.19）。`{text}`（`""` = 用内置 `JUDGE_SYSTEM_PROMPT`）≤ 4000 字节；**不涉物化**（`materializeEnqueued` 恒 `0`）⇒ **下一次判定就生效**；只开放判官的 system 文本，末行输出契约（`COACH_VERDICT`）不开放 |
+| 管理 | `PUT /api/admin/prompts/engine-judge-system` | **引擎判官 `system`：写**（#1177 片 A，§4.19）。`{text}`（`""` = 跟随 erix-agent 内置 `engine_judge_prompt_system`）≤ 2000 字节；**不涉物化**（`materializeEnqueued` 恒 `0`）⇒ 下发进引擎在第三片 B |
+| 管理 | `PUT /api/admin/prompts/engine-judge-intro` | **引擎判官 `intro`：写**（#1177 片 A，§4.19）。`{text}`（`""` = 跟随内置 `engine_judge_prompt_intro`）≤ 2000 字节；不涉物化 ⇒ `materializeEnqueued` 恒 `0` |
+| 管理 | `PUT /api/admin/prompts/engine-judge-instruction` | **引擎判官 `instruction`：写**（#1177 片 A，§4.19）。`{text}`（`""` = 跟随内置 `engine_judge_prompt_instruction`）≤ 2000 字节；不涉物化 ⇒ `materializeEnqueued` 恒 `0` |
+| 管理 | `PUT /api/admin/prompts/engine-judge-direction` | **引擎判官 `direction`：写**（#1177 片 A，§4.19）。`{text}`（`""` = 跟随内置 `engine_judge_prompt_direction`）≤ 2000 字节；不涉物化 ⇒ `materializeEnqueued` 恒 `0` |
+| 管理 | `PUT /api/admin/prompts/engine-judge-appendix` | **引擎判官 `appendix`：写**（#1177 片 A，§4.19）。`{text}`（`""` = 跟随内置 `engine_judge_prompt_appendix`）≤ 2000 字节；不涉物化 ⇒ `materializeEnqueued` 恒 `0` |
+| 管理 | `PUT /api/admin/prompts/summarizer-system` | **摘要器 `system`：写**（#1177 片 A，§4.19）。`{text}`（`""` = 跟随内置 `summarizer_prompt_system`）≤ 2000 字节；不涉物化 ⇒ `materializeEnqueued` 恒 `0` |
+| 管理 | `PUT /api/admin/prompts/summarizer-prompt-guide` | **摘要器 `promptGuide`：写**（#1177 片 A，§4.19）。`{text}`（`""` = 跟随内置 `summarizer_prompt_guide`）≤ 2000 字节；不涉物化 ⇒ `materializeEnqueued` 恒 `0` |
 | 管理 | `GET /api/admin/tls` | **证书现状：读**（#456，§4.13）。盘上证书元数据 + 覆盖判定 + 最近一次真机校验结果（**只读缓存，不主动连接**）+ 有无可回滚备份。无证书 ⇒ `200` + `configured:false` |
 | 管理 | `PUT /api/admin/tls` | **证书上传/更新**（#456，§4.13）。校验（PEM/配对/未过期/覆盖 adminHost/confirmDomains）→ 备份上一代 → 写盘（key 0600）→ 重写 `tls.yml`（触发 reload）→ 台账 → 审计。每管理员 10 次/小时 |
 | 管理 | `POST /api/admin/tls/inspect` | **解析但不落盘**（#456 M2，§4.13-3a）：`{certPem,keyPem?}` → 证书元数据 + `keyMatches` 三态 + 覆盖判定 + `warnings`。**零副作用**（不写盘/DB/审计、不动 `tlsLive`、不烧上传配额）；每管理员 120 次/小时 |
@@ -4153,7 +4160,32 @@ markdown 渲染器，`null` 会渲染成字面量 "null"）。`slug` 形状不�
 
 | `reason` | `null`（DB 生效）/ `no_row`（未配置）/ `read_failed`（表缺失或 DB 抛错）/ `read_timeout`（查询发出去但 `PLATFORM_PROMPTS_READ_TIMEOUT_MS` 内没回）。三种回落**两两可区分**：把「DB 卡住」说成「管理台还没配过」会让值班去配一个值，而真故障在连接上 |
 
-#### 4.19-2 `PUT /api/admin/prompts/{agents-md,title-prompt,coach-judge-prompt}`
+#### 4.19-2 `PUT /api/admin/prompts/{agents-md,title-prompt,coach-judge-prompt,engine-judge-system,engine-judge-intro,engine-judge-instruction,engine-judge-direction,engine-judge-appendix,summarizer-system,summarizer-prompt-guide}`
+
+##### 引擎判官（5 格）与摘要器（2 格）——分组 DTO（#1177 片 A，迁移 `0061-engine-prompts.sql`）
+
+GET DTO 在 `titlePrompt` / `coachJudgePrompt` 旁边带两个**分组对象**。每一格的形状与 `titlePrompt` 一致（`text` / `isDefault` / `defaultText` / `maxBytes` / `bytes`），但 **`defaultText` 恒为 `null`**：这七格的内置文本真身在 `erix-agent` 依赖里，portal **故意不复制一份**进 DTO（那是依赖一升级就漂的第二个真相）。故 `""` 就是「跟随内置」，`isDefault` 是唯一的判据。
+
+- `engineJudgePrompt`——含五格的对象：`system`、`intro`、`instruction`、`direction`、`appendix`（列 `engine_judge_prompt_system` / `_intro` / `_instruction` / `_direction` / `_appendix`）。
+- `summarizerPrompt`——含两格的对象：`system`、`promptGuide`（列 `summarizer_prompt_system` / `summarizer_prompt_guide`）。
+
+每一格由自己的 `PUT` 端点写（上面标题里的七个 slug），请求体 `{text}` 与 `title-prompt` 逐字一样；`""` = 跟随内置，超 `ENGINE_PROMPT_FIELD_MAX_BYTES`（2000）字节 ⇒ `400 validation_failed` 且 `details={field:'text', max_bytes:2000}`、**一格不落库**——与 `title` / `coach-judge` 超限同形。七格共用**同一条**写路径（那条 `FOR UPDATE → 写 → 审计` 的单条语句，见 §4.19-2/P8）；都不物化，故 `materializeEnqueued` 恒 `0`。把这些值下发进引擎（ticket / agentd / worker）在**第三片 B**；本片只建格子与读写侧。
+
+##### `{{language}}` 占位符（#1177 片 A，`portal/src/language-token.js`）
+
+任何可配提示词正文都能写一个字面占位符 `{{language}}`；渲染时按**当前用户 / 属主的账号语言**替换成一句话。三档替换值（`languageDisplayName`，严格白名单，脏值 / `null` 绝不瞎猜）：
+
+- `zh-CN` ⇒ `中文`
+- `en` ⇒ `English`
+- 其他（含 `null` / `undefined` / 脏值 / 非字符串）⇒ `跟随用户消息的语言`
+
+`renderLanguageToken` 对**不含占位符**的文本返回**逐字节相同**的字符串，故既有提示词零影响。替换发生在**三个**渲染点：
+
+1. **平台约定正文**——`internal.js` 在 claim 时把 `eff.body` 放进 ticket 之前（按**容器属主**语言替换）。
+2. **会话标题提示词**——`platform-prompts.js` 的 `resolveEffectiveTitlePrompt`；覆写分支现在也读 locale（故管理员自己的覆写也能写 `{{language}}`）。
+3. **教练判官**——`coach-loop.js` 默认 judge：先渲染 `systemPrompt`，再追加 `coachJudgeLocaleSection`（这个顺序是承重的）。
+
+引擎判官的 5 格与摘要器的 2 格**不由 portal 在此渲染**——它们的 `{{language}}` 替换在第三片 B 的下发点做。
 
 ```
 PUT /api/admin/prompts/agents-md

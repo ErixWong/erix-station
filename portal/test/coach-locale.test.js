@@ -68,7 +68,7 @@ test('#1177-P3 追加段自己不会被逐字解析器误当成判决行；拼�
 
 // ────────────── ② 调用点：默认 judge 的拼装 ──────────────
 
-function makePool({ locale, failLocale = false } = {}) {
+function makePool({ locale, failLocale = false, judgeBody = ADMIN_BODY } = {}) {
   const seen = [];
   return {
     seen,
@@ -89,7 +89,7 @@ function makePool({ locale, failLocale = false } = {}) {
       }
       if (sql.includes('FROM platform_prompts')) {
         // 管理台覆写过的判官正文（语言段必须排在**它**之后才有覆盖力）。
-        return { rowCount: 1, rows: [{ agents_md_override: null, title_prompt: null, coach_judge_prompt: ADMIN_BODY, updated_at: null, updated_by: null }] };
+        return { rowCount: 1, rows: [{ agents_md_override: null, title_prompt: null, coach_judge_prompt: judgeBody, updated_at: null, updated_by: null }] };
       }
       if (sql.includes('SELECT locale FROM users')) {
         if (failLocale) throw new Error('db is down');
@@ -115,13 +115,13 @@ function withStubbedFetch(content) {
 
 const QUIET_LOG = { debug() {}, info() {}, warn() {}, error() {} };
 
-async function runDefaultJudge({ locale, failLocale = false } = {}) {
+async function runDefaultJudge({ locale, failLocale = false, judgeBody = ADMIN_BODY } = {}) {
   // 桩门：判定路径上 judgeOnce 读的是 process.env，测试里必须确认没被桩劫持（劫持了就看不到真提示词）。
   const savedStub = process.env.COACH_JUDGE_STUB;
   const savedAllow = process.env.ERIX_COACH_ALLOW_STUB;
   delete process.env.COACH_JUDGE_STUB;
   delete process.env.ERIX_COACH_ALLOW_STUB;
-  const pool = makePool({ locale, failLocale });
+  const pool = makePool({ locale, failLocale, judgeBody });
   const stub = withStubbedFetch(MODEL_REPLY);
   try {
     const deps = makeDefaultDeps(pool, { llmGatewayUrl: 'http://gw.invalid:4000' }, QUIET_LOG, () => Date.now());
@@ -171,8 +171,27 @@ test('#1177-P8 确实按 candidate.user_id 现查（不是猜的、也不是复�
 
   const loop = fs.readFileSync(new URL('../src/coach-loop.js', import.meta.url), 'utf8');
   assert.match(loop, /ownerLocaleOfUser\(pool, candidate\.user_id/, '调用点必须按会话属主现查');
-  assert.match(loop, /systemPrompt: systemPrompt \+ coachJudgeLocaleSection\(/,
-    '必须是「systemPrompt 之后追加」；拼在前面会被覆写正文压掉');
+  assert.match(loop, /systemPrompt: renderLanguageToken\(systemPrompt, userLocale\) \+ coachJudgeLocaleSection\(/,
+    '必须先对 base 跑 `renderLanguageToken`、再把语言段追加在最后（拼在前面会被覆写正文压掉）；'
+    + '工单 261215-01 把 `systemPrompt` 改成先过占位符渲染再拼接 ⇒ 正则同步收紧，不是放宽');
   assert.equal(/SELECT locale FROM users/.test(loop.split('makeDefaultDeps')[0]), false,
     'coach-loop 里不许自己抄一份 locale SQL');
+});
+
+// 工单 261215-01（issue #1177 片 A）：教练判官渲染点的 `{{language}}` 替换。P4–P6 的 ADMIN_BODY 不含
+// 占位符 ⇒ 只证明「无占位符时逐字节不变」；本条用带占位符的覆写正文，真正驱动「先替换、语言段仍排末尾」。
+test('#1177-P9 覆写正文里的 `{{language}}` 按属主语言替换，语言段仍排末尾', async () => {
+  const BODY = '请用 {{language}} 给出判定。';
+  const en = await runDefaultJudge({ locale: 'en', judgeBody: BODY });
+  assert.ok(!en.systemPrompt.includes('{{language}}'), '占位符必须被替换掉，不能原样进模型');
+  assert.equal(en.systemPrompt, '请用 English 给出判定。' + coachJudgeLocaleSection('en'),
+    'en ⇒ English；语言段追加在替换后的正文之后（先替换后拼接）');
+
+  const zh = await runDefaultJudge({ locale: 'zh-CN', judgeBody: BODY });
+  assert.ok(zh.systemPrompt.startsWith('请用 中文 给出判定。'), 'zh-CN ⇒ 中文');
+
+  // null ⇒ 占位符落第三档「跟随用户消息的语言」（读侧把脏值/没设归一成 null，见 #1177-P6）。
+  const nul = await runDefaultJudge({ locale: null, judgeBody: BODY });
+  assert.ok(!nul.systemPrompt.includes('{{language}}'), 'null 也要把占位符换掉');
+  assert.ok(nul.systemPrompt.startsWith('请用 跟随用户消息的语言 给出判定。'), 'null ⇒ 第三档兜底文案');
 });

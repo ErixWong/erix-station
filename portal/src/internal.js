@@ -44,6 +44,8 @@ import { normalizeLocale } from './locale.js';
 // 必须复用 portal 那**一份**渲染入口（它内部才是 `materializer.js#renderHomeAgentsMd`），
 // 在 runner 侧另抄一份模板就是长出第二个会过期的真相源。
 import { resolveEffectiveAgentsMd } from './platform-prompts.js';
+// `{{language}}` 占位符（issue #1177 片 A）：claim 时把平台约定正文里的占位符按容器属主语言替换。
+import { renderLanguageToken } from './language-token.js';
 
 const LEASE_SECONDS = 90; // ⚠️ runner §4.2（待决策者确认）
 const REAPER_INTERVAL_MS = 15000; // run 租约 reaper 扫描间隔（lease 90s 的 1/6，schema.sql §8 注释）
@@ -421,7 +423,12 @@ async function tryClaim(pool, { container, user, capacity, now = new Date(), bas
         pool, fdeName: seatName, locale: normalizeLocale(user?.locale) ?? undefined, log,
       });
       // 注入的是**正文**（`body`），不是整份「文件」（`text` 含标识行，那是文件时代的口径）。
-      if (typeof eff?.body === 'string' && eff.body.trim() !== '') agentsMd = eff.body;
+      if (typeof eff?.body === 'string' && eff.body.trim() !== '') {
+        // issue #1177 片 A：把正文里的 `{{language}}` 占位符按**容器属主**语言替换（归一口径与上面
+        //   `resolveEffectiveAgentsMd` 传 locale 同一个 `normalizeLocale`；脏值/没设 ⇒ null ⇒ 占位符落
+        //   「跟随用户消息的语言」）。**不含占位符 ⇒ 逐字节不变** ⇒ 没写过这个占位符的现有正文零影响。
+        agentsMd = renderLanguageToken(eff.body, normalizeLocale(user?.locale));
+      }
     }
   } catch (err) {
     log?.warn?.(`[internal] platform prompt render failed, claim ticket ships without agents_md: ${String(err?.message ?? err)}`);
