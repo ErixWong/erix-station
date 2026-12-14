@@ -446,9 +446,11 @@ test('D9b 子的 run 配置：真 runId / parentRunId / 轮数 / 折叠策略与
   // ⇒ 8 轮的子 run 第 2 轮读的文件第 4 轮就只剩占位符。现在与主 run 同源（lib/fold-knobs.js）。
   assert.equal(cfg.folding.toolResultTtl, 12,
     '子 run 必须显式传 toolResultTtl（缺了就是引擎默认 2 轮，8 轮预算下等于读一次就忘）');
-  // 没给 modelMetadata ⇒ 拿不到 context_window ⇒ 回退值（8000），不猜
-  assert.equal(cfg.folding.toolResultFoldMinTokens, 8000,
-    '没有 context_window 时按回退值 8000（见 lib/fold-knobs.js）');
+  // 评审 MINOR①：子 run 轮数预算可调（上限 32）⇒ ttl 取 max(12, childMaxRounds)
+  assert.ok(cfg.folding.toolResultTtl >= 3, 'ttl 不得小于子 run 自己的轮数预算（3 = 本用例的 childMaxRounds）');
+  // 没给 modelMetadata ⇒ 拿不到 context_window ⇒ 回退值（30000），不猜
+  assert.equal(cfg.folding.toolResultFoldMinTokens, 30000,
+    '没有 context_window 时按回退值 30000（见 lib/fold-knobs.js）');
   assert.equal(cfg.input.initialUserMessage, 't', '子的任务必须作为种子用户消息进去');
   assert.equal(Object.hasOwn(cfg, 'metadata'), false, '没给 modelMetadata / maxTokens ⇒ 整组缺席（不要写一个空对象上去）');
 

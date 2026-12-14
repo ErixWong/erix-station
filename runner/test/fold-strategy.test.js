@@ -272,7 +272,7 @@ test('#438-B3 `config.continuity` / `capabilities.hooks.continuityProvider` 一�
  * ⚠ erix-agent 0.33.0（#530 / D3）起这一段是**裸字面量**了：以前它套着一层
  * `...assertFoldingToolResultKnobs({...})`，求值时需注入那个校验器；现在本站那道重复校验已退役
  * （引擎 0.33.0 起自己校 `folding.*`），区间里只剩两行赋值 ⇒ 直接求值即可。
- * **判据强度未变**：下面 B4/B5 钉的仍是「两个键必须在场 + 值逐字等于 6 / 8000 + 只允许这两个键」，
+ * **判据强度未变**：下面 B4/B5 钉的仍是「两个键必须在场 + 值来自 lib/fold-knobs.js（TTL 12 / 按窗口比例） + 只允许这两个键」，
  * 不依赖本站的校验器（删任一行依旧当场红：键不在场 ⇒ B4 红；挪出区间 ⇒ B5 红）。
  */
 function workerTtlKnobs() {
@@ -294,7 +294,7 @@ test('#440-B4 worker 显式传两个折叠旋钮，且值与 lib/fold-knobs.js �
   assert.equal(TOOL_RESULT_TTL_ROUNDS, 12, 'TTL 轮数常数被改了（12 轮 = 子 run 8 轮预算内不折）');
   assert.equal(foldMinTokensFor(262144), 16384, '262144 窗口 ⇒ 16384（1/16）');
   assert.equal(foldMinTokensFor(512000), 32000, '512000 窗口 ⇒ 32000（1/16）');
-  assert.equal(foldMinTokensFor(undefined), 8000, '拿不到窗口 ⇒ 回退 8000');
+  assert.equal(foldMinTokensFor(undefined), 30000, '拿不到窗口 ⇒ 回退 30000');
   const src = read('worker.js');
   assert.match(src, /import \{ foldMinTokensFor, TOOL_RESULT_TTL_ROUNDS \} from '\.\/lib\/fold-knobs\.js'/,
     'worker 必须从 lib/fold-knobs.js 取这两个旋钮（第二份常量 = 会漂的第二本账）');

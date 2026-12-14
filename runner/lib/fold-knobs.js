@@ -19,8 +19,13 @@ export const FOLD_MIN_TOKENS_RATIO = 1 / 16;
 /** 尺寸阈值的下限（小窗口模型别被比例算到几百 token ⇒ 每个结果都被折）。 */
 export const FOLD_MIN_TOKENS_FLOOR = 2000;
 
-/** 拿不到 `context_window` 时的回退值（= 261214-27 写死的那个量级）。 */
-export const FOLD_MIN_TOKENS_FALLBACK = 8000;
+/**
+ * 拿不到 `context_window` 时的回退值。
+ * 评审（copilot 261214-19，MINOR④）：原先写 8000 会把「旧 portal / 无效元数据」的 run 悄悄收紧到
+ * 8000（上一条 PR #1154 的即时基线是 30000）⇒ 回退值取 30000（= #1154 那个值），比例算出来的
+ * 数字只在**拿到窗口**时生效。
+ */
+export const FOLD_MIN_TOKENS_FALLBACK = 30000;
 
 /** 工具结果存活轮数（与上下文窗口无关，见文件头）。 */
 export const TOOL_RESULT_TTL_ROUNDS = 12;
@@ -31,7 +36,14 @@ export const TOOL_RESULT_TTL_ROUNDS = 12;
  * @returns {number} 正整数 token 数
  */
 export function foldMinTokensFor(contextWindowTokens) {
-  const n = typeof contextWindowTokens === 'number' ? contextWindowTokens : Number(contextWindowTokens);
+  // 评审（copilot 261214-19，MINOR②）：只认 number 或十进制数字串——`Number(true)` 会把布尔当 1
+  // （落到下限 2000 而不是回退）；极大的有限值会让 Math.round 产出非安全整数（引擎那边是安全整数闸）。
+  const n = typeof contextWindowTokens === 'number'
+    ? contextWindowTokens
+    : (typeof contextWindowTokens === 'string' && /^[0-9]+$/.test(contextWindowTokens.trim())
+      ? Number(contextWindowTokens.trim())
+      : NaN);
   if (!Number.isFinite(n) || n <= 0) return FOLD_MIN_TOKENS_FALLBACK;
-  return Math.max(FOLD_MIN_TOKENS_FLOOR, Math.round(n * FOLD_MIN_TOKENS_RATIO));
+  const scaled = Math.round(n * FOLD_MIN_TOKENS_RATIO);
+  return Math.min(Number.MAX_SAFE_INTEGER, Math.max(FOLD_MIN_TOKENS_FLOOR, scaled));
 }

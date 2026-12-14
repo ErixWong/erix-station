@@ -11,7 +11,7 @@ import {
 test('常量：比例 1/16、下限 2000、回退 8000、TTL 12 轮', () => {
   assert.equal(FOLD_MIN_TOKENS_RATIO, 1 / 16);
   assert.equal(FOLD_MIN_TOKENS_FLOOR, 2000);
-  assert.equal(FOLD_MIN_TOKENS_FALLBACK, 8000);
+  assert.equal(FOLD_MIN_TOKENS_FALLBACK, 30000);
   assert.equal(TOOL_RESULT_TTL_ROUNDS, 12);
 });
 
@@ -31,10 +31,12 @@ test('下限：小窗口不会被比例算到几百 token（否则每个结果�
   assert.equal(foldMinTokensFor(1), 2000);
 });
 
-test('拿不到窗口 / 脏值 ⇒ 回退 8000（不猜、不抛）', () => {
-  for (const bad of [undefined, null, '', 0, -1, NaN, Infinity, 'abc', {}, []]) {
-    assert.equal(foldMinTokensFor(bad), 8000, `context_window=${JSON.stringify(bad)} 必须回退 8000`);
+test('拿不到窗口 / 脏值 ⇒ 回退 30000（不猜、不抛）；布尔不算数字', () => {
+  for (const bad of [undefined, null, '', 0, -1, NaN, Infinity, 'abc', {}, [], true, false, '12x']) {
+    assert.equal(foldMinTokensFor(bad), 30000, `context_window=${JSON.stringify(bad)} 必须回退 30000`);
   }
+  // 极大的有限值不许产出非安全整数
+  assert.equal(foldMinTokensFor(Number.MAX_VALUE), Number.MAX_SAFE_INTEGER);
   // 数字字符串（旧心跳可能给字符串）按数字算
   assert.equal(foldMinTokensFor('262144'), 16384);
 });

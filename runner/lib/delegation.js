@@ -325,7 +325,9 @@ export function createStationDelegation(o = {}) {
             // cacheCapable=false 那支）⇒ 8 轮的子 run 第 2 轮读的文件第 4 轮就只剩占位符。
             // 与主 run 同源（lib/fold-knobs.js）：ttl 12 > 子 run 8 轮预算（生命周期内不折），
             // 尺寸阈值按本模型的上下文窗口比例算。
-            toolResultTtl: TOOL_RESULT_TTL_ROUNDS,
+            // 评审（copilot 261214-19，MINOR①）：`ERIX_DELEGATE_CHILD_ROUNDS` 上限是 32 ⇒ 12 轮只够
+            // 默认 8 轮的子 run；按子 run 自己的轮数预算取大，才真是「子 run 生命周期内不折」。
+            toolResultTtl: Math.max(TOOL_RESULT_TTL_ROUNDS, childMaxRounds),
             toolResultFoldMinTokens: foldMinTokensFor(childModelMetadata?.contextWindowTokens),
           },
           // ⚠ **绝对时刻**：库里那个 `deadlineMs` 是时长（名册的 `deadlineAt = now + deadlineMs`），
