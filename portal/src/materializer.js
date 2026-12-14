@@ -24,6 +24,10 @@ import { resolveEffectiveAgentsMd } from './platform-prompts.js';
 // issue #595 §5：市场索引的读库侧在 market.js（渲染在本文件，读在数据层——「谁该装什么」的判据
 // 只有一处，物化面与安装面不能各持一份）。只要 SQL/行映射，不要它的错误类，故指名 import。
 import { listCapabilitiesForFde, listMcpServersForFde } from './market.js';
+// issue #1153（261214-26）：系统提示词注入正文的写侧上限改按 **token** 算，且必须用**引擎同一个**
+// 估算器（`erix-agent` 的 `estimateTokens`，实现见 `node_modules/erix-agent/src/tokens.js`：
+// CJK 1.5 tok/char、非 CJK 3.5 char/tok、×1.15、向上取整）。本仓**不另写第二套 tokenizer**。
+import { estimateTokens } from 'erix-agent';
 
 // 容器内用户名固定 erix（⚠️ 待决策者确认，user-space §2.4）。
 export const FDE_CONTAINER_USER = 'erix';
@@ -562,6 +566,46 @@ export function agentsMdRenderedBytes(
     ? 0
     : budget.addendumOverheadBytes + Buffer.byteLength(String(addendum));
   return bodyBytes + addBytes + budget.identityTailBytes;
+}
+
+/**
+ * 内置模板正文的**最坏情况 token 数**（issue #1153，261214-26）：保存时不知道这份正文将来会注入给
+ * 哪种语言的工位 ⇒ 中 / 英两份模板各估一次 token、取更大的那份（实测 zh ≈ 4180、en ≈ 3019）。
+ *
+ * 与上面字节预算 `templateBytes` 的取大口径**同形**，只是单位换成 token、估算器换成引擎那一份。
+ * 这是 token 闸与 DTO 展示共用的**唯一一份**真相（不许在别处再估一遍）。
+ */
+export function agentsMdTemplateWorstTokens() {
+  return Math.max(
+    estimateTokens(AGENTS_MD_TEMPLATE_BODY),
+    estimateTokens(AGENTS_MD_TEMPLATE_BODY_EN),
+  );
+}
+
+/**
+ * 「本次保存后会被注入的那段正文」的 token 数（写侧 token 闸的算的就是这个数）。
+ *
+ * 注入正文（261214-21 起）= `override || 内置模板`——**追加段与标识行都不进 prompt**，所以它们
+ * 不进这道闸：
+ *   - `override` 非空 ⇒ `estimateTokens(override)`（覆写文自己就是注入正文，与语言无关）；
+ *   - `override` 为空 ⇒ 内置模板按**最坏情况**（中 / 英取大，见 `agentsMdTemplateWorstTokens`）。
+ *
+ * SQL 算不了 token ⇒ 这个数由 JS 算好后当参数喂进 `SAVE_SQL` 比较（见 `platform-prompts.js`）。
+ */
+export function agentsMdGateRenderTokens(override) {
+  return String(override ?? '') !== ''
+    ? estimateTokens(String(override))
+    : agentsMdTemplateWorstTokens();
+}
+
+/**
+ * 一段**已解析好的注入正文**的 token 数（DTO 展示「当前正文 tokens」用）。
+ *
+ * 与闸的差别只在：DTO 那一格显示的是**当前这一份**正文（按属主语言解析出的模板或覆写），
+ * 而闸按**最坏情况**模板算。同一个估算器、同一个口径，只是喂进去的正文不同。
+ */
+export function agentsMdBodyInjectTokens(bodyText) {
+  return estimateTokens(String(bodyText ?? ''));
 }
 
 /**

@@ -23,14 +23,14 @@
 //      `updatePlatformPrompts` 里那段 **JS 预闸**（那一段 `闸一（写之前）`）：预读多付的只是
 //      1 条 SELECT，而删掉它就是拿「超限也先把正文写进库里」换的。
 //   4. **响应一律来自 `RETURNING`**（不信输入）：「保存成功」说的是库里现在那份文本。
-//   5. **产品上限不在 DB CHECK，在这里**（分层见 0040 头注释）。两条闸：字段自身上限 +
-//      **渲染后**整份 `~/AGENTS.md` ≤ `AGENTS_MD_INJECT_MAX_BYTES`。第二条是必须的：注入侧
-//      （`runner/lib/agents-md.js`）超过 16 KiB 会**静默截断**只留 marker —— 不拦就是「管理员写完
-//      8 KiB 追加段什么也不会发生，直到某天发现约定被切了一半」。
-//   6. **`AGENTS_MD_INJECT_MAX_BYTES` 不许手抄**：它必须与 `runner/lib/agents-md.js` 导出的
-//      `AGENTS_MD_MAX_FILE_BYTES` 相等，由判据 `P9` 跨包 import 两个常量对账（跨包引用先例：
-//      `runner/test/system-prompt.test.js` import `portal/src/previewpool.js`）。
-//      ⚠ 这条对账**在测试里**，运行时**不 import** `runner/`：portal 镜像只 `COPY portal/ portal/`
+//   5. **产品上限不在 DB CHECK，在这里**（分层见 0040 头注释）。两条闸：字段自身上限（字节）+
+//      **本次注入正文**（`override || 内置模板`）≤ `AGENTS_MD_INJECT_MAX_TOKENS`（**token**，261214-26）。
+//      第二条是必须的：注入正文过长会把 system prompt 撑爆——不拦就是「管理员写了一大段，直到某天
+//      发现它被切了一半」。token 闸按**最坏情况**（中 / 英模板取大）算，追加段与标识行不进闸。
+//   6. **`AGENTS_MD_INJECT_MAX_TOKENS` 与 runner 的字节上限各自守各自的面**：本常量管注入正文的
+//      **token** 上限（引擎 `estimateTokens`），`runner/lib/agents-md.js` 的 `AGENTS_MD_MAX_FILE_BYTES`
+//      管盘上项目 `AGENTS.md` 的**字节**截断（261214-26 起两者不要求相等，判据 `P9` 从「跨包相等」
+//      改为「各自守各自面」）。仍**不在运行期 import** `runner/`：portal 镜像只 `COPY portal/ portal/`
 //      （`portal/Dockerfile`），运行期引一个镜像里不存在的文件 = portal 起不来。
 //
 // 不做（第一期，理由见 issue #596）：per-FDE 覆盖、镜像内那 4 条提示词的在线覆写、版本历史。
@@ -43,8 +43,9 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import {
   renderHomeAgentsMd,
-  agentsMdRenderedBytes,
-  agentsMdGateRenderBudget,
+  agentsMdGateRenderTokens,
+  agentsMdTemplateWorstTokens,
+  agentsMdBodyInjectTokens,
   AGENTS_MD_EXAMPLE_FDE_NAME,
   AGENTS_MD_TEMPLATE_BODY,
   AGENTS_MD_TEMPLATE_BODY_EN,
@@ -55,10 +56,16 @@ import { normalizeUserLocale } from './db.js';
 import { FDE_NAME_RE } from './projects.js';
 
 /**
- * 注入侧对**整份** `~/AGENTS.md` 的字节上限（`runner/lib/agents-md.js` 的 `AGENTS_MD_MAX_FILE_BYTES`）。
- * ⚠ 改这里必须同时改对面，且 `P9` 会红（它跨包比这两个常量，不靠注释声明）。
+ * 注入侧对「本次会被注入的那段正文」的 **token** 上限（issue #1153，261214-26）。
+ *
+ * 闸算的是「本次保存后会被注入的那段正文」= `override || 内置模板` 的 token 数（**追加段与标识行都不
+ * 进 prompt ⇒ 不进这道闸**），用**引擎同一个**估算器 `estimateTokens`（见 `materializer.js`）。
+ *
+ * ⚠ 与 `runner/lib/agents-md.js` 的 `AGENTS_MD_MAX_FILE_BYTES`（= 16 KiB，**字节**）**已不是同一件事**：
+ *   那个管的是盘上项目 `AGENTS.md` 文件的字节截断（本次不动），这个管的是注入正文的 token 上限
+ *   ⇒ 两者「各自守各自的面」，`P9` 不再要求两者相等。两个 16384 只是数值巧合、单位不同（token ≠ 字节）。
  */
-export const AGENTS_MD_INJECT_MAX_BYTES = 16 * 1024;
+export const AGENTS_MD_INJECT_MAX_TOKENS = 16 * 1024;
 
 /** 追加段（`agents_md_addendum`）的写侧上限：8 KiB。`''` = 清空 = 不追加那一节。 */
 export const ADDENDUM_MAX_BYTES = 8192;
