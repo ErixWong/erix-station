@@ -136,7 +136,12 @@
 const DECK = /*__DECK__*/;
 const IMG = /*__IMG__*/;
 
-let lang = 'zh';
+let lang = (() => {
+  const q = new URLSearchParams(location.search).get('lang');
+  if (q === 'zh' || q === 'en') return q;
+  const nav = (navigator.language || 'zh').toLowerCase();
+  return nav.startsWith('zh') ? 'zh' : 'en';
+})();
 let idx = 0;
 const answers = {};   // slideIdx -> { picked, ok }
 

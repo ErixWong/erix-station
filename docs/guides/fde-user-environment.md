@@ -222,4 +222,5 @@ document plus the screenshots by `docs/guides/tools/build.mjs`):
 - [`fde-user-environment.html`](fde-user-environment.html) — self-contained HTML, English, images embedded
 - [`fde-user-environment.pdf`](fde-user-environment.pdf) — A4 PDF, English
 - [`fde-user-environment.slides.html`](fde-user-environment.slides.html) — a 16-slide deck with 13 quizzes,
-  bilingual (中文 / English), 1920×1080; `←` `→` to move, `F` fullscreen, `L` switch language
+  bilingual (中文 / English, starts in your browser language; `L` or the top-right button switches,
+  `?lang=en` forces one), 1920×1080; `←` `→` to move, `F` fullscreen

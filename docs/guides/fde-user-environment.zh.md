@@ -195,4 +195,4 @@ PDF 和 Office 文档都能渲染，面板上有「源码」切换和「下载�
 
 - [`fde-user-environment.zh.html`](fde-user-environment.zh.html) —— 自包含 HTML（中文，图片内嵌）
 - [`fde-user-environment.zh.pdf`](fde-user-environment.zh.pdf) —— A4 PDF（中文）
-- [`fde-user-environment.slides.html`](fde-user-environment.slides.html) —— 16 页幻灯片 + 13 道小测，中英双语、1920×1080；`←` `→` 翻页，`F` 全屏，`L` 切换语言
+- [`fde-user-environment.slides.html`](fde-user-environment.slides.html) —— 16 页幻灯片 + 13 道小测，中英双语（默认跟浏览器语言走，右上角按钮或 `L` 切换，`?lang=en` 可强制指定）、1920×1080；`←` `→` 翻页，`F` 全屏
