@@ -44,7 +44,7 @@ Failures spiked sharply in time after 10-24 12:00 UTC (in the same hour, other s
 
 ---
 
-## 3. 最小复现（直接可跑）
+## 3. Minimal reproduction (runs directly)
 
 ```bash
 export RELAY_KEY=sk-xxxx
@@ -52,7 +52,7 @@ python3 toolcall-truncation-repro.py --shape nested --bytes 6000 --reps 3   # FA
 python3 toolcall-truncation-repro.py --shape flat   --bytes 20000 --reps 3  # PASS
 ```
 
-请求体（关键部分，`tool_choice` 用 `required` 以保证必定走工具调用路径）：
+Request body (the key parts, `tool_choice` set to `required` to guarantee the tool-call path is taken):
 
 ```json
 {
@@ -79,11 +79,11 @@ python3 toolcall-truncation-repro.py --shape flat   --bytes 20000 --reps 3  # PA
       }
     }
   }],
-  "messages": [{"role": "user", "content": "Call the edit tool with path /tmp/x.js and ONE edit whose newText is exactly the text below verbatim:\n```\n<约 6 KB 的文本>\n```"}]
+  "messages": [{"role": "user", "content": "Call the edit tool with path /tmp/x.js and ONE edit whose newText is exactly the text below verbatim:\n```\n<about 6 KB of text>\n```"}]
 }
 ```
 
-### 失败时流的最後几帧（原文，注意 `arguments` 刚开头就没了）
+### The last few frames of a failing stream (verbatim; note `arguments` dies right at the start)
 
 ```
 data: {"id":"chatcmpl-b04e68c9f765d754",...,"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"/x"}}]},"logprobs":null,"finish_reason":null,"token_ids":null}]}
@@ -92,17 +92,17 @@ data: {"id":"chatcmpl-b04e68c9f765d754",...,"choices":[{"index":0,"delta":{"tool
 
 data: {"id":"chatcmpl-b04e68c9f765d754",...,"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":", \"edits\": "}}]},"logprobs":null,"finish_reason":null,"token_ids":null}]}
 
-<此处连接被关闭：没有 finish_reason=tool_calls、没有 data: [DONE]、没有 usage 帧>
+<the connection is closed here: no finish_reason=tool_calls, no data: [DONE], no usage frame>
 ```
 
-**注意断点位置**：正好停在 `{"path": "/tmp/x.js", "edits": ` 之后，也就是**即将开始吐嵌套数组第一个元素**的位置。
+**Note the break point**: it stops exactly after `{"path": "/tmp/x.js", "edits": `, i.e. **right where it is about to start emitting the first element of the nested array**.
 
-### 用于定位的失败请求 ID（都是同一 payload，`X-Oneapi-Request-Id`）
+### Failing request IDs used for localization (all the same payload, `X-Oneapi-Request-Id`)
 
-| 时间 (UTC) | X-Oneapi-Request-Id | 结果 |
+| time (UTC) | X-Oneapi-Request-Id | result |
 |---|---|---|
-| 10-24 14:42:20 | `20261024224219915077284uCIIKgMe` | 流在 args 第 31 字符处断 |
-| 10-24 14:57:25 | `20261024225725974201641lF1mAISo` | 同上（args=31，29–41s） |
+| 10-24 14:42:20 | `20261024224219915077284uCIIKgMe` | stream breaks at the 31st character of args |
+| 10-24 14:57:25 | `20261024225725974201641lF1mAISo` | same as above (args=31, 29–41s) |
 
 ---
 
