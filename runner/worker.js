@@ -1623,8 +1623,15 @@ async function startRun(msg) {
           // ⇒ 本站那道重复的 `assertFoldingToolResultKnobs` 已退役成注释（#530 / D3，理由见
           // `lib/compact-knobs.js` 的同名段）：两套校验重叠时，真正会错的是不生效的那一半。
           /* #440:ttl-knobs:start */
-          toolResultTtl: 6,
-          toolResultFoldMinTokens: 8000,
+          // 261214-27（决策者 2026-12-14，依据 issue #1153 那次 79 轮长任务的实测）：
+          //   ttl 层 77 次触发、省 2.25M tokens，但 input 还是 7k→126k、同一个 714 行源码被重读 20 次
+          //   （TTL 折出的是**空白占位符**，没有摘要也没有导航记录 ⇒ 模型忘了就重读，省下的又花回去）。
+          //   抬阈值：大结果多活 6 轮（6→12），且只有 ≥30k tokens 的结果才够得着这个门槛（8000→30000；
+          //   714 行带中文注释的源码约 10–15k tokens，原来正好卡在 8000 上被折走）。
+          //   ⚠ 这仍是**待验证的裁定**（要量 input 曲线 / 策略层触发次数 / 重复 readFile）；若量出来更贵，
+          //   下一步是把 toolResultTtl 设成 0（关掉 TTL 层，把预算压力交给策略层），回退 = 改回这两行。
+          toolResultTtl: 12,
+          toolResultFoldMinTokens: 30000,
           /* #440:ttl-knobs:end */
         },
         run: {

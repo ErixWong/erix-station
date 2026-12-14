@@ -287,20 +287,20 @@ function workerTtlKnobs() {
   return new Function(`return {${block[1]}}`)();
 }
 
-test('#440-B4 worker 显式传 toolResultTtl=6 / toolResultFoldMinTokens=8000（删掉任一就红）', () => {
+test('#440-B4 worker 显式传 toolResultTtl=12 / toolResultFoldMinTokens=30000（删掉任一就红）', () => {
   const knobs = workerTtlKnobs();
   // 「显式在场」优先于值：引擎默认是 2 / 4000，删掉这两行行为会**静默**变回默认值
   // （读侧是裸 `??`，见 `orchestrator.js:794` / `:703`）⇒ 只有「键必须在场 + 值必须等于 N」能钉住。
   assert.ok(Object.hasOwn(knobs, 'toolResultTtl'),
-    'worker 里 `toolResultTtl: 6` 这一行被删了：引擎默认是 2（`tool-result-ttl.js:16`），'
+    'worker 里 `toolResultTtl: 12` 这一行被删了：引擎默认是 2（`tool-result-ttl.js:16`），'
     + '那是**引擎的**决定，不是本站的（A/B 的开关必须显式在场）');
-  assert.equal(knobs.toolResultTtl, 6,
-    `toolResultTtl 必须是 6（实得 ${JSON.stringify(knobs.toolResultTtl)}）——机制上 TTL=2 让工具结果`
+  assert.equal(knobs.toolResultTtl, 12,
+    `toolResultTtl 必须是 12（实得 ${JSON.stringify(knobs.toolResultTtl)}）——机制上 TTL=2 让工具结果`
     + '两轮后就变占位符 ⇒ 模型回头引用时可能重读（**未验证**，见文件头那段基线）');
   assert.ok(Object.hasOwn(knobs, 'toolResultFoldMinTokens'),
-    'worker 里 `toolResultFoldMinTokens: 8000` 这一行被删了：引擎默认是 4000（`tool-result-ttl.js:17`）');
-  assert.equal(knobs.toolResultFoldMinTokens, 8000,
-    `toolResultFoldMinTokens 必须是 8000（实得 ${JSON.stringify(knobs.toolResultFoldMinTokens)}）——`
+    'worker 里 `toolResultFoldMinTokens: 30000` 这一行被删了：引擎默认是 4000（`tool-result-ttl.js:17`）');
+  assert.equal(knobs.toolResultFoldMinTokens, 30000,
+    `toolResultFoldMinTokens 必须是 30000（实得 ${JSON.stringify(knobs.toolResultFoldMinTokens)}）——`
     + '机制上 4000 让大结果先被 TTL 层压住 ⇒ 策略层可能永不触发（**未验证**，同上）');
   // 这一组只许有这两个键：多一个键就要先证明引擎真读它（#331 那根「没人读的光纤」）
   assert.deepEqual(Object.keys(knobs).sort(), ['toolResultFoldMinTokens', 'toolResultTtl'],
@@ -330,8 +330,8 @@ test('#440-B5 源码级：这两个键只出现在 `#440:ttl-knobs` 标记区间
       `\`${key}\` 出现在 #440 标记区间之外（index ${hits[0]}）⇒ A/B 回退点被搬走了`);
   }
   // 值也必须写在区间里（不是从别处 import / 拼出来的）
-  assert.match(block[1], /toolResultTtl:\s*6\b/, '标记区间里必须逐字写着 `toolResultTtl: 6`');
-  assert.match(block[1], /toolResultFoldMinTokens:\s*8000\b/, '标记区间里必须逐字写着 `toolResultFoldMinTokens: 8000`');
+  assert.match(block[1], /toolResultTtl:\s*12\b/, '标记区间里必须逐字写着 `toolResultTtl: 12`');
+  assert.match(block[1], /toolResultFoldMinTokens:\s*30000\b/, '标记区间里必须逐字写着 `toolResultFoldMinTokens: 30000`');
   // 区间里**只**有这两个叶子（0.33.0 起没有校验器包装了，所以区间内就是两行裸赋值）
   assert.doesNotMatch(block[1], /context\s*:/, '`folding.context` 不许搬进这个区间（两套标记各管各的）');
 });
