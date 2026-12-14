@@ -106,56 +106,56 @@ data: {"id":"chatcmpl-b04e68c9f765d754",...,"choices":[{"index":0,"delta":{"tool
 
 ---
 
-## 4. 控制变量实验（各 3 次）
+## 4. Controlled-variable experiments (3 runs each)
 
-模型 / prompt / max_tokens / tools 数量全部相同，只改**一个**变量。
+Model / prompt / max_tokens / tool count all identical, changing only **one** variable.
 
-### 4.1 参数长度（嵌套 schema，其余不变）
+### 4.1 Argument length (nested schema, everything else unchanged)
 
-| newText 大小 | 通过 | 观察 |
+| newText size | pass | observation |
 |---|---|---|
-| 0.9 KB | 3/3 | 正常 |
-| 1.9 KB | 3/3 | 正常 |
-| 2.8 KB | 2/3 | 开始偶发 |
+| 0.9 KB | 3/3 | normal |
+| 1.9 KB | 3/3 | normal |
+| 2.8 KB | 2/3 | starts to fail intermittently |
 | 3.8 KB | 1/3 | |
-| 4.5 KB | **0/5** | 全部 args 停在 10–31 字符 |
+| 4.5 KB | **0/5** | all args stop at 10–31 characters |
 | 5.8 KB | **0/3** | |
 | 9.9 KB | **0/3** | |
 
-### 4.2 schema 形状（同一段 5.8 KB 文本，只改 schema）
+### 4.2 Schema shape (the same 5.8 KB text, only the schema changed)
 
-| schema | 结果 |
+| schema | result |
 |---|---|
-| 嵌套 `edits:[{oldText,newText}]` | **1/3 通过** |
-| 扁平 `{path, content}`（同长度内容） | **3/3 通过** |
-| 扁平 `{path, content}`，**20 KB** | **3/3 通过**（77/115/62 s，完整 `finish_reason=tool_calls` + usage） |
-| 扁平 `{command}`，**40 KB** | **3/3 通过**（111 s） |
+| nested `edits:[{oldText,newText}]` | **1/3 pass** |
+| flat `{path, content}` (same-length content) | **3/3 pass** |
+| flat `{path, content}`, **20 KB** | **3/3 pass** (77/115/62 s, full `finish_reason=tool_calls` + usage) |
+| flat `{command}`, **40 KB** | **3/3 pass** (111 s) |
 
-→ **不是总输出长度、不是 SSE 分片大小、不是超时**：40 KB 的扁平参数（生成 111 秒）都能过；6 KB 的嵌套参数 15 秒就断。
+→ **not the total output length, not the SSE chunk size, not a timeout**: a 40 KB flat argument (111 s to generate) passes; a 6 KB nested argument breaks at 15 s.
 
-### 4.3 拆成多个数组元素也没用
+### 4.3 Splitting into multiple array elements does not help either
 
-同样 5.8 KB，切成 `edits[0..3]` 4 个元素（每段 1.4 KB）：**0/3 通过** → 决定因素是**嵌套 args 的总长度**，不是单个字段长度。
+The same 5.8 KB, cut into 4 `edits[0..3]` elements (1.4 KB each): **0/3 pass** → the deciding factor is **the total length of the nested args**, not the length of any single field.
 
-### 4.4 其它变量（嵌套 + 5.8 KB，均**失败**，即与这些因素无关）
+### 4.4 Other variables (nested + 5.8 KB, all **fail**, i.e. unrelated to these factors)
 
-- `reasoning_effort: "none"`（完全关掉思考）→ 仍失败
-- 把内容压成单行、去掉所有 `\n` → 仍失败
-- 5800 个字符纯 `x`（无结构无换行）→ 仍失败
-- 提示词从 1.3k token 加大到 25k token → 只让阈值略微变差（小参数仍 2/3 通过），**不是**主因
+- `reasoning_effort: "none"` (thinking fully off) → still fails
+- Compressing the content to a single line, removing all `\n` → still fails
+- 5800 characters of plain `x` (no structure, no newlines) → still fails
+- Growing the prompt from 1.3k to 25k tokens → only slightly worsens the threshold (small arguments still 2/3 pass), **not** the main cause
 
-### 4.5 非流式
+### 4.5 Non-streaming
 
-同一请求 `"stream": false` → 12–13 s 后 **`RemoteDisconnected`（连接被关，没有任何响应体）**；网关侧偶发直接返回
-`500 {"code":"http_request_failed","message":"请求上游地址失败","type":"system_error"}`。
+The same request with `"stream": false` → after 12–13 s **`RemoteDisconnected` (the connection is closed, no response body at all)**; on the gateway side it sometimes returns directly
+`500 {"code":"http_request_failed","message":"请求上游地址失败","type":"system_error"}` (the gateway's own Chinese "upstream-address request failed" message).
 
-### 4.6 同网关、同 schema，换模型
+### 4.6 Same gateway, same schema, swap the model
 
-| 模型 | 嵌套 schema + 5.8 KB args |
+| model | nested schema + 5.8 KB args |
 |---|---|
 | `qwen3.8-flash-next` | **0/3** |
-| `kimi-for-coding` | **3/3 通过**（28–35 s，完整 args + usage） |
-| `deepseek-flash` | 请求报错（该 key 无权/不可用，未纳入结论） |
+| `kimi-for-coding` | **3/3 pass** (28–35 s, full args + usage) |
+| `deepseek-flash` | request errors (that key has no permission / is unavailable, not included in the conclusion) |
 
 ---
 
