@@ -518,6 +518,28 @@ export function buildRecallAssembly({ reviewOnly, foldSlot, readLedgerRows }) {
   };
 }
 
+/**
+ * 工单 261214-17（评审 PR #1139 的 **blocker**）：每轮 `tools` 回调里、场景面之外还要补的那一拨。
+ *
+ * 为什么必须单独立一个纯函数并导出：`sceneSurface.tools()` **不包含 `scene_tools` 自己**（装载器不属于
+ * 任何场景），而 `tools` 又是从 `baseToolSchemas` 派生的 ⇒ 少这一步，装载器永远到不了模型面前：
+ * 目录里列着场景、模型也看得见，却没有任何工具能装载它们，技能与 `mcp__*` 就**彻底消失**。
+ * 这正是评审在 `[...sceneSurface.tools(), ...extraDirectSchemas]` 那一行抓到的缺口（K1/K2 都抓不到，
+ * 因为它们只看 `baseToolSchemas` 与直接调装载器）。
+ * @param {{ baseToolSchemas?: object[], tools?: object[], sceneToolsLoader?: any }} args
+ * @returns {object[]}
+ */
+export function buildExtraDirectSchemas({
+  baseToolSchemas = [], tools = [], sceneToolsLoader = null,
+} = {}) {
+  return [
+    // `tools` 里不在 `baseToolSchemas` 的那些（目前只有 `delegate`：它恒在场，不进场景）。
+    ...tools.filter((t) => !baseToolSchemas.includes(t)),
+    // 装载器：**只有非审查 run 才有**（`sceneToolsLoader === null` ⇒ 声明也不下）。
+    ...(sceneToolsLoader !== null ? [SCENE_TOOLS_DEFINITION] : []),
+  ];
+}
+
 /** 直接声明集所在的场景 id（工单 261214-17：它是 `selected` 里**唯一必须**的那个）。 */
 export const CORE_SCENE_ID = 'station-core';
 
@@ -599,9 +621,12 @@ export function buildMcpScenes({ mcpTool = null, runId = null } = {}) {
   return [...byServer.entries()]
     .sort((a, b) => a[0].localeCompare(b[0]))
     .map(([server, rows]) => createScene({
-      // `createScene` 禁止 id 含换行：server 名来自管理台配置，这里先把换行压掉（不静默改名字，
-      // 只在真出现换行时做最小消毒）。
-      id: server.replace(/[\r\n]+/g, '-'),
+      // **id 必须带命名空间前缀**（评审 PR #1139 的 should-fix）：场景 id 在 store 里**全局唯一**，
+      // `createSceneStore.register` 撞名直接抛 ⇒ 一个叫 `github` 的 MCP server 与一个 id 也叫
+      // `github` 的技能会让**整条 run 的装配失败**（这个失效模式是本单新引入的，不能留）。
+      // 两个来源各用一个前缀 ⇒ 结构上不可能撞名，且目录里一眼看得出这条 id 来自哪边。
+      // `createScene` 只禁换行（id 会逐字进目录行），故先把换行压掉（不静默改名字，只在真出现时做最小消毒）。
+      id: `mcp:${server.replace(/[\r\n]+/g, '-')}`,
       summary: `MCP server「${server}」的 direct 工具（按需装载）`,
       tools: rows.map((row) => ({
         name: row.name,
@@ -981,7 +1006,14 @@ async function startRun(msg) {
       msg: `skills unavailable, run continues without them: ${String(err?.message ?? err)}`,
     });
   }
-  const skillScenes = skillTools.scenes;
+  const skillScenes = skillTools.scenes.map((s) => createScene({
+    // **id 加命名空间前缀**（评审 PR #1139 的 should-fix）：技能 id 与 MCP server 名共用一个
+    // store，撞名会让整条 run 的装配抛错。`tools` 直接复用引擎已绑好 `execute` 的 `definitions`
+    // （`buildSkillTools` 内部已把每条工具绑到该技能自己的 registry ⇒ 输入校验口径不变）。
+    id: `skill:${s.id}`,
+    summary: s.summary,
+    tools: s.definitions,
+  }));
   const skillToolNames = new Set(skillScenes.flatMap((s) => s.definitions.map((d) => d.name)));
   // 装载后的执行路由：工具名 → 它所属的技能场景（`scene.executeTool` 内部已绑到该技能自己的
   // registry ⇒ 输入校验口径与今天逐字一致）。
@@ -1136,7 +1168,13 @@ async function startRun(msg) {
     // 自己的 registry ⇒ 输入校验口径不变）；只被**装载后**才会走到这里（未装载时模型看不见它）。
     const skillScene = skillSceneByTool.get(options.name);
     if (!reviewOnly && skillScene !== undefined) {
-      return skillScene.executeTool(options.name, options.input, options.context);
+      // 评审 PR #1139 的 should-fix：**signal 必须跟着 context 一起下去**——引擎把 run 的 signal
+      // 放在结构化 options 的顶层（与 mcp 分支同一个口径），只递 `options.context` 会把它丢掉，
+      // 技能里的异步工作就收不到中止（#211 的老账）。
+      return skillScene.executeTool(options.name, options.input, {
+        ...(options.context ?? {}),
+        signal: options.signal,
+      });
     }
     // issue #608 §6.2/§6.7：MCP 工具（网关 `mcp` + `mcp__<server>__<tool>`）同为**独立分支**：
     // registry 只吃纯 executors，而 MCP 要拿 run 的 `signal`（中止时必须取消 in-flight 请求），
@@ -1272,8 +1310,9 @@ async function startRun(msg) {
   // 工具面（工单 §3-2）：**关掉时逐字等于 `baseToolSchemas`**（判据 7），开了才多一个 `delegate`。
   const tools = [...baseToolSchemas, ...(delegation !== null ? [delegation.definition] : [])];
   // 工单 261214-17：`runToolLoop` 的 `tools` 改成**每轮现算**的 `() => sceneSurface.tools()` 后，
-  // 场景面之外还要恒在场的那一拨（目前只有 `delegate`）从这里补进去。
-  const extraDirectSchemas = tools.filter((t) => !baseToolSchemas.includes(t));
+  // 场景面之外还要恒在场的那一拨（`delegate` + `scene_tools` 装载器本身）从纯函数补进去。
+  // ⚠ 少了 `scene_tools` ⇒ 目录里的场景一个都装不上（评审 PR #1139 的 blocker），判据 K7 钉它。
+  const extraDirectSchemas = buildExtraDirectSchemas({ baseToolSchemas, tools, sceneToolsLoader });
   /* #delegate-p1:assembly:end */
 
   /* #392:C-fold-notes:start */
