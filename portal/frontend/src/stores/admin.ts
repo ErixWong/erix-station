@@ -1200,6 +1200,11 @@ export const useAdminStore = defineStore('admin', {
       return this.savePromptText('titlePrompt', text);
     },
 
+    /** `PUT /api/admin/prompts/coach-judge-prompt`（#1162）：`''` = 用内置 `JUDGE_SYSTEM_PROMPT`（不涉物化；下一轮判定生效）。 */
+    saveCoachJudgePrompt(text: unknown): Promise<string | null> {
+      return this.savePromptText('coachJudgePrompt', text);
+    },
+
     /**
      * issue #449：`POST /api/admin/mail/test`（§4.12-4）——用**已保存的**配置真发一封探活信。
      *

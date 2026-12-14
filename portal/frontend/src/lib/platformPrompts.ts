@@ -28,7 +28,7 @@ import type { ApiError } from '../api';
 export const PLATFORM_PROMPTS_PATH = '/api/admin/prompts';
 
 /** 三块的字段名（DTO 键名 = 写侧字段名，与后端 `PROMPT_FIELDS` 同名单）。 */
-export const PROMPT_FIELD_KEYS = ['addendum', 'agentsMd', 'titlePrompt'] as const;
+export const PROMPT_FIELD_KEYS = ['addendum', 'agentsMd', 'titlePrompt', 'coachJudgePrompt'] as const;
 export type PromptFieldKey = (typeof PROMPT_FIELD_KEYS)[number];
 
 /** 路由 slug（唯一一处字段名 → URL 的映射；后端 `http.js` 用的是同一组 slug）。 */
@@ -36,6 +36,7 @@ const PROMPT_SLUGS: Record<PromptFieldKey, string> = {
   addendum: 'addendum',
   agentsMd: 'agents-md',
   titlePrompt: 'title-prompt',
+  coachJudgePrompt: 'coach-judge-prompt',
 };
 
 /** `addendum` / `agentsMd` 参与物化，`titlePrompt` 不涉（§4.19-4）。 */
@@ -101,11 +102,19 @@ export interface TitlePromptBlock extends PromptBlock {
   defaultText: string;
 }
 
+/**
+ * #1162：教练判官 system 提示词那一块——形状与 `titlePrompt` 逐字相同（text/isDefault/maxBytes/bytes/defaultText），
+ * 所以直接复用 `TitlePromptBlock` 的形状（别名只为读代码时说清「这是判官那一格」）。同样不涉物化。
+ */
+export type CoachJudgePromptBlock = TitlePromptBlock;
+
 /** 归一化后的整页状态（GET DTO + PUT 响应多出来的 `materializeEnqueued`）。 */
 export interface PlatformPrompts {
   addendum: PromptBlock;
   agentsMd: AgentsMdBlock;
   titlePrompt: TitlePromptBlock;
+  /** #1162：教练判官的 system 提示词（`''` = 跟随内置；输出契约不在这一格）。 */
+  coachJudgePrompt: CoachJudgePromptBlock;
   /** 后端给的只读 key，**按后端顺序**、只留认识的（未登记的进 `unknownReadonly`）。 */
   readonly: ReadonlyPromptKey[];
   /** `readonly[]` 里前端没有说明文案的 key（不猜它是什么，只按原文列出来）。 */
@@ -229,6 +238,7 @@ export function normalizePlatformPrompts(raw: unknown): PlatformPrompts {
     addendum: normalizeAddendum(src.addendum),
     agentsMd: normalizeAgentsMd(src.agentsMd),
     titlePrompt: normalizeTitlePrompt(src.titlePrompt),
+    coachJudgePrompt: normalizeTitlePrompt(src.coachJudgePrompt),
     readonly: known,
     unknownReadonly: readonlyAll.filter((key) => !known.includes(key as ReadonlyPromptKey)),
     updatedAt: typeof src.updatedAt === 'string' && src.updatedAt !== '' ? src.updatedAt : null,
