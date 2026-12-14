@@ -159,38 +159,38 @@ The same request with `"stream": false` → after 12–13 s **`RemoteDisconnecte
 
 ---
 
-## 5. 归因：是网关还是 vLLM？
+## 5. Attribution: gateway or vLLM?
 
-**目前证据只能推到"网关之后的那条 `qwen3.8-flash-next` serving 通道"，但三条独立证据都指向 vLLM 侧的 tool-call 解析/流式路径，网关大概率只是受害者：**
+**Current evidence reaches only as far as "the `qwen3.8-flash-next` serving channel behind the gateway"; but three independent pieces of evidence all point to vLLM's tool-call parsing / streaming path, and the gateway is most likely just a victim:**
 
-1. **断点是结构化的，不是字节/时间相关的。** 每次断都停在 `"edits": ` 之后、嵌套数组第一个元素开始之前。反向代理按缓冲/超时截断不会恰好对齐 JSON 结构边界；vLLM 的 tool-call parser（`tool_call_parser`，hermes/qwen 之类）**开始解析数组元素**的位置正是这个点。
-2. **同样长度/同样时长的扁平参数 40 KB、111 s 都能完整通过同一条网关连接** → 排除 nginx/one-api 的缓冲、`proxy_read_timeout`、SSE 分片大小这类通用限制。
-3. **同网关换模型（kimi-for-coding）同 schema 同长度 3/3 通过** → 排除网关到客户端的链路、排除 schema 本身不被支持。
-4. 非流式下是 **`RemoteDisconnected` / 上游 500 `http_request_failed`「请求上游地址失败」**——这是网关连不上/被上游掐断的表现，方向是 **网关 → vLLM**，与"vLLM 处理该请求时 worker/请求级异常退出"一致。
-5. 间歇性"偶发能过"（4 KB 档 1/3、2/3）与**多实例/多 worker 路由**一致：某些实例（或某版本实例）有此问题。
+1. **The break point is structural, not byte- or time-related.** Every break stops after `"edits": `, before the first element of the nested array begins. A reverse proxy truncating on buffer/timeout would not align exactly with a JSON structural boundary; the position where vLLM's tool-call parser (`tool_call_parser`, hermes/qwen and the like) **starts parsing the array elements** is exactly this point.
+2. **Flat arguments of the same length / duration — 40 KB, 111 s — pass completely through the same gateway connection** → this rules out generic limits such as nginx/one-api buffering, `proxy_read_timeout`, and SSE chunk size.
+3. **Same gateway, swap the model (kimi-for-coding), same schema and length, 3/3 pass** → this rules out the gateway-to-client link and rules out the schema itself being unsupported.
+4. In non-streaming mode it is **`RemoteDisconnected` / an upstream 500 `http_request_failed` 「请求上游地址失败」** (the upstream gateway's own Chinese message) — this is the gateway failing to connect / being cut off by the upstream; the direction is **gateway → vLLM**, consistent with "a worker/request exits abnormally while vLLM is handling the request".
+5. The intermittent "occasionally passes" (1/3, 2/3 at the 4 KB tier) is consistent with **multi-instance / multi-worker routing**: certain instances (or instances of certain versions) have this problem.
 
-**残留不确定性**（我们看不到服务端，无法排除）：网关对这条通道单独配了缓冲或超时；或网关↔该上游之间的中间层（LB/侧车）问题。
+**Residual uncertainty** (we cannot see the server side, cannot rule it out): the gateway has a buffer or timeout configured specifically for this channel; or a problem in a middle layer (LB / sidecar) between the gateway and that upstream.
 
-### 请上游帮忙做的三个判定实验（任一即可定死）
+### Three decisive experiments we ask upstream to run (any one pins it down)
 
-1. **直连 vLLM 绕过网关**跑 `toolcall-truncation-repro.py --shape nested --bytes 6000`：
-   `RELAY_BASE=http://<vllm-host>:<port>/v1`。若同样断 → **vLLM 侧确认**；若完整返回 → 回头查该通道的网关/LB 配置。
-2. **查 vLLM 侧日志**（第 3 节两个请求 ID 对应时刻，UTC 14:42:20 与 14:57:25）：请重点看 tool-call / structured-output 解析是否抛异常、请求是否被 retracted、worker 是否重启/OOM。
-3. **临时关掉 tool-call 解析**（去掉 `--tool-call-parser`，或换 `--enable-auto-tool-choice` 之外的解析器）再跑同一请求：若不再截断，即为解析器问题，可直接定位到版本 `0.30.1rc1.dev558+g0cbac6cd1`（并请与上一个可用 build 对比——我们 10-24 06:00–08:00 UTC 之前用同一 payload 37 KB 都能跑通，说明是这之间的回归）。
-
----
-
-## 6. 我们这边的临时规避（不需要上游改动）
-
-1. 让模型把大改动拆成多次小 `edit`：**单次调用 args ≤ ~2 KB**（实测 3/3 稳定）。
-2. 整文件重写改用 `write`（扁平 `{path, content}`）：20–40 KB 实测可用。
-3. 应急可临时切到 `kimi-for-coding`（该场景 3/3 通过，延迟约 2 倍）。
-
-（注：客户端重试对这个故障**无用**——同一 payload 是确定性的，重试只是重复烧 token。）
+1. **Connect to vLLM directly, bypassing the gateway**, run `toolcall-truncation-repro.py --shape nested --bytes 6000`:
+   `RELAY_BASE=http://<vllm-host>:<port>/v1`. If it breaks the same way → **confirmed on the vLLM side**; if it returns completely → go back and check the gateway/LB config for this channel.
+2. **Check the vLLM-side logs** (at the moments of the two request IDs in §3, UTC 14:42:20 and 14:57:25): please focus on whether tool-call / structured-output parsing throws, whether requests are retracted, and whether workers restart / OOM.
+3. **Temporarily disable tool-call parsing** (drop `--tool-call-parser`, or switch to a parser other than under `--enable-auto-tool-choice`) and rerun the same request: if it no longer truncates, it is a parser problem, directly localized to version `0.30.1rc1.dev558+g0cbac6cd1` (and please compare with the last working build — before 10-24 06:00–08:00 UTC we ran the same payload at 37 KB through fine, indicating a regression introduced in between).
 
 ---
 
-## 附：本目录文件
+## 6. Our temporary workarounds (no upstream change needed)
 
-- `toolcall-args-truncation-repro.py` — 复现脚本（Python 3.8+，仅标准库）。`--shape nested|flat|both`、`--bytes`、`--reps`、`--no-stream`、`--raw`（把失败 SSE 原文写到 `failed.sse`）。
-  判据：`PASS = 收到 finish_reason=tool_calls 且 args 长度 ≥ 期望的 90%`。
+1. Have the model split large changes into multiple small `edit`s: **args ≤ ~2 KB per call** ([measured] 3/3 stable).
+2. Switch whole-file rewrites to `write` (flat `{path, content}`): 20–40 KB [measured] usable.
+3. For emergencies, temporarily switch to `kimi-for-coding` (3/3 pass in this scenario, ~2× latency).
+
+(Note: client retries are **useless** for this fault — the same payload is deterministic, so retrying only burns tokens again.)
+
+---
+
+## Appendix: files in this directory
+
+- `toolcall-args-truncation-repro.py` — the reproduction script (Python 3.8+, standard library only). `--shape nested|flat|both`, `--bytes`, `--reps`, `--no-stream`, `--raw` (writes the failing SSE verbatim to `failed.sse`).
+  Criterion: `PASS = received finish_reason=tool_calls and the args length ≥ 90% of the expected`.
