@@ -212,6 +212,9 @@ const PRICING_COST_FIELDS = Object.freeze([
  *   * `fallback_input`  — LiteLLM actually bills this at the effective input rate (custom pricing
  *                         in effect with the cache field unset, or a cost-map hit with no cache row)
  *   * `none`            — not even the input rate is available
+ * ⚠ Under custom pricing the cost map is bypassed for **every** field of that deployment, so an
+ * unset input/output is `none` (billed as 0), never `cost_map` — the `model_info` value is a
+ * display leftover (see the comment inside the function for the measured probe).
  * `cache_pricing_configured` is true only when both cache rates are `override`/`cost_map`, and
  * `toModel().available` demands all four rates — an incompletely priced model must not be bindable.
  */
@@ -231,11 +234,18 @@ function modelPricing(model) {
   const hasOverride = PRICING_COST_FIELDS.some((field) => override[field] !== null);
   // A cost map row may hold only cache rates; counting it keeps `pricing_source` honest.
   const hasCostMap = PRICING_COST_FIELDS.some((field) => catalog[field] !== null);
-  const input = override.input_cost_per_token ?? catalog.input_cost_per_token;
-  const output = override.output_cost_per_token ?? catalog.output_cost_per_token;
+  // ⚠ 复审修正（#1174，dev 网关 v1.103.2 实测）：custom pricing 生效时，LiteLLM 对该 deployment 的
+  // **所有**字段都不再查内置价目表。探针：`openai/gpt-4o` 只设 `litellm_params.input_cost_per_token=1e-6`
+  // ⇒ `model_info.output_cost_per_token` 仍显示价目表的 `1e-5`（展示残留），而真请求的 `cost_breakdown` 是
+  // `input_cost=1e-5, output_cost=0.0`（completion 20 tokens 计 0）。所以未显式覆盖的 input/output **不是**
+  // 「命中价目表」而是「没配、按 0 计」⇒ 不能回退 catalog，否则会把半套定价误判成 `pricing_configured=true`。
+  const input = override.input_cost_per_token ?? (hasOverride ? null : catalog.input_cost_per_token);
+  const output = override.output_cost_per_token ?? (hasOverride ? null : catalog.output_cost_per_token);
   const sources = {};
   for (const field of ['input_cost_per_token', 'output_cost_per_token']) {
-    sources[field] = override[field] !== null ? 'override' : (catalog[field] !== null ? 'cost_map' : 'none');
+    if (override[field] !== null) sources[field] = 'override';
+    else if (hasOverride) sources[field] = 'none';
+    else sources[field] = catalog[field] !== null ? 'cost_map' : 'none';
   }
   for (const field of ['cache_read_input_token_cost', 'cache_creation_input_token_cost']) {
     // Under custom pricing LiteLLM never consults the cost map for this model, so an unset cache

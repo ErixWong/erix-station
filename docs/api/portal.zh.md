@@ -2998,6 +2998,7 @@ vs `name` 显示名）见上方 #296 那一段，`context_window` / `max_output_
 
 - `pricing_configured` 保持 #164 的语义（input **且** output 都可得）；`pricing_source` 保持粗三态（`override` / `cost_map` / `none`）。
 - `cache_pricing_configured` 仅当**两个** cache 价都是 `override` 或 `cost_map` 才为 `true` —— `fallback_input` **不算**，因为「按 input 全价计费」是静默算错钱，不是已配置。
+- ⚠ **custom pricing 一生效，该 deployment 的所有字段都不再查内置价目表**（网关实测：只设 `litellm_params.input_cost_per_token` 的 deployment，`model_info.output_cost_per_token` 仍显示价目表值，而真请求的 `cost_breakdown` 把 output 计成 `0`）。所以没显式设过的 input/output 读回是 `source='none'`、值 `null` —— **不是** `cost_map` 命中；`model_info` 里那个数只是展示残留，不是实际计费值。
 - `available = !model_info.blocked && pricing_configured && cache_pricing_configured` —— **四价齐全才可用**。定价不全的模型仍可创建、保存（草稿态；cache-only 也算这一类），但 `validateSlotModel()` 对每个槽位都拒：`400 validation_failed` + `details.field=<槽位>`（`llm.js:1909-1912`，管理员开户与 FDE 自助改配两条入口都经过它），管理台把它从槽位下拉里去掉并打徽标；而**存量**绑定照旧可跑，只告警（下次保存配置/改绑才会被拒）。
 - ⚠ **前端依赖的回填口径**：编辑弹窗里某字段**只有在它自己的 `pricing_sources[field]` 是 `override` 时**才回填 —— 回填 `cost_map` 或 `fallback_input` 的值等于把当日价目表冻结成显式覆盖值。
 ⚠ **`model_id` 是 `id` 的重复别名**（同一个 `modelId(model)` 产物），不是另一个字段；`litellm_params` / `model_info` 同样是

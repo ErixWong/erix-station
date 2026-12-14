@@ -1794,6 +1794,16 @@ test('#1174 model list：pricing_sources 四键来源、cache_pricing_configured
         id: 'm-partial-cache', provider_id: 'p1', model_id: 'custom-d', type: 'text',
         input_cost_per_token: 0.000001, cache_read_input_token_cost: 0.0000001,
       },
+      // 复审修正的形状（dev 网关实测）：只显式设 input，价目表里 output 与两个 cache 都有值 ⇒
+      // custom pricing 生效 ⇒ **所有**字段都不再查价目表：output 是「没配、按 0 计」（不是 cost_map），
+      // cache 按 input 全价计费（fallback_input）。model_info 里那些价目表值只是展示残留。
+      {
+        id: 'm-input-only', provider_id: 'p1', model_id: 'gpt-4o-probe', type: 'text',
+        input_cost_per_token: 0.000001,
+        cost_map_output_cost_per_token: 0.00001,
+        cost_map_cache_read_input_token_cost: 0.00000025,
+        cost_map_cache_creation_input_token_cost: 0.00000125,
+      },
     ],
   });
   const { items } = await listModels(pool);
@@ -1837,6 +1847,19 @@ test('#1174 model list：pricing_sources 四键来源、cache_pricing_configured
   assert.equal(byId['m-costmap-nocache'].pricing_sources.cache_read_input_token_cost, 'fallback_input');
   assert.equal(byId['m-costmap-nocache'].pricing_sources.cache_creation_input_token_cost, 'fallback_input');
   assert.equal(byId['m-costmap-nocache'].available, false);
+
+  // 复审修正：custom pricing 生效 ⇒ 未显式覆盖的 input/output 一律 none（按 0 计），价目表值不算命中
+  assert.equal(byId['m-input-only'].pricing_source, 'override');
+  assert.deepEqual(byId['m-input-only'].pricing_sources, {
+    input_cost_per_token: 'override', output_cost_per_token: 'none',
+    cache_read_input_token_cost: 'fallback_input', cache_creation_input_token_cost: 'fallback_input',
+  });
+  assert.equal(byId['m-input-only'].output_cost_per_token, null, 'model_info 里的价目表值不得被当生效值');
+  assert.equal(byId['m-input-only'].pricing_configured, false, '半套定价不得算已配置');
+  assert.equal(byId['m-input-only'].cache_read_input_token_cost, 0.000001, 'cache 按 input 全价计费');
+  assert.equal(byId['m-input-only'].cache_creation_input_token_cost, 0.000001);
+  assert.equal(byId['m-input-only'].cache_pricing_configured, false);
+  assert.equal(byId['m-input-only'].available, false);
 
   assert.deepEqual(byId['m-partial-cache'].pricing_sources, {
     input_cost_per_token: 'override', output_cost_per_token: 'none',

@@ -325,10 +325,14 @@ test('login/email case-insensitive live-stack acceptance (#1011)', { timeout: 30
     assert.equal(providersResponse.status, 200, `LiteLLM provider 目录不可用：${statusMessage(providersResponse)}`);
     // 主模型候选的判据与产品侧同一条，且**调用的是同一个单源的谓词**（`portal/shared/llm-slots.js`，#1091；
     // 口径来自 #1048/PR #1040）：对话类 = text 或 vision（后者是能看图的对话模型），再加 tool_calling。
+    // #1174：候选判据与产品侧（`toModel().available`）对齐——四价不全的模型后端绑定时会拒，
+    // 这里若把它选上，开户就直接 400。用 `!== false` 兼容尚未下发该字段的旧后端。
     const provider = providersResponse.json?.items?.find((item) =>
-      item.models?.some((model) => model.enabled === true && slotAcceptsType('main', model.type) && model.tool_calling === true));
+      item.models?.some((model) => model.enabled === true && model.available !== false
+        && slotAcceptsType('main', model.type) && model.tool_calling === true));
     const model = provider?.models?.find((item) =>
-      item.enabled === true && slotAcceptsType('main', item.type) && item.tool_calling === true);
+      item.enabled === true && item.available !== false
+      && slotAcceptsType('main', item.type) && item.tool_calling === true);
     assert.ok(provider && model, '没有启用的对话类（text/vision）tool-calling 模型，无法构造合法的开户请求');
 
     const suffix = crypto.randomBytes(6).toString('hex');

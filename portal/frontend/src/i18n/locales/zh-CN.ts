@@ -1896,7 +1896,7 @@ export const zhCN = {
       pricingIncomplete: '定价不全（缺 cache 单价）',
       cacheReadCostLabel: 'Cache read 单价（USD / 1M tokens）',
       cacheWriteCostLabel: 'Cache write 单价（USD / 1M tokens）',
-      pricingHintAdd: 'input / output / cache read / cache write 四个单价齐全，该模型才可用；缺任一项（cache-only 也算）一律不可绑定。留空表示该项未设：LiteLLM 在有任何显式定价时不再查内置价目表，未设的 cache 项会按 input 全价计费。常见规则——cache write：Claude 5 分钟 TTL 与 OpenAI = input × 1.25，Claude 1 小时 TTL = input × 2，其余模型填 0（0 是有效值）；cache read 按模型各自的缓存折扣价。',
+      pricingHintAdd: 'input / output / cache read / cache write 四个单价齐全，该模型才可用；缺任一项（cache-only 也算）一律不可绑定。留空表示该项未设：LiteLLM 在有任何显式定价时对该模型不再查内置价目表，未设的 input/output 按 0 计、未设的 cache 项按 input 全价计费。cache write 按上游渠道的价目表填：Claude 5 分钟 TTL 常见 input × 1.25、1 小时 TTL 常见 input × 2；不单独收 cache write 的模型（如 OpenAI 官方 API、多数开源模型）填 0（0 是有效值）；部分聚合/中转渠道对 OpenAI 模型也收 1.25×，以渠道价目表为准。cache read 用该模型在渠道价目表里的缓存读取折扣。',
       pricingHintEdit: '留空保持现有值不变；填写后改为本模型显式定价。四个单价齐全模型才可用，缺任一项不可用。勾选清空会一次清空四个单价。',
       pricingFromCostMap: '当前定价来自 LiteLLM 内置价目表（未显式设定）。',
       pricingClear: '清空定价（改为未设定价）',
