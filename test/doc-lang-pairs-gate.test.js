@@ -60,6 +60,7 @@ const WHITELIST = [
   'docs/design/llm-gateway/new-api-api-analysis.md',
   'docs/design/directory-as-project.md',
   'docs/design/llm-gateway/llm-gateway-selection.md',
+  'docs/design/skill-snapshot.md',
 
 ];
 
@@ -289,6 +290,11 @@ const GREEN_FILES = {
     '# English\n\n> **Language:** English · [简体中文](llm-gateway-selection.zh.md)\n\nBody.\n',
   'docs/design/llm-gateway/llm-gateway-selection.zh.md':
     '# 中文\n\n> **语言：** [English](llm-gateway-selection.md) · 简体中文\n\n正文。\n',
+  // docs(261214-12)：docs/design/skill-snapshot.md 语言对——夹具跟着白名单走。
+  'docs/design/skill-snapshot.md':
+    '# English\n\n> **Language:** English · [简体中文](skill-snapshot.zh.md)\n\nBody.\n',
+  'docs/design/skill-snapshot.zh.md':
+    '# 中文\n\n> **语言：** [English](skill-snapshot.md) · 简体中文\n\n正文。\n',
 
 };
 
