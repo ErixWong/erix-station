@@ -24,7 +24,15 @@ import {
   // resolveModelMetadata——本文件不自己算预算，也不把它的返回值当数据用（只看它抛不抛）。
   computeBudget,
 } from 'erix-agent';
-import { createToolRegistry, buildSkillTools, createBuiltinRecallTools, createRecallAskTool } from 'erix-agent/tools';
+// 工单 261214-17（场景化 surfaces）：`createScene*` / `createToolLoadState` / `SCENE_TOOLS_DEFINITION`
+// 是 erix-agent **0.38.0** 新增的 `./tools` 导出（0.36 没有 ⇒ 本次 pin 升档后才可用）。本站只装
+// `createSceneToolsTool` 的 scene 形态（它返回的是一个场景，装载动作在它的 execute 里），
+// `assembleToolSurface` / `renderSceneCatalog` 由 `createSceneSurface` 内部调用，本站不直接用。
+import {
+  createToolRegistry, buildSkillTools, createBuiltinRecallTools, createRecallAskTool,
+  createScene, createSceneStore, createSceneSurface, createSceneToolsTool,
+  createToolLoadState, SCENE_TOOLS_DEFINITION,
+} from 'erix-agent/tools';
 import { MSG, createReqIdGenerator, sendIpc, lastSendError } from './lib/ipc.js';
 import { createModelConfigProvider } from './lib/model-config.js';
 import {
@@ -60,7 +68,7 @@ import { platformSkillsDir } from './lib/skill-snapshot.js';
 // issue #608：MCP 通道（网关工具 + direct 展开 + 进程组上报）。三个模块都是**可选能力**：
 // 装配失败只降级成「本次 run 无 MCP」，绝不允许把 run 打死（与 notes/skills 同口径）。
 import { createMcpPool } from './lib/mcp-client.js';
-import { createMcpTool } from './lib/mcp-tool.js';
+import { createMcpTool, MCP_GATEWAY_TOOL } from './lib/mcp-tool.js';
 import {
   loadMcpServers, createMcpConfigFetcher, createProcessReporter,
 } from './lib/mcp-servers.js';
@@ -510,6 +518,103 @@ export function buildRecallAssembly({ reviewOnly, foldSlot, readLedgerRows }) {
   };
 }
 
+/** 直接声明集所在的场景 id（工单 261214-17：它是 `selected` 里**唯一必须**的那个）。 */
+export const CORE_SCENE_ID = 'station-core';
+
+/**
+ * 工单 261214-17：把「每轮全量重发所有工具 schema」改成「直接声明常用面 + 其余进场景按需装载」。
+ * 纯函数（不起 IPC / 不读 env / 不连网）⇒ `runner/test/scene-surface.test.js` 能直接调。
+ *
+ * 三个要点（都是引擎 0.38 的形状逼出来的，不是随意选的）：
+ *  · **`selected` 必须把 deferred 场景也包含进去**：`createSceneSurface` 的 `catalog()` /
+ *    `deferredByScene()` / `scene_tools` 的装载目录全部走 `store.resolve(selected)`——没 selected
+ *    的场景既不进目录也装不上（实测 `selected=['station-core']` 时 `catalog()` 是 `undefined`）。
+ *    「不进工具面」靠的是工具条目上的 `exposure: 'deferred'`，不是靠不 selected。
+ *  · **`tools()` 每轮现算** ⇒ `scene_tools` 装载的下一轮就真声明（`runToolLoop` 的 `tools` 给函数）。
+ *  · **审查 run 不给装载器**：`sceneTools === null`，`selected` 只有文件那一个场景，也不注册任何
+ *    deferred 场景——与 recall 的三面隔离同纪律（工具面 + 路由 + 目录一起断）。
+ * @param {{ reviewOnly?: boolean, directTools?: object[], scenes?: any[], selected?: string[]|null }} args
+ *   `directTools`：直接声明的 schema（**可以没有 `execute`**：执行全部走 worker 的 `executeTool` 路由，
+ *   这里只给一个“没人路由到它”就会响的占位执行器，因为 `createScene` 要求每条工具都有 execute）。
+ * @returns {{ surface: any, sceneTools: any|null, loadState: any, baseToolSchemas: object[] }}
+ */
+export function buildSceneSurface({
+  reviewOnly = false, directTools = [], scenes = [], selected = null,
+} = {}) {
+  const store = createSceneStore();
+  const coreScene = createScene({
+    id: CORE_SCENE_ID,
+    summary: '本站直接声明的常用工具（常驻，不按需装载）',
+    tools: directTools.map((schema) => ({
+      ...schema,
+      execute: typeof schema.execute === 'function' ? schema.execute : async () => {
+        throw new Error(`直接声明工具 ${schema.name} 没有执行路由（worker executeTool 里缺一条分支）`);
+      },
+    })),
+  });
+  store.register(coreScene);
+  for (const scene of scenes) store.register(scene);
+  const loadState = createToolLoadState();
+  const selectedIds = selected !== null
+    ? [...selected]
+    // 审查 run：只有文件工具那一个场景（宁严勿宽）；正常 run：core + 所有 deferred 场景。
+    : (reviewOnly ? [CORE_SCENE_ID] : [CORE_SCENE_ID, ...scenes.map((s) => s.id)]);
+  const surface = createSceneSurface({ store, selected: selectedIds, loadState });
+  // 装载器只在**非审查 run**存在；它的 `getDeferredByScene` 必须现取（装载后目录会缩小）。
+  const sceneTools = reviewOnly ? null : createSceneToolsTool({
+    getDeferredByScene: () => surface.deferredByScene(),
+    getLoaded: () => loadState.loaded,
+    load: (names) => loadState.load(names),
+  });
+  return {
+    surface,
+    sceneTools,
+    loadState,
+    // 语义（工单任务二）：**直接声明集 + `SCENE_TOOLS_DEFINITION`**；装载器不下发时该定义也不在。
+    baseToolSchemas: [
+      ...surface.tools(),
+      ...(sceneTools !== null ? [SCENE_TOOLS_DEFINITION] : []),
+    ],
+  };
+}
+
+/**
+ * 工单 261214-17：每个 MCP server 一个 **deferred** 场景（id = server 名）。
+ * schema 来源是 `createMcpTool` 已经算好的 `direct` 行（预算 / 降级 / 撞名剪枝都在它里，不重算）；
+ * 网关 `mcp` 本体**不在这里**（保持 direct，由调用方留在 `directTools` 里）。
+ * 执行一律回到 `mcpTool.executeTool(name, input, {signal, runId})`——signal 从 context 取（#211 口径：
+ * 引擎把 run 的 signal 放在结构化 options 顶层，worker 的路由分支会把它搭进 context）。
+ * @param {{ mcpTool: any|null, runId?: string|null }} args
+ * @returns {any[]} 场景数组（server 名按字典序，保证目录稳定）
+ */
+export function buildMcpScenes({ mcpTool = null, runId = null } = {}) {
+  if (mcpTool === null || mcpTool === undefined) return [];
+  const byServer = new Map();
+  for (const row of mcpTool.direct ?? []) {
+    const server = String(row?.server ?? '');
+    if (server === '') continue;
+    if (!byServer.has(server)) byServer.set(server, []);
+    byServer.get(server).push(row);
+  }
+  return [...byServer.entries()]
+    .sort((a, b) => a[0].localeCompare(b[0]))
+    .map(([server, rows]) => createScene({
+      // `createScene` 禁止 id 含换行：server 名来自管理台配置，这里先把换行压掉（不静默改名字，
+      // 只在真出现换行时做最小消毒）。
+      id: server.replace(/[\r\n]+/g, '-'),
+      summary: `MCP server「${server}」的 direct 工具（按需装载）`,
+      tools: rows.map((row) => ({
+        name: row.name,
+        description: row.description,
+        inputSchema: row.inputSchema,
+        exposure: 'deferred',
+        execute: (input, context) => mcpTool.executeTool(
+          row.name, input ?? {}, { signal: context?.signal, runId },
+        ),
+      })),
+    }));
+}
+
 // ---------------------------------------------------------------------------
 // run 主流程（§6.3 组装 runToolLoop 参数）
 // ---------------------------------------------------------------------------
@@ -838,7 +943,9 @@ async function startRun(msg) {
   // 快照目录；没有 active 快照时 platformSkillsDir 返回一个不存在的占位路径 ⇒ loader 扫到零技能、
   // 通道仍是关的（绝不能传 undefined，否则 loader 回到默认三目录、用户通道又开）。
   // 目录缺席 / 快照坏 = 静默降级（notes 同款 warn 不阻断）。工具名冲突 builtin 优先（#65 语义）。
-  let skillTools = { tools: [], executeTool: null, errors: [] };
+  // 工单 261214-17：`perSkillScenes: true` 之后返回形状是 `{scenes, conflicts, errors}`——**没有**
+  // `definitions` / `executeTool`（一技能一场景），工具名与执行都要从 `scenes` 取（见下面两个索引）。
+  let skillTools = { scenes: [], conflicts: [], errors: [] };
   const platformSkillsRoot = process.env.STATION_SKILLS_DIR || '/run/erix/skills';
   const skillsDir = platformSkillsDir({ root: platformSkillsRoot });
   // 把生效快照目录发一条 debug LOG：真机 C1/C2/C3 从 run 日志断言「到底从哪个目录装技能」。
@@ -852,6 +959,12 @@ async function startRun(msg) {
       cwd,
       skillsDir,
       builtinNames: [...fileTools.schemas, ...shellTools.schemas, ...noteTools.schemas].map((s) => s.name),
+      // 工单 261214-17：技能不再是「每轮全量重发 schema」的常驻工具——**一技能一场景**，且整场景
+      // `deferred`（只进目录，模型调 `scene_tools({scene:<技能 id>})` 才装载）。`exposure: 'deferred'`
+      // 是必需的：0.38 的 catalog 与装载器都只看 `store.resolve(selected)` 里的 deferred 条目，
+      // 缺省 `direct` 的技能既不会出现在目录里、也不会被装载（等于彻底看不见）。
+      perSkillScenes: true,
+      exposure: 'deferred',
       // #595 §6 L2 / #946：市场停用的技能**目录仍在快照里**（启停只改库一行，磁盘不动），
       // 不显式排除就会被 loader 照装——用户页面里关了，模型却还调得到。
       excludeSkillIds: capabilityExclude,
@@ -868,7 +981,13 @@ async function startRun(msg) {
       msg: `skills unavailable, run continues without them: ${String(err?.message ?? err)}`,
     });
   }
-  const skillToolNames = new Set(skillTools.definitions.map((t) => t.name));
+  const skillScenes = skillTools.scenes;
+  const skillToolNames = new Set(skillScenes.flatMap((s) => s.definitions.map((d) => d.name)));
+  // 装载后的执行路由：工具名 → 它所属的技能场景（`scene.executeTool` 内部已绑到该技能自己的
+  // registry ⇒ 输入校验口径与今天逐字一致）。
+  const skillSceneByTool = new Map(
+    skillScenes.flatMap((s) => s.definitions.map((d) => [d.name, s])),
+  );
   // issue #608 §6.2：MCP 装配。三个设计点：
   //   ① **一次 run 只取一次配置**（§6.1）：槽值经 agentd 代理拿，不热更新；
   //   ② 装配失败只降级：本段在 `runToolLoop` 之前，抛出去 = worker 死 = requeue（#451 F1b）；
@@ -967,14 +1086,25 @@ async function startRun(msg) {
   // 路由集与工具面同源：`recall_ask` 未挂（端口缺席）时不在集里 ⇒ 即使被叫到也不走 recall 分支。
   const recallToolNames = new Set(recallAssembly.schemas.map((s) => s.name));
   // issue #537 装配点②（baseToolSchemas，送给模型的面）：**必须与装配点①同口径**——只改一处等于没改。
-  const baseToolSchemas = reviewOnly
-    ? filterReviewSchemas(fileTools.schemas)
-    : [
-      ...fileTools.schemas, ...shellTools.schemas, ...noteTools.schemas, ...skillTools.definitions,
-      ...(mcpTool ? mcpTool.schemas : []),
-      // 工单 261204-09 / 261204-10：两个 recall 工具；审查 run 已在上面的 `filterReviewSchemas` 分支隔掉。
-      ...recallAssembly.schemas,
-    ];
+  // 工单 261214-17：语义变了——它不再是「全量 schema」，而是**直接声明集 + `SCENE_TOOLS_DEFINITION`**；
+  // 技能与 `mcp__*` 退到场景里（目录走 `systemCatalog`，装载走 `scene_tools`）。`mcp` 网关本体保持
+  // direct（它是 deferred 档 server 的既有入口，行为不动）。审查 run：只有文件工具，且不装装载器。
+  const mcpScenes = reviewOnly ? [] : buildMcpScenes({ mcpTool, runId });
+  const sceneAssembly = buildSceneSurface({
+    reviewOnly,
+    directTools: reviewOnly
+      ? filterReviewSchemas(fileTools.schemas)
+      : [
+        ...fileTools.schemas, ...shellTools.schemas, ...noteTools.schemas,
+        ...(mcpTool ? mcpTool.schemas.filter((s) => s.name === MCP_GATEWAY_TOOL) : []),
+        // 工单 261204-09 / 261204-10：两个 recall 工具；审查 run 已在上面的 `filterReviewSchemas` 分支隔掉。
+        ...recallAssembly.schemas,
+      ],
+    scenes: reviewOnly ? [] : [...mcpScenes, ...skillScenes],
+  });
+  const sceneSurface = sceneAssembly.surface;
+  const sceneToolsLoader = sceneAssembly.sceneTools;
+  const baseToolSchemas = sceneAssembly.baseToolSchemas;
   const noteToolNames = new Set(noteTools.schemas.map((s) => s.name));
   /** delegation 实例（开关关 ⇒ 恒 null；声明在 executeTool 之前，因为路由分支要读它）。 */
   let delegation = null;
@@ -1002,8 +1132,11 @@ async function startRun(msg) {
     // 技能工具：上游 executeTool(name, input) 位置参形态（契约见 loader 契约测试），与 notes 的
     // options 对象形态不同，故单独一段路由。
     // issue #537：审查 run 不给技能（宁严勿宽：技能可自带写/执行能力，与只读承诺相逆）。
-    if (!reviewOnly && skillTools.executeTool && skillToolNames.has(options.name)) {
-      return skillTools.executeTool(options.name, options.input);
+    // 工单 261214-17：技能改成**一技能一场景**后这里取的是它所属场景的 `executeTool`（内部已绑该技能
+    // 自己的 registry ⇒ 输入校验口径不变）；只被**装载后**才会走到这里（未装载时模型看不见它）。
+    const skillScene = skillSceneByTool.get(options.name);
+    if (!reviewOnly && skillScene !== undefined) {
+      return skillScene.executeTool(options.name, options.input, options.context);
     }
     // issue #608 §6.2/§6.7：MCP 工具（网关 `mcp` + `mcp__<server>__<tool>`）同为**独立分支**：
     // registry 只吃纯 executors，而 MCP 要拿 run 的 `signal`（中止时必须取消 in-flight 请求），
@@ -1023,6 +1156,16 @@ async function startRun(msg) {
         );
       }
       return recallAssembly.readTools.executeTool(options);
+    }
+    // 工单 261214-17：**第五条路由分支**（与 delegate / notes / skills / mcp / recall 并列）。
+    // `scene_tools` 不送进 `createToolRegistry`：registry 会先按它自己的 schema 校验，形状不对。
+    // 装载器只在非审查 run 存在（`sceneToolsLoader === null` ⇒ 既不声明也不路由，与 recall 的三面
+    // 隔离一致）。引擎侧 `scene_tools` 自带 `replay: "safe"`（src/tools/scene-tools.js:60）⇒ resume
+    // 重放不会二次装载。装载结果写进 `loadState`，下一轮 `tools: () => sceneSurface.tools()` 重算就生效。
+    if (sceneToolsLoader !== null && options?.name === SCENE_TOOLS_DEFINITION.name) {
+      return sceneToolsLoader.executeTool(
+        SCENE_TOOLS_DEFINITION.name, options.input, options.context,
+      );
     }
     // issue #211：abort signal 必须转交。引擎契约把 run 的 signal 放在 executeTool 的**顶层**
     // options.signal（erix-agent 0.17.0 orchestrator.js:324 声明 + run-snapshot-executor.js:237
@@ -1128,6 +1271,9 @@ async function startRun(msg) {
   }
   // 工具面（工单 §3-2）：**关掉时逐字等于 `baseToolSchemas`**（判据 7），开了才多一个 `delegate`。
   const tools = [...baseToolSchemas, ...(delegation !== null ? [delegation.definition] : [])];
+  // 工单 261214-17：`runToolLoop` 的 `tools` 改成**每轮现算**的 `() => sceneSurface.tools()` 后，
+  // 场景面之外还要恒在场的那一拨（目前只有 `delegate`）从这里补进去。
+  const extraDirectSchemas = tools.filter((t) => !baseToolSchemas.includes(t));
   /* #delegate-p1:assembly:end */
 
   /* #392:C-fold-notes:start */
@@ -1507,7 +1653,11 @@ async function startRun(msg) {
       onObserverError: (err) => {
         sendIpc(process, { type: MSG.LOG, run_id: runId, level: 'warn', msg: `observer error: ${String(err?.message ?? err)}` });
       },
-      tools,
+      // 工单 261214-17：**每轮现算**的工具面（不再是静态 `tools`）⇒ `scene_tools` 装载的工具下一轮
+      // 就真声明；目录走 `systemCatalog`（引擎 0.38 要求它必须是函数，返回 string|undefined，
+      // orchestrator.js:1016），且 `catalog()` 只列「还有未装载 deferred 工具」的场景，装载完自动消失。
+      tools: () => [...sceneSurface.tools(), ...extraDirectSchemas],
+      systemCatalog: () => sceneSurface.catalog(),
       executeTool,
       // 工单 261204-09：`recall_ask` 的回忆端口经 `capabilities.ports.recallProvider` 交给引擎（它透传
       // 进工具上下文 orchestrator.js:2065）。**只在真取到端口时才写 `capabilities`**：端口 undefined
