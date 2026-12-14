@@ -43,8 +43,8 @@ function realpathOr(value) {
   }
 }
 
-/** 控制字符（含换行 / U+2028 / U+2029）：路径里出现它们就能把提示词的行结构打断。 */
-const CONTROL_CHARS_RE = /[\u0000-\u001f\u007f\u2028\u2029]/;
+/** 控制字符（C0 + DEL + C1，含换行 / NEL U+0085 / U+2028 / U+2029）：路径里出现它们就能把提示词的行结构打断。 */
+const CONTROL_CHARS_RE = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/;
 
 /** 代码跨度安全：路径里带反引号就改用双引号包（不修改路径本身）。 */
 function quote(p) {
@@ -67,10 +67,13 @@ export function renderRunContextSection(options) {
   // 含控制字符的 cwd 整段降级：换行 / 行分隔符能把路径行拆开、往提示词里注入额外行。
   if (CONTROL_CHARS_RE.test(cwd)) return '';
   const abs = realpathOr(path.resolve(cwd));
-  const homeAbs = typeof home === 'string' && home.trim() !== '' && path.isAbsolute(home)
+  // realpath 的结果同样要过：cwd 本身干净、但它是条指向「名字里带换行的目录」的 symlink。
+  if (CONTROL_CHARS_RE.test(abs)) return '';
+  const homeReal = typeof home === 'string' && home.trim() !== '' && path.isAbsolute(home)
     && !CONTROL_CHARS_RE.test(home)
     ? realpathOr(home)
     : '';
+  const homeAbs = homeReal && !CONTROL_CHARS_RE.test(homeReal) ? homeReal : '';
   // `~` 写法只在**确实在家目录之下**时给：越界时硬拼一个 `~/…` 会把模型指到一个不存在的位置。
   const shown = homeAbs && isInside(homeAbs, abs) ? `~${abs.slice(homeAbs.length)}` : abs;
 
